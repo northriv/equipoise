@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Standalone showcase of the Equipoise library.

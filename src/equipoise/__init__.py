@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Unit tests for the standalone Equipoise mathematical & quantum simulation package.

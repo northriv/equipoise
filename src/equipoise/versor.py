@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 versor.py — Rejection-Free O(1) Bijection onto SU(2, F_{8191^2}) ~= SL(2, F_8191)

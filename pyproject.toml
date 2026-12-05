@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 [build-system]
 requires = ["setuptools>=77"]
@@ -7,6 +8,9 @@ build-backend = "setuptools.build_meta"
 name = "equipoise"
 version = "0.1.0"
 description = "Exact zero-bias (TV = 0) finite-group sampling, SL(2, F_8191) Versor bijections, and stabilizer/statevector syndrome simulation."
+authors = [
+    { name = "Kentaro KITAGAWA" },
+]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

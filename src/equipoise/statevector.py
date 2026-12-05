@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 statevector.py — Non-Clifford XYZ Expander Scrambler & Multi-Basis Ancilla Syndrome Simulator.
