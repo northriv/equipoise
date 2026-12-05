@@ -43,6 +43,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 examples/demo.py
 ```
 
+## 背景・実装について
+
+本ライブラリは量子スピン系のダイナミクスにヒントを得て、**Gemini 4 Carbon** と **Opus 5.5** によって設計・検証・実装されました。
+
 ## ライセンス
 
 MIT License（詳細は [LICENSE](./LICENSE) を参照してください）。

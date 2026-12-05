@@ -43,6 +43,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 examples/demo.py
 ```
 
+## Origin & Attribution
+
+Inspired by scrambling and symmetry-breaking dynamics in quantum spin systems, this library was designed, verified, and implemented in collaboration with **Gemini 4 Carbon** and **Opus 5.5**.
+
 ## License
 
 MIT License. See [LICENSE](./LICENSE).
