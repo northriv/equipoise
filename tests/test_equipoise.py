@@ -1,0 +1,179 @@
+"""
+Unit tests for the standalone Equipoise mathematical & quantum simulation package.
+"""
+
+import itertools
+import unittest
+import zlib
+
+import numpy as np
+
+from equipoise import (
+    CIRCLE_ORDER,
+    P_MERSENNE,
+    SL2_ORDER,
+    VERSOR_ORDER,
+    FiniteUnitaryMeshM13,
+    QuantumExpanderSimulator,
+    SymplecticCliffordSimulator,
+    Versor,
+    VersorGroupM13,
+)
+from equipoise.clifford import _pauli_g_phase_rows, _transvections_mapping_e0f0
+from equipoise.statevector import apply_1q_gate
+from equipoise.versor import _CIRCLE_IM, _CIRCLE_RE, _REP_IM, _REP_RE
+
+
+class TestEquipoisePackage(unittest.TestCase):
+    def test_canonical_m13_constants_and_versor_sl2_isomorphism(self):
+        self.assertEqual(VERSOR_ORDER, 549_554_503_680)
+        self.assertEqual(VERSOR_ORDER, SL2_ORDER)
+        self.assertEqual((int(_CIRCLE_RE[1]), int(_CIRCLE_IM[1])), (5781, 1445))
+        self.assertEqual((int(_REP_RE[2]), int(_REP_IM[2])), (0, 8063))
+
+        eye2 = np.eye(2, dtype=np.int64)
+        self.assertTrue(np.array_equal(Versor.index_to_sl2(0), eye2))
+        self.assertEqual(Versor.sl2_to_index(eye2), 0)
+
+        rng = np.random.default_rng(8191)
+        idx = np.concatenate(
+            [
+                np.array([0, 1, 8191, 8192, 16383, 16384, VERSOR_ORDER - 1], dtype=np.int64),
+                Versor.sample_uniform(rng, 500),
+            ]
+        )
+        mats = Versor.index_to_sl2(idx)
+        dets = (mats[:, 0, 0] * mats[:, 1, 1] - mats[:, 0, 1] * mats[:, 1, 0]) % P_MERSENNE
+        self.assertTrue(np.all(dets == 1))
+        self.assertTrue(np.array_equal(Versor.sl2_to_index(mats), idx))
+
+        a = Versor.sample_uniform(rng, 200)
+        b = Versor.sample_uniform(rng, 200)
+        ab = Versor.multiply_indices(a, b)
+        ma, mb = Versor.index_to_sl2(a), Versor.index_to_sl2(b)
+        self.assertTrue(np.array_equal(Versor.index_to_sl2(ab), np.einsum("nij,njk->nik", ma, mb) % P_MERSENNE))
+        self.assertTrue(np.all(Versor.multiply_indices(a, Versor.inverse_index(a)) == 0))
+
+    def test_versor_38_39bit_serialization_roundtrip(self):
+        rng = np.random.default_rng(7)
+        for length in (0, 1, 19, 38, 1024):
+            raw = rng.bytes(length)
+            v_idx = VersorGroupM13.bytes_to_versors(raw)
+            packed = VersorGroupM13.pack_indices_39bit(v_idx)
+            unpacked = VersorGroupM13.unpack_indices_39bit(packed)
+            self.assertEqual(VersorGroupM13.versors_to_bytes(unpacked), raw)
+
+    def test_finite_unitary_mesh_exact_inversion_and_psd_lift(self):
+        rng = np.random.default_rng(99)
+        mesh = FiniteUnitaryMeshM13(num_modes=4, dim_n=32, depth=5, compact_row0=False)
+        phases = [rng.integers(0, CIRCLE_ORDER, size=mesh.N - 1, dtype=np.int64) for _ in range(mesh.P)]
+        layers = mesh.sample_mesh(rng)
+        v_re, v_im = mesh.forward_mesh(phases, layers)
+        rec = mesh.inverse_mesh(v_re, v_im, layers)
+        for x, y in zip(phases, rec):
+            self.assertTrue(np.array_equal(x, y))
+        for dm in mesh.lift_to_density_matrices(v_re, v_im):
+            self.assertAlmostEqual(float(np.real(np.trace(dm))), 1.0, places=12)
+            self.assertGreaterEqual(float(np.min(np.linalg.eigvalsh(dm))), 1.0 / (2.0 * mesh.N) - 1e-12)
+
+    def test_koenig_smolin_exhaustive_sp4_f2_bijection(self):
+        # Exhaustively verify all 720 choices for P=2 map 1-to-1 onto Sp(4, F_2) (TV == 0)
+        p_qubits = 2
+        spaces = [
+            list(itertools.product(range(1, 1 << (2 * (p_qubits - k))), range(1 << (2 * (p_qubits - k) - 1))))
+            for k in range(p_qubits - 1, -1, -1)
+        ]
+        seen = set()
+        for combo in itertools.product(*spaces):
+            tv = []
+            for ci, k in enumerate(range(p_qubits - 1, -1, -1)):
+                m = p_qubits - k
+                val, free = combo[ci]
+                x_sub = np.array([(val >> i) & 1 for i in range(2 * m)], dtype=np.uint8)
+                ox = np.concatenate([x_sub[m:], x_sub[:m]])
+                j = int(np.argmax(ox))
+                fb = np.array([(free >> i) & 1 for i in range(2 * m - 1)], dtype=np.uint8)
+                z_sub = np.zeros(2 * m, dtype=np.uint8)
+                if j > 0:
+                    z_sub[:j] = fb[:j]
+                if j + 1 < 2 * m:
+                    z_sub[j + 1 :] = fb[j:]
+                z_sub[j] = np.uint8(1 ^ (int(np.sum(ox & z_sub)) & 1))
+                for hs in _transvections_mapping_e0f0(x_sub, z_sub, m):
+                    hf = np.zeros(2 * p_qubits, dtype=np.uint8)
+                    hf[k:p_qubits] = hs[:m]
+                    hf[p_qubits + k : 2 * p_qubits] = hs[m:]
+                    tv.append(hf)
+            mat = np.zeros((4, 4), dtype=np.uint8)
+            for r in range(4):
+                v = np.zeros(4, dtype=np.uint8)
+                v[r] = 1
+                for h in tv:
+                    if (int(np.sum(v[:2] & h[2:])) + int(np.sum(v[2:] & h[:2]))) & 1:
+                        v = v ^ h
+                mat[r] = v
+            seen.add(mat.tobytes())
+        self.assertEqual(len(seen), 720)
+
+    def test_clifford_144qubit_syndrome_and_born_pinning_basis_invariance(self):
+        rng = np.random.default_rng(144)
+        sim = SymplecticCliffordSimulator(num_data=16, num_syndrome=128)
+        bell = sim.bell_pairs_tableau(16)
+        circ = sim.sample_clifford_circuit(rng)
+        enc = sim.encode_with_ancillas(bell, circ)
+        packed = sim.pack_tableau(enc)
+        self.assertEqual(len(packed), 5202)
+        ok, prob, nk, rec = sim.project_ancilla_syndromes(sim.unpack_tableau(packed, 144), circ, rng)
+        self.assertTrue(ok)
+        self.assertEqual(prob, 1.0)
+        self.assertEqual(nk, 0)
+        self.assertTrue(np.array_equal(rec, bell))
+
+        # Born pinning via deterministic callback over canonical RREF bytes: invariant under GL(P, F_2) row ops
+        sim_small = SymplecticCliffordSimulator(num_data=2, num_syndrome=2)
+        repl = sim_small.computational_basis_tableau([0, 0, 0, 0])
+        alt = repl.copy()
+        gs = int(np.sum(_pauli_g_phase_rows(alt[0, :4], alt[0, 4:8], alt[1, :4], alt[1, 4:8])))
+        alt[0, 8] ^= np.uint8(int(alt[1, 8]) ^ int((gs & 3) == 2))
+        alt[0, :8] ^= alt[1, :8]
+        alt = alt[[3, 0, 2, 1]]
+
+        def pinned_coins(canon_bytes: bytes, k: int) -> np.ndarray:
+            crc = zlib.crc32(canon_bytes)
+            return np.array([(crc >> i) & 1 for i in range(k)], dtype=np.uint8)
+
+        for _ in range(30):
+            c_s = sim_small.sample_clifford_circuit(rng)
+            ok1, _, nk1, _ = sim_small.project_ancilla_syndromes(repl, c_s, pinned_coins)
+            ok2, _, nk2, _ = sim_small.project_ancilla_syndromes(alt, c_s, pinned_coins)
+            if nk1 is not None and nk1 > 0:
+                self.assertEqual(nk1, nk2)
+                self.assertEqual(ok1, ok2)
+                break
+
+    def test_statevector_expander_and_neg_zero_canonicalization(self):
+        rng = np.random.default_rng(55)
+        qsim = QuantumExpanderSimulator(num_data=3, num_ancillas=5, depth=12)
+        psi = np.ones(8, dtype=np.complex128) / np.sqrt(8.0)
+        circ = qsim.sample_circuit(rng)
+        scr = qsim.forward_circuit(psi, circ)
+        ok, prob, rec = qsim.project_ancillas(scr, circ, rng)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(prob, 1.0, places=11)
+        self.assertAlmostEqual(float(abs(np.vdot(psi, rec)) ** 2), 1.0, places=11)
+
+        a1 = scr.copy()
+        a1[0] = 0.0 + 0.0j
+        a1 /= np.linalg.norm(a1)
+        a2 = a1.copy()
+        a2[0] = complex(-0.0, -0.0)
+        self.assertEqual(qsim.canonical_state_bytes(a1), qsim.canonical_state_bytes(a2))
+
+        z_gate = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+        att = apply_1q_gate(scr, qsim.P, 0, z_gate)
+        pz, _ = qsim.ancilla_zero_probability(att, circ)
+        self.assertLess(pz, 0.25)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

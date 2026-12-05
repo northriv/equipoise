@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "equipoise"
+version = "0.1.0"
+description = "Exact zero-bias (TV = 0) finite-group sampling, SL(2, F_8191) Versor bijections, and stabilizer/statevector syndrome simulation."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+keywords = [
+    "finite-groups",
+    "quaternions",
+    "quantum-computing",
+    "stabilizer-formalism",
+    "clifford-group",
+    "interferometer",
+]
+
+[project.urls]
+Homepage = "https://github.com/northriv/equipoise"
+Repository = "https://github.com/northriv/equipoise"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,32 @@
+"""
+Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
+==============================================================================
+"""
+
+from .clifford import SymplecticCliffordSimulator, canonicalize_stabilizer_rref
+from .statevector import QuantumExpanderSimulator
+from .versor import (
+    CIRCLE_ORDER,
+    P_MERSENNE,
+    SL2_ORDER,
+    VERSOR_ORDER,
+    FiniteUnitaryMeshM13,
+    Versor,
+    VersorGroupM13,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "P_MERSENNE",
+    "CIRCLE_ORDER",
+    "VERSOR_ORDER",
+    "SL2_ORDER",
+    "Versor",
+    "VersorGroupM13",
+    "FiniteUnitaryMeshM13",
+    "SymplecticCliffordSimulator",
+    "canonicalize_stabilizer_rref",
+    "QuantumExpanderSimulator",
+]
