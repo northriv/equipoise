@@ -83,12 +83,12 @@ def main() -> None:
     x_err = np.zeros(csim.P, dtype=np.uint8)
     z_err = np.zeros(csim.P, dtype=np.uint8)
     z_err[0] = 1
-    att_tab = csim.apply_pauli_operator(enc_tab, x_err, z_err)
-    ok_att, p_att, _, _ = csim.project_ancilla_syndromes(att_tab, ccirc, rng)
+    err_tab = csim.apply_pauli_operator(enc_tab, x_err, z_err)
+    ok_err, p_err, _, _ = csim.project_ancilla_syndromes(err_tab, ccirc, rng)
 
     print("\n=== 4. SymplecticCliffordSimulator: 144-Qubit Stabilizer Syndrome ===")
     print(f"Cycle latency & packed size      : {t_cliff:.1f} ms, {packed_len:,} B packed, exact={ok_c and np.array_equal(rec_bell, bell16)}")
-    print(f"Single-Pauli syndrome detection  : accepted={ok_att}, Born prob={p_att:.3e}")
+    print(f"Single-Pauli syndrome detection  : accepted={ok_err}, Born prob={p_err:.3e}")
 
 
 if __name__ == "__main__":

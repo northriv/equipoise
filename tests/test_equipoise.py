@@ -150,6 +150,8 @@ class TestEquipoisePackage(unittest.TestCase):
                 self.assertEqual(nk1, nk2)
                 self.assertEqual(ok1, ok2)
                 break
+        else:
+            self.fail("no sampled circuit produced random ancilla outcomes")
 
     def test_statevector_expander_and_neg_zero_canonicalization(self):
         rng = np.random.default_rng(55)
@@ -170,8 +172,8 @@ class TestEquipoisePackage(unittest.TestCase):
         self.assertEqual(qsim.canonical_state_bytes(a1), qsim.canonical_state_bytes(a2))
 
         z_gate = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
-        att = apply_1q_gate(scr, qsim.P, 0, z_gate)
-        pz, _ = qsim.ancilla_zero_probability(att, circ)
+        scr_z_err = apply_1q_gate(scr, qsim.P, 0, z_gate)
+        pz, _ = qsim.ancilla_zero_probability(scr_z_err, circ)
         self.assertLess(pz, 0.25)
 
 

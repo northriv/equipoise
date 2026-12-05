@@ -92,7 +92,8 @@ def canonicalize_stabilizer_rref(G: np.ndarray, s: np.ndarray, n: int) -> Tuple[
 
 class SymplecticCliffordSimulator:
     """
-    Aaronson-Gottesman binary symplectic stabilizer simulator (`F_2^{P x (2P+1)}`)
+    Aaronson-Gottesman-style binary symplectic stabilizer simulator (`F_2^{P x (2P+1)}`;
+    stabilizer rows only, no destabilizers, measurement by F_2 Gaussian elimination)
     with Koenig-Smolin exact uniform `Sp(2P, F_2)` sampling (`TV == 0`) and single-pass
     RREF projective ancilla syndrome measurement (supporting Born-pinned `coin_fn`).
     """

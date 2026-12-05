@@ -252,7 +252,8 @@ class VersorGroupM13:
             c2_r, c2_i = _fp2_vec_mul(u2r[m2], u2i[m2], _REP_MINV_RE[tm], _REP_MINV_IM[tm])
             k1 = _circle_dlog_o1(c1_r, c1_i)
             k2 = _circle_dlog_o1(c2_r, c2_i)
-            out[m2] = ((((sm - 2) << 13) | k1) + 2 << 13) | k2
+            q = (((sm - 2) << 13) | k1) + 2
+            out[m2] = (q << 13) | k2
         return out
 
     @staticmethod
@@ -340,7 +341,7 @@ class VersorGroupM13:
 
     @staticmethod
     def bytes_to_versors(data: bytes) -> np.ndarray:
-        """Maps arbitrary bytes into 38-bit subgroup-range versor indices `[0, 2^38)`."""
+        """Maps arbitrary bytes (with a 4-byte length header) into 38-bit versor indices in `[0, 2^38)`."""
         if type(data) is not bytes:
             raise TypeError("data must be bytes")
         return _bytes_to_38bit_words(struct.pack("<I", len(data)) + data)
@@ -349,7 +350,9 @@ class VersorGroupM13:
     def versors_to_bytes(indices: np.ndarray) -> bytes:
         """Recovers original bytes from 38-bit framed versor indices."""
         words = np.asarray(indices, dtype=np.int64)
-        if words.ndim != 1 or np.any((words < 0) | (words >= (1 << 38))):
+        if words.ndim != 1 or len(words) < 1:
+            raise ValueError("indices must be a non-empty 1D array")
+        if np.any((words < 0) | (words >= (1 << 38))):
             raise ValueError("Indices out of 38-bit payload range")
         raw = _38bit_words_to_bytes(words)
         orig_len = struct.unpack("<I", raw[:4])[0]
