@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """
 Standalone showcase of the Equipoise library.
 """

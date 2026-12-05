@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """
 clifford.py — Koenig-Smolin Exact Uniform Sp(2P, F_2) Sampler & Stabilizer Syndrome Projector.
 """

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """
 versor.py — Rejection-Free O(1) Bijection onto SU(2, F_{8191^2}) ~= SL(2, F_8191)
 and Exact Finite-Field U(2, F_{8191^2}) Optical Interferometer Mesh Simulation.

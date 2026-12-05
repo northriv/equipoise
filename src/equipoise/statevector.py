@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """
 statevector.py — Non-Clifford XYZ Expander Scrambler & Multi-Basis Ancilla Syndrome Simulator.
 """
