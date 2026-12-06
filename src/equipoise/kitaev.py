@@ -818,3 +818,213 @@ class KitaevHoneycombModel:
                 eps = self.majorana_spectrum(self.uniform_flux_bonds(twist=(wx, wy)))
                 e_maj = min(e_maj, -float(np.sum(eps[self.P // 2 :])))
         return e_spin, e_maj, max_comm
+
+    def dynamical_spin_correlations(
+        self,
+        times: Sequence[float] | np.ndarray,
+        *,
+        bond_type: str = "z",
+        twist: Tuple[int, int] = (1, 1),
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) exact
+        real-time dynamical spin correlations `<Psi_0 | e^{i H t} sigma_a^alpha e^{-i H t} sigma_b^alpha | Psi_0>`
+        via the Bogoliubov 2-vison flux-quench determinant between the vortex-free Majorana Hamiltonian
+        `K(u_0)` and the two-pi-flux Hamiltonian `K(u_1)` with bond `e_0 = (a, b)_alpha` flipped.
+
+        Returns `(S_aa(t), S_ab(t), loschmidt_2vison(t))` as complex128 arrays over `times`
+        (monotonically non-decreasing `t >= 0` starting near `0` for continuous square-root branch tracking).
+        All spin correlations beyond the single nearest-neighbor `alpha`-bond vanish identically (`S_{a,far}(t) == 0`).
+        """
+        if bond_type not in ("x", "y", "z"):
+            raise ValueError("bond_type must be 'x', 'y', or 'z'")
+        t_arr = np.asarray(times, dtype=np.float64)
+        if t_arr.ndim != 1 or len(t_arr) < 1:
+            raise ValueError("times must be a non-empty 1D array")
+        a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
+        u0 = self.uniform_flux_bonds(twist=twist)
+        u1 = u0.copy()
+        u1[b_idx0] *= -1.0
+
+        k0 = self.majorana_matrix(u0)
+        k1 = self.majorana_matrix(u1)
+        ev0, ec0 = np.linalg.eigh(1j * k0)
+        e0_maj = -float(np.sum(ev0[self.P // 2 :]))
+        w_pos = ec0[:, self.P // 2 :]
+        ev1, ec1 = np.linalg.eigh(1j * k1)
+
+        s_aa = np.zeros(len(t_arr), dtype=np.complex128)
+        s_ab = np.zeros(len(t_arr), dtype=np.complex128)
+        losch = np.zeros(len(t_arr), dtype=np.complex128)
+        prev_half = 0.0
+        ww_dag = w_pos @ w_pos.conj().T
+
+        for idx_t, t in enumerate(t_arr):
+            r1_neg = np.real((ec1 * np.exp(2j * ev1 * float(t))) @ ec1.conj().T)
+            x_dag = w_pos.conj().T @ r1_neg @ w_pos
+            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                sign_det, logabsdet = np.linalg.slogdet(x_dag)
+            ang = math.atan2(complex(sign_det).imag, complex(sign_det).real)
+            diff = (ang - 2.0 * prev_half + math.pi) % (2.0 * math.pi) - math.pi
+            half_ang = prev_half + 0.5 * diff
+            prev_half = half_ang
+            c_amp = np.exp(1j * (e0_maj * float(t) + half_ang)) * math.exp(0.5 * float(logabsdet))
+            losch[idx_t] = c_amp
+
+            f_mat = np.linalg.solve(x_dag, y_dag)
+            g0 = 2.0 * (ww_dag - w_pos @ f_mat.T @ w_pos.T)
+            g_t = c_amp * (g0 @ r1_neg.T)
+            s_aa[idx_t] = g_t[a0, a0]
+            s_ab[idx_t] = -1j * u0[b_idx0] * g_t[a0, b0]
+        return s_aa, s_ab, losch
+
+    def exact_spin_dynamical_correlation_check(
+        self, times: Sequence[float] | np.ndarray, *, bond_type: str = "z"
+    ) -> Tuple[float, float, float]:
+        """
+        Cross-checks `dynamical_spin_correlations` against exact `2^P` spin Hilbert-space time
+        evolution (`P <= 10`, e.g. `2x2` torus), returning:
+          `(max_err_S_aa, max_err_S_ab, max_non_nn_S_afar)`.
+        """
+        if self.P > 10:
+            raise ValueError("Exact full-spectrum 2^P spin dynamical check requires P <= 10 (e.g. l1=2, l2=2)")
+        t_arr = np.asarray(times, dtype=np.float64)
+        dim = 1 << self.P
+        idx = np.arange(dim)
+
+        def apply_pauli_cols(mat: np.ndarray, ops: List[Tuple[int, str]]) -> np.ndarray:
+            x_mask = 0
+            z_mask = 0
+            phase = 1.0 + 0.0j
+            for q, ch in ops:
+                bit = 1 << (self.P - 1 - q)
+                if ch == "x":
+                    x_mask |= bit
+                elif ch == "z":
+                    z_mask |= bit
+                else:
+                    x_mask |= bit
+                    z_mask |= bit
+                    phase *= 1j
+            signs = np.where((np.bitwise_count(idx & z_mask) & 1) == 1, -1.0, 1.0)
+            return phase * signs[:, None] * mat[idx ^ x_mask]
+
+        eye = np.eye(dim, dtype=np.complex128)
+        h_spin = np.zeros((dim, dim), dtype=np.complex128)
+        for a, b, ch, jv in self.bonds:
+            h_spin -= jv * apply_pauli_cols(eye, [(a, ch), (b, ch)])
+        if self.kappa != 0.0:
+            for j in range(self.P):
+                for al, be, ga in [("x", "y", "z"), ("y", "z", "x"), ("z", "x", "y")]:
+                    h_spin -= self.kappa * apply_pauli_cols(eye, [(self._adj[j][al], al), (j, ga), (self._adj[j][be], be)])
+
+        evals_s, evecs_s = np.linalg.eigh(h_spin)
+        e0_spin = float(evals_s[0])
+        psi0 = evecs_s[:, 0:1]
+
+        best_tw = (1, 1)
+        for wx in (1, -1):
+            for wy in (1, -1):
+                ev_m = self.majorana_spectrum(self.uniform_flux_bonds(twist=(wx, wy)))
+                if abs(-float(np.sum(ev_m[self.P // 2 :])) - e0_spin) < 1e-9:
+                    best_tw = (wx, wy)
+                    break
+
+        s_aa_m, s_ab_m, _ = self.dynamical_spin_correlations(t_arr, bond_type=bond_type, twist=best_tw)
+        a0, b0, _ = self.bonds_by_type[bond_type][0]
+        far_site = next(q for q in range(self.P) if q not in (a0, b0))
+        sa_psi = apply_pauli_cols(psi0, [(a0, bond_type)])[:, 0]
+        sb_psi = apply_pauli_cols(psi0, [(b0, bond_type)])[:, 0]
+        sf_psi = apply_pauli_cols(psi0, [(far_site, bond_type)])[:, 0]
+
+        err_aa = 0.0
+        err_ab = 0.0
+        max_far = 0.0
+        for idx_t, t in enumerate(t_arr):
+            u_t = (evecs_s * np.exp(-1j * evals_s * float(t))) @ evecs_s.conj().T
+            ph = np.exp(1j * e0_spin * float(t))
+            c_aa = ph * np.vdot(sa_psi, u_t @ sa_psi)
+            c_ab = ph * np.vdot(sa_psi, u_t @ sb_psi)
+            c_af = ph * np.vdot(sa_psi, u_t @ sf_psi)
+            err_aa = max(err_aa, float(abs(c_aa - s_aa_m[idx_t])))
+            err_ab = max(err_ab, float(abs(c_ab - s_ab_m[idx_t])))
+            max_far = max(max_far, float(abs(c_af)))
+        return err_aa, err_ab, max_far
+
+    def propagate_chiral_edge_packet(
+        self,
+        t: float,
+        *,
+        center_r1: int = 4,
+        vacancy_r1: int | None = None,
+        subgap_cutoff: float = 0.75,
+    ) -> Tuple[float, float, float]:
+        """
+        Evolves a sub-gap Majorana boundary wavepacket `v(t) = exp(2 K_cyl t) v(0)` on an open
+        cylinder (`r1` periodic of circumference `l1`, `r2 in {0, ..., l2-1}` open, with an optional
+        Willans-Chalker-Moessner site vacancy on the `r2 = 0` boundary at `vacancy_r1`).
+
+        Returns `(norm_v_t, boundary_retention_weight, signed_circumferential_shift)`.
+        """
+        if self.l1 < 8 or self.l2 < 4:
+            raise ValueError("Cylinder chiral edge propagation requires l1 >= 8 and l2 >= 4")
+        vac_site = self.site_index(vacancy_r1, 0, 1) if vacancy_r1 is not None else None
+        bonds_c: List[Tuple[int, int, float]] = []
+        adj_c: Dict[int, Dict[str, int]] = {q: {} for q in range(self.P)}
+        for r1 in range(self.l1):
+            for r2 in range(self.l2):
+                a = self.site_index(r1, r2, 0)
+                cand = [
+                    ("x", self.site_index(r1 + 1, r2, 1), self.jx),
+                    ("z", self.site_index(r1, r2, 1), self.jz),
+                ]
+                if r2 + 1 < self.l2:
+                    cand.append(("y", self.site_index(r1, r2 + 1, 1), self.jy))
+                for ch, b, jv in cand:
+                    if vac_site is not None and (a == vac_site or b == vac_site):
+                        continue
+                    bonds_c.append((a, b, jv))
+                    adj_c[a][ch] = b
+                    adj_c[b][ch] = a
+
+        k_cyl = np.zeros((self.P, self.P), dtype=np.float64)
+        for a, b, jv in bonds_c:
+            k_cyl[a, b] += jv
+            k_cyl[b, a] -= jv
+        if self.kappa != 0.0:
+            for j in range(self.P):
+                for al, be in [("x", "y"), ("y", "z"), ("z", "x")]:
+                    if al in adj_c[j] and be in adj_c[j]:
+                        i, k = adj_c[j][al], adj_c[j][be]
+                        k_cyl[i, k] += self.kappa
+                        k_cyl[k, i] -= self.kappa
+
+        ev, ec = np.linalg.eigh(1j * k_cyl)
+        seed = np.zeros(self.P, dtype=np.float64)
+        c_r1 = center_r1 % self.l1
+        for r1 in range(self.l1):
+            d = min((r1 - c_r1) % self.l1, (c_r1 - r1) % self.l1)
+            seed[self.site_index(r1, 0, 1)] = math.exp(-0.5 * (d / 1.5) ** 2)
+        if vac_site is not None:
+            seed[vac_site] = 0.0
+
+        sub = np.abs(ev) < float(subgap_cutoff)
+        if not np.any(sub):
+            v0 = seed / np.linalg.norm(seed)
+        else:
+            v0 = np.real(ec[:, sub] @ (ec[:, sub].conj().T @ seed))
+            if vac_site is not None:
+                v0[vac_site] = 0.0
+            nrm = float(np.linalg.norm(v0))
+            v0 = (seed / np.linalg.norm(seed)) if nrm < 1e-8 else (v0 / nrm)
+
+        v_t = np.real((ec * np.exp(-2j * ev * float(t))) @ (ec.conj().T @ v0))
+        prob = v_t**2
+        edge_mask = np.array([((q // 2) % self.l2) <= 2 for q in range(self.P)])
+        edge_ret = float(np.sum(prob[edge_mask]))
+        angs = np.array([2.0 * math.pi * ((q // 2) // self.l2) / self.l1 for q in range(self.P)])
+        z_mean = complex(np.sum(prob[edge_mask] * np.exp(1j * angs[edge_mask])))
+        r1_final = (math.atan2(z_mean.imag, z_mean.real) * self.l1 / (2.0 * math.pi)) % self.l1
+        shift = ((r1_final - float(c_r1) + 0.5 * self.l1) % self.l1) - 0.5 * self.l1
+        return float(np.linalg.norm(v_t)), edge_ret, float(shift)

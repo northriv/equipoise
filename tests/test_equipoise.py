@@ -18,7 +18,9 @@ from equipoise import (
     ExchangeSpinSimulator,
     FiniteUnitaryMeshM13,
     KitaevHoneycombModel,
+    KitaevHyperhoneycomb3D,
     KitaevToricCode,
+    KitaevToricCode3D,
     QuantumExpanderSimulator,
     SymplecticCliffordSimulator,
     Versor,
@@ -379,6 +381,70 @@ class TestEquipoisePackage(unittest.TestCase):
         for u12_p, u23_p in [(u12_even, u23_even), (u12_odd, u23_odd)]:
             proj_comm = 0.5 * abs(complex(np.trace(u12_p @ u23_p @ u12_p.conj().T @ u23_p.conj().T)))
             self.assertAlmostEqual(proj_comm, 0.5, delta=0.12)
+
+    def test_kitaev_3d_models_and_realtime_dynamics(self):
+        rng = np.random.default_rng(3103)
+
+        # 1. 3D Toric Code on T^3: 8 homology sectors, cube Bianchi law, and point-loop Hopf linking (-1)
+        tc3 = KitaevToricCode3D(lx=4, ly=4, lz=3)
+        for sec in [(0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)]:
+            gs = tc3.ground_state_tableau(logical_basis="Z", sector=sec)
+            bits = tc3.sample_flat_z2_connection(
+                gs, perm=rng.permutation(tc3.P), c_mask=rng.integers(0, 2, size=tc3.P, dtype=np.uint8)
+            )
+            flat, hol = tc3.verify_flat_z2_connection(bits)
+            self.assertTrue(flat)
+            self.assertEqual(hol, sec)
+
+        gs0 = tc3.ground_state_tableau(logical_basis="Z", sector=(0, 0, 0))
+        m_ring = tc3.apply_m_membrane_patch(
+            gs0, [tc3.z_link(1, 1, 1), tc3.z_link(2, 1, 1), tc3.z_link(1, 2, 1), tc3.z_link(2, 2, 1)]
+        )
+        bianchi_ok, n_flip = tc3.verify_cube_bianchi_law(m_ring)
+        self.assertTrue(bianchi_ok)
+        self.assertEqual(n_flip, 8)
+        linked_z = np.zeros(tc3.P, dtype=np.uint8)
+        for q in [
+            tc3.z_link(1, 1, 1),
+            tc3.x_link(1, 1, 2),
+            tc3.x_link(2, 1, 2),
+            tc3.z_link(3, 1, 1),
+            tc3.x_link(2, 1, 1),
+            tc3.x_link(1, 1, 1),
+        ]:
+            linked_z[q] = 1
+        zeros = np.zeros(tc3.P, dtype=np.uint8)
+        self.assertEqual(tc3.pauli_expectation(gs0, zeros, linked_z), 1)
+        self.assertEqual(tc3.pauli_expectation(m_ring, zeros, linked_z), -1)
+
+        # 2. 3D Hyperhoneycomb (10,3)b: girth == 10 and 3D Majorana Weyl slice Chern jumps (static & Floquet)
+        hh = KitaevHyperhoneycomb3D(4, 4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
+        self.assertEqual(hh.shortest_loop_girth(), 10)
+        c_prof = hh.slice_chern_profile(axis=0, k_slices=[0.4, np.pi, 2.0 * np.pi - 0.4], nk=17)
+        self.assertEqual(c_prof, [-1, 0, -1])
+        hh_f = KitaevHyperhoneycomb3D(4, 4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.0)
+        cf_prof = hh_f.slice_chern_profile(
+            axis=0, k_slices=[0.4, np.pi, 2.0 * np.pi - 0.4], nk=17, floquet_tau=0.32, floquet_order="xyz"
+        )
+        self.assertEqual(cf_prof, [1, 0, 1])
+
+        # 3. Exact real-time dynamical spin correlations vs 2^8 spin evolution & chiral edge vacancy detour
+        hc8 = KitaevHoneycombModel(2, 2, jx=1.0, jy=0.85, jz=1.15, kappa=0.23)
+        err_aa, err_ab, max_far = hc8.exact_spin_dynamical_correlation_check(np.linspace(0.0, 2.5, 16), bond_type="z")
+        self.assertLess(err_aa, 1e-13)
+        self.assertLess(err_ab, 1e-13)
+        self.assertLess(max_far, 1e-13)
+
+        cyl_r = KitaevHoneycombModel(16, 6, jx=1.0, jy=1.0, jz=1.0, kappa=-0.25)
+        cyl_l = KitaevHoneycombModel(16, 6, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
+        nrm_r, ret_r, sh_r = cyl_r.propagate_chiral_edge_packet(6.0, center_r1=4, vacancy_r1=7)
+        nrm_l, ret_l, sh_l = cyl_l.propagate_chiral_edge_packet(6.0, center_r1=4, vacancy_r1=7)
+        self.assertAlmostEqual(nrm_r, 1.0, places=11)
+        self.assertAlmostEqual(nrm_l, 1.0, places=11)
+        self.assertGreater(ret_r, 0.95)
+        self.assertGreater(ret_l, 0.95)
+        self.assertGreater(sh_r, 3.5)
+        self.assertLess(sh_l, -2.5)
 
 
 if __name__ == "__main__":
