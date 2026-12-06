@@ -10,7 +10,7 @@ from .clifford import (
     affine_flag_born_pin,
     canonicalize_stabilizer_rref,
 )
-from .statevector import QuantumExpanderSimulator
+from .statevector import ExchangeSpinSimulator, QuantumExpanderSimulator, adjacent_gap_ratio
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -35,5 +35,7 @@ __all__ = [
     "SymplecticCliffordSimulator",
     "affine_flag_born_pin",
     "canonicalize_stabilizer_rref",
+    "ExchangeSpinSimulator",
     "QuantumExpanderSimulator",
+    "adjacent_gap_ratio",
 ]

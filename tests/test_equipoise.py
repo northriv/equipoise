@@ -15,11 +15,13 @@ from equipoise import (
     P_MERSENNE,
     SL2_ORDER,
     VERSOR_ORDER,
+    ExchangeSpinSimulator,
     FiniteUnitaryMeshM13,
     QuantumExpanderSimulator,
     SymplecticCliffordSimulator,
     Versor,
     VersorGroupM13,
+    adjacent_gap_ratio,
     affine_flag_born_pin,
 )
 from equipoise.clifford import _pauli_g_phase_rows, _transvections_mapping_e0f0
@@ -233,6 +235,41 @@ class TestEquipoisePackage(unittest.TestCase):
         scr_z_err = apply_1q_gate(scr, qsim.P, 0, z_gate)
         pz, _ = qsim.ancilla_zero_probability(scr_z_err, circ)
         self.assertLess(pz, 0.25)
+
+    def test_pure_exchange_rvb_singlet_invariance_and_kramers_cse(self):
+        rng = np.random.default_rng(1928)
+
+        # 1. Isotropic Heisenberg RVB singlet evolution: exact SU(2) global rotation immunity
+        heis = ExchangeSpinSimulator(num_data=4, num_ancillas=6, depth=10, interaction="heisenberg")
+        psi0 = heis.singlet_dimer_state(4)
+        circ = heis.sample_circuit(rng)
+        evolved = heis.forward_with_singlet_ancillas(psi0, circ)
+
+        # Global SU(2) rotation exp(-i * 0.73 * Y / 2)^{otimes 10} leaves S_tot = 0 RVB state strictly invariant
+        theta = 0.73
+        ry = np.array(
+            [[np.cos(theta / 2), -np.sin(theta / 2)], [np.sin(theta / 2), np.cos(theta / 2)]],
+            dtype=np.complex128,
+        )
+        rotated = evolved.copy()
+        for site in range(heis.P):
+            rotated = apply_1q_gate(rotated, heis.P, site, ry)
+        p_clean, rec = heis.project_singlet_ancillas(rotated, circ)
+        self.assertAlmostEqual(p_clean, 1.0, places=12)
+        self.assertAlmostEqual(float(abs(np.vdot(psi0, rec)) ** 2), 1.0, places=12)
+
+        # Local single-spin Z perturbation excites S_tot = 0 -> 1 triplet sector
+        z_gate = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+        p_err, _ = heis.project_singlet_ancillas(apply_1q_gate(evolved, heis.P, 0, z_gate), circ)
+        self.assertLess(p_err, 0.35)
+
+        # 2. Odd-P Kramers degeneracy (Theta^2 = -1) & Wigner-Dyson CSE level repulsion under pure XYZ+DM exchange
+        cse = ExchangeSpinSimulator(num_data=7, num_ancillas=0, depth=6, interaction="xyz_dm", palindromic=True)
+        phases = cse.floquet_eigenphases(cse.sample_circuit(rng))
+        kramers_split = float(np.max(np.abs(phases[0::2] - phases[1::2])))
+        self.assertLess(kramers_split, 1e-12)
+        r_val = adjacent_gap_ratio(phases, kramers_doublets=True)
+        self.assertGreater(r_val, 0.55)
 
 
 if __name__ == "__main__":

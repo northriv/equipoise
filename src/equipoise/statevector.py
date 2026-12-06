@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-statevector.py — Non-Clifford XYZ Expander Scrambler & Multi-Basis Ancilla Syndrome Simulator.
+statevector.py — Pure-Exchange Zero-Field Floquet Spin Simulator (Heisenberg RVB, XYZ,
+Dzyaloshinskii-Moriya Kramers CSE) & Symmetry-Breaking Expander Syndrome Simulator.
 """
 
 from __future__ import annotations
@@ -195,3 +196,234 @@ class QuantumExpanderSimulator:
         else:
             u_rand = float(threshold_source(self.canonical_state_bytes(psi_scrambled)))
         return (u_rand < prob), prob, post
+
+
+def adjacent_gap_ratio(
+    levels: np.ndarray, *, periodic_2pi: bool = True, kramers_doublets: bool = False
+) -> float:
+    """
+    Computes the Oganesyan-Huse / Atas et al. mean adjacent level-spacing ratio `<r>`:
+      - Integrable (Poisson)                  : <r> ~= 0.3863
+      - Chaotic time-reversal even (AI / COE) : <r> ~= 0.5295
+      - Chaotic chiral / unitary (A / CUE)    : <r> ~= 0.5996
+      - Chaotic Kramers odd-spin (AII / CSE)  : <r> ~= 0.6744 (with `kramers_doublets=True`)
+    """
+    arr = np.asarray(levels)
+    vals = np.sort(np.angle(arr) if np.iscomplexobj(arr) else arr.astype(np.float64))
+    if kramers_doublets:
+        vals = vals[0::2]
+    if periodic_2pi:
+        spacings = np.diff(np.append(vals, vals[0] + 2.0 * math.pi))
+    else:
+        spacings = np.diff(vals)
+    spacings = spacings[spacings > 1e-11]
+    if len(spacings) < 2:
+        raise ValueError("Need at least 3 distinct levels to compute adjacent gap ratios")
+    ratios = np.minimum(spacings[:-1], spacings[1:]) / np.maximum(spacings[:-1], spacings[1:])
+    return float(np.mean(ratios))
+
+
+def _apply_2q_cols(mat: np.ndarray, p_tot: int, s1: int, s2: int, g: np.ndarray) -> np.ndarray:
+    """Applies a 2-spin gate `g` to sites `(s1, s2)` across all columns of `mat` (shape `(2^P, D)`)."""
+    d_cols = mat.shape[1]
+    t = mat.reshape((2,) * p_tot + (d_cols,))
+    m = np.moveaxis(t, (s1, s2), (0, 1)).reshape(4, -1)
+    return np.moveaxis((g @ m).reshape((2,) * p_tot + (d_cols,)), (0, 1), (s1, s2)).reshape(1 << p_tot, d_cols)
+
+
+class ExchangeSpinSimulator:
+    """
+    Zero-field (`B = 0`) pure 2-spin exchange Floquet simulator supporting:
+      - `"heisenberg"` : Isotropic SU(2) exchange `J (X X + Y Y + Z Z)` conserving `(S_tot^2, S_tot^z)`
+                         and evolving valence-bond dimers inside the Resonating Valence Bond (RVB)
+                         singlet subspace (`S_tot = 0`), immune to collective SU(2) field rotations.
+      - `"xyz"`        : Anisotropic symmetric exchange `J_x XX + J_y YY + J_z ZZ` conserving the
+                         Klein four-group `Z_2 x Z_2 = {I, prod X, prod Y, prod Z}` (realizing COE
+                         for `palindromic=True` and CUE for `palindromic=False` inside each sector).
+      - `"xyz_dm"`     : Symmetric `XYZ` + antisymmetric Dzyaloshinskii-Moriya spin-orbit exchange
+                         `D . (sigma_i x sigma_j)` (`B = 0`, Kramers time-reversal invariant; realizes
+                         exact Kramers doublets and Dyson CSE `<r> ~= 0.674` at odd `P` when `palindromic=True`).
+    """
+
+    _SX = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+    _SY = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+    _SZ = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+    _XX = np.kron(_SX, _SX)
+    _YY = np.kron(_SY, _SY)
+    _ZZ = np.kron(_SZ, _SZ)
+    _DMX = np.kron(_SY, _SZ) - np.kron(_SZ, _SY)
+    _DMY = np.kron(_SZ, _SX) - np.kron(_SX, _SZ)
+    _DMZ = np.kron(_SX, _SY) - np.kron(_SY, _SX)
+
+    def __init__(
+        self,
+        num_data: int = 4,
+        num_ancillas: int = 6,
+        depth: int = 8,
+        interaction: str = "heisenberg",
+        palindromic: bool = False,
+    ):
+        if num_data < 1 or num_ancillas < 0 or (num_ancillas % 2) != 0:
+            raise ValueError("Require num_data >= 1 and even num_ancillas >= 0")
+        p_tot = num_data + num_ancillas
+        if p_tot < 2 or p_tot > 18:
+            raise ValueError("Total spin count P must be in [2, 18]")
+        if depth < 1 or depth > 64:
+            raise ValueError("depth must be in [1, 64]")
+        if interaction not in ("heisenberg", "xyz", "xyz_dm"):
+            raise ValueError("interaction must be 'heisenberg', 'xyz', or 'xyz_dm'")
+
+        self.num_data = int(num_data)
+        self.num_ancillas = int(num_ancillas)
+        self.P = p_tot
+        self.depth = int(depth)
+        self.interaction = interaction
+        self.palindromic = bool(palindromic)
+
+    @staticmethod
+    def singlet_dimer_state(num_spins: int) -> np.ndarray:
+        """Constructs the product of spin-0 valence-bond singlets `(|01> - |10>)/sqrt(2)`."""
+        if num_spins == 0:
+            return np.array([1.0 + 0.0j], dtype=np.complex128)
+        if num_spins < 2 or (num_spins % 2) != 0:
+            raise ValueError("singlet_dimer_state requires an even number of spins >= 2")
+        dimer = np.array([0.0, 1.0, -1.0, 0.0], dtype=np.complex128) / math.sqrt(2.0)
+        state = dimer
+        for _ in range(num_spins // 2 - 1):
+            state = np.kron(state, dimer)
+        return state
+
+    @classmethod
+    def _bond_unitary(cls, interaction: str, params: np.ndarray) -> np.ndarray:
+        if interaction == "heisenberg":
+            j = float(params[0])
+            ep = np.exp(-1j * j)
+            c2, s2 = math.cos(2.0 * j), -1j * math.sin(2.0 * j)
+            g = np.array(
+                [
+                    [ep, 0.0, 0.0, 0.0],
+                    [0.0, np.conj(ep) * c2, np.conj(ep) * s2, 0.0],
+                    [0.0, np.conj(ep) * s2, np.conj(ep) * c2, 0.0],
+                    [0.0, 0.0, 0.0, ep],
+                ],
+                dtype=np.complex128,
+            )
+            return g
+        if interaction == "xyz":
+            jx, jy, jz = float(params[0]), float(params[1]), float(params[2])
+            ep = np.exp(-1j * (jx - jy + jz))
+            em = np.exp(-1j * (-jx + jy + jz))
+            fp = np.exp(-1j * (jx + jy - jz))
+            fm = np.exp(-1j * (-jx - jy - jz))
+            ce, se = 0.5 * (ep + em), 0.5 * (ep - em)
+            cf, sf = 0.5 * (fp + fm), 0.5 * (fp - fm)
+            return np.array(
+                [
+                    [ce, 0.0, 0.0, se],
+                    [0.0, cf, sf, 0.0],
+                    [0.0, sf, cf, 0.0],
+                    [se, 0.0, 0.0, ce],
+                ],
+                dtype=np.complex128,
+            )
+        jx, jy, jz, dx, dy, dz = (float(x) for x in params)
+        h_mat = (
+            jx * cls._XX
+            + jy * cls._YY
+            + jz * cls._ZZ
+            + dx * cls._DMX
+            + dy * cls._DMY
+            + dz * cls._DMZ
+        )
+        vals, vecs = np.linalg.eigh(h_mat)
+        return (vecs * np.exp(-1j * vals)) @ vecs.conj().T
+
+    def sample_circuit(self, rng: np.random.Generator) -> list[list[Tuple[int, int, np.ndarray]]]:
+        """Samples zero-field 2-spin exchange layers (palindromically symmetrized if `palindromic=True`)."""
+        base_layers: list[list[Tuple[int, int, np.ndarray]]] = []
+        for _ in range(self.depth):
+            perm = rng.permutation(self.P)
+            bonds: list[Tuple[int, int, np.ndarray]] = []
+            for k in range(self.P // 2):
+                u, v = int(perm[2 * k]), int(perm[2 * k + 1])
+                if self.interaction == "heisenberg":
+                    pars = rng.uniform(0.2, 1.2, size=1)
+                elif self.interaction == "xyz":
+                    pars = rng.uniform(0.2, 1.1, size=3)
+                else:
+                    pars = np.concatenate([rng.uniform(0.2, 0.9, size=3), rng.uniform(-0.6, 0.6, size=3)])
+                bonds.append((u, v, self._bond_unitary(self.interaction, pars)))
+            base_layers.append(bonds)
+        if not self.palindromic:
+            return base_layers
+        mirror = [list(reversed(bonds)) for bonds in reversed(base_layers)]
+        return base_layers + mirror
+
+    def evolve_state(self, psi: np.ndarray, circuit, *, inverse: bool = False) -> np.ndarray:
+        out = np.asarray(psi, dtype=np.complex128).copy()
+        if out.shape != (1 << self.P,):
+            raise ValueError(f"psi must have shape ({1 << self.P},)")
+        if not inverse:
+            for bonds in circuit:
+                for u, v, g in bonds:
+                    out = apply_2q_gate(out, self.P, u, v, g)
+        else:
+            for bonds in reversed(circuit):
+                for u, v, g in reversed(bonds):
+                    out = apply_2q_gate(out, self.P, u, v, g.conj().T)
+        return out
+
+    def forward_with_singlet_ancillas(self, psi_data: np.ndarray, circuit) -> np.ndarray:
+        """Couples `psi_data` with `num_ancillas // 2` spin-0 singlet dimers and evolves under pure exchange."""
+        d_arr = np.asarray(psi_data, dtype=np.complex128)
+        if d_arr.shape != (1 << self.num_data,) or abs(float(np.linalg.norm(d_arr)) - 1.0) > 1e-9:
+            raise ValueError("psi_data must be a unit-normalized statevector of length 2**num_data")
+        anc_singlet = self.singlet_dimer_state(self.num_ancillas)
+        psi_init = np.kron(d_arr, anc_singlet)
+        return self.evolve_state(psi_init, circuit, inverse=False)
+
+    def project_singlet_ancillas(self, psi_evolved: np.ndarray, circuit) -> Tuple[float, np.ndarray]:
+        """Time-reverses `circuit` and projects ancilla pairs back onto the spin-0 singlet dimer product."""
+        psi_back = self.evolve_state(psi_evolved, circuit, inverse=True)
+        grid = psi_back.reshape(1 << self.num_data, 1 << self.num_ancillas)
+        anc_singlet = self.singlet_dimer_state(self.num_ancillas)
+        amps = grid @ np.conj(anc_singlet)
+        prob = float(np.sum(np.abs(amps) ** 2))
+        post = amps / math.sqrt(prob) if prob > 1e-300 else np.zeros(1 << self.num_data, dtype=np.complex128)
+        return prob, post
+
+    def floquet_eigenphases(self, circuit, *, resolve_symmetry: bool = True) -> np.ndarray:
+        """
+        Computes Floquet eigenphases (in `(-pi, pi]`), automatically projecting onto an irreducible
+        global parity / magnetization block when `resolve_symmetry=True` so symmetry degeneracies
+        do not mask Wigner-Dyson level repulsion.
+        """
+        if self.P > 12:
+            raise ValueError("Exact Floquet diagonalization requires P <= 12")
+        dim = 1 << self.P
+        if not resolve_symmetry or self.interaction == "xyz_dm":
+            basis = np.eye(dim, dtype=np.complex128)
+        elif self.interaction == "xyz" and (self.P % 2) == 0:
+            # Project onto Klein Z_2 x Z_2 sector (prod Z = +1, prod X = +1) of dimension 2^(P - 2).
+            idx = np.arange(dim)
+            mask = dim - 1
+            reps = idx[(np.bitwise_count(idx) % 2 == 0) & (idx < (idx ^ mask))]
+            basis = np.zeros((dim, len(reps)), dtype=np.complex128)
+            inv_s2 = 1.0 / math.sqrt(2.0)
+            for col, x in enumerate(reps):
+                basis[x, col] = inv_s2
+                basis[x ^ mask, col] = inv_s2
+        else:
+            # Project onto fixed S_tot^z = P // 2 (and spin-flip even if P is even)
+            idx = np.arange(dim)
+            reps = idx[np.bitwise_count(idx) == (self.P // 2)]
+            basis = np.zeros((dim, len(reps)), dtype=np.complex128)
+            for col, x in enumerate(reps):
+                basis[x, col] = 1.0
+
+        evolved = basis.copy()
+        for bonds in circuit:
+            for u, v, g in bonds:
+                evolved = _apply_2q_cols(evolved, self.P, u, v, g)
+        u_sec = basis.conj().T @ evolved
+        return np.sort(np.angle(np.linalg.eigvals(u_sec)))
