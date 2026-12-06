@@ -189,9 +189,13 @@ class TestEquipoisePackage(unittest.TestCase):
             self.assertTrue(np.array_equal(u2, x_joint))
             self.assertTrue(np.array_equal(post1, post2))
 
-            # Split 2-stage partial measurement vs reversed 2-stage measurement
-            _, mid_a = sim5.measure_z(tab, [0, 2], coin_source=(perm, c_mask))
-            _, mid_b = sim5.measure_z(tab, [2, 0], coin_source=(perm, c_mask))
+            # Split 2-stage partial measurement (separate stateless calls) vs reversed 2-stage measurement
+            b_s1, mid_a = sim5.measure_z(tab, [0], coin_source=(perm, c_mask))
+            b_s2, mid_a = sim5.measure_z(mid_a, [2], coin_source=(perm, c_mask))
+            b_r1, mid_b = sim5.measure_z(tab, [2], coin_source=(perm, c_mask))
+            b_r2, mid_b = sim5.measure_z(mid_b, [0], coin_source=(perm, c_mask))
+            self.assertEqual((int(b_s1[0]), int(b_s2[0])), (int(x_joint[0]), int(x_joint[2])))
+            self.assertEqual((int(b_r2[0]), int(b_r1[0])), (int(x_joint[0]), int(x_joint[2])))
             self.assertTrue(np.array_equal(mid_a, mid_b))
 
         # 2. Exhaustive TV == 0 Born rule check over all c_mask in {0, 1}^4

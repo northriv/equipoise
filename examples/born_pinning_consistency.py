@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import itertools
+import time
 
 import numpy as np
 
@@ -98,6 +99,26 @@ def main() -> None:
             z0_after = int(affine_flag_born_pin(bell2_bob_h, perm=perm2, c_mask=[c0, c1])[0])
             flips += int(z0_before != z0_after)
     print(f"\n3. Bell non-locality boundary on |Phi+>: Alice Z_0 flipped on {flips}/8 keys under Bob H_1")
+
+    # 4. O(P^3) total trajectory check at P = 144 qubits (all 144 sequential Z collapses in one O(P^3) pass)
+    sim144 = SymplecticCliffordSimulator(num_data=16, num_syndrome=128)
+    enc144 = sim144.encode_with_ancillas(sim144.bell_pairs_tableau(16), sim144.sample_clifford_circuit(rng))
+    perm144 = rng.permutation(144)
+    c144 = rng.integers(0, 2, size=144, dtype=np.uint8)
+    ord144_a = rng.permutation(144)
+    ord144_b = rng.permutation(144)
+
+    t0 = time.perf_counter()
+    bits144_a, post144_a = sim144.measure_z(enc144, ord144_a, coin_source=(perm144, c144))
+    dt_ms = 1e3 * (time.perf_counter() - t0)
+    bits144_b, post144_b = sim144.measure_z(enc144, ord144_b, coin_source=(perm144, c144))
+    u144_a, u144_b = np.empty(144, dtype=np.uint8), np.empty(144, dtype=np.uint8)
+    u144_a[ord144_a] = bits144_a
+    u144_b[ord144_b] = bits144_b
+    print(
+        f"\n4. 144-qubit full sequential Z trajectory (O(P^3) total): {dt_ms:.1f} ms, "
+        f"order_invariant={np.array_equal(u144_a, u144_b) and np.array_equal(post144_a, post144_b)}"
+    )
 
 
 if __name__ == "__main__":

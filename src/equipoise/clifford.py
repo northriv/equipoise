@@ -171,6 +171,89 @@ def affine_flag_born_pin(
     return _affine_flag_from_canonical_rref(G_c, s_c, perm_arr, c_arr)
 
 
+def _measure_single_z_rref_o_n2(
+    G_c: np.ndarray, s_c: np.ndarray, piv_cols: np.ndarray, q: int, coin_bit: int
+) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Updates canonical RREF `(G_c, s_c, piv_cols)` under projective Z_q measurement in O(n^2) worst-case time
+    (and O(log n) time when Z_q is deterministic), avoiding O(n^3) full RREF recomputation per step.
+    """
+    n = G_c.shape[0]
+    anticomm = np.flatnonzero(G_c[:, q])
+    if len(anticomm) == 0:
+        # In canonical RREF, +-Z_q in S_Z appears directly as the unique unit pivot row at column n + q.
+        r_det = int(np.searchsorted(piv_cols, n + q))
+        return int(s_c[r_det]), G_c, s_c, piv_cols
+
+    bit = int(coin_bit) & 1
+    G = G_c.copy()
+    s = s_c.copy()
+    piv = int(anticomm[-1])  # Largest X-pivot among anticommuting rows preserves all other X-pivots.
+    if len(anticomm) > 1:
+        others = anticomm[:-1]
+        wp, sp = G[piv], int(s[piv])
+        gs = np.sum(_pauli_g_phase_rows(G[others, :n], G[others, n:], wp[:n], wp[n:]), axis=1)
+        s[others] ^= np.uint8(sp) ^ (((gs & 3) == 2).astype(np.uint8))
+        G[others] ^= wp[None, :]
+
+    keep = np.ones(n, dtype=bool)
+    keep[piv] = False
+    G_rem = G[keep]
+    s_rem = s[keep]
+    piv_rem = piv_cols[keep]
+
+    pos_zq = int(np.searchsorted(piv_rem, n + q))
+    displaced = pos_zq < (n - 1) and int(piv_rem[pos_zq]) == (n + q)
+
+    # Eliminate column n + q using new stabilizer (0 | e_q | bit); X_q == 0 in all G_rem so g-phase == 0.
+    has_zq = np.flatnonzero(G_rem[:, n + q])
+    if len(has_zq) > 0:
+        s_rem[has_zq] ^= np.uint8(bit)
+        G_rem[has_zq, n + q] = 0
+
+    new_z_row = np.zeros(2 * n, dtype=np.uint8)
+    new_z_row[n + q] = 1
+    new_z_s = np.uint8(bit)
+
+    if not displaced:
+        G_out = np.insert(G_rem, pos_zq, new_z_row, axis=0)
+        s_out = np.insert(s_rem, pos_zq, new_z_s, axis=0)
+        piv_out = np.insert(piv_rem, pos_zq, n + q)
+        return bit, G_out, s_out, piv_out
+
+    # At most one pure-Z row had its leading 1 at n + q; re-reduce it against pure-Z pivots in O(n^2).
+    d_vec = G_rem[pos_zq].copy()
+    d_s = int(s_rem[pos_zq])
+    G_other = np.delete(G_rem, pos_zq, axis=0)
+    s_other = np.delete(s_rem, pos_zq, axis=0)
+    piv_other = np.delete(piv_rem, pos_zq)
+
+    ins1 = int(np.searchsorted(piv_other, n + q))
+    G_other = np.insert(G_other, ins1, new_z_row, axis=0)
+    s_other = np.insert(s_other, ins1, new_z_s, axis=0)
+    piv_other = np.insert(piv_other, ins1, n + q)
+
+    z_start = int(np.searchsorted(piv_other, n))
+    for r in range(z_start, len(piv_other)):
+        p_col = int(piv_other[r])
+        if d_vec[p_col] == 1:
+            d_s ^= int(s_other[r])
+            d_vec ^= G_other[r]
+
+    new_piv = int(np.argmax(d_vec))
+    elim = np.flatnonzero(G_other[:, new_piv])
+    if len(elim) > 0:
+        gs = np.sum(_pauli_g_phase_rows(G_other[elim, :n], G_other[elim, n:], d_vec[:n], d_vec[n:]), axis=1)
+        s_other[elim] ^= np.uint8(d_s) ^ (((gs & 3) == 2).astype(np.uint8))
+        G_other[elim] ^= d_vec[None, :]
+
+    ins2 = int(np.searchsorted(piv_other, new_piv))
+    G_out = np.insert(G_other, ins2, d_vec, axis=0)
+    s_out = np.insert(s_other, ins2, np.uint8(d_s), axis=0)
+    piv_out = np.insert(piv_other, ins2, new_piv)
+    return bit, G_out, s_out, piv_out
+
+
 class SymplecticCliffordSimulator:
     """
     Aaronson-Gottesman-style binary symplectic stabilizer simulator (`F_2^{P x (2P+1)}`;
@@ -339,9 +422,12 @@ class SymplecticCliffordSimulator:
         | None = None,
     ) -> Tuple[int | np.ndarray, np.ndarray]:
         """
-        Projectively measures `qubits` in the computational Z basis on an n-qubit stabilizer tableau.
+        Projectively measures `qubits` in the computational Z basis on an n-qubit stabilizer tableau
+        in O(n^3) total time across an entire P-qubit trajectory (O(n^3) initial RREF/pin + O(n^2)
+        incremental canonical-RREF update per random collapse, O(log n) per deterministic readout).
 
-        - `coin_source = (perm, c_mask)`: order- and history-invariant affine-flag Born pinning.
+        - `coin_source = (perm, c_mask)`: order- and history-invariant affine-flag Born pinning
+          (requires a fixed coordinate priority `perm` independent of the measurement order `qubits`).
         - `coin_source = callable(canon_rref_bytes, qubit) -> bit`: per-step canonical-RREF hash callback.
         - `coin_source = np.random.Generator`: standard i.i.d. Born sampling.
         - `coin_source = None`: deterministic-only mode (raises ValueError if outcome is random).
@@ -350,6 +436,7 @@ class SymplecticCliffordSimulator:
             raise TypeError("tableau must be a 2D integer numpy.ndarray")
         n = tableau.shape[0]
         G_c, s_c = cls.validate_tableau(tableau, n)
+        piv_cols = np.argmax(G_c, axis=1)
 
         scalar_query = isinstance(qubits, (int, np.integer)) and not isinstance(qubits, bool)
         q_list = [int(qubits)] if scalar_query else [int(q) for q in qubits]
@@ -358,6 +445,7 @@ class SymplecticCliffordSimulator:
                 raise ValueError(f"Measured qubit {q} out of range [0, {n})")
 
         flag_mode = isinstance(coin_source, tuple)
+        x_star_pinned: np.ndarray | None = None
         if flag_mode:
             if len(coin_source) != 2:
                 raise ValueError("Tuple coin_source must be (perm, c_mask)")
@@ -368,42 +456,30 @@ class SymplecticCliffordSimulator:
             c_arr = np.zeros(n, dtype=np.uint8) if cmask_in is None else np.asarray(cmask_in, dtype=np.uint8)
             if c_arr.shape != (n,) or np.any((c_arr != 0) & (c_arr != 1)):
                 raise ValueError(f"c_mask must be a 1D binary array of length {n}")
+            # By Chernoff subset consistency (x*(A') == x*(A)), a single O(n^3) evaluation suffices for all steps!
+            x_star_pinned = _affine_flag_from_canonical_rref(G_c, s_c, perm_arr, c_arr)
 
         outcomes = np.empty(len(q_list), dtype=np.uint8)
-        id_perm = np.arange(n, dtype=np.int64)
-        zero_c = np.zeros(n, dtype=np.uint8)
-
         for idx, q in enumerate(q_list):
-            anticomm = np.flatnonzero(G_c[:, q])
-            if len(anticomm) == 0:
-                # Outcome is strictly deterministic across all x in A_psi.
-                det_bit = int(_affine_flag_from_canonical_rref(G_c, s_c, id_perm, zero_c)[q])
+            if not np.any(G_c[:, q]):
+                det_bit, G_c, s_c, piv_cols = _measure_single_z_rref_o_n2(G_c, s_c, piv_cols, q, 0)
                 outcomes[idx] = det_bit
                 continue
 
             if flag_mode:
-                bit = int(_affine_flag_from_canonical_rref(G_c, s_c, perm_arr, c_arr)[q])
+                assert x_star_pinned is not None
+                coin_bit = int(x_star_pinned[q])
             elif isinstance(coin_source, np.random.Generator):
-                bit = int(coin_source.integers(0, 2))
+                coin_bit = int(coin_source.integers(0, 2))
             elif callable(coin_source):
                 packed = cls.pack_tableau(np.hstack([G_c, s_c[:, None]]))
-                bit = int(coin_source(packed, q)) & 1
+                coin_bit = int(coin_source(packed, q)) & 1
             elif coin_source is None:
                 raise ValueError(f"Qubit {q} has non-deterministic Z outcome and coin_source is None")
             else:
                 raise TypeError("Unsupported coin_source type")
 
-            piv = int(anticomm[0])
-            wp, sp = G_c[piv].copy(), int(s_c[piv])
-            others = anticomm[1:]
-            if len(others) > 0:
-                gs = np.sum(_pauli_g_phase_rows(G_c[others, :n], G_c[others, n:], wp[:n], wp[n:]), axis=1)
-                s_c[others] ^= np.uint8(sp) ^ (((gs & 3) == 2).astype(np.uint8))
-                G_c[others] ^= wp[None, :]
-            G_c[piv] = 0
-            G_c[piv, n + q] = 1
-            s_c[piv] = np.uint8(bit)
-            G_c, s_c = canonicalize_stabilizer_rref(G_c, s_c, n)
+            bit, G_c, s_c, piv_cols = _measure_single_z_rref_o_n2(G_c, s_c, piv_cols, q, coin_bit)
             outcomes[idx] = bit
 
         post_tab = np.hstack([G_c, s_c[:, None]])
