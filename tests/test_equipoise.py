@@ -17,6 +17,8 @@ from equipoise import (
     VERSOR_ORDER,
     ExchangeSpinSimulator,
     FiniteUnitaryMeshM13,
+    KitaevHoneycombModel,
+    KitaevToricCode,
     QuantumExpanderSimulator,
     SymplecticCliffordSimulator,
     Versor,
@@ -300,6 +302,60 @@ class TestEquipoisePackage(unittest.TestCase):
             sim_u = ExchangeSpinSimulator(num_data=p_test, num_ancillas=0, depth=4, interaction=inter, palindromic=True)
             u_sec = sim_u.floquet_operator(sim_u.sample_circuit(rng), resolve_symmetry=True)
             self.assertLess(float(np.linalg.norm(u_sec.conj().T @ u_sec - np.eye(u_sec.shape[0]))), 1e-12)
+
+    def test_kitaev_toric_code_and_honeycomb_nonabelian_phases(self):
+        rng = np.random.default_rng(2006)
+
+        # 1. Abelian Z_2 Toric Code: closed-loop Born pinning, e-m braiding (-1), and Kitaev-Preskill S_topo = -1
+        tc = KitaevToricCode(lx=6, ly=6)
+        for sx in (0, 1):
+            for sy in (0, 1):
+                gs = tc.ground_state_tableau(logical_basis="Z", sector=(sx, sy))
+                loop = tc.sample_closed_loop_config(
+                    gs, perm=rng.permutation(tc.P), c_mask=rng.integers(0, 2, size=tc.P, dtype=np.uint8)
+                )
+                closed, wind = tc.verify_closed_loop_config(loop)
+                self.assertTrue(closed)
+                self.assertEqual(wind, (sx, sy))
+
+        gs0 = tc.ground_state_tableau(logical_basis="Z", sector=(0, 0))
+        self.assertEqual(tc.kitaev_preskill_topological_entropy(gs0), -1)
+        m_pair = tc.apply_m_string(gs0, [tc.h_link(1, 2), tc.h_link(1, 3)])
+        stars, plaqs = tc.syndromes(m_pair)
+        self.assertTrue(np.all(stars == 1))
+        self.assertEqual(int(np.sum(plaqs == -1)), 2)
+        z_loop = np.zeros(tc.P, dtype=np.uint8)
+        z_loop[tc.plaquette_links(1, 1)] = 1
+        zeros = np.zeros(tc.P, dtype=np.uint8)
+        self.assertEqual(tc.pauli_expectation(gs0, zeros, z_loop), 1)
+        self.assertEqual(tc.pauli_expectation(m_pair, zeros, z_loop), -1)
+
+        # 2. Exact 2^8 spin-space vs Majorana cross-check on 2x2 honeycomb torus
+        hc8 = KitaevHoneycombModel(2, 2, jx=1.0, jy=0.9, jz=1.1, kappa=0.22)
+        e_spin, e_maj, comm_err = hc8.exact_spin_flux_free_check()
+        self.assertLess(comm_err, 1e-13)
+        self.assertAlmostEqual(e_spin, e_maj, places=12)
+
+        # 3. Chern numbers & pi-flux Majorana zero modes (static & zero-field chiral 3-step Floquet)
+        hc_a = KitaevHoneycombModel(12, 12, jx=1.0, jy=1.0, jz=2.5, kappa=0.25)
+        hc_b = KitaevHoneycombModel(12, 12, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
+        self.assertEqual(hc_a.chern_number(nk=21), 0)
+        self.assertEqual(hc_b.chern_number(nk=21), -1)
+        self.assertEqual(hc_b.chern_number(nk=21, floquet_tau=0.35, floquet_order="xyz"), -1)
+        self.assertEqual(hc_b.chern_number(nk=21, floquet_tau=0.35, floquet_order="zyx"), 1)
+
+        u_va = hc_a.insert_vortex_pair(hc_a.uniform_flux_bonds(), (2, 2), (2, 8))
+        u_vb = hc_b.insert_vortex_pair(hc_b.uniform_flux_bonds(), (2, 2), (2, 8))
+        self.assertGreater(float(np.min(np.abs(hc_a.majorana_spectrum(u_va)))), 0.4)
+        self.assertLess(float(np.min(np.abs(hc_b.majorana_spectrum(u_vb)))), 1e-3)
+
+        # 4. Microscopic Kato 4-vortex non-Abelian Ising braiding on 12x12 honeycomb torus
+        zm4, o12, o23 = hc_b.braid_four_vortices_kato(kappa=0.25, n_interp=5)
+        self.assertLess(float(np.linalg.norm(o12.T @ o12 - np.eye(4))), 1e-12)
+        self.assertLess(float(np.linalg.norm(o23.T @ o23 - np.eye(4))), 1e-12)
+        self.assertAlmostEqual(float(np.linalg.det(o12)), 1.0, places=11)
+        # Non-Abelian braid holonomies strictly do not commute (||[O_12, O_23]||_F ~= sqrt(6) > 2.0)
+        self.assertGreater(float(np.linalg.norm(o12 @ o23 - o23 @ o12)), 1.9)
 
 
 if __name__ == "__main__":

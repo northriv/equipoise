@@ -1,0 +1,688 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+"""
+kitaev.py — Abelian Z_2 Kitaev Toric Code (Stabilizer) & (Non-)Abelian Kitaev Honeycomb Spin Liquid.
+
+Provides:
+  1. `KitaevToricCode`      : Exact Pauli stabilizer realization on an `Lx x Ly` torus (`P = 2 Lx Ly`
+                              link spins), featuring closed-loop condensate sampling via `affine_flag_born_pin`
+                              (`TV == 0`), Abelian `e`-`m` mutual braiding (`-1`), and exact Kitaev-Preskill
+                              topological entanglement entropy (`S_topo = -1` bit = `-ln 2`).
+  2. `KitaevHoneycombModel` : Static (`H_K + H_kappa`) and zero-field chiral 3-step 2-spin Floquet
+                              (`U_z U_y U_x`) Kitaev honeycomb spin-1/2 models across Abelian (`nu = 0`)
+                              and Non-Abelian Ising anyon (`nu = +-1`) phases, including pi-flux vison
+                              Majorana zero modes, microscopic Kato adiabatic 4-vortex non-Abelian braiding,
+                              and exact `2^P` spin-space vs `P x P` Majorana cross-checks.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Sequence, Tuple
+
+import numpy as np
+
+from .clifford import (
+    SymplecticCliffordSimulator,
+    _pauli_g_phase_rows,
+    affine_flag_born_pin,
+    canonicalize_stabilizer_rref,
+)
+
+
+def _gf2_rank(mat: np.ndarray) -> int:
+    a = mat.astype(np.uint8, copy=True)
+    m, n = a.shape
+    r = 0
+    for col in range(n):
+        if r >= m:
+            break
+        nz = np.flatnonzero(a[r:, col])
+        if len(nz) == 0:
+            continue
+        sw = r + int(nz[0])
+        if sw != r:
+            a[[r, sw]] = a[[sw, r]]
+        elim = np.flatnonzero(a[:, col])
+        elim = elim[elim != r]
+        if len(elim) > 0:
+            a[elim] ^= a[r]
+        r += 1
+    return r
+
+
+class KitaevToricCode:
+    """
+    Kitaev's Abelian `Z_2` Toric Code `H = -J_e sum_v A_v - J_m sum_p B_p` on an `Lx x Ly` square torus
+    (`P = 2 * Lx * Ly` link spins), represented exactly in the Pauli stabilizer formalism.
+    """
+
+    def __init__(self, lx: int = 6, ly: int = 6):
+        if lx < 2 or ly < 2:
+            raise ValueError("Toric code torus dimensions (lx, ly) must each be >= 2")
+        self.lx = int(lx)
+        self.ly = int(ly)
+        self.P = 2 * self.lx * self.ly
+
+    def h_link(self, x: int, y: int) -> int:
+        """Index of the horizontal link outgoing right from vertex `(x, y)`."""
+        return 2 * (((x % self.lx) * self.ly) + (y % self.ly))
+
+    def v_link(self, x: int, y: int) -> int:
+        """Index of the vertical link outgoing up from vertex `(x, y)`."""
+        return 2 * (((x % self.lx) * self.ly) + (y % self.ly)) + 1
+
+    def star_links(self, x: int, y: int) -> List[int]:
+        return [self.h_link(x, y), self.h_link(x - 1, y), self.v_link(x, y), self.v_link(x, y - 1)]
+
+    def plaquette_links(self, x: int, y: int) -> List[int]:
+        return [self.h_link(x, y), self.v_link(x + 1, y), self.h_link(x, y + 1), self.v_link(x, y)]
+
+    def ground_state_tableau(
+        self, *, logical_basis: str = "Z", sector: Tuple[int, int] = (0, 0)
+    ) -> np.ndarray:
+        """
+        Constructs the canonical RREF stabilizer tableau of one of the 4 topological torus ground states:
+          - `logical_basis="Z"`: simultaneous eigenstate of non-contractible direct Z-loops `(W_x^Z, W_y^Z)`
+          - `logical_basis="X"`: simultaneous eigenstate of non-contractible dual X-loops `(W_x^X, W_y^X)`
+        with eigenvalues `((-1)**sector[0], (-1)**sector[1])`.
+        """
+        if logical_basis not in ("Z", "X"):
+            raise ValueError("logical_basis must be 'Z' or 'X'")
+        sx, sy = int(sector[0]) & 1, int(sector[1]) & 1
+        P = self.P
+        G = np.zeros((P, 2 * P), dtype=np.uint8)
+        s = np.zeros(P, dtype=np.uint8)
+        row = 0
+
+        for x in range(self.lx):
+            for y in range(self.ly):
+                if x == self.lx - 1 and y == self.ly - 1:
+                    continue
+                for q in self.star_links(x, y):
+                    G[row, q] = 1
+                row += 1
+
+        for x in range(self.lx):
+            for y in range(self.ly):
+                if x == self.lx - 1 and y == self.ly - 1:
+                    continue
+                for q in self.plaquette_links(x, y):
+                    G[row, P + q] = 1
+                row += 1
+
+        if logical_basis == "Z":
+            for x in range(self.lx):
+                G[row, P + self.h_link(x, 0)] = 1
+            s[row] = sx
+            row += 1
+            for y in range(self.ly):
+                G[row, P + self.v_link(0, y)] = 1
+            s[row] = sy
+        else:
+            for x in range(self.lx):
+                G[row, self.v_link(x, 0)] = 1
+            s[row] = sx
+            row += 1
+            for y in range(self.ly):
+                G[row, self.h_link(0, y)] = 1
+            s[row] = sy
+
+        G_c, s_c = canonicalize_stabilizer_rref(G, s, P)
+        return np.hstack([G_c, s_c[:, None]])
+
+    def pauli_expectation(self, tableau: np.ndarray, x_ops: np.ndarray, z_ops: np.ndarray) -> int:
+        """
+        Computes the exact expectation value `(+1, -1, or 0)` of a Hermitian Pauli string `(x_ops, z_ops)`
+        with zero overall `i` phase (`x_ops . z_ops == 0 mod 2`, e.g., pure-X or pure-Z loop/star/plaquette).
+        """
+        P = self.P
+        xe = np.asarray(x_ops, dtype=np.uint8)
+        ze = np.asarray(z_ops, dtype=np.uint8)
+        if int(np.sum(xe & ze) & 1) != 0:
+            raise ValueError("pauli_expectation requires a Hermitian Pauli string with even Y weight")
+        G_c, s_c = SymplecticCliffordSimulator.validate_tableau(tableau, P)
+        anti = ((G_c[:, :P] @ ze) ^ (G_c[:, P:] @ xe)) & 1
+        if np.any(anti != 0):
+            return 0
+        # Decompose `(xe | ze)` in canonical RREF rows via unique pivot columns.
+        rem_x = xe.copy()
+        rem_z = ze.copy()
+        acc_x = np.zeros(P, dtype=np.uint8)
+        acc_z = np.zeros(P, dtype=np.uint8)
+        acc_s = 0
+        for r in range(P):
+            row_vec = G_c[r]
+            piv = int(np.argmax(row_vec))
+            bit = rem_x[piv] if piv < P else rem_z[piv - P]
+            if bit:
+                gs = int(np.sum(_pauli_g_phase_rows(acc_x, acc_z, row_vec[:P], row_vec[P:])))
+                acc_s ^= int(s_c[r]) ^ int((gs & 3) == 2)
+                acc_x ^= row_vec[:P]
+                acc_z ^= row_vec[P:]
+                rem_x ^= row_vec[:P]
+                rem_z ^= row_vec[P:]
+        return -1 if acc_s else 1
+
+    def apply_e_string(self, tableau: np.ndarray, direct_links: Sequence[int]) -> np.ndarray:
+        """Applies `prod_{l in direct_links} sigma_l^z`, creating/moving `e`-charges at path endpoints."""
+        x_ops = np.zeros(self.P, dtype=np.uint8)
+        z_ops = np.zeros(self.P, dtype=np.uint8)
+        for q in direct_links:
+            z_ops[int(q)] ^= 1
+        return SymplecticCliffordSimulator.apply_pauli_operator(tableau, x_ops, z_ops)
+
+    def apply_m_string(self, tableau: np.ndarray, dual_crossed_links: Sequence[int]) -> np.ndarray:
+        """Applies `prod_{l in dual_crossed_links} sigma_l^x`, creating/moving `m`-vortices on the dual lattice."""
+        x_ops = np.zeros(self.P, dtype=np.uint8)
+        z_ops = np.zeros(self.P, dtype=np.uint8)
+        for q in dual_crossed_links:
+            x_ops[int(q)] ^= 1
+        return SymplecticCliffordSimulator.apply_pauli_operator(tableau, x_ops, z_ops)
+
+    def syndromes(self, tableau: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Returns `(star_A_eigenvalues, plaquette_B_eigenvalues)` as `(lx, ly)` arrays in `{+1, -1}`."""
+        stars = np.zeros((self.lx, self.ly), dtype=np.int8)
+        plaqs = np.zeros((self.lx, self.ly), dtype=np.int8)
+        zeros = np.zeros(self.P, dtype=np.uint8)
+        for x in range(self.lx):
+            for y in range(self.ly):
+                xs = np.zeros(self.P, dtype=np.uint8)
+                xs[self.star_links(x, y)] = 1
+                stars[x, y] = self.pauli_expectation(tableau, xs, zeros)
+                zp = np.zeros(self.P, dtype=np.uint8)
+                zp[self.plaquette_links(x, y)] = 1
+                plaqs[x, y] = self.pauli_expectation(tableau, zeros, zp)
+        return stars, plaqs
+
+    def sample_closed_loop_config(
+        self,
+        tableau: np.ndarray,
+        *,
+        perm: Sequence[int] | np.ndarray | None = None,
+        c_mask: Sequence[int] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Samples a Z-basis closed-loop configuration from Kitaev's loop condensate via `affine_flag_born_pin`."""
+        return affine_flag_born_pin(tableau, perm=perm, c_mask=c_mask)
+
+    def verify_closed_loop_config(self, bits: np.ndarray) -> Tuple[bool, Tuple[int, int]]:
+        """
+        Checks that a Z-basis bitstring `bits` has zero `Z_2` flux on all `Lx * Ly` plaquettes
+        (`sum_{l in p} bits[l] == 0 mod 2`, i.e., forms closed dual loops) and returns `(is_closed, (w_x, w_y))`.
+        """
+        b = np.asarray(bits, dtype=np.uint8)
+        for x in range(self.lx):
+            for y in range(self.ly):
+                if int(np.sum(b[self.plaquette_links(x, y)]) & 1) != 0:
+                    return False, (0, 0)
+        wx = int(np.sum([b[self.h_link(x, 0)] for x in range(self.lx)]) & 1)
+        wy = int(np.sum([b[self.v_link(0, y)] for y in range(self.ly)]) & 1)
+        return True, (wx, wy)
+
+    @staticmethod
+    def entanglement_entropy_bits(tableau: np.ndarray, region: Sequence[int]) -> int:
+        """
+        Exact bipartite von Neumann entanglement entropy `S_2(R)` (in base-2 bits) of a stabilizer state:
+        `S_2(R) = rank_{F_2}(G_{complement(R)}) + |R| - P`.
+        """
+        P = tableau.shape[0]
+        G_c, _ = SymplecticCliffordSimulator.validate_tableau(tableau, P)
+        reg_set = {int(q) for q in region}
+        comp = [q for q in range(P) if q not in reg_set]
+        if len(comp) == 0 or len(reg_set) == 0:
+            return 0
+        cols = comp + [P + q for q in comp]
+        return _gf2_rank(G_c[:, cols]) + len(reg_set) - P
+
+    def kitaev_preskill_topological_entropy(self, tableau: np.ndarray) -> int:
+        """
+        Computes the exact Kitaev-Preskill disk tripartition topological entanglement entropy
+        `S_topo = S(A) + S(B) + S(C) - S(AB) - S(BC) - S(CA) + S(ABC)` in bits (`-1` for `Z_2` topological order).
+        Requires `lx >= 6` and `ly >= 6` so the disk `ABC` does not wrap around the torus.
+        """
+        if self.lx < 6 or self.ly < 6:
+            raise ValueError("Kitaev-Preskill contractible disk tripartition requires lx >= 6 and ly >= 6")
+        reg_a: List[int] = []
+        reg_b: List[int] = []
+        reg_c: List[int] = []
+        x_lo, x_hi = 1.0, float(self.lx) - 1.5
+        y_lo, y_hi = 1.0, float(self.ly) - 1.5
+        x_mid = 0.5 * (x_lo + x_hi) + 0.05
+        y_mid = 0.5 * (y_lo + y_hi) + 0.05
+        for x in range(self.lx):
+            for y in range(self.ly):
+                for q, mx, my in [
+                    (self.h_link(x, y), x + 0.5, float(y)),
+                    (self.v_link(x, y), float(x), y + 0.5),
+                ]:
+                    if x_lo <= mx <= x_hi and y_lo <= my <= y_hi:
+                        if my < y_mid:
+                            reg_a.append(q)
+                        elif mx < x_mid:
+                            reg_b.append(q)
+                        else:
+                            reg_c.append(q)
+        s = self.entanglement_entropy_bits
+        return (
+            s(tableau, reg_a)
+            + s(tableau, reg_b)
+            + s(tableau, reg_c)
+            - s(tableau, reg_a + reg_b)
+            - s(tableau, reg_b + reg_c)
+            - s(tableau, reg_c + reg_a)
+            + s(tableau, reg_a + reg_b + reg_c)
+        )
+
+
+class KitaevHoneycombModel:
+    """
+    Kitaev's spin-1/2 honeycomb compass model (`Ann. Phys. 321, 2 (2006)`) on an `L1 x L2` torus
+    (`P = 2 * L1 * L2` spins):
+      `H = -sum_{alpha in {x,y,z}} J_alpha sum_{<ij>_alpha} sigma_i^alpha sigma_j^alpha`
+      `    - kappa sum_{<<ijk>>} sigma_i^alpha sigma_j^gamma sigma_k^beta`
+    together with zero-field (`B = 0`, `kappa = 0`) 3-step Floquet 2-spin exchange evolution
+    `U_F = U_z(tau) U_y(tau) U_x(tau)`.
+
+    Supports both Abelian (`nu = 0`, gapped `A`-phase) and Non-Abelian Ising (`nu = +-1`, `B + kappa`
+    or chiral Floquet) phases, pi-flux vison Majorana zero modes, microscopic Kato adiabatic 4-vortex
+    braiding, and exact `2^P` spin-space cross-checks at small `P`.
+    """
+
+    def __init__(
+        self,
+        l1: int = 12,
+        l2: int = 12,
+        *,
+        jx: float = 1.0,
+        jy: float = 1.0,
+        jz: float = 1.0,
+        kappa: float = 0.0,
+    ):
+        if l1 < 2 or l2 < 2:
+            raise ValueError("Honeycomb torus dimensions (l1, l2) must each be >= 2")
+        self.l1 = int(l1)
+        self.l2 = int(l2)
+        self.P = 2 * self.l1 * self.l2
+        self.jx = float(jx)
+        self.jy = float(jy)
+        self.jz = float(jz)
+        self.kappa = float(kappa)
+
+        self.bonds: List[Tuple[int, int, str, float]] = []
+        self.bonds_by_type: Dict[str, List[Tuple[int, int, int]]] = {"x": [], "y": [], "z": []}
+        self._bond_map: Dict[Tuple[int, int], int] = {}
+        adj: Dict[int, Dict[str, int]] = {q: {} for q in range(self.P)}
+
+        for r1 in range(self.l1):
+            for r2 in range(self.l2):
+                a = self.site_index(r1, r2, 0)
+                for ch, b, j_val in [
+                    ("x", self.site_index(r1 + 1, r2, 1), self.jx),
+                    ("y", self.site_index(r1, r2 + 1, 1), self.jy),
+                    ("z", self.site_index(r1, r2, 1), self.jz),
+                ]:
+                    b_idx = len(self.bonds)
+                    self.bonds.append((a, b, ch, j_val))
+                    self.bonds_by_type[ch].append((a, b, b_idx))
+                    self._bond_map[(a, b)] = b_idx
+                    adj[a][ch] = b
+                    adj[b][ch] = a
+
+        self._b_a = np.array([a for a, _, _, _ in self.bonds], dtype=np.int64)
+        self._b_b = np.array([b for _, b, _, _ in self.bonds], dtype=np.int64)
+        self._b_j = np.array([jv for _, _, _, jv in self.bonds], dtype=np.float64)
+
+        nnn_i, nnn_k, nnn_e1, nnn_e2 = [], [], [], []
+        for j in range(self.P):
+            for al, be in [("x", "y"), ("y", "z"), ("z", "x")]:
+                i, k = adj[j][al], adj[j][be]
+                e1 = self._bond_map[(j, i)] if (j, i) in self._bond_map else self._bond_map[(i, j)]
+                e2 = self._bond_map[(j, k)] if (j, k) in self._bond_map else self._bond_map[(k, j)]
+                nnn_i.append(i)
+                nnn_k.append(k)
+                nnn_e1.append(e1)
+                nnn_e2.append(e2)
+        self._nnn_i = np.array(nnn_i, dtype=np.int64)
+        self._nnn_k = np.array(nnn_k, dtype=np.int64)
+        self._nnn_e1 = np.array(nnn_e1, dtype=np.int64)
+        self._nnn_e2 = np.array(nnn_e2, dtype=np.int64)
+        self._adj = adj
+
+    def site_index(self, r1: int, r2: int, sublattice: int) -> int:
+        """Returns spin index (`sublattice=0` for A, `1` for B) in unit cell `(r1 mod l1, r2 mod l2)`."""
+        return 2 * (((r1 % self.l1) * self.l2) + (r2 % self.l2)) + int(sublattice)
+
+    def uniform_flux_bonds(self, twist: Tuple[int, int] = (1, 1)) -> np.ndarray:
+        """Returns `Z_2` link variables `u_e in {+1, -1}` for the vortex-free `W_p = +1` sector."""
+        wx, wy = float(twist[0]), float(twist[1])
+        u = np.ones(len(self.bonds), dtype=np.float64)
+        for idx, (a, _, ch, _) in enumerate(self.bonds):
+            r1_a = (a // 2) // self.l2
+            r2_a = (a // 2) % self.l2
+            if ch == "x" and r1_a == self.l1 - 1:
+                u[idx] *= wx
+            if ch == "y" and r2_a == self.l2 - 1:
+                u[idx] *= wy
+        return u
+
+    def _dual_edge_bond_index(self, p_a: Tuple[int, int], p_b: Tuple[int, int]) -> int:
+        r1, r2 = p_a[0] % self.l1, p_a[1] % self.l2
+        q1, q2 = p_b[0] % self.l1, p_b[1] % self.l2
+        if (q1 - r1) % self.l1 == 0 and (q2 - r2) % self.l2 == (self.l2 - 1):
+            return self._bond_map[(self.site_index(r1, r2, 0), self.site_index(r1 + 1, r2, 1))]
+        if (q1 - r1) % self.l1 == 0 and (q2 - r2) % self.l2 == 1:
+            return self._bond_map[(self.site_index(q1, q2, 0), self.site_index(q1 + 1, q2, 1))]
+        if (q1 - r1) % self.l1 == (self.l1 - 1) and (q2 - r2) % self.l2 == 0:
+            return self._bond_map[(self.site_index(r1, r2, 0), self.site_index(r1, r2 + 1, 1))]
+        if (q1 - r1) % self.l1 == 1 and (q2 - r2) % self.l2 == 0:
+            return self._bond_map[(self.site_index(q1, q2, 0), self.site_index(q1, q2 + 1, 1))]
+        raise ValueError(f"Plaquettes {p_a} and {p_b} do not share an x- or y-bond")
+
+    def _shortest_dual_path(self, p_start: Tuple[int, int], p_end: Tuple[int, int]) -> List[Tuple[int, int]]:
+        r1, r2 = p_start[0] % self.l1, p_start[1] % self.l2
+        q1, q2 = p_end[0] % self.l1, p_end[1] % self.l2
+        path = [(r1, r2)]
+        while r1 != q1:
+            step = 1 if (q1 - r1) % self.l1 < (r1 - q1) % self.l1 else -1
+            r1 = (r1 + step) % self.l1
+            path.append((r1, r2))
+        while r2 != q2:
+            step = 1 if (q2 - r2) % self.l2 < (r2 - q2) % self.l2 else -1
+            r2 = (r2 + step) % self.l2
+            path.append((r1, r2))
+        return path
+
+    def insert_vortex_pair(
+        self, u_vec: np.ndarray, p_start: Tuple[int, int], p_end: Tuple[int, int]
+    ) -> np.ndarray:
+        """Flips `Z_2` link signs along a dual lattice path, inserting pi-flux visons at `(p_start, p_end)`."""
+        out = np.asarray(u_vec, dtype=np.float64).copy()
+        path = self._shortest_dual_path(p_start, p_end)
+        for m in range(len(path) - 1):
+            out[self._dual_edge_bond_index(path[m], path[m + 1])] *= -1.0
+        return out
+
+    def plaquette_fluxes(self, u_vec: np.ndarray) -> np.ndarray:
+        """Returns the `(l1, l2)` array of `Z_2` hexagonal plaquette fluxes `W_p in {+1, -1}`."""
+        u = np.asarray(u_vec, dtype=np.float64)
+        w = np.ones((self.l1, self.l2), dtype=np.float64)
+        for r1 in range(self.l1):
+            for r2 in range(self.l2):
+                edges = [
+                    (self.site_index(r1, r2, 0), self.site_index(r1 + 1, r2, 1)),
+                    (self.site_index(r1 + 1, r2, 0), self.site_index(r1 + 1, r2, 1)),
+                    (self.site_index(r1 + 1, r2, 0), self.site_index(r1 + 1, r2 + 1, 1)),
+                    (self.site_index(r1, r2 + 1, 0), self.site_index(r1 + 1, r2 + 1, 1)),
+                    (self.site_index(r1, r2 + 1, 0), self.site_index(r1, r2 + 1, 1)),
+                    (self.site_index(r1, r2, 0), self.site_index(r1, r2 + 1, 1)),
+                ]
+                prod_val = 1.0
+                for e in edges:
+                    prod_val *= u[self._bond_map[e]]
+                w[r1, r2] = prod_val
+        return w
+
+    def majorana_matrix(self, u_vec: np.ndarray, *, kappa: float | None = None) -> np.ndarray:
+        """Constructs the `P x P` real skew-symmetric Majorana coupling matrix `K(u)` (`H = sum_{m<n} K_{mn} i c_m c_n`)."""
+        u = np.asarray(u_vec, dtype=np.float64)
+        kap = self.kappa if kappa is None else float(kappa)
+        K = np.zeros((self.P, self.P), dtype=np.float64)
+        ju = self._b_j * u
+        K[self._b_a, self._b_b] += ju
+        K[self._b_b, self._b_a] -= ju
+        if kap != 0.0:
+            w = kap * u[self._nnn_e1] * u[self._nnn_e2]
+            np.add.at(K, (self._nnn_i, self._nnn_k), w)
+            np.add.at(K, (self._nnn_k, self._nnn_i), -w)
+        return K
+
+    def majorana_spectrum(self, u_vec: np.ndarray, *, kappa: float | None = None) -> np.ndarray:
+        """Returns sorted eigenvalues of `i K(u)` (`P` particle-hole-symmetric Majorana levels `+-eps_q`)."""
+        return np.linalg.eigvalsh(1j * self.majorana_matrix(u_vec, kappa=kappa))
+
+    def chern_number(
+        self,
+        *,
+        nk: int = 31,
+        floquet_tau: float | None = None,
+        floquet_order: str = "xyz",
+    ) -> int:
+        """
+        Computes the Fukui-Hatsugai-Suzuki gauge-invariant Majorana spectral Chern number `nu in Z`:
+          - Abelian `A`-phase (`|J_z| > |J_x| + |J_y|`)         : `nu = 0`
+          - Non-Abelian Ising phase (`B + kappa` or chiral `U_F`): `nu = +-1`
+        If `floquet_tau` is given, evaluates the effective Floquet Bloch band of pure 2-spin exchange
+        (`kappa = 0`, `B = 0`) driven in bond order `floquet_order` (e.g. `"xyz"` vs `"zyx"`).
+        """
+        if nk < 7:
+            raise ValueError("nk must be >= 7")
+        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
+        j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
+
+        for i, k1 in enumerate(ks):
+            e1 = np.exp(1j * k1)
+            for j, k2 in enumerate(ks):
+                e2 = np.exp(1j * k2)
+                if floquet_tau is None:
+                    f = self.jz + self.jx * e1 + self.jy * e2
+                    d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
+                    h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
+                else:
+                    u_k = np.eye(2, dtype=np.complex128)
+                    for ch in floquet_order:
+                        ph = 1.0 if ch == "z" else (e1 if ch == "x" else e2)
+                        c, s = math.cos(2.0 * floquet_tau * j_lookup[ch]), math.sin(2.0 * floquet_tau * j_lookup[ch])
+                        step = np.array([[c, -s * ph], [s * np.conj(ph), c]], dtype=np.complex128)
+                        u_k = step @ u_k
+                    h = 0.5j * (u_k.conj().T - u_k)
+                _, vs = np.linalg.eigh(h)
+                vecs[i, j] = vs[:, 0]
+
+        flux = 0.0
+        for i in range(nk):
+            ip = (i + 1) % nk
+            for j in range(nk):
+                jp = (j + 1) % nk
+                u1 = np.vdot(vecs[i, j], vecs[ip, j])
+                u2 = np.vdot(vecs[ip, j], vecs[ip, jp])
+                u3 = np.vdot(vecs[ip, jp], vecs[i, jp])
+                u4 = np.vdot(vecs[i, jp], vecs[i, j])
+                flux += float(np.angle(u1 * u2 * u3 * u4))
+        return int(np.rint(flux / (2.0 * math.pi)))
+
+    def floquet_majorana_propagator(
+        self,
+        u_vec: np.ndarray,
+        tau: float,
+        *,
+        order: str = "xyz",
+        palindromic: bool = False,
+    ) -> np.ndarray:
+        """
+        Constructs the exact `SO(P)` Majorana propagator for zero-field 2-spin Kitaev bond driving
+        `exp(i tau J_alpha sum_{<ab>_alpha} sigma_a^alpha sigma_b^alpha)` (`B = 0`, `kappa = 0`).
+        """
+        u = np.asarray(u_vec, dtype=np.float64)
+        j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
+
+        def step_rot(ch: str, dt: float) -> np.ndarray:
+            R = np.eye(self.P, dtype=np.float64)
+            theta = 2.0 * dt * j_lookup[ch]
+            c, s = math.cos(theta), math.sin(theta)
+            for a, b, b_idx in self.bonds_by_type[ch]:
+                ub = u[b_idx]
+                R[a, a] = c
+                R[b, b] = c
+                R[a, b] = -ub * s
+                R[b, a] = ub * s
+            return R
+
+        if not palindromic:
+            R_tot = np.eye(self.P, dtype=np.float64)
+            for ch in order:
+                R_tot = step_rot(ch, tau) @ R_tot
+            return R_tot
+        if len(order) != 3:
+            raise ValueError("palindromic=True requires a 3-bond order such as 'xyz'")
+        r0 = step_rot(order[0], 0.5 * tau)
+        r1 = step_rot(order[1], 0.5 * tau)
+        r2 = step_rot(order[2], tau)
+        return r0 @ r1 @ r2 @ r1 @ r0
+
+    def braid_four_vortices_kato(
+        self, *, kappa: float = 0.25, n_interp: int = 8
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Performs microscopic real-space Kato adiabatic parallel transport of 4 pi-flux vortices
+        on the honeycomb torus (`l1, l2 >= 12`), returning `(zero_mode_energies, O_12, O_23)` where
+        `O_12, O_23 in SO(4)` are the Majorana zero-mode holonomy matrices for exchanging vortices
+        `1 <-> 2` and `2 <-> 3`:
+          - Non-Abelian Ising statistics: `||O_12 O_23 - O_23 O_12||_F -> sqrt(6) ~= 2.4495`
+          - Artin braid group relation  : `||O_12 O_23 O_12 - O_23 O_12 O_23||_F -> 0`
+        """
+        if self.l1 < 12 or self.l2 < 12:
+            raise ValueError("Well-separated 4-vortex microscopic braiding requires l1 >= 12 and l2 >= 12")
+        s1, s2 = (self.l1 - 2) // 2, (self.l2 - 2) // 2
+        v1, v2, v3, v4 = (2, 2), (2, 2 + s2), (2 + s1, 2 + s2), (2 + s1, 2)
+        u0 = self.uniform_flux_bonds()
+        u0 = self.insert_vortex_pair(u0, v1, v2)
+        u0 = self.insert_vortex_pair(u0, v3, v4)
+
+        mid = self.P // 2
+        ev0, ec0 = np.linalg.eigh(1j * self.majorana_matrix(u0, kappa=kappa))
+        zm_evals = ev0[mid - 2 : mid + 2]
+        uc0 = ec0[:, mid - 2 : mid + 2]
+        v_init, _, _ = np.linalg.svd(np.column_stack([np.real(uc0), np.imag(uc0)]), full_matrices=False)
+        v_init = v_init[:, :4]
+
+        def hop(u_cur: np.ndarray, v_cur: np.ndarray, pa: Tuple[int, int], pb: Tuple[int, int]):
+            e_idx = self._dual_edge_bond_index(pa, pb)
+            u_orig = u_cur[e_idx]
+            u_w = u_cur.copy()
+            v_w = v_cur.copy()
+            for s in range(1, n_interp + 1):
+                u_w[e_idx] = u_orig * math.cos(math.pi * s / n_interp)
+                _, ec = np.linalg.eigh(1j * self.majorana_matrix(u_w, kappa=kappa))
+                uc = ec[:, mid - 2 : mid + 2]
+                p4, _, _ = np.linalg.svd(np.column_stack([np.real(uc), np.imag(uc)]), full_matrices=False)
+                p4 = p4[:, :4]
+                au, _, avt = np.linalg.svd(p4.T @ v_w)
+                v_w = p4 @ (au @ avt)
+            u_w[e_idx] = -u_orig
+            return u_w, v_w
+
+        def site_gauge(u_ref: np.ndarray, u_end: np.ndarray) -> np.ndarray:
+            tau = np.zeros(self.P, dtype=np.float64)
+            tau[0] = 1.0
+            stack = [0]
+            nbrs: Dict[int, List[Tuple[int, float]]] = {q: [] for q in range(self.P)}
+            for idx_b, (a, b, _, _) in enumerate(self.bonds):
+                r = 1.0 if (u_ref[idx_b] * u_end[idx_b]) > 0 else -1.0
+                nbrs[a].append((b, r))
+                nbrs[b].append((a, r))
+            while stack:
+                q = stack.pop()
+                for nb, r in nbrs[q]:
+                    if tau[nb] == 0.0:
+                        tau[nb] = tau[q] * r
+                        stack.append(nb)
+                    elif tau[nb] != tau[q] * r:
+                        raise RuntimeError("Non-trivial homology winding in vortex exchange loop")
+            return tau
+
+        def exchange(legs: List[Tuple[Tuple[int, int], Tuple[int, int]]]) -> np.ndarray:
+            u_c, v_c = u0.copy(), v_init.copy()
+            for pa, pb in legs:
+                pth = self._shortest_dual_path(pa, pb)
+                for m in range(len(pth) - 1):
+                    u_c, v_c = hop(u_c, v_c, pth[m], pth[m + 1])
+            tau = site_gauge(u0, u_c)
+            return v_init.T @ (tau[:, None] * v_c)
+
+        off1, off2 = max(3, s1 // 2), max(3, s2 // 2)
+        aux12 = ((2 - off1) % self.l1, 2 + s2 // 2)
+        aux23 = (2 + s1 // 2, (2 + s2 + off2) % self.l2)
+        o_12 = exchange([(v1, aux12), (v2, v1), (aux12, v2)])
+        o_23 = exchange([(v2, aux23), (v3, v2), (aux23, v3)])
+        return zm_evals, o_12, o_23
+
+    def exact_spin_flux_free_check(self, *, rng_seed: int = 7) -> Tuple[float, float, float]:
+        """
+        For small honeycomb tori (`P <= 12`, e.g. `2x2` or `2x3`), projects the full `2^P` spin
+        Hilbert space onto `W_p = +1` for all plaquettes and returns:
+          `(spin_ground_energy, majorana_ground_energy, max_plaquette_commutator_norm)`.
+        """
+        if self.P > 12:
+            raise ValueError("Exact 2^P spin-space cross-check requires P <= 12 (e.g. l1=2, l2=2 or l1=2, l2=3)")
+        dim = 1 << self.P
+        idx = np.arange(dim)
+
+        def apply_pauli_cols(mat: np.ndarray, ops: List[Tuple[int, str]]) -> np.ndarray:
+            x_mask = 0
+            z_mask = 0
+            phase = 1.0 + 0.0j
+            for q, ch in ops:
+                bit = 1 << (self.P - 1 - q)
+                if ch == "x":
+                    x_mask |= bit
+                elif ch == "z":
+                    z_mask |= bit
+                else:
+                    x_mask |= bit
+                    z_mask |= bit
+                    phase *= 1j
+            signs = np.where((np.bitwise_count(idx & z_mask) & 1) == 1, -1.0, 1.0)
+            return phase * signs[:, None] * mat[idx ^ x_mask]
+
+        def apply_h_cols(mat: np.ndarray) -> np.ndarray:
+            out = np.zeros_like(mat)
+            for a, b, ch, jv in self.bonds:
+                if jv != 0.0:
+                    out -= jv * apply_pauli_cols(mat, [(a, ch), (b, ch)])
+            if self.kappa != 0.0:
+                for j in range(self.P):
+                    for al, be, ga in [("x", "y", "z"), ("y", "z", "x"), ("z", "x", "y")]:
+                        out -= self.kappa * apply_pauli_cols(mat, [(self._adj[j][al], al), (j, ga), (self._adj[j][be], be)])
+            return out
+
+        plaq_ops: List[List[Tuple[int, str]]] = []
+        for r1 in range(self.l1):
+            for r2 in range(self.l2):
+                plaq_ops.append(
+                    [
+                        (self.site_index(r1, r2, 0), "z"),
+                        (self.site_index(r1 + 1, r2, 1), "y"),
+                        (self.site_index(r1 + 1, r2, 0), "x"),
+                        (self.site_index(r1 + 1, r2 + 1, 1), "z"),
+                        (self.site_index(r1, r2 + 1, 0), "y"),
+                        (self.site_index(r1, r2 + 1, 1), "x"),
+                    ]
+                )
+
+        target_dim = 1 << (self.P - (self.l1 * self.l2 - 1))
+        rng = np.random.default_rng(rng_seed)
+        v_sub = rng.normal(size=(dim, target_dim + 8)) + 1j * rng.normal(size=(dim, target_dim + 8))
+        for ops_w in plaq_ops:
+            v_sub = 0.5 * (v_sub + apply_pauli_cols(v_sub, ops_w))
+        u_svd, s_svd, _ = np.linalg.svd(v_sub, full_matrices=False)
+        basis = u_svd[:, s_svd > 1e-6]
+
+        # Check [H, W_p] = 0 on random probe vectors across all plaquettes
+        probe = rng.normal(size=(dim, 4)) + 1j * rng.normal(size=(dim, 4))
+        probe /= np.linalg.norm(probe, axis=0, keepdims=True)
+        hp = apply_h_cols(probe)
+        max_comm = 0.0
+        for ops_w in plaq_ops:
+            diff = apply_h_cols(apply_pauli_cols(probe, ops_w)) - apply_pauli_cols(hp, ops_w)
+            max_comm = max(max_comm, float(np.linalg.norm(diff)))
+
+        h_sec = basis.conj().T @ apply_h_cols(basis)
+        e_spin = float(np.linalg.eigvalsh(h_sec)[0])
+
+        e_maj = float("inf")
+        for wx in (1, -1):
+            for wy in (1, -1):
+                eps = self.majorana_spectrum(self.uniform_flux_bonds(twist=(wx, wy)))
+                e_maj = min(e_maj, -float(np.sum(eps[self.P // 2 :])))
+        return e_spin, e_maj, max_comm
