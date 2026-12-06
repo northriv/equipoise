@@ -1,0 +1,294 @@
+// Copyright (c) 2026 Kentaro KITAGAWA
+// SPDX-License-Identifier: MIT
+
+#include <pybind11/eigen.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <memory>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "clifford_eigen.hpp"
+#include "statevector_eigen.hpp"
+#include "versor_eigen.hpp"
+
+namespace py = pybind11;
+
+namespace equipoise {
+
+namespace {
+
+std::shared_ptr<MziMeshCircuitCpp> mzi_circuit_from_py_layers(
+    int num_modes,
+    int dim_n,
+    bool compact_row0,
+    const py::sequence& py_layers
+) {
+    auto circuit = std::make_shared<MziMeshCircuitCpp>();
+    circuit->num_modes = num_modes;
+    circuit->dim_n = dim_n;
+    circuit->depth = static_cast<int>(py::len(py_layers));
+    circuit->compact_row0 = compact_row0;
+    circuit->layers.reserve(py::len(py_layers));
+
+    for (auto layer_handle : py_layers) {
+        py::sequence ops_seq = py::reinterpret_borrow<py::sequence>(layer_handle);
+        std::vector<MziBeamSplitterOp> ops;
+        ops.reserve(py::len(ops_seq));
+        for (auto op_handle : ops_seq) {
+            py::sequence tup = py::reinterpret_borrow<py::sequence>(op_handle);
+            if (py::len(tup) != 8) {
+                throw std::invalid_argument("Each MZI op tuple must have 8 elements");
+            }
+            MziBeamSplitterOp op;
+            op.mode_a = tup[0].cast<int>();
+            op.mode_b = tup[1].cast<int>();
+            op.u1_re = tup[2].cast<ArrayXi64>();
+            op.u1_im = tup[3].cast<ArrayXi64>();
+            op.u2_re = tup[4].cast<ArrayXi64>();
+            op.u2_im = tup[5].cast<ArrayXi64>();
+            op.det_re = tup[6].cast<ArrayXi64>();
+            op.det_im = tup[7].cast<ArrayXi64>();
+            op.finalize();
+            ops.push_back(std::move(op));
+        }
+        circuit->layers.push_back(std::move(ops));
+    }
+    return circuit;
+}
+
+std::shared_ptr<ExpanderCircuitCpp> expander_circuit_from_py_tuple(const py::sequence& tup) {
+    if (py::len(tup) != 4) {
+        throw std::invalid_argument("Expander circuit tuple must have 4 elements");
+    }
+    auto circ = std::make_shared<ExpanderCircuitCpp>();
+    circ->ancilla_bases = tup[0].cast<std::vector<int>>();
+    circ->twirl_bits = tup[1].cast<std::vector<int>>();
+    circ->perm_init = tup[2].cast<std::vector<int>>();
+
+    py::sequence py_layers = tup[3].cast<py::sequence>();
+    circ->layers.reserve(py::len(py_layers));
+    for (auto lh : py_layers) {
+        py::sequence lt = py::reinterpret_borrow<py::sequence>(lh);
+        if (py::len(lt) != 3) {
+            throw std::invalid_argument("Each expander layer must have 3 elements");
+        }
+        ExpanderLayerCpp layer;
+        layer.matching = lt[0].cast<std::vector<std::pair<int, int>>>();
+        layer.t_idx = lt[1].cast<std::vector<int>>();
+        layer.e_idx = lt[2].cast<std::vector<int>>();
+        circ->layers.push_back(std::move(layer));
+    }
+    return circ;
+}
+
+}  // namespace
+
+}  // namespace equipoise
+
+PYBIND11_MODULE(equipoise_cpp, m) {
+    using namespace equipoise;
+
+    m.doc() = "C++20 + Eigen + smart-pointer backend for Equipoise.";
+
+    m.attr("P_MERSENNE") = kPMersenne;
+    m.attr("CIRCLE_ORDER") = kCircleOrder;
+    m.attr("VERSOR_ORDER") = kVersorOrder;
+
+    // 1. Versor & SL(2, F_8191) engine (shared_ptr holder)
+    py::class_<VersorEngineCpp, std::shared_ptr<VersorEngineCpp>>(m, "VersorEngineCpp")
+        .def(py::init([]() { return std::make_shared<VersorEngineCpp>(); }))
+        .def("index_to_su2", &VersorEngineCpp::index_to_su2, py::arg("indices"))
+        .def(
+            "su2_to_index",
+            &VersorEngineCpp::su2_to_index,
+            py::arg("u1r"),
+            py::arg("u1i"),
+            py::arg("u2r"),
+            py::arg("u2i")
+        )
+        .def("index_to_sl2_flat", &VersorEngineCpp::index_to_sl2, py::arg("indices"))
+        .def("sl2_flat_to_index", &VersorEngineCpp::sl2_to_index, py::arg("mats"))
+        .def("multiply_indices", &VersorEngineCpp::multiply_indices, py::arg("left"), py::arg("right"))
+        .def("inverse_index", &VersorEngineCpp::inverse_index, py::arg("indices"))
+        .def("naive_sl2_unrank_flat", &VersorEngineCpp::naive_sl2_unrank, py::arg("indices"))
+        .def("naive_sl2_rank_flat", &VersorEngineCpp::naive_sl2_rank, py::arg("mats"));
+
+    // 2. FiniteUnitaryMeshM13 C++ engine & circuit (shared_ptr holders)
+    py::class_<MziMeshCircuitCpp, std::shared_ptr<MziMeshCircuitCpp>>(m, "MziMeshCircuitCpp")
+        .def_readonly("num_modes", &MziMeshCircuitCpp::num_modes)
+        .def_readonly("dim_n", &MziMeshCircuitCpp::dim_n)
+        .def_readonly("depth", &MziMeshCircuitCpp::depth)
+        .def_readonly("compact_row0", &MziMeshCircuitCpp::compact_row0)
+        .def_static(
+            "from_python_layers",
+            &mzi_circuit_from_py_layers,
+            py::arg("num_modes"),
+            py::arg("dim_n"),
+            py::arg("compact_row0"),
+            py::arg("layers")
+        );
+
+    py::class_<FiniteUnitaryMeshCpp, std::shared_ptr<FiniteUnitaryMeshCpp>>(m, "FiniteUnitaryMeshCpp")
+        .def(
+            py::init([](int num_modes, int dim_n, int depth, bool compact_row0) {
+                return std::make_shared<FiniteUnitaryMeshCpp>(num_modes, dim_n, depth, compact_row0);
+            }),
+            py::arg("num_modes") = 8,
+            py::arg("dim_n") = 64,
+            py::arg("depth") = 4,
+            py::arg("compact_row0") = false
+        )
+        .def_property_readonly("num_modes", &FiniteUnitaryMeshCpp::num_modes)
+        .def_property_readonly("dim_n", &FiniteUnitaryMeshCpp::dim_n)
+        .def_property_readonly("depth", &FiniteUnitaryMeshCpp::depth)
+        .def_property_readonly("compact_row0", &FiniteUnitaryMeshCpp::compact_row0)
+        .def_property_readonly("lambda_display", &FiniteUnitaryMeshCpp::lambda_display)
+        .def("sample_mesh_seeded", &FiniteUnitaryMeshCpp::sample_mesh_seeded, py::arg("seed"))
+        .def("forward_mesh", &FiniteUnitaryMeshCpp::forward_mesh, py::arg("mode_phases"), py::arg("circuit"))
+        .def("inverse_mesh", &FiniteUnitaryMeshCpp::inverse_mesh, py::arg("v_re"), py::arg("v_im"), py::arg("circuit"))
+        .def(
+            "lift_to_density_matrices",
+            &FiniteUnitaryMeshCpp::lift_to_density_matrices,
+            py::arg("v_re"),
+            py::arg("v_im")
+        );
+
+    // 3. Bit-packed Symplectic Clifford + Classical Shadow engine (shared_ptr holders)
+    py::class_<BitPackedTableauCpp, std::shared_ptr<BitPackedTableauCpp>>(m, "BitPackedTableau")
+        .def(
+            py::init([](int num_qubits, int num_rows) {
+                return std::make_shared<BitPackedTableauCpp>(num_qubits, num_rows);
+            }),
+            py::arg("num_qubits"),
+            py::arg("num_rows")
+        )
+        .def_property_readonly("num_qubits", &BitPackedTableauCpp::num_qubits)
+        .def_property_readonly("num_words", &BitPackedTableauCpp::num_words)
+        .def_property_readonly("num_rows", &BitPackedTableauCpp::num_rows)
+        .def_property_readonly(
+            "xz_words",
+            [](const BitPackedTableauCpp& self) -> const MatrixXu64Row& { return self.xz_words(); },
+            py::return_value_policy::reference_internal
+        )
+        .def_property_readonly(
+            "signs",
+            [](const BitPackedTableauCpp& self) -> const ArrayXu8& { return self.signs(); },
+            py::return_value_policy::reference_internal
+        )
+        .def("clone", &BitPackedTableauCpp::clone)
+        .def_static("from_dense", &BitPackedTableauCpp::from_dense_tableau, py::arg("dense"))
+        .def("to_dense", &BitPackedTableauCpp::to_dense_tableau)
+        .def(
+            "pack_canonical_bytes",
+            [](const BitPackedTableauCpp& self) { return py::bytes(self.pack_canonical_bytes()); }
+        )
+        .def_static(
+            "unpack_canonical_bytes",
+            [](const py::bytes& raw, int num_qubits) {
+                return BitPackedTableauCpp::unpack_canonical_bytes(std::string(raw), num_qubits);
+            },
+            py::arg("packed"),
+            py::arg("num_qubits")
+        );
+
+    py::class_<CliffordCircuitCpp, std::shared_ptr<CliffordCircuitCpp>>(m, "CliffordCircuit")
+        .def_readonly("num_qubits", &CliffordCircuitCpp::num_qubits)
+        .def_property_readonly("num_transvections", &CliffordCircuitCpp::num_transvections)
+        .def_static(
+            "from_python_tuple",
+            &CliffordCircuitCpp::from_python_tuple,
+            py::arg("pauli_bits"),
+            py::arg("transvections")
+        )
+        .def("to_python_tuple", &CliffordCircuitCpp::to_python_tuple);
+
+    py::class_<SymplecticCliffordKernelCpp, std::shared_ptr<SymplecticCliffordKernelCpp>>(
+        m, "SymplecticCliffordKernel"
+    )
+        .def(
+            py::init([](int num_data, int num_syndrome) {
+                return std::make_shared<SymplecticCliffordKernelCpp>(num_data, num_syndrome);
+            }),
+            py::arg("num_data") = 16,
+            py::arg("num_syndrome") = 128
+        )
+        .def_property_readonly("num_data", &SymplecticCliffordKernelCpp::num_data)
+        .def_property_readonly("num_syndrome", &SymplecticCliffordKernelCpp::num_syndrome)
+        .def_property_readonly("P", &SymplecticCliffordKernelCpp::total_qubits)
+        .def_static("bell_pairs_packed", &SymplecticCliffordKernelCpp::bell_pairs_packed, py::arg("num_qubits"))
+        .def_static("canonicalize_rref", &canonicalize_stabilizer_rref_packed, py::arg("tableau"))
+        .def_static(
+            "validate_tableau",
+            &SymplecticCliffordKernelCpp::validate_stabilizer_tableau,
+            py::arg("tableau"),
+            py::arg("expected_n")
+        )
+        .def(
+            "sample_clifford_circuit_seeded",
+            &SymplecticCliffordKernelCpp::sample_clifford_circuit_seeded,
+            py::arg("seed")
+        )
+        .def(
+            "conjugate_paulis",
+            &SymplecticCliffordKernelCpp::conjugate_paulis,
+            py::arg("paulis"),
+            py::arg("circuit"),
+            py::arg("inverse") = false
+        )
+        .def(
+            "classical_shadow_signs",
+            &SymplecticCliffordKernelCpp::classical_shadow_signs,
+            py::arg("observables"),
+            py::arg("circuit"),
+            py::arg("outcome_bits")
+        )
+        .def(
+            "classical_shadow_batch_seeded",
+            &SymplecticCliffordKernelCpp::classical_shadow_batch_seeded,
+            py::arg("observables"),
+            py::arg("seeds"),
+            py::arg("outcomes_matrix"),
+            py::call_guard<py::gil_scoped_release>()
+        )
+        .def(
+            "encode_with_ancillas",
+            &SymplecticCliffordKernelCpp::encode_with_ancillas,
+            py::arg("data_tableau"),
+            py::arg("circuit")
+        )
+        .def(
+            "project_ancilla_core",
+            [](const SymplecticCliffordKernelCpp& self,
+               const BitPackedTableauCpp& encoded,
+               const CliffordCircuitCpp& circuit) {
+                auto [ok, prob, rand_anc, canon_bytes, post_data] = self.project_ancilla_core(encoded, circuit);
+                return py::make_tuple(ok, prob, rand_anc, py::bytes(canon_bytes), post_data);
+            },
+            py::arg("encoded_tableau"),
+            py::arg("circuit")
+        );
+
+    // 4. Statevector Expander C++ engine (shared_ptr holders)
+    py::class_<ExpanderCircuitCpp, std::shared_ptr<ExpanderCircuitCpp>>(m, "ExpanderCircuitCpp")
+        .def_static("from_python_tuple", &expander_circuit_from_py_tuple, py::arg("circuit"));
+
+    py::class_<QuantumExpanderCpp, std::shared_ptr<QuantumExpanderCpp>>(m, "QuantumExpanderCpp")
+        .def(
+            py::init([](int num_data, int num_ancillas, int depth) {
+                return std::make_shared<QuantumExpanderCpp>(num_data, num_ancillas, depth);
+            }),
+            py::arg("num_data") = 4,
+            py::arg("num_ancillas") = 8,
+            py::arg("depth") = 24
+        )
+        .def("forward_circuit", &QuantumExpanderCpp::forward_circuit, py::arg("psi_data"), py::arg("circuit"))
+        .def(
+            "ancilla_zero_probability",
+            &QuantumExpanderCpp::ancilla_zero_probability,
+            py::arg("psi_scrambled"),
+            py::arg("circuit")
+        );
+}

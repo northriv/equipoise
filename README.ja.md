@@ -51,6 +51,8 @@ PYTHONPATH=src python3 examples/demo.py
 PYTHONPATH=src python3 examples/naive_sl2_ranking.py
 ```
 
+また、おまけとして C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF やマルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
+
 ## 背景・メイキング
 
 出発点は量子スピン鎖における多体スクランブリングと時間反転回復（Loschmidt エコー）の数値実験でした。連続複素数（`complex128`）の浮動小数点丸め誤差で厳密な可逆性が崩れる問題を避けるため、メルセンヌ素数 $M_{13} = 8191$ 上のガウス拡大体 $\mathbb{F}_{8191^2}$ へ移行したところ、単位円位数がちょうど $2^{13} = 8192$ になり、単位四元数群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ が $2^{39}$ の $99.963\%$ を埋める構造（`Versor`）に行き着きました。

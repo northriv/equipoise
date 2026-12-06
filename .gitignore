@@ -1,5 +1,8 @@
 __pycache__/
 *.py[cod]
+*.so
+*.dylib
+*.pyd
 build/
 dist/
 *.egg-info/

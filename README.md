@@ -51,6 +51,8 @@ PYTHONPATH=src python3 examples/demo.py
 PYTHONPATH=src python3 examples/naive_sl2_ranking.py
 ```
 
+An optional standalone C++20 + `Eigen` + `pybind11` implementation (including bit-packed NEON stabilizer RREF and multi-core Global Clifford Classical Shadows) is provided in [`cpp/`](./cpp/README.md).
+
 ## Origin & Making-Of
 
 Equipoise began as a numerical study of information scrambling and time-reversal recovery (Loschmidt echoes) in quantum spin chains. Moving from `complex128` floating-point arithmetic—where `libm` rounding drift breaks exact unitarity—to the Mersenne Gaussian field $\mathbb{F}_{8191^2}$ ($M_{13} = 2^{13}-1$) exposed a structural sweet spot: a dyadic unit circle of exact order $2^{13} = 8192$ and a unit-quaternion group $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ filling $99.963\%$ of $2^{39}$ (`Versor`).
