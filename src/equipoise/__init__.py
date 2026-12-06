@@ -5,7 +5,11 @@ Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
 ==============================================================================
 """
 
-from .clifford import SymplecticCliffordSimulator, canonicalize_stabilizer_rref
+from .clifford import (
+    SymplecticCliffordSimulator,
+    affine_flag_born_pin,
+    canonicalize_stabilizer_rref,
+)
 from .statevector import QuantumExpanderSimulator
 from .versor import (
     CIRCLE_ORDER,
@@ -29,6 +33,7 @@ __all__ = [
     "VersorGroupM13",
     "FiniteUnitaryMeshM13",
     "SymplecticCliffordSimulator",
+    "affine_flag_born_pin",
     "canonicalize_stabilizer_rref",
     "QuantumExpanderSimulator",
 ]

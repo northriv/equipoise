@@ -25,6 +25,7 @@ from equipoise import (  # noqa: E402
     QuantumExpanderSimulator,
     SymplecticCliffordSimulator,
     Versor,
+    affine_flag_born_pin,
 )
 import equipoise_cpp as cpp  # noqa: E402
 
@@ -100,6 +101,12 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         enc_cpp = kernel.encode_with_ancillas(bell_cpp, circ_cpp)
         self.assertTrue(np.array_equal(enc_py, enc_cpp.to_dense()))
         self.assertEqual(sim_py.pack_tableau(enc_py), enc_cpp.pack_canonical_bytes())
+
+        perm144 = rng.permutation(144)
+        cmask144 = rng.integers(0, 2, size=144, dtype=np.uint8)
+        x_py = affine_flag_born_pin(enc_py, perm=perm144, c_mask=cmask144)
+        x_cpp = kernel.affine_flag_born_pin(enc_cpp, perm144, cmask144)
+        self.assertTrue(np.array_equal(x_py, x_cpp))
 
         # Inject Pauli X_0 error and verify Born-pinned projection matches Python identically
         xe = np.zeros(144, dtype=np.uint8)

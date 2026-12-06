@@ -618,6 +618,110 @@ public:
         return canonicalize_stabilizer_rref_packed(*tab);
     }
 
+    // O(P^3 / 64) bit-packed reverse-column RREF affine-flag Born pinning:
+    // Computes x*(|psi>) = argmin_{x in A_psi} (x[perm] ^ c_mask)_lex.
+    static ArrayXu8 affine_flag_born_pin(
+        const BitPackedTableauCpp& tab,
+        const Eigen::Ref<const Eigen::Array<int64_t, Eigen::Dynamic, 1>>& perm,
+        const Eigen::Ref<const ArrayXu8>& c_mask
+    ) {
+        const int n = tab.num_qubits();
+        if (perm.size() != n || c_mask.size() != n) {
+            throw std::invalid_argument("perm and c_mask must have length num_qubits");
+        }
+        auto seen = std::make_unique<std::vector<uint8_t>>(static_cast<size_t>(n), 0);
+        for (int i = 0; i < n; ++i) {
+            int64_t p = perm(i);
+            if (p < 0 || p >= n || (*seen)[static_cast<size_t>(p)]) {
+                throw std::invalid_argument("perm must be a valid permutation of [0, n)");
+            }
+            (*seen)[static_cast<size_t>(p)] = 1;
+            if (c_mask(i) > 1) {
+                throw std::invalid_argument("c_mask entries must be binary {0, 1}");
+            }
+        }
+
+        auto canon = validate_stabilizer_tableau(tab, n);
+        const int W = canon->num_words();
+        std::vector<int> z_rows;
+        z_rows.reserve(static_cast<size_t>(n));
+        for (int r = 0; r < n; ++r) {
+            const uint64_t* xp = canon->x_ptr(r);
+            uint64_t any_x = 0;
+            for (int w = 0; w < W; ++w) any_x |= xp[w];
+            if (any_x == 0) z_rows.push_back(r);
+        }
+
+        const int m = static_cast<int>(z_rows.size());
+        if (m == 0) {
+            ArrayXu8 out(n);
+            for (int i = 0; i < n; ++i) out(perm(i)) = c_mask(i);
+            return out;
+        }
+
+        auto z_perm_words = std::make_unique<MatrixXu64Row>(MatrixXu64Row::Zero(m, W));
+        auto rhs = std::make_unique<ArrayXu8>(ArrayXu8::Zero(m));
+        std::array<uint64_t, kMaxStackWords> c_words{};
+        for (int i = 0; i < n; ++i) {
+            if (c_mask(i)) c_words[static_cast<size_t>(i >> 6)] |= (uint64_t{1} << (i & 63));
+        }
+
+        for (int idx = 0; idx < m; ++idx) {
+            const int r = z_rows[static_cast<size_t>(idx)];
+            uint64_t* row_dst = z_perm_words->row(idx).data();
+            for (int i = 0; i < n; ++i) {
+                if (canon->get_z(r, static_cast<int>(perm(i)))) {
+                    row_dst[i >> 6] |= (uint64_t{1} << (i & 63));
+                }
+            }
+            uint64_t dot_acc = 0;
+            for (int w = 0; w < W; ++w) dot_acc ^= (row_dst[w] & c_words[static_cast<size_t>(w)]);
+            (*rhs)(idx) = canon->signs()(r) ^ static_cast<uint8_t>(std::popcount(dot_acc) & 1U);
+        }
+
+        std::vector<std::pair<int, int>> piv_cols;
+        piv_cols.reserve(static_cast<size_t>(m));
+        std::array<uint64_t, kMaxStackWords> piv_buf{};
+        int rk = 0;
+        for (int col = n - 1; col >= 0 && rk < m; --col) {
+            const int cw = col >> 6;
+            const uint64_t cmask_bit = uint64_t{1} << (col & 63);
+            int sw = -1;
+            for (int r = rk; r < m; ++r) {
+                if ((*z_perm_words)(r, cw) & cmask_bit) {
+                    sw = r;
+                    break;
+                }
+            }
+            if (sw < 0) continue;
+            if (sw != rk) {
+                z_perm_words->row(rk).swap(z_perm_words->row(sw));
+                std::swap((*rhs)(rk), (*rhs)(sw));
+            }
+            std::copy_n(z_perm_words->row(rk).data(), W, piv_buf.data());
+            const uint8_t prhs = (*rhs)(rk);
+            for (int r = 0; r < m; ++r) {
+                if (r != rk && ((*z_perm_words)(r, cw) & cmask_bit)) {
+                    uint64_t* rp = z_perm_words->row(r).data();
+                    for (int w = 0; w < W; ++w) rp[w] ^= piv_buf[static_cast<size_t>(w)];
+                    (*rhs)(r) ^= prhs;
+                }
+            }
+            piv_cols.emplace_back(rk, col);
+            ++rk;
+        }
+
+        ArrayXu8 y = ArrayXu8::Zero(n);
+        for (auto [r_idx, col_idx] : piv_cols) {
+            y(col_idx) = (*rhs)(r_idx);
+        }
+        ArrayXu8 out(n);
+        for (int i = 0; i < n; ++i) {
+            out(perm(i)) = y(i) ^ c_mask(i);
+        }
+        return out;
+    }
+
     // Zero-inner-heap-allocation O(P^2 / 64) word-level Koenig-Smolin sampler!
     std::shared_ptr<CliffordCircuitCpp> sample_clifford_circuit_seeded(uint64_t seed) const {
         std::mt19937_64 gen(seed);

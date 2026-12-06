@@ -6,7 +6,7 @@ clifford.py — Koenig-Smolin Exact Uniform Sp(2P, F_2) Sampler & Stabilizer Syn
 
 from __future__ import annotations
 
-from typing import Callable, List, Tuple
+from typing import Callable, List, Sequence, Tuple
 
 import numpy as np
 
@@ -90,6 +90,85 @@ def canonicalize_stabilizer_rref(G: np.ndarray, s: np.ndarray, n: int) -> Tuple[
         raise ValueError("Contradictory stabilizer (-I in span)")
     keep = ~zero_rows
     return G_w[keep], s_w[keep]
+
+
+def _affine_flag_from_canonical_rref(
+    G_c: np.ndarray, s_c: np.ndarray, perm_arr: np.ndarray, c_arr: np.ndarray
+) -> np.ndarray:
+    """Computes argmin_{x in A_psi} (x[perm_arr] ^ c_arr)_lex via reverse-column RREF on pure-Z stabilizers."""
+    n = G_c.shape[0]
+    z_only = np.flatnonzero(np.all(G_c[:, :n] == 0, axis=1))
+    m = len(z_only)
+    if m == 0:
+        x_out = np.zeros(n, dtype=np.uint8)
+        x_out[perm_arr] = c_arr
+        return x_out
+
+    z_perm = G_c[z_only, n:][:, perm_arr]
+    rhs = (s_c[z_only] ^ ((z_perm @ c_arr) & 1)).astype(np.uint8)
+    aug = np.hstack([z_perm.copy(), rhs[:, None]])
+
+    piv_col_for_row: List[Tuple[int, int]] = []
+    rk = 0
+    for col in range(n - 1, -1, -1):
+        if rk >= m:
+            break
+        nz = np.flatnonzero(aug[rk:, col])
+        if len(nz) == 0:
+            continue
+        sw = rk + int(nz[0])
+        if sw != rk:
+            aug[[rk, sw]] = aug[[sw, rk]]
+        elim = np.flatnonzero(aug[:, col])
+        elim = elim[elim != rk]
+        if len(elim) > 0:
+            aug[elim] ^= aug[rk]
+        piv_col_for_row.append((rk, col))
+        rk += 1
+
+    y = np.zeros(n, dtype=np.uint8)
+    for r_idx, col_idx in piv_col_for_row:
+        y[col_idx] = aug[r_idx, n]
+    x_out = np.zeros(n, dtype=np.uint8)
+    x_out[perm_arr] = y ^ c_arr
+    return x_out
+
+
+def affine_flag_born_pin(
+    tableau: np.ndarray,
+    perm: Sequence[int] | np.ndarray | None = None,
+    c_mask: Sequence[int] | np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    O(P^3) order- and history-invariant Born pinning on computational-basis support `A_psi`.
+
+    Selects the unique bitstring `x*(|psi>) = argmin_{x in A_psi} (x[perm] ^ c_mask)_lex`
+    via reverse-column RREF on the pure-Z subgroup of `|psi>`:
+      1. Invariant under stabilizer generator basis transformations `GL(P, F_2)`.
+      2. Satisfies Chernoff subset consistency (`x*(A) in B subseteq A => x*(B) == x*(A)`),
+         so sequential Z-measurements in any qubit order yield identical joint outcomes.
+      3. Uniformly varying `c_mask` over `{0, 1}^P` reproduces exact Born probabilities (`TV == 0`).
+    """
+    if not isinstance(tableau, np.ndarray) or tableau.ndim != 2:
+        raise TypeError("tableau must be a 2D integer numpy.ndarray")
+    n = tableau.shape[0]
+    G_c, s_c = SymplecticCliffordSimulator.validate_tableau(tableau, n)
+
+    if perm is None:
+        perm_arr = np.arange(n, dtype=np.int64)
+    else:
+        perm_arr = np.asarray(perm, dtype=np.int64)
+        if perm_arr.shape != (n,) or not np.array_equal(np.sort(perm_arr), np.arange(n, dtype=np.int64)):
+            raise ValueError(f"perm must be a permutation of range({n})")
+
+    if c_mask is None:
+        c_arr = np.zeros(n, dtype=np.uint8)
+    else:
+        c_arr = np.asarray(c_mask, dtype=np.uint8)
+        if c_arr.shape != (n,) or np.any((c_arr != 0) & (c_arr != 1)):
+            raise ValueError(f"c_mask must be a 1D binary array of length {n}")
+
+    return _affine_flag_from_canonical_rref(G_c, s_c, perm_arr, c_arr)
 
 
 class SymplecticCliffordSimulator:
@@ -241,16 +320,108 @@ class SymplecticCliffordSimulator:
         G_c, s_c = canonicalize_stabilizer_rref(G, s, P)
         return np.hstack([G_c, s_c[:, None]])
 
+    @staticmethod
+    def affine_flag_born_pin(
+        tableau: np.ndarray,
+        perm: Sequence[int] | np.ndarray | None = None,
+        c_mask: Sequence[int] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        return affine_flag_born_pin(tableau, perm=perm, c_mask=c_mask)
+
+    @classmethod
+    def measure_z(
+        cls,
+        tableau: np.ndarray,
+        qubits: int | Sequence[int] | np.ndarray,
+        coin_source: Tuple[Sequence[int] | np.ndarray | None, Sequence[int] | np.ndarray | None]
+        | Callable[[bytes, int], int]
+        | np.random.Generator
+        | None = None,
+    ) -> Tuple[int | np.ndarray, np.ndarray]:
+        """
+        Projectively measures `qubits` in the computational Z basis on an n-qubit stabilizer tableau.
+
+        - `coin_source = (perm, c_mask)`: order- and history-invariant affine-flag Born pinning.
+        - `coin_source = callable(canon_rref_bytes, qubit) -> bit`: per-step canonical-RREF hash callback.
+        - `coin_source = np.random.Generator`: standard i.i.d. Born sampling.
+        - `coin_source = None`: deterministic-only mode (raises ValueError if outcome is random).
+        """
+        if not isinstance(tableau, np.ndarray) or tableau.ndim != 2:
+            raise TypeError("tableau must be a 2D integer numpy.ndarray")
+        n = tableau.shape[0]
+        G_c, s_c = cls.validate_tableau(tableau, n)
+
+        scalar_query = isinstance(qubits, (int, np.integer)) and not isinstance(qubits, bool)
+        q_list = [int(qubits)] if scalar_query else [int(q) for q in qubits]
+        for q in q_list:
+            if q < 0 or q >= n:
+                raise ValueError(f"Measured qubit {q} out of range [0, {n})")
+
+        flag_mode = isinstance(coin_source, tuple)
+        if flag_mode:
+            if len(coin_source) != 2:
+                raise ValueError("Tuple coin_source must be (perm, c_mask)")
+            perm_in, cmask_in = coin_source
+            perm_arr = np.arange(n, dtype=np.int64) if perm_in is None else np.asarray(perm_in, dtype=np.int64)
+            if perm_arr.shape != (n,) or not np.array_equal(np.sort(perm_arr), np.arange(n, dtype=np.int64)):
+                raise ValueError(f"perm must be a permutation of range({n})")
+            c_arr = np.zeros(n, dtype=np.uint8) if cmask_in is None else np.asarray(cmask_in, dtype=np.uint8)
+            if c_arr.shape != (n,) or np.any((c_arr != 0) & (c_arr != 1)):
+                raise ValueError(f"c_mask must be a 1D binary array of length {n}")
+
+        outcomes = np.empty(len(q_list), dtype=np.uint8)
+        id_perm = np.arange(n, dtype=np.int64)
+        zero_c = np.zeros(n, dtype=np.uint8)
+
+        for idx, q in enumerate(q_list):
+            anticomm = np.flatnonzero(G_c[:, q])
+            if len(anticomm) == 0:
+                # Outcome is strictly deterministic across all x in A_psi.
+                det_bit = int(_affine_flag_from_canonical_rref(G_c, s_c, id_perm, zero_c)[q])
+                outcomes[idx] = det_bit
+                continue
+
+            if flag_mode:
+                bit = int(_affine_flag_from_canonical_rref(G_c, s_c, perm_arr, c_arr)[q])
+            elif isinstance(coin_source, np.random.Generator):
+                bit = int(coin_source.integers(0, 2))
+            elif callable(coin_source):
+                packed = cls.pack_tableau(np.hstack([G_c, s_c[:, None]]))
+                bit = int(coin_source(packed, q)) & 1
+            elif coin_source is None:
+                raise ValueError(f"Qubit {q} has non-deterministic Z outcome and coin_source is None")
+            else:
+                raise TypeError("Unsupported coin_source type")
+
+            piv = int(anticomm[0])
+            wp, sp = G_c[piv].copy(), int(s_c[piv])
+            others = anticomm[1:]
+            if len(others) > 0:
+                gs = np.sum(_pauli_g_phase_rows(G_c[others, :n], G_c[others, n:], wp[:n], wp[n:]), axis=1)
+                s_c[others] ^= np.uint8(sp) ^ (((gs & 3) == 2).astype(np.uint8))
+                G_c[others] ^= wp[None, :]
+            G_c[piv] = 0
+            G_c[piv, n + q] = 1
+            s_c[piv] = np.uint8(bit)
+            G_c, s_c = canonicalize_stabilizer_rref(G_c, s_c, n)
+            outcomes[idx] = bit
+
+        post_tab = np.hstack([G_c, s_c[:, None]])
+        return (int(outcomes[0]) if scalar_query else outcomes), post_tab
+
     def project_ancilla_syndromes(
         self,
         encoded_tableau: np.ndarray,
         circuit: Tuple[np.ndarray, List[np.ndarray]],
-        coin_source: Callable[[bytes, int], np.ndarray] | np.random.Generator | None = None,
+        coin_source: Tuple[Sequence[int] | np.ndarray | None, Sequence[int] | np.ndarray | None]
+        | Callable[[bytes, int], np.ndarray]
+        | np.random.Generator
+        | None = None,
     ) -> Tuple[bool, float, int | None, np.ndarray]:
         """
         Inverts `circuit` and performs projective `|0>` syndrome measurement on all ancillas.
-        - If `coin_source` is a `Callable[[canonical_rref_bytes, k], bits]`, implements
-          **Born pinning** (*state-class-bound Born sampling* invariant under GL(P, F_2) row ops).
+        - If `coin_source` is `(perm, c_mask)`, uses order-invariant affine-flag Born pinning.
+        - If `coin_source` is a `Callable[[canonical_rref_bytes, k], bits]`, uses state-hash Born pinning.
         - If `coin_source` is a `np.random.Generator`, samples `k` i.i.d. Born coins from `rng`.
         - If `coin_source` is `None`, accepts iff `prob == 1.0` (`k == 0`).
         Returns `(accepted, acceptance_prob, num_random_ancillas_or_None, post_data_tableau)`.
@@ -269,6 +440,8 @@ class SymplecticCliffordSimulator:
                 s[ac] ^= (((gs + 1) & 3) == 2).astype(np.uint8)
                 G[ac] ^= h[None, :]
         s ^= (((G[:, :P] @ pauli_bits[P:]) ^ (G[:, P:] @ pauli_bits[:P])) & 1).astype(np.uint8)
+
+        inv_pre_meas = np.hstack([G.copy(), s[:, None]]) if isinstance(coin_source, tuple) else None
 
         rand_ancillas = 0
         for q in range(nd, P):
@@ -317,6 +490,10 @@ class SymplecticCliffordSimulator:
             return True, 1.0, 0, rec_data
         if coin_source is None:
             return False, prob, rand_ancillas, rec_data
+        if isinstance(coin_source, tuple):
+            perm_in, cmask_in = coin_source
+            x_star = affine_flag_born_pin(inv_pre_meas, perm=perm_in, c_mask=cmask_in)
+            return bool(np.all(x_star[nd:] == 0)), prob, rand_ancillas, rec_data
         if isinstance(coin_source, np.random.Generator):
             coins = coin_source.integers(0, 2, size=rand_ancillas, dtype=np.uint8)
         else:

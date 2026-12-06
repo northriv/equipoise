@@ -226,6 +226,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("tableau"),
             py::arg("expected_n")
         )
+        .def_static(
+            "affine_flag_born_pin",
+            &SymplecticCliffordKernelCpp::affine_flag_born_pin,
+            py::arg("tableau"),
+            py::arg("perm"),
+            py::arg("c_mask")
+        )
         .def(
             "sample_clifford_circuit_seeded",
             &SymplecticCliffordKernelCpp::sample_clifford_circuit_seeded,

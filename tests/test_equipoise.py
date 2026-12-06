@@ -20,6 +20,7 @@ from equipoise import (
     SymplecticCliffordSimulator,
     Versor,
     VersorGroupM13,
+    affine_flag_born_pin,
 )
 from equipoise.clifford import _pauli_g_phase_rows, _transvections_mapping_e0f0
 from equipoise.statevector import apply_1q_gate
@@ -154,6 +155,57 @@ class TestEquipoisePackage(unittest.TestCase):
                 break
         else:
             self.fail("no sampled circuit produced random ancilla outcomes")
+
+    def test_affine_flag_born_pinning_order_history_and_tv_zero(self):
+        rng = np.random.default_rng(31415)
+        sim5 = SymplecticCliffordSimulator(num_data=2, num_syndrome=3)
+
+        # 1. Generator gauge invariance, sequential order invariance, and history invariance
+        for _ in range(40):
+            circ = sim5.sample_clifford_circuit(rng)
+            tab = sim5.encode_with_ancillas(sim5.bell_pairs_tableau(2), circ)
+            perm = rng.permutation(5)
+            c_mask = rng.integers(0, 2, size=5, dtype=np.uint8)
+
+            # Apply a GL(5, F_2) row operation + row permutation to verify gauge invariance
+            gauged = tab.copy()
+            gs = int(np.sum(_pauli_g_phase_rows(gauged[0, :5], gauged[0, 5:10], gauged[1, :5], gauged[1, 5:10])))
+            gauged[0, 10] ^= np.uint8(int(gauged[1, 10]) ^ int((gs & 3) == 2))
+            gauged[0, :10] ^= gauged[1, :10]
+            gauged = gauged[[4, 0, 2, 1, 3]]
+
+            x_joint = affine_flag_born_pin(tab, perm=perm, c_mask=c_mask)
+            self.assertTrue(np.array_equal(x_joint, affine_flag_born_pin(gauged, perm=perm, c_mask=c_mask)))
+
+            ord1 = rng.permutation(5)
+            ord2 = rng.permutation(5)
+            b1, post1 = sim5.measure_z(tab, ord1, coin_source=(perm, c_mask))
+            b2, post2 = sim5.measure_z(gauged, ord2, coin_source=(perm, c_mask))
+            u1 = np.empty(5, dtype=np.uint8)
+            u2 = np.empty(5, dtype=np.uint8)
+            u1[ord1] = b1
+            u2[ord2] = b2
+            self.assertTrue(np.array_equal(u1, x_joint))
+            self.assertTrue(np.array_equal(u2, x_joint))
+            self.assertTrue(np.array_equal(post1, post2))
+
+            # Split 2-stage partial measurement vs reversed 2-stage measurement
+            _, mid_a = sim5.measure_z(tab, [0, 2], coin_source=(perm, c_mask))
+            _, mid_b = sim5.measure_z(tab, [2, 0], coin_source=(perm, c_mask))
+            self.assertTrue(np.array_equal(mid_a, mid_b))
+
+        # 2. Exhaustive TV == 0 Born rule check over all c_mask in {0, 1}^4
+        sim4 = SymplecticCliffordSimulator(num_data=2, num_syndrome=2)
+        for _ in range(15):
+            tab4 = sim4.encode_with_ancillas(sim4.bell_pairs_tableau(2), sim4.sample_clifford_circuit(rng))
+            perm4 = rng.permutation(4)
+            counts = {}
+            for m_int in range(16):
+                c_vec = np.array([(m_int >> i) & 1 for i in range(4)], dtype=np.uint8)
+                key = tuple(int(v) for v in affine_flag_born_pin(tab4, perm=perm4, c_mask=c_vec))
+                counts[key] = counts.get(key, 0) + 1
+            expected_hits = 16 // len(counts)
+            self.assertTrue(all(v == expected_hits for v in counts.values()))
 
     def test_statevector_expander_and_neg_zero_canonicalization(self):
         rng = np.random.default_rng(55)
