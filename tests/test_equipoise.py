@@ -26,6 +26,7 @@ from equipoise import (
     adjacent_gap_ratio,
     affine_flag_born_pin,
     kramers_doublet_splittings,
+    spinor_fock_lift_so4,
 )
 from equipoise.clifford import _pauli_g_phase_rows, _transvections_mapping_e0f0
 from equipoise.statevector import apply_1q_gate
@@ -319,7 +320,14 @@ class TestEquipoisePackage(unittest.TestCase):
                 self.assertEqual(wind, (sx, sy))
 
         gs0 = tc.ground_state_tableau(logical_basis="Z", sector=(0, 0))
-        self.assertEqual(tc.kitaev_preskill_topological_entropy(gs0), -1)
+        self.assertEqual(tc.kitaev_preskill_topological_entropy(gs0, margin=1.0), -1)
+        tc8 = KitaevToricCode(lx=8, ly=8)
+        gs8 = tc8.ground_state_tableau(logical_basis="X", sector=(1, 0))
+        self.assertEqual(tc8.kitaev_preskill_topological_entropy(gs8, margin=1.0), -1)
+        self.assertEqual(tc8.kitaev_preskill_topological_entropy(gs8, margin=1.5), -1)
+        triv8 = np.zeros((tc8.P, 2 * tc8.P + 1), dtype=np.uint8)
+        triv8[np.arange(tc8.P), np.arange(tc8.P)] = 1
+        self.assertEqual(tc8.kitaev_preskill_topological_entropy(triv8, margin=1.0), 0)
         m_pair = tc.apply_m_string(gs0, [tc.h_link(1, 2), tc.h_link(1, 3)])
         stars, plaqs = tc.syndromes(m_pair)
         self.assertTrue(np.all(stars == 1))
@@ -343,19 +351,34 @@ class TestEquipoisePackage(unittest.TestCase):
         self.assertEqual(hc_b.chern_number(nk=21), -1)
         self.assertEqual(hc_b.chern_number(nk=21, floquet_tau=0.35, floquet_order="xyz"), -1)
         self.assertEqual(hc_b.chern_number(nk=21, floquet_tau=0.35, floquet_order="zyx"), 1)
+        # Anomalous chiral Floquet phase at tau=0.70: band Chern nu_F = 0, yet RLBL (W_0, W_pi) = (1, 1)
+        hc_f = KitaevHoneycombModel(12, 12, jx=1.0, jy=1.0, jz=1.0, kappa=0.0)
+        self.assertEqual(hc_f.floquet_winding_numbers(0.35, nk=18, nt_seg=8), (1, 0))
+        self.assertEqual(hc_f.floquet_winding_numbers(0.70, nk=18, nt_seg=8), (1, 1))
+        self.assertEqual(hc_f.chern_number(nk=21, floquet_tau=0.70, floquet_order="xyz"), 0)
 
         u_va = hc_a.insert_vortex_pair(hc_a.uniform_flux_bonds(), (2, 2), (2, 8))
         u_vb = hc_b.insert_vortex_pair(hc_b.uniform_flux_bonds(), (2, 2), (2, 8))
         self.assertGreater(float(np.min(np.abs(hc_a.majorana_spectrum(u_va)))), 0.4)
         self.assertLess(float(np.min(np.abs(hc_b.majorana_spectrum(u_vb)))), 1e-3)
 
-        # 4. Microscopic Kato 4-vortex non-Abelian Ising braiding on 12x12 honeycomb torus
-        zm4, o12, o23 = hc_b.braid_four_vortices_kato(kappa=0.25, n_interp=5)
+        # 4. Microscopic Kato 4-vortex braiding: gap protection, path invariance & Spin(4) physical SU(2) lift
+        zm4, o12, o23, min_gap = hc_b.braid_four_vortices_kato(
+            kappa=0.25, n_interp=5, detour_offset=(3, 3), return_min_gap=True
+        )
+        _, o12_alt, _ = hc_b.braid_four_vortices_kato(kappa=0.25, n_interp=5, detour_offset=(4, 3))
+        self.assertGreater(min_gap, 0.25)
+        self.assertLess(float(np.linalg.norm(o12 - o12_alt)), 0.15)
         self.assertLess(float(np.linalg.norm(o12.T @ o12 - np.eye(4))), 1e-12)
         self.assertLess(float(np.linalg.norm(o23.T @ o23 - np.eye(4))), 1e-12)
         self.assertAlmostEqual(float(np.linalg.det(o12)), 1.0, places=11)
-        # Non-Abelian braid holonomies strictly do not commute (||[O_12, O_23]||_F ~= sqrt(6) > 2.0)
         self.assertGreater(float(np.linalg.norm(o12 @ o23 - o23 @ o12)), 1.9)
+
+        _, u12_even, u12_odd = spinor_fock_lift_so4(o12)
+        _, u23_even, u23_odd = spinor_fock_lift_so4(o23)
+        for u12_p, u23_p in [(u12_even, u23_even), (u12_odd, u23_odd)]:
+            proj_comm = 0.5 * abs(complex(np.trace(u12_p @ u23_p @ u12_p.conj().T @ u23_p.conj().T)))
+            self.assertAlmostEqual(proj_comm, 0.5, delta=0.12)
 
 
 if __name__ == "__main__":

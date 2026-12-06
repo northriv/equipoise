@@ -10,7 +10,7 @@ from .clifford import (
     affine_flag_born_pin,
     canonicalize_stabilizer_rref,
 )
-from .kitaev import KitaevHoneycombModel, KitaevToricCode
+from .kitaev import KitaevHoneycombModel, KitaevToricCode, spinor_fock_lift_so4
 from .statevector import (
     ExchangeSpinSimulator,
     QuantumExpanderSimulator,
@@ -47,4 +47,5 @@ __all__ = [
     "kramers_doublet_splittings",
     "KitaevToricCode",
     "KitaevHoneycombModel",
+    "spinor_fock_lift_so4",
 ]

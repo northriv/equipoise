@@ -51,6 +51,57 @@ def _gf2_rank(mat: np.ndarray) -> int:
     return r
 
 
+def spinor_fock_lift_so4(o_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Lifts an orthogonal Majorana zero-mode holonomy `O in SO(4)` to the exact 2-fermion Spin(4)
+    Fock operator `U_fock = exp(-1/4 sum_{a,b} (log O)_{ab} gamma_a gamma_b) in SU(4)` satisfying
+    exact Heisenberg covariance `U_fock^dag gamma_a U_fock = sum_b O_{ba} gamma_b` and fermion-parity
+    conservation `[U_fock, -gamma_1 gamma_2 gamma_3 gamma_4] = 0`.
+
+    Returns `(U_fock_4x4, U_phys_even_2x2, U_phys_odd_2x2)`, where `U_phys_even_2x2` and
+    `U_phys_odd_2x2` are the physical Z_2-gauge-parity-projected 2-state topological qubit gates.
+    """
+    o_arr = np.asarray(o_mat, dtype=np.float64)
+    if o_arr.shape != (4, 4):
+        raise ValueError("o_mat must have shape (4, 4)")
+    sym = 0.5 * (o_arr + o_arr.T)
+    skew = 0.5 * (o_arr - o_arr.T)
+    c_vals, q_vecs = np.linalg.eigh(sym)
+    log_a = np.zeros((4, 4), dtype=np.float64)
+    used = np.zeros(4, dtype=bool)
+    for idx in range(4):
+        if used[idx]:
+            continue
+        grp = np.flatnonzero((~used) & (np.abs(c_vals - c_vals[idx]) < 1e-6))
+        used[grp] = True
+        q_g = q_vecs[:, grp]
+        c_mean = float(np.clip(np.mean(c_vals[grp]), -1.0, 1.0))
+        if c_mean > 1.0 - 1e-12:
+            continue
+        if c_mean < -1.0 + 1e-12:
+            for p in range(0, len(grp), 2):
+                u_v, v_v = q_g[:, p], q_g[:, p + 1]
+                log_a += math.pi * (np.outer(v_v, u_v) - np.outer(u_v, v_v))
+            continue
+        theta = math.acos(c_mean)
+        log_a += q_g @ ((theta / math.sin(theta)) * (q_g.T @ skew @ q_g)) @ q_g.T
+
+    i2 = np.eye(2, dtype=np.complex128)
+    sx = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+    sy = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+    sz = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+    gammas = [np.kron(sx, i2), np.kron(sy, i2), np.kron(sz, sx), np.kron(sz, sy)]
+    gen = np.zeros((4, 4), dtype=np.complex128)
+    for a in range(4):
+        for b in range(a + 1, 4):
+            gen += 0.5 * log_a[a, b] * (gammas[a] @ gammas[b])
+    evals, evecs = np.linalg.eigh(1j * gen)
+    u_fock = (evecs * np.exp(1j * evals)) @ evecs.conj().T
+    even_idx = [0, 3]
+    odd_idx = [1, 2]
+    return u_fock, u_fock[np.ix_(even_idx, even_idx)], u_fock[np.ix_(odd_idx, odd_idx)]
+
+
 class KitaevToricCode:
     """
     Kitaev's Abelian `Z_2` Toric Code `H = -J_e sum_v A_v - J_m sum_p B_p` on an `Lx x Ly` square torus
@@ -234,19 +285,22 @@ class KitaevToricCode:
         cols = comp + [P + q for q in comp]
         return _gf2_rank(G_c[:, cols]) + len(reg_set) - P
 
-    def kitaev_preskill_topological_entropy(self, tableau: np.ndarray) -> int:
+    def kitaev_preskill_topological_entropy(self, tableau: np.ndarray, *, margin: float = 1.0) -> int:
         """
         Computes the exact Kitaev-Preskill disk tripartition topological entanglement entropy
         `S_topo = S(A) + S(B) + S(C) - S(AB) - S(BC) - S(CA) + S(ABC)` in bits (`-1` for `Z_2` topological order).
-        Requires `lx >= 6` and `ly >= 6` so the disk `ABC` does not wrap around the torus.
+        Requires `lx >= 6` and `ly >= 6`; `margin` deforms the contractible disk `ABC` to verify
+        area-law cancellation and boundary-shape invariance.
         """
         if self.lx < 6 or self.ly < 6:
             raise ValueError("Kitaev-Preskill contractible disk tripartition requires lx >= 6 and ly >= 6")
         reg_a: List[int] = []
         reg_b: List[int] = []
         reg_c: List[int] = []
-        x_lo, x_hi = 1.0, float(self.lx) - 1.5
-        y_lo, y_hi = 1.0, float(self.ly) - 1.5
+        x_lo, x_hi = float(margin), float(self.lx) - float(margin) - 0.5
+        y_lo, y_hi = float(margin), float(self.ly) - float(margin) - 0.5
+        if x_hi - x_lo < 2.5 or y_hi - y_lo < 2.5:
+            raise ValueError("margin is too large for contractible disk tripartition on this torus")
         x_mid = 0.5 * (x_lo + x_hi) + 0.05
         y_mid = 0.5 * (y_lo + y_hi) + 0.05
         for x in range(self.lx):
@@ -530,16 +584,85 @@ class KitaevHoneycombModel:
         r2 = step_rot(order[2], tau)
         return r0 @ r1 @ r2 @ r1 @ r0
 
+    def floquet_winding_numbers(
+        self,
+        tau: float,
+        *,
+        order: str = "xyz",
+        nk: int = 22,
+        nt_seg: int = 10,
+    ) -> Tuple[int, int]:
+        """
+        Computes the Rudner-Lindner-Berg-Levin (`Phys. Rev. X 3, 031005 (2013)`) 3-torus
+        micromotion winding numbers `(W_0, W_pi) in Z x Z` for the `0`- and `pi`-quasienergy gaps
+        of the zero-field 2-spin Floquet Honeycomb drive (`W_pi - W_0 == chern_number`).
+        Distinguishes conventional chiral Floquet phases (`W_0 = +-1, W_pi = 0`) from anomalous
+        chiral Floquet phases (`W_0 = W_pi = +-1`, where band Chern number `nu_F = 0` vanishes
+        yet both `0` and `pi` gaps host topological edge and vortex Majorana modes).
+        """
+        if nk < 8 or nt_seg < 4:
+            raise ValueError("Require nk >= 8 and nt_seg >= 4 for 3-torus winding integration")
+        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+        j_map = {"x": self.jx, "y": self.jy, "z": self.jz}
+        n_steps_forward = len(order) * nt_seg
+
+        def eval_winding(gap_phase: float) -> int:
+            u_grid = np.zeros((nk, nk, n_steps_forward + nt_seg, 2, 2), dtype=np.complex128)
+            for i, k1 in enumerate(ks):
+                e1 = np.exp(1j * k1)
+                for j, k2 in enumerate(ks):
+                    e2 = np.exp(1j * k2)
+                    cur = np.eye(2, dtype=np.complex128)
+                    t_idx = 0
+                    for ch in order:
+                        ph = 1.0 if ch == "z" else (e1 if ch == "x" else e2)
+                        for m in range(nt_seg):
+                            th = 2.0 * (m / nt_seg) * tau * j_map[ch]
+                            c, s = math.cos(th), math.sin(th)
+                            step = np.array([[c, -s * ph], [s * np.conj(ph), c]], dtype=np.complex128)
+                            u_grid[i, j, t_idx] = step @ cur
+                            t_idx += 1
+                        th_full = 2.0 * tau * j_map[ch]
+                        cf, sf = math.cos(th_full), math.sin(th_full)
+                        cur = np.array([[cf, -sf * ph], [sf * np.conj(ph), cf]], dtype=np.complex128) @ cur
+
+                    h_skew = 0.5j * (cur - cur.conj().T)
+                    _, v_h = np.linalg.eigh(h_skew)
+                    lams = np.array([np.vdot(v_h[:, 0], cur @ v_h[:, 0]), np.vdot(v_h[:, 1], cur @ v_h[:, 1])])
+                    raw_eps = -np.angle(lams)
+                    phis = gap_phase + np.mod(raw_eps - gap_phase, 2.0 * math.pi)
+                    for m in range(nt_seg):
+                        s_frac = 1.0 - (m / nt_seg)
+                        u_grid[i, j, t_idx] = (v_h * np.exp(-1j * s_frac * phis)) @ v_h.conj().T
+                        t_idx += 1
+
+            u_dag = u_grid.conj().transpose(0, 1, 2, 4, 3)
+            a1 = 0.5 * np.einsum("ijkab,ijkbc->ijkac", u_dag, np.roll(u_grid, -1, axis=0) - np.roll(u_grid, 1, axis=0))
+            a2 = 0.5 * np.einsum("ijkab,ijkbc->ijkac", u_dag, np.roll(u_grid, -1, axis=1) - np.roll(u_grid, 1, axis=1))
+            a3 = 0.5 * np.einsum("ijkab,ijkbc->ijkac", u_dag, np.roll(u_grid, -1, axis=2) - np.roll(u_grid, 1, axis=2))
+            comm23 = np.einsum("ijkab,ijkbc->ijkac", a2, a3) - np.einsum("ijkab,ijkbc->ijkac", a3, a2)
+            tr_sum = np.sum(np.einsum("ijkab,ijkba->ijk", a1, comm23))
+            return int(np.rint(float(np.real(3.0 * tr_sum / (24.0 * math.pi**2)))))
+
+        return eval_winding(0.0), eval_winding(math.pi)
+
     def braid_four_vortices_kato(
-        self, *, kappa: float = 0.25, n_interp: int = 8
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self,
+        *,
+        kappa: float = 0.25,
+        n_interp: int = 8,
+        detour_offset: Tuple[int, int] | None = None,
+        return_min_gap: bool = False,
+    ):
         """
         Performs microscopic real-space Kato adiabatic parallel transport of 4 pi-flux vortices
-        on the honeycomb torus (`l1, l2 >= 12`), returning `(zero_mode_energies, O_12, O_23)` where
-        `O_12, O_23 in SO(4)` are the Majorana zero-mode holonomy matrices for exchanging vortices
-        `1 <-> 2` and `2 <-> 3`:
-          - Non-Abelian Ising statistics: `||O_12 O_23 - O_23 O_12||_F -> sqrt(6) ~= 2.4495`
-          - Artin braid group relation  : `||O_12 O_23 O_12 - O_23 O_12 O_23||_F -> 0`
+        on the honeycomb torus (`l1, l2 >= 12`) directly from the `P x P` Majorana Hamiltonian `K(u)`
+        by continuously interpolating bond variables `u_e(theta) = cos(theta)` along lattice exchange
+        paths and accumulating instantaneous 4-zero-mode projectors `P_4(theta)` via polar parallel
+        transport `V <- P_4 polar(P_4^T V)` (no hardcoded Ivanov matrices are used).
+
+        Returns `(zero_mode_energies, O_12, O_23)` (or `(..., min_adiabatic_gap)` if `return_min_gap=True`),
+        with global Z_2 site-gauge sign canonically fixed by stationary spectator-vortex trace (`Tr(O) > 0`).
         """
         if self.l1 < 12 or self.l2 < 12:
             raise ValueError("Well-separated 4-vortex microscopic braiding requires l1 >= 12 and l2 >= 12")
@@ -552,18 +675,21 @@ class KitaevHoneycombModel:
         mid = self.P // 2
         ev0, ec0 = np.linalg.eigh(1j * self.majorana_matrix(u0, kappa=kappa))
         zm_evals = ev0[mid - 2 : mid + 2]
+        min_gap = float(ev0[mid + 2] - ev0[mid + 1])
         uc0 = ec0[:, mid - 2 : mid + 2]
         v_init, _, _ = np.linalg.svd(np.column_stack([np.real(uc0), np.imag(uc0)]), full_matrices=False)
         v_init = v_init[:, :4]
 
         def hop(u_cur: np.ndarray, v_cur: np.ndarray, pa: Tuple[int, int], pb: Tuple[int, int]):
+            nonlocal min_gap
             e_idx = self._dual_edge_bond_index(pa, pb)
             u_orig = u_cur[e_idx]
             u_w = u_cur.copy()
             v_w = v_cur.copy()
             for s in range(1, n_interp + 1):
                 u_w[e_idx] = u_orig * math.cos(math.pi * s / n_interp)
-                _, ec = np.linalg.eigh(1j * self.majorana_matrix(u_w, kappa=kappa))
+                ev, ec = np.linalg.eigh(1j * self.majorana_matrix(u_w, kappa=kappa))
+                min_gap = min(min_gap, float(ev[mid + 2] - ev[mid + 1]))
                 uc = ec[:, mid - 2 : mid + 2]
                 p4, _, _ = np.linalg.svd(np.column_stack([np.real(uc), np.imag(uc)]), full_matrices=False)
                 p4 = p4[:, :4]
@@ -598,13 +724,19 @@ class KitaevHoneycombModel:
                 for m in range(len(pth) - 1):
                     u_c, v_c = hop(u_c, v_c, pth[m], pth[m + 1])
             tau = site_gauge(u0, u_c)
-            return v_init.T @ (tau[:, None] * v_c)
+            o_raw = v_init.T @ (tau[:, None] * v_c)
+            return -o_raw if float(np.trace(o_raw)) < 0.0 else o_raw
 
-        off1, off2 = max(3, s1 // 2), max(3, s2 // 2)
+        if detour_offset is None:
+            off1, off2 = max(3, s1 // 2), max(3, s2 // 2)
+        else:
+            off1, off2 = int(detour_offset[0]), int(detour_offset[1])
         aux12 = ((2 - off1) % self.l1, 2 + s2 // 2)
         aux23 = (2 + s1 // 2, (2 + s2 + off2) % self.l2)
         o_12 = exchange([(v1, aux12), (v2, v1), (aux12, v2)])
         o_23 = exchange([(v2, aux23), (v3, v2), (aux23, v3)])
+        if return_min_gap:
+            return zm_evals, o_12, o_23, min_gap
         return zm_evals, o_12, o_23
 
     def exact_spin_flux_free_check(self, *, rng_seed: int = 7) -> Tuple[float, float, float]:
