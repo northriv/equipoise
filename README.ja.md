@@ -2,47 +2,94 @@
 
 [English](./README.md) | **日本語**
 
-**Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（$\mathrm{TV} = 0$）の有限群厳密一様サンプリング**、**離散スピノル回転群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン系・2D/3D Kitaev スピン液体・2 スピン交換模型上の射影測定・トポロジカル相・実時間ダイナミクス計算**を提供します。汎用量子状態シミュレータの代替ではありませんが、既知の可解な代数・ゲージ構造（[位置づけと先行研究](#位置づけと先行研究)）を利用して $2^P$ の指数壁を回避し、一般的な PC 上で数百〜1 万スピン級の物理量を短時間で厳密計算しつつ、小規模な完全状態ベクトルと同一コードベース内で相互検算できるよう設計されています。
+**Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（`TV = 0`）の有限群厳密一様サンプリング**、**離散スピノル回転群** $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ **への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン系・2D/3D Kitaev スピン液体・2スピン交換模型上の射影測定・トポロジカル相・実時間ダイナミクス計算**を提供します。汎用量子状態シミュレータの代替ではありませんが、既知の可解な代数・ゲージ構造（[位置づけと先行研究](#位置づけと先行研究)）を利用して $2^P$ の指数壁を回避し、一般的な PC 上で数百〜10,000スピン級の物理量を短時間で厳密計算しつつ、小規模な完全状態ベクトルと同一コードベース内で相互検算できるよう設計されています。
 
 ## 計算規模と実用性
 
 Equipoise は、対象模型の対称性・可積分性に応じて計算表現を切り替えることで、指数関数的に増大する $2^P$ 次元ヒルベルト空間を直接保持せずに数値実験を行います（扱える状態・相互作用には各形式の制約があります）。
 
-- **パウリ安定器状態（最大 $P = 4{,}096$ スピン、2D トーリック符号閉ループでは $P \ge 10{,}000$ スピン）**: $P(2P+1)\text{ bit}$ のシンプレクティック表（$P=144$ で表本体 `5.1 KiB`、$P=1{,}024$ で `256.1 KiB`）のみで状態を表現し、大域 Clifford 発展と階層磁場ピン留め（`affine_flag_born_pin`）を多項式時間で処理します。さらに 2D トーリック符号では双対グラフ上のマトロイド木分解（`sample_closed_loop_config_graph`）により、密な RREF とビット単位で厳密一致する閉ループ配位を $O(P\alpha(P))$ 時間で生成します。
-- **2D/3D Kitaev スピン液体（数百〜数千スピン）**: 固定 $\mathbb{Z}_2$ フラックスセクター内でスピン数に比例する $P \times P$ 自由マヨラナ行列へ厳密帰着し、チャーン数・3 次元巻き数・マヨラナ Weyl 点・微視的 Kato 断熱 4 渦非可換ブレイディング・フラックスクエンチ動的スピン相関を計算します。
-- **小規模完全状態ベクトル（最大 $P = 18$ スピン、状態配列本体 `4.00 MiB`）**: 非可積分交換模型の準位統計や、安定器・自由マヨラナ簡約計算に対する機械精度での直接検算に用います。
+- **パウリ安定器状態（最大 4,096 スピン、2D トーリック符号閉ループでは 10,000〜1,000,000 スピン）**: $P(2P+1)$ bit のシンプレクティック表（`P = 144` で表本体 `5.1 KiB`、`P = 1,024` で `256.1 KiB`）のみで状態を表現し、大域 Clifford 発展と階層磁場ピン留め（`affine_flag_born_pin`）を多項式時間で処理します。さらに 2D トーリック符号では双対グラフ上のマトロイド全域森分解（`sample_closed_loop_config_graph`）により、密な RREF とビット単位で厳密一致する閉ループ配位をほぼ線形時間 $O(P\alpha(P))$ で生成します。
+- **2D/3D Kitaev スピン液体（数百〜数千スピン、実時間伝播は 100,000 スピン）**: 固定 $\mathbb{Z}_2$ フラックスセクター内でスピン数に比例する $P \times P$ 自由マヨラナ行列へ厳密帰着し、チャーン数・3次元巻き数・マヨラナ Weyl 点・微視的 Kato 断熱4渦非可換ブレイディング・フラックスクエンチ動的スピン相関を計算します。
+- **小規模完全状態ベクトル（最大 18 スピン、状態配列本体 `4.00 MiB`）**: 非可積分交換模型の準位統計や、安定器・自由マヨラナ簡約計算に対する機械精度での直接検算に用います。
 
-| 模型・処理 | スピン数 $P$ | 表現データ本体容量※ | 実測時間（Python + NumPy） | 実測時間（同梱 [`cpp/`](./cpp/README.md) 疎行列 / NEON） |
+| 模型・処理 | スピン数 `P` | 表現データ本体容量※ | 実測時間（Python + NumPy） | 実測時間（同梱 [`cpp/`](./cpp/README.md) 疎行列 / NEON） |
 | :--- | :---: | :---: | :---: | :---: |
 | Clifford 安定器 + `affine_flag_born_pin` | `144` | `5.1 KiB`（パック表） | encode `23.1 ms` / pin `2.4 ms` | encode `0.31 ms` / pin `0.02 ms` |
-| Clifford 安定器 + `affine_flag_born_pin` | `1,024` | `256.1 KiB`（パック表） | `uint64` pin `645 ms` | $\mathrm{Sp}(2048)$ encode `31.8 ms` / pin `2.5 ms` |
+| Clifford 安定器 + `affine_flag_born_pin` | `1,024` | `256.1 KiB`（パック表） | `uint64` pin `645 ms` | `Sp(2048)` encode `31.8 ms` / pin `2.5 ms` |
 | 2D Toric Code 閉ループ Born pinning | `10,000` / `1,000,000` | `1.2 KiB` / `122 KiB` | `10,000` スピン `14.7 ms` | **`1,000,000` スピン (`500×1000`) `58.2 ms`** |
 | 2D Kitaev 微視的 Kato 4渦ブレイディング | `512` (`16×16`) | `2.00 MiB`（密）/ `~75 KiB`（疎） | 132段密対角化 `13.5 s` | **`SimplicialLDLT` 逆反復 `0.30 s`（45倍高速）** |
-| 2D Kitaev 微視的 Kato 4渦ブレイディング | `4,608` (`48×48`) | `~660 KiB`（疎 $K(u)$） | — | **`24.6 s`（$\mathrm{SU}(2)$ 交換子 `0.50002`）** |
+| 2D Kitaev 微視的 Kato 4渦ブレイディング | `4,608` (`48×48`) | `~660 KiB`（疎行列） | — | **`24.6 s`（SU(2) トレース `0.50002`）** |
 | 2D Kitaev 実時間マヨラナ端波束伝播 | `100,000` (`250×200`) | `~14 MiB`（ELLPACK-9） | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | 完全状態ベクトル 2スピン交換発展 | `18` | `4.00 MiB`（`complex128` 配列） | 72ゲート Floquet 発展 `33.7 ms` | — |
 
 *※容量は各表現のデータ構造本体のサイズであり、Python プロセス全体のメモリ使用量ではありません。実測値は Apple Silicon macOS 上での計測結果です。*
 
-![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.svg)
+![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.png)
 
 ## コア構成要素
 
-1. **`VersorGroupM13`（`Versor`）** — メルセンヌ素数 $M_{13} = 8191 = 2^{13}-1$ 上でスピン $1/2$ 回転群の有限体対応物 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$（位数 $549{,}554{,}503{,}680$、$2^{39}$ の $99.96338\%$）を構成します。離散 $U(1)$ 位相円 $|U(1, \mathbb{F}_{8191^2})| = 8192 = 2^{13}$ と分岐なしの $O(1)$ 離散対数表を用い、2 本の特異 Hopf 円（$2 \times 2^{13} = 2^{14}$ 元）と $8{,}189$ 個の一般二重位相軌道（各 $2^{26}$ 元）への層別分解に整合した添字（位相フィールドの分解・合成は 13-bit シフトのみ）と群元の間をテーブル参照および $\mathbb{F}_{8191^2}$ 乗算で相互変換します（38↔39 bit 直列化および添字上の群積・逆元演算を含む）。
-2. **`FiniteUnitaryMeshM13`** — Chalker–Coddington ネットワークやマッハ・ツェンダー干渉計（MZI）と同型のブリックウォール散乱ネットワークを有限ユニタリー群 $U(2, \mathbb{F}_{8191^2})$ 上で構成した厳密な Floquet / Kac ウォークです。連続浮動小数点演算で問題になる長時間発展後のユニタリー性破れなし（$P_{\text{fail}} = 0$）で厳密な時間反転回復（代数的 Loschmidt エコー）を実現し、表示用の正定値エルミート行列リフトを備えています。
-3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — パウリ安定器形式（互いに可換な多スピン・プラケット射影演算子で規定される状態、既定 $P = 144$ スピン・最大 $P = 4{,}096$ スピン）のシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様な大域 Floquet Clifford 発展（$\mathrm{TV} = 0$）、補助スピン（アンシラ）への射影測定、および縮退した古典イジング基底多様体から階層的クエンチ縦磁場で一意なスピン配置をピン留めする `uint64` ビットパック **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
-4. **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — 外場ゼロ（$\mathbf{B} = \mathbf{0}$、1 スピン・ゼーマン項なし）の 2 スピン交換相互作用による Floquet スピン鎖シミュレータ（$P \le 18$ スピン）です。等方ハイゼンベルク交換（全スピン $S_{\mathrm{tot}} = 0$ の共鳴原子価結合 RVB シングレット空間を保存し一様 $\mathrm{SU}(2)$ 回転に不変）、離散スピン反転パリティを保存する異方 $XYZ$ 交換、およびスピン軌道結合異方性によりユニタリー・スピン回転対称性を破りつつ時間反転 $\Theta = (i\sigma^y)^{\otimes P}\mathcal{K}$ を保つ Dzyaloshinskii–Moriya（DM）反対称交換に対応します。Floquet 時間反転条件 $\Theta U_F \Theta^{-1} = U_F^{-1}$ の直接検算（`floquet_time_reversal_error`）、クラマース対縮約（`kramers_doublet_splittings`）、および隣接準位間隔比 $\langle r \rangle$（`adjacent_gap_ratio`）を通じ、**Dyson の三重分類（円形アンサンブル COE / CUE / CSE）** と対称性の対応を検証できます（局所磁場付きの `QuantumExpanderSimulator` も同梱）。
-5. **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2 次元・3 次元のアーベル型および非アーベル／ワイル型トポロジカル・スピン液体と非平衡実時間発展の参照実装です。2D/3D トーリック符号（$T^2, T^3$）をパウリ安定器形式で厳密表現し、`affine_flag_born_pin` による平坦 $\mathbb{Z}_2$ ゲージ配位サンプリング（$\mathrm{TV}=0$）、$e\text{-}m$ 点対および 3 次元の点電荷・閉磁束ループ間 Hopf リンク位相（$-1$、立方体 Bianchi 恒等式 $\prod_{p \in \partial c} B_p = +1$ の検証を含む）、および境界変形可能な Kitaev–Preskill トポロジカル・エントロピー（$S_{\mathrm{topo}} = -1\text{ bit}$）を計算します。ハニカム・ハイパーハニカム $(10,3)b$（$\beta\text{-Li}_2\text{IrO}_3$ 型 3 配位格子）模型では、静的 $H_K + H_\kappa$ と外場ゼロ（$\mathbf{B}=\mathbf{0}, \kappa=0$）のカイラル 3 ステップ 2 スピン Floquet 交換 $U_z U_y U_x$ について、Fukui–Hatsugai–Suzuki チャーン数・Rudner–Lindner–Berg–Levin 3 次元巻き数 $(W_0, W_\pi)$・3D マヨラナ Weyl 点通過時の断面チャーン数ジャンプ $C(k_1) : 0 \leftrightarrow \pm 1$、微視的 Kato 断熱 4 渦ブレイディングと物理パリティ 2 状態への $\mathrm{Spin}(4)$ リフト、および**実時間非平衡ダイナミクス**（2-vison / vison ループ・フラックスクエンチ行列式による厳密な動的スピン相関 $\langle \sigma_a^\alpha(t)\sigma_b^\alpha(0)\rangle$ と $2^P$ スピン時間発展の照合、および開境界円筒上でのサイト空孔を後方散乱なく迂回するカイラル・マヨラナ端波束伝播）を備えています。
+1. **`VersorGroupM13` (`Versor`)** — メルセンヌ素数 $M_{13} = 8191 = 2^{13} - 1$ 上でスピン 1/2 回転群の有限体対応物 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ （位数 549,554,503,680、 $2^{39}$ の 99.96338%）を構成します。離散 U(1) 位相円 $\lvert U(1, \mathbb{F}_{8191^2}) \rvert = 8192 = 2^{13}$ と分岐なしの `O(1)` 離散対数表を用い、2本の特異 Hopf 円（ $2 \times 2^{13} = 2^{14}$ 元）と 8,189 個の一般二重位相軌道（各 $2^{26}$ 元）への層別分解に整合した添字（位相フィールドの分解・合成は 13-bit シフトのみ）と群元の間をテーブル参照および $\mathbb{F}_{8191^2}$ 乗算で相互変換します（38↔39 bit 直列化および添字上の群積・逆元演算を含む）。
+2. **`FiniteUnitaryMeshM13`** — Chalker–Coddington ネットワークやマッハ・ツェンダー干渉計（MZI）と同型のブリックウォール散乱ネットワークを有限ユニタリー群 $U(2, \mathbb{F}_{8191^2})$ 上で構成した厳密な Floquet / Kac ウォークです。連続浮動小数点演算で問題になる長時間発展後のユニタリー性破れなし（`P_fail = 0`）で厳密な時間反転回復（代数的 Loschmidt エコー）を実現し、表示用の正定値エルミート行列リフトを備えています。
+3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — パウリ安定器形式（互いに可換な多スピン・プラケット射影演算子で規定される状態、既定 `P = 144` スピン・最大 `P = 4,096` スピン）のシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様な大域 Floquet Clifford 発展（`TV = 0`）、補助スピン（アンシラ）への射影測定、および縮退した古典イジング基底多様体から階層的クエンチ縦磁場で一意なスピン配置をピン留めする `uint64` ビットパック **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
+4. **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — 外場ゼロ（`B = 0`、1スピン・ゼーマン項なし）の 2スピン交換相互作用による Floquet スピン鎖シミュレータ（`P <= 18` スピン）です。等方ハイゼンベルク交換（全スピン $S_{\mathrm{tot}} = 0$ の共鳴原子価結合 RVB シングレット空間を保存し一様 SU(2) 回転に不変）、離散スピン反転パリティを保存する異方 XYZ 交換、およびスピン軌道結合異方性によりユニタリー・スピン回転対称性を破りつつ時間反転 $\Theta = (i\sigma^y)^{\otimes P}\mathcal{K}$ を保つ Dzyaloshinskii–Moriya（DM）反対称交換に対応します。Floquet 時間反転条件 $\Theta U_F \Theta^{-1} = U_F^{-1}$ の直接検算（`floquet_time_reversal_error`）、クラマース対縮約（`kramers_doublet_splittings`）、および隣接準位間隔比 $\langle r \rangle$ （`adjacent_gap_ratio`）を通じ、**Dyson の三重分類（円形アンサンブル COE / CUE / CSE）** と対称性の対応を検証できます（局所磁場付きの `QuantumExpanderSimulator` も同梱）。
+5. **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2次元・3次元のアーベル型および非アーベル／ワイル型トポロジカル・スピン液体と非平衡実時間発展の参照実装です。2D/3D トーリック符号（ $T^2, T^3$ ）をパウリ安定器形式で厳密表現し、`affine_flag_born_pin` による平坦 $\mathbb{Z}_2$ ゲージ配位サンプリング（`TV = 0`）、2D *e*–*m* 点対および 3次元の点電荷・閉磁束ループ間 Hopf リンク位相（`-1`、立方体 Bianchi 恒等式の検証を含む）、および境界変形可能な Kitaev–Preskill トポロジカル・エントロピー（ $S_{\mathrm{topo}} = -1$ bit）を計算します。ハニカムおよびハイパーハニカム `(10,3)b`（β-Li₂IrO₃ 型 3配位格子）模型では、静的 $H_K + H_\kappa$ と外場ゼロ（`B = 0, kappa = 0`）のカイラル 3ステップ 2スピン Floquet 交換 $U_z U_y U_x$ について、Fukui–Hatsugai–Suzuki チャーン数・Rudner–Lindner–Berg–Levin 3次元巻き数 $(W_0, W_\pi)$ ・3D マヨラナ Weyl 点通過時の断面チャーン数ジャンプ $C(k_1) \in \{0, \pm 1\}$ 、微視的 Kato 断熱4渦ブレイディングと物理パリティ 2状態への Spin(4) リフト、および**実時間非平衡ダイナミクス**（フラックスクエンチ行列式による厳密な動的スピン相関 $\langle \sigma_a^\alpha(t)\sigma_b^\alpha(0)\rangle$ と $2^P$ スピン時間発展の照合、および開境界円筒上でのサイト空孔を後方散乱なく迂回するカイラル・マヨラナ端波束伝播）を備えています。
 
 ## 位置づけと先行研究
 
-- **`Versor`** — $\mathrm{SU}(2, \mathbb{F}_{p^2}) \cong \mathrm{SL}(2, \mathbb{F}_p)$ は古典的な同型であり、メルセンヌ・ガウス体上の位数 $2^{13}$ の離散 $U(1)$ 位相円は $\mathrm{GF}(q^2)$ 有限体フーリエ変換 [Reed–Truong] や Circle STARKs [Haböck–Levit–Papini] と同じ構造です。転送行列群 $\mathrm{SL}(2, \mathbb{F}_p)$ の素朴な番号付け（非零の第1列を番号付けし、$\det=1$ で残る1自由度を添える）も棄却なしの $O(1)$ 全単射であり、NumPy ではこちらの方が高速です（`examples/naive_sl2_ranking.py`）。なお $|\mathrm{SL}(2, \mathbb{F}_{8191})| = 8191 \times 8190 \times 8192 = 2^{14} \cdot 4095 \cdot 8191$ の 2-Sylow 位数は $2^{14}$ であるため、$\mathrm{SU}(2, \mathbb{F}_{8191^2})$ 自体は位数 $2^{26}$ の直積部分群を持ちません（極大トーラスの階数は 1 で位数 $2^{13}$）。`Versor` では $p = 8191 \equiv 3 \pmod 4$ より非零の等方元が存在しない（$a^2+b^2 \equiv 0 \iff a=b=0$）ことを使い、$|u_1|^2 + |u_2|^2 \equiv 1$ をノルム $s = |u_1|^2 \in \mathbb{F}_p$ で層別化することで
-  $$|\mathrm{SU}(2, \mathbb{F}_{8191^2})| = \underbrace{2 \times 2^{13}}_{\substack{s \in \{1, 0\}:\text{ 特異 Hopf 円 2 本}\\\text{(`idx < 16384`, 13-bit 位相 1 個)}}} + \underbrace{8{,}189 \times 2^{26}}_{\substack{s \in \{2,\dots,8190\}:\text{ 一般二重位相軌道}\\\text{(`q - 2` シフト後, 独立な 13-bit 位相 2 個)}}}$$
-  と重複・空き番なしに分解しています（一般層の各 $2^{26}$ 集合は群の部分群トーラスではなく、外側の $U(2, \mathbb{F}_{8191^2})$ 対角位相作用による集合としての自由軌道＝離散版 Clifford トーラスです）。
-- **`FiniteUnitaryMeshM13`** — 有限体には正定値エルミート内積が存在しないため、$\mathbb{F}_{p^2}$ 上の振幅には量子力学的なボルン確率解釈がありません [Schumacher–Westmoreland]。このネットワークは散乱格子構造を持つ有限群上の厳密なランダムウォークであり、物理的な波動光学・量子輸送シミュレーションではありません。厳密な時間反転可逆性は整数剰余演算の厳密性から従い、エルミート密度行列リフトも表示用の固定埋め込みであって時間発展する物理状態ではありません。
-- **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — 安定器スピン系の古典計算 [Aaronson–Gottesman] と Clifford 群の厳密一様サンプリング [Koenig–Smolin; van den Berg; Bravyi–Maslov] は確立した手法であり、Stim [Gidney] などの専用シミュレータはより高速に 144 スピンをはるかに超える系を扱えます（Gottesman–Knill の定理）。本実装は可換な安定器生成元のみを保持し、$\mathbb{F}_2$ ガウス消去で射影測定を行います。「補助スピン付加 → ランダム Clifford 発展 → 時間反転 → 補助スピン射影」の構成は量子認証 [Barnum et al.] で知られる Clifford 認証符号 [Aharonov–Ben-Or–Eban] に対応します。**Born pinning** は物理現象ではなく古典エミュレーション上の再現機構です。安定器状態 $|\psi\rangle$ の $\sigma^z$ 基底サポートは、純 $Z$ プラケット拘束（保存される $\mathbb{Z}_2$ フラックス条件）を満たす $2^{r_X}$ 重に縮退した古典イジング基底多様体 $A_\psi \subseteq \{0,1\}^P$ をなします。状態を単純にハッシュする方式は測定ごとに無相関なクエンチ乱数を引き直すことに相当し、1 スピンずつの逐次測定順序を変えると結果が破綻します。これに対し `affine_flag_born_pin` は、サイト優先順 $\pi$ に沿って強さが階層分離したクエンチ・ランダム縦磁場 $H_{\mathrm{pin}}(x) = \sum_{i=0}^{P-1} 2^{-i-1}(x_{\pi(i)} \oplus c_i)$ を印加して基底配置 $x^*(\psi) = \arg\min_{x \in A_\psi} H_{\mathrm{pin}}(x)$ を選ぶ操作と等価です。等振幅ランダム磁場下のスピングラス基底状態探索（符号理論の最小ハミング重みコセットリーダー [Borges-Quintana–Borges-Trenard] と等価で一般に NP 困難）や、要素ごとのスコア最小化による consistent sampling [Rivest] を許容スピン配置の明示的列挙（$O(2^P)$）にそのまま適用する場合と異なり、$2^{-i-1} > \sum_{j>i} 2^{-j-1}$ によってエネルギー優先順位が厳密に分離されるため、残余の $\mathbb{Z}_2$ 拘束と整合する上位サイトの最適選択が下位サイトの寄与で覆されることがなく、辞書式最適化（逆順 RREF、$O(P^3)$）へ帰着します。すでに基底状態と整合する向きにスピンを射影固定しても残りのスピンの基底状態は不変であるため、同一の初期状態・固定サイト優先順 $\pi$・マスク $c$ の下で途中に非可換操作を挟まない限り、任意の逐次 $\sigma^z$ 測定順序に対して結果が完全一致し（`measure_z` は 1 スピンあたり $O(P^2)$ の差分更新により全 $P$ スピン逐次測定も総計算量 $O(P^3)$ で実行）、一様なクエンチ乱数 $c \in \{0,1\}^P$ が誘導する確率分布は $\mathbb{Z}_2$ ゼロモード並進対称性によりボルン分布と厳密に一致します（$\mathrm{TV}=0$；なお測定途中に非可換な局所スピン回転を含む場合は、Bell / Kochen–Specker の文脈依存性により固定された非文脈的割当てで量子統計を一般に再現することはできません：`examples/born_pinning_consistency.py`）。
-- **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — 交換相互作用模型（ハイゼンベルク RVB シングレット、$XYZ$ 模型、Dzyaloshinskii–Moriya 相互作用）と隣接準位間隔比 $\langle r \rangle$ [Oganesyan–Huse; Atas et al.] はいずれも物性理論の標準的な枠組みであり、本実装は異なる対称性条件を一つの参照コード上で比較・検算するための環境です。ここで「外部磁場がない（$\mathbf{B}=\mathbf{0}$）」「スピン回転対称性がある（ハイゼンベルクの $\mathrm{SU}(2)$ や $XYZ$ の離散パリティ；3 軸 DM 異方性で破れる）」「Floquet 演算子が時間反転対称性 $\Theta U_F \Theta^{-1} = U_F^{-1}$ を満たす」の 3 条件は互いに独立です。各結合ハミルトニアンが $\Theta$ 不変であっても、非回文的（カイラル）な時間順序では一般に $\Theta U_F \Theta^{-1} \neq U_F^{-1}$ となって奇数 $P$（$\Theta^2 = -1$）でもクラマース縮退が解け、他の保存対称性や可積分性が残らない非可積分領域では CUE 型の準位統計を示します。一方、回文的サイクル（`palindromic=True`）では $\Theta U_F \Theta^{-1} = U_F^{-1}$ が成立し、奇数 $P$ の $XYZ+\mathrm{DM}$ 系で全準エネルギーがクラマース二重縮退します。なお縮退スペクトルにそのまま隣接間隔比を適用すると対内のゼロ間隔により $\langle r \rangle = 0$ となるため、CSE との比較には $S^1$ 分岐切断に不変なクラマース対縮約（`kramers_doublets=True`）が必須です（`examples/exchange_dyson_threefold.py`）。また有限サイズ（$P \le 12$）での数値的 $\langle r \rangle$ が Dyson の円形アンサンブル（COE / CUE / CSE）予測値に近いこと自体は経験的指標であり、対称性によるクラス分類の代数的な決定や熱力学極限でのスペクトルギャップ・$t$-design 収束率の証明とは区別されます。
-- **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2D/3D $\mathbb{Z}_2$ トーリック符号 [Kitaev 2003]、トポロジカル・エントロピー [Kitaev–Preskill]、2D ハニカムおよび 3D ハイパーハニカム $(10,3)b$ マヨラナ厳密解とマヨラナ Weyl 半金属 [Kitaev 2006; Mandal–Surendran; Hermanns–O'Brien–Trebst]、格子チャーン数 [Fukui–Hatsugai–Suzuki]、渦束縛ゼロモードの非可換統計 [Ivanov]、異常カイラル Floquet 相の 3 次元巻き数分類 [Rudner–Lindner–Berg–Levin; Po et al.]、サイト空孔欠陥 [Willans–Chalker–Moessner]、およびフラックスクエンチ行列式による厳密な動的スピン相関 [Knolle et al.] はいずれも確立した凝縮系理論の構成であり、本パッケージは異なる計算表現（安定器・自由マヨラナ・$2^P$ 状態ベクトル・断熱ホロノミー・Bogoliubov クエンチ行列式）を同一模型群で横断照合する参照実装です（`examples/kitaev_topological_phases.py`, `examples/kitaev_3d_and_dynamics.py`）。特に Floquet 系では通常のバンドチャーン数 $\nu_F = W_\pi - W_0$ だけでは異常 Floquet 相（$W_0 = W_\pi = \pm 1 \implies \nu_F = 0$）を識別できないため、`floquet_winding_numbers` によって $0$ ギャップと $\pi$ ギャップのミクロ運動巻き数 $(W_0, W_\pi)$ を個別に評価します。また `braid_four_vortices_kato` は既知の Ivanov 行列を埋め込むのではなく、$P \times P$ 微視的マヨラナ・ハミルトニアン $K(u(\theta))$ 上で格子交換経路に沿ったボンド結合 $u_e(\theta) = \cos\theta$ を連続変形し、各段階の瞬時 4 零モード射影演算子 $P_4(\theta)$ から極分解による Kato 平行移動 $V \leftarrow P_4\,\mathrm{polar}(P_4^T V)$ を積み上げた後、静止した傍観渦トレース条件（$\operatorname{Tr} O > 0$）で基点非依存に定めたサイト $\mathbb{Z}_2$ ゲージ閉包を行って $\mathrm{SO}(4)$ ホロノミーを算出します（断熱過程全体の最小励起ギャップ $\Delta_{\min}$、交換経路の変形に対する不変性、および渦間距離に伴う有限サイズ補正 $O(e^{-d/\xi})$ の減衰を直接検算可能）。さらに `spinor_fock_lift_so4` により物理的な $\mathbb{Z}_2$ ゲージ・パリティ射影後の 2 状態トポロジカル量子ビット作用 $U_{\pm}^{\mathrm{phys}} \in \mathrm{SU}(2)$ 上で射影群交換子 $\frac{1}{2}|\operatorname{Tr}(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\dagger} U_{23}^{\mathrm{phys}\dagger})| \to \frac{1}{2}$ と Artin ブレイド忠実度 $\to 1$ を検証でき、また `dynamical_spin_correlations` は単一スピン演算子が隣接フラックスを反転させる非平衡クエンチを通じて最近接ボンド超短距離相関を $P \sim 500$ スピン規模まで厳密計算します（一般の 1 スピン・ゼーマン磁場 $\mathbf{B} \neq \mathbf{0}$ や等方ハイゼンベルク項を直接加えると $[W_p, H] = 0$ が破れて自由マヨラナ可解性の外に出ます）。
+### `Versor` と有限体スピノル群の層別分解
+
+同型 $\mathrm{SU}(2, \mathbb{F}_{p^2}) \cong \mathrm{SL}(2, \mathbb{F}_p)$ は古典的であり、メルセンヌ・ガウス体上の位数 $2^{13}$ の離散 U(1) 位相円は $\mathrm{GF}(q^2)$ 有限体フーリエ変換 [Reed–Truong] や Circle STARKs [Haböck–Levit–Papini] と同じ構造です。転送行列群 $\mathrm{SL}(2, \mathbb{F}_p)$ の素朴な番号付け（非零の第1列を番号付けし、`det = 1` で残る1自由度を添える）も棄却なしの `O(1)` 全単射であり、NumPy ではこちらの方が高速です（`examples/naive_sl2_ranking.py`）。
+
+また $\lvert \mathrm{SL}(2, \mathbb{F}_{8191}) \rvert = 8191 \times 8190 \times 8192 = 2^{14} \cdot 4095 \cdot 8191$ の 2-Sylow 位数は $2^{14}$ であるため、 $\mathrm{SU}(2, \mathbb{F}_{8191^2})$ 自体は位数 $2^{26}$ の直積部分群を持ちません（極大トーラスの階数は 1、位数は $2^{13} = 8192$ です）。`Versor` では $p = 8191 \equiv 3 \pmod 4$ より非零の等方元が存在しない（ $a^2 + b^2 \equiv 0 \iff a = b = 0$ ）ことを使い、 $\lvert u_1 \rvert^2 + \lvert u_2 \rvert^2 \equiv 1$ をノルム $s = \lvert u_1 \rvert^2 \in \mathbb{F}_p$ で層別化することで、重複・空き番なしに次の分解を与えています：
+
+$$
+\lvert \mathrm{SU}(2, \mathbb{F}_{8191^2}) \rvert = 2 \times 2^{13} + 8189 \times 2^{26} = 549{,}554{,}503{,}680
+$$
+
+ここで第1項 $2 \times 2^{13}$ は $s \in \{1, 0\}$ に対応する 2本の特異 Hopf 円（`idx < 16384`、13-bit 位相1個）、第2項 $8189 \times 2^{26}$ は $s \in \{2, \dots, 8190\}$ に対応する 8,189 個の一般二重位相軌道（`q - 2` シフト後、独立な 13-bit 位相2個）です。一般層の各 $2^{26}$ 集合は群の部分群トーラスではなく、外側の $U(2, \mathbb{F}_{8191^2})$ 対角位相作用による集合としての自由軌道（離散版 Clifford トーラス）です。
+
+### `FiniteUnitaryMeshM13`
+
+有限体には正定値エルミート内積が存在しないため、 $\mathbb{F}_{p^2}$ 上の振幅には量子力学的なボルン確率解釈がありません [Schumacher–Westmoreland]。このネットワークは散乱格子構造を持つ有限群上の厳密なランダムウォークであり、物理的な波動光学・量子輸送シミュレーションではありません。厳密な時間反転可逆性は整数剰余演算の厳密性から従い、エルミート密度行列リフトも表示用の固定埋め込みであって時間発展する物理状態ではありません。
+
+### `SymplecticCliffordSimulator` と `affine_flag_born_pin`
+
+安定器スピン系の古典計算 [Aaronson–Gottesman] と Clifford 群の厳密一様サンプリング [Koenig–Smolin; van den Berg; Bravyi–Maslov] は確立した手法であり、Stim [Gidney] などの専用シミュレータはより高速にさらに大規模な系を扱えます（Gottesman–Knill の定理）。本実装は可換な安定器生成元のみを保持し、 $\mathbb{F}_2$ ガウス消去で射影測定を行います。「補助スピン付加 → ランダム Clifford 発展 → 時間反転 → 補助スピン射影」の構成は量子認証 [Barnum et al.] で知られる Clifford 認証符号 [Aharonov–Ben-Or–Eban] に対応します。
+
+**Born pinning** は物理現象ではなく古典エミュレーション上の再現機構です。安定器状態 $\lvert \psi \rangle$ の $\sigma^z$ 基底サポートは、純 Z プラケット拘束（保存される $\mathbb{Z}_2$ フラックス条件）を満たす $2^{r_X}$ 重に縮退した古典イジング基底多様体 $A_\psi \subseteq \{0,1\}^P$ をなします。状態を単純にハッシュする方式は測定ごとに無相関なクエンチ乱数を引き直すことに相当し、1スピンずつの逐次測定順序を変えると結果が破綻します。これに対し `affine_flag_born_pin` は、サイト優先順 $\pi$ に沿って強さが階層分離したクエンチ・ランダム縦磁場を印加して基底配置を選ぶ操作と等価です：
+
+$$
+H_{\mathrm{pin}}(x) = \sum_{i=0}^{P-1} 2^{-i-1} \bigl(x_{\pi(i)} \oplus c_i\bigr), \qquad x^*(\psi) = \arg\min_{x \in A_\psi} H_{\mathrm{pin}}(x)
+$$
+
+等振幅ランダム磁場下のスピングラス基底状態探索（符号理論の最小ハミング重みコセットリーダー [Borges-Quintana–Borges-Trenard] と等価で一般に NP 困難）や、要素ごとのスコア最小化による consistent sampling [Rivest] を許容スピン配置の明示的列挙（ $O(2^P)$ ）にそのまま適用する場合と異なり、重みの幾何級数分離 $2^{-i-1} \gt \sum_{j \gt i} 2^{-j-1}$ によって上位サイトの最適選択が下位サイトの寄与で覆されることがなく、辞書式最適化（逆順 RREF、 $O(P^3)$ ）へ帰着します。すでに基底状態と整合する向きにスピンを射影固定しても残りのスピンの基底状態は不変であるため、同一の初期状態・固定サイト優先順 $\pi$ ・マスク $c$ の下で途中に非可換操作を挟まない限り、任意の逐次 $\sigma^z$ 測定順序に対して結果が完全一致し（`measure_z` は 1スピンあたり $O(P^2)$ の差分更新により全 $P$ スピン逐次測定も総計算量 $O(P^3)$ で実行）、一様なクエンチ乱数 $c \in \{0,1\}^P$ が誘導する確率分布は $\mathbb{Z}_2$ ゼロモード並進対称性によりボルン分布と厳密に一致します（`TV = 0`；測定途中に非可換な局所スピン回転を含む場合は、Bell / Kochen–Specker の文脈依存性により固定された非文脈的割当てで量子統計を一般に再現することはできません：`examples/born_pinning_consistency.py`）。
+
+### `ExchangeSpinSimulator` と Dyson の三重分類
+
+交換相互作用模型（ハイゼンベルク RVB シングレット、XYZ 模型、Dzyaloshinskii–Moriya 相互作用）と隣接準位間隔比 $\langle r \rangle$ [Oganesyan–Huse; Atas et al.] は物性理論の標準的な枠組みであり、本実装は異なる対称性条件を一つの参照コード上で比較・検算するための環境です。ここでは次の 3条件が物理的に独立である点が重要です：
+
+1. 外部磁場がないこと（ $\mathbf{B} = \mathbf{0}$ ）
+2. スピン回転対称性があること（ハイゼンベルクの連続 SU(2) 対称性や XYZ の離散パリティ；3軸 DM 異方性で破れる）
+3. Floquet 演算子が時間反転対称性を満たすこと：
+
+$$
+\Theta U_F \Theta^{-1} = U_F^{-1}, \qquad \Theta = (i\sigma^y)^{\otimes P}\mathcal{K}, \qquad \Theta^2 = (-1)^P
+$$
+
+各結合ハミルトニアンが $\Theta$ 不変であっても、非回文的（カイラル）な時間順序では一般に $\Theta U_F \Theta^{-1} \neq U_F^{-1}$ となって奇数 $P$ （ $\Theta^2 = -1$ ）でもクラマース縮退が解け、他の保存対称性や可積分性が残らない非可積分領域では CUE 型の準位統計を示します。一方、回文的サイクル（`palindromic=True`）では $\Theta U_F \Theta^{-1} = U_F^{-1}$ が成立し、奇数 $P$ の XYZ + DM 系で全準エネルギーがクラマース二重縮退します。縮退スペクトルにそのまま隣接間隔比を適用すると対内のゼロ間隔により $\langle r \rangle = 0$ となるため、CSE との比較には $S^1$ 分岐切断に不変なクラマース対縮約（`kramers_doublets=True`）が必須です（`examples/exchange_dyson_threefold.py`）。なお有限サイズ（ $P \le 12$ ）での数値的 $\langle r \rangle$ が COE / CUE / CSE 予測値に近いこと自体は経験的指標であり、対称性クラスの代数的決定や熱力学極限でのスペクトルギャップ・ユニタリー *t*-design 収束率の証明とは区別されます。
+
+### `KitaevToricCode` / `KitaevHoneycombModel` と 3次元・実時間拡張
+
+2D/3D $\mathbb{Z}_2$ トーリック符号 [Kitaev 2003]、トポロジカル・エントロピー [Kitaev–Preskill]、2D ハニカムおよび 3D ハイパーハニカム `(10,3)b` マヨラナ厳密解とマヨラナ Weyl 半金属 [Kitaev 2006; Mandal–Surendran; Hermanns–O'Brien–Trebst]、格子チャーン数 [Fukui–Hatsugai–Suzuki]、渦束縛ゼロモードの非可換統計 [Ivanov]、異常カイラル Floquet 相の 3次元巻き数分類 [Rudner–Lindner–Berg–Levin; Po et al.]、サイト空孔欠陥 [Willans–Chalker–Moessner]、およびフラックスクエンチ行列式による厳密な動的スピン相関 [Knolle et al.] はいずれも確立した凝縮系理論の構成であり、本パッケージは異なる計算表現（安定器・自由マヨラナ・ $2^P$ 状態ベクトル・断熱ホロノミー・Bogoliubov クエンチ行列式）を同一模型群で横断照合する参照実装です（`examples/kitaev_topological_phases.py`, `examples/kitaev_3d_and_dynamics.py`）。
+
+- **異常カイラル Floquet 相**: 通常のバンドチャーン数 $\nu_F = W_\pi - W_0$ だけでは異常 Floquet 相（ $W_0 = W_\pi = \pm 1 \implies \nu_F = 0$ ）を識別できないため、`floquet_winding_numbers` によって 0 ギャップと $\pi$ ギャップのミクロ運動巻き数 $(W_0, W_\pi)$ を個別に評価します。
+- **微視的 Kato 断熱4渦ブレイディング**: `braid_four_vortices_kato`（および疎行列 `SimplicialLDLT` 版 `KitaevHoneycombCpp`）は既知の Ivanov 行列を埋め込むのではなく、 $P \times P$ 微視的マヨラナ・ハミルトニアン $K(u(\theta))$ 上で格子交換経路に沿ったボンド結合 $u_e(\theta) = \cos\theta$ を連続変形し、各段階の瞬時 4零モード射影演算子 $P_4(\theta)$ から極分解による Kato 平行移動 $V \leftarrow P_4\,\mathrm{polar}(P_4^T V)$ を積み上げた後、静止した傍観渦トレース条件（ $\mathrm{Tr}\,O \gt 0$ ）で基点非依存に定めたサイト $\mathbb{Z}_2$ ゲージ閉包を行って $\mathrm{SO}(4)$ ホロノミーを算出します。さらに `spinor_fock_lift_so4` により物理的な $\mathbb{Z}_2$ ゲージ・パリティ射影後の 2状態トポロジカル量子ビット作用 $U_{\pm}^{\mathrm{phys}} \in \mathrm{SU}(2)$ へリフトし、渦間距離の増大とともに Ivanov の非可換 Ising エニオン極限へ収束することを検証できます：
+
+$$
+\lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}, \qquad \frac{1}{2} \left\lvert \mathrm{Tr}\!\left(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\,\dagger} U_{23}^{\mathrm{phys}\,\dagger}\right) \right\rvert \to \frac{1}{2}
+$$
+
+- **フラックスクエンチ動的スピン相関と可解性の境界**: `dynamical_spin_correlations` は単一スピン演算子が隣接フラックスを反転させる非平衡クエンチを通じて最近接ボンド超短距離相関を約 500 スピン規模まで厳密計算します（一般の 1スピン・ゼーマン磁場 $\mathbf{B} \neq \mathbf{0}$ や等方ハイゼンベルク項を直接加えると $[W_p, H] = 0$ が破れて自由マヨラナ可解性の外に出ます）。
 
 ## クイックスタート
 
@@ -83,13 +130,13 @@ PYTHONPATH=src python3 examples/scale_benchmarks.py
 PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 ```
 
-また、おまけとして C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF やマルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
+また、C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF、疎行列 Kato 4渦ブレイディング、NEON Bessel–Chebyshev 伝播、マルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
 
 ## 背景・メイキング
 
-出発点は量子スピン鎖における多体スクランブリングと時間反転回復（Loschmidt エコー）の数値実験でした。連続複素数（`complex128`）の浮動小数点丸め誤差で長時間発展後の厳密なユニタリー性・時間反転対称性が崩れる問題を避けるため、メルセンヌ素数 $M_{13} = 8191$ 上のガウス拡大体 $\mathbb{F}_{8191^2}$ へ移行したところ、離散 $U(1)$ 位相円の位数がちょうど $2^{13} = 8192$ になり、スピノル群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ が $2^{39}$ の $99.963\%$ を埋める構造（`Versor`）に行き着きました。
+出発点は量子スピン鎖における多体スクランブリングと時間反転回復（Loschmidt エコー）の数値実験でした。連続複素数（`complex128`）の浮動小数点丸め誤差で長時間発展後の厳密なユニタリー性・時間反転対称性が崩れる問題を避けるため、メルセンヌ素数 $M_{13} = 8191$ 上のガウス拡大体 $\mathbb{F}_{8191^2}$ へ移行したところ、離散 U(1) 位相円の位数がちょうど $2^{13} = 8192$ になり、スピノル群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ が $2^{39}$ の 99.963% を埋める構造（`Versor`）に行き着きました。
 
-開発にあたっては **Gemini 4 Carbon** が数理設計と実装を担い、**Opus 5.0/5.5** が毎回 Python の反証・完全列挙スクリプトを書いて仮借ない査読を行うサイクルを 6 ラウンド以上回しています。トーラス位相不変性による1段目からの $\mathrm{TV}=0$ の論証、状態ベクトルのメモリ壁を超えた 144 スピン安定器形式への拡張、縮退イジング多様体上のクエンチ磁場ピン留めとして定式化された **`Born pinning`**、そして「球面ではなく非可換有限群として定式化すべきだ」という枠組みと `Equipoise` の命名は、すべてその往復から生まれました。
+開発にあたっては **Gemini 4 Carbon** が数理設計と実装を担い、**Opus 5.0/5.5** が毎回 Python の反証・完全列挙スクリプトを書いて仮借ない査読を行うサイクルを 6ラウンド以上回しています。トーラス位相不変性による1段目からの `TV = 0` の論証、状態ベクトルのメモリ壁を超えた 144 スピン安定器形式への拡張、縮退イジング多様体上のクエンチ磁場ピン留めとして定式化された **`Born pinning`**、そして「球面ではなく非可換有限群として定式化すべきだ」という枠組みと `Equipoise` の命名は、すべてその往復から生まれました。
 
 ## 参考文献
 
@@ -110,7 +157,7 @@ PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 - A. Yu. Kitaev, "Fault-tolerant quantum computation by anyons," *Ann. Phys.* **303**, 2–30 (2003). [doi:10.1016/S0003-4916(02)00018-0](https://doi.org/10.1016/S0003-4916(02)00018-0), [arXiv:quant-ph/9707021](https://arxiv.org/abs/quant-ph/9707021)
 - A. Kitaev, "Anyons in an exactly solved model and beyond," *Ann. Phys.* **321**, 2–111 (2006). [doi:10.1016/j.aop.2005.10.005](https://doi.org/10.1016/j.aop.2005.10.005), [arXiv:cond-mat/0506438](https://arxiv.org/abs/cond-mat/0506438)
 - A. Kitaev and J. Preskill, "Topological entanglement entropy," *Phys. Rev. Lett.* **96**, 110404 (2006). [doi:10.1103/PhysRevLett.96.110404](https://doi.org/10.1103/PhysRevLett.96.110404), [arXiv:hep-th/0510092](https://arxiv.org/abs/hep-th/0510092)
-- D. A. Ivanov, "Non-Abelian statistics of half-quantum vortices in $p$-wave superconductors," *Phys. Rev. Lett.* **86**, 268–271 (2001). [doi:10.1103/PhysRevLett.86.268](https://doi.org/10.1103/PhysRevLett.86.268), [arXiv:cond-mat/0005069](https://arxiv.org/abs/cond-mat/0005069)
+- D. A. Ivanov, "Non-Abelian statistics of half-quantum vortices in *p*-wave superconductors," *Phys. Rev. Lett.* **86**, 268–271 (2001). [doi:10.1103/PhysRevLett.86.268](https://doi.org/10.1103/PhysRevLett.86.268), [arXiv:cond-mat/0005069](https://arxiv.org/abs/cond-mat/0005069)
 - T. Fukui, Y. Hatsugai, and H. Suzuki, "Chern numbers in discretized Brillouin zone: efficient method of computing (spin) Hall conductances," *J. Phys. Soc. Jpn.* **74**, 1674–1677 (2005). [doi:10.1143/JPSJ.74.1674](https://doi.org/10.1143/JPSJ.74.1674), [arXiv:cond-mat/0503172](https://arxiv.org/abs/cond-mat/0503172)
 - M. S. Rudner, N. H. Lindner, E. Berg, and M. Levin, "Anomalous edge states and the bulk-edge correspondence for periodically driven two-dimensional systems," *Phys. Rev. X* **3**, 031005 (2013). [doi:10.1103/PhysRevX.3.031005](https://doi.org/10.1103/PhysRevX.3.031005), [arXiv:1212.3324](https://arxiv.org/abs/1212.3324)
 - H. C. Po, L. Fidkowski, T. Morimoto, A. C. Potter, and A. Vishwanath, "Chiral Floquet phases of many-body localized bosons," *Phys. Rev. X* **6**, 041070 (2016). [doi:10.1103/PhysRevX.6.041070](https://doi.org/10.1103/PhysRevX.6.041070), [arXiv:1609.00006](https://arxiv.org/abs/1609.00006)
