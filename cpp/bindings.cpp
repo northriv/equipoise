@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "clifford_eigen.hpp"
+#include "kitaev_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "versor_eigen.hpp"
 
@@ -297,5 +298,87 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             &QuantumExpanderCpp::ancilla_zero_probability,
             py::arg("psi_scrambled"),
             py::arg("circuit")
+        );
+
+    // 5. Large-scale Kitaev Toric Code & Sparse/NEON Honeycomb Majorana engines (shared_ptr holders)
+    py::class_<ToricCodeCpp, std::shared_ptr<ToricCodeCpp>>(m, "ToricCodeCpp")
+        .def(
+            py::init([](int lx, int ly) { return std::make_shared<ToricCodeCpp>(lx, ly); }),
+            py::arg("lx") = 100,
+            py::arg("ly") = 100
+        )
+        .def_property_readonly("lx", &ToricCodeCpp::lx)
+        .def_property_readonly("ly", &ToricCodeCpp::ly)
+        .def_property_readonly("P", &ToricCodeCpp::total_spins)
+        .def(
+            "sample_closed_loop_config_graph",
+            &ToricCodeCpp::sample_closed_loop_config_graph,
+            py::arg("logical_basis_z"),
+            py::arg("sx"),
+            py::arg("sy"),
+            py::arg("perm"),
+            py::arg("c_mask")
+        )
+        .def(
+            "sample_closed_loop_config_seeded",
+            &ToricCodeCpp::sample_closed_loop_config_seeded,
+            py::arg("logical_basis_z") = true,
+            py::arg("sx") = 0,
+            py::arg("sy") = 0,
+            py::arg("seed") = 2026
+        )
+        .def("verify_closed_loop_config", &ToricCodeCpp::verify_closed_loop_config, py::arg("bits"));
+
+    py::class_<KitaevHoneycombCpp, std::shared_ptr<KitaevHoneycombCpp>>(m, "KitaevHoneycombCpp")
+        .def(
+            py::init([](int l1, int l2, double jx, double jy, double jz, double kappa) {
+                return std::make_shared<KitaevHoneycombCpp>(l1, l2, jx, jy, jz, kappa);
+            }),
+            py::arg("l1") = 32,
+            py::arg("l2") = 32,
+            py::arg("jx") = 1.0,
+            py::arg("jy") = 1.0,
+            py::arg("jz") = 1.0,
+            py::arg("kappa") = 0.25
+        )
+        .def_property_readonly("l1", &KitaevHoneycombCpp::l1)
+        .def_property_readonly("l2", &KitaevHoneycombCpp::l2)
+        .def_property_readonly("P", &KitaevHoneycombCpp::total_spins)
+        .def("site_index", &KitaevHoneycombCpp::site_index, py::arg("r1"), py::arg("r2"), py::arg("sub"))
+        .def("uniform_flux_bonds", &KitaevHoneycombCpp::uniform_flux_bonds)
+        .def(
+            "insert_vortex_pair",
+            &KitaevHoneycombCpp::insert_vortex_pair,
+            py::arg("u_in"),
+            py::arg("r1_a"),
+            py::arg("r2_a"),
+            py::arg("r1_b"),
+            py::arg("r2_b")
+        )
+        .def(
+            "low_energy_majorana_modes",
+            &KitaevHoneycombCpp::low_energy_majorana_modes,
+            py::arg("u_vec"),
+            py::arg("num_positive_modes") = 2,
+            py::arg("sigma") = 1e-3,
+            py::arg("n_iter") = 8
+        )
+        .def(
+            "braid_four_vortices_sparse",
+            &KitaevHoneycombCpp::braid_four_vortices_sparse,
+            py::arg("kappa") = 0.25,
+            py::arg("n_interp") = 6,
+            py::arg("off1_override") = -1,
+            py::arg("off2_override") = -1,
+            py::arg("sigma") = 1e-3,
+            py::arg("subspace_iters") = 4
+        )
+        .def(
+            "propagate_majorana_chebyshev",
+            &KitaevHoneycombCpp::propagate_majorana_chebyshev,
+            py::arg("v0"),
+            py::arg("t"),
+            py::arg("open_r2") = false,
+            py::arg("vacancy_r1") = -1
         );
 }

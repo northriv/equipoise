@@ -12,16 +12,19 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 - **2D/3D Kitaev スピン液体（数百〜数千スピン）**: 固定 $\mathbb{Z}_2$ フラックスセクター内でスピン数に比例する $P \times P$ 自由マヨラナ行列へ厳密帰着し、チャーン数・3 次元巻き数・マヨラナ Weyl 点・微視的 Kato 断熱 4 渦非可換ブレイディング・フラックスクエンチ動的スピン相関を計算します。
 - **小規模完全状態ベクトル（最大 $P = 18$ スピン、状態配列本体 `4.00 MiB`）**: 非可積分交換模型の準位統計や、安定器・自由マヨラナ簡約計算に対する機械精度での直接検算に用います。
 
-| 模型・処理 | スピン数 $P$ | 表現データ本体容量※ | 実測時間（Python + NumPy） | 実測時間（同梱 [`cpp/`](./cpp/README.md) NEON） |
+| 模型・処理 | スピン数 $P$ | 表現データ本体容量※ | 実測時間（Python + NumPy） | 実測時間（同梱 [`cpp/`](./cpp/README.md) 疎行列 / NEON） |
 | :--- | :---: | :---: | :---: | :---: |
 | Clifford 安定器 + `affine_flag_born_pin` | `144` | `5.1 KiB`（パック表） | encode `23.1 ms` / pin `2.4 ms` | encode `0.31 ms` / pin `0.02 ms` |
 | Clifford 安定器 + `affine_flag_born_pin` | `1,024` | `256.1 KiB`（パック表） | `uint64` pin `645 ms` | $\mathrm{Sp}(2048)$ encode `31.8 ms` / pin `2.5 ms` |
-| 2D Toric Code 閉ループ Born pinning (`100×50`) | `10,000` | `1.2 KiB`（パック状態） | $O(P)$ グラフ木分解 `14.7 ms` | — |
-| 2D Kitaev ハニカム Majorana スペクトル (`24×24`) | `1,152` | `10.12 MiB`（$K(u)$ 行列） | 全固有値 + 2渦ゼロモード `120 ms` | — |
-| 2D Kitaev 微視的 Kato 4渦ブレイディング (`16×16`) | `512` | `2.00 MiB`（$K(u)$ 行列） | 132段ボンド連続補間輸送 `13.5 s` | — |
+| 2D Toric Code 閉ループ Born pinning | `10,000` / `1,000,000` | `1.2 KiB` / `122 KiB` | `10,000` スピン `14.7 ms` | **`1,000,000` スピン (`500×1000`) `58.2 ms`** |
+| 2D Kitaev 微視的 Kato 4渦ブレイディング | `512` (`16×16`) | `2.00 MiB`（密）/ `~75 KiB`（疎） | 132段密対角化 `13.5 s` | **`SimplicialLDLT` 逆反復 `0.30 s`（45倍高速）** |
+| 2D Kitaev 微視的 Kato 4渦ブレイディング | `4,608` (`48×48`) | `~660 KiB`（疎 $K(u)$） | — | **`24.6 s`（$\mathrm{SU}(2)$ 交換子 `0.50002`）** |
+| 2D Kitaev 実時間マヨラナ端波束伝播 | `100,000` (`250×200`) | `~14 MiB`（ELLPACK-9） | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | 完全状態ベクトル 2スピン交換発展 | `18` | `4.00 MiB`（`complex128` 配列） | 72ゲート Floquet 発展 `33.7 ms` | — |
 
-*※容量は各表現のデータ構造本体（ビットパック表・行列・状態ベクトル配列）のサイズであり、Python インタプリタ全体のプロセスメモリ使用量ではありません。実測値は Apple Silicon macOS 上での `examples/scale_benchmarks.py` 実行結果です。*
+*※容量は各表現のデータ構造本体のサイズであり、Python プロセス全体のメモリ使用量ではありません。実測値は Apple Silicon macOS 上での計測結果です。*
+
+![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.svg)
 
 ## コア構成要素
 
@@ -77,6 +80,7 @@ PYTHONPATH=src python3 examples/exchange_dyson_threefold.py
 PYTHONPATH=src python3 examples/kitaev_topological_phases.py
 PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
+PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 ```
 
 また、おまけとして C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF やマルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。

@@ -187,6 +187,43 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(prob, 1.0)
         self.assertTrue(np.array_equal(rec.to_dense(), bell32.to_dense()))
 
+    def test_cpp_kitaev_toric_100k_sparse_kato_and_neon_chebyshev(self):
+        from equipoise import KitaevHoneycombModel, KitaevToricCode
+
+        rng = np.random.default_rng(77)
+        tc_py = KitaevToricCode(14, 16)
+        tc_c = cpp.ToricCodeCpp(14, 16)
+        perm = rng.permutation(tc_py.P).astype(np.int64)
+        cm = rng.integers(0, 2, size=tc_py.P, dtype=np.uint8)
+        self.assertTrue(
+            np.array_equal(
+                tc_py.sample_closed_loop_config_graph(logical_basis="Z", sector=(1, 1), perm=perm, c_mask=cm),
+                tc_c.sample_closed_loop_config_graph(True, 1, 1, perm, cm),
+            )
+        )
+        tc_100k = cpp.ToricCodeCpp(200, 250)  # P = 100,000 spins
+        b_100k = tc_100k.sample_closed_loop_config_seeded(True, 1, 0, 2026)
+        ok_100k, w_100k = tc_100k.verify_closed_loop_config(b_100k)
+        self.assertTrue(ok_100k)
+        self.assertEqual(w_100k, (1, 0))
+
+        # Sparse SimplicialLDLT Kato 4-vortex braiding parity with Python dense solver at 12x12
+        hc_py = KitaevHoneycombModel(12, 12, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
+        hc_c = cpp.KitaevHoneycombCpp(12, 12, 1.0, 1.0, 1.0, 0.25)
+        _, o12_py, o23_py = hc_py.braid_four_vortices_kato(kappa=0.25, n_interp=5)
+        _, o12_c, o23_c, dens = hc_c.braid_four_vortices_sparse(0.25, 5)
+        c_py = float(np.linalg.norm(o12_py @ o23_py - o23_py @ o12_py))
+        c_cpp = float(np.linalg.norm(o12_c @ o23_c - o23_c @ o12_c))
+        self.assertAlmostEqual(c_py, c_cpp, places=3)
+        self.assertAlmostEqual(float(np.sum(dens)), 4.0, places=5)
+
+        # NEON Bessel-Chebyshev real-time Majorana propagation at P = 20,000 spins
+        hc_20k = cpp.KitaevHoneycombCpp(100, 100, 1.0, 1.0, 1.0, -0.25)
+        v0 = np.zeros(hc_20k.P, dtype=np.float64)
+        v0[hc_20k.site_index(10, 0, 1)] = 1.0
+        vt = hc_20k.propagate_majorana_chebyshev(v0, 6.0, True, 14)
+        self.assertAlmostEqual(float(np.linalg.norm(vt)), 1.0, places=11)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -12,16 +12,19 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 - **2D/3D Kitaev spin liquids (hundreds to thousands of spins)**: Reduced within fixed $\mathbb{Z}_2$ flux sectors to $P \times P$ free-Majorana matrices to evaluate Chern and 3D Floquet winding numbers, 3D Weyl nodes, microscopic Kato adiabatic 4-vortex non-Abelian braiding, and sudden-quench dynamical spin correlations.
 - **Exact full statevectors (up to $P = 18$ spins, `4.00 MiB` state array)**: Used for non-integrable exchange level statistics and machine-precision cross-checks against stabilizer and Majorana reductions.
 
-| Model / Operation | Spins $P$ | Representation Payload* | Runtime (Python + NumPy) | Runtime (Optional [`cpp/`](./cpp/README.md) NEON) |
+| Model / Operation | Spins $P$ | Representation Payload* | Runtime (Python + NumPy) | Runtime (Optional [`cpp/`](./cpp/README.md) Sparse / NEON) |
 | :--- | :---: | :---: | :---: | :---: |
 | Clifford stabilizer + `affine_flag_born_pin` | `144` | `5.1 KiB` (packed tableau) | encode `23.1 ms` / pin `2.4 ms` | encode `0.31 ms` / pin `0.02 ms` |
 | Clifford stabilizer + `affine_flag_born_pin` | `1,024` | `256.1 KiB` (packed tableau) | `uint64` pin `645 ms` | $\mathrm{Sp}(2048)$ encode `31.8 ms` / pin `2.5 ms` |
-| 2D Toric Code loop Born pinning (`100×50`) | `10,000` | `1.2 KiB` (packed state) | $O(P)$ graphic Born pin `14.7 ms` | — |
-| 2D Kitaev honeycomb Majorana spectrum (`24×24`) | `1,152` | `10.12 MiB` ($K(u)$ matrix) | full spectrum + 2-vortex MZM `120 ms` | — |
-| 2D Kitaev microscopic Kato 4-vortex braid (`16×16`) | `512` | `2.00 MiB` ($K(u)$ matrix) | 132-step bond-interpolated transport `13.5 s` | — |
+| 2D Toric Code loop Born pinning | `10,000` / `1,000,000` | `1.2 KiB` / `122 KiB` | `10,000` spins `14.7 ms` | **`1,000,000` spins (`500×1000`) `58.2 ms`** |
+| 2D Kitaev microscopic Kato 4-vortex braid | `512` (`16×16`) | `2.00 MiB` (dense) / `~75 KiB` (sparse) | 132-step dense `eigh` `13.5 s` | **`SimplicialLDLT` inverse iter `0.30 s` (`45x`)** |
+| 2D Kitaev microscopic Kato 4-vortex braid | `4,608` (`48×48`) | `~660 KiB` (sparse $K(u)$) | — | **`24.6 s` ($\mathrm{SU}(2)$ trace `0.50002`)** |
+| 2D Kitaev real-time Majorana edge packet | `100,000` (`250×200`) | `~14 MiB` (ELLPACK-9) | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | Full statevector pure-exchange Floquet | `18` | `4.00 MiB` (`complex128` vector) | 72-gate Floquet evolution `33.7 ms` | — |
 
-*\*Payload denotes the size of the mathematical data structure itself (packed tableau, Majorana matrix, or statevector array), excluding Python interpreter process overhead. Measured on Apple Silicon macOS via `examples/scale_benchmarks.py`.*
+*\*Payload denotes the size of the mathematical data structure itself, excluding Python interpreter process overhead. Measured on Apple Silicon macOS.*
+
+![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.svg)
 
 ## Core Components
 
@@ -77,6 +80,7 @@ PYTHONPATH=src python3 examples/exchange_dyson_threefold.py
 PYTHONPATH=src python3 examples/kitaev_topological_phases.py
 PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
+PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 ```
 
 An optional standalone C++20 + `Eigen` + `pybind11` implementation (including bit-packed NEON stabilizer RREF and multi-core Global Clifford Classical Shadows) is provided in [`cpp/`](./cpp/README.md).
