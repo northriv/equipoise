@@ -198,28 +198,75 @@ class QuantumExpanderSimulator:
         return (u_rand < prob), prob, post
 
 
+def kramers_doublet_splittings(levels: np.ndarray, *, periodic_2pi: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Pairs sorted eigenlevels into Kramers doublets (resolving the `+-pi` branch cut on `S^1` when
+    `periodic_2pi=True`) and returns `(doublet_centers, intra_doublet_splittings)`.
+    """
+    arr = np.asarray(levels)
+    if arr.ndim != 1 or len(arr) < 2 or (len(arr) % 2) != 0:
+        raise ValueError("Kramers doublet pairing requires a 1D array with an even number of levels >= 2")
+    raw = np.angle(arr) if np.iscomplexobj(arr) else arr.astype(np.float64)
+    if not periodic_2pi:
+        vals = np.sort(raw)
+        return 0.5 * (vals[0::2] + vals[1::2]), vals[1::2] - vals[0::2]
+
+    vals = np.sort(np.mod(raw + math.pi, 2.0 * math.pi) - math.pi)
+    split_a = vals[1::2] - vals[0::2]
+    vals_b = np.empty_like(vals)
+    vals_b[:-1] = vals[1:]
+    vals_b[-1] = vals[0] + 2.0 * math.pi
+    split_b = vals_b[1::2] - vals_b[0::2]
+    if float(np.max(split_b)) < float(np.max(split_a)):
+        centers = np.sort(np.mod(0.5 * (vals_b[0::2] + vals_b[1::2]) + math.pi, 2.0 * math.pi) - math.pi)
+        return centers, split_b
+    return 0.5 * (vals[0::2] + vals[1::2]), split_a
+
+
 def adjacent_gap_ratio(
-    levels: np.ndarray, *, periodic_2pi: bool = True, kramers_doublets: bool = False
+    levels: np.ndarray,
+    *,
+    periodic_2pi: bool = True,
+    kramers_doublets: bool = False,
+    kramers_tol: float = 1e-8,
 ) -> float:
     """
     Computes the Oganesyan-Huse / Atas et al. mean adjacent level-spacing ratio `<r>`:
       - Integrable (Poisson)                  : <r> ~= 0.3863
-      - Chaotic time-reversal even (AI / COE) : <r> ~= 0.5295
-      - Chaotic chiral / unitary (A / CUE)    : <r> ~= 0.5996
-      - Chaotic Kramers odd-spin (AII / CSE)  : <r> ~= 0.6744 (with `kramers_doublets=True`)
+      - Chaotic circular orthogonal (COE)     : <r> ~= 0.5295
+      - Chaotic circular unitary (CUE)        : <r> ~= 0.5996
+      - Chaotic circular symplectic (CSE)     : <r> ~= 0.6744 (requires `kramers_doublets=True`)
+
+    When `kramers_doublets=False`, exact degeneracies are NOT stripped (yielding `<r> -> 0` as a
+    diagnostic of unresolved symmetry or Kramers degeneracy). When `kramers_doublets=True`, levels
+    are verified to form Kramers pairs within `kramers_tol` (branch-cut-safe on `S^1`) and collapsed
+    to doublet centers before computing consecutive gap ratios.
     """
-    arr = np.asarray(levels)
-    vals = np.sort(np.angle(arr) if np.iscomplexobj(arr) else arr.astype(np.float64))
     if kramers_doublets:
-        vals = vals[0::2]
+        vals, splits = kramers_doublet_splittings(levels, periodic_2pi=periodic_2pi)
+        max_split = float(np.max(splits))
+        if max_split > kramers_tol:
+            raise ValueError(
+                f"Spectrum violates Kramers degeneracy: max intra-doublet splitting {max_split:.3e} > {kramers_tol:.1e}"
+            )
+    else:
+        arr = np.asarray(levels)
+        raw = np.angle(arr) if np.iscomplexobj(arr) else arr.astype(np.float64)
+        vals = np.sort(np.mod(raw + math.pi, 2.0 * math.pi) - math.pi) if periodic_2pi else np.sort(raw)
+
     if periodic_2pi:
+        if len(vals) < 3:
+            raise ValueError("Need at least 3 distinct levels (or Kramers doublets) on S^1")
         spacings = np.diff(np.append(vals, vals[0] + 2.0 * math.pi))
+        s_left, s_right = spacings, np.roll(spacings, -1)
     else:
         spacings = np.diff(vals)
-    spacings = spacings[spacings > 1e-11]
-    if len(spacings) < 2:
-        raise ValueError("Need at least 3 distinct levels to compute adjacent gap ratios")
-    ratios = np.minimum(spacings[:-1], spacings[1:]) / np.maximum(spacings[:-1], spacings[1:])
+        if len(spacings) < 2:
+            raise ValueError("Need at least 3 distinct levels (or Kramers doublets) to compute adjacent gap ratios")
+        s_left, s_right = spacings[:-1], spacings[1:]
+    numer = np.minimum(s_left, s_right)
+    denom = np.maximum(s_left, s_right)
+    ratios = np.where(denom > 0.0, numer / np.where(denom > 0.0, denom, 1.0), 0.0)
     return float(np.mean(ratios))
 
 
@@ -279,6 +326,7 @@ class ExchangeSpinSimulator:
         self.depth = int(depth)
         self.interaction = interaction
         self.palindromic = bool(palindromic)
+        self._cached_sym_basis: np.ndarray | None = None
 
     @staticmethod
     def singlet_dimer_state(num_spins: int) -> np.ndarray:
@@ -392,38 +440,87 @@ class ExchangeSpinSimulator:
         post = amps / math.sqrt(prob) if prob > 1e-300 else np.zeros(1 << self.num_data, dtype=np.complex128)
         return prob, post
 
-    def floquet_eigenphases(self, circuit, *, resolve_symmetry: bool = True) -> np.ndarray:
-        """
-        Computes Floquet eigenphases (in `(-pi, pi]`), automatically projecting onto an irreducible
-        global parity / magnetization block when `resolve_symmetry=True` so symmetry degeneracies
-        do not mask Wigner-Dyson level repulsion.
-        """
-        if self.P > 12:
-            raise ValueError("Exact Floquet diagonalization requires P <= 12")
+    def _symmetry_basis(self) -> np.ndarray:
+        if self._cached_sym_basis is not None:
+            return self._cached_sym_basis
         dim = 1 << self.P
-        if not resolve_symmetry or self.interaction == "xyz_dm":
+        idx = np.arange(dim)
+        if self.interaction == "xyz_dm":
+            # 3-axis Dzyaloshinskii-Moriya spin-orbit exchange breaks all unitary spin symmetries.
             basis = np.eye(dim, dtype=np.complex128)
         elif self.interaction == "xyz" and (self.P % 2) == 0:
-            # Project onto Klein Z_2 x Z_2 sector (prod Z = +1, prod X = +1) of dimension 2^(P - 2).
-            idx = np.arange(dim)
+            # Even P: project onto Klein Z_2 x Z_2 sector (Pi_Z = +1, Pi_X = +1) of dimension 2^(P - 2).
             mask = dim - 1
             reps = idx[(np.bitwise_count(idx) % 2 == 0) & (idx < (idx ^ mask))]
             basis = np.zeros((dim, len(reps)), dtype=np.complex128)
             inv_s2 = 1.0 / math.sqrt(2.0)
-            for col, x in enumerate(reps):
-                basis[x, col] = inv_s2
-                basis[x ^ mask, col] = inv_s2
-        else:
-            # Project onto fixed S_tot^z = P // 2 (and spin-flip even if P is even)
-            idx = np.arange(dim)
-            reps = idx[np.bitwise_count(idx) == (self.P // 2)]
+            basis[reps, np.arange(len(reps))] = inv_s2
+            basis[reps ^ mask, np.arange(len(reps))] = inv_s2
+        elif self.interaction == "xyz":
+            # Odd P: {Pi_X, Pi_Z} = 0 forces 2-fold parity degeneracy; project onto Pi_Z = +1 (dim 2^(P - 1)).
+            reps = idx[np.bitwise_count(idx) % 2 == 0]
             basis = np.zeros((dim, len(reps)), dtype=np.complex128)
+            basis[reps, np.arange(len(reps))] = 1.0
+        else:
+            # Isotropic Heisenberg: project onto minimal total spin S_tot = 0 (even P, RVB singlets)
+            # or S_tot = 1/2 (odd P) inside S_tot^z = (P - 2 * (P // 2)) / 2.
+            reps = idx[np.bitwise_count(idx) == (self.P // 2)]
+            m = len(reps)
+            pos_map = {int(x): i for i, x in enumerate(reps)}
+            s2 = np.zeros((m, m), dtype=np.float64)
+            sz_val = 0.5 * (self.P - 2 * (self.P // 2))
             for col, x in enumerate(reps):
-                basis[x, col] = 1.0
+                s2[col, col] += 0.75 * self.P
+                for i in range(self.P):
+                    bi = (int(x) >> i) & 1
+                    for j in range(i + 1, self.P):
+                        bj = (int(x) >> j) & 1
+                        if bi == bj:
+                            s2[col, col] += 0.5
+                        else:
+                            y = int(x) ^ (1 << i) ^ (1 << j)
+                            s2[pos_map[y], col] += 1.0
+                            s2[col, col] -= 0.5
+            evals, evecs = np.linalg.eigh(s2)
+            sec_vecs = evecs[:, np.abs(evals - sz_val * (sz_val + 1.0)) < 1e-8]
+            basis = np.zeros((dim, sec_vecs.shape[1]), dtype=np.complex128)
+            basis[reps, :] = sec_vecs
+        self._cached_sym_basis = basis
+        return basis
 
+    def floquet_operator(self, circuit, *, resolve_symmetry: bool = False) -> np.ndarray:
+        """
+        Constructs the exact Floquet unitary `U_F` (for `P <= 12`), either on the full `2^P` Hilbert
+        space (`resolve_symmetry=False`) or projected onto an irreducible unitary symmetry block.
+        """
+        if self.P > 12:
+            raise ValueError("Exact Floquet operator construction requires P <= 12")
+        basis = self._symmetry_basis() if resolve_symmetry else np.eye(1 << self.P, dtype=np.complex128)
         evolved = basis.copy()
         for bonds in circuit:
             for u, v, g in bonds:
                 evolved = _apply_2q_cols(evolved, self.P, u, v, g)
-        u_sec = basis.conj().T @ evolved
+        return evolved if not resolve_symmetry else (basis.conj().T @ evolved)
+
+    def floquet_time_reversal_error(self, circuit) -> float:
+        """
+        Computes `||Theta U_F Theta^{-1} - U_F^{-1}||_F / sqrt(2^P)` under physical spin-1/2
+        time reversal `Theta = (i sigma^y)^{otimes P} K` (`Theta^2 = (-1)^P I`).
+        Even when every step Hamiltonian is `Theta`-invariant, Floquet time-reversal
+        `Theta U_F Theta^{-1} = U_F^{-1}` holds (`~0`) for symmetric/palindromic cycles
+        and is generically broken (`O(1)`) by chiral step ordering.
+        """
+        u_f = self.floquet_operator(circuit, resolve_symmetry=False)
+        dim = 1 << self.P
+        signs = np.where((np.bitwise_count(np.arange(dim)) & 1) == 1, -1.0, 1.0)
+        u_tr = (signs[:, None] * np.conj(u_f[::-1, ::-1])) * signs[None, :]
+        return float(np.linalg.norm(u_tr - u_f.conj().T) / math.sqrt(float(dim)))
+
+    def floquet_eigenphases(self, circuit, *, resolve_symmetry: bool = True) -> np.ndarray:
+        """
+        Computes sorted Floquet eigenphases in `(-pi, pi]`, projecting onto an irreducible unitary
+        symmetry sector when `resolve_symmetry=True` so unitary multiplet degeneracies do not mask
+        Wigner-Dyson level repulsion (antiunitary Kramers doublets at odd `P` are preserved).
+        """
+        u_sec = self.floquet_operator(circuit, resolve_symmetry=resolve_symmetry)
         return np.sort(np.angle(np.linalg.eigvals(u_sec)))

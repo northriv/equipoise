@@ -23,6 +23,7 @@ from equipoise import (
     VersorGroupM13,
     adjacent_gap_ratio,
     affine_flag_born_pin,
+    kramers_doublet_splittings,
 )
 from equipoise.clifford import _pauli_g_phase_rows, _transvections_mapping_e0f0
 from equipoise.statevector import apply_1q_gate
@@ -263,13 +264,42 @@ class TestEquipoisePackage(unittest.TestCase):
         p_err, _ = heis.project_singlet_ancillas(apply_1q_gate(evolved, heis.P, 0, z_gate), circ)
         self.assertLess(p_err, 0.35)
 
-        # 2. Odd-P Kramers degeneracy (Theta^2 = -1) & Wigner-Dyson CSE level repulsion under pure XYZ+DM exchange
+        # 2. Odd-P Kramers degeneracy (Theta^2 = -1), Floquet TRS, and CSE vs chiral CUE control
         cse = ExchangeSpinSimulator(num_data=7, num_ancillas=0, depth=6, interaction="xyz_dm", palindromic=True)
-        phases = cse.floquet_eigenphases(cse.sample_circuit(rng))
-        kramers_split = float(np.max(np.abs(phases[0::2] - phases[1::2])))
-        self.assertLess(kramers_split, 1e-12)
-        r_val = adjacent_gap_ratio(phases, kramers_doublets=True)
-        self.assertGreater(r_val, 0.55)
+        circ_cse = cse.sample_circuit(rng)
+        self.assertLess(cse.floquet_time_reversal_error(circ_cse), 1e-13)
+        phases = cse.floquet_eigenphases(circ_cse)
+        _, splits = kramers_doublet_splittings(phases)
+        self.assertLess(float(np.max(splits)), 1e-12)
+        # Raw un-collapsed gap ratio must reflect zero intra-doublet spacings (~0), while Kramers collapse yields CSE
+        self.assertLess(adjacent_gap_ratio(phases, kramers_doublets=False), 1e-10)
+        self.assertGreater(adjacent_gap_ratio(phases, kramers_doublets=True), 0.56)
+
+        # Chiral non-palindromic driving with the SAME Theta-even XYZ+DM bonds breaks Theta U_F Theta^-1 = U_F^-1
+        chiral_odd = ExchangeSpinSimulator(num_data=7, num_ancillas=0, depth=10, interaction="xyz_dm", palindromic=False)
+        circ_chiral = chiral_odd.sample_circuit(rng)
+        self.assertGreater(chiral_odd.floquet_time_reversal_error(circ_chiral), 0.5)
+        phases_chiral = chiral_odd.floquet_eigenphases(circ_chiral)
+        with self.assertRaises(ValueError):
+            adjacent_gap_ratio(phases_chiral, kramers_doublets=True)
+
+        # Branch-cut invariance when a Kramers doublet straddles +-pi on S^1
+        base_centers = np.array([-3.141592653589793, -1.7, -0.4, 1.1, 2.3], dtype=np.float64)
+        straddled = np.sort(np.concatenate([base_centers - 4e-15, base_centers + 4e-15]))
+        shifted = np.mod(straddled + 0.5 + np.pi, 2.0 * np.pi) - np.pi
+        _, sp_straddled = kramers_doublet_splittings(straddled)
+        self.assertLess(float(np.max(sp_straddled)), 1e-13)
+        self.assertAlmostEqual(
+            adjacent_gap_ratio(straddled, kramers_doublets=True),
+            adjacent_gap_ratio(shifted, kramers_doublets=True),
+            places=12,
+        )
+
+        # Unitarity of symmetry-resolved Floquet blocks across all (interaction, P % 2) combinations
+        for p_test, inter in [(6, "heisenberg"), (7, "heisenberg"), (6, "xyz"), (7, "xyz"), (6, "xyz_dm")]:
+            sim_u = ExchangeSpinSimulator(num_data=p_test, num_ancillas=0, depth=4, interaction=inter, palindromic=True)
+            u_sec = sim_u.floquet_operator(sim_u.sample_circuit(rng), resolve_symmetry=True)
+            self.assertLess(float(np.linalg.norm(u_sec.conj().T @ u_sec - np.eye(u_sec.shape[0]))), 1e-12)
 
 
 if __name__ == "__main__":
