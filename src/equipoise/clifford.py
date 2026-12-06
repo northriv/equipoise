@@ -106,29 +106,40 @@ def _affine_flag_from_canonical_rref(
 
     z_perm = G_c[z_only, n:][:, perm_arr]
     rhs = (s_c[z_only] ^ ((z_perm @ c_arr) & 1)).astype(np.uint8)
-    aug = np.hstack([z_perm.copy(), rhs[:, None]])
+
+    n_words = (n + 63) >> 6
+    pad_bits = (n_words << 6) - n
+    if pad_bits > 0:
+        z_pad = np.pad(z_perm, ((0, 0), (0, pad_bits)), constant_values=0)
+    else:
+        z_pad = np.ascontiguousarray(z_perm)
+    words = np.ascontiguousarray(np.packbits(z_pad, axis=1, bitorder="little")).view(np.uint64).copy()
 
     piv_col_for_row: List[Tuple[int, int]] = []
     rk = 0
     for col in range(n - 1, -1, -1):
         if rk >= m:
             break
-        nz = np.flatnonzero(aug[rk:, col])
+        w_idx = col >> 6
+        mask = np.uint64(1 << (col & 63))
+        nz = np.flatnonzero(words[rk:, w_idx] & mask)
         if len(nz) == 0:
             continue
         sw = rk + int(nz[0])
         if sw != rk:
-            aug[[rk, sw]] = aug[[sw, rk]]
-        elim = np.flatnonzero(aug[:, col])
+            words[[rk, sw]] = words[[sw, rk]]
+            rhs[[rk, sw]] = rhs[[sw, rk]]
+        elim = np.flatnonzero(words[:, w_idx] & mask)
         elim = elim[elim != rk]
         if len(elim) > 0:
-            aug[elim] ^= aug[rk]
+            words[elim] ^= words[rk]
+            rhs[elim] ^= rhs[rk]
         piv_col_for_row.append((rk, col))
         rk += 1
 
     y = np.zeros(n, dtype=np.uint8)
     for r_idx, col_idx in piv_col_for_row:
-        y[col_idx] = aug[r_idx, n]
+        y[col_idx] = rhs[r_idx]
     x_out = np.zeros(n, dtype=np.uint8)
     x_out[perm_arr] = y ^ c_arr
     return x_out
@@ -263,10 +274,12 @@ class SymplecticCliffordSimulator:
     """
 
     def __init__(self, num_data: int = 16, num_syndrome: int = 128):
-        if not isinstance(num_data, int) or isinstance(num_data, bool) or num_data < 1 or num_data > 256:
-            raise ValueError("num_data must be an integer in [1, 256]")
-        if not isinstance(num_syndrome, int) or isinstance(num_syndrome, bool) or num_syndrome < 1 or num_syndrome > 512:
-            raise ValueError("num_syndrome must be an integer in [1, 512]")
+        if not isinstance(num_data, int) or isinstance(num_data, bool) or num_data < 1 or num_data > 4096:
+            raise ValueError("num_data must be an integer in [1, 4096]")
+        if not isinstance(num_syndrome, int) or isinstance(num_syndrome, bool) or num_syndrome < 1 or num_syndrome > 4096:
+            raise ValueError("num_syndrome must be an integer in [1, 4096]")
+        if num_data + num_syndrome > 4096:
+            raise ValueError("Total spin count P = num_data + num_syndrome must be <= 4096")
         self.num_data = num_data
         self.num_syndrome = num_syndrome
         self.P = num_data + num_syndrome

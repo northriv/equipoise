@@ -32,7 +32,7 @@ using MatrixXu64Row = Eigen::Matrix<uint64_t, Eigen::Dynamic, Eigen::Dynamic, Ei
 using MatrixXu8Row = Eigen::Matrix<uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 using ArrayXu8 = Eigen::Array<uint8_t, Eigen::Dynamic, 1>;
 
-inline constexpr int kMaxStackWords = 12;  // Up to 768 qubits on stack without heap allocation
+inline constexpr int kMaxStackWords = 64;  // Up to 4,096 qubits on stack without heap allocation
 
 inline int words_for_qubits(int n) noexcept {
     return (n + 63) >> 6;
@@ -145,6 +145,31 @@ inline int pauli_g_sum_words(
                     static_cast<int>(vaddv_u8(vcnt_u8(vreinterpret_u8_u64(neg2))));
         return p_sum - n_sum;
     }
+    int total_neon = 0;
+    int w_n = 0;
+    for (; w_n + 2 <= W; w_n += 2) {
+        uint64x2_t a = vld1q_u64(x1 + w_n);
+        uint64x2_t b = vld1q_u64(z1 + w_n);
+        uint64x2_t c = vld1q_u64(x2 + w_n);
+        uint64x2_t d = vld1q_u64(z2 + w_n);
+        uint64x2_t a_nb = vbicq_u64(a, b);
+        uint64x2_t b_na = vbicq_u64(b, a);
+        uint64x2_t ab = vandq_u64(a, b);
+        uint64x2_t cd = vandq_u64(c, d);
+        uint64x2_t c_nd = vbicq_u64(c, d);
+        uint64x2_t d_nc = vbicq_u64(d, c);
+        uint64x2_t pos = vorrq_u64(vorrq_u64(vandq_u64(a_nb, cd), vandq_u64(b_na, c_nd)), vandq_u64(ab, d_nc));
+        uint64x2_t neg = vorrq_u64(vorrq_u64(vandq_u64(a_nb, d_nc), vandq_u64(b_na, cd)), vandq_u64(ab, c_nd));
+        total_neon += static_cast<int>(vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(pos)))) -
+                      static_cast<int>(vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(neg))));
+    }
+    if (w_n < W) {
+        const uint64_t a = x1[w_n], b = z1[w_n], c = x2[w_n], d = z2[w_n];
+        const uint64_t pos = (a & ~b & c & d) | (~a & b & c & ~d) | (a & b & ~c & d);
+        const uint64_t neg = (a & ~b & ~c & d) | (~a & b & c & d) | (a & b & c & ~d);
+        total_neon += std::popcount(pos) - std::popcount(neg);
+    }
+    return total_neon;
 #endif
     auto word_g = [](uint64_t a, uint64_t b, uint64_t c, uint64_t d) noexcept -> int {
         const uint64_t pos = (a & ~b & c & d) | (~a & b & c & ~d) | (a & b & ~c & d);
@@ -160,16 +185,18 @@ inline int pauli_g_sum_words(
 
 inline void xor_words_in_place(uint64_t* __restrict dst, const uint64_t* __restrict src, int count) noexcept {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (count == 6) {
-        vst1q_u64(dst, veorq_u64(vld1q_u64(dst), vld1q_u64(src)));
-        vst1q_u64(dst + 2, veorq_u64(vld1q_u64(dst + 2), vld1q_u64(src + 2)));
-        vst1q_u64(dst + 4, veorq_u64(vld1q_u64(dst + 4), vld1q_u64(src + 4)));
-        return;
+    int w = 0;
+    for (; w + 2 <= count; w += 2) {
+        vst1q_u64(dst + w, veorq_u64(vld1q_u64(dst + w), vld1q_u64(src + w)));
     }
-#endif
+    if (w < count) {
+        dst[w] ^= src[w];
+    }
+#else
     for (int w = 0; w < count; ++w) {
         dst[w] ^= src[w];
     }
+#endif
 }
 
 // Bit-packed stabilizer or Pauli list: rows x (2 * W) uint64_t words + row sign bits,
@@ -181,8 +208,8 @@ public:
           num_words_(words_for_qubits(num_qubits)),
           xz_words_(MatrixXu64Row::Zero(num_rows, 2 * words_for_qubits(num_qubits))),
           signs_(ArrayXu8::Zero(num_rows)) {
-        if (num_qubits_ < 1 || num_qubits_ > 768) {
-            throw std::invalid_argument("num_qubits must be in [1, 768]");
+        if (num_qubits_ < 1 || num_qubits_ > 4096) {
+            throw std::invalid_argument("num_qubits must be in [1, 4096]");
         }
         if (num_rows < 0) {
             throw std::invalid_argument("num_rows must be >= 0");
@@ -322,7 +349,7 @@ public:
     }
 
     static std::shared_ptr<BitPackedTableauCpp> unpack_canonical_bytes(const std::string& raw, int num_qubits) {
-        if (num_qubits < 1 || num_qubits > 512) {
+        if (num_qubits < 1 || num_qubits > 4096) {
             throw std::invalid_argument("num_qubits out of range");
         }
         const size_t total_bits = static_cast<size_t>(num_qubits) * static_cast<size_t>(2 * num_qubits + 1);
@@ -515,11 +542,8 @@ class SymplecticCliffordKernelCpp {
 public:
     SymplecticCliffordKernelCpp(int num_data = 16, int num_syndrome = 128)
         : num_data_(num_data), num_syndrome_(num_syndrome), P_(num_data + num_syndrome) {
-        if (num_data_ < 1 || num_data_ > 256) {
-            throw std::invalid_argument("num_data must be an integer in [1, 256]");
-        }
-        if (num_syndrome_ < 1 || num_syndrome_ > 512) {
-            throw std::invalid_argument("num_syndrome must be an integer in [1, 512]");
+        if (num_data_ < 1 || num_syndrome_ < 0 || P_ < 1 || P_ > 4096) {
+            throw std::invalid_argument("Require num_data >= 1, num_syndrome >= 0, and P <= 4096");
         }
         default_col_order_ = std::make_unique<std::vector<int>>();
         default_col_order_->reserve(static_cast<size_t>(2 * P_));
@@ -702,8 +726,7 @@ public:
             const uint8_t prhs = (*rhs)(rk);
             for (int r = 0; r < m; ++r) {
                 if (r != rk && ((*z_perm_words)(r, cw) & cmask_bit)) {
-                    uint64_t* rp = z_perm_words->row(r).data();
-                    for (int w = 0; w < W; ++w) rp[w] ^= piv_buf[static_cast<size_t>(w)];
+                    xor_words_in_place(z_perm_words->row(r).data(), piv_buf.data(), W);
                     (*rhs)(r) ^= prhs;
                 }
             }

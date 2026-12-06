@@ -321,6 +321,30 @@ class TestEquipoisePackage(unittest.TestCase):
                 self.assertTrue(closed)
                 self.assertEqual(wind, (sx, sy))
 
+        # Verify O(P) graphic-matroid Born pinning matches dense O(P^3) affine_flag_born_pin bit-for-bit
+        for l_basis in ("Z", "X"):
+            for sec in [(0, 0), (1, 0), (0, 1), (1, 1)]:
+                gs_b = tc.ground_state_tableau(logical_basis=l_basis, sector=sec)
+                p_ord = rng.permutation(tc.P)
+                c_vec = rng.integers(0, 2, size=tc.P, dtype=np.uint8)
+                self.assertTrue(
+                    np.array_equal(
+                        affine_flag_born_pin(gs_b, perm=p_ord, c_mask=c_vec),
+                        tc.sample_closed_loop_config_graph(logical_basis=l_basis, sector=sec, perm=p_ord, c_mask=c_vec),
+                    )
+                )
+        tc2k = KitaevToricCode(lx=50, ly=20)  # P = 2,000 link spins
+        ok2k, w2k = tc2k.verify_closed_loop_config(
+            tc2k.sample_closed_loop_config_graph(
+                logical_basis="Z",
+                sector=(1, 1),
+                perm=rng.permutation(tc2k.P),
+                c_mask=rng.integers(0, 2, size=tc2k.P, dtype=np.uint8),
+            )
+        )
+        self.assertTrue(ok2k)
+        self.assertEqual(w2k, (1, 1))
+
         gs0 = tc.ground_state_tableau(logical_basis="Z", sector=(0, 0))
         self.assertEqual(tc.kitaev_preskill_topological_entropy(gs0, margin=1.0), -1)
         tc8 = KitaevToricCode(lx=8, ly=8)

@@ -164,6 +164,29 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertAlmostEqual(p_py, p_cpp, places=13)
         self.assertTrue(np.allclose(rec_py, rec_cpp, atol=1e-13))
 
+    def test_cpp_1024_spin_clifford_and_born_pinning(self):
+        from equipoise import KitaevToricCode
+
+        rng = np.random.default_rng(1024)
+        tc = KitaevToricCode(lx=16, ly=32)  # P = 1,024 spins
+        gs = tc.ground_state_tableau(logical_basis="Z", sector=(1, 1))
+        perm = rng.permutation(1024).astype(np.int64)
+        cmask = rng.integers(0, 2, size=1024, dtype=np.uint8)
+
+        packed_gs = cpp.BitPackedTableau.from_dense(gs)
+        pin_cpp = cpp.SymplecticCliffordKernel.affine_flag_born_pin(packed_gs, perm, cmask)
+        pin_graph = tc.sample_closed_loop_config_graph(logical_basis="Z", sector=(1, 1), perm=perm, c_mask=cmask)
+        self.assertTrue(np.array_equal(pin_cpp, pin_graph))
+
+        ker = cpp.SymplecticCliffordKernel(32, 992)
+        bell32 = cpp.SymplecticCliffordKernel.bell_pairs_packed(32)
+        circ = ker.sample_clifford_circuit_seeded(2026)
+        enc = ker.encode_with_ancillas(bell32, circ)
+        ok, prob, _, _, rec = ker.project_ancilla_core(enc, circ)
+        self.assertTrue(ok)
+        self.assertEqual(prob, 1.0)
+        self.assertTrue(np.array_equal(rec.to_dense(), bell32.to_dense()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

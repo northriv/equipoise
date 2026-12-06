@@ -2,13 +2,32 @@
 
 [English](./README.md) | **日本語**
 
-**Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（$\mathrm{TV} = 0$）の有限群厳密一様サンプリング**、**離散スピノル回転群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン状態・外場ゼロの 2 スピン交換相互作用系上の射影測定と準位統計シミュレーション**を提供します。既知の数理構造（[位置づけと先行研究](#位置づけと先行研究)）にもとづく、自己完結した厳密演算・状態ベクトル参照実装として、教育や他実装の検算に使うことを想定しています。高速シミュレータではありません。
+**Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（$\mathrm{TV} = 0$）の有限群厳密一様サンプリング**、**離散スピノル回転群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン系・2D/3D Kitaev スピン液体・2 スピン交換模型上の射影測定・トポロジカル相・実時間ダイナミクス計算**を提供します。汎用量子状態シミュレータの代替ではありませんが、既知の可解な代数・ゲージ構造（[位置づけと先行研究](#位置づけと先行研究)）を利用して $2^P$ の指数壁を回避し、一般的な PC 上で数百〜1 万スピン級の物理量を短時間で厳密計算しつつ、小規模な完全状態ベクトルと同一コードベース内で相互検算できるよう設計されています。
+
+## 計算規模と実用性
+
+Equipoise は、対象模型の対称性・可積分性に応じて計算表現を切り替えることで、指数関数的に増大する $2^P$ 次元ヒルベルト空間を直接保持せずに数値実験を行います（扱える状態・相互作用には各形式の制約があります）。
+
+- **パウリ安定器状態（最大 $P = 4{,}096$ スピン、2D トーリック符号閉ループでは $P \ge 10{,}000$ スピン）**: $P(2P+1)\text{ bit}$ のシンプレクティック表（$P=144$ で表本体 `5.1 KiB`、$P=1{,}024$ で `256.1 KiB`）のみで状態を表現し、大域 Clifford 発展と階層磁場ピン留め（`affine_flag_born_pin`）を多項式時間で処理します。さらに 2D トーリック符号では双対グラフ上のマトロイド木分解（`sample_closed_loop_config_graph`）により、密な RREF とビット単位で厳密一致する閉ループ配位を $O(P\alpha(P))$ 時間で生成します。
+- **2D/3D Kitaev スピン液体（数百〜数千スピン）**: 固定 $\mathbb{Z}_2$ フラックスセクター内でスピン数に比例する $P \times P$ 自由マヨラナ行列へ厳密帰着し、チャーン数・3 次元巻き数・マヨラナ Weyl 点・微視的 Kato 断熱 4 渦非可換ブレイディング・フラックスクエンチ動的スピン相関を計算します。
+- **小規模完全状態ベクトル（最大 $P = 18$ スピン、状態配列本体 `4.00 MiB`）**: 非可積分交換模型の準位統計や、安定器・自由マヨラナ簡約計算に対する機械精度での直接検算に用います。
+
+| 模型・処理 | スピン数 $P$ | 表現データ本体容量※ | 実測時間（Python + NumPy） | 実測時間（同梱 [`cpp/`](./cpp/README.md) NEON） |
+| :--- | :---: | :---: | :---: | :---: |
+| Clifford 安定器 + `affine_flag_born_pin` | `144` | `5.1 KiB`（パック表） | encode `23.1 ms` / pin `2.4 ms` | encode `0.31 ms` / pin `0.02 ms` |
+| Clifford 安定器 + `affine_flag_born_pin` | `1,024` | `256.1 KiB`（パック表） | `uint64` pin `645 ms` | $\mathrm{Sp}(2048)$ encode `31.8 ms` / pin `2.5 ms` |
+| 2D Toric Code 閉ループ Born pinning (`100×50`) | `10,000` | `1.2 KiB`（パック状態） | $O(P)$ グラフ木分解 `14.7 ms` | — |
+| 2D Kitaev ハニカム Majorana スペクトル (`24×24`) | `1,152` | `10.12 MiB`（$K(u)$ 行列） | 全固有値 + 2渦ゼロモード `120 ms` | — |
+| 2D Kitaev 微視的 Kato 4渦ブレイディング (`16×16`) | `512` | `2.00 MiB`（$K(u)$ 行列） | 132段ボンド連続補間輸送 `13.5 s` | — |
+| 完全状態ベクトル 2スピン交換発展 | `18` | `4.00 MiB`（`complex128` 配列） | 72ゲート Floquet 発展 `33.7 ms` | — |
+
+*※容量は各表現のデータ構造本体（ビットパック表・行列・状態ベクトル配列）のサイズであり、Python インタプリタ全体のプロセスメモリ使用量ではありません。実測値は Apple Silicon macOS 上での `examples/scale_benchmarks.py` 実行結果です。*
 
 ## コア構成要素
 
 1. **`VersorGroupM13`（`Versor`）** — メルセンヌ素数 $M_{13} = 8191 = 2^{13}-1$ 上でスピン $1/2$ 回転群の有限体対応物 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$（位数 $549{,}554{,}503{,}680$、$2^{39}$ の $99.96338\%$）を構成します。離散 $U(1)$ 位相円 $|U(1, \mathbb{F}_{8191^2})| = 8192 = 2^{13}$ と分岐なしの $O(1)$ 離散対数表を用い、2 本の特異 Hopf 円（$2 \times 2^{13} = 2^{14}$ 元）と $8{,}189$ 個の一般二重位相軌道（各 $2^{26}$ 元）への層別分解に整合した添字（位相フィールドの分解・合成は 13-bit シフトのみ）と群元の間をテーブル参照および $\mathbb{F}_{8191^2}$ 乗算で相互変換します（38↔39 bit 直列化および添字上の群積・逆元演算を含む）。
 2. **`FiniteUnitaryMeshM13`** — Chalker–Coddington ネットワークやマッハ・ツェンダー干渉計（MZI）と同型のブリックウォール散乱ネットワークを有限ユニタリー群 $U(2, \mathbb{F}_{8191^2})$ 上で構成した厳密な Floquet / Kac ウォークです。連続浮動小数点演算で問題になる長時間発展後のユニタリー性破れなし（$P_{\text{fail}} = 0$）で厳密な時間反転回復（代数的 Loschmidt エコー）を実現し、表示用の正定値エルミート行列リフトを備えています。
-3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — パウリ安定器形式（Kitaev トーリック符号のような互いに可換な多スピン・プラケット射影演算子で規定される状態、既定 $P = 144$ スピン、ビットパック長 $5{,}202\text{ B}$）のシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様な大域 Floquet Clifford 発展（$\mathrm{TV} = 0$）、補助スピン（アンシラ）への射影測定、および縮退した古典イジング基底多様体から階層的クエンチ縦磁場で一意なスピン配置をピン留めする $O(P^3)$ **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
+3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — パウリ安定器形式（互いに可換な多スピン・プラケット射影演算子で規定される状態、既定 $P = 144$ スピン・最大 $P = 4{,}096$ スピン）のシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様な大域 Floquet Clifford 発展（$\mathrm{TV} = 0$）、補助スピン（アンシラ）への射影測定、および縮退した古典イジング基底多様体から階層的クエンチ縦磁場で一意なスピン配置をピン留めする `uint64` ビットパック **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
 4. **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — 外場ゼロ（$\mathbf{B} = \mathbf{0}$、1 スピン・ゼーマン項なし）の 2 スピン交換相互作用による Floquet スピン鎖シミュレータ（$P \le 18$ スピン）です。等方ハイゼンベルク交換（全スピン $S_{\mathrm{tot}} = 0$ の共鳴原子価結合 RVB シングレット空間を保存し一様 $\mathrm{SU}(2)$ 回転に不変）、離散スピン反転パリティを保存する異方 $XYZ$ 交換、およびスピン軌道結合異方性によりユニタリー・スピン回転対称性を破りつつ時間反転 $\Theta = (i\sigma^y)^{\otimes P}\mathcal{K}$ を保つ Dzyaloshinskii–Moriya（DM）反対称交換に対応します。Floquet 時間反転条件 $\Theta U_F \Theta^{-1} = U_F^{-1}$ の直接検算（`floquet_time_reversal_error`）、クラマース対縮約（`kramers_doublet_splittings`）、および隣接準位間隔比 $\langle r \rangle$（`adjacent_gap_ratio`）を通じ、**Dyson の三重分類（円形アンサンブル COE / CUE / CSE）** と対称性の対応を検証できます（局所磁場付きの `QuantumExpanderSimulator` も同梱）。
 5. **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2 次元・3 次元のアーベル型および非アーベル／ワイル型トポロジカル・スピン液体と非平衡実時間発展の参照実装です。2D/3D トーリック符号（$T^2, T^3$）をパウリ安定器形式で厳密表現し、`affine_flag_born_pin` による平坦 $\mathbb{Z}_2$ ゲージ配位サンプリング（$\mathrm{TV}=0$）、$e\text{-}m$ 点対および 3 次元の点電荷・閉磁束ループ間 Hopf リンク位相（$-1$、立方体 Bianchi 恒等式 $\prod_{p \in \partial c} B_p = +1$ の検証を含む）、および境界変形可能な Kitaev–Preskill トポロジカル・エントロピー（$S_{\mathrm{topo}} = -1\text{ bit}$）を計算します。ハニカム・ハイパーハニカム $(10,3)b$（$\beta\text{-Li}_2\text{IrO}_3$ 型 3 配位格子）模型では、静的 $H_K + H_\kappa$ と外場ゼロ（$\mathbf{B}=\mathbf{0}, \kappa=0$）のカイラル 3 ステップ 2 スピン Floquet 交換 $U_z U_y U_x$ について、Fukui–Hatsugai–Suzuki チャーン数・Rudner–Lindner–Berg–Levin 3 次元巻き数 $(W_0, W_\pi)$・3D マヨラナ Weyl 点通過時の断面チャーン数ジャンプ $C(k_1) : 0 \leftrightarrow \pm 1$、微視的 Kato 断熱 4 渦ブレイディングと物理パリティ 2 状態への $\mathrm{Spin}(4)$ リフト、および**実時間非平衡ダイナミクス**（2-vison / vison ループ・フラックスクエンチ行列式による厳密な動的スピン相関 $\langle \sigma_a^\alpha(t)\sigma_b^\alpha(0)\rangle$ と $2^P$ スピン時間発展の照合、および開境界円筒上でのサイト空孔を後方散乱なく迂回するカイラル・マヨラナ端波束伝播）を備えています。
 
@@ -57,6 +76,7 @@ PYTHONPATH=src python3 examples/born_pinning_consistency.py
 PYTHONPATH=src python3 examples/exchange_dyson_threefold.py
 PYTHONPATH=src python3 examples/kitaev_topological_phases.py
 PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
+PYTHONPATH=src python3 examples/scale_benchmarks.py
 ```
 
 また、おまけとして C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF やマルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
