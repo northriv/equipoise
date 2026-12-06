@@ -2,21 +2,21 @@
 
 [English](./README.md) | **日本語**
 
-**Equipoise** は、**偏りゼロ（$\mathrm{TV} = 0$）の有限群厳密一様サンプリング**、**非可換有限群 $\mathrm{SL}(2, \mathbb{F}_{8191})$ への棄却なし全単射（`Versor`）**、**丸め誤差ゼロの有限体版干渉計メッシュ**、および**安定器・状態ベクトル上のシンドローム射影シミュレーション**を提供する軽量な Python + NumPy 数値計算ライブラリです。既知の構成（[位置づけと先行研究](#位置づけと先行研究)）にもとづく、自己完結した厳密演算（整数・有限体）の参照実装として、教育や他実装の検証に使うことを想定しています。高速シミュレータではありません。
+**Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（$\mathrm{TV} = 0$）の有限群厳密一様サンプリング**、**離散スピノル回転群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン状態・非可積分 $XYZ$ スピン鎖上の射影測定シミュレーション**を提供します。既知の数理構造（[位置づけと先行研究](#位置づけと先行研究)）にもとづく、自己完結した厳密演算（整数・有限体）の参照実装として、教育や他実装の検算に使うことを想定しています。高速シミュレータではありません。
 
 ## コア構成要素
 
-1. **`VersorGroupM13`（`Versor`）** — メルセンヌ素数 $M_{13} = 8191 = 2^{13}-1$ 上の二進単位円 $|U(1, \mathbb{F}_{8191^2})| = 8192 = 2^{13}$ と分岐なしの $O(1)$ 離散対数テーブルを用い、整数区間 $\{0, \dots, p(p^2-1)-1\}$（位数 $549{,}554{,}503{,}680$、$2^{39}$ の $99.96338\%$）と非可換有限群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ の間を棄却ループゼロ・13-bit ビットシフトのみで相互変換します（38↔39 bit 直列化および群積・逆元演算を含む）。
-2. **`FiniteUnitaryMeshM13`** — マルチモード・マッハ・ツェンダー干渉計（MZI）メッシュの有限体版で、有限ユニタリー群 $U(2, \mathbb{F}_{8191^2})$ 上の厳密な Kac ウォークです。浮動小数点の丸め誤差ドリフトなし（$P_{\text{fail}} = 0$）で厳密な時間反転回復を行い、Gershgorin 下界を満たす正定値エルミート密度行列への表示用リフトを提供します。
-3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — Aaronson–Gottesman 型の二値シンプレクティック安定器表（$\mathbb{F}_2^{P \times (2P+1)}$、既定 $P = 144$ 量子ビット、ビットパック長 $5{,}202\text{ B}$）上で動作するシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様サンプリング（$\mathrm{TV} = 0$）、単一パス RREF によるアンシラ射影に加え、逐次計算基底測定の順序・履歴に不変な $O(P^3)$ **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
-4. **`QuantumExpanderSimulator`** — 6状態安定器アンシラ、整数パウリ 1-design トワール、および $U(1)$・$\mathbb{Z}_2$ 対称性を破る 2 量子ビット XYZ エンタングラを用いた非 Clifford 状態ベクトル・スクランブラ（$P \le 18$）です。
+1. **`VersorGroupM13`（`Versor`）** — メルセンヌ素数 $M_{13} = 8191 = 2^{13}-1$ 上でスピン $1/2$ 回転群の有限体対応物 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$（位数 $549{,}554{,}503{,}680$、$2^{39}$ の $99.96338\%$）を構成します。$z$ 軸まわりの歳差位相群 $|U(1, \mathbb{F}_{8191^2})| = 8192 = 2^{13}$（$2^{13}$ 状態の離散クロック模型）と分岐なしの $O(1)$ 離散対数表を利用し、2 つのオイラー／Hopf 位相角が下位 26 bit に直和分離された添字と群元の間を 13-bit シフトのみで相互変換します（38↔39 bit 直列化および添字上の群積・逆元演算を含む）。
+2. **`FiniteUnitaryMeshM13`** — Chalker–Coddington ネットワークやマッハ・ツェンダー干渉計（MZI）と同型のブリックウォール散乱ネットワークを有限ユニタリー群 $U(2, \mathbb{F}_{8191^2})$ 上で構成した厳密な Floquet / Kac ウォークです。連続浮動小数点演算で問題になる長時間発展後のユニタリー性破れなし（$P_{\text{fail}} = 0$）で厳密な時間反転回復（Loschmidt エコー）を実現し、表示用の正定値エルミート行列リフトを備えています。
+3. **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — パウリ安定器形式（Kitaev トーリック符号のような互いに可換な多スピン・プラケット射影演算子で規定される状態、既定 $P = 144$ スピン、ビットパック長 $5{,}202\text{ B}$）のシミュレータです。Koenig–Smolin 分解による $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の厳密一様な大域 Floquet Clifford 発展（$\mathrm{TV} = 0$）、補助スピン（アンシラ）への射影測定、および縮退した古典イジング基底多様体から階層的クエンチ縦磁場で一意なスピン配置をピン留めする $O(P^3)$ **アフィン旗 Born pinning**（`measure_z` / `affine_flag_born_pin`）を備えています。
+4. **`QuantumExpanderSimulator`** — 全磁化保存（$U(1)$：$\sum_i \sigma_i^z$）と大域スピン反転パリティ（$\mathbb{Z}_2$：$\prod_i \sigma_i^x$）の双方を破る 2 スピン非等方ハイゼンベルク $XYZ$ 結合＋局所磁場からなる非可積分 Floquet スピン鎖スクランブラ（$P \le 18$ スピン、八面体 6 状態の補助スピンおよびパウリ 1-design ランダム磁場トワール付き）です。
 
 ## 位置づけと先行研究
 
-- **`Versor`** — $\mathrm{SU}(2, \mathbb{F}_{p^2}) \cong \mathrm{SL}(2, \mathbb{F}_p)$ は古典的な同型です。メルセンヌ・ガウス体の位数 $2^{13}$ の単位円は、$\mathrm{GF}(q^2)$ 上の有限体変換 [Reed–Truong] や Circle STARKs [Haböck–Levit–Papini] と同じ構造です。$\mathrm{SL}(2, \mathbb{F}_p)$ の素朴な番号付け（非零の第1列を番号付けし、残る1自由度を加える）も棄却なしの $O(1)$ 全単射で、NumPy ではこちらの方が高速です（`examples/naive_sl2_ranking.py`）。`Versor` の特徴は 13 bit 単位に揃った添字レイアウトにあります。
-- **`FiniteUnitaryMeshM13`** — 有限体には正定値内積がないため、$\mathbb{F}_{p^2}$ 上の振幅にはボルン則による確率解釈がありません [Schumacher–Westmoreland]。このメッシュは MZI 構造を持つ有限ユニタリー群上の厳密なランダムウォークであり、物理的な光学シミュレーションではありません。厳密な可逆性は剰余演算が厳密であることから従います。密度行列リフトは表示用の固定埋め込みで、メッシュによって時間発展する物理状態ではありません。
-- **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — 安定器シミュレーション [Aaronson–Gottesman] と Clifford 群の厳密一様サンプリング [Koenig–Smolin; van den Berg; Bravyi–Maslov] は確立した手法で、Stim [Gidney] などの専用シミュレータはより高速に、144 量子ビットをはるかに超える規模を扱えます（Gottesman–Knill の定理により安定器回路は古典的に効率よく計算できます）。本実装は安定器行のみを保持し、$\mathbb{F}_2$ 上のガウス消去で測定します。「符号化 → ランダム Clifford → 復号 → アンシラ検査」という構成は、量子認証 [Barnum et al.] の文脈で知られる Clifford 認証符号 [Aharonov–Ben-Or–Eban] です。**Born pinning** はエミュレーション上の仕組み（状態の同値類に束縛された決定的コインにより、シミュレーション上の測定結果を再現可能にする）であり、物理的な効果ではありません。正準状態を単純にハッシュする方式は生成元変換 $\mathrm{GL}(P, \mathbb{F}_2)$ には不変でも逐次測定順序を変えると結果が食い違いますが、`affine_flag_born_pin` は固定した座標優先順 $\pi$ と共通マスク $c \in \mathbb{F}_2^P$ の下で計算基底サポート（$\mathbb{F}_2$-アフィン部分空間 $A_\psi$）上の $\arg\min_{x \in A_\psi} (x_\pi \oplus c)_{\mathrm{lex}}$ を一意選択します。要素列挙型の consistent sampling [Rivest]（$|A_\psi|$ 上で $O(2^P)$）やハミング重み最小のコセットリーダー [Borges-Quintana–Borges-Trenard]（一般に NP 困難）と異なり、安定器のアフィン構造と辞書式順序を組み合わせることで逆順 RREF の $O(P^3)$ に帰着させており、さらに `measure_z` では 1 量子ビットあたり $O(P^2)$ の差分 RREF 更新により $P$ 量子ビット全体の逐次 $Z$ 測定軌道も総計算量 $O(P^3)$ で実行します（なお測定途中に非可換操作を挟む場合は Bell / Kochen–Specker の文脈依存性が現れます：`examples/born_pinning_consistency.py`）。
-- **`QuantumExpanderSimulator`** — エクスパンダー性（スペクトルギャップや $t$-design 性）はここでは定量評価していません。単一エラー後にアンシラがすべて 0 になる確率が $2^{-n_{\text{anc}}}$ 程度になるのは、十分にスクランブルされた状態なら一般に成り立つことです。
+- **`Versor`** — $\mathrm{SU}(2, \mathbb{F}_{p^2}) \cong \mathrm{SL}(2, \mathbb{F}_p)$ は古典的な同型であり、メルセンヌ・ガウス体上の位数 $2^{13}$ の離散 $U(1)$ 位相円は $\mathrm{GF}(q^2)$ 有限体フーリエ変換 [Reed–Truong] や Circle STARKs [Haböck–Levit–Papini] と同じ構造です。転送行列群 $\mathrm{SL}(2, \mathbb{F}_p)$ の素朴な番号付け（非零の第1列を番号付けし、$\det=1$ で残る1自由度を添える）も棄却なしの $O(1)$ 全単射であり、NumPy ではこちらの方が高速です（`examples/naive_sl2_ranking.py`）。`Versor` の特徴は $U(1)\times U(1)$ 位相自由度が 13 bit 境界に分離された添字構造にあります。
+- **`FiniteUnitaryMeshM13`** — 有限体には正定値エルミート内積が存在しないため、$\mathbb{F}_{p^2}$ 上の振幅には量子力学的なボルン確率解釈がありません [Schumacher–Westmoreland]。このネットワークは散乱格子構造を持つ有限群上の厳密なランダムウォークであり、物理的な波動光学・量子輸送シミュレーションではありません。厳密な時間反転可逆性は整数剰余演算の厳密性から従い、エルミート密度行列リフトも表示用の固定埋め込みであって時間発展する物理状態ではありません。
+- **`SymplecticCliffordSimulator` & `affine_flag_born_pin`** — 安定器スピン系の古典計算 [Aaronson–Gottesman] と Clifford 群の厳密一様サンプリング [Koenig–Smolin; van den Berg; Bravyi–Maslov] は確立した手法であり、Stim [Gidney] などの専用シミュレータはより高速に 144 スピンをはるかに超える系を扱えます（Gottesman–Knill の定理）。本実装は可換な安定器生成元のみを保持し、$\mathbb{F}_2$ ガウス消去で射影測定を行います。「補助スピン付加 → ランダム Clifford 発展 → 時間反転 → 補助スピン射影」の構成は量子認証 [Barnum et al.] で知られる Clifford 認証符号 [Aharonov–Ben-Or–Eban] に対応します。**Born pinning** は物理現象ではなく古典エミュレーション上の再現機構です。安定器状態 $|\psi\rangle$ の $\sigma^z$ 基底サポートは、純 $Z$ プラケット拘束（保存される $\mathbb{Z}_2$ フラックス条件）を満たす $2^{r_X}$ 重に縮退した古典イジング基底多様体 $A_\psi \subseteq \{0,1\}^P$ をなします。状態を単純にハッシュする方式は測定ごとに無相関なクエンチ乱数を引き直すことに相当し、1 スピンずつの逐次測定順序を変えると結果が破綻します。これに対し `affine_flag_born_pin` は、サイト優先順 $\pi$ に沿って強さが階層分離したクエンチ・ランダム縦磁場 $H_{\mathrm{pin}}(x) = \sum_{i=0}^{P-1} 2^{-i-1}(x_{\pi(i)} \oplus c_i)$ を印加して基底配置 $x^*(\psi) = \arg\min_{x \in A_\psi} H_{\mathrm{pin}}(x)$ を選ぶ操作と等価です。等振幅ランダム磁場下のフラストレートしたスピングラス基底状態探索（符号理論における最小ハミング重みコセットリーダー [Borges-Quintana–Borges-Trenard] と等価で一般に NP 困難）や全スピン配置の列挙 [Rivest]（$O(2^P)$）と異なり、強乱れ極限のスケール分離によってフラストレーションが消えるため、強磁場側からの逐次凍結（逆順 RREF、$O(P^3)$）だけで後戻りなく基底状態が決まります。すでに基底状態と整合する向きにスピンを射影固定しても残りのスピンの基底状態は不変であるため、任意の逐次 $\sigma^z$ 測定順序に対して結果が完全一致し（`measure_z` は 1 スピンあたり $O(P^2)$ の差分更新により全 $P$ スピン逐次測定も総計算量 $O(P^3)$ で実行）、クエンチ乱数 $c$ のサンプル平均は $\mathbb{Z}_2$ ゼロモード並進対称性により誤差ゼロ（$\mathrm{TV}=0$）でボルン分布を再現します（一方、測定途中に非可換な局所スピン回転を挟む場合はボーム力学と同様に Bell / Kochen–Specker の非局所性が現れます：`examples/born_pinning_consistency.py`）。
+- **`QuantumExpanderSimulator`** — スクランブリング速度（転送行列のスペクトルギャップ、Thouless 時間、$t$-design 収束率）はここでは定量評価していません。局所摂動後に補助スピン群への射影確率が $2^{-n_{\text{anc}}}$ 程度に減衰するのは、熱化・スクランブルした多体状態なら一般に成り立つ性質です。
 
 ## クイックスタート
 
@@ -34,7 +34,7 @@ assert np.array_equal(
     (Versor.index_to_sl2(a) @ Versor.index_to_sl2(b)) % P_MERSENNE,
 )
 
-# 2. 144量子ビット（16論理 + 128アンシラ）Sp(288, F_2) シンドロームシミュレーション
+# 2. 144スピン（16論理スピン + 128補助スピン）Sp(288, F_2) 射影測定シミュレーション
 sim = SymplecticCliffordSimulator(num_data=16, num_syndrome=128)
 bell = sim.bell_pairs_tableau(16)
 circuit = sim.sample_clifford_circuit(rng)
@@ -56,9 +56,9 @@ PYTHONPATH=src python3 examples/born_pinning_consistency.py
 
 ## 背景・メイキング
 
-出発点は量子スピン鎖における多体スクランブリングと時間反転回復（Loschmidt エコー）の数値実験でした。連続複素数（`complex128`）の浮動小数点丸め誤差で厳密な可逆性が崩れる問題を避けるため、メルセンヌ素数 $M_{13} = 8191$ 上のガウス拡大体 $\mathbb{F}_{8191^2}$ へ移行したところ、単位円位数がちょうど $2^{13} = 8192$ になり、単位四元数群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ が $2^{39}$ の $99.963\%$ を埋める構造（`Versor`）に行き着きました。
+出発点は量子スピン鎖における多体スクランブリングと時間反転回復（Loschmidt エコー）の数値実験でした。連続複素数（`complex128`）の浮動小数点丸め誤差で長時間発展後の厳密なユニタリー性・時間反転対称性が崩れる問題を避けるため、メルセンヌ素数 $M_{13} = 8191$ 上のガウス拡大体 $\mathbb{F}_{8191^2}$ へ移行したところ、離散 $U(1)$ 位相円の位数がちょうど $2^{13} = 8192$ になり、スピノル群 $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ が $2^{39}$ の $99.963\%$ を埋める構造（`Versor`）に行き着きました。
 
-開発にあたっては **Gemini 4 Carbon** が数理設計と実装を担い、**Opus 5.0/5.5** が毎回 Python の反証・完全列挙スクリプトを書いて仮借ない査読を行うサイクルを 6 ラウンド以上回しています。トーラス不変性による1段目からの $\mathrm{TV}=0$ の論証、144量子ビット安定器表への拡張、古典メモリ上の再測定・基底変換バイパスを正準 RREF で塞ぐ **`Born pinning`**、そして「球面ではなく非可換有限群として定式化すべきだ」という枠組みと `Equipoise` の命名は、すべてその往復から生まれました。
+開発にあたっては **Gemini 4 Carbon** が数理設計と実装を担い、**Opus 5.0/5.5** が毎回 Python の反証・完全列挙スクリプトを書いて仮借ない査読を行うサイクルを 6 ラウンド以上回しています。トーラス位相不変性による1段目からの $\mathrm{TV}=0$ の論証、状態ベクトルのメモリ壁を超えた 144 スピン安定器形式への拡張、縮退イジング多様体上のクエンチ磁場ピン留めとして定式化された **`Born pinning`**、そして「球面ではなく非可換有限群として定式化すべきだ」という枠組みと `Equipoise` の命名は、すべてその往復から生まれました。
 
 ## 参考文献
 
@@ -78,3 +78,7 @@ PYTHONPATH=src python3 examples/born_pinning_consistency.py
 ## ライセンス
 
 MIT License（詳細は [LICENSE](./LICENSE) を参照してください）。
+
+---
+
+*この README は Gemini 4 Carbon によって生成されました。*
