@@ -20,6 +20,7 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 | 2D Kitaev 微視的 Kato 4渦ブレイディング | `512` (`16×16`) | `2.00 MiB`（密）/ `~75 KiB`（疎） | 132段密対角化 `13.5 s` | **`SimplicialLDLT` 逆反復 `0.30 s`（45倍高速）** |
 | 2D Kitaev 微視的 Kato 4渦ブレイディング | `4,608` (`48×48`) | `~660 KiB`（疎行列） | — | **`24.6 s`（SU(2) トレース `0.50002`）** |
 | 2D Kitaev 符号問題なし Majorana QMC 熱力学 | `128` (`8×8`, 20温度×70スイープ) | `32 KiB`（二部ブロック `G=MᵀM`） | `17.0 s`（9.1万回 SVD） | **GCD レプリカ交換 `0.65 s`（26倍高速）** |
+| 3D ハイパーハニカム Majorana QMC 相転移 | `108` / `256` / `500` (`3³`–`5³`, 56温度) | `23 KiB`–`500 KiB`（`G=MᵀM`） | — | **計3,200万固有値評価 `641 s`（相転移ピーク `C_v = 5.39`）** |
 | 2D Kitaev 実時間マヨラナ端波束伝播 | `100,000` (`250×200`) | `~14 MiB`（ELLPACK-9） | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | 完全状態ベクトル 2スピン交換発展 | `18` | `4.00 MiB`（`complex128` 配列） | 72ゲート Floquet 発展 `33.7 ms` | — |
 
@@ -28,6 +29,8 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 ![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.png)
 
 ![Kitaev ハニカム模型の有限温度 Majorana QMC 熱力学・半整数熱ホール伝導率・動的スピン構造因子](./docs/kitaev_thermodynamics_sqw.png)
+
+![3D ハイパーハニカム (10,3)b Kitaev スピン液体の有限温度トポロジカル相転移と有限サイズスケーリング](./docs/hyperhoneycomb_3d_qmc.png)
 
 ## コア構成要素
 
@@ -92,7 +95,7 @@ $$
 \lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}, \qquad \frac{1}{2} \left\lvert \mathrm{Tr}\!\left(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\,\dagger} U_{23}^{\mathrm{phys}\,\dagger}\right) \right\rvert \to \frac{1}{2}
 $$
 
-- **有限温度 Majorana QMC と半整数量子化熱ホール伝導率**: `thermodynamics_majorana_qmc`（および C++ 二部ブロック `O(1)` 差分更新＋Apple GCD 並列レプリカ交換版 `thermodynamics_qmc_parallel`）は、全域木ゲージ固定後の $N_{\mathrm{cell}} + 1$ 個の独立な $\mathbb{Z}_2$ ボンド上で負符号問題のないフェルミオン自由エネルギー重み $Z_F(u, \beta)$ をサンプリングし [Nasu–Udagawa–Motome]、低温の vison 凍結ピーク $T_L$ と高温の遍歴マヨラナピーク $T_H$ からなる比熱二段構造および $(1/2)\ln 2$ スピン液体エントロピープラトーを算出します（小規模系では `thermodynamics_exact_sectors` による物理フェルミオン・パリティ射影付き厳密和が $2^P$ スピン完全対角化と機械精度で一致）。また `thermal_hall_conductance` は BdG Berry 曲率積分により非可換 Ising 相での半整数量子化プラトー $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ を計算します [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome]。
+- **有限温度 Majorana QMC（2D クロスオーバー vs 3D 有限温度相転移）と半整数量子化熱ホール伝導率**: `thermodynamics_majorana_qmc`（および C++ 二部ブロック `O(1)` 差分更新＋Apple GCD 並列レプリカ交換版 `KitaevHoneycombCpp` / `KitaevHyperhoneycomb3DCpp`）は、全域森ゲージ固定後の独立な $\mathbb{Z}_2$ ボンド上で負符号問題のないフェルミオン自由エネルギー重み $Z_F(u, \beta)$ をサンプリングします [Nasu–Udagawa–Motome 2014a, 2014b]。2次元ハニカムでは点状 vison の凍結による滑らかな低温クロスオーバーピークにとどまるのに対し、3次元ハイパーハニカム `(10,3)b` では10角形フラックス励起が閉ループ拘束（有限の弦張力）を受けるため、`L = 3 -> 4 -> 5`（`P = 108 -> 256 -> 500` スピン）の拡大とともに $T_c / J \approx 0.024$ で比熱ピーク（`0.31 -> 3.22 -> 5.39`）およびフラックスループ帯磁率 $\chi_W(T)$ （`15.5 -> 26.7 -> 43.5`）が鋭く発散する真の有限温度ループ増殖相転移と $(1/2)\ln 2$ エントロピープラトーが確認できます（小規模系では `thermodynamics_exact_sectors` による物理フェルミオン・パリティ射影付き厳密和が $2^P$ スピン完全対角化と機械精度で一致）。また `thermal_hall_conductance` は BdG Berry 曲率積分により非可換 Ising 相での半整数量子化プラトー $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ を計算します [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome]。
 - **フラックスクエンチ動的スピン構造因子と可解性の境界**: `dynamical_spin_correlations` および `dynamical_structure_factor` は、相互作用表示で $O(P)$ 真空位相回転を相殺した 2-vison クエンチ行列式により動的スピン構造因子 $S^{\alpha\alpha}(\mathbf{q} = \mathbf{0}, \omega)$ を計算し、ギャップレス Dirac 相（ $\kappa = 0$ ）でもスピン励起が厳密な 2-vison フラックスギャップ $\Delta_{2v} \approx 0.27 J$ を持つことおよび非可換相（ $\kappa \neq 0$ ）での vison–マヨラナ束縛共鳴ピークを検証します（一般の 1スピン・ゼーマン磁場 $\mathbf{B} \neq \mathbf{0}$ や等方ハイゼンベルク項を直接加えると $[W_p, H] = 0$ が破れて自由マヨラナ可解性の外に出ます）。
 
 ## クイックスタート
@@ -133,6 +136,7 @@ PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
 PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
+PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 ```
 
 また、C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF、疎行列 Kato 4渦ブレイディング、NEON Bessel–Chebyshev 伝播、マルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
@@ -170,6 +174,7 @@ PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
 - M. Hermanns, K. O'Brien, and S. Trebst, "Weyl spin liquids," *Phys. Rev. Lett.* **114**, 157202 (2015). [doi:10.1103/PhysRevLett.114.157202](https://doi.org/10.1103/PhysRevLett.114.157202), [arXiv:1412.0485](https://arxiv.org/abs/1412.0485)
 - A. J. Willans, J. T. Chalker, and R. Moessner, "Disorder in a quantum spin liquid: flux binding and local moment formation," *Phys. Rev. Lett.* **104**, 237203 (2010). [doi:10.1103/PhysRevLett.104.237203](https://doi.org/10.1103/PhysRevLett.104.237203), [arXiv:1003.5502](https://arxiv.org/abs/1003.5502)
 - J. Knolle, D. L. Kovrizhin, J. T. Chalker, and R. Moessner, "Dynamics of a two-dimensional quantum spin liquid: signatures of emergent Majorana fermions and fluxes," *Phys. Rev. Lett.* **112**, 207203 (2014). [doi:10.1103/PhysRevLett.112.207203](https://doi.org/10.1103/PhysRevLett.112.207203), [arXiv:1308.4336](https://arxiv.org/abs/1308.4336)
+- J. Nasu, M. Udagawa, and Y. Motome, "Quantum disorder in the three-dimensional Kitaev model: mean-field study and Monte Carlo simulation," *Phys. Rev. Lett.* **112**, 117203 (2014). [doi:10.1103/PhysRevLett.112.117203](https://doi.org/10.1103/PhysRevLett.112.117203), [arXiv:1309.2668](https://arxiv.org/abs/1309.2668)
 - J. Nasu, M. Udagawa, and Y. Motome, "Vaporization of Kitaev spin liquids," *Phys. Rev. Lett.* **113**, 197205 (2014). [doi:10.1103/PhysRevLett.113.197205](https://doi.org/10.1103/PhysRevLett.113.197205), [arXiv:1406.5415](https://arxiv.org/abs/1406.5415)
 - H. Sumiyoshi and S. Fujimoto, "Quantum thermal Hall effect in a time-reversal-symmetry-broken topological superconductor in two dimensions: approach from bulk calculations," *J. Phys. Soc. Jpn.* **82**, 023602 (2013). [doi:10.7566/JPSJ.82.023602](https://doi.org/10.7566/JPSJ.82.023602), [arXiv:1211.5419](https://arxiv.org/abs/1211.5419)
 - J. Nasu, J. Yoshitake, and Y. Motome, "Thermal transport in the Kitaev model," *Phys. Rev. Lett.* **119**, 127204 (2017). [doi:10.1103/PhysRevLett.119.127204](https://doi.org/10.1103/PhysRevLett.119.127204), [arXiv:1703.10395](https://arxiv.org/abs/1703.10395)

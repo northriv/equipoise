@@ -414,4 +414,63 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("swap_interval") = 2,
             py::arg("seed") = 42ULL
         );
+
+    py::class_<KitaevHyperhoneycomb3DCpp, std::shared_ptr<KitaevHyperhoneycomb3DCpp>>(m, "KitaevHyperhoneycomb3DCpp")
+        .def(
+            py::init([](int l1, int l2, int l3, double jx, double jy, double jz) {
+                return std::make_shared<KitaevHyperhoneycomb3DCpp>(l1, l2, l3, jx, jy, jz);
+            }),
+            py::arg("l1") = 4,
+            py::arg("l2") = 4,
+            py::arg("l3") = 4,
+            py::arg("jx") = 1.0,
+            py::arg("jy") = 1.0,
+            py::arg("jz") = 1.0
+        )
+        .def_property_readonly("l1", &KitaevHyperhoneycomb3DCpp::l1)
+        .def_property_readonly("l2", &KitaevHyperhoneycomb3DCpp::l2)
+        .def_property_readonly("l3", &KitaevHyperhoneycomb3DCpp::l3)
+        .def_property_readonly("P", &KitaevHyperhoneycomb3DCpp::total_spins)
+        .def("site_index", &KitaevHyperhoneycomb3DCpp::site_index, py::arg("n1"), py::arg("n2"), py::arg("n3"), py::arg("sub"))
+        .def(
+            "thermodynamics_qmc_parallel",
+            [](
+                const KitaevHyperhoneycomb3DCpp& self,
+                const Eigen::Ref<const Eigen::VectorXd>& temperatures,
+                int n_therm,
+                int n_sweeps,
+                int swap_interval,
+                int n_bins,
+                uint64_t seed
+            ) {
+                Eigen::VectorXd t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o;
+                int64_t total_evals = 0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o, total_evals) =
+                        self.thermodynamics_qmc_parallel(
+                            temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed
+                        );
+                }
+                py::dict res;
+                res["temperatures"] = t_o;
+                res["energy_per_spin"] = e_o;
+                res["specific_heat_per_spin"] = cv_o;
+                res["specific_heat_err"] = cve_o;
+                res["entropy_per_spin"] = s_o;
+                res["itinerant_entropy_per_spin"] = sf_o;
+                res["mean_flux_10"] = w_o;
+                res["flux_susceptibility"] = chi_o;
+                res["acceptance_rate"] = acc_o;
+                res["swap_acceptance_rate"] = sw_o;
+                res["total_eigen_evals"] = total_evals;
+                return res;
+            },
+            py::arg("temperatures"),
+            py::arg("n_therm") = 200,
+            py::arg("n_sweeps") = 800,
+            py::arg("swap_interval") = 2,
+            py::arg("n_bins") = 10,
+            py::arg("seed") = 2026ULL
+        );
 }

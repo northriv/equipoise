@@ -442,9 +442,15 @@ class TestEquipoisePackage(unittest.TestCase):
         self.assertEqual(tc3.pauli_expectation(gs0, zeros, linked_z), 1)
         self.assertEqual(tc3.pauli_expectation(m_ring, zeros, linked_z), -1)
 
-        # 2. 3D Hyperhoneycomb (10,3)b: girth == 10 and 3D Majorana Weyl slice Chern jumps (static & Floquet)
+        # 2. 3D Hyperhoneycomb (10,3)b: girth == 10, 4*L^3 elementary decagon loops, and 3D Weyl slice Chern jumps
         hh = KitaevHyperhoneycomb3D(4, 4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
         self.assertEqual(hh.shortest_loop_girth(), 10)
+        w10_u0 = hh.plaquette_10_fluxes()
+        self.assertEqual(w10_u0.shape, (4, 4, 4, 4))
+        self.assertTrue(np.all(w10_u0 == 1.0))
+        u_zflip = np.ones(len(hh.bonds), dtype=np.float64)
+        u_zflip[0] = -1.0  # single bond flip inverts 8 crystal-symmetric 10-cycles (4 independent elementary loops)
+        self.assertEqual(int(np.sum(hh.plaquette_10_fluxes(u_zflip) == -1.0)), 8)
         c_prof = hh.slice_chern_profile(axis=0, k_slices=[0.4, np.pi, 2.0 * np.pi - 0.4], nk=17)
         self.assertEqual(c_prof, [-1, 0, -1])
         hh_f = KitaevHyperhoneycomb3D(4, 4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.0)

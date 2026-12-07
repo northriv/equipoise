@@ -258,6 +258,14 @@ class KitaevHyperhoneycomb3D:
         (2, 1, (0, 1, 1), "y"),
     ]
 
+    # Four elementary 10-bond decagonal plaquettes per unit cell (dn1, dn2, dn3, local_bond_slot)
+    _DECAGON_TEMPLATES: List[List[Tuple[int, int, int, int]]] = [
+        [(0, 0, 0, 1), (0, 0, 0, 2), (0, 0, 0, 3), (0, 0, 0, 4), (0, 0, 1, 0), (0, 0, 1, 3), (1, 0, 0, 1), (1, 0, 0, 4), (1, 0, 1, 0), (1, 0, 1, 2)],
+        [(0, 0, 0, 1), (0, 0, 0, 2), (0, 0, 0, 3), (0, 0, 0, 5), (0, 1, 1, 0), (0, 1, 1, 3), (1, 0, 0, 1), (1, 0, 0, 5), (1, 1, 1, 0), (1, 1, 1, 2)],
+        [(0, 0, 0, 4), (0, 0, 0, 5), (0, 0, 1, 0), (0, 0, 1, 1), (0, 0, 1, 2), (0, 0, 1, 5), (0, 1, 1, 0), (0, 1, 1, 1), (0, 1, 1, 2), (0, 1, 1, 4)],
+        [(0, 0, 0, 4), (0, 0, 0, 5), (0, 0, 1, 0), (0, 0, 1, 3), (0, 1, 1, 0), (0, 1, 1, 3), (1, 0, 1, 1), (1, 0, 1, 5), (1, 1, 1, 1), (1, 1, 1, 4)],
+    ]
+
     def __init__(
         self,
         l1: int = 5,
@@ -465,6 +473,24 @@ class KitaevHyperhoneycomb3D:
             np.add.at(k_mat, (self._nnn_k, self._nnn_i), -w)
         return k_mat
 
+    def plaquette_10_fluxes(self, u_vec: np.ndarray | None = None) -> np.ndarray:
+        """
+        Evaluates all `4 * l1 * l2 * l3` elementary 10-bond decagonal `Z_2` flux loops `W_{10} in {+1, -1}`
+        on the `(10, 3)b` hyperhoneycomb 3-torus.
+        """
+        u = np.ones(len(self.bonds), dtype=np.float64) if u_vec is None else np.asarray(u_vec, dtype=np.float64)
+        out = np.ones((self.l1, self.l2, self.l3, 4), dtype=np.float64)
+        for n1 in range(self.l1):
+            for n2 in range(self.l2):
+                for n3 in range(self.l3):
+                    for t_idx, tmpl in enumerate(self._DECAGON_TEMPLATES):
+                        prod_val = 1.0
+                        for d1, d2, d3, sl in tmpl:
+                            c = ((((n1 + d1) % self.l1) * self.l2 + ((n2 + d2) % self.l2)) * self.l3) + ((n3 + d3) % self.l3)
+                            prod_val *= u[6 * c + sl]
+                        out[n1, n2, n3, t_idx] = prod_val
+        return out
+
     def dynamical_spin_correlations(
         self, times: Sequence[float] | np.ndarray, *, bond_type: str = "z"
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -481,7 +507,7 @@ class KitaevHyperhoneycomb3D:
         u1[b_idx0] *= -1.0
 
         ev0, ec0 = np.linalg.eigh(1j * self.majorana_matrix(u0))
-        e0_maj = -float(np.sum(ev0[self.P // 2 :]))
+        ev0_pos = ev0[self.P // 2 :]
         w_pos = ec0[:, self.P // 2 :]
         ev1, ec1 = np.linalg.eigh(1j * self.majorana_matrix(u1))
 
@@ -495,13 +521,15 @@ class KitaevHyperhoneycomb3D:
             r1_neg = np.real((ec1 * np.exp(2j * ev1 * float(t))) @ ec1.conj().T)
             x_dag = w_pos.conj().T @ r1_neg @ w_pos
             y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
+            ph_half = np.exp(-1j * ev0_pos * float(t))
+            x_tilde = (ph_half[:, None] * x_dag) * ph_half[None, :]
             with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sign_det, logabsdet = np.linalg.slogdet(x_dag)
+                sign_det, logabsdet = np.linalg.slogdet(x_tilde)
             ang = math.atan2(complex(sign_det).imag, complex(sign_det).real)
             diff = (ang - 2.0 * prev_half + math.pi) % (2.0 * math.pi) - math.pi
             half_ang = prev_half + 0.5 * diff
             prev_half = half_ang
-            c_amp = np.exp(1j * (e0_maj * float(t) + half_ang)) * math.exp(0.5 * float(logabsdet))
+            c_amp = np.exp(1j * half_ang) * math.exp(0.5 * float(logabsdet))
             losch[idx_t] = c_amp
 
             f_mat = np.linalg.solve(x_dag, y_dag)

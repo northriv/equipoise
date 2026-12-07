@@ -237,6 +237,15 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         res_6x6 = hc_6x6.thermodynamics_qmc_parallel(np.geomspace(0.02, 12.0, 16), n_therm=40, n_sweeps=100, swap_interval=2, seed=7)
         self.assertGreater(float(res_6x6["mean_flux"][0]), 0.95)
 
+        # 3D Hyperhoneycomb (10,3)b QMC kernel sanity check on 3x3x3 (P = 108 spins)
+        hh3_c = cpp.KitaevHyperhoneycomb3DCpp(3, 3, 3, 1.0, 1.0, 1.0)
+        self.assertEqual(hh3_c.P, 108)
+        res_hh = hh3_c.thermodynamics_qmc_parallel(
+            np.geomspace(0.005, 14.0, 16), n_therm=25, n_sweeps=60, swap_interval=2, n_bins=4, seed=2026
+        )
+        self.assertGreater(float(res_hh["mean_flux_10"][0]), 0.92)
+        self.assertAlmostEqual(float(res_hh["entropy_per_spin"][-1]) / np.log(2.0), 1.0, delta=0.02)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

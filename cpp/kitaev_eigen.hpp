@@ -1255,4 +1255,611 @@ private:
     std::vector<int> bond_lookup_;
 };
 
+// ============================================================================
+// 3. KitaevHyperhoneycomb3DCpp: 3D (10,3)b Hyperhoneycomb Sign-Problem-Free QMC
+//    - Translation-symmetric local 4-decagon z-bond loop updates + 1D xy-chain holonomies
+//    - O(1) 4-entry symmetric G = M^T M bipartite rank updates + O(1) decagon flux tracking
+//    - Optimal flux-free twist initialization + Apple GCD multi-core Parallel Tempering
+//    - 10-bin delete-1 Jackknife statistical error bars & 3D flux-loop susceptibility chi_W(T)
+// ============================================================================
+class KitaevHyperhoneycomb3DCpp {
+public:
+    using VectorXd = Eigen::VectorXd;
+    using MatrixXd = Eigen::MatrixXd;
+
+    KitaevHyperhoneycomb3DCpp(
+        int l1 = 4,
+        int l2 = 4,
+        int l3 = 4,
+        double jx = 1.0,
+        double jy = 1.0,
+        double jz = 1.0
+    )
+        : l1_(l1),
+          l2_(l2),
+          l3_(l3),
+          n_uc_(l1 * l2 * l3),
+          P_(4 * l1 * l2 * l3),
+          jx_(jx),
+          jy_(jy),
+          jz_(jz) {
+        if (l1_ < 2 || l2_ < 2 || l3_ < 2 || P_ > 2048) {
+            throw std::invalid_argument("Require l1, l2, l3 >= 2 and P = 4*l1*l2*l3 <= 2,048");
+        }
+        build_lattice();
+    }
+
+    int l1() const noexcept { return l1_; }
+    int l2() const noexcept { return l2_; }
+    int l3() const noexcept { return l3_; }
+    int total_spins() const noexcept { return P_; }
+
+    int site_index(int n1, int n2, int n3, int sub) const noexcept {
+        const int x1 = ((n1 % l1_) + l1_) % l1_;
+        const int x2 = ((n2 % l2_) + l2_) % l2_;
+        const int x3 = ((n3 % l3_) + l3_) % l3_;
+        return 4 * ((x1 * l2_ + x2) * l3_ + x3) + sub;
+    }
+
+    std::tuple<
+        VectorXd,  // temperatures
+        VectorXd,  // energy_per_spin
+        VectorXd,  // specific_heat_per_spin
+        VectorXd,  // specific_heat_err (10-bin Jackknife)
+        VectorXd,  // entropy_per_spin
+        VectorXd,  // itinerant_entropy_per_spin
+        VectorXd,  // mean_flux_10 (<W_10>)
+        VectorXd,  // flux_susceptibility (chi_W)
+        VectorXd,  // acceptance_rate
+        VectorXd,  // swap_acceptance_rate
+        int64_t    // total_eigen_evals
+    >
+    thermodynamics_qmc_parallel(
+        const Eigen::Ref<const VectorXd>& temps_in,
+        int n_therm = 200,
+        int n_sweeps = 800,
+        int swap_interval = 2,
+        int n_bins = 10,
+        uint64_t seed = 2026
+    ) const {
+        const int n_t = static_cast<int>(temps_in.size());
+        if (n_t < 2) {
+            throw std::invalid_argument("temperatures must contain at least 2 positive values");
+        }
+        for (int k = 0; k < n_t; ++k) {
+            if (!(temps_in(k) > 0.0)) {
+                throw std::invalid_argument("all temperatures must be strictly positive");
+            }
+        }
+        if (n_therm < 0 || n_sweeps < n_bins || n_bins < 2) {
+            throw std::invalid_argument("Require n_therm >= 0, n_bins >= 2, and n_sweeps >= n_bins");
+        }
+
+        std::vector<int> ord(static_cast<size_t>(n_t));
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return temps_in(a) < temps_in(b); });
+
+        VectorXd t_sorted(n_t);
+        VectorXd betas(n_t);
+        for (int k = 0; k < n_t; ++k) {
+            t_sorted(k) = temps_in(ord[static_cast<size_t>(k)]);
+            betas(k) = 1.0 / t_sorted(k);
+        }
+
+        const int n_half = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        const int n_flip = static_cast<int>(flippable_bonds_.size());
+        const int n_plaq = 4 * n_uc_;
+
+        // Find the lowest-energy flux-free boundary twist u_gs (W_10 == +1 on every decagon)
+        VectorXd u_gs = best_flux_free_twist_gauge_fixed();
+
+        auto eval_log_zf = [](const VectorXd& eps, double beta) noexcept -> double {
+            double acc = 0.0;
+            for (Eigen::Index m = 0; m < eps.size(); ++m) {
+                const double be = beta * eps(m);
+                acc += be + std::log1p(std::exp(-2.0 * be));
+            }
+            return acc;
+        };
+
+        struct ReplicaState {
+            VectorXd u;
+            MatrixXd M;
+            MatrixXd G;
+            VectorXd eps;
+            std::vector<int8_t> w_plaq;
+            int sum_w = 0;
+            double log_zf = 0.0;
+        };
+
+        auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
+        auto solvers_holder = std::make_unique<std::vector<Eigen::SelfAdjointEigenSolver<MatrixXd>>>();
+        solvers_holder->reserve(static_cast<size_t>(n_t));
+        auto rngs_holder = std::make_unique<std::vector<std::mt19937_64>>();
+        rngs_holder->reserve(static_cast<size_t>(n_t));
+
+        for (int k = 0; k < n_t; ++k) {
+            solvers_holder->emplace_back(n_half);
+            rngs_holder->emplace_back(seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(k + 1)));
+        }
+
+        auto rebuild_state = [&](ReplicaState& st, Eigen::SelfAdjointEigenSolver<MatrixXd>& solver) {
+            st.M.setZero(n_half, n_half);
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                st.M(bd.a / 2, bd.b / 2) += bd.j * st.u(b_id);
+            }
+            st.G.noalias() = st.M.transpose() * st.M;
+            solver.compute(st.G, Eigen::EigenvaluesOnly);
+            const auto& ev = solver.eigenvalues();
+            st.eps.resize(n_half);
+            for (int m = 0; m < n_half; ++m) {
+                st.eps(m) = std::sqrt(std::max(0.0, ev(m)));
+            }
+            st.w_plaq.assign(static_cast<size_t>(n_plaq), 1);
+            st.sum_w = 0;
+            for (int p_id = 0; p_id < n_plaq; ++p_id) {
+                int sgn = 1;
+                for (int b_id : plaq_bonds_[static_cast<size_t>(p_id)]) {
+                    if (st.u(b_id) < 0.0) sgn = -sgn;
+                }
+                st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(sgn);
+                st.sum_w += sgn;
+            }
+        };
+
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        for (int k = 0; k < n_t; ++k) {
+            auto& st = (*reps_holder)[static_cast<size_t>(k)];
+            auto& gen = (*rngs_holder)[static_cast<size_t>(k)];
+            st.u = u_gs;
+            // Smoothly seed disorder from T > T_c upward while keeping cold replicas in exact W_10=+1 ground state
+            const double t_k = t_sorted(k);
+            const double p_flip = (t_k <= 0.013) ? 0.0 : (0.5 * std::min(1.0, std::pow((t_k - 0.013) / 0.25, 1.3)));
+            if (p_flip > 0.0) {
+                for (int b_id : flippable_bonds_) {
+                    if (udist(gen) < p_flip) st.u(b_id) = -st.u(b_id);
+                }
+            }
+            rebuild_state(st, (*solvers_holder)[static_cast<size_t>(k)]);
+            st.log_zf = eval_log_zf(st.eps, betas(k));
+        }
+
+        MatrixXd bin_e = MatrixXd::Zero(n_t, n_bins);
+        MatrixXd bin_e2 = MatrixXd::Zero(n_t, n_bins);
+        MatrixXd bin_cdiag = MatrixXd::Zero(n_t, n_bins);
+        MatrixXd bin_sf = MatrixXd::Zero(n_t, n_bins);
+        MatrixXd bin_w = MatrixXd::Zero(n_t, n_bins);
+        MatrixXd bin_w2 = MatrixXd::Zero(n_t, n_bins);
+        VectorXd bin_cnt = VectorXd::Zero(n_bins);
+        std::vector<int64_t> acc_moves(static_cast<size_t>(n_t), 0);
+        VectorXd swap_acc = VectorXd::Zero(n_t - 1);
+        VectorXd swap_att = VectorXd::Zero(n_t - 1);
+
+        const int total_sweeps = n_therm + n_sweeps;
+        const int chunk = (swap_interval > 0) ? swap_interval : total_sweeps;
+        std::mt19937_64 swap_rng(seed ^ 0xD1B54A32D192ED03ULL);
+
+        for (int sw = 0; sw < n_sweeps; ++sw) {
+            const int b_idx = std::min(n_bins - 1, (sw * n_bins) / n_sweeps);
+            bin_cnt(b_idx) += 1.0;
+        }
+
+        ReplicaState* reps_ptr = reps_holder->data();
+        Eigen::SelfAdjointEigenSolver<MatrixXd>* solvers_ptr = solvers_holder->data();
+        std::mt19937_64* rngs_ptr = rngs_holder->data();
+        const int* flip_ptr = flippable_bonds_.data();
+        const BondInfo* bonds_ptr = bonds_.data();
+        const std::array<int, 3>* a_cols_ptr = a_cols_.data();
+        const std::vector<int>* b2p_ptr = bond_to_plaqs_.data();
+        const double* betas_ptr = betas.data();
+        int64_t* acc_ptr = acc_moves.data();
+        double* be_ptr = bin_e.data();
+        double* be2_ptr = bin_e2.data();
+        double* bcd_ptr = bin_cdiag.data();
+        double* bsf_ptr = bin_sf.data();
+        double* bw_ptr = bin_w.data();
+        double* bw2_ptr = bin_w2.data();
+
+        int sw_base = 0;
+        int swap_step = 0;
+        while (sw_base < total_sweeps) {
+            const int sw_end = std::min(total_sweeps, sw_base + chunk);
+
+            auto worker = [&](size_t k_idx) {
+                ReplicaState& st = reps_ptr[k_idx];
+                auto& solver = solvers_ptr[k_idx];
+                auto& gen = rngs_ptr[k_idx];
+                const double beta_k = betas_ptr[k_idx];
+                std::uniform_real_distribution<double> uni(1e-300, 1.0);
+                std::vector<int> perm(flip_ptr, flip_ptr + n_flip);
+                VectorXd cand_eps(n_half);
+                int64_t local_acc = 0;
+
+                for (int sw = sw_base; sw < sw_end; ++sw) {
+                    std::shuffle(perm.begin(), perm.end(), gen);
+                    if (sw % 64 == 63) {
+                        st.G.noalias() = st.M.transpose() * st.M;
+                    }
+
+                    for (int ci = 0; ci < n_flip; ++ci) {
+                        const int b_id = perm[static_cast<size_t>(ci)];
+                        const int r_a = bonds_ptr[b_id].a / 2;
+                        const int r_b = bonds_ptr[b_id].b / 2;
+                        const double v_old = st.M(r_a, r_b);
+                        const auto& cols = a_cols_ptr[r_a];
+                        std::array<std::pair<int, double>, 2> deltas{};
+                        int d_cnt = 0;
+                        for (int m_c = 0; m_c < 3; ++m_c) {
+                            const int c_col = cols[static_cast<size_t>(m_c)];
+                            if (c_col >= 0 && c_col != r_b) {
+                                const double dl = -2.0 * v_old * st.M(r_a, c_col);
+                                st.G(r_b, c_col) += dl;
+                                st.G(c_col, r_b) += dl;
+                                deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
+                            }
+                        }
+                        st.M(r_a, r_b) = -v_old;
+                        st.u(b_id) = -st.u(b_id);
+
+                        solver.compute(st.G, Eigen::EigenvaluesOnly);
+                        const auto& ev = solver.eigenvalues();
+                        double lzf_new = 0.0;
+                        for (int m = 0; m < n_half; ++m) {
+                            const double ep = std::sqrt(std::max(0.0, ev(m)));
+                            cand_eps(m) = ep;
+                            const double be = beta_k * ep;
+                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                        }
+                        const double d_log = lzf_new - st.log_zf;
+                        if (d_log >= 0.0 || std::log(uni(gen)) < d_log) {
+                            st.eps.swap(cand_eps);
+                            st.log_zf = lzf_new;
+                            for (int p_id : b2p_ptr[b_id]) {
+                                const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
+                                st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                                st.sum_w -= 2 * static_cast<int>(old_w);
+                            }
+                            if (sw >= n_therm) ++local_acc;
+                        } else {
+                            st.M(r_a, r_b) = v_old;
+                            st.u(b_id) = -st.u(b_id);
+                            for (int di = 0; di < d_cnt; ++di) {
+                                const int c_col = deltas[static_cast<size_t>(di)].first;
+                                const double dl = deltas[static_cast<size_t>(di)].second;
+                                st.G(r_b, c_col) -= dl;
+                                st.G(c_col, r_b) -= dl;
+                            }
+                        }
+                    }
+
+                    if (sw >= n_therm) {
+                        const int meas_i = sw - n_therm;
+                        const int b_bin = std::min(n_bins - 1, (meas_i * n_bins) / n_sweeps);
+                        const size_t idx_mat = static_cast<size_t>(b_bin) * static_cast<size_t>(n_t) + k_idx;
+                        double ef = 0.0;
+                        double cdiag = 0.0;
+                        double sf = 0.0;
+                        for (int m = 0; m < n_half; ++m) {
+                            const double ep = st.eps(m);
+                            const double be = beta_k * ep;
+                            const double th = std::tanh(be);
+                            ef -= ep * th;
+                            const double ch = std::cosh(std::min(be, 300.0));
+                            const double ratio = ep / ch;
+                            cdiag += beta_k * beta_k * ratio * ratio;
+                            sf += be + std::log1p(std::exp(-2.0 * be)) - be * th;
+                        }
+                        const double w_mean = static_cast<double>(st.sum_w) / static_cast<double>(n_plaq);
+                        be_ptr[idx_mat] += ef;
+                        be2_ptr[idx_mat] += ef * ef;
+                        bcd_ptr[idx_mat] += cdiag;
+                        bsf_ptr[idx_mat] += sf;
+                        bw_ptr[idx_mat] += w_mean;
+                        bw2_ptr[idx_mat] += w_mean * w_mean;
+                    }
+                }
+                acc_ptr[k_idx] += local_acc;
+            };
+
+#if defined(__APPLE__)
+            dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
+                worker(k_idx);
+            });
+#else
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(n_t));
+            for (int k = 0; k < n_t; ++k) {
+                pool.emplace_back([&, k]() { worker(static_cast<size_t>(k)); });
+            }
+            for (auto& th : pool) th.join();
+#endif
+
+            if (swap_interval > 0 && sw_end < total_sweeps) {
+                const int parity = swap_step & 1;
+                ++swap_step;
+                std::uniform_real_distribution<double> uni_sw(1e-300, 1.0);
+                for (int k = parity; k + 1 < n_t; k += 2) {
+                    auto& sa = (*reps_holder)[static_cast<size_t>(k)];
+                    auto& sb = (*reps_holder)[static_cast<size_t>(k + 1)];
+                    const double lzf_ab = eval_log_zf(sb.eps, betas(k));
+                    const double lzf_ba = eval_log_zf(sa.eps, betas(k + 1));
+                    const double d_sw = (lzf_ab + lzf_ba) - (sa.log_zf + sb.log_zf);
+                    if (sw_end > n_therm) swap_att(k) += 1.0;
+                    if (d_sw >= 0.0 || std::log(uni_sw(swap_rng)) < d_sw) {
+                        std::swap(sa, sb);
+                        sa.log_zf = lzf_ab;
+                        sb.log_zf = lzf_ba;
+                        if (sw_end > n_therm) swap_acc(k) += 1.0;
+                    }
+                }
+            }
+            sw_base = sw_end;
+        }
+
+        const double inv_n = 1.0 / static_cast<double>(n_sweeps);
+        const double inv_p = 1.0 / static_cast<double>(P_);
+        VectorXd e_sorted(n_t), cv_sorted(n_t), cv_err_sorted(n_t);
+        VectorXd s_sorted(n_t), sf_sorted(n_t), w_sorted(n_t), chi_w_sorted(n_t), acc_sorted(n_t);
+
+        for (int k = 0; k < n_t; ++k) {
+            const double tot_e = bin_e.row(k).sum();
+            const double tot_e2 = bin_e2.row(k).sum();
+            const double tot_cd = bin_cdiag.row(k).sum();
+            const double tot_sf = bin_sf.row(k).sum();
+            const double tot_w = bin_w.row(k).sum();
+            const double tot_w2 = bin_w2.row(k).sum();
+
+            const double em = tot_e * inv_n;
+            const double e2m = tot_e2 * inv_n;
+            const double cdm = tot_cd * inv_n;
+            const double var_e = std::max(0.0, e2m - em * em);
+            e_sorted(k) = em * inv_p;
+            cv_sorted(k) = (betas(k) * betas(k) * var_e + cdm) * inv_p;
+            sf_sorted(k) = (tot_sf * inv_n) * inv_p;
+
+            const double wm = tot_w * inv_n;
+            const double w2m = tot_w2 * inv_n;
+            w_sorted(k) = wm;
+            chi_w_sorted(k) = static_cast<double>(n_plaq) * std::max(0.0, w2m - wm * wm);
+            acc_sorted(k) = static_cast<double>(acc_moves[static_cast<size_t>(k)])
+                            / static_cast<double>(std::max<int64_t>(1LL, static_cast<int64_t>(n_sweeps) * n_flip));
+
+            // Delete-1 Jackknife error on C_v(T)/P across n_bins
+            VectorXd cv_jk(n_bins);
+            for (int b = 0; b < n_bins; ++b) {
+                const double rem_cnt = std::max(1.0, static_cast<double>(n_sweeps) - bin_cnt(b));
+                const double ej = (tot_e - bin_e(k, b)) / rem_cnt;
+                const double e2j = (tot_e2 - bin_e2(k, b)) / rem_cnt;
+                const double cdj = (tot_cd - bin_cdiag(k, b)) / rem_cnt;
+                cv_jk(b) = (betas(k) * betas(k) * std::max(0.0, e2j - ej * ej) + cdj) * inv_p;
+            }
+            const double jk_mean = cv_jk.mean();
+            const double jk_var =
+                (static_cast<double>(n_bins - 1) / static_cast<double>(n_bins)) * (cv_jk.array() - jk_mean).square().sum();
+            cv_err_sorted(k) = std::sqrt(std::max(0.0, jk_var));
+        }
+
+        s_sorted(n_t - 1) = std::log(2.0) + 0.5 * e_sorted(n_t - 1) / t_sorted(n_t - 1);
+        for (int k = n_t - 2; k >= 0; --k) {
+            const double d_lnt = std::log(t_sorted(k + 1) / t_sorted(k));
+            s_sorted(k) = s_sorted(k + 1) - 0.5 * (cv_sorted(k) + cv_sorted(k + 1)) * d_lnt;
+        }
+
+        VectorXd swap_rates(n_t - 1);
+        for (int k = 0; k < n_t - 1; ++k) {
+            swap_rates(k) = (swap_att(k) > 0.0) ? (swap_acc(k) / swap_att(k)) : 0.0;
+        }
+
+        VectorXd t_out(n_t), e_out(n_t), cv_out(n_t), cve_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t), chi_out(n_t), acc_out(n_t);
+        for (int k = 0; k < n_t; ++k) {
+            const int orig_i = ord[static_cast<size_t>(k)];
+            t_out(orig_i) = t_sorted(k);
+            e_out(orig_i) = e_sorted(k);
+            cv_out(orig_i) = cv_sorted(k);
+            cve_out(orig_i) = cv_err_sorted(k);
+            s_out(orig_i) = s_sorted(k);
+            sf_out(orig_i) = sf_sorted(k);
+            w_out(orig_i) = w_sorted(k);
+            chi_out(orig_i) = chi_w_sorted(k);
+            acc_out(orig_i) = acc_sorted(k);
+        }
+        const int64_t total_evals =
+            static_cast<int64_t>(n_t) * (1LL + static_cast<int64_t>(total_sweeps) * static_cast<int64_t>(n_flip));
+        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
+    }
+
+private:
+    struct BondInfo {
+        int a;
+        int b;
+        char ch;
+        double j;
+        int d1;
+        int d2;
+        int d3;
+        int n1;
+        int n2;
+        int n3;
+    };
+
+    void build_lattice() {
+        bonds_.clear();
+        bonds_.reserve(static_cast<size_t>(6 * n_uc_));
+        a_cols_.assign(static_cast<size_t>(P_ / 2), {-1, -1, -1});
+
+        constexpr std::array<std::tuple<int, int, int, int, int, char>, 6> unit_bonds{{
+            {0, 1, 0, 0, 0, 'z'},
+            {2, 3, 0, 0, 0, 'z'},
+            {0, 3, 0, 0, 0, 'x'},
+            {0, 3, 1, 0, 0, 'y'},
+            {2, 1, 0, 0, 1, 'x'},
+            {2, 1, 0, 1, 1, 'y'},
+        }};
+        auto j_of = [&](char ch) noexcept -> double { return (ch == 'x') ? jx_ : ((ch == 'y') ? jy_ : jz_); };
+        auto ci_of = [](char ch) noexcept -> int { return (ch == 'x') ? 0 : ((ch == 'y') ? 1 : 2); };
+
+        for (int n1 = 0; n1 < l1_; ++n1) {
+            for (int n2 = 0; n2 < l2_; ++n2) {
+                for (int n3 = 0; n3 < l3_; ++n3) {
+                    for (const auto& [sa, sb, d1, d2, d3, ch] : unit_bonds) {
+                        const int a = site_index(n1, n2, n3, sa);
+                        const int b = site_index(n1 + d1, n2 + d2, n3 + d3, sb);
+                        bonds_.push_back({a, b, ch, j_of(ch), d1, d2, d3, n1, n2, n3});
+                        a_cols_[static_cast<size_t>(a / 2)][static_cast<size_t>(ci_of(ch))] = b / 2;
+                    }
+                }
+            }
+        }
+
+        // Build spanning forest on (x, y) bonds only; closing xy bonds + all z bonds form flippable_bonds_
+        std::vector<int> parent(static_cast<size_t>(P_));
+        std::iota(parent.begin(), parent.end(), 0);
+        auto find_root = [&](int x) {
+            while (parent[static_cast<size_t>(x)] != x) {
+                parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+                x = parent[static_cast<size_t>(x)];
+            }
+            return x;
+        };
+        xy_tree_edges_.clear();
+        flippable_bonds_.clear();
+        for (int b_id = 0; b_id < static_cast<int>(bonds_.size()); ++b_id) {
+            const auto& bd = bonds_[static_cast<size_t>(b_id)];
+            if (bd.ch == 'z') {
+                flippable_bonds_.push_back(b_id);
+            } else {
+                const int ra = find_root(bd.a);
+                const int rb = find_root(bd.b);
+                if (ra != rb) {
+                    parent[static_cast<size_t>(ra)] = rb;
+                    xy_tree_edges_.push_back(b_id);
+                } else {
+                    flippable_bonds_.push_back(b_id);
+                }
+            }
+        }
+
+        // Build all 4 * l1 * l2 * l3 elementary 10-bond decagonal plaquettes
+        constexpr std::array<std::array<std::array<int, 4>, 10>, 4> tmpls{{
+            {{{0,0,0,1},{0,0,0,2},{0,0,0,3},{0,0,0,4},{0,0,1,0},{0,0,1,3},{1,0,0,1},{1,0,0,4},{1,0,1,0},{1,0,1,2}}},
+            {{{0,0,0,1},{0,0,0,2},{0,0,0,3},{0,0,0,5},{0,1,1,0},{0,1,1,3},{1,0,0,1},{1,0,0,5},{1,1,1,0},{1,1,1,2}}},
+            {{{0,0,0,4},{0,0,0,5},{0,0,1,0},{0,0,1,1},{0,0,1,2},{0,0,1,5},{0,1,1,0},{0,1,1,1},{0,1,1,2},{0,1,1,4}}},
+            {{{0,0,0,4},{0,0,0,5},{0,0,1,0},{0,0,1,3},{0,1,1,0},{0,1,1,3},{1,0,1,1},{1,0,1,5},{1,1,1,1},{1,1,1,4}}},
+        }};
+        plaq_bonds_.assign(static_cast<size_t>(4 * n_uc_), {});
+        bond_to_plaqs_.assign(bonds_.size(), {});
+        int p_id = 0;
+        for (int n1 = 0; n1 < l1_; ++n1) {
+            for (int n2 = 0; n2 < l2_; ++n2) {
+                for (int n3 = 0; n3 < l3_; ++n3) {
+                    for (int t = 0; t < 4; ++t) {
+                        for (int s = 0; s < 10; ++s) {
+                            const int x1 = (n1 + tmpls[static_cast<size_t>(t)][static_cast<size_t>(s)][0]) % l1_;
+                            const int x2 = (n2 + tmpls[static_cast<size_t>(t)][static_cast<size_t>(s)][1]) % l2_;
+                            const int x3 = (n3 + tmpls[static_cast<size_t>(t)][static_cast<size_t>(s)][2]) % l3_;
+                            const int sl = tmpls[static_cast<size_t>(t)][static_cast<size_t>(s)][3];
+                            const int b_id = 6 * ((x1 * l2_ + x2) * l3_ + x3) + sl;
+                            plaq_bonds_[static_cast<size_t>(p_id)][static_cast<size_t>(s)] = b_id;
+                            auto& vec = bond_to_plaqs_[static_cast<size_t>(b_id)];
+                            auto it = std::find(vec.begin(), vec.end(), p_id);
+                            if (it == vec.end()) {
+                                vec.push_back(p_id);
+                            } else {
+                                vec.erase(it);
+                            }
+                        }
+                        ++p_id;
+                    }
+                }
+            }
+        }
+    }
+
+    VectorXd best_flux_free_twist_gauge_fixed() const {
+        const int n_half = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(n_half);
+
+        // Adjacency on xy_tree_edges_ to gauge-fix all xy tree bonds to +1
+        std::vector<std::vector<std::pair<int, int>>> tree_adj(static_cast<size_t>(P_));
+        for (int b_id : xy_tree_edges_) {
+            tree_adj[static_cast<size_t>(bonds_[static_cast<size_t>(b_id)].a)].emplace_back(
+                bonds_[static_cast<size_t>(b_id)].b, b_id
+            );
+            tree_adj[static_cast<size_t>(bonds_[static_cast<size_t>(b_id)].b)].emplace_back(
+                bonds_[static_cast<size_t>(b_id)].a, b_id
+            );
+        }
+
+        double best_e0 = 1e300;
+        VectorXd best_u = VectorXd::Ones(n_bonds);
+
+        for (int mask = 0; mask < 8; ++mask) {
+            const double wx = (mask & 1) ? -1.0 : 1.0;
+            const double wy = (mask & 2) ? -1.0 : 1.0;
+            const double wz = (mask & 4) ? -1.0 : 1.0;
+            VectorXd u_raw = VectorXd::Ones(n_bonds);
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                if (bd.d1 == 1 && bd.n1 == l1_ - 1) u_raw(b_id) *= wx;
+                if (bd.d2 == 1 && bd.n2 == l2_ - 1) u_raw(b_id) *= wy;
+                if (bd.d3 == 1 && bd.n3 == l3_ - 1) u_raw(b_id) *= wz;
+            }
+            // Gauge transform tau_j in {+1, -1} so u_gauged(b_id) == +1 on all xy_tree_edges_
+            std::vector<int> tau(static_cast<size_t>(P_), 0);
+            for (int q = 0; q < P_; ++q) {
+                if (tau[static_cast<size_t>(q)] != 0) continue;
+                tau[static_cast<size_t>(q)] = 1;
+                std::vector<int> st{q};
+                while (!st.empty()) {
+                    const int cur = st.back();
+                    st.pop_back();
+                    for (const auto& [nb, e_id] : tree_adj[static_cast<size_t>(cur)]) {
+                        if (tau[static_cast<size_t>(nb)] == 0) {
+                            const int sgn = (u_raw(e_id) > 0.0) ? 1 : -1;
+                            tau[static_cast<size_t>(nb)] = tau[static_cast<size_t>(cur)] * sgn;
+                            st.push_back(nb);
+                        }
+                    }
+                }
+            }
+            VectorXd u_g(n_bonds);
+            MatrixXd M = MatrixXd::Zero(n_half, n_half);
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                u_g(b_id) = u_raw(b_id) * static_cast<double>(tau[static_cast<size_t>(bd.a)] * tau[static_cast<size_t>(bd.b)]);
+                M(bd.a / 2, bd.b / 2) += bd.j * u_g(b_id);
+            }
+            MatrixXd G = M.transpose() * M;
+            solver.compute(G, Eigen::EigenvaluesOnly);
+            double e0 = 0.0;
+            for (int m = 0; m < n_half; ++m) {
+                e0 -= std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+            }
+            if (e0 < best_e0) {
+                best_e0 = e0;
+                best_u = u_g;
+            }
+        }
+        return best_u;
+    }
+
+    int l1_;
+    int l2_;
+    int l3_;
+    int n_uc_;
+    int P_;
+    double jx_;
+    double jy_;
+    double jz_;
+    std::vector<BondInfo> bonds_;
+    std::vector<std::array<int, 3>> a_cols_;
+    std::vector<int> xy_tree_edges_;
+    std::vector<int> flippable_bonds_;
+    std::vector<std::array<int, 10>> plaq_bonds_;
+    std::vector<std::vector<int>> bond_to_plaqs_;
+};
+
 }  // namespace equipoise

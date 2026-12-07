@@ -20,6 +20,7 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 | 2D Kitaev microscopic Kato 4-vortex braid | `512` (`16×16`) | `2.00 MiB` (dense) / `~75 KiB` (sparse) | 132-step dense `eigh` `13.5 s` | **`SimplicialLDLT` inverse iter `0.30 s` (`45x`)** |
 | 2D Kitaev microscopic Kato 4-vortex braid | `4,608` (`48×48`) | `~660 KiB` (sparse matrix) | — | **`24.6 s` (SU(2) trace `0.50002`)** |
 | 2D Kitaev sign-free Majorana QMC (`C_v`, `S`) | `128` (`8×8`, 20 temps × 70 sweeps) | `32 KiB` (bipartite `G=MᵀM`) | `17.0 s` (91k SVDs) | **GCD replica exchange `0.65 s` (`26x`)** |
+| 3D Hyperhoneycomb Majorana QMC transition | `108` / `256` / `500` (`3³`–`5³`, 56 temps) | `23 KiB`–`500 KiB` (`G=MᵀM`) | — | **32.0M eigensolves `641 s` (`C_v` peak `5.39`)** |
 | 2D Kitaev real-time Majorana edge packet | `100,000` (`250×200`) | `~14 MiB` (ELLPACK-9) | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | Full statevector pure-exchange Floquet | `18` | `4.00 MiB` (`complex128` vector) | 72-gate Floquet evolution `33.7 ms` | — |
 
@@ -28,6 +29,8 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 ![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
 
 ![Kitaev Honeycomb Majorana QMC Thermodynamics, Half-Integer Thermal Hall & Dynamical Spin Structure Factor](./docs/kitaev_thermodynamics_sqw.png)
+
+![3D Hyperhoneycomb (10,3)b Finite-Temperature Topological Phase Transition & Finite-Size Scaling](./docs/hyperhoneycomb_3d_qmc.png)
 
 ## Core Components
 
@@ -92,7 +95,7 @@ $$
 \lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}, \qquad \frac{1}{2} \left\lvert \mathrm{Tr}\!\left(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\,\dagger} U_{23}^{\mathrm{phys}\,\dagger}\right) \right\rvert \to \frac{1}{2}
 $$
 
-- **Sign-problem-free Majorana QMC & half-integer thermal Hall conductance**: `thermodynamics_majorana_qmc` (and its C++ bipartite `O(1)` rank-update + Apple GCD replica-exchange counterpart `thermodynamics_qmc_parallel`) samples the exact free-Majorana weight $Z_F(u, \beta)$ over the $N_{\mathrm{cell}} + 1$ gauge-inequivalent co-tree $\mathbb{Z}_2$ bonds [Nasu–Udagawa–Motome], resolving the low-temperature vison freezeout peak $T_L$, high-temperature itinerant Majorana peak $T_H$, and fractionalized $(1/2)\ln 2$ spin-liquid entropy plateau (at small sizes, `thermodynamics_exact_sectors` with exact fermion-parity projection matches full $2^P$ spin diagonalization to machine precision). `thermal_hall_conductance` evaluates the BdG Berry-curvature integral, demonstrating exact half-integer quantization $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ in the Non-Abelian Ising phase [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome].
+- **Sign-problem-free Majorana QMC (2D crossover vs 3D phase transition) & half-integer thermal Hall conductance**: `thermodynamics_majorana_qmc` (and its C++ bipartite `O(1)` rank-update + Apple GCD replica-exchange counterparts in `KitaevHoneycombCpp` and `KitaevHyperhoneycomb3DCpp`) samples the exact free-Majorana weight $Z_F(u, \beta)$ over independent $\mathbb{Z}_2$ gauge bonds [Nasu–Udagawa–Motome 2014a, 2014b]. Whereas point-like visons in 2D honeycomb yield only a smooth low-temperature crossover, 3D hyperhoneycomb `(10,3)b` confines decagonal flux excitations into closed loops with finite string tension, producing a genuine finite-temperature loop-proliferation phase transition around $T_c / J \approx 0.024$ where both $C_v(T_c)$ (`0.31 -> 3.22 -> 5.39`) and the loop susceptibility $\chi_W(T_c)$ (`15.5 -> 26.7 -> 43.5`) diverge across `L = 3, 4, 5` (`P = 108, 256, 500` spins) beneath the $(1/2)\ln 2$ entropy plateau (at small sizes, `thermodynamics_exact_sectors` with exact fermion-parity projection matches full $2^P$ spin diagonalization to machine precision). `thermal_hall_conductance` evaluates the BdG Berry-curvature integral, demonstrating exact half-integer quantization $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ in the Non-Abelian Ising phase [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome].
 - **Vison-quench dynamical spin structure factor & integrability boundaries**: `dynamical_spin_correlations` and `dynamical_structure_factor` cancel $O(P)$ vacuum phase winding in the interaction picture to evaluate $S^{\alpha\alpha}(\mathbf{q} = \mathbf{0}, \omega)$, capturing both the strict 2-vison flux gap $\Delta_{2v} \approx 0.27 J$ in the gapless Dirac spin liquid ($\kappa = 0$) and the sharp vison–Majorana bound resonance at $\kappa \neq 0$ (adding generic 1-spin Zeeman fields $\mathbf{B} \neq \mathbf{0}$ or isotropic Heisenberg couplings breaks $[W_p, H] = 0$ outside the free-Majorana integrable subspace).
 
 ## Quickstart
@@ -133,6 +136,7 @@ PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
 PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
+PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 ```
 
 An optional standalone C++20 + `Eigen` + `pybind11` implementation (including bit-packed NEON stabilizer RREF, sparse `SimplicialLDLT` Kato 4-vortex braiding, NEON Bessel–Chebyshev propagation, and multi-core Global Clifford Classical Shadows) is provided in [`cpp/`](./cpp/README.md).
@@ -170,6 +174,7 @@ The library was built through more than six rounds of adversarial collaboration 
 - M. Hermanns, K. O'Brien, and S. Trebst, "Weyl spin liquids," *Phys. Rev. Lett.* **114**, 157202 (2015). [doi:10.1103/PhysRevLett.114.157202](https://doi.org/10.1103/PhysRevLett.114.157202), [arXiv:1412.0485](https://arxiv.org/abs/1412.0485)
 - A. J. Willans, J. T. Chalker, and R. Moessner, "Disorder in a quantum spin liquid: flux binding and local moment formation," *Phys. Rev. Lett.* **104**, 237203 (2010). [doi:10.1103/PhysRevLett.104.237203](https://doi.org/10.1103/PhysRevLett.104.237203), [arXiv:1003.5502](https://arxiv.org/abs/1003.5502)
 - J. Knolle, D. L. Kovrizhin, J. T. Chalker, and R. Moessner, "Dynamics of a two-dimensional quantum spin liquid: signatures of emergent Majorana fermions and fluxes," *Phys. Rev. Lett.* **112**, 207203 (2014). [doi:10.1103/PhysRevLett.112.207203](https://doi.org/10.1103/PhysRevLett.112.207203), [arXiv:1308.4336](https://arxiv.org/abs/1308.4336)
+- J. Nasu, M. Udagawa, and Y. Motome, "Quantum disorder in the three-dimensional Kitaev model: mean-field study and Monte Carlo simulation," *Phys. Rev. Lett.* **112**, 117203 (2014). [doi:10.1103/PhysRevLett.112.117203](https://doi.org/10.1103/PhysRevLett.112.117203), [arXiv:1309.2668](https://arxiv.org/abs/1309.2668)
 - J. Nasu, M. Udagawa, and Y. Motome, "Vaporization of Kitaev spin liquids," *Phys. Rev. Lett.* **113**, 197205 (2014). [doi:10.1103/PhysRevLett.113.197205](https://doi.org/10.1103/PhysRevLett.113.197205), [arXiv:1406.5415](https://arxiv.org/abs/1406.5415)
 - H. Sumiyoshi and S. Fujimoto, "Quantum thermal Hall effect in a time-reversal-symmetry-broken topological superconductor in two dimensions: approach from bulk calculations," *J. Phys. Soc. Jpn.* **82**, 023602 (2013). [doi:10.7566/JPSJ.82.023602](https://doi.org/10.7566/JPSJ.82.023602), [arXiv:1211.5419](https://arxiv.org/abs/1211.5419)
 - J. Nasu, J. Yoshitake, and Y. Motome, "Thermal transport in the Kitaev model," *Phys. Rev. Lett.* **119**, 127204 (2017). [doi:10.1103/PhysRevLett.119.127204](https://doi.org/10.1103/PhysRevLett.119.127204), [arXiv:1703.10395](https://arxiv.org/abs/1703.10395)
