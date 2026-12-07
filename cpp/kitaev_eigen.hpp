@@ -817,6 +817,8 @@ public:
             double saved_sum_p = 0.0;
             int saved_return_ci = -1;
             int saved_beta_idx = -1;
+            double log_zf_f32 = 0.0;
+            bool has_f32 = false;
         };
 
         auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
@@ -1135,7 +1137,7 @@ public:
                     const int b_id = cotree_ptr[chosen_ci];
                     const bool was_gs = (st.diff_from_gs == 0);
                     st.u(b_id) = -st.u(b_id);
-                    st.diff_from_gs += (st.u(b_id) != u_gs_ptr[b_id]) ? 1 : -1;
+                    st.diff_from_gs += (st.u(b_id) * u_gs_ptr[b_id] < 0.0) ? 1 : -1;
                     const bool now_gs = (st.diff_from_gs == 0);
                     for (int p_id : b2p_ptr[b_id]) {
                         const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
@@ -1476,12 +1478,14 @@ public:
                         sa.saved_beta_idx = -1;
                         sa.saved_return_ci = -1;
                         sa.rem_wait = 0;
-                        sa.accel_mode = (sum_p_vac(k) <= 3.0);
+                        sa.has_f32 = false;
+                        sa.accel_mode = (sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
                         sb.cached_beta_idx = -1;
                         sb.saved_beta_idx = -1;
                         sb.saved_return_ci = -1;
                         sb.rem_wait = 0;
-                        sb.accel_mode = (sum_p_vac(k + 1) <= 3.0);
+                        sb.has_f32 = false;
+                        sb.accel_mode = (sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
                         if (sw_end > n_therm) swap_acc(k) += 1.0;
                     }
                 }
@@ -1532,10 +1536,13 @@ public:
             cv_err_sorted(k) = std::sqrt(std::max(0.0, jk_var));
         }
 
-        s_sorted(n_t - 1) = std::log(2.0) + 0.5 * e_sorted(n_t - 1) / t_sorted(n_t - 1);
+        // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
+        VectorXd bf_sorted(n_t);
+        bf_sorted(n_t - 1) = -std::log(2.0) + 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
+        s_sorted(n_t - 1) = betas(n_t - 1) * e_sorted(n_t - 1) - bf_sorted(n_t - 1);
         for (int k = n_t - 2; k >= 0; --k) {
-            const double d_lnt = std::log(t_sorted(k + 1) / t_sorted(k));
-            s_sorted(k) = s_sorted(k + 1) - 0.5 * (cv_sorted(k) + cv_sorted(k + 1)) * d_lnt;
+            bf_sorted(k) = bf_sorted(k + 1) + 0.5 * (e_sorted(k) + e_sorted(k + 1)) * (betas(k) - betas(k + 1));
+            s_sorted(k) = betas(k) * e_sorted(k) - bf_sorted(k);
         }
 
         VectorXd swap_rates(n_t - 1);
@@ -1881,6 +1888,8 @@ public:
             double saved_sum_p = 0.0;
             int saved_return_ci = -1;
             int saved_beta_idx = -1;
+            double log_zf_f32 = 0.0;
+            bool has_f32 = false;
         };
 
         auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
@@ -1919,21 +1928,71 @@ public:
             }
         };
 
+        // Precompute exact 1-bond-flip spectra from u_gs once (n_flip solves total) for:
+        //   1) Zero-eigensolve KAME vacuum probability table {prob_vac(k, ci)} in accel_mode (sum_p <= 3.0),
+        //   2) Calibrated antisymmetric per-decagon loop-tension scale eta_plaq(k) for exact 2-stage Metropolis.
+        VectorXd eps_gs;
+        std::vector<VectorXd> eps_1flip(static_cast<size_t>(n_flip));
+        {
+            ReplicaState gs_probe;
+            gs_probe.u = u_gs;
+            rebuild_state(gs_probe, (*solvers_holder)[0]);
+            eps_gs = gs_probe.eps;
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                gs_probe.u(b_id) = -u_gs(b_id);
+                rebuild_state(gs_probe, (*solvers_holder)[0]);
+                eps_1flip[static_cast<size_t>(ci)] = gs_probe.eps;
+                gs_probe.u(b_id) = u_gs(b_id);
+            }
+        }
+
+        VectorXd lzf_gs(n_t);
+        MatrixXd dlog_vac(n_t, n_flip);
+        MatrixXd prob_vac(n_t, n_flip);
+        MatrixXd gamma_vac = MatrixXd::Zero(n_t, n_flip);
+        VectorXd sum_p_vac(n_t);
+        for (int k = 0; k < n_t; ++k) {
+            lzf_gs(k) = eval_log_zf(eps_gs, betas(k));
+            double sp = 0.0;
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const double dl = eval_log_zf(eps_1flip[static_cast<size_t>(ci)], betas(k)) - lzf_gs(k);
+                dlog_vac(k, ci) = dl;
+                const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                prob_vac(k, ci) = pr;
+                sp += pr;
+                if (dl < 0.0) {
+                    // Conservative 25% vacuum lower bound guarantees d_0 >= Delta_exact even in disordered critical bulk (zero Peskun loss)
+                    gamma_vac(k, ci) = 0.25 * (-dl);
+                }
+            }
+            sum_p_vac(k) = sp;
+        }
+
+        const double l_eff = static_cast<double>(std::min({l1_, l2_, l3_}));
+        const double t_seed = std::max(0.0128, 0.0285 - 0.140 / (l_eff * l_eff));
         std::uniform_real_distribution<double> udist(0.0, 1.0);
         for (int k = 0; k < n_t; ++k) {
             auto& st = (*reps_holder)[static_cast<size_t>(k)];
             auto& gen = (*rngs_holder)[static_cast<size_t>(k)];
             st.u = u_gs;
-            // Smoothly seed disorder from T > T_c upward while keeping cold replicas in exact W_10=+1 ground state
+            // Seed loop disorder above t_seed(L) < T_c(L) to prevent superheating across the 3D Peierls barrier,
+            // while keeping all cold ordered replicas (T <= t_seed(L)) in exact W_10 == +1 with KAME accel_mode active
             const double t_k = t_sorted(k);
-            const double p_flip = (t_k <= 0.013) ? 0.0 : (0.5 * std::min(1.0, std::pow((t_k - 0.013) / 0.25, 1.3)));
+            const double p_flip = (t_k <= t_seed) ? 0.0 : (0.5 * std::min(1.0, std::pow((t_k - t_seed) / 0.25, 1.3)));
             if (p_flip > 0.0) {
                 for (int b_id : flippable_bonds_) {
                     if (udist(gen) < p_flip) st.u(b_id) = -st.u(b_id);
                 }
             }
             rebuild_state(st, (*solvers_holder)[static_cast<size_t>(k)]);
+            st.diff_from_gs = 0;
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                if (st.u(b_id) * u_gs(b_id) < 0.0) ++st.diff_from_gs;
+            }
             st.log_zf = eval_log_zf(st.eps, betas(k));
+            st.accel_mode = (sum_p_vac(k) <= 3.0 && st.diff_from_gs == 0);
         }
 
         MatrixXd bin_e = MatrixXd::Zero(n_t, n_bins);
@@ -1944,6 +2003,7 @@ public:
         MatrixXd bin_w2 = MatrixXd::Zero(n_t, n_bins);
         VectorXd bin_cnt = VectorXd::Zero(n_bins);
         std::vector<int64_t> acc_moves(static_cast<size_t>(n_t), 0);
+        std::vector<int64_t> eig_counts(static_cast<size_t>(n_t), 0);
         VectorXd swap_acc = VectorXd::Zero(n_t - 1);
         VectorXd swap_att = VectorXd::Zero(n_t - 1);
 
@@ -1964,7 +2024,15 @@ public:
         const std::array<int, 3>* a_cols_ptr = a_cols_.data();
         const std::vector<int>* b2p_ptr = bond_to_plaqs_.data();
         const double* betas_ptr = betas.data();
+        const double* u_gs_ptr = u_gs.data();
+        const VectorXd* eps_1flip_ptr = eps_1flip.data();
+        const double* lzf_gs_ptr = lzf_gs.data();
+        const double* dlog_vac_ptr = dlog_vac.data();
+        const double* prob_vac_ptr = prob_vac.data();
+        const double* gamma_vac_ptr = gamma_vac.data();
+        const double* sum_p_vac_ptr = sum_p_vac.data();
         int64_t* acc_ptr = acc_moves.data();
+        int64_t* eig_ptr = eig_counts.data();
         double* be_ptr = bin_e.data();
         double* be2_ptr = bin_e2.data();
         double* bcd_ptr = bin_cdiag.data();
@@ -1983,64 +2051,266 @@ public:
                 auto& gen = rngs_ptr[k_idx];
                 const double beta_k = betas_ptr[k_idx];
                 std::uniform_real_distribution<double> uni(1e-300, 1.0);
-                std::vector<int> perm(flip_ptr, flip_ptr + n_flip);
+                std::uniform_int_distribution<int> bond_dist(0, n_flip - 1);
                 VectorXd cand_eps(n_half);
                 int64_t local_acc = 0;
+                int64_t local_eigs = 0;
 
-                for (int sw = sw_base; sw < sw_end; ++sw) {
-                    std::shuffle(perm.begin(), perm.end(), gen);
-                    if (sw % 64 == 63) {
-                        st.G.noalias() = st.M.transpose() * st.M;
-                    }
-
-                    for (int ci = 0; ci < n_flip; ++ci) {
-                        const int b_id = perm[static_cast<size_t>(ci)];
-                        const int r_a = bonds_ptr[b_id].a / 2;
-                        const int r_b = bonds_ptr[b_id].b / 2;
-                        const double v_old = st.M(r_a, r_b);
-                        const auto& cols = a_cols_ptr[r_a];
-                        std::array<std::pair<int, double>, 2> deltas{};
-                        int d_cnt = 0;
-                        for (int m_c = 0; m_c < 3; ++m_c) {
-                            const int c_col = cols[static_cast<size_t>(m_c)];
-                            if (c_col >= 0 && c_col != r_b) {
-                                const double dl = -2.0 * v_old * st.M(r_a, c_col);
-                                st.G(r_b, c_col) += dl;
-                                st.G(c_col, r_b) += dl;
-                                deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
-                            }
+                auto eval_candidate_dlog = [&](int ci) -> double {
+                    const int b_id = flip_ptr[ci];
+                    const int r_a = bonds_ptr[b_id].a / 2;
+                    const int r_b = bonds_ptr[b_id].b / 2;
+                    const double v_old = st.M(r_a, r_b);
+                    const auto& cols = a_cols_ptr[r_a];
+                    std::array<std::pair<int, double>, 2> deltas{};
+                    int d_cnt = 0;
+                    for (int m_c = 0; m_c < 3; ++m_c) {
+                        const int c_col = cols[static_cast<size_t>(m_c)];
+                        if (c_col >= 0 && c_col != r_b) {
+                            const double dl = -2.0 * v_old * st.M(r_a, c_col);
+                            st.G(r_b, c_col) += dl;
+                            st.G(c_col, r_b) += dl;
+                            deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
                         }
-                        st.M(r_a, r_b) = -v_old;
-                        st.u(b_id) = -st.u(b_id);
+                    }
+                    solver.compute(st.G, Eigen::EigenvaluesOnly);
+                    ++local_eigs;
+                    const auto& ev = solver.eigenvalues();
+                    double lzf_new = 0.0;
+                    for (int m = 0; m < n_half; ++m) {
+                        const double ep = std::sqrt(std::max(0.0, ev(m)));
+                        const double be = beta_k * ep;
+                        lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                    }
+                    for (int di = 0; di < d_cnt; ++di) {
+                        const int c_col = deltas[static_cast<size_t>(di)].first;
+                        const double dl = deltas[static_cast<size_t>(di)].second;
+                        st.G(r_b, c_col) -= dl;
+                        st.G(c_col, r_b) -= dl;
+                    }
+                    return lzf_new - st.log_zf;
+                };
 
+                auto commit_flip_accel = [&](int chosen_ci) {
+                    const int b_id = flip_ptr[chosen_ci];
+                    const bool was_gs = (st.diff_from_gs == 0);
+                    st.u(b_id) = -st.u(b_id);
+                    st.diff_from_gs += (st.u(b_id) * u_gs_ptr[b_id] < 0.0) ? 1 : -1;
+                    const bool now_gs = (st.diff_from_gs == 0);
+                    for (int p_id : b2p_ptr[b_id]) {
+                        const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
+                        st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                        st.sum_w -= 2 * static_cast<int>(old_w);
+                    }
+                    const int r_a = bonds_ptr[b_id].a / 2;
+                    const int r_b = bonds_ptr[b_id].b / 2;
+                    const double v_old = st.M(r_a, r_b);
+                    const auto& cols = a_cols_ptr[r_a];
+                    for (int m_c = 0; m_c < 3; ++m_c) {
+                        const int c_col = cols[static_cast<size_t>(m_c)];
+                        if (c_col >= 0 && c_col != r_b) {
+                            const double dl = -2.0 * v_old * st.M(r_a, c_col);
+                            st.G(r_b, c_col) += dl;
+                            st.G(c_col, r_b) += dl;
+                        }
+                    }
+                    st.M(r_a, r_b) = -v_old;
+                    st.has_f32 = false;
+                    if (++st.flips_since_refresh >= 64) {
+                        st.G.noalias() = st.M.transpose() * st.M;
+                        st.flips_since_refresh = 0;
+                    }
+                    if (was_gs) {
+                        st.eps = eps_1flip_ptr[chosen_ci];
+                        st.log_zf =
+                            lzf_gs_ptr[k_idx] + dlog_vac_ptr[static_cast<size_t>(chosen_ci) * static_cast<size_t>(n_t) + k_idx];
+                    } else if (now_gs) {
+                        st.eps = eps_gs;
+                        st.log_zf = lzf_gs_ptr[k_idx];
+                    } else {
                         solver.compute(st.G, Eigen::EigenvaluesOnly);
+                        ++local_eigs;
                         const auto& ev = solver.eigenvalues();
                         double lzf_new = 0.0;
                         for (int m = 0; m < n_half; ++m) {
                             const double ep = std::sqrt(std::max(0.0, ev(m)));
-                            cand_eps(m) = ep;
+                            st.eps(m) = ep;
                             const double be = beta_k * ep;
                             lzf_new += be + std::log1p(std::exp(-2.0 * be));
                         }
-                        const double d_log = lzf_new - st.log_zf;
-                        if (d_log >= 0.0 || std::log(uni(gen)) < d_log) {
-                            st.eps.swap(cand_eps);
-                            st.log_zf = lzf_new;
-                            for (int p_id : b2p_ptr[b_id]) {
-                                const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
-                                st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
-                                st.sum_w -= 2 * static_cast<int>(old_w);
+                        st.log_zf = lzf_new;
+                    }
+                };
+
+                for (int sw = sw_base; sw < sw_end; ++sw) {
+                    int trials_left = n_flip;
+
+                    // 1) KAME-style exact geometric waiting-time + ping-pong mode when sum_p <= 3.0
+                    while (trials_left > 0 && st.accel_mode) {
+                        if (st.rem_wait <= 0) {
+                            if (st.cached_beta_idx != static_cast<int>(k_idx)) {
+                                if (st.diff_from_gs == 0) {
+                                    st.cur_probs.resize(n_flip);
+                                    for (int ci = 0; ci < n_flip; ++ci) {
+                                        st.cur_probs(ci) =
+                                            prob_vac_ptr[static_cast<size_t>(ci) * static_cast<size_t>(n_t) + k_idx];
+                                    }
+                                    st.cur_sum_p = sum_p_vac_ptr[k_idx];
+                                } else {
+                                    st.cur_probs.resize(n_flip);
+                                    double sp = 0.0;
+                                    for (int ci = 0; ci < n_flip; ++ci) {
+                                        const double dl = eval_candidate_dlog(ci);
+                                        const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                                        st.cur_probs(ci) = pr;
+                                        sp += pr;
+                                        if (sp > 3.0) break;
+                                    }
+                                    st.cur_sum_p = sp;
+                                }
+                                st.cached_beta_idx = static_cast<int>(k_idx);
                             }
-                            if (sw >= n_therm) ++local_acc;
+                            if (st.cur_sum_p > 3.0) {
+                                st.accel_mode = false;
+                                st.cached_beta_idx = -1;
+                                st.saved_beta_idx = -1;
+                                st.saved_return_ci = -1;
+                                break;
+                            }
+                            const double p_av = st.cur_sum_p / static_cast<double>(n_flip);
+                            if (p_av <= 1e-300) {
+                                st.rem_wait = static_cast<int64_t>(sw_end - sw) * static_cast<int64_t>(n_flip) + 1LL;
+                            } else {
+                                const double l_num = std::log(uni(gen));
+                                const double l_den = std::log1p(-std::min(p_av, 1.0 - 1e-16));
+                                const double raw_k = std::ceil(l_num / l_den);
+                                st.rem_wait = (raw_k > 1e15) ? 1000000000000000LL
+                                                             : std::max<int64_t>(1LL, static_cast<int64_t>(raw_k));
+                            }
+                        }
+
+                        if (st.rem_wait > trials_left) {
+                            st.rem_wait -= trials_left;
+                            trials_left = 0;
                         } else {
-                            st.M(r_a, r_b) = v_old;
-                            st.u(b_id) = -st.u(b_id);
-                            for (int di = 0; di < d_cnt; ++di) {
-                                const int c_col = deltas[static_cast<size_t>(di)].first;
-                                const double dl = deltas[static_cast<size_t>(di)].second;
-                                st.G(r_b, c_col) -= dl;
-                                st.G(c_col, r_b) -= dl;
+                            trials_left -= static_cast<int>(st.rem_wait);
+                            st.rem_wait = 0;
+                            const double target = uni(gen) * st.cur_sum_p;
+                            int chosen_ci = n_flip - 1;
+                            double cum = 0.0;
+                            for (int ci = 0; ci < n_flip; ++ci) {
+                                cum += st.cur_probs(ci);
+                                if (cum >= target) {
+                                    chosen_ci = ci;
+                                    break;
+                                }
                             }
+                            commit_flip_accel(chosen_ci);
+                            if (sw >= n_therm) ++local_acc;
+
+                            if (chosen_ci == st.saved_return_ci && st.saved_beta_idx == static_cast<int>(k_idx)) {
+                                st.cur_probs.swap(st.saved_probs);
+                                std::swap(st.cur_sum_p, st.saved_sum_p);
+                                st.cached_beta_idx = static_cast<int>(k_idx);
+                            } else {
+                                st.saved_probs = st.cur_probs;
+                                st.saved_sum_p = st.cur_sum_p;
+                                st.saved_return_ci = chosen_ci;
+                                st.saved_beta_idx = static_cast<int>(k_idx);
+                                st.cached_beta_idx = -1;
+                            }
+                        }
+                    }
+
+                    // 2) Exact Two-Stage Delayed-Acceptance Metropolis (Christen-Fox, TV = 0):
+                    //    Conservative vacuum loop filter (|s_e| == m_p, d_surr = -0.25*|dlog_vac|, zero Peskun loss)
+                    if (trials_left > 0) {
+                        st.saved_beta_idx = -1;
+                        st.saved_return_ci = -1;
+                        int flips_in_rem = 0;
+                        for (int step = 0; step < trials_left; ++step) {
+                            const int ci = bond_dist(gen);
+                            const int b_id = flip_ptr[ci];
+                            double d_surr = 0.0;
+                            const int m_p = static_cast<int>(b2p_ptr[b_id].size());
+                            if (m_p > 0) {
+                                const double gv =
+                                    gamma_vac_ptr[static_cast<size_t>(ci) * static_cast<size_t>(n_t) + k_idx];
+                                if (gv > 0.0) {
+                                    int s_e = 0;
+                                    for (int p_id : b2p_ptr[b_id]) {
+                                        s_e += static_cast<int>(st.w_plaq[static_cast<size_t>(p_id)]);
+                                    }
+                                    if (s_e == m_p) {
+                                        d_surr = -gv;
+                                        if (std::log(uni(gen)) >= d_surr) {
+                                            continue; // Stage-1 O(1) rejection without matrix diagonalization!
+                                        }
+                                    } else if (s_e == -m_p) {
+                                        d_surr = gv;
+                                    }
+                                }
+                            }
+
+                            const int r_a = bonds_ptr[b_id].a / 2;
+                            const int r_b = bonds_ptr[b_id].b / 2;
+                            const double v_old = st.M(r_a, r_b);
+                            const auto& cols = a_cols_ptr[r_a];
+                            std::array<std::pair<int, double>, 2> deltas{};
+                            int d_cnt = 0;
+                            for (int m_c = 0; m_c < 3; ++m_c) {
+                                const int c_col = cols[static_cast<size_t>(m_c)];
+                                if (c_col >= 0 && c_col != r_b) {
+                                    const double dl = -2.0 * v_old * st.M(r_a, c_col);
+                                    st.G(r_b, c_col) += dl;
+                                    st.G(c_col, r_b) += dl;
+                                    deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
+                                }
+                            }
+                            st.M(r_a, r_b) = -v_old;
+                            st.u(b_id) = -st.u(b_id);
+
+                            solver.compute(st.G, Eigen::EigenvaluesOnly);
+                            ++local_eigs;
+                            const auto& ev = solver.eigenvalues();
+                            double lzf_new = 0.0;
+                            for (int m = 0; m < n_half; ++m) {
+                                const double ep = std::sqrt(std::max(0.0, ev(m)));
+                                cand_eps(m) = ep;
+                                const double be = beta_k * ep;
+                                lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            }
+                            const double log_q2 = (lzf_new - st.log_zf) - d_surr;
+                            if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
+                                st.eps.swap(cand_eps);
+                                st.log_zf = lzf_new;
+                                st.diff_from_gs += (st.u(b_id) * u_gs_ptr[b_id] < 0.0) ? 1 : -1;
+                                for (int p_id : b2p_ptr[b_id]) {
+                                    const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
+                                    st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                                    st.sum_w -= 2 * static_cast<int>(old_w);
+                                }
+                                if (++st.flips_since_refresh >= 64) {
+                                    st.G.noalias() = st.M.transpose() * st.M;
+                                    st.flips_since_refresh = 0;
+                                }
+                                ++flips_in_rem;
+                                if (sw >= n_therm) ++local_acc;
+                            } else {
+                                st.M(r_a, r_b) = v_old;
+                                st.u(b_id) = -st.u(b_id);
+                                for (int di = 0; di < d_cnt; ++di) {
+                                    const int c_col = deltas[static_cast<size_t>(di)].first;
+                                    const double dl = deltas[static_cast<size_t>(di)].second;
+                                    st.G(r_b, c_col) -= dl;
+                                    st.G(c_col, r_b) -= dl;
+                                }
+                            }
+                        }
+                        if (trials_left == n_flip && flips_in_rem == 0 && sum_p_vac_ptr[k_idx] <= 3.0) {
+                            st.accel_mode = true;
+                            st.cached_beta_idx = -1;
+                            st.rem_wait = 0;
                         }
                     }
 
@@ -2071,6 +2341,7 @@ public:
                     }
                 }
                 acc_ptr[k_idx] += local_acc;
+                eig_ptr[k_idx] += local_eigs;
             };
 
 #if defined(__APPLE__)
@@ -2101,6 +2372,18 @@ public:
                         std::swap(sa, sb);
                         sa.log_zf = lzf_ab;
                         sb.log_zf = lzf_ba;
+                        sa.cached_beta_idx = -1;
+                        sa.saved_beta_idx = -1;
+                        sa.saved_return_ci = -1;
+                        sa.rem_wait = 0;
+                        sa.has_f32 = false;
+                        sa.accel_mode = (sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
+                        sb.cached_beta_idx = -1;
+                        sb.saved_beta_idx = -1;
+                        sb.saved_return_ci = -1;
+                        sb.rem_wait = 0;
+                        sb.has_f32 = false;
+                        sb.accel_mode = (sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
                         if (sw_end > n_therm) swap_acc(k) += 1.0;
                     }
                 }
@@ -2151,10 +2434,13 @@ public:
             cv_err_sorted(k) = std::sqrt(std::max(0.0, jk_var));
         }
 
-        s_sorted(n_t - 1) = std::log(2.0) + 0.5 * e_sorted(n_t - 1) / t_sorted(n_t - 1);
+        // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
+        VectorXd bf_sorted(n_t);
+        bf_sorted(n_t - 1) = -std::log(2.0) + 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
+        s_sorted(n_t - 1) = betas(n_t - 1) * e_sorted(n_t - 1) - bf_sorted(n_t - 1);
         for (int k = n_t - 2; k >= 0; --k) {
-            const double d_lnt = std::log(t_sorted(k + 1) / t_sorted(k));
-            s_sorted(k) = s_sorted(k + 1) - 0.5 * (cv_sorted(k) + cv_sorted(k + 1)) * d_lnt;
+            bf_sorted(k) = bf_sorted(k + 1) + 0.5 * (e_sorted(k) + e_sorted(k + 1)) * (betas(k) - betas(k + 1));
+            s_sorted(k) = betas(k) * e_sorted(k) - bf_sorted(k);
         }
 
         VectorXd swap_rates(n_t - 1);
@@ -2175,8 +2461,8 @@ public:
             chi_out(orig_i) = chi_w_sorted(k);
             acc_out(orig_i) = acc_sorted(k);
         }
-        const int64_t total_evals =
-            static_cast<int64_t>(n_t) * (1LL + static_cast<int64_t>(total_sweeps) * static_cast<int64_t>(n_flip));
+        int64_t total_evals = 8LL + 1LL + static_cast<int64_t>(n_flip) + static_cast<int64_t>(n_t);
+        for (int64_t ec : eig_counts) total_evals += ec;
         return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
     }
 

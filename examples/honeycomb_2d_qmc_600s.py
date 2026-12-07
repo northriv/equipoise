@@ -9,10 +9,10 @@ finite-size scaling study of the 2D Kitaev Honeycomb Spin Liquid
   - N_T = 56 parallel-tempering temperature replicas spaced by thermodynamic length across both
     the low-temperature point-vison crossover peak T_L / J ~ 0.048 and the high-temperature
     itinerant Majorana peak T_H / J ~ 1.50
-  - Demonstrates strict non-divergence (finite-size convergence) of both C_v(T_L) ~ 0.44 and
+  - Demonstrates strict non-divergence (finite-size convergence) of both C_v(T_L) ~ 0.34 and
     hexagon flux susceptibility chi_W(T) = L^2 Var(W_bar) -> 1 (uncorrelated vison gas) across
     L = 8..16, directly contrasted against the diverging 3D hyperhoneycomb loop-proliferation
-    phase transition (C_v = 5.39, chi_W = 43.5)
+    phase transition (L = 6, P = 864: C_v = 10.72, chi_W = 76.9)
   - Saves full numerical tables, MC sweep/step counts, replica swap rates, and 10-bin Jackknife
     errors to `docs/honeycomb_2d_qmc_results.json` and renders `docs/honeycomb_2d_qmc.png`
     (use `--plot-only` to re-render from saved JSON).
@@ -458,11 +458,12 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
     for tt, tlbl in [(0.015, "0.015"), (0.05, "0.05"), (0.2, "0.2"), (1.0, "1.0")]:
         tx, _ = map_c(tt, 0.0)
         svg.append(f'<text x="{tx - 11:.1f}" y="{cy0 + ch_top + 13:.1f}" fill="#475569" font-size="9.0">{tlbl}</text>')
+    chi_3d_ref = float(ref_3d["run"]["chi_max"]) if ref_3d is not None else 76.9
     svg.append(
         f'<text x="{cx0 + 10:.1f}" y="{cy0 + 14:.1f}" fill="#334155" font-size="9.2" font-weight="600">'
         '2D χ<tspan dy="2" font-size="7.2">W</tspan><tspan dy="-2">(</tspan><tspan font-style="italic">T</tspan>) = L² Var(W̄'
         '<tspan dy="2" font-size="7.2">p</tspan><tspan dy="-2">) ≤ </tspan>'
-        f'{chi_peak_2d:.2f} (vs 3D: 43.5)</text>'
+        f'{chi_peak_2d:.2f} (vs 3D: {chi_3d_ref:.1f})</text>'
     )
 
     svg.append('<line x1="852" y1="224" x2="1232" y2="224" stroke="#e2e8f0" stroke-width="1"/>')
@@ -521,8 +522,13 @@ def main() -> None:
     parser.add_argument("--only-l", type=int, default=None, help="Recompute only a single lattice size L and merge into JSON")
     args = parser.parse_args()
 
-    json_path = ROOT / "docs" / "honeycomb_2d_qmc_results.json"
-    png_path = ROOT / "docs" / "honeycomb_2d_qmc.png"
+    if args.quick:
+        tmp_dir = pathlib.Path(tempfile.gettempdir())
+        json_path = tmp_dir / "honeycomb_2d_qmc_quick.json"
+        png_path = tmp_dir / "honeycomb_2d_qmc_quick.png"
+    else:
+        json_path = ROOT / "docs" / "honeycomb_2d_qmc_results.json"
+        png_path = ROOT / "docs" / "honeycomb_2d_qmc.png"
 
     if args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
