@@ -389,22 +389,27 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 int n_therm,
                 int n_sweeps,
                 int swap_interval,
-                uint64_t seed
+                uint64_t seed,
+                int n_bins
             ) {
-                Eigen::VectorXd t_out, e_out, cv_out, s_out, sf_out, w_out;
+                Eigen::VectorXd t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out;
                 int64_t total_evals = 0;
                 {
                     py::gil_scoped_release release;
-                    std::tie(t_out, e_out, cv_out, s_out, sf_out, w_out, total_evals) =
-                        self.thermodynamics_qmc_parallel(temperatures, n_therm, n_sweeps, swap_interval, seed);
+                    std::tie(t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out, total_evals) =
+                        self.thermodynamics_qmc_parallel(temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins);
                 }
                 py::dict res;
                 res["temperatures"] = t_out;
                 res["energy_per_spin"] = e_out;
                 res["specific_heat_per_spin"] = cv_out;
+                res["specific_heat_err"] = cve_out;
                 res["entropy_per_spin"] = s_out;
                 res["itinerant_entropy_per_spin"] = sf_out;
                 res["mean_flux"] = w_out;
+                res["flux_susceptibility"] = chi_out;
+                res["acceptance_rate"] = acc_out;
+                res["swap_acceptance_rate"] = sw_out;
                 res["total_eigen_evals"] = total_evals;
                 return res;
             },
@@ -412,7 +417,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("n_therm") = 120,
             py::arg("n_sweeps") = 300,
             py::arg("swap_interval") = 2,
-            py::arg("seed") = 42ULL
+            py::arg("seed") = 42ULL,
+            py::arg("n_bins") = 10
         );
 
     py::class_<KitaevHyperhoneycomb3DCpp, std::shared_ptr<KitaevHyperhoneycomb3DCpp>>(m, "KitaevHyperhoneycomb3DCpp")

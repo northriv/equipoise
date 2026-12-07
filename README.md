@@ -19,8 +19,9 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 | 2D Toric Code loop Born pinning | `10,000` / `1,000,000` | `1.2 KiB` / `122 KiB` | `10,000` spins `14.7 ms` | **`1,000,000` spins (`500×1000`) `58.2 ms`** |
 | 2D Kitaev microscopic Kato 4-vortex braid | `512` (`16×16`) | `2.00 MiB` (dense) / `~75 KiB` (sparse) | 132-step dense `eigh` `13.5 s` | **`SimplicialLDLT` inverse iter `0.30 s` (`45x`)** |
 | 2D Kitaev microscopic Kato 4-vortex braid | `4,608` (`48×48`) | `~660 KiB` (sparse matrix) | — | **`24.6 s` (SU(2) trace `0.50002`)** |
-| 2D Kitaev sign-free Majorana QMC (`C_v`, `S`) | `128` (`8×8`, 20 temps × 70 sweeps) | `32 KiB` (bipartite `G=MᵀM`) | `17.0 s` (91k SVDs) | **GCD replica exchange `0.65 s` (`26x`)** |
-| 3D Hyperhoneycomb Majorana QMC transition | `108` / `256` / `500` (`3³`–`5³`, 56 temps) | `23 KiB`–`500 KiB` (`G=MᵀM`) | — | **32.0M eigensolves `641 s` (`C_v` peak `5.39`)** |
+| 2D Kitaev sign-free Majorana QMC (`C_v`, `S`) | `128` (`8×8`, 20 replicas × 70 sweeps) | `32 KiB` (bipartite `G=MᵀM`) | `17.0 s` (91k MC steps) | **GCD replica exchange `0.65 s` (`26x`)** |
+| 2D Honeycomb Majorana QMC scaling | `128`–`512` (`8²`–`16²`, 56 replicas) | `32 KiB`–`512 KiB` (`G=MᵀM`) | — | **29.5M MC steps `662 s` (non-diverging `C_v ≈ 0.31`)** |
+| 3D Hyperhoneycomb Majorana QMC transition | `108`–`500` (`3³`–`5³`, 56 replicas) | `23 KiB`–`500 KiB` (`G=MᵀM`) | — | **32.0M MC steps `641 s` (`C_v` peak `5.39`)** |
 | 2D Kitaev real-time Majorana edge packet | `100,000` (`250×200`) | `~14 MiB` (ELLPACK-9) | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | Full statevector pure-exchange Floquet | `18` | `4.00 MiB` (`complex128` vector) | 72-gate Floquet evolution `33.7 ms` | — |
 
@@ -29,6 +30,8 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 ![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
 
 ![Kitaev Honeycomb Majorana QMC Thermodynamics, Half-Integer Thermal Hall & Dynamical Spin Structure Factor](./docs/kitaev_thermodynamics_sqw.png)
+
+![2D Kitaev Honeycomb Finite-Temperature Crossover Convergence & Finite-Size Scaling](./docs/honeycomb_2d_qmc.png)
 
 ![3D Hyperhoneycomb (10,3)b Finite-Temperature Topological Phase Transition & Finite-Size Scaling](./docs/hyperhoneycomb_3d_qmc.png)
 
@@ -95,7 +98,7 @@ $$
 \lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}, \qquad \frac{1}{2} \left\lvert \mathrm{Tr}\!\left(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\,\dagger} U_{23}^{\mathrm{phys}\,\dagger}\right) \right\rvert \to \frac{1}{2}
 $$
 
-- **Sign-problem-free Majorana QMC (2D crossover vs 3D phase transition) & half-integer thermal Hall conductance**: `thermodynamics_majorana_qmc` (and its C++ bipartite `O(1)` rank-update + Apple GCD replica-exchange counterparts in `KitaevHoneycombCpp` and `KitaevHyperhoneycomb3DCpp`) samples the exact free-Majorana weight $Z_F(u, \beta)$ over independent $\mathbb{Z}_2$ gauge bonds [Nasu–Udagawa–Motome 2014a, 2014b]. Whereas point-like visons in 2D honeycomb yield only a smooth low-temperature crossover, 3D hyperhoneycomb `(10,3)b` confines decagonal flux excitations into closed loops with finite string tension, producing a genuine finite-temperature loop-proliferation phase transition around $T_c / J \approx 0.024$ where both $C_v(T_c)$ (`0.31 -> 3.22 -> 5.39`) and the loop susceptibility $\chi_W(T_c)$ (`15.5 -> 26.7 -> 43.5`) diverge across `L = 3, 4, 5` (`P = 108, 256, 500` spins) beneath the $(1/2)\ln 2$ entropy plateau (at small sizes, `thermodynamics_exact_sectors` with exact fermion-parity projection matches full $2^P$ spin diagonalization to machine precision). `thermal_hall_conductance` evaluates the BdG Berry-curvature integral, demonstrating exact half-integer quantization $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ in the Non-Abelian Ising phase [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome].
+- **Sign-problem-free Majorana QMC (2D crossover convergence vs 3D phase transition) & half-integer thermal Hall conductance**: `thermodynamics_majorana_qmc` (and its C++ bipartite `O(1)` rank-update + Apple GCD replica-exchange counterparts in `KitaevHoneycombCpp` and `KitaevHyperhoneycomb3DCpp`) samples the exact free-Majorana weight $Z_F(u, \beta)$ over independent $\mathbb{Z}_2$ gauge bonds [Nasu–Udagawa–Motome 2014a, 2014b]. In matched ~600 s finite-size scaling runs with `N_T = 56` parallel-tempering replicas and 10-bin Jackknife error analysis, 2D honeycomb (`L = 8, 10, 12, 16`, `P = 128, 200, 288, 512` spins; `800+3,200`, `300+1,200`, `120+480`, `20+90` thermalization + measurement sweeps × `65`–`257` co-tree bonds/sweep = 29.50M MC bond-flip steps in `662 s`, min swap rate `40%`) exhibits size-converged, non-diverging point-vison freezeout around $T_L / J \approx 0.048$ (`C_v ≈ 0.31` for `L = 8..12`, `0.50±0.10` at `L = 16`, and $\chi_W(T) = L^2 \mathrm{Var}(\bar{W}_p) \to 1$ free-vison-gas saturation `<= 1.50`). By contrast, 3D hyperhoneycomb `(10,3)b` (`L = 3, 4, 5`, `P = 108, 256, 500` spins; `800+3,200`, `280+1,020`, `28+82` sweeps = 31.95M MC steps in `641 s`) confines decagonal flux excitations into closed loops with finite string tension, producing a genuine finite-temperature loop-proliferation phase transition around $T_c / J \approx 0.0245$ where both $C_v(T_c)$ (`0.31 -> 3.22 -> 5.39`) and $\chi_W(T_c)$ (`15.5 -> 26.7 -> 43.5`) diverge sharply, while both dimensions share the universal $(1/2)\ln 2$ entropy plateau and high-temperature itinerant Majorana peak ($T_H / J \approx 1.43\text{–}1.50$, $C_v \approx 0.153$; at small sizes, `thermodynamics_exact_sectors` with exact fermion-parity projection matches full $2^P$ spin diagonalization to machine precision). `thermal_hall_conductance` evaluates the BdG Berry-curvature integral, demonstrating exact half-integer quantization $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ in the Non-Abelian Ising phase [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome].
 - **Vison-quench dynamical spin structure factor & integrability boundaries**: `dynamical_spin_correlations` and `dynamical_structure_factor` cancel $O(P)$ vacuum phase winding in the interaction picture to evaluate $S^{\alpha\alpha}(\mathbf{q} = \mathbf{0}, \omega)$, capturing both the strict 2-vison flux gap $\Delta_{2v} \approx 0.27 J$ in the gapless Dirac spin liquid ($\kappa = 0$) and the sharp vison–Majorana bound resonance at $\kappa \neq 0$ (adding generic 1-spin Zeeman fields $\mathbf{B} \neq \mathbf{0}$ or isotropic Heisenberg couplings breaks $[W_p, H] = 0$ outside the free-Majorana integrable subspace).
 
 ## Quickstart
@@ -136,6 +139,7 @@ PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
 PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
+PYTHONPATH=src:cpp python3 examples/honeycomb_2d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 ```
 

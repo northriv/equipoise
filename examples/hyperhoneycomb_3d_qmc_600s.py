@@ -207,8 +207,8 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         (
             840,
             404,
-            '(c) 3D Loop Susceptibility χ<tspan dy="2.5" font-size="9.5">W</tspan><tspan dy="-2.5">(</tspan><tspan font-style="italic">T</tspan>) &amp; QMC Scaling',
-            f"Total C++20 Eigen+GCD compute: {tot_ev_m:.1f}M eigensolves in {tot_s:.0f} s",
+            '(c) 3D Loop Susceptibility χ<tspan dy="2.5" font-size="9.5">W</tspan><tspan dy="-2.5">(</tspan><tspan font-style="italic">T</tspan>) &amp; MC Step / Replica Table',
+            f"{len(data['temperatures'])} replicas, {tot_ev_m:.1f}M MC bond-flip steps in {tot_s:.0f} s (C++20 + GCD)",
         ),
     ]
     _ = panels
@@ -443,30 +443,35 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         '<tspan dx="2.8" font-style="italic">T</tspan><tspan dy="2" font-size="7.5">c</tspan></text>'
     )
 
-    svg.append('<line x1="854" y1="248" x2="1230" y2="248" stroke="#e2e8f0" stroke-width="1"/>')
-    svg.append('<text x="858" y="266" fill="#0f172a" font-size="10.8" font-weight="700">C++20 Bipartite G = MᵀM + Apple GCD Execution Summary</text>')
+    n_rep = len(data["temperatures"])
+    svg.append('<line x1="852" y1="248" x2="1232" y2="248" stroke="#e2e8f0" stroke-width="1"/>')
+    svg.append(
+        f'<text x="856" y="266" fill="#0f172a" font-size="10.4" font-weight="700">'
+        f'MC Schedule &amp; C++20 GCD Throughput (N<tspan dy="2" font-size="7.5">T</tspan><tspan dx="2" dy="-2">= {n_rep} Replicas)</tspan></text>'
+    )
 
-    # Clean tabular breakdown of each L
+    # Clean tabular breakdown of each L with explicit Replicas, Sweeps (Therm+Meas), and MC Steps
     y_tbl = 285.0
-    svg.append('<text x="858" y="283" fill="#64748b" font-size="9.2" font-weight="600">Lattice (Spins)</text>')
-    svg.append('<text x="962" y="283" fill="#64748b" font-size="9.2" font-weight="600">Sweeps × 56T</text>')
-    svg.append('<text x="1054" y="283" fill="#64748b" font-size="9.2" font-weight="600">Eigensolves</text>')
-    svg.append('<text x="1146" y="283" fill="#64748b" font-size="9.2" font-weight="600">Time (Rate)</text>')
+    svg.append('<text x="856" y="283" fill="#64748b" font-size="8.9" font-weight="600">Lattice (P)</text>')
+    svg.append('<text x="936" y="283" fill="#64748b" font-size="8.9" font-weight="600">Sweeps (Th+Ms)</text>')
+    svg.append('<text x="1042" y="283" fill="#64748b" font-size="8.9" font-weight="600">MC Steps (56T)</text>')
+    svg.append('<text x="1144" y="283" fill="#64748b" font-size="8.9" font-weight="600">Time (Rate)</text>')
     for idx_r, r in enumerate(runs):
         yy = y_tbl + 18.0 + idx_r * 22.0
         col = colors_L.get(r["L"], "#0f172a")
         tot_sw = r["n_therm"] + r["n_sweeps"]
-        ev_m = r["total_eigen_evals"] / 1e6
+        n_flip_sw = int(round((r["total_eigen_evals"] / n_rep - 1) / max(tot_sw, 1)))
+        mc_m = (tot_sw * n_flip_sw * n_rep) / 1e6
         rk = r["eig_per_s"] / 1e3
-        svg.append(f'<text x="858" y="{yy:.1f}" fill="{col}" font-size="9.6" font-weight="700">{r["L"]}×{r["L"]}×{r["L"]} (P={r["P"]})</text>')
-        svg.append(f'<text x="962" y="{yy:.1f}" fill="#334155" font-size="9.5">{tot_sw:,d}</text>')
-        svg.append(f'<text x="1054" y="{yy:.1f}" fill="#334155" font-size="9.5">{ev_m:.2f}M</text>')
-        svg.append(f'<text x="1146" y="{yy:.1f}" fill="#0f172a" font-size="9.5" font-weight="600">{r["elapsed_s"]:.0f}s ({rk:.0f}k/s)</text>')
+        svg.append(f'<text x="856" y="{yy:.1f}" fill="{col}" font-size="9.2" font-weight="700">{r["L"]}×{r["L"]}×{r["L"]} ({r["P"]})</text>')
+        svg.append(f'<text x="936" y="{yy:.1f}" fill="#334155" font-size="9.0">{tot_sw:,d} ({r["n_therm"]}+{r["n_sweeps"]})</text>')
+        svg.append(f'<text x="1042" y="{yy:.1f}" fill="#334155" font-size="9.0">{mc_m:.2f}M ({n_flip_sw}/sw)</text>')
+        svg.append(f'<text x="1144" y="{yy:.1f}" fill="#0f172a" font-size="9.1" font-weight="600">{r["elapsed_s"]:.0f}s ({rk:.0f}k/s)</text>')
 
     svg.append('<rect x="852" y="382" width="380" height="26" rx="5" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>')
     svg.append(
-        f'<text x="862" y="399" fill="#065f46" font-size="9.9" font-weight="600">'
-        f'Min replica-exchange swap acceptance across 3D transition: {min(r["min_swap_rate"] for r in runs)*100:.0f}%'
+        f'<text x="862" y="399" fill="#065f46" font-size="9.5" font-weight="600">'
+        f'N<tspan dy="2" font-size="7.3">T</tspan><tspan dx="2" dy="-2">= {n_rep} replicas | Min swap rate: {min(r["min_swap_rate"] for r in runs)*100:.0f}% | 10-bin Jackknife</tspan>'
         "</text>"
     )
 

@@ -19,8 +19,9 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 | 2D Toric Code 閉ループ Born pinning | `10,000` / `1,000,000` | `1.2 KiB` / `122 KiB` | `10,000` スピン `14.7 ms` | **`1,000,000` スピン (`500×1000`) `58.2 ms`** |
 | 2D Kitaev 微視的 Kato 4渦ブレイディング | `512` (`16×16`) | `2.00 MiB`（密）/ `~75 KiB`（疎） | 132段密対角化 `13.5 s` | **`SimplicialLDLT` 逆反復 `0.30 s`（45倍高速）** |
 | 2D Kitaev 微視的 Kato 4渦ブレイディング | `4,608` (`48×48`) | `~660 KiB`（疎行列） | — | **`24.6 s`（SU(2) トレース `0.50002`）** |
-| 2D Kitaev 符号問題なし Majorana QMC 熱力学 | `128` (`8×8`, 20温度×70スイープ) | `32 KiB`（二部ブロック `G=MᵀM`） | `17.0 s`（9.1万回 SVD） | **GCD レプリカ交換 `0.65 s`（26倍高速）** |
-| 3D ハイパーハニカム Majorana QMC 相転移 | `108` / `256` / `500` (`3³`–`5³`, 56温度) | `23 KiB`–`500 KiB`（`G=MᵀM`） | — | **計3,200万固有値評価 `641 s`（相転移ピーク `C_v = 5.39`）** |
+| 2D Kitaev 符号問題なし Majorana QMC 熱力学 | `128` (`8×8`, 20レプリカ×70スイープ) | `32 KiB`（二部ブロック `G=MᵀM`） | `17.0 s`（9.1万 MC ステップ） | **GCD レプリカ交換 `0.65 s`（26倍高速）** |
+| 2D ハニカム Majorana QMC スケーリング | `128`–`512` (`8²`–`16²`, 56レプリカ) | `32 KiB`–`512 KiB`（`G=MᵀM`） | — | **計2,950万 MC ステップ `662 s`（非発散収束 `C_v ≈ 0.31`）** |
+| 3D ハイパーハニカム Majorana QMC 相転移 | `108`–`500` (`3³`–`5³`, 56レプリカ) | `23 KiB`–`500 KiB`（`G=MᵀM`） | — | **計3,200万 MC ステップ `641 s`（相転移発散 `C_v = 5.39`）** |
 | 2D Kitaev 実時間マヨラナ端波束伝播 | `100,000` (`250×200`) | `~14 MiB`（ELLPACK-9） | — | **NEON Bessel–Chebyshev (`t=10`) `28.2 ms`** |
 | 完全状態ベクトル 2スピン交換発展 | `18` | `4.00 MiB`（`complex128` 配列） | 72ゲート Floquet 発展 `33.7 ms` | — |
 
@@ -29,6 +30,8 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 ![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.png)
 
 ![Kitaev ハニカム模型の有限温度 Majorana QMC 熱力学・半整数熱ホール伝導率・動的スピン構造因子](./docs/kitaev_thermodynamics_sqw.png)
+
+![2D Kitaev ハニカム模型の有限温度クロスオーバー収束と有限サイズスケーリング](./docs/honeycomb_2d_qmc.png)
 
 ![3D ハイパーハニカム (10,3)b Kitaev スピン液体の有限温度トポロジカル相転移と有限サイズスケーリング](./docs/hyperhoneycomb_3d_qmc.png)
 
@@ -95,7 +98,7 @@ $$
 \lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}, \qquad \frac{1}{2} \left\lvert \mathrm{Tr}\!\left(U_{12}^{\mathrm{phys}} U_{23}^{\mathrm{phys}} U_{12}^{\mathrm{phys}\,\dagger} U_{23}^{\mathrm{phys}\,\dagger}\right) \right\rvert \to \frac{1}{2}
 $$
 
-- **有限温度 Majorana QMC（2D クロスオーバー vs 3D 有限温度相転移）と半整数量子化熱ホール伝導率**: `thermodynamics_majorana_qmc`（および C++ 二部ブロック `O(1)` 差分更新＋Apple GCD 並列レプリカ交換版 `KitaevHoneycombCpp` / `KitaevHyperhoneycomb3DCpp`）は、全域森ゲージ固定後の独立な $\mathbb{Z}_2$ ボンド上で負符号問題のないフェルミオン自由エネルギー重み $Z_F(u, \beta)$ をサンプリングします [Nasu–Udagawa–Motome 2014a, 2014b]。2次元ハニカムでは点状 vison の凍結による滑らかな低温クロスオーバーピークにとどまるのに対し、3次元ハイパーハニカム `(10,3)b` では10角形フラックス励起が閉ループ拘束（有限の弦張力）を受けるため、`L = 3 -> 4 -> 5`（`P = 108 -> 256 -> 500` スピン）の拡大とともに $T_c / J \approx 0.024$ で比熱ピーク（`0.31 -> 3.22 -> 5.39`）およびフラックスループ帯磁率 $\chi_W(T)$ （`15.5 -> 26.7 -> 43.5`）が鋭く発散する真の有限温度ループ増殖相転移と $(1/2)\ln 2$ エントロピープラトーが確認できます（小規模系では `thermodynamics_exact_sectors` による物理フェルミオン・パリティ射影付き厳密和が $2^P$ スピン完全対角化と機械精度で一致）。また `thermal_hall_conductance` は BdG Berry 曲率積分により非可換 Ising 相での半整数量子化プラトー $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ を計算します [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome]。
+- **有限温度 Majorana QMC（2D クロスオーバー収束 vs 3D 有限温度相転移）と半整数量子化熱ホール伝導率**: `thermodynamics_majorana_qmc`（および C++ 二部ブロック `O(1)` 差分更新＋Apple GCD 並列レプリカ交換版 `KitaevHoneycombCpp` / `KitaevHyperhoneycomb3DCpp`）は、全域森ゲージ固定後の独立な $\mathbb{Z}_2$ ボンド上で負符号問題のないフェルミオン自由エネルギー重み $Z_F(u, \beta)$ をサンプリングします [Nasu–Udagawa–Motome 2014a, 2014b]。ともに `N_T = 56` 温度レプリカ並列交換・10ビン Jackknife 誤差評価で行った 600秒級スケーリング計算において、2次元ハニカム（`L = 8, 10, 12, 16` すなわち `P = 128, 200, 288, 512` スピン；熱化＋測定スイープ `800+3,200`, `300+1,200`, `120+480`, `20+90`、独立余木ボンド `65`–`257`/スイープ、総計 2,950万 MC ボンド反転ステップ、`662 s`、最小レプリカ交換率 `40%`）では点状 vison の熱励起により $T_L / J \approx 0.048$ の低温比熱ピーク（`0.31 -> 0.34 -> 0.30`、`L=16` で `0.50±0.10`）も 6角形フラックス帯磁率 $\chi_W(T) = L^2 \mathrm{Var}(\bar{W}_p) \to 1$ （自由 vison 気体極限、`<= 1.50`）もサイズに対して発散せず滑らかなクロスオーバーへ収束します。対照的に 3次元ハイパーハニカム `(10,3)b`（`L = 3, 4, 5` すなわち `P = 108, 256, 500` スピン；スイープ `800+3,200`, `280+1,020`, `28+82`、総計 3,195万 MC ステップ、`641 s`）では10角形フラックス励起が閉ループ拘束（有限の弦張力）を受けるため、 $T_c / J \approx 0.0245$ で比熱ピーク（`0.31 -> 3.22 -> 5.39`）およびループ帯磁率 $\chi_W(T_c)$ （`15.5 -> 26.7 -> 43.5`）が鋭く発散する真の有限温度ループ増殖相転移が現れ、かつ両次元とも中間温度で普遍的な $(1/2)\ln 2$ 分数化エントロピープラトーと高温遍歴マヨラナピーク（ $T_H / J \approx 1.43\text{–}1.50$, $C_v \approx 0.153$ ）を共有することが直接比較できます（小規模系では `thermodynamics_exact_sectors` による物理フェルミオン・パリティ射影付き厳密和が $2^P$ スピン完全対角化と機械精度で一致）。また `thermal_hall_conductance` は BdG Berry 曲率積分により非可換 Ising 相での半整数量子化プラトー $\kappa_{xy}/T \to \pm (1/2)(\pi k_B^2 / 6\hbar)$ を計算します [Sumiyoshi–Fujimoto; Nasu–Yoshitake–Motome]。
 - **フラックスクエンチ動的スピン構造因子と可解性の境界**: `dynamical_spin_correlations` および `dynamical_structure_factor` は、相互作用表示で $O(P)$ 真空位相回転を相殺した 2-vison クエンチ行列式により動的スピン構造因子 $S^{\alpha\alpha}(\mathbf{q} = \mathbf{0}, \omega)$ を計算し、ギャップレス Dirac 相（ $\kappa = 0$ ）でもスピン励起が厳密な 2-vison フラックスギャップ $\Delta_{2v} \approx 0.27 J$ を持つことおよび非可換相（ $\kappa \neq 0$ ）での vison–マヨラナ束縛共鳴ピークを検証します（一般の 1スピン・ゼーマン磁場 $\mathbf{B} \neq \mathbf{0}$ や等方ハイゼンベルク項を直接加えると $[W_p, H] = 0$ が破れて自由マヨラナ可解性の外に出ます）。
 
 ## クイックスタート
@@ -136,6 +139,7 @@ PYTHONPATH=src python3 examples/kitaev_3d_and_dynamics.py
 PYTHONPATH=src python3 examples/scale_benchmarks.py
 PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
+PYTHONPATH=src:cpp python3 examples/honeycomb_2d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 ```
 
