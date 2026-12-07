@@ -1,24 +1,34 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-Magnetic-Field Kitaev Honeycomb Benchmark via Clifford Circuits Augmented Matrix Product States
-(CAMPS) & Analytical Flux-Syndrome Stabilizer Disentangling (`C_flux`):
+High-Precision Magnetic-Field Antiferromagnetic Kitaev Honeycomb Phase Diagram & Entanglement/Magic
+Decomposition via Clifford-Augmented Matrix Product States (CAMPS), Analytical `C_flux` Disentangling,
+`TV = 0` Perfect Pauli Sampling (`M_2`), and `kamestm`/`kamepoolalloc` Bidirectional Continuation:
 
   H = -sum_{<a,b>_alpha} J_alpha sigma_a^alpha sigma_b^alpha - sum_i h_[111] . sigma_i
-  (Antiferromagnetic Kitaev coupling J_x = J_y = J_z = -1, h_[111] = (h, h, h) / sqrt(3))
+  (Antiferromagnetic Kitaev coupling J_x = J_y = J_z = -1, h_[111] = (h, h, h) / sqrt(3);
+   equivalently K = +4.0 in spin-1/2 units S^alpha = sigma^alpha / 2 with B = 2 h_[111])
 
-Evaluates accuracy, stabilizer vs non-Clifford ("magic") entanglement decomposition, flux
-collapse <W_p>(h), magnetization m_[111](h), and bond-dimension / runtime scaling simultaneously:
-  1. 3x3 cylinder (P = 18, dim = 262,144): exact 2^18 matrix-free Lanczos ED + h=0 Majorana
-     exact benchmark vs Standard MPS(chi), Analytical C_flux-MPS(chi), and Full CAMPS(chi).
-  2. 5x3 cylinder (P = 30, dim = 2^30 = 1,073,741,824): beyond-ED CAMPS(chi=32) phase scan
-     across the Chiral Kitaev QSL -> Intermediate Gapless QSL -> [111] Polarized regimes.
+Evaluates across a dense 25-point [111] field grid resolving both quantum phase transitions
+(Chiral Non-Abelian Kitaev QSL -> Intermediate Gapless U(1) QSL at h_c1 ~ 0.72 -> [111] Polarized at h_c2 ~ 1.05
+in Pauli norm h = |h_[111]| / |J_K|, corresponding to h_spin / K = h / 2 in [0.36, 0.525]):
+  1. 3x3 cylinder (P = 18, dim = 262,144): exact 2^18 deflated 2-pass Lanczos ED (E_0, gap Delta_ED,
+     <W_p>, <W_p W_{p'}>, m_[111], S_EE) + exact dynamical spin structure factor S_conn(q=0, omega; h)
+     + h = 0 exact Majorana benchmark vs Standard MPS, C_flux-MPS, and high-chi CAMPS (chi = 20, 48)
+     with exact H^2 energy variance sigma_H^2 / P and TV = 0 Perfect Pauli Sampling magic M_2(h) / P.
+  2. Multi-regime bond-dimension scaling (chi = 4 .. 64) at h = 0.00 (Majorana QSL), h = 0.35
+     (Chiral QSL), and h = 0.85 (Intermediate Gapless U(1) QSL).
+  3. Multi-cylinder beyond-ED finite-size scaling across 4x3 (P = 24, dim = 2^24, chi = 48),
+     5x3 (P = 30, dim = 2^30, chi = 48), and 6x3 (P = 36, dim = 2^36 = 6.87e10, chi = 44) cylinders
+     using dual-frame (`camps_flux` + `camps_id`) bidirectional `kamestm` adiabatic continuation.
 
 References:
   - X. Li, X. Qian, and M. Qin, Phys. Rev. B (2026) [doi:10.1103/7tdt-kx4l, arXiv:2511.20261].
   - X. Qian, J. Huang, and M. Qin, Phys. Rev. Lett. 133, 170402 (2024) [arXiv:2405.09217].
-  - Z. Zhu, I. Kimchi, D. N. Sheng, and L. Fu, Phys. Rev. B 97, 241110(R) (2018).
+  - L. Lami and M. Collura, Phys. Rev. Lett. 131, 180401 (2023) [arXiv:2303.04882].
+  - Z. Zhu, I. Kimchi, D. N. Sheng, and L. Fu, Phys. Rev. B 97, 241110(R) (2018) [arXiv:1710.07595].
   - M. Gohlke, R. Moessner, and F. Pollmann, Phys. Rev. B 98, 014418 (2018) [arXiv:1804.06811].
+  - C. Hickey and S. Trebst, Nat. Commun. 10, 530 (2019) [arXiv:1805.05953].
 """
 
 from __future__ import annotations
@@ -42,167 +52,363 @@ for p in (str(SRC_DIR), str(CPP_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from equipoise import CliffordAugmentedMPS, KitaevMagneticHoneycomb  # noqa: E402
+from equipoise import CliffordAugmentedMPS, JKGammaJ3Honeycomb, KitaevMagneticHoneycomb, run_jkgamma_camps  # noqa: E402
 
 try:
     import equipoise_cpp as cpp  # type: ignore[import-not-found]
 
-    HAS_CPP = hasattr(cpp, "KitaevMagneticCampsCpp")
+    HAS_CPP = hasattr(cpp, "JKGammaJ3CampsCpp") and hasattr(cpp, "KitaevMagneticCampsCpp")
 except ImportError:
     cpp = None
     HAS_CPP = False
 
 
-def _run_best_camps_cpp(
-    km_cpp,
+def _b_fields_pauli_to_spin_half(h_grid: list[float]) -> np.ndarray:
+    """
+    Maps Pauli Zeeman field magnitude `h` (`-h_[111] . sigma_i`, `h_[111] = (h, h, h)/sqrt(3)`)
+    to spin-1/2 `B_field` (`-B . S_i = -(B/2) . sigma_i` => `B = 2 * h_[111]`).
+    """
+    rows = []
+    for hv in h_grid:
+        bc = 2.0 * float(hv) / math.sqrt(3.0)
+        rows.append([bc, bc, bc])
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _central_diff(xs: list[float], ys: list[float]) -> list[float]:
+    n = len(xs)
+    if n < 2:
+        return [0.0] * n
+    out = [0.0] * n
+    for i in range(n):
+        if i == 0:
+            dx = max(1e-12, xs[1] - xs[0])
+            out[i] = (ys[1] - ys[0]) / dx
+        elif i == n - 1:
+            dx = max(1e-12, xs[-1] - xs[-2])
+            out[i] = (ys[-1] - ys[-2]) / dx
+        else:
+            dx = max(1e-12, xs[i + 1] - xs[i - 1])
+            out[i] = (ys[i + 1] - ys[i - 1]) / dx
+    return out
+
+
+def _dual_frame_scan_stm(
+    l1: int,
+    l2: int,
+    b_fields: np.ndarray,
+    *,
     chi_max: int,
     n_sweeps: int,
+    polish_sweeps: int,
     n_trials: int,
+    coop_rounds: int,
+    compute_variance: bool,
+    compute_gap: bool,
+    compute_magic: bool,
+    magic_samples: int,
     seed: int,
-) -> dict:
+) -> tuple[list[dict], dict]:
     """
-    Evaluates variational CAMPS across both analytical flux-initialized (`C = C_flux * C_var`)
-    and local-initialized (`C = C_var`) frames, returning the lower Rayleigh-Ritz variational
-    energy state `|psi> = C |phi_MPS>`.
+    Runs bidirectional `kamestm` cooperative field scans in BOTH:
+      - `mode = 2` (`camps_flux`, `C_0 = C_flux`, optimal across the low-field Kitaev QSL) and
+      - `mode = 1` (`camps_id`, `C_0 = I`, optimal across the intermediate gapless & polarized phases),
+    and selects the strict pointwise Rayleigh-Ritz lower-energy variational state at each field `h_i`,
+    eliminating metastable hysteresis across `h_c1` and `h_c2`.
     """
-    r_flx = km_cpp.run_camps(
+    eye3 = np.eye(3, dtype=np.float64)
+    t0 = time.perf_counter()
+    s_flux = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+        l1=l1,
+        l2=l2,
+        J=0.0,
+        K=4.0,
+        Gamma=0.0,
+        J3=0.0,
+        B_fields=b_fields,
+        g_tensor=eye3,
+        mu_b=1.0,
+        periodic_x=False,
+        periodic_y=True,
         chi_max=chi_max,
         n_sweeps=n_sweeps,
         mode=2,
-        use_flux_init=True,
-        polish_sweeps=2,
+        polish_sweeps=polish_sweeps,
+        n_trials=n_trials,
+        coop_rounds=coop_rounds,
+        compute_variance=compute_variance,
+        compute_gap=compute_gap,
+        compute_magic=compute_magic,
+        magic_samples=magic_samples,
         seed=seed,
-        n_trials=n_trials,
     )
-    r_loc = km_cpp.run_camps(
+    s_id = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+        l1=l1,
+        l2=l2,
+        J=0.0,
+        K=4.0,
+        Gamma=0.0,
+        J3=0.0,
+        B_fields=b_fields,
+        g_tensor=eye3,
+        mu_b=1.0,
+        periodic_x=False,
+        periodic_y=True,
         chi_max=chi_max,
         n_sweeps=n_sweeps,
-        mode=2,
-        use_flux_init=False,
-        polish_sweeps=2,
-        seed=seed + 10007,
+        mode=1,
+        polish_sweeps=polish_sweeps,
         n_trials=n_trials,
+        coop_rounds=coop_rounds,
+        compute_variance=compute_variance,
+        compute_gap=compute_gap,
+        compute_magic=compute_magic,
+        magic_samples=magic_samples,
+        seed=seed + 50021,
     )
-    return r_flx if float(r_flx["energy"]) <= float(r_loc["energy"]) else r_loc
+    wall_s = time.perf_counter() - t0
+    n_h = len(b_fields)
+    best_list = []
+    flux_wins = 0
+    for i in range(n_h):
+        rf = dict(s_flux["results"][i])
+        ri = dict(s_id["results"][i])
+        if float(rf["energy"]) <= float(ri["energy"]):
+            rf["winning_frame"] = "camps_flux"
+            best_list.append(rf)
+            flux_wins += 1
+        else:
+            ri["winning_frame"] = "camps_id"
+            best_list.append(ri)
+    meta = {
+        "wall_s": round(wall_s, 2),
+        "stm_commits": int(s_flux["stm_commits"]) + int(s_id["stm_commits"]),
+        "coop_improvements": int(s_flux["coop_improvements"]) + int(s_id["coop_improvements"]),
+        "flux_frame_wins": flux_wins,
+        "id_frame_wins": n_h - flux_wins,
+    }
+    return best_list, meta
 
 
-def _perturbative_majorana_energy_3x3(h_val: float, e0_maj: float, chi2_coeff: float) -> float:
-    """2nd-order + Kitaev 3rd-order perturbative energy reference around the h=0 Majorana QSL."""
-    return e0_maj - 0.5 * chi2_coeff * (h_val ** 2)
-
-
-def run_benchmark_suite(quick: bool = False) -> dict:
+def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path | None = None) -> dict:
     t_start_all = time.perf_counter()
     if quick:
-        h_grid = [0.0, 0.25, 0.50, 0.85]
-        chi_low, chi_high, chi_p30 = 10, 16, 16
-        sweeps_18, sweeps_30 = 8, 8
-        trials_18, trials_30 = 2, 2
-        chi_scan_list = [6, 10, 16]
+        h_grid = [0.00, 0.45, 0.85, 1.45]
+        dsf_h_points = [0.00, 0.85, 1.45]
+        chi_low, chi_high = 10, 16
+        chi_p24, chi_p30, chi_p36 = 14, 16, 14
+        sweeps_18, sweeps_cyl, sweeps_p36 = 7, 7, 6
+        trials_18, trials_cyl, trials_p36 = 1, 1, 1
+        coop_18, coop_cyl, coop_p36 = 1, 1, 1
+        chi_scan_list = [6, 12, 16]
+        magic_samples_18, magic_samples_cyl = 512, 512
+        ed_max_iter, dsf_krylov = 120, 60
     else:
-        h_grid = [0.00, 0.06, 0.14, 0.22, 0.32, 0.42, 0.50, 0.58, 0.66, 0.74, 0.82, 0.92, 1.02]
-        chi_low, chi_high, chi_p30 = 16, 28, 32
-        sweeps_18, sweeps_30 = 13, 13
-        trials_18, trials_30 = 4, 3
-        chi_scan_list = [4, 8, 12, 16, 24, 32]
+        h_grid = [
+            0.00, 0.08, 0.16, 0.25, 0.35, 0.45, 0.55, 0.62,
+            0.67, 0.70, 0.73, 0.76, 0.80, 0.85, 0.90, 0.96,
+            1.02, 1.08, 1.14, 1.20, 1.27, 1.35, 1.43, 1.50, 1.58,
+        ]
+        dsf_h_points = [0.00, 0.45, 0.73, 0.90, 1.14, 1.50]
+        chi_low, chi_high = 20, 48
+        chi_p24, chi_p30, chi_p36 = 48, 48, 44
+        sweeps_18, sweeps_cyl, sweeps_p36 = 15, 15, 14
+        trials_18, trials_cyl, trials_p36 = 5, 4, 3
+        coop_18, coop_cyl, coop_p36 = 3, 3, 2
+        chi_scan_list = [4, 8, 12, 16, 24, 32, 48, 64]
+        magic_samples_18, magic_samples_cyl = 6144, 4096
+        ed_max_iter, dsf_krylov = 220, 100
 
-    print(f"Running Magnetic-Field Kitaev CAMPS Suite (HAS_CPP={HAS_CPP}, quick={quick})...", flush=True)
+    print(
+        f"Running High-Precision AFM Kitaev [111] CAMPS Suite (HAS_CPP={HAS_CPP}, quick={quick}, N_h={len(h_grid)})...",
+        flush=True,
+    )
 
-    # 1. 3x3 Cylinder (P = 18) AFM Kitaev [111] scan against exact 2^18 Lanczos ED & Majorana
+    b_fields = _b_fields_pauli_to_spin_half(h_grid)
+    eye3 = np.eye(3, dtype=np.float64)
+    w_grid = np.linspace(0.0, 4.2, 169)
+
+    def _flush_ckpt(payload: dict) -> None:
+        if save_checkpoint_path is not None:
+            save_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            save_checkpoint_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # =========================================================================
+    # STAGE 1: 3x3 Cylinder (P = 18) Exact 2^18 Lanczos ED (Gap + Dynamical S(q,w))
+    #          vs Bidirectional kamestm MPS(chi_low), C_flux-MPS(chi_low),
+    #          CAMPS(chi_low), and High-Precision CAMPS(chi_high = 48)
+    # =========================================================================
+    t_st1 = time.perf_counter()
+    e0_maj_18 = float(
+        cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, False, True).zero_field_majorana_ground_energy()
+        if HAS_CPP
+        else KitaevMagneticHoneycomb(3, 3, jx=-1.0, jy=-1.0, jz=-1.0, bc_x="open", bc_y="periodic").zero_field_majorana_ground_energy()
+    )
+
+    ed_18_list = []
+    dynamical_sqw_18 = {"omegas": [round(float(x), 4) for x in w_grid], "curves": []}
+    dsf_set = {round(x, 4) for x in dsf_h_points}
+
+    if HAS_CPP:
+        for idx_h, hv in enumerate(h_grid):
+            m18 = cpp.JKGammaJ3CampsCpp(3, 3, 0.0, 4.0, 0.0, 0.0, b_fields[idx_h], eye3, 1.0, False, True)
+            ed = m18.exact_lanczos_ed(compute_gap=True, max_iter=ed_max_iter, tol=1e-12, seed=42 + idx_h)
+            ed_18_list.append(ed)
+            if round(hv, 4) in dsf_set:
+                # pattern_id=4 with q=(0,0) measures connected Gamma-point dynamical spin structure factor
+                # (multiplied by 4 to match Pauli spin convention sigma = 2 S)
+                dsf = m18.dynamical_structure_factor_ed(
+                    w_grid, pattern_id=4, qx=0.0, qy=0.0, eta=0.075, n_krylov=dsf_krylov, max_iter=ed_max_iter, tol=1e-12, seed=42 + idx_h
+                )
+                sqw_pauli = 4.0 * np.asarray(dsf["sqw"], dtype=np.float64)
+                pk = int(np.argmax(sqw_pauli))
+                dynamical_sqw_18["curves"].append(
+                    {
+                        "h": round(hv, 4),
+                        "peak_omega": round(float(w_grid[pk]), 4),
+                        "peak_sqw": round(float(sqw_pauli[pk]), 5),
+                        "static_sum_rule": round(4.0 * float(dsf["static_sum_rule"]), 5),
+                        "sqw": [round(float(v), 5) for v in sqw_pauli],
+                    }
+                )
+        print(f"  [Stage 1a] Completed 25-point 2^18 Lanczos ED + S(q=0, omega) in {time.perf_counter()-t_st1:.1f}s", flush=True)
+
+        stm18_mps = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+            l1=3, l2=3, J=0.0, K=4.0, Gamma=0.0, J3=0.0, B_fields=b_fields, g_tensor=eye3, mu_b=1.0,
+            periodic_x=False, periodic_y=True, chi_max=chi_low, n_sweeps=sweeps_18, mode=0, polish_sweeps=2,
+            n_trials=max(1, trials_18 - 1), coop_rounds=max(1, coop_18 - 1),
+            compute_variance=True, compute_gap=False, compute_magic=False, seed=1100,
+        )
+        stm18_flx = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+            l1=3, l2=3, J=0.0, K=4.0, Gamma=0.0, J3=0.0, B_fields=b_fields, g_tensor=eye3, mu_b=1.0,
+            periodic_x=False, periodic_y=True, chi_max=chi_low, n_sweeps=sweeps_18, mode=3, polish_sweeps=2,
+            n_trials=max(1, trials_18 - 1), coop_rounds=max(1, coop_18 - 1),
+            compute_variance=True, compute_gap=False, compute_magic=False, seed=2100,
+        )
+        cam18_low_list, meta18_low = _dual_frame_scan_stm(
+            3, 3, b_fields, chi_max=chi_low, n_sweeps=sweeps_18, polish_sweeps=2,
+            n_trials=max(1, trials_18 - 1), coop_rounds=max(1, coop_18 - 1),
+            compute_variance=True, compute_gap=False, compute_magic=False,
+            magic_samples=magic_samples_18, seed=3100,
+        )
+        cam18_hi_list, meta18_hi = _dual_frame_scan_stm(
+            3, 3, b_fields, chi_max=chi_high, n_sweeps=sweeps_18, polish_sweeps=3,
+            n_trials=trials_18, coop_rounds=coop_18,
+            compute_variance=True, compute_gap=True, compute_magic=True,
+            magic_samples=magic_samples_18, seed=4100,
+        )
+    else:
+        meta18_low, meta18_hi = {}, {}
+        stm18_mps = {"results": []}
+        stm18_flx = {"results": []}
+        cam18_low_list, cam18_hi_list = [], []
+        for idx_h, hv in enumerate(h_grid):
+            py_m = JKGammaJ3Honeycomb(3, 3, J=0.0, K=4.0, B_field=b_fields[idx_h], bc_x="open", bc_y="periodic")
+            ed_18_list.append(py_m.exact_lanczos_ed(compute_gap=True, compute_magic=False))
+            stm18_mps["results"].append(run_jkgamma_camps(py_m, chi_max=chi_low, mode="mps", n_sweeps=6))
+            stm18_flx["results"].append(run_jkgamma_camps(py_m, chi_max=chi_low, mode="flux_mps", n_sweeps=6))
+            cam18_low_list.append(run_jkgamma_camps(py_m, chi_max=chi_low, mode="camps_flux", n_sweeps=6))
+            cam18_hi_list.append(
+                run_jkgamma_camps(py_m, chi_max=chi_high, mode="camps_flux", n_sweeps=6, compute_gap=True, compute_magic=True)
+            )
+
     scan_18 = []
-    e0_maj_18 = 0.0
-    for idx_h, h_val in enumerate(h_grid):
-        t0 = time.perf_counter()
-        hc = h_val / math.sqrt(3.0)
-        if HAS_CPP:
-            km = cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, hc, hc, hc, False, True)
-            if idx_h == 0:
-                e0_maj_18 = float(km.zero_field_majorana_ground_energy())
-            ed = km.exact_ground_state_ed(max_iter=200, tol=1e-12, seed=42 + idx_h)
-            r_mps = km.run_camps(
-                chi_max=chi_low, n_sweeps=sweeps_18, mode=0, seed=100 + idx_h, n_trials=trials_18
-            )
-            r_flx = km.run_camps(
-                chi_max=chi_low, n_sweeps=sweeps_18, mode=1, use_flux_init=True, seed=200 + idx_h, n_trials=trials_18
-            )
-            r_cam16 = _run_best_camps_cpp(km, chi_low, sweeps_18, trials_18, 300 + 31 * idx_h)
-            r_cam28 = _run_best_camps_cpp(km, chi_high, sweeps_18, trials_18, 700 + 31 * idx_h)
-        else:
-            py_m = KitaevMagneticHoneycomb(
-                3, 3, jx=-1.0, jy=-1.0, jz=-1.0, h_field=(hc, hc, hc), bc_x="open", bc_y="periodic"
-            )
-            if idx_h == 0:
-                e0_maj_18 = py_m.zero_field_majorana_ground_energy()
-            ed = py_m.exact_ground_state_ed(max_iter=160)
-            r_mps = CliffordAugmentedMPS(py_m, chi_max=chi_low, mode="mps", seed=100 + idx_h).run(n_sweeps=8)
-            r_flx = CliffordAugmentedMPS(py_m, chi_max=chi_low, mode="flux_mps", seed=200 + idx_h).run(n_sweeps=8)
-            r_cam16 = CliffordAugmentedMPS(py_m, chi_max=chi_low, mode="camps", seed=300 + idx_h).run(n_sweeps=8)
-            r_cam28 = CliffordAugmentedMPS(py_m, chi_max=chi_high, mode="camps", seed=400 + idx_h).run(n_sweeps=8)
-
-        dt = time.perf_counter() - t0
+    for idx_h, hv in enumerate(h_grid):
+        ed = ed_18_list[idx_h]
+        rm = stm18_mps["results"][idx_h]
+        rf = stm18_flx["results"][idx_h]
+        rcl = cam18_low_list[idx_h]
+        rch = cam18_hi_list[idx_h]
         e_ed = float(ed["energy"])
         s_ed = float(ed["half_cut_entropy"])
-        s_cam = float(r_cam28["mps_half_cut_entropy"])
-        removed_frac = max(0.0, 1.0 - s_cam / max(1e-12, s_ed))
-
-        rec = {
-            "h": round(h_val, 4),
-            "e_ed_per_spin": e_ed / 18.0,
-            "e_mps16_per_spin": float(r_mps["energy"]) / 18.0,
-            "e_flux16_per_spin": float(r_flx["energy"]) / 18.0,
-            "e_camps16_per_spin": float(r_cam16["energy"]) / 18.0,
-            "e_camps28_per_spin": float(r_cam28["energy"]) / 18.0,
-            "err_mps16": max(1e-15, abs(float(r_mps["energy"]) - e_ed) / 18.0),
-            "err_flux16": max(1e-15, abs(float(r_flx["energy"]) - e_ed) / 18.0),
-            "err_camps16": max(1e-15, abs(float(r_cam16["energy"]) - e_ed) / 18.0),
-            "err_camps28": max(1e-15, abs(float(r_cam28["energy"]) - e_ed) / 18.0),
-            "s_half_ed": s_ed,
-            "s_half_mps16": float(r_mps["mps_half_cut_entropy"]),
-            "s_half_camps16": float(r_cam16["mps_half_cut_entropy"]),
-            "s_half_camps28": s_cam,
-            "clifford_removed_fraction": removed_frac,
-            "flux_ed": float(ed["mean_flux"]),
-            "flux_mps16": float(r_mps["mean_flux"]),
-            "flux_camps28": float(r_cam28["mean_flux"]),
-            "mag111_ed": float(ed["mag_111"]),
-            "mag111_camps28": float(r_cam28["mag_111"]),
-            "elapsed_s": round(dt, 3),
-        }
-        scan_18.append(rec)
-        print(
-            f"  [3x3 P=18] h={h_val:.2f} | dE/P: MPS({chi_low})={rec['err_mps16']:.2e}, "
-            f"CAMPS({chi_low})={rec['err_camps16']:.2e}, CAMPS({chi_high})={rec['err_camps28']:.2e} | "
-            f"S_half: ED={s_ed:.3f} -> CAMPS={s_cam:.3f} ({100*removed_frac:.1f}% removed) | "
-            f"<W>={rec['flux_ed']:.3f}/{rec['flux_camps28']:.3f} ({dt:.2f}s)",
-            flush=True,
+        s_cam = float(rch["half_cut_entropy"])
+        rem_frac = max(0.0, 1.0 - s_cam / max(1e-12, s_ed))
+        scan_18.append(
+            {
+                "h": round(hv, 4),
+                "e_ed_per_spin": e_ed / 18.0,
+                "ed_gap": float(ed["gap"]),
+                "camps_gap": float(rch["gap"]),
+                "e_mps_low_per_spin": float(rm["energy_per_spin"]),
+                "e_flux_low_per_spin": float(rf["energy_per_spin"]),
+                "e_camps_low_per_spin": float(rcl["energy_per_spin"]),
+                "e_camps_high_per_spin": float(rch["energy_per_spin"]),
+                "err_mps16": max(1e-15, abs(float(rm["energy"]) - e_ed) / 18.0),
+                "err_flux16": max(1e-15, abs(float(rf["energy"]) - e_ed) / 18.0),
+                "err_camps16": max(1e-15, abs(float(rcl["energy"]) - e_ed) / 18.0),
+                "err_camps28": max(1e-15, abs(float(rch["energy"]) - e_ed) / 18.0),
+                "var_mps_low_per_spin": max(1e-16, float(rm["energy_variance"]) / 18.0),
+                "var_camps_high_per_spin": max(1e-16, float(rch["energy_variance"]) / 18.0),
+                "s_half_ed": s_ed,
+                "s_half_mps16": float(rm["half_cut_entropy"]),
+                "s_half_camps16": float(rcl["half_cut_entropy"]),
+                "s_half_camps28": s_cam,
+                "clifford_removed_fraction": rem_frac,
+                "magic_m2": float(rch["magic_m2"]),
+                "magic_m2_per_spin": float(rch["magic_m2"]) / 18.0,
+                "flux_ed": float(ed["mean_flux"]),
+                "flux_camps28": float(rch["mean_flux"]),
+                "nn_flux_corr_ed": float(ed["nn_flux_corr"]),
+                "nn_flux_corr_camps": float(rch["nn_flux_corr"]),
+                "mag111_ed": 2.0 * float(ed["mag_c_star"]),
+                "mag111_camps28": 2.0 * float(rch["mag_c_star"]),
+                "winning_frame": rch.get("winning_frame", "camps_flux"),
+            }
         )
 
-    # Fit 2nd-order low-field magnetic susceptibility from h=0 -> h_1 to show perturbative departure
+    # Low-field 2nd-order Majorana perturbation reference & finite-difference susceptibilities
     if len(scan_18) >= 2 and scan_18[1]["h"] > 0:
-        dh = scan_18[1]["h"]
-        de = (scan_18[0]["e_ed_per_spin"] - scan_18[1]["e_ed_per_spin"]) * 18.0
-        chi2_fit = 2.0 * de / (dh * dh)
+        dh0 = scan_18[1]["h"]
+        de0 = (scan_18[0]["e_ed_per_spin"] - scan_18[1]["e_ed_per_spin"]) * 18.0
+        chi2_fit = 2.0 * de0 / (dh0 * dh0)
     else:
         chi2_fit = 8.0
-    for rec in scan_18:
-        e_pert = _perturbative_majorana_energy_3x3(rec["h"], e0_maj_18, chi2_fit) / 18.0
+    chi_m_18 = _central_diff([r["h"] for r in scan_18], [r["mag111_ed"] for r in scan_18])
+    dflux_18 = [-v for v in _central_diff([r["h"] for r in scan_18], [r["flux_ed"] for r in scan_18])]
+    for idx_h, rec in enumerate(scan_18):
+        e_pert = (e0_maj_18 - 0.5 * chi2_fit * (rec["h"] ** 2)) / 18.0
         rec["e_pert_per_spin"] = e_pert
         rec["err_pert"] = max(1e-15, abs(e_pert - rec["e_ed_per_spin"]))
+        rec["chi_mag111_ed"] = round(chi_m_18[idx_h], 5)
+        rec["neg_dflux_dh_ed"] = round(dflux_18[idx_h], 5)
 
-    # 2. Bond-dimension & runtime scaling at h = 0.00 and h = 0.22 on 3x3 cylinder (P = 18)
+    print(
+        f"  [Stage 1] 3x3 (P=18) complete in {time.perf_counter()-t_st1:.1f}s | "
+        f"max |dE|/P(CAMPS chi={chi_high}) = {max(r['err_camps28'] for r in scan_18):.2e} | "
+        f"h=0 removed S_EE = {100*scan_18[0]['clifford_removed_fraction']:.1f}%",
+        flush=True,
+    )
+
+    # =========================================================================
+    # STAGE 2: Bond-Dimension & Runtime Scaling (chi = 4 .. 64) at 3 Regimes
+    #          h = 0.00 (Majorana QSL), h = 0.22 (Chiral QSL), h = 0.58 (Int. QSL)
+    # =========================================================================
+    t_st2 = time.perf_counter()
     chi_scaling = []
-    for h_test in (0.00, 0.22):
-        hc = h_test / math.sqrt(3.0)
-        if HAS_CPP:
-            km_t = cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, hc, hc, hc, False, True)
-            e_ref = float(km_t.exact_ground_state_ed(max_iter=200, tol=1e-12, seed=42)["energy"])
+    if HAS_CPP:
+        h_tests = (0.00, 0.35, 0.85) if not quick else (0.00, 0.45, 0.85)
+        for h_test in h_tests:
+            bc = 2.0 * h_test / math.sqrt(3.0)
+            m_t = cpp.JKGammaJ3CampsCpp(3, 3, 0.0, 4.0, 0.0, 0.0, np.array([bc, bc, bc]), eye3, 1.0, False, True)
+            ed_t = m_t.exact_lanczos_ed(compute_gap=False, max_iter=ed_max_iter, tol=1e-12, seed=42)
+            e_ref = float(ed_t["energy"])
             for chi_v in chi_scan_list:
+                n_tr = 1 if quick else 3
+                n_sw = 7 if quick else 14
                 t_m0 = time.perf_counter()
-                rm = km_t.run_camps(chi_max=chi_v, n_sweeps=11, mode=0, seed=55, n_trials=2)
+                rm = m_t.run_camps(
+                    chi_max=chi_v, n_sweeps=n_sw, mode=0, polish_sweeps=2, seed=55 + chi_v, n_trials=n_tr, compute_variance=True
+                )
                 dt_m = time.perf_counter() - t_m0
 
                 t_c0 = time.perf_counter()
-                rc = km_t.run_camps(chi_max=chi_v, n_sweeps=11, mode=2, use_flux_init=True, seed=55, n_trials=2)
+                rc_f = m_t.run_camps(
+                    chi_max=chi_v, n_sweeps=n_sw, mode=2, polish_sweeps=2, seed=55 + chi_v, n_trials=n_tr, compute_variance=True
+                )
+                rc_i = m_t.run_camps(
+                    chi_max=chi_v, n_sweeps=n_sw, mode=1, polish_sweeps=2, seed=1055 + chi_v, n_trials=n_tr, compute_variance=True
+                )
+                rc = rc_f if float(rc_f["energy"]) <= float(rc_i["energy"]) else rc_i
                 dt_c = time.perf_counter() - t_c0
                 chi_scaling.append(
                     {
@@ -210,63 +416,136 @@ def run_benchmark_suite(quick: bool = False) -> dict:
                         "chi": chi_v,
                         "err_mps": max(1e-15, abs(float(rm["energy"]) - e_ref) / 18.0),
                         "err_camps": max(1e-15, abs(float(rc["energy"]) - e_ref) / 18.0),
+                        "var_mps_per_spin": max(1e-16, float(rm["energy_variance"]) / 18.0),
+                        "var_camps_per_spin": max(1e-16, float(rc["energy_variance"]) / 18.0),
                         "time_mps_s": round(dt_m, 4),
                         "time_camps_s": round(dt_c, 4),
-                        "s_half_camps": float(rc["mps_half_cut_entropy"]),
+                        "s_half_camps": float(rc["half_cut_entropy"]),
                     }
                 )
+        print(f"  [Stage 2] Multi-regime chi scaling complete in {time.perf_counter()-t_st2:.1f}s", flush=True)
 
-    # 3. Beyond-ED 5x3 Cylinder (P = 30 spins, dim = 2^30 = 1.07e9) [111] Phase Scan
-    scan_30 = []
-    e0_maj_30 = 0.0
+    # =========================================================================
+    # STAGE 3–5: Beyond-ED Multi-Cylinder Finite-Size Scaling
+    #   - 4x3 cylinder (P = 24, dim = 2^24 = 1.68e7, chi = 48)
+    #   - 5x3 cylinder (P = 30, dim = 2^30 = 1.07e9, chi = 48)
+    #   - 6x3 cylinder (P = 36, dim = 2^36 = 6.87e10, chi = 44)
+    # =========================================================================
+    cylinders_out: dict[str, list[dict]] = {"scan_24": [], "scan_30": [], "scan_36": []}
+    cylinders_meta: dict[str, dict] = {}
+    e0_maj_map: dict[str, float] = {"18": e0_maj_18 / 18.0}
+
     if HAS_CPP:
-        for idx_h, h_val in enumerate(h_grid):
-            t0 = time.perf_counter()
-            hc = h_val / math.sqrt(3.0)
-            km30 = cpp.KitaevMagneticCampsCpp(5, 3, -1.0, -1.0, -1.0, hc, hc, hc, False, True)
-            if idx_h == 0:
-                e0_maj_30 = float(km30.zero_field_majorana_ground_energy())
-            rc30 = _run_best_camps_cpp(km30, chi_p30, sweeps_30, trials_30, 900 + 37 * idx_h)
-            dt = time.perf_counter() - t0
-            scan_30.append(
-                {
-                    "h": round(h_val, 4),
-                    "energy_per_spin": float(rc30["energy_per_spin"]),
-                    "flux": float(rc30["mean_flux"]),
-                    "mag111": float(rc30["mag_111"]),
-                    "s_half_camps": float(rc30["mps_half_cut_entropy"]),
-                    "elapsed_s": round(dt, 3),
-                }
+        cyl_specs = [
+            ("24", 4, 3, chi_p24, sweeps_cyl, trials_cyl, coop_cyl, 5100),
+            ("30", 5, 3, chi_p30, sweeps_cyl, trials_cyl, coop_cyl, 6100),
+            ("36", 6, 3, chi_p36, sweeps_p36, trials_p36, coop_p36, 7100),
+        ]
+        for key_p, l1_c, l2_c, chi_c, sw_c, tr_c, cp_c, sd_c in cyl_specs:
+            p_tot = 2 * l1_c * l2_c
+            e_maj_c = float(
+                cpp.KitaevMagneticCampsCpp(l1_c, l2_c, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, False, True).zero_field_majorana_ground_energy()
             )
+            e0_maj_map[key_p] = e_maj_c / float(p_tot)
+            res_c, meta_c = _dual_frame_scan_stm(
+                l1_c,
+                l2_c,
+                b_fields,
+                chi_max=chi_c,
+                n_sweeps=sw_c,
+                polish_sweeps=3 if not quick else 2,
+                n_trials=tr_c,
+                coop_rounds=cp_c,
+                compute_variance=True,
+                compute_gap=False,
+                compute_magic=True,
+                magic_samples=magic_samples_cyl,
+                seed=sd_c,
+            )
+            rows_c = []
+            mags_c = [2.0 * float(r["mag_c_star"]) for r in res_c]
+            flxs_c = [float(r["mean_flux"]) for r in res_c]
+            chi_mc = _central_diff(h_grid, mags_c)
+            dflx_c = [-v for v in _central_diff(h_grid, flxs_c)]
+            for idx_h, hv in enumerate(h_grid):
+                rc = res_c[idx_h]
+                rows_c.append(
+                    {
+                        "h": round(hv, 4),
+                        "energy_per_spin": float(rc["energy_per_spin"]),
+                        "variance_per_spin": float(rc["energy_variance"]) / float(p_tot),
+                        "flux": flxs_c[idx_h],
+                        "nn_flux_corr": float(rc["nn_flux_corr"]),
+                        "mag111": mags_c[idx_h],
+                        "chi_mag111": round(chi_mc[idx_h], 5),
+                        "neg_dflux_dh": round(dflx_c[idx_h], 5),
+                        "s_half_camps": float(rc["half_cut_entropy"]),
+                        "magic_m2": float(rc["magic_m2"]),
+                        "magic_m2_per_spin": float(rc["magic_m2"]) / float(p_tot),
+                        "winning_frame": rc.get("winning_frame", "camps_flux"),
+                    }
+                )
+            cylinders_out[f"scan_{key_p}"] = rows_c
+            cylinders_meta[f"P{key_p}"] = meta_c
             print(
-                f"  [5x3 P=30 dim=2^30] h={h_val:.2f} | E/P={rc30['energy_per_spin']:.6f} "
-                f"(h=0 Maj/P={e0_maj_30/30.0:.6f}) | <W>={rc30['mean_flux']:.3f} "
-                f"m111={rc30['mag_111']:.3f} S_CAMPS={rc30['mps_half_cut_entropy']:.3f} ({dt:.2f}s)",
+                f"  [Stage {l1_c}x{l2_c} P={p_tot} dim=2^{p_tot} chi={chi_c}] completed in {meta_c['wall_s']:.1f}s | "
+                f"stm_commits={meta_c['stm_commits']}, coop_impr={meta_c['coop_improvements']} | "
+                f"h=0 E/P={rows_c[0]['energy_per_spin']:.6f} (Maj {e0_maj_map[key_p]:.6f}, err={abs(rows_c[0]['energy_per_spin']-e0_maj_map[key_p]):.2e})",
                 flush=True,
             )
+            _flush_ckpt(
+                {
+                    "chi_low": chi_low,
+                    "chi_high": chi_high,
+                    "chi_p24": chi_p24,
+                    "chi_p30": chi_p30,
+                    "chi_p36": chi_p36,
+                    "e0_majorana_18_per_spin": e0_maj_map["18"],
+                    "e0_majorana_30_per_spin": e0_maj_map.get("30"),
+                    "e0_majorana_per_spin_by_P": e0_maj_map,
+                    "stm_metadata": {"P18_low": meta18_low, "P18_high": meta18_hi, **cylinders_meta},
+                    "total_wall_s": round(time.perf_counter() - t_start_all, 2),
+                    "scan_18": scan_18,
+                    "dynamical_sqw_18": dynamical_sqw_18,
+                    "chi_scaling": chi_scaling,
+                    **cylinders_out,
+                }
+            )
+        cpp.kame_pool_trim()
 
     total_wall = round(time.perf_counter() - t_start_all, 2)
     return {
         "chi_low": chi_low,
         "chi_high": chi_high,
+        "chi_p24": chi_p24,
         "chi_p30": chi_p30,
-        "e0_majorana_18_per_spin": e0_maj_18 / 18.0,
-        "e0_majorana_30_per_spin": (e0_maj_30 / 30.0) if e0_maj_30 != 0.0 else None,
+        "chi_p36": chi_p36,
+        "e0_majorana_18_per_spin": e0_maj_map["18"],
+        "e0_majorana_30_per_spin": e0_maj_map.get("30"),
+        "e0_majorana_per_spin_by_P": e0_maj_map,
+        "stm_metadata": {"P18_low": meta18_low, "P18_high": meta18_hi, **cylinders_meta},
         "total_wall_s": total_wall,
         "scan_18": scan_18,
+        "dynamical_sqw_18": dynamical_sqw_18,
         "chi_scaling": chi_scaling,
-        "scan_30": scan_30,
+        **cylinders_out,
     }
 
 
 def render_png(data: dict, out_png: pathlib.Path) -> None:
-    W, H = 1260, 445
+    W, H = 1340, 870
     chi_lo = int(data["chi_low"])
     chi_hi = int(data["chi_high"])
-    chi_30 = int(data["chi_p30"])
+    chi_24 = int(data.get("chi_p24", 48))
+    chi_30 = int(data.get("chi_p30", 48))
+    chi_36 = int(data.get("chi_p36", 44))
     scan18 = data["scan_18"]
+    scan24 = data.get("scan_24", [])
     scan30 = data.get("scan_30", [])
+    scan36 = data.get("scan_36", [])
+    dsqw = data.get("dynamical_sqw_18", {})
     tot_s = float(data["total_wall_s"])
+    tot_min = tot_s / 60.0
 
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
@@ -274,115 +553,156 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         'background:#f8fafc;">'
     ]
 
-    headers = [
+    # Top title banner
+    svg.append(
+        '<text x="20" y="28" fill="#0f172a" font-size="15.4" font-weight="800">'
+        "Antiferromagnetic Kitaev Honeycomb Model in a [111] Magnetic Field: CAMPS Entanglement, TV = 0 Magic &amp; Phase Diagram up to 2³⁶"
+        "</text>"
+    )
+    svg.append(
+        f'<text x="20" y="45" fill="#475569" font-size="10.6">'
+        f"H = +∑ σ_i^γ σ_j^γ − ∑ h_[111]·σ_i ({len(scan18)} field points) | "
+        f"3×3 (2¹⁸ Lanczos ED + CAMPS χ = {chi_hi}) → 4×3 (P = 24, χ = {chi_24}) → 5×3 (P = 30, χ = {chi_30}) → 6×3 (P = 36, χ = {chi_36}) "
+        f"| Dual-frame kamestm/kamepoolalloc ({tot_min:.1f} min)"
+        "</text>"
+    )
+
+    panels = [
         (
             16,
-            404,
-            '(a) [111] Field Energy Error |Δ<tspan font-style="italic">E</tspan>|/<tspan font-style="italic">P</tspan> vs Exact 2<tspan dy="-4" font-size="8.5">18</tspan><tspan dy="4" dx="3">ED</tspan>',
-            f"3×3 AFM Kitaev cylinder (P = 18): MPS vs C_flux-MPS vs CAMPS (χ = {chi_lo}, {chi_hi})",
+            56,
+            646,
+            394,
+            f"(a) [111]-Field Ground-State Energy Error |ΔE|/P &amp; Variance σ_H²/P vs Exact 2¹⁸ Lanczos ED",
+            f"3×3 AFM Kitaev cylinder (P = 18): Standard MPS vs C_flux-MPS vs Dual-Frame CAMPS (χ = {chi_lo}, {chi_hi})",
         ),
         (
-            432,
-            396,
-            '(b) Stabilizer vs Non-Clifford ("Magic") Entanglement',
-            "Half-cylinder cut S_ED(h) vs post-Clifford S_CAMPS(h) (Li–Qian–Qin 2026)",
+            678,
+            56,
+            646,
+            394,
+            "(b) Stabilizer Entanglement Removal ΔS_EE vs TV = 0 Magic M₂/P &amp; Excitation Gap Δ(h)",
+            "Half-cylinder S_ED(h) → post-Clifford S_CAMPS(h) (left) vs Perfect-Pauli-Sampled M₂(h)/P &amp; 2×Δ_ED(h) (right)",
         ),
         (
-            840,
-            404,
-            '(c) Phase Diagram ⟨<tspan font-style="italic">W</tspan><tspan dy="2.5" font-size="9">p</tspan><tspan dy="-2.5" dx="3">⟩ &amp; </tspan><tspan font-style="italic">m</tspan><tspan dy="2.5" font-size="8.2">[111]</tspan><tspan dy="-2.5" dx="3.5">up to </tspan><tspan dx="2.5" font-style="italic">P</tspan> = 30 (2<tspan dy="-4" font-size="8.5">30</tspan><tspan dy="4">)</tspan>',
-            f"3×3 ED/CAMPS + 5×3 cylinder CAMPS (χ = {chi_30}) in {tot_s:.0f} s (C++20 + GCD)",
+            16,
+            462,
+            646,
+            392,
+            "(c) Finite-Size Cylinder Phase Diagram up to P = 36 (2³⁶): ⟨W_p⟩(h), m_[111](h) &amp; Susceptibilities",
+            f"Smooth dual-frame kamestm continuation across P = 18 (ED), 24 (χ={chi_24}), 30 (χ={chi_30}), 36 (χ={chi_36}) + dm/dh &amp; −d⟨W_p⟩/dh",
+        ),
+        (
+            678,
+            462,
+            646,
+            392,
+            "(d) Dynamical Spin Structure Factor S_conn(q = 0, ω; h) &amp; Multi-Regime χ-Scaling (χ ≤ 64)",
+            "Exact 2¹⁸ Lanczos spectra across Chiral QSL → Gapless U(1) QSL → [111] Polarized + bond-dimension convergence",
         ),
     ]
-    for px, pw, title_mk, sub_mk in headers:
+    for px, py, pw, ph, title_mk, sub_mk in panels:
         svg.append(
-            f'<rect x="{px}" y="14" width="{pw}" height="{H - 28}" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>'
+            f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>'
         )
-        svg.append(f'<text x="{px + 14}" y="36" fill="#0f172a" font-size="12.8" font-weight="700">{title_mk}</text>')
-        svg.append(f'<text x="{px + 14}" y="53" fill="#475569" font-size="10.0">{sub_mk}</text>')
-        svg.append(f'<line x1="{px + 12}" y1="62" x2="{px + pw - 12}" y2="62" stroke="#e2e8f0" stroke-width="1"/>')
+        svg.append(f'<text x="{px + 14}" y="{py + 22}" fill="#0f172a" font-size="12.2" font-weight="700">{title_mk}</text>')
+        svg.append(f'<text x="{px + 14}" y="{py + 38}" fill="#475569" font-size="9.6">{sub_mk}</text>')
+        svg.append(f'<line x1="{px + 12}" y1="{py + 46}" x2="{px + pw - 12}" y2="{py + 46}" stroke="#e2e8f0" stroke-width="1"/>')
 
     h_max = max(float(r["h"]) for r in scan18)
+    hc1_shade, hc2_shade = 0.72, 1.05
+    x_ticks_h = (0.0, 0.3, 0.6, 0.9, 1.2, 1.5)
 
-    # ================= PANEL (a): Log10 Energy Error |E - E_ED| / P =================
-    ax0, ay0, aw, ah = 58.0, 80.0, 344.0, 258.0
-    log_min, log_max = -7.5, -0.3
+    # ================= PANEL (a): Log10 Energy Error |E - E_ED| / P & Variance =================
+    ax0, ay0, aw, ah = 74.0, 118.0, 562.0, 250.0
+    log_min, log_max = -7.5, -1.0
 
     def map_a(hv: float, err_v: float) -> tuple[float, float]:
         lv = max(log_min, min(log_max, math.log10(max(1e-15, err_v))))
-        xx = ax0 + (hv / h_max) * aw
+        xx = ax0 + (hv / max(1e-9, h_max)) * aw
         yy = ay0 + ah - ((lv - log_min) / (log_max - log_min)) * ah
         return xx, yy
 
-    # Shade AFM Kitaev intermediate QSL window (h_c1 ~ 0.42, h_c2 ~ 0.74)
-    x_hc1, _ = map_a(0.42, 1e-3)
-    x_hc2, _ = map_a(0.74, 1e-3)
+    x_hc1, _ = map_a(hc1_shade, 1e-3)
+    x_hc2, _ = map_a(min(h_max, hc2_shade), 1e-3)
     svg.append(
-        f'<rect x="{x_hc1:.1f}" y="{ay0}" width="{max(0.0, x_hc2 - x_hc1):.1f}" height="{ah}" fill="#fef3c7" opacity="0.52"/>'
+        f'<rect x="{x_hc1:.1f}" y="{ay0}" width="{max(0.0, x_hc2 - x_hc1):.1f}" height="{ah}" fill="#fef3c7" opacity="0.55"/>'
     )
+    svg.append(f'<text x="{0.5 * (ax0 + x_hc1) - 32:.1f}" y="{ay0 + ah - 10:.1f}" fill="#0f766e" font-size="9.2" font-weight="700">Chiral Kitaev QSL</text>')
+    svg.append(f'<text x="{0.5 * (x_hc1 + x_hc2) - 46:.1f}" y="{ay0 + ah - 10:.1f}" fill="#b45309" font-size="9.1" font-weight="700">Gapless U(1) QSL</text>')
+    svg.append(f'<text x="{0.5 * (x_hc2 + ax0 + aw) - 36:.1f}" y="{ay0 + ah - 10:.1f}" fill="#475569" font-size="9.2" font-weight="700">[111] Polarized</text>')
 
     for exp_y in (-7, -6, -5, -4, -3, -2, -1):
         _, yy = map_a(0.0, 10.0 ** exp_y)
         svg.append(f'<line x1="{ax0}" y1="{yy:.1f}" x2="{ax0 + aw}" y2="{yy:.1f}" stroke="#f1f5f9" stroke-width="1"/>')
         svg.append(
-            f'<text x="{ax0 - 34:.1f}" y="{yy + 3.5:.1f}" fill="#475569" font-size="9.2">10<tspan dy="-3.5" font-size="7.2">{exp_y}</tspan></text>'
+            f'<text x="{ax0 - 34:.1f}" y="{yy + 3.5:.1f}" fill="#475569" font-size="9.0">10<tspan dy="-3.5" font-size="7.0">{exp_y}</tspan></text>'
         )
 
-    for xv in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
-        if xv > h_max + 0.01:
+    for xv in x_ticks_h:
+        if xv > h_max + 0.02:
             continue
         xx, _ = map_a(xv, 1e-3)
         svg.append(f'<line x1="{xx:.1f}" y1="{ay0 + ah}" x2="{xx:.1f}" y2="{ay0 + ah + 4}" stroke="#475569" stroke-width="1"/>')
-        svg.append(f'<text x="{xx - 8:.1f}" y="{ay0 + ah + 16:.1f}" fill="#475569" font-size="9.4">{xv:.1f}</text>')
+        svg.append(f'<text x="{xx - 8:.1f}" y="{ay0 + ah + 15:.1f}" fill="#475569" font-size="9.0">{xv:.1f}</text>')
 
     svg.append(f'<rect x="{ax0}" y="{ay0}" width="{aw}" height="{ah}" fill="none" stroke="#94a3b8" stroke-width="1.1"/>')
     svg.append(
-        f'<text x="{ax0 + 115:.1f}" y="{ay0 + ah + 33:.1f}" fill="#1e293b" font-size="10.3" font-weight="600">Magnetic field h_[111] / |J|</text>'
+        f'<text x="{ax0 + 215:.1f}" y="{ay0 + ah + 31:.1f}" fill="#1e293b" font-size="10.0" font-weight="600">Magnetic field h_[111] / |J_K|</text>'
+    )
+    svg.append(
+        f'<text x="{ax0 - 46:.1f}" y="{ay0 + 195:.1f}" fill="#1e293b" font-size="9.6" font-weight="600" '
+        f'transform="rotate(-90 {ax0 - 46:.1f} {ay0 + 195:.1f})">|E − E_ED| / P (solid) &amp; σ_H² / P (dashed)</text>'
     )
 
     series_a = [
-        ("err_pert", "#94a3b8", "4 3", 1.5, f"h=0 Majorana + h² pert."),
-        ("err_mps16", "#ef4444", "", 2.0, f"Standard MPS (χ={chi_lo})"),
-        ("err_flux16", "#f59e0b", "", 1.9, f"C_flux-MPS (χ={chi_lo})"),
-        ("err_camps16", "#0ea5e9", "", 2.1, f"CAMPS (χ={chi_lo})"),
-        ("err_camps28", "#4f46e5", "", 2.4, f"CAMPS (χ={chi_hi})"),
+        ("err_pert", "#94a3b8", "4 3", 1.5, "h=0 Majorana + h² pert."),
+        ("err_mps16", "#dc2626", "", 2.0, f"Standard MPS (χ={chi_lo})"),
+        ("err_flux16", "#d97706", "", 1.9, f"C_flux-MPS (χ={chi_lo})"),
+        ("err_camps16", "#0284c7", "", 2.1, f"CAMPS (χ={chi_lo})"),
+        ("err_camps28", "#4f46e5", "", 2.5, f"CAMPS (χ={chi_hi}) |ΔE|/P"),
+        ("var_camps_high_per_spin", "#7c3aed", "3 2", 1.8, f"CAMPS (χ={chi_hi}) σ_H²/P"),
     ]
     for key, col, dash, sw_w, _ in series_a:
         pts = []
         for r in scan18:
             if key == "err_pert" and float(r["h"]) == 0.0:
                 continue
+            if key not in r:
+                continue
             pts.append(map_a(float(r["h"]), float(r[key])))
         if len(pts) >= 2:
-            d_str = " M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-            dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
-            svg.append(f'<path d="{d_str[1:]}" fill="none" stroke="{col}" stroke-width="{sw_w}"{dash_attr}/>')
+            p_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+            d_attr = f' stroke-dasharray="{dash}"' if dash else ""
+            svg.append(f'<polyline fill="none" stroke="{col}" stroke-width="{sw_w}"{d_attr} points="{p_str}"/>')
         if not dash:
             for x, y in pts:
-                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.7" fill="{col}"/>')
+                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.3" fill="{col}"/>')
 
-    # Legend (a)
-    lx_a, ly_a = ax0 + 8, ay0 + ah + 47
-    for idx_s, (_, col, dash, _, lbl) in enumerate(series_a):
-        col_x = lx_a + (idx_s % 3) * 116
-        row_y = ly_a + (idx_s // 3) * 16
-        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
-        svg.append(
-            f'<line x1="{col_x}" y1="{row_y - 3}" x2="{col_x + 15}" y2="{row_y - 3}" stroke="{col}" stroke-width="2.1"{dash_attr}/>'
-        )
-        svg.append(f'<text x="{col_x + 19}" y="{row_y}" fill="#334155" font-size="8.9">{lbl}</text>')
+    for idx_s, (_, col, dash, sw_w, lbl) in enumerate(series_a):
+        col_x = ax0 + (idx_s % 3) * 190.0
+        row_y = ay0 + ah + 47.0 + (idx_s // 3) * 15.0
+        d_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        svg.append(f'<line x1="{col_x:.1f}" y1="{row_y - 3:.1f}" x2="{col_x + 17:.1f}" y2="{row_y - 3:.1f}" stroke="{col}" stroke-width="{sw_w}"{d_attr}/>')
+        svg.append(f'<text x="{col_x + 22:.1f}" y="{row_y:.1f}" fill="#1e293b" font-size="8.5">{lbl}</text>')
 
-    # ================= PANEL (b): Entanglement Entropy Decomposition =================
-    bx0, by0, bw, bh = 470.0, 80.0, 340.0, 258.0
+    # ================= PANEL (b): Entanglement Decomposition + Magic M_2/P + Gap =================
+    bx0, by0, bw, bh = 728.0, 118.0, 534.0, 250.0
     s_top = max(3.5, max(float(r["s_half_ed"]) for r in scan18) * 1.12)
+    r_top = 0.65  # Right axis for Magic M_2/P (~0.0 .. 0.45) and 0.5*Gap_ED (~0.0 .. 0.55)
 
-    def map_b(hv: float, sv: float) -> tuple[float, float]:
-        xx = bx0 + (hv / h_max) * bw
+    def map_b_l(hv: float, sv: float) -> tuple[float, float]:
+        xx = bx0 + (hv / max(1e-9, h_max)) * bw
         yy = by0 + bh - (min(max(sv, 0.0), s_top) / s_top) * bh
         return xx, yy
 
-    bx_hc1, _ = map_b(0.42, 0.0)
-    bx_hc2, _ = map_b(0.74, 0.0)
+    def map_b_r(hv: float, rv: float) -> tuple[float, float]:
+        xx = bx0 + (hv / max(1e-9, h_max)) * bw
+        yy = by0 + bh - (min(max(rv, 0.0), r_top) / r_top) * bh
+        return xx, yy
+
+    bx_hc1, _ = map_b_l(hc1_shade, 0.0)
+    bx_hc2, _ = map_b_l(hc2_shade, 0.0)
     svg.append(
         f'<rect x="{bx_hc1:.1f}" y="{by0}" width="{max(0.0, bx_hc2 - bx_hc1):.1f}" height="{bh}" fill="#fef3c7" opacity="0.52"/>'
     )
@@ -390,137 +710,291 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
     for sv_y in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5):
         if sv_y > s_top * 0.99:
             continue
-        _, yy = map_b(0.0, sv_y)
-        if sv_y > 0:
-            svg.append(f'<line x1="{bx0}" y1="{yy:.1f}" x2="{bx0 + bw}" y2="{yy:.1f}" stroke="#f1f5f9" stroke-width="1"/>')
-        svg.append(f'<text x="{bx0 - 26:.1f}" y="{yy + 3.5:.1f}" fill="#475569" font-size="9.2">{sv_y:.1f}</text>')
+        _, yy = map_b_l(0.0, sv_y)
+        svg.append(f'<line x1="{bx0}" y1="{yy:.1f}" x2="{bx0 + bw}" y2="{yy:.1f}" stroke="#f1f5f9" stroke-width="1"/>')
+        svg.append(f'<text x="{bx0 - 26:.1f}" y="{yy + 3.3:.1f}" fill="#0f172a" font-size="8.9">{sv_y:.1f}</text>')
 
-    for xv in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
-        if xv > h_max + 0.01:
+    for rv_y in (0.0, 0.15, 0.30, 0.45, 0.60):
+        _, yy = map_b_r(0.0, rv_y)
+        svg.append(f'<text x="{bx0 + bw + 6:.1f}" y="{yy + 3.3:.1f}" fill="#be185d" font-size="8.8">{rv_y:.2f}</text>')
+
+    for xv in x_ticks_h:
+        if xv > h_max + 0.02:
             continue
-        xx, _ = map_b(xv, 0.0)
+        xx, _ = map_b_l(xv, 0.0)
         svg.append(f'<line x1="{xx:.1f}" y1="{by0 + bh}" x2="{xx:.1f}" y2="{by0 + bh + 4}" stroke="#475569" stroke-width="1"/>')
-        svg.append(f'<text x="{xx - 8:.1f}" y="{by0 + bh + 16:.1f}" fill="#475569" font-size="9.4">{xv:.1f}</text>')
+        svg.append(f'<text x="{xx - 8:.1f}" y="{by0 + bh + 15:.1f}" fill="#475569" font-size="9.0">{xv:.1f}</text>')
 
-    # Shaded polygon between S_ED and S_CAMPS = Clifford-removed stabilizer entanglement!
-    pts_ed_b = [map_b(float(r["h"]), float(r["s_half_ed"])) for r in scan18]
-    pts_cam_b = [map_b(float(r["h"]), float(r["s_half_camps28"])) for r in scan18]
+    pts_ed_b = [map_b_l(float(r["h"]), float(r["s_half_ed"])) for r in scan18]
+    pts_cam_b = [map_b_l(float(r["h"]), float(r["s_half_camps28"])) for r in scan18]
     poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in (pts_ed_b + list(reversed(pts_cam_b))))
     svg.append(f'<polygon points="{poly_pts}" fill="#6366f1" opacity="0.17"/>')
 
-    d_ed_b = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_ed_b)
-    d_cam_b = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_cam_b)
-    svg.append(f'<path d="{d_ed_b}" fill="none" stroke="#0f172a" stroke-width="2.3"/>')
-    svg.append(f'<path d="{d_cam_b}" fill="none" stroke="#4f46e5" stroke-width="2.4"/>')
-    for x, y in pts_ed_b:
-        svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.7" fill="#0f172a"/>')
-    for x, y in pts_cam_b:
-        svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.8" fill="#4f46e5"/>')
+    for pts_c, col_c, sw_c in [(pts_ed_b, "#0f172a", 2.3), (pts_cam_b, "#4f46e5", 2.4)]:
+        p_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_c)
+        svg.append(f'<polyline fill="none" stroke="{col_c}" stroke-width="{sw_c}" points="{p_str}"/>')
+        for x, y in pts_c:
+            svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_c}"/>')
+
+    # Plot TV = 0 Magic density M_2(h)/P (P=18 and P=36) and Exact 2.0*Gap_ED(h) on right axis
+    if "magic_m2_per_spin" in scan18[0]:
+        pts_m2_18 = [map_b_r(float(r["h"]), float(r["magic_m2_per_spin"])) for r in scan18]
+        svg.append(
+            f'<polyline fill="none" stroke="#db2777" stroke-width="2.2" points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m2_18)
+            + '"/>'
+        )
+        for x, y in pts_m2_18:
+            svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.1" fill="#db2777"/>')
+
+    if scan36 and "magic_m2_per_spin" in scan36[0]:
+        pts_m2_36 = [map_b_r(float(r["h"]), float(r["magic_m2_per_spin"])) for r in scan36]
+        svg.append(
+            f'<polyline fill="none" stroke="#be185d" stroke-width="1.9" stroke-dasharray="4 2" points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m2_36)
+            + '"/>'
+        )
+
+    if "ed_gap" in scan18[0]:
+        pts_gap = [map_b_r(float(r["h"]), 2.0 * max(0.0, float(r["ed_gap"]))) for r in scan18]
+        svg.append(
+            f'<polyline fill="none" stroke="#0d9488" stroke-width="2.0" stroke-dasharray="3 2" points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_gap)
+            + '"/>'
+        )
 
     svg.append(f'<rect x="{bx0}" y="{by0}" width="{bw}" height="{bh}" fill="none" stroke="#94a3b8" stroke-width="1.1"/>')
     rem0 = 100.0 * float(scan18[0]["clifford_removed_fraction"])
     svg.append(
-        f'<text x="{bx0 + 12:.1f}" y="{by0 + 20:.1f}" fill="#3730a3" font-size="9.6" font-weight="700">'
+        f'<text x="{bx0 + 12:.1f}" y="{by0 + 18:.1f}" fill="#3730a3" font-size="9.4" font-weight="700">'
         f"Clifford removes {rem0:.0f}% of S_EE at h = 0</text>"
     )
     svg.append(
-        f'<text x="{bx_hc1 + 6:.1f}" y="{by0 + 36:.1f}" fill="#b45309" font-size="8.9" font-weight="700">'
-        "Intermediate QSL magic peak</text>"
+        f'<text x="{bx0 + 195:.1f}" y="{by0 + bh + 31:.1f}" fill="#1e293b" font-size="10.0" font-weight="600">Magnetic field h_[111] / |J_K|</text>'
     )
     svg.append(
-        f'<text x="{bx0 + 112:.1f}" y="{by0 + bh + 33:.1f}" fill="#1e293b" font-size="10.3" font-weight="600">Magnetic field h_[111] / |J|</text>'
+        f'<text x="{bx0 - 38:.1f}" y="{by0 + 196:.1f}" fill="#0f172a" font-size="9.6" font-weight="600" '
+        f'transform="rotate(-90 {bx0 - 38:.1f} {by0 + 196:.1f})">Half-cylinder entanglement S_EE</text>'
     )
-    # Legend (b)
-    ly_b = by0 + bh + 50
-    svg.append(f'<line x1="{bx0 + 6}" y1="{ly_b - 3}" x2="{bx0 + 22}" y2="{ly_b - 3}" stroke="#0f172a" stroke-width="2.3"/>')
-    svg.append(f'<text x="{bx0 + 26}" y="{ly_b}" fill="#334155" font-size="9.0">Exact physical S_ED (2¹⁸)</text>')
-    svg.append(f'<line x1="{bx0 + 172}" y1="{ly_b - 3}" x2="{bx0 + 188}" y2="{ly_b - 3}" stroke="#4f46e5" stroke-width="2.4"/>')
-    svg.append(f'<text x="{bx0 + 192}" y="{ly_b}" fill="#334155" font-size="9.0">Residual S_CAMPS (non-Clifford)</text>')
-    svg.append(f'<rect x="{bx0 + 6}" y="{ly_b + 8}" width="14" height="8" fill="#6366f1" opacity="0.28"/>')
-    svg.append(f'<text x="{bx0 + 26}" y="{ly_b + 15}" fill="#334155" font-size="8.9">Shaded gap = Clifford-removed stabilizer entanglement ΔS</text>')
+    svg.append(
+        f'<text x="{bx0 + bw + 44:.1f}" y="{by0 + 198:.1f}" fill="#be185d" font-size="9.5" font-weight="600" '
+        f'transform="rotate(-90 {bx0 + bw + 44:.1f} {by0 + 198:.1f})">Magic M₂(h)/P &amp; 2×Δ_ED(h)</text>'
+    )
 
-    # ================= PANEL (c): <W_p> & m_[111] Phase Scan (P=18 & P=30) + Chi Table =================
-    cx0, cy0, cw, ch = 880.0, 80.0, 344.0, 188.0
-    y_min_c, y_max_c = -0.06, 1.06
+    leg_b = [
+        ("#0f172a", "", 2.3, "Exact physical S_ED (P=18)"),
+        ("#4f46e5", "", 2.4, f"Post-Clifford S_CAMPS (χ={chi_hi})"),
+        ("#db2777", "", 2.2, "TV=0 Magic M₂/P (P=18)"),
+        ("#be185d", "4 2", 1.9, "TV=0 Magic M₂/P (P=36)"),
+        ("#0d9488", "3 2", 2.0, "2 × Exact Gap Δ_ED(h)"),
+    ]
+    for idx_l, (col, dash, sw_w, lbl) in enumerate(leg_b):
+        lx = bx0 + (idx_l % 3) * 182.0
+        ly = by0 + bh + 47.0 + (idx_l // 3) * 15.0
+        d_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        svg.append(f'<line x1="{lx:.1f}" y1="{ly - 3:.1f}" x2="{lx + 17:.1f}" y2="{ly - 3:.1f}" stroke="{col}" stroke-width="{sw_w}"{d_attr}/>')
+        svg.append(f'<text x="{lx + 22:.1f}" y="{ly:.1f}" fill="#1e293b" font-size="8.4">{lbl}</text>')
+
+    # ================= PANEL (c): Multi-Cylinder Phase Diagram P = 18, 24, 30, 36 + Susceptibility =================
+    cx0, cy0, cw, ch = 74.0, 524.0, 526.0, 250.0
+    y_min_c, y_max_c = -0.08, 1.06
+    chi_m_top = 1.25
 
     def map_c(hv: float, yv: float) -> tuple[float, float]:
-        xx = cx0 + (hv / h_max) * cw
+        xx = cx0 + (hv / max(1e-9, h_max)) * cw
         yy = cy0 + ch - ((min(max(yv, y_min_c), y_max_c) - y_min_c) / (y_max_c - y_min_c)) * ch
         return xx, yy
 
-    cx_hc1, _ = map_c(0.42, 0.0)
-    cx_hc2, _ = map_c(0.74, 0.0)
-    svg.append(
-        f'<rect x="{cx_hc1:.1f}" y="{cy0}" width="{max(0.0, cx_hc2 - cx_hc1):.1f}" height="{ch}" fill="#fef3c7" opacity="0.52"/>'
-    )
-    svg.append(f'<text x="{cx0 + 22:.1f}" y="{cy0 + 62:.1f}" fill="#0f766e" font-size="9.0" font-weight="700">Kitaev QSL</text>')
-    svg.append(f'<text x="{cx_hc1 + 10:.1f}" y="{cy0 + 20:.1f}" fill="#b45309" font-size="9.0" font-weight="700">Int. QSL</text>')
-    svg.append(f'<text x="{cx_hc2 + 12:.1f}" y="{cy0 + 20:.1f}" fill="#475569" font-size="9.0" font-weight="700">Polarized</text>')
+    def map_c_r(hv: float, cv: float) -> tuple[float, float]:
+        xx = cx0 + (hv / max(1e-9, h_max)) * cw
+        yy = cy0 + ch - (min(max(cv, 0.0), chi_m_top) / chi_m_top) * ch
+        return xx, yy
 
-    for yv in (0.0, 0.25, 0.5, 0.75, 1.0):
+    cx_hc1, _ = map_c(hc1_shade, 0.0)
+    cx_hc2, _ = map_c(min(h_max, hc2_shade), 0.0)
+    svg.append(
+        f'<rect x="{cx_hc1:.1f}" y="{cy0}" width="{max(0.0, cx_hc2 - cx_hc1):.1f}" height="{ch}" fill="#fef3c7" opacity="0.55"/>'
+    )
+
+    for yv in (0.0, 0.25, 0.50, 0.75, 1.00):
         _, yy = map_c(0.0, yv)
         svg.append(f'<line x1="{cx0}" y1="{yy:.1f}" x2="{cx0 + cw}" y2="{yy:.1f}" stroke="#f1f5f9" stroke-width="1"/>')
-        svg.append(f'<text x="{cx0 - 28:.1f}" y="{yy + 3.3:.1f}" fill="#475569" font-size="8.9">{yv:.2f}</text>')
+        svg.append(f'<text x="{cx0 - 30:.1f}" y="{yy + 3.3:.1f}" fill="#0f172a" font-size="8.9">{yv:.2f}</text>')
 
-    for xv in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
-        if xv > h_max + 0.01:
+    for cv_t in (0.0, 0.3, 0.6, 0.9, 1.2):
+        _, yy = map_c_r(0.0, cv_t)
+        svg.append(f'<text x="{cx0 + cw + 6:.1f}" y="{yy + 3.3:.1f}" fill="#b45309" font-size="8.8">{cv_t:.1f}</text>')
+
+    for xv in x_ticks_h:
+        if xv > h_max + 0.02:
             continue
         xx, _ = map_c(xv, 0.0)
         svg.append(f'<line x1="{xx:.1f}" y1="{cy0 + ch}" x2="{xx:.1f}" y2="{cy0 + ch + 4}" stroke="#475569" stroke-width="1"/>')
-        svg.append(f'<text x="{xx - 8:.1f}" y="{cy0 + ch + 14:.1f}" fill="#475569" font-size="8.9">{xv:.1f}</text>')
+        svg.append(f'<text x="{xx - 8:.1f}" y="{cy0 + ch + 15:.1f}" fill="#475569" font-size="9.0">{xv:.1f}</text>')
 
-    # Plot <W_p> and m_[111] for 3x3 ED, 3x3 CAMPS, and 5x3 (P=30) CAMPS
-    pts_w18 = [map_c(float(r["h"]), float(r["flux_ed"])) for r in scan18]
-    pts_m18 = [map_c(float(r["h"]), float(r["mag111_ed"])) for r in scan18]
-    svg.append(f'<path d="M ' + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_w18) + '" fill="none" stroke="#0d9488" stroke-width="1.6" stroke-dasharray="3 2"/>')
-    svg.append(f'<path d="M ' + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m18) + '" fill="none" stroke="#db2777" stroke-width="1.6" stroke-dasharray="3 2"/>')
+    # Plot <W_p>(h) and m_[111](h) across P = 18 (ED), 24, 30, 36
+    cyl_series = [
+        (scan18, "flux_ed", "mag111_ed", "#94a3b8", "3 2", 1.5, False, "P=18 (2¹⁸ ED)"),
+        (scan24, "flux", "mag111", "#38bdf8", "", 1.7, False, f"P=24 (4×3, χ={chi_24})"),
+        (scan30, "flux", "mag111", "#0284c7", "", 2.0, False, f"P=30 (5×3, χ={chi_30})"),
+        (scan36, "flux", "mag111", "#0f766e", "", 2.5, True, f"P=36 (6×3, χ={chi_36})"),
+    ]
+    for s_rows, fk, mk, col_w, dash, sw_w, show_dots, _ in cyl_series:
+        if not s_rows:
+            continue
+        pts_w = [map_c(float(r["h"]), float(r[fk])) for r in s_rows]
+        col_m = "#be185d" if show_dots else ("#f472b6" if col_w == "#0284c7" else ("#fbcfe8" if col_w == "#38bdf8" else "#cbd5e1"))
+        pts_m = [map_c(float(r["h"]), float(r[mk])) for r in s_rows]
+        d_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        svg.append(f'<polyline fill="none" stroke="{col_w}" stroke-width="{sw_w}"{d_attr} points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_w) + '"/>')
+        svg.append(f'<polyline fill="none" stroke="{col_m}" stroke-width="{sw_w}"{d_attr} points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m) + '"/>')
+        if show_dots:
+            for x, y in pts_w:
+                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_w}"/>')
+            for x, y in pts_m:
+                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_m}"/>')
 
-    if scan30:
-        pts_w30 = [map_c(float(r["h"]), float(r["flux"])) for r in scan30]
-        pts_m30 = [map_c(float(r["h"]), float(r["mag111"])) for r in scan30]
-        svg.append(f'<path d="M ' + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_w30) + '" fill="none" stroke="#0f766e" stroke-width="2.3"/>')
-        svg.append(f'<path d="M ' + " L ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m30) + '" fill="none" stroke="#be185d" stroke-width="2.3"/>')
-        for x, y in pts_w30:
-            svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="#0f766e"/>')
-        for x, y in pts_m30:
-            svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="#be185d"/>')
+    # Susceptibility dm_[111]/dh and 0.2 * (-d<W_p>/dh) on largest available cylinder
+    ref_sus = scan36 if scan36 else (scan30 if scan30 else scan18)
+    sus_key = "chi_mag111" if "chi_mag111" in ref_sus[0] else "chi_mag111_ed"
+    dfl_key = "neg_dflux_dh" if "neg_dflux_dh" in ref_sus[0] else "neg_dflux_dh_ed"
+    if sus_key in ref_sus[0]:
+        pts_sus = [map_c_r(float(r["h"]), max(0.0, float(r[sus_key]))) for r in ref_sus]
+        svg.append(
+            f'<polyline fill="none" stroke="#d97706" stroke-width="1.9" stroke-dasharray="4 2" points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_sus)
+            + '"/>'
+        )
+    if dfl_key in ref_sus[0]:
+        pts_dfl = [map_c_r(float(r["h"]), max(0.0, 0.2 * float(r[dfl_key]))) for r in ref_sus]
+        svg.append(
+            f'<polyline fill="none" stroke="#7c3aed" stroke-width="1.7" stroke-dasharray="2 2" points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_dfl)
+            + '"/>'
+        )
+    if len(ref_sus) >= 10:
+        svg.append(f'<text x="{cx0 + 8:.1f}" y="{cy0 + 78:.1f}" fill="#b45309" font-size="7.8" font-weight="600">open-edge 0-mode</text>')
+        svg.append(f'<text x="{cx_hc1 - 24:.1f}" y="{cy0 + 46:.1f}" fill="#6d28d9" font-size="8.2" font-weight="700">h_c1</text>')
+        svg.append(f'<text x="{cx_hc2 + 12:.1f}" y="{cy0 + 98:.1f}" fill="#b45309" font-size="8.2" font-weight="700">h_c2 (χ_m peak)</text>')
 
     svg.append(f'<rect x="{cx0}" y="{cy0}" width="{cw}" height="{ch}" fill="none" stroke="#94a3b8" stroke-width="1.1"/>')
+    svg.append(
+        f'<text x="{cx0 + 195:.1f}" y="{cy0 + ch + 31:.1f}" fill="#1e293b" font-size="10.0" font-weight="600">Magnetic field h_[111] / |J_K|</text>'
+    )
+    svg.append(
+        f'<text x="{cx0 - 40:.1f}" y="{cy0 + 195:.1f}" fill="#0f172a" font-size="9.6" font-weight="600" '
+        f'transform="rotate(-90 {cx0 - 40:.1f} {cy0 + 195:.1f})">Plaquette flux ⟨W_p⟩ &amp; m_[111]</text>'
+    )
+    svg.append(
+        f'<text x="{cx0 + cw + 42:.1f}" y="{cy0 + 210:.1f}" fill="#b45309" font-size="9.3" font-weight="600" '
+        f'transform="rotate(-90 {cx0 + cw + 42:.1f} {cy0 + 210:.1f})">dm_[111]/dh &amp; 0.2×(−d⟨W_p⟩/dh)</text>'
+    )
 
-    ly_c = cy0 + ch + 27
-    svg.append(f'<line x1="{cx0}" y1="{ly_c - 3}" x2="{cx0 + 15}" y2="{ly_c - 3}" stroke="#0f766e" stroke-width="2.3"/>')
-    svg.append(f'<text x="{cx0 + 19}" y="{ly_c}" fill="#334155" font-size="8.7">⟨W_p⟩ P=30 CAMPS (dash: P=18 ED)</text>')
-    svg.append(f'<line x1="{cx0 + 188}" y1="{ly_c - 3}" x2="{cx0 + 203}" y2="{ly_c - 3}" stroke="#be185d" stroke-width="2.3"/>')
-    svg.append(f'<text x="{cx0 + 207}" y="{ly_c}" fill="#334155" font-size="8.7">m_[111] P=30 (dash: ED)</text>')
+    leg_c = [
+        ("#0f766e", "", 2.5, f"⟨W_p⟩ P=36 (6×3, χ={chi_36})"),
+        ("#0284c7", "", 2.0, f"⟨W_p⟩ P=30 &amp; P=24"),
+        ("#94a3b8", "3 2", 1.5, "⟨W_p⟩ / m_[111] P=18 ED"),
+        ("#be185d", "", 2.5, f"m_[111] P=36 (6×3, χ={chi_36})"),
+        ("#d97706", "4 2", 1.9, "Susceptibility dm_[111]/dh"),
+        ("#7c3aed", "2 2", 1.7, "0.2 × (−d⟨W_p⟩/dh)"),
+    ]
+    for idx_l, (col, dash, sw_w, lbl) in enumerate(leg_c):
+        lx = cx0 + (idx_l % 3) * 182.0
+        ly = cy0 + ch + 47.0 + (idx_l // 3) * 15.0
+        d_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        svg.append(f'<line x1="{lx:.1f}" y1="{ly - 3:.1f}" x2="{lx + 17:.1f}" y2="{ly - 3:.1f}" stroke="{col}" stroke-width="{sw_w}"{d_attr}/>')
+        svg.append(f'<text x="{lx + 22:.1f}" y="{ly:.1f}" fill="#1e293b" font-size="8.4">{lbl}</text>')
 
-    # Compact Chi-Scaling Summary Table at bottom of Panel (c)
-    tx0, ty0, tw, th = 856.0, 308.0, 374.0, 108.0
+    # ================= PANEL (d): Dynamical S(q=0, omega; h) + Multi-Regime Chi Table =================
+    dx0, dy0, dw, dh = 728.0, 520.0, 574.0, 186.0
+    if dsqw.get("curves"):
+        omegas = [float(w) for w in dsqw["omegas"]]
+        w_max = max(omegas)
+        curves_d = dsqw["curves"]
+        max_raw = max(max(float(v) for v in c["sqw"]) for c in curves_d)
+        y_step = max(0.35, 0.27 * max_raw)
+        max_shifted = max(idx_c * y_step + max(float(v) for v in c["sqw"]) for idx_c, c in enumerate(curves_d))
+        y_top = 1.12 * max_shifted
+
+        def map_pd(wv: float, sv: float) -> tuple[float, float]:
+            xx = dx0 + (wv / max(1e-9, w_max)) * dw
+            yy = dy0 + dh - (min(y_top, max(0.0, sv)) / max(1e-9, y_top)) * dh
+            return xx, yy
+
+        for xv in (0.0, 0.7, 1.4, 2.1, 2.8, 3.5, 4.2):
+            if xv > w_max + 0.02:
+                continue
+            xx, _ = map_pd(xv, 0.0)
+            svg.append(f'<line x1="{xx:.1f}" y1="{dy0}" x2="{xx:.1f}" y2="{dy0 + dh}" stroke="#f1f5f9" stroke-width="1"/>')
+            svg.append(f'<text x="{xx - 8:.1f}" y="{dy0 + dh + 13:.1f}" fill="#475569" font-size="8.7">{xv:.1f}</text>')
+
+        svg.append(f'<rect x="{dx0}" y="{dy0}" width="{dw}" height="{dh}" fill="none" stroke="#94a3b8" stroke-width="1.1"/>')
+        svg.append(
+            f'<text x="{dx0 + 205:.1f}" y="{dy0 + dh + 26:.1f}" fill="#1e293b" font-size="9.6" font-weight="600">Frequency ω / |J_K|</text>'
+        )
+        svg.append(
+            f'<text x="{dx0 - 34:.1f}" y="{dy0 + 148:.1f}" fill="#1e293b" font-size="9.2" font-weight="600" '
+            f'transform="rotate(-90 {dx0 - 34:.1f} {dy0 + 148:.1f})">S_conn(q=0, ω; h)</text>'
+        )
+
+        pal_d = ["#0f766e", "#0284c7", "#d97706", "#b45309", "#7c3aed", "#be185d"]
+        for idx_c, c_rec in enumerate(curves_d):
+            boff = idx_c * y_step
+            col = pal_d[idx_c % len(pal_d)]
+            _, yb = map_pd(0.0, boff)
+            svg.append(f'<line x1="{dx0}" y1="{yb:.1f}" x2="{dx0 + dw}" y2="{yb:.1f}" stroke="#e2e8f0" stroke-dasharray="3 3" stroke-width="0.8"/>')
+            pts = [map_pd(omegas[i], boff + float(c_rec["sqw"][i])) for i in range(len(omegas))]
+            svg.append(f'<polyline fill="none" stroke="{col}" stroke-width="1.9" points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts) + '"/>')
+            xp, yp = map_pd(float(c_rec["peak_omega"]), boff + float(c_rec["peak_sqw"]))
+            svg.append(f'<circle cx="{xp:.1f}" cy="{yp:.1f}" r="2.5" fill="{col}"/>')
+            svg.append(
+                f'<rect x="{dx0 + 6:.1f}" y="{yb - 13:.1f}" width="128" height="11.5" rx="2.5" fill="#ffffff" opacity="0.84"/>'
+                f'<text x="{dx0 + 9:.1f}" y="{yb - 4:.1f}" fill="{col}" font-size="8.1" font-weight="700">'
+                f'h = {c_rec["h"]:.2f} (ω_pk = {c_rec["peak_omega"]:.2f})</text>'
+            )
+
+    # Bottom of Panel (d): High-precision Chi-Scaling Table across Chiral QSL & Intermediate QSL
+    all_cs = data.get("chi_scaling", [])
+    h_vals_cs = sorted({float(r["h"]) for r in all_cs if float(r["h"]) > 0.0})
+    h_a = h_vals_cs[0] if h_vals_cs else 0.22
+    h_b = h_vals_cs[-1] if len(h_vals_cs) >= 2 else h_a
+    tx0, ty0, tw, th = 700.0, 740.0, 604.0, 102.0
     svg.append(f'<rect x="{tx0}" y="{ty0}" width="{tw}" height="{th}" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>')
     svg.append(
-        f'<text x="{tx0 + 10}" y="{ty0 + 16}" fill="#0f172a" font-size="9.4" font-weight="700">'
-        "Bond-Dimension Scaling (3×3 Cylinder P = 18, h = 0.22 |J|)</text>"
+        f'<text x="{tx0 + 10}" y="{ty0 + 15}" fill="#0f172a" font-size="9.2" font-weight="700">'
+        f"Bond-Dimension Scaling on 3×3 Cylinder (P = 18): Chiral QSL (h = {h_a:.2f}) &amp; Intermediate QSL (h = {h_b:.2f})</text>"
     )
-    svg.append(f'<line x1="{tx0 + 6}" y1="{ty0 + 22}" x2="{tx0 + tw - 6}" y2="{ty0 + 22}" stroke="#e2e8f0" stroke-width="1"/>')
+    svg.append(f'<line x1="{tx0 + 6}" y1="{ty0 + 21}" x2="{tx0 + tw - 6}" y2="{ty0 + 21}" stroke="#e2e8f0" stroke-width="1"/>')
     svg.append(
-        f'<text x="{tx0 + 12}" y="{ty0 + 35}" fill="#475569" font-size="8.6" font-weight="700">χ</text>'
-        f'<text x="{tx0 + 62}" y="{ty0 + 35}" fill="#475569" font-size="8.6" font-weight="700">MPS |ΔE|/P</text>'
-        f'<text x="{tx0 + 152}" y="{ty0 + 35}" fill="#475569" font-size="8.6" font-weight="700">CAMPS |ΔE|/P</text>'
-        f'<text x="{tx0 + 248}" y="{ty0 + 35}" fill="#475569" font-size="8.6" font-weight="700">Gain</text>'
-        f'<text x="{tx0 + 306}" y="{ty0 + 35}" fill="#475569" font-size="8.6" font-weight="700">Time</text>'
+        f'<text x="{tx0 + 12}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">χ</text>'
+        f'<text x="{tx0 + 58}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">MPS |ΔE|/P ({h_a:.2f})</text>'
+        f'<text x="{tx0 + 168}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">CAMPS |ΔE|/P ({h_a:.2f})</text>'
+        f'<text x="{tx0 + 282}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">Gain</text>'
+        f'<text x="{tx0 + 340}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">MPS |ΔE|/P ({h_b:.2f})</text>'
+        f'<text x="{tx0 + 452}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">CAMPS |ΔE|/P ({h_b:.2f})</text>'
+        f'<text x="{tx0 + 562}" y="{ty0 + 33}" fill="#475569" font-size="8.3" font-weight="700">Gain</text>'
     )
-    rows_h22 = [r for r in data.get("chi_scaling", []) if abs(float(r["h"]) - 0.22) < 1e-6]
-    if len(rows_h22) > 4:
-        pick_idx = [0, len(rows_h22) // 3, (2 * len(rows_h22)) // 3, len(rows_h22) - 1]
-        rows_h22 = [rows_h22[i] for i in dict.fromkeys(pick_idx)]
-    for idx_r, rr in enumerate(rows_h22[:4]):
-        ry = ty0 + 51 + idx_r * 15
-        gain = float(rr["err_mps"]) / max(1e-15, float(rr["err_camps"]))
+    rows_a = {int(r["chi"]): r for r in all_cs if abs(float(r["h"]) - h_a) < 1e-6}
+    rows_b = {int(r["chi"]): r for r in all_cs if abs(float(r["h"]) - h_b) < 1e-6}
+    chis_avail = sorted(rows_a.keys())
+    if len(chis_avail) > 4:
+        picks = [chis_avail[1], chis_avail[3], chis_avail[-2], chis_avail[-1]]
+    else:
+        picks = chis_avail[:4]
+    for idx_r, cv in enumerate(picks):
+        ry = ty0 + 48 + idx_r * 13.5
+        ra = rows_a[cv]
+        rb = rows_b.get(cv, ra)
+        ga = float(ra["err_mps"]) / max(1e-15, float(ra["err_camps"]))
+        gb = float(rb["err_mps"]) / max(1e-15, float(rb["err_camps"]))
         svg.append(
-            f'<text x="{tx0 + 12}" y="{ry}" fill="#0f172a" font-size="8.6" font-weight="600">{rr["chi"]}</text>'
-            f'<text x="{tx0 + 62}" y="{ry}" fill="#dc2626" font-size="8.6">{rr["err_mps"]:.2e}</text>'
-            f'<text x="{tx0 + 152}" y="{ry}" fill="#4f46e5" font-size="8.6" font-weight="600">{rr["err_camps"]:.2e}</text>'
-            f'<text x="{tx0 + 248}" y="{ry}" fill="#0f766e" font-size="8.6" font-weight="700">{gain:.1f}x</text>'
-            f'<text x="{tx0 + 306}" y="{ry}" fill="#475569" font-size="8.6">{rr["time_camps_s"]:.2f}s</text>'
+            f'<text x="{tx0 + 12}" y="{ry:.1f}" fill="#0f172a" font-size="8.3" font-weight="700">{cv}</text>'
+            f'<text x="{tx0 + 58}" y="{ry:.1f}" fill="#dc2626" font-size="8.3">{ra["err_mps"]:.2e}</text>'
+            f'<text x="{tx0 + 168}" y="{ry:.1f}" fill="#4f46e5" font-size="8.3" font-weight="700">{ra["err_camps"]:.2e}</text>'
+            f'<text x="{tx0 + 282}" y="{ry:.1f}" fill="#0f766e" font-size="8.3" font-weight="700">{ga:.1f}x</text>'
+            f'<text x="{tx0 + 340}" y="{ry:.1f}" fill="#dc2626" font-size="8.3">{rb["err_mps"]:.2e}</text>'
+            f'<text x="{tx0 + 452}" y="{ry:.1f}" fill="#4f46e5" font-size="8.3" font-weight="700">{rb["err_camps"]:.2e}</text>'
+            f'<text x="{tx0 + 562}" y="{ry:.1f}" fill="#0f766e" font-size="8.3" font-weight="700">{gb:.1f}x</text>'
         )
 
     svg.append("</svg>")
@@ -533,9 +1007,9 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         tmp_svg = pathlib.Path(tmpdir) / "kitaev_magnetic_field_camps.svg"
         tmp_svg.write_text(svg_xml, encoding="utf-8")
         if rsvg is not None:
-            subprocess.run([rsvg, "-w", "2520", str(tmp_svg), "-o", str(out_png)], check=True)
+            subprocess.run([rsvg, "-w", "2680", str(tmp_svg), "-o", str(out_png)], check=True)
         elif qlmanage is not None:
-            subprocess.run([qlmanage, "-t", "-s", "2520", "-o", tmpdir, str(tmp_svg)], check=True)
+            subprocess.run([qlmanage, "-t", "-s", "2680", "-o", tmpdir, str(tmp_svg)], check=True)
             shutil.move(str(tmp_svg) + ".png", str(out_png))
         else:
             raise RuntimeError("Requires `rsvg-convert` or macOS `qlmanage` to rasterize PNG.")
@@ -558,7 +1032,8 @@ def main() -> None:
     if args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
     else:
-        data = run_benchmark_suite(quick=args.quick)
+        ckpt = None if args.quick else json_path
+        data = run_benchmark_suite(quick=args.quick, save_checkpoint_path=ckpt)
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         print(f"Saved {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)

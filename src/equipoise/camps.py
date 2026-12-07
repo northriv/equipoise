@@ -822,6 +822,8 @@ class CliffordAugmentedMPS:
         use_flux_init: bool = True,
         svd_cutoff: float = 1e-12,
         seed: int = 42,
+        init_clifford_gates: Sequence[CliffordGate] | None = None,
+        init_tensors: Sequence[np.ndarray] | None = None,
     ):
         if mode not in ("mps", "flux_mps", "camps"):
             raise ValueError("mode must be 'mps', 'flux_mps', or 'camps'")
@@ -834,18 +836,34 @@ class CliffordAugmentedMPS:
         self.use_flux_init = bool(use_flux_init) if mode == "camps" else (mode == "flux_mps")
         self.svd_cutoff = float(svd_cutoff)
         self.rng = np.random.default_rng(seed)
+        self._warm_started = (init_clifford_gates is not None) or (init_tensors is not None)
 
         self.h_eff = model.hamiltonian_pauli_table()
         self.clifford_gates: List[CliffordGate] = []
         self.flux_qubits: List[int] = []
 
-        if self.use_flux_init:
+        if init_clifford_gates is not None:
+            self.clifford_gates = list(init_clifford_gates)
+            self.h_eff.conjugate_gates_in_place(self.clifford_gates, adjoint=True)
+        elif self.use_flux_init:
             f_gates, f_qubits, _ = model.build_flux_disentangler()
             self.clifford_gates.extend(f_gates)
             self.flux_qubits = list(f_qubits)
             self.h_eff.conjugate_gates_in_place(f_gates, adjoint=True)
 
-        self.tensors: List[np.ndarray] = self._init_right_canonical_mps()
+        if init_tensors is not None:
+            raw = [np.array(t, dtype=np.complex128, copy=True) for t in init_tensors]
+            for q in range(self.P - 1, 0, -1):
+                dl, _, dr = raw[q].shape
+                mat = raw[q].reshape(dl, 2 * dr)
+                u, s, vh = np.linalg.svd(mat, full_matrices=False)
+                rk = len(s)
+                raw[q] = vh[:rk].reshape(rk, 2, dr)
+                raw[q - 1] = np.tensordot(raw[q - 1], u[:, :rk] * s[None, :rk], axes=([2], [0]))
+            raw[0] /= float(np.linalg.norm(raw[0]))
+            self.tensors = raw
+        else:
+            self.tensors = self._init_right_canonical_mps()
         self.bond_entropies = np.zeros(self.P - 1, dtype=np.float64)
         self.energy: float = float("nan")
         self.disentangle_moves: int = 0
@@ -1162,7 +1180,9 @@ class CliffordAugmentedMPS:
         j_scale = max(1e-9, (abs(self.model.jx) + abs(self.model.jy) + abs(self.model.jz)) / 3.0)
         h_mag = math.sqrt(self.model.hx ** 2 + self.model.hy ** 2 + self.model.hz ** 2)
         lieb_warmup = (
-            self.use_flux_init
+            (not self._warm_started)
+            and bool(getattr(self.model, "allow_lieb_warmup", True))
+            and self.use_flux_init
             and total_sweeps >= 2
             and (self.model.l1 >= 3 or self.model.l2 >= 3)
             and (h_mag <= 0.55 * j_scale)

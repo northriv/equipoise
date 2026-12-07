@@ -1348,7 +1348,7 @@ private:
                         w.noalias() -= V.leftCols(j + 1) * ov;
                     }
                     double bj = w.norm();
-                    if (bj < 1e-13 || j >= 4) {
+                    if (bj < 1e-13 || j >= 4 || j == m_st - 1) {
                         Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(j + 1, j + 1);
                         for (int r = 0; r <= j; ++r) tm(r, r) = al[r];
                         for (int r = 0; r < j; ++r) {

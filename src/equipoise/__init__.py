@@ -13,6 +13,15 @@ from .camps import (
     apply_clifford_gates_statevector,
     build_stabilizer_disentangler,
 )
+from .jkgamma import (
+    CRYST_TO_CUBIC_MATRIX,
+    JKGammaJ3Honeycomb,
+    field_cryst_to_cubic,
+    run_jkgamma_camps,
+    stabilizer_renyi_entropy_exact_statevector,
+    stabilizer_renyi_entropy_mps_markov,
+    uniaxial_g_tensor_cubic,
+)
 from .clifford import (
     SymplecticCliffordSimulator,
     affine_flag_born_pin,
@@ -65,4 +74,11 @@ __all__ = [
     "build_stabilizer_disentangler",
     "KitaevMagneticHoneycomb",
     "CliffordAugmentedMPS",
+    "CRYST_TO_CUBIC_MATRIX",
+    "uniaxial_g_tensor_cubic",
+    "field_cryst_to_cubic",
+    "JKGammaJ3Honeycomb",
+    "run_jkgamma_camps",
+    "stabilizer_renyi_entropy_exact_statevector",
+    "stabilizer_renyi_entropy_mps_markov",
 ]

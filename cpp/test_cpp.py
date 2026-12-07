@@ -414,6 +414,97 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertGreaterEqual(int(st1["bytes_reserved"]), 32 * 1024 * 1024)
         cpp.kame_pool_trim()
 
+    def test_jkgamma_j3_16_and_18_spin_camps_vs_lanczos_ed(self):
+        from equipoise import JKGammaJ3Honeycomb, field_cryst_to_cubic, uniaxial_g_tensor_cubic
+
+        g_aniso = uniaxial_g_tensor_cubic(g_ab=2.3, g_c=1.4)
+        b_tilt = np.array(field_cryst_to_cubic(0.28, theta_deg=42.0, phi_deg=25.0), dtype=np.float64)
+
+        # 1. Exact Python <-> C++ parity on 3x2 (P = 12) tilted-field J-K-Gamma-J3 model + S(q, omega)
+        py12 = JKGammaJ3Honeycomb(
+            3, 2, J=-0.20, K=1.0, Gamma=0.25, J3=0.18, B_field=b_tilt, g_tensor=g_aniso, bc_x="open", bc_y="periodic"
+        )
+        cpp12 = cpp.JKGammaJ3CampsCpp(3, 2, -0.20, 1.0, 0.25, 0.18, b_tilt, g_aniso, 1.0, False, True)
+        ed_py12 = py12.exact_lanczos_ed(compute_gap=True, compute_magic=False)
+        ed_cpp12 = cpp12.exact_lanczos_ed(compute_gap=True)
+        self.assertAlmostEqual(float(ed_py12["energy"]), float(ed_cpp12["energy"]), places=10)
+        self.assertAlmostEqual(float(ed_py12["gap"]), float(ed_cpp12["gap"]), places=8)
+        self.assertAlmostEqual(float(ed_py12["s_neel_conn"]), float(ed_cpp12["s_neel_conn"]), places=9)
+        self.assertTrue(np.allclose(ed_py12["s_zigzag_conn_xyz"], ed_cpp12["s_zigzag_conn_xyz"], atol=1e-9))
+        self.assertAlmostEqual(float(ed_py12["mean_flux"]), float(ed_cpp12["mean_flux"]), places=9)
+        self.assertAlmostEqual(float(ed_py12["nn_flux_corr"]), float(ed_cpp12["nn_flux_corr"]), places=9)
+
+        w_grid = np.linspace(0.0, 3.0, 61)
+        dyn_py = py12.dynamical_structure_factor_ed(w_grid, pattern="neel", eta=0.06, ed_result=ed_py12)
+        dyn_cpp = cpp12.dynamical_structure_factor_ed(w_grid, pattern_id=0, eta=0.06)
+        self.assertAlmostEqual(float(dyn_py["static_sum_rule"]), float(dyn_cpp["static_sum_rule"]), places=9)
+        self.assertTrue(np.allclose(dyn_py["sqw"], dyn_cpp["sqw"], rtol=1e-4, atol=5e-4))
+
+        # 2. 16-Spin (4x2 cylinder, P = 16, zigzag-commensurate!) CAMPS vs 2^16 Lanczos ED
+        cpp16 = cpp.JKGammaJ3CampsCpp(4, 2, -0.40, 1.0, 0.20, 0.40, b_tilt, g_aniso, 1.0, False, True)
+        ed16 = cpp16.exact_lanczos_ed(compute_gap=True)
+        cam16 = cpp16.run_camps(
+            chi_max=28, n_sweeps=11, mode=1, polish_sweeps=2, seed=42, n_trials=2, compute_variance=True, compute_magic=True
+        )
+        self.assertGreater(float(ed16["s_zigzag_conn_max"]), float(ed16["s_neel_conn"]))
+        self.assertLess(abs(float(cam16["energy"]) - float(ed16["energy"])) / 16.0, 2e-4)
+        self.assertGreaterEqual(float(cam16["energy"]), float(ed16["energy"]) - 1e-11)
+        self.assertAlmostEqual(float(cam16["s_zigzag_conn_max"]), float(ed16["s_zigzag_conn_max"]), delta=2.5e-2)
+        self.assertAlmostEqual(float(cam16["mean_flux"]), float(ed16["mean_flux"]), delta=2.5e-2)
+        self.assertGreater(float(cam16["magic_m2"]), 0.2)
+
+        # 2b. Complex-state C++ magic M_2 parity against exact statevector M_2 + chi_max=1 & lanczos_iter=3 audit guards
+        py8 = JKGammaJ3Honeycomb(
+            2, 2, J=-0.20, K=1.0, Gamma=0.45, J3=0.15, B_field=(0.21, 0.37, -0.19), bc_x="periodic", bc_y="periodic"
+        )
+        cpp8 = cpp.JKGammaJ3CampsCpp(
+            2, 2, -0.20, 1.0, 0.45, 0.15, np.array([0.21, 0.37, -0.19]), np.eye(3), 1.0, True, True
+        )
+        ed8_py = py8.exact_lanczos_ed(compute_gap=True, compute_magic=True)
+        cam8_cpp = cpp8.run_camps(
+            chi_max=16, n_sweeps=10, mode=2, seed=42, compute_variance=True, compute_gap=True, compute_magic=True, magic_samples=6000
+        )
+        self.assertAlmostEqual(float(cam8_cpp["energy"]), float(ed8_py["energy"]), places=10)
+        self.assertAlmostEqual(float(cam8_cpp["gap"]), float(ed8_py["gap"]), places=5)
+        self.assertAlmostEqual(float(cam8_cpp["magic_m2"]), float(ed8_py["magic_m2"]), delta=0.05)
+        chi1_cpp = cpp8.run_camps(chi_max=1, n_sweeps=6, mode=0, seed=42, compute_variance=True)
+        self.assertGreaterEqual(float(chi1_cpp["energy"]), float(ed8_py["energy"]) - 1e-12)
+        l3_cpp = cpp8.run_camps(chi_max=8, n_sweeps=4, mode=0, lanczos_iter=3, seed=42, compute_gap=True)
+        self.assertLess(float(l3_cpp["energy"]), -2.5)
+        self.assertTrue(np.isfinite(float(l3_cpp["first_excited_energy"])))
+
+        # 3. Milestone 1: 18-Spin (3x3 cylinder, P = 18) Néel + Kitaev J-K-Gamma-J3 + B CAMPS vs 2^18 Lanczos ED
+        b_18 = np.array(field_cryst_to_cubic(0.24, theta_deg=25.0, phi_deg=15.0), dtype=np.float64)
+        cpp18 = cpp.JKGammaJ3CampsCpp(3, 3, 0.45, 1.0, 0.15, 0.10, b_18, g_aniso, 1.0, False, True)
+        ed18 = cpp18.exact_lanczos_ed(compute_gap=True, max_iter=200, tol=1e-11)
+        mps18 = cpp18.run_camps(chi_max=24, n_sweeps=11, mode=0, polish_sweeps=2, seed=77, n_trials=2, compute_variance=True)
+        cam18 = cpp18.run_camps(
+            chi_max=32, n_sweeps=12, mode=1, polish_sweeps=3, seed=77, n_trials=3, compute_variance=True, compute_gap=True
+        )
+        self.assertGreater(float(ed18["s_neel_conn"]), float(ed18["s_zigzag_conn_max"]))
+        self.assertLess(abs(float(cam18["energy"]) - float(ed18["energy"])) / 18.0, 1.5e-4)
+        self.assertLess(abs(float(cam18["energy"]) - float(ed18["energy"])), abs(float(mps18["energy"]) - float(ed18["energy"])))
+        self.assertAlmostEqual(float(cam18["m_neel"]), float(ed18["m_neel"]), delta=1.2e-2)
+        self.assertAlmostEqual(float(cam18["s_neel_conn"]), float(ed18["s_neel_conn"]), delta=4.0e-2)
+        self.assertAlmostEqual(float(cam18["mean_flux"]), float(ed18["mean_flux"]), delta=2.0e-2)
+        self.assertAlmostEqual(float(cam18["nn_flux_corr"]), float(ed18["nn_flux_corr"]), delta=2.5e-2)
+        self.assertLess(float(cam18["excited_overlap"]), 1e-3)
+
+        # 4. Bidirectional cooperative kamestm scan across 4 magnetic-field magnitudes
+        b_list = np.vstack([field_cryst_to_cubic(bm, theta_deg=25.0, phi_deg=15.0) for bm in (0.0, 0.15, 0.30, 0.45)])
+        scan0 = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+            l1=3, l2=2, J=0.40, K=1.0, Gamma=0.15, J3=0.10, B_fields=b_list, g_tensor=g_aniso,
+            mu_b=1.0, periodic_x=False, periodic_y=True, chi_max=18, n_sweeps=8, mode=1,
+            n_trials=2, coop_rounds=0, compute_variance=True, seed=55
+        )
+        scan1 = cpp.JKGammaJ3CampsCpp.scan_field_stm(
+            l1=3, l2=2, J=0.40, K=1.0, Gamma=0.15, J3=0.10, B_fields=b_list, g_tensor=g_aniso,
+            mu_b=1.0, periodic_x=False, periodic_y=True, chi_max=18, n_sweeps=8, mode=1,
+            n_trials=2, coop_rounds=1, compute_variance=True, seed=55
+        )
+        self.assertGreaterEqual(int(scan1["stm_commits"]), 4)
+        self.assertTrue(np.all(scan1["energies"] <= scan0["energies"] + 1e-11))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

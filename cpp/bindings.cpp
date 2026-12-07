@@ -12,6 +12,7 @@
 
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
+#include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
 #include "statevector_eigen.hpp"
@@ -43,6 +44,46 @@ py::dict camps_result_to_py_dict(const CampsRunResultCpp& r) {
     d["num_clifford_gates"] = r.num_clifford_gates;
     d["disentangle_moves"] = r.disentangle_moves;
     d["max_bond_dim_used"] = r.max_bond_dim_used;
+    return d;
+}
+
+py::dict jkgamma_obs_to_py_dict(const JKGammaObservablesCpp& r) {
+    py::dict d;
+    d["energy"] = r.energy;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["first_excited_energy"] = r.first_excited_energy;
+    d["gap"] = r.gap;
+    d["excited_overlap"] = r.excited_overlap;
+    d["energy_variance"] = r.energy_variance;
+    d["magic_m2"] = r.magic_m2;
+    d["local_spins"] = r.local_spins;
+    d["magnetization"] = r.magnetization;
+    d["mag_parallel"] = r.mag_parallel;
+    d["mag_c_star"] = r.mag_c_star;
+    d["spin_corr"] = r.spin_corr;
+    d["spin_corr_conn"] = r.spin_corr_conn;
+    d["s_neel"] = r.s_neel;
+    d["s_neel_conn"] = r.s_neel_conn;
+    d["m_neel"] = r.m_neel;
+    d["s_zigzag_xyz"] = r.s_zigzag_xyz;
+    d["s_zigzag_conn_xyz"] = r.s_zigzag_conn_xyz;
+    d["s_zigzag_max"] = r.s_zigzag_max;
+    d["s_zigzag_conn_max"] = r.s_zigzag_conn_max;
+    d["m_zigzag"] = r.m_zigzag;
+    d["plaquette_fluxes"] = r.plaquette_fluxes;
+    d["mean_flux"] = r.mean_flux;
+    d["flux_corr"] = r.flux_corr;
+    d["flux_corr_conn"] = r.flux_corr_conn;
+    d["nn_flux_corr"] = r.nn_flux_corr;
+    d["nn_flux_corr_conn"] = r.nn_flux_corr_conn;
+    d["sweep_energies"] = r.sweep_energies;
+    d["bond_entropies"] = r.bond_entropies;
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["max_entropy"] = r.max_entropy;
+    d["num_clifford_gates"] = r.num_clifford_gates;
+    d["disentangle_moves"] = r.disentangle_moves;
+    d["max_bond_dim_used"] = r.max_bond_dim_used;
+    d["elapsed_s"] = r.elapsed_s;
     return d;
 }
 
@@ -772,6 +813,241 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("tol") = 1e-9,
             py::arg("n_trials") = 2,
             py::arg("coop_rounds") = 1,
+            py::arg("seed") = 42ULL
+        );
+
+    py::class_<JKGammaJ3CampsCpp, std::shared_ptr<JKGammaJ3CampsCpp>>(m, "JKGammaJ3CampsCpp")
+        .def(
+            py::init([](
+                int l1,
+                int l2,
+                double J,
+                double K,
+                double Gamma,
+                double J3,
+                const Eigen::Vector3d& B_field,
+                const Eigen::Matrix3d& g_tensor,
+                double mu_b,
+                bool periodic_x,
+                bool periodic_y
+            ) {
+                return kame_make_shared<JKGammaJ3CampsCpp>(
+                    l1, l2, J, K, Gamma, J3, B_field, g_tensor, mu_b, periodic_x, periodic_y
+                );
+            }),
+            py::arg("l1") = 3,
+            py::arg("l2") = 3,
+            py::arg("J") = 0.0,
+            py::arg("K") = 1.0,
+            py::arg("Gamma") = 0.0,
+            py::arg("J3") = 0.0,
+            py::arg("B_field") = Eigen::Vector3d::Zero(),
+            py::arg("g_tensor") = Eigen::Matrix3d::Identity(),
+            py::arg("mu_b") = 1.0,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = true
+        )
+        .def_property_readonly("P", &JKGammaJ3CampsCpp::P)
+        .def("site_index", &JKGammaJ3CampsCpp::site_index, py::arg("r1"), py::arg("r2"), py::arg("sub"))
+        .def("zero_field_majorana_ground_energy", &JKGammaJ3CampsCpp::zero_field_majorana_ground_energy)
+        .def(
+            "exact_lanczos_ed",
+            [](const JKGammaJ3CampsCpp& self, bool compute_gap, int max_iter, double tol, uint64_t seed) {
+                JKGammaObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_lanczos_ed(compute_gap, max_iter, tol, seed);
+                }
+                return jkgamma_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("max_iter") = 220,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "dynamical_structure_factor_ed",
+            [](
+                const JKGammaJ3CampsCpp& self,
+                const Eigen::Ref<const Eigen::VectorXd>& omegas,
+                int pattern_id,
+                double qx,
+                double qy,
+                double eta,
+                int n_krylov,
+                int max_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                Eigen::VectorXd sqw_tot;
+                Eigen::MatrixXd sqw_xyz;
+                double sum_rule = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(sqw_tot, sqw_xyz, sum_rule) = self.dynamical_structure_factor_ed(
+                        omegas, pattern_id, qx, qy, eta, n_krylov, max_iter, tol, seed
+                    );
+                }
+                py::dict d;
+                d["omegas"] = Eigen::VectorXd(omegas);
+                d["sqw"] = sqw_tot;
+                d["sqw_xyz"] = sqw_xyz;
+                d["static_sum_rule"] = sum_rule;
+                return d;
+            },
+            py::arg("omegas"),
+            py::arg("pattern_id") = 0,
+            py::arg("qx") = 0.0,
+            py::arg("qy") = 0.0,
+            py::arg("eta") = 0.05,
+            py::arg("n_krylov") = 80,
+            py::arg("max_iter") = 200,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](
+                const JKGammaJ3CampsCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials,
+                bool compute_variance,
+                bool compute_gap,
+                bool compute_magic,
+                int magic_samples
+            ) {
+                JKGammaObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol, seed, n_trials,
+                        compute_variance, compute_gap, compute_magic, magic_samples
+                    );
+                }
+                return jkgamma_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("compute_gap") = false,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048
+        )
+        .def_static(
+            "scan_field_stm",
+            [](
+                int l1,
+                int l2,
+                double J,
+                double K,
+                double Gamma,
+                double J3,
+                const Eigen::Ref<const Eigen::MatrixXd>& B_fields,
+                const Eigen::Matrix3d& g_tensor,
+                double mu_b,
+                bool periodic_x,
+                bool periodic_y,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                bool compute_gap,
+                bool compute_magic,
+                int magic_samples,
+                uint64_t seed
+            ) {
+                std::vector<JKGammaObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) = JKGammaJ3CampsCpp::scan_field_stm(
+                        l1, l2, J, K, Gamma, J3, B_fields, g_tensor, mu_b, periodic_x, periodic_y,
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol, n_trials, coop_rounds,
+                        compute_variance, compute_gap, compute_magic, magic_samples, seed
+                    );
+                }
+                const int n_b = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_b), energies_ps(n_b), variances(n_b), gaps(n_b), magic(n_b);
+                Eigen::VectorXd s_neel(n_b), m_neel(n_b), s_zz(n_b), m_zz(n_b), flux(n_b), nn_ff(n_b), s_half(n_b);
+                py::list py_res;
+                for (int i = 0; i < n_b; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    variances(i) = ri.energy_variance;
+                    gaps(i) = ri.gap;
+                    magic(i) = ri.magic_m2;
+                    s_neel(i) = ri.s_neel_conn;
+                    m_neel(i) = ri.m_neel;
+                    s_zz(i) = ri.s_zigzag_conn_max;
+                    m_zz(i) = ri.m_zigzag;
+                    flux(i) = ri.mean_flux;
+                    nn_ff(i) = ri.nn_flux_corr;
+                    s_half(i) = ri.half_cut_entropy;
+                    py_res.append(jkgamma_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["B_fields"] = Eigen::MatrixXd(B_fields);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["energy_variances"] = variances;
+                out["gaps"] = gaps;
+                out["magic_m2"] = magic;
+                out["s_neel_conn"] = s_neel;
+                out["m_neel"] = m_neel;
+                out["s_zigzag_conn_max"] = s_zz;
+                out["m_zigzag"] = m_zz;
+                out["mean_fluxes"] = flux;
+                out["nn_flux_corrs"] = nn_ff;
+                out["mps_half_cut_entropies"] = s_half;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("l1") = 3,
+            py::arg("l2") = 3,
+            py::arg("J") = 0.0,
+            py::arg("K") = 1.0,
+            py::arg("Gamma") = 0.0,
+            py::arg("J3") = 0.0,
+            py::arg("B_fields"),
+            py::arg("g_tensor") = Eigen::Matrix3d::Identity(),
+            py::arg("mu_b") = 1.0,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = true,
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("compute_gap") = false,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
             py::arg("seed") = 42ULL
         );
 }
