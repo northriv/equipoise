@@ -380,5 +380,38 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("t"),
             py::arg("open_r2") = false,
             py::arg("vacancy_r1") = -1
+        )
+        .def(
+            "thermodynamics_qmc_parallel",
+            [](
+                const KitaevHoneycombCpp& self,
+                const Eigen::Ref<const Eigen::VectorXd>& temperatures,
+                int n_therm,
+                int n_sweeps,
+                int swap_interval,
+                uint64_t seed
+            ) {
+                Eigen::VectorXd t_out, e_out, cv_out, s_out, sf_out, w_out;
+                int64_t total_evals = 0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(t_out, e_out, cv_out, s_out, sf_out, w_out, total_evals) =
+                        self.thermodynamics_qmc_parallel(temperatures, n_therm, n_sweeps, swap_interval, seed);
+                }
+                py::dict res;
+                res["temperatures"] = t_out;
+                res["energy_per_spin"] = e_out;
+                res["specific_heat_per_spin"] = cv_out;
+                res["entropy_per_spin"] = s_out;
+                res["itinerant_entropy_per_spin"] = sf_out;
+                res["mean_flux"] = w_out;
+                res["total_eigen_evals"] = total_evals;
+                return res;
+            },
+            py::arg("temperatures"),
+            py::arg("n_therm") = 120,
+            py::arg("n_sweeps") = 300,
+            py::arg("swap_interval") = 2,
+            py::arg("seed") = 42ULL
         );
 }

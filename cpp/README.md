@@ -11,7 +11,7 @@ Standalone C++20 + `Eigen` (`pybind11`) implementation of the `Equipoise` kernel
   - Direct `O(k P^2 / 64)` transvection Pauli conjugation & multi-core **Global Clifford Classical Shadows** (`classical_shadow_batch_seeded`, releasing the Python GIL via Apple GCD / `std::thread`).
 - **Large-Scale Kitaev Topological Kernels (`kitaev_eigen.hpp`)**:
   - `ToricCodeCpp`: $O(P\alpha(P))$ flat spanning-forest Born pinning (`P = 1,000,000` spins on a `500 × 1,000` torus in ~58 ms, bit-for-bit identical to Python).
-  - `KitaevHoneycombCpp`: `Eigen::SimplicialLDLT` shift-invert + warm-started subspace Kato parallel transport (`48 × 48` / `P = 4,608` microscopic 4-vortex non-Abelian Ising braiding with Apple GCD leg parallelization), plus ARM64 NEON `vfmaq_f64` ELLPACK-9 Bessel–Chebyshev real-time Majorana propagation (`P = 100,000` spins in ~28 ms).
+  - `KitaevHoneycombCpp`: `Eigen::SimplicialLDLT` shift-invert + warm-started subspace Kato parallel transport (`48 × 48` / `P = 4,608` microscopic 4-vortex non-Abelian Ising braiding with Apple GCD leg parallelization), multi-core GCD replica-exchange Majorana QMC with `O(1)` 4-entry bipartite `G = MᵀM` rank updates (`8 × 8` / `P = 128` at 141k–367k eigensolves/sec, `26x` faster than Python), plus ARM64 NEON `vfmaq_f64` ELLPACK-9 Bessel–Chebyshev real-time Majorana propagation (`P = 100,000` spins in ~28 ms).
 - **4-Wide SIMD `FiniteUnitaryMeshCpp` (`versor_eigen.hpp`)**:
   - ARM64 NEON `uint32x4_t` branchless Mersenne reduction `(v & 0x1FFF) + (v >> 13)` across mode pairs and in-place 2D Walsh–Hadamard Hermitian lift.
   - Also includes C++ `naive_sl2_unrank_flat` / `naive_sl2_rank_flat` alongside `VersorEngineCpp` for direct C++-to-C++ comparison.

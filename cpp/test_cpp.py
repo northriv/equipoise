@@ -224,6 +224,19 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         vt = hc_20k.propagate_majorana_chebyshev(v0, 6.0, True, 14)
         self.assertAlmostEqual(float(np.linalg.norm(vt)), 1.0, places=11)
 
+        # Multi-core GCD parallel Majorana QMC thermodynamics parity with Python exact unprojected reference
+        hc_small_py = KitaevHoneycombModel(2, 3, jx=1.0, jy=0.8, jz=1.2, kappa=0.0)
+        hc_small_c = cpp.KitaevHoneycombCpp(2, 3, 1.0, 0.8, 1.2, 0.0)
+        t_qmc = np.geomspace(0.03, 12.0, 14)
+        ref_u = hc_small_py.thermodynamics_exact_sectors(t_qmc, parity_projection=False)
+        res_c = hc_small_c.thermodynamics_qmc_parallel(t_qmc, n_therm=80, n_sweeps=260, swap_interval=2, seed=2026)
+        self.assertLess(float(np.max(np.abs(res_c["energy_per_spin"] - ref_u["energy_per_spin"]))), 0.025)
+        self.assertAlmostEqual(float(res_c["entropy_per_spin"][-1]) / np.log(2.0), 1.0, delta=0.02)
+
+        hc_6x6 = cpp.KitaevHoneycombCpp(6, 6, 1.0, 1.0, 1.0, 0.0)
+        res_6x6 = hc_6x6.thermodynamics_qmc_parallel(np.geomspace(0.02, 12.0, 16), n_therm=40, n_sweeps=100, swap_interval=2, seed=7)
+        self.assertGreater(float(res_6x6["mean_flux"][0]), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -663,6 +663,406 @@ public:
         return out;
     }
 
+    // Sign-problem-free Nasu-Udagawa-Motome Finite-Temperature Majorana QMC with:
+    //   1. Co-tree Z_2 gauge fixing (N_cell + 1 independent bonds, zero gauge drift),
+    //   2. Real half-sized (P/2) x (P/2) bipartite G = M^T M solver with O(1) 4-entry rank update when kappa == 0
+    //      (and general real symmetric K^T K solver when kappa != 0),
+    //   3. Multi-core Apple GCD / std::thread Parallel Tempering (Replica Exchange) across all N_T temperatures.
+    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t> thermodynamics_qmc_parallel(
+        const Eigen::Ref<const VectorXd>& temps_in,
+        int n_therm = 120,
+        int n_sweeps = 300,
+        int swap_interval = 2,
+        uint64_t seed = 42
+    ) const {
+        const int n_t = static_cast<int>(temps_in.size());
+        if (n_t < 2) {
+            throw std::invalid_argument("temperatures must contain at least 2 positive values");
+        }
+        for (int k = 0; k < n_t; ++k) {
+            if (!(temps_in(k) > 0.0)) {
+                throw std::invalid_argument("all temperatures must be strictly positive");
+            }
+        }
+        if (n_therm < 0 || n_sweeps < 1) {
+            throw std::invalid_argument("Require n_therm >= 0 and n_sweeps >= 1");
+        }
+        if (P_ > 1024) {
+            throw std::invalid_argument("Dense O(N^3) per-bond Majorana QMC requires P <= 1,024");
+        }
+
+        std::vector<int> ord(static_cast<size_t>(n_t));
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return temps_in(a) < temps_in(b); });
+
+        VectorXd t_sorted(n_t);
+        VectorXd betas(n_t);
+        for (int k = 0; k < n_t; ++k) {
+            t_sorted(k) = temps_in(ord[static_cast<size_t>(k)]);
+            betas(k) = 1.0 / t_sorted(k);
+        }
+
+        const int n_cell = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+
+        // Spanning-tree Z_2 gauge fixing -> N_cell + 1 co-tree bonds
+        std::vector<int> parent(static_cast<size_t>(P_));
+        std::iota(parent.begin(), parent.end(), 0);
+        auto find_root = [&](int x) {
+            while (parent[static_cast<size_t>(x)] != x) {
+                parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+                x = parent[static_cast<size_t>(x)];
+            }
+            return x;
+        };
+        std::vector<int> cotree;
+        cotree.reserve(static_cast<size_t>(n_cell + 2));
+        for (int b_id = 0; b_id < n_bonds; ++b_id) {
+            const int ra = find_root(bonds_[static_cast<size_t>(b_id)].a);
+            const int rb = find_root(bonds_[static_cast<size_t>(b_id)].b);
+            if (ra != rb) {
+                parent[static_cast<size_t>(ra)] = rb;
+            } else {
+                cotree.push_back(b_id);
+            }
+        }
+        const int n_co = static_cast<int>(cotree.size());
+
+        // Precompute B-column neighbors of each A-row for O(1) symmetric G = M^T M update
+        std::vector<std::array<int, 3>> a_cols(static_cast<size_t>(n_cell), {-1, -1, -1});
+        for (int r_a = 0; r_a < n_cell; ++r_a) {
+            const int a_site = 2 * r_a;
+            for (int ci = 0; ci < 3; ++ci) {
+                const int b_id = bond_lookup_[static_cast<size_t>(a_site * 3 + ci)];
+                if (b_id >= 0) {
+                    a_cols[static_cast<size_t>(r_a)][static_cast<size_t>(ci)] = bonds_[static_cast<size_t>(b_id)].b / 2;
+                }
+            }
+        }
+
+        // Precompute the 6 bond indices around each hexagonal plaquette for <W_p>(T)
+        std::vector<std::array<int, 6>> plaq_bonds(static_cast<size_t>(n_cell));
+        for (int r1 = 0; r1 < l1_; ++r1) {
+            for (int r2 = 0; r2 < l2_; ++r2) {
+                const size_t pid = static_cast<size_t>(r1 * l2_ + r2);
+                plaq_bonds[pid] = {
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 1)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 1)],
+                };
+            }
+        }
+
+        const bool bipartite = (std::abs(kappa_) < 1e-15);
+
+        auto eval_log_zf = [](const VectorXd& eps, double beta) noexcept -> double {
+            double acc = 0.0;
+            for (Eigen::Index m = 0; m < eps.size(); ++m) {
+                const double be = beta * eps(m);
+                acc += be + std::log1p(std::exp(-2.0 * be));
+            }
+            return acc;
+        };
+
+        struct ReplicaState {
+            VectorXd u;
+            MatrixXd M;
+            MatrixXd G;
+            VectorXd eps;
+            double log_zf = 0.0;
+        };
+
+        auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
+        auto solvers_holder = std::make_unique<std::vector<Eigen::SelfAdjointEigenSolver<MatrixXd>>>();
+        solvers_holder->reserve(static_cast<size_t>(n_t));
+        auto rngs_holder = std::make_unique<std::vector<std::mt19937_64>>();
+        rngs_holder->reserve(static_cast<size_t>(n_t));
+
+        for (int k = 0; k < n_t; ++k) {
+            solvers_holder->emplace_back(bipartite ? n_cell : P_);
+            rngs_holder->emplace_back(seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(k + 1)));
+        }
+
+        auto build_full_spectrum = [&](ReplicaState& st, Eigen::SelfAdjointEigenSolver<MatrixXd>& solver) {
+            if (bipartite) {
+                st.M.setZero(n_cell, n_cell);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    st.M(bd.a / 2, bd.b / 2) += bd.j * st.u(b_id);
+                }
+                st.G.noalias() = st.M.transpose() * st.M;
+                solver.compute(st.G, Eigen::EigenvaluesOnly);
+                const auto& ev = solver.eigenvalues();
+                st.eps.resize(n_cell);
+                for (int m = 0; m < n_cell; ++m) {
+                    st.eps(m) = std::sqrt(std::max(0.0, ev(m)));
+                }
+            } else {
+                MatrixXd K = MatrixXd::Zero(P_, P_);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    const double val = bd.j * st.u(b_id);
+                    K(bd.a, bd.b) += val;
+                    K(bd.b, bd.a) -= val;
+                }
+                for (const auto& nnn : nnn_terms_) {
+                    const double val = kappa_ * st.u(nnn.e1) * st.u(nnn.e2);
+                    K(nnn.i, nnn.k) += val;
+                    K(nnn.k, nnn.i) -= val;
+                }
+                st.G.noalias() = K.transpose() * K;
+                solver.compute(st.G, Eigen::EigenvaluesOnly);
+                const auto& ev = solver.eigenvalues();
+                st.eps.resize(n_cell);
+                for (int m = 0; m < n_cell; ++m) {
+                    st.eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
+                }
+            }
+        };
+
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        for (int k = 0; k < n_t; ++k) {
+            auto& st = (*reps_holder)[static_cast<size_t>(k)];
+            auto& gen = (*rngs_holder)[static_cast<size_t>(k)];
+            st.u = VectorXd::Ones(n_bonds);
+            const double frac = static_cast<double>(k) / static_cast<double>(std::max(n_t - 1, 1));
+            const double p_flip = 0.5 * frac * frac;
+            if (p_flip > 0.0) {
+                for (int b_id : cotree) {
+                    if (udist(gen) < p_flip) st.u(b_id) = -1.0;
+                }
+            }
+            build_full_spectrum(st, (*solvers_holder)[static_cast<size_t>(k)]);
+            st.log_zf = eval_log_zf(st.eps, betas(k));
+        }
+
+        VectorXd sum_e = VectorXd::Zero(n_t);
+        VectorXd sum_e2 = VectorXd::Zero(n_t);
+        VectorXd sum_cdiag = VectorXd::Zero(n_t);
+        VectorXd sum_sf = VectorXd::Zero(n_t);
+        VectorXd sum_w = VectorXd::Zero(n_t);
+
+        const int total_sweeps = n_therm + n_sweeps;
+        const int chunk = (swap_interval > 0) ? swap_interval : total_sweeps;
+        std::mt19937_64 swap_rng(seed ^ 0xD1B54A32D192ED03ULL);
+
+        ReplicaState* reps_ptr = reps_holder->data();
+        Eigen::SelfAdjointEigenSolver<MatrixXd>* solvers_ptr = solvers_holder->data();
+        std::mt19937_64* rngs_ptr = rngs_holder->data();
+        const int* cotree_ptr = cotree.data();
+        const BondInfo* bonds_ptr = bonds_.data();
+        const std::array<int, 3>* a_cols_ptr = a_cols.data();
+        const std::array<int, 6>* plaq_ptr = plaq_bonds.data();
+        const double* betas_ptr = betas.data();
+        double* sum_e_ptr = sum_e.data();
+        double* sum_e2_ptr = sum_e2.data();
+        double* sum_cdiag_ptr = sum_cdiag.data();
+        double* sum_sf_ptr = sum_sf.data();
+        double* sum_w_ptr = sum_w.data();
+
+        int sw_base = 0;
+        int swap_step = 0;
+        while (sw_base < total_sweeps) {
+            const int sw_end = std::min(total_sweeps, sw_base + chunk);
+
+            auto worker = [&](size_t k_idx) {
+                ReplicaState& st = reps_ptr[k_idx];
+                auto& solver = solvers_ptr[k_idx];
+                auto& gen = rngs_ptr[k_idx];
+                const double beta_k = betas_ptr[k_idx];
+                std::uniform_real_distribution<double> uni(1e-300, 1.0);
+                std::vector<int> perm(cotree_ptr, cotree_ptr + n_co);
+                VectorXd cand_eps(n_cell);
+
+                for (int sw = sw_base; sw < sw_end; ++sw) {
+                    std::shuffle(perm.begin(), perm.end(), gen);
+                    if (bipartite && (sw % 64 == 63)) {
+                        st.G.noalias() = st.M.transpose() * st.M;
+                    }
+
+                    for (int ci = 0; ci < n_co; ++ci) {
+                        const int b_id = perm[static_cast<size_t>(ci)];
+                        if (bipartite) {
+                            const int r_a = bonds_ptr[b_id].a / 2;
+                            const int r_b = bonds_ptr[b_id].b / 2;
+                            const double v_old = st.M(r_a, r_b);
+                            const auto& cols = a_cols_ptr[r_a];
+                            std::array<std::pair<int, double>, 2> deltas{};
+                            int d_cnt = 0;
+                            for (int m_c = 0; m_c < 3; ++m_c) {
+                                const int c_col = cols[static_cast<size_t>(m_c)];
+                                if (c_col >= 0 && c_col != r_b) {
+                                    const double dl = -2.0 * v_old * st.M(r_a, c_col);
+                                    st.G(r_b, c_col) += dl;
+                                    st.G(c_col, r_b) += dl;
+                                    deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
+                                }
+                            }
+                            st.M(r_a, r_b) = -v_old;
+                            st.u(b_id) = -st.u(b_id);
+
+                            solver.compute(st.G, Eigen::EigenvaluesOnly);
+                            const auto& ev = solver.eigenvalues();
+                            double lzf_new = 0.0;
+                            for (int m = 0; m < n_cell; ++m) {
+                                const double ep = std::sqrt(std::max(0.0, ev(m)));
+                                cand_eps(m) = ep;
+                                const double be = beta_k * ep;
+                                lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            }
+                            const double d_log = lzf_new - st.log_zf;
+                            if (d_log >= 0.0 || std::log(uni(gen)) < d_log) {
+                                st.eps.swap(cand_eps);
+                                st.log_zf = lzf_new;
+                            } else {
+                                st.M(r_a, r_b) = v_old;
+                                st.u(b_id) = -st.u(b_id);
+                                for (int di = 0; di < d_cnt; ++di) {
+                                    const int c_col = deltas[static_cast<size_t>(di)].first;
+                                    const double dl = deltas[static_cast<size_t>(di)].second;
+                                    st.G(r_b, c_col) -= dl;
+                                    st.G(c_col, r_b) -= dl;
+                                }
+                            }
+                        } else {
+                            st.u(b_id) = -st.u(b_id);
+                            MatrixXd K = MatrixXd::Zero(P_, P_);
+                            for (int e_i = 0; e_i < n_bonds; ++e_i) {
+                                const auto& bd = bonds_ptr[e_i];
+                                const double val = bd.j * st.u(e_i);
+                                K(bd.a, bd.b) += val;
+                                K(bd.b, bd.a) -= val;
+                            }
+                            for (const auto& nnn : nnn_terms_) {
+                                const double val = kappa_ * st.u(nnn.e1) * st.u(nnn.e2);
+                                K(nnn.i, nnn.k) += val;
+                                K(nnn.k, nnn.i) -= val;
+                            }
+                            st.G.noalias() = K.transpose() * K;
+                            solver.compute(st.G, Eigen::EigenvaluesOnly);
+                            const auto& ev = solver.eigenvalues();
+                            double lzf_new = 0.0;
+                            for (int m = 0; m < n_cell; ++m) {
+                                const double ep = std::sqrt(std::max(0.0, ev(2 * m)));
+                                cand_eps(m) = ep;
+                                const double be = beta_k * ep;
+                                lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            }
+                            const double d_log = lzf_new - st.log_zf;
+                            if (d_log >= 0.0 || std::log(uni(gen)) < d_log) {
+                                st.eps.swap(cand_eps);
+                                st.log_zf = lzf_new;
+                            } else {
+                                st.u(b_id) = -st.u(b_id);
+                            }
+                        }
+                    }
+
+                    if (sw >= n_therm) {
+                        double ef = 0.0;
+                        double cdiag = 0.0;
+                        double sf = 0.0;
+                        for (int m = 0; m < n_cell; ++m) {
+                            const double ep = st.eps(m);
+                            const double be = beta_k * ep;
+                            const double th = std::tanh(be);
+                            ef -= ep * th;
+                            const double ch = std::cosh(std::min(be, 300.0));
+                            const double ratio = ep / ch;
+                            cdiag += beta_k * beta_k * ratio * ratio;
+                            sf += be + std::log1p(std::exp(-2.0 * be)) - be * th;
+                        }
+                        double w_acc = 0.0;
+                        for (int p_i = 0; p_i < n_cell; ++p_i) {
+                            double wp = 1.0;
+                            for (int e_slot : plaq_ptr[p_i]) wp *= st.u(e_slot);
+                            w_acc += wp;
+                        }
+                        sum_e_ptr[k_idx] += ef;
+                        sum_e2_ptr[k_idx] += ef * ef;
+                        sum_cdiag_ptr[k_idx] += cdiag;
+                        sum_sf_ptr[k_idx] += sf;
+                        sum_w_ptr[k_idx] += w_acc / static_cast<double>(n_cell);
+                    }
+                }
+            };
+
+#if defined(__APPLE__)
+            dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
+                worker(k_idx);
+            });
+#else
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(n_t));
+            for (int k = 0; k < n_t; ++k) {
+                pool.emplace_back([&, k]() { worker(static_cast<size_t>(k)); });
+            }
+            for (auto& th : pool) th.join();
+#endif
+
+            if (swap_interval > 0 && sw_end < total_sweeps) {
+                const int parity = swap_step & 1;
+                ++swap_step;
+                std::uniform_real_distribution<double> uni_sw(1e-300, 1.0);
+                for (int k = parity; k + 1 < n_t; k += 2) {
+                    auto& sa = (*reps_holder)[static_cast<size_t>(k)];
+                    auto& sb = (*reps_holder)[static_cast<size_t>(k + 1)];
+                    const double lzf_ab = eval_log_zf(sb.eps, betas(k));
+                    const double lzf_ba = eval_log_zf(sa.eps, betas(k + 1));
+                    const double d_sw = (lzf_ab + lzf_ba) - (sa.log_zf + sb.log_zf);
+                    if (d_sw >= 0.0 || std::log(uni_sw(swap_rng)) < d_sw) {
+                        std::swap(sa, sb);
+                        sa.log_zf = lzf_ab;
+                        sb.log_zf = lzf_ba;
+                    }
+                }
+            }
+            sw_base = sw_end;
+        }
+
+        const double inv_n = 1.0 / static_cast<double>(n_sweeps);
+        const double inv_p = 1.0 / static_cast<double>(P_);
+        VectorXd e_sorted(n_t);
+        VectorXd cv_sorted(n_t);
+        VectorXd s_sorted(n_t);
+        VectorXd sf_sorted(n_t);
+        VectorXd w_sorted(n_t);
+
+        for (int k = 0; k < n_t; ++k) {
+            const double em = sum_e(k) * inv_n;
+            const double e2m = sum_e2(k) * inv_n;
+            const double cdm = sum_cdiag(k) * inv_n;
+            const double var_e = std::max(0.0, e2m - em * em);
+            e_sorted(k) = em * inv_p;
+            cv_sorted(k) = (betas(k) * betas(k) * var_e + cdm) * inv_p;
+            sf_sorted(k) = (sum_sf(k) * inv_n) * inv_p;
+            w_sorted(k) = sum_w(k) * inv_n;
+        }
+
+        s_sorted(n_t - 1) = std::log(2.0) + 0.5 * e_sorted(n_t - 1) / t_sorted(n_t - 1);
+        for (int k = n_t - 2; k >= 0; --k) {
+            const double d_lnt = std::log(t_sorted(k + 1) / t_sorted(k));
+            s_sorted(k) = s_sorted(k + 1) - 0.5 * (cv_sorted(k) + cv_sorted(k + 1)) * d_lnt;
+        }
+
+        VectorXd t_out(n_t), e_out(n_t), cv_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t);
+        for (int k = 0; k < n_t; ++k) {
+            const int orig_i = ord[static_cast<size_t>(k)];
+            t_out(orig_i) = t_sorted(k);
+            e_out(orig_i) = e_sorted(k);
+            cv_out(orig_i) = cv_sorted(k);
+            s_out(orig_i) = s_sorted(k);
+            sf_out(orig_i) = sf_sorted(k);
+            w_out(orig_i) = w_sorted(k);
+        }
+        const int64_t total_evals =
+            static_cast<int64_t>(n_t) * (1LL + static_cast<int64_t>(total_sweeps) * static_cast<int64_t>(n_co));
+        return {t_out, e_out, cv_out, s_out, sf_out, w_out, total_evals};
+    }
+
 private:
     struct BondInfo {
         int a;

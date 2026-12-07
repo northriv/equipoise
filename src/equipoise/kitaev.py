@@ -986,7 +986,7 @@ class KitaevHoneycombModel:
         k0 = self.majorana_matrix(u0)
         k1 = self.majorana_matrix(u1)
         ev0, ec0 = np.linalg.eigh(1j * k0)
-        e0_maj = -float(np.sum(ev0[self.P // 2 :]))
+        ev0_pos = ev0[self.P // 2 :]
         w_pos = ec0[:, self.P // 2 :]
         ev1, ec1 = np.linalg.eigh(1j * k1)
 
@@ -1000,13 +1000,16 @@ class KitaevHoneycombModel:
             r1_neg = np.real((ec1 * np.exp(2j * ev1 * float(t))) @ ec1.conj().T)
             x_dag = w_pos.conj().T @ r1_neg @ w_pos
             y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
+            # Interaction-picture gauge factor cancels O(P) vacuum phase rotation prior to slogdet
+            ph_half = np.exp(-1j * ev0_pos * float(t))
+            x_tilde = (ph_half[:, None] * x_dag) * ph_half[None, :]
             with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sign_det, logabsdet = np.linalg.slogdet(x_dag)
+                sign_det, logabsdet = np.linalg.slogdet(x_tilde)
             ang = math.atan2(complex(sign_det).imag, complex(sign_det).real)
             diff = (ang - 2.0 * prev_half + math.pi) % (2.0 * math.pi) - math.pi
             half_ang = prev_half + 0.5 * diff
             prev_half = half_ang
-            c_amp = np.exp(1j * (e0_maj * float(t) + half_ang)) * math.exp(0.5 * float(logabsdet))
+            c_amp = np.exp(1j * half_ang) * math.exp(0.5 * float(logabsdet))
             losch[idx_t] = c_amp
 
             f_mat = np.linalg.solve(x_dag, y_dag)
@@ -1165,3 +1168,423 @@ class KitaevHoneycombModel:
         r1_final = (math.atan2(z_mean.imag, z_mean.real) * self.l1 / (2.0 * math.pi)) % self.l1
         shift = ((r1_final - float(c_r1) + 0.5 * self.l1) % self.l1) - 0.5 * self.l1
         return float(np.linalg.norm(v_t)), edge_ret, float(shift)
+
+    def co_tree_bond_indices(self) -> np.ndarray:
+        """
+        Returns the `N_cell + 1` (`= l1 * l2 + 1`) independent `Z_2` co-tree bond indices after
+        fixing a spanning tree of `P - 1` bonds to `+1`, eliminating the `2^{P-1}` redundant
+        site-gauge degeneracy on the honeycomb torus.
+        """
+        parent = list(range(self.P))
+
+        def find_root(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        cotree: List[int] = []
+        for b_idx, (a, b, _, _) in enumerate(self.bonds):
+            ra, rb = find_root(a), find_root(b)
+            if ra != rb:
+                parent[ra] = rb
+            else:
+                cotree.append(b_idx)
+        return np.array(cotree, dtype=np.int64)
+
+    def _parity_projection_base_sign(self) -> float:
+        """
+        Computes the exact fermion-reordering sign `s_0(l1, l2) in {+1, -1}` connecting the physical
+        site gauge projector `prod_j (b_j^x b_j^y b_j^z c_j) = +1` to `(prod_e u_e) * sgn(det M(u))`
+        on an arbitrary `l1 x l2` honeycomb torus (`kappa == 0`).
+        """
+        n_cell = self.P // 2
+        slot: Dict[Tuple[int, str], int] = {}
+        pos = 0
+        for j in range(self.P):
+            for tag in ("x", "y", "z", "c"):
+                slot[(j, tag)] = pos
+                pos += 1
+        perm: List[int] = []
+        for a, b, ch, _ in self.bonds:
+            perm.extend([slot[(a, ch)], slot[(b, ch)]])
+        for r in range(n_cell):
+            perm.append(slot[(2 * r, "c")])
+        for r in range(n_cell):
+            perm.append(slot[(2 * r + 1, "c")])
+        inv = 0
+        for i in range(len(perm)):
+            pi = perm[i]
+            for j in range(i + 1, len(perm)):
+                if pi > perm[j]:
+                    inv += 1
+        pair_interleave = (n_cell * (n_cell - 1)) // 2
+        return -1.0 if ((inv + n_cell + pair_interleave) & 1) else 1.0
+
+    def thermal_hall_conductance(
+        self,
+        temperatures: Sequence[float] | np.ndarray,
+        *,
+        nk: int = 51,
+    ) -> np.ndarray:
+        """
+        Computes the 2D Majorana thermal Hall conductance `kappa_xy(T) / T` in units of the thermal
+        conductance quantum `kappa_0 / T = pi * k_B^2 / (6 * hbar)` within the vortex-free ground-state
+        sector via the Sumiyoshi-Fujimoto / Nasu-Yoshitake-Motome BdG Berry-curvature formula:
+          `(kappa_xy / T) / (kappa_0 / T) = (1 / 2) * sum_k (Phi_plaq(k) / 2pi) * [1 - (6 / pi^2) c_2(f(2 eps(k) / T))]`.
+
+        As `T -> 0+` in a gapped phase, converges to the half-integer quantized value `nu / 2 = +-0.5`
+        in the Non-Abelian Ising chiral spin liquid (`kappa != 0` in the `B` phase) and `0.0` in the
+        Abelian Toric-Code `A` phase.
+        """
+        if nk < 9:
+            raise ValueError("nk must be >= 9")
+        t_arr = np.asarray(temperatures, dtype=np.float64)
+        if t_arr.ndim != 1 or np.any(t_arr <= 0.0):
+            raise ValueError("temperatures must be a 1D array of strictly positive values")
+
+        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
+        eps_grid = np.zeros((nk, nk), dtype=np.float64)
+        for i, k1 in enumerate(ks):
+            e1 = np.exp(1j * k1)
+            for j, k2 in enumerate(ks):
+                e2 = np.exp(1j * k2)
+                f = self.jz + self.jx * e1 + self.jy * e2
+                d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
+                h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
+                ev, vs = np.linalg.eigh(h)
+                vecs[i, j] = vs[:, 0]
+                eps_grid[i, j] = float(ev[1])
+
+        vecs_ip = np.roll(vecs, -1, axis=0)
+        vecs_jp = np.roll(vecs, -1, axis=1)
+        vecs_ipjp = np.roll(vecs_ip, -1, axis=1)
+        u1 = np.sum(np.conj(vecs) * vecs_ip, axis=-1)
+        u2 = np.sum(np.conj(vecs_ip) * vecs_ipjp, axis=-1)
+        u3 = np.sum(np.conj(vecs_ipjp) * vecs_jp, axis=-1)
+        u4 = np.sum(np.conj(vecs_jp) * vecs, axis=-1)
+        berry_plaq = np.angle(u1 * u2 * u3 * u4) / (2.0 * math.pi)
+        eps_plaq = 0.25 * (
+            eps_grid
+            + np.roll(eps_grid, -1, axis=0)
+            + np.roll(eps_grid, -1, axis=1)
+            + np.roll(np.roll(eps_grid, -1, axis=0), -1, axis=1)
+        )
+
+        gl_nodes, gl_weights = np.polynomial.legendre.leggauss(40)
+        u_q = 0.5 * (gl_nodes + 1.0)
+        w_q = 0.5 * gl_weights
+        u_q3 = u_q**3
+        du_q = 3.0 * (u_q**2) * w_q
+        inv_pi2_6 = 6.0 / (math.pi**2)
+
+        out = np.zeros(len(t_arr), dtype=np.float64)
+        for idx_t, temp in enumerate(t_arr):
+            x = np.clip(2.0 * eps_plaq / float(temp), 0.0, 700.0)
+            f_occ = 1.0 / (np.exp(x) + 1.0)
+            # Vectorized Gauss-Legendre on t = f * u^3 in (0, f]
+            t_pts = f_occ[..., None] * u_q3[None, None, :]
+            t_pts = np.clip(t_pts, 1e-300, 1.0 - 1e-15)
+            integrand = (np.log((1.0 - t_pts) / t_pts) ** 2) * (f_occ[..., None] * du_q[None, None, :])
+            c2_val = np.sum(integrand, axis=-1)
+            weight = 1.0 - inv_pi2_6 * c2_val
+            out[idx_t] = 0.5 * float(np.sum(berry_plaq * weight))
+        return out
+
+    def dynamical_structure_factor(
+        self,
+        omegas: Sequence[float] | np.ndarray,
+        *,
+        t_max: float = 50.0,
+        n_times: int = 400,
+        eta: float = 0.08,
+        bond_type: str = "z",
+        twist: Tuple[int, int] = (1, 1),
+    ) -> Dict[str, np.ndarray | float]:
+        """
+        Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) frequency-domain
+        dynamical spin structure factors from the exact 2-vison Bogoliubov flux-quench determinant:
+          - `s_q0`       : `S^{alpha,alpha}(q = 0, omega) = (1 / pi) Re int_0^{t_max} dt e^{i(omega + i eta)t} [S_aa(t) + S_ab(t)]`
+          - `s_local`    : `S_loc^{alpha,alpha}(omega)    = (1 / pi) Re int_0^{t_max} dt e^{i(omega + i eta)t} S_aa(t)`
+                           (satisfies exact spectral sum rule `int_{-inf}^{+inf} S_loc(omega) d omega == 1`)
+          - `two_vison_gap`: exact 2-vison excitation threshold `Delta_{2v} = E_0(2-vison) - E_0(0-vison)`.
+        """
+        w_arr = np.asarray(omegas, dtype=np.float64)
+        if w_arr.ndim != 1 or len(w_arr) < 1:
+            raise ValueError("omegas must be a non-empty 1D array")
+        if t_max <= 0.0 or n_times < 8 or eta <= 0.0:
+            raise ValueError("Require t_max > 0, n_times >= 8, and eta > 0")
+
+        times = np.linspace(0.0, float(t_max), int(n_times))
+        s_aa, s_ab, losch = self.dynamical_spin_correlations(times, bond_type=bond_type, twist=twist)
+
+        _, _, b_idx0 = self.bonds_by_type[bond_type][0]
+        u0 = self.uniform_flux_bonds(twist=twist)
+        u1 = u0.copy()
+        u1[b_idx0] *= -1.0
+        ev0 = self.majorana_spectrum(u0)
+        ev1 = self.majorana_spectrum(u1)
+        e0_0 = -float(np.sum(ev0[self.P // 2 :]))
+        e0_1 = -float(np.sum(ev1[self.P // 2 :]))
+        two_vison_gap = float(e0_1 - e0_0)
+
+        damp = np.exp(-float(eta) * times)
+        phase_mat = np.exp(1j * np.outer(w_arr, times)) * damp[None, :]
+        # Trapezoidal weights along [0, t_max]
+        dt = float(times[1] - times[0])
+        trap_w = np.full(len(times), dt, dtype=np.float64)
+        trap_w[0] *= 0.5
+        trap_w[-1] *= 0.5
+
+        s_local = np.real(phase_mat @ (s_aa * trap_w)) / math.pi
+        s_q0 = np.real(phase_mat @ ((s_aa + s_ab) * trap_w)) / math.pi
+        return {
+            "omegas": w_arr,
+            "s_q0": s_q0,
+            "s_local": s_local,
+            "two_vison_gap": two_vison_gap,
+            "times": times,
+            "s_aa_t": s_aa,
+            "s_ab_t": s_ab,
+            "loschmidt_2vison": losch,
+        }
+
+    def thermodynamics_exact_sectors(
+        self,
+        temperatures: Sequence[float] | np.ndarray,
+        *,
+        parity_projection: bool = True,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Exact finite-temperature thermodynamics by summing over all `2^{N_cell + 1}` gauge-inequivalent
+        `Z_2` co-tree flux+homology sectors (`l1 * l2 <= 10`, up to `P = 20` spins).
+        When `parity_projection=True` (requires `kappa == 0`), applies the exact physical fermion-parity
+        projection `D_j = +1`, matching full `2^P` spin-space exact diagonalization to machine precision.
+        """
+        n_cell = self.l1 * self.l2
+        if n_cell > 10:
+            raise ValueError("Exact 2^{N_cell + 1} sector enumeration requires l1 * l2 <= 10")
+        if parity_projection and self.kappa != 0.0:
+            raise ValueError("Exact bipartite det(M) parity_projection=True requires kappa == 0.0")
+
+        t_arr = np.asarray(temperatures, dtype=np.float64)
+        if t_arr.ndim != 1 or np.any(t_arr <= 0.0):
+            raise ValueError("temperatures must be a 1D array of strictly positive values")
+
+        cotree = self.co_tree_bond_indices()
+        n_sec = 1 << len(cotree)
+        all_eps = np.zeros((n_sec, n_cell), dtype=np.float64)
+        s_signs = np.zeros(n_sec, dtype=np.float64)
+        flux_means = np.zeros(n_sec, dtype=np.float64)
+        s0 = self._parity_projection_base_sign() if parity_projection else 0.0
+
+        for mask in range(n_sec):
+            u = np.ones(len(self.bonds), dtype=np.float64)
+            for k, b_idx in enumerate(cotree):
+                if (mask >> k) & 1:
+                    u[int(b_idx)] = -1.0
+            flux_means[mask] = float(np.mean(self.plaquette_fluxes(u)))
+            k_mat = self.majorana_matrix(u)
+            if self.kappa == 0.0:
+                m_blk = k_mat[0::2, 1::2]
+                eps = np.linalg.svd(m_blk, compute_uv=False)
+                all_eps[mask] = eps
+                if parity_projection:
+                    det_m = float(np.linalg.det(m_blk))
+                    if abs(det_m) > 1e-12 and float(np.min(eps)) > 1e-12:
+                        s_signs[mask] = s0 * float(np.prod(u)) * (1.0 if det_m > 0.0 else -1.0)
+            else:
+                all_eps[mask] = np.linalg.eigvalsh(1j * k_mat)[n_cell:]
+
+        e_per_spin = np.zeros(len(t_arr), dtype=np.float64)
+        cv_per_spin = np.zeros(len(t_arr), dtype=np.float64)
+        s_per_spin = np.zeros(len(t_arr), dtype=np.float64)
+        w_avg = np.zeros(len(t_arr), dtype=np.float64)
+
+        for idx_t, temp in enumerate(t_arr):
+            beta = 1.0 / float(temp)
+            be = beta * all_eps
+            log_zc = np.sum(be + np.log1p(np.exp(-2.0 * be)), axis=1)
+            shift = float(np.max(log_zc))
+            zc = np.exp(log_zc - shift)
+            th = np.tanh(be)
+            e1_c = -np.sum(all_eps * th, axis=1)
+            c_diag_c = np.sum((all_eps / np.cosh(np.clip(be, 0.0, 300.0))) ** 2, axis=1)
+            e2_c = e1_c**2 + c_diag_c
+
+            if parity_projection:
+                nz = np.abs(s_signs) > 0.5
+                zs = np.zeros(n_sec, dtype=np.float64)
+                e1_s = np.zeros(n_sec, dtype=np.float64)
+                e2_s = np.zeros(n_sec, dtype=np.float64)
+                if np.any(nz):
+                    be_nz = be[nz]
+                    log_zs = np.sum(be_nz + np.log(-np.expm1(-2.0 * be_nz)), axis=1)
+                    zs[nz] = np.exp(log_zs - shift)
+                    coth = 1.0 / np.tanh(be_nz)
+                    e1_s[nz] = -np.sum(all_eps[nz] * coth, axis=1)
+                    csch_sq = 1.0 / (np.sinh(np.clip(be_nz, 1e-15, 300.0)) ** 2)
+                    e2_s[nz] = e1_s[nz] ** 2 - np.sum((all_eps[nz] ** 2) * csch_sq, axis=1)
+
+                w_sec = 0.5 * (zc + s_signs * zs)
+                w_e1 = 0.5 * (zc * e1_c + s_signs * zs * e1_s)
+                w_e2 = 0.5 * (zc * e2_c + s_signs * zs * e2_s)
+                z_sum = float(np.sum(w_sec))
+                log_z_phys = shift + math.log(z_sum)
+            else:
+                # Divide redundant 2^{N_cell + 1} / 2^{N_cell} topological factor so S(inf)/P == ln(2)
+                w_sec = 0.5 * zc
+                w_e1 = 0.5 * zc * e1_c
+                w_e2 = 0.5 * zc * e2_c
+                z_sum = float(np.sum(w_sec))
+                log_z_phys = shift + math.log(z_sum)
+
+            e_mean = float(np.sum(w_e1)) / z_sum
+            e2_mean = float(np.sum(w_e2)) / z_sum
+            e_per_spin[idx_t] = e_mean / self.P
+            cv_per_spin[idx_t] = (beta * beta * (e2_mean - e_mean * e_mean)) / self.P
+            s_per_spin[idx_t] = (log_z_phys + beta * e_mean) / self.P
+            w_avg[idx_t] = float(np.sum(w_sec * flux_means)) / z_sum
+
+        return {
+            "temperatures": t_arr,
+            "energy_per_spin": e_per_spin,
+            "specific_heat_per_spin": cv_per_spin,
+            "entropy_per_spin": s_per_spin,
+            "mean_flux": w_avg,
+        }
+
+    def thermodynamics_majorana_qmc(
+        self,
+        temperatures: Sequence[float] | np.ndarray,
+        *,
+        n_therm: int = 80,
+        n_sweeps: int = 200,
+        swap_interval: int = 2,
+        rng: np.random.Generator | None = None,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Sign-problem-free Nasu-Udagawa-Motome (`Phys. Rev. Lett. 113, 197205 (2014)`) Finite-Temperature
+        Majorana Quantum Monte Carlo with exact `Z_F`-ratio Replica Exchange (Parallel Tempering) over
+        the `N_cell + 1` gauge-inequivalent `Z_2` co-tree bonds.
+
+        Uses a real half-sized `(P/2) x (P/2)` bipartite SVD solver when `kappa == 0` and real symmetric
+        `K(u)^T K(u)` eigenvalues when `kappa != 0`. Returns sorted temperature arrays together with:
+          - `energy_per_spin`
+          - `specific_heat_per_spin` (resolving both low-T vison peak `T_L` and high-T Majorana peak `T_H`)
+          - `entropy_per_spin` (exhibiting the fractionalized `(1/2) ln 2` spin-liquid plateau)
+          - `itinerant_entropy_per_spin`
+          - `mean_flux` (`<W_p>(T)` jumping from `0 -> +1` across `T_L`).
+        """
+        if rng is None:
+            rng = np.random.default_rng(42)
+        t_in = np.asarray(temperatures, dtype=np.float64)
+        if t_in.ndim != 1 or len(t_in) < 2 or np.any(t_in <= 0.0):
+            raise ValueError("temperatures must be a 1D array of >= 2 strictly positive values")
+        order_idx = np.argsort(t_in)
+        t_arr = t_in[order_idx]
+        n_t = len(t_arr)
+        betas = 1.0 / t_arr
+        n_cell = self.P // 2
+        cotree = self.co_tree_bond_indices()
+        n_co = len(cotree)
+
+        def spectrum_pos(u_vec: np.ndarray) -> np.ndarray:
+            k_mat = self.majorana_matrix(u_vec)
+            if self.kappa == 0.0:
+                return np.linalg.svd(k_mat[0::2, 1::2], compute_uv=False)
+            ev2 = np.linalg.eigvalsh(k_mat.T @ k_mat)
+            return np.sqrt(np.maximum(ev2[0::2], 0.0))
+
+        def log_zf(eps: np.ndarray, beta: float) -> float:
+            be = beta * eps
+            return float(np.sum(be + np.log1p(np.exp(-2.0 * be))))
+
+        # Initialize low-half replicas in uniform flux and upper-half with increasing random flips
+        u_reps = np.ones((n_t, len(self.bonds)), dtype=np.float64)
+        for k in range(n_t):
+            flip_prob = 0.5 * (k / max(n_t - 1, 1)) ** 2
+            if flip_prob > 0.0:
+                flips = rng.random(n_co) < flip_prob
+                u_reps[k, cotree[flips]] *= -1.0
+        eps_reps = [spectrum_pos(u_reps[k]) for k in range(n_t)]
+        lzf_reps = [log_zf(eps_reps[k], float(betas[k])) for k in range(n_t)]
+
+        sum_e = np.zeros(n_t, dtype=np.float64)
+        sum_e2 = np.zeros(n_t, dtype=np.float64)
+        sum_cdiag = np.zeros(n_t, dtype=np.float64)
+        sum_sf = np.zeros(n_t, dtype=np.float64)
+        sum_w = np.zeros(n_t, dtype=np.float64)
+
+        total_sweeps = int(n_therm) + int(n_sweeps)
+        for sw in range(total_sweeps):
+            for k in range(n_t):
+                beta_k = float(betas[k])
+                perm_co = rng.permutation(n_co)
+                for c_i in perm_co:
+                    b_idx = int(cotree[c_i])
+                    u_reps[k, b_idx] *= -1.0
+                    eps_new = spectrum_pos(u_reps[k])
+                    lzf_new = log_zf(eps_new, beta_k)
+                    d_log = lzf_new - lzf_reps[k]
+                    if d_log >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_log:
+                        eps_reps[k] = eps_new
+                        lzf_reps[k] = lzf_new
+                    else:
+                        u_reps[k, b_idx] *= -1.0
+
+            if swap_interval > 0 and ((sw + 1) % int(swap_interval) == 0):
+                parity = (sw // int(swap_interval)) & 1
+                for k in range(parity, n_t - 1, 2):
+                    ba, bb = float(betas[k]), float(betas[k + 1])
+                    lzf_ab = log_zf(eps_reps[k + 1], ba)
+                    lzf_ba = log_zf(eps_reps[k], bb)
+                    d_swap = (lzf_ab + lzf_ba) - (lzf_reps[k] + lzf_reps[k + 1])
+                    if d_swap >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_swap:
+                        u_reps[[k, k + 1]] = u_reps[[k + 1, k]]
+                        eps_reps[k], eps_reps[k + 1] = eps_reps[k + 1], eps_reps[k]
+                        lzf_reps[k], lzf_reps[k + 1] = lzf_ab, lzf_ba
+
+            if sw >= int(n_therm):
+                for k in range(n_t):
+                    beta_k = float(betas[k])
+                    eps = eps_reps[k]
+                    be = beta_k * eps
+                    th = np.tanh(be)
+                    ef = -float(np.sum(eps * th))
+                    ch = np.cosh(np.clip(be, 0.0, 300.0))
+                    cdiag = beta_k * beta_k * float(np.sum((eps / ch) ** 2))
+                    sf = float(np.sum(be + np.log1p(np.exp(-2.0 * be)) - be * th))
+                    sum_e[k] += ef
+                    sum_e2[k] += ef * ef
+                    sum_cdiag[k] += cdiag
+                    sum_sf[k] += sf
+                    sum_w[k] += float(np.mean(self.plaquette_fluxes(u_reps[k])))
+
+        inv_n = 1.0 / max(int(n_sweeps), 1)
+        e_mean = sum_e * inv_n
+        e2_mean = sum_e2 * inv_n
+        cdiag_mean = sum_cdiag * inv_n
+        cv_s = ((betas**2) * np.maximum(e2_mean - e_mean**2, 0.0) + cdiag_mean) / self.P
+        e_s = e_mean / self.P
+        sf_s = (sum_sf * inv_n) / self.P
+        w_s = sum_w * inv_n
+
+        # Thermodynamic entropy integration from T_max downward with high-T second-cumulant tail
+        s_s = np.zeros(n_t, dtype=np.float64)
+        s_s[-1] = math.log(2.0) + 0.5 * e_s[-1] / float(t_arr[-1])
+        log_t = np.log(t_arr)
+        for k in range(n_t - 2, -1, -1):
+            d_lnt = float(log_t[k + 1] - log_t[k])
+            s_s[k] = s_s[k + 1] - 0.5 * (cv_s[k] + cv_s[k + 1]) * d_lnt
+
+        inv_ord = np.argsort(order_idx)
+        return {
+            "temperatures": t_arr[inv_ord],
+            "energy_per_spin": e_s[inv_ord],
+            "specific_heat_per_spin": cv_s[inv_ord],
+            "entropy_per_spin": s_s[inv_ord],
+            "itinerant_entropy_per_spin": sf_s[inv_ord],
+            "mean_flux": w_s[inv_ord],
+        }

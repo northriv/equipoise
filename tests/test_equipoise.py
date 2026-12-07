@@ -5,6 +5,7 @@ Unit tests for the standalone Equipoise mathematical & quantum simulation packag
 """
 
 import itertools
+import math
 import unittest
 import zlib
 
@@ -469,6 +470,89 @@ class TestEquipoisePackage(unittest.TestCase):
         self.assertGreater(ret_l, 0.95)
         self.assertGreater(sh_r, 3.5)
         self.assertLess(sh_l, -2.5)
+
+    def test_kitaev_thermodynamics_thermal_hall_and_sqw(self):
+        # 1. Half-integer quantized Majorana thermal Hall conductance kappa_xy / T -> nu / 2
+        hc_minus = KitaevHoneycombModel(6, 6, jx=1.0, jy=1.0, jz=1.0, kappa=0.25)
+        hc_plus = KitaevHoneycombModel(6, 6, jx=1.0, jy=1.0, jz=1.0, kappa=-0.25)
+        hc_abel = KitaevHoneycombModel(6, 6, jx=1.0, jy=1.0, jz=2.8, kappa=0.20)
+        hc_trs = KitaevHoneycombModel(6, 6, jx=1.0, jy=0.9, jz=1.1, kappa=0.0)
+        k_minus = hc_minus.thermal_hall_conductance([0.08, 50.0], nk=41)
+        k_plus = hc_plus.thermal_hall_conductance([0.08, 50.0], nk=41)
+        k_abel = hc_abel.thermal_hall_conductance([0.08, 1.0], nk=31)
+        k_trs = hc_trs.thermal_hall_conductance([0.08, 1.0, 10.0], nk=31)
+        self.assertAlmostEqual(float(k_minus[0]), -0.5, places=4)
+        self.assertAlmostEqual(float(k_plus[0]), 0.5, places=4)
+        self.assertLess(abs(float(k_minus[1])), 0.02)
+        self.assertLess(abs(float(k_abel[0])), 1e-4)
+        self.assertLess(float(np.max(np.abs(k_trs))), 1e-14)
+
+        # 2. Exact parity-projected sector sum vs full 2^P spin canonical ensemble on 2x3 (P = 12)
+        hc12 = KitaevHoneycombModel(2, 3, jx=1.0, jy=0.8, jz=1.2, kappa=0.0)
+        P = hc12.P
+        dim = 1 << P
+        idx = np.arange(dim)
+
+        def apply_pauli(mat: np.ndarray, ops: list[tuple[int, str]]) -> np.ndarray:
+            xm = 0
+            zm = 0
+            ph = 1.0 + 0.0j
+            for q, ch in ops:
+                bit = 1 << (P - 1 - q)
+                if ch == "x":
+                    xm |= bit
+                elif ch == "z":
+                    zm |= bit
+                else:
+                    xm |= bit
+                    zm |= bit
+                    ph *= 1j
+            sg = np.where((np.bitwise_count(idx & zm) & 1) == 1, -1.0, 1.0)
+            return ph * sg[:, None] * mat[idx ^ xm]
+
+        eye = np.eye(dim, dtype=np.complex128)
+        h_spin = np.zeros((dim, dim), dtype=np.complex128)
+        for a, b, ch, jv in hc12.bonds:
+            h_spin -= jv * apply_pauli(eye, [(a, ch), (b, ch)])
+        ev_s = np.linalg.eigvalsh(h_spin)
+        t_grid = np.array([0.15, 0.45, 1.8])
+        exact_maj = hc12.thermodynamics_exact_sectors(t_grid, parity_projection=True)
+        for k, temp in enumerate(t_grid):
+            beta = 1.0 / temp
+            w = np.exp(-beta * (ev_s - ev_s[0]))
+            z_sp = float(np.sum(w))
+            e_sp = float(np.sum(w * ev_s)) / z_sp
+            e2_sp = float(np.sum(w * (ev_s**2))) / z_sp
+            cv_sp = (beta * beta * (e2_sp - e_sp * e_sp)) / P
+            s_sp = (math.log(z_sp) - beta * ev_s[0] + beta * e_sp) / P
+            self.assertAlmostEqual(float(exact_maj["energy_per_spin"][k]), e_sp / P, places=12)
+            self.assertAlmostEqual(float(exact_maj["specific_heat_per_spin"][k]), cv_sp, places=12)
+            self.assertAlmostEqual(float(exact_maj["entropy_per_spin"][k]), s_sp, places=12)
+
+        # 3. Sign-problem-free Majorana QMC consistency & Knolle S(omega) sum rule + 2-vison gap
+        unproj_ref = hc12.thermodynamics_exact_sectors([0.04, 0.5, 10.0], parity_projection=False)
+        qmc = hc12.thermodynamics_majorana_qmc(
+            np.geomspace(0.04, 10.0, 10), n_therm=40, n_sweeps=120, rng=np.random.default_rng(123)
+        )
+        self.assertAlmostEqual(float(qmc["energy_per_spin"][0]), float(unproj_ref["energy_per_spin"][0]), delta=0.02)
+        self.assertAlmostEqual(float(qmc["energy_per_spin"][-1]), float(unproj_ref["energy_per_spin"][-1]), delta=0.02)
+        self.assertAlmostEqual(float(qmc["entropy_per_spin"][-1]) / math.log(2.0), 1.0, delta=0.02)
+
+        hc4 = KitaevHoneycombModel(4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.0)
+        qmc4 = hc4.thermodynamics_majorana_qmc(
+            np.geomspace(0.025, 10.0, 12), n_therm=30, n_sweeps=80, rng=np.random.default_rng(7)
+        )
+        self.assertGreater(float(qmc4["mean_flux"][0]), 0.90)
+
+        hc_dyn = KitaevHoneycombModel(4, 4, jx=1.0, jy=1.0, jz=1.0, kappa=0.0)
+        omegas = np.linspace(-18.0, 18.0, 721)
+        sqw = hc_dyn.dynamical_structure_factor(omegas, t_max=28.0, n_times=420, eta=0.12)
+        dw = float(omegas[1] - omegas[0])
+        sum_rule = float(np.trapezoid(sqw["s_local"], dx=dw))
+        self.assertAlmostEqual(sum_rule, 1.0, delta=0.025)
+        self.assertGreater(float(sqw["two_vison_gap"]), 0.22)
+        zero_idx = int(np.argmin(np.abs(omegas)))
+        self.assertLess(float(sqw["s_q0"][zero_idx]), 0.06 * float(np.max(sqw["s_q0"])))
 
 
 if __name__ == "__main__":
