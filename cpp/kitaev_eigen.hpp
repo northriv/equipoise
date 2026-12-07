@@ -676,7 +676,8 @@ public:
         int n_sweeps = 300,
         int swap_interval = 2,
         uint64_t seed = 42,
-        int n_bins = 10
+        int n_bins = 10,
+        bool use_hybrid_accel = true
     ) const {
         const int n_t = static_cast<int>(temps_in.size());
         if (n_t < 2) {
@@ -940,12 +941,14 @@ public:
         //   1) Zero-eigensolve KAME vacuum probability table {prob_vac(k, ci)} in accel_mode,
         //   2) Calibrated antisymmetric 2-vison gap scale gamma_plaq(k) for exact 2-stage Metropolis.
         VectorXd eps_gs;
+        std::vector<int8_t> gs_probe_w;
         std::vector<VectorXd> eps_1flip(static_cast<size_t>(n_co));
         {
             ReplicaState gs_probe;
             gs_probe.u = u_gs;
             build_full_spectrum(gs_probe, (*solvers_holder)[0]);
             eps_gs = gs_probe.eps;
+            gs_probe_w = gs_probe.w_plaq;
             for (int ci = 0; ci < n_co; ++ci) {
                 const int b_id = cotree[static_cast<size_t>(ci)];
                 gs_probe.u(b_id) = -u_gs(b_id);
@@ -977,8 +980,27 @@ public:
                 }
             }
             sum_p_vac(k) = sp;
-            if (bipartite && has_2p && max_dl_2p < 0.0) {
+            if (use_hybrid_accel && bipartite && has_2p && max_dl_2p < 0.0) {
                 gamma_plaq(k) = -0.75 * max_dl_2p;
+            }
+            // Unify vacuum BKL probabilities with 2-stage DA transition kernel p_i^DA(u_gs) = q_1 * q_2 so P_BKL == P_DA everywhere
+            if (gamma_plaq(k) > 0.0) {
+                double sp_da = 0.0;
+                for (int ci = 0; ci < n_co; ++ci) {
+                    const int b_id = cotree[static_cast<size_t>(ci)];
+                    double d_surr = 0.0;
+                    if (bond_to_plaqs[static_cast<size_t>(b_id)].size() == 2) {
+                        const int s_e = static_cast<int>(gs_probe_w[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][0])])
+                                        + static_cast<int>(gs_probe_w[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][1])]);
+                        d_surr = -0.5 * gamma_plaq(k) * static_cast<double>(s_e);
+                    }
+                    const double dl = dlog_vac(k, ci);
+                    const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                    const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                    prob_vac(k, ci) = q1 * q2;
+                    sp_da += prob_vac(k, ci);
+                }
+                sum_p_vac(k) = sp_da;
             }
         }
 
@@ -1000,10 +1022,10 @@ public:
             st.diff_from_gs = 0;
             for (int ci = 0; ci < n_co; ++ci) {
                 const int b_id = cotree[static_cast<size_t>(ci)];
-                if (st.u(b_id) != u_gs(b_id)) ++st.diff_from_gs;
+                if (st.u(b_id) * u_gs(b_id) < 0.0) ++st.diff_from_gs;
             }
             st.log_zf = eval_log_zf(st.eps, betas(k));
-            st.accel_mode = (sum_p_vac(k) <= 3.0 && st.diff_from_gs == 0);
+            st.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && st.diff_from_gs == 0);
         }
 
         MatrixXd bin_e = MatrixXd::Zero(n_t, n_bins);
@@ -1228,17 +1250,27 @@ public:
                                     st.cur_probs.resize(n_co);
                                     double sp = 0.0;
                                     for (int ci = 0; ci < n_co; ++ci) {
+                                        const int b_id = cotree_ptr[ci];
+                                        double d_surr = 0.0;
+                                        if (gamma_k > 0.0 && b2p_ptr[b_id].size() == 2) {
+                                            const int s_e = static_cast<int>(st.w_plaq[static_cast<size_t>(b2p_ptr[b_id][0])])
+                                                            + static_cast<int>(st.w_plaq[static_cast<size_t>(b2p_ptr[b_id][1])]);
+                                            d_surr = -0.5 * gamma_k * static_cast<double>(s_e);
+                                        }
                                         const double dl = eval_candidate_dlog(ci);
-                                        const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                                        const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                                        const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                                        const double pr = q1 * q2;
                                         st.cur_probs(ci) = pr;
                                         sp += pr;
+                                        if (sp > 3.0) break;
                                     }
                                     st.cur_sum_p = sp;
                                 }
                                 st.cached_beta_idx = static_cast<int>(k_idx);
                             }
                             if (st.cur_sum_p > 3.0) {
-                                // Exit accel_mode back to 2-stage Metropolis once expected flips/sweep > 3.0 (KAME line 424)
+                                // Exit accel_mode back to standard Metropolis (gamma_k == 0 here!) once sum_p > 3.0
                                 st.accel_mode = false;
                                 st.cached_beta_idx = -1;
                                 st.saved_beta_idx = -1;
@@ -1247,11 +1279,13 @@ public:
                             }
                             const double p_av = st.cur_sum_p / static_cast<double>(n_co);
                             if (p_av <= 1e-300) {
-                                st.rem_wait = static_cast<int64_t>(sw_end - sw) * static_cast<int64_t>(n_co) + 1LL;
+                                st.rem_wait = 0;
+                                trials_left = 0;
+                                break;
                             } else {
-                                const double l_num = std::log(uni(gen));
-                                const double l_den = std::log1p(-std::min(p_av, 1.0 - 1e-16));
-                                const double raw_k = std::ceil(l_num / l_den);
+                                const double u_wait = std::generate_canonical<double, 53>(gen);
+                                const double p_clamped = std::min(p_av, 1.0 - 1e-16);
+                                const double raw_k = 1.0 + std::floor(std::log1p(-u_wait) / std::log1p(-p_clamped));
                                 st.rem_wait = (raw_k > 1e15) ? 1000000000000000LL
                                                              : std::max<int64_t>(1LL, static_cast<int64_t>(raw_k));
                             }
@@ -1263,12 +1297,20 @@ public:
                         } else {
                             trials_left -= static_cast<int>(st.rem_wait);
                             st.rem_wait = 0;
-                            const double target = uni(gen) * st.cur_sum_p;
-                            int chosen_ci = n_co - 1;
+                            const double target = std::generate_canonical<double, 53>(gen) * st.cur_sum_p;
+                            int chosen_ci = 0;
+                            for (int ci = n_co - 1; ci >= 0; --ci) {
+                                if (st.cur_probs(ci) > 0.0) {
+                                    chosen_ci = ci;
+                                    break;
+                                }
+                            }
                             double cum = 0.0;
                             for (int ci = 0; ci < n_co; ++ci) {
-                                cum += st.cur_probs(ci);
-                                if (cum >= target) {
+                                const double pr = st.cur_probs(ci);
+                                if (pr <= 0.0) continue;
+                                cum += pr;
+                                if (cum > target) {
                                     chosen_ci = ci;
                                     break;
                                 }
@@ -1342,7 +1384,7 @@ public:
                                 if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
                                     st.eps.swap(cand_eps);
                                     st.log_zf = lzf_new;
-                                    st.diff_from_gs += (st.u(b_id) != u_gs_ptr[b_id]) ? 1 : -1;
+                                    st.diff_from_gs += (st.u(b_id) * u_gs_ptr[b_id] < 0.0) ? 1 : -1;
                                     for (int p_id : b2p_ptr[b_id]) {
                                         const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
                                         st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
@@ -1393,7 +1435,7 @@ public:
                                 if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
                                     st.eps.swap(cand_eps);
                                     st.log_zf = lzf_new;
-                                    st.diff_from_gs += (st.u(b_id) != u_gs_ptr[b_id]) ? 1 : -1;
+                                    st.diff_from_gs += (st.u(b_id) * u_gs_ptr[b_id] < 0.0) ? 1 : -1;
                                     for (int p_id : b2p_ptr[b_id]) {
                                         const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
                                         st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
@@ -1407,7 +1449,7 @@ public:
                             }
                         }
                         // Just like KAME doTests() line 520: if an entire full sweep accepted 0 flips, enter accel_mode!
-                        if (trials_left == n_co && flips_in_rem == 0 && sum_p_vac_ptr[k_idx] <= 3.0) {
+                        if (use_hybrid_accel && trials_left == n_co && flips_in_rem == 0 && sum_p_vac_ptr[k_idx] <= 3.0) {
                             st.accel_mode = true;
                             st.cached_beta_idx = -1;
                             st.rem_wait = 0;
@@ -1479,13 +1521,13 @@ public:
                         sa.saved_return_ci = -1;
                         sa.rem_wait = 0;
                         sa.has_f32 = false;
-                        sa.accel_mode = (sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
+                        sa.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
                         sb.cached_beta_idx = -1;
                         sb.saved_beta_idx = -1;
                         sb.saved_return_ci = -1;
                         sb.rem_wait = 0;
                         sb.has_f32 = false;
-                        sb.accel_mode = (sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
+                        sb.accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
                         if (sw_end > n_therm) swap_acc(k) += 1.0;
                     }
                 }
@@ -1566,6 +1608,706 @@ public:
         int64_t total_evals = 4LL + static_cast<int64_t>(n_co) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
         return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
+    }
+
+    // Exact enumeration of gauge-invariant plaquette-flux Boltzmann probabilities pi_exact(W) over all 2^n_co co-tree sectors
+    std::pair<Eigen::Array<int64_t, Eigen::Dynamic, 1>, VectorXd>
+    exact_plaquette_flux_distribution(double temperature) const {
+        if (!(temperature > 0.0)) {
+            throw std::invalid_argument("temperature must be strictly positive");
+        }
+        const int n_cell = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        std::vector<int> parent(static_cast<size_t>(P_));
+        std::iota(parent.begin(), parent.end(), 0);
+        auto find_root = [&](int x) {
+            while (parent[static_cast<size_t>(x)] != x) {
+                parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+                x = parent[static_cast<size_t>(x)];
+            }
+            return x;
+        };
+        std::vector<int> cotree;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const bool is_z = (bonds_[static_cast<size_t>(b_id)].ch == 'z');
+                if ((pass == 0 && is_z) || (pass == 1 && !is_z)) continue;
+                const int ra = find_root(bonds_[static_cast<size_t>(b_id)].a);
+                const int rb = find_root(bonds_[static_cast<size_t>(b_id)].b);
+                if (ra != rb) {
+                    parent[static_cast<size_t>(ra)] = rb;
+                } else {
+                    cotree.push_back(b_id);
+                }
+            }
+        }
+        const int n_co = static_cast<int>(cotree.size());
+        if (n_co > 16) {
+            throw std::invalid_argument("Exact 2^n_co enumeration requires n_co <= 16");
+        }
+
+        std::vector<std::array<int, 6>> plaq_bonds;
+        for (int r1 = 0; r1 < l1_; ++r1) {
+            for (int r2 = 0; r2 < l2_; ++r2) {
+                std::array<int, 6> cand_slots = {
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 1)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 1)],
+                };
+                bool ok_p = true;
+                for (int sl : cand_slots) {
+                    if (sl < 0) ok_p = false;
+                }
+                if (ok_p) plaq_bonds.push_back(cand_slots);
+            }
+        }
+        const int n_plaq = static_cast<int>(plaq_bonds.size());
+        const bool bipartite = (std::abs(kappa_) == 0.0);
+        const double beta = 1.0 / temperature;
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(bipartite ? n_cell : P_);
+
+        const int total_cfg = 1 << n_co;
+        std::vector<std::pair<int64_t, double>> raw(static_cast<size_t>(total_cfg));
+        double max_lzf = -1e300;
+        VectorXd u = VectorXd::Ones(n_bonds);
+        for (int mask = 0; mask < total_cfg; ++mask) {
+            for (int ci = 0; ci < n_co; ++ci) {
+                u(cotree[static_cast<size_t>(ci)]) = ((mask >> ci) & 1) ? -1.0 : 1.0;
+            }
+            double lzf = 0.0;
+            if (bipartite) {
+                MatrixXd M = MatrixXd::Zero(n_cell, n_cell);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    M(bd.a / 2, bd.b / 2) += bd.j * u(b_id);
+                }
+                MatrixXd G = M.transpose() * M;
+                solver.compute(G, Eigen::EigenvaluesOnly);
+                for (int m = 0; m < n_cell; ++m) {
+                    const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                    const double be = beta * ep;
+                    lzf += be + std::log1p(std::exp(-2.0 * be));
+                }
+            } else {
+                MatrixXd K = MatrixXd::Zero(P_, P_);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    const double val = bd.j * u(b_id);
+                    K(bd.a, bd.b) += val;
+                    K(bd.b, bd.a) -= val;
+                }
+                for (const auto& nnn : nnn_terms_) {
+                    const double val = kappa_ * u(nnn.e1) * u(nnn.e2);
+                    K(nnn.i, nnn.k) += val;
+                    K(nnn.k, nnn.i) -= val;
+                }
+                MatrixXd G = K.transpose() * K;
+                solver.compute(G, Eigen::EigenvaluesOnly);
+                for (int m = 0; m < n_cell; ++m) {
+                    const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(2 * m)));
+                    const double be = beta * ep;
+                    lzf += be + std::log1p(std::exp(-2.0 * be));
+                }
+            }
+            int64_t w_mask = 0;
+            for (int p_id = 0; p_id < n_plaq; ++p_id) {
+                int sgn = 1;
+                for (int b_id : plaq_bonds[static_cast<size_t>(p_id)]) {
+                    if (u(b_id) < 0.0) sgn = -sgn;
+                }
+                if (sgn < 0) w_mask |= (1LL << p_id);
+            }
+            raw[static_cast<size_t>(mask)] = {w_mask, lzf};
+            max_lzf = std::max(max_lzf, lzf);
+        }
+
+        std::sort(raw.begin(), raw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<int64_t> uniq_masks;
+        std::vector<double> uniq_weights;
+        double z_sum = 0.0;
+        for (const auto& [wm, lzf] : raw) {
+            const double wt = std::exp(lzf - max_lzf);
+            z_sum += wt;
+            if (!uniq_masks.empty() && uniq_masks.back() == wm) {
+                uniq_weights.back() += wt;
+            } else {
+                uniq_masks.push_back(wm);
+                uniq_weights.push_back(wt);
+            }
+        }
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> masks_out(static_cast<Eigen::Index>(uniq_masks.size()));
+        VectorXd probs_out(static_cast<Eigen::Index>(uniq_masks.size()));
+        for (size_t i = 0; i < uniq_masks.size(); ++i) {
+            masks_out(static_cast<Eigen::Index>(i)) = uniq_masks[i];
+            probs_out(static_cast<Eigen::Index>(i)) = uniq_weights[i] / z_sum;
+        }
+        return {masks_out, probs_out};
+    }
+
+    // Single-temperature Markov chain trace for auditing exact detailed balance, BKL residence-time weighting,
+    // and single-chain integrated autocorrelation time tau_int (mode: 0=Metropolis, 1=Hybrid, 2=Pure DA, 3=Pure BKL).
+    std::tuple<
+        Eigen::Array<int64_t, Eigen::Dynamic, 1>,  // sweep_plaq_masks (residence-time weighted per sweep)
+        VectorXd,                                  // energy_per_spin_trace
+        VectorXd,                                  // mean_flux_trace
+        Eigen::Array<int64_t, Eigen::Dynamic, 1>,  // unweighted_jump_plaq_masks (weight=1 per accepted flip)
+        int64_t                                    // total_eigen_evals
+    >
+    audit_qmc_single_chain(
+        double temperature,
+        int n_therm = 500,
+        int n_sweeps = 5000,
+        int mode = 1,
+        uint64_t seed = 2026
+    ) const {
+        if (!(temperature > 0.0) || n_therm < 0 || n_sweeps < 1) {
+            throw std::invalid_argument("Require temperature > 0, n_therm >= 0, n_sweeps >= 1");
+        }
+        const int n_cell = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        const double beta = 1.0 / temperature;
+        const bool bipartite = (std::abs(kappa_) == 0.0);
+
+        std::vector<int> parent(static_cast<size_t>(P_));
+        std::iota(parent.begin(), parent.end(), 0);
+        auto find_root = [&](int x) {
+            while (parent[static_cast<size_t>(x)] != x) {
+                parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+                x = parent[static_cast<size_t>(x)];
+            }
+            return x;
+        };
+        std::vector<int> tree_edges;
+        std::vector<int> cotree;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const bool is_z = (bonds_[static_cast<size_t>(b_id)].ch == 'z');
+                if ((pass == 0 && is_z) || (pass == 1 && !is_z)) continue;
+                const int ra = find_root(bonds_[static_cast<size_t>(b_id)].a);
+                const int rb = find_root(bonds_[static_cast<size_t>(b_id)].b);
+                if (ra != rb) {
+                    parent[static_cast<size_t>(ra)] = rb;
+                    tree_edges.push_back(b_id);
+                } else {
+                    cotree.push_back(b_id);
+                }
+            }
+        }
+        const int n_co = static_cast<int>(cotree.size());
+
+        std::vector<std::array<int, 3>> a_cols(static_cast<size_t>(n_cell), {-1, -1, -1});
+        for (int r_a = 0; r_a < n_cell; ++r_a) {
+            const int a_site = 2 * r_a;
+            for (int ci = 0; ci < 3; ++ci) {
+                const int b_id = bond_lookup_[static_cast<size_t>(a_site * 3 + ci)];
+                if (b_id >= 0) {
+                    a_cols[static_cast<size_t>(r_a)][static_cast<size_t>(ci)] = bonds_[static_cast<size_t>(b_id)].b / 2;
+                }
+            }
+        }
+
+        std::vector<std::array<int, 6>> plaq_bonds;
+        std::vector<std::vector<int>> bond_to_plaqs(static_cast<size_t>(n_bonds));
+        for (int r1 = 0; r1 < l1_; ++r1) {
+            for (int r2 = 0; r2 < l2_; ++r2) {
+                std::array<int, 6> cand_slots = {
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1 + 1, r2, 0) * 3 + 1)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 0)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2 + 1, 0) * 3 + 2)],
+                    bond_lookup_[static_cast<size_t>(site_index(r1, r2, 0) * 3 + 1)],
+                };
+                bool ok_p = true;
+                for (int sl : cand_slots) {
+                    if (sl < 0) ok_p = false;
+                }
+                if (ok_p) {
+                    const int p_id = static_cast<int>(plaq_bonds.size());
+                    plaq_bonds.push_back(cand_slots);
+                    for (int sl : cand_slots) {
+                        auto& vec = bond_to_plaqs[static_cast<size_t>(sl)];
+                        auto it = std::find(vec.begin(), vec.end(), p_id);
+                        if (it == vec.end()) vec.push_back(p_id);
+                        else vec.erase(it);
+                    }
+                }
+            }
+        }
+        const int n_plaq = static_cast<int>(plaq_bonds.size());
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(bipartite ? n_cell : P_);
+
+        auto eval_log_zf = [](const VectorXd& eps, double b_val) noexcept -> double {
+            double acc = 0.0;
+            for (Eigen::Index m = 0; m < eps.size(); ++m) {
+                const double be = b_val * eps(m);
+                acc += be + std::log1p(std::exp(-2.0 * be));
+            }
+            return acc;
+        };
+
+        // Determine u_gs across the 4 boundary twists
+        std::vector<std::vector<std::pair<int, int>>> tree_adj(static_cast<size_t>(P_));
+        for (int b_id : tree_edges) {
+            tree_adj[static_cast<size_t>(bonds_[static_cast<size_t>(b_id)].a)].emplace_back(
+                bonds_[static_cast<size_t>(b_id)].b, b_id
+            );
+            tree_adj[static_cast<size_t>(bonds_[static_cast<size_t>(b_id)].b)].emplace_back(
+                bonds_[static_cast<size_t>(b_id)].a, b_id
+            );
+        }
+        auto eval_spectrum = [&](const VectorXd& u_vec, MatrixXd& M_out, MatrixXd& G_out, VectorXd& eps_out) {
+            if (bipartite) {
+                M_out.setZero(n_cell, n_cell);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    M_out(bd.a / 2, bd.b / 2) += bd.j * u_vec(b_id);
+                }
+                G_out.noalias() = M_out.transpose() * M_out;
+                solver.compute(G_out, Eigen::EigenvaluesOnly);
+                eps_out.resize(n_cell);
+                for (int m = 0; m < n_cell; ++m) eps_out(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+            } else {
+                MatrixXd K = MatrixXd::Zero(P_, P_);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    const double val = bd.j * u_vec(b_id);
+                    K(bd.a, bd.b) += val;
+                    K(bd.b, bd.a) -= val;
+                }
+                for (const auto& nnn : nnn_terms_) {
+                    const double val = kappa_ * u_vec(nnn.e1) * u_vec(nnn.e2);
+                    K(nnn.i, nnn.k) += val;
+                    K(nnn.k, nnn.i) -= val;
+                }
+                G_out.noalias() = K.transpose() * K;
+                solver.compute(G_out, Eigen::EigenvaluesOnly);
+                eps_out.resize(n_cell);
+                for (int m = 0; m < n_cell; ++m) eps_out(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(2 * m)));
+            }
+        };
+
+        VectorXd u_gs = VectorXd::Ones(n_bonds);
+        double best_e0 = 1e300;
+        MatrixXd tmpM, tmpG;
+        VectorXd tmpEps;
+        for (int wx : {1, -1}) {
+            for (int wy : {1, -1}) {
+                VectorXd u_raw = VectorXd::Ones(n_bonds);
+                for (int r2 = 0; r2 < l2_; ++r2) {
+                    const int bx = bond_lookup_[static_cast<size_t>(site_index(l1_ - 1, r2, 0) * 3 + 0)];
+                    if (bx >= 0) u_raw(bx) = static_cast<double>(wx);
+                }
+                for (int r1 = 0; r1 < l1_; ++r1) {
+                    const int by = bond_lookup_[static_cast<size_t>(site_index(r1, l2_ - 1, 0) * 3 + 1)];
+                    if (by >= 0) u_raw(by) = static_cast<double>(wy);
+                }
+                std::vector<int> tau(static_cast<size_t>(P_), 0);
+                tau[0] = 1;
+                std::vector<int> stk{0};
+                while (!stk.empty()) {
+                    const int cur = stk.back();
+                    stk.pop_back();
+                    for (const auto& [nb, e_id] : tree_adj[static_cast<size_t>(cur)]) {
+                        if (tau[static_cast<size_t>(nb)] == 0) {
+                            tau[static_cast<size_t>(nb)] = tau[static_cast<size_t>(cur)] * ((u_raw(e_id) > 0.0) ? 1 : -1);
+                            stk.push_back(nb);
+                        }
+                    }
+                }
+                VectorXd ug(n_bonds);
+                for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                    const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                    ug(b_id) = u_raw(b_id) * static_cast<double>(tau[static_cast<size_t>(bd.a)] * tau[static_cast<size_t>(bd.b)]);
+                }
+                eval_spectrum(ug, tmpM, tmpG, tmpEps);
+                const double e0 = -tmpEps.sum();
+                if (e0 < best_e0) {
+                    best_e0 = e0;
+                    u_gs = ug;
+                }
+            }
+        }
+
+        VectorXd eps_gs;
+        eval_spectrum(u_gs, tmpM, tmpG, eps_gs);
+        const double lzf_gs = eval_log_zf(eps_gs, beta);
+        std::vector<VectorXd> eps_1flip(static_cast<size_t>(n_co));
+        VectorXd dlog_vac(n_co), prob_vac(n_co);
+        double sum_p_vac = 0.0;
+        double max_dl_2p = -1e300;
+        bool has_2p = false;
+        {
+            VectorXd u_p = u_gs;
+            for (int ci = 0; ci < n_co; ++ci) {
+                const int b_id = cotree[static_cast<size_t>(ci)];
+                u_p(b_id) = -u_gs(b_id);
+                eval_spectrum(u_p, tmpM, tmpG, eps_1flip[static_cast<size_t>(ci)]);
+                u_p(b_id) = u_gs(b_id);
+                const double dl = eval_log_zf(eps_1flip[static_cast<size_t>(ci)], beta) - lzf_gs;
+                dlog_vac(ci) = dl;
+                const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                prob_vac(ci) = pr;
+                sum_p_vac += pr;
+                if (bond_to_plaqs[static_cast<size_t>(b_id)].size() == 2) {
+                    max_dl_2p = std::max(max_dl_2p, dl);
+                    has_2p = true;
+                }
+            }
+        }
+        int64_t total_evals = 4LL + 1LL + static_cast<int64_t>(n_co);
+
+        const bool allow_bkl = (mode == 3) || (mode == 1);
+        const bool allow_da = (mode == 2) || (mode == 1);
+        const double gamma_k = (allow_da && bipartite && has_2p && max_dl_2p < 0.0) ? (-0.75 * max_dl_2p) : 0.0;
+        if (gamma_k > 0.0) {
+            sum_p_vac = 0.0;
+            for (int ci = 0; ci < n_co; ++ci) {
+                const int b_id = cotree[static_cast<size_t>(ci)];
+                double d_surr = 0.0;
+                if (bond_to_plaqs[static_cast<size_t>(b_id)].size() == 2) {
+                    int s_e = 0;
+                    for (int p_id : bond_to_plaqs[static_cast<size_t>(b_id)]) {
+                        int sgn = 1;
+                        for (int sb : plaq_bonds[static_cast<size_t>(p_id)]) {
+                            if (u_gs(sb) < 0.0) sgn = -sgn;
+                        }
+                        s_e += sgn;
+                    }
+                    d_surr = -0.5 * gamma_k * static_cast<double>(s_e);
+                }
+                const double dl = dlog_vac(ci);
+                const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                prob_vac(ci) = q1 * q2;
+                sum_p_vac += prob_vac(ci);
+            }
+        }
+
+        VectorXd u = u_gs;
+        MatrixXd M, G;
+        VectorXd eps;
+        eval_spectrum(u, M, G, eps);
+        ++total_evals;
+        double log_zf = eval_log_zf(eps, beta);
+        int diff_from_gs = 0;
+        int flips_since_refresh = 0;
+        std::vector<int8_t> w_plaq(static_cast<size_t>(n_plaq), 1);
+        int sum_w = 0;
+        for (int p_id = 0; p_id < n_plaq; ++p_id) {
+            int sgn = 1;
+            for (int b_id : plaq_bonds[static_cast<size_t>(p_id)]) {
+                if (u(b_id) < 0.0) sgn = -sgn;
+            }
+            w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(sgn);
+            sum_w += sgn;
+        }
+
+        bool accel_mode = allow_bkl;
+        bool has_cached_probs = false;
+        int64_t rem_wait = 0;
+        VectorXd cur_probs(n_co), saved_probs(n_co);
+        double cur_sum_p = 0.0, saved_sum_p = 0.0;
+        int saved_return_ci = -1;
+
+        std::mt19937_64 gen(seed ^ 0x9E3779B97F4A7C15ULL);
+        std::uniform_real_distribution<double> uni(1e-300, 1.0);
+        std::uniform_int_distribution<int> bond_dist(0, n_co - 1);
+        VectorXd cand_eps(n_cell);
+
+        auto pack_w_mask = [&]() -> int64_t {
+            int64_t wm = 0;
+            const int lim = std::min(n_plaq, 62);
+            for (int p_id = 0; p_id < lim; ++p_id) {
+                if (w_plaq[static_cast<size_t>(p_id)] < 0) wm |= (1LL << p_id);
+            }
+            return wm;
+        };
+
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> sweep_masks(n_sweeps);
+        VectorXd e_trace(n_sweeps), w_trace(n_sweeps);
+        std::vector<int64_t> jump_masks;
+        jump_masks.reserve(static_cast<size_t>(std::min(n_sweeps * 4, 500000)));
+
+        const int total_sweeps = n_therm + n_sweeps;
+        for (int sw = 0; sw < total_sweeps; ++sw) {
+            int trials_left = n_co;
+            while (trials_left > 0 && accel_mode) {
+                if (rem_wait <= 0) {
+                    if (!has_cached_probs) {
+                        if (diff_from_gs == 0) {
+                            cur_probs = prob_vac;
+                            cur_sum_p = sum_p_vac;
+                        } else {
+                            double sp = 0.0;
+                            for (int ci = 0; ci < n_co; ++ci) {
+                                const int b_id = cotree[static_cast<size_t>(ci)];
+                                double dl = 0.0;
+                                if (bipartite) {
+                                    const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                                    const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                                    const double v_old = M(r_a, r_b);
+                                    std::array<std::pair<int, double>, 2> deltas{};
+                                    int d_cnt = 0;
+                                    for (int m_c = 0; m_c < 3; ++m_c) {
+                                        const int c_col = a_cols[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                                        if (c_col >= 0 && c_col != r_b) {
+                                            const double dlt = -2.0 * v_old * M(r_a, c_col);
+                                            G(r_b, c_col) += dlt;
+                                            G(c_col, r_b) += dlt;
+                                            deltas[static_cast<size_t>(d_cnt++)] = {c_col, dlt};
+                                        }
+                                    }
+                                    solver.compute(G, Eigen::EigenvaluesOnly);
+                                    ++total_evals;
+                                    double lzf_n = 0.0;
+                                    for (int m = 0; m < n_cell; ++m) {
+                                        const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                                        const double be = beta * ep;
+                                        lzf_n += be + std::log1p(std::exp(-2.0 * be));
+                                    }
+                                    for (int di = 0; di < d_cnt; ++di) {
+                                        G(r_b, deltas[static_cast<size_t>(di)].first) -= deltas[static_cast<size_t>(di)].second;
+                                        G(deltas[static_cast<size_t>(di)].first, r_b) -= deltas[static_cast<size_t>(di)].second;
+                                    }
+                                    dl = lzf_n - log_zf;
+                                } else {
+                                    u(b_id) = -u(b_id);
+                                    MatrixXd tmpM2, tmpG2;
+                                    VectorXd tmpE2;
+                                    eval_spectrum(u, tmpM2, tmpG2, tmpE2);
+                                    ++total_evals;
+                                    u(b_id) = -u(b_id);
+                                    dl = eval_log_zf(tmpE2, beta) - log_zf;
+                                }
+                                double d_surr = 0.0;
+                                if (gamma_k > 0.0 && bond_to_plaqs[static_cast<size_t>(b_id)].size() == 2) {
+                                    const int s_e = static_cast<int>(w_plaq[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][0])])
+                                                    + static_cast<int>(w_plaq[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][1])]);
+                                    d_surr = -0.5 * gamma_k * static_cast<double>(s_e);
+                                }
+                                const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                                const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                                const double pr = q1 * q2;
+                                cur_probs(ci) = pr;
+                                sp += pr;
+                                if (sp > 3.0) break;
+                            }
+                            cur_sum_p = sp;
+                        }
+                        has_cached_probs = true;
+                    }
+                    if (cur_sum_p > 3.0) {
+                        accel_mode = false;
+                        has_cached_probs = false;
+                        saved_return_ci = -1;
+                        break;
+                    }
+                    const double p_av = cur_sum_p / static_cast<double>(n_co);
+                    if (p_av <= 1e-300) {
+                        rem_wait = 0;
+                        trials_left = 0;
+                        break;
+                    } else {
+                        const double u_wait = std::generate_canonical<double, 53>(gen);
+                        const double p_clamped = std::min(p_av, 1.0 - 1e-16);
+                        const double raw_k = 1.0 + std::floor(std::log1p(-u_wait) / std::log1p(-p_clamped));
+                        rem_wait = (raw_k > 1e15) ? 1000000000000000LL : std::max<int64_t>(1LL, static_cast<int64_t>(raw_k));
+                    }
+                }
+                if (rem_wait > trials_left) {
+                    rem_wait -= trials_left;
+                    trials_left = 0;
+                } else {
+                    trials_left -= static_cast<int>(rem_wait);
+                    rem_wait = 0;
+                    const double target = std::generate_canonical<double, 53>(gen) * cur_sum_p;
+                    int chosen_ci = 0;
+                    for (int ci = n_co - 1; ci >= 0; --ci) {
+                        if (cur_probs(ci) > 0.0) {
+                            chosen_ci = ci;
+                            break;
+                        }
+                    }
+                    double cum = 0.0;
+                    for (int ci = 0; ci < n_co; ++ci) {
+                        const double pr = cur_probs(ci);
+                        if (pr <= 0.0) continue;
+                        cum += pr;
+                        if (cum > target) {
+                            chosen_ci = ci;
+                            break;
+                        }
+                    }
+                    const int b_id = cotree[static_cast<size_t>(chosen_ci)];
+                    const bool was_gs = (diff_from_gs == 0);
+                    u(b_id) = -u(b_id);
+                    diff_from_gs += (u(b_id) * u_gs(b_id) < 0.0) ? 1 : -1;
+                    const bool now_gs = (diff_from_gs == 0);
+                    for (int p_id : bond_to_plaqs[static_cast<size_t>(b_id)]) {
+                        const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                        w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                        sum_w -= 2 * static_cast<int>(old_w);
+                    }
+                    if (bipartite) {
+                        const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                        const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                        const double v_old = M(r_a, r_b);
+                        for (int m_c = 0; m_c < 3; ++m_c) {
+                            const int c_col = a_cols[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                            if (c_col >= 0 && c_col != r_b) {
+                                const double dlt = -2.0 * v_old * M(r_a, c_col);
+                                G(r_b, c_col) += dlt;
+                                G(c_col, r_b) += dlt;
+                            }
+                        }
+                        M(r_a, r_b) = -v_old;
+                        if (++flips_since_refresh >= 64) {
+                            G.noalias() = M.transpose() * M;
+                            flips_since_refresh = 0;
+                        }
+                        if (was_gs) {
+                            eps = eps_1flip[static_cast<size_t>(chosen_ci)];
+                            log_zf = lzf_gs + dlog_vac(chosen_ci);
+                        } else if (now_gs) {
+                            eps = eps_gs;
+                            log_zf = lzf_gs;
+                        } else {
+                            solver.compute(G, Eigen::EigenvaluesOnly);
+                            ++total_evals;
+                            for (int m = 0; m < n_cell; ++m) eps(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                            log_zf = eval_log_zf(eps, beta);
+                        }
+                    } else {
+                        eval_spectrum(u, M, G, eps);
+                        ++total_evals;
+                        log_zf = eval_log_zf(eps, beta);
+                    }
+                    if (sw >= n_therm && jump_masks.size() < 500000) jump_masks.push_back(pack_w_mask());
+                    if (chosen_ci == saved_return_ci) {
+                        cur_probs.swap(saved_probs);
+                        std::swap(cur_sum_p, saved_sum_p);
+                        has_cached_probs = true;
+                    } else {
+                        saved_probs = cur_probs;
+                        saved_sum_p = cur_sum_p;
+                        saved_return_ci = chosen_ci;
+                        has_cached_probs = false;
+                    }
+                }
+            }
+
+            if (trials_left > 0) {
+                saved_return_ci = -1;
+                int flips_in_rem = 0;
+                for (int step = 0; step < trials_left; ++step) {
+                    const int ci = bond_dist(gen);
+                    const int b_id = cotree[static_cast<size_t>(ci)];
+                    double d_surr = 0.0;
+                    if (gamma_k > 0.0 && bond_to_plaqs[static_cast<size_t>(b_id)].size() == 2) {
+                        const int s_e = static_cast<int>(w_plaq[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][0])])
+                                        + static_cast<int>(w_plaq[static_cast<size_t>(bond_to_plaqs[static_cast<size_t>(b_id)][1])]);
+                        d_surr = -0.5 * gamma_k * static_cast<double>(s_e);
+                        if (d_surr < 0.0 && std::log(uni(gen)) >= d_surr) continue;
+                    }
+                    if (bipartite) {
+                        const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                        const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                        const double v_old = M(r_a, r_b);
+                        std::array<std::pair<int, double>, 2> deltas{};
+                        int d_cnt = 0;
+                        for (int m_c = 0; m_c < 3; ++m_c) {
+                            const int c_col = a_cols[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                            if (c_col >= 0 && c_col != r_b) {
+                                const double dlt = -2.0 * v_old * M(r_a, c_col);
+                                G(r_b, c_col) += dlt;
+                                G(c_col, r_b) += dlt;
+                                deltas[static_cast<size_t>(d_cnt++)] = {c_col, dlt};
+                            }
+                        }
+                        M(r_a, r_b) = -v_old;
+                        u(b_id) = -u(b_id);
+                        solver.compute(G, Eigen::EigenvaluesOnly);
+                        ++total_evals;
+                        double lzf_new = 0.0;
+                        for (int m = 0; m < n_cell; ++m) {
+                            const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                            cand_eps(m) = ep;
+                            const double be = beta * ep;
+                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                        }
+                        const double log_q2 = (lzf_new - log_zf) - d_surr;
+                        if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
+                            eps.swap(cand_eps);
+                            log_zf = lzf_new;
+                            diff_from_gs += (u(b_id) * u_gs(b_id) < 0.0) ? 1 : -1;
+                            for (int p_id : bond_to_plaqs[static_cast<size_t>(b_id)]) {
+                                const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                                w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                                sum_w -= 2 * static_cast<int>(old_w);
+                            }
+                            if (++flips_since_refresh >= 64) {
+                                G.noalias() = M.transpose() * M;
+                                flips_since_refresh = 0;
+                            }
+                            ++flips_in_rem;
+                            if (sw >= n_therm && jump_masks.size() < 500000) jump_masks.push_back(pack_w_mask());
+                        } else {
+                            M(r_a, r_b) = v_old;
+                            u(b_id) = -u(b_id);
+                            for (int di = 0; di < d_cnt; ++di) {
+                                G(r_b, deltas[static_cast<size_t>(di)].first) -= deltas[static_cast<size_t>(di)].second;
+                                G(deltas[static_cast<size_t>(di)].first, r_b) -= deltas[static_cast<size_t>(di)].second;
+                            }
+                        }
+                    } else {
+                        u(b_id) = -u(b_id);
+                        MatrixXd tmpM2, tmpG2;
+                        eval_spectrum(u, tmpM2, tmpG2, cand_eps);
+                        ++total_evals;
+                        const double lzf_new = eval_log_zf(cand_eps, beta);
+                        const double log_q2 = (lzf_new - log_zf) - d_surr;
+                        if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
+                            eps.swap(cand_eps);
+                            log_zf = lzf_new;
+                            diff_from_gs += (u(b_id) * u_gs(b_id) < 0.0) ? 1 : -1;
+                            for (int p_id : bond_to_plaqs[static_cast<size_t>(b_id)]) {
+                                const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                                w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                                sum_w -= 2 * static_cast<int>(old_w);
+                            }
+                            ++flips_in_rem;
+                            if (sw >= n_therm && jump_masks.size() < 500000) jump_masks.push_back(pack_w_mask());
+                        } else {
+                            u(b_id) = -u(b_id);
+                        }
+                    }
+                }
+                if (allow_bkl && trials_left == n_co && flips_in_rem == 0) {
+                    accel_mode = true;
+                    has_cached_probs = false;
+                    rem_wait = 0;
+                }
+            }
+
+            if (sw >= n_therm) {
+                const int mi = sw - n_therm;
+                sweep_masks(mi) = pack_w_mask();
+                double ef = 0.0;
+                for (int m = 0; m < n_cell; ++m) {
+                    ef -= eps(m) * std::tanh(beta * eps(m));
+                }
+                e_trace(mi) = ef / static_cast<double>(P_);
+                w_trace(mi) = static_cast<double>(sum_w) / static_cast<double>(std::max(1, n_plaq));
+            }
+        }
+
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> jumps_out(static_cast<Eigen::Index>(jump_masks.size()));
+        for (size_t i = 0; i < jump_masks.size(); ++i) jumps_out(static_cast<Eigen::Index>(i)) = jump_masks[i];
+        return {sweep_masks, e_trace, w_trace, jumps_out, total_evals};
     }
 
 private:
@@ -1788,8 +2530,8 @@ public:
           jx_(jx),
           jy_(jy),
           jz_(jz) {
-        if (l1_ < 2 || l2_ < 2 || l3_ < 2 || P_ > 2048) {
-            throw std::invalid_argument("Require l1, l2, l3 >= 2 and P = 4*l1*l2*l3 <= 2,048");
+        if (l1_ < 2 || l2_ < 2 || l3_ < 1 || P_ > 2048) {
+            throw std::invalid_argument("Require l1, l2 >= 2, l3 >= 1 and P = 4*l1*l2*l3 <= 2,048");
         }
         build_lattice();
     }
@@ -1825,7 +2567,8 @@ public:
         int n_sweeps = 800,
         int swap_interval = 2,
         int n_bins = 10,
-        uint64_t seed = 2026
+        uint64_t seed = 2026,
+        bool use_hybrid_accel = true
     ) const {
         const int n_t = static_cast<int>(temps_in.size());
         if (n_t < 2) {
@@ -1932,12 +2675,14 @@ public:
         //   1) Zero-eigensolve KAME vacuum probability table {prob_vac(k, ci)} in accel_mode (sum_p <= 3.0),
         //   2) Calibrated antisymmetric per-decagon loop-tension scale eta_plaq(k) for exact 2-stage Metropolis.
         VectorXd eps_gs;
+        std::vector<int8_t> gs_probe_w3;
         std::vector<VectorXd> eps_1flip(static_cast<size_t>(n_flip));
         {
             ReplicaState gs_probe;
             gs_probe.u = u_gs;
             rebuild_state(gs_probe, (*solvers_holder)[0]);
             eps_gs = gs_probe.eps;
+            gs_probe_w3 = gs_probe.w_plaq;
             for (int ci = 0; ci < n_flip; ++ci) {
                 const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
                 gs_probe.u(b_id) = -u_gs(b_id);
@@ -1956,15 +2701,30 @@ public:
             lzf_gs(k) = eval_log_zf(eps_gs, betas(k));
             double sp = 0.0;
             for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
                 const double dl = eval_log_zf(eps_1flip[static_cast<size_t>(ci)], betas(k)) - lzf_gs(k);
                 dlog_vac(k, ci) = dl;
-                const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                double gv = 0.0;
+                if (use_hybrid_accel && dl < 0.0) {
+                    // Conservative 25% vacuum lower bound guarantees d_surr >= Delta_exact even in disordered critical bulk
+                    gv = 0.25 * (-dl);
+                    gamma_vac(k, ci) = gv;
+                }
+                double d_surr = 0.0;
+                const int m_p = static_cast<int>(bond_to_plaqs_[static_cast<size_t>(b_id)].size());
+                if (m_p > 0 && gv > 0.0) {
+                    int s_e = 0;
+                    for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                        s_e += static_cast<int>(gs_probe_w3[static_cast<size_t>(p_id)]);
+                    }
+                    if (s_e == m_p) d_surr = -gv;
+                    else if (s_e == -m_p) d_surr = gv;
+                }
+                const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                const double pr = q1 * q2;
                 prob_vac(k, ci) = pr;
                 sp += pr;
-                if (dl < 0.0) {
-                    // Conservative 25% vacuum lower bound guarantees d_0 >= Delta_exact even in disordered critical bulk (zero Peskun loss)
-                    gamma_vac(k, ci) = 0.25 * (-dl);
-                }
             }
             sum_p_vac(k) = sp;
         }
@@ -1992,7 +2752,7 @@ public:
                 if (st.u(b_id) * u_gs(b_id) < 0.0) ++st.diff_from_gs;
             }
             st.log_zf = eval_log_zf(st.eps, betas(k));
-            st.accel_mode = (sum_p_vac(k) <= 3.0 && st.diff_from_gs == 0);
+            st.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && st.diff_from_gs == 0);
         }
 
         MatrixXd bin_e = MatrixXd::Zero(n_t, n_bins);
@@ -2160,8 +2920,25 @@ public:
                                     st.cur_probs.resize(n_flip);
                                     double sp = 0.0;
                                     for (int ci = 0; ci < n_flip; ++ci) {
+                                        const int b_id = flip_ptr[ci];
+                                        double d_surr = 0.0;
+                                        const int m_p = static_cast<int>(b2p_ptr[b_id].size());
+                                        if (m_p > 0) {
+                                            const double gv =
+                                                gamma_vac_ptr[static_cast<size_t>(ci) * static_cast<size_t>(n_t) + k_idx];
+                                            if (gv > 0.0) {
+                                                int s_e = 0;
+                                                for (int p_id : b2p_ptr[b_id]) {
+                                                    s_e += static_cast<int>(st.w_plaq[static_cast<size_t>(p_id)]);
+                                                }
+                                                if (s_e == m_p) d_surr = -gv;
+                                                else if (s_e == -m_p) d_surr = gv;
+                                            }
+                                        }
                                         const double dl = eval_candidate_dlog(ci);
-                                        const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                                        const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                                        const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                                        const double pr = q1 * q2;
                                         st.cur_probs(ci) = pr;
                                         sp += pr;
                                         if (sp > 3.0) break;
@@ -2171,6 +2948,7 @@ public:
                                 st.cached_beta_idx = static_cast<int>(k_idx);
                             }
                             if (st.cur_sum_p > 3.0) {
+                                // Exit accel_mode back to standard Metropolis (gamma_vac == 0 here!) once sum_p > 3.0
                                 st.accel_mode = false;
                                 st.cached_beta_idx = -1;
                                 st.saved_beta_idx = -1;
@@ -2179,11 +2957,13 @@ public:
                             }
                             const double p_av = st.cur_sum_p / static_cast<double>(n_flip);
                             if (p_av <= 1e-300) {
-                                st.rem_wait = static_cast<int64_t>(sw_end - sw) * static_cast<int64_t>(n_flip) + 1LL;
+                                st.rem_wait = 0;
+                                trials_left = 0;
+                                break;
                             } else {
-                                const double l_num = std::log(uni(gen));
-                                const double l_den = std::log1p(-std::min(p_av, 1.0 - 1e-16));
-                                const double raw_k = std::ceil(l_num / l_den);
+                                const double u_wait = std::generate_canonical<double, 53>(gen);
+                                const double p_clamped = std::min(p_av, 1.0 - 1e-16);
+                                const double raw_k = 1.0 + std::floor(std::log1p(-u_wait) / std::log1p(-p_clamped));
                                 st.rem_wait = (raw_k > 1e15) ? 1000000000000000LL
                                                              : std::max<int64_t>(1LL, static_cast<int64_t>(raw_k));
                             }
@@ -2195,12 +2975,20 @@ public:
                         } else {
                             trials_left -= static_cast<int>(st.rem_wait);
                             st.rem_wait = 0;
-                            const double target = uni(gen) * st.cur_sum_p;
-                            int chosen_ci = n_flip - 1;
+                            const double target = std::generate_canonical<double, 53>(gen) * st.cur_sum_p;
+                            int chosen_ci = 0;
+                            for (int ci = n_flip - 1; ci >= 0; --ci) {
+                                if (st.cur_probs(ci) > 0.0) {
+                                    chosen_ci = ci;
+                                    break;
+                                }
+                            }
                             double cum = 0.0;
                             for (int ci = 0; ci < n_flip; ++ci) {
-                                cum += st.cur_probs(ci);
-                                if (cum >= target) {
+                                const double pr = st.cur_probs(ci);
+                                if (pr <= 0.0) continue;
+                                cum += pr;
+                                if (cum > target) {
                                     chosen_ci = ci;
                                     break;
                                 }
@@ -2307,7 +3095,7 @@ public:
                                 }
                             }
                         }
-                        if (trials_left == n_flip && flips_in_rem == 0 && sum_p_vac_ptr[k_idx] <= 3.0) {
+                        if (use_hybrid_accel && trials_left == n_flip && flips_in_rem == 0 && sum_p_vac_ptr[k_idx] <= 3.0) {
                             st.accel_mode = true;
                             st.cached_beta_idx = -1;
                             st.rem_wait = 0;
@@ -2377,13 +3165,13 @@ public:
                         sa.saved_return_ci = -1;
                         sa.rem_wait = 0;
                         sa.has_f32 = false;
-                        sa.accel_mode = (sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
+                        sa.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
                         sb.cached_beta_idx = -1;
                         sb.saved_beta_idx = -1;
                         sb.saved_return_ci = -1;
                         sb.rem_wait = 0;
                         sb.has_f32 = false;
-                        sb.accel_mode = (sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
+                        sb.accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
                         if (sw_end > n_therm) swap_acc(k) += 1.0;
                     }
                 }
@@ -2464,6 +3252,490 @@ public:
         int64_t total_evals = 8LL + 1LL + static_cast<int64_t>(n_flip) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
         return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
+    }
+
+    // Exact enumeration of 3D decagon-flux Boltzmann probabilities pi_exact(W_10) over all 2^n_flip configurations
+    std::pair<Eigen::Array<int64_t, Eigen::Dynamic, 1>, VectorXd>
+    exact_plaquette_flux_distribution(double temperature) const {
+        if (!(temperature > 0.0)) {
+            throw std::invalid_argument("temperature must be strictly positive");
+        }
+        const int n_flip = static_cast<int>(flippable_bonds_.size());
+        if (n_flip > 16) {
+            throw std::invalid_argument("Exact 2^n_flip enumeration requires n_flip <= 16");
+        }
+        const int n_half = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        const int n_plaq = 4 * n_uc_;
+        const double beta = 1.0 / temperature;
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(n_half);
+
+        const VectorXd u_gs = best_flux_free_twist_gauge_fixed();
+        VectorXd u = u_gs;
+        const int total_cfg = 1 << n_flip;
+        std::vector<std::pair<int64_t, double>> raw(static_cast<size_t>(total_cfg));
+        double max_lzf = -1e300;
+        for (int mask = 0; mask < total_cfg; ++mask) {
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                u(b_id) = ((mask >> ci) & 1) ? -u_gs(b_id) : u_gs(b_id);
+            }
+            MatrixXd M = MatrixXd::Zero(n_half, n_half);
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                M(bd.a / 2, bd.b / 2) += bd.j * u(b_id);
+            }
+            MatrixXd G = M.transpose() * M;
+            solver.compute(G, Eigen::EigenvaluesOnly);
+            double lzf = 0.0;
+            for (int m = 0; m < n_half; ++m) {
+                const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                const double be = beta * ep;
+                lzf += be + std::log1p(std::exp(-2.0 * be));
+            }
+            int64_t w_mask = 0;
+            const int lim = std::min(n_plaq, 62);
+            for (int p_id = 0; p_id < lim; ++p_id) {
+                int sgn = 1;
+                for (int b_id : plaq_bonds_[static_cast<size_t>(p_id)]) {
+                    if (u(b_id) < 0.0) sgn = -sgn;
+                }
+                if (sgn < 0) w_mask |= (1LL << p_id);
+            }
+            raw[static_cast<size_t>(mask)] = {w_mask, lzf};
+            max_lzf = std::max(max_lzf, lzf);
+        }
+
+        std::sort(raw.begin(), raw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<int64_t> uniq_masks;
+        std::vector<double> uniq_weights;
+        double z_sum = 0.0;
+        for (const auto& [wm, lzf] : raw) {
+            const double wt = std::exp(lzf - max_lzf);
+            z_sum += wt;
+            if (!uniq_masks.empty() && uniq_masks.back() == wm) {
+                uniq_weights.back() += wt;
+            } else {
+                uniq_masks.push_back(wm);
+                uniq_weights.push_back(wt);
+            }
+        }
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> masks_out(static_cast<Eigen::Index>(uniq_masks.size()));
+        VectorXd probs_out(static_cast<Eigen::Index>(uniq_masks.size()));
+        for (size_t i = 0; i < uniq_masks.size(); ++i) {
+            masks_out(static_cast<Eigen::Index>(i)) = uniq_masks[i];
+            probs_out(static_cast<Eigen::Index>(i)) = uniq_weights[i] / z_sum;
+        }
+        return {masks_out, probs_out};
+    }
+
+    // Single-temperature 3D Markov chain trace for auditing exact detailed balance, BKL residence-time weighting,
+    // and single-chain integrated autocorrelation time tau_int (mode: 0=Metropolis, 1=Hybrid, 2=Pure DA, 3=Pure BKL).
+    std::tuple<
+        Eigen::Array<int64_t, Eigen::Dynamic, 1>,  // sweep_plaq_masks
+        VectorXd,                                  // energy_per_spin_trace
+        VectorXd,                                  // mean_flux_10_trace
+        Eigen::Array<int64_t, Eigen::Dynamic, 1>,  // unweighted_jump_plaq_masks
+        int64_t                                    // total_eigen_evals
+    >
+    audit_qmc_single_chain(
+        double temperature,
+        int n_therm = 500,
+        int n_sweeps = 5000,
+        int mode = 1,
+        uint64_t seed = 2026
+    ) const {
+        if (!(temperature > 0.0) || n_therm < 0 || n_sweeps < 1) {
+            throw std::invalid_argument("Require temperature > 0, n_therm >= 0, n_sweeps >= 1");
+        }
+        const int n_half = P_ / 2;
+        const int n_bonds = static_cast<int>(bonds_.size());
+        const int n_flip = static_cast<int>(flippable_bonds_.size());
+        const int n_plaq = 4 * n_uc_;
+        const double beta = 1.0 / temperature;
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(n_half);
+
+        auto eval_log_zf = [](const VectorXd& eps, double b_val) noexcept -> double {
+            double acc = 0.0;
+            for (Eigen::Index m = 0; m < eps.size(); ++m) {
+                const double be = b_val * eps(m);
+                acc += be + std::log1p(std::exp(-2.0 * be));
+            }
+            return acc;
+        };
+        auto eval_spec = [&](const VectorXd& u_vec, MatrixXd& M_out, MatrixXd& G_out, VectorXd& eps_out) {
+            M_out.setZero(n_half, n_half);
+            for (int b_id = 0; b_id < n_bonds; ++b_id) {
+                const auto& bd = bonds_[static_cast<size_t>(b_id)];
+                M_out(bd.a / 2, bd.b / 2) += bd.j * u_vec(b_id);
+            }
+            G_out.noalias() = M_out.transpose() * M_out;
+            solver.compute(G_out, Eigen::EigenvaluesOnly);
+            eps_out.resize(n_half);
+            for (int m = 0; m < n_half; ++m) eps_out(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+        };
+
+        const VectorXd u_gs = best_flux_free_twist_gauge_fixed();
+        MatrixXd tmpM, tmpG;
+        VectorXd eps_gs;
+        eval_spec(u_gs, tmpM, tmpG, eps_gs);
+        const double lzf_gs = eval_log_zf(eps_gs, beta);
+
+        std::vector<VectorXd> eps_1flip(static_cast<size_t>(n_flip));
+        VectorXd dlog_vac(n_flip), prob_vac(n_flip), gamma_vac = VectorXd::Zero(n_flip);
+        double sum_p_vac = 0.0;
+        {
+            VectorXd u_p = u_gs;
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                u_p(b_id) = -u_gs(b_id);
+                eval_spec(u_p, tmpM, tmpG, eps_1flip[static_cast<size_t>(ci)]);
+                u_p(b_id) = u_gs(b_id);
+                const double dl = eval_log_zf(eps_1flip[static_cast<size_t>(ci)], beta) - lzf_gs;
+                dlog_vac(ci) = dl;
+                const double pr = (dl >= 0.0) ? 1.0 : std::exp(dl);
+                prob_vac(ci) = pr;
+                sum_p_vac += pr;
+                if (dl < 0.0) gamma_vac(ci) = 0.25 * (-dl);
+            }
+        }
+        int64_t total_evals = 8LL + 1LL + static_cast<int64_t>(n_flip);
+
+        const bool allow_bkl = (mode == 3) || (mode == 1);
+        const bool allow_da = (mode == 2) || (mode == 1);
+        if (!allow_da) {
+            gamma_vac.setZero();
+        } else {
+            sum_p_vac = 0.0;
+            for (int ci = 0; ci < n_flip; ++ci) {
+                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                double d_surr = 0.0;
+                const int m_p = static_cast<int>(bond_to_plaqs_[static_cast<size_t>(b_id)].size());
+                if (m_p > 0 && gamma_vac(ci) > 0.0) {
+                    int s_e = 0;
+                    for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                        int sgn = 1;
+                        for (int sb : plaq_bonds_[static_cast<size_t>(p_id)]) {
+                            if (u_gs(sb) < 0.0) sgn = -sgn;
+                        }
+                        s_e += sgn;
+                    }
+                    if (s_e == m_p) d_surr = -gamma_vac(ci);
+                    else if (s_e == -m_p) d_surr = gamma_vac(ci);
+                }
+                const double dl = dlog_vac(ci);
+                const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                prob_vac(ci) = q1 * q2;
+                sum_p_vac += prob_vac(ci);
+            }
+        }
+
+        std::mt19937_64 gen(seed ^ 0x9E3779B97F4A7C15ULL);
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        std::uniform_real_distribution<double> uni(1e-300, 1.0);
+        std::uniform_int_distribution<int> bond_dist(0, n_flip - 1);
+
+        const double l_eff = static_cast<double>(std::min({l1_, l2_, l3_}));
+        const double t_seed = std::max(0.0128, 0.0285 - 0.140 / (l_eff * l_eff));
+        const double p_flip = (temperature <= t_seed) ? 0.0 : (0.5 * std::min(1.0, std::pow((temperature - t_seed) / 0.25, 1.3)));
+        VectorXd u = u_gs;
+        if (p_flip > 0.0) {
+            for (int b_id : flippable_bonds_) {
+                if (udist(gen) < p_flip) u(b_id) = -u(b_id);
+            }
+        }
+        MatrixXd M, G;
+        VectorXd eps;
+        eval_spec(u, M, G, eps);
+        ++total_evals;
+        double log_zf = eval_log_zf(eps, beta);
+        int diff_from_gs = 0;
+        for (int ci = 0; ci < n_flip; ++ci) {
+            const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+            if (u(b_id) * u_gs(b_id) < 0.0) ++diff_from_gs;
+        }
+        int flips_since_refresh = 0;
+        std::vector<int8_t> w_plaq(static_cast<size_t>(n_plaq), 1);
+        int sum_w = 0;
+        for (int p_id = 0; p_id < n_plaq; ++p_id) {
+            int sgn = 1;
+            for (int b_id : plaq_bonds_[static_cast<size_t>(p_id)]) {
+                if (u(b_id) < 0.0) sgn = -sgn;
+            }
+            w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(sgn);
+            sum_w += sgn;
+        }
+
+        bool accel_mode = allow_bkl && (diff_from_gs == 0);
+        bool has_cached_probs = false;
+        int64_t rem_wait = 0;
+        VectorXd cur_probs(n_flip), saved_probs(n_flip);
+        double cur_sum_p = 0.0, saved_sum_p = 0.0;
+        int saved_return_ci = -1;
+        VectorXd cand_eps(n_half);
+
+        auto pack_w_mask = [&]() -> int64_t {
+            int64_t wm = 0;
+            const int lim = std::min(n_plaq, 62);
+            for (int p_id = 0; p_id < lim; ++p_id) {
+                if (w_plaq[static_cast<size_t>(p_id)] < 0) wm |= (1LL << p_id);
+            }
+            return wm;
+        };
+
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> sweep_masks(n_sweeps);
+        VectorXd e_trace(n_sweeps), w_trace(n_sweeps);
+        std::vector<int64_t> jump_masks;
+        jump_masks.reserve(static_cast<size_t>(std::min(n_sweeps * 4, 500000)));
+
+        const int total_sweeps = n_therm + n_sweeps;
+        for (int sw = 0; sw < total_sweeps; ++sw) {
+            int trials_left = n_flip;
+            while (trials_left > 0 && accel_mode) {
+                if (rem_wait <= 0) {
+                    if (!has_cached_probs) {
+                        if (diff_from_gs == 0) {
+                            cur_probs = prob_vac;
+                            cur_sum_p = sum_p_vac;
+                        } else {
+                            double sp = 0.0;
+                            for (int ci = 0; ci < n_flip; ++ci) {
+                                const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                                const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                                const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                                const double v_old = M(r_a, r_b);
+                                std::array<std::pair<int, double>, 2> deltas{};
+                                int d_cnt = 0;
+                                for (int m_c = 0; m_c < 3; ++m_c) {
+                                    const int c_col = a_cols_[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                                    if (c_col >= 0 && c_col != r_b) {
+                                        const double dlt = -2.0 * v_old * M(r_a, c_col);
+                                        G(r_b, c_col) += dlt;
+                                        G(c_col, r_b) += dlt;
+                                        deltas[static_cast<size_t>(d_cnt++)] = {c_col, dlt};
+                                    }
+                                }
+                                solver.compute(G, Eigen::EigenvaluesOnly);
+                                ++total_evals;
+                                double lzf_n = 0.0;
+                                for (int m = 0; m < n_half; ++m) {
+                                    const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                                    const double be = beta * ep;
+                                    lzf_n += be + std::log1p(std::exp(-2.0 * be));
+                                }
+                                for (int di = 0; di < d_cnt; ++di) {
+                                    G(r_b, deltas[static_cast<size_t>(di)].first) -= deltas[static_cast<size_t>(di)].second;
+                                    G(deltas[static_cast<size_t>(di)].first, r_b) -= deltas[static_cast<size_t>(di)].second;
+                                }
+                                const double dl = lzf_n - log_zf;
+                                double d_surr = 0.0;
+                                const int m_p = static_cast<int>(bond_to_plaqs_[static_cast<size_t>(b_id)].size());
+                                if (m_p > 0 && gamma_vac(ci) > 0.0) {
+                                    int s_e = 0;
+                                    for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                                        s_e += static_cast<int>(w_plaq[static_cast<size_t>(p_id)]);
+                                    }
+                                    if (s_e == m_p) d_surr = -gamma_vac(ci);
+                                    else if (s_e == -m_p) d_surr = gamma_vac(ci);
+                                }
+                                const double q1 = (d_surr >= 0.0) ? 1.0 : std::exp(d_surr);
+                                const double q2 = (dl - d_surr >= 0.0) ? 1.0 : std::exp(dl - d_surr);
+                                const double pr = q1 * q2;
+                                cur_probs(ci) = pr;
+                                sp += pr;
+                                if (sp > 3.0) break;
+                            }
+                            cur_sum_p = sp;
+                        }
+                        has_cached_probs = true;
+                    }
+                    if (cur_sum_p > 3.0) {
+                        accel_mode = false;
+                        has_cached_probs = false;
+                        saved_return_ci = -1;
+                        break;
+                    }
+                    const double p_av = cur_sum_p / static_cast<double>(n_flip);
+                    if (p_av <= 1e-300) {
+                        rem_wait = 0;
+                        trials_left = 0;
+                        break;
+                    } else {
+                        const double u_wait = std::generate_canonical<double, 53>(gen);
+                        const double p_clamped = std::min(p_av, 1.0 - 1e-16);
+                        const double raw_k = 1.0 + std::floor(std::log1p(-u_wait) / std::log1p(-p_clamped));
+                        rem_wait = (raw_k > 1e15) ? 1000000000000000LL : std::max<int64_t>(1LL, static_cast<int64_t>(raw_k));
+                    }
+                }
+                if (rem_wait > trials_left) {
+                    rem_wait -= trials_left;
+                    trials_left = 0;
+                } else {
+                    trials_left -= static_cast<int>(rem_wait);
+                    rem_wait = 0;
+                    const double target = std::generate_canonical<double, 53>(gen) * cur_sum_p;
+                    int chosen_ci = 0;
+                    for (int ci = n_flip - 1; ci >= 0; --ci) {
+                        if (cur_probs(ci) > 0.0) {
+                            chosen_ci = ci;
+                            break;
+                        }
+                    }
+                    double cum = 0.0;
+                    for (int ci = 0; ci < n_flip; ++ci) {
+                        const double pr = cur_probs(ci);
+                        if (pr <= 0.0) continue;
+                        cum += pr;
+                        if (cum > target) {
+                            chosen_ci = ci;
+                            break;
+                        }
+                    }
+                    const int b_id = flippable_bonds_[static_cast<size_t>(chosen_ci)];
+                    const bool was_gs = (diff_from_gs == 0);
+                    u(b_id) = -u(b_id);
+                    diff_from_gs += (u(b_id) * u_gs(b_id) < 0.0) ? 1 : -1;
+                    const bool now_gs = (diff_from_gs == 0);
+                    for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                        const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                        w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                        sum_w -= 2 * static_cast<int>(old_w);
+                    }
+                    const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                    const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                    const double v_old = M(r_a, r_b);
+                    for (int m_c = 0; m_c < 3; ++m_c) {
+                        const int c_col = a_cols_[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                        if (c_col >= 0 && c_col != r_b) {
+                            const double dlt = -2.0 * v_old * M(r_a, c_col);
+                            G(r_b, c_col) += dlt;
+                            G(c_col, r_b) += dlt;
+                        }
+                    }
+                    M(r_a, r_b) = -v_old;
+                    if (++flips_since_refresh >= 64) {
+                        G.noalias() = M.transpose() * M;
+                        flips_since_refresh = 0;
+                    }
+                    if (was_gs) {
+                        eps = eps_1flip[static_cast<size_t>(chosen_ci)];
+                        log_zf = lzf_gs + dlog_vac(chosen_ci);
+                    } else if (now_gs) {
+                        eps = eps_gs;
+                        log_zf = lzf_gs;
+                    } else {
+                        solver.compute(G, Eigen::EigenvaluesOnly);
+                        ++total_evals;
+                        for (int m = 0; m < n_half; ++m) eps(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                        log_zf = eval_log_zf(eps, beta);
+                    }
+                    if (sw >= n_therm && jump_masks.size() < 500000) jump_masks.push_back(pack_w_mask());
+                    if (chosen_ci == saved_return_ci) {
+                        cur_probs.swap(saved_probs);
+                        std::swap(cur_sum_p, saved_sum_p);
+                        has_cached_probs = true;
+                    } else {
+                        saved_probs = cur_probs;
+                        saved_sum_p = cur_sum_p;
+                        saved_return_ci = chosen_ci;
+                        has_cached_probs = false;
+                    }
+                }
+            }
+
+            if (trials_left > 0) {
+                saved_return_ci = -1;
+                int flips_in_rem = 0;
+                for (int step = 0; step < trials_left; ++step) {
+                    const int ci = bond_dist(gen);
+                    const int b_id = flippable_bonds_[static_cast<size_t>(ci)];
+                    double d_surr = 0.0;
+                    const int m_p = static_cast<int>(bond_to_plaqs_[static_cast<size_t>(b_id)].size());
+                    if (m_p > 0 && gamma_vac(ci) > 0.0) {
+                        int s_e = 0;
+                        for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                            s_e += static_cast<int>(w_plaq[static_cast<size_t>(p_id)]);
+                        }
+                        if (s_e == m_p) {
+                            d_surr = -gamma_vac(ci);
+                            if (std::log(uni(gen)) >= d_surr) continue;
+                        } else if (s_e == -m_p) {
+                            d_surr = gamma_vac(ci);
+                        }
+                    }
+                    const int r_a = bonds_[static_cast<size_t>(b_id)].a / 2;
+                    const int r_b = bonds_[static_cast<size_t>(b_id)].b / 2;
+                    const double v_old = M(r_a, r_b);
+                    std::array<std::pair<int, double>, 2> deltas{};
+                    int d_cnt = 0;
+                    for (int m_c = 0; m_c < 3; ++m_c) {
+                        const int c_col = a_cols_[static_cast<size_t>(r_a)][static_cast<size_t>(m_c)];
+                        if (c_col >= 0 && c_col != r_b) {
+                            const double dlt = -2.0 * v_old * M(r_a, c_col);
+                            G(r_b, c_col) += dlt;
+                            G(c_col, r_b) += dlt;
+                            deltas[static_cast<size_t>(d_cnt++)] = {c_col, dlt};
+                        }
+                    }
+                    M(r_a, r_b) = -v_old;
+                    u(b_id) = -u(b_id);
+                    solver.compute(G, Eigen::EigenvaluesOnly);
+                    ++total_evals;
+                    double lzf_new = 0.0;
+                    for (int m = 0; m < n_half; ++m) {
+                        const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                        cand_eps(m) = ep;
+                        const double be = beta * ep;
+                        lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                    }
+                    const double log_q2 = (lzf_new - log_zf) - d_surr;
+                    if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
+                        eps.swap(cand_eps);
+                        log_zf = lzf_new;
+                        diff_from_gs += (u(b_id) * u_gs(b_id) < 0.0) ? 1 : -1;
+                        for (int p_id : bond_to_plaqs_[static_cast<size_t>(b_id)]) {
+                            const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                            w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                            sum_w -= 2 * static_cast<int>(old_w);
+                        }
+                        if (++flips_since_refresh >= 64) {
+                            G.noalias() = M.transpose() * M;
+                            flips_since_refresh = 0;
+                        }
+                        ++flips_in_rem;
+                        if (sw >= n_therm && jump_masks.size() < 500000) jump_masks.push_back(pack_w_mask());
+                    } else {
+                        M(r_a, r_b) = v_old;
+                        u(b_id) = -u(b_id);
+                        for (int di = 0; di < d_cnt; ++di) {
+                            G(r_b, deltas[static_cast<size_t>(di)].first) -= deltas[static_cast<size_t>(di)].second;
+                            G(deltas[static_cast<size_t>(di)].first, r_b) -= deltas[static_cast<size_t>(di)].second;
+                        }
+                    }
+                }
+                if (allow_bkl && trials_left == n_flip && flips_in_rem == 0) {
+                    accel_mode = true;
+                    has_cached_probs = false;
+                    rem_wait = 0;
+                }
+            }
+
+            if (sw >= n_therm) {
+                const int mi = sw - n_therm;
+                sweep_masks(mi) = pack_w_mask();
+                double ef = 0.0;
+                for (int m = 0; m < n_half; ++m) {
+                    ef -= eps(m) * std::tanh(beta * eps(m));
+                }
+                e_trace(mi) = ef / static_cast<double>(P_);
+                w_trace(mi) = static_cast<double>(sum_w) / static_cast<double>(std::max(1, n_plaq));
+            }
+        }
+
+        Eigen::Array<int64_t, Eigen::Dynamic, 1> jumps_out(static_cast<Eigen::Index>(jump_masks.size()));
+        for (size_t i = 0; i < jump_masks.size(); ++i) jumps_out(static_cast<Eigen::Index>(i)) = jump_masks[i];
+        return {sweep_masks, e_trace, w_trace, jumps_out, total_evals};
     }
 
 private:

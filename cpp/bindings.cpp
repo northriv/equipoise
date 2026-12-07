@@ -390,14 +390,17 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 int n_sweeps,
                 int swap_interval,
                 uint64_t seed,
-                int n_bins
+                int n_bins,
+                bool use_hybrid_accel
             ) {
                 Eigen::VectorXd t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out;
                 int64_t total_evals = 0;
                 {
                     py::gil_scoped_release release;
                     std::tie(t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out, total_evals) =
-                        self.thermodynamics_qmc_parallel(temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins);
+                        self.thermodynamics_qmc_parallel(
+                            temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel
+                        );
                 }
                 py::dict res;
                 res["temperatures"] = t_out;
@@ -418,7 +421,34 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("n_sweeps") = 300,
             py::arg("swap_interval") = 2,
             py::arg("seed") = 42ULL,
-            py::arg("n_bins") = 10
+            py::arg("n_bins") = 10,
+            py::arg("use_hybrid_accel") = true
+        )
+        .def("exact_plaquette_flux_distribution", &KitaevHoneycombCpp::exact_plaquette_flux_distribution, py::arg("temperature"))
+        .def(
+            "audit_qmc_single_chain",
+            [](const KitaevHoneycombCpp& self, double temperature, int n_therm, int n_sweeps, int mode, uint64_t seed) {
+                Eigen::Array<int64_t, Eigen::Dynamic, 1> sw_m, jp_m;
+                Eigen::VectorXd e_tr, w_tr;
+                int64_t evals = 0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(sw_m, e_tr, w_tr, jp_m, evals) =
+                        self.audit_qmc_single_chain(temperature, n_therm, n_sweeps, mode, seed);
+                }
+                py::dict d;
+                d["sweep_plaq_masks"] = sw_m;
+                d["energy_trace"] = e_tr;
+                d["flux_trace"] = w_tr;
+                d["unweighted_jump_masks"] = jp_m;
+                d["total_eigen_evals"] = evals;
+                return d;
+            },
+            py::arg("temperature"),
+            py::arg("n_therm") = 500,
+            py::arg("n_sweeps") = 5000,
+            py::arg("mode") = 1,
+            py::arg("seed") = 2026ULL
         );
 
     py::class_<KitaevHyperhoneycomb3DCpp, std::shared_ptr<KitaevHyperhoneycomb3DCpp>>(m, "KitaevHyperhoneycomb3DCpp")
@@ -447,7 +477,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 int n_sweeps,
                 int swap_interval,
                 int n_bins,
-                uint64_t seed
+                uint64_t seed,
+                bool use_hybrid_accel
             ) {
                 Eigen::VectorXd t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o;
                 int64_t total_evals = 0;
@@ -455,7 +486,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     py::gil_scoped_release release;
                     std::tie(t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o, total_evals) =
                         self.thermodynamics_qmc_parallel(
-                            temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed
+                            temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel
                         );
                 }
                 py::dict res;
@@ -477,6 +508,33 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("n_sweeps") = 800,
             py::arg("swap_interval") = 2,
             py::arg("n_bins") = 10,
+            py::arg("seed") = 2026ULL,
+            py::arg("use_hybrid_accel") = true
+        )
+        .def("exact_plaquette_flux_distribution", &KitaevHyperhoneycomb3DCpp::exact_plaquette_flux_distribution, py::arg("temperature"))
+        .def(
+            "audit_qmc_single_chain",
+            [](const KitaevHyperhoneycomb3DCpp& self, double temperature, int n_therm, int n_sweeps, int mode, uint64_t seed) {
+                Eigen::Array<int64_t, Eigen::Dynamic, 1> sw_m, jp_m;
+                Eigen::VectorXd e_tr, w_tr;
+                int64_t evals = 0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(sw_m, e_tr, w_tr, jp_m, evals) =
+                        self.audit_qmc_single_chain(temperature, n_therm, n_sweeps, mode, seed);
+                }
+                py::dict d;
+                d["sweep_plaq_masks"] = sw_m;
+                d["energy_trace"] = e_tr;
+                d["flux_trace"] = w_tr;
+                d["unweighted_jump_masks"] = jp_m;
+                d["total_eigen_evals"] = evals;
+                return d;
+            },
+            py::arg("temperature"),
+            py::arg("n_therm") = 500,
+            py::arg("n_sweeps") = 5000,
+            py::arg("mode") = 1,
             py::arg("seed") = 2026ULL
         );
 }

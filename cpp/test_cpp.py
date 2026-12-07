@@ -252,6 +252,57 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertGreater(float(res_hh["mean_flux_10"][0]), 0.92)
         self.assertAlmostEqual(float(res_hh["entropy_per_spin"][-1]) / np.log(2.0), 1.0, delta=0.02)
 
+    def test_majorana_qmc_bkl_da_exact_flux_distribution_and_waiting_weights(self):
+        def tv_vs_exact(samples, ex_masks, ex_probs):
+            idx = {int(m): i for i, m in enumerate(ex_masks)}
+            cnt = np.zeros(len(ex_probs), dtype=np.float64)
+            for s in samples:
+                k = idx.get(int(s), -1)
+                if k >= 0:
+                    cnt[k] += 1.0
+            emp = cnt / max(1.0, float(len(samples)))
+            return 0.5 * float(np.sum(np.abs(emp - ex_probs)))
+
+        # 1a. 2D Honeycomb (2x2, P=8, n_co=5 -> 32 gauge states, 8 flux sectors) tight TV < 0.012 parity
+        hc2 = cpp.KitaevHoneycombCpp(2, 2, 1.0, 1.0, 1.0, 0.0)
+        ex_m2s, ex_p2s = hc2.exact_plaquette_flux_distribution(0.085)
+        self.assertAlmostEqual(float(np.sum(ex_p2s)), 1.0, places=12)
+        r2s_mh = hc2.audit_qmc_single_chain(0.085, n_therm=2000, n_sweeps=60000, mode=0, seed=11)
+        r2s_hy = hc2.audit_qmc_single_chain(0.085, n_therm=2000, n_sweeps=60000, mode=1, seed=22)
+        self.assertLess(tv_vs_exact(r2s_mh["sweep_plaq_masks"], ex_m2s, ex_p2s), 0.012)
+        self.assertLess(tv_vs_exact(r2s_hy["sweep_plaq_masks"], ex_m2s, ex_p2s), 0.012)
+
+        # 1b. 2D Honeycomb (3x3, P=18, n_co=10 -> 1,024 gauge states, 256 flux sectors) exact Boltzmann distribution parity
+        hc3 = cpp.KitaevHoneycombCpp(3, 3, 1.0, 1.0, 1.0, 0.0)
+        ex_m2, ex_p2 = hc3.exact_plaquette_flux_distribution(0.075)
+        self.assertAlmostEqual(float(np.sum(ex_p2)), 1.0, places=12)
+        r2_mh = hc3.audit_qmc_single_chain(0.075, n_therm=2000, n_sweeps=50000, mode=0, seed=101)
+        r2_hy = hc3.audit_qmc_single_chain(0.075, n_therm=2000, n_sweeps=50000, mode=1, seed=202)
+        r2_da = hc3.audit_qmc_single_chain(0.075, n_therm=2000, n_sweeps=50000, mode=2, seed=303)
+        self.assertLess(tv_vs_exact(r2_mh["sweep_plaq_masks"], ex_m2, ex_p2), 0.055)
+        self.assertLess(tv_vs_exact(r2_hy["sweep_plaq_masks"], ex_m2, ex_p2), 0.055)
+        self.assertLess(tv_vs_exact(r2_da["sweep_plaq_masks"], ex_m2, ex_p2), 0.055)
+        self.assertGreater(tv_vs_exact(r2_hy["unweighted_jump_masks"], ex_m2, ex_p2), 0.30)
+
+        # 2. 3D Hyperhoneycomb (2x2x1, P=16, n_flip=12 -> 4,096 gauge states, 64 decagon sectors) exact Boltzmann parity
+        hh_small = cpp.KitaevHyperhoneycomb3DCpp(2, 2, 1, 1.0, 1.0, 1.0)
+        ex_m3, ex_p3 = hh_small.exact_plaquette_flux_distribution(0.085)
+        self.assertAlmostEqual(float(np.sum(ex_p3)), 1.0, places=12)
+        r3_mh = hh_small.audit_qmc_single_chain(0.085, n_therm=1500, n_sweeps=25000, mode=0, seed=404)
+        r3_hy = hh_small.audit_qmc_single_chain(0.085, n_therm=1500, n_sweeps=25000, mode=1, seed=505)
+        self.assertLess(tv_vs_exact(r3_mh["sweep_plaq_masks"], ex_m3, ex_p3), 0.030)
+        self.assertLess(tv_vs_exact(r3_hy["sweep_plaq_masks"], ex_m3, ex_p3), 0.030)
+        self.assertGreater(tv_vs_exact(r3_hy["unweighted_jump_masks"], ex_m3, ex_p3), 0.35)
+        self.assertLess(r3_hy["total_eigen_evals"], r3_mh["total_eigen_evals"])
+
+        # 3. Ultra-cold p_av == 0 (beta * dE > 709) multi-chunk swap_interval=1 regression check
+        hc4 = cpp.KitaevHoneycombCpp(4, 4, 1.0, 1.0, 1.0, 0.0)
+        res_cold = hc4.thermodynamics_qmc_parallel(
+            np.array([1e-4, 2e-4, 0.5]), n_therm=5, n_sweeps=10, swap_interval=1, seed=77, n_bins=2
+        )
+        self.assertEqual(float(res_cold["mean_flux"][0]), 1.0)
+        self.assertEqual(float(res_cold["acceptance_rate"][0]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
