@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Kentaro KITAGAWA
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 #pragma once
 
 #include <Eigen/Dense>
 #include <Eigen/SVD>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <complex>
@@ -16,15 +17,16 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
-#else
-#include <thread>
 #endif
+
+#include "kame_concurrency.hpp"
 
 namespace equipoise {
 
@@ -357,7 +359,7 @@ struct CampsRunResultCpp {
     int max_bond_dim_used = 1;
 };
 
-class KitaevMagneticCampsCpp {
+class KitaevMagneticCampsCpp : public KamePooledObject {
 public:
     KitaevMagneticCampsCpp(
         int l1,
@@ -692,6 +694,195 @@ public:
         return results[best_t];
     }
 
+    // Cooperative Lock-Free STM Cross-Field [111] CAMPS Phase-Diagram Scanner:
+    //   1. Flattens all `(field_idx, trial_idx)` initial optimizations into `kamestm`'s lock-free MPMC
+    //      `atomic_nonzero_pod_queue` so every hardware thread stays saturated with zero per-field barriers.
+    //   2. Publishes converged `(C, |phi>)` variational states (`CampsIncumbentState`, pooled via `kamepoolalloc`)
+    //      into per-field `CampsFieldStmNode`s via `iterate_commit_if` (Rayleigh-Ritz monotone energy acceptance).
+    //   3. Executes `coop_rounds` adiabatic cross-seeding passes where workers take O(1) wait-free STM `Snapshot`s
+    //      of neighboring fields `h_{i-1}` and `h_{i+1}`, warm-start `(C, |phi>)` at `h_i`, and atomically commit
+    //      any lower-energy state — eliminating metastable hysteresis near QSL -> intermediate -> polarized transitions.
+    // Returns `(results_per_h, total_stm_commits, total_coop_improvements)`.
+    static std::tuple<std::vector<CampsRunResultCpp>, int64_t, int64_t> scan_field_111_stm(
+        int l1,
+        int l2,
+        double jx,
+        double jy,
+        double jz,
+        bool periodic_x,
+        bool periodic_y,
+        const Eigen::Ref<const Eigen::VectorXd>& h_values,
+        int chi_max = 20,
+        int n_sweeps = 11,
+        int mode = 2,
+        bool use_flux_init = true,
+        int polish_sweeps = 2,
+        int lanczos_iter = 24,
+        double tol = 1e-9,
+        int n_trials = 2,
+        int coop_rounds = 1,
+        uint64_t seed = 42ULL
+    ) {
+        using Shot = Transactional::Snapshot<CampsFieldStmNode>;
+        using Tr = Transactional::Transaction<CampsFieldStmNode>;
+
+        const int n_h = static_cast<int>(h_values.size());
+        if (n_h < 1) {
+            throw std::invalid_argument("h_values must contain at least 1 magnetic-field value");
+        }
+        const int trials = std::max(1, n_trials);
+        if (n_h * trials > 2000) {
+            throw std::invalid_argument("n_h * n_trials must be <= 2000");
+        }
+
+        std::vector<std::unique_ptr<KitaevMagneticCampsCpp>> models(static_cast<size_t>(n_h));
+        std::vector<std::shared_ptr<CampsFieldStmNode>> field_nodes(static_cast<size_t>(n_h));
+        for (int i = 0; i < n_h; ++i) {
+            const double h = h_values(i);
+            models[static_cast<size_t>(i)] = std::make_unique<KitaevMagneticCampsCpp>(
+                l1, l2, jx, jy, jz, h, h, h, periodic_x, periodic_y
+            );
+            field_nodes[static_cast<size_t>(i)].reset(CampsFieldStmNode::create<CampsFieldStmNode>());
+        }
+
+        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+
+        // Phase 1: Lock-free work-stealing over all (field_idx, trial_idx) tasks simultaneously
+        {
+            const int total_tasks = n_h * trials;
+            auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+            for (int i = 0; i < n_h; ++i) {
+                for (int t = 0; t < trials; ++t) {
+                    const uint64_t tok = (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(t) | (1ULL << 32);
+                    work_q->push(tok);
+                }
+            }
+            std::atomic<int> done_tasks{0};
+            const int n_workers = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
+
+            auto phase1_worker = [&]() {
+                Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
+                while (done_tasks.load(std::memory_order_acquire) < total_tasks) {
+                    const uint64_t tok = work_q->atomicPopAny();
+                    if (tok == 0ULL) {
+                        pause4spin();
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
+                    const int t = static_cast<int>(tok & 0xFFFFULL);
+                    const uint64_t t_seed = seed + 1000ULL * static_cast<uint64_t>(i) +
+                                            0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+
+                    local_shared_ptr<CampsIncumbentState> cand(new CampsIncumbentState());
+                    models[static_cast<size_t>(i)]->run_single_trial_(
+                        chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed, nullptr, cand.get()
+                    );
+
+                    field_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& tr) -> bool {
+                        auto& pl = tr[*field_nodes[static_cast<size_t>(i)]];
+                        if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-13) {
+                            return false;
+                        }
+                        pl.incumbent = local_shared_ptr<CampsStmIncumbentBase>(cand);
+                        pl.generation += 1;
+                        return true;
+                    });
+                    done_tasks.fetch_add(1, std::memory_order_release);
+                }
+            };
+
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(std::max(0, n_workers - 1)));
+            for (int w = 1; w < n_workers; ++w) pool.emplace_back(phase1_worker);
+            phase1_worker();
+            for (auto& th : pool) th.join();
+        }
+
+        // Phase 2: Cooperative adiabatic cross-seeding from STM Snapshots of neighboring fields h_{i +/- 1}
+        if (n_h >= 2 && coop_rounds > 0) {
+            const int warm_sweeps = std::max(4, (n_sweeps + 1) / 2);
+            const int warm_polish = std::min(polish_sweeps, std::max(1, warm_sweeps / 2));
+
+            for (int rd = 0; rd < coop_rounds; ++rd) {
+                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                int coop_tasks = 0;
+                for (int i = 0; i < n_h; ++i) {
+                    if (i - 1 >= 0) {
+                        coop_q->push((1ULL << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i - 1));
+                        ++coop_tasks;
+                    }
+                    if (i + 1 < n_h) {
+                        coop_q->push((1ULL << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i + 1));
+                        ++coop_tasks;
+                    }
+                }
+                std::atomic<int> done_coop{0};
+                const int n_workers = std::min(coop_tasks, static_cast<int>(std::min(hw, 24U)));
+
+                auto coop_worker = [&]() {
+                    Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
+                    while (done_coop.load(std::memory_order_acquire) < coop_tasks) {
+                        const uint64_t tok = coop_q->atomicPopAny();
+                        if (tok == 0ULL) {
+                            pause4spin();
+                            std::this_thread::yield();
+                            continue;
+                        }
+                        const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
+                        const int nb = static_cast<int>(tok & 0xFFFFULL);
+
+                        // Wait-free O(1) STM Snapshot read of neighbor's best variational (C, MPS) state!
+                        local_shared_ptr<CampsStmIncumbentBase> nb_base;
+                        {
+                            Shot shot(*field_nodes[static_cast<size_t>(nb)]);
+                            nb_base = shot[*field_nodes[static_cast<size_t>(nb)]].incumbent;
+                        }
+                        if (nb_base) {
+                            const auto* nb_state = static_cast<const CampsIncumbentState*>(nb_base.get());
+                            const uint64_t w_seed = seed ^ (0xBF58476D1CE4E5B9ULL * static_cast<uint64_t>(rd * 4096 + i * 31 + nb + 1));
+                            local_shared_ptr<CampsIncumbentState> cand(new CampsIncumbentState());
+                            models[static_cast<size_t>(i)]->run_single_trial_(
+                                chi_max, warm_sweeps, mode, use_flux_init, warm_polish, lanczos_iter, tol, w_seed, nb_state, cand.get()
+                            );
+
+                            field_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& tr) -> bool {
+                                auto& pl = tr[*field_nodes[static_cast<size_t>(i)]];
+                                if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) {
+                                    return false;
+                                }
+                                pl.incumbent = local_shared_ptr<CampsStmIncumbentBase>(cand);
+                                pl.generation += 1;
+                                pl.coop_improvements += 1;
+                                return true;
+                            });
+                        }
+                        done_coop.fetch_add(1, std::memory_order_release);
+                    }
+                };
+
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(std::max(0, n_workers - 1)));
+                for (int w = 1; w < n_workers; ++w) pool.emplace_back(coop_worker);
+                coop_worker();
+                for (auto& th : pool) th.join();
+            }
+        }
+
+        std::vector<CampsRunResultCpp> out(static_cast<size_t>(n_h));
+        int64_t total_commits = 0;
+        int64_t total_coop_imp = 0;
+        for (int i = 0; i < n_h; ++i) {
+            total_commits += static_cast<int64_t>(field_nodes[static_cast<size_t>(i)]->numTransactionsCommitted());
+            Shot shot(*field_nodes[static_cast<size_t>(i)]);
+            const auto& pl = shot[*field_nodes[static_cast<size_t>(i)]];
+            total_coop_imp += static_cast<int64_t>(pl.coop_improvements);
+            const auto* inc = static_cast<const CampsIncumbentState*>(pl.incumbent.get());
+            out[static_cast<size_t>(i)] = inc->result;
+        }
+        return {std::move(out), total_commits, total_coop_imp};
+    }
+
 private:
     struct BondInfo {
         int a;
@@ -702,6 +893,12 @@ private:
 
     using SiteTensor = std::array<Eigen::MatrixXcd, 2>;
     using TwoSiteBlock = std::array<Eigen::MatrixXcd, 4>;  // [0]=00, [1]=01, [2]=10, [3]=11
+
+    struct CampsIncumbentState : public CampsStmIncumbentBase {
+        CampsRunResultCpp result;
+        std::vector<CliffordGateOp> clifford_gates;
+        std::vector<SiteTensor> tensors;
+    };
 
     int l1_;
     int l2_;
@@ -758,26 +955,26 @@ private:
         }
     }
 
-    static std::vector<Eigen::MatrixXcd> contract_left_step_(
+    static local_shared_ptr<PooledComplexMatrixSlab> contract_left_step_(
         const BitPackedPauliSumCpp& h_eff,
-        const std::vector<Eigen::MatrixXcd>& l_prev,
+        const local_shared_ptr<PooledComplexMatrixSlab>& l_prev,
         const SiteTensor& a_ten,
         int q
     ) {
         using cd = std::complex<double>;
         const int m = h_eff.num_terms;
         const int dr = static_cast<int>(a_ten[0].cols());
-        std::vector<Eigen::MatrixXcd> l_next(m);
+        local_shared_ptr<PooledComplexMatrixSlab> l_next(new PooledComplexMatrixSlab(m, dr, dr));
         const Eigen::MatrixXcd a0_h = a_ten[0].adjoint();
         const Eigen::MatrixXcd a1_h = a_ten[1].adjoint();
         Eigen::MatrixXcd t0, t1;
 
         for (int r = 0; r < m; ++r) {
             int pc = h_eff.pauli_at(r, q);
-            t0.noalias() = l_prev[r] * a_ten[0];
-            t1.noalias() = l_prev[r] * a_ten[1];
-            Eigen::MatrixXcd& dst = l_next[r];
-            dst.resize(dr, dr);
+            auto lp = l_prev->mat(r);
+            t0.noalias() = lp * a_ten[0];
+            t1.noalias() = lp * a_ten[1];
+            auto dst = l_next->mat(r);
             if (pc == 0) {
                 dst.noalias() = a0_h * t0;
                 dst.noalias() += a1_h * t1;
@@ -796,16 +993,16 @@ private:
         return l_next;
     }
 
-    static std::vector<Eigen::MatrixXcd> contract_right_step_(
+    static local_shared_ptr<PooledComplexMatrixSlab> contract_right_step_(
         const BitPackedPauliSumCpp& h_eff,
-        const std::vector<Eigen::MatrixXcd>& r_next,
+        const local_shared_ptr<PooledComplexMatrixSlab>& r_next,
         const SiteTensor& b_ten,
         int q
     ) {
         using cd = std::complex<double>;
         const int m = h_eff.num_terms;
         const int dl = static_cast<int>(b_ten[0].rows());
-        std::vector<Eigen::MatrixXcd> r_prev(m);
+        local_shared_ptr<PooledComplexMatrixSlab> r_prev(new PooledComplexMatrixSlab(m, dl, dl));
         const Eigen::MatrixXcd b0_h = b_ten[0].adjoint();
         const Eigen::MatrixXcd b1_h = b_ten[1].adjoint();
         Eigen::MatrixXcd t0, t1;
@@ -813,10 +1010,10 @@ private:
         // R_prev = sum_s (OB)_s * R_next * B_s^H
         for (int r = 0; r < m; ++r) {
             int pc = h_eff.pauli_at(r, q);
-            t0.noalias() = r_next[r] * b0_h;
-            t1.noalias() = r_next[r] * b1_h;
-            Eigen::MatrixXcd& dst = r_prev[r];
-            dst.resize(dl, dl);
+            auto rn = r_next->mat(r);
+            t0.noalias() = rn * b0_h;
+            t1.noalias() = rn * b1_h;
+            auto dst = r_prev->mat(r);
             if (pc == 0) {
                 dst.noalias() = b_ten[0] * t0;
                 dst.noalias() += b_ten[1] * t1;
@@ -843,7 +1040,9 @@ private:
         int polish_sweeps,
         int lanczos_iter,
         double tol,
-        uint64_t seed
+        uint64_t seed,
+        const CampsIncumbentState* warm_start = nullptr,
+        CampsIncumbentState* out_incumbent = nullptr
     ) const {
         using cd = std::complex<double>;
         const bool do_flux_init = (mode == 2) ? use_flux_init : (mode == 1);
@@ -852,7 +1051,10 @@ private:
         std::vector<int> flux_qubits;
         std::vector<uint8_t> is_flux_qubit(P_, 0);
 
-        if (do_flux_init && plaq_table_.num_terms > 0) {
+        if (warm_start != nullptr) {
+            clifford_gates = warm_start->clifford_gates;
+            h_eff.conjugate_gates_in_place(clifford_gates, true);
+        } else if (do_flux_init && plaq_table_.num_terms > 0) {
             auto [fg, fq, _] = build_stabilizer_disentangler_cpp(plaq_table_);
             clifford_gates = std::move(fg);
             flux_qubits = std::move(fq);
@@ -870,33 +1072,37 @@ private:
             for (int q = k; q < P_; ++q) right_masks[k][q >> 6] |= (uint64_t{1} << (q & 63));
         }
 
-        // Initialize right-canonical MPS
-        std::mt19937_64 rng(seed);
-        std::normal_distribution<double> nd(0.0, 1.0);
-        int chi0 = std::min(chi_max, 4);
-        std::vector<int> dims(P_ + 1, 1);
-        for (int k = 1; k < P_; ++k) {
-            int cap = 1 << std::min({k, P_ - k, 10});
-            dims[k] = std::min(chi0, cap);
-        }
+        // Initialize or warm-start right-canonical MPS
         std::vector<SiteTensor> tensors(P_);
-        const double inv_s2 = 1.0 / std::sqrt(2.0);
-        for (int q = 0; q < P_; ++q) {
-            int dl = dims[q], dr = dims[q + 1];
-            tensors[q][0] = Eigen::MatrixXcd::Zero(dl, dr);
-            tensors[q][1] = Eigen::MatrixXcd::Zero(dl, dr);
-            if (is_flux_qubit[q]) {
-                for (int a = 0; a < std::min(dl, dr); ++a) tensors[q][0](a, a) = 1.0;
-            } else {
-                for (int r = 0; r < dl; ++r) {
-                    for (int c = 0; c < dr; ++c) {
-                        tensors[q][0](r, c) = 0.25 * cd(nd(rng), nd(rng));
-                        tensors[q][1](r, c) = 0.25 * cd(nd(rng), nd(rng));
+        if (warm_start != nullptr) {
+            tensors = warm_start->tensors;
+        } else {
+            std::mt19937_64 rng(seed);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            int chi0 = std::min(chi_max, 4);
+            std::vector<int> dims(P_ + 1, 1);
+            for (int k = 1; k < P_; ++k) {
+                int cap = 1 << std::min({k, P_ - k, 10});
+                dims[k] = std::min(chi0, cap);
+            }
+            const double inv_s2 = 1.0 / std::sqrt(2.0);
+            for (int q = 0; q < P_; ++q) {
+                int dl = dims[q], dr = dims[q + 1];
+                tensors[q][0] = Eigen::MatrixXcd::Zero(dl, dr);
+                tensors[q][1] = Eigen::MatrixXcd::Zero(dl, dr);
+                if (is_flux_qubit[q]) {
+                    for (int a = 0; a < std::min(dl, dr); ++a) tensors[q][0](a, a) = 1.0;
+                } else {
+                    for (int r = 0; r < dl; ++r) {
+                        for (int c = 0; c < dr; ++c) {
+                            tensors[q][0](r, c) = 0.25 * cd(nd(rng), nd(rng));
+                            tensors[q][1](r, c) = 0.25 * cd(nd(rng), nd(rng));
+                        }
                     }
-                }
-                for (int a = 0; a < std::min(dl, dr); ++a) {
-                    tensors[q][0](a, a) += inv_s2;
-                    tensors[q][1](a, a) += inv_s2;
+                    for (int a = 0; a < std::min(dl, dr); ++a) {
+                        tensors[q][0](a, a) += inv_s2;
+                        tensors[q][1](a, a) += inv_s2;
+                    }
                 }
             }
         }
@@ -920,10 +1126,10 @@ private:
         tensors[0][1] /= n0;
 
         const int m_terms = h_eff.num_terms;
-        std::vector<std::vector<Eigen::MatrixXcd>> l_envs(P_ + 1);
-        std::vector<std::vector<Eigen::MatrixXcd>> r_envs(P_ + 1);
-        l_envs[0].assign(m_terms, Eigen::MatrixXcd::Ones(1, 1));
-        r_envs[P_].assign(m_terms, Eigen::MatrixXcd::Ones(1, 1));
+        std::vector<local_shared_ptr<PooledComplexMatrixSlab>> l_envs(P_ + 1);
+        std::vector<local_shared_ptr<PooledComplexMatrixSlab>> r_envs(P_ + 1);
+        l_envs[0].reset(new PooledComplexMatrixSlab(m_terms, 1, 1, /*fill_ones=*/true));
+        r_envs[P_].reset(new PooledComplexMatrixSlab(m_terms, 1, 1, /*fill_ones=*/true));
         for (int q = P_ - 1; q >= 1; --q) {
             r_envs[q] = contract_right_step_(h_eff, r_envs[q + 1], tensors[q], q);
         }
@@ -933,7 +1139,8 @@ private:
         int n_polish = (mode == 2) ? std::min(std::max(0, polish_sweeps), total_sweeps - 1) : 0;
         double j_scale = std::max(1e-9, (std::abs(jx_) + std::abs(jy_) + std::abs(jz_)) / 3.0);
         double h_mag = std::sqrt(hx_ * hx_ + hy_ * hy_ + hz_ * hz_);
-        bool lieb_warmup = do_flux_init && (total_sweeps >= 2) && (l1_ >= 3 || l2_ >= 3) && (h_mag <= 0.55 * j_scale);
+        bool lieb_warmup =
+            (warm_start == nullptr) && do_flux_init && (total_sweeps >= 2) && (l1_ >= 3 || l2_ >= 3) && (h_mag <= 0.55 * j_scale);
 
         Eigen::VectorXd bond_entropies = Eigen::VectorXd::Zero(P_ - 1);
         std::vector<double> sweep_e_hist;
@@ -953,8 +1160,8 @@ private:
             std::vector<std::pair<int, Eigen::MatrixXcd>> right_collapsed;
             struct GenTerm {
                 double w;
-                const Eigen::MatrixXcd* L;
-                const Eigen::MatrixXcd* R;
+                const cd* L_ptr;
+                const cd* R_ptr;
             };
             std::array<std::vector<GenTerm>, 16> gen_groups;
 
@@ -964,6 +1171,8 @@ private:
 
             const auto& lm = left_masks[k];
             const auto& rm = right_masks[k + 2];
+            const auto& l_slab = *l_envs[k];
+            const auto& r_slab = *r_envs[k + 2];
             for (int r = 0; r < m_terms; ++r) {
                 double sw = h_eff.signed_weight(r);
                 if (sw == 0.0) continue;
@@ -979,20 +1188,20 @@ private:
                     has_pure = true;
                 } else if (l_id && !r_id) {
                     if (!has_r_acc[pc]) {
-                        r_sum_acc[pc] = sw * r_envs[k + 2][r];
+                        r_sum_acc[pc] = sw * r_slab.mat(r);
                         has_r_acc[pc] = true;
                     } else {
-                        r_sum_acc[pc].noalias() += sw * r_envs[k + 2][r];
+                        r_sum_acc[pc].noalias() += sw * r_slab.mat(r);
                     }
                 } else if (!l_id && r_id) {
                     if (!has_l_acc[pc]) {
-                        l_sum_acc[pc] = sw * l_envs[k][r];
+                        l_sum_acc[pc] = sw * l_slab.mat(r);
                         has_l_acc[pc] = true;
                     } else {
-                        l_sum_acc[pc].noalias() += sw * l_envs[k][r];
+                        l_sum_acc[pc].noalias() += sw * l_slab.mat(r);
                     }
                 } else {
-                    gen_groups[pc].push_back({sw, &l_envs[k][r], &r_envs[k + 2][r]});
+                    gen_groups[pc].push_back({sw, l_slab.mat(r).data(), r_slab.mat(r).data()});
                 }
             }
             for (int pc = 0; pc < 16; ++pc) {
@@ -1056,9 +1265,11 @@ private:
                     if (gen_groups[pc].empty()) continue;
                     apply_2q_pauli_block_(th_in, pc, p_th);
                     for (const auto& gt : gen_groups[pc]) {
+                        Eigen::Map<const Eigen::MatrixXcd> l_map(gt.L_ptr, dl, dl);
+                        Eigen::Map<const Eigen::MatrixXcd> r_map(gt.R_ptr, dr, dr);
                         for (int s = 0; s < 4; ++s) {
-                            tmp_lr.noalias() = (*gt.L) * p_th[s];
-                            th_out[s].noalias() += gt.w * (tmp_lr * (*gt.R));
+                            tmp_lr.noalias() = l_map * p_th[s];
+                            th_out[s].noalias() += gt.w * (tmp_lr * r_map);
                         }
                     }
                 }
@@ -1300,13 +1511,15 @@ private:
         auto measure_table = [&](BitPackedPauliSumCpp obs) -> Eigen::VectorXd {
             if (obs.num_terms == 0) return Eigen::VectorXd();
             obs.conjugate_gates_in_place(clifford_gates, true);
-            std::vector<Eigen::MatrixXcd> cur(obs.num_terms, Eigen::MatrixXcd::Ones(1, 1));
+            local_shared_ptr<PooledComplexMatrixSlab> cur(
+                new PooledComplexMatrixSlab(obs.num_terms, 1, 1, /*fill_ones=*/true)
+            );
             for (int q = 0; q < P_; ++q) {
                 cur = contract_left_step_(obs, cur, tensors[q], q);
             }
             Eigen::VectorXd out(obs.num_terms);
             for (int r = 0; r < obs.num_terms; ++r) {
-                out(r) = std::real(cur[r](0, 0)) * obs.signed_weight(r);
+                out(r) = std::real(cur->mat(r)(0, 0)) * obs.signed_weight(r);
             }
             return out;
         };
@@ -1335,6 +1548,12 @@ private:
             max_bd = std::max(max_bd, static_cast<int>(tensors[q][0].cols()));
         }
         res.max_bond_dim_used = max_bd;
+        if (out_incumbent != nullptr) {
+            out_incumbent->energy = res.energy;
+            out_incumbent->result = res;
+            out_incumbent->clifford_gates = std::move(clifford_gates);
+            out_incumbent->tensors = std::move(tensors);
+        }
         return res;
     }
 };

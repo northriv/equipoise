@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 """Bit-exact parity & Classical Shadow tests comparing `equipoise_cpp` against pure-NumPy `equipoise`."""
 
 from __future__ import annotations
@@ -328,6 +328,91 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         err_cam = abs(float(r_cam_h["energy"]) - float(ed_h["energy"]))
         self.assertLess(err_cam, err_mps)
         self.assertLess(float(r_cam_h["mps_half_cut_entropy"]), 0.45 * float(ed_h["half_cut_entropy"]))
+
+    def test_kamestm_wavefront_qmc_parity_pool_stats_and_cooperative_camps(self):
+        # 1. Live 4-tier lock-free kamepoolalloc verification
+        st0 = cpp.kame_pool_stats()
+        self.assertGreaterEqual(int(st0["version_supported"]), 2)
+
+        # 2. Schedule-invariant bit-for-bit parity (TV = 0) between kamestm causal-wavefront QMC
+        #    and synchronous global-barrier QMC on 2D Honeycomb (5x5, 20 replicas)
+        hc5 = cpp.KitaevHoneycombCpp(5, 5, 1.0, 1.0, 1.0, 0.0)
+        temps_2d = np.geomspace(0.015, 8.0, 20)
+        r2_stm = hc5.thermodynamics_qmc_parallel(
+            temps_2d, n_therm=30, n_sweeps=80, swap_interval=2, seed=2026, n_bins=5, use_stm_wavefront=True
+        )
+        r2_bar = hc5.thermodynamics_qmc_parallel(
+            temps_2d, n_therm=30, n_sweeps=80, swap_interval=2, seed=2026, n_bins=5, use_stm_wavefront=False
+        )
+        self.assertGreater(int(r2_stm["stm_commits"]), 200)
+        self.assertEqual(int(r2_bar["stm_commits"]), 0)
+        self.assertEqual(int(r2_stm["total_eigen_evals"]), int(r2_bar["total_eigen_evals"]))
+        self.assertTrue(np.allclose(r2_stm["swap_acceptance_rate"], r2_bar["swap_acceptance_rate"], atol=1e-14))
+        self.assertTrue(np.allclose(r2_stm["energy_per_spin"], r2_bar["energy_per_spin"], atol=1e-13))
+        self.assertTrue(np.allclose(r2_stm["specific_heat_per_spin"], r2_bar["specific_heat_per_spin"], atol=1e-13))
+        self.assertTrue(np.allclose(r2_stm["mean_flux"], r2_bar["mean_flux"], atol=1e-14))
+
+        # 3. Schedule-invariant parity on 3D Hyperhoneycomb (3x3x2, P = 72, 18 replicas)
+        hh3 = cpp.KitaevHyperhoneycomb3DCpp(3, 3, 2, 1.0, 1.0, 1.0)
+        temps_3d = np.geomspace(0.008, 8.0, 18)
+        r3_stm = hh3.thermodynamics_qmc_parallel(
+            temps_3d, n_therm=20, n_sweeps=50, swap_interval=2, n_bins=5, seed=2026, use_stm_wavefront=True
+        )
+        r3_bar = hh3.thermodynamics_qmc_parallel(
+            temps_3d, n_therm=20, n_sweeps=50, swap_interval=2, n_bins=5, seed=2026, use_stm_wavefront=False
+        )
+        self.assertGreater(int(r3_stm["stm_commits"]), 150)
+        self.assertEqual(int(r3_bar["stm_commits"]), 0)
+        self.assertEqual(int(r3_stm["total_eigen_evals"]), int(r3_bar["total_eigen_evals"]))
+        self.assertTrue(np.allclose(r3_stm["swap_acceptance_rate"], r3_bar["swap_acceptance_rate"], atol=1e-14))
+        self.assertTrue(np.allclose(r3_stm["energy_per_spin"], r3_bar["energy_per_spin"], atol=1e-13))
+        self.assertTrue(np.allclose(r3_stm["mean_flux_10"], r3_bar["mean_flux_10"], atol=1e-14))
+
+        # 4. Cooperative cross-field [111] CAMPS scan via kamestm + kamepoolalloc slabs
+        h_vals = np.array([0.0, 0.25, 0.45, 0.60, 0.80]) / np.sqrt(3.0)
+        scan_indep = cpp.KitaevMagneticCampsCpp.scan_field_111_stm(
+            l1=3,
+            l2=3,
+            jx=-1.0,
+            jy=-1.0,
+            jz=-1.0,
+            periodic_x=False,
+            periodic_y=True,
+            h_values=h_vals,
+            chi_max=14,
+            n_sweeps=8,
+            n_trials=2,
+            coop_rounds=0,
+            seed=99,
+        )
+        scan_coop = cpp.KitaevMagneticCampsCpp.scan_field_111_stm(
+            l1=3,
+            l2=3,
+            jx=-1.0,
+            jy=-1.0,
+            jz=-1.0,
+            periodic_x=False,
+            periodic_y=True,
+            h_values=h_vals,
+            chi_max=14,
+            n_sweeps=8,
+            n_trials=2,
+            coop_rounds=1,
+            seed=99,
+        )
+        self.assertGreaterEqual(int(scan_coop["stm_commits"]), 5)
+        self.assertGreater(float(scan_coop["mean_fluxes"][0]), 0.9999)
+        self.assertLess(float(scan_coop["mean_fluxes"][-1]), 0.25)
+        self.assertLess(abs(float(scan_coop["mag_111"][0])), 1e-4)
+        self.assertGreater(float(scan_coop["mag_111"][-1]), 0.32)
+        # Rayleigh-Ritz variational monotonicity: cooperative cross-field STM seeding never worsens ground energy
+        self.assertTrue(np.all(scan_coop["energies"] <= scan_indep["energies"] + 1e-11))
+
+        # Confirm kamepoolalloc served regions & chunks during QMC + CAMPS runs
+        st1 = cpp.kame_pool_stats()
+        self.assertGreaterEqual(int(st1["regions_populated"]), 1)
+        self.assertGreaterEqual(int(st1["bytes_reserved"]), 32 * 1024 * 1024)
+        cpp.kame_pool_trim()
 
 
 if __name__ == "__main__":

@@ -145,9 +145,10 @@ PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
 PYTHONPATH=src:cpp python3 examples/honeycomb_2d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
+PYTHONPATH=src:cpp python3 examples/kitaev_magnetic_field_camps.py --quick
 ```
 
-An optional standalone C++20 + `Eigen` + `pybind11` implementation (including bit-packed NEON stabilizer RREF, sparse `SimplicialLDLT` Kato 4-vortex braiding, NEON Bessel–Chebyshev propagation, and multi-core Global Clifford Classical Shadows) is provided in [`cpp/`](./cpp/README.md).
+An optional standalone C++20 + `Eigen` + `pybind11` acceleration module bundling **KAME**'s formally verified lock-free Software Transactional Memory (`kamestm`) and 4-tier lock-free pool allocator (`kamepoolalloc`)—providing barrier-free 1D causal-wavefront 56-replica Parallel Tempering QMC (`TV = 0`, exact floating-point parity with synchronous parallel tempering), cooperative cross-field `[111]` `CAMPS` phase scanning (`scan_field_111_stm`, `5.8x` work-stealing speedup + adiabatic STM Snapshot cross-seeding), 64-byte-aligned `PooledComplexMatrixSlab` bond environments, bit-packed NEON stabilizer RREF, sparse `SimplicialLDLT` Kato 4-vortex braiding, NEON Bessel–Chebyshev propagation, and multi-core Global Clifford Classical Shadows—is provided in [`cpp/`](./cpp/README.md).
 
 ## Origin & Making-Of
 
@@ -192,10 +193,12 @@ The library was built through more than six rounds of adversarial collaboration 
 - X. Li, X. Qian, and M. Qin, "Disentangling the Kitaev quantum spin liquid using the Clifford circuits augmented matrix product states method," *Phys. Rev. B* (2026). [doi:10.1103/7tdt-kx4l](https://doi.org/10.1103/7tdt-kx4l), [arXiv:2511.20261](https://arxiv.org/abs/2511.20261)
 - Z. Zhu, I. Kimchi, D. N. Sheng, and L. Fu, "Robust non-Abelian spin liquid and a possible intermediate phase in the antiferromagnetic Kitaev model with magnetic field," *Phys. Rev. B* **97**, 241110(R) (2018). [doi:10.1103/PhysRevB.97.241110](https://doi.org/10.1103/PhysRevB.97.241110), [arXiv:1710.07595](https://arxiv.org/abs/1710.07595)
 - M. Gohlke, R. Moessner, and F. Pollmann, "Dynamical and topological properties of the Kitaev model in a [111] magnetic field," *Phys. Rev. B* **98**, 014418 (2018). [doi:10.1103/PhysRevB.98.014418](https://doi.org/10.1103/PhysRevB.98.014418), [arXiv:1804.06811](https://arxiv.org/abs/1804.06811)
+- K. Kitagawa, "Formally verified lock-free software transactional memory for scientific measurement," [arXiv:2608.12024](https://arxiv.org/abs/2608.12024) (2026).
 
 ## License
 
-MIT License. See [LICENSE](./LICENSE).
+- **Core Python package (`src/equipoise/`, `tests/`, `examples/`)**: MIT License. See [LICENSE](./LICENSE).
+- **Optional C++20 extension (`cpp/`)**: Bundles `kamestm` and `kamepoolalloc` (`Apache-2.0 OR GPL-2.0-or-later`), distributed under `MIT AND (Apache-2.0 OR GPL-2.0-or-later)`. See [cpp/LICENSE](./cpp/LICENSE).
 
 ---
 

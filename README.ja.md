@@ -145,9 +145,10 @@ PYTHONPATH=src python3 examples/generate_kitaev_figure.py
 PYTHONPATH=src:cpp python3 examples/kitaev_thermodynamics_and_spectra.py
 PYTHONPATH=src:cpp python3 examples/honeycomb_2d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
+PYTHONPATH=src:cpp python3 examples/kitaev_magnetic_field_camps.py --quick
 ```
 
-また、C++20 + `Eigen` + `pybind11` による独立した高速化実装（NEON ビットパック安定器 RREF、疎行列 Kato 4渦ブレイディング、NEON Bessel–Chebyshev 伝播、マルチコア並列のグローバル Clifford 古典シャドウを含む）を [`cpp/`](./cpp/README.md) に同梱しています。
+また、**KAME** の形式検証済みロックフリー Software Transactional Memory（`kamestm`）と 4 階層ロックフリープールアロケータ（`kamepoolalloc`）を同梱した C++20 + `Eigen` + `pybind11` 高速化バックエンド（グローバルバリアを撤廃し同期版と浮動小数点ビット単位で完全一致する 56 レプリカ 1D 因果波面 QMC、ワークスティーリングと隣接磁場 STM スナップショット協調シードを備えた `[111]` 磁場 `CAMPS` スキャナ `scan_field_111_stm`、64 バイト境界連続スラブ `PooledComplexMatrixSlab`、NEON ビットパック安定器 RREF、疎行列 Kato 4渦ブレイディング、NEON Bessel–Chebyshev 伝播、マルチコア並列のグローバル Clifford 古典シャドウ）を [`cpp/`](./cpp/README.md) に収録しています。
 
 ## 背景・メイキング
 
@@ -192,10 +193,12 @@ PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 - X. Li, X. Qian, and M. Qin, "Disentangling the Kitaev quantum spin liquid using the Clifford circuits augmented matrix product states method," *Phys. Rev. B* (2026). [doi:10.1103/7tdt-kx4l](https://doi.org/10.1103/7tdt-kx4l), [arXiv:2511.20261](https://arxiv.org/abs/2511.20261)
 - Z. Zhu, I. Kimchi, D. N. Sheng, and L. Fu, "Robust non-Abelian spin liquid and a possible intermediate phase in the antiferromagnetic Kitaev model with magnetic field," *Phys. Rev. B* **97**, 241110(R) (2018). [doi:10.1103/PhysRevB.97.241110](https://doi.org/10.1103/PhysRevB.97.241110), [arXiv:1710.07595](https://arxiv.org/abs/1710.07595)
 - M. Gohlke, R. Moessner, and F. Pollmann, "Dynamical and topological properties of the Kitaev model in a [111] magnetic field," *Phys. Rev. B* **98**, 014418 (2018). [doi:10.1103/PhysRevB.98.014418](https://doi.org/10.1103/PhysRevB.98.014418), [arXiv:1804.06811](https://arxiv.org/abs/1804.06811)
+- K. Kitagawa, "Formally verified lock-free software transactional memory for scientific measurement," [arXiv:2608.12024](https://arxiv.org/abs/2608.12024) (2026).
 
 ## ライセンス
 
-MIT License（詳細は [LICENSE](./LICENSE) を参照してください）。
+- **Python コアパッケージ（`src/equipoise/`, `tests/`, `examples/`）**: MIT License（詳細は [LICENSE](./LICENSE) を参照）。
+- **オプション C++20 高速化モジュール（`cpp/`）**: `kamestm` および `kamepoolalloc`（`Apache-2.0 OR GPL-2.0-or-later`）を同梱しており、`MIT AND (Apache-2.0 OR GPL-2.0-or-later)` のもとで配布されます（詳細は [cpp/LICENSE](./cpp/LICENSE) を参照）。
 
 ---
 

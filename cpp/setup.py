@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
-# SPDX-License-Identifier: MIT
-"""Standalone build script for the optional C++20 + Eigen + pybind11 bonus module."""
+# SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
+"""Standalone build script for the optional C++20 + Eigen + kamestm/kamepoolalloc bonus module."""
 
 from __future__ import annotations
 
@@ -48,19 +48,32 @@ def _find_eigen_include() -> str:
 eigen_inc = _find_eigen_include()
 extra_compile_args = ["-O3"]
 extra_link_args: list[str] = []
+define_macros = [
+    ("KAMEPOOLALLOC_DYLIB", "1"),
+    ("KAMEPOOLALLOC_CONSERVATIVE_INTERCEPT", "1"),
+    ("KAMEPOOLALLOC_NO_LIBC_INTERPOSE", "1"),
+    ("KAMEPOOLALLOC_EXPLICIT_ONLY", "1"),
+]
 if os.name == "nt":
-    extra_compile_args = ["/O2", "/std:c++20", "/EHsc"]
+    extra_compile_args = ["/O2", "/std:c++20", "/EHsc", "/utf-8"]
 elif os.uname().sysname == "Darwin":
     extra_compile_args = [
         "-O3",
         "-std=c++20",
         "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
         "-mmacosx-version-min=11.0",
         "-mcpu=native",
     ]
     extra_link_args = ["-mmacosx-version-min=11.0"]
 else:
-    extra_compile_args = ["-O3", "-std=c++20", "-fvisibility=hidden", "-march=native"]
+    extra_compile_args = [
+        "-O3",
+        "-std=c++20",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-march=native",
+    ]
 
 setup(
     name="equipoise_cpp",
@@ -68,8 +81,28 @@ setup(
     ext_modules=[
         Pybind11Extension(
             "equipoise_cpp",
-            ["bindings.cpp"],
-            include_dirs=[eigen_inc, "."],
+            [
+                "bindings.cpp",
+                "third_party/kamepoolalloc/allocator.cpp",
+                "third_party/kamestm/threadlocal.cpp",
+                "third_party/kamestm/xthread.cpp",
+                "third_party/kamestm/xtime.cpp",
+            ],
+            depends=[
+                "camps_eigen.hpp",
+                "clifford_eigen.hpp",
+                "kame_concurrency.hpp",
+                "kitaev_eigen.hpp",
+                "statevector_eigen.hpp",
+                "versor_eigen.hpp",
+            ],
+            include_dirs=[
+                eigen_inc,
+                ".",
+                "third_party/kamepoolalloc",
+                "third_party/kamestm",
+            ],
+            define_macros=define_macros,
             extra_compile_args=extra_compile_args,
             extra_link_args=extra_link_args,
             cxx_std=20,

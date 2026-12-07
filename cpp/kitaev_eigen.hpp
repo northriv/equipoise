@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kentaro KITAGAWA
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 #pragma once
 
 #include <Eigen/Dense>
@@ -26,6 +26,8 @@
 #include <thread>
 #endif
 
+#include "kame_concurrency.hpp"
+
 namespace equipoise {
 
 // ============================================================================
@@ -33,7 +35,7 @@ namespace equipoise {
 //    Scales cleanly to P = 100,000 - 1,000,000+ link spins in milliseconds,
 //    bit-for-bit identical to dense O(P^3) `affine_flag_born_pin`.
 // ============================================================================
-class ToricCodeCpp {
+class ToricCodeCpp : public KamePooledObject {
 public:
     using ArrayXu8 = Eigen::Array<uint8_t, Eigen::Dynamic, 1>;
     using ArrayXi64 = Eigen::Array<int64_t, Eigen::Dynamic, 1>;
@@ -304,7 +306,7 @@ private:
 //    (O(P^1.5) per step + Apple GCD parallelization) & ARM64 NEON
 //    Bessel-Chebyshev Real-Time Majorana Propagator (O(P) memory, P >= 50,000).
 // ============================================================================
-class KitaevHoneycombCpp {
+class KitaevHoneycombCpp : public KamePooledObject {
 public:
     using VectorXd = Eigen::VectorXd;
     using MatrixXd = Eigen::MatrixXd;
@@ -668,8 +670,9 @@ public:
     //   2. Lowest-energy flux-free boundary twist (wx, wy) in {+1, -1}^2 initialization (Lieb Casimir sector),
     //   3. Real half-sized (P/2) x (P/2) bipartite G = M^T M solver with O(1) 4-entry rank update when kappa == 0
     //      (and general real symmetric K^T K solver when kappa != 0) + O(1) incremental hexagon flux & chi_W(T),
-    //   4. Multi-core Apple GCD / std::thread Parallel Tempering + n_bins delete-1 Jackknife specific-heat error bars.
-    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t>
+    //   4. Barrier-free `kamestm` 1D causal-wavefront Parallel Tempering (`use_stm_wavefront = true`, TV = 0)
+    //      + `kamepoolalloc` lock-free replica pooling + n_bins delete-1 Jackknife specific-heat error bars.
+    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t, int64_t>
     thermodynamics_qmc_parallel(
         const Eigen::Ref<const VectorXd>& temps_in,
         int n_therm = 120,
@@ -677,7 +680,8 @@ public:
         int swap_interval = 2,
         uint64_t seed = 42,
         int n_bins = 10,
-        bool use_hybrid_accel = true
+        bool use_hybrid_accel = true,
+        bool use_stm_wavefront = true
     ) const {
         const int n_t = static_cast<int>(temps_in.size());
         if (n_t < 2) {
@@ -798,7 +802,7 @@ public:
             return acc;
         };
 
-        struct ReplicaState {
+        struct ReplicaState : public QmcStmStateBase {
             VectorXd u;
             MatrixXd M;
             MatrixXd G;
@@ -820,15 +824,19 @@ public:
             int saved_beta_idx = -1;
             double log_zf_f32 = 0.0;
             bool has_f32 = false;
+
+            const VectorXd& spectrum() const noexcept override { return eps; }
+            int gs_hamming_distance() const noexcept override { return diff_from_gs; }
         };
 
-        auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
+        std::vector<local_shared_ptr<ReplicaState>> reps_vec(static_cast<size_t>(n_t));
         auto solvers_holder = std::make_unique<std::vector<Eigen::SelfAdjointEigenSolver<MatrixXd>>>();
         solvers_holder->reserve(static_cast<size_t>(n_t));
         auto rngs_holder = std::make_unique<std::vector<std::mt19937_64>>();
         rngs_holder->reserve(static_cast<size_t>(n_t));
 
         for (int k = 0; k < n_t; ++k) {
+            reps_vec[static_cast<size_t>(k)].reset(new ReplicaState());
             solvers_holder->emplace_back(bipartite ? n_cell : P_);
             rngs_holder->emplace_back(seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(k + 1)));
         }
@@ -1006,7 +1014,7 @@ public:
 
         std::uniform_real_distribution<double> udist(0.0, 1.0);
         for (int k = 0; k < n_t; ++k) {
-            auto& st = (*reps_holder)[static_cast<size_t>(k)];
+            auto& st = *reps_vec[static_cast<size_t>(k)];
             auto& gen = (*rngs_holder)[static_cast<size_t>(k)];
             st.u = u_gs;
             // Keep cold replicas where vacuum sum_p <= 3.0 in exact W_p == +1 ground state with KAME accel_mode active
@@ -1042,14 +1050,12 @@ public:
 
         const int total_sweeps = n_therm + n_sweeps;
         const int chunk = (swap_interval > 0) ? swap_interval : total_sweeps;
-        std::mt19937_64 swap_rng(seed ^ 0xD1B54A32D192ED03ULL);
 
         for (int sw = 0; sw < n_sweeps; ++sw) {
             const int b_idx = std::min(n_bins - 1, (sw * n_bins) / n_sweeps);
             bin_cnt(b_idx) += 1.0;
         }
 
-        ReplicaState* reps_ptr = reps_holder->data();
         Eigen::SelfAdjointEigenSolver<MatrixXd>* solvers_ptr = solvers_holder->data();
         std::mt19937_64* rngs_ptr = rngs_holder->data();
         const int* cotree_ptr = cotree.data();
@@ -1073,14 +1079,13 @@ public:
         double* bw_ptr = bin_w.data();
         double* bw2_ptr = bin_w2.data();
 
-        int sw_base = 0;
-        int swap_step = 0;
-        while (sw_base < total_sweeps) {
-            const int sw_end = std::min(total_sweeps, sw_base + chunk);
-
-            auto worker = [&](size_t k_idx) {
-                ReplicaState& st = reps_ptr[k_idx];
-                auto& solver = solvers_ptr[k_idx];
+        auto run_replica_chunk = [&](
+            size_t k_idx,
+            ReplicaState& st,
+            Eigen::SelfAdjointEigenSolver<MatrixXd>& solver,
+            int sw_base,
+            int sw_end
+        ) {
                 auto& gen = rngs_ptr[k_idx];
                 const double beta_k = betas_ptr[k_idx];
                 const double gamma_k = gamma_ptr[k_idx];
@@ -1485,54 +1490,83 @@ public:
                 }
                 acc_ptr[k_idx] += local_acc;
                 eig_ptr[k_idx] += local_eigs;
-            };
+        };
 
+        int64_t stm_commits = 0;
+        if (use_stm_wavefront) {
+            stm_commits = run_causal_wavefront_stm_qmc(
+                n_t,
+                total_sweeps,
+                chunk,
+                n_therm,
+                bipartite ? n_cell : P_,
+                seed,
+                use_hybrid_accel,
+                betas_ptr,
+                sum_p_vac_ptr,
+                reps_vec,
+                swap_acc,
+                swap_att,
+                run_replica_chunk,
+                eval_log_zf
+            );
+        } else {
+            local_shared_ptr<ReplicaState>* reps_ptr = reps_vec.data();
+            int sw_base = 0;
+            int swap_step = 0;
+            while (sw_base < total_sweeps) {
+                const int sw_end = std::min(total_sweeps, sw_base + chunk);
 #if defined(__APPLE__)
-            dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
-                worker(k_idx);
-            });
+                dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
+                    run_replica_chunk(k_idx, *reps_ptr[k_idx], solvers_ptr[k_idx], sw_base, sw_end);
+                });
 #else
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<size_t>(n_t));
-            for (int k = 0; k < n_t; ++k) {
-                pool.emplace_back([&, k]() { worker(static_cast<size_t>(k)); });
-            }
-            for (auto& th : pool) th.join();
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(n_t));
+                for (int k = 0; k < n_t; ++k) {
+                    pool.emplace_back([&, k]() {
+                        const size_t ki = static_cast<size_t>(k);
+                        run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
+                    });
+                }
+                for (auto& th : pool) th.join();
 #endif
 
-            if (swap_interval > 0 && sw_end < total_sweeps) {
-                const int parity = swap_step & 1;
-                ++swap_step;
-                std::uniform_real_distribution<double> uni_sw(1e-300, 1.0);
-                for (int k = parity; k + 1 < n_t; k += 2) {
-                    auto& sa = (*reps_holder)[static_cast<size_t>(k)];
-                    auto& sb = (*reps_holder)[static_cast<size_t>(k + 1)];
-                    const double lzf_ab = eval_log_zf(sb.eps, betas(k));
-                    const double lzf_ba = eval_log_zf(sa.eps, betas(k + 1));
-                    const double d_sw = (lzf_ab + lzf_ba) - (sa.log_zf + sb.log_zf);
-                    if (sw_end > n_therm) swap_att(k) += 1.0;
-                    if (d_sw >= 0.0 || std::log(uni_sw(swap_rng)) < d_sw) {
-                        std::swap(sa, sb);
-                        sa.log_zf = lzf_ab;
-                        sb.log_zf = lzf_ba;
-                        // Invalidate temperature-dependent waiting-time & ping-pong caches on swapped replicas
-                        sa.cached_beta_idx = -1;
-                        sa.saved_beta_idx = -1;
-                        sa.saved_return_ci = -1;
-                        sa.rem_wait = 0;
-                        sa.has_f32 = false;
-                        sa.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
-                        sb.cached_beta_idx = -1;
-                        sb.saved_beta_idx = -1;
-                        sb.saved_return_ci = -1;
-                        sb.rem_wait = 0;
-                        sb.has_f32 = false;
-                        sb.accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
-                        if (sw_end > n_therm) swap_acc(k) += 1.0;
+                if (swap_interval > 0 && sw_end < total_sweeps) {
+                    const int epoch = swap_step;
+                    const int parity = swap_step & 1;
+                    ++swap_step;
+                    for (int k = parity; k + 1 < n_t; k += 2) {
+                        auto& ha = reps_vec[static_cast<size_t>(k)];
+                        auto& hb = reps_vec[static_cast<size_t>(k + 1)];
+                        const double lzf_ab = eval_log_zf(hb->eps, betas(k));
+                        const double lzf_ba = eval_log_zf(ha->eps, betas(k + 1));
+                        const double d_sw = (lzf_ab + lzf_ba) - (ha->log_zf + hb->log_zf);
+                        if (sw_end > n_therm) swap_att(k) += 1.0;
+                        const double u_sw = deterministic_swap_uniform(seed, epoch, k);
+                        if (d_sw >= 0.0 || std::log(u_sw) < d_sw) {
+                            std::swap(ha, hb);
+                            ha->log_zf = lzf_ab;
+                            hb->log_zf = lzf_ba;
+                            // Invalidate temperature-dependent waiting-time & ping-pong caches on swapped replicas
+                            ha->cached_beta_idx = -1;
+                            ha->saved_beta_idx = -1;
+                            ha->saved_return_ci = -1;
+                            ha->rem_wait = 0;
+                            ha->has_f32 = false;
+                            ha->accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && ha->diff_from_gs <= 4);
+                            hb->cached_beta_idx = -1;
+                            hb->saved_beta_idx = -1;
+                            hb->saved_return_ci = -1;
+                            hb->rem_wait = 0;
+                            hb->has_f32 = false;
+                            hb->accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && hb->diff_from_gs <= 4);
+                            if (sw_end > n_therm) swap_acc(k) += 1.0;
+                        }
                     }
                 }
+                sw_base = sw_end;
             }
-            sw_base = sw_end;
         }
 
         const double inv_n = 1.0 / static_cast<double>(n_sweeps);
@@ -1607,7 +1641,7 @@ public:
         }
         int64_t total_evals = 4LL + static_cast<int64_t>(n_co) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
-        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
+        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
     }
 
     // Exact enumeration of gauge-invariant plaquette-flux Boltzmann probabilities pi_exact(W) over all 2^n_co co-tree sectors
@@ -2509,7 +2543,7 @@ private:
 //    - Optimal flux-free twist initialization + Apple GCD multi-core Parallel Tempering
 //    - 10-bin delete-1 Jackknife statistical error bars & 3D flux-loop susceptibility chi_W(T)
 // ============================================================================
-class KitaevHyperhoneycomb3DCpp {
+class KitaevHyperhoneycomb3DCpp : public KamePooledObject {
 public:
     using VectorXd = Eigen::VectorXd;
     using MatrixXd = Eigen::MatrixXd;
@@ -2559,7 +2593,8 @@ public:
         VectorXd,  // flux_susceptibility (chi_W)
         VectorXd,  // acceptance_rate
         VectorXd,  // swap_acceptance_rate
-        int64_t    // total_eigen_evals
+        int64_t,   // total_eigen_evals
+        int64_t    // stm_commits
     >
     thermodynamics_qmc_parallel(
         const Eigen::Ref<const VectorXd>& temps_in,
@@ -2568,7 +2603,8 @@ public:
         int swap_interval = 2,
         int n_bins = 10,
         uint64_t seed = 2026,
-        bool use_hybrid_accel = true
+        bool use_hybrid_accel = true,
+        bool use_stm_wavefront = true
     ) const {
         const int n_t = static_cast<int>(temps_in.size());
         if (n_t < 2) {
@@ -2611,7 +2647,7 @@ public:
             return acc;
         };
 
-        struct ReplicaState {
+        struct ReplicaState : public QmcStmStateBase {
             VectorXd u;
             MatrixXd M;
             MatrixXd G;
@@ -2633,15 +2669,19 @@ public:
             int saved_beta_idx = -1;
             double log_zf_f32 = 0.0;
             bool has_f32 = false;
+
+            const VectorXd& spectrum() const noexcept override { return eps; }
+            int gs_hamming_distance() const noexcept override { return diff_from_gs; }
         };
 
-        auto reps_holder = std::make_unique<std::vector<ReplicaState>>(static_cast<size_t>(n_t));
+        std::vector<local_shared_ptr<ReplicaState>> reps_vec(static_cast<size_t>(n_t));
         auto solvers_holder = std::make_unique<std::vector<Eigen::SelfAdjointEigenSolver<MatrixXd>>>();
         solvers_holder->reserve(static_cast<size_t>(n_t));
         auto rngs_holder = std::make_unique<std::vector<std::mt19937_64>>();
         rngs_holder->reserve(static_cast<size_t>(n_t));
 
         for (int k = 0; k < n_t; ++k) {
+            reps_vec[static_cast<size_t>(k)].reset(new ReplicaState());
             solvers_holder->emplace_back(n_half);
             rngs_holder->emplace_back(seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(k + 1)));
         }
@@ -2733,7 +2773,7 @@ public:
         const double t_seed = std::max(0.0128, 0.0285 - 0.140 / (l_eff * l_eff));
         std::uniform_real_distribution<double> udist(0.0, 1.0);
         for (int k = 0; k < n_t; ++k) {
-            auto& st = (*reps_holder)[static_cast<size_t>(k)];
+            auto& st = *reps_vec[static_cast<size_t>(k)];
             auto& gen = (*rngs_holder)[static_cast<size_t>(k)];
             st.u = u_gs;
             // Seed loop disorder above t_seed(L) < T_c(L) to prevent superheating across the 3D Peierls barrier,
@@ -2769,14 +2809,12 @@ public:
 
         const int total_sweeps = n_therm + n_sweeps;
         const int chunk = (swap_interval > 0) ? swap_interval : total_sweeps;
-        std::mt19937_64 swap_rng(seed ^ 0xD1B54A32D192ED03ULL);
 
         for (int sw = 0; sw < n_sweeps; ++sw) {
             const int b_idx = std::min(n_bins - 1, (sw * n_bins) / n_sweeps);
             bin_cnt(b_idx) += 1.0;
         }
 
-        ReplicaState* reps_ptr = reps_holder->data();
         Eigen::SelfAdjointEigenSolver<MatrixXd>* solvers_ptr = solvers_holder->data();
         std::mt19937_64* rngs_ptr = rngs_holder->data();
         const int* flip_ptr = flippable_bonds_.data();
@@ -2800,14 +2838,13 @@ public:
         double* bw_ptr = bin_w.data();
         double* bw2_ptr = bin_w2.data();
 
-        int sw_base = 0;
-        int swap_step = 0;
-        while (sw_base < total_sweeps) {
-            const int sw_end = std::min(total_sweeps, sw_base + chunk);
-
-            auto worker = [&](size_t k_idx) {
-                ReplicaState& st = reps_ptr[k_idx];
-                auto& solver = solvers_ptr[k_idx];
+        auto run_replica_chunk = [&](
+            size_t k_idx,
+            ReplicaState& st,
+            Eigen::SelfAdjointEigenSolver<MatrixXd>& solver,
+            int sw_base,
+            int sw_end
+        ) {
                 auto& gen = rngs_ptr[k_idx];
                 const double beta_k = betas_ptr[k_idx];
                 std::uniform_real_distribution<double> uni(1e-300, 1.0);
@@ -3130,53 +3167,82 @@ public:
                 }
                 acc_ptr[k_idx] += local_acc;
                 eig_ptr[k_idx] += local_eigs;
-            };
+        };
 
+        int64_t stm_commits = 0;
+        if (use_stm_wavefront) {
+            stm_commits = run_causal_wavefront_stm_qmc(
+                n_t,
+                total_sweeps,
+                chunk,
+                n_therm,
+                n_half,
+                seed,
+                use_hybrid_accel,
+                betas_ptr,
+                sum_p_vac_ptr,
+                reps_vec,
+                swap_acc,
+                swap_att,
+                run_replica_chunk,
+                eval_log_zf
+            );
+        } else {
+            local_shared_ptr<ReplicaState>* reps_ptr = reps_vec.data();
+            int sw_base = 0;
+            int swap_step = 0;
+            while (sw_base < total_sweeps) {
+                const int sw_end = std::min(total_sweeps, sw_base + chunk);
 #if defined(__APPLE__)
-            dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
-                worker(k_idx);
-            });
+                dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
+                    run_replica_chunk(k_idx, *reps_ptr[k_idx], solvers_ptr[k_idx], sw_base, sw_end);
+                });
 #else
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<size_t>(n_t));
-            for (int k = 0; k < n_t; ++k) {
-                pool.emplace_back([&, k]() { worker(static_cast<size_t>(k)); });
-            }
-            for (auto& th : pool) th.join();
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(n_t));
+                for (int k = 0; k < n_t; ++k) {
+                    pool.emplace_back([&, k]() {
+                        const size_t ki = static_cast<size_t>(k);
+                        run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
+                    });
+                }
+                for (auto& th : pool) th.join();
 #endif
 
-            if (swap_interval > 0 && sw_end < total_sweeps) {
-                const int parity = swap_step & 1;
-                ++swap_step;
-                std::uniform_real_distribution<double> uni_sw(1e-300, 1.0);
-                for (int k = parity; k + 1 < n_t; k += 2) {
-                    auto& sa = (*reps_holder)[static_cast<size_t>(k)];
-                    auto& sb = (*reps_holder)[static_cast<size_t>(k + 1)];
-                    const double lzf_ab = eval_log_zf(sb.eps, betas(k));
-                    const double lzf_ba = eval_log_zf(sa.eps, betas(k + 1));
-                    const double d_sw = (lzf_ab + lzf_ba) - (sa.log_zf + sb.log_zf);
-                    if (sw_end > n_therm) swap_att(k) += 1.0;
-                    if (d_sw >= 0.0 || std::log(uni_sw(swap_rng)) < d_sw) {
-                        std::swap(sa, sb);
-                        sa.log_zf = lzf_ab;
-                        sb.log_zf = lzf_ba;
-                        sa.cached_beta_idx = -1;
-                        sa.saved_beta_idx = -1;
-                        sa.saved_return_ci = -1;
-                        sa.rem_wait = 0;
-                        sa.has_f32 = false;
-                        sa.accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && sa.diff_from_gs <= 4);
-                        sb.cached_beta_idx = -1;
-                        sb.saved_beta_idx = -1;
-                        sb.saved_return_ci = -1;
-                        sb.rem_wait = 0;
-                        sb.has_f32 = false;
-                        sb.accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && sb.diff_from_gs <= 4);
-                        if (sw_end > n_therm) swap_acc(k) += 1.0;
+                if (swap_interval > 0 && sw_end < total_sweeps) {
+                    const int epoch = swap_step;
+                    const int parity = swap_step & 1;
+                    ++swap_step;
+                    for (int k = parity; k + 1 < n_t; k += 2) {
+                        auto& ha = reps_vec[static_cast<size_t>(k)];
+                        auto& hb = reps_vec[static_cast<size_t>(k + 1)];
+                        const double lzf_ab = eval_log_zf(hb->eps, betas(k));
+                        const double lzf_ba = eval_log_zf(ha->eps, betas(k + 1));
+                        const double d_sw = (lzf_ab + lzf_ba) - (ha->log_zf + hb->log_zf);
+                        if (sw_end > n_therm) swap_att(k) += 1.0;
+                        const double u_sw = deterministic_swap_uniform(seed, epoch, k);
+                        if (d_sw >= 0.0 || std::log(u_sw) < d_sw) {
+                            std::swap(ha, hb);
+                            ha->log_zf = lzf_ab;
+                            hb->log_zf = lzf_ba;
+                            ha->cached_beta_idx = -1;
+                            ha->saved_beta_idx = -1;
+                            ha->saved_return_ci = -1;
+                            ha->rem_wait = 0;
+                            ha->has_f32 = false;
+                            ha->accel_mode = (use_hybrid_accel && sum_p_vac(k) <= 3.0 && ha->diff_from_gs <= 4);
+                            hb->cached_beta_idx = -1;
+                            hb->saved_beta_idx = -1;
+                            hb->saved_return_ci = -1;
+                            hb->rem_wait = 0;
+                            hb->has_f32 = false;
+                            hb->accel_mode = (use_hybrid_accel && sum_p_vac(k + 1) <= 3.0 && hb->diff_from_gs <= 4);
+                            if (sw_end > n_therm) swap_acc(k) += 1.0;
+                        }
                     }
                 }
+                sw_base = sw_end;
             }
-            sw_base = sw_end;
         }
 
         const double inv_n = 1.0 / static_cast<double>(n_sweeps);
@@ -3251,7 +3317,7 @@ public:
         }
         int64_t total_evals = 8LL + 1LL + static_cast<int64_t>(n_flip) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
-        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals};
+        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
     }
 
     // Exact enumeration of 3D decagon-flux Boltzmann probabilities pi_exact(W_10) over all 2^n_flip configurations

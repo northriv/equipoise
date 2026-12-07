@@ -1,0 +1,414 @@
+// Copyright (c) 2026 Kentaro KITAGAWA
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
+//
+// kame_concurrency.hpp — Integration layer bridging Equipoise's parallel C++20 quantum
+// kernels with KAME's lock-free 4-tier pool allocator (`kamepoolalloc`) and formally
+// verified lock-free Software Transactional Memory (`kamestm`).
+#pragma once
+
+#include <Eigen/Dense>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <new>
+#include <thread>
+#include <vector>
+
+#include "allocator.h"
+#include "atomic_queue.h"
+#include "atomic_smart_ptr.h"
+#include "contrib/aligned_allocator.hpp"
+#include "kame_pool.h"
+#include "transaction.h"
+
+namespace equipoise {
+
+// Mixin routing class allocations directly to kamepoolalloc's lock-free buckets/slabs
+// while keeping host CPython / libc++ global ::operator new untouched across MH_BUNDLE.
+struct KamePooledObject {
+    static void* operator new(std::size_t sz) {
+        if (void* p = kame_pool_malloc(sz ? sz : 1)) return p;
+        throw std::bad_alloc();
+    }
+    static void operator delete(void* p) noexcept {
+        kame_pool_free(p);
+    }
+    static void* operator new(std::size_t sz, std::align_val_t al) {
+        const std::size_t a = static_cast<std::size_t>(al);
+        void* p = (a <= alignof(std::max_align_t))
+                      ? kame_pool_malloc(sz ? sz : 1)
+                      : kame_pool_aligned_alloc(a, sz ? sz : 1);
+        if (p) return p;
+        throw std::bad_alloc();
+    }
+    static void operator delete(void* p, std::align_val_t) noexcept {
+        kame_pool_free(p);
+    }
+    static void* operator new(std::size_t, void* place) noexcept {
+        return place;
+    }
+    static void operator delete(void*, void*) noexcept {}
+};
+
+template <typename T, std::size_t Align = 64>
+using KameAlignedVector = std::vector<T, kame::pool_aligned_allocator<T, Align>>;
+
+template <typename T, typename... Args>
+std::shared_ptr<T> kame_make_shared(Args&&... args) {
+    constexpr std::size_t kAlign = (alignof(T) > 64) ? alignof(T) : 64;
+    return std::allocate_shared<T>(kame::pool_aligned_allocator<T, kAlign>{}, std::forward<Args>(args)...);
+}
+
+// Contiguous 64-byte-aligned batch of `count` (rows x cols) complex128 matrices backed by
+// a single kamepoolalloc slab and intrusive atomic_countable refcounting (`local_shared_ptr`),
+// replacing O(M) separate malloc/free calls per MPS bond update with 1 lock-free pool pop.
+struct PooledComplexMatrixSlab : public atomic_countable, public KamePooledObject {
+    using cd = std::complex<double>;
+
+    int count = 0;
+    int rows = 0;
+    int cols = 0;
+    std::size_t stride = 0;  // padded to multiple of 4 complex128 (= 64 bytes) for cache-line alignment
+    cd* data_ptr = nullptr;
+
+    PooledComplexMatrixSlab(int cnt, int r, int c, bool fill_ones = false)
+        : count(cnt), rows(r), cols(c) {
+        const std::size_t raw_elems = static_cast<std::size_t>(r) * static_cast<std::size_t>(c);
+        stride = (raw_elems >= 4) ? ((raw_elems + 3ULL) & ~std::size_t{3}) : std::max<std::size_t>(1, raw_elems);
+        const std::size_t bytes = static_cast<std::size_t>(std::max(1, cnt)) * stride * sizeof(cd);
+        void* mem = kame_pool_aligned_alloc(64, bytes);
+        if (!mem) throw std::bad_alloc();
+        data_ptr = static_cast<cd*>(mem);
+        if (fill_ones) {
+            std::fill_n(data_ptr, static_cast<std::size_t>(cnt) * stride, cd(1.0, 0.0));
+        } else {
+            std::fill_n(data_ptr, static_cast<std::size_t>(cnt) * stride, cd(0.0, 0.0));
+        }
+    }
+
+    ~PooledComplexMatrixSlab() {
+        if (data_ptr) {
+            kame_pool_free(data_ptr);
+            data_ptr = nullptr;
+        }
+    }
+
+    PooledComplexMatrixSlab(const PooledComplexMatrixSlab&) = delete;
+    PooledComplexMatrixSlab& operator=(const PooledComplexMatrixSlab&) = delete;
+
+    Eigen::Map<Eigen::MatrixXcd> mat(int idx) noexcept {
+        return Eigen::Map<Eigen::MatrixXcd>(data_ptr + static_cast<std::size_t>(idx) * stride, rows, cols);
+    }
+
+    Eigen::Map<const Eigen::MatrixXcd> mat(int idx) const noexcept {
+        return Eigen::Map<const Eigen::MatrixXcd>(data_ptr + static_cast<std::size_t>(idx) * stride, rows, cols);
+    }
+};
+
+// Stateless deterministic SplitMix64 draw in (1e-300, 1.0) keyed on (seed, epoch, bond),
+// making causal-wavefront asynchronous STM parallel tempering 100% schedule-invariant (TV = 0).
+inline double deterministic_swap_uniform(uint64_t master_seed, int epoch, int bond) noexcept {
+    uint64_t z = master_seed ^ (static_cast<uint64_t>(epoch) * 0x9E3779B97F4A7C15ULL) ^
+                 (static_cast<uint64_t>(bond + 1) * 0xBF58476D1CE4E5B9ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    const double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
+    return (u <= 1e-300) ? 1e-300 : u;
+}
+
+// Type-erased intrusive base for QMC replica states stored inside kamestm nodes.
+struct QmcStmStateBase : public atomic_countable, public KamePooledObject {
+    virtual ~QmcStmStateBase() = default;
+    virtual const Eigen::VectorXd& spectrum() const noexcept = 0;
+    virtual int gs_hamming_distance() const noexcept = 0;
+};
+
+// kamestm transactional node for barrier-free 1D causal-wavefront Parallel Tempering QMC.
+// Topology: `bond_nodes[b]` hard-links only `(rep_nodes[b], rep_nodes[b+1])`, eliminating any
+// 56-replica global synchronization barrier while preserving exact detailed balance (TV = 0).
+class QmcLadderStmNode : public Transactional::Node<QmcLadderStmNode>, public KamePooledObject {
+public:
+    QmcLadderStmNode() : Transactional::Node<QmcLadderStmNode>() {}
+    ~QmcLadderStmNode() override = default;
+
+    struct Payload : public Transactional::Node<QmcLadderStmNode>::Payload, public KamePooledObject {
+        int swept_epoch = 0;
+        int swapped_epoch = 0;
+        local_shared_ptr<QmcStmStateBase> state_handle;
+        // Temperature-dependent scalars stored directly inside CoW STM Payload so optimistic
+        // transaction retries never mutate shared heap state!
+        double log_zf = 0.0;
+        int64_t rem_wait = 0;
+        bool accel_mode = false;
+        bool just_swapped = false;
+        int64_t swap_attempts = 0;
+        int64_t swap_accepts = 0;
+    };
+};
+
+// Type-erased intrusive base for CAMPS variational incumbents shared across magnetic-field nodes.
+struct CampsStmIncumbentBase : public atomic_countable, public KamePooledObject {
+    double energy = 0.0;
+    virtual ~CampsStmIncumbentBase() = default;
+};
+
+// kamestm transactional node for cooperative cross-field [111] CAMPS phase scanning.
+class CampsFieldStmNode : public Transactional::Node<CampsFieldStmNode>, public KamePooledObject {
+public:
+    CampsFieldStmNode() : Transactional::Node<CampsFieldStmNode>() {}
+    ~CampsFieldStmNode() override = default;
+
+    struct Payload : public Transactional::Node<CampsFieldStmNode>::Payload, public KamePooledObject {
+        local_shared_ptr<CampsStmIncumbentBase> incumbent;
+        int generation = 0;
+        int coop_improvements = 0;
+    };
+};
+
+// Generic 1D Causal-Wavefront Lock-Free STM Parallel-Tempering Runner (shared by 2D & 3D QMC).
+// Executes `num_epochs` chunks across `n_t` temperature replicas with zero global barriers:
+//   - Work tokens `((epoch + 1) << 16) | k_idx` flow through `atomic_nonzero_pod_queue<uint64_t, 512>`.
+//   - Adjacent swaps `(b, b+1)` commit atomically on 2-child `bond_nodes[b]` via `kamestm` as soon as
+//     both neighbors reach `epoch + 1` (enforced livelock-free with Dekker `seq_cst` StoreLoad visibility).
+// Returns total STM transaction commits executed across the ladder.
+template <typename StateT, typename SweepChunkFn, typename EvalLogZfFn>
+int64_t run_causal_wavefront_stm_qmc(
+    int n_t,
+    int total_sweeps,
+    int chunk_sweeps,
+    int n_therm,
+    int solver_dim,
+    uint64_t master_seed,
+    bool use_hybrid_accel,
+    const double* betas_ptr,
+    const double* sum_p_vac_ptr,
+    std::vector<local_shared_ptr<StateT>>& init_states,
+    Eigen::VectorXd& swap_acc_out,
+    Eigen::VectorXd& swap_att_out,
+    SweepChunkFn&& run_replica_chunk,
+    EvalLogZfFn&& eval_log_zf
+) {
+    using Shot = Transactional::Snapshot<QmcLadderStmNode>;
+    using Tr = Transactional::Transaction<QmcLadderStmNode>;
+
+    const int num_epochs = (total_sweeps + chunk_sweeps - 1) / chunk_sweeps;
+    if (num_epochs <= 0) return 0;
+
+    // Build 2-level hard-linked 1D pair-bond STM graph: bond_nodes[b] -> {rep_nodes[b], rep_nodes[b+1]}
+    std::vector<std::shared_ptr<QmcLadderStmNode>> rep_nodes(static_cast<size_t>(n_t));
+    for (int k = 0; k < n_t; ++k) {
+        rep_nodes[static_cast<size_t>(k)].reset(QmcLadderStmNode::create<QmcLadderStmNode>());
+        auto& st = *init_states[static_cast<size_t>(k)];
+        rep_nodes[static_cast<size_t>(k)]->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*rep_nodes[static_cast<size_t>(k)]];
+            pl.swept_epoch = 0;
+            pl.swapped_epoch = 0;
+            pl.state_handle = local_shared_ptr<QmcStmStateBase>(init_states[static_cast<size_t>(k)]);
+            pl.log_zf = st.log_zf;
+            pl.rem_wait = st.rem_wait;
+            pl.accel_mode = st.accel_mode;
+            pl.just_swapped = false;
+            pl.swap_attempts = 0;
+            pl.swap_accepts = 0;
+        });
+    }
+
+    std::vector<std::shared_ptr<QmcLadderStmNode>> bond_nodes(static_cast<size_t>(std::max(0, n_t - 1)));
+    for (int b = 0; b + 1 < n_t; ++b) {
+        bond_nodes[static_cast<size_t>(b)].reset(QmcLadderStmNode::create<QmcLadderStmNode>());
+        bond_nodes[static_cast<size_t>(b)]->insert(rep_nodes[static_cast<size_t>(b)]);
+        bond_nodes[static_cast<size_t>(b)]->insert(rep_nodes[static_cast<size_t>(b + 1)]);
+    }
+
+    // Lock-free MPMC work queue (at most n_t <= 256 tokens ever coexist in flight -> capacity 512 never overflows)
+    auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 512>>();
+    auto encode_token = [](int epoch, int k_idx) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(epoch + 1) << 16) | static_cast<uint64_t>(k_idx);
+    };
+    for (int k = 0; k < n_t; ++k) {
+        work_q->push(encode_token(0, k));
+    }
+
+    std::atomic<int> completed_replicas{0};
+    const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+    const int n_workers = std::min(n_t, static_cast<int>(std::min(hw, 24U)));
+
+    auto worker_loop = [&]() {
+        Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> tls_solver(solver_dim);
+
+        while (completed_replicas.load(std::memory_order_acquire) < n_t) {
+            const uint64_t tok = work_q->atomicPopAny();
+            if (tok == 0ULL) {
+                pause4spin();
+                std::this_thread::yield();
+                continue;
+            }
+            const int epoch = static_cast<int>((tok >> 16) - 1ULL);
+            const int k_idx = static_cast<int>(tok & 0xFFFFULL);
+            const int sw_base = epoch * chunk_sweeps;
+            const int sw_end = std::min(sw_base + chunk_sweeps, total_sweeps);
+
+            // 1. O(1) wait-free STM Snapshot to retrieve replica slot k_idx's owned state for this epoch
+            StateT* st_ptr = nullptr;
+            {
+                Shot shot(*rep_nodes[static_cast<size_t>(k_idx)]);
+                const auto& pl = shot[*rep_nodes[static_cast<size_t>(k_idx)]];
+                st_ptr = static_cast<StateT*>(pl.state_handle.get());
+                if (pl.just_swapped) {
+                    st_ptr->log_zf = pl.log_zf;
+                    st_ptr->rem_wait = pl.rem_wait;
+                    st_ptr->accel_mode = pl.accel_mode;
+                    st_ptr->cached_beta_idx = -1;
+                    st_ptr->saved_beta_idx = -1;
+                    st_ptr->saved_return_ci = -1;
+                    st_ptr->has_f32 = false;
+                }
+            }
+
+            // 2. Execute [sw_base, sw_end) MC sweeps exclusively on st_ptr with pooled thread-local eigensolver
+            run_replica_chunk(static_cast<size_t>(k_idx), *st_ptr, tls_solver, sw_base, sw_end);
+
+            const int epoch_next = epoch + 1;
+            const bool is_final_epoch = (sw_end >= total_sweeps);
+
+            // Determine whether slot k_idx participates in a pair swap at boundary `epoch`
+            int swap_bond = -1;
+            if (!is_final_epoch && chunk_sweeps < total_sweeps) {
+                const int parity = epoch & 1;
+                if ((k_idx & 1) == parity) {
+                    if (k_idx + 1 < n_t) swap_bond = k_idx;
+                } else {
+                    if (k_idx - 1 >= 0) swap_bond = k_idx - 1;
+                }
+            }
+
+            // 3. Publish completed sweep epoch to rep_nodes[k_idx] via STM commit
+            rep_nodes[static_cast<size_t>(k_idx)]->iterate_commit([&](Tr& tr) {
+                auto& pl = tr[*rep_nodes[static_cast<size_t>(k_idx)]];
+                pl.log_zf = st_ptr->log_zf;
+                pl.rem_wait = st_ptr->rem_wait;
+                pl.accel_mode = st_ptr->accel_mode;
+                pl.just_swapped = false;
+                pl.swept_epoch = epoch_next;
+                if (swap_bond < 0) {
+                    pl.swapped_epoch = epoch_next;
+                }
+            });
+
+            if (is_final_epoch) {
+                completed_replicas.fetch_add(1, std::memory_order_release);
+                continue;
+            }
+
+            if (swap_bond < 0) {
+                // Boundary edge replica without partner at this parity advances immediately with zero wait!
+                work_q->push(encode_token(epoch_next, k_idx));
+                continue;
+            }
+
+            // Sequential-consistency StoreLoad fence guarantees Dekker visibility across rep_nodes[b] and rep_nodes[b+1]:
+            // whichever partner finishes second is provably guaranteed to see both swept_epoch == epoch_next!
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+
+            const int b = swap_bond;
+            const int partner_idx = (b == k_idx) ? (b + 1) : b;
+            {
+                Shot p_shot(*rep_nodes[static_cast<size_t>(partner_idx)]);
+                if (p_shot[*rep_nodes[static_cast<size_t>(partner_idx)]].swept_epoch < epoch_next) {
+                    continue;  // Partner still sweeping; partner is Dekker-guaranteed to see us and commit
+                }
+            }
+
+            // 4. 2-Node Atomic STM Pair-Swap Transaction on `bond_nodes[swap_bond]`
+            bool committed_pair = false;
+            bond_nodes[static_cast<size_t>(b)]->iterate_commit_while([&](Tr& tr) -> bool {
+                committed_pair = false;
+                auto& pa = tr[*rep_nodes[static_cast<size_t>(b)]];
+                auto& pb = tr[*rep_nodes[static_cast<size_t>(b + 1)]];
+                if (pa.swept_epoch != epoch_next || pb.swept_epoch != epoch_next) {
+                    return false;  // Partner still sweeping; partner will commit when it arrives
+                }
+                if (pa.swapped_epoch >= epoch_next) {
+                    return false;  // Partner already committed this swap
+                }
+
+                const auto& eps_a = pa.state_handle->spectrum();
+                const auto& eps_b = pb.state_handle->spectrum();
+                const int diff_a = pa.state_handle->gs_hamming_distance();
+                const int diff_b = pb.state_handle->gs_hamming_distance();
+
+                const double lzf_ab = eval_log_zf(eps_b, betas_ptr[b]);
+                const double lzf_ba = eval_log_zf(eps_a, betas_ptr[b + 1]);
+                const double d_sw = (lzf_ab + lzf_ba) - (pa.log_zf + pb.log_zf);
+                if (sw_end > n_therm) {
+                    pa.swap_attempts += 1;
+                }
+                const double u_sw = deterministic_swap_uniform(master_seed, epoch, b);
+                if (d_sw >= 0.0 || std::log(u_sw) < d_sw) {
+                    // Pure CoW Payload swap (8-byte tagged local_shared_ptr swap + scalars; zero heap mutation!)
+                    local_shared_ptr<QmcStmStateBase> tmp = pa.state_handle;
+                    pa.state_handle = pb.state_handle;
+                    pb.state_handle = tmp;
+                    pa.log_zf = lzf_ab;
+                    pb.log_zf = lzf_ba;
+                    pa.rem_wait = 0;
+                    pb.rem_wait = 0;
+                    pa.accel_mode = (use_hybrid_accel && sum_p_vac_ptr[b] <= 3.0 && diff_b <= 4);
+                    pb.accel_mode = (use_hybrid_accel && sum_p_vac_ptr[b + 1] <= 3.0 && diff_a <= 4);
+                    pa.just_swapped = true;
+                    pb.just_swapped = true;
+                    if (sw_end > n_therm) {
+                        pa.swap_accepts += 1;
+                    }
+                }
+                pa.swapped_epoch = epoch_next;
+                pb.swapped_epoch = epoch_next;
+                committed_pair = true;
+                return true;
+            });
+
+            if (committed_pair) {
+                work_q->push(encode_token(epoch_next, b));
+                work_q->push(encode_token(epoch_next, b + 1));
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(std::max(0, n_workers - 1)));
+    for (int t = 1; t < n_workers; ++t) {
+        threads.emplace_back(worker_loop);
+    }
+    worker_loop();
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    int64_t total_commits = 0;
+    for (int k = 0; k < n_t; ++k) {
+        total_commits += static_cast<int64_t>(rep_nodes[static_cast<size_t>(k)]->numTransactionsCommitted());
+    }
+    for (int b = 0; b + 1 < n_t; ++b) {
+        total_commits += static_cast<int64_t>(bond_nodes[static_cast<size_t>(b)]->numTransactionsCommitted());
+        Shot shot(*rep_nodes[static_cast<size_t>(b)]);
+        const auto& pl = shot[*rep_nodes[static_cast<size_t>(b)]];
+        swap_att_out(b) = static_cast<double>(pl.swap_attempts);
+        swap_acc_out(b) = static_cast<double>(pl.swap_accepts);
+    }
+
+    // Release hard-links cleanly before destructing nodes
+    for (int b = 0; b + 1 < n_t; ++b) {
+        bond_nodes[static_cast<size_t>(b)]->releaseAll();
+    }
+    return total_commits;
+}
+
+}  // namespace equipoise

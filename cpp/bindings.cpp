@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kentaro KITAGAWA
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 
 #include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
@@ -12,9 +12,15 @@
 
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
+#include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "versor_eigen.hpp"
+
+// Instantiate kamestm lock-free Node templates in this single translation unit.
+#include "transaction_impl.h"
+template class Transactional::Node<equipoise::QmcLadderStmNode>;
+template class Transactional::Node<equipoise::CampsFieldStmNode>;
 
 namespace py = pybind11;
 
@@ -22,13 +28,31 @@ namespace equipoise {
 
 namespace {
 
+py::dict camps_result_to_py_dict(const CampsRunResultCpp& r) {
+    py::dict d;
+    d["energy"] = r.energy;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["sweep_energies"] = r.sweep_energies;
+    d["mps_bond_entropies"] = r.mps_bond_entropies;
+    d["mps_half_cut_entropy"] = r.mps_half_cut_entropy;
+    d["mps_max_entropy"] = r.mps_max_entropy;
+    d["plaquette_fluxes"] = r.plaquette_fluxes;
+    d["mean_flux"] = r.mean_flux;
+    d["magnetization"] = r.magnetization;
+    d["mag_111"] = r.mag_111;
+    d["num_clifford_gates"] = r.num_clifford_gates;
+    d["disentangle_moves"] = r.disentangle_moves;
+    d["max_bond_dim_used"] = r.max_bond_dim_used;
+    return d;
+}
+
 std::shared_ptr<MziMeshCircuitCpp> mzi_circuit_from_py_layers(
     int num_modes,
     int dim_n,
     bool compact_row0,
     const py::sequence& py_layers
 ) {
-    auto circuit = std::make_shared<MziMeshCircuitCpp>();
+    auto circuit = kame_make_shared<MziMeshCircuitCpp>();
     circuit->num_modes = num_modes;
     circuit->dim_n = dim_n;
     circuit->depth = static_cast<int>(py::len(py_layers));
@@ -65,7 +89,7 @@ std::shared_ptr<ExpanderCircuitCpp> expander_circuit_from_py_tuple(const py::seq
     if (py::len(tup) != 4) {
         throw std::invalid_argument("Expander circuit tuple must have 4 elements");
     }
-    auto circ = std::make_shared<ExpanderCircuitCpp>();
+    auto circ = kame_make_shared<ExpanderCircuitCpp>();
     circ->ancilla_bases = tup[0].cast<std::vector<int>>();
     circ->twirl_bits = tup[1].cast<std::vector<int>>();
     circ->perm_init = tup[2].cast<std::vector<int>>();
@@ -93,7 +117,28 @@ std::shared_ptr<ExpanderCircuitCpp> expander_circuit_from_py_tuple(const py::seq
 PYBIND11_MODULE(equipoise_cpp, m) {
     using namespace equipoise;
 
-    m.doc() = "C++20 + Eigen + smart-pointer backend for Equipoise.";
+    // Activate kamepoolalloc's 4-tier lock-free pool allocator on module import.
+    activateAllocator();
+
+    m.doc() = "C++20 + Eigen + kamestm/kamepoolalloc lock-free backend for Equipoise.";
+
+    m.def("kame_pool_stats", []() {
+        kame_pool_stats_t st{};
+        st.version = KAME_POOL_STATS_VERSION;
+        kame_pool_get_stats(&st);
+        py::dict d;
+        d["version_supported"] = st.version_supported;
+        d["regions_populated"] = st.regions_populated;
+        d["bytes_reserved"] = st.bytes_reserved;
+        d["chunks_live"] = st.chunks_live;
+        d["units_live"] = st.units_live;
+        d["cache_bytes"] = st.cache_bytes;
+        d["dedicated_chunk_bytes"] = st.dedicated_chunk_bytes;
+        d["large_alloc_count"] = st.large_alloc_count;
+        d["large_alloc_bytes"] = st.large_alloc_bytes;
+        return d;
+    });
+    m.def("kame_pool_trim", []() { kame_pool_trim(); });
 
     m.attr("P_MERSENNE") = kPMersenne;
     m.attr("CIRCLE_ORDER") = kCircleOrder;
@@ -101,7 +146,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
 
     // 1. Versor & SL(2, F_8191) engine (shared_ptr holder)
     py::class_<VersorEngineCpp, std::shared_ptr<VersorEngineCpp>>(m, "VersorEngineCpp")
-        .def(py::init([]() { return std::make_shared<VersorEngineCpp>(); }))
+        .def(py::init([]() { return kame_make_shared<VersorEngineCpp>(); }))
         .def("index_to_su2", &VersorEngineCpp::index_to_su2, py::arg("indices"))
         .def(
             "su2_to_index",
@@ -136,7 +181,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     py::class_<FiniteUnitaryMeshCpp, std::shared_ptr<FiniteUnitaryMeshCpp>>(m, "FiniteUnitaryMeshCpp")
         .def(
             py::init([](int num_modes, int dim_n, int depth, bool compact_row0) {
-                return std::make_shared<FiniteUnitaryMeshCpp>(num_modes, dim_n, depth, compact_row0);
+                return kame_make_shared<FiniteUnitaryMeshCpp>(num_modes, dim_n, depth, compact_row0);
             }),
             py::arg("num_modes") = 8,
             py::arg("dim_n") = 64,
@@ -162,7 +207,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     py::class_<BitPackedTableauCpp, std::shared_ptr<BitPackedTableauCpp>>(m, "BitPackedTableau")
         .def(
             py::init([](int num_qubits, int num_rows) {
-                return std::make_shared<BitPackedTableauCpp>(num_qubits, num_rows);
+                return kame_make_shared<BitPackedTableauCpp>(num_qubits, num_rows);
             }),
             py::arg("num_qubits"),
             py::arg("num_rows")
@@ -212,7 +257,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     )
         .def(
             py::init([](int num_data, int num_syndrome) {
-                return std::make_shared<SymplecticCliffordKernelCpp>(num_data, num_syndrome);
+                return kame_make_shared<SymplecticCliffordKernelCpp>(num_data, num_syndrome);
             }),
             py::arg("num_data") = 16,
             py::arg("num_syndrome") = 128
@@ -287,7 +332,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     py::class_<QuantumExpanderCpp, std::shared_ptr<QuantumExpanderCpp>>(m, "QuantumExpanderCpp")
         .def(
             py::init([](int num_data, int num_ancillas, int depth) {
-                return std::make_shared<QuantumExpanderCpp>(num_data, num_ancillas, depth);
+                return kame_make_shared<QuantumExpanderCpp>(num_data, num_ancillas, depth);
             }),
             py::arg("num_data") = 4,
             py::arg("num_ancillas") = 8,
@@ -304,7 +349,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     // 5. Large-scale Kitaev Toric Code & Sparse/NEON Honeycomb Majorana engines (shared_ptr holders)
     py::class_<ToricCodeCpp, std::shared_ptr<ToricCodeCpp>>(m, "ToricCodeCpp")
         .def(
-            py::init([](int lx, int ly) { return std::make_shared<ToricCodeCpp>(lx, ly); }),
+            py::init([](int lx, int ly) { return kame_make_shared<ToricCodeCpp>(lx, ly); }),
             py::arg("lx") = 100,
             py::arg("ly") = 100
         )
@@ -333,7 +378,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     py::class_<KitaevHoneycombCpp, std::shared_ptr<KitaevHoneycombCpp>>(m, "KitaevHoneycombCpp")
         .def(
             py::init([](int l1, int l2, double jx, double jy, double jz, double kappa) {
-                return std::make_shared<KitaevHoneycombCpp>(l1, l2, jx, jy, jz, kappa);
+                return kame_make_shared<KitaevHoneycombCpp>(l1, l2, jx, jy, jz, kappa);
             }),
             py::arg("l1") = 32,
             py::arg("l2") = 32,
@@ -392,16 +437,19 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 int swap_interval,
                 uint64_t seed,
                 int n_bins,
-                bool use_hybrid_accel
+                bool use_hybrid_accel,
+                bool use_stm_wavefront
             ) {
                 Eigen::VectorXd t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out;
                 int64_t total_evals = 0;
+                int64_t stm_commits = 0;
                 {
                     py::gil_scoped_release release;
-                    std::tie(t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out, total_evals) =
-                        self.thermodynamics_qmc_parallel(
-                            temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel
-                        );
+                    std::tie(
+                        t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out, total_evals, stm_commits
+                    ) = self.thermodynamics_qmc_parallel(
+                        temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel, use_stm_wavefront
+                    );
                 }
                 py::dict res;
                 res["temperatures"] = t_out;
@@ -415,6 +463,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 res["acceptance_rate"] = acc_out;
                 res["swap_acceptance_rate"] = sw_out;
                 res["total_eigen_evals"] = total_evals;
+                res["stm_commits"] = stm_commits;
                 return res;
             },
             py::arg("temperatures"),
@@ -423,7 +472,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("swap_interval") = 2,
             py::arg("seed") = 42ULL,
             py::arg("n_bins") = 10,
-            py::arg("use_hybrid_accel") = true
+            py::arg("use_hybrid_accel") = true,
+            py::arg("use_stm_wavefront") = true
         )
         .def("exact_plaquette_flux_distribution", &KitaevHoneycombCpp::exact_plaquette_flux_distribution, py::arg("temperature"))
         .def(
@@ -455,7 +505,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     py::class_<KitaevHyperhoneycomb3DCpp, std::shared_ptr<KitaevHyperhoneycomb3DCpp>>(m, "KitaevHyperhoneycomb3DCpp")
         .def(
             py::init([](int l1, int l2, int l3, double jx, double jy, double jz) {
-                return std::make_shared<KitaevHyperhoneycomb3DCpp>(l1, l2, l3, jx, jy, jz);
+                return kame_make_shared<KitaevHyperhoneycomb3DCpp>(l1, l2, l3, jx, jy, jz);
             }),
             py::arg("l1") = 4,
             py::arg("l2") = 4,
@@ -479,15 +529,17 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 int swap_interval,
                 int n_bins,
                 uint64_t seed,
-                bool use_hybrid_accel
+                bool use_hybrid_accel,
+                bool use_stm_wavefront
             ) {
                 Eigen::VectorXd t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o;
                 int64_t total_evals = 0;
+                int64_t stm_commits = 0;
                 {
                     py::gil_scoped_release release;
-                    std::tie(t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o, total_evals) =
+                    std::tie(t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o, total_evals, stm_commits) =
                         self.thermodynamics_qmc_parallel(
-                            temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel
+                            temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel, use_stm_wavefront
                         );
                 }
                 py::dict res;
@@ -502,6 +554,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 res["acceptance_rate"] = acc_o;
                 res["swap_acceptance_rate"] = sw_o;
                 res["total_eigen_evals"] = total_evals;
+                res["stm_commits"] = stm_commits;
                 return res;
             },
             py::arg("temperatures"),
@@ -510,7 +563,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("swap_interval") = 2,
             py::arg("n_bins") = 10,
             py::arg("seed") = 2026ULL,
-            py::arg("use_hybrid_accel") = true
+            py::arg("use_hybrid_accel") = true,
+            py::arg("use_stm_wavefront") = true
         )
         .def("exact_plaquette_flux_distribution", &KitaevHyperhoneycomb3DCpp::exact_plaquette_flux_distribution, py::arg("temperature"))
         .def(
@@ -541,7 +595,22 @@ PYBIND11_MODULE(equipoise_cpp, m) {
 
     py::class_<KitaevMagneticCampsCpp, std::shared_ptr<KitaevMagneticCampsCpp>>(m, "KitaevMagneticCampsCpp")
         .def(
-            py::init<int, int, double, double, double, double, double, double, bool, bool>(),
+            py::init([](
+                int l1,
+                int l2,
+                double jx,
+                double jy,
+                double jz,
+                double hx,
+                double hy,
+                double hz,
+                bool periodic_x,
+                bool periodic_y
+            ) {
+                return kame_make_shared<KitaevMagneticCampsCpp>(
+                    l1, l2, jx, jy, jz, hx, hy, hz, periodic_x, periodic_y
+                );
+            }),
             py::arg("l1") = 3,
             py::arg("l2") = 3,
             py::arg("jx") = -1.0,
@@ -603,21 +672,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                         chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, seed, n_trials
                     );
                 }
-                py::dict d;
-                d["energy"] = r.energy;
-                d["energy_per_spin"] = r.energy_per_spin;
-                d["sweep_energies"] = r.sweep_energies;
-                d["mps_bond_entropies"] = r.mps_bond_entropies;
-                d["mps_half_cut_entropy"] = r.mps_half_cut_entropy;
-                d["mps_max_entropy"] = r.mps_max_entropy;
-                d["plaquette_fluxes"] = r.plaquette_fluxes;
-                d["mean_flux"] = r.mean_flux;
-                d["magnetization"] = r.magnetization;
-                d["mag_111"] = r.mag_111;
-                d["num_clifford_gates"] = r.num_clifford_gates;
-                d["disentangle_moves"] = r.disentangle_moves;
-                d["max_bond_dim_used"] = r.max_bond_dim_used;
-                return d;
+                return camps_result_to_py_dict(r);
             },
             py::arg("chi_max") = 16,
             py::arg("n_sweeps") = 10,
@@ -628,5 +683,95 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("tol") = 1e-9,
             py::arg("seed") = 42ULL,
             py::arg("n_trials") = 1
+        )
+        .def_static(
+            "scan_field_111_stm",
+            [](
+                int l1,
+                int l2,
+                double jx,
+                double jy,
+                double jz,
+                bool periodic_x,
+                bool periodic_y,
+                const Eigen::Ref<const Eigen::VectorXd>& h_values,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                bool use_flux_init,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                uint64_t seed
+            ) {
+                std::vector<CampsRunResultCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements) = KitaevMagneticCampsCpp::scan_field_111_stm(
+                        l1,
+                        l2,
+                        jx,
+                        jy,
+                        jz,
+                        periodic_x,
+                        periodic_y,
+                        h_values,
+                        chi_max,
+                        n_sweeps,
+                        mode,
+                        use_flux_init,
+                        polish_sweeps,
+                        lanczos_iter,
+                        tol,
+                        n_trials,
+                        coop_rounds,
+                        seed
+                    );
+                }
+                const int n_h = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_h), energies_ps(n_h), fluxes(n_h), m111(n_h), s_half(n_h);
+                py::list py_res;
+                for (int i = 0; i < n_h; ++i) {
+                    energies(i) = vec[static_cast<size_t>(i)].energy;
+                    energies_ps(i) = vec[static_cast<size_t>(i)].energy_per_spin;
+                    fluxes(i) = vec[static_cast<size_t>(i)].mean_flux;
+                    m111(i) = vec[static_cast<size_t>(i)].mag_111;
+                    s_half(i) = vec[static_cast<size_t>(i)].mps_half_cut_entropy;
+                    py_res.append(camps_result_to_py_dict(vec[static_cast<size_t>(i)]));
+                }
+                py::dict out;
+                out["h_values"] = Eigen::VectorXd(h_values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["mean_fluxes"] = fluxes;
+                out["mag_111"] = m111;
+                out["mps_half_cut_entropies"] = s_half;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                return out;
+            },
+            py::arg("l1") = 3,
+            py::arg("l2") = 3,
+            py::arg("jx") = -1.0,
+            py::arg("jy") = -1.0,
+            py::arg("jz") = -1.0,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = true,
+            py::arg("h_values"),
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 11,
+            py::arg("mode") = 2,
+            py::arg("use_flux_init") = true,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("seed") = 42ULL
         );
 }

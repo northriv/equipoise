@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kentaro KITAGAWA
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 #pragma once
 
 #include <Eigen/Dense>

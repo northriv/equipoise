@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
 """Benchmark comparing pure-NumPy `equipoise` against standalone `cpp/equipoise_cpp`."""
 
 from __future__ import annotations
@@ -240,6 +240,50 @@ def main() -> None:
 
     print("\n[5] Non-Clifford Statevector Expander (P=14 qubits, depth=24, forward + inverse)")
     print(f"  NumPy : {1e3*t_sv_py:7.2f} ms | C++ Eigen : {1e3*t_sv_cpp:7.2f} ms ({t_sv_py/t_sv_cpp:5.1f}x speedup)")
+
+    # 6. kamestm Causal-Wavefront QMC & Cooperative [111] CAMPS + kamepoolalloc Telemetry
+    hc8 = cpp.KitaevHoneycombCpp(8, 8, 1.0, 1.0, 1.0, 0.0)
+    temps_qmc = np.geomspace(0.01, 10.0, 32)
+    _ = hc8.thermodynamics_qmc_parallel(temps_qmc, n_therm=4, n_sweeps=8, swap_interval=1, seed=1, use_stm_wavefront=True)
+    t0 = time.perf_counter()
+    r_bar = hc8.thermodynamics_qmc_parallel(
+        temps_qmc, n_therm=30, n_sweeps=90, swap_interval=1, seed=2026, n_bins=5, use_stm_wavefront=False
+    )
+    dt_bar = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    r_stm = hc8.thermodynamics_qmc_parallel(
+        temps_qmc, n_therm=30, n_sweeps=90, swap_interval=1, seed=2026, n_bins=5, use_stm_wavefront=True
+    )
+    dt_stm = time.perf_counter() - t0
+    max_de = float(np.max(np.abs(r_stm["energy_per_spin"] - r_bar["energy_per_spin"])))
+
+    h_vals = np.linspace(0.0, 0.80, 9) / np.sqrt(3.0)
+    t0 = time.perf_counter()
+    for i, hv in enumerate(h_vals):
+        km = cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, float(hv), float(hv), float(hv), False, True)
+        _ = km.run_camps(chi_max=14, n_sweeps=8, mode=2, seed=42 + 1000 * i, n_trials=2)
+    dt_c_seq = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    c_stm = cpp.KitaevMagneticCampsCpp.scan_field_111_stm(
+        l1=3, l2=3, jx=-1.0, jy=-1.0, jz=-1.0, periodic_x=False, periodic_y=True,
+        h_values=h_vals, chi_max=14, n_sweeps=8, n_trials=2, coop_rounds=1, seed=42
+    )
+    dt_c_stm = time.perf_counter() - t0
+    pst = cpp.kame_pool_stats()
+
+    print("\n[6] kamestm & kamepoolalloc Lock-Free Concurrency")
+    print(
+        f"  32-Replica 2D QMC    : Barrier {1e3*dt_bar:7.1f} ms | kamestm Wavefront {1e3*dt_stm:7.1f} ms "
+        f"({dt_bar/dt_stm:4.2f}x, commits={int(r_stm['stm_commits'])}, max|dE|={max_de:.1e})"
+    )
+    print(
+        f"  9-Field [111] CAMPS  : Per-field {1e3*dt_c_seq:7.1f} ms | kamestm Coop {1e3*dt_c_stm:7.1f} ms "
+        f"({dt_c_seq/dt_c_stm:4.2f}x, commits={int(c_stm['stm_commits'])}, coop_gains={int(c_stm['coop_improvements'])})"
+    )
+    print(
+        f"  kamepoolalloc stats  : regions={int(pst['regions_populated'])}, "
+        f"reserved={int(pst['bytes_reserved'])//(1024*1024)} MiB, chunks_live={int(pst['chunks_live'])}"
+    )
 
 
 if __name__ == "__main__":

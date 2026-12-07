@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "kame_concurrency.hpp"
+
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -200,8 +202,8 @@ inline void xor_words_in_place(uint64_t* __restrict dst, const uint64_t* __restr
 }
 
 // Bit-packed stabilizer or Pauli list: rows x (2 * W) uint64_t words + row sign bits,
-// managed via std::shared_ptr<BitPackedTableauCpp>.
-class BitPackedTableauCpp {
+// managed via kamepoolalloc-backed std::shared_ptr<BitPackedTableauCpp>.
+class BitPackedTableauCpp : public KamePooledObject {
 public:
     BitPackedTableauCpp(int num_qubits, int num_rows)
         : num_qubits_(num_qubits),
@@ -254,7 +256,7 @@ public:
     }
 
     std::shared_ptr<BitPackedTableauCpp> clone() const {
-        auto copy = std::make_shared<BitPackedTableauCpp>(num_qubits_, num_rows());
+        auto copy = kame_make_shared<BitPackedTableauCpp>(num_qubits_, num_rows());
         copy->xz_words_ = xz_words_;
         copy->signs_ = signs_;
         return copy;
@@ -269,7 +271,7 @@ public:
             throw std::invalid_argument("dense tableau must have 2*n + 1 columns");
         }
         const int n = (cols - 1) / 2;
-        auto tab = std::make_shared<BitPackedTableauCpp>(n, rows);
+        auto tab = kame_make_shared<BitPackedTableauCpp>(n, rows);
         for (int r = 0; r < rows; ++r) {
             uint64_t* xp = tab->x_ptr(r);
             uint64_t* zp = tab->z_ptr(r);
@@ -387,8 +389,8 @@ private:
     ArrayXu8 signs_;
 };
 
-// Koenig-Smolin Clifford operator in bit-packed form, owned via std::shared_ptr<CliffordCircuitCpp>.
-struct CliffordCircuitCpp {
+// Koenig-Smolin Clifford operator in bit-packed form, owned via kamepoolalloc-backed std::shared_ptr<CliffordCircuitCpp>.
+struct CliffordCircuitCpp : public KamePooledObject {
     int num_qubits;
     int num_words;
     Eigen::Array<uint64_t, 1, Eigen::Dynamic> pauli_xz;  // length 2*W
@@ -752,7 +754,7 @@ public:
         const int W = words_for_qubits(P);
         const uint64_t tail_mask = tail_mask_for_qubits(P);
 
-        auto circ = std::make_shared<CliffordCircuitCpp>(P, 4 * P);
+        auto circ = kame_make_shared<CliffordCircuitCpp>(P, 4 * P);
         for (int w = 0; w < W; ++w) {
             circ->pauli_xz(0, w) = gen();
             circ->pauli_xz(0, W + w) = gen();
@@ -1044,9 +1046,12 @@ public:
             int64_t* acc = partial_sums->row(static_cast<Eigen::Index>(chunk_id)).data();
             const int W = words_for_qubits(P);
 
+            auto conj_obs = observables.clone();
             for (Eigen::Index m = start; m < stop; ++m) {
                 auto circ = sample_clifford_circuit_seeded(seeds(m));
-                auto conj_obs = conjugate_paulis(observables, *circ, false);
+                conj_obs->xz_words() = observables.xz_words();
+                conj_obs->signs() = observables.signs();
+                conjugate_paulis_in_place(*conj_obs, *circ, false);
                 std::array<uint64_t, kMaxStackWords> b_words{};
                 for (int q = 0; q < P; ++q) {
                     if (outcomes_matrix(m, q)) b_words[static_cast<size_t>(q >> 6)] |= (uint64_t{1} << (q & 63));
