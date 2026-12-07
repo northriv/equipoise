@@ -58,7 +58,7 @@ def _build_temperature_grid() -> np.ndarray:
     )
 
 
-def run_qmc_suite(quick: bool = False) -> dict:
+def run_qmc_suite(quick: bool = False, only_l: int | None = None) -> dict:
     temps = _build_temperature_grid()
     n_replicas = int(len(temps))
     if quick:
@@ -68,17 +68,21 @@ def run_qmc_suite(quick: bool = False) -> dict:
             (12, 12, 30, 1, 10),
         ]
     else:
-        # Calibrated for ~620 seconds (~10.3 minutes) total on Apple Silicon multi-core GCD (N_T = 56 replicas):
-        #   L=8  (P=128, n_co=65):  4,000 sweeps (800 therm + 3,200 meas) -> 14.56M MC steps (~78 s)
-        #   L=10 (P=200, n_co=101): 1,500 sweeps (300 therm + 1,200 meas) ->  8.48M MC steps (~118 s)
-        #   L=12 (P=288, n_co=145):   600 sweeps (120 therm +   480 meas) ->  4.87M MC steps (~188 s)
-        #   L=16 (P=512, n_co=257):   110 sweeps ( 20 therm +    90 meas) ->  1.58M MC steps (~240 s)
+        # High-statistics schedule with KAME-style waiting-time + 2-stage plaquette acceleration (N_T = 56 replicas):
+        #   L=8  (P=128, n_co=65):  4,000 sweeps (800 therm + 3,200 meas) -> 14.56M MC steps
+        #   L=10 (P=200, n_co=101): 1,500 sweeps (300 therm + 1,200 meas) ->  8.48M MC steps
+        #   L=12 (P=288, n_co=145):   600 sweeps (120 therm +   480 meas) ->  4.87M MC steps
+        #   L=16 (P=512, n_co=257):   450 sweeps ( 90 therm +   360 meas) ->  6.48M MC steps (~650 s via hybrid QMC)
         schedule = [
             (8, 800, 3200, 2, 10),
             (10, 300, 1200, 2, 10),
             (12, 120, 480, 1, 10),
-            (16, 20, 90, 1, 10),
+            (16, 90, 360, 1, 10),
         ]
+    if only_l is not None:
+        schedule = [row for row in schedule if row[0] == only_l]
+        if not schedule:
+            raise ValueError(f"Requested --only-l={only_l} not in schedule")
 
     t_start_all = time.perf_counter()
     runs = []
@@ -255,7 +259,7 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
     # ================= PANEL (a): 2D Specific Heat C_v(T) Scaling (L = 8, 10, 12, 16) =================
     ax0, ay0, aw, ah = 56.0, 78.0, 346.0, 258.0
     cv_2d_max = max(max(np.asarray(r["specific_heat_per_spin"]) + np.asarray(r["specific_heat_err"])) for r in runs)
-    y_top_a = max(0.56, min(0.64, cv_2d_max * 1.05))
+    y_top_a = max(0.42, min(0.64, cv_2d_max * 1.12))
 
     def map_a(tv: float, cv_v: float) -> tuple[float, float]:
         xx = ax0 + ((math.log10(tv) - lt_min) / (lt_max - lt_min)) * aw
@@ -335,13 +339,18 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         svg.append(f'<text x="{tx - 8:.1f}" y="{ay0 + ah + 16:.1f}" fill="#475569" font-size="9.5">{tlbl}</text>')
     svg.append(f'<text x="{ax0 + 98:.1f}" y="{ay0 + ah + 33:.1f}" fill="#334155" font-size="10.4" font-weight="500">Temperature T / J (log scale)</text>')
 
+    # Dynamic Jackknife error at the L_max low-T peak
+    low_m_top = temps < 0.16
+    idx_pk_top = int(np.argmax(np.asarray(r_top["specific_heat_per_spin"])[low_m_top]))
+    err_pk_top = float(np.asarray(r_top["specific_heat_err"])[low_m_top][idx_pk_top])
+
     svg.append('<rect x="28" y="388" width="380" height="26" rx="5" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>')
     svg.append(
         f'<text x="36" y="405" fill="#92400e" font-size="9.3" font-weight="600">'
         f'2D Saturation: <tspan font-style="italic">C</tspan><tspan dy="2" font-size="7.2">v</tspan>'
         f'<tspan dy="-2">(</tspan><tspan font-style="italic">T</tspan><tspan dy="2" font-size="7.2">L</tspan>'
         f'<tspan dy="-2">) = {r_first["cv_max_low"]:.2f} (L=8), {r_clean["cv_max_low"]:.2f} (L={r_clean["L"]}), '
-        f'{r_top["cv_max_low"]:.2f}±0.10 (L={r_top["L"]})</tspan>'
+        f'{r_top["cv_max_low"]:.2f}±{err_pk_top:.2f} (L={r_top["L"]})</tspan>'
         "</text>"
     )
 
@@ -474,7 +483,7 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         col = colors_L.get(r["L"], "#0f172a")
         tot_sw = r["total_sweeps"]
         mc_m = r["mc_steps_total"] / 1e6
-        rk = r["eig_per_s"] / 1e3
+        rk = (r["mc_steps_total"] / max(r["elapsed_s"], 1e-9)) / 1e3
         svg.append(f'<text x="856" y="{yy:.1f}" fill="{col}" font-size="9.2" font-weight="700">{r["L"]}×{r["L"]} ({r["P"]})</text>')
         svg.append(f'<text x="936" y="{yy:.1f}" fill="#334155" font-size="9.0">{tot_sw:,d} ({r["n_therm"]}+{r["n_sweeps"]})</text>')
         svg.append(f'<text x="1042" y="{yy:.1f}" fill="#334155" font-size="9.0">{mc_m:.2f}M ({r["cotree_bonds_per_sweep"]}/sw)</text>')
@@ -509,6 +518,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Run fast ~15 s check instead of ~600 s precision suite")
     parser.add_argument("--plot-only", action="store_true", help="Re-render PNG from existing JSON results")
+    parser.add_argument("--only-l", type=int, default=None, help="Recompute only a single lattice size L and merge into JSON")
     args = parser.parse_args()
 
     json_path = ROOT / "docs" / "honeycomb_2d_qmc_results.json"
@@ -516,6 +526,24 @@ def main() -> None:
 
     if args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
+    elif args.only_l is not None and json_path.exists():
+        prev = json.loads(json_path.read_text(encoding="utf-8"))
+        upd = run_qmc_suite(quick=args.quick, only_l=args.only_l)
+        new_run = upd["runs_2d"][0]
+        merged_runs = [new_run if r["L"] == args.only_l else r for r in prev["runs_2d"]]
+        if not any(r["L"] == args.only_l for r in prev["runs_2d"]):
+            merged_runs.append(new_run)
+        merged_runs.sort(key=lambda x: x["L"])
+        data = {
+            "n_replicas": upd["n_replicas"],
+            "temperatures": upd["temperatures"],
+            "total_wall_s": round(sum(float(r["elapsed_s"]) for r in merged_runs), 2),
+            "total_mc_steps": int(sum(int(r["mc_steps_total"]) for r in merged_runs)),
+            "total_eigen_evals": int(sum(int(r["total_eigen_evals"]) for r in merged_runs)),
+            "runs_2d": merged_runs,
+        }
+        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        print(f"Updated L={args.only_l} in {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
     else:
         data = run_qmc_suite(quick=args.quick)
         json_path.parent.mkdir(parents=True, exist_ok=True)
