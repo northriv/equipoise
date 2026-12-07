@@ -5,6 +5,14 @@ Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
 ==============================================================================
 """
 
+from .camps import (
+    CL2_ENTANGLING_COSETS,
+    CliffordAugmentedMPS,
+    KitaevMagneticHoneycomb,
+    PauliSumTable,
+    apply_clifford_gates_statevector,
+    build_stabilizer_disentangler,
+)
 from .clifford import (
     SymplecticCliffordSimulator,
     affine_flag_born_pin,
@@ -51,4 +59,10 @@ __all__ = [
     "spinor_fock_lift_so4",
     "KitaevToricCode3D",
     "KitaevHyperhoneycomb3D",
+    "CL2_ENTANGLING_COSETS",
+    "PauliSumTable",
+    "apply_clifford_gates_statevector",
+    "build_stabilizer_disentangler",
+    "KitaevMagneticHoneycomb",
+    "CliffordAugmentedMPS",
 ]

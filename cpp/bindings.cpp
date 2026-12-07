@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
 #include "kitaev_eigen.hpp"
 #include "statevector_eigen.hpp"
@@ -536,5 +537,96 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("n_sweeps") = 5000,
             py::arg("mode") = 1,
             py::arg("seed") = 2026ULL
+        );
+
+    py::class_<KitaevMagneticCampsCpp, std::shared_ptr<KitaevMagneticCampsCpp>>(m, "KitaevMagneticCampsCpp")
+        .def(
+            py::init<int, int, double, double, double, double, double, double, bool, bool>(),
+            py::arg("l1") = 3,
+            py::arg("l2") = 3,
+            py::arg("jx") = -1.0,
+            py::arg("jy") = -1.0,
+            py::arg("jz") = -1.0,
+            py::arg("hx") = 0.0,
+            py::arg("hy") = 0.0,
+            py::arg("hz") = 0.0,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = true
+        )
+        .def_property_readonly("P", &KitaevMagneticCampsCpp::P)
+        .def("site_index", &KitaevMagneticCampsCpp::site_index, py::arg("r1"), py::arg("r2"), py::arg("sub"))
+        .def("zero_field_majorana_ground_energy", &KitaevMagneticCampsCpp::zero_field_majorana_ground_energy)
+        .def(
+            "exact_ground_state_ed",
+            [](const KitaevMagneticCampsCpp& self, int max_iter, double tol, uint64_t seed) {
+                double e0 = 0.0, mean_w = 0.0, m111 = 0.0, s_half = 0.0;
+                Eigen::VectorXd fluxes, entropies;
+                Eigen::Vector3d mag;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(e0, fluxes, mean_w, mag, m111, entropies, s_half) =
+                        self.exact_ground_state_ed(max_iter, tol, seed);
+                }
+                py::dict d;
+                d["energy"] = e0;
+                d["energy_per_spin"] = e0 / static_cast<double>(self.P());
+                d["plaquette_fluxes"] = fluxes;
+                d["mean_flux"] = mean_w;
+                d["magnetization"] = mag;
+                d["mag_111"] = m111;
+                d["bipartite_entropies"] = entropies;
+                d["half_cut_entropy"] = s_half;
+                return d;
+            },
+            py::arg("max_iter") = 220,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](
+                const KitaevMagneticCampsCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                bool use_flux_init,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials
+            ) {
+                CampsRunResultCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, seed, n_trials
+                    );
+                }
+                py::dict d;
+                d["energy"] = r.energy;
+                d["energy_per_spin"] = r.energy_per_spin;
+                d["sweep_energies"] = r.sweep_energies;
+                d["mps_bond_entropies"] = r.mps_bond_entropies;
+                d["mps_half_cut_entropy"] = r.mps_half_cut_entropy;
+                d["mps_max_entropy"] = r.mps_max_entropy;
+                d["plaquette_fluxes"] = r.plaquette_fluxes;
+                d["mean_flux"] = r.mean_flux;
+                d["magnetization"] = r.magnetization;
+                d["mag_111"] = r.mag_111;
+                d["num_clifford_gates"] = r.num_clifford_gates;
+                d["disentangle_moves"] = r.disentangle_moves;
+                d["max_bond_dim_used"] = r.max_bond_dim_used;
+                return d;
+            },
+            py::arg("chi_max") = 16,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("use_flux_init") = true,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 1
         );
 }

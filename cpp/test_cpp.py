@@ -303,6 +303,32 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(float(res_cold["mean_flux"][0]), 1.0)
         self.assertEqual(float(res_cold["acceptance_rate"][0]), 0.0)
 
+    def test_magnetic_field_kitaev_camps_cpp(self):
+        # 1. Zero-field 3x3 cylinder (P = 18): Majorana == 2^18 ED == CAMPS(chi=14), >80% entanglement removal
+        km0 = cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, False, True)
+        e_maj = float(km0.zero_field_majorana_ground_energy())
+        ed0 = km0.exact_ground_state_ed(max_iter=180, tol=1e-11, seed=42)
+        self.assertAlmostEqual(float(ed0["energy"]), e_maj, places=7)
+        self.assertAlmostEqual(float(ed0["mean_flux"]), 1.0, places=6)
+
+        r_mps0 = km0.run_camps(chi_max=14, n_sweeps=10, mode=0, seed=7, n_trials=2)
+        r_cam0 = km0.run_camps(chi_max=14, n_sweeps=10, mode=2, use_flux_init=True, seed=7, n_trials=2)
+        self.assertLess(abs(float(r_cam0["energy"]) - e_maj), 1e-5)
+        self.assertLess(abs(float(r_cam0["energy"]) - e_maj), 0.01 * abs(float(r_mps0["energy"]) - e_maj))
+        self.assertLess(float(r_cam0["mps_half_cut_entropy"]), 0.30 * float(ed0["half_cut_entropy"]))
+        self.assertAlmostEqual(float(r_cam0["mean_flux"]), 1.0, places=5)
+
+        # 2. Nonzero [111] magnetic field (h = 0.25) on 3x3 cylinder (P = 18)
+        hc = 0.25 / np.sqrt(3.0)
+        km_h = cpp.KitaevMagneticCampsCpp(3, 3, -1.0, -1.0, -1.0, hc, hc, hc, False, True)
+        ed_h = km_h.exact_ground_state_ed(max_iter=180, tol=1e-11, seed=42)
+        r_mps_h = km_h.run_camps(chi_max=20, n_sweeps=12, mode=0, seed=17, n_trials=3)
+        r_cam_h = km_h.run_camps(chi_max=20, n_sweeps=12, mode=2, use_flux_init=True, seed=17, n_trials=3)
+        err_mps = abs(float(r_mps_h["energy"]) - float(ed_h["energy"]))
+        err_cam = abs(float(r_cam_h["energy"]) - float(ed_h["energy"]))
+        self.assertLess(err_cam, err_mps)
+        self.assertLess(float(r_cam_h["mps_half_cut_entropy"]), 0.45 * float(ed_h["half_cut_entropy"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

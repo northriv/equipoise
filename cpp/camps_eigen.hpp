@@ -1,0 +1,1342 @@
+// Copyright (c) 2026 Kentaro KITAGAWA
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <Eigen/Dense>
+#include <Eigen/SVD>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#else
+#include <thread>
+#endif
+
+namespace equipoise {
+
+struct CliffordGateOp {
+    // op: 0=H, 1=S, 2=SDG, 3=X, 4=Y, 5=Z, 6=CX
+    int op = 0;
+    int q0 = 0;
+    int q1 = -1;
+};
+
+struct BitPackedPauliSumCpp {
+    static constexpr int kWords = 4;  // Supports up to P <= 256 spins on stack
+
+    int num_qubits = 0;
+    int num_terms = 0;
+    std::vector<std::array<uint64_t, kWords>> x_words;
+    std::vector<std::array<uint64_t, kWords>> z_words;
+    std::vector<uint8_t> signs;
+    std::vector<double> weights;
+
+    BitPackedPauliSumCpp() = default;
+    explicit BitPackedPauliSumCpp(int p) : num_qubits(p) {
+        if (p < 1 || p > kWords * 64) {
+            throw std::invalid_argument("BitPackedPauliSumCpp supports num_qubits in [1, 256]");
+        }
+    }
+
+    void add_term(double coeff, const std::vector<std::pair<int, int>>& ops) {
+        // pauli code: 1=X, 2=Z, 3=Y
+        std::array<uint64_t, kWords> xw{};
+        std::array<uint64_t, kWords> zw{};
+        uint8_t sgn = 0;
+        double w = coeff;
+        if (w < 0.0) {
+            sgn = 1;
+            w = -w;
+        }
+        for (const auto& [q, code] : ops) {
+            int wi = q >> 6;
+            uint64_t bit = uint64_t{1} << (q & 63);
+            if (code & 1) xw[wi] |= bit;
+            if (code & 2) zw[wi] |= bit;
+        }
+        x_words.push_back(xw);
+        z_words.push_back(zw);
+        signs.push_back(sgn);
+        weights.push_back(w);
+        ++num_terms;
+    }
+
+    int pauli_at(int m, int q) const noexcept {
+        int wi = q >> 6;
+        uint64_t bit = uint64_t{1} << (q & 63);
+        int xb = (x_words[m][wi] & bit) ? 1 : 0;
+        int zb = (z_words[m][wi] & bit) ? 1 : 0;
+        return xb | (zb << 1);
+    }
+
+    double signed_weight(int m) const noexcept {
+        return signs[m] ? -weights[m] : weights[m];
+    }
+
+    void conjugate_gate_in_place(const CliffordGateOp& g, bool adjoint = true) noexcept {
+        const int wi0 = g.q0 >> 6;
+        const int sh0 = g.q0 & 63;
+        const uint64_t bit0 = uint64_t{1} << sh0;
+
+        if (g.op == 0) {  // H
+            for (int m = 0; m < num_terms; ++m) {
+                uint64_t xb = (x_words[m][wi0] >> sh0) & 1ULL;
+                uint64_t zb = (z_words[m][wi0] >> sh0) & 1ULL;
+                signs[m] ^= static_cast<uint8_t>(xb & zb);
+                if (xb != zb) {
+                    x_words[m][wi0] ^= bit0;
+                    z_words[m][wi0] ^= bit0;
+                }
+            }
+        } else if (g.op == 1 || g.op == 2) {  // S or SDG
+            bool heis_s = (g.op == 1 && adjoint) || (g.op == 2 && !adjoint);
+            for (int m = 0; m < num_terms; ++m) {
+                uint64_t xb = (x_words[m][wi0] >> sh0) & 1ULL;
+                uint64_t zb = (z_words[m][wi0] >> sh0) & 1ULL;
+                if (heis_s) {
+                    signs[m] ^= static_cast<uint8_t>(xb & (1ULL ^ zb));
+                } else {
+                    signs[m] ^= static_cast<uint8_t>(xb & zb);
+                }
+                if (xb) z_words[m][wi0] ^= bit0;
+            }
+        } else if (g.op == 3) {  // X
+            for (int m = 0; m < num_terms; ++m) {
+                signs[m] ^= static_cast<uint8_t>((z_words[m][wi0] >> sh0) & 1ULL);
+            }
+        } else if (g.op == 4) {  // Y
+            for (int m = 0; m < num_terms; ++m) {
+                uint64_t xb = (x_words[m][wi0] >> sh0) & 1ULL;
+                uint64_t zb = (z_words[m][wi0] >> sh0) & 1ULL;
+                signs[m] ^= static_cast<uint8_t>(xb ^ zb);
+            }
+        } else if (g.op == 5) {  // Z
+            for (int m = 0; m < num_terms; ++m) {
+                signs[m] ^= static_cast<uint8_t>((x_words[m][wi0] >> sh0) & 1ULL);
+            }
+        } else if (g.op == 6) {  // CX(c=q0, t=q1)
+            const int wi1 = g.q1 >> 6;
+            const int sh1 = g.q1 & 63;
+            const uint64_t bit1 = uint64_t{1} << sh1;
+            for (int m = 0; m < num_terms; ++m) {
+                uint64_t xc = (x_words[m][wi0] >> sh0) & 1ULL;
+                uint64_t zc = (z_words[m][wi0] >> sh0) & 1ULL;
+                uint64_t xt = (x_words[m][wi1] >> sh1) & 1ULL;
+                uint64_t zt = (z_words[m][wi1] >> sh1) & 1ULL;
+                signs[m] ^= static_cast<uint8_t>(xc & zt & (xt ^ zc ^ 1ULL));
+                if (xc) x_words[m][wi1] ^= bit1;
+                if (zt) z_words[m][wi0] ^= bit0;
+            }
+        }
+    }
+
+    void conjugate_gates_in_place(const std::vector<CliffordGateOp>& gates, bool adjoint = true) noexcept {
+        if (adjoint) {
+            for (const auto& g : gates) conjugate_gate_in_place(g, true);
+        } else {
+            for (auto it = gates.rbegin(); it != gates.rend(); ++it) conjugate_gate_in_place(*it, false);
+        }
+    }
+};
+
+struct Cl2CosetCpp {
+    std::vector<CliffordGateOp> gates;
+    Eigen::Matrix4cd u_dag;
+};
+
+inline const std::vector<Cl2CosetCpp>& get_cl2_entangling_cosets_cpp() {
+    static const std::unique_ptr<std::vector<Cl2CosetCpp>> instance = []() {
+        using cd = std::complex<double>;
+        const double inv_s2 = 1.0 / std::sqrt(2.0);
+        auto gate_u4 = [inv_s2](const CliffordGateOp& g) -> Eigen::Matrix4cd {
+            Eigen::Matrix2cd h1, s1, i1;
+            h1 << cd(inv_s2, 0), cd(inv_s2, 0), cd(inv_s2, 0), cd(-inv_s2, 0);
+            s1 << cd(1, 0), cd(0, 0), cd(0, 0), cd(0, 1);
+            i1 = Eigen::Matrix2cd::Identity();
+            Eigen::Matrix4cd out = Eigen::Matrix4cd::Zero();
+            if (g.op == 0 || g.op == 1) {
+                const Eigen::Matrix2cd& m1 = (g.op == 0) ? h1 : s1;
+                const Eigen::Matrix2cd& a = (g.q0 == 0) ? m1 : i1;
+                const Eigen::Matrix2cd& b = (g.q0 == 1) ? m1 : i1;
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 2; ++c)
+                        out.block<2, 2>(2 * r, 2 * c) = a(r, c) * b;
+                return out;
+            }
+            if (g.op == 6 && g.q0 == 0 && g.q1 == 1) {
+                out(0, 0) = 1.0;
+                out(1, 1) = 1.0;
+                out(2, 3) = 1.0;
+                out(3, 2) = 1.0;
+                return out;
+            }
+            out(0, 0) = 1.0;
+            out(1, 3) = 1.0;
+            out(2, 2) = 1.0;
+            out(3, 1) = 1.0;
+            return out;
+        };
+
+        auto symp_key = [](const std::vector<CliffordGateOp>& seq) -> uint16_t {
+            BitPackedPauliSumCpp tab(2);
+            tab.add_term(1.0, {{0, 1}});  // X0
+            tab.add_term(1.0, {{1, 1}});  // X1
+            tab.add_term(1.0, {{0, 2}});  // Z0
+            tab.add_term(1.0, {{1, 2}});  // Z1
+            tab.conjugate_gates_in_place(seq, true);
+            uint16_t key = 0;
+            int bit = 0;
+            for (int r = 0; r < 4; ++r) {
+                for (int q = 0; q < 2; ++q) {
+                    if ((tab.x_words[r][0] >> q) & 1ULL) key |= (uint16_t{1} << bit);
+                    ++bit;
+                }
+                for (int q = 0; q < 2; ++q) {
+                    if ((tab.z_words[r][0] >> q) & 1ULL) key |= (uint16_t{1} << bit);
+                    ++bit;
+                }
+            }
+            return key;
+        };
+
+        auto mul_f2_4 = [](uint16_t a, uint16_t b) -> uint16_t {
+            uint16_t c = 0;
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    int acc = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        acc ^= ((a >> (4 * i + k)) & 1) & ((b >> (4 * k + j)) & 1);
+                    }
+                    if (acc) c |= (uint16_t{1} << (4 * i + j));
+                }
+            }
+            return c;
+        };
+
+        std::vector<CliffordGateOp> loc_gens = {{0, 0, -1}, {1, 0, -1}, {0, 1, -1}, {1, 1, -1}};
+        std::vector<CliffordGateOp> all_gens = loc_gens;
+        all_gens.push_back({6, 0, 1});
+        all_gens.push_back({6, 1, 0});
+
+        uint16_t id_k = symp_key({});
+        std::set<uint16_t> loc_set = {id_k};
+        std::vector<std::vector<CliffordGateOp>> lq = {{}};
+        for (size_t h = 0; h < lq.size(); ++h) {
+            auto cur = lq[h];
+            for (const auto& g : loc_gens) {
+                auto nxt = cur;
+                nxt.push_back(g);
+                uint16_t k = symp_key(nxt);
+                if (loc_set.insert(k).second) lq.push_back(std::move(nxt));
+            }
+        }
+
+        struct Node {
+            std::vector<CliffordGateOp> seq;
+            Eigen::Matrix4cd u;
+        };
+        std::vector<uint16_t> bfs_keys = {id_k};
+        std::vector<Node> bfs_nodes = {{{}, Eigen::Matrix4cd::Identity()}};
+        std::set<uint16_t> seen = {id_k};
+        for (size_t h = 0; h < bfs_keys.size(); ++h) {
+            auto cur_seq = bfs_nodes[h].seq;
+            Eigen::Matrix4cd cur_u = bfs_nodes[h].u;
+            for (const auto& g : all_gens) {
+                auto nxt_seq = cur_seq;
+                nxt_seq.push_back(g);
+                uint16_t nk = symp_key(nxt_seq);
+                if (seen.insert(nk).second) {
+                    bfs_keys.push_back(nk);
+                    bfs_nodes.push_back({std::move(nxt_seq), cur_u * gate_u4(g)});
+                }
+            }
+        }
+
+        auto out = std::make_unique<std::vector<Cl2CosetCpp>>();
+        std::set<uint16_t> seen_coset;
+        for (size_t i = 0; i < bfs_keys.size(); ++i) {
+            uint16_t k = bfs_keys[i];
+            uint16_t canon = 0xFFFFU;
+            for (uint16_t lk : loc_set) {
+                canon = std::min(canon, mul_f2_4(k, lk));
+            }
+            if (seen_coset.insert(canon).second) {
+                out->push_back({bfs_nodes[i].seq, bfs_nodes[i].u.adjoint()});
+            }
+        }
+        return out;
+    }();
+    return *instance;
+}
+
+inline std::tuple<std::vector<CliffordGateOp>, std::vector<int>, std::vector<int>>
+build_stabilizer_disentangler_cpp(const BitPackedPauliSumCpp& stabilizers) {
+    const int p = stabilizers.num_qubits;
+    const int m = stabilizers.num_terms;
+    BitPackedPauliSumCpp work = stabilizers;
+
+    std::vector<uint8_t> used(p, 0);
+    std::vector<int> target_qubits;
+    std::vector<int> indep_rows;
+    std::vector<CliffordGateOp> gates;
+
+    auto emit = [&](int op, int q0, int q1 = -1) {
+        CliffordGateOp g{op, q0, q1};
+        gates.push_back(g);
+        work.conjugate_gate_in_place(g, true);
+    };
+
+    for (int r = 0; r < m; ++r) {
+        int piv_q = -1;
+        for (int q = 0; q < p; ++q) {
+            if (!used[q] && work.pauli_at(r, q) != 0) {
+                piv_q = q;
+                break;
+            }
+        }
+        if (piv_q < 0) continue;
+
+        int pc_piv = work.pauli_at(r, piv_q);
+        if (pc_piv == 2) emit(0, piv_q);       // Z -> H -> X
+        else if (pc_piv == 3) emit(1, piv_q);  // Y -> S -> X
+
+        for (int q = 0; q < p; ++q) {
+            if (q == piv_q || used[q]) continue;
+            int pc = work.pauli_at(r, q);
+            if (pc == 0) continue;
+            if (pc == 2) emit(0, q);
+            else if (pc == 3) emit(1, q);
+            emit(6, piv_q, q);
+        }
+
+        emit(0, piv_q);  // X_{piv_q} -> Z_{piv_q}
+
+        for (int q_prev : target_qubits) {
+            if (work.pauli_at(r, q_prev) & 2) {
+                emit(6, q_prev, piv_q);
+            }
+        }
+        if (work.signs[r]) {
+            emit(3, piv_q);  // X flips -Z -> +Z
+        }
+
+        used[piv_q] = 1;
+        target_qubits.push_back(piv_q);
+        indep_rows.push_back(r);
+    }
+    return {std::move(gates), std::move(target_qubits), std::move(indep_rows)};
+}
+
+struct CampsRunResultCpp {
+    double energy = 0.0;
+    double energy_per_spin = 0.0;
+    Eigen::VectorXd sweep_energies;
+    Eigen::VectorXd mps_bond_entropies;
+    double mps_half_cut_entropy = 0.0;
+    double mps_max_entropy = 0.0;
+    Eigen::VectorXd plaquette_fluxes;
+    double mean_flux = 1.0;
+    Eigen::Vector3d magnetization = Eigen::Vector3d::Zero();
+    double mag_111 = 0.0;
+    int num_clifford_gates = 0;
+    int disentangle_moves = 0;
+    int max_bond_dim_used = 1;
+};
+
+class KitaevMagneticCampsCpp {
+public:
+    KitaevMagneticCampsCpp(
+        int l1,
+        int l2,
+        double jx,
+        double jy,
+        double jz,
+        double hx,
+        double hy,
+        double hz,
+        bool periodic_x = true,
+        bool periodic_y = true
+    )
+        : l1_(l1),
+          l2_(l2),
+          P_(2 * l1 * l2),
+          jx_(jx),
+          jy_(jy),
+          jz_(jz),
+          hx_(hx),
+          hy_(hy),
+          hz_(hz),
+          periodic_x_(periodic_x),
+          periodic_y_(periodic_y),
+          h_table_(2 * l1 * l2),
+          plaq_table_(2 * l1 * l2) {
+        if (l1 < 2 || l2 < 2 || P_ > 256) {
+            throw std::invalid_argument("l1, l2 must be >= 2 with P = 2*l1*l2 <= 256");
+        }
+
+        for (int r1 = 0; r1 < l1_; ++r1) {
+            for (int r2 = 0; r2 < l2_; ++r2) {
+                int a = site_index(r1, r2, 0);
+                if (periodic_x_ || (r1 + 1 < l1_)) {
+                    int b = site_index(r1 + 1, r2, 1);
+                    bonds_.push_back({a, b, 1, jx_});
+                    if (jx_ != 0.0) h_table_.add_term(-jx_, {{a, 1}, {b, 1}});
+                }
+                if (periodic_y_ || (r2 + 1 < l2_)) {
+                    int b = site_index(r1, r2 + 1, 1);
+                    bonds_.push_back({a, b, 3, jy_});
+                    if (jy_ != 0.0) h_table_.add_term(-jy_, {{a, 3}, {b, 3}});
+                }
+                int bz = site_index(r1, r2, 1);
+                bonds_.push_back({a, bz, 2, jz_});
+                if (jz_ != 0.0) h_table_.add_term(-jz_, {{a, 2}, {bz, 2}});
+            }
+        }
+
+        for (int q = 0; q < P_; ++q) {
+            if (hx_ != 0.0) h_table_.add_term(-hx_, {{q, 1}});
+            if (hy_ != 0.0) h_table_.add_term(-hy_, {{q, 3}});
+            if (hz_ != 0.0) h_table_.add_term(-hz_, {{q, 2}});
+        }
+
+        int r1_max = periodic_x_ ? l1_ : (l1_ - 1);
+        int r2_max = periodic_y_ ? l2_ : (l2_ - 1);
+        for (int r1 = 0; r1 < r1_max; ++r1) {
+            for (int r2 = 0; r2 < r2_max; ++r2) {
+                plaq_table_.add_term(
+                    1.0,
+                    {
+                        {site_index(r1, r2, 0), 2},
+                        {site_index(r1 + 1, r2, 1), 3},
+                        {site_index(r1 + 1, r2, 0), 1},
+                        {site_index(r1 + 1, r2 + 1, 1), 2},
+                        {site_index(r1, r2 + 1, 0), 3},
+                        {site_index(r1, r2 + 1, 1), 1},
+                    }
+                );
+            }
+        }
+    }
+
+    int P() const noexcept { return P_; }
+
+    int site_index(int r1, int r2, int sub) const noexcept {
+        int x = ((r1 % l1_) + l1_) % l1_;
+        int y = ((r2 % l2_) + l2_) % l2_;
+        return 2 * (x * l2_ + y) + sub;
+    }
+
+    double zero_field_majorana_ground_energy() const {
+        std::vector<int> tx = periodic_x_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+        std::vector<int> ty = periodic_y_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+        double best_e = std::numeric_limits<double>::infinity();
+        for (int wx : tx) {
+            for (int wy : ty) {
+                for (double base_u : {1.0, -1.0}) {
+                    Eigen::MatrixXcd h_maj = Eigen::MatrixXcd::Zero(P_, P_);
+                    for (const auto& bnd : bonds_) {
+                        int r1_a = (bnd.a / 2) / l2_;
+                        int r2_a = (bnd.a / 2) % l2_;
+                        double ue = base_u;
+                        if (periodic_x_ && bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
+                        if (periodic_y_ && bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
+                        double v = bnd.j_val * ue;
+                        h_maj(bnd.a, bnd.b) += std::complex<double>(0.0, v);
+                        h_maj(bnd.b, bnd.a) -= std::complex<double>(0.0, v);
+                    }
+                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(h_maj, Eigen::EigenvaluesOnly);
+                    double e0 = -eig.eigenvalues().tail(P_ / 2).sum();
+                    best_e = std::min(best_e, e0);
+                }
+            }
+        }
+        return best_e;
+    }
+
+    std::tuple<double, Eigen::VectorXd, double, Eigen::Vector3d, double, Eigen::VectorXd, double>
+    exact_ground_state_ed(int max_iter = 220, double tol = 1e-12, uint64_t seed = 42ULL) const {
+        if (P_ > 18) {
+            throw std::invalid_argument("exact_ground_state_ed requires P <= 18");
+        }
+        const int dim = 1 << P_;
+        using cd = std::complex<double>;
+
+        struct FastTerm {
+            uint32_t x_mask;
+            uint32_t z_mask;
+            cd coeff;
+        };
+        std::vector<FastTerm> terms;
+        terms.reserve(h_table_.num_terms);
+        for (int m = 0; m < h_table_.num_terms; ++m) {
+            double sw = h_table_.signed_weight(m);
+            if (sw == 0.0) continue;
+            uint32_t xm = 0, zm = 0;
+            int ny = 0;
+            for (int q = 0; q < P_; ++q) {
+                int pc = h_table_.pauli_at(m, q);
+                if (pc == 0) continue;
+                uint32_t bit = uint32_t{1} << (P_ - 1 - q);
+                if (pc & 1) xm |= bit;
+                if (pc & 2) zm |= bit;
+                if (pc == 3) ++ny;
+            }
+            static const std::array<cd, 4> neg_i_pow = {cd(1, 0), cd(0, -1), cd(-1, 0), cd(0, 1)};
+            terms.push_back({xm, zm, sw * neg_i_pow[ny & 3]});
+        }
+
+        auto apply_h = [&](const Eigen::VectorXcd& v, Eigen::VectorXcd& out) {
+            out.setZero(dim);
+            const cd* vp = v.data();
+            cd* op = out.data();
+            for (const auto& t : terms) {
+                for (int idx = 0; idx < dim; ++idx) {
+                    int par = std::popcount(static_cast<uint32_t>(idx) & t.z_mask) & 1;
+                    cd sgn_c = par ? -t.coeff : t.coeff;
+                    op[idx] += sgn_c * vp[idx ^ t.x_mask];
+                }
+            }
+        };
+
+        double e0 = 0.0;
+        Eigen::VectorXcd psi0(dim);
+        if (P_ <= 10) {
+            Eigen::MatrixXcd hd = Eigen::MatrixXcd::Zero(dim, dim);
+            Eigen::VectorXcd e_col = Eigen::VectorXcd::Zero(dim);
+            Eigen::VectorXcd h_col(dim);
+            for (int c = 0; c < dim; ++c) {
+                e_col(c) = 1.0;
+                apply_h(e_col, h_col);
+                hd.col(c) = h_col;
+                e_col(c) = 0.0;
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(hd);
+            e0 = es.eigenvalues()(0);
+            psi0 = es.eigenvectors().col(0);
+        } else {
+            std::mt19937_64 rng(seed);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            int m_steps = std::min(max_iter, dim);
+            Eigen::MatrixXcd V(dim, m_steps);
+            for (int i = 0; i < dim; ++i) V(i, 0) = cd(nd(rng), nd(rng));
+            V.col(0).normalize();
+            std::vector<double> alphas(m_steps, 0.0), betas(m_steps, 0.0);
+            Eigen::VectorXcd w(dim);
+            int k_used = m_steps;
+            double prev_e = std::numeric_limits<double>::infinity();
+
+            for (int j = 0; j < m_steps; ++j) {
+                apply_h(V.col(j), w);
+                if (j > 0) w.noalias() -= betas[j - 1] * V.col(j - 1);
+                double aj = std::real(V.col(j).dot(w));
+                alphas[j] = aj;
+                w.noalias() -= aj * V.col(j);
+                if (j > 0) {
+                    Eigen::VectorXcd ov = V.leftCols(j + 1).adjoint() * w;
+                    w.noalias() -= V.leftCols(j + 1) * ov;
+                }
+                double bj = w.norm();
+                if ((j >= 12 && (j % 5 == 0)) || bj < 1e-13 || j == m_steps - 1) {
+                    Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(j + 1, j + 1);
+                    for (int r = 0; r <= j; ++r) tm(r, r) = alphas[r];
+                    for (int r = 0; r < j; ++r) {
+                        tm(r, r + 1) = betas[r];
+                        tm(r + 1, r) = betas[r];
+                    }
+                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
+                    double cur_e = ts.eigenvalues()(0);
+                    double res = bj * std::abs(ts.eigenvectors()(j, 0));
+                    if (bj < 1e-13 || (res < tol && std::abs(cur_e - prev_e) < tol) || j == m_steps - 1) {
+                        k_used = j + 1;
+                        e0 = cur_e;
+                        Eigen::VectorXd c0 = ts.eigenvectors().col(0);
+                        psi0.setZero(dim);
+                        for (int r = 0; r < k_used; ++r) psi0.noalias() += c0(r) * V.col(r);
+                        psi0.normalize();
+                        break;
+                    }
+                    prev_e = cur_e;
+                }
+                if (j + 1 < m_steps) {
+                    betas[j] = bj;
+                    V.col(j + 1) = w / bj;
+                }
+            }
+        }
+
+        auto exp_single_pauli = [&](const BitPackedPauliSumCpp& tab, int row) -> double {
+            uint32_t xm = 0, zm = 0;
+            int ny = 0;
+            for (int q = 0; q < P_; ++q) {
+                int pc = tab.pauli_at(row, q);
+                if (pc == 0) continue;
+                uint32_t bit = uint32_t{1} << (P_ - 1 - q);
+                if (pc & 1) xm |= bit;
+                if (pc & 2) zm |= bit;
+                if (pc == 3) ++ny;
+            }
+            static const std::array<cd, 4> neg_i_pow = {cd(1, 0), cd(0, -1), cd(-1, 0), cd(0, 1)};
+            cd ph = tab.signed_weight(row) * neg_i_pow[ny & 3];
+            cd acc(0.0, 0.0);
+            const cd* p = psi0.data();
+            for (int idx = 0; idx < dim; ++idx) {
+                int par = std::popcount(static_cast<uint32_t>(idx) & zm) & 1;
+                cd c = par ? -ph : ph;
+                acc += std::conj(p[idx]) * (c * p[idx ^ xm]);
+            }
+            return std::real(acc);
+        };
+
+        Eigen::VectorXd fluxes(plaq_table_.num_terms);
+        for (int r = 0; r < plaq_table_.num_terms; ++r) {
+            fluxes(r) = exp_single_pauli(plaq_table_, r);
+        }
+        double mean_w = (plaq_table_.num_terms > 0) ? fluxes.mean() : 1.0;
+
+        Eigen::Vector3d mag = Eigen::Vector3d::Zero();
+        const int codes[3] = {1, 3, 2};  // x, y, z
+        for (int ax = 0; ax < 3; ++ax) {
+            BitPackedPauliSumCpp mt(P_);
+            for (int q = 0; q < P_; ++q) mt.add_term(1.0, {{q, codes[ax]}});
+            double s = 0.0;
+            for (int q = 0; q < P_; ++q) s += exp_single_pauli(mt, q);
+            mag(ax) = s / static_cast<double>(P_);
+        }
+        double m111 = (mag(0) + mag(1) + mag(2)) / std::sqrt(3.0);
+
+        Eigen::VectorXd entropies(P_ - 1);
+        for (int cut = 1; cut < P_; ++cut) {
+            int rows = 1 << cut;
+            int cols = 1 << (P_ - cut);
+            Eigen::Map<const Eigen::Matrix<cd, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> m_cut(
+                psi0.data(), rows, cols
+            );
+            Eigen::MatrixXcd gram;
+            if (rows <= cols) {
+                gram.noalias() = m_cut * m_cut.adjoint();
+            } else {
+                gram.noalias() = m_cut.adjoint() * m_cut;
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs(gram, Eigen::EigenvaluesOnly);
+            double s_vn = 0.0;
+            for (int i = 0; i < gs.eigenvalues().size(); ++i) {
+                double pv = gs.eigenvalues()(i);
+                if (pv > 1e-15) s_vn -= pv * std::log(pv);
+            }
+            entropies(cut - 1) = s_vn;
+        }
+        return {e0, fluxes, mean_w, mag, m111, entropies, entropies(P_ / 2 - 1)};
+    }
+
+    CampsRunResultCpp run_camps(
+        int chi_max = 16,
+        int n_sweeps = 10,
+        int mode = 2,  // 0=mps, 1=flux_mps, 2=camps
+        bool use_flux_init = true,
+        int polish_sweeps = 2,
+        int lanczos_iter = 24,
+        double tol = 1e-9,
+        uint64_t seed = 42ULL,
+        int n_trials = 1
+    ) const {
+        if (chi_max < 1) throw std::invalid_argument("chi_max must be >= 1");
+        if (mode < 0 || mode > 2) throw std::invalid_argument("mode must be 0 (mps), 1 (flux_mps), or 2 (camps)");
+        int trials = std::max(1, n_trials);
+        if (trials == 1) {
+            return run_single_trial_(chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, seed);
+        }
+
+        std::vector<CampsRunResultCpp> results(trials);
+#if defined(__APPLE__)
+        CampsRunResultCpp* res_ptr = results.data();
+        dispatch_apply(static_cast<size_t>(trials), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+            uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+            res_ptr[t] = this->run_single_trial_(
+                chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
+            );
+        });
+#else
+        std::vector<std::thread> pool;
+        pool.reserve(trials);
+        for (int t = 0; t < trials; ++t) {
+            pool.emplace_back([&, t]() {
+                uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+                results[t] = run_single_trial_(
+                    chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
+                );
+            });
+        }
+        for (auto& th : pool) th.join();
+#endif
+        int best_t = 0;
+        for (int t = 1; t < trials; ++t) {
+            // Exact Rayleigh-Ritz variational upper-bound principle: lower <psi|H|psi> is strictly closer to E_0
+            if (results[t].energy < results[best_t].energy) {
+                best_t = t;
+            }
+        }
+        return results[best_t];
+    }
+
+private:
+    struct BondInfo {
+        int a;
+        int b;
+        int pauli;
+        double j_val;
+    };
+
+    using SiteTensor = std::array<Eigen::MatrixXcd, 2>;
+    using TwoSiteBlock = std::array<Eigen::MatrixXcd, 4>;  // [0]=00, [1]=01, [2]=10, [3]=11
+
+    int l1_;
+    int l2_;
+    int P_;
+    double jx_, jy_, jz_;
+    double hx_, hy_, hz_;
+    bool periodic_x_, periodic_y_;
+    std::vector<BondInfo> bonds_;
+    BitPackedPauliSumCpp h_table_;
+    BitPackedPauliSumCpp plaq_table_;
+
+    static void apply_2q_pauli_block_(const TwoSiteBlock& in, int pc, TwoSiteBlock& out) {
+        using cd = std::complex<double>;
+        const int p0 = (pc >> 2) & 3;
+        const int p1 = pc & 3;
+        // Step 1: apply p1 on right qubit (01 <-> 00, 11 <-> 10)
+        TwoSiteBlock mid;
+        if (p1 == 0) {
+            mid = in;
+        } else if (p1 == 1) {  // X
+            mid[0] = in[1];
+            mid[1] = in[0];
+            mid[2] = in[3];
+            mid[3] = in[2];
+        } else if (p1 == 2) {  // Z
+            mid[0] = in[0];
+            mid[1] = -in[1];
+            mid[2] = in[2];
+            mid[3] = -in[3];
+        } else {  // Y: (OA)_0 = -i A_1, (OA)_1 = +i A_0
+            mid[0] = cd(0.0, -1.0) * in[1];
+            mid[1] = cd(0.0, 1.0) * in[0];
+            mid[2] = cd(0.0, -1.0) * in[3];
+            mid[3] = cd(0.0, 1.0) * in[2];
+        }
+        // Step 2: apply p0 on left qubit (0s <-> 1s)
+        if (p0 == 0) {
+            out = std::move(mid);
+        } else if (p0 == 1) {
+            out[0] = std::move(mid[2]);
+            out[1] = std::move(mid[3]);
+            out[2] = std::move(mid[0]);
+            out[3] = std::move(mid[1]);
+        } else if (p0 == 2) {
+            out[0] = std::move(mid[0]);
+            out[1] = std::move(mid[1]);
+            out[2] = -mid[2];
+            out[3] = -mid[3];
+        } else {
+            out[0] = cd(0.0, -1.0) * mid[2];
+            out[1] = cd(0.0, -1.0) * mid[3];
+            out[2] = cd(0.0, 1.0) * mid[0];
+            out[3] = cd(0.0, 1.0) * mid[1];
+        }
+    }
+
+    static std::vector<Eigen::MatrixXcd> contract_left_step_(
+        const BitPackedPauliSumCpp& h_eff,
+        const std::vector<Eigen::MatrixXcd>& l_prev,
+        const SiteTensor& a_ten,
+        int q
+    ) {
+        using cd = std::complex<double>;
+        const int m = h_eff.num_terms;
+        const int dr = static_cast<int>(a_ten[0].cols());
+        std::vector<Eigen::MatrixXcd> l_next(m);
+        const Eigen::MatrixXcd a0_h = a_ten[0].adjoint();
+        const Eigen::MatrixXcd a1_h = a_ten[1].adjoint();
+        Eigen::MatrixXcd t0, t1;
+
+        for (int r = 0; r < m; ++r) {
+            int pc = h_eff.pauli_at(r, q);
+            t0.noalias() = l_prev[r] * a_ten[0];
+            t1.noalias() = l_prev[r] * a_ten[1];
+            Eigen::MatrixXcd& dst = l_next[r];
+            dst.resize(dr, dr);
+            if (pc == 0) {
+                dst.noalias() = a0_h * t0;
+                dst.noalias() += a1_h * t1;
+            } else if (pc == 1) {  // X
+                dst.noalias() = a0_h * t1;
+                dst.noalias() += a1_h * t0;
+            } else if (pc == 2) {  // Z
+                dst.noalias() = a0_h * t0;
+                dst.noalias() -= a1_h * t1;
+            } else {  // Y: (OA)_0 = -i A_1, (OA)_1 = +i A_0 => i (A1^H T0 - A0^H T1)
+                dst.noalias() = a1_h * t0;
+                dst.noalias() -= a0_h * t1;
+                dst *= cd(0.0, 1.0);
+            }
+        }
+        return l_next;
+    }
+
+    static std::vector<Eigen::MatrixXcd> contract_right_step_(
+        const BitPackedPauliSumCpp& h_eff,
+        const std::vector<Eigen::MatrixXcd>& r_next,
+        const SiteTensor& b_ten,
+        int q
+    ) {
+        using cd = std::complex<double>;
+        const int m = h_eff.num_terms;
+        const int dl = static_cast<int>(b_ten[0].rows());
+        std::vector<Eigen::MatrixXcd> r_prev(m);
+        const Eigen::MatrixXcd b0_h = b_ten[0].adjoint();
+        const Eigen::MatrixXcd b1_h = b_ten[1].adjoint();
+        Eigen::MatrixXcd t0, t1;
+
+        // R_prev = sum_s (OB)_s * R_next * B_s^H
+        for (int r = 0; r < m; ++r) {
+            int pc = h_eff.pauli_at(r, q);
+            t0.noalias() = r_next[r] * b0_h;
+            t1.noalias() = r_next[r] * b1_h;
+            Eigen::MatrixXcd& dst = r_prev[r];
+            dst.resize(dl, dl);
+            if (pc == 0) {
+                dst.noalias() = b_ten[0] * t0;
+                dst.noalias() += b_ten[1] * t1;
+            } else if (pc == 1) {  // X: (OB)_0 = B_1, (OB)_1 = B_0
+                dst.noalias() = b_ten[1] * t0;
+                dst.noalias() += b_ten[0] * t1;
+            } else if (pc == 2) {  // Z: (OB)_0 = B_0, (OB)_1 = -B_1
+                dst.noalias() = b_ten[0] * t0;
+                dst.noalias() -= b_ten[1] * t1;
+            } else {  // Y: (OB)_0 = -i B_1, (OB)_1 = +i B_0 => i (B_0 * T1 - B_1 * T0)
+                dst.noalias() = b_ten[0] * t1;
+                dst.noalias() -= b_ten[1] * t0;
+                dst *= cd(0.0, 1.0);
+            }
+        }
+        return r_prev;
+    }
+
+    CampsRunResultCpp run_single_trial_(
+        int chi_max,
+        int n_sweeps,
+        int mode,
+        bool use_flux_init,
+        int polish_sweeps,
+        int lanczos_iter,
+        double tol,
+        uint64_t seed
+    ) const {
+        using cd = std::complex<double>;
+        const bool do_flux_init = (mode == 2) ? use_flux_init : (mode == 1);
+        BitPackedPauliSumCpp h_eff = h_table_;
+        std::vector<CliffordGateOp> clifford_gates;
+        std::vector<int> flux_qubits;
+        std::vector<uint8_t> is_flux_qubit(P_, 0);
+
+        if (do_flux_init && plaq_table_.num_terms > 0) {
+            auto [fg, fq, _] = build_stabilizer_disentangler_cpp(plaq_table_);
+            clifford_gates = std::move(fg);
+            flux_qubits = std::move(fq);
+            for (int q : flux_qubits) is_flux_qubit[q] = 1;
+            h_eff.conjugate_gates_in_place(clifford_gates, true);
+        }
+
+        // Precompute prefix/suffix bitmasks for O(1) left-identity and right-identity checks
+        std::vector<std::array<uint64_t, BitPackedPauliSumCpp::kWords>> left_masks(P_ + 1);
+        std::vector<std::array<uint64_t, BitPackedPauliSumCpp::kWords>> right_masks(P_ + 1);
+        for (int k = 0; k <= P_; ++k) {
+            left_masks[k].fill(0ULL);
+            right_masks[k].fill(0ULL);
+            for (int q = 0; q < k; ++q) left_masks[k][q >> 6] |= (uint64_t{1} << (q & 63));
+            for (int q = k; q < P_; ++q) right_masks[k][q >> 6] |= (uint64_t{1} << (q & 63));
+        }
+
+        // Initialize right-canonical MPS
+        std::mt19937_64 rng(seed);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        int chi0 = std::min(chi_max, 4);
+        std::vector<int> dims(P_ + 1, 1);
+        for (int k = 1; k < P_; ++k) {
+            int cap = 1 << std::min({k, P_ - k, 10});
+            dims[k] = std::min(chi0, cap);
+        }
+        std::vector<SiteTensor> tensors(P_);
+        const double inv_s2 = 1.0 / std::sqrt(2.0);
+        for (int q = 0; q < P_; ++q) {
+            int dl = dims[q], dr = dims[q + 1];
+            tensors[q][0] = Eigen::MatrixXcd::Zero(dl, dr);
+            tensors[q][1] = Eigen::MatrixXcd::Zero(dl, dr);
+            if (is_flux_qubit[q]) {
+                for (int a = 0; a < std::min(dl, dr); ++a) tensors[q][0](a, a) = 1.0;
+            } else {
+                for (int r = 0; r < dl; ++r) {
+                    for (int c = 0; c < dr; ++c) {
+                        tensors[q][0](r, c) = 0.25 * cd(nd(rng), nd(rng));
+                        tensors[q][1](r, c) = 0.25 * cd(nd(rng), nd(rng));
+                    }
+                }
+                for (int a = 0; a < std::min(dl, dr); ++a) {
+                    tensors[q][0](a, a) += inv_s2;
+                    tensors[q][1](a, a) += inv_s2;
+                }
+            }
+        }
+        for (int q = P_ - 1; q > 0; --q) {
+            int dl = static_cast<int>(tensors[q][0].rows());
+            int dr = static_cast<int>(tensors[q][0].cols());
+            Eigen::MatrixXcd mat(dl, 2 * dr);
+            mat.leftCols(dr) = tensors[q][0];
+            mat.rightCols(dr) = tensors[q][1];
+            Eigen::JacobiSVD<Eigen::MatrixXcd> svd(mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
+            int rk = static_cast<int>(svd.singularValues().size());
+            Eigen::MatrixXcd vh = svd.matrixV().adjoint().topRows(rk);
+            tensors[q][0] = vh.leftCols(dr);
+            tensors[q][1] = vh.rightCols(dr);
+            Eigen::MatrixXcd us = svd.matrixU().leftCols(rk) * svd.singularValues().head(rk).asDiagonal();
+            tensors[q - 1][0] = tensors[q - 1][0] * us;
+            tensors[q - 1][1] = tensors[q - 1][1] * us;
+        }
+        double n0 = std::sqrt(tensors[0][0].squaredNorm() + tensors[0][1].squaredNorm());
+        tensors[0][0] /= n0;
+        tensors[0][1] /= n0;
+
+        const int m_terms = h_eff.num_terms;
+        std::vector<std::vector<Eigen::MatrixXcd>> l_envs(P_ + 1);
+        std::vector<std::vector<Eigen::MatrixXcd>> r_envs(P_ + 1);
+        l_envs[0].assign(m_terms, Eigen::MatrixXcd::Ones(1, 1));
+        r_envs[P_].assign(m_terms, Eigen::MatrixXcd::Ones(1, 1));
+        for (int q = P_ - 1; q >= 1; --q) {
+            r_envs[q] = contract_right_step_(h_eff, r_envs[q + 1], tensors[q], q);
+        }
+
+        const auto& cl2_cosets = get_cl2_entangling_cosets_cpp();
+        int total_sweeps = std::max(1, n_sweeps);
+        int n_polish = (mode == 2) ? std::min(std::max(0, polish_sweeps), total_sweeps - 1) : 0;
+        double j_scale = std::max(1e-9, (std::abs(jx_) + std::abs(jy_) + std::abs(jz_)) / 3.0);
+        double h_mag = std::sqrt(hx_ * hx_ + hy_ * hy_ + hz_ * hz_);
+        bool lieb_warmup = do_flux_init && (total_sweeps >= 2) && (l1_ >= 3 || l2_ >= 3) && (h_mag <= 0.55 * j_scale);
+
+        Eigen::VectorXd bond_entropies = Eigen::VectorXd::Zero(P_ - 1);
+        std::vector<double> sweep_e_hist;
+        double cur_energy = 0.0;
+        double prev_energy = std::numeric_limits<double>::infinity();
+        int disentangle_moves = 0;
+
+        auto solve_and_update_bond = [&](int k, bool moving_right, bool pin_flux_sw0, bool allow_cl2) {
+            const int dl = static_cast<int>(tensors[k][0].rows());
+            const int dr = static_cast<int>(tensors[k + 1][0].cols());
+            const int vec_dim = 4 * dl * dr;
+
+            // Group Pauli terms at bond (k, k+1) with O(1) bitmask identity collapse
+            std::array<double, 16> pure_weights{};
+            bool has_pure = false;
+            std::vector<std::pair<int, Eigen::MatrixXcd>> left_collapsed;
+            std::vector<std::pair<int, Eigen::MatrixXcd>> right_collapsed;
+            struct GenTerm {
+                double w;
+                const Eigen::MatrixXcd* L;
+                const Eigen::MatrixXcd* R;
+            };
+            std::array<std::vector<GenTerm>, 16> gen_groups;
+
+            std::array<Eigen::MatrixXcd, 16> l_sum_acc;
+            std::array<Eigen::MatrixXcd, 16> r_sum_acc;
+            std::array<bool, 16> has_l_acc{}, has_r_acc{};
+
+            const auto& lm = left_masks[k];
+            const auto& rm = right_masks[k + 2];
+            for (int r = 0; r < m_terms; ++r) {
+                double sw = h_eff.signed_weight(r);
+                if (sw == 0.0) continue;
+                bool l_id = true;
+                bool r_id = true;
+                for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
+                    if ((h_eff.x_words[r][w] | h_eff.z_words[r][w]) & lm[w]) l_id = false;
+                    if ((h_eff.x_words[r][w] | h_eff.z_words[r][w]) & rm[w]) r_id = false;
+                }
+                int pc = (h_eff.pauli_at(r, k) << 2) | h_eff.pauli_at(r, k + 1);
+                if (l_id && r_id) {
+                    pure_weights[pc] += sw;
+                    has_pure = true;
+                } else if (l_id && !r_id) {
+                    if (!has_r_acc[pc]) {
+                        r_sum_acc[pc] = sw * r_envs[k + 2][r];
+                        has_r_acc[pc] = true;
+                    } else {
+                        r_sum_acc[pc].noalias() += sw * r_envs[k + 2][r];
+                    }
+                } else if (!l_id && r_id) {
+                    if (!has_l_acc[pc]) {
+                        l_sum_acc[pc] = sw * l_envs[k][r];
+                        has_l_acc[pc] = true;
+                    } else {
+                        l_sum_acc[pc].noalias() += sw * l_envs[k][r];
+                    }
+                } else {
+                    gen_groups[pc].push_back({sw, &l_envs[k][r], &r_envs[k + 2][r]});
+                }
+            }
+            for (int pc = 0; pc < 16; ++pc) {
+                if (has_l_acc[pc]) left_collapsed.push_back({pc, std::move(l_sum_acc[pc])});
+                if (has_r_acc[pc]) right_collapsed.push_back({pc, std::move(r_sum_acc[pc])});
+            }
+
+            const bool k0_pin = pin_flux_sw0 && is_flux_qubit[k];
+            const bool k1_pin = pin_flux_sw0 && is_flux_qubit[k + 1];
+
+            auto pack_block = [&](const TwoSiteBlock& blk, Eigen::VectorXcd& v) {
+                v.resize(vec_dim);
+                const int blk_sz = dl * dr;
+                for (int s = 0; s < 4; ++s) {
+                    std::copy_n(blk[s].data(), blk_sz, v.data() + s * blk_sz);
+                }
+            };
+            auto unpack_block = [&](const Eigen::VectorXcd& v, TwoSiteBlock& blk) {
+                const int blk_sz = dl * dr;
+                for (int s = 0; s < 4; ++s) {
+                    blk[s] = Eigen::Map<const Eigen::MatrixXcd>(v.data() + s * blk_sz, dl, dr);
+                }
+            };
+            auto project_pin = [&](TwoSiteBlock& blk) {
+                if (k0_pin) {
+                    blk[2].setZero();
+                    blk[3].setZero();
+                }
+                if (k1_pin) {
+                    blk[1].setZero();
+                    blk[3].setZero();
+                }
+            };
+
+            TwoSiteBlock p_th;
+            Eigen::MatrixXcd tmp_lr(dl, dr);
+            auto apply_matvec = [&](const Eigen::VectorXcd& vin, Eigen::VectorXcd& vout) {
+                TwoSiteBlock th_in;
+                unpack_block(vin, th_in);
+                if (k0_pin || k1_pin) project_pin(th_in);
+
+                TwoSiteBlock th_out;
+                for (int s = 0; s < 4; ++s) th_out[s] = Eigen::MatrixXcd::Zero(dl, dr);
+
+                if (has_pure) {
+                    for (int pc = 0; pc < 16; ++pc) {
+                        if (pure_weights[pc] == 0.0) continue;
+                        apply_2q_pauli_block_(th_in, pc, p_th);
+                        for (int s = 0; s < 4; ++s) th_out[s].noalias() += pure_weights[pc] * p_th[s];
+                    }
+                }
+                for (const auto& [pc, r_sum] : right_collapsed) {
+                    apply_2q_pauli_block_(th_in, pc, p_th);
+                    for (int s = 0; s < 4; ++s) th_out[s].noalias() += p_th[s] * r_sum;
+                }
+                for (const auto& [pc, l_sum] : left_collapsed) {
+                    apply_2q_pauli_block_(th_in, pc, p_th);
+                    for (int s = 0; s < 4; ++s) th_out[s].noalias() += l_sum * p_th[s];
+                }
+                for (int pc = 0; pc < 16; ++pc) {
+                    if (gen_groups[pc].empty()) continue;
+                    apply_2q_pauli_block_(th_in, pc, p_th);
+                    for (const auto& gt : gen_groups[pc]) {
+                        for (int s = 0; s < 4; ++s) {
+                            tmp_lr.noalias() = (*gt.L) * p_th[s];
+                            th_out[s].noalias() += gt.w * (tmp_lr * (*gt.R));
+                        }
+                    }
+                }
+                if (k0_pin || k1_pin) project_pin(th_out);
+                pack_block(th_out, vout);
+            };
+
+            // Initial 2-site block Theta = A_k * B_{k+1}
+            TwoSiteBlock th_init;
+            th_init[0].noalias() = tensors[k][0] * tensors[k + 1][0];
+            th_init[1].noalias() = tensors[k][0] * tensors[k + 1][1];
+            th_init[2].noalias() = tensors[k][1] * tensors[k + 1][0];
+            th_init[3].noalias() = tensors[k][1] * tensors[k + 1][1];
+            if (k0_pin || k1_pin) project_pin(th_init);
+
+            Eigen::VectorXcd v0;
+            pack_block(th_init, v0);
+            double nrm0 = v0.norm();
+            if (nrm0 < 1e-14) {
+                v0.setOnes();
+                if (k0_pin || k1_pin) {
+                    unpack_block(v0, th_init);
+                    project_pin(th_init);
+                    pack_block(th_init, v0);
+                }
+                nrm0 = v0.norm();
+            }
+            v0 /= nrm0;
+
+            Eigen::VectorXcd v_opt(vec_dim);
+            if (vec_dim <= 16) {
+                Eigen::MatrixXcd h_loc(vec_dim, vec_dim);
+                Eigen::VectorXcd e_col = Eigen::VectorXcd::Zero(vec_dim);
+                Eigen::VectorXcd h_col(vec_dim);
+                for (int c = 0; c < vec_dim; ++c) {
+                    e_col(c) = 1.0;
+                    apply_matvec(e_col, h_col);
+                    h_loc.col(c) = h_col;
+                    e_col(c) = 0.0;
+                }
+                h_loc = 0.5 * (h_loc + h_loc.adjoint().eval());
+                Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(h_loc);
+                int idx_min = 0;
+                if ((k0_pin || k1_pin)) {
+                    // Pick lowest eigenvector inside non-zero pinned subspace
+                    double best_ev = std::numeric_limits<double>::infinity();
+                    for (int c = 0; c < vec_dim; ++c) {
+                        TwoSiteBlock tb;
+                        unpack_block(es.eigenvectors().col(c), tb);
+                        project_pin(tb);
+                        double p_nrm = tb[0].squaredNorm() + tb[1].squaredNorm() + tb[2].squaredNorm() + tb[3].squaredNorm();
+                        if (p_nrm > 0.5 && es.eigenvalues()(c) < best_ev) {
+                            best_ev = es.eigenvalues()(c);
+                            idx_min = c;
+                        }
+                    }
+                }
+                cur_energy = es.eigenvalues()(idx_min);
+                v_opt = es.eigenvectors().col(idx_min);
+            } else {
+                int m_st = std::min(lanczos_iter, vec_dim);
+                Eigen::MatrixXcd V(vec_dim, m_st);
+                V.col(0) = v0;
+                std::vector<double> al(m_st, 0.0), be(m_st, 0.0);
+                Eigen::VectorXcd w(vec_dim);
+                int k_used = m_st;
+                double pe = std::numeric_limits<double>::infinity();
+                for (int j = 0; j < m_st; ++j) {
+                    apply_matvec(V.col(j), w);
+                    if (j > 0) w.noalias() -= be[j - 1] * V.col(j - 1);
+                    double aj = std::real(V.col(j).dot(w));
+                    al[j] = aj;
+                    w.noalias() -= aj * V.col(j);
+                    if (j > 0) {
+                        Eigen::VectorXcd ov = V.leftCols(j + 1).adjoint() * w;
+                        w.noalias() -= V.leftCols(j + 1) * ov;
+                    }
+                    double bj = w.norm();
+                    if (bj < 1e-13 || j >= 4) {
+                        Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(j + 1, j + 1);
+                        for (int r = 0; r <= j; ++r) tm(r, r) = al[r];
+                        for (int r = 0; r < j; ++r) {
+                            tm(r, r + 1) = be[r];
+                            tm(r + 1, r) = be[r];
+                        }
+                        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
+                        double ce = ts.eigenvalues()(0);
+                        double res = bj * std::abs(ts.eigenvectors()(j, 0));
+                        if (bj < 1e-13 || (res < 1e-11 && std::abs(ce - pe) < 1e-11) || j == m_st - 1) {
+                            k_used = j + 1;
+                            cur_energy = ce;
+                            Eigen::VectorXd c0 = ts.eigenvectors().col(0);
+                            v_opt.setZero();
+                            for (int r = 0; r < k_used; ++r) v_opt.noalias() += c0(r) * V.col(r);
+                            v_opt.normalize();
+                            break;
+                        }
+                        pe = ce;
+                    }
+                    if (j + 1 < m_st) {
+                        be[j] = bj;
+                        V.col(j + 1) = w / bj;
+                    }
+                }
+            }
+
+            TwoSiteBlock th_opt;
+            unpack_block(v_opt, th_opt);
+            if (k0_pin || k1_pin) project_pin(th_opt);
+
+            // 20-coset Cl_2 / (Cl_1 x Cl_1) entanglement & truncation optimization
+            if (allow_cl2) {
+                int best_c = 0;
+                double best_score = std::numeric_limits<double>::infinity();
+                TwoSiteBlock best_blk = th_opt;
+                Eigen::MatrixXcd mat_cut(2 * dl, 2 * dr);
+                Eigen::MatrixXcd gram;
+
+                for (size_t ci = 0; ci < cl2_cosets.size(); ++ci) {
+                    TwoSiteBlock cand;
+                    if (ci == 0) {
+                        cand = th_opt;
+                    } else {
+                        const Eigen::Matrix4cd& ud = cl2_cosets[ci].u_dag;
+                        for (int s = 0; s < 4; ++s) {
+                            cand[s] = ud(s, 0) * th_opt[0] + ud(s, 1) * th_opt[1] + ud(s, 2) * th_opt[2] +
+                                      ud(s, 3) * th_opt[3];
+                        }
+                    }
+                    // Reshape (alpha, s_k) x (s_{k+1}, beta)
+                    mat_cut.topLeftCorner(dl, dr) = cand[0];
+                    mat_cut.topRightCorner(dl, dr) = cand[1];
+                    mat_cut.bottomLeftCorner(dl, dr) = cand[2];
+                    mat_cut.bottomRightCorner(dl, dr) = cand[3];
+
+                    if (2 * dl <= 2 * dr) {
+                        gram.noalias() = mat_cut * mat_cut.adjoint();
+                    } else {
+                        gram.noalias() = mat_cut.adjoint() * mat_cut;
+                    }
+                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs(gram, Eigen::EigenvaluesOnly);
+                    const auto& ev = gs.eigenvalues();
+                    int n_ev = static_cast<int>(ev.size());
+                    double tot = 0.0;
+                    for (int i = 0; i < n_ev; ++i) tot += std::max(0.0, ev(i));
+                    if (tot <= 0.0) continue;
+                    double s_vn = 0.0;
+                    double trunc_err = 0.0;
+                    for (int rank_idx = 0; rank_idx < n_ev; ++rank_idx) {
+                        double pv = std::max(0.0, ev(n_ev - 1 - rank_idx)) / tot;
+                        if (pv > 1e-15) s_vn -= pv * std::log(pv);
+                        if (rank_idx >= chi_max) trunc_err += pv;
+                    }
+                    double score = 1000.0 * trunc_err + s_vn;
+                    if (ci == 0) {
+                        best_score = score;
+                    } else if (score < best_score - 1e-9) {
+                        best_score = score;
+                        best_c = static_cast<int>(ci);
+                        best_blk = std::move(cand);
+                    }
+                }
+
+                if (best_c != 0) {
+                    th_opt = std::move(best_blk);
+                    const int q_map[2] = {k, k + 1};
+                    std::vector<CliffordGateOp> remapped;
+                    remapped.reserve(cl2_cosets[best_c].gates.size());
+                    for (const auto& g : cl2_cosets[best_c].gates) {
+                        remapped.push_back({g.op, q_map[g.q0], (g.q1 >= 0) ? q_map[g.q1] : -1});
+                    }
+                    h_eff.conjugate_gates_in_place(remapped, true);
+                    clifford_gates.insert(clifford_gates.end(), remapped.begin(), remapped.end());
+                    ++disentangle_moves;
+                }
+            }
+
+            // SVD split across (k | k+1)
+            Eigen::MatrixXcd mat_svd(2 * dl, 2 * dr);
+            mat_svd.topLeftCorner(dl, dr) = th_opt[0];
+            mat_svd.topRightCorner(dl, dr) = th_opt[1];
+            mat_svd.bottomLeftCorner(dl, dr) = th_opt[2];
+            mat_svd.bottomRightCorner(dl, dr) = th_opt[3];
+
+            Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+            Eigen::VectorXd sv = svd.singularValues();
+            double sn = sv.norm();
+            if (sn > 0.0) sv /= sn;
+
+            double s_vn = 0.0;
+            int keep = 0;
+            for (int i = 0; i < sv.size(); ++i) {
+                double p = sv(i) * sv(i);
+                if (p > 1e-15) s_vn -= p * std::log(p);
+                if (sv(i) > 1e-12) ++keep;
+            }
+            keep = std::max(1, std::min({keep, chi_max, static_cast<int>(sv.size())}));
+            bond_entropies(k) = s_vn;
+
+            Eigen::VectorXd sk = sv.head(keep);
+            sk /= sk.norm();
+            Eigen::MatrixXcd uk = svd.matrixU().leftCols(keep);
+            Eigen::MatrixXcd vhk = svd.matrixV().adjoint().topRows(keep);
+
+            if (moving_right) {
+                tensors[k][0] = uk.topRows(dl);
+                tensors[k][1] = uk.bottomRows(dl);
+                Eigen::MatrixXcd sv_vh = sk.asDiagonal() * vhk;
+                tensors[k + 1][0] = sv_vh.leftCols(dr);
+                tensors[k + 1][1] = sv_vh.rightCols(dr);
+                l_envs[k + 1] = contract_left_step_(h_eff, l_envs[k], tensors[k], k);
+            } else {
+                Eigen::MatrixXcd u_sv = uk * sk.asDiagonal();
+                tensors[k][0] = u_sv.topRows(dl);
+                tensors[k][1] = u_sv.bottomRows(dl);
+                tensors[k + 1][0] = vhk.leftCols(dr);
+                tensors[k + 1][1] = vhk.rightCols(dr);
+                r_envs[k + 1] = contract_right_step_(h_eff, r_envs[k + 2], tensors[k + 1], k + 1);
+            }
+        };
+
+        for (int sw = 0; sw < total_sweeps; ++sw) {
+            bool pin_sw0 = lieb_warmup && (sw == 0);
+            bool allow_cl2 = (mode == 2) && (!pin_sw0) && (sw < total_sweeps - n_polish);
+
+            for (int k = 0; k < P_ - 1; ++k) {
+                solve_and_update_bond(k, true, pin_sw0, allow_cl2);
+            }
+            for (int k = P_ - 2; k >= 0; --k) {
+                solve_and_update_bond(k, false, pin_sw0, allow_cl2);
+            }
+            sweep_e_hist.push_back(cur_energy);
+            if (sw >= 2 && !allow_cl2 && std::abs(cur_energy - prev_energy) < tol) {
+                break;
+            }
+            prev_energy = cur_energy;
+        }
+
+        auto measure_table = [&](BitPackedPauliSumCpp obs) -> Eigen::VectorXd {
+            if (obs.num_terms == 0) return Eigen::VectorXd();
+            obs.conjugate_gates_in_place(clifford_gates, true);
+            std::vector<Eigen::MatrixXcd> cur(obs.num_terms, Eigen::MatrixXcd::Ones(1, 1));
+            for (int q = 0; q < P_; ++q) {
+                cur = contract_left_step_(obs, cur, tensors[q], q);
+            }
+            Eigen::VectorXd out(obs.num_terms);
+            for (int r = 0; r < obs.num_terms; ++r) {
+                out(r) = std::real(cur[r](0, 0)) * obs.signed_weight(r);
+            }
+            return out;
+        };
+
+        CampsRunResultCpp res;
+        res.energy = cur_energy;
+        res.energy_per_spin = cur_energy / static_cast<double>(P_);
+        res.sweep_energies = Eigen::Map<const Eigen::VectorXd>(sweep_e_hist.data(), sweep_e_hist.size());
+        res.mps_bond_entropies = bond_entropies;
+        res.mps_half_cut_entropy = bond_entropies(P_ / 2 - 1);
+        res.mps_max_entropy = bond_entropies.maxCoeff();
+        res.plaquette_fluxes = measure_table(plaq_table_);
+        res.mean_flux = (plaq_table_.num_terms > 0) ? res.plaquette_fluxes.mean() : 1.0;
+
+        const int codes[3] = {1, 3, 2};
+        for (int ax = 0; ax < 3; ++ax) {
+            BitPackedPauliSumCpp mt(P_);
+            for (int q = 0; q < P_; ++q) mt.add_term(1.0, {{q, codes[ax]}});
+            res.magnetization(ax) = measure_table(mt).mean();
+        }
+        res.mag_111 = (res.magnetization(0) + res.magnetization(1) + res.magnetization(2)) / std::sqrt(3.0);
+        res.num_clifford_gates = static_cast<int>(clifford_gates.size());
+        res.disentangle_moves = disentangle_moves;
+        int max_bd = 1;
+        for (int q = 0; q < P_ - 1; ++q) {
+            max_bd = std::max(max_bd, static_cast<int>(tensors[q][0].cols()));
+        }
+        res.max_bond_dim_used = max_bd;
+        return res;
+    }
+};
+
+}  // namespace equipoise
