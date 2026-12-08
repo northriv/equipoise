@@ -71,6 +71,15 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--B-cryst", type=_parse_vec3, default=None, help="Crystallographic field Ba,Bb,Bc*")
     p.add_argument("--g-ab", type=float, default=None, help="In-plane g-factor")
     p.add_argument("--g-c", type=float, default=None, help="Out-of-plane c* g-factor")
+    p.add_argument("--sites", type=int, default=None, help="Number of lattice sites L for 1D Hubbard / t-V models")
+    p.add_argument("--t", type=float, default=None, help="Nearest-neighbor fermion hopping t")
+    p.add_argument("--t-prime", type=float, default=None, help="Next-nearest-neighbor fermion hopping t'")
+    p.add_argument("--U", type=float, default=None, help="On-site Hubbard interaction U (U < 0 attractive pairing, U > 0 repulsive)")
+    p.add_argument("--V", type=float, default=None, help="Nearest-neighbor density interaction V")
+    p.add_argument("--V-prime", type=float, default=None, help="Next-nearest-neighbor density interaction V'")
+    p.add_argument("--n-up", type=int, default=None, help="Canonical spin-up electron count N_up (hubbard_1d)")
+    p.add_argument("--n-down", type=int, default=None, help="Canonical spin-down electron count N_down (hubbard_1d)")
+    p.add_argument("--n-elec", type=int, default=None, help="Total canonical fermion count N_elec")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
 
 
@@ -107,6 +116,15 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "B_cryst": args.B_cryst,
         "g_ab": args.g_ab,
         "g_c": args.g_c,
+        "n_sites": args.sites,
+        "t": args.t,
+        "t_prime": args.t_prime,
+        "U": args.U,
+        "V": args.V,
+        "V_prime": args.V_prime,
+        "n_up": args.n_up,
+        "n_down": args.n_down,
+        "n_elec": args.n_elec,
     }
     for k, v in overrides.items():
         if v is not None:
@@ -185,7 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_scn = sub.add_parser("scan", help="Sweep a 1D parameter (J, K, Gamma, J3, h111, Bx, Ba, ...) and export report")
     _add_model_args(p_scn)
     p_scn.add_argument("--param", type=str, required=True, help="Parameter to sweep (e.g. J, h111, Gamma, Ba)")
-    p_scn.add_argument("--values", type=_parse_float_list, required=True, help="Comma-separated parameter values")
+    p_scn.add_argument("--values", type=_parse_float_list, required=True, help="Comma-separated parameter values (use --values=-3.0,0.0,3.0 for negative start)")
     p_scn.add_argument("--solvers", type=str, default="auto", help="Comma-separated solver list (e.g. ed,camps)")
     p_scn.add_argument("--chi", type=int, default=24)
     p_scn.add_argument("--sweeps", type=int, default=10)
@@ -234,6 +252,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  Flux-breaking terms (p=0)   : {', '.join(sy['sample_flux_breaking_commutator_terms'])}")
             print(f"  SU(2) spin conserved        : {sy['su2_spin_rotation_conserved']}  |  U(1) axes: {sy['u1_conserved_spin_axes']}")
             print(f"  Time-reversal Theta inv.    : {sy['time_reversal_invariant']}  |  Kramers doublets: {sy['kramers_degeneracy_guaranteed']}")
+            if spec.is_fermionic:
+                print(
+                    f"  Fermion Z2^F / U(1)_N       : parity={sy.get('global_fermion_parity_conserved')}  |  "
+                    f"U(1)_N={sy.get('u1_charge_conserved')}  |  sector dim={hs.get('canonical_sector_dim')}  |  "
+                    f"hole_doping={hs.get('hole_doping')}"
+                )
             if sy["klein_duality"]:
                 kd = sy["klein_duality"]
                 print(f"  4-sublattice Klein dual     : (J', K') = ({kd['J_dual']:+.4f}, {kd['K_dual']:+.4f}) [{kd['order_mapping']}]")
@@ -292,6 +316,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Completed [{res['solver']}] via {cert['backend_used']} on {spec.family} (P = {spec.P}):")
             if "energy_per_spin" in ob and isinstance(ob["energy_per_spin"], (int, float)):
                 print(f"  E / P           = {ob['energy_per_spin']:+.8f}   (Var/P^2 = {cert['energy_variance_per_spin2']})")
+            if ob.get("energy_per_site") is not None:
+                print(f"  E / site        = {ob['energy_per_site']:+.8f}")
+            if ob.get("fermion_parity") is not None:
+                print(
+                    f"  Parity <(-1)^N> = {ob['fermion_parity']:+.8f}   "
+                    f"(Var(N) = {ob.get('particle_number_variance', 0.0):.2e}, <N> = {ob.get('n_elec_expectation', 0.0):.4f})"
+                )
+            for pk in ("pair_swave_conn_nonlocal_sum", "pair_bond_singlet_conn_nonlocal_sum", "pair_triplet_pwave_conn_nonlocal_sum"):
+                if ob.get(pk) is not None:
+                    print(f"  {pk:35s} = {ob[pk]:+.6f}")
+            if ob.get("dominant_pairing_candidate"):
+                print(f"  Dominant channel= {ob['dominant_pairing_candidate']}")
             if ob.get("gap") is not None:
                 print(f"  Excitation gap  = {ob['gap']:.6f}")
             if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):
@@ -365,10 +401,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
                 w_str = f"{ob['mean_flux']:+.4f}" if isinstance(ob.get("mean_flux"), (int, float)) else "N/A"
                 g_str = f"{ob['gap']:.4f}" if isinstance(ob.get("gap"), (int, float)) else "N/A"
-                print(
-                    f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
-                    f"E/P = {e_str} | <W_p> = {w_str} | gap = {g_str}"
-                )
+                if spec.is_fermionic:
+                    p_conn = ob.get("pair_swave_conn_nonlocal_sum", ob.get("pair_triplet_pwave_conn_nonlocal_sum"))
+                    p_str = f"{p_conn:+.5f}" if isinstance(p_conn, (int, float)) else "N/A"
+                    print(
+                        f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                        f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                    )
+                else:
+                    print(
+                        f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
+                        f"E/P = {e_str} | <W_p> = {w_str} | gap = {g_str}"
+                    )
         return 0
 
     return 1

@@ -327,7 +327,95 @@ class PauliSumTable:
         return out
 
 
+def _build_cl2_fermionic_cosets() -> Tuple[Tuple[TwoQubitCliffordCoset, ...], Tuple[TwoQubitCliffordCoset, ...]]:
+    """
+    Constructs the Grassmann-even / fermion-parity-preserving (`[w, Z_0 Z_1] = 0`) 2-mode Clifford
+    coset hierarchy under Jordan-Wigner [Yosprakob et al., arXiv:2510.04164]:
+      1. `parity_even_12`: All `48 / 4 = 12` inequivalent 2-site Clifford representatives in
+         `Stab_{Sp(4, F_2)}(Z_0 Z_1) / (Stab_{Sp(2)}(Z_0) x Stab_{Sp(2)}(Z_1))`, every one of which
+         satisfies `w^dag (Z_0 Z_1) w = +Z_0 Z_1` (strictly preserving global fermion parity `(-1)^N`
+         AND leaving all distant Jordan-Wigner strings `... Z_k Z_{k+1} ...` strictly invariant).
+      2. `u1_conserving_4`: The `4`-element subset that additionally commutes with two-mode particle
+         number `n_0 + n_1 = I - 0.5*(Z_0 + Z_1)` (`I`, `CZ`, `SWAP`, `fSWAP`).
+    """
+    all_gens: List[CliffordGate] = [
+        ("H", 0, -1),
+        ("S", 0, -1),
+        ("H", 1, -1),
+        ("S", 1, -1),
+        ("CX", 0, 1),
+        ("CX", 1, 0),
+    ]
+    id_key = _symp_mat_2q_for_gates([])
+    seen_sp4: Dict[Tuple[int, ...], Tuple[Tuple[CliffordGate, ...], np.ndarray]] = {
+        id_key: ((), np.eye(4, dtype=np.complex128))
+    }
+    queue: List[Tuple[int, ...]] = [id_key]
+    head = 0
+    while head < len(queue):
+        cur_k = queue[head]
+        head += 1
+        cur_seq, cur_u = seen_sp4[cur_k]
+        for g in all_gens:
+            nxt_seq = cur_seq + (g,)
+            nxt_k = _symp_mat_2q_for_gates(nxt_seq)
+            if nxt_k not in seen_sp4:
+                nxt_u = cur_u @ _gate_unitary_2q(*g)
+                seen_sp4[nxt_k] = (nxt_seq, nxt_u)
+                queue.append(nxt_k)
+
+    v_zz = np.array([0, 0, 1, 1], dtype=np.uint8)
+    stab_keys: List[Tuple[int, ...]] = []
+    local_par_sub: set[Tuple[int, ...]] = set()
+    for k in queue:
+        m = np.array(k, dtype=np.uint8).reshape(4, 4)
+        if np.array_equal((m[2] ^ m[3]) & 1, v_zz):
+            stab_keys.append(k)
+            is_local = (
+                m[0, 1] == 0
+                and m[0, 3] == 0
+                and m[2, 1] == 0
+                and m[2, 3] == 0
+                and m[1, 0] == 0
+                and m[1, 2] == 0
+                and m[3, 0] == 0
+                and m[3, 2] == 0
+            )
+            if is_local:
+                local_par_sub.add(k)
+    if len(stab_keys) != 48 or len(local_par_sub) != 4:
+        raise RuntimeError(f"Expected 48 Stab(Z0Z1) and 4 local parity elements, got {len(stab_keys)}, {len(local_par_sub)}")
+
+    zz_mat = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.complex128)
+    n_mat = np.diag([0.0, 1.0, 1.0, 2.0]).astype(np.complex128)
+    x0_gate: CliffordGate = ("X", 0, -1)
+    x0_u = np.kron(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), np.eye(2, dtype=np.complex128))
+
+    parity_even_12: List[TwoQubitCliffordCoset] = []
+    u1_conserving_4: List[TwoQubitCliffordCoset] = []
+    visited: set[Tuple[int, ...]] = set()
+    for k in stab_keys:
+        canon = min(_mul_f2_4x4(k, loc_k) for loc_k in local_par_sub)
+        if canon in visited:
+            continue
+        visited.add(canon)
+        seq, u_mat = seen_sp4[k]
+        # Enforce strict Grassmann-evenness w^dag (Z_0 Z_1) w == +Z_0 Z_1 (never -Z_0 Z_1)
+        if float(np.real(np.trace((u_mat.conj().T @ zz_mat @ u_mat) @ zz_mat))) < 0.0:
+            seq = seq + (x0_gate,)
+            u_mat = u_mat @ x0_u
+        coset = TwoQubitCliffordCoset(gates=seq, unitary=u_mat, unitary_dag=u_mat.conj().T.copy())
+        parity_even_12.append(coset)
+        if float(np.linalg.norm(u_mat.conj().T @ n_mat @ u_mat - n_mat)) < 1e-12:
+            u1_conserving_4.append(coset)
+
+    if len(parity_even_12) != 12 or len(u1_conserving_4) != 4:
+        raise RuntimeError(f"Expected (12, 4) fermionic cosets, got ({len(parity_even_12)}, {len(u1_conserving_4)})")
+    return tuple(parity_even_12), tuple(u1_conserving_4)
+
+
 CL2_ENTANGLING_COSETS: Tuple[TwoQubitCliffordCoset, ...] = _build_cl2_entangling_cosets()
+CL2_PARITY_EVEN_FERMION_COSETS, CL2_U1_NUMBER_CONSERVING_COSETS = _build_cl2_fermionic_cosets()
 
 
 def apply_clifford_gates_statevector(
@@ -824,6 +912,7 @@ class CliffordAugmentedMPS:
         seed: int = 42,
         init_clifford_gates: Sequence[CliffordGate] | None = None,
         init_tensors: Sequence[np.ndarray] | None = None,
+        cosets: Sequence[TwoQubitCliffordCoset] | None = None,
     ):
         if mode not in ("mps", "flux_mps", "camps"):
             raise ValueError("mode must be 'mps', 'flux_mps', or 'camps'")
@@ -833,6 +922,7 @@ class CliffordAugmentedMPS:
         self.P = model.P
         self.chi_max = int(chi_max)
         self.mode = mode
+        self.cosets: Tuple[TwoQubitCliffordCoset, ...] = tuple(cosets) if cosets is not None else CL2_ENTANGLING_COSETS
         self.use_flux_init = bool(use_flux_init) if mode == "camps" else (mode == "flux_mps")
         self.svd_cutoff = float(svd_cutoff)
         self.rng = np.random.default_rng(seed)
@@ -1075,7 +1165,7 @@ class CliffordAugmentedMPS:
         best_entropy = 0.0
         best_th = theta
 
-        for idx, coset in enumerate(CL2_ENTANGLING_COSETS):
+        for idx, coset in enumerate(self.cosets):
             if idx == 0:
                 cand4 = th_mid
             else:
@@ -1223,7 +1313,7 @@ class CliffordAugmentedMPS:
                 if allow_cl2:
                     c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt)
                     if c_idx != 0:
-                        g2 = self._remap_two_qubit_gates(CL2_ENTANGLING_COSETS[c_idx].gates, k, k + 1)
+                        g2 = self._remap_two_qubit_gates(self.cosets[c_idx].gates, k, k + 1)
                         self.clifford_gates.extend(g2)
                         self.h_eff.conjugate_gates_in_place(g2, adjoint=True)
                         self.disentangle_moves += 1
@@ -1264,7 +1354,7 @@ class CliffordAugmentedMPS:
                 if allow_cl2:
                     c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt)
                     if c_idx != 0:
-                        g2 = self._remap_two_qubit_gates(CL2_ENTANGLING_COSETS[c_idx].gates, k, k + 1)
+                        g2 = self._remap_two_qubit_gates(self.cosets[c_idx].gates, k, k + 1)
                         self.clifford_gates.extend(g2)
                         self.h_eff.conjugate_gates_in_place(g2, adjoint=True)
                         self.disentangle_moves += 1
