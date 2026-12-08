@@ -590,6 +590,51 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertAlmostEqual(float(stm_u["pair_nonlocal_sums"][2]), 0.0, delta=2e-3)
         self.assertLess(float(stm_u["pair_nonlocal_sums"][3]), -0.02)
 
+        # 5. 2-Leg Ladder & 2D Cylinder Repulsive Hubbard (hubbard_2d): 11-digit C++20 vs Python parity + d-wave kamestm scan
+        for cfg in [
+            dict(l1=3, l2=3, bc_x="open", bc_y="periodic", t=1.0, t_perp=1.15, t_prime=-0.20, U=3.5, V=0.25, hz=0.10, n_up=3, n_down=3),
+            dict(l1=4, l2=2, bc_x="open", bc_y="open", t=1.0, t_perp=1.20, t_prime=-0.15, U=4.0, V=0.10, hz=0.0, n_up=3, n_down=3),
+            dict(l1=4, l2=2, bc_x="periodic", bc_y="periodic", t=1.0, t_perp=1.20, t_prime=0.0, U=4.0, V=0.0, hz=0.0, n_up=3, n_down=3),
+        ]:
+            py_2d = FermionicLatticeModel("hubbard_2d", **cfg)
+            cpp_2d = cpp.FermionicCampsCpp(
+                "hubbard_2d", py_2d.n_sites, py_2d.periodic_x, py_2d.t, py_2d.t_prime, py_2d.U, py_2d.V, 0.0, py_2d.hz,
+                py_2d.n_up, py_2d.n_down, py_2d.n_elec, l1=py_2d.lx, l2=py_2d.ly,
+                periodic_x=py_2d.periodic_x, periodic_y=py_2d.periodic_y, t_perp=py_2d.t_perp,
+            )
+            rp_2d = py_2d.exact_sector_ed(compute_gap=True)
+            rc_2d = cpp_2d.exact_sector_ed(compute_gap=True)
+            self.assertGreater(float(rp_2d["gap"]), 1e-3)
+            for k_sc in (
+                "energy", "gap", "half_cut_entropy", "double_occupancy", "mean_rung_sz_corr",
+                "pair_rung_singlet_conn_nonlocal_sum", "pair_leg_singlet_conn_nonlocal_sum",
+                "pair_rung_leg_cross_conn_sum", "pair_swave_conn_nonlocal_sum",
+            ):
+                self.assertAlmostEqual(float(rc_2d[k_sc]), float(rp_2d[k_sc]), places=10, msg=f"hubbard_2d {k_sc}")
+            if rp_2d["spin_gap"] is not None:
+                self.assertAlmostEqual(float(rc_2d["spin_gap"]), float(rp_2d["spin_gap"]), places=10)
+            for k_ar in ("pair_rung_singlet_conn", "pair_leg_singlet_conn", "pair_rung_leg_cross_conn", "pair_swave_conn"):
+                self.assertTrue(np.allclose(rc_2d[k_ar], rp_2d[k_ar], atol=1e-10), msg=f"hubbard_2d {k_ar}")
+            self.assertEqual(rc_2d["d_wave_sign_reversal_verified"], rp_2d["d_wave_sign_reversal_verified"])
+            self.assertEqual(rc_2d["dominant_pairing_candidate"], rp_2d["dominant_pairing_candidate"])
+
+        u_grid_2d = np.array([-3.0, 0.0, 4.0, 8.0], dtype=np.float64)
+        stm_2d = cpp.FermionicCampsCpp.scan_interaction_stm(
+            family="hubbard_2d", n_sites=8, periodic=False, t=1.0, t_prime=0.0,
+            param_name="U", values=u_grid_2d, base_U=0.0, base_V=0.0, base_V_prime=0.0, hz=0.0,
+            n_up=3, n_down=3, n_elec=-1, chi_max=28, n_sweeps=9, mode=2, n_trials=2, coop_rounds=1, seed=42,
+            l1=4, l2=2, periodic_x=False, periodic_y=False, base_t_perp=1.2,
+        )
+        res_2d = stm_2d["results"]
+        self.assertEqual(res_2d[0]["dominant_pairing_candidate"], "onsite_singlet_s_wave")
+        self.assertAlmostEqual(float(res_2d[1]["pair_rung_singlet_conn_nonlocal_sum"]), 0.0, delta=1e-3)
+        self.assertAlmostEqual(float(res_2d[1]["pair_rung_leg_cross_conn_sum"]), 0.0, delta=1e-3)
+        for idx_rep in (2, 3):
+            self.assertTrue(res_2d[idx_rep]["d_wave_sign_reversal_verified"])
+            self.assertEqual(res_2d[idx_rep]["dominant_pairing_candidate"], "d_wave_rung_singlet")
+            self.assertGreater(float(res_2d[idx_rep]["pair_rung_singlet_conn_nonlocal_sum"]), 0.05)
+            self.assertLess(float(res_2d[idx_rep]["pair_rung_leg_cross_conn_sum"]), -0.025)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

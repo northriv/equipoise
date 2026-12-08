@@ -312,6 +312,118 @@ class TestFermionicSectorEDAndCAMPS(unittest.TestCase):
             self.assertEqual(len(payload["points"]), 3)
             self.assertTrue(pathlib.Path(html_p).exists())
 
+    def test_hubbard_2d_repulsive_dwave_sign_reversal_spin_gap_and_camps(self):
+        # 1. 2x2 (P = 8) hubbard_2d with t, t_perp, t', U, V, hz: sector ED vs full 2^8 Jordan-Wigner matrix
+        m22 = FermionicLatticeModel(
+            family="hubbard_2d",
+            l1=2,
+            l2=2,
+            bc_x="open",
+            bc_y="cylinder" if False else "periodic",
+            t=1.0,
+            t_perp=1.25,
+            t_prime=-0.18,
+            U=3.6,
+            V=0.22,
+            hz=0.09,
+            n_up=2,
+            n_down=1,
+        )
+        # Verify l2=2 deduplicates rung bonds to 1 physical bond per column (no 2*t_perp wrap-around doubling!)
+        self.assertEqual(len(m22.rung_bonds()), 2)
+        self.assertEqual(len(m22.leg_bonds()), 2)
+        self.assertEqual(len(m22.nnn_bonds()), 2)
+        ed22 = m22.exact_sector_ed(compute_gap=True)
+        c0_22, tab_22 = m22.physical_hamiltonian_pauli_table()
+        h_dense_22 = _pauli_table_to_dense(c0_22, tab_22)
+        keep_22 = []
+        for idx in range(1 << m22.P):
+            bits = [(idx >> (m22.P - 1 - q)) & 1 for q in range(m22.P)]
+            if sum(bits[0::2]) == 2 and sum(bits[1::2]) == 1:
+                keep_22.append(idx)
+        ev22 = np.linalg.eigvalsh(h_dense_22[np.ix_(keep_22, keep_22)])
+        self.assertAlmostEqual(ed22["energy"], float(ev22[0]), places=11)
+        self.assertAlmostEqual(ed22["gap"], float(ev22[1] - ev22[0]), places=10)
+
+        # 2. 4x2 (P = 16) doped 2-leg ladder (N = (3, 3), delta = 25%, t = 1.0, t_perp = 1.2):
+        #    U = 0 exact Wick cancellation vs repulsive U = +4.0 d_{x^2-y^2} sign reversal & spin gap!
+        m42_free = FermionicLatticeModel(
+            family="hubbard_2d", l1=4, l2=2, bc="open", t=1.0, t_perp=1.2, U=0.0, n_up=3, n_down=3
+        )
+        ed42_free = m42_free.exact_sector_ed(compute_gap=False)
+        for v in ed42_free["pair_rung_singlet_conn"][1:]:
+            self.assertAlmostEqual(v, 0.0, places=12)
+        for v in ed42_free["pair_rung_leg_cross_conn"]:
+            self.assertAlmostEqual(v, 0.0, places=12)
+        self.assertFalse(ed42_free["d_wave_sign_reversal_verified"])
+
+        m42_rep = FermionicLatticeModel(
+            family="hubbard_2d", l1=4, l2=2, bc="open", t=1.0, t_perp=1.2, U=4.0, n_up=3, n_down=3
+        )
+        ed42_rep = m42_rep.exact_sector_ed(compute_gap=True)
+        self.assertIsNotNone(ed42_rep["spin_gap"])
+        self.assertGreater(ed42_rep["spin_gap"], 0.08)
+        self.assertLess(ed42_rep["mean_rung_sz_corr"], -0.08)
+        self.assertTrue(all(v > 0.015 for v in ed42_rep["pair_rung_singlet_conn"][1:]))
+        self.assertTrue(all(v < -0.015 for v in ed42_rep["pair_rung_leg_cross_conn"]))
+        self.assertLess(ed42_rep["pair_swave_conn_nonlocal_sum"], -0.01)
+        self.assertTrue(ed42_rep["d_wave_sign_reversal_verified"])
+        self.assertEqual(ed42_rep["dominant_pairing_candidate"], "d_wave_rung_singlet")
+
+        # 3. Cross-validate 12-coset Fermionic CAMPS + Lab/CLI/HTML on 4x2 repulsive d-wave ladder
+        spec_2d = QuantumLatticeModelSpec(
+            family="hubbard_2d", l1=4, l2=2, boundary="open", t=1.0, t_perp=1.2, U=4.0, n_up=3, n_down=3
+        )
+        cmp_2d = compare_solvers(
+            spec_2d, solvers=["fermionic_ed", "fermionic_camps"], chi_max=24, n_sweeps=8, n_trials=2, seed=42
+        )
+        fc_obs = cmp_2d["runs"]["fermionic_camps"]["observables"]
+        self.assertLess(cmp_2d["comparison"]["per_solver"]["fermionic_camps"]["abs_energy_error_per_spin"], 2.5e-3)
+        self.assertLess(fc_obs["fermion_parity_error"], 1e-7)
+        self.assertGreater(fc_obs["pair_rung_singlet_conn_nonlocal_sum"], 0.05)
+        self.assertLess(fc_obs["pair_rung_leg_cross_conn_sum"], -0.025)
+        self.assertTrue(fc_obs["d_wave_sign_reversal_verified"])
+        self.assertEqual(fc_obs["dominant_pairing_candidate"], "d_wave_rung_singlet")
+
+        html_2d = render_experiment_html(cmp_2d)
+        self.assertIn("d-Wave Rung-Leg Cross", html_2d)
+        self.assertIn("Luther-Emery", html_2d)
+        self.assertNotIn("https://", html_2d)
+        self.assertNotIn("http://", html_2d)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "run",
+                    "--model",
+                    "hubbard_2d",
+                    "--l1",
+                    "4",
+                    "--l2",
+                    "2",
+                    "--boundary",
+                    "open",
+                    "--t",
+                    "1.0",
+                    "--t-perp",
+                    "1.2",
+                    "--U",
+                    "4.0",
+                    "--n-up",
+                    "3",
+                    "--n-down",
+                    "3",
+                    "--solver",
+                    "ed",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_res = json.loads(buf.getvalue())
+        self.assertTrue(cli_res["observables"]["d_wave_sign_reversal_verified"])
+        self.assertEqual(cli_res["observables"]["dominant_pairing_candidate"], "d_wave_rung_singlet")
+
 
 if __name__ == "__main__":
     unittest.main()

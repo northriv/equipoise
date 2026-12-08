@@ -1,6 +1,6 @@
 ---
 name: equipoise-spin-lab
-description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2 and correlated 1D fermionic lattice Hamiltonians (Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D spinful Hubbard, 1D spinless t-V chain) using Equipoise via MCP tools or the standalone equipoise CLI. Use whenever the user asks to study spin liquids, Kitaev magnets, alpha-RuCl3 / Na2IrO3 models, plaquette flux [H, W_p], Hubbard / t-V pairing correlations P_conn(r), ED vs CAMPS vs QMC comparisons, magnetic phase diagrams, or parameter scans.
+description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2 and correlated 1D/2D fermionic lattice Hamiltonians (Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D spinful Hubbard, 2-leg ladder / 2D cylinder Hubbard d-wave superconductivity, 1D spinless t-V chain) using Equipoise via MCP tools or the standalone equipoise CLI. Use whenever the user asks to study spin liquids, Kitaev magnets, alpha-RuCl3 / Na2IrO3 models, plaquette flux [H, W_p], Hubbard / t-V s-wave or repulsive d-wave pairing correlations P_conn(r) and Luther-Emery spin gaps, ED vs CAMPS vs QMC comparisons, magnetic phase diagrams, or parameter scans.
 ---
 
 # Equipoise Agentic Quantum Spin Laboratory
@@ -26,6 +26,7 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
    python3 -m equipoise compare --model kitaev_heisenberg --l1 3 --l2 2 --J 0.2 --K 0.8 --solvers ed,camps,mps --chi 24
    python3 -m equipoise scan --model kitaev_heisenberg --l1 3 --l2 2 --boundary torus --K 1.0 --param J --values 0.0,0.05,0.10,0.15,0.20 --html-out j_scan.html
    python3 -m equipoise scan --model hubbard_1d --sites 6 --boundary open --n-up 2 --n-down 2 --param U --values=-3.0,0.0,3.0 --solvers ed,camps --chi 14 --html-out hubbard_u.html
+   python3 -m equipoise scan --model hubbard_2d --l1 4 --l2 2 --boundary open --t 1.0 --t-perp 1.2 --n-up 3 --n-down 3 --param U --values=-3.0,0.0,4.0,8.0 --solvers ed,camps --chi 32 --html-out hubbard_2leg_dwave.html
    ```
 
 ## Standard 4-Stage Scientific Workflow

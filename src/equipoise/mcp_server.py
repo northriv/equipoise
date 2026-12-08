@@ -38,10 +38,10 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', or 'tv_chain_1d'.",
+            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', or 'tv_chain_1d'.",
         },
-        "l1": {"type": "integer", "description": "Unit cells along axis 1 (or chain length P for 1D chain)."},
-        "l2": {"type": "integer", "description": "Unit cells along axis 2 (circumference for 2D honeycomb/toric)."},
+        "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
+        "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
         "l3": {"type": "integer", "description": "Unit cells along axis 3 (for 3D hyperhoneycomb)."},
         "num_spins": {"type": "integer", "description": "Explicit spin count P for 1D 'heisenberg_xyz_chain'."},
         "boundary": {
@@ -92,13 +92,14 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "g_c": {"type": "number", "description": "Out-of-plane c* g-factor (default 1.0)."},
         "mu_b": {"type": "number", "description": "Bohr magneton scale factor (default 1.0)."},
         "n_sites": {"type": "integer", "description": "Spatial site count L for 1D Hubbard / spinless t-V models."},
-        "t": {"type": "number", "description": "Nearest-neighbor fermion hopping t (default 1.0)."},
-        "t_prime": {"type": "number", "description": "Next-nearest-neighbor fermion hopping t' (default 0.0)."},
-        "U": {"type": "number", "description": "On-site Hubbard interaction U (U < 0 attractive s-wave pairing, U > 0 repulsive)."},
+        "t": {"type": "number", "description": "Nearest-neighbor fermion hopping t (leg hopping along x in hubbard_2d; default 1.0)."},
+        "t_perp": {"type": "number", "description": "Transverse rung fermion hopping t_perp along y in hubbard_2d (defaults to t)."},
+        "t_prime": {"type": "number", "description": "Next-nearest-neighbor / plaquette diagonal fermion hopping t' (default 0.0)."},
+        "U": {"type": "number", "description": "On-site Hubbard interaction U (U < 0 attractive s-wave, U > 0 repulsive d-wave / Mott)."},
         "V": {"type": "number", "description": "Nearest-neighbor fermion density interaction V."},
         "V_prime": {"type": "number", "description": "Next-nearest-neighbor fermion density interaction V'."},
-        "n_up": {"type": "integer", "description": "Canonical spin-up electron count N_up (hubbard_1d)."},
-        "n_down": {"type": "integer", "description": "Canonical spin-down electron count N_down (hubbard_1d)."},
+        "n_up": {"type": "integer", "description": "Canonical spin-up electron count N_up (hubbard_1d / hubbard_2d)."},
+        "n_down": {"type": "integer", "description": "Canonical spin-down electron count N_down (hubbard_1d / hubbard_2d)."},
         "n_elec": {"type": "integer", "description": "Total canonical fermion count N_elec."},
     },
 }

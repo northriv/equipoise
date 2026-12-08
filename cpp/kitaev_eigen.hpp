@@ -672,7 +672,7 @@ public:
     //      (and general real symmetric K^T K solver when kappa != 0) + O(1) incremental hexagon flux & chi_W(T),
     //   4. Barrier-free `kamestm` 1D causal-wavefront Parallel Tempering (`use_stm_wavefront = true`, TV = 0)
     //      + `kamepoolalloc` lock-free replica pooling + n_bins delete-1 Jackknife specific-heat error bars.
-    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t, int64_t>
+    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t, int64_t>
     thermodynamics_qmc_parallel(
         const Eigen::Ref<const VectorXd>& temps_in,
         int n_therm = 120,
@@ -1571,8 +1571,8 @@ public:
 
         const double inv_n = 1.0 / static_cast<double>(n_sweeps);
         const double inv_p = 1.0 / static_cast<double>(P_);
-        VectorXd e_sorted(n_t), cv_sorted(n_t), cv_err_sorted(n_t);
-        VectorXd s_sorted(n_t), sf_sorted(n_t), w_sorted(n_t), chi_w_sorted(n_t), acc_sorted(n_t);
+        VectorXd e_sorted(n_t), e_err_sorted(n_t), cv_sorted(n_t), cv_err_sorted(n_t);
+        VectorXd s_sorted(n_t), sf_sorted(n_t), w_sorted(n_t), w_err_sorted(n_t), chi_w_sorted(n_t), acc_sorted(n_t);
 
         for (int k = 0; k < n_t; ++k) {
             const double tot_e = bin_e.row(k).sum();
@@ -1597,19 +1597,26 @@ public:
             acc_sorted(k) = static_cast<double>(acc_moves[static_cast<size_t>(k)])
                             / static_cast<double>(std::max<int64_t>(1LL, static_cast<int64_t>(n_sweeps) * n_co));
 
-            // Delete-1 Jackknife error on C_v(T)/P across n_bins
-            VectorXd cv_jk(n_bins);
+            // Delete-1 Jackknife error on E(T)/P, C_v(T)/P, and <W_p>(T) across n_bins
+            VectorXd e_jk(n_bins), cv_jk(n_bins), w_jk(n_bins);
             for (int b = 0; b < n_bins; ++b) {
                 const double rem_cnt = std::max(1.0, static_cast<double>(n_sweeps) - bin_cnt(b));
                 const double ej = (tot_e - bin_e(k, b)) / rem_cnt;
                 const double e2j = (tot_e2 - bin_e2(k, b)) / rem_cnt;
                 const double cdj = (tot_cd - bin_cdiag(k, b)) / rem_cnt;
+                const double wj = (tot_w - bin_w(k, b)) / rem_cnt;
+                e_jk(b) = ej * inv_p;
                 cv_jk(b) = (betas(k) * betas(k) * std::max(0.0, e2j - ej * ej) + cdj) * inv_p;
+                w_jk(b) = wj;
             }
+            const double jk_scale = static_cast<double>(n_bins - 1) / static_cast<double>(n_bins);
+            const double e_jk_mean = e_jk.mean();
+            e_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (e_jk.array() - e_jk_mean).square().sum()));
             const double jk_mean = cv_jk.mean();
-            const double jk_var =
-                (static_cast<double>(n_bins - 1) / static_cast<double>(n_bins)) * (cv_jk.array() - jk_mean).square().sum();
+            const double jk_var = jk_scale * (cv_jk.array() - jk_mean).square().sum();
             cv_err_sorted(k) = std::sqrt(std::max(0.0, jk_var));
+            const double w_jk_mean = w_jk.mean();
+            w_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (w_jk.array() - w_jk_mean).square().sum()));
         }
 
         // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
@@ -1626,22 +1633,24 @@ public:
             swap_rates(k) = (swap_att(k) > 0.0) ? (swap_acc(k) / swap_att(k)) : 0.0;
         }
 
-        VectorXd t_out(n_t), e_out(n_t), cv_out(n_t), cve_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t), chi_out(n_t), acc_out(n_t);
+        VectorXd t_out(n_t), e_out(n_t), ee_out(n_t), cv_out(n_t), cve_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t), we_out(n_t), chi_out(n_t), acc_out(n_t);
         for (int k = 0; k < n_t; ++k) {
             const int orig_i = ord[static_cast<size_t>(k)];
             t_out(orig_i) = t_sorted(k);
             e_out(orig_i) = e_sorted(k);
+            ee_out(orig_i) = e_err_sorted(k);
             cv_out(orig_i) = cv_sorted(k);
             cve_out(orig_i) = cv_err_sorted(k);
             s_out(orig_i) = s_sorted(k);
             sf_out(orig_i) = sf_sorted(k);
             w_out(orig_i) = w_sorted(k);
+            we_out(orig_i) = w_err_sorted(k);
             chi_out(orig_i) = chi_w_sorted(k);
             acc_out(orig_i) = acc_sorted(k);
         }
         int64_t total_evals = 4LL + static_cast<int64_t>(n_co) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
-        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
+        return {t_out, e_out, ee_out, cv_out, cve_out, s_out, sf_out, w_out, we_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
     }
 
     // Exact enumeration of gauge-invariant plaquette-flux Boltzmann probabilities pi_exact(W) over all 2^n_co co-tree sectors
@@ -2585,11 +2594,13 @@ public:
     std::tuple<
         VectorXd,  // temperatures
         VectorXd,  // energy_per_spin
+        VectorXd,  // energy_err (10-bin Jackknife)
         VectorXd,  // specific_heat_per_spin
         VectorXd,  // specific_heat_err (10-bin Jackknife)
         VectorXd,  // entropy_per_spin
         VectorXd,  // itinerant_entropy_per_spin
         VectorXd,  // mean_flux_10 (<W_10>)
+        VectorXd,  // mean_flux_err (10-bin Jackknife)
         VectorXd,  // flux_susceptibility (chi_W)
         VectorXd,  // acceptance_rate
         VectorXd,  // swap_acceptance_rate
@@ -3247,8 +3258,8 @@ public:
 
         const double inv_n = 1.0 / static_cast<double>(n_sweeps);
         const double inv_p = 1.0 / static_cast<double>(P_);
-        VectorXd e_sorted(n_t), cv_sorted(n_t), cv_err_sorted(n_t);
-        VectorXd s_sorted(n_t), sf_sorted(n_t), w_sorted(n_t), chi_w_sorted(n_t), acc_sorted(n_t);
+        VectorXd e_sorted(n_t), e_err_sorted(n_t), cv_sorted(n_t), cv_err_sorted(n_t);
+        VectorXd s_sorted(n_t), sf_sorted(n_t), w_sorted(n_t), w_err_sorted(n_t), chi_w_sorted(n_t), acc_sorted(n_t);
 
         for (int k = 0; k < n_t; ++k) {
             const double tot_e = bin_e.row(k).sum();
@@ -3273,19 +3284,26 @@ public:
             acc_sorted(k) = static_cast<double>(acc_moves[static_cast<size_t>(k)])
                             / static_cast<double>(std::max<int64_t>(1LL, static_cast<int64_t>(n_sweeps) * n_flip));
 
-            // Delete-1 Jackknife error on C_v(T)/P across n_bins
-            VectorXd cv_jk(n_bins);
+            // Delete-1 Jackknife error on E(T)/P, C_v(T)/P, and <W_10>(T) across n_bins
+            VectorXd e_jk(n_bins), cv_jk(n_bins), w_jk(n_bins);
             for (int b = 0; b < n_bins; ++b) {
                 const double rem_cnt = std::max(1.0, static_cast<double>(n_sweeps) - bin_cnt(b));
                 const double ej = (tot_e - bin_e(k, b)) / rem_cnt;
                 const double e2j = (tot_e2 - bin_e2(k, b)) / rem_cnt;
                 const double cdj = (tot_cd - bin_cdiag(k, b)) / rem_cnt;
+                const double wj = (tot_w - bin_w(k, b)) / rem_cnt;
+                e_jk(b) = ej * inv_p;
                 cv_jk(b) = (betas(k) * betas(k) * std::max(0.0, e2j - ej * ej) + cdj) * inv_p;
+                w_jk(b) = wj;
             }
+            const double jk_scale = static_cast<double>(n_bins - 1) / static_cast<double>(n_bins);
+            const double e_jk_mean = e_jk.mean();
+            e_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (e_jk.array() - e_jk_mean).square().sum()));
             const double jk_mean = cv_jk.mean();
-            const double jk_var =
-                (static_cast<double>(n_bins - 1) / static_cast<double>(n_bins)) * (cv_jk.array() - jk_mean).square().sum();
+            const double jk_var = jk_scale * (cv_jk.array() - jk_mean).square().sum();
             cv_err_sorted(k) = std::sqrt(std::max(0.0, jk_var));
+            const double w_jk_mean = w_jk.mean();
+            w_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (w_jk.array() - w_jk_mean).square().sum()));
         }
 
         // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
@@ -3302,22 +3320,24 @@ public:
             swap_rates(k) = (swap_att(k) > 0.0) ? (swap_acc(k) / swap_att(k)) : 0.0;
         }
 
-        VectorXd t_out(n_t), e_out(n_t), cv_out(n_t), cve_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t), chi_out(n_t), acc_out(n_t);
+        VectorXd t_out(n_t), e_out(n_t), ee_out(n_t), cv_out(n_t), cve_out(n_t), s_out(n_t), sf_out(n_t), w_out(n_t), we_out(n_t), chi_out(n_t), acc_out(n_t);
         for (int k = 0; k < n_t; ++k) {
             const int orig_i = ord[static_cast<size_t>(k)];
             t_out(orig_i) = t_sorted(k);
             e_out(orig_i) = e_sorted(k);
+            ee_out(orig_i) = e_err_sorted(k);
             cv_out(orig_i) = cv_sorted(k);
             cve_out(orig_i) = cv_err_sorted(k);
             s_out(orig_i) = s_sorted(k);
             sf_out(orig_i) = sf_sorted(k);
             w_out(orig_i) = w_sorted(k);
+            we_out(orig_i) = w_err_sorted(k);
             chi_out(orig_i) = chi_w_sorted(k);
             acc_out(orig_i) = acc_sorted(k);
         }
         int64_t total_evals = 8LL + 1LL + static_cast<int64_t>(n_flip) + static_cast<int64_t>(n_t);
         for (int64_t ec : eig_counts) total_evals += ec;
-        return {t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
+        return {t_out, e_out, ee_out, cv_out, cve_out, s_out, sf_out, w_out, we_out, chi_out, acc_out, swap_rates, total_evals, stm_commits};
     }
 
     // Exact enumeration of 3D decagon-flux Boltzmann probabilities pi_exact(W_10) over all 2^n_flip configurations

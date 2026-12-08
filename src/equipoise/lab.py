@@ -96,6 +96,11 @@ MODEL_ALIASES: Dict[str, str] = {
     "hubbard": "hubbard_1d",
     "hubbard_1d": "hubbard_1d",
     "fermion_hubbard_1d": "hubbard_1d",
+    "hubbard_2d": "hubbard_2d",
+    "hubbard_ladder": "hubbard_2d",
+    "hubbard_ladder_2d": "hubbard_2d",
+    "hubbard_cylinder_2d": "hubbard_2d",
+    "hubbard_2leg": "hubbard_2d",
     "tv": "tv_chain_1d",
     "tv_1d": "tv_chain_1d",
     "t_v_1d": "tv_chain_1d",
@@ -195,10 +200,23 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "hamiltonian": "H = -t sum_{<ij>,s} (c_{is}^dag c_{js} + h.c.) - t' sum_{<<ij>>,s} (c_{is}^dag c_{js} + h.c.) + U sum_i n_{i,up} n_{i,dn} + V sum_{<ij>} n_i n_j",
             "spin_convention": "Canonical fermions {c_{is}, c_{j s'}^dag} = delta_{ij} delta_{ss'} mapped via site-interleaved Jordan-Wigner",
             "native_solvers": [
-                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_up)*comb(L,N_dn) <= 300,000)",
+                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_up)*comb(L,N_dn) <= 650,000)",
                 "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=2L<=64)",
                 "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
                 "fermionic_mps / mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
+        {
+            "family": "hubbard_2d",
+            "aliases": ["hubbard_ladder", "hubbard_ladder_2d", "hubbard_cylinder_2d", "hubbard_2leg"],
+            "geometry": "2-leg ladder / 2D cylinder or open/torus lattice (l1 x l2 spatial sites, P = 2*l1*l2 spin-orbitals, canonical sector (N_up, N_down))",
+            "hamiltonian": "H = -t sum_{<ij>_leg,s} (c_{is}^dag c_{js} + h.c.) - t_perp sum_{<ij>_rung,s} (c_{is}^dag c_{js} + h.c.) - t' sum_{<<ij>>_diag,s} (c_{is}^dag c_{js} + h.c.) + U sum_i n_{i,up} n_{i,dn} + V sum_{<ij>} n_i n_j",
+            "spin_convention": "Rung-major site-interleaved Jordan-Wigner mapping; diagnoses repulsive-U d_{x^2-y^2} rung-singlet vs rung-leg cross-orientation sign reversal and Luther-Emery spin gap",
+            "native_solvers": [
+                "fermionic_ed / ed (sector-projected Lanczos + triplet spin gap, comb(L,N_up)*comb(L,N_dn) <= 650,000, e.g. 6x2 doped ladder in 2^24 Fock space)",
+                "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=2*l1*l2<=64)",
+                "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
+                "fermionic_mps / mps (2D snake Jordan-Wigner 2-site DMRG baseline)",
             ],
         },
         {
@@ -208,7 +226,7 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "hamiltonian": "H = -t sum_{<ij>} (c_i^dag c_j + h.c.) + V sum_{<ij>} (n_i - 1/2)(n_j - 1/2) + V' sum_{<<ij>>} (n_i - 1/2)(n_j - 1/2)",
             "spin_convention": "Spinless fermions {c_i, c_j^dag} = delta_{ij} (Yosprakob et al., arXiv:2510.04164 convention)",
             "native_solvers": [
-                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_elec) <= 300,000)",
+                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_elec) <= 650,000)",
                 "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=L<=64)",
                 "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
                 "fermionic_mps / mps (Jordan-Wigner 2-site DMRG baseline)",
@@ -261,9 +279,10 @@ class SpinModelSpec:
     g_ab: float = 1.0
     g_c: float = 1.0
     mu_b: float = 1.0
-    # Correlated fermionic lattice parameters (hubbard_1d, tv_chain_1d)
+    # Correlated fermionic lattice parameters (hubbard_1d, hubbard_2d, tv_chain_1d)
     n_sites: int | None = None
     t: float = 1.0
+    t_perp: float | None = None
     t_prime: float = 0.0
     U: float = 4.0
     V: float = 0.0
@@ -307,9 +326,11 @@ class SpinModelSpec:
 
     @property
     def is_fermionic(self) -> bool:
-        return self.family in ("hubbard_1d", "tv_chain_1d")
+        return self.family in ("hubbard_1d", "hubbard_2d", "tv_chain_1d")
 
     def resolved_n_sites(self) -> int:
+        if self.family == "hubbard_2d":
+            return int(self.l1) * int(self.l2)
         if self.n_sites is not None:
             return int(self.n_sites)
         if self.num_spins is not None:
@@ -318,6 +339,25 @@ class SpinModelSpec:
 
     def to_fermionic_model(self) -> FermionicLatticeModel:
         _, _, bz = self.resolved_b_cubic()
+        if self.family == "hubbard_2d":
+            return FermionicLatticeModel(
+                family="hubbard_2d",
+                n_sites=self.resolved_n_sites(),
+                l1=self.l1,
+                l2=self.l2,
+                bc_x=self.bc_x,
+                bc_y=self.bc_y,
+                t=self.t,
+                t_perp=self.t_perp,
+                t_prime=self.t_prime,
+                U=self.U,
+                V=self.V,
+                V_prime=self.V_prime,
+                hz=bz,
+                n_up=self.n_up,
+                n_down=self.n_down,
+                n_elec=self.n_elec,
+            )
         return FermionicLatticeModel(
             family=self.family,
             n_sites=self.resolved_n_sites(),
@@ -335,7 +375,7 @@ class SpinModelSpec:
 
     @property
     def P(self) -> int:
-        if self.family == "hubbard_1d":
+        if self.family in ("hubbard_1d", "hubbard_2d"):
             return 2 * self.resolved_n_sites()
         if self.family == "tv_chain_1d":
             return self.resolved_n_sites()
@@ -384,6 +424,21 @@ class SpinModelSpec:
         """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        if self.family == "hubbard_2d":
+            fm = self.to_fermionic_model()
+            s = (
+                f"H = {-fm.t:+.4f} sum_<ij>_leg,s (c_{{is}}^dag c_{{js}} + h.c.)"
+                f" {-fm.t_perp:+.4f} sum_<ij>_rung,s (c_{{is}}^dag c_{{js}} + h.c.)"
+            )
+            if abs(fm.t_prime) > 1e-15:
+                s += f" {-fm.t_prime:+.4f} sum_<<ij>>_diag,s (c_{{is}}^dag c_{{js}} + h.c.)"
+            s += f" {fm.U:+.4f} sum_i n_{{i,up}} n_{{i,dn}}"
+            if abs(fm.V) > 1e-15:
+                s += f" {fm.V:+.4f} sum_<ij> n_i n_j"
+            return (
+                f"{s}   [{fm.lx}x{fm.ly}={fm.n_sites} sites, P={fm.P} modes, bc=({fm.bc_x},{fm.bc_y}), "
+                f"sector (N_up={fm.n_up}, N_dn={fm.n_down}), doping delta={fm.hole_doping:+.3f}]"
+            )
         if self.family == "hubbard_1d":
             fm = self.to_fermionic_model()
             s = f"H = {-self.t:+.4f} sum_<ij>,s (c_{{is}}^dag c_{{js}} + h.c.)"
@@ -458,9 +513,13 @@ class SpinModelSpec:
             items.append(
                 {
                     "parameter": "Interaction sign & pairing mechanism regime",
-                    "resolved_value": f"t = {self.t:+.4f}, U = {self.U:+.4f}, V = {self.V:+.4f}, bc = {fm.bc}",
-                    "explicitly_specified": bool({"t", "U", "V"} & exp),
-                    "confirm_if_ambiguous": "Confirm repulsive (U, V > 0) vs attractive pairing (U, V < 0) sign and open vs periodic chain boundary.",
+                    "resolved_value": (
+                        f"l1 x l2 = {fm.lx} x {fm.ly}, t = {fm.t:+.4f}, t_perp = {fm.t_perp:+.4f}, t' = {fm.t_prime:+.4f}, U = {fm.U:+.4f}, V = {fm.V:+.4f}, bc = ({fm.bc_x}, {fm.bc_y})"
+                        if fm.is_2d
+                        else f"t = {self.t:+.4f}, U = {self.U:+.4f}, V = {self.V:+.4f}, bc = {fm.bc}"
+                    ),
+                    "explicitly_specified": bool({"t", "t_perp", "U", "V"} & exp),
+                    "confirm_if_ambiguous": "Confirm repulsive (U, V > 0, unconventional d-wave / p-wave) vs attractive (U < 0, on-site s-wave) sign, rung-to-leg ratio t_perp/t, and boundary conditions.",
                 }
             )
             return items
@@ -529,6 +588,7 @@ class SpinModelSpec:
             "mu_b": self.mu_b,
             "n_sites": self.n_sites,
             "t": self.t,
+            "t_perp": self.t_perp,
             "t_prime": self.t_prime,
             "U": self.U,
             "V": self.V,
@@ -547,7 +607,7 @@ class SpinModelSpec:
             "Jx", "Jy", "Jz", "Dm", "Je", "Jm", "hx_toric", "hz_toric",
             "h111", "B_cubic", "B_cryst", "B_spherical_cryst",
             "g_ab", "g_c", "mu_b",
-            "n_sites", "t", "t_prime", "U", "V", "V_prime", "n_up", "n_down", "n_elec",
+            "n_sites", "t", "t_perp", "t_prime", "U", "V", "V_prime", "n_up", "n_down", "n_elec",
             "metadata",
         }
         kw: Dict[str, Any] = {}
@@ -578,7 +638,7 @@ class SpinModelSpec:
         if p in (
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
             "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c",
-            "t", "t_prime", "U", "V", "V_prime",
+            "t", "t_perp", "t_prime", "U", "V", "V_prime",
         ):
             if p == "h111":
                 d["B_cubic"] = None
@@ -927,7 +987,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         empty_p = PauliSumTable.from_terms(hh.P, [])
         return h_tab, empty_p, hh
 
-    if fam in ("hubbard_1d", "tv_chain_1d"):
+    if fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
         fm = spec.to_fermionic_model()
         _, h_tab = fm.physical_hamiltonian_pauli_table()
         empty_p = PauliSumTable.from_terms(fm.P, [])
@@ -1172,6 +1232,10 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         geometry_warnings.append(
             "Finite-size enhancement of connected pair correlations P_alpha^{conn}(r) diagnoses pairing-channel competition, not thermodynamic off-diagonal long-range superconducting order (ODLRO) without finite-size scaling."
         )
+        if spec.family == "hubbard_2d":
+            geometry_warnings.append(
+                "On a quasi-1D 2-leg ladder or finite-circumference cylinder (L_y << L_x), repulsive-U d_{x^2-y^2} rung-singlet pair correlations P_rung^{conn}(r) > 0 alongside P_{rung-leg}^{conn}(r) < 0 and Delta_spin > 0 diagnose a Luther-Emery d-wave state with algebraic pairing decay; establishing 2D thermodynamic ODLRO requires multi-leg circumference scaling (L_y = 2 -> 4 -> 6)."
+            )
         open_shell_pbc = (
             (
                 (0 < fm_ana.n_up < fm_ana.n_sites and fm_ana.n_up % 2 == 0)
@@ -1180,7 +1244,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             if fm_ana.spinful
             else (0 < fm_ana.n_elec < fm_ana.n_sites and fm_ana.n_elec % 2 == 0)
         )
-        if fm_ana.bc == "periodic" and open_shell_pbc:
+        if not fm_ana.is_2d and fm_ana.bc == "periodic" and open_shell_pbc:
             geometry_warnings.append(
                 "Even fermion count in an active spin channel on a 1D periodic ring can exhibit +-k_F momentum-shell open-shell degeneracy; compare against closed-shell odd particle counts or open boundary conditions."
             )
@@ -1261,12 +1325,14 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             ),
         },
         "ed": {
-            "eligible": bool(spec.to_fermionic_model().sector_dimension <= 300_000) if spec.is_fermionic else bool(p <= 18),
+            "eligible": bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
+            if spec.is_fermionic
+            else bool(p <= 18),
             "reason": (
                 (
-                    f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= 300,000)."
-                    if spec.to_fermionic_model().sector_dimension <= 300_000
-                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds 300,000 limit; use 'fermionic_camps' / 'camps'."
+                    f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
+                    if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
+                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
                 )
                 if spec.is_fermionic
                 else (
@@ -1697,7 +1763,7 @@ def run_experiment(
                 eng_f = _cpp.FermionicCampsCpp(
                     native.family,
                     native.n_sites,
-                    native.bc == "periodic",
+                    native.periodic_x,
                     native.t,
                     native.t_prime,
                     native.U,
@@ -1707,6 +1773,11 @@ def run_experiment(
                     native.n_up,
                     native.n_down,
                     native.n_elec,
+                    l1=native.lx,
+                    l2=native.ly,
+                    periodic_x=native.periodic_x,
+                    periodic_y=native.periodic_y,
+                    t_perp=native.t_perp,
                 )
                 obs = _clean_json_scalars(
                     eng_f.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
@@ -1758,7 +1829,7 @@ def run_experiment(
                 eng_f = _cpp.FermionicCampsCpp(
                     native.family,
                     native.n_sites,
-                    native.bc == "periodic",
+                    native.periodic_x,
                     native.t,
                     native.t_prime,
                     native.U,
@@ -1768,6 +1839,11 @@ def run_experiment(
                     native.n_up,
                     native.n_down,
                     native.n_elec,
+                    l1=native.lx,
+                    l2=native.ly,
+                    periodic_x=native.periodic_x,
+                    periodic_y=native.periodic_y,
+                    t_perp=native.t_perp,
                 )
                 obs = _clean_json_scalars(
                     eng_f.run_camps(
@@ -1985,7 +2061,11 @@ def run_experiment(
             "dimensions": (
                 [spec.l1, spec.l2, spec.l3]
                 if spec.family == "hyperhoneycomb_3d"
-                else ([spec.l1] if spec.is_fermionic else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2]))
+                else (
+                    [spec.resolved_n_sites()]
+                    if spec.family in ("hubbard_1d", "tv_chain_1d")
+                    else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
+                )
             ),
             "bc_x": spec.bc_x,
             "bc_y": spec.bc_y,
@@ -2091,10 +2171,14 @@ def compare_solvers(
             "half_cut_entropy": s_ee,
             "mean_flux": ob.get("mean_flux"),
             "gap": ob.get("gap"),
+            "spin_gap": ob.get("spin_gap"),
             "magic_m2": ob.get("magic_m2"),
             "fermion_parity": ob.get("fermion_parity"),
             "particle_number_variance": ob.get("particle_number_variance"),
             "pair_swave_conn_nonlocal_sum": ob.get("pair_swave_conn_nonlocal_sum"),
+            "pair_rung_singlet_conn_nonlocal_sum": ob.get("pair_rung_singlet_conn_nonlocal_sum"),
+            "pair_rung_leg_cross_conn_sum": ob.get("pair_rung_leg_cross_conn_sum"),
+            "d_wave_sign_reversal_verified": ob.get("d_wave_sign_reversal_verified"),
             "pair_triplet_pwave_conn_nonlocal_sum": ob.get("pair_triplet_pwave_conn_nonlocal_sum"),
             "dominant_pairing_candidate": ob.get("dominant_pairing_candidate"),
             "elapsed_s": ob.get("elapsed_s"),
@@ -2160,18 +2244,18 @@ def scan_parameter(
         and use_cpp
         and HAS_CPP
         and hasattr(_cpp, "FermionicCampsCpp")
-        and param_name in ("U", "V", "V_prime", "V'", "t", "t_prime", "t'", "hz")
+        and param_name in ("U", "V", "V_prime", "V'", "t", "t_perp", "t_prime", "t'", "hz")
         and len(vals) >= 2
     ):
         fm_base = base_spec.to_fermionic_model()
         for s_name in solvers:
-            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("solver")
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
                 cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
                 stm_batch_cache[s_name] = _cpp.FermionicCampsCpp.scan_interaction_stm(
                     family=fm_base.family,
                     n_sites=fm_base.n_sites,
-                    periodic=(fm_base.bc == "periodic"),
+                    periodic=fm_base.periodic_x,
                     t=fm_base.t,
                     t_prime=fm_base.t_prime,
                     param_name=param_name,
@@ -2191,6 +2275,11 @@ def scan_parameter(
                     compute_variance=True,
                     compute_magic=compute_magic,
                     seed=seed,
+                    l1=fm_base.lx,
+                    l2=fm_base.ly,
+                    periodic_x=fm_base.periodic_x,
+                    periodic_y=fm_base.periodic_y,
+                    base_t_perp=fm_base.t_perp,
                 )
 
     for idx, val in enumerate(vals):
@@ -2200,7 +2289,7 @@ def scan_parameter(
         for s_name in solvers:
             if s_name in stm_batch_cache:
                 stm_rec = stm_batch_cache[s_name]
-                resolved_s = select_solver(sp, s_name, allow_refusal_dict=True)["solver"]
+                resolved_s = str(select_solver(sp, s_name, allow_refusal_dict=True)["selected_solver"])
                 ob = _clean_json_scalars(dict(stm_rec["results"][idx]))
                 var_v = ob.get("energy_variance")
                 var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None
@@ -2375,8 +2464,18 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
 
     function getScanMetrics() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
-      const isFermion = sp.family === "hubbard_1d" || sp.family === "tv_chain_1d";
+      const isFermion = sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d";
       if (PAYLOAD.kind === "scan") {{
+        if (sp.family === "hubbard_2d") {{
+          return [
+            {{ key: "pair_rung_singlet_conn_nonlocal_sum", label: "Rung Singlet Σ P_rung^conn" }},
+            {{ key: "pair_rung_leg_cross_conn_sum", label: "d-Wave Cross Σ P_rl^conn" }},
+            {{ key: "pair_swave_conn_nonlocal_sum", label: "On-Site s-Wave Σ P_s^conn" }},
+            {{ key: "spin_gap", label: "Spin Gap Δ_spin" }},
+            {{ key: "energy_per_spin", label: "Energy E/P" }},
+            {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
+          ];
+        }}
         if (isFermion) {{
           return [
             {{ key: "pair_susc", label: "Nonlocal Pair Susc. S_pair^conn" }},
@@ -2405,6 +2504,15 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
       }}
       if (isFermion) {{
         const tabs = [];
+        if (sp.family === "hubbard_2d") {{
+          tabs.push({{ key: "pair_rung_singlet_conn", label: "Rung Singlet Pair P_rung^conn(r)" }});
+          tabs.push({{ key: "pair_rung_leg_cross_conn", label: "d-Wave Rung-Leg Cross P_rl^conn(r)" }});
+          tabs.push({{ key: "pair_swave_conn", label: "On-Site s-Wave Pair P_s^conn(r)" }});
+          tabs.push({{ key: "pair_leg_singlet_conn", label: "Leg Singlet Pair P_leg^conn(r)" }});
+          tabs.push({{ key: "density_corr_conn", label: "Connected Density D^conn(r)" }});
+          tabs.push({{ key: "bars", label: "Solver Entanglement S_EE" }});
+          return tabs;
+        }}
         if (sp.family === "hubbard_1d") {{
           tabs.push({{ key: "pair_swave_conn", label: "Connected s-Wave Pair P_s^conn(r)" }});
           tabs.push({{ key: "pair_bond_singlet_conn", label: "Bond-Singlet Pair P_bs^conn(r)" }});
@@ -2555,12 +2663,18 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         const runMap = PAYLOAD.kind === "comparison" ? (PAYLOAD.runs || {{}}) : {{ [PAYLOAD.solver || "result"]: PAYLOAD }};
         const series = [];
         let xs = [];
+        const distKey = curMetricKey === "pair_rung_leg_cross_conn"
+          ? "cross_pair_distances"
+          : (curMetricKey === "pair_leg_singlet_conn" ? "leg_pair_distances" : "pair_distances");
         Object.entries(runMap).forEach(([sName, rObj], si) => {{
           if (!rObj || rObj.eligible === false) return;
           const ob = rObj.observables || {{}};
           const arr = ob[curMetricKey];
           if (Array.isArray(arr) && arr.length > 0) {{
-            if (!xs.length) xs = arr.map((_, idx) => idx);
+            if (!xs.length) {{
+              const dArr = ob[distKey];
+              xs = (Array.isArray(dArr) && dArr.length === arr.length) ? dArr : arr.map((_, idx) => idx);
+            }}
             series.push({{ name: sName, col: SERIES_COLORS[si % SERIES_COLORS.length], ys: arr }});
           }}
         }});
@@ -2569,8 +2683,8 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           const yMin = Math.min(0, ...allY), yMax = Math.max(0, ...allY);
           const span = Math.max(1e-5, yMax - yMin);
           const y0 = yMin - 0.1 * span, y1 = yMax + 0.1 * span;
-          const xMax = Math.max(1, xs.length - 1);
-          const mapX = r => padL + (r / xMax) * pw;
+          const xDen = Math.max(1, xs.length - 1);
+          const mapIdxX = idx => padL + (xs.length === 1 ? 0.5 : (idx / xDen)) * pw;
           const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
           ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
           for (let g = 0; g <= 4; g++) {{
@@ -2579,24 +2693,29 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
             ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
             ctx.textAlign = "right"; ctx.fillText(yv.toFixed(4), padL - 6, yy + 3.5);
           }}
-          xs.forEach(rv => {{
-            ctx.textAlign = "center"; ctx.fillText(`r=${{rv}}`, mapX(rv), padT + ph + 18);
+          if (y0 < 0 && y1 > 0) {{
+            ctx.strokeStyle = pal.muted; ctx.setLineDash([2, 3]);
+            ctx.beginPath(); ctx.moveTo(padL, mapY(0)); ctx.lineTo(padL + pw, mapY(0)); ctx.stroke();
+            ctx.setLineDash([]);
+          }}
+          xs.forEach((rv, i) => {{
+            ctx.textAlign = "center"; ctx.fillText(`r=${{rv}}`, mapIdxX(i), padT + ph + 18);
           }});
           series.forEach((sr, si) => {{
             ctx.strokeStyle = sr.col; ctx.lineWidth = 2.2;
             if (si > 0) ctx.setLineDash([5, 3]); else ctx.setLineDash([]);
             ctx.beginPath();
-            sr.ys.forEach((yv, i) => {{ if (i === 0) ctx.moveTo(mapX(i), mapY(yv)); else ctx.lineTo(mapX(i), mapY(yv)); }});
+            sr.ys.forEach((yv, i) => {{ if (i === 0) ctx.moveTo(mapIdxX(i), mapY(yv)); else ctx.lineTo(mapIdxX(i), mapY(yv)); }});
             ctx.stroke(); ctx.setLineDash([]);
             sr.ys.forEach((yv, i) => {{
-              ctx.beginPath(); ctx.arc(mapX(i), mapY(yv), 3.4, 0, Math.PI * 2);
+              ctx.beginPath(); ctx.arc(mapIdxX(i), mapY(yv), 3.4, 0, Math.PI * 2);
               ctx.fillStyle = sr.col; ctx.fill();
             }});
           }});
           const hi = Math.min(Math.max(0, hoverIdx), xs.length - 1);
           ctx.strokeStyle = pal.fg; ctx.setLineDash([3, 3]);
-          ctx.beginPath(); ctx.moveTo(mapX(hi), padT); ctx.lineTo(mapX(hi), padT + ph); ctx.stroke(); ctx.setLineDash([]);
-          readout.textContent = [`Distance r = ${{hi}}`, ...series.map(sr => `${{sr.name}}: ${{(sr.ys[hi] ?? 0).toFixed(6)}}`)].join("  |  ");
+          ctx.beginPath(); ctx.moveTo(mapIdxX(hi), padT); ctx.lineTo(mapIdxX(hi), padT + ph); ctx.stroke(); ctx.setLineDash([]);
+          readout.textContent = [`Distance r = ${{xs[hi]}}`, ...series.map(sr => `${{sr.name}}: ${{(sr.ys[hi] ?? 0).toFixed(6)}}`)].join("  |  ");
           return;
         }}
       }}
@@ -2628,8 +2747,11 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
 
     function renderSummary() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
-      const isFerm = (sp.family === "hubbard_1d" || sp.family === "tv_chain_1d");
-      if (sp.family === "hubbard_1d") {{
+      const isFerm = (sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d");
+      if (sp.family === "hubbard_2d") {{
+        const tpVal = sp.t_perp != null ? sp.t_perp : sp.t;
+        subEl.textContent = `family=hubbard_2d · ${{sp.l1}}×${{sp.l2}}=${{sp.l1 * sp.l2}} sites (P=${{sp.P}} modes) · N=(${{sp.n_up}}↑, ${{sp.n_down}}↓) · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · t=${{sp.t}} · t_perp=${{tpVal}} · t'=${{sp.t_prime}} · U=${{sp.U}}`;
+      }} else if (sp.family === "hubbard_1d") {{
         subEl.textContent = `family=hubbard_1d · L=${{sp.n_sites || sp.l1}} sites (P=${{sp.P}} modes) · N=(${{sp.n_up}}↑, ${{sp.n_down}}↓) · bc=${{sp.bc_x}} · t=${{sp.t}} · t'=${{sp.t_prime}} · U=${{sp.U}} · V=${{sp.V}}`;
       }} else if (sp.family === "tv_chain_1d") {{
         subEl.textContent = `family=tv_chain_1d · L=${{sp.n_sites || sp.l1}} sites · N=${{sp.n_elec}} · bc=${{sp.bc_x}} · t=${{sp.t}} · V=${{sp.V}} · V'=${{sp.V_prime}}`;
@@ -2641,17 +2763,22 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
       warns.forEach(w => {{ html += `<div class="warn">⚠ ${{w}}</div>`; }});
       if (PAYLOAD.kind === "comparison") {{
         const cmp = PAYLOAD.comparison;
-        const extraHdr = isFerm ? `<th>Σ P_conn(1..3)</th><th>⟨(-1)^N⟩</th>` : `<th>⟨W_p⟩</th>`;
-        const colSpan = isFerm ? 7 : 6;
+        const is2d = (sp.family === "hubbard_2d");
+        const extraHdr = is2d
+          ? `<th>Σ P_rung^conn</th><th>Σ P_rl^conn (d)</th><th>⟨(-1)^N⟩</th>`
+          : (isFerm ? `<th>Σ P_conn(1..3)</th><th>⟨(-1)^N⟩</th>` : `<th>⟨W_p⟩</th>`);
+        const colSpan = is2d ? 8 : (isFerm ? 7 : 6);
         html += `<table><thead><tr><th>Solver</th><th>E / P</th><th>|ΔE| / P</th><th>Var σ_H²</th><th>Half-Cut S_EE</th>${{extraHdr}}<th>Time (s)</th></tr></thead><tbody>`;
         Object.entries(cmp.per_solver).forEach(([k, v]) => {{
           if (!v.eligible) {{
             html += `<tr><td>${{k}}</td><td colspan="${{colSpan}}" class="muted">Refused: ${{v.reason}}</td></tr>`;
           }} else {{
             const pSum = v.pair_swave_conn_nonlocal_sum ?? v.pair_triplet_pwave_conn_nonlocal_sum;
-            const extraCols = isFerm
-              ? `<td>${{pSum != null ? pSum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
-              : `<td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td>`;
+            const extraCols = is2d
+              ? `<td>${{v.pair_rung_singlet_conn_nonlocal_sum != null ? v.pair_rung_singlet_conn_nonlocal_sum.toFixed(5) : "—"}}</td><td>${{v.pair_rung_leg_cross_conn_sum != null ? v.pair_rung_leg_cross_conn_sum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
+              : (isFerm
+                  ? `<td>${{pSum != null ? pSum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
+                  : `<td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td>`);
             html += `<tr><td>${{k}}</td><td>${{v.energy_per_spin?.toFixed(6) ?? "—"}}</td><td>${{v.abs_energy_error_per_spin?.toExponential(2) ?? "ref"}}</td><td>${{v.energy_variance?.toExponential(2) ?? "—"}}</td><td>${{(v.half_cut_entropy ?? 0).toFixed(4)}}</td>${{extraCols}}<td>${{v.elapsed_s?.toFixed(3) ?? "—"}}</td></tr>`;
           }}
         }});
@@ -2674,8 +2801,8 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         draw();
       }} else {{
         const sp = PAYLOAD.spec || {{}};
-        if (sp.family === "hubbard_1d" || sp.family === "tv_chain_1d") {{
-          const maxR = Math.max(1, (sp.n_sites || sp.l1 || 6) - 1);
+        if (sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d") {{
+          const maxR = Math.max(1, (sp.family === "hubbard_2d" ? (sp.l1 || 4) : (sp.n_sites || sp.l1 || 6)) - 1);
           hoverIdx = Math.round(frac * maxR);
           draw();
         }}

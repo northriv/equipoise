@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <set>
@@ -304,7 +305,7 @@ inline std::pair<double, BitPackedPauliSumCpp> fermion_monomial_hermitian_bitpac
 }
 
 // ============================================================================
-// 3. FermionicObservablesCpp & FermionicCampsCpp (1D Hubbard & Spinless t-V)
+// 3. FermionicObservablesCpp & FermionicCampsCpp (1D/2D Hubbard & Spinless t-V)
 // ============================================================================
 struct FermionicObservablesCpp {
     double energy = 0.0;
@@ -312,6 +313,7 @@ struct FermionicObservablesCpp {
     double energy_per_spin = 0.0;
     double energy_variance = 0.0;
     double gap = std::numeric_limits<double>::quiet_NaN();
+    double spin_gap = std::numeric_limits<double>::quiet_NaN();
     double half_cut_entropy = 0.0;
     double max_entropy = 0.0;
     Eigen::VectorXd bond_entropies;
@@ -325,6 +327,7 @@ struct FermionicObservablesCpp {
     double particle_number_variance = 0.0;
     double hole_doping = 0.0;
     double double_occupancy = std::numeric_limits<double>::quiet_NaN();
+    double mean_rung_sz_corr = std::numeric_limits<double>::quiet_NaN();
     double magic_m2 = std::numeric_limits<double>::quiet_NaN();
 
     int64_t sector_dimension = 0;
@@ -334,12 +337,19 @@ struct FermionicObservablesCpp {
     std::string clifford_coset_space;
 
     bool spinful = true;
+    bool is_2d = false;
     std::vector<int> pair_distances;
     Eigen::VectorXd pair_swave_raw;
     Eigen::VectorXd pair_swave_conn;
     std::vector<int> bond_pair_distances;
     Eigen::VectorXd pair_bond_singlet_raw;
     Eigen::VectorXd pair_bond_singlet_conn;
+    std::vector<int> leg_pair_distances;
+    Eigen::VectorXd pair_leg_singlet_raw;
+    Eigen::VectorXd pair_leg_singlet_conn;
+    std::vector<int> cross_pair_distances;
+    Eigen::VectorXd pair_rung_leg_cross_raw;
+    Eigen::VectorXd pair_rung_leg_cross_conn;
     Eigen::VectorXd pair_triplet_pwave_raw;
     Eigen::VectorXd pair_triplet_pwave_conn;
     std::vector<int> density_distances;
@@ -348,13 +358,18 @@ struct FermionicObservablesCpp {
 
     double pair_swave_conn_nonlocal_sum = 0.0;
     double pair_bond_singlet_conn_nonlocal_sum = 0.0;
+    double pair_leg_singlet_conn_nonlocal_sum = 0.0;
+    double pair_rung_leg_cross_conn_sum = 0.0;
     double pair_triplet_pwave_conn_nonlocal_sum = 0.0;
+    bool d_wave_sign_reversal_verified = false;
     std::string dominant_pairing_candidate;
     double elapsed_s = 0.0;
 };
 
 class FermionicCampsCpp : public KamePooledObject {
 public:
+    static constexpr int64_t kMaxSectorEdDim = 650000;
+
     FermionicCampsCpp(
         const std::string& family,
         int n_sites,
@@ -367,14 +382,25 @@ public:
         double hz,
         int n_up,
         int n_down,
-        int n_elec
+        int n_elec,
+        int l1 = -1,
+        int l2 = -1,
+        int periodic_x_opt = -1,
+        int periodic_y_opt = -1,
+        double t_perp = std::numeric_limits<double>::quiet_NaN()
     )
         : family_(family),
-          n_sites_(n_sites),
-          periodic_(periodic),
-          spinful_(family == "hubbard_1d"),
-          P_((family == "hubbard_1d") ? (2 * n_sites) : n_sites),
+          is_2d_(family == "hubbard_2d"),
+          lx_((family == "hubbard_2d") ? ((l1 > 0) ? l1 : std::max(2, n_sites / 2)) : n_sites),
+          ly_((family == "hubbard_2d") ? ((l2 > 0) ? l2 : 2) : 1),
+          n_sites_((family == "hubbard_2d") ? (lx_ * ly_) : n_sites),
+          periodic_x_((periodic_x_opt >= 0) ? (periodic_x_opt != 0) : periodic),
+          periodic_y_((family == "hubbard_2d") ? ((periodic_y_opt >= 0) ? (periodic_y_opt != 0) : periodic) : false),
+          periodic_(periodic_x_),
+          spinful_(family == "hubbard_1d" || family == "hubbard_2d"),
+          P_((family == "hubbard_1d" || family == "hubbard_2d") ? (2 * n_sites_) : n_sites_),
           t_(t),
+          t_perp_((family == "hubbard_2d") ? (std::isnan(t_perp) ? t : t_perp) : 0.0),
           t_prime_(t_prime),
           U_(U),
           V_(V),
@@ -383,8 +409,13 @@ public:
           h_phys_(P_),
           h_pen_(P_),
           corr_pauli_table_(P_) {
-        if (family_ != "hubbard_1d" && family_ != "tv_chain_1d") {
-            throw std::invalid_argument("FermionicCampsCpp family must be 'hubbard_1d' or 'tv_chain_1d'");
+        if (family_ != "hubbard_1d" && family_ != "hubbard_2d" && family_ != "tv_chain_1d") {
+            throw std::invalid_argument(
+                "FermionicCampsCpp family must be 'hubbard_1d', 'hubbard_2d', or 'tv_chain_1d'"
+            );
+        }
+        if (is_2d_ && (lx_ < 2 || ly_ < 2)) {
+            throw std::invalid_argument("FermionicCampsCpp hubbard_2d requires l1 >= 2 and l2 >= 2");
         }
         if (n_sites_ < 2 || P_ > 256) {
             throw std::invalid_argument("FermionicCampsCpp requires n_sites >= 2 and P <= 256");
@@ -408,29 +439,115 @@ public:
             sector_dim_ = binom_i64_(n_sites_, n_elec_);
         }
 
-        // Build NN and NNN spatial bonds (matching src/equipoise/fermion.py exactly)
-        if (n_sites_ == 2) {
-            nn_bonds_.push_back({0, 1});
+        // Build spatial bonds & 2D pair geometry (matching src/equipoise/fermion.py bit-for-bit)
+        if (is_2d_) {
+            const bool per_x = periodic_x_ && lx_ >= 3;
+            const bool per_y = periodic_y_ && ly_ >= 3;
+            const int x_lim = per_x ? lx_ : (lx_ - 1);
+            const int y_lim = per_y ? ly_ : (ly_ - 1);
+
+            for (int x = 0; x < x_lim; ++x) {
+                const int xn = (x + 1) % lx_;
+                for (int y = 0; y < ly_; ++y) {
+                    leg_bonds_.push_back({x * ly_ + y, xn * ly_ + y});
+                }
+            }
+            for (int x = 0; x < lx_; ++x) {
+                for (int y = 0; y < y_lim; ++y) {
+                    const int yn = (y + 1) % ly_;
+                    rung_bonds_.push_back({x * ly_ + y, x * ly_ + yn});
+                }
+            }
+            nn_bonds_ = leg_bonds_;
+            nn_bonds_.insert(nn_bonds_.end(), rung_bonds_.begin(), rung_bonds_.end());
+
+            for (int x = 0; x < x_lim; ++x) {
+                const int xn = (x + 1) % lx_;
+                for (int y = 0; y < y_lim; ++y) {
+                    const int yn = (y + 1) % ly_;
+                    nnn_bonds_.push_back({x * ly_ + y, xn * ly_ + yn});
+                    nnn_bonds_.push_back({x * ly_ + yn, xn * ly_ + y});
+                }
+            }
+
+            const int max_rx = per_x ? ((lx_ / 2) + 1) : lx_;
+            for (int r = 0; r < max_rx; ++r) {
+                const int x0_lim = per_x ? lx_ : (lx_ - r);
+                auto& sp_vec = site_pairs_2d_[r];
+                auto& rp_vec = rung_pairs_2d_[r];
+                for (int x0 = 0; x0 < x0_lim; ++x0) {
+                    const int x1 = (x0 + r) % lx_;
+                    for (int y = 0; y < ly_; ++y) {
+                        sp_vec.push_back({x0 * ly_ + y, x1 * ly_ + y});
+                    }
+                    for (int y = 0; y < y_lim; ++y) {
+                        const int yn = (y + 1) % ly_;
+                        rp_vec.push_back({{x0 * ly_ + y, x0 * ly_ + yn}, {x1 * ly_ + y, x1 * ly_ + yn}});
+                    }
+                }
+            }
+
+            const int max_r_leg = (per_x && x_lim >= 3) ? ((x_lim / 2) + 1) : x_lim;
+            for (int r = 0; r < max_r_leg; ++r) {
+                const int xb_lim = per_x ? x_lim : (x_lim - r);
+                auto& lp_vec = leg_pairs_2d_[r];
+                for (int x0 = 0; x0 < xb_lim; ++x0) {
+                    const int x1 = (x0 + r) % lx_;
+                    const int x0n = (x0 + 1) % lx_;
+                    const int x1n = (x1 + 1) % lx_;
+                    for (int y = 0; y < ly_; ++y) {
+                        lp_vec.push_back({{x0 * ly_ + y, x0n * ly_ + y}, {x1 * ly_ + y, x1n * ly_ + y}});
+                    }
+                }
+            }
+
+            const int max_rc = per_x ? std::min(lx_ - 2, lx_ / 2) : std::max(0, lx_ - 2);
+            for (int r = 1; r <= max_rc; ++r) {
+                const int xc_lim = per_x ? lx_ : (lx_ - 1 - r);
+                auto& cp_vec = cross_pairs_2d_[r];
+                for (int x0 = 0; x0 < xc_lim; ++x0) {
+                    for (int yr = 0; yr < y_lim; ++yr) {
+                        const int yrn = (yr + 1) % ly_;
+                        const std::vector<int> co_legs = (yr == yrn) ? std::vector<int>{yr} : std::vector<int>{yr, yrn};
+                        const int xl = (x0 + r) % lx_;
+                        const int xln = (xl + 1) % lx_;
+                        const std::pair<int, int> b_rung_0{x0 * ly_ + yr, x0 * ly_ + yrn};
+                        for (int yl : co_legs) {
+                            cp_vec.push_back({b_rung_0, {xl * ly_ + yl, xln * ly_ + yl}});
+                        }
+                        const int x0n = (x0 + 1) % lx_;
+                        const int xr = (x0 + 1 + r) % lx_;
+                        const std::pair<int, int> b_rung_r{xr * ly_ + yr, xr * ly_ + yrn};
+                        for (int yl : co_legs) {
+                            cp_vec.push_back({{x0 * ly_ + yl, x0n * ly_ + yl}, b_rung_r});
+                        }
+                    }
+                }
+            }
         } else {
-            const int lim1 = periodic_ ? n_sites_ : (n_sites_ - 1);
-            for (int i = 0; i < lim1; ++i) nn_bonds_.push_back({i, (i + 1) % n_sites_});
-        }
-        if (n_sites_ >= 3) {
-            if (n_sites_ == 4 && periodic_) {
-                nnn_bonds_.push_back({0, 2});
-                nnn_bonds_.push_back({1, 3});
+            if (n_sites_ == 2) {
+                nn_bonds_.push_back({0, 1});
             } else {
-                const int lim2 = (periodic_ && n_sites_ >= 5) ? n_sites_ : (n_sites_ - 2);
-                for (int i = 0; i < lim2; ++i) nnn_bonds_.push_back({i, (i + 2) % n_sites_});
+                const int lim1 = periodic_ ? n_sites_ : (n_sites_ - 1);
+                for (int i = 0; i < lim1; ++i) nn_bonds_.push_back({i, (i + 1) % n_sites_});
+            }
+            if (n_sites_ >= 3) {
+                if (n_sites_ == 4 && periodic_) {
+                    nnn_bonds_.push_back({0, 2});
+                    nnn_bonds_.push_back({1, 3});
+                } else {
+                    const int lim2 = (periodic_ && n_sites_ >= 5) ? n_sites_ : (n_sites_ - 2);
+                    for (int i = 0; i < lim2; ++i) nnn_bonds_.push_back({i, (i + 2) % n_sites_});
+                }
             }
         }
-
-        build_hamiltonians_();
-        build_correlation_catalog_();
     }
 
     int num_sites() const noexcept { return n_sites_; }
     int num_modes() const noexcept { return P_; }
+    int lx() const noexcept { return lx_; }
+    int ly() const noexcept { return ly_; }
+    bool is_2d() const noexcept { return is_2d_; }
     int64_t sector_dimension() const noexcept { return sector_dim_; }
     bool is_spinful() const noexcept { return spinful_; }
     int target_fermion_parity() const noexcept { return (n_elec_ & 1) ? -1 : 1; }
@@ -440,7 +557,7 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Matrix-Free Canonical Sector-Projected Lanczos ED (dim <= 300,000)
+    // Matrix-Free Canonical Sector-Projected Lanczos ED (dim <= 650,000)
     // ------------------------------------------------------------------------
     FermionicObservablesCpp exact_sector_ed(
         bool compute_gap = true,
@@ -450,14 +567,15 @@ public:
         uint64_t seed = 42ULL
     ) const {
         const auto t_start = std::chrono::steady_clock::now();
-        if (sector_dim_ > 300000) {
-            throw std::invalid_argument("Canonical sector dimension exceeds 300,000 ED guardrail");
+        if (sector_dim_ > kMaxSectorEdDim) {
+            throw std::invalid_argument("Canonical sector dimension exceeds 650,000 ED guardrail");
         }
         using cd = std::complex<double>;
         const int dim = static_cast<int>(sector_dim_);
 
         FermionicObservablesCpp obs;
         obs.spinful = spinful_;
+        obs.is_2d = is_2d_;
         obs.sector_dimension = sector_dim_;
         obs.fermion_parity = static_cast<double>(target_fermion_parity());
         obs.fermion_parity_error = 0.0;
@@ -465,68 +583,101 @@ public:
         obs.hole_doping = hole_doping();
 
         if (spinful_) {
-            const auto u_masks = enumerate_bitmasks_(n_sites_, n_up_);
-            const auto d_masks = enumerate_bitmasks_(n_sites_, n_down_);
-            const int nu = static_cast<int>(u_masks.size());
-            const int nd = static_cast<int>(d_masks.size());
-            std::unordered_map<uint32_t, int> u_map, d_map;
-            u_map.reserve(static_cast<size_t>(nu * 2));
-            d_map.reserve(static_cast<size_t>(nd * 2));
-            for (int i = 0; i < nu; ++i) u_map[u_masks[static_cast<size_t>(i)]] = i;
-            for (int i = 0; i < nd; ++i) d_map[d_masks[static_cast<size_t>(i)]] = i;
+            auto solve_spinful_subsector = [&](int nu_cnt,
+                                               int nd_cnt,
+                                               bool want_gap,
+                                               uint64_t sub_seed,
+                                               std::vector<uint32_t>* out_um,
+                                               std::vector<uint32_t>* out_dm,
+                                               std::unordered_map<uint32_t, int>* out_umap,
+                                               std::unordered_map<uint32_t, int>* out_dmap)
+                -> std::tuple<double, double, Eigen::VectorXd> {
+                auto um = enumerate_bitmasks_(n_sites_, nu_cnt);
+                auto dm = enumerate_bitmasks_(n_sites_, nd_cnt);
+                const int nu_loc = static_cast<int>(um.size());
+                const int nd_loc = static_cast<int>(dm.size());
+                const int dim_loc = nu_loc * nd_loc;
+                std::unordered_map<uint32_t, int> umap, dmap;
+                umap.reserve(static_cast<size_t>(nu_loc * 2));
+                dmap.reserve(static_cast<size_t>(nd_loc * 2));
+                for (int i = 0; i < nu_loc; ++i) umap[um[static_cast<size_t>(i)]] = i;
+                for (int i = 0; i < nd_loc; ++i) dmap[dm[static_cast<size_t>(i)]] = i;
 
-            const auto u_hops = build_spinless_hop_transitions_(u_masks, u_map);
-            const auto d_hops = build_spinless_hop_transitions_(d_masks, d_map);
+                const auto u_hops = build_spinless_hop_transitions_(um, umap);
+                const auto d_hops = build_spinless_hop_transitions_(dm, dmap);
 
-            // Diagonal interaction vector (nu * nd, row-major: idx = iu * nd + id)
-            Eigen::VectorXd diag_pot = Eigen::VectorXd::Zero(dim);
-            for (int iu = 0; iu < nu; ++iu) {
-                const uint32_t mu = u_masks[static_cast<size_t>(iu)];
-                for (int id = 0; id < nd; ++id) {
-                    const uint32_t md = d_masks[static_cast<size_t>(id)];
-                    double v_d = 0.0;
-                    if (std::abs(U_) > 1e-15) {
-                        v_d += U_ * static_cast<double>(std::popcount(mu & md));
+                Eigen::VectorXd diag_pot = Eigen::VectorXd::Zero(dim_loc);
+                for (int iu = 0; iu < nu_loc; ++iu) {
+                    const uint32_t mu = um[static_cast<size_t>(iu)];
+                    for (int id = 0; id < nd_loc; ++id) {
+                        const uint32_t md = dm[static_cast<size_t>(id)];
+                        double v_d = 0.0;
+                        if (std::abs(U_) > 1e-15) {
+                            v_d += U_ * static_cast<double>(std::popcount(mu & md));
+                        }
+                        if (std::abs(hz_) > 1e-15) {
+                            v_d -= 0.5 * hz_ * static_cast<double>(nu_cnt - nd_cnt);
+                        }
+                        if (std::abs(V_) > 1e-15) {
+                            for (const auto& [b0, b1] : nn_bonds_) {
+                                const int ni = ((mu >> b0) & 1U) + ((md >> b0) & 1U);
+                                const int nj = ((mu >> b1) & 1U) + ((md >> b1) & 1U);
+                                v_d += V_ * static_cast<double>(ni * nj);
+                            }
+                        }
+                        diag_pot(iu * nd_loc + id) = v_d;
                     }
-                    if (std::abs(hz_) > 1e-15) {
-                        v_d -= 0.5 * hz_ * static_cast<double>(n_up_ - n_down_);
-                    }
-                    if (std::abs(V_) > 1e-15) {
-                        for (const auto& [b0, b1] : nn_bonds_) {
-                            const int ni = ((mu >> b0) & 1U) + ((md >> b0) & 1U);
-                            const int nj = ((mu >> b1) & 1U) + ((md >> b1) & 1U);
-                            v_d += V_ * static_cast<double>(ni * nj);
+                }
+
+                auto apply_h = [&](const Eigen::VectorXd& vin, Eigen::VectorXd& vout) {
+                    vout.noalias() = diag_pot.cwiseProduct(vin);
+                    const double* vp = vin.data();
+                    double* op = vout.data();
+                    for (const auto& h : u_hops) {
+                        const double* src_row = vp + h.src * nd_loc;
+                        double* dst_row = op + h.dst * nd_loc;
+                        for (int id = 0; id < nd_loc; ++id) {
+                            dst_row[id] += h.amp * src_row[id];
                         }
                     }
-                    diag_pot(iu * nd + id) = v_d;
-                }
-            }
+                    for (const auto& h : d_hops) {
+                        for (int iu = 0; iu < nu_loc; ++iu) {
+                            op[iu * nd_loc + h.dst] += h.amp * vp[iu * nd_loc + h.src];
+                        }
+                    }
+                };
 
-            auto apply_h = [&](const Eigen::VectorXd& vin, Eigen::VectorXd& vout) {
-                vout.noalias() = diag_pot.cwiseProduct(vin);
-                const double* vp = vin.data();
-                double* op = vout.data();
-                for (const auto& h : u_hops) {
-                    const double* src_row = vp + h.src * nd;
-                    double* dst_row = op + h.dst * nd;
-                    for (int id = 0; id < nd; ++id) {
-                        dst_row[id] += h.amp * src_row[id];
-                    }
-                }
-                for (const auto& h : d_hops) {
-                    for (int iu = 0; iu < nu; ++iu) {
-                        op[iu * nd + h.dst] += h.amp * vp[iu * nd + h.src];
-                    }
-                }
+                auto res_sub = solve_real_sector_eigenproblem_(apply_h, dim_loc, want_gap, max_iter, tol, sub_seed);
+                if (out_um) *out_um = std::move(um);
+                if (out_dm) *out_dm = std::move(dm);
+                if (out_umap) *out_umap = std::move(umap);
+                if (out_dmap) *out_dmap = std::move(dmap);
+                return res_sub;
             };
 
-            auto [e0, gap_val, psi_sec] = solve_real_sector_eigenproblem_(
-                apply_h, dim, compute_gap, max_iter, tol, seed
+            std::vector<uint32_t> u_masks, d_masks;
+            std::unordered_map<uint32_t, int> u_map, d_map;
+            auto [e0, gap_val, psi_sec] = solve_spinful_subsector(
+                n_up_, n_down_, compute_gap, seed, &u_masks, &d_masks, &u_map, &d_map
             );
+            const int nu = static_cast<int>(u_masks.size());
+            const int nd = static_cast<int>(d_masks.size());
             obs.energy = e0;
             obs.energy_per_site = e0 / static_cast<double>(n_sites_);
             obs.energy_per_spin = e0 / static_cast<double>(P_);
             obs.gap = gap_val;
+
+            if (is_2d_ && compute_gap && n_up_ == n_down_ && n_up_ > 0 && n_up_ < n_sites_ && std::abs(hz_) < 1e-14) {
+                const int64_t dim_s1 = binom_i64_(n_sites_, n_up_ + 1) * binom_i64_(n_sites_, n_down_ - 1);
+                if (dim_s1 <= 120000) {
+                    auto [e0_s1, _g1, _p1] = solve_spinful_subsector(
+                        n_up_ + 1, n_down_ - 1, false, seed + 17ULL, nullptr, nullptr, nullptr, nullptr
+                    );
+                    (void)_g1;
+                    (void)_p1;
+                    obs.spin_gap = std::max(0.0, e0_s1 - e0);
+                }
+            }
 
             // Exact fermion-swap sign (-1)^{sum_{i < j} d_i u_j} into site-interleaved ordering
             Eigen::MatrixXd psi_signed(nu, nd);
@@ -731,6 +882,7 @@ public:
         int magic_samples = 2048
     ) const {
         const auto t_start = std::chrono::steady_clock::now();
+        ensure_pauli_tables_built_();
         const int nt = std::max(1, n_trials);
         std::vector<IncumbentState> trials(static_cast<size_t>(nt));
 
@@ -805,7 +957,12 @@ public:
         bool compute_variance = true,
         bool compute_magic = false,
         int magic_samples = 2048,
-        uint64_t seed = 42ULL
+        uint64_t seed = 42ULL,
+        int l1 = -1,
+        int l2 = -1,
+        int periodic_x_opt = -1,
+        int periodic_y_opt = -1,
+        double base_t_perp = std::numeric_limits<double>::quiet_NaN()
     ) {
         using NodeT = CampsFieldStmNode;
         using Shot = Transactional::Snapshot<NodeT>;
@@ -827,18 +984,22 @@ public:
 
         for (int i = 0; i < n_pts; ++i) {
             double u_v = base_U, v_v = base_V, vp_v = base_V_prime, t_v = t, tp_v = t_prime, hz_v = hz;
+            double tperp_v = base_t_perp;
             const double pv = values(i);
             if (param_name == "U") u_v = pv;
             else if (param_name == "V") v_v = pv;
             else if (param_name == "V_prime" || param_name == "V'") vp_v = pv;
             else if (param_name == "t") t_v = pv;
+            else if (param_name == "t_perp") tperp_v = pv;
             else if (param_name == "t_prime" || param_name == "t'") tp_v = pv;
             else if (param_name == "hz") hz_v = pv;
             else throw std::invalid_argument("Unsupported scan_interaction_stm parameter: " + param_name);
 
             models.emplace_back(std::make_unique<FermionicCampsCpp>(
-                family, n_sites, periodic, t_v, tp_v, u_v, v_v, vp_v, hz_v, n_up, n_down, n_elec
+                family, n_sites, periodic, t_v, tp_v, u_v, v_v, vp_v, hz_v, n_up, n_down, n_elec,
+                l1, l2, periodic_x_opt, periodic_y_opt, tperp_v
             ));
+            models.back()->ensure_pauli_tables_built_();
             stm_nodes[static_cast<size_t>(i)].reset(NodeT::create<NodeT>());
         }
 
@@ -1037,23 +1198,45 @@ private:
     };
 
     std::string family_;
+    bool is_2d_ = false;
+    int lx_ = 1;
+    int ly_ = 1;
     int n_sites_;
+    bool periodic_x_ = false;
+    bool periodic_y_ = false;
     bool periodic_;
     bool spinful_;
     int P_;
-    double t_, t_prime_, U_, V_, V_prime_, hz_;
+    double t_, t_perp_, t_prime_, U_, V_, V_prime_, hz_;
     int n_up_ = 0;
     int n_down_ = 0;
     int n_elec_ = 0;
     int64_t sector_dim_ = 0;
 
+    std::vector<std::pair<int, int>> leg_bonds_;
+    std::vector<std::pair<int, int>> rung_bonds_;
     std::vector<std::pair<int, int>> nn_bonds_;
     std::vector<std::pair<int, int>> nnn_bonds_;
+
+    using BondPair = std::pair<std::pair<int, int>, std::pair<int, int>>;
+    std::map<int, std::vector<std::pair<int, int>>> site_pairs_2d_;
+    std::map<int, std::vector<BondPair>> rung_pairs_2d_;
+    std::map<int, std::vector<BondPair>> leg_pairs_2d_;
+    std::map<int, std::vector<BondPair>> cross_pairs_2d_;
 
     double c_phys_ = 0.0;
     BitPackedPauliSumCpp h_phys_;
     double c_pen_ = 0.0;
     BitPackedPauliSumCpp h_pen_;
+    mutable std::once_flag pauli_tables_once_;
+
+    void ensure_pauli_tables_built_() const {
+        std::call_once(pauli_tables_once_, [this]() {
+            auto* self = const_cast<FermionicCampsCpp*>(this);
+            self->build_hamiltonians_();
+            self->build_correlation_catalog_();
+        });
+    }
 
     // Batched correlation Pauli table & row linear combinations
     BitPackedPauliSumCpp corr_pauli_table_;
@@ -1066,6 +1249,8 @@ private:
     std::map<std::pair<int, int>, int> g_sl_rows_;
     std::map<int, std::vector<std::tuple<int, int, int>>> swave_rows_;
     std::map<int, std::vector<BondSingletCatalogEntry>> bond_singlet_rows_;
+    std::map<int, std::vector<BondSingletCatalogEntry>> leg_singlet_rows_;
+    std::map<int, std::vector<BondSingletCatalogEntry>> cross_singlet_rows_;
     std::map<int, std::vector<PairRowCatalogEntry>> bond_triplet_rows_;
     std::map<int, std::vector<PairRowCatalogEntry>> pwave_sl_rows_;
 
@@ -1106,8 +1291,17 @@ private:
         std::vector<HopTransition> out;
         if (masks.empty()) return out;
         std::vector<std::tuple<int, int, double>> hop_bonds;
-        if (std::abs(t_) > 1e-15) {
-            for (const auto& [i, j] : nn_bonds_) hop_bonds.emplace_back(i, j, t_);
+        if (is_2d_) {
+            if (std::abs(t_) > 1e-15) {
+                for (const auto& [i, j] : leg_bonds_) hop_bonds.emplace_back(i, j, t_);
+            }
+            if (std::abs(t_perp_) > 1e-15) {
+                for (const auto& [i, j] : rung_bonds_) hop_bonds.emplace_back(i, j, t_perp_);
+            }
+        } else {
+            if (std::abs(t_) > 1e-15) {
+                for (const auto& [i, j] : nn_bonds_) hop_bonds.emplace_back(i, j, t_);
+            }
         }
         if (std::abs(t_prime_) > 1e-15) {
             for (const auto& [i, j] : nnn_bonds_) hop_bonds.emplace_back(i, j, t_prime_);
@@ -1400,7 +1594,155 @@ private:
             return total;
         };
 
-        // 1. On-site s-wave singlet pair correlations + density & spin_zz correlations
+        auto eval_singlet_pair_vec = [&](const std::vector<BondPair>& plist) -> std::pair<double, double> {
+            if (plist.empty()) return {0.0, 0.0};
+            double ra = 0.0, ca = 0.0;
+            for (const auto& [b0, b1] : plist) {
+                const auto [i0, i1] = b0;
+                const auto [j0, j1] = b1;
+                const double rv_bs = 0.5 * (eval_up_dn_product(j1, i1, j0, i0) + eval_up_dn_product(j0, i0, j1, i1) +
+                                            eval_up_dn_product(j1, i0, j0, i1) + eval_up_dn_product(j0, i1, j1, i0));
+                const double disc_bs = 0.5 * (g_up(j1, i1) * g_dn(j0, i0) + g_dn(j1, i0) * g_up(j0, i1) +
+                                              g_up(j1, i0) * g_dn(j0, i1) + g_dn(j1, i1) * g_up(j0, i0));
+                ra += rv_bs;
+                ca += (rv_bs - disc_bs);
+            }
+            const double inv = 1.0 / static_cast<double>(plist.size());
+            return {ra * inv, ca * inv};
+        };
+
+        auto eval_triplet_pair_vec = [&](const std::vector<BondPair>& plist) -> std::pair<double, double> {
+            if (plist.empty()) return {0.0, 0.0};
+            double ra = 0.0, ca = 0.0;
+            for (const auto& [b0, b1] : plist) {
+                const auto [i0, i1] = b0;
+                const auto [j0, j1] = b1;
+                double rv_tp = 0.0;
+                if (i0 != i1 && j0 != j1) {
+                    for (int iu = 0; iu < nu; ++iu) {
+                        const uint32_t m0 = u_masks[static_cast<size_t>(iu)];
+                        if (!(((m0 >> i0) & 1U) && ((m0 >> i1) & 1U))) continue;
+                        const double s1 = (std::popcount(m0 & ((uint32_t{1} << i0) - 1U)) & 1) ? -1.0 : 1.0;
+                        const uint32_t m1 = m0 ^ (uint32_t{1} << i0);
+                        const double s2 = (std::popcount(m1 & ((uint32_t{1} << i1) - 1U)) & 1) ? -1.0 : 1.0;
+                        const uint32_t m2 = m1 ^ (uint32_t{1} << i1);
+                        if (((m2 >> j1) & 1U) || ((m2 >> j0) & 1U)) continue;
+                        const double s3 = (std::popcount(m2 & ((uint32_t{1} << j1) - 1U)) & 1) ? -1.0 : 1.0;
+                        const uint32_t m3 = m2 | (uint32_t{1} << j1);
+                        const double s4 = (std::popcount(m3 & ((uint32_t{1} << j0) - 1U)) & 1) ? -1.0 : 1.0;
+                        const uint32_t m4 = m3 | (uint32_t{1} << j0);
+                        const auto it = u_map.find(m4);
+                        if (it != u_map.end()) {
+                            rv_tp += (s1 * s2 * s3 * s4) * psi_mat.row(it->second).dot(psi_mat.row(iu));
+                        }
+                    }
+                }
+                const double disc_tp = g_up(j0, i0) * g_up(j1, i1) - g_up(j0, i1) * g_up(j1, i0);
+                ra += rv_tp;
+                ca += (rv_tp - disc_tp);
+            }
+            const double inv = 1.0 / static_cast<double>(plist.size());
+            return {ra * inv, ca * inv};
+        };
+
+        auto site_dens_sz = [&](int i, int j) -> std::pair<double, double> {
+            const double ni = n_up_s[static_cast<size_t>(i)] + n_dn_s[static_cast<size_t>(i)];
+            const double nj = n_up_s[static_cast<size_t>(j)] + n_dn_s[static_cast<size_t>(j)];
+            const double ninj = n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j)] +
+                                n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j + 1)] +
+                                n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j)] +
+                                n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j + 1)];
+            const double sisj = 0.25 * (n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j)] -
+                                        n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j + 1)] -
+                                        n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j)] +
+                                        n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j + 1)]);
+            return {ninj - ni * nj, sisj};
+        };
+
+        if (is_2d_) {
+            const int n_sw = static_cast<int>(site_pairs_2d_.size());
+            obs.pair_distances.resize(static_cast<size_t>(n_sw));
+            obs.density_distances.resize(static_cast<size_t>(n_sw));
+            obs.pair_swave_raw = Eigen::VectorXd::Zero(n_sw);
+            obs.pair_swave_conn = Eigen::VectorXd::Zero(n_sw);
+            obs.density_corr_conn = Eigen::VectorXd::Zero(n_sw);
+            obs.spin_zz_corr = Eigen::VectorXd::Zero(n_sw);
+
+            int rp = 0;
+            for (const auto& [r, sp_list] : site_pairs_2d_) {
+                obs.pair_distances[static_cast<size_t>(rp)] = r;
+                obs.density_distances[static_cast<size_t>(rp)] = r;
+                double sw_r_acc = 0.0, sw_c_acc = 0.0, dc_acc = 0.0, sz_acc = 0.0;
+                for (const auto& [i, j] : sp_list) {
+                    const double rv = eval_up_dn_product(j, i, j, i);
+                    const double disc = g_up(j, i) * g_dn(j, i);
+                    sw_r_acc += rv;
+                    sw_c_acc += (rv - disc);
+                    const auto [dij, sij] = site_dens_sz(i, j);
+                    dc_acc += dij;
+                    sz_acc += sij;
+                }
+                const double inv = 1.0 / static_cast<double>(sp_list.size());
+                obs.pair_swave_raw(rp) = sw_r_acc * inv;
+                obs.pair_swave_conn(rp) = sw_c_acc * inv;
+                obs.density_corr_conn(rp) = dc_acc * inv;
+                obs.spin_zz_corr(rp) = sz_acc * inv;
+                ++rp;
+            }
+
+            const int n_rg = static_cast<int>(rung_pairs_2d_.size());
+            obs.bond_pair_distances.resize(static_cast<size_t>(n_rg));
+            obs.pair_bond_singlet_raw = Eigen::VectorXd::Zero(n_rg);
+            obs.pair_bond_singlet_conn = Eigen::VectorXd::Zero(n_rg);
+            obs.pair_triplet_pwave_raw = Eigen::VectorXd::Zero(n_rg);
+            obs.pair_triplet_pwave_conn = Eigen::VectorXd::Zero(n_rg);
+            int r_rg = 0;
+            for (const auto& [r, rg_list] : rung_pairs_2d_) {
+                obs.bond_pair_distances[static_cast<size_t>(r_rg)] = r;
+                const auto [bra, bca] = eval_singlet_pair_vec(rg_list);
+                const auto [tra, tca] = eval_triplet_pair_vec(rg_list);
+                obs.pair_bond_singlet_raw(r_rg) = bra;
+                obs.pair_bond_singlet_conn(r_rg) = bca;
+                obs.pair_triplet_pwave_raw(r_rg) = tra;
+                obs.pair_triplet_pwave_conn(r_rg) = tca;
+                ++r_rg;
+            }
+
+            const int n_lg = static_cast<int>(leg_pairs_2d_.size());
+            obs.leg_pair_distances.resize(static_cast<size_t>(n_lg));
+            obs.pair_leg_singlet_raw = Eigen::VectorXd::Zero(n_lg);
+            obs.pair_leg_singlet_conn = Eigen::VectorXd::Zero(n_lg);
+            int r_lg = 0;
+            for (const auto& [r, lg_list] : leg_pairs_2d_) {
+                obs.leg_pair_distances[static_cast<size_t>(r_lg)] = r;
+                const auto [lra, lca] = eval_singlet_pair_vec(lg_list);
+                obs.pair_leg_singlet_raw(r_lg) = lra;
+                obs.pair_leg_singlet_conn(r_lg) = lca;
+                ++r_lg;
+            }
+
+            const int n_cr = static_cast<int>(cross_pairs_2d_.size());
+            obs.cross_pair_distances.resize(static_cast<size_t>(n_cr));
+            obs.pair_rung_leg_cross_raw = Eigen::VectorXd::Zero(n_cr);
+            obs.pair_rung_leg_cross_conn = Eigen::VectorXd::Zero(n_cr);
+            int r_cr = 0;
+            for (const auto& [r, cr_list] : cross_pairs_2d_) {
+                obs.cross_pair_distances[static_cast<size_t>(r_cr)] = r;
+                const auto [cra, cca] = eval_singlet_pair_vec(cr_list);
+                obs.pair_rung_leg_cross_raw(r_cr) = cra;
+                obs.pair_rung_leg_cross_conn(r_cr) = cca;
+                ++r_cr;
+            }
+
+            double rsz_sum = 0.0;
+            for (const auto& [i, j] : rung_bonds_) rsz_sum += site_dens_sz(i, j).second;
+            obs.mean_rung_sz_corr = rung_bonds_.empty() ? 0.0 : (rsz_sum / static_cast<double>(rung_bonds_.size()));
+
+            finalize_dominant_pairing_channel_(obs);
+            return;
+        }
+
+        // 1D Hubbard: On-site s-wave singlet pair correlations + density & spin_zz correlations
         const int max_r = periodic_ ? ((L / 2) + 1) : L;
         obs.pair_distances.resize(static_cast<size_t>(max_r));
         obs.density_distances.resize(static_cast<size_t>(max_r));
@@ -1420,19 +1762,9 @@ private:
                 const double disc = g_up(j, i) * g_dn(j, i);
                 sw_r_acc += rv;
                 sw_c_acc += (rv - disc);
-
-                const double ni = n_up_s[static_cast<size_t>(i)] + n_dn_s[static_cast<size_t>(i)];
-                const double nj = n_up_s[static_cast<size_t>(j)] + n_dn_s[static_cast<size_t>(j)];
-                const double ninj = n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j)] +
-                                    n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j + 1)] +
-                                    n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j)] +
-                                    n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j + 1)];
-                const double sisj = 0.25 * (n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j)] -
-                                            n2_mat[static_cast<size_t>(2 * i)][static_cast<size_t>(2 * j + 1)] -
-                                            n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j)] +
-                                            n2_mat[static_cast<size_t>(2 * i + 1)][static_cast<size_t>(2 * j + 1)]);
-                dc_acc += (ninj - ni * nj);
-                sz_acc += sisj;
+                const auto [dij, sij] = site_dens_sz(i, j);
+                dc_acc += dij;
+                sz_acc += sij;
             }
             const double inv_cnt = 1.0 / static_cast<double>(i_lim);
             obs.pair_swave_raw(r) = sw_r_acc * inv_cnt;
@@ -1441,7 +1773,6 @@ private:
             obs.spin_zz_corr(r) = sz_acc * inv_cnt;
         }
 
-        // 2. Bond-singlet & bond-triplet p-wave pair correlations
         const int nb = static_cast<int>(nn_bonds_.size());
         const int max_rb = (periodic_ && nb >= 3) ? ((nb / 2) + 1) : nb;
         obs.bond_pair_distances.resize(static_cast<size_t>(max_rb));
@@ -1453,48 +1784,17 @@ private:
         for (int r = 0; r < max_rb; ++r) {
             obs.bond_pair_distances[static_cast<size_t>(r)] = r;
             const int b_lim = periodic_ ? nb : (nb - r);
-            double bs_ra = 0.0, bs_ca = 0.0, tp_ra = 0.0, tp_ca = 0.0;
+            std::vector<BondPair> plist;
+            plist.reserve(static_cast<size_t>(b_lim));
             for (int b0 = 0; b0 < b_lim; ++b0) {
-                const auto [i0, i1] = nn_bonds_[static_cast<size_t>(b0)];
-                const auto [j0, j1] = nn_bonds_[static_cast<size_t>((b0 + r) % nb)];
-
-                // Bond singlet: 0.5 * [ (u:j1<-i1)(d:j0<-i0) + (u:j0<-i0)(d:j1<-i1)
-                //                     + (u:j1<-i0)(d:j0<-i1) + (u:j0<-i1)(d:j1<-i0) ]
-                const double rv_bs = 0.5 * (eval_up_dn_product(j1, i1, j0, i0) + eval_up_dn_product(j0, i0, j1, i1) +
-                                            eval_up_dn_product(j1, i0, j0, i1) + eval_up_dn_product(j0, i1, j1, i0));
-                const double disc_bs = 0.5 * (g_up(j1, i1) * g_dn(j0, i0) + g_dn(j1, i0) * g_up(j0, i1) +
-                                              g_up(j1, i0) * g_dn(j0, i1) + g_dn(j1, i1) * g_up(j0, i0));
-                bs_ra += rv_bs;
-                bs_ca += (rv_bs - disc_bs);
-
-                // Bond triplet p-wave (up-up): <c_{j0,u}^dag c_{j1,u}^dag c_{i1,u} c_{i0,u}>
-                double rv_tp = 0.0;
-                for (int iu = 0; iu < nu; ++iu) {
-                    const uint32_t m0 = u_masks[static_cast<size_t>(iu)];
-                    if (!(((m0 >> i0) & 1U) && ((m0 >> i1) & 1U))) continue;
-                    const double s1 = (std::popcount(m0 & ((uint32_t{1} << i0) - 1U)) & 1) ? -1.0 : 1.0;
-                    const uint32_t m1 = m0 ^ (uint32_t{1} << i0);
-                    const double s2 = (std::popcount(m1 & ((uint32_t{1} << i1) - 1U)) & 1) ? -1.0 : 1.0;
-                    const uint32_t m2 = m1 ^ (uint32_t{1} << i1);
-                    if (((m2 >> j1) & 1U) || ((m2 >> j0) & 1U) || j0 == j1) continue;
-                    const double s3 = (std::popcount(m2 & ((uint32_t{1} << j1) - 1U)) & 1) ? -1.0 : 1.0;
-                    const uint32_t m3 = m2 | (uint32_t{1} << j1);
-                    const double s4 = (std::popcount(m3 & ((uint32_t{1} << j0) - 1U)) & 1) ? -1.0 : 1.0;
-                    const uint32_t m4 = m3 | (uint32_t{1} << j0);
-                    const auto it = u_map.find(m4);
-                    if (it != u_map.end()) {
-                        rv_tp += (s1 * s2 * s3 * s4) * psi_mat.row(it->second).dot(psi_mat.row(iu));
-                    }
-                }
-                const double disc_tp = g_up(j0, i0) * g_up(j1, i1) - g_up(j0, i1) * g_up(j1, i0);
-                tp_ra += rv_tp;
-                tp_ca += (rv_tp - disc_tp);
+                plist.push_back({nn_bonds_[static_cast<size_t>(b0)], nn_bonds_[static_cast<size_t>((b0 + r) % nb)]});
             }
-            const double inv_b = 1.0 / static_cast<double>(b_lim);
-            obs.pair_bond_singlet_raw(r) = bs_ra * inv_b;
-            obs.pair_bond_singlet_conn(r) = bs_ca * inv_b;
-            obs.pair_triplet_pwave_raw(r) = tp_ra * inv_b;
-            obs.pair_triplet_pwave_conn(r) = tp_ca * inv_b;
+            const auto [bra, bca] = eval_singlet_pair_vec(plist);
+            const auto [tra, tca] = eval_triplet_pair_vec(plist);
+            obs.pair_bond_singlet_raw(r) = bra;
+            obs.pair_bond_singlet_conn(r) = bca;
+            obs.pair_triplet_pwave_raw(r) = tra;
+            obs.pair_triplet_pwave_conn(r) = tca;
         }
 
         finalize_dominant_pairing_channel_(obs);
@@ -1609,6 +1909,45 @@ private:
     }
 
     static void finalize_dominant_pairing_channel_(FermionicObservablesCpp& obs) {
+        if (obs.is_2d) {
+            double s_sw = 0.0, s_rung = 0.0, s_leg = 0.0, s_cross = 0.0, s_tp = 0.0;
+            for (int r = 1; r < obs.pair_swave_conn.size(); ++r) s_sw += obs.pair_swave_conn(r);
+            for (int r = 1; r < obs.pair_bond_singlet_conn.size(); ++r) s_rung += obs.pair_bond_singlet_conn(r);
+            for (int r = 2; r < obs.pair_leg_singlet_conn.size(); ++r) s_leg += obs.pair_leg_singlet_conn(r);
+            for (int r = 0; r < obs.pair_rung_leg_cross_conn.size(); ++r) s_cross += obs.pair_rung_leg_cross_conn(r);
+            for (int r = 1; r < obs.pair_triplet_pwave_conn.size(); ++r) s_tp += obs.pair_triplet_pwave_conn(r);
+
+            obs.pair_swave_conn_nonlocal_sum = s_sw;
+            obs.pair_bond_singlet_conn_nonlocal_sum = s_rung;
+            obs.pair_leg_singlet_conn_nonlocal_sum = s_leg;
+            obs.pair_rung_leg_cross_conn_sum = s_cross;
+            obs.pair_triplet_pwave_conn_nonlocal_sum = s_tp;
+            obs.d_wave_sign_reversal_verified = (s_rung > 1e-4 && s_cross < -1e-4);
+
+            if (obs.d_wave_sign_reversal_verified && s_rung >= std::max({s_sw, s_tp, s_leg})) {
+                obs.dominant_pairing_candidate = "d_wave_rung_singlet";
+            } else {
+                std::string dom = "extended_s_wave_rung_singlet";
+                double best_v = s_rung;
+                if (s_leg > best_v) {
+                    best_v = s_leg;
+                    dom = "leg_bond_singlet";
+                }
+                if (s_sw > best_v) {
+                    best_v = s_sw;
+                    dom = "onsite_singlet_s_wave";
+                }
+                if (s_tp > best_v) {
+                    best_v = s_tp;
+                    dom = "rung_triplet_p_wave";
+                }
+                if (best_v <= 1e-4) {
+                    dom = "none_enhancing (repulsive / normal / Mott-SDW regime)";
+                }
+                obs.dominant_pairing_candidate = std::move(dom);
+            }
+            return;
+        }
         if (obs.spinful) {
             double s_sw = 0.0, s_bs = 0.0, s_tp = 0.0;
             for (int r = 1; r < obs.pair_swave_conn.size(); ++r) s_sw += obs.pair_swave_conn(r);
@@ -1659,17 +1998,30 @@ private:
         double c0 = 0.0;
 
         if (spinful_) {
-            for (const auto& [i, j] : nn_bonds_) {
+            std::vector<std::tuple<int, int, double>> hop_bonds;
+            if (is_2d_) {
                 if (std::abs(t_) > 1e-15) {
-                    for (int s = 0; s < 2; ++s) {
-                        auto [dc, dt] = fermion_monomial_hermitian_bitpacked_cpp(
-                            P_, {{2 * i + s, true}, {2 * j + s, false}}, std::complex<double>(-2.0 * t_, 0.0)
-                        );
-                        c0 += dc;
-                        append_pauli_sum_(raw_phys, dt);
-                    }
+                    for (const auto& [i, j] : leg_bonds_) hop_bonds.emplace_back(i, j, t_);
                 }
-                if (std::abs(V_) > 1e-15) {
+                if (std::abs(t_perp_) > 1e-15) {
+                    for (const auto& [i, j] : rung_bonds_) hop_bonds.emplace_back(i, j, t_perp_);
+                }
+            } else {
+                if (std::abs(t_) > 1e-15) {
+                    for (const auto& [i, j] : nn_bonds_) hop_bonds.emplace_back(i, j, t_);
+                }
+            }
+            for (const auto& [i, j, t_amp] : hop_bonds) {
+                for (int s = 0; s < 2; ++s) {
+                    auto [dc, dt] = fermion_monomial_hermitian_bitpacked_cpp(
+                        P_, {{2 * i + s, true}, {2 * j + s, false}}, std::complex<double>(-2.0 * t_amp, 0.0)
+                    );
+                    c0 += dc;
+                    append_pauli_sum_(raw_phys, dt);
+                }
+            }
+            if (std::abs(V_) > 1e-15) {
+                for (const auto& [i, j] : nn_bonds_) {
                     c0 += V_;
                     for (int s = 0; s < 2; ++s) {
                         raw_phys.add_term(-0.5 * V_, {{2 * i + s, 2}});
@@ -1738,7 +2090,8 @@ private:
 
         // Build sector-penalized Hamiltonian H_pen = H_phys + Lambda * sum_s (N_s - N_s^target)^2
         const double lam = std::max(
-            10.0, 6.0 * (std::abs(t_) + std::abs(t_prime_) + std::abs(U_) + std::abs(V_) + std::abs(V_prime_) + 1.0)
+            10.0,
+            6.0 * (std::abs(t_) + std::abs(t_perp_) + std::abs(t_prime_) + std::abs(U_) + std::abs(V_) + std::abs(V_prime_) + 1.0)
         );
         BitPackedPauliSumCpp raw_pen = h_phys_;
         double c_pen = c_phys_;
@@ -1824,40 +2177,76 @@ private:
                     g_dn_rows_[{i, j}] = add_monomial({{2 * i + 1, true}, {2 * j + 1, false}});
                 }
             }
-            const int max_r = periodic_ ? ((L / 2) + 1) : L;
-            for (int r = 0; r < max_r; ++r) {
-                const int i_lim = periodic_ ? L : (L - r);
-                for (int i = 0; i < i_lim; ++i) {
-                    const int j = (i + r) % L;
-                    const int idx = add_monomial(
-                        {{2 * j, true}, {2 * j + 1, true}, {2 * i + 1, false}, {2 * i, false}}
-                    );
-                    swave_rows_[r].emplace_back(i, j, idx);
+
+            auto make_singlet_entry = [&](const std::pair<int, int>& b0, const std::pair<int, int>& b1) {
+                const auto [i0, i1] = b0;
+                const auto [j0, j1] = b1;
+                BondSingletCatalogEntry bse;
+                bse.i0 = i0;
+                bse.i1 = i1;
+                bse.j0 = j0;
+                bse.j1 = j1;
+                bse.sub_rows[0] = {+0.5, add_monomial({{2 * j1, true}, {2 * j0 + 1, true}, {2 * i0 + 1, false}, {2 * i1, false}})};
+                bse.sub_rows[1] = {-0.5, add_monomial({{2 * j1, true}, {2 * j0 + 1, true}, {2 * i0, false}, {2 * i1 + 1, false}})};
+                bse.sub_rows[2] = {-0.5, add_monomial({{2 * j1 + 1, true}, {2 * j0, true}, {2 * i0 + 1, false}, {2 * i1, false}})};
+                bse.sub_rows[3] = {+0.5, add_monomial({{2 * j1 + 1, true}, {2 * j0, true}, {2 * i0, false}, {2 * i1 + 1, false}})};
+                return bse;
+            };
+
+            if (is_2d_) {
+                for (const auto& [r, sp_list] : site_pairs_2d_) {
+                    for (const auto& [i, j] : sp_list) {
+                        const int idx = add_monomial(
+                            {{2 * j, true}, {2 * j + 1, true}, {2 * i + 1, false}, {2 * i, false}}
+                        );
+                        swave_rows_[r].emplace_back(i, j, idx);
+                    }
                 }
-            }
+                for (const auto& [r, rg_list] : rung_pairs_2d_) {
+                    for (const auto& [b0, b1] : rg_list) {
+                        bond_singlet_rows_[r].push_back(make_singlet_entry(b0, b1));
+                        const int idx_tp = add_monomial(
+                            {{2 * b1.first, true}, {2 * b1.second, true}, {2 * b0.second, false}, {2 * b0.first, false}}
+                        );
+                        bond_triplet_rows_[r].push_back({b0.first, b0.second, b1.first, b1.second, idx_tp});
+                    }
+                }
+                for (const auto& [r, lg_list] : leg_pairs_2d_) {
+                    for (const auto& [b0, b1] : lg_list) {
+                        leg_singlet_rows_[r].push_back(make_singlet_entry(b0, b1));
+                    }
+                }
+                for (const auto& [r, cr_list] : cross_pairs_2d_) {
+                    for (const auto& [b0, b1] : cr_list) {
+                        cross_singlet_rows_[r].push_back(make_singlet_entry(b0, b1));
+                    }
+                }
+            } else {
+                const int max_r = periodic_ ? ((L / 2) + 1) : L;
+                for (int r = 0; r < max_r; ++r) {
+                    const int i_lim = periodic_ ? L : (L - r);
+                    for (int i = 0; i < i_lim; ++i) {
+                        const int j = (i + r) % L;
+                        const int idx = add_monomial(
+                            {{2 * j, true}, {2 * j + 1, true}, {2 * i + 1, false}, {2 * i, false}}
+                        );
+                        swave_rows_[r].emplace_back(i, j, idx);
+                    }
+                }
 
-            const int nb = static_cast<int>(nn_bonds_.size());
-            const int max_rb = (periodic_ && nb >= 3) ? ((nb / 2) + 1) : nb;
-            for (int r = 0; r < max_rb; ++r) {
-                const int b_lim = periodic_ ? nb : (nb - r);
-                for (int b0 = 0; b0 < b_lim; ++b0) {
-                    const auto [i0, i1] = nn_bonds_[static_cast<size_t>(b0)];
-                    const auto [j0, j1] = nn_bonds_[static_cast<size_t>((b0 + r) % nb)];
-                    BondSingletCatalogEntry bse;
-                    bse.i0 = i0;
-                    bse.i1 = i1;
-                    bse.j0 = j0;
-                    bse.j1 = j1;
-                    bse.sub_rows[0] = {+0.5, add_monomial({{2 * j1, true}, {2 * j0 + 1, true}, {2 * i0 + 1, false}, {2 * i1, false}})};
-                    bse.sub_rows[1] = {-0.5, add_monomial({{2 * j1, true}, {2 * j0 + 1, true}, {2 * i0, false}, {2 * i1 + 1, false}})};
-                    bse.sub_rows[2] = {-0.5, add_monomial({{2 * j1 + 1, true}, {2 * j0, true}, {2 * i0 + 1, false}, {2 * i1, false}})};
-                    bse.sub_rows[3] = {+0.5, add_monomial({{2 * j1 + 1, true}, {2 * j0, true}, {2 * i0, false}, {2 * i1 + 1, false}})};
-                    bond_singlet_rows_[r].push_back(bse);
-
-                    const int idx_tp = add_monomial(
-                        {{2 * j0, true}, {2 * j1, true}, {2 * i1, false}, {2 * i0, false}}
-                    );
-                    bond_triplet_rows_[r].push_back({i0, i1, j0, j1, idx_tp});
+                const int nb = static_cast<int>(nn_bonds_.size());
+                const int max_rb = (periodic_ && nb >= 3) ? ((nb / 2) + 1) : nb;
+                for (int r = 0; r < max_rb; ++r) {
+                    const int b_lim = periodic_ ? nb : (nb - r);
+                    for (int b0 = 0; b0 < b_lim; ++b0) {
+                        const auto& bond0 = nn_bonds_[static_cast<size_t>(b0)];
+                        const auto& bond1 = nn_bonds_[static_cast<size_t>((b0 + r) % nb)];
+                        bond_singlet_rows_[r].push_back(make_singlet_entry(bond0, bond1));
+                        const int idx_tp = add_monomial(
+                            {{2 * bond1.first, true}, {2 * bond1.second, true}, {2 * bond0.second, false}, {2 * bond0.first, false}}
+                        );
+                        bond_triplet_rows_[r].push_back({bond0.first, bond0.second, bond1.first, bond1.second, idx_tp});
+                    }
                 }
             }
         } else {
@@ -1933,6 +2322,46 @@ private:
             obs.hole_doping = 1.0 - n_tot / static_cast<double>(L);
             obs.double_occupancy = dbl_occ / static_cast<double>(L);
 
+            auto site_dens_sz_mps = [&](int i, int j) -> std::pair<double, double> {
+                const double ni = nu_s[static_cast<size_t>(i)] + nd_s[static_cast<size_t>(i)];
+                const double nj = nu_s[static_cast<size_t>(j)] + nd_s[static_cast<size_t>(j)];
+                const double ninj = n2_val(2 * i, 2 * j) + n2_val(2 * i, 2 * j + 1) +
+                                    n2_val(2 * i + 1, 2 * j) + n2_val(2 * i + 1, 2 * j + 1);
+                const double sisj = 0.25 * (n2_val(2 * i, 2 * j) - n2_val(2 * i, 2 * j + 1) -
+                                            n2_val(2 * i + 1, 2 * j) + n2_val(2 * i + 1, 2 * j + 1));
+                return {ninj - ni * nj, sisj};
+            };
+
+            auto eval_singlet_catalog_map = [&](const std::map<int, std::vector<BondSingletCatalogEntry>>& cmap,
+                                                std::vector<int>& out_dists,
+                                                Eigen::VectorXd& out_raw,
+                                                Eigen::VectorXd& out_conn) {
+                const int n_r = static_cast<int>(cmap.size());
+                out_dists.resize(static_cast<size_t>(n_r));
+                out_raw = Eigen::VectorXd::Zero(n_r);
+                out_conn = Eigen::VectorXd::Zero(n_r);
+                int idx_p = 0;
+                for (const auto& [r, entries] : cmap) {
+                    out_dists[static_cast<size_t>(idx_p)] = r;
+                    double ra = 0.0, ca = 0.0;
+                    for (const auto& bse : entries) {
+                        double val = 0.0;
+                        for (const auto& [w, ridx] : bse.sub_rows) val += w * rv[static_cast<size_t>(ridx)];
+                        const double disc = 0.5 * (g_up(bse.j1, bse.i1) * g_dn(bse.j0, bse.i0) +
+                                                   g_dn(bse.j1, bse.i0) * g_up(bse.j0, bse.i1) +
+                                                   g_up(bse.j1, bse.i0) * g_dn(bse.j0, bse.i1) +
+                                                   g_dn(bse.j1, bse.i1) * g_up(bse.j0, bse.i0));
+                        ra += val;
+                        ca += (val - disc);
+                    }
+                    if (!entries.empty()) {
+                        out_raw(idx_p) = ra / static_cast<double>(entries.size());
+                        out_conn(idx_p) = ca / static_cast<double>(entries.size());
+                    }
+                    ++idx_p;
+                }
+            };
+
             const int n_sw = static_cast<int>(swave_rows_.size());
             obs.pair_distances.resize(static_cast<size_t>(n_sw));
             obs.density_distances.resize(static_cast<size_t>(n_sw));
@@ -1945,59 +2374,33 @@ private:
             for (const auto& [r, entries] : swave_rows_) {
                 obs.pair_distances[static_cast<size_t>(r_pos)] = r;
                 obs.density_distances[static_cast<size_t>(r_pos)] = r;
-                double ra = 0.0, ca = 0.0;
+                double ra = 0.0, ca = 0.0, dc_a = 0.0, sz_a = 0.0;
                 for (const auto& [i, j, ridx] : entries) {
                     const double val = rv[static_cast<size_t>(ridx)];
                     const double disc = g_up(j, i) * g_dn(j, i);
                     ra += val;
                     ca += (val - disc);
+                    const auto [dij, sij] = site_dens_sz_mps(i, j);
+                    dc_a += dij;
+                    sz_a += sij;
                 }
-                obs.pair_swave_raw(r_pos) = ra / static_cast<double>(entries.size());
-                obs.pair_swave_conn(r_pos) = ca / static_cast<double>(entries.size());
-
-                const int i_lim = periodic_ ? L : (L - r);
-                double dc_a = 0.0, sz_a = 0.0;
-                for (int i = 0; i < i_lim; ++i) {
-                    const int j = (i + r) % L;
-                    const double ni = nu_s[static_cast<size_t>(i)] + nd_s[static_cast<size_t>(i)];
-                    const double nj = nu_s[static_cast<size_t>(j)] + nd_s[static_cast<size_t>(j)];
-                    const double ninj = n2_val(2 * i, 2 * j) + n2_val(2 * i, 2 * j + 1) +
-                                        n2_val(2 * i + 1, 2 * j) + n2_val(2 * i + 1, 2 * j + 1);
-                    const double sisj = 0.25 * (n2_val(2 * i, 2 * j) - n2_val(2 * i, 2 * j + 1) -
-                                                n2_val(2 * i + 1, 2 * j) + n2_val(2 * i + 1, 2 * j + 1));
-                    dc_a += (ninj - ni * nj);
-                    sz_a += sisj;
-                }
-                obs.density_corr_conn(r_pos) = dc_a / static_cast<double>(i_lim);
-                obs.spin_zz_corr(r_pos) = sz_a / static_cast<double>(i_lim);
+                const double inv = 1.0 / static_cast<double>(entries.size());
+                obs.pair_swave_raw(r_pos) = ra * inv;
+                obs.pair_swave_conn(r_pos) = ca * inv;
+                obs.density_corr_conn(r_pos) = dc_a * inv;
+                obs.spin_zz_corr(r_pos) = sz_a * inv;
                 ++r_pos;
             }
 
+            eval_singlet_catalog_map(
+                bond_singlet_rows_, obs.bond_pair_distances, obs.pair_bond_singlet_raw, obs.pair_bond_singlet_conn
+            );
             const int n_bs = static_cast<int>(bond_singlet_rows_.size());
-            obs.bond_pair_distances.resize(static_cast<size_t>(n_bs));
-            obs.pair_bond_singlet_raw = Eigen::VectorXd::Zero(n_bs);
-            obs.pair_bond_singlet_conn = Eigen::VectorXd::Zero(n_bs);
             obs.pair_triplet_pwave_raw = Eigen::VectorXd::Zero(n_bs);
             obs.pair_triplet_pwave_conn = Eigen::VectorXd::Zero(n_bs);
-
             int rb_pos = 0;
-            for (const auto& [r, bs_entries] : bond_singlet_rows_) {
-                obs.bond_pair_distances[static_cast<size_t>(rb_pos)] = r;
-                double bs_ra = 0.0, bs_ca = 0.0;
-                for (const auto& bse : bs_entries) {
-                    double val = 0.0;
-                    for (const auto& [w, ridx] : bse.sub_rows) val += w * rv[static_cast<size_t>(ridx)];
-                    const double disc = 0.5 * (g_up(bse.j1, bse.i1) * g_dn(bse.j0, bse.i0) +
-                                               g_dn(bse.j1, bse.i0) * g_up(bse.j0, bse.i1) +
-                                               g_up(bse.j1, bse.i0) * g_dn(bse.j0, bse.i1) +
-                                               g_dn(bse.j1, bse.i1) * g_up(bse.j0, bse.i0));
-                    bs_ra += val;
-                    bs_ca += (val - disc);
-                }
-                obs.pair_bond_singlet_raw(rb_pos) = bs_ra / static_cast<double>(bs_entries.size());
-                obs.pair_bond_singlet_conn(rb_pos) = bs_ca / static_cast<double>(bs_entries.size());
-
-                const auto& tp_entries = bond_triplet_rows_.at(r);
+            for (const auto& [r, tp_entries] : bond_triplet_rows_) {
+                (void)r;
                 double tp_ra = 0.0, tp_ca = 0.0;
                 for (const auto& tpe : tp_entries) {
                     const double val = rv[static_cast<size_t>(tpe.row_idx)];
@@ -2006,9 +2409,23 @@ private:
                     tp_ra += val;
                     tp_ca += (val - disc);
                 }
-                obs.pair_triplet_pwave_raw(rb_pos) = tp_ra / static_cast<double>(tp_entries.size());
-                obs.pair_triplet_pwave_conn(rb_pos) = tp_ca / static_cast<double>(tp_entries.size());
+                if (!tp_entries.empty()) {
+                    obs.pair_triplet_pwave_raw(rb_pos) = tp_ra / static_cast<double>(tp_entries.size());
+                    obs.pair_triplet_pwave_conn(rb_pos) = tp_ca / static_cast<double>(tp_entries.size());
+                }
                 ++rb_pos;
+            }
+
+            if (is_2d_) {
+                eval_singlet_catalog_map(
+                    leg_singlet_rows_, obs.leg_pair_distances, obs.pair_leg_singlet_raw, obs.pair_leg_singlet_conn
+                );
+                eval_singlet_catalog_map(
+                    cross_singlet_rows_, obs.cross_pair_distances, obs.pair_rung_leg_cross_raw, obs.pair_rung_leg_cross_conn
+                );
+                double rsz_sum = 0.0;
+                for (const auto& [i, j] : rung_bonds_) rsz_sum += site_dens_sz_mps(i, j).second;
+                obs.mean_rung_sz_corr = rung_bonds_.empty() ? 0.0 : (rsz_sum / static_cast<double>(rung_bonds_.size()));
             }
         } else {
             auto g_sl = [&](int i, int j) -> double {
@@ -2132,6 +2549,49 @@ private:
                 }
             }
             bitstrings.push_back(std::move(b2));
+
+            if (is_2d_ && static_cast<int>(bitstrings.size()) < k_states) {
+                std::vector<std::pair<int, int>> disjoint_rungs;
+                for (int x = 0; x < lx_; ++x) {
+                    for (int yb = 0; yb < ly_ / 2; ++yb) {
+                        disjoint_rungs.push_back({x * ly_ + 2 * yb, x * ly_ + 2 * yb + 1});
+                    }
+                }
+                const int n_r_act = std::min({n_up_, n_down_, static_cast<int>(disjoint_rungs.size())});
+                const auto r_sel = spread_positions(static_cast<int>(disjoint_rungs.size()), n_r_act, 0);
+                for (int flip_phase = 0; flip_phase < 2; ++flip_phase) {
+                    if (static_cast<int>(bitstrings.size()) >= k_states && flip_phase == 1) break;
+                    std::vector<uint8_t> br(static_cast<size_t>(P_), 0);
+                    int used_u = 0, used_d = 0;
+                    for (size_t mi = 0; mi < r_sel.size(); ++mi) {
+                        const auto [s0, s1] = disjoint_rungs[static_cast<size_t>(r_sel[mi])];
+                        if (((static_cast<int>(mi) + flip_phase) & 1) == 0) {
+                            br[static_cast<size_t>(2 * s0)] = 1;
+                            br[static_cast<size_t>(2 * s1 + 1)] = 1;
+                        } else {
+                            br[static_cast<size_t>(2 * s0 + 1)] = 1;
+                            br[static_cast<size_t>(2 * s1)] = 1;
+                        }
+                        ++used_u;
+                        ++used_d;
+                    }
+                    for (int x = 0; x < L; ++x) {
+                        if (used_u < n_up_ && br[static_cast<size_t>(2 * x)] == 0) {
+                            br[static_cast<size_t>(2 * x)] = 1;
+                            ++used_u;
+                        }
+                        if (used_d < n_down_ && br[static_cast<size_t>(2 * x + 1)] == 0) {
+                            br[static_cast<size_t>(2 * x + 1)] = 1;
+                            ++used_d;
+                        }
+                    }
+                    if (U_ > 0.0 && flip_phase == 0) {
+                        bitstrings.insert(bitstrings.begin(), std::move(br));
+                    } else {
+                        bitstrings.push_back(std::move(br));
+                    }
+                }
+            }
 
             while (static_cast<int>(bitstrings.size()) < k_states) {
                 std::vector<uint8_t> bk(static_cast<size_t>(P_), 0);
@@ -2884,6 +3344,7 @@ private:
 
         FermionicObservablesCpp obs;
         obs.spinful = spinful_;
+        obs.is_2d = is_2d_;
         obs.energy = phys_e;
         obs.energy_per_site = phys_e / static_cast<double>(n_sites_);
         obs.energy_per_spin = phys_e / static_cast<double>(P_);

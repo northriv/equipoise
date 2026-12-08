@@ -10,17 +10,22 @@ Implements:
      (`fermion_monomial_hermitian_pauli_terms`) enforcing canonical anticommutation
      relations `{c_p, c_q^dag} = delta_{pq}`, `{c_p, c_q} = 0` for arbitrary overlapping
      indices and open/periodic boundary conditions without `2^P` matrix allocation.
-  2. `FermionicLatticeModel` covering two canonical correlated-fermion families:
+  2. `FermionicLatticeModel` covering three canonical correlated-fermion families:
      - `'hubbard_1d'`: 1D spinful Hubbard / extended `t-t'-U-V-h_z` chain or ring
        (`L` spatial sites, `P = 2*L` spin-orbitals `(0^, 0v, 1^, 1v, ...)`, canonical
        sector `(N_up, N_down)`).
+     - `'hubbard_2d'`: 2-leg ladder / 2D cylinder or open/torus `L_x x L_y` spinful
+       Hubbard model (`t` leg hopping, `t_perp` rung hopping, `t'` plaquette diagonal
+       hopping, `U`, `V`, `h_z`) with rung-singlet, leg-singlet, rung-leg `d_{x^2-y^2}`
+       cross-orientation sign-reversal, on-site `s`-wave, and Luther-Emery spin-gap
+       diagnostics.
      - `'tv_chain_1d'`: 1D spinless `t-V-V'` fermion chain or ring (`L` spatial sites,
        `P = L` modes, canonical sector `N_elec`, matching the CAGMPS benchmark of
        Yosprakob, Tu, Okubo, Okunishi & Kim [arXiv:2510.04164]).
   3. Matrix-free canonical sector-projected Lanczos ED (`exact_sector_ed`) scaling up to
-     `dim_sector <= 300,000` (e.g. `L = 12` doped spinful Hubbard `2^24` Fock space or
-     `L = 18` spinless `t-V`), cross-checked to machine precision against full Jordan-Wigner
-     Pauli tables.
+     `dim_sector <= 650,000` (e.g. `6 x 2` 2-hole-doped 2D Hubbard ladder in `2^24` Fock
+     space with `dim = 627,264`, or `L = 18` spinless `t-V`), cross-checked to machine
+     precision against full Jordan-Wigner Pauli tables.
   4. `run_fermionic_camps`: Grassmann-even / `Z_2^F` fermion-parity-preserving 12-coset
      Clifford-Augmented MPS (`fermionic_camps`), `U(1)_N` number-conserving 4-coset CAMPS
      (`fermionic_camps_u1`), and standard 2-site DMRG (`fermionic_mps`), evaluating exact
@@ -299,10 +304,13 @@ def _build_spinless_hop_transitions(
 
 class FermionicLatticeModel:
     """
-    Unified 1D strongly correlated fermionic lattice model (`hubbard_1d` or `tv_chain_1d`)
-    providing both exact canonical sector-projected Lanczos ED and Jordan-Wigner Pauli tables
-    for 12-coset Grassmann-even `FermionicCAMPS` [Yosprakob et al., arXiv:2510.04164].
+    Unified 1D & 2D ladder/cylinder strongly correlated fermionic lattice model
+    (`hubbard_1d`, `hubbard_2d`, or `tv_chain_1d`) providing both exact canonical
+    sector-projected Lanczos ED and Jordan-Wigner Pauli tables for 12-coset
+    Grassmann-even `FermionicCAMPS` [Yosprakob et al., arXiv:2510.04164].
     """
+
+    MAX_SECTOR_ED_DIM: int = 650_000
 
     def __init__(
         self,
@@ -310,7 +318,12 @@ class FermionicLatticeModel:
         n_sites: int = 6,
         *,
         bc: str = "open",
+        l1: int | None = None,
+        l2: int | None = None,
+        bc_x: str | None = None,
+        bc_y: str | None = None,
         t: float = 1.0,
+        t_perp: float | None = None,
         t_prime: float = 0.0,
         U: float = 4.0,
         V: float = 0.0,
@@ -321,19 +334,58 @@ class FermionicLatticeModel:
         n_elec: int | None = None,
     ):
         fam = family.strip().lower()
-        if fam not in ("hubbard_1d", "tv_chain_1d"):
+        if fam not in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
             raise ValueError(f"Unsupported fermionic family {family!r}")
-        if n_sites < 2:
-            raise ValueError("n_sites must be >= 2")
-        if bc not in ("open", "periodic"):
-            raise ValueError("bc must be 'open' or 'periodic'")
 
         self.family = fam
-        self.n_sites = int(n_sites)
-        self.spinful = fam == "hubbard_1d"
+        self.is_2d = fam == "hubbard_2d"
+        self.spinful = fam in ("hubbard_1d", "hubbard_2d")
+
+        bc_norm = bc.strip().lower()
+        if self.is_2d:
+            if bc_norm not in ("open", "periodic", "torus", "cylinder", "periodic_x"):
+                raise ValueError("For hubbard_2d, bc must be 'open', 'cylinder', 'periodic'/'torus', or 'periodic_x'")
+            self.lx = int(l1) if l1 is not None else max(2, int(n_sites) // 2)
+            self.ly = int(l2) if l2 is not None else 2
+            if self.lx < 2 or self.ly < 2:
+                raise ValueError(f"hubbard_2d requires l1 >= 2 and l2 >= 2, got ({self.lx}, {self.ly})")
+            self.n_sites = self.lx * self.ly
+            bx = bc_x.strip().lower() if bc_x is not None else ("periodic" if bc_norm in ("periodic", "torus", "periodic_x") else "open")
+            by = bc_y.strip().lower() if bc_y is not None else ("periodic" if bc_norm in ("periodic", "torus", "cylinder") else "open")
+            if bx not in ("open", "periodic") or by not in ("open", "periodic"):
+                raise ValueError(f"bc_x and bc_y must be 'open' or 'periodic', got ({bx!r}, {by!r})")
+            self.bc_x = bx
+            self.bc_y = by
+            self.periodic_x = bx == "periodic"
+            self.periodic_y = by == "periodic"
+            if self.periodic_x and self.periodic_y:
+                self.bc = "periodic"
+            elif self.periodic_y:
+                self.bc = "cylinder"
+            elif self.periodic_x:
+                self.bc = "periodic_x"
+            else:
+                self.bc = "open"
+        else:
+            if n_sites < 2:
+                raise ValueError("n_sites must be >= 2")
+            if bc_norm not in ("open", "periodic"):
+                raise ValueError("bc must be 'open' or 'periodic'")
+            self.lx = int(n_sites)
+            self.ly = 1
+            self.n_sites = int(n_sites)
+            self.bc = bc_norm
+            self.bc_x = bc_norm
+            self.bc_y = "open"
+            self.periodic_x = bc_norm == "periodic"
+            self.periodic_y = False
+
         self.P = 2 * self.n_sites if self.spinful else self.n_sites
-        self.bc = bc
         self.t = float(t)
+        if self.is_2d:
+            self.t_perp = float(self.t if (t_perp is None or math.isnan(float(t_perp))) else t_perp)
+        else:
+            self.t_perp = 0.0
         self.t_prime = float(t_prime)
         self.U = float(U) if self.spinful else 0.0
         self.V = float(V)
@@ -393,7 +445,37 @@ class FermionicLatticeModel:
     def target_fermion_parity(self) -> int:
         return -1 if (self.n_elec & 1) else 1
 
+    def site_index(self, x: int, y: int = 0) -> int:
+        """Maps 2D lattice coordinate `(x, y)` to rung-major 1D spatial site index `x * ly + y`."""
+        return int(x) * self.ly + int(y)
+
+    def leg_bonds(self) -> List[Tuple[int, int]]:
+        """Nearest-neighbor bonds along the longitudinal `x` (leg) axis (hopping `t`, interaction `V`)."""
+        if not self.is_2d:
+            return self.nn_bonds()
+        x_lim = self.lx if (self.periodic_x and self.lx >= 3) else (self.lx - 1)
+        bonds: List[Tuple[int, int]] = []
+        for x in range(x_lim):
+            xn = (x + 1) % self.lx
+            for y in range(self.ly):
+                bonds.append((x * self.ly + y, xn * self.ly + y))
+        return bonds
+
+    def rung_bonds(self) -> List[Tuple[int, int]]:
+        """Nearest-neighbor bonds along the transverse `y` (rung) axis (hopping `t_perp`, interaction `V`)."""
+        if not self.is_2d:
+            return []
+        y_lim = self.ly if (self.periodic_y and self.ly >= 3) else (self.ly - 1)
+        bonds: List[Tuple[int, int]] = []
+        for x in range(self.lx):
+            for y in range(y_lim):
+                yn = (y + 1) % self.ly
+                bonds.append((x * self.ly + y, x * self.ly + yn))
+        return bonds
+
     def nn_bonds(self) -> List[Tuple[int, int]]:
+        if self.is_2d:
+            return self.leg_bonds() + self.rung_bonds()
         L = self.n_sites
         bonds = [(i, i + 1) for i in range(L - 1)]
         if self.bc == "periodic" and L >= 3:
@@ -401,6 +483,17 @@ class FermionicLatticeModel:
         return bonds
 
     def nnn_bonds(self) -> List[Tuple[int, int]]:
+        if self.is_2d:
+            x_lim = self.lx if (self.periodic_x and self.lx >= 3) else (self.lx - 1)
+            y_lim = self.ly if (self.periodic_y and self.ly >= 3) else (self.ly - 1)
+            diag_bonds: List[Tuple[int, int]] = []
+            for x in range(x_lim):
+                xn = (x + 1) % self.lx
+                for y in range(y_lim):
+                    yn = (y + 1) % self.ly
+                    diag_bonds.append((x * self.ly + y, xn * self.ly + yn))
+                    diag_bonds.append((x * self.ly + yn, xn * self.ly + y))
+            return diag_bonds
         L = self.n_sites
         if L < 3:
             return []
@@ -412,6 +505,74 @@ class FermionicLatticeModel:
             bonds.append((2, 0))
             bonds.append((3, 1))
         return bonds
+
+    def _2d_pair_geometry(self) -> Dict[str, Any]:
+        """Returns canonical 2D site, rung, leg, and non-overlapping rung-leg cross pair lists by column distance `r`."""
+        lx, ly = self.lx, self.ly
+        per_x = self.periodic_x and lx >= 3
+        y_lim = ly if (self.periodic_y and ly >= 3) else (ly - 1)
+        x_lim = lx if per_x else (lx - 1)
+
+        max_rx = (lx // 2) + 1 if per_x else lx
+        site_pairs: Dict[int, List[Tuple[int, int]]] = {}
+        rung_pairs: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int]]]] = {}
+        for r in range(max_rx):
+            x0_lim = lx if per_x else (lx - r)
+            s_list: List[Tuple[int, int]] = []
+            r_list: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+            for x0 in range(x0_lim):
+                x1 = (x0 + r) % lx
+                for y in range(ly):
+                    s_list.append((x0 * ly + y, x1 * ly + y))
+                for y in range(y_lim):
+                    yn = (y + 1) % ly
+                    r_list.append(((x0 * ly + y, x0 * ly + yn), (x1 * ly + y, x1 * ly + yn)))
+            site_pairs[r] = s_list
+            rung_pairs[r] = r_list
+
+        max_r_leg = (x_lim // 2) + 1 if (per_x and x_lim >= 3) else x_lim
+        leg_pairs: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int]]]] = {}
+        for r in range(max_r_leg):
+            xb_lim = x_lim if per_x else (x_lim - r)
+            l_list: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+            for x0 in range(xb_lim):
+                x1 = (x0 + r) % lx
+                x0n = (x0 + 1) % lx
+                x1n = (x1 + 1) % lx
+                for y in range(ly):
+                    l_list.append(((x0 * ly + y, x0n * ly + y), (x1 * ly + y, x1n * ly + y)))
+            leg_pairs[r] = l_list
+
+        # Strictly non-overlapping rung <-> leg cross-orientation pairs (for d_{x^2 - y^2} sign-reversal check)
+        max_rc = min(lx - 2, lx // 2) if per_x else max(0, lx - 2)
+        cross_pairs: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int]]]] = {}
+        for r in range(1, max_rc + 1):
+            xc_lim = lx if per_x else (lx - 1 - r)
+            c_list: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+            for x0 in range(xc_lim):
+                for yr in range(y_lim):
+                    yrn = (yr + 1) % ly
+                    co_legs = (yr,) if yr == yrn else (yr, yrn)
+                    # Forward: rung at column x0 -> leg starting at column (x0 + r)
+                    xl = (x0 + r) % lx
+                    xln = (xl + 1) % lx
+                    b_rung_0 = (x0 * ly + yr, x0 * ly + yrn)
+                    for yl in co_legs:
+                        c_list.append((b_rung_0, (xl * ly + yl, xln * ly + yl)))
+                    # Reflected: leg starting at column x0 -> rung at column (x0 + 1 + r)
+                    x0n = (x0 + 1) % lx
+                    xr = (x0 + 1 + r) % lx
+                    b_rung_r = (xr * ly + yr, xr * ly + yrn)
+                    for yl in co_legs:
+                        c_list.append(((x0 * ly + yl, x0n * ly + yl), b_rung_r))
+            cross_pairs[r] = c_list
+
+        return {
+            "site_pairs": site_pairs,
+            "rung_pairs": rung_pairs,
+            "leg_pairs": leg_pairs,
+            "cross_pairs": cross_pairs,
+        }
 
     def physical_hamiltonian_pauli_table(self) -> Tuple[float, PauliSumTable]:
         """
@@ -425,15 +586,29 @@ class FermionicLatticeModel:
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
 
         if self.spinful:
-            for i, j in self.nn_bonds():
+            hop_list: List[Tuple[int, int, float]] = []
+            if self.is_2d:
                 if abs(self.t) > 1e-15:
-                    for s in (0, 1):
-                        dc, dt = fermion_monomial_hermitian_pauli_terms(
-                            self.P, [(2 * i + s, True), (2 * j + s, False)], coeff=-2.0 * self.t
-                        )
-                        c0 += dc
-                        terms.extend(dt)
-                if abs(self.V) > 1e-15:
+                    for i, j in self.leg_bonds():
+                        hop_list.append((i, j, self.t))
+                if abs(self.t_perp) > 1e-15:
+                    for i, j in self.rung_bonds():
+                        hop_list.append((i, j, self.t_perp))
+            else:
+                if abs(self.t) > 1e-15:
+                    for i, j in self.nn_bonds():
+                        hop_list.append((i, j, self.t))
+
+            for i, j, t_amp in hop_list:
+                for s in (0, 1):
+                    dc, dt = fermion_monomial_hermitian_pauli_terms(
+                        self.P, [(2 * i + s, True), (2 * j + s, False)], coeff=-2.0 * t_amp
+                    )
+                    c0 += dc
+                    terms.extend(dt)
+
+            if abs(self.V) > 1e-15:
+                for i, j in self.nn_bonds():
                     # V * (n_{i,up} + n_{i,dn}) * (n_{j,up} + n_{j,dn}), n_q = 0.5 * (I - Z_q)
                     for sa in (0, 1):
                         for sb in (0, 1):
@@ -500,7 +675,19 @@ class FermionicLatticeModel:
         lam = (
             float(penalty_scale)
             if penalty_scale is not None
-            else max(10.0, 6.0 * (abs(self.t) + abs(self.t_prime) + abs(self.U) + abs(self.V) + abs(self.V_prime) + 1.0))
+            else max(
+                10.0,
+                6.0
+                * (
+                    abs(self.t)
+                    + abs(self.t_perp)
+                    + abs(self.t_prime)
+                    + abs(self.U)
+                    + abs(self.V)
+                    + abs(self.V_prime)
+                    + 1.0
+                ),
+            )
         )
 
         # Extract raw terms from h_phys + add quadratic Z_q Z_{q'} penalty terms
@@ -566,65 +753,94 @@ class FermionicLatticeModel:
             g_dn_idx: Dict[Tuple[int, int], int] = {}
             for i in range(L):
                 for j in range(i, L):
-                    sc = 1.0 if i == j else 2.0  # 0.5*(c_i^dag c_j + c_j^dag c_i) * 2 = Re <c_i^dag c_j> * 2? Wait:
-                    # 0.5*(c_i^dag c_j + h.c.) IS Re(<c_i^dag c_j>) directly for coeff=1.0!
-                    _ = sc
                     g_up_idx[(i, j)] = register_hermitian_monomial([(2 * i, True), (2 * j, False)], coeff=1.0)
-                    g_dn_idx[(i, j)] = register_hermitian_pauli_alias = register_hermitian_monomial([(2 * i + 1, True), (2 * j + 1, False)], coeff=1.0)
-                    _ = register_hermitian_pauli_alias
+                    g_dn_idx[(i, j)] = register_hermitian_monomial([(2 * i + 1, True), (2 * j + 1, False)], coeff=1.0)
             catalog["g_up"] = g_up_idx
             catalog["g_dn"] = g_dn_idx
 
-            # 2. On-site singlet s-wave pair: Delta_{s,i} = c_{i,dn} c_{i,up} -> <c_{j,up}^dag c_{j,dn}^dag c_{i,dn} c_{i,up}>
-            swave_pairs: Dict[int, List[Tuple[int, int, int]]] = {}
-            max_r_site = (L // 2) + 1 if self.bc == "periodic" else L
-            for r in range(max_r_site):
-                entries: List[Tuple[int, int, int]] = []
-                i_max = L if self.bc == "periodic" else (L - r)
-                for i in range(i_max):
-                    j = (i + r) % L
-                    idx = register_hermitian_monomial(
-                        [(2 * j, True), (2 * j + 1, True), (2 * i + 1, False), (2 * i, False)],
-                        coeff=1.0,
-                    )
-                    entries.append((i, j, idx))
-                swave_pairs[r] = entries
-            catalog["swave_pairs"] = swave_pairs
+            def reg_bond_singlet(b_src: Tuple[int, int], b_dst: Tuple[int, int]):
+                i0, i1 = b_src
+                j0, j1 = b_dst
+                sub_t: List[Tuple[float, int]] = [
+                    (+0.5, register_hermitian_monomial([(2 * j1, True), (2 * j0 + 1, True), (2 * i0 + 1, False), (2 * i1, False)], 1.0)),
+                    (-0.5, register_hermitian_monomial([(2 * j1, True), (2 * j0 + 1, True), (2 * i0, False), (2 * i1 + 1, False)], 1.0)),
+                    (-0.5, register_hermitian_monomial([(2 * j1 + 1, True), (2 * j0, True), (2 * i0 + 1, False), (2 * i1, False)], 1.0)),
+                    (+0.5, register_hermitian_monomial([(2 * j1 + 1, True), (2 * j0, True), (2 * i0, False), (2 * i1 + 1, False)], 1.0)),
+                ]
+                return (b_src, b_dst, sub_t)
 
-            # 3. Nearest-neighbor bond singlet & triplet p-wave (m_s = 0 & up-up)
-            bonds = self.nn_bonds()
-            nb = len(bonds)
-            max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
-            bond_singlet: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int], List[Tuple[float, int]]]]] = {}
-            bond_triplet: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int], int]]] = {}
-            for r in range(max_rb):
-                bs_list = []
-                bt_list = []
-                b_max = nb if self.bc == "periodic" else (nb - r)
-                for b0 in range(b_max):
-                    i0, i1 = bonds[b0]
-                    j0, j1 = bonds[(b0 + r) % nb]
-                    # Bond singlet: Delta_{bs, b} = (c_{i0,dn} c_{i1,up} - c_{i0,up} c_{i1,dn}) / sqrt(2)
-                    # Delta_{bs, b'}^dag Delta_{bs, b} = 0.5 * (A_++ - A_+- - A_-+ + A_--)
-                    sub_terms: List[Tuple[float, int]] = [
-                        (+0.5, register_hermitian_monomial([(2 * j1, True), (2 * j0 + 1, True), (2 * i0 + 1, False), (2 * i1, False)], 1.0)),
-                        (-0.5, register_hermitian_monomial([(2 * j1, True), (2 * j0 + 1, True), (2 * i0, False), (2 * i1 + 1, False)], 1.0)),
-                        (-0.5, register_hermitian_monomial([(2 * j1 + 1, True), (2 * j0, True), (2 * i0 + 1, False), (2 * i1, False)], 1.0)),
-                        (+0.5, register_hermitian_monomial([(2 * j1 + 1, True), (2 * j0, True), (2 * i0, False), (2 * i1 + 1, False)], 1.0)),
+            def reg_bond_triplet(b_src: Tuple[int, int], b_dst: Tuple[int, int]):
+                i0, i1 = b_src
+                j0, j1 = b_dst
+                idx_tp = register_hermitian_monomial(
+                    [(2 * j0, True), (2 * j1, True), (2 * i1, False), (2 * i0, False)],
+                    1.0,
+                )
+                return (b_src, b_dst, idx_tp)
+
+            if self.is_2d:
+                geom = self._2d_pair_geometry()
+                catalog["geom_2d"] = geom
+
+                swave_pairs_2d: Dict[int, List[Tuple[int, int, int]]] = {}
+                for r, s_list in geom["site_pairs"].items():
+                    swave_pairs_2d[r] = [
+                        (
+                            i,
+                            j,
+                            register_hermitian_monomial(
+                                [(2 * j, True), (2 * j + 1, True), (2 * i + 1, False), (2 * i, False)],
+                                coeff=1.0,
+                            ),
+                        )
+                        for i, j in s_list
                     ]
-                    bs_list.append(((i0, i1), (j0, j1), sub_terms))
-                    # Spin-polarized triplet p-wave: Delta_{p, b} = c_{i1, up} c_{i0, up}
-                    idx_tp = register_hermitian_monomial(
-                        [(2 * j0, True), (2 * j1, True), (2 * i1, False), (2 * i0, False)],
-                        1.0,
-                    )
-                    bt_list.append(((i0, i1), (j0, j1), idx_tp))
-                bond_singlet[r] = bs_list
-                bond_triplet[r] = bt_list
-            catalog["bond_singlet"] = bond_singlet
-            catalog["bond_triplet"] = bond_triplet
+                catalog["swave_pairs"] = swave_pairs_2d
 
-            # 4. Density-density <n_i n_j> and spin <S_i^z S_j^z> via <Z_q> and <Z_q Z_{q'}>
+                rung_singlet: Dict[int, Any] = {}
+                rung_triplet: Dict[int, Any] = {}
+                for r, r_list in geom["rung_pairs"].items():
+                    rung_singlet[r] = [reg_bond_singlet(bs, bd) for bs, bd in r_list]
+                    rung_triplet[r] = [reg_bond_triplet(bs, bd) for bs, bd in r_list]
+                catalog["bond_singlet"] = rung_singlet
+                catalog["bond_triplet"] = rung_triplet
+                catalog["leg_singlet"] = {
+                    r: [reg_bond_singlet(bs, bd) for bs, bd in l_list] for r, l_list in geom["leg_pairs"].items()
+                }
+                catalog["cross_singlet"] = {
+                    r: [reg_bond_singlet(bs, bd) for bs, bd in c_list] for r, c_list in geom["cross_pairs"].items()
+                }
+            else:
+                # 2. On-site singlet s-wave pair: Delta_{s,i} = c_{i,dn} c_{i,up}
+                swave_pairs: Dict[int, List[Tuple[int, int, int]]] = {}
+                max_r_site = (L // 2) + 1 if self.bc == "periodic" else L
+                for r in range(max_r_site):
+                    entries: List[Tuple[int, int, int]] = []
+                    i_max = L if self.bc == "periodic" else (L - r)
+                    for i in range(i_max):
+                        j = (i + r) % L
+                        idx = register_hermitian_monomial(
+                            [(2 * j, True), (2 * j + 1, True), (2 * i + 1, False), (2 * i, False)],
+                            coeff=1.0,
+                        )
+                        entries.append((i, j, idx))
+                    swave_pairs[r] = entries
+                catalog["swave_pairs"] = swave_pairs
+
+                # 3. Nearest-neighbor bond singlet & triplet p-wave (m_s = 0 & up-up)
+                bonds = self.nn_bonds()
+                nb = len(bonds)
+                max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
+                bond_singlet: Dict[int, Any] = {}
+                bond_triplet: Dict[int, Any] = {}
+                for r in range(max_rb):
+                    b_max = nb if self.bc == "periodic" else (nb - r)
+                    bond_singlet[r] = [reg_bond_singlet(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
+                    bond_triplet[r] = [reg_bond_triplet(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
+                catalog["bond_singlet"] = bond_singlet
+                catalog["bond_triplet"] = bond_triplet
+
+            # 4. Density-density <n_i n_j> and spin <S_i^z S_j^z>
             z1_idx = {q: register_hermitian_monomial([(q, True), (q, False)], 1.0) for q in range(self.P)}
             nn_idx: Dict[Tuple[int, int], int] = {}
             for q1 in range(self.P):
@@ -753,62 +969,150 @@ class FermionicLatticeModel:
                 sw_raw.append(float(np.mean(raw_acc)))
                 sw_conn.append(float(np.mean(conn_acc)))
 
+            def eval_singlet_map(pair_map: Dict[int, Any]) -> Tuple[List[int], List[float], List[float]]:
+                dists = sorted(pair_map.keys())
+                raw_out: List[float] = []
+                conn_out: List[float] = []
+                for r in dists:
+                    ra, ca = [], []
+                    for (i0, i1), (j0, j1), sub_t in pair_map[r]:
+                        rv = sum(w * float(row_vals[idx]) for w, idx in sub_t)
+                        disc = 0.5 * (
+                            g_up(j1, i1) * g_dn(j0, i0)
+                            + g_dn(j1, i0) * g_up(j0, i1)
+                            + g_up(j1, i0) * g_dn(j0, i1)
+                            + g_dn(j1, i1) * g_up(j0, i0)
+                        )
+                        ra.append(rv)
+                        ca.append(rv - disc)
+                    raw_out.append(float(np.mean(ra)) if ra else 0.0)
+                    conn_out.append(float(np.mean(ca)) if ca else 0.0)
+                return dists, raw_out, conn_out
+
             # 2. Bond singlet & triplet p-wave pair correlations (raw & connected)
-            bs_r = sorted(cat["bond_singlet"].keys())
-            bs_raw: List[float] = []
-            bs_conn: List[float] = []
+            bs_r, bs_raw, bs_conn = eval_singlet_map(cat["bond_singlet"])
             tp_raw: List[float] = []
             tp_conn: List[float] = []
             for r in bs_r:
-                bs_ra, bs_ca = [], []
-                for (i0, i1), (j0, j1), sub_t in cat["bond_singlet"][r]:
-                    rv = sum(w * float(row_vals[idx]) for w, idx in sub_t)
-                    # Wick expansion of 0.5 * <(c_{j1,u}^dag c_{j0,d}^dag - c_{j1,d}^dag c_{j0,u}^dag)(c_{i0,d} c_{i1,u} - c_{i0,u} c_{i1,d})>
-                    disc = 0.5 * (
-                        g_up(j1, i1) * g_dn(j0, i0)
-                        + g_dn(j1, i0) * g_up(j0, i1)
-                        + g_up(j1, i0) * g_dn(j0, i1)
-                        + g_dn(j1, i1) * g_up(j0, i0)
-                    )
-                    bs_ra.append(rv)
-                    bs_ca.append(rv - disc)
-                bs_raw.append(float(np.mean(bs_ra)))
-                bs_conn.append(float(np.mean(bs_ca)))
-
                 tp_ra, tp_ca = [], []
                 for (i0, i1), (j0, j1), idx_tp in cat["bond_triplet"][r]:
                     rv = float(row_vals[idx_tp])
-                    # Wick expansion of <c_{j0,u}^dag c_{j1,u}^dag c_{i1,u} c_{i0,u}>:
                     disc_tp = g_up(j0, i0) * g_up(j1, i1) - g_up(j0, i1) * g_up(j1, i0)
                     tp_ra.append(rv)
                     tp_ca.append(rv - disc_tp)
-                tp_raw.append(float(np.mean(tp_ra)))
-                tp_conn.append(float(np.mean(tp_ca)))
+                tp_raw.append(float(np.mean(tp_ra)) if tp_ra else 0.0)
+                tp_conn.append(float(np.mean(tp_ca)) if tp_ca else 0.0)
+
+            def site_pair_dens_sz(i: int, j: int) -> Tuple[float, float]:
+                ni = n_up_sites[i] + n_dn_sites[i]
+                nj = n_up_sites[j] + n_dn_sites[j]
+                ninj = (
+                    n2_val(2 * i, 2 * j)
+                    + n2_val(2 * i, 2 * j + 1)
+                    + n2_val(2 * i + 1, 2 * j)
+                    + n2_val(2 * i + 1, 2 * j + 1)
+                )
+                sisj = 0.25 * (
+                    n2_val(2 * i, 2 * j)
+                    - n2_val(2 * i, 2 * j + 1)
+                    - n2_val(2 * i + 1, 2 * j)
+                    + n2_val(2 * i + 1, 2 * j + 1)
+                )
+                return ninj - ni * nj, sisj
 
             # 3. Connected density & spin_zz correlations
             dens_conn: List[float] = []
             spin_zz: List[float] = []
+            if self.is_2d:
+                site_pairs_2d = cat["geom_2d"]["site_pairs"]
+                for r in sw_r:
+                    dc_a, sz_a = [], []
+                    for i, j in site_pairs_2d[r]:
+                        d_ij, s_ij = site_pair_dens_sz(i, j)
+                        dc_a.append(d_ij)
+                        sz_a.append(s_ij)
+                    dens_conn.append(float(np.mean(dc_a)))
+                    spin_zz.append(float(np.mean(sz_a)))
+
+                leg_r, leg_raw, leg_conn = eval_singlet_map(cat["leg_singlet"])
+                cross_r, cross_raw, cross_conn = eval_singlet_map(cat["cross_singlet"])
+                rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in self.rung_bonds()]
+                mean_rung_sz = float(np.mean(rung_sz_vals)) if rung_sz_vals else 0.0
+
+                s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
+                s_rung_nl = float(sum(bs_conn[1:])) if len(bs_conn) > 1 else 0.0
+                s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
+                s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
+                s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
+                d_wave_rev = bool(s_rung_nl > 1e-4 and s_cross_nl < -1e-4)
+
+                channels = {
+                    "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
+                    "rung_singlet": s_rung_nl,
+                    "rung_leg_cross_singlet": s_cross_nl,
+                    "leg_singlet": s_leg_nl,
+                    "onsite_singlet_s_wave": s_sw_nl,
+                    "rung_triplet_p_wave": s_tp_nl,
+                }
+                if d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
+                    dom_ch = "d_wave_rung_singlet"
+                else:
+                    cand_map = {
+                        "extended_s_wave_rung_singlet": s_rung_nl,
+                        "leg_bond_singlet": s_leg_nl,
+                        "onsite_singlet_s_wave": s_sw_nl,
+                        "rung_triplet_p_wave": s_tp_nl,
+                    }
+                    dom_ch = max(cand_map, key=lambda k: cand_map[k])
+                    if cand_map[dom_ch] <= 1e-4:
+                        dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
+
+                return {
+                    "n_up_expectation": n_up_tot,
+                    "n_down_expectation": n_dn_tot,
+                    "n_elec_expectation": n_tot,
+                    "particle_number_variance": var_n,
+                    "hole_doping": 1.0 - n_tot / float(L),
+                    "double_occupancy": double_occ,
+                    "mean_rung_sz_corr": mean_rung_sz,
+                    "pair_distances": sw_r,
+                    "density_distances": sw_r,
+                    "pair_swave_raw": sw_raw,
+                    "pair_swave_conn": sw_conn,
+                    "bond_pair_distances": bs_r,
+                    "pair_rung_singlet_raw": bs_raw,
+                    "pair_rung_singlet_conn": bs_conn,
+                    "pair_bond_singlet_raw": bs_raw,
+                    "pair_bond_singlet_conn": bs_conn,
+                    "leg_pair_distances": leg_r,
+                    "pair_leg_singlet_raw": leg_raw,
+                    "pair_leg_singlet_conn": leg_conn,
+                    "cross_pair_distances": cross_r,
+                    "pair_rung_leg_cross_raw": cross_raw,
+                    "pair_rung_leg_cross_conn": cross_conn,
+                    "pair_triplet_pwave_raw": tp_raw,
+                    "pair_triplet_pwave_conn": tp_conn,
+                    "density_corr_conn": dens_conn,
+                    "spin_zz_corr": spin_zz,
+                    "pair_swave_conn_nonlocal_sum": s_sw_nl,
+                    "pair_rung_singlet_conn_nonlocal_sum": s_rung_nl,
+                    "pair_bond_singlet_conn_nonlocal_sum": s_rung_nl,
+                    "pair_leg_singlet_conn_nonlocal_sum": s_leg_nl,
+                    "pair_rung_leg_cross_conn_sum": s_cross_nl,
+                    "pair_triplet_pwave_conn_nonlocal_sum": s_tp_nl,
+                    "d_wave_sign_reversal_verified": d_wave_rev,
+                    "integrated_nonlocal_pair_conn": channels,
+                    "dominant_pairing_candidate": dom_ch,
+                }
+
             for r in sw_r:
                 dc_a, sz_a = [], []
                 i_max = L if self.bc == "periodic" else (L - r)
                 for i in range(i_max):
                     j = (i + r) % L
-                    ni = n_up_sites[i] + n_dn_sites[i]
-                    nj = n_up_sites[j] + n_dn_sites[j]
-                    ninj = (
-                        n2_val(2 * i, 2 * j)
-                        + n2_val(2 * i, 2 * j + 1)
-                        + n2_val(2 * i + 1, 2 * j)
-                        + n2_val(2 * i + 1, 2 * j + 1)
-                    )
-                    sisj = 0.25 * (
-                        n2_val(2 * i, 2 * j)
-                        - n2_val(2 * i, 2 * j + 1)
-                        - n2_val(2 * i + 1, 2 * j)
-                        + n2_val(2 * i + 1, 2 * j + 1)
-                    )
-                    dc_a.append(ninj - ni * nj)
-                    sz_a.append(sisj)
+                    d_ij, s_ij = site_pair_dens_sz(i, j)
+                    dc_a.append(d_ij)
+                    sz_a.append(s_ij)
                 dens_conn.append(float(np.mean(dc_a)))
                 spin_zz.append(float(np.mean(sz_a)))
 
@@ -833,6 +1137,7 @@ class FermionicLatticeModel:
                 "hole_doping": 1.0 - n_tot / float(L),
                 "double_occupancy": double_occ,
                 "pair_distances": sw_r,
+                "density_distances": sw_r,
                 "pair_swave_raw": sw_raw,
                 "pair_swave_conn": sw_conn,
                 "bond_pair_distances": bs_r,
@@ -914,74 +1219,105 @@ class FermionicLatticeModel:
     ) -> Dict[str, Any]:
         """
         Matrix-free canonical sector-projected Lanczos Exact Diagonalization directly inside the
-        `comb(L, N_up) * comb(L, N_down)` (or `comb(L, N_elec)`) Fock subspace.
+        `comb(L, N_up) * comb(L, N_down)` (or `comb(L, N_elec)`) Fock subspace (up to `dim <= 650,000`).
         """
         dim = self.sector_dimension
-        if dim > 300_000:
-            raise ValueError(f"Canonical sector dimension {dim:,d} exceeds 300,000 limit; use fermionic_camps.")
+        if dim > self.MAX_SECTOR_ED_DIM:
+            raise ValueError(
+                f"Canonical sector dimension {dim:,d} exceeds {self.MAX_SECTOR_ED_DIM:,d} limit; use fermionic_camps."
+            )
         t0 = time.perf_counter()
         L = self.n_sites
 
         hop_bonds: List[Tuple[int, int, float]] = []
-        for i, j in self.nn_bonds():
+        if self.is_2d:
             if abs(self.t) > 1e-15:
-                hop_bonds.append((i, j, -self.t))
+                for i, j in self.leg_bonds():
+                    hop_bonds.append((i, j, -self.t))
+            if abs(self.t_perp) > 1e-15:
+                for i, j in self.rung_bonds():
+                    hop_bonds.append((i, j, -self.t_perp))
+        else:
+            if abs(self.t) > 1e-15:
+                for i, j in self.nn_bonds():
+                    hop_bonds.append((i, j, -self.t))
         for i, j in self.nnn_bonds():
             if abs(self.t_prime) > 1e-15:
                 hop_bonds.append((i, j, -self.t_prime))
 
         if self.spinful:
-            u_masks, _, u_trans = _build_spinless_hop_transitions(L, self.n_up, hop_bonds)
-            d_masks, _, d_trans = _build_spinless_hop_transitions(L, self.n_down, hop_bonds)
-            du = len(u_masks)
-            dd = len(d_masks)
+            v_bonds = self.nn_bonds() if abs(self.V) > 1e-15 else []
 
-            # Diagonal interaction matrix V_diag(iu, id) of shape (du, dd)
-            u_occ = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in u_masks], dtype=np.float64)  # (du, L)
-            d_occ = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in d_masks], dtype=np.float64)  # (dd, L)
-            diag_mat = np.zeros((du, dd), dtype=np.float64)
-            if abs(self.U) > 1e-15:
-                diag_mat += self.U * (u_occ @ d_occ.T)
-            if abs(self.hz) > 1e-15:
-                diag_mat -= 0.5 * self.hz * (np.sum(u_occ, axis=1)[:, None] - np.sum(d_occ, axis=1)[None, :])
-            if abs(self.V) > 1e-15:
-                for i, j in self.nn_bonds():
-                    # (n_{i,u} + n_{i,d}) * (n_{j,u} + n_{j,d})
-                    diag_mat += self.V * (
-                        (u_occ[:, i] * u_occ[:, j])[:, None]
-                        + (d_occ[:, i] * d_occ[:, j])[None, :]
-                        + np.outer(u_occ[:, i], d_occ[:, j])
-                        + np.outer(u_occ[:, j], d_occ[:, i])
-                    )
+            def solve_spinful_sector(
+                nu_cnt: int,
+                nd_cnt: int,
+                want_gap: bool,
+                sub_seed: int,
+            ):
+                um, _, ut = _build_spinless_hop_transitions(L, nu_cnt, hop_bonds)
+                dm, _, dt = _build_spinless_hop_transitions(L, nd_cnt, hop_bonds)
+                du_loc = len(um)
+                dd_loc = len(dm)
+                uo = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in um], dtype=np.float64)
+                do = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in dm], dtype=np.float64)
+                dmat = np.zeros((du_loc, dd_loc), dtype=np.float64)
+                if abs(self.U) > 1e-15:
+                    dmat += self.U * (uo @ do.T)
+                if abs(self.hz) > 1e-15:
+                    dmat -= 0.5 * self.hz * (float(nu_cnt - nd_cnt))
+                if v_bonds:
+                    for bi, bj in v_bonds:
+                        dmat += self.V * (
+                            (uo[:, bi] * uo[:, bj])[:, None]
+                            + (do[:, bi] * do[:, bj])[None, :]
+                            + np.outer(uo[:, bi], do[:, bj])
+                            + np.outer(uo[:, bj], do[:, bi])
+                        )
 
-            def matvec(v_flat: np.ndarray) -> np.ndarray:
-                psi_mat = v_flat.reshape(du, dd)
-                out = diag_mat * psi_mat
-                for src, dst, sgn in u_trans:
-                    np.add.at(out, dst, sgn[:, None] * psi_mat[src, :])
-                for src, dst, sgn in d_trans:
-                    np.add.at(out.T, dst, sgn[:, None] * psi_mat[:, src].T)
-                return out.reshape(-1)
+                def mv_fn(v_flat: np.ndarray) -> np.ndarray:
+                    pmat = v_flat.reshape(du_loc, dd_loc)
+                    out = dmat * pmat
+                    for src, dst, sgn in ut:
+                        np.add.at(out, dst, sgn[:, None] * pmat[src, :])
+                    for src, dst, sgn in dt:
+                        np.add.at(out.T, dst, sgn[:, None] * pmat[:, src].T)
+                    return out.reshape(-1)
 
-            e0, gap, psi_sec = _lanczos_hermitian_sector(
-                matvec, dim, compute_gap=compute_gap, max_iter=max_iter, tol=tol, seed=seed
+                e_sub, g_sub, psi_sub = _lanczos_hermitian_sector(
+                    mv_fn, du_loc * dd_loc, compute_gap=want_gap, max_iter=max_iter, tol=tol, seed=sub_seed
+                )
+                return e_sub, g_sub, psi_sub.reshape(du_loc, dd_loc), um, dm, uo, do
+
+            e0, gap, psi_mat, u_masks, d_masks, u_occ, d_occ = solve_spinful_sector(
+                self.n_up, self.n_down, compute_gap, seed
             )
-            psi_mat = psi_sec.reshape(du, dd)
 
-            # Evaluate half-chain entanglement entropy & correlations
-            # For P <= 18, embed into full 2^P interleaved Jordan-Wigner statevector (with exact fermion-swap sign!)
-            # so batched Pauli expectations & half-cut S_EE are 100% bit-for-bit aligned with CAMPS!
-            if self.P <= 18:
+            # Triplet spin gap Delta_spin = E_0(N_up + 1, N_down - 1) - E_0(N_up, N_down) for S_z = 0 ladders/cylinders
+            spin_gap: float | None = None
+            if (
+                self.is_2d
+                and compute_gap
+                and self.n_up == self.n_down
+                and 0 < self.n_up < L
+                and abs(self.hz) < 1e-14
+            ):
+                dim_s1 = math.comb(L, self.n_up + 1) * math.comb(L, self.n_down - 1)
+                if dim_s1 <= 120_000:
+                    e0_s1, _, _, _, _, _, _ = solve_spinful_sector(
+                        self.n_up + 1, self.n_down - 1, False, seed + 17
+                    )
+                    spin_gap = float(max(0.0, e0_s1 - e0))
+
+            # For P <= 14, embed into full 2^P interleaved Jordan-Wigner statevector (testing batched Pauli catalog);
+            # for P > 14 (e.g. 4x2 P=16, L=10 P=20, 6x2 P=24), evaluate directly in the canonical sector!
+            if self.P <= 14:
                 full_psi = np.zeros(1 << self.P, dtype=np.complex128)
-                # Interleaved bit index: qubit q = 2*i + s corresponds to bit (P - 1 - q) in statevector
                 u_bit_pos = np.array([1 << (self.P - 1 - (2 * i)) for i in range(L)], dtype=np.int64)
                 d_bit_pos = np.array([1 << (self.P - 1 - (2 * i + 1)) for i in range(L)], dtype=np.int64)
-                u_full_idx = (u_occ.astype(np.int64) @ u_bit_pos)[:, None]  # (du, 1)
-                d_full_idx = (d_occ.astype(np.int64) @ d_bit_pos)[None, :]  # (1, dd)
-                # Fermion swap sign between |u>_up |d>_dn (all up before all down) and interleaved (0u,0d,1u,1d,...):
-                # Moving each occupied d_i left past occupied u_j with j > i gives (-1)^{sum_{i < j} d_i u_j}!
-                tri_upper = np.triu(np.ones((L, L), dtype=np.int64), k=1)  # (i < j)
-                swap_par = ((u_occ.astype(np.int64) @ tri_upper.T) @ d_occ.astype(np.int64).T) & 1  # (du, dd)
+                u_full_idx = (u_occ.astype(np.int64) @ u_bit_pos)[:, None]
+                d_full_idx = (d_occ.astype(np.int64) @ d_bit_pos)[None, :]
+                tri_upper = np.triu(np.ones((L, L), dtype=np.int64), k=1)
+                swap_par = ((u_occ.astype(np.int64) @ tri_upper.T) @ d_occ.astype(np.int64).T) & 1
                 swap_sgn = np.where(swap_par == 1, -1.0, 1.0)
                 full_psi[(u_full_idx | d_full_idx).reshape(-1)] = (swap_sgn * psi_mat).reshape(-1)
 
@@ -1007,8 +1343,6 @@ class FermionicLatticeModel:
                         row_vals[r_i] += w * u_exp[uid]
                 corr = self._assemble_correlations_from_row_expectations(row_vals)
             else:
-                # Direct sector-basis evaluation for P > 18 (e.g. L = 10, 12 -> P = 20, 24!)
-                # Exact half-mode cut P // 2 in interleaved Fock space (works for both even and odd L)
                 half_modes = self.P // 2
                 l_u = (half_modes + 1) // 2
                 l_d = half_modes // 2
@@ -1016,8 +1350,6 @@ class FermionicLatticeModel:
                 u_r = u_masks >> l_u
                 d_l = d_masks & ((1 << l_d) - 1)
                 d_r = d_masks >> l_d
-                # Swap phase factors into (left | right) mode bipartition:
-                # Moving d_l past u_r flips sign by (-1)^{popcount(d_l) * popcount(u_r)}!
                 nu_r = np.bitwise_count(u_r.astype(np.uint64)) & 1
                 nd_l = np.bitwise_count(d_l.astype(np.uint64)) & 1
                 bip_sgn = np.where((nu_r[:, None] & nd_l[None, :]) == 1, -1.0, 1.0)
@@ -1039,6 +1371,7 @@ class FermionicLatticeModel:
                 "energy_per_spin": e0 / self.P,
                 "energy_variance": 0.0,
                 "gap": gap,
+                "spin_gap": spin_gap,
                 "half_cut_entropy": s_half,
                 "fermion_parity": float(self.target_fermion_parity),
                 "sector_dimension": dim,
@@ -1110,6 +1443,7 @@ class FermionicLatticeModel:
             "energy_per_spin": e0 / self.P,
             "energy_variance": 0.0,
             "gap": gap,
+            "spin_gap": None,
             "half_cut_entropy": s_half,
             "fermion_parity": float(self.target_fermion_parity),
             "sector_dimension": dim,
@@ -1127,72 +1461,308 @@ class FermionicLatticeModel:
         u_occ: np.ndarray,
         d_occ: np.ndarray,
     ) -> Dict[str, Any]:
-        """Direct canonical-sector pair & density correlation evaluator for `P > 18` (`L >= 10`)."""
+        """Direct canonical-sector 1-body, 2-body, and 4-body pair correlation evaluator for arbitrary `P`."""
         L = self.n_sites
         u_map = {int(m): idx for idx, m in enumerate(u_masks)}
         d_map = {int(m): idx for idx, m in enumerate(d_masks)}
-        prob_u = np.sum(np.abs(psi_mat) ** 2, axis=1)
-        prob_d = np.sum(np.abs(psi_mat) ** 2, axis=0)
+        psi_sq = np.abs(psi_mat) ** 2
+        prob_u = np.sum(psi_sq, axis=1)
+        prob_d = np.sum(psi_sq, axis=0)
         n_up_sites = (prob_u @ u_occ).tolist()
         n_dn_sites = (prob_d @ d_occ).tolist()
-        double_occ = float(np.sum((np.abs(psi_mat) ** 2) * (u_occ @ d_occ.T)) / L)
 
-        def hop_1p(masks: np.ndarray, m_map: Dict[int, int], is_up: bool, j: int, i: int) -> float:
-            if i == j:
-                return float(n_up_sites[i] if is_up else n_dn_sites[i])
-            p, q = (i, j) if i < j else (j, i)
-            between = ((1 << q) - 1) ^ ((1 << (p + 1)) - 1)
-            valid = np.flatnonzero(((masks & (1 << i)) != 0) & ((masks & (1 << j)) == 0))
-            if len(valid) == 0:
-                return 0.0
-            sm = masks[valid]
-            dm = (sm ^ (1 << i)) | (1 << j)
-            d_idx = np.array([m_map[int(x)] for x in dm], dtype=np.int64)
-            par = np.bitwise_count((sm & between).astype(np.uint64)) & 1
+        # Exact 2-body density correlations <n_{i,s} n_{j,s'}>
+        uu_corr = (u_occ.T * prob_u[None, :]) @ u_occ  # (L, L)
+        dd_corr = (d_occ.T * prob_d[None, :]) @ d_occ  # (L, L)
+        ud_corr = u_occ.T @ psi_sq @ d_occ  # (L, L)
+        double_occ = float(np.trace(ud_corr) / L)
+
+        def site_pair_dens_sz(i: int, j: int) -> Tuple[float, float]:
+            ni = n_up_sites[i] + n_dn_sites[i]
+            nj = n_up_sites[j] + n_dn_sites[j]
+            ninj = float(uu_corr[i, j] + ud_corr[i, j] + ud_corr[j, i] + dd_corr[i, j])
+            sisj = 0.25 * float(uu_corr[i, j] - ud_corr[i, j] - ud_corr[j, i] + dd_corr[i, j])
+            return ninj - ni * nj, sisj
+
+        # Precompute 1-body transition index/sign tuples (src_idx, dst_idx, sgn) for all (j_cre, i_ann)
+        u_hops_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        d_hops_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        g_up_mat = np.zeros((L, L), dtype=np.float64)
+        g_dn_mat = np.zeros((L, L), dtype=np.float64)
+
+        def build_1p_op(masks: np.ndarray, m_map: Dict[int, int], j_cre: int, i_ann: int):
+            if j_cre == i_ann:
+                v = np.flatnonzero((masks & (1 << i_ann)) != 0).astype(np.int64)
+                return v, v, np.ones(len(v), dtype=np.float64)
+            p, q = (i_ann, j_cre) if i_ann < j_cre else (j_cre, i_ann)
+            btw = ((1 << q) - 1) ^ ((1 << (p + 1)) - 1)
+            v = np.flatnonzero(((masks & (1 << i_ann)) != 0) & ((masks & (1 << j_cre)) == 0)).astype(np.int64)
+            if len(v) == 0:
+                empty = np.zeros(0, dtype=np.int64)
+                return empty, empty, np.zeros(0, dtype=np.float64)
+            sm = masks[v]
+            dm = (sm ^ (1 << i_ann)) | (1 << j_cre)
+            dst = np.array([m_map[int(x)] for x in dm], dtype=np.int64)
+            par = np.bitwise_count((sm & btw).astype(np.uint64)) & 1
             sgn = np.where(par == 1, -1.0, 1.0)
-            if is_up:
-                return float(np.real(np.sum(sgn[:, None] * np.conj(psi_mat[d_idx, :]) * psi_mat[valid, :])))
-            return float(np.real(np.sum(sgn[None, :] * np.conj(psi_mat[:, d_idx]) * psi_mat[:, valid])))
+            return v, dst, sgn
 
+        for j in range(L):
+            for i in range(L):
+                su, du_i, sgu = build_1p_op(u_masks, u_map, j, i)
+                sd, dd_i, sgd = build_1p_op(d_masks, d_map, j, i)
+                u_hops_cache[(j, i)] = (su, du_i, sgu)
+                d_hops_cache[(j, i)] = (sd, dd_i, sgd)
+                if j == i:
+                    g_up_mat[j, i] = n_up_sites[i]
+                    g_dn_mat[j, i] = n_dn_sites[i]
+                else:
+                    g_up_mat[j, i] = (
+                        float(np.real(np.sum(sgu[:, None] * np.conj(psi_mat[du_i, :]) * psi_mat[su, :])))
+                        if len(su) > 0
+                        else 0.0
+                    )
+                    g_dn_mat[j, i] = (
+                        float(np.real(np.sum(sgd[None, :] * np.conj(psi_mat[:, dd_i]) * psi_mat[:, sd])))
+                        if len(sd) > 0
+                        else 0.0
+                    )
+
+        def eval_up_dn_prod(ju: int, iu: int, jd: int, id_s: int) -> float:
+            su, du_i, sgu = u_hops_cache[(ju, iu)]
+            sd, dd_i, sgd = d_hops_cache[(jd, id_s)]
+            if len(su) == 0 or len(sd) == 0:
+                return 0.0
+            return float(
+                np.real(
+                    np.sum(
+                        np.outer(sgu, sgd)
+                        * np.conj(psi_mat[np.ix_(du_i, dd_i)])
+                        * psi_mat[np.ix_(su, sd)]
+                    )
+                )
+            )
+
+        def eval_singlet_pair_list(pairs: Sequence[Tuple[Tuple[int, int], Tuple[int, int]]]) -> Tuple[float, float]:
+            if not pairs:
+                return 0.0, 0.0
+            ra, ca = [], []
+            for (i0, i1), (j0, j1) in pairs:
+                rv = 0.5 * (
+                    eval_up_dn_prod(j1, i1, j0, i0)
+                    + eval_up_dn_prod(j0, i0, j1, i1)
+                    + eval_up_dn_prod(j1, i0, j0, i1)
+                    + eval_up_dn_prod(j0, i1, j1, i0)
+                )
+                disc = 0.5 * (
+                    g_up_mat[j1, i1] * g_dn_mat[j0, i0]
+                    + g_dn_mat[j1, i0] * g_up_mat[j0, i1]
+                    + g_up_mat[j1, i0] * g_dn_mat[j0, i1]
+                    + g_dn_mat[j1, i1] * g_up_mat[j0, i0]
+                )
+                ra.append(rv)
+                ca.append(rv - disc)
+            return float(np.mean(ra)), float(np.mean(ca))
+
+        def eval_triplet_pair_list(pairs: Sequence[Tuple[Tuple[int, int], Tuple[int, int]]]) -> Tuple[float, float]:
+            if not pairs:
+                return 0.0, 0.0
+            ra, ca = [], []
+            for (i0, i1), (j0, j1) in pairs:
+                if i0 == i1 or j0 == j1:
+                    rv = 0.0
+                else:
+                    v0 = np.flatnonzero(((u_masks & (1 << i0)) != 0) & ((u_masks & (1 << i1)) != 0)).astype(np.int64)
+                    if len(v0) == 0:
+                        rv = 0.0
+                    else:
+                        m0 = u_masks[v0]
+                        s1 = np.where((np.bitwise_count((m0 & ((1 << i0) - 1)).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
+                        m1 = m0 ^ (1 << i0)
+                        s2 = np.where((np.bitwise_count((m1 & ((1 << i1) - 1)).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
+                        m2 = m1 ^ (1 << i1)
+                        keep = ((m2 & (1 << j1)) == 0) & ((m2 & (1 << j0)) == 0)
+                        if not np.any(keep):
+                            rv = 0.0
+                        else:
+                            vk = v0[keep]
+                            m2k = m2[keep]
+                            s12 = (s1 * s2)[keep]
+                            s3 = np.where(
+                                (np.bitwise_count((m2k & ((1 << j1) - 1)).astype(np.uint64)) & 1) == 1, -1.0, 1.0
+                            )
+                            m3k = m2k | (1 << j1)
+                            s4 = np.where(
+                                (np.bitwise_count((m3k & ((1 << j0) - 1)).astype(np.uint64)) & 1) == 1, -1.0, 1.0
+                            )
+                            m4k = m3k | (1 << j0)
+                            dst_k = np.array([u_map[int(x)] for x in m4k], dtype=np.int64)
+                            sg_tot = s12 * s3 * s4
+                            rv = float(np.real(np.sum(sg_tot[:, None] * np.conj(psi_mat[dst_k, :]) * psi_mat[vk, :])))
+                disc = float(g_up_mat[j0, i0] * g_up_mat[j1, i1] - g_up_mat[j0, i1] * g_up_mat[j1, i0])
+                ra.append(rv)
+                ca.append(rv - disc)
+            return float(np.mean(ra)), float(np.mean(ca))
+
+        if self.is_2d:
+            geom = self._2d_pair_geometry()
+            sw_r = sorted(geom["site_pairs"].keys())
+            sw_raw, sw_conn, dens_conn, spin_zz = [], [], [], []
+            for r in sw_r:
+                s_ra, s_ca, dc_a, sz_a = [], [], [], []
+                for i, j in geom["site_pairs"][r]:
+                    rv = eval_up_dn_prod(j, i, j, i)
+                    disc = float(g_up_mat[j, i] * g_dn_mat[j, i])
+                    s_ra.append(rv)
+                    s_ca.append(rv - disc)
+                    d_ij, s_ij = site_pair_dens_sz(i, j)
+                    dc_a.append(d_ij)
+                    sz_a.append(s_ij)
+                sw_raw.append(float(np.mean(s_ra)))
+                sw_conn.append(float(np.mean(s_ca)))
+                dens_conn.append(float(np.mean(dc_a)))
+                spin_zz.append(float(np.mean(sz_a)))
+
+            bs_r = sorted(geom["rung_pairs"].keys())
+            bs_raw, bs_conn, tp_raw, tp_conn = [], [], [], []
+            for r in bs_r:
+                bra, bca = eval_singlet_pair_list(geom["rung_pairs"][r])
+                tra, tca = eval_triplet_pair_list(geom["rung_pairs"][r])
+                bs_raw.append(bra)
+                bs_conn.append(bca)
+                tp_raw.append(tra)
+                tp_conn.append(tca)
+
+            leg_r = sorted(geom["leg_pairs"].keys())
+            leg_raw, leg_conn = [], []
+            for r in leg_r:
+                lra, lca = eval_singlet_pair_list(geom["leg_pairs"][r])
+                leg_raw.append(lra)
+                leg_conn.append(lca)
+
+            cross_r = sorted(geom["cross_pairs"].keys())
+            cross_raw, cross_conn = [], []
+            for r in cross_r:
+                cra, cca = eval_singlet_pair_list(geom["cross_pairs"][r])
+                cross_raw.append(cra)
+                cross_conn.append(cca)
+
+            rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in self.rung_bonds()]
+            mean_rung_sz = float(np.mean(rung_sz_vals)) if rung_sz_vals else 0.0
+
+            s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
+            s_rung_nl = float(sum(bs_conn[1:])) if len(bs_conn) > 1 else 0.0
+            s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
+            s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
+            s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
+            d_wave_rev = bool(s_rung_nl > 1e-4 and s_cross_nl < -1e-4)
+
+            channels = {
+                "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
+                "rung_singlet": s_rung_nl,
+                "rung_leg_cross_singlet": s_cross_nl,
+                "leg_singlet": s_leg_nl,
+                "onsite_singlet_s_wave": s_sw_nl,
+                "rung_triplet_p_wave": s_tp_nl,
+            }
+            if d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
+                dom_ch = "d_wave_rung_singlet"
+            else:
+                cand_map = {
+                    "extended_s_wave_rung_singlet": s_rung_nl,
+                    "leg_bond_singlet": s_leg_nl,
+                    "onsite_singlet_s_wave": s_sw_nl,
+                    "rung_triplet_p_wave": s_tp_nl,
+                }
+                dom_ch = max(cand_map, key=lambda k: cand_map[k])
+                if cand_map[dom_ch] <= 1e-4:
+                    dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
+
+            return {
+                "n_up_expectation": float(self.n_up),
+                "n_down_expectation": float(self.n_down),
+                "n_elec_expectation": float(self.n_elec),
+                "particle_number_variance": 0.0,
+                "hole_doping": self.hole_doping,
+                "double_occupancy": double_occ,
+                "mean_rung_sz_corr": mean_rung_sz,
+                "pair_distances": sw_r,
+                "density_distances": sw_r,
+                "pair_swave_raw": sw_raw,
+                "pair_swave_conn": sw_conn,
+                "bond_pair_distances": bs_r,
+                "pair_rung_singlet_raw": bs_raw,
+                "pair_rung_singlet_conn": bs_conn,
+                "pair_bond_singlet_raw": bs_raw,
+                "pair_bond_singlet_conn": bs_conn,
+                "leg_pair_distances": leg_r,
+                "pair_leg_singlet_raw": leg_raw,
+                "pair_leg_singlet_conn": leg_conn,
+                "cross_pair_distances": cross_r,
+                "pair_rung_leg_cross_raw": cross_raw,
+                "pair_rung_leg_cross_conn": cross_conn,
+                "pair_triplet_pwave_raw": tp_raw,
+                "pair_triplet_pwave_conn": tp_conn,
+                "density_corr_conn": dens_conn,
+                "spin_zz_corr": spin_zz,
+                "pair_swave_conn_nonlocal_sum": s_sw_nl,
+                "pair_rung_singlet_conn_nonlocal_sum": s_rung_nl,
+                "pair_bond_singlet_conn_nonlocal_sum": s_rung_nl,
+                "pair_leg_singlet_conn_nonlocal_sum": s_leg_nl,
+                "pair_rung_leg_cross_conn_sum": s_cross_nl,
+                "pair_triplet_pwave_conn_nonlocal_sum": s_tp_nl,
+                "d_wave_sign_reversal_verified": d_wave_rev,
+                "integrated_nonlocal_pair_conn": channels,
+                "dominant_pairing_candidate": dom_ch,
+            }
+
+        # 1D Hubbard direct canonical-sector correlations
         max_r = (L // 2) + 1 if self.bc == "periodic" else L
         sw_r = list(range(max_r))
-        sw_raw, sw_conn = [], []
+        sw_raw, sw_conn, dens_conn, spin_zz = [], [], [], []
         for r in sw_r:
-            ra, ca = [], []
+            ra, ca, dc_a, sz_a = [], [], [], []
             i_max = L if self.bc == "periodic" else (L - r)
             for i in range(i_max):
                 j = (i + r) % L
-                if i == j:
-                    rv = float(np.sum((np.abs(psi_mat) ** 2) * np.outer(u_occ[:, i], d_occ[:, i])))
-                else:
-                    p, q = (i, j) if i < j else (j, i)
-                    btw = ((1 << q) - 1) ^ ((1 << (p + 1)) - 1)
-                    vu = np.flatnonzero(((u_masks & (1 << i)) != 0) & ((u_masks & (1 << j)) == 0))
-                    vd = np.flatnonzero(((d_masks & (1 << i)) != 0) & ((d_masks & (1 << j)) == 0))
-                    if len(vu) == 0 or len(vd) == 0:
-                        rv = 0.0
-                    else:
-                        du_i = np.array([u_map[int((m ^ (1 << i)) | (1 << j))] for m in u_masks[vu]], dtype=np.int64)
-                        dd_i = np.array([d_map[int((m ^ (1 << i)) | (1 << j))] for m in d_masks[vd]], dtype=np.int64)
-                        su = np.where((np.bitwise_count((u_masks[vu] & btw).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
-                        sd = np.where((np.bitwise_count((d_masks[vd] & btw).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
-                        rv = float(
-                            np.real(
-                                np.sum(
-                                    np.outer(su, sd)
-                                    * np.conj(psi_mat[np.ix_(du_i, dd_i)])
-                                    * psi_mat[np.ix_(vu, vd)]
-                                )
-                            )
-                        )
-                disc = hop_1p(u_masks, u_map, True, j, i) * hop_1p(d_masks, d_map, False, j, i)
+                rv = eval_up_dn_prod(j, i, j, i)
+                disc = float(g_up_mat[j, i] * g_dn_mat[j, i])
                 ra.append(rv)
                 ca.append(rv - disc)
+                d_ij, s_ij = site_pair_dens_sz(i, j)
+                dc_a.append(d_ij)
+                sz_a.append(s_ij)
             sw_raw.append(float(np.mean(ra)))
             sw_conn.append(float(np.mean(ca)))
+            dens_conn.append(float(np.mean(dc_a)))
+            spin_zz.append(float(np.mean(sz_a)))
+
+        bonds = self.nn_bonds()
+        nb = len(bonds)
+        max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
+        bs_r = list(range(max_rb))
+        bs_raw, bs_conn, tp_raw, tp_conn = [], [], [], []
+        for r in bs_r:
+            b_max = nb if self.bc == "periodic" else (nb - r)
+            plist = [(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
+            bra, bca = eval_singlet_pair_list(plist)
+            tra, tca = eval_triplet_pair_list(plist)
+            bs_raw.append(bra)
+            bs_conn.append(bca)
+            tp_raw.append(tra)
+            tp_conn.append(tca)
 
         s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
-        dom_ch = "onsite_singlet_s_wave" if s_sw_nl > 1e-4 else "none_enhancing (repulsive / normal / SDW-CDW regime)"
+        s_bs_nl = float(sum(bs_conn[2:])) if len(bs_conn) > 2 else 0.0
+        s_tp_nl = float(sum(tp_conn[2:])) if len(tp_conn) > 2 else 0.0
+        channels = {
+            "onsite_singlet_s_wave": s_sw_nl,
+            "bond_singlet_extended_s_d": s_bs_nl,
+            "bond_triplet_p_wave": s_tp_nl,
+        }
+        dom_ch = max(channels, key=lambda k: channels[k])
+        if channels[dom_ch] <= 1e-4:
+            dom_ch = "none_enhancing (repulsive / normal / SDW-CDW regime)"
         return {
             "n_up_expectation": float(self.n_up),
             "n_down_expectation": float(self.n_down),
@@ -1201,10 +1771,20 @@ class FermionicLatticeModel:
             "hole_doping": self.hole_doping,
             "double_occupancy": double_occ,
             "pair_distances": sw_r,
+            "density_distances": sw_r,
             "pair_swave_raw": sw_raw,
             "pair_swave_conn": sw_conn,
+            "bond_pair_distances": bs_r,
+            "pair_bond_singlet_raw": bs_raw,
+            "pair_bond_singlet_conn": bs_conn,
+            "pair_triplet_pwave_raw": tp_raw,
+            "pair_triplet_pwave_conn": tp_conn,
+            "density_corr_conn": dens_conn,
+            "spin_zz_corr": spin_zz,
             "pair_swave_conn_nonlocal_sum": s_sw_nl,
-            "integrated_nonlocal_pair_conn": {"onsite_singlet_s_wave": s_sw_nl},
+            "pair_bond_singlet_conn_nonlocal_sum": s_bs_nl,
+            "pair_triplet_pwave_conn_nonlocal_sum": s_tp_nl,
+            "integrated_nonlocal_pair_conn": channels,
             "dominant_pairing_candidate": dom_ch,
         }
 
@@ -1351,6 +1931,48 @@ class FermionicLatticeModel:
                     b2[2 * x + 1] = 1
                     rem_d -= 1
             bitstrings.append(b2)
+
+            # 2b. For 2D ladders/cylinders, add opposite-spin rung-singlet seeds (crucial for repulsive d-wave!)
+            if self.is_2d and len(bitstrings) < k_states:
+                disjoint_rungs = [
+                    (x * self.ly + 2 * yb, x * self.ly + 2 * yb + 1)
+                    for x in range(self.lx)
+                    for yb in range(self.ly // 2)
+                ]
+                n_r_act = min(self.n_up, self.n_down, len(disjoint_rungs))
+                r_sel = spread_positions(len(disjoint_rungs), n_r_act)
+                while len(r_sel) < n_r_act:
+                    for idx_r in range(len(disjoint_rungs)):
+                        if idx_r not in r_sel:
+                            r_sel.append(idx_r)
+                            if len(r_sel) == n_r_act:
+                                break
+                for flip_phase in (0, 1):
+                    if len(bitstrings) >= k_states and flip_phase == 1:
+                        break
+                    br = np.zeros(P, dtype=np.uint8)
+                    used_u, used_d = 0, 0
+                    for m_idx, r_idx in enumerate(r_sel):
+                        s0, s1 = disjoint_rungs[r_idx]
+                        if ((m_idx + flip_phase) & 1) == 0:
+                            br[2 * s0] = 1
+                            br[2 * s1 + 1] = 1
+                        else:
+                            br[2 * s0 + 1] = 1
+                            br[2 * s1] = 1
+                        used_u += 1
+                        used_d += 1
+                    for x in range(L):
+                        if used_u < self.n_up and br[2 * x] == 0:
+                            br[2 * x] = 1
+                            used_u += 1
+                        if used_d < self.n_down and br[2 * x + 1] == 0:
+                            br[2 * x + 1] = 1
+                            used_d += 1
+                    if self.U > 0.0 and flip_phase == 0:
+                        bitstrings.insert(0, br)
+                    else:
+                        bitstrings.append(br)
 
             # 3..K: Random canonical bitstrings
             while len(bitstrings) < k_states:

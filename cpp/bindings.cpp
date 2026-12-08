@@ -5,7 +5,10 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -55,6 +58,11 @@ py::dict fermionic_obs_to_py_dict(const FermionicObservablesCpp& r) {
     d["energy_per_spin"] = r.energy_per_spin;
     d["energy_variance"] = r.energy_variance;
     d["gap"] = r.gap;
+    if (std::isnan(r.spin_gap)) {
+        d["spin_gap"] = py::none();
+    } else {
+        d["spin_gap"] = r.spin_gap;
+    }
     d["half_cut_entropy"] = r.half_cut_entropy;
     d["max_entropy"] = r.max_entropy;
     if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
@@ -88,11 +96,35 @@ py::dict fermionic_obs_to_py_dict(const FermionicObservablesCpp& r) {
         d["spin_zz_corr"] = r.spin_zz_corr;
         d["pair_swave_conn_nonlocal_sum"] = r.pair_swave_conn_nonlocal_sum;
         d["pair_bond_singlet_conn_nonlocal_sum"] = r.pair_bond_singlet_conn_nonlocal_sum;
-        py::dict ch;
-        ch["onsite_singlet_s_wave"] = r.pair_swave_conn_nonlocal_sum;
-        ch["bond_singlet_extended_s_d"] = r.pair_bond_singlet_conn_nonlocal_sum;
-        ch["bond_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
-        d["integrated_nonlocal_pair_conn"] = ch;
+        if (r.is_2d) {
+            d["mean_rung_sz_corr"] = r.mean_rung_sz_corr;
+            d["pair_rung_singlet_raw"] = r.pair_bond_singlet_raw;
+            d["pair_rung_singlet_conn"] = r.pair_bond_singlet_conn;
+            d["pair_rung_singlet_conn_nonlocal_sum"] = r.pair_bond_singlet_conn_nonlocal_sum;
+            d["leg_pair_distances"] = r.leg_pair_distances;
+            d["pair_leg_singlet_raw"] = r.pair_leg_singlet_raw;
+            d["pair_leg_singlet_conn"] = r.pair_leg_singlet_conn;
+            d["pair_leg_singlet_conn_nonlocal_sum"] = r.pair_leg_singlet_conn_nonlocal_sum;
+            d["cross_pair_distances"] = r.cross_pair_distances;
+            d["pair_rung_leg_cross_raw"] = r.pair_rung_leg_cross_raw;
+            d["pair_rung_leg_cross_conn"] = r.pair_rung_leg_cross_conn;
+            d["pair_rung_leg_cross_conn_sum"] = r.pair_rung_leg_cross_conn_sum;
+            d["d_wave_sign_reversal_verified"] = r.d_wave_sign_reversal_verified;
+            py::dict ch;
+            ch["d_wave_rung_singlet"] = r.d_wave_sign_reversal_verified ? r.pair_bond_singlet_conn_nonlocal_sum : 0.0;
+            ch["rung_singlet"] = r.pair_bond_singlet_conn_nonlocal_sum;
+            ch["rung_leg_cross_singlet"] = r.pair_rung_leg_cross_conn_sum;
+            ch["leg_singlet"] = r.pair_leg_singlet_conn_nonlocal_sum;
+            ch["onsite_singlet_s_wave"] = r.pair_swave_conn_nonlocal_sum;
+            ch["rung_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
+            d["integrated_nonlocal_pair_conn"] = ch;
+        } else {
+            py::dict ch;
+            ch["onsite_singlet_s_wave"] = r.pair_swave_conn_nonlocal_sum;
+            ch["bond_singlet_extended_s_d"] = r.pair_bond_singlet_conn_nonlocal_sum;
+            ch["bond_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
+            d["integrated_nonlocal_pair_conn"] = ch;
+        }
     } else {
         py::dict ch;
         ch["spinless_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
@@ -550,13 +582,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 bool use_hybrid_accel,
                 bool use_stm_wavefront
             ) {
-                Eigen::VectorXd t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out;
+                Eigen::VectorXd t_out, e_out, ee_out, cv_out, cve_out, s_out, sf_out, w_out, we_out, chi_out, acc_out, sw_out;
                 int64_t total_evals = 0;
                 int64_t stm_commits = 0;
                 {
                     py::gil_scoped_release release;
                     std::tie(
-                        t_out, e_out, cv_out, cve_out, s_out, sf_out, w_out, chi_out, acc_out, sw_out, total_evals, stm_commits
+                        t_out, e_out, ee_out, cv_out, cve_out, s_out, sf_out, w_out, we_out, chi_out, acc_out, sw_out, total_evals, stm_commits
                     ) = self.thermodynamics_qmc_parallel(
                         temperatures, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel, use_stm_wavefront
                     );
@@ -564,11 +596,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 py::dict res;
                 res["temperatures"] = t_out;
                 res["energy_per_spin"] = e_out;
+                res["energy_err"] = ee_out;
                 res["specific_heat_per_spin"] = cv_out;
                 res["specific_heat_err"] = cve_out;
                 res["entropy_per_spin"] = s_out;
                 res["itinerant_entropy_per_spin"] = sf_out;
                 res["mean_flux"] = w_out;
+                res["mean_flux_err"] = we_out;
                 res["flux_susceptibility"] = chi_out;
                 res["acceptance_rate"] = acc_out;
                 res["swap_acceptance_rate"] = sw_out;
@@ -642,12 +676,12 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 bool use_hybrid_accel,
                 bool use_stm_wavefront
             ) {
-                Eigen::VectorXd t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o;
+                Eigen::VectorXd t_o, e_o, ee_o, cv_o, cve_o, s_o, sf_o, w_o, we_o, chi_o, acc_o, sw_o;
                 int64_t total_evals = 0;
                 int64_t stm_commits = 0;
                 {
                     py::gil_scoped_release release;
-                    std::tie(t_o, e_o, cv_o, cve_o, s_o, sf_o, w_o, chi_o, acc_o, sw_o, total_evals, stm_commits) =
+                    std::tie(t_o, e_o, ee_o, cv_o, cve_o, s_o, sf_o, w_o, we_o, chi_o, acc_o, sw_o, total_evals, stm_commits) =
                         self.thermodynamics_qmc_parallel(
                             temperatures, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel, use_stm_wavefront
                         );
@@ -655,11 +689,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 py::dict res;
                 res["temperatures"] = t_o;
                 res["energy_per_spin"] = e_o;
+                res["energy_err"] = ee_o;
                 res["specific_heat_per_spin"] = cv_o;
                 res["specific_heat_err"] = cve_o;
                 res["entropy_per_spin"] = s_o;
                 res["itinerant_entropy_per_spin"] = sf_o;
                 res["mean_flux_10"] = w_o;
+                res["mean_flux_err"] = we_o;
                 res["flux_susceptibility"] = chi_o;
                 res["acceptance_rate"] = acc_o;
                 res["swap_acceptance_rate"] = sw_o;
@@ -1193,11 +1229,35 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         );
 
     // ------------------------------------------------------------------------
-    // 1D Hubbard & Spinless t-V Canonical Sector ED + 12-Coset Fermionic CAMPS
+    // 1D/2D Hubbard & Spinless t-V Canonical Sector ED + 12-Coset Fermionic CAMPS
     // ------------------------------------------------------------------------
     py::class_<FermionicCampsCpp>(m, "FermionicCampsCpp")
         .def(
-            py::init<const std::string&, int, bool, double, double, double, double, double, double, int, int, int>(),
+            py::init([](const std::string& family,
+                        int n_sites,
+                        bool periodic,
+                        double t,
+                        double t_prime,
+                        double U,
+                        double V,
+                        double V_prime,
+                        double hz,
+                        int n_up,
+                        int n_down,
+                        int n_elec,
+                        int l1,
+                        int l2,
+                        std::optional<bool> periodic_x,
+                        std::optional<bool> periodic_y,
+                        std::optional<double> t_perp) {
+                const int px_opt = periodic_x.has_value() ? (*periodic_x ? 1 : 0) : -1;
+                const int py_opt = periodic_y.has_value() ? (*periodic_y ? 1 : 0) : -1;
+                const double tp_val = t_perp.has_value() ? *t_perp : std::numeric_limits<double>::quiet_NaN();
+                return std::make_unique<FermionicCampsCpp>(
+                    family, n_sites, periodic, t, t_prime, U, V, V_prime, hz, n_up, n_down, n_elec,
+                    l1, l2, px_opt, py_opt, tp_val
+                );
+            }),
             py::arg("family") = "hubbard_1d",
             py::arg("n_sites") = 6,
             py::arg("periodic") = false,
@@ -1209,10 +1269,18 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("hz") = 0.0,
             py::arg("n_up") = -1,
             py::arg("n_down") = -1,
-            py::arg("n_elec") = -1
+            py::arg("n_elec") = -1,
+            py::arg("l1") = -1,
+            py::arg("l2") = -1,
+            py::arg("periodic_x") = py::none(),
+            py::arg("periodic_y") = py::none(),
+            py::arg("t_perp") = py::none()
         )
         .def_property_readonly("num_sites", &FermionicCampsCpp::num_sites)
         .def_property_readonly("num_modes", &FermionicCampsCpp::num_modes)
+        .def_property_readonly("lx", &FermionicCampsCpp::lx)
+        .def_property_readonly("ly", &FermionicCampsCpp::ly)
+        .def_property_readonly("is_2d", &FermionicCampsCpp::is_2d)
         .def_property_readonly("sector_dimension", &FermionicCampsCpp::sector_dimension)
         .def_property_readonly("is_spinful", &FermionicCampsCpp::is_spinful)
         .def_property_readonly("hole_doping", &FermionicCampsCpp::hole_doping)
@@ -1313,8 +1381,16 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 bool compute_variance,
                 bool compute_magic,
                 int magic_samples,
-                uint64_t seed
+                uint64_t seed,
+                int l1,
+                int l2,
+                std::optional<bool> periodic_x,
+                std::optional<bool> periodic_y,
+                std::optional<double> base_t_perp
             ) {
+                const int px_opt = periodic_x.has_value() ? (*periodic_x ? 1 : 0) : -1;
+                const int py_opt = periodic_y.has_value() ? (*periodic_y ? 1 : 0) : -1;
+                const double tp_val = base_t_perp.has_value() ? *base_t_perp : std::numeric_limits<double>::quiet_NaN();
                 std::vector<FermionicObservablesCpp> vec;
                 int64_t stm_commits = 0;
                 int64_t coop_improvements = 0;
@@ -1325,7 +1401,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                         family, n_sites, periodic, t, t_prime, param_name, values,
                         base_U, base_V, base_V_prime, hz, n_up, n_down, n_elec,
                         chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol,
-                        n_trials, coop_rounds, compute_variance, compute_magic, magic_samples, seed
+                        n_trials, coop_rounds, compute_variance, compute_magic, magic_samples, seed,
+                        l1, l2, px_opt, py_opt, tp_val
                     );
                 }
                 const int n_pts = static_cast<int>(vec.size());
@@ -1339,7 +1416,10 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     energies_ps(i) = ri.energy_per_spin;
                     variances(i) = ri.energy_variance;
                     s_half(i) = ri.half_cut_entropy;
-                    pair_sums(i) = ri.spinful ? ri.pair_swave_conn_nonlocal_sum : ri.pair_triplet_pwave_conn_nonlocal_sum;
+                    pair_sums(i) = ri.is_2d
+                                       ? ri.pair_bond_singlet_conn_nonlocal_sum
+                                       : (ri.spinful ? ri.pair_swave_conn_nonlocal_sum
+                                                     : ri.pair_triplet_pwave_conn_nonlocal_sum);
                     py_res.append(fermionic_obs_to_py_dict(ri));
                 }
                 py::dict out;
@@ -1382,6 +1462,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("compute_variance") = true,
             py::arg("compute_magic") = false,
             py::arg("magic_samples") = 2048,
-            py::arg("seed") = 42ULL
+            py::arg("seed") = 42ULL,
+            py::arg("l1") = -1,
+            py::arg("l2") = -1,
+            py::arg("periodic_x") = py::none(),
+            py::arg("periodic_y") = py::none(),
+            py::arg("base_t_perp") = py::none()
         );
 }

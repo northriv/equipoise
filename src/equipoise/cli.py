@@ -72,13 +72,14 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--g-ab", type=float, default=None, help="In-plane g-factor")
     p.add_argument("--g-c", type=float, default=None, help="Out-of-plane c* g-factor")
     p.add_argument("--sites", type=int, default=None, help="Number of lattice sites L for 1D Hubbard / t-V models")
-    p.add_argument("--t", type=float, default=None, help="Nearest-neighbor fermion hopping t")
-    p.add_argument("--t-prime", type=float, default=None, help="Next-nearest-neighbor fermion hopping t'")
+    p.add_argument("--t", type=float, default=None, help="Nearest-neighbor fermion hopping t (leg hopping in hubbard_2d)")
+    p.add_argument("--t-perp", type=float, default=None, help="Transverse rung fermion hopping t_perp for hubbard_2d (defaults to t)")
+    p.add_argument("--t-prime", type=float, default=None, help="Next-nearest-neighbor / plaquette diagonal fermion hopping t'")
     p.add_argument("--U", type=float, default=None, help="On-site Hubbard interaction U (U < 0 attractive pairing, U > 0 repulsive)")
     p.add_argument("--V", type=float, default=None, help="Nearest-neighbor density interaction V")
     p.add_argument("--V-prime", type=float, default=None, help="Next-nearest-neighbor density interaction V'")
-    p.add_argument("--n-up", type=int, default=None, help="Canonical spin-up electron count N_up (hubbard_1d)")
-    p.add_argument("--n-down", type=int, default=None, help="Canonical spin-down electron count N_down (hubbard_1d)")
+    p.add_argument("--n-up", type=int, default=None, help="Canonical spin-up electron count N_up (hubbard_1d / hubbard_2d)")
+    p.add_argument("--n-down", type=int, default=None, help="Canonical spin-down electron count N_down (hubbard_1d / hubbard_2d)")
     p.add_argument("--n-elec", type=int, default=None, help="Total canonical fermion count N_elec")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
 
@@ -118,6 +119,7 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "g_c": args.g_c,
         "n_sites": args.sites,
         "t": args.t,
+        "t_perp": args.t_perp,
         "t_prime": args.t_prime,
         "U": args.U,
         "V": args.V,
@@ -323,11 +325,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  Parity <(-1)^N> = {ob['fermion_parity']:+.8f}   "
                     f"(Var(N) = {ob.get('particle_number_variance', 0.0):.2e}, <N> = {ob.get('n_elec_expectation', 0.0):.4f})"
                 )
-            for pk in ("pair_swave_conn_nonlocal_sum", "pair_bond_singlet_conn_nonlocal_sum", "pair_triplet_pwave_conn_nonlocal_sum"):
+            for pk in (
+                "pair_rung_singlet_conn_nonlocal_sum",
+                "pair_rung_leg_cross_conn_sum",
+                "pair_leg_singlet_conn_nonlocal_sum",
+                "pair_swave_conn_nonlocal_sum",
+                "pair_bond_singlet_conn_nonlocal_sum",
+                "pair_triplet_pwave_conn_nonlocal_sum",
+            ):
+                if pk == "pair_bond_singlet_conn_nonlocal_sum" and ob.get("pair_rung_singlet_conn_nonlocal_sum") is not None:
+                    continue
                 if ob.get(pk) is not None:
                     print(f"  {pk:35s} = {ob[pk]:+.6f}")
+            if ob.get("d_wave_sign_reversal_verified") is not None:
+                print(f"  d-wave sign rev.= {ob['d_wave_sign_reversal_verified']}")
             if ob.get("dominant_pairing_candidate"):
                 print(f"  Dominant channel= {ob['dominant_pairing_candidate']}")
+            if ob.get("spin_gap") is not None:
+                print(f"  Triplet spin gap= {ob['spin_gap']:.6f}")
             if ob.get("gap") is not None:
                 print(f"  Excitation gap  = {ob['gap']:.6f}")
             if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):
@@ -402,12 +417,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 w_str = f"{ob['mean_flux']:+.4f}" if isinstance(ob.get("mean_flux"), (int, float)) else "N/A"
                 g_str = f"{ob['gap']:.4f}" if isinstance(ob.get("gap"), (int, float)) else "N/A"
                 if spec.is_fermionic:
-                    p_conn = ob.get("pair_swave_conn_nonlocal_sum", ob.get("pair_triplet_pwave_conn_nonlocal_sum"))
-                    p_str = f"{p_conn:+.5f}" if isinstance(p_conn, (int, float)) else "N/A"
-                    print(
-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
-                        f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
-                    )
+                    if spec.family == "hubbard_2d":
+                        pr_c = ob.get("pair_rung_singlet_conn_nonlocal_sum")
+                        prl_c = ob.get("pair_rung_leg_cross_conn_sum")
+                        sg_s = f"{ob['spin_gap']:.4f}" if isinstance(ob.get("spin_gap"), (int, float)) else "N/A"
+                        print(
+                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                            f"P_rung = {pr_c if pr_c is not None else 0.0:+.5f} | P_rl = {prl_c if prl_c is not None else 0.0:+.5f} | "
+                            f"spin_gap = {sg_s} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                        )
+                    else:
+                        p_conn = ob.get("pair_swave_conn_nonlocal_sum", ob.get("pair_triplet_pwave_conn_nonlocal_sum"))
+                        p_str = f"{p_conn:+.5f}" if isinstance(p_conn, (int, float)) else "N/A"
+                        print(
+                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                            f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                        )
                 else:
                     print(
                         f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
