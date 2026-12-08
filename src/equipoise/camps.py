@@ -913,6 +913,7 @@ class CliffordAugmentedMPS:
         init_clifford_gates: Sequence[CliffordGate] | None = None,
         init_tensors: Sequence[np.ndarray] | None = None,
         cosets: Sequence[TwoQubitCliffordCoset] | None = None,
+        bond_cosets: Sequence[Sequence[TwoQubitCliffordCoset]] | None = None,
     ):
         if mode not in ("mps", "flux_mps", "camps"):
             raise ValueError("mode must be 'mps', 'flux_mps', or 'camps'")
@@ -923,6 +924,13 @@ class CliffordAugmentedMPS:
         self.chi_max = int(chi_max)
         self.mode = mode
         self.cosets: Tuple[TwoQubitCliffordCoset, ...] = tuple(cosets) if cosets is not None else CL2_ENTANGLING_COSETS
+        if bond_cosets is not None:
+            bc_tuple = tuple(tuple(bc) for bc in bond_cosets)
+            if len(bc_tuple) != max(0, self.P - 1):
+                raise ValueError(f"bond_cosets must have length P - 1 = {max(0, self.P - 1)}, got {len(bc_tuple)}")
+            self.bond_cosets: Tuple[Tuple[TwoQubitCliffordCoset, ...], ...] | None = bc_tuple
+        else:
+            self.bond_cosets = None
         self.use_flux_init = bool(use_flux_init) if mode == "camps" else (mode == "flux_mps")
         self.svd_cutoff = float(svd_cutoff)
         self.rng = np.random.default_rng(seed)
@@ -1152,9 +1160,16 @@ class CliffordAugmentedMPS:
 
         return matvec
 
-    def _select_optimal_cl2_coset(self, theta: np.ndarray) -> Tuple[int, np.ndarray, float]:
+    def _cosets_for_bond(self, k: int | None = None) -> Tuple[TwoQubitCliffordCoset, ...]:
+        if k is not None and self.bond_cosets is not None:
+            return self.bond_cosets[int(k)]
+        return self.cosets
+
+    def _select_optimal_cl2_coset(
+        self, theta: np.ndarray, k: int | None = None
+    ) -> Tuple[int, np.ndarray, float]:
         """
-        Evaluates all 20 entanglement-distinct 2-qubit Clifford cosets `w in Cl_2 / (Cl_1 x Cl_1)`
+        Evaluates all entanglement-distinct 2-qubit Clifford cosets `w` active on bond `(k | k+1)`
         on `theta (dl, 2, 2, dr)` via `theta'(w) = w^dag theta`, selecting `w*` that minimizes
         truncation weight + von Neumann entanglement entropy across the `(k | k+1)` cut.
         """
@@ -1164,8 +1179,9 @@ class CliffordAugmentedMPS:
         best_score = float("inf")
         best_entropy = 0.0
         best_th = theta
+        active_cosets = self._cosets_for_bond(k)
 
-        for idx, coset in enumerate(self.cosets):
+        for idx, coset in enumerate(active_cosets):
             if idx == 0:
                 cand4 = th_mid
             else:
@@ -1311,9 +1327,9 @@ class CliffordAugmentedMPS:
                 self.energy = e_loc
 
                 if allow_cl2:
-                    c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt)
+                    c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt, k=k)
                     if c_idx != 0:
-                        g2 = self._remap_two_qubit_gates(self.cosets[c_idx].gates, k, k + 1)
+                        g2 = self._remap_two_qubit_gates(self._cosets_for_bond(k)[c_idx].gates, k, k + 1)
                         self.clifford_gates.extend(g2)
                         self.h_eff.conjugate_gates_in_place(g2, adjoint=True)
                         self.disentangle_moves += 1
@@ -1352,9 +1368,9 @@ class CliffordAugmentedMPS:
                 self.energy = e_loc
 
                 if allow_cl2:
-                    c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt)
+                    c_idx, theta_opt, _ = self._select_optimal_cl2_coset(theta_opt, k=k)
                     if c_idx != 0:
-                        g2 = self._remap_two_qubit_gates(self.cosets[c_idx].gates, k, k + 1)
+                        g2 = self._remap_two_qubit_gates(self._cosets_for_bond(k)[c_idx].gates, k, k + 1)
                         self.clifford_gates.extend(g2)
                         self.h_eff.conjugate_gates_in_place(g2, adjoint=True)
                         self.disentangle_moves += 1

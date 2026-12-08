@@ -880,6 +880,75 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertGreater(float(stm1["impurity_s2s"][3]), 0.68)
         self.assertLess(float(stm1["impurity_bath_singlet_sums"][3]), -0.60)
 
+    def test_kondo_lattice_and_periodic_anderson_doniach_sw_and_kamestm_parity(self):
+        from equipoise.kondo import (
+            KondoLatticeChain,
+            PeriodicAndersonChain,
+            run_kondo_lattice_camps,
+            run_periodic_anderson_camps,
+        )
+
+        # 1. Machine-precision C++20 vs Python parity on KondoLatticeChain ED (integer & half-integer 2*Sz, OBC & PBC)
+        for bc, nc, tsz in [("open", 4, 0), ("periodic", 3, 1)]:
+            kl = KondoLatticeChain(n_sites=4, bc=bc, t=1.0, J_K=2.2, J_H=0.3, U_c=0.5, n_elec=nc, two_sz=tsz)
+            r_py = kl.exact_sector_ed(use_cpp=False)
+            r_cpp = kl.exact_sector_ed(use_cpp=True)
+            self.assertEqual(r_cpp["backend"], "cpp20_eigen_lanczos")
+            self.assertAlmostEqual(r_py["energy"], r_cpp["energy"], places=11)
+            self.assertAlmostEqual(r_py["total_spin_s2"], r_cpp["total_spin_s2"], places=10)
+            self.assertAlmostEqual(r_py["mean_local_kondo_singlet"], r_cpp["mean_local_kondo_singlet"], places=10)
+            self.assertAlmostEqual(r_py["mean_nn_f_spin_corr"], r_cpp["mean_nn_f_spin_corr"], places=10)
+            self.assertAlmostEqual(r_py["half_cut_entropy"], r_cpp["half_cut_entropy"], places=10)
+            if r_py["spin_gap"] is not None:
+                self.assertAlmostEqual(r_py["spin_gap"], r_cpp["spin_gap"], places=10)
+            if r_py["charge_gap"] is not None:
+                self.assertAlmostEqual(r_py["charge_gap"], r_cpp["charge_gap"], places=10)
+
+        # 2. C++20 Hybrid (12, 4, 4) Z_2^F CAMPS vs ED & kamestm cooperative J_K scan
+        kl_ins = KondoLatticeChain(n_sites=4, bc="open", t=1.0, J_K=2.8, J_H=0.15, n_elec=4, two_sz=0)
+        ed_ins = kl_ins.exact_sector_ed(use_cpp=True)
+        c_ins = run_kondo_lattice_camps(kl_ins, method="camps", chi_max=18, n_sweeps=6, use_cpp=True)
+        m_ins = run_kondo_lattice_camps(kl_ins, method="mps", chi_max=18, n_sweeps=6, use_cpp=True)
+        self.assertLess(abs(c_ins["energy"] - ed_ins["energy"]), 1e-3)
+        self.assertAlmostEqual(abs(c_ins["fermion_parity_expectation"]), 1.0, places=6)
+        self.assertLess(c_ins["mps_max_entropy"], 0.75 * m_ins["mps_max_entropy"])
+
+        jk_vals = np.array([1.2, 2.0, 3.0], dtype=np.float64)
+        stm_kl = cpp.KondoLatticeCpp.scan_parameter_stm(
+            n_sites=4, periodic=False, param_name="J_K", values=jk_vals,
+            base_t=1.0, base_J_K=2.0, base_J_H=0.1, chi_max=16, n_sweeps=6,
+            use_clifford=True, n_trials=2, coop_rounds=1, seed=42,
+        )
+        self.assertGreaterEqual(int(stm_kl["stm_commits"]), 3)
+        self.assertEqual(len(stm_kl["energies"]), 3)
+
+        # 3. Machine-precision C++20 vs Python parity on PeriodicAndersonChain ED + A_c(omega), A_f(omega) + kamestm
+        pam0 = PeriodicAndersonChain(n_sites=3, bc="open", t=1.0, V_hyb=0.6, U=0.0)
+        rp0_cpp = pam0.exact_sector_ed(use_cpp=True, n_omega=101)
+        self.assertLess(rp0_cpp["free_fermion_spectral_max_error"], 1e-11)
+
+        pam = PeriodicAndersonChain(n_sites=4, bc="open", t=1.0, V_hyb=0.65, U=5.0)
+        rp_py = pam.exact_sector_ed(use_cpp=False, n_omega=121, n_lanczos_spectral=200, tol=1e-13, max_iter=240)
+        rp_cpp = pam.exact_sector_ed(use_cpp=True, n_omega=121, n_lanczos_spectral=200, tol=1e-13, max_iter=240)
+        self.assertAlmostEqual(rp_py["energy"], rp_cpp["energy"], places=10)
+        self.assertAlmostEqual(rp_py["spin_gap"], rp_cpp["spin_gap"], places=9)
+        self.assertAlmostEqual(rp_py["mean_f_local_moment_s2"], rp_cpp["mean_f_local_moment_s2"], places=9)
+        self.assertAlmostEqual(rp_py["mean_local_kondo_singlet"], rp_cpp["mean_local_kondo_singlet"], places=9)
+        self.assertAlmostEqual(rp_cpp["spectral_sum_rule_c"], 1.0, places=9)
+        self.assertAlmostEqual(rp_cpp["spectral_sum_rule_f"], 1.0, places=9)
+        self.assertLess(float(np.max(np.abs(np.asarray(rp_py["spectral_A_c"]) - np.asarray(rp_cpp["spectral_A_c"])))), 1e-3)
+        self.assertLess(float(np.max(np.abs(np.asarray(rp_py["spectral_A_f"]) - np.asarray(rp_cpp["spectral_A_f"])))), 1e-3)
+
+        cp_pam = run_periodic_anderson_camps(pam, method="camps", chi_max=20, n_sweeps=6, use_cpp=True)
+        self.assertLess(abs(cp_pam["energy"] - rp_cpp["energy"]), 1.5e-2)
+
+        stm_pam = cpp.PeriodicAndersonCpp.scan_parameter_stm(
+            n_sites=3, periodic=False, param_name="V_hyb", values=np.array([0.4, 0.7], dtype=np.float64),
+            base_t=1.0, base_V_hyb=0.5, base_U=4.0, base_eps_f=-2.0, symmetric_eps_f=True,
+            chi_max=16, n_sweeps=5, mode=2, n_trials=2, coop_rounds=1, seed=42,
+        )
+        self.assertGreaterEqual(int(stm_pam["stm_commits"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

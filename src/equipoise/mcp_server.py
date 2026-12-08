@@ -34,11 +34,11 @@ from .lab import (
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Single-Impurity Anderson / Kondo models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
+    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', or 'anderson_impurity_1d'.",
+            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', 'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'.",
         },
         "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
         "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
@@ -115,6 +115,11 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "vacancy_sites": {"type": "array", "items": {"type": "integer"}, "description": "Non-magnetic S=0 vacancy site indices for spin1_haldane_chain or heisenberg_xyz_chain."},
         "impurity_site": {"type": "integer", "description": "Local potential impurity / vacancy site index for hubbard_1d, hubbard_2d, or tv_chain_1d."},
         "V_imp": {"type": "number", "description": "Local potential impurity strength V_imp * n_{imp}."},
+        "J_K": {"type": "number", "description": "Local Kondo exchange J_K in J_K sum_i s_{c,i}.S_{f,i} for kondo_lattice_1d (default 2.0)."},
+        "J_H": {"type": "number", "description": "Inter-site f-f Heisenberg RKKY / superexchange J_H in J_H sum_<ij> S_{f,i}.S_{f,j} for kondo_lattice_1d (default 0.0)."},
+        "U_c": {"type": "number", "description": "Conduction-band Hubbard repulsion U_c for kondo_lattice_1d (default 0.0)."},
+        "t_f": {"type": "number", "description": "Direct f-orbital hopping t_f for periodic_anderson_1d (default 0.0)."},
+        "two_sz": {"type": "integer", "description": "Integer 2*S_tot^z spin projection sector for kondo_lattice_1d (supports half-integer S_tot^z via odd two_sz)."},
         "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
         "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
     },
@@ -124,7 +129,7 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List all 12 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Single-Impurity Anderson / Kondo models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
+        "description": "List all 14 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

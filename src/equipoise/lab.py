@@ -59,6 +59,14 @@ from .impurity import (
     SpinHalfXXZChain,
     run_anderson_impurity_camps,
 )
+from .kondo import (
+    KondoLatticeChain,
+    MAX_KONDO_SECTOR_ED_DIM,
+    MAX_PAM_SECTOR_ED_DIM,
+    PeriodicAndersonChain,
+    run_kondo_lattice_camps,
+    run_periodic_anderson_camps,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -141,6 +149,16 @@ MODEL_ALIASES: Dict[str, str] = {
     "anderson_impurity_1d": "anderson_impurity_1d",
     "kondo_impurity": "anderson_impurity_1d",
     "kondo_impurity_1d": "anderson_impurity_1d",
+    "kondo_lattice": "kondo_lattice_1d",
+    "kondo_lattice_1d": "kondo_lattice_1d",
+    "kondo_heisenberg": "kondo_lattice_1d",
+    "kondo_heisenberg_1d": "kondo_lattice_1d",
+    "klm": "kondo_lattice_1d",
+    "klm_1d": "kondo_lattice_1d",
+    "periodic_anderson": "periodic_anderson_1d",
+    "periodic_anderson_1d": "periodic_anderson_1d",
+    "pam": "periodic_anderson_1d",
+    "pam_1d": "periodic_anderson_1d",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -311,6 +329,31 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "mps (Jordan-Wigner 2-site DMRG baseline)",
             ],
         },
+        {
+            "family": "kondo_lattice_1d",
+            "aliases": ["kondo_lattice", "kondo_heisenberg", "kondo_heisenberg_1d", "klm", "klm_1d"],
+            "geometry": "1D Kondo-Heisenberg lattice (L unit cells, P = 3*L qubits: 2*L conduction spin-orbitals + L localized S = 1/2 f-moments with S_{f,i}^2 = 3/4)",
+            "hamiltonian": "H = -t sum_{<ij>,s} (c_{is}^dag c_{js}+h.c.) + J_K sum_i s_{c,i}.S_{f,i} + J_H sum_<ij> S_{f,i}.S_{f,j} + U_c sum_i n_{c,i,up} n_{c,i,dn} - hz sum_i (s_{c,i}^z + S_{f,i}^z)",
+            "spin_convention": "Hybrid fermion-spin Jordan-Wigner mapping (conduction fermions on qubits 3i, 3i+1; localized spins S_{f,i} = sigma_{3i+2}/2 on qubits 3i+2); supports integer and half-integer S_tot^z (two_sz = 2*S_tot^z)",
+            "native_solvers": [
+                "ed (canonical (N_c, 2*S_tot^z) block-decomposed Lanczos ED with exact <S_tot^2>, spin/charge gaps, Doniach <s_c.S_f> vs <S_{f,i}.S_{f,i+1}>, S_ff(q) & <S_{tot,R}^2>, dim <= 800,000, up to L=8 / P=24)",
+                "camps (bond-selective (12, 4, 4) Z_2^F-preserving Hybrid Fermion-Spin CAMPS disentangling local Kondo Bell singlets to chi=1, P=3L<=64)",
+                "mps (hybrid Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
+        {
+            "family": "periodic_anderson_1d",
+            "aliases": ["periodic_anderson", "pam", "pam_1d"],
+            "geometry": "1D Periodic Anderson Model (L unit cells, 2*L spatial orbitals c_i & f_i, P = 4*L spin-orbitals)",
+            "hamiltonian": "H = -t sum_{<ij>,s} (c_{is}^dag c_{js}+h.c.) - t_f sum_{<ij>,s} (f_{is}^dag f_{js}+h.c.) - V_hyb sum_{i,s} (c_{is}^dag f_{is}+h.c.) + eps_f sum_{i,s} n_{f,is} + U sum_i n_{f,i,up} n_{f,i,dn} - hz sum_i (s_{c,i}^z + s_{f,i}^z)",
+            "spin_convention": "Canonical fermions mapped via orbital-interleaved Jordan-Wigner (c_{i,up}, c_{i,dn}, f_{i,up}, f_{i,dn}); defaults to symmetric Kondo point eps_f = -U/2 and half-filling N_up = N_dn = L",
+            "native_solvers": [
+                "ed (canonical (N_up, N_dn) Kronecker Lanczos ED + continued-fraction orbital-resolved spectral densities A_c(omega), A_f(omega) resolving the Kondo hybridization coherence gap & Schrieffer-Wolff J_K^SW = 8 V_hyb^2 / U, dim <= 860,000, up to L=6 / P=24)",
+                "camps (12-coset parity-even Z_2^F Fermionic CAMPS with exact <H^2>-<H>^2 variance, P=4L<=64)",
+                "camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
+                "mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
     ]
 
 
@@ -389,6 +432,12 @@ class SpinModelSpec:
     vacancy_sites: Tuple[int, ...] = ()
     impurity_site: int | None = None
     V_imp: float = 0.0
+    # Kondo-Heisenberg lattice & Periodic Anderson parameters (kondo_lattice_1d, periodic_anderson_1d)
+    J_K: float = 2.0
+    J_H: float = 0.0
+    U_c: float = 0.0
+    t_f: float = 0.0
+    two_sz: int | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -439,6 +488,11 @@ class SpinModelSpec:
         self.vacancy_sites = tuple(sorted({int(v) for v in (self.vacancy_sites or ())}))
         self.impurity_site = None if self.impurity_site is None else int(self.impurity_site)
         self.V_imp = float(self.V_imp)
+        self.J_K = float(self.J_K)
+        self.J_H = float(self.J_H)
+        self.U_c = float(self.U_c)
+        self.t_f = float(self.t_f)
+        self.two_sz = None if self.two_sz is None else int(self.two_sz)
         if self.B_cubic is not None:
             self.B_cubic = (float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2]))
         if self.B_cryst is not None:
@@ -465,6 +519,47 @@ class SpinModelSpec:
     @property
     def is_impurity(self) -> bool:
         return self.family == "anderson_impurity_1d"
+
+    @property
+    def is_kondo_lattice(self) -> bool:
+        return self.family == "kondo_lattice_1d"
+
+    @property
+    def is_periodic_anderson(self) -> bool:
+        return self.family == "periodic_anderson_1d"
+
+    def to_kondo_lattice_model(self) -> KondoLatticeChain:
+        _, _, bz = self.resolved_b_cubic()
+        exp = set(self.metadata.get("explicit_keys", []))
+        sz_arg = float(self.sz_target) if ("sz_target" in exp and self.two_sz is None) else None
+        return KondoLatticeChain(
+            n_sites=self.resolved_n_sites(),
+            bc=self.bc_x,
+            t=self.t,
+            J_K=self.J_K,
+            J_H=self.J_H,
+            U_c=self.U_c,
+            hz=bz,
+            n_elec=self.n_elec,
+            two_sz=self.two_sz,
+            sz_target=sz_arg,
+        )
+
+    def to_periodic_anderson_model(self) -> PeriodicAndersonChain:
+        _, _, bz = self.resolved_b_cubic()
+        return PeriodicAndersonChain(
+            n_sites=self.resolved_n_sites(),
+            bc=self.bc_x,
+            t=self.t,
+            t_f=self.t_f,
+            V_hyb=self.V_hyb,
+            U=self.U,
+            eps_f=self.eps_f,
+            hz=bz,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            n_elec=self.n_elec,
+        )
 
     def to_impurity_model(self) -> SingleImpurityAndersonChain:
         _, _, bz = self.resolved_b_cubic()
@@ -535,6 +630,12 @@ class SpinModelSpec:
         if self.num_spins is not None:
             return int(self.num_spins)
         if (
+            self.family in ("kondo_lattice_1d", "periodic_anderson_1d")
+            and self.l1 == 3
+            and "l1" not in self.metadata.get("explicit_keys", [])
+        ):
+            return 4
+        if (
             self.family in ("spin1_haldane_chain", "bose_hubbard_1d", "anderson_impurity_1d")
             and self.l1 == 3
             and "l1" not in self.metadata.get("explicit_keys", [])
@@ -584,12 +685,14 @@ class SpinModelSpec:
 
     @property
     def P(self) -> int:
+        if self.family == "periodic_anderson_1d":
+            return 4 * self.resolved_n_sites()
+        if self.family == "kondo_lattice_1d":
+            return 3 * self.resolved_n_sites()
         if self.family in ("hubbard_1d", "hubbard_2d", "anderson_impurity_1d"):
             return 2 * self.resolved_n_sites()
-        if self.family in ("tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d"):
+        if self.family in ("tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d", "heisenberg_xyz_chain"):
             return self.resolved_n_sites()
-        if self.family == "heisenberg_xyz_chain":
-            return int(self.num_spins if self.num_spins is not None else self.l1)
         if self.family == "hyperhoneycomb_3d":
             return 4 * self.l1 * self.l2 * self.l3
         return 2 * self.l1 * self.l2
@@ -633,6 +736,39 @@ class SpinModelSpec:
         """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        if self.family == "kondo_lattice_1d":
+            km = self.to_kondo_lattice_model()
+            s = (
+                f"H = {-km.t:+.4f} sum_<ij>,s (c_{{is}}^dag c_{{js}} + h.c.)"
+                f" {km.J_K:+.4f} sum_i s_{{c,i}} . S_{{f,i}}"
+            )
+            if abs(km.J_H) > 1e-15:
+                s += f" {km.J_H:+.4f} sum_<ij> S_{{f,i}} . S_{{f,j}}"
+            if abs(km.U_c) > 1e-15:
+                s += f" {km.U_c:+.4f} sum_i n_{{c,i,up}} n_{{c,i,dn}}"
+            if abs(km.hz) > 1e-15:
+                s += f" {-km.hz:+.4f} sum_i (s_{{c,i}}^z + S_{{f,i}}^z)"
+            return (
+                f"{s}   [1D Kondo-Heisenberg Lattice: L={km.n_sites} cells (P={km.P} hybrid qubits), "
+                f"bc={km.bc}, sector (N_c={km.n_elec}, 2*S_tot^z={km.two_sz})]"
+            )
+        if self.family == "periodic_anderson_1d":
+            pm = self.to_periodic_anderson_model()
+            s = (
+                f"H = {-pm.t:+.4f} sum_<ij>,s (c_{{is}}^dag c_{{js}} + h.c.)"
+                f" {-pm.V_hyb:+.4f} sum_{{i,s}} (c_{{is}}^dag f_{{is}} + h.c.)"
+                f" {pm.eps_f:+.4f} sum_{{i,s}} n_{{f,is}}"
+                f" {pm.U:+.4f} sum_i n_{{f,i,up}} n_{{f,i,dn}}"
+            )
+            if abs(pm.t_f) > 1e-15:
+                s += f" {-pm.t_f:+.4f} sum_<ij>,s (f_{{is}}^dag f_{{js}} + h.c.)"
+            if abs(pm.hz) > 1e-15:
+                s += f" {-pm.hz:+.4f} sum_i (s_{{c,i}}^z + s_{{f,i}}^z)"
+            sw_str = f", J_K^SW={pm.schrieffer_wolff_J_K:.4f}" if pm.schrieffer_wolff_J_K is not None else ""
+            return (
+                f"{s}   [1D Periodic Anderson: L={pm.n_sites} cells (2L={pm.n_orbitals} orbitals, P={pm.P} modes), "
+                f"bc={pm.bc}, sector (N_up={pm.n_up}, N_dn={pm.n_down}){sw_str}]"
+            )
         if self.family == "anderson_impurity_1d":
             im = self.to_impurity_model()
             s = (
@@ -751,6 +887,58 @@ class SpinModelSpec:
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
         items: List[Dict[str, Any]] = []
+        if self.is_kondo_lattice:
+            km = self.to_kondo_lattice_model()
+            items.append(
+                {
+                    "parameter": "Doniach exchange couplings (J_K vs J_H) & conduction Hubbard U_c",
+                    "resolved_value": (
+                        f"t = {km.t:+.4f}, J_K = {km.J_K:+.4f} ({'AFM Kondo screening' if km.J_K > 0 else 'FM Hund-like'}), "
+                        f"J_H = {km.J_H:+.4f}, U_c = {km.U_c:+.4f}, hz = {km.hz:+.4f}"
+                    ),
+                    "explicitly_specified": bool({"t", "J_K", "J_H", "U_c", "hz"} & exp),
+                    "confirm_if_ambiguous": "Confirm J_K > 0 (antiferromagnetic Kondo singlet screening: s_c.S_f = -3/4) vs J_H > 0 (inter-site f-f RKKY/Heisenberg superexchange competition).",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Conduction filling N_c & total spin projection 2*S_tot^z",
+                    "resolved_value": (
+                        f"L = {km.n_sites} cells (P = {km.P} qubits, bc = {km.bc}), N_c = {km.n_elec} "
+                        f"({'half-filling Kondo insulator' if km.n_elec == km.n_sites else 'doped metallic regime'}), "
+                        f"2*S_tot^z = {km.two_sz} (S_tot^z = {km.sz_target:+.1f}), sector dim = {km.sector_dimension:,d}"
+                    ),
+                    "explicitly_specified": bool({"n_sites", "l1", "n_elec", "two_sz", "sz_target"} & exp),
+                    "confirm_if_ambiguous": "Half-filling (N_c = L) stabilizes a spin- and charge-gapped Kondo insulator for J_K > 0, whereas doped N_c < L crosses from a heavy-fermion TLL paramagnet to Tsunetsugu-Sigrist-Ueda ferromagnetism at large J_K / t.",
+                }
+            )
+            return items
+        if self.is_periodic_anderson:
+            pm = self.to_periodic_anderson_model()
+            items.append(
+                {
+                    "parameter": "Periodic Anderson f-level eps_f, Hubbard U_f, V_hyb & Schrieffer-Wolff J_K^SW",
+                    "resolved_value": (
+                        f"eps_f = {pm.eps_f:+.4f} ({'symmetric -U/2' if abs(pm.eps_f + 0.5 * pm.U) < 1e-11 else 'asymmetric'}), "
+                        f"U_f = {pm.U:+.4f}, V_hyb = {pm.V_hyb:+.4f}, t = {pm.t:+.4f}, t_f = {pm.t_f:+.4f}, "
+                        f"J_K^SW = {pm.schrieffer_wolff_J_K if pm.schrieffer_wolff_J_K is not None else 'n/a'}"
+                    ),
+                    "explicitly_specified": bool({"t", "t_f", "V_hyb", "U", "eps_f"} & exp),
+                    "confirm_if_ambiguous": "Confirm symmetric Kondo-insulator regime (eps_f = -U/2, N_up = N_dn = L) vs mixed-valence / doped heavy-fermion regime.",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Unit-cell count L & canonical spin sector (N_up, N_dn)",
+                    "resolved_value": (
+                        f"L = {pm.n_sites} cells (2L = {pm.n_orbitals} orbitals, P = {pm.P} spin-orbitals, bc = {pm.bc}), "
+                        f"(N_up, N_dn) = ({pm.n_up}, {pm.n_down}), sector dim = {pm.sector_dimension:,d}"
+                    ),
+                    "explicitly_specified": bool({"n_sites", "l1", "n_up", "n_down", "n_elec"} & exp),
+                    "confirm_if_ambiguous": "Half-filling in PAM corresponds to N_up = N_dn = L (2 electrons per unit cell: 1 conduction + 1 f electron).",
+                }
+            )
+            return items
         if self.is_impurity:
             im = self.to_impurity_model()
             items.append(
@@ -872,7 +1060,7 @@ class SpinModelSpec:
             {
                 "parameter": "Lattice cluster size & boundary conditions",
                 "resolved_value": f"P = {self.P} spins (l1={self.l1}, l2={self.l2}{f', l3={self.l3}' if self.family == 'hyperhoneycomb_3d' else ''}), bc = ({self.bc_x}, {self.bc_y})",
-                "explicitly_specified": bool({"l1", "l2", "l3", "num_spins", "boundary", "bc_x", "bc_y"} & exp),
+                "explicitly_specified": bool({"l1", "l2", "l3", "n_sites", "num_spins", "boundary", "bc_x", "bc_y"} & exp),
                 "confirm_if_ambiguous": "Confirm cluster size and boundary condition (cylinder=(open,periodic) vs torus=(periodic,periodic)) before interpreting gaps or edge susceptibility.",
             }
         )
@@ -929,12 +1117,21 @@ class SpinModelSpec:
             "n_bosons": self.to_boson_model().n_bosons if self.is_bosonic else self.n_bosons,
             "mu": self.mu,
             "V_hyb": self.V_hyb,
-            "eps_f": self.to_impurity_model().eps_f if self.is_impurity else self.eps_f,
+            "eps_f": (
+                self.to_impurity_model().eps_f
+                if self.is_impurity
+                else (self.to_periodic_anderson_model().eps_f if self.is_periodic_anderson else self.eps_f)
+            ),
             "U_bath": self.U_bath,
             "hz_imp": self.hz_imp,
             "vacancy_sites": list(self.vacancy_sites),
             "impurity_site": self.impurity_site,
             "V_imp": self.V_imp,
+            "J_K": self.J_K,
+            "J_H": self.J_H,
+            "U_c": self.U_c,
+            "t_f": self.t_f,
+            "two_sz": self.to_kondo_lattice_model().two_sz if self.is_kondo_lattice else self.two_sz,
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -951,6 +1148,7 @@ class SpinModelSpec:
             "beta_bq", "D_aniso", "sz_target",
             "n_max", "n_bosons", "mu",
             "V_hyb", "eps_f", "U_bath", "hz_imp", "vacancy_sites", "impurity_site", "V_imp",
+            "J_K", "J_H", "U_c", "t_f", "two_sz",
             "metadata",
         }
         kw: Dict[str, Any] = {}
@@ -990,8 +1188,9 @@ class SpinModelSpec:
             "t", "t_perp", "t_prime", "U", "V", "V_prime",
             "beta_bq", "D_aniso", "mu",
             "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
+            "J_K", "J_H", "U_c", "t_f",
         ):
-            if p == "U" and self.is_impurity and "eps_f" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
+            if p == "U" and (self.is_impurity or self.is_periodic_anderson) and "eps_f" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
                 d["eps_f"] = None
             if p == "h111":
                 d["B_cubic"] = None
@@ -1006,8 +1205,10 @@ class SpinModelSpec:
             d["beta_bq"] = float(value)
         elif p in ("D",):
             d["D_aniso"] = float(value)
-        elif p in ("n_elec", "n_up", "n_down", "sz_target", "n_bosons", "n_max"):
+        elif p in ("n_elec", "n_up", "n_down", "sz_target", "two_sz", "n_bosons", "n_max"):
             d[p] = int(round(value))
+            if p == "n_elec" and self.is_kondo_lattice and "two_sz" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
+                d["two_sz"] = None
         elif p in ("Bx", "By", "Bz", "hx", "hz"):
             p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
             cur = list(self.resolved_b_cubic())
@@ -1354,6 +1555,18 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         _, h_tab = fm.physical_hamiltonian_pauli_table()
         empty_p = PauliSumTable.from_terms(fm.P, [])
         return h_tab, empty_p, fm
+
+    if fam == "kondo_lattice_1d":
+        km = spec.to_kondo_lattice_model()
+        h_tab, _ = km.build_pauli_hamiltonian(penalty_weight=0.0)
+        empty_p = PauliSumTable.from_terms(km.P, [])
+        return h_tab, empty_p, km
+
+    if fam == "periodic_anderson_1d":
+        pm = spec.to_periodic_anderson_model()
+        h_tab, _ = pm.build_pauli_hamiltonian(penalty_weight=0.0)
+        empty_p = PauliSumTable.from_terms(pm.P, [])
+        return h_tab, empty_p, pm
 
     if fam == "anderson_impurity_1d":
         im = spec.to_impurity_model()
@@ -1818,14 +2031,72 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
     # Global spin rotations [H, S_tot^alpha] and Z_2 Pauli parities prod_q sigma_q^alpha
     s_tot_norms: Dict[str, float] = {}
     z2_parities: Dict[str, bool] = {}
+    fermion_parity_conserved_flag: bool | None = None
+    u1_charge_conserved_flag: bool | None = None
     if p <= 256:
-        for ch in ("x", "y", "z"):
-            s_tab = PauliSumTable.from_terms(p, [(0.5, [(q, ch)]) for q in range(p)])
-            _, sn = pauli_commutator_table(h_tab, s_tab)
-            s_tot_norms[ch] = round(sn, 10)
-            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
-            _, pn = pauli_commutator_table(h_tab, par_tab)
-            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+        if spec.is_kondo_lattice:
+            L_kl = spec.resolved_n_sites()
+            sx_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+            sy_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+            sz_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+            nc_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+            for i_c in range(L_kl):
+                qu, qd, qf = 3 * i_c, 3 * i_c + 1, 3 * i_c + 2
+                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")]), (0.5, [(qf, "x")])])
+                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")]), (0.5, [(qf, "y")])])
+                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")]), (0.5, [(qf, "z")])])
+                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+                s_tot_norms[ch] = round(sn, 10)
+            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+            fpar_tab = PauliSumTable.from_terms(p, [(1.0, [(3 * i_c + s_c, "z") for i_c in range(L_kl) for s_c in (0, 1)])])
+            _, fp_comm = pauli_commutator_table(h_tab, fpar_tab)
+            fermion_parity_conserved_flag = bool(fp_comm <= 1e-13)
+            for ch in ("x", "y", "z"):
+                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+                _, pn = pauli_commutator_table(h_tab, par_tab)
+                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+            tr_inv = bool(abs(spec.to_kondo_lattice_model().hz) <= 1e-14)
+            tr_odd_norm = abs(spec.to_kondo_lattice_model().hz)
+            kramers_guaranteed = bool(tr_inv and ((spec.to_kondo_lattice_model().n_sites + spec.to_kondo_lattice_model().n_elec) % 2 == 1))
+        elif spec.is_periodic_anderson:
+            norb_p = 2 * spec.resolved_n_sites()
+            sx_terms = []
+            sy_terms = []
+            sz_terms = []
+            nc_terms = []
+            for o_i in range(norb_p):
+                qu, qd = 2 * o_i, 2 * o_i + 1
+                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+                s_tot_norms[ch] = round(sn, 10)
+            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+            for ch in ("x", "y", "z"):
+                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+                _, pn = pauli_commutator_table(h_tab, par_tab)
+                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+            tr_inv = bool(abs(spec.to_periodic_anderson_model().hz) <= 1e-14)
+            tr_odd_norm = abs(spec.to_periodic_anderson_model().hz)
+            kramers_guaranteed = bool(tr_inv and (spec.to_periodic_anderson_model().n_elec % 2 == 1))
+        else:
+            for ch in ("x", "y", "z"):
+                s_tab = PauliSumTable.from_terms(p, [(0.5, [(q, ch)]) for q in range(p)])
+                _, sn = pauli_commutator_table(h_tab, s_tab)
+                s_tot_norms[ch] = round(sn, 10)
+                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+                _, pn = pauli_commutator_table(h_tab, par_tab)
+                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+            if spec.is_fermionic or spec.is_impurity:
+                fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+                u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
     else:
         s_tot_norms = {"x": float("nan"), "y": float("nan"), "z": float("nan")}
 
@@ -1859,6 +2130,24 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
 
     # Finite-size geometry trap warnings
     geometry_warnings: List[str] = []
+    if spec.is_kondo_lattice:
+        km_ana = spec.to_kondo_lattice_model()
+        geometry_warnings.append(
+            f"On finite L = {km_ana.n_sites} Kondo-Heisenberg chains, weak-coupling Kondo spin gaps scale exponentially "
+            "(Delta_s ~ t * exp(-c*|t|/J_K)) and can be masked by finite-box conduction level spacing ~ pi*|t|/L when J_K / |t| < 1; "
+            "compare Doniach <s_c.S_f> vs <S_{f,i}.S_{f,i+1}> and doped <S_tot^2> trends across L."
+        )
+        if km_ana.bc == "periodic" and km_ana.n_elec < km_ana.n_sites and km_ana.n_elec % 2 == 0:
+            geometry_warnings.append(
+                f"Periodic ring (L = {km_ana.n_sites}) with even doped conduction count N_c = {km_ana.n_elec} can exhibit open-shell +-k_F momentum degeneracy at weak J_K; cross-check against open boundaries."
+            )
+    if spec.is_periodic_anderson:
+        pm_ana = spec.to_periodic_anderson_model()
+        geometry_warnings.append(
+            f"Periodic Anderson spectral functions A_c(omega), A_f(omega) on L = {pm_ana.n_sites} unit cells use finite Lorentzian broadening eta >= pi*|t|/L: "
+            "report `quasiparticle_pole_gap_c` alongside broadened A_c(0) and note that Schrieffer-Wolff mapping to kondo_lattice_1d "
+            f"(J_K^SW = {pm_ana.schrieffer_wolff_J_K if pm_ana.schrieffer_wolff_J_K is not None else 'n/a'}) holds asymptotically for V_hyb << U_f where <S_f^2> -> 3/4."
+        )
     if spec.is_impurity:
         im_ana = spec.to_impurity_model()
         geometry_warnings.append(
@@ -1959,8 +2248,8 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
-                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion or Anderson impurity models is not registered—use canonical sector 'ed' or 12-coset 'camps')."
-                    if (spec.is_fermionic or spec.is_impurity)
+                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
+                    if (spec.is_fermionic or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
                     else (
                         f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
                         if not pure_kitaev_bilinear
@@ -1970,31 +2259,55 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             ),
         },
         "ed": {
-            "eligible": bool(spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM)
-            if spec.is_impurity
+            "eligible": bool(spec.to_kondo_lattice_model().sector_dimension <= MAX_KONDO_SECTOR_ED_DIM)
+            if spec.is_kondo_lattice
             else (
-                bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
-                if spec.is_fermionic
-                else bool(p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20 and spec.Dm == (0.0, 0.0, 0.0) and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14 and abs(b_cub[0]) < 1e-14 and abs(b_cub[1]) < 1e-14))
+                bool(spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM)
+                if spec.is_periodic_anderson
+                else (
+                    bool(spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM)
+                    if spec.is_impurity
+                    else (
+                        bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
+                        if spec.is_fermionic
+                        else bool(p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20 and spec.Dm == (0.0, 0.0, 0.0) and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14 and abs(b_cub[0]) < 1e-14 and abs(b_cub[1]) < 1e-14))
+                    )
+                )
             ),
             "reason": (
                 (
-                    f"Canonical sector-projected Anderson Impurity Lanczos ED + continued-fraction retarded Green's function G_f^R(omega+i*eta) applies (L = {spec.resolved_n_sites()}, P = {p} modes, sector dim = {spec.to_impurity_model().sector_dimension:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
-                    if spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM
-                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_impurity_model().sector_dimension:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
+                    f"Canonical (N_c, 2*S_tot^z) block-decomposed Kondo-Heisenberg Lattice Lanczos ED applies (L = {spec.resolved_n_sites()} cells, P = {p} qubits, sector dim = {spec.to_kondo_lattice_model().sector_dimension:,d} <= {MAX_KONDO_SECTOR_ED_DIM:,d})."
+                    if spec.to_kondo_lattice_model().sector_dimension <= MAX_KONDO_SECTOR_ED_DIM
+                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_kondo_lattice_model().sector_dimension:,d} exceeds {MAX_KONDO_SECTOR_ED_DIM:,d} limit; use bond-selective (12, 4, 4) hybrid 'camps' or 'mps'."
                 )
-                if spec.is_impurity
+                if spec.is_kondo_lattice
                 else (
                     (
-                        f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
-                        if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
-                        else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
+                        f"Canonical (N_up, N_dn) Periodic Anderson Kronecker Lanczos ED + continued-fraction spectral A_c(omega), A_f(omega) applies (L = {spec.resolved_n_sites()} cells, P = {p} modes, sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} <= {MAX_PAM_SECTOR_ED_DIM:,d})."
+                        if spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM
+                        else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} exceeds {MAX_PAM_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
                     )
-                    if spec.is_fermionic
+                    if spec.is_periodic_anderson
                     else (
-                        f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
-                        if (p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20))
-                        else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                        (
+                            f"Canonical sector-projected Anderson Impurity Lanczos ED + continued-fraction retarded Green's function G_f^R(omega+i*eta) applies (L = {spec.resolved_n_sites()}, P = {p} modes, sector dim = {spec.to_impurity_model().sector_dimension:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
+                            if spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM
+                            else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_impurity_model().sector_dimension:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
+                        )
+                        if spec.is_impurity
+                        else (
+                            (
+                                f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
+                                if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
+                                else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
+                            )
+                            if spec.is_fermionic
+                            else (
+                                f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
+                                if (p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20))
+                                else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                            )
+                        )
                     )
                 )
             ),
@@ -2002,20 +2315,24 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         "camps": {
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
-                f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p} modes)."
-                if ((spec.is_fermionic or spec.is_impurity) and p <= 64)
+                f"Bond-selective (12, 4, 4) Z_2^F-preserving Hybrid Fermion-Spin Clifford-Augmented MPS ([w, (-1)^{{N_c}}] = 0, disentangling intra-cell Kondo Bell singlets to chi = 1) applies at T = 0 (L = {spec.resolved_n_sites()}, P = {p} qubits)."
+                if (spec.is_kondo_lattice and p <= 64)
                 else (
-                    f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
-                    if (spec.family != "hyperhoneycomb_3d" and p <= 64)
-                    else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
+                    f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p} modes)."
+                    if ((spec.is_fermionic or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
+                    else (
+                        f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
+                        if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                        else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
+                    )
                 )
             ),
         },
         "mps": {
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
-                f"Standard Jordan-Wigner 2-site Fermionic DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes)."
-                if ((spec.is_fermionic or spec.is_impurity) and p <= 64)
+                f"Standard Jordan-Wigner 2-site Fermionic/Hybrid DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes/qubits)."
+                if ((spec.is_fermionic or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
                 else (
                     f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
                     if (spec.family != "hyperhoneycomb_3d" and p <= 64)
@@ -2045,9 +2362,17 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "num_pauli_terms": h_tab.num_terms,
             "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (3 * spec.l1 * spec.l2 * spec.l3),
             "canonical_sector_dim": (
-                spec.to_impurity_model().sector_dimension
-                if spec.is_impurity
-                else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                spec.to_kondo_lattice_model().sector_dimension
+                if spec.is_kondo_lattice
+                else (
+                    spec.to_periodic_anderson_model().sector_dimension
+                    if spec.is_periodic_anderson
+                    else (
+                        spec.to_impurity_model().sector_dimension
+                        if spec.is_impurity
+                        else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                    )
+                )
             ),
             "hole_doping": round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None,
             "hermitian_verified": True,
@@ -2064,8 +2389,8 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "u1_conserved_spin_axes": u1_axes,
             "s_tot_commutator_hs_norms": s_tot_norms,
             "z2_global_pauli_parities": z2_parities,
-            "global_fermion_parity_conserved": bool(z2_parities.get("prod_sigma_z", False)) if (spec.is_fermionic or spec.is_impurity) else None,
-            "u1_charge_conserved": bool("z" in u1_axes) if (spec.is_fermionic or spec.is_impurity) else None,
+            "global_fermion_parity_conserved": fermion_parity_conserved_flag,
+            "u1_charge_conserved": u1_charge_conserved_flag,
             "time_reversal_invariant": tr_inv,
             "time_reversal_odd_l2_norm": round(tr_odd_norm, 10),
             "kramers_degeneracy_guaranteed": kramers_guaranteed,
@@ -2130,6 +2455,16 @@ def estimate_resources(
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
             scale = 0.35 if HAS_CPP else 1.6
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
+        elif spec.is_kondo_lattice:
+            s_dim = float(spec.to_kondo_lattice_model().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
+            scale = 0.08 if HAS_CPP else 1.2
+            est_time_s = 0.015 + scale * (s_dim / 65536.0)
+        elif spec.is_periodic_anderson:
+            s_dim = float(spec.to_periodic_anderson_model().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 14.0) / (1024.0 * 1024.0))
+            scale = 0.09 if HAS_CPP else 1.3
+            est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_impurity:
             s_dim = float(spec.to_impurity_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
@@ -2263,6 +2598,22 @@ def select_solver(
             "requested_solver": req,
             "reason": f"Solver {req!r} is a zero-temperature (T = 0) ground-state solver, but temperature = {t_val} > 0 was requested.",
             "recommended_alternatives": ranked_alternatives() or ["Set temperature = 0.0 for ground-state calculations"],
+            "symmetries": analysis["symmetries"],
+        }
+        if allow_refusal_dict:
+            return refusal
+        raise SolverRefusalError(str(refusal["reason"]), refusal)
+
+    if req == "camps_u1" and spec.is_kondo_lattice:
+        refusal = {
+            "eligible": False,
+            "requested_solver": req,
+            "reason": (
+                "Refused (hybrid fermion-spin bond structure): uniform 4-coset 'camps_u1' assumes pure fermionic charge qubits on every site, "
+                "whereas 'kondo_lattice_1d' interleaves conduction fermions (3i, 3i+1) with localized spin-1/2 f-moments (3i+2). "
+                "Use 'camps' (bond-selective (12, 4, 4) Z_2^F Hybrid Fermion-Spin CAMPS) or 'ed'."
+            ),
+            "recommended_alternatives": [a for a in ranked_alternatives() if a != "camps_u1"],
             "symmetries": analysis["symmetries"],
         }
         if allow_refusal_dict:
@@ -2533,6 +2884,39 @@ def run_experiment(
                 e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
                 cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
                 cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
+        elif isinstance(native, KondoLatticeChain):
+            raw_kl = native.exact_sector_ed(
+                compute_gap=compute_gap,
+                compute_charge_gap=compute_gap,
+                use_cpp=use_cpp,
+                seed=seed,
+            )
+            backend_used = (
+                "cpp20_eigen_kondo_lattice_lanczos"
+                if (use_cpp and HAS_CPP and hasattr(_cpp, "KondoLatticeCpp"))
+                else "python_kondo_lattice_lanczos"
+            )
+            obs = _clean_json_scalars(raw_kl)
+            cross_checks["f_local_moment_s2_exact"] = 0.75
+            cross_checks["total_spin_s2"] = obs.get("total_spin_s2")
+        elif isinstance(native, PeriodicAndersonChain):
+            raw_pam = native.exact_sector_ed(
+                compute_gap=compute_gap,
+                compute_spectral=True,
+                use_cpp=use_cpp,
+                seed=seed,
+            )
+            backend_used = (
+                "cpp20_eigen_periodic_anderson_lanczos"
+                if (use_cpp and HAS_CPP and hasattr(_cpp, "PeriodicAndersonCpp"))
+                else "python_periodic_anderson_lanczos"
+            )
+            obs = _clean_json_scalars(raw_pam)
+            if obs.get("spectral_sum_rule_c") is not None:
+                cross_checks["spectral_sum_rule_c"] = obs["spectral_sum_rule_c"]
+                cross_checks["spectral_sum_rule_f"] = obs["spectral_sum_rule_f"]
+            if obs.get("free_fermion_spectral_max_error") is not None:
+                cross_checks["free_fermion_spectral_max_error"] = obs["free_fermion_spectral_max_error"]
         elif isinstance(native, SingleImpurityAndersonChain):
             raw_imp = native.exact_sector_ed(compute_gap=compute_gap, compute_spectral=True, use_cpp=use_cpp, seed=seed)
             backend_used = (
@@ -2744,6 +3128,32 @@ def run_experiment(
                 e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
                 cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
                 cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
+        elif isinstance(native, KondoLatticeChain):
+            kl_m = "mps" if chosen == "mps" else "camps"
+            raw_kl_c = run_kondo_lattice_camps(
+                native,
+                method=kl_m,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                compute_variance=True,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            backend_used = str(raw_kl_c.get("backend", f"python_hybrid_{kl_m}"))
+            obs = _clean_json_scalars(raw_kl_c)
+        elif isinstance(native, PeriodicAndersonChain):
+            pam_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
+            raw_pam_c = run_periodic_anderson_camps(
+                native,
+                method=pam_m,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                compute_variance=True,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            backend_used = str(raw_pam_c.get("backend", f"python_fermion_{pam_m}"))
+            obs = _clean_json_scalars(raw_pam_c)
         elif isinstance(native, SingleImpurityAndersonChain):
             if use_cpp and HAS_CPP and hasattr(_cpp, "AndersonImpurityCpp"):
                 cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_u1" else 2)
@@ -3071,7 +3481,10 @@ def run_experiment(
                 if spec.family == "hyperhoneycomb_3d"
                 else (
                     [spec.resolved_n_sites()]
-                    if spec.family in ("hubbard_1d", "tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d", "anderson_impurity_1d")
+                    if spec.family in (
+                        "hubbard_1d", "tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d",
+                        "anderson_impurity_1d", "kondo_lattice_1d", "periodic_anderson_1d",
+                    )
                     else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
                 )
             ),
@@ -3108,14 +3521,28 @@ def run_experiment(
                     if spec.is_impurity
                     else (
                         [
-                            "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
-                            "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                            "At half-filling (N_c = L), antiferromagnetic Kondo coupling J_K > 0 opens both a spin gap Delta_s and charge gap Delta_c > Delta_s (Kondo insulator), whereas inter-site AFM exchange J_H > 0 competes via the Doniach crossover (<s_c.S_f> vs <S_{f,i}.S_{f,i+1}>); weak-coupling gaps Delta_s ~ exp(-c*|t|/J_K) require finite-size scaling when comparable to ~ pi*|t|/L.",
+                            "At partial conduction filling (N_c < L), strong J_K / |t| drives Tsunetsugu-Sigrist-Ueda kinetic ferromagnetism (<S_tot^2> = S_max(S_max + 1), S_max = |L - N_c|/2), whereas weak J_K / |t| or competing AFM J_H > 0 stabilizes a paramagnetic heavy-fermion Tomonaga-Luttinger metal.",
                         ]
-                        if spec.is_fermionic
-                        else [
-                            "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
-                            "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
-                        ]
+                        if spec.is_kondo_lattice
+                        else (
+                            [
+                                "In the half-filled symmetric Periodic Anderson Model (N_up = N_dn = L, eps_f = -U_f/2), continued-fraction spectral densities A_c(omega), A_f(omega) resolve the low-energy Kondo hybridization coherence gap around omega = 0 alongside +-U_f/2 Hubbard charge bands (broadened by eta >= pi*|t|/L; inspect `quasiparticle_pole_gap_c` for the unbroadened finite-cluster pole gap).",
+                                "Schrieffer-Wolff mapping onto kondo_lattice_1d (J_K^SW = 8 V_hyb^2 / U_f at eps_f = -U_f/2) becomes quantitatively accurate as V_hyb / U_f -> 0 and f-orbital double occupancy d_f -> 0 (<S_f^2> = (3/4)(1 - 2 d_f) -> 3/4).",
+                            ]
+                            if spec.is_periodic_anderson
+                            else (
+                                [
+                                    "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
+                                    "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                                ]
+                                if spec.is_fermionic
+                                else [
+                                    "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
+                                    "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
+                                ]
+                            )
+                        )
                     )
                 )
             )
@@ -3444,6 +3871,74 @@ def scan_parameter(
                     compute_variance=True,
                     seed=seed,
                 )
+    elif (
+        base_spec.is_kondo_lattice
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "KondoLatticeCpp")
+        and param_name in ("J_K", "J_H", "U_c", "t", "hz")
+        and len(vals) >= 2
+    ):
+        kl_base = base_spec.to_kondo_lattice_model()
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+            if resolved_s in ("camps", "mps"):
+                stm_batch_cache[s_name] = _cpp.KondoLatticeCpp.scan_parameter_stm(
+                    n_sites=kl_base.n_sites,
+                    periodic=(kl_base.bc == "periodic"),
+                    param_name=param_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    base_t=kl_base.t,
+                    base_J_K=kl_base.J_K,
+                    base_J_H=kl_base.J_H,
+                    base_U_c=kl_base.U_c,
+                    base_hz=kl_base.hz,
+                    n_elec=kl_base.n_elec,
+                    two_sz=kl_base.two_sz,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    use_clifford=(resolved_s == "camps"),
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    seed=seed,
+                )
+    elif (
+        base_spec.is_periodic_anderson
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "PeriodicAndersonCpp")
+        and param_name in ("U", "V_hyb", "eps_f", "t", "t_f", "hz")
+        and len(vals) >= 2
+    ):
+        pam_base = base_spec.to_periodic_anderson_model()
+        sym_eps = "eps_f" not in set(base_spec.metadata.get("explicit_keys", []))
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+            if resolved_s in ("camps", "camps_u1", "mps"):
+                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                stm_batch_cache[s_name] = _cpp.PeriodicAndersonCpp.scan_parameter_stm(
+                    n_sites=pam_base.n_sites,
+                    periodic=(pam_base.bc == "periodic"),
+                    param_name=param_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    base_t=pam_base.t,
+                    base_t_f=pam_base.t_f,
+                    base_V_hyb=pam_base.V_hyb,
+                    base_U=pam_base.U,
+                    base_eps_f=pam_base.eps_f,
+                    symmetric_eps_f=bool(sym_eps and param_name == "U"),
+                    base_hz=pam_base.hz,
+                    n_up=pam_base.n_up,
+                    n_down=pam_base.n_down,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    mode=cpp_m,
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    seed=seed,
+                )
 
     for idx, val in enumerate(vals):
         sp = base_spec.with_param(param_name, val)
@@ -3453,7 +3948,12 @@ def scan_parameter(
             if s_name in stm_batch_cache:
                 stm_rec = stm_batch_cache[s_name]
                 resolved_s = str(select_solver(sp, s_name, allow_refusal_dict=True)["selected_solver"])
-                ob = _clean_json_scalars(dict(stm_rec["results"][idx]))
+                raw_stm_d = dict(stm_rec["results"][idx])
+                if sp.is_kondo_lattice:
+                    raw_stm_d = sp.to_kondo_lattice_model()._augment_postprocessed_observables(raw_stm_d)
+                elif sp.is_periodic_anderson:
+                    raw_stm_d = sp.to_periodic_anderson_model()._augment_postprocessed_observables(raw_stm_d)
+                ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
                 var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None
                 cert = {

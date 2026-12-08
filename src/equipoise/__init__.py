@@ -32,6 +32,16 @@ from .impurity import (
     run_anderson_impurity_camps,
     tll_cft_block_s2_reference,
 )
+from .kondo import (
+    CL2_FERMION_SPIN_FS_COSETS,
+    CL2_SPIN_FERMION_SF_COSETS,
+    KondoLatticeChain,
+    PeriodicAndersonChain,
+    build_kondo_hybrid_bond_cosets,
+    render_kondo_doniach_pam_html,
+    run_kondo_lattice_camps,
+    run_periodic_anderson_camps,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -123,6 +133,14 @@ __all__ = [
     "tll_cft_block_s2_reference",
     "compare_haldane_tll_kondo_s2_profiles",
     "render_haldane_tll_kondo_s2_html",
+    "CL2_FERMION_SPIN_FS_COSETS",
+    "CL2_SPIN_FERMION_SF_COSETS",
+    "build_kondo_hybrid_bond_cosets",
+    "KondoLatticeChain",
+    "PeriodicAndersonChain",
+    "run_kondo_lattice_camps",
+    "run_periodic_anderson_camps",
+    "render_kondo_doniach_pam_html",
     "CL2_ENTANGLING_COSETS",
     "CL2_PARITY_EVEN_FERMION_COSETS",
     "CL2_U1_NUMBER_CONSERVING_COSETS",

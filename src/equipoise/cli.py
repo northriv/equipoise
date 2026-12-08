@@ -98,6 +98,11 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--vacancy-sites", dest="vacancy_sites", type=_parse_int_list, default=None, help="Comma-separated non-magnetic vacancy site indices (e.g. 0) for spin1_haldane_chain / heisenberg_xyz_chain")
     p.add_argument("--impurity-site", dest="impurity_site", type=int, default=None, help="Potential-impurity / vacancy site index for hubbard_1d, hubbard_2d, or tv_chain_1d")
     p.add_argument("--V-imp", dest="V_imp", type=float, default=None, help="On-site impurity potential V_imp * n_{imp} (V_imp >> t models a non-magnetic site vacancy)")
+    p.add_argument("--J-K", "--jk", dest="J_K", type=float, default=None, help="Local Kondo exchange J_K in J_K sum_i s_{c,i}.S_{f,i} for kondo_lattice_1d (default 2.0)")
+    p.add_argument("--J-H", "--jh", dest="J_H", type=float, default=None, help="Inter-site f-f Heisenberg RKKY/superexchange J_H in J_H sum_<ij> S_{f,i}.S_{f,j} for kondo_lattice_1d")
+    p.add_argument("--U-c", dest="U_c", type=float, default=None, help="Conduction-band Hubbard repulsion U_c for kondo_lattice_1d")
+    p.add_argument("--t-f", dest="t_f", type=float, default=None, help="Direct f-orbital hopping t_f for periodic_anderson_1d")
+    p.add_argument("--two-sz", dest="two_sz", type=int, default=None, help="Integer 2*S_tot^z spin sector (supports half-integer S_tot^z via odd two_sz) for kondo_lattice_1d")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -159,6 +164,11 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "vacancy_sites": args.vacancy_sites,
         "impurity_site": args.impurity_site,
         "V_imp": args.V_imp,
+        "J_K": args.J_K,
+        "J_H": args.J_H,
+        "U_c": args.U_c,
+        "t_f": args.t_f,
+        "two_sz": args.two_sz,
         "hz": args.hz,
         "hx": args.hx,
     }

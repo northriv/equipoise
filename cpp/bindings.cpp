@@ -21,6 +21,7 @@
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
+#include "kondo_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "versor_eigen.hpp"
@@ -468,6 +469,152 @@ std::shared_ptr<ExpanderCircuitCpp> expander_circuit_from_py_tuple(const py::seq
         circ->layers.push_back(std::move(layer));
     }
     return circ;
+}
+
+py::object opt_double_or_none(double v) {
+    if (std::isnan(v) || std::isinf(v)) return py::none();
+    return py::float_(v);
+}
+
+py::dict kondo_lattice_obs_to_py_dict(const KondoLatticeObservablesCpp& r) {
+    py::dict d;
+    d["family"] = "kondo_lattice_1d";
+    d["method"] = r.method;
+    d["n_sites"] = r.n_sites;
+    d["num_qubits"] = r.num_qubits;
+    d["boundary"] = r.periodic ? "periodic" : "open";
+    d["t"] = r.t;
+    d["J_K"] = r.J_K;
+    d["J_H"] = r.J_H;
+    d["U_c"] = r.U_c;
+    d["hz"] = r.hz;
+    d["n_elec"] = r.n_elec;
+    d["two_sz"] = r.two_sz;
+    d["sz_target"] = 0.5 * static_cast<double>(r.two_sz);
+    d["sector_dimension"] = r.sector_dimension;
+    d["lanczos_iterations"] = r.lanczos_iterations;
+    d["energy"] = r.energy;
+    d["ground_energy"] = r.energy;
+    d["energy_per_cell"] = r.energy_per_cell;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_variance"] = opt_double_or_none(r.energy_variance);
+    d["first_excited_energy"] = opt_double_or_none(r.first_excited_energy);
+    d["intra_sector_gap"] = opt_double_or_none(r.intra_sector_gap);
+    d["spin_gap"] = opt_double_or_none(r.spin_gap);
+    d["charge_gap"] = opt_double_or_none(r.charge_gap);
+    d["gap"] = !std::isnan(r.spin_gap) ? opt_double_or_none(r.spin_gap) : opt_double_or_none(r.intra_sector_gap);
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["conduction_density_profile"] = r.conduction_density_profile;
+    d["conduction_double_occupancy_profile"] = r.conduction_double_occupancy_profile;
+    d["conduction_sz_profile"] = r.conduction_sz_profile;
+    d["f_spin_sz_profile"] = r.f_spin_sz_profile;
+    d["c_ff_matrix"] = r.c_ff_matrix;
+    d["c_cc_matrix"] = r.c_cc_matrix;
+    d["c_cf_matrix"] = r.c_cf_matrix;
+    if (r.conduction_one_rdm.size() > 0) {
+        d["conduction_one_rdm"] = r.conduction_one_rdm;
+    }
+    if (r.method != "ed") {
+        d["chi_max"] = r.chi_max;
+        d["n_sweeps"] = r.n_sweeps;
+        d["penalty_weight"] = r.penalty_weight;
+        d["penalized_energy"] = r.penalized_energy;
+        d["measured_n_elec"] = r.measured_n_elec;
+        d["measured_two_sz"] = r.measured_two_sz;
+        d["fermion_parity_expectation"] = r.fermion_parity_expectation;
+        d["mps_bond_entropies"] = r.mps_bond_entropies;
+        d["mean_intra_cell_ff_entropy"] = r.mean_intra_cell_ff_entropy;
+        d["mean_intra_cell_fs_entropy"] = r.mean_intra_cell_fs_entropy;
+        d["mean_inter_cell_sf_entropy"] = r.mean_inter_cell_sf_entropy;
+        d["mps_max_entropy"] = r.mps_max_entropy;
+        d["num_clifford_gates"] = r.num_clifford_gates;
+        d["disentangle_moves"] = r.disentangle_moves;
+        d["max_bond_dim_used"] = r.max_bond_dim_used;
+    }
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
+}
+
+py::dict periodic_anderson_obs_to_py_dict(const PeriodicAndersonObservablesCpp& r) {
+    py::dict d;
+    d["family"] = "periodic_anderson_1d";
+    d["method"] = r.method;
+    d["n_sites"] = r.n_sites;
+    d["n_orbitals"] = r.n_orbitals;
+    d["num_qubits"] = r.num_qubits;
+    d["boundary"] = r.periodic ? "periodic" : "open";
+    d["t"] = r.t;
+    d["t_f"] = r.t_f;
+    d["V_hyb"] = r.V_hyb;
+    d["U"] = r.U;
+    d["eps_f"] = r.eps_f;
+    d["hz"] = r.hz;
+    d["n_up"] = r.n_up;
+    d["n_down"] = r.n_down;
+    d["n_elec"] = r.n_elec;
+    d["sector_dimension"] = r.sector_dimension;
+    d["lanczos_iterations"] = r.lanczos_iterations;
+    d["energy"] = r.energy;
+    d["ground_energy"] = r.energy;
+    d["energy_per_cell"] = r.energy_per_cell;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_variance"] = opt_double_or_none(r.energy_variance);
+    d["first_excited_energy"] = opt_double_or_none(r.first_excited_energy);
+    d["intra_sector_gap"] = opt_double_or_none(r.intra_sector_gap);
+    d["spin_gap"] = opt_double_or_none(r.spin_gap);
+    d["gap"] = !std::isnan(r.spin_gap) ? opt_double_or_none(r.spin_gap) : opt_double_or_none(r.intra_sector_gap);
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["schrieffer_wolff_J_K"] = opt_double_or_none(r.schrieffer_wolff_J_K);
+    d["conduction_density_profile"] = r.conduction_density_profile;
+    d["f_density_profile"] = r.f_density_profile;
+    d["conduction_double_occupancy_profile"] = r.conduction_double_occupancy_profile;
+    d["f_double_occupancy_profile"] = r.f_double_occupancy_profile;
+    d["mean_f_double_occupancy"] = r.mean_f_double_occupancy;
+    d["f_local_moment_s2_profile"] = r.f_local_moment_s2_profile;
+    d["mean_f_local_moment_s2"] = r.mean_f_local_moment_s2;
+    if (r.cf_hybridization_profile.size() > 0) {
+        d["cf_hybridization_profile"] = r.cf_hybridization_profile;
+        d["mean_cf_hybridization"] = r.mean_cf_hybridization;
+    }
+    d["c_ff_matrix"] = r.c_ff_matrix;
+    d["c_cc_matrix"] = r.c_cc_matrix;
+    d["c_cf_matrix"] = r.c_cf_matrix;
+    if (r.has_spectral) {
+        d["probe_cell"] = r.probe_cell;
+        d["spectral_eta"] = r.spectral_eta;
+        d["omega_grid"] = r.omega_grid;
+        d["spectral_A_c"] = r.spectral_A_c;
+        d["spectral_A_f"] = r.spectral_A_f;
+        d["spectral_sum_rule_c"] = opt_double_or_none(r.spectral_sum_rule_c);
+        d["spectral_sum_rule_f"] = opt_double_or_none(r.spectral_sum_rule_f);
+        d["quasiparticle_pole_gap_c"] = opt_double_or_none(r.quasiparticle_pole_gap_c);
+        d["quasiparticle_pole_gap_f"] = opt_double_or_none(r.quasiparticle_pole_gap_f);
+        d["free_fermion_spectral_max_error"] = opt_double_or_none(r.free_fermion_spectral_max_error);
+    } else {
+        d["omega_grid"] = py::list();
+        d["spectral_A_c"] = py::list();
+        d["spectral_A_f"] = py::list();
+        d["spectral_sum_rule_c"] = py::none();
+        d["spectral_sum_rule_f"] = py::none();
+        d["quasiparticle_pole_gap_c"] = py::none();
+        d["quasiparticle_pole_gap_f"] = py::none();
+        d["free_fermion_spectral_max_error"] = py::none();
+    }
+    if (r.method != "ed") {
+        d["chi_max"] = r.chi_max;
+        d["n_sweeps"] = r.n_sweeps;
+        d["penalty_weight"] = r.penalty_weight;
+        d["penalized_energy"] = r.penalized_energy;
+        d["measured_n_elec"] = r.measured_n_elec;
+        d["fermion_parity_expectation"] = r.fermion_parity_expectation;
+        d["mps_bond_entropies"] = r.mps_bond_entropies;
+        d["mps_max_entropy"] = r.mps_max_entropy;
+        d["num_clifford_gates"] = r.num_clifford_gates;
+        d["disentangle_moves"] = r.disentangle_moves;
+        d["max_bond_dim_used"] = r.max_bond_dim_used;
+    }
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
 }
 
 }  // namespace
@@ -2221,6 +2368,292 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("polish_sweeps") = 2,
             py::arg("lanczos_iter") = 24,
             py::arg("tol") = 1e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL
+        );
+
+    py::class_<KondoLatticeCpp, std::shared_ptr<KondoLatticeCpp>>(m, "KondoLatticeCpp")
+        .def(
+            py::init([](int n_sites, bool periodic, double t, double J_K, double J_H, double U_c, double hz, int n_elec, int two_sz) {
+                return kame_make_shared<KondoLatticeCpp>(n_sites, periodic, t, J_K, J_H, U_c, hz, n_elec, two_sz);
+            }),
+            py::arg("n_sites") = 4,
+            py::arg("periodic") = false,
+            py::arg("t") = 1.0,
+            py::arg("J_K") = 2.0,
+            py::arg("J_H") = 0.0,
+            py::arg("U_c") = 0.0,
+            py::arg("hz") = 0.0,
+            py::arg("n_elec") = -1,
+            py::arg("two_sz") = 999999
+        )
+        .def_property_readonly("n_sites", &KondoLatticeCpp::n_sites)
+        .def_property_readonly("periodic", &KondoLatticeCpp::periodic)
+        .def_property_readonly("num_qubits", &KondoLatticeCpp::num_qubits)
+        .def_property_readonly("n_elec", &KondoLatticeCpp::n_elec)
+        .def_property_readonly("two_sz", &KondoLatticeCpp::two_sz)
+        .def_property_readonly("sector_dimension", &KondoLatticeCpp::sector_dimension)
+        .def(
+            "exact_sector_ed",
+            [](const KondoLatticeCpp& self, bool compute_gap, bool compute_charge_gap, int max_iter, double tol, uint64_t seed) {
+                KondoLatticeObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, compute_charge_gap, max_iter, tol, seed);
+                }
+                return kondo_lattice_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_charge_gap") = true,
+            py::arg("max_iter") = 160,
+            py::arg("tol") = 1e-11,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](const KondoLatticeCpp& self, const std::string& method, int chi_max, int n_sweeps, double penalty_weight, bool compute_variance, uint64_t seed, int n_trials) {
+                KondoLatticeObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(method, chi_max, n_sweeps, penalty_weight, compute_variance, seed, n_trials);
+                }
+                return kondo_lattice_obs_to_py_dict(r);
+            },
+            py::arg("method") = "camps",
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("penalty_weight") = -1.0,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int n_sites,
+                bool periodic,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_t,
+                double base_J_K,
+                double base_J_H,
+                double base_U_c,
+                double base_hz,
+                int n_elec,
+                int two_sz,
+                int chi_max,
+                int n_sweeps,
+                bool use_clifford,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                uint64_t seed
+            ) {
+                std::vector<KondoLatticeObservablesCpp> vec;
+                int64_t stm_commits = 0, coop_imp = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_imp, wall_s) = KondoLatticeCpp::scan_parameter_stm(
+                        n_sites, periodic, param_name, values,
+                        base_t, base_J_K, base_J_H, base_U_c, base_hz,
+                        n_elec, two_sz, chi_max, n_sweeps, use_clifford,
+                        n_trials, coop_rounds, compute_variance, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    energies(i) = vec[static_cast<size_t>(i)].energy;
+                    energies_ps(i) = vec[static_cast<size_t>(i)].energy_per_spin;
+                    py_res.append(kondo_lattice_obs_to_py_dict(vec[static_cast<size_t>(i)]));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_imp;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("n_sites") = 4,
+            py::arg("periodic") = false,
+            py::arg("param_name") = "J_K",
+            py::arg("values"),
+            py::arg("base_t") = 1.0,
+            py::arg("base_J_K") = 2.0,
+            py::arg("base_J_H") = 0.0,
+            py::arg("base_U_c") = 0.0,
+            py::arg("base_hz") = 0.0,
+            py::arg("n_elec") = -1,
+            py::arg("two_sz") = 999999,
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("use_clifford") = true,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL
+        );
+
+    py::class_<PeriodicAndersonCpp, std::shared_ptr<PeriodicAndersonCpp>>(m, "PeriodicAndersonCpp")
+        .def(
+            py::init([](int n_sites, bool periodic, double t, double t_f, double V_hyb, double U, double eps_f, double hz, int n_up, int n_down) {
+                return kame_make_shared<PeriodicAndersonCpp>(n_sites, periodic, t, t_f, V_hyb, U, eps_f, hz, n_up, n_down);
+            }),
+            py::arg("n_sites") = 4,
+            py::arg("periodic") = false,
+            py::arg("t") = 1.0,
+            py::arg("t_f") = 0.0,
+            py::arg("V_hyb") = 0.6,
+            py::arg("U") = 6.0,
+            py::arg("eps_f") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1
+        )
+        .def_property_readonly("n_sites", &PeriodicAndersonCpp::n_sites)
+        .def_property_readonly("n_orbitals", &PeriodicAndersonCpp::n_orbitals)
+        .def_property_readonly("periodic", &PeriodicAndersonCpp::periodic)
+        .def_property_readonly("num_qubits", &PeriodicAndersonCpp::num_qubits)
+        .def_property_readonly("n_up", &PeriodicAndersonCpp::n_up)
+        .def_property_readonly("n_down", &PeriodicAndersonCpp::n_down)
+        .def_property_readonly("n_elec", &PeriodicAndersonCpp::n_elec)
+        .def_property_readonly("sector_dimension", &PeriodicAndersonCpp::sector_dimension)
+        .def_property_readonly("schrieffer_wolff_J_K", &PeriodicAndersonCpp::schrieffer_wolff_J_K)
+        .def(
+            "exact_sector_ed",
+            [](
+                const PeriodicAndersonCpp& self,
+                bool compute_gap,
+                bool compute_spectral,
+                int n_lanczos_spectral,
+                double omega_min,
+                double omega_max,
+                int n_omega,
+                double eta,
+                int probe_cell,
+                int max_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                PeriodicAndersonObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(
+                        compute_gap, compute_spectral, n_lanczos_spectral,
+                        omega_min, omega_max, n_omega, eta, probe_cell, max_iter, tol, seed
+                    );
+                }
+                return periodic_anderson_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_spectral") = true,
+            py::arg("n_lanczos_spectral") = 80,
+            py::arg("omega_min") = -8.0,
+            py::arg("omega_max") = 8.0,
+            py::arg("n_omega") = 321,
+            py::arg("eta") = 0.08,
+            py::arg("probe_cell") = -1,
+            py::arg("max_iter") = 160,
+            py::arg("tol") = 1e-11,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](const PeriodicAndersonCpp& self, const std::string& method, int chi_max, int n_sweeps, double penalty_weight, bool compute_variance, uint64_t seed, int n_trials) {
+                PeriodicAndersonObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(method, chi_max, n_sweeps, penalty_weight, compute_variance, seed, n_trials);
+                }
+                return periodic_anderson_obs_to_py_dict(r);
+            },
+            py::arg("method") = "camps",
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("penalty_weight") = -1.0,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int n_sites,
+                bool periodic,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_t,
+                double base_t_f,
+                double base_V_hyb,
+                double base_U,
+                double base_eps_f,
+                bool symmetric_eps_f,
+                double base_hz,
+                int n_up,
+                int n_down,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                uint64_t seed
+            ) {
+                std::vector<PeriodicAndersonObservablesCpp> vec;
+                int64_t stm_commits = 0, coop_imp = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_imp, wall_s) = PeriodicAndersonCpp::scan_parameter_stm(
+                        n_sites, periodic, param_name, values,
+                        base_t, base_t_f, base_V_hyb, base_U, base_eps_f, symmetric_eps_f, base_hz,
+                        n_up, n_down, chi_max, n_sweeps, mode,
+                        n_trials, coop_rounds, compute_variance, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    energies(i) = vec[static_cast<size_t>(i)].energy;
+                    energies_ps(i) = vec[static_cast<size_t>(i)].energy_per_spin;
+                    py_res.append(periodic_anderson_obs_to_py_dict(vec[static_cast<size_t>(i)]));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_imp;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("n_sites") = 4,
+            py::arg("periodic") = false,
+            py::arg("param_name") = "V_hyb",
+            py::arg("values"),
+            py::arg("base_t") = 1.0,
+            py::arg("base_t_f") = 0.0,
+            py::arg("base_V_hyb") = 0.6,
+            py::arg("base_U") = 6.0,
+            py::arg("base_eps_f") = -3.0,
+            py::arg("symmetric_eps_f") = true,
+            py::arg("base_hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1,
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("mode") = 2,
             py::arg("n_trials") = 2,
             py::arg("coop_rounds") = 1,
             py::arg("compute_variance") = true,
