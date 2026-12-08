@@ -1,0 +1,7 @@
+# Equipoise Scientific Integrity & Solver Guardrail Rules
+
+When working on frustrated quantum spin-1/2 models or Kitaev quantum spin liquids with Equipoise:
+
+1. **Never bypass algebraic solver refusals.** If `Equipoise` refuses a requested solver (for example, refusing `majorana_qmc` when `||[H, W_p]||_HS > 0` introduces a fermionic sign problem, or refusing `ed` when `P > 18` exceeds the $2^P$ RAM wall), report the exact algebraic refusal reason and commutator evidence to the user and use one of `Equipoise`'s `recommended_alternatives`. Never write an unchecked ad-hoc Monte Carlo or truncated diagonalization script to circumvent a guardrail.
+2. **Always separate numerical evidence, finite-size effects, and physical interpretation.** Explicitly report `ValidationCertificate` metrics (`energy_variance_per_spin2`, `cross_checks`, and `geometry_warnings`) alongside physical observables (`E/P`, `<W_p>`, Bragg order parameters, excitation gap).
+3. **Respect thermodynamic vs. zero-temperature scope.** Zero-temperature ($T = 0$) ground-state calculations (`ed`, `camps`, `mps`) diagnose ground-state magnetic order, plaquette flux response, and finite-size excitation gaps; never extrapolate a finite-cluster $T = 0$ correlation plateau into claims about finite-temperature $T_N(B)$ phase-boundary invariance or thermodynamic-limit fractionalized spinon deconfinement without finite-size scaling.

@@ -1,0 +1,2052 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+lab.py — Agentic Quantum Spin Laboratory Core: Unified Spin-Model Schema,
+Exact Symbolic Pauli Commutator Diagnostics, Algebraic Solver Guardrails,
+Deterministic Validation Certificates, and Standalone Interactive HTML Reports.
+
+Bridges natural-language / CLI / MCP model specifications to Equipoise's exact
+and variational backends without duplicating physics engines:
+  1. `SpinModelSpec`: JSON-serializable specification across 6 canonical spin-1/2
+     lattice families (`kitaev_honeycomb`, `kitaev_heisenberg`, `jkgamma_j3`,
+     `toric_code_2d`, `heisenberg_xyz_chain`, `hyperhoneycomb_3d`) with locked
+     `S^alpha = sigma^alpha / 2` and `-mu_B B . (g S)` conventions.
+  2. `pauli_commutator_table` & `analyze_model`: Exact `O(M_1 * M_2 * P)`
+     symplectic operator commutator `(1/i)[A, B]` and normalized Hilbert-Schmidt
+     norm `||[A, B]||_HS = sqrt(2^{-P} Tr([A,B]^dag [A,B]))` at arbitrary spin
+     count `P` (zero `2^P` statevector allocation), verifying `[H, W_p]`,
+     `[H, S_tot^alpha]`, discrete Pauli parities, time-reversal `Theta`,
+     Kramers degeneracy, and 4-sublattice Klein duality `(J, K) <-> (-J, K + 2J)`.
+  3. `select_solver` & `estimate_resources`: Algebraic predicate gate enforcing
+     sign-problem, integrability, and Hilbert-space memory limits (refusing
+     inapplicable requests such as QMC on `[H, W_p] != 0` frustrated models with
+     exact commutator evidence and ranked valid alternatives).
+  4. `run_experiment`, `compare_solvers`, `scan_parameter` & `render_experiment_html`:
+     Executes `stabilizer`, `free_majorana`, `majorana_qmc`, `ed`, `camps`, or
+     `mps` (auto-accelerating via `equipoise_cpp` when compiled), attaches a
+     deterministic `ValidationCertificate` (`sigma_H^2 / P^2`, zero-field
+     Majorana parity, geometry caveats, and interpretation guardrails), and
+     exports reproducible JSON + zero-CDN standalone interactive HTML reports.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+import pathlib
+import time
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .camps import (
+    CliffordAugmentedMPS,
+    CliffordGate,
+    PauliSumTable,
+    build_stabilizer_disentangler,
+)
+from .clifford import affine_flag_born_pin
+from .jkgamma import (
+    CRYST_TO_CUBIC_MATRIX,
+    JKGammaJ3Honeycomb,
+    _PAULI_MUL_G,
+    build_pauli_table_squared,
+    deduplicate_pauli_terms,
+    field_cryst_to_cubic,
+    run_jkgamma_camps,
+    stabilizer_renyi_entropy_exact_statevector,
+    stabilizer_renyi_entropy_mps_markov,
+    uniaxial_g_tensor_cubic,
+)
+from .kitaev import KitaevHoneycombModel, KitaevToricCode
+from .kitaev3d import KitaevHyperhoneycomb3D
+
+try:
+    import equipoise_cpp as _cpp  # type: ignore[import-not-found]
+
+    HAS_CPP = True
+except ImportError:
+    _cpp = None
+    HAS_CPP = False
+
+
+MODEL_ALIASES: Dict[str, str] = {
+    "kitaev": "kitaev_honeycomb",
+    "kitaev_2d": "kitaev_honeycomb",
+    "kitaev_honeycomb": "kitaev_honeycomb",
+    "kh": "kitaev_heisenberg",
+    "kitaev_heisenberg": "kitaev_heisenberg",
+    "jkgamma": "jkgamma_j3",
+    "jk_gamma": "jkgamma_j3",
+    "jkgamma_j3": "jkgamma_j3",
+    "toric": "toric_code_2d",
+    "toric_code": "toric_code_2d",
+    "toric_code_2d": "toric_code_2d",
+    "heisenberg": "heisenberg_xyz_chain",
+    "xyz": "heisenberg_xyz_chain",
+    "heisenberg_chain": "heisenberg_xyz_chain",
+    "heisenberg_xyz_chain": "heisenberg_xyz_chain",
+    "kitaev_3d": "hyperhoneycomb_3d",
+    "hyperhoneycomb": "hyperhoneycomb_3d",
+    "hyperhoneycomb_3d": "hyperhoneycomb_3d",
+}
+
+SOLVER_ALIASES: Dict[str, str] = {
+    "auto": "auto",
+    "ed": "ed",
+    "lanczos": "ed",
+    "lanczos_ed": "ed",
+    "camps": "camps",
+    "camps_flux": "camps",
+    "camps_id": "camps_id",
+    "mps": "mps",
+    "dmrg": "mps",
+    "qmc": "majorana_qmc",
+    "majorana_qmc": "majorana_qmc",
+    "majorana": "free_majorana",
+    "free_majorana": "free_majorana",
+    "stabilizer": "stabilizer",
+    "clifford": "stabilizer",
+}
+
+
+class SolverRefusalError(ValueError):
+    """Raised when a requested solver violates algebraic, sign-problem, or resource guardrails."""
+
+    def __init__(self, message: str, structured: Dict[str, Any]):
+        super().__init__(message)
+        self.structured = structured
+
+
+def list_supported_models() -> List[Dict[str, Any]]:
+    """Returns structured metadata for all supported spin-1/2 model families and their solver rules."""
+    return [
+        {
+            "family": "kitaev_honeycomb",
+            "aliases": ["kitaev", "kitaev_2d"],
+            "geometry": "2D honeycomb (l1 x l2 unit cells, P = 2*l1*l2 spins; torus/cylinder/open)",
+            "hamiltonian": "H = sum_{<ij>_gamma} K_gamma S_i^gamma S_j^gamma - kappa sum_{<<ijk>>} sigma_i^a sigma_j^c sigma_k^b - mu_B sum_i B . (g S_i)",
+            "spin_convention": "S^alpha = sigma^alpha / 2 (K > 0 antiferromagnetic, K < 0 ferromagnetic)",
+            "native_solvers": ["free_majorana (B=0)", "majorana_qmc (T>0, B=0)", "ed (P<=18)", "camps (T=0, P<=36)", "mps (T=0, P<=36)"],
+        },
+        {
+            "family": "kitaev_heisenberg",
+            "aliases": ["kh"],
+            "geometry": "2D honeycomb (l1 x l2 unit cells, P = 2*l1*l2 spins; torus/cylinder/open)",
+            "hamiltonian": "H = sum_{<ij>_gamma} [ J S_i . S_j + K S_i^gamma S_j^gamma ] - mu_B sum_i B . (g S_i)",
+            "spin_convention": "S^alpha = sigma^alpha / 2; admits 4-sublattice Klein duality (J, K) <-> (-J, K + 2J) at B = 0",
+            "native_solvers": ["ed (P<=18)", "camps (T=0, P<=36)", "mps (T=0, P<=36)", "free_majorana / majorana_qmc ONLY when J=0 and B=0"],
+        },
+        {
+            "family": "jkgamma_j3",
+            "aliases": ["jkgamma", "jk_gamma"],
+            "geometry": "2D honeycomb (l1 x l2 unit cells, P = 2*l1*l2 spins; torus/cylinder/open)",
+            "hamiltonian": "H = sum_{<ij>_gamma} [ J S_i.S_j + K S_i^g S_j^g + Gamma(S_i^a S_j^b + S_i^b S_j^a) ] + J3 sum_{<ij>_3} S_i.S_j - mu_B sum_i B.(g S_i)",
+            "spin_convention": "S^alpha = sigma^alpha / 2; supports cubic (Bx,By,Bz) and crystallographic (Ba,Bb,Bc*||[111]) fields + uniaxial g-tensor",
+            "native_solvers": ["ed (P<=18)", "camps (T=0, P<=36)", "mps (T=0, P<=36)", "free_majorana / majorana_qmc ONLY at J=Gamma=J3=B=0"],
+        },
+        {
+            "family": "toric_code_2d",
+            "aliases": ["toric", "toric_code"],
+            "geometry": "2D square lattice link spins on Lx x Ly torus (P = 2*Lx*Ly spins)",
+            "hamiltonian": "H = -J_e sum_v A_v - J_m sum_p B_p - sum_l (hx sigma_l^x + hz sigma_l^z)",
+            "spin_convention": "Pauli stabilizer star A_v = prod X_l and plaquette B_p = prod Z_l",
+            "native_solvers": ["stabilizer (hx=hz=0, P<=1,000,000, TV=0 Born pinning & S_topo)", "ed (P<=18)", "camps / mps (P<=36 with field perturbations)"],
+        },
+        {
+            "family": "heisenberg_xyz_chain",
+            "aliases": ["heisenberg", "xyz", "heisenberg_chain"],
+            "geometry": "1D spin-1/2 chain or periodic ring of P spins",
+            "hamiltonian": "H = sum_{<ij>} [ Jx S_i^x S_j^x + Jy S_i^y S_j^y + Jz S_i^z S_j^z + D . (S_i x S_j) ] - sum_i B . S_i",
+            "spin_convention": "S^alpha = sigma^alpha / 2 (Jx=Jy=Jz=J > 0 antiferromagnetic Heisenberg)",
+            "native_solvers": ["ed (P<=18)", "camps (T=0, P<=64)", "mps (T=0, P<=64)"],
+        },
+        {
+            "family": "hyperhoneycomb_3d",
+            "aliases": ["kitaev_3d", "hyperhoneycomb"],
+            "geometry": "3D (10,3)b trivalent hyperhoneycomb torus (L1 x L2 x L3 unit cells, P = 4*L1*L2*L3 spins)",
+            "hamiltonian": "H = sum_{<ij>_gamma} K_gamma S_i^gamma S_j^gamma (free-Majorana Weyl spin liquid & decagon loop gas)",
+            "spin_convention": "S^alpha = sigma^alpha / 2 (mapped to J_pauli = -K/4 in KitaevHyperhoneycomb3D)",
+            "native_solvers": ["free_majorana (T=0 Weyl spectrum)", "majorana_qmc (T>0 sign-free loop-proliferation QMC, P<=864)"],
+        },
+    ]
+
+
+@dataclass
+class SpinModelSpec:
+    """
+    Canonical, JSON-serializable spin-1/2 model specification shared across Python API, CLI, and MCP.
+    All exchange couplings (`J`, `K`, `Kx`, `Ky`, `Kz`, `Gamma`, `J3`, `Jx`, `Jy`, `Jz`, `Dm`) use
+    spin-1/2 operators `S^alpha = sigma^alpha / 2` (except `toric_code_2d` stabilizer couplings
+    `Je, Jm, hx, hz` and `kitaev_honeycomb` 3-spin `kappa`, which act directly on Pauli `sigma`).
+    """
+
+    family: str = "jkgamma_j3"
+    l1: int = 3
+    l2: int = 3
+    l3: int = 2
+    num_spins: int | None = None
+    bc_x: str = "open"
+    bc_y: str = "periodic"
+    boundary: str | None = None
+    # Honeycomb couplings (S = sigma / 2)
+    J: float = 0.0
+    K: float = 1.0
+    Kx: float | None = None
+    Ky: float | None = None
+    Kz: float | None = None
+    Gamma: float = 0.0
+    J3: float = 0.0
+    kappa: float = 0.0
+    # 1D XYZ + DM chain couplings (S = sigma / 2)
+    Jx: float | None = None
+    Jy: float | None = None
+    Jz: float | None = None
+    Dm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # 2D Toric Code couplings (Pauli sigma)
+    Je: float = 1.0
+    Jm: float = 1.0
+    hx_toric: float = 0.0
+    hz_toric: float = 0.0
+    # External Zeeman field -mu_B B . (g S)
+    h111: float | None = None
+    B_cubic: Tuple[float, float, float] | None = None
+    B_cryst: Tuple[float, float, float] | None = None
+    B_spherical_cryst: Tuple[float, float, float] | None = None  # (B_mag, theta_deg, phi_deg)
+    g_ab: float = 1.0
+    g_c: float = 1.0
+    mu_b: float = 1.0
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        fam_key = str(self.family).strip().lower().replace("-", "_")
+        if fam_key not in MODEL_ALIASES:
+            raise ValueError(f"Unknown model family {self.family!r}. Supported: {sorted(set(MODEL_ALIASES.values()))}")
+        self.family = MODEL_ALIASES[fam_key]
+        self.l1 = int(self.l1)
+        self.l2 = int(self.l2)
+        self.l3 = int(self.l3)
+        if self.boundary is not None:
+            b = str(self.boundary).strip().lower()
+            if b == "torus":
+                self.bc_x, self.bc_y = "periodic", "periodic"
+            elif b == "cylinder":
+                self.bc_x, self.bc_y = "open", "periodic"
+            elif b == "open":
+                self.bc_x, self.bc_y = "open", "open"
+            else:
+                raise ValueError(f"Unknown boundary preset {self.boundary!r} (expected 'torus', 'cylinder', or 'open')")
+        if self.bc_x not in ("periodic", "open") or self.bc_y not in ("periodic", "open"):
+            raise ValueError("bc_x and bc_y must be 'periodic' or 'open'")
+        self.Dm = (float(self.Dm[0]), float(self.Dm[1]), float(self.Dm[2]))
+        if self.B_cubic is not None:
+            self.B_cubic = (float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2]))
+        if self.B_cryst is not None:
+            self.B_cryst = (float(self.B_cryst[0]), float(self.B_cryst[1]), float(self.B_cryst[2]))
+        if self.B_spherical_cryst is not None:
+            self.B_spherical_cryst = (
+                float(self.B_spherical_cryst[0]),
+                float(self.B_spherical_cryst[1]),
+                float(self.B_spherical_cryst[2]),
+            )
+
+    @property
+    def P(self) -> int:
+        if self.family == "heisenberg_xyz_chain":
+            return int(self.num_spins if self.num_spins is not None else self.l1)
+        if self.family == "hyperhoneycomb_3d":
+            return 4 * self.l1 * self.l2 * self.l3
+        return 2 * self.l1 * self.l2
+
+    def resolved_b_cubic(self) -> Tuple[float, float, float]:
+        """Resolves `(Bx, By, Bz)` in Kitaev cubic spin axes `(x, y, z)`."""
+        bx, by, bz = 0.0, 0.0, 0.0
+        if self.B_cubic is not None:
+            bx += self.B_cubic[0]
+            by += self.B_cubic[1]
+            bz += self.B_cubic[2]
+        if self.B_cryst is not None:
+            v = CRYST_TO_CUBIC_MATRIX @ np.asarray(self.B_cryst, dtype=np.float64)
+            bx += float(v[0])
+            by += float(v[1])
+            bz += float(v[2])
+        if self.B_spherical_cryst is not None:
+             vx, vy, vz = field_cryst_to_cubic(*self.B_spherical_cryst)
+             bx += vx
+             by += vy
+             bz += vz
+        if self.h111 is not None:
+            c = float(self.h111) / math.sqrt(3.0)
+            bx += c
+            by += c
+            bz += c
+        return (bx, by, bz)
+
+    def resolved_g_tensor(self) -> np.ndarray:
+        if abs(self.g_ab - 1.0) < 1e-15 and abs(self.g_c - 1.0) < 1e-15:
+            return np.eye(3, dtype=np.float64)
+        return uniaxial_g_tensor_cubic(g_ab=self.g_ab, g_c=self.g_c)
+
+    def resolved_kitaev_couplings(self) -> Tuple[float, float, float]:
+        kx = float(self.K if self.Kx is None else self.Kx)
+        ky = float(self.K if self.Ky is None else self.Ky)
+        kz = float(self.K if self.Kz is None else self.Kz)
+        return (kx, ky, kz)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "family": self.family,
+            "P": self.P,
+            "l1": self.l1,
+            "l2": self.l2,
+            "l3": self.l3,
+            "num_spins": self.num_spins,
+            "bc_x": self.bc_x,
+            "bc_y": self.bc_y,
+            "J": self.J,
+            "K": self.K,
+            "Kx": self.Kx,
+            "Ky": self.Ky,
+            "Kz": self.Kz,
+            "Gamma": self.Gamma,
+            "J3": self.J3,
+            "kappa": self.kappa,
+            "Jx": self.Jx,
+            "Jy": self.Jy,
+            "Jz": self.Jz,
+            "Dm": list(self.Dm),
+            "Je": self.Je,
+            "Jm": self.Jm,
+            "hx_toric": self.hx_toric,
+            "hz_toric": self.hz_toric,
+            "h111": self.h111,
+            "B_cubic": list(self.B_cubic) if self.B_cubic is not None else None,
+            "B_cryst": list(self.B_cryst) if self.B_cryst is not None else None,
+            "B_spherical_cryst": list(self.B_spherical_cryst) if self.B_spherical_cryst is not None else None,
+            "B_cubic_resolved": list(self.resolved_b_cubic()),
+            "g_ab": self.g_ab,
+            "g_c": self.g_c,
+            "mu_b": self.mu_b,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SpinModelSpec":
+        allowed = {
+            "family", "l1", "l2", "l3", "num_spins", "bc_x", "bc_y",
+            "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa",
+            "Jx", "Jy", "Jz", "Dm", "Je", "Jm", "hx_toric", "hz_toric",
+            "h111", "B_cubic", "B_cryst", "B_spherical_cryst",
+            "g_ab", "g_c", "mu_b", "metadata",
+        }
+        kw: Dict[str, Any] = {}
+        for k, v in data.items():
+            key = "family" if k == "model" else k
+            if key in allowed and v is not None:
+                kw[key] = v
+        if "boundary" in data and data["boundary"] is not None:
+            b = str(data["boundary"]).lower()
+            if b == "torus":
+                kw["bc_x"], kw["bc_y"] = "periodic", "periodic"
+            elif b == "cylinder":
+                kw["bc_x"], kw["bc_y"] = "open", "periodic"
+            elif b == "open":
+                kw["bc_x"], kw["bc_y"] = "open", "open"
+        return cls(**kw)
+
+    def with_param(self, param_name: str, value: float) -> "SpinModelSpec":
+        """Returns a copy with `param_name` updated (for 1D parameter scans)."""
+        d = self.to_dict()
+        d.pop("P", None)
+        d.pop("B_cubic_resolved", None)
+        p = param_name.strip()
+        if p in ("J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz", "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c"):
+            if p == "h111":
+                d["B_cubic"] = None
+                d["B_cryst"] = None
+                d["B_spherical_cryst"] = None
+            d[p] = float(value)
+        elif p in ("Bx", "By", "Bz"):
+            cur = list(self.resolved_b_cubic())
+            if self.h111 is not None:
+                d["h111"] = None
+            d["B_cryst"] = None
+            d["B_spherical_cryst"] = None
+            cur[{"Bx": 0, "By": 1, "Bz": 2}[p]] = float(value)
+            d["B_cubic"] = cur
+        elif p in ("Ba", "Bb", "Bc", "Bc_star"):
+            cur_c = list(self.B_cryst) if self.B_cryst is not None else [0.0, 0.0, 0.0]
+            d["h111"] = None
+            d["B_cubic"] = None
+            d["B_spherical_cryst"] = None
+            cur_c[{"Ba": 0, "Bb": 1, "Bc": 2, "Bc_star": 2}[p]] = float(value)
+            d["B_cryst"] = cur_c
+        elif p in ("Dx", "Dy", "Dz"):
+            dm = list(self.Dm)
+            dm[{"Dx": 0, "Dy": 1, "Dz": 2}[p]] = float(value)
+            d["Dm"] = dm
+        else:
+            raise ValueError(f"Unsupported scan parameter {param_name!r}")
+        return SpinModelSpec.from_dict(d)
+
+
+class GenericPauliSpinModel:
+    """
+    Adapter wrapping any `PauliSumTable` Hamiltonian + optional commuting plaquette / stabilizer
+    operators so `CliffordAugmentedMPS` (`mps`, `flux_mps`, `camps`) and matrix-free `2^P` Lanczos ED
+    run identically on 1D chains and perturbed 2D Toric Codes as well as 2D honeycomb lattices.
+    """
+
+    def __init__(
+        self,
+        num_qubits: int,
+        h_table: PauliSumTable,
+        plaquettes: Sequence[Sequence[Tuple[int, str]]] = (),
+        *,
+        l1: int = 1,
+        l2: int = 1,
+    ):
+        self.P = int(num_qubits)
+        self._h_tab = h_table.copy()
+        self.plaquettes: List[List[Tuple[int, str]]] = [list(ops) for ops in plaquettes]
+        self.l1 = int(l1)
+        self.l2 = int(l2)
+        self.jx = 1.0
+        self.jy = 1.0
+        self.jz = 1.0
+        self.hx = 0.0
+        self.hy = 0.0
+        self.hz = 0.0
+        self.allow_lieb_warmup = False
+
+    def hamiltonian_pauli_table(self) -> PauliSumTable:
+        return self._h_tab.copy()
+
+    def plaquette_pauli_table(self) -> PauliSumTable:
+        if not self.plaquettes:
+            return PauliSumTable.from_terms(self.P, [])
+        return PauliSumTable.from_terms(self.P, [(1.0, ops) for ops in self.plaquettes])
+
+    def build_flux_disentangler(self) -> Tuple[List[CliffordGate], List[int], List[int]]:
+        if not self.plaquettes:
+            return [], [], []
+        return build_stabilizer_disentangler(self.plaquette_pauli_table())
+
+
+def pauli_row_to_string(x_row: np.ndarray, z_row: np.ndarray) -> str:
+    parts: List[str] = []
+    for q in range(len(x_row)):
+        xb = int(x_row[q])
+        zb = int(z_row[q])
+        if xb == 1 and zb == 0:
+            parts.append(f"X{q}")
+        elif xb == 0 and zb == 1:
+            parts.append(f"Z{q}")
+        elif xb == 1 and zb == 1:
+            parts.append(f"Y{q}")
+    return "*".join(parts) if parts else "I"
+
+
+def pauli_commutator_table(a_tab: PauliSumTable, b_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[PauliSumTable, float]:
+    r"""
+    Computes the exact Hermitian operator `C = (1 / i) [A, B]` as a deduplicated `PauliSumTable`
+    in `O(M_A * M_B * P)` symplectic bit arithmetic without building `2^P x 2^P` matrices, together
+    with the exact normalized Hilbert-Schmidt norm:
+        `||[A, B]||_HS = sqrt(2^{-P} Tr([A, B]^dag [A, B])) = sqrt(sum_k c_k^2)`.
+    """
+    if a_tab.num_qubits != b_tab.num_qubits:
+        raise ValueError("PauliSumTables must have equal num_qubits")
+    p = a_tab.num_qubits
+    if a_tab.num_terms == 0 or b_tab.num_terms == 0:
+        return PauliSumTable.from_terms(p, []), 0.0
+
+    wa = a_tab.signed_weights()
+    wb = b_tab.signed_weights()
+    ca = a_tab.x_bits | (a_tab.z_bits << 1)
+    cb = b_tab.x_bits | (b_tab.z_bits << 1)
+
+    # Symplectic inner product matrix (M_A, M_B) mod 2
+    anticomm = ((a_tab.x_bits.astype(np.uint16) @ b_tab.z_bits.T.astype(np.uint16)) + (a_tab.z_bits.astype(np.uint16) @ b_tab.x_bits.T.astype(np.uint16))) & 1
+    ia_arr, ib_arr = np.nonzero(anticomm)
+    if len(ia_arr) == 0:
+        return PauliSumTable.from_terms(p, []), 0.0
+
+    accum: Dict[bytes, Tuple[np.ndarray, np.ndarray, float]] = {}
+    for ia, ib in zip(ia_arr.tolist(), ib_arr.tolist()):
+        # P_a P_b = i^{sum_q g(ca_q, cb_q)} P_{a ^ b}; since they anticommute, g_sum is odd (1 or 3 mod 4).
+        g_sum = int(np.sum(_PAULI_MUL_G[ca[ia], cb[ib]])) & 3
+        # (1/i) * [w_a P_a, w_b P_b] = (1/i) * 2 w_a w_b (i * (+1 if g_sum==1 else -1)) P_3
+        phase_sign = 1.0 if g_sum == 1 else -1.0
+        coeff = 2.0 * float(wa[ia]) * float(wb[ib]) * phase_sign
+        if abs(coeff) <= tol:
+            continue
+        xr = a_tab.x_bits[ia] ^ b_tab.x_bits[ib]
+        zr = a_tab.z_bits[ia] ^ b_tab.z_bits[ib]
+        key = xr.tobytes() + zr.tobytes()
+        if key in accum:
+            ox, oz, oc = accum[key]
+            accum[key] = (ox, oz, oc + coeff)
+        else:
+            accum[key] = (xr, zr, coeff)
+
+    rows_x: List[np.ndarray] = []
+    rows_z: List[np.ndarray] = []
+    signs: List[int] = []
+    weights: List[float] = []
+    sq_norm = 0.0
+    for xr, zr, val in accum.values():
+        if abs(val) > tol:
+            rows_x.append(xr)
+            rows_z.append(zr)
+            signs.append(1 if val < 0.0 else 0)
+            weights.append(abs(val))
+            sq_norm += val * val
+
+    if not weights:
+        return PauliSumTable.from_terms(p, []), 0.0
+    tab = PauliSumTable(
+        p,
+        np.vstack(rows_x).astype(np.uint8),
+        np.vstack(rows_z).astype(np.uint8),
+        np.asarray(signs, dtype=np.uint8),
+        np.asarray(weights, dtype=np.float64),
+    )
+    return tab, math.sqrt(sq_norm)
+
+
+def check_all_terms_commute(h_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[bool, int]:
+    """Checks whether all non-zero Pauli strings in `h_tab` pairwise commute (stabilizer Hamiltonian)."""
+    nz = np.abs(h_tab.weights) > tol
+    if int(np.sum(nz)) <= 1:
+        return True, 0
+    x = h_tab.x_bits[nz].astype(np.uint16)
+    z = h_tab.z_bits[nz].astype(np.uint16)
+    symp = ((x @ z.T) + (z @ x.T)) & 1
+    anti_pairs = int(np.sum(np.triu(symp, k=1)))
+    return anti_pairs == 0, anti_pairs
+
+
+def check_time_reversal_invariance(h_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[bool, float]:
+    """
+    Under spin-1/2 time reversal `Theta = (i sigma^y)^{otimes P} K`, every single-site Pauli
+    matrix satisfies `Theta sigma^alpha Theta^{-1} = -sigma^alpha`, so a weight-`w` Hermitian
+    Pauli string transforms as `(-1)^w P_m`. Thus `Theta H Theta^{-1} == H` iff all odd-weight
+    terms vanish.
+    """
+    if h_tab.num_terms == 0:
+        return True, 0.0
+    active = (h_tab.x_bits | h_tab.z_bits).astype(np.int32)
+    weights_pauli = np.sum(active, axis=1)
+    odd_mask = (weights_pauli & 1) == 1
+    odd_norm = float(np.linalg.norm(h_tab.weights[odd_mask]))
+    return odd_norm <= tol, odd_norm
+
+
+def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSumTable, Any]:
+    """
+    Constructs `(hamiltonian_pauli_table, conserved_plaquette_table, native_model)` for `spec`.
+    For `hyperhoneycomb_3d` at large `L` (`P > 256`), builds the exact spin-1/2 Kitaev bond table
+    directly from `KitaevHyperhoneycomb3D.bonds`.
+    """
+    fam = spec.family
+    b_cub = spec.resolved_b_cubic()
+    g_ten = spec.resolved_g_tensor()
+
+    if fam in ("jkgamma_j3", "kitaev_heisenberg"):
+        gamma_v = spec.Gamma if fam == "jkgamma_j3" else 0.0
+        j3_v = spec.J3 if fam == "jkgamma_j3" else 0.0
+        model = JKGammaJ3Honeycomb(
+            spec.l1,
+            spec.l2,
+            J=spec.J,
+            K=spec.K,
+            Gamma=gamma_v,
+            J3=j3_v,
+            B_field=b_cub,
+            g_tensor=g_ten,
+            mu_b=spec.mu_b,
+            bc_x=spec.bc_x,
+            bc_y=spec.bc_y,
+        )
+        return model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model
+
+    if fam == "kitaev_honeycomb":
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        isotropic_k = abs(kx - ky) < 1e-14 and abs(ky - kz) < 1e-14
+        if isotropic_k and abs(spec.kappa) < 1e-15:
+            model = JKGammaJ3Honeycomb(
+                spec.l1,
+                spec.l2,
+                J=0.0,
+                K=kx,
+                Gamma=0.0,
+                J3=0.0,
+                B_field=b_cub,
+                g_tensor=g_ten,
+                mu_b=spec.mu_b,
+                bc_x=spec.bc_x,
+                bc_y=spec.bc_y,
+            )
+            return model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model
+
+        # Anisotropic Kx, Ky, Kz or 3-spin kappa term on honeycomb lattice
+        base = JKGammaJ3Honeycomb(
+            spec.l1,
+            spec.l2,
+            J=0.0,
+            K=kx,
+            Gamma=0.0,
+            J3=0.0,
+            B_field=b_cub,
+            g_tensor=g_ten,
+            mu_b=spec.mu_b,
+            bc_x=spec.bc_x,
+            bc_y=spec.bc_y,
+        )
+        terms: List[Tuple[float, List[Tuple[int, str]]]] = []
+        k_map = {"x": kx, "y": ky, "z": kz}
+        adj: Dict[int, Dict[str, int]] = {q: {} for q in range(base.P)}
+        for a, b, ch in base.nn_bonds:
+            kv = k_map[ch]
+            if abs(kv) > 1e-15:
+                terms.append((0.25 * kv, [(a, ch), (b, ch)]))
+            adj[a][ch] = b
+            adj[b][ch] = a
+        if abs(spec.kappa) > 1e-15:
+            for j in range(base.P):
+                for al, be, ga in [("x", "y", "z"), ("y", "z", "x"), ("z", "x", "y")]:
+                    if al in adj[j] and be in adj[j]:
+                        terms.append((-float(spec.kappa), [(adj[j][al], al), (j, ga), (adj[j][be], be)]))
+        b_vec = np.asarray(b_cub, dtype=np.float64)
+        eff_b = float(spec.mu_b) * (b_vec @ g_ten)
+        for q in range(base.P):
+            for ax_i, ch in enumerate(("x", "y", "z")):
+                if abs(eff_b[ax_i]) > 1e-15:
+                    terms.append((-0.5 * float(eff_b[ax_i]), [(q, ch)]))
+        h_tab = deduplicate_pauli_terms(base.P, terms)
+        p_tab = base.plaquette_pauli_table()
+        gen = GenericPauliSpinModel(base.P, h_tab, base.plaquettes, l1=spec.l1, l2=spec.l2)
+        return h_tab, p_tab, gen
+
+    if fam == "toric_code_2d":
+        tc = KitaevToricCode(spec.l1, spec.l2)
+        terms = []
+        plaqs: List[List[Tuple[int, str]]] = []
+        for x in range(tc.lx):
+            for y in range(tc.ly):
+                s_ops = [(q, "x") for q in tc.star_links(x, y)]
+                p_ops = [(q, "z") for q in tc.plaquette_links(x, y)]
+                if abs(spec.Je) > 1e-15:
+                    terms.append((-float(spec.Je), s_ops))
+                if abs(spec.Jm) > 1e-15:
+                    terms.append((-float(spec.Jm), p_ops))
+                plaqs.append(p_ops)
+        for q in range(tc.P):
+            if abs(spec.hx_toric) > 1e-15:
+                terms.append((-float(spec.hx_toric), [(q, "x")]))
+            if abs(spec.hz_toric) > 1e-15:
+                terms.append((-float(spec.hz_toric), [(q, "z")]))
+        h_tab = deduplicate_pauli_terms(tc.P, terms)
+        p_tab = PauliSumTable.from_terms(tc.P, [(1.0, ops) for ops in plaqs])
+        return h_tab, p_tab, tc
+
+    if fam == "heisenberg_xyz_chain":
+        p = spec.P
+        if p < 2:
+            raise ValueError("heisenberg_xyz_chain requires P >= 2 spins")
+        jx = float(spec.J if spec.Jx is None else spec.Jx)
+        jy = float(spec.J if spec.Jy is None else spec.Jy)
+        jz = float(spec.J if spec.Jz is None else spec.Jz)
+        dx, dy, dz = spec.Dm
+        n_bonds = p if (spec.bc_x == "periodic" and p > 2) else (p - 1)
+        terms = []
+        for i in range(n_bonds):
+            j = (i + 1) % p
+            if abs(jx) > 1e-15:
+                terms.append((0.25 * jx, [(i, "x"), (j, "x")]))
+            if abs(jy) > 1e-15:
+                terms.append((0.25 * jy, [(i, "y"), (j, "y")]))
+            if abs(jz) > 1e-15:
+                terms.append((0.25 * jz, [(i, "z"), (j, "z")]))
+            # D . (S_i x S_j) = Dx(Sy Sz - Sz Sy) + Dy(Sz Sx - Sx Sz) + Dz(Sx Sy - Sy Sx)
+            if abs(dx) > 1e-15:
+                terms.append((0.25 * dx, [(i, "y"), (j, "z")]))
+                terms.append((-0.25 * dx, [(i, "z"), (j, "y")]))
+            if abs(dy) > 1e-15:
+                terms.append((0.25 * dy, [(i, "z"), (j, "x")]))
+                terms.append((-0.25 * dy, [(i, "x"), (j, "z")]))
+            if abs(dz) > 1e-15:
+                terms.append((0.25 * dz, [(i, "x"), (j, "y")]))
+                terms.append((-0.25 * dz, [(i, "y"), (j, "x")]))
+        for q in range(p):
+            for ax_i, ch in enumerate(("x", "y", "z")):
+                if abs(b_cub[ax_i]) > 1e-15:
+                    terms.append((-0.5 * float(b_cub[ax_i]), [(q, ch)]))
+        h_tab = deduplicate_pauli_terms(p, terms)
+        empty_p = PauliSumTable.from_terms(p, [])
+        gen = GenericPauliSpinModel(p, h_tab, (), l1=p, l2=1)
+        return h_tab, empty_p, gen
+
+    if fam == "hyperhoneycomb_3d":
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        hh = KitaevHyperhoneycomb3D(spec.l1, spec.l2, spec.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz)
+        terms = []
+        for a, b, ch, j_pauli in hh.bonds:
+            if abs(j_pauli) > 1e-15:
+                terms.append((-float(j_pauli), [(int(a), str(ch)), (int(b), str(ch))]))
+        for q in range(hh.P):
+            for ax_i, ch in enumerate(("x", "y", "z")):
+                if abs(b_cub[ax_i]) > 1e-15:
+                    terms.append((-0.5 * float(b_cub[ax_i]), [(q, ch)]))
+        h_tab = deduplicate_pauli_terms(hh.P, terms)
+        empty_p = PauliSumTable.from_terms(hh.P, [])
+        return h_tab, empty_p, hh
+
+    raise ValueError(f"Unhandled family {fam!r}")
+
+
+def _lanczos_ed_generic_pauli_table(
+    h_tab: PauliSumTable,
+    p_tab: PauliSumTable,
+    *,
+    compute_gap: bool = True,
+    compute_magic: bool = False,
+    max_iter: int = 180,
+    tol: float = 1e-12,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Matrix-free `2^P` 2-pass Lanczos exact diagonalization on any `PauliSumTable` (`P <= 18`)."""
+    p = h_tab.num_qubits
+    if p > 18:
+        raise ValueError(f"Exact statevector Lanczos ED requires P <= 18 (got P = {p})")
+    t0 = time.perf_counter()
+    dim = 1 << p
+
+    def solve_lowest(ortho: Sequence[np.ndarray], s_val: int) -> Tuple[float, np.ndarray]:
+        rng = np.random.default_rng(s_val)
+        v0 = rng.normal(size=dim) + 1.0j * rng.normal(size=dim)
+        for u in ortho:
+            v0 -= np.vdot(u, v0) * u
+        v0 /= np.linalg.norm(v0)
+        m_steps = min(int(max_iter), dim - len(ortho))
+        V = np.zeros((m_steps, dim), dtype=np.complex128)
+        alphas = np.zeros(m_steps, dtype=np.float64)
+        betas = np.zeros(m_steps, dtype=np.float64)
+        V[0] = v0
+        prev_e = float("inf")
+        k_used = m_steps
+        for j in range(m_steps):
+            w = h_tab.apply_to_statevector(V[j])
+            for u in ortho:
+                w -= np.vdot(u, w) * u
+            if j > 0:
+                w -= betas[j - 1] * V[j - 1]
+            aj = float(np.real(np.vdot(V[j], w)))
+            alphas[j] = aj
+            w -= aj * V[j]
+            if j > 0:
+                ov = V[: j + 1].conj() @ w
+                w -= ov @ V[: j + 1]
+            for u in ortho:
+                w -= np.vdot(u, w) * u
+            bj = float(np.linalg.norm(w))
+            if (j >= 10 and (j % 5 == 0)) or bj < 1e-13 or j == m_steps - 1:
+                t_mat = np.diag(alphas[: j + 1])
+                if j > 0:
+                    ib = np.arange(j)
+                    t_mat[ib, ib + 1] = betas[:j]
+                    t_mat[ib + 1, ib] = betas[:j]
+                te, tv = np.linalg.eigh(t_mat)
+                cur_e = float(te[0])
+                res_est = bj * abs(float(tv[j, 0]))
+                if bj < 1e-13 or (res_est < tol and abs(cur_e - prev_e) < tol) or j == m_steps - 1:
+                    k_used = j + 1
+                    break
+                prev_e = cur_e
+            if j + 1 < m_steps:
+                betas[j] = bj
+                V[j + 1] = w / bj
+        t_mat = np.diag(alphas[:k_used])
+        if k_used > 1:
+            ib = np.arange(k_used - 1)
+            t_mat[ib, ib + 1] = betas[: k_used - 1]
+            t_mat[ib + 1, ib] = betas[: k_used - 1]
+        te, tv = np.linalg.eigh(t_mat)
+        psi = tv[:, 0] @ V[:k_used]
+        for u in ortho:
+            psi -= np.vdot(u, psi) * u
+        psi /= np.linalg.norm(psi)
+        return float(te[0]), psi
+
+    e0, psi0 = solve_lowest((), seed)
+    h_psi0 = h_tab.apply_to_statevector(psi0)
+    variance = max(0.0, float(np.real(np.vdot(h_psi0, h_psi0))) - e0 * e0)
+
+    e1 = float("nan")
+    gap = float("nan")
+    if compute_gap and dim >= 2:
+        _, psi1_cand = solve_lowest((psi0,), seed + 101)
+        # 2x2 Rayleigh-Ritz subspace projection matching jkgamma.py
+        h_psi1 = h_tab.apply_to_statevector(psi1_cand)
+        h_sub = np.array(
+            [
+                [np.vdot(psi0, h_psi0), np.vdot(psi0, h_psi1)],
+                [np.vdot(psi1_cand, h_psi0), np.vdot(psi1_cand, h_psi1)],
+            ],
+            dtype=np.complex128,
+        )
+        h_sub = 0.5 * (h_sub + h_sub.conj().T)
+        ev2 = np.linalg.eigvalsh(h_sub)
+        e0 = float(ev2[0])
+        e1 = float(ev2[1])
+        gap = max(0.0, e1 - e0)
+
+    # Half-cut entanglement entropy S_EE
+    half = p // 2
+    mat_half = psi0.reshape(1 << half, 1 << (p - half))
+    sv = np.linalg.svd(mat_half, compute_uv=False)
+    pr = sv * sv
+    pr = pr[pr > 1e-30]
+    s_ee = float(-np.sum(pr * np.log(pr)))
+
+    mean_flux = float("nan")
+    if p_tab.num_terms > 0:
+        f_vals = []
+        for m in range(p_tab.num_terms):
+            sub = PauliSumTable(
+                p,
+                p_tab.x_bits[m : m + 1],
+                p_tab.z_bits[m : m + 1],
+                p_tab.signs[m : m + 1],
+                np.ones(1, dtype=np.float64),
+            )
+            f_vals.append(float(np.real(np.vdot(psi0, sub.apply_to_statevector(psi0)))))
+        mean_flux = float(np.mean(f_vals))
+
+    # Uniform magnetizations <S^alpha> = 0.5 <sigma^alpha>
+    mags = []
+    for ch in ("x", "y", "z"):
+        mt = PauliSumTable.from_terms(p, [(0.5 / p, [(q, ch)]) for q in range(p)])
+        mags.append(float(np.real(np.vdot(psi0, mt.apply_to_statevector(psi0)))))
+
+    magic_m2 = float("nan")
+    if compute_magic and p <= 11:
+        magic_m2 = stabilizer_renyi_entropy_exact_statevector(psi0, p)
+
+    return {
+        "energy": e0,
+        "energy_per_spin": e0 / p,
+        "first_excited_energy": e1,
+        "gap": gap,
+        "energy_variance": variance,
+        "half_cut_entropy": s_ee,
+        "mean_flux": mean_flux,
+        "mag_xyz": mags,
+        "magic_m2": magic_m2,
+        "elapsed_s": time.perf_counter() - t0,
+    }
+
+
+def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
+    """
+    Performs exact algebraic symmetry, conservation-law, Klein-duality, geometry-trap,
+    and solver-eligibility analysis on `spec` without exponential `2^P` statevector allocation.
+    """
+    h_tab, p_tab, _ = build_pauli_hamiltonian(spec)
+    p = spec.P
+    b_cub = spec.resolved_b_cubic()
+    b_norm = math.sqrt(b_cub[0] ** 2 + b_cub[1] ** 2 + b_cub[2] ** 2)
+
+    all_comm, anti_pairs = check_all_terms_commute(h_tab)
+    tr_inv, tr_odd_norm = check_time_reversal_invariance(h_tab)
+    kramers_guaranteed = bool(tr_inv and (p % 2 == 1))
+
+    # Plaquette flux conservation [H, W_p]
+    max_wp_comm = 0.0
+    mean_wp_comm = 0.0
+    sample_breaking_terms: List[str] = []
+    if p_tab.num_terms > 0 and p <= 512:
+        wp_norms: List[float] = []
+        for idx_p in range(p_tab.num_terms):
+            wp_single = PauliSumTable(
+                p,
+                p_tab.x_bits[idx_p : idx_p + 1],
+                p_tab.z_bits[idx_p : idx_p + 1],
+                p_tab.signs[idx_p : idx_p + 1],
+                np.ones(1, dtype=np.float64),
+            )
+            c_tab, c_norm = pauli_commutator_table(h_tab, wp_single)
+            wp_norms.append(c_norm)
+            if idx_p == 0 and c_tab.num_terms > 0:
+                sw = c_tab.signed_weights()
+                top_idx = np.argsort(-np.abs(sw))[:4]
+                for ti in top_idx:
+                    sample_breaking_terms.append(
+                        f"{float(sw[ti]):+.4f}*i*{pauli_row_to_string(c_tab.x_bits[ti], c_tab.z_bits[ti])}"
+                    )
+        max_wp_comm = float(max(wp_norms)) if wp_norms else 0.0
+        mean_wp_comm = float(np.mean(wp_norms)) if wp_norms else 0.0
+    elif spec.family == "hyperhoneycomb_3d":
+        max_wp_comm = 0.0 if b_norm <= 1e-14 else b_norm
+        mean_wp_comm = max_wp_comm
+
+    flux_conserved = (p_tab.num_terms > 0 or spec.family == "hyperhoneycomb_3d") and (max_wp_comm <= 1e-13)
+
+    # Global spin rotations [H, S_tot^alpha] and Z_2 Pauli parities prod_q sigma_q^alpha
+    s_tot_norms: Dict[str, float] = {}
+    z2_parities: Dict[str, bool] = {}
+    if p <= 256:
+        for ch in ("x", "y", "z"):
+            s_tab = PauliSumTable.from_terms(p, [(0.5, [(q, ch)]) for q in range(p)])
+            _, sn = pauli_commutator_table(h_tab, s_tab)
+            s_tot_norms[ch] = round(sn, 10)
+            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+            _, pn = pauli_commutator_table(h_tab, par_tab)
+            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+    else:
+        s_tot_norms = {"x": float("nan"), "y": float("nan"), "z": float("nan")}
+
+    su2_conserved = all(v <= 1e-13 for v in s_tot_norms.values() if not math.isnan(v)) and len(s_tot_norms) == 3
+    u1_axes = [ax for ax, v in s_tot_norms.items() if not math.isnan(v) and v <= 1e-13]
+
+    # 4-sublattice Klein duality on honeycomb (Gamma = J3 = B = kappa = 0)
+    klein_dual: Dict[str, Any] | None = None
+    if spec.family in ("kitaev_heisenberg", "jkgamma_j3", "kitaev_honeycomb"):
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        if (
+            abs(kx - ky) < 1e-14
+            and abs(ky - kz) < 1e-14
+            and abs(spec.Gamma) < 1e-14
+            and abs(spec.J3) < 1e-14
+            and abs(spec.kappa) < 1e-14
+            and b_norm < 1e-14
+        ):
+            j_dual = -spec.J
+            k_dual = kx + 2.0 * spec.J
+            exact_periodic_4sub = (
+                (spec.bc_x != "periodic" or spec.l1 % 2 == 0)
+                and (spec.bc_y != "periodic" or spec.l2 % 2 == 0)
+            )
+            klein_dual = {
+                "J_dual": round(j_dual, 8),
+                "K_dual": round(k_dual, 8),
+                "order_mapping": "Neel <-> 3-M-star Zigzag, Ferromagnet <-> 3-M-star Stripy",
+                "commensurate_on_current_lattice": exact_periodic_4sub,
+            }
+
+    # Finite-size geometry trap warnings
+    geometry_warnings: List[str] = []
+    if spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+        if spec.bc_y == "periodic" and spec.l2 == 2:
+            geometry_warnings.append(
+                "Circumference l2 = 2 periodic handle admits topological pi-flux stripe degeneracy "
+                "(<W_p> != +1 even at exact Majorana ground energy); use l2 = 3 or l2 = 4 to enforce Lieb's unique 0-flux ground state."
+            )
+        if spec.bc_x == "open" or spec.bc_y == "open":
+            geometry_warnings.append(
+                "Open honeycomb boundaries host localized zigzag-edge Majorana/spin modes that produce an h -> 0+ Curie susceptibility distinct from bulk transitions."
+            )
+        if (spec.bc_x == "periodic" and spec.l1 % 2 == 1) or (spec.bc_y == "periodic" and spec.l2 % 2 == 1):
+            geometry_warnings.append(
+                "Odd periodic circumference frustrates 4-sublattice Zigzag/Stripy unit cells; use even periodic lengths (e.g. 4x2 or 4x4) for exact Klein-duality parity."
+            )
+
+    # Algebraic solver eligibility predicates
+    pure_kitaev_bilinear = (
+        spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d")
+        and flux_conserved
+        and abs(spec.J) <= 1e-14
+        and abs(spec.Gamma) <= 1e-14
+        and abs(spec.J3) <= 1e-14
+        and b_norm <= 1e-14
+    )
+    stabilizer_eligible = bool(
+        all_comm
+        and (
+            (spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15)
+            or (b_norm <= 1e-15 and h_tab.num_terms <= 2 * p)
+        )
+    )
+
+    solvers: Dict[str, Dict[str, Any]] = {
+        "stabilizer": {
+            "eligible": bool(spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15),
+            "reason": (
+                "All star A_v and plaquette B_p operators pairwise commute ([P_m, P_n] = 0); polynomial O(P^3) / O(P alpha(P)) exact stabilizer simulation applies."
+                if (spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15)
+                else f"Inapplicable: Hamiltonian has {anti_pairs} anticommuting Pauli term pairs (non-stabilizer eigenstates)."
+            ),
+        },
+        "free_majorana": {
+            "eligible": bool(pure_kitaev_bilinear),
+            "reason": (
+                "Exact [H, W_p] = 0 across all plaquettes with purely bilinear Majorana hopping; O(P^3) exact free-Majorana diagonalization applies."
+                if pure_kitaev_bilinear
+                else f"Inapplicable: [H, W_p] != 0 (max ||[H, W_p]||_HS = {max_wp_comm:.4e}) or non-Kitaev 4-fermion/Zeeman couplings mix Z_2 flux sectors."
+            ),
+        },
+        "majorana_qmc": {
+            "eligible": bool(pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864),
+            "reason": (
+                "Sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (real positive fermion determinant Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
+                if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
+                else (
+                    f"Refused (fermionic sign problem / broken Z_2 gauge conservation): max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips."
+                    if not pure_kitaev_bilinear
+                    else "Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                )
+            ),
+        },
+        "ed": {
+            "eligible": bool(p <= 18),
+            "reason": (
+                f"Matrix-free 2^P Lanczos exact diagonalization applies (P = {p}, dim = {1 << p:,d}, statevector = {(1 << p) * 16 / (1024 * 1024):.2f} MiB)."
+                if p <= 18
+                else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+            ),
+        },
+        "camps": {
+            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
+            "reason": (
+                f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
+                if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
+            ),
+        },
+        "mps": {
+            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
+            "reason": (
+                f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
+                if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                else "Refused: 1D/cylinder MPS is restricted to 1D chains or 2D cylinders/tori with P <= 64."
+            ),
+        },
+    }
+
+    return {
+        "spec": spec.to_dict(),
+        "conventions": {
+            "spin_operator": "S^alpha = sigma^alpha / 2 (eigenvalues +-1/2)" if spec.family != "toric_code_2d" else "Pauli sigma^alpha (eigenvalues +-1)",
+            "zeeman_term": "-mu_B * sum_i B . (g_i S_i)",
+            "crystallographic_axes": "a = [1,1,-2]/sqrt(6), b = [-1,1,0]/sqrt(2), c* = [1,1,1]/sqrt(3)",
+        },
+        "hamiltonian_summary": {
+            "num_spins": p,
+            "hilbert_space_dim_log2": p,
+            "num_pauli_terms": h_tab.num_terms,
+            "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (3 * spec.l1 * spec.l2 * spec.l3),
+            "hermitian_verified": True,
+            "cpp_backend_available": HAS_CPP,
+        },
+        "symmetries": {
+            "all_pauli_terms_commute": all_comm,
+            "num_anticommuting_term_pairs": anti_pairs,
+            "plaquette_flux_conserved": flux_conserved,
+            "max_flux_commutator_hs_norm": round(max_wp_comm, 10),
+            "mean_flux_commutator_hs_norm": round(mean_wp_comm, 10),
+            "sample_flux_breaking_commutator_terms": sample_breaking_terms,
+            "su2_spin_rotation_conserved": su2_conserved,
+            "u1_conserved_spin_axes": u1_axes,
+            "s_tot_commutator_hs_norms": s_tot_norms,
+            "z2_global_pauli_parities": z2_parities,
+            "time_reversal_invariant": tr_inv,
+            "time_reversal_odd_l2_norm": round(tr_odd_norm, 10),
+            "kramers_degeneracy_guaranteed": kramers_guaranteed,
+            "klein_duality": klein_dual,
+            "stabilizer_exact": stabilizer_eligible,
+        },
+        "geometry_warnings": geometry_warnings,
+        "solver_eligibility": solvers,
+    }
+
+
+def estimate_resources(
+    spec: SpinModelSpec,
+    *,
+    solver: str = "auto",
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_temperatures: int = 16,
+) -> Dict[str, Any]:
+    """Estimates memory footprint and wall-clock runtime before launching a calculation."""
+    analysis = analyze_model(spec)
+    p = spec.P
+    s_key = SOLVER_ALIASES.get(solver.strip().lower(), solver.strip().lower())
+    if s_key == "auto":
+        sel = select_solver(spec, "auto", allow_refusal_dict=True)
+        if not sel.get("eligible", True):
+            return {
+                "solver": "auto",
+                "eligible": False,
+                "reason": str(sel.get("reason", "No eligible solver")),
+                "num_spins": p,
+                "cpp_accelerated": HAS_CPP,
+                "estimated_memory_mib": 0.0,
+                "estimated_wall_time_s": 0.0,
+            }
+        s_key = str(sel["selected_solver"])
+
+    elig = analysis["solver_eligibility"].get("camps" if s_key == "camps_id" else s_key, {"eligible": False, "reason": "Unknown solver"})
+    est_mem_mib = 0.0
+    est_time_s = 0.0
+    if s_key == "stabilizer":
+        est_mem_mib = max(0.05, (p * (2 * p + 1)) / (8.0 * 1024.0 * 1024.0))
+        est_time_s = 0.01 + 1e-9 * (p ** 3)
+    elif s_key == "free_majorana":
+        est_mem_mib = max(0.05, (p * p * 8.0) / (1024.0 * 1024.0))
+        est_time_s = 0.005 + 2e-9 * (p ** 3)
+    elif s_key == "majorana_qmc":
+        est_mem_mib = max(0.2, n_temperatures * (p * p * 4.0) / (1024.0 * 1024.0))
+        scale = 0.03 if HAS_CPP else 0.75
+        est_time_s = scale * n_temperatures * (n_sweeps / 100.0) * ((p / 64.0) ** 2.4)
+    elif s_key == "ed":
+        est_mem_mib = ((2.0 ** p) * 16.0 * 12.0) / (1024.0 * 1024.0)
+        scale = 0.25 if HAS_CPP else 2.2
+        est_time_s = scale * ((2.0 ** p) / 65536.0)
+    elif s_key in ("camps", "camps_id", "mps"):
+        m_terms = analysis["hamiltonian_summary"]["num_pauli_terms"]
+        est_mem_mib = max(0.5, (p * m_terms * (chi_max ** 2) * 16.0 * 2.0) / (1024.0 * 1024.0))
+        scale = 0.08 if HAS_CPP else 0.9
+        est_time_s = scale * (p / 12.0) * (n_sweeps / 8.0) * ((chi_max / 16.0) ** 2.6)
+
+    return {
+        "solver": s_key,
+        "eligible": bool(elig["eligible"]),
+        "reason": elig["reason"],
+        "num_spins": p,
+        "cpp_accelerated": HAS_CPP,
+        "estimated_memory_mib": round(est_mem_mib, 3),
+        "estimated_wall_time_s": round(est_time_s, 3),
+    }
+
+
+def select_solver(
+    spec: SpinModelSpec,
+    requested_solver: str = "auto",
+    *,
+    temperature: float = 0.0,
+    allow_refusal_dict: bool = False,
+) -> Dict[str, Any]:
+    """
+    Selects the mathematically appropriate solver or enforces a hard guardrail refusal if
+    `requested_solver` is inapplicable (e.g., QMC with a sign problem or ED above `P = 18`).
+    """
+    req_raw = requested_solver.strip().lower()
+    if req_raw not in SOLVER_ALIASES:
+        raise ValueError(f"Unknown solver {requested_solver!r}. Valid: {sorted(set(SOLVER_ALIASES.values()))}")
+    req = SOLVER_ALIASES[req_raw]
+    analysis = analyze_model(spec)
+    elig_map = analysis["solver_eligibility"]
+    t_val = float(temperature)
+
+    def ranked_alternatives() -> List[str]:
+        alts: List[str] = []
+        if t_val > 0.0:
+            if elig_map["majorana_qmc"]["eligible"]:
+                alts.append("majorana_qmc")
+            if elig_map["ed"]["eligible"]:
+                alts.append("ed (at temperature=0.0)")
+            if elig_map["camps"]["eligible"]:
+                alts.append("camps (at temperature=0.0)")
+            return alts
+        for cand in ("stabilizer", "free_majorana", "ed", "camps", "mps"):
+            if elig_map[cand]["eligible"]:
+                alts.append(cand)
+        return alts
+
+    if req == "auto":
+        if t_val > 0.0:
+            if elig_map["majorana_qmc"]["eligible"]:
+                return {"selected_solver": "majorana_qmc", "auto_selected": True, "reason": elig_map["majorana_qmc"]["reason"], "analysis": analysis}
+            refusal = {
+                "eligible": False,
+                "requested_solver": "auto (T > 0)",
+                "reason": (
+                    f"Finite-temperature (T = {t_val}) sign-free Majorana QMC is inapplicable because "
+                    f"max ||[H, W_p]||_HS = {analysis['symmetries']['max_flux_commutator_hs_norm']:.4e} != 0 "
+                    "or boundary conditions break static Z_2 sector decoupling."
+                ),
+                "recommended_alternatives": ["Set temperature=0.0 and use 'ed' (P<=18) or 'camps' (P<=36) for T=0 ground-state/gap response"],
+                "symmetries": analysis["symmetries"],
+            }
+            if allow_refusal_dict:
+                return refusal
+            raise SolverRefusalError(str(refusal["reason"]), refusal)
+
+        if elig_map["stabilizer"]["eligible"]:
+            chosen = "stabilizer"
+        elif elig_map["free_majorana"]["eligible"] and spec.P > 18:
+            chosen = "free_majorana"
+        elif elig_map["ed"]["eligible"]:
+            chosen = "ed"
+        elif elig_map["camps"]["eligible"]:
+            chosen = "camps"
+        elif elig_map["free_majorana"]["eligible"]:
+            chosen = "free_majorana"
+        else:
+            refusal = {
+                "eligible": False,
+                "requested_solver": "auto",
+                "reason": f"No exact or 1D/cylinder variational solver covers family={spec.family!r} at P={spec.P}, T={t_val}.",
+                "recommended_alternatives": ranked_alternatives(),
+                "symmetries": analysis["symmetries"],
+            }
+            if allow_refusal_dict:
+                return refusal
+            raise SolverRefusalError(str(refusal["reason"]), refusal)
+
+        return {
+            "eligible": True,
+            "selected_solver": chosen,
+            "auto_selected": True,
+            "reason": elig_map[chosen]["reason"],
+            "analysis": analysis,
+        }
+
+    check_key = "camps" if req == "camps_id" else req
+    if t_val > 0.0 and check_key != "majorana_qmc":
+        refusal = {
+            "eligible": False,
+            "requested_solver": req,
+            "reason": f"Solver {req!r} is a zero-temperature (T = 0) ground-state solver, but temperature = {t_val} > 0 was requested.",
+            "recommended_alternatives": ranked_alternatives() or ["Set temperature = 0.0 for ground-state calculations"],
+            "symmetries": analysis["symmetries"],
+        }
+        if allow_refusal_dict:
+            return refusal
+        raise SolverRefusalError(str(refusal["reason"]), refusal)
+
+    if not elig_map[check_key]["eligible"]:
+        alts = [a for a in ranked_alternatives() if a != check_key]
+        refusal = {
+            "eligible": False,
+            "requested_solver": req,
+            "reason": elig_map[check_key]["reason"],
+            "recommended_alternatives": alts,
+            "symmetries": analysis["symmetries"],
+        }
+        if allow_refusal_dict:
+            return refusal
+        raise SolverRefusalError(str(refusal["reason"]), refusal)
+
+    return {
+        "eligible": True,
+        "selected_solver": req,
+        "auto_selected": False,
+        "reason": elig_map[check_key]["reason"],
+        "analysis": analysis,
+    }
+
+
+def _clean_json_scalars(d: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    skip = {"warm_state", "psi0", "spin_corr", "spin_corr_conn", "flux_corr", "flux_corr_conn", "single_site_spin"}
+    for k, v in d.items():
+        if k in skip:
+            continue
+        if isinstance(v, (float, np.floating)):
+            fv = float(v)
+            out[k] = None if (math.isnan(fv) or math.isinf(fv)) else round(fv, 10)
+        elif isinstance(v, (int, np.integer, bool, str)) or v is None:
+            out[k] = int(v) if isinstance(v, np.integer) and not isinstance(v, bool) else v
+        elif isinstance(v, np.ndarray):
+            if v.size <= 128:
+                arr = np.where(np.isfinite(v), np.round(v.astype(np.float64), 8), np.nan)
+                out[k] = [None if math.isnan(float(x)) else float(x) for x in arr.reshape(-1)]
+        elif isinstance(v, (list, tuple)):
+            if len(v) <= 128 and all(isinstance(x, (int, float, np.number, str, bool)) for x in v):
+                out[k] = [
+                    (None if (isinstance(x, (float, np.floating)) and not math.isfinite(float(x))) else (round(float(x), 8) if isinstance(x, (float, np.floating)) else x))
+                    for x in v
+                ]
+        elif isinstance(v, dict):
+            out[k] = _clean_json_scalars(v)
+    return out
+
+
+def run_experiment(
+    spec: SpinModelSpec,
+    *,
+    solver: str = "auto",
+    temperature: float = 0.0,
+    temperatures: Sequence[float] | None = None,
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = True,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+    allow_refusal_dict: bool = False,
+) -> Dict[str, Any]:
+    """
+    Executes a single spin-model experiment with automatic algebraic guardrail checks and
+    attaches a deterministic `ValidationCertificate` separating numerical accuracy,
+    finite-size boundary caveats, and physical observables.
+    """
+    t_eff = float(temperatures[0]) if (temperatures is not None and len(temperatures) > 0) else float(temperature)
+    sel = select_solver(spec, solver, temperature=t_eff, allow_refusal_dict=allow_refusal_dict)
+    if not sel.get("eligible", True):
+        return sel
+
+    chosen = str(sel["selected_solver"])
+    analysis = sel["analysis"]
+    h_tab, p_tab, native = build_pauli_hamiltonian(spec)
+    p = spec.P
+    backend_used = "python_numpy"
+    obs: Dict[str, Any] = {}
+    cross_checks: Dict[str, Any] = {}
+
+    if chosen == "stabilizer":
+        t0 = time.perf_counter()
+        tc: KitaevToricCode = native
+        tab00 = tc.ground_state_tableau(logical_basis="Z", sector=(0, 0))
+        rng = np.random.default_rng(seed)
+        c_mask = rng.integers(0, 2, size=tc.P, dtype=np.uint8)
+        sample_bits = affine_flag_born_pin(tab00, c_mask=c_mask)
+        closed_ok, winding = tc.verify_closed_loop_config(sample_bits)
+        s_topo = tc.kitaev_preskill_topological_entropy(tab00) if (tc.lx >= 6 and tc.ly >= 6) else None
+        n_cells = tc.lx * tc.ly
+        e0 = -(float(spec.Je) + float(spec.Jm)) * n_cells
+        obs = {
+            "energy": e0,
+            "energy_per_spin": e0 / p,
+            "energy_variance": 0.0,
+            "mean_flux": 1.0,
+            "mean_star": 1.0,
+            "topological_ground_state_degeneracy": 4,
+            "topological_entropy_gamma": math.log(2.0),
+            "born_pinned_closed_loop_verified": bool(closed_ok),
+            "born_pinned_winding_sector": list(winding),
+            "kitaev_preskill_s_topo_bits": s_topo,
+            "magic_m2": 0.0,
+            "elapsed_s": time.perf_counter() - t0,
+        }
+
+    elif chosen == "free_majorana":
+        t0 = time.perf_counter()
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        if spec.family == "hyperhoneycomb_3d":
+            hh: KitaevHyperhoneycomb3D = native
+            ev = np.linalg.eigvalsh(1j * hh.majorana_matrix())
+            pos = ev[hh.P // 2 :]
+            e0 = -float(np.sum(pos))
+            obs = {
+                "energy": e0,
+                "energy_per_spin": e0 / p,
+                "energy_variance": 0.0,
+                "min_positive_majorana_energy": float(np.min(pos)),
+                "mean_flux": 1.0,
+                "elapsed_s": time.perf_counter() - t0,
+            }
+        elif isinstance(native, JKGammaJ3Honeycomb):
+            e0 = native.zero_field_majorana_ground_energy()
+            obs = {
+                "energy": e0,
+                "energy_per_spin": e0 / p,
+                "energy_variance": 0.0,
+                "mean_flux": 1.0,
+                "elapsed_s": time.perf_counter() - t0,
+            }
+            if spec.bc_x == "periodic" and spec.bc_y == "periodic":
+                kh_m = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
+                obs["chern_number"] = int(kh_m.chern_number(nk=25))
+        else:
+            kh_m = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
+            best_e = min(
+                -float(np.sum(kh_m.majorana_spectrum(kh_m.uniform_flux_bonds(twist=(wx, wy)))[p // 2 :]))
+                for wx in (1, -1)
+                for wy in (1, -1)
+            )
+            obs = {
+                "energy": best_e,
+                "energy_per_spin": best_e / p,
+                "energy_variance": 0.0,
+                "mean_flux": 1.0,
+                "chern_number": int(kh_m.chern_number(nk=25)),
+                "elapsed_s": time.perf_counter() - t0,
+            }
+
+    elif chosen == "majorana_qmc":
+        t0 = time.perf_counter()
+        t_grid = (
+            np.asarray(temperatures, dtype=np.float64)
+            if (temperatures is not None and len(temperatures) >= 2)
+            else np.geomspace(max(0.015, t_eff * 0.25 if t_eff > 0 else 0.02), max(1.5, t_eff * 4.0 if t_eff > 0 else 2.0), 12)
+        )
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        n_th = max(20, int(n_sweeps) // 3)
+        n_ms = max(40, int(n_sweeps))
+        if spec.family == "hyperhoneycomb_3d":
+            if use_cpp and HAS_CPP and hasattr(_cpp, "KitaevHyperhoneycomb3DCpp"):
+                backend_used = "cpp20_kamestm_wavefront"
+                eng3 = _cpp.KitaevHyperhoneycomb3DCpp(spec.l1, spec.l2, spec.l3, -0.25 * kx, -0.25 * ky, -0.25 * kz)
+                qres = eng3.thermodynamics_qmc_parallel(t_grid, n_therm=n_th, n_sweeps=n_ms, swap_interval=1, seed=seed)
+            else:
+                raise RuntimeError("3D hyperhoneycomb Majorana QMC requires the compiled equipoise_cpp C++20 backend (use_cpp=True).")
+        else:
+            if use_cpp and HAS_CPP and hasattr(_cpp, "KitaevHoneycombCpp") and abs(spec.kappa) < 1e-15:
+                backend_used = "cpp20_kamestm_wavefront"
+                eng2 = _cpp.KitaevHoneycombCpp(spec.l1, spec.l2, -0.25 * kx, -0.25 * ky, -0.25 * kz, 0.0)
+                qres = eng2.thermodynamics_qmc_parallel(t_grid, n_therm=n_th, n_sweeps=n_ms, swap_interval=1, seed=seed)
+            else:
+                kh = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
+                qres = kh.thermodynamics_majorana_qmc(t_grid, n_therm=n_th, n_sweeps=n_ms, rng=np.random.default_rng(seed))
+        obs = _clean_json_scalars(qres)
+        if "mean_flux" not in obs and "mean_flux_10" in obs:
+            obs["mean_flux"] = obs["mean_flux_10"]
+        obs["n_therm_sweeps"] = n_th
+        obs["n_meas_sweeps"] = n_ms
+        obs["elapsed_s"] = round(time.perf_counter() - t0, 6)
+
+    elif chosen == "ed":
+        if isinstance(native, JKGammaJ3Honeycomb):
+            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
+                backend_used = "cpp20_eigen_lanczos"
+                t0 = time.perf_counter()
+                eng = _cpp.JKGammaJ3CampsCpp(
+                    spec.l1, spec.l2, native.J, native.K, native.Gamma, native.J3,
+                    np.asarray(spec.resolved_b_cubic(), dtype=np.float64),
+                    spec.resolved_g_tensor(), spec.mu_b,
+                    spec.bc_x == "periodic", spec.bc_y == "periodic",
+                )
+                raw = eng.exact_lanczos_ed(compute_gap=compute_gap, seed=seed)
+                raw["elapsed_s"] = time.perf_counter() - t0
+                if compute_magic and p <= 11:
+                    py_ed = native.exact_lanczos_ed(compute_gap=False, compute_magic=True, seed=seed)
+                    raw["magic_m2"] = py_ed["magic_m2"]
+                obs = _clean_json_scalars(raw)
+            else:
+                t0 = time.perf_counter()
+                raw = native.exact_lanczos_ed(compute_gap=compute_gap, compute_magic=(compute_magic and p <= 11), seed=seed)
+                raw["elapsed_s"] = time.perf_counter() - t0
+                obs = _clean_json_scalars(raw)
+            if analysis["solver_eligibility"]["free_majorana"]["eligible"]:
+                e_maj = native.zero_field_majorana_ground_energy()
+                cross_checks["free_majorana_energy_per_spin"] = round(e_maj / p, 12)
+                cross_checks["abs_diff_vs_free_majorana_per_spin"] = abs(float(obs["energy_per_spin"]) - e_maj / p)
+        else:
+            obs = _clean_json_scalars(
+                _lanczos_ed_generic_pauli_table(h_tab, p_tab, compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
+            )
+
+    elif chosen in ("camps", "camps_id", "mps"):
+        if isinstance(native, JKGammaJ3Honeycomb):
+            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
+                backend_used = "cpp20_eigen_camps"
+                t0 = time.perf_counter()
+                eng = _cpp.JKGammaJ3CampsCpp(
+                    spec.l1, spec.l2, native.J, native.K, native.Gamma, native.J3,
+                    np.asarray(spec.resolved_b_cubic(), dtype=np.float64),
+                    spec.resolved_g_tensor(), spec.mu_b,
+                    spec.bc_x == "periodic", spec.bc_y == "periodic",
+                )
+                if chosen == "mps":
+                    raw = eng.run_camps(
+                        chi_max=chi_max, n_sweeps=n_sweeps, mode=0, seed=seed, n_trials=n_trials,
+                        compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                elif chosen == "camps_id":
+                    raw = eng.run_camps(
+                        chi_max=chi_max, n_sweeps=n_sweeps, mode=1, seed=seed, n_trials=n_trials,
+                        compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                else:
+                    # Dual-frame Rayleigh-Ritz selection (min energy across C_0 = C_flux and C_0 = I)
+                    r_flx = eng.run_camps(
+                        chi_max=chi_max, n_sweeps=n_sweeps, mode=2, seed=seed, n_trials=max(1, n_trials),
+                        compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                    r_id = eng.run_camps(
+                        chi_max=chi_max, n_sweeps=n_sweeps, mode=1, seed=seed + 7919, n_trials=max(1, n_trials),
+                        compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                    raw = r_flx if float(r_flx["energy"]) <= float(r_id["energy"]) else r_id
+                    raw["dual_frame_selected"] = "C_flux" if float(r_flx["energy"]) <= float(r_id["energy"]) else "I"
+                raw["elapsed_s"] = time.perf_counter() - t0
+                obs = _clean_json_scalars(raw)
+            else:
+                if chosen == "mps":
+                    raw = run_jkgamma_camps(
+                        native, chi_max=chi_max, mode="mps", n_sweeps=n_sweeps, n_trials=n_trials,
+                        seed=seed, compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                elif chosen == "camps_id":
+                    raw = run_jkgamma_camps(
+                        native, chi_max=chi_max, mode="camps_id", n_sweeps=n_sweeps, n_trials=n_trials,
+                        seed=seed, compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                else:
+                    r_flx = run_jkgamma_camps(
+                        native, chi_max=chi_max, mode="camps_flux", n_sweeps=n_sweeps, n_trials=max(1, n_trials),
+                        seed=seed, compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                    r_id = run_jkgamma_camps(
+                        native, chi_max=chi_max, mode="camps_id", n_sweeps=n_sweeps, n_trials=max(1, n_trials),
+                        seed=seed + 7919, compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
+                    )
+                    raw = r_flx if float(r_flx["energy"]) <= float(r_id["energy"]) else r_id
+                    raw["dual_frame_selected"] = "C_flux" if float(r_flx["energy"]) <= float(r_id["energy"]) else "I"
+                obs = _clean_json_scalars(raw)
+            if analysis["solver_eligibility"]["free_majorana"]["eligible"]:
+                e_maj = native.zero_field_majorana_ground_energy()
+                cross_checks["free_majorana_energy_per_spin"] = round(e_maj / p, 12)
+                cross_checks["abs_diff_vs_free_majorana_per_spin"] = abs(float(obs["energy_per_spin"]) - e_maj / p)
+        else:
+            t0 = time.perf_counter()
+            gen_mod = native if isinstance(native, GenericPauliSpinModel) else GenericPauliSpinModel(p, h_tab, (), l1=p, l2=1)
+            use_flx = (chosen == "camps") and (len(gen_mod.plaquettes) > 0)
+            base_m = "mps" if chosen == "mps" else "camps"
+            best_s: CliffordAugmentedMPS | None = None
+            best_r: Dict[str, Any] | None = None
+            for tr in range(max(1, int(n_trials))):
+                slv = CliffordAugmentedMPS(gen_mod, chi_max=chi_max, mode=base_m, use_flux_init=use_flx, seed=seed + 997 * tr)
+                rr = slv.run(n_sweeps=n_sweeps)
+                if best_r is None or float(rr["energy"]) < float(best_r["energy"]):
+                    best_r = rr
+                    best_s = slv
+            assert best_s is not None and best_r is not None
+            c0_sq, h2_tab = build_pauli_table_squared(h_tab)
+            h2_exp = c0_sq + float(np.sum(best_s.measure_pauli_table(h2_tab)))
+            e0 = float(best_r["energy"])
+            var_v = max(0.0, h2_exp - e0 * e0)
+            m2_v = (
+                stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), p)
+                if (compute_magic and p <= 10)
+                else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=seed + 3333) if compute_magic else float("nan"))
+            )
+            obs = _clean_json_scalars(
+                {
+                    "energy": e0,
+                    "energy_per_spin": e0 / p,
+                    "energy_variance": var_v,
+                    "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+                    "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
+                    "disentangle_moves": int(best_r["disentangle_moves"]),
+                    "magic_m2": m2_v,
+                    "chi_max": chi_max,
+                    "elapsed_s": time.perf_counter() - t0,
+                }
+            )
+
+    var_val = obs.get("energy_variance")
+    var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
+    certificate: Dict[str, Any] = {
+        "hermitian_verified": True,
+        "spin_convention": analysis["conventions"]["spin_operator"],
+        "zeeman_convention": analysis["conventions"]["zeeman_term"],
+        "solver_used": chosen,
+        "backend_used": backend_used,
+        "plaquette_flux_conserved": analysis["symmetries"]["plaquette_flux_conserved"],
+        "max_flux_commutator_hs_norm": analysis["symmetries"]["max_flux_commutator_hs_norm"],
+        "energy_variance_per_spin2": round(var_ps2, 12) if var_ps2 is not None else None,
+        "eigenstate_quality": (
+            "exact"
+            if chosen in ("stabilizer", "free_majorana", "ed")
+            else (
+                "high (sigma_H^2 / P^2 < 1e-4)"
+                if (var_ps2 is not None and var_ps2 < 1e-4)
+                else ("moderate (increase chi_max / n_sweeps for tighter convergence)" if var_ps2 is not None else "statistical_qmc")
+            )
+        ),
+        "cross_checks": cross_checks,
+        "geometry_warnings": analysis["geometry_warnings"],
+        "interpretation_guardrails": [
+            "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
+            "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
+        ],
+    }
+    if chosen == "majorana_qmc" and "min_swap_rate" in obs and obs["min_swap_rate"] is not None:
+        certificate["qmc_min_replica_swap_rate"] = obs["min_swap_rate"]
+
+    return {
+        "eligible": True,
+        "spec": spec.to_dict(),
+        "solver": chosen,
+        "observables": obs,
+        "certificate": certificate,
+        "symmetries": analysis["symmetries"],
+    }
+
+
+def compare_solvers(
+    spec: SpinModelSpec,
+    *,
+    solvers: Sequence[str] = ("ed", "camps", "mps"),
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = False,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Runs multiple solvers on the exact same `SpinModelSpec` and computes head-to-head
+    energy error, `H^2` variance improvement, and half-cut entanglement reduction.
+    """
+    analysis = analyze_model(spec)
+    runs: Dict[str, Any] = {}
+    for s_name in solvers:
+        runs[s_name] = run_experiment(
+            spec,
+            solver=s_name,
+            chi_max=chi_max,
+            n_sweeps=n_sweeps,
+            n_trials=n_trials,
+            compute_gap=(compute_gap or s_name == "ed"),
+            compute_magic=compute_magic,
+            use_cpp=use_cpp,
+            seed=seed,
+            allow_refusal_dict=True,
+        )
+
+    ref_e_ps: float | None = None
+    for ref_key in ("ed", "free_majorana", "stabilizer"):
+        r = runs.get(ref_key)
+        if r and r.get("eligible") and r.get("observables", {}).get("energy_per_spin") is not None:
+            ref_e_ps = float(r["observables"]["energy_per_spin"])
+            break
+
+    comparison_metrics: Dict[str, Any] = {"reference_energy_per_spin": ref_e_ps, "per_solver": {}}
+    for s_name, r in runs.items():
+        if not r.get("eligible"):
+            comparison_metrics["per_solver"][s_name] = {"eligible": False, "reason": r.get("reason")}
+            continue
+        ob = r["observables"]
+        e_ps = float(ob["energy_per_spin"])
+        s_ee = ob.get("half_cut_entropy", ob.get("mps_half_cut_entropy"))
+        entry: Dict[str, Any] = {
+            "eligible": True,
+            "energy_per_spin": e_ps,
+            "abs_energy_error_per_spin": abs(e_ps - ref_e_ps) if ref_e_ps is not None else None,
+            "energy_variance": ob.get("energy_variance"),
+            "half_cut_entropy": s_ee,
+            "mean_flux": ob.get("mean_flux"),
+            "gap": ob.get("gap"),
+            "magic_m2": ob.get("magic_m2"),
+            "elapsed_s": ob.get("elapsed_s"),
+        }
+        comparison_metrics["per_solver"][s_name] = entry
+
+    mps_m = comparison_metrics["per_solver"].get("mps")
+    camps_m = comparison_metrics["per_solver"].get("camps")
+    if mps_m and camps_m and mps_m.get("eligible") and camps_m.get("eligible"):
+        s_mps = mps_m.get("half_cut_entropy")
+        s_cmp = camps_m.get("half_cut_entropy")
+        if s_mps and s_mps > 1e-12 and s_cmp is not None:
+            comparison_metrics["camps_entanglement_reduction_pct"] = round(100.0 * (1.0 - float(s_cmp) / float(s_mps)), 2)
+        e_err_mps = mps_m.get("abs_energy_error_per_spin")
+        e_err_cmp = camps_m.get("abs_energy_error_per_spin")
+        if e_err_mps is not None and e_err_cmp is not None and e_err_cmp > 1e-15:
+            comparison_metrics["camps_energy_error_gain_x"] = round(float(e_err_mps) / float(e_err_cmp), 2)
+        v_mps = mps_m.get("energy_variance")
+        v_cmp = camps_m.get("energy_variance")
+        if v_mps is not None and v_cmp is not None and v_cmp > 1e-15:
+            comparison_metrics["camps_variance_gain_x"] = round(float(v_mps) / float(v_cmp), 2)
+
+    return {
+        "kind": "comparison",
+        "spec": spec.to_dict(),
+        "symmetries": analysis["symmetries"],
+        "geometry_warnings": analysis["geometry_warnings"],
+        "runs": runs,
+        "comparison": comparison_metrics,
+    }
+
+
+def scan_parameter(
+    base_spec: SpinModelSpec,
+    param_name: str,
+    values: Sequence[float],
+    *,
+    solvers: Sequence[str] = ("auto",),
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = True,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Executes a 1D parameter scan across `values` of `param_name`, recording both exact symbolic
+    commutator diagnostics (`||[H, W_p]||_HS`) and numerical observables across one or more solvers.
+    """
+    vals = [float(v) for v in values]
+    points: List[Dict[str, Any]] = []
+    t0 = time.perf_counter()
+    for idx, val in enumerate(vals):
+        sp = base_spec.with_param(param_name, val)
+        ana = analyze_model(sp)
+        pt_runs: Dict[str, Any] = {}
+        for s_name in solvers:
+            r = run_experiment(
+                sp,
+                solver=s_name,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_gap=compute_gap,
+                compute_magic=compute_magic,
+                use_cpp=use_cpp,
+                seed=seed + 37 * idx,
+                allow_refusal_dict=True,
+            )
+            pt_runs[s_name] = {
+                "eligible": r.get("eligible", False),
+                "solver": r.get("solver", s_name),
+                "observables": r.get("observables", {}),
+                "certificate": r.get("certificate"),
+                "energy_variance_per_spin2": r.get("certificate", {}).get("energy_variance_per_spin2"),
+                "reason": r.get("reason"),
+            }
+        points.append(
+            {
+                "param_value": val,
+                "max_flux_commutator_hs_norm": ana["symmetries"]["max_flux_commutator_hs_norm"],
+                "plaquette_flux_conserved": ana["symmetries"]["plaquette_flux_conserved"],
+                "runs": pt_runs,
+            }
+        )
+
+    return {
+        "kind": "scan",
+        "base_spec": base_spec.to_dict(),
+        "param_name": param_name,
+        "values": vals,
+        "solvers": list(solvers),
+        "points": points,
+        "geometry_warnings": analyze_model(base_spec)["geometry_warnings"],
+        "wall_time_s": round(time.perf_counter() - t0, 4),
+    }
+
+
+def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = None) -> str:
+    """
+    Renders any `run_experiment`, `compare_solvers`, or `scan_parameter` dictionary into a
+    100% standalone, zero-CDN interactive HTML5 report (OS Dark/Light theme + live hover canvas).
+    """
+    kind = str(payload.get("kind", "single"))
+    if title is None:
+        if kind == "scan":
+            fam = payload.get("base_spec", {}).get("family", "spin_model")
+            title = f"Equipoise Spin Lab — {fam} Scan vs {payload.get('param_name', 'param')}"
+        elif kind == "comparison":
+            fam = payload.get("spec", {}).get("family", "spin_model")
+            title = f"Equipoise Spin Lab — Solver Comparison ({fam}, P={payload.get('spec', {}).get('P')})"
+        else:
+            fam = payload.get("spec", {}).get("family", "spin_model")
+            title = f"Equipoise Spin Lab — {fam} ({payload.get('solver', 'result')})"
+
+    data_json = json.dumps(payload, separators=(",", ":"))
+    safe_title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    return f"""<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{safe_title}</title>
+  <style>
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    html {{
+      --bg: #0b1120; --fg: #e2e8f0; --muted: #94a3b8;
+      --card: #111827; --border: rgba(148,163,184,0.22); --primary: #2563eb;
+      background: var(--bg); color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px; line-height: 1.45;
+    }}
+    html.light {{
+      --bg: #f8fafc; --fg: #0f172a; --muted: #475569;
+      --card: #ffffff; --border: rgba(15,23,42,0.15); --primary: #2563eb;
+    }}
+    body {{ margin: 0; padding: 0; background: var(--bg); color: var(--fg); }}
+    .wrap {{ max-width: 1060px; margin: 0 auto; padding: 18px 20px 32px; }}
+    .top {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }}
+    .top h1 {{ margin: 0; font-size: 18px; font-weight: 700; }}
+    .btn {{ cursor: pointer; font: inherit; font-size: 12px; font-weight: 500; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--fg); }}
+    .btn.active {{ background: var(--primary); color: #fff; border-color: var(--primary); }}
+    .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }}
+    .tabs {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+    .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+    .muted {{ color: var(--muted); }}
+    .warn {{ border-left: 3px solid #f59e0b; padding-left: 10px; margin: 6px 0; font-size: 12.5px; color: var(--muted); }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+    th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
+    th {{ color: var(--muted); font-weight: 600; }}
+    canvas {{ width: 100%; display: block; cursor: crosshair; }}
+  </style>
+  <script>
+    (function() {{
+      try {{
+        var s = localStorage.getItem("equipoise-theme");
+        if (s ? s === "light" : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches))
+          document.documentElement.classList.add("light");
+      }} catch (e) {{}}
+    }})();
+    function toggleTheme() {{
+      var l = document.documentElement.classList.toggle("light");
+      try {{ localStorage.setItem("equipoise-theme", l ? "light" : "dark"); }} catch (e) {{}}
+      window.dispatchEvent(new Event("themechange"));
+    }}
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>{safe_title}</h1>
+        <div id="subtitle" class="mono muted"></div>
+      </div>
+      <button class="btn" onclick="toggleTheme()">☀ / ☾ Theme</button>
+    </div>
+    <div class="card">
+      <div id="tabs" class="tabs"></div>
+      <canvas id="chart" height="310"></canvas>
+      <div id="readout" class="mono" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);"></div>
+    </div>
+    <div id="summary" class="card"></div>
+  </div>
+  <script>
+    const PAYLOAD = {data_json};
+    const canvas = document.getElementById("chart");
+    const readout = document.getElementById("readout");
+    const tabsEl = document.getElementById("tabs");
+    const summaryEl = document.getElementById("summary");
+    const subEl = document.getElementById("subtitle");
+
+    let activeMetric = 0;
+    let hoverIdx = 0;
+
+    function palette() {{
+      const cs = getComputedStyle(document.documentElement);
+      return {{
+        fg: cs.getPropertyValue("--fg").trim() || "#e2e8f0",
+        muted: cs.getPropertyValue("--muted").trim() || "#94a3b8",
+        border: cs.getPropertyValue("--border").trim() || "rgba(148,163,184,0.22)"
+      }};
+    }}
+
+    const SERIES_COLORS = ["#2563eb", "#059669", "#d97706", "#e11d48", "#8b5cf6"];
+
+    function getScanMetrics() {{
+      if (PAYLOAD.kind === "scan") {{
+        return [
+          {{ key: "energy_per_spin", label: "Energy E/P" }},
+          {{ key: "mean_flux", label: "Plaquette Flux ⟨W_p⟩" }},
+          {{ key: "gap", label: "Excitation Gap Δ" }},
+          {{ key: "comm", label: "Flux Commutator ||[H, W_p]||_HS" }},
+          {{ key: "order", label: "Max AFM Bragg Order m" }},
+          {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
+        ];
+      }}
+      if (PAYLOAD.solver === "majorana_qmc" && PAYLOAD.observables && PAYLOAD.observables.temperatures) {{
+        return [
+          {{ key: "specific_heat_per_spin", label: "Specific Heat C_v(T)" }},
+          {{ key: "entropy_per_spin", label: "Entropy S(T)/P" }},
+          {{ key: "mean_flux", label: "Mean Flux ⟨W_p⟩(T)" }},
+          {{ key: "energy_per_spin", label: "Energy E(T)/P" }}
+        ];
+      }}
+      return [{{ key: "bars", label: "Solver Observables" }}];
+    }}
+
+    const METRICS = getScanMetrics();
+
+    function buildTabs() {{
+      tabsEl.innerHTML = "";
+      METRICS.forEach((m, idx) => {{
+        const b = document.createElement("button");
+        b.className = "btn" + (idx === activeMetric ? " active" : "");
+        b.textContent = m.label;
+        b.onclick = () => {{ activeMetric = idx; buildTabs(); draw(); }};
+        tabsEl.appendChild(b);
+      }});
+    }}
+
+    function draw() {{
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(260, canvas.clientWidth);
+      const h = 310;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const pal = palette();
+      const padL = 56, padR = 18, padT = 18, padB = 32;
+      const pw = w - padL - padR, ph = h - padT - padB;
+
+      if (PAYLOAD.kind === "scan") {{
+        const xs = PAYLOAD.values;
+        const mKey = METRICS[activeMetric].key;
+        const series = [];
+        if (mKey === "comm") {{
+          series.push({{ name: "||[H, W_p]||_HS", col: "#e11d48", ys: PAYLOAD.points.map(p => p.max_flux_commutator_hs_norm) }});
+        }} else {{
+          PAYLOAD.solvers.forEach((s, si) => {{
+            const ys = PAYLOAD.points.map(p => {{
+              const r = p.runs[s];
+              if (!r || !r.eligible) return null;
+              const ob = r.observables || {{}};
+              if (mKey === "order") {{
+                return Math.max(ob.m_neel_bragg || 0, ob.m_zigzag_bragg || 0, ob.m_stripy_bragg || 0);
+              }}
+              if (mKey === "half_cut_entropy") return ob.half_cut_entropy ?? ob.mps_half_cut_entropy ?? null;
+              return ob[mKey] ?? null;
+            }});
+            series.push({{ name: s, col: SERIES_COLORS[si % SERIES_COLORS.length], ys }});
+          }});
+        }}
+        const allY = series.flatMap(s => s.ys.filter(v => v !== null && !Number.isNaN(v)));
+        const yMin = allY.length ? Math.min(...allY) : 0;
+        const yMax = allY.length ? Math.max(...allY) : 1;
+        const span = Math.max(1e-6, yMax - yMin);
+        const y0 = yMin - 0.08 * span, y1 = yMax + 0.08 * span;
+        const xMin = Math.min(...xs), xMax = Math.max(...xs);
+        const xSpan = Math.max(1e-9, xMax - xMin);
+        const mapX = x => padL + ((x - xMin) / xSpan) * pw;
+        const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
+
+        ctx.strokeStyle = pal.border; ctx.lineWidth = 1;
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillStyle = pal.muted;
+        for (let g = 0; g <= 4; g++) {{
+          const yv = y0 + (g / 4) * (y1 - y0);
+          const yy = mapY(yv);
+          ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 6, yy + 3.5);
+        }}
+        xs.forEach((xv, i) => {{
+          if (xs.length <= 12 || i % Math.ceil(xs.length / 8) === 0) {{
+            ctx.textAlign = "center";
+            ctx.fillText(xv.toFixed(2), mapX(xv), padT + ph + 18);
+          }}
+        }});
+
+        series.forEach((sr, si) => {{
+          ctx.strokeStyle = sr.col; ctx.lineWidth = 2.2;
+          if (si > 0) ctx.setLineDash([5, 3]); else ctx.setLineDash([]);
+          ctx.beginPath();
+          let started = false;
+          sr.ys.forEach((yv, i) => {{
+            if (yv === null) return;
+            const px = mapX(xs[i]), py = mapY(yv);
+            if (!started) {{ ctx.moveTo(px, py); started = true; }} else ctx.lineTo(px, py);
+          }});
+          ctx.stroke(); ctx.setLineDash([]);
+          sr.ys.forEach((yv, i) => {{
+            if (yv === null) return;
+            ctx.beginPath(); ctx.arc(mapX(xs[i]), mapY(yv), 3.2, 0, Math.PI * 2);
+            ctx.fillStyle = sr.col; ctx.fill();
+          }});
+        }});
+
+        const hi = Math.min(Math.max(0, hoverIdx), xs.length - 1);
+        const hx = mapX(xs[hi]);
+        ctx.strokeStyle = pal.fg; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + ph); ctx.stroke(); ctx.setLineDash([]);
+        const pt = PAYLOAD.points[hi];
+        const parts = [`${{PAYLOAD.param_name}} = ${{xs[hi].toFixed(4)}}`, `||[H,W_p]||_HS = ${{pt.max_flux_commutator_hs_norm.toFixed(4)}}`];
+        series.forEach(sr => {{ if (sr.ys[hi] !== null) parts.push(`${{sr.name}}: ${{sr.ys[hi].toFixed(5)}}`); }});
+        readout.textContent = parts.join("  |  ");
+        return;
+      }}
+
+      if (PAYLOAD.solver === "majorana_qmc" && PAYLOAD.observables && PAYLOAD.observables.temperatures) {{
+        const ts = PAYLOAD.observables.temperatures;
+        const mKey = METRICS[activeMetric].key;
+        const ys = PAYLOAD.observables[mKey] || [];
+        const l0 = Math.log10(ts[0]), l1 = Math.log10(ts[ts.length - 1]);
+        const yMin = Math.min(0, ...ys), yMax = Math.max(...ys) * 1.08 + 1e-6;
+        const mapX = t => padL + ((Math.log10(t) - l0) / Math.max(1e-9, l1 - l0)) * pw;
+        const mapY = y => padT + ph - ((y - yMin) / (yMax - yMin)) * ph;
+        ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
+        for (let g = 0; g <= 4; g++) {{
+          const yv = yMin + (g / 4) * (yMax - yMin);
+          const yy = mapY(yv);
+          ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 6, yy + 3.5);
+        }}
+        ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2.3; ctx.beginPath();
+        ts.forEach((t, i) => {{ if (i === 0) ctx.moveTo(mapX(t), mapY(ys[i])); else ctx.lineTo(mapX(t), mapY(ys[i])); }});
+        ctx.stroke();
+        const hi = Math.min(Math.max(0, hoverIdx), ts.length - 1);
+        ctx.strokeStyle = pal.fg; ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(mapX(ts[hi]), padT); ctx.lineTo(mapX(ts[hi]), padT + ph); ctx.stroke(); ctx.setLineDash([]);
+        readout.textContent = `T = ${{ts[hi].toFixed(4)}}  |  ${{METRICS[activeMetric].label}} = ${{ys[hi].toFixed(5)}}`;
+        return;
+      }}
+
+      // Comparison or single-run bar chart
+      const entries = [];
+      if (PAYLOAD.kind === "comparison") {{
+        Object.entries(PAYLOAD.comparison.per_solver).forEach(([k, v]) => {{
+          if (v.eligible) entries.push({{ name: k, e: v.energy_per_spin, s: v.half_cut_entropy || 0, err: v.abs_energy_error_per_spin || 0 }});
+        }});
+      }} else if (PAYLOAD.observables) {{
+        const ob = PAYLOAD.observables;
+        entries.push({{ name: PAYLOAD.solver || "result", e: ob.energy_per_spin || 0, s: ob.half_cut_entropy || ob.mps_half_cut_entropy || 0, err: 0 }});
+      }}
+      ctx.font = "12px ui-monospace, monospace";
+      const bw = Math.min(120, pw / Math.max(1, entries.length * 2));
+      const maxS = Math.max(0.5, ...entries.map(x => x.s));
+      entries.forEach((en, i) => {{
+        const cx = padL + ((i + 0.5) / Math.max(1, entries.length)) * pw;
+        const bh = (en.s / maxS) * (ph - 26);
+        ctx.fillStyle = SERIES_COLORS[i % SERIES_COLORS.length];
+        ctx.fillRect(cx - bw / 2, padT + ph - bh, bw, bh);
+        ctx.fillStyle = pal.fg; ctx.textAlign = "center";
+        ctx.fillText(en.name, cx, padT + ph + 18);
+        ctx.fillText(`E/P=${{en.e.toFixed(5)}}`, cx, padT + ph - bh - 6);
+      }});
+      readout.textContent = entries.map(e => `${{e.name}}: E/P=${{e.e.toFixed(6)}}, S_EE=${{e.s.toFixed(3)}}`).join("  |  ");
+    }}
+
+    function renderSummary() {{
+      const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
+      subEl.textContent = `family=${{sp.family}} · P=${{sp.P}} spins · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · J=${{sp.J}} · K=${{sp.K}} · Gamma=${{sp.Gamma}} · J3=${{sp.J3}}`;
+      let html = "";
+      const warns = PAYLOAD.geometry_warnings || (PAYLOAD.certificate && PAYLOAD.certificate.geometry_warnings) || [];
+      warns.forEach(w => {{ html += `<div class="warn">⚠ ${{w}}</div>`; }});
+      if (PAYLOAD.kind === "comparison") {{
+        const cmp = PAYLOAD.comparison;
+        html += `<table><thead><tr><th>Solver</th><th>E / P</th><th>|ΔE| / P</th><th>Var σ_H²</th><th>Half-Cut S_EE</th><th>⟨W_p⟩</th><th>Time (s)</th></tr></thead><tbody>`;
+        Object.entries(cmp.per_solver).forEach(([k, v]) => {{
+          if (!v.eligible) {{
+            html += `<tr><td>${{k}}</td><td colspan="6" class="muted">Refused: ${{v.reason}}</td></tr>`;
+          }} else {{
+            html += `<tr><td>${{k}}</td><td>${{v.energy_per_spin?.toFixed(6) ?? "—"}}</td><td>${{v.abs_energy_error_per_spin?.toExponential(2) ?? "ref"}}</td><td>${{v.energy_variance?.toExponential(2) ?? "—"}}</td><td>${{(v.half_cut_entropy ?? 0).toFixed(4)}}</td><td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td><td>${{v.elapsed_s?.toFixed(3) ?? "—"}}</td></tr>`;
+          }}
+        }});
+        html += `</tbody></table>`;
+      }} else if (PAYLOAD.certificate) {{
+        const c = PAYLOAD.certificate;
+        html += `<div class="mono" style="line-height:1.7"><strong>Validation Certificate:</strong> solver=${{c.solver_used}} (${{c.backend_used}}) · quality=${{c.eigenstate_quality}} · flux_conserved=${{c.plaquette_flux_conserved}} (||[H,W_p]||_HS=${{c.max_flux_commutator_hs_norm}}) · σ_H²/P²=${{c.energy_variance_per_spin2 ?? "0"}}</div>`;
+      }}
+      summaryEl.innerHTML = html || `<div class="mono muted">Scan points: ${{(PAYLOAD.points || []).length}} · Wall time: ${{PAYLOAD.wall_time_s ?? "—"}} s</div>`;
+    }}
+
+    canvas.addEventListener("mousemove", e => {{
+      const rect = canvas.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - 56) / Math.max(1, rect.width - 74)));
+      if (PAYLOAD.kind === "scan") {{
+        hoverIdx = Math.round(frac * (PAYLOAD.values.length - 1));
+        draw();
+      }} else if (PAYLOAD.observables && PAYLOAD.observables.temperatures) {{
+        hoverIdx = Math.round(frac * (PAYLOAD.observables.temperatures.length - 1));
+        draw();
+      }}
+    }});
+    window.addEventListener("resize", draw);
+    window.addEventListener("themechange", draw);
+    buildTabs();
+    renderSummary();
+    draw();
+  </script>
+</body>
+</html>
+"""

@@ -1,0 +1,15 @@
+{
+  "name": "equipoise-spin-lab",
+  "displayName": "Equipoise Quantum Spin Lab",
+  "description": "Agentic quantum spin-1/2 laboratory for frustrated magnets and Kitaev quantum spin liquids: exact symbolic Pauli symmetries, algebraic solver guardrails, ED / CAMPS / Majorana QMC execution, and deterministic validation certificates.",
+  "version": "0.1.0",
+  "author": "Kentaro KITAGAWA",
+  "homepage": "https://northriv.github.io/equipoise/",
+  "repository": "https://github.com/northriv/equipoise",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Analyze how adding Heisenberg J breaks plaquette flux conservation [H, W_p] in the 2D Kitaev honeycomb model and plot <W_p> and the excitation gap.",
+    "Explore the 18-spin AFM Kitaev-Heisenberg-Gamma-J3 honeycomb model under a [111] magnetic field and compare ED vs CAMPS.",
+    "Simulate finite-temperature specific heat C_v(T) and thermal entropy S(T) of the pure Kitaev spin liquid using sign-free Majorana QMC."
+  ]
+}

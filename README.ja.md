@@ -62,6 +62,7 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 4. **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — 外場ゼロ（`B = 0`、1スピン・ゼーマン項なし）の 2スピン交換相互作用による Floquet スピン鎖シミュレータ（`P <= 18` スピン）です。等方ハイゼンベルク交換（全スピン $S_{\mathrm{tot}} = 0$ の共鳴原子価結合 RVB シングレット空間を保存し一様 SU(2) 回転に不変）、離散スピン反転パリティを保存する異方 XYZ 交換、およびスピン軌道結合異方性によりユニタリー・スピン回転対称性を破りつつ時間反転 $\Theta = (i\sigma^y)^{\otimes P}\mathcal{K}$ を保つ Dzyaloshinskii–Moriya（DM）反対称交換に対応します。Floquet 時間反転条件 $\Theta U_F \Theta^{-1} = U_F^{-1}$ の直接検算（`floquet_time_reversal_error`）、クラマース対縮約（`kramers_doublet_splittings`）、および隣接準位間隔比 $\langle r \rangle$ （`adjacent_gap_ratio`）を通じ、**Dyson の三重分類（円形アンサンブル COE / CUE / CSE）** と対称性の対応を検証できます（局所磁場付きの `QuantumExpanderSimulator` も同梱）。
 5. **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2次元・3次元のアーベル型および非アーベル／ワイル型トポロジカル・スピン液体と非平衡実時間発展の参照実装です。2D/3D トーリック符号（ $T^2, T^3$ ）をパウリ安定器形式で厳密表現し、`affine_flag_born_pin` による平坦 $\mathbb{Z}_2$ ゲージ配位サンプリング（`TV = 0`）、2D *e*–*m* 点対および 3次元の点電荷・閉磁束ループ間 Hopf リンク位相（`-1`、立方体 Bianchi 恒等式の検証を含む）、および境界変形可能な Kitaev–Preskill トポロジカル・エントロピー（ $S_{\mathrm{topo}} = -1$ bit）を計算します。ハニカムおよびハイパーハニカム `(10,3)b`（β-Li₂IrO₃ 型 3配位格子）模型では、静的 $H_K + H_\kappa$ と外場ゼロ（`B = 0, kappa = 0`）のカイラル 3ステップ 2スピン Floquet 交換 $U_z U_y U_x$ について、Fukui–Hatsugai–Suzuki チャーン数・Rudner–Lindner–Berg–Levin 3次元巻き数 $(W_0, W_\pi)$ ・3D マヨラナ Weyl 点通過時の断面チャーン数ジャンプ $C(k_1) \in \{0, \pm 1\}$ 、微視的 Kato 断熱4渦ブレイディングと物理パリティ 2状態への Spin(4) リフト、および**実時間非平衡ダイナミクス**（フラックスクエンチ行列式による厳密な動的スピン相関 $\langle \sigma_a^\alpha(t)\sigma_b^\alpha(0)\rangle$ と $2^P$ スピン時間発展の照合、および開境界円筒上でのサイト空孔を後方散乱なく迂回するカイラル・マヨラナ端波束伝播）を備えています。
 6. **`CliffordAugmentedMPS` / `KitaevMagneticHoneycomb` & `JKGammaJ3Honeycomb`** — 外場や非 Kitaev 交換相互作用により $[W_p, H] \neq 0$ となって自由マヨラナ厳密可解性が失われる領域に対する Clifford 補助付き行列積状態（CAMPS）モジュールです。MPO ボンド次元膨張を起こさないランク1重み付き Pauli 和 $H_{\mathrm{eff}} = C^\dagger H C$ および厳密二乗演算子 $H^2$ （分散 $\sigma_H^2 = \langle H^2 \rangle - E^2$ ）上での 2サイト DMRG + 20コセット $\mathrm{Cl}_2 / (\mathrm{Cl}_1 \times \mathrm{Cl}_1)$ 変分エンタングルメント最小化、解析的フラックス単一サイト化回路 $C_{\mathrm{flux}}$ と恒等初期枠 $C_0 = I$ の二枠比較、恒等演算子層別化・右正準完全 Pauli サンプリング（`TV = 0`、i.i.d.）による非安定器度（Stabilizer Rényi Entropy / magic $M_2$ ）評価、および小規模系（`P <= 18`）での $2 \times 2$ Rayleigh–Ritz 部分空間射影付き 2パス Lanczos ギャップ $\Delta(\mathbf{B})$ ・動的スピン構造因子 $S(\mathbf{q}, \omega; \mathbf{B})$ 検算を統合しています。
+7. **`SpinModelSpec` / `equipoise.lab`（スタンドアロン CLI & MCP Agentic Quantum Spin Laboratory）** — 6種のスピン 1/2 格子模型族（`kitaev_honeycomb`, `kitaev_heisenberg`, `jkgamma_j3`, `toric_code_2d`, `heisenberg_xyz_chain`, `hyperhoneycomb_3d`）を共通の宣言的仕様と Pauli 文字列ハミルトニアンで統合する実験・検証レイヤです。 $2^P$ 行列を作らない多項式時間シンプレクティック演算による厳密交換子ノルム $\lVert [H, W_p] \rVert_{\mathrm{HS}} = \sqrt{2^{-P}\mathrm{Tr}([H, W_p]^\dagger [H, W_p])}$ ・時間反転・クラマース縮退・4副格子 Klein 双対性の自動診断、適用不能ソルバー（負符号問題を伴う QMC や $P \gt 18$ の ED）を代数的に拒否して代替手法を返すガードレール（`SolverRefusalError`）、分散 $\sigma_H^2 / P^2$ や有限サイズ境界条件の注意点を分離記録する検算証明書（`ValidationCertificate`）、および外部 CDN 非依存のインタラクティブ HTML レポート出力を、**サーバー不要の通常 CLI（`python3 -m equipoise ...`）**と**標準ライブラリのみの `stdio` MCP サーバー（`python3 -m equipoise mcp`）**の双方から同一仕様で利用できます。
 
 ## 位置づけと先行研究
 
@@ -155,6 +156,23 @@ ok, prob, _, recovered = sim.project_ancilla_syndromes(encoded, circuit, rng)
 assert ok and prob == 1.0 and np.array_equal(recovered, bell)
 ```
 
+## CLI および MCP（Agentic Quantum Spin Laboratory）
+
+サーバーを立てない従来のコマンドライン・シェルスクリプトからの直接実行（`python3 -m equipoise ...`）と、LLM エージェント向けの MCP JSON-RPC 2.0 `stdio` サーバー（`python3 -m equipoise mcp`、外部 `mcp` パッケージ不要）の両方に標準対応しています。
+
+```bash
+# 1. スタンドアロン CLI（サーバー不要）：対称性・[H, W_p] 解析、ED vs CAMPS 精度比較、パラメータスキャン + HTML 出力
+PYTHONPATH=src:cpp python3 -m equipoise models
+PYTHONPATH=src:cpp python3 -m equipoise analyze --model jkgamma_j3 --l1 3 --l2 3 --boundary cylinder --J 0.35 --K 0.65 --Gamma 0.12 --h111 0.20
+PYTHONPATH=src:cpp python3 -m equipoise compare --model jkgamma_j3 --l1 3 --l2 3 --J 0.35 --K 0.65 --Gamma 0.12 --h111 0.20 --solvers ed,camps,mps --chi 28
+PYTHONPATH=src:cpp python3 -m equipoise scan --model kitaev_heisenberg --l1 3 --l2 3 --boundary cylinder --K 1.0 --param J --values 0.0,0.05,0.10,0.15,0.20 --html-out j_scan.html
+
+# 2. MCP JSON-RPC 2.0 stdio サーバー（Antigravity 用プラグイン同梱: plugins/equipoise-spin-lab/）
+PYTHONPATH=src:cpp python3 -m equipoise mcp
+```
+
+Antigravity 用のスキル・科学的ガードレール規則・自己ブートストラップ MCP 設定一式は [`plugins/equipoise-spin-lab/`](./plugins/equipoise-spin-lab/README.md) に同梱されています。
+
 ## テストとデモの実行
 
 ```bash
@@ -173,6 +191,7 @@ PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_magnetic_field_camps.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_jkgamma_magnetic_response.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_heisenberg_jkh_3d_phase_diagram.py --quick
+PYTHONPATH=src:cpp python3 examples/agentic_spin_lab_demo.py --quick
 ```
 
 また、**KAME** の形式検証済みロックフリー Software Transactional Memory（`kamestm`）と 4 階層ロックフリープールアロケータ（`kamepoolalloc`）を同梱した C++20 + `Eigen` + `pybind11` 高速化バックエンド（グローバルバリアを撤廃し同期版と浮動小数点ビット単位で完全一致する 56 レプリカ 1D 因果波面 QMC、ワークスティーリングと双方向 STM スナップショット断熱継続・厳密 `H^2` 分散・`TV = 0` 完全 Pauli サンプリング magic $M_2$ を備えた `[111]` 磁場 Kitaev および任意方向磁場 $J\text{-}K\text{-}\Gamma\text{-}J_3$ `CAMPS` スキャナ `scan_field_111_stm` / `JKGammaJ3CampsCpp::scan_field_stm` と 18コア 3D `(J, K, h)` バッチ Lanczos ED スキャナ `scan_jkh_grid_ed`、64 バイト境界連続スラブ `PooledComplexMatrixSlab`、NEON ビットパック安定器 RREF、疎行列 Kato 4渦ブレイディング、NEON Bessel–Chebyshev 伝播、マルチコア並列のグローバル Clifford 古典シャドウ）を [`cpp/`](./cpp/README.md) に収録しています。

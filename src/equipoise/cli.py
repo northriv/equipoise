@@ -1,0 +1,374 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+"""
+cli.py — Standalone Command-Line Interface (`python3 -m equipoise ...` / `equipoise ...`)
+for the Equipoise Quantum Spin Laboratory (works directly from terminal/scripts without MCP,
+and also provides `equipoise mcp` to launch the stdio MCP JSON-RPC 2.0 server).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+from typing import Any, Dict, List, Sequence
+
+from .lab import (
+    SolverRefusalError,
+    SpinModelSpec,
+    analyze_model,
+    compare_solvers,
+    estimate_resources,
+    list_supported_models,
+    render_experiment_html,
+    run_experiment,
+    scan_parameter,
+)
+from .mcp_server import serve_stdio
+
+
+def _parse_vec3(raw: str) -> List[float]:
+    parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError(f"Expected 3 comma-separated floats 'x,y,z', got {raw!r}")
+    return parts
+
+
+def _parse_float_list(raw: str) -> List[float]:
+    parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
+    if len(parts) < 2:
+        raise argparse.ArgumentTypeError(f"Expected >= 2 comma-separated floats, got {raw!r}")
+    return parts
+
+
+def _add_model_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--spec", type=str, default=None, help="Load base SpinModelSpec from a JSON file")
+    p.add_argument("--model", type=str, default=None, help="Model family (e.g. jkgamma_j3, kitaev_heisenberg, kitaev_honeycomb, toric_code_2d, heisenberg_xyz_chain, hyperhoneycomb_3d)")
+    p.add_argument("--l1", type=int, default=None, help="Lattice length l1 (default 3)")
+    p.add_argument("--l2", type=int, default=None, help="Lattice circumference l2 (default 3)")
+    p.add_argument("--l3", type=int, default=None, help="3D lattice length l3 (default 2)")
+    p.add_argument("--spins", type=int, default=None, help="Spin count P for 1D heisenberg_xyz_chain")
+    p.add_argument("--boundary", type=str, choices=["cylinder", "torus", "open"], default=None, help="Boundary preset: cylinder=(open,periodic), torus=(periodic,periodic), open=(open,open)")
+    p.add_argument("--J", type=float, default=None, help="Isotropic Heisenberg exchange J (S = sigma/2)")
+    p.add_argument("--K", type=float, default=None, help="Kitaev exchange K (K > 0 AFM, K < 0 FM; S = sigma/2)")
+    p.add_argument("--Kx", type=float, default=None)
+    p.add_argument("--Ky", type=float, default=None)
+    p.add_argument("--Kz", type=float, default=None)
+    p.add_argument("--Gamma", type=float, default=None, help="Off-diagonal symmetric Gamma coupling")
+    p.add_argument("--J3", type=float, default=None, help="Third-neighbor Heisenberg coupling J3")
+    p.add_argument("--kappa", type=float, default=None, help="3-spin chiral Kitaev coupling kappa")
+    p.add_argument("--Jx", type=float, default=None)
+    p.add_argument("--Jy", type=float, default=None)
+    p.add_argument("--Jz", type=float, default=None)
+    p.add_argument("--Dm", type=_parse_vec3, default=None, help="1D Dzyaloshinskii-Moriya vector Dx,Dy,Dz")
+    p.add_argument("--Je", type=float, default=None)
+    p.add_argument("--Jm", type=float, default=None)
+    p.add_argument("--hx-toric", type=float, default=None)
+    p.add_argument("--hz-toric", type=float, default=None)
+    p.add_argument("--h111", type=float, default=None, help="Out-of-plane [111] || c* field amplitude")
+    p.add_argument("--B-cubic", type=_parse_vec3, default=None, help="Cubic field Bx,By,Bz")
+    p.add_argument("--B-cryst", type=_parse_vec3, default=None, help="Crystallographic field Ba,Bb,Bc*")
+    p.add_argument("--g-ab", type=float, default=None, help="In-plane g-factor")
+    p.add_argument("--g-c", type=float, default=None, help="Out-of-plane c* g-factor")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
+
+
+def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
+    base: Dict[str, Any] = {}
+    if args.spec:
+        raw = json.loads(pathlib.Path(args.spec).read_text(encoding="utf-8"))
+        base.update(raw.get("spec", raw))
+    overrides = {
+        "family": args.model,
+        "l1": args.l1,
+        "l2": args.l2,
+        "l3": args.l3,
+        "num_spins": args.spins,
+        "boundary": args.boundary,
+        "J": args.J,
+        "K": args.K,
+        "Kx": args.Kx,
+        "Ky": args.Ky,
+        "Kz": args.Kz,
+        "Gamma": args.Gamma,
+        "J3": args.J3,
+        "kappa": args.kappa,
+        "Jx": args.Jx,
+        "Jy": args.Jy,
+        "Jz": args.Jz,
+        "Dm": args.Dm,
+        "Je": args.Je,
+        "Jm": args.Jm,
+        "hx_toric": args.hx_toric,
+        "hz_toric": args.hz_toric,
+        "h111": args.h111,
+        "B_cubic": args.B_cubic,
+        "B_cryst": args.B_cryst,
+        "g_ab": args.g_ab,
+        "g_c": args.g_c,
+    }
+    for k, v in overrides.items():
+        if v is not None:
+            base[k] = v
+    return SpinModelSpec.from_dict(base)
+
+
+def _save_outputs(payload: Dict[str, Any], json_out: str | None, html_out: str | None, *, quiet: bool = False) -> None:
+    if json_out:
+        jp = pathlib.Path(json_out).expanduser().resolve()
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if not quiet:
+            print(f"Saved JSON: {jp}")
+    if html_out and payload.get("eligible", True):
+        hp = pathlib.Path(html_out).expanduser().resolve()
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(render_experiment_html(payload), encoding="utf-8")
+        if not quiet:
+            print(f"Saved Interactive HTML: {hp}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="equipoise",
+        description="Equipoise Quantum Spin Laboratory — Standalone CLI & MCP Server",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # 1. models
+    p_mod = sub.add_parser("models", help="List supported spin-1/2 model families and solver rules")
+    p_mod.add_argument("--json", action="store_true", help="Print JSON")
+
+    # 2. analyze
+    p_ana = sub.add_parser("analyze", help="Analyze Hamiltonian symmetries, commutators [H, W_p], Klein duals, and eligible solvers")
+    _add_model_args(p_ana)
+
+    # 3. estimate
+    p_est = sub.add_parser("estimate", help="Estimate RAM and runtime for a model and solver")
+    _add_model_args(p_est)
+    p_est.add_argument("--solver", type=str, default="auto")
+    p_est.add_argument("--chi", type=int, default=24)
+    p_est.add_argument("--sweeps", type=int, default=10)
+
+    # 4. run
+    p_run = sub.add_parser("run", help="Run an exact or variational calculation with ValidationCertificate")
+    _add_model_args(p_run)
+    p_run.add_argument("--solver", type=str, default="auto", help="auto, ed, camps, mps, free_majorana, majorana_qmc, stabilizer")
+    p_run.add_argument("--temperature", type=float, default=0.0, help="Temperature T (T > 0 selects sign-free Majorana QMC when eligible)")
+    p_run.add_argument("--temperatures", type=_parse_float_list, default=None, help="Explicit comma-separated T list for Majorana QMC")
+    p_run.add_argument("--chi", type=int, default=24, help="Max MPS bond dimension chi_max")
+    p_run.add_argument("--sweeps", type=int, default=10, help="DMRG/CAMPS or QMC sweeps")
+    p_run.add_argument("--trials", type=int, default=2, help="Independent variational initial states")
+    p_run.add_argument("--no-gap", action="store_true", help="Skip first-excited gap calculation")
+    p_run.add_argument("--magic", action="store_true", help="Evaluate Stabilizer Renyi Entropy M_2")
+    p_run.add_argument("--no-cpp", action="store_true", help="Force pure-Python + NumPy execution")
+    p_run.add_argument("--seed", type=int, default=42)
+    p_run.add_argument("--json-out", type=str, default=None)
+    p_run.add_argument("--html-out", type=str, default=None)
+
+    # 5. compare
+    p_cmp = sub.add_parser("compare", help="Compare solvers (e.g. ed,camps,mps) head-to-head on the same Hamiltonian")
+    _add_model_args(p_cmp)
+    p_cmp.add_argument("--solvers", type=str, default="ed,camps,mps", help="Comma-separated solver list")
+    p_cmp.add_argument("--chi", type=int, default=24)
+    p_cmp.add_argument("--sweeps", type=int, default=10)
+    p_cmp.add_argument("--trials", type=int, default=2)
+    p_cmp.add_argument("--gap", action="store_true")
+    p_cmp.add_argument("--magic", action="store_true")
+    p_cmp.add_argument("--no-cpp", action="store_true")
+    p_cmp.add_argument("--seed", type=int, default=42)
+    p_cmp.add_argument("--json-out", type=str, default=None)
+    p_cmp.add_argument("--html-out", type=str, default=None)
+
+    # 6. scan
+    p_scn = sub.add_parser("scan", help="Sweep a 1D parameter (J, K, Gamma, J3, h111, Bx, Ba, ...) and export report")
+    _add_model_args(p_scn)
+    p_scn.add_argument("--param", type=str, required=True, help="Parameter to sweep (e.g. J, h111, Gamma, Ba)")
+    p_scn.add_argument("--values", type=_parse_float_list, required=True, help="Comma-separated parameter values")
+    p_scn.add_argument("--solvers", type=str, default="auto", help="Comma-separated solver list (e.g. ed,camps)")
+    p_scn.add_argument("--chi", type=int, default=24)
+    p_scn.add_argument("--sweeps", type=int, default=10)
+    p_scn.add_argument("--trials", type=int, default=2)
+    p_scn.add_argument("--no-gap", action="store_true")
+    p_scn.add_argument("--magic", action="store_true")
+    p_scn.add_argument("--no-cpp", action="store_true")
+    p_scn.add_argument("--seed", type=int, default=42)
+    p_scn.add_argument("--json-out", type=str, default=None)
+    p_scn.add_argument("--html-out", type=str, default=None)
+
+    # 7. mcp
+    sub.add_parser("mcp", help="Run the stdio Model Context Protocol (MCP) JSON-RPC 2.0 server")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "mcp":
+        serve_stdio()
+        return 0
+
+    if args.cmd == "models":
+        mods = list_supported_models()
+        if args.json:
+            print(json.dumps(mods, indent=2, ensure_ascii=False))
+        else:
+            for m in mods:
+                print(f"- {m['family']} (aliases: {', '.join(m['aliases'])})")
+                print(f"    Geometry   : {m['geometry']}")
+                print(f"    Hamiltonian: {m['hamiltonian']}")
+                print(f"    Solvers    : {', '.join(m['native_solvers'])}")
+        return 0
+
+    spec = _build_spec_from_args(args)
+
+    if args.cmd == "analyze":
+        ana = analyze_model(spec)
+        if args.json:
+            print(json.dumps(ana, indent=2, ensure_ascii=False))
+        else:
+            hs = ana["hamiltonian_summary"]
+            sy = ana["symmetries"]
+            print(f"Model: {spec.family}  |  P = {hs['num_spins']} spins (dim = 2^{hs['num_spins']})  |  Pauli terms = {hs['num_pauli_terms']}  |  C++20 = {hs['cpp_backend_available']}")
+            print(f"  Plaquette flux [H, W_p] = 0 : {sy['plaquette_flux_conserved']}  (max ||[H, W_p]||_HS = {sy['max_flux_commutator_hs_norm']:.6f})")
+            if sy["sample_flux_breaking_commutator_terms"]:
+                print(f"  Flux-breaking terms (p=0)   : {', '.join(sy['sample_flux_breaking_commutator_terms'])}")
+            print(f"  SU(2) spin conserved        : {sy['su2_spin_rotation_conserved']}  |  U(1) axes: {sy['u1_conserved_spin_axes']}")
+            print(f"  Time-reversal Theta inv.    : {sy['time_reversal_invariant']}  |  Kramers doublets: {sy['kramers_degeneracy_guaranteed']}")
+            if sy["klein_duality"]:
+                kd = sy["klein_duality"]
+                print(f"  4-sublattice Klein dual     : (J', K') = ({kd['J_dual']:+.4f}, {kd['K_dual']:+.4f}) [{kd['order_mapping']}]")
+            print("  Eligible Solvers:")
+            for sk, sv in ana["solver_eligibility"].items():
+                mark = "OK " if sv["eligible"] else "NO "
+                print(f"    [{mark}] {sk:13s}: {sv['reason']}")
+            for w in ana["geometry_warnings"]:
+                print(f"  [Geometry Note] {w}")
+        return 0
+
+    if args.cmd == "estimate":
+        est = estimate_resources(spec, solver=args.solver, chi_max=args.chi, n_sweeps=args.sweeps)
+        if args.json:
+            print(json.dumps(est, indent=2, ensure_ascii=False))
+        else:
+            print(f"Estimate [{est['solver']}] (eligible={est['eligible']}, P={est['num_spins']}, cpp={est['cpp_accelerated']}):")
+            print(f"  Memory : ~{est['estimated_memory_mib']} MiB   |   Wall time : ~{est['estimated_wall_time_s']} s")
+            print(f"  Note   : {est['reason']}")
+        return 0 if est["eligible"] else 2
+
+    if args.cmd == "run":
+        try:
+            res = run_experiment(
+                spec,
+                solver=args.solver,
+                temperature=args.temperature,
+                temperatures=args.temperatures,
+                chi_max=args.chi,
+                n_sweeps=args.sweeps,
+                n_trials=args.trials,
+                compute_gap=not args.no_gap,
+                compute_magic=args.magic,
+                use_cpp=not args.no_cpp,
+                seed=args.seed,
+                allow_refusal_dict=False,
+            )
+        except SolverRefusalError as exc:
+            if args.json:
+                print(json.dumps(exc.structured, indent=2, ensure_ascii=False))
+            else:
+                print(f"[SOLVER GUARDRAIL REFUSAL] Requested solver {exc.structured['requested_solver']!r} refused:", file=sys.stderr)
+                print(f"  Reason      : {exc.structured['reason']}", file=sys.stderr)
+                print(f"  Alternatives: {', '.join(exc.structured['recommended_alternatives'])}", file=sys.stderr)
+            return 2
+
+        _save_outputs(res, args.json_out, args.html_out, quiet=args.json)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            ob = res["observables"]
+            cert = res["certificate"]
+            print(f"Completed [{res['solver']}] via {cert['backend_used']} on {spec.family} (P = {spec.P}):")
+            if "energy_per_spin" in ob and isinstance(ob["energy_per_spin"], (int, float)):
+                print(f"  E / P           = {ob['energy_per_spin']:+.8f}   (Var/P^2 = {cert['energy_variance_per_spin2']})")
+            if ob.get("gap") is not None:
+                print(f"  Excitation gap  = {ob['gap']:.6f}")
+            if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):
+                print(f"  Mean flux <W_p> = {ob['mean_flux']:+.6f}   (||[H,W_p]||_HS = {cert['max_flux_commutator_hs_norm']:.5f})")
+            for ok in ("m_neel_bragg", "m_zigzag_bragg", "m_stripy_bragg", "m_fm_bragg"):
+                if ob.get(ok) is not None:
+                    print(f"  {ok:15s} = {ob[ok]:.6f}")
+            if ob.get("magic_m2") is not None:
+                print(f"  Magic M_2 / P   = {float(ob['magic_m2']) / spec.P:.6f}")
+            if cert["cross_checks"]:
+                print(f"  Cross-checks    = {cert['cross_checks']}")
+        return 0
+
+    if args.cmd == "compare":
+        s_list = [s.strip() for s in args.solvers.split(",") if s.strip()]
+        res = compare_solvers(
+            spec,
+            solvers=s_list,
+            chi_max=args.chi,
+            n_sweeps=args.sweeps,
+            n_trials=args.trials,
+            compute_gap=args.gap,
+            compute_magic=args.magic,
+            use_cpp=not args.no_cpp,
+            seed=args.seed,
+        )
+        _save_outputs(res, args.json_out, args.html_out, quiet=args.json)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            cmp = res["comparison"]
+            print(f"Solver Comparison on {spec.family} (P = {spec.P}, chi = {args.chi}):")
+            for sk, sv in cmp["per_solver"].items():
+                if not sv.get("eligible"):
+                    print(f"  - {sk:10s}: REFUSED ({sv.get('reason')})")
+                else:
+                    err_s = f"{sv['abs_energy_error_per_spin']:.2e}" if sv["abs_energy_error_per_spin"] is not None else "ref"
+                    print(
+                        f"  - {sk:10s}: E/P = {sv['energy_per_spin']:+.8f} | |dE|/P = {err_s:>8s} | "
+                        f"Var = {sv.get('energy_variance') or 0.0:.2e} | S_EE = {sv.get('half_cut_entropy') or 0.0:.4f} | "
+                        f"t = {sv.get('elapsed_s') or 0.0:.3f}s"
+                    )
+            if "camps_entanglement_reduction_pct" in cmp:
+                print(f"  CAMPS vs MPS S_EE reduction : {cmp['camps_entanglement_reduction_pct']}%")
+        return 0
+
+    if args.cmd == "scan":
+        s_list = [s.strip() for s in args.solvers.split(",") if s.strip()]
+        res = scan_parameter(
+            spec,
+            args.param,
+            args.values,
+            solvers=s_list,
+            chi_max=args.chi,
+            n_sweeps=args.sweeps,
+            n_trials=args.trials,
+            compute_gap=not args.no_gap,
+            compute_magic=args.magic,
+            use_cpp=not args.no_cpp,
+            seed=args.seed,
+        )
+        _save_outputs(res, args.json_out, args.html_out, quiet=args.json)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"1D Parameter Scan [{spec.family}, P={spec.P}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
+            s0 = s_list[0]
+            for pt in res["points"]:
+                r0 = pt["runs"][s0]
+                ob = r0.get("observables", {})
+                e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
+                w_str = f"{ob['mean_flux']:+.4f}" if isinstance(ob.get("mean_flux"), (int, float)) else "N/A"
+                g_str = f"{ob['gap']:.4f}" if isinstance(ob.get("gap"), (int, float)) else "N/A"
+                print(
+                    f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
+                    f"E/P = {e_str} | <W_p> = {w_str} | gap = {g_str}"
+                )
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

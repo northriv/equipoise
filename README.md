@@ -62,6 +62,7 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 4. **`ExchangeSpinSimulator` & `QuantumExpanderSimulator`** — Zero-field (`B = 0`, no 1-spin Zeeman terms) 2-spin exchange Floquet simulator (`P <= 18` spins) supporting isotropic Heisenberg exchange (conserving the $S_{\mathrm{tot}} = 0$ Resonating Valence Bond singlet subspace with exact immunity to uniform SU(2) rotations), parity-conserving anisotropic XYZ exchange, and Dzyaloshinskii–Moriya (DM) antisymmetric spin-orbit exchange (which breaks all unitary spin-rotation symmetries while preserving spin-1/2 time reversal $\Theta = (i\sigma^y)^{\otimes P}\mathcal{K}$ on each bond). Includes direct verification of Floquet time-reversal $\Theta U_F \Theta^{-1} = U_F^{-1}$ (`floquet_time_reversal_error`), branch-cut-safe Kramers doublet reduction (`kramers_doublet_splittings`), and consecutive quasienergy gap-ratio diagnostics $\langle r \rangle$ (`adjacent_gap_ratio`) across **Dyson's Threefold Way (circular ensembles COE / CUE / CSE)**, alongside the local-field `QuantumExpanderSimulator`.
 5. **`KitaevToricCode` / `KitaevToricCode3D` & `KitaevHoneycombModel` / `KitaevHyperhoneycomb3D`** — 2D and 3D Abelian, Non-Abelian Ising, and Weyl topological spin liquids with exact real-time non-equilibrium dynamics. `KitaevToricCode` and `KitaevToricCode3D` realize $\mathbb{Z}_2$ toric codes on $T^2$ and $T^3$ in the Pauli stabilizer formalism, featuring zero-bias flat $\mathbb{Z}_2$ gauge connection sampling via `affine_flag_born_pin` (`TV = 0`), 2D *e*–*m* braiding and 3D point-around-loop Hopf linking (`-1`, verifying the 6-face cube Bianchi identity), and region-deformable Kitaev–Preskill topological entanglement entropy ($S_{\mathrm{topo}} = -1$ bit). `KitaevHoneycombModel` (2D) and `KitaevHyperhoneycomb3D` (β-Li₂IrO₃ `(10,3)b` trivalent 3D lattice) solve static $H_K + H_\kappa$ and zero-field (`B = 0, kappa = 0`) chiral 3-step 2-spin Floquet exchange $U_z U_y U_x$, evaluating Fukui–Hatsugai–Suzuki Chern numbers, Rudner–Lindner–Berg–Levin 3-torus winding numbers $(W_0, W_\pi)$, 3D Majorana Weyl node slice-Chern jumps $C(k_1) \in \{0, \pm 1\}$, microscopic Kato 4-vortex braiding lifted via Spin(4) to the physical parity-projected qubit, and **exact real-time dynamics** (vison-quench Bogoliubov determinants for dynamical spin correlations $\langle \sigma_a^\alpha(t)\sigma_b^\alpha(0)\rangle$ cross-checked against $2^P$ spin evolution, plus chiral Majorana boundary wavepackets bypassing site vacancies without backscattering).
 6. **`CliffordAugmentedMPS` / `KitaevMagneticHoneycomb` & `JKGammaJ3Honeycomb`** — Clifford-Augmented Matrix Product State (CAMPS) solvers for non-integrable regimes where external magnetic fields or non-Kitaev spin-orbit exchange couplings break $[W_p, H] = 0$. Performs 2-site DMRG + 20-coset $\mathrm{Cl}_2 / (\mathrm{Cl}_1 \times \mathrm{Cl}_1)$ bond entanglement minimization directly over the rank-1 Pauli sum $H_{\mathrm{eff}} = C^\dagger H C$ and exact operator square $H^2$ (variance $\sigma_H^2 = \langle H^2 \rangle - E^2$ without MPO bond-dimension blowup), compares analytical flux-syndrome disentangling ($C_0 = C_{\mathrm{flux}}$) against identity-frame initialization ($C_0 = I$), evaluates non-stabilizerness (Stabilizer Rényi Entropy / magic $M_2$) via Identity-Stratified Right-Canonical Perfect Pauli Sampling (`TV = 0`, i.i.d.), and cross-checks against $2 \times 2$ Rayleigh–Ritz subspace-projected 2-pass $2^P$ Lanczos gaps $\Delta(\mathbf{B})$ and dynamical spin structure factors $S(\mathbf{q}, \omega; \mathbf{B})$ (`P <= 18`).
+7. **`SpinModelSpec` / `equipoise.lab` (Standalone CLI & MCP Agentic Quantum Spin Laboratory)** — Unified declarative specification and Pauli-string Hamiltonian layer covering six spin-1/2 model families (`kitaev_honeycomb`, `kitaev_heisenberg`, `jkgamma_j3`, `toric_code_2d`, `heisenberg_xyz_chain`, `hyperhoneycomb_3d`). Provides exact polynomial-time symplectic commutator diagnostics $\lVert [H, W_p] \rVert_{\mathrm{HS}} = \sqrt{2^{-P}\mathrm{Tr}([H, W_p]^\dagger [H, W_p])}$ without $2^P$ matrices, automatic time-reversal / Kramers / 4-sublattice Klein-duality checks, deterministic algebraic solver guardrails (`SolverRefusalError`, refusing QMC when $\lVert [H, W_p] \rVert_{\mathrm{HS}} \gt 0$ introduces a fermionic sign problem or ED above $P = 18$), machine-checked `ValidationCertificate` records ($\sigma_H^2 / P^2$ variance + finite-size geometry caveats), and zero-CDN interactive HTML reports—usable identically from the **serverless standalone CLI (`python3 -m equipoise ...`)** and the **zero-dependency `stdio` MCP server (`python3 -m equipoise mcp`)**.
 
 ## Scope & Prior Work
 
@@ -155,6 +156,23 @@ ok, prob, _, recovered = sim.project_ancilla_syndromes(encoded, circuit, rng)
 assert ok and prob == 1.0 and np.array_equal(recovered, bell)
 ```
 
+## Standalone CLI & MCP Server (Agentic Quantum Spin Laboratory)
+
+All laboratory workflows run directly from a standard terminal or shell script with **no server required** (`python3 -m equipoise ...`), and also expose a zero-dependency **Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server** (`python3 -m equipoise mcp`, requiring only the Python standard library + NumPy):
+
+```bash
+# 1. Standalone CLI (no server required): symmetry/[H, W_p] audit, ED vs CAMPS comparison, 1D scan + HTML export
+PYTHONPATH=src:cpp python3 -m equipoise models
+PYTHONPATH=src:cpp python3 -m equipoise analyze --model jkgamma_j3 --l1 3 --l2 3 --boundary cylinder --J 0.35 --K 0.65 --Gamma 0.12 --h111 0.20
+PYTHONPATH=src:cpp python3 -m equipoise compare --model jkgamma_j3 --l1 3 --l2 3 --J 0.35 --K 0.65 --Gamma 0.12 --h111 0.20 --solvers ed,camps,mps --chi 28
+PYTHONPATH=src:cpp python3 -m equipoise scan --model kitaev_heisenberg --l1 3 --l2 3 --boundary cylinder --K 1.0 --param J --values 0.0,0.05,0.10,0.15,0.20 --html-out j_scan.html
+
+# 2. MCP JSON-RPC 2.0 stdio server (bundled with ready-to-use Antigravity plugin in plugins/equipoise-spin-lab/)
+PYTHONPATH=src:cpp python3 -m equipoise mcp
+```
+
+A ready-to-use Antigravity plugin bundling the MCP configuration, workflow skill, and scientific guardrail rules is included in [`plugins/equipoise-spin-lab/`](./plugins/equipoise-spin-lab/README.md).
+
 ## Running Tests & Demo
 
 ```bash
@@ -173,6 +191,7 @@ PYTHONPATH=src:cpp python3 examples/hyperhoneycomb_3d_qmc_600s.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_magnetic_field_camps.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_jkgamma_magnetic_response.py --quick
 PYTHONPATH=src:cpp python3 examples/kitaev_heisenberg_jkh_3d_phase_diagram.py --quick
+PYTHONPATH=src:cpp python3 examples/agentic_spin_lab_demo.py --quick
 ```
 
 An optional standalone C++20 + `Eigen` + `pybind11` acceleration module bundling **KAME**'s formally verified lock-free Software Transactional Memory (`kamestm`) and 4-tier lock-free pool allocator (`kamepoolalloc`)—providing barrier-free 1D causal-wavefront 56-replica Parallel Tempering QMC (`TV = 0`, exact floating-point parity with synchronous parallel tempering), bidirectional STM Snapshot adiabatic `[111]` Kitaev and arbitrary-field $J\text{-}K\text{-}\Gamma\text{-}J_3$ `CAMPS` phase scanning (`scan_field_111_stm` / `JKGammaJ3CampsCpp::scan_field_stm` with exact `H^2` variance and `TV = 0` Perfect-Pauli-Sampled magic $M_2$ up to `P = 36`, $\dim = 2^{36}$) alongside 18-core batch 3D `(J, K, h)` Lanczos ED (`scan_jkh_grid_ed`), 64-byte-aligned `PooledComplexMatrixSlab` bond environments, bit-packed NEON stabilizer RREF, sparse `SimplicialLDLT` Kato 4-vortex braiding, NEON Bessel–Chebyshev propagation, and multi-core Global Clifford Classical Shadows—is provided in [`cpp/`](./cpp/README.md).

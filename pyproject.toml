@@ -31,5 +31,8 @@ keywords = [
 Homepage = "https://github.com/northriv/equipoise"
 Repository = "https://github.com/northriv/equipoise"
 
+[project.scripts]
+equipoise = "equipoise.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]

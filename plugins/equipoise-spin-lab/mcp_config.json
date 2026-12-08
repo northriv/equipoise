@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "equipoise_spin_lab": {
+      "command": "python3",
+      "args": [
+        "scripts/mcp_entry.py"
+      ]
+    }
+  }
+}

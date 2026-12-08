@@ -22,6 +22,19 @@ from .jkgamma import (
     stabilizer_renyi_entropy_mps_markov,
     uniaxial_g_tensor_cubic,
 )
+from .lab import (
+    SolverRefusalError,
+    SpinModelSpec,
+    analyze_model,
+    compare_solvers,
+    estimate_resources,
+    list_supported_models,
+    pauli_commutator_table,
+    render_experiment_html,
+    run_experiment,
+    scan_parameter,
+    select_solver,
+)
 from .clifford import (
     SymplecticCliffordSimulator,
     affine_flag_born_pin,
@@ -81,4 +94,15 @@ __all__ = [
     "run_jkgamma_camps",
     "stabilizer_renyi_entropy_exact_statevector",
     "stabilizer_renyi_entropy_mps_markov",
+    "SolverRefusalError",
+    "SpinModelSpec",
+    "list_supported_models",
+    "pauli_commutator_table",
+    "analyze_model",
+    "estimate_resources",
+    "select_solver",
+    "run_experiment",
+    "compare_solvers",
+    "scan_parameter",
+    "render_experiment_html",
 ]
