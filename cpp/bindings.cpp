@@ -12,6 +12,7 @@
 
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
+#include "fermion_camps_eigen.hpp"
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
@@ -44,6 +45,61 @@ py::dict camps_result_to_py_dict(const CampsRunResultCpp& r) {
     d["num_clifford_gates"] = r.num_clifford_gates;
     d["disentangle_moves"] = r.disentangle_moves;
     d["max_bond_dim_used"] = r.max_bond_dim_used;
+    return d;
+}
+
+py::dict fermionic_obs_to_py_dict(const FermionicObservablesCpp& r) {
+    py::dict d;
+    d["energy"] = r.energy;
+    d["energy_per_site"] = r.energy_per_site;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_variance"] = r.energy_variance;
+    d["gap"] = r.gap;
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["max_entropy"] = r.max_entropy;
+    if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
+    if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
+    d["fermion_parity"] = r.fermion_parity;
+    d["fermion_parity_error"] = r.fermion_parity_error;
+    d["n_elec_expectation"] = r.n_elec_expectation;
+    d["particle_number_variance"] = r.particle_number_variance;
+    d["hole_doping"] = r.hole_doping;
+    d["magic_m2"] = r.magic_m2;
+    d["sector_dimension"] = r.sector_dimension;
+    d["num_clifford_gates"] = r.num_clifford_gates;
+    d["disentangle_moves"] = r.disentangle_moves;
+    d["max_bond_dim_used"] = r.max_bond_dim_used;
+    if (!r.clifford_coset_space.empty()) d["clifford_coset_space"] = r.clifford_coset_space;
+    d["pair_distances"] = r.pair_distances;
+    d["bond_pair_distances"] = r.bond_pair_distances;
+    d["density_distances"] = r.density_distances;
+    d["density_corr_conn"] = r.density_corr_conn;
+    d["pair_triplet_pwave_raw"] = r.pair_triplet_pwave_raw;
+    d["pair_triplet_pwave_conn"] = r.pair_triplet_pwave_conn;
+    d["pair_triplet_pwave_conn_nonlocal_sum"] = r.pair_triplet_pwave_conn_nonlocal_sum;
+    if (r.spinful) {
+        d["n_up_expectation"] = r.n_up_expectation;
+        d["n_down_expectation"] = r.n_down_expectation;
+        d["double_occupancy"] = r.double_occupancy;
+        d["pair_swave_raw"] = r.pair_swave_raw;
+        d["pair_swave_conn"] = r.pair_swave_conn;
+        d["pair_bond_singlet_raw"] = r.pair_bond_singlet_raw;
+        d["pair_bond_singlet_conn"] = r.pair_bond_singlet_conn;
+        d["spin_zz_corr"] = r.spin_zz_corr;
+        d["pair_swave_conn_nonlocal_sum"] = r.pair_swave_conn_nonlocal_sum;
+        d["pair_bond_singlet_conn_nonlocal_sum"] = r.pair_bond_singlet_conn_nonlocal_sum;
+        py::dict ch;
+        ch["onsite_singlet_s_wave"] = r.pair_swave_conn_nonlocal_sum;
+        ch["bond_singlet_extended_s_d"] = r.pair_bond_singlet_conn_nonlocal_sum;
+        ch["bond_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
+        d["integrated_nonlocal_pair_conn"] = ch;
+    } else {
+        py::dict ch;
+        ch["spinless_triplet_p_wave"] = r.pair_triplet_pwave_conn_nonlocal_sum;
+        d["integrated_nonlocal_pair_conn"] = ch;
+    }
+    d["dominant_pairing_candidate"] = r.dominant_pairing_candidate;
+    d["elapsed_s"] = r.elapsed_s;
     return d;
 }
 
@@ -1133,6 +1189,199 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("compute_gap") = true,
             py::arg("max_iter") = 160,
             py::arg("tol") = 1e-11,
+            py::arg("seed") = 42ULL
+        );
+
+    // ------------------------------------------------------------------------
+    // 1D Hubbard & Spinless t-V Canonical Sector ED + 12-Coset Fermionic CAMPS
+    // ------------------------------------------------------------------------
+    py::class_<FermionicCampsCpp>(m, "FermionicCampsCpp")
+        .def(
+            py::init<const std::string&, int, bool, double, double, double, double, double, double, int, int, int>(),
+            py::arg("family") = "hubbard_1d",
+            py::arg("n_sites") = 6,
+            py::arg("periodic") = false,
+            py::arg("t") = 1.0,
+            py::arg("t_prime") = 0.0,
+            py::arg("U") = 0.0,
+            py::arg("V") = 0.0,
+            py::arg("V_prime") = 0.0,
+            py::arg("hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1,
+            py::arg("n_elec") = -1
+        )
+        .def_property_readonly("num_sites", &FermionicCampsCpp::num_sites)
+        .def_property_readonly("num_modes", &FermionicCampsCpp::num_modes)
+        .def_property_readonly("sector_dimension", &FermionicCampsCpp::sector_dimension)
+        .def_property_readonly("is_spinful", &FermionicCampsCpp::is_spinful)
+        .def_property_readonly("hole_doping", &FermionicCampsCpp::hole_doping)
+        .def_static(
+            "parity_even_coset_count",
+            []() { return static_cast<int>(get_cl2_parity_even_fermion_cosets_cpp().size()); }
+        )
+        .def_static(
+            "u1_number_coset_count",
+            []() { return static_cast<int>(get_cl2_u1_number_cosets_cpp().size()); }
+        )
+        .def(
+            "exact_sector_ed",
+            [](
+                const FermionicCampsCpp& self,
+                bool compute_gap,
+                bool compute_magic,
+                int max_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                FermionicObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, compute_magic, max_iter, tol, seed);
+                }
+                return fermionic_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_magic") = false,
+            py::arg("max_iter") = 200,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](
+                const FermionicCampsCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples
+            ) {
+                FermionicObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol, seed, n_trials,
+                        compute_variance, compute_magic, magic_samples
+                    );
+                }
+                return fermionic_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048
+        )
+        .def_static(
+            "scan_interaction_stm",
+            [](
+                const std::string& family,
+                int n_sites,
+                bool periodic,
+                double t,
+                double t_prime,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_U,
+                double base_V,
+                double base_V_prime,
+                double hz,
+                int n_up,
+                int n_down,
+                int n_elec,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples,
+                uint64_t seed
+            ) {
+                std::vector<FermionicObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) = FermionicCampsCpp::scan_interaction_stm(
+                        family, n_sites, periodic, t, t_prime, param_name, values,
+                        base_U, base_V, base_V_prime, hz, n_up, n_down, n_elec,
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol,
+                        n_trials, coop_rounds, compute_variance, compute_magic, magic_samples, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), energies_site(n_pts), variances(n_pts);
+                Eigen::VectorXd s_half(n_pts), pair_sums(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_site(i) = ri.energy_per_site;
+                    energies_ps(i) = ri.energy_per_spin;
+                    variances(i) = ri.energy_variance;
+                    s_half(i) = ri.half_cut_entropy;
+                    pair_sums(i) = ri.spinful ? ri.pair_swave_conn_nonlocal_sum : ri.pair_triplet_pwave_conn_nonlocal_sum;
+                    py_res.append(fermionic_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_site"] = energies_site;
+                out["energies_per_spin"] = energies_ps;
+                out["energy_variances"] = variances;
+                out["half_cut_entropies"] = s_half;
+                out["pair_nonlocal_sums"] = pair_sums;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("family") = "hubbard_1d",
+            py::arg("n_sites") = 6,
+            py::arg("periodic") = false,
+            py::arg("t") = 1.0,
+            py::arg("t_prime") = 0.0,
+            py::arg("param_name") = "U",
+            py::arg("values"),
+            py::arg("base_U") = 0.0,
+            py::arg("base_V") = 0.0,
+            py::arg("base_V_prime") = 0.0,
+            py::arg("hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1,
+            py::arg("n_elec") = -1,
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
             py::arg("seed") = 42ULL
         );
 }

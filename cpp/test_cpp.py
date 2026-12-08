@@ -531,6 +531,65 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertGreaterEqual(int(scan1["stm_commits"]), 4)
         self.assertTrue(np.all(scan1["energies"] <= scan0["energies"] + 1e-11))
 
+    def test_fermionic_hubbard_and_tv_sector_ed_camps_and_stm_parity(self):
+        from equipoise.fermion import FermionicLatticeModel
+
+        self.assertEqual(cpp.FermionicCampsCpp.parity_even_coset_count(), 12)
+        self.assertEqual(cpp.FermionicCampsCpp.u1_number_coset_count(), 4)
+
+        # 1. Exact 11-digit C++20 vs Python parity on non-degenerate spinful 1D Hubbard (open & closed-shell periodic, t, t', U, V, hz)
+        for bc_flag, bc_str, nu, nd in [(False, "open", 2, 2), (True, "periodic", 3, 1)]:
+            py_h = FermionicLatticeModel(
+                family="hubbard_1d", n_sites=5, bc=bc_str, t=1.0, t_prime=-0.22, U=-2.8, V=0.30, hz=0.12, n_up=nu, n_down=nd
+            )
+            cpp_h = cpp.FermionicCampsCpp("hubbard_1d", 5, bc_flag, 1.0, -0.22, -2.8, 0.30, 0.0, 0.12, nu, nd, -1)
+            ed_py = py_h.exact_sector_ed(compute_gap=True, compute_magic=True)
+            ed_cpp = cpp_h.exact_sector_ed(compute_gap=True, compute_magic=True)
+            self.assertGreater(float(ed_py["gap"]), 1e-3)
+            self.assertAlmostEqual(float(ed_cpp["energy"]), float(ed_py["energy"]), places=11)
+            self.assertAlmostEqual(float(ed_cpp["gap"]), float(ed_py["gap"]), places=10)
+            self.assertAlmostEqual(float(ed_cpp["half_cut_entropy"]), float(ed_py["half_cut_entropy"]), places=10)
+            self.assertAlmostEqual(float(ed_cpp["magic_m2"]), float(ed_py["magic_m2"]), places=10)
+            for k_arr in ("pair_swave_conn", "pair_bond_singlet_conn", "pair_triplet_pwave_conn", "density_corr_conn", "spin_zz_corr"):
+                self.assertTrue(np.allclose(ed_cpp[k_arr], ed_py[k_arr], atol=1e-11), msg=f"Mismatch in {k_arr}")
+
+        # 2. Free-fermion U = 0 Wick cancellation + Attractive U = -3.0 12-coset Fermionic CAMPS + magic M_2
+        cpp_free = cpp.FermionicCampsCpp("hubbard_1d", 6, False, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2, 2, -1)
+        ed_free = cpp_free.exact_sector_ed(compute_gap=False)
+        self.assertGreater(abs(float(ed_free["pair_swave_raw"][1])), 0.02)
+        self.assertTrue(np.allclose(ed_free["pair_swave_conn"][1:], 0.0, atol=1e-12))
+
+        cpp_attr = cpp.FermionicCampsCpp("hubbard_1d", 6, False, 1.0, 0.0, -3.0, 0.0, 0.0, 0.0, 2, 2, -1)
+        ed_attr = cpp_attr.exact_sector_ed(compute_gap=False)
+        fc_attr = cpp_attr.run_camps(
+            chi_max=16, n_sweeps=10, mode=2, polish_sweeps=2, seed=42, n_trials=2, compute_variance=True, compute_magic=True
+        )
+        self.assertAlmostEqual(float(fc_attr["energy_per_spin"]), float(ed_attr["energy_per_spin"]), delta=3e-4)
+        self.assertLess(float(fc_attr["fermion_parity_error"]), 1e-7)
+        self.assertLess(float(fc_attr["particle_number_variance"]), 1e-4)
+        self.assertTrue(np.allclose(fc_attr["pair_swave_conn"][1:], ed_attr["pair_swave_conn"][1:], atol=6e-3))
+        self.assertTrue(np.isfinite(float(fc_attr["magic_m2"])))
+
+        # 3. Spinless 1D t-V (L = 10, N = 5, V = 2.0, chi = 8): 12-coset CAMPS cuts S_EE vs standard MPS
+        cpp_tv = cpp.FermionicCampsCpp("tv_chain_1d", 10, False, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, -1, -1, 5)
+        ed_tv = cpp_tv.exact_sector_ed(compute_gap=False)
+        fc_tv = cpp_tv.run_camps(chi_max=8, n_sweeps=10, mode=2, seed=42, n_trials=2)
+        mps_tv = cpp_tv.run_camps(chi_max=8, n_sweeps=10, mode=0, seed=42, n_trials=2)
+        self.assertAlmostEqual(float(fc_tv["energy_per_spin"]), float(ed_tv["energy_per_spin"]), delta=1e-4)
+        self.assertLess(float(fc_tv["half_cut_entropy"]), float(mps_tv["half_cut_entropy"]) * 0.85)
+
+        # 4. Lock-free kamestm cooperative interaction scan across U = [-3.0, -1.5, 0.0, 2.0]
+        u_grid = np.array([-3.0, -1.5, 0.0, 2.0], dtype=np.float64)
+        stm_u = cpp.FermionicCampsCpp.scan_interaction_stm(
+            family="hubbard_1d", n_sites=6, periodic=False, t=1.0, t_prime=0.0,
+            param_name="U", values=u_grid, base_U=0.0, base_V=0.0, base_V_prime=0.0, hz=0.0,
+            n_up=2, n_down=2, n_elec=-1, chi_max=14, n_sweeps=8, mode=2, n_trials=2, coop_rounds=1, seed=42
+        )
+        self.assertGreaterEqual(int(stm_u["stm_commits"]), 4)
+        self.assertGreater(float(stm_u["pair_nonlocal_sums"][0]), 0.25)
+        self.assertAlmostEqual(float(stm_u["pair_nonlocal_sums"][2]), 0.0, delta=2e-3)
+        self.assertLess(float(stm_u["pair_nonlocal_sums"][3]), -0.02)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

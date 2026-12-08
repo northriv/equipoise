@@ -1008,20 +1008,21 @@ class FermionicLatticeModel:
                 corr = self._assemble_correlations_from_row_expectations(row_vals)
             else:
                 # Direct sector-basis evaluation for P > 18 (e.g. L = 10, 12 -> P = 20, 24!)
-                # Spatial half-cut L_half = L // 2 in interleaved Fock space
-                l_half = L // 2
-                low_mask = (1 << l_half) - 1
-                u_l = u_masks & low_mask
-                u_r = u_masks >> l_half
-                d_l = d_masks & low_mask
-                d_r = d_masks >> l_half
-                # Swap phase factors into (left | right) spatial bipartition:
+                # Exact half-mode cut P // 2 in interleaved Fock space (works for both even and odd L)
+                half_modes = self.P // 2
+                l_u = (half_modes + 1) // 2
+                l_d = half_modes // 2
+                u_l = u_masks & ((1 << l_u) - 1)
+                u_r = u_masks >> l_u
+                d_l = d_masks & ((1 << l_d) - 1)
+                d_r = d_masks >> l_d
+                # Swap phase factors into (left | right) mode bipartition:
                 # Moving d_l past u_r flips sign by (-1)^{popcount(d_l) * popcount(u_r)}!
                 nu_r = np.bitwise_count(u_r.astype(np.uint64)) & 1
                 nd_l = np.bitwise_count(d_l.astype(np.uint64)) & 1
                 bip_sgn = np.where((nu_r[:, None] & nd_l[None, :]) == 1, -1.0, 1.0)
-                left_keys = (u_l[:, None] | (d_l[None, :] << l_half)).reshape(-1)
-                right_keys = (u_r[:, None] | (d_r[None, :] << (L - l_half))).reshape(-1)
+                left_keys = (u_l[:, None] | (d_l[None, :] << l_u)).reshape(-1)
+                right_keys = (u_r[:, None] | (d_r[None, :] << (L - l_u))).reshape(-1)
                 _, l_inv = np.unique(left_keys, return_inverse=True)
                 _, r_inv = np.unique(right_keys, return_inverse=True)
                 bip_mat = np.zeros((int(np.max(l_inv)) + 1, int(np.max(r_inv)) + 1), dtype=np.complex128)

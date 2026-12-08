@@ -34,6 +34,7 @@ from equipoise.camps import (  # noqa: E402
     CL2_U1_NUMBER_CONSERVING_COSETS,
 )
 from equipoise.lab import (  # noqa: E402
+    HAS_CPP,
     QuantumLatticeModelSpec,
     SolverRefusalError,
     compare_solvers,
@@ -46,6 +47,7 @@ from equipoise.lab import (  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description="Equipoise 1D Hubbard & t-V Fermionic CAMPS Demo")
     parser.add_argument("--quick", action="store_true", help="Fast sub-4s benchmark sizes for CI / quick smoke runs")
+    parser.add_argument("--no-cpp", action="store_true", help="Force pure-Python + NumPy execution")
     parser.add_argument(
         "--html-out",
         type=str,
@@ -53,13 +55,15 @@ def main() -> int:
         help="Path to write standalone zero-CDN interactive HTML report",
     )
     args = parser.parse_args()
+    use_cpp = (not args.no_cpp) and HAS_CPP
 
-    print("=" * 92)
+    print("=" * 98)
     print("EQUIPOISE — FERMIONIC CAMPS (Z_2^F 12-COSET) & SUPERCONDUCTING PAIRING DIAGNOSTICS")
-    print("=" * 92)
+    print("=" * 98)
     print(
         f"Loaded Z_2^F parity-even 2-mode Clifford cosets: {len(CL2_PARITY_EVEN_FERMION_COSETS)} "
-        f"(vs {len(CL2_U1_NUMBER_CONSERVING_COSETS)} U(1)_N number-conserving cosets)"
+        f"(vs {len(CL2_U1_NUMBER_CONSERVING_COSETS)} U(1)_N number-conserving cosets) | "
+        f"Backend: {'C++20 Eigen + kamestm' if use_cpp else 'Pure Python + NumPy'}"
     )
 
     # ------------------------------------------------------------------
@@ -84,12 +88,13 @@ def main() -> int:
         chi_max=chi_tv,
         n_sweeps=sweeps_tv,
         n_trials=2,
+        use_cpp=use_cpp,
     )
     for sk, sv in cmp_tv["comparison"]["per_solver"].items():
         err_s = f"{sv['abs_energy_error_per_spin']:.2e}" if sv["abs_energy_error_per_spin"] is not None else "exact"
         print(
             f"    - {sk:18s}: E/L = {sv['energy_per_site']:+.8f} | |dE|/P = {err_s:>8s} | "
-            f"S_EE = {sv['half_cut_entropy']:.4f} | <(-1)^N> = {sv['fermion_parity']:+.6f}"
+            f"S_EE = {sv['half_cut_entropy']:.4f} | <(-1)^N> = {sv['fermion_parity']:+.6f} | t = {sv['elapsed_s']:.3f}s"
         )
     if "camps_entanglement_reduction_pct" in cmp_tv["comparison"]:
         print(f"    -> 12-coset Fermionic CAMPS vs MPS S_EE reduction: {cmp_tv['comparison']['camps_entanglement_reduction_pct']}%")
@@ -98,8 +103,8 @@ def main() -> int:
     # Scenario 2: Doped 1D Spinful Hubbard Pair Correlations across U
     # ------------------------------------------------------------------
     l_hub = 6
-    chi_hub = 12 if args.quick else 16
-    sweeps_hub = 6 if args.quick else 10
+    chi_hub = 14 if args.quick else 16
+    sweeps_hub = 8 if args.quick else 10
     hub_base = QuantumLatticeModelSpec(
         family="hubbard_1d",
         n_sites=l_hub,
@@ -118,21 +123,22 @@ def main() -> int:
         solvers=["fermionic_ed", "fermionic_camps"],
         chi_max=chi_hub,
         n_sweeps=sweeps_hub,
-        n_trials=1 if args.quick else 2,
+        n_trials=2,
+        use_cpp=use_cpp,
     )
     print(
         f"    {'U/t':>5s} | {'E_ED / L':>11s} | {'E_FCAMPS / L':>12s} | "
-        f"{'P_s^raw(r=1)':>12s} | {'P_s^conn(r=1)':>13s} | {'Sigma_r>=1 P_s^conn':>19s} | Dominant Channel"
+        f"{'P_s^raw(1)_ED':>13s} | {'Sigma P_conn (ED)':>17s} | {'Sigma P_conn (CAMPS)':>20s} | Dominant Channel"
     )
-    print("    " + "-" * 102)
+    print("    " + "-" * 110)
     for pt in scan_u["points"]:
         uv = pt["param_value"]
         ob_ed = pt["runs"]["fermionic_ed"]["observables"]
         ob_fc = pt["runs"]["fermionic_camps"]["observables"]
         print(
             f"    {uv:+5.1f} | {ob_ed['energy_per_site']:+11.7f} | {ob_fc['energy_per_site']:+12.7f} | "
-            f"{ob_ed['pair_swave_raw'][1]:+12.6f} | {ob_ed['pair_swave_conn'][1]:+13.6f} | "
-            f"{ob_ed['pair_swave_conn_nonlocal_sum']:+19.6f} | {ob_ed['dominant_pairing_candidate']}"
+            f"{ob_ed['pair_swave_raw'][1]:+13.6f} | {ob_ed['pair_swave_conn_nonlocal_sum']:+17.6f} | "
+            f"{ob_fc['pair_swave_conn_nonlocal_sum']:+20.6f} | {ob_ed['dominant_pairing_candidate']}"
         )
 
     # ------------------------------------------------------------------
@@ -141,7 +147,7 @@ def main() -> int:
     print("\n[3] Deterministic Guardrails & Interactive Pair-Correlation HTML Report")
     attr_hub = hub_base.with_param("U", -3.0)
     try:
-        run_experiment(attr_hub, solver="qmc", temperature=0.1)
+        run_experiment(attr_hub, solver="qmc", temperature=0.1, use_cpp=use_cpp)
     except SolverRefusalError as exc:
         print(f"    * QMC Request on Doped 1D Hubbard -> REFUSED: {exc.structured['reason']}")
 
@@ -149,11 +155,12 @@ def main() -> int:
         big_hub = QuantumLatticeModelSpec(
             family="hubbard_1d", n_sites=10, boundary="open", t=1.0, U=-2.5, n_up=3, n_down=3
         )
-        r_ed10 = run_experiment(big_hub, solver="fermionic_ed", compute_gap=False)
-        r_fc10 = run_experiment(big_hub, solver="fermionic_camps", chi_max=16, n_sweeps=8, n_trials=1)
+        r_ed10 = run_experiment(big_hub, solver="fermionic_ed", compute_gap=False, use_cpp=use_cpp)
+        r_fc10 = run_experiment(big_hub, solver="fermionic_camps", chi_max=16, n_sweeps=8, n_trials=2, use_cpp=use_cpp)
         print(
             f"    * Beyond 2^18 Qubit ED (L = 10, P = 20 spin-orbitals, sector dim = {r_ed10['observables']['sector_dimension']}): "
-            f"E_ED/L = {r_ed10['observables']['energy_per_site']:+.6f} vs E_FCAMPS/L = {r_fc10['observables']['energy_per_site']:+.6f}"
+            f"E_ED/L = {r_ed10['observables']['energy_per_site']:+.6f} ({r_ed10['observables']['elapsed_s']:.3f}s) vs "
+            f"E_FCAMPS/L = {r_fc10['observables']['energy_per_site']:+.6f} ({r_fc10['observables']['elapsed_s']:.3f}s)"
         )
 
     cmp_attr = compare_solvers(
@@ -161,7 +168,8 @@ def main() -> int:
         solvers=["fermionic_ed", "fermionic_camps", "fermionic_mps"],
         chi_max=chi_hub,
         n_sweeps=sweeps_hub,
-        n_trials=1 if args.quick else 2,
+        n_trials=2,
+        use_cpp=use_cpp,
     )
     out_path = pathlib.Path(args.html_out).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)

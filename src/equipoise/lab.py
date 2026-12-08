@@ -1172,9 +1172,17 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         geometry_warnings.append(
             "Finite-size enhancement of connected pair correlations P_alpha^{conn}(r) diagnoses pairing-channel competition, not thermodynamic off-diagonal long-range superconducting order (ODLRO) without finite-size scaling."
         )
-        if fm_ana.bc == "periodic" and (fm_ana.n_elec % 2 == 0):
+        open_shell_pbc = (
+            (
+                (0 < fm_ana.n_up < fm_ana.n_sites and fm_ana.n_up % 2 == 0)
+                or (0 < fm_ana.n_down < fm_ana.n_sites and fm_ana.n_down % 2 == 0)
+            )
+            if fm_ana.spinful
+            else (0 < fm_ana.n_elec < fm_ana.n_sites and fm_ana.n_elec % 2 == 0)
+        )
+        if fm_ana.bc == "periodic" and open_shell_pbc:
             geometry_warnings.append(
-                "Even fermion count on a 1D periodic ring can exhibit +-k_F momentum-shell open-shell degeneracy; compare against odd particle count or open boundary conditions."
+                "Even fermion count in an active spin channel on a 1D periodic ring can exhibit +-k_F momentum-shell open-shell degeneracy; compare against closed-shell odd particle counts or open boundary conditions."
             )
     if spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
         short_periodic = [
@@ -1242,7 +1250,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
-                    "Refused (doped / interacting fermionic Hubbard and t-V models are outside registered sign-free Majorana QMC due to the fermionic minus-sign problem; use 'fermionic_ed' or 12-coset 'fermionic_camps')."
+                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant QMC for Hubbard or t-V fermion models is not registered—use 'fermionic_ed' or 12-coset 'fermionic_camps')."
                     if spec.is_fermionic
                     else (
                         f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
@@ -1684,10 +1692,30 @@ def run_experiment(
 
     elif chosen == "ed":
         if isinstance(native, FermionicLatticeModel):
-            backend_used = "python_sector_lanczos"
-            obs = _clean_json_scalars(
-                native.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
-            )
+            if use_cpp and HAS_CPP and hasattr(_cpp, "FermionicCampsCpp"):
+                backend_used = "cpp20_eigen_sector_lanczos"
+                eng_f = _cpp.FermionicCampsCpp(
+                    native.family,
+                    native.n_sites,
+                    native.bc == "periodic",
+                    native.t,
+                    native.t_prime,
+                    native.U,
+                    native.V,
+                    native.V_prime,
+                    native.hz,
+                    native.n_up,
+                    native.n_down,
+                    native.n_elec,
+                )
+                obs = _clean_json_scalars(
+                    eng_f.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
+                )
+            else:
+                backend_used = "python_sector_lanczos"
+                obs = _clean_json_scalars(
+                    native.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
+                )
         elif isinstance(native, JKGammaJ3Honeycomb):
             if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
                 backend_used = "cpp20_eigen_lanczos"
@@ -1720,28 +1748,61 @@ def run_experiment(
 
     elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
         if isinstance(native, FermionicLatticeModel):
-            f_mode = (
-                "fermionic_mps"
-                if chosen == "mps"
-                else ("fermionic_camps_u1" if chosen == "camps_u1" else "fermionic_camps")
-            )
-            backend_used = (
-                "python_fermionic_dmrg"
-                if chosen == "mps"
-                else ("python_4coset_u1_camps" if chosen == "camps_u1" else "python_12coset_fermionic_camps")
-            )
-            obs = _clean_json_scalars(
-                run_fermionic_camps(
-                    native,
-                    chi_max=chi_max,
-                    mode=f_mode,
-                    n_sweeps=n_sweeps,
-                    n_trials=n_trials,
-                    compute_variance=True,
-                    compute_magic=compute_magic,
-                    seed=seed,
+            if use_cpp and HAS_CPP and hasattr(_cpp, "FermionicCampsCpp"):
+                cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_u1" else 2)
+                backend_used = (
+                    "cpp20_eigen_fermionic_dmrg"
+                    if cpp_mode == 0
+                    else ("cpp20_eigen_4coset_u1_camps" if cpp_mode == 1 else "cpp20_eigen_12coset_fermionic_camps")
                 )
-            )
+                eng_f = _cpp.FermionicCampsCpp(
+                    native.family,
+                    native.n_sites,
+                    native.bc == "periodic",
+                    native.t,
+                    native.t_prime,
+                    native.U,
+                    native.V,
+                    native.V_prime,
+                    native.hz,
+                    native.n_up,
+                    native.n_down,
+                    native.n_elec,
+                )
+                obs = _clean_json_scalars(
+                    eng_f.run_camps(
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        mode=cpp_mode,
+                        seed=seed,
+                        n_trials=n_trials,
+                        compute_variance=True,
+                        compute_magic=compute_magic,
+                    )
+                )
+            else:
+                f_mode = (
+                    "fermionic_mps"
+                    if chosen == "mps"
+                    else ("fermionic_camps_u1" if chosen == "camps_u1" else "fermionic_camps")
+                )
+                backend_used = (
+                    "python_fermionic_dmrg"
+                    if chosen == "mps"
+                    else ("python_4coset_u1_camps" if chosen == "camps_u1" else "python_12coset_fermionic_camps")
+                )
+                obs = _clean_json_scalars(
+                    run_fermionic_camps(
+                        native,
+                        chi_max=chi_max,
+                        mode=f_mode,
+                        n_sweeps=n_sweeps,
+                        n_trials=n_trials,
+                        compute_variance=True,
+                        compute_magic=compute_magic,
+                        seed=seed,
+                    )
+                )
         elif isinstance(native, JKGammaJ3Honeycomb):
             if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
                 backend_used = "cpp20_eigen_camps"
@@ -2091,11 +2152,77 @@ def scan_parameter(
     vals = [float(v) for v in values]
     points: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
+
+    # Optional lock-free kamestm cooperative cross-parameter continuation for C++20 Fermionic CAMPS scans
+    stm_batch_cache: Dict[str, Dict[str, Any]] = {}
+    if (
+        base_spec.is_fermionic
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "FermionicCampsCpp")
+        and param_name in ("U", "V", "V_prime", "V'", "t", "t_prime", "t'", "hz")
+        and len(vals) >= 2
+    ):
+        fm_base = base_spec.to_fermionic_model()
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("solver")
+            if resolved_s in ("camps", "camps_u1", "mps"):
+                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                stm_batch_cache[s_name] = _cpp.FermionicCampsCpp.scan_interaction_stm(
+                    family=fm_base.family,
+                    n_sites=fm_base.n_sites,
+                    periodic=(fm_base.bc == "periodic"),
+                    t=fm_base.t,
+                    t_prime=fm_base.t_prime,
+                    param_name=param_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    base_U=fm_base.U,
+                    base_V=fm_base.V,
+                    base_V_prime=fm_base.V_prime,
+                    hz=fm_base.hz,
+                    n_up=fm_base.n_up,
+                    n_down=fm_base.n_down,
+                    n_elec=fm_base.n_elec,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    mode=cpp_m,
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    compute_magic=compute_magic,
+                    seed=seed,
+                )
+
     for idx, val in enumerate(vals):
         sp = base_spec.with_param(param_name, val)
         ana = analyze_model(sp)
         pt_runs: Dict[str, Any] = {}
         for s_name in solvers:
+            if s_name in stm_batch_cache:
+                stm_rec = stm_batch_cache[s_name]
+                resolved_s = select_solver(sp, s_name, allow_refusal_dict=True)["solver"]
+                ob = _clean_json_scalars(dict(stm_rec["results"][idx]))
+                var_v = ob.get("energy_variance")
+                var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None
+                cert = {
+                    "hermitian_verified": True,
+                    "hamiltonian_formula": sp.rendered_hamiltonian_formula(),
+                    "solver_used": resolved_s,
+                    "backend_used": "cpp20_kamestm_fermionic_camps",
+                    "energy_variance_per_spin2": var_ps2,
+                    "stm_commits": int(stm_rec["stm_commits"]),
+                    "coop_improvements": int(stm_rec["coop_improvements"]),
+                    "geometry_warnings": ana["geometry_warnings"],
+                }
+                pt_runs[s_name] = {
+                    "eligible": True,
+                    "solver": resolved_s,
+                    "observables": ob,
+                    "certificate": cert,
+                    "energy_variance_per_spin2": var_ps2,
+                    "reason": None,
+                }
+                continue
             r = run_experiment(
                 sp,
                 solver=s_name,
