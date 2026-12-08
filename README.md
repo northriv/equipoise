@@ -1,6 +1,6 @@
 # Equipoise
 
-**English** | [日本語](./README.ja.md)
+**English** | [日本語](./README.ja.md) | [Interactive Explorers (GitHub Pages)](https://northriv.github.io/equipoise/)
 
 **Equipoise** is a lightweight Python + NumPy library for numerical experiments on quantum spin systems and discrete lattice dynamics: **exact zero-bias (`TV = 0`) finite-group sampling**, **rejection-free bijections onto the discrete spinor group** $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ **(`Versor`)**, **drift-free finite-field scattering networks**, and **projective readout, topological invariants, and real-time dynamics across Pauli stabilizer states, 2D/3D Kitaev spin liquids, and 2-spin exchange models**. It is not a drop-in replacement for general-purpose statevector simulators; instead, it exploits solvable algebraic and gauge structures (see [Scope & Prior Work](#scope--prior-work)) to bypass the $2^P$ exponential Hilbert-space wall on a standard laptop—reaching hundreds to 10,000+ spins where tractable while cross-checking directly against exact $2^P$ statevectors (`P <= 18`) inside one codebase.
 
@@ -32,19 +32,19 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 
 ![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
 
-*Interactive HTML (standalone browser viewer): [`docs/kitaev_explorer.html`](./docs/kitaev_explorer.html) — 4-vortex Kato non-Abelian braiding, chiral edge vacancy detour & Toric Code loop Born pinning*
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_explorer.html) ([source `./docs/kitaev_explorer.html`](./docs/kitaev_explorer.html)) — 4-vortex Kato non-Abelian braiding, chiral edge vacancy detour & Toric Code loop Born pinning*
 
 ![Kitaev Honeycomb Majorana QMC Thermodynamics, Half-Integer Thermal Hall & Dynamical Spin Structure Factor](./docs/kitaev_thermodynamics_sqw.png)
 
-*Interactive HTML (standalone browser viewer): [`docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html) — Majorana QMC fractionalized entropy, half-integer thermal Hall conductance & dynamical spin structure factor*
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html) ([source `./docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html)) — Majorana QMC fractionalized entropy, half-integer thermal Hall conductance & dynamical spin structure factor*
 
 ![2D Kitaev Honeycomb Finite-Temperature Crossover Convergence & Finite-Size Scaling](./docs/honeycomb_2d_qmc.png)
 
-*Interactive HTML (standalone browser viewer): [`docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html) — 2D honeycomb Majorana QMC finite-size scaling (`8²`–`16²`, 56 temperature replicas)*
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html) ([source `./docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html)) — 2D honeycomb Majorana QMC finite-size scaling (`8²`–`16²`, 56 temperature replicas)*
 
 ![3D Hyperhoneycomb (10,3)b Finite-Temperature Topological Phase Transition & Finite-Size Scaling](./docs/hyperhoneycomb_3d_qmc.png)
 
-*Interactive HTML (standalone browser viewer): [`docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html) — 3D hyperhoneycomb `(10,3)b` loop-proliferation phase transition scaling (`3³`–`6³`, `P <= 864`)*
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html) ([source `./docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html)) — 3D hyperhoneycomb `(10,3)b` loop-proliferation phase transition scaling (`3³`–`6³`, `P <= 864`)*
 
 ![[111]-Field Antiferromagnetic Kitaev Honeycomb CAMPS Entanglement Decomposition & Phase Diagram](./docs/kitaev_magnetic_field_camps.png?v=2)
 
@@ -52,7 +52,7 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 
 ![Orthogonal 3D (J, K, h_[111]) Phase Diagram of the Spin-1/2 Kitaev-Heisenberg Honeycomb Model, Klein Duality & 32-Spin CAMPS Cross-Sections](./docs/kitaev_jkh_3d_phase_diagram.png)
 
-*Interactive 3D HTML (standalone browser viewer): [`docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html) — rotatable orthogonal 3D `(J, K, h_[111])` phase domes, `h_[111] / K / J` cross-section slices & `4×4` (`2^32` CAMPS) overlay*
+*Interactive 3D phase diagram: [**Live 3D Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html) ([source `./docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html)) — rotatable orthogonal 3D `(J, K, h_[111])` phase domes, `h_[111] / K / J` cross-section slices & `4×4` (`2^32` CAMPS) overlay*
 
 ## Core Components
 

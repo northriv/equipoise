@@ -1,6 +1,6 @@
 # Equipoise
 
-[English](./README.md) | **日本語**
+[English](./README.md) | **日本語** | [インタラクティブ図一覧 (GitHub Pages)](https://northriv.github.io/equipoise/)
 
 **Equipoise** は、量子スピン系および格子模型の数値実験に向けた軽量な Python + NumPy ライブラリです。**偏りゼロ（`TV = 0`）の有限群厳密一様サンプリング**、**離散スピノル回転群** $\mathrm{SU}(2, \mathbb{F}_{8191^2}) \cong \mathrm{SL}(2, \mathbb{F}_{8191})$ **への棄却なし全単射（`Versor`）**、**丸め誤差ドリフトのない有限体版散乱ネットワーク**、および**パウリ安定器スピン系・2D/3D Kitaev スピン液体・2スピン交換模型上の射影測定・トポロジカル相・実時間ダイナミクス計算**を提供します。汎用量子状態シミュレータの代替ではありませんが、既知の可解な代数・ゲージ構造（[位置づけと先行研究](#位置づけと先行研究)）を利用して $2^P$ の指数壁を回避し、一般的な PC 上で数百〜10,000スピン級の物理量を短時間で厳密計算しつつ、小規模な完全状態ベクトルと同一コードベース内で相互検算できるよう設計されています。
 
@@ -32,19 +32,19 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 
 ![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.png)
 
-*インタラクティブ HTML（単体ブラウザ動作）: [`docs/kitaev_explorer.html`](./docs/kitaev_explorer.html) — 4渦 Kato 非可換ブレイディング・カイラル端波束空孔迂回・Toric Code 閉ループ Born pinning*
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_explorer.html)（[ソース `./docs/kitaev_explorer.html`](./docs/kitaev_explorer.html)）— 4渦 Kato 非可換ブレイディング・カイラル端波束空孔迂回・Toric Code 閉ループ Born pinning*
 
 ![Kitaev ハニカム模型の有限温度 Majorana QMC 熱力学・半整数熱ホール伝導率・動的スピン構造因子](./docs/kitaev_thermodynamics_sqw.png)
 
-*インタラクティブ HTML（単体ブラウザ動作）: [`docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html) — Majorana QMC 分数化エントロピー・半整数熱ホール伝導率・動的スピン構造因子*
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html)（[ソース `./docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html)）— Majorana QMC 分数化エントロピー・半整数熱ホール伝導率・動的スピン構造因子*
 
 ![2D Kitaev ハニカム模型の有限温度クロスオーバー収束と有限サイズスケーリング](./docs/honeycomb_2d_qmc.png)
 
-*インタラクティブ HTML（単体ブラウザ動作）: [`docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html) — 2D ハニカム Majorana QMC 有限サイズスケーリング（`8²`–`16²`, 56温度レプリカ）*
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html)（[ソース `./docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html)）— 2D ハニカム Majorana QMC 有限サイズスケーリング（`8²`–`16²`, 56温度レプリカ）*
 
 ![3D ハイパーハニカム (10,3)b Kitaev スピン液体の有限温度トポロジカル相転移と有限サイズスケーリング](./docs/hyperhoneycomb_3d_qmc.png)
 
-*インタラクティブ HTML（単体ブラウザ動作）: [`docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html) — 3D ハイパーハニカム `(10,3)b` ループ増殖相転移スケーリング（`3³`–`6³`, `P <= 864`）*
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html)（[ソース `./docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html)）— 3D ハイパーハニカム `(10,3)b` ループ増殖相転移スケーリング（`3³`–`6³`, `P <= 864`）*
 
 ![[111] 磁場付き反強磁性 Kitaev ハニカム模型の CAMPS エンタングルメント分解と相転移ベンチマーク](./docs/kitaev_magnetic_field_camps.png?v=2)
 
@@ -52,7 +52,7 @@ Equipoise は、対象模型の対称性・可積分性に応じて計算表現�
 
 ![スピン1/2 Kitaev–Heisenberg ハニカム模型の直交3次元 (J, K, h_[111]) 相図・Klein 双対性・32スピン CAMPS 断面](./docs/kitaev_jkh_3d_phase_diagram.png)
 
-*インタラクティブ 3D HTML（単体ブラウザ動作）: [`docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html) — マウス回転可能な直交3次元 `(J, K, h_[111])` 相ドーム・`h_[111] / K / J` 任意断面スライス・`4×4` (`2^32` CAMPS) 照合*
+*インタラクティブ 3D 相図: [**Live 3D Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html)（[ソース `./docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html)）— マウス回転可能な直交3次元 `(J, K, h_[111])` 相ドーム・`h_[111] / K / J` 任意断面スライス・`4×4` (`2^32` CAMPS) 照合*
 
 ## コア構成要素
 

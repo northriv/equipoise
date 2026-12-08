@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equipoise — Interactive Quantum Spin &amp; Topological Phase Explorers</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      --background: #0b1120;
+      --foreground: #e2e8f0;
+      --muted-foreground: #94a3b8;
+      --card: #111827;
+      --card-border: rgba(148, 163, 184, 0.22);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #38bdf8;
+      --chart-2: #fbbf24;
+      --chart-3: #34d399;
+      --chart-4: #f43f5e;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    html.light {
+      --background: #f8fafc;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --card: #ffffff;
+      --card-border: rgba(15, 23, 42, 0.15);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #0284c7;
+      --chart-2: #d97706;
+      --chart-3: #059669;
+      --chart-4: #e11d48;
+    }
+    body { margin: 0; padding: 0; background: var(--background); color: var(--foreground); }
+    button, select, input {
+      font: inherit;
+      color: inherit;
+    }
+    button, select {
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 0.25rem;
+      background: rgba(148, 163, 184, 0.16);
+    }
+    p { margin: 0; }
+    .eq-shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 32px; }
+    .eq-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 16px;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .eq-nav a {
+      text-decoration: none; color: var(--muted-foreground);
+      padding: 4px 9px; border-radius: 6px; border: 1px solid var(--card-border);
+      background: var(--card); font-weight: 500;
+    }
+    .eq-nav a:hover { color: var(--foreground); }
+    .eq-nav a.active {
+      background: var(--primary); color: var(--primary-foreground); border-color: var(--primary);
+    }
+    .eq-actions { display: flex; align-items: center; gap: 6px; }
+    .eq-actions a {
+      text-decoration: none; font-size: 12px; font-weight: 500; padding: 4px 10px;
+      border-radius: 6px; background: var(--card); border: 1px solid var(--card-border);
+      color: var(--muted-foreground);
+    }
+    .eq-actions a:hover { color: var(--foreground); }
+    .eq-header { margin-bottom: 12px; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header p { margin: 0; font-size: 12.5px; color: var(--muted-foreground); }
+    .eq-panel {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .eq-theme-btn {
+      font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px;
+      background: var(--card); border: 1px solid var(--card-border); color: var(--foreground);
+    }
+
+    /* Portal cards */
+    .eq-grid-cards {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+    }
+    .eq-card-featured { grid-column: span 2 / span 2; }
+    @media (max-width: 780px) {
+      .eq-grid-cards { grid-template-columns: 1fr; }
+      .eq-card-featured { grid-column: span 1 / span 1; }
+    }
+    .eq-card-link {
+      display: flex; flex-direction: column; justify-content: space-between;
+      text-decoration: none; color: inherit; background: var(--card);
+      border: 1px solid var(--card-border); border-radius: 12px; overflow: hidden;
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+    .eq-card-link:hover {
+      transform: translateY(-2px);
+      border-color: var(--primary);
+    }
+    .eq-card-thumb {
+      width: 100%; max-height: 250px; object-fit: cover; object-position: top center;
+      border-bottom: 1px solid var(--card-border); background: #ffffff;
+    }
+    .eq-card-featured .eq-card-thumb { max-height: 340px; }
+    .eq-card-body { padding: 13px 16px 15px; display: flex; flex-direction: column; gap: 6px; }
+    .eq-badge {
+      display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; color: var(--primary); font-weight: 600;
+    }
+    .eq-card-title { margin: 0; font-size: 15.5px; font-weight: 700; }
+    .eq-card-desc { font-size: 12.5px; color: var(--muted-foreground); line-height: 1.45; }
+
+    /* Utility classes used by the interactive widgets */
+    .p-0 { padding: 0; }
+    .m-0 { margin: 0; }
+    .ml-1 { margin-left: 0.25rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pt-1\.5 { padding-top: 0.375rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .space-y-0\.5 > * + * { margin-top: 0.125rem; }
+    .space-y-1 > * + * { margin-top: 0.25rem; }
+    .space-y-1\.5 > * + * { margin-top: 0.375rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; }
+    .space-y-2\.5 > * + * { margin-top: 0.625rem; }
+    .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
+    .inline-block { display: inline-block; }
+    .block { display: block; }
+    .hidden { display: none !important; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .justify-between { justify-content: space-between; }
+    .gap-1 { gap: 0.25rem; }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-2\.5 { gap: 0.625rem; }
+    .gap-3 { gap: 0.75rem; }
+    .grid { display: grid; }
+    .grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+    .col-span-4 { grid-column: span 4 / span 4; }
+    .col-span-5 { grid-column: span 5 / span 5; }
+    .col-span-7 { grid-column: span 7 / span 7; }
+    .col-span-8 { grid-column: span 8 / span 8; }
+    @media (max-width: 760px) {
+      .col-span-4, .col-span-5, .col-span-7, .col-span-8 { grid-column: span 12 / span 12; }
+    }
+    .relative { position: relative; }
+    .w-full { width: 100%; }
+    .w-24 { width: 6rem; }
+    .w-2\.5 { width: 0.625rem; }
+    .h-2\.5 { height: 0.625rem; }
+    .h-0\.5 { height: 0.125rem; }
+    .min-w-\[86px\] { min-width: 86px; }
+    .text-xs { font-size: 0.75rem; line-height: 1rem; }
+    .text-\[11px\] { font-size: 11px; line-height: 1.35; }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .leading-snug { line-height: 1.375; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .antialiased { -webkit-font-smoothing: antialiased; }
+    .select-none { user-select: none; -webkit-user-select: none; }
+    .rounded { border-radius: 0.3rem; }
+    .rounded-sm { border-radius: 0.15rem; }
+    .rounded-full { border-radius: 9999px; }
+    .border { border: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-current { border-color: currentColor; }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-transparent { background-color: transparent; }
+    .bg-\[var\(--card\)\] { background-color: var(--card); }
+    .bg-\[var\(--primary\)\] { background-color: var(--primary); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--primary-foreground\)\] { color: var(--primary-foreground); }
+    .hover\:text-\[var\(--foreground\)\]:hover { color: var(--foreground); }
+    .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
+    .cursor-pointer { cursor: pointer; }
+    .cursor-crosshair { cursor: crosshair; }
+    .cursor-grab { cursor: grab; }
+    .active\:cursor-grabbing:active { cursor: grabbing; }
+  </style>
+
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem("equipoise-theme");
+        var light = saved ? (saved === "light") : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (light) document.documentElement.classList.add("light");
+      } catch (e) {}
+    })();
+    function toggleEquipoiseTheme() {
+      var isLight = document.documentElement.classList.toggle("light");
+      try { localStorage.setItem("equipoise-theme", isLight ? "light" : "dark"); } catch (e) {}
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = isLight ? "☾ Dark" : "☀ Light";
+      window.dispatchEvent(new Event("themechange"));
+    }
+    window.addEventListener("DOMContentLoaded", function() {
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
+    });
+  </script>
+</head>
+<body class="antialiased">
+  <div class="eq-shell">
+    <div class="eq-topbar">
+      <nav class="eq-nav">
+        <a href="./index.html" class="active">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
+        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
+      </nav>
+      <div class="eq-actions">
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+        <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+      </div>
+    </div>
+    <div class="eq-header" style="margin-bottom: 18px;">
+      <h1>Equipoise — Interactive Quantum Spin &amp; Kitaev Phase Explorers</h1>
+      <p>Zero-dependency browser explorers for 2D/3D Kitaev topological spin liquids, sign-free Majorana QMC thermodynamics, and Clifford-Augmented MPS (CAMPS) magnetic-field phase diagrams.</p>
+    </div>
+    <div class="eq-grid-cards">
+      <a href="./kitaev_jkh_3d_explorer.html" class="eq-card-link eq-card-featured">
+        <img src="./kitaev_jkh_3d_phase_diagram.png" alt="Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer" class="eq-card-thumb" loading="lazy" />
+        <div class="eq-card-body">
+          <span class="eq-badge">P = 16, 18, 32 (dim ≤ 2³²) · 8 Quantum Phases</span>
+          <h2 class="eq-card-title">Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h2>
+          <p class="eq-card-desc">3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality K = −2J, and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
+        </div>
+      </a>
+      <a href="./kitaev_explorer.html" class="eq-card-link">
+        <img src="./kitaev_showcase.png" alt="Kitaev Topological Spin Liquids & Real-Time Dynamics" class="eq-card-thumb" loading="lazy" />
+        <div class="eq-card-body">
+          <span class="eq-badge">P ≤ 1,000,000 · SU(2) Braid = 0.50002</span>
+          <h2 class="eq-card-title">Kitaev Topological Spin Liquids & Real-Time Dynamics</h2>
+          <p class="eq-card-desc">Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
+        </div>
+      </a>
+      <a href="./kitaev_thermo_sqw.html" class="eq-card-link">
+        <img src="./kitaev_thermodynamics_sqw.png" alt="Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)" class="eq-card-thumb" loading="lazy" />
+        <div class="eq-card-body">
+          <span class="eq-badge">κ_xy / T → ±1/2 · Δ_2v ≈ 0.27 J</span>
+          <h2 class="eq-card-title">Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)</h2>
+          <p class="eq-card-desc">Sign-problem-free Majorana QMC fractionalized (1/2)ln 2 entropy plateau, half-integer quantized thermal Hall conductance κ_xy/T → ±1/2, and Knolle 2-vison quench dynamical spin structure factor.</p>
+        </div>
+      </a>
+      <a href="./honeycomb_2d_qmc_explorer.html" class="eq-card-link">
+        <img src="./honeycomb_2d_qmc.png" alt="2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling" class="eq-card-thumb" loading="lazy" />
+        <div class="eq-card-body">
+          <span class="eq-badge">P = 128..512 · 34.4M MC Steps</span>
+          <h2 class="eq-card-title">2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</h2>
+          <p class="eq-card-desc">56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
+        </div>
+      </a>
+      <a href="./hyperhoneycomb_3d_explorer.html" class="eq-card-link">
+        <img src="./hyperhoneycomb_3d_qmc.png" alt="3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition" class="eq-card-thumb" loading="lazy" />
+        <div class="eq-card-body">
+          <span class="eq-badge">P = 108..864 (2⁸⁶⁴) · T_c ≈ 0.0234 J</span>
+          <h2 class="eq-card-title">3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</h2>
+          <p class="eq-card-desc">56-replica causal-wavefront Majorana QMC across L = 3, 4, 5, 6 (P = 108..864, dim = 2^864, 44.7M MC steps): diverging specific heat C_v(T_c) = 10.72 and loop susceptibility χ_W(T_c) = 76.9.</p>
+        </div>
+      </a>
+    </div>
+  </div>
+</body>
+</html>

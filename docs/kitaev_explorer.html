@@ -58,10 +58,10 @@
       background: rgba(148, 163, 184, 0.16);
     }
     p { margin: 0; }
-    .eq-shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 28px; }
+    .eq-shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 32px; }
     .eq-topbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 10px; padding-bottom: 12px; margin-bottom: 14px;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 16px;
       border-bottom: 1px solid var(--card-border);
     }
     .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
@@ -74,8 +74,15 @@
     .eq-nav a.active {
       background: var(--primary); color: var(--primary-foreground); border-color: var(--primary);
     }
+    .eq-actions { display: flex; align-items: center; gap: 6px; }
+    .eq-actions a {
+      text-decoration: none; font-size: 12px; font-weight: 500; padding: 4px 10px;
+      border-radius: 6px; background: var(--card); border: 1px solid var(--card-border);
+      color: var(--muted-foreground);
+    }
+    .eq-actions a:hover { color: var(--foreground); }
     .eq-header { margin-bottom: 12px; }
-    .eq-header h1 { margin: 0 0 4px; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
     .eq-header p { margin: 0; font-size: 12.5px; color: var(--muted-foreground); }
     .eq-panel {
       background: var(--card);
@@ -88,6 +95,38 @@
       font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px;
       background: var(--card); border: 1px solid var(--card-border); color: var(--foreground);
     }
+
+    /* Portal cards */
+    .eq-grid-cards {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+    }
+    .eq-card-featured { grid-column: span 2 / span 2; }
+    @media (max-width: 780px) {
+      .eq-grid-cards { grid-template-columns: 1fr; }
+      .eq-card-featured { grid-column: span 1 / span 1; }
+    }
+    .eq-card-link {
+      display: flex; flex-direction: column; justify-content: space-between;
+      text-decoration: none; color: inherit; background: var(--card);
+      border: 1px solid var(--card-border); border-radius: 12px; overflow: hidden;
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+    .eq-card-link:hover {
+      transform: translateY(-2px);
+      border-color: var(--primary);
+    }
+    .eq-card-thumb {
+      width: 100%; max-height: 250px; object-fit: cover; object-position: top center;
+      border-bottom: 1px solid var(--card-border); background: #ffffff;
+    }
+    .eq-card-featured .eq-card-thumb { max-height: 340px; }
+    .eq-card-body { padding: 13px 16px 15px; display: flex; flex-direction: column; gap: 6px; }
+    .eq-badge {
+      display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; color: var(--primary); font-weight: 600;
+    }
+    .eq-card-title { margin: 0; font-size: 15.5px; font-weight: 700; }
+    .eq-card-desc { font-size: 12.5px; color: var(--muted-foreground); line-height: 1.45; }
 
     /* Utility classes used by the interactive widgets */
     .p-0 { padding: 0; }
@@ -194,13 +233,17 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./kitaev_explorer.html" class="active">1. Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">2. QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">3. 2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">4. 3D Hyperhoneycomb QMC</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">5. 3D (J, K, h_[111]) Phase Diagram</a>
+        <a href="./index.html" class="">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
+        <a href="./kitaev_explorer.html" class="active">Topological & Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
       </nav>
-      <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+      <div class="eq-actions">
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+      </div>
     </div>
     <div class="eq-header">
       <h1>Kitaev Topological Spin Liquids & Real-Time Dynamics</h1>
