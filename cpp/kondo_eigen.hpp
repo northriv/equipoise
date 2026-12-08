@@ -2164,7 +2164,7 @@ public:
         double omega_min = -8.0,
         double omega_max = 8.0,
         int n_omega = 321,
-        double eta = 0.08,
+        double eta = 0.12,
         int probe_cell = -1,
         int max_iter = 160,
         double tol = 1e-11,

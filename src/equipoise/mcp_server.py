@@ -120,6 +120,7 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "U_c": {"type": "number", "description": "Conduction-band Hubbard repulsion U_c for kondo_lattice_1d (default 0.0)."},
         "t_f": {"type": "number", "description": "Direct f-orbital hopping t_f for periodic_anderson_1d (default 0.0)."},
         "two_sz": {"type": "integer", "description": "Integer 2*S_tot^z spin projection sector for kondo_lattice_1d (supports half-integer S_tot^z via odd two_sz)."},
+        "spectral_eta": {"type": "number", "description": "Lorentzian broadening eta for retarded spectral functions in anderson_impurity_1d and periodic_anderson_1d (default 0.12)."},
         "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
         "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
     },

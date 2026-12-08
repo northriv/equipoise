@@ -2559,7 +2559,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("omega_min") = -8.0,
             py::arg("omega_max") = 8.0,
             py::arg("n_omega") = 321,
-            py::arg("eta") = 0.08,
+            py::arg("eta") = 0.12,
             py::arg("probe_cell") = -1,
             py::arg("max_iter") = 160,
             py::arg("tol") = 1e-11,

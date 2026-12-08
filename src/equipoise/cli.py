@@ -103,6 +103,7 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--U-c", dest="U_c", type=float, default=None, help="Conduction-band Hubbard repulsion U_c for kondo_lattice_1d")
     p.add_argument("--t-f", dest="t_f", type=float, default=None, help="Direct f-orbital hopping t_f for periodic_anderson_1d")
     p.add_argument("--two-sz", dest="two_sz", type=int, default=None, help="Integer 2*S_tot^z spin sector (supports half-integer S_tot^z via odd two_sz) for kondo_lattice_1d")
+    p.add_argument("--eta", "--spectral-eta", dest="spectral_eta", type=float, default=None, help="Lorentzian spectral broadening eta for anderson_impurity_1d / periodic_anderson_1d (default 0.12)")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -169,6 +170,7 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "U_c": args.U_c,
         "t_f": args.t_f,
         "two_sz": args.two_sz,
+        "spectral_eta": args.spectral_eta,
         "hz": args.hz,
         "hx": args.hx,
     }

@@ -438,6 +438,7 @@ class SpinModelSpec:
     U_c: float = 0.0
     t_f: float = 0.0
     two_sz: int | None = None
+    spectral_eta: float | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1132,6 +1133,7 @@ class SpinModelSpec:
             "U_c": self.U_c,
             "t_f": self.t_f,
             "two_sz": self.to_kondo_lattice_model().two_sz if self.is_kondo_lattice else self.two_sz,
+            "spectral_eta": self.spectral_eta,
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -1148,12 +1150,16 @@ class SpinModelSpec:
             "beta_bq", "D_aniso", "sz_target",
             "n_max", "n_bosons", "mu",
             "V_hyb", "eps_f", "U_bath", "hz_imp", "vacancy_sites", "impurity_site", "V_imp",
-            "J_K", "J_H", "U_c", "t_f", "two_sz",
+            "J_K", "J_H", "U_c", "t_f", "two_sz", "spectral_eta",
             "metadata",
         }
         kw: Dict[str, Any] = {}
         for k, v in data.items():
-            key = "family" if k == "model" else ("D_aniso" if k == "D" else ("beta_bq" if k == "beta" else k))
+            key = (
+                "family"
+                if k == "model"
+                else ("D_aniso" if k == "D" else ("beta_bq" if k == "beta" else ("spectral_eta" if k == "eta" else k)))
+            )
             if key in allowed and v is not None:
                 kw[key] = v
         if ("hx" in data or "hz" in data) and kw.get("B_cubic") is None:
@@ -2900,11 +2906,13 @@ def run_experiment(
             cross_checks["f_local_moment_s2_exact"] = 0.75
             cross_checks["total_spin_s2"] = obs.get("total_spin_s2")
         elif isinstance(native, PeriodicAndersonChain):
+            eta_kw = {"eta": float(spec.spectral_eta)} if spec.spectral_eta is not None else {}
             raw_pam = native.exact_sector_ed(
                 compute_gap=compute_gap,
                 compute_spectral=True,
                 use_cpp=use_cpp,
                 seed=seed,
+                **eta_kw,
             )
             backend_used = (
                 "cpp20_eigen_periodic_anderson_lanczos"
@@ -2918,7 +2926,14 @@ def run_experiment(
             if obs.get("free_fermion_spectral_max_error") is not None:
                 cross_checks["free_fermion_spectral_max_error"] = obs["free_fermion_spectral_max_error"]
         elif isinstance(native, SingleImpurityAndersonChain):
-            raw_imp = native.exact_sector_ed(compute_gap=compute_gap, compute_spectral=True, use_cpp=use_cpp, seed=seed)
+            eta_kw = {"eta": float(spec.spectral_eta)} if spec.spectral_eta is not None else {}
+            raw_imp = native.exact_sector_ed(
+                compute_gap=compute_gap,
+                compute_spectral=True,
+                use_cpp=use_cpp,
+                seed=seed,
+                **eta_kw,
+            )
             backend_used = (
                 "cpp20_eigen_anderson_impurity_lanczos"
                 if (use_cpp and HAS_CPP and hasattr(_cpp, "AndersonImpurityCpp"))

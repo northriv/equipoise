@@ -242,6 +242,22 @@ class TestKondoLatticeAndPeriodicAnderson(unittest.TestCase):
         self.assertEqual(cli_out["spec"]["family"], "kondo_lattice_1d")
         self.assertEqual(cli_out["spec"]["P"], 9)
 
+        # Verify default PAM spectral broadening eta = 0.12 reproduces README A_c(0) = 0.0371, and --eta override works
+        pam_default = run_experiment(
+            SpinModelSpec(family="periodic_anderson_1d", n_sites=4, boundary="open", V_hyb=0.0, U=6.0),
+            solver="ed",
+            compute_gap=False,
+        )
+        self.assertAlmostEqual(pam_default["observables"]["spectral_eta"], 0.12, places=12)
+        self.assertAlmostEqual(pam_default["observables"]["spectral_A_c_zero"], 0.0371, places=4)
+        pam_custom_eta = run_experiment(
+            SpinModelSpec.from_dict({"family": "periodic_anderson_1d", "n_sites": 4, "boundary": "open", "V_hyb": 0.0, "U": 6.0, "eta": 0.08}),
+            solver="ed",
+            compute_gap=False,
+        )
+        self.assertAlmostEqual(pam_custom_eta["observables"]["spectral_eta"], 0.08, places=12)
+        self.assertAlmostEqual(pam_custom_eta["observables"]["spectral_A_c_zero"], 0.0251, places=4)
+
         # Standalone zero-CDN HTML explorer render check
         r_ed = sk.to_kondo_lattice_model().exact_sector_ed(compute_charge_gap=False)
         r_cm = run_kondo_lattice_camps(sk.to_kondo_lattice_model(), method="camps", chi_max=8, n_sweeps=4)

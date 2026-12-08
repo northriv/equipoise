@@ -1778,7 +1778,7 @@ class PeriodicAndersonChain:
         self,
         omega_grid: np.ndarray,
         *,
-        eta: float = 0.08,
+        eta: float = 0.12,
         probe_cell: int | None = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Exact `U = 0` spin-averaged local spectral densities `(A_c^free(omega), A_f^free(omega))`."""
@@ -1977,7 +1977,7 @@ class PeriodicAndersonChain:
         omega_min: float | None = None,
         omega_max: float | None = None,
         n_omega: int = 321,
-        eta: float = 0.08,
+        eta: float = 0.12,
         probe_cell: int | None = None,
         max_iter: int = 160,
         tol: float = 1e-11,
