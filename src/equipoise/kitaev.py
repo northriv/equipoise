@@ -1475,7 +1475,11 @@ class KitaevHoneycombModel:
           - `specific_heat_per_spin` (resolving both low-T vison peak `T_L` and high-T Majorana peak `T_H`)
           - `entropy_per_spin` (exhibiting the fractionalized `(1/2) ln 2` spin-liquid plateau)
           - `itinerant_entropy_per_spin`
-          - `mean_flux` (`<W_p>(T)` jumping from `0 -> +1` across `T_L`).
+          - `mean_flux` (`<W_p>(T)` jumping from `0 -> +1` across `T_L`)
+          - `energy_err`, `specific_heat_err`, `mean_flux_err` (binned Jackknife over `min(10, n_sweeps)` bins;
+            they do not capture bias from a chain trapped in one flux sector)
+          - `acceptance_rate` (single-bond flips per temperature), `swap_acceptance_rate` (per adjacent
+            sorted-temperature pair), and `min_swap_rate`.
         """
         if rng is None:
             rng = np.random.default_rng(42)
@@ -1516,6 +1520,14 @@ class KitaevHoneycombModel:
         sum_cdiag = np.zeros(n_t, dtype=np.float64)
         sum_sf = np.zeros(n_t, dtype=np.float64)
         sum_w = np.zeros(n_t, dtype=np.float64)
+        n_meas = max(int(n_sweeps), 0)
+        ser_e = np.zeros((n_t, n_meas), dtype=np.float64)
+        ser_cdiag = np.zeros((n_t, n_meas), dtype=np.float64)
+        ser_w = np.zeros((n_t, n_meas), dtype=np.float64)
+        flip_accepts = np.zeros(n_t, dtype=np.int64)
+        flip_trials = np.zeros(n_t, dtype=np.int64)
+        swap_accepts = np.zeros(max(n_t - 1, 0), dtype=np.int64)
+        swap_trials = np.zeros(max(n_t - 1, 0), dtype=np.int64)
 
         total_sweeps = int(n_therm) + int(n_sweeps)
         for sw in range(total_sweeps):
@@ -1528,9 +1540,11 @@ class KitaevHoneycombModel:
                     eps_new = spectrum_pos(u_reps[k])
                     lzf_new = log_zf(eps_new, beta_k)
                     d_log = lzf_new - lzf_reps[k]
+                    flip_trials[k] += 1
                     if d_log >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_log:
                         eps_reps[k] = eps_new
                         lzf_reps[k] = lzf_new
+                        flip_accepts[k] += 1
                     else:
                         u_reps[k, b_idx] *= -1.0
 
@@ -1541,7 +1555,9 @@ class KitaevHoneycombModel:
                     lzf_ab = log_zf(eps_reps[k + 1], ba)
                     lzf_ba = log_zf(eps_reps[k], bb)
                     d_swap = (lzf_ab + lzf_ba) - (lzf_reps[k] + lzf_reps[k + 1])
+                    swap_trials[k] += 1
                     if d_swap >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_swap:
+                        swap_accepts[k] += 1
                         u_reps[[k, k + 1]] = u_reps[[k + 1, k]]
                         eps_reps[k], eps_reps[k + 1] = eps_reps[k + 1], eps_reps[k]
                         lzf_reps[k], lzf_reps[k + 1] = lzf_ab, lzf_ba
@@ -1560,7 +1576,12 @@ class KitaevHoneycombModel:
                     sum_e2[k] += ef * ef
                     sum_cdiag[k] += cdiag
                     sum_sf[k] += sf
-                    sum_w[k] += float(np.mean(self.plaquette_fluxes(u_reps[k])))
+                    w_now = float(np.mean(self.plaquette_fluxes(u_reps[k])))
+                    sum_w[k] += w_now
+                    i_meas = sw - int(n_therm)
+                    ser_e[k, i_meas] = ef
+                    ser_cdiag[k, i_meas] = cdiag
+                    ser_w[k, i_meas] = w_now
 
         inv_n = 1.0 / max(int(n_sweeps), 1)
         e_mean = sum_e * inv_n
@@ -1579,6 +1600,38 @@ class KitaevHoneycombModel:
             d_lnt = float(log_t[k + 1] - log_t[k])
             s_s[k] = s_s[k + 1] - 0.5 * (cv_s[k] + cv_s[k + 1]) * d_lnt
 
+        # Binned Jackknife errors (bins of consecutive sweeps; fewer than 2 bins leaves the errors undefined)
+        n_bins = min(10, n_meas)
+        e_err = np.full(n_t, np.nan)
+        cv_err = np.full(n_t, np.nan)
+        w_err = np.full(n_t, np.nan)
+        if n_bins >= 2:
+            bin_len = n_meas // n_bins
+            n_used = bin_len * n_bins
+            shape = (n_t, n_bins, bin_len)
+            b_e = ser_e[:, :n_used].reshape(shape).sum(axis=2)
+            b_e2 = (ser_e[:, :n_used] ** 2).reshape(shape).sum(axis=2)
+            b_c = ser_cdiag[:, :n_used].reshape(shape).sum(axis=2)
+            b_w = ser_w[:, :n_used].reshape(shape).sum(axis=2)
+            n_loo = float(n_used - bin_len)
+            loo_e = (b_e.sum(axis=1, keepdims=True) - b_e) / n_loo
+            loo_e2 = (b_e2.sum(axis=1, keepdims=True) - b_e2) / n_loo
+            loo_c = (b_c.sum(axis=1, keepdims=True) - b_c) / n_loo
+            loo_w = (b_w.sum(axis=1, keepdims=True) - b_w) / n_loo
+            loo_cv = ((betas[:, None] ** 2) * np.maximum(loo_e2 - loo_e**2, 0.0) + loo_c) / self.P
+            jk_scale = (n_bins - 1.0) / n_bins
+
+            def jk_err(loo: np.ndarray) -> np.ndarray:
+                return np.sqrt(jk_scale * np.sum((loo - loo.mean(axis=1, keepdims=True)) ** 2, axis=1))
+
+            e_err = jk_err(loo_e / self.P)
+            cv_err = jk_err(loo_cv)
+            w_err = jk_err(loo_w)
+
+        acc_rate = flip_accepts / np.maximum(flip_trials, 1)
+        swap_rate = np.where(swap_trials > 0, swap_accepts / np.maximum(swap_trials, 1), np.nan)
+        min_swap = float(np.nanmin(swap_rate)) if np.any(swap_trials > 0) else None
+
         inv_ord = np.argsort(order_idx)
         return {
             "temperatures": t_arr[inv_ord],
@@ -1587,4 +1640,10 @@ class KitaevHoneycombModel:
             "entropy_per_spin": s_s[inv_ord],
             "itinerant_entropy_per_spin": sf_s[inv_ord],
             "mean_flux": w_s[inv_ord],
+            "energy_err": e_err[inv_ord],
+            "specific_heat_err": cv_err[inv_ord],
+            "mean_flux_err": w_err[inv_ord],
+            "acceptance_rate": acc_rate[inv_ord],
+            "swap_acceptance_rate": swap_rate,
+            "min_swap_rate": min_swap,
         }

@@ -1019,10 +1019,20 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
     # Finite-size geometry trap warnings
     geometry_warnings: List[str] = []
     if spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
-        if spec.bc_y == "periodic" and spec.l2 == 2:
+        short_periodic = [
+            name for name, bc, length in (("l1", spec.bc_x, spec.l1), ("l2", spec.bc_y, spec.l2)) if bc == "periodic" and length == 2
+        ]
+        if short_periodic:
             geometry_warnings.append(
-                "Circumference l2 = 2 periodic handle admits topological pi-flux stripe degeneracy "
-                "(<W_p> != +1 even at exact Majorana ground energy); use l2 = 3 or l2 = 4 to enforce Lieb's unique 0-flux ground state."
+                f"Periodic length {' and '.join(n + ' = 2' for n in short_periodic)} admits a topological pi-flux stripe degeneracy "
+                "(<W_p> != +1 even at the exact Majorana ground energy); a cylinder with periodic l2 >= 3 reproduces <W_p> = +1 "
+                "at the pure Kitaev point, whereas small tori generally do not (see the torus note)."
+            )
+        if spec.bc_x == "periodic" and spec.bc_y == "periodic" and spec.P <= 18:
+            geometry_warnings.append(
+                "Small torus (P <= 18): at the pure Kitaev point every torus checked by ED (2x2, 2x3, 3x2, 3x3, 2x4, 4x2) has a ground state "
+                "that is degenerate across flux sectors or lies outside the 0-flux sector, so <W_p>, entanglement and order parameters "
+                "of a single ED/CAMPS state are not unique there; check `gap` and `ground_state_degenerate` before interpreting them."
             )
         if spec.bc_x == "open" or spec.bc_y == "open":
             geometry_warnings.append(
@@ -1624,24 +1634,48 @@ def run_experiment(
         conv_crit = {"method": "2-site_dmrg_cl2_cosets" if chosen != "mps" else "2-site_dmrg", "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-9}
     elif chosen == "majorana_qmc":
         conv_crit = {
-            "method": "parallel_tempering_bkl_delayed_acceptance_majorana_qmc",
+            "method": (
+                "parallel_tempering_bkl_delayed_acceptance_majorana_qmc"
+                if backend_used.startswith("cpp20")
+                else "parallel_tempering_single_bond_metropolis_majorana_qmc"
+            ),
             "n_therm_sweeps": obs.get("n_therm_sweeps"),
             "n_meas_sweeps": obs.get("n_meas_sweeps"),
             "n_temperature_replicas": len(obs.get("temperatures", [])),
-            "jackknife_bins": 10,
+            "jackknife_bins": min(10, int(obs.get("n_meas_sweeps") or 0)),
         }
     else:
         conv_crit = {"method": "exact_polynomial_reduction", "tol": 0.0}
 
     stat_err: Dict[str, Any] | None = None
     if chosen == "majorana_qmc":
-        cv_errs = [float(x) for x in (obs.get("specific_heat_err") or []) if x is not None]
-        sw_rates = [float(x) for x in (obs.get("swap_acceptance_rate") or []) if x is not None]
+        def _finite(key: str) -> List[float]:
+            return [float(x) for x in (obs.get(key) or []) if x is not None and math.isfinite(float(x))]
+
+        cv_errs = _finite("specific_heat_err")
+        e_errs = _finite("energy_err")
+        sw_rates = _finite("swap_acceptance_rate")
+        acc_rates = _finite("acceptance_rate")
         stat_err = {
-            "estimator": "10-bin_jackknife",
+            "estimator": "binned_jackknife",
+            "max_energy_err_per_spin": round(max(e_errs), 8) if e_errs else None,
             "max_specific_heat_err": round(max(cv_errs), 8) if cv_errs else None,
             "min_replica_swap_acceptance_rate": round(min(sw_rates), 6) if sw_rates else None,
+            "min_single_flip_acceptance_rate": round(min(acc_rates), 6) if acc_rates else None,
         }
+        sampling_warnings: List[str] = []
+        if acc_rates and min(acc_rates) < 0.01:
+            sampling_warnings.append(
+                "Single-flip acceptance is below 1% at the lowest temperature(s): the chain may stay trapped in its initial flux sector, "
+                "a bias the Jackknife errors do not show. Compare the low-T energy with `free_majorana` or `ed`, and add intermediate "
+                "temperatures or sweeps."
+            )
+        if sw_rates and min(sw_rates) < 0.05:
+            sampling_warnings.append(
+                "Replica-exchange acceptance is below 5% for at least one adjacent temperature pair: the temperature grid is too sparse "
+                "for parallel tempering to equilibrate the cold replicas."
+            )
+        stat_err["sampling_warnings"] = sampling_warnings
 
     certificate: Dict[str, Any] = {
         "hermitian_verified": True,
@@ -1697,6 +1731,16 @@ def run_experiment(
     }
     if chosen == "majorana_qmc" and "min_swap_rate" in obs and obs["min_swap_rate"] is not None:
         certificate["qmc_min_replica_swap_rate"] = obs["min_swap_rate"]
+    if chosen == "ed":
+        gap_val = obs.get("gap")
+        degenerate = None if gap_val is None else bool(abs(float(gap_val)) < 1e-8)
+        certificate["ground_state_degenerate"] = degenerate
+        if degenerate:
+            certificate["degeneracy_warning"] = (
+                "The lowest two eigenvalues coincide (gap < 1e-8): the returned state is one vector of a degenerate manifold selected by "
+                "the Lanczos start vector, so observables that are not fixed by the energy (<W_p>, entanglement entropies, structure "
+                "factors, magic) are not unique."
+            )
 
     return {
         "eligible": True,

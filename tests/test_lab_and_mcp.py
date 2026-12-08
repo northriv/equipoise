@@ -134,6 +134,10 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         self.assertAlmostEqual(kd["K_dual"], 1.15, places=8)
         self.assertTrue(kd["commensurate_on_current_lattice"])
         self.assertTrue(any("l2 = 2" in w for w in ana_kh["geometry_warnings"]))
+        # A short periodic l1 is flagged too, and small tori carry the degeneracy note
+        ana_23 = analyze_model(SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=3, boundary="torus", K=1.0))
+        self.assertTrue(any("l1 = 2" in w for w in ana_23["geometry_warnings"]))
+        self.assertTrue(any("Small torus" in w for w in ana_23["geometry_warnings"]))
 
         # 3. Odd-length SU(2) Heisenberg chain at B=0: SU(2) + Kramers doublet guarantee
         odd_chain = SpinModelSpec(family="heisenberg_xyz_chain", num_spins=7, boundary="open", Jx=1.0, Jy=1.0, Jz=1.0)
@@ -201,7 +205,20 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         self.assertAlmostEqual(r_maj["observables"]["energy_per_spin"], r_ed["observables"]["energy_per_spin"], places=9)
         r_qmc = run_experiment(kit, solver="majorana_qmc", temperatures=[0.05, 0.5, 2.0], n_sweeps=40, seed=7)
         self.assertEqual(len(r_qmc["observables"]["temperatures"]), 3)
-        self.assertGreater(r_qmc["observables"]["mean_flux"][0], r_qmc["observables"]["mean_flux"][-1])
+        # Energy rises monotonically with T by far more than the statistical error; <W_p> on this 2x3 torus is
+        # not a robust discriminator (degenerate flux sectors, T = 0.05 above the flux-ordering scale).
+        e_qmc = r_qmc["observables"]["energy_per_spin"]
+        self.assertLess(e_qmc[0], e_qmc[1])
+        self.assertLess(e_qmc[1], e_qmc[2])
+        self.assertLess(abs(e_qmc[0] - r_ed["observables"]["energy_per_spin"]), 0.02)
+        qmc_stat = r_qmc["certificate"]["statistical_error"]
+        self.assertIsNotNone(qmc_stat["max_specific_heat_err"])
+        self.assertIsNotNone(qmc_stat["max_energy_err_per_spin"])
+        self.assertIsNotNone(qmc_stat["min_replica_swap_acceptance_rate"])
+        self.assertIsNone(r_ed["certificate"]["ground_state_degenerate"])  # gap not computed above
+        cert_gap = run_experiment(kit, solver="ed", compute_gap=True)["certificate"]
+        self.assertTrue(cert_gap["ground_state_degenerate"])
+        self.assertIn("degeneracy_warning", cert_gap)
         qmc_cert = r_qmc["certificate"]
         self.assertIn("hamiltonian_formula", qmc_cert)
         self.assertIn("convergence_criteria", qmc_cert)
