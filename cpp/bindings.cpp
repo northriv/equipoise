@@ -17,6 +17,7 @@
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
+#include "impurity_eigen.hpp"
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
@@ -183,6 +184,14 @@ py::dict spin1_obs_to_py_dict(const Spin1ObservablesCpp& r) {
     d["staggered_zz_corr"] = r.staggered_zz_corr;
     d["staggered_zz_bulk"] = r.staggered_zz_bulk;
     d["spin_dot_corr"] = r.spin_dot_corr;
+    d["vacancy_sites"] = py::list();
+    d["local_s2_profile"] = r.local_s2_profile;
+    d["block_lengths"] = r.block_lengths;
+    d["block_s2_profile"] = r.block_s2_profile;
+    d["block_sz2_profile"] = r.block_sz2_profile;
+    if (r.has_aklt_block_s2) {
+        d["aklt_block_s2_asymptotic"] = r.aklt_block_s2_asymptotic;
+    }
     if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
     if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
     d["max_bond_dim_used"] = r.max_bond_dim_used;
@@ -262,6 +271,84 @@ py::dict boson_obs_to_py_dict(const BosonObservablesCpp& r) {
     d["max_bond_dim_used"] = r.max_bond_dim_used;
     d["chi_max"] = r.chi_max;
     d["phase_diagnosis"] = r.phase_diagnosis;
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
+}
+
+py::dict impurity_obs_to_py_dict(const ImpurityObservablesCpp& r) {
+    py::dict d;
+    d["energy"] = r.energy;
+    d["energy_per_site"] = r.energy_per_site;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_variance"] = r.energy_variance;
+    d["gap"] = std::isnan(r.gap) ? py::none() : py::cast(r.gap);
+    d["spin_gap"] = std::isnan(r.spin_gap) ? py::none() : py::cast(r.spin_gap);
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["max_entropy"] = r.max_entropy;
+    d["impurity_entanglement_entropy"] = r.impurity_entanglement_entropy;
+    if (!r.impurity_schmidt_spectrum.empty()) d["impurity_schmidt_spectrum"] = r.impurity_schmidt_spectrum;
+    if (!r.entanglement_spectrum.empty()) d["entanglement_spectrum"] = r.entanglement_spectrum;
+    if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
+    if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
+    d["fermion_parity"] = r.fermion_parity;
+    d["fermion_parity_error"] = r.fermion_parity_error;
+    d["n_up_expectation"] = r.n_up_expectation;
+    d["n_down_expectation"] = r.n_down_expectation;
+    d["n_elec_expectation"] = r.n_elec_expectation;
+    d["particle_number_variance"] = r.particle_number_variance;
+    d["sector_dimension"] = r.sector_dimension;
+    if (!r.clifford_coset_space.empty()) {
+        d["num_clifford_gates"] = r.num_clifford_gates;
+        d["disentangle_moves"] = r.disentangle_moves;
+        d["max_bond_dim_used"] = r.max_bond_dim_used;
+        d["clifford_coset_space"] = r.clifford_coset_space;
+    }
+    d["hybridization_gamma0"] = r.hybridization_gamma0;
+    d["eps_f"] = r.eps_f;
+    d["impurity_occupancy"] = r.impurity_occupancy;
+    d["impurity_double_occupancy"] = r.impurity_double_occupancy;
+    py::dict probs;
+    probs["empty"] = r.prob_empty;
+    probs["up"] = r.prob_up;
+    probs["down"] = r.prob_down;
+    probs["double"] = r.prob_double;
+    d["impurity_state_probabilities"] = probs;
+    d["impurity_s2"] = r.impurity_s2;
+    d["impurity_bath_singlet_sum"] = r.impurity_bath_singlet_sum;
+    d["total_spin_s2"] = r.total_spin_s2;
+    d["kondo_screening_half_radius"] =
+        std::isnan(r.kondo_screening_half_radius) ? py::none() : py::cast(r.kondo_screening_half_radius);
+    d["distances"] = r.distances;
+    d["block_lengths"] = r.block_lengths;
+    d["local_density"] = r.local_density;
+    d["local_sz"] = r.local_sz;
+    d["local_double_occupancy"] = r.local_double_occupancy;
+    d["local_s2_profile"] = r.local_s2_profile;
+    d["impurity_spin_corr"] = r.impurity_spin_corr;
+    d["cumulative_screening_s2"] = r.cumulative_screening_s2;
+    d["block_s2_profile"] = r.block_s2_profile;
+    d["block_sz2_profile"] = r.block_sz2_profile;
+    d["regime_diagnosis"] = r.regime_diagnosis;
+    if (r.has_spectral) {
+        d["spectral_eta"] = r.spectral_eta;
+        d["omega_grid"] = r.omega_grid;
+        d["spectral_A_imp"] = r.spectral_A_imp;
+        d["spectral_A_up"] = r.spectral_A_up;
+        d["spectral_A_down"] = r.spectral_A_down;
+        d["greens_re_imp"] = r.greens_re_imp;
+        d["greens_im_imp"] = r.greens_im_imp;
+        d["spectral_weight_sum"] = r.spectral_weight_sum;
+        d["spectral_first_moment"] = r.spectral_first_moment;
+        d["spectral_first_moment_exact"] = r.spectral_first_moment_exact;
+        d["spectral_first_moment_error"] = r.spectral_first_moment_error;
+        d["kondo_peak_A0"] = r.kondo_peak_A0;
+        d["kondo_low_energy_window"] = r.kondo_low_energy_window;
+        d["kondo_low_energy_weight"] = r.kondo_low_energy_weight;
+        d["hubbard_satellite_omega_pos"] =
+            std::isnan(r.hubbard_satellite_omega_pos) ? py::none() : py::cast(r.hubbard_satellite_omega_pos);
+        d["hubbard_satellite_A_max"] =
+            std::isnan(r.hubbard_satellite_A_max) ? py::none() : py::cast(r.hubbard_satellite_A_max);
+    }
     d["elapsed_s"] = r.elapsed_s;
     return d;
 }
@@ -1931,6 +2018,212 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("u1_penalty_weight") = 24.0,
             py::arg("lanczos_iter") = 28,
             py::arg("tol") = 1e-10,
+            py::arg("seed") = 42ULL
+        );
+
+    // 11. 1D Single-Impurity Anderson / Kondo Model (Kronecker Lanczos ED + Continued-Fraction G_f^R + 12-Coset CAMPS)
+    py::class_<AndersonImpurityCpp, std::shared_ptr<AndersonImpurityCpp>>(m, "AndersonImpurityCpp")
+        .def(
+            py::init([](
+                int n_sites,
+                bool periodic_bath,
+                double t,
+                double V_hyb,
+                double U,
+                double eps_f,
+                double U_bath,
+                double mu_bath,
+                double hz_imp,
+                int n_up,
+                int n_down
+            ) {
+                return kame_make_shared<AndersonImpurityCpp>(
+                    n_sites, periodic_bath, t, V_hyb, U, eps_f, U_bath, mu_bath, hz_imp, n_up, n_down
+                );
+            }),
+            py::arg("n_sites") = 8,
+            py::arg("periodic_bath") = false,
+            py::arg("t") = 1.0,
+            py::arg("V_hyb") = 0.5,
+            py::arg("U") = 4.0,
+            py::arg("eps_f") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("U_bath") = 0.0,
+            py::arg("mu_bath") = 0.0,
+            py::arg("hz_imp") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1
+        )
+        .def_property_readonly("n_sites", &AndersonImpurityCpp::n_sites)
+        .def_property_readonly("n_bath", &AndersonImpurityCpp::n_bath)
+        .def_property_readonly("periodic_bath", &AndersonImpurityCpp::periodic_bath)
+        .def_property_readonly("num_modes", &AndersonImpurityCpp::num_modes)
+        .def_property_readonly("n_up", &AndersonImpurityCpp::n_up)
+        .def_property_readonly("n_down", &AndersonImpurityCpp::n_down)
+        .def_property_readonly("n_elec", &AndersonImpurityCpp::n_elec)
+        .def_property_readonly("sector_dimension", &AndersonImpurityCpp::sector_dimension)
+        .def_property_readonly("target_fermion_parity", &AndersonImpurityCpp::target_fermion_parity)
+        .def_property_readonly("hybridization_gamma0", &AndersonImpurityCpp::hybridization_gamma0)
+        .def(
+            "exact_sector_ed",
+            [](
+                const AndersonImpurityCpp& self,
+                bool compute_gap,
+                bool compute_spectral,
+                double omega_min,
+                double omega_max,
+                int num_omega,
+                double eta,
+                int lanczos_poles,
+                int max_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                ImpurityObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(
+                        compute_gap, compute_spectral, omega_min, omega_max,
+                        num_omega, eta, lanczos_poles, max_iter, tol, seed
+                    );
+                }
+                return impurity_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_spectral") = true,
+            py::arg("omega_min") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("omega_max") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("num_omega") = 241,
+            py::arg("eta") = 0.12,
+            py::arg("lanczos_poles") = 80,
+            py::arg("max_iter") = 160,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](
+                const AndersonImpurityCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials,
+                bool compute_variance
+            ) {
+                ImpurityObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter,
+                        tol, seed, n_trials, compute_variance
+                    );
+                }
+                return impurity_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2,
+            py::arg("compute_variance") = true
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int n_sites,
+                bool periodic_bath,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_t,
+                double base_V_hyb,
+                double base_U,
+                double base_eps_f,
+                bool symmetric_eps_f,
+                double base_U_bath,
+                double base_mu_bath,
+                double base_hz_imp,
+                int n_up,
+                int n_down,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                uint64_t seed
+            ) {
+                std::vector<ImpurityObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) = AndersonImpurityCpp::scan_parameter_stm(
+                        n_sites, periodic_bath, param_name, values,
+                        base_t, base_V_hyb, base_U, base_eps_f, symmetric_eps_f,
+                        base_U_bath, base_mu_bath, base_hz_imp, n_up, n_down,
+                        chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter,
+                        tol, n_trials, coop_rounds, compute_variance, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), variances(n_pts), imp_s2s(n_pts), sing_sums(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    variances(i) = ri.energy_variance;
+                    imp_s2s(i) = ri.impurity_s2;
+                    sing_sums(i) = ri.impurity_bath_singlet_sum;
+                    py_res.append(impurity_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["energy_variances"] = variances;
+                out["impurity_s2s"] = imp_s2s;
+                out["impurity_bath_singlet_sums"] = sing_sums;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("n_sites") = 8,
+            py::arg("periodic_bath") = false,
+            py::arg("param_name") = "U",
+            py::arg("values"),
+            py::arg("base_t") = 1.0,
+            py::arg("base_V_hyb") = 0.5,
+            py::arg("base_U") = 4.0,
+            py::arg("base_eps_f") = -2.0,
+            py::arg("symmetric_eps_f") = false,
+            py::arg("base_U_bath") = 0.0,
+            py::arg("base_mu_bath") = 0.0,
+            py::arg("base_hz_imp") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1,
+            py::arg("chi_max") = 20,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
             py::arg("seed") = 42ULL
         );
 }

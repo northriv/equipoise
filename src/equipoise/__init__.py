@@ -24,6 +24,14 @@ from .fermion import (
     fermion_monomial_hermitian_pauli_terms,
     run_fermionic_camps,
 )
+from .impurity import (
+    SingleImpurityAndersonChain,
+    SpinHalfXXZChain,
+    compare_haldane_tll_kondo_s2_profiles,
+    render_haldane_tll_kondo_s2_html,
+    run_anderson_impurity_camps,
+    tll_cft_block_s2_reference,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -109,6 +117,12 @@ __all__ = [
     "run_spin1_mps",
     "BoseHubbardChain",
     "run_bose_hubbard_mps",
+    "SingleImpurityAndersonChain",
+    "SpinHalfXXZChain",
+    "run_anderson_impurity_camps",
+    "tll_cft_block_s2_reference",
+    "compare_haldane_tll_kondo_s2_profiles",
+    "render_haldane_tll_kondo_s2_html",
     "CL2_ENTANGLING_COSETS",
     "CL2_PARITY_EVEN_FERMION_COSETS",
     "CL2_U1_NUMBER_CONSERVING_COSETS",

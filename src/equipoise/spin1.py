@@ -835,6 +835,7 @@ class Spin1HaldaneChain:
         hz: float = 0.0,
         hx: float = 0.0,
         sz_target: int = 0,
+        vacancy_sites: Sequence[int] = (),
     ) -> None:
         if n_sites < 2:
             raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
@@ -847,8 +848,13 @@ class Spin1HaldaneChain:
         self.hz = float(hz)
         self.hx = float(hx)
         self.sz_target = int(sz_target)
-        if abs(self.sz_target) > self.n_sites:
-            raise ValueError(f"|sz_target| = {abs(self.sz_target)} exceeds max S_tot^z = {self.n_sites}")
+        self.vacancy_sites = tuple(sorted({int(v) for v in vacancy_sites}))
+        for v in self.vacancy_sites:
+            if v < 0 or v >= self.n_sites:
+                raise ValueError(f"vacancy site {v} out of range [0, {self.n_sites})")
+        n_active = self.n_sites - len(self.vacancy_sites)
+        if abs(self.sz_target) > max(0, n_active):
+            raise ValueError(f"|sz_target| = {abs(self.sz_target)} exceeds max active S_tot^z = {n_active}")
 
         self.local_space = LocalHilbertSpace.spin_1()
         self.spaces = tuple(self.local_space for _ in range(self.n_sites))
@@ -862,7 +868,7 @@ class Spin1HaldaneChain:
         return abs(self.hx) < 1e-14
 
     @property
-    def is_aklt_point(self) -> bool:
+    def is_aklt_coupling(self) -> bool:
         return (
             self.J > 0.0
             and abs(self.beta_bq - (1.0 / 3.0)) < 1e-11
@@ -871,13 +877,28 @@ class Spin1HaldaneChain:
             and abs(self.hx) < 1e-12
         )
 
+    @property
+    def is_aklt_point(self) -> bool:
+        return self.is_aklt_coupling and len(self.vacancy_sites) == 0
+
+    @property
+    def has_open_ends(self) -> bool:
+        return (not self.periodic) or (len(self.vacancy_sites) > 0)
+
+    def _vacancy_onsite_3x3(self) -> np.ndarray:
+        """Pins a non-magnetic S=0 vacancy site to dummy |m=0> with zero ground-state energy shift."""
+        pen = 1000.0 * max(1.0, abs(self.J), abs(self.D), abs(self.hz), abs(self.hx))
+        return pen * self.local_space.op("Sz2")
+
     def bonds(self) -> List[Tuple[int, int]]:
-        b = [(i, i + 1) for i in range(self.n_sites - 1)]
+        vac_set = set(self.vacancy_sites)
+        b = [(i, i + 1) for i in range(self.n_sites - 1) if i not in vac_set and (i + 1) not in vac_set]
         if self.periodic and self.n_sites > 2:
-            b.append((0, self.n_sites - 1))
+            if 0 not in vac_set and (self.n_sites - 1) not in vac_set:
+                b.append((0, self.n_sites - 1))
         elif self.periodic and self.n_sites == 2:
-            # 2-site periodic ring has 2 bonds (0, 1) and (1, 0) => 2 * h_{01}
-            b.append((0, 1))
+            if 0 not in vac_set and 1 not in vac_set:
+                b.append((0, 1))
         return b
 
     def bond_operator_9x9(self) -> np.ndarray:
@@ -899,7 +920,14 @@ class Spin1HaldaneChain:
 
     def build_mpo(self, *, u1_penalty_weight: float = 0.0, sz_sector: int | None = None) -> LocalOperatorMPO:
         h1_mat = self.onsite_operator_3x3()
-        onsite = {i: h1_mat for i in range(self.n_sites)} if float(np.linalg.norm(h1_mat)) > 0.0 else {}
+        vac_set = set(self.vacancy_sites)
+        vac_mat = self._vacancy_onsite_3x3()
+        onsite: Dict[int, np.ndarray] = {}
+        for i in range(self.n_sites):
+            if i in vac_set:
+                onsite[i] = vac_mat
+            elif float(np.linalg.norm(h1_mat)) > 0.0:
+                onsite[i] = h1_mat
         h2_mat = self.bond_operator_9x9()
         # Merge duplicate bonds (such as L = 2 periodic)
         bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
@@ -1018,6 +1046,18 @@ class Spin1HaldaneChain:
                     env_xx = step_op(env_xx, mps[j], None)
                     env_yy = step_op(env_yy, mps[j], None)
 
+        vac_set = set(self.vacancy_sites)
+        for v in vac_set:
+            local_sz[v] = 0.0
+            zz_mat[v, :] = 0.0
+            zz_mat[:, v] = 0.0
+            ss_mat[v, :] = 0.0
+            ss_mat[:, v] = 0.0
+            str_mat[v, :] = 0.0
+            str_mat[:, v] = 0.0
+        sz_tot = float(sum(local_sz))
+        edge_left = float(sum(local_sz[:half]))
+        edge_right = float(sum(local_sz[half:]))
         sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
         return self._package_correlation_summaries(
             local_sz=local_sz,
@@ -1080,21 +1120,55 @@ class Spin1HaldaneChain:
         # Bulk string order reference pair:
         #   - Periodic: antipodal separation (0, n // 2) averaged over all chord starts 0 .. n - 1 - n // 2
         #   - Open: interior bulk window (n // 4, n - 1 - n // 4) eliminating open Spin-1/2 edge modes
-        if self.periodic:
+        vac_set = set(self.vacancy_sites)
+        local_s2 = [0.0 if (i in vac_set) else 2.0 for i in range(n)]
+        start_site = ((self.vacancy_sites[0] + 1) % n) if self.vacancy_sites else 0
+        ordered_active = [
+            (start_site + k) % n for k in range(n) if ((start_site + k) % n) not in vac_set
+        ]
+        block_lengths = list(range(1, len(ordered_active) + 1))
+        is_clean_ring = self.periodic and not vac_set
+        block_s2: List[float] = []
+        block_sz2: List[float] = []
+        for r_len in block_lengths:
+            if is_clean_ring:
+                s2_acc = []
+                sz2_acc = []
+                for s0 in range(n):
+                    idx_b = [(s0 + k) % n for k in range(r_len)]
+                    s2_acc.append(float(np.sum(ss_mat[np.ix_(idx_b, idx_b)])))
+                    sz2_acc.append(float(np.sum(zz_mat[np.ix_(idx_b, idx_b)])))
+                block_s2.append(float(np.mean(s2_acc)))
+                block_sz2.append(float(np.mean(sz2_acc)))
+            else:
+                idx_b = ordered_active[:r_len]
+                block_s2.append(float(np.sum(ss_mat[np.ix_(idx_b, idx_b)])))
+                block_sz2.append(float(np.sum(zz_mat[np.ix_(idx_b, idx_b)])))
+
+        aklt_s2_asymp = (
+            [1.5 + 0.5 * ((-1.0 / 3.0) ** (r_len - 1)) for r_len in block_lengths]
+            if self.is_aklt_coupling
+            else None
+        )
+
+        if is_clean_ring:
             r_b = max(1, n // 2)
             i_b, j_b = 0, r_b
             str_bulk = float(np.mean([str_mat[i, i + r_b] for i in range(n - r_b)]))
             stag_zz_bulk = ((-1.0) ** r_b) * float(np.mean([zz_mat[i, i + r_b] for i in range(n - r_b)]))
-        else:
-            i_b = (n // 4) if n >= 6 else 0
-            j_b = (n - 1 - (n // 4)) if n >= 6 else (n - 1)
-            if j_b <= i_b:
-                i_b, j_b = 0, n - 1
+        elif ordered_active:
+            m_act = len(ordered_active)
+            i_b = ordered_active[(m_act // 4) if m_act >= 6 else 0]
+            j_b = ordered_active[(m_act - 1 - (m_act // 4)) if m_act >= 6 else (m_act - 1)]
             str_bulk = float(str_mat[i_b, j_b])
-            stag_zz_bulk = ((-1.0) ** (j_b - i_b)) * float(zz_mat[i_b, j_b])
+            stag_zz_bulk = ((-1.0) ** abs(j_b - i_b)) * float(zz_mat[i_b, j_b])
+        else:
+            i_b, j_b, str_bulk, stag_zz_bulk = 0, 0, 0.0, 0.0
 
-        return {
+        pkg: Dict[str, Any] = {
+            "vacancy_sites": list(self.vacancy_sites),
             "local_sz": [float(x) for x in local_sz],
+            "local_s2_profile": local_s2,
             "total_sz": sz_tot,
             "sz_variance": sz_var,
             "edge_spin_left": edge_left,
@@ -1107,7 +1181,13 @@ class Spin1HaldaneChain:
             "staggered_zz_corr": stag_zz_r,
             "staggered_zz_bulk": stag_zz_bulk,
             "spin_dot_corr": ss_r,
+            "block_lengths": block_lengths,
+            "block_s2_profile": block_s2,
+            "block_sz2_profile": block_sz2,
         }
+        if aklt_s2_asymp is not None:
+            pkg["aklt_block_s2_asymptotic"] = aklt_s2_asymp
+        return pkg
 
     # ------------------------------------------------------------------
     # Bipartite Block-Structured U(1) Canonical Sector Lanczos ED
@@ -1189,6 +1269,8 @@ class Spin1HaldaneChain:
 
         # Build half-chain operators H_A (on sites 0 .. n_a - 1), H_B (on sites n_a .. n - 1), and cross-cut bonds
         h1_mat = self.onsite_operator_3x3()
+        vac_set = set(self.vacancy_sites)
+        vac_mat = self._vacancy_onsite_3x3()
         h2_mat = self.bond_operator_9x9()
         bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
         for i, j in self.bonds():
@@ -1209,15 +1291,17 @@ class Spin1HaldaneChain:
             off_trans: List[Tuple[np.ndarray, np.ndarray, complex]] = []
             # 1-site terms
             for loc_p in range(n_sub):
+                g_site = site_offset + loc_p
+                cur_h1 = vac_mat if (g_site in vac_set) else h1_mat
                 s_cur = dig_sub[:, loc_p]
                 for s_val in range(3):
                     mask = s_cur == s_val
                     if np.any(mask):
-                        diag_sub[mask] += float(np.real(h1_mat[s_val, s_val]))
+                        diag_sub[mask] += float(np.real(cur_h1[s_val, s_val]))
                     for s_dst in range(3):
                         if s_dst == s_val:
                             continue
-                        amp = complex(h1_mat[s_dst, s_val])
+                        amp = complex(cur_h1[s_dst, s_val])
                         if abs(amp) > 1e-15:
                             src = np.nonzero(mask)[0]
                             if len(src) > 0:
@@ -1660,6 +1744,17 @@ class Spin1HaldaneChain:
         ss_mat = zz_mat + xy_mat
         for i in range(n):
             ss_mat[i, i] = 2.0
+        for v in self.vacancy_sites:
+            local_sz[v] = 0.0
+            zz_mat[v, :] = 0.0
+            zz_mat[:, v] = 0.0
+            ss_mat[v, :] = 0.0
+            ss_mat[:, v] = 0.0
+            str_mat[v, :] = 0.0
+            str_mat[:, v] = 0.0
+        sz_tot = float(sum(local_sz))
+        edge_left = float(sum(local_sz[: n // 2]))
+        edge_right = float(sum(local_sz[n // 2 :]))
         sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
 
         return self._package_correlation_summaries(
@@ -1719,12 +1814,12 @@ class Spin1HaldaneChain:
             and self.u1_sz_conserved
             and self.sz_target == 0
             and abs(self.hz) < 1e-14
-            and self.n_sites >= 2
+            and (self.n_sites - len(self.vacancy_sites)) >= 2
             and self.trinomial_sector_dim(self.n_sites, 1) <= 220_000
         ):
             sol1 = self._solve_bipartite_sector_lanczos(1, compute_intra_gap=False, seed=seed + 101)
             e_sz1 = float(sol1["energy"])
-            if self.periodic:
+            if not self.has_open_ends:
                 cand = [e_sz1 - e0]
                 if intra_gap is not None:
                     cand.append(intra_gap)
@@ -1736,18 +1831,17 @@ class Spin1HaldaneChain:
                 edge_spin_l_sz1 = float(obs1["edge_spin_left"])
                 edge_spin_r_sz1 = float(obs1["edge_spin_right"])
                 spt_spec_sz1 = sol1["entanglement_spectrum"]
-                if self.n_sites % 2 == 0:
+                if (self.n_sites - len(self.vacancy_sites)) % 2 == 0:
                     spt_doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
-                if self.n_sites >= 2 and self.trinomial_sector_dim(self.n_sites, 2) <= 220_000:
+                if (self.n_sites - len(self.vacancy_sites)) >= 2 and self.trinomial_sector_dim(self.n_sites, 2) <= 220_000:
                     sol2 = self._solve_bipartite_sector_lanczos(2, compute_intra_gap=False, seed=seed + 203)
                     haldane_gap = max(0.0, float(sol2["energy"]) - min(e0, e_sz1))
                 else:
                     haldane_gap = intra_gap
 
         aklt_e_diff: float | None = None
-        if self.is_aklt_point:
-            n_bonds = self.n_sites if self.periodic else (self.n_sites - 1)
-            e_aklt_exact = -(2.0 / 3.0) * self.J * float(n_bonds)
+        if self.is_aklt_coupling:
+            e_aklt_exact = -(2.0 / 3.0) * self.J * float(len(self.bonds()))
             aklt_e_diff = abs(e0 - e_aklt_exact)
 
         res: Dict[str, Any] = {
@@ -1758,7 +1852,7 @@ class Spin1HaldaneChain:
             "sector_dimension": int(sol0["sector_dimension"]),
             "energy": e0,
             "energy_per_spin": e0 / float(self.n_sites),
-            "energy_per_bond": e0 / float(len(self.bonds())),
+            "energy_per_bond": e0 / float(max(1, len(self.bonds()))),
             "energy_variance": float(sol0["energy_variance"]),
             "gap": haldane_gap,
             "haldane_gap": haldane_gap,
@@ -1845,17 +1939,20 @@ class Spin1HaldaneChain:
     def _build_dmrg_seed_mps_list(self, sz_sec: int | None) -> List[List[np.ndarray]]:
         """Builds physically informed AKLT-VBS, Neel, and Large-D seed MPS candidates."""
         seeds: List[List[np.ndarray]] = []
-        # 1. AKLT VBS seed in matching edge sector
+        # 1. AKLT VBS seed in matching edge sector (only when no site vacancies pin m = 0)
         edge_sec = 0 if (self.periodic or sz_sec is None or sz_sec == 0) else (1 if sz_sec > 0 else -1)
-        if sz_sec is None or abs(sz_sec) <= 1:
+        if not self.vacancy_sites and (sz_sec is None or abs(sz_sec) <= 1):
             seeds.append(aklt_exact_mps_tensors(self.n_sites, bc=self.bc, edge_sz_sector=edge_sec))
         # 2. Product state in target S_tot^z sector (Neel |+1, -1, +1, -1...> or Large-D |0, 0, ...>)
+        vac_set = set(self.vacancy_sites)
+        act_sites = [i for i in range(self.n_sites) if i not in vac_set]
         prod_states = [1 for _ in range(self.n_sites)]  # all |0> (Sz = 0)
         if sz_sec is None or sz_sec == 0:
-            # Staggered Neel (+1, -1, +1, -1, ...) for even prefix
-            neel = [0 if (i % 2 == 0) else 2 for i in range(self.n_sites)]
-            if self.n_sites % 2 == 1:
-                neel[-1] = 1
+            neel = [1 for _ in range(self.n_sites)]
+            for k_idx, s_i in enumerate(act_sites):
+                neel[s_i] = 0 if (k_idx % 2 == 0) else 2
+            if len(act_sites) % 2 == 1 and act_sites:
+                neel[act_sites[-1]] = 1
             for cfg in (prod_states, neel):
                 t_list = []
                 for s_idx in cfg:
@@ -1866,7 +1963,7 @@ class Spin1HaldaneChain:
         else:
             rem = int(sz_sec)
             cfg = [1 for _ in range(self.n_sites)]
-            for i in range(self.n_sites):
+            for i in act_sites:
                 if rem > 0:
                     cfg[i] = 0
                     rem -= 1
@@ -1958,7 +2055,7 @@ def run_spin1_mps(
             seed=seed + 101,
         )
         e_sz1 = float(dmrg1["energy"])
-        if model.periodic:
+        if not model.has_open_ends:
             haldane_gap = max(0.0, e_sz1 - e0)
         else:
             edge_splitting = abs(e_sz1 - e0)
@@ -1967,28 +2064,28 @@ def run_spin1_mps(
             edge_spin_l_sz1 = float(obs1["edge_spin_left"])
             edge_spin_r_sz1 = float(obs1["edge_spin_right"])
             spt_spec_sz1 = dmrg1["entanglement_spectrum"]
-            if model.n_sites % 2 == 0:
+            if (model.n_sites - len(model.vacancy_sites)) % 2 == 0:
                 doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
-            mpo_opt2 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=2)
-            dmrg2 = run_local_dmrg_mps(
-                mpo_opt2,
-                mpo_phys=mpo_phys,
-                chi_max=chi_max,
-                n_sweeps=n_sweeps,
-                seed_tensors_list=model._build_dmrg_seed_mps_list(2),
-                n_random_trials=max(1, int(n_trials)),
-                compute_variance=False,
-                seed=seed + 203,
-            )
-            haldane_gap = max(0.0, float(dmrg2["energy"]) - min(e0, e_sz1))
+            if (model.n_sites - len(model.vacancy_sites)) >= 2:
+                mpo_opt2 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=2)
+                dmrg2 = run_local_dmrg_mps(
+                    mpo_opt2,
+                    mpo_phys=mpo_phys,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    seed_tensors_list=model._build_dmrg_seed_mps_list(2),
+                    n_random_trials=max(1, int(n_trials)),
+                    compute_variance=False,
+                    seed=seed + 203,
+                )
+                haldane_gap = max(0.0, float(dmrg2["energy"]) - min(e0, e_sz1))
 
     aklt_e_diff: float | None = None
     aklt_fidelity: float | None = None
-    if model.is_aklt_point:
-        n_bonds = model.n_sites if model.periodic else (model.n_sites - 1)
-        e_aklt_exact = -(2.0 / 3.0) * model.J * float(n_bonds)
+    if model.is_aklt_coupling:
+        e_aklt_exact = -(2.0 / 3.0) * model.J * float(len(model.bonds()))
         aklt_e_diff = abs(e0 - e_aklt_exact)
-        if model.periodic or (model.u1_sz_conserved and model.sz_target in (+1, -1)):
+        if model.is_aklt_point and (model.periodic or (model.u1_sz_conserved and model.sz_target in (+1, -1))):
             edge_sec = 0 if model.periodic else model.sz_target
             aklt_ref = aklt_exact_mps_tensors(model.n_sites, bc=model.bc, edge_sz_sector=edge_sec)
             ov = abs(mps_inner_product(aklt_ref, mps0))
@@ -2001,7 +2098,7 @@ def run_spin1_mps(
         "bc": model.bc,
         "energy": e0,
         "energy_per_spin": e0 / float(model.n_sites),
-        "energy_per_bond": e0 / float(len(model.bonds())),
+        "energy_per_bond": e0 / float(max(1, len(model.bonds()))),
         "energy_variance": dmrg0["energy_variance"],
         "gap": haldane_gap,
         "haldane_gap": haldane_gap,

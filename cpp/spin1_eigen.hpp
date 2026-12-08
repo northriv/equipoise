@@ -83,6 +83,13 @@ struct Spin1ObservablesCpp {
     double staggered_zz_bulk = 0.0;
     Eigen::VectorXd spin_dot_corr;
 
+    std::vector<double> local_s2_profile;
+    std::vector<int> block_lengths;
+    Eigen::VectorXd block_s2_profile;
+    Eigen::VectorXd block_sz2_profile;
+    bool has_aklt_block_s2 = false;
+    Eigen::VectorXd aklt_block_s2_asymptotic;
+
     Eigen::VectorXd sweep_energies;
     Eigen::VectorXd bond_entropies;
     int max_bond_dim_used = 1;
@@ -2414,6 +2421,39 @@ private:
             obs.string_order_window = {ib, jb};
             obs.string_order_bulk = str_mat(ib, jb);
             obs.staggered_zz_bulk = (((jb - ib) & 1) ? -1.0 : 1.0) * zz_mat(ib, jb);
+        }
+
+        obs.local_s2_profile.assign(static_cast<size_t>(n), 2.0);
+        obs.block_lengths.resize(static_cast<size_t>(n));
+        obs.block_s2_profile = Eigen::VectorXd::Zero(n);
+        obs.block_sz2_profile = Eigen::VectorXd::Zero(n);
+        for (int r_len = 1; r_len <= n; ++r_len) {
+            obs.block_lengths[static_cast<size_t>(r_len - 1)] = r_len;
+            if (periodic_) {
+                double s2_acc = 0.0, sz2_acc = 0.0;
+                for (int s0 = 0; s0 < n; ++s0) {
+                    for (int a = 0; a < r_len; ++a) {
+                        const int ia = (s0 + a) % n;
+                        for (int b = 0; b < r_len; ++b) {
+                            const int ib_idx = (s0 + b) % n;
+                            s2_acc += ss_mat(ia, ib_idx);
+                            sz2_acc += zz_mat(ia, ib_idx);
+                        }
+                    }
+                }
+                obs.block_s2_profile(r_len - 1) = s2_acc / static_cast<double>(n);
+                obs.block_sz2_profile(r_len - 1) = sz2_acc / static_cast<double>(n);
+            } else {
+                obs.block_s2_profile(r_len - 1) = ss_mat.topLeftCorner(r_len, r_len).sum();
+                obs.block_sz2_profile(r_len - 1) = zz_mat.topLeftCorner(r_len, r_len).sum();
+            }
+        }
+        if (is_aklt_point()) {
+            obs.has_aklt_block_s2 = true;
+            obs.aklt_block_s2_asymptotic = Eigen::VectorXd::Zero(n);
+            for (int r_len = 1; r_len <= n; ++r_len) {
+                obs.aklt_block_s2_asymptotic(r_len - 1) = 1.5 + 0.5 * std::pow(-1.0 / 3.0, r_len - 1);
+            }
         }
     }
 };

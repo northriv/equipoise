@@ -799,6 +799,87 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(res_u[3]["phase_diagnosis"], "mott_insulator")
         self.assertGreater(float(res_u[0]["condensate_fraction"]), float(res_u[3]["condensate_fraction"]) + 0.45)
 
+    def test_anderson_impurity_greens_function_kondo_cloud_and_kamestm_parity(self):
+        from equipoise.impurity import SingleImpurityAndersonChain
+        from equipoise.spin1 import Spin1HaldaneChain
+
+        # 0. Spin-1 C++20 block <S^2>(R) & AKLT geometric asymptotic parity
+        py_ak8 = Spin1HaldaneChain(n_sites=8, bc="periodic", J=1.0, beta_bq=1.0 / 3.0)
+        cpp_ak8 = cpp.Spin1HaldaneCpp(8, True, 1.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0)
+        r_ak_py = py_ak8.exact_sector_ed(compute_gap=False)
+        r_ak_cpp = cpp_ak8.exact_sector_ed(compute_gap=False)
+        self.assertTrue(np.allclose(r_ak_cpp["block_s2_profile"], r_ak_py["block_s2_profile"], atol=1e-9))
+        self.assertTrue(np.allclose(r_ak_cpp["aklt_block_s2_asymptotic"], r_ak_py["aklt_block_s2_asymptotic"], atol=1e-12))
+
+        # 1. Exact Python <-> C++20 SIAM Sector ED + Continued-Fraction G_f^R(omega + i*eta) parity
+        configs = [
+            dict(n_sites=6, bc="open", t=1.0, V_hyb=0.5, U=0.0, eps_f=0.0, U_bath=0.0, mu_bath=0.0, hz_imp=0.0, n_up=3, n_down=3),
+            dict(n_sites=6, bc="open", t=1.0, V_hyb=0.5, U=6.0, eps_f=-3.0, U_bath=0.0, mu_bath=0.0, hz_imp=0.0, n_up=3, n_down=3),
+            dict(n_sites=6, bc="periodic", t=1.0, V_hyb=0.45, U=5.0, eps_f=-2.5, U_bath=1.5, mu_bath=0.75, hz_imp=0.0, n_up=3, n_down=3),
+            dict(n_sites=5, bc="open", t=1.0, V_hyb=0.6, U=4.0, eps_f=-0.5, U_bath=0.0, mu_bath=0.0, hz_imp=0.25, n_up=3, n_down=2),
+        ]
+        for cfg in configs:
+            m_py = SingleImpurityAndersonChain(**cfg)
+            r_py = m_py.exact_sector_ed(compute_gap=True, compute_spectral=True, num_omega=121, eta=0.10, lanczos_poles=300, use_cpp=False, seed=42)
+            r_cpp = m_py.exact_sector_ed(compute_gap=True, compute_spectral=True, num_omega=121, eta=0.10, lanczos_poles=300, use_cpp=True, seed=42)
+            for k_sc in (
+                "energy",
+                "gap",
+                "half_cut_entropy",
+                "impurity_entanglement_entropy",
+                "impurity_occupancy",
+                "impurity_double_occupancy",
+                "impurity_s2",
+                "impurity_bath_singlet_sum",
+                "total_spin_s2",
+                "spectral_weight_sum",
+                "spectral_first_moment",
+                "kondo_peak_A0",
+            ):
+                self.assertAlmostEqual(float(r_cpp[k_sc]), float(r_py[k_sc]), places=8, msg=f"{cfg} {k_sc}")
+            self.assertAlmostEqual(float(r_cpp["spectral_weight_sum"]), 1.0, places=12)
+            self.assertLess(float(r_cpp["spectral_first_moment_error"]), 1e-11)
+            self.assertEqual(r_cpp["regime_diagnosis"], r_py["regime_diagnosis"])
+            for k_vec in (
+                "local_density",
+                "local_s2_profile",
+                "impurity_spin_corr",
+                "cumulative_screening_s2",
+                "spectral_A_imp",
+                "greens_re_imp",
+                "greens_im_imp",
+            ):
+                self.assertTrue(np.allclose(r_cpp[k_vec], r_py[k_vec], atol=1e-9), msg=f"{cfg} {k_vec}")
+            if cfg["U"] == 0.0 and cfg["U_bath"] == 0.0:
+                self.assertLess(float(r_cpp["noninteracting_gf_max_error"]), 1e-11)
+
+        # 2. C++20 12-Coset Parity-Even (Z_2^F) Fermionic CAMPS vs Sector ED on L = 6 Kondo Impurity
+        cpp_k6 = cpp.AndersonImpurityCpp(6, False, 1.0, 0.5, 6.0, -3.0, 0.0, 0.0, 0.0, 3, 3)
+        ed_k6 = cpp_k6.exact_sector_ed(compute_gap=False, compute_spectral=False)
+        camps_k6 = cpp_k6.run_camps(chi_max=24, n_sweeps=8, mode=2, polish_sweeps=2, lanczos_iter=24, tol=1e-9, seed=42, n_trials=2, compute_variance=True)
+        self.assertAlmostEqual(float(camps_k6["energy_per_spin"]), float(ed_k6["energy_per_spin"]), delta=1.5e-3)
+        self.assertLess(float(camps_k6["fermion_parity_error"]), 1e-10)
+        self.assertAlmostEqual(float(camps_k6["impurity_s2"]), float(ed_k6["impurity_s2"]), delta=0.02)
+        self.assertLess(float(camps_k6["total_spin_s2"]), 0.05)
+
+        # 3. Lock-free kamestm cooperative U-scan across U = [0, 2, 5, 8] (symmetric eps_f = -U/2) on L = 8 (P = 16 modes)
+        u_vals = np.array([0.0, 2.0, 5.0, 8.0], dtype=np.float64)
+        stm0 = cpp.AndersonImpurityCpp.scan_parameter_stm(
+            n_sites=8, periodic_bath=False, param_name="U", values=u_vals,
+            base_t=1.0, base_V_hyb=0.5, base_U=0.0, base_eps_f=0.0, symmetric_eps_f=True,
+            chi_max=22, n_sweeps=7, mode=2, n_trials=2, coop_rounds=0, seed=42,
+        )
+        stm1 = cpp.AndersonImpurityCpp.scan_parameter_stm(
+            n_sites=8, periodic_bath=False, param_name="U", values=u_vals,
+            base_t=1.0, base_V_hyb=0.5, base_U=0.0, base_eps_f=0.0, symmetric_eps_f=True,
+            chi_max=22, n_sweeps=7, mode=2, n_trials=2, coop_rounds=1, seed=42,
+        )
+        self.assertGreaterEqual(int(stm1["stm_commits"]), 4)
+        self.assertTrue(np.all(stm1["energies"] <= stm0["energies"] + 1e-10))
+        self.assertAlmostEqual(float(stm1["impurity_s2s"][0]), 0.375, delta=0.02)
+        self.assertGreater(float(stm1["impurity_s2s"][3]), 0.68)
+        self.assertLess(float(stm1["impurity_bath_singlet_sums"][3]), -0.60)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

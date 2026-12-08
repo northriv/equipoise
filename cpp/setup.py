@@ -93,6 +93,7 @@ setup(
                 "camps_eigen.hpp",
                 "clifford_eigen.hpp",
                 "fermion_camps_eigen.hpp",
+                "impurity_eigen.hpp",
                 "jkgamma_eigen.hpp",
                 "kame_concurrency.hpp",
                 "kitaev_eigen.hpp",

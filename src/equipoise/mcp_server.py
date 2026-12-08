@@ -34,11 +34,11 @@ from .lab import (
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
+    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Single-Impurity Anderson / Kondo models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', or 'bose_hubbard_1d'.",
+            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', or 'anderson_impurity_1d'.",
         },
         "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
         "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
@@ -107,7 +107,14 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "sz_target": {"type": "integer", "description": "Target total S_tot^z sector for Spin-1 chain (default 0)."},
         "n_max": {"type": "integer", "description": "Bosonic Fock truncation n_max >= 1 (d = n_max + 1; 1 = hard-core XXZ/Tonks-Girardeau, default 3 for soft-core Bose-Hubbard)."},
         "n_bosons": {"type": "integer", "description": "Canonical total boson count N_bosons for bose_hubbard_1d (default: L for n_max>=2, L//2 for n_max=1)."},
-        "mu": {"type": "number", "description": "Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d."},
+        "mu": {"type": "number", "description": "Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d (or bath mu in anderson_impurity_1d)."},
+        "V_hyb": {"type": "number", "description": "Impurity-bath hybridization V_hyb for anderson_impurity_1d (default 0.5)."},
+        "eps_f": {"type": "number", "description": "Impurity level eps_f for anderson_impurity_1d (defaults to symmetric Kondo point -U/2)."},
+        "U_bath": {"type": "number", "description": "Conduction-bath Hubbard repulsion U_bath for an impurity in a 1D TLL bath (default 0.0)."},
+        "hz_imp": {"type": "number", "description": "Local impurity Zeeman field hz_imp in -hz_imp S_0^z."},
+        "vacancy_sites": {"type": "array", "items": {"type": "integer"}, "description": "Non-magnetic S=0 vacancy site indices for spin1_haldane_chain or heisenberg_xyz_chain."},
+        "impurity_site": {"type": "integer", "description": "Local potential impurity / vacancy site index for hubbard_1d, hubbard_2d, or tv_chain_1d."},
+        "V_imp": {"type": "number", "description": "Local potential impurity strength V_imp * n_{imp}."},
         "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
         "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
     },
@@ -117,7 +124,7 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List all 11 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
+        "description": "List all 12 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Single-Impurity Anderson / Kondo models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

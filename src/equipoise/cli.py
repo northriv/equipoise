@@ -35,6 +35,10 @@ def _parse_vec3(raw: str) -> List[float]:
     return parts
 
 
+def _parse_int_list(raw: str) -> List[int]:
+    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
 def _parse_float_list(raw: str) -> List[float]:
     parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
     if len(parts) < 2:
@@ -49,7 +53,7 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--l2", type=int, default=None, help="Lattice circumference l2 (default 3)")
     p.add_argument("--l3", type=int, default=None, help="3D lattice length l3 (default 2)")
     p.add_argument("--spins", type=int, default=None, help="Spin count P for 1D heisenberg_xyz_chain")
-    p.add_argument("--boundary", type=str, choices=["cylinder", "torus", "open"], default=None, help="Boundary preset: cylinder=(open,periodic), torus=(periodic,periodic), open=(open,open)")
+    p.add_argument("--boundary", type=str, choices=["cylinder", "torus", "periodic", "open"], default=None, help="Boundary preset: cylinder=(open,periodic), torus/periodic=(periodic,periodic), open=(open,open)")
     p.add_argument("--J", type=float, default=None, help="Isotropic Heisenberg exchange J (S = sigma/2)")
     p.add_argument("--K", type=float, default=None, help="Kitaev exchange K (K > 0 AFM, K < 0 FM; S = sigma/2)")
     p.add_argument("--Kx", type=float, default=None)
@@ -71,7 +75,7 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--B-cryst", type=_parse_vec3, default=None, help="Crystallographic field Ba,Bb,Bc*")
     p.add_argument("--g-ab", type=float, default=None, help="In-plane g-factor")
     p.add_argument("--g-c", type=float, default=None, help="Out-of-plane c* g-factor")
-    p.add_argument("--sites", type=int, default=None, help="Number of lattice sites L for 1D Hubbard / t-V models")
+    p.add_argument("--sites", "--n-sites", dest="sites", type=int, default=None, help="Number of lattice sites L for 1D chains / Anderson impurity models")
     p.add_argument("--t", type=float, default=None, help="Nearest-neighbor fermion hopping t (leg hopping in hubbard_2d)")
     p.add_argument("--t-perp", type=float, default=None, help="Transverse rung fermion hopping t_perp for hubbard_2d (defaults to t)")
     p.add_argument("--t-prime", type=float, default=None, help="Next-nearest-neighbor / plaquette diagonal fermion hopping t'")
@@ -86,7 +90,14 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--sz-target", type=int, default=None, help="Target total S_tot^z sector for Spin-1 chain (default 0)")
     p.add_argument("--n-max", type=int, default=None, help="Bosonic Fock truncation n_max >= 1 (d = n_max + 1; 1 = hard-core XXZ/Tonks-Girardeau, default 3)")
     p.add_argument("--n-bosons", type=int, default=None, help="Canonical total boson count N_bosons for bose_hubbard_1d (default: L for n_max>=2, L//2 for n_max=1)")
-    p.add_argument("--mu", type=float, default=None, help="Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d")
+    p.add_argument("--mu", type=float, default=None, help="Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d / bath mu in anderson_impurity_1d")
+    p.add_argument("--V-hyb", dest="V_hyb", type=float, default=None, help="Impurity-bath hybridization V_hyb for anderson_impurity_1d (default 0.5)")
+    p.add_argument("--eps-f", dest="eps_f", type=float, default=None, help="Impurity orbital level eps_f for anderson_impurity_1d (defaults to symmetric -U/2)")
+    p.add_argument("--U-bath", dest="U_bath", type=float, default=None, help="Conduction-bath Hubbard interaction U_bath for correlated TLL bath in anderson_impurity_1d")
+    p.add_argument("--hz-imp", dest="hz_imp", type=float, default=None, help="Local Zeeman field hz_imp on the impurity site in anderson_impurity_1d")
+    p.add_argument("--vacancy-sites", dest="vacancy_sites", type=_parse_int_list, default=None, help="Comma-separated non-magnetic vacancy site indices (e.g. 0) for spin1_haldane_chain / heisenberg_xyz_chain")
+    p.add_argument("--impurity-site", dest="impurity_site", type=int, default=None, help="Potential-impurity / vacancy site index for hubbard_1d, hubbard_2d, or tv_chain_1d")
+    p.add_argument("--V-imp", dest="V_imp", type=float, default=None, help="On-site impurity potential V_imp * n_{imp} (V_imp >> t models a non-magnetic site vacancy)")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -141,6 +152,13 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "n_max": args.n_max,
         "n_bosons": args.n_bosons,
         "mu": args.mu,
+        "V_hyb": args.V_hyb,
+        "eps_f": args.eps_f,
+        "U_bath": args.U_bath,
+        "hz_imp": args.hz_imp,
+        "vacancy_sites": args.vacancy_sites,
+        "impurity_site": args.impurity_site,
+        "V_imp": args.V_imp,
         "hz": args.hz,
         "hx": args.hx,
     }
@@ -392,6 +410,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  Luttinger K_LL  = {ob['luttinger_K_est']:.6f}{ka_str}")
             if ob.get("mott_charge_gap") is not None:
                 print(f"  Mott charge gap = {ob['mott_charge_gap']:.6f}")
+            if ob.get("impurity_s2") is not None:
+                print(
+                    f"  Impurity <S_f^2>= {ob['impurity_s2']:.6f}   "
+                    f"(sum <S_f.s_r> = {ob.get('impurity_bath_singlet_sum', 0.0):+.6f}, "
+                    f"S_imp = {ob.get('impurity_entanglement_entropy', 0.0):.5f}, "
+                    f"<n_f> = {ob.get('impurity_occupancy', 0.0):.5f})"
+                )
+            if ob.get("kondo_peak_A0") is not None:
+                print(
+                    f"  Spectral A_f(0) = {ob['kondo_peak_A0']:.6f}   "
+                    f"(int A(w)dw = {ob.get('spectral_weight_sum', 0.0):.8f}, "
+                    f"|d_mu1| = {ob.get('spectral_first_moment_error', 0.0):.2e}, "
+                    f"w_Hubbard+ = {ob.get('hubbard_satellite_omega_pos')})"
+                )
+            if ob.get("regime_diagnosis"):
+                print(f"  Impurity regime = {ob['regime_diagnosis']}")
             if ob.get("phase_diagnosis"):
                 print(f"  Phase diagnosis = {ob['phase_diagnosis']}")
             if ob.get("gap") is not None and ob.get("haldane_gap") is None and ob.get("mott_charge_gap") is None:
