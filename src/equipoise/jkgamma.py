@@ -441,16 +441,21 @@ class JKGammaJ3Honeycomb:
         self.positions = np.zeros((self.P, 2), dtype=np.float64)
         self.sign_neel = np.zeros(self.P, dtype=np.float64)
         self.sign_zigzag = np.zeros((3, self.P), dtype=np.float64)  # [0]=x-zz, [1]=y-zz, [2]=z-zz
+        self.sign_stripy = np.zeros((3, self.P), dtype=np.float64)  # [0]=x-st, [1]=y-st, [2]=z-st
         for r1 in range(self.l1):
             for r2 in range(self.l2):
                 cell_pos = r1 * self.A1_VEC + r2 * self.A2_VEC
                 for s in (0, 1):
                     q = self.site_index(r1, r2, s)
                     self.positions[q] = cell_pos + (self.DELTA_Z_VEC if s == 1 else 0.0)
-                    self.sign_neel[q] = 1.0 if s == 0 else -1.0
+                    sn = 1.0 if s == 0 else -1.0
+                    self.sign_neel[q] = sn
                     self.sign_zigzag[0, q] = -1.0 if (r1 & 1) else 1.0
                     self.sign_zigzag[1, q] = -1.0 if (r2 & 1) else 1.0
                     self.sign_zigzag[2, q] = -1.0 if ((r1 + r2 + s) & 1) else 1.0
+                    self.sign_stripy[0, q] = sn * self.sign_zigzag[0, q]
+                    self.sign_stripy[1, q] = sn * self.sign_zigzag[1, q]
+                    self.sign_stripy[2, q] = sn * self.sign_zigzag[2, q]
 
         self._h_table_cache: PauliSumTable | None = None
         self._h2_cache: Tuple[float, PauliSumTable] | None = None
@@ -580,8 +585,10 @@ class JKGammaJ3Honeycomb:
         spin_corr: np.ndarray,
         fluxes: np.ndarray,
         flux_corr: np.ndarray,
+        *,
+        spin_corr_axes: np.ndarray | None = None,
     ) -> Dict[str, object]:
-        """Computes Néel, 3-domain zigzag, Euclidean `S(q)` at high-symmetry points, and flux summaries."""
+        """Computes Néel, 3-domain zigzag, 3-domain stripy, FM, Euclidean `S(q)`, and flux summaries."""
         s_vec = np.asarray(local_spins, dtype=np.float64).reshape(self.P, 3)
         c_mat = np.asarray(spin_corr, dtype=np.float64).reshape(self.P, self.P)
         c_conn = c_mat - (s_vec @ s_vec.T)
@@ -597,6 +604,35 @@ class JKGammaJ3Honeycomb:
             [float(self.sign_zigzag[d] @ c_conn @ self.sign_zigzag[d]) / self.P for d in range(3)],
             dtype=np.float64,
         )
+        s_st = np.array(
+            [float(self.sign_stripy[d] @ c_mat @ self.sign_stripy[d]) / self.P for d in range(3)],
+            dtype=np.float64,
+        )
+        s_st_conn = np.array(
+            [float(self.sign_stripy[d] @ c_conn @ self.sign_stripy[d]) / self.P for d in range(3)],
+            dtype=np.float64,
+        )
+        s_fm = float(np.sum(c_mat)) / self.P
+        s_fm_conn = float(np.sum(c_conn)) / self.P
+        denom_bragg = float(max(1, self.P - 1))
+
+        zz_star_sq = sum(max(0.0, (float(s_zz[d]) - 0.75) / denom_bragg) for d in range(3))
+        st_star_sq = sum(max(0.0, (float(s_st[d]) - 0.75) / denom_bragg) for d in range(3))
+        if spin_corr_axes is not None:
+            c_ax = np.asarray(spin_corr_axes, dtype=np.float64).reshape(3, self.P, self.P)
+            s_zz_locked = sum(
+                float(self.sign_zigzag[d] @ c_ax[d] @ self.sign_zigzag[d]) / self.P for d in range(3)
+            )
+            s_st_locked = sum(
+                float(self.sign_stripy[d] @ c_ax[d] @ self.sign_stripy[d]) / self.P for d in range(3)
+            )
+            zz_bragg_sq = max(zz_star_sq, max(0.0, (s_zz_locked - 0.75) / denom_bragg))
+            st_bragg_sq = max(st_star_sq, max(0.0, (s_st_locked - 0.75) / denom_bragg))
+        else:
+            s_zz_locked = float(np.max(s_zz))
+            s_st_locked = float(np.max(s_st))
+            zz_bragg_sq = zz_star_sq
+            st_bragg_sq = st_star_sq
 
         # Literal Euclidean S(q) = (1/P) sum_{ij} exp(i q . (r_i - r_j)) <S_i . S_j>
         # High-symmetry BZ points: M1 = 0.5*b1, M2 = 0.5*b2, M3 = 0.5*(b1+b2), Gamma' = b1 + b2
@@ -644,11 +680,26 @@ class JKGammaJ3Honeycomb:
             "s_neel": s_neel,
             "s_neel_conn": s_neel_conn,
             "m_neel": math.sqrt(max(0.0, s_neel_conn) / self.P),
+            "m_neel_bragg": math.sqrt(max(0.0, (s_neel - 0.75) / denom_bragg)),
             "s_zigzag_xyz": s_zz,
             "s_zigzag_conn_xyz": s_zz_conn,
             "s_zigzag_max": float(np.max(s_zz)),
             "s_zigzag_conn_max": float(np.max(s_zz_conn)),
+            "s_zigzag_locked": s_zz_locked,
             "m_zigzag": math.sqrt(max(0.0, float(np.max(s_zz_conn))) / self.P),
+            "m_zigzag_bragg": math.sqrt(zz_bragg_sq),
+            "s_stripy_xyz": s_st,
+            "s_stripy_conn_xyz": s_st_conn,
+            "s_stripy_max": float(np.max(s_st)),
+            "s_stripy_conn_max": float(np.max(s_st_conn)),
+            "s_stripy_locked": s_st_locked,
+            "m_stripy": math.sqrt(max(0.0, float(np.max(s_st_conn))) / self.P),
+            "m_stripy_bragg": math.sqrt(st_bragg_sq),
+            "s_fm": s_fm,
+            "s_fm_conn": s_fm_conn,
+            "m_fm": math.sqrt(max(0.0, s_fm) / self.P),
+            "m_fm_conn": math.sqrt(max(0.0, s_fm_conn) / self.P),
+            "m_fm_bragg": math.sqrt(max(0.0, (s_fm - 0.75) / denom_bragg)),
             "sq_euclidean": sq_euclid,
             "sq_euclidean_conn": sq_euclid_conn,
             "plaquette_fluxes": fluxes,
@@ -841,11 +892,14 @@ class JKGammaJ3Honeycomb:
         s1_tab, ij_pairs, s2_tab = self.spin_observables_pauli_tables()
         s1_vals = eval_table_sv(s1_tab).reshape(self.P, 3)
         s2_vals = eval_table_sv(s2_tab).reshape(len(ij_pairs), 3)
-        c_mat = np.diag(np.full(self.P, 0.75, dtype=np.float64))
+        c_axes = np.zeros((3, self.P, self.P), dtype=np.float64)
+        for ax in range(3):
+            np.fill_diagonal(c_axes[ax], 0.25)
         for p_idx, (i, j) in enumerate(ij_pairs):
-            dot_ij = float(np.sum(s2_vals[p_idx]))
-            c_mat[i, j] = dot_ij
-            c_mat[j, i] = dot_ij
+            for ax in range(3):
+                c_axes[ax, i, j] = float(s2_vals[p_idx, ax])
+                c_axes[ax, j, i] = float(s2_vals[p_idx, ax])
+        c_mat = np.sum(c_axes, axis=0)
 
         w_tab = self.plaquette_pauli_table()
         fluxes = eval_table_sv(w_tab)
@@ -858,7 +912,7 @@ class JKGammaJ3Honeycomb:
                 f_mat[p1, p2] = f_vals[idx_f]
                 f_mat[p2, p1] = f_vals[idx_f]
 
-        corr_summary = self.summarize_correlations(s1_vals, c_mat, fluxes, f_mat)
+        corr_summary = self.summarize_correlations(s1_vals, c_mat, fluxes, f_mat, spin_corr_axes=c_axes)
 
         entropies = np.zeros(self.P - 1, dtype=np.float64)
         for cut in range(1, self.P):
@@ -923,6 +977,14 @@ class JKGammaJ3Honeycomb:
             phases = self.sign_zigzag[1].astype(np.complex128)
         elif pattern == "zigzag_z":
             phases = self.sign_zigzag[2].astype(np.complex128)
+        elif pattern == "stripy_x":
+            phases = self.sign_stripy[0].astype(np.complex128)
+        elif pattern == "stripy_y":
+            phases = self.sign_stripy[1].astype(np.complex128)
+        elif pattern == "stripy_z":
+            phases = self.sign_stripy[2].astype(np.complex128)
+        elif pattern == "fm":
+            phases = np.ones(self.P, dtype=np.complex128)
         elif pattern == "euclidean":
             if q_vec is None:
                 raise ValueError("q_vec must be provided when pattern == 'euclidean'")
@@ -1201,11 +1263,14 @@ def run_jkgamma_camps(
     s1_tab, ij_pairs, s2_tab = model.spin_observables_pauli_tables()
     s1_vals = best_solver.measure_pauli_table(s1_tab).reshape(model.P, 3)
     s2_vals = best_solver.measure_pauli_table(s2_tab).reshape(len(ij_pairs), 3)
-    c_mat = np.diag(np.full(model.P, 0.75, dtype=np.float64))
+    c_axes = np.zeros((3, model.P, model.P), dtype=np.float64)
+    for ax in range(3):
+        np.fill_diagonal(c_axes[ax], 0.25)
     for p_idx, (i, j) in enumerate(ij_pairs):
-        dot_ij = float(np.sum(s2_vals[p_idx]))
-        c_mat[i, j] = dot_ij
-        c_mat[j, i] = dot_ij
+        for ax in range(3):
+            c_axes[ax, i, j] = float(s2_vals[p_idx, ax])
+            c_axes[ax, j, i] = float(s2_vals[p_idx, ax])
+    c_mat = np.sum(c_axes, axis=0)
 
     fluxes = np.asarray(best_raw["plaquette_fluxes"], dtype=np.float64)
     n_p = len(fluxes)
@@ -1217,7 +1282,7 @@ def run_jkgamma_camps(
             f_mat[p1, p2] = f_vals[idx_f]
             f_mat[p2, p1] = f_vals[idx_f]
 
-    corr_summary = model.summarize_correlations(s1_vals, c_mat, fluxes, f_mat)
+    corr_summary = model.summarize_correlations(s1_vals, c_mat, fluxes, f_mat, spin_corr_axes=c_axes)
 
     variance = float("nan")
     if compute_variance:

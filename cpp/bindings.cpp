@@ -65,11 +65,24 @@ py::dict jkgamma_obs_to_py_dict(const JKGammaObservablesCpp& r) {
     d["s_neel"] = r.s_neel;
     d["s_neel_conn"] = r.s_neel_conn;
     d["m_neel"] = r.m_neel;
+    d["m_neel_bragg"] = r.m_neel_bragg;
     d["s_zigzag_xyz"] = r.s_zigzag_xyz;
     d["s_zigzag_conn_xyz"] = r.s_zigzag_conn_xyz;
     d["s_zigzag_max"] = r.s_zigzag_max;
     d["s_zigzag_conn_max"] = r.s_zigzag_conn_max;
     d["m_zigzag"] = r.m_zigzag;
+    d["m_zigzag_bragg"] = r.m_zigzag_bragg;
+    d["s_stripy_xyz"] = r.s_stripy_xyz;
+    d["s_stripy_conn_xyz"] = r.s_stripy_conn_xyz;
+    d["s_stripy_max"] = r.s_stripy_max;
+    d["s_stripy_conn_max"] = r.s_stripy_conn_max;
+    d["m_stripy"] = r.m_stripy;
+    d["m_stripy_bragg"] = r.m_stripy_bragg;
+    d["s_fm"] = r.s_fm;
+    d["s_fm_conn"] = r.s_fm_conn;
+    d["m_fm"] = r.m_fm;
+    d["m_fm_conn"] = r.m_fm_conn;
+    d["m_fm_bragg"] = r.m_fm_bragg;
     d["plaquette_fluxes"] = r.plaquette_fluxes;
     d["mean_flux"] = r.mean_flux;
     d["flux_corr"] = r.flux_corr;
@@ -1048,6 +1061,78 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("compute_gap") = false,
             py::arg("compute_magic") = false,
             py::arg("magic_samples") = 2048,
+            py::arg("seed") = 42ULL
+        )
+        .def_static(
+            "scan_jkh_grid_ed",
+            [](
+                int l1,
+                int l2,
+                const Eigen::Ref<const Eigen::VectorXd>& J_values,
+                const Eigen::Ref<const Eigen::VectorXd>& K_values,
+                const Eigen::Ref<const Eigen::VectorXd>& h_values,
+                const Eigen::Vector3d& field_dir,
+                double Gamma,
+                double J3,
+                const Eigen::Matrix3d& g_tensor,
+                double mu_b,
+                bool periodic_x,
+                bool periodic_y,
+                bool compute_gap,
+                int max_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                JKHGridEdResultCpp res;
+                {
+                    py::gil_scoped_release release;
+                    res = JKGammaJ3CampsCpp::scan_jkh_grid_ed(
+                        l1, l2, J_values, K_values, h_values, field_dir, Gamma, J3,
+                        g_tensor, mu_b, periodic_x, periodic_y, compute_gap, max_iter, tol, seed
+                    );
+                }
+                py::dict out;
+                out["J_values"] = Eigen::VectorXd(J_values);
+                out["K_values"] = Eigen::VectorXd(K_values);
+                out["h_values"] = Eigen::VectorXd(h_values);
+                out["energy_per_spin"] = res.energy_per_spin;
+                out["gap"] = res.gap;
+                out["mean_flux"] = res.mean_flux;
+                out["nn_flux_corr"] = res.nn_flux_corr;
+                out["mag_parallel"] = res.mag_parallel;
+                out["mag_c_star"] = res.mag_c_star;
+                out["m_neel"] = res.m_neel;
+                out["m_zigzag"] = res.m_zigzag;
+                out["m_stripy"] = res.m_stripy;
+                out["m_fm"] = res.m_fm;
+                out["m_fm_conn"] = res.m_fm_conn;
+                out["m_neel_bragg"] = res.m_neel_bragg;
+                out["m_zigzag_bragg"] = res.m_zigzag_bragg;
+                out["m_stripy_bragg"] = res.m_stripy_bragg;
+                out["m_fm_bragg"] = res.m_fm_bragg;
+                out["s_neel_conn"] = res.s_neel_conn;
+                out["s_zigzag_conn_max"] = res.s_zigzag_conn_max;
+                out["s_stripy_conn_max"] = res.s_stripy_conn_max;
+                out["s_fm_conn"] = res.s_fm_conn;
+                out["half_cut_entropy"] = res.half_cut_entropy;
+                out["wall_time_s"] = res.wall_time_s;
+                return out;
+            },
+            py::arg("l1") = 4,
+            py::arg("l2") = 2,
+            py::arg("J_values"),
+            py::arg("K_values"),
+            py::arg("h_values"),
+            py::arg("field_dir") = Eigen::Vector3d::Ones() / std::sqrt(3.0),
+            py::arg("Gamma") = 0.0,
+            py::arg("J3") = 0.0,
+            py::arg("g_tensor") = Eigen::Matrix3d::Identity(),
+            py::arg("mu_b") = 1.0,
+            py::arg("periodic_x") = true,
+            py::arg("periodic_y") = true,
+            py::arg("compute_gap") = true,
+            py::arg("max_iter") = 160,
+            py::arg("tol") = 1e-11,
             py::arg("seed") = 42ULL
         );
 }

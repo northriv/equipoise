@@ -431,8 +431,34 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertAlmostEqual(float(ed_py12["gap"]), float(ed_cpp12["gap"]), places=8)
         self.assertAlmostEqual(float(ed_py12["s_neel_conn"]), float(ed_cpp12["s_neel_conn"]), places=9)
         self.assertTrue(np.allclose(ed_py12["s_zigzag_conn_xyz"], ed_cpp12["s_zigzag_conn_xyz"], atol=1e-9))
+        self.assertTrue(np.allclose(ed_py12["s_stripy_conn_xyz"], ed_cpp12["s_stripy_conn_xyz"], atol=1e-9))
+        self.assertAlmostEqual(float(ed_py12["m_stripy_bragg"]), float(ed_cpp12["m_stripy_bragg"]), places=9)
+        self.assertAlmostEqual(float(ed_py12["m_fm_bragg"]), float(ed_cpp12["m_fm_bragg"]), places=9)
         self.assertAlmostEqual(float(ed_py12["mean_flux"]), float(ed_cpp12["mean_flux"]), places=9)
         self.assertAlmostEqual(float(ed_py12["nn_flux_corr"]), float(ed_cpp12["nn_flux_corr"]), places=9)
+
+        # Multi-core 3D (J, K, h) grid ED batch kernel parity & 4x2 Klein duality check
+        grid_ed = cpp.JKGammaJ3CampsCpp.scan_jkh_grid_ed(
+            l1=4,
+            l2=2,
+            J_values=np.array([-0.5, 0.5], dtype=np.float64),
+            K_values=np.array([-1.0, 0.0, 1.0], dtype=np.float64),
+            h_values=np.array([0.0, 0.25], dtype=np.float64),
+            periodic_x=True,
+            periodic_y=True,
+            compute_gap=True,
+            max_iter=160,
+            tol=1e-11,
+            seed=77,
+        )
+        # Index helper: (iJ * 3 + iK) * 2 + ih
+        # (-0.5, 0.0, h=0) [idx 2] <-> (+0.5, -1.0, h=0) [idx 6]: FM <-> Stripy Klein duality!
+        self.assertAlmostEqual(float(grid_ed["energy_per_spin"][2]), -0.1875, places=10)
+        self.assertAlmostEqual(float(grid_ed["energy_per_spin"][6]), -0.1875, places=10)
+        self.assertGreater(float(grid_ed["m_stripy_bragg"][6]), 0.28)
+        # (+0.5, 0.0, h=0) [idx 8] <-> (-0.5, +1.0, h=0) [idx 4]: Néel <-> Zigzag Klein duality!
+        self.assertAlmostEqual(float(grid_ed["energy_per_spin"][8]), float(grid_ed["energy_per_spin"][4]), places=9)
+        self.assertAlmostEqual(float(grid_ed["m_neel_bragg"][8]), float(grid_ed["m_zigzag_bragg"][4]), places=5)
 
         w_grid = np.linspace(0.0, 3.0, 61)
         dyn_py = py12.dynamical_structure_factor_ed(w_grid, pattern="neel", eta=0.06, ed_result=ed_py12)

@@ -138,11 +138,24 @@ struct JKGammaObservablesCpp {
     double s_neel = 0.0;
     double s_neel_conn = 0.0;
     double m_neel = 0.0;
+    double m_neel_bragg = 0.0;
     Eigen::Vector3d s_zigzag_xyz = Eigen::Vector3d::Zero();
     Eigen::Vector3d s_zigzag_conn_xyz = Eigen::Vector3d::Zero();
     double s_zigzag_max = 0.0;
     double s_zigzag_conn_max = 0.0;
     double m_zigzag = 0.0;
+    double m_zigzag_bragg = 0.0;
+    Eigen::Vector3d s_stripy_xyz = Eigen::Vector3d::Zero();
+    Eigen::Vector3d s_stripy_conn_xyz = Eigen::Vector3d::Zero();
+    double s_stripy_max = 0.0;
+    double s_stripy_conn_max = 0.0;
+    double m_stripy = 0.0;
+    double m_stripy_bragg = 0.0;
+    double s_fm = 0.0;
+    double s_fm_conn = 0.0;
+    double m_fm = 0.0;
+    double m_fm_conn = 0.0;
+    double m_fm_bragg = 0.0;
 
     Eigen::VectorXd plaquette_fluxes;  // (N_p) <W_p>
     double mean_flux = 1.0;
@@ -159,6 +172,30 @@ struct JKGammaObservablesCpp {
     int disentangle_moves = 0;
     int max_bond_dim_used = 1;
     double elapsed_s = 0.0;
+};
+
+struct JKHGridEdResultCpp {
+    Eigen::VectorXd energy_per_spin;
+    Eigen::VectorXd gap;
+    Eigen::VectorXd mean_flux;
+    Eigen::VectorXd nn_flux_corr;
+    Eigen::VectorXd mag_parallel;
+    Eigen::VectorXd mag_c_star;
+    Eigen::VectorXd m_neel;
+    Eigen::VectorXd m_zigzag;
+    Eigen::VectorXd m_stripy;
+    Eigen::VectorXd m_fm;
+    Eigen::VectorXd m_fm_conn;
+    Eigen::VectorXd m_neel_bragg;
+    Eigen::VectorXd m_zigzag_bragg;
+    Eigen::VectorXd m_stripy_bragg;
+    Eigen::VectorXd m_fm_bragg;
+    Eigen::VectorXd s_neel_conn;
+    Eigen::VectorXd s_zigzag_conn_max;
+    Eigen::VectorXd s_stripy_conn_max;
+    Eigen::VectorXd s_fm_conn;
+    Eigen::VectorXd half_cut_entropy;
+    double wall_time_s = 0.0;
 };
 
 class JKGammaJ3CampsCpp : public KamePooledObject {
@@ -347,10 +384,11 @@ public:
             }
         }
 
-        // 6. Real-space coordinates and Néel / 3-domain zigzag pattern vectors
+        // 6. Real-space coordinates and Néel / 3-domain zigzag / 3-domain stripy pattern vectors
         positions_.resize(P_, 2);
         sign_neel_.resize(P_);
         sign_zigzag_.resize(3, P_);
+        sign_stripy_.resize(3, P_);
         const Eigen::Vector2d a1(-0.5 * std::sqrt(3.0), -1.5);
         const Eigen::Vector2d a2(0.5 * std::sqrt(3.0), -1.5);
         const Eigen::Vector2d dz(0.0, 1.0);
@@ -361,10 +399,14 @@ public:
                     const int q = site_index(r1, r2, s);
                     const Eigen::Vector2d pos = (s == 1) ? Eigen::Vector2d(cell + dz) : cell;
                     positions_.row(q) = pos.transpose();
-                    sign_neel_(q) = (s == 0) ? 1.0 : -1.0;
+                    const double sn = (s == 0) ? 1.0 : -1.0;
+                    sign_neel_(q) = sn;
                     sign_zigzag_(0, q) = (r1 & 1) ? -1.0 : 1.0;
                     sign_zigzag_(1, q) = (r2 & 1) ? -1.0 : 1.0;
                     sign_zigzag_(2, q) = ((r1 + r2 + s) & 1) ? -1.0 : 1.0;
+                    sign_stripy_(0, q) = sn * sign_zigzag_(0, q);
+                    sign_stripy_(1, q) = sn * sign_zigzag_(1, q);
+                    sign_stripy_(2, q) = sn * sign_zigzag_(2, q);
                 }
             }
         }
@@ -412,7 +454,8 @@ public:
         bool compute_gap = true,
         int max_iter = 220,
         double tol = 1e-12,
-        uint64_t seed = 42ULL
+        uint64_t seed = 42ULL,
+        bool only_half_cut = false
     ) const {
         if (P_ > 18) {
             throw std::invalid_argument("exact_lanczos_ed requires P <= 18");
@@ -525,8 +568,10 @@ public:
             eval_tab_sv(plaq_pair_table_)
         );
 
-        obs.bond_entropies.resize(P_ - 1);
-        for (int cut = 1; cut < P_; ++cut) {
+        obs.bond_entropies = Eigen::VectorXd::Zero(P_ - 1);
+        const int cut_start = only_half_cut ? (P_ / 2) : 1;
+        const int cut_end = only_half_cut ? (P_ / 2) : (P_ - 1);
+        for (int cut = cut_start; cut <= cut_end; ++cut) {
             const int rows = 1 << cut;
             const int cols = 1 << (P_ - cut);
             Eigen::Map<const Eigen::Matrix<cd, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> mc(
@@ -606,6 +651,10 @@ public:
             phases = sign_neel_.cast<cd>();
         } else if (pattern_id >= 1 && pattern_id <= 3) {
             phases = sign_zigzag_.row(pattern_id - 1).transpose().cast<cd>();
+        } else if (pattern_id >= 5 && pattern_id <= 7) {
+            phases = sign_stripy_.row(pattern_id - 5).transpose().cast<cd>();
+        } else if (pattern_id == 8) {
+            phases = Eigen::VectorXcd::Ones(P_);
         } else {
             const Eigen::Vector2d qv(qx, qy);
             for (int q = 0; q < P_; ++q) {
@@ -976,6 +1025,122 @@ public:
         return {std::move(results), total_commits, total_coop, total_wall_s};
     }
 
+    // Multi-core lock-free work-stealing 3D (J, K, h) orthogonal grid scanner using exact 2^P Lanczos ED (P <= 18):
+    static JKHGridEdResultCpp scan_jkh_grid_ed(
+        int l1,
+        int l2,
+        const Eigen::Ref<const Eigen::VectorXd>& J_values,
+        const Eigen::Ref<const Eigen::VectorXd>& K_values,
+        const Eigen::Ref<const Eigen::VectorXd>& h_values,
+        const Eigen::Vector3d& field_dir,
+        double Gamma = 0.0,
+        double J3 = 0.0,
+        const Eigen::Matrix3d& g_tensor = Eigen::Matrix3d::Identity(),
+        double mu_b = 1.0,
+        bool periodic_x = true,
+        bool periodic_y = true,
+        bool compute_gap = true,
+        int max_iter = 160,
+        double tol = 1e-11,
+        uint64_t seed = 42ULL
+    ) {
+        const int p_tot = 2 * l1 * l2;
+        if (l1 < 2 || l2 < 2 || p_tot > 18) {
+            throw std::invalid_argument("scan_jkh_grid_ed requires l1, l2 >= 2 and P = 2*l1*l2 <= 18");
+        }
+        const int n_j = static_cast<int>(J_values.size());
+        const int n_k = static_cast<int>(K_values.size());
+        const int n_h = static_cast<int>(h_values.size());
+        if (n_j < 1 || n_k < 1 || n_h < 1) {
+            throw std::invalid_argument("J_values, K_values, and h_values must all be non-empty");
+        }
+        const int n_tot = n_j * n_k * n_h;
+        Eigen::Vector3d u_dir = field_dir;
+        if (u_dir.norm() > 1e-15) {
+            u_dir.normalize();
+        } else {
+            u_dir = Eigen::Vector3d::Ones() / std::sqrt(3.0);
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        JKHGridEdResultCpp out;
+        out.energy_per_spin.resize(n_tot);
+        out.gap.resize(n_tot);
+        out.mean_flux.resize(n_tot);
+        out.nn_flux_corr.resize(n_tot);
+        out.mag_parallel.resize(n_tot);
+        out.mag_c_star.resize(n_tot);
+        out.m_neel.resize(n_tot);
+        out.m_zigzag.resize(n_tot);
+        out.m_stripy.resize(n_tot);
+        out.m_fm.resize(n_tot);
+        out.m_fm_conn.resize(n_tot);
+        out.m_neel_bragg.resize(n_tot);
+        out.m_zigzag_bragg.resize(n_tot);
+        out.m_stripy_bragg.resize(n_tot);
+        out.m_fm_bragg.resize(n_tot);
+        out.s_neel_conn.resize(n_tot);
+        out.s_zigzag_conn_max.resize(n_tot);
+        out.s_stripy_conn_max.resize(n_tot);
+        out.s_fm_conn.resize(n_tot);
+        out.half_cut_entropy.resize(n_tot);
+
+        std::atomic<int> next_idx{0};
+        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const int n_workers = std::min(n_tot, static_cast<int>(std::min(hw, 24U)));
+
+        auto worker = [&]() {
+            while (true) {
+                const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n_tot) break;
+                const int ih = idx % n_h;
+                const int tmp = idx / n_h;
+                const int ik = tmp % n_k;
+                const int ij = tmp / n_k;
+
+                const double j_v = J_values(ij);
+                const double k_v = K_values(ik);
+                const double h_v = h_values(ih);
+                const Eigen::Vector3d b_vec = h_v * u_dir;
+
+                JKGammaJ3CampsCpp mdl(
+                    l1, l2, j_v, k_v, Gamma, J3, b_vec, g_tensor, mu_b, periodic_x, periodic_y
+                );
+                const JKGammaObservablesCpp obs = mdl.exact_lanczos_ed(
+                    compute_gap, max_iter, tol, seed + 131ULL * static_cast<uint64_t>(idx), true
+                );
+
+                out.energy_per_spin(idx) = obs.energy_per_spin;
+                out.gap(idx) = obs.gap;
+                out.mean_flux(idx) = obs.mean_flux;
+                out.nn_flux_corr(idx) = obs.nn_flux_corr;
+                out.mag_parallel(idx) = obs.mag_parallel;
+                out.mag_c_star(idx) = obs.mag_c_star;
+                out.m_neel(idx) = obs.m_neel;
+                out.m_zigzag(idx) = obs.m_zigzag;
+                out.m_stripy(idx) = obs.m_stripy;
+                out.m_fm(idx) = obs.m_fm;
+                out.m_fm_conn(idx) = obs.m_fm_conn;
+                out.m_neel_bragg(idx) = obs.m_neel_bragg;
+                out.m_zigzag_bragg(idx) = obs.m_zigzag_bragg;
+                out.m_stripy_bragg(idx) = obs.m_stripy_bragg;
+                out.m_fm_bragg(idx) = obs.m_fm_bragg;
+                out.s_neel_conn(idx) = obs.s_neel_conn;
+                out.s_zigzag_conn_max(idx) = obs.s_zigzag_conn_max;
+                out.s_stripy_conn_max(idx) = obs.s_stripy_conn_max;
+                out.s_fm_conn(idx) = obs.s_fm_conn;
+                out.half_cut_entropy(idx) = obs.half_cut_entropy;
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int w = 1; w < n_workers; ++w) pool.emplace_back(worker);
+        worker();
+        for (auto& th : pool) th.join();
+
+        out.wall_time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        return out;
+    }
+
 private:
     struct NnBond {
         int a;
@@ -1034,6 +1199,7 @@ private:
     Eigen::MatrixXd positions_;
     Eigen::VectorXd sign_neel_;
     Eigen::MatrixXd sign_zigzag_;
+    Eigen::MatrixXd sign_stripy_;
 
     void ensure_h2_built_(bool needed) const {
         if (!needed || h2_ready_) return;
@@ -1356,31 +1522,69 @@ private:
         obs.mag_parallel = (b_norm > 1e-15) ? (obs.magnetization.dot(B_field_) / b_norm) : 0.0;
         obs.mag_c_star = (obs.magnetization(0) + obs.magnetization(1) + obs.magnetization(2)) / std::sqrt(3.0);
 
+        std::array<Eigen::MatrixXd, 3> c_axes;
+        for (int ax = 0; ax < 3; ++ax) {
+            c_axes[ax] = Eigen::MatrixXd::Zero(P_, P_);
+            for (int q = 0; q < P_; ++q) c_axes[ax](q, q) = 0.25;
+        }
         obs.spin_corr = Eigen::MatrixXd::Zero(P_, P_);
         for (int q = 0; q < P_; ++q) obs.spin_corr(q, q) = 0.75;
         for (size_t idx = 0; idx < ij_pairs_.size(); ++idx) {
             const auto [i, j] = ij_pairs_[idx];
-            const double dot_ij = s2_vals(static_cast<int>(3 * idx + 0)) +
-                                  s2_vals(static_cast<int>(3 * idx + 1)) +
-                                  s2_vals(static_cast<int>(3 * idx + 2));
+            const double cx = s2_vals(static_cast<int>(3 * idx + 0));
+            const double cy = s2_vals(static_cast<int>(3 * idx + 1));
+            const double cz = s2_vals(static_cast<int>(3 * idx + 2));
+            c_axes[0](i, j) = cx;
+            c_axes[0](j, i) = cx;
+            c_axes[1](i, j) = cy;
+            c_axes[1](j, i) = cy;
+            c_axes[2](i, j) = cz;
+            c_axes[2](j, i) = cz;
+            const double dot_ij = cx + cy + cz;
             obs.spin_corr(i, j) = dot_ij;
             obs.spin_corr(j, i) = dot_ij;
         }
         obs.spin_corr_conn = obs.spin_corr - (obs.local_spins * obs.local_spins.transpose());
 
         const double inv_p = 1.0 / static_cast<double>(P_);
+        const double inv_bragg = 1.0 / static_cast<double>(std::max(1, P_ - 1));
         obs.s_neel = sign_neel_.dot(obs.spin_corr * sign_neel_) * inv_p;
         obs.s_neel_conn = sign_neel_.dot(obs.spin_corr_conn * sign_neel_) * inv_p;
         obs.m_neel = std::sqrt(std::max(0.0, obs.s_neel_conn) * inv_p);
+        obs.m_neel_bragg = std::sqrt(std::max(0.0, (obs.s_neel - 0.75) * inv_bragg));
 
+        double s_zz_locked = 0.0;
+        double s_st_locked = 0.0;
+        double zz_star_sq = 0.0;
+        double st_star_sq = 0.0;
         for (int d = 0; d < 3; ++d) {
             const Eigen::VectorXd sz = sign_zigzag_.row(d).transpose();
             obs.s_zigzag_xyz(d) = sz.dot(obs.spin_corr * sz) * inv_p;
             obs.s_zigzag_conn_xyz(d) = sz.dot(obs.spin_corr_conn * sz) * inv_p;
+            s_zz_locked += sz.dot(c_axes[d] * sz) * inv_p;
+            zz_star_sq += std::max(0.0, (obs.s_zigzag_xyz(d) - 0.75) * inv_bragg);
+
+            const Eigen::VectorXd ss = sign_stripy_.row(d).transpose();
+            obs.s_stripy_xyz(d) = ss.dot(obs.spin_corr * ss) * inv_p;
+            obs.s_stripy_conn_xyz(d) = ss.dot(obs.spin_corr_conn * ss) * inv_p;
+            s_st_locked += ss.dot(c_axes[d] * ss) * inv_p;
+            st_star_sq += std::max(0.0, (obs.s_stripy_xyz(d) - 0.75) * inv_bragg);
         }
         obs.s_zigzag_max = obs.s_zigzag_xyz.maxCoeff();
         obs.s_zigzag_conn_max = obs.s_zigzag_conn_xyz.maxCoeff();
         obs.m_zigzag = std::sqrt(std::max(0.0, obs.s_zigzag_conn_max) * inv_p);
+        obs.m_zigzag_bragg = std::sqrt(std::max(zz_star_sq, std::max(0.0, (s_zz_locked - 0.75) * inv_bragg)));
+
+        obs.s_stripy_max = obs.s_stripy_xyz.maxCoeff();
+        obs.s_stripy_conn_max = obs.s_stripy_conn_xyz.maxCoeff();
+        obs.m_stripy = std::sqrt(std::max(0.0, obs.s_stripy_conn_max) * inv_p);
+        obs.m_stripy_bragg = std::sqrt(std::max(st_star_sq, std::max(0.0, (s_st_locked - 0.75) * inv_bragg)));
+
+        obs.s_fm = obs.spin_corr.sum() * inv_p;
+        obs.s_fm_conn = obs.spin_corr_conn.sum() * inv_p;
+        obs.m_fm = std::sqrt(std::max(0.0, obs.s_fm) * inv_p);
+        obs.m_fm_conn = std::sqrt(std::max(0.0, obs.s_fm_conn) * inv_p);
+        obs.m_fm_bragg = std::sqrt(std::max(0.0, (obs.s_fm - 0.75) * inv_bragg));
 
         obs.plaquette_fluxes = fluxes;
         const int n_p = static_cast<int>(fluxes.size());
@@ -1972,10 +2176,17 @@ private:
                         b0 = pos ? up_c0 : dn_c0;
                         b1 = pos ? up_c1 : dn_c1;
                     } else if (!do_flux_init && init_kind >= 2 && init_kind <= 4) {
-                        const bool pos = (sign_zigzag_(init_kind - 2, q) >= 0.0);
+                        const bool prefer_stripy = (K_ < -1e-9 && J_ > 0.0);
+                        const double sg = prefer_stripy ? sign_stripy_(init_kind - 2, q)
+                                                        : sign_zigzag_(init_kind - 2, q);
+                        const bool pos = (sg >= 0.0);
                         b0 = pos ? up_c0 : dn_c0;
                         b1 = pos ? up_c1 : dn_c1;
-                    } else if (!do_flux_init && init_kind >= 5) {
+                    } else if (!do_flux_init && init_kind >= 5 && init_kind <= 7) {
+                        const bool pos = (sign_stripy_(init_kind - 5, q) >= 0.0);
+                        b0 = pos ? up_c0 : dn_c0;
+                        b1 = pos ? up_c1 : dn_c1;
+                    } else if (!do_flux_init && init_kind >= 8) {
                         b0 = cd(0.0, 0.0);
                         b1 = cd(0.0, 0.0);
                     }

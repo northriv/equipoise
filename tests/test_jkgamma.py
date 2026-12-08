@@ -191,6 +191,21 @@ class TestJKGammaJ3Honeycomb(unittest.TestCase):
         self.assertAlmostEqual(float(zz_domains[0]), float(zz_domains[1]), places=8)
         self.assertAlmostEqual(float(zz_domains[1]), float(zz_domains[2]), places=8)
 
+        # 3. Exact 4-sublattice Klein duality (J, K) <-> (-J, K + 2J) on even×even 2x2 periodic torus:
+        #    FM (-0.5, 0.0) <-> Stripy (+0.5, -1.0) and Néel (+0.5, 0.0) <-> Zigzag (-0.5, +1.0)
+        ed_fm = JKGammaJ3Honeycomb(2, 2, J=-0.5, K=0.0, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()
+        ed_st = JKGammaJ3Honeycomb(2, 2, J=0.5, K=-1.0, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()
+        self.assertAlmostEqual(float(ed_fm["energy_per_spin"]), -0.1875, places=12)
+        self.assertAlmostEqual(float(ed_st["energy_per_spin"]), -0.1875, places=12)
+        self.assertGreater(float(ed_st["m_stripy_bragg"]), 0.25)
+        self.assertLess(float(ed_st["m_neel_bragg"]), 1e-6)
+        self.assertLess(float(ed_st["m_zigzag_bragg"]), 1e-6)
+
+        ed_nl0 = JKGammaJ3Honeycomb(2, 2, J=0.5, K=0.0, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()
+        ed_zz0 = JKGammaJ3Honeycomb(2, 2, J=-0.5, K=1.0, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()
+        self.assertAlmostEqual(float(ed_nl0["energy"]), float(ed_zz0["energy"]), places=11)
+        self.assertAlmostEqual(float(ed_nl0["m_neel_bragg"]), float(ed_zz0["m_zigzag_bragg"]), places=9)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
