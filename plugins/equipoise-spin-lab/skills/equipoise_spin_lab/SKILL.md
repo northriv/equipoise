@@ -1,22 +1,22 @@
 ---
 name: equipoise-spin-lab
-description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2 and correlated 1D/2D fermionic lattice Hamiltonians (Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D spinful Hubbard, 2-leg ladder / 2D cylinder Hubbard d-wave superconductivity, 1D spinless t-V chain) using Equipoise via MCP tools or the standalone equipoise CLI. Use whenever the user asks to study spin liquids, Kitaev magnets, alpha-RuCl3 / Na2IrO3 models, plaquette flux [H, W_p], Hubbard / t-V s-wave or repulsive d-wave pairing correlations P_conn(r) and Luther-Emery spin gaps, ED vs CAMPS vs QMC comparisons, magnetic phase diagrams, or parameter scans.
+description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2, correlated 1D/2D fermionic, and generalized d = 3 Spin-1 Haldane / AKLT SPT lattice Hamiltonians (Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D spinful Hubbard, 2-leg ladder / 2D cylinder Hubbard d-wave-like pairing diagnostics, 1D spinless t-V chain, and 1D Spin-1 bilinear-biquadratic Haldane / AKLT chain) using Equipoise via MCP tools or the standalone equipoise CLI. Use whenever the user asks to study spin liquids, Kitaev magnets, alpha-RuCl3 / Na2IrO3 models, plaquette flux [H, W_p], Hubbard / t-V s-wave or repulsive ladder d-wave-like pairing correlations P_conn(r), Spin-1 Haldane gaps / AKLT VBS states / string order O_str^z / SPT entanglement spectra, ED vs CAMPS vs MPS vs QMC comparisons, magnetic phase diagrams, or parameter scans.
 ---
 
 # Equipoise Agentic Quantum Spin Laboratory
 
-Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoise` deterministically builds the Pauli Hamiltonian, verifies exact operator symmetries, enforces solver guardrails, executes exact/variational solvers, and issues a machine-checked `ValidationCertificate`**. Never write ad-hoc Hamiltonian or Lanczos/DMRG/QMC scripts from scratch when `Equipoise` covers the model family.
+Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoise` deterministically builds the Pauli or generalized `LocalHilbertSpace` (`d >= 2`) Hamiltonian, verifies exact operator symmetries, enforces solver guardrails, executes exact/variational solvers, and issues a machine-checked `ValidationCertificate`**. Never write ad-hoc Hamiltonian or Lanczos/DMRG/QMC scripts from scratch when `Equipoise` covers the model family.
 
 ## Dual Execution Modes (MCP Server OR Standalone CLI)
 
 1. **MCP Tools (`equipoise_spin_lab` server)**:
-   - `list_models` — list supported model families, `S = sigma/2` conventions, and native solver domains.
-   - `analyze_model` — evaluate exact symbolic Pauli commutators (`||[H, W_p]||_HS`, `[H, S_tot]`, time-reversal `Theta`, Kramers doublets, 4-sublattice Klein duals), finite-size geometry warnings, and solver eligibility in polynomial `O(M * P)` time.
+   - `list_models` — list all 10 supported model families (`d = 2` spin-1/2, correlated fermions, and `d = 3` Spin-1 Haldane / AKLT), operator conventions, and native solver domains.
+   - `analyze_model` — evaluate exact symbolic Pauli commutators (`||[H, W_p]||_HS`, `[H, S_tot]`, time-reversal `Theta`, Kramers doublets, 4-sublattice Klein duals) or Spin-1 SPT symmetries (`Z_2 x Z_2` dihedral $\pi$-rotations, AKLT integrability), finite-size geometry warnings, and solver eligibility in polynomial time.
    - `estimate_resources` — estimate RAM (MiB) and runtime (s) before launching a calculation.
-   - `run_experiment` — run `'auto'`, `'ed'` (`'fermionic_ed'`), `'camps'` (`'fermionic_camps'` / `'cagmps'` / `'fermionic_camps_u1'`), `'mps'` (`'fermionic_mps'`), `'free_majorana'`, `'majorana_qmc'`, or `'stabilizer'` with a deterministic `ValidationCertificate` and optional `json_out` / `html_out`.
-   - `compare_solvers` — compare `['ed', 'camps', 'mps']` (or `['fermionic_ed', 'fermionic_camps', 'fermionic_mps']`) head-to-head on the identical `SpinModelSpec` / `QuantumLatticeModelSpec` (reporting `|dE|/P`, variance `sigma_H^2`, Clifford entanglement reduction `S_EE`, and connected pair correlations `P_conn(r)`).
-   - `scan_parameter` — sweep a 1D parameter (`J`, `K`, `Gamma`, `J3`, `h111`, `Bx`, `Ba`, `Bc_star`, `U`, `V`, `t_prime`, etc.) while tracking symbolic `||[H, W_p]||_HS` or integrated connected pair susceptibility alongside observables and exporting a standalone zero-CDN interactive HTML explorer (`html_out`).
-   - `start_async_job` / `get_job_status` — background execution for multi-point or `P >= 18` runs.
+   - `run_experiment` — run `'auto'`, `'ed'` (`'fermionic_ed'` / `'spin1_ed'`), `'camps'` (`'fermionic_camps'` / `'cagmps'` / `'fermionic_camps_u1'`), `'mps'` (`'fermionic_mps'` / `'spin1_mps'`), `'aklt_exact'`, `'free_majorana'`, `'majorana_qmc'`, or `'stabilizer'` with a deterministic `ValidationCertificate` and optional `json_out` / `html_out`.
+   - `compare_solvers` — compare `['ed', 'camps', 'mps']`, `['fermionic_ed', 'fermionic_camps', 'fermionic_mps']`, or `['aklt_exact', 'spin1_ed', 'spin1_mps', 'camps']` head-to-head on the identical `SpinModelSpec` / `QuantumLatticeModelSpec`.
+   - `scan_parameter` — sweep a 1D parameter (`J`, `K`, `Gamma`, `J3`, `h111`, `Bx`, `Ba`, `Bc_star`, `U`, `V`, `t_prime`, `D`, `beta_bq`, etc.) while tracking symbolic `||[H, W_p]||_HS`, connected pair susceptibility, or nonlocal string order $O_{\mathrm{str}}^z$ alongside observables and exporting a standalone zero-CDN interactive HTML explorer (`html_out`).
+   - `start_async_job` / `get_job_status` — background execution for multi-point or larger-cluster runs.
 
 2. **Standalone CLI (no server required)**:
    ```bash
@@ -27,6 +27,8 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
    python3 -m equipoise scan --model kitaev_heisenberg --l1 3 --l2 2 --boundary torus --K 1.0 --param J --values 0.0,0.05,0.10,0.15,0.20 --html-out j_scan.html
    python3 -m equipoise scan --model hubbard_1d --sites 6 --boundary open --n-up 2 --n-down 2 --param U --values=-3.0,0.0,3.0 --solvers ed,camps --chi 14 --html-out hubbard_u.html
    python3 -m equipoise scan --model hubbard_2d --l1 4 --l2 2 --boundary open --t 1.0 --t-perp 1.2 --n-up 3 --n-down 3 --param U --values=-3.0,0.0,4.0,8.0 --solvers ed,camps --chi 32 --html-out hubbard_2leg_dwave.html
+   python3 -m equipoise compare --model spin1_haldane_chain --sites 10 --boundary open --beta-bq 0.3333333333333333 --solvers aklt_exact,ed,mps,camps --chi 16 --gap
+   python3 -m equipoise scan --model spin1_haldane_chain --sites 16 --boundary open --param D --values=-0.8,-0.2,0.0,0.5,1.4,2.0 --solvers mps --chi 36 --no-gap --html-out spin1_d_scan.html
    ```
 
 ## Standard 4-Stage Scientific Workflow

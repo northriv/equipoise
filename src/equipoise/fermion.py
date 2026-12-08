@@ -1044,7 +1044,8 @@ class FermionicLatticeModel:
                 s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
                 s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
                 s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
-                d_wave_rev = bool(s_rung_nl > 1e-4 and s_cross_nl < -1e-4)
+                is_doped_2d = abs(self.hole_doping) > 1e-6
+                d_wave_rev = bool(is_doped_2d and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
 
                 channels = {
                     "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
@@ -1054,7 +1055,9 @@ class FermionicLatticeModel:
                     "onsite_singlet_s_wave": s_sw_nl,
                     "rung_triplet_p_wave": s_tp_nl,
                 }
-                if d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
+                if not is_doped_2d and self.U > 1e-9:
+                    dom_ch = "mott_rung_singlet_insulator (half_filled)"
+                elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
                     dom_ch = "d_wave_rung_singlet"
                 else:
                     cand_map = {
@@ -1064,7 +1067,7 @@ class FermionicLatticeModel:
                         "rung_triplet_p_wave": s_tp_nl,
                     }
                     dom_ch = max(cand_map, key=lambda k: cand_map[k])
-                    if cand_map[dom_ch] <= 1e-4:
+                    if cand_map[dom_ch] <= 5e-3:
                         dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
 
                 return {
@@ -1655,7 +1658,8 @@ class FermionicLatticeModel:
             s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
             s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
             s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
-            d_wave_rev = bool(s_rung_nl > 1e-4 and s_cross_nl < -1e-4)
+            is_doped_2d = abs(self.hole_doping) > 1e-6
+            d_wave_rev = bool(is_doped_2d and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
 
             channels = {
                 "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
@@ -1665,7 +1669,9 @@ class FermionicLatticeModel:
                 "onsite_singlet_s_wave": s_sw_nl,
                 "rung_triplet_p_wave": s_tp_nl,
             }
-            if d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
+            if not is_doped_2d and self.U > 1e-9:
+                dom_ch = "mott_rung_singlet_insulator (half_filled)"
+            elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
                 dom_ch = "d_wave_rung_singlet"
             else:
                 cand_map = {
@@ -1675,7 +1681,7 @@ class FermionicLatticeModel:
                     "rung_triplet_p_wave": s_tp_nl,
                 }
                 dom_ch = max(cand_map, key=lambda k: cand_map[k])
-                if cand_map[dom_ch] <= 1e-4:
+                if cand_map[dom_ch] <= 5e-3:
                     dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
 
             return {

@@ -64,6 +64,11 @@ from .jkgamma import (
 )
 from .kitaev import KitaevHoneycombModel, KitaevToricCode
 from .kitaev3d import KitaevHyperhoneycomb3D
+from .spin1 import (
+    MAX_LOCAL_SECTOR_ED_DIM,
+    Spin1HaldaneChain,
+    run_spin1_mps,
+)
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -106,6 +111,15 @@ MODEL_ALIASES: Dict[str, str] = {
     "t_v_1d": "tv_chain_1d",
     "spinless_tv": "tv_chain_1d",
     "tv_chain_1d": "tv_chain_1d",
+    "spin1": "spin1_haldane_chain",
+    "spin_1": "spin1_haldane_chain",
+    "spin1_chain": "spin1_haldane_chain",
+    "spin1_haldane": "spin1_haldane_chain",
+    "spin1_haldane_chain": "spin1_haldane_chain",
+    "haldane": "spin1_haldane_chain",
+    "haldane_chain": "spin1_haldane_chain",
+    "aklt": "spin1_haldane_chain",
+    "aklt_chain": "spin1_haldane_chain",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -114,6 +128,7 @@ SOLVER_ALIASES: Dict[str, str] = {
     "lanczos": "ed",
     "lanczos_ed": "ed",
     "fermionic_ed": "ed",
+    "spin1_ed": "ed",
     "sector_ed": "ed",
     "camps": "camps",
     "camps_flux": "camps",
@@ -125,6 +140,9 @@ SOLVER_ALIASES: Dict[str, str] = {
     "mps": "mps",
     "dmrg": "mps",
     "fermionic_mps": "mps",
+    "spin1_mps": "mps",
+    "aklt_exact": "aklt_exact",
+    "aklt_mps": "aklt_exact",
     "qmc": "majorana_qmc",
     "majorana_qmc": "majorana_qmc",
     "majorana": "free_majorana",
@@ -211,7 +229,7 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "aliases": ["hubbard_ladder", "hubbard_ladder_2d", "hubbard_cylinder_2d", "hubbard_2leg"],
             "geometry": "2-leg ladder / 2D cylinder or open/torus lattice (l1 x l2 spatial sites, P = 2*l1*l2 spin-orbitals, canonical sector (N_up, N_down))",
             "hamiltonian": "H = -t sum_{<ij>_leg,s} (c_{is}^dag c_{js} + h.c.) - t_perp sum_{<ij>_rung,s} (c_{is}^dag c_{js} + h.c.) - t' sum_{<<ij>>_diag,s} (c_{is}^dag c_{js} + h.c.) + U sum_i n_{i,up} n_{i,dn} + V sum_{<ij>} n_i n_j",
-            "spin_convention": "Rung-major site-interleaved Jordan-Wigner mapping; diagnoses repulsive-U d_{x^2-y^2} rung-singlet vs rung-leg cross-orientation sign reversal and Luther-Emery spin gap",
+            "spin_convention": "Rung-major site-interleaved Jordan-Wigner mapping; diagnoses repulsive-U d-wave-like rung-singlet vs rung-leg cross-orientation sign structure and finite-size S = 1 excitation energy",
             "native_solvers": [
                 "fermionic_ed / ed (sector-projected Lanczos + triplet spin gap, comb(L,N_up)*comb(L,N_dn) <= 650,000, e.g. 6x2 doped ladder in 2^24 Fock space)",
                 "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=2*l1*l2<=64)",
@@ -230,6 +248,18 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=L<=64)",
                 "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
                 "fermionic_mps / mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
+        {
+            "family": "spin1_haldane_chain",
+            "aliases": ["spin1", "spin1_chain", "spin1_haldane", "haldane", "haldane_chain", "aklt", "aklt_chain"],
+            "geometry": "1D Spin-1 (d = 3 qutrit LocalHilbertSpace) open chain or periodic ring (L sites, Hilbert space dim = 3^L)",
+            "hamiltonian": "H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ] + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x",
+            "spin_convention": "Genuine d = 3 Spin-1 operators S^x, S^y, S^z in C^{3x3} (S(S+1) = 2); beta_bq = 1/3 is the integrable AKLT Valence-Bond-Solid point",
+            "native_solvers": [
+                "spin1_ed / ed (bipartite U(1) S_tot^z sector Lanczos + Haldane/edge gaps, dim <= 650,000, up to L=14 in 3^14 space)",
+                "spin1_mps / mps / dmrg (sparse FSA-MPO 2-site DMRG with exact <H^2>-<H>^2 variance, string order O_str^z & SPT entanglement spectrum, L<=64)",
+                "aklt_exact (analytical chi=2/4 AKLT MPS at beta_bq = 1/3, D = B = 0, E_0 = -(2/3) J N_bonds)",
             ],
         },
     ]
@@ -290,6 +320,10 @@ class SpinModelSpec:
     n_up: int | None = None
     n_down: int | None = None
     n_elec: int | None = None
+    # Generalized d >= 2 Spin-1 Haldane / AKLT chain parameters (spin1_haldane_chain)
+    beta_bq: float = 0.0
+    D_aniso: float = 0.0
+    sz_target: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -328,6 +362,33 @@ class SpinModelSpec:
     def is_fermionic(self) -> bool:
         return self.family in ("hubbard_1d", "hubbard_2d", "tv_chain_1d")
 
+    @property
+    def is_spin1(self) -> bool:
+        return self.family == "spin1_haldane_chain"
+
+    @property
+    def local_hilbert_dim(self) -> int:
+        return 3 if self.is_spin1 else 2
+
+    def resolved_spin1_j(self) -> float:
+        exp = set(self.metadata.get("explicit_keys", []))
+        if "J" in exp or abs(self.J) > 1e-15:
+            return float(self.J)
+        return 1.0
+
+    def to_spin1_model(self) -> Spin1HaldaneChain:
+        bx, _, bz = self.resolved_b_cubic()
+        return Spin1HaldaneChain(
+            n_sites=self.resolved_n_sites(),
+            bc=self.bc_x,
+            J=self.resolved_spin1_j(),
+            beta_bq=self.beta_bq,
+            D=self.D_aniso,
+            hz=bz,
+            hx=bx,
+            sz_target=self.sz_target,
+        )
+
     def resolved_n_sites(self) -> int:
         if self.family == "hubbard_2d":
             return int(self.l1) * int(self.l2)
@@ -335,6 +396,8 @@ class SpinModelSpec:
             return int(self.n_sites)
         if self.num_spins is not None:
             return int(self.num_spins)
+        if self.family == "spin1_haldane_chain" and self.l1 == 3 and "l1" not in self.metadata.get("explicit_keys", []):
+            return 8
         return int(self.l1)
 
     def to_fermionic_model(self) -> FermionicLatticeModel:
@@ -377,7 +440,7 @@ class SpinModelSpec:
     def P(self) -> int:
         if self.family in ("hubbard_1d", "hubbard_2d"):
             return 2 * self.resolved_n_sites()
-        if self.family == "tv_chain_1d":
+        if self.family in ("tv_chain_1d", "spin1_haldane_chain"):
             return self.resolved_n_sites()
         if self.family == "heisenberg_xyz_chain":
             return int(self.num_spins if self.num_spins is not None else self.l1)
@@ -424,6 +487,21 @@ class SpinModelSpec:
         """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        if self.family == "spin1_haldane_chain":
+            s1 = self.to_spin1_model()
+            s = f"H = sum_<ij> {s1.J:+.4f} [ S_i.S_j"
+            if abs(s1.beta_bq) > 1e-15:
+                s += f" {s1.beta_bq:+.4f} (S_i.S_j)^2"
+            s += " ]"
+            if abs(s1.D) > 1e-15:
+                s += f" {s1.D:+.4f} sum_i (S_i^z)^2"
+            if abs(s1.hz) > 1e-15:
+                s += f" {-s1.hz:+.4f} sum_i S_i^z"
+            if abs(s1.hx) > 1e-15:
+                s += f" {-s1.hx:+.4f} sum_i S_i^x"
+            sec_str = f"sector S_tot^z={s1.sz_target}" if s1.u1_sz_conserved else "full 3^L (hx != 0 breaks U(1)_Sz)"
+            ak_tag = ", integrable AKLT VBS point (beta=1/3)" if s1.is_aklt_point else ""
+            return f"{s}   [d=3 Spin-1 qutrit, L={s1.n_sites} sites, bc={s1.bc}, {sec_str}{ak_tag}]"
         if self.family == "hubbard_2d":
             fm = self.to_fermionic_model()
             s = (
@@ -496,6 +574,29 @@ class SpinModelSpec:
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
         items: List[Dict[str, Any]] = []
+        if self.is_spin1:
+            s1 = self.to_spin1_model()
+            items.append(
+                {
+                    "parameter": "Spin-1 local Hilbert space & biquadratic / single-ion regime",
+                    "resolved_value": (
+                        f"d = 3 Spin-1 (S(S+1) = 2), J = {s1.J:+.4f}, beta_bq = {s1.beta_bq:+.6f} "
+                        f"({'AKLT point 1/3' if s1.is_aklt_point else 'pure Heisenberg 0' if abs(s1.beta_bq) < 1e-14 else 'bilinear-biquadratic'}), "
+                        f"D = {s1.D:+.4f}, hz = {s1.hz:+.4f}, hx = {s1.hx:+.4f}"
+                    ),
+                    "explicitly_specified": bool({"J", "beta_bq", "D_aniso", "D"} & exp),
+                    "confirm_if_ambiguous": "Confirm whether pure Spin-1 Heisenberg (beta_bq = 0), AKLT VBS (beta_bq = 1/3), or single-ion anisotropy D (Large-D transition around D/J ~ 0.97) is intended.",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Chain length, boundary condition & Spin-1/2 edge manifold",
+                    "resolved_value": f"L = {s1.n_sites} sites (Hilbert dim 3^{s1.n_sites}), bc = {s1.bc}, target S_tot^z = {s1.sz_target if s1.u1_sz_conserved else 'unrestricted'}",
+                    "explicitly_specified": bool({"n_sites", "num_spins", "l1", "boundary", "bc_x", "sz_target"} & exp),
+                    "confirm_if_ambiguous": "Open Spin-1 Haldane chains host fractionalized Spin-1/2 edge states (4-fold quasi-degenerate ground manifold); use periodic bc ('torus') or S_tot^z = 2 vs 1 on open chains to separate the bulk Haldane gap from edge-mode splitting.",
+                }
+            )
+            return items
         if self.is_fermionic:
             fm = self.to_fermionic_model()
             items.append(
@@ -596,6 +697,10 @@ class SpinModelSpec:
             "n_up": self.n_up,
             "n_down": self.n_down,
             "n_elec": self.n_elec,
+            "beta_bq": self.beta_bq,
+            "D_aniso": self.D_aniso,
+            "sz_target": self.sz_target,
+            "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
 
@@ -608,13 +713,19 @@ class SpinModelSpec:
             "h111", "B_cubic", "B_cryst", "B_spherical_cryst",
             "g_ab", "g_c", "mu_b",
             "n_sites", "t", "t_perp", "t_prime", "U", "V", "V_prime", "n_up", "n_down", "n_elec",
+            "beta_bq", "D_aniso", "sz_target",
             "metadata",
         }
         kw: Dict[str, Any] = {}
         for k, v in data.items():
-            key = "family" if k == "model" else k
+            key = "family" if k == "model" else ("D_aniso" if k == "D" else ("beta_bq" if k == "beta" else k))
             if key in allowed and v is not None:
                 kw[key] = v
+        if ("hx" in data or "hz" in data) and kw.get("B_cubic") is None:
+            bx_v = float(data.get("hx") or 0.0)
+            bz_v = float(data.get("hz") or 0.0)
+            if abs(bx_v) > 0.0 or abs(bz_v) > 0.0:
+                kw["B_cubic"] = (bx_v, 0.0, bz_v)
         if "boundary" in data and data["boundary"] is not None:
             b = str(data["boundary"]).lower()
             if b == "torus":
@@ -633,27 +744,34 @@ class SpinModelSpec:
         """Returns a copy with `param_name` updated (for 1D parameter scans)."""
         d = self.to_dict()
         d.pop("P", None)
+        d.pop("local_hilbert_dim", None)
         d.pop("B_cubic_resolved", None)
         p = param_name.strip()
         if p in (
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
             "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c",
             "t", "t_perp", "t_prime", "U", "V", "V_prime",
+            "beta_bq", "D_aniso",
         ):
             if p == "h111":
                 d["B_cubic"] = None
                 d["B_cryst"] = None
                 d["B_spherical_cryst"] = None
             d[p] = float(value)
-        elif p in ("n_elec", "n_up", "n_down"):
+        elif p in ("beta",):
+            d["beta_bq"] = float(value)
+        elif p in ("D",):
+            d["D_aniso"] = float(value)
+        elif p in ("n_elec", "n_up", "n_down", "sz_target"):
             d[p] = int(round(value))
-        elif p in ("Bx", "By", "Bz"):
+        elif p in ("Bx", "By", "Bz", "hx", "hz"):
+            p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
             cur = list(self.resolved_b_cubic())
             if self.h111 is not None:
                 d["h111"] = None
             d["B_cryst"] = None
             d["B_spherical_cryst"] = None
-            cur[{"Bx": 0, "By": 1, "Bz": 2}[p]] = float(value)
+            cur[{"Bx": 0, "By": 1, "Bz": 2}[p_ax]] = float(value)
             d["B_cubic"] = cur
         elif p in ("Ba", "Bb", "Bc", "Bc_star"):
             cur_c = list(self.B_cryst) if self.B_cryst is not None else [0.0, 0.0, 0.0]
@@ -993,6 +1111,12 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         empty_p = PauliSumTable.from_terms(fm.P, [])
         return h_tab, empty_p, fm
 
+    if fam == "spin1_haldane_chain":
+        raise ValueError(
+            "spin1_haldane_chain lives on a genuine d = 3 qutrit LocalHilbertSpace (LocalOperatorMPO) and is "
+            "intentionally not forced into a d = 2 qubit PauliSumTable; use spec.to_spin1_model() or analyze_model(spec)."
+        )
+
     raise ValueError(f"Unhandled family {fam!r}")
 
 
@@ -1141,8 +1265,136 @@ def _lanczos_ed_generic_pauli_table(
 def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
     """
     Performs exact algebraic symmetry, conservation-law, Klein-duality, geometry-trap,
-    and solver-eligibility analysis on `spec` without exponential `2^P` statevector allocation.
+    and solver-eligibility analysis on `spec` without exponential `2^P` / `d^L` statevector allocation.
     """
+    if spec.is_spin1:
+        s1 = spec.to_spin1_model()
+        n_s = s1.n_sites
+        mpo_s1 = s1.build_mpo()
+        so3_ok = bool(abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
+        u1_axes_s1: List[str] = []
+        if so3_ok:
+            u1_axes_s1 = ["x", "y", "z"]
+        else:
+            if abs(s1.hx) < 1e-14:
+                u1_axes_s1.append("z")
+            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14:
+                u1_axes_s1.append("x")
+        tr_ok = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
+        dihedral_d2 = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
+        sec_dim = s1.sector_dimension
+        ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)
+        mps_ok = bool(n_s <= 64)
+        aklt_ok = bool(s1.is_aklt_point)
+
+        g_warns: List[str] = []
+        if not s1.periodic:
+            g_warns.append(
+                "Open Spin-1 Haldane chains (OBC) host two fractionalized Spin-1/2 Kennedy-Tasaki edge states, creating a 4-fold "
+                "quasi-degenerate ground manifold (S_tot = 0 singlet + S_tot = 1 triplet with edge splitting Delta_edge ~ exp(-L/xi), "
+                "identically 0 at AKLT beta_bq = 1/3): |E_0(S^z=1) - E_0(S^z=0)| measures edge splitting, whereas the bulk Haldane "
+                "magnon gap lies at E_0(S^z=2) - E_0(S^z=1) (or E_0(S^z=1) - E_0(S^z=0) on a periodic ring)."
+            )
+        if n_s < 8:
+            g_warns.append(
+                f"Short Spin-1 chain (L = {n_s}): at the Heisenberg point (beta_bq = 0, correlation length xi ~ 6.03 sites), "
+                "finite-size gap and string-order estimates deviate noticeably from the thermodynamic limit (Delta_Haldane / J ~ 0.4105, "
+                "O_str^z ~ 0.3743); compare against L = 12..32 via 'mps' / 'ed'."
+            )
+
+        solvers_s1: Dict[str, Dict[str, Any]] = {
+            "stabilizer": {
+                "eligible": False,
+                "reason": "Inapplicable: Spin-1 chains live on d = 3 qutrit LocalHilbertSpace with non-commuting SU(2) generators.",
+            },
+            "free_majorana": {
+                "eligible": False,
+                "reason": "Inapplicable: Spin-1 bilinear-biquadratic chains do not reduce to non-interacting Majorana fermions.",
+            },
+            "majorana_qmc": {
+                "eligible": False,
+                "decision_basis": "registered_sign_free_model_and_local_hilbert_space",
+                "reason": "Refused (registered 'majorana_qmc' is dedicated to d = 2 static Z_2 gauge-flux Kitaev spin-1/2 models; use 'ed' or 'mps' for d = 3 Spin-1 chains).",
+            },
+            "ed": {
+                "eligible": ed_ok,
+                "reason": (
+                    f"Bipartite U(1) S_tot^z sector-projected Spin-1 Lanczos ED applies (d = 3, L = {n_s} in 3^{n_s} = {3**n_s:,d} space, sector dim = {sec_dim:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
+                    if ed_ok
+                    else f"Refused (d = 3 Hilbert-space wall): sector dim = {sec_dim:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 'mps' (2-site FSA-MPO DMRG up to L = 64)."
+                ),
+            },
+            "camps": {
+                "eligible": False,
+                "reason": (
+                    "Refused (local Hilbert-space dimension mismatch): Spin-1 chains have qutrit local dimension d = 3, so qubit Pauli "
+                    "stabilizer Cl_2 Clifford circuits (d = 2) cannot be applied directly. Use 'mps' (arbitrary-d FSA-MPO 2-site DMRG "
+                    "with exact <H^2> variance) or 'ed' (bipartite U(1) S_tot^z sector Lanczos)."
+                ),
+            },
+            "mps": {
+                "eligible": mps_ok,
+                "reason": (
+                    f"Generalized d = 3 Sparse FSA-MPO 2-site DMRG / MPS (MPO bond dim D_H = {mpo_s1.max_bond_dim}) with exact <H^2> - <H>^2 variance, string order O_str^z, and SPT entanglement spectrum applies at T = 0 (L = {n_s})."
+                    if mps_ok
+                    else f"Refused: 1D Spin-1 DMRG/MPS is restricted to L <= 64 sites (got L = {n_s})."
+                ),
+            },
+            "aklt_exact": {
+                "eligible": aklt_ok,
+                "reason": (
+                    f"Exact analytical Affleck-Kennedy-Lieb-Tasaki Valence-Bond-Solid MPS (beta_bq = 1/3, D = B = 0, E_0 = -(2/3)*J*N_bonds = {-(2.0/3.0)*s1.J*len(s1.bonds()):.6f}, sigma_H^2 = 0) applies."
+                    if aklt_ok
+                    else f"Refused: Analytical AKLT MPS applies only at the integrable point beta_bq = 1/3, D = 0, hz = hx = 0, J > 0 (current beta_bq = {s1.beta_bq:.6f}, D = {s1.D:.4f}, hz = {s1.hz:.4f}, hx = {s1.hx:.4f})."
+                ),
+            },
+        }
+
+        return {
+            "spec": spec.to_dict(),
+            "hamiltonian_preview": spec.rendered_hamiltonian_formula(),
+            "assumption_checklist": spec.assumption_checklist(),
+            "conventions": {
+                "spin_operator": "Spin-1 S^alpha in C^{3x3} (d = 3 qutrit basis |+1>, |0>, |-1>; S(S+1) = 2)",
+                "zeeman_term": "+D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x",
+                "crystallographic_axes": "1D chain spin axes (x, y, z)",
+                "energy_units": "Dimensionless units of the Spin-1 exchange J (AKLT VBS point: beta_bq = 1/3)",
+            },
+            "hamiltonian_summary": {
+                "local_hilbert_dim": 3,
+                "num_spins": n_s,
+                "hilbert_space_dim": int(3 ** n_s) if n_s <= 30 else f"3^{n_s}",
+                "hilbert_space_dim_log2": round(n_s * math.log2(3.0), 6),
+                "mpo_max_bond_dim": mpo_s1.max_bond_dim,
+                "num_pauli_terms": None,
+                "num_elementary_plaquettes": 0,
+                "canonical_sector_dim": sec_dim,
+                "hole_doping": None,
+                "hermitian_verified": True,
+                "cpp_backend_available": HAS_CPP,
+            },
+            "symmetries": {
+                "all_pauli_terms_commute": False,
+                "num_anticommuting_term_pairs": None,
+                "plaquette_flux_conserved": False,
+                "max_flux_commutator_hs_norm": 0.0,
+                "mean_flux_commutator_hs_norm": 0.0,
+                "sample_flux_breaking_commutator_terms": [],
+                "su2_spin_rotation_conserved": so3_ok,
+                "u1_conserved_spin_axes": u1_axes_s1,
+                "z2_dihedral_pi_rotation_spt_protected": dihedral_d2,
+                "bond_inversion_symmetric": True,
+                "aklt_integrable_point": aklt_ok,
+                "time_reversal_invariant": tr_ok,
+                "time_reversal_odd_l2_norm": 0.0 if tr_ok else round(math.hypot(s1.hz, s1.hx), 10),
+                "kramers_degeneracy_guaranteed": False,
+                "klein_duality": None,
+                "stabilizer_exact": False,
+            },
+            "geometry_warnings": g_warns,
+            "solver_eligibility": solvers_s1,
+        }
+
     h_tab, p_tab, _ = build_pauli_hamiltonian(spec)
     p = spec.P
     b_cub = spec.resolved_b_cubic()
@@ -1234,7 +1486,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         )
         if spec.family == "hubbard_2d":
             geometry_warnings.append(
-                "On a quasi-1D 2-leg ladder or finite-circumference cylinder (L_y << L_x), repulsive-U d_{x^2-y^2} rung-singlet pair correlations P_rung^{conn}(r) > 0 alongside P_{rung-leg}^{conn}(r) < 0 and Delta_spin > 0 diagnose a Luther-Emery d-wave state with algebraic pairing decay; establishing 2D thermodynamic ODLRO requires multi-leg circumference scaling (L_y = 2 -> 4 -> 6)."
+                "On a quasi-1D 2-leg ladder or finite-circumference cylinder (L_y << L_x), P_rung^{conn}(r) > 0 alongside P_{rung-leg}^{conn}(r) < 0 diagnoses short-range d-wave-like sign reversal, while short leg lengths (L_x = 4..6, r <= 3..5) cannot fit algebraic power-law decay exponents and finite-box S = 1 excitation energy Delta_{S=1} includes discrete single-particle level spacing (already nonzero at U = 0); testing 2D thermodynamic ODLRO requires larger L_x and multi-leg circumference scaling (L_y = 2 -> 4 -> 6)."
             )
         open_shell_pbc = (
             (
@@ -1451,8 +1703,16 @@ def estimate_resources(
         est_mem_mib = max(0.2, n_temperatures * (p * p * 4.0) / (1024.0 * 1024.0))
         scale = 0.03 if HAS_CPP else 0.75
         est_time_s = scale * n_temperatures * (n_sweeps / 100.0) * ((p / 64.0) ** 2.4)
+    elif s_key == "aklt_exact":
+        est_mem_mib = 0.05
+        est_time_s = 0.002 + 5e-5 * p
     elif s_key == "ed":
-        if spec.is_fermionic:
+        if spec.is_spin1:
+            s_dim = float(spec.to_spin1_model().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
+            scale = 0.35 if HAS_CPP else 1.6
+            est_time_s = 0.01 + scale * (s_dim / 65536.0)
+        elif spec.is_fermionic:
             s_dim = float(spec.to_fermionic_model().sector_dimension)
             est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
             est_time_s = 0.015 + 1.8 * (s_dim / 65536.0)
@@ -1461,9 +1721,11 @@ def estimate_resources(
             scale = 0.25 if HAS_CPP else 2.2
             est_time_s = scale * ((2.0 ** p) / 65536.0)
     elif s_key in ("camps", "camps_id", "camps_u1", "mps"):
-        m_terms = analysis["hamiltonian_summary"]["num_pauli_terms"]
+        m_terms = analysis["hamiltonian_summary"].get("num_pauli_terms") or (
+            analysis["hamiltonian_summary"].get("mpo_max_bond_dim", 8) * 3
+        )
         est_mem_mib = max(0.5, (p * m_terms * (chi_max ** 2) * 16.0 * 2.0) / (1024.0 * 1024.0))
-        scale = 0.08 if HAS_CPP else 0.9
+        scale = 0.06 if (HAS_CPP and spec.is_spin1) else (0.08 if HAS_CPP else 0.9)
         est_time_s = scale * (p / 12.0) * (n_sweeps / 8.0) * ((chi_max / 16.0) ** 2.6)
 
     return {
@@ -1505,9 +1767,11 @@ def select_solver(
                 alts.append("ed (at temperature=0.0)")
             if elig_map["camps"]["eligible"]:
                 alts.append("camps (at temperature=0.0)")
+            if elig_map["mps"]["eligible"] and not elig_map["camps"]["eligible"]:
+                alts.append("mps (at temperature=0.0)")
             return alts
-        for cand in ("stabilizer", "free_majorana", "ed", "camps", "mps"):
-            if elig_map[cand]["eligible"]:
+        for cand in ("stabilizer", "free_majorana", "aklt_exact", "ed", "camps", "mps"):
+            if elig_map.get(cand, {}).get("eligible", False):
                 alts.append(cand)
         return alts
 
@@ -1534,10 +1798,14 @@ def select_solver(
             chosen = "stabilizer"
         elif elig_map["free_majorana"]["eligible"] and spec.P > 18:
             chosen = "free_majorana"
-        elif elig_map["ed"]["eligible"]:
+        elif elig_map["ed"]["eligible"] and not (spec.is_spin1 and spec.P > 12):
             chosen = "ed"
         elif elig_map["camps"]["eligible"]:
             chosen = "camps"
+        elif elig_map["mps"]["eligible"]:
+            chosen = "mps"
+        elif elig_map["ed"]["eligible"]:
+            chosen = "ed"
         elif elig_map["free_majorana"]["eligible"]:
             chosen = "free_majorana"
         else:
@@ -1648,13 +1916,35 @@ def run_experiment(
 
     chosen = str(sel["selected_solver"])
     analysis = sel["analysis"]
-    h_tab, p_tab, native = build_pauli_hamiltonian(spec)
+    if spec.is_spin1:
+        h_tab, p_tab, native = None, None, spec.to_spin1_model()
+    else:
+        h_tab, p_tab, native = build_pauli_hamiltonian(spec)
     p = spec.P
     backend_used = "python_numpy"
     obs: Dict[str, Any] = {}
     cross_checks: Dict[str, Any] = {}
 
-    if chosen == "stabilizer":
+    if chosen == "aklt_exact":
+        assert isinstance(native, Spin1HaldaneChain)
+        if use_cpp and HAS_CPP and hasattr(_cpp, "Spin1HaldaneCpp"):
+            backend_used = "cpp20_eigen_aklt_mps"
+            eng_s1 = _cpp.Spin1HaldaneCpp(
+                native.n_sites,
+                native.periodic,
+                native.J,
+                native.beta_bq,
+                native.D,
+                native.hz,
+                native.hx,
+                native.sz_target,
+            )
+            obs = _clean_json_scalars(eng_s1.exact_aklt_observables())
+        else:
+            backend_used = "python_exact_aklt_mps"
+            obs = _clean_json_scalars(native.exact_aklt_observables())
+
+    elif chosen == "stabilizer":
         t0 = time.perf_counter()
         tc: KitaevToricCode = native
         tab00 = tc.ground_state_tableau(logical_basis="Z", sector=(0, 0))
@@ -1757,7 +2047,28 @@ def run_experiment(
         obs["elapsed_s"] = round(time.perf_counter() - t0, 6)
 
     elif chosen == "ed":
-        if isinstance(native, FermionicLatticeModel):
+        if isinstance(native, Spin1HaldaneChain):
+            if use_cpp and HAS_CPP and hasattr(_cpp, "Spin1HaldaneCpp"):
+                backend_used = "cpp20_eigen_spin1_sector_lanczos"
+                eng_s1 = _cpp.Spin1HaldaneCpp(
+                    native.n_sites,
+                    native.periodic,
+                    native.J,
+                    native.beta_bq,
+                    native.D,
+                    native.hz,
+                    native.hx,
+                    native.sz_target,
+                )
+                obs = _clean_json_scalars(eng_s1.exact_sector_ed(compute_gap=compute_gap, seed=seed))
+            else:
+                backend_used = "python_spin1_sector_lanczos"
+                obs = _clean_json_scalars(native.exact_sector_ed(compute_gap=compute_gap, seed=seed))
+            if native.is_aklt_point:
+                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
+                cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
+                cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
+        elif isinstance(native, FermionicLatticeModel):
             if use_cpp and HAS_CPP and hasattr(_cpp, "FermionicCampsCpp"):
                 backend_used = "cpp20_eigen_sector_lanczos"
                 eng_f = _cpp.FermionicCampsCpp(
@@ -1818,7 +2129,47 @@ def run_experiment(
             )
 
     elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
-        if isinstance(native, FermionicLatticeModel):
+        if isinstance(native, Spin1HaldaneChain):
+            if use_cpp and HAS_CPP and hasattr(_cpp, "Spin1HaldaneCpp"):
+                backend_used = "cpp20_eigen_fsa_mpo_dmrg"
+                eng_s1 = _cpp.Spin1HaldaneCpp(
+                    native.n_sites,
+                    native.periodic,
+                    native.J,
+                    native.beta_bq,
+                    native.D,
+                    native.hz,
+                    native.hx,
+                    native.sz_target,
+                )
+                obs = _clean_json_scalars(
+                    eng_s1.run_mps(
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        n_trials=n_trials,
+                        compute_gap=compute_gap,
+                        compute_variance=True,
+                        seed=seed,
+                    )
+                )
+            else:
+                backend_used = "python_fsa_mpo_dmrg"
+                obs = _clean_json_scalars(
+                    run_spin1_mps(
+                        native,
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        n_trials=n_trials,
+                        compute_gap=compute_gap,
+                        compute_variance=True,
+                        seed=seed,
+                    )
+                )
+            if native.is_aklt_point:
+                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
+                cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
+                cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
+        elif isinstance(native, FermionicLatticeModel):
             if use_cpp and HAS_CPP and hasattr(_cpp, "FermionicCampsCpp"):
                 cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_u1" else 2)
                 backend_used = (
@@ -1981,9 +2332,23 @@ def run_experiment(
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
     elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
     if chosen == "ed":
-        conv_crit: Dict[str, Any] = {"method": "2-pass_rayleigh_ritz_lanczos", "tol": 1e-12, "max_iter": 220}
+        conv_crit: Dict[str, Any] = (
+            {"method": "bipartite_u1_sector_lanczos_d3", "local_dim": 3, "tol": 1e-12, "max_iter": 180}
+            if spec.is_spin1
+            else {"method": "2-pass_rayleigh_ritz_lanczos", "tol": 1e-12, "max_iter": 220}
+        )
+    elif chosen == "aklt_exact":
+        conv_crit = {
+            "method": "exact_aklt_vbs_mps_contraction",
+            "local_dim": 3,
+            "chi_exact": 4 if spec.bc_x == "periodic" else 2,
+            "tol": 0.0,
+        }
     elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
-        conv_crit = {"method": "2-site_dmrg_cl2_cosets" if chosen != "mps" else "2-site_dmrg", "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-9}
+        if spec.is_spin1:
+            conv_crit = {"method": "2-site_fsa_mpo_dmrg", "local_dim": 3, "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-10}
+        else:
+            conv_crit = {"method": "2-site_dmrg_cl2_cosets" if chosen != "mps" else "2-site_dmrg", "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-9}
     elif chosen == "majorana_qmc":
         conv_crit = {
             "method": (
@@ -2048,7 +2413,7 @@ def run_experiment(
         "statistical_error": stat_err,
         "eigenstate_quality": (
             "exact"
-            if chosen in ("stabilizer", "free_majorana", "ed")
+            if chosen in ("stabilizer", "free_majorana", "aklt_exact", "ed")
             else (
                 "high (sigma_H^2 / P^2 < 1e-4)"
                 if (var_ps2 is not None and var_ps2 < 1e-4)
@@ -2058,12 +2423,13 @@ def run_experiment(
         "cross_checks": cross_checks,
         "finite_size_constraints": {
             "num_spins": p,
+            "local_hilbert_dim": spec.local_hilbert_dim,
             "dimensions": (
                 [spec.l1, spec.l2, spec.l3]
                 if spec.family == "hyperhoneycomb_3d"
                 else (
                     [spec.resolved_n_sites()]
-                    if spec.family in ("hubbard_1d", "tv_chain_1d")
+                    if spec.family in ("hubbard_1d", "tv_chain_1d", "spin1_haldane_chain")
                     else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
                 )
             ),
@@ -2082,14 +2448,21 @@ def run_experiment(
         },
         "interpretation_guardrails": (
             [
-                "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
-                "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                "Open-chain Spin-1 Haldane ground states exhibit 4-fold quasi-degeneracy from two fractionalized Spin-1/2 edge modes (Delta_edge ~ exp(-L/xi)); distinguish Delta_edge = |E_0(S^z=1) - E_0(S^z=0)| from the bulk Haldane gap Delta_Haldane = E_0(S^z=2) - min(E_0(0), E_0(1)).",
+                "Nonlocal den Nijs-Rommelse string order O_str^z(r) > 0 and 2-fold Schmidt entanglement-spectrum doublet degeneracy rely on preserving Z_2 x Z_2 dihedral pi-rotation / bond-inversion SPT symmetries.",
             ]
-            if spec.is_fermionic
-            else [
-                "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
-                "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
-            ]
+            if spec.is_spin1
+            else (
+                [
+                    "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
+                    "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                ]
+                if spec.is_fermionic
+                else [
+                    "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
+                    "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
+                ]
+            )
         ),
     }
     if chosen == "majorana_qmc" and "min_swap_rate" in obs and obs["min_swap_rate"] is not None:
@@ -2148,7 +2521,7 @@ def compare_solvers(
         )
 
     ref_e_ps: float | None = None
-    for ref_key in ("ed", "fermionic_ed", "free_majorana", "stabilizer"):
+    for ref_key in ("ed", "aklt_exact", "spin1_ed", "fermionic_ed", "free_majorana", "stabilizer"):
         r = runs.get(ref_key)
         if r and r.get("eligible") and r.get("observables", {}).get("energy_per_spin") is not None:
             ref_e_ps = float(r["observables"]["energy_per_spin"])
@@ -2166,11 +2539,20 @@ def compare_solvers(
             "eligible": True,
             "energy_per_spin": e_ps,
             "energy_per_site": ob.get("energy_per_site"),
+            "energy_per_bond": ob.get("energy_per_bond"),
             "abs_energy_error_per_spin": abs(e_ps - ref_e_ps) if ref_e_ps is not None else None,
             "energy_variance": ob.get("energy_variance"),
             "half_cut_entropy": s_ee,
             "mean_flux": ob.get("mean_flux"),
             "gap": ob.get("gap"),
+            "haldane_gap": ob.get("haldane_gap"),
+            "edge_triplet_splitting": ob.get("edge_triplet_splitting"),
+            "string_order_bulk": ob.get("string_order_bulk"),
+            "staggered_zz_bulk": ob.get("staggered_zz_bulk"),
+            "spt_entanglement_doublet_splitting": ob.get("spt_entanglement_doublet_splitting"),
+            "aklt_exact_energy_abs_error": ob.get("aklt_exact_energy_abs_error"),
+            "aklt_exact_mps_fidelity": ob.get("aklt_exact_mps_fidelity"),
+            "phase_diagnosis": ob.get("phase_diagnosis"),
             "spin_gap": ob.get("spin_gap"),
             "magic_m2": ob.get("magic_m2"),
             "fermion_parity": ob.get("fermion_parity"),
@@ -2281,6 +2663,42 @@ def scan_parameter(
                     periodic_y=fm_base.periodic_y,
                     base_t_perp=fm_base.t_perp,
                 )
+    elif (
+        base_spec.is_spin1
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "Spin1HaldaneCpp")
+        and not compute_gap
+        and param_name in ("D", "D_aniso", "beta_bq", "beta", "J", "hz", "Bz", "hx", "Bx")
+        and len(vals) >= 2
+    ):
+        s1_base = base_spec.to_spin1_model()
+        cpp_p_name = (
+            "D"
+            if param_name in ("D", "D_aniso")
+            else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
+        )
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+            if resolved_s == "mps":
+                stm_batch_cache[s_name] = _cpp.Spin1HaldaneCpp.scan_parameter_stm(
+                    n_sites=s1_base.n_sites,
+                    periodic=s1_base.periodic,
+                    param_name=cpp_p_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    base_J=s1_base.J,
+                    base_beta_bq=s1_base.beta_bq,
+                    base_D=s1_base.D,
+                    base_hz=s1_base.hz,
+                    base_hx=s1_base.hx,
+                    sz_target=s1_base.sz_target,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    seed=seed,
+                )
 
     for idx, val in enumerate(vals):
         sp = base_spec.with_param(param_name, val)
@@ -2297,7 +2715,9 @@ def scan_parameter(
                     "hermitian_verified": True,
                     "hamiltonian_formula": sp.rendered_hamiltonian_formula(),
                     "solver_used": resolved_s,
-                    "backend_used": "cpp20_kamestm_fermionic_camps",
+                    "backend_used": (
+                        "cpp20_kamestm_spin1_fsa_dmrg" if sp.is_spin1 else "cpp20_kamestm_fermionic_camps"
+                    ),
                     "energy_variance_per_spin2": var_ps2,
                     "stm_commits": int(stm_rec["stm_commits"]),
                     "coop_improvements": int(stm_rec["coop_improvements"]),
@@ -2465,13 +2885,24 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
     function getScanMetrics() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
       const isFermion = sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d";
+      const isSpin1 = sp.family === "spin1_haldane_chain";
       if (PAYLOAD.kind === "scan") {{
+        if (isSpin1) {{
+          return [
+            {{ key: "string_order_bulk", label: "String Order O_str^z (bulk)" }},
+            {{ key: "staggered_zz_bulk", label: "Néel AFM (-1)^r ⟨S_i^z S_j^z⟩" }},
+            {{ key: "spt_entanglement_doublet_splitting", label: "SPT Doublet Split |p_0 - p_1|" }},
+            {{ key: "haldane_gap", label: "Bulk Haldane Gap Δ_H" }},
+            {{ key: "energy_per_spin", label: "Energy E/L" }},
+            {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
+          ];
+        }}
         if (sp.family === "hubbard_2d") {{
           return [
             {{ key: "pair_rung_singlet_conn_nonlocal_sum", label: "Rung Singlet Σ P_rung^conn" }},
-            {{ key: "pair_rung_leg_cross_conn_sum", label: "d-Wave Cross Σ P_rl^conn" }},
+            {{ key: "pair_rung_leg_cross_conn_sum", label: "Rung-Leg Cross Σ P_rl^conn" }},
             {{ key: "pair_swave_conn_nonlocal_sum", label: "On-Site s-Wave Σ P_s^conn" }},
-            {{ key: "spin_gap", label: "Spin Gap Δ_spin" }},
+            {{ key: "spin_gap", label: "S=1 Excitation Δ_(S=1)" }},
             {{ key: "energy_per_spin", label: "Energy E/P" }},
             {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
           ];
@@ -2502,11 +2933,20 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           {{ key: "energy_per_spin", label: "Energy E(T)/P" }}
         ];
       }}
+      if (isSpin1) {{
+        return [
+          {{ key: "string_order_corr", label: "String Order O_str^z(r)" }},
+          {{ key: "staggered_zz_corr", label: "Staggered Spin (-1)^r ⟨S_0^z S_r^z⟩" }},
+          {{ key: "entanglement_spectrum", label: "Schmidt Spectrum p_α" }},
+          {{ key: "edge_polarized_sz_profile", label: "Edge Spin-1/2 Profile ⟨S_i^z⟩" }},
+          {{ key: "bars", label: "Solver Entanglement S_EE" }}
+        ];
+      }}
       if (isFermion) {{
         const tabs = [];
         if (sp.family === "hubbard_2d") {{
           tabs.push({{ key: "pair_rung_singlet_conn", label: "Rung Singlet Pair P_rung^conn(r)" }});
-          tabs.push({{ key: "pair_rung_leg_cross_conn", label: "d-Wave Rung-Leg Cross P_rl^conn(r)" }});
+          tabs.push({{ key: "pair_rung_leg_cross_conn", label: "Rung-Leg Cross P_rl^conn(r)" }});
           tabs.push({{ key: "pair_swave_conn", label: "On-Site s-Wave Pair P_s^conn(r)" }});
           tabs.push({{ key: "pair_leg_singlet_conn", label: "Leg Singlet Pair P_leg^conn(r)" }});
           tabs.push({{ key: "density_corr_conn", label: "Connected Density D^conn(r)" }});
@@ -2659,20 +3099,29 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
 
       const curMetricKey = METRICS[activeMetric]?.key || "bars";
       if (curMetricKey !== "bars") {{
-        // Fermionic real-space correlation profile P_conn(r) / D_conn(r) across solvers!
+        // Fermionic or Spin-1 real-space / Schmidt profile across solvers!
         const runMap = PAYLOAD.kind === "comparison" ? (PAYLOAD.runs || {{}}) : {{ [PAYLOAD.solver || "result"]: PAYLOAD }};
         const series = [];
         let xs = [];
+        const isSpecTab = curMetricKey === "entanglement_spectrum";
+        const isSiteTab = curMetricKey === "edge_polarized_sz_profile";
         const distKey = curMetricKey === "pair_rung_leg_cross_conn"
           ? "cross_pair_distances"
-          : (curMetricKey === "pair_leg_singlet_conn" ? "leg_pair_distances" : "pair_distances");
+          : (curMetricKey === "pair_leg_singlet_conn"
+              ? "leg_pair_distances"
+              : ((curMetricKey === "string_order_corr" || curMetricKey === "staggered_zz_corr") ? "distances" : "pair_distances"));
         Object.entries(runMap).forEach(([sName, rObj], si) => {{
           if (!rObj || rObj.eligible === false) return;
           const ob = rObj.observables || {{}};
-          const arr = ob[curMetricKey];
+          let arr = ob[curMetricKey];
+          if (isSpecTab && Array.isArray(ob.spt_entanglement_spectrum_sz1) && ob.spt_entanglement_spectrum_sz1.length > 0) {{
+            arr = ob.spt_entanglement_spectrum_sz1;
+          }} else if (isSiteTab && (!Array.isArray(arr) || arr.length === 0)) {{
+            arr = ob.local_sz;
+          }}
           if (Array.isArray(arr) && arr.length > 0) {{
             if (!xs.length) {{
-              const dArr = ob[distKey];
+              const dArr = (isSpecTab || isSiteTab) ? null : ob[distKey];
               xs = (Array.isArray(dArr) && dArr.length === arr.length) ? dArr : arr.map((_, idx) => idx);
             }}
             series.push({{ name: sName, col: SERIES_COLORS[si % SERIES_COLORS.length], ys: arr }});
@@ -2686,6 +3135,8 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           const xDen = Math.max(1, xs.length - 1);
           const mapIdxX = idx => padL + (xs.length === 1 ? 0.5 : (idx / xDen)) * pw;
           const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
+          const xPrefix = isSpecTab ? "α=" : (isSiteTab ? "i=" : "r=");
+          const xReadoutPrefix = isSpecTab ? "Schmidt index α" : (isSiteTab ? "Site i" : "Distance r");
           ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
           for (let g = 0; g <= 4; g++) {{
             const yv = y0 + (g / 4) * (y1 - y0);
@@ -2699,7 +3150,9 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
             ctx.setLineDash([]);
           }}
           xs.forEach((rv, i) => {{
-            ctx.textAlign = "center"; ctx.fillText(`r=${{rv}}`, mapIdxX(i), padT + ph + 18);
+            if (xs.length <= 16 || i % Math.ceil(xs.length / 10) === 0) {{
+              ctx.textAlign = "center"; ctx.fillText(`${{xPrefix}}${{rv}}`, mapIdxX(i), padT + ph + 18);
+            }}
           }});
           series.forEach((sr, si) => {{
             ctx.strokeStyle = sr.col; ctx.lineWidth = 2.2;
@@ -2715,7 +3168,7 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           const hi = Math.min(Math.max(0, hoverIdx), xs.length - 1);
           ctx.strokeStyle = pal.fg; ctx.setLineDash([3, 3]);
           ctx.beginPath(); ctx.moveTo(mapIdxX(hi), padT); ctx.lineTo(mapIdxX(hi), padT + ph); ctx.stroke(); ctx.setLineDash([]);
-          readout.textContent = [`Distance r = ${{xs[hi]}}`, ...series.map(sr => `${{sr.name}}: ${{(sr.ys[hi] ?? 0).toFixed(6)}}`)].join("  |  ");
+          readout.textContent = [`${{xReadoutPrefix}} = ${{xs[hi]}}`, ...series.map(sr => `${{sr.name}}: ${{(sr.ys[hi] ?? 0).toFixed(6)}}`)].join("  |  ");
           return;
         }}
       }}
@@ -2748,7 +3201,11 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
     function renderSummary() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
       const isFerm = (sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d");
-      if (sp.family === "hubbard_2d") {{
+      const isSpin1 = (sp.family === "spin1_haldane_chain");
+      if (isSpin1) {{
+        const jVal = (sp.J && Math.abs(sp.J) > 1e-15) ? sp.J : 1.0;
+        subEl.textContent = `family=spin1_haldane_chain · d=3 Spin-1 · L=${{sp.P}} sites (dim=3^${{sp.P}}) · bc=${{sp.bc_x}} · J=${{jVal}} · beta_bq=${{(sp.beta_bq ?? 0).toFixed(4)}} · D=${{sp.D_aniso ?? 0}} · S_tot^z=${{sp.sz_target ?? 0}}`;
+      }} else if (sp.family === "hubbard_2d") {{
         const tpVal = sp.t_perp != null ? sp.t_perp : sp.t;
         subEl.textContent = `family=hubbard_2d · ${{sp.l1}}×${{sp.l2}}=${{sp.l1 * sp.l2}} sites (P=${{sp.P}} modes) · N=(${{sp.n_up}}↑, ${{sp.n_down}}↓) · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · t=${{sp.t}} · t_perp=${{tpVal}} · t'=${{sp.t_prime}} · U=${{sp.U}}`;
       }} else if (sp.family === "hubbard_1d") {{
@@ -2764,21 +3221,25 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
       if (PAYLOAD.kind === "comparison") {{
         const cmp = PAYLOAD.comparison;
         const is2d = (sp.family === "hubbard_2d");
-        const extraHdr = is2d
-          ? `<th>Σ P_rung^conn</th><th>Σ P_rl^conn (d)</th><th>⟨(-1)^N⟩</th>`
-          : (isFerm ? `<th>Σ P_conn(1..3)</th><th>⟨(-1)^N⟩</th>` : `<th>⟨W_p⟩</th>`);
-        const colSpan = is2d ? 8 : (isFerm ? 7 : 6);
+        const extraHdr = isSpin1
+          ? `<th>O_str^z (bulk)</th><th>|p_0 - p_1|</th><th>Δ_Haldane</th>`
+          : (is2d
+              ? `<th>Σ P_rung^conn</th><th>Σ P_rl^conn</th><th>⟨(-1)^N⟩</th>`
+              : (isFerm ? `<th>Σ P_conn(1..3)</th><th>⟨(-1)^N⟩</th>` : `<th>⟨W_p⟩</th>`));
+        const colSpan = (isSpin1 || is2d) ? 8 : (isFerm ? 7 : 6);
         html += `<table><thead><tr><th>Solver</th><th>E / P</th><th>|ΔE| / P</th><th>Var σ_H²</th><th>Half-Cut S_EE</th>${{extraHdr}}<th>Time (s)</th></tr></thead><tbody>`;
         Object.entries(cmp.per_solver).forEach(([k, v]) => {{
           if (!v.eligible) {{
             html += `<tr><td>${{k}}</td><td colspan="${{colSpan}}" class="muted">Refused: ${{v.reason}}</td></tr>`;
           }} else {{
             const pSum = v.pair_swave_conn_nonlocal_sum ?? v.pair_triplet_pwave_conn_nonlocal_sum;
-            const extraCols = is2d
-              ? `<td>${{v.pair_rung_singlet_conn_nonlocal_sum != null ? v.pair_rung_singlet_conn_nonlocal_sum.toFixed(5) : "—"}}</td><td>${{v.pair_rung_leg_cross_conn_sum != null ? v.pair_rung_leg_cross_conn_sum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
-              : (isFerm
-                  ? `<td>${{pSum != null ? pSum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
-                  : `<td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td>`);
+            const extraCols = isSpin1
+              ? `<td>${{v.string_order_bulk != null ? v.string_order_bulk.toFixed(5) : "—"}}</td><td>${{v.spt_entanglement_doublet_splitting != null ? v.spt_entanglement_doublet_splitting.toExponential(2) : "—"}}</td><td>${{v.haldane_gap != null ? v.haldane_gap.toFixed(5) : "—"}}</td>`
+              : (is2d
+                  ? `<td>${{v.pair_rung_singlet_conn_nonlocal_sum != null ? v.pair_rung_singlet_conn_nonlocal_sum.toFixed(5) : "—"}}</td><td>${{v.pair_rung_leg_cross_conn_sum != null ? v.pair_rung_leg_cross_conn_sum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
+                  : (isFerm
+                      ? `<td>${{pSum != null ? pSum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
+                      : `<td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td>`));
             html += `<tr><td>${{k}}</td><td>${{v.energy_per_spin?.toFixed(6) ?? "—"}}</td><td>${{v.abs_energy_error_per_spin?.toExponential(2) ?? "ref"}}</td><td>${{v.energy_variance?.toExponential(2) ?? "—"}}</td><td>${{(v.half_cut_entropy ?? 0).toFixed(4)}}</td>${{extraCols}}<td>${{v.elapsed_s?.toFixed(3) ?? "—"}}</td></tr>`;
           }}
         }});
@@ -2801,7 +3262,11 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         draw();
       }} else {{
         const sp = PAYLOAD.spec || {{}};
-        if (sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d") {{
+        if (sp.family === "spin1_haldane_chain") {{
+          const maxR = Math.max(1, (sp.P || sp.n_sites || sp.l1 || 8) - 1);
+          hoverIdx = Math.round(frac * maxR);
+          draw();
+        }} else if (sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d") {{
           const maxR = Math.max(1, (sp.family === "hubbard_2d" ? (sp.l1 || 4) : (sp.n_sites || sp.l1 || 6)) - 1);
           hoverIdx = Math.round(frac * maxR);
           draw();

@@ -19,6 +19,7 @@
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
+#include "spin1_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "versor_eigen.hpp"
 
@@ -131,6 +132,61 @@ py::dict fermionic_obs_to_py_dict(const FermionicObservablesCpp& r) {
         d["integrated_nonlocal_pair_conn"] = ch;
     }
     d["dominant_pairing_candidate"] = r.dominant_pairing_candidate;
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
+}
+
+py::dict spin1_obs_to_py_dict(const Spin1ObservablesCpp& r) {
+    py::dict d;
+    d["family"] = "spin1_haldane_chain";
+    d["local_dim"] = r.local_dim;
+    d["num_sites"] = r.num_sites;
+    d["bc"] = r.bc;
+    d["sector_dimension"] = r.sector_dimension;
+    d["energy"] = r.energy;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_per_bond"] = r.energy_per_bond;
+    d["energy_variance"] = r.energy_variance;
+    d["gap"] = r.has_gap ? py::cast(r.haldane_gap) : py::none();
+    d["haldane_gap"] = r.has_gap ? py::cast(r.haldane_gap) : py::none();
+    d["intra_sector_gap"] = r.has_intra_gap ? py::cast(r.intra_sector_gap) : py::none();
+    d["edge_triplet_splitting"] = r.has_edge_splitting ? py::cast(r.edge_triplet_splitting) : py::none();
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["entanglement_spectrum"] = r.entanglement_spectrum;
+    d["spt_entanglement_spectrum_sz1"] =
+        r.has_spt_sz1 ? py::cast(r.spt_entanglement_spectrum_sz1) : py::none();
+    d["spt_entanglement_doublet_splitting"] = r.spt_entanglement_doublet_splitting;
+    d["aklt_exact_energy_abs_error"] =
+        r.has_aklt_check ? py::cast(r.aklt_exact_energy_abs_error) : py::none();
+    if (r.has_aklt_fidelity) {
+        d["aklt_exact_mps_fidelity"] = r.aklt_exact_mps_fidelity;
+    }
+    d["local_sz"] = r.local_sz;
+    d["total_sz"] = r.total_sz;
+    d["sz_variance"] = r.sz_variance;
+    d["edge_spin_left"] = r.edge_spin_left;
+    d["edge_spin_right"] = r.edge_spin_right;
+    if (r.has_edge_polarized) {
+        d["edge_polarized_sz_profile"] = r.edge_polarized_sz_profile;
+        d["edge_spin_left_polarized"] = r.edge_spin_left_polarized;
+        d["edge_spin_right_polarized"] = r.edge_spin_right_polarized;
+    }
+    d["distances"] = r.distances;
+    d["string_order_corr"] = r.string_order_corr;
+    d["string_order_bulk"] = r.string_order_bulk;
+    py::list win;
+    win.append(r.string_order_window[0]);
+    win.append(r.string_order_window[1]);
+    d["string_order_window"] = win;
+    d["spin_zz_corr"] = r.spin_zz_corr;
+    d["staggered_zz_corr"] = r.staggered_zz_corr;
+    d["staggered_zz_bulk"] = r.staggered_zz_bulk;
+    d["spin_dot_corr"] = r.spin_dot_corr;
+    if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
+    if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
+    d["max_bond_dim_used"] = r.max_bond_dim_used;
+    d["chi_max"] = r.chi_max;
+    d["phase_diagnosis"] = r.phase_diagnosis;
     d["elapsed_s"] = r.elapsed_s;
     return d;
 }
@@ -1468,5 +1524,175 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("periodic_x") = py::none(),
             py::arg("periodic_y") = py::none(),
             py::arg("base_t_perp") = py::none()
+        );
+
+    py::class_<Spin1HaldaneCpp, std::shared_ptr<Spin1HaldaneCpp>>(m, "Spin1HaldaneCpp")
+        .def(
+            py::init([](
+                int n_sites,
+                bool periodic,
+                double J,
+                double beta_bq,
+                double D,
+                double hz,
+                double hx,
+                int sz_target
+            ) {
+                return kame_make_shared<Spin1HaldaneCpp>(n_sites, periodic, J, beta_bq, D, hz, hx, sz_target);
+            }),
+            py::arg("n_sites") = 8,
+            py::arg("periodic") = false,
+            py::arg("J") = 1.0,
+            py::arg("beta_bq") = 0.0,
+            py::arg("D") = 0.0,
+            py::arg("hz") = 0.0,
+            py::arg("hx") = 0.0,
+            py::arg("sz_target") = 0
+        )
+        .def_property_readonly("n_sites", &Spin1HaldaneCpp::n_sites)
+        .def_property_readonly("periodic", &Spin1HaldaneCpp::periodic)
+        .def_property_readonly("sector_dimension", &Spin1HaldaneCpp::sector_dimension)
+        .def_property_readonly("u1_sz_conserved", &Spin1HaldaneCpp::u1_sz_conserved)
+        .def_property_readonly("is_aklt_point", &Spin1HaldaneCpp::is_aklt_point)
+        .def(
+            "exact_aklt_observables",
+            [](const Spin1HaldaneCpp& self) {
+                Spin1ObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_aklt_observables();
+                }
+                return spin1_obs_to_py_dict(r);
+            }
+        )
+        .def(
+            "exact_sector_ed",
+            [](const Spin1HaldaneCpp& self, bool compute_gap, int max_iter, double tol, uint64_t seed) {
+                Spin1ObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, max_iter, tol, seed);
+                }
+                return spin1_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("max_iter") = 180,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_mps",
+            [](
+                const Spin1HaldaneCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int n_trials,
+                bool compute_gap,
+                bool compute_variance,
+                double u1_penalty_weight,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                Spin1ObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_mps(
+                        chi_max, n_sweeps, n_trials, compute_gap, compute_variance,
+                        u1_penalty_weight, lanczos_iter, tol, seed
+                    );
+                }
+                return spin1_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 32,
+            py::arg("n_sweeps") = 10,
+            py::arg("n_trials") = 2,
+            py::arg("compute_gap") = false,
+            py::arg("compute_variance") = true,
+            py::arg("u1_penalty_weight") = 20.0,
+            py::arg("lanczos_iter") = 28,
+            py::arg("tol") = 1e-10,
+            py::arg("seed") = 42ULL
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int n_sites,
+                bool periodic,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_J,
+                double base_beta_bq,
+                double base_D,
+                double base_hz,
+                double base_hx,
+                int sz_target,
+                int chi_max,
+                int n_sweeps,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                double u1_penalty_weight,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                std::vector<Spin1ObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) = Spin1HaldaneCpp::scan_parameter_stm(
+                        n_sites, periodic, param_name, values, base_J, base_beta_bq, base_D, base_hz, base_hx,
+                        sz_target, chi_max, n_sweeps, n_trials, coop_rounds, compute_variance,
+                        u1_penalty_weight, lanczos_iter, tol, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), variances(n_pts), s_half(n_pts), str_bulk(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    variances(i) = ri.energy_variance;
+                    s_half(i) = ri.half_cut_entropy;
+                    str_bulk(i) = ri.string_order_bulk;
+                    py_res.append(spin1_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["energy_variances"] = variances;
+                out["half_cut_entropies"] = s_half;
+                out["string_order_bulks"] = str_bulk;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("n_sites") = 12,
+            py::arg("periodic") = false,
+            py::arg("param_name") = "D",
+            py::arg("values"),
+            py::arg("base_J") = 1.0,
+            py::arg("base_beta_bq") = 0.0,
+            py::arg("base_D") = 0.0,
+            py::arg("base_hz") = 0.0,
+            py::arg("base_hx") = 0.0,
+            py::arg("sz_target") = 0,
+            py::arg("chi_max") = 32,
+            py::arg("n_sweeps") = 10,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("u1_penalty_weight") = 20.0,
+            py::arg("lanczos_iter") = 28,
+            py::arg("tol") = 1e-10,
+            py::arg("seed") = 42ULL
         );
 }

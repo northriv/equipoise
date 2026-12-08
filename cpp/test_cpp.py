@@ -635,6 +635,110 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             self.assertGreater(float(res_2d[idx_rep]["pair_rung_singlet_conn_nonlocal_sum"]), 0.05)
             self.assertLess(float(res_2d[idx_rep]["pair_rung_leg_cross_conn_sum"]), -0.025)
 
+        # Half-filled Mott insulator (N=(4,4), U=8) and weak-rung chains (t_perp=0.2) audit guardrails in C++20
+        cpp_mott = cpp.FermionicCampsCpp(
+            "hubbard_2d", 8, False, 1.0, 0.0, 8.0, 0.0, 0.0, 0.0, 4, 4, -1,
+            l1=4, l2=2, periodic_x=False, periodic_y=False, t_perp=1.2,
+        )
+        ed_mott_c = cpp_mott.exact_sector_ed(compute_gap=False)
+        self.assertFalse(ed_mott_c["d_wave_sign_reversal_verified"])
+        self.assertIn("mott", ed_mott_c["dominant_pairing_candidate"])
+
+        cpp_weak_rung = cpp.FermionicCampsCpp(
+            "hubbard_2d", 8, False, 1.0, 0.0, 4.0, 0.0, 0.0, 0.0, 3, 3, -1,
+            l1=4, l2=2, periodic_x=False, periodic_y=False, t_perp=0.2,
+        )
+        ed_wr_c = cpp_weak_rung.exact_sector_ed(compute_gap=False)
+        self.assertFalse(ed_wr_c["d_wave_sign_reversal_verified"])
+        self.assertNotEqual(ed_wr_c["dominant_pairing_candidate"], "d_wave_rung_singlet")
+
+    def test_spin1_haldane_aklt_sector_ed_fsa_dmrg_and_kamestm_parity(self):
+        from equipoise.spin1 import Spin1HaldaneChain
+
+        # 1. Exact 10-digit Python <-> C++20 parity on AKLT (open & periodic) and sector ED (U(1) & hx != 0)
+        for periodic_flag, bc_str in [(False, "open"), (True, "periodic")]:
+            py_ak = Spin1HaldaneChain(n_sites=8, bc=bc_str, J=1.0, beta_bq=1.0 / 3.0, D=0.0)
+            cpp_ak = cpp.Spin1HaldaneCpp(8, periodic_flag, 1.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0)
+            ak_py = py_ak.exact_aklt_observables()
+            ak_cpp = cpp_ak.exact_aklt_observables()
+            ed_py = py_ak.exact_sector_ed(compute_gap=True)
+            ed_cpp = cpp_ak.exact_sector_ed(compute_gap=True)
+            self.assertAlmostEqual(float(ak_cpp["energy"]), float(ak_py["energy"]), places=11)
+            self.assertAlmostEqual(float(ed_cpp["energy"]), float(ed_py["energy"]), places=10)
+            self.assertAlmostEqual(float(ed_cpp["haldane_gap"]), float(ed_py["haldane_gap"]), places=9)
+            self.assertAlmostEqual(float(ak_cpp["string_order_bulk"]), float(ak_py["string_order_bulk"]), places=10)
+            self.assertTrue(np.allclose(ak_cpp["string_order_corr"], ak_py["string_order_corr"], atol=1e-10))
+            if periodic_flag:
+                self.assertAlmostEqual(float(ed_cpp["string_order_bulk"]), float(ed_py["string_order_bulk"]), places=9)
+            else:
+                # Open AKLT has exact 2-fold S_tot=0 / S_tot=1 degeneracy inside S_tot^z=0 (differing by O(3^-r)),
+                # whereas S_tot^z=+1 is unique and matches to 10 digits:
+                self.assertAlmostEqual(float(ed_cpp["string_order_bulk"]), float(ak_py["string_order_bulk"]), delta=1e-3)
+                py_ak1 = Spin1HaldaneChain(n_sites=8, bc="open", J=1.0, beta_bq=1.0 / 3.0, D=0.0, sz_target=1)
+                cpp_ak1 = cpp.Spin1HaldaneCpp(8, False, 1.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 1)
+                self.assertAlmostEqual(
+                    float(cpp_ak1.exact_sector_ed(compute_gap=False)["string_order_bulk"]),
+                    float(py_ak1.exact_sector_ed(compute_gap=False)["string_order_bulk"]),
+                    places=10,
+                )
+                self.assertLess(float(ed_cpp["edge_triplet_splitting"]), 1e-9)
+                self.assertLess(float(ed_cpp["spt_entanglement_doublet_splitting"]), 1e-9)
+                self.assertTrue(
+                    np.allclose(ed_cpp["edge_polarized_sz_profile"], ed_py["edge_polarized_sz_profile"], atol=1e-9)
+                )
+
+        for cfg in [
+            dict(n_sites=7, periodic=False, J=1.0, beta_bq=0.15, D=0.35, hz=0.0, hx=0.0, sz_target=0),
+            dict(n_sites=6, periodic=True, J=1.0, beta_bq=-0.12, D=-0.25, hz=0.0, hx=0.0, sz_target=0),
+            dict(n_sites=5, periodic=False, J=1.0, beta_bq=0.10, D=0.20, hz=0.09, hx=0.19, sz_target=0),
+        ]:
+            py_s1 = Spin1HaldaneChain(
+                n_sites=cfg["n_sites"],
+                bc="periodic" if cfg["periodic"] else "open",
+                J=cfg["J"],
+                beta_bq=cfg["beta_bq"],
+                D=cfg["D"],
+                hz=cfg["hz"],
+                hx=cfg["hx"],
+                sz_target=cfg["sz_target"],
+            )
+            cpp_s1 = cpp.Spin1HaldaneCpp(**cfg)
+            ep = py_s1.exact_sector_ed(compute_gap=True)
+            ec = cpp_s1.exact_sector_ed(compute_gap=True)
+            self.assertAlmostEqual(float(ec["energy"]), float(ep["energy"]), places=10)
+            self.assertAlmostEqual(float(ec["half_cut_entropy"]), float(ep["half_cut_entropy"]), places=9)
+            self.assertAlmostEqual(float(ec["string_order_bulk"]), float(ep["string_order_bulk"]), places=9)
+            self.assertTrue(np.allclose(ec["string_order_corr"], ep["string_order_corr"], atol=1e-9))
+            self.assertTrue(np.allclose(ec["staggered_zz_corr"], ep["staggered_zz_corr"], atol=1e-9))
+            if ep["haldane_gap"] is not None:
+                self.assertAlmostEqual(float(ec["haldane_gap"]), float(ep["haldane_gap"]), places=8)
+
+        # 2. C++20 Sparse FSA-MPO DMRG vs Sector ED on L = 10 Spin-1 Heisenberg chain (3^10 = 59,049)
+        cpp_h10 = cpp.Spin1HaldaneCpp(10, False, 1.0, 0.0, 0.0, 0.0, 0.0, 0)
+        ed_h10 = cpp_h10.exact_sector_ed(compute_gap=True)
+        mps_h10 = cpp_h10.run_mps(chi_max=32, n_sweeps=10, n_trials=2, compute_gap=True, compute_variance=True, seed=42)
+        self.assertAlmostEqual(float(mps_h10["energy_per_spin"]), float(ed_h10["energy_per_spin"]), delta=2e-5)
+        self.assertAlmostEqual(float(mps_h10["haldane_gap"]), float(ed_h10["haldane_gap"]), delta=3e-3)
+        self.assertAlmostEqual(float(mps_h10["string_order_bulk"]), float(ed_h10["string_order_bulk"]), delta=3e-3)
+        self.assertLess(float(mps_h10["energy_variance"]) / 100.0, 1e-5)
+
+        # 3. Lock-free kamestm cooperative single-ion anisotropy scan across D in [-0.8, 0.0, 0.8, 1.8] on L = 12
+        d_grid = np.array([-0.8, 0.0, 0.8, 1.8], dtype=np.float64)
+        sc0 = cpp.Spin1HaldaneCpp.scan_parameter_stm(
+            n_sites=12, periodic=False, param_name="D", values=d_grid,
+            chi_max=28, n_sweeps=8, n_trials=2, coop_rounds=0, seed=42,
+        )
+        sc1 = cpp.Spin1HaldaneCpp.scan_parameter_stm(
+            n_sites=12, periodic=False, param_name="D", values=d_grid,
+            chi_max=28, n_sweeps=8, n_trials=2, coop_rounds=1, seed=42,
+        )
+        self.assertGreaterEqual(int(sc1["stm_commits"]), 4)
+        self.assertTrue(np.all(sc1["energies"] <= sc0["energies"] + 1e-10))
+        r_list = sc1["results"]
+        self.assertGreater(float(r_list[0]["staggered_zz_bulk"]), 0.60)
+        self.assertGreater(float(r_list[1]["string_order_bulk"]), 0.30)
+        self.assertLess(float(r_list[3]["string_order_bulk"]), 0.03)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

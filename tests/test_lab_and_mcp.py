@@ -182,7 +182,7 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         self.assertFalse(est_huge["eligible"])
 
     def test_all_six_model_families_and_solver_cross_validation(self):
-        self.assertEqual(len(list_supported_models()), 9)
+        self.assertEqual(len(list_supported_models()), 10)
 
         # 1. 2D Toric Code: exact stabilizer vs ED, then perturbed Toric Code: ED vs CAMPS
         tc = SpinModelSpec(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=1.0)
@@ -265,6 +265,14 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         r_hh = run_experiment(hh, solver="free_majorana")
         self.assertAlmostEqual(r_hh["observables"]["energy_per_spin"], -0.197, delta=0.03)
 
+        # 6. Generalized d = 3 Spin-1 Haldane / AKLT chain: aklt_exact vs ED vs MPS + qubit CAMPS refusal
+        s1_ak = SpinModelSpec(family="spin1_haldane_chain", n_sites=6, boundary="open", J=1.0, beta_bq=1.0 / 3.0)
+        with self.assertRaises(SolverRefusalError):
+            run_experiment(s1_ak, solver="camps")
+        cmp_s1 = compare_solvers(s1_ak, solvers=["aklt_exact", "ed", "mps"], chi_max=10, n_sweeps=6, n_trials=1)
+        self.assertLess(cmp_s1["comparison"]["per_solver"]["aklt_exact"]["abs_energy_error_per_spin"], 1e-10)
+        self.assertLess(cmp_s1["comparison"]["per_solver"]["mps"]["abs_energy_error_per_spin"], 1e-8)
+
     def test_cli_subcommands_and_html_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             html_file = str(pathlib.Path(tmp) / "scan.html")
@@ -274,7 +282,7 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(["models", "--json"])
             self.assertEqual(rc, 0)
-            self.assertEqual(len(json.loads(buf.getvalue())), 9)
+            self.assertEqual(len(json.loads(buf.getvalue())), 10)
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

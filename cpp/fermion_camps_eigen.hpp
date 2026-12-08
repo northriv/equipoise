@@ -1908,7 +1908,7 @@ private:
         finalize_dominant_pairing_channel_(obs);
     }
 
-    static void finalize_dominant_pairing_channel_(FermionicObservablesCpp& obs) {
+    void finalize_dominant_pairing_channel_(FermionicObservablesCpp& obs) const {
         if (obs.is_2d) {
             double s_sw = 0.0, s_rung = 0.0, s_leg = 0.0, s_cross = 0.0, s_tp = 0.0;
             for (int r = 1; r < obs.pair_swave_conn.size(); ++r) s_sw += obs.pair_swave_conn(r);
@@ -1922,9 +1922,13 @@ private:
             obs.pair_leg_singlet_conn_nonlocal_sum = s_leg;
             obs.pair_rung_leg_cross_conn_sum = s_cross;
             obs.pair_triplet_pwave_conn_nonlocal_sum = s_tp;
-            obs.d_wave_sign_reversal_verified = (s_rung > 1e-4 && s_cross < -1e-4);
+            const double doping_2d = 1.0 - static_cast<double>(n_elec_) / static_cast<double>(n_sites_);
+            const bool is_doped_2d = std::abs(doping_2d) > 1e-6;
+            obs.d_wave_sign_reversal_verified = (is_doped_2d && s_rung > 1e-2 && s_cross < -1e-2);
 
-            if (obs.d_wave_sign_reversal_verified && s_rung >= std::max({s_sw, s_tp, s_leg})) {
+            if (!is_doped_2d && U_ > 1e-9) {
+                obs.dominant_pairing_candidate = "mott_rung_singlet_insulator (half_filled)";
+            } else if (obs.d_wave_sign_reversal_verified && s_rung >= std::max({s_sw, s_tp, s_leg})) {
                 obs.dominant_pairing_candidate = "d_wave_rung_singlet";
             } else {
                 std::string dom = "extended_s_wave_rung_singlet";
@@ -1941,7 +1945,7 @@ private:
                     best_v = s_tp;
                     dom = "rung_triplet_p_wave";
                 }
-                if (best_v <= 1e-4) {
+                if (best_v <= 5e-3) {
                     dom = "none_enhancing (repulsive / normal / Mott-SDW regime)";
                 }
                 obs.dominant_pairing_candidate = std::move(dom);

@@ -386,10 +386,26 @@ class TestFermionicSectorEDAndCAMPS(unittest.TestCase):
         self.assertEqual(fc_obs["dominant_pairing_candidate"], "d_wave_rung_singlet")
 
         html_2d = render_experiment_html(cmp_2d)
-        self.assertIn("d-Wave Rung-Leg Cross", html_2d)
-        self.assertIn("Luther-Emery", html_2d)
+        self.assertIn("Rung-Leg Cross", html_2d)
+        self.assertIn("d-wave-like sign reversal", html_2d)
         self.assertNotIn("https://", html_2d)
         self.assertNotIn("http://", html_2d)
+
+        # 4. Audit guardrails: half-filled Mott insulator (N=(4,4), U=8) and nearly decoupled chains (t_perp=0.2)
+        #    must NOT be misclassified as doped d-wave pairing!
+        m42_mott = FermionicLatticeModel(
+            family="hubbard_2d", l1=4, l2=2, bc="open", t=1.0, t_perp=1.2, U=8.0, n_up=4, n_down=4
+        )
+        ed42_mott = m42_mott.exact_sector_ed(compute_gap=False)
+        self.assertFalse(ed42_mott["d_wave_sign_reversal_verified"])
+        self.assertIn("mott", ed42_mott["dominant_pairing_candidate"])
+
+        m42_weak_rung = FermionicLatticeModel(
+            family="hubbard_2d", l1=4, l2=2, bc="open", t=1.0, t_perp=0.2, U=4.0, n_up=3, n_down=3
+        )
+        ed42_weak_rung = m42_weak_rung.exact_sector_ed(compute_gap=False)
+        self.assertFalse(ed42_weak_rung["d_wave_sign_reversal_verified"])
+        self.assertNotEqual(ed42_weak_rung["dominant_pairing_candidate"], "d_wave_rung_singlet")
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

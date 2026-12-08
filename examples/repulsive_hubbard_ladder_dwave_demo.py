@@ -2,25 +2,26 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-repulsive_hubbard_ladder_dwave_demo.py — Unconventional d-Wave Rung-Singlet Pairing
-in the Purely Repulsive 2-Leg Hubbard Ladder (Sector ED + 12-Coset Fermionic CAMPS).
+repulsive_hubbard_ladder_dwave_demo.py — Short-Range d-Wave-Like Rung-Singlet Sign-Structure
+Diagnostics in the Purely Repulsive 2-Leg Hubbard Ladder (Sector ED + 12-Coset Fermionic CAMPS).
 
-Demonstrates Equipoise's 2D correlated-electron superconductivity diagnostics
-(`family="hubbard_2d"`), reproducing the Luther-Emery d_{x^2 - y^2} rung-singlet
-pairing mechanism of doped 2-leg repulsive Hubbard ladders [Noack, White & Scalapino,
-Phys. Rev. Lett. 73, 882 (1994), doi:10.1103/PhysRevLett.73.882] and cross-validating
-12-coset Grassmann-even (Z_2^F) Fermionic CAMPS [Yosprakob et al., arXiv:2510.04164]:
+Demonstrates Equipoise's 2D correlated-electron pairing-symmetry diagnostics
+(`family="hubbard_2d"`), benchmarking short-range d_{x^2 - y^2}-like rung-singlet vs
+rung-leg cross-orientation pair correlations on doped 2-leg repulsive Hubbard ladders
+[Noack, White & Scalapino, Phys. Rev. Lett. 73, 882 (1994), doi:10.1103/PhysRevLett.73.882,
+arXiv:cond-mat/9401013] and cross-validating 12-coset Grassmann-even (Z_2^F) Fermionic CAMPS
+[Yosprakob et al., arXiv:2510.04164]:
 
   1. Interaction Regime Contrast on a 4 x 2 Doped Ladder (N = (3 up, 3 down), delta = 25%,
      t = 1.0, t_perp = 1.2) across U in {-3.0, 0.0, +4.0, +8.0}:
        - U = -3.0 (Attractive) : Conventional on-site s-wave pairing (Sigma P_s^conn > 0).
        - U =  0.0 (Free Fermi) : Exact Wick cancellation across all channels (P^conn === 0).
-       - U = +4.0, +8.0 (Purely Repulsive): Unconventional d_{x^2 - y^2} rung-singlet pairing
-         with positive nonlocal rung-rung correlations (Sigma_{r>=1} P_rung^conn(r) > 0),
-         sign-reversed negative rung-leg correlations (Sigma_{r>=1} P_{rung-leg}^conn(r) < 0),
-         positive triplet spin gap (Delta_spin > 0), antiferromagnetic rung spin correlations
-         (<S_{x,0}^z S_{x,1}^z> < 0), and suppressed on-site s-wave pairing (Sigma P_s^conn < 0).
-  2. Distance-Resolved d-Wave Profile & 6 x 2 Optimal-Doping Ladder (P = 24 spin-orbitals in
+       - U = +4.0, +8.0 (Purely Repulsive): Short-range d-wave-like sign reversal with
+         positive nonlocal rung-rung correlations (Sigma_{r>=1} P_rung^conn(r) > 0),
+         negative rung-leg cross correlations (Sigma_{r>=1} P_{rung-leg}^conn(r) < 0),
+         enhanced antiferromagnetic rung spin correlations relative to U = 0, and
+         suppressed on-site s-wave pairing (Sigma P_s^conn < 0).
+  2. Distance-Resolved Pairing Profile & 6 x 2 Optimal-Doping Ladder (P = 24 spin-orbitals in
      a 2^24 = 16,777,216 Fock space, N = (5 up, 5 down), delta = 1/6, sector dim = 627,264).
   3. Deterministic Guardrails & Zero-CDN Interactive HTML Report Generation.
 """
@@ -63,7 +64,7 @@ def main() -> int:
     use_cpp = (not args.no_cpp) and HAS_CPP
 
     print("=" * 106)
-    print("EQUIPOISE — 2-LEG REPULSIVE HUBBARD LADDER: UNCONVENTIONAL d-WAVE PAIRING & 12-COSET FERMIONIC CAMPS")
+    print("EQUIPOISE — 2-LEG REPULSIVE HUBBARD LADDER: SHORT-RANGE d-WAVE-LIKE SIGN STRUCTURE & 12-COSET FERMIONIC CAMPS")
     print("=" * 106)
     print(
         f"Z_2^F parity-even 2-mode Clifford cosets: {len(CL2_PARITY_EVEN_FERMION_COSETS)} | "
@@ -101,8 +102,8 @@ def main() -> int:
         use_cpp=use_cpp,
     )
     print(
-        f"    {'U/t':>5s} | {'E_ED':>10s} | {'E_FCAMPS':>10s} | {'Delta_spin':>10s} | "
-        f"{'P_rung(ED/CAMPS)':>19s} | {'P_rl d-cross(ED/CAMPS)':>22s} | {'P_s(ED)':>9s} | Dominant Channel"
+        f"    {'U/t':>5s} | {'E_ED':>10s} | {'E_FCAMPS':>10s} | {'Delta_S=1':>10s} | "
+        f"{'P_rung(ED/CAMPS)':>19s} | {'P_rl cross(ED/CAMPS)':>22s} | {'P_s(ED)':>9s} | Dominant Channel"
     )
     print("    " + "-" * 116)
     for pt in scan_u["points"]:
@@ -130,9 +131,10 @@ def main() -> int:
         n_trials=2,
         use_cpp=use_cpp,
     )
+    ed0 = scan_u["points"][1]["runs"]["fermionic_ed"]["observables"]
     ed4 = cmp_42["runs"]["fermionic_ed"]["observables"]
     fc4 = cmp_42["runs"]["fermionic_camps"]["observables"]
-    print(f"\n[2] Real-Space d-Wave Sign Reversal at Repulsive U/t = +4.0 (4 x 2 Ladder, chi = {chi_42})")
+    print(f"\n[2] Real-Space d-Wave-Like Sign Structure at Repulsive U/t = +4.0 (4 x 2 Ladder, chi = {chi_42})")
     print(
         f"    * Rung-Rung P_rung^conn(r=1..3) [ED]    : {[round(x, 6) for x in ed4['pair_rung_singlet_conn'][1:]]}"
     )
@@ -146,7 +148,8 @@ def main() -> int:
         f"    * Rung-Leg  P_rl^conn(r=1..2)   [CAMPS] : {[round(x, 6) for x in fc4['pair_rung_leg_cross_conn']]}"
     )
     print(
-        f"    * Mean Rung <S_0^z S_1^z> = {ed4['mean_rung_sz_corr']:+.6f} | "
+        f"    * Mean Rung <S_0^z S_1^z> = {ed4['mean_rung_sz_corr']:+.6f} (vs U=0 baseline {ed0['mean_rung_sz_corr']:+.6f}, "
+        f"interaction delta = {ed4['mean_rung_sz_corr'] - ed0['mean_rung_sz_corr']:+.6f}) | "
         f"d_wave_sign_reversal_verified = {fc4['d_wave_sign_reversal_verified']} | "
         f"<(-1)^N> = {fc4['fermion_parity']:+.8f}"
     )

@@ -1,0 +1,2027 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+"""
+Generalized Local Hilbert Spaces (d >= 2), Exact Compressed FSA Matrix Product Operators,
+Bipartite U(1)-Sector Lanczos Exact Diagonalization, and Spin-1 Haldane / AKLT Chains
+=========================================================================================
+
+Extends Equipoise beyond qubit / Pauli-string (d = 2) representations to arbitrary finite
+local Hilbert spaces (`LocalHilbertSpace`, d >= 2: Spin-1 qutrits d = 3, general Spin-S
+d = 2S + 1, occupation-truncated Bosons d = n_max + 1, and heterogeneous per-site lattices)
+without forcing artificial qubit encodings:
+
+1. `LocalHilbertSpace` & `LocalOperatorMPO`:
+   - Declarative local state spaces with optional integer U(1) quantum numbers (e.g., S^z
+     for Spin-S or particle occupation n for Bosons) and named local d x d operators.
+   - Finite-state-automaton (FSA) Matrix Product Operator (`LocalOperatorMPO`) builder for
+     arbitrary 1-site and 2-site interactions (automatically SVD-decomposed into minimal
+     operator-Schmidt rank R <= d^2) plus O(1)-channel quadratic U(1) sector targeting
+     `Lambda * (sum_i Q_i - Q_target)^2` (adding only +1 to MPO bond dimension D_H for
+     any system size L) and exact O(L) contraction of `<psi|H^2|psi>` for machine-checked
+     `ValidationCertificate` energy variance `sigma_H^2 = <H^2> - <H>^2`.
+
+2. Bipartite Block-Structured Canonical U(1) Sector Lanczos ED (`Spin1HaldaneChain.exact_sector_ed`):
+   - Splits L sites into left/right halves (L_A = L // 2, L_B = L - L_A) grouped by U(1)
+     half-charge q_A (with q_B = Q_target - q_A), eliminating O(log dim) binary searches in
+     favor of O(1) dense block Kronecker contractions `H_A @ Psi + Psi @ H_B^T + H_AB(Psi)`.
+   - Scales up to canonical sector dimension `dim_sector <= 650,000` (e.g., L = 14 Spin-1
+     sites in a 3^14 = 4,782,969 Hilbert space, S_tot^z = 0 sector dim = 616,227) and
+     extracts the exact half-chain Schmidt entanglement spectrum directly from the `(q_A, q_B)`
+     blocks in milliseconds.
+
+3. `Spin1HaldaneChain` & Analytical AKLT Cross-Validation (`aklt_exact_mps_tensors`):
+   - Solves the Spin-1 bilinear-biquadratic chain with single-ion anisotropy and fields:
+       H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ]
+           + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x
+   - Evaluates all 5 Symmetry-Protected Topological (SPT) Haldane / AKLT diagnostics:
+     * Haldane bulk excitation gap `haldane_gap` (PBC: E_0(S^z=1) - E_0(S^z=0);
+       OBC: E_0(S^z=2) - E_0(S^z=1) above the 4-fold open-edge manifold),
+     * Kennedy-Tasaki fractionalized Spin-1/2 open-edge singlet-triplet splitting
+       `edge_triplet_splitting = |E_0(S^z=1) - E_0(S^z=0)|` and localized end-spin accumulation
+       `edge_spin_left`, `edge_spin_right` (`-> +1/2` each in the S_tot^z = +1 edge state),
+     * den Nijs-Rommelse nonlocal string order parameter
+       `O_str^z(i, j) = -< S_i^z exp(i * pi * sum_{k=i+1}^{j-1} S_k^z) S_j^z >`
+       (`= 4/9` at the AKLT point beta_bq = 1/3, `~ 0.3743` at beta_bq = 0, `-> 0` in Large-D),
+     * Pollmann-Turner-Berg-Oshikawa half-chain entanglement spectrum `{p_alpha}` and
+       even-fold SPT doublet pairing diagnostic `spt_entanglement_doublet_splitting`,
+     * Exact analytical `chi = 2` AKLT Matrix Product State (`aklt_exact_mps_tensors`,
+       `E_0 = -(2/3) * J * N_bonds`, `sigma_H^2 = 0`) cross-validation.
+
+References:
+  - F. D. M. Haldane, Phys. Lett. A 93, 464 (1983); Phys. Rev. Lett. 50, 1153 (1983).
+  - I. Affleck, T. Kennedy, E. H. Lieb, and H. Tasaki, Phys. Rev. Lett. 59, 799 (1987);
+    Commun. Math. Phys. 115, 477 (1988).
+  - M. den Nijs and K. Rommelse, Phys. Rev. B 40, 4709 (1989).
+  - T. Kennedy and H. Tasaki, Phys. Rev. B 45, 304 (1992).
+  - S. R. White and D. A. Huse, Phys. Rev. B 48, 3844 (1993).
+  - F. Pollmann, E. Berg, A. M. Turner, and M. Oshikawa, Phys. Rev. B 81, 064439 (2010),
+    arXiv:0910.1811.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+
+MAX_LOCAL_SECTOR_ED_DIM = 650_000
+
+
+@dataclass(frozen=True)
+class LocalHilbertSpace:
+    """
+    Finite local Hilbert space of dimension `dim >= 2` for a single lattice site, with optional
+    integer-scaled `U(1)` quantum numbers (`u1_charges`, e.g., `(+1, 0, -1)` for Spin-1 `S^z` or
+    `(0, 1, ..., n_max)` for occupation-truncated Bosons) and standard `dim x dim` local operators.
+    """
+
+    kind: str
+    dim: int
+    basis_labels: Tuple[str, ...]
+    u1_charges: Tuple[int, ...] | None
+    u1_scale: float
+    operators: Mapping[str, np.ndarray]
+
+    def __post_init__(self) -> None:
+        if self.dim < 2:
+            raise ValueError(f"LocalHilbertSpace.dim must be >= 2, got {self.dim}")
+        if len(self.basis_labels) != self.dim:
+            raise ValueError("basis_labels length must equal dim")
+        if self.u1_charges is not None and len(self.u1_charges) != self.dim:
+            raise ValueError("u1_charges length must equal dim")
+        for name, mat in self.operators.items():
+            arr = np.asarray(mat, dtype=np.complex128)
+            if arr.shape != (self.dim, self.dim):
+                raise ValueError(f"Operator {name!r} has shape {arr.shape}, expected {(self.dim, self.dim)}")
+
+    def op(self, name: str) -> np.ndarray:
+        if name == "I":
+            return np.eye(self.dim, dtype=np.complex128)
+        return np.asarray(self.operators[name], dtype=np.complex128)
+
+    @classmethod
+    def spin_s(cls, two_s: int) -> "LocalHilbertSpace":
+        """Constructs the `(2S + 1)`-dimensional local space for spin `S = two_s / 2` (`two_s >= 1`)."""
+        if two_s < 1:
+            raise ValueError(f"two_s = 2*S must be >= 1, got {two_s}")
+        d = two_s + 1
+        s_val = 0.5 * float(two_s)
+        # Basis ordered from m = +S down to -S (matching standard |+1>, |0>, |-1> for S = 1)
+        m_vals = [s_val - float(k) for k in range(d)]
+        sz = np.diag(np.asarray(m_vals, dtype=np.complex128))
+        sp = np.zeros((d, d), dtype=np.complex128)
+        for k in range(1, d):
+            m_low = m_vals[k]
+            sp[k - 1, k] = math.sqrt(max(0.0, s_val * (s_val + 1.0) - m_low * (m_low + 1.0)))
+        sm = sp.conj().T
+        sx = 0.5 * (sp + sm)
+        sy = -0.5j * (sp - sm)
+        sz2 = sz @ sz
+        exp_ipi_sz = np.diag(np.exp(1.0j * math.pi * np.asarray(m_vals, dtype=np.float64))).astype(np.complex128)
+        if two_s % 2 == 0:
+            # Integer spin: S^z eigenvalues are already integers (u1_scale = 1.0)
+            charges = tuple(int(round(m)) for m in m_vals)
+            u1_scale = 1.0
+            labels = tuple(f"+{c}" if c > 0 else str(c) for c in charges)
+        else:
+            # Half-integer spin: store 2*S^z as integers (u1_scale = 0.5)
+            charges = tuple(int(round(2.0 * m)) for m in m_vals)
+            u1_scale = 0.5
+            labels = tuple(f"+{c}/2" if c > 0 else f"{c}/2" for c in charges)
+        kind = "spin_half" if two_s == 1 else ("spin_1" if two_s == 2 else f"spin_{two_s}_half")
+        return cls(
+            kind=kind,
+            dim=d,
+            basis_labels=labels,
+            u1_charges=charges,
+            u1_scale=u1_scale,
+            operators={
+                "I": np.eye(d, dtype=np.complex128),
+                "Sx": sx,
+                "Sy": sy,
+                "Sz": sz,
+                "Sp": sp,
+                "Sm": sm,
+                "Sz2": sz2,
+                "exp_ipi_Sz": exp_ipi_sz,
+            },
+        )
+
+    @classmethod
+    def spin_1(cls) -> "LocalHilbertSpace":
+        """Canonical qutrit (`d = 3`) Spin-1 local Hilbert space (`|+1>, |0>, |-1>`)."""
+        return cls.spin_s(2)
+
+    @classmethod
+    def spin_half(cls) -> "LocalHilbertSpace":
+        """Canonical qubit (`d = 2`) Spin-1/2 local Hilbert space (`|+1/2>, |-1/2>`)."""
+        return cls.spin_s(1)
+
+    @classmethod
+    def boson(cls, n_max: int = 3) -> "LocalHilbertSpace":
+        """Occupation-truncated Boson local Hilbert space (`d = n_max + 1`, `|0>, |1>, ..., |n_max>`)."""
+        if n_max < 1:
+            raise ValueError(f"Boson truncation n_max must be >= 1, got {n_max}")
+        d = int(n_max) + 1
+        b = np.zeros((d, d), dtype=np.complex128)
+        for n in range(1, d):
+            b[n - 1, n] = math.sqrt(float(n))
+        bdag = b.conj().T
+        n_op = np.diag(np.arange(d, dtype=np.complex128))
+        nn_minus_1 = n_op @ (n_op - np.eye(d, dtype=np.complex128))
+        return cls(
+            kind="boson",
+            dim=d,
+            basis_labels=tuple(str(n) for n in range(d)),
+            u1_charges=tuple(range(d)),
+            u1_scale=1.0,
+            operators={
+                "I": np.eye(d, dtype=np.complex128),
+                "b": b,
+                "bdag": bdag,
+                "n": n_op,
+                "n_n_minus_1": nn_minus_1,
+            },
+        )
+
+
+def decompose_two_site_operator(
+    op_ij: np.ndarray,
+    d_i: int,
+    d_j: int,
+    tol: float = 1e-13,
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Exact operator-Schmidt SVD decomposition of a `(d_i * d_j) x (d_i * d_j)` two-site operator
+    into a minimal sum `sum_{r=1}^R A_i^{(r)} (x) B_j^{(r)}` with `R <= min(d_i^2, d_j^2)`.
+    """
+    mat = np.asarray(op_ij, dtype=np.complex128).reshape(d_i, d_j, d_i, d_j)
+    # Permute (s_i, s_j, s_i', s_j') -> (s_i, s_i', s_j, s_j')
+    reord = mat.transpose(0, 2, 1, 3).reshape(d_i * d_i, d_j * d_j)
+    u, sv, vh = np.linalg.svd(reord, full_matrices=False)
+    terms: List[Tuple[np.ndarray, np.ndarray]] = []
+    for r, s_val in enumerate(sv):
+        if float(s_val) <= tol:
+            continue
+        root_s = math.sqrt(float(s_val))
+        a_op = (root_s * u[:, r]).reshape(d_i, d_i)
+        b_op = (root_s * vh[r, :]).reshape(d_j, d_j)
+        terms.append((a_op, b_op))
+    return terms
+
+
+@dataclass
+class LocalOperatorMPO:
+    """
+    Exact Finite-State-Automaton Matrix Product Operator `W[0], ..., W[L-1]` over arbitrary
+    site dimensions `(d_0, ..., d_{L-1})`, where `W[i]` has shape `(D_L, d_i, d_i, D_R)` with
+    `D_0 = 1` and `D_L = 1`.
+    """
+
+    spaces: Tuple[LocalHilbertSpace, ...]
+    tensors: List[np.ndarray]
+
+    @property
+    def num_sites(self) -> int:
+        return len(self.spaces)
+
+    @property
+    def max_bond_dim(self) -> int:
+        return max(max(int(w.shape[0]), int(w.shape[3])) for w in self.tensors)
+
+    @classmethod
+    def build(
+        cls,
+        spaces: Sequence[LocalHilbertSpace],
+        onsite_ops: Mapping[int, np.ndarray],
+        two_site_ops: Sequence[Tuple[int, int, np.ndarray]],
+        *,
+        constant_shift: float = 0.0,
+        u1_penalty_weight: float = 0.0,
+        u1_target_charge_int: int | None = None,
+    ) -> "LocalOperatorMPO":
+        """
+        Builds an exact, zero-approximation FSA MPO for `c_0 I + sum_i h_i + sum_{i<j} h_{ij}`,
+        optionally adding the O(1)-channel quadratic U(1) sector penalty
+        `Lambda * (sum_i Q_i - Q_target)^2` (+1 MPO virtual channel for any L).
+        """
+        sp_tup = tuple(spaces)
+        n = len(sp_tup)
+        if n < 2:
+            raise ValueError("LocalOperatorMPO requires at least 2 sites")
+
+        h1: List[np.ndarray] = [
+            np.zeros((sp_tup[i].dim, sp_tup[i].dim), dtype=np.complex128) for i in range(n)
+        ]
+        if abs(constant_shift) > 0.0:
+            h1[0] = h1[0] + float(constant_shift) * np.eye(sp_tup[0].dim, dtype=np.complex128)
+        for idx, mat in onsite_ops.items():
+            h1[int(idx)] = h1[int(idx)] + np.asarray(mat, dtype=np.complex128)
+
+        # Decompose every 2-site interaction (i < j) into minimal operator-Schmidt terms
+        # Each flight record is (i_start, j_end, A_op, B_op)
+        flights: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+        for i_raw, j_raw, mat2 in two_site_ops:
+            i, j = int(i_raw), int(j_raw)
+            if i == j:
+                raise ValueError("two_site_ops requires i != j")
+            if i > j:
+                d_i, d_j = sp_tup[i].dim, sp_tup[j].dim
+                # Swap tensor factors (i, j) -> (j, i)
+                m_perm = (
+                    np.asarray(mat2, dtype=np.complex128)
+                    .reshape(d_i, d_j, d_i, d_j)
+                    .transpose(1, 0, 3, 2)
+                    .reshape(d_j * d_i, d_j * d_i)
+                )
+                i, j, mat2 = j, i, m_perm
+            for a_op, b_op in decompose_two_site_operator(mat2, sp_tup[i].dim, sp_tup[j].dim):
+                flights.append((i, j, a_op, b_op))
+
+        use_u1_pen = (
+            u1_penalty_weight > 0.0
+            and u1_target_charge_int is not None
+            and all(s.u1_charges is not None for s in sp_tup)
+        )
+        q_ops: List[np.ndarray] = []
+        if use_u1_pen:
+            lam = float(u1_penalty_weight)
+            q_targ = float(u1_target_charge_int)
+            h1[0] = h1[0] + (lam * q_targ * q_targ) * np.eye(sp_tup[0].dim, dtype=np.complex128)
+            for k in range(n):
+                qk = np.diag(np.asarray(sp_tup[k].u1_charges, dtype=np.complex128))
+                q_ops.append(qk)
+                h1[k] = h1[k] + lam * (qk @ qk - (2.0 * q_targ) * qk)
+
+        # Determine active channels across each internal bond cut b in {1, ..., n - 1}
+        # Channel indices on bond b (between site b-1 and site b):
+        #   0 : 'completed' (propagates I to right end)
+        #   1 .. K_b : in-flight 2-site terms with i_start <= b - 1 and j_end >= b
+        #   (+1 optional U(1) running-sum channel if use_u1_pen)
+        #   last : 'start' (propagates I from left end)
+        active_flights_at_cut: List[List[int]] = [[] for _ in range(n + 1)]
+        for f_id, (i_s, j_e, _, _) in enumerate(flights):
+            for b in range(i_s + 1, j_e + 1):
+                active_flights_at_cut[b].append(f_id)
+
+        def bond_layout(b: int) -> Tuple[int, Dict[int, int], int | None, int | None]:
+            if b == 0:
+                return 1, {}, None, 0
+            if b == n:
+                return 1, {}, None, None
+            f_map: Dict[int, int] = {}
+            nxt = 1
+            for f_id in active_flights_at_cut[b]:
+                f_map[f_id] = nxt
+                nxt += 1
+            u1_ch: int | None = None
+            if use_u1_pen:
+                u1_ch = nxt
+                nxt += 1
+            start_ch = nxt
+            return nxt + 1, f_map, u1_ch, start_ch
+
+        tensors: List[np.ndarray] = []
+        for k in range(n):
+            d_k = sp_tup[k].dim
+            id_k = np.eye(d_k, dtype=np.complex128)
+            dim_l, fmap_l, u1_l, start_l = bond_layout(k)
+            dim_r, fmap_r, u1_r, start_r = bond_layout(k + 1)
+            w = np.zeros((dim_l, d_k, d_k, dim_r), dtype=np.complex128)
+
+            # 1. Propagate 'completed' (row 0 when k > 0 -> col 0)
+            if k > 0:
+                w[0, :, :, 0] += id_k
+            # 2. Propagate 'start' (row start_l -> col start_r when k < n - 1) + onsite h1[k] -> col 0
+            assert start_l is not None
+            if start_r is not None:
+                w[start_l, :, :, start_r] += id_k
+            w[start_l, :, :, 0] += h1[k]
+
+            # 3. 2-site flights launching at k, passing through k, or closing at k
+            for f_id, (i_s, j_e, a_op, b_op) in enumerate(flights):
+                if i_s == k:
+                    w[start_l, :, :, fmap_r[f_id]] += a_op
+                elif i_s < k < j_e:
+                    w[fmap_l[f_id], :, :, fmap_r[f_id]] += id_k
+                elif j_e == k:
+                    w[fmap_l[f_id], :, :, 0] += b_op
+
+            # 4. O(1)-channel quadratic U(1) penalty: 2 * Lambda * sum_{i < j} Q_i Q_j
+            if use_u1_pen:
+                lam = float(u1_penalty_weight)
+                if u1_r is not None:
+                    w[start_l, :, :, u1_r] += (2.0 * lam) * q_ops[k]
+                if u1_l is not None and u1_r is not None:
+                    w[u1_l, :, :, u1_r] += id_k
+                if u1_l is not None:
+                    w[u1_l, :, :, 0] += q_ops[k]
+
+            tensors.append(w)
+
+        return cls(spaces=sp_tup, tensors=tensors)
+
+    def expectation(self, mps_tensors: Sequence[np.ndarray]) -> float:
+        """Exact O(L * chi^3 * D_H * d) expectation value `<psi | H | psi>`."""
+        # env shape: (bra_chi, mpo_D, ket_chi)
+        env = np.ones((1, 1, 1), dtype=np.complex128)
+        for a, w in zip(mps_tensors, self.tensors):
+            # env(a_l, w_l, k_l), a*(a_l, s, a_r) -> t1(w_l, k_l, s, a_r)
+            t1 = np.tensordot(env, a.conj(), axes=([0], [0]))
+            # t1(w_l, k_l, s, a_r), w(w_l, s, s', w_r) -> t2(k_l, a_r, s', w_r)
+            t2 = np.tensordot(t1, w, axes=([0, 2], [0, 1]))
+            # t2(k_l, a_r, s', w_r), a(k_l, s', k_r) -> env(a_r, w_r, k_r)
+            env = np.tensordot(t2, a, axes=([0, 2], [0, 1]))
+        return float(np.real(env[0, 0, 0]))
+
+    def expectation_squared(self, mps_tensors: Sequence[np.ndarray]) -> float:
+        """
+        Exact O(L * chi^3 * D_H^2 * d) contraction of `<psi | H^2 | psi>` with zero truncation
+        or statistical sampling error, certifying energy variance `sigma_H^2 = <H^2> - <H>^2`.
+        """
+        # env shape: (bra_chi, w1_D, w2_D, ket_chi)
+        env = np.ones((1, 1, 1, 1), dtype=np.complex128)
+        for a, w in zip(mps_tensors, self.tensors):
+            # env(a_l, u_l, v_l, k_l), a*(a_l, s, a_r) -> t1(u_l, v_l, k_l, s, a_r)
+            t1 = np.tensordot(env, a.conj(), axes=([0], [0]))
+            # t1(u_l, v_l, k_l, s, a_r), w1(u_l, s, s_m, u_r) -> t2(v_l, k_l, a_r, s_m, u_r)
+            t2 = np.tensordot(t1, w, axes=([0, 3], [0, 1]))
+            # t2(v_l, k_l, a_r, s_m, u_r), w2(v_l, s_m, s', v_r) -> t3(k_l, a_r, u_r, s', v_r)
+            t3 = np.tensordot(t2, w, axes=([0, 3], [0, 1]))
+            # t3(k_l, a_r, u_r, s', v_r), a(k_l, s', k_r) -> env(a_r, u_r, v_r, k_r)
+            env = np.tensordot(t3, a, axes=([0, 3], [0, 1]))
+        return float(np.real(env[0, 0, 0, 0]))
+
+    def to_dense_matrix(self) -> np.ndarray:
+        """Reconstructs the explicit `(prod_i d_i) x (prod_i d_i)` matrix (for small-L exact unit tests)."""
+        tot_d = 1
+        for sp in self.spaces:
+            tot_d *= sp.dim
+        if tot_d > 4096:
+            raise ValueError(f"to_dense_matrix is intended for small-L tests (dim={tot_d} > 4096)")
+        cur = self.tensors[0]  # (1, d0, d0, D1)
+        acc = cur[0]  # (d0, d0, D1)
+        d_acc = self.spaces[0].dim
+        for k in range(1, len(self.tensors)):
+            wk = self.tensors[k]  # (Dk, dk, dk, D_{k+1})
+            dk = self.spaces[k].dim
+            # acc(r_prev, c_prev, Dk), wk(Dk, rk, ck, D_next) -> (r_prev, c_prev, rk, ck, D_next)
+            nxt = np.tensordot(acc, wk, axes=([2], [0]))
+            acc = nxt.transpose(0, 2, 1, 3, 4).reshape(d_acc * dk, d_acc * dk, wk.shape[3])
+            d_acc *= dk
+        return acc[:, :, 0]
+
+
+def canonicalize_mps_right(tensors: Sequence[np.ndarray]) -> List[np.ndarray]:
+    """Right-canonicalizes and normalizes an arbitrary-`d` MPS `[M_0, ..., M_{L-1}]`."""
+    out = [np.asarray(t, dtype=np.complex128).copy() for t in tensors]
+    for k in range(len(out) - 1, 0, -1):
+        cl, d_k, cr = out[k].shape
+        mat = out[k].reshape(cl, d_k * cr)
+        # RQ via QR on conjugate transpose
+        q_h, r_h = np.linalg.qr(mat.conj().T, mode="reduced")
+        q = q_h.conj().T
+        r = r_h.conj().T
+        new_bond = q.shape[0]
+        out[k] = q.reshape(new_bond, d_k, cr)
+        cl_prev, d_prev, _ = out[k - 1].shape
+        out[k - 1] = (out[k - 1].reshape(cl_prev * d_prev, cl) @ r).reshape(cl_prev, d_prev, new_bond)
+    nrm = float(np.linalg.norm(out[0]))
+    if nrm > 0.0:
+        out[0] = out[0] / nrm
+    return out
+
+
+def mps_schmidt_spectrum_at_cut(tensors: Sequence[np.ndarray], cut: int | None = None) -> np.ndarray:
+    """
+    Computes the exact normalized Schmidt entanglement eigenvalues `p_0 >= p_1 >= ...`
+    (`sum p_alpha = 1`) across bond `(cut - 1, cut)` of an arbitrary-`d` MPS.
+    """
+    n = len(tensors)
+    c_idx = (n // 2) if cut is None else int(cut)
+    c_idx = max(1, min(n - 1, c_idx))
+    rc = canonicalize_mps_right(tensors)
+    # Sweep left-canonical QR from 0 up to c_idx - 1
+    cur = rc[0]
+    for k in range(c_idx - 1):
+        cl, d_k, cr = cur.shape
+        q, r = np.linalg.qr(cur.reshape(cl * d_k, cr), mode="reduced")
+        _, d_nxt, cr_nxt = rc[k + 1].shape
+        cur = (r @ rc[k + 1].reshape(cr, d_nxt * cr_nxt)).reshape(r.shape[0], d_nxt, cr_nxt)
+    cl, d_c, cr = cur.shape
+    sv = np.linalg.svd(cur.reshape(cl * d_c, cr), compute_uv=False)
+    p = np.real(sv * sv).astype(np.float64)
+    s_tot = float(np.sum(p))
+    if s_tot > 0.0:
+        p /= s_tot
+    return np.sort(p)[::-1]
+
+
+def mps_inner_product(bra_tensors: Sequence[np.ndarray], ket_tensors: Sequence[np.ndarray]) -> complex:
+    """Exact `<bra | ket>` overlap between two arbitrary-`d` MPS states on the same lattice."""
+    env = np.ones((1, 1), dtype=np.complex128)
+    for b, k in zip(bra_tensors, ket_tensors):
+        t1 = np.tensordot(env, b.conj(), axes=([0], [0]))  # (k_l, s, b_r)
+        env = np.tensordot(t1, k, axes=([0, 1], [0, 1]))   # (b_r, k_r)
+    return complex(env[0, 0])
+
+
+def mps_expectation_product_ops(
+    tensors: Sequence[np.ndarray],
+    site_ops: Mapping[int, np.ndarray],
+) -> float:
+    """Evaluates `<psi | prod_k O_k | psi>` for sparse local operators `site_ops` in O(L * chi^3 * d)."""
+    env = np.ones((1, 1), dtype=np.complex128)
+    for idx, a in enumerate(tensors):
+        t1 = np.tensordot(env, a.conj(), axes=([0], [0]))  # (k_l, s, a_r)
+        if idx in site_ops:
+            op = np.asarray(site_ops[idx], dtype=np.complex128)
+            # t1(k_l, s, a_r), op(s, s') -> t_op(k_l, a_r, s')
+            t_op = np.tensordot(t1, op, axes=([1], [0]))
+            env = np.tensordot(t_op, a, axes=([0, 2], [0, 1]))
+        else:
+            env = np.tensordot(t1, a, axes=([0, 1], [0, 1]))
+    return float(np.real(env[0, 0]))
+
+
+def aklt_exact_mps_tensors(
+    n_sites: int,
+    *,
+    bc: str = "open",
+    edge_sz_sector: int = 1,
+) -> List[np.ndarray]:
+    """
+    Constructs the exact analytical Valence-Bond-Solid (VBS) AKLT Matrix Product State (`beta_bq = 1/3`):
+      A^{(+1)} = +sqrt(2/3) sigma^+,  A^{(0)} = -sqrt(1/3) sigma^z,  A^{(-1)} = -sqrt(2/3) sigma^-
+
+    - For `bc == "open"` (`OBC`):
+      * `edge_sz_sector == +1` (`<0| A...A |1>`, `chi = 2`): unique `S_tot^z = +1` ground state with
+        both emergent Spin-1/2 edges polarized `+1/2` (`E_0 = -2/3 * J * (L - 1)` and exact `{1/2, 1/2}`
+        Schmidt entanglement spectrum at every even `L`).
+      * `edge_sz_sector == -1` (`<1| A...A |0>`, `chi = 2`): unique `S_tot^z = -1` ground state.
+      * `edge_sz_sector == 0` (`Tr(I_2 * A...A)` embedded as open `chi = 4` MPS `A^{(m)} (x) I_2`):
+        exact `S_tot = 0` global SU(2)-singlet open-chain AKLT ground state (`E_0 = -2/3 * J * (L - 1)`).
+    - For `bc == "periodic"` (`PBC`):
+      * `Tr(A^{(m_0)} ... A^{(m_{L-1})})` embedded as an open-boundary `chi = 4` MPS (`A^{(m)} (x) I_2`
+        closed with Maximally Entangled Bell pairs at both ends), realizing the unique `S_tot = 0`
+        periodic-ring AKLT ground state (`E_0 = -2/3 * J * L` for all `L >= 2`).
+    """
+    if n_sites < 2:
+        raise ValueError("AKLT chain requires n_sites >= 2")
+    a_bulk = np.zeros((2, 3, 2), dtype=np.complex128)
+    # m = +1 (index 0): +sqrt(2/3) [[0, 1], [0, 0]]
+    a_bulk[0, 0, 1] = math.sqrt(2.0 / 3.0)
+    # m = 0  (index 1): -sqrt(1/3) [[1, 0], [0, -1]]
+    a_bulk[0, 1, 0] = -math.sqrt(1.0 / 3.0)
+    a_bulk[1, 1, 1] = +math.sqrt(1.0 / 3.0)
+    # m = -1 (index 2): -sqrt(2/3) [[0, 0], [1, 0]]
+    a_bulk[1, 2, 0] = -math.sqrt(2.0 / 3.0)
+
+    is_pbc = bc.strip().lower() in ("periodic", "torus", "pbc", "ring")
+    if not is_pbc and edge_sz_sector in (+1, -1):
+        u_l = np.array([1.0, 0.0], dtype=np.complex128) if edge_sz_sector == +1 else np.array([0.0, 1.0], dtype=np.complex128)
+        v_r = np.array([0.0, 1.0], dtype=np.complex128) if edge_sz_sector == +1 else np.array([1.0, 0.0], dtype=np.complex128)
+        tensors: List[np.ndarray] = []
+        t0 = np.einsum("a,asb->sb", u_l, a_bulk)[None, :, :]
+        tensors.append(t0)
+        for _ in range(1, n_sites - 1):
+            tensors.append(a_bulk.copy())
+        if n_sites == 2:
+            t_last = np.einsum("asb,b->as", tensors[0][0][None, :, :], v_r)[:, :, None]
+            # Wait: for n_sites == 2, fold v_r into site 1
+            tensors = [t0, np.einsum("asb,b->as", a_bulk, v_r)[:, :, None]]
+        else:
+            tensors.append(np.einsum("asb,b->as", a_bulk, v_r)[:, :, None])
+        return canonicalize_mps_right(tensors)
+
+    # Trace state Tr(A^{(m_0)} ... A^{(m_{L-1})}) represented as exact chi = 4 open MPS:
+    # A_4^{(m)} = A_bulk^{(m)} (x) I_2, contracted with |Bell> = (|00> + |11>) at both ends.
+    a4 = np.zeros((4, 3, 4), dtype=np.complex128)
+    for s in range(3):
+        a4[:, s, :] = np.kron(a_bulk[:, s, :], np.eye(2, dtype=np.complex128))
+    bell = np.array([1.0, 0.0, 0.0, 1.0], dtype=np.complex128)
+    tensors4: List[np.ndarray] = [np.einsum("a,asb->sb", bell, a4)[None, :, :]]
+    for _ in range(1, n_sites - 1):
+        tensors4.append(a4.copy())
+    tensors4.append(np.einsum("asb,b->as", a4, bell)[:, :, None])
+    return canonicalize_mps_right(tensors4)
+
+
+def _lanczos_two_site_mpo_ground(
+    l_env: np.ndarray,
+    w_i: np.ndarray,
+    w_ip1: np.ndarray,
+    r_env: np.ndarray,
+    theta_init: np.ndarray,
+    max_iter: int = 28,
+    tol: float = 1e-10,
+) -> Tuple[float, np.ndarray]:
+    """Matrix-free Lanczos ground-state solver for 2-site MPO DMRG on arbitrary `(d_i, d_{i+1})`."""
+    shape_4 = theta_init.shape
+    dim_th = int(theta_init.size)
+
+    def apply_h_eff(vec_flat: np.ndarray) -> np.ndarray:
+        th = vec_flat.reshape(shape_4)  # (a_l, s1, s2, a_r)
+        # l_env(b_l, u_l, a_l), th(a_l, s1, s2, a_r) -> t1(b_l, u_l, s1, s2, a_r)
+        t1 = np.tensordot(l_env, th, axes=([2], [0]))
+        # t1(b_l, u_l, s1, s2, a_r), w_i(u_l, s1_out, s1, u_m) -> t2(b_l, s2, a_r, s1_out, u_m)
+        t2 = np.tensordot(t1, w_i, axes=([1, 2], [0, 2]))
+        # t2(b_l, s2, a_r, s1_out, u_m), w_ip1(u_m, s2_out, s2, u_r) -> t3(b_l, a_r, s1_out, s2_out, u_r)
+        t3 = np.tensordot(t2, w_ip1, axes=([4, 1], [0, 2]))
+        # t3(b_l, a_r, s1_out, s2_out, u_r), r_env(b_r, u_r, a_r) -> out(b_l, s1_out, s2_out, b_r)
+        t4 = np.tensordot(t3, r_env, axes=([4, 1], [1, 2]))
+        return t4.transpose(0, 1, 2, 3).reshape(dim_th)
+
+    v0 = theta_init.reshape(dim_th).astype(np.complex128, copy=True)
+    n0 = float(np.linalg.norm(v0))
+    if n0 < 1e-14:
+        v0 = np.ones(dim_th, dtype=np.complex128) / math.sqrt(float(dim_th))
+    else:
+        v0 /= n0
+
+    n_steps = min(max_iter, dim_th)
+    basis: List[np.ndarray] = [v0]
+    alphas: List[float] = []
+    betas: List[float] = []
+
+    w = apply_h_eff(v0)
+    a0 = float(np.real(np.vdot(v0, w)))
+    alphas.append(a0)
+    w = w - a0 * v0
+
+    for _ in range(1, n_steps):
+        b_val = float(np.linalg.norm(w))
+        if b_val < tol:
+            break
+        v_next = w / b_val
+        # Full reorthogonalization against small Krylov basis (<= 28 vectors)
+        for prev in basis:
+            v_next = v_next - np.vdot(prev, v_next) * prev
+        n_v = float(np.linalg.norm(v_next))
+        if n_v < 1e-13:
+            break
+        v_next /= n_v
+        betas.append(b_val)
+        basis.append(v_next)
+        w = apply_h_eff(v_next) - b_val * basis[-2]
+        ak = float(np.real(np.vdot(v_next, w)))
+        alphas.append(ak)
+        w = w - ak * v_next
+
+    m_k = len(alphas)
+    tri = np.diag(np.asarray(alphas, dtype=np.float64))
+    for k_i, bk in enumerate(betas):
+        tri[k_i, k_i + 1] = bk
+        tri[k_i + 1, k_i] = bk
+    evals, evecs = np.linalg.eigh(tri)
+    e_min = float(evals[0])
+    coeffs = evecs[:, 0]
+    best = np.zeros(dim_th, dtype=np.complex128)
+    for c_k, vk in zip(coeffs, basis[:m_k]):
+        best += float(c_k) * vk
+    nb = float(np.linalg.norm(best))
+    if nb > 0.0:
+        best /= nb
+    return e_min, best.reshape(shape_4)
+
+
+def run_local_dmrg_mps(
+    mpo_opt: LocalOperatorMPO,
+    *,
+    mpo_phys: LocalOperatorMPO | None = None,
+    chi_max: int = 32,
+    n_sweeps: int = 10,
+    seed_tensors_list: Sequence[Sequence[np.ndarray]] | None = None,
+    n_random_trials: int = 1,
+    lanczos_iter: int = 28,
+    svd_cutoff: float = 1e-12,
+    tol: float = 1e-10,
+    compute_variance: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    General arbitrary-`d` (`d_i >= 2`) 2-site DMRG / MPS ground-state optimizer over `LocalOperatorMPO`.
+    Optimizes `mpo_opt` (which may include an exact sector-targeting penalty vanishing on the target
+    `U(1)` sector) and evaluates the physical energy `E`, variance `sigma_H^2 = <H_phys^2> - E^2`,
+    and Schmidt entanglement spectrum on `mpo_phys` (`mpo_opt` if `mpo_phys` is `None`).
+    """
+    t0 = time.perf_counter()
+    phys = mpo_opt if mpo_phys is None else mpo_phys
+    spaces = mpo_opt.spaces
+    n = len(spaces)
+    chi_cap = max(2, int(chi_max))
+    rng = np.random.default_rng(int(seed))
+
+    candidates: List[List[np.ndarray]] = []
+    if seed_tensors_list is not None:
+        for st in seed_tensors_list:
+            candidates.append(canonicalize_mps_right(st))
+
+    chi_init = min(chi_cap, 8)
+    for _ in range(max(1 if not candidates else 0, int(n_random_trials))):
+        rand_mps: List[np.ndarray] = []
+        for k in range(n):
+            cl = 1 if k == 0 else chi_init
+            cr = 1 if k == n - 1 else chi_init
+            dk = spaces[k].dim
+            re = rng.standard_normal((cl, dk, cr))
+            im = rng.standard_normal((cl, dk, cr)) * 0.15
+            rand_mps.append((re + 1.0j * im).astype(np.complex128))
+        candidates.append(canonicalize_mps_right(rand_mps))
+
+    best_energy = float("inf")
+    best_mps: List[np.ndarray] | None = None
+    best_sweeps: List[float] = []
+    best_entropies: List[float] = []
+
+    def push_left(l_env: np.ndarray, a_k: np.ndarray, w_k: np.ndarray) -> np.ndarray:
+        # l_env(b_l, u_l, k_l), a_k*(b_l, s_out, b_r) -> t1(u_l, k_l, s_out, b_r)
+        t1 = np.tensordot(l_env, a_k.conj(), axes=([0], [0]))
+        # t1(u_l, k_l, s_out, b_r), w_k(u_l, s_out, s_in, u_r) -> t2(k_l, b_r, s_in, u_r)
+        t2 = np.tensordot(t1, w_k, axes=([0, 2], [0, 1]))
+        # t2(k_l, b_r, s_in, u_r), a_k(k_l, s_in, k_r) -> (b_r, u_r, k_r)
+        return np.tensordot(t2, a_k, axes=([0, 2], [0, 1]))
+
+    def push_right(r_env: np.ndarray, b_k: np.ndarray, w_k: np.ndarray) -> np.ndarray:
+        # r_env(b_r, u_r, k_r), b_k*(b_l, s_out, b_r) -> t1(u_r, k_r, b_l, s_out)
+        t1 = np.tensordot(r_env, b_k.conj(), axes=([0], [2]))
+        # t1(u_r, k_r, b_l, s_out), w_k(u_l, s_out, s_in, u_r) -> t2(k_r, b_l, u_l, s_in)
+        t2 = np.tensordot(t1, w_k, axes=([0, 3], [3, 1]))
+        # t2(k_r, b_l, u_l, s_in), b_k(k_l, s_in, k_r) -> (b_l, u_l, k_l)
+        return np.tensordot(t2, b_k, axes=([0, 3], [2, 1]))
+
+    w_list = mpo_opt.tensors
+
+    for init_mps in candidates:
+        mps = [t.copy() for t in init_mps]
+        r_envs: List[np.ndarray] = [np.zeros((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+        r_envs[n] = np.ones((1, 1, 1), dtype=np.complex128)
+        for k in range(n - 1, 0, -1):
+            r_envs[k] = push_right(r_envs[k + 1], mps[k], w_list[k])
+        l_envs: List[np.ndarray] = [np.zeros((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+        l_envs[0] = np.ones((1, 1, 1), dtype=np.complex128)
+
+        sweep_energies: List[float] = []
+        bond_entropies = [0.0 for _ in range(n - 1)]
+        prev_e = float("inf")
+
+        for sw in range(max(1, int(n_sweeps))):
+            # Left-to-right half-sweep
+            e_last = prev_e
+            for i in range(n - 1):
+                theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))  # (cl, di, dip1, cr)
+                cl, di, dip1, cr = theta0.shape
+                e_last, theta = _lanczos_two_site_mpo_ground(
+                    l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
+                )
+                u, sv, vh = np.linalg.svd(theta.reshape(cl * di, dip1 * cr), full_matrices=False)
+                keep = min(chi_cap, len(sv))
+                while keep > 1 and float(sv[keep - 1]) < svd_cutoff:
+                    keep -= 1
+                u_k = u[:, :keep]
+                sv_k = sv[:keep]
+                nrm_s = float(np.linalg.norm(sv_k))
+                if nrm_s > 0.0:
+                    sv_k = sv_k / nrm_s
+                vh_k = vh[:keep, :]
+                p_b = np.real(sv_k * sv_k)
+                bond_entropies[i] = float(-np.sum(p_b[p_b > 1e-16] * np.log(p_b[p_b > 1e-16])))
+                mps[i] = u_k.reshape(cl, di, keep)
+                mps[i + 1] = (sv_k[:, None] * vh_k).reshape(keep, dip1, cr)
+                l_envs[i + 1] = push_left(l_envs[i], mps[i], w_list[i])
+
+            # Right-to-left half-sweep
+            for i in range(n - 2, -1, -1):
+                theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))
+                cl, di, dip1, cr = theta0.shape
+                e_last, theta = _lanczos_two_site_mpo_ground(
+                    l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
+                )
+                u, sv, vh = np.linalg.svd(theta.reshape(cl * di, dip1 * cr), full_matrices=False)
+                keep = min(chi_cap, len(sv))
+                while keep > 1 and float(sv[keep - 1]) < svd_cutoff:
+                    keep -= 1
+                u_k = u[:, :keep]
+                sv_k = sv[:keep]
+                nrm_s = float(np.linalg.norm(sv_k))
+                if nrm_s > 0.0:
+                    sv_k = sv_k / nrm_s
+                vh_k = vh[:keep, :]
+                p_b = np.real(sv_k * sv_k)
+                bond_entropies[i] = float(-np.sum(p_b[p_b > 1e-16] * np.log(p_b[p_b > 1e-16])))
+                mps[i] = (u_k * sv_k[None, :]).reshape(cl, di, keep)
+                mps[i + 1] = vh_k.reshape(keep, dip1, cr)
+                r_envs[i + 1] = push_right(r_envs[i + 2], mps[i + 1], w_list[i + 1])
+
+            sweep_energies.append(float(e_last))
+            if sw >= 1 and abs(e_last - prev_e) < tol:
+                break
+            prev_e = e_last
+
+        mps = canonicalize_mps_right(mps)
+        e_opt_final = mpo_opt.expectation(mps)
+        if e_opt_final < best_energy:
+            best_energy = e_opt_final
+            best_mps = mps
+            best_sweeps = sweep_energies
+            best_entropies = bond_entropies
+
+    assert best_mps is not None
+    e_phys = phys.expectation(best_mps)
+    var_phys = max(0.0, phys.expectation_squared(best_mps) - e_phys * e_phys) if compute_variance else None
+    schmidt_half = mps_schmidt_spectrum_at_cut(best_mps, cut=n // 2)
+    p_pos = schmidt_half[schmidt_half > 1e-16]
+    s_half = float(-np.sum(p_pos * np.log(p_pos)))
+    max_b = max(max(int(t.shape[0]), int(t.shape[2])) for t in best_mps)
+
+    return {
+        "energy": float(e_phys),
+        "energy_opt": float(best_energy),
+        "energy_per_site": float(e_phys) / float(n),
+        "energy_variance": float(var_phys) if var_phys is not None else None,
+        "mps_tensors": best_mps,
+        "sweep_energies": best_sweeps,
+        "bond_entropies": best_entropies,
+        "half_cut_entropy": s_half,
+        "entanglement_spectrum": [float(x) for x in schmidt_half[:12]],
+        "max_bond_dim_used": max_b,
+        "chi_max": chi_cap,
+        "elapsed_s": time.perf_counter() - t0,
+    }
+
+
+def _spt_doublet_splitting_from_spectrum(spec: Sequence[float]) -> float:
+    """
+    Evaluates leading Schmidt-pair degeneracy splitting `|p_0 - p_1|` for Pollmann-Turner-Berg-Oshikawa
+    SPT entanglement-spectrum doublet diagnosis (`0` in the uncoupled-edge Haldane/AKLT SPT state vs
+    `O(1)` in the trivial Large-D singleton state).
+    """
+    if len(spec) == 0:
+        return 0.0
+    if len(spec) == 1:
+        return float(spec[0])
+    return abs(float(spec[0]) - float(spec[1]))
+
+
+class Spin1HaldaneChain:
+    """
+    Spin-1 (`d = 3`, qutrit) Bilinear-Biquadratic Chain with Single-Ion Anisotropy and Magnetic Fields:
+      H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ]
+          + D sum_{i=0}^{L-1} (S_i^z)^2 - hz sum_{i=0}^{L-1} S_i^z - hx sum_{i=0}^{L-1} S_i^x
+
+    Special Physical Regimes:
+      - `beta_bq = 0.0, D = 0.0`: Spin-1 antiferromagnetic Heisenberg Haldane chain
+        (`Delta_Haldane / J ~ 0.41048`, `O_str^z ~ 0.3743`, fractionalized Spin-1/2 open edge states).
+      - `beta_bq = 1/3, D = 0.0`: Integrable Affleck-Kennedy-Lieb-Tasaki (AKLT) Valence-Bond-Solid point
+        (exact `chi = 2` MPS ground state, `E_0 / (J * N_bonds) = -2/3`, `O_str^z = 4/9 = 0.444444...`,
+        exact 4-fold open-chain ground-state degeneracy `Delta_edge = 0`, exact `{1/2, 1/2}` Schmidt spectrum).
+      - `D / J > 0.97` (`beta_bq = 0`): Trivial Large-D phase (`|0, 0, ..., 0>` crossover, `O_str^z -> 0`,
+        gapped non-degenerate `p_0 ~ 1` singleton entanglement spectrum, no Spin-1/2 edge modes).
+      - `D / J < -0.31` (`beta_bq = 0`): Spontaneous Z_2 Ising Neel AFM phase (`|<S_i^z S_j^z>| -> O(1)`).
+    """
+
+    def __init__(
+        self,
+        n_sites: int = 8,
+        *,
+        bc: str = "open",
+        J: float = 1.0,
+        beta_bq: float = 0.0,
+        D: float = 0.0,
+        hz: float = 0.0,
+        hx: float = 0.0,
+        sz_target: int = 0,
+    ) -> None:
+        if n_sites < 2:
+            raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
+        self.n_sites = int(n_sites)
+        self.periodic = bc.strip().lower() in ("periodic", "torus", "pbc", "ring")
+        self.bc = "periodic" if self.periodic else "open"
+        self.J = float(J)
+        self.beta_bq = float(beta_bq)
+        self.D = float(D)
+        self.hz = float(hz)
+        self.hx = float(hx)
+        self.sz_target = int(sz_target)
+        if abs(self.sz_target) > self.n_sites:
+            raise ValueError(f"|sz_target| = {abs(self.sz_target)} exceeds max S_tot^z = {self.n_sites}")
+
+        self.local_space = LocalHilbertSpace.spin_1()
+        self.spaces = tuple(self.local_space for _ in range(self.n_sites))
+
+    @property
+    def local_dim(self) -> int:
+        return 3
+
+    @property
+    def u1_sz_conserved(self) -> bool:
+        return abs(self.hx) < 1e-14
+
+    @property
+    def is_aklt_point(self) -> bool:
+        return (
+            self.J > 0.0
+            and abs(self.beta_bq - (1.0 / 3.0)) < 1e-11
+            and abs(self.D) < 1e-12
+            and abs(self.hz) < 1e-12
+            and abs(self.hx) < 1e-12
+        )
+
+    def bonds(self) -> List[Tuple[int, int]]:
+        b = [(i, i + 1) for i in range(self.n_sites - 1)]
+        if self.periodic and self.n_sites > 2:
+            b.append((0, self.n_sites - 1))
+        elif self.periodic and self.n_sites == 2:
+            # 2-site periodic ring has 2 bonds (0, 1) and (1, 0) => 2 * h_{01}
+            b.append((0, 1))
+        return b
+
+    def bond_operator_9x9(self) -> np.ndarray:
+        """Constructs the `9 x 9` Spin-1 bilinear-biquadratic bond operator `J [S_i.S_j + beta_bq (S_i.S_j)^2]`."""
+        sx = self.local_space.op("Sx")
+        sy = self.local_space.op("Sy")
+        sz = self.local_space.op("Sz")
+        ss = np.kron(sx, sx) + np.kron(sy, sy) + np.kron(sz, sz)
+        h2 = self.J * (ss + self.beta_bq * (ss @ ss))
+        return 0.5 * (h2 + h2.conj().T)
+
+    def onsite_operator_3x3(self) -> np.ndarray:
+        """Constructs the `3 x 3` single-site operator `D (S^z)^2 - hz S^z - hx S^x`."""
+        sz = self.local_space.op("Sz")
+        sz2 = self.local_space.op("Sz2")
+        sx = self.local_space.op("Sx")
+        h1 = self.D * sz2 - self.hz * sz - self.hx * sx
+        return 0.5 * (h1 + h1.conj().T)
+
+    def build_mpo(self, *, u1_penalty_weight: float = 0.0, sz_sector: int | None = None) -> LocalOperatorMPO:
+        h1_mat = self.onsite_operator_3x3()
+        onsite = {i: h1_mat for i in range(self.n_sites)} if float(np.linalg.norm(h1_mat)) > 0.0 else {}
+        h2_mat = self.bond_operator_9x9()
+        # Merge duplicate bonds (such as L = 2 periodic)
+        bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
+        for i, j in self.bonds():
+            key = (min(i, j), max(i, j))
+            bond_acc[key] = bond_acc.get(key, np.zeros((9, 9), dtype=np.complex128)) + h2_mat
+        two_site = [(i, j, mat) for (i, j), mat in sorted(bond_acc.items()) if float(np.linalg.norm(mat)) > 0.0]
+        q_targ = (self.sz_target if sz_sector is None else int(sz_sector)) if (u1_penalty_weight > 0.0 and self.u1_sz_conserved) else None
+        return LocalOperatorMPO.build(
+            self.spaces,
+            onsite,
+            two_site,
+            u1_penalty_weight=u1_penalty_weight if q_targ is not None else 0.0,
+            u1_target_charge_int=q_targ,
+        )
+
+    @staticmethod
+    def trinomial_sector_dim(n_sites: int, sz_val: int) -> int:
+        """Exact canonical `S_tot^z = sz_val` sector dimension (coefficient of `x^{sz_val}` in `(x^{-1}+1+x)^L`)."""
+        if abs(sz_val) > n_sites:
+            return 0
+        # Dynamic programming over L sites
+        dp = np.zeros(2 * n_sites + 1, dtype=np.int64)
+        dp[n_sites] = 1
+        for _ in range(n_sites):
+            nxt = np.zeros_like(dp)
+            nxt[:-2] += dp[1:-1] if False else 0  # explicit below
+            for idx in range(2 * n_sites + 1):
+                cnt = int(dp[idx])
+                if cnt == 0:
+                    continue
+                if idx - 1 >= 0:
+                    nxt[idx - 1] += cnt
+                nxt[idx] += cnt
+                if idx + 1 <= 2 * n_sites:
+                    nxt[idx + 1] += cnt
+            dp = nxt
+        return int(dp[n_sites + sz_val])
+
+    @property
+    def sector_dimension(self) -> int:
+        if self.u1_sz_conserved:
+            return self.trinomial_sector_dim(self.n_sites, self.sz_target)
+        return int(3 ** self.n_sites)
+
+    # ------------------------------------------------------------------
+    # Observables on an arbitrary-chi MPS (shared by DMRG & exact AKLT)
+    # ------------------------------------------------------------------
+    def evaluate_mps_observables(self, mps_tensors: Sequence[np.ndarray]) -> Dict[str, Any]:
+        """
+        Evaluates Spin-1 Haldane / AKLT physical observables on `mps_tensors` in polynomial `O(L^2 * chi^3)` time:
+          - Local `<S_i^z>` profile, total `<S_tot^z>`, `Var(S_tot^z)`, left/right half spin accumulations
+          - Spin-spin correlations `<S_i^z S_j^z>` and isotropic `<S_i . S_j>`
+          - den Nijs-Rommelse nonlocal string order parameter `O_str^z(i, j)` & bulk reference value
+          - Half-chain Schmidt entanglement spectrum & SPT doublet splitting
+        """
+        n = self.n_sites
+        mps = canonicalize_mps_right(mps_tensors)
+        sz_op = self.local_space.op("Sz")
+        sx_op = self.local_space.op("Sx")
+        sy_op = self.local_space.op("Sy")
+        str_mid_op = self.local_space.op("exp_ipi_Sz")
+
+        local_sz = [mps_expectation_product_ops(mps, {i: sz_op}) for i in range(n)]
+        sz_tot = float(sum(local_sz))
+        half = n // 2
+        edge_left = float(sum(local_sz[:half]))
+        edge_right = float(sum(local_sz[half:]))
+
+        # Efficient O(L^2 * chi^3) sweep for all pairs (i < j) of:
+        #   O_str^z(i, j) = -< S_i^z (prod_{k=i+1}^{j-1} exp(i*pi*S_k^z)) S_j^z >
+        #   <S_i^z S_j^z>, <S_i^x S_j^x>, <S_i^y S_j^y>
+        # Since right-canonical MPS satisfies sum_s A_s A_s^dag = I on the right of site j!
+        # Wait: let's precompute exact left identity environments L_id[i] (since right of j is already I_chi!)
+        l_id: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128)]
+        for k in range(n):
+            ak = mps[k]
+            t1 = np.tensordot(l_id[k], ak.conj(), axes=([0], [0]))
+            l_id.append(np.tensordot(t1, ak, axes=([0, 1], [0, 1])))
+
+        def step_op(env_2: np.ndarray, ak: np.ndarray, op: np.ndarray | None) -> np.ndarray:
+            t1 = np.tensordot(env_2, ak.conj(), axes=([0], [0]))  # (k_l, s, a_r)
+            if op is not None:
+                t2 = np.tensordot(t1, op, axes=([1], [0]))        # (k_l, a_r, s')
+                return np.tensordot(t2, ak, axes=([0, 2], [0, 1]))
+            return np.tensordot(t1, ak, axes=([0, 1], [0, 1]))
+
+        str_mat = np.zeros((n, n), dtype=np.float64)
+        zz_mat = np.zeros((n, n), dtype=np.float64)
+        ss_mat = np.zeros((n, n), dtype=np.float64)
+        sz2_op = self.local_space.op("Sz2")
+        for i in range(n):
+            diag_zz = mps_expectation_product_ops(mps, {i: sz2_op})
+            zz_mat[i, i] = diag_zz
+            ss_mat[i, i] = 2.0  # S(S+1) = 2 for Spin-1
+
+            env_str = step_op(l_id[i], mps[i], -sz_op)
+            env_zz = step_op(l_id[i], mps[i], sz_op)
+            env_xx = step_op(l_id[i], mps[i], sx_op)
+            env_yy = step_op(l_id[i], mps[i], sy_op)
+            for j in range(i + 1, n):
+                # Close at site j (right of j is right-canonical => trace of env_closed!)
+                c_str = float(np.real(np.trace(step_op(env_str, mps[j], sz_op))))
+                c_zz = float(np.real(np.trace(step_op(env_zz, mps[j], sz_op))))
+                c_xx = float(np.real(np.trace(step_op(env_xx, mps[j], sx_op))))
+                c_yy = float(np.real(np.trace(step_op(env_yy, mps[j], sy_op))))
+                str_mat[i, j] = c_str
+                str_mat[j, i] = c_str
+                zz_mat[i, j] = c_zz
+                zz_mat[j, i] = c_zz
+                ss_mat[i, j] = c_xx + c_yy + c_zz
+                ss_mat[j, i] = ss_mat[i, j]
+                if j < n - 1:
+                    env_str = step_op(env_str, mps[j], str_mid_op)
+                    env_zz = step_op(env_zz, mps[j], None)
+                    env_xx = step_op(env_xx, mps[j], None)
+                    env_yy = step_op(env_yy, mps[j], None)
+
+        sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
+        return self._package_correlation_summaries(
+            local_sz=local_sz,
+            sz_tot=sz_tot,
+            sz_var=sz_var,
+            edge_left=edge_left,
+            edge_right=edge_right,
+            str_mat=str_mat,
+            zz_mat=zz_mat,
+            ss_mat=ss_mat,
+        )
+
+    def _package_correlation_summaries(
+        self,
+        *,
+        local_sz: List[float],
+        sz_tot: float,
+        sz_var: float,
+        edge_left: float,
+        edge_right: float,
+        str_mat: np.ndarray,
+        zz_mat: np.ndarray,
+        ss_mat: np.ndarray,
+    ) -> Dict[str, Any]:
+        n = self.n_sites
+        max_r = (n // 2) if self.periodic else (n - 1)
+        distances = list(range(1, max_r + 1))
+        str_r: List[float] = []
+        zz_r: List[float] = []
+        stag_zz_r: List[float] = []
+        ss_r: List[float] = []
+
+        # On open chains with L >= 6, prefer interior pairs away from the very first/last edge site when available
+        margin = 0 if (self.periodic or n < 6) else 1
+        for r in distances:
+            vals_str: List[float] = []
+            vals_zz: List[float] = []
+            vals_ss: List[float] = []
+            if self.periodic:
+                # Use the chord i -> i + r (for 0 <= i < n - r) so the string runs along the unambiguous open arc
+                for i in range(n - r):
+                    vals_str.append(float(str_mat[i, i + r]))
+                    vals_zz.append(float(zz_mat[i, i + r]))
+                    vals_ss.append(float(ss_mat[i, i + r]))
+            else:
+                i_lo = margin if (n - r - margin > margin) else 0
+                i_hi = (n - r - margin) if (n - r - margin > margin) else (n - r)
+                for i in range(i_lo, i_hi):
+                    vals_str.append(float(str_mat[i, i + r]))
+                    vals_zz.append(float(zz_mat[i, i + r]))
+                    vals_ss.append(float(ss_mat[i, i + r]))
+            m_str = float(np.mean(vals_str)) if vals_str else 0.0
+            m_zz = float(np.mean(vals_zz)) if vals_zz else 0.0
+            m_ss = float(np.mean(vals_ss)) if vals_ss else 0.0
+            str_r.append(m_str)
+            zz_r.append(m_zz)
+            stag_zz_r.append(((-1.0) ** r) * m_zz)
+            ss_r.append(m_ss)
+
+        # Bulk string order reference pair:
+        #   - Periodic: antipodal separation (0, n // 2) averaged over all chord starts 0 .. n - 1 - n // 2
+        #   - Open: interior bulk window (n // 4, n - 1 - n // 4) eliminating open Spin-1/2 edge modes
+        if self.periodic:
+            r_b = max(1, n // 2)
+            i_b, j_b = 0, r_b
+            str_bulk = float(np.mean([str_mat[i, i + r_b] for i in range(n - r_b)]))
+            stag_zz_bulk = ((-1.0) ** r_b) * float(np.mean([zz_mat[i, i + r_b] for i in range(n - r_b)]))
+        else:
+            i_b = (n // 4) if n >= 6 else 0
+            j_b = (n - 1 - (n // 4)) if n >= 6 else (n - 1)
+            if j_b <= i_b:
+                i_b, j_b = 0, n - 1
+            str_bulk = float(str_mat[i_b, j_b])
+            stag_zz_bulk = ((-1.0) ** (j_b - i_b)) * float(zz_mat[i_b, j_b])
+
+        return {
+            "local_sz": [float(x) for x in local_sz],
+            "total_sz": sz_tot,
+            "sz_variance": sz_var,
+            "edge_spin_left": edge_left,
+            "edge_spin_right": edge_right,
+            "distances": distances,
+            "string_order_corr": str_r,
+            "string_order_bulk": str_bulk,
+            "string_order_window": [int(i_b), int(j_b)],
+            "spin_zz_corr": zz_r,
+            "staggered_zz_corr": stag_zz_r,
+            "staggered_zz_bulk": stag_zz_bulk,
+            "spin_dot_corr": ss_r,
+        }
+
+    # ------------------------------------------------------------------
+    # Bipartite Block-Structured U(1) Canonical Sector Lanczos ED
+    # ------------------------------------------------------------------
+    def _solve_bipartite_sector_lanczos(
+        self,
+        sz_sec: int | None,
+        *,
+        compute_intra_gap: bool = False,
+        max_iter: int = 160,
+        tol: float = 1e-12,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """
+        Solves the exact ground state (and optional 1st excited state) in canonical `S_tot^z = sz_sec`
+        (or full `3^L` space if `sz_sec is None`) via O(1)-indexed bipartite `(L_A, L_B)` Kronecker blocks.
+        """
+        n = self.n_sites
+        n_a = n // 2
+        n_b = n - n_a
+        d_a = int(3 ** n_a)
+        d_b = int(3 ** n_b)
+
+        def decode_digits_and_sz(n_sub: int, d_sub: int) -> Tuple[np.ndarray, np.ndarray]:
+            codes = np.arange(d_sub, dtype=np.int64)
+            digits = np.zeros((d_sub, n_sub), dtype=np.int8)
+            rem = codes.copy()
+            for pos in range(n_sub - 1, -1, -1):
+                digits[:, pos] = (rem % 3).astype(np.int8)
+                rem //= 3
+            # Spin-1 basis: digit 0 -> m = +1, digit 1 -> m = 0, digit 2 -> m = -1 (m = 1 - digit)
+            sz_arr = np.sum(1 - digits.astype(np.int64), axis=1)
+            return digits, sz_arr
+
+        dig_a, q_a_all = decode_digits_and_sz(n_a, d_a)
+        dig_b, q_b_all = decode_digits_and_sz(n_b, d_b)
+
+        if sz_sec is not None:
+            a_by_q: Dict[int, np.ndarray] = {}
+            b_by_q: Dict[int, np.ndarray] = {}
+            for qv in range(-n_a, n_a + 1):
+                idx_q = np.nonzero(q_a_all == qv)[0]
+                if len(idx_q) > 0:
+                    a_by_q[qv] = idx_q
+            for qv in range(-n_b, n_b + 1):
+                idx_q = np.nonzero(q_b_all == qv)[0]
+                if len(idx_q) > 0:
+                    b_by_q[qv] = idx_q
+            blocks: List[Tuple[int, int, np.ndarray, np.ndarray, int, int]] = []
+            tot_dim = 0
+            for qa in sorted(a_by_q.keys()):
+                qb = int(sz_sec) - qa
+                if qb in b_by_q:
+                    ca = a_by_q[qa]
+                    cb = b_by_q[qb]
+                    sz_blk = int(len(ca) * len(cb))
+                    blocks.append((qa, qb, ca, cb, tot_dim, tot_dim + sz_blk))
+                    tot_dim += sz_blk
+        else:
+            ca_all = np.arange(d_a, dtype=np.int64)
+            cb_all = np.arange(d_b, dtype=np.int64)
+            tot_dim = d_a * d_b
+            blocks = [(0, 0, ca_all, cb_all, 0, tot_dim)]
+
+        if tot_dim == 0:
+            raise ValueError(f"Empty sector S_tot^z = {sz_sec} for L = {n}")
+        if tot_dim > MAX_LOCAL_SECTOR_ED_DIM:
+            raise ValueError(
+                f"Spin-1 sector dimension {tot_dim:,} exceeds MAX_LOCAL_SECTOR_ED_DIM = {MAX_LOCAL_SECTOR_ED_DIM:,}; use 2-site DMRG/MPS."
+            )
+
+        rank_a = -np.ones(d_a, dtype=np.int32)
+        rank_b = -np.ones(d_b, dtype=np.int32)
+        blk_idx_by_qa: Dict[int, int] = {}
+        for b_i, (qa, qb, ca, cb, _, _) in enumerate(blocks):
+            rank_a[ca] = np.arange(len(ca), dtype=np.int32)
+            rank_b[cb] = np.arange(len(cb), dtype=np.int32)
+            blk_idx_by_qa[qa] = b_i
+
+        # Build half-chain operators H_A (on sites 0 .. n_a - 1), H_B (on sites n_a .. n - 1), and cross-cut bonds
+        h1_mat = self.onsite_operator_3x3()
+        h2_mat = self.bond_operator_9x9()
+        bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
+        for i, j in self.bonds():
+            key = (min(i, j), max(i, j))
+            bond_acc[key] = bond_acc.get(key, np.zeros((9, 9), dtype=np.complex128)) + h2_mat
+
+        strides_a = [int(3 ** (n_a - 1 - p)) for p in range(n_a)]
+        strides_b = [int(3 ** (n_b - 1 - p)) for p in range(n_b)]
+
+        def build_sub_sparse(
+            n_sub: int,
+            d_sub: int,
+            dig_sub: np.ndarray,
+            strides_sub: List[int],
+            site_offset: int,
+        ) -> Tuple[np.ndarray, List[Tuple[np.ndarray, np.ndarray, complex]]]:
+            diag_sub = np.zeros(d_sub, dtype=np.float64)
+            off_trans: List[Tuple[np.ndarray, np.ndarray, complex]] = []
+            # 1-site terms
+            for loc_p in range(n_sub):
+                s_cur = dig_sub[:, loc_p]
+                for s_val in range(3):
+                    mask = s_cur == s_val
+                    if np.any(mask):
+                        diag_sub[mask] += float(np.real(h1_mat[s_val, s_val]))
+                    for s_dst in range(3):
+                        if s_dst == s_val:
+                            continue
+                        amp = complex(h1_mat[s_dst, s_val])
+                        if abs(amp) > 1e-15:
+                            src = np.nonzero(mask)[0]
+                            if len(src) > 0:
+                                dst = src + (s_dst - s_val) * strides_sub[loc_p]
+                                off_trans.append((dst, src, amp))
+            # Intra-half 2-site bonds
+            for (gi, gj), bmat in bond_acc.items():
+                if site_offset <= gi < site_offset + n_sub and site_offset <= gj < site_offset + n_sub:
+                    pi, pj = gi - site_offset, gj - site_offset
+                    si_col, sj_col = dig_sub[:, pi], dig_sub[:, pj]
+                    for si in range(3):
+                        for sj in range(3):
+                            col_idx = 3 * si + sj
+                            mask = (si_col == si) & (sj_col == sj)
+                            if not np.any(mask):
+                                continue
+                            diag_sub[mask] += float(np.real(bmat[col_idx, col_idx]))
+                            src = np.nonzero(mask)[0]
+                            for si_d in range(3):
+                                for sj_d in range(3):
+                                    row_idx = 3 * si_d + sj_d
+                                    if row_idx == col_idx:
+                                        continue
+                                    amp = complex(bmat[row_idx, col_idx])
+                                    if abs(amp) > 1e-15:
+                                        dst = src + (si_d - si) * strides_sub[pi] + (sj_d - sj) * strides_sub[pj]
+                                        off_trans.append((dst, src, amp))
+            return diag_sub, off_trans
+
+        diag_a_full, off_a_full = build_sub_sparse(n_a, d_a, dig_a, strides_a, 0)
+        diag_b_full, off_b_full = build_sub_sparse(n_b, d_b, dig_b, strides_b, n_a)
+
+        # Restrict intra-A and intra-B transitions onto each block for fast dense-slice updates
+        intra_a_ops: List[List[Tuple[int, np.ndarray, np.ndarray, complex]]] = [[] for _ in blocks]
+        intra_b_ops: List[List[Tuple[int, np.ndarray, np.ndarray, complex]]] = [[] for _ in blocks]
+        for b_i, (qa, qb, ca, cb, _, _) in enumerate(blocks):
+            in_a = np.zeros(d_a, dtype=bool)
+            in_a[ca] = True
+            for dst_c, src_c, amp in off_a_full:
+                sel = in_a[src_c]
+                if not np.any(sel):
+                    continue
+                s_sub = src_c[sel]
+                d_sub = dst_c[sel]
+                if sz_sec is None:
+                    intra_a_ops[0].append((0, rank_a[d_sub], rank_a[s_sub], amp))
+                else:
+                    # Group by destination q_a (intra-A bond conserves q_a when hx == 0!)
+                    qa_d = int(q_a_all[d_sub[0]])
+                    if qa_d in blk_idx_by_qa:
+                        b_dst = blk_idx_by_qa[qa_d]
+                        if b_dst == b_i:
+                            intra_a_ops[b_i].append((b_dst, rank_a[d_sub], rank_a[s_sub], amp))
+            in_b = np.zeros(d_b, dtype=bool)
+            in_b[cb] = True
+            for dst_c, src_c, amp in off_b_full:
+                sel = in_b[src_c]
+                if not np.any(sel):
+                    continue
+                s_sub = src_c[sel]
+                d_sub = dst_c[sel]
+                if sz_sec is None:
+                    intra_b_ops[0].append((0, rank_b[d_sub], rank_b[s_sub], amp))
+                else:
+                    qb_d = int(q_b_all[d_sub[0]])
+                    qa_needed = int(sz_sec) - qb_d
+                    if qa_needed in blk_idx_by_qa and qa_needed == qa:
+                        intra_b_ops[b_i].append((b_i, rank_b[d_sub], rank_b[s_sub], amp))
+
+        # Cross-cut bonds: gi < n_a <= gj
+        cross_bonds = [(gi, gj - n_a, bmat) for (gi, gj), bmat in bond_acc.items() if gi < n_a <= gj]
+        # Diagonal cross-cut contributions + off-diagonal block-to-block submatrix updates
+        cross_diag_by_blk: List[List[Tuple[np.ndarray, np.ndarray, float]]] = [[] for _ in blocks]
+        cross_off_ops: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, complex]] = []
+        for pi, pj, bmat in cross_bonds:
+            for b_src, (qa, qb, ca, cb, _, _) in enumerate(blocks):
+                si_blk = dig_a[ca, pi]
+                sj_blk = dig_b[cb, pj]
+                for si in range(3):
+                    rows_s = np.nonzero(si_blk == si)[0]
+                    if len(rows_s) == 0:
+                        continue
+                    ca_s = ca[rows_s]
+                    for sj in range(3):
+                        cols_s = np.nonzero(sj_blk == sj)[0]
+                        if len(cols_s) == 0:
+                            continue
+                        cb_s = cb[cols_s]
+                        col_idx = 3 * si + sj
+                        d_val = float(np.real(bmat[col_idx, col_idx]))
+                        if abs(d_val) > 1e-15:
+                            cross_diag_by_blk[b_src].append((rows_s, cols_s, d_val))
+                        for si_d in range(3):
+                            for sj_d in range(3):
+                                row_idx = 3 * si_d + sj_d
+                                if row_idx == col_idx:
+                                    continue
+                                amp = complex(bmat[row_idx, col_idx])
+                                if abs(amp) <= 1e-15:
+                                    continue
+                                if sz_sec is not None:
+                                    # Check U(1) conservation (1 - si_d) + (1 - sj_d) == (1 - si) + (1 - sj)
+                                    if (si_d + sj_d) != (si + sj):
+                                        continue
+                                    qa_dst = qa + (si - si_d)
+                                    if qa_dst not in blk_idx_by_qa:
+                                        continue
+                                    b_dst = blk_idx_by_qa[qa_dst]
+                                else:
+                                    b_dst = 0
+                                ca_d = ca_s + (si_d - si) * strides_a[pi]
+                                cb_d = cb_s + (sj_d - sj) * strides_b[pj]
+                                rows_d = rank_a[ca_d]
+                                cols_d = rank_b[cb_d]
+                                cross_off_ops.append((b_dst, b_src, rows_d, cols_d, rows_s, cols_s, amp))
+
+        # Precompute flat diagonal vector across tot_dim
+        diag_flat = np.zeros(tot_dim, dtype=np.float64)
+        for b_i, (_, _, ca, cb, lo, hi) in enumerate(blocks):
+            blk_d = diag_a_full[ca][:, None] + diag_b_full[cb][None, :]
+            for rs, cs, dv in cross_diag_by_blk[b_i]:
+                blk_d[np.ix_(rs, cs)] += dv
+            diag_flat[lo:hi] = blk_d.ravel()
+
+        is_real = abs(float(np.linalg.norm(np.imag(h1_mat)))) < 1e-15 and all(
+            abs(float(np.linalg.norm(np.imag(m)))) < 1e-15 for m in bond_acc.values()
+        )
+        vec_dtype = np.float64 if is_real else np.complex128
+
+        def matvec(v: np.ndarray) -> np.ndarray:
+            out = (diag_flat * v).astype(vec_dtype, copy=False)
+            for b_i, (_, _, ca, cb, lo, hi) in enumerate(blocks):
+                nr, nc = len(ca), len(cb)
+                v_blk = v[lo:hi].reshape(nr, nc)
+                o_blk = out[lo:hi].reshape(nr, nc)
+                for _, rd, rs, amp in intra_a_ops[b_i]:
+                    c_val = float(np.real(amp)) if is_real else amp
+                    np.add.at(o_blk, rd, c_val * v_blk[rs, :])
+                for _, cd, cs, amp in intra_b_ops[b_i]:
+                    c_val = float(np.real(amp)) if is_real else amp
+                    # Transpose view for fast axis-0 np.add.at on columns
+                    np.add.at(o_blk.T, cd, c_val * v_blk[:, cs].T)
+            for b_dst, b_src, rd, cd, rs, cs, amp in cross_off_ops:
+                _, _, ca_s, cb_s, lo_s, hi_s = blocks[b_src]
+                _, _, ca_d, cb_d, lo_d, hi_d = blocks[b_dst]
+                v_s = v[lo_s:hi_s].reshape(len(ca_s), len(cb_s))
+                o_d = out[lo_d:hi_d].reshape(len(ca_d), len(cb_d))
+                c_val = float(np.real(amp)) if is_real else amp
+                o_d[np.ix_(rd, cd)] += c_val * v_s[np.ix_(rs, cs)]
+            return out
+
+        if tot_dim <= 64:
+            # Exact dense matrix diagonalization for tiny sectors
+            h_dense = np.zeros((tot_dim, tot_dim), dtype=vec_dtype)
+            for col in range(tot_dim):
+                ek = np.zeros(tot_dim, dtype=vec_dtype)
+                ek[col] = 1.0
+                h_dense[:, col] = matvec(ek)
+            evals, evecs = np.linalg.eigh(h_dense)
+            e0 = float(evals[0])
+            psi0 = evecs[:, 0]
+            e1 = float(evals[1]) if (compute_intra_gap and tot_dim >= 2) else None
+        else:
+            # 2-pass Lanczos (zero M x tot_dim Krylov storage overhead!)
+            rng = np.random.default_rng(int(seed))
+            v_start = rng.standard_normal(tot_dim).astype(vec_dtype)
+            v_start /= float(np.linalg.norm(v_start))
+
+            def run_two_pass_lanczos(v_init: np.ndarray, ortho_to: np.ndarray | None) -> Tuple[float, np.ndarray]:
+                v = v_init.copy()
+                if ortho_to is not None:
+                    v = v - np.vdot(ortho_to, v) * ortho_to
+                v /= float(np.linalg.norm(v))
+                v_prev = np.zeros_like(v)
+                alphas: List[float] = []
+                betas: List[float] = []
+                b_prev = 0.0
+                n_it = min(max_iter, tot_dim - (1 if ortho_to is not None else 0))
+                for it in range(n_it):
+                    w = matvec(v)
+                    if it > 0:
+                        w = w - b_prev * v_prev
+                    if ortho_to is not None:
+                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    a_k = float(np.real(np.vdot(v, w)))
+                    alphas.append(a_k)
+                    w = w - a_k * v
+                    if ortho_to is not None:
+                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    b_k = float(np.linalg.norm(w))
+                    if b_k < tol or it == n_it - 1:
+                        break
+                    betas.append(b_k)
+                    v_prev = v
+                    v = w / b_k
+                    b_prev = b_k
+
+                m_k = len(alphas)
+                tri = np.diag(np.asarray(alphas, dtype=np.float64))
+                for ki, bk in enumerate(betas):
+                    tri[ki, ki + 1] = bk
+                    tri[ki + 1, ki] = bk
+                ev_t, ec_t = np.linalg.eigh(tri)
+                e_low = float(ev_t[0])
+                y = ec_t[:, 0]
+
+                # Pass 2: reconstruct eigenvector in O(tot_dim) memory
+                v = v_init.copy()
+                if ortho_to is not None:
+                    v = v - np.vdot(ortho_to, v) * ortho_to
+                v /= float(np.linalg.norm(v))
+                v_prev = np.zeros_like(v)
+                psi = float(y[0]) * v
+                for ki in range(m_k - 1):
+                    w = matvec(v)
+                    if ki > 0:
+                        w = w - betas[ki - 1] * v_prev
+                    if ortho_to is not None:
+                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    w = w - alphas[ki] * v
+                    if ortho_to is not None:
+                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    n_w = float(np.linalg.norm(w))
+                    if n_w < 1e-15:
+                        break
+                    v_prev = v
+                    v = w / n_w
+                    psi = psi + float(y[ki + 1]) * v
+                psi /= float(np.linalg.norm(psi))
+                return e_low, psi
+
+            e0, psi0 = run_two_pass_lanczos(v_start, ortho_to=None)
+            # Polish once for machine-precision residual
+            e0, psi0 = run_two_pass_lanczos(psi0 + 1e-6 * rng.standard_normal(tot_dim).astype(vec_dtype), ortho_to=None)
+            e1 = None
+            if compute_intra_gap and tot_dim >= 2:
+                v1_init = rng.standard_normal(tot_dim).astype(vec_dtype)
+                e1_raw, psi1 = run_two_pass_lanczos(v1_init, ortho_to=psi0)
+                # 2x2 Rayleigh-Ritz subspace projection
+                h_psi0 = matvec(psi0)
+                h_psi1 = matvec(psi1)
+                h_sub = np.array(
+                    [
+                        [np.vdot(psi0, h_psi0), np.vdot(psi0, h_psi1)],
+                        [np.vdot(psi1, h_psi0), np.vdot(psi1, h_psi1)],
+                    ],
+                    dtype=np.complex128,
+                )
+                ev2, ec2 = np.linalg.eigh(0.5 * (h_sub + h_sub.conj().T))
+                e0 = float(ev2[0])
+                e1 = float(ev2[1])
+                psi0 = ec2[0, 0] * psi0 + ec2[1, 0] * psi1
+                psi0 = (np.real(psi0) if is_real else psi0)
+                psi0 /= float(np.linalg.norm(psi0))
+
+        h_psi0 = matvec(psi0)
+        e_check = float(np.real(np.vdot(psi0, h_psi0)))
+        var_e = max(0.0, float(np.real(np.vdot(h_psi0, h_psi0))) - e_check * e_check)
+
+        # Exact half-chain Schmidt entanglement spectrum across (n_a, n_b)!
+        if sz_sec is not None:
+            sv_sq_list: List[np.ndarray] = []
+            for _, _, ca, cb, lo, hi in blocks:
+                blk_m = psi0[lo:hi].reshape(len(ca), len(cb))
+                sv = np.linalg.svd(blk_m, compute_uv=False)
+                sv_sq_list.append(np.real(sv * sv))
+            p_all = np.concatenate(sv_sq_list) if sv_sq_list else np.array([1.0])
+        else:
+            sv = np.linalg.svd(psi0.reshape(d_a, d_b), compute_uv=False)
+            p_all = np.real(sv * sv)
+        p_all = np.sort(p_all)[::-1]
+        p_sum = float(np.sum(p_all))
+        if p_sum > 0.0:
+            p_all /= p_sum
+        p_pos = p_all[p_all > 1e-16]
+        s_half = float(-np.sum(p_pos * np.log(p_pos)))
+
+        return {
+            "energy": e_check,
+            "first_excited_intra": e1,
+            "energy_variance": var_e,
+            "psi0": psi0,
+            "blocks": blocks,
+            "dig_a": dig_a,
+            "dig_b": dig_b,
+            "rank_a": rank_a,
+            "rank_b": rank_b,
+            "blk_idx_by_qa": blk_idx_by_qa,
+            "strides_a": strides_a,
+            "strides_b": strides_b,
+            "half_cut_entropy": s_half,
+            "entanglement_spectrum": [float(x) for x in p_all[:12]],
+            "sector_dimension": tot_dim,
+        }
+
+    def _evaluate_bipartite_sector_observables(self, sol: Mapping[str, Any], sz_sec: int | None) -> Dict[str, Any]:
+        """Evaluates all local, spin-spin, and nonlocal string correlations directly on `(q_A, q_B)` blocks."""
+        n = self.n_sites
+        n_a = n // 2
+        n_b = n - n_a
+        psi0: np.ndarray = sol["psi0"]
+        blocks = sol["blocks"]
+        dig_a: np.ndarray = sol["dig_a"]
+        dig_b: np.ndarray = sol["dig_b"]
+        rank_a: np.ndarray = sol["rank_a"]
+        rank_b: np.ndarray = sol["rank_b"]
+        blk_idx_by_qa: Mapping[int, int] = sol["blk_idx_by_qa"]
+        strides_a: List[int] = sol["strides_a"]
+        strides_b: List[int] = sol["strides_b"]
+
+        # Diagonal factors in Spin-1 basis (digit 0 -> +1, 1 -> 0, 2 -> -1):
+        #   Sz(d) = 1 - d
+        #   exp(i*pi*Sz)(d) = -1 if d != 1 else +1
+        sz_dig_a = (1 - dig_a).astype(np.float64)
+        sz_dig_b = (1 - dig_b).astype(np.float64)
+        par_dig_a = np.where(dig_a == 1, 1.0, -1.0)
+        par_dig_b = np.where(dig_b == 1, 1.0, -1.0)
+
+        prob_blocks: List[np.ndarray] = []
+        row_w: List[np.ndarray] = []
+        col_w: List[np.ndarray] = []
+        for _, _, ca, cb, lo, hi in blocks:
+            pb = np.abs(psi0[lo:hi].reshape(len(ca), len(cb))) ** 2
+            prob_blocks.append(pb)
+            row_w.append(np.sum(pb, axis=1))
+            col_w.append(np.sum(pb, axis=0))
+
+        local_sz = [0.0 for _ in range(n)]
+        for p in range(n_a):
+            local_sz[p] = float(sum(np.dot(sz_dig_a[ca, p], rw) for (_, _, ca, _, _, _), rw in zip(blocks, row_w)))
+        for p in range(n_b):
+            local_sz[n_a + p] = float(sum(np.dot(sz_dig_b[cb, p], cw) for (_, _, _, cb, _, _), cw in zip(blocks, col_w)))
+        sz_tot = float(sum(local_sz))
+        edge_left = float(sum(local_sz[: n // 2]))
+        edge_right = float(sum(local_sz[n // 2 :]))
+
+        str_mat = np.zeros((n, n), dtype=np.float64)
+        zz_mat = np.zeros((n, n), dtype=np.float64)
+        xy_mat = np.zeros((n, n), dtype=np.float64)
+
+        for i in range(n):
+            if i < n_a:
+                zz_mat[i, i] = float(sum(np.dot(sz_dig_a[ca, i] ** 2, rw) for (_, _, ca, _, _, _), rw in zip(blocks, row_w)))
+            else:
+                p = i - n_a
+                zz_mat[i, i] = float(sum(np.dot(sz_dig_b[cb, p] ** 2, cw) for (_, _, _, cb, _, _), cw in zip(blocks, col_w)))
+
+        # All diagonal pair correlators <S_i^z S_j^z> and string order O_str^z(i, j)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if j < n_a:
+                    val_zz = 0.0
+                    val_str = 0.0
+                    for (_, _, ca, _, _, _), rw in zip(blocks, row_w):
+                        zz_f = sz_dig_a[ca, i] * sz_dig_a[ca, j]
+                        val_zz += float(np.dot(zz_f, rw))
+                        mid = np.prod(par_dig_a[ca, i + 1 : j], axis=1) if (j > i + 1) else 1.0
+                        val_str += float(np.dot(-zz_f * mid, rw))
+                elif i >= n_a:
+                    pi, pj = i - n_a, j - n_a
+                    val_zz = 0.0
+                    val_str = 0.0
+                    for (_, _, _, cb, _, _), cw in zip(blocks, col_w):
+                        zz_f = sz_dig_b[cb, pi] * sz_dig_b[cb, pj]
+                        val_zz += float(np.dot(zz_f, cw))
+                        mid = np.prod(par_dig_b[cb, pi + 1 : pj], axis=1) if (pj > pi + 1) else 1.0
+                        val_str += float(np.dot(-zz_f * mid, cw))
+                else:
+                    pi, pj = i, j - n_a
+                    val_zz = 0.0
+                    val_str = 0.0
+                    for (
+                        (_, _, ca, cb, _, _),
+                        pb,
+                    ) in zip(blocks, prob_blocks):
+                        fa_zz = sz_dig_a[ca, pi]
+                        fb_zz = sz_dig_b[cb, pj]
+                        val_zz += float(fa_zz @ (pb @ fb_zz))
+                        mid_a = np.prod(par_dig_a[ca, pi + 1 : n_a], axis=1) if (n_a > pi + 1) else 1.0
+                        mid_b = np.prod(par_dig_b[cb, 0:pj], axis=1) if (pj > 0) else 1.0
+                        val_str += float((-fa_zz * mid_a) @ (pb @ (fb_zz * mid_b)))
+                zz_mat[i, j] = zz_mat[j, i] = val_zz
+                str_mat[i, j] = str_mat[j, i] = val_str
+
+        # Off-diagonal transverse <S_i^x S_j^x + S_i^y S_j^y> = Re(<S_i^+ S_j^->)
+        # Note: S^- lowers m -> m-1 (digit s -> s+1 with factor sqrt(2) for s in {0, 1});
+        #       S^+ raises m -> m+1 (digit s -> s-1 with factor sqrt(2) for s in {1, 2}).
+        # So S_i^+ S_j^- maps (s_i in {1,2}, s_j in {0,1}) -> (s_i - 1, s_j + 1) with amplitude (sqrt(2)*sqrt(2) = 2.0)!
+        # Therefore <S_i^x S_j^x + S_i^y S_j^y> = 0.5 * (<S_i^+ S_j^-> + <S_i^- S_j^+>) = Re(<S_i^+ S_j^->)!
+        for i in range(n):
+            for j in range(i + 1, n):
+                acc_sp_sm = 0.0j
+                if j < n_a:
+                    for b_i, (_, _, ca, cb, lo, hi) in enumerate(blocks):
+                        v_blk = psi0[lo:hi].reshape(len(ca), len(cb))
+                        si_c, sj_c = dig_a[ca, i], dig_a[ca, j]
+                        sel = ((si_c == 1) | (si_c == 2)) & ((sj_c == 0) | (sj_c == 1))
+                        if not np.any(sel):
+                            continue
+                        rs = np.nonzero(sel)[0]
+                        ca_d = ca[rs] - strides_a[i] + strides_a[j]
+                        rd = rank_a[ca_d]
+                        valid = rd >= 0
+                        if np.any(valid):
+                            acc_sp_sm += 2.0 * np.vdot(v_blk[rd[valid], :], v_blk[rs[valid], :])
+                elif i >= n_a:
+                    pi, pj = i - n_a, j - n_a
+                    for b_i, (_, _, ca, cb, lo, hi) in enumerate(blocks):
+                        v_blk = psi0[lo:hi].reshape(len(ca), len(cb))
+                        si_c, sj_c = dig_b[cb, pi], dig_b[cb, pj]
+                        sel = ((si_c == 1) | (si_c == 2)) & ((sj_c == 0) | (sj_c == 1))
+                        if not np.any(sel):
+                            continue
+                        cs = np.nonzero(sel)[0]
+                        cb_d = cb[cs] - strides_b[pi] + strides_b[pj]
+                        cd = rank_b[cb_d]
+                        valid = cd >= 0
+                        if np.any(valid):
+                            acc_sp_sm += 2.0 * np.vdot(v_blk[:, cd[valid]], v_blk[:, cs[valid]])
+                else:
+                    pi, pj = i, j - n_a
+                    for b_src, (qa, _, ca, cb, lo_s, hi_s) in enumerate(blocks):
+                        b_dst = blk_idx_by_qa.get(qa + 1, -1) if (sz_sec is not None) else 0
+                        if b_dst < 0:
+                            continue
+                        _, _, ca_dst_all, cb_dst_all, lo_d, hi_d = blocks[b_dst]
+                        v_s = psi0[lo_s:hi_s].reshape(len(ca), len(cb))
+                        v_d = psi0[lo_d:hi_d].reshape(len(ca_dst_all), len(cb_dst_all))
+                        si_c, sj_c = dig_a[ca, pi], dig_b[cb, pj]
+                        rs = np.nonzero((si_c == 1) | (si_c == 2))[0]
+                        cs = np.nonzero((sj_c == 0) | (sj_c == 1))[0]
+                        if len(rs) == 0 or len(cs) == 0:
+                            continue
+                        rd = rank_a[ca[rs] - strides_a[pi]]
+                        cd = rank_b[cb[cs] + strides_b[pj]]
+                        acc_sp_sm += 2.0 * np.vdot(v_d[np.ix_(rd, cd)], v_s[np.ix_(rs, cs)])
+                xy_val = float(np.real(acc_sp_sm))
+                xy_mat[i, j] = xy_mat[j, i] = xy_val
+
+        ss_mat = zz_mat + xy_mat
+        for i in range(n):
+            ss_mat[i, i] = 2.0
+        sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
+
+        return self._package_correlation_summaries(
+            local_sz=local_sz,
+            sz_tot=sz_tot,
+            sz_var=sz_var,
+            edge_left=edge_left,
+            edge_right=edge_right,
+            str_mat=str_mat,
+            zz_mat=zz_mat,
+            ss_mat=ss_mat,
+        )
+
+    def exact_sector_ed(
+        self,
+        *,
+        compute_gap: bool = True,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """
+        Matrix-free canonical `S_tot^z` sector-projected Lanczos ED (`dim <= 650,000`, up to `L = 14`
+        Spin-1 sites in a `3^14 = 4,782,969` Hilbert space).
+
+        When `compute_gap=True` and `hx == 0, hz == 0, sz_target == 0`:
+          - Evaluates `E_0(S^z = 0)` (+ intra-sector `E_1(S^z = 0)`), `E_0(S^z = 1)`, and on open chains
+            `E_0(S^z = 2)` (when `L >= 2` and `dim(S^z=2) <= 200,000`), directly resolving:
+            * **Periodic Ring (`PBC`)**: `haldane_gap = E_0(S^z = 1) - E_0(S^z = 0)`.
+            * **Open Chain (`OBC`)**:
+              - `edge_triplet_splitting = |E_0(S^z = 1) - E_0(S^z = 0)|` (`0.0` at AKLT, `~ exp(-L/xi)` in Haldane),
+              - `haldane_gap = E_0(S^z = 2) - min(E_0(S^z = 0), E_0(S^z = 1))` (bulk magnon gap above 4-fold edge manifold),
+              - `edge_sz_profile`, `edge_spin_left`, `edge_spin_right` (`-> +1/2` each in `S^z = +1`),
+              - `spt_entanglement_spectrum_sz1` & `spt_entanglement_doublet_splitting` (exact 2-fold pairing in `S^z = +1`).
+        """
+        t0 = time.perf_counter()
+        sz_arg = self.sz_target if self.u1_sz_conserved else None
+        sol0 = self._solve_bipartite_sector_lanczos(
+            sz_arg, compute_intra_gap=compute_gap, seed=seed
+        )
+        obs = self._evaluate_bipartite_sector_observables(sol0, sz_arg)
+
+        e0 = float(sol0["energy"])
+        intra_gap = (
+            max(0.0, float(sol0["first_excited_intra"]) - e0)
+            if (sol0["first_excited_intra"] is not None)
+            else None
+        )
+        haldane_gap: float | None = intra_gap
+        edge_splitting: float | None = None
+        edge_sz_profile: List[float] | None = None
+        edge_spin_l_sz1: float | None = None
+        edge_spin_r_sz1: float | None = None
+        spt_spec_sz1: List[float] | None = None
+        spt_doublet_split = _spt_doublet_splitting_from_spectrum(sol0["entanglement_spectrum"])
+
+        if (
+            compute_gap
+            and self.u1_sz_conserved
+            and self.sz_target == 0
+            and abs(self.hz) < 1e-14
+            and self.n_sites >= 2
+            and self.trinomial_sector_dim(self.n_sites, 1) <= 220_000
+        ):
+            sol1 = self._solve_bipartite_sector_lanczos(1, compute_intra_gap=False, seed=seed + 101)
+            e_sz1 = float(sol1["energy"])
+            if self.periodic:
+                cand = [e_sz1 - e0]
+                if intra_gap is not None:
+                    cand.append(intra_gap)
+                haldane_gap = max(0.0, min(cand))
+            else:
+                edge_splitting = abs(e_sz1 - e0)
+                obs1 = self._evaluate_bipartite_sector_observables(sol1, 1)
+                edge_sz_profile = obs1["local_sz"]
+                edge_spin_l_sz1 = float(obs1["edge_spin_left"])
+                edge_spin_r_sz1 = float(obs1["edge_spin_right"])
+                spt_spec_sz1 = sol1["entanglement_spectrum"]
+                if self.n_sites % 2 == 0:
+                    spt_doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
+                if self.n_sites >= 2 and self.trinomial_sector_dim(self.n_sites, 2) <= 220_000:
+                    sol2 = self._solve_bipartite_sector_lanczos(2, compute_intra_gap=False, seed=seed + 203)
+                    haldane_gap = max(0.0, float(sol2["energy"]) - min(e0, e_sz1))
+                else:
+                    haldane_gap = intra_gap
+
+        aklt_e_diff: float | None = None
+        if self.is_aklt_point:
+            n_bonds = self.n_sites if self.periodic else (self.n_sites - 1)
+            e_aklt_exact = -(2.0 / 3.0) * self.J * float(n_bonds)
+            aklt_e_diff = abs(e0 - e_aklt_exact)
+
+        res: Dict[str, Any] = {
+            "family": "spin1_haldane_chain",
+            "local_dim": 3,
+            "num_sites": self.n_sites,
+            "bc": self.bc,
+            "sector_dimension": int(sol0["sector_dimension"]),
+            "energy": e0,
+            "energy_per_spin": e0 / float(self.n_sites),
+            "energy_per_bond": e0 / float(len(self.bonds())),
+            "energy_variance": float(sol0["energy_variance"]),
+            "gap": haldane_gap,
+            "haldane_gap": haldane_gap,
+            "intra_sector_gap": intra_gap,
+            "edge_triplet_splitting": edge_splitting,
+            "half_cut_entropy": float(sol0["half_cut_entropy"]),
+            "entanglement_spectrum": sol0["entanglement_spectrum"],
+            "spt_entanglement_spectrum_sz1": spt_spec_sz1,
+            "spt_entanglement_doublet_splitting": spt_doublet_split,
+            "aklt_exact_energy_abs_error": aklt_e_diff,
+            **obs,
+        }
+        if edge_sz_profile is not None:
+            res["edge_polarized_sz_profile"] = edge_sz_profile
+            res["edge_spin_left_polarized"] = edge_spin_l_sz1
+            res["edge_spin_right_polarized"] = edge_spin_r_sz1
+        res["phase_diagnosis"] = self._classify_spin1_regime(res)
+        res["elapsed_s"] = time.perf_counter() - t0
+        return res
+
+    def exact_aklt_observables(self) -> Dict[str, Any]:
+        """Evaluates exact observables on the analytical `chi = 2` (`OBC`) / `chi = 4` (`PBC`) AKLT MPS."""
+        if not self.is_aklt_point:
+            raise ValueError(
+                "Analytical AKLT MPS applies only at beta_bq = 1/3, D = 0, hz = 0, hx = 0, J > 0."
+            )
+        t0 = time.perf_counter()
+        mpo_phys = self.build_mpo()
+        edge_sec = 0 if (self.periodic or self.sz_target == 0) else (1 if self.sz_target > 0 else -1)
+        mps = aklt_exact_mps_tensors(self.n_sites, bc=self.bc, edge_sz_sector=edge_sec)
+        e_phys = mpo_phys.expectation(mps)
+        var_phys = max(0.0, mpo_phys.expectation_squared(mps) - e_phys * e_phys)
+        obs = self.evaluate_mps_observables(mps)
+        spec0 = [float(x) for x in mps_schmidt_spectrum_at_cut(mps, cut=self.n_sites // 2)[:12]]
+        p_pos = np.asarray([x for x in spec0 if x > 1e-16], dtype=np.float64)
+        s_half = float(-np.sum(p_pos * np.log(p_pos)))
+
+        spt_spec_sz1: List[float] | None = None
+        edge_sz_profile: List[float] | None = None
+        edge_spin_l_sz1: float | None = None
+        edge_spin_r_sz1: float | None = None
+        doublet_split = _spt_doublet_splitting_from_spectrum(spec0)
+        if not self.periodic:
+            mps_sz1 = aklt_exact_mps_tensors(self.n_sites, bc="open", edge_sz_sector=1)
+            obs1 = self.evaluate_mps_observables(mps_sz1)
+            edge_sz_profile = obs1["local_sz"]
+            edge_spin_l_sz1 = float(obs1["edge_spin_left"])
+            edge_spin_r_sz1 = float(obs1["edge_spin_right"])
+            spt_spec_sz1 = [float(x) for x in mps_schmidt_spectrum_at_cut(mps_sz1, cut=self.n_sites // 2)[:12]]
+            if self.n_sites % 2 == 0:
+                doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
+
+        n_bonds = self.n_sites if self.periodic else (self.n_sites - 1)
+        e_exact = -(2.0 / 3.0) * self.J * float(n_bonds)
+        res: Dict[str, Any] = {
+            "family": "spin1_haldane_chain",
+            "local_dim": 3,
+            "num_sites": self.n_sites,
+            "bc": self.bc,
+            "energy": e_phys,
+            "energy_per_spin": e_phys / float(self.n_sites),
+            "energy_per_bond": e_phys / float(len(self.bonds())),
+            "energy_variance": var_phys,
+            "gap": None,
+            "haldane_gap": None,
+            "edge_triplet_splitting": 0.0 if not self.periodic else None,
+            "half_cut_entropy": s_half,
+            "entanglement_spectrum": spec0,
+            "spt_entanglement_spectrum_sz1": spt_spec_sz1,
+            "spt_entanglement_doublet_splitting": doublet_split,
+            "aklt_exact_energy_abs_error": abs(e_phys - e_exact),
+            "aklt_exact_mps_fidelity": 1.0,
+            "max_bond_dim_used": max(max(int(t.shape[0]), int(t.shape[2])) for t in mps),
+            **obs,
+        }
+        if edge_sz_profile is not None:
+            res["edge_polarized_sz_profile"] = edge_sz_profile
+            res["edge_spin_left_polarized"] = edge_spin_l_sz1
+            res["edge_spin_right_polarized"] = edge_spin_r_sz1
+        res["phase_diagnosis"] = "haldane_spt_aklt_point"
+        res["elapsed_s"] = time.perf_counter() - t0
+        return res
+
+    def _build_dmrg_seed_mps_list(self, sz_sec: int | None) -> List[List[np.ndarray]]:
+        """Builds physically informed AKLT-VBS, Neel, and Large-D seed MPS candidates."""
+        seeds: List[List[np.ndarray]] = []
+        # 1. AKLT VBS seed in matching edge sector
+        edge_sec = 0 if (self.periodic or sz_sec is None or sz_sec == 0) else (1 if sz_sec > 0 else -1)
+        if sz_sec is None or abs(sz_sec) <= 1:
+            seeds.append(aklt_exact_mps_tensors(self.n_sites, bc=self.bc, edge_sz_sector=edge_sec))
+        # 2. Product state in target S_tot^z sector (Neel |+1, -1, +1, -1...> or Large-D |0, 0, ...>)
+        prod_states = [1 for _ in range(self.n_sites)]  # all |0> (Sz = 0)
+        if sz_sec is None or sz_sec == 0:
+            # Staggered Neel (+1, -1, +1, -1, ...) for even prefix
+            neel = [0 if (i % 2 == 0) else 2 for i in range(self.n_sites)]
+            if self.n_sites % 2 == 1:
+                neel[-1] = 1
+            for cfg in (prod_states, neel):
+                t_list = []
+                for s_idx in cfg:
+                    v = np.zeros((1, 3, 1), dtype=np.complex128)
+                    v[0, s_idx, 0] = 1.0
+                    t_list.append(v)
+                seeds.append(t_list)
+        else:
+            rem = int(sz_sec)
+            cfg = [1 for _ in range(self.n_sites)]
+            for i in range(self.n_sites):
+                if rem > 0:
+                    cfg[i] = 0
+                    rem -= 1
+                elif rem < 0:
+                    cfg[i] = 2
+                    rem += 1
+            t_list = []
+            for s_idx in cfg:
+                v = np.zeros((1, 3, 1), dtype=np.complex128)
+                v[0, s_idx, 0] = 1.0
+                t_list.append(v)
+            seeds.append(t_list)
+        return seeds
+
+    @staticmethod
+    def _classify_spin1_regime(obs: Mapping[str, Any]) -> str:
+        o_str = float(obs.get("string_order_bulk", 0.0))
+        stag_zz = float(obs.get("staggered_zz_bulk", 0.0))
+        aklt_err = obs.get("aklt_exact_energy_abs_error")
+        if aklt_err is not None and float(aklt_err) < 1e-8:
+            return "haldane_spt_aklt_point"
+        if stag_zz > 0.38 and stag_zz >= 0.75 * max(1e-12, o_str):
+            return "ising_neel_afm"
+        if o_str > 0.035:
+            return "haldane_spt"
+        return "trivial_large_d_or_polarized"
+
+
+def run_spin1_mps(
+    model: Spin1HaldaneChain,
+    *,
+    chi_max: int = 32,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = False,
+    compute_variance: bool = True,
+    u1_penalty_weight: float = 20.0,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Runs 2-site DMRG / MPS on `Spin1HaldaneChain` (`d = 3`, `L <= 64`) with exact FSA MPO
+    `<H^2> - <H>^2` variance certificate, string order `O_str^z`, SPT entanglement spectrum,
+    optional multi-sector gap (`S_tot^z = 0, 1, 2`), and automatic AKLT fidelity check at `beta_bq = 1/3`.
+    """
+    t0 = time.perf_counter()
+    mpo_phys = model.build_mpo()
+    pen_w = float(u1_penalty_weight) if model.u1_sz_conserved else 0.0
+    mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, sz_sector=model.sz_target) if pen_w > 0.0 else mpo_phys
+    seeds0 = model._build_dmrg_seed_mps_list(model.sz_target if model.u1_sz_conserved else None)
+
+    dmrg0 = run_local_dmrg_mps(
+        mpo_opt0,
+        mpo_phys=mpo_phys,
+        chi_max=chi_max,
+        n_sweeps=n_sweeps,
+        seed_tensors_list=seeds0,
+        n_random_trials=max(1, int(n_trials)),
+        compute_variance=compute_variance,
+        seed=seed,
+    )
+    mps0 = dmrg0["mps_tensors"]
+    obs0 = model.evaluate_mps_observables(mps0)
+    e0 = float(dmrg0["energy"])
+
+    haldane_gap: float | None = None
+    edge_splitting: float | None = None
+    edge_sz_profile: List[float] | None = None
+    edge_spin_l_sz1: float | None = None
+    edge_spin_r_sz1: float | None = None
+    spt_spec_sz1: List[float] | None = None
+    doublet_split = _spt_doublet_splitting_from_spectrum(dmrg0["entanglement_spectrum"])
+
+    if (
+        compute_gap
+        and model.u1_sz_conserved
+        and model.sz_target == 0
+        and abs(model.hz) < 1e-14
+        and model.n_sites >= 2
+    ):
+        mpo_opt1 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=1)
+        dmrg1 = run_local_dmrg_mps(
+            mpo_opt1,
+            mpo_phys=mpo_phys,
+            chi_max=chi_max,
+            n_sweeps=n_sweeps,
+            seed_tensors_list=model._build_dmrg_seed_mps_list(1),
+            n_random_trials=max(1, int(n_trials)),
+            compute_variance=False,
+            seed=seed + 101,
+        )
+        e_sz1 = float(dmrg1["energy"])
+        if model.periodic:
+            haldane_gap = max(0.0, e_sz1 - e0)
+        else:
+            edge_splitting = abs(e_sz1 - e0)
+            obs1 = model.evaluate_mps_observables(dmrg1["mps_tensors"])
+            edge_sz_profile = obs1["local_sz"]
+            edge_spin_l_sz1 = float(obs1["edge_spin_left"])
+            edge_spin_r_sz1 = float(obs1["edge_spin_right"])
+            spt_spec_sz1 = dmrg1["entanglement_spectrum"]
+            if model.n_sites % 2 == 0:
+                doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
+            mpo_opt2 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=2)
+            dmrg2 = run_local_dmrg_mps(
+                mpo_opt2,
+                mpo_phys=mpo_phys,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                seed_tensors_list=model._build_dmrg_seed_mps_list(2),
+                n_random_trials=max(1, int(n_trials)),
+                compute_variance=False,
+                seed=seed + 203,
+            )
+            haldane_gap = max(0.0, float(dmrg2["energy"]) - min(e0, e_sz1))
+
+    aklt_e_diff: float | None = None
+    aklt_fidelity: float | None = None
+    if model.is_aklt_point:
+        n_bonds = model.n_sites if model.periodic else (model.n_sites - 1)
+        e_aklt_exact = -(2.0 / 3.0) * model.J * float(n_bonds)
+        aklt_e_diff = abs(e0 - e_aklt_exact)
+        if model.periodic or (model.u1_sz_conserved and model.sz_target in (+1, -1)):
+            edge_sec = 0 if model.periodic else model.sz_target
+            aklt_ref = aklt_exact_mps_tensors(model.n_sites, bc=model.bc, edge_sz_sector=edge_sec)
+            ov = abs(mps_inner_product(aklt_ref, mps0))
+            aklt_fidelity = float(min(1.0, ov * ov))
+
+    res: Dict[str, Any] = {
+        "family": "spin1_haldane_chain",
+        "local_dim": 3,
+        "num_sites": model.n_sites,
+        "bc": model.bc,
+        "energy": e0,
+        "energy_per_spin": e0 / float(model.n_sites),
+        "energy_per_bond": e0 / float(len(model.bonds())),
+        "energy_variance": dmrg0["energy_variance"],
+        "gap": haldane_gap,
+        "haldane_gap": haldane_gap,
+        "edge_triplet_splitting": edge_splitting,
+        "half_cut_entropy": float(dmrg0["half_cut_entropy"]),
+        "entanglement_spectrum": dmrg0["entanglement_spectrum"],
+        "spt_entanglement_spectrum_sz1": spt_spec_sz1,
+        "spt_entanglement_doublet_splitting": doublet_split,
+        "aklt_exact_energy_abs_error": aklt_e_diff,
+        "aklt_exact_mps_fidelity": aklt_fidelity,
+        "sweep_energies": dmrg0["sweep_energies"],
+        "bond_entropies": dmrg0["bond_entropies"],
+        "max_bond_dim_used": int(dmrg0["max_bond_dim_used"]),
+        "chi_max": int(dmrg0["chi_max"]),
+        **obs0,
+    }
+    if edge_sz_profile is not None:
+        res["edge_polarized_sz_profile"] = edge_sz_profile
+        res["edge_spin_left_polarized"] = edge_spin_l_sz1
+        res["edge_spin_right_polarized"] = edge_spin_r_sz1
+    res["phase_diagnosis"] = model._classify_spin1_regime(res)
+    res["elapsed_s"] = time.perf_counter() - t0
+    return res

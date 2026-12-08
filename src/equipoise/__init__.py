@@ -50,6 +50,14 @@ from .clifford import (
 )
 from .kitaev import KitaevHoneycombModel, KitaevToricCode, spinor_fock_lift_so4
 from .kitaev3d import KitaevHyperhoneycomb3D, KitaevToricCode3D
+from .spin1 import (
+    LocalHilbertSpace,
+    LocalOperatorMPO,
+    Spin1HaldaneChain,
+    aklt_exact_mps_tensors,
+    run_local_dmrg_mps,
+    run_spin1_mps,
+)
 from .statevector import (
     ExchangeSpinSimulator,
     QuantumExpanderSimulator,
@@ -89,6 +97,12 @@ __all__ = [
     "spinor_fock_lift_so4",
     "KitaevToricCode3D",
     "KitaevHyperhoneycomb3D",
+    "LocalHilbertSpace",
+    "LocalOperatorMPO",
+    "Spin1HaldaneChain",
+    "aklt_exact_mps_tensors",
+    "run_local_dmrg_mps",
+    "run_spin1_mps",
     "CL2_ENTANGLING_COSETS",
     "CL2_PARITY_EVEN_FERMION_COSETS",
     "CL2_U1_NUMBER_CONSERVING_COSETS",

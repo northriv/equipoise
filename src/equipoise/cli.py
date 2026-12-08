@@ -81,6 +81,11 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--n-up", type=int, default=None, help="Canonical spin-up electron count N_up (hubbard_1d / hubbard_2d)")
     p.add_argument("--n-down", type=int, default=None, help="Canonical spin-down electron count N_down (hubbard_1d / hubbard_2d)")
     p.add_argument("--n-elec", type=int, default=None, help="Total canonical fermion count N_elec")
+    p.add_argument("--beta-bq", "--beta", dest="beta_bq", type=float, default=None, help="Spin-1 biquadratic coupling ratio beta_bq in J[S_i.S_j + beta_bq (S_i.S_j)^2] (1/3 = AKLT point)")
+    p.add_argument("--D", dest="D_aniso", type=float, default=None, help="Spin-1 single-ion anisotropy D in D sum_i (S_i^z)^2")
+    p.add_argument("--sz-target", type=int, default=None, help="Target total S_tot^z sector for Spin-1 chain (default 0)")
+    p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
+    p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
 
 
@@ -127,6 +132,11 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "n_up": args.n_up,
         "n_down": args.n_down,
         "n_elec": args.n_elec,
+        "beta_bq": args.beta_bq,
+        "D_aniso": args.D_aniso,
+        "sz_target": args.sz_target,
+        "hz": args.hz,
+        "hx": args.hx,
     }
     for k, v in overrides.items():
         if v is not None:
@@ -247,13 +257,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             hs = ana["hamiltonian_summary"]
             sy = ana["symmetries"]
-            print(f"Model: {spec.family}  |  P = {hs['num_spins']} spins (dim = 2^{hs['num_spins']})  |  Pauli terms = {hs['num_pauli_terms']}  |  C++20 = {hs['cpp_backend_available']}")
+            loc_d = hs.get("local_hilbert_dim", 2)
+            print(f"Model: {spec.family}  |  P = {hs['num_spins']} sites/modes (dim = {loc_d}^{hs['num_spins']})  |  Pauli terms = {hs['num_pauli_terms']}  |  C++20 = {hs['cpp_backend_available']}")
             print(f"  Hamiltonian                 : {ana['hamiltonian_preview']}")
             print(f"  Plaquette flux [H, W_p] = 0 : {sy['plaquette_flux_conserved']}  (max ||[H, W_p]||_HS = {sy['max_flux_commutator_hs_norm']:.6f})")
             if sy["sample_flux_breaking_commutator_terms"]:
                 print(f"  Flux-breaking terms (p=0)   : {', '.join(sy['sample_flux_breaking_commutator_terms'])}")
-            print(f"  SU(2) spin conserved        : {sy['su2_spin_rotation_conserved']}  |  U(1) axes: {sy['u1_conserved_spin_axes']}")
+            print(f"  SU(2)/SO(3) spin conserved  : {sy['su2_spin_rotation_conserved']}  |  U(1) axes: {sy['u1_conserved_spin_axes']}")
             print(f"  Time-reversal Theta inv.    : {sy['time_reversal_invariant']}  |  Kramers doublets: {sy['kramers_degeneracy_guaranteed']}")
+            if spec.is_spin1:
+                print(
+                    f"  Spin-1 SPT symmetries       : Z2xZ2_dihedral={sy.get('z2_dihedral_pi_rotation_spt_protected')}  |  "
+                    f"AKLT_point={sy.get('aklt_integrable_point')}  |  sector dim={hs.get('canonical_sector_dim')}  |  "
+                    f"MPO D_H={hs.get('mpo_max_bond_dim')}"
+                )
             if spec.is_fermionic:
                 print(
                     f"  Fermion Z2^F / U(1)_N       : parity={sy.get('global_fermion_parity_conserved')}  |  "
@@ -343,7 +360,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  Dominant channel= {ob['dominant_pairing_candidate']}")
             if ob.get("spin_gap") is not None:
                 print(f"  Triplet spin gap= {ob['spin_gap']:.6f}")
-            if ob.get("gap") is not None:
+            if ob.get("string_order_bulk") is not None:
+                print(f"  String order O_z= {ob['string_order_bulk']:+.6f}   (staggered <SzSz> = {ob.get('staggered_zz_bulk', 0.0):+.6f})")
+            if ob.get("haldane_gap") is not None:
+                print(f"  Haldane gap     = {ob['haldane_gap']:.6f}")
+            if ob.get("edge_triplet_splitting") is not None:
+                print(f"  Edge splitting  = {ob['edge_triplet_splitting']:.6e}")
+            if ob.get("spt_entanglement_doublet_splitting") is not None:
+                print(f"  SPT |p_0 - p_1| = {ob['spt_entanglement_doublet_splitting']:.6e}")
+            if ob.get("phase_diagnosis"):
+                print(f"  Phase diagnosis = {ob['phase_diagnosis']}")
+            if ob.get("gap") is not None and ob.get("haldane_gap") is None:
                 print(f"  Excitation gap  = {ob['gap']:.6f}")
             if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):
                 print(f"  Mean flux <W_p> = {ob['mean_flux']:+.6f}   (||[H,W_p]||_HS = {cert['max_flux_commutator_hs_norm']:.5f})")
@@ -433,6 +460,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
                             f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
                         )
+                elif spec.is_spin1:
+                    oz = ob.get("string_order_bulk", 0.0)
+                    szb = ob.get("staggered_zz_bulk", 0.0)
+                    ds = ob.get("spt_entanglement_doublet_splitting", 0.0)
+                    print(
+                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
+                        f"O_str^z = {oz:+.5f} | (-1)^r<SzSz> = {szb:+.5f} | |p0-p1| = {ds:.4f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
+                    )
                 else:
                     print(
                         f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "

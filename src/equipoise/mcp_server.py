@@ -34,11 +34,11 @@ from .lab import (
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative spin-1/2 lattice model specification (S^alpha = sigma^alpha / 2).",
+    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, and generalized d = 3 Spin-1 Haldane / AKLT chains).",
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', or 'tv_chain_1d'.",
+            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', or 'spin1_haldane_chain'.",
         },
         "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
         "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
@@ -95,12 +95,18 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "t": {"type": "number", "description": "Nearest-neighbor fermion hopping t (leg hopping along x in hubbard_2d; default 1.0)."},
         "t_perp": {"type": "number", "description": "Transverse rung fermion hopping t_perp along y in hubbard_2d (defaults to t)."},
         "t_prime": {"type": "number", "description": "Next-nearest-neighbor / plaquette diagonal fermion hopping t' (default 0.0)."},
-        "U": {"type": "number", "description": "On-site Hubbard interaction U (U < 0 attractive s-wave, U > 0 repulsive d-wave / Mott)."},
+        "U": {"type": "number", "description": "On-site Hubbard interaction U (U < 0 attractive s-wave, U > 0 repulsive ladder d-wave-like sign-structure / Mott)."},
         "V": {"type": "number", "description": "Nearest-neighbor fermion density interaction V."},
         "V_prime": {"type": "number", "description": "Next-nearest-neighbor fermion density interaction V'."},
         "n_up": {"type": "integer", "description": "Canonical spin-up electron count N_up (hubbard_1d / hubbard_2d)."},
         "n_down": {"type": "integer", "description": "Canonical spin-down electron count N_down (hubbard_1d / hubbard_2d)."},
         "n_elec": {"type": "integer", "description": "Total canonical fermion count N_elec."},
+        "beta_bq": {"type": "number", "description": "Spin-1 biquadratic ratio beta_bq in J[S_i.S_j + beta_bq (S_i.S_j)^2] (0 = Heisenberg Haldane chain, 1/3 = exact AKLT VBS point)."},
+        "D_aniso": {"type": "number", "description": "Spin-1 single-ion anisotropy D in D sum_i (S_i^z)^2 (D/J > ~0.97 trivial Large-D, D/J < ~-0.31 Ising Neel AFM)."},
+        "D": {"type": "number", "description": "Alias for D_aniso (Spin-1 single-ion anisotropy D)."},
+        "sz_target": {"type": "integer", "description": "Target total S_tot^z sector for Spin-1 chain (default 0)."},
+        "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
+        "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
     },
 }
 
@@ -108,15 +114,15 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List all supported spin-1/2 model families, operator conventions (S = sigma/2), and native solver domains.",
+        "description": "List all 10 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, and d = 3 Spin-1 Haldane / AKLT chains), operator conventions, and native solver domains.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "analyze_model",
         "description": (
-            "Construct the Pauli Hamiltonian for model_spec and evaluate exact symbolic symmetries "
-            "(plaquette flux commutator ||[H, W_p]||_HS, spin-rotation [H, S_tot], Z2 parities, "
-            "time-reversal Theta, Kramers doublets, 4-sublattice Klein duality), finite-size geometry "
+            "Construct the model representation for model_spec and evaluate exact symbolic symmetries "
+            "(plaquette flux commutator ||[H, W_p]||_HS, spin-rotation [H, S_tot], Z2 / dihedral Z2xZ2 SPT symmetries, "
+            "AKLT integrability, time-reversal Theta, Kramers doublets, 4-sublattice Klein duality), finite-size geometry "
             "warnings, and algebraic solver eligibility without exponential memory."
         ),
         "inputSchema": {
@@ -143,9 +149,9 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "run_experiment",
         "description": (
-            "Run an exact or variational calculation ('auto', 'ed', 'camps', 'mps', 'free_majorana', "
-            "'majorana_qmc', or 'stabilizer'). Enforces algebraic/sign-problem/RAM guardrails (returning "
-            "a structured refusal with exact commutator evidence and alternatives if inapplicable) and "
+            "Run an exact or variational calculation ('auto', 'ed', 'camps', 'mps', 'aklt_exact', 'free_majorana', "
+            "'majorana_qmc', or 'stabilizer'). Enforces algebraic/sign-problem/local-Hilbert-dim/RAM guardrails (returning "
+            "a structured refusal with exact symmetry evidence and alternatives if inapplicable) and "
             "attaches a deterministic ValidationCertificate."
         ),
         "inputSchema": {
