@@ -84,6 +84,9 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--beta-bq", "--beta", dest="beta_bq", type=float, default=None, help="Spin-1 biquadratic coupling ratio beta_bq in J[S_i.S_j + beta_bq (S_i.S_j)^2] (1/3 = AKLT point)")
     p.add_argument("--D", dest="D_aniso", type=float, default=None, help="Spin-1 single-ion anisotropy D in D sum_i (S_i^z)^2")
     p.add_argument("--sz-target", type=int, default=None, help="Target total S_tot^z sector for Spin-1 chain (default 0)")
+    p.add_argument("--n-max", type=int, default=None, help="Bosonic Fock truncation n_max >= 1 (d = n_max + 1; 1 = hard-core XXZ/Tonks-Girardeau, default 3)")
+    p.add_argument("--n-bosons", type=int, default=None, help="Canonical total boson count N_bosons for bose_hubbard_1d (default: L for n_max>=2, L//2 for n_max=1)")
+    p.add_argument("--mu", type=float, default=None, help="Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -135,6 +138,9 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "beta_bq": args.beta_bq,
         "D_aniso": args.D_aniso,
         "sz_target": args.sz_target,
+        "n_max": args.n_max,
+        "n_bosons": args.n_bosons,
+        "mu": args.mu,
         "hz": args.hz,
         "hx": args.hx,
     }
@@ -271,6 +277,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"AKLT_point={sy.get('aklt_integrable_point')}  |  sector dim={hs.get('canonical_sector_dim')}  |  "
                     f"MPO D_H={hs.get('mpo_max_bond_dim')}"
                 )
+            if spec.is_bosonic:
+                ab = hs.get("analytical_bosonization") or {}
+                print(
+                    f"  Boson U(1)_N & Bosonization : d={loc_d} (n_max={hs.get('n_max')})  |  N_bosons={hs.get('n_bosons')} (n={hs.get('filling')})  |  "
+                    f"sector dim={hs.get('canonical_sector_dim')}  |  MPO D_H={hs.get('mpo_max_bond_dim')}  |  K_LL(analytic)={ab.get('luttinger_K_analytic')}"
+                )
             if spec.is_fermionic:
                 print(
                     f"  Fermion Z2^F / U(1)_N       : parity={sy.get('global_fermion_parity_conserved')}  |  "
@@ -368,9 +380,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  Edge splitting  = {ob['edge_triplet_splitting']:.6e}")
             if ob.get("spt_entanglement_doublet_splitting") is not None:
                 print(f"  SPT |p_0 - p_1| = {ob['spt_entanglement_doublet_splitting']:.6e}")
+            if ob.get("condensate_fraction") is not None:
+                print(
+                    f"  Quasi-BEC f_cond= {ob['condensate_fraction']:.6f}   "
+                    f"(n(k=0)/N = {ob.get('n_k0_fraction', 0.0):.6f}, Var(n_i) = {ob.get('onsite_number_variance', 0.0):.6f}, "
+                    f"max P(n_max) = {ob.get('max_cutoff_occupancy_prob', 0.0):.4e})"
+                )
+            if ob.get("luttinger_K_est") is not None:
+                k_a = ob.get("luttinger_K_analytic")
+                ka_str = f"   (analytic K_LL = {k_a:.6f})" if k_a is not None else ""
+                print(f"  Luttinger K_LL  = {ob['luttinger_K_est']:.6f}{ka_str}")
+            if ob.get("mott_charge_gap") is not None:
+                print(f"  Mott charge gap = {ob['mott_charge_gap']:.6f}")
             if ob.get("phase_diagnosis"):
                 print(f"  Phase diagnosis = {ob['phase_diagnosis']}")
-            if ob.get("gap") is not None and ob.get("haldane_gap") is None:
+            if ob.get("gap") is not None and ob.get("haldane_gap") is None and ob.get("mott_charge_gap") is None:
                 print(f"  Excitation gap  = {ob['gap']:.6f}")
             if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):
                 print(f"  Mean flux <W_p> = {ob['mean_flux']:+.6f}   (||[H,W_p]||_HS = {cert['max_flux_commutator_hs_norm']:.5f})")
@@ -467,6 +491,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(
                         f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
                         f"O_str^z = {oz:+.5f} | (-1)^r<SzSz> = {szb:+.5f} | |p0-p1| = {ds:.4f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
+                    )
+                elif spec.is_bosonic:
+                    fc = ob.get("condensate_fraction", 0.0)
+                    kl = ob.get("luttinger_K_est", 0.0)
+                    vn = ob.get("onsite_number_variance", 0.0)
+                    print(
+                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
+                        f"f_cond = {fc:.5f} | K_LL = {kl:.5f} | Var(n) = {vn:.5f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
                     )
                 else:
                     print(

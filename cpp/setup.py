@@ -89,6 +89,7 @@ setup(
                 "third_party/kamestm/xtime.cpp",
             ],
             depends=[
+                "boson_eigen.hpp",
                 "camps_eigen.hpp",
                 "clifford_eigen.hpp",
                 "fermion_camps_eigen.hpp",

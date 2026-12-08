@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "boson_eigen.hpp"
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
@@ -182,6 +183,80 @@ py::dict spin1_obs_to_py_dict(const Spin1ObservablesCpp& r) {
     d["staggered_zz_corr"] = r.staggered_zz_corr;
     d["staggered_zz_bulk"] = r.staggered_zz_bulk;
     d["spin_dot_corr"] = r.spin_dot_corr;
+    if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
+    if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
+    d["max_bond_dim_used"] = r.max_bond_dim_used;
+    d["chi_max"] = r.chi_max;
+    d["phase_diagnosis"] = r.phase_diagnosis;
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
+}
+
+py::dict boson_obs_to_py_dict(const BosonObservablesCpp& r) {
+    py::dict d;
+    d["family"] = "bose_hubbard_1d";
+    d["local_dim"] = r.local_dim;
+    d["n_max"] = r.n_max;
+    d["num_sites"] = r.num_sites;
+    d["n_bosons"] = r.n_bosons;
+    d["bc"] = r.bc;
+    d["sector_dimension"] = r.sector_dimension;
+    d["energy"] = r.energy;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_per_site"] = r.energy_per_site;
+    d["energy_variance"] = r.energy_variance;
+    if (r.has_mott_gap) {
+        d["gap"] = r.mott_charge_gap;
+        d["mott_charge_gap"] = r.mott_charge_gap;
+        d["mu_plus"] = r.mu_plus;
+        d["mu_minus"] = r.mu_minus;
+    } else {
+        d["gap"] = r.has_neutral_gap ? py::cast(r.neutral_gap) : py::none();
+        d["mott_charge_gap"] = py::none();
+        d["mu_plus"] = py::none();
+        d["mu_minus"] = py::none();
+    }
+    d["neutral_gap"] = r.has_neutral_gap ? py::cast(r.neutral_gap) : py::none();
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["entanglement_spectrum"] = r.entanglement_spectrum;
+    d["local_density"] = r.local_density;
+    d["n_bosons_expectation"] = r.n_bosons_expectation;
+    d["filling"] = r.filling;
+    d["particle_number_variance"] = r.particle_number_variance;
+    d["onsite_number_variance"] = r.onsite_number_variance;
+    d["cutoff_occupancy_profile"] = r.cutoff_occupancy_profile;
+    d["max_cutoff_occupancy_prob"] = r.max_cutoff_occupancy_prob;
+    d["mean_cutoff_occupancy_prob"] = r.mean_cutoff_occupancy_prob;
+    d["condensate_eigenvalue"] = r.condensate_eigenvalue;
+    d["condensate_fraction"] = r.condensate_fraction;
+    d["natural_orbital_occupations"] = r.natural_orbital_occupations;
+    d["condensate_orbital_density"] = r.condensate_orbital_density;
+    d["momenta_over_pi"] = r.momenta_over_pi;
+    d["momentum_distribution"] = r.momentum_distribution;
+    d["n_k0"] = r.n_k0;
+    d["n_k0_fraction"] = r.n_k0_fraction;
+    d["density_structure_factor"] = r.density_structure_factor;
+    d["cdw_structure_factor"] = r.cdw_structure_factor;
+    d["staggered_density_bulk"] = r.staggered_density_bulk;
+    d["luttinger_K_est"] = r.luttinger_K_est;
+    d["luttinger_K_analytic"] = r.has_luttinger_K_analytic ? py::cast(r.luttinger_K_analytic) : py::none();
+    d["luttinger_K_abs_error"] = r.has_luttinger_K_analytic ? py::cast(r.luttinger_K_abs_error) : py::none();
+    py::dict ana;
+    ana["regime"] = r.bosonization_regime;
+    ana["luttinger_K_analytic"] = r.has_luttinger_K_analytic ? py::cast(r.luttinger_K_analytic) : py::none();
+    if (r.has_delta_xxz) ana["delta_xxz"] = r.delta_xxz;
+    if (r.has_sound_velocity_analytic) ana["sound_velocity_analytic"] = r.sound_velocity_analytic;
+    if (r.has_one_body_decay_exponent) ana["one_body_decay_exponent"] = r.one_body_decay_exponent;
+    if (r.has_bogoliubov_ref) {
+        ana["luttinger_K_bogoliubov"] = r.luttinger_K_bogoliubov;
+        ana["luttinger_K_bogoliubov_finite_q1"] = r.luttinger_K_bogoliubov_finite_q1;
+        ana["sound_velocity_bogoliubov"] = r.sound_velocity_bogoliubov;
+        ana["bkt_unit_filling_critical_K"] = r.has_bkt_critical_K ? py::cast(r.bkt_unit_filling_critical_K) : py::none();
+    }
+    d["analytical_bosonization"] = ana;
+    d["distances"] = r.distances;
+    d["one_body_corr"] = r.one_body_corr;
+    d["density_corr_conn"] = r.density_corr_conn;
     if (r.sweep_energies.size() > 0) d["sweep_energies"] = r.sweep_energies;
     if (r.bond_entropies.size() > 0) d["bond_entropies"] = r.bond_entropies;
     d["max_bond_dim_used"] = r.max_bond_dim_used;
@@ -1691,6 +1766,169 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("coop_rounds") = 1,
             py::arg("compute_variance") = true,
             py::arg("u1_penalty_weight") = 20.0,
+            py::arg("lanczos_iter") = 28,
+            py::arg("tol") = 1e-10,
+            py::arg("seed") = 42ULL
+        );
+
+    // 10. Generalized d = n_max + 1 1D Extended Bose-Hubbard + Penrose-Onsager BEC & Bosonization Engine
+    py::class_<BoseHubbardCpp, std::shared_ptr<BoseHubbardCpp>>(m, "BoseHubbardCpp")
+        .def(
+            py::init([](
+                int n_sites,
+                bool periodic,
+                int n_max,
+                int n_bosons,
+                double t,
+                double U,
+                double V,
+                double mu
+            ) {
+                return kame_make_shared<BoseHubbardCpp>(n_sites, periodic, n_max, n_bosons, t, U, V, mu);
+            }),
+            py::arg("n_sites") = 8,
+            py::arg("periodic") = false,
+            py::arg("n_max") = 3,
+            py::arg("n_bosons") = -1,
+            py::arg("t") = 1.0,
+            py::arg("U") = 2.0,
+            py::arg("V") = 0.0,
+            py::arg("mu") = 0.0
+        )
+        .def_property_readonly("n_sites", &BoseHubbardCpp::n_sites)
+        .def_property_readonly("periodic", &BoseHubbardCpp::periodic)
+        .def_property_readonly("n_max", &BoseHubbardCpp::n_max)
+        .def_property_readonly("local_dim", &BoseHubbardCpp::local_dim)
+        .def_property_readonly("n_bosons", &BoseHubbardCpp::n_bosons)
+        .def_property_readonly("sector_dimension", &BoseHubbardCpp::sector_dimension)
+        .def_property_readonly("filling", &BoseHubbardCpp::filling)
+        .def(
+            "exact_sector_ed",
+            [](const BoseHubbardCpp& self, bool compute_gap, int max_iter, double tol, uint64_t seed) {
+                BosonObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, max_iter, tol, seed);
+                }
+                return boson_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("max_iter") = 180,
+            py::arg("tol") = 1e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_mps",
+            [](
+                const BoseHubbardCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int n_trials,
+                bool compute_gap,
+                bool compute_variance,
+                double u1_penalty_weight,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                BosonObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_mps(
+                        chi_max, n_sweeps, n_trials, compute_gap, compute_variance,
+                        u1_penalty_weight, lanczos_iter, tol, seed
+                    );
+                }
+                return boson_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 32,
+            py::arg("n_sweeps") = 10,
+            py::arg("n_trials") = 2,
+            py::arg("compute_gap") = false,
+            py::arg("compute_variance") = true,
+            py::arg("u1_penalty_weight") = 24.0,
+            py::arg("lanczos_iter") = 28,
+            py::arg("tol") = 1e-10,
+            py::arg("seed") = 42ULL
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int n_sites,
+                bool periodic,
+                int n_max,
+                int n_bosons,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_t,
+                double base_U,
+                double base_V,
+                double base_mu,
+                int chi_max,
+                int n_sweeps,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                double u1_penalty_weight,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed
+            ) {
+                std::vector<BosonObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) = BoseHubbardCpp::scan_parameter_stm(
+                        n_sites, periodic, n_max, n_bosons, param_name, values,
+                        base_t, base_U, base_V, base_mu,
+                        chi_max, n_sweeps, n_trials, coop_rounds, compute_variance,
+                        u1_penalty_weight, lanczos_iter, tol, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), variances(n_pts), f_conds(n_pts), k_lls(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    variances(i) = ri.energy_variance;
+                    f_conds(i) = ri.condensate_fraction;
+                    k_lls(i) = ri.luttinger_K_est;
+                    py_res.append(boson_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["energy_variances"] = variances;
+                out["condensate_fractions"] = f_conds;
+                out["luttinger_K_ests"] = k_lls;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("n_sites") = 12,
+            py::arg("periodic") = false,
+            py::arg("n_max") = 3,
+            py::arg("n_bosons") = -1,
+            py::arg("param_name") = "U",
+            py::arg("values"),
+            py::arg("base_t") = 1.0,
+            py::arg("base_U") = 2.0,
+            py::arg("base_V") = 0.0,
+            py::arg("base_mu") = 0.0,
+            py::arg("chi_max") = 32,
+            py::arg("n_sweeps") = 10,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("u1_penalty_weight") = 24.0,
             py::arg("lanczos_iter") = 28,
             py::arg("tol") = 1e-10,
             py::arg("seed") = 42ULL

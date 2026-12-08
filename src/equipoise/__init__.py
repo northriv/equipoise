@@ -5,6 +5,10 @@ Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
 ==============================================================================
 """
 
+from .boson import (
+    BoseHubbardChain,
+    run_bose_hubbard_mps,
+)
 from .camps import (
     CL2_ENTANGLING_COSETS,
     CL2_PARITY_EVEN_FERMION_COSETS,
@@ -103,6 +107,8 @@ __all__ = [
     "aklt_exact_mps_tensors",
     "run_local_dmrg_mps",
     "run_spin1_mps",
+    "BoseHubbardChain",
+    "run_bose_hubbard_mps",
     "CL2_ENTANGLING_COSETS",
     "CL2_PARITY_EVEN_FERMION_COSETS",
     "CL2_U1_NUMBER_CONSERVING_COSETS",

@@ -739,6 +739,66 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertGreater(float(r_list[1]["string_order_bulk"]), 0.30)
         self.assertLess(float(r_list[3]["string_order_bulk"]), 0.03)
 
+    def test_bose_hubbard_bec_1rdm_bosonization_and_kamestm_parity(self):
+        from equipoise.boson import BoseHubbardChain, run_bose_hubbard_mps
+
+        # 1. Exact Sector ED 1-RDM, S_n(q), K_LL, and Mott charge gap parity across open/periodic BEC, SF, Mott, CDW
+        for bc, per in [("open", False), ("periodic", True)]:
+            for u_val, v_val in [(0.0, 0.0), (1.5, 0.0), (8.0, 0.0), (2.0, 3.0)]:
+                py_m = BoseHubbardChain(n_sites=6, bc=bc, n_max=3, n_bosons=6, t=1.0, U=u_val, V=v_val)
+                cpp_m = cpp.BoseHubbardCpp(6, per, 3, 6, 1.0, u_val, v_val, 0.0)
+                r_py = py_m.exact_sector_ed(compute_gap=True)
+                r_cpp = cpp_m.exact_sector_ed(compute_gap=True, max_iter=150, tol=1e-12, seed=42)
+                for key in (
+                    "energy",
+                    "condensate_fraction",
+                    "n_k0_fraction",
+                    "mott_charge_gap",
+                    "luttinger_K_est",
+                    "onsite_number_variance",
+                    "max_cutoff_occupancy_prob",
+                    "half_cut_entropy",
+                    "staggered_density_bulk",
+                ):
+                    self.assertAlmostEqual(float(r_cpp[key]), float(r_py[key]), places=6, msg=f"{bc} U={u_val} V={v_val} {key}")
+                self.assertEqual(r_cpp["phase_diagnosis"], r_py["phase_diagnosis"])
+                self.assertLess(float(np.max(np.abs(np.asarray(r_cpp["one_body_corr"]) - np.asarray(r_py["one_body_corr"])))), 1e-6)
+                self.assertLess(float(np.max(np.abs(np.asarray(r_cpp["momentum_distribution"]) - np.asarray(r_py["momentum_distribution"])))), 1e-6)
+                self.assertLess(float(np.max(np.abs(np.asarray(r_cpp["density_structure_factor"]) - np.asarray(r_py["density_structure_factor"])))), 1e-6)
+
+        # 2. Hard-core L = 16 periodic ring Bethe-ansatz K_LL cross-validation
+        hc_tg = cpp.BoseHubbardCpp(16, True, 1, 8, 1.0, 0.0, 0.0, 0.0).exact_sector_ed(compute_gap=False)
+        self.assertAlmostEqual(float(hc_tg["luttinger_K_est"]), 1.0, places=9)
+        hc_rep = cpp.BoseHubbardCpp(16, True, 1, 8, 1.0, 0.0, 1.0, 0.0).exact_sector_ed(compute_gap=False)
+        self.assertAlmostEqual(float(hc_rep["luttinger_K_est"]), 0.75, delta=0.015)
+
+        # 3. Arbitrary-d (d = 4, n_max = 3) FSA-MPO DMRG parity on L = 8 open chain + kamestm U-scan on L = 12
+        py_sf8 = BoseHubbardChain(n_sites=8, bc="open", n_max=3, n_bosons=8, t=1.0, U=1.8)
+        cpp_sf8 = cpp.BoseHubbardCpp(8, False, 3, 8, 1.0, 1.8, 0.0, 0.0)
+        ed_sf8 = cpp_sf8.exact_sector_ed(compute_gap=False)
+        mps_py8 = run_bose_hubbard_mps(py_sf8, chi_max=32, n_sweeps=8, n_trials=1, seed=42)
+        mps_cpp8 = cpp_sf8.run_mps(chi_max=32, n_sweeps=8, n_trials=1, compute_gap=False, compute_variance=True, seed=42)
+        self.assertAlmostEqual(float(mps_cpp8["energy_per_site"]), float(ed_sf8["energy_per_site"]), delta=5e-5)
+        self.assertAlmostEqual(float(mps_py8["energy_per_site"]), float(ed_sf8["energy_per_site"]), delta=5e-5)
+        self.assertAlmostEqual(float(mps_cpp8["condensate_fraction"]), float(ed_sf8["condensate_fraction"]), delta=3e-3)
+        self.assertLess(float(mps_cpp8["energy_variance"]) / 64.0, 1e-5)
+
+        u_grid = np.array([1.0, 2.5, 5.0, 8.0], dtype=np.float64)
+        sc0 = cpp.BoseHubbardCpp.scan_parameter_stm(
+            n_sites=12, periodic=False, n_max=3, n_bosons=12, param_name="U", values=u_grid,
+            chi_max=28, n_sweeps=8, n_trials=2, coop_rounds=0, seed=42,
+        )
+        sc1 = cpp.BoseHubbardCpp.scan_parameter_stm(
+            n_sites=12, periodic=False, n_max=3, n_bosons=12, param_name="U", values=u_grid,
+            chi_max=28, n_sweeps=8, n_trials=2, coop_rounds=1, seed=42,
+        )
+        self.assertGreaterEqual(int(sc1["stm_commits"]), 4)
+        self.assertTrue(np.all(sc1["energies"] <= sc0["energies"] + 1e-10))
+        res_u = sc1["results"]
+        self.assertEqual(res_u[0]["phase_diagnosis"], "tomonaga_luttinger_superfluid")
+        self.assertEqual(res_u[3]["phase_diagnosis"], "mott_insulator")
+        self.assertGreater(float(res_u[0]["condensate_fraction"]), float(res_u[3]["condensate_fraction"]) + 0.45)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
