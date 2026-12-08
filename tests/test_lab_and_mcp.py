@@ -182,7 +182,7 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         self.assertFalse(est_huge["eligible"])
 
     def test_all_six_model_families_and_solver_cross_validation(self):
-        self.assertEqual(len(list_supported_models()), 6)
+        self.assertEqual(len(list_supported_models()), 8)
 
         # 1. 2D Toric Code: exact stabilizer vs ED, then perturbed Toric Code: ED vs CAMPS
         tc = SpinModelSpec(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=1.0)
@@ -274,7 +274,7 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(["models", "--json"])
             self.assertEqual(rc, 0)
-            self.assertEqual(len(json.loads(buf.getvalue())), 6)
+            self.assertEqual(len(json.loads(buf.getvalue())), 8)
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

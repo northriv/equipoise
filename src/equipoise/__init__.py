@@ -7,11 +7,18 @@ Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
 
 from .camps import (
     CL2_ENTANGLING_COSETS,
+    CL2_PARITY_EVEN_FERMION_COSETS,
+    CL2_U1_NUMBER_CONSERVING_COSETS,
     CliffordAugmentedMPS,
     KitaevMagneticHoneycomb,
     PauliSumTable,
     apply_clifford_gates_statevector,
     build_stabilizer_disentangler,
+)
+from .fermion import (
+    FermionicLatticeModel,
+    fermion_monomial_hermitian_pauli_terms,
+    run_fermionic_camps,
 )
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
@@ -23,6 +30,7 @@ from .jkgamma import (
     uniaxial_g_tensor_cubic,
 )
 from .lab import (
+    QuantumLatticeModelSpec,
     SolverRefusalError,
     SpinModelSpec,
     analyze_model,
@@ -82,6 +90,12 @@ __all__ = [
     "KitaevToricCode3D",
     "KitaevHyperhoneycomb3D",
     "CL2_ENTANGLING_COSETS",
+    "CL2_PARITY_EVEN_FERMION_COSETS",
+    "CL2_U1_NUMBER_CONSERVING_COSETS",
+    "FermionicLatticeModel",
+    "fermion_monomial_hermitian_pauli_terms",
+    "run_fermionic_camps",
+    "QuantumLatticeModelSpec",
     "PauliSumTable",
     "apply_clifford_gates_statevector",
     "build_stabilizer_disentangler",

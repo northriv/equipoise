@@ -49,6 +49,7 @@ from .camps import (
     build_stabilizer_disentangler,
 )
 from .clifford import affine_flag_born_pin
+from .fermion import FermionicLatticeModel, run_fermionic_camps
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -92,6 +93,14 @@ MODEL_ALIASES: Dict[str, str] = {
     "kitaev_3d": "hyperhoneycomb_3d",
     "hyperhoneycomb": "hyperhoneycomb_3d",
     "hyperhoneycomb_3d": "hyperhoneycomb_3d",
+    "hubbard": "hubbard_1d",
+    "hubbard_1d": "hubbard_1d",
+    "fermion_hubbard_1d": "hubbard_1d",
+    "tv": "tv_chain_1d",
+    "tv_1d": "tv_chain_1d",
+    "t_v_1d": "tv_chain_1d",
+    "spinless_tv": "tv_chain_1d",
+    "tv_chain_1d": "tv_chain_1d",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -99,11 +108,18 @@ SOLVER_ALIASES: Dict[str, str] = {
     "ed": "ed",
     "lanczos": "ed",
     "lanczos_ed": "ed",
+    "fermionic_ed": "ed",
+    "sector_ed": "ed",
     "camps": "camps",
     "camps_flux": "camps",
     "camps_id": "camps_id",
+    "fermionic_camps": "camps",
+    "cagmps": "camps",
+    "camps_u1": "camps_u1",
+    "fermionic_camps_u1": "camps_u1",
     "mps": "mps",
     "dmrg": "mps",
+    "fermionic_mps": "mps",
     "qmc": "majorana_qmc",
     "majorana_qmc": "majorana_qmc",
     "majorana": "free_majorana",
@@ -172,6 +188,32 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "spin_convention": "S^alpha = sigma^alpha / 2 (mapped to J_pauli = -K/4 in KitaevHyperhoneycomb3D)",
             "native_solvers": ["free_majorana (T=0 Weyl spectrum)", "majorana_qmc (T>0 sign-free loop-proliferation QMC, P<=864)"],
         },
+        {
+            "family": "hubbard_1d",
+            "aliases": ["hubbard", "fermion_hubbard_1d"],
+            "geometry": "1D spinful correlated electron chain or periodic ring (L sites, P = 2*L spin-orbitals, canonical sector (N_up, N_down))",
+            "hamiltonian": "H = -t sum_{<ij>,s} (c_{is}^dag c_{js} + h.c.) - t' sum_{<<ij>>,s} (c_{is}^dag c_{js} + h.c.) + U sum_i n_{i,up} n_{i,dn} + V sum_{<ij>} n_i n_j",
+            "spin_convention": "Canonical fermions {c_{is}, c_{j s'}^dag} = delta_{ij} delta_{ss'} mapped via site-interleaved Jordan-Wigner",
+            "native_solvers": [
+                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_up)*comb(L,N_dn) <= 300,000)",
+                "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=2L<=64)",
+                "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
+                "fermionic_mps / mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
+        {
+            "family": "tv_chain_1d",
+            "aliases": ["tv", "tv_1d", "t_v_1d", "spinless_tv"],
+            "geometry": "1D spinless correlated fermion chain or periodic ring (L sites, P = L modes, canonical sector N_elec; CAGMPS benchmark)",
+            "hamiltonian": "H = -t sum_{<ij>} (c_i^dag c_j + h.c.) + V sum_{<ij>} (n_i - 1/2)(n_j - 1/2) + V' sum_{<<ij>>} (n_i - 1/2)(n_j - 1/2)",
+            "spin_convention": "Spinless fermions {c_i, c_j^dag} = delta_{ij} (Yosprakob et al., arXiv:2510.04164 convention)",
+            "native_solvers": [
+                "fermionic_ed / ed (sector-projected Lanczos, comb(L,N_elec) <= 300,000)",
+                "fermionic_camps / camps (12-coset parity-even Z_2^F Clifford-Augmented MPS, P=L<=64)",
+                "fermionic_camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
+                "fermionic_mps / mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
     ]
 
 
@@ -219,6 +261,16 @@ class SpinModelSpec:
     g_ab: float = 1.0
     g_c: float = 1.0
     mu_b: float = 1.0
+    # Correlated fermionic lattice parameters (hubbard_1d, tv_chain_1d)
+    n_sites: int | None = None
+    t: float = 1.0
+    t_prime: float = 0.0
+    U: float = 4.0
+    V: float = 0.0
+    V_prime: float = 0.0
+    n_up: int | None = None
+    n_down: int | None = None
+    n_elec: int | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -254,7 +306,39 @@ class SpinModelSpec:
             )
 
     @property
+    def is_fermionic(self) -> bool:
+        return self.family in ("hubbard_1d", "tv_chain_1d")
+
+    def resolved_n_sites(self) -> int:
+        if self.n_sites is not None:
+            return int(self.n_sites)
+        if self.num_spins is not None:
+            return int(self.num_spins)
+        return int(self.l1)
+
+    def to_fermionic_model(self) -> FermionicLatticeModel:
+        _, _, bz = self.resolved_b_cubic()
+        return FermionicLatticeModel(
+            family=self.family,
+            n_sites=self.resolved_n_sites(),
+            bc=self.bc_x,
+            t=self.t,
+            t_prime=self.t_prime,
+            U=self.U,
+            V=self.V,
+            V_prime=self.V_prime,
+            hz=bz,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            n_elec=self.n_elec,
+        )
+
+    @property
     def P(self) -> int:
+        if self.family == "hubbard_1d":
+            return 2 * self.resolved_n_sites()
+        if self.family == "tv_chain_1d":
+            return self.resolved_n_sites()
         if self.family == "heisenberg_xyz_chain":
             return int(self.num_spins if self.num_spins is not None else self.l1)
         if self.family == "hyperhoneycomb_3d":
@@ -300,6 +384,21 @@ class SpinModelSpec:
         """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        if self.family == "hubbard_1d":
+            fm = self.to_fermionic_model()
+            s = f"H = {-self.t:+.4f} sum_<ij>,s (c_{{is}}^dag c_{{js}} + h.c.)"
+            if abs(self.t_prime) > 1e-15:
+                s += f" {-self.t_prime:+.4f} sum_<<ij>>,s (c_{{is}}^dag c_{{js}} + h.c.)"
+            s += f" {self.U:+.4f} sum_i n_{{i,up}} n_{{i,dn}}"
+            if abs(self.V) > 1e-15:
+                s += f" {self.V:+.4f} sum_<ij> n_i n_j"
+            return f"{s}   [L={fm.n_sites} sites, P={fm.P} modes, sector (N_up={fm.n_up}, N_dn={fm.n_down}), doping delta={fm.hole_doping:+.3f}]"
+        if self.family == "tv_chain_1d":
+            fm = self.to_fermionic_model()
+            s = f"H = {-self.t:+.4f} sum_<ij> (c_i^dag c_j + h.c.) {self.V:+.4f} sum_<ij> (n_i - 1/2)(n_j - 1/2)"
+            if abs(self.V_prime) > 1e-15:
+                s += f" {self.V_prime:+.4f} sum_<<ij>> (n_i - 1/2)(n_j - 1/2)"
+            return f"{s}   [L={fm.n_sites} sites, sector N_elec={fm.n_elec}, parity (-1)^N={fm.target_fermion_parity:+d}]"
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
             kx, ky, kz = self.resolved_kitaev_couplings()
             k_str = f"{kx:+.4f} S_i^gamma S_j^gamma" if (abs(kx - ky) < 1e-12 and abs(ky - kz) < 1e-12) else f"({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma"
@@ -342,6 +441,29 @@ class SpinModelSpec:
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
         items: List[Dict[str, Any]] = []
+        if self.is_fermionic:
+            fm = self.to_fermionic_model()
+            items.append(
+                {
+                    "parameter": "Canonical particle number & doping sector",
+                    "resolved_value": (
+                        f"(N_up, N_down) = ({fm.n_up}, {fm.n_down}), N_tot = {fm.n_elec} on L = {fm.n_sites} sites (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
+                        if fm.spinful
+                        else f"N_elec = {fm.n_elec} on L = {fm.n_sites} sites (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
+                    ),
+                    "explicitly_specified": bool({"n_up", "n_down", "n_elec"} & exp),
+                    "confirm_if_ambiguous": "Confirm target electron count / hole doping and spin polarization (N_up, N_down) before comparing pairing channels.",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Interaction sign & pairing mechanism regime",
+                    "resolved_value": f"t = {self.t:+.4f}, U = {self.U:+.4f}, V = {self.V:+.4f}, bc = {fm.bc}",
+                    "explicitly_specified": bool({"t", "U", "V"} & exp),
+                    "confirm_if_ambiguous": "Confirm repulsive (U, V > 0) vs attractive pairing (U, V < 0) sign and open vs periodic chain boundary.",
+                }
+            )
+            return items
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
             kx, ky, kz = self.resolved_kitaev_couplings()
             items.append(
@@ -405,6 +527,15 @@ class SpinModelSpec:
             "g_ab": self.g_ab,
             "g_c": self.g_c,
             "mu_b": self.mu_b,
+            "n_sites": self.n_sites,
+            "t": self.t,
+            "t_prime": self.t_prime,
+            "U": self.U,
+            "V": self.V,
+            "V_prime": self.V_prime,
+            "n_up": self.n_up,
+            "n_down": self.n_down,
+            "n_elec": self.n_elec,
             "metadata": dict(self.metadata),
         }
 
@@ -415,7 +546,9 @@ class SpinModelSpec:
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa",
             "Jx", "Jy", "Jz", "Dm", "Je", "Jm", "hx_toric", "hz_toric",
             "h111", "B_cubic", "B_cryst", "B_spherical_cryst",
-            "g_ab", "g_c", "mu_b", "metadata",
+            "g_ab", "g_c", "mu_b",
+            "n_sites", "t", "t_prime", "U", "V", "V_prime", "n_up", "n_down", "n_elec",
+            "metadata",
         }
         kw: Dict[str, Any] = {}
         for k, v in data.items():
@@ -442,12 +575,18 @@ class SpinModelSpec:
         d.pop("P", None)
         d.pop("B_cubic_resolved", None)
         p = param_name.strip()
-        if p in ("J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz", "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c"):
+        if p in (
+            "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
+            "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c",
+            "t", "t_prime", "U", "V", "V_prime",
+        ):
             if p == "h111":
                 d["B_cubic"] = None
                 d["B_cryst"] = None
                 d["B_spherical_cryst"] = None
             d[p] = float(value)
+        elif p in ("n_elec", "n_up", "n_down"):
+            d[p] = int(round(value))
         elif p in ("Bx", "By", "Bz"):
             cur = list(self.resolved_b_cubic())
             if self.h111 is not None:
@@ -470,6 +609,10 @@ class SpinModelSpec:
         else:
             raise ValueError(f"Unsupported scan parameter {param_name!r}")
         return SpinModelSpec.from_dict(d)
+
+
+# Unified superset alias covering spin, correlated fermion, and doped quantum lattice models
+QuantumLatticeModelSpec = SpinModelSpec
 
 
 class GenericPauliSpinModel:
@@ -784,6 +927,12 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         empty_p = PauliSumTable.from_terms(hh.P, [])
         return h_tab, empty_p, hh
 
+    if fam in ("hubbard_1d", "tv_chain_1d"):
+        fm = spec.to_fermionic_model()
+        _, h_tab = fm.physical_hamiltonian_pauli_table()
+        empty_p = PauliSumTable.from_terms(fm.P, [])
+        return h_tab, empty_p, fm
+
     raise ValueError(f"Unhandled family {fam!r}")
 
 
@@ -1018,6 +1167,15 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
 
     # Finite-size geometry trap warnings
     geometry_warnings: List[str] = []
+    if spec.is_fermionic:
+        fm_ana = spec.to_fermionic_model()
+        geometry_warnings.append(
+            "Finite-size enhancement of connected pair correlations P_alpha^{conn}(r) diagnoses pairing-channel competition, not thermodynamic off-diagonal long-range superconducting order (ODLRO) without finite-size scaling."
+        )
+        if fm_ana.bc == "periodic" and (fm_ana.n_elec % 2 == 0):
+            geometry_warnings.append(
+                "Even fermion count on a 1D periodic ring can exhibit +-k_F momentum-shell open-shell degeneracy; compare against odd particle count or open boundary conditions."
+            )
     if spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
         short_periodic = [
             name for name, bc, length in (("l1", spec.bc_x, spec.l1), ("l2", spec.bc_y, spec.l2)) if bc == "periodic" and length == 2
@@ -1084,34 +1242,54 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
-                    f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
-                    if not pure_kitaev_bilinear
-                    else "Registered Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                    "Refused (doped / interacting fermionic Hubbard and t-V models are outside registered sign-free Majorana QMC due to the fermionic minus-sign problem; use 'fermionic_ed' or 12-coset 'fermionic_camps')."
+                    if spec.is_fermionic
+                    else (
+                        f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
+                        if not pure_kitaev_bilinear
+                        else "Registered Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                    )
                 )
             ),
         },
         "ed": {
-            "eligible": bool(p <= 18),
+            "eligible": bool(spec.to_fermionic_model().sector_dimension <= 300_000) if spec.is_fermionic else bool(p <= 18),
             "reason": (
-                f"Matrix-free 2^P Lanczos exact diagonalization applies (P = {p}, dim = {1 << p:,d}, statevector = {(1 << p) * 16 / (1024 * 1024):.2f} MiB)."
-                if p <= 18
-                else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                (
+                    f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= 300,000)."
+                    if spec.to_fermionic_model().sector_dimension <= 300_000
+                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds 300,000 limit; use 'fermionic_camps' / 'camps'."
+                )
+                if spec.is_fermionic
+                else (
+                    f"Matrix-free 2^P Lanczos exact diagonalization applies (P = {p}, dim = {1 << p:,d}, statevector = {(1 << p) * 16 / (1024 * 1024):.2f} MiB)."
+                    if p <= 18
+                    else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                )
             ),
         },
         "camps": {
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
-                f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
-                if (spec.family != "hyperhoneycomb_3d" and p <= 64)
-                else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
+                f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance and Wick-subtracted pair correlations applies at T = 0 (P = {p} modes)."
+                if (spec.is_fermionic and p <= 64)
+                else (
+                    f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
+                    if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                    else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
+                )
             ),
         },
         "mps": {
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
-                f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
-                if (spec.family != "hyperhoneycomb_3d" and p <= 64)
-                else "Refused: 1D/cylinder MPS is restricted to 1D chains or 2D cylinders/tori with P <= 64."
+                f"Standard Jordan-Wigner 2-site Fermionic DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes)."
+                if (spec.is_fermionic and p <= 64)
+                else (
+                    f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
+                    if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                    else "Refused: 1D/cylinder MPS is restricted to 1D chains or 2D cylinders/tori with P <= 64."
+                )
             ),
         },
     }
@@ -1131,6 +1309,8 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "hilbert_space_dim_log2": p,
             "num_pauli_terms": h_tab.num_terms,
             "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (3 * spec.l1 * spec.l2 * spec.l3),
+            "canonical_sector_dim": spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None,
+            "hole_doping": round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None,
             "hermitian_verified": True,
             "cpp_backend_available": HAS_CPP,
         },
@@ -1145,6 +1325,8 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "u1_conserved_spin_axes": u1_axes,
             "s_tot_commutator_hs_norms": s_tot_norms,
             "z2_global_pauli_parities": z2_parities,
+            "global_fermion_parity_conserved": bool(z2_parities.get("prod_sigma_z", False)) if spec.is_fermionic else None,
+            "u1_charge_conserved": bool("z" in u1_axes) if spec.is_fermionic else None,
             "time_reversal_invariant": tr_inv,
             "time_reversal_odd_l2_norm": round(tr_odd_norm, 10),
             "kramers_degeneracy_guaranteed": kramers_guaranteed,
@@ -1182,7 +1364,7 @@ def estimate_resources(
             }
         s_key = str(sel["selected_solver"])
 
-    elig = analysis["solver_eligibility"].get("camps" if s_key == "camps_id" else s_key, {"eligible": False, "reason": "Unknown solver"})
+    elig = analysis["solver_eligibility"].get("camps" if s_key in ("camps_id", "camps_u1") else s_key, {"eligible": False, "reason": "Unknown solver"})
     est_mem_mib = 0.0
     est_time_s = 0.0
     if s_key == "stabilizer":
@@ -1196,10 +1378,15 @@ def estimate_resources(
         scale = 0.03 if HAS_CPP else 0.75
         est_time_s = scale * n_temperatures * (n_sweeps / 100.0) * ((p / 64.0) ** 2.4)
     elif s_key == "ed":
-        est_mem_mib = ((2.0 ** p) * 16.0 * 12.0) / (1024.0 * 1024.0)
-        scale = 0.25 if HAS_CPP else 2.2
-        est_time_s = scale * ((2.0 ** p) / 65536.0)
-    elif s_key in ("camps", "camps_id", "mps"):
+        if spec.is_fermionic:
+            s_dim = float(spec.to_fermionic_model().sector_dimension)
+            est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
+            est_time_s = 0.015 + 1.8 * (s_dim / 65536.0)
+        else:
+            est_mem_mib = ((2.0 ** p) * 16.0 * 12.0) / (1024.0 * 1024.0)
+            scale = 0.25 if HAS_CPP else 2.2
+            est_time_s = scale * ((2.0 ** p) / 65536.0)
+    elif s_key in ("camps", "camps_id", "camps_u1", "mps"):
         m_terms = analysis["hamiltonian_summary"]["num_pauli_terms"]
         est_mem_mib = max(0.5, (p * m_terms * (chi_max ** 2) * 16.0 * 2.0) / (1024.0 * 1024.0))
         scale = 0.08 if HAS_CPP else 0.9
@@ -1299,7 +1486,7 @@ def select_solver(
             "analysis": analysis,
         }
 
-    check_key = "camps" if req == "camps_id" else req
+    check_key = "camps" if req in ("camps_id", "camps_u1") else req
     if t_val > 0.0 and check_key != "majorana_qmc":
         refusal = {
             "eligible": False,
@@ -1496,7 +1683,12 @@ def run_experiment(
         obs["elapsed_s"] = round(time.perf_counter() - t0, 6)
 
     elif chosen == "ed":
-        if isinstance(native, JKGammaJ3Honeycomb):
+        if isinstance(native, FermionicLatticeModel):
+            backend_used = "python_sector_lanczos"
+            obs = _clean_json_scalars(
+                native.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
+            )
+        elif isinstance(native, JKGammaJ3Honeycomb):
             if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
                 backend_used = "cpp20_eigen_lanczos"
                 t0 = time.perf_counter()
@@ -1526,8 +1718,31 @@ def run_experiment(
                 _lanczos_ed_generic_pauli_table(h_tab, p_tab, compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
             )
 
-    elif chosen in ("camps", "camps_id", "mps"):
-        if isinstance(native, JKGammaJ3Honeycomb):
+    elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
+        if isinstance(native, FermionicLatticeModel):
+            f_mode = (
+                "fermionic_mps"
+                if chosen == "mps"
+                else ("fermionic_camps_u1" if chosen == "camps_u1" else "fermionic_camps")
+            )
+            backend_used = (
+                "python_fermionic_dmrg"
+                if chosen == "mps"
+                else ("python_4coset_u1_camps" if chosen == "camps_u1" else "python_12coset_fermionic_camps")
+            )
+            obs = _clean_json_scalars(
+                run_fermionic_camps(
+                    native,
+                    chi_max=chi_max,
+                    mode=f_mode,
+                    n_sweeps=n_sweeps,
+                    n_trials=n_trials,
+                    compute_variance=True,
+                    compute_magic=compute_magic,
+                    seed=seed,
+                )
+            )
+        elif isinstance(native, JKGammaJ3Honeycomb):
             if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
                 backend_used = "cpp20_eigen_camps"
                 t0 = time.perf_counter()
@@ -1627,10 +1842,10 @@ def run_experiment(
 
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
-    elig_key = "camps" if chosen == "camps_id" else chosen
+    elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
     if chosen == "ed":
         conv_crit: Dict[str, Any] = {"method": "2-pass_rayleigh_ritz_lanczos", "tol": 1e-12, "max_iter": 220}
-    elif chosen in ("camps", "camps_id", "mps"):
+    elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
         conv_crit = {"method": "2-site_dmrg_cl2_cosets" if chosen != "mps" else "2-site_dmrg", "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-9}
     elif chosen == "majorana_qmc":
         conv_crit = {
@@ -1709,7 +1924,7 @@ def run_experiment(
             "dimensions": (
                 [spec.l1, spec.l2, spec.l3]
                 if spec.family == "hyperhoneycomb_3d"
-                else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
+                else ([spec.l1] if spec.is_fermionic else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2]))
             ),
             "bc_x": spec.bc_x,
             "bc_y": spec.bc_y,
@@ -1724,10 +1939,17 @@ def run_experiment(
             "cpp_accelerated": bool(backend_used.startswith("cpp20")),
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
-        "interpretation_guardrails": [
-            "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
-            "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
-        ],
+        "interpretation_guardrails": (
+            [
+                "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
+                "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+            ]
+            if spec.is_fermionic
+            else [
+                "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
+                "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
+            ]
+        ),
     }
     if chosen == "majorana_qmc" and "min_swap_rate" in obs and obs["min_swap_rate"] is not None:
         certificate["qmc_min_replica_swap_rate"] = obs["min_swap_rate"]
@@ -1785,7 +2007,7 @@ def compare_solvers(
         )
 
     ref_e_ps: float | None = None
-    for ref_key in ("ed", "free_majorana", "stabilizer"):
+    for ref_key in ("ed", "fermionic_ed", "free_majorana", "stabilizer"):
         r = runs.get(ref_key)
         if r and r.get("eligible") and r.get("observables", {}).get("energy_per_spin") is not None:
             ref_e_ps = float(r["observables"]["energy_per_spin"])
@@ -1802,18 +2024,28 @@ def compare_solvers(
         entry: Dict[str, Any] = {
             "eligible": True,
             "energy_per_spin": e_ps,
+            "energy_per_site": ob.get("energy_per_site"),
             "abs_energy_error_per_spin": abs(e_ps - ref_e_ps) if ref_e_ps is not None else None,
             "energy_variance": ob.get("energy_variance"),
             "half_cut_entropy": s_ee,
             "mean_flux": ob.get("mean_flux"),
             "gap": ob.get("gap"),
             "magic_m2": ob.get("magic_m2"),
+            "fermion_parity": ob.get("fermion_parity"),
+            "particle_number_variance": ob.get("particle_number_variance"),
+            "pair_swave_conn_nonlocal_sum": ob.get("pair_swave_conn_nonlocal_sum"),
+            "pair_triplet_pwave_conn_nonlocal_sum": ob.get("pair_triplet_pwave_conn_nonlocal_sum"),
+            "dominant_pairing_candidate": ob.get("dominant_pairing_candidate"),
             "elapsed_s": ob.get("elapsed_s"),
         }
         comparison_metrics["per_solver"][s_name] = entry
 
-    mps_m = comparison_metrics["per_solver"].get("mps")
-    camps_m = comparison_metrics["per_solver"].get("camps")
+    mps_m = comparison_metrics["per_solver"].get("mps") or comparison_metrics["per_solver"].get("fermionic_mps")
+    camps_m = (
+        comparison_metrics["per_solver"].get("camps")
+        or comparison_metrics["per_solver"].get("fermionic_camps")
+        or comparison_metrics["per_solver"].get("cagmps")
+    )
     if mps_m and camps_m and mps_m.get("eligible") and camps_m.get("eligible"):
         s_mps = mps_m.get("half_cut_entropy")
         s_cmp = camps_m.get("half_cut_entropy")
@@ -2015,7 +2247,18 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
     const SERIES_COLORS = ["#2563eb", "#059669", "#d97706", "#e11d48", "#8b5cf6"];
 
     function getScanMetrics() {{
+      const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
+      const isFermion = sp.family === "hubbard_1d" || sp.family === "tv_chain_1d";
       if (PAYLOAD.kind === "scan") {{
+        if (isFermion) {{
+          return [
+            {{ key: "pair_susc", label: "Nonlocal Pair Susc. S_pair^conn" }},
+            {{ key: "energy_per_spin", label: "Energy E/P" }},
+            {{ key: "double_occupancy", label: "Double Occupancy ⟨n_↑ n_↓⟩" }},
+            {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }},
+            {{ key: "gap", label: "Canonical Gap Δ" }}
+          ];
+        }}
         return [
           {{ key: "energy_per_spin", label: "Energy E/P" }},
           {{ key: "mean_flux", label: "Plaquette Flux ⟨W_p⟩" }},
@@ -2032,6 +2275,17 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           {{ key: "mean_flux", label: "Mean Flux ⟨W_p⟩(T)" }},
           {{ key: "energy_per_spin", label: "Energy E(T)/P" }}
         ];
+      }}
+      if (isFermion) {{
+        const tabs = [];
+        if (sp.family === "hubbard_1d") {{
+          tabs.push({{ key: "pair_swave_conn", label: "Connected s-Wave Pair P_s^conn(r)" }});
+          tabs.push({{ key: "pair_bond_singlet_conn", label: "Bond-Singlet Pair P_bs^conn(r)" }});
+        }}
+        tabs.push({{ key: "pair_triplet_pwave_conn", label: "Triplet p-Wave Pair P_p^conn(r)" }});
+        tabs.push({{ key: "density_corr_conn", label: "Connected Density D^conn(r)" }});
+        tabs.push({{ key: "bars", label: "Solver Entanglement S_EE" }});
+        return tabs;
       }}
       return [{{ key: "bars", label: "Solver Observables" }}];
     }}
@@ -2076,6 +2330,11 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
               const ob = r.observables || {{}};
               if (mKey === "order") {{
                 return Math.max(ob.m_neel_bragg || 0, ob.m_zigzag_bragg || 0, ob.m_stripy_bragg || 0);
+              }}
+              if (mKey === "pair_susc") {{
+                const ip = ob.integrated_nonlocal_pair_conn || {{}};
+                const vals = Object.values(ip);
+                return vals.length ? Math.max(...vals) : 0;
               }}
               if (mKey === "half_cut_entropy") return ob.half_cut_entropy ?? ob.mps_half_cut_entropy ?? null;
               return ob[mKey] ?? null;
@@ -2163,6 +2422,58 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         return;
       }}
 
+      const curMetricKey = METRICS[activeMetric]?.key || "bars";
+      if (curMetricKey !== "bars") {{
+        // Fermionic real-space correlation profile P_conn(r) / D_conn(r) across solvers!
+        const runMap = PAYLOAD.kind === "comparison" ? (PAYLOAD.runs || {{}}) : {{ [PAYLOAD.solver || "result"]: PAYLOAD }};
+        const series = [];
+        let xs = [];
+        Object.entries(runMap).forEach(([sName, rObj], si) => {{
+          if (!rObj || rObj.eligible === false) return;
+          const ob = rObj.observables || {{}};
+          const arr = ob[curMetricKey];
+          if (Array.isArray(arr) && arr.length > 0) {{
+            if (!xs.length) xs = arr.map((_, idx) => idx);
+            series.push({{ name: sName, col: SERIES_COLORS[si % SERIES_COLORS.length], ys: arr }});
+          }}
+        }});
+        if (series.length > 0 && xs.length > 0) {{
+          const allY = series.flatMap(s => s.ys.filter(v => v !== null && !Number.isNaN(v)));
+          const yMin = Math.min(0, ...allY), yMax = Math.max(0, ...allY);
+          const span = Math.max(1e-5, yMax - yMin);
+          const y0 = yMin - 0.1 * span, y1 = yMax + 0.1 * span;
+          const xMax = Math.max(1, xs.length - 1);
+          const mapX = r => padL + (r / xMax) * pw;
+          const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
+          ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
+          for (let g = 0; g <= 4; g++) {{
+            const yv = y0 + (g / 4) * (y1 - y0);
+            const yy = mapY(yv);
+            ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+            ctx.textAlign = "right"; ctx.fillText(yv.toFixed(4), padL - 6, yy + 3.5);
+          }}
+          xs.forEach(rv => {{
+            ctx.textAlign = "center"; ctx.fillText(`r=${{rv}}`, mapX(rv), padT + ph + 18);
+          }});
+          series.forEach((sr, si) => {{
+            ctx.strokeStyle = sr.col; ctx.lineWidth = 2.2;
+            if (si > 0) ctx.setLineDash([5, 3]); else ctx.setLineDash([]);
+            ctx.beginPath();
+            sr.ys.forEach((yv, i) => {{ if (i === 0) ctx.moveTo(mapX(i), mapY(yv)); else ctx.lineTo(mapX(i), mapY(yv)); }});
+            ctx.stroke(); ctx.setLineDash([]);
+            sr.ys.forEach((yv, i) => {{
+              ctx.beginPath(); ctx.arc(mapX(i), mapY(yv), 3.4, 0, Math.PI * 2);
+              ctx.fillStyle = sr.col; ctx.fill();
+            }});
+          }});
+          const hi = Math.min(Math.max(0, hoverIdx), xs.length - 1);
+          ctx.strokeStyle = pal.fg; ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(mapX(hi), padT); ctx.lineTo(mapX(hi), padT + ph); ctx.stroke(); ctx.setLineDash([]);
+          readout.textContent = [`Distance r = ${{hi}}`, ...series.map(sr => `${{sr.name}}: ${{(sr.ys[hi] ?? 0).toFixed(6)}}`)].join("  |  ");
+          return;
+        }}
+      }}
+
       // Comparison or single-run bar chart
       const entries = [];
       if (PAYLOAD.kind === "comparison") {{
@@ -2190,18 +2501,31 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
 
     function renderSummary() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
-      subEl.textContent = `family=${{sp.family}} · P=${{sp.P}} spins · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · J=${{sp.J}} · K=${{sp.K}} · Gamma=${{sp.Gamma}} · J3=${{sp.J3}}`;
+      const isFerm = (sp.family === "hubbard_1d" || sp.family === "tv_chain_1d");
+      if (sp.family === "hubbard_1d") {{
+        subEl.textContent = `family=hubbard_1d · L=${{sp.n_sites || sp.l1}} sites (P=${{sp.P}} modes) · N=(${{sp.n_up}}↑, ${{sp.n_down}}↓) · bc=${{sp.bc_x}} · t=${{sp.t}} · t'=${{sp.t_prime}} · U=${{sp.U}} · V=${{sp.V}}`;
+      }} else if (sp.family === "tv_chain_1d") {{
+        subEl.textContent = `family=tv_chain_1d · L=${{sp.n_sites || sp.l1}} sites · N=${{sp.n_elec}} · bc=${{sp.bc_x}} · t=${{sp.t}} · V=${{sp.V}} · V'=${{sp.V_prime}}`;
+      }} else {{
+        subEl.textContent = `family=${{sp.family}} · P=${{sp.P}} spins · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · J=${{sp.J}} · K=${{sp.K}} · Gamma=${{sp.Gamma}} · J3=${{sp.J3}}`;
+      }}
       let html = "";
       const warns = PAYLOAD.geometry_warnings || (PAYLOAD.certificate && PAYLOAD.certificate.geometry_warnings) || [];
       warns.forEach(w => {{ html += `<div class="warn">⚠ ${{w}}</div>`; }});
       if (PAYLOAD.kind === "comparison") {{
         const cmp = PAYLOAD.comparison;
-        html += `<table><thead><tr><th>Solver</th><th>E / P</th><th>|ΔE| / P</th><th>Var σ_H²</th><th>Half-Cut S_EE</th><th>⟨W_p⟩</th><th>Time (s)</th></tr></thead><tbody>`;
+        const extraHdr = isFerm ? `<th>Σ P_conn(1..3)</th><th>⟨(-1)^N⟩</th>` : `<th>⟨W_p⟩</th>`;
+        const colSpan = isFerm ? 7 : 6;
+        html += `<table><thead><tr><th>Solver</th><th>E / P</th><th>|ΔE| / P</th><th>Var σ_H²</th><th>Half-Cut S_EE</th>${{extraHdr}}<th>Time (s)</th></tr></thead><tbody>`;
         Object.entries(cmp.per_solver).forEach(([k, v]) => {{
           if (!v.eligible) {{
-            html += `<tr><td>${{k}}</td><td colspan="6" class="muted">Refused: ${{v.reason}}</td></tr>`;
+            html += `<tr><td>${{k}}</td><td colspan="${{colSpan}}" class="muted">Refused: ${{v.reason}}</td></tr>`;
           }} else {{
-            html += `<tr><td>${{k}}</td><td>${{v.energy_per_spin?.toFixed(6) ?? "—"}}</td><td>${{v.abs_energy_error_per_spin?.toExponential(2) ?? "ref"}}</td><td>${{v.energy_variance?.toExponential(2) ?? "—"}}</td><td>${{(v.half_cut_entropy ?? 0).toFixed(4)}}</td><td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td><td>${{v.elapsed_s?.toFixed(3) ?? "—"}}</td></tr>`;
+            const pSum = v.pair_swave_conn_nonlocal_sum ?? v.pair_triplet_pwave_conn_nonlocal_sum;
+            const extraCols = isFerm
+              ? `<td>${{pSum != null ? pSum.toFixed(5) : "—"}}</td><td>${{v.fermion_parity != null ? v.fermion_parity.toFixed(5) : "—"}}</td>`
+              : `<td>${{v.mean_flux?.toFixed(4) ?? "—"}}</td>`;
+            html += `<tr><td>${{k}}</td><td>${{v.energy_per_spin?.toFixed(6) ?? "—"}}</td><td>${{v.abs_energy_error_per_spin?.toExponential(2) ?? "ref"}}</td><td>${{v.energy_variance?.toExponential(2) ?? "—"}}</td><td>${{(v.half_cut_entropy ?? 0).toFixed(4)}}</td>${{extraCols}}<td>${{v.elapsed_s?.toFixed(3) ?? "—"}}</td></tr>`;
           }}
         }});
         html += `</tbody></table>`;
@@ -2221,6 +2545,13 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
       }} else if (PAYLOAD.observables && PAYLOAD.observables.temperatures) {{
         hoverIdx = Math.round(frac * (PAYLOAD.observables.temperatures.length - 1));
         draw();
+      }} else {{
+        const sp = PAYLOAD.spec || {{}};
+        if (sp.family === "hubbard_1d" || sp.family === "tv_chain_1d") {{
+          const maxR = Math.max(1, (sp.n_sites || sp.l1 || 6) - 1);
+          hoverIdx = Math.round(frac * maxR);
+          draw();
+        }}
       }}
     }});
     window.addEventListener("resize", draw);
