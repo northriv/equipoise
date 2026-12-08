@@ -29,9 +29,11 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
 
 ## Standard 4-Stage Scientific Workflow
 
-1. **Symmetry & Geometry Audit First (`analyze_model`)**:
-   - Always inspect `plaquette_flux_conserved`, `max_flux_commutator_hs_norm`, `klein_duality`, `geometry_warnings`, and `solver_eligibility` before picking a solver or cluster geometry.
-   - Avoid `l2 = 2` periodic cylinders when testing Lieb's zero-flux (`<W_p> = +1`) Kitaev ground state unless specifically studying topological $\pi$-flux handle degeneracy; prefer `3x3` (`P = 18`) or `4x3` / `4x4` (`P = 24, 32` via `camps`).
+1. **Hamiltonian Preview, Ambiguity Check & Symmetry Audit First (`analyze_model`)**:
+   - Always call `analyze_model` first and **explicitly show `hamiltonian_preview` (operator formula, `S = sigma/2` vs `sigma` convention, `K > 0` AFM vs `K < 0` FM sign, field axis, `g`-tensor, cluster size, and boundary condition)** to the user.
+   - Inspect `assumption_checklist`: if the user's natural-language prompt left critical physics conventions ambiguous (e.g. saying "apply a magnetic field to the AF Kitaev model" without specifying field direction `[111]` vs `a`/`b`, `g`-tensor anisotropy, boundary conditions, or lattice size), **ask the user to confirm before launching long calculations** (or state the exact defaults clearly upfront for quick exploratory runs).
+   - Inspect `plaquette_flux_conserved`, `max_flux_commutator_hs_norm`, `klein_duality`, `geometry_warnings`, and `solver_eligibility` before picking a solver or cluster geometry.
+   - Avoid `l2 = 2` periodic cylinders/tori when testing Lieb's zero-flux (`<W_p> = +1`) Kitaev ground state unless specifically studying topological $\pi$-flux handle degeneracy; prefer `3x3` (`P = 18`) or `4x3` / `4x4` (`P = 24, 32` via `camps`).
 2. **Resource Check (`estimate_resources`)**:
    - Check estimated wall time; if `estimated_wall_time_s > 15`, prefer `start_async_job` + `get_job_status` (or CLI `--json-out` / `--html-out`).
 3. **Execute & Cross-Validate (`run_experiment` / `compare_solvers` / `scan_parameter`)**:

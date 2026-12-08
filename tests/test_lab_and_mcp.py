@@ -105,6 +105,15 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         self.assertAlmostEqual(hs_symbolic, hs_dense, places=12)
 
     def test_symmetry_detection_klein_duality_and_geometry_warnings(self):
+        # 0. Ambiguity checklist tracks defaulted vs explicit keys and previews exact Hamiltonian formula
+        under_spec = SpinModelSpec.from_dict({"family": "kitaev_honeycomb", "h111": 0.2})
+        ana_under = analyze_model(under_spec)
+        self.assertIn("S = sigma/2", ana_under["hamiltonian_preview"])
+        chk_by_param = {c["parameter"]: c for c in ana_under["assumption_checklist"]}
+        self.assertFalse(chk_by_param["Kitaev sign & spin operator scale"]["explicitly_specified"])
+        self.assertTrue(chk_by_param["Magnetic field direction & g-tensor"]["explicitly_specified"])
+        self.assertFalse(chk_by_param["Lattice cluster size & boundary conditions"]["explicitly_specified"])
+
         # 1. Pure Kitaev 3x3 torus: exact [H, W_p] = 0, no l2=2 trap, free_majorana + majorana_qmc eligible
         pure_k = SpinModelSpec(family="jkgamma_j3", l1=3, l2=3, boundary="torus", J=0.0, K=1.0, Gamma=0.0, J3=0.0)
         ana_k = analyze_model(pure_k)
@@ -193,6 +202,12 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         r_qmc = run_experiment(kit, solver="majorana_qmc", temperatures=[0.05, 0.5, 2.0], n_sweeps=40, seed=7)
         self.assertEqual(len(r_qmc["observables"]["temperatures"]), 3)
         self.assertGreater(r_qmc["observables"]["mean_flux"][0], r_qmc["observables"]["mean_flux"][-1])
+        qmc_cert = r_qmc["certificate"]
+        self.assertIn("hamiltonian_formula", qmc_cert)
+        self.assertIn("convergence_criteria", qmc_cert)
+        self.assertIsNotNone(qmc_cert["statistical_error"])
+        self.assertEqual(qmc_cert["execution_environment"]["seed"], 7)
+        self.assertEqual(qmc_cert["finite_size_constraints"]["num_spins"], 12)
 
         # 3. Frustrated J-K-Gamma-J3 + field: ED vs CAMPS vs MPS + pure-Python parity
         jkg = SpinModelSpec(

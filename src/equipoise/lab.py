@@ -32,9 +32,11 @@ and variational backends without duplicating physics engines:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime
 import json
 import math
 import pathlib
+import platform
 import time
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
@@ -294,6 +296,81 @@ class SpinModelSpec:
         kz = float(self.K if self.Kz is None else self.Kz)
         return (kx, ky, kz)
 
+    def rendered_hamiltonian_formula(self) -> str:
+        """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
+        bx, by, bz = self.resolved_b_cubic()
+        b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+            kx, ky, kz = self.resolved_kitaev_couplings()
+            k_str = f"{kx:+.4f} S_i^gamma S_j^gamma" if (abs(kx - ky) < 1e-12 and abs(ky - kz) < 1e-12) else f"({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma"
+            parts = [f"sum_<ij>_gamma [ {self.J:+.4f} S_i.S_j {k_str}"]
+            if abs(self.Gamma) > 1e-15:
+                parts[0] += f" {self.Gamma:+.4f} (S_i^a S_j^b + S_i^b S_j^a)"
+            parts[0] += " ]"
+            if abs(self.J3) > 1e-15:
+                parts.append(f"{self.J3:+.4f} sum_<ij>_3 S_i.S_j")
+            if abs(self.kappa) > 1e-15:
+                parts.append(f"{-self.kappa:+.4f} sum_<<ijk>> sigma_i^a sigma_j^c sigma_k^b")
+            if b_mag > 1e-15:
+                parts.append(f"- {self.mu_b:.4f} sum_i ({bx:+.4f}, {by:+.4f}, {bz:+.4f})_cubic . (g S_i) [g_ab={self.g_ab:.3f}, g_c={self.g_c:.3f}]")
+            return f"H = {' + '.join(parts)}   [S = sigma/2; K>0 AFM, K<0 FM]"
+        if self.family == "toric_code_2d":
+            s = f"H = {-self.Je:+.4f} sum_v A_v {-self.Jm:+.4f} sum_p B_p"
+            if abs(self.hx_toric) > 1e-15 or abs(self.hz_toric) > 1e-15:
+                s += f" - sum_l ({self.hx_toric:+.4f} sigma_l^x + {self.hz_toric:+.4f} sigma_l^z)"
+            return s + "   [Pauli sigma; eigenvalues +-1]"
+        if self.family == "heisenberg_xyz_chain":
+            jx = self.J if self.Jx is None else self.Jx
+            jy = self.J if self.Jy is None else self.Jy
+            jz = self.J if self.Jz is None else self.Jz
+            s = f"H = sum_<ij> [ {jx:+.4f} S_i^x S_j^x {jy:+.4f} S_i^y S_j^y {jz:+.4f} S_i^z S_j^z"
+            if any(abs(d) > 1e-15 for d in self.Dm):
+                s += f" + ({self.Dm[0]:+.4f},{self.Dm[1]:+.4f},{self.Dm[2]:+.4f}).(S_i x S_j)"
+            s += " ]"
+            if b_mag > 1e-15:
+                s += f" - sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).S_i"
+            return s + "   [S = sigma/2]"
+        kx, ky, kz = self.resolved_kitaev_couplings()
+        return f"H = sum_<ij>_gamma ({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma   [3D (10,3)b hyperhoneycomb, S = sigma/2]"
+
+    def assumption_checklist(self) -> List[Dict[str, Any]]:
+        """
+        Lists physical convention & geometry choices that commonly differ across papers or natural-language
+        prompts, flagging which ones were defaulted vs explicitly supplied in `from_dict`.
+        """
+        exp = set(self.metadata.get("explicit_keys", []))
+        bx, by, bz = self.resolved_b_cubic()
+        b_mag = math.sqrt(bx * bx + by * by + bz * bz)
+        items: List[Dict[str, Any]] = []
+        if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
+            kx, ky, kz = self.resolved_kitaev_couplings()
+            items.append(
+                {
+                    "parameter": "Kitaev sign & spin operator scale",
+                    "resolved_value": f"K_xyz = ({kx:+.4f}, {ky:+.4f}, {kz:+.4f}) with S = sigma/2 (Pauli bond coeff = K/4; K > 0 is AFM, K < 0 is FM)",
+                    "explicitly_specified": bool({"K", "Kx", "Ky", "Kz"} & exp),
+                    "confirm_if_ambiguous": "Confirm whether the user means K > 0 (AFM) or K < 0 (FM) and spin-1/2 S = sigma/2 vs Pauli sigma.",
+                }
+            )
+        if b_mag > 1e-15 or ({"h111", "B_cubic", "B_cryst", "B_spherical_cryst"} & exp):
+            items.append(
+                {
+                    "parameter": "Magnetic field direction & g-tensor",
+                    "resolved_value": f"B_cubic = ({bx:+.5f}, {by:+.5f}, {bz:+.5f}), |B| = {b_mag:.5f}, g_ab = {self.g_ab:.3f}, g_c = {self.g_c:.3f}, mu_B = {self.mu_b:.3f}",
+                    "explicitly_specified": bool({"h111", "B_cubic", "B_cryst", "B_spherical_cryst"} & exp),
+                    "confirm_if_ambiguous": "Confirm field axis (out-of-plane [111] || c* vs in-plane a=[1,1,-2]/sqrt(6) or b=[-1,1,0]/sqrt(2)) and whether g-tensor anisotropy (g_ab, g_c) is intended.",
+                }
+            )
+        items.append(
+            {
+                "parameter": "Lattice cluster size & boundary conditions",
+                "resolved_value": f"P = {self.P} spins (l1={self.l1}, l2={self.l2}{f', l3={self.l3}' if self.family == 'hyperhoneycomb_3d' else ''}), bc = ({self.bc_x}, {self.bc_y})",
+                "explicitly_specified": bool({"l1", "l2", "l3", "num_spins", "boundary", "bc_x", "bc_y"} & exp),
+                "confirm_if_ambiguous": "Confirm cluster size and boundary condition (cylinder=(open,periodic) vs torus=(periodic,periodic)) before interpreting gaps or edge susceptibility.",
+            }
+        )
+        return items
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "family": self.family,
@@ -353,6 +430,10 @@ class SpinModelSpec:
                 kw["bc_x"], kw["bc_y"] = "open", "periodic"
             elif b == "open":
                 kw["bc_x"], kw["bc_y"] = "open", "open"
+        meta = dict(kw.get("metadata") or {})
+        if "explicit_keys" not in meta:
+            meta["explicit_keys"] = sorted(str(k) for k, v in data.items() if v is not None)
+        kw["metadata"] = meta
         return cls(**kw)
 
     def with_param(self, param_name: str, value: float) -> "SpinModelSpec":
@@ -988,13 +1069,14 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         },
         "majorana_qmc": {
             "eligible": bool(pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864),
+            "decision_basis": "registered_sign_free_model_and_flux_commutator",
             "reason": (
-                "Sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (real positive fermion determinant Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
+                "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
-                    f"Refused (fermionic sign problem / broken Z_2 gauge conservation): max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips."
+                    f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
                     if not pure_kitaev_bilinear
-                    else "Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                    else "Registered Majorana QMC requires periodic torus boundary conditions and P <= 864."
                 )
             ),
         },
@@ -1026,10 +1108,13 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
 
     return {
         "spec": spec.to_dict(),
+        "hamiltonian_preview": spec.rendered_hamiltonian_formula(),
+        "assumption_checklist": spec.assumption_checklist(),
         "conventions": {
             "spin_operator": "S^alpha = sigma^alpha / 2 (eigenvalues +-1/2)" if spec.family != "toric_code_2d" else "Pauli sigma^alpha (eigenvalues +-1)",
             "zeeman_term": "-mu_B * sum_i B . (g_i S_i)",
             "crystallographic_axes": "a = [1,1,-2]/sqrt(6), b = [-1,1,0]/sqrt(2), c* = [1,1,1]/sqrt(3)",
+            "energy_units": "Dimensionless units of the exchange couplings (J, K, Gamma, J3, Je, Jm)",
         },
         "hamiltonian_summary": {
             "num_spins": p,
@@ -1532,15 +1617,49 @@ def run_experiment(
 
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
+    elig_key = "camps" if chosen == "camps_id" else chosen
+    if chosen == "ed":
+        conv_crit: Dict[str, Any] = {"method": "2-pass_rayleigh_ritz_lanczos", "tol": 1e-12, "max_iter": 220}
+    elif chosen in ("camps", "camps_id", "mps"):
+        conv_crit = {"method": "2-site_dmrg_cl2_cosets" if chosen != "mps" else "2-site_dmrg", "chi_max": chi_max, "n_sweeps": n_sweeps, "n_trials": n_trials, "tol": 1e-9}
+    elif chosen == "majorana_qmc":
+        conv_crit = {
+            "method": "parallel_tempering_bkl_delayed_acceptance_majorana_qmc",
+            "n_therm_sweeps": obs.get("n_therm_sweeps"),
+            "n_meas_sweeps": obs.get("n_meas_sweeps"),
+            "n_temperature_replicas": len(obs.get("temperatures", [])),
+            "jackknife_bins": 10,
+        }
+    else:
+        conv_crit = {"method": "exact_polynomial_reduction", "tol": 0.0}
+
+    stat_err: Dict[str, Any] | None = None
+    if chosen == "majorana_qmc":
+        cv_errs = [float(x) for x in (obs.get("specific_heat_err") or []) if x is not None]
+        sw_rates = [float(x) for x in (obs.get("swap_acceptance_rate") or []) if x is not None]
+        stat_err = {
+            "estimator": "10-bin_jackknife",
+            "max_specific_heat_err": round(max(cv_errs), 8) if cv_errs else None,
+            "min_replica_swap_acceptance_rate": round(min(sw_rates), 6) if sw_rates else None,
+        }
+
     certificate: Dict[str, Any] = {
         "hermitian_verified": True,
+        "hamiltonian_formula": spec.rendered_hamiltonian_formula(),
+        "energy_units": analysis["conventions"]["energy_units"],
         "spin_convention": analysis["conventions"]["spin_operator"],
         "zeeman_convention": analysis["conventions"]["zeeman_term"],
         "solver_used": chosen,
         "backend_used": backend_used,
+        "solver_eligibility_basis": {
+            "mode": "registered_model_and_algebraic_symmetry",
+            "reason": analysis["solver_eligibility"].get(elig_key, {}).get("reason", ""),
+        },
+        "convergence_criteria": conv_crit,
         "plaquette_flux_conserved": analysis["symmetries"]["plaquette_flux_conserved"],
         "max_flux_commutator_hs_norm": analysis["symmetries"]["max_flux_commutator_hs_norm"],
         "energy_variance_per_spin2": round(var_ps2, 12) if var_ps2 is not None else None,
+        "statistical_error": stat_err,
         "eigenstate_quality": (
             "exact"
             if chosen in ("stabilizer", "free_majorana", "ed")
@@ -1551,7 +1670,26 @@ def run_experiment(
             )
         ),
         "cross_checks": cross_checks,
+        "finite_size_constraints": {
+            "num_spins": p,
+            "dimensions": (
+                [spec.l1, spec.l2, spec.l3]
+                if spec.family == "hyperhoneycomb_3d"
+                else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
+            ),
+            "bc_x": spec.bc_x,
+            "bc_y": spec.bc_y,
+            "geometry_warnings": analysis["geometry_warnings"],
+        },
         "geometry_warnings": analysis["geometry_warnings"],
+        "execution_environment": {
+            "seed": int(seed),
+            "python_version": platform.python_version(),
+            "numpy_version": str(np.__version__),
+            "platform": platform.platform(),
+            "cpp_accelerated": bool(backend_used.startswith("cpp20")),
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
         "interpretation_guardrails": [
             "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
             "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",

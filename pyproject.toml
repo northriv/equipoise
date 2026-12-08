@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "equipoise"
 version = "0.1.0"
-description = "Exact zero-bias (TV = 0) finite-group sampling, SL(2, F_8191) Versor bijections, and stabilizer/statevector syndrome simulation."
+description = "Agentic Quantum Spin Laboratory: CLI & MCP spin-1/2 Hamiltonian analysis, ED/CAMPS/Majorana QMC cross-validation, stabilizer Born pinning, and Versor SL(2, F_8191) bijections."
 authors = [
     { name = "Kentaro KITAGAWA" },
 ]

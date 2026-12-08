@@ -228,6 +228,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hs = ana["hamiltonian_summary"]
             sy = ana["symmetries"]
             print(f"Model: {spec.family}  |  P = {hs['num_spins']} spins (dim = 2^{hs['num_spins']})  |  Pauli terms = {hs['num_pauli_terms']}  |  C++20 = {hs['cpp_backend_available']}")
+            print(f"  Hamiltonian                 : {ana['hamiltonian_preview']}")
             print(f"  Plaquette flux [H, W_p] = 0 : {sy['plaquette_flux_conserved']}  (max ||[H, W_p]||_HS = {sy['max_flux_commutator_hs_norm']:.6f})")
             if sy["sample_flux_breaking_commutator_terms"]:
                 print(f"  Flux-breaking terms (p=0)   : {', '.join(sy['sample_flux_breaking_commutator_terms'])}")
@@ -242,6 +243,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"    [{mark}] {sk:13s}: {sv['reason']}")
             for w in ana["geometry_warnings"]:
                 print(f"  [Geometry Note] {w}")
+            for chk in ana.get("assumption_checklist", []):
+                if not chk["explicitly_specified"]:
+                    print(f"  [Defaulted Convention] {chk['parameter']}: {chk['resolved_value']}")
         return 0
 
     if args.cmd == "estimate":
