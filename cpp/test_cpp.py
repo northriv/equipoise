@@ -949,6 +949,72 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         )
         self.assertGreaterEqual(int(stm_pam["stm_commits"]), 2)
 
+    def test_multilayer_hubbard_bilayer_trilayer_spm_dwave_and_kamestm_parity(self):
+        from equipoise.lab import SpinModelSpec, scan_parameter
+        from equipoise.multilayer_hubbard import MultilayerHubbardModel, run_multilayer_hubbard_camps
+
+        # 1. Machine-precision Python <-> C++20 ED parity on Bilayer (3x2x2) & Trilayer (2x2x3)
+        cases = [
+            dict(lx=2, ly=2, n_layers=2, t=1.0, t_prime=-0.15, t_perp=1.2, U=8.0, J_perp=0.6, V_perp=0.25, V_intra=0.1, n_up=3, n_down=3),
+            dict(lx=3, ly=2, n_layers=2, t=1.0, t_perp=0.25, U=8.0, J_perp=0.0, n_up=4, n_down=4),
+            dict(lx=2, ly=1, n_layers=3, t=1.0, t_perp=0.7, U=6.0, J_perp=0.35, delta_eps_inner=-0.45, n_up=2, n_down=2),
+        ]
+        for cfg in cases:
+            m = MultilayerHubbardModel(**cfg)
+            compute_g = m.sector_dimension <= 50000
+            r_py = m.exact_sector_ed(compute_gap=compute_g, compute_charge_gap=compute_g, use_cpp=False)
+            r_cpp = m.exact_sector_ed(compute_gap=compute_g, compute_charge_gap=compute_g, use_cpp=True)
+            self.assertEqual(r_cpp["backend"], "cpp20_eigen_multilayer_kronecker_lanczos")
+            for k_sc in (
+                "energy",
+                "half_cut_entropy",
+                "total_spin_s2",
+                "mean_interlayer_rung_spin_corr",
+                "mean_intralayer_nn_spin_corr",
+                "pair_onsite_swave_nonlocal_sum",
+                "pair_interlayer_nonlocal_nn_mean",
+                "pair_interlayer_nonlocal_sum",
+                "pair_intralayer_parallel_disjoint_mean",
+                "pair_intralayer_perp_disjoint_mean",
+            ):
+                self.assertAlmostEqual(float(r_cpp[k_sc]), float(r_py[k_sc]), places=9, msg=f"{cfg} {k_sc}")
+            if m.n_layers == 2:
+                self.assertAlmostEqual(
+                    float(r_cpp["pair_band_BA_interband_nonlocal_sum"]),
+                    float(r_py["pair_band_BA_interband_nonlocal_sum"]),
+                    places=9,
+                )
+            if compute_g and r_py["spin_gap"] is not None:
+                self.assertAlmostEqual(float(r_cpp["spin_gap"]), float(r_py["spin_gap"]), places=9)
+            if compute_g and r_py["charge_gap"] is not None:
+                self.assertAlmostEqual(float(r_cpp["charge_gap"]), float(r_py["charge_gap"]), places=9)
+            self.assertEqual(r_cpp["dominant_pairing_regime"], r_py["dominant_pairing_regime"])
+            self.assertTrue(np.allclose(r_cpp["site_density"], r_py["site_density"], atol=1e-9))
+            self.assertTrue(np.allclose(r_cpp["spin_corr_matrix"], r_py["spin_corr_matrix"], atol=1e-9))
+
+        # 2. C++20 12-coset Z_2^F CAMPS: exact chi=1 (S_EE=0) dimer disentangling + 2x2x2 ED parity
+        dimer = MultilayerHubbardModel(lx=2, ly=1, n_layers=2, t=0.0, t_perp=1.5, U=0.0, n_up=2, n_down=2)
+        rc_dimer = run_multilayer_hubbard_camps(dimer, method="camps", chi_max=8, n_sweeps=6, use_cpp=True)
+        rm_dimer = run_multilayer_hubbard_camps(dimer, method="mps", chi_max=8, n_sweeps=6, use_cpp=True)
+        self.assertAlmostEqual(float(rc_dimer["energy"]), -6.0, places=9)
+        self.assertLess(float(rc_dimer["mean_interlayer_bond_entropy"]), 1e-10)
+        self.assertGreater(float(rm_dimer["mean_interlayer_bond_entropy"]), 0.68)
+
+        bi_222 = MultilayerHubbardModel(lx=2, ly=2, n_layers=2, t=1.0, t_perp=1.2, U=6.0, J_perp=0.6, n_up=3, n_down=3)
+        r_ed_222 = bi_222.exact_sector_ed(compute_gap=False, use_cpp=True)
+        r_camps_cpp = run_multilayer_hubbard_camps(bi_222, method="camps", chi_max=36, n_sweeps=10, n_trials=2, use_cpp=True)
+        self.assertLess(abs(float(r_camps_cpp["energy_per_spin"]) - float(r_ed_222["energy_per_spin"])), 5e-3)
+        self.assertAlmostEqual(float(r_camps_cpp["fermion_parity_expectation"]), 1.0, places=8)
+
+        # 3. Lock-free kamestm cooperative scan across J_perp via both C++ API and Lab scan_parameter
+        sp_lab = SpinModelSpec(
+            family="multilayer_hubbard_2d", l1=2, l2=1, n_layers=2, t=1.0, t_perp=1.1, U=6.0, n_up=1, n_down=1
+        )
+        sc_lab = scan_parameter(sp_lab, "J_perp", [0.0, 0.5, 1.0], solvers=["camps"], chi_max=16, n_sweeps=6, n_trials=2, use_cpp=True)
+        self.assertEqual(len(sc_lab["points"]), 3)
+        self.assertEqual(sc_lab["points"][0]["runs"]["camps"]["certificate"]["backend_used"], "cpp20_kamestm_fermionic_camps")
+        self.assertGreaterEqual(int(sc_lab["points"][0]["runs"]["camps"]["certificate"]["stm_commits"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -98,6 +98,7 @@ setup(
                 "kame_concurrency.hpp",
                 "kitaev_eigen.hpp",
                 "kondo_eigen.hpp",
+                "multilayer_hubbard_eigen.hpp",
                 "spin1_eigen.hpp",
                 "statevector_eigen.hpp",
                 "versor_eigen.hpp",

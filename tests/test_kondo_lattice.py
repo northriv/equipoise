@@ -193,7 +193,7 @@ class TestKondoLatticeAndPeriodicAnderson(unittest.TestCase):
         self.assertLess(errs[-1], 0.04)
 
     def test_lab_cli_guardrails_html_and_heisenberg_n_sites_regression(self):
-        self.assertEqual(len(list_supported_models()), 14)
+        self.assertEqual(len(list_supported_models()), 15)
 
         # Regression test for heisenberg_xyz_chain n_sites / --sites resolution bug
         s_ns = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=12, J=1.0, boundary="periodic")

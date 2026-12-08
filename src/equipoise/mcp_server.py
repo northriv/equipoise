@@ -34,11 +34,11 @@ from .lab import (
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
+    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Bilayer & Trilayer 2D Multilayer Hubbard / Hubbard-Heisenberg superconductors, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', 'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'.",
+            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'multilayer_hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', 'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'.",
         },
         "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
         "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
@@ -121,6 +121,12 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "t_f": {"type": "number", "description": "Direct f-orbital hopping t_f for periodic_anderson_1d (default 0.0)."},
         "two_sz": {"type": "integer", "description": "Integer 2*S_tot^z spin projection sector for kondo_lattice_1d (supports half-integer S_tot^z via odd two_sz)."},
         "spectral_eta": {"type": "number", "description": "Lorentzian broadening eta for retarded spectral functions in anderson_impurity_1d and periodic_anderson_1d (default 0.12)."},
+        "n_layers": {"type": "integer", "description": "Vertical layer count L_z in [2, 6] (2 = bilayer, 3 = trilayer) for multilayer_hubbard_2d (default 2)."},
+        "J_perp": {"type": "number", "description": "Interlayer vertical Heisenberg superexchange J_perp in J_perp sum_{r,l} S_{r,l}.S_{r,l+1} for multilayer_hubbard_2d (default 0.0)."},
+        "V_perp": {"type": "number", "description": "Interlayer vertical density repulsion V_perp in V_perp sum_{r,l} n_{r,l} n_{r,l+1} for multilayer_hubbard_2d (default 0.0)."},
+        "V_intra": {"type": "number", "description": "Intralayer nearest-neighbor density repulsion V_intra for multilayer_hubbard_2d (default 0.0)."},
+        "delta_eps_inner": {"type": "number", "description": "Inner-plane vs outer-plane potential offset delta_eps_inner = eps_IP - eps_OP for trilayer+ multilayer_hubbard_2d (default 0.0)."},
+        "layer_potentials": {"type": "array", "items": {"type": "number"}, "description": "Explicit per-layer potentials [eps_0, ..., eps_{L_z-1}] for multilayer_hubbard_2d."},
         "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
         "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
     },
@@ -130,7 +136,7 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_models",
-        "description": "List all 14 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
+        "description": "List all 15 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Bilayer & Trilayer 2D Multilayer Hubbard / Hubbard-Heisenberg superconductors, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

@@ -42,6 +42,11 @@ from .kondo import (
     run_kondo_lattice_camps,
     run_periodic_anderson_camps,
 )
+from .multilayer_hubbard import (
+    MultilayerHubbardModel,
+    render_multilayer_hubbard_html,
+    run_multilayer_hubbard_camps,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -141,6 +146,9 @@ __all__ = [
     "run_kondo_lattice_camps",
     "run_periodic_anderson_camps",
     "render_kondo_doniach_pam_html",
+    "MultilayerHubbardModel",
+    "run_multilayer_hubbard_camps",
+    "render_multilayer_hubbard_html",
     "CL2_ENTANGLING_COSETS",
     "CL2_PARITY_EVEN_FERMION_COSETS",
     "CL2_U1_NUMBER_CONSERVING_COSETS",

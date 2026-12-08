@@ -22,6 +22,7 @@
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
 #include "kondo_eigen.hpp"
+#include "multilayer_hubbard_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "versor_eigen.hpp"
@@ -349,6 +350,91 @@ py::dict impurity_obs_to_py_dict(const ImpurityObservablesCpp& r) {
             std::isnan(r.hubbard_satellite_omega_pos) ? py::none() : py::cast(r.hubbard_satellite_omega_pos);
         d["hubbard_satellite_A_max"] =
             std::isnan(r.hubbard_satellite_A_max) ? py::none() : py::cast(r.hubbard_satellite_A_max);
+    }
+    d["elapsed_s"] = r.elapsed_s;
+    return d;
+}
+
+py::dict multilayer_hubbard_obs_to_py_dict(const MultilayerHubbardObservablesCpp& r) {
+    py::dict d;
+    d["family"] = "multilayer_hubbard_2d";
+    d["method"] = r.method;
+    d["lx"] = r.lx;
+    d["ly"] = r.ly;
+    d["n_layers"] = r.n_layers;
+    d["n_sites"] = r.n_sites;
+    d["num_qubits"] = r.num_qubits;
+    d["bc_x"] = r.periodic_x ? "periodic" : "open";
+    d["bc_y"] = r.periodic_y ? "periodic" : "open";
+    d["t"] = r.t;
+    d["t_prime"] = r.t_prime;
+    d["t_perp"] = r.t_perp;
+    d["U"] = r.U;
+    d["J_perp"] = r.J_perp;
+    d["V_perp"] = r.V_perp;
+    d["V_intra"] = r.V_intra;
+    d["delta_eps_inner"] = r.delta_eps_inner;
+    d["layer_potentials"] = r.layer_potentials;
+    d["hz"] = r.hz;
+    d["n_up"] = r.n_up;
+    d["n_down"] = r.n_down;
+    d["n_elec"] = r.n_elec;
+    d["filling"] = r.filling;
+    d["hole_doping"] = r.hole_doping;
+    d["sector_dimension"] = r.sector_dimension;
+    d["energy"] = r.energy;
+    d["ground_energy"] = r.energy;
+    d["energy_per_site"] = r.energy_per_site;
+    d["energy_per_spin"] = r.energy_per_spin;
+    d["energy_variance"] = std::isnan(r.energy_variance) ? py::none() : py::cast(r.energy_variance);
+    d["half_cut_entropy"] = r.half_cut_entropy;
+    d["site_density"] = r.site_density;
+    d["site_sz"] = r.site_sz;
+    d["site_double_occupancy"] = r.site_double_occupancy;
+    d["spin_corr_matrix"] = r.spin_corr_matrix;
+    d["pair_onsite_swave_nonlocal_sum"] = r.pair_onsite_swave_nonlocal_sum;
+    d["pair_interlayer_rung_matrix_conn"] = r.pair_interlayer_rung_matrix_conn;
+    d["pair_interlayer_rung_matrix_raw"] = r.pair_interlayer_rung_matrix_raw;
+    d["pair_intralayer_bond_matrix_conn"] = r.pair_intralayer_bond_matrix_conn;
+    if (r.n_layers == 2 && !std::isnan(r.pair_band_BA_interband_nonlocal_sum)) {
+        d["pair_band_BB_nonlocal_sum"] = r.pair_band_BB_nonlocal_sum;
+        d["pair_band_AA_nonlocal_sum"] = r.pair_band_AA_nonlocal_sum;
+        d["pair_band_BA_interband_nonlocal_sum"] = r.pair_band_BA_interband_nonlocal_sum;
+        d["pair_spm_band_contrast_nonlocal_sum"] = r.pair_spm_band_contrast_nonlocal_sum;
+    } else {
+        d["pair_band_BB_nonlocal_sum"] = py::none();
+        d["pair_band_AA_nonlocal_sum"] = py::none();
+        d["pair_band_BA_interband_nonlocal_sum"] = py::none();
+        d["pair_spm_band_contrast_nonlocal_sum"] = py::none();
+    }
+    if (r.method == "ed") {
+        d["lanczos_iterations"] = r.lanczos_iterations;
+        d["intra_sector_gap"] = std::isnan(r.intra_sector_gap) ? py::none() : py::cast(r.intra_sector_gap);
+        d["spin_gap"] = std::isnan(r.spin_gap) ? py::none() : py::cast(r.spin_gap);
+        d["charge_gap"] = std::isnan(r.charge_gap) ? py::none() : py::cast(r.charge_gap);
+        if (!std::isnan(r.spin_gap)) d["gap"] = r.spin_gap;
+        else if (!std::isnan(r.intra_sector_gap)) d["gap"] = r.intra_sector_gap;
+        else d["gap"] = py::none();
+        d["backend"] = "cpp20_eigen_multilayer_kronecker_lanczos";
+    } else {
+        d["chi_max"] = r.chi_max;
+        d["n_sweeps"] = r.n_sweeps;
+        d["penalty_weight"] = r.penalty_weight;
+        d["penalized_energy"] = r.penalized_energy;
+        d["mps_bond_entropies"] = r.mps_bond_entropies;
+        d["mps_max_entropy"] = r.mps_max_entropy;
+        d["mean_interlayer_bond_entropy"] = r.mean_interlayer_bond_entropy;
+        d["mean_intercolumn_bond_entropy"] = r.mean_intercolumn_bond_entropy;
+        d["num_clifford_gates"] = r.num_clifford_gates;
+        d["disentangle_moves"] = r.disentangle_moves;
+        d["max_bond_dim_used"] = r.max_bond_dim_used;
+        d["measured_n_up"] = r.measured_n_up;
+        d["measured_n_down"] = r.measured_n_down;
+        d["measured_n_elec"] = r.measured_n_elec;
+        d["fermion_parity_expectation"] = r.fermion_parity_expectation;
+        d["backend"] = (r.method == "camps")
+                           ? "cpp20_eigen_multilayer_12coset_camps"
+                           : ((r.method == "camps_u1") ? "cpp20_eigen_multilayer_4coset_u1_camps" : "cpp20_eigen_multilayer_mps");
     }
     d["elapsed_s"] = r.elapsed_s;
     return d;
@@ -2652,6 +2738,184 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("n_up") = -1,
             py::arg("n_down") = -1,
             py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("mode") = 2,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL
+        );
+
+    py::class_<MultilayerHubbardCpp, std::shared_ptr<MultilayerHubbardCpp>>(m, "MultilayerHubbardCpp")
+        .def(
+            py::init([](
+                int lx,
+                int ly,
+                int n_layers,
+                bool periodic_x,
+                bool periodic_y,
+                double t,
+                double t_prime,
+                double t_perp,
+                double U,
+                double J_perp,
+                double V_perp,
+                double V_intra,
+                std::vector<double> layer_potentials,
+                double hz,
+                int n_up,
+                int n_down
+            ) {
+                return kame_make_shared<MultilayerHubbardCpp>(
+                    lx, ly, n_layers, periodic_x, periodic_y,
+                    t, t_prime, t_perp, U, J_perp, V_perp, V_intra,
+                    std::move(layer_potentials), hz, n_up, n_down
+                );
+            }),
+            py::arg("lx") = 2,
+            py::arg("ly") = 2,
+            py::arg("n_layers") = 2,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = false,
+            py::arg("t") = 1.0,
+            py::arg("t_prime") = 0.0,
+            py::arg("t_perp") = 1.0,
+            py::arg("U") = 8.0,
+            py::arg("J_perp") = 0.0,
+            py::arg("V_perp") = 0.0,
+            py::arg("V_intra") = 0.0,
+            py::arg("layer_potentials") = std::vector<double>{},
+            py::arg("hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1
+        )
+        .def_property_readonly("lx", &MultilayerHubbardCpp::lx)
+        .def_property_readonly("ly", &MultilayerHubbardCpp::ly)
+        .def_property_readonly("n_layers", &MultilayerHubbardCpp::n_layers)
+        .def_property_readonly("n_sites", &MultilayerHubbardCpp::n_sites)
+        .def_property_readonly("num_qubits", &MultilayerHubbardCpp::num_qubits)
+        .def_property_readonly("n_up", &MultilayerHubbardCpp::n_up)
+        .def_property_readonly("n_down", &MultilayerHubbardCpp::n_down)
+        .def_property_readonly("n_elec", &MultilayerHubbardCpp::n_elec)
+        .def_property_readonly("sector_dimension", &MultilayerHubbardCpp::sector_dimension)
+        .def(
+            "exact_sector_ed",
+            [](const MultilayerHubbardCpp& self, bool compute_gap, bool compute_charge_gap, int max_iter, double tol, uint64_t seed) {
+                MultilayerHubbardObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, compute_charge_gap, max_iter, tol, seed);
+                }
+                return multilayer_hubbard_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_charge_gap") = false,
+            py::arg("max_iter") = 240,
+            py::arg("tol") = 1e-11,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [](const MultilayerHubbardCpp& self, int chi_max, int n_sweeps, int mode, double penalty_weight, bool compute_variance, uint64_t seed, int n_trials) {
+                MultilayerHubbardObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(chi_max, n_sweeps, mode, penalty_weight, compute_variance, seed, n_trials);
+                }
+                return multilayer_hubbard_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 32,
+            py::arg("n_sweeps") = 8,
+            py::arg("mode") = 2,
+            py::arg("penalty_weight") = -1.0,
+            py::arg("compute_variance") = true,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 1
+        )
+        .def_static(
+            "scan_parameter_stm",
+            [](
+                int lx,
+                int ly,
+                int n_layers,
+                bool periodic_x,
+                bool periodic_y,
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                double base_t,
+                double base_t_prime,
+                double base_t_perp,
+                double base_U,
+                double base_J_perp,
+                double base_V_perp,
+                double base_V_intra,
+                double base_delta_eps_inner,
+                const std::vector<double>& base_layer_potentials,
+                bool has_explicit_layer_potentials,
+                double base_hz,
+                int n_up,
+                int n_down,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                uint64_t seed
+            ) {
+                std::vector<MultilayerHubbardObservablesCpp> vec;
+                int64_t stm_commits = 0, coop_imp = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_imp, wall_s) = MultilayerHubbardCpp::scan_parameter_stm(
+                        lx, ly, n_layers, periodic_x, periodic_y, param_name, values,
+                        base_t, base_t_prime, base_t_perp, base_U, base_J_perp, base_V_perp, base_V_intra,
+                        base_delta_eps_inner, base_layer_potentials, has_explicit_layer_potentials, base_hz,
+                        n_up, n_down, chi_max, n_sweeps, mode,
+                        n_trials, coop_rounds, compute_variance, seed
+                    );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    energies(i) = vec[static_cast<size_t>(i)].energy;
+                    energies_ps(i) = vec[static_cast<size_t>(i)].energy_per_spin;
+                    py_res.append(multilayer_hubbard_obs_to_py_dict(vec[static_cast<size_t>(i)]));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_imp;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("lx") = 2,
+            py::arg("ly") = 2,
+            py::arg("n_layers") = 2,
+            py::arg("periodic_x") = false,
+            py::arg("periodic_y") = false,
+            py::arg("param_name") = "t_perp",
+            py::arg("values"),
+            py::arg("base_t") = 1.0,
+            py::arg("base_t_prime") = 0.0,
+            py::arg("base_t_perp") = 1.0,
+            py::arg("base_U") = 8.0,
+            py::arg("base_J_perp") = 0.0,
+            py::arg("base_V_perp") = 0.0,
+            py::arg("base_V_intra") = 0.0,
+            py::arg("base_delta_eps_inner") = 0.0,
+            py::arg("base_layer_potentials") = std::vector<double>{},
+            py::arg("has_explicit_layer_potentials") = false,
+            py::arg("base_hz") = 0.0,
+            py::arg("n_up") = -1,
+            py::arg("n_down") = -1,
+            py::arg("chi_max") = 32,
             py::arg("n_sweeps") = 8,
             py::arg("mode") = 2,
             py::arg("n_trials") = 2,

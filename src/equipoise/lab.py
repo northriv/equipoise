@@ -67,6 +67,11 @@ from .kondo import (
     run_kondo_lattice_camps,
     run_periodic_anderson_camps,
 )
+from .multilayer_hubbard import (
+    MAX_MULTILAYER_SECTOR_ED_DIM,
+    MultilayerHubbardModel,
+    run_multilayer_hubbard_camps,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -159,6 +164,12 @@ MODEL_ALIASES: Dict[str, str] = {
     "periodic_anderson_1d": "periodic_anderson_1d",
     "pam": "periodic_anderson_1d",
     "pam_1d": "periodic_anderson_1d",
+    "multilayer_hubbard_2d": "multilayer_hubbard_2d",
+    "multilayer_hubbard": "multilayer_hubbard_2d",
+    "bilayer_hubbard": "multilayer_hubbard_2d",
+    "bilayer_hubbard_2d": "multilayer_hubbard_2d",
+    "trilayer_hubbard": "multilayer_hubbard_2d",
+    "trilayer_hubbard_2d": "multilayer_hubbard_2d",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -354,6 +365,25 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "mps (Jordan-Wigner 2-site DMRG baseline)",
             ],
         },
+        {
+            "family": "multilayer_hubbard_2d",
+            "aliases": [
+                "multilayer_hubbard",
+                "bilayer_hubbard",
+                "bilayer_hubbard_2d",
+                "trilayer_hubbard",
+                "trilayer_hubbard_2d",
+            ],
+            "geometry": "Stacked 2D Multilayer (Bilayer n_layers=2 / Trilayer n_layers=3) Hubbard-Heisenberg lattice (l1 x l2 x n_layers, N_sites = l1*l2*n_layers, P = 2*N_sites spin-orbitals)",
+            "hamiltonian": "H = -t sum_{l,<r,r'>_xy,s}(c_{rls}^dag c_{r'ls}+h.c.) - t' sum_{l,<<r,r'>>_xy,s}(c_{rls}^dag c_{r'ls}+h.c.) - t_perp sum_{l,r,s}(c_{r,l,s}^dag c_{r,l+1,s}+h.c.) + U sum_{r,l} n_{r,l,up}n_{r,l,dn} + J_perp sum_{l,r} S_{r,l}.S_{r,l+1} + V_perp sum_{l,r} n_{r,l}n_{r,l+1} + sum_l eps_l sum_{r,s} n_{rls} - hz sum_{r,l} S_{r,l}^z",
+            "spin_convention": "Column-spin-grouped vertical-rung Jordan-Wigner ordering q(col,spin,layer)=(2*col+spin)*n_layers+layer; exact 4-point Wick-subtracted interlayer s_+- & intralayer d_{x^2-y^2} pair correlations + trilayer OP/IP self-doping",
+            "native_solvers": [
+                "ed (real-symmetric Kronecker (N_up, N_down) BLAS/CSR Lanczos ED with 4-point Wick-subtracted interlayer s_+- & intralayer d_{x^2-y^2} pair diagnostics, band P_{BB}/P_{AA}/P_{BA} & trilayer OP/IP self-doping, dim <= 860,000, up to 3x2x2 Bilayer & 2x2x3 Trilayer P=24)",
+                "camps (column-spin-grouped 12-coset parity-even Z_2^F Fermionic CAMPS disentangling interlayer bonding/singlet rungs to chi=1 at t=0, P<=64)",
+                "camps_u1 (4-coset U(1)_N number-conserving CAMPS)",
+                "mps (Jordan-Wigner 2-site DMRG baseline)",
+            ],
+        },
     ]
 
 
@@ -439,6 +469,13 @@ class SpinModelSpec:
     t_f: float = 0.0
     two_sz: int | None = None
     spectral_eta: float | None = None
+    # Multilayer (Bilayer / Trilayer) 2D Hubbard-Heisenberg parameters (multilayer_hubbard_2d)
+    n_layers: int | None = None
+    J_perp: float = 0.0
+    V_perp: float = 0.0
+    V_intra: float = 0.0
+    delta_eps_inner: float = 0.0
+    layer_potentials: Tuple[float, ...] | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -494,6 +531,13 @@ class SpinModelSpec:
         self.U_c = float(self.U_c)
         self.t_f = float(self.t_f)
         self.two_sz = None if self.two_sz is None else int(self.two_sz)
+        self.n_layers = None if self.n_layers is None else int(self.n_layers)
+        self.J_perp = float(self.J_perp)
+        self.V_perp = float(self.V_perp)
+        self.V_intra = float(self.V_intra)
+        self.delta_eps_inner = float(self.delta_eps_inner)
+        if self.layer_potentials is not None:
+            self.layer_potentials = tuple(float(x) for x in self.layer_potentials)
         if self.B_cubic is not None:
             self.B_cubic = (float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2]))
         if self.B_cryst is not None:
@@ -528,6 +572,48 @@ class SpinModelSpec:
     @property
     def is_periodic_anderson(self) -> bool:
         return self.family == "periodic_anderson_1d"
+
+    @property
+    def is_multilayer_hubbard(self) -> bool:
+        return self.family == "multilayer_hubbard_2d"
+
+    def resolved_multilayer_dims(self) -> Tuple[int, int, int]:
+        nl = int(self.n_layers) if self.n_layers is not None else max(2, int(self.l3))
+        if "explicit_keys" in self.metadata:
+            exp = set(self.metadata.get("explicit_keys", []))
+            lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
+            ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
+            return lx, ly, nl
+        return int(self.l1), int(self.l2), nl
+
+    def to_multilayer_hubbard_model(self) -> MultilayerHubbardModel:
+        _, _, bz = self.resolved_b_cubic()
+        lx, ly, nl = self.resolved_multilayer_dims()
+        exp = set(self.metadata.get("explicit_keys", []))
+        t_p = float(self.t_perp) if self.t_perp is not None else 1.0
+        bcy = self.bc_y
+        if "explicit_keys" in self.metadata and "bc_y" not in exp and "boundary" not in exp:
+            bcy = "open"
+        return MultilayerHubbardModel(
+            lx=lx,
+            ly=ly,
+            n_layers=nl,
+            bc_x=self.bc_x,
+            bc_y=bcy,
+            t=self.t,
+            t_prime=self.t_prime,
+            t_perp=t_p,
+            U=self.U,
+            J_perp=self.J_perp,
+            V_perp=self.V_perp,
+            V_intra=self.V_intra,
+            delta_eps_inner=self.delta_eps_inner,
+            layer_potentials=self.layer_potentials,
+            hz=bz,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            n_elec=self.n_elec,
+        )
 
     def to_kondo_lattice_model(self) -> KondoLatticeChain:
         _, _, bz = self.resolved_b_cubic()
@@ -624,6 +710,9 @@ class SpinModelSpec:
         )
 
     def resolved_n_sites(self) -> int:
+        if self.family == "multilayer_hubbard_2d":
+            lx, ly, nl = self.resolved_multilayer_dims()
+            return lx * ly * nl
         if self.family == "hubbard_2d":
             return int(self.l1) * int(self.l2)
         if self.n_sites is not None:
@@ -690,7 +779,7 @@ class SpinModelSpec:
             return 4 * self.resolved_n_sites()
         if self.family == "kondo_lattice_1d":
             return 3 * self.resolved_n_sites()
-        if self.family in ("hubbard_1d", "hubbard_2d", "anderson_impurity_1d"):
+        if self.family in ("hubbard_1d", "hubbard_2d", "anderson_impurity_1d", "multilayer_hubbard_2d"):
             return 2 * self.resolved_n_sites()
         if self.family in ("tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d", "heisenberg_xyz_chain"):
             return self.resolved_n_sites()
@@ -752,6 +841,27 @@ class SpinModelSpec:
             return (
                 f"{s}   [1D Kondo-Heisenberg Lattice: L={km.n_sites} cells (P={km.P} hybrid qubits), "
                 f"bc={km.bc}, sector (N_c={km.n_elec}, 2*S_tot^z={km.two_sz})]"
+            )
+        if self.family == "multilayer_hubbard_2d":
+            mm = self.to_multilayer_hubbard_model()
+            s = (
+                f"H = {-mm.t:+.4f} sum_{{l,<r,r'>_xy,s}}(c_{{rls}}^dag c_{{r'ls}} + h.c.)"
+                f" {-mm.t_perp:+.4f} sum_{{l,r,s}}(c_{{r,l,s}}^dag c_{{r,l+1,s}} + h.c.)"
+                f" {mm.U:+.4f} sum_{{r,l}} n_{{r,l,up}} n_{{r,l,dn}}"
+            )
+            if abs(mm.t_prime) > 1e-15:
+                s += f" {-mm.t_prime:+.4f} sum_{{l,<<r,r'>>_xy,s}}(c_{{rls}}^dag c_{{r'ls}} + h.c.)"
+            if abs(mm.J_perp) > 1e-15:
+                s += f" {mm.J_perp:+.4f} sum_{{l,r}} S_{{r,l}} . S_{{r,l+1}}"
+            if abs(mm.V_perp) > 1e-15:
+                s += f" {mm.V_perp:+.4f} sum_{{l,r}} n_{{r,l}} n_{{r,l+1}}"
+            if any(abs(v) > 1e-15 for v in mm.layer_potentials):
+                s += f" + sum_l eps_l N_l (eps={list(mm.layer_potentials)})"
+            if abs(mm.hz) > 1e-15:
+                s += f" {-mm.hz:+.4f} sum_{{r,l}} S_{{r,l}}^z"
+            return (
+                f"{s}   [Multilayer 2D Hubbard: {mm.lx}x{mm.ly}x{mm.n_layers} ({mm.n_sites} sites, P={mm.P} modes), "
+                f"bc=({mm.bc_x},{mm.bc_y}), sector (N_up={mm.n_up}, N_dn={mm.n_down}), doping={mm.hole_doping:+.4f}]"
             )
         if self.family == "periodic_anderson_1d":
             pm = self.to_periodic_anderson_model()
@@ -911,6 +1021,32 @@ class SpinModelSpec:
                     ),
                     "explicitly_specified": bool({"n_sites", "l1", "n_elec", "two_sz", "sz_target"} & exp),
                     "confirm_if_ambiguous": "Half-filling (N_c = L) stabilizes a spin- and charge-gapped Kondo insulator for J_K > 0, whereas doped N_c < L crosses from a heavy-fermion TLL paramagnet to Tsunetsugu-Sigrist-Ueda ferromagnetism at large J_K / t.",
+                }
+            )
+            return items
+        if self.is_multilayer_hubbard:
+            mm = self.to_multilayer_hubbard_model()
+            items.append(
+                {
+                    "parameter": "Multilayer stacking (Bilayer vs Trilayer), interlayer couplings (t_perp, J_perp) & layer potentials",
+                    "resolved_value": (
+                        f"{mm.lx} x {mm.ly} x {mm.n_layers} ({'Bilayer' if mm.n_layers == 2 else ('Trilayer' if mm.n_layers == 3 else f'{mm.n_layers}-layer')}, "
+                        f"bc=({mm.bc_x}, {mm.bc_y})), t = {mm.t:+.4f}, t' = {mm.t_prime:+.4f}, t_perp = {mm.t_perp:+.4f}, "
+                        f"U = {mm.U:+.4f}, J_perp = {mm.J_perp:+.4f}, V_perp = {mm.V_perp:+.4f}, eps_layer = {list(mm.layer_potentials)}"
+                    ),
+                    "explicitly_specified": bool({"l1", "l2", "l3", "n_layers", "t_perp", "U", "J_perp", "delta_eps_inner"} & exp),
+                    "confirm_if_ambiguous": "Confirm bilayer (n_layers=2, s_+- vs d_{x^2-y^2} crossover via t_perp / J_perp) vs trilayer (n_layers=3, outer/inner plane self-doping via delta_eps_inner).",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Canonical electron sector (N_up, N_down) & hole doping delta",
+                    "resolved_value": (
+                        f"N_sites = {mm.n_sites} (P = {mm.P} modes), (N_up, N_down) = ({mm.n_up}, {mm.n_down}), "
+                        f"filling = {mm.filling:.4f} (hole doping delta = {mm.hole_doping:+.4f}), sector dim = {mm.sector_dimension:,d}"
+                    ),
+                    "explicitly_specified": bool({"n_up", "n_down", "n_elec"} & exp),
+                    "confirm_if_ambiguous": "Half-filling (delta = 0) stabilizes an AFM Mott or interlayer rung-singlet insulator; finite hole doping (delta > 0) enables competing intralayer d-wave and interlayer s_+- pairing.",
                 }
             )
             return items
@@ -1134,6 +1270,16 @@ class SpinModelSpec:
             "t_f": self.t_f,
             "two_sz": self.to_kondo_lattice_model().two_sz if self.is_kondo_lattice else self.two_sz,
             "spectral_eta": self.spectral_eta,
+            "n_layers": self.resolved_multilayer_dims()[2] if self.is_multilayer_hubbard else self.n_layers,
+            "J_perp": self.J_perp,
+            "V_perp": self.V_perp,
+            "V_intra": self.V_intra,
+            "delta_eps_inner": self.delta_eps_inner,
+            "layer_potentials": (
+                list(self.to_multilayer_hubbard_model().layer_potentials)
+                if self.is_multilayer_hubbard
+                else (list(self.layer_potentials) if self.layer_potentials is not None else None)
+            ),
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -1151,6 +1297,7 @@ class SpinModelSpec:
             "n_max", "n_bosons", "mu",
             "V_hyb", "eps_f", "U_bath", "hz_imp", "vacancy_sites", "impurity_site", "V_imp",
             "J_K", "J_H", "U_c", "t_f", "two_sz", "spectral_eta",
+            "n_layers", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "layer_potentials",
             "metadata",
         }
         kw: Dict[str, Any] = {}
@@ -1158,7 +1305,15 @@ class SpinModelSpec:
             key = (
                 "family"
                 if k == "model"
-                else ("D_aniso" if k == "D" else ("beta_bq" if k == "beta" else ("spectral_eta" if k == "eta" else k)))
+                else (
+                    "D_aniso"
+                    if k == "D"
+                    else (
+                        "beta_bq"
+                        if k == "beta"
+                        else ("spectral_eta" if k == "eta" else ("n_layers" if k == "layers" else k))
+                    )
+                )
             )
             if key in allowed and v is not None:
                 kw[key] = v
@@ -1195,7 +1350,10 @@ class SpinModelSpec:
             "beta_bq", "D_aniso", "mu",
             "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
             "J_K", "J_H", "U_c", "t_f",
+            "J_perp", "V_perp", "V_intra", "delta_eps_inner",
         ):
+            if p == "delta_eps_inner":
+                d["layer_potentials"] = None
             if p == "U" and (self.is_impurity or self.is_periodic_anderson) and "eps_f" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
                 d["eps_f"] = None
             if p == "h111":
@@ -1567,6 +1725,12 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         h_tab, _ = km.build_pauli_hamiltonian(penalty_weight=0.0)
         empty_p = PauliSumTable.from_terms(km.P, [])
         return h_tab, empty_p, km
+
+    if fam == "multilayer_hubbard_2d":
+        mm = spec.to_multilayer_hubbard_model()
+        _, h_tab = mm.physical_hamiltonian_pauli_table()
+        empty_p = PauliSumTable.from_terms(mm.P, [])
+        return h_tab, empty_p, mm
 
     if fam == "periodic_anderson_1d":
         pm = spec.to_periodic_anderson_model()
@@ -2067,6 +2231,31 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             tr_inv = bool(abs(spec.to_kondo_lattice_model().hz) <= 1e-14)
             tr_odd_norm = abs(spec.to_kondo_lattice_model().hz)
             kramers_guaranteed = bool(tr_inv and ((spec.to_kondo_lattice_model().n_sites + spec.to_kondo_lattice_model().n_elec) % 2 == 1))
+        elif spec.is_multilayer_hubbard:
+            mm_sym = spec.to_multilayer_hubbard_model()
+            sx_terms = []
+            sy_terms = []
+            sz_terms = []
+            nc_terms = []
+            for s_i in range(mm_sym.n_sites):
+                qu, qd = mm_sym.mode_index(s_i, 0), mm_sym.mode_index(s_i, 1)
+                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+                s_tot_norms[ch] = round(sn, 10)
+            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+            for ch in ("x", "y", "z"):
+                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+                _, pn = pauli_commutator_table(h_tab, par_tab)
+                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+            tr_inv = bool(abs(mm_sym.hz) <= 1e-14)
+            tr_odd_norm = abs(mm_sym.hz)
+            kramers_guaranteed = bool(tr_inv and (mm_sym.n_elec % 2 == 1))
         elif spec.is_periodic_anderson:
             norb_p = 2 * spec.resolved_n_sites()
             sx_terms = []
@@ -2146,6 +2335,19 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         if km_ana.bc == "periodic" and km_ana.n_elec < km_ana.n_sites and km_ana.n_elec % 2 == 0:
             geometry_warnings.append(
                 f"Periodic ring (L = {km_ana.n_sites}) with even doped conduction count N_c = {km_ana.n_elec} can exhibit open-shell +-k_F momentum degeneracy at weak J_K; cross-check against open boundaries."
+            )
+    if spec.is_multilayer_hubbard:
+        mm_ana = spec.to_multilayer_hubbard_model()
+        geometry_warnings.append(
+            f"On finite {mm_ana.lx}x{mm_ana.ly}x{mm_ana.n_layers} multilayer clusters (N_sites = {mm_ana.n_sites}, P = {mm_ana.P}), "
+            "4-point Wick-subtracted site-disjoint pair correlations P_perp^{conn}(r != r') (interlayer s_+-) and parallel-vs-perpendicular "
+            "intralayer bond correlations diagnose short-range pairing-channel competition and layer self-doping at T = 0; establishing "
+            "thermodynamic 2D BKT / 3D off-diagonal long-range order (ODLRO) requires finite-size scaling across larger planar L_x x L_y."
+        )
+        if mm_ana.lx == 2 and mm_ana.ly == 2:
+            geometry_warnings.append(
+                "On a 2x2 plane, every x-bond shares a corner site with every y-bond within the same layer; site-disjoint perpendicular "
+                "intralayer d_{x^2-y^2} bond pairs require L_x >= 3 and L_y >= 2 (e.g. 3x2x2, P = 24)."
             )
     if spec.is_periodic_anderson:
         pm_ana = spec.to_periodic_anderson_model()
@@ -2254,8 +2456,8 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
-                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
-                    if (spec.is_fermionic or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
+                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, multilayer Hubbard, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
+                    if (spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
                     else (
                         f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
                         if not pure_kitaev_bilinear
@@ -2268,15 +2470,19 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "eligible": bool(spec.to_kondo_lattice_model().sector_dimension <= MAX_KONDO_SECTOR_ED_DIM)
             if spec.is_kondo_lattice
             else (
-                bool(spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM)
-                if spec.is_periodic_anderson
+                bool(spec.to_multilayer_hubbard_model().sector_dimension <= MAX_MULTILAYER_SECTOR_ED_DIM)
+                if spec.is_multilayer_hubbard
+                else (
+                    bool(spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM)
+                    if spec.is_periodic_anderson
                 else (
                     bool(spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM)
                     if spec.is_impurity
                     else (
                         bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
                         if spec.is_fermionic
-                        else bool(p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20 and spec.Dm == (0.0, 0.0, 0.0) and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14 and abs(b_cub[0]) < 1e-14 and abs(b_cub[1]) < 1e-14))
+                            else bool(p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20 and spec.Dm == (0.0, 0.0, 0.0) and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14 and abs(b_cub[0]) < 1e-14 and abs(b_cub[1]) < 1e-14))
+                        )
                     )
                 )
             ),
@@ -2289,29 +2495,37 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 if spec.is_kondo_lattice
                 else (
                     (
-                        f"Canonical (N_up, N_dn) Periodic Anderson Kronecker Lanczos ED + continued-fraction spectral A_c(omega), A_f(omega) applies (L = {spec.resolved_n_sites()} cells, P = {p} modes, sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} <= {MAX_PAM_SECTOR_ED_DIM:,d})."
-                        if spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM
-                        else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} exceeds {MAX_PAM_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
+                        f"Real-symmetric Kronecker (N_up, N_down) Multilayer 2D Hubbard Lanczos ED + 4-point Wick-subtracted s_+- / d-wave pairing diagnostics applies ({spec.to_multilayer_hubbard_model().lx}x{spec.to_multilayer_hubbard_model().ly}x{spec.to_multilayer_hubbard_model().n_layers}, P = {p} modes, sector dim = {spec.to_multilayer_hubbard_model().sector_dimension:,d} <= {MAX_MULTILAYER_SECTOR_ED_DIM:,d})."
+                        if spec.to_multilayer_hubbard_model().sector_dimension <= MAX_MULTILAYER_SECTOR_ED_DIM
+                        else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_multilayer_hubbard_model().sector_dimension:,d} exceeds {MAX_MULTILAYER_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
                     )
-                    if spec.is_periodic_anderson
+                    if spec.is_multilayer_hubbard
                     else (
                         (
-                            f"Canonical sector-projected Anderson Impurity Lanczos ED + continued-fraction retarded Green's function G_f^R(omega+i*eta) applies (L = {spec.resolved_n_sites()}, P = {p} modes, sector dim = {spec.to_impurity_model().sector_dimension:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
-                            if spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM
-                            else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_impurity_model().sector_dimension:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
+                            f"Canonical (N_up, N_dn) Periodic Anderson Kronecker Lanczos ED + continued-fraction spectral A_c(omega), A_f(omega) applies (L = {spec.resolved_n_sites()} cells, P = {p} modes, sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} <= {MAX_PAM_SECTOR_ED_DIM:,d})."
+                            if spec.to_periodic_anderson_model().sector_dimension <= MAX_PAM_SECTOR_ED_DIM
+                            else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_periodic_anderson_model().sector_dimension:,d} exceeds {MAX_PAM_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
                         )
-                        if spec.is_impurity
+                        if spec.is_periodic_anderson
                         else (
                             (
-                                f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
-                                if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
-                                else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
+                                f"Canonical sector-projected Anderson Impurity Lanczos ED + continued-fraction retarded Green's function G_f^R(omega+i*eta) applies (L = {spec.resolved_n_sites()}, P = {p} modes, sector dim = {spec.to_impurity_model().sector_dimension:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
+                                if spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM
+                                else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_impurity_model().sector_dimension:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
                             )
-                            if spec.is_fermionic
+                            if spec.is_impurity
                             else (
-                                f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
-                                if (p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20))
-                                else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                                (
+                                    f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
+                                    if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
+                                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
+                                )
+                                if spec.is_fermionic
+                                else (
+                                    f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
+                                    if (p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20))
+                                    else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                                )
                             )
                         )
                     )
@@ -2325,7 +2539,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 if (spec.is_kondo_lattice and p <= 64)
                 else (
                     f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p} modes)."
-                    if ((spec.is_fermionic or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
+                    if ((spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
                     else (
                         f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
                         if (spec.family != "hyperhoneycomb_3d" and p <= 64)
@@ -2338,7 +2552,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
                 f"Standard Jordan-Wigner 2-site Fermionic/Hybrid DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes/qubits)."
-                if ((spec.is_fermionic or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
+                if ((spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
                 else (
                     f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
                     if (spec.family != "hyperhoneycomb_3d" and p <= 64)
@@ -2371,16 +2585,24 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 spec.to_kondo_lattice_model().sector_dimension
                 if spec.is_kondo_lattice
                 else (
-                    spec.to_periodic_anderson_model().sector_dimension
-                    if spec.is_periodic_anderson
+                    spec.to_multilayer_hubbard_model().sector_dimension
+                    if spec.is_multilayer_hubbard
                     else (
-                        spec.to_impurity_model().sector_dimension
-                        if spec.is_impurity
-                        else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                        spec.to_periodic_anderson_model().sector_dimension
+                        if spec.is_periodic_anderson
+                        else (
+                            spec.to_impurity_model().sector_dimension
+                            if spec.is_impurity
+                            else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                        )
                     )
                 )
             ),
-            "hole_doping": round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None,
+            "hole_doping": (
+                round(spec.to_multilayer_hubbard_model().hole_doping, 8)
+                if spec.is_multilayer_hubbard
+                else (round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None)
+            ),
             "hermitian_verified": True,
             "cpp_backend_available": HAS_CPP,
         },
@@ -2465,6 +2687,11 @@ def estimate_resources(
             s_dim = float(spec.to_kondo_lattice_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             scale = 0.08 if HAS_CPP else 1.2
+            est_time_s = 0.015 + scale * (s_dim / 65536.0)
+        elif spec.is_multilayer_hubbard:
+            s_dim = float(spec.to_multilayer_hubbard_model().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
+            scale = 0.08 if HAS_CPP else 0.45
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_periodic_anderson:
             s_dim = float(spec.to_periodic_anderson_model().sector_dimension)
@@ -2905,6 +3132,25 @@ def run_experiment(
             obs = _clean_json_scalars(raw_kl)
             cross_checks["f_local_moment_s2_exact"] = 0.75
             cross_checks["total_spin_s2"] = obs.get("total_spin_s2")
+        elif isinstance(native, MultilayerHubbardModel):
+            raw_ml = native.exact_sector_ed(
+                compute_gap=compute_gap,
+                use_cpp=use_cpp,
+                seed=seed,
+            )
+            backend_used = (
+                "cpp20_eigen_multilayer_hubbard_lanczos"
+                if (use_cpp and HAS_CPP and hasattr(_cpp, "MultilayerHubbardCpp"))
+                else "python_multilayer_kronecker_lanczos"
+            )
+            obs = _clean_json_scalars(raw_ml)
+            if obs.get("pair_spm_band_contrast_nonlocal_sum") is not None:
+                cross_checks["spm_band_identity_error"] = abs(
+                    float(obs["pair_spm_band_contrast_nonlocal_sum"])
+                    - 2.0 * float(obs["pair_interlayer_nonlocal_sum"])
+                )
+            if native.n_layers >= 3:
+                cross_checks["outer_layer_mirror_asymmetry"] = obs.get("outer_layer_mirror_asymmetry")
         elif isinstance(native, PeriodicAndersonChain):
             eta_kw = {"eta": float(spec.spectral_eta)} if spec.spectral_eta is not None else {}
             raw_pam = native.exact_sector_ed(
@@ -3156,6 +3402,20 @@ def run_experiment(
             )
             backend_used = str(raw_kl_c.get("backend", f"python_hybrid_{kl_m}"))
             obs = _clean_json_scalars(raw_kl_c)
+        elif isinstance(native, MultilayerHubbardModel):
+            ml_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
+            raw_ml_c = run_multilayer_hubbard_camps(
+                native,
+                method=ml_m,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=True,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            backend_used = str(raw_ml_c.get("backend", f"python_multilayer_{ml_m}"))
+            obs = _clean_json_scalars(raw_ml_c)
         elif isinstance(native, PeriodicAndersonChain):
             pam_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
             raw_pam_c = run_periodic_anderson_camps(
@@ -3492,15 +3752,19 @@ def run_experiment(
             "num_spins": p,
             "local_hilbert_dim": spec.local_hilbert_dim,
             "dimensions": (
-                [spec.l1, spec.l2, spec.l3]
-                if spec.family == "hyperhoneycomb_3d"
+                list(spec.resolved_multilayer_dims())
+                if spec.is_multilayer_hubbard
                 else (
-                    [spec.resolved_n_sites()]
-                    if spec.family in (
-                        "hubbard_1d", "tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d",
-                        "anderson_impurity_1d", "kondo_lattice_1d", "periodic_anderson_1d",
+                    [spec.l1, spec.l2, spec.l3]
+                    if spec.family == "hyperhoneycomb_3d"
+                    else (
+                        [spec.resolved_n_sites()]
+                        if spec.family in (
+                            "hubbard_1d", "tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d",
+                            "anderson_impurity_1d", "kondo_lattice_1d", "periodic_anderson_1d",
+                        )
+                        else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
                     )
-                    else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
                 )
             ),
             "bc_x": spec.bc_x,
@@ -3548,14 +3812,21 @@ def run_experiment(
                             if spec.is_periodic_anderson
                             else (
                                 [
-                                    "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
-                                    "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                                    "All multilayer pair correlations subtract exact 4-point Wick contractions G_up*G_dn so free-electron hopping vanishes identically (P^{conn} = 0 at U = J_perp = V_perp = 0), and non-local pairing metrics restrict to strictly site-disjoint 4-site bond pairs.",
+                                    "On finite L_x x L_y x n_layers bilayers and trilayers, interlayer vertical-rung singlet enhancement with negative interband P_{BA}^{conn} < 0 (s_+- wave) vs intralayer parallel/perpendicular sign reversal (d_{x^2-y^2} wave) and trilayer outer/inner self-doping diagnose T = 0 short-range pairing competition rather than thermodynamic ODLRO without planar L_x x L_y scaling.",
                                 ]
-                                if spec.is_fermionic
-                                else [
-                                    "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
-                                    "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
-                                ]
+                                if spec.is_multilayer_hubbard
+                                else (
+                                    [
+                                        "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
+                                        "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
+                                    ]
+                                    if spec.is_fermionic
+                                    else [
+                                        "Zero-temperature finite-cluster/cylinder results must not be equated directly with finite-temperature ordering transitions T_N(B) without thermal sampling.",
+                                        "Short-range plaquette correlations <W_p W_{p'}> or finite-size gap softening inside an ordered phase do not by themselves prove deconfined fractionalized excitations.",
+                                    ]
+                                )
                             )
                         )
                     )
@@ -3676,6 +3947,13 @@ def compare_solvers(
             "pair_rung_leg_cross_conn_sum": ob.get("pair_rung_leg_cross_conn_sum"),
             "d_wave_sign_reversal_verified": ob.get("d_wave_sign_reversal_verified"),
             "pair_triplet_pwave_conn_nonlocal_sum": ob.get("pair_triplet_pwave_conn_nonlocal_sum"),
+            "pair_interlayer_nonlocal_sum": ob.get("pair_interlayer_nonlocal_sum"),
+            "pair_interlayer_nonlocal_nn_mean": ob.get("pair_interlayer_nonlocal_nn_mean"),
+            "pair_interband_BA_conn": ob.get("pair_interband_BA_conn"),
+            "pair_intralayer_parallel_disjoint_mean": ob.get("pair_intralayer_parallel_disjoint_mean"),
+            "pair_intralayer_perp_disjoint_mean": ob.get("pair_intralayer_perp_disjoint_mean"),
+            "intralayer_d_wave_sign_reversal_verified": ob.get("intralayer_d_wave_sign_reversal_verified"),
+            "s_pm_sign_reversal_verified": ob.get("s_pm_sign_reversal_verified"),
             "dominant_pairing_candidate": ob.get("dominant_pairing_candidate"),
             "impurity_s2": ob.get("impurity_s2"),
             "impurity_bath_singlet_sum": ob.get("impurity_bath_singlet_sum"),
@@ -3919,6 +4197,48 @@ def scan_parameter(
                     seed=seed,
                 )
     elif (
+        base_spec.is_multilayer_hubbard
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "MultilayerHubbardCpp")
+        and param_name in ("t_perp", "J_perp", "U", "V_perp", "V_intra", "delta_eps_inner", "t", "t_prime", "hz")
+        and len(vals) >= 2
+    ):
+        mm_base = base_spec.to_multilayer_hubbard_model()
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+            if resolved_s in ("camps", "camps_u1", "mps"):
+                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                stm_batch_cache[s_name] = _cpp.MultilayerHubbardCpp.scan_parameter_stm(
+                    lx=mm_base.lx,
+                    ly=mm_base.ly,
+                    n_layers=mm_base.n_layers,
+                    periodic_x=mm_base.periodic_x,
+                    periodic_y=mm_base.periodic_y,
+                    param_name=param_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    base_t=mm_base.t,
+                    base_t_prime=mm_base.t_prime,
+                    base_t_perp=mm_base.t_perp,
+                    base_U=mm_base.U,
+                    base_J_perp=mm_base.J_perp,
+                    base_V_perp=mm_base.V_perp,
+                    base_V_intra=mm_base.V_intra,
+                    base_delta_eps_inner=mm_base.delta_eps_inner,
+                    base_layer_potentials=list(mm_base.layer_potentials),
+                    has_explicit_layer_potentials=bool(base_spec.layer_potentials is not None),
+                    base_hz=mm_base.hz,
+                    n_up=mm_base.n_up,
+                    n_down=mm_base.n_down,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    mode=cpp_m,
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    seed=seed,
+                )
+    elif (
         base_spec.is_periodic_anderson
         and use_cpp
         and HAS_CPP
@@ -3968,6 +4288,8 @@ def scan_parameter(
                     raw_stm_d = sp.to_kondo_lattice_model()._augment_postprocessed_observables(raw_stm_d)
                 elif sp.is_periodic_anderson:
                     raw_stm_d = sp.to_periodic_anderson_model()._augment_postprocessed_observables(raw_stm_d)
+                elif sp.is_multilayer_hubbard:
+                    raw_stm_d = sp.to_multilayer_hubbard_model()._augment_derived_diagnostics(raw_stm_d)
                 ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
                 var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None
@@ -4154,6 +4476,7 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
     function getScanMetrics() {{
       const sp = PAYLOAD.spec || PAYLOAD.base_spec || {{}};
       const isFermion = sp.family === "hubbard_1d" || sp.family === "hubbard_2d" || sp.family === "tv_chain_1d";
+      const isMultilayer = sp.family === "multilayer_hubbard_2d";
       const isSpin1 = sp.family === "spin1_haldane_chain";
       const isBoson = sp.family === "bose_hubbard_1d";
       const isImpurity = sp.family === "anderson_impurity_1d";
@@ -4189,6 +4512,16 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
             {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
           ];
         }}
+        if (isMultilayer) {{
+          return [
+            {{ key: "pair_interlayer_nonlocal_nn_mean", label: "Interlayer s_± Pair P_⊥^conn(1)" }},
+            {{ key: "pair_interband_BA_conn", label: "Interband Pair P_BA^conn (<0 = s_±)" }},
+            {{ key: "pair_intralayer_perp_disjoint_mean", label: "Intralayer d-Wave Cross P_⊥,intra" }},
+            {{ key: "interlayer_spin_dot_mean", label: "Interlayer Singlet ⟨S_0·S_1⟩" }},
+            {{ key: "spin_gap", label: "Spin Gap Δ_s" }},
+            {{ key: "energy_per_spin", label: "Energy E/P" }}
+          ];
+        }}
         if (sp.family === "hubbard_2d") {{
           return [
             {{ key: "pair_rung_singlet_conn_nonlocal_sum", label: "Rung Singlet Σ P_rung^conn" }},
@@ -4199,7 +4532,16 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
             {{ key: "half_cut_entropy", label: "Half-Cut S_EE" }}
           ];
         }}
-        if (isFermion) {{
+        if (isMultilayer) {{
+        return [
+          {{ key: "pair_interlayer_profile_conn", label: "Interlayer Pair P_⊥^conn(R_xy)" }},
+          {{ key: "pair_intralayer_parallel_profile_conn", label: "Intralayer Parallel P_∥^conn(R)" }},
+          {{ key: "pair_intralayer_perp_profile_conn", label: "Intralayer Cross P_x↔y^conn(R)" }},
+          {{ key: "layer_occupancies", label: "Layer Density ⟨n_ℓ⟩" }},
+          {{ key: "bars", label: "Solver Entanglement S_EE" }}
+        ];
+      }}
+      if (isFermion) {{
           return [
             {{ key: "pair_susc", label: "Nonlocal Pair Susc. S_pair^conn" }},
             {{ key: "energy_per_spin", label: "Energy E/P" }},
@@ -4265,8 +4607,27 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           {{ key: "bars", label: "Solver Observables" }}
         ];
       }}
+      if (isMultilayer) {{
+        return [
+          {{ key: "pair_interlayer_profile_conn", label: "Interlayer Pair P_⊥^conn(R_xy)" }},
+          {{ key: "pair_intralayer_parallel_profile_conn", label: "Intralayer Parallel P_∥^conn(R)" }},
+          {{ key: "pair_intralayer_perp_profile_conn", label: "Intralayer Cross P_x↔y^conn(R)" }},
+          {{ key: "layer_occupancies", label: "Layer Density ⟨n_ℓ⟩" }},
+          {{ key: "bars", label: "Solver Entanglement S_EE" }}
+        ];
+      }}
       if (isFermion) {{
         const tabs = [];
+        if (isMultilayer) {{
+          return [
+            {{ key: "pair_interlayer_nonlocal_nn_mean", label: "Interlayer s_± Pair P_⊥^conn(1)" }},
+            {{ key: "pair_interband_BA_conn", label: "Interband Pair P_BA^conn (<0 = s_±)" }},
+            {{ key: "pair_intralayer_perp_disjoint_mean", label: "Intralayer d-Wave Cross P_⊥,intra" }},
+            {{ key: "interlayer_spin_dot_mean", label: "Interlayer Singlet ⟨S_0·S_1⟩" }},
+            {{ key: "spin_gap", label: "Spin Gap Δ_s" }},
+            {{ key: "energy_per_spin", label: "Energy E/P" }}
+          ];
+        }}
         if (sp.family === "hubbard_2d") {{
           tabs.push({{ key: "pair_rung_singlet_conn", label: "Rung Singlet Pair P_rung^conn(r)" }});
           tabs.push({{ key: "pair_rung_leg_cross_conn", label: "Rung-Leg Cross P_rl^conn(r)" }});
@@ -4449,10 +4810,13 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         const isFreqTab = curMetricKey === "spectral_A_imp" || curMetricKey === "greens_re_imp" || curMetricKey === "greens_im_imp";
         const isBlockTab = curMetricKey === "block_s2_profile" || curMetricKey === "block_sz2_profile";
         const isCloudTab = curMetricKey === "cumulative_screening_s2" || curMetricKey === "impurity_spin_corr";
-        const isSiteTab = curMetricKey === "edge_polarized_sz_profile" || curMetricKey === "local_s2_profile";
+        const isSiteTab = curMetricKey === "edge_polarized_sz_profile" || curMetricKey === "local_s2_profile" || curMetricKey === "layer_occupancies";
+        const isMultilayerPairTab = curMetricKey === "pair_interlayer_profile_conn" || curMetricKey === "pair_intralayer_parallel_profile_conn" || curMetricKey === "pair_intralayer_perp_profile_conn";
         const distKey = isFreqTab
           ? "omega_grid"
-          : (isBlockTab
+          : (isMultilayerPairTab
+              ? (curMetricKey === "pair_interlayer_profile_conn" ? "interlayer_pair_distances" : (curMetricKey === "pair_intralayer_parallel_profile_conn" ? "intralayer_parallel_distances" : "intralayer_perp_distances"))
+              : (isBlockTab
               ? "block_lengths"
               : (isCloudTab
                   ? "distances"
@@ -4464,7 +4828,7 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
                               ? "leg_pair_distances"
                               : ((curMetricKey === "string_order_corr" || curMetricKey === "staggered_zz_corr" || curMetricKey === "spin_dot_corr" || curMetricKey === "one_body_corr" || (PAYLOAD.spec?.family === "bose_hubbard_1d" && curMetricKey === "density_corr_conn"))
                                   ? "distances"
-                                  : "pair_distances"))))));
+                                  : "pair_distances")))))));
         let refOverlayAdded = false;
         Object.entries(runMap).forEach(([sName, rObj], si) => {{
           if (!rObj || rObj.eligible === false) return;

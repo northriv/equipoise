@@ -1,6 +1,6 @@
 ---
 name: equipoise-spin-lab
-description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2, correlated 1D/2D fermionic, d = 3 Spin-1 Haldane / AKLT SPT, and d = n_max + 1 1D Bose-Hubbard / Bosonization lattice Hamiltonians (Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D spinful Hubbard, 2-leg ladder / 2D cylinder Hubbard d-wave-like pairing diagnostics, 1D spinless t-V chain, 1D Spin-1 bilinear-biquadratic Haldane / AKLT chain, and 1D extended Bose-Hubbard quasi-BEC / Mott / Tomonaga-Luttinger K_LL chain) using Equipoise via MCP tools or the standalone equipoise CLI. Use whenever the user asks to study spin liquids, Kitaev magnets, alpha-RuCl3 / Na2IrO3 models, plaquette flux [H, W_p], Hubbard / t-V s-wave or repulsive ladder d-wave-like pairing correlations P_conn(r), Spin-1 Haldane gaps / AKLT VBS states / string order O_str^z, Bose-Hubbard Superfluid-Mott transitions / Penrose-Onsager condensate fraction f_cond / Tomonaga-Luttinger K_LL / bosonization, ED vs CAMPS vs MPS vs QMC comparisons, magnetic phase diagrams, or parameter scans.
+description: Construct, analyze, solve, cross-validate, and visualize frustrated quantum spin-1/2, correlated 1D/2D/multilayer fermionic, quantum impurity / Kondo lattice / Periodic Anderson heavy-fermion, d = 3 Spin-1 Haldane / AKLT SPT, and d = n_max + 1 1D Bose-Hubbard / Bosonization lattice Hamiltonians (15 model families including Kitaev honeycomb, Kitaev-Heisenberg, J-K-Gamma-J3 with magnetic fields, 2D Toric Code, 1D XYZ+DM chain, 3D hyperhoneycomb, 1D/2D Hubbard, Bilayer & Trilayer 2D Multilayer Hubbard / Hubbard-Heisenberg superconductivity, 1D spinless t-V chain, Single-Impurity Anderson / Kondo, 1D Kondo-Heisenberg Lattice, 1D Periodic Anderson, 1D Spin-1 Haldane / AKLT chain, and 1D extended Bose-Hubbard chain) using Equipoise via MCP tools or the standalone equipoise CLI.
 ---
 
 # Equipoise Agentic Quantum Spin Laboratory
@@ -10,7 +10,7 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
 ## Dual Execution Modes (MCP Server OR Standalone CLI)
 
 1. **MCP Tools (`equipoise_spin_lab` server)**:
-   - `list_models` — list all 11 supported model families (`d = 2` spin-1/2, correlated fermions, `d = 3` Spin-1 Haldane / AKLT, and `d = n_max + 1` 1D Bose–Hubbard / Bosonization), operator conventions, and native solver domains.
+   - `list_models` — list all 15 supported model families (`d = 2` spin-1/2, correlated 1D/2D & multilayer Hubbard fermions, Anderson impurity, Kondo–Heisenberg lattice & Periodic Anderson heavy fermions, `d = 3` Spin-1 Haldane / AKLT, and `d = n_max + 1` 1D Bose–Hubbard / Bosonization), operator conventions, and native solver domains.
    - `analyze_model` — evaluate exact symbolic Pauli commutators (`||[H, W_p]||_HS`, `[H, S_tot]`, time-reversal `Theta`, Kramers doublets, 4-sublattice Klein duals), Spin-1 SPT symmetries (`Z_2 x Z_2` dihedral $\pi$ rotations, AKLT integrability), or Bosonic $U(1)_N$ / analytical Bethe-ansatz & Bogoliubov bosonization diagnostics, finite-size geometry warnings, and solver eligibility in polynomial time.
    - `estimate_resources` — estimate RAM (MiB) and runtime (s) before launching a calculation.
    - `run_experiment` — run `'auto'`, `'ed'` (`'fermionic_ed'` / `'spin1_ed'` / `'bose_ed'`), `'camps'` (`'fermionic_camps'` / `'cagmps'` / `'fermionic_camps_u1'`), `'mps'` (`'fermionic_mps'` / `'spin1_mps'` / `'bose_mps'`), `'aklt_exact'`, `'free_majorana'`, `'majorana_qmc'`, or `'stabilizer'` with a deterministic `ValidationCertificate` and optional `json_out` / `html_out`.
@@ -31,6 +31,8 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
    python3 -m equipoise scan --model spin1_haldane_chain --sites 16 --boundary open --param D --values=-0.8,-0.2,0.0,0.5,1.4,2.0 --solvers mps --chi 36 --no-gap --html-out spin1_d_scan.html
    python3 -m equipoise scan --model bose_hubbard_1d --sites 20 --n-max 1 --boundary torus --param V --values=-1.0,-0.5,0.0,1.0,1.5,2.0,4.0 --solvers ed --no-gap --html-out bosonization_kll.html
    python3 -m equipoise scan --model bose_hubbard_1d --sites 20 --n-max 3 --boundary open --param U --values=0.5,1.5,2.5,3.4,5.0,8.0 --solvers mps --chi 36 --no-gap --html-out bose_sf_mott.html
+   python3 -m equipoise scan --model kondo_lattice_1d --sites 6 --boundary open --J-H 0.5 --param J_K --values=0.25,1.25,3.5 --solvers ed --html-out kondo_doniach.html
+   python3 -m equipoise scan --model multilayer_hubbard_2d --l1 3 --l2 2 --layers 2 --t 1.0 --t-perp 0.5 --U 8.0 --n-up 4 --n-down 4 --param J_perp --values=0.0,0.3,0.6,1.0,1.5 --solvers ed --html-out bilayer_spm.html
    ```
 
 ## Standard 4-Stage Scientific Workflow

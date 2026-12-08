@@ -104,6 +104,11 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--t-f", dest="t_f", type=float, default=None, help="Direct f-orbital hopping t_f for periodic_anderson_1d")
     p.add_argument("--two-sz", dest="two_sz", type=int, default=None, help="Integer 2*S_tot^z spin sector (supports half-integer S_tot^z via odd two_sz) for kondo_lattice_1d")
     p.add_argument("--eta", "--spectral-eta", dest="spectral_eta", type=float, default=None, help="Lorentzian spectral broadening eta for anderson_impurity_1d / periodic_anderson_1d (default 0.12)")
+    p.add_argument("--layers", "--n-layers", dest="n_layers", type=int, default=None, help="Vertical layer count L_z (2 = bilayer, 3 = trilayer) for multilayer_hubbard_2d")
+    p.add_argument("--J-perp", dest="J_perp", type=float, default=None, help="Interlayer vertical Heisenberg superexchange J_perp in J_perp S_{r,l}.S_{r,l+1} for multilayer_hubbard_2d")
+    p.add_argument("--V-perp", dest="V_perp", type=float, default=None, help="Interlayer vertical density repulsion V_perp in V_perp n_{r,l} n_{r,l+1} for multilayer_hubbard_2d")
+    p.add_argument("--V-intra", dest="V_intra", type=float, default=None, help="Intralayer nearest-neighbor density repulsion V_intra for multilayer_hubbard_2d")
+    p.add_argument("--delta-eps-inner", dest="delta_eps_inner", type=float, default=None, help="Inner-plane vs outer-plane potential offset delta_eps_inner = eps_IP - eps_OP for trilayer+ multilayer_hubbard_2d")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -171,6 +176,11 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "t_f": args.t_f,
         "two_sz": args.two_sz,
         "spectral_eta": args.spectral_eta,
+        "n_layers": args.n_layers,
+        "J_perp": args.J_perp,
+        "V_perp": args.V_perp,
+        "V_intra": args.V_intra,
+        "delta_eps_inner": args.delta_eps_inner,
         "hz": args.hz,
         "hx": args.hx,
     }
@@ -313,7 +323,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  Boson U(1)_N & Bosonization : d={loc_d} (n_max={hs.get('n_max')})  |  N_bosons={hs.get('n_bosons')} (n={hs.get('filling')})  |  "
                     f"sector dim={hs.get('canonical_sector_dim')}  |  MPO D_H={hs.get('mpo_max_bond_dim')}  |  K_LL(analytic)={ab.get('luttinger_K_analytic')}"
                 )
-            if spec.is_fermionic:
+            if spec.is_fermionic or spec.is_multilayer_hubbard:
                 print(
                     f"  Fermion Z2^F / U(1)_N       : parity={sy.get('global_fermion_parity_conserved')}  |  "
                     f"U(1)_N={sy.get('u1_charge_conserved')}  |  sector dim={hs.get('canonical_sector_dim')}  |  "
@@ -391,6 +401,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "pair_swave_conn_nonlocal_sum",
                 "pair_bond_singlet_conn_nonlocal_sum",
                 "pair_triplet_pwave_conn_nonlocal_sum",
+                "pair_interlayer_nonlocal_sum",
+                "pair_interlayer_nonlocal_nn_mean",
+                "pair_interband_BA_conn",
+                "pair_intralayer_parallel_disjoint_mean",
+                "pair_intralayer_perp_disjoint_mean",
             ):
                 if pk == "pair_bond_singlet_conn_nonlocal_sum" and ob.get("pair_rung_singlet_conn_nonlocal_sum") is not None:
                     continue
@@ -398,6 +413,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  {pk:35s} = {ob[pk]:+.6f}")
             if ob.get("d_wave_sign_reversal_verified") is not None:
                 print(f"  d-wave sign rev.= {ob['d_wave_sign_reversal_verified']}")
+            if ob.get("intralayer_d_wave_sign_reversal_verified") is not None:
+                print(
+                    f"  Multilayer pair = intralayer_d_wave={ob['intralayer_d_wave_sign_reversal_verified']}  |  "
+                    f"interlayer_s_pm={ob.get('s_pm_sign_reversal_verified')}  |  layers=<n>={ob.get('layer_occupancies')}"
+                )
             if ob.get("dominant_pairing_candidate"):
                 print(f"  Dominant channel= {ob['dominant_pairing_candidate']}")
             if ob.get("spin_gap") is not None:
@@ -513,7 +533,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
                 w_str = f"{ob['mean_flux']:+.4f}" if isinstance(ob.get("mean_flux"), (int, float)) else "N/A"
                 g_str = f"{ob['gap']:.4f}" if isinstance(ob.get("gap"), (int, float)) else "N/A"
-                if spec.is_fermionic:
+                if spec.is_multilayer_hubbard:
+                    pp = ob.get("pair_interlayer_nonlocal_nn_mean")
+                    pba = ob.get("pair_interband_BA_conn")
+                    pxy = ob.get("pair_intralayer_perp_disjoint_mean")
+                    print(
+                        f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                        f"P_perp(1) = {pp if pp is not None else 0.0:+.5f} | P_BA = {pba if pba is not None else 0.0:+.5f} | "
+                        f"P_intra_xy = {pxy if pxy is not None else 0.0:+.5f} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                    )
+                elif spec.is_fermionic:
                     if spec.family == "hubbard_2d":
                         pr_c = ob.get("pair_rung_singlet_conn_nonlocal_sum")
                         prl_c = ob.get("pair_rung_leg_cross_conn_sum")
