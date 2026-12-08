@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equipoise — 2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      --background: #0b1120;
+      --foreground: #e2e8f0;
+      --muted-foreground: #94a3b8;
+      --card: #111827;
+      --card-border: rgba(148, 163, 184, 0.22);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #38bdf8;
+      --chart-2: #fbbf24;
+      --chart-3: #34d399;
+      --chart-4: #f43f5e;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    html.light {
+      --background: #f8fafc;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --card: #ffffff;
+      --card-border: rgba(15, 23, 42, 0.15);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #0284c7;
+      --chart-2: #d97706;
+      --chart-3: #059669;
+      --chart-4: #e11d48;
+    }
+    body { margin: 0; padding: 0; background: var(--background); color: var(--foreground); }
+    button, select, input {
+      font: inherit;
+      color: inherit;
+    }
+    button, select {
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 0.25rem;
+      background: rgba(148, 163, 184, 0.16);
+    }
+    p { margin: 0; }
+    .eq-shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 28px; }
+    .eq-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 14px;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .eq-nav a {
+      text-decoration: none; color: var(--muted-foreground);
+      padding: 4px 9px; border-radius: 6px; border: 1px solid var(--card-border);
+      background: var(--card); font-weight: 500;
+    }
+    .eq-nav a:hover { color: var(--foreground); }
+    .eq-nav a.active {
+      background: var(--primary); color: var(--primary-foreground); border-color: var(--primary);
+    }
+    .eq-header { margin-bottom: 12px; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header p { margin: 0; font-size: 12.5px; color: var(--muted-foreground); }
+    .eq-panel {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .eq-theme-btn {
+      font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px;
+      background: var(--card); border: 1px solid var(--card-border); color: var(--foreground);
+    }
+
+    /* Utility classes used by the interactive widgets */
+    .p-0 { padding: 0; }
+    .m-0 { margin: 0; }
+    .ml-1 { margin-left: 0.25rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pt-1\.5 { padding-top: 0.375rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .space-y-0\.5 > * + * { margin-top: 0.125rem; }
+    .space-y-1 > * + * { margin-top: 0.25rem; }
+    .space-y-1\.5 > * + * { margin-top: 0.375rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; }
+    .space-y-2\.5 > * + * { margin-top: 0.625rem; }
+    .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
+    .inline-block { display: inline-block; }
+    .block { display: block; }
+    .hidden { display: none !important; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .justify-between { justify-content: space-between; }
+    .gap-1 { gap: 0.25rem; }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-2\.5 { gap: 0.625rem; }
+    .gap-3 { gap: 0.75rem; }
+    .grid { display: grid; }
+    .grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+    .col-span-4 { grid-column: span 4 / span 4; }
+    .col-span-5 { grid-column: span 5 / span 5; }
+    .col-span-7 { grid-column: span 7 / span 7; }
+    .col-span-8 { grid-column: span 8 / span 8; }
+    @media (max-width: 760px) {
+      .col-span-4, .col-span-5, .col-span-7, .col-span-8 { grid-column: span 12 / span 12; }
+    }
+    .relative { position: relative; }
+    .w-full { width: 100%; }
+    .w-24 { width: 6rem; }
+    .w-2\.5 { width: 0.625rem; }
+    .h-2\.5 { height: 0.625rem; }
+    .h-0\.5 { height: 0.125rem; }
+    .min-w-\[86px\] { min-width: 86px; }
+    .text-xs { font-size: 0.75rem; line-height: 1rem; }
+    .text-\[11px\] { font-size: 11px; line-height: 1.35; }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .leading-snug { line-height: 1.375; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .antialiased { -webkit-font-smoothing: antialiased; }
+    .select-none { user-select: none; -webkit-user-select: none; }
+    .rounded { border-radius: 0.3rem; }
+    .rounded-sm { border-radius: 0.15rem; }
+    .rounded-full { border-radius: 9999px; }
+    .border { border: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-current { border-color: currentColor; }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-transparent { background-color: transparent; }
+    .bg-\[var\(--card\)\] { background-color: var(--card); }
+    .bg-\[var\(--primary\)\] { background-color: var(--primary); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--primary-foreground\)\] { color: var(--primary-foreground); }
+    .hover\:text-\[var\(--foreground\)\]:hover { color: var(--foreground); }
+    .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
+    .cursor-pointer { cursor: pointer; }
+    .cursor-crosshair { cursor: crosshair; }
+    .cursor-grab { cursor: grab; }
+    .active\:cursor-grabbing:active { cursor: grabbing; }
+  </style>
+
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem("equipoise-theme");
+        var light = saved ? (saved === "light") : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (light) document.documentElement.classList.add("light");
+      } catch (e) {}
+    })();
+    function toggleEquipoiseTheme() {
+      var isLight = document.documentElement.classList.toggle("light");
+      try { localStorage.setItem("equipoise-theme", isLight ? "light" : "dark"); } catch (e) {}
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = isLight ? "☾ Dark" : "☀ Light";
+      window.dispatchEvent(new Event("themechange"));
+    }
+    window.addEventListener("DOMContentLoaded", function() {
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
+    });
+  </script>
+</head>
+<body class="antialiased select-none">
+  <div class="eq-shell">
+    <div class="eq-topbar">
+      <nav class="eq-nav">
+        <a href="./kitaev_explorer.html" class="">1. Topological & Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html" class="">2. QMC & Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html" class="active">3. 2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="">4. 3D Hyperhoneycomb QMC</a>
+        <a href="./kitaev_jkh_3d_explorer.html" class="">5. 3D (J, K, h_[111]) Phase Diagram</a>
+      </nav>
+      <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+    </div>
+    <div class="eq-header">
+      <h1>2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</h1>
+      <p>56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
+    </div>
+    <div class="eq-panel">
+      <div class="py-2 space-y-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
+      <div class="flex items-center gap-1.5" id="tabs">
+        <button data-mode="cv" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">C_v(T) Scaling</button>
+        <button data-mode="sw" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">S/ln2 &amp; ⟨W_p⟩</button>
+        <button data-mode="chi" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">χ_W(T) 2D vs 3D</button>
+        <button data-mode="swap" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Swap (56T)</button>
+      </div>
+      <div class="flex items-center gap-2">
+        <label class="flex items-center gap-1.5 text-[var(--muted-foreground)] cursor-pointer">
+          <input id="show3d" type="checkbox" checked class="accent-[var(--primary)]" />
+          <span>3D L=6 (P=864) ref</span>
+        </label>
+        <span class="text-[var(--muted-foreground)]">|</span>
+        <span class="font-mono tabular-nums text-[var(--muted-foreground)]">N_T=56 · 34.4M MC steps · min swap 52%</span>
+      </div>
+    </div>
+
+    <div class="relative w-full">
+      <canvas id="plot" class="w-full block cursor-crosshair" height="340"></canvas>
+    </div>
+
+    <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--card-border)] text-xs">
+      <div id="readout" class="font-mono tabular-nums text-[var(--foreground)] truncate"></div>
+      <div class="flex items-center gap-3 font-mono tabular-nums text-[var(--muted-foreground)]">
+        <span class="inline-flex items-center gap-1"><span class="w-2.5 h-0.5 inline-block" style="background:#94a3b8"></span>8² (4k sw)</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2.5 h-0.5 inline-block" style="background:#0ea5e9"></span>10² (1.5k sw)</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2.5 h-0.5 inline-block" style="background:#6366f1"></span>12² (600 sw)</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2.5 h-0.5 inline-block" style="background:#d97706"></span>16² (450 sw)</span>
+        <span class="inline-flex items-center gap-1"><span class="w-2.5 h-0.5 inline-block" style="background:#e11d48"></span>3D 6³</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DATA = {"t2":[0.014,0.01618,0.01871,0.02163,0.025,0.02654,0.02817,0.02991,0.03175,0.0337,0.03577,0.03798,0.04031,0.04279,0.04543,0.04822,0.05119,0.05434,0.05769,0.06124,0.06501,0.06901,0.07325,0.07776,0.08255,0.08763,0.09302,0.09875,0.10482,0.11127,0.11812,0.12539,0.13311,0.1413,0.15,0.18059,0.21743,0.26177,0.31516,0.37944,0.45683,0.55,0.66581,0.806,0.97571,1.18116,1.42986,1.73093,2.0954,2.53661,3.07072,3.71729,4.5,7.86222,13.73657,24.0],"r2":[{"L":8,"P":128,"sw":4000,"th":800,"ms":3200,"co":65,"mc":14560000,"eig":14560224,"s":85.331,"cv":[0.0043,0.0033,0.0048,0.0128,0.0435,0.0625,0.0925,0.13,0.182,0.2447,0.2692,0.2813,0.293,0.3123,0.3063,0.2862,0.2763,0.2693,0.262,0.2593,0.2377,0.2111,0.2008,0.1917,0.1857,0.1586,0.1468,0.1286,0.1186,0.1129,0.0967,0.0895,0.0816,0.0742,0.0675,0.0535,0.0491,0.0472,0.0489,0.0543,0.0626,0.0742,0.0896,0.1083,0.1276,0.1439,0.1528,0.1516,0.1404,0.1218,0.0998,0.078,0.0588,0.0224,0.0077,0.0026],"cve":[0.0001,0.0001,0.0018,0.0045,0.0086,0.0098,0.0099,0.0096,0.012,0.0125,0.0101,0.0097,0.0154,0.0104,0.0072,0.0095,0.0107,0.0067,0.0099,0.0098,0.0051,0.007,0.0043,0.0038,0.0038,0.0043,0.0027,0.0025,0.0022,0.0018,0.0015,0.0023,0.0014,0.0016,0.0016,0.0008,0.0003,0.0005,0.0002,0.0002,0.0001,0.0001,0.0001,0.0001,0.0001,0.0001,0.0001,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"st":[-0.0006,0.0002,0.0011,0.0029,0.0088,0.0134,0.02,0.0296,0.0431,0.0615,0.0836,0.1073,0.1321,0.1581,0.1848,0.2103,0.2346,0.2581,0.2809,0.3034,0.3248,0.3442,0.3619,0.3788,0.3951,0.4099,0.4231,0.4349,0.4456,0.4556,0.4646,0.4726,0.48,0.4867,0.4928,0.509,0.5227,0.5356,0.5485,0.5623,0.5779,0.5962,0.6188,0.6461,0.6786,0.716,0.7569,0.7989,0.8391,0.8753,0.9058,0.9303,0.9492,0.9818,0.994,0.9981],"w":[1.0,1.0,0.9999,0.9994,0.9966,0.9946,0.9907,0.9852,0.976,0.9602,0.9453,0.9264,0.9058,0.8827,0.8522,0.8249,0.7956,0.7683,0.7352,0.7004,0.6618,0.6295,0.5962,0.5654,0.5266,0.4961,0.4668,0.434,0.4094,0.3842,0.3603,0.336,0.3132,0.2912,0.2747,0.2172,0.1773,0.1396,0.1094,0.0828,0.0624,0.0423,0.0261,0.0159,0.0046,0.0001,-0.005,-0.0067,-0.0067,-0.0066,-0.0068,-0.0068,-0.0067,-0.0067,-0.0064,-0.0064],"chi":[0.0,0.0,0.0,0.002,0.013,0.022,0.036,0.058,0.092,0.143,0.18,0.219,0.264,0.329,0.377,0.408,0.455,0.514,0.574,0.661,0.703,0.716,0.779,0.857,0.958,0.936,0.978,0.99,1.03,1.092,1.052,1.078,1.099,1.089,1.066,1.028,1.085,1.053,1.011,1.026,1.026,0.995,0.966,1.005,1.007,1.018,1.012,1.015,1.022,1.023,1.024,1.027,1.028,1.027,1.03,1.03],"swp":[0.96,0.96,0.954,0.931,0.964,0.934,0.917,0.875,0.815,0.824,0.812,0.808,0.806,0.768,0.8,0.787,0.812,0.797,0.795,0.805,0.838,0.839,0.839,0.816,0.84,0.852,0.87,0.877,0.887,0.904,0.881,0.896,0.909,0.912,0.766,0.81,0.841,0.885,0.879,0.909,0.91,0.931,0.953,0.965,0.98,0.989,0.994,0.998,1.0,1.0,0.999,1.0,1.0,1.0,1.0]},{"L":10,"P":200,"sw":1500,"th":300,"ms":1200,"co":101,"mc":8484000,"eig":8484224,"s":127.726,"cv":[0.0,0.0,0.0,0.0129,0.0289,0.0588,0.0916,0.1279,0.1917,0.2556,0.2603,0.2955,0.3382,0.3109,0.2794,0.2879,0.2887,0.2722,0.287,0.252,0.2254,0.2266,0.2195,0.1935,0.1748,0.1552,0.1497,0.1211,0.1159,0.104,0.0971,0.0855,0.0819,0.0719,0.0677,0.0535,0.0489,0.0473,0.0498,0.0545,0.0622,0.0741,0.0899,0.1085,0.1278,0.144,0.1529,0.1517,0.1404,0.1218,0.0998,0.078,0.0588,0.0224,0.0077,0.0026],"cve":[0.0,0.0,0.0,0.0058,0.0074,0.0116,0.0183,0.0183,0.0128,0.0279,0.0276,0.0266,0.0211,0.0235,0.0182,0.0172,0.0105,0.0135,0.0187,0.0098,0.011,0.0114,0.0093,0.0096,0.0061,0.0053,0.0041,0.0034,0.0053,0.0044,0.0041,0.0025,0.0024,0.0017,0.0022,0.0017,0.0008,0.0006,0.0005,0.0004,0.0002,0.0002,0.0002,0.0001,0.0001,0.0001,0.0001,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"st":[-0.0019,-0.0019,-0.0019,-0.0005,0.0039,0.0076,0.0141,0.0236,0.0373,0.0566,0.0788,0.1028,0.1301,0.158,0.1835,0.2079,0.2327,0.2569,0.281,0.3042,0.3248,0.3443,0.3635,0.3813,0.3971,0.4114,0.4245,0.4362,0.4464,0.4559,0.4645,0.4724,0.4796,0.4862,0.4922,0.5085,0.5222,0.5351,0.5481,0.562,0.5777,0.5959,0.6185,0.6459,0.6784,0.7159,0.7568,0.7988,0.8391,0.8753,0.9058,0.9303,0.9492,0.9818,0.994,0.9981],"w":[1.0,1.0,1.0,0.9993,0.9979,0.9953,0.9921,0.9872,0.9776,0.9632,0.9513,0.9342,0.9066,0.88,0.8525,0.8269,0.7937,0.7633,0.7322,0.6941,0.664,0.631,0.598,0.5734,0.5367,0.4964,0.4688,0.4406,0.4076,0.3773,0.3553,0.3315,0.312,0.294,0.2721,0.2191,0.1734,0.1396,0.1048,0.0827,0.0621,0.0479,0.0353,0.0254,0.0175,0.0109,0.0067,0.0049,0.0038,0.003,0.0025,0.0022,0.0026,0.0026,0.0026,0.0026],"chi":[0.0,0.0,0.0,0.003,0.008,0.019,0.032,0.048,0.083,0.126,0.149,0.196,0.282,0.314,0.337,0.407,0.477,0.527,0.617,0.635,0.663,0.765,0.868,0.845,0.889,0.909,1.007,0.921,0.999,1.019,1.06,1.041,1.107,1.084,1.054,1.066,1.103,1.077,1.094,1.044,0.942,0.958,1.037,1.052,1.012,1.051,1.034,1.021,1.021,1.024,1.023,1.025,1.024,1.024,1.023,1.023],"swp":[1.0,1.0,0.983,0.96,0.94,0.926,0.89,0.833,0.75,0.813,0.763,0.712,0.73,0.726,0.723,0.746,0.777,0.749,0.76,0.766,0.823,0.776,0.823,0.813,0.83,0.826,0.817,0.829,0.87,0.87,0.897,0.863,0.877,0.886,0.663,0.762,0.803,0.816,0.883,0.873,0.917,0.903,0.933,0.96,0.963,0.99,0.997,0.997,0.997,1.0,1.0,1.0,1.0,1.0,1.0]},{"L":12,"P":288,"sw":600,"th":120,"ms":480,"co":145,"mc":4872000,"eig":4872224,"s":187.385,"cv":[0.0,0.0,0.0,0.0129,0.0263,0.0394,0.0606,0.1188,0.1603,0.1949,0.2676,0.284,0.2919,0.2828,0.2871,0.2865,0.3028,0.2815,0.2689,0.2622,0.2352,0.2244,0.1988,0.2049,0.1533,0.1621,0.1372,0.1255,0.1221,0.0998,0.0963,0.0797,0.0715,0.0723,0.0721,0.0555,0.0509,0.0472,0.0481,0.0555,0.0633,0.0745,0.0899,0.1082,0.1277,0.1438,0.1528,0.1516,0.1404,0.1218,0.0998,0.078,0.0588,0.0224,0.0077,0.0026],"cve":[0.0,0.0,0.0,0.0058,0.0088,0.0096,0.0136,0.0178,0.014,0.0317,0.0324,0.0305,0.0376,0.0248,0.0259,0.0222,0.036,0.0292,0.0147,0.0198,0.0188,0.0133,0.0113,0.0159,0.0134,0.0112,0.0126,0.0082,0.008,0.0059,0.005,0.0038,0.0033,0.0032,0.0032,0.0016,0.0012,0.0011,0.0003,0.0006,0.0003,0.0003,0.0004,0.0002,0.0002,0.0001,0.0001,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"st":[0.0181,0.0181,0.0181,0.0194,0.0235,0.0263,0.0307,0.0384,0.0504,0.0657,0.0856,0.1094,0.1342,0.159,0.1835,0.2083,0.2336,0.2588,0.2825,0.3054,0.3268,0.3466,0.3649,0.3823,0.3977,0.4113,0.4242,0.4355,0.4462,0.4557,0.4642,0.4718,0.4783,0.4845,0.4907,0.5078,0.522,0.5352,0.5479,0.5618,0.5777,0.5961,0.6188,0.6461,0.6786,0.716,0.7569,0.7989,0.8391,0.8753,0.9058,0.9303,0.9492,0.9818,0.994,0.9981],"w":[1.0,1.0,1.0,0.9994,0.9985,0.9969,0.9944,0.9881,0.9808,0.9692,0.9523,0.9327,0.9122,0.8872,0.8616,0.8355,0.8048,0.7744,0.7434,0.7028,0.667,0.6289,0.5927,0.5685,0.5301,0.5012,0.4704,0.4333,0.4051,0.3868,0.3609,0.3351,0.3127,0.2955,0.2649,0.2161,0.172,0.1311,0.1067,0.0782,0.0588,0.0405,0.0286,0.0111,0.0076,-0.003,-0.0034,-0.0083,-0.0078,-0.0084,-0.0076,-0.0086,-0.0082,-0.0085,-0.0084,-0.0083],"chi":[0.0,0.0,0.0,0.002,0.007,0.012,0.021,0.048,0.073,0.104,0.164,0.213,0.263,0.299,0.336,0.407,0.495,0.523,0.609,0.655,0.686,0.767,0.762,0.911,0.804,0.922,0.905,0.94,1.049,0.938,1.045,0.957,0.963,1.069,1.219,1.11,1.207,1.071,0.968,1.158,1.167,1.133,1.1,1.037,1.13,1.042,1.043,1.018,1.034,1.026,1.029,1.02,1.025,1.026,1.023,1.024],"swp":[1.0,1.0,0.979,0.975,0.95,0.916,0.829,0.824,0.746,0.749,0.713,0.707,0.704,0.703,0.733,0.686,0.654,0.716,0.704,0.707,0.708,0.741,0.775,0.774,0.762,0.782,0.725,0.766,0.854,0.774,0.808,0.812,0.871,0.845,0.629,0.695,0.783,0.816,0.821,0.862,0.929,0.908,0.912,0.954,0.971,0.979,0.979,0.996,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},{"L":16,"P":512,"sw":450,"th":90,"ms":360,"co":257,"mc":6476400,"eig":4388550,"s":738.439,"cv":[0.0,0.0,0.0,0.0,0.0274,0.0607,0.105,0.1519,0.183,0.2033,0.2734,0.2663,0.2592,0.2645,0.2513,0.287,0.3097,0.3382,0.2728,0.2341,0.224,0.198,0.2147,0.1878,0.1859,0.1537,0.1361,0.117,0.1243,0.1027,0.0963,0.0838,0.0797,0.0691,0.0673,0.0564,0.0498,0.0475,0.0491,0.0542,0.0635,0.0741,0.0894,0.1083,0.1276,0.144,0.1529,0.1517,0.1404,0.1218,0.0998,0.078,0.0588,0.0224,0.0077,0.0026],"cve":[0.0,0.0,0.0,0.0,0.0048,0.0169,0.0131,0.0166,0.0222,0.0249,0.03,0.0254,0.0255,0.0339,0.0279,0.0436,0.0313,0.0223,0.0313,0.0092,0.0225,0.0156,0.0143,0.012,0.0157,0.0132,0.0094,0.0075,0.0084,0.004,0.0056,0.0049,0.0053,0.0034,0.0031,0.0019,0.0018,0.0011,0.0009,0.0005,0.0007,0.0002,0.0001,0.0001,0.0001,0.0001,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"st":[0.0164,0.0164,0.0164,0.0164,0.0192,0.023,0.0302,0.0412,0.0557,0.0723,0.0928,0.1161,0.1387,0.1613,0.1835,0.2067,0.2324,0.2603,0.2867,0.3085,0.3282,0.3464,0.3642,0.3815,0.3976,0.4122,0.4247,0.4356,0.446,0.4558,0.4644,0.4721,0.4792,0.4856,0.4915,0.508,0.5223,0.5353,0.5482,0.5621,0.5778,0.5962,0.6188,0.646,0.6785,0.7159,0.7569,0.7988,0.8391,0.8753,0.9058,0.9303,0.9492,0.9818,0.994,0.9981],"w":[1.0,1.0,1.0,1.0,0.9986,0.9971,0.9921,0.9822,0.972,0.9593,0.9392,0.9247,0.8997,0.877,0.8542,0.8277,0.798,0.7612,0.7345,0.7007,0.6664,0.629,0.5953,0.566,0.5336,0.4968,0.4694,0.4403,0.4098,0.3936,0.3586,0.3377,0.3136,0.2947,0.2712,0.2168,0.176,0.1371,0.1072,0.0776,0.0544,0.0387,0.0298,0.0188,0.0087,0.0062,0.0033,0.0017,0.0053,0.0026,-0.0024,-0.0053,0.0007,-0.003,0.0005,-0.0017],"chi":[0.0,0.0,0.0,0.0,0.006,0.017,0.034,0.058,0.083,0.11,0.185,0.21,0.231,0.283,0.326,0.409,0.529,0.639,0.606,0.606,0.659,0.647,0.829,0.843,0.929,0.902,0.882,0.885,1.057,0.955,1.034,1.002,1.069,1.011,1.076,1.116,1.077,1.065,1.03,1.006,1.224,0.99,0.819,0.907,0.948,0.992,1.092,0.943,0.979,1.0,0.988,0.987,1.196,0.956,1.091,1.078],"swp":[1.0,1.0,1.0,0.916,0.944,0.771,0.672,0.665,0.678,0.587,0.706,0.52,0.606,0.648,0.628,0.603,0.572,0.642,0.572,0.631,0.622,0.609,0.667,0.676,0.656,0.749,0.733,0.743,0.778,0.771,0.85,0.754,0.828,0.838,0.578,0.626,0.628,0.765,0.739,0.844,0.85,0.866,0.939,0.933,0.967,0.989,0.989,0.983,0.994,1.0,1.0,1.0,1.0,1.0,1.0]}],"t3":[0.005,0.00601,0.00721,0.00866,0.01041,0.0125,0.01313,0.0138,0.0145,0.01523,0.016,0.01681,0.01767,0.01856,0.0195,0.01983,0.02016,0.02049,0.02083,0.02118,0.02154,0.0219,0.02226,0.02263,0.02301,0.0234,0.02379,0.02418,0.02459,0.025,0.02542,0.02584,0.02627,0.02671,0.02716,0.02761,0.02807,0.02854,0.02902,0.0295,0.03724,0.047,0.05933,0.07489,0.09453,0.11933,0.15063,0.19013,0.24,0.46337,0.89462,1.72725,3.33479,6.43847,12.43074,24.0],"r3":{"cv":[0.0,0.0,0.0,0.0,0.0014,0.0026,0.003,0.0035,0.0068,0.0126,0.0196,0.0243,0.0348,0.0474,0.0653,0.0839,0.093,0.0985,0.1169,0.1197,0.1328,0.1329,0.1593,0.3448,1.5749,10.7152,9.247,3.2366,1.7345,0.1197,0.0969,0.112,0.1077,0.0938,0.0996,0.088,0.0787,0.068,0.0655,0.0742,0.0381,0.0263,0.0204,0.0156,0.0172,0.018,0.0205,0.0246,0.0306,0.0596,0.1185,0.1517,0.0902,0.0322,0.0094,0.0026],"w":[1.0,1.0,1.0,1.0,0.9999,0.9998,0.9997,0.9997,0.9992,0.9987,0.9975,0.9966,0.9946,0.9921,0.9872,0.9849,0.9827,0.9804,0.9769,0.9729,0.9689,0.9667,0.9626,0.9546,0.9318,0.5341,0.4909,0.3496,0.3158,0.2743,0.2678,0.2562,0.251,0.2421,0.2414,0.2323,0.2257,0.2226,0.217,0.2098,0.1577,0.1235,0.0943,0.0711,0.0581,0.0435,0.0324,0.0257,0.0205,0.0072,-0.0009,-0.0028,0.0031,-0.0017,0.0004,-0.0011],"chi":[0.0,0.0,0.0,0.0,0.001,0.003,0.003,0.004,0.009,0.02,0.036,0.047,0.08,0.12,0.191,0.258,0.302,0.326,0.414,0.434,0.526,0.541,0.68,1.717,10.046,76.939,70.196,26.55,15.927,1.68,1.505,1.78,1.743,1.839,1.75,1.67,1.485,1.449,1.248,1.56,1.231,1.121,1.165,1.012,1.075,1.006,0.926,0.831,1.008,0.934,0.987,1.094,1.05,0.996,0.871,1.022]}};
+
+    const COLORS = { 8: '#94a3b8', 10: '#0ea5e9', 12: '#6366f1', 16: '#d97706' };
+    let mode = 'cv';
+    let hoverIdx = 15; // T ~ 0.048 J
+
+    const canvas = document.getElementById('plot');
+    const readout = document.getElementById('readout');
+    const show3dEl = document.getElementById('show3d');
+
+    function themePalette() {
+      const s = getComputedStyle(document.documentElement);
+      const fg = s.getPropertyValue('--foreground').trim() || '#e2e8f0';
+      const muted = s.getPropertyValue('--muted-foreground').trim() || '#94a3b8';
+      const grid = s.getPropertyValue('--card-border').trim() || 'rgba(148,163,184,0.22)';
+      return { fg, muted, grid };
+    }
+
+    function draw() {
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth || 720;
+      const h = 340;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const { fg, muted, grid } = themePalette();
+      const padL = 44, padR = 14, padT = 14, padB = 26;
+      const pw = w - padL - padR;
+      const ph = h - padT - padB;
+
+      const tMin = 0.014, tMax = 24.0;
+      const ltMin = Math.log10(tMin), ltMax = Math.log10(tMax);
+      const xOf = (t) => padL + ((Math.log10(Math.max(t, tMin)) - ltMin) / (ltMax - ltMin)) * pw;
+
+      let yMin = 0, yMax = 0.42, yTicks = [0, 0.1, 0.2, 0.3, 0.4];
+      if (mode === 'sw') {
+        yMin = -0.03; yMax = 1.05; yTicks = [0, 0.5, 1.0];
+      } else if (mode === 'chi') {
+        yMin = 0; yMax = show3dEl.checked ? 6.0 : 1.6;
+        yTicks = show3dEl.checked ? [0, 1, 3, 6] : [0, 0.5, 1.0, 1.5];
+      } else if (mode === 'swap') {
+        yMin = 0.40; yMax = 1.04; yTicks = [0.5, 0.7, 0.85, 1.0];
+      }
+      const yOf = (v) => padT + ph - ((Math.min(Math.max(v, yMin), yMax) - yMin) / (yMax - yMin)) * ph;
+
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      for (const yv of yTicks) {
+        const yy = yOf(yv);
+        ctx.strokeStyle = grid;
+        ctx.lineWidth = 1;
+        ctx.setLineDash((mode === 'sw' && yv === 0.5) || (mode === 'chi' && yv === 1) ? [4, 3] : []);
+        ctx.beginPath();
+        ctx.moveTo(padL, yy);
+        ctx.lineTo(padL + pw, yy);
+        ctx.stroke();
+        ctx.fillStyle = muted;
+        ctx.fillText(yv.toFixed(yv * 10 % 1 === 0 ? 1 : 2), padL - 6, yy);
+      }
+      ctx.setLineDash([]);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (const tv of [0.02, 0.05, 0.2, 1.0, 5.0, 20.0]) {
+        const xx = xOf(tv);
+        ctx.fillStyle = muted;
+        ctx.fillText(String(tv), xx, padT + ph + 6);
+      }
+
+      if (show3dEl.checked && mode !== 'swap') {
+        ctx.strokeStyle = '#e11d48';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < DATA.t3.length; i++) {
+          const t = DATA.t3[i];
+          if (t < tMin) continue;
+          const val = mode === 'cv' ? DATA.r3.cv[i] : (mode === 'sw' ? DATA.r3.w[i] : DATA.r3.chi[i]);
+          const xx = xOf(t), yy = yOf(val);
+          if (!started) { ctx.moveTo(xx, yy); started = true; } else { ctx.lineTo(xx, yy); }
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (mode === 'cv' || mode === 'chi') {
+          ctx.fillStyle = '#e11d48';
+          ctx.textAlign = 'left';
+          ctx.fillText(mode === 'cv' ? '↑ 3D Tc peak: 5.39' : '↑ 3D Tc loop peak: 43.5', padL + 6, padT + 8);
+        }
+      }
+
+      for (const r of DATA.r2) {
+        const col = COLORS[r.L];
+        ctx.strokeStyle = col;
+        ctx.lineWidth = (r.L === 12 || r.L === 16) ? 2.1 : 1.5;
+        if (mode === 'sw') {
+          ctx.setLineDash([5, 2.5]);
+          ctx.beginPath();
+          DATA.t2.forEach((t, i) => {
+            const xx = xOf(t), yy = yOf(r.w[i]);
+            if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+          });
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (r.L === 16) {
+            ctx.strokeStyle = '#10b981';
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            DATA.t2.forEach((t, i) => {
+              const xx = xOf(t), yy = yOf(r.st[i]);
+              if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+            });
+            ctx.stroke();
+          }
+        } else if (mode === 'swap') {
+          ctx.beginPath();
+          for (let i = 0; i < r.swp.length; i++) {
+            const tMid = Math.sqrt(DATA.t2[i] * DATA.t2[i + 1]);
+            const xx = xOf(tMid), yy = yOf(r.swp[i]);
+            if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+          }
+          ctx.stroke();
+        } else {
+          const arr = mode === 'cv' ? r.cv : r.chi;
+          ctx.beginPath();
+          DATA.t2.forEach((t, i) => {
+            const xx = xOf(t), yy = yOf(arr[i]);
+            if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+          });
+          ctx.stroke();
+          if (mode === 'cv') {
+            ctx.lineWidth = 1.0;
+            DATA.t2.forEach((t, i) => {
+              if (r.cve[i] > 0.003) {
+                const xx = xOf(t);
+                ctx.beginPath();
+                ctx.moveTo(xx, yOf(arr[i] - r.cve[i]));
+                ctx.lineTo(xx, yOf(arr[i] + r.cve[i]));
+                ctx.stroke();
+              }
+            });
+          }
+        }
+      }
+
+      const maxIdx = mode === 'swap' ? DATA.t2.length - 2 : DATA.t2.length - 1;
+      const idx = Math.min(Math.max(hoverIdx, 0), maxIdx);
+      const tCur = mode === 'swap' ? Math.sqrt(DATA.t2[idx] * DATA.t2[idx + 1]) : DATA.t2[idx];
+      const hx = xOf(tCur);
+      ctx.strokeStyle = muted;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const r8 = DATA.r2[0], r12 = DATA.r2[2], r16 = DATA.r2[3];
+      if (mode === 'cv') {
+        readout.textContent = `T/J=${tCur.toFixed(4)} | Cv: L=8 ${r8.cv[idx].toFixed(3)}±${r8.cve[idx].toFixed(3)}, L=12 ${r12.cv[idx].toFixed(3)}±${r12.cve[idx].toFixed(3)}, L=16 ${r16.cv[idx].toFixed(3)}±${r16.cve[idx].toFixed(3)}`;
+      } else if (mode === 'sw') {
+        readout.textContent = `T/J=${tCur.toFixed(4)} | S/ln2(L=16)=${r16.st[idx].toFixed(3)} | ⟨W_p⟩: L=8 ${r8.w[idx].toFixed(3)}, L=12 ${r12.w[idx].toFixed(3)}, L=16 ${r16.w[idx].toFixed(3)}`;
+      } else if (mode === 'chi') {
+        readout.textContent = `T/J=${tCur.toFixed(4)} | 2D χ_W: L=8 ${r8.chi[idx].toFixed(2)}, L=12 ${r12.chi[idx].toFixed(2)}, L=16 ${r16.chi[idx].toFixed(2)} (non-diverging → 1)`;
+      } else {
+        readout.textContent = `Pair ${idx+1}/55 (T≈${tCur.toFixed(4)}) | Swap rate: L=8 ${(r8.swp[idx]*100).toFixed(0)}%, L=12 ${(r12.swp[idx]*100).toFixed(0)}%, L=16 ${(r16.swp[idx]*100).toFixed(0)}%`;
+      }
+    }
+
+    document.querySelectorAll('#tabs button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        mode = btn.dataset.mode;
+        document.querySelectorAll('#tabs button').forEach((b) => {
+          const on = b === btn;
+          b.className = on
+            ? 'px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]'
+            : 'px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        });
+        draw();
+      });
+    });
+
+    show3dEl.addEventListener('change', draw);
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const padL = 44, padR = 14;
+      const frac = Math.min(1, Math.max(0, (e.clientX - rect.left - padL) / Math.max(1, rect.width - padL - padR)));
+      const logT = Math.log10(0.014) + frac * (Math.log10(24.0) - Math.log10(0.014));
+      const targetT = Math.pow(10, logT);
+      let best = 0, bestD = 1e9;
+      DATA.t2.forEach((t, i) => {
+        const d = Math.abs(Math.log(t / targetT));
+        if (d < bestD) { bestD = d; best = i; }
+      });
+      hoverIdx = best;
+      draw();
+    });
+    window.addEventListener('resize', draw);
+    window.addEventListener('themechange', draw);
+    draw();
+  </script>
+    </div>
+  </div>
+</body>
+</html>

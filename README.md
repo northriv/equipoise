@@ -32,17 +32,27 @@ By matching each model to its natural algebraic representation, Equipoise avoids
 
 ![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
 
+*Interactive HTML (standalone browser viewer): [`docs/kitaev_explorer.html`](./docs/kitaev_explorer.html) — 4-vortex Kato non-Abelian braiding, chiral edge vacancy detour & Toric Code loop Born pinning*
+
 ![Kitaev Honeycomb Majorana QMC Thermodynamics, Half-Integer Thermal Hall & Dynamical Spin Structure Factor](./docs/kitaev_thermodynamics_sqw.png)
+
+*Interactive HTML (standalone browser viewer): [`docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html) — Majorana QMC fractionalized entropy, half-integer thermal Hall conductance & dynamical spin structure factor*
 
 ![2D Kitaev Honeycomb Finite-Temperature Crossover Convergence & Finite-Size Scaling](./docs/honeycomb_2d_qmc.png)
 
+*Interactive HTML (standalone browser viewer): [`docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html) — 2D honeycomb Majorana QMC finite-size scaling (`8²`–`16²`, 56 temperature replicas)*
+
 ![3D Hyperhoneycomb (10,3)b Finite-Temperature Topological Phase Transition & Finite-Size Scaling](./docs/hyperhoneycomb_3d_qmc.png)
+
+*Interactive HTML (standalone browser viewer): [`docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html) — 3D hyperhoneycomb `(10,3)b` loop-proliferation phase transition scaling (`3³`–`6³`, `P <= 864`)*
 
 ![[111]-Field Antiferromagnetic Kitaev Honeycomb CAMPS Entanglement Decomposition & Phase Diagram](./docs/kitaev_magnetic_field_camps.png?v=2)
 
 ![Magnetic-Field Response of Antiferromagnetic J-K-Gamma-J3 Honeycomb Models: 7-Metric CAMPS Validation, Gap Softening & 30/32-Spin Cylinders](./docs/kitaev_jkgamma_magnetic_response.png)
 
 ![Orthogonal 3D (J, K, h_[111]) Phase Diagram of the Spin-1/2 Kitaev-Heisenberg Honeycomb Model, Klein Duality & 32-Spin CAMPS Cross-Sections](./docs/kitaev_jkh_3d_phase_diagram.png)
+
+*Interactive 3D HTML (standalone browser viewer): [`docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html) — rotatable orthogonal 3D `(J, K, h_[111])` phase domes, `h_[111] / K / J` cross-section slices & `4×4` (`2^32` CAMPS) overlay*
 
 ## Core Components
 

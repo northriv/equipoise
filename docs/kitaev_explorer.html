@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equipoise — Kitaev Topological Spin Liquids & Real-Time Dynamics</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      --background: #0b1120;
+      --foreground: #e2e8f0;
+      --muted-foreground: #94a3b8;
+      --card: #111827;
+      --card-border: rgba(148, 163, 184, 0.22);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #38bdf8;
+      --chart-2: #fbbf24;
+      --chart-3: #34d399;
+      --chart-4: #f43f5e;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    html.light {
+      --background: #f8fafc;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --card: #ffffff;
+      --card-border: rgba(15, 23, 42, 0.15);
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --chart-1: #0284c7;
+      --chart-2: #d97706;
+      --chart-3: #059669;
+      --chart-4: #e11d48;
+    }
+    body { margin: 0; padding: 0; background: var(--background); color: var(--foreground); }
+    button, select, input {
+      font: inherit;
+      color: inherit;
+    }
+    button, select {
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+      padding: 0.08rem 0.3rem;
+      border-radius: 0.25rem;
+      background: rgba(148, 163, 184, 0.16);
+    }
+    p { margin: 0; }
+    .eq-shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 28px; }
+    .eq-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 14px;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .eq-nav a {
+      text-decoration: none; color: var(--muted-foreground);
+      padding: 4px 9px; border-radius: 6px; border: 1px solid var(--card-border);
+      background: var(--card); font-weight: 500;
+    }
+    .eq-nav a:hover { color: var(--foreground); }
+    .eq-nav a.active {
+      background: var(--primary); color: var(--primary-foreground); border-color: var(--primary);
+    }
+    .eq-header { margin-bottom: 12px; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header p { margin: 0; font-size: 12.5px; color: var(--muted-foreground); }
+    .eq-panel {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .eq-theme-btn {
+      font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px;
+      background: var(--card); border: 1px solid var(--card-border); color: var(--foreground);
+    }
+
+    /* Utility classes used by the interactive widgets */
+    .p-0 { padding: 0; }
+    .m-0 { margin: 0; }
+    .ml-1 { margin-left: 0.25rem; }
+    .p-2\.5 { padding: 0.625rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pt-1\.5 { padding-top: 0.375rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .space-y-0\.5 > * + * { margin-top: 0.125rem; }
+    .space-y-1 > * + * { margin-top: 0.25rem; }
+    .space-y-1\.5 > * + * { margin-top: 0.375rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; }
+    .space-y-2\.5 > * + * { margin-top: 0.625rem; }
+    .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
+    .inline-block { display: inline-block; }
+    .block { display: block; }
+    .hidden { display: none !important; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .justify-between { justify-content: space-between; }
+    .gap-1 { gap: 0.25rem; }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-2\.5 { gap: 0.625rem; }
+    .gap-3 { gap: 0.75rem; }
+    .grid { display: grid; }
+    .grid-cols-12 { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+    .col-span-4 { grid-column: span 4 / span 4; }
+    .col-span-5 { grid-column: span 5 / span 5; }
+    .col-span-7 { grid-column: span 7 / span 7; }
+    .col-span-8 { grid-column: span 8 / span 8; }
+    @media (max-width: 760px) {
+      .col-span-4, .col-span-5, .col-span-7, .col-span-8 { grid-column: span 12 / span 12; }
+    }
+    .relative { position: relative; }
+    .w-full { width: 100%; }
+    .w-24 { width: 6rem; }
+    .w-2\.5 { width: 0.625rem; }
+    .h-2\.5 { height: 0.625rem; }
+    .h-0\.5 { height: 0.125rem; }
+    .min-w-\[86px\] { min-width: 86px; }
+    .text-xs { font-size: 0.75rem; line-height: 1rem; }
+    .text-\[11px\] { font-size: 11px; line-height: 1.35; }
+    .font-medium { font-weight: 500; }
+    .font-semibold { font-weight: 600; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .leading-snug { line-height: 1.375; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .antialiased { -webkit-font-smoothing: antialiased; }
+    .select-none { user-select: none; -webkit-user-select: none; }
+    .rounded { border-radius: 0.3rem; }
+    .rounded-sm { border-radius: 0.15rem; }
+    .rounded-full { border-radius: 9999px; }
+    .border { border: 1px solid var(--card-border); }
+    .border-b { border-bottom: 1px solid var(--card-border); }
+    .border-t { border-top: 1px solid var(--card-border); }
+    .border-current { border-color: currentColor; }
+    .border-\[var\(--card-border\)\] { border-color: var(--card-border); }
+    .bg-transparent { background-color: transparent; }
+    .bg-\[var\(--card\)\] { background-color: var(--card); }
+    .bg-\[var\(--primary\)\] { background-color: var(--primary); }
+    .text-\[var\(--foreground\)\] { color: var(--foreground); }
+    .text-\[var\(--muted-foreground\)\] { color: var(--muted-foreground); }
+    .text-\[var\(--primary-foreground\)\] { color: var(--primary-foreground); }
+    .hover\:text-\[var\(--foreground\)\]:hover { color: var(--foreground); }
+    .accent-\[var\(--primary\)\] { accent-color: var(--primary); }
+    .cursor-pointer { cursor: pointer; }
+    .cursor-crosshair { cursor: crosshair; }
+    .cursor-grab { cursor: grab; }
+    .active\:cursor-grabbing:active { cursor: grabbing; }
+  </style>
+
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem("equipoise-theme");
+        var light = saved ? (saved === "light") : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (light) document.documentElement.classList.add("light");
+      } catch (e) {}
+    })();
+    function toggleEquipoiseTheme() {
+      var isLight = document.documentElement.classList.toggle("light");
+      try { localStorage.setItem("equipoise-theme", isLight ? "light" : "dark"); } catch (e) {}
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = isLight ? "☾ Dark" : "☀ Light";
+      window.dispatchEvent(new Event("themechange"));
+    }
+    window.addEventListener("DOMContentLoaded", function() {
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
+    });
+  </script>
+</head>
+<body class="antialiased select-none">
+  <div class="eq-shell">
+    <div class="eq-topbar">
+      <nav class="eq-nav">
+        <a href="./kitaev_explorer.html" class="active">1. Topological & Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html" class="">2. QMC & Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html" class="">3. 2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="">4. 3D Hyperhoneycomb QMC</a>
+        <a href="./kitaev_jkh_3d_explorer.html" class="">5. 3D (J, K, h_[111]) Phase Diagram</a>
+      </nav>
+      <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+    </div>
+    <div class="eq-header">
+      <h1>Kitaev Topological Spin Liquids & Real-Time Dynamics</h1>
+      <p>Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
+    </div>
+    <div class="eq-panel">
+      <div class="py-2 space-y-2.5">
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
+      <div class="flex items-center gap-1.5">
+        <button id="tab-mzm" onclick="setTab('mzm')" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">
+          4-Vortex Majorana &amp; Kato Braid
+        </button>
+        <button id="tab-edge" onclick="setTab('edge')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
+          Chiral Edge Vacancy Bypass
+        </button>
+        <button id="tab-toric" onclick="setTab('toric')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
+          Toric Code Loop Pinning
+        </button>
+      </div>
+      <div id="controls-edge" class="hidden items-center gap-2">
+        <label class="text-[var(--muted-foreground)] flex items-center gap-1.5">
+          t
+          <input id="time-slider" type="range" min="0" max="12" value="0" oninput="draw()" class="w-24 accent-[var(--primary)]" />
+        </label>
+        <button id="chirality-btn" onclick="toggleChirality()" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono">
+          κ = +0.25 (→)
+        </button>
+      </div>
+      <div id="controls-toric" class="hidden items-center gap-1.5 font-mono">
+        <span class="text-[var(--muted-foreground)]">Sector (w_x, w_y):</span>
+        <button onclick="setSector('00')" id="sec-00" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)]">(0,0)</button>
+        <button onclick="setSector('10')" id="sec-10" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)]">(1,0)</button>
+        <button onclick="setSector('01')" id="sec-01" class="px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)]">(0,1)</button>
+        <button onclick="setSector('11')" id="sec-11" class="px-1.5 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)]">(1,1)</button>
+      </div>
+      <span id="status-pill" class="font-mono tabular-nums text-[var(--muted-foreground)]">
+        48×48 (P=4,608): SU(2) = 0.50002
+      </span>
+    </div>
+
+    <div class="grid grid-cols-12 gap-3 items-center">
+      <div class="col-span-8">
+        <canvas id="vis-canvas" width="520" height="276" class="w-full rounded border border-[var(--card-border)] bg-[var(--card)]"></canvas>
+      </div>
+      <div id="side-metrics" class="col-span-4 space-y-2 text-xs"></div>
+    </div>
+  </div>
+
+  <script>
+    const DATA = {
+      mzm: [[0.0003,0.0006,0.0057,0.0075,0.0026,0.0114,0.0006,0.0005,0.0006,0.0057,0.0075,0.0026,0.0114,0.0005,0.0003,0.0001],[0.0006,0.0008,0.0242,0.0225,0.0449,0.0026,0.0006,0.0007,0.0008,0.0242,0.0225,0.0449,0.0026,0.0005,0.0001,0.0001],[0.0057,0.0242,0.5,1.0,0.0225,0.0076,0.0009,0.0058,0.0242,0.5,1.0,0.0225,0.0075,0.0004,0.0002,0.0004],[0.0075,0.0225,1.0,0.5,0.0242,0.0058,0.0009,0.0076,0.0225,1.0,0.5,0.0242,0.0057,0.0005,0.0002,0.0004],[0.0026,0.0449,0.0225,0.0242,0.0009,0.0007,0.0006,0.0026,0.0449,0.0225,0.0242,0.0008,0.0006,0.0001,0.0001,0.0006],[0.0114,0.0026,0.0076,0.0058,0.0007,0.0008,0.0006,0.0116,0.0026,0.0076,0.0058,0.0007,0.0005,0.0001,0.0005,0.0005],[0.0006,0.0006,0.0009,0.0009,0.0006,0.0006,0.0017,0.0006,0.0006,0.0009,0.0009,0.0006,0.0006,0.0009,0.0001,0.0009],[0.0005,0.0007,0.0058,0.0076,0.0026,0.0116,0.0006,0.0008,0.0007,0.0058,0.0076,0.0026,0.0114,0.0005,0.0005,0.0001],[0.0006,0.0008,0.0242,0.0225,0.0449,0.0026,0.0006,0.0007,0.0009,0.0242,0.0225,0.0449,0.0026,0.0006,0.0001,0.0001],[0.0057,0.0242,0.5,1.0,0.0225,0.0076,0.0009,0.0058,0.0242,0.5,1.0,0.0225,0.0075,0.0004,0.0002,0.0005],[0.0075,0.0225,1.0,0.5,0.0242,0.0058,0.0009,0.0076,0.0225,1.0,0.5,0.0242,0.0057,0.0004,0.0002,0.0004],[0.0026,0.0449,0.0225,0.0242,0.0008,0.0007,0.0006,0.0026,0.0449,0.0225,0.0242,0.0008,0.0006,0.0001,0.0001,0.0005],[0.0114,0.0026,0.0075,0.0057,0.0006,0.0005,0.0006,0.0114,0.0026,0.0075,0.0057,0.0006,0.0003,0.0001,0.0003,0.0005],[0.0005,0.0005,0.0004,0.0005,0.0001,0.0001,0.0009,0.0005,0.0006,0.0004,0.0004,0.0001,0.0001,0.0001,0.0001,0.0009],[0.0003,0.0001,0.0002,0.0002,0.0001,0.0005,0.0001,0.0005,0.0001,0.0002,0.0002,0.0001,0.0003,0.0001,0.0003,0.0001],[0.0001,0.0001,0.0004,0.0004,0.0006,0.0005,0.0009,0.0001,0.0001,0.0005,0.0004,0.0005,0.0005,0.0009,0.0001,0.0001]],
+      edgePlus: [[0.017,0.0031,0.0179,0.038,0.0232,0.0103,0.0816,0.4753,0.1467,0.0152,0.0088,0.0348,0.0298,0.0057,0.007,0.0221,0.0165,0.0027,0.0108,0.0257],[0.0204,0.0248,0.0079,0.0076,0.0331,0.0364,0.0254,0.191,0.2882,0.181,0.0517,0.0027,0.0202,0.0349,0.0154,0.0023,0.0156,0.0222,0.0079,0.0038],[0.0025,0.0115,0.0265,0.0172,0.0041,0.0214,0.0451,0.0371,0.1206,0.2275,0.221,0.1255,0.0233,0.0061,0.0301,0.0262,0.0048,0.0072,0.0219,0.0159],[0.0218,0.0075,0.0043,0.0214,0.0254,0.0076,0.0101,0.0801,0.0052,0.051,0.171,0.2455,0.1906,0.069,0.005,0.0174,0.0315,0.0137,0.0023,0.0158],[0.0075,0.0218,0.0154,0.0028,0.013,0.0275,0.0214,0.0295,0.0524,0.0149,0.0158,0.1041,0.2196,0.2334,0.1304,0.026,0.0051,0.0271,0.0239,0.0042],[0.0123,0.0024,0.016,0.0214,0.0074,0.0056,0.0233,0.0331,0.0178,0.047,0.0341,0.0087,0.0483,0.1643,0.2426,0.1915,0.0714,0.0054,0.0151,0.0286],[0.0243,0.0216,0.0038,0.0081,0.0221,0.0144,0.005,0.0465,0.0112,0.0044,0.0354,0.0491,0.0214,0.0157,0.0999,0.2152,0.2331,0.1328,0.0278,0.0041],[0.0059,0.013,0.0259,0.0111,0.0031,0.017,0.0233,0.0129,0.0329,0.0204,0.0023,0.0178,0.0481,0.0394,0.0096,0.0453,0.1602,0.2408,0.1931,0.0741],[0.1352,0.0297,0.0033,0.0215,0.0196,0.0036,0.0094,0.0371,0.0026,0.0227,0.0289,0.0113,0.0064,0.0356,0.0515,0.0229,0.0143,0.0959,0.2118,0.233],[0.2387,0.1944,0.0766,0.0069,0.0115,0.0228,0.0125,0.0233,0.0191,0.0011,0.012,0.0298,0.0224,0.0043,0.0191,0.0506,0.0424,0.0101,0.0423,0.1559],[0.0918,0.208,0.2323,0.1375,0.0321,0.0037,0.0203,0.0194,0.0167,0.0228,0.007,0.0037,0.0223,0.0299,0.0113,0.0068,0.0377,0.0549,0.0253,0.0131],[0.011,0.0395,0.1516,0.236,0.1958,0.0777,0.0107,0.0327,0.0031,0.007,0.0225,0.0172,0.0032,0.012,0.0303,0.0224,0.0042,0.0202,0.0536,0.0458],[0.0585,0.0278,0.0124,0.0883,0.2055,0.2312,0.1431,0.0347,0.0216,0.0087,0.0017,0.0153,0.0225,0.0085,0.0043,0.0233,0.0308,0.0114,0.0071,0.0398]],
+      edgeMinus: [[0.017,0.0031,0.0179,0.038,0.0232,0.0103,0.0816,0.4753,0.1467,0.0152,0.0088,0.0348,0.0298,0.0057,0.007,0.0221,0.0165,0.0027,0.0108,0.0257],[0.0063,0.0294,0.0336,0.0106,0.0318,0.1398,0.2337,0.3207,0.0038,0.026,0.0385,0.0172,0.0023,0.0156,0.0228,0.0084,0.0035,0.0196,0.0243,0.0078],[0.035,0.021,0.0108,0.0779,0.1981,0.2438,0.1657,0.0467,0.0423,0.0302,0.0035,0.0066,0.0229,0.0175,0.0029,0.0101,0.025,0.0169,0.0029,0.0162],[0.0094,0.0334,0.139,0.2365,0.2149,0.0941,0.0162,0.0631,0.0199,0.0008,0.0174,0.0244,0.0095,0.0033,0.0188,0.024,0.008,0.0056,0.027,0.0305],[0.0802,0.1985,0.2423,0.1574,0.0414,0.0057,0.0338,0.0546,0.007,0.0249,0.0171,0.0029,0.0095,0.0245,0.0171,0.0029,0.0146,0.032,0.0187,0.0111],[0.2371,0.2113,0.0923,0.0101,0.0181,0.0446,0.0335,0.0162,0.0282,0.0078,0.0025,0.0184,0.0244,0.0084,0.005,0.0246,0.0277,0.0086,0.0354,0.1417],[0.1536,0.0382,0.0053,0.0361,0.0444,0.0151,0.0049,0.0455,0.0023,0.0095,0.0252,0.0178,0.0031,0.0131,0.0291,0.0167,0.0119,0.0831,0.2005,0.2409],[0.0087,0.0197,0.0482,0.0325,0.0051,0.0105,0.0265,0.0184,0.0202,0.0244,0.0068,0.0041,0.0225,0.0251,0.008,0.0375,0.1444,0.2372,0.2081,0.0885],[0.0395,0.0472,0.0166,0.0031,0.0198,0.0241,0.0108,0.028,0.0198,0.0009,0.0126,0.0272,0.0155,0.013,0.0858,0.2019,0.2389,0.1496,0.0355,0.0062],[0.0344,0.005,0.0097,0.0259,0.0177,0.0029,0.0119,0.0397,0.0028,0.0217,0.0225,0.0076,0.0397,0.1468,0.2368,0.2045,0.0846,0.0079,0.0223,0.0518],[0.0029,0.0198,0.0255,0.0087,0.0043,0.0199,0.0246,0.0126,0.028,0.0113,0.0128,0.0884,0.204,0.237,0.1456,0.033,0.0073,0.043,0.0502,0.0176],[0.0268,0.0185,0.0027,0.0106,0.0244,0.0147,0.0044,0.0378,0.0044,0.0407,0.1514,0.2374,0.2019,0.0812,0.0073,0.0251,0.0554,0.0365,0.0053,0.0098],[0.0091,0.0034,0.0189,0.0226,0.0074,0.0056,0.0215,0.0257,0.1008,0.2099,0.2246,0.1397,0.0298,0.0086,0.0467,0.0532,0.0186,0.003,0.0203,0.0266]],
+      loops: {
+        "00":[1,0,0,0,0,0,0,1,1,0,1,0,0,0,1,0,0,0,0,1,1,1,0,0,0,0,1,0,1,0,0,1,0,1,0,1,0,0,1,0,1,0,1,0,0,1,0,0,0,1,1,1,0,1,1,1,1,1,0,0,1,0,0,1,0,1,0,0,0,0,1,0,0,0,1,1,1,0,1,1,0,1,1,1,1,1,1,0,1,1,0,1,0,1,1,1,1,0,0,1,0,0,1,1,1,1,0,0,1,0,0,1,1,0,0,1,1,1,0,1,0,1,1,1,1,0,1,1,1,1,0,0,1,1,1,0,0,0,0,1,1,0,0,1,1,0,0,1,0,0,1,1,1,1,0,1,0,0,1,1,1,1,1,0,1,1,1,1,0,1,0,1,0,0,1,1,1,1,0,1,0,1,1,0,1,1,0,0,1,1,0,1,1,1,0,1,1,0,1,0],
+        "01":[1,1,0,0,0,0,0,1,1,0,1,0,0,0,1,0,0,0,0,1,1,0,0,0,0,0,1,0,1,0,0,1,0,1,0,1,0,0,1,0,1,1,1,0,0,1,0,0,0,1,1,1,0,1,1,1,1,1,0,0,0,1,0,1,0,1,0,0,0,0,1,0,0,0,1,1,1,0,1,1,0,1,1,1,1,1,1,0,1,1,0,1,0,1,1,1,1,0,0,0,0,0,1,1,1,1,0,0,1,0,0,1,1,0,0,1,1,1,0,0,1,1,1,1,1,0,1,1,1,1,0,0,1,1,1,0,0,0,0,0,1,1,1,1,1,0,0,1,0,0,1,1,1,1,0,1,0,0,1,1,1,1,0,1,1,1,1,1,0,1,0,1,0,0,1,1,1,1,0,1,0,0,1,0,1,1,0,0,1,1,0,1,1,1,0,1,1,0,1,0],
+        "10":[1,0,0,0,0,0,0,1,1,0,1,0,0,0,1,0,0,0,0,1,1,1,0,0,0,0,1,0,1,0,0,1,0,1,0,1,0,0,1,0,0,0,1,0,0,1,0,0,0,1,1,1,0,1,1,1,1,1,1,0,0,1,0,1,0,1,0,0,0,0,1,0,1,0,0,1,0,1,1,1,0,1,1,1,1,1,1,0,1,1,0,0,0,1,1,1,1,0,0,0,0,0,1,1,1,1,0,0,1,0,1,0,1,0,0,1,1,1,0,0,1,1,1,1,1,0,1,1,1,0,0,0,1,1,1,0,0,0,0,0,1,1,1,1,1,0,0,1,0,1,1,1,1,1,0,1,0,0,1,1,1,1,1,1,1,1,0,1,1,0,0,1,0,0,1,1,1,1,0,1,0,1,1,1,0,0,0,0,1,1,0,1,1,1,0,1,1,0,1,0],
+        "11":[1,1,0,0,0,0,0,1,1,0,1,0,0,0,1,0,0,0,0,1,1,0,0,0,0,0,1,0,1,0,0,1,0,1,0,1,0,0,1,0,0,1,1,0,0,1,0,0,0,1,1,1,0,1,1,1,1,1,1,0,1,0,0,1,0,1,0,0,0,0,1,0,1,0,0,1,0,1,1,1,0,1,1,1,1,1,1,0,1,1,0,0,0,1,1,1,1,0,0,1,0,0,1,1,1,1,0,0,1,0,1,0,1,0,0,1,1,1,0,1,0,1,1,1,1,0,1,1,1,0,0,0,1,1,1,0,0,0,0,1,1,0,0,1,1,0,0,1,0,1,1,1,1,1,0,1,0,0,1,1,1,1,0,0,1,1,0,1,1,0,0,1,0,0,1,1,1,1,0,1,0,0,1,1,0,0,0,0,1,1,0,1,1,1,0,1,1,0,1,0]
+      }
+    };
+
+    let tab = 'mzm';
+    let plusChirality = true;
+    let sector = '11';
+
+    function cssVar(name, fallback) {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return v || fallback;
+    }
+
+    function setTab(next) {
+      tab = next;
+      for (const id of ['mzm', 'edge', 'toric']) {
+        const el = document.getElementById('tab-' + id);
+        if (id === tab) {
+          el.className = 'px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]';
+        } else {
+          el.className = 'px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]';
+        }
+      }
+      document.getElementById('controls-edge').className = tab === 'edge' ? 'flex items-center gap-2' : 'hidden';
+      document.getElementById('controls-toric').className = tab === 'toric' ? 'flex items-center gap-1.5 font-mono' : 'hidden';
+      draw();
+    }
+
+    function toggleChirality() {
+      plusChirality = !plusChirality;
+      document.getElementById('chirality-btn').textContent = plusChirality ? 'κ = +0.25 (→)' : 'κ = -0.25 (←)';
+      draw();
+    }
+
+    function setSector(sec) {
+      sector = sec;
+      for (const s of ['00', '10', '01', '11']) {
+        const el = document.getElementById('sec-' + s);
+        el.className = s === sector
+          ? 'px-1.5 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)]'
+          : 'px-1.5 py-0.5 rounded border border-[var(--card-border)] bg-[var(--card)]';
+      }
+      draw();
+    }
+
+    function draw() {
+      const canvas = document.getElementById('vis-canvas');
+      const ctx = canvas.getContext('2d');
+      const fg = cssVar('--foreground', '#e2e8f0');
+      const muted = cssVar('--muted-foreground', '#94a3b8');
+      const border = cssVar('--card-border', '#334155');
+      const c1 = cssVar('--chart-1', '#38bdf8');
+      const c2 = cssVar('--chart-2', '#fbbf24');
+      const c3 = cssVar('--chart-3', '#34d399');
+      const c4 = cssVar('--chart-4', '#f43f5e');
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const metrics = document.getElementById('side-metrics');
+      const pill = document.getElementById('status-pill');
+
+      if (tab === 'mzm') {
+        pill.textContent = 'C++ SimplicialLDLT Kato Braid';
+        const ox = 36, oy = 24;
+        const cellXY = (r1, r2) => [ox + 22.5 * r2 + 7.2 * r1, oy + 15.2 * r1];
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 0.8;
+        for (let r1 = 0; r1 < 16; r1++) {
+          for (let r2 = 0; r2 < 16; r2++) {
+            const [x, y] = cellXY(r1, r2);
+            if (r1 + 1 < 16) { const [nx, ny] = cellXY(r1 + 1, r2); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(nx, ny); ctx.stroke(); }
+            if (r2 + 1 < 16) { const [nx, ny] = cellXY(r1, r2 + 1); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(nx, ny); ctx.stroke(); }
+          }
+        }
+        const vPos = [[2.5, 2.5], [2.5, 9.5], [9.5, 9.5], [9.5, 2.5]].map(([a, b]) => cellXY(a, b));
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = c1;
+        ctx.beginPath(); ctx.moveTo(vPos[0][0], vPos[0][1]); ctx.quadraticCurveTo((vPos[0][0]+vPos[1][0])/2, vPos[0][1]-22, vPos[1][0], vPos[1][1]); ctx.stroke();
+        ctx.strokeStyle = c3;
+        ctx.beginPath(); ctx.moveTo(vPos[1][0], vPos[1][1]); ctx.quadraticCurveTo(vPos[1][0]+28, (vPos[1][1]+vPos[2][1])/2, vPos[2][0], vPos[2][1]); ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let r1 = 0; r1 < 16; r1++) {
+          for (let r2 = 0; r2 < 16; r2++) {
+            const val = DATA.mzm[r1][r2];
+            const [x, y] = cellXY(r1, r2);
+            ctx.beginPath();
+            if (val > 0.03) {
+              ctx.arc(x, y, 2.0 + 7.5 * Math.sqrt(val), 0, Math.PI * 2);
+              ctx.fillStyle = val > 0.3 ? c2 : c1;
+              ctx.globalAlpha = Math.min(1, 0.35 + 0.7 * val);
+            } else {
+              ctx.arc(x, y, 1.3, 0, Math.PI * 2);
+              ctx.fillStyle = muted;
+              ctx.globalAlpha = 0.45;
+            }
+            ctx.fill();
+          }
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = fg;
+        ctx.font = 'bold 11px monospace';
+        vPos.forEach(([x, y], i) => ctx.fillText('v' + (i + 1), x - 6, y + 4));
+
+        metrics.innerHTML = `
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
+            <div class="font-semibold">Sparse Kato Scaling (C++20)</div>
+            <div class="font-mono text-[11px] space-y-1 text-[var(--muted-foreground)]">
+              <div class="flex justify-between"><span>16×16 (P=512)</span><span class="text-[var(--foreground)]">0.30 s</span></div>
+              <div class="flex justify-between"><span>32×32 (P=2,048)</span><span class="text-[var(--foreground)]">6.11 s</span></div>
+              <div class="flex justify-between"><span>48×48 (P=4,608)</span><span class="text-[var(--foreground)]">24.6 s</span></div>
+            </div>
+          </div>
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1">
+            <div class="font-semibold">48×48 Non-Abelian Convergence</div>
+            <div class="font-mono text-[11px] space-y-0.5">
+              <div>|MZM|: <span class="text-[var(--muted-foreground)]">3.76e-10</span></div>
+              <div>||[O₁₂,O₂₃]||_F: <span class="text-[var(--muted-foreground)]">2.44946</span> (√6=2.44949)</div>
+              <div>Artin err: <span class="text-[var(--muted-foreground)]">5.47e-5</span></div>
+              <div>SU(2) trace: <span class="text-[var(--muted-foreground)]">0.50002</span> (Ising 0.5)</div>
+            </div>
+          </div>`;
+      } else if (tab === 'edge') {
+        const idx = parseInt(document.getElementById('time-slider').value, 10);
+        const tVal = (idx * 0.75).toFixed(2);
+        pill.textContent = `t = ${tVal} | NEON P=100k: 28.2 ms`;
+        const frames = plusChirality ? DATA.edgePlus : DATA.edgeMinus;
+        const prof = frames[idx];
+        const x0 = 42, y0 = 26, w = 454, h = 212;
+
+        ctx.strokeStyle = border; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x0, y0 + h); ctx.lineTo(x0 + w, y0 + h); ctx.stroke();
+
+        const vacX = x0 + (8 / 19) * w;
+        ctx.setLineDash([4, 3]); ctx.strokeStyle = c4; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(vacX, y0 + 6); ctx.lineTo(vacX, y0 + h); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = c4; ctx.font = '11px monospace';
+        ctx.fillText('vacancy (r₁=8)', vacX - 42, y0 + 16);
+
+        ctx.beginPath();
+        ctx.moveTo(x0, y0 + h);
+        prof.forEach((v, r1) => {
+          const px = x0 + (r1 / 19) * w;
+          const py = y0 + h - (v / 0.5) * (h - 28);
+          ctx.lineTo(px, py);
+        });
+        ctx.lineTo(x0 + w, y0 + h);
+        ctx.closePath();
+        ctx.fillStyle = plusChirality ? c1 : c3;
+        ctx.globalAlpha = 0.22; ctx.fill(); ctx.globalAlpha = 1;
+
+        ctx.beginPath();
+        prof.forEach((v, r1) => {
+          const px = x0 + (r1 / 19) * w;
+          const py = y0 + h - (v / 0.5) * (h - 28);
+          if (r1 === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.strokeStyle = plusChirality ? c1 : c3; ctx.lineWidth = 2.4; ctx.stroke();
+
+        ctx.fillStyle = muted; ctx.font = '11px monospace';
+        [0, 4, 8, 12, 16, 19].forEach(r1 => ctx.fillText(String(r1), x0 + (r1 / 19) * w - 4, y0 + h + 16));
+
+        metrics.innerHTML = `
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
+            <div class="font-semibold">Chiral Vacancy Detour</div>
+            <p class="text-[var(--muted-foreground)] leading-snug">
+              Drag slider <code>t</code> to watch the Majorana edge wavepacket climb around the boundary vacancy at <code>r₁ = 8</code> with 99.7% boundary retention and zero backscattering.
+            </p>
+          </div>
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[11px] space-y-1">
+            <div>NEON Bessel–Chebyshev:</div>
+            <div class="text-[var(--muted-foreground)]">P = 100,000 spins: 28.2 ms</div>
+            <div class="text-[var(--muted-foreground)]">vs dense eigh diff: 1.7e-14</div>
+          </div>`;
+      } else {
+        pill.textContent = `C++ Toric P=1,000,000: 58.2 ms`;
+        const bits = DATA.loops[sector];
+        const step = 23, tx0 = 148, ty0 = 26;
+        ctx.strokeStyle = c1; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+        for (let gx = 0; gx < 10; gx++) {
+          for (let gy = 0; gy < 10; gy++) {
+            const cx = tx0 + gx * step, cy = ty0 + gy * step;
+            const eh = 2 * (gx * 10 + gy), ev = eh + 1;
+            if (bits[eh] && gy > 0) { ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx, cy - step); ctx.stroke(); }
+            if (bits[ev] && gx > 0) { ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx - step, cy); ctx.stroke(); }
+          }
+        }
+        ctx.fillStyle = muted;
+        for (let gx = 0; gx < 10; gx++) {
+          for (let gy = 0; gy < 10; gy++) {
+            ctx.beginPath(); ctx.arc(tx0 + gx * step, ty0 + gy * step, 1.8, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        metrics.innerHTML = `
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
+            <div class="font-semibold">Closed-Loop Condensate</div>
+            <p class="text-[var(--muted-foreground)] leading-snug">
+              Same quenched disorder mask <code>(π, c)</code> across all 4 topological sectors: switching <code>(w_x, w_y)</code> inserts non-contractible dual loops while keeping <code>B_p = +1</code> everywhere.
+            </p>
+          </div>
+          <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono text-[11px] space-y-1">
+            <div>Kitaev–Preskill S_topo: -1 bit</div>
+            <div class="text-[var(--muted-foreground)]">Py P=10,000: 14.7 ms</div>
+            <div class="text-[var(--muted-foreground)]">C++ P=1,000,000: 58.2 ms</div>
+          </div>`;
+      }
+    }
+
+    window.addEventListener('themechange', draw);
+    draw();
+  </script>
+    </div>
+  </div>
+</body>
+</html>
