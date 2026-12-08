@@ -405,7 +405,7 @@ class TestFermionicSectorEDAndCAMPS(unittest.TestCase):
         )
         ed42_weak_rung = m42_weak_rung.exact_sector_ed(compute_gap=False)
         self.assertFalse(ed42_weak_rung["d_wave_sign_reversal_verified"])
-        self.assertNotEqual(ed42_weak_rung["dominant_pairing_candidate"], "d_wave_rung_singlet")
+        self.assertEqual(ed42_weak_rung["dominant_pairing_candidate"], "weak_rung_coupling")
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

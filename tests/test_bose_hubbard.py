@@ -141,7 +141,7 @@ class TestBoseHubbardAndBosonization(unittest.TestCase):
         self.assertTrue(ana["solver_eligibility"]["mps"]["eligible"])
         self.assertFalse(ana["solver_eligibility"]["camps"]["eligible"])
         self.assertFalse(ana["solver_eligibility"]["majorana_qmc"]["eligible"])
-        self.assertTrue(any("Hohenberg" in w or "Mermin-Wagner" in w for w in ana["geometry_warnings"]))
+        self.assertTrue(any("Pitaevskii-Stringari" in w for w in ana["geometry_warnings"]))
 
         with self.assertRaises(SolverRefusalError):
             run_experiment(sp_low_cut, solver="camps")

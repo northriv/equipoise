@@ -103,6 +103,20 @@ def main() -> None:
             f"{mps_m['phase_diagnosis']} ({mps_m['elapsed_s']:.3f}s)"
         )
         print(f"    CAMPS guardrail: eligible={camps_m['eligible']} ({camps_m['reason'][:92]}...)")
+        if u_val < 2.0:
+            r_nm5 = run_experiment(
+                QuantumLatticeModelSpec(
+                    family="bose_hubbard_1d", n_sites=10, bc_x="open", n_max=5, n_bosons=10, t=1.0, U=u_val, V=0.0
+                ),
+                solver="ed",
+                compute_gap=True,
+            )["observables"]
+            print(
+                f"    Fock-cutoff convergence check (n_max = 5, dim = {r_nm5['sector_dimension']:,d}): "
+                f"E/L = {r_nm5['energy_per_site']:+.8f} | f_cond = {r_nm5['condensate_fraction']:.5f} | "
+                f"K_LL = {r_nm5['luttinger_K_est']:.4f} | Delta_c = {r_nm5['mott_charge_gap']:.5f} | "
+                f"P(n_max=5) = {r_nm5['max_cutoff_occupancy_prob']:.5f}"
+            )
 
     # 2. Analytical Bosonization & Exact Bethe-Ansatz K_LL Cross-Validation on Hard-Core Ring
     l_hc = 20 if HAS_CPP else 14

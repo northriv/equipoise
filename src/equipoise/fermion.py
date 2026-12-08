@@ -1045,7 +1045,8 @@ class FermionicLatticeModel:
                 s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
                 s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
                 is_doped_2d = abs(self.hole_doping) > 1e-6
-                d_wave_rev = bool(is_doped_2d and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
+                has_coupled_rungs = abs(self.t_perp) >= 0.35 * max(1e-9, abs(self.t))
+                d_wave_rev = bool(is_doped_2d and has_coupled_rungs and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
 
                 channels = {
                     "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
@@ -1057,11 +1058,14 @@ class FermionicLatticeModel:
                 }
                 if not is_doped_2d and self.U > 1e-9:
                     dom_ch = "mott_rung_singlet_insulator (half_filled)"
+                elif not has_coupled_rungs and s_sw_nl <= 5e-3:
+                    dom_ch = "weak_rung_coupling"
                 elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
                     dom_ch = "d_wave_rung_singlet"
                 else:
+                    rung_lbl = "extended_s_wave_rung_singlet" if s_cross_nl > 1e-3 else "short_range_rung_singlet"
                     cand_map = {
-                        "extended_s_wave_rung_singlet": s_rung_nl,
+                        rung_lbl: s_rung_nl,
                         "leg_bond_singlet": s_leg_nl,
                         "onsite_singlet_s_wave": s_sw_nl,
                         "rung_triplet_p_wave": s_tp_nl,
@@ -1659,7 +1663,8 @@ class FermionicLatticeModel:
             s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
             s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
             is_doped_2d = abs(self.hole_doping) > 1e-6
-            d_wave_rev = bool(is_doped_2d and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
+            has_coupled_rungs = abs(self.t_perp) >= 0.35 * max(1e-9, abs(self.t))
+            d_wave_rev = bool(is_doped_2d and has_coupled_rungs and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
 
             channels = {
                 "d_wave_rung_singlet": s_rung_nl if d_wave_rev else 0.0,
@@ -1671,11 +1676,14 @@ class FermionicLatticeModel:
             }
             if not is_doped_2d and self.U > 1e-9:
                 dom_ch = "mott_rung_singlet_insulator (half_filled)"
+            elif not has_coupled_rungs and s_sw_nl <= 5e-3:
+                dom_ch = "weak_rung_coupling"
             elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
                 dom_ch = "d_wave_rung_singlet"
             else:
+                rung_lbl = "extended_s_wave_rung_singlet" if s_cross_nl > 1e-3 else "short_range_rung_singlet"
                 cand_map = {
-                    "extended_s_wave_rung_singlet": s_rung_nl,
+                    rung_lbl: s_rung_nl,
                     "leg_bond_singlet": s_leg_nl,
                     "onsite_singlet_s_wave": s_sw_nl,
                     "rung_triplet_p_wave": s_tp_nl,

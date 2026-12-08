@@ -208,6 +208,12 @@ class TestSpin1HaldaneAndLocalHilbertSpace(unittest.TestCase):
             self.assertAlmostEqual(r["edge_spin_left_polarized"], 0.5, places=6)
             self.assertAlmostEqual(r["edge_spin_right_polarized"], 0.5, places=6)
             self.assertAlmostEqual(r["string_order_bulk"], 4.0 / 9.0, delta=1e-3)
+        # Open-chain AKLT string order is strictly independent of separation r (finite-L shift only)
+        self.assertLess(max(r_ak["string_order_corr"]) - min(r_ak["string_order_corr"]), 1e-12)
+        # Edge Spin-1/2 magnetization profile decays exponentially from the chain ends (~ (-1/3)^i)
+        prof = r_ed["edge_polarized_sz_profile"]
+        self.assertAlmostEqual(float(prof[0]), 2.0 / 3.0, delta=2e-3)
+        self.assertAlmostEqual(float(prof[1]), -2.0 / 9.0, delta=2e-3)
 
         # Exact AKLT MPS statevector is a strict zero-variance eigenstate of H_AKLT
         ak_small = Spin1HaldaneChain(n_sites=5, bc="open", J=1.0, beta_bq=1.0 / 3.0)
@@ -275,6 +281,11 @@ class TestSpin1HaldaneAndLocalHilbertSpace(unittest.TestCase):
         self.assertNotIn("https://", html_sc)
 
         disp = EquipoiseMcpDispatcher()
+        # Direct Python keyword aliases D= and beta= on QuantumLatticeModelSpec
+        sp_alias = QuantumLatticeModelSpec(family="spin1_haldane_chain", n_sites=6, boundary="open", D=0.5, beta=1.0 / 3.0)
+        self.assertAlmostEqual(sp_alias.D_aniso, 0.5, places=12)
+        self.assertAlmostEqual(sp_alias.D, 0.5, places=12)
+        self.assertAlmostEqual(sp_alias.beta_bq, 1.0 / 3.0, places=12)
         mcp_ak = disp.call_tool(
             "run_experiment",
             {

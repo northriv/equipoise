@@ -112,10 +112,11 @@ def main() -> int:
             f"|p0-p1| = {ob['spt_entanglement_doublet_splitting']:.2e}"
         )
     ed_ak = cmp_aklt["runs"]["spin1_ed"]["observables"]
+    prof_half = [round(float(x), 4) for x in ed_ak["edge_polarized_sz_profile"][: l_aklt // 2]]
     print(
-        f"    * Fractionalized Open-Edge Spin-1/2 Moments (S_tot^z = +1): "
-        f"sum_{{i<L/2}} <S_i^z> = {ed_ak['edge_spin_left_polarized']:+.6f}, "
-        f"sum_{{i>=L/2}} <S_i^z> = {ed_ak['edge_spin_right_polarized']:+.6f}"
+        f"    * Fractionalized Open-Edge Spin-1/2 Localization (S_tot^z = +1): "
+        f"<S_i^z>_{{i=0..{l_aklt // 2 - 1}}} = {prof_half} (~(-1/3)^i), "
+        f"half-chain sums = ({ed_ak['edge_spin_left_polarized']:+.6f}, {ed_ak['edge_spin_right_polarized']:+.6f})"
     )
     print(
         f"    * Half-Chain SPT Schmidt Spectrum (S_tot^z = +1): "

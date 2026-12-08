@@ -345,10 +345,14 @@ class SpinModelSpec:
     n_up: int | None = None
     n_down: int | None = None
     n_elec: int | None = None
-    # Generalized d >= 2 Spin-1 Haldane / AKLT chain parameters (spin1_haldane_chain)
+    # Generalized d >= 2 Spin-1 Haldane / AKLT chain parameters (spin1_haldane_chain; D and beta accepted as aliases)
     beta_bq: float = 0.0
     D_aniso: float = 0.0
     sz_target: int = 0
+    beta: float | None = None
+    D: float | None = None
+    hz: float | None = None
+    hx: float | None = None
     # Generalized d = n_max + 1 Bosonic lattice parameters (bose_hubbard_1d)
     n_max: int = 3
     n_bosons: int | None = None
@@ -366,6 +370,21 @@ class SpinModelSpec:
         self.n_max = int(self.n_max)
         if self.n_max < 1 or self.n_max > 15:
             raise ValueError(f"n_max must satisfy 1 <= n_max <= 15 (got {self.n_max})")
+        if self.D is not None:
+            self.D_aniso = float(self.D)
+        else:
+            self.D_aniso = float(self.D_aniso)
+        self.D = float(self.D_aniso)
+        if self.beta is not None:
+            self.beta_bq = float(self.beta)
+        else:
+            self.beta_bq = float(self.beta_bq)
+        self.beta = float(self.beta_bq)
+        if (self.hx is not None or self.hz is not None) and self.B_cubic is None:
+            bx_init = float(self.hx or 0.0)
+            bz_init = float(self.hz or 0.0)
+            if abs(bx_init) > 0.0 or abs(bz_init) > 0.0:
+                self.B_cubic = (bx_init, 0.0, bz_init)
         if self.boundary is not None:
             b = str(self.boundary).strip().lower()
             if b == "torus":
@@ -666,7 +685,7 @@ class SpinModelSpec:
                     "parameter": "1D Quasi-BEC vs 3D true BEC & interaction couplings",
                     "resolved_value": f"t = {bm.t:+.4f}, U = {bm.U:+.4f} (on-site (U/2) n_i(n_i-1)), V = {bm.V:+.4f}, mu = {bm.mu:+.4f}, bc = {bm.bc}",
                     "explicitly_specified": bool({"t", "U", "V", "mu", "boundary", "bc_x"} & exp),
-                    "confirm_if_ambiguous": "In 1D at U > 0, Hohenberg / Mermin-Wagner forbids true thermodynamic BEC: Penrose-Onsager f_cond = lambda_max(rho^(1)) / N_bosons measures 1D quasi-condensation (f_cond ~ L^{-1/(2 K_LL)} in the Tomonaga-Luttinger superfluid vs f_cond ~ 1/L in the Mott insulator).",
+                    "confirm_if_ambiguous": "In 1D at T = 0 with U > 0 (or hard-core n_max = 1), quantum fluctuations forbid true thermodynamic BEC (Pitaevskii-Stringari theorem): Penrose-Onsager f_cond = lambda_max(rho^(1)) / N_bosons measures 1D quasi-condensation (f_cond ~ L^{-1/(2 K_LL)} in the Tomonaga-Luttinger superfluid vs f_cond ~ 1/L in the Mott insulator).",
                 }
             )
             return items
@@ -1389,10 +1408,12 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         ph_hole_sym = bool(bm.n_max == 1 and bm.n_bosons * 2 == n_s)
 
         g_warns_b: List[str] = [
-            "In 1D with repulsive interactions (U > 0 or hard-core n_max = 1), Hohenberg / Mermin-Wagner forbids true thermodynamic "
-            "Bose-Einstein condensation (ODLRO): the Penrose-Onsager 1-RDM largest-eigenvalue fraction f_cond = lambda_max(rho^(1)) / N_bosons "
-            "diagnoses 1D quasi-condensation with algebraic off-diagonal order <b_i^dag b_{i+r}> ~ r^{-1/(2 K_LL)} (f_cond ~ L^{-1/(2 K_LL)} -> 0 "
-            "slowly in the Tomonaga-Luttinger superfluid vs exponential decay and f_cond ~ 1/L in the Mott/CDW insulator; only U = V = 0 has f_cond = 1)."
+            "In 1D at T = 0 with repulsive interactions (U > 0 or hard-core n_max = 1), zero-point quantum fluctuations (Pitaevskii-Stringari "
+            "uncertainty-relation theorem) forbid true thermodynamic Bose-Einstein condensation (ODLRO): the Penrose-Onsager 1-RDM "
+            "largest-eigenvalue fraction f_cond = lambda_max(rho^(1)) / N_bosons diagnoses 1D quasi-condensation with algebraic off-diagonal "
+            "decay <b_i^dag b_{i+r}> ~ r^{-1/(2 K_LL)} (f_cond ~ L^{-1/(2 K_LL)} -> 0 slowly in the Tomonaga-Luttinger superfluid vs "
+            "exponential decay and f_cond ~ 1/L in the gapped Mott/CDW insulator, where `luttinger_K_est` is only a finite-q_1 structure-factor "
+            "estimator decaying as O(1/L) rather than a Luttinger parameter; only U = V = 0 has f_cond = 1)."
         ]
         if bm.n_max >= 2 and abs(bm.U) < 0.8 * max(1e-6, abs(bm.t)) and bm.n_bosons >= 2 and bm.n_max < min(bm.n_bosons, 5):
             g_warns_b.append(
@@ -1455,7 +1476,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "assumption_checklist": spec.assumption_checklist(),
             "conventions": {
                 "spin_operator": f"Truncated bosonic Fock operators b_i, b_i^dag, n_i = b_i^dag b_i on d = n_max + 1 = {loc_d} basis |0>,...,|{bm.n_max}>",
-                "zeeman_term": "-mu sum_i n_i (chemical potential in grand-canonical Mott charge gap Delta_c = E_0(N+1) + E_0(N-1) - 2 E_0(N))",
+                "zeeman_term": "-mu sum_i n_i (chemical potential; canonical charge gap Delta_c = E_0(N+1) + E_0(N-1) - 2 E_0(N) is evaluated across fixed-N canonical sectors)",
                 "crystallographic_axes": "1D bosonic lattice chain / periodic ring",
                 "energy_units": "Dimensionless units of the nearest-neighbor boson hopping t",
             },
@@ -2770,8 +2791,8 @@ def run_experiment(
         },
         "interpretation_guardrails": (
             [
-                "In 1D with repulsive interactions (U > 0 or hard-core n_max = 1), Hohenberg / Mermin-Wagner forbids true thermodynamic BEC: Penrose-Onsager f_cond = lambda_max(rho^(1)) / N_bosons diagnoses 1D quasi-condensation with algebraic <b_i^dag b_{i+r}> ~ r^{-1/(2 K_LL)} (f_cond ~ L^{-1/(2 K_LL)} in the Tomonaga-Luttinger superfluid vs exponential localization f_cond ~ 1/L in the Mott/CDW insulator).",
-                "At unit integer filling (n = 1), the 1D Superfluid-to-Mott transition is of Berezinskii-Kosterlitz-Thouless (BKT) type at K_c(n=1) = 2 ((U/t)_c ~ 3.37), where the Mott charge gap Delta_c = E_0(N+1) + E_0(N-1) - 2 E_0(N) opens exponentially slowly.",
+                "In 1D at T = 0 with repulsive interactions (U > 0 or hard-core n_max = 1), quantum fluctuations (Pitaevskii-Stringari theorem) forbid true thermodynamic BEC: Penrose-Onsager f_cond = lambda_max(rho^(1)) / N_bosons diagnoses 1D quasi-condensation with algebraic <b_i^dag b_{i+r}> ~ r^{-1/(2 K_LL)} (f_cond ~ L^{-1/(2 K_LL)} in the Tomonaga-Luttinger superfluid vs exponential localization f_cond ~ 1/L in the Mott/CDW insulator, where `luttinger_K_est` is a finite-q_1 structure-factor estimator rather than a Luttinger parameter).",
+                "At unit integer filling (n = 1), the 1D Superfluid-to-Mott transition is of Berezinskii-Kosterlitz-Thouless (BKT) type at K_c(n=1) = 2 ((U/t)_c ~ 3.37), where the canonical charge gap Delta_c = E_0(N+1) + E_0(N-1) - 2 E_0(N) opens exponentially slowly.",
             ]
             if spec.is_bosonic
             else (

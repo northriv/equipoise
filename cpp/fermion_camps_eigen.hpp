@@ -1924,14 +1924,17 @@ private:
             obs.pair_triplet_pwave_conn_nonlocal_sum = s_tp;
             const double doping_2d = 1.0 - static_cast<double>(n_elec_) / static_cast<double>(n_sites_);
             const bool is_doped_2d = std::abs(doping_2d) > 1e-6;
-            obs.d_wave_sign_reversal_verified = (is_doped_2d && s_rung > 1e-2 && s_cross < -1e-2);
+            const bool has_coupled_rungs = std::abs(t_perp_) >= 0.35 * std::max(1e-9, std::abs(t_));
+            obs.d_wave_sign_reversal_verified = (is_doped_2d && has_coupled_rungs && s_rung > 1e-2 && s_cross < -1e-2);
 
             if (!is_doped_2d && U_ > 1e-9) {
                 obs.dominant_pairing_candidate = "mott_rung_singlet_insulator (half_filled)";
+            } else if (!has_coupled_rungs && s_sw <= 5e-3) {
+                obs.dominant_pairing_candidate = "weak_rung_coupling";
             } else if (obs.d_wave_sign_reversal_verified && s_rung >= std::max({s_sw, s_tp, s_leg})) {
                 obs.dominant_pairing_candidate = "d_wave_rung_singlet";
             } else {
-                std::string dom = "extended_s_wave_rung_singlet";
+                std::string dom = (s_cross > 1e-3) ? "extended_s_wave_rung_singlet" : "short_range_rung_singlet";
                 double best_v = s_rung;
                 if (s_leg > best_v) {
                     best_v = s_leg;
