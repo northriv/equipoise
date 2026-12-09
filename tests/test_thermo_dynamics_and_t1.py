@@ -85,7 +85,27 @@ class TestThermoDynamicsAndNmrT1(unittest.TestCase):
         ft_ex = run_ftlm_thermodynamics(sp, temps, method="exact_full")
 
         self.assertEqual(bt_py.backend_used, "python")
+        self.assertLessEqual(int(np.max(bt_py.max_bond_dim_used)), 32)
+        self.assertLessEqual(int(np.max(bt_def.max_bond_dim_used)), 32)
         self.assertLess(float(np.max(np.abs(bt_py.wightman_spacetime - ex.wightman_spacetime))), 1.0e-2)
+
+        # Regression test: Python Barthel TFD must strictly obey chi_dyn (never inflating to chi_cool * d^2 = 128)
+        sp_xyz8 = SpinModelSpec(
+            family="heisenberg_xyz_chain", n_sites=8, Jx=1.0, Jy=0.6, Jz=1.4, boundary="open"
+        )
+        bt_xyz8_py = run_finite_t_spin_dynamics(
+            sp_xyz8,
+            [5.0],
+            method="barthel_tfd",
+            t_max_meV_inv=0.24,
+            dt_meV_inv=0.08,
+            chi_cool=32,
+            chi_dyn=48,
+            source_sites=(4,),
+            components=("z",),
+            use_cpp=False,
+        )
+        self.assertLessEqual(int(np.max(bt_xyz8_py.max_bond_dim_used)), 48)
         self.assertLess(float(np.max(np.abs(bt_def.wightman_spacetime - ex.wightman_spacetime))), 1.0e-2)
         rel_sqw = float(np.max(np.abs(bt_py.sqw_total - ex.sqw_total)) / np.max(ex.sqw_total))
         self.assertLess(rel_sqw, 1.0e-2)

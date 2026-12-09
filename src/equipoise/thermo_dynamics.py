@@ -452,28 +452,25 @@ def _evolve_barthel_wightman_correlator_python(
     # Apply B_{source,phys} (x) I_anc to site `source_site`
     phi[source_site] = np.einsum("pq,lqar->lpar", source_op_b, phi[source_site])
 
+    out_gw = np.zeros((n_steps + 1, n), dtype=np.complex128)
+    out_hs = np.zeros(n_steps + 1, dtype=np.float64)
+    out_chi = np.ones(n_steps + 1, dtype=np.int64)
+
+    # Measure exact t = 0 overlap directly on un-truncated |Phi(0)> before right-to-left chi_max canonicalization
+    out_gw[0] = _measure_all_sites_super_overlap_python(tfd_beta_state, phi, target_site_ops_a)
+
     log_phi_norm = 0.0
     for i in range(n - 2, -1, -1):
         th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
         if float(np.linalg.norm(th6)) <= 1.0e-30:
-            return (
-                np.zeros((n_steps + 1, n), dtype=np.complex128),
-                np.zeros(n_steps + 1, dtype=np.float64),
-                np.ones(n_steps + 1, dtype=np.int64),
-            )
+            return out_gw, out_hs, out_chi
         al, ar, nrm_s, _, _ = _svd_split_super_two_site(
-            th6, chi_max=max(chi_max, th6.shape[0] * d * d), direction="left", svd_cutoff=0.0
+            th6, chi_max=int(chi_max), direction="left"
         )
         phi[i] = al
         phi[i + 1] = ar
         log_phi_norm += math.log(nrm_s)
 
-    out_gw = np.zeros((n_steps + 1, n), dtype=np.complex128)
-    out_hs = np.zeros(n_steps + 1, dtype=np.float64)
-    out_chi = np.ones(n_steps + 1, dtype=np.int64)
-
-    amp0 = math.exp(log_phi_norm)
-    out_gw[0] = amp0 * _measure_all_sites_super_overlap_python(tfd_beta_state, phi, target_site_ops_a)
     out_chi[0] = max((int(phi[k].shape[3]) for k in range(n - 1)), default=1)
 
     use_tebd = evolver.startswith("tebd")
@@ -655,10 +652,20 @@ def _compute_si_moriya_nmr_t1(
     larmor_freq_MHz: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Evaluates the SI-calibrated nuclear spin-lattice relaxation rate `1 / T_1(T)` [`s^-1`]
+    Evaluates the SI-unit-converted nuclear spin-lattice relaxation rate `1 / T_1(T)` [`s^-1`]
     and `1 / (T_1 T)(T)` [`(s * K)^-1`]:
-        `S_{B_perp}(omega_0; T) [T^2 / meV] = (1 / N_q) sum_q Re Tr[P_perp A(q) S_m(q, omega_0; T) A(q)^dag]`,
+        `S_{B_perp}(omega_0; T) [T^2 / meV] = (1 / N_q) sum_{q, alpha} W_{q, alpha} S_{m, alpha}(q, omega_0; T)`,
         `1 / T_1(T) [s^-1] = 0.5 * gamma_rad^2 * HBAR_MEV_S * S_{B_perp}(omega_0; T)`.
+
+    Scope & physical caveats:
+      - Exact SI conversion applies to the physical prefactor `0.5 * gamma_n^2 * hbar` (`T^2 / meV -> s^-1`).
+        On finite clusters with discrete excitation poles, low-frequency spectral weight `S(q, omega_0 -> 0; T)`
+        depends on the Gaussian window broadening `eta_meV` (`t_max_meV_inv`) and cluster size `N`, so
+        comparing absolute rates with experiment requires `(N, eta)` extrapolation.
+      - Contracts diagonal transverse hyperfine weights `W_{q, alpha} = (A(q)^dag P_perp A(q))[alpha, alpha]`
+        with the diagonal moment correlators `S_{m, alpha}(q, omega_0; T)`; off-diagonal cross-correlators
+        `S_{m, alpha != beta}` (relevant under DM interactions, off-diagonal `Gamma` exchange, or tilted fields)
+        are omitted here.
     """
     iso = get_nuclear_isotope(isotope)
     qs = np.asarray(q_vectors, dtype=np.float64)
@@ -742,7 +749,20 @@ def _compute_si_moriya_nmr_t1(
 class FiniteTDynamicsResult:
     """
     Finite-temperature dynamical spin/magnetic-moment correlation result (`S(q, omega; T)`,
-    `chi''(q, omega; T)`, Kubo sum rule, and SI-calibrated Moriya NMR `1 / T_1(T)` [`s^-1`]).
+    `chi''(q, omega; T)`, `source_sites`-pinned FDT Kubo sum rule, and SI-unit-converted Moriya
+    NMR `1 / T_1(T)` [`s^-1`]).
+
+    Notes:
+      - `chi_kubo_sum_rule_emu_per_mol` integrates the `q = 0` FDT sum rule of the `source_sites`-averaged
+        correlator `(1 / |S|) sum_{r0 in S} sum_j C_{j, r0}(t; T)` (plus `vv_diag` when `observable='magnetic_moment'`).
+        On a translation-invariant ring all sites are equivalent and this estimates bulk `chi_{aa}(T)` up to
+        finite-`t_max` / Gaussian window `eta_broadening_meV` bias; on an open or inhomogeneous cluster with a
+        single `source_site` (`source_sites='auto'` or `'center'`), it yields the site-pinned local susceptibility
+        `chi_{r0, tot}(T)` rather than the uniform bulk average (pass `source_sites='all'` or use
+        `run_purification_thermodynamics` / `run_ftlm_thermodynamics` for uniform bulk `chi(T)`).
+      - `nmr_inv_t1_s_inv` converts diagonal moment spectra `S_{aa}(q, omega_0; T)` to exact SI units (`s^-1`),
+        omitting off-diagonal `S_{a != b}` cross-terms and carrying finite-cluster `(N, eta_broadening_meV)`
+        resolution dependence near `omega_0 -> 0`.
     """
 
     method_used: str
@@ -1283,16 +1303,24 @@ def run_finite_t_spin_dynamics(
 ) -> FiniteTDynamicsResult:
     """
     Computes finite-temperature dynamical spin / magnetic-moment structure factors
-    `S_{ab}(q, omega; T)`, dissipative susceptibilities `chi''_{ab}(q, omega; T)`, and
-    SI-calibrated nuclear spin-lattice relaxation rates `1 / T_1(T)` [`s^-1`] & `1 / (T_1 T)(T)`.
+    `S_{aa}(q, omega; T)`, dissipative susceptibilities `chi''_{aa}(q, omega; T)`, and
+    SI-unit-converted nuclear spin-lattice relaxation rates `1 / T_1(T)` [`s^-1`] & `1 / (T_1 T)(T)`.
 
     - `method`:
       * `"auto"`: uses exact full-spectrum Lehmann (`"exact_lehmann"`) when `d^N <= exact_dim_threshold`
         (default `256`), and Barthel ancilla-backwards TFD MPS real-time evolution (`"barthel_tfd"`)
         for all larger 1D chains and 2D cylinders (`L = 12 .. 32+`, `P = 12 .. 24+`).
       * `"barthel_tfd"`: forces super-site TFD real-time evolution (automatically accelerated in
-        C++20 `equipoise_cpp` when available and `use_cpp=True`).
+        C++20 `equipoise_cpp` when available and `use_cpp=True`), strictly capping bond dimensions
+        at `chi_dyn`.
       * `"exact_lehmann"`: forces exact dense Lehmann diagonalization (`dim <= 4,096`).
+    - Physical caveats:
+      * On open/inhomogeneous clusters, `chi_kubo_sum_rule_emu_per_mol` reflects the `source_sites`-pinned
+        susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)` (subject to finite-`t_max` / Gaussian `eta`
+        windowing); pass `source_sites="all"` or use `run_purification_thermodynamics` for uniform bulk `chi(T)`.
+      * `nmr_inv_t1_s_inv` applies exact SI unit conversion (`0.5 * gamma_n^2 * hbar`) to diagonal
+        `S_{aa}(q, omega_0; T)` correlators (omitting off-diagonal `S_{a != b}` cross-terms) and carries
+        finite-cluster `(N, eta_broadening_meV)` broadening sensitivity on discrete spectra.
     """
     t0 = time.perf_counter()
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
@@ -1462,7 +1490,7 @@ def run_finite_t_spin_dynamics(
                 chi_max=int(chi_cool),
                 evolver=ev_cool,
                 ancilla_gauge="none",
-                use_u1_symmetry=bool(ext.conserves_u1_sz and ev_cool == "tebd"),
+                use_u1_symmetry=False,
                 dbeta_max=dbeta_max,
                 n_disentangle_iters=0,
                 measure_energy_and_c=False,

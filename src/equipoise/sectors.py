@@ -1,0 +1,2649 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Exact Conserved-Symmetry Sector Decomposition & Inter-Sector Dynamical / Thermal Solvers
+(`equipoise.sectors`)
+========================================================================================
+
+Provides a unified algebraic layer strictly restricted to **exact conserved quantum-number
+sectors** `H = (+) _q H_q` satisfying `||[H, P_q]|| == 0`:
+
+1. **`SectorDecomposition`**:
+   - Verifies exact symmetry conservation (`||[H, Q]|| == 0` / block leakage `|| (I - P_q) H P_q || <= tol`)
+     at construction and deterministically refuses broken-symmetry Hamiltonians via
+     `SectorConservationError(SolverRefusalError)`.
+   - Never conflates non-conserved Crystal-Electric-Field (CEF) excited multiplets (`[H, P_n] != 0`
+     under exchange) with conserved sectors; multi-level CEF + exchange systems belong to
+     `LocalMultipletExpansion` in `equipoise.multiplet_lattice`.
+   - Built-in decompositions:
+     * `SectorDecomposition.from_u1_sz(spec)` — exact `U(1)_{S^z}` magnetization sectors
+       `2 S_tot^z = m` across `d = 2` spin-1/2 (`heisenberg_xyz_chain`, axial `kitaev_heisenberg`
+       at `K = 0`) and `d = 3` Spin-1 (`spin1_haldane_chain` with `D (S_i^z)^2`, `beta_bq`, `hz`,
+       and optional vacancies).
+     * `SectorDecomposition.from_kitaev_flux(spec)` — exact `Z_2` plaquette-flux sectors `{W_p}`
+       on `kitaev_honeycomb` clusters, paired with a head-to-head cross-check adapter against the
+       exact free-Majorana 2-vison Bogoliubov flux-quench determinant (`KitaevHoneycombModel`).
+
+2. **`InterSectorOperator` (`O = sum_{q -> q'} O_{q' <- q}`)**:
+   - Stores and evaluates **only non-zero selection-rule blocks** `P_{q'} O P_q : H_q -> H_{q'}`
+     (e.g. `Delta(2 S^z) = +2` for `S_q^+`, `-2` for `S_q^-`, `{0, +2, -2}` for tilted-`g`
+     magnetic moments `M_{q,alpha}`, and the unique 2-vison-flipped flux sector `q' = tau_{j,gamma}(q)`
+     for Kitaev spin operators `sigma_j^gamma`).
+
+3. **`SectorResolvedThermalSolver`**:
+   - Combines sector partition functions `Z(beta) = sum_q Z_q(beta)` via overflow-safe `log-sum-exp`.
+   - Clearly separates:
+     * `method="exact_sector_lehmann"` (`is_exact=True`): full diagonalization of every sector `H_q`,
+       yielding exact Kubo susceptibilities `chi_{ab}(T)` and exact Lehmann dynamical spectra
+       `S_{AB}(omega; T)`,
+     * `method="sector_ftlm"` (`is_exact=False`): two-sector Finite-Temperature Lanczos estimator
+       combining deterministic low-eigenstate deflation with unit-modulus random trace vectors on the
+       orthogonal complement, explicitly reporting Leave-One-Out Jackknife 1-sigma statistical error
+       bars and a Krylov-dimension convergence audit (never claiming finite-Krylov results are exact).
+   - Explicitly separates bare lattice spin susceptibility (`chi_spin_emu_per_mol`) from any external
+     residual Van Vleck tensor (`chi_vv_emu_per_mol`) to prevent `chi_VV` double-counting.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .camps import PauliSumTable
+from .kitaev import KitaevHoneycombModel
+from .lab import SolverRefusalError, SpinModelSpec, build_pauli_hamiltonian
+from .single_ion import _expm1c, spin_matrices
+from .stm import scoped_solver_run, stm_check_stopped
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    R_GAS_J_PER_MOL_K,
+    energy_to_mev,
+)
+
+
+class SectorConservationError(SolverRefusalError):
+    """Raised when an independent sector decomposition is requested for a broken symmetry (`||[H, P_q]|| != 0`)."""
+
+    def __init__(self, message: str, structured: Mapping[str, Any] | None = None) -> None:
+        payload = dict(structured) if structured is not None else {
+            "error": "sector_conservation_violated",
+            "reason": str(message),
+            "recommended_alternatives": ["ftlm", "purification", "metts", "local_multiplet_expansion"],
+        }
+        super().__init__(str(message), payload)
+
+
+def _resolve_energy_scale_mev(spec: SpinModelSpec, energy_unit: str | None) -> Tuple[str, float]:
+    if energy_unit is not None:
+        u = str(energy_unit)
+    elif isinstance(spec.metadata, Mapping) and "energy_unit" in spec.metadata:
+        u = str(spec.metadata["energy_unit"])
+    else:
+        u = "meV"
+    return u, float(energy_to_mev(1.0, u))
+
+
+def _resolve_g_And_vv(
+    spec: SpinModelSpec,
+    *,
+    g_tensor_override: np.ndarray | None = None,
+    van_vleck_override_emu_per_mol: np.ndarray | None = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if g_tensor_override is not None:
+        g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+    elif (
+        isinstance(spec.metadata, Mapping)
+        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
+        and "g_tensor" in spec.metadata["operator_dictionary"]
+    ):
+        g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
+    else:
+        exp_keys = (
+            set(spec.metadata.get("explicit_keys", []))
+            if isinstance(spec.metadata, Mapping)
+            else set()
+        )
+        if (
+            abs(spec.g_ab - 1.0) > 1.0e-15
+            or abs(spec.g_c - 1.0) > 1.0e-15
+            or "g_ab" in exp_keys
+            or "g_c" in exp_keys
+        ):
+            g_raw = spec.resolved_g_tensor()
+            g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
+        else:
+            g_mat = 2.0 * np.eye(3, dtype=np.float64)
+
+    if van_vleck_override_emu_per_mol is not None:
+        vv_mat = np.asarray(van_vleck_override_emu_per_mol, dtype=np.float64).reshape(3, 3)
+    elif (
+        isinstance(spec.metadata, Mapping)
+        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
+        and "van_vleck_chi_emu_per_mol" in spec.metadata["operator_dictionary"]
+    ):
+        vv_mat = np.asarray(
+            spec.metadata["operator_dictionary"]["van_vleck_chi_emu_per_mol"],
+            dtype=np.float64,
+        ).reshape(3, 3)
+    else:
+        vv_mat = np.zeros((3, 3), dtype=np.float64)
+    return g_mat, vv_mat
+
+
+# ============================================================================
+# 1. Conserved Sector Blocks & `SectorDecomposition`
+# ============================================================================
+
+
+@dataclass
+class ConservedSectorBlock:
+    """Single conserved symmetry sector `H_q` of dimension `dim`."""
+
+    index: int
+    label: Tuple[int, ...]
+    label_str: str
+    dim: int
+    apply_h_meV: Callable[[np.ndarray], np.ndarray]
+    build_dense_h_meV: Callable[[], np.ndarray]
+    basis_states: np.ndarray | None = None  # integer computational basis indices (for U(1) sectors)
+    isometry_full: np.ndarray | None = None  # (D_full x dim) orthonormal projector columns (for stabilizer sectors)
+
+
+@dataclass
+class SectorDecomposition:
+    """
+    Verified block-diagonal decomposition `H = (+)_q H_q` for an exact conserved symmetry
+    satisfying `||[H, P_q]|| == 0`.
+    """
+
+    symmetry_kind: str
+    num_sites: int
+    local_dim: int
+    total_hilbert_dim: int
+    energy_unit: str
+    commutator_leakage_norm: float
+    sectors: Tuple[ConservedSectorBlock, ...]
+    site_positions: np.ndarray  # (num_sites, spatial_dim)
+    g_tensor: np.ndarray  # (3, 3)
+    van_vleck_chi_emu_per_mol: np.ndarray  # (3, 3) external unkept-level VV only (NOT yet added to bare spin chi!)
+    metadata: Dict[str, Any]
+
+    @property
+    def num_sectors(self) -> int:
+        return len(self.sectors)
+
+    @property
+    def sector_dims(self) -> Tuple[int, ...]:
+        return tuple(int(s.dim) for s in self.sectors)
+
+    @property
+    def dimension_sum_verified(self) -> bool:
+        return sum(int(s.dim) for s in self.sectors) == int(self.total_hilbert_dim)
+
+    def sector_by_label(self, label: Tuple[int, ...]) -> ConservedSectorBlock | None:
+        key = tuple(int(x) for x in label)
+        for s in self.sectors:
+            if s.label == key:
+                return s
+        return None
+
+    @classmethod
+    def from_u1_sz(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        energy_unit: str | None = None,
+        g_tensor: np.ndarray | None = None,
+        van_vleck_chi_emu_per_mol: np.ndarray | None = None,
+        tol: float = 1.0e-12,
+    ) -> "SectorDecomposition":
+        """
+        Builds an exact `U(1)_{S^z}` magnetization sector decomposition (`2 S_tot^z = m`)
+        for `d = 2` spin-1/2 or `d = 3` Spin-1 lattice models, deterministically refusing
+        via `SectorConservationError` whenever `[H, S_tot^z] != 0`.
+        """
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+        g_mat, vv_mat = _resolve_g_And_vv(
+            sp,
+            g_tensor_override=g_tensor,
+            van_vleck_override_emu_per_mol=van_vleck_chi_emu_per_mol,
+        )
+
+        if sp.is_spin1:
+            return cls._build_spin1_u1_sz(
+                sp,
+                e_unit=e_unit,
+                e_scale=e_scale,
+                g_mat=g_mat,
+                vv_mat=vv_mat,
+                tol=tol,
+            )
+        return cls._build_spin_half_u1_sz(
+            sp,
+            e_unit=e_unit,
+            e_scale=e_scale,
+            g_mat=g_mat,
+            vv_mat=vv_mat,
+            tol=tol,
+        )
+
+    @classmethod
+    def _build_spin_half_u1_sz(
+        cls,
+        sp: SpinModelSpec,
+        *,
+        e_unit: str,
+        e_scale: float,
+        g_mat: np.ndarray,
+        vv_mat: np.ndarray,
+        tol: float,
+    ) -> "SectorDecomposition":
+        if sp.family not in (
+            "heisenberg_xyz_chain",
+            "kitaev_honeycomb",
+            "kitaev_heisenberg",
+            "jkgamma_j3",
+            "toric_code_2d",
+            "hyperhoneycomb_3d",
+        ):
+            raise SectorConservationError(
+                f"Spin-1/2 U(1)_Sz decomposition does not apply to model family {sp.family!r}."
+            )
+        h_tab, _, _ = build_pauli_hamiltonian(sp)
+        n_sites = int(h_tab.num_qubits)
+        if n_sites > 20:
+            raise ValueError(
+                f"Full U(1)_Sz enumeration across all magnetization sectors requires P <= 20 (got P = {n_sites})."
+            )
+
+        # Condition A: Exact polynomial-time algebraic verification of ||[H, S_tot^z]||_HS == 0!
+        # In the Pauli representation, [P_m, sum_j Z_j] == 0 for every independent Pauli string iff wait:
+        # distinct Pauli strings in H could cancel, so construct exact S_tot^z PauliSumTable and deduplicated
+        # commutator norm! Each term P_m = X^{x_m} Z^{z_m} has [P_m, sum_j (1/2) Z_j]:
+        # Wait: Z_j anticommutes with P_m iff x_m[j] == 1, yielding [P_m, (1/2) Z_j] = -x_m[j] * P_m * Z_j!
+        # Better yet: compute exact commutator Pauli terms and combine duplicate Pauli strings before taking HS norm!
+        comm_map: Dict[Tuple[bytes, bytes], complex] = {}
+        pauli_mult = {
+            # (x, z) * (0, 1) [i.e. * Z]:
+            # I * Z = Z (+1), X * Z = -i Y -> x=1,z=1, phase=-1j; Z * Z = I (+1); Y(=iXZ? In camps: (1,1) is Y)
+            # Check `[P, Z]`: [I, Z]=0, [Z, Z]=0, [X, Z] = -2i Y, [Y, Z] = +2i X!
+        }
+        _ = pauli_mult
+        sw = e_scale * h_tab.signed_weights()
+        for m_idx in range(h_tab.num_terms):
+            w_m = float(sw[m_idx])
+            if abs(w_m) <= 1.0e-15:
+                continue
+            xb = h_tab.x_bits[m_idx]
+            zb = h_tab.z_bits[m_idx]
+            nz_x = np.flatnonzero(xb)
+            for q in nz_x:
+                # At site q, xb[q] == 1:
+                # if zb[q] == 0 (Pauli X): [X, 0.5 Z] = -i Y -> new (x=1, z=1), coeff = -1j * w_m
+                # if zb[q] == 1 (Pauli Y): [Y, 0.5 Z] = +i X -> new (x=1, z=0), coeff = +1j * w_m
+                zb_new = zb.copy()
+                if int(zb[q]) == 0:
+                    zb_new[q] = 1
+                    c_add = -1j * w_m
+                else:
+                    zb_new[q] = 0
+                    c_add = +1j * w_m
+                key = (xb.tobytes(), zb_new.tobytes())
+                comm_map[key] = comm_map.get(key, 0.0j) + c_add
+
+        comm_hs_sq = sum(float((v.real ** 2) + (v.imag ** 2)) for v in comm_map.values())
+        comm_norm = math.sqrt(comm_hs_sq)
+        if comm_norm > float(tol):
+            raise SectorConservationError(
+                f"Refusing U(1)_Sz sector decomposition for {sp.family!r}: "
+                f"||[H, S_tot^z]||_HS = {comm_norm:.4e} meV > tol ({tol:.1e} meV)."
+            )
+
+        # Partition computational basis states `0 .. 2^N - 1` (big-endian: bit `N-1-j` is site `j`,
+        # where bit 0 -> |up> (+1/2) and bit 1 -> |down> (-1/2), matching Pauli Z = diag(+1, -1))!
+        total_dim = 1 << n_sites
+        all_states = np.arange(total_dim, dtype=np.uint32)
+        n_down_arr = np.bitwise_count(all_states)  # number of '1' bits (|down>)
+        # 2 * S_tot^z = N_up - N_down = (N - N_down) - N_down = N - 2 * N_down
+        order = np.argsort(n_down_arr, kind="stable")
+
+        # Pre-extract non-zero Pauli strings in big-endian bitmask form
+        x_masks_list: List[int] = []
+        z_masks_list: List[int] = []
+        phases_list: List[complex] = []
+        for m_idx in range(h_tab.num_terms):
+            w_m = float(sw[m_idx])
+            if abs(w_m) <= 1.0e-15:
+                continue
+            xm = 0
+            zm = 0
+            ph = complex(w_m, 0.0)
+            for q in range(n_sites):
+                bit = 1 << (n_sites - 1 - q)
+                xq = int(h_tab.x_bits[m_idx, q])
+                zq = int(h_tab.z_bits[m_idx, q])
+                if xq == 1 and zq == 0:
+                    xm |= bit
+                elif xq == 0 and zq == 1:
+                    zm |= bit
+                elif xq == 1 and zq == 1:
+                    xm |= bit
+                    zm |= bit
+                    ph *= 1j  # Y |0> = +i |1>, Y |1> = -i |0>; wait: Z first then X: X(Z|0>)=|1> (*i = +i|1>), X(Z|1>)=-|0> (*i = -i|0>)!
+            x_masks_list.append(xm)
+            z_masks_list.append(zm)
+            phases_list.append(ph)
+
+        x_masks = np.asarray(x_masks_list, dtype=np.uint32)
+        z_masks = np.asarray(z_masks_list, dtype=np.uint32)
+        term_phases = np.asarray(phases_list, dtype=np.complex128)
+
+        # Locate sector slices for n_down = N, N-1, ..., 0 (so two_sz = -N, -N+2, ..., +N ascending!)
+        counts = np.bincount(n_down_arr, minlength=n_sites + 1)
+        offsets = np.zeros(n_sites + 2, dtype=np.int64)
+        np.cumsum(counts, out=offsets[1:])
+
+        inv_pos = np.empty(total_dim, dtype=np.int32)
+        sectors_out: List[ConservedSectorBlock] = []
+        sec_idx = 0
+        for n_dn in range(n_sites, -1, -1):
+            two_sz = n_sites - 2 * n_dn
+            st_slice = np.sort(order[offsets[n_dn] : offsets[n_dn + 1]]).astype(np.uint32)
+            d_sec = int(st_slice.size)
+            if d_sec == 0:
+                continue
+            inv_pos[st_slice] = np.arange(d_sec, dtype=np.int32)
+
+            def _make_spin_half_closures(
+                basis_u32: np.ndarray,
+            ) -> Tuple[Callable[[np.ndarray], np.ndarray], Callable[[], np.ndarray]]:
+                d_loc = int(basis_u32.size)
+                # Build CSR/COO-like term action or fast vectorized lookup inside sector
+                diag_vec = np.zeros(d_loc, dtype=np.complex128)
+                off_rows_l: List[np.ndarray] = []
+                off_cols_l: List[np.ndarray] = []
+                off_vals_l: List[np.ndarray] = []
+                cols_idx = np.arange(d_loc, dtype=np.int32)
+                for xm, zm, ph in zip(x_masks, z_masks, term_phases):
+                    z_par = np.bitwise_count(basis_u32 & zm) & 1
+                    sgn = np.where(z_par == 1, -1.0, 1.0)
+                    vals = ph * sgn
+                    if int(xm) == 0:
+                        diag_vec += vals
+                    else:
+                        tgt = basis_u32 ^ xm
+                        # Note: individual Pauli terms like X_i X_j = 0.5*(S^+ S^- + S^- S^+ + S^+ S^+ + S^- S^-)
+                        # only keep states whose popcount stays equal to n_dn (S^+ S^+ cancels against -Y_i Y_j)!
+                        keep = np.bitwise_count(tgt) == np.bitwise_count(basis_u32)
+                        if np.any(keep):
+                            r_idx = inv_pos[tgt[keep]]
+                            off_rows_l.append(r_idx)
+                            off_cols_l.append(cols_idx[keep])
+                            off_vals_l.append(vals[keep])
+
+                if off_rows_l:
+                    off_r = np.concatenate(off_rows_l)
+                    off_c = np.concatenate(off_cols_l)
+                    off_v = np.concatenate(off_vals_l)
+                else:
+                    off_r = np.empty(0, dtype=np.int32)
+                    off_c = np.empty(0, dtype=np.int32)
+                    off_v = np.empty(0, dtype=np.complex128)
+
+                def apply_h(v: np.ndarray) -> np.ndarray:
+                    vc = np.asarray(v, dtype=np.complex128)
+                    out = diag_vec * vc
+                    if off_r.size > 0:
+                        np.add.at(out, off_r, off_v * vc[off_c])
+                    return out
+
+                def build_dense() -> np.ndarray:
+                    hd = np.diag(diag_vec.astype(np.complex128))
+                    if off_r.size > 0:
+                        np.add.at(hd, (off_r, off_c), off_v)
+                    return 0.5 * (hd + hd.conj().T)
+
+                return apply_h, build_dense
+
+            ap_h, bd_h = _make_spin_half_closures(st_slice)
+            sectors_out.append(
+                ConservedSectorBlock(
+                    index=sec_idx,
+                    label=(int(two_sz),),
+                    label_str=f"2Sz={two_sz:+d}",
+                    dim=d_sec,
+                    apply_h_meV=ap_h,
+                    build_dense_h_meV=bd_h,
+                    basis_states=st_slice.astype(np.int64),
+                )
+            )
+            sec_idx += 1
+
+        # Lattice coordinates
+        if sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+            hc = KitaevHoneycombModel(sp.l1, sp.l2)
+            a1 = np.array([1.0, 0.0], dtype=np.float64)
+            a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+            tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
+            pos = np.zeros((n_sites, 2), dtype=np.float64)
+            for r1 in range(sp.l1):
+                for r2 in range(sp.l2):
+                    pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
+                    pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
+        else:
+            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+
+        return cls(
+            symmetry_kind="u1_sz",
+            num_sites=n_sites,
+            local_dim=2,
+            total_hilbert_dim=total_dim,
+            energy_unit=e_unit,
+            commutator_leakage_norm=comm_norm,
+            sectors=tuple(sectors_out),
+            site_positions=pos,
+            g_tensor=g_mat,
+            van_vleck_chi_emu_per_mol=vv_mat,
+            metadata={"family": sp.family, "inv_pos": inv_pos},
+        )
+
+    @classmethod
+    def _build_spin1_u1_sz(
+        cls,
+        sp: SpinModelSpec,
+        *,
+        e_unit: str,
+        e_scale: float,
+        g_mat: np.ndarray,
+        vv_mat: np.ndarray,
+        tol: float,
+    ) -> "SectorDecomposition":
+        s1_mod = sp.to_spin1_model()
+        # Condition A: Verify exact U(1)_Sz conservation on Spin-1 chain
+        hx_mev = e_scale * float(s1_mod.hx)
+        if abs(hx_mev) > float(tol):
+            raise SectorConservationError(
+                f"Refusing U(1)_Sz sector decomposition for spin1_haldane_chain: transverse field "
+                f"hx = {hx_mev:.4e} meV breaks [H, S_tot^z] = 0."
+            )
+
+        n_full = int(s1_mod.n_sites)
+        vac = set(int(v) for v in (sp.vacancy_sites or ()))
+        active_coords = [i for i in range(n_full) if i not in vac]
+        n_sites = len(active_coords)
+        if n_sites == 0 or n_sites > 11:
+            raise ValueError(
+                f"Full Spin-1 U(1)_Sz multi-sector enumeration requires 1 <= L_active <= 11 (got {n_sites})."
+            )
+        coord_to_act = {c: idx for idx, c in enumerate(active_coords)}
+        bonds: List[Tuple[int, int]] = []
+        n_raw_bonds = n_full if s1_mod.periodic and n_full > 2 else n_full - 1
+        for i in range(n_raw_bonds):
+            j = (i + 1) % n_full
+            if i in coord_to_act and j in coord_to_act and coord_to_act[i] != coord_to_act[j]:
+                bonds.append((coord_to_act[i], coord_to_act[j]))
+
+        j_mev = e_scale * float(s1_mod.J)
+        beta_bq = float(s1_mod.beta_bq)
+        d_mev = e_scale * float(s1_mod.D)
+        hz_mev = e_scale * float(s1_mod.hz)
+
+        # Verify local & bond operator commutator norm ||[h_bond, Sz_1 + Sz_2]||_F == 0!
+        s1 = spin_matrices(1.0)
+        sx, sy, sz = s1["Sx"], s1["Sy"], s1["Sz"]
+        i3 = np.eye(3, dtype=np.complex128)
+        s_dot = np.kron(sx, sx) + np.kron(sy, sy) + np.kron(sz, sz)
+        h_bond = j_mev * (s_dot + beta_bq * (s_dot @ s_dot))
+        sz_12 = np.kron(sz, i3) + np.kron(i3, sz)
+        h_site = d_mev * (sz @ sz) - hz_mev * sz
+        comm_norm = float(
+            np.linalg.norm(h_bond @ sz_12 - sz_12 @ h_bond)
+            + np.linalg.norm(h_site @ sz - sz @ h_site)
+        )
+        if comm_norm > float(tol):
+            raise SectorConservationError(
+                f"Refusing Spin-1 U(1)_Sz decomposition: operator commutator norm = {comm_norm:.4e} > {tol:.1e}."
+            )
+
+        # Base-3 encoding: state s in 0 .. 3^N - 1, digit_j in {0 -> m=+1, 1 -> m=0, 2 -> m=-1} (big-endian: 3^(N-1-j))
+        total_dim = 3 ** n_sites
+        pow3 = np.array([3 ** (n_sites - 1 - j) for j in range(n_sites)], dtype=np.int64)
+        all_states = np.arange(total_dim, dtype=np.int64)
+        digits = np.zeros((total_dim, n_sites), dtype=np.int8)
+        tmp = all_states.copy()
+        for j in range(n_sites - 1, -1, -1):
+            digits[:, j] = (tmp % 3).astype(np.int8)
+            tmp //= 3
+        m_vals = 1 - digits  # +1, 0, -1
+        sz_tot_arr = np.sum(m_vals, axis=1)  # integer S_tot^z in [-N, +N]
+        sz_sq_sum = np.sum(m_vals * m_vals, axis=1)
+
+        inv_pos = np.empty(total_dim, dtype=np.int32)
+        sectors_out: List[ConservedSectorBlock] = []
+        sec_idx = 0
+
+        # Precompute 2-site bond matrix elements `(d1, d2) -> (d1', d2')` with `d1 + d2 == d1' + d2'`
+        bond_diag = np.real(np.diag(h_bond)).reshape(3, 3)
+        bond_off: List[Tuple[int, int, int, int, float]] = []
+        for a in range(3):
+            for b in range(3):
+                col9 = 3 * a + b
+                for ap in range(3):
+                    for bp in range(3):
+                        if (a, b) == (ap, bp):
+                            continue
+                        val = float(np.real(h_bond[3 * ap + bp, col9]))
+                        if abs(val) > 1.0e-15:
+                            bond_off.append((a, b, ap, bp, val))
+
+        for sz_int in range(-n_sites, n_sites + 1):
+            mask = sz_tot_arr == sz_int
+            st_sec = all_states[mask]
+            d_sec = int(st_sec.size)
+            if d_sec == 0:
+                continue
+            inv_pos[st_sec] = np.arange(d_sec, dtype=np.int32)
+            dig_sec = digits[st_sec]  # (d_sec, n_sites)
+            diag_site = d_mev * sz_sq_sum[st_sec].astype(np.float64) - hz_mev * float(sz_int)
+            diag_tot = diag_site.copy()
+            for u, v in bonds:
+                diag_tot += bond_diag[dig_sec[:, u], dig_sec[:, v]]
+
+            off_r_l: List[np.ndarray] = []
+            off_c_l: List[np.ndarray] = []
+            off_v_l: List[np.ndarray] = []
+            cols_idx = np.arange(d_sec, dtype=np.int32)
+            for u, v in bonds:
+                du = dig_sec[:, u]
+                dv = dig_sec[:, v]
+                p_u = int(pow3[u])
+                p_v = int(pow3[v])
+                for a, b, ap, bp, val in bond_off:
+                    hit = (du == a) & (dv == b)
+                    if np.any(hit):
+                        tgt_st = st_sec[hit] + (ap - a) * p_u + (bp - b) * p_v
+                        off_r_l.append(inv_pos[tgt_st])
+                        off_c_l.append(cols_idx[hit])
+                        off_v_l.append(np.full(int(np.sum(hit)), val, dtype=np.float64))
+
+            if off_r_l:
+                off_r = np.concatenate(off_r_l)
+                off_c = np.concatenate(off_c_l)
+                off_v = np.concatenate(off_v_l)
+            else:
+                off_r = np.empty(0, dtype=np.int32)
+                off_c = np.empty(0, dtype=np.int32)
+                off_v = np.empty(0, dtype=np.float64)
+
+            def _make_s1_closures(
+                dv_arr: np.ndarray,
+                r_arr: np.ndarray,
+                c_arr: np.ndarray,
+                val_arr: np.ndarray,
+            ) -> Tuple[Callable[[np.ndarray], np.ndarray], Callable[[], np.ndarray]]:
+                def apply_h(vec: np.ndarray) -> np.ndarray:
+                    vc = np.asarray(vec, dtype=np.complex128)
+                    out = dv_arr * vc
+                    if r_arr.size > 0:
+                        np.add.at(out, r_arr, val_arr * vc[c_arr])
+                    return out
+
+                def build_dense() -> np.ndarray:
+                    hd = np.diag(dv_arr.astype(np.complex128))
+                    if r_arr.size > 0:
+                        np.add.at(hd, (r_arr, c_arr), val_arr)
+                    return 0.5 * (hd + hd.conj().T)
+
+                return apply_h, build_dense
+
+            ap_h, bd_h = _make_s1_closures(diag_tot, off_r, off_c, off_v)
+            two_sz = 2 * sz_int
+            sectors_out.append(
+                ConservedSectorBlock(
+                    index=sec_idx,
+                    label=(int(two_sz),),
+                    label_str=f"Sz={sz_int:+d}",
+                    dim=d_sec,
+                    apply_h_meV=ap_h,
+                    build_dense_h_meV=bd_h,
+                    basis_states=st_sec,
+                )
+            )
+            sec_idx += 1
+
+        pos = np.asarray(active_coords, dtype=np.float64).reshape(n_sites, 1)
+        return cls(
+            symmetry_kind="u1_sz",
+            num_sites=n_sites,
+            local_dim=3,
+            total_hilbert_dim=total_dim,
+            energy_unit=e_unit,
+            commutator_leakage_norm=comm_norm,
+            sectors=tuple(sectors_out),
+            site_positions=pos,
+            g_tensor=g_mat,
+            van_vleck_chi_emu_per_mol=vv_mat,
+            metadata={"family": sp.family, "inv_pos": inv_pos, "pow3": pow3, "digits": digits},
+        )
+
+    @classmethod
+    def from_kitaev_flux(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        energy_unit: str | None = None,
+        g_tensor: np.ndarray | None = None,
+        van_vleck_chi_emu_per_mol: np.ndarray | None = None,
+        tol: float = 1.0e-12,
+    ) -> "SectorDecomposition":
+        """
+        Builds an exact `Z_2` plaquette-flux sector decomposition `q = (W_0, ..., W_{K-1}) in {+1, -1}^K`
+        on 2D honeycomb Kitaev models (`kitaev_honeycomb`, or `kitaev_heisenberg` / `jkgamma_j3` at the
+        pure-Kitaev zero-field point), deterministically raising `SectorConservationError` whenever
+        `max_p ||[H, W_p]||_HS > tol`.
+        """
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        if sp.family not in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+            raise SectorConservationError(
+                f"Kitaev Z_2 plaquette-flux decomposition requires honeycomb family, got {sp.family!r}."
+            )
+        e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+        g_mat, vv_mat = _resolve_g_And_vv(
+            sp,
+            g_tensor_override=g_tensor,
+            van_vleck_override_emu_per_mol=van_vleck_chi_emu_per_mol,
+        )
+
+        h_tab, w_tab, _ = build_pauli_hamiltonian(sp)
+        p_qubits = int(h_tab.num_qubits)
+        if w_tab is None or w_tab.num_terms == 0:
+            raise SectorConservationError("No complete hexagonal plaquettes found on cluster.")
+
+        # Condition A: Verify exact polynomial-time symplectic commutator ||[H, W_p]||_HS == 0 BEFORE building matrices!
+        max_flux_comm = 0.0
+        sw = e_scale * h_tab.signed_weights()
+        w_signs = w_tab.signed_weights()
+        for p_idx in range(w_tab.num_terms):
+            wp_x = w_tab.x_bits[p_idx]
+            wp_z = w_tab.z_bits[p_idx]
+            # Symplectic inner product mod 2 between each H term and W_p:
+            anti = ((h_tab.x_bits @ wp_z) + (h_tab.z_bits @ wp_x)) & 1
+            c_norm = 2.0 * float(np.linalg.norm(sw[anti == 1]))
+            max_flux_comm = max(max_flux_comm, c_norm)
+
+        if max_flux_comm > float(tol):
+            raise SectorConservationError(
+                f"Refusing Kitaev Z_2 flux-sector decomposition for {sp.family!r}: "
+                f"max_p ||[H, W_p]||_HS = {max_flux_comm:.4e} meV > tol ({tol:.1e} meV)."
+            )
+        if p_qubits > 12:
+            raise ValueError(
+                f"Explicit spin-space Z_2 flux-sector basis projection requires P <= 12 (got P = {p_qubits}); "
+                f"use KitaevHoneycombModel Majorana sector reduction for larger clusters."
+            )
+
+        # Select maximal F_2-independent set of plaquette Pauli generators (on a torus prod_p W_p == +I, so K = N_p - 1)
+        indep_plaq_indices: List[int] = []
+        f2_rows: List[int] = []
+        for p_idx in range(w_tab.num_terms):
+            vec_bits = 0
+            for q in range(p_qubits):
+                if int(w_tab.x_bits[p_idx, q]):
+                    vec_bits |= 1 << (2 * q)
+                if int(w_tab.z_bits[p_idx, q]):
+                    vec_bits |= 1 << (2 * q + 1)
+            cur = vec_bits
+            for r_piv in f2_rows:
+                lsb = r_piv & -r_piv
+                if cur & lsb:
+                    cur ^= r_piv
+            if cur != 0:
+                f2_rows.append(cur)
+                indep_plaq_indices.append(p_idx)
+
+        total_dim = 1 << p_qubits
+        idx_all = np.arange(total_dim, dtype=np.uint32)
+
+        def _apply_pauli_on_cols(
+            cols_mat: np.ndarray,
+            wx: np.ndarray,
+            wz: np.ndarray,
+            weight: float = 1.0,
+        ) -> np.ndarray:
+            xm = 0
+            zm = 0
+            ph = complex(float(weight), 0.0)
+            for q in range(p_qubits):
+                bit = 1 << (p_qubits - 1 - q)
+                xq = int(wx[q])
+                zq = int(wz[q])
+                if xq == 1 and zq == 0:
+                    xm |= bit
+                elif xq == 0 and zq == 1:
+                    zm |= bit
+                elif xq == 1 and zq == 1:
+                    xm |= bit
+                    zm |= bit
+                    ph *= 1j
+            z_par = np.bitwise_count(idx_all & np.uint32(zm)) & 1
+            sgn = np.where(z_par == 1, -1.0, 1.0)
+            perm = idx_all ^ np.uint32(xm)
+            return (ph * sgn[perm])[:, None] * cols_mat[perm, :]
+
+        def _apply_h_full_on_cols(cols_mat: np.ndarray) -> np.ndarray:
+            out = np.zeros_like(cols_mat, dtype=np.complex128)
+            for m_idx in range(h_tab.num_terms):
+                w_m = float(sw[m_idx])
+                if abs(w_m) <= 1.0e-15:
+                    continue
+                out += _apply_pauli_on_cols(cols_mat, h_tab.x_bits[m_idx], h_tab.z_bits[m_idx], w_m)
+            return out
+
+        wp_x_vecs: List[np.ndarray] = [w_tab.x_bits[p_idx].copy() for p_idx in indep_plaq_indices]
+        wp_z_vecs: List[np.ndarray] = [w_tab.z_bits[p_idx].copy() for p_idx in indep_plaq_indices]
+        wp_weights: List[float] = [float(w_signs[p_idx]) for p_idx in indep_plaq_indices]
+
+        # Analytical O(2^P) split on the first plaquette generator W_0 (avoids 4096x4096 Accelerate ZHEEVD lwork bug!)
+        wx0, wz0, wt0 = wp_x_vecs[0], wp_z_vecs[0], wp_weights[0]
+        xm0 = 0
+        zm0 = 0
+        ph0 = complex(wt0, 0.0)
+        for q in range(p_qubits):
+            bit = 1 << (p_qubits - 1 - q)
+            xq, zq = int(wx0[q]), int(wz0[q])
+            if xq == 1 and zq == 0:
+                xm0 |= bit
+            elif xq == 0 and zq == 1:
+                zm0 |= bit
+            elif xq == 1 and zq == 1:
+                xm0 |= bit
+                zm0 |= bit
+                ph0 *= 1j
+        z_sgn0 = np.where((np.bitwise_count(idx_all & np.uint32(zm0)) & 1) == 1, -1.0, 1.0)
+        if xm0 == 0:
+            eig0 = np.real(ph0 * z_sgn0)
+            pos_idx = np.flatnonzero(eig0 > 0.0)
+            neg_idx = np.flatnonzero(eig0 < 0.0)
+            v_pos0 = np.zeros((total_dim, pos_idx.size), dtype=np.complex128)
+            v_pos0[pos_idx, np.arange(pos_idx.size)] = 1.0
+            v_neg0 = np.zeros((total_dim, neg_idx.size), dtype=np.complex128)
+            v_neg0[neg_idx, np.arange(neg_idx.size)] = 1.0
+        else:
+            partners = idx_all ^ np.uint32(xm0)
+            reps = idx_all[idx_all < partners]
+            reps_p = partners[idx_all < partners]
+            amps = ph0 * z_sgn0[reps]  # W_0 |rep> = amps * |rep_p>
+            inv_rt2 = 1.0 / math.sqrt(2.0)
+            cols_r = np.arange(reps.size)
+            v_pos0 = np.zeros((total_dim, reps.size), dtype=np.complex128)
+            v_pos0[reps, cols_r] = inv_rt2
+            v_pos0[reps_p, cols_r] = inv_rt2 * amps
+            v_neg0 = np.zeros((total_dim, reps.size), dtype=np.complex128)
+            v_neg0[reps, cols_r] = inv_rt2
+            v_neg0[reps_p, cols_r] = -inv_rt2 * amps
+
+        subspaces: List[Tuple[Tuple[int, ...], np.ndarray]] = []
+        if v_pos0.shape[1] > 0:
+            subspaces.append(((+1,), v_pos0))
+        if v_neg0.shape[1] > 0:
+            subspaces.append(((-1,), v_neg0))
+
+        for wx_k, wz_k, wt_k in zip(wp_x_vecs[1:], wp_z_vecs[1:], wp_weights[1:]):
+            next_subs: List[Tuple[Tuple[int, ...], np.ndarray]] = []
+            for lbl, v_sub in subspaces:
+                wv_sub = _apply_pauli_on_cols(v_sub, wx_k, wz_k, wt_k)
+                w_sub = 0.5 * (v_sub.conj().T @ wv_sub)
+                w_sub = w_sub + w_sub.conj().T
+                ev_w, u_w = np.linalg.eigh(w_sub)
+                pos_mask = ev_w > 0.0
+                neg_mask = ~pos_mask
+                if np.any(pos_mask):
+                    next_subs.append((lbl + (+1,), v_sub @ u_w[:, pos_mask]))
+                if np.any(neg_mask):
+                    next_subs.append((lbl + (-1,), v_sub @ u_w[:, neg_mask]))
+            subspaces = next_subs
+
+        # Verify actual matrix block-leakage ||(I - V_q V_q^dag) H V_q||_F <= tol across all sectors!
+        max_leak = 0.0
+        sectors_out: List[ConservedSectorBlock] = []
+        for s_idx, (lbl, v_q) in enumerate(subspaces):
+            hv_q = _apply_h_full_on_cols(v_q)
+            raw_qq = v_q.conj().T @ hv_q
+            h_qq = 0.5 * (raw_qq + raw_qq.conj().T)
+            resid = hv_q - v_q @ h_qq
+            max_leak = max(max_leak, float(np.linalg.norm(resid)))
+
+            def _make_flux_closures(h_block: np.ndarray) -> Tuple[Callable[[np.ndarray], np.ndarray], Callable[[], np.ndarray]]:
+                hb = h_block.copy()
+                return (lambda vec, m=hb: m @ np.asarray(vec, dtype=np.complex128)), (lambda m=hb: m.copy())
+
+            ap_h, bd_h = _make_flux_closures(h_qq)
+            lbl_s = "W=(" + ",".join("+" if x > 0 else "-" for x in lbl) + ")"
+            sectors_out.append(
+                ConservedSectorBlock(
+                    index=s_idx,
+                    label=lbl,
+                    label_str=lbl_s,
+                    dim=int(v_q.shape[1]),
+                    apply_h_meV=ap_h,
+                    build_dense_h_meV=bd_h,
+                    isometry_full=v_q,
+                )
+            )
+
+        leak_metric = max(max_flux_comm, max_leak)
+        if leak_metric > max(float(tol), 1.0e-10):
+            raise SectorConservationError(
+                f"Kitaev flux sector block leakage {leak_metric:.4e} meV exceeded tolerance."
+            )
+
+        hc = KitaevHoneycombModel(sp.l1, sp.l2)
+        a1 = np.array([1.0, 0.0], dtype=np.float64)
+        a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+        tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
+        pos = np.zeros((p_qubits, 2), dtype=np.float64)
+        for r1 in range(sp.l1):
+            for r2 in range(sp.l2):
+                pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
+                pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
+
+        return cls(
+            symmetry_kind="kitaev_z2_flux",
+            num_sites=p_qubits,
+            local_dim=2,
+            total_hilbert_dim=total_dim,
+            energy_unit=e_unit,
+            commutator_leakage_norm=leak_metric,
+            sectors=tuple(sectors_out),
+            site_positions=pos,
+            g_tensor=g_mat,
+            van_vleck_chi_emu_per_mol=vv_mat,
+            metadata={
+                "family": sp.family,
+                "indep_plaq_x": wp_x_vecs,
+                "indep_plaq_z": wp_z_vecs,
+                "l1": sp.l1,
+                "l2": sp.l2,
+            },
+        )
+
+
+# ============================================================================
+# 2. `InterSectorBlock` & `InterSectorOperator` (Selection-Rule-Driven)
+# ============================================================================
+
+
+@dataclass
+class InterSectorBlock:
+    """Non-zero selection-rule transition block `O_{dst <- src} = P_{dst} O P_{src} : H_{src} -> H_{dst}`."""
+
+    src_index: int
+    dst_index: int
+    src_label: Tuple[int, ...]
+    dst_label: Tuple[int, ...]
+    src_dim: int
+    dst_dim: int
+    apply_vec: Callable[[np.ndarray], np.ndarray]  # (src_dim,) -> (dst_dim,)
+    apply_adjoint_vec: Callable[[np.ndarray], np.ndarray]  # (dst_dim,) -> (src_dim,)
+    build_dense_block: Callable[[], np.ndarray]  # (dst_dim, src_dim)
+
+
+@dataclass
+class InterSectorOperator:
+    """
+    Physical operator decomposed strictly over its non-zero conserved-sector transition blocks
+    `O = sum_{(q -> q') in blocks} O_{q' <- q}` (Condition C).
+    """
+
+    name: str
+    blocks: Tuple[InterSectorBlock, ...]
+    is_hermitian: bool = False
+
+    def blocks_from_sector(self, src_index: int) -> List[InterSectorBlock]:
+        return [b for b in self.blocks if b.src_index == int(src_index)]
+
+    def block_between(self, src_index: int, dst_index: int) -> InterSectorBlock | None:
+        for b in self.blocks:
+            if b.src_index == int(src_index) and b.dst_index == int(dst_index):
+                return b
+        return None
+
+    def adjoint(self, name: str | None = None) -> "InterSectorOperator":
+        adj_blocks: List[InterSectorBlock] = []
+        for b in self.blocks:
+            adj_blocks.append(
+                InterSectorBlock(
+                    src_index=b.dst_index,
+                    dst_index=b.src_index,
+                    src_label=b.dst_label,
+                    dst_label=b.src_label,
+                    src_dim=b.dst_dim,
+                    dst_dim=b.src_dim,
+                    apply_vec=b.apply_adjoint_vec,
+                    apply_adjoint_vec=b.apply_vec,
+                    build_dense_block=(lambda blk=b: blk.build_dense_block().conj().T),
+                )
+            )
+        return InterSectorOperator(
+            name=name or f"({self.name})^dag",
+            blocks=tuple(adj_blocks),
+            is_hermitian=self.is_hermitian,
+        )
+
+    @classmethod
+    def _u1_ladder_or_z_weights(
+        cls,
+        decomp: SectorDecomposition,
+        *,
+        site_weights: np.ndarray,  # (N,) complex128
+        delta_two_sz: int,  # +2 for S^+, -2 for S^-, 0 for S^z
+        op_name: str,
+    ) -> "InterSectorOperator":
+        if decomp.symmetry_kind != "u1_sz":
+            raise ValueError(f"Expected u1_sz SectorDecomposition, got {decomp.symmetry_kind!r}")
+        n = decomp.num_sites
+        w_sites = np.asarray(site_weights, dtype=np.complex128).reshape(n)
+        inv_pos: np.ndarray = decomp.metadata["inv_pos"]
+        label_to_idx = {s.label[0]: s.index for s in decomp.sectors}
+        blocks: List[InterSectorBlock] = []
+
+        if decomp.local_dim == 2:
+            for src in decomp.sectors:
+                tgt_lbl = src.label[0] + int(delta_two_sz)
+                if tgt_lbl not in label_to_idx:
+                    continue
+                dst = decomp.sectors[label_to_idx[tgt_lbl]]
+                src_st = src.basis_states
+                assert src_st is not None
+                d_src = src.dim
+                d_dst = dst.dim
+
+                if delta_two_sz == 0:
+                    # S_j^z = +1/2 if bit (N-1-j) == 0, -1/2 if bit == 1
+                    diag_w = np.zeros(d_src, dtype=np.complex128)
+                    for j in range(n):
+                        if abs(w_sites[j]) <= 1.0e-15:
+                            continue
+                        bit = np.int64(1 << (n - 1 - j))
+                        is_dn = (src_st & bit) != 0
+                        diag_w += w_sites[j] * np.where(is_dn, -0.5, +0.5)
+                    if float(np.linalg.norm(diag_w)) <= 1.0e-15:
+                        continue
+
+                    def _mk_diag(dw: np.ndarray) -> Tuple[Callable, Callable, Callable]:
+                        return (
+                            lambda v, d=dw: d * np.asarray(v, dtype=np.complex128),
+                            lambda v, d=dw.conj(): d * np.asarray(v, dtype=np.complex128),
+                            lambda d=dw: np.diag(d),
+                        )
+
+                    ap, ap_adj, bd = _mk_diag(diag_w)
+                else:
+                    rows_l: List[np.ndarray] = []
+                    cols_l: List[np.ndarray] = []
+                    vals_l: List[np.ndarray] = []
+                    c_all = np.arange(d_src, dtype=np.int32)
+                    for j in range(n):
+                        if abs(w_sites[j]) <= 1.0e-15:
+                            continue
+                        bit = np.int64(1 << (n - 1 - j))
+                        if delta_two_sz == +2:
+                            # S_j^+ flips |down> (bit=1) -> |up> (bit=0) with amplitude 1.0
+                            hit = (src_st & bit) != 0
+                        else:
+                            # S_j^- flips |up> (bit=0) -> |down> (bit=1) with amplitude 1.0
+                            hit = (src_st & bit) == 0
+                        if np.any(hit):
+                            tgt_st = src_st[hit] ^ bit
+                            rows_l.append(inv_pos[tgt_st])
+                            cols_l.append(c_all[hit])
+                            vals_l.append(np.full(int(np.sum(hit)), w_sites[j], dtype=np.complex128))
+                    if not rows_l:
+                        continue
+                    r_arr = np.concatenate(rows_l)
+                    c_arr = np.concatenate(cols_l)
+                    v_arr = np.concatenate(vals_l)
+
+                    def _mk_sparse(
+                        ra: np.ndarray, ca: np.ndarray, va: np.ndarray, ds: int, dd: int
+                    ) -> Tuple[Callable, Callable, Callable]:
+                        def fwd(vec: np.ndarray) -> np.ndarray:
+                            vc = np.asarray(vec, dtype=np.complex128)
+                            out = np.zeros(dd, dtype=np.complex128)
+                            np.add.at(out, ra, va * vc[ca])
+                            return out
+
+                        def adj(vec: np.ndarray) -> np.ndarray:
+                            vc = np.asarray(vec, dtype=np.complex128)
+                            out = np.zeros(ds, dtype=np.complex128)
+                            np.add.at(out, ca, np.conj(va) * vc[ra])
+                            return out
+
+                        def dense() -> np.ndarray:
+                            mat = np.zeros((dd, ds), dtype=np.complex128)
+                            np.add.at(mat, (ra, ca), va)
+                            return mat
+
+                        return fwd, adj, dense
+
+                    ap, ap_adj, bd = _mk_sparse(r_arr, c_arr, v_arr, d_src, d_dst)
+
+                blocks.append(
+                    InterSectorBlock(
+                        src_index=src.index,
+                        dst_index=dst.index,
+                        src_label=src.label,
+                        dst_label=dst.label,
+                        src_dim=d_src,
+                        dst_dim=d_dst,
+                        apply_vec=ap,
+                        apply_adjoint_vec=ap_adj,
+                        build_dense_block=bd,
+                    )
+                )
+        else:
+            # Spin-1 (d = 3): digit in {0 -> +1, 1 -> 0, 2 -> -1}; S^+ |0> = sqrt(2)|+1>, S^+ |-1> = sqrt(2)|0>
+            pow3: np.ndarray = decomp.metadata["pow3"]
+            digits: np.ndarray = decomp.metadata["digits"]
+            rt2 = math.sqrt(2.0)
+            for src in decomp.sectors:
+                tgt_lbl = src.label[0] + int(delta_two_sz)
+                if tgt_lbl not in label_to_idx:
+                    continue
+                dst = decomp.sectors[label_to_idx[tgt_lbl]]
+                src_st = src.basis_states
+                assert src_st is not None
+                dig_src = digits[src_st]
+                d_src = src.dim
+                d_dst = dst.dim
+
+                if delta_two_sz == 0:
+                    m_mat = (1 - dig_src).astype(np.float64)
+                    diag_w = m_mat @ w_sites
+                    if float(np.linalg.norm(diag_w)) <= 1.0e-15:
+                        continue
+
+                    def _mk_s1_diag(dw: np.ndarray) -> Tuple[Callable, Callable, Callable]:
+                        return (
+                            lambda v, d=dw: d * np.asarray(v, dtype=np.complex128),
+                            lambda v, d=dw.conj(): d * np.asarray(v, dtype=np.complex128),
+                            lambda d=dw: np.diag(d),
+                        )
+
+                    ap, ap_adj, bd = _mk_s1_diag(diag_w)
+                else:
+                    rows_l = []
+                    cols_l = []
+                    vals_l = []
+                    c_all = np.arange(d_src, dtype=np.int32)
+                    for j in range(n):
+                        if abs(w_sites[j]) <= 1.0e-15:
+                            continue
+                        dj = dig_src[:, j]
+                        pj = int(pow3[j])
+                        if delta_two_sz == +2:
+                            # digit 1 -> 0 or 2 -> 1 (digit decreases by 1, amplitude sqrt(2))
+                            hit = dj > 0
+                            step = -pj
+                        else:
+                            # digit 0 -> 1 or 1 -> 2 (digit increases by 1, amplitude sqrt(2))
+                            hit = dj < 2
+                            step = +pj
+                        if np.any(hit):
+                            tgt_st = src_st[hit] + step
+                            rows_l.append(inv_pos[tgt_st])
+                            cols_l.append(c_all[hit])
+                            vals_l.append(np.full(int(np.sum(hit)), rt2 * w_sites[j], dtype=np.complex128))
+                    if not rows_l:
+                        continue
+                    r_arr = np.concatenate(rows_l)
+                    c_arr = np.concatenate(cols_l)
+                    v_arr = np.concatenate(vals_l)
+
+                    def _mk_s1_sparse(
+                        ra: np.ndarray, ca: np.ndarray, va: np.ndarray, ds: int, dd: int
+                    ) -> Tuple[Callable, Callable, Callable]:
+                        def fwd(vec: np.ndarray) -> np.ndarray:
+                            vc = np.asarray(vec, dtype=np.complex128)
+                            out = np.zeros(dd, dtype=np.complex128)
+                            np.add.at(out, ra, va * vc[ca])
+                            return out
+
+                        def adj(vec: np.ndarray) -> np.ndarray:
+                            vc = np.asarray(vec, dtype=np.complex128)
+                            out = np.zeros(ds, dtype=np.complex128)
+                            np.add.at(out, ca, np.conj(va) * vc[ra])
+                            return out
+
+                        def dense() -> np.ndarray:
+                            mat = np.zeros((dd, ds), dtype=np.complex128)
+                            np.add.at(mat, (ra, ca), va)
+                            return mat
+
+                        return fwd, adj, dense
+
+                    ap, ap_adj, bd = _mk_s1_sparse(r_arr, c_arr, v_arr, d_src, d_dst)
+
+                blocks.append(
+                    InterSectorBlock(
+                        src_index=src.index,
+                        dst_index=dst.index,
+                        src_label=src.label,
+                        dst_label=dst.label,
+                        src_dim=d_src,
+                        dst_dim=d_dst,
+                        apply_vec=ap,
+                        apply_adjoint_vec=ap_adj,
+                        build_dense_block=bd,
+                    )
+                )
+
+        is_herm = delta_two_sz == 0 and np.allclose(w_sites.imag, 0.0, atol=1e-15)
+        return cls(name=op_name, blocks=tuple(blocks), is_hermitian=is_herm)
+
+    @classmethod
+    def u1_spin_raising_q(
+        cls,
+        decomp: SectorDecomposition,
+        q_vector: Sequence[float] | float = 0.0,
+    ) -> "InterSectorOperator":
+        """Momentum-space spin raising operator `S_q^+ = N^{-1/2} sum_j exp(-i q . r_j) S_j^+` (`Delta S^z = +1`)."""
+        qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
+        return cls._u1_ladder_or_z_weights(
+            decomp, site_weights=phases, delta_two_sz=+2, op_name=f"S^+(q={qv.tolist()})"
+        )
+
+    @classmethod
+    def u1_spin_lowering_q(
+        cls,
+        decomp: SectorDecomposition,
+        q_vector: Sequence[float] | float = 0.0,
+    ) -> "InterSectorOperator":
+        """Momentum-space spin lowering operator `S_q^- = N^{-1/2} sum_j exp(-i q . r_j) S_j^-` (`Delta S^z = -1`)."""
+        qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
+        return cls._u1_ladder_or_z_weights(
+            decomp, site_weights=phases, delta_two_sz=-2, op_name=f"S^-(q={qv.tolist()})"
+        )
+
+    @classmethod
+    def u1_spin_z_q(
+        cls,
+        decomp: SectorDecomposition,
+        q_vector: Sequence[float] | float = 0.0,
+    ) -> "InterSectorOperator":
+        """Momentum-space longitudinal spin `S_q^z = N^{-1/2} sum_j exp(-i q . r_j) S_j^z` (`Delta S^z = 0`)."""
+        qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
+        return cls._u1_ladder_or_z_weights(
+            decomp, site_weights=phases, delta_two_sz=0, op_name=f"S^z(q={qv.tolist()})"
+        )
+
+    @classmethod
+    def u1_magnetic_moment(
+        cls,
+        decomp: SectorDecomposition,
+        axis: int | str,
+        *,
+        q_vector: Sequence[float] | float | None = None,
+        total_sum: bool = True,
+        g_tensor: np.ndarray | None = None,
+    ) -> "InterSectorOperator":
+        """
+        Builds magnetic-moment component `M_alpha = sum_j (g S_j)_alpha` (`total_sum=True`, for Kubo `chi_{ab}`)
+        or `M_{q,alpha} = N^{-1/2} sum_j exp(-i q . r_j) (g S_j)_alpha` (`total_sum=False`, for `S(q, omega; T)`).
+
+        Automatically handles off-diagonal / tilted CEF `g`-tensors by combining only the active
+        `Delta S^z in {0, +1, -1}` selection-rule blocks:
+            `(g S)_a = g_{az} S^z + 0.5 * (g_{ax} - i g_{ay}) S^+ + 0.5 * (g_{ax} + i g_{ay}) S^-`.
+        """
+        ax_idx = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}[str(axis).strip().lower()]
+        g_mat = decomp.g_tensor if g_tensor is None else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+        n = decomp.num_sites
+        if q_vector is None and total_sum:
+            base_w = np.ones(n, dtype=np.complex128)
+            q_Zero = True
+        else:
+            qv = np.zeros(decomp.site_positions.shape[1]) if q_vector is None else np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+            norm_f = 1.0 if total_sum else (1.0 / math.sqrt(float(n)))
+            base_w = np.exp(-1j * (decomp.site_positions @ qv)) * norm_f
+            q_Zero = bool(np.linalg.norm(qv) <= 1.0e-12)
+
+        c_z = complex(float(g_mat[ax_idx, 2]), 0.0)
+        c_plus = 0.5 * complex(float(g_mat[ax_idx, 0]), -float(g_mat[ax_idx, 1]))
+        c_minus = 0.5 * complex(float(g_mat[ax_idx, 0]), +float(g_mat[ax_idx, 1]))
+
+        blocks_all: List[InterSectorBlock] = []
+        if abs(c_z) > 1.0e-15:
+            blocks_all.extend(
+                cls._u1_ladder_or_z_weights(decomp, site_weights=c_z * base_w, delta_two_sz=0, op_name="Mz").blocks
+            )
+        if abs(c_plus) > 1.0e-15:
+            blocks_all.extend(
+                cls._u1_ladder_or_z_weights(decomp, site_weights=c_plus * base_w, delta_two_sz=+2, op_name="M+").blocks
+            )
+        if abs(c_minus) > 1.0e-15:
+            blocks_all.extend(
+                cls._u1_ladder_or_z_weights(decomp, site_weights=c_minus * base_w, delta_two_sz=-2, op_name="M-").blocks
+            )
+        ax_name = ("x", "y", "z")[ax_idx]
+        return cls(name=f"M_{ax_name}", blocks=tuple(blocks_all), is_hermitian=q_Zero)
+
+    @classmethod
+    def kitaev_site_pauli(
+        cls,
+        decomp: SectorDecomposition,
+        site: int,
+        axis: str,
+        *,
+        scale: float = 1.0,
+    ) -> "InterSectorOperator":
+        """
+        Builds `scale * sigma_{site}^{axis}` across Kitaev `Z_2` plaquette-flux sectors.
+        Uses algebraic symplectic commutation `sigma_j^gamma W_p = (-1)^{eta_p} W_p sigma_j^gamma`
+        so ONLY the single unique 2-vison-flipped target sector `q' = tau_{j,gamma}(q)` is evaluated
+        for each source sector `q` (`N_sectors` blocks instead of `N_sectors^2`, Condition C)!
+        """
+        if decomp.symmetry_kind != "kitaev_z2_flux":
+            raise ValueError(f"Expected kitaev_z2_flux SectorDecomposition, got {decomp.symmetry_kind!r}")
+        p = decomp.num_sites
+        q_site = int(site)
+        ch = str(axis).strip().lower()
+        if ch not in ("x", "y", "z") or not (0 <= q_site < p):
+            raise ValueError(f"Invalid Kitaev site/axis ({site}, {axis!r}) for P = {p}")
+
+        sx_bit = 1 if ch in ("x", "y") else 0
+        sz_bit = 1 if ch in ("z", "y") else 0
+        wp_x_vecs: List[np.ndarray] = decomp.metadata["indep_plaq_x"]
+        wp_z_vecs: List[np.ndarray] = decomp.metadata["indep_plaq_z"]
+        flip_signs = tuple(
+            -1 if ((sx_bit * int(wz[q_site]) + sz_bit * int(wx[q_site])) & 1) else +1
+            for wx, wz in zip(wp_x_vecs, wp_z_vecs)
+        )
+
+        # Full-space fast Pauli action `sigma_{q_site}^{ch}` on columns of `V_src`
+        total_dim = decomp.total_hilbert_dim
+        idx_all = np.arange(total_dim, dtype=np.uint32)
+        bit = np.uint32(1 << (p - 1 - q_site))
+        xm = bit if sx_bit else np.uint32(0)
+        zm = bit if sz_bit else np.uint32(0)
+        ph = (1j if (sx_bit and sz_bit) else 1.0) * float(scale)
+        z_sgn = np.where((np.bitwise_count(idx_all & zm) & 1) == 1, -1.0, 1.0)
+        perm_rows = idx_all ^ xm
+
+        label_to_sec = {s.label: s for s in decomp.sectors}
+        blocks: List[InterSectorBlock] = []
+        for src in decomp.sectors:
+            dst_lbl = tuple(int(s_k * f_k) for s_k, f_k in zip(src.label, flip_signs))
+            dst = label_to_sec[dst_lbl]
+            assert src.isometry_full is not None and dst.isometry_full is not None
+            # Apply sigma on V_src: row `r` of (sigma V_src) is ph * z_sgn[r^xm]? Careful!
+            # Wait: sigma |c> = ph * z_sgn[c] |c ^ xm>! So row `r = c ^ xm` gets `ph * z_sgn[r ^ xm] * V_src[r ^ xm, :]`!
+            sv_src = (ph * z_sgn[perm_rows])[:, None] * src.isometry_full[perm_rows, :]
+            blk_mat = dst.isometry_full.conj().T @ sv_src
+
+            def _mk_dense_blk(m_blk: np.ndarray) -> Tuple[Callable, Callable, Callable]:
+                mb = m_blk.copy()
+                mb_h = mb.conj().T.copy()
+                return (
+                    lambda v, m=mb: m @ np.asarray(v, dtype=np.complex128),
+                    lambda v, mh=mb_h: mh @ np.asarray(v, dtype=np.complex128),
+                    lambda m=mb: m.copy(),
+                )
+
+            ap, ap_adj, bd = _mk_dense_blk(blk_mat)
+            blocks.append(
+                InterSectorBlock(
+                    src_index=src.index,
+                    dst_index=dst.index,
+                    src_label=src.label,
+                    dst_label=dst.label,
+                    src_dim=src.dim,
+                    dst_dim=dst.dim,
+                    apply_vec=ap,
+                    apply_adjoint_vec=ap_adj,
+                    build_dense_block=bd,
+                )
+            )
+        return cls(
+            name=f"{scale:g}*sigma_{q_site}^{ch}",
+            blocks=tuple(blocks),
+            is_hermitian=abs(float(scale).imag) == 0.0,
+        )
+
+
+# ============================================================================
+# 3. Lanczos Primitives & `SectorResolvedThermalSolver`
+# ============================================================================
+
+
+def _reorth_lanczos_basis_and_ritz(
+    apply_h: Callable[[np.ndarray], np.ndarray],
+    v_start: np.ndarray,
+    max_steps: int,
+    *,
+    ortho_projector_cols: np.ndarray | None = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """
+    Full-reorthogonalization Lanczos from `v_start` (projected orthogonal to `ortho_projector_cols`
+    if given). Returns `(ritz_evals, ritz_vecs_in_full_sector, weights_vstart_overlap, start_norm)`:
+      - `ritz_evals`: `(m_eff,)` ascending float64 Ritz eigenvalues,
+      - `ritz_vecs`: `(dim, m_eff)` complex128 orthonormal Ritz vectors `Q @ U_tri`,
+      - `overlaps`: `(m_eff,)` `<v_hat | ritz_vec_j> = U_tri[0, j]` where `v_hat = v_proj / ||v_proj||`,
+      - `start_norm`: `||v_proj||_2`.
+    """
+    v0 = np.asarray(v_start, dtype=np.complex128).copy()
+    if ortho_projector_cols is not None and ortho_projector_cols.size > 0:
+        v0 -= ortho_projector_cols @ (ortho_projector_cols.conj().T @ v0)
+    beta0 = float(np.linalg.norm(v0))
+    if beta0 <= 1.0e-14 or max_steps <= 0:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty((v0.size, 0), dtype=np.complex128),
+            np.empty(0, dtype=np.complex128),
+            0.0,
+        )
+
+    dim = int(v0.size)
+    m_lim = min(int(max_steps), dim)
+    q_cols: List[np.ndarray] = [v0 / beta0]
+    alphas: List[float] = []
+    betas: List[float] = []
+
+    for step in range(m_lim):
+        q_cur = q_cols[step]
+        w = np.asarray(apply_h(q_cur), dtype=np.complex128)
+        if step > 0:
+            w = w - betas[step - 1] * q_cols[step - 1]
+        alpha = float(np.real(np.vdot(q_cur, w)))
+        w = w - alpha * q_cur
+        # Double classical Gram-Schmidt against Krylov basis + deflated subspace
+        if ortho_projector_cols is not None and ortho_projector_cols.size > 0:
+            w -= ortho_projector_cols @ (ortho_projector_cols.conj().T @ w)
+        q_mat_cur = np.column_stack(q_cols)
+        w -= q_mat_cur @ (q_mat_cur.conj().T @ w)
+        if ortho_projector_cols is not None and ortho_projector_cols.size > 0:
+            w -= ortho_projector_cols @ (ortho_projector_cols.conj().T @ w)
+        w -= q_mat_cur @ (q_mat_cur.conj().T @ w)
+
+        alphas.append(alpha)
+        b_next = float(np.linalg.norm(w))
+        if b_next <= 1.0e-12 or step == m_lim - 1:
+            break
+        betas.append(b_next)
+        q_cols.append(w / b_next)
+
+    m_eff = len(alphas)
+    t_mat = np.diag(np.asarray(alphas, dtype=np.float64))
+    if betas:
+        b_arr = np.asarray(betas, dtype=np.float64)
+        t_mat += np.diag(b_arr, k=1) + np.diag(b_arr, k=-1)
+    ew, ut = np.linalg.eigh(t_mat)
+    q_mat = np.column_stack(q_cols)
+    ritz_vecs = q_mat @ ut.astype(np.complex128)
+    overlaps = ut[0, :].astype(np.complex128)
+    return ew, ritz_vecs, overlaps, beta0
+
+
+def _deflate_lowest_sector_eigenpairs(
+    sec: ConservedSectorBlock,
+    n_deflate: int,
+    krylov_dim: int,
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Deterministically extracts up to `n_deflate` lowest converged eigenpairs of `H_q`."""
+    k_want = min(int(n_deflate), sec.dim)
+    if k_want <= 0:
+        return np.empty(0, dtype=np.float64), np.empty((sec.dim, 0), dtype=np.complex128)
+    if sec.dim <= max(64, 2 * k_want):
+        ew, ev = np.linalg.eigh(sec.build_dense_h_meV())
+        return np.asarray(ew[:k_want], dtype=np.float64), ev[:, :k_want]
+
+    evals_found: List[float] = []
+    vecs_found = np.empty((sec.dim, 0), dtype=np.complex128)
+    m_lan = min(sec.dim, max(int(krylov_dim), 3 * k_want + 16))
+    for _ in range(k_want):
+        v_init = rng.standard_normal(sec.dim) + 1j * rng.standard_normal(sec.dim)
+        ew, rv, _, nrm = _reorth_lanczos_basis_and_ritz(
+            sec.apply_h_meV, v_init, m_lan, ortho_projector_cols=vecs_found
+        )
+        if nrm <= 1.0e-13 or ew.size == 0:
+            break
+        v_cand = rv[:, 0]
+        res = float(np.linalg.norm(sec.apply_h_meV(v_cand) - ew[0] * v_cand))
+        if res > 1.0e-5:
+            break
+        evals_found.append(float(ew[0]))
+        vecs_found = np.column_stack([vecs_found, v_cand])
+    if not evals_found:
+        return np.empty(0, dtype=np.float64), np.empty((sec.dim, 0), dtype=np.complex128)
+    ord_i = np.argsort(evals_found)
+    return np.asarray(evals_found, dtype=np.float64)[ord_i], vecs_found[:, ord_i]
+
+
+@dataclass
+class SectorThermalResult:
+    """
+    Result of `SectorResolvedThermalSolver`, explicitly distinguishing exact full-sector Lehmann
+    calculations (`is_exact=True`) from finite-Krylov / stochastic sector FTLM (`is_exact=False`),
+    and separating bare lattice spin susceptibility (`chi_spin_emu_per_mol`) from external residual
+    Van Vleck (`chi_vv_emu_per_mol`) so `chi_VV` is never double-counted.
+    """
+
+    method_used: str  # "exact_sector_lehmann" or "sector_ftlm"
+    is_exact: bool
+    symmetry_kind: str
+    num_sites: int
+    num_sectors: int
+    total_hilbert_dim: int
+    dimension_sum_verified: bool
+    commutator_leakage_norm: float
+    temperatures_K: np.ndarray
+    sector_labels: Tuple[str, ...]
+    sector_dims: Tuple[int, ...]
+    sector_ground_energies_meV: np.ndarray  # (n_sectors,)
+    sector_thermal_weights: np.ndarray  # (n_T, n_sectors) normalized Z_q(T) / Z(T) via log-sum-exp
+    log_partition_function: np.ndarray  # (n_T,) log Z(T) with energy zero at global E_min
+    global_ground_energy_meV: float
+    free_energy_per_site_meV: np.ndarray
+    internal_energy_per_site_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    entropy_J_per_mol_K: np.ndarray
+    chi_spin_tensor_emu_per_mol: np.ndarray  # (n_T, 3, 3) bare retained-space Kubo susceptibility (NO external chi_VV!)
+    chi_vv_tensor_emu_per_mol: np.ndarray  # (n_T, 3, 3) external unkept-CEF Van Vleck tensor
+    chi_kubo_tensor_emu_per_mol: np.ndarray  # (n_T, 3, 3) chi_spin + chi_vv
+    chi_iso_emu_per_mol: np.ndarray  # (n_T,)
+    van_vleck_included: bool
+    # Uncertainty & error audits (populated for sector_ftlm; zero for exact_sector_lehmann)
+    internal_energy_err_meV: np.ndarray
+    specific_heat_err_J_per_mol_K: np.ndarray
+    chi_iso_err_emu_per_mol: np.ndarray
+    krylov_truncation_rel_audit: float
+    # Optional inter-sector dynamical response S_{AB}(omega; T)
+    omegas_meV: np.ndarray | None = None
+    sqw_forward: np.ndarray | None = None  # (n_T, n_omega) for S_{A B}(+omega; T) where A = B^dag
+    sqw_backward: np.ndarray | None = None  # (n_T, n_omega) for S_{B A}(+omega; T)
+    chi_imag_spectrum: np.ndarray | None = None  # (n_T, n_omega) 0.5 * [S_{A B}(+w) - S_{B A}(-w)]
+    sqw_jackknife_err: np.ndarray | None = None
+    zeroth_moment_sum_rule_rel_error: float = 0.0
+    kms_detailed_balance_rel_error: float = 0.0
+    chi_kubo_from_spectrum_ion_meV_inv: np.ndarray | None = None
+    active_transition_blocks: int = 0
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "method_used": self.method_used,
+            "is_exact": self.is_exact,
+            "symmetry_kind": self.symmetry_kind,
+            "num_sites": self.num_sites,
+            "num_sectors": self.num_sectors,
+            "total_hilbert_dim": self.total_hilbert_dim,
+            "dimension_sum_verified": self.dimension_sum_verified,
+            "commutator_leakage_norm": self.commutator_leakage_norm,
+            "global_ground_energy_meV": self.global_ground_energy_meV,
+            "temperatures_K": self.temperatures_K.tolist(),
+            "free_energy_per_site_meV": self.free_energy_per_site_meV.tolist(),
+            "internal_energy_per_site_meV": self.internal_energy_per_site_meV.tolist(),
+            "specific_heat_J_per_mol_K": self.specific_heat_J_per_mol_K.tolist(),
+            "entropy_J_per_mol_K": self.entropy_J_per_mol_K.tolist(),
+            "chi_spin_iso_emu_per_mol": (np.trace(self.chi_spin_tensor_emu_per_mol, axis1=1, axis2=2) / 3.0).tolist(),
+            "chi_vv_iso_emu_per_mol": (np.trace(self.chi_vv_tensor_emu_per_mol, axis1=1, axis2=2) / 3.0).tolist(),
+            "chi_iso_emu_per_mol": self.chi_iso_emu_per_mol.tolist(),
+            "chi_xx_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 0, 0].tolist(),
+            "chi_yy_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 1, 1].tolist(),
+            "chi_zz_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist(),
+            "van_vleck_included": self.van_vleck_included,
+            "chi_iso_err_emu_per_mol": self.chi_iso_err_emu_per_mol.tolist(),
+            "specific_heat_err_J_per_mol_K": self.specific_heat_err_J_per_mol_K.tolist(),
+            "krylov_truncation_rel_audit": self.krylov_truncation_rel_audit,
+            "active_transition_blocks": self.active_transition_blocks,
+            "zeroth_moment_sum_rule_rel_error": self.zeroth_moment_sum_rule_rel_error,
+            "kms_detailed_balance_rel_error": self.kms_detailed_balance_rel_error,
+            "elapsed_s": round(self.elapsed_s, 4),
+        }
+        return out
+
+
+class SectorResolvedThermalSolver:
+    """
+    Unified conserved-sector thermal & dynamical solver (`Z = sum_q Z_q` via `log-sum-exp` +
+    inter-sector `O_{q' <- q}` Lehmann / two-sector FTLM).
+    """
+
+    def __init__(self, decomposition: SectorDecomposition) -> None:
+        if not decomposition.dimension_sum_verified:
+            raise SectorConservationError(
+                f"Sector dimensions sum to {sum(decomposition.sector_dims)} != total Hilbert dim {decomposition.total_hilbert_dim}."
+            )
+        self.decomp = decomposition
+
+    def solve(
+        self,
+        temperatures_K: Sequence[float] | np.ndarray,
+        *,
+        method: str = "auto",
+        probe_operator_b: InterSectorOperator | None = None,
+        omegas_meV: Sequence[float] | np.ndarray | None = None,
+        eta_broadening_meV: float = 0.15,
+        compute_susceptibility: bool = True,
+        include_van_vleck: bool = True,
+        exact_sector_dim_cutoff: int = 128,
+        krylov_dim: int = 40,
+        n_samples_per_sector: int = 12,
+        n_deflate: int = 4,
+        seed: int = 42,
+    ) -> SectorThermalResult:
+        """
+        Evaluates conserved-sector thermodynamics `Z = sum_q Z_q`, inter-sector Kubo susceptibility
+        `chi_{ab}(T)` (including off-diagonal CEF `g`-tensors mixing `Delta S^z = 0, +-1`), and optional
+        inter-sector dynamical correlation function `S_{B^dag B}(omega; T)` & `S_{B B^dag}(omega; T)` for
+        any `InterSectorOperator` `B` (such as `S_q^-`, `S_q^+`, `M_{q,a}`, or Kitaev `sigma_j^gamma`).
+        """
+        t0 = time.perf_counter()
+        temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        if temps.size == 0 or np.any(temps <= 0.0):
+            raise ValueError("temperatures_K must be a non-empty array of positive temperatures [K].")
+
+        max_sec_dim = max(self.decomp.sector_dims)
+        m_req = str(method).strip().lower()
+        if m_req == "auto":
+            use_exact = max_sec_dim <= max(int(exact_sector_dim_cutoff), 256) and self.decomp.total_hilbert_dim <= 4096
+        elif m_req in ("exact", "exact_lehmann", "exact_sector_lehmann"):
+            use_exact = True
+        elif m_req in ("ftlm", "sector_ftlm"):
+            use_exact = False
+        else:
+            raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_sector_lehmann', or 'sector_ftlm'.")
+
+        if use_exact:
+            return self._solve_exact_lehmann(
+                temps,
+                probe_operator_b=probe_operator_b,
+                omegas_meV=omegas_meV,
+                eta_broadening_meV=eta_broadening_meV,
+                compute_susceptibility=compute_susceptibility,
+                include_van_vleck=include_van_vleck,
+                t0=t0,
+            )
+        return self._solve_sector_ftlm(
+            temps,
+            probe_operator_b=probe_operator_b,
+            omegas_meV=omegas_meV,
+            eta_broadening_meV=eta_broadening_meV,
+            compute_susceptibility=compute_susceptibility,
+            include_van_vleck=include_van_vleck,
+            exact_sector_dim_cutoff=exact_sector_dim_cutoff,
+            krylov_dim=krylov_dim,
+            n_samples_per_sector=n_samples_per_sector,
+            n_deflate=n_deflate,
+            seed=seed,
+            t0=t0,
+        )
+
+    def _build_moment_operators(self) -> Tuple[InterSectorOperator, InterSectorOperator, InterSectorOperator] | None:
+        if self.decomp.symmetry_kind == "u1_sz":
+            return (
+                InterSectorOperator.u1_magnetic_moment(self.decomp, "x", total_sum=True),
+                InterSectorOperator.u1_magnetic_moment(self.decomp, "y", total_sum=True),
+                InterSectorOperator.u1_magnetic_moment(self.decomp, "z", total_sum=True),
+            )
+        if self.decomp.symmetry_kind == "kitaev_z2_flux":
+            # Total magnetic moment M_alpha = sum_j 0.5 * sum_b g_{a,b} sigma_j^b
+            ops3: List[InterSectorOperator] = []
+            for a_idx, a_nm in enumerate(("x", "y", "z")):
+                blks_a: List[InterSectorBlock] = []
+                for j in range(self.decomp.num_sites):
+                    for b_idx, b_ch in enumerate(("x", "y", "z")):
+                        c_val = 0.5 * float(self.decomp.g_tensor[a_idx, b_idx])
+                        if abs(c_val) > 1.0e-15:
+                            blks_a.extend(
+                                InterSectorOperator.kitaev_site_pauli(self.decomp, j, b_ch, scale=c_val).blocks
+                            )
+                ops3.append(InterSectorOperator(name=f"M_{a_nm}", blocks=tuple(blks_a), is_hermitian=True))
+            return (ops3[0], ops3[1], ops3[2])
+        return None
+
+    def _solve_exact_lehmann(
+        self,
+        temps: np.ndarray,
+        *,
+        probe_operator_b: InterSectorOperator | None,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta_broadening_meV: float,
+        compute_susceptibility: bool,
+        include_van_vleck: bool,
+        t0: float,
+    ) -> SectorThermalResult:
+        n_sec = self.decomp.num_sectors
+        n_sites = self.decomp.num_sites
+        n_t = int(temps.size)
+        betas = 1.0 / (KB_MEV_PER_K * temps)
+
+        with scoped_solver_run(
+            action="sector_thermodynamics",
+            family=str(self.decomp.metadata.get("family", self.decomp.symmetry_kind)),
+            solver="exact_sector_lehmann",
+        ) as (run_node, is_top):
+            if is_top:
+                run_node.init_finite_temperature(
+                    temps,
+                    solver="exact_sector_lehmann",
+                    total_units=max(1, n_sec),
+                    total_samples=n_sec,
+                    phase="sector_diag",
+                    backend="python",
+                )
+            evals_by_sec: List[np.ndarray] = []
+            evecs_by_sec: List[np.ndarray] = []
+            e0_sec = np.zeros(n_sec, dtype=np.float64)
+            e_max_global = -float("inf")
+            for q_idx, sec in enumerate(self.decomp.sectors):
+                stm_check_stopped()
+                ew, ev = np.linalg.eigh(sec.build_dense_h_meV())
+                ew_f = np.asarray(ew, dtype=np.float64)
+                evals_by_sec.append(ew_f)
+                evecs_by_sec.append(ev)
+                e0_sec[q_idx] = float(ew_f[0])
+                e_max_global = max(e_max_global, float(ew_f[-1]))
+
+            e_min = float(np.min(e0_sec))
+            bandwidth = max(1.0, e_max_global - e_min)
+
+            # Condition B: Overflow-free log-sum-exp partition-function assembly across sectors!
+            log_z_sec = np.zeros((n_t, n_sec), dtype=np.float64)
+            u1_sec = np.zeros((n_t, n_sec), dtype=np.float64)
+            u2_sec = np.zeros((n_t, n_sec), dtype=np.float64)
+            for q_idx in range(n_sec):
+                de_q = evals_by_sec[q_idx] - e_min  # >= 0 everywhere!
+                for ti, beta in enumerate(betas):
+                    bw = -beta * de_q
+                    sh = float(np.max(bw))
+                    exp_s = np.exp(bw - sh)
+                    z_s = float(np.sum(exp_s))
+                    log_z_sec[ti, q_idx] = sh + math.log(z_s)
+                    p_q_states = exp_s / z_s
+                    e_q = evals_by_sec[q_idx]
+                    u1_sec[ti, q_idx] = float(np.sum(p_q_states * e_q))
+                    u2_sec[ti, q_idx] = float(np.sum(p_q_states * (e_q ** 2)))
+
+            # Combine Z(beta) = sum_q exp(log_z_sec[ti, q]) via log-sum-exp
+            max_lz = np.max(log_z_sec, axis=1, keepdims=True)
+            w_rel = np.exp(log_z_sec - max_lz)
+            sum_w = np.sum(w_rel, axis=1)
+            log_z_tot = max_lz[:, 0] + np.log(sum_w)  # log(sum_{q,m} exp(-beta * (E_{m,q} - E_min)))
+            sec_weights = w_rel / sum_w[:, None]  # P_T(q) = Z_q(T) / Z(T)
+
+            u_tot = np.sum(sec_weights * u1_sec, axis=1)  # <H>_T [meV]
+            u2_tot = np.sum(sec_weights * u2_sec, axis=1)  # <H^2>_T [meV^2]
+            var_e = np.maximum(0.0, u2_tot - u_tot ** 2)
+
+            # True free energy F(T) = E_min - k_B T * log_z_tot
+            kbt = KB_MEV_PER_K * temps
+            f_per_site = (e_min - kbt * log_z_tot) / float(n_sites)
+            u_per_site = u_tot / float(n_sites)
+            # C_mag [J/(mol K)] = R_gas * beta^2 * Var(H) / N_sites
+            c_mol = R_GAS_J_PER_MOL_K * (betas ** 2) * var_e / float(n_sites)
+            # S_mag [J/(mol K)] = R_gas * (log_z_tot + beta * (U_tot - E_min)) / N_sites
+            s_mol = R_GAS_J_PER_MOL_K * (log_z_tot + betas * (u_tot - e_min)) / float(n_sites)
+
+            chi_spin = np.zeros((n_t, 3, 3), dtype=np.float64)
+            m_ops = self._build_moment_operators() if compute_susceptibility else None
+            if compute_susceptibility and m_ops is not None:
+                # Consolidate multiple operator terms linking the same `(src_q, dst_q)` pair BEFORE eigenbasis rotation!
+                pair_dense_3: List[Dict[Tuple[int, int], np.ndarray]] = [{}, {}, {}]
+                for a_i in range(3):
+                    for blk in m_ops[a_i].blocks:
+                        key = (blk.src_index, blk.dst_index)
+                        mb = blk.build_dense_block()
+                        if key in pair_dense_3[a_i]:
+                            pair_dense_3[a_i][key] = pair_dense_3[a_i][key] + mb
+                        else:
+                            pair_dense_3[a_i][key] = mb
+
+                # Thermal expectation <M_a>_T (only diagonal intra-sector `q == q'` blocks contribute!)
+                m_avg = np.zeros((n_t, 3), dtype=np.float64)
+                eig_blocks_3: List[Dict[Tuple[int, int], np.ndarray]] = [{}, {}, {}]
+                all_pairs = set()
+                for a_i in range(3):
+                    for (sq, dq), mat_sd in pair_dense_3[a_i].items():
+                        m_eig = evecs_by_sec[dq].conj().T @ mat_sd @ evecs_by_sec[sq]
+                        eig_blocks_3[a_i][(sq, dq)] = m_eig
+                        all_pairs.add((sq, dq))
+                        if sq == dq:
+                            diag_m = np.real(np.diag(m_eig))
+                            de_q = evals_by_sec[sq] - e_min
+                            for ti, beta in enumerate(betas):
+                                p_abs = np.exp(-beta * de_q - log_z_tot[ti])
+                                m_avg[ti, a_i] += float(np.sum(p_abs * diag_m))
+
+                # Exact inter-sector Kubo integral across all non-zero `(sq -> dq)` blocks!
+                for sq, dq in sorted(all_pairs):
+                    de_s = evals_by_sec[sq] - e_min  # (d_s,)
+                    de_d = evals_by_sec[dq] - e_min  # (d_d,)
+                    e_min_mat = np.minimum(de_d[:, None], de_s[None, :])
+                    abs_diff = np.abs(de_d[:, None] - de_s[None, :])
+                    for ti, beta in enumerate(betas):
+                        kern = np.exp(-beta * e_min_mat - log_z_tot[ti]) * beta * _expm1c(-beta * abs_diff)
+                        for a_i in range(3):
+                            ma = eig_blocks_3[a_i].get((sq, dq))
+                            if ma is None:
+                                continue
+                            for b_i in range(a_i, 3):
+                                mb = eig_blocks_3[b_i].get((sq, dq))
+                                if mb is None:
+                                    continue
+                                # Tr[e^{-beta H} M_a(tau) M_b(0)]: <m,sq | M_a | n,dq><n,dq | M_b | m,sq>
+                                # Since M_a is Hermitian, <m,sq|M_a|n,dq> = conj(<n,dq|M_a|m,sq>) = conj(ma[n, m])!
+                                prod = np.real(np.conj(ma) * mb)
+                                val_ion = float(np.sum(prod * kern)) / float(n_sites)
+                                chi_spin[ti, a_i, b_i] += val_ion
+                                if b_i != a_i:
+                                    chi_spin[ti, b_i, a_i] += val_ion
+
+                # Subtract disconnected `beta * <M_a>_T <M_b>_T / N_sites` and convert to emu/mol
+                for ti, beta in enumerate(betas):
+                    disc = (beta / float(n_sites)) * np.outer(m_avg[ti], m_avg[ti])
+                    chi_spin[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (chi_spin[ti] - disc)
+
+            vv_ten = (
+                np.broadcast_to(self.decomp.van_vleck_chi_emu_per_mol, (n_t, 3, 3)).copy()
+                if include_van_vleck
+                else np.zeros((n_t, 3, 3), dtype=np.float64)
+            )
+            chi_tot = chi_spin + vv_ten
+            chi_iso = np.trace(chi_tot, axis1=1, axis2=2) / 3.0
+
+            if is_top:
+                run_node.publish_python_finite_temperature(
+                    phase="completed",
+                    completed_units=max(1, n_sec),
+                    total_units=max(1, n_sec),
+                    state_label="done",
+                    u_per_site_meV=u_per_site,
+                    c_J_mol_K=c_mol,
+                    s_J_mol_K=s_mol,
+                    chi_iso_emu_mol=(chi_iso if compute_susceptibility else None),
+                    backend="python",
+                )
+
+            # Optional inter-sector dynamical response S_{B^dag B}(omega; T) and S_{B B^dag}(omega; T)
+            omegas_out: np.ndarray | None = None
+            sqw_fwd: np.ndarray | None = None
+            sqw_bwd: np.ndarray | None = None
+            chi_im_out: np.ndarray | None = None
+            chi_spec_kubo: np.ndarray | None = None
+            sum_rule_err = 0.0
+            kms_err = 0.0
+            n_active_blks = 0
+
+            if probe_operator_b is not None:
+                eta = max(1.0e-4, float(eta_broadening_meV))
+                if omegas_meV is None:
+                    w_lim = max(6.0, 1.35 * bandwidth + 5.0 * eta)
+                    omegas_out = np.linspace(-w_lim, +w_lim, 301, dtype=np.float64)
+                else:
+                    omegas_out = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+                n_w = int(omegas_out.size)
+                sqw_fwd = np.zeros((n_t, n_w), dtype=np.float64)
+                sqw_bwd = np.zeros((n_t, n_w), dtype=np.float64)
+                chi_spec_kubo = np.zeros(n_t, dtype=np.float64)
+
+                # Consolidate blocks of B by `(src_q, dst_q)`
+                b_pairs: Dict[Tuple[int, int], np.ndarray] = {}
+                for blk in probe_operator_b.blocks:
+                    key = (blk.src_index, blk.dst_index)
+                    mb = blk.build_dense_block()
+                    b_pairs[key] = (b_pairs[key] + mb) if key in b_pairs else mb
+                n_active_blks = len(b_pairs)
+
+                # Disconnected thermal expectation <B>_T (non-zero only on sq == dq)
+                b_mean = np.zeros(n_t, dtype=np.complex128)
+                b_eig_map: Dict[Tuple[int, int], np.ndarray] = {}
+                for (sq, dq), mb in b_pairs.items():
+                    be = evecs_by_sec[dq].conj().T @ mb @ evecs_by_sec[sq]
+                    b_eig_map[(sq, dq)] = be
+                    if sq == dq:
+                        diag_b = np.diag(be)
+                        de_q = evals_by_sec[sq] - e_min
+                        for ti, beta in enumerate(betas):
+                            p_abs = np.exp(-beta * de_q - log_z_tot[ti])
+                            b_mean[ti] += np.sum(p_abs * diag_b)
+
+                pref_gauss = math.sqrt(2.0 * math.pi) / eta
+                exact_m0_fwd = np.zeros(n_t, dtype=np.float64)
+                kms_pole_num = 0.0
+                kms_pole_den = 0.0
+
+                for (sq, dq), be in b_eig_map.items():
+                    de_s = evals_by_sec[sq] - e_min  # (d_s,)
+                    de_d = evals_by_sec[dq] - e_min  # (d_d,)
+                    # Excitation frequency for B: |m, sq> -> |n, dq> is omega = E_{n, dq} - E_{m, sq}
+                    d_omega = de_d[:, None] - de_s[None, :]  # (d_d, d_s)
+                    for ti, beta in enumerate(betas):
+                        be_conn = be.copy()
+                        if sq == dq:
+                            np.fill_diagonal(be_conn, np.diag(be_conn) - b_mean[ti])
+                        mod_sq = (be_conn.real ** 2) + (be_conn.imag ** 2)  # |<n, dq | dB | m, sq>|^2
+                        p_s = np.exp(-beta * de_s - log_z_tot[ti])  # (d_s,)
+                        p_d = np.exp(-beta * de_d - log_z_tot[ti])  # (d_d,)
+
+                        # Forward S_{B^dag B}(+w; T): initial m in sq, final n in dq, pole at +d_omega[n, m]
+                        w_fwd = mod_sq * p_s[None, :]  # (d_d, d_s)
+                        exact_m0_fwd[ti] += float(np.sum(w_fwd))
+                        # Backward S_{B B^dag}(+w; T): B^dag maps |n, dq> -> |m, sq>, pole at -d_omega[n, m]!
+                        w_bwd_at_neg = mod_sq * p_d[:, None]  # pole at omega = -(E_{n,dq} - E_{m,sq})
+
+                        # Pole-level KMS detailed balance check: w_bwd_at_neg == exp(-beta * d_omega) * w_fwd!
+                        mask_safe = np.abs(beta * d_omega) <= 40.0
+                        if np.any(mask_safe):
+                            kms_lhs = w_bwd_at_neg[mask_safe]
+                            kms_rhs = np.exp(-beta * d_omega[mask_safe]) * w_fwd[mask_safe]
+                            kms_pole_num = max(kms_pole_num, float(np.max(np.abs(kms_lhs - kms_rhs))))
+                            kms_pole_den = max(kms_pole_den, float(np.max(np.abs(kms_rhs))))
+
+                        # Kubo integral sum_{m,n} |<n|dB|m>|^2 (p_s[m] - p_d[n]) / (E_n - E_m)
+                        e_min_pair = np.minimum(de_d[:, None], de_s[None, :])
+                        kern_kubo = np.exp(-beta * e_min_pair - log_z_tot[ti]) * beta * _expm1c(-beta * np.abs(d_omega))
+                        chi_spec_kubo[ti] += float(np.sum(mod_sq * kern_kubo))
+
+                        # Accumulate Gaussian-broadened spectra onto omegas_out
+                        # Flatten non-negligible poles for fast vectorized evaluation
+                        nz = (w_fwd + w_bwd_at_neg) > 1.0e-18
+                        if np.any(nz):
+                            poles_f = d_omega[nz]
+                            wf_nz = w_fwd[nz]
+                            wb_nz = w_bwd_at_neg[nz]
+                            g_fwd = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - poles_f[:, None]) / eta) ** 2))
+                            g_bwd = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] + poles_f[:, None]) / eta) ** 2))
+                            sqw_fwd[ti] += wf_nz @ g_fwd
+                            sqw_bwd[ti] += wb_nz @ g_bwd
+
+                kms_err = kms_pole_num / max(1.0e-15, kms_pole_den)
+                neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
+                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd[:, neg_w_idx])
+
+                # Audit 0th-moment sum rule: int (dw / 2pi) S_{B^dag B}(w; T) == <dB^dag dB>_T
+                dw = np.gradient(omegas_out)
+                num_m0 = np.sum(sqw_fwd * dw[None, :], axis=1) / (2.0 * math.pi)
+                denom_m0 = np.maximum(1.0e-12, exact_m0_fwd)
+                sum_rule_err = float(np.max(np.abs(num_m0 - exact_m0_fwd) / denom_m0))
+
+        zeros_t = np.zeros(n_t, dtype=np.float64)
+        return SectorThermalResult(
+            method_used="exact_sector_lehmann",
+            is_exact=True,
+            symmetry_kind=self.decomp.symmetry_kind,
+            num_sites=n_sites,
+            num_sectors=n_sec,
+            total_hilbert_dim=self.decomp.total_hilbert_dim,
+            dimension_sum_verified=self.decomp.dimension_sum_verified,
+            commutator_leakage_norm=self.decomp.commutator_leakage_norm,
+            temperatures_K=temps,
+            sector_labels=tuple(s.label_str for s in self.decomp.sectors),
+            sector_dims=self.decomp.sector_dims,
+            sector_ground_energies_meV=e0_sec,
+            sector_thermal_weights=sec_weights,
+            log_partition_function=log_z_tot,
+            global_ground_energy_meV=e_min,
+            free_energy_per_site_meV=f_per_site,
+            internal_energy_per_site_meV=u_per_site,
+            specific_heat_J_per_mol_K=c_mol,
+            entropy_J_per_mol_K=s_mol,
+            chi_spin_tensor_emu_per_mol=chi_spin,
+            chi_vv_tensor_emu_per_mol=vv_ten,
+            chi_kubo_tensor_emu_per_mol=chi_tot,
+            chi_iso_emu_per_mol=chi_iso,
+            van_vleck_included=bool(include_van_vleck),
+            internal_energy_err_meV=zeros_t,
+            specific_heat_err_J_per_mol_K=zeros_t,
+            chi_iso_err_emu_per_mol=zeros_t,
+            krylov_truncation_rel_audit=0.0,
+            omegas_meV=omegas_out,
+            sqw_forward=sqw_fwd,
+            sqw_backward=sqw_bwd,
+            chi_imag_spectrum=chi_im_out,
+            sqw_jackknife_err=np.zeros_like(sqw_fwd) if sqw_fwd is not None else None,
+            zeroth_moment_sum_rule_rel_error=sum_rule_err,
+            kms_detailed_balance_rel_error=kms_err,
+            chi_kubo_from_spectrum_ion_meV_inv=chi_spec_kubo,
+            active_transition_blocks=n_active_blks,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    def _solve_sector_ftlm(
+        self,
+        temps: np.ndarray,
+        *,
+        probe_operator_b: InterSectorOperator | None,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta_broadening_meV: float,
+        compute_susceptibility: bool,
+        include_van_vleck: bool,
+        exact_sector_dim_cutoff: int,
+        krylov_dim: int,
+        n_samples_per_sector: int,
+        n_deflate: int,
+        seed: int,
+        t0: float,
+    ) -> SectorThermalResult:
+        """
+        Two-sector Finite-Temperature Lanczos estimator (`is_exact=False`):
+          - Solves small boundary sectors (`dim <= exact_sector_dim_cutoff`) deterministically.
+          - On larger sectors, deflates the lowest `n_deflate` eigenstates deterministically and
+            samples `R = n_samples_per_sector` orthogonalized trace vectors on the high-energy
+            complement, building primary Krylov spaces in `H_q` and secondary Krylov spaces in `H_{q'}`
+            for non-zero `O_{q' <- q}` blocks.
+          - Reports Leave-One-Out Jackknife 1-sigma statistical uncertainties AND a Krylov-dimension
+            convergence audit comparing `M = krylov_dim` against `M_sub = max(4, int(0.75 * krylov_dim))`.
+        """
+        rng = np.random.default_rng(int(seed))
+        n_sec = self.decomp.num_sectors
+        n_sites = self.decomp.num_sites
+        n_t = int(temps.size)
+        betas = 1.0 / (KB_MEV_PER_K * temps)
+        r_samp = max(2, int(n_samples_per_sector))
+        m_kry = max(6, int(krylov_dim))
+        m_sub = max(4, int(round(0.75 * m_kry)))
+
+        m_ops = self._build_moment_operators() if compute_susceptibility else None
+
+        with scoped_solver_run(
+            action="sector_thermodynamics",
+            family=str(self.decomp.metadata.get("family", self.decomp.symmetry_kind)),
+            solver="sector_ftlm",
+        ) as (run_node, is_top):
+            if is_top:
+                run_node.init_finite_temperature(
+                    temps,
+                    solver="sector_ftlm",
+                    total_units=max(1, n_sec),
+                    total_samples=r_samp,
+                    phase="sector_ftlm",
+                    backend="python",
+                )
+
+            # First pass: collect deflated/exact eigenpairs and random Krylov Ritz decompositions per sector
+            # Store per-sample (s = 0 .. R-1) unnormalized Boltzmann accumulators so Leave-One-Out Jackknife
+            # works cleanly across all sectors simultaneously!
+            sec_e0 = np.zeros(n_sec, dtype=np.float64)
+            e_max_est = -float("inf")
+
+            # Per sector q:
+            # - exact/deflated deterministic states: (evals_det, vecs_det)
+            # - stochastic samples s=0..R-1: list of (evals_r, vecs_r, weights_sq_scaled, vec_r_raw, evals_sub, weights_sub_sq)
+            det_evals: List[np.ndarray] = []
+            det_vecs: List[np.ndarray] = []
+            stoch_samples: List[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
+
+            for q_idx, sec in enumerate(self.decomp.sectors):
+                stm_check_stopped()
+                if sec.dim <= int(exact_sector_dim_cutoff):
+                    ew, ev = np.linalg.eigh(sec.build_dense_h_meV())
+                    ew_f = np.asarray(ew, dtype=np.float64)
+                    det_evals.append(ew_f)
+                    det_vecs.append(ev)
+                    stoch_samples.append([])
+                    sec_e0[q_idx] = float(ew_f[0])
+                    e_max_est = max(e_max_est, float(ew_f[-1]))
+                else:
+                    ew_d, ev_d = _deflate_lowest_sector_eigenpairs(sec, n_deflate, m_kry, rng)
+                    det_evals.append(ew_d)
+                    det_vecs.append(ev_d)
+                    k_def = int(ew_d.size)
+                    rem_dim = sec.dim - k_def
+                    s_list = []
+                    min_e_q = float(ew_d[0]) if k_def > 0 else float("inf")
+                    max_e_q = float(ew_d[-1]) if k_def > 0 else -float("inf")
+                    for _ in range(r_samp):
+                        stm_check_stopped()
+                        rv_raw = rng.standard_normal(sec.dim) + 1j * rng.standard_normal(sec.dim)
+                        if k_def > 0:
+                            rv_raw -= ev_d @ (ev_d.conj().T @ rv_raw)
+                        nrm_rv = float(np.linalg.norm(rv_raw))
+                        if nrm_rv <= 1.0e-14 or rem_dim <= 0:
+                            continue
+                        # Scale so ||r_s||^2 == rem_dim (exact trace of I - P_low with zero norm variance!)
+                        r_scaled = rv_raw * (math.sqrt(float(rem_dim)) / nrm_rv)
+                        ew_k, rvecs_k, ov_k, _ = _reorth_lanczos_basis_and_ritz(
+                            sec.apply_h_meV, r_scaled, m_kry, ortho_projector_cols=ev_d
+                        )
+                        # Also sub-Krylov M_sub audit from the identical starting vector
+                        ew_sub, _, ov_sub, _ = _reorth_lanczos_basis_and_ritz(
+                            sec.apply_h_meV, r_scaled, m_sub, ortho_projector_cols=ev_d
+                        )
+                        w_amp = ov_k * math.sqrt(float(rem_dim))  # <r_scaled | psi_j>
+                        w_sub_sq = (np.abs(ov_sub) ** 2) * float(rem_dim)
+                        s_list.append((ew_k, rvecs_k, w_amp, r_scaled, ew_sub, w_sub_sq))
+                        if ew_k.size > 0:
+                            min_e_q = min(min_e_q, float(ew_k[0]))
+                            max_e_q = max(max_e_q, float(ew_k[-1]))
+                    stoch_samples.append(s_list)
+                    sec_e0[q_idx] = min_e_q
+                    e_max_est = max(e_max_est, max_e_q)
+
+            e_min = float(np.min(sec_e0))
+            bandwidth = max(1.0, e_max_est - e_min)
+
+            # Build per-replicate (s = 0 .. R-1) shifted partition & moment accumulators across all sectors:
+            # At temperature ti, shift all exponentials by `-beta * e_min` so every weight is in (0, 1]!
+            z_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+            e1_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+            e2_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+            z_sec_mean = np.zeros((n_t, n_sec), dtype=np.float64)
+
+            z_sub_tot = np.zeros(n_t, dtype=np.float64)
+            e1_sub_tot = np.zeros(n_t, dtype=np.float64)
+
+            for q_idx in range(n_sec):
+                ew_d = det_evals[q_idx]
+                s_list = stoch_samples[q_idx]
+                for ti, beta in enumerate(betas):
+                    z_det = float(np.sum(np.exp(-beta * (ew_d - e_min)))) if ew_d.size > 0 else 0.0
+                    e1_det = float(np.sum(np.exp(-beta * (ew_d - e_min)) * ew_d)) if ew_d.size > 0 else 0.0
+                    e2_det = float(np.sum(np.exp(-beta * (ew_d - e_min)) * (ew_d ** 2))) if ew_d.size > 0 else 0.0
+                    if not s_list:
+                        z_rep[:, ti] += z_det
+                        e1_rep[:, ti] += e1_det
+                        e2_rep[:, ti] += e2_det
+                        z_sec_mean[ti, q_idx] = z_det
+                        z_sub_tot[ti] += z_det
+                        e1_sub_tot[ti] += e1_det
+                    else:
+                        n_s = len(s_list)
+                        z_sub_tot[ti] += z_det
+                        e1_sub_tot[ti] += e1_det
+                        for s_i, (ew_k, _, w_amp, _, ew_sub, w_sub_sq) in enumerate(s_list):
+                            w_sq = (w_amp.real ** 2) + (w_amp.imag ** 2)
+                            bol = np.exp(-beta * (ew_k - e_min)) * w_sq
+                            zs = z_det + float(np.sum(bol))
+                            e1s = e1_det + float(np.sum(bol * ew_k))
+                            e2s = e2_det + float(np.sum(bol * (ew_k ** 2)))
+                            z_rep[s_i, ti] += zs
+                            e1_rep[s_i, ti] += e1s
+                            e2_rep[s_i, ti] += e2s
+                            z_sec_mean[ti, q_idx] += zs / float(n_s)
+
+                            bol_sub = np.exp(-beta * (ew_sub - e_min)) * w_sub_sq
+                            z_sub_tot[ti] += float(np.sum(bol_sub)) / float(n_s)
+                            e1_sub_tot[ti] += float(np.sum(bol_sub * ew_sub)) / float(n_s)
+
+            z_mean = np.mean(z_rep, axis=0)
+            e1_mean = np.mean(e1_rep, axis=0)
+            e2_mean = np.mean(e2_rep, axis=0)
+            log_z_tot = np.log(np.maximum(1.0e-300, z_mean))
+            sec_weights = z_sec_mean / np.maximum(1.0e-300, np.sum(z_sec_mean, axis=1, keepdims=True))
+
+            u_tot = e1_mean / z_mean
+            u2_tot = e2_mean / z_mean
+            var_e = np.maximum(0.0, u2_tot - u_tot ** 2)
+            kbt = KB_MEV_PER_K * temps
+            f_per_site = (e_min - kbt * log_z_tot) / float(n_sites)
+            u_per_site = u_tot / float(n_sites)
+            c_mol = R_GAS_J_PER_MOL_K * (betas ** 2) * var_e / float(n_sites)
+            s_mol = R_GAS_J_PER_MOL_K * (log_z_tot + betas * (u_tot - e_min)) / float(n_sites)
+
+            # Krylov truncation audit: max relative energy drift between M_kry and M_sub
+            u_sub_per_site = (e1_sub_tot / np.maximum(1.0e-300, z_sub_tot)) / float(n_sites)
+            krylov_audit = float(
+                np.max(np.abs(u_per_site - u_sub_per_site) / np.maximum(1.0e-3, np.abs(u_per_site)))
+            )
+
+            # Leave-One-Out Jackknife uncertainties for U(T) and C_mag(T)
+            u_jk = np.zeros((r_samp, n_t), dtype=np.float64)
+            c_jk = np.zeros((r_samp, n_t), dtype=np.float64)
+            for s_i in range(r_samp):
+                z_loo = (np.sum(z_rep, axis=0) - z_rep[s_i]) / float(r_samp - 1)
+                e1_loo = (np.sum(e1_rep, axis=0) - e1_rep[s_i]) / float(r_samp - 1)
+                e2_loo = (np.sum(e2_rep, axis=0) - e2_rep[s_i]) / float(r_samp - 1)
+                u_l = e1_loo / np.maximum(1.0e-300, z_loo)
+                v_l = np.maximum(0.0, e2_loo / np.maximum(1.0e-300, z_loo) - u_l ** 2)
+                u_jk[s_i] = u_l / float(n_sites)
+                c_jk[s_i] = R_GAS_J_PER_MOL_K * (betas ** 2) * v_l / float(n_sites)
+            jk_pref = math.sqrt(float(r_samp - 1))
+            u_err = jk_pref * np.std(u_jk, axis=0, ddof=0)
+            c_err = jk_pref * np.std(c_jk, axis=0, ddof=0)
+
+            # Two-sector Kubo susceptibility estimator across non-zero (sq -> dq) blocks!
+            chi_num_rep = np.zeros((r_samp, n_t, 3, 3), dtype=np.float64)
+            m_first_rep = np.zeros((r_samp, n_t, 3), dtype=np.float64)
+
+            if compute_susceptibility and m_ops is not None:
+                # Group blocks of M_0, M_1, M_2 by `(sq, dq)`
+                pair_blks_3: List[Dict[Tuple[int, int], List[InterSectorBlock]]] = [{}, {}, {}]
+                all_pairs = set()
+                for a_i in range(3):
+                    for blk in m_ops[a_i].blocks:
+                        key = (blk.src_index, blk.dst_index)
+                        pair_blks_3[a_i].setdefault(key, []).append(blk)
+                        all_pairs.add(key)
+
+                def _apply_sum_blks(blks: Sequence[InterSectorBlock], vec: np.ndarray, d_out: int) -> np.ndarray:
+                    out = np.zeros(d_out, dtype=np.complex128)
+                    for b_item in blks:
+                        out += b_item.apply_vec(vec)
+                    return out
+
+                for sq, dq in sorted(all_pairs):
+                    stm_check_stopped()
+                    sec_dst = self.decomp.sectors[dq]
+                    ew_d = det_evals[sq]
+                    ev_d = det_vecs[sq]
+                    s_list = stoch_samples[sq]
+
+                    # 1) Deterministic deflated states |v_a> in H_sq -> secondary Lanczos in H_dq!
+                    det_num = np.zeros((n_t, 3, 3), dtype=np.float64)
+                    det_m1 = np.zeros((n_t, 3), dtype=np.float64)
+                    for a_st in range(ew_d.size):
+                        va = ev_d[:, a_st]
+                        ea = float(ew_d[a_st]) - e_min
+                        if sq == dq:
+                            for a_i in range(3):
+                                blks_a = pair_blks_3[a_i].get((sq, dq))
+                                if blks_a:
+                                    m_diag = float(np.real(np.vdot(va, _apply_sum_blks(blks_a, va, sec_dst.dim))))
+                                    det_m1[:, a_i] += np.exp(-betas * ea) * m_diag
+                        # Build secondary Krylov subspace in H_dq for each active M_b |v_a>
+                        sec_states_3: List[Tuple[np.ndarray, np.ndarray, np.ndarray, float] | None] = [None, None, None]
+                        mv_3: List[np.ndarray | None] = [None, None, None]
+                        for b_i in range(3):
+                            blks_b = pair_blks_3[b_i].get((sq, dq))
+                            if not blks_b:
+                                continue
+                            mv = _apply_sum_blks(blks_b, va, sec_dst.dim)
+                            mv_3[b_i] = mv
+                            ew2, rv2, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_dst.apply_h_meV, mv, m_kry)
+                            if nrm2 > 1.0e-14:
+                                sec_states_3[b_i] = (ew2 - e_min, rv2, ov2 * nrm2, nrm2)
+                        for b_i in range(3):
+                            if sec_states_3[b_i] is None:
+                                continue
+                            de2, rv2, amp_b, _ = sec_states_3[b_i]  # amp_b[k] = <phi_k | M_b | v_a>
+                            e_min_k = np.minimum(de2, ea)
+                            abs_dk = np.abs(de2 - ea)
+                            for a_i in range(3):
+                                if mv_3[a_i] is None:
+                                    continue
+                                # Since M_a is Hermitian on the full space, (M_a)_{sq <- dq} = ((M_a)_{dq <- sq})^dag,
+                                # so <v_a | M_a | phi_k> == conj(<phi_k | (M_a)_{dq <- sq} | v_a>) = (mv_3[a_i]^dag @ rv2)[k]!
+                                amp_a = mv_3[a_i].conj() @ rv2  # (m2,)
+                                prod_k = np.real(amp_a * amp_b)
+                                for ti, beta in enumerate(betas):
+                                    kern = np.exp(-beta * e_min_k) * beta * _expm1c(-beta * abs_dk)
+                                    det_num[ti, a_i, b_i] += float(np.sum(prod_k * kern))
+
+                    chi_num_rep += det_num[None, :, :, :]
+                    m_first_rep += det_m1[None, :, :]
+
+                    # 2) Stochastic high-energy complement samples s = 0 .. R-1
+                    for s_i, (ew1, rv1, w_amp1, r_scaled, _, _) in enumerate(s_list):
+                        if ew1.size == 0:
+                            continue
+                        de1 = ew1 - e_min  # (m1,)
+                        if sq == dq:
+                            for a_i in range(3):
+                                blks_a = pair_blks_3[a_i].get((sq, dq))
+                                if blks_a:
+                                    mr = _apply_sum_blks(blks_a, r_scaled, sec_dst.dim)
+                                    # <r_s | psi_j><psi_j | M_a | r_s>
+                                    ov_mr = rv1.conj().T @ mr
+                                    wt_j = np.real(w_amp1 * ov_mr)
+                                    for ti, beta in enumerate(betas):
+                                        m_first_rep[s_i, ti, a_i] += float(np.sum(np.exp(-beta * de1) * wt_j))
+
+                        # Precompute M_a(dq <- sq) @ rv1 (shape d_dq x m1) for active axes a
+                        m_rv1: List[np.ndarray | None] = [None, None, None]
+                        for a_i in range(3):
+                            blks_a = pair_blks_3[a_i].get((sq, dq))
+                            if blks_a:
+                                mat_a = np.column_stack(
+                                    [_apply_sum_blks(blks_a, rv1[:, j], sec_dst.dim) for j in range(ew1.size)]
+                                )
+                                m_rv1[a_i] = mat_a
+
+                        for b_i in range(3):
+                            blks_b = pair_blks_3[b_i].get((sq, dq))
+                            if not blks_b:
+                                continue
+                            mr_b = _apply_sum_blks(blks_b, r_scaled, sec_dst.dim)
+                            ew2, rv2, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_dst.apply_h_meV, mr_b, m_kry)
+                            if nrm2 <= 1.0e-14 or ew2.size == 0:
+                                continue
+                            de2 = ew2 - e_min  # (m2,)
+                            amp2 = ov2 * nrm2  # <phi_k | M_b | r_scaled> (m2,)
+                            e_min_jk = np.minimum(de2[:, None], de1[None, :])  # (m2, m1)
+                            abs_djk = np.abs(de2[:, None] - de1[None, :])
+                            for a_i in range(3):
+                                if m_rv1[a_i] is None:
+                                    continue
+                                # O_{k, j} = <psi_j | M_a^dag | phi_k> = ((M_a @ psi_j)^dag @ phi_k) = (m_rv1[a_i]^dag @ rv2).T[k, j]
+                                o_kj = (rv2.conj().T @ m_rv1[a_i]).conj()  # (m2, m1): conj(<phi_k | M_a | psi_j>) = <psi_j | M_a | phi_k>
+                                weight_kj = np.real(amp2[:, None] * o_kj * w_amp1[None, :])
+                                for ti, beta in enumerate(betas):
+                                    kern = np.exp(-beta * e_min_jk) * beta * _expm1c(-beta * abs_djk)
+                                    chi_num_rep[s_i, ti, a_i, b_i] += float(np.sum(weight_kj * kern))
+
+            chi_spin = np.zeros((n_t, 3, 3), dtype=np.float64)
+            chi_iso_err = np.zeros(n_t, dtype=np.float64)
+            if compute_susceptibility and m_ops is not None:
+                num_mean = np.mean(chi_num_rep, axis=0)
+                m1_mean = np.mean(m_first_rep, axis=0) / z_mean[:, None]
+                for ti, beta in enumerate(betas):
+                    sym_num = 0.5 * (num_mean[ti] + num_mean[ti].T) / (z_mean[ti] * float(n_sites))
+                    disc = (beta / float(n_sites)) * np.outer(m1_mean[ti], m1_mean[ti])
+                    chi_spin[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (sym_num - disc)
+
+                chi_iso_jk = np.zeros((r_samp, n_t), dtype=np.float64)
+                for s_i in range(r_samp):
+                    z_loo = (np.sum(z_rep, axis=0) - z_rep[s_i]) / float(r_samp - 1)
+                    num_loo = (np.sum(chi_num_rep, axis=0) - chi_num_rep[s_i]) / float(r_samp - 1)
+                    m1_loo = ((np.sum(m_first_rep, axis=0) - m_first_rep[s_i]) / float(r_samp - 1)) / z_loo[:, None]
+                    for ti, beta in enumerate(betas):
+                        sym_l = 0.5 * (num_loo[ti] + num_loo[ti].T) / (z_loo[ti] * float(n_sites))
+                        disc_l = (beta / float(n_sites)) * np.outer(m1_loo[ti], m1_loo[ti])
+                        c_l = CHI_ION_MEV_TO_EMU_PER_MOL * (sym_l - disc_l)
+                        chi_iso_jk[s_i, ti] = float(np.trace(c_l)) / 3.0
+                chi_iso_err = jk_pref * np.std(chi_iso_jk, axis=0, ddof=0)
+
+            vv_ten = (
+                np.broadcast_to(self.decomp.van_vleck_chi_emu_per_mol, (n_t, 3, 3)).copy()
+                if include_van_vleck
+                else np.zeros((n_t, 3, 3), dtype=np.float64)
+            )
+            chi_tot = chi_spin + vv_ten
+            chi_iso = np.trace(chi_tot, axis1=1, axis2=2) / 3.0
+
+            # Optional two-sector FTLM dynamical response S_{B^dag B}(omega; T) & S_{B B^dag}(omega; T)
+            omegas_out = None
+            sqw_fwd = None
+            sqw_bwd = None
+            chi_im_out = None
+            sqw_err = None
+            chi_spec_kubo = None
+            sum_rule_err = 0.0
+            kms_err = 0.0
+            n_active_blks = 0
+
+            if probe_operator_b is not None:
+                eta = max(1.0e-4, float(eta_broadening_meV))
+                if omegas_meV is None:
+                    w_lim = max(6.0, 1.35 * bandwidth + 5.0 * eta)
+                    omegas_out = np.linspace(-w_lim, +w_lim, 301, dtype=np.float64)
+                else:
+                    omegas_out = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+                n_w = int(omegas_out.size)
+                pref_gauss = math.sqrt(2.0 * math.pi) / eta
+
+                b_pair_blks: Dict[Tuple[int, int], List[InterSectorBlock]] = {}
+                for blk in probe_operator_b.blocks:
+                    b_pair_blks.setdefault((blk.src_index, blk.dst_index), []).append(blk)
+                n_active_blks = len(b_pair_blks)
+
+                sqw_fwd_rep = np.zeros((r_samp, n_t, n_w), dtype=np.float64)
+                sqw_bwd_rep = np.zeros((r_samp, n_t, n_w), dtype=np.float64)
+                m0_fwd_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+                kubo_b_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+
+                def _apply_b_pair(blks: Sequence[InterSectorBlock], vec: np.ndarray, d_out: int) -> np.ndarray:
+                    out = np.zeros(d_out, dtype=np.complex128)
+                    for b_item in blks:
+                        out += b_item.apply_vec(vec)
+                    return out
+
+                def _apply_bdag_pair(blks: Sequence[InterSectorBlock], vec: np.ndarray, d_out: int) -> np.ndarray:
+                    out = np.zeros(d_out, dtype=np.complex128)
+                    for b_item in blks:
+                        out += b_item.apply_adjoint_vec(vec)
+                    return out
+
+                # Estimate <B>_T first if diagonal intra-sector blocks exist
+                b_first_rep = np.zeros((r_samp, n_t), dtype=np.complex128)
+                for (sq, dq), blks in b_pair_blks.items():
+                    if sq != dq:
+                        continue
+                    sec_s = self.decomp.sectors[sq]
+                    ew_d = det_evals[sq]
+                    ev_d = det_vecs[sq]
+                    det_b1 = np.zeros(n_t, dtype=np.complex128)
+                    for a_st in range(ew_d.size):
+                        va = ev_d[:, a_st]
+                        ea = float(ew_d[a_st]) - e_min
+                        b_diag = complex(np.vdot(va, _apply_b_pair(blks, va, sec_s.dim)))
+                        det_b1 += np.exp(-betas * ea) * b_diag
+                    b_first_rep += det_b1[None, :]
+                    for s_i, (ew1, rv1, w_amp1, r_scaled, _, _) in enumerate(stoch_samples[sq]):
+                        if ew1.size == 0:
+                            continue
+                        de1 = ew1 - e_min
+                        br = _apply_b_pair(blks, r_scaled, sec_s.dim)
+                        wt_j = w_amp1 * (rv1.conj().T @ br)
+                        for ti, beta in enumerate(betas):
+                            b_first_rep[s_i, ti] += np.sum(np.exp(-beta * de1) * wt_j)
+                b_mean_t = np.mean(b_first_rep, axis=0) / z_mean
+
+                # 1) Forward channel S_{dB^dag dB}(+w; T) from (sq -> dq)
+                for (sq, dq), blks in b_pair_blks.items():
+                    sec_dst = self.decomp.sectors[dq]
+                    ew_d = det_evals[sq]
+                    ev_d = det_vecs[sq]
+                    det_sqw = np.zeros((n_t, n_w), dtype=np.float64)
+                    det_m0 = np.zeros(n_t, dtype=np.float64)
+                    det_kb = np.zeros(n_t, dtype=np.float64)
+                    for a_st in range(ew_d.size):
+                        va = ev_d[:, a_st]
+                        ea = float(ew_d[a_st]) - e_min
+                        bv_raw = _apply_b_pair(blks, va, sec_dst.dim)
+                        for ti, beta in enumerate(betas):
+                            bv = bv_raw - (b_mean_t[ti] * va if sq == dq else 0.0)
+                            ew2, _, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_dst.apply_h_meV, bv, m_kry)
+                            if nrm2 <= 1.0e-14 or ew2.size == 0:
+                                continue
+                            de2 = ew2 - e_min
+                            poles = de2 - ea
+                            wts = np.exp(-beta * ea) * ((np.abs(ov2) ** 2) * (nrm2 ** 2))
+                            det_m0[ti] += float(np.sum(wts))
+                            e_min_k = np.minimum(de2, ea)
+                            det_kb[ti] += float(
+                                np.sum(
+                                    ((np.abs(ov2) ** 2) * (nrm2 ** 2))
+                                    * np.exp(-beta * e_min_k)
+                                    * beta
+                                    * _expm1c(-beta * np.abs(poles))
+                                )
+                            )
+                            g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - poles[:, None]) / eta) ** 2))
+                            det_sqw[ti] += wts @ g_mat_w
+                    sqw_fwd_rep += det_sqw[None, :, :]
+                    m0_fwd_rep += det_m0[None, :]
+                    kubo_b_rep += det_kb[None, :]
+
+                    for s_i, (ew1, rv1, w_amp1, r_scaled, _, _) in enumerate(stoch_samples[sq]):
+                        if ew1.size == 0:
+                            continue
+                        de1 = ew1 - e_min
+                        b_rv1 = np.column_stack(
+                            [_apply_b_pair(blks, rv1[:, j], sec_dst.dim) for j in range(ew1.size)]
+                        )
+                        br_raw = _apply_b_pair(blks, r_scaled, sec_dst.dim)
+                        for ti, beta in enumerate(betas):
+                            br = br_raw - (b_mean_t[ti] * r_scaled if sq == dq else 0.0)
+                            b_rv1_c = b_rv1 - (b_mean_t[ti] * rv1 if sq == dq else 0.0)
+                            ew2, rv2, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_dst.apply_h_meV, br, m_kry)
+                            if nrm2 <= 1.0e-14 or ew2.size == 0:
+                                continue
+                            de2 = ew2 - e_min
+                            amp2 = ov2 * nrm2
+                            o_kj = (rv2.conj().T @ b_rv1_c).conj()  # <psi_j | dB^dag | phi_k>
+                            w_kj = np.real(amp2[:, None] * o_kj * w_amp1[None, :])
+                            poles = de2[:, None] - de1[None, :]  # (m2, m1)
+                            bol_kj = np.exp(-beta * de1)[None, :] * w_kj
+                            m0_fwd_rep[s_i, ti] += float(np.sum(bol_kj))
+                            e_min_jk = np.minimum(de2[:, None], de1[None, :])
+                            kubo_b_rep[s_i, ti] += float(
+                                np.sum(w_kj * np.exp(-beta * e_min_jk) * beta * _expm1c(-beta * np.abs(poles)))
+                            )
+                            p_flat = poles.reshape(-1)
+                            b_flat = bol_kj.reshape(-1)
+                            g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
+                            sqw_fwd_rep[s_i, ti] += b_flat @ g_mat_w
+
+                # 2) Backward channel S_{dB dB^dag}(+w; T) from (dq -> sq) via B^dag!
+                for (sq, dq), blks in b_pair_blks.items():
+                    sec_src = self.decomp.sectors[sq]
+                    ew_d = det_evals[dq]
+                    ev_d = det_vecs[dq]
+                    det_bwd = np.zeros((n_t, n_w), dtype=np.float64)
+                    for a_st in range(ew_d.size):
+                        va = ev_d[:, a_st]
+                        ea = float(ew_d[a_st]) - e_min
+                        bdv_raw = _apply_bdag_pair(blks, va, sec_src.dim)
+                        for ti, beta in enumerate(betas):
+                            bdv = bdv_raw - (np.conj(b_mean_t[ti]) * va if sq == dq else 0.0)
+                            ew2, _, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_src.apply_h_meV, bdv, m_kry)
+                            if nrm2 <= 1.0e-14 or ew2.size == 0:
+                                continue
+                            de2 = ew2 - e_min
+                            poles = de2 - ea
+                            wts = np.exp(-beta * ea) * ((np.abs(ov2) ** 2) * (nrm2 ** 2))
+                            g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - poles[:, None]) / eta) ** 2))
+                            det_bwd[ti] += wts @ g_mat_w
+                    sqw_bwd_rep += det_bwd[None, :, :]
+
+                    for s_i, (ew1, rv1, w_amp1, r_scaled, _, _) in enumerate(stoch_samples[dq]):
+                        if ew1.size == 0:
+                            continue
+                        de1 = ew1 - e_min
+                        bd_rv1 = np.column_stack(
+                            [_apply_bdag_pair(blks, rv1[:, j], sec_src.dim) for j in range(ew1.size)]
+                        )
+                        bdr_raw = _apply_bdag_pair(blks, r_scaled, sec_src.dim)
+                        for ti, beta in enumerate(betas):
+                            bdr = bdr_raw - (np.conj(b_mean_t[ti]) * r_scaled if sq == dq else 0.0)
+                            bd_rv1_c = bd_rv1 - (np.conj(b_mean_t[ti]) * rv1 if sq == dq else 0.0)
+                            ew2, rv2, ov2, nrm2 = _reorth_lanczos_basis_and_ritz(sec_src.apply_h_meV, bdr, m_kry)
+                            if nrm2 <= 1.0e-14 or ew2.size == 0:
+                                continue
+                            de2 = ew2 - e_min
+                            amp2 = ov2 * nrm2
+                            o_kj = (rv2.conj().T @ bd_rv1_c).conj()
+                            w_kj = np.real(amp2[:, None] * o_kj * w_amp1[None, :])
+                            poles = de2[:, None] - de1[None, :]
+                            bol_kj = np.exp(-beta * de1)[None, :] * w_kj
+                            p_flat = poles.reshape(-1)
+                            b_flat = bol_kj.reshape(-1)
+                            g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
+                            sqw_bwd_rep[s_i, ti] += b_flat @ g_mat_w
+
+                sqw_fwd = np.maximum(0.0, np.mean(sqw_fwd_rep, axis=0) / z_mean[:, None])
+                sqw_bwd = np.maximum(0.0, np.mean(sqw_bwd_rep, axis=0) / z_mean[:, None])
+                chi_spec_kubo = np.mean(kubo_b_rep, axis=0) / z_mean
+                m0_expect = np.mean(m0_fwd_rep, axis=0) / z_mean
+
+                neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
+                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd[:, neg_w_idx])
+
+                # Jackknife error bar on S_{B^dag B}(omega; T)
+                sqw_jk = np.zeros((r_samp, n_t, n_w), dtype=np.float64)
+                for s_i in range(r_samp):
+                    z_loo = (np.sum(z_rep, axis=0) - z_rep[s_i]) / float(r_samp - 1)
+                    sf_loo = (np.sum(sqw_fwd_rep, axis=0) - sqw_fwd_rep[s_i]) / float(r_samp - 1)
+                    sqw_jk[s_i] = sf_loo / np.maximum(1.0e-300, z_loo[:, None])
+                sqw_err = jk_pref * np.std(sqw_jk, axis=0, ddof=0)
+
+                dw = np.gradient(omegas_out)
+                num_m0 = np.sum(sqw_fwd * dw[None, :], axis=1) / (2.0 * math.pi)
+                sum_rule_err = float(np.max(np.abs(num_m0 - m0_expect) / np.maximum(1.0e-12, np.abs(m0_expect))))
+
+                # KMS audit in safe core |beta * w| <= 4 where Gaussian convolution bias is bounded
+                kms_errs_t: List[float] = []
+                for ti, beta in enumerate(betas):
+                    core = (omegas_out >= 0.0) & (beta * omegas_out <= 3.0)
+                    if np.any(core):
+                        lhs = sqw_bwd[ti, neg_w_idx[core]]
+                        rhs = np.exp(-beta * omegas_out[core]) * sqw_fwd[ti, core]
+                        den = max(1.0e-12, float(np.max(sqw_fwd[ti])))
+                        kms_errs_t.append(float(np.max(np.abs(lhs - rhs))) / den)
+                kms_err = max(kms_errs_t) if kms_errs_t else 0.0
+
+            if is_top:
+                run_node.publish_python_finite_temperature(
+                    phase="completed",
+                    completed_units=max(1, n_sec),
+                    total_units=max(1, n_sec),
+                    state_label="done",
+                    u_per_site_meV=u_per_site,
+                    c_J_mol_K=c_mol,
+                    s_J_mol_K=s_mol,
+                    chi_iso_emu_mol=(chi_iso if compute_susceptibility else None),
+                    backend="python",
+                )
+
+        return SectorThermalResult(
+            method_used="sector_ftlm",
+            is_exact=False,
+            symmetry_kind=self.decomp.symmetry_kind,
+            num_sites=n_sites,
+            num_sectors=n_sec,
+            total_hilbert_dim=self.decomp.total_hilbert_dim,
+            dimension_sum_verified=self.decomp.dimension_sum_verified,
+            commutator_leakage_norm=self.decomp.commutator_leakage_norm,
+            temperatures_K=temps,
+            sector_labels=tuple(s.label_str for s in self.decomp.sectors),
+            sector_dims=self.decomp.sector_dims,
+            sector_ground_energies_meV=sec_e0,
+            sector_thermal_weights=sec_weights,
+            log_partition_function=log_z_tot,
+            global_ground_energy_meV=e_min,
+            free_energy_per_site_meV=f_per_site,
+            internal_energy_per_site_meV=u_per_site,
+            specific_heat_J_per_mol_K=c_mol,
+            entropy_J_per_mol_K=s_mol,
+            chi_spin_tensor_emu_per_mol=chi_spin,
+            chi_vv_tensor_emu_per_mol=vv_ten,
+            chi_kubo_tensor_emu_per_mol=chi_tot,
+            chi_iso_emu_per_mol=chi_iso,
+            van_vleck_included=bool(include_van_vleck),
+            internal_energy_err_meV=u_err,
+            specific_heat_err_J_per_mol_K=c_err,
+            chi_iso_err_emu_per_mol=chi_iso_err,
+            krylov_truncation_rel_audit=krylov_audit,
+            omegas_meV=omegas_out,
+            sqw_forward=sqw_fwd,
+            sqw_backward=sqw_bwd,
+            chi_imag_spectrum=chi_im_out,
+            sqw_jackknife_err=sqw_err,
+            zeroth_moment_sum_rule_rel_error=sum_rule_err,
+            kms_detailed_balance_rel_error=kms_err,
+            chi_kubo_from_spectrum_ion_meV_inv=chi_spec_kubo,
+            active_transition_blocks=n_active_blks,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+
+# ============================================================================
+# 4. Reference Cross-Check Adapter: Kitaev Z_2 Flux Sectors vs Free Majorana
+# ============================================================================
+
+
+def compare_kitaev_flux_sectors_with_majorana_reference(
+    l1: int = 2,
+    l2: int = 2,
+    *,
+    Kx: float = 1.0,
+    Ky: float = 1.0,
+    Kz: float = 1.0,
+    bond_type: str = "z",
+    temperatures_T: Sequence[float] = (0.25, 0.8, 2.5),
+    times: Sequence[float] | np.ndarray | None = None,
+) -> Dict[str, Any]:
+    """
+    Cross-validates spin-space `SectorDecomposition.from_kitaev_flux` + `InterSectorOperator`
+    against `KitaevHoneycombModel`'s exact free-Majorana Bogoliubov 2-vison flux-quench determinant
+    and exact co-tree sector partition-function sum (`thermodynamics_exact_sectors`).
+
+    Note on Hamiltonian sign convention:
+      - `KitaevHoneycombModel(l1, l2, jx, jy, jz)` defines `H_maj = -sum_{<ab>_g} J_g sigma_a^g sigma_b^g`.
+      - `SpinModelSpec(family="kitaev_honeycomb", Kx, Ky, Kz)` uses `S = sigma/2` (`H_spec = +sum K_g S_a^g S_b^g = (K_g/4) sigma_a^g sigma_b^g`),
+        so setting `SpinModelSpec(..., Kx=-4*Kx, Ky=-4*Ky, Kz=-4*Kz)` with `energy_unit="meV"` makes
+        `H_spec == H_maj` identically!
+    """
+    t_grid = np.linspace(0.0, 6.0, 49) if times is None else np.asarray(times, dtype=np.float64)
+    temps_dimless = np.asarray(temperatures_T, dtype=np.float64).reshape(-1)
+    temps_K = temps_dimless / KB_MEV_PER_K  # k_B T [meV] == temps_dimless!
+
+    maj = KitaevHoneycombModel(int(l1), int(l2), jx=float(Kx), jy=float(Ky), jz=float(Kz), kappa=0.0)
+    sp = SpinModelSpec(
+        family="kitaev_honeycomb",
+        l1=int(l1),
+        l2=int(l2),
+        boundary="torus",
+        Kx=-4.0 * float(Kx),
+        Ky=-4.0 * float(Ky),
+        Kz=-4.0 * float(Kz),
+        metadata={"energy_unit": "meV"},
+    )
+    decomp = SectorDecomposition.from_kitaev_flux(sp, energy_unit="meV")
+    solver = SectorResolvedThermalSolver(decomp)
+
+    a0, b0, _ = maj.bonds_by_type[bond_type][0]
+    op_sa = InterSectorOperator.kitaev_site_pauli(decomp, a0, bond_type)
+    op_sb = InterSectorOperator.kitaev_site_pauli(decomp, b0, bond_type)
+
+    # 1) Finite-T thermodynamics parity: SectorResolvedThermalSolver vs Majorana `thermodynamics_exact_sectors(parity_projection=True)`
+    res_sec = solver.solve(temps_K, method="exact_sector_lehmann", probe_operator_b=op_sa, compute_susceptibility=False)
+    th_maj = maj.thermodynamics_exact_sectors(temps_dimless, parity_projection=True)
+
+    thermo_energy_err = float(np.max(np.abs(res_sec.internal_energy_per_site_meV - th_maj["energy_per_spin"])))
+    thermo_cv_err = float(
+        np.max(np.abs((res_sec.specific_heat_J_per_mol_K / R_GAS_J_PER_MOL_K) - th_maj["specific_heat_per_spin"]))
+    )
+    thermo_entropy_err = float(
+        np.max(np.abs((res_sec.entropy_J_per_mol_K / R_GAS_J_PER_MOL_K) - th_maj["entropy_per_spin"]))
+    )
+
+    # 2) T = 0 real-time inter-sector transition `<Psi_0(W=+1) | e^{i H_{q_0} t} sigma_a e^{-i H_{q_1} t} sigma_b | Psi_0(W=+1)>`
+    # `KitaevHoneycombModel.dynamical_spin_correlations` starts in the vortex-free `W_p = +1` sector (`label == (+1, ..., +1)`).
+    vf_label = (+1,) * len(decomp.sectors[0].label)
+    sec0 = decomp.sector_by_label(vf_label)
+    assert sec0 is not None
+    q0_idx = sec0.index
+    ew0, ev0 = np.linalg.eigh(sec0.build_dense_h_meV())
+    e0_val = float(ew0[0])
+
+    blk_a = op_sa.blocks_from_sector(q0_idx)
+    blk_b = op_sb.blocks_from_sector(q0_idx)
+    assert len(blk_a) == 1 and len(blk_b) == 1 and blk_a[0].dst_index == blk_b[0].dst_index
+    q1_idx = blk_a[0].dst_index
+    sec1 = decomp.sectors[q1_idx]
+    ew1, ev1 = np.linalg.eigh(sec1.build_dense_h_meV())
+
+    # Match the exact lowest-energy homology twist `(wx, wy)` inside the vortex-free `W_p = +1` sector
+    psi0_sec = ev0[:, 0]
+    best_tw = (1, 1)
+    best_diff = float("inf")
+    for wx in (1, -1):
+        for wy in (1, -1):
+            ev_m = maj.majorana_spectrum(maj.uniform_flux_bonds(twist=(wx, wy)))
+            e_tw = -float(np.sum(ev_m[maj.P // 2 :]))
+            if abs(e_tw - e0_val) < best_diff:
+                best_diff = abs(e_tw - e0_val)
+                best_tw = (wx, wy)
+    s_aa_maj, s_ab_maj, _ = maj.dynamical_spin_correlations(t_grid, bond_type=bond_type, twist=best_tw)
+
+    # Average over any exact degenerate ground states inside `sec0` (or single non-degenerate twist eigenstate)
+    deg_mask = np.abs(ew0 - e0_val) <= 1.0e-10
+    deg_indices = np.flatnonzero(deg_mask)
+    s_aa_sec = np.zeros_like(s_aa_maj)
+    s_ab_sec = np.zeros_like(s_ab_maj)
+    for g_i in deg_indices:
+        psi_g = ev0[:, int(g_i)]
+        phi_a = ev1.conj().T @ blk_a[0].apply_vec(psi_g)  # in target 2-vison sector q_1 eigenbasis!
+        phi_b = ev1.conj().T @ blk_b[0].apply_vec(psi_g)
+        for it, tm in enumerate(t_grid):
+            prop1 = np.exp(-1j * (ew1 - e0_val) * float(tm))
+            s_aa_sec[it] += np.vdot(phi_a, prop1 * phi_a) / float(deg_indices.size)
+            s_ab_sec[it] += np.vdot(phi_a, prop1 * phi_b) / float(deg_indices.size)
+
+    return {
+        "num_spins": decomp.num_sites,
+        "num_flux_sectors": decomp.num_sectors,
+        "dimension_sum_verified": decomp.dimension_sum_verified,
+        "commutator_leakage_norm": decomp.commutator_leakage_norm,
+        "ground_sector_index": q0_idx,
+        "excited_2vison_sector_index": q1_idx,
+        "active_blocks_from_ground_sector": len(blk_a),
+        "thermo_energy_max_abs_err": thermo_energy_err,
+        "thermo_cv_max_abs_err": thermo_cv_err,
+        "thermo_entropy_max_abs_err": thermo_entropy_err,
+        "realtime_s_aa_max_abs_err": float(np.max(np.abs(s_aa_sec - s_aa_maj))),
+        "realtime_s_ab_max_abs_err": float(np.max(np.abs(s_ab_sec - s_ab_maj))),
+        "two_vison_gap_sector_meV": float(ew1[0] - e0_val),
+    }

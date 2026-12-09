@@ -1906,20 +1906,25 @@ def project_low_energy_multiplet(
     # Extract ZFS tensor D_ZFS (non-trivial for S_eff >= 1)
     zfs_mat, zfs_d, zfs_e = _extract_zfs_tensor(h_eff, s_eff)
 
-    # Extract second-order Van Vleck susceptibility tensor from discarded high-energy states (n >= d_eff):
-    #   chi_VV^{ab} = (2 / d_eff) sum_{m < d_eff} sum_{n >= d_eff} Re(<m|M_a|n><n|M_b|m>) / (E_n - E_m)  [mu_B^2 / meV]
+    # Extract second-order T -> 0 Van Vleck susceptibility tensor from discarded high-energy states (n >= d_eff):
+    #   chi_VV^{ab} = (2 / g_0) sum_{m < d_eff, E_m == E_0} sum_{n >= d_eff} Re(<m|M_a|n><n|M_b|m>) / (E_n - E_m)  [mu_B^2 / meV]
+    # Weighting strictly over the ground degenerate manifold (g_0 states with E_m - E_0 <= degeneracy_tol_meV)
+    # agrees identically with 2 / d_eff for unsplit multiplets while preventing T -> 0 bias if d_eff holds split states.
     vv_ion = np.zeros((3, 3), dtype=np.float64)
     if d_eff < ion_result.dim:
         v_high = ion_result.eigenvectors[:, d_eff:]
         e_low = e_vals[:d_eff]
         e_high = e_vals[d_eff:]
-        # Use gauge-fixed low states; since Tr_{low} is unitary-invariant, v_raw and v_fixed give identical chi_VV!
-        denom_mat = e_high[None, :] - e_low[:, None]  # shape (d_eff, D - d_eff)
-        m_lh = [v_fixed.conj().T @ m_ops[a] @ v_high for a in range(3)]
+        gs_mask = (e_low - float(e_low[0])) <= max(1.0e-9, float(degeneracy_tol_meV))
+        g0_deg = max(1, int(np.sum(gs_mask)))
+        # Use raw ground eigenvectors v_raw[:, gs_mask]; Tr_{ground} is unitary-invariant!
+        v_gs = v_raw[:, gs_mask]
+        denom_mat = e_high[None, :] - e_low[gs_mask, None]  # shape (g0_deg, D - d_eff)
+        m_lh = [v_gs.conj().T @ m_ops[a] @ v_high for a in range(3)]
         for a in range(3):
             for b in range(a, 3):
                 num = np.real(m_lh[a] * np.conj(m_lh[b]))
-                val = (2.0 / float(d_eff)) * float(np.sum(num / denom_mat))
+                val = (2.0 / float(g0_deg)) * float(np.sum(num / denom_mat))
                 vv_ion[a, b] = val
                 vv_ion[b, a] = val
     vv_molar = CHI_ION_MEV_TO_EMU_PER_MOL * vv_ion
