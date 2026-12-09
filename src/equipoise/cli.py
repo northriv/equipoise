@@ -274,12 +274,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_scn.add_argument("--html-out", type=str, default=None)
 
     # 7. mcp
-    sub.add_parser("mcp", help="Run the stdio Model Context Protocol (MCP) JSON-RPC 2.0 server")
+    p_mcp = sub.add_parser("mcp", help="Run the KAME-style embedded-kernel & .ipynb stdio MCP JSON-RPC 2.0 server")
+    p_mcp.add_argument("--notebook", type=str, default=None, help="Bind to a specific .ipynb notebook path on disk")
+    p_mcp.add_argument("--workspace", type=str, default=None, help="Workspace directory for relative notebook/plot paths")
+    p_mcp.add_argument("--zmq-kernel", action="store_true", help="Publish an ipykernel ZMQ connection file when ipykernel is installed")
+    p_mcp.add_argument("--connection-file", type=str, default=None, help="Optional explicit ZMQ connection file path")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "mcp":
-        serve_stdio()
+        serve_stdio(
+            workspace_dir=args.workspace,
+            notebook_path=args.notebook,
+            enable_zmq_kernel=bool(args.zmq_kernel),
+            zmq_connection_file=args.connection_file,
+        )
         return 0
 
     if args.cmd == "models":

@@ -9,14 +9,13 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
 
 ## Dual Execution Modes (MCP Server OR Standalone CLI)
 
-1. **MCP Tools (`equipoise_spin_lab` server)**:
-   - `list_models` — list all 15 supported model families (`d = 2` spin-1/2, correlated 1D/2D & multilayer Hubbard fermions, Anderson impurity, Kondo–Heisenberg lattice & Periodic Anderson heavy fermions, `d = 3` Spin-1 Haldane / AKLT, and `d = n_max + 1` 1D Bose–Hubbard / Bosonization), operator conventions, and native solver domains.
-   - `analyze_model` — evaluate exact symbolic Pauli commutators (`||[H, W_p]||_HS`, `[H, S_tot]`, time-reversal `Theta`, Kramers doublets, 4-sublattice Klein duals), Spin-1 SPT symmetries (`Z_2 x Z_2` dihedral $\pi$ rotations, AKLT integrability), or Bosonic $U(1)_N$ / analytical Bethe-ansatz & Bogoliubov bosonization diagnostics, finite-size geometry warnings, and solver eligibility in polynomial time.
-   - `estimate_resources` — estimate RAM (MiB) and runtime (s) before launching a calculation.
-   - `run_experiment` — run `'auto'`, `'ed'` (`'fermionic_ed'` / `'spin1_ed'` / `'bose_ed'`), `'camps'` (`'fermionic_camps'` / `'cagmps'` / `'fermionic_camps_u1'`), `'mps'` (`'fermionic_mps'` / `'spin1_mps'` / `'bose_mps'`), `'aklt_exact'`, `'free_majorana'`, `'majorana_qmc'`, or `'stabilizer'` with a deterministic `ValidationCertificate` and optional `json_out` / `html_out`.
-   - `compare_solvers` — compare `['ed', 'camps', 'mps']`, `['fermionic_ed', 'fermionic_camps', 'fermionic_mps']`, `['aklt_exact', 'spin1_ed', 'spin1_mps', 'camps']`, or `['bose_ed', 'bose_mps', 'camps']` head-to-head on the identical `SpinModelSpec` / `QuantumLatticeModelSpec`.
-   - `scan_parameter` — sweep a 1D parameter (`J`, `K`, `Gamma`, `J3`, `h111`, `Bx`, `Ba`, `Bc_star`, `U`, `V`, `t_prime`, `D`, `beta_bq`, `mu`, etc.) while tracking symbolic `||[H, W_p]||_HS`, connected pair susceptibility, nonlocal string order $O_{\mathrm{str}}^z$, or Penrose–Onsager quasi-condensate fraction $f_{\mathrm{cond}}$ and Tomonaga–Luttinger $K_{\mathrm{LL}}$ alongside observables and exporting a standalone zero-CDN interactive HTML explorer (`html_out`).
-   - `start_async_job` / `get_job_status` — background execution for multi-point or larger-cluster runs.
+1. **MCP Tools (`equipoise_spin_lab` server — KAME-style Embedded Kernel, STM `Snapshot`, & `.ipynb` Notebook)**:
+   - `equipoise_api` — retrieve the embedded Python kernel API, all 15 supported model families, the `Root()` / `Snapshot()` CoW intermediate-state payload reference, and scientific guardrails.
+   - `execute_code` — execute Python synchronously in the persistent embedded kernel (`eq`, `np`, `SpinModelSpec`, `Root()`, `Snapshot()`, `Transaction()`, `RunNode`, `sleep(sec)`, `mcp_checkpoint(msg)` pre-imported; last bare expression returned; captures `matplotlib` PNGs and returned HTML/SVG reports).
+   - `execute_code_async` / `get_result` / `stop_job` — run long parameter scans, multi-trial CAMPS/DMRG, or 56-replica Majorana QMC on a background kernel thread while keeping `execute_code` and `tree` immediately responsive; `stop_job` halts both Python `mcp_checkpoint()` loops and C++20 `kamestm` / Lanczos / DMRG / QMC workers cooperatively.
+   - `tree` / `lab_status` — non-blocking wait-free `Snapshot(Root())` hierarchy & `kamestm`/`kamepoolalloc` status view (`active`, `runs/<id>`, `jobs/<id>`, `scratch`); inspect rich intermediate arrays (`shot.values`, `shot.energies_per_spin`, `shot.generations`, `shot.swept_sweeps`, `shot.table()`) via `shot = Snapshot(Root()["active"])` in `execute_code` (always respecting `shot.provisional == True` before completion).
+   - `notebook_status` / `notebook_read` / `notebook_edit` — inspect and edit shared `.ipynb` Jupyter notebooks on disk (`reload_notice` relayed after edits).
+   - `analyze_model` / `estimate_resources` — pre-flight exact symbolic commutator & symmetry audit (`||[H, W_p]||_HS`, `[H, S_tot]`, SPT/integrability, Klein duality, geometry warnings, solver eligibility) and RAM/wall-time estimation (declarative `run_experiment`, `compare_solvers`, `scan_parameter` also remain available via Python `eq.*` in the kernel or backward-compatible dispatch).
 
 2. **Standalone CLI (no server required)**:
    ```bash
@@ -44,7 +43,7 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
    - Avoid a periodic length of 2 (`l1` or `l2`) when testing the zero-flux (`<W_p> = +1`) Kitaev ground state unless specifically studying topological $\pi$-flux handle degeneracy; prefer cylinders with periodic `l2 >= 3` such as `3x3` (`P = 18`) or `4x3` / `4x4` (`P = 24, 32` via `camps`). Small tori (`P <= 18`, including `3x3`) have ground states that are degenerate across flux sectors or outside the zero-flux sector, so check `gap` / `ground_state_degenerate` in the certificate before quoting `<W_p>`, entanglement, or order parameters from a single ED state.
    - For `majorana_qmc`, read `statistical_error.sampling_warnings`: a single-flip acceptance below 1% at the lowest temperature means the chain may be trapped in its initial flux sector, which the Jackknife errors do not reveal.
 2. **Resource Check (`estimate_resources`)**:
-   - Check estimated wall time; if `estimated_wall_time_s > 15`, prefer `start_async_job` + `get_job_status` (or CLI `--json-out` / `--html-out`).
+   - Check estimated wall time; if `estimated_wall_time_s > 10` or scanning multiple points, launch via `execute_code_async` and monitor live intermediate CoW payloads via `tree("active")` / `get_result(job_id)` / `execute_code("shot = Snapshot(Root()['active']); shot.table()")` (never quoting `shot.provisional == True` intermediate numbers as certified results).
 3. **Execute & Cross-Validate (`run_experiment` / `compare_solvers` / `scan_parameter`)**:
    - When `P <= 18`, cross-check `camps` against exact `ed` via `compare_solvers` before scaling `camps` to `P = 24..36`.
    - Export `html_out` whenever the user asks for plots, phase scans, or educational visual demonstrations.

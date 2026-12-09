@@ -91,6 +91,10 @@ from .spin1 import (
     Spin1HaldaneChain,
     run_spin1_mps,
 )
+from .stm import (
+    RunNode,
+    scoped_solver_run,
+)
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -2920,12 +2924,81 @@ def run_experiment(
     use_cpp: bool = True,
     seed: int = 42,
     allow_refusal_dict: bool = False,
+    run_node: RunNode | None = None,
 ) -> Dict[str, Any]:
     """
-    Executes a single spin-model experiment with automatic algebraic guardrail checks and
+    Executes a single spin-model experiment with automatic algebraic guardrail checks,
+    publishes live Copy-on-Write STM `RunSnapshot` updates to `Root()["active"]`, and
     attaches a deterministic `ValidationCertificate` separating numerical accuracy,
     finite-size boundary caveats, and physical observables.
     """
+    with scoped_solver_run(
+        action="run_experiment",
+        family=spec.family,
+        solver=solver,
+        run_node=run_node,
+    ) as (active_node, is_top):
+        if is_top:
+            active_node.update_python_payload(
+                kind="single_point",
+                status="running",
+                phase=f"solving_{solver}",
+                family=spec.family,
+                solver=solver,
+                completed_units=0,
+                total_units=1,
+            )
+        res = _run_experiment_impl(
+            spec,
+            solver=solver,
+            temperature=temperature,
+            temperatures=temperatures,
+            chi_max=chi_max,
+            n_sweeps=n_sweeps,
+            n_trials=n_trials,
+            compute_gap=compute_gap,
+            compute_magic=compute_magic,
+            use_cpp=use_cpp,
+            seed=seed,
+            allow_refusal_dict=allow_refusal_dict,
+        )
+        if is_top:
+            active_node.solver = str(res.get("solver", solver))
+            obs = res.get("observables") or {}
+            snap_now = active_node.take_snapshot()
+            if snap_now.kind == "single_point" and isinstance(obs.get("sweep_energies"), (list, tuple)) and obs["sweep_energies"]:
+                se = np.asarray(obs["sweep_energies"], dtype=np.float64) / max(1.0, float(spec.P))
+                active_node.update_python_payload(
+                    kind="variational_sweeps",
+                    n_trials=n_trials,
+                    trial=max(0, n_trials - 1),
+                    n_sweeps=len(se),
+                    sweep=len(se),
+                    sweep_energies=se,
+                    best_energy_per_spin=float(obs.get("energy_per_spin", np.min(se))),
+                    max_bond_dim_used=int(obs.get("max_bond_dim_used", chi_max)),
+                    completed_units=len(se),
+                    total_units=len(se),
+                )
+            active_node.mark_completed(res)
+        return res
+
+
+def _run_experiment_impl(
+    spec: SpinModelSpec,
+    *,
+    solver: str = "auto",
+    temperature: float = 0.0,
+    temperatures: Sequence[float] | None = None,
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = True,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+    allow_refusal_dict: bool = False,
+) -> Dict[str, Any]:
     t_eff = float(temperatures[0]) if (temperatures is not None and len(temperatures) > 0) else float(temperature)
     sel = select_solver(spec, solver, temperature=t_eff, allow_refusal_dict=allow_refusal_dict)
     if not sel.get("eligible", True):
@@ -3876,15 +3949,72 @@ def compare_solvers(
     compute_magic: bool = False,
     use_cpp: bool = True,
     seed: int = 42,
+    run_node: RunNode | None = None,
 ) -> Dict[str, Any]:
     """
-    Runs multiple solvers on the exact same `SpinModelSpec` and computes head-to-head
-    energy error, `H^2` variance improvement, and half-cut entanglement reduction.
+    Runs multiple solvers on the exact same `SpinModelSpec`, publishes live intermediate
+    comparison progress to `Root()["active"]`, and computes head-to-head energy error,
+    `H^2` variance improvement, and half-cut entanglement reduction.
     """
+    solver_list = list(solvers)
+    with scoped_solver_run(
+        action="compare_solvers",
+        family=spec.family,
+        solver=",".join(solver_list),
+        run_node=run_node,
+    ) as (active_node, is_top):
+        if is_top:
+            active_node.update_python_payload(
+                kind="solver_comparison",
+                status="running",
+                phase="initializing",
+                completed_solvers=(),
+                pending_solvers=tuple(solver_list),
+                completed_units=0,
+                total_units=len(solver_list),
+            )
+        res = _compare_solvers_impl(
+            spec,
+            solvers=solver_list,
+            chi_max=chi_max,
+            n_sweeps=n_sweeps,
+            n_trials=n_trials,
+            compute_gap=compute_gap,
+            compute_magic=compute_magic,
+            use_cpp=use_cpp,
+            seed=seed,
+            _progress_node=active_node if is_top else None,
+        )
+        if is_top:
+            active_node.mark_completed(res)
+        return res
+
+
+def _compare_solvers_impl(
+    spec: SpinModelSpec,
+    *,
+    solvers: Sequence[str] = ("ed", "camps", "mps"),
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = False,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+    _progress_node: RunNode | None = None,
+) -> Dict[str, Any]:
     analysis = analyze_model(spec)
     runs: Dict[str, Any] = {}
-    for s_name in solvers:
-        runs[s_name] = run_experiment(
+    done_summaries: List[Dict[str, Any]] = []
+    solver_list = list(solvers)
+    for idx_s, s_name in enumerate(solver_list):
+        if _progress_node is not None:
+            _progress_node.check_stopped()
+            _progress_node.update_python_payload(
+                phase=f"running_{s_name}",
+                pending_solvers=tuple(solver_list[idx_s:]),
+            )
+        r_s = run_experiment(
             spec,
             solver=s_name,
             chi_max=chi_max,
@@ -3896,6 +4026,22 @@ def compare_solvers(
             seed=seed,
             allow_refusal_dict=True,
         )
+        runs[s_name] = r_s
+        if _progress_node is not None:
+            ob_s = r_s.get("observables") or {}
+            done_summaries.append(
+                {
+                    "solver": s_name,
+                    "eligible": bool(r_s.get("eligible", False)),
+                    "energy_per_spin": ob_s.get("energy_per_spin"),
+                    "elapsed_s": ob_s.get("elapsed_s"),
+                }
+            )
+            _progress_node.update_python_payload(
+                completed_solvers=tuple(done_summaries),
+                pending_solvers=tuple(solver_list[idx_s + 1 :]),
+                completed_units=idx_s + 1,
+            )
 
     ref_e_ps: float | None = None
     for ref_key in ("ed", "aklt_exact", "bose_ed", "boson_ed", "spin1_ed", "fermionic_ed", "free_majorana", "stabilizer"):
@@ -4007,11 +4153,54 @@ def scan_parameter(
     compute_magic: bool = False,
     use_cpp: bool = True,
     seed: int = 42,
+    run_node: RunNode | None = None,
 ) -> Dict[str, Any]:
     """
-    Executes a 1D parameter scan across `values` of `param_name`, recording both exact symbolic
-    commutator diagnostics (`||[H, W_p]||_HS`) and numerical observables across one or more solvers.
+    Executes a 1D parameter scan across `values` of `param_name`, publishing live
+    Copy-on-Write STM `RunSnapshot` updates (`CampsFieldStmNode[]` in C++20 or per-point
+    CoW arrays in Python) to `Root()["active"]`.
     """
+    solver_list = list(solvers)
+    with scoped_solver_run(
+        action="scan_parameter",
+        family=base_spec.family,
+        solver=",".join(solver_list),
+        run_node=run_node,
+    ) as (active_node, is_top):
+        res = _scan_parameter_impl(
+            base_spec,
+            param_name,
+            values,
+            solvers=solver_list,
+            chi_max=chi_max,
+            n_sweeps=n_sweeps,
+            n_trials=n_trials,
+            compute_gap=compute_gap,
+            compute_magic=compute_magic,
+            use_cpp=use_cpp,
+            seed=seed,
+            _progress_node=active_node if is_top else None,
+        )
+        if is_top:
+            active_node.mark_completed(res)
+        return res
+
+
+def _scan_parameter_impl(
+    base_spec: SpinModelSpec,
+    param_name: str,
+    values: Sequence[float],
+    *,
+    solvers: Sequence[str] = ("auto",),
+    chi_max: int = 24,
+    n_sweeps: int = 10,
+    n_trials: int = 2,
+    compute_gap: bool = True,
+    compute_magic: bool = False,
+    use_cpp: bool = True,
+    seed: int = 42,
+    _progress_node: RunNode | None = None,
+) -> Dict[str, Any]:
     vals = [float(v) for v in values]
     points: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
@@ -4275,7 +4464,12 @@ def scan_parameter(
                     seed=seed,
                 )
 
+    if _progress_node is not None and not stm_batch_cache:
+        _progress_node.init_python_scan(param_name, vals, solver=str(solvers[0]) if solvers else "auto")
+
     for idx, val in enumerate(vals):
+        if _progress_node is not None:
+            _progress_node.check_stopped()
         sp = base_spec.with_param(param_name, val)
         ana = analyze_model(sp)
         pt_runs: Dict[str, Any] = {}
@@ -4342,6 +4536,8 @@ def scan_parameter(
                 "energy_variance_per_spin2": r.get("certificate", {}).get("energy_variance_per_spin2"),
                 "reason": r.get("reason"),
             }
+        if _progress_node is not None and not stm_batch_cache and solvers:
+            _progress_node.record_python_scan_point(idx, pt_runs[solvers[0]])
         points.append(
             {
                 "param_value": val,

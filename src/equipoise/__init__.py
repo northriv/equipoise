@@ -91,6 +91,19 @@ from .statevector import (
     adjacent_gap_ratio,
     kramers_doublet_splittings,
 )
+from .notebook_kernel import EmbeddedLabKernel
+from .stm import (
+    JobStoppedError,
+    LabRootNode,
+    Root,
+    RunNode,
+    RunSnapshot,
+    Snapshot,
+    Transaction,
+    ValueStmNode,
+    bind_run,
+    render_stm_tree,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -179,4 +192,15 @@ __all__ = [
     "compare_solvers",
     "scan_parameter",
     "render_experiment_html",
+    "JobStoppedError",
+    "LabRootNode",
+    "Root",
+    "RunNode",
+    "RunSnapshot",
+    "Snapshot",
+    "Transaction",
+    "ValueStmNode",
+    "bind_run",
+    "render_stm_tree",
+    "EmbeddedLabKernel",
 ]

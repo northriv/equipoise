@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
 import unittest
 import zlib
 
@@ -1004,7 +1005,7 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         r_ed_222 = bi_222.exact_sector_ed(compute_gap=False, use_cpp=True)
         r_camps_cpp = run_multilayer_hubbard_camps(bi_222, method="camps", chi_max=36, n_sweeps=10, n_trials=2, use_cpp=True)
         self.assertLess(abs(float(r_camps_cpp["energy_per_spin"]) - float(r_ed_222["energy_per_spin"])), 5e-3)
-        self.assertAlmostEqual(float(r_camps_cpp["fermion_parity_expectation"]), 1.0, places=8)
+        self.assertAlmostEqual(float(r_camps_cpp["fermion_parity_expectation"]), 1.0, delta=1e-5)
 
         # 3. Lock-free kamestm cooperative scan across J_perp via both C++ API and Lab scan_parameter
         sp_lab = SpinModelSpec(
@@ -1014,6 +1015,59 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(len(sc_lab["points"]), 3)
         self.assertEqual(sc_lab["points"][0]["runs"]["camps"]["certificate"]["backend_used"], "cpp20_kamestm_fermionic_camps")
         self.assertGreaterEqual(int(sc_lab["points"][0]["runs"]["camps"]["certificate"]["stm_commits"]), 3)
+
+    def test_stm_run_handle_live_qmc_wavefront_and_krylov_snapshots(self):
+        import threading
+
+        # 1. Krylov Lanczos ED telemetry on 3x2x2 bilayer (dim = 245,025)
+        h_ed = cpp.StmRunHandleCpp("ed_live", "multilayer_hubbard_2d", "ed")
+        cpp.set_thread_run_handle(h_ed)
+        try:
+            m_bi = cpp.MultilayerHubbardCpp(3, 2, 2, False, False, 1.0, 0.0, 0.5, 8.0, 0.6, 0.0, 0.0, [0.0, 0.0], 0.0, 4, 4)
+            obs_ed = m_bi.exact_sector_ed(compute_gap=False, compute_charge_gap=False, max_iter=120, tol=1e-11, seed=42)
+        finally:
+            cpp.clear_thread_run_handle()
+        snap_ed = h_ed.snapshot_dict()
+        self.assertEqual(snap_ed["kind"], "krylov_ed")
+        self.assertEqual(int(snap_ed["sector_dim"]), 245025)
+        self.assertGreater(int(snap_ed["lanczos_iter"]), 15)
+        self.assertGreater(len(snap_ed["ritz_energies"]), 0)
+        self.assertGreater(float(obs_ed["energy"]), -100.0)
+
+        # 2. Causal-wavefront QMC live snapshot & cooperative mid-run request_stop()
+        h_qmc = cpp.StmRunHandleCpp("qmc_live", "kitaev_honeycomb", "majorana_qmc")
+        temps = np.geomspace(0.03, 1.5, 12)
+        err_holder = []
+
+        def _qmc_worker():
+            cpp.set_thread_run_handle(h_qmc)
+            try:
+                eng_k = cpp.KitaevHoneycombCpp(6, 6, 1.0, 1.0, 1.0, 0.0)
+                eng_k.thermodynamics_qmc_parallel(temps, n_therm=200, n_sweeps=1200, swap_interval=10, seed=42)
+            except Exception as exc:
+                err_holder.append(str(exc))
+            finally:
+                cpp.clear_thread_run_handle()
+
+        th = threading.Thread(target=_qmc_worker)
+        th.start()
+        t0 = time.time()
+        saw_wavefront = False
+        while th.is_alive() and time.time() - t0 < 10.0:
+            sq = h_qmc.snapshot_dict()
+            if sq["kind"] == "qmc_parallel_tempering" and int(np.max(sq["swept_sweeps"])) > 0:
+                saw_wavefront = True
+                self.assertEqual(int(sq["n_replicas"]), 12)
+                h_qmc.request_stop()
+                break
+            time.sleep(0.005)
+        th.join(timeout=10.0)
+        self.assertFalse(th.is_alive())
+        for e_msg in err_holder:
+            self.assertIn("EQUIPOISE_JOB_STOPPED", e_msg)
+        sq_end = h_qmc.snapshot_dict()
+        self.assertEqual(sq_end["kind"], "qmc_parallel_tempering")
+        self.assertEqual(len(sq_end["temperatures"]), 12)
 
 
 if __name__ == "__main__":

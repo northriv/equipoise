@@ -352,7 +352,8 @@ class TestEquipoiseLabAndMCP(unittest.TestCase):
         lines = [json.loads(line) for line in stdout_nl.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)  # notification emits no response
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "equipoise-spin-lab")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 8)
+        self.assertIn("Snapshot", lines[0]["result"]["instructions"])
+        self.assertEqual(len(lines[1]["result"]["tools"]), 12)
         self.assertTrue(lines[2]["result"]["isError"])
         refusal_payload = json.loads(lines[2]["result"]["content"][0]["text"])
         self.assertFalse(refusal_payload["eligible"])

@@ -15,8 +15,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -150,12 +153,19 @@ public:
         bool just_swapped = false;
         int64_t swap_attempts = 0;
         int64_t swap_accepts = 0;
+        int gs_hamming = 0;
+        double last_energy_per_spin = std::numeric_limits<double>::quiet_NaN();
     };
 };
 
 // Type-erased intrusive base for CAMPS variational incumbents shared across magnetic-field nodes.
 struct CampsStmIncumbentBase : public atomic_countable, public KamePooledObject {
     double energy = 0.0;
+    double physical_energy = std::numeric_limits<double>::quiet_NaN();
+    double half_cut_entropy = std::numeric_limits<double>::quiet_NaN();
+    double max_entropy = std::numeric_limits<double>::quiet_NaN();
+    int max_bond_dim_used = 0;
+    int disentangle_moves = 0;
     virtual ~CampsStmIncumbentBase() = default;
 };
 
@@ -171,6 +181,308 @@ public:
         int coop_improvements = 0;
     };
 };
+
+// kamestm transactional node exposing live Copy-on-Write intermediate run state to Python/Jupyter
+// Snapshot() observers (`Transactional::Snapshot<RunTelemetryStmNode>`) with zero worker locks.
+class RunTelemetryStmNode : public Transactional::Node<RunTelemetryStmNode>, public KamePooledObject {
+public:
+    RunTelemetryStmNode() : Transactional::Node<RunTelemetryStmNode>() {}
+    ~RunTelemetryStmNode() override = default;
+
+    struct Payload : public Transactional::Node<RunTelemetryStmNode>::Payload, public KamePooledObject {
+        std::string kind = "idle";
+        std::string status = "running";
+        std::string phase = "initializing";
+        int completed_units = 0;
+        int total_units = 0;
+        double energy_norm_divisor = 1.0;
+
+        // Attached parameter-scan STM node array (shared ownership guarantees observer safety)
+        std::string scan_param_name;
+        std::shared_ptr<const std::vector<double>> scan_values;
+        std::shared_ptr<const std::vector<std::shared_ptr<CampsFieldStmNode>>> scan_nodes;
+        std::shared_ptr<std::atomic<int>> live_done_counter;
+        int phase_done_offset = 0;
+
+        // Attached Parallel-Tempering Majorana QMC STM ladder
+        int qmc_num_spins = 0;
+        int qmc_total_sweeps = 0;
+        int qmc_chunk_sweeps = 1;
+        int qmc_n_therm = 0;
+        std::shared_ptr<const std::vector<double>> qmc_temperatures;
+        std::shared_ptr<const std::vector<std::shared_ptr<QmcLadderStmNode>>> qmc_rep_nodes;
+
+        // Single-point variational (CAMPS / DMRG) & Krylov Lanczos ED telemetry
+        int trial = 0;
+        int n_trials = 0;
+        int sweep = 0;
+        int n_sweeps = 0;
+        double best_energy = std::numeric_limits<double>::quiet_NaN();
+        double current_energy = std::numeric_limits<double>::quiet_NaN();
+        double half_cut_entropy = std::numeric_limits<double>::quiet_NaN();
+        double max_entropy = std::numeric_limits<double>::quiet_NaN();
+        double residual_norm = std::numeric_limits<double>::quiet_NaN();
+        int max_bond_dim_used = 0;
+        int disentangle_moves = 0;
+        int64_t sector_dim = 0;
+        int lanczos_iter = 0;
+        int max_lanczos_iter = 0;
+        std::vector<double> sweep_energies;
+        std::vector<double> bond_entropies;
+        std::vector<double> ritz_energies;
+    };
+};
+
+class StmRunHandleCpp;
+inline std::shared_ptr<StmRunHandleCpp>& tls_active_run_handle_slot() noexcept;
+
+class StmRunHandleCpp : public std::enable_shared_from_this<StmRunHandleCpp> {
+public:
+    using Tr = Transactional::Transaction<RunTelemetryStmNode>;
+    using Shot = Transactional::Snapshot<RunTelemetryStmNode>;
+
+    struct WorkerPoolGuard {
+        StmRunHandleCpp* handle = nullptr;
+        std::shared_ptr<StmRunHandleCpp> prev_tls;
+        explicit WorkerPoolGuard(StmRunHandleCpp* h) noexcept : handle(h) {
+            if (handle) {
+                handle->worker_pool_depth_.fetch_add(1, std::memory_order_acq_rel);
+                prev_tls = tls_active_run_handle_slot();
+                tls_active_run_handle_slot() = handle->shared_from_this();
+            }
+        }
+        ~WorkerPoolGuard() {
+            if (handle) {
+                tls_active_run_handle_slot() = std::move(prev_tls);
+                handle->worker_pool_depth_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        WorkerPoolGuard(const WorkerPoolGuard&) = delete;
+        WorkerPoolGuard& operator=(const WorkerPoolGuard&) = delete;
+    };
+
+    StmRunHandleCpp(std::string run_id, std::string family, std::string solver)
+        : run_id_(std::move(run_id)),
+          family_(std::move(family)),
+          solver_(std::move(solver)),
+          node_(RunTelemetryStmNode::create<RunTelemetryStmNode>()) {}
+
+    const std::string& run_id() const noexcept { return run_id_; }
+    const std::string& family() const noexcept { return family_; }
+    const std::string& solver() const noexcept { return solver_; }
+    const std::shared_ptr<RunTelemetryStmNode>& telemetry_node() const noexcept { return node_; }
+
+    void request_stop() noexcept {
+        stop_flag_.store(true, std::memory_order_release);
+    }
+    void reset_stop() noexcept {
+        stop_flag_.store(false, std::memory_order_release);
+    }
+    bool stop_requested() const noexcept {
+        return stop_flag_.load(std::memory_order_acquire);
+    }
+    bool in_worker_pool() const noexcept {
+        return worker_pool_depth_.load(std::memory_order_acquire) > 0;
+    }
+
+    void set_status(const std::string& status_str, const std::string& phase_str = "") {
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.status = status_str;
+            if (!phase_str.empty()) pl.phase = phase_str;
+            if (status_str == "done") {
+                pl.live_done_counter.reset();
+                if (pl.total_units > 0) pl.completed_units = pl.total_units;
+            }
+        });
+    }
+
+    void check_or_throw_stopped() {
+        if (stop_requested() && !in_worker_pool()) {
+            set_status("stopped", "stopped_cooperatively");
+            throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+        }
+    }
+
+    void attach_camps_scan(
+        const std::string& param_name,
+        const Eigen::VectorXd& values_vec,
+        double norm_divisor,
+        const std::vector<std::shared_ptr<CampsFieldStmNode>>& stm_nodes_vec,
+        int total_units
+    ) {
+        auto vals_sp = std::make_shared<std::vector<double>>(static_cast<size_t>(values_vec.size()));
+        for (int i = 0; i < static_cast<int>(values_vec.size()); ++i) {
+            (*vals_sp)[static_cast<size_t>(i)] = values_vec(i);
+        }
+        auto nodes_sp = std::make_shared<std::vector<std::shared_ptr<CampsFieldStmNode>>>(stm_nodes_vec);
+        const double div = (norm_divisor > 0.0) ? norm_divisor : 1.0;
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.kind = "parameter_scan";
+            pl.status = "running";
+            pl.phase = "phase1_independent_trials";
+            pl.scan_param_name = param_name;
+            pl.scan_values = vals_sp;
+            pl.scan_nodes = nodes_sp;
+            pl.energy_norm_divisor = div;
+            pl.completed_units = 0;
+            pl.total_units = std::max(0, total_units);
+            pl.phase_done_offset = 0;
+            pl.live_done_counter.reset();
+        });
+    }
+
+    void set_scan_phase(
+        const std::string& phase_name,
+        int done_offset,
+        std::shared_ptr<std::atomic<int>> live_counter,
+        int total_units
+    ) {
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.phase = phase_name;
+            pl.phase_done_offset = std::max(0, done_offset);
+            pl.completed_units = std::max(0, done_offset);
+            pl.live_done_counter = std::move(live_counter);
+            if (total_units > 0) pl.total_units = total_units;
+        });
+    }
+
+    void attach_qmc_ladder(
+        int n_t,
+        const double* betas_ptr,
+        int num_spins,
+        int total_sweeps,
+        int chunk_sweeps,
+        int n_therm,
+        const std::vector<std::shared_ptr<QmcLadderStmNode>>& rep_nodes_vec
+    ) {
+        auto temps_sp = std::make_shared<std::vector<double>>(static_cast<size_t>(std::max(0, n_t)), 0.0);
+        for (int k = 0; k < n_t; ++k) {
+            const double b = betas_ptr ? betas_ptr[k] : 1.0;
+            (*temps_sp)[static_cast<size_t>(k)] = (b > 1e-30) ? (1.0 / b) : 0.0;
+        }
+        auto reps_sp = std::make_shared<std::vector<std::shared_ptr<QmcLadderStmNode>>>(rep_nodes_vec);
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.kind = "qmc_parallel_tempering";
+            pl.status = "running";
+            pl.phase = "causal_wavefront_tempering";
+            pl.qmc_num_spins = std::max(1, num_spins);
+            pl.qmc_total_sweeps = std::max(0, total_sweeps);
+            pl.qmc_chunk_sweeps = std::max(1, chunk_sweeps);
+            pl.qmc_n_therm = std::max(0, n_therm);
+            pl.qmc_temperatures = temps_sp;
+            pl.qmc_rep_nodes = reps_sp;
+            pl.energy_norm_divisor = static_cast<double>(std::max(1, num_spins));
+            pl.completed_units = 0;
+            pl.total_units = std::max(0, n_t * total_sweeps);
+            pl.live_done_counter.reset();
+        });
+    }
+
+    void publish_variational_sweep(
+        int trial_idx,
+        int n_trials_tot,
+        int sweep_idx,
+        int n_sweeps_tot,
+        double energy_val,
+        double norm_divisor,
+        int max_chi_used,
+        double half_entropy_val = std::numeric_limits<double>::quiet_NaN(),
+        double max_entropy_val = std::numeric_limits<double>::quiet_NaN(),
+        int disentangle_cnt = 0
+    ) {
+        if (in_worker_pool()) return;
+        check_or_throw_stopped();
+        const double div = (norm_divisor > 0.0) ? norm_divisor : 1.0;
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            if (pl.kind == "parameter_scan" || pl.kind == "qmc_parallel_tempering") return;
+            pl.kind = "variational_sweeps";
+            pl.status = "running";
+            pl.phase = "variational_sweeping";
+            pl.trial = trial_idx;
+            pl.n_trials = std::max(1, n_trials_tot);
+            pl.sweep = sweep_idx;
+            pl.n_sweeps = std::max(1, n_sweeps_tot);
+            pl.energy_norm_divisor = div;
+            pl.current_energy = energy_val;
+            if (std::isnan(pl.best_energy) || energy_val < pl.best_energy) {
+                pl.best_energy = energy_val;
+            }
+            pl.max_bond_dim_used = std::max(pl.max_bond_dim_used, max_chi_used);
+            if (!std::isnan(half_entropy_val)) pl.half_cut_entropy = half_entropy_val;
+            if (!std::isnan(max_entropy_val)) pl.max_entropy = max_entropy_val;
+            if (disentangle_cnt > 0) pl.disentangle_moves = disentangle_cnt;
+            if (trial_idx == 0 && sweep_idx == 1) pl.sweep_energies.clear();
+            pl.sweep_energies.push_back(energy_val / div);
+            pl.total_units = std::max(1, n_trials_tot * n_sweeps_tot);
+            pl.completed_units = std::min(pl.total_units, trial_idx * std::max(1, n_sweeps_tot) + sweep_idx);
+        });
+    }
+
+    void publish_krylov_iter(
+        const std::string& stage_name,
+        int64_t sector_dim_val,
+        int iter_idx,
+        int max_iter_val,
+        double ritz_energy_val,
+        double norm_divisor,
+        double res_norm_val = std::numeric_limits<double>::quiet_NaN()
+    ) {
+        if (in_worker_pool()) return;
+        check_or_throw_stopped();
+        const double div = (norm_divisor > 0.0) ? norm_divisor : 1.0;
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            if (pl.kind == "parameter_scan" || pl.kind == "qmc_parallel_tempering") return;
+            pl.kind = "krylov_ed";
+            pl.status = "running";
+            pl.phase = stage_name;
+            pl.sector_dim = sector_dim_val;
+            pl.lanczos_iter = iter_idx;
+            pl.max_lanczos_iter = std::max(1, max_iter_val);
+            pl.energy_norm_divisor = div;
+            pl.current_energy = ritz_energy_val;
+            if (std::isnan(pl.best_energy) || stage_name == "ground_state_lanczos") {
+                pl.best_energy = ritz_energy_val;
+            }
+            pl.residual_norm = res_norm_val;
+            if (iter_idx <= 1) pl.ritz_energies.clear();
+            if (!std::isnan(ritz_energy_val)) pl.ritz_energies.push_back(ritz_energy_val / div);
+            pl.completed_units = std::max(0, iter_idx);
+            pl.total_units = std::max(1, max_iter_val);
+        });
+    }
+
+private:
+    std::string run_id_;
+    std::string family_;
+    std::string solver_;
+    std::shared_ptr<RunTelemetryStmNode> node_;
+    std::atomic<bool> stop_flag_{false};
+    std::atomic<int> worker_pool_depth_{0};
+};
+
+inline std::shared_ptr<StmRunHandleCpp>& tls_active_run_handle_slot() noexcept {
+    thread_local std::shared_ptr<StmRunHandleCpp> slot;
+    return slot;
+}
+
+inline std::shared_ptr<StmRunHandleCpp> current_thread_run_handle() noexcept {
+    return tls_active_run_handle_slot();
+}
+
+inline void set_current_thread_run_handle(std::shared_ptr<StmRunHandleCpp> handle) noexcept {
+    tls_active_run_handle_slot() = std::move(handle);
+}
+
+inline bool tls_stop_requested() noexcept {
+    const auto& h = tls_active_run_handle_slot();
+    return h && h->stop_requested();
+}
 
 // Generic 1D Causal-Wavefront Lock-Free STM Parallel-Tempering Runner (shared by 2D & 3D QMC).
 // Executes `num_epochs` chunks across `n_t` temperature replicas with zero global barriers:
@@ -202,6 +514,16 @@ int64_t run_causal_wavefront_stm_qmc(
     if (num_epochs <= 0) return 0;
 
     // Build 2-level hard-linked 1D pair-bond STM graph: bond_nodes[b] -> {rep_nodes[b], rep_nodes[b+1]}
+    const int num_spins_est = std::max(1, 2 * solver_dim);
+    auto eval_ep_per_spin = [&](const Eigen::VectorXd& eps, double beta_val) noexcept -> double {
+        double ef = 0.0;
+        for (int m = 0; m < static_cast<int>(eps.size()); ++m) {
+            const double ep = eps(m);
+            ef -= ep * std::tanh(beta_val * ep);
+        }
+        return ef / static_cast<double>(std::max(1, 2 * static_cast<int>(eps.size())));
+    };
+
     std::vector<std::shared_ptr<QmcLadderStmNode>> rep_nodes(static_cast<size_t>(n_t));
     for (int k = 0; k < n_t; ++k) {
         rep_nodes[static_cast<size_t>(k)].reset(QmcLadderStmNode::create<QmcLadderStmNode>());
@@ -217,7 +539,14 @@ int64_t run_causal_wavefront_stm_qmc(
             pl.just_swapped = false;
             pl.swap_attempts = 0;
             pl.swap_accepts = 0;
+            pl.gs_hamming = st.gs_hamming_distance();
+            pl.last_energy_per_spin = eval_ep_per_spin(st.spectrum(), betas_ptr[k]);
         });
+    }
+
+    auto run_h = current_thread_run_handle();
+    if (run_h) {
+        run_h->attach_qmc_ladder(n_t, betas_ptr, num_spins_est, total_sweeps, chunk_sweeps, n_therm, rep_nodes);
     }
 
     std::vector<std::shared_ptr<QmcLadderStmNode>> bond_nodes(static_cast<size_t>(std::max(0, n_t - 1)));
@@ -241,12 +570,15 @@ int64_t run_causal_wavefront_stm_qmc(
     const int n_workers = std::min(n_t, static_cast<int>(std::min(hw, 24U)));
 
     auto worker_loop = [&]() {
+        StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
         Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> tls_solver(solver_dim);
 
-        while (completed_replicas.load(std::memory_order_acquire) < n_t) {
+        while (!(run_h && run_h->stop_requested()) &&
+               completed_replicas.load(std::memory_order_acquire) < n_t) {
             const uint64_t tok = work_q->atomicPopAny();
             if (tok == 0ULL) {
+                if (run_h && run_h->stop_requested()) break;
                 pause4spin();
                 std::this_thread::yield();
                 continue;
@@ -291,6 +623,9 @@ int64_t run_causal_wavefront_stm_qmc(
             }
 
             // 3. Publish completed sweep epoch to rep_nodes[k_idx] via STM commit
+            const int cur_hamming = run_h ? st_ptr->gs_hamming_distance() : 0;
+            const double cur_ep = run_h ? eval_ep_per_spin(st_ptr->spectrum(), betas_ptr[k_idx])
+                                        : std::numeric_limits<double>::quiet_NaN();
             rep_nodes[static_cast<size_t>(k_idx)]->iterate_commit([&](Tr& tr) {
                 auto& pl = tr[*rep_nodes[static_cast<size_t>(k_idx)]];
                 pl.log_zf = st_ptr->log_zf;
@@ -298,6 +633,10 @@ int64_t run_causal_wavefront_stm_qmc(
                 pl.accel_mode = st_ptr->accel_mode;
                 pl.just_swapped = false;
                 pl.swept_epoch = epoch_next;
+                if (run_h) {
+                    pl.gs_hamming = cur_hamming;
+                    pl.last_energy_per_spin = cur_ep;
+                }
                 if (swap_bond < 0) {
                     pl.swapped_epoch = epoch_next;
                 }
@@ -365,6 +704,12 @@ int64_t run_causal_wavefront_stm_qmc(
                     pb.accel_mode = (use_hybrid_accel && sum_p_vac_ptr[b + 1] <= 3.0 && diff_a <= 4);
                     pa.just_swapped = true;
                     pb.just_swapped = true;
+                    if (run_h) {
+                        pa.gs_hamming = diff_b;
+                        pb.gs_hamming = diff_a;
+                        pa.last_energy_per_spin = eval_ep_per_spin(eps_b, betas_ptr[b]);
+                        pb.last_energy_per_spin = eval_ep_per_spin(eps_a, betas_ptr[b + 1]);
+                    }
                     if (sw_end > n_therm) {
                         pa.swap_accepts += 1;
                     }
@@ -407,6 +752,9 @@ int64_t run_causal_wavefront_stm_qmc(
     // Release hard-links cleanly before destructing nodes
     for (int b = 0; b + 1 < n_t; ++b) {
         bond_nodes[static_cast<size_t>(b)]->releaseAll();
+    }
+    if (run_h) {
+        run_h->check_or_throw_stopped();
     }
     return total_commits;
 }

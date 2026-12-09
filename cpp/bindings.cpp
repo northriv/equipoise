@@ -31,6 +31,7 @@
 #include "transaction_impl.h"
 template class Transactional::Node<equipoise::QmcLadderStmNode>;
 template class Transactional::Node<equipoise::CampsFieldStmNode>;
+template class Transactional::Node<equipoise::RunTelemetryStmNode>;
 
 namespace py = pybind11;
 
@@ -2923,4 +2924,192 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("compute_variance") = true,
             py::arg("seed") = 42ULL
         );
+
+    py::class_<equipoise::StmRunHandleCpp, std::shared_ptr<equipoise::StmRunHandleCpp>>(m, "StmRunHandleCpp")
+        .def(
+            py::init<std::string, std::string, std::string>(),
+            py::arg("run_id"),
+            py::arg("family") = "",
+            py::arg("solver") = ""
+        )
+        .def_property_readonly("run_id", &equipoise::StmRunHandleCpp::run_id)
+        .def_property_readonly("family", &equipoise::StmRunHandleCpp::family)
+        .def_property_readonly("solver", &equipoise::StmRunHandleCpp::solver)
+        .def("request_stop", &equipoise::StmRunHandleCpp::request_stop)
+        .def("reset_stop", &equipoise::StmRunHandleCpp::reset_stop)
+        .def("stop_requested", &equipoise::StmRunHandleCpp::stop_requested)
+        .def(
+            "set_status",
+            &equipoise::StmRunHandleCpp::set_status,
+            py::arg("status"),
+            py::arg("phase") = ""
+        )
+        .def("snapshot_dict", [](const equipoise::StmRunHandleCpp& h) -> py::dict {
+            using RunShot = Transactional::Snapshot<equipoise::RunTelemetryStmNode>;
+            using ScanShot = Transactional::Snapshot<equipoise::CampsFieldStmNode>;
+            using QmcShot = Transactional::Snapshot<equipoise::QmcLadderStmNode>;
+
+            RunShot rshot(*h.telemetry_node());
+            const auto& pl = rshot[*h.telemetry_node()];
+            int64_t stm_commits = static_cast<int64_t>(h.telemetry_node()->numTransactionsCommitted());
+
+            int completed = pl.completed_units;
+            if (pl.live_done_counter) {
+                completed = pl.phase_done_offset + pl.live_done_counter->load(std::memory_order_acquire);
+                if (pl.total_units > 0) completed = std::min(pl.total_units, completed);
+            }
+
+            py::dict out;
+            out["run_id"] = h.run_id();
+            out["family"] = h.family();
+            out["solver"] = h.solver();
+            out["kind"] = pl.kind;
+            out["status"] = pl.status;
+            out["phase"] = pl.phase;
+            out["stop_requested"] = h.stop_requested();
+            out["provisional"] = (pl.status != "done");
+            out["energy_norm_divisor"] = pl.energy_norm_divisor;
+
+            const double div = (pl.energy_norm_divisor > 0.0) ? pl.energy_norm_divisor : 1.0;
+
+            if (pl.kind == "parameter_scan" && pl.scan_nodes && pl.scan_values) {
+                const int n_pts = static_cast<int>(std::min(pl.scan_nodes->size(), pl.scan_values->size()));
+                Eigen::VectorXd vals(n_pts), energies(n_pts), energies_ps(n_pts);
+                Eigen::VectorXd half_s(n_pts), max_s(n_pts);
+                Eigen::VectorXi gens(n_pts), coops(n_pts), bdims(n_pts), dmoves(n_pts);
+                int seeded = 0;
+                int64_t total_coop = 0;
+                const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+                for (int i = 0; i < n_pts; ++i) {
+                    vals(i) = (*pl.scan_values)[static_cast<size_t>(i)];
+                    const auto& nd = (*pl.scan_nodes)[static_cast<size_t>(i)];
+                    stm_commits += static_cast<int64_t>(nd->numTransactionsCommitted());
+                    ScanShot sshot(*nd);
+                    const auto& spl = sshot[*nd];
+                    gens(i) = spl.generation;
+                    coops(i) = spl.coop_improvements;
+                    total_coop += static_cast<int64_t>(spl.coop_improvements);
+                    if (spl.incumbent) {
+                        ++seeded;
+                        const double ep = std::isnan(spl.incumbent->physical_energy)
+                                              ? spl.incumbent->energy
+                                              : spl.incumbent->physical_energy;
+                        energies(i) = ep;
+                        energies_ps(i) = ep / div;
+                        half_s(i) = spl.incumbent->half_cut_entropy;
+                        max_s(i) = spl.incumbent->max_entropy;
+                        bdims(i) = spl.incumbent->max_bond_dim_used;
+                        dmoves(i) = spl.incumbent->disentangle_moves;
+                    } else {
+                        energies(i) = nan_v;
+                        energies_ps(i) = nan_v;
+                        half_s(i) = nan_v;
+                        max_s(i) = nan_v;
+                        bdims(i) = 0;
+                        dmoves(i) = 0;
+                    }
+                }
+                out["param_name"] = pl.scan_param_name;
+                out["n_points"] = n_pts;
+                out["points_seeded"] = seeded;
+                out["total_coop_improvements"] = total_coop;
+                out["values"] = vals;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["generations"] = gens;
+                out["coop_improvements"] = coops;
+                out["half_cut_entropies"] = half_s;
+                out["max_entropies"] = max_s;
+                out["max_bond_dims"] = bdims;
+                out["disentangle_moves"] = dmoves;
+            } else if (pl.kind == "qmc_parallel_tempering" && pl.qmc_rep_nodes && pl.qmc_temperatures) {
+                const int n_t = static_cast<int>(std::min(pl.qmc_rep_nodes->size(), pl.qmc_temperatures->size()));
+                Eigen::VectorXd temps(n_t), lzf(n_t), eps_run(n_t);
+                Eigen::VectorXi swept(n_t), swapped(n_t), ham(n_t), accel(n_t);
+                const int n_b = std::max(0, n_t - 1);
+                Eigen::VectorXd sw_att(n_b), sw_acc(n_b), sw_rate(n_b);
+                int sum_swept = 0;
+                const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+                for (int k = 0; k < n_t; ++k) {
+                    temps(k) = (*pl.qmc_temperatures)[static_cast<size_t>(k)];
+                    const auto& rn = (*pl.qmc_rep_nodes)[static_cast<size_t>(k)];
+                    stm_commits += static_cast<int64_t>(rn->numTransactionsCommitted());
+                    QmcShot qshot(*rn);
+                    const auto& qpl = qshot[*rn];
+                    const int sw_k = std::min(pl.qmc_total_sweeps, qpl.swept_epoch * pl.qmc_chunk_sweeps);
+                    const int sp_k = std::min(pl.qmc_total_sweeps, qpl.swapped_epoch * pl.qmc_chunk_sweeps);
+                    swept(k) = sw_k;
+                    swapped(k) = sp_k;
+                    sum_swept += sw_k;
+                    lzf(k) = qpl.log_zf;
+                    ham(k) = qpl.gs_hamming;
+                    accel(k) = qpl.accel_mode ? 1 : 0;
+                    eps_run(k) = qpl.last_energy_per_spin;
+                    if (k < n_b) {
+                        sw_att(k) = static_cast<double>(qpl.swap_attempts);
+                        sw_acc(k) = static_cast<double>(qpl.swap_accepts);
+                        sw_rate(k) = (qpl.swap_attempts > 0)
+                                         ? (static_cast<double>(qpl.swap_accepts) / static_cast<double>(qpl.swap_attempts))
+                                         : nan_v;
+                    }
+                }
+                completed = sum_swept;
+                out["n_replicas"] = n_t;
+                out["num_spins"] = pl.qmc_num_spins;
+                out["total_sweeps"] = pl.qmc_total_sweeps;
+                out["chunk_sweeps"] = pl.qmc_chunk_sweeps;
+                out["thermalization_sweeps"] = pl.qmc_n_therm;
+                out["temperatures"] = temps;
+                out["swept_sweeps"] = swept;
+                out["swapped_sweeps"] = swapped;
+                out["log_zf"] = lzf;
+                out["gs_hamming"] = ham;
+                out["accel_mode"] = accel;
+                out["running_energy_per_spin"] = eps_run;
+                out["swap_attempts"] = sw_att;
+                out["swap_accepts"] = sw_acc;
+                out["swap_accept_rates"] = sw_rate;
+            } else if (pl.kind == "variational_sweeps") {
+                out["trial"] = pl.trial;
+                out["n_trials"] = pl.n_trials;
+                out["sweep"] = pl.sweep;
+                out["n_sweeps"] = pl.n_sweeps;
+                out["best_energy_per_spin"] = pl.best_energy / div;
+                out["current_energy_per_spin"] = pl.current_energy / div;
+                out["max_bond_dim_used"] = pl.max_bond_dim_used;
+                out["half_cut_entropy"] = pl.half_cut_entropy;
+                out["max_entropy"] = pl.max_entropy;
+                out["disentangle_moves"] = pl.disentangle_moves;
+                Eigen::VectorXd se(static_cast<int>(pl.sweep_energies.size()));
+                for (size_t i = 0; i < pl.sweep_energies.size(); ++i) se(static_cast<int>(i)) = pl.sweep_energies[i];
+                out["sweep_energies"] = se;
+            } else if (pl.kind == "krylov_ed") {
+                out["stage"] = pl.phase;
+                out["sector_dim"] = pl.sector_dim;
+                out["lanczos_iter"] = pl.lanczos_iter;
+                out["max_lanczos_iter"] = pl.max_lanczos_iter;
+                out["ritz_energy_per_spin"] = pl.current_energy / div;
+                out["residual_norm"] = pl.residual_norm;
+                Eigen::VectorXd re(static_cast<int>(pl.ritz_energies.size()));
+                for (size_t i = 0; i < pl.ritz_energies.size(); ++i) re(static_cast<int>(i)) = pl.ritz_energies[i];
+                out["ritz_energies"] = re;
+            }
+
+            out["completed_units"] = completed;
+            out["total_units"] = pl.total_units;
+            out["stm_commits"] = stm_commits;
+            return out;
+        });
+
+    m.def(
+        "set_thread_run_handle",
+        [](std::shared_ptr<equipoise::StmRunHandleCpp> h) {
+            equipoise::set_current_thread_run_handle(std::move(h));
+        },
+        py::arg("handle").none(true)
+    );
+    m.def("get_thread_run_handle", []() { return equipoise::current_thread_run_handle(); });
+    m.def("clear_thread_run_handle", []() { equipoise::set_current_thread_run_handle(nullptr); });
 }

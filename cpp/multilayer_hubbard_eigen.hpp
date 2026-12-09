@@ -462,12 +462,25 @@ public:
 
         const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
-        std::atomic<int> done_tasks{0};
+        auto done_tasks = std::make_shared<std::atomic<int>>(0);
+        auto run_h = current_thread_run_handle();
+        const int total_coop_tasks = (n_pts >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_pts - 1)) : 0;
+        const int grand_total = total_tasks + total_coop_tasks;
+        if (run_h) {
+            run_h->attach_camps_scan(param_name, values, static_cast<double>(P_tot), stm_nodes, grand_total);
+            run_h->set_scan_phase("phase1_independent_trials", 0, done_tasks, grand_total);
+        }
         auto phase1 = [&]() {
+            StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
             Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-            while (done_tasks.load(std::memory_order_acquire) < total_tasks) {
+            while (!(run_h && run_h->stop_requested()) && done_tasks->load(std::memory_order_acquire) < total_tasks) {
                 const uint64_t tok = task_q->atomicPopAny();
-                if (tok == 0ULL) { pause4spin(); std::this_thread::yield(); continue; }
+                if (tok == 0ULL) {
+                    if (run_h && run_h->stop_requested()) break;
+                    pause4spin();
+                    std::this_thread::yield();
+                    continue;
+                }
                 const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
                 const int tr = static_cast<int>(tok & 0xFFFFULL);
                 const auto& it = items[static_cast<size_t>(i)];
@@ -477,6 +490,7 @@ public:
                     seed + 1009ULL * static_cast<uint64_t>(tr) + 7919ULL * static_cast<uint64_t>(i),
                     tr, nullptr, cand.get(), false
                 );
+                if (run_h && run_h->stop_requested()) break;
                 stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                     auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                     if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -484,7 +498,7 @@ public:
                     pl.generation += 1;
                     return true;
                 });
-                done_tasks.fetch_add(1, std::memory_order_release);
+                done_tasks->fetch_add(1, std::memory_order_release);
             }
         };
         {
@@ -493,6 +507,7 @@ public:
             phase1();
             for (auto& th : pool) th.join();
         }
+        if (run_h) run_h->check_or_throw_stopped();
 
         if (n_pts >= 2 && coop_rounds > 0) {
             const int warm_sweeps = std::max(4, n_sweeps / 2);
@@ -505,13 +520,22 @@ public:
                 const int ccnt = static_cast<int>(ctoks.size());
                 auto cq = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
                 for (uint64_t ct : ctoks) cq->push(ct);
-                std::atomic<int> done_c{0};
+                auto done_c = std::make_shared<std::atomic<int>>(0);
+                if (run_h) {
+                    run_h->set_scan_phase("phase2_cooperative_stm", total_tasks + rd * ccnt, done_c, grand_total);
+                }
                 const int nwc = std::min(ccnt, static_cast<int>(std::min(hw, 24U)));
                 auto cworker = [&]() {
+                    StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
                     Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-                    while (done_c.load(std::memory_order_acquire) < ccnt) {
+                    while (!(run_h && run_h->stop_requested()) && done_c->load(std::memory_order_acquire) < ccnt) {
                         const uint64_t tok = cq->atomicPopAny();
-                        if (tok == 0ULL) { pause4spin(); std::this_thread::yield(); continue; }
+                        if (tok == 0ULL) {
+                            if (run_h && run_h->stop_requested()) break;
+                            pause4spin();
+                            std::this_thread::yield();
+                            continue;
+                        }
                         const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
                         const int nb = static_cast<int>(tok & 0xFFFFULL);
                         local_shared_ptr<CampsStmIncumbentBase> nb_base;
@@ -525,6 +549,7 @@ public:
                                 seed ^ (0xBF58476D1CE4E5B9ULL * static_cast<uint64_t>(rd * 4096 + i * 31 + nb + 1)),
                                 0, nb_st, cand.get(), false
                             );
+                            if (run_h && run_h->stop_requested()) break;
                             stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                                 auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                                 if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -534,14 +559,18 @@ public:
                                 return true;
                             });
                         }
-                        done_c.fetch_add(1, std::memory_order_release);
+                        done_c->fetch_add(1, std::memory_order_release);
                     }
                 };
                 std::vector<std::thread> pool;
                 for (int w = 1; w < nwc; ++w) pool.emplace_back(cworker);
                 cworker();
                 for (auto& th : pool) th.join();
+                if (run_h) run_h->check_or_throw_stopped();
             }
+        }
+        if (run_h) {
+            run_h->set_scan_phase("finalizing_observables", grand_total, nullptr, grand_total);
         }
 
         std::vector<MultilayerHubbardObservablesCpp> out(static_cast<size_t>(n_pts));
@@ -2177,9 +2206,25 @@ private:
         };
 
         for (int sw = 0; sw < total_sweeps; ++sw) {
+            if (tls_stop_requested()) break;
             const bool allow_cl2 = allow_clifford && (sw < total_sweeps - n_polish);
-            for (int k = 0; k < P_ - 1; ++k) solve_bond(k, true, allow_cl2);
-            for (int k = P_ - 2; k >= 0; --k) solve_bond(k, false, allow_cl2);
+            for (int k = 0; k < P_ - 1; ++k) {
+                if (tls_stop_requested()) break;
+                solve_bond(k, true, allow_cl2);
+            }
+            for (int k = P_ - 2; k >= 0; --k) {
+                if (tls_stop_requested()) break;
+                solve_bond(k, false, allow_cl2);
+            }
+            if (tls_stop_requested()) break;
+            if (auto rh = current_thread_run_handle()) {
+                int cur_bd = 1;
+                for (int q = 0; q < P_ - 1; ++q) cur_bd = std::max(cur_bd, static_cast<int>(tensors[static_cast<size_t>(q)][0].cols()));
+                rh->publish_variational_sweep(
+                    trial_idx, 1, sw + 1, total_sweeps, c_pen + cur_pen_off, static_cast<double>(P_),
+                    cur_bd, bond_entropies(P_ / 2 - 1), std::max(0.0, bond_entropies.maxCoeff()), disentangle_moves
+                );
+            }
             if (sw >= 2 && !allow_cl2 && std::abs(cur_pen_off - prev_pen_off) < 1e-9) break;
             prev_pen_off = cur_pen_off;
         }
@@ -2223,6 +2268,11 @@ private:
         evaluate_camps_observables_(clifford_gates, tensors, obs);
 
         out_inc->energy = pen_e;
+        out_inc->physical_energy = phys_e;
+        out_inc->half_cut_entropy = obs.half_cut_entropy;
+        out_inc->max_entropy = obs.mps_max_entropy;
+        out_inc->max_bond_dim_used = max_bd;
+        out_inc->disentangle_moves = disentangle_moves;
         out_inc->penalized_energy = pen_e;
         out_inc->obs = std::move(obs);
         out_inc->clifford_gates = std::move(clifford_gates);

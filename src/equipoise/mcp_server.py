@@ -1,17 +1,29 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-mcp_server.py — Zero-Dependency Model Context Protocol (MCP) JSON-RPC 2.0 Server
-for the Equipoise Agentic Quantum Spin Laboratory (`python3 -m equipoise mcp`).
+mcp_server.py — Zero-Dependency KAME-Style Embedded-Kernel & Jupyter Notebook
+Model Context Protocol (MCP) JSON-RPC 2.0 Server for the Equipoise Quantum Spin Laboratory
+(`python3 -m equipoise mcp`).
 
-Speaks standard MCP JSON-RPC 2.0 over `stdio` using only the Python standard library
-(auto-detecting newline-delimited JSON-RPC 2.0 per MCP 2024-11-05 / 2025-03-26 as well
-as `Content-Length` framed JSON-RPC 2.0).
+Architecture (modeled directly on KAME's embedded IPython + STM `Snapshot` MCP interface):
+  1. Persistent in-process interactive kernel (`execute_code`, `execute_code_async`,
+     `get_result`, `stop_job`) sharing zero-copy process memory with Equipoise's C++20
+     `kamestm` transactional nodes (`RunTelemetryStmNode`, `CampsFieldStmNode`,
+     `QmcLadderStmNode`).
+  2. Wait-free Copy-on-Write (`Payload`) intermediate-state inspection via
+     `shot = Snapshot(Root()["active"])` inside `execute_code` as well as non-blocking
+     `tree` and `lab_status` tools that bypass the execution lock.
+  3. On-disk `.ipynb` Jupyter notebook session tools (`notebook_status`, `notebook_read`,
+     `notebook_edit`) + optional ZMQ `ipykernel` connection-file publishing so human
+     physicists and AI agents share the same reproducible laboratory notebook.
+  4. Preserves pre-flight algebraic symmetry/guardrail tools (`analyze_model`,
+     `estimate_resources`, `list_models`) and backward-compatible declarative dispatch.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -31,121 +43,318 @@ from .lab import (
     run_experiment,
     scan_parameter,
 )
+from .notebook_kernel import EmbeddedLabKernel
+from .stm import RunNode
+
+EQUIPOISE_MCP_INSTRUCTIONS = """\
+You are connected to the Equipoise Quantum Spin Laboratory via its embedded interactive Python kernel and Copy-on-Write Software Transactional Memory (STM) tree (`kamestm`).
+Pre-imported kernel globals: `eq` (`equipoise`), `np` (`numpy`), `SpinModelSpec`, `Root()`, `Snapshot()`, `Transaction()`, `RunNode`, `sleep(sec)`, and `mcp_checkpoint(progress)`.
+
+IMPORTANT: Call `equipoise_api` first to learn the Python API, the 15 supported quantum lattice model families, scientific guardrails, and the `Snapshot(Root()["active"])` intermediate-state payload interface.
+
+Workflow for calculations & live intermediate-state inspection:
+1. Pre-flight audit: Always run `eq.analyze_model(spec)` (or the `analyze_model` tool) first, display `hamiltonian_preview`, and verify `assumption_checklist`, `geometry_warnings`, and `solver_eligibility`.
+2. Long-running scans / QMC / DMRG / CAMPS: Launch via `execute_code_async('''...''')` and store the final output in a kernel global variable.
+3. Live intermediate state (zero context-window bloat, thread-safe CoW `Payload`):
+   - Quick status: `get_result(job_id)` or `tree("active", depth=2)` (never blocks even while C++20 workers run).
+   - Rich slicing / fitting / plotting mid-run: call `execute_code` with:
+         shot = Snapshot(Root()["active"])
+         shot.summary()          # or shot.values, shot.energies_per_spin, shot.generations, shot.swept_sweeps, shot.table()
+     All arrays on `shot` are immutable (`writeable=False`) wait-free STM snapshots. Never read raw mutable Python lists/dicts being written by a running background thread; read `Snapshot(...)` until `get_result(job_id)` reports `"done"` or `"stopped"`.
+   - Scientific guardrail: Whenever `shot.provisional` is `True` (`certificate_issued == False`), treat intermediate energies/observables strictly as provisional convergence diagnostics — never cite them as converged `ValidationCertificate` results.
+   - Early cancellation: `stop_job(job_id)` halts both Python `mcp_checkpoint()` / `sleep()` loops and in-flight C++20 `kamestm` / Lanczos / DMRG / QMC kernels cleanly while preserving partial `Snapshot` data.
+4. Shared Jupyter `.ipynb` workflow: `notebook_status` -> `notebook_read` -> `notebook_edit` (always relay `reload_notice` to the user after editing `.ipynb` on disk).
+5. In `execute_code`, put a bare expression on the last line to return values rather than `print(...)`.
+"""
+
+EQUIPOISE_API_REFERENCE: Dict[str, str] = {
+    "overview": """\
+# Equipoise Embedded Kernel & Python API Quick Reference
+
+Pre-imported globals in `execute_code` / `execute_code_async`:
+- `eq` (`equipoise`), `np` (`numpy`), `SpinModelSpec`, `QuantumLatticeModelSpec`
+- `Root()` — global STM root node (`Root()["active"]`, `Root()["runs"]`, `Root()["jobs"]`, `Root()["scratch"]`)
+- `Snapshot(node=None)` — immutable Copy-on-Write read view (`Snapshot(Root()["active"])` -> `RunSnapshot`)
+- `Transaction(node)` / `node.iterate_commit(fn)` — optimistic atomic write on `ValueStmNode`s
+- `mcp_checkpoint(progress)` — publish progress string & check cooperative `stop_job` flag
+- `sleep(sec)` — interruptible sleep checking `mcp_checkpoint` every 20 ms
+
+Core functions (`import equipoise as eq`):
+- `eq.list_supported_models()` -> list of all 15 quantum lattice model families
+- `spec = SpinModelSpec(family="multilayer_hubbard_2d", l1=3, l2=2, n_layers=2, t=1.0, t_perp=1.25, U=8.0, n_up=5, n_down=5)`
+- `ana = eq.analyze_model(spec)` -> `hamiltonian_preview`, `symmetries`, `geometry_warnings`, `solver_eligibility`, `assumption_checklist`
+- `est = eq.estimate_resources(spec, solver="auto", chi_max=32, n_sweeps=8)`
+- `res = eq.run_experiment(spec, solver="auto", chi_max=32, n_sweeps=8, compute_gap=True)`
+- `cmp = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=24, n_sweeps=8)`
+- `scn = eq.scan_parameter(spec, "t_perp", [0.5, 1.0, 1.25, 1.5, 2.5], solvers=["ed"])`
+- `html = eq.render_experiment_html(scn)` (returning an HTML/SVG string or open `matplotlib` figure from `execute_code` auto-saves it under `.equipoise_mcp/plots/`!)
+""",
+    "stm_snapshot": """\
+# Reading Intermediate States Safely via STM `Snapshot` (`RunSnapshot` CoW Payload)
+
+Every `eq.run_experiment`, `eq.scan_parameter`, and `eq.compare_solvers` call automatically registers a live `RunNode` at `Root()["active"]` (and `Root()["runs"][run_id]`), backed in C++20 by lock-free `kamestm` nodes (`RunTelemetryStmNode`, `CampsFieldStmNode`, `QmcLadderStmNode`).
+
+Pattern:
+1. Launch asynchronously:
+   `execute_code_async('''scn = eq.scan_parameter(spec, "J_perp", [0.0, 0.3, 0.6, 1.0, 1.5], solvers=["camps"], chi_max=32, n_sweeps=10)''')`
+2. Inspect live intermediate state without blocking workers (via `execute_code` or `tree`):
+   ```python
+   shot = Snapshot(Root()["active"])
+   shot.summary()              # compact dict with guardrail='PROVISIONAL_UNCERTIFIED' while running
+   shot.provisional            # True until solver finishes and ValidationCertificate is issued
+   shot.table()                # compact per-point / per-replica / per-sweep list of dicts
+   ```
+3. Read-only (`writeable=False`) NumPy arrays on `RunSnapshot` by `shot.kind`:
+   - `kind == "parameter_scan"`: `shot.param_name`, `shot.values`, `shot.energies_per_spin` (`NaN` if unseeded), `shot.generations`, `shot.coop_improvements`, `shot.half_cut_entropies`, `shot.max_bond_dims`, `shot.states`, `shot.point(i)`
+   - `kind == "qmc_parallel_tempering"`: `shot.temperatures`, `shot.swept_sweeps`, `shot.total_sweeps`, `shot.thermalization_sweeps`, `shot.swap_accept_rates`, `shot.log_zf`, `shot.gs_hamming`, `shot.running_energy_per_spin`
+   - `kind == "variational_sweeps"`: `shot.trial`, `shot.n_trials`, `shot.sweep`, `shot.n_sweeps`, `shot.sweep_energies`, `shot.best_energy_per_spin`, `shot.max_bond_dim_used`, `shot.disentangle_moves`
+   - `kind == "krylov_ed"`: `shot.stage`, `shot.sector_dim`, `shot.lanczos_iter`, `shot.ritz_energies`, `shot.residual_norm`
+   - `kind == "solver_comparison"`: `shot["completed_solvers"]`, `shot["pending_solvers"]`
+4. Custom multi-step async loops:
+   ```python
+   out_rows = []
+   for idx, j_val in enumerate(np.linspace(0.0, 1.5, 8)):
+       mcp_checkpoint(f"{idx}/8 J_perp={j_val:.2f}")
+       r = eq.run_experiment(spec.with_param("J_perp", float(j_val)), solver="ed")
+       Root()["scratch"]["latest_j"] = float(j_val)
+       out_rows.append((float(j_val), r["observables"]["pair_interlayer_nonlocal_nn_mean"]))
+   ```
+   Wait for `get_result(job_id)["status"] in ("done", "stopped")` before reading `out_rows` or `scn`; during execution, read `Snapshot(Root()["active"])` or `Snapshot(Root()["scratch"]["latest_j"])`.
+""",
+    "guardrails": """\
+# Equipoise Scientific Integrity & Solver Guardrails
+
+1. Confirm Hamiltonian conventions (`S = sigma/2`, `K > 0` AFM vs `K < 0` FM, field axis, `g`-tensor, cluster geometry/BC) via `analyze_model` before heavy runs.
+2. Never bypass `SolverRefusalError` (`eligible == False`):
+   - `majorana_qmc` is restricted to static Z2 gauge-flux bilinear Majorana models with `||[H, W_p]||_HS == 0`.
+   - Qubit `camps` (`d = 2`) refuses `d = 3` `spin1_haldane_chain` and `d = n_max + 1` `bose_hubbard_1d` (use `'mps'` or `'ed'`).
+3. Provisional intermediate snapshots (`shot.provisional == True`) do NOT carry a `ValidationCertificate` and must never be reported as converged ground-state or thermodynamic quantities.
+4. Superconductivity diagnostics (`hubbard_2d`, `multilayer_hubbard_2d`): always report Wick-subtracted site-disjoint connected pair correlations (`pair_interlayer_nonlocal_nn_mean`, `pair_interband_BA_conn`, `pair_intralayer_parallel_disjoint_mean` vs `pair_intralayer_perp_disjoint_mean`) and use neutral finite-cluster crossover phrasing (no thermodynamic 2D ODLRO claims from P <= 32 clusters).
+5. Bose-Hubbard 1D: report `f_cond` as 1D TLL quasi-condensation (Pitaevskii-Stringari, no true 1D T=0 BEC for U > 0), treat `luttinger_K_est` in gapped Mott/CDW regimes solely as an O(1/L) structure-factor estimator, and check `max_cutoff_occupancy_prob <= 0.02`.
+""",
+}
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification (d = 2 spin-1/2 S^alpha = sigma^alpha/2, correlated Hubbard / t-V fermions, Bilayer & Trilayer 2D Multilayer Hubbard / Hubbard-Heisenberg superconductors, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains).",
+    "description": "Declarative quantum lattice model specification across all 15 supported model families.",
     "properties": {
         "family": {
             "type": "string",
-            "description": "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', 'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', 'multilayer_hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', 'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'.",
+            "description": (
+                "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', "
+                "'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', "
+                "'multilayer_hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', "
+                "'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'."
+            ),
         },
-        "l1": {"type": "integer", "description": "Unit cells / sites along axis 1 (L_x for hubbard_2d, or chain length P for 1D chain)."},
-        "l2": {"type": "integer", "description": "Unit cells / legs along axis 2 (L_y for hubbard_2d, circumference for 2D honeycomb/toric)."},
-        "l3": {"type": "integer", "description": "Unit cells along axis 3 (for 3D hyperhoneycomb)."},
-        "num_spins": {"type": "integer", "description": "Explicit spin count P for 1D 'heisenberg_xyz_chain'."},
-        "boundary": {
-            "type": "string",
-            "enum": ["cylinder", "torus", "open"],
-            "description": "Shortcut setting (bc_x, bc_y): 'cylinder'=(open, periodic), 'torus'=(periodic, periodic), 'open'=(open, open).",
-        },
+        "l1": {"type": "integer"},
+        "l2": {"type": "integer"},
+        "l3": {"type": "integer"},
+        "num_spins": {"type": "integer"},
+        "n_sites": {"type": "integer"},
+        "n_layers": {"type": "integer"},
+        "boundary": {"type": "string", "enum": ["cylinder", "torus", "open"]},
         "bc_x": {"type": "string", "enum": ["open", "periodic"]},
         "bc_y": {"type": "string", "enum": ["open", "periodic"]},
-        "J": {"type": "number", "description": "Nearest-neighbor isotropic Heisenberg coupling J (S = sigma/2)."},
-        "K": {"type": "number", "description": "Kitaev bond-directional coupling K (K > 0 AFM, K < 0 FM; S = sigma/2)."},
+        "J": {"type": "number"},
+        "K": {"type": "number"},
         "Kx": {"type": "number"},
         "Ky": {"type": "number"},
         "Kz": {"type": "number"},
-        "Gamma": {"type": "number", "description": "Symmetric off-diagonal spin-orbit coupling Gamma."},
-        "J3": {"type": "number", "description": "Third-neighbor Heisenberg coupling J3."},
-        "kappa": {"type": "number", "description": "3-spin chiral Kitaev perturbation kappa."},
+        "Gamma": {"type": "number"},
+        "J3": {"type": "number"},
+        "kappa": {"type": "number"},
         "Jx": {"type": "number"},
         "Jy": {"type": "number"},
         "Jz": {"type": "number"},
-        "Dm": {
-            "type": "array",
-            "items": {"type": "number"},
-            "minItems": 3,
-            "maxItems": 3,
-            "description": "Dzyaloshinskii-Moriya vector [Dx, Dy, Dz] for 1D chain.",
-        },
+        "Dm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
         "Je": {"type": "number"},
         "Jm": {"type": "number"},
         "hx_toric": {"type": "number"},
         "hz_toric": {"type": "number"},
-        "h111": {"type": "number", "description": "Out-of-plane [111] || c* Zeeman field magnitude."},
-        "B_cubic": {
-            "type": "array",
-            "items": {"type": "number"},
-            "minItems": 3,
-            "maxItems": 3,
-            "description": "Magnetic field [Bx, By, Bz] in Kitaev cubic spin axes.",
-        },
-        "B_cryst": {
-            "type": "array",
-            "items": {"type": "number"},
-            "minItems": 3,
-            "maxItems": 3,
-            "description": "Magnetic field [Ba, Bb, Bc*] in honeycomb crystallographic axes.",
-        },
-        "g_ab": {"type": "number", "description": "In-plane g-factor (default 1.0)."},
-        "g_c": {"type": "number", "description": "Out-of-plane c* g-factor (default 1.0)."},
-        "mu_b": {"type": "number", "description": "Bohr magneton scale factor (default 1.0)."},
-        "n_sites": {"type": "integer", "description": "Spatial site count L for 1D Hubbard / spinless t-V models."},
-        "t": {"type": "number", "description": "Nearest-neighbor fermion hopping t (leg hopping along x in hubbard_2d; default 1.0)."},
-        "t_perp": {"type": "number", "description": "Transverse rung fermion hopping t_perp along y in hubbard_2d (defaults to t)."},
-        "t_prime": {"type": "number", "description": "Next-nearest-neighbor / plaquette diagonal fermion hopping t' (default 0.0)."},
-        "U": {"type": "number", "description": "On-site Hubbard interaction U (U < 0 attractive s-wave, U > 0 repulsive ladder d-wave-like sign-structure / Mott)."},
-        "V": {"type": "number", "description": "Nearest-neighbor fermion density interaction V."},
-        "V_prime": {"type": "number", "description": "Next-nearest-neighbor fermion density interaction V'."},
-        "n_up": {"type": "integer", "description": "Canonical spin-up electron count N_up (hubbard_1d / hubbard_2d)."},
-        "n_down": {"type": "integer", "description": "Canonical spin-down electron count N_down (hubbard_1d / hubbard_2d)."},
-        "n_elec": {"type": "integer", "description": "Total canonical fermion count N_elec."},
-        "beta_bq": {"type": "number", "description": "Spin-1 biquadratic ratio beta_bq in J[S_i.S_j + beta_bq (S_i.S_j)^2] (0 = Heisenberg Haldane chain, 1/3 = exact AKLT VBS point)."},
-        "D_aniso": {"type": "number", "description": "Spin-1 single-ion anisotropy D in D sum_i (S_i^z)^2 (D/J > ~0.97 trivial Large-D, D/J < ~-0.31 Ising Neel AFM)."},
-        "D": {"type": "number", "description": "Alias for D_aniso (Spin-1 single-ion anisotropy D)."},
-        "sz_target": {"type": "integer", "description": "Target total S_tot^z sector for Spin-1 chain (default 0)."},
-        "n_max": {"type": "integer", "description": "Bosonic Fock truncation n_max >= 1 (d = n_max + 1; 1 = hard-core XXZ/Tonks-Girardeau, default 3 for soft-core Bose-Hubbard)."},
-        "n_bosons": {"type": "integer", "description": "Canonical total boson count N_bosons for bose_hubbard_1d (default: L for n_max>=2, L//2 for n_max=1)."},
-        "mu": {"type": "number", "description": "Chemical potential mu in -mu sum_i n_i for bose_hubbard_1d (or bath mu in anderson_impurity_1d)."},
-        "V_hyb": {"type": "number", "description": "Impurity-bath hybridization V_hyb for anderson_impurity_1d (default 0.5)."},
-        "eps_f": {"type": "number", "description": "Impurity level eps_f for anderson_impurity_1d (defaults to symmetric Kondo point -U/2)."},
-        "U_bath": {"type": "number", "description": "Conduction-bath Hubbard repulsion U_bath for an impurity in a 1D TLL bath (default 0.0)."},
-        "hz_imp": {"type": "number", "description": "Local impurity Zeeman field hz_imp in -hz_imp S_0^z."},
-        "vacancy_sites": {"type": "array", "items": {"type": "integer"}, "description": "Non-magnetic S=0 vacancy site indices for spin1_haldane_chain or heisenberg_xyz_chain."},
-        "impurity_site": {"type": "integer", "description": "Local potential impurity / vacancy site index for hubbard_1d, hubbard_2d, or tv_chain_1d."},
-        "V_imp": {"type": "number", "description": "Local potential impurity strength V_imp * n_{imp}."},
-        "J_K": {"type": "number", "description": "Local Kondo exchange J_K in J_K sum_i s_{c,i}.S_{f,i} for kondo_lattice_1d (default 2.0)."},
-        "J_H": {"type": "number", "description": "Inter-site f-f Heisenberg RKKY / superexchange J_H in J_H sum_<ij> S_{f,i}.S_{f,j} for kondo_lattice_1d (default 0.0)."},
-        "U_c": {"type": "number", "description": "Conduction-band Hubbard repulsion U_c for kondo_lattice_1d (default 0.0)."},
-        "t_f": {"type": "number", "description": "Direct f-orbital hopping t_f for periodic_anderson_1d (default 0.0)."},
-        "two_sz": {"type": "integer", "description": "Integer 2*S_tot^z spin projection sector for kondo_lattice_1d (supports half-integer S_tot^z via odd two_sz)."},
-        "spectral_eta": {"type": "number", "description": "Lorentzian broadening eta for retarded spectral functions in anderson_impurity_1d and periodic_anderson_1d (default 0.12)."},
-        "n_layers": {"type": "integer", "description": "Vertical layer count L_z in [2, 6] (2 = bilayer, 3 = trilayer) for multilayer_hubbard_2d (default 2)."},
-        "J_perp": {"type": "number", "description": "Interlayer vertical Heisenberg superexchange J_perp in J_perp sum_{r,l} S_{r,l}.S_{r,l+1} for multilayer_hubbard_2d (default 0.0)."},
-        "V_perp": {"type": "number", "description": "Interlayer vertical density repulsion V_perp in V_perp sum_{r,l} n_{r,l} n_{r,l+1} for multilayer_hubbard_2d (default 0.0)."},
-        "V_intra": {"type": "number", "description": "Intralayer nearest-neighbor density repulsion V_intra for multilayer_hubbard_2d (default 0.0)."},
-        "delta_eps_inner": {"type": "number", "description": "Inner-plane vs outer-plane potential offset delta_eps_inner = eps_IP - eps_OP for trilayer+ multilayer_hubbard_2d (default 0.0)."},
-        "layer_potentials": {"type": "array", "items": {"type": "number"}, "description": "Explicit per-layer potentials [eps_0, ..., eps_{L_z-1}] for multilayer_hubbard_2d."},
-        "hz": {"type": "number", "description": "Longitudinal Zeeman field hz along z."},
-        "hx": {"type": "number", "description": "Transverse Zeeman field hx along x."},
+        "h111": {"type": "number"},
+        "B_cubic": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        "B_cryst": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        "g_ab": {"type": "number"},
+        "g_c": {"type": "number"},
+        "mu_b": {"type": "number"},
+        "t": {"type": "number"},
+        "t_perp": {"type": "number"},
+        "t_prime": {"type": "number"},
+        "U": {"type": "number"},
+        "V": {"type": "number"},
+        "V_prime": {"type": "number"},
+        "n_up": {"type": "integer"},
+        "n_down": {"type": "integer"},
+        "n_elec": {"type": "integer"},
+        "beta_bq": {"type": "number"},
+        "D_aniso": {"type": "number"},
+        "D": {"type": "number"},
+        "sz_target": {"type": "integer"},
+        "n_max": {"type": "integer"},
+        "n_bosons": {"type": "integer"},
+        "mu": {"type": "number"},
+        "V_hyb": {"type": "number"},
+        "eps_f": {"type": "number"},
+        "U_bath": {"type": "number"},
+        "hz_imp": {"type": "number"},
+        "vacancy_sites": {"type": "array", "items": {"type": "integer"}},
+        "impurity_site": {"type": "integer"},
+        "V_imp": {"type": "number"},
+        "J_K": {"type": "number"},
+        "J_H": {"type": "number"},
+        "U_c": {"type": "number"},
+        "t_f": {"type": "number"},
+        "two_sz": {"type": "integer"},
+        "spectral_eta": {"type": "number"},
+        "J_perp": {"type": "number"},
+        "V_perp": {"type": "number"},
+        "V_intra": {"type": "number"},
+        "delta_eps_inner": {"type": "number"},
+        "layer_potentials": {"type": "array", "items": {"type": "number"}},
+        "hz": {"type": "number"},
+        "hx": {"type": "number"},
     },
 }
 
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
-        "name": "list_models",
-        "description": "List all 15 supported quantum lattice model families (d = 2 spin-1/2, correlated fermions, Bilayer & Trilayer 2D Multilayer Hubbard / Hubbard-Heisenberg superconductors, Single-Impurity Anderson / Kondo models, 1D Kondo-Heisenberg Lattice & Periodic Anderson heavy-fermion models, d = 3 Spin-1 Haldane / AKLT chains, and d = n_max + 1 1D Bose-Hubbard / Bosonization chains), operator conventions, and native solver domains.",
+        "name": "equipoise_api",
+        "description": (
+            "Retrieve the Equipoise embedded Python kernel API, all 15 supported quantum lattice "
+            "model families, the KAME-style STM `Root()` / `Snapshot()` intermediate-state payload "
+            "reference, and scientific guardrail rules. Call this before writing `execute_code` scripts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "enum": ["all", "overview", "stm_snapshot", "models", "guardrails"],
+                    "default": "all",
+                }
+            },
+        },
+    },
+    {
+        "name": "execute_code",
+        "description": (
+            "Execute Python code synchronously in Equipoise's persistent embedded kernel. "
+            "Pre-imported globals: `eq` (`equipoise`), `np`, `SpinModelSpec`, `Root()`, `Snapshot()`, "
+            "`Transaction()`, `RunNode`, `sleep(sec)`, `mcp_checkpoint(msg)`. "
+            "Put a bare expression on the last line to return results (slice/summarize arrays in Python "
+            "to keep output compact). Captures stdout/stderr, open `matplotlib` PNG plots, and returned HTML/SVG reports."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "Python code to execute in the kernel."}},
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "execute_code_async",
+        "description": (
+            "Execute long-running Python code (parameter scans, multi-trial CAMPS/DMRG, 56-replica "
+            "Majorana QMC, custom multi-step loops) on a background kernel thread while keeping "
+            "`execute_code`, `tree`, `get_result`, and `stop_job` immediately responsive. "
+            "While running, read live Copy-on-Write intermediate states safely via `tree('active')` "
+            "or `execute_code('shot = Snapshot(Root()[\"active\"]); shot.table()')`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "Long-running Python code to run asynchronously."}},
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "get_result",
+        "description": (
+            "Check the status of an async job started with `execute_code_async`. "
+            "Returns compact JSON with `status` ('running', 'done', 'stopped', or 'error'), "
+            "`progress` (latest `mcp_checkpoint` string), and `snapshot` (live STM `RunSnapshot` summary)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "stop_job",
+        "description": (
+            "Request a cooperative stop of an async job (`execute_code_async`). "
+            "Sets both the Python `mcp_checkpoint` stop flag and the C++20 `kamestm` / Lanczos / DMRG / QMC "
+            "atomic stop flag, terminating cleanly while preserving partial `Snapshot` data."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "tree",
+        "description": (
+            "Non-blocking KAME-style indented STM tree view of `Snapshot(Root())` at `path` "
+            "(e.g. '', 'active', 'runs', 'runs/<run_id>', 'jobs', 'scratch'). "
+            "Safe to call even while synchronous cells or multi-core C++20 solvers are busy."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": ""},
+                "depth": {"type": "integer", "default": 2},
+            },
+        },
+    },
+    {
+        "name": "lab_status",
+        "description": "Check Equipoise laboratory status, C++20 `kamestm`/`kamepoolalloc` telemetry, active STM runs, and kernel/notebook state.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "notebook_status",
+        "description": (
+            "Overview of the bound `.ipynb` Jupyter notebook, kernel busy/idle state, running cell index, "
+            "and active async jobs. Always call before `notebook_edit`."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "notebook_read",
+        "description": "Read `.ipynb` notebook cells with 0-based indices (and optional trimmed outputs) for `notebook_edit`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": ""},
+                "with_outputs": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "notebook_edit",
+        "description": (
+            "Replace, insert, or delete a `.ipynb` notebook cell on disk (`mode`: 'replace', 'insert', or 'delete'; "
+            "`index = -1` appends on 'insert'). Never edit an actively executing cell; always relay `reload_notice` to the user."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": ""},
+                "index": {"type": "integer"},
+                "source": {"type": "string", "default": ""},
+                "mode": {"type": "string", "enum": ["replace", "insert", "delete"], "default": "replace"},
+                "cell_type": {"type": "string", "enum": ["code", "markdown"], "default": "code"},
+            },
+            "required": ["index"],
+        },
     },
     {
         "name": "analyze_model",
         "description": (
-            "Construct the model representation for model_spec and evaluate exact symbolic symmetries "
-            "(plaquette flux commutator ||[H, W_p]||_HS, spin-rotation [H, S_tot], Z2 / dihedral Z2xZ2 SPT symmetries, "
-            "AKLT integrability, time-reversal Theta, Kramers doublets, 4-sublattice Klein duality), finite-size geometry "
-            "warnings, and algebraic solver eligibility without exponential memory."
+            "Evaluate exact symbolic symmetries (`||[H, W_p]||_HS`, `[H, S_tot]`, SPT/integrability, time-reversal, "
+            "Klein duality), Hamiltonian convention preview, finite-size geometry warnings, and solver eligibility."
         ),
         "inputSchema": {
             "type": "object",
@@ -168,116 +377,30 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["model_spec"],
         },
     },
-    {
-        "name": "run_experiment",
-        "description": (
-            "Run an exact or variational calculation ('auto', 'ed', 'camps', 'mps', 'aklt_exact', 'free_majorana', "
-            "'majorana_qmc', or 'stabilizer'). Enforces algebraic/sign-problem/local-Hilbert-dim/RAM guardrails (returning "
-            "a structured refusal with exact symmetry evidence and alternatives if inapplicable) and "
-            "attaches a deterministic ValidationCertificate."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "model_spec": MODEL_SPEC_SCHEMA,
-                "solver": {"type": "string", "default": "auto"},
-                "temperature": {"type": "number", "default": 0.0},
-                "temperatures": {"type": "array", "items": {"type": "number"}},
-                "chi_max": {"type": "integer", "default": 24},
-                "n_sweeps": {"type": "integer", "default": 10},
-                "n_trials": {"type": "integer", "default": 2},
-                "compute_gap": {"type": "boolean", "default": True},
-                "compute_magic": {"type": "boolean", "default": False},
-                "seed": {"type": "integer", "default": 42},
-                "json_out": {"type": "string", "description": "Optional path to save full JSON record."},
-                "html_out": {"type": "string", "description": "Optional path to save standalone interactive HTML report."},
-            },
-            "required": ["model_spec"],
-        },
-    },
-    {
-        "name": "compare_solvers",
-        "description": (
-            "Run multiple solvers (e.g. ['ed', 'camps', 'mps']) head-to-head on the identical SpinModelSpec "
-            "and compute energy error |dE|/P, H^2 variance improvement, and Clifford entanglement reduction."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "model_spec": MODEL_SPEC_SCHEMA,
-                "solvers": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "default": ["ed", "camps", "mps"],
-                },
-                "chi_max": {"type": "integer", "default": 24},
-                "n_sweeps": {"type": "integer", "default": 10},
-                "n_trials": {"type": "integer", "default": 2},
-                "compute_gap": {"type": "boolean", "default": False},
-                "compute_magic": {"type": "boolean", "default": False},
-                "seed": {"type": "integer", "default": 42},
-                "json_out": {"type": "string"},
-                "html_out": {"type": "string"},
-            },
-            "required": ["model_spec"],
-        },
-    },
-    {
-        "name": "scan_parameter",
-        "description": (
-            "Sweep a 1D model parameter ('J', 'K', 'Gamma', 'J3', 'h111', 'Bx', 'Ba', 'Bc_star', etc.) across "
-            "values while tracking symbolic ||[H, W_p]||_HS alongside numerical observables and optional "
-            "standalone interactive HTML visualization."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "model_spec": MODEL_SPEC_SCHEMA,
-                "param_name": {"type": "string"},
-                "values": {"type": "array", "items": {"type": "number"}, "minItems": 2},
-                "solvers": {"type": "array", "items": {"type": "string"}, "default": ["auto"]},
-                "chi_max": {"type": "integer", "default": 24},
-                "n_sweeps": {"type": "integer", "default": 10},
-                "n_trials": {"type": "integer", "default": 2},
-                "compute_gap": {"type": "boolean", "default": True},
-                "compute_magic": {"type": "boolean", "default": False},
-                "seed": {"type": "integer", "default": 42},
-                "json_out": {"type": "string"},
-                "html_out": {"type": "string"},
-            },
-            "required": ["model_spec", "param_name", "values"],
-        },
-    },
-    {
-        "name": "start_async_job",
-        "description": "Launch a long-running 'run_experiment', 'compare_solvers', or 'scan_parameter' call in a background worker thread and return a job_id immediately.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["run_experiment", "compare_solvers", "scan_parameter"]},
-                "params": {"type": "object"},
-            },
-            "required": ["action", "params"],
-        },
-    },
-    {
-        "name": "get_job_status",
-        "description": "Poll or retrieve the result of an asynchronous job launched via start_async_job.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"job_id": {"type": "string"}},
-            "required": ["job_id"],
-        },
-    },
 ]
 
 
 class EquipoiseMcpDispatcher:
-    """In-process tool dispatcher & async job registry usable both in tests and over stdio JSON-RPC."""
+    """In-process KAME-style embedded-kernel, STM & declarative MCP dispatcher."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        workspace_dir: str | pathlib.Path | None = None,
+        notebook_path: str | pathlib.Path | None = None,
+        redirect_global_stdio: bool = False,
+        enable_zmq_kernel: bool = False,
+        zmq_connection_file: str | pathlib.Path | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self.kernel = EmbeddedLabKernel(
+            workspace_dir=workspace_dir,
+            notebook_path=notebook_path,
+            redirect_global_stdio=redirect_global_stdio,
+        )
+        if enable_zmq_kernel or os.environ.get("EQUIPOISE_ZMQ_KERNEL") == "1":
+            self.kernel.try_start_zmq_kernel(connection_file=zmq_connection_file)
 
     @staticmethod
     def _maybe_write_outputs(result: Dict[str, Any], args: Mapping[str, Any]) -> None:
@@ -297,8 +420,67 @@ class EquipoiseMcpDispatcher:
         if saved:
             result["saved_files"] = saved
 
-    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Dict[str, Any]:
+    def _build_api_payload(self, topic: str) -> Dict[str, Any]:
+        t = str(topic or "all").lower()
+        out: Dict[str, Any] = {"topic": t}
+        if t in ("all", "overview"):
+            out["overview"] = EQUIPOISE_API_REFERENCE["overview"]
+        if t in ("all", "stm_snapshot"):
+            out["stm_snapshot"] = EQUIPOISE_API_REFERENCE["stm_snapshot"]
+        if t in ("all", "guardrails"):
+            out["guardrails"] = EQUIPOISE_API_REFERENCE["guardrails"]
+        if t in ("all", "models"):
+            out["models"] = list_supported_models()
+        return out
+
+    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Any:
         args = dict(arguments or {})
+
+        # --- Primary KAME-style embedded kernel, STM & notebook tools ---
+        if name == "equipoise_api":
+            return self._build_api_payload(str(args.get("topic", "all")))
+
+        if name == "execute_code":
+            return self.kernel.execute_code(str(args["code"]))
+
+        if name == "execute_code_async":
+            return self.kernel.execute_code_async(str(args["code"]))
+
+        if name == "get_result":
+            return self.kernel.get_result(str(args["job_id"]))
+
+        if name == "stop_job":
+            return self.kernel.stop_job(str(args["job_id"]))
+
+        if name == "tree":
+            return {
+                "path": str(args.get("path", "")),
+                "depth": int(args.get("depth", 2)),
+                "tree": self.kernel.tree(path=str(args.get("path", "")), depth=int(args.get("depth", 2))),
+            }
+
+        if name == "lab_status":
+            return self.kernel.lab_status()
+
+        if name == "notebook_status":
+            return self.kernel.notebook_status()
+
+        if name == "notebook_read":
+            return self.kernel.notebook_read(
+                path=str(args.get("path", "")),
+                with_outputs=bool(args.get("with_outputs", False)),
+            )
+
+        if name == "notebook_edit":
+            return self.kernel.notebook_edit(
+                path=str(args.get("path", "")),
+                index=int(args["index"]),
+                source=str(args.get("source", "")),
+                mode=str(args.get("mode", "replace")),
+                cell_type=str(args.get("cell_type", "code")),
+            )
+
+        # --- Pre-flight & backward-compatible declarative tools ---
         if name == "list_models":
             return {"models": list_supported_models()}
 
@@ -318,6 +500,7 @@ class EquipoiseMcpDispatcher:
 
         if name == "run_experiment":
             spec = SpinModelSpec.from_dict(args["model_spec"])
+            r_node: RunNode | None = args.get("_run_node")
             res = run_experiment(
                 spec,
                 solver=str(args.get("solver", "auto")),
@@ -330,12 +513,14 @@ class EquipoiseMcpDispatcher:
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
                 allow_refusal_dict=True,
+                run_node=r_node,
             )
             self._maybe_write_outputs(res, args)
             return res
 
         if name == "compare_solvers":
             spec = SpinModelSpec.from_dict(args["model_spec"])
+            r_node = args.get("_run_node")
             res = compare_solvers(
                 spec,
                 solvers=list(args.get("solvers", ["ed", "camps", "mps"])),
@@ -345,12 +530,14 @@ class EquipoiseMcpDispatcher:
                 compute_gap=bool(args.get("compute_gap", False)),
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
+                run_node=r_node,
             )
             self._maybe_write_outputs(res, args)
             return res
 
         if name == "scan_parameter":
             spec = SpinModelSpec.from_dict(args["model_spec"])
+            r_node = args.get("_run_node")
             res = scan_parameter(
                 spec,
                 str(args["param_name"]),
@@ -362,6 +549,7 @@ class EquipoiseMcpDispatcher:
                 compute_gap=bool(args.get("compute_gap", True)),
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
+                run_node=r_node,
             )
             self._maybe_write_outputs(res, args)
             return res
@@ -373,8 +561,16 @@ class EquipoiseMcpDispatcher:
             sub_params = dict(args.get("params") or {})
             job_id = uuid.uuid4().hex[:12]
             t_start = time.time()
+            run_node = RunNode(f"run_{job_id}", action=action)
+            sub_params["_run_node"] = run_node
             with self._lock:
-                self._jobs[job_id] = {"job_id": job_id, "action": action, "status": "running", "started_at": t_start}
+                self._jobs[job_id] = {
+                    "job_id": job_id,
+                    "action": action,
+                    "status": "running",
+                    "started_at": t_start,
+                    "_run_node": run_node,
+                }
 
             def _worker() -> None:
                 try:
@@ -391,19 +587,54 @@ class EquipoiseMcpDispatcher:
 
             th = threading.Thread(target=_worker, daemon=True)
             th.start()
-            return {"job_id": job_id, "status": "running", "action": action}
+            return {"job_id": job_id, "status": "running", "action": action, "run_path": f"runs/{run_node.run_id}"}
 
         if name == "get_job_status":
             job_id = str(args["job_id"])
             with self._lock:
                 if job_id not in self._jobs:
                     raise KeyError(f"Unknown job_id {job_id!r}")
-                rec = dict(self._jobs[job_id])
-            if rec["status"] == "running":
-                rec["elapsed_s"] = round(time.time() - float(rec["started_at"]), 3)
-            return rec
+                raw_rec = dict(self._jobs[job_id])
+            r_node = raw_rec.pop("_run_node", None)
+            if raw_rec["status"] == "running":
+                raw_rec["elapsed_s"] = round(time.time() - float(raw_rec["started_at"]), 3)
+            if isinstance(r_node, RunNode):
+                raw_rec["snapshot"] = r_node.take_snapshot().summary()
+            return raw_rec
 
         raise ValueError(f"Unknown MCP tool {name!r}")
+
+    @staticmethod
+    def _format_execute_code_mcp_content(payload: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
+        content: List[Dict[str, Any]] = []
+        text_parts: List[str] = []
+        if payload.get("stdout"):
+            text_parts.append(str(payload["stdout"]).rstrip("\n"))
+        if payload.get("stderr"):
+            text_parts.append(f"[stderr]\n{str(payload['stderr']).rstrip()}")
+        if payload.get("result") is not None:
+            text_parts.append(str(payload["result"]))
+        if payload.get("error"):
+            text_parts.append(str(payload["error"]).rstrip())
+        if text_parts:
+            content.append({"type": "text", "text": "\n".join(text_parts)})
+
+        for plot in payload.get("plots") or []:
+            mime = plot.get("mimeType", "")
+            if mime == "image/png" and plot.get("data"):
+                content.append({"type": "image", "data": plot["data"], "mimeType": "image/png"})
+                content.append({"type": "text", "text": f"Saved plot: {plot.get('path')}"})
+            else:
+                content.append(
+                    {
+                        "type": "text",
+                        "text": f"Saved {mime} ({plot.get('bytes', 0)} bytes): {plot.get('path')}",
+                    }
+                )
+
+        if not content:
+            content.append({"type": "text", "text": f"(executed cell [{payload.get('execution_count')}], no output)"})
+        return content, not bool(payload.get("ok", True))
 
     def handle_jsonrpc(self, msg: Mapping[str, Any]) -> Dict[str, Any] | None:
         """Handles a single JSON-RPC 2.0 message; returns `None` for notifications (no `id`)."""
@@ -424,6 +655,7 @@ class EquipoiseMcpDispatcher:
                     "protocolVersion": client_proto,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "equipoise-spin-lab", "version": __version__},
+                    "instructions": EQUIPOISE_MCP_INSTRUCTIONS,
                 },
             }
 
@@ -439,6 +671,19 @@ class EquipoiseMcpDispatcher:
             t_args = params.get("arguments") or {}
             try:
                 payload = self.call_tool(t_name, t_args)
+                if t_name == "execute_code" and isinstance(payload, Mapping):
+                    content_blocks, is_err = self._format_execute_code_mcp_content(payload)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {"content": content_blocks, "isError": is_err},
+                    }
+                if t_name == "tree" and isinstance(payload, Mapping) and "tree" in payload:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {"content": [{"type": "text", "text": str(payload["tree"])}], "isError": False},
+                    }
                 is_err = bool(isinstance(payload, dict) and payload.get("eligible") is False)
                 return {
                     "jsonrpc": "2.0",
@@ -466,15 +711,30 @@ class EquipoiseMcpDispatcher:
         }
 
 
-def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -> None:
+def serve_stdio(
+    stdin: BinaryIO | None = None,
+    stdout: BinaryIO | None = None,
+    *,
+    workspace_dir: str | pathlib.Path | None = None,
+    notebook_path: str | pathlib.Path | None = None,
+    enable_zmq_kernel: bool = False,
+    zmq_connection_file: str | pathlib.Path | None = None,
+) -> None:
     """
     Runs the MCP JSON-RPC 2.0 server loop over `stdin`/`stdout`, auto-detecting either:
       - Newline-delimited JSON-RPC 2.0 (`{...}\\n`, standard MCP 2024-11-05 / 2025-03-26 stdio), or
       - `Content-Length: N\\r\\n\\r\\n{...}` header-framed JSON-RPC 2.0.
     """
+    using_real_stdio = stdin is None and stdout is None
     inp = stdin if stdin is not None else sys.stdin.buffer
     out = stdout if stdout is not None else sys.stdout.buffer
-    dispatcher = EquipoiseMcpDispatcher()
+    dispatcher = EquipoiseMcpDispatcher(
+        workspace_dir=workspace_dir,
+        notebook_path=notebook_path,
+        redirect_global_stdio=using_real_stdio,
+        enable_zmq_kernel=enable_zmq_kernel,
+        zmq_connection_file=zmq_connection_file,
+    )
     use_content_length: bool | None = None
 
     while True:
@@ -488,7 +748,6 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None) -
         if stripped.lower().startswith(b"content-length:"):
             use_content_length = True
             length = int(stripped.split(b":", 1)[1].strip())
-            # Consume remaining header lines until blank line
             while True:
                 hline = inp.readline()
                 if not hline or hline in (b"\r\n", b"\n"):

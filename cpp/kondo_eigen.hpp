@@ -228,7 +228,11 @@ inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_low
     double prev_e1 = std::numeric_limits<double>::infinity();
     int k_used = m_steps;
 
+    auto run_h_lanczos = current_thread_run_handle();
     for (int j = 0; j < m_steps; ++j) {
+        if ((j & 3) == 0 && run_h_lanczos) {
+            run_h_lanczos->check_or_throw_stopped();
+        }
         matvec(V.col(j), w);
         if (j > 0) {
             w.noalias() -= betas[static_cast<size_t>(j - 1)] * V.col(j - 1);
@@ -273,6 +277,9 @@ inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_low
             const double ce1 = (k_req >= 2 && j + 1 >= 2) ? ts.eigenvalues()(1) : ce0;
             const double r0 = bj * std::abs(ts.eigenvectors()(j, 0));
             const double r1 = (k_req >= 2 && j + 1 >= 2) ? (bj * std::abs(ts.eigenvectors()(j, 1))) : 0.0;
+            if (run_h_lanczos) {
+                run_h_lanczos->publish_krylov_iter("krylov_lanczos", dim64, j + 1, m_steps, ce0, 1.0, std::max(r0, r1));
+            }
             if ((std::max(r0, r1) < tol && std::abs(ce0 - prev_e0) < tol && std::abs(ce1 - prev_e1) < tol) ||
                 j == m_steps - 1) {
                 k_used = j + 1;
@@ -637,13 +644,22 @@ public:
         }
         const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
-        std::atomic<int> done_tasks{0};
+        auto done_tasks = std::make_shared<std::atomic<int>>(0);
+        auto run_h = current_thread_run_handle();
+        const int total_coop_tasks = (n_pts >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_pts - 1)) : 0;
+        const int grand_total = total_tasks + total_coop_tasks;
+        if (run_h) {
+            run_h->attach_camps_scan(param_name, values, static_cast<double>(3 * n_sites), stm_nodes, grand_total);
+            run_h->set_scan_phase("phase1_independent_trials", 0, done_tasks, grand_total);
+        }
 
         auto phase1 = [&]() {
+            StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
             Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-            while (done_tasks.load(std::memory_order_acquire) < total_tasks) {
+            while (!(run_h && run_h->stop_requested()) && done_tasks->load(std::memory_order_acquire) < total_tasks) {
                 const uint64_t tok = task_q->atomicPopAny();
                 if (tok == 0ULL) {
+                    if (run_h && run_h->stop_requested()) break;
                     pause4spin();
                     std::this_thread::yield();
                     continue;
@@ -657,6 +673,12 @@ public:
                     seed + 1009ULL * static_cast<uint64_t>(tr) + 7919ULL * static_cast<uint64_t>(i),
                     nullptr, cand.get(), false
                 );
+                cand->physical_energy = cand->obs.energy;
+                cand->half_cut_entropy = cand->obs.half_cut_entropy;
+                cand->max_entropy = cand->obs.mps_max_entropy;
+                cand->max_bond_dim_used = cand->obs.max_bond_dim_used;
+                cand->disentangle_moves = cand->obs.disentangle_moves;
+                if (run_h && run_h->stop_requested()) break;
                 stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                     auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                     if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -664,7 +686,7 @@ public:
                     pl.generation += 1;
                     return true;
                 });
-                done_tasks.fetch_add(1, std::memory_order_release);
+                done_tasks->fetch_add(1, std::memory_order_release);
             }
         };
         {
@@ -673,6 +695,7 @@ public:
             phase1();
             for (auto& th : pool) th.join();
         }
+        if (run_h) run_h->check_or_throw_stopped();
 
         if (n_pts >= 2 && coop_rounds > 0) {
             const int warm_sweeps = std::max(3, n_sweeps / 2);
@@ -685,13 +708,18 @@ public:
                 const int ccnt = static_cast<int>(ctoks.size());
                 auto cq = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
                 for (uint64_t ct : ctoks) cq->push(ct);
-                std::atomic<int> done_c{0};
+                auto done_c = std::make_shared<std::atomic<int>>(0);
+                if (run_h) {
+                    run_h->set_scan_phase("phase2_cooperative_stm", total_tasks + rd * ccnt, done_c, grand_total);
+                }
                 const int nwc = std::min(ccnt, static_cast<int>(std::min(hw, 24U)));
                 auto cworker = [&]() {
+                    StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
                     Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-                    while (done_c.load(std::memory_order_acquire) < ccnt) {
+                    while (!(run_h && run_h->stop_requested()) && done_c->load(std::memory_order_acquire) < ccnt) {
                         const uint64_t tok = cq->atomicPopAny();
                         if (tok == 0ULL) {
+                            if (run_h && run_h->stop_requested()) break;
                             pause4spin();
                             std::this_thread::yield();
                             continue;
@@ -712,6 +740,12 @@ public:
                                 seed ^ (0xBF58476D1CE4E5B9ULL * static_cast<uint64_t>(rd * 4096 + i * 31 + nb + 1)),
                                 nb_st, cand.get(), false
                             );
+                            cand->physical_energy = cand->obs.energy;
+                            cand->half_cut_entropy = cand->obs.half_cut_entropy;
+                            cand->max_entropy = cand->obs.mps_max_entropy;
+                            cand->max_bond_dim_used = cand->obs.max_bond_dim_used;
+                            cand->disentangle_moves = cand->obs.disentangle_moves;
+                            if (run_h && run_h->stop_requested()) break;
                             stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                                 auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                                 if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -721,13 +755,14 @@ public:
                                 return true;
                             });
                         }
-                        done_c.fetch_add(1, std::memory_order_release);
+                        done_c->fetch_add(1, std::memory_order_release);
                     }
                 };
                 std::vector<std::thread> pool;
                 for (int w = 1; w < nwc; ++w) pool.emplace_back(cworker);
                 cworker();
                 for (auto& th : pool) th.join();
+                if (run_h) run_h->check_or_throw_stopped();
             }
         }
 
@@ -2453,12 +2488,25 @@ public:
 
         const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
-        std::atomic<int> done_tasks{0};
+        auto done_tasks = std::make_shared<std::atomic<int>>(0);
+        auto run_h = current_thread_run_handle();
+        const int total_coop_tasks = (n_pts >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_pts - 1)) : 0;
+        const int grand_total = total_tasks + total_coop_tasks;
+        if (run_h) {
+            run_h->attach_camps_scan(param_name, values, static_cast<double>(4 * n_sites), stm_nodes, grand_total);
+            run_h->set_scan_phase("phase1_independent_trials", 0, done_tasks, grand_total);
+        }
         auto phase1 = [&]() {
+            StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
             Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-            while (done_tasks.load(std::memory_order_acquire) < total_tasks) {
+            while (!(run_h && run_h->stop_requested()) && done_tasks->load(std::memory_order_acquire) < total_tasks) {
                 const uint64_t tok = task_q->atomicPopAny();
-                if (tok == 0ULL) { pause4spin(); std::this_thread::yield(); continue; }
+                if (tok == 0ULL) {
+                    if (run_h && run_h->stop_requested()) break;
+                    pause4spin();
+                    std::this_thread::yield();
+                    continue;
+                }
                 const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
                 const int tr = static_cast<int>(tok & 0xFFFFULL);
                 const auto& it = items[static_cast<size_t>(i)];
@@ -2468,6 +2516,12 @@ public:
                     seed + 1009ULL * static_cast<uint64_t>(tr) + 7919ULL * static_cast<uint64_t>(i),
                     nullptr, cand.get(), false
                 );
+                cand->physical_energy = cand->obs.energy;
+                cand->half_cut_entropy = cand->obs.half_cut_entropy;
+                cand->max_entropy = cand->obs.mps_max_entropy;
+                cand->max_bond_dim_used = cand->obs.max_bond_dim_used;
+                cand->disentangle_moves = cand->obs.disentangle_moves;
+                if (run_h && run_h->stop_requested()) break;
                 stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                     auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                     if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -2475,7 +2529,7 @@ public:
                     pl.generation += 1;
                     return true;
                 });
-                done_tasks.fetch_add(1, std::memory_order_release);
+                done_tasks->fetch_add(1, std::memory_order_release);
             }
         };
         {
@@ -2484,6 +2538,7 @@ public:
             phase1();
             for (auto& th : pool) th.join();
         }
+        if (run_h) run_h->check_or_throw_stopped();
 
         if (n_pts >= 2 && coop_rounds > 0) {
             const int warm_sweeps = std::max(3, n_sweeps / 2);
@@ -2496,13 +2551,22 @@ public:
                 const int ccnt = static_cast<int>(ctoks.size());
                 auto cq = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
                 for (uint64_t ct : ctoks) cq->push(ct);
-                std::atomic<int> done_c{0};
+                auto done_c = std::make_shared<std::atomic<int>>(0);
+                if (run_h) {
+                    run_h->set_scan_phase("phase2_cooperative_stm", total_tasks + rd * ccnt, done_c, grand_total);
+                }
                 const int nwc = std::min(ccnt, static_cast<int>(std::min(hw, 24U)));
                 auto cworker = [&]() {
+                    StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
                     Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
-                    while (done_c.load(std::memory_order_acquire) < ccnt) {
+                    while (!(run_h && run_h->stop_requested()) && done_c->load(std::memory_order_acquire) < ccnt) {
                         const uint64_t tok = cq->atomicPopAny();
-                        if (tok == 0ULL) { pause4spin(); std::this_thread::yield(); continue; }
+                        if (tok == 0ULL) {
+                            if (run_h && run_h->stop_requested()) break;
+                            pause4spin();
+                            std::this_thread::yield();
+                            continue;
+                        }
                         const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
                         const int nb = static_cast<int>(tok & 0xFFFFULL);
                         local_shared_ptr<CampsStmIncumbentBase> nb_base;
@@ -2516,6 +2580,12 @@ public:
                                 seed ^ (0xBF58476D1CE4E5B9ULL * static_cast<uint64_t>(rd * 4096 + i * 31 + nb + 1)),
                                 nb_st, cand.get(), false
                             );
+                            cand->physical_energy = cand->obs.energy;
+                            cand->half_cut_entropy = cand->obs.half_cut_entropy;
+                            cand->max_entropy = cand->obs.mps_max_entropy;
+                            cand->max_bond_dim_used = cand->obs.max_bond_dim_used;
+                            cand->disentangle_moves = cand->obs.disentangle_moves;
+                            if (run_h && run_h->stop_requested()) break;
                             stm_nodes[static_cast<size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                                 auto& pl = txn[*stm_nodes[static_cast<size_t>(i)]];
                                 if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1e-12) return false;
@@ -2525,13 +2595,14 @@ public:
                                 return true;
                             });
                         }
-                        done_c.fetch_add(1, std::memory_order_release);
+                        done_c->fetch_add(1, std::memory_order_release);
                     }
                 };
                 std::vector<std::thread> pool;
                 for (int w = 1; w < nwc; ++w) pool.emplace_back(cworker);
                 cworker();
                 for (auto& th : pool) th.join();
+                if (run_h) run_h->check_or_throw_stopped();
             }
         }
 

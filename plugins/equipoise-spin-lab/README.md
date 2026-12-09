@@ -1,7 +1,7 @@
 # Equipoise Quantum Spin Lab — Antigravity / MCP Plugin
 
 This plugin bundles:
-- **`mcp_config.json` + `scripts/mcp_entry.py`**: Zero-dependency `stdio` MCP JSON-RPC 2.0 server (`equipoise_spin_lab`) exposing `list_models`, `analyze_model`, `estimate_resources`, `run_experiment`, `compare_solvers`, `scan_parameter`, `start_async_job`, and `get_job_status`.
+- **`mcp_config.json` + `scripts/mcp_entry.py`**: Zero-dependency `stdio` MCP JSON-RPC 2.0 server (`equipoise_spin_lab`) hosting a KAME-style embedded interactive Python kernel, Copy-on-Write STM `Root()` / `Snapshot()` intermediate-state tree (`equipoise_api`, `execute_code`, `execute_code_async`, `get_result`, `stop_job`, `tree`, `lab_status`), `.ipynb` Jupyter notebook tools (`notebook_status`, `notebook_read`, `notebook_edit`), and pre-flight algebraic symmetry/resource tools (`analyze_model`, `estimate_resources`).
 - **`skills/equipoise_spin_lab/SKILL.md`**: Structured 4-stage scientific investigation workflow (`analyze` -> `estimate` -> `run/compare/scan` -> `ValidationCertificate` audit).
 - **`rules/AGENTS.md`**: Always-on scientific guardrails separating exact algebraic symmetries, numerical error bars (`sigma_H^2 / P^2`), and finite-size boundary effects.
 
