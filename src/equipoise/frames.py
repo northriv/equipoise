@@ -679,6 +679,23 @@ class CliffordFrame(UnitaryFrame):
         return apply_clifford_gates_statevector(vec, self._p, self.gates, inverse=False)
 
 
+def _eigh_canonical(mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    `np.linalg.eigh` with deterministic eigenvector column sign fixing (first entry with
+    `|v_r| >= 0.5 * max(|v|)` set `> 0`) so OpenBLAS and Apple Accelerate yield identical frames.
+    """
+    ew, vecs = np.linalg.eigh(mat)
+    vecs = vecs.copy()
+    for c in range(vecs.shape[1]):
+        col = vecs[:, c]
+        thresh = 0.5 * float(np.max(np.abs(col)))
+        piv_rows = np.flatnonzero(np.abs(col) >= max(1.0e-15, thresh))
+        r0 = int(piv_rows[0]) if piv_rows.size > 0 else int(np.argmax(np.abs(col)))
+        if float(np.real(col[r0])) < 0.0:
+            vecs[:, c] = -col
+    return ew, vecs
+
+
 def _orbital_unitary_to_majorana_so2p(u_orb: np.ndarray) -> np.ndarray:
     """
     Embeds `u in U(P)` (`U_G^dag c_p^dag U_G = sum_q u_{pq}^* d_q^dag`, `U_G^dag c_p U_G = sum_q u_{pq} d_q`)
@@ -849,7 +866,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
                             t_eff = mm.t_perp + 0.75 * mm.J_perp * float(d_rhf[s_idx, s_nxt])
                             h_rung[ell, ell + 1] = -t_eff
                             h_rung[ell + 1, ell] = -t_eff
-                    _, v_loc = np.linalg.eigh(h_rung)
+                    _, v_loc = _eigh_canonical(h_rung)
                     modes = [mm.mode_index(col * lz + ell, spin_s) for ell in range(lz)]
                     u_full[np.ix_(modes, modes)] = v_loc
                     for b_i, mq in enumerate(modes):
@@ -871,7 +888,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
             if fm.periodic_y and ly > 2:
                 h_rung[0, ly - 1] -= fm.t_perp
                 h_rung[ly - 1, 0] -= fm.t_perp
-            _, v_loc = np.linalg.eigh(h_rung)
+            _, v_loc = _eigh_canonical(h_rung)
             band_slots_2d: List[Tuple[int, int, int]] = []
             for x in range(lx):
                 for spin_s in (0, 1):
@@ -895,7 +912,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
                     ec = -pm.hz * sz_sgn
                     ef = pm.eps_f - pm.hz * sz_sgn + pm.U * float(d_other[2 * i + 1, 2 * i + 1])
                     h_cell = np.array([[ec, -pm.V_hyb], [-pm.V_hyb, ef]], dtype=np.float64)
-                    _, v_loc = np.linalg.eigh(h_cell)
+                    _, v_loc = _eigh_canonical(h_cell)
                     modes = [4 * i + spin_s, 4 * i + 2 + spin_s]
                     u_full[np.ix_(modes, modes)] = v_loc
                     for b_i, mq in enumerate(modes):
@@ -912,7 +929,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
                 u_full = np.eye(fm.P, dtype=np.complex128)
                 for i in range(0, fm.n_sites - 1, 2):
                     sub = h1_u[i : i + 2, i : i + 2]
-                    _, v_loc = np.linalg.eigh(sub)
+                    _, v_loc = _eigh_canonical(sub)
                     u_full[i : i + 2, i : i + 2] = v_loc
                 return cls.from_orbital_unitary(u_full, name=lbl)
             n_orb = h1_u.shape[0]
@@ -923,7 +940,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
                     if fam == "anderson_impurity_1d" and i == 0:
                         im = sp.to_impurity_model()
                         sub[0, 0] += im.U * float(d_other[0, 0])
-                    _, v_loc = np.linalg.eigh(sub)
+                    _, v_loc = _eigh_canonical(sub)
                     modes = [2 * i + spin_s, 2 * (i + 1) + spin_s]
                     u_full[np.ix_(modes, modes)] = v_loc
             return cls.from_orbital_unitary(u_full, name=lbl)
@@ -1507,11 +1524,11 @@ def _build_global_orbital_unitary(
     )
     fam = spec.family
     if fam == "tv_chain_1d":
-        _, c_orb = np.linalg.eigh(0.5 * (f_u + f_u.T))
+        _, c_orb = _eigh_canonical(0.5 * (f_u + f_u.T))
         return c_orb.astype(np.complex128)
 
-    _, cu = np.linalg.eigh(0.5 * (f_u + f_u.T))
-    _, cd = np.linalg.eigh(0.5 * (f_d + f_d.T))
+    _, cu = _eigh_canonical(0.5 * (f_u + f_u.T))
+    _, cd = _eigh_canonical(0.5 * (f_d + f_d.T))
     n_orb = cu.shape[0]
     p = 2 * n_orb
     u_full = np.zeros((p, p), dtype=np.complex128)

@@ -77,16 +77,29 @@ DIPOLE_T_ANG3_PER_MUB: float = 0.92740100783
 
 @dataclass(frozen=True)
 class NuclearIsotope:
+    """
+    NMR-active nuclear isotope metadata.
+
+    Note on chemical-shift reference origin (`gamma_MHz_per_T`):
+      Values in `NUCLEAR_ISOTOPES` follow the **IUPAC 2001 frequency-ratio `Xi` standard reference
+      compound** convention (`gamma_ref / (2 pi) = (Xi / 100%) * gamma_{1H, TMS} / (2 pi)` [MHz / T];
+      R. K. Harris et al., Pure Appl. Chem. 73, 1795 (2001)), so `K = 0` corresponds directly to
+      the experimental IUPAC reference compound used in condensed-matter Knight-shift measurements.
+      For heavy `4d`/`5d`/actinide nuclei (`195Pt`, `207Pb`, `59Co`, `205Tl`, `235U`, etc.), this
+      chemically referenced `gamma_ref` differs by the diamagnetic/Ramsey chemical shielding of the
+      reference compound (`~0.3%–1.7%`) from bare vacuum nuclear magnetic-moment tables.
+    """
+
     symbol: str
     spin: float
-    gamma_MHz_per_T: float  # signed gyromagnetic ratio nu_L / B = |gamma| [MHz / T]
+    gamma_MHz_per_T: float  # signed IUPAC Xi-referenced gyromagnetic ratio nu_ref / B0 [MHz / T]
     quadrupole_barn: float  # electric quadrupole moment Q [10^-28 m^2 = barn]
     natural_abundance: float  # fraction in [0, 1]
 
 
-# Complete 118-isotope NMR reference table derived from IUPAC Recommendations 2001 & CODATA 2002
-# (compiled by T. Ohama, Chiba University; Q converted from 10^-30 m^2 = fm^2 to barn = 10^-28 m^2,
-# and natural abundance converted from % to fraction in [0, 1]).
+# Complete 118-isotope NMR reference table derived from IUPAC Recommendations 2001 (frequency
+# ratios Xi relative to 1H TMS -> shift origin K = 0 at each IUPAC standard reference compound)
+# & CODATA 2002 (compiled by T. Ohama, Chiba University; Q in barn = 10^-28 m^2, abundance in [0, 1]).
 NUCLEAR_ISOTOPES: Dict[str, NuclearIsotope] = {
     "1H": NuclearIsotope("1H", 0.5, 42.5763875, 0.0, 0.999885),
     "2H": NuclearIsotope("2H", 1.0, 6.5357348, 0.00286, 0.000115),
@@ -1209,6 +1222,11 @@ class NMRProbe:
     """
     Convenience experimental `NMR` / `NQR` forward-probe wrapper around `LocalSpinResonanceSystem`
     and `NUCLEAR_ISOTOPES`.
+
+    Note: `self.isotope.gamma_MHz_per_T` uses the IUPAC 2001 `Xi` reference-compound frequency ratio,
+    so Knight shifts `K` are defined relative to the IUPAC standard reference compound (`K = 0` at
+    `nu_ref = |gamma_MHz_per_T| * B_0`; pass a custom `LocalSpinResonanceSystem` if comparing against
+    bare-vacuum nuclear magnetic moments on heavy nuclei).
     """
 
     def __init__(
