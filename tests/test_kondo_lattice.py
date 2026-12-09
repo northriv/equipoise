@@ -236,7 +236,13 @@ class TestKondoLatticeAndPeriodicAnderson(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(
+                    [str(Path(__file__).resolve().parents[1] / "src")]
+                    + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
+                ),
+            },
         )
         cli_out = json.loads(proc.stdout)
         self.assertEqual(cli_out["spec"]["family"], "kondo_lattice_1d")
