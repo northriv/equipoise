@@ -1071,6 +1071,93 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(sq_end["kind"], "qmc_parallel_tempering")
         self.assertEqual(len(sq_end["temperatures"]), 12)
 
+    def test_cpp20_purification_metts_barthel_dynamics_and_stm(self):
+        import threading
+        from equipoise import (
+            SpinModelSpec,
+            exact_lehmann_dynamical_spin_correlations,
+            run_finite_t_spin_dynamics,
+            run_metts_thermodynamics,
+            run_purification_thermodynamics,
+        )
+        from equipoise.stm import JobStoppedError, Root, RunNode, Snapshot, bind_run
+
+        # 1. C++20 vs Python machine-precision parity on 1D U(1) Hauschild & 2D U(4) Hauschild Purification
+        sp1d = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=8, J=1.2, boundary="open")
+        temps = [30.0, 10.0, 4.0]
+        p_cpp = run_purification_thermodynamics(sp1d, temps, chi_max=16, ancilla_gauge="hauschild_u1", use_cpp=True)
+        p_py = run_purification_thermodynamics(sp1d, temps, chi_max=16, ancilla_gauge="hauschild_u1", use_cpp=False)
+        self.assertEqual(p_cpp.backend_used, "cpp20_kamestm")
+        self.assertEqual(p_py.backend_used, "python")
+        self.assertTrue(np.allclose(p_cpp.internal_energy_per_site_meV, p_py.internal_energy_per_site_meV, atol=1e-10))
+        self.assertTrue(np.allclose(p_cpp.chi_iso_emu_per_mol, p_py.chi_iso_emu_per_mol, atol=1e-10))
+        self.assertTrue(np.allclose(p_cpp.entropy_J_per_mol_K, p_py.entropy_J_per_mol_K, atol=1e-9))
+
+        sp2d = SpinModelSpec(family="jkgamma_j3", l1=2, l2=2, boundary="torus", J=-0.5, K=-3.0, Gamma=1.2)
+        p2_cpp = run_purification_thermodynamics(sp2d, [50.0, 18.0], chi_max=16, ancilla_gauge="hauschild_u4", use_cpp=True)
+        p2_py = run_purification_thermodynamics(sp2d, [50.0, 18.0], chi_max=16, ancilla_gauge="hauschild_u4", use_cpp=False)
+        self.assertEqual(p2_cpp.backend_used, "cpp20_kamestm")
+        self.assertTrue(np.allclose(p2_cpp.internal_energy_per_site_meV, p2_py.internal_energy_per_site_meV, atol=1e-10))
+        self.assertTrue(np.allclose(p2_cpp.chi_iso_emu_per_mol, p2_py.chi_iso_emu_per_mol, atol=1e-10))
+
+        # 2. C++20 vs Python seed-identical parity on Spin-1 METTS (d = 3 Wootters-Fields MUB collapse + CRN Kubo)
+        sp_s1 = SpinModelSpec(family="spin1_haldane_chain", n_sites=4, J=1.0, D=1.2, boundary="open")
+        m_cpp = run_metts_thermodynamics(sp_s1, [20.0, 8.0], chi_max=12, n_samples=10, n_warmup=2, seed=19, use_cpp=True)
+        m_py = run_metts_thermodynamics(sp_s1, [20.0, 8.0], chi_max=12, n_samples=10, n_warmup=2, seed=19, use_cpp=False)
+        self.assertEqual(m_cpp.backend_used, "cpp20_kamestm")
+        self.assertTrue(np.allclose(m_cpp.internal_energy_per_site_meV, m_py.internal_energy_per_site_meV, atol=1e-10))
+        self.assertTrue(np.allclose(m_cpp.chi_iso_emu_per_mol, m_py.chi_iso_emu_per_mol, atol=1e-10))
+
+        # 3. C++20 parallel Barthel real-time TFD dynamics vs Python & exact Lehmann + SI NMR 1/T1
+        sp_dyn = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=5, J=1.4, hz=0.2, boundary="open")
+        w_grid = np.linspace(-8.0, 8.0, 161)
+        ex_d = exact_lehmann_dynamical_spin_correlations(
+            sp_dyn, [35.0, 12.0], omegas_meV=w_grid, t_max_meV_inv=4.0, dt_meV_inv=0.08,
+            source_sites="all", nmr_isotope="63Cu", hyperfine_T_per_muB=2.0
+        )
+        d_cpp = run_finite_t_spin_dynamics(
+            sp_dyn, [35.0, 12.0], method="barthel_tfd", omegas_meV=w_grid, t_max_meV_inv=4.0, dt_meV_inv=0.08,
+            chi_cool=24, chi_dyn=32, source_sites="all", nmr_isotope="63Cu", hyperfine_T_per_muB=2.0, use_cpp=True
+        )
+        d_py = run_finite_t_spin_dynamics(
+            sp_dyn, [35.0, 12.0], method="barthel_tfd", omegas_meV=w_grid, t_max_meV_inv=4.0, dt_meV_inv=0.08,
+            chi_cool=24, chi_dyn=32, source_sites="all", nmr_isotope="63Cu", hyperfine_T_per_muB=2.0, use_cpp=False
+        )
+        self.assertEqual(d_cpp.backend_used, "cpp20_kamestm")
+        self.assertTrue(np.allclose(d_cpp.wightman_spacetime, d_py.wightman_spacetime, atol=2e-3))
+        self.assertTrue(np.allclose(d_cpp.wightman_spacetime, ex_d.wightman_spacetime, atol=5e-3))
+        self.assertTrue(np.allclose(d_cpp.nmr_inv_t1_s_inv, ex_d.nmr_inv_t1_s_inv, rtol=5e-3))
+
+        shot_done = Snapshot(Root()["active"])
+        self.assertEqual(shot_done.kind, "finite_temperature_dynamics")
+        self.assertFalse(shot_done.provisional)
+        self.assertTrue(np.all(np.isfinite(shot_done.nmr_inv_t1_s_inv)))
+
+        # 4. Cooperative mid-run stop_job propagation into C++20 Purification worker threads
+        stopped_ok = []
+
+        def _purif_worker():
+            try:
+                sp_big = SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", K=-5.0, Gamma=2.0)
+                run_purification_thermodynamics(sp_big, [40.0, 15.0, 5.0, 2.0], chi_max=28, use_cpp=True)
+            except JobStoppedError:
+                stopped_ok.append(True)
+
+        th_p = threading.Thread(target=_purif_worker)
+        th_p.start()
+        t_start = time.time()
+        while th_p.is_alive() and time.time() - t_start < 10.0:
+            s_mid = Snapshot(Root()["active"])
+            if s_mid.kind == "finite_temperature" and s_mid.solver == "purification" and s_mid.status == "running":
+                self.assertTrue(s_mid.provisional)
+                Root().active_run.request_stop()
+                break
+            time.sleep(0.005)
+        th_p.join(timeout=10.0)
+        self.assertFalse(th_p.is_alive())
+        self.assertTrue(bool(stopped_ok))
+        self.assertEqual(Snapshot(Root()["active"]).status, "stopped")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

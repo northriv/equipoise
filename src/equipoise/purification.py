@@ -70,6 +70,7 @@ from .frames import IdentityFrame, UnitaryFrame, resolve_named_frame
 from .lab import SpinModelSpec, build_pauli_hamiltonian
 from .single_ion import spin_matrices
 from .spin1 import LocalHilbertSpace, LocalOperatorMPO
+from .stm import RunNode, scoped_solver_run, stm_check_stopped
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
@@ -77,6 +78,11 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
 )
+
+try:
+    import equipoise_cpp as _cpp  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - pure-Python fallback
+    _cpp = None
 
 
 # ============================================================================
@@ -1541,6 +1547,7 @@ class PurificationResult:
     kubo_axes_methods: Tuple[str, str, str]
     kubo_linearity_max_rel_diff: float | None
     wall_time_s: float
+    backend_used: str = "python"
 
     @property
     def method_used(self) -> str:
@@ -1549,6 +1556,7 @@ class PurificationResult:
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
             "method_used": "purification",
+            "backend_used": self.backend_used,
             "evolver_used": self.evolver_used,
             "ancilla_gauge": self.ancilla_gauge,
             "physical_frame_name": self.physical_frame_name,
@@ -1579,6 +1587,35 @@ class PurificationResult:
         }
 
 
+def _ext_to_cpp_ham_dict(
+    ext: _ExtractedPhysicalHamiltonian,
+    *,
+    include_bond_hs: bool,
+) -> Dict[str, Any]:
+    """Serializes `_ExtractedPhysicalHamiltonian` into C-contiguous arrays for `equipoise_cpp`."""
+    return {
+        "num_sites": int(ext.num_sites),
+        "d": int(ext.local_space.dim),
+        "const_shift_meV": float(ext.const_shift_meV),
+        "energy_scale_typical_meV": float(ext.energy_scale_typical_meV),
+        "bond_hs": (_build_nn_bond_hamiltonians(ext) if include_bond_hs else None),
+        "mpo_tensors": [np.ascontiguousarray(w, dtype=np.complex128) for w in ext.mpo_meV.tensors],
+        "mag_site_ops": [
+            [np.ascontiguousarray(m, dtype=np.complex128) for m in ext.mag_site_ops_muB[a]]
+            for a in range(3)
+        ],
+        "mag_mpos": [
+            (
+                [np.ascontiguousarray(w, dtype=np.complex128) for w in ext.mag_mpos_muB[a].tensors]
+                if ext.mag_mpos_muB[a] is not None
+                else None
+            )
+            for a in range(3)
+        ],
+        "mag_commutes": [bool(x) for x in ext.mag_commutes_with_h],
+    }
+
+
 def _cool_single_trajectory(
     ext: _ExtractedPhysicalHamiltonian,
     betas_asc: np.ndarray,
@@ -1590,6 +1627,12 @@ def _cool_single_trajectory(
     dbeta_max: float | None,
     n_disentangle_iters: int,
     measure_energy_and_c: bool = True,
+    save_states: bool = False,
+    stm_run_node: RunNode | None = None,
+    asc_to_orig_idx: Sequence[int] | None = None,
+    stm_offset: int = 0,
+    stm_total: int = 0,
+    stm_phase: str = "cooling_zero_field_tfd",
 ) -> Dict[str, Any]:
     """
     Cools `|TFD(0)>` along ascending `0 < beta_0 < beta_1 < ... < beta_{M-1}` [in `meV^-1`],
@@ -1630,10 +1673,12 @@ def _cool_single_trajectory(
     half_s_arr = np.zeros(m_pts, dtype=np.float64)
     max_s_arr = np.zeros(m_pts, dtype=np.float64)
     max_chi_arr = np.zeros(m_pts, dtype=np.int64)
+    saved_states: List[List[np.ndarray]] = []
     last_ents = np.zeros(n - 1, dtype=np.float64)
 
     for idx, b_targ in enumerate(betas_asc):
         while beta_cur < float(b_targ) - 1.0e-15:
+            stm_check_stopped()
             # Fine step `db_cap` throughout high/intermediate T (`beta * E_typ <= 2.5`), transitioning
             # smoothly to a strictly Trotter-bounded step `<= 2.5 * db_cap` in the low-T tail so
             # O(dtau^2) BCH shift never pollutes `ln Z + beta * U` at large beta!
@@ -1768,7 +1813,36 @@ def _cool_single_trajectory(
                     cov_comm_arr[idx, a, b] = cov_ab
                     cov_comm_arr[idx, b, a] = cov_ab
 
-    return {
+        if save_states:
+            saved_states.append([t.copy() for t in tensors])
+
+        if stm_run_node is not None:
+            orig_i = int(asc_to_orig_idx[idx]) if (asc_to_orig_idx is not None and idx < len(asc_to_orig_idx)) else None
+            u_s_pt = (u_tot_arr[idx] / float(n)) if measure_energy_and_c else None
+            c_m_pt = (
+                ((R_GAS_J_PER_MOL_K / float(n)) * float(b_targ) * float(b_targ) * var_h_arr[idx])
+                if measure_energy_and_c
+                else None
+            )
+            s_m_pt = (
+                ((R_GAS_J_PER_MOL_K / float(n)) * max(0.0, ln_z_arr[idx] + float(b_targ) * u_tot_arr[idx]))
+                if measure_energy_and_c
+                else None
+            )
+            stm_run_node.publish_python_finite_temperature(
+                phase=stm_phase,
+                completed_units=stm_offset + idx + 1,
+                total_units=(stm_total if stm_total > 0 else None),
+                temp_index=(orig_i if measure_energy_and_c else None),
+                state_label=("cooled" if measure_energy_and_c else None),
+                u_per_site_meV=u_s_pt,
+                c_J_mol_K=c_m_pt,
+                s_J_mol_K=s_m_pt,
+                half_cut_entropy=(float(half_s_arr[idx]) if measure_energy_and_c else None),
+                max_bond_dim=(int(max_chi_arr[idx]) if measure_energy_and_c else None),
+            )
+
+    out_d: Dict[str, Any] = {
         "ln_z": ln_z_arr,
         "u_tot": u_tot_arr,
         "var_h": var_h_arr,
@@ -1779,6 +1853,9 @@ def _cool_single_trajectory(
         "max_chi": max_chi_arr,
         "moves": total_moves,
     }
+    if save_states:
+        out_d["saved_states"] = saved_states
+    return out_d
 
 
 def _spec_is_time_reversal_symmetric(spec: SpinModelSpec) -> bool:
@@ -1816,6 +1893,7 @@ def run_purification_thermodynamics(
     kubo_mode: str = "auto",
     finite_field_delta_T: float | None = None,
     verify_kubo_linearity: bool = False,
+    use_cpp: bool = True,
 ) -> PurificationResult:
     """
     Evaluates finite-temperature MPS purification thermodynamics (`F(T)`, `U(T)`, `C_mag(T)`,
@@ -1886,18 +1964,7 @@ def run_purification_thermodynamics(
     order_asc = np.argsort(betas_in, kind="stable")
     inv_order = np.argsort(order_asc)
     betas_asc = betas_in[order_asc]
-
-    base_traj = _cool_single_trajectory(
-        ext0,
-        betas_asc,
-        chi_max=int(chi_max),
-        evolver=ev_used,
-        ancilla_gauge=gauge_norm,
-        use_u1_symmetry=u1_active,
-        dbeta_max=dbeta_max,
-        n_disentangle_iters=int(n_disentangle_iters),
-        measure_energy_and_c=True,
-    )
+    asc_to_orig = [int(x) for x in order_asc]
 
     n_sites = ext0.num_sites
     n_t = temps_in.size
@@ -1905,35 +1972,29 @@ def run_purification_thermodynamics(
     axes_methods: List[str] = ["skipped", "skipped", "skipped"]
     linearity_rel_diff: float | None = None
 
+    km = str(kubo_mode).strip().lower()
+    if compute_susceptibility and km not in ("auto", "finite_field"):
+        raise ValueError(f"Unknown kubo_mode {kubo_mode!r}; expected 'auto' or 'finite_field'.")
+
+    kt_min = 1.0 / float(betas_asc[-1])
+    db_T = (
+        float(finite_field_delta_T)
+        if finite_field_delta_T is not None
+        else max(0.015, min(0.04, 0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
+    )
+    tr_sym = _spec_is_time_reversal_symmetric(sp)
+
+    traj_plan: List[Tuple[str, int, _ExtractedPhysicalHamiltonian, str, str, bool]] = [
+        ("base", -1, ext0, ev_used, gauge_norm, u1_active)
+    ]
+    linearity_axis: int | None = None
     if compute_susceptibility:
-        km = str(kubo_mode).strip().lower()
-        if km not in ("auto", "finite_field"):
-            raise ValueError(f"Unknown kubo_mode {kubo_mode!r}; expected 'auto' or 'finite_field'.")
-
-        # Optimal finite-chi finite-difference field dB [T]: balances O(eps_MPS / (mu_B dB))
-        # truncation jitter against O((beta * mu_B * g * dB)^2) cubic Zeeman nonlinearity (~20-40 mT)!
-        kt_min = 1.0 / float(betas_asc[-1])
-        db_T = (
-            float(finite_field_delta_T)
-            if finite_field_delta_T is not None
-            else max(0.015, min(0.04, 0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
-        )
-
-        # Note: perturbing H by -mu_B dB_b M_b breaks U(1)_{S^z} for b in {x, y}, so determine U(1) per perturbed run!
         for b_ax in range(3):
             use_comm = (km == "auto") and ext0.mag_commutes_with_h[b_ax] and len(ext0.mag_site_ops_muB[b_ax]) == n_sites
             if use_comm:
                 axes_methods[b_ax] = "commuting_exact_covariance"
-                # Diagonal (and any other commuting axis pair) comes directly from zero-field cov_comm!
-                for a_ax in range(3):
-                    if ext0.mag_commutes_with_h[a_ax]:
-                        chi_ion_col = (betas_asc * base_traj["cov_comm"][:, a_ax, b_ax]) / float(n_sites)
-                        chi_ten_asc[:, a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col
             else:
-                tr_sym = _spec_is_time_reversal_symmetric(sp)
-                axes_methods[b_ax] = (
-                    "trs_odd_finite_field_kubo" if tr_sym else "centered_finite_field_kubo"
-                )
+                axes_methods[b_ax] = "trs_odd_finite_field_kubo" if tr_sym else "centered_finite_field_kubo"
                 b_plus = [0.0, 0.0, 0.0]
                 b_plus[b_ax] = +db_T
                 ext_p = _extract_purification_hamiltonian(
@@ -1960,23 +2021,8 @@ def run_purification_thermodynamics(
                         else gauge_norm
                     )
                 )
-                tr_p = _cool_single_trajectory(
-                    ext_p,
-                    betas_asc,
-                    chi_max=int(chi_max),
-                    evolver=ev_pert,
-                    ancilla_gauge=g_pert,
-                    use_u1_symmetry=u1_pert,
-                    dbeta_max=dbeta_max,
-                    n_disentangle_iters=int(n_disentangle_iters),
-                    measure_energy_and_c=False,
-                )
-                if tr_sym:
-                    # By exact time-reversal symmetry Theta H_0 Theta^{-1} = H_0, <M(-dB)> == -<M(+dB)>
-                    # (subtracting base_traj["mag_tot"] cancels any finite-chi SVD symmetry-breaking bias!)
-                    denom_mev = MUB_MEV_PER_T * db_T * float(n_sites)
-                    chi_ion_col_3 = (tr_p["mag_tot"] - base_traj["mag_tot"]) / denom_mev
-                else:
+                traj_plan.append(("plus1", b_ax, ext_p, ev_pert, g_pert, u1_pert))
+                if not tr_sym:
                     b_minus = [0.0, 0.0, 0.0]
                     b_minus[b_ax] = -db_T
                     ext_m = _extract_purification_hamiltonian(
@@ -1988,22 +2034,10 @@ def run_purification_thermodynamics(
                         physical_frame=physical_frame,
                         extra_field_cubic_T=b_minus,
                     )
-                    tr_m = _cool_single_trajectory(
-                        ext_m,
-                        betas_asc,
-                        chi_max=int(chi_max),
-                        evolver=ev_pert,
-                        ancilla_gauge=g_pert,
-                        use_u1_symmetry=u1_pert,
-                        dbeta_max=dbeta_max,
-                        n_disentangle_iters=int(n_disentangle_iters),
-                        measure_energy_and_c=False,
-                    )
-                    denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
-                    chi_ion_col_3 = (tr_p["mag_tot"] - tr_m["mag_tot"]) / denom_mev
-                chi_ten_asc[:, :, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col_3
+                    traj_plan.append(("minus1", b_ax, ext_m, ev_pert, g_pert, u1_pert))
 
-                if verify_kubo_linearity and linearity_rel_diff is None:
+                if verify_kubo_linearity and linearity_axis is None:
+                    linearity_axis = b_ax
                     b_p2 = [0.0, 0.0, 0.0]
                     b_p2[b_ax] = +2.0 * db_T
                     ext_p2 = _extract_purification_hamiltonian(
@@ -2013,23 +2047,8 @@ def run_purification_thermodynamics(
                         physical_frame=physical_frame,
                         extra_field_cubic_T=b_p2,
                     )
-                    tr_p2 = _cool_single_trajectory(
-                        ext_p2,
-                        betas_asc,
-                        chi_max=int(chi_max),
-                        evolver=ev_pert,
-                        ancilla_gauge=g_pert,
-                        use_u1_symmetry=u1_pert,
-                        dbeta_max=dbeta_max,
-                        n_disentangle_iters=int(n_disentangle_iters),
-                        measure_energy_and_c=False,
-                    )
-                    if tr_sym:
-                        chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
-                            (tr_p2["mag_tot"][:, b_ax] - base_traj["mag_tot"][:, b_ax])
-                            / (2.0 * MUB_MEV_PER_T * db_T * float(n_sites))
-                        )
-                    else:
+                    traj_plan.append(("plus2", b_ax, ext_p2, ev_pert, g_pert, u1_pert))
+                    if not tr_sym:
                         b_m2 = [0.0, 0.0, 0.0]
                         b_m2[b_ax] = -2.0 * db_T
                         ext_m2 = _extract_purification_hamiltonian(
@@ -2039,70 +2058,204 @@ def run_purification_thermodynamics(
                             physical_frame=physical_frame,
                             extra_field_cubic_T=b_m2,
                         )
-                        tr_m2 = _cool_single_trajectory(
-                            ext_m2,
-                            betas_asc,
-                            chi_max=int(chi_max),
-                            evolver=ev_pert,
-                            ancilla_gauge=g_pert,
-                            use_u1_symmetry=u1_pert,
-                            dbeta_max=dbeta_max,
-                            n_disentangle_iters=int(n_disentangle_iters),
-                            measure_energy_and_c=False,
-                        )
-                        chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
-                            (tr_p2["mag_tot"][:, b_ax] - tr_m2["mag_tot"][:, b_ax])
-                            / (4.0 * MUB_MEV_PER_T * db_T * float(n_sites))
-                        )
-                    chi_1 = chi_ten_asc[:, b_ax, b_ax]
-                    scale_c = np.maximum(1.0e-4, np.abs(chi_1))
-                    linearity_rel_diff = float(np.max(np.abs(chi_1 - chi_2) / scale_c))
+                        traj_plan.append(("minus2", b_ax, ext_m2, ev_pert, g_pert, u1_pert))
 
-        # Symmetrize & add back discarded-multiplet Van Vleck tensor `chi_VV`
-        for idx in range(n_t):
-            c_sym = 0.5 * (chi_ten_asc[idx] + chi_ten_asc[idx].T) + ext0.van_vleck_chi_emu_per_mol
-            chi_ten_asc[idx] = c_sym
-
-    # Unsort back to caller's temperature ordering
-    ln_z = base_traj["ln_z"][inv_order]
-    u_tot = base_traj["u_tot"][inv_order]
-    var_h = base_traj["var_h"][inv_order]
-    betas = betas_in
-    f_site = (-ln_z / betas) / float(n_sites)
-    u_site = u_tot / float(n_sites)
-    c_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * var_h)
-    s_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * np.maximum(0.0, ln_z + betas * u_tot)
-    mag_site = (base_traj["mag_tot"][inv_order] / float(n_sites)) + ext0.mu_vv_per_site_muB[None, :]
-    chi_ten = chi_ten_asc[inv_order]
-    chi_iso = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
-
-    fr_name = ext0.physical_frame.name if ext0.physical_frame is not None else "identity"
-    elapsed = time.perf_counter() - t0
-    return PurificationResult(
-        evolver_used=ev_used,
-        ancilla_gauge=gauge_norm,
-        physical_frame_name=fr_name,
-        used_u1_symmetry=u1_active,
-        num_sites=n_sites,
-        local_dim=ext0.local_space.dim,
-        chi_max=int(chi_max),
-        temperatures_K=temps_in.copy(),
-        free_energy_per_site_meV=f_site,
-        internal_energy_per_site_meV=u_site,
-        specific_heat_J_per_mol_K=c_mol,
-        entropy_J_per_mol_K=s_mol,
-        magnetization_per_site_muB=mag_site,
-        chi_kubo_tensor_emu_per_mol=chi_ten,
-        chi_iso_emu_per_mol=chi_iso,
-        van_vleck_chi_added_emu_per_mol=ext0.van_vleck_chi_emu_per_mol.copy(),
-        half_cut_entropies=base_traj["half_s"][inv_order],
-        max_bond_entropies=base_traj["max_s"][inv_order],
-        max_bond_dims_used=base_traj["max_chi"][inv_order],
-        disentangle_moves_total=int(base_traj["moves"]),
-        kubo_axes_methods=(axes_methods[0], axes_methods[1], axes_methods[2]),
-        kubo_linearity_max_rel_diff=linearity_rel_diff,
-        wall_time_s=elapsed,
+    cpp_supported_gauges = ("none", "standard", "identity", "hauschild_u4", "hauschild_u1")
+    can_use_cpp = bool(
+        use_cpp
+        and _cpp is not None
+        and hasattr(_cpp, "run_purification_trajectories_parallel")
+        and all(entry[4] in cpp_supported_gauges for entry in traj_plan)
     )
+    backend_str = "cpp20_kamestm" if can_use_cpp else "python"
+    tot_stm_units = len(traj_plan) * n_t
+
+    with scoped_solver_run(
+        action="run_purification_thermodynamics",
+        family=sp.family,
+        solver="purification",
+    ) as (run_node, is_top):
+        if is_top:
+            run_node.init_finite_temperature(
+                temps_in,
+                solver="purification",
+                total_units=tot_stm_units,
+                total_samples=0,
+                phase="cooling_zero_field_tfd",
+                backend=backend_str,
+            )
+            if can_use_cpp and run_node._cpp_handle is not None:
+                run_node._cpp_handle.init_finite_temperature(
+                    temps_in.tolist(), "cooling_zero_field_tfd", tot_stm_units, 0
+                )
+
+        traj_outputs: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        if can_use_cpp:
+            u1_ch_list = (
+                [int(q) for q in ext0.local_space.u1_charges]
+                if ext0.local_space.u1_charges is not None
+                else []
+            )
+            ham_dicts = [
+                _ext_to_cpp_ham_dict(entry[2], include_bond_hs=entry[3].startswith("tebd"))
+                for entry in traj_plan
+            ]
+            raw_list = _cpp.run_purification_trajectories_parallel(
+                ham_dicts,
+                betas_asc.tolist(),
+                int(chi_max),
+                [entry[3] for entry in traj_plan],
+                [entry[4] for entry in traj_plan],
+                [bool(entry[5]) for entry in traj_plan],
+                u1_ch_list,
+                float(dbeta_max) if dbeta_max is not None else -1.0,
+                int(n_disentangle_iters),
+                (asc_to_orig if is_top else []),
+            )
+            for entry, raw_d in zip(traj_plan, raw_list):
+                traj_outputs[(entry[0], entry[1])] = {
+                    "ln_z": np.asarray(raw_d["ln_z"], dtype=np.float64),
+                    "u_tot": np.asarray(raw_d["u_tot"], dtype=np.float64),
+                    "var_h": np.asarray(raw_d["var_h"], dtype=np.float64),
+                    "mag_tot": np.asarray(raw_d["mag_tot"], dtype=np.float64),
+                    "cov_comm": np.asarray(raw_d["cov_comm"], dtype=np.float64),
+                    "half_s": np.asarray(raw_d["half_s"], dtype=np.float64),
+                    "max_s": np.asarray(raw_d["max_s"], dtype=np.float64),
+                    "max_chi": np.asarray(raw_d["max_chi"], dtype=np.int64),
+                    "moves": int(raw_d["moves"]),
+                }
+        else:
+            for t_i, (tag, b_ax, ext_obj, ev_s, g_s, u1_b) in enumerate(traj_plan):
+                ph_lbl = "cooling_zero_field_tfd" if tag == "base" else f"kubo_{tag}_axis_{b_ax}"
+                traj_outputs[(tag, b_ax)] = _cool_single_trajectory(
+                    ext_obj,
+                    betas_asc,
+                    chi_max=int(chi_max),
+                    evolver=ev_s,
+                    ancilla_gauge=g_s,
+                    use_u1_symmetry=u1_b,
+                    dbeta_max=dbeta_max,
+                    n_disentangle_iters=int(n_disentangle_iters),
+                    measure_energy_and_c=(tag == "base"),
+                    stm_run_node=(run_node if is_top else None),
+                    asc_to_orig_idx=asc_to_orig,
+                    stm_offset=t_i * n_t,
+                    stm_total=tot_stm_units,
+                    stm_phase=ph_lbl,
+                )
+
+        base_traj = traj_outputs[("base", -1)]
+        if compute_susceptibility:
+            for b_ax in range(3):
+                if axes_methods[b_ax] == "commuting_exact_covariance":
+                    for a_ax in range(3):
+                        if ext0.mag_commutes_with_h[a_ax]:
+                            chi_ion_col = (betas_asc * base_traj["cov_comm"][:, a_ax, b_ax]) / float(n_sites)
+                            chi_ten_asc[:, a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col
+                else:
+                    tr_p = traj_outputs[("plus1", b_ax)]
+                    if tr_sym:
+                        denom_mev = MUB_MEV_PER_T * db_T * float(n_sites)
+                        chi_ion_col_3 = (tr_p["mag_tot"] - base_traj["mag_tot"]) / denom_mev
+                    else:
+                        tr_m = traj_outputs[("minus1", b_ax)]
+                        denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
+                        chi_ion_col_3 = (tr_p["mag_tot"] - tr_m["mag_tot"]) / denom_mev
+                    chi_ten_asc[:, :, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col_3
+
+                    if linearity_axis == b_ax:
+                        tr_p2 = traj_outputs[("plus2", b_ax)]
+                        if tr_sym:
+                            chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
+                                (tr_p2["mag_tot"][:, b_ax] - base_traj["mag_tot"][:, b_ax])
+                                / (2.0 * MUB_MEV_PER_T * db_T * float(n_sites))
+                            )
+                        else:
+                            tr_m2 = traj_outputs[("minus2", b_ax)]
+                            chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
+                                (tr_p2["mag_tot"][:, b_ax] - tr_m2["mag_tot"][:, b_ax])
+                                / (4.0 * MUB_MEV_PER_T * db_T * float(n_sites))
+                            )
+                        chi_1 = chi_ten_asc[:, b_ax, b_ax]
+                        scale_c = np.maximum(1.0e-4, np.abs(chi_1))
+                        linearity_rel_diff = float(np.max(np.abs(chi_1 - chi_2) / scale_c))
+
+            for idx in range(n_t):
+                c_sym = 0.5 * (chi_ten_asc[idx] + chi_ten_asc[idx].T) + ext0.van_vleck_chi_emu_per_mol
+                chi_ten_asc[idx] = c_sym
+
+        ln_z = base_traj["ln_z"][inv_order]
+        u_tot = base_traj["u_tot"][inv_order]
+        var_h = base_traj["var_h"][inv_order]
+        betas = betas_in
+        f_site = (-ln_z / betas) / float(n_sites)
+        u_site = u_tot / float(n_sites)
+        c_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * var_h)
+        s_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * np.maximum(0.0, ln_z + betas * u_tot)
+        mag_site = (base_traj["mag_tot"][inv_order] / float(n_sites)) + ext0.mu_vv_per_site_muB[None, :]
+        chi_ten = chi_ten_asc[inv_order]
+        chi_iso = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
+
+        fr_name = ext0.physical_frame.name if ext0.physical_frame is not None else "identity"
+        elapsed = time.perf_counter() - t0
+        res = PurificationResult(
+            evolver_used=ev_used,
+            ancilla_gauge=gauge_norm,
+            physical_frame_name=fr_name,
+            used_u1_symmetry=u1_active,
+            num_sites=n_sites,
+            local_dim=ext0.local_space.dim,
+            chi_max=int(chi_max),
+            temperatures_K=temps_in.copy(),
+            free_energy_per_site_meV=f_site,
+            internal_energy_per_site_meV=u_site,
+            specific_heat_J_per_mol_K=c_mol,
+            entropy_J_per_mol_K=s_mol,
+            magnetization_per_site_muB=mag_site,
+            chi_kubo_tensor_emu_per_mol=chi_ten,
+            chi_iso_emu_per_mol=chi_iso,
+            van_vleck_chi_added_emu_per_mol=ext0.van_vleck_chi_emu_per_mol.copy(),
+            half_cut_entropies=base_traj["half_s"][inv_order],
+            max_bond_entropies=base_traj["max_s"][inv_order],
+            max_bond_dims_used=base_traj["max_chi"][inv_order],
+            disentangle_moves_total=int(base_traj["moves"]),
+            kubo_axes_methods=(axes_methods[0], axes_methods[1], axes_methods[2]),
+            kubo_linearity_max_rel_diff=linearity_rel_diff,
+            wall_time_s=elapsed,
+            backend_used=backend_str,
+        )
+        if is_top:
+            run_node.publish_python_finite_temperature(
+                phase="completed",
+                completed_units=tot_stm_units,
+                total_units=tot_stm_units,
+                state_label="done",
+                u_per_site_meV=u_site,
+                c_J_mol_K=c_mol,
+                s_J_mol_K=s_mol,
+                chi_iso_emu_mol=chi_iso if compute_susceptibility else None,
+                half_cut_entropy=res.half_cut_entropies,
+                max_bond_dim=res.max_bond_dims_used,
+                backend=backend_str,
+            )
+            if can_use_cpp and run_node._cpp_handle is not None:
+                for k_i in range(n_t):
+                    run_node._cpp_handle.publish_finite_temperature_point(
+                        "completed",
+                        tot_stm_units,
+                        tot_stm_units,
+                        k_i,
+                        "done",
+                        float(u_site[k_i]),
+                        float(c_mol[k_i]),
+                        float(s_mol[k_i]),
+                        float(chi_iso[k_i]) if compute_susceptibility else float("nan"),
+                        float(res.half_cut_entropies[k_i]),
+                        int(res.max_bond_dims_used[k_i]),
+                        -1,
+                    )
+            run_node.mark_completed(res.to_summary_dict(), certificate_issued=True)
+        return res
 
 
 def exact_xx_open_chain_thermodynamics(
