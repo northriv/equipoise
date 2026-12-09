@@ -32,11 +32,12 @@ Standalone C++20 + `Eigen` (`pybind11`) implementation of the `Equipoise` kernel
 - **Gate-Fused `QuantumExpanderCpp` (`statevector_eigen.hpp`)**:
   - Fuses 1-qubit `T^k H` layers into 2-qubit XYZ entanglers $E_e (G_u \otimes G_v)$ with 9+9-bit split LUT qubit permutation.
 
-## Build, Test, and Benchmark
+## Build, Test, and Benchmark (Linux x86_64/ARM64, macOS ARM64/x86_64, Windows)
 
-Requires a C++20 compiler, `Eigen3` headers (auto-detected via `/opt/homebrew/include/eigen3`, `/usr/include/eigen3`, `pkg-config`, or `EIGEN3_INCLUDE_DIR`), `pybind11`, and `setuptools` (`kamestm` and `kamepoolalloc` are vendored directly under `cpp/third_party/`):
+Requires a C++20 compiler (`g++ >= 11` / `clang++ >= 14` / MSVC), `Eigen3` headers (auto-detected via `/usr/include/eigen3`, `/opt/homebrew/include/eigen3`, `pkg-config`, or `EIGEN3_INCLUDE_DIR`), `pybind11`, and `setuptools` (`kamestm` and `kamepoolalloc` are vendored directly under `cpp/third_party/`). On Linux and Windows, Apple GCD (`dispatch_apply`) and ARM64 NEON fast paths automatically fall back to work-stealing `std::thread` pools (`parallel_for_std_threads` with `StmRunHandleCpp::WorkerPoolGuard` cancellation/telemetry propagation, Linux `futex` waitcells, `-pthread`, and `-mcx16` on x86_64) and portable `std::popcount` / `Eigen` vectorization (set `EQUIPOISE_PORTABLE_CPP=1` on macOS to test the exact non-GCD/non-NEON Linux codepath locally, or `EQUIPOISE_PORTABLE_MARCH=1` for portable CI binaries):
 
 ```bash
+# Ubuntu / Debian: sudo apt-get install -y build-essential libeigen3-dev
 python3 cpp/setup.py build_ext --inplace
 python3 cpp/test_cpp.py
 python3 cpp/benchmark.py

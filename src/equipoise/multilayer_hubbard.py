@@ -1726,6 +1726,11 @@ def run_multilayer_hubbard_camps(
         "num_clifford_gates": int(best_out["num_clifford_gates"]),
         "disentangle_moves": int(best_out["disentangle_moves"]),
         "max_bond_dim_used": int(best_out["max_bond_dim_used"]),
+        "effective_pauli_terms": int(best_out["effective_pauli_terms"]),
+        "effective_mean_pauli_weight": float(best_out["effective_mean_pauli_weight"]),
+        "effective_max_pauli_weight": int(best_out["effective_max_pauli_weight"]),
+        "effective_mean_pauli_span": float(best_out["effective_mean_pauli_span"]),
+        "effective_max_pauli_span": int(best_out["effective_max_pauli_span"]),
         "backend": f"python_multilayer_12coset_{m_norm}" if m_norm == "camps" else f"python_multilayer_{m_norm}",
         "elapsed_s": time.perf_counter() - t0,
     }

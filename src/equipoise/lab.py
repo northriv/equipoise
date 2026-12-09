@@ -474,6 +474,7 @@ class SpinModelSpec:
     t_f: float = 0.0
     two_sz: int | None = None
     spectral_eta: float | None = None
+    eta: float | None = None
     # Multilayer (Bilayer / Trilayer) 2D Hubbard-Heisenberg parameters (multilayer_hubbard_2d)
     n_layers: int | None = None
     J_perp: float = 0.0
@@ -504,6 +505,8 @@ class SpinModelSpec:
         else:
             self.beta_bq = float(self.beta_bq)
         self.beta = float(self.beta_bq)
+        if self.eta is not None and self.spectral_eta is None:
+            self.spectral_eta = float(self.eta)
         if (self.hx is not None or self.hz is not None) and self.B_cubic is None:
             bx_init = float(self.hx or 0.0)
             bz_init = float(self.hz or 0.0)
@@ -3707,8 +3710,16 @@ def _run_experiment_impl(
                     "energy_per_spin": e0 / p,
                     "energy_variance": var_v,
                     "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+                    "mps_max_entropy": float(best_r["mps_max_entropy"]),
                     "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
+                    "num_clifford_gates": int(best_r["num_clifford_gates"]),
                     "disentangle_moves": int(best_r["disentangle_moves"]),
+                    "max_bond_dim_used": int(best_r["max_bond_dim_used"]),
+                    "effective_pauli_terms": int(best_r["effective_pauli_terms"]),
+                    "effective_mean_pauli_weight": float(best_r["effective_mean_pauli_weight"]),
+                    "effective_max_pauli_weight": int(best_r["effective_max_pauli_weight"]),
+                    "effective_mean_pauli_span": float(best_r["effective_mean_pauli_span"]),
+                    "effective_max_pauli_span": int(best_r["effective_max_pauli_span"]),
                     "magic_m2": m2_v,
                     "chi_max": chi_max,
                     "elapsed_s": time.perf_counter() - t0,

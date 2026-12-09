@@ -19,12 +19,14 @@
 
 #include "kame_concurrency.hpp"
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <arm_neon.h>
 #endif
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <dispatch/dispatch.h>
 #else
+#include <exception>
+#include <mutex>
 #include <thread>
 #endif
 
@@ -53,7 +55,7 @@ inline int symp_inner_product_words(
     const uint64_t* __restrict z2,
     int W
 ) noexcept {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
     if (W == 3) {
         uint64x2_t a01 = vld1q_u64(x1);
         uint64x2_t b01 = vld1q_u64(z1);
@@ -109,7 +111,7 @@ inline int pauli_g_sum_words(
     const uint64_t* __restrict z2,
     int W
 ) noexcept {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
     if (W == 3) {
         uint64x2_t a01 = vld1q_u64(x1);
         uint64x2_t b01 = vld1q_u64(z1);
@@ -172,7 +174,7 @@ inline int pauli_g_sum_words(
         total_neon += std::popcount(pos) - std::popcount(neg);
     }
     return total_neon;
-#endif
+#else
     auto word_g = [](uint64_t a, uint64_t b, uint64_t c, uint64_t d) noexcept -> int {
         const uint64_t pos = (a & ~b & c & d) | (~a & b & c & ~d) | (a & b & ~c & d);
         const uint64_t neg = (a & ~b & ~c & d) | (~a & b & c & d) | (a & b & c & ~d);
@@ -183,10 +185,11 @@ inline int pauli_g_sum_words(
         total += word_g(x1[w], z1[w], x2[w], z2[w]);
     }
     return total;
+#endif
 }
 
 inline void xor_words_in_place(uint64_t* __restrict dst, const uint64_t* __restrict src, int count) noexcept {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
     int w = 0;
     for (; w + 2 <= count; w += 2) {
         vst1q_u64(dst + w, veorq_u64(vld1q_u64(dst + w), vld1q_u64(src + w)));
@@ -1074,17 +1077,14 @@ public:
         if (n_chunks == 1) {
             worker(0);
         } else {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
             dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
                 worker(cid);
             });
 #else
-            std::vector<std::thread> pool;
-            pool.reserve(n_chunks);
-            for (size_t cid = 0; cid < n_chunks; ++cid) {
-                pool.emplace_back(worker, cid);
-            }
-            for (auto& th : pool) th.join();
+            parallel_for_std_threads(n_chunks, [&](size_t cid) {
+                worker(cid);
+            });
 #endif
         }
 

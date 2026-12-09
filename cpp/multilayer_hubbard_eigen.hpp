@@ -20,6 +20,11 @@
 //     and cross-parameter continuation scans across `t_perp, J_perp, U, V_perp, V_intra, delta_eps_inner, t, t_prime, hz`.
 #pragma once
 
+#include <bit>
+#include <limits>
+#include <numeric>
+#include <thread>
+
 #include "kondo_eigen.hpp"
 
 namespace equipoise {

@@ -21,8 +21,10 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <exception>
+#include <mutex>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <dispatch/dispatch.h>
 #endif
 
@@ -663,7 +665,7 @@ public:
         }
 
         std::vector<CampsRunResultCpp> results(trials);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
         CampsRunResultCpp* res_ptr = results.data();
         dispatch_apply(static_cast<size_t>(trials), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
             uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
@@ -672,17 +674,12 @@ public:
             );
         });
 #else
-        std::vector<std::thread> pool;
-        pool.reserve(trials);
-        for (int t = 0; t < trials; ++t) {
-            pool.emplace_back([&, t]() {
-                uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
-                results[t] = run_single_trial_(
-                    chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
-                );
-            });
-        }
-        for (auto& th : pool) th.join();
+        parallel_for_std_threads(static_cast<size_t>(trials), [&](size_t t) {
+            uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+            results[t] = run_single_trial_(
+                chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
+            );
+        });
 #endif
         int best_t = 0;
         for (int t = 1; t < trials; ++t) {

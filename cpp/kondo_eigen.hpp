@@ -16,6 +16,11 @@
 //      - 12-coset Z_2^F & 4-coset U(1)_N Fermionic CAMPS / DMRG + kamestm scans.
 #pragma once
 
+#include <bit>
+#include <limits>
+#include <numeric>
+#include <thread>
+
 #include "impurity_eigen.hpp"
 
 namespace equipoise {

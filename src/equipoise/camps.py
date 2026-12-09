@@ -902,6 +902,40 @@ def _lanczos_2site(
     return float(te[0]), vec.reshape(v_init.shape)
 
 
+def pauli_table_locality_stats(h_tab: "PauliSumTable") -> Dict[str, float | int]:
+    """
+    Evaluates Pauli term count `M`, amplitude-weighted mean/max Pauli weight, and
+    amplitude-weighted mean/max 1D MPS qubit span `max(q) - min(q)`.
+    """
+    m = int(h_tab.num_terms)
+    if m == 0:
+        return {
+            "pauli_num_terms": 0,
+            "mean_pauli_weight": 0.0,
+            "max_pauli_weight": 0,
+            "mean_pauli_span": 0.0,
+            "max_pauli_span": 0,
+        }
+    supp = (h_tab.x_bits | h_tab.z_bits) != 0
+    weights = np.sum(supp, axis=1)
+    w_abs = np.abs(h_tab.weights)
+    w_sum = float(np.sum(w_abs))
+    spans = np.zeros(m, dtype=np.int32)
+    for r in range(m):
+        qs = np.flatnonzero(supp[r])
+        if len(qs) >= 2:
+            spans[r] = int(qs[-1] - qs[0])
+    mean_w = float(np.dot(w_abs, weights) / w_sum) if w_sum > 0.0 else float(np.mean(weights))
+    mean_s = float(np.dot(w_abs, spans) / w_sum) if w_sum > 0.0 else float(np.mean(spans))
+    return {
+        "pauli_num_terms": m,
+        "mean_pauli_weight": mean_w,
+        "max_pauli_weight": int(np.max(weights)),
+        "mean_pauli_span": mean_s,
+        "max_pauli_span": int(np.max(spans)),
+    }
+
+
 class CliffordAugmentedMPS:
     r"""
     Pure Python + NumPy Clifford Circuits Augmented Matrix Product States (`CAMPS`) solver:
@@ -1437,6 +1471,15 @@ class CliffordAugmentedMPS:
             m_tab = PauliSumTable.from_terms(self.P, [(1.0, [(q, ax_ch)]) for q in range(self.P)])
             mag[ax_i] = float(np.mean(self.measure_pauli_table(m_tab)))
 
+        phys_tab_ref = getattr(self.model, "phys_table", None)
+        if phys_tab_ref is not None:
+            h_phys_eff = phys_tab_ref.copy()
+            if self.clifford_gates:
+                h_phys_eff.conjugate_gates_in_place(self.clifford_gates, adjoint=True)
+            eff_loc = pauli_table_locality_stats(h_phys_eff)
+        else:
+            eff_loc = pauli_table_locality_stats(self.h_eff)
+
         return {
             "energy": self.energy,
             "energy_per_spin": self.energy / self.P,
@@ -1451,6 +1494,11 @@ class CliffordAugmentedMPS:
             "num_clifford_gates": len(self.clifford_gates),
             "disentangle_moves": self.disentangle_moves,
             "max_bond_dim_used": max(int(t.shape[2]) for t in self.tensors[:-1]),
+            "effective_pauli_terms": int(eff_loc["pauli_num_terms"]),
+            "effective_mean_pauli_weight": float(eff_loc["mean_pauli_weight"]),
+            "effective_max_pauli_weight": int(eff_loc["max_pauli_weight"]),
+            "effective_mean_pauli_span": float(eff_loc["mean_pauli_span"]),
+            "effective_max_pauli_span": int(eff_loc["max_pauli_span"]),
         }
 
     def measure_pauli_table(self, obs_table: PauliSumTable) -> np.ndarray:

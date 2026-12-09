@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <arm_neon.h>
 #endif
 
@@ -403,7 +403,7 @@ private:
 using ArrayXu32 = Eigen::Array<uint32_t, Eigen::Dynamic, 1>;
 using MatrixXu32Row = Eigen::Matrix<uint32_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
 inline uint32x4_t mersenne_reduce_u32x4(uint32x4_t v) noexcept {
     const uint32x4_t mask = vdupq_n_u32(0x1FFFU);
     const uint32x4_t p_vec = vdupq_n_u32(static_cast<uint32_t>(kPMersenne));
@@ -628,7 +628,7 @@ public:
                 const uint32_t* __restrict e11i = op.e11i_32.data();
 
                 Eigen::Index j = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
                 for (; j + 4 <= m_pairs; j += 4) {
                     uint32x4_t ar = vld1q_u32(va_r + j), ai = vld1q_u32(va_i + j);
                     uint32x4_t br = vld1q_u32(vb_r + j), bi = vld1q_u32(vb_i + j);
@@ -692,7 +692,7 @@ public:
                 const uint32_t* __restrict n_e11i = op.n_e11i_32.data();
 
                 Eigen::Index j = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
                 for (; j + 4 <= m_pairs; j += 4) {
                     uint32x4_t ar = vld1q_u32(va_r + j), ai = vld1q_u32(va_i + j);
                     uint32x4_t br = vld1q_u32(vb_r + j), bi = vld1q_u32(vb_i + j);

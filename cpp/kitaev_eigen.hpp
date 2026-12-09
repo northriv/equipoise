@@ -17,12 +17,14 @@
 #include <utility>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <arm_neon.h>
 #endif
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
 #include <dispatch/dispatch.h>
 #else
+#include <exception>
+#include <mutex>
 #include <thread>
 #endif
 
@@ -529,7 +531,7 @@ public:
         };
 
         std::array<Matrix4d, 2> results{};
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
         const LegList* p12 = &legs12;
         const LegList* p23 = &legs23;
         Matrix4d* res_ptr = results.data();
@@ -537,9 +539,9 @@ public:
             res_ptr[idx] = run_exchange(idx == 0 ? *p12 : *p23);
         });
 #else
-        std::thread th([&]() { results[0] = run_exchange(legs12); });
-        results[1] = run_exchange(legs23);
-        th.join();
+        parallel_for_std_threads(2, [&](size_t idx) {
+            results[idx] = run_exchange(idx == 0 ? legs12 : legs23);
+        });
 #endif
         return {zm_evals, results[0], results[1], init_density};
     }
@@ -647,7 +649,7 @@ public:
             const double* __restrict prv = t_prev.data();
             double* __restrict dst = out.data();
             int q = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(EQUIPOISE_PORTABLE_CPP)
             const float64x2_t v_jm = vdupq_n_f64(jm);
             for (; q + 2 <= P_; q += 2) {
                 float64x2_t vn = vaddq_f64(vld1q_f64(nxt + q), vld1q_f64(prv + q));
@@ -1516,20 +1518,14 @@ public:
             int swap_step = 0;
             while (sw_base < total_sweeps) {
                 const int sw_end = std::min(total_sweeps, sw_base + chunk);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
                 dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
                     run_replica_chunk(k_idx, *reps_ptr[k_idx], solvers_ptr[k_idx], sw_base, sw_end);
                 });
 #else
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<size_t>(n_t));
-                for (int k = 0; k < n_t; ++k) {
-                    pool.emplace_back([&, k]() {
-                        const size_t ki = static_cast<size_t>(k);
-                        run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
-                    });
-                }
-                for (auto& th : pool) th.join();
+                parallel_for_std_threads(static_cast<size_t>(n_t), [&](size_t ki) {
+                    run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
+                });
 #endif
 
                 if (swap_interval > 0 && sw_end < total_sweeps) {
@@ -3204,20 +3200,14 @@ public:
             int swap_step = 0;
             while (sw_base < total_sweeps) {
                 const int sw_end = std::min(total_sweeps, sw_base + chunk);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
                 dispatch_apply(static_cast<size_t>(n_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k_idx) {
                     run_replica_chunk(k_idx, *reps_ptr[k_idx], solvers_ptr[k_idx], sw_base, sw_end);
                 });
 #else
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<size_t>(n_t));
-                for (int k = 0; k < n_t; ++k) {
-                    pool.emplace_back([&, k]() {
-                        const size_t ki = static_cast<size_t>(k);
-                        run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
-                    });
-                }
-                for (auto& th : pool) th.join();
+                parallel_for_std_threads(static_cast<size_t>(n_t), [&](size_t ki) {
+                    run_replica_chunk(ki, *reps_ptr[ki], solvers_ptr[ki], sw_base, sw_end);
+                });
 #endif
 
                 if (swap_interval > 0 && sw_end < total_sweeps) {

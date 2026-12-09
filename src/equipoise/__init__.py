@@ -18,6 +18,14 @@ from .camps import (
     PauliSumTable,
     apply_clifford_gates_statevector,
     build_stabilizer_disentangler,
+    pauli_table_locality_stats,
+)
+from .frame_benchmark import (
+    FrameBenchmark,
+    FrameCandidateSpec,
+    benchmark_frames,
+    render_frame_benchmark_markdown,
+    run_representative_frame_suite,
 )
 from .fermion import (
     FermionicLatticeModel,
@@ -203,4 +211,10 @@ __all__ = [
     "bind_run",
     "render_stm_tree",
     "EmbeddedLabKernel",
+    "pauli_table_locality_stats",
+    "FrameCandidateSpec",
+    "FrameBenchmark",
+    "benchmark_frames",
+    "run_representative_frame_suite",
+    "render_frame_benchmark_markdown",
 ]

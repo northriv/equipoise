@@ -14,9 +14,11 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -482,6 +484,41 @@ inline void set_current_thread_run_handle(std::shared_ptr<StmRunHandleCpp> handl
 inline bool tls_stop_requested() noexcept {
     const auto& h = tls_active_run_handle_slot();
     return h && h->stop_requested();
+}
+
+template <typename Fn>
+inline void parallel_for_std_threads(size_t count, Fn&& fn) {
+    if (count == 0) return;
+    if (count == 1) {
+        fn(size_t{0});
+        return;
+    }
+    auto parent_run = current_thread_run_handle();
+    StmRunHandleCpp* parent_ptr = parent_run.get();
+    const size_t hw = std::max<size_t>(2, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t n_workers = std::min<size_t>(count, hw);
+    std::atomic<size_t> next_idx{0};
+    std::mutex exc_mtx;
+    std::exception_ptr worker_exc = nullptr;
+    std::vector<std::thread> pool;
+    pool.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        pool.emplace_back([&, parent_ptr]() {
+            StmRunHandleCpp::WorkerPoolGuard w_guard(parent_ptr);
+            try {
+                while (true) {
+                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= count) break;
+                    fn(idx);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(exc_mtx);
+                if (!worker_exc) worker_exc = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    if (worker_exc) std::rethrow_exception(worker_exc);
 }
 
 // Generic 1D Causal-Wavefront Lock-Free STM Parallel-Tempering Runner (shared by 2D & 3D QMC).

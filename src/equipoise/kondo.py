@@ -1655,6 +1655,11 @@ def run_kondo_lattice_camps(
         "num_clifford_gates": int(run_out["num_clifford_gates"]),
         "disentangle_moves": int(run_out["disentangle_moves"]),
         "max_bond_dim_used": int(run_out["max_bond_dim_used"]),
+        "effective_pauli_terms": int(run_out["effective_pauli_terms"]),
+        "effective_mean_pauli_weight": float(run_out["effective_mean_pauli_weight"]),
+        "effective_max_pauli_weight": int(run_out["effective_max_pauli_weight"]),
+        "effective_mean_pauli_span": float(run_out["effective_mean_pauli_span"]),
+        "effective_max_pauli_span": int(run_out["effective_max_pauli_span"]),
         "backend": f"python_hybrid_{m_norm}",
         "elapsed_s": time.perf_counter() - t0,
     }
@@ -2641,6 +2646,11 @@ def run_periodic_anderson_camps(
         "num_clifford_gates": int(run_out["num_clifford_gates"]),
         "disentangle_moves": int(run_out["disentangle_moves"]),
         "max_bond_dim_used": int(run_out["max_bond_dim_used"]),
+        "effective_pauli_terms": int(run_out["effective_pauli_terms"]),
+        "effective_mean_pauli_weight": float(run_out["effective_mean_pauli_weight"]),
+        "effective_max_pauli_weight": int(run_out["effective_max_pauli_weight"]),
+        "effective_mean_pauli_span": float(run_out["effective_mean_pauli_span"]),
+        "effective_max_pauli_span": int(run_out["effective_max_pauli_span"]),
         "backend": f"python_fermion_{m_norm}",
         "elapsed_s": time.perf_counter() - t0,
     }

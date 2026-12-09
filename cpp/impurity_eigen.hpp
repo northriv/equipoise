@@ -11,6 +11,11 @@
 //      with lock-free kamestm cooperative multi-trial & parameter-scan execution.
 #pragma once
 
+#include <bit>
+#include <limits>
+#include <numeric>
+#include <thread>
+
 #include "fermion_camps_eigen.hpp"
 
 namespace equipoise {

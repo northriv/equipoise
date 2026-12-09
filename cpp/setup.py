@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import subprocess
 from pathlib import Path
 from pybind11.setup_helpers import Pybind11Extension, build_ext
@@ -54,26 +55,40 @@ define_macros = [
     ("KAMEPOOLALLOC_NO_LIBC_INTERPOSE", "1"),
     ("KAMEPOOLALLOC_EXPLICIT_ONLY", "1"),
 ]
+if os.environ.get("EQUIPOISE_PORTABLE_CPP") == "1":
+    define_macros.append(("EQUIPOISE_PORTABLE_CPP", "1"))
+
+portable_march = os.environ.get("EQUIPOISE_PORTABLE_MARCH") == "1"
+arch = platform.machine().lower()
+
 if os.name == "nt":
     extra_compile_args = ["/O2", "/std:c++20", "/EHsc", "/utf-8"]
-elif os.uname().sysname == "Darwin":
+elif platform.system() == "Darwin":
     extra_compile_args = [
         "-O3",
         "-std=c++20",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-mmacosx-version-min=11.0",
-        "-mcpu=native",
     ]
+    if not portable_march:
+        extra_compile_args.append("-mcpu=native" if arch in ("arm64", "aarch64") else "-march=native")
+    if arch in ("x86_64", "amd64"):
+        extra_compile_args.append("-mcx16")
     extra_link_args = ["-mmacosx-version-min=11.0"]
 else:
     extra_compile_args = [
         "-O3",
         "-std=c++20",
+        "-pthread",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
-        "-march=native",
     ]
+    if not portable_march:
+        extra_compile_args.append("-march=native")
+    if arch in ("x86_64", "amd64"):
+        extra_compile_args.append("-mcx16")
+    extra_link_args = ["-pthread"]
 
 setup(
     name="equipoise_cpp",

@@ -86,6 +86,7 @@ Core functions (`import equipoise as eq`):
 - `est = eq.estimate_resources(spec, solver="auto", chi_max=32, n_sweeps=8)`
 - `res = eq.run_experiment(spec, solver="auto", chi_max=32, n_sweeps=8, compute_gap=True)`
 - `cmp = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=24, n_sweeps=8)`
+- `fb = eq.benchmark_frames(spec, chi_max=20, n_sweeps=8, include_equal_time_mps=True)` -> equal-`chi` & equal-wall-time Frame benchmark (`|E - E_ED|/unit`, `sigma_H^2/P^2`, `M_eff/M_0`, `Span_eff/Span_0`, `'strict_win'` vs `'entanglement_only_trap'`)
 - `scn = eq.scan_parameter(spec, "t_perp", [0.5, 1.0, 1.25, 1.5, 2.5], solvers=["ed"])`
 - `html = eq.render_experiment_html(scn)` (returning an HTML/SVG string or open `matplotlib` figure from `execute_code` auto-saves it under `.equipoise_mcp/plots/`!)
 """,
