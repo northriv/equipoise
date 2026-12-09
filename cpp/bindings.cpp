@@ -25,6 +25,7 @@
 #include "multilayer_hubbard_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "statevector_eigen.hpp"
+#include "thermo_eigen.hpp"
 #include "versor_eigen.hpp"
 
 // Instantiate kamestm lock-free Node templates in this single translation unit.
@@ -38,6 +39,124 @@ namespace py = pybind11;
 namespace equipoise {
 
 namespace {
+
+RowMatXcd py_arr_to_rowmat_cd(const py::handle& h_arr) {
+    py::array_t<cd_t, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(h_arr);
+    if (arr.ndim() != 2) {
+        throw std::invalid_argument("Expected 2D complex array in py_arr_to_rowmat_cd");
+    }
+    RowMatXcd out(arr.shape(0), arr.shape(1));
+    if (out.size() > 0) {
+        std::memcpy(out.data(), arr.data(), static_cast<size_t>(out.size()) * sizeof(cd_t));
+    }
+    return out;
+}
+
+MpoSiteTensorCpp py_arr_to_mpo_site_cpp(const py::handle& h_arr) {
+    py::array_t<cd_t, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(h_arr);
+    if (arr.ndim() != 4 || arr.shape(1) != arr.shape(2)) {
+        throw std::invalid_argument("Expected 4D (wl, d, d, wr) MPO tensor array");
+    }
+    MpoSiteTensorCpp out(static_cast<int>(arr.shape(0)), static_cast<int>(arr.shape(1)), static_cast<int>(arr.shape(3)));
+    if (!out.data.empty()) {
+        std::memcpy(out.data.data(), arr.data(), out.data.size() * sizeof(cd_t));
+    }
+    return out;
+}
+
+SuperSiteTensorCpp py_arr_to_super_site_cpp(const py::handle& h_arr) {
+    py::array_t<cd_t, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(h_arr);
+    if (arr.ndim() != 4 || arr.shape(1) != arr.shape(2)) {
+        throw std::invalid_argument("Expected 4D (cl, d, d, cr) super-site tensor array");
+    }
+    SuperSiteTensorCpp out(static_cast<int>(arr.shape(0)), static_cast<int>(arr.shape(1)), static_cast<int>(arr.shape(3)));
+    if (!out.data.empty()) {
+        std::memcpy(out.data.data(), arr.data(), out.data.size() * sizeof(cd_t));
+    }
+    return out;
+}
+
+py::array_t<cd_t> super_site_cpp_to_py_arr(const SuperSiteTensorCpp& st) {
+    py::array_t<cd_t> arr({st.cl, st.d, st.d, st.cr});
+    if (!st.data.empty()) {
+        std::memcpy(arr.mutable_data(), st.data.data(), st.data.size() * sizeof(cd_t));
+    }
+    return arr;
+}
+
+PurificationHamiltonianInputCpp parse_purif_ham_from_py(const py::dict& d_in) {
+    PurificationHamiltonianInputCpp h;
+    h.num_sites = py::cast<int>(d_in["num_sites"]);
+    h.d = py::cast<int>(d_in["d"]);
+    h.const_shift_meV = py::cast<double>(d_in["const_shift_meV"]);
+    h.energy_scale_typical_meV = py::cast<double>(d_in["energy_scale_typical_meV"]);
+
+    if (d_in.contains("bond_hs") && !d_in["bond_hs"].is_none()) {
+        py::sequence seq_b = py::cast<py::sequence>(d_in["bond_hs"]);
+        h.bond_hs.reserve(py::len(seq_b));
+        for (auto item : seq_b) h.bond_hs.push_back(py_arr_to_rowmat_cd(item));
+    }
+    py::sequence seq_m = py::cast<py::sequence>(d_in["mpo_tensors"]);
+    h.mpo_sites.reserve(py::len(seq_m));
+    for (auto item : seq_m) h.mpo_sites.push_back(py_arr_to_mpo_site_cpp(item));
+
+    if (d_in.contains("mag_site_ops") && !d_in["mag_site_ops"].is_none()) {
+        py::sequence seq3 = py::cast<py::sequence>(d_in["mag_site_ops"]);
+        for (int a = 0; a < 3 && a < static_cast<int>(py::len(seq3)); ++a) {
+            if (seq3[a].is_none()) continue;
+            py::sequence sa = py::cast<py::sequence>(seq3[a]);
+            h.mag_site_ops[static_cast<size_t>(a)].reserve(py::len(sa));
+            for (auto m_it : sa) h.mag_site_ops[static_cast<size_t>(a)].push_back(py_arr_to_rowmat_cd(m_it));
+        }
+    }
+    if (d_in.contains("mag_mpos") && !d_in["mag_mpos"].is_none()) {
+        py::sequence seq3m = py::cast<py::sequence>(d_in["mag_mpos"]);
+        for (int a = 0; a < 3 && a < static_cast<int>(py::len(seq3m)); ++a) {
+            if (seq3m[a].is_none()) continue;
+            py::sequence w_seq = py::cast<py::sequence>(seq3m[a]);
+            h.mag_mpos[static_cast<size_t>(a)].reserve(py::len(w_seq));
+            for (auto w_it : w_seq) h.mag_mpos[static_cast<size_t>(a)].push_back(py_arr_to_mpo_site_cpp(w_it));
+        }
+    }
+    if (d_in.contains("mag_commutes") && !d_in["mag_commutes"].is_none()) {
+        py::sequence mc = py::cast<py::sequence>(d_in["mag_commutes"]);
+        for (int a = 0; a < 3 && a < static_cast<int>(py::len(mc)); ++a) {
+            h.mag_commutes[static_cast<size_t>(a)] = py::cast<bool>(mc[a]);
+        }
+    }
+    return h;
+}
+
+py::dict purif_traj_to_py_dict(const PurificationTrajectoryOutCpp& tr, bool include_states = false) {
+    py::dict d;
+    d["ln_z"] = tr.ln_z;
+    d["u_tot"] = tr.u_tot;
+    d["var_h"] = tr.var_h;
+    d["mag_tot"] = tr.mag_tot;
+    const int m_pts = static_cast<int>(tr.ln_z.size());
+    py::array_t<double> cov3({m_pts, 3, 3});
+    auto cov_mut = cov3.mutable_unchecked<3>();
+    for (int i = 0; i < m_pts; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            for (int b = 0; b < 3; ++b) cov_mut(i, a, b) = tr.cov_comm_flat(i, a * 3 + b);
+        }
+    }
+    d["cov_comm"] = cov3;
+    d["half_s"] = tr.half_s;
+    d["max_s"] = tr.max_s;
+    d["max_chi"] = tr.max_chi;
+    d["moves"] = tr.moves;
+    if (include_states) {
+        py::list states_py;
+        for (const auto& st_vec : tr.saved_states) {
+            py::list one_st;
+            for (const auto& site_t : st_vec) one_st.append(super_site_cpp_to_py_arr(site_t));
+            states_py.append(std::move(one_st));
+        }
+        d["saved_states"] = std::move(states_py);
+    }
+    return d;
+}
 
 py::dict camps_result_to_py_dict(const CampsRunResultCpp& r) {
     py::dict d;
@@ -2944,6 +3063,52 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("status"),
             py::arg("phase") = ""
         )
+        .def(
+            "init_finite_temperature",
+            &equipoise::StmRunHandleCpp::init_finite_temperature,
+            py::arg("temperatures_K"),
+            py::arg("phase") = "initializing_cooling",
+            py::arg("total_units") = 1,
+            py::arg("total_samples") = 0
+        )
+        .def(
+            "publish_finite_temperature_point",
+            &equipoise::StmRunHandleCpp::publish_finite_temperature_point,
+            py::arg("phase"),
+            py::arg("completed_units"),
+            py::arg("total_units"),
+            py::arg("temp_idx"),
+            py::arg("state_label"),
+            py::arg("u_meV") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("c_J_mol_K") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("s_J_mol_K") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("chi_iso_emu_mol") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("half_cut_entropy") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("max_bond_dim") = 0,
+            py::arg("sample_cnt") = -1
+        )
+        .def(
+            "init_finite_temperature_dynamics",
+            &equipoise::StmRunHandleCpp::init_finite_temperature_dynamics,
+            py::arg("temperatures_K"),
+            py::arg("times_meV_inv"),
+            py::arg("phase") = "cooling_initial_tfd",
+            py::arg("total_units") = 1
+        )
+        .def(
+            "publish_finite_temperature_dynamics_step",
+            &equipoise::StmRunHandleCpp::publish_finite_temperature_dynamics_step,
+            py::arg("phase"),
+            py::arg("completed_units"),
+            py::arg("total_units"),
+            py::arg("temp_idx"),
+            py::arg("state_label"),
+            py::arg("completed_steps_at_temp") = -1,
+            py::arg("local_autocorr_re") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("nmr_inv_t1_s_inv") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("half_cut_entropy") = std::numeric_limits<double>::quiet_NaN(),
+            py::arg("max_bond_dim") = 0
+        )
         .def("snapshot_dict", [](const equipoise::StmRunHandleCpp& h) -> py::dict {
             using RunShot = Transactional::Snapshot<equipoise::RunTelemetryStmNode>;
             using ScanShot = Transactional::Snapshot<equipoise::CampsFieldStmNode>;
@@ -3095,6 +3260,59 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 Eigen::VectorXd re(static_cast<int>(pl.ritz_energies.size()));
                 for (size_t i = 0; i < pl.ritz_energies.size(); ++i) re(static_cast<int>(i)) = pl.ritz_energies[i];
                 out["ritz_energies"] = re;
+            } else if (pl.kind == "finite_temperature") {
+                const int n_t = static_cast<int>(pl.ft_temperatures_K.size());
+                auto to_vec_d = [](const std::vector<double>& v) {
+                    Eigen::VectorXd a(static_cast<int>(v.size()));
+                    for (size_t i = 0; i < v.size(); ++i) a(static_cast<int>(i)) = v[i];
+                    return a;
+                };
+                auto to_vec_i = [](const std::vector<int>& v) {
+                    Eigen::VectorXi a(static_cast<int>(v.size()));
+                    for (size_t i = 0; i < v.size(); ++i) a(static_cast<int>(i)) = v[i];
+                    return a;
+                };
+                out["temperatures_K"] = to_vec_d(pl.ft_temperatures_K);
+                out["temperatures"] = to_vec_d(pl.ft_temperatures_K);
+                out["internal_energy_per_site_meV"] = to_vec_d(pl.ft_u_meV);
+                out["specific_heat_J_per_mol_K"] = to_vec_d(pl.ft_c_J_mol_K);
+                out["entropy_J_per_mol_K"] = to_vec_d(pl.ft_s_J_mol_K);
+                out["chi_iso_emu_per_mol"] = to_vec_d(pl.ft_chi_iso_emu_mol);
+                out["half_cut_entropies"] = to_vec_d(pl.ft_half_cut_entropies);
+                out["max_bond_dims"] = to_vec_i(pl.ft_max_bond_dims);
+                out["completed_samples"] = to_vec_i(pl.ft_completed_samples);
+                out["total_samples"] = pl.ft_total_samples;
+                py::list sts;
+                for (int k = 0; k < n_t && k < static_cast<int>(pl.ft_states.size()); ++k) {
+                    sts.append(pl.ft_states[static_cast<size_t>(k)]);
+                }
+                out["states"] = sts;
+            } else if (pl.kind == "finite_temperature_dynamics") {
+                const int n_t = static_cast<int>(pl.ft_temperatures_K.size());
+                auto to_vec_d = [](const std::vector<double>& v) {
+                    Eigen::VectorXd a(static_cast<int>(v.size()));
+                    for (size_t i = 0; i < v.size(); ++i) a(static_cast<int>(i)) = v[i];
+                    return a;
+                };
+                auto to_vec_i = [](const std::vector<int>& v) {
+                    Eigen::VectorXi a(static_cast<int>(v.size()));
+                    for (size_t i = 0; i < v.size(); ++i) a(static_cast<int>(i)) = v[i];
+                    return a;
+                };
+                out["temperatures_K"] = to_vec_d(pl.ft_temperatures_K);
+                out["temperatures"] = to_vec_d(pl.ft_temperatures_K);
+                out["times_meV_inv"] = to_vec_d(pl.ft_times_meV_inv);
+                out["completed_time_steps"] = to_vec_i(pl.ft_completed_time_steps);
+                out["total_time_steps"] = pl.ft_total_time_steps;
+                out["local_autocorr_re"] = to_vec_d(pl.ft_local_autocorr_re);
+                out["nmr_inv_t1_s_inv"] = to_vec_d(pl.ft_nmr_inv_t1_s_inv);
+                out["half_cut_entropies"] = to_vec_d(pl.ft_half_cut_entropies);
+                out["max_bond_dims"] = to_vec_i(pl.ft_max_bond_dims);
+                py::list sts;
+                for (int k = 0; k < n_t && k < static_cast<int>(pl.ft_states.size()); ++k) {
+                    sts.append(pl.ft_states[static_cast<size_t>(k)]);
+                }
+                out["states"] = sts;
             }
 
             out["completed_units"] = completed;
@@ -3112,4 +3330,258 @@ PYBIND11_MODULE(equipoise_cpp, m) {
     );
     m.def("get_thread_run_handle", []() { return equipoise::current_thread_run_handle(); });
     m.def("clear_thread_run_handle", []() { equipoise::set_current_thread_run_handle(nullptr); });
+
+    // --- C++20 Finite-Temperature Purification, Pure-State METTS & Barthel Real-Time Dynamics ---
+    m.def(
+        "run_purification_trajectories_parallel",
+        [](const py::sequence& ham_dicts,
+           const std::vector<double>& betas_asc,
+           int chi_max,
+           const std::vector<std::string>& evolvers,
+           const std::vector<std::string>& gauges,
+           const std::vector<bool>& u1_flags,
+           const std::vector<int>& u1_charges,
+           double dbeta_max_in,
+           int n_disentangle_iters,
+           const std::vector<int>& asc_to_orig_idx) -> py::list {
+            std::vector<equipoise::PurificationHamiltonianInputCpp> hams;
+            hams.reserve(py::len(ham_dicts));
+            for (auto item : ham_dicts) {
+                hams.push_back(equipoise::parse_purif_ham_from_py(py::cast<py::dict>(item)));
+            }
+            std::vector<equipoise::PurificationTrajectoryOutCpp> res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::run_purification_trajectories_parallel_cpp(
+                    hams, betas_asc, chi_max, evolvers, gauges, u1_flags, u1_charges,
+                    dbeta_max_in, n_disentangle_iters, asc_to_orig_idx
+                );
+            }
+            py::list out;
+            for (const auto& tr : res) out.append(equipoise::purif_traj_to_py_dict(tr, false));
+            return out;
+        },
+        py::arg("ham_dicts"),
+        py::arg("betas_asc"),
+        py::arg("chi_max"),
+        py::arg("evolvers"),
+        py::arg("gauges"),
+        py::arg("u1_flags"),
+        py::arg("u1_charges"),
+        py::arg("dbeta_max_in") = -1.0,
+        py::arg("n_disentangle_iters") = 5,
+        py::arg("asc_to_orig_idx") = std::vector<int>{}
+    );
+
+    m.def(
+        "cool_purification_with_saved_states",
+        [](const py::dict& ham_dict,
+           const std::vector<double>& betas_asc,
+           int chi_max,
+           const std::string& evolver,
+           const std::string& ancilla_gauge,
+           double dbeta_max_in,
+           int n_disentangle_iters) -> py::dict {
+            auto ham = equipoise::parse_purif_ham_from_py(ham_dict);
+            equipoise::PurificationTrajectoryOutCpp tr;
+            {
+                py::gil_scoped_release release;
+                tr = equipoise::cool_purification_trajectory_cpp(
+                    ham, betas_asc, chi_max, evolver, ancilla_gauge, false, {},
+                    dbeta_max_in, n_disentangle_iters, true, true, false
+                );
+            }
+            return equipoise::purif_traj_to_py_dict(tr, true);
+        },
+        py::arg("ham_dict"),
+        py::arg("betas_asc"),
+        py::arg("chi_max"),
+        py::arg("evolver"),
+        py::arg("ancilla_gauge") = "none",
+        py::arg("dbeta_max_in") = -1.0,
+        py::arg("n_disentangle_iters") = 0
+    );
+
+    m.def(
+        "run_metts_step",
+        [](const py::dict& ham0_dict,
+           const std::vector<std::pair<int, int>>& pert_keys,
+           const py::sequence& pert_ham_dicts,
+           const std::string& evolver0,
+           const std::vector<std::string>& pert_evolvers,
+           const py::sequence& cps_cur_seq,
+           double beta_meV_inv,
+           int chi_max,
+           double dbeta_max_in,
+           bool measure_observables,
+           const py::sequence& collapse_bases_seq,
+           const std::vector<double>& uniform_draws) -> py::dict {
+            auto ham0 = equipoise::parse_purif_ham_from_py(ham0_dict);
+            std::vector<equipoise::PurificationHamiltonianInputCpp> pert_hams;
+            pert_hams.reserve(py::len(pert_ham_dicts));
+            for (auto item : pert_ham_dicts) {
+                pert_hams.push_back(equipoise::parse_purif_ham_from_py(py::cast<py::dict>(item)));
+            }
+            std::vector<std::vector<equipoise::cd_t>> cps_cur;
+            cps_cur.reserve(py::len(cps_cur_seq));
+            for (auto kv : cps_cur_seq) {
+                py::array_t<equipoise::cd_t, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(kv);
+                cps_cur.emplace_back(arr.data(), arr.data() + arr.size());
+            }
+            std::vector<equipoise::RowMatXcd> site_bases;
+            site_bases.reserve(py::len(collapse_bases_seq));
+            for (auto bv : collapse_bases_seq) site_bases.push_back(equipoise::py_arr_to_rowmat_cd(bv));
+
+            equipoise::MettsStepOutCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::run_metts_step_cpp(
+                    ham0, pert_keys, pert_hams, evolver0, pert_evolvers, cps_cur,
+                    beta_meV_inv, chi_max, dbeta_max_in, measure_observables, site_bases, uniform_draws
+                );
+            }
+            py::dict out;
+            out["rec38"] = res.rec38;
+            py::list nxt;
+            for (const auto& v : res.next_cps) {
+                py::array_t<equipoise::cd_t> a(static_cast<py::ssize_t>(v.size()));
+                std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(equipoise::cd_t));
+                nxt.append(std::move(a));
+            }
+            out["next_cps"] = std::move(nxt);
+            out["half_s"] = res.half_s;
+            out["max_s"] = res.max_s;
+            out["max_chi"] = res.max_chi;
+            return out;
+        },
+        py::arg("ham0_dict"),
+        py::arg("pert_keys"),
+        py::arg("pert_ham_dicts"),
+        py::arg("evolver0"),
+        py::arg("pert_evolvers"),
+        py::arg("cps_cur"),
+        py::arg("beta_meV_inv"),
+        py::arg("chi_max"),
+        py::arg("dbeta_max_in") = -1.0,
+        py::arg("measure_observables") = true,
+        py::arg("collapse_site_bases"),
+        py::arg("uniform_draws")
+    );
+
+    m.def(
+        "evolve_barthel_wightman_correlator",
+        [](const py::dict& ham_dict,
+           const py::sequence& tfd_state_seq,
+           int source_site,
+           const py::handle& source_op_b_py,
+           const py::sequence& target_ops_seq,
+           double dt_meV_inv,
+           int n_steps,
+           int chi_max,
+           const std::string& evolver,
+           bool publish_stm,
+           int temp_orig_idx,
+           int progress_offset,
+           int progress_total,
+           const std::string& phase_label) -> py::dict {
+            auto ham = equipoise::parse_purif_ham_from_py(ham_dict);
+            std::vector<equipoise::SuperSiteTensorCpp> tfd_state;
+            tfd_state.reserve(py::len(tfd_state_seq));
+            for (auto item : tfd_state_seq) tfd_state.push_back(equipoise::py_arr_to_super_site_cpp(item));
+            auto op_b = equipoise::py_arr_to_rowmat_cd(source_op_b_py);
+            std::vector<equipoise::RowMatXcd> ops_a;
+            ops_a.reserve(py::len(target_ops_seq));
+            for (auto item : target_ops_seq) ops_a.push_back(equipoise::py_arr_to_rowmat_cd(item));
+
+            equipoise::BarthelCorrelatorOutCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::evolve_barthel_wightman_correlator_cpp(
+                    ham, tfd_state, source_site, op_b, ops_a, dt_meV_inv, n_steps, chi_max, evolver,
+                    publish_stm, temp_orig_idx, progress_offset, progress_total, phase_label
+                );
+            }
+            py::dict out;
+            out["wightman_spacetime"] = res.wightman_spacetime;
+            out["half_cut_entropies"] = res.half_cut_entropies;
+            out["max_bond_dims"] = res.max_bond_dims;
+            return out;
+        },
+        py::arg("ham_dict"),
+        py::arg("tfd_state"),
+        py::arg("source_site"),
+        py::arg("source_op_b"),
+        py::arg("target_site_ops_a"),
+        py::arg("dt_meV_inv"),
+        py::arg("n_steps"),
+        py::arg("chi_max"),
+        py::arg("evolver"),
+        py::arg("publish_stm") = false,
+        py::arg("temp_orig_idx") = 0,
+        py::arg("progress_offset") = 0,
+        py::arg("progress_total") = 0,
+        py::arg("phase_label") = "barthel_realtime"
+    );
+
+    m.def(
+        "evolve_barthel_batch_parallel",
+        [](const py::dict& ham_dict,
+           const py::sequence& saved_states_seq,
+           const py::sequence& ops_xyz_seq,
+           const std::vector<std::array<int, 4>>& task_quads,
+           double dt_meV_inv,
+           int n_steps,
+           int chi_max,
+           const std::string& evolver) -> py::list {
+            auto ham = equipoise::parse_purif_ham_from_py(ham_dict);
+            std::vector<std::vector<equipoise::SuperSiteTensorCpp>> saved_states;
+            saved_states.reserve(py::len(saved_states_seq));
+            for (auto st_seq : saved_states_seq) {
+                py::sequence s_inner = py::cast<py::sequence>(st_seq);
+                std::vector<equipoise::SuperSiteTensorCpp> st;
+                st.reserve(py::len(s_inner));
+                for (auto ten : s_inner) st.push_back(equipoise::py_arr_to_super_site_cpp(ten));
+                saved_states.push_back(std::move(st));
+            }
+            std::vector<std::vector<equipoise::RowMatXcd>> ops_xyz;
+            ops_xyz.reserve(py::len(ops_xyz_seq));
+            for (auto ax_seq : ops_xyz_seq) {
+                py::sequence a_inner = py::cast<py::sequence>(ax_seq);
+                std::vector<equipoise::RowMatXcd> ax_ops;
+                ax_ops.reserve(py::len(a_inner));
+                for (auto m_py : a_inner) ax_ops.push_back(equipoise::py_arr_to_rowmat_cd(m_py));
+                ops_xyz.push_back(std::move(ax_ops));
+            }
+            std::vector<equipoise::BarthelBatchTaskCpp> tasks;
+            tasks.reserve(task_quads.size());
+            for (const auto& q : task_quads) {
+                tasks.push_back({q[0], q[1], q[2], q[3]});
+            }
+
+            std::vector<equipoise::BarthelCorrelatorOutCpp> res_vec;
+            {
+                py::gil_scoped_release release;
+                res_vec = equipoise::evolve_barthel_batch_parallel_cpp(
+                    ham, saved_states, ops_xyz, tasks, dt_meV_inv, n_steps, chi_max, evolver
+                );
+            }
+            py::list out_list;
+            for (const auto& r : res_vec) {
+                py::dict d;
+                d["wightman_spacetime"] = r.wightman_spacetime;
+                d["half_cut_entropies"] = r.half_cut_entropies;
+                d["max_bond_dims"] = r.max_bond_dims;
+                out_list.append(std::move(d));
+            }
+            return out_list;
+        },
+        py::arg("ham_dict"),
+        py::arg("saved_states"),
+        py::arg("ops_xyz"),
+        py::arg("task_quads"),
+        py::arg("dt_meV_inv"),
+        py::arg("n_steps"),
+        py::arg("chi_max"),
+        py::arg("evolver")
+    );
 }

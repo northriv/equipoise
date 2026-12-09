@@ -232,6 +232,23 @@ public:
         std::vector<double> sweep_energies;
         std::vector<double> bond_entropies;
         std::vector<double> ritz_energies;
+
+        // Finite-temperature thermodynamics (Purification / METTS / FTLM) & Barthel real-time dynamics
+        std::vector<double> ft_temperatures_K;
+        std::vector<double> ft_u_meV;
+        std::vector<double> ft_c_J_mol_K;
+        std::vector<double> ft_s_J_mol_K;
+        std::vector<double> ft_chi_iso_emu_mol;
+        std::vector<double> ft_half_cut_entropies;
+        std::vector<int> ft_max_bond_dims;
+        std::vector<int> ft_completed_samples;
+        int ft_total_samples = 0;
+        std::vector<double> ft_times_meV_inv;
+        std::vector<int> ft_completed_time_steps;
+        int ft_total_time_steps = 0;
+        std::vector<double> ft_local_autocorr_re;
+        std::vector<double> ft_nmr_inv_t1_s_inv;
+        std::vector<std::string> ft_states;
     };
 };
 
@@ -456,6 +473,137 @@ public:
             if (!std::isnan(ritz_energy_val)) pl.ritz_energies.push_back(ritz_energy_val / div);
             pl.completed_units = std::max(0, iter_idx);
             pl.total_units = std::max(1, max_iter_val);
+        });
+    }
+
+    void init_finite_temperature(
+        const std::vector<double>& temps_K,
+        const std::string& phase_name,
+        int total_units_val,
+        int total_samples_val = 0
+    ) {
+        const size_t n_t = temps_K.size();
+        const double nan_v = std::numeric_limits<double>::quiet_NaN();
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.kind = "finite_temperature";
+            pl.status = "running";
+            pl.phase = phase_name;
+            pl.ft_temperatures_K = temps_K;
+            pl.ft_u_meV.assign(n_t, nan_v);
+            pl.ft_c_J_mol_K.assign(n_t, nan_v);
+            pl.ft_s_J_mol_K.assign(n_t, nan_v);
+            pl.ft_chi_iso_emu_mol.assign(n_t, nan_v);
+            pl.ft_half_cut_entropies.assign(n_t, nan_v);
+            pl.ft_max_bond_dims.assign(n_t, 0);
+            pl.ft_completed_samples.assign(n_t, 0);
+            pl.ft_total_samples = std::max(0, total_samples_val);
+            pl.ft_states.assign(n_t, "pending");
+            pl.completed_units = 0;
+            pl.total_units = std::max(1, total_units_val);
+            pl.live_done_counter.reset();
+        });
+    }
+
+    void publish_finite_temperature_point(
+        const std::string& phase_name,
+        int completed_units_val,
+        int total_units_val,
+        int temp_idx,
+        const std::string& state_label,
+        double u_meV = std::numeric_limits<double>::quiet_NaN(),
+        double c_val = std::numeric_limits<double>::quiet_NaN(),
+        double s_val = std::numeric_limits<double>::quiet_NaN(),
+        double chi_iso_val = std::numeric_limits<double>::quiet_NaN(),
+        double half_s_val = std::numeric_limits<double>::quiet_NaN(),
+        int max_chi_val = 0,
+        int sample_cnt = -1
+    ) {
+        if (!in_worker_pool()) {
+            check_or_throw_stopped();
+        }
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            if (pl.kind != "finite_temperature") return;
+            pl.status = "running";
+            if (!phase_name.empty()) pl.phase = phase_name;
+            if (completed_units_val >= 0) pl.completed_units = completed_units_val;
+            if (total_units_val > 0) pl.total_units = total_units_val;
+            const int n_t = static_cast<int>(pl.ft_temperatures_K.size());
+            if (temp_idx >= 0 && temp_idx < n_t) {
+                const size_t k = static_cast<size_t>(temp_idx);
+                if (!std::isnan(u_meV)) pl.ft_u_meV[k] = u_meV;
+                if (!std::isnan(c_val)) pl.ft_c_J_mol_K[k] = c_val;
+                if (!std::isnan(s_val)) pl.ft_s_J_mol_K[k] = s_val;
+                if (!std::isnan(chi_iso_val)) pl.ft_chi_iso_emu_mol[k] = chi_iso_val;
+                if (!std::isnan(half_s_val)) pl.ft_half_cut_entropies[k] = half_s_val;
+                if (max_chi_val > 0) pl.ft_max_bond_dims[k] = std::max(pl.ft_max_bond_dims[k], max_chi_val);
+                if (sample_cnt >= 0) pl.ft_completed_samples[k] = sample_cnt;
+                if (!state_label.empty()) pl.ft_states[k] = state_label;
+            }
+        });
+    }
+
+    void init_finite_temperature_dynamics(
+        const std::vector<double>& temps_K,
+        const std::vector<double>& times_meV_inv,
+        const std::string& phase_name,
+        int total_units_val
+    ) {
+        const size_t n_t = temps_K.size();
+        const double nan_v = std::numeric_limits<double>::quiet_NaN();
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            pl.kind = "finite_temperature_dynamics";
+            pl.status = "running";
+            pl.phase = phase_name;
+            pl.ft_temperatures_K = temps_K;
+            pl.ft_times_meV_inv = times_meV_inv;
+            pl.ft_completed_time_steps.assign(n_t, 0);
+            pl.ft_total_time_steps = std::max(1, static_cast<int>(times_meV_inv.size()));
+            pl.ft_local_autocorr_re.assign(n_t, nan_v);
+            pl.ft_nmr_inv_t1_s_inv.assign(n_t, nan_v);
+            pl.ft_half_cut_entropies.assign(n_t, nan_v);
+            pl.ft_max_bond_dims.assign(n_t, 0);
+            pl.ft_states.assign(n_t, "pending");
+            pl.completed_units = 0;
+            pl.total_units = std::max(1, total_units_val);
+            pl.live_done_counter.reset();
+        });
+    }
+
+    void publish_finite_temperature_dynamics_step(
+        const std::string& phase_name,
+        int completed_units_val,
+        int total_units_val,
+        int temp_idx,
+        const std::string& state_label,
+        int completed_steps_at_temp = -1,
+        double local_ac_re = std::numeric_limits<double>::quiet_NaN(),
+        double nmr_inv_t1 = std::numeric_limits<double>::quiet_NaN(),
+        double half_s_val = std::numeric_limits<double>::quiet_NaN(),
+        int max_chi_val = 0
+    ) {
+        if (!in_worker_pool()) {
+            check_or_throw_stopped();
+        }
+        node_->iterate_commit([&](Tr& tr) {
+            auto& pl = tr[*node_];
+            if (pl.kind != "finite_temperature_dynamics") return;
+            pl.status = "running";
+            if (!phase_name.empty()) pl.phase = phase_name;
+            if (completed_units_val >= 0) pl.completed_units = completed_units_val;
+            if (total_units_val > 0) pl.total_units = total_units_val;
+            const int n_t = static_cast<int>(pl.ft_temperatures_K.size());
+            if (temp_idx >= 0 && temp_idx < n_t) {
+                const size_t k = static_cast<size_t>(temp_idx);
+                if (completed_steps_at_temp >= 0) pl.ft_completed_time_steps[k] = completed_steps_at_temp;
+                if (!std::isnan(local_ac_re)) pl.ft_local_autocorr_re[k] = local_ac_re;
+                if (!std::isnan(nmr_inv_t1)) pl.ft_nmr_inv_t1_s_inv[k] = nmr_inv_t1;
+                if (!std::isnan(half_s_val)) pl.ft_half_cut_entropies[k] = half_s_val;
+                if (max_chi_val > 0) pl.ft_max_bond_dims[k] = std::max(pl.ft_max_bond_dims[k], max_chi_val);
+                if (!state_label.empty()) pl.ft_states[k] = state_label;
+            }
         });
     }
 

@@ -55,12 +55,14 @@ from .purification import (
     _build_nn_bond_hamiltonians,
     _build_zaletel_w1_propagator_mpo,
     _exp_hermitian_gate,
+    _ext_to_cpp_ham_dict,
     _extract_purification_hamiltonian,
     _krylov_exp_hermitian,
     _spec_is_time_reversal_symmetric,
     run_purification_thermodynamics,
 )
 from .spin1 import LocalOperatorMPO, canonicalize_mps_right
+from .stm import scoped_solver_run, stm_check_stopped
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
@@ -68,6 +70,11 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
 )
+
+try:
+    import equipoise_cpp as _cpp  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - pure-Python fallback
+    _cpp = None
 
 
 # ============================================================================
@@ -579,6 +586,7 @@ class METTSResult:
     max_bond_dims_used: np.ndarray
     kubo_axes_methods: Tuple[str, str, str]
     wall_time_s: float
+    backend_used: str = "python"
 
     @property
     def method_used(self) -> str:
@@ -587,6 +595,7 @@ class METTSResult:
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
             "method_used": "metts",
+            "backend_used": self.backend_used,
             "evolver_used": self.evolver_used,
             "num_sites": int(self.num_sites),
             "local_dim": int(self.local_dim),
@@ -636,6 +645,7 @@ def run_metts_thermodynamics(
     include_metadata_van_vleck: bool = True,
     compute_susceptibility: bool = True,
     finite_field_delta_T: float | None = None,
+    use_cpp: bool = True,
     seed: int = 42,
 ) -> METTSResult:
     """
@@ -713,244 +723,345 @@ def run_metts_thermodynamics(
     n_samp = int(n_samples)
     n_warm = max(1, int(n_warmup))
     n_blk = max(2, min(int(n_jackknife_blocks), n_samp))
+    can_use_cpp = bool(use_cpp and _cpp is not None and hasattr(_cpp, "run_metts_step"))
+    backend_str = "cpp20_kamestm" if can_use_cpp else "python"
+    tot_stm_units = n_t * (n_warm + n_samp)
+    ham0_cpp = _ext_to_cpp_ham_dict(ext0, include_bond_hs=ev_used.startswith("tebd")) if can_use_cpp else None
 
-    for t_idx, t_k in enumerate(temps):
-        rng = np.random.default_rng(int(seed) + 7919 * t_idx)
-        beta = 1.0 / (KB_MEV_PER_K * float(t_k))
-        kt = 1.0 / beta
-
-        # Prepare perturbed Hamiltonians at this temperature if non-commuting Kubo susceptibility is needed
-        db_T = (
-            float(finite_field_delta_T)
-            if finite_field_delta_T is not None
-            else max(0.015, min(0.04, 0.035 * min(kt, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
-        )
-        pert_exts: Dict[Tuple[int, int], Tuple[_ExtractedPhysicalHamiltonian, str, List[np.ndarray] | None]] = {}
-        if compute_susceptibility:
-            for b_ax in range(3):
-                if axes_methods[b_ax] == "commuting_exact_covariance":
-                    continue
-                signs_to_build = (+1, -1) if not tr_sym else (+1, -1)
-                # Note: always running (+dB, -dB) on the SAME CPS |i_k> cancels single-sample CPS
-                # magnetization <phi_k(0)|M_a|phi_k(0)> != 0 completely by Common Random Numbers!
-                for sgn in signs_to_build:
-                    b_vec = [0.0, 0.0, 0.0]
-                    b_vec[b_ax] = float(sgn) * db_T
-                    ext_b = _extract_purification_hamiltonian(
-                        sp,
-                        energy_scale_meV=e_scale,
-                        g_tensor_override=g_tensor,
-                        van_vleck_chi_override=van_vleck_chi_emu_per_mol,
-                        include_metadata_van_vleck=include_metadata_van_vleck,
-                        extra_field_cubic_T=b_vec,
-                    )
-                    ev_b = "tebd" if (ev_used.startswith("tebd") and ext_b.is_nearest_neighbor_1d) else "hybrid_w1_tdvp2"
-                    bhs_b = _build_nn_bond_hamiltonians(ext_b) if ev_b == "tebd" else None
-                    pert_exts[(b_ax, sgn)] = (ext_b, ev_b, bhs_b)
-
-        # Initialize random CPS in mixed MUB bases, tracking per-site basis index so every
-        # subsequent Born collapse switches strictly to a mutually unbiased basis (`b_new != b_prev`,
-        # chosen independently of measurement outcomes so `rho(beta)` remains exact at every step).
-        prev_b_idx = [int(rng.integers(0, n_bases)) for _ in range(n_sites)]
-        cps_cur = [
-            bases[prev_b_idx[s_i]][:, int(rng.integers(0, d))].copy()
-            for s_i in range(n_sites)
-        ]
-
-        # Per-sample additive observables vector for Block-Jackknife:
-        #   [0]: E, [1]: E^2, [2..4]: M_x, M_y, M_z,
-        #   [5..13]: M_a * M_b (9 entries, for commuting axes),
-        #   [14..16]: r(+dB_b) (3), [17..25]: r(+dB_b) * M_a(+dB_b) (3x3),
-        #   [26..28]: r(-dB_b) (3), [29..37]: r(-dB_b) * M_a(-dB_b) (3x3)
-        raw_vecs: List[np.ndarray] = []
-        hs_list: List[float] = []
-        ms_list: List[float] = []
-        mchi_val = 1
-
-        for step in range(n_warm + n_samp):
-            mps0, ln_nrm0, ents0 = _cool_cps_to_metts(
-                ext0,
-                cps_cur,
-                beta,
-                chi_max=int(chi_max),
-                evolver=ev_used,
-                dbeta_max=dbeta_max,
-                precomputed_bond_hs=bond_hs0,
+    with scoped_solver_run(
+        action="run_metts_thermodynamics",
+        family=sp.family,
+        solver="metts",
+    ) as (run_node, is_top):
+        if is_top:
+            run_node.init_finite_temperature(
+                temps,
+                solver="metts",
+                total_units=tot_stm_units,
+                total_samples=n_samp,
+                phase="metts_warmup",
+                backend=backend_str,
             )
-            if step >= n_warm:
-                rec = np.zeros(38, dtype=np.float64)
-                e1 = ext0.mpo_meV.expectation(mps0)
-                e2 = ext0.mpo_meV.expectation_squared(mps0)
-                rec[0] = e1
-                rec[1] = e2
-                m_vec = np.zeros(3, dtype=np.float64)
-                mm_mat = np.zeros((3, 3), dtype=np.float64)
-                for a_i in range(3):
-                    ma, ma2 = _pure_expectation_one_body_sum_and_cov(mps0, ext0.mag_site_ops_muB[a_i])
-                    m_vec[a_i] = ma
-                    mm_mat[a_i, a_i] = ma2
-                for a_i in range(3):
-                    for b_i in range(a_i + 1, 3):
-                        if ext0.mag_commutes_with_h[a_i] and ext0.mag_commutes_with_h[b_i]:
-                            _, mab = _pure_expectation_one_body_sum_and_cov(
-                                mps0, ext0.mag_site_ops_muB[a_i], ext0.mag_site_ops_muB[b_i]
-                            )
-                            mm_mat[a_i, b_i] = mab
-                            mm_mat[b_i, a_i] = mab
-                rec[2:5] = m_vec
-                rec[5:14] = mm_mat.reshape(9)
+            if can_use_cpp and run_node._cpp_handle is not None:
+                run_node._cpp_handle.init_finite_temperature(
+                    temps.tolist(), "metts_warmup", tot_stm_units, n_samp
+                )
 
-                if compute_susceptibility:
-                    for b_ax in range(3):
-                        if axes_methods[b_ax] == "commuting_exact_covariance":
-                            continue
-                        ext_p, ev_p, bhs_p = pert_exts[(b_ax, +1)]
-                        ext_m, ev_m, bhs_m = pert_exts[(b_ax, -1)]
-                        mps_p, ln_p, _ = _cool_cps_to_metts(
-                            ext_p, cps_cur, beta, chi_max=int(chi_max), evolver=ev_p, dbeta_max=dbeta_max, precomputed_bond_hs=bhs_p
-                        )
-                        mps_m, ln_m, _ = _cool_cps_to_metts(
-                            ext_m, cps_cur, beta, chi_max=int(chi_max), evolver=ev_m, dbeta_max=dbeta_max, precomputed_bond_hs=bhs_m
-                        )
-                        rp = math.exp(max(-60.0, min(60.0, 2.0 * (ln_p - ln_nrm0))))
-                        rm = math.exp(max(-60.0, min(60.0, 2.0 * (ln_m - ln_nrm0))))
-                        rec[14 + b_ax] = rp
-                        rec[26 + b_ax] = rm
-                        for a_i in range(3):
-                            mp_a, _ = _pure_expectation_one_body_sum_and_cov(mps_p, ext_p.mag_site_ops_muB[a_i])
-                            mm_a, _ = _pure_expectation_one_body_sum_and_cov(mps_m, ext_m.mag_site_ops_muB[a_i])
-                            rec[17 + 3 * b_ax + a_i] = rp * mp_a
-                            rec[29 + 3 * b_ax + a_i] = rm * mm_a
+        for t_idx, t_k in enumerate(temps):
+            rng = np.random.default_rng(int(seed) + 7919 * t_idx)
+            beta = 1.0 / (KB_MEV_PER_K * float(t_k))
+            kt = 1.0 / beta
 
-                raw_vecs.append(rec)
-                hs_list.append(float(ents0[(n_sites - 1) // 2]))
-                ms_list.append(float(np.max(ents0)))
-                mchi_val = max(mchi_val, max(int(t.shape[2]) for t in mps0[:-1]))
-
-            # Collapse to next CPS using strictly non-repeating per-site MUB bases (`b_new != b_prev`),
-            # guaranteeing |<b_new | b_prev>|^2 == 1/d on every site while keeping basis selection
-            # independent of quantum outcomes (exact rho(beta) stationarity).
-            next_b_idx = [
-                (prev_b_idx[s_i] + 1 + int(rng.integers(0, max(1, n_bases - 1)))) % n_bases
-                for s_i in range(n_sites)
-            ]
-            site_b = [bases[b_i] for b_i in next_b_idx]
-            prev_b_idx = next_b_idx
-            cps_cur = _collapse_pure_mps_to_cps(mps0, site_b, rng)
-
-        # Group `raw_vecs` into `n_blk` contiguous Markov blocks for autocorrelation-safe Jackknife!
-        arr_all = np.stack(raw_vecs, axis=0)
-        splits = np.array_split(arr_all, n_blk, axis=0)
-        blk_means = [np.mean(sp_blk, axis=0) for sp_blk in splits if sp_blk.shape[0] > 0]
-
-        denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
-
-        def _est_fn(avg: np.ndarray) -> np.ndarray:
-            e_m = float(avg[0])
-            var_e = max(0.0, float(avg[1]) - e_m * e_m)
-            u_s = e_m / float(n_sites)
-            c_s = (R_GAS_J_PER_MOL_K / float(n_sites)) * (beta * beta * var_e)
-            m_m = avg[2:5]
-            mag_s = (m_m / float(n_sites)) + ext0.mu_vv_per_site_muB
-
-            chi_t = np.zeros((3, 3), dtype=np.float64)
+            db_T = (
+                float(finite_field_delta_T)
+                if finite_field_delta_T is not None
+                else max(0.015, min(0.04, 0.035 * min(kt, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
+            )
+            pert_exts: Dict[Tuple[int, int], Tuple[_ExtractedPhysicalHamiltonian, str, List[np.ndarray] | None]] = {}
+            pert_keys_cpp: List[Tuple[int, int]] = []
+            pert_hams_cpp: List[Dict[str, Any]] = []
+            pert_evs_cpp: List[str] = []
             if compute_susceptibility:
-                mm_avg = avg[5:14].reshape(3, 3)
                 for b_ax in range(3):
                     if axes_methods[b_ax] == "commuting_exact_covariance":
-                        for a_ax in range(3):
-                            if ext0.mag_commutes_with_h[a_ax]:
-                                cov_ab = float(mm_avg[a_ax, b_ax] - m_m[a_ax] * m_m[b_ax])
-                                if a_ax == b_ax:
-                                    cov_ab = max(0.0, cov_ab)
-                                chi_t[a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * (beta * cov_ab / float(n_sites))
+                        continue
+                    for sgn in (+1, -1):
+                        b_vec = [0.0, 0.0, 0.0]
+                        b_vec[b_ax] = float(sgn) * db_T
+                        ext_b = _extract_purification_hamiltonian(
+                            sp,
+                            energy_scale_meV=e_scale,
+                            g_tensor_override=g_tensor,
+                            van_vleck_chi_override=van_vleck_chi_emu_per_mol,
+                            include_metadata_van_vleck=include_metadata_van_vleck,
+                            extra_field_cubic_T=b_vec,
+                        )
+                        ev_b = "tebd" if (ev_used.startswith("tebd") and ext_b.is_nearest_neighbor_1d) else "hybrid_w1_tdvp2"
+                        if can_use_cpp:
+                            pert_keys_cpp.append((int(b_ax), int(sgn)))
+                            pert_hams_cpp.append(_ext_to_cpp_ham_dict(ext_b, include_bond_hs=(ev_b == "tebd")))
+                            pert_evs_cpp.append(ev_b)
+                        else:
+                            bhs_b = _build_nn_bond_hamiltonians(ext_b) if ev_b == "tebd" else None
+                            pert_exts[(b_ax, sgn)] = (ext_b, ev_b, bhs_b)
+
+            prev_b_idx = [int(rng.integers(0, n_bases)) for _ in range(n_sites)]
+            cps_cur = [
+                bases[prev_b_idx[s_i]][:, int(rng.integers(0, d))].copy()
+                for s_i in range(n_sites)
+            ]
+
+            raw_vecs: List[np.ndarray] = []
+            hs_list: List[float] = []
+            ms_list: List[float] = []
+            mchi_val = 1
+            denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
+
+            def _est_fn(avg: np.ndarray) -> np.ndarray:
+                e_m = float(avg[0])
+                var_e = max(0.0, float(avg[1]) - e_m * e_m)
+                u_s = e_m / float(n_sites)
+                c_s = (R_GAS_J_PER_MOL_K / float(n_sites)) * (beta * beta * var_e)
+                m_m = avg[2:5]
+                mag_s = (m_m / float(n_sites)) + ext0.mu_vv_per_site_muB
+
+                chi_t = np.zeros((3, 3), dtype=np.float64)
+                if compute_susceptibility:
+                    mm_avg = avg[5:14].reshape(3, 3)
+                    for b_ax in range(3):
+                        if axes_methods[b_ax] == "commuting_exact_covariance":
+                            for a_ax in range(3):
+                                if ext0.mag_commutes_with_h[a_ax]:
+                                    cov_ab = float(mm_avg[a_ax, b_ax] - m_m[a_ax] * m_m[b_ax])
+                                    if a_ax == b_ax:
+                                        cov_ab = max(0.0, cov_ab)
+                                    chi_t[a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * (beta * cov_ab / float(n_sites))
+                        else:
+                            rp_m = max(1.0e-12, float(avg[14 + b_ax]))
+                            rm_m = max(1.0e-12, float(avg[26 + b_ax]))
+                            mp_vec = avg[17 + 3 * b_ax : 20 + 3 * b_ax] / rp_m
+                            mm_vec = avg[29 + 3 * b_ax : 32 + 3 * b_ax] / rm_m
+                            chi_t[:, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_vec - mm_vec) / denom_mev)
+                    chi_t = 0.5 * (chi_t + chi_t.T) + ext0.van_vleck_chi_emu_per_mol
+                chi_i = float(np.trace(chi_t) / 3.0)
+                return np.concatenate([[u_s, c_s, chi_i], mag_s, chi_t.reshape(9)])
+
+            for step in range(n_warm + n_samp):
+                stm_check_stopped()
+                next_b_idx = [
+                    (prev_b_idx[s_i] + 1 + int(rng.integers(0, max(1, n_bases - 1)))) % n_bases
+                    for s_i in range(n_sites)
+                ]
+                site_b = [bases[b_i] for b_i in next_b_idx]
+                prev_b_idx = next_b_idx
+                do_meas = step >= n_warm
+
+                if can_use_cpp:
+                    u_draws = rng.random(n_sites).tolist()
+                    step_d = _cpp.run_metts_step(
+                        ham0_cpp,
+                        pert_keys_cpp,
+                        pert_hams_cpp,
+                        ev_used,
+                        pert_evs_cpp,
+                        cps_cur,
+                        float(beta),
+                        int(chi_max),
+                        float(dbeta_max) if dbeta_max is not None else -1.0,
+                        bool(do_meas),
+                        site_b,
+                        u_draws,
+                    )
+                    cps_cur = [np.asarray(v, dtype=np.complex128).copy() for v in step_d["next_cps"]]
+                    if do_meas:
+                        raw_vecs.append(np.asarray(step_d["rec38"], dtype=np.float64))
+                        hs_list.append(float(step_d["half_s"]))
+                        ms_list.append(float(step_d["max_s"]))
+                        mchi_val = max(mchi_val, int(step_d["max_chi"]))
+                else:
+                    mps0, ln_nrm0, ents0 = _cool_cps_to_metts(
+                        ext0,
+                        cps_cur,
+                        beta,
+                        chi_max=int(chi_max),
+                        evolver=ev_used,
+                        dbeta_max=dbeta_max,
+                        precomputed_bond_hs=bond_hs0,
+                    )
+                    if do_meas:
+                        rec = np.zeros(38, dtype=np.float64)
+                        e1 = ext0.mpo_meV.expectation(mps0)
+                        e2 = ext0.mpo_meV.expectation_squared(mps0)
+                        rec[0] = e1
+                        rec[1] = e2
+                        m_vec = np.zeros(3, dtype=np.float64)
+                        mm_mat = np.zeros((3, 3), dtype=np.float64)
+                        for a_i in range(3):
+                            ma, ma2 = _pure_expectation_one_body_sum_and_cov(mps0, ext0.mag_site_ops_muB[a_i])
+                            m_vec[a_i] = ma
+                            mm_mat[a_i, a_i] = ma2
+                        for a_i in range(3):
+                            for b_i in range(a_i + 1, 3):
+                                if ext0.mag_commutes_with_h[a_i] and ext0.mag_commutes_with_h[b_i]:
+                                    _, mab = _pure_expectation_one_body_sum_and_cov(
+                                        mps0, ext0.mag_site_ops_muB[a_i], ext0.mag_site_ops_muB[b_i]
+                                    )
+                                    mm_mat[a_i, b_i] = mab
+                                    mm_mat[b_i, a_i] = mab
+                        rec[2:5] = m_vec
+                        rec[5:14] = mm_mat.reshape(9)
+
+                        if compute_susceptibility:
+                            for b_ax in range(3):
+                                if axes_methods[b_ax] == "commuting_exact_covariance":
+                                    continue
+                                ext_p, ev_p, bhs_p = pert_exts[(b_ax, +1)]
+                                ext_m, ev_m, bhs_m = pert_exts[(b_ax, -1)]
+                                mps_p, ln_p, _ = _cool_cps_to_metts(
+                                    ext_p, cps_cur, beta, chi_max=int(chi_max), evolver=ev_p, dbeta_max=dbeta_max, precomputed_bond_hs=bhs_p
+                                )
+                                mps_m, ln_m, _ = _cool_cps_to_metts(
+                                    ext_m, cps_cur, beta, chi_max=int(chi_max), evolver=ev_m, dbeta_max=dbeta_max, precomputed_bond_hs=bhs_m
+                                )
+                                rp = math.exp(max(-60.0, min(60.0, 2.0 * (ln_p - ln_nrm0))))
+                                rm = math.exp(max(-60.0, min(60.0, 2.0 * (ln_m - ln_nrm0))))
+                                rec[14 + b_ax] = rp
+                                rec[26 + b_ax] = rm
+                                for a_i in range(3):
+                                    mp_a, _ = _pure_expectation_one_body_sum_and_cov(mps_p, ext_p.mag_site_ops_muB[a_i])
+                                    mm_a, _ = _pure_expectation_one_body_sum_and_cov(mps_m, ext_m.mag_site_ops_muB[a_i])
+                                    rec[17 + 3 * b_ax + a_i] = rp * mp_a
+                                    rec[29 + 3 * b_ax + a_i] = rm * mm_a
+
+                        raw_vecs.append(rec)
+                        hs_list.append(float(ents0[(n_sites - 1) // 2]))
+                        ms_list.append(float(np.max(ents0)))
+                        mchi_val = max(mchi_val, max(int(t.shape[2]) for t in mps0[:-1]))
+
+                    cps_cur = _collapse_pure_mps_to_cps(mps0, site_b, rng)
+
+                if is_top:
+                    done_u = t_idx * (n_warm + n_samp) + step + 1
+                    cur_cnt = len(raw_vecs)
+                    if cur_cnt > 0:
+                        run_est = _est_fn(np.mean(np.stack(raw_vecs, axis=0), axis=0))
+                        u_run = float(run_est[0])
+                        c_run = float(run_est[1])
+                        chi_run = float(run_est[2]) if compute_susceptibility else float("nan")
+                        hs_run = float(np.mean(hs_list))
+                        st_lbl = "done" if cur_cnt == n_samp else f"sampling({cur_cnt}/{n_samp})"
+                        ph_lbl = f"T_{t_k:.3g}K_sample_{cur_cnt}/{n_samp}"
                     else:
-                        rp_m = max(1.0e-12, float(avg[14 + b_ax]))
-                        rm_m = max(1.0e-12, float(avg[26 + b_ax]))
-                        mp_vec = avg[17 + 3 * b_ax : 20 + 3 * b_ax] / rp_m
-                        mm_vec = avg[29 + 3 * b_ax : 32 + 3 * b_ax] / rm_m
-                        chi_t[:, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_vec - mm_vec) / denom_mev)
-                chi_t = 0.5 * (chi_t + chi_t.T) + ext0.van_vleck_chi_emu_per_mol
-            chi_i = float(np.trace(chi_t) / 3.0)
-            return np.concatenate([[u_s, c_s, chi_i], mag_s, chi_t.reshape(9)])
+                        u_run = float("nan")
+                        c_run = float("nan")
+                        chi_run = float("nan")
+                        hs_run = float("nan")
+                        st_lbl = f"warmup({step + 1}/{n_warm})"
+                        ph_lbl = f"T_{t_k:.3g}K_warmup_{step + 1}/{n_warm}"
+                    run_node.publish_python_finite_temperature(
+                        phase=ph_lbl,
+                        completed_units=done_u,
+                        total_units=tot_stm_units,
+                        temp_index=t_idx,
+                        state_label=st_lbl,
+                        u_per_site_meV=(None if math.isnan(u_run) else u_run),
+                        c_J_mol_K=(None if math.isnan(c_run) else c_run),
+                        chi_iso_emu_mol=(None if math.isnan(chi_run) else chi_run),
+                        half_cut_entropy=(None if math.isnan(hs_run) else hs_run),
+                        max_bond_dim=mchi_val,
+                        sample_count=cur_cnt,
+                        backend=backend_str,
+                    )
+                    if can_use_cpp and run_node._cpp_handle is not None:
+                        run_node._cpp_handle.publish_finite_temperature_point(
+                            ph_lbl,
+                            done_u,
+                            tot_stm_units,
+                            t_idx,
+                            st_lbl,
+                            u_run,
+                            c_run,
+                            float("nan"),
+                            chi_run,
+                            hs_run,
+                            mchi_val,
+                            cur_cnt,
+                        )
 
-        est_full, se_full = _jackknife_mean_and_se(blk_means, _est_fn)
-        u_site[t_idx] = est_full[0]
-        u_err[t_idx] = se_full[0]
-        c_mol[t_idx] = est_full[1]
-        c_err[t_idx] = se_full[1]
-        chi_iso[t_idx] = est_full[2]
-        chi_iso_err[t_idx] = se_full[2]
-        mag_site[t_idx] = est_full[3:6]
-        mag_err[t_idx] = se_full[3:6]
-        chi_ten[t_idx] = est_full[6:15].reshape(3, 3)
-        chi_ten_err[t_idx] = se_full[6:15].reshape(3, 3)
-        half_s_mean[t_idx] = float(np.mean(hs_list))
-        max_s_mean[t_idx] = float(np.mean(ms_list))
-        max_chi_used[t_idx] = mchi_val
+            arr_all = np.stack(raw_vecs, axis=0)
+            splits = np.array_split(arr_all, n_blk, axis=0)
+            blk_means = [np.mean(sp_blk, axis=0) for sp_blk in splits if sp_blk.shape[0] > 0]
 
-    # Entropy: if multiple temperatures span up to high T (`beta_min * E_typ <= 0.35`), integrate
-    # `S(beta) = S(beta_min) + R * [beta U(beta) - beta_min U(beta_min) - int_{beta_min}^beta U(b) db]`;
-    # otherwise leave explicitly as `NaN` (honest single-T MCMC reporting).
-    s_mol = np.full(n_t, np.nan, dtype=np.float64)
-    s_err = np.full(n_t, np.nan, dtype=np.float64)
-    if n_t >= 2:
-        betas_all = 1.0 / (KB_MEV_PER_K * temps)
-        ord_b = np.argsort(betas_all)
-        b_sorted = betas_all[ord_b]
-        u_sorted = u_site[ord_b]
-        u_se_sorted = u_err[ord_b]
-        if b_sorted[0] * ext0.energy_scale_typical_meV <= 0.45:
-            # High-T anchor: ln Z(b0)/N ~= ln d - b0 * u(0) - 0.5 b0^2 var -> trapezoidal from (0, u_sorted[0])
-            # Using exact thermodynamic identity dS = dU / T => S(T_hi) - S(T) = int_T^{T_hi} (C(T') / T') dT'
-            # or beta-integration: ln(Z(b)/d^N)/N = -int_0^b u(b') db' (with u(0) = Tr(H)/(N d^N) = const_shift/N)!
-            u_inf = float(ext0.const_shift_meV) / float(n_sites)
-            int_u = np.zeros(n_t, dtype=np.float64)
-            int_var = np.zeros(n_t, dtype=np.float64)
-            int_u[0] = 0.5 * b_sorted[0] * (u_inf + u_sorted[0])
-            int_var[0] = (0.5 * b_sorted[0] * u_se_sorted[0]) ** 2
-            for k_i in range(1, n_t):
-                db_k = b_sorted[k_i] - b_sorted[k_i - 1]
-                int_u[k_i] = int_u[k_i - 1] + 0.5 * db_k * (u_sorted[k_i - 1] + u_sorted[k_i])
-                int_var[k_i] = int_var[k_i - 1] + (0.5 * db_k) ** 2 * (
-                    u_se_sorted[k_i - 1] ** 2 + u_se_sorted[k_i] ** 2
+            est_full, se_full = _jackknife_mean_and_se(blk_means, _est_fn)
+            u_site[t_idx] = est_full[0]
+            u_err[t_idx] = se_full[0]
+            c_mol[t_idx] = est_full[1]
+            c_err[t_idx] = se_full[1]
+            chi_iso[t_idx] = est_full[2]
+            chi_iso_err[t_idx] = se_full[2]
+            mag_site[t_idx] = est_full[3:6]
+            mag_err[t_idx] = se_full[3:6]
+            chi_ten[t_idx] = est_full[6:15].reshape(3, 3)
+            chi_ten_err[t_idx] = se_full[6:15].reshape(3, 3)
+            half_s_mean[t_idx] = float(np.mean(hs_list))
+            max_s_mean[t_idx] = float(np.mean(ms_list))
+            max_chi_used[t_idx] = mchi_val
+
+        # Entropy integration when temperatures span up to high T (`beta_min * E_typ <= 0.45`)
+        s_mol = np.full(n_t, np.nan, dtype=np.float64)
+        s_err = np.full(n_t, np.nan, dtype=np.float64)
+        if n_t >= 2:
+            betas_all = 1.0 / (KB_MEV_PER_K * temps)
+            ord_b = np.argsort(betas_all)
+            b_sorted = betas_all[ord_b]
+            u_sorted = u_site[ord_b]
+            u_se_sorted = u_err[ord_b]
+            if b_sorted[0] * ext0.energy_scale_typical_meV <= 0.45:
+                u_inf = float(ext0.const_shift_meV) / float(n_sites)
+                int_u = np.zeros(n_t, dtype=np.float64)
+                int_var = np.zeros(n_t, dtype=np.float64)
+                int_u[0] = 0.5 * b_sorted[0] * (u_inf + u_sorted[0])
+                int_var[0] = (0.5 * b_sorted[0] * u_se_sorted[0]) ** 2
+                for k_i in range(1, n_t):
+                    db_k = b_sorted[k_i] - b_sorted[k_i - 1]
+                    int_u[k_i] = int_u[k_i - 1] + 0.5 * db_k * (u_sorted[k_i - 1] + u_sorted[k_i])
+                    int_var[k_i] = int_var[k_i - 1] + (0.5 * db_k) ** 2 * (
+                        u_se_sorted[k_i - 1] ** 2 + u_se_sorted[k_i] ** 2
+                    )
+                s_sorted = R_GAS_J_PER_MOL_K * np.maximum(
+                    0.0, math.log(float(d)) - int_u + b_sorted * u_sorted
                 )
-            s_sorted = R_GAS_J_PER_MOL_K * np.maximum(
-                0.0, math.log(float(d)) - int_u + b_sorted * u_sorted
-            )
-            se_sorted = R_GAS_J_PER_MOL_K * np.sqrt(int_var + (b_sorted * u_se_sorted) ** 2)
-            inv_b = np.argsort(ord_b)
-            s_mol = s_sorted[inv_b]
-            s_err = se_sorted[inv_b]
+                se_sorted = R_GAS_J_PER_MOL_K * np.sqrt(int_var + (b_sorted * u_se_sorted) ** 2)
+                inv_b = np.argsort(ord_b)
+                s_mol = s_sorted[inv_b]
+                s_err = se_sorted[inv_b]
 
-    elapsed = time.perf_counter() - t0
-    return METTSResult(
-        evolver_used=ev_used,
-        num_sites=n_sites,
-        local_dim=d,
-        chi_max=int(chi_max),
-        n_samples=n_samp,
-        n_warmup=n_warm,
-        temperatures_K=temps.copy(),
-        internal_energy_per_site_meV=u_site,
-        internal_energy_err_meV=u_err,
-        specific_heat_J_per_mol_K=c_mol,
-        specific_heat_err_J_per_mol_K=c_err,
-        entropy_J_per_mol_K=s_mol,
-        entropy_err_J_per_mol_K=s_err,
-        magnetization_per_site_muB=mag_site,
-        magnetization_err_muB=mag_err,
-        chi_kubo_tensor_emu_per_mol=chi_ten,
-        chi_kubo_tensor_err_emu_per_mol=chi_ten_err,
-        chi_iso_emu_per_mol=chi_iso,
-        chi_iso_err_emu_per_mol=chi_iso_err,
-        van_vleck_chi_added_emu_per_mol=ext0.van_vleck_chi_emu_per_mol.copy(),
-        mean_half_cut_entropies=half_s_mean,
-        mean_max_bond_entropies=max_s_mean,
-        max_bond_dims_used=max_chi_used,
-        kubo_axes_methods=(axes_methods[0], axes_methods[1], axes_methods[2]),
-        wall_time_s=elapsed,
-    )
+        elapsed = time.perf_counter() - t0
+        res = METTSResult(
+            evolver_used=ev_used,
+            num_sites=n_sites,
+            local_dim=d,
+            chi_max=int(chi_max),
+            n_samples=n_samp,
+            n_warmup=n_warm,
+            temperatures_K=temps.copy(),
+            internal_energy_per_site_meV=u_site,
+            internal_energy_err_meV=u_err,
+            specific_heat_J_per_mol_K=c_mol,
+            specific_heat_err_J_per_mol_K=c_err,
+            entropy_J_per_mol_K=s_mol,
+            entropy_err_J_per_mol_K=s_err,
+            magnetization_per_site_muB=mag_site,
+            magnetization_err_muB=mag_err,
+            chi_kubo_tensor_emu_per_mol=chi_ten,
+            chi_kubo_tensor_err_emu_per_mol=chi_ten_err,
+            chi_iso_emu_per_mol=chi_iso,
+            chi_iso_err_emu_per_mol=chi_iso_err,
+            van_vleck_chi_added_emu_per_mol=ext0.van_vleck_chi_emu_per_mol.copy(),
+            mean_half_cut_entropies=half_s_mean,
+            mean_max_bond_entropies=max_s_mean,
+            max_bond_dims_used=max_chi_used,
+            kubo_axes_methods=(axes_methods[0], axes_methods[1], axes_methods[2]),
+            wall_time_s=elapsed,
+            backend_used=backend_str,
+        )
+        if is_top:
+            run_node.publish_python_finite_temperature(
+                phase="completed",
+                completed_units=tot_stm_units,
+                total_units=tot_stm_units,
+                state_label="done",
+                u_per_site_meV=u_site,
+                c_J_mol_K=c_mol,
+                s_J_mol_K=s_mol,
+                chi_iso_emu_mol=(chi_iso if compute_susceptibility else None),
+                half_cut_entropy=half_s_mean,
+                max_bond_dim=max_chi_used,
+                sample_count=np.full(n_t, n_samp, dtype=np.int32),
+                backend=backend_str,
+            )
+            run_node.mark_completed(res.to_summary_dict(), certificate_issued=True)
+        return res
 
 
 def compare_purification_and_metts(
@@ -964,6 +1075,7 @@ def compare_purification_and_metts(
     ancilla_gauge: str = "hauschild_u4",
     physical_frame: Any = None,
     compute_susceptibility: bool = True,
+    use_cpp: bool = True,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """
@@ -983,6 +1095,7 @@ def compare_purification_and_metts(
         ancilla_gauge=ancilla_gauge,
         physical_frame=physical_frame,
         compute_susceptibility=compute_susceptibility,
+        use_cpp=use_cpp,
     )
     mt: METTSResult = run_metts_thermodynamics(
         sp,
@@ -991,6 +1104,7 @@ def compare_purification_and_metts(
         n_samples=int(metts_n_samples),
         n_warmup=int(metts_n_warmup),
         compute_susceptibility=compute_susceptibility,
+        use_cpp=use_cpp,
         seed=seed,
     )
 

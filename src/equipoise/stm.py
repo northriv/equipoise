@@ -458,6 +458,57 @@ class RunSnapshot:
     def residual_norm(self) -> float:
         return float(self._data.get("residual_norm", float("nan")))
 
+    # --- Finite-temperature thermodynamics & real-time dynamics CoW arrays ---
+    @property
+    def temperatures_K(self) -> np.ndarray:
+        if "temperatures_K" in self._data:
+            return self._data["temperatures_K"]
+        return self._data.get("temperatures", _freeze_array([]))
+
+    @property
+    def internal_energy_per_site_meV(self) -> np.ndarray:
+        return self._data.get("internal_energy_per_site_meV", _freeze_array([]))
+
+    @property
+    def specific_heat_J_per_mol_K(self) -> np.ndarray:
+        return self._data.get("specific_heat_J_per_mol_K", _freeze_array([]))
+
+    @property
+    def entropy_J_per_mol_K(self) -> np.ndarray:
+        return self._data.get("entropy_J_per_mol_K", _freeze_array([]))
+
+    @property
+    def chi_iso_emu_per_mol(self) -> np.ndarray:
+        return self._data.get("chi_iso_emu_per_mol", _freeze_array([]))
+
+    @property
+    def completed_samples(self) -> np.ndarray:
+        return self._data.get("completed_samples", _freeze_array([], dtype=np.int32))
+
+    @property
+    def total_samples(self) -> int:
+        return int(self._data.get("total_samples", 0))
+
+    @property
+    def times_meV_inv(self) -> np.ndarray:
+        return self._data.get("times_meV_inv", _freeze_array([]))
+
+    @property
+    def completed_time_steps(self) -> np.ndarray:
+        return self._data.get("completed_time_steps", _freeze_array([], dtype=np.int32))
+
+    @property
+    def total_time_steps(self) -> int:
+        return int(self._data.get("total_time_steps", 0))
+
+    @property
+    def local_autocorr_re(self) -> np.ndarray:
+        return self._data.get("local_autocorr_re", _freeze_array([]))
+
+    @property
+    def nmr_inv_t1_s_inv(self) -> np.ndarray:
+        return self._data.get("nmr_inv_t1_s_inv", _freeze_array([]))
+
     def keys(self) -> Sequence[str]:
         return tuple(self._data.keys())
 
@@ -534,6 +585,59 @@ class RunSnapshot:
             return [{"check_idx": i + 1, "ritz_energy_per_spin": float(re[i])} for i in range(len(re))]
         if self.kind == "solver_comparison":
             return [dict(x) for x in self._data.get("completed_solvers", ())]
+        if self.kind == "finite_temperature":
+            temps = self.temperatures_K
+            u_arr = self.internal_energy_per_site_meV
+            c_arr = self.specific_heat_J_per_mol_K
+            s_arr = self.entropy_J_per_mol_K
+            chi_arr = self.chi_iso_emu_per_mol
+            hs = self.half_cut_entropies
+            bds = self.max_bond_dims
+            cs = self.completed_samples
+            sts = self._data.get("states", ())
+            rows_ft: List[Dict[str, Any]] = []
+            for k in range(len(temps)):
+                rows_ft.append(
+                    {
+                        "index": k,
+                        "T_K": float(temps[k]),
+                        "state": sts[k] if k < len(sts) else ("done" if self.status == "done" else "pending"),
+                        "U_meV": None if (k >= len(u_arr) or math.isnan(float(u_arr[k]))) else float(u_arr[k]),
+                        "C_J_mol_K": None if (k >= len(c_arr) or math.isnan(float(c_arr[k]))) else float(c_arr[k]),
+                        "S_J_mol_K": None if (k >= len(s_arr) or math.isnan(float(s_arr[k]))) else float(s_arr[k]),
+                        "chi_iso_emu_mol": None if (k >= len(chi_arr) or math.isnan(float(chi_arr[k]))) else float(chi_arr[k]),
+                        "half_cut_entropy": None if (k >= len(hs) or math.isnan(float(hs[k]))) else float(hs[k]),
+                        "max_bond_dim_used": int(bds[k]) if k < len(bds) else 0,
+                        "completed_samples": int(cs[k]) if k < len(cs) else 0,
+                        "provisional": self.provisional,
+                    }
+                )
+            return rows_ft
+        if self.kind == "finite_temperature_dynamics":
+            temps = self.temperatures_K
+            cts = self.completed_time_steps
+            ac = self.local_autocorr_re
+            t1r = self.nmr_inv_t1_s_inv
+            hs = self.half_cut_entropies
+            bds = self.max_bond_dims
+            sts = self._data.get("states", ())
+            rows_dyn: List[Dict[str, Any]] = []
+            for k in range(len(temps)):
+                rows_dyn.append(
+                    {
+                        "index": k,
+                        "T_K": float(temps[k]),
+                        "state": sts[k] if k < len(sts) else ("done" if self.status == "done" else "pending"),
+                        "completed_time_steps": int(cts[k]) if k < len(cts) else 0,
+                        "total_time_steps": self.total_time_steps,
+                        "local_autocorr_re": None if (k >= len(ac) or math.isnan(float(ac[k]))) else float(ac[k]),
+                        "nmr_inv_t1_s_inv": None if (k >= len(t1r) or math.isnan(float(t1r[k]))) else float(t1r[k]),
+                        "half_cut_entropy": None if (k >= len(hs) or math.isnan(float(hs[k]))) else float(hs[k]),
+                        "max_bond_dim_used": int(bds[k]) if k < len(bds) else 0,
+                        "provisional": self.provisional,
+                    }
+                )
+            return rows_dyn
         return [self.summary()]
 
     def summary(self) -> Dict[str, Any]:
@@ -590,6 +694,26 @@ class RunSnapshot:
         elif self.kind == "solver_comparison":
             out["completed_solvers"] = [s.get("solver") for s in self._data.get("completed_solvers", ())]
             out["pending_solvers"] = list(self._data.get("pending_solvers", ()))
+        elif self.kind == "finite_temperature":
+            temps = self.temperatures_K
+            u_arr = self.internal_energy_per_site_meV
+            chi_arr = self.chi_iso_emu_per_mol
+            out["n_temperatures"] = int(len(temps))
+            out["temperatures_seeded"] = int(np.sum(~np.isnan(u_arr))) if len(u_arr) else 0
+            out["chi_seeded"] = int(np.sum(~np.isnan(chi_arr))) if len(chi_arr) else 0
+            if self.total_samples > 0:
+                out["total_samples"] = self.total_samples
+            if len(bds := self.max_bond_dims):
+                out["max_bond_dim_used"] = int(np.max(bds))
+        elif self.kind == "finite_temperature_dynamics":
+            temps = self.temperatures_K
+            cts = self.completed_time_steps
+            out["n_temperatures"] = int(len(temps))
+            out["total_time_steps"] = self.total_time_steps
+            if len(cts):
+                out["time_steps_min_max"] = [int(np.min(cts)), int(np.max(cts))]
+            if len(bds := self.max_bond_dims):
+                out["max_bond_dim_used"] = int(np.max(bds))
         if "error" in self._data and self._data["error"]:
             out["error"] = str(self._data["error"])
         return out
@@ -617,6 +741,9 @@ class _PointProxyNode(XNodeBase):
         if shot.kind == "parameter_scan" and self._index < len(shot.values):
             return dict(shot.point(self._index))
         if shot.kind == "qmc_parallel_tempering" and self._index < len(shot.temperatures):
+            tbl = shot.table()
+            return tbl[self._index] if self._index < len(tbl) else {}
+        if shot.kind in ("finite_temperature", "finite_temperature_dynamics") and self._index < len(shot.temperatures_K):
             tbl = shot.table()
             return tbl[self._index] if self._index < len(tbl) else {}
         return {}
@@ -923,20 +1050,242 @@ class RunNode(XNodeBase):
             self._py_revision += 1
             self._py_payload = types.MappingProxyType(cur)
 
-    def mark_completed(self, result: Mapping[str, Any] | None = None) -> None:
+    def init_finite_temperature(
+        self,
+        temperatures_K: Sequence[float],
+        *,
+        solver: str,
+        total_units: int,
+        total_samples: int = 0,
+        phase: str = "initializing_cooling",
+        backend: str = "python",
+    ) -> None:
+        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        n_t = int(t_arr.size)
+        self.update_python_payload(
+            kind="finite_temperature",
+            backend=str(backend),
+            solver=str(solver),
+            status="running",
+            phase=str(phase),
+            temperatures_K=_freeze_array(t_arr, dtype=np.float64),
+            temperatures=_freeze_array(t_arr, dtype=np.float64),
+            internal_energy_per_site_meV=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            specific_heat_J_per_mol_K=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            entropy_J_per_mol_K=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            chi_iso_emu_per_mol=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            half_cut_entropies=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            max_bond_dims=_freeze_array(np.zeros(n_t, dtype=np.int32), dtype=np.int32),
+            completed_samples=_freeze_array(np.zeros(n_t, dtype=np.int32), dtype=np.int32),
+            total_samples=int(total_samples),
+            states=tuple("pending" for _ in range(n_t)),
+            completed_units=0,
+            total_units=max(1, int(total_units)),
+        )
+
+    def publish_python_finite_temperature(
+        self,
+        *,
+        phase: str,
+        completed_units: int,
+        total_units: int | None = None,
+        temp_index: int | None = None,
+        state_label: str | None = None,
+        u_per_site_meV: float | Sequence[float] | None = None,
+        c_J_mol_K: float | Sequence[float] | None = None,
+        s_J_mol_K: float | Sequence[float] | None = None,
+        chi_iso_emu_mol: float | Sequence[float] | None = None,
+        half_cut_entropy: float | Sequence[float] | None = None,
+        max_bond_dim: int | Sequence[int] | None = None,
+        sample_count: int | Sequence[int] | None = None,
+        backend: str | None = None,
+    ) -> None:
+        self.check_stopped()
+        with self._lock:
+            cur = dict(self._py_payload)
+            temps = cur.get("temperatures_K", _freeze_array([]))
+            n_t = len(temps)
+            if n_t == 0:
+                return
+            u_arr = np.array(cur["internal_energy_per_site_meV"], dtype=np.float64, copy=True)
+            c_arr = np.array(cur["specific_heat_J_per_mol_K"], dtype=np.float64, copy=True)
+            s_arr = np.array(cur["entropy_J_per_mol_K"], dtype=np.float64, copy=True)
+            chi_arr = np.array(cur["chi_iso_emu_per_mol"], dtype=np.float64, copy=True)
+            hs_arr = np.array(cur["half_cut_entropies"], dtype=np.float64, copy=True)
+            bd_arr = np.array(cur["max_bond_dims"], dtype=np.int32, copy=True)
+            cs_arr = np.array(cur["completed_samples"], dtype=np.int32, copy=True)
+            sts = list(cur.get("states", ("pending",) * n_t))
+
+            if temp_index is not None and 0 <= int(temp_index) < n_t:
+                k = int(temp_index)
+                if isinstance(u_per_site_meV, (int, float)):
+                    u_arr[k] = float(u_per_site_meV)
+                if isinstance(c_J_mol_K, (int, float)):
+                    c_arr[k] = float(c_J_mol_K)
+                if isinstance(s_J_mol_K, (int, float)):
+                    s_arr[k] = float(s_J_mol_K)
+                if isinstance(chi_iso_emu_mol, (int, float)):
+                    chi_arr[k] = float(chi_iso_emu_mol)
+                if isinstance(half_cut_entropy, (int, float)):
+                    hs_arr[k] = float(half_cut_entropy)
+                if isinstance(max_bond_dim, (int, np.integer)):
+                    bd_arr[k] = max(int(bd_arr[k]), int(max_bond_dim))
+                if isinstance(sample_count, (int, np.integer)):
+                    cs_arr[k] = int(sample_count)
+                if state_label is not None:
+                    sts[k] = str(state_label)
+            else:
+                if u_per_site_meV is not None and not isinstance(u_per_site_meV, (int, float)):
+                    u_arr[:] = np.asarray(u_per_site_meV, dtype=np.float64).reshape(n_t)
+                if c_J_mol_K is not None and not isinstance(c_J_mol_K, (int, float)):
+                    c_arr[:] = np.asarray(c_J_mol_K, dtype=np.float64).reshape(n_t)
+                if s_J_mol_K is not None and not isinstance(s_J_mol_K, (int, float)):
+                    s_arr[:] = np.asarray(s_J_mol_K, dtype=np.float64).reshape(n_t)
+                if chi_iso_emu_mol is not None and not isinstance(chi_iso_emu_mol, (int, float)):
+                    chi_arr[:] = np.asarray(chi_iso_emu_mol, dtype=np.float64).reshape(n_t)
+                if half_cut_entropy is not None and not isinstance(half_cut_entropy, (int, float)):
+                    hs_arr[:] = np.asarray(half_cut_entropy, dtype=np.float64).reshape(n_t)
+                if max_bond_dim is not None and not isinstance(max_bond_dim, (int, np.integer)):
+                    bd_arr[:] = np.asarray(max_bond_dim, dtype=np.int32).reshape(n_t)
+                if sample_count is not None and not isinstance(sample_count, (int, np.integer)):
+                    cs_arr[:] = np.asarray(sample_count, dtype=np.int32).reshape(n_t)
+                if state_label is not None:
+                    sts = [str(state_label)] * n_t
+
+            cur["phase"] = str(phase)
+            if backend is not None:
+                cur["backend"] = str(backend)
+            cur["internal_energy_per_site_meV"] = _freeze_array(u_arr)
+            cur["specific_heat_J_per_mol_K"] = _freeze_array(c_arr)
+            cur["entropy_J_per_mol_K"] = _freeze_array(s_arr)
+            cur["chi_iso_emu_per_mol"] = _freeze_array(chi_arr)
+            cur["half_cut_entropies"] = _freeze_array(hs_arr)
+            cur["max_bond_dims"] = _freeze_array(bd_arr, dtype=np.int32)
+            cur["completed_samples"] = _freeze_array(cs_arr, dtype=np.int32)
+            cur["states"] = tuple(sts)
+            cur["completed_units"] = max(0, int(completed_units))
+            if total_units is not None and int(total_units) > 0:
+                cur["total_units"] = int(total_units)
+            self._py_commits += 1
+            self._py_revision += 1
+            self._py_payload = types.MappingProxyType(cur)
+
+    def init_finite_temperature_dynamics(
+        self,
+        temperatures_K: Sequence[float],
+        times_meV_inv: Sequence[float],
+        *,
+        solver: str = "barthel_tfd_dynamics",
+        backend: str = "python",
+    ) -> None:
+        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        tm_arr = np.asarray(times_meV_inv, dtype=np.float64).reshape(-1)
+        n_t = int(t_arr.size)
+        n_steps = max(1, int(tm_arr.size))
+        self.update_python_payload(
+            kind="finite_temperature_dynamics",
+            backend=str(backend),
+            solver=str(solver),
+            status="running",
+            phase="cooling_initial_tfd",
+            temperatures_K=_freeze_array(t_arr, dtype=np.float64),
+            temperatures=_freeze_array(t_arr, dtype=np.float64),
+            times_meV_inv=_freeze_array(tm_arr, dtype=np.float64),
+            completed_time_steps=_freeze_array(np.zeros(n_t, dtype=np.int32), dtype=np.int32),
+            total_time_steps=n_steps,
+            local_autocorr_re=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            nmr_inv_t1_s_inv=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            half_cut_entropies=_freeze_array(np.full(n_t, np.nan), dtype=np.float64),
+            max_bond_dims=_freeze_array(np.zeros(n_t, dtype=np.int32), dtype=np.int32),
+            states=tuple("pending" for _ in range(n_t)),
+            completed_units=0,
+            total_units=max(1, n_t * n_steps),
+        )
+
+    def publish_python_finite_temperature_dynamics(
+        self,
+        *,
+        phase: str,
+        completed_units: int,
+        total_units: int | None = None,
+        temp_index: int | None = None,
+        state_label: str | None = None,
+        completed_steps_at_temp: int | None = None,
+        local_autocorr_re: float | None = None,
+        nmr_inv_t1_s_inv: float | Sequence[float] | None = None,
+        half_cut_entropy: float | None = None,
+        max_bond_dim: int | None = None,
+        backend: str | None = None,
+    ) -> None:
+        self.check_stopped()
+        with self._lock:
+            cur = dict(self._py_payload)
+            temps = cur.get("temperatures_K", _freeze_array([]))
+            n_t = len(temps)
+            if n_t == 0:
+                return
+            cts = np.array(cur["completed_time_steps"], dtype=np.int32, copy=True)
+            ac = np.array(cur["local_autocorr_re"], dtype=np.float64, copy=True)
+            t1r = np.array(cur["nmr_inv_t1_s_inv"], dtype=np.float64, copy=True)
+            hs = np.array(cur["half_cut_entropies"], dtype=np.float64, copy=True)
+            bds = np.array(cur["max_bond_dims"], dtype=np.int32, copy=True)
+            sts = list(cur.get("states", ("pending",) * n_t))
+
+            if temp_index is not None and 0 <= int(temp_index) < n_t:
+                k = int(temp_index)
+                if completed_steps_at_temp is not None:
+                    cts[k] = int(completed_steps_at_temp)
+                if isinstance(local_autocorr_re, (int, float)):
+                    ac[k] = float(local_autocorr_re)
+                if isinstance(nmr_inv_t1_s_inv, (int, float)):
+                    t1r[k] = float(nmr_inv_t1_s_inv)
+                if isinstance(half_cut_entropy, (int, float)):
+                    hs[k] = float(half_cut_entropy)
+                if isinstance(max_bond_dim, (int, np.integer)):
+                    bds[k] = max(int(bds[k]), int(max_bond_dim))
+                if state_label is not None:
+                    sts[k] = str(state_label)
+            elif nmr_inv_t1_s_inv is not None and not isinstance(nmr_inv_t1_s_inv, (int, float)):
+                t1r[:] = np.asarray(nmr_inv_t1_s_inv, dtype=np.float64).reshape(n_t)
+                if state_label is not None:
+                    sts = [str(state_label)] * n_t
+
+            cur["phase"] = str(phase)
+            if backend is not None:
+                cur["backend"] = str(backend)
+            cur["completed_time_steps"] = _freeze_array(cts, dtype=np.int32)
+            cur["local_autocorr_re"] = _freeze_array(ac)
+            cur["nmr_inv_t1_s_inv"] = _freeze_array(t1r)
+            cur["half_cut_entropies"] = _freeze_array(hs)
+            cur["max_bond_dims"] = _freeze_array(bds, dtype=np.int32)
+            cur["states"] = tuple(sts)
+            cur["completed_units"] = max(0, int(completed_units))
+            if total_units is not None and int(total_units) > 0:
+                cur["total_units"] = int(total_units)
+            self._py_commits += 1
+            self._py_revision += 1
+            self._py_payload = types.MappingProxyType(cur)
+
+    def mark_completed(
+        self,
+        result: Mapping[str, Any] | None = None,
+        *,
+        certificate_issued: bool | None = None,
+    ) -> None:
         self._finished_at = time.time()
-        cert_ok = False
+        cert_ok = False if certificate_issued is None else bool(certificate_issued)
         updates: Dict[str, Any] = {
             "status": "done",
             "phase": "completed",
             "provisional": False,
         }
         if isinstance(result, Mapping):
-            cert_ok = bool(
-                result.get("certificate") is not None
-                or result.get("points") is not None
-                or result.get("comparison") is not None
-            )
+            if certificate_issued is None:
+                cert_ok = bool(
+                    result.get("certificate") is not None
+                    or result.get("points") is not None
+                    or result.get("comparison") is not None
+                )
             obs = result.get("observables")
             if isinstance(obs, Mapping):
                 updates["final_scalars"] = _extract_scalar_observables(obs)
@@ -1038,6 +1387,9 @@ class RunNode(XNodeBase):
             n_t = len(shot.temperatures)
             idxs = sorted({0, n_t // 4, n_t // 2, (3 * n_t) // 4, max(0, n_t - 1)}) if n_t > 6 else list(range(n_t))
             return [_PointProxyNode(self, k, f"rep_{k}") for k in idxs if k < n_t]
+        if shot.kind in ("finite_temperature", "finite_temperature_dynamics"):
+            n_t = len(shot.temperatures_K)
+            return [_PointProxyNode(self, k, f"temp_{k}") for k in range(n_t)]
         return []
 
     def get_child(self, key: str) -> XNodeBase:
@@ -1045,6 +1397,8 @@ class RunNode(XNodeBase):
             return _PointProxyNode(self, int(key[3:]), key)
         if key.startswith("rep_"):
             return _PointProxyNode(self, int(key[4:]), key)
+        if key.startswith("temp_"):
+            return _PointProxyNode(self, int(key[5:]), key)
         raise KeyError(f"RunNode {self.run_id!r} has no child {key!r}")
 
 
@@ -1434,6 +1788,12 @@ def render_stm_tree(path: str = "", depth: int = 2) -> str:
                 extra = f", sweep={s.sweep}/{s.n_sweeps}, E/P={s.best_energy_per_spin:.6f}"
             elif s.kind == "krylov_ed":
                 extra = f", dim={s.sector_dim}, iter={s.lanczos_iter}"
+            elif s.kind == "finite_temperature" and len(s.temperatures_K):
+                seeded = int(np.sum(~np.isnan(s.internal_energy_per_site_meV)))
+                extra = f", T: {seeded}/{len(s.temperatures_K)} pts, max_chi={int(np.max(s.max_bond_dims)) if len(s.max_bond_dims) else 0}"
+            elif s.kind == "finite_temperature_dynamics" and len(s.temperatures_K):
+                cts = s.completed_time_steps
+                extra = f", T={len(s.temperatures_K)} pts, t_steps=[{int(np.min(cts)) if len(cts) else 0}..{int(np.max(cts)) if len(cts) else 0}]/{s.total_time_steps}"
             lines.append(
                 f"{prefix}{label} (RunNode:{s.kind}) = [{guard}] status={s.status} phase={s.phase} "
                 f"progress={s.completed_units}/{s.total_units} commits={s.stm_commits} "
@@ -1455,6 +1815,22 @@ def render_stm_tree(path: str = "", depth: int = 2) -> str:
                 lines.append(
                     f"{prefix}{label} (QmcReplica) = T={v.get('T'):.4g}: "
                     f"sweeps={v.get('swept_sweeps')}, hamming={v.get('gs_hamming')}, E/P={es}"
+                )
+            elif "T_K" in v and "U_meV" in v:
+                uv = v.get("U_meV")
+                cv = v.get("chi_iso_emu_mol")
+                us = f"{uv:.5f} meV" if isinstance(uv, float) else "pending"
+                cs = f", chi={cv:.5f}" if isinstance(cv, float) else ""
+                lines.append(
+                    f"{prefix}{label} (ThermoPoint) = T={v.get('T_K'):.4g} K [{v.get('state')}]: "
+                    f"U={us}{cs}, max_chi={v.get('max_bond_dim_used')}"
+                )
+            elif "T_K" in v and "completed_time_steps" in v:
+                t1v = v.get("nmr_inv_t1_s_inv")
+                t1s = f", 1/T1={t1v:.4g} s^-1" if isinstance(t1v, float) else ""
+                lines.append(
+                    f"{prefix}{label} (DynamicsPoint) = T={v.get('T_K'):.4g} K [{v.get('state')}]: "
+                    f"steps={v.get('completed_time_steps')}/{v.get('total_time_steps')}{t1s}"
                 )
             else:
                 lines.append(f"{prefix}{label} (Point) = {v}")

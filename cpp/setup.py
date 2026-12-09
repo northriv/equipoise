@@ -81,7 +81,9 @@ elif platform.system() == "Darwin":
         extra_compile_args.append("-mcpu=native" if arch in ("arm64", "aarch64") else "-march=native")
     if arch in ("x86_64", "amd64"):
         extra_compile_args.append("-mcx16")
-    extra_link_args = ["-mmacosx-version-min=11.0"]
+    if os.environ.get("EQUIPOISE_PORTABLE_CPP") != "1":
+        define_macros.append(("EIGEN_USE_BLAS", "1"))
+    extra_link_args = ["-mmacosx-version-min=11.0", "-framework", "Accelerate"]
 else:
     extra_compile_args = [
         "-O3",
@@ -122,6 +124,7 @@ setup(
                 "multilayer_hubbard_eigen.hpp",
                 "spin1_eigen.hpp",
                 "statevector_eigen.hpp",
+                "thermo_eigen.hpp",
                 "versor_eigen.hpp",
             ],
             include_dirs=[

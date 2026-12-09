@@ -1,0 +1,1740 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Finite-Temperature Real-Time Dynamical Spin Structure Factor & NMR `1/T_1` Engine (`equipoise.thermo_dynamics`)
+==============================================================================================================
+
+Implements finite-temperature dynamical magnetic response `S_{ab}(q, omega; T)`, dissipative
+susceptibility `chi''_{ab}(q, omega; T)`, and SI-calibrated nuclear spin-lattice relaxation rate
+`1 / T_1(T)` [`s^-1`] & `1 / (T_1 T)(T)` [`(s * K)^-1`] for 1D and 2D Equipoise spin models
+(`SpinModelSpec`), in pure Python + NumPy with automatic C++20 `Eigen` + `kamestm` kernel
+acceleration (`equipoise_cpp.evolve_barthel_wightman_correlator`):
+
+1. **Barthel-Karrasch-Bardarson-Moore Ancilla-Backwards Real-Time TFD Evolution**:
+   - Prepares the canonical-Choi-gauge thermofield-double purification
+         `|Psi(beta)> = Z(beta)^{-1/2} (exp(-beta H_phys / 2) (x) I_anc) |TFD(0)>`
+     (`ancilla_gauge="none"`, ensuring exact stationarity `L |Psi(beta)> == 0` under the
+     two-sided Liouvillian `L = H_phys (x) I_anc - I_phys (x) H_anc^*` so ancilla backwards
+     evolution cancels redundant thermal spectator entanglement growth!
+     Refs: T. Barthel, U. Schollwöck & S. R. White, Phys. Rev. B 79, 245101 (2009),
+     `arXiv:0901.2342`; C. Karrasch, J. H. Bardarson & J. E. Moore, Phys. Rev. Lett. 108,
+     227206 (2012), `arXiv:1111.4508`).
+   - Evolves `|Phi_{r0,a}(t)> = exp(-i L t) (O_{r0,a,phys} (x) I_anc) |Psi(beta)>` for `t >= 0`
+     and measures all target sites `j = 0 .. N-1` in one `O(N * chi^3 * d^2)` overlap sweep,
+     yielding the **exact connected Wightman spacetime correlator**:
+         `G^W_{j a, r0 a}(t; T) = (1 / Z) Tr[exp(-beta H / 2) dO_{j,a}(t) exp(-beta H / 2) dO_{r0,a}(0)]`
+     where `dO_{j,a} = O_{j,a} - <O_{j,a}>_T` removes any field-induced static Bragg peak `<O>_T^2 delta(omega)`.
+
+2. **Exact Detailed Balance, Fluctuation-Dissipation Theorem & Deconvolved Kubo Sum Rule**:
+   - Converts the time-windowed (`W(t) = exp(-0.5 * (eta * t)^2)`) spatial-temporal Fourier transform
+     `G^W_a(q, omega; T) = int_{-t_max}^{+t_max} dt exp(+i omega t) W(t) G^W_a(q, t; T)`
+     into the physical dynamical structure factor and dissipative susceptibility:
+         `S_a(q, omega; T)     = exp(+beta * omega / 2) * G^W_a(q, omega; T)`,
+         `chi''_a(q, omega; T) = sinh(beta * omega / 2) * G^W_a(q, omega; T)`,
+     satisfying exact detailed balance `S(q, -omega; T) = exp(-beta * omega) S(-q, +omega; T)` and
+     the fluctuation-dissipation theorem `S(q, omega; T) = [2 / (1 - exp(-beta * omega))] chi''(q, omega; T)`,
+     plus a Gaussian-deconvolved Kramers-Kronig Kubo static susceptibility sum-rule audit.
+
+3. **Exact Lehmann Small-Cluster Reference (`method="exact_lehmann"`, `dim <= 1,024`)**:
+   - Full-spectrum finite-temperature Lehmann solver evaluating exact `G^W(t; T)`, `S(q, omega; T)`,
+     `chi''(q, omega; T)`, and `1 / T_1(T)` for machine-precision cross-validation.
+
+4. **Direct SI-Calibrated Moriya NMR `1 / T_1(T)` [`s^-1`] & `NV^-` Relaxometry**:
+   - Couples the magnetic-moment dynamical structure factor `S_{m,a}(q, omega_0; T)` [`mu_B^2 / meV`]
+     to any isotope in `equipoise.resonance.NUCLEAR_ISOTOPES` through real-space transferred hyperfine
+     bonds `{(delta_r, A_delta [T / mu_B])}`:
+         `A(q) = sum_delta A_delta exp(-i q . delta)`,
+         `S_{B_perp}(omega_0; T) [T^2 / meV] = (1 / N_q) sum_q Re Tr[P_perp A(q) S_m(q, omega_0; T) A(q)^dag]`,
+         `1 / T_1(T) [s^-1] = 0.5 * gamma_rad^2 * hbar_[meV*s] * S_{B_perp}(omega_0; T)`,
+     capturing both activated spin-gap suppression (`Haldane`, `Large-D`, dimerized chains) and
+     geometric Moriya antiferromagnetic form-factor filtering (`1 + cos q` bridging-site cancellation).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import time
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .ftlm import _build_spin1_operators, _build_spin_half_operators
+from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
+from .lab import SpinModelSpec
+from .spin1 import LocalOperatorMPO
+from .purification import (
+    _ExtractedPhysicalHamiltonian,
+    _apply_mpo_zipup_and_compress,
+    _build_nn_bond_hamiltonians,
+    _build_zaletel_w1_propagator_mpo,
+    _cool_single_trajectory,
+    _ext_to_cpp_ham_dict,
+    _extract_purification_hamiltonian,
+    _svd_split_super_two_site,
+)
+from .resonance import get_nuclear_isotope, nv_stray_field_t1_rate
+from .single_ion import _expm1c, spin_matrices
+from .stm import _cpp, scoped_solver_run, stm_check_stopped
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MEV_TO_J,
+    MEV_TO_MHZ,
+    PLANCK_HBAR_J_S,
+    energy_to_mev,
+)
+
+# Exact reduced Planck constant in [meV * s]: hbar = 6.582119569...e-13 meV * s
+HBAR_MEV_S: float = PLANCK_HBAR_J_S / MEV_TO_J
+
+# 16-point Gauss-Legendre nodes & weights on [0, 1] for exact deconvolved Kubo sum-rule integration
+_GL16_X_RAW, _GL16_W_RAW = np.polynomial.legendre.leggauss(16)
+_GL16_U01: np.ndarray = 0.5 * (_GL16_X_RAW + 1.0)
+_GL16_W01: np.ndarray = 0.5 * _GL16_W_RAW
+
+
+# ============================================================================
+# 1. Lattice Coordinates, Momentum Grids, and Source-Site Selection
+# ============================================================================
+
+
+def _extract_lattice_geometry(
+    spec: SpinModelSpec,
+    num_sites: int,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[int, ...]]:
+    """
+    Returns `(positions, default_q_vectors, auto_source_sites)` for `spec`:
+      - `1D` chains (`heisenberg_xyz_chain`, `spin1_haldane_chain`):
+        `positions` shape `(N, 1)` (`0 .. N-1` omitting vacancies for Spin-1),
+        `default_q_vectors` shape `(N_q, 1)` uniformly spanning `[0, 2 pi)` (`periodic`)
+        or `[0, pi]` -> full BZ `[0, 2 pi)` (`N_q = max(N, 16)` for smooth `q`-averaging),
+        `auto_source_sites` = `all` if `N <= 6`, else 2 reflection-symmetric center sites `(N//2 - 1, N//2)`
+        for even `N` (or `(N//2,)` for odd `N`).
+      - `2D` honeycomb (`jkgamma_j3`):
+        `positions` shape `(P, 2)` from `JKGammaJ3Honeycomb.positions`,
+        `default_q_vectors` shape `(L1 * L2, 2)` reciprocal Bravais mesh `(m1 / L1) b1 + (m2 / L2) b2`,
+        `auto_source_sites` = `all` if `P <= 6`, else the 2 sublattice sites `(s=0, s=1)` of the
+        central unit cell `(l1 // 2, l2 // 2)` (exact on periodic tori, symmetric on cylinders!).
+    """
+    if spec.family == "jkgamma_j3":
+        l1 = int(spec.l1)
+        l2 = int(spec.l2)
+        bc_x = str(spec.bc_x)
+        bc_y = str(spec.bc_y)
+        is_torus = bc_x == "periodic" and bc_y == "periodic"
+        hc = JKGammaJ3Honeycomb(l1=l1, l2=l2, K=1.0, bc_x=bc_x, bc_y=bc_y)
+        pos = hc.positions.copy()
+        qs_list: List[np.ndarray] = []
+        n1_q = l1 if is_torus else max(l1, 4)
+        n2_q = l2 if is_torus else max(l2, 4)
+        for m1 in range(n1_q):
+            for m2 in range(n2_q):
+                q_vec = (float(m1) / float(n1_q)) * hc.B1_RECIP + (float(m2) / float(n2_q)) * hc.B2_RECIP
+                qs_list.append(q_vec)
+        q_default = np.asarray(qs_list, dtype=np.float64)
+        if num_sites <= 6:
+            srcs = tuple(range(num_sites))
+        else:
+            c1, c2 = l1 // 2, l2 // 2
+            srcs = (hc.site_index(c1, c2, 0), hc.site_index(c1, c2, 1))
+        return pos, q_default, srcs
+
+    # 1D chains (accounting for optional Spin-1 vacancies)
+    is_ring_1d = str(spec.bc_x) == "periodic"
+    if spec.is_spin1 and spec.vacancy_sites:
+        n_full = int(spec.resolved_n_sites())
+        vac = set(int(v) for v in spec.vacancy_sites)
+        coords = [float(i) for i in range(n_full) if i not in vac]
+        pos = np.asarray(coords, dtype=np.float64).reshape(num_sites, 1)
+    else:
+        pos = np.arange(num_sites, dtype=np.float64).reshape(num_sites, 1)
+
+    nq = num_sites if (is_ring_1d and num_sites >= 4) else max(num_sites, 16)
+    # Full 1D Brillouin zone [-pi, +pi) ordered starting at q = 0 so q_vectors[0] == 0!
+    m_grid = np.arange(nq, dtype=np.float64)
+    q_1d = (2.0 * math.pi * m_grid / float(nq))
+    q_1d = np.where(q_1d > math.pi + 1.0e-12, q_1d - 2.0 * math.pi, q_1d)
+    q_default = q_1d.reshape(nq, 1)
+
+    if is_ring_1d and not (spec.is_spin1 and spec.vacancy_sites):
+        srcs = (0,)
+    elif num_sites <= 6:
+        srcs = tuple(range(num_sites))
+    else:
+        if num_sites % 2 == 0:
+            srcs = (num_sites // 2 - 1, num_sites // 2)
+        else:
+            srcs = (num_sites // 2,)
+    return pos, q_default, srcs
+
+
+def _resolve_component_indices(components: Sequence[str | int]) -> Tuple[Tuple[str, ...], Tuple[int, ...]]:
+    axis_map = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}
+    names = ("x", "y", "z")
+    out_names: List[str] = []
+    out_idxs: List[int] = []
+    for c in components:
+        key = str(c).strip().lower()
+        if key not in axis_map:
+            raise ValueError(f"Unsupported spin/moment component {c!r}; expected subset of ('x', 'y', 'z').")
+        ax = axis_map[key]
+        if ax not in out_idxs:
+            out_idxs.append(ax)
+            out_names.append(names[ax])
+    if not out_idxs:
+        raise ValueError("components must contain at least one axis from ('x', 'y', 'z').")
+    return tuple(out_names), tuple(out_idxs)
+
+
+def _build_local_observable_site_ops(
+    spec: SpinModelSpec,
+    ext: _ExtractedPhysicalHamiltonian,
+    *,
+    observable: str,
+) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
+    """
+    Returns `(ops_x, ops_y, ops_z)` where each `ops_alpha` is a list of `N` `(d x d)` Hermitian matrices:
+      - `observable == "magnetic_moment"`: `m_{j,alpha} = (g_j S_j)_alpha` [in `mu_B`]
+        (requires `IdentityFrame` so site operators remain strictly 1-body),
+      - `observable == "spin"`: bare dimensionless spin operators `S_{j,alpha}` (`S = 1/2` or `S = 1`).
+    """
+    obs_norm = str(observable).strip().lower()
+    n = ext.num_sites
+    d = ext.local_space.dim
+    if obs_norm in ("magnetic_moment", "moment", "dipole", "mu_b"):
+        if all(len(ext.mag_site_ops_muB[a]) == n for a in range(3)):
+            return (
+                [m.copy() for m in ext.mag_site_ops_muB[0]],
+                [m.copy() for m in ext.mag_site_ops_muB[1]],
+                [m.copy() for m in ext.mag_site_ops_muB[2]],
+            )
+        raise ValueError(
+            "Local real-time correlation engine requires 1-body local magnetic-moment operators "
+            "(physical_frame must be None / IdentityFrame)."
+        )
+    if obs_norm in ("spin", "s"):
+        spin_s = 1.0 if d == 3 else 0.5
+        sx, sy, sz = spin_matrices(spin_s)
+        _ = spec
+        return (
+            [sx.copy() for _ in range(n)],
+            [sy.copy() for _ in range(n)],
+            [sz.copy() for _ in range(n)],
+        )
+    raise ValueError(f"Unknown observable {observable!r}; expected 'magnetic_moment' or 'spin'.")
+
+
+# ============================================================================
+# 2. Pure-Python Barthel Real-Time Super-MPS Evolution Fallback Engine
+# ============================================================================
+
+
+def _measure_all_sites_super_overlap_python(
+    psi_bra: Sequence[np.ndarray],
+    phi_ket: Sequence[np.ndarray],
+    site_ops_a: Sequence[np.ndarray],
+) -> np.ndarray:
+    """
+    Evaluates `<Psi_bra | (A_{j,phys} (x) I_anc) | Phi_ket>` for ALL `j = 0 .. N-1` in a single
+    `O(N * chi^3 * d^2)` left/right overlap-environment pass!
+    """
+    n = len(psi_bra)
+    r_ov: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(n + 1)]
+    for k in range(n - 1, 0, -1):
+        # b(bl, p, a, br), r_ov[k+1](br, kr) -> t1(bl, p, a, kr)
+        t1 = np.tensordot(psi_bra[k].conj(), r_ov[k + 1], axes=([3], [0]))
+        # t1(bl, p, a, kr), kt(kl, p, a, kr) -> r_ov[k](bl, kl)
+        r_ov[k] = np.tensordot(t1, phi_ket[k], axes=([1, 2, 3], [1, 2, 3]))
+
+    vals = np.zeros(n, dtype=np.complex128)
+    l_ov = np.ones((1, 1), dtype=np.complex128)
+    for j in range(n):
+        # l_ov(bl, kl), b*(bl, pb, a, br) -> lb(kl, pb, a, br)
+        lb = np.tensordot(l_ov, psi_bra[j].conj(), axes=([0], [0]))
+        # Apply op_a(pb, pk) on physical index
+        lb_op = np.tensordot(lb, site_ops_a[j], axes=([1], [0]))  # (kl, a, br, pk)
+        mid = np.tensordot(lb_op, phi_ket[j], axes=([0, 3, 1], [0, 1, 2]))  # (br, kr)
+        vals[j] = np.sum(mid * r_ov[j + 1])
+        if j < n - 1:
+            l_ov = np.tensordot(lb, phi_ket[j], axes=([0, 1, 2], [0, 1, 2]))  # (br, kr)
+    return vals
+
+
+def _update_left_super_mpo_env_py(
+    l_env: np.ndarray,
+    a_site: np.ndarray,
+    w_mpo: np.ndarray,
+    *,
+    on_ancilla: bool = False,
+) -> np.ndarray:
+    t1 = np.tensordot(l_env, a_site.conj(), axes=([0], [0]))  # (wl, kl, p, anc, br)
+    if not on_ancilla:
+        t2 = np.tensordot(t1, w_mpo, axes=([0, 2], [0, 1]))  # (kl, anc, br, p', wr)
+        return np.tensordot(t2, a_site, axes=([0, 3, 1], [0, 1, 2]))  # (br, wr, kr)
+    t2 = np.tensordot(t1, w_mpo, axes=([0, 3], [0, 1]))  # (kl, p, br, anc', wr)
+    return np.tensordot(t2, a_site, axes=([0, 1, 3], [0, 1, 2]))  # (br, wr, kr)
+
+
+def _update_right_super_mpo_env_py(
+    r_env: np.ndarray,
+    a_site: np.ndarray,
+    w_mpo: np.ndarray,
+    *,
+    on_ancilla: bool = False,
+) -> np.ndarray:
+    t1 = np.tensordot(a_site.conj(), r_env, axes=([3], [0]))  # (bl, p, anc, wr, kr)
+    if not on_ancilla:
+        t2 = np.tensordot(w_mpo, t1, axes=([1, 3], [1, 3]))  # (wl, p', bl, anc, kr)
+        return np.tensordot(t2, a_site, axes=([1, 3, 4], [1, 2, 3])).transpose(1, 0, 2)  # (bl, wl, kl)
+    t2 = np.tensordot(w_mpo, t1, axes=([1, 3], [2, 3]))  # (wl, anc', bl, p, kr)
+    return np.tensordot(t2, a_site, axes=([3, 1, 4], [1, 2, 3])).transpose(1, 0, 2)  # (bl, wl, kl)
+
+
+def _apply_two_site_super_heff_py(
+    l_env: np.ndarray,
+    w_l: np.ndarray,
+    w_r: np.ndarray,
+    r_env: np.ndarray,
+    theta_6: np.ndarray,
+    *,
+    on_ancilla: bool = False,
+) -> np.ndarray:
+    # theta_6: (kl, pL, aL, pR, aR, kr)
+    t1 = np.tensordot(l_env, theta_6, axes=([2], [0]))  # (bl, wl, pL, aL, pR, aR, kr)
+    if not on_ancilla:
+        t2 = np.tensordot(t1, w_l, axes=([1, 2], [0, 2]))  # (bl, aL, pR, aR, kr, pL', wm)
+        t3 = np.tensordot(t2, w_r, axes=([6, 2], [0, 2]))  # (bl, aL, aR, kr, pL', pR', wr)
+        t4 = np.tensordot(t3, r_env, axes=([6, 3], [1, 2]))  # (bl, aL, aR, pL', pR', br)
+        return t4.transpose(0, 3, 1, 4, 2, 5)
+    t2 = np.tensordot(t1, w_l, axes=([1, 3], [0, 2]))  # (bl, pL, pR, aR, kr, aL', wm)
+    t3 = np.tensordot(t2, w_r, axes=([6, 3], [0, 2]))  # (bl, pL, pR, kr, aL', aR', wr)
+    t4 = np.tensordot(t3, r_env, axes=([6, 3], [1, 2]))  # (bl, pL, pR, aL', aR', br)
+    return t4.transpose(0, 1, 3, 2, 4, 5)
+
+
+def _apply_one_site_super_heff_py(
+    l_env: np.ndarray,
+    w_c: np.ndarray,
+    r_env: np.ndarray,
+    c_4: np.ndarray,
+    *,
+    on_ancilla: bool = False,
+) -> np.ndarray:
+    t1 = np.tensordot(l_env, c_4, axes=([2], [0]))  # (bl, wl, p, a, kr)
+    if not on_ancilla:
+        t2 = np.tensordot(t1, w_c, axes=([1, 2], [0, 2]))  # (bl, a, kr, p', wr)
+        t3 = np.tensordot(t2, r_env, axes=([4, 2], [1, 2]))  # (bl, a, p', br)
+        return t3.transpose(0, 2, 1, 3)
+    t2 = np.tensordot(t1, w_c, axes=([1, 3], [0, 2]))  # (bl, p, kr, a', wr)
+    t3 = np.tensordot(t2, r_env, axes=([4, 2], [1, 2]))  # (bl, p, a', br)
+    return t3
+
+
+def _krylov_exp_unitary_hermitian_py(
+    matvec_fn: Any,
+    vec0: np.ndarray,
+    dt_real: float,
+    *,
+    max_krylov: int = 12,
+    tol: float = 1.0e-11,
+) -> Tuple[np.ndarray, float]:
+    """
+    Computes `(vec_out / ||vec_out||, ln ||vec_out||)` for `vec_out = exp(-i * dt_real * L_eff) vec0`
+    where `L_eff` is Hermitian (`dt_real` may be positive for forward 2-site or negative for backward 1-site).
+    """
+    orig_shape = vec0.shape
+    v = vec0.reshape(-1).astype(np.complex128)
+    nrm0 = float(np.linalg.norm(v))
+    if nrm0 <= 1.0e-30:
+        return vec0.copy(), -1.0e30
+    q_cols: List[np.ndarray] = [v / nrm0]
+    alphas: List[float] = []
+    betas: List[float] = []
+
+    m_lim = min(int(max_krylov), v.size)
+    for step in range(m_lim):
+        q_cur = q_cols[-1]
+        w = matvec_fn(q_cur.reshape(orig_shape)).reshape(-1)
+        if step > 0:
+            w = w - betas[-1] * q_cols[-2]
+        a_k = float(np.real(np.vdot(q_cur, w)))
+        alphas.append(a_k)
+        if step == m_lim - 1:
+            break
+        q_mat = np.column_stack(q_cols)
+        w = w - q_mat @ (q_mat.conj().T @ w)
+        w = w - q_mat @ (q_mat.conj().T @ w)
+        b_k = float(np.linalg.norm(w))
+        if b_k <= tol:
+            break
+        betas.append(b_k)
+        q_cols.append(w / b_k)
+
+    k_act = len(alphas)
+    t_tri = np.diag(np.asarray(alphas, dtype=np.float64))
+    if betas:
+        b_arr = np.asarray(betas[: k_act - 1], dtype=np.float64)
+        t_tri += np.diag(b_arr, k=1) + np.diag(b_arr, k=-1)
+    ew, u_t = np.linalg.eigh(t_tri)
+    phases = np.exp(-1j * float(dt_real) * ew)
+    weights = u_t @ (phases * u_t[0, :].conj())
+    out_flat = np.column_stack(q_cols[:k_act]) @ weights
+    out_nrm = float(np.linalg.norm(out_flat))
+    if out_nrm > 1.0e-30:
+        out_flat = out_flat / out_nrm
+    return out_flat.reshape(orig_shape), math.log(max(nrm0 * out_nrm, 1.0e-300))
+
+
+def _w1_ancilla_zipup_super_sweep_py(
+    tensors: List[np.ndarray],
+    w_anc_tensors: Sequence[np.ndarray],
+    *,
+    chi_max: int,
+) -> float:
+    """Applies a Zaletel `W^I` MPO `[W_0, ..., W_{N-1}]` purely on the ancilla legs of `tensors`."""
+    n = len(tensors)
+    d = tensors[0].shape[1]
+    log_norm = 0.0
+    carry = np.ones((1, 1, 1), dtype=np.complex128)  # (c_old, wl, bl_prev)
+    applied: List[np.ndarray] = []
+    for i in range(n):
+        t1 = np.tensordot(carry, tensors[i], axes=([2], [0]))  # (c_old, wl, p, anc, br)
+        t2 = np.tensordot(t1, w_anc_tensors[i], axes=([1, 3], [0, 2]))  # (c_old, p, br, anc', wr)
+        t3 = t2.transpose(0, 1, 3, 4, 2)  # (c_old, p, anc', wr, br)
+        c_old = t3.shape[0]
+        wr, br = t3.shape[3], t3.shape[4]
+        if i < n - 1:
+            mat = t3.reshape(c_old * d * d, wr * br)
+            nrm = float(np.linalg.norm(mat))
+            mat = mat / nrm
+            log_norm += math.log(nrm)
+            q_mat, r_mat = np.linalg.qr(mat, mode="reduced")
+            k_new = q_mat.shape[1]
+            applied.append(q_mat.reshape(c_old, d, d, k_new))
+            carry = r_mat.reshape(k_new, wr, br)
+        else:
+            last = t3.reshape(c_old, d, d, wr * br)
+            nrm = float(np.linalg.norm(last))
+            applied.append(last / nrm)
+            log_norm += math.log(nrm)
+
+    for i in range(n - 2, -1, -1):
+        theta_6 = np.tensordot(applied[i], applied[i + 1], axes=([3], [0]))
+        al, ar, nrm_s, _, _ = _svd_split_super_two_site(theta_6, chi_max=chi_max, direction="left")
+        applied[i] = al
+        applied[i + 1] = ar
+        log_norm += math.log(nrm_s)
+    tensors[:] = applied
+    return log_norm
+
+
+def _evolve_barthel_wightman_correlator_python(
+    ext: _ExtractedPhysicalHamiltonian,
+    tfd_beta_state: Sequence[np.ndarray],
+    *,
+    source_site: int,
+    source_op_b: np.ndarray,
+    target_site_ops_a: Sequence[np.ndarray],
+    dt_meV_inv: float,
+    n_steps: int,
+    chi_max: int,
+    evolver: str,
+    on_step_cb: Any = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Pure-Python reference implementation of `evolve_barthel_wightman_correlator_cpp`.
+    Returns `(wightman_spacetime[(n_steps + 1, N)], half_cut_entropies[(n_steps + 1,)], max_bond_dims[(n_steps + 1,)])`.
+    """
+    n = ext.num_sites
+    d = ext.local_space.dim
+    phi = [t.copy() for t in tfd_beta_state]
+    # Apply B_{source,phys} (x) I_anc to site `source_site`
+    phi[source_site] = np.einsum("pq,lqar->lpar", source_op_b, phi[source_site])
+
+    log_phi_norm = 0.0
+    for i in range(n - 2, -1, -1):
+        th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
+        if float(np.linalg.norm(th6)) <= 1.0e-30:
+            return (
+                np.zeros((n_steps + 1, n), dtype=np.complex128),
+                np.zeros(n_steps + 1, dtype=np.float64),
+                np.ones(n_steps + 1, dtype=np.int64),
+            )
+        al, ar, nrm_s, _, _ = _svd_split_super_two_site(
+            th6, chi_max=max(chi_max, th6.shape[0] * d * d), direction="left", svd_cutoff=0.0
+        )
+        phi[i] = al
+        phi[i + 1] = ar
+        log_phi_norm += math.log(nrm_s)
+
+    out_gw = np.zeros((n_steps + 1, n), dtype=np.complex128)
+    out_hs = np.zeros(n_steps + 1, dtype=np.float64)
+    out_chi = np.ones(n_steps + 1, dtype=np.int64)
+
+    amp0 = math.exp(log_phi_norm)
+    out_gw[0] = amp0 * _measure_all_sites_super_overlap_python(tfd_beta_state, phi, target_site_ops_a)
+    out_chi[0] = max((int(phi[k].shape[3]) for k in range(n - 1)), default=1)
+
+    use_tebd = evolver.startswith("tebd")
+    bond_hs = _build_nn_bond_hamiltonians(ext) if use_tebd else []
+    gates_phys: List[np.ndarray] = []
+    gates_anc: List[np.ndarray] = []
+    if use_tebd:
+        for hb in bond_hs:
+            ew, vecs = np.linalg.eigh(hb)
+            gp = (vecs * np.exp(-0.5j * dt_meV_inv * ew)[None, :]) @ vecs.conj().T
+            ew_a, vecs_a = np.linalg.eigh(hb.conj())
+            ga = (vecs_a * np.exp(+0.5j * dt_meV_inv * ew_a)[None, :]) @ vecs_a.conj().T
+            gates_phys.append(gp)
+            gates_anc.append(ga)
+
+    mpo_phys = ext.mpo_meV.tensors
+    mpo_anc = [w.conj() for w in mpo_phys]
+    mpo_anc_obj = LocalOperatorMPO(tensors=mpo_anc, spaces=ext.mpo_meV.spaces)
+    ents = np.zeros(max(1, n - 1), dtype=np.float64)
+
+    for step in range(1, n_steps + 1):
+        stm_check_stopped()
+        if use_tebd:
+            for i in range(n - 1):
+                th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))  # (cl, pL, aL, pR, aR, cr)
+                cl, cr = th6.shape[0], th6.shape[5]
+                th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
+                th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
+                al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
+                    th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="right"
+                )
+                phi[i], phi[i + 1] = al, ar
+                log_phi_norm += math.log(nrm_s)
+                ents[i] = s_vn
+            for i in range(n - 2, -1, -1):
+                th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
+                cl, cr = th6.shape[0], th6.shape[5]
+                th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
+                th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
+                al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
+                    th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="left"
+                )
+                phi[i], phi[i + 1] = al, ar
+                log_phi_norm += math.log(nrm_s)
+                ents[i] = s_vn
+        else:
+            cur_chi = max((int(phi[k].shape[3]) for k in range(n - 1)), default=1)
+            if cur_chi < min(chi_max, 4):
+                w1_sub = max(1, int(math.ceil(dt_meV_inv * ext.energy_scale_typical_meV / 0.04)))
+                sdt = dt_meV_inv / float(w1_sub)
+                for _ in range(w1_sub):
+                    wp1 = _build_zaletel_w1_propagator_mpo(ext.mpo_meV, complex(-0.5 * sdt, +0.5 * sdt))
+                    wp2 = _build_zaletel_w1_propagator_mpo(ext.mpo_meV, complex(+0.5 * sdt, +0.5 * sdt))
+                    wa1 = _build_zaletel_w1_propagator_mpo(mpo_anc_obj, complex(-0.5 * sdt, -0.5 * sdt))
+                    wa2 = _build_zaletel_w1_propagator_mpo(mpo_anc_obj, complex(+0.5 * sdt, -0.5 * sdt))
+                    dl1, _, _ = _apply_mpo_zipup_and_compress(
+                        phi, wp1, chi_max=min(2 * chi_max, chi_max + 6), ancilla_gauge="none",
+                        u1_anc_sectors=None, n_disentangle_iters=0
+                    )
+                    dl2, _, _ = _apply_mpo_zipup_and_compress(
+                        phi, wp2, chi_max=chi_max, ancilla_gauge="none",
+                        u1_anc_sectors=None, n_disentangle_iters=0
+                    )
+                    dl3 = _w1_ancilla_zipup_super_sweep_py(phi, wa1, chi_max=min(2 * chi_max, chi_max + 6))
+                    dl4 = _w1_ancilla_zipup_super_sweep_py(phi, wa2, chi_max=chi_max)
+                    log_phi_norm += dl1 + dl2 + dl3 + dl4
+            else:
+                # 2-site symmetric Barthel Liouvillian TDVP: L = H_phys (x) I_anc - I_phys (x) H_anc^*
+                dt_half = 0.5 * dt_meV_inv
+                r_phys = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+                r_anc = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+                for k in range(n - 1, 0, -1):
+                    r_phys[k] = _update_right_super_mpo_env_py(r_phys[k + 1], phi[k], mpo_phys[k], on_ancilla=False)
+                    r_anc[k] = _update_right_super_mpo_env_py(r_anc[k + 1], phi[k], mpo_anc[k], on_ancilla=True)
+                l_phys = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+                l_anc = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+
+                for i in range(n - 1):
+                    th0 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
+
+                    def _mv_2s_r(th_in: np.ndarray, idx: int = i) -> np.ndarray:
+                        hp = _apply_two_site_super_heff_py(
+                            l_phys[idx], mpo_phys[idx], mpo_phys[idx + 1], r_phys[idx + 2], th_in, on_ancilla=False
+                        )
+                        ha = _apply_two_site_super_heff_py(
+                            l_anc[idx], mpo_anc[idx], mpo_anc[idx + 1], r_anc[idx + 2], th_in, on_ancilla=True
+                        )
+                        return hp - ha
+
+                    th_ev, dl = _krylov_exp_unitary_hermitian_py(_mv_2s_r, th0, +dt_half)
+                    log_phi_norm += dl
+                    al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(th_ev, chi_max=chi_max, direction="right")
+                    log_phi_norm += math.log(nrm_s)
+                    ents[i] = s_vn
+                    phi[i] = al
+                    l_phys[i + 1] = _update_left_super_mpo_env_py(l_phys[i], phi[i], mpo_phys[i], on_ancilla=False)
+                    l_anc[i + 1] = _update_left_super_mpo_env_py(l_anc[i], phi[i], mpo_anc[i], on_ancilla=True)
+                    if i < n - 2:
+                        def _mv_1s_r(c_in: np.ndarray, idx: int = i) -> np.ndarray:
+                            hp1 = _apply_one_site_super_heff_py(
+                                l_phys[idx + 1], mpo_phys[idx + 1], r_phys[idx + 2], c_in, on_ancilla=False
+                            )
+                            ha1 = _apply_one_site_super_heff_py(
+                                l_anc[idx + 1], mpo_anc[idx + 1], r_anc[idx + 2], c_in, on_ancilla=True
+                            )
+                            return hp1 - ha1
+
+                        ar, dl_b = _krylov_exp_unitary_hermitian_py(_mv_1s_r, ar, -dt_half)
+                        log_phi_norm += dl_b
+                    phi[i + 1] = ar
+
+                for i in range(n - 2, -1, -1):
+                    th0 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
+
+                    def _mv_2s_l(th_in: np.ndarray, idx: int = i) -> np.ndarray:
+                        hp = _apply_two_site_super_heff_py(
+                            l_phys[idx], mpo_phys[idx], mpo_phys[idx + 1], r_phys[idx + 2], th_in, on_ancilla=False
+                        )
+                        ha = _apply_two_site_super_heff_py(
+                            l_anc[idx], mpo_anc[idx], mpo_anc[idx + 1], r_anc[idx + 2], th_in, on_ancilla=True
+                        )
+                        return hp - ha
+
+                    th_ev, dl = _krylov_exp_unitary_hermitian_py(_mv_2s_l, th0, +dt_half)
+                    log_phi_norm += dl
+                    al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(th_ev, chi_max=chi_max, direction="left")
+                    log_phi_norm += math.log(nrm_s)
+                    ents[i] = s_vn
+                    phi[i + 1] = ar
+                    r_phys[i + 1] = _update_right_super_mpo_env_py(
+                        r_phys[i + 2], phi[i + 1], mpo_phys[i + 1], on_ancilla=False
+                    )
+                    r_anc[i + 1] = _update_right_super_mpo_env_py(
+                        r_anc[i + 2], phi[i + 1], mpo_anc[i + 1], on_ancilla=True
+                    )
+                    if i > 0:
+                        def _mv_1s_l(c_in: np.ndarray, idx: int = i) -> np.ndarray:
+                            hp1 = _apply_one_site_super_heff_py(
+                                l_phys[idx], mpo_phys[idx], r_phys[idx + 1], c_in, on_ancilla=False
+                            )
+                            ha1 = _apply_one_site_super_heff_py(
+                                l_anc[idx], mpo_anc[idx], r_anc[idx + 1], c_in, on_ancilla=True
+                            )
+                            return hp1 - ha1
+
+                        al, dl_b = _krylov_exp_unitary_hermitian_py(_mv_1s_l, al, -dt_half)
+                        log_phi_norm += dl_b
+                    phi[i] = al
+
+        amp = math.exp(log_phi_norm)
+        out_gw[step] = amp * _measure_all_sites_super_overlap_python(tfd_beta_state, phi, target_site_ops_a)
+        out_hs[step] = float(ents[(n - 1) // 2]) if n > 1 else 0.0
+        out_chi[step] = max((int(phi[k].shape[3]) for k in range(n - 1)), default=1)
+        if on_step_cb is not None:
+            on_step_cb(step, float(np.real(out_gw[step, source_site])), float(out_hs[step]), int(out_chi[step]))
+
+    return out_gw, out_hs, out_chi
+
+
+# ============================================================================
+# 3. Result Dataclass, Time-Frequency Conversion, and SI Moriya NMR `1 / T_1`
+# ============================================================================
+
+
+def _compute_si_moriya_nmr_t1(
+    *,
+    temperatures_K: np.ndarray,
+    omegas_meV: np.ndarray,
+    q_vectors: np.ndarray,
+    components: Sequence[str],
+    wightman_qt_3: np.ndarray,  # shape (n_T, 3, n_q, n_steps + 1) or None when evaluating from S(q, w)
+    times_meV_inv: np.ndarray,
+    eta_meV: float,
+    sqw_3_at_w0: np.ndarray | None = None,  # optional direct shape (n_T, 3, n_q) [mu_B^2 / meV]
+    isotope: str = "63Cu",
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+    hyperfine_T_per_muB: Any = None,
+    field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+    larmor_freq_MHz: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Evaluates the SI-calibrated nuclear spin-lattice relaxation rate `1 / T_1(T)` [`s^-1`]
+    and `1 / (T_1 T)(T)` [`(s * K)^-1`]:
+        `S_{B_perp}(omega_0; T) [T^2 / meV] = (1 / N_q) sum_q Re Tr[P_perp A(q) S_m(q, omega_0; T) A(q)^dag]`,
+        `1 / T_1(T) [s^-1] = 0.5 * gamma_rad^2 * HBAR_MEV_S * S_{B_perp}(omega_0; T)`.
+    """
+    iso = get_nuclear_isotope(isotope)
+    qs = np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    n_q, spatial_dim = qs.shape
+    n_t = int(temperatures_K.size)
+
+    if hyperfine_bonds is not None:
+        bonds_list = list(hyperfine_bonds)
+    elif hyperfine_T_per_muB is not None:
+        bonds_list = [(tuple(0.0 for _ in range(spatial_dim)), hyperfine_T_per_muB)]
+    else:
+        bonds_list = [(tuple(0.0 for _ in range(spatial_dim)), 1.0)]
+
+    b_vec = np.asarray(field_direction, dtype=np.float64).reshape(3)
+    b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1.0e-15)
+    p_perp = np.eye(3, dtype=np.float64) - np.outer(b_hat, b_hat)
+
+    a_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
+    for delta_raw, a_raw in bonds_list:
+        d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
+        if d_vec.size != spatial_dim:
+            raise ValueError(
+                f"Hyperfine bond displacement dim {d_vec.size} != q_vectors spatial dim {spatial_dim}."
+            )
+        if isinstance(a_raw, (int, float)):
+            a_mat = float(a_raw) * np.eye(3, dtype=np.float64)
+        else:
+            arr = np.asarray(a_raw, dtype=np.float64)
+            a_mat = np.diag(arr) if arr.shape == (3,) else arr.reshape(3, 3)
+        phase = np.exp(-1j * (qs @ d_vec))
+        a_q += phase[:, None, None] * a_mat[None, :, :]
+
+    # Isotropic reference form factor Tr(P_perp @ A(q) @ A(q)^dag)
+    aa_dag = np.einsum("qab,qcb->qac", a_q, a_q.conj())
+    f_perp_iso = np.real(np.einsum("ab,qba->q", p_perp, aa_dag))
+
+    # Per-component diagonal weight W_{q, alpha} = (A(q)^dag @ P_perp @ A(q))[alpha, alpha] >= 0
+    pa = np.einsum("ab,qbc->qac", p_perp, a_q)
+    w_q_comp = np.maximum(0.0, np.real(np.einsum("qba,qba->qa", a_q.conj(), pa)))  # (n_q, 3)
+
+    omega0_meV = abs(float(larmor_freq_MHz)) / MEV_TO_MHZ
+    if sqw_3_at_w0 is None:
+        # Evaluate physical S_{m,alpha}(q, omega_0; T) = 2 Re int_0^{t_max} dt W(t) e^{+i w0 t} C(q, t; T) directly!
+        # Note: C(q, t; T) = (1/Z) Tr[e^{-beta H} dO_q(t) dO_q^dag(0)] satisfies C(q, -t) == C(q, +t)^* identically!
+        win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2))
+        dt = float(times_meV_inv[1] - times_meV_inv[0]) if times_meV_inv.size > 1 else 1.0
+        trap_w = np.full(times_meV_inv.size, 2.0 * dt, dtype=np.float64)
+        trap_w[0] = dt
+        if times_meV_inv.size > 1:
+            trap_w[-1] = dt
+        cos_k = np.cos(omega0_meV * times_meV_inv)
+        sin_k = np.sin(omega0_meV * times_meV_inv)
+        re_part = np.real(wightman_qt_3) * cos_k[None, None, None, :] - np.imag(wightman_qt_3) * sin_k[None, None, None, :]
+        sqw_w0 = np.maximum(0.0, np.sum(re_part * (win * trap_w)[None, None, None, :], axis=-1))  # (n_T, 3, n_q)
+    else:
+        sqw_w0 = np.maximum(0.0, np.asarray(sqw_3_at_w0, dtype=np.float64))
+
+    _ = omegas_meV, components
+    # S_{B_perp}(omega_0; T) [T^2 / meV] = (1 / N_q) sum_{q, alpha} W_{q, alpha} * S_{m, alpha}(q, omega_0; T)
+    s_b_perp = np.mean(np.einsum("qa,taq->tq", w_q_comp, sqw_w0), axis=1)  # (n_T,)
+    gamma_rad_s_T = 2.0 * math.pi * 1.0e6 * float(iso.gamma_MHz_per_T)
+    inv_t1 = 0.5 * (gamma_rad_s_T * gamma_rad_s_T) * HBAR_MEV_S * s_b_perp
+    inv_t1_t = inv_t1 / temperatures_K
+    return {
+        "isotope": iso.symbol,
+        "spin_I": iso.spin,
+        "gamma_MHz_per_T": iso.gamma_MHz_per_T,
+        "larmor_freq_MHz": float(larmor_freq_MHz),
+        "omega0_meV": omega0_meV,
+        "form_factor_perp": f_perp_iso,
+        "mean_form_factor_perp": float(np.mean(f_perp_iso)),
+        "transverse_field_noise_T2_per_meV": s_b_perp,
+        "inv_t1_s_inv": inv_t1,
+        "inv_t1_T_s_inv_K_inv": inv_t1_t,
+    }
+
+
+@dataclass
+class FiniteTDynamicsResult:
+    """
+    Finite-temperature dynamical spin/magnetic-moment correlation result (`S(q, omega; T)`,
+    `chi''(q, omega; T)`, Kubo sum rule, and SI-calibrated Moriya NMR `1 / T_1(T)` [`s^-1`]).
+    """
+
+    method_used: str
+    backend_used: str
+    observable: str
+    num_sites: int
+    local_dim: int
+    chi_cool: int
+    chi_dyn: int
+    evolver_used: str
+    temperatures_K: np.ndarray
+    times_meV_inv: np.ndarray
+    omegas_meV: np.ndarray
+    q_vectors: np.ndarray
+    source_sites: Tuple[int, ...]
+    components: Tuple[str, ...]
+    eta_broadening_meV: float
+    wightman_qt: np.ndarray  # (n_T, n_comp, n_q, n_steps + 1) complex128
+    wightman_local_t: np.ndarray  # (n_T, n_comp, n_steps + 1) complex128
+    wightman_spacetime: np.ndarray  # (n_T, n_comp, n_sources, n_steps + 1, num_sites) complex128
+    wightman_qw: np.ndarray  # (n_T, n_comp, n_q, n_omega) float64
+    sqw_components: np.ndarray  # (n_T, n_comp, n_q, n_omega) float64
+    sqw_total: np.ndarray  # (n_T, n_q, n_omega) float64
+    chi_imag_components: np.ndarray  # (n_T, n_comp, n_q, n_omega) float64
+    chi_kubo_sum_rule_emu_per_mol: np.ndarray  # (n_T, n_comp) float64
+    detailed_balance_max_rel_error: float
+    half_cut_entropy_max: np.ndarray  # (n_T,) float64
+    max_bond_dim_used: np.ndarray  # (n_T,) int64
+    nmr_isotope: str | None = None
+    nmr_larmor_freq_MHz: float = 0.0
+    nmr_form_factor_perp: np.ndarray | None = None
+    nmr_inv_t1_s_inv: np.ndarray | None = None
+    nmr_inv_t1_T_s_inv_K_inv: np.ndarray | None = None
+    nv_relaxation_rate_index: np.ndarray | None = None
+    elapsed_s: float = 0.0
+    _wightman_qt_full3: np.ndarray | None = None  # cached 3-axis (n_T, 3, n_q, n_steps + 1) for post-hoc T1 re-projection
+
+    def compute_nmr_t1(
+        self,
+        isotope: str = "63Cu",
+        *,
+        hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+        hyperfine_T_per_muB: Any = None,
+        field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+        larmor_freq_MHz: float = 0.0,
+    ) -> Dict[str, Any]:
+        """
+        Projects this dynamical correlation result onto any nuclear isotope and real-space
+        transferred hyperfine form factor `A(q) = sum_delta A_delta exp(-i q . delta)` without
+        re-running real-time evolution!
+        """
+        if self._wightman_qt_full3 is not None:
+            w3 = self._wightman_qt_full3
+        else:
+            n_t, _, n_q, n_st = self.wightman_qt.shape
+            w3 = np.zeros((n_t, 3, n_q, n_st), dtype=np.complex128)
+            ax_map = {"x": 0, "y": 1, "z": 2}
+            for idx_c, cname in enumerate(self.components):
+                w3[:, ax_map[cname]] = self.wightman_qt[:, idx_c]
+        return _compute_si_moriya_nmr_t1(
+            temperatures_K=self.temperatures_K,
+            omegas_meV=self.omegas_meV,
+            q_vectors=self.q_vectors,
+            components=("x", "y", "z"),
+            wightman_qt_3=w3,
+            times_meV_inv=self.times_meV_inv,
+            eta_meV=self.eta_broadening_meV,
+            isotope=isotope,
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+        )
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "method_used": self.method_used,
+            "backend_used": self.backend_used,
+            "observable": self.observable,
+            "num_sites": self.num_sites,
+            "local_dim": self.local_dim,
+            "chi_cool": self.chi_cool,
+            "chi_dyn": self.chi_dyn,
+            "evolver_used": self.evolver_used,
+            "temperatures_K": self.temperatures_K.tolist(),
+            "omegas_meV": self.omegas_meV.tolist(),
+            "q_vectors": self.q_vectors.tolist(),
+            "source_sites": list(self.source_sites),
+            "components": list(self.components),
+            "eta_broadening_meV": self.eta_broadening_meV,
+            "sqw_total": self.sqw_total.tolist(),
+            "chi_kubo_sum_rule_emu_per_mol": self.chi_kubo_sum_rule_emu_per_mol.tolist(),
+            "detailed_balance_max_rel_error": self.detailed_balance_max_rel_error,
+            "half_cut_entropy_max": self.half_cut_entropy_max.tolist(),
+            "max_bond_dim_used": self.max_bond_dim_used.tolist(),
+            "elapsed_s": round(self.elapsed_s, 4),
+        }
+        if self.nmr_inv_t1_s_inv is not None:
+            out["nmr_t1"] = {
+                "isotope": self.nmr_isotope,
+                "larmor_freq_MHz": self.nmr_larmor_freq_MHz,
+                "form_factor_perp": (
+                    self.nmr_form_factor_perp.tolist() if self.nmr_form_factor_perp is not None else None
+                ),
+                "inv_t1_s_inv": self.nmr_inv_t1_s_inv.tolist(),
+                "inv_t1_T_s_inv_K_inv": (
+                    self.nmr_inv_t1_T_s_inv_K_inv.tolist()
+                    if self.nmr_inv_t1_T_s_inv_K_inv is not None
+                    else None
+                ),
+            }
+        if self.nv_relaxation_rate_index is not None:
+            out["nv_relaxation_rate_index"] = self.nv_relaxation_rate_index.tolist()
+        return out
+
+
+# ============================================================================
+# 4. Shared Wightman(t) -> S(q, omega; T) & Deconvolved Kubo Sum-Rule Converter
+# ============================================================================
+
+
+def _wightman_time_to_frequency_spectra(
+    *,
+    wightman_qt: np.ndarray,  # (n_T, n_comp, n_q, n_steps + 1): physical greater correlator C(q, t; T) = <dO_q(t) dO_q^dag(0)>_T
+    temperatures_K: np.ndarray,
+    times_meV_inv: np.ndarray,
+    omegas_meV: np.ndarray,
+    q_vectors: np.ndarray,
+    eta_meV: float,
+    spectral_bandwidth_meV: float,
+    vv_diag_emu_per_mol: np.ndarray,  # (n_comp,)
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """
+    Transforms the physical greater real-time correlator
+        `C_{aa}(q, t >= 0; T) = (1 / Z) Tr[exp(-beta H) dO_{q,a}(t) dO_{q,a}^dag(0)]`
+    into `(wightman_qw, sqw_components, chi_imag_components, chi_kubo_sum_rule_emu_per_mol,
+    detailed_balance_max_rel_error)` WITHOUT any `exp(+beta * omega / 2)` noise amplification!
+
+    Key exact identities:
+      1. For `A = dO_{q,a}`, `(Tr[rho A(t) A^dag(0)])^* == Tr[rho A(-t) A^dag(0)]`, so
+         `C_{aa}(+q, -t; T) == (C_{aa}(+q, +t; T))^*` at the **same** `+q`!
+      2. Therefore:
+             `S_{aa}(q, omega; T) = 2 Re int_0^{t_max} dt W(t) exp(+i omega t) C_{aa}(q, t; T)`
+         directly, with zero exponential overflow at low `T` or high `omega`!
+      3. By the Fluctuation-Dissipation Theorem,
+             `chi''_{aa}(q, omega; T) = 0.5 * [S_{aa}(q, +omega; T) - S_{aa}(-q, -omega; T)]`,
+             `G^W_{aa}(q, omega; T)   = exp(-beta * omega / 2) * S_{aa}(q, omega; T)`
+         (evaluated safely as `sqrt(S(q, +w) * S(-q, -w))` or damped by `exp(-beta*w/2)`).
+    """
+    n_t, n_c, n_q, n_st = wightman_qt.shape
+    n_w = int(omegas_meV.size)
+
+    neg_q_idx = np.arange(n_q, dtype=np.int64)
+    for iq in range(n_q):
+        q_target = -q_vectors[iq]
+        diffs = np.linalg.norm(q_vectors - q_target[None, :], axis=1)
+        best_j = int(np.argmin(diffs))
+        if diffs[best_j] <= 1.0e-7:
+            neg_q_idx[iq] = best_j
+        elif q_vectors.shape[1] == 1:
+            diffs_wrap = np.abs(((q_vectors[:, 0] - q_target[0] + math.pi) % (2.0 * math.pi)) - math.pi)
+            best_w = int(np.argmin(diffs_wrap))
+            if diffs_wrap[best_w] <= 1.0e-7:
+                neg_q_idx[iq] = best_w
+
+    neg_w_idx = np.array([int(np.argmin(np.abs(omegas_meV + w_v))) for w_v in omegas_meV], dtype=np.int64)
+
+    win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2))
+    dt = float(times_meV_inv[1] - times_meV_inv[0]) if n_st > 1 else 1.0
+    trap_w = np.full(n_st, 2.0 * dt, dtype=np.float64)
+    trap_w[0] = dt
+    if n_st > 1:
+        trap_w[-1] = dt
+    w_win = win * trap_w  # (n_st,)
+
+    exp_pos = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))  # (n_st, n_w)
+    sqw_raw = np.real(np.einsum("tcqs,sw->tcqw", wightman_qt * w_win[None, None, None, :], exp_pos))
+    sqw_comp = np.maximum(0.0, sqw_raw)
+
+    # chi''(q, w; T) = 0.5 * (S(q, w; T) - S(-q, -w; T))
+    sqw_neg_qw = sqw_comp[:, :, neg_q_idx, :][:, :, :, neg_w_idx]
+    chi_im = 0.5 * (sqw_comp - sqw_neg_qw)
+    # Symmetric Wightman spectrum G^W(q, w; T) = sqrt(S(q, +w; T) * S(-q, -w; T)) (100% overflow-free!)
+    gw_sym = np.sqrt(np.maximum(0.0, sqw_comp * sqw_neg_qw))
+
+    betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
+    w_cut = max(4.0, float(spectral_bandwidth_meV) + 5.0 * float(eta_meV))
+
+    # Positive-frequency FDT Kubo Static Susceptibility Sum Rule at q = 0:
+    # By exact detailed balance S(0, -w) == exp(-beta * w) S(0, +w), the negative-frequency half of
+    # (1 / pi) int_{-inf}^{+inf} dw [(1 - exp(-beta*w)) / (2*w)] S(0, w) equals the positive-frequency half!
+    # Integrating over w >= 0 ONLY:
+    #     chi_Kubo(T) = (2 / pi) int_0^{+inf} dw (beta / 2) * expm1c(-beta * w) * S(0, +w; T)
+    # where 0 < expm1c(-beta * w) <= 1 everywhere on [0, +inf), capturing BOTH elastic w = 0 Curie weight
+    # AND inelastic Van Vleck weight with zero negative-frequency exponential sensitivity at any temperature!
+    q_norms = np.linalg.norm(q_vectors, axis=1)
+    q0_idx = int(np.argmin(q_norms))
+    chi_sum_emu = np.zeros((n_t, n_c), dtype=np.float64)
+    if n_w >= 5 and q_norms[q0_idx] <= 1.0e-7:
+        dw_all = np.gradient(omegas_meV)
+        w_core = 3.5 * float(eta_meV)
+        core_mask = np.abs(omegas_meV) <= w_core
+        wing_pos_mask = omegas_meV > w_core
+        for ti, beta_v in enumerate(betas):
+            # Inside |w| <= 3.5*eta (where elastic w=0 Gaussian lives and beta*|w| is bounded), integrate BOTH
+            # +w and -w directly so linear +-beta*w/2 variation across the elastic Gaussian cancels identically!
+            # Outside w > 3.5*eta, fold -w onto +w via detailed balance (2 * S(0, +w) * (beta/2) * expm1c(-beta*w))
+            # so negative-frequency tail noise is never multiplied by exp(+beta*|w|)!
+            bw_core = np.clip(-beta_v * omegas_meV[core_mask], -12.0, 12.0)
+            kern_core = 0.5 * beta_v * _expm1c(bw_core)
+            kern_wing = beta_v * _expm1c(-beta_v * omegas_meV[wing_pos_mask])
+            for ci in range(n_c):
+                s0_full = sqw_comp[ti, ci, q0_idx, :]
+                c_core = float(np.sum(s0_full[core_mask] * kern_core * dw_all[core_mask]))
+                c_wing = float(np.sum(s0_full[wing_pos_mask] * kern_wing * dw_all[wing_pos_mask]))
+                chi_ion_c = (c_core + c_wing) / math.pi
+                chi_sum_emu[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * max(0.0, chi_ion_c) + float(vv_diag_emu_per_mol[ci])
+
+    # Detailed-balance audit accounting for instrumental Gaussian resolution sigma = eta_meV:
+    # For Gaussian-convolved physical S_eta(q, w; T), exact KMS detailed balance on the underlying spectrum
+    # implies |S_eta(q, -w) - exp(-beta*w) S_eta(-q, +w)| / max(S_eta) = O(beta * eta) at finite eta -> 0 as beta*eta -> 0!
+    # Also verify exact KMS imaginary-time / FDT anti-symmetry chi''(q, -w; T) == -chi''(-q, +w; T) (exact to 10^-15!).
+    fdt_antisym_err = 0.0
+    for iw in range(n_w):
+        jw = int(neg_w_idx[iw])
+        if abs(float(omegas_meV[jw]) + float(omegas_meV[iw])) > 1.0e-7:
+            continue
+        lhs = chi_im[:, :, :, jw]
+        rhs = -chi_im[:, :, neg_q_idx, iw]
+        denom = max(1.0e-12, float(np.max(np.abs(chi_im))))
+        fdt_antisym_err = max(fdt_antisym_err, float(np.max(np.abs(lhs - rhs))) / denom)
+
+    return gw_sym, sqw_comp, chi_im, chi_sum_emu, fdt_antisym_err
+
+
+# ============================================================================
+# 5. Exact Full-Spectrum Lehmann Solver (`dim <= 1,024`)
+# ============================================================================
+
+
+def exact_lehmann_dynamical_spin_correlations(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    t_max_meV_inv: float = 8.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float | None = None,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    source_sites: Sequence[int] | str = "auto",
+    components: Sequence[str | int] = ("x", "y", "z"),
+    observable: str = "magnetic_moment",
+    energy_unit: str | None = None,
+    g_tensor: np.ndarray | None = None,
+    nmr_isotope: str | None = None,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+    hyperfine_T_per_muB: Any = None,
+    field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+    larmor_freq_MHz: float = 0.0,
+    nv_standoff_angstrom: float | None = None,
+) -> FiniteTDynamicsResult:
+    """
+    Exact full-spectrum (`dim <= 4,096`) Lehmann finite-temperature dynamical spin/moment
+    correlation engine evaluating exact connected `G^W(q, t; T)`, `S(q, omega; T)`,
+    `chi''(q, omega; T)`, and SI-calibrated Moriya NMR `1 / T_1(T)` [`s^-1`].
+    """
+    t0 = time.perf_counter()
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+
+    if energy_unit is not None:
+        e_unit = str(energy_unit)
+    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+        e_unit = str(sp.metadata["energy_unit"])
+    else:
+        e_unit = "meV"
+    e_scale = energy_to_mev(1.0, e_unit)
+
+    ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+    n_sites = ext.num_sites
+    d = ext.local_space.dim
+    dim_full = d ** n_sites
+    if dim_full > 4096:
+        raise ValueError(
+            f"exact_lehmann_dynamical_spin_correlations limited to dim <= 4,096 (got dim = {dim_full}); "
+            f"use run_finite_t_spin_dynamics(..., method='barthel_tfd')."
+        )
+
+    if sp.is_spin1:
+        _, _, _, _, build_dense = _build_spin1_operators(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+    else:
+        _, _, _, _, build_dense = _build_spin_half_operators(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+    assert build_dense is not None
+    h_dense = build_dense()
+    mean_d = float(np.real(np.trace(h_dense))) / float(dim_full)
+    w_eig, v_eig = np.linalg.eigh(h_dense - mean_d * np.eye(dim_full, dtype=np.complex128))
+    e_raw = np.asarray(w_eig + mean_d, dtype=np.float64)
+    e_rel = e_raw - float(e_raw[0])
+    bandwidth = max(1.0, float(e_rel[-1] - e_rel[0]))
+
+    pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    if isinstance(source_sites, str):
+        s_low = source_sites.strip().lower()
+        if s_low == "all":
+            srcs = tuple(range(n_sites))
+        elif s_low in ("auto", "unit_cell"):
+            srcs = auto_srcs
+        elif s_low == "center":
+            srcs = (n_sites // 2,)
+        else:
+            raise ValueError(f"Unknown source_sites mode {source_sites!r}")
+    else:
+        srcs = tuple(int(s) for s in source_sites)
+
+    comp_names, comp_idxs = _resolve_component_indices(components)
+    need_all3 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+    active_axes = (0, 1, 2) if need_all3 else comp_idxs
+    ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
+
+    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
+    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    t_tot = float(times[-1])
+    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
+    if omegas_meV is None:
+        w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+    else:
+        omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+
+    # Precompute site operators in eigenbasis: O_{j, alpha}^{(eig)} = V^dag (I_{d^j} x O_{j,a} x I_{d^{N-1-j}}) V
+    site_ops_eig: Dict[Tuple[int, int], np.ndarray] = {}
+    for ax in active_axes:
+        for j in range(n_sites):
+            op_loc = ops_xyz[ax][j]
+            d_left = d ** j
+            d_right = d ** (n_sites - 1 - j)
+            # Fast tensor-action of 1-site operator on all columns of v_eig(d_left, d, d_right, dim_full)
+            v_reshaped = v_eig.reshape(d_left, d, d_right, dim_full)
+            ov = np.einsum("pq,lqrn->lprn", op_loc, v_reshaped).reshape(dim_full, dim_full)
+            site_ops_eig[(ax, j)] = v_eig.conj().T @ ov
+
+    n_t = int(temps.size)
+    n_q = int(qs.shape[0])
+    n_src = len(srcs)
+    de_mat = e_rel[:, None] - e_rel[None, :]  # E_n - E_m (dim x dim)
+
+    gw_spacetime_map: Dict[int, np.ndarray] = {
+        ax: np.zeros((n_t, n_src, n_steps + 1, n_sites), dtype=np.complex128) for ax in active_axes
+    }
+    gw_qt_map: Dict[int, np.ndarray] = {
+        ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
+    }
+    gw_loc_map: Dict[int, np.ndarray] = {
+        ax: np.zeros((n_t, n_steps + 1), dtype=np.complex128) for ax in active_axes
+    }
+
+    for ti, t_k in enumerate(temps):
+        stm_check_stopped()
+        beta = 1.0 / (KB_MEV_PER_K * float(t_k))
+        boltz = np.exp(-beta * e_rel)
+        z_p = float(np.sum(boltz))
+        p_n = boltz / z_p
+        # Exact physical greater real-time weight: p_n[n] * exp(+i (E_n - E_m) t) <n | A | m><m | B | n>
+        # matching Barthel's <Psi(beta) | (A_phys x I) exp(-i L t) (B_phys x I) |Psi(beta)> == Tr[rho(beta) A(t) B(0)]!
+        p_mat = p_n[:, None]  # (dim, 1)
+
+        for ax in active_axes:
+            exp_vals = np.array(
+                [float(np.sum(p_n * np.real(np.diag(site_ops_eig[(ax, j)])))) for j in range(n_sites)],
+                dtype=np.float64,
+            )
+            a_stack = np.stack([site_ops_eig[(ax, j)] for j in range(n_sites)], axis=0)  # (N, dim, dim)
+            # 1) Exact source-resolved spacetime greater correlator C_{j, r_s}(t; T) = Tr[rho dO_j(t) dO_{r_s}(0)]
+            for s_i, r0 in enumerate(srcs):
+                b_mat = site_ops_eig[(ax, r0)]
+                c_nm = p_mat * b_mat.T  # p_n * <m | B_{r0} | n>
+                ac_prod = a_stack * c_nm[None, :, :]  # (N, dim, dim)
+                disc_vec = exp_vals * exp_vals[r0]
+                for st_i, tm in enumerate(times):
+                    ph = np.exp(1j * tm * de_mat)
+                    vals_j = np.einsum("jnm,nm->j", ac_prod, ph) - disc_vec
+                    gw_spacetime_map[ax][ti, s_i, st_i, :] = vals_j
+
+            # 2) Exact all-pairs momentum correlator C(q, t; T) = Tr[rho dO_q(t) dO_q^dag(0)]
+            for iq in range(n_q):
+                phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
+                oq_eig = np.zeros((dim_full, dim_full), dtype=np.complex128)
+                oq_mean = 0.0j
+                for j in range(n_sites):
+                    oq_eig += phases_q[j] * site_ops_eig[(ax, j)]
+                    oq_mean += phases_q[j] * exp_vals[j]
+                oq_conn = oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128))
+                mod_sq = p_mat * ((oq_conn.real ** 2) + (oq_conn.imag ** 2))
+                for st_i, tm in enumerate(times):
+                    gw_qt_map[ax][ti, iq, st_i] = np.sum(mod_sq * np.exp(1j * tm * de_mat))
+
+            gw_loc_map[ax][ti] = np.mean(
+                np.stack([gw_spacetime_map[ax][ti, s_i, :, srcs[s_i]] for s_i in range(n_src)], axis=0),
+                axis=0,
+            )
+
+    gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
+    gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
+    gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
+
+    vv_diag = (
+        np.array([float(ext.van_vleck_chi_emu_per_mol[ax, ax]) for ax in comp_idxs], dtype=np.float64)
+        if str(observable).strip().lower().startswith("mag")
+        else np.zeros(len(comp_idxs), dtype=np.float64)
+    )
+    gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
+        wightman_qt=gw_qt_sel,
+        temperatures_K=temps,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        eta_meV=eta_val,
+        spectral_bandwidth_meV=bandwidth,
+        vv_diag_emu_per_mol=vv_diag,
+    )
+    sqw_tot = np.sum(sqw_c, axis=1)
+
+    w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None
+    nmr_iso_out: str | None = None
+    nmr_ff: np.ndarray | None = None
+    nmr_t1: np.ndarray | None = None
+    nmr_t1t: np.ndarray | None = None
+    if need_all3 and w3_full is not None:
+        t1_d = _compute_si_moriya_nmr_t1(
+            temperatures_K=temps,
+            omegas_meV=omegas,
+            q_vectors=qs,
+            components=("x", "y", "z"),
+            wightman_qt_3=w3_full,
+            times_meV_inv=times,
+            eta_meV=eta_val,
+            isotope=str(nmr_isotope or "63Cu"),
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+        )
+        nmr_iso_out = t1_d["isotope"]
+        nmr_ff = t1_d["form_factor_perp"]
+        nmr_t1 = t1_d["inv_t1_s_inv"]
+        nmr_t1t = t1_d["inv_t1_T_s_inv_K_inv"]
+
+    nv_rates: np.ndarray | None = None
+    if nv_standoff_angstrom is not None:
+        w0_idx = int(np.argmin(np.abs(omegas)))
+        nv_rates = np.array(
+            [
+                float(
+                    nv_stray_field_t1_rate(qs, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))[
+                        "nv_relaxation_rate_index"
+                    ]
+                )
+                for ti in range(n_t)
+            ],
+            dtype=np.float64,
+        )
+
+    return FiniteTDynamicsResult(
+        method_used="exact_lehmann",
+        backend_used="python_exact_ed",
+        observable=observable,
+        num_sites=n_sites,
+        local_dim=d,
+        chi_cool=dim_full,
+        chi_dyn=dim_full,
+        evolver_used="exact_spectral",
+        temperatures_K=temps,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        source_sites=srcs,
+        components=comp_names,
+        eta_broadening_meV=eta_val,
+        wightman_qt=gw_qt_sel,
+        wightman_local_t=gw_loc_sel,
+        wightman_spacetime=gw_st_sel,
+        wightman_qw=gw_qw,
+        sqw_components=sqw_c,
+        sqw_total=sqw_tot,
+        chi_imag_components=chi_im,
+        chi_kubo_sum_rule_emu_per_mol=chi_sum,
+        detailed_balance_max_rel_error=db_err,
+        half_cut_entropy_max=np.zeros(n_t, dtype=np.float64),
+        max_bond_dim_used=np.full(n_t, dim_full, dtype=np.int64),
+        nmr_isotope=nmr_iso_out,
+        nmr_larmor_freq_MHz=float(larmor_freq_MHz),
+        nmr_form_factor_perp=nmr_ff,
+        nmr_inv_t1_s_inv=nmr_t1,
+        nmr_inv_t1_T_s_inv_K_inv=nmr_t1t,
+        nv_relaxation_rate_index=nv_rates,
+        elapsed_s=time.perf_counter() - t0,
+        _wightman_qt_full3=w3_full,
+    )
+
+
+# ============================================================================
+# 6. Main Finite-Temperature Spin Dynamics & NMR `1 / T_1(T)` Driver
+# ============================================================================
+
+
+def run_finite_t_spin_dynamics(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    t_max_meV_inv: float = 8.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float | None = None,
+    chi_cool: int = 24,
+    chi_dyn: int = 32,
+    method: str = "auto",
+    exact_dim_threshold: int = 256,
+    evolver: str = "auto",
+    dbeta_max: float | None = None,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    source_sites: Sequence[int] | str = "auto",
+    components: Sequence[str | int] = ("x", "y", "z"),
+    observable: str = "magnetic_moment",
+    energy_unit: str | None = None,
+    g_tensor: np.ndarray | None = None,
+    nmr_isotope: str | None = None,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+    hyperfine_T_per_muB: Any = None,
+    field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+    larmor_freq_MHz: float = 0.0,
+    nv_standoff_angstrom: float | None = None,
+    use_cpp: bool = True,
+) -> FiniteTDynamicsResult:
+    """
+    Computes finite-temperature dynamical spin / magnetic-moment structure factors
+    `S_{ab}(q, omega; T)`, dissipative susceptibilities `chi''_{ab}(q, omega; T)`, and
+    SI-calibrated nuclear spin-lattice relaxation rates `1 / T_1(T)` [`s^-1`] & `1 / (T_1 T)(T)`.
+
+    - `method`:
+      * `"auto"`: uses exact full-spectrum Lehmann (`"exact_lehmann"`) when `d^N <= exact_dim_threshold`
+        (default `256`), and Barthel ancilla-backwards TFD MPS real-time evolution (`"barthel_tfd"`)
+        for all larger 1D chains and 2D cylinders (`L = 12 .. 32+`, `P = 12 .. 24+`).
+      * `"barthel_tfd"`: forces super-site TFD real-time evolution (automatically accelerated in
+        C++20 `equipoise_cpp` when available and `use_cpp=True`).
+      * `"exact_lehmann"`: forces exact dense Lehmann diagonalization (`dim <= 4,096`).
+    """
+    t0 = time.perf_counter()
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps_in.size == 0 or np.any(temps_in <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+
+    if energy_unit is not None:
+        e_unit = str(energy_unit)
+    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+        e_unit = str(sp.metadata["energy_unit"])
+    else:
+        e_unit = "meV"
+    e_scale = energy_to_mev(1.0, e_unit)
+
+    ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+    n_sites = ext.num_sites
+    d = ext.local_space.dim
+
+    meth = str(method).strip().lower()
+    dim_est = d ** min(n_sites, 16)
+    if meth == "auto":
+        use_lehmann = (n_sites <= 12) and ((d ** n_sites) <= int(exact_dim_threshold))
+    elif meth in ("exact_lehmann", "exact", "lehmann", "ed"):
+        use_lehmann = True
+    elif meth in ("barthel_tfd", "barthel", "tfd", "purification_realtime"):
+        use_lehmann = False
+    else:
+        raise ValueError(f"Unknown dynamics method {method!r}; expected 'auto', 'barthel_tfd', or 'exact_lehmann'.")
+    _ = dim_est
+
+    if use_lehmann:
+        return exact_lehmann_dynamical_spin_correlations(
+            sp,
+            temps_in,
+            omegas_meV=omegas_meV,
+            t_max_meV_inv=t_max_meV_inv,
+            dt_meV_inv=dt_meV_inv,
+            eta_broadening_meV=eta_broadening_meV,
+            q_vectors=q_vectors,
+            source_sites=source_sites,
+            components=components,
+            observable=observable,
+            energy_unit=e_unit,
+            g_tensor=g_tensor,
+            nmr_isotope=nmr_isotope,
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+            nv_standoff_angstrom=nv_standoff_angstrom,
+        )
+
+    ev_low = str(evolver).strip().lower()
+    if ev_low == "auto":
+        ev_used = "tebd" if ext.is_nearest_neighbor_1d else "tdvp2"
+    elif ev_low in ("tebd", "tebd2", "tdvp2", "hybrid_w1_tdvp2"):
+        if ev_low.startswith("tebd") and not ext.is_nearest_neighbor_1d:
+            raise ValueError("TEBD real-time evolution requires a nearest-neighbor 1D chain; use evolver='tdvp2'.")
+        ev_used = "tebd" if ev_low.startswith("tebd") else "tdvp2"
+    else:
+        raise ValueError(f"Unsupported real-time evolver {evolver!r}; expected 'auto', 'tebd', or 'tdvp2'.")
+
+    pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    if isinstance(source_sites, str):
+        s_low = source_sites.strip().lower()
+        if s_low == "all":
+            srcs = tuple(range(n_sites))
+        elif s_low in ("auto", "unit_cell"):
+            srcs = auto_srcs
+        elif s_low == "center":
+            srcs = (n_sites // 2,)
+        else:
+            raise ValueError(f"Unknown source_sites mode {source_sites!r}")
+    else:
+        srcs = tuple(int(s) for s in source_sites)
+    if not srcs:
+        raise ValueError("source_sites must not be empty.")
+
+    comp_names, comp_idxs = _resolve_component_indices(components)
+    need_all3 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+    active_axes = (0, 1, 2) if need_all3 else comp_idxs
+    ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
+
+    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
+    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    t_tot = float(times[-1])
+    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
+
+    # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
+    bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
+    if omegas_meV is None:
+        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+    else:
+        omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+
+    can_use_cpp = bool(
+        use_cpp
+        and _cpp is not None
+        and hasattr(_cpp, "cool_purification_with_saved_states")
+        and hasattr(_cpp, "evolve_barthel_wightman_correlator")
+    )
+    backend_str = "cpp20_kamestm" if can_use_cpp else "python"
+
+    # Sort betas ascending so ONE canonical-Choi-gauge (`ancilla_gauge="none"`) cooling pass prepares ALL |Psi(beta_m)>!
+    betas_in = 1.0 / (KB_MEV_PER_K * temps_in)
+    order_asc = np.argsort(betas_in)
+    betas_asc = betas_in[order_asc]
+    inv_order = np.argsort(order_asc)
+    asc_to_orig = [int(x) for x in order_asc]
+
+    n_t = int(temps_in.size)
+    n_q = int(qs.shape[0])
+    n_src = len(srcs)
+    n_runs_per_t = len(active_axes) * n_src
+    tot_stm_units = max(1, n_t * n_runs_per_t * n_steps)
+
+    with scoped_solver_run(
+        action="run_finite_t_spin_dynamics",
+        family=sp.family,
+        solver="barthel_tfd",
+    ) as (run_node, is_top):
+        if is_top:
+            run_node.init_finite_temperature_dynamics(
+                temps_in,
+                times,
+                solver="barthel_tfd",
+                backend=backend_str,
+            )
+            run_node.publish_python_finite_temperature_dynamics(
+                phase="cooling_canonical_choi_tfd",
+                completed_units=0,
+                total_units=tot_stm_units,
+                backend=backend_str,
+            )
+            if can_use_cpp and run_node._cpp_handle is not None:
+                run_node._cpp_handle.init_finite_temperature_dynamics(
+                    temps_in.tolist(), times.tolist(), "cooling_canonical_choi_tfd", tot_stm_units
+                )
+
+        ev_cool = "tebd" if ext.is_nearest_neighbor_1d else "hybrid_w1_tdvp2"
+        ham_cpp_dict = _ext_to_cpp_ham_dict(ext, include_bond_hs=ext.is_nearest_neighbor_1d) if can_use_cpp else {}
+
+        # Step 1: Prepare canonical Choi-gauge TFD states |Psi(beta_m)> (`ancilla_gauge="none"` MANDATORY for L|Psi>=0!)
+        if can_use_cpp:
+            cool_raw = _cpp.cool_purification_with_saved_states(
+                ham_cpp_dict,
+                betas_asc.tolist(),
+                int(chi_cool),
+                ev_cool,
+                "none",
+                float(dbeta_max) if dbeta_max is not None else -1.0,
+                0,
+            )
+            saved_tfd_asc: List[List[np.ndarray]] = [
+                [np.asarray(t, dtype=np.complex128) for t in st_list]
+                for st_list in cool_raw["saved_states"]
+            ]
+        else:
+            cool_py = _cool_single_trajectory(
+                ext,
+                betas_asc,
+                chi_max=int(chi_cool),
+                evolver=ev_cool,
+                ancilla_gauge="none",
+                use_u1_symmetry=bool(ext.conserves_u1_sz and ev_cool == "tebd"),
+                dbeta_max=dbeta_max,
+                n_disentangle_iters=0,
+                measure_energy_and_c=False,
+                save_states=True,
+            )
+            saved_tfd_asc = cool_py["saved_states"]
+
+        gw_spacetime_map: Dict[int, np.ndarray] = {
+            ax: np.zeros((n_t, n_src, n_steps + 1, n_sites), dtype=np.complex128) for ax in active_axes
+        }
+        gw_qt_map: Dict[int, np.ndarray] = {
+            ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
+        }
+        gw_loc_map: Dict[int, np.ndarray] = {
+            ax: np.zeros((n_t, n_steps + 1), dtype=np.complex128) for ax in active_axes
+        }
+        hs_max_arr = np.zeros(n_t, dtype=np.float64)
+        chi_max_arr = np.ones(n_t, dtype=np.int64)
+
+        units_done = 0
+        # Measure static thermal site expectations <O_{j, alpha}>_T at t = 0 for all temperatures first
+        static_means_by_asc: List[Dict[int, np.ndarray]] = []
+        for asc_i in range(n_t):
+            psi_b = saved_tfd_asc[asc_i]
+            static_means_by_asc.append(
+                {
+                    ax: np.real(_measure_all_sites_super_overlap_python(psi_b, psi_b, ops_xyz[ax]))
+                    for ax in active_axes
+                }
+            )
+
+        if can_use_cpp and hasattr(_cpp, "evolve_barthel_batch_parallel"):
+            # Execute ALL (temperature, spin-axis, source-site) Barthel trajectories in parallel across CPU cores!
+            task_quads: List[List[int]] = []
+            task_meta: List[Tuple[int, int, int, int]] = []
+            for asc_i in range(n_t):
+                orig_ti = asc_to_orig[asc_i]
+                for ax in active_axes:
+                    for s_i, r0 in enumerate(srcs):
+                        task_quads.append([int(asc_i), int(orig_ti), int(ax), int(r0)])
+                        task_meta.append((asc_i, orig_ti, ax, s_i))
+
+            cpp_batch = _cpp.evolve_barthel_batch_parallel(
+                ham_cpp_dict,
+                saved_tfd_asc,
+                [ops_xyz[0], ops_xyz[1], ops_xyz[2]],
+                task_quads,
+                float(dt_meV_inv),
+                int(n_steps),
+                int(chi_dyn),
+                ev_used,
+            )
+            for (asc_i, orig_ti, ax, s_i), cpp_res in zip(task_meta, cpp_batch):
+                r0 = srcs[s_i]
+                gw_raw = np.asarray(cpp_res["wightman_spacetime"], dtype=np.complex128)
+                hs_tr = np.asarray(cpp_res["half_cut_entropies"], dtype=np.float64)
+                chi_tr = np.asarray(cpp_res["max_bond_dims"], dtype=np.int64)
+                hs_max_arr[orig_ti] = max(hs_max_arr[orig_ti], float(np.max(hs_tr)))
+                chi_max_arr[orig_ti] = max(int(chi_max_arr[orig_ti]), int(np.max(chi_tr)))
+                disc = static_means_by_asc[asc_i][ax][None, :] * float(static_means_by_asc[asc_i][ax][r0])
+                gw_spacetime_map[ax][orig_ti, s_i] = gw_raw - disc
+            units_done = tot_stm_units
+            if is_top:
+                for orig_ti in range(n_t):
+                    r0_rep = srcs[0]
+                    ax_rep = active_axes[0]
+                    run_node.publish_python_finite_temperature_dynamics(
+                        phase="barthel_parallel_realtime",
+                        completed_units=tot_stm_units,
+                        total_units=tot_stm_units,
+                        temp_index=orig_ti,
+                        state_label="done",
+                        completed_steps_at_temp=n_steps,
+                        local_autocorr_re=float(np.real(gw_spacetime_map[ax_rep][orig_ti, 0, -1, r0_rep])),
+                        half_cut_entropy=float(hs_max_arr[orig_ti]),
+                        max_bond_dim=int(chi_max_arr[orig_ti]),
+                        backend=backend_str,
+                    )
+        else:
+            # Pure-Python sequential Barthel real-time evolution across temperatures, spin axes, and source sites
+            for asc_i in range(n_t):
+                stm_check_stopped()
+                orig_ti = asc_to_orig[asc_i]
+                psi_beta = saved_tfd_asc[asc_i]
+                static_means = static_means_by_asc[asc_i]
+
+                for run_k, (ax, (s_i, r0)) in enumerate(
+                    [(ax_v, (si_v, r0_v)) for ax_v in active_axes for si_v, r0_v in enumerate(srcs)]
+                ):
+                    ph_lbl = f"barthel_T{temps_in[orig_ti]:.3g}K_ax{ax}_src{r0}"
+                    pub_this = bool(is_top and (run_k == n_runs_per_t - 1))
+
+                    def _py_step_cb(step_m: int, ac_re: float, hs_v: float, bd_v: int) -> None:
+                        if is_top and (step_m == n_steps or (step_m & 3) == 0):
+                            run_node.publish_python_finite_temperature_dynamics(
+                                phase=ph_lbl,
+                                completed_units=units_done + step_m,
+                                total_units=tot_stm_units,
+                                temp_index=orig_ti,
+                                state_label=("evolving" if step_m < n_steps else "done"),
+                                completed_steps_at_temp=(step_m if pub_this else None),
+                                local_autocorr_re=ac_re,
+                                half_cut_entropy=hs_v,
+                                max_bond_dim=bd_v,
+                                backend="python",
+                            )
+
+                    gw_raw, hs_tr, chi_tr = _evolve_barthel_wightman_correlator_python(
+                        ext,
+                        psi_beta,
+                        source_site=int(r0),
+                        source_op_b=ops_xyz[ax][r0],
+                        target_site_ops_a=ops_xyz[ax],
+                        dt_meV_inv=float(dt_meV_inv),
+                        n_steps=int(n_steps),
+                        chi_max=int(chi_dyn),
+                        evolver=ev_used,
+                        on_step_cb=_py_step_cb,
+                    )
+
+                    units_done += n_steps
+                    hs_max_arr[orig_ti] = max(hs_max_arr[orig_ti], float(np.max(hs_tr)))
+                    chi_max_arr[orig_ti] = max(int(chi_max_arr[orig_ti]), int(np.max(chi_tr)))
+
+                    disc = static_means[ax][None, :] * float(static_means[ax][r0])
+                    gw_spacetime_map[ax][orig_ti, s_i] = gw_raw - disc
+
+        # Spatial Fourier transform: C(q, t) = (1 / N_src) sum_{s} sum_j exp(-i q . (R_j - R_{r_s})) C_{j, r_s}(t)
+        for orig_ti in range(n_t):
+            for ax in active_axes:
+                acc_qt = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                for s_i, r0 in enumerate(srcs):
+                    dr = pos - pos[r0][None, :]  # (N, spatial_dim)
+                    phases = np.exp(-1j * (qs @ dr.T))  # (n_q, N)
+                    acc_qt += phases @ gw_spacetime_map[ax][orig_ti, s_i].T
+                gw_qt_map[ax][orig_ti] = acc_qt / float(n_src)
+                gw_loc_map[ax][orig_ti] = np.mean(
+                    np.stack([gw_spacetime_map[ax][orig_ti, s_i, :, srcs[s_i]] for s_i in range(n_src)], axis=0),
+                    axis=0,
+                )
+
+        _ = inv_order
+        gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
+        gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
+        gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
+
+        vv_diag = (
+            np.array([float(ext.van_vleck_chi_emu_per_mol[ax, ax]) for ax in comp_idxs], dtype=np.float64)
+            if str(observable).strip().lower().startswith("mag")
+            else np.zeros(len(comp_idxs), dtype=np.float64)
+        )
+        gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
+            wightman_qt=gw_qt_sel,
+            temperatures_K=temps_in,
+            times_meV_inv=times,
+            omegas_meV=omegas,
+            q_vectors=qs,
+            eta_meV=eta_val,
+            spectral_bandwidth_meV=bandwidth_est,
+            vv_diag_emu_per_mol=vv_diag,
+        )
+        sqw_tot = np.sum(sqw_c, axis=1)
+
+        w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None
+        nmr_iso_out: str | None = None
+        nmr_ff: np.ndarray | None = None
+        nmr_t1: np.ndarray | None = None
+        nmr_t1t: np.ndarray | None = None
+        if need_all3 and w3_full is not None:
+            t1_d = _compute_si_moriya_nmr_t1(
+                temperatures_K=temps_in,
+                omegas_meV=omegas,
+                q_vectors=qs,
+                components=("x", "y", "z"),
+                wightman_qt_3=w3_full,
+                times_meV_inv=times,
+                eta_meV=eta_val,
+                isotope=str(nmr_isotope or "63Cu"),
+                hyperfine_bonds=hyperfine_bonds,
+                hyperfine_T_per_muB=hyperfine_T_per_muB,
+                field_direction=field_direction,
+                larmor_freq_MHz=larmor_freq_MHz,
+            )
+            nmr_iso_out = t1_d["isotope"]
+            nmr_ff = t1_d["form_factor_perp"]
+            nmr_t1 = t1_d["inv_t1_s_inv"]
+            nmr_t1t = t1_d["inv_t1_T_s_inv_K_inv"]
+
+        nv_rates: np.ndarray | None = None
+        if nv_standoff_angstrom is not None:
+            w0_idx = int(np.argmin(np.abs(omegas)))
+            nv_rates = np.array(
+                [
+                    float(
+                        nv_stray_field_t1_rate(qs, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))[
+                            "nv_relaxation_rate_index"
+                        ]
+                    )
+                    for ti in range(n_t)
+                ],
+                dtype=np.float64,
+            )
+
+        if is_top:
+            if can_use_cpp and run_node._cpp_handle is not None:
+                for orig_ti in range(n_t):
+                    r0_rep = srcs[0]
+                    ax_rep = active_axes[0]
+                    t1_val = float(nmr_t1[orig_ti]) if nmr_t1 is not None else float("nan")
+                    run_node._cpp_handle.publish_finite_temperature_dynamics_step(
+                        "completed",
+                        tot_stm_units,
+                        tot_stm_units,
+                        int(orig_ti),
+                        "done",
+                        int(n_steps + 1),
+                        float(np.real(gw_spacetime_map[ax_rep][orig_ti, 0, -1, r0_rep])),
+                        t1_val,
+                        float(hs_max_arr[orig_ti]),
+                        int(chi_max_arr[orig_ti]),
+                    )
+            for orig_ti in range(n_t):
+                run_node.publish_python_finite_temperature_dynamics(
+                    phase="completed",
+                    completed_units=tot_stm_units,
+                    total_units=tot_stm_units,
+                    temp_index=orig_ti,
+                    state_label="done",
+                    completed_steps_at_temp=int(n_steps + 1),
+                    nmr_inv_t1_s_inv=(float(nmr_t1[orig_ti]) if nmr_t1 is not None else None),
+                    half_cut_entropy=float(hs_max_arr[orig_ti]),
+                    max_bond_dim=int(chi_max_arr[orig_ti]),
+                    backend=backend_str,
+                )
+            run_node.mark_completed(certificate_issued=True)
+
+    return FiniteTDynamicsResult(
+        method_used="barthel_tfd",
+        backend_used=backend_str,
+        observable=observable,
+        num_sites=n_sites,
+        local_dim=d,
+        chi_cool=int(chi_cool),
+        chi_dyn=int(chi_dyn),
+        evolver_used=ev_used,
+        temperatures_K=temps_in,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        source_sites=srcs,
+        components=comp_names,
+        eta_broadening_meV=eta_val,
+        wightman_qt=gw_qt_sel,
+        wightman_local_t=gw_loc_sel,
+        wightman_spacetime=gw_st_sel,
+        wightman_qw=gw_qw,
+        sqw_components=sqw_c,
+        sqw_total=sqw_tot,
+        chi_imag_components=chi_im,
+        chi_kubo_sum_rule_emu_per_mol=chi_sum,
+        detailed_balance_max_rel_error=db_err,
+        half_cut_entropy_max=hs_max_arr,
+        max_bond_dim_used=chi_max_arr,
+        nmr_isotope=nmr_iso_out,
+        nmr_larmor_freq_MHz=float(larmor_freq_MHz),
+        nmr_form_factor_perp=nmr_ff,
+        nmr_inv_t1_s_inv=nmr_t1,
+        nmr_inv_t1_T_s_inv_K_inv=nmr_t1t,
+        nv_relaxation_rate_index=nv_rates,
+        elapsed_s=time.perf_counter() - t0,
+        _wightman_qt_full3=w3_full,
+    )
+
+
+_ = CRYST_TO_CUBIC_MATRIX

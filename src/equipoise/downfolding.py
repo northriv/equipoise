@@ -69,6 +69,7 @@ from .jkgamma import CRYST_TO_CUBIC_MATRIX
 from .lab import SpinModelSpec, run_experiment
 from .metts import METTSResult, run_metts_thermodynamics
 from .purification import PurificationResult, run_purification_thermodynamics
+from .thermo_dynamics import FiniteTDynamicsResult, run_finite_t_spin_dynamics
 from .resonance import (
     ESRProbe,
     NMRProbe,
@@ -1391,6 +1392,7 @@ def _run_stage5_lattice_thermodynamics(
             evolver=str(pu_cfg.get("evolver", "auto")),
             dbeta_max=pu_cfg.get("dbeta_max", None),
             compute_susceptibility=compute_susceptibility,
+            use_cpp=bool(pu_cfg.get("use_cpp", obs_cfg.get("use_cpp", True))),
         )
 
     if chosen == "metts":
@@ -1406,6 +1408,7 @@ def _run_stage5_lattice_thermodynamics(
             dbeta_max=mt_cfg.get("dbeta_max", None),
             compute_susceptibility=compute_susceptibility,
             seed=int(mt_cfg.get("seed", 42)),
+            use_cpp=bool(mt_cfg.get("use_cpp", obs_cfg.get("use_cpp", True))),
         )
 
     ft_method = "auto" if chosen == "ftlm_auto" else chosen
@@ -1452,7 +1455,7 @@ def _execute_observe_stage(
             quants.update({"chi_t", "c_t", "s_t"})
         if "fields_T" in obs_cfg:
             quants.add("m_h")
-        for k_sub in ("nmr", "esr", "odmr"):
+        for k_sub in ("nmr", "esr", "odmr", "dynamics"):
             if k_sub in obs_cfg and obs_cfg[k_sub] is not None:
                 quants.add(k_sub)
 
@@ -1761,11 +1764,99 @@ def _execute_observe_stage(
             "transitions": sp_odmr["transitions"],
         }
 
+    # Finite-temperature real-time spin dynamics S(q, omega; T) & direct Moriya NMR 1/T_1(T) [s^-1]
+    nmr_cfg_peek = dict(obs_cfg.get("nmr", {}) or {})
+    odmr_cfg_peek = dict(obs_cfg.get("odmr", {}) or {})
+    want_nmr_t1 = bool(
+        nmr_cfg_peek.get("compute_t1", False)
+        or nmr_cfg_peek.get("hyperfine_bonds") is not None
+        or "t1" in quants
+        or "nmr_t1" in quants
+    )
+    want_dyn = bool(
+        ({"dynamics", "sqw", "s_qw", "spin_dynamics"} & quants)
+        or ("dynamics" in obs_cfg and obs_cfg["dynamics"] is not None)
+        or want_nmr_t1
+        or (odmr_cfg_peek.get("standoff_distance_angstrom") is not None and bool(odmr_cfg_peek.get("compute_t1", False)))
+    )
+    dyn_res: FiniteTDynamicsResult | None = None
+    if want_dyn and lat_spec is not None:
+        dyn_cfg = dict(obs_cfg.get("dynamics", {}) or {})
+        temps_dyn = (
+            np.asarray(dyn_cfg["temperatures_K"], dtype=np.float64).reshape(-1)
+            if "temperatures_K" in dyn_cfg and dyn_cfg["temperatures_K"] is not None
+            else (
+                temps_arr
+                if temps_arr is not None
+                else np.asarray(obs_cfg.get("temperatures_K", [5.0, 20.0, 80.0]), dtype=np.float64).reshape(-1)
+            )
+        )
+        iso_dyn = (
+            str(dyn_cfg.get("nmr_isotope", nmr_cfg_peek.get("isotope", "35Cl")))
+            if (want_nmr_t1 or "nmr_isotope" in dyn_cfg or "nmr" in obs_out)
+            else None
+        )
+        hf_bonds_dyn = dyn_cfg.get("hyperfine_bonds", nmr_cfg_peek.get("hyperfine_bonds", None))
+        hf_ten_dyn = dyn_cfg.get("hyperfine_T_per_muB", nmr_cfg_peek.get("hyperfine_T_per_muB", None))
+        b_dir_dyn = dyn_cfg.get("field_direction", nmr_cfg_peek.get("b_ext_T", (0.0, 0.0, 1.0)))
+        b_dir_arr = np.asarray(b_dir_dyn, dtype=np.float64).reshape(3)
+        if float(np.linalg.norm(b_dir_arr)) <= 1.0e-12:
+            b_dir_arr = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        larmor_mhz = float(dyn_cfg.get("larmor_freq_MHz", nmr_cfg_peek.get("larmor_freq_MHz", 0.0)))
+        if larmor_mhz <= 0.0 and iso_dyn is not None and "nmr" in obs_out:
+            b_ext_mag = float(np.linalg.norm(obs_out["nmr"]["b_ext_T"]))
+            larmor_mhz = abs(float(obs_out["nmr"]["gamma_MHz_per_T"])) * b_ext_mag
+        nv_standoff = dyn_cfg.get("nv_standoff_angstrom", odmr_cfg_peek.get("standoff_distance_angstrom", None))
+
+        dyn_res = run_finite_t_spin_dynamics(
+            lat_spec,
+            temps_dyn,
+            omegas_meV=dyn_cfg.get("omegas_meV", None),
+            t_max_meV_inv=float(dyn_cfg.get("t_max_meV_inv", 6.0)),
+            dt_meV_inv=float(dyn_cfg.get("dt_meV_inv", 0.08)),
+            eta_broadening_meV=dyn_cfg.get("eta_broadening_meV", None),
+            chi_cool=int(dyn_cfg.get("chi_cool", obs_cfg.get("thermo_chi_max", 24))),
+            chi_dyn=int(dyn_cfg.get("chi_dyn", max(24, int(obs_cfg.get("thermo_chi_max", 24))))),
+            method=str(dyn_cfg.get("method", "auto")),
+            exact_dim_threshold=int(dyn_cfg.get("exact_dim_threshold", 1024)),
+            evolver=str(dyn_cfg.get("evolver", "auto")),
+            q_vectors=dyn_cfg.get("q_vectors", None),
+            source_sites=dyn_cfg.get("source_sites", "auto"),
+            nmr_isotope=iso_dyn,
+            hyperfine_bonds=hf_bonds_dyn,
+            hyperfine_T_per_muB=hf_ten_dyn,
+            field_direction=b_dir_arr,
+            larmor_freq_MHz=larmor_mhz,
+            nv_standoff_angstrom=(float(nv_standoff) if nv_standoff is not None else None),
+            use_cpp=bool(dyn_cfg.get("use_cpp", obs_cfg.get("use_cpp", True))),
+        )
+        if dyn_res.method_used != "exact_lehmann":
+            is_exact_obs = False
+        obs_out["dynamics"] = dyn_res.to_summary_dict()
+        if "nmr" in obs_out and dyn_res.nmr_inv_t1_s_inv is not None:
+            obs_out["nmr"]["t1_temperatures_K"] = dyn_res.temperatures_K.tolist()
+            obs_out["nmr"]["larmor_freq_MHz"] = dyn_res.nmr_larmor_freq_MHz
+            obs_out["nmr"]["inv_t1_vs_T_s_inv"] = dyn_res.nmr_inv_t1_s_inv.tolist()
+            obs_out["nmr"]["inv_t1_T_vs_T_s_inv_K_inv"] = (
+                dyn_res.nmr_inv_t1_T_s_inv_K_inv.tolist()
+                if dyn_res.nmr_inv_t1_T_s_inv_K_inv is not None
+                else None
+            )
+            obs_out["nmr"]["moriya_form_factor_perp"] = (
+                dyn_res.nmr_form_factor_perp.tolist()
+                if dyn_res.nmr_form_factor_perp is not None
+                else None
+            )
+        if "odmr" in obs_out and dyn_res.nv_relaxation_rate_index is not None:
+            obs_out["odmr"]["nv_relaxation_temperatures_K"] = dyn_res.temperatures_K.tolist()
+            obs_out["odmr"]["nv_relaxation_rate_index_vs_T"] = dyn_res.nv_relaxation_rate_index.tolist()
+
     ledger_entry = {
         "stage": "observe",
         "stage_kind": StageKind.OBSERVABLE_FORWARD.value,
         "is_exact": is_exact_obs,
         "thermo_method_used": (thermo_res.method_used if thermo_res is not None else None),
+        "dynamics_method_used": (dyn_res.method_used if dyn_res is not None else None),
         "computed_probes": sorted(obs_out.keys()),
     }
     return obs_out, thermo_res, ledger_entry

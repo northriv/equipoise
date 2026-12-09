@@ -45,6 +45,12 @@ from .metts import (
     compare_purification_and_metts,
     run_metts_thermodynamics,
 )
+from .thermo_dynamics import (
+    FiniteTDynamicsResult,
+    HBAR_MEV_S,
+    exact_lehmann_dynamical_spin_correlations,
+    run_finite_t_spin_dynamics,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -359,6 +365,10 @@ __all__ = [
     "METTSResult",
     "run_metts_thermodynamics",
     "compare_purification_and_metts",
+    "HBAR_MEV_S",
+    "FiniteTDynamicsResult",
+    "exact_lehmann_dynamical_spin_correlations",
+    "run_finite_t_spin_dynamics",
     "NuclearIsotope",
     "NUCLEAR_ISOTOPES",
     "get_nuclear_isotope",
