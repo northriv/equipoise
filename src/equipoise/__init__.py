@@ -40,6 +40,11 @@ from .purification import (
     exact_xx_open_chain_thermodynamics,
     run_purification_thermodynamics,
 )
+from .metts import (
+    METTSResult,
+    compare_purification_and_metts,
+    run_metts_thermodynamics,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -351,6 +356,9 @@ __all__ = [
     "run_purification_thermodynamics",
     "exact_xx_open_chain_thermodynamics",
     "benchmark_purification_gauges",
+    "METTSResult",
+    "run_metts_thermodynamics",
+    "compare_purification_and_metts",
     "NuclearIsotope",
     "NUCLEAR_ISOTOPES",
     "get_nuclear_isotope",
