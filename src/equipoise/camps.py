@@ -33,6 +33,13 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
+from .stm import (
+    current_bound_run,
+    stm_check_stopped,
+    stm_publish_krylov_step,
+    stm_publish_variational_sweep,
+)
+
 CliffordGate = Tuple[str, int, int]
 
 # Single-qubit Pauli matrices indexed by (x, z): (0,0)=I, (1,0)=X, (0,1)=Z, (1,1)=Y
@@ -764,6 +771,13 @@ class KitaevMagneticHoneycomb:
                     te, tv = np.linalg.eigh(t_mat)
                     cur_e = float(te[0])
                     res_est = bj * abs(float(tv[j, 0]))
+                    stm_publish_krylov_step(
+                        sector_dim=dim,
+                        lanczos_iter=j + 1,
+                        max_iter=m_steps,
+                        ritz_energy_per_spin=cur_e / max(1, self.P),
+                        residual_norm=res_est,
+                    )
                     if bj < 1e-13 or (res_est < tol and abs(cur_e - prev_e) < tol):
                         k_used = j + 1
                         break
@@ -1294,13 +1308,17 @@ class CliffordAugmentedMPS:
             and (h_mag <= 0.55 * j_scale)
         )
         sweep_energies: List[float] = []
+        phys_sweep_ep: List[float] = []
 
         for sw in range(total_sweeps):
+            stm_check_stopped()
             pin_flux_sw0 = lieb_warmup and (sw == 0)
             allow_cl2 = (self.mode == "camps") and (not pin_flux_sw0) and (sw < total_sweeps - n_polish)
 
             # Half-sweep 1: Left -> Right (k = 0 .. P-2)
             for k in range(self.P - 1):
+                if (k & 3) == 0:
+                    stm_check_stopped()
                 theta_init = np.tensordot(self.tensors[k], self.tensors[k + 1], axes=([2], [0]))
                 mv = self._make_2site_matvec(k, l_envs[k], r_envs[k + 2])
                 if pin_flux_sw0 and ((k in flux_set) or ((k + 1) in flux_set)):
@@ -1342,6 +1360,8 @@ class CliffordAugmentedMPS:
 
             # Half-sweep 2: Right -> Left (k = P-2 .. 0)
             for k in range(self.P - 2, -1, -1):
+                if (k & 3) == 0:
+                    stm_check_stopped()
                 theta_init = np.tensordot(self.tensors[k], self.tensors[k + 1], axes=([2], [0]))
                 mv = self._make_2site_matvec(k, l_envs[k], r_envs[k + 2])
                 if pin_flux_sw0 and ((k in flux_set) or ((k + 1) in flux_set)):
@@ -1385,6 +1405,28 @@ class CliffordAugmentedMPS:
                     r_envs[1] = self._contract_right_step(r_envs[2], b_k1, 1)
 
             sweep_energies.append(self.energy)
+            if current_bound_run() is not None:
+                phys_tab = getattr(self.model, "phys_table", None)
+                if phys_tab is not None:
+                    e_phys_now = float(getattr(self.model, "phys_const", 0.0)) + float(
+                        np.sum(self.measure_pauli_table(phys_tab))
+                    )
+                else:
+                    e_phys_now = float(self.energy)
+                ep_now = e_phys_now / max(1, self.P)
+                phys_sweep_ep.append(ep_now)
+                stm_publish_variational_sweep(
+                    sweep=sw + 1,
+                    n_sweeps=total_sweeps,
+                    energy=e_phys_now,
+                    energy_per_spin=ep_now,
+                    sweep_energies=phys_sweep_ep,
+                    bond_entropies=self.bond_entropies,
+                    max_bond_dim_used=max(int(t.shape[2]) for t in self.tensors[:-1]),
+                    disentangle_moves=self.disentangle_moves,
+                    trial=int(getattr(self.model, "trial_idx", 0)),
+                    n_trials=int(getattr(self.model, "n_trials", 1)),
+                )
             if sw >= 2 and not allow_cl2 and abs(self.energy - prev_energy) < tol:
                 break
             prev_energy = self.energy

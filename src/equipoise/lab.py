@@ -93,6 +93,7 @@ from .spin1 import (
 )
 from .stm import (
     RunNode,
+    bind_scan_point_index,
     scoped_solver_run,
 )
 
@@ -4516,18 +4517,19 @@ def _scan_parameter_impl(
                     "reason": None,
                 }
                 continue
-            r = run_experiment(
-                sp,
-                solver=s_name,
-                chi_max=chi_max,
-                n_sweeps=n_sweeps,
-                n_trials=n_trials,
-                compute_gap=compute_gap,
-                compute_magic=compute_magic,
-                use_cpp=use_cpp,
-                seed=seed + 37 * idx,
-                allow_refusal_dict=True,
-            )
+            with bind_scan_point_index(idx):
+                r = run_experiment(
+                    sp,
+                    solver=s_name,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    n_trials=n_trials,
+                    compute_gap=compute_gap,
+                    compute_magic=compute_magic,
+                    use_cpp=use_cpp,
+                    seed=seed + 37 * idx,
+                    allow_refusal_dict=True,
+                )
             pt_runs[s_name] = {
                 "eligible": r.get("eligible", False),
                 "solver": r.get("solver", s_name),

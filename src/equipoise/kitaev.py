@@ -28,6 +28,10 @@ from .clifford import (
     affine_flag_born_pin,
     canonicalize_stabilizer_rref,
 )
+from .stm import (
+    stm_check_stopped,
+    stm_publish_qmc_sweep,
+)
 
 
 def _gf2_rank(mat: np.ndarray) -> int:
@@ -1530,7 +1534,9 @@ class KitaevHoneycombModel:
         swap_trials = np.zeros(max(n_t - 1, 0), dtype=np.int64)
 
         total_sweeps = int(n_therm) + int(n_sweeps)
+        pub_stride = max(1, total_sweeps // 40)
         for sw in range(total_sweeps):
+            stm_check_stopped()
             for k in range(n_t):
                 beta_k = float(betas[k])
                 perm_co = rng.permutation(n_co)
@@ -1582,6 +1588,28 @@ class KitaevHoneycombModel:
                     ser_e[k, i_meas] = ef
                     ser_cdiag[k, i_meas] = cdiag
                     ser_w[k, i_meas] = w_now
+
+            if sw == 0 or (sw + 1) == total_sweeps or ((sw + 1) % pub_stride == 0):
+                rates = (
+                    np.where(swap_trials > 0, swap_accepts / np.maximum(swap_trials, 1), np.nan)
+                    if len(swap_trials)
+                    else np.zeros(0, dtype=np.float64)
+                )
+                n_m_done = max(0, (sw + 1) - int(n_therm))
+                run_ep = (
+                    (sum_e / (n_m_done * self.P))
+                    if n_m_done > 0
+                    else np.full(n_t, np.nan, dtype=np.float64)
+                )
+                stm_publish_qmc_sweep(
+                    temperatures=t_arr,
+                    completed_sweeps=sw + 1,
+                    thermalization_sweeps=int(n_therm),
+                    total_sweeps=total_sweeps,
+                    swap_accept_rates=rates,
+                    log_zf=lzf_reps,
+                    running_energy_per_spin=run_ep,
+                )
 
         inv_n = 1.0 / max(int(n_sweeps), 1)
         e_mean = sum_e * inv_n

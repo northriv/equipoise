@@ -42,6 +42,7 @@ from .camps import (
 )
 from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms
 from .jkgamma import build_pauli_table_squared, deduplicate_pauli_terms
+from .stm import stm_check_stopped, stm_publish_krylov_step
 
 try:
     import equipoise_cpp as _cpp  # type: ignore
@@ -173,6 +174,8 @@ def _reorth_real_lanczos(
         prev_e = float("inf")
         k_used = m_max
         for j in range(m_max):
+            if (j & 7) == 0:
+                stm_check_stopped()
             w = matvec_fn(V[j])
             if j > 0:
                 w -= betas[j - 1] * V[j - 1]
@@ -194,6 +197,14 @@ def _reorth_real_lanczos(
                 te, tv = np.linalg.eigh(t_sub)
                 cur_e = float(te[0])
                 res_est = bj * abs(float(tv[j, 0]))
+                if not orth_vecs:
+                    stm_publish_krylov_step(
+                        sector_dim=dim,
+                        lanczos_iter=j + 1,
+                        max_iter=m_max,
+                        ritz_energy_per_spin=cur_e,
+                        residual_norm=res_est,
+                    )
                 if bj < 1e-13 or (res_est < tol and abs(cur_e - prev_e) < tol) or j == m_max - 1:
                     k_used = j + 1
                     break
@@ -1611,7 +1622,7 @@ def run_multilayer_hubbard_camps(
 
     c_phys, h_phys = model.physical_hamiltonian_pauli_table()
     c_pen, h_pen = model.build_pauli_hamiltonian(penalty_weight=lam)
-    gen_model = _PenalizedFermionPauliAdapter(model.P, h_pen)
+    gen_model = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
 
     cosets = (
         CL2_PARITY_EVEN_FERMION_COSETS
@@ -1622,7 +1633,10 @@ def run_multilayer_hubbard_camps(
 
     best_solver: CliffordAugmentedMPS | None = None
     best_out: Dict[str, Any] | None = None
-    for tr in range(max(1, int(n_trials))):
+    tot_trials = max(1, int(n_trials))
+    gen_model.n_trials = tot_trials
+    for tr in range(tot_trials):
+        gen_model.trial_idx = tr
         tr_seed = int(seed) + 1009 * tr
         seeds_b = _build_multilayer_camps_seed_states(model, int(chi_max), tr_seed)
         rot_seeds = seeds_b[tr % len(seeds_b) :] + seeds_b[: tr % len(seeds_b)]
@@ -1997,10 +2011,11 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Equipoise — Multilayer 2D Hubbard Superconductivity Explorer (Bilayer s± vs d-Wave &amp; Trilayer Self-Doping)</title>
 <style>
-  :root {{
+  :root {
     --bg: #0b1020;
     --panel: #131b31;
-    --border: #253255;
+    --panel-2: #18233f;
+    --border: #263459;
     --text: #e6ecff;
     --muted: #98a8d4;
     --accent: #5eead4;
@@ -2008,72 +2023,184 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
     --dwave: #f472b6;
     --warn: #fbbf24;
     --ip: #a78bfa;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; padding: 20px 24px 40px;
-    background: radial-gradient(circle at 15% 0%, #152142 0%, var(--bg) 60%);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0 0 40px;
+    background: radial-gradient(circle at 15% 0%, #162244 0%, var(--bg) 62%);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     line-height: 1.5;
-  }}
-  header {{ max-width: 1280px; margin: 0 auto 18px; }}
-  h1 {{ font-size: 1.48rem; margin: 0 0 6px; letter-spacing: 0.2px; }}
-  .subtitle {{ color: var(--muted); font-size: 0.92rem; margin: 0; }}
-  .tabs {{
-    display: flex; flex-wrap: wrap; gap: 8px;
-    max-width: 1280px; margin: 16px auto;
-  }}
-  .tab-btn {{
-    background: var(--panel); color: var(--muted);
-    border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 15px; font-size: 0.88rem; font-weight: 600;
-    cursor: pointer; transition: all 0.16s ease;
-  }}
-  .tab-btn.active {{
-    background: linear-gradient(135deg, #1d325f, #18294d);
-    color: var(--accent); border-color: var(--accent);
-    box-shadow: 0 0 14px rgba(94, 234, 212, 0.18);
-  }}
-  .container {{ max-width: 1280px; margin: 0 auto; }}
-  .tab-pane {{ display: none; }}
-  .tab-pane.active {{ display: block; }}
-  .grid-2 {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
-    gap: 16px; margin-bottom: 16px;
-  }}
-  .card {{
-    background: rgba(19, 27, 49, 0.92);
+  }
+  header {
+    padding: 20px 26px 15px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(12, 18, 36, 0.9);
+  }
+  h1 { font-size: 1.38rem; margin: 0 0 6px; letter-spacing: 0.2px; }
+  .subtitle { color: var(--muted); font-size: 0.9rem; margin: 0; }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 26px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(19, 27, 49, 0.82);
+  }
+  .tab-btn {
+    background: var(--panel-2);
+    color: var(--muted);
     border: 1px solid var(--border);
-    border-radius: 12px; padding: 16px 18px;
-  }}
-  .card h3 {{ margin: 0 0 6px; font-size: 1.02rem; color: #f1f5ff; }}
-  .card p {{ margin: 0 0 10px; font-size: 0.84rem; color: var(--muted); }}
-  canvas {{
-    width: 100%; height: 310px; display: block;
-    background: #0d1428; border: 1px solid #1e2a4a; border-radius: 8px;
-  }}
-  table {{
-    width: 100%; border-collapse: collapse; font-size: 0.83rem; margin-top: 8px;
-  }}
-  th, td {{
-    padding: 7px 9px; border-bottom: 1px solid #1f2b4c; text-align: right;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--spm); }
+  .tab-btn.active {
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.18), rgba(56, 189, 248, 0.18));
+    color: var(--accent);
+    border-color: var(--accent);
+    box-shadow: 0 0 14px rgba(94, 234, 212, 0.14);
+  }
+  .container {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 18px 26px 0;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    background: var(--panel-2);
+    border-radius: 10px;
+    border: 1px solid var(--border);
+  }
+  .controls label {
+    font-size: 0.84rem;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .controls input[type="range"] {
+    width: 220px;
+    max-width: 100%;
+    accent-color: var(--accent);
+  }
+  .controls .readout {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.85rem;
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 12px;
+    min-width: 0;
+  }
+  .kpi .k { font-size: 0.75rem; color: var(--muted); }
+  .kpi .v {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 960px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    header, .tabs, .container { padding-left: 16px; padding-right: 16px; }
+  }
+  .card {
+    background: rgba(19, 27, 49, 0.94);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    min-width: 0;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  }
+  .card h3 { margin: 0 0 6px; font-size: 1.01rem; color: var(--accent); }
+  .card p { margin: 0 0 10px; font-size: 0.83rem; color: var(--muted); }
+  canvas {
+    width: 100%;
+    height: 300px;
+    display: block;
+    background: #0d1428;
+    border: 1px solid #1e2a4a;
+    border-radius: 8px;
+  }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+    margin-top: 6px;
+  }
+  th, td {
+    padding: 7px 9px;
+    border-bottom: 1px solid #1f2b4c;
+    text-align: right;
     font-variant-numeric: tabular-nums;
-  }}
-  th:first-child, td:first-child {{ text-align: left; }}
-  th {{ color: var(--accent); font-weight: 600; background: rgba(15, 23, 45, 0.65); }}
-  .badge {{
-    display: inline-block; padding: 2px 8px; border-radius: 999px;
-    font-size: 0.75rem; font-weight: 600;
-    background: rgba(56, 189, 248, 0.15); color: var(--spm);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--accent); font-weight: 600; background: rgba(15, 23, 45, 0.72); font-family: inherit; }
+  tr.selected-row { background: rgba(94, 234, 212, 0.11); }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background: rgba(56, 189, 248, 0.15);
+    color: var(--spm);
     border: 1px solid rgba(56, 189, 248, 0.35);
-  }}
-  .note {{
-    max-width: 1280px; margin: 16px auto 0;
-    padding: 12px 16px; border-radius: 10px;
-    background: rgba(30, 41, 75, 0.45); border: 1px solid var(--border);
-    font-size: 0.82rem; color: var(--muted);
-  }}
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .badge.dwave {
+    background: rgba(244, 114, 182, 0.15);
+    color: var(--dwave);
+    border-color: rgba(244, 114, 182, 0.35);
+  }
+  .badge.dimer {
+    background: rgba(251, 191, 36, 0.15);
+    color: var(--warn);
+    border-color: rgba(251, 191, 36, 0.35);
+  }
+  .note {
+    max-width: 1360px;
+    margin: 18px auto 0;
+    padding: 12px 26px;
+  }
+  .note-inner {
+    padding: 12px 16px;
+    border-radius: 10px;
+    background: rgba(24, 35, 63, 0.55);
+    border: 1px solid var(--border);
+    font-size: 0.81rem;
+    color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -2091,10 +2218,16 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
 
 <div class="container">
   <div class="tab-pane active" id="pane-0">
+    <div class="controls">
+      <label for="sl-tperp">Inspect bilayer t<sub>⊥</sub>/t point:</label>
+      <input type="range" id="sl-tperp" min="0" max="0" value="2" oninput="onSliderChange()" />
+      <span class="readout" id="lbl-tperp"></span>
+    </div>
+    <div class="kpi-row" id="kpi-tperp"></div>
     <div class="grid-2">
       <div class="card">
         <h3>Site-Disjoint Non-Local Interlayer s<sub>±</sub> vs Intralayer Bond Pairing vs t<sub>⊥</sub>/t</h3>
-        <p>4-point Wick-subtracted connected Cooper-pair correlations (identically 0 at U = J<sub>⊥</sub> = 0): intermediate interlayer hopping t<sub>⊥</sub>/t builds a non-monotonic interlayer singlet dome before over-dimerizing.</p>
+        <p>4-point Wick-subtracted connected Cooper-pair correlations (identically 0 at U = J<sub>⊥</sub> = 0): intermediate interlayer hopping t<sub>⊥</sub>/t = 1.25 builds a non-monotonic interlayer singlet dome before over-dimerizing at large t<sub>⊥</sub>/t.</p>
         <canvas id="cv-tperp-pair"></canvas>
       </div>
       <div class="card">
@@ -2104,275 +2237,574 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — Doped 2D Bilayer t<sub>⊥</sub>/t Scan</h3>
-      <div id="tbl-tperp"></div>
+      <h3>Exact Sector ED Summary — Doped 3×2×2 Bilayer t<sub>⊥</sub>/t Scan (N = 5↑ + 5↓, dim = 627,264)</h3>
+      <div class="table-wrap" id="tbl-tperp"></div>
     </div>
   </div>
 
   <div class="tab-pane" id="pane-1">
+    <div class="controls">
+      <label for="sl-jperp">Inspect bilayer J<sub>⊥</sub>/t point:</label>
+      <input type="range" id="sl-jperp" min="0" max="0" value="0" oninput="onSliderChange()" />
+      <span class="readout" id="lbl-jperp"></span>
+    </div>
+    <div class="kpi-row" id="kpi-jperp"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>3×2×2 Doped Bilayer (P=24, 4¹²=16.8M Space): d<sub>x²−y²</sub> → Interlayer s<sub>±</sub> Crossover vs J<sub>⊥</sub>/t</h3>
-        <p>At small J<sub>⊥</sub>, site-disjoint parallel (&gt;0) vs orthogonal (&lt;0) bonds show intralayer d<sub>x²−y²</sub> sign reversal; Hund-driven interlayer J<sub>⊥</sub> drives dominant non-local interlayer s<sub>±</sub> pairing.</p>
+        <h3>3×2×2 Doped Bilayer (P=24, 4¹²=16.8M Space): d<sub>x²−y²</sub> → Interlayer Singlet Crossover vs J<sub>⊥</sub>/t</h3>
+        <p>At J<sub>⊥</sub>=0, site-disjoint parallel (&gt;0) vs orthogonal (&lt;0) bonds exhibit intralayer d<sub>x²−y²</sub> sign reversal; increasing interlayer exchange J<sub>⊥</sub> strongly enhances short-range nearest-neighbor interlayer singlet correlations P<sub>⊥</sub><sup>conn</sup>(NN).</p>
         <canvas id="cv-jperp-pair"></canvas>
       </div>
       <div class="card">
         <h3>Interlayer vs Intralayer AFM Spin Correlations &amp; Spin Gap Δ<sub>s</sub> (3×2×2)</h3>
-        <p>Evolution of ⟨S<sub>r,0</sub>·S<sub>r,1</sub>⟩, intralayer ⟨S<sub>i</sub>·S<sub>j</sub>⟩<sub>xy</sub>, and triplet spin gap Δ<sub>s</sub> across J<sub>⊥</sub>/t.</p>
+        <p>Evolution of ⟨S<sub>r,0</sub>·S<sub>r,1</sub>⟩, intralayer ⟨S<sub>i</sub>·S<sub>j</sub>⟩<sub>xy</sub>, and triplet spin gap Δ<sub>s</sub> (opening from 0.0412 → 0.8990 as local vertical rung singlets form at large J<sub>⊥</sub>/t).</p>
         <canvas id="cv-jperp-spin"></canvas>
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — 3×2×2 Doped Bilayer Hubbard–J<sub>⊥</sub> Scan</h3>
-      <div id="tbl-jperp"></div>
+      <h3>Exact Sector ED Summary — 3×2×2 Doped Bilayer Hubbard–J<sub>⊥</sub> Scan (N = 4↑ + 4↓, dim = 245,025)</h3>
+      <div class="table-wrap" id="tbl-jperp"></div>
     </div>
   </div>
 
   <div class="tab-pane" id="pane-2">
+    <div class="controls">
+      <label for="sl-tri">Inspect trilayer Δε<sub>IP</sub>/t offset:</label>
+      <input type="range" id="sl-tri" min="0" max="0" value="0" oninput="onSliderChange()" />
+      <span class="readout" id="lbl-tri"></span>
+    </div>
+    <div class="kpi-row" id="kpi-tri"></div>
     <div class="grid-2">
       <div class="card">
         <h3>2D Trilayer (2×2×3, P=24) Inner-Plane (IP) vs Outer-Plane (OP) Self-Doping</h3>
-        <p>Layer fillings n<sub>OP</sub> (ℓ=0,2; exact mirror symmetry |n₀−n₂| &lt; 10⁻¹³) vs n<sub>IP</sub> (ℓ=1) and double occupancies across inner-plane offset Δε<sub>IP</sub> / t.</p>
+        <p>Layer fillings n<sub>OP</sub> (ℓ=0,2; exact mirror symmetry |n₀−n₂| &lt; 10⁻¹³) vs n<sub>IP</sub> (ℓ=1): open-z kinetic coordination at Δε<sub>IP</sub>=0 leaves more holes on IP, whereas empirical trilayer cuprates (n<sub>IP</sub> &gt; n<sub>OP</sub>) correspond to Δε<sub>IP</sub> &lt; 0 [Nishiguchi et al. 2017, 2018].</p>
         <canvas id="cv-tri-dens"></canvas>
       </div>
       <div class="card">
         <h3>Layer-Resolved AFM Spin Correlations &amp; Disjoint Bond Pairing (OP vs IP)</h3>
-        <p>As the inner plane approaches half-filling (stronger AFM spin fluctuations), mobile holes concentrate in the outer planes, differentiating OP and IP pairing channels.</p>
+        <p>The plane closer to half-filling develops stronger AFM spin correlations ⟨S·S⟩, while the self-doped carrier-rich plane enhances disjoint parallel-bond pairing P<sub>d</sub><sup>conn</sup>.</p>
         <canvas id="cv-tri-pair"></canvas>
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — 2×2×3 Doped 2D Trilayer Hubbard Model</h3>
-      <div id="tbl-trilayer"></div>
+      <h3>Exact Sector ED Summary — 2×2×3 Doped 2D Trilayer Hubbard Model (N = 5↑ + 5↓, dim = 627,264)</h3>
+      <div class="table-wrap" id="tbl-trilayer"></div>
     </div>
   </div>
 
   <div class="tab-pane" id="pane-3">
+    <div class="kpi-row" id="kpi-camps"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>MPS Bond Entanglement Profile S<sub>EE</sub>(b): 12-Coset Z₂<sup>F</sup> CAMPS vs Standard DMRG (MPS)</h3>
-        <p>Vertical-rung site ordering places interlayer dimers on adjacent MPS bonds, enabling 12-coset Grassmann-even Cliffords to disentangle interlayer singlet entanglement while preserving ⟨(−1)<sup>N</sup>⟩ = +1.</p>
+        <h3>4×2×2 (P=32) MPS Bond Entanglement Profile S<sub>EE</sub>(b): 12-Coset Z₂<sup>F</sup> CAMPS vs Standard DMRG</h3>
+        <p>Column-spin-grouped vertical-rung ordering places interlayer dimers on adjacent qubits; 12-coset parity-even Cliffords (w<sup>†</sup>Z₀Z₁w = +Z₀Z₁) disentangle rung entanglement while penalty-constrained MPS optimization preserves ⟨(−1)<sup>N</sup>⟩ within 10⁻⁸–10⁻⁶.</p>
         <canvas id="cv-camps-ent"></canvas>
       </div>
       <div class="card">
-        <h3>ED vs 12-Coset CAMPS vs MPS Cross-Validation &amp; P=32 (4×2×2) Scaling</h3>
-        <p>Comparison of ground-state energy per site, peak entanglement S<sub>EE</sub><sup>max</sup>, and Wick-subtracted interlayer s<sub>±</sub> pair correlations.</p>
+        <h3>Rung &amp; Peak Entanglement Reduction Across Bilayer Benchmarks (CAMPS vs MPS)</h3>
+        <p>Comparison of mean vertical-rung entanglement S<sub>EE</sub>(rung) and peak bond entropy S<sub>EE</sub><sup>max</sup> from decoupled/correlated dimers (4.40× reduction) to 2×2×2 (P=16) and beyond-ED 4×2×2 (P=32, dim = 6.41×10⁷).</p>
         <canvas id="cv-camps-bar"></canvas>
       </div>
     </div>
     <div class="card">
-      <h3>Multilayer Fermionic CAMPS Benchmark Table</h3>
-      <div id="tbl-camps"></div>
+      <h3>Multilayer Fermionic CAMPS vs Sector ED &amp; 2-Site DMRG (MPS) Benchmark Table</h3>
+      <div class="table-wrap" id="tbl-camps"></div>
     </div>
   </div>
 </div>
 
 <div class="note">
-  <strong>Scientific Scope &amp; Guardrails:</strong> All pair correlations subtract exact 4-point Wick contractions G<sub>↑</sub>G<sub>↓</sub> so every channel vanishes identically (&lt; 10⁻¹³) at U = J<sub>⊥</sub> = 0, and non-local pairing metrics strictly restrict to site-disjoint 4-site bond pairs. Finite clusters (2×2×2, 3×2×2, 2×2×3, 4×2×2) diagnose short-range pairing-channel competition (d<sub>x²−y²</sub> vs interlayer s<sub>±</sub>) and layer self-doping at T = 0; establishing thermodynamic 2D Kosterlitz–Thouless / 3D off-diagonal long-range order (ODLRO) requires finite-size scaling across larger planar areas L<sub>x</sub> × L<sub>y</sub>.
+  <div class="note-inner">
+    <strong>Scientific Scope &amp; Guardrails:</strong> All pair correlations subtract exact 4-point singlet Wick contractions G<sub>↑</sub>G<sub>↓</sub> so every channel vanishes identically (&lt; 10⁻¹⁵) at U = J<sub>⊥</sub> = 0, and non-local pairing metrics strictly restrict to site-disjoint 4-site bond pairs. Finite clusters (2×2×2, 3×2×2, 2×2×3, 4×2×2) diagnose short-range pairing-channel competition (d<sub>x²−y²</sub> vs interlayer s<sub>±</sub>), rung-singlet spin-gap opening, and OP/IP charge self-doping at T = 0; establishing thermodynamic 2D BKT superfluid stiffness or off-diagonal long-range order (ODLRO) requires finite-size distance-decay scaling across larger planar areas L<sub>x</sub> × L<sub>y</sub>.
+  </div>
 </div>
 
 <script>
 const DATA = __PAYLOAD_JSON__;
 
-function switchTab(idx) {{
+function getTperpScan() {
+  return DATA.bilayer_tperp_scan || DATA.bilayer_scan || [];
+}
+function getJperpScan() {
+  return DATA.bilayer_jperp_3x2x2_scan || [];
+}
+function getTrilayerScan() {
+  return DATA.trilayer_scan || [];
+}
+function normalizeCampsBenchmarks() {
+  const raw = DATA.camps_benchmarks || [];
+  const out = [];
+  raw.forEach(item => {
+    if (item && item.method) {
+      out.push(item);
+    } else if (item && (item.camps || item.mps || item.ed)) {
+      ['ed', 'camps', 'mps'].forEach(m => {
+        if (item[m]) {
+          out.push(Object.assign({}, item[m], { label: item.label || 'Cluster', method: m }));
+        }
+      });
+    }
+  });
+  return out;
+}
+
+let activeTab = 0;
+
+function switchTab(idx) {
+  activeTab = idx;
   document.querySelectorAll('.tab-btn').forEach((b, i) => b.classList.toggle('active', i === idx));
   document.querySelectorAll('.tab-pane').forEach((p, i) => p.classList.toggle('active', i === idx));
-  renderAll();
-}}
+  requestAnimationFrame(renderAll);
+}
 
-function setupCanvas(id) {{
+function badgeClass(regime) {
+  const s = String(regime || '');
+  if (s.includes('dwave') || s.includes('d_wave')) return 'badge dwave';
+  if (s.includes('overdimerized') || s.includes('dimer')) return 'badge dimer';
+  return 'badge';
+}
+
+function setupCanvas(id) {
   const cv = document.getElementById(id);
   if (!cv) return null;
   const dpr = window.devicePixelRatio || 1;
   const rect = cv.getBoundingClientRect();
-  const w = Math.max(360, rect.width || 560);
-  const h = Math.max(240, rect.height || 310);
-  cv.width = w * dpr;
-  cv.height = h * dpr;
+  const w = Math.max(320, rect.width || cv.parentElement?.clientWidth || 560);
+  const h = Math.max(230, rect.height || 300);
+  cv.width = Math.round(w * dpr);
+  cv.height = Math.round(h * dpr);
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  return {{ ctx, w, h }};
-}}
+  return { ctx, w, h };
+}
 
-function drawLineChart(id, xs, series, xLabel, yLabel) {{
+function drawLineChart(id, xs, series, xLabel, highlightIdx) {
   const s = setupCanvas(id);
   if (!s || !xs || xs.length === 0) return;
-  const {{ ctx, w, h }} = s;
-  const pad = {{ l: 58, r: 20, t: 24, b: 42 }};
-  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const { ctx, w, h } = s;
+  const pad = { l: 60, r: 20, t: 30, b: 42 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
 
-  let ymin = Infinity, ymax = -Infinity;
-  series.forEach(sr => sr.ys.forEach(v => {{
-    if (v !== null && v !== undefined && isFinite(v)) {{
+  let ymin = Infinity;
+  let ymax = -Infinity;
+  series.forEach(sr => sr.ys.forEach(v => {
+    if (v !== null && v !== undefined && isFinite(v)) {
       ymin = Math.min(ymin, v);
       ymax = Math.max(ymax, v);
-    }}
-  }}));
-  if (!isFinite(ymin)) {{ ymin = -0.1; ymax = 0.1; }}
-  if (ymin > 0) ymin = Math.min(0, ymin);
-  if (ymax < 0) ymax = Math.max(0, ymax);
+    }
+  }));
+  if (!isFinite(ymin)) { ymin = -0.1; ymax = 0.1; }
+  if (ymin === ymax) { ymin -= 0.05; ymax += 0.05; }
   const span = Math.max(1e-6, ymax - ymin);
-  ymin -= 0.08 * span; ymax += 0.12 * span;
+  ymin -= 0.10 * span;
+  ymax += 0.14 * span;
 
-  const xmin = Math.min(...xs), xmax = Math.max(...xs);
+  const xmin = Math.min(...xs);
+  const xmax = Math.max(...xs);
   const xspan = Math.max(1e-6, xmax - xmin);
-  const xpx = x => pad.l + ((x - xmin) / xspan) * pw;
+  const xpx = x => xs.length === 1 ? pad.l + pw / 2 : pad.l + ((x - xmin) / xspan) * pw;
   const ypx = y => pad.t + (1 - (y - ymin) / (ymax - ymin)) * ph;
 
-  ctx.strokeStyle = '#1f2d50'; ctx.lineWidth = 1;
-  for (let g = 0; g <= 4; g++) {{
+  ctx.strokeStyle = '#1f2d50';
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
     const yv = ymin + (g / 4) * (ymax - ymin);
     const py = ypx(yv);
-    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(w - pad.r, py); ctx.stroke();
-    ctx.fillStyle = '#8fa2d4'; ctx.font = '11px monospace'; ctx.textAlign = 'right';
-    ctx.fillText(yv.toFixed(3), pad.l - 7, py + 4);
-  }}
-  if (ymin <= 0 && ymax >= 0) {{
-    ctx.strokeStyle = '#3b4e7d'; ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(pad.l, ypx(0)); ctx.lineTo(w - pad.r, ypx(0)); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(pad.l, py);
+    ctx.lineTo(w - pad.r, py);
+    ctx.stroke();
+    ctx.fillStyle = '#8fa2d4';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(Math.abs(yv) < 0.05 ? yv.toFixed(4) : yv.toFixed(3), pad.l - 7, py + 4);
+  }
+  if (ymin <= 0 && ymax >= 0) {
+    ctx.strokeStyle = '#3b4e7d';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(pad.l, ypx(0));
+    ctx.lineTo(w - pad.r, ypx(0));
+    ctx.stroke();
     ctx.setLineDash([]);
-  }}
-  xs.forEach(xv => {{
-    ctx.fillStyle = '#8fa2d4'; ctx.font = '11px monospace'; ctx.textAlign = 'center';
-    ctx.fillText(Number(xv).toFixed(2), xpx(xv), h - pad.b + 16);
-  }});
+  }
 
-  series.forEach(sr => {{
-    ctx.strokeStyle = sr.color; ctx.lineWidth = 2.3;
+  if (highlightIdx !== undefined && highlightIdx >= 0 && highlightIdx < xs.length) {
+    const hx = xpx(xs[highlightIdx]);
+    ctx.strokeStyle = 'rgba(94, 234, 212, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, pad.t);
+    ctx.lineTo(hx, h - pad.b);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  const maxTicks = xs.length > 14 ? 8 : xs.length;
+  const step = Math.max(1, Math.ceil(xs.length / maxTicks));
+  xs.forEach((xv, idx) => {
+    if (idx % step !== 0 && idx !== xs.length - 1) return;
+    ctx.fillStyle = '#8fa2d4';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    const lbl = Number.isInteger(xv) ? String(xv) : Number(xv).toFixed(2);
+    ctx.fillText(lbl, xpx(xv), h - pad.b + 16);
+  });
+
+  series.forEach(sr => {
+    ctx.strokeStyle = sr.color;
+    ctx.lineWidth = 2.25;
     ctx.beginPath();
     let started = false;
-    sr.ys.forEach((yv, i) => {{
+    sr.ys.forEach((yv, i) => {
       if (yv === null || yv === undefined || !isFinite(yv)) return;
-      const px = xpx(xs[i]), py = ypx(yv);
-      if (!started) {{ ctx.moveTo(px, py); started = true; }} else ctx.lineTo(px, py);
-    }});
+      const px = xpx(xs[i]);
+      const py = ypx(yv);
+      if (!started) { ctx.moveTo(px, py); started = true; }
+      else ctx.lineTo(px, py);
+    });
     ctx.stroke();
-    sr.ys.forEach((yv, i) => {{
+
+    sr.ys.forEach((yv, i) => {
       if (yv === null || yv === undefined || !isFinite(yv)) return;
+      const isSel = i === highlightIdx;
       ctx.fillStyle = sr.color;
-      ctx.beginPath(); ctx.arc(xpx(xs[i]), ypx(yv), 3.7, 0, 2 * Math.PI); ctx.fill();
-    }});
-  }});
+      ctx.beginPath();
+      ctx.arc(xpx(xs[i]), ypx(yv), isSel ? 5.5 : (xs.length > 16 ? 2.8 : 3.8), 0, 2 * Math.PI);
+      ctx.fill();
+      if (isSel) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+    });
+  });
 
-  // Legend
-  let lx = pad.l + 6;
-  series.forEach(sr => {{
+  let lx = pad.l + 4;
+  series.forEach(sr => {
     ctx.fillStyle = sr.color;
-    ctx.fillRect(lx, 7, 12, 3);
-    ctx.fillStyle = '#dbe5ff'; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
-    ctx.fillText(sr.label, lx + 16, 12);
-    lx += ctx.measureText(sr.label).width + 32;
-  }});
+    ctx.fillRect(lx, 9, 12, 3);
+    ctx.fillStyle = '#dbe5ff';
+    ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(sr.label, lx + 16, 14);
+    lx += ctx.measureText(sr.label).width + 28;
+  });
 
-  ctx.fillStyle = '#9fb0dc'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#9fb0dc';
+  ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'center';
   ctx.fillText(xLabel, pad.l + pw / 2, h - 6);
-}}
+}
 
-function renderTables() {{
-  const tp = DATA.bilayer_tperp_scan || [];
-  if (tp.length) {{
-    let h = '<table><thead><tr><th>t<sub>⊥</sub>/t</th><th>E₀/N</th><th>⟨S₀·S₁⟩<sub>⊥</sub></th><th>Δ<sub>s</sub></th><th>P<sub>⊥</sub><sup>conn</sup>(NN)</th><th>P<sub>∥</sub><sup>conn</sup>(disj)</th><th>P<sub>BA</sub><sup>conn</sup> (s<sub>±</sub>)</th><th>Regime</th></tr></thead><tbody>';
-    tp.forEach(r => {{
-      h += `<tr><td>${{r.t_perp.toFixed(2)}}</td><td>${{r.energy_per_site.toFixed(6)}}</td><td>${{r.mean_interlayer_rung_spin_corr.toFixed(4)}}</td><td>${{(r.spin_gap ?? 0).toFixed(4)}}</td><td>${{r.pair_interlayer_nonlocal_nn_mean.toFixed(5)}}</td><td>${{r.pair_intralayer_parallel_disjoint_mean.toFixed(5)}}</td><td>${{(r.pair_band_BA_interband_nonlocal_sum ?? 0).toFixed(5)}}</td><td><span class="badge">${{r.dominant_pairing_regime}}</span></td></tr>`;
-    }});
+function drawGroupedBars(id, groups, series, xLabel) {
+  const s = setupCanvas(id);
+  if (!s || !groups.length) return;
+  const { ctx, w, h } = s;
+  const pad = { l: 54, r: 18, t: 30, b: 50 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+
+  let ymax = 0.1;
+  series.forEach(sr => sr.ys.forEach(v => {
+    if (v !== null && v !== undefined && isFinite(v)) ymax = Math.max(ymax, v);
+  }));
+  ymax *= 1.15;
+  const ypx = y => pad.t + (1 - y / ymax) * ph;
+
+  ctx.strokeStyle = '#1f2d50';
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
+    const yv = (g / 4) * ymax;
+    const py = ypx(yv);
+    ctx.beginPath();
+    ctx.moveTo(pad.l, py);
+    ctx.lineTo(w - pad.r, py);
+    ctx.stroke();
+    ctx.fillStyle = '#8fa2d4';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(yv.toFixed(2), pad.l - 7, py + 4);
+  }
+
+  const gw = pw / groups.length;
+  const bw = Math.min(26, (gw * 0.72) / Math.max(1, series.length));
+  groups.forEach((gName, gi) => {
+    const cx = pad.l + (gi + 0.5) * gw;
+    const startX = cx - (series.length * bw) / 2;
+    series.forEach((sr, si) => {
+      const val = Math.max(0, sr.ys[gi] ?? 0);
+      const bx = startX + si * bw + 1;
+      const by = ypx(val);
+      ctx.fillStyle = sr.color;
+      ctx.fillRect(bx, by, Math.max(4, bw - 2), h - pad.b - by);
+    });
+    ctx.fillStyle = '#9fb0dc';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(gName, cx, h - pad.b + 17);
+  });
+
+  let lx = pad.l + 4;
+  series.forEach(sr => {
+    ctx.fillStyle = sr.color;
+    ctx.fillRect(lx, 8, 11, 11);
+    ctx.fillStyle = '#dbe5ff';
+    ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(sr.label, lx + 15, 17);
+    lx += ctx.measureText(sr.label).width + 26;
+  });
+
+  ctx.fillStyle = '#9fb0dc';
+  ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(xLabel, pad.l + pw / 2, h - 6);
+}
+
+function kpiHtml(items) {
+  return items.map(it => `<div class="kpi"><div class="k">${it.k}</div><div class="v">${it.v}</div></div>`).join('');
+}
+
+function initSliders() {
+  const tp = getTperpScan();
+  const slTp = document.getElementById('sl-tperp');
+  if (slTp && tp.length) {
+    slTp.max = String(tp.length - 1);
+    slTp.value = String(Math.min(2, tp.length - 1));
+  }
+  const jp = getJperpScan();
+  const slJp = document.getElementById('sl-jperp');
+  if (slJp && jp.length) {
+    slJp.max = String(jp.length - 1);
+    slJp.value = '0';
+  }
+  const tr = getTrilayerScan();
+  const slTr = document.getElementById('sl-tri');
+  if (slTr && tr.length) {
+    slTr.max = String(tr.length - 1);
+    slTr.value = '0';
+  }
+}
+
+function onSliderChange() {
+  renderTables();
+  renderAll();
+}
+
+function renderKpis() {
+  const tp = getTperpScan();
+  const iTp = Number(document.getElementById('sl-tperp')?.value || 0);
+  if (tp[iTp]) {
+    const r = tp[iTp];
+    document.getElementById('lbl-tperp').textContent = `t_perp / t = ${r.t_perp.toFixed(2)} (${r.dominant_pairing_regime})`;
+    const wickP = DATA.wick_zero_check ? Number(DATA.wick_zero_check.pair_interlayer_nonlocal_nn_mean || 0).toExponential(2) : '0.00e+00';
+    document.getElementById('kpi-tperp').innerHTML = kpiHtml([
+      { k: 'Ground Energy E₀ / N', v: r.energy_per_site.toFixed(6) },
+      { k: 'Interlayer s± P_⊥^conn(NN)', v: (r.pair_interlayer_nonlocal_nn_mean >= 0 ? '+' : '') + r.pair_interlayer_nonlocal_nn_mean.toFixed(5) },
+      { k: 'Intralayer (P_∥, P_⊥)', v: `${r.pair_intralayer_parallel_disjoint_mean.toFixed(4)}, ${r.pair_intralayer_perp_disjoint_mean.toFixed(4)}` },
+      { k: 'Interband P_BA^conn (k_z=0/π)', v: (r.pair_band_BA_interband_nonlocal_sum ?? 0).toFixed(5) },
+      { k: 'Spin Gap Δ_s / t', v: (r.spin_gap ?? 0).toFixed(4) },
+      { k: 'U=0 Wick Residual Check', v: wickP }
+    ]);
+  }
+
+  const jp = getJperpScan();
+  const iJp = Number(document.getElementById('sl-jperp')?.value || 0);
+  if (jp[iJp]) {
+    const r = jp[iJp];
+    document.getElementById('lbl-jperp').textContent = `J_perp / t = ${r.J_perp.toFixed(2)} (${r.dominant_pairing_regime})`;
+    document.getElementById('kpi-jperp').innerHTML = kpiHtml([
+      { k: 'Ground Energy E₀ / N', v: r.energy_per_site.toFixed(6) },
+      { k: 'Interlayer s± P_⊥^conn(NN)', v: (r.pair_interlayer_nonlocal_nn_mean >= 0 ? '+' : '') + r.pair_interlayer_nonlocal_nn_mean.toFixed(5) },
+      { k: 'Intralayer d-wave (par, perp)', v: `${r.pair_intralayer_parallel_disjoint_mean.toFixed(4)}, ${r.pair_intralayer_perp_disjoint_mean.toFixed(4)}` },
+      { k: 'Rung Spin ⟨S₀·S₁⟩_⊥', v: r.mean_interlayer_rung_spin_corr.toFixed(4) },
+      { k: 'Triplet Spin Gap Δ_s / t', v: (r.spin_gap ?? 0).toFixed(4) }
+    ]);
+  }
+
+  const tr = getTrilayerScan();
+  const iTr = Number(document.getElementById('sl-tri')?.value || 0);
+  if (tr[iTr]) {
+    const r = tr[iTr];
+    const regimeTag = r.delta_eps_inner < 0 ? 'Cuprate-like n_IP > n_OP' : (r.delta_eps_inner === 0 ? 'Bare kinetic open-z' : 'Hole-enriched IP');
+    document.getElementById('lbl-tri').textContent = `Δε_IP / t = ${(r.delta_eps_inner >= 0 ? '+' : '') + r.delta_eps_inner.toFixed(2)} (${regimeTag})`;
+    document.getElementById('kpi-tri').innerHTML = kpiHtml([
+      { k: 'Outer Plane Filling n_OP (ℓ=0,2)', v: r.outer_plane_density.toFixed(4) },
+      { k: 'Inner Plane Filling n_IP (ℓ=1)', v: (r.inner_plane_density ?? 0).toFixed(4) },
+      { k: 'Mirror Asymmetry |n₀ − n₂|', v: r.outer_layer_mirror_asymmetry.toExponential(2) },
+      { k: 'AFM Spin ⟨S·S⟩ (OP vs IP)', v: `${r.layer_nn_spin_corr[0].toFixed(4)} / ${r.layer_nn_spin_corr[1].toFixed(4)}` },
+      { k: 'Disjoint Pair P_d (OP vs IP)', v: `${r.layer_pair_dwave_disjoint_mean[0].toFixed(5)} / ${r.layer_pair_dwave_disjoint_mean[1].toFixed(5)}` }
+    ]);
+  }
+
+  const cb = normalizeCampsBenchmarks();
+  const stm = DATA.kamestm_scan_summary;
+  const p32c = cb.find(r => String(r.label || '').includes('4×2×2') && r.method === 'camps');
+  const p32m = cb.find(r => String(r.label || '').includes('4×2×2') && r.method === 'mps');
+  const kpiCampsEl = document.getElementById('kpi-camps');
+  if (kpiCampsEl) {
+    const items = [];
+    if (p32c && p32m) {
+      items.push({ k: '4×2×2 (P=32) CAMPS E₀/N', v: `${p32c.energy_per_site.toFixed(6)} (vs MPS ${p32m.energy_per_site.toFixed(6)})` });
+      items.push({ k: '4×2×2 Rung S_EE(rung)', v: `${(p32c.mean_interlayer_bond_entropy ?? 0).toFixed(4)} (MPS ${(p32m.mean_interlayer_bond_entropy ?? 0).toFixed(4)})` });
+      items.push({ k: '4×2×2 Fermion Parity ⟨(−1)^N⟩', v: (p32c.fermion_parity_expectation ?? 1.0).toFixed(6) });
+    }
+    if (stm) {
+      items.push({ k: 'kamestm Cooperative Scan', v: `${stm.stm_commits} commits in ${Number(stm.wall_time_s).toFixed(2)}s` });
+    }
+    kpiCampsEl.innerHTML = kpiHtml(items);
+  }
+}
+
+function renderTables() {
+  const tp = getTperpScan();
+  const iTp = Number(document.getElementById('sl-tperp')?.value || 0);
+  if (tp.length) {
+    let h = '<table><thead><tr><th>t<sub>⊥</sub>/t</th><th>E₀/N</th><th>⟨S₀·S₁⟩<sub>⊥</sub></th><th>Δ<sub>s</sub></th><th>P<sub>⊥</sub><sup>conn</sup>(NN)</th><th>P<sub>∥,par</sub><sup>conn</sup></th><th>P<sub>∥,perp</sub><sup>conn</sup></th><th>P<sub>BA</sub><sup>conn</sup> (s<sub>±</sub>)</th><th>Regime</th></tr></thead><tbody>';
+    tp.forEach((r, idx) => {
+      const cls = idx === iTp ? ' class="selected-row"' : '';
+      h += `<tr${cls}><td>${r.t_perp.toFixed(2)}</td><td>${r.energy_per_site.toFixed(6)}</td><td>${r.mean_interlayer_rung_spin_corr.toFixed(4)}</td><td>${(r.spin_gap ?? 0).toFixed(4)}</td><td>${r.pair_interlayer_nonlocal_nn_mean.toFixed(5)}</td><td>${r.pair_intralayer_parallel_disjoint_mean.toFixed(5)}</td><td>${r.pair_intralayer_perp_disjoint_mean.toFixed(5)}</td><td>${(r.pair_band_BA_interband_nonlocal_sum ?? 0).toFixed(5)}</td><td><span class="${badgeClass(r.dominant_pairing_regime)}">${r.dominant_pairing_regime}</span></td></tr>`;
+    });
     document.getElementById('tbl-tperp').innerHTML = h + '</tbody></table>';
-  }}
+  }
 
-  const jp = DATA.bilayer_jperp_3x2x2_scan || [];
-  if (jp.length) {{
+  const jp = getJperpScan();
+  const iJp = Number(document.getElementById('sl-jperp')?.value || 0);
+  if (jp.length) {
     let h = '<table><thead><tr><th>J<sub>⊥</sub>/t</th><th>E₀/N</th><th>⟨S₀·S₁⟩<sub>⊥</sub></th><th>Δ<sub>s</sub></th><th>P<sub>⊥</sub><sup>conn</sup>(NN)</th><th>P<sub>∥,par</sub><sup>conn</sup></th><th>P<sub>∥,perp</sub><sup>conn</sup></th><th>P<sub>BA</sub><sup>conn</sup></th><th>Regime</th></tr></thead><tbody>';
-    jp.forEach(r => {{
-      h += `<tr><td>${{r.J_perp.toFixed(2)}}</td><td>${{r.energy_per_site.toFixed(6)}}</td><td>${{r.mean_interlayer_rung_spin_corr.toFixed(4)}}</td><td>${{(r.spin_gap ?? 0).toFixed(4)}}</td><td>${{r.pair_interlayer_nonlocal_nn_mean.toFixed(5)}}</td><td>${{r.pair_intralayer_parallel_disjoint_mean.toFixed(5)}}</td><td>${{r.pair_intralayer_perp_disjoint_mean.toFixed(5)}}</td><td>${{(r.pair_band_BA_interband_nonlocal_sum ?? 0).toFixed(5)}}</td><td><span class="badge">${{r.dominant_pairing_regime}}</span></td></tr>`;
-    }});
+    jp.forEach((r, idx) => {
+      const cls = idx === iJp ? ' class="selected-row"' : '';
+      h += `<tr${cls}><td>${r.J_perp.toFixed(2)}</td><td>${r.energy_per_site.toFixed(6)}</td><td>${r.mean_interlayer_rung_spin_corr.toFixed(4)}</td><td>${(r.spin_gap ?? 0).toFixed(4)}</td><td>${r.pair_interlayer_nonlocal_nn_mean.toFixed(5)}</td><td>${r.pair_intralayer_parallel_disjoint_mean.toFixed(5)}</td><td>${r.pair_intralayer_perp_disjoint_mean.toFixed(5)}</td><td>${(r.pair_band_BA_interband_nonlocal_sum ?? 0).toFixed(5)}</td><td><span class="${badgeClass(r.dominant_pairing_regime)}">${r.dominant_pairing_regime}</span></td></tr>`;
+    });
     document.getElementById('tbl-jperp').innerHTML = h + '</tbody></table>';
-  }}
+  }
 
-  const tr = DATA.trilayer_scan || [];
-  if (tr.length) {{
+  const tr = getTrilayerScan();
+  const iTr = Number(document.getElementById('sl-tri')?.value || 0);
+  if (tr.length) {
     let h = '<table><thead><tr><th>Δε<sub>IP</sub>/t</th><th>E₀/N</th><th>n<sub>OP</sub> (ℓ=0,2)</th><th>n<sub>IP</sub> (ℓ=1)</th><th>|n₀−n₂|</th><th>⟨S·S⟩<sub>OP</sub></th><th>⟨S·S⟩<sub>IP</sub></th><th>P<sub>d,OP</sub><sup>conn</sup></th><th>P<sub>d,IP</sub><sup>conn</sup></th></tr></thead><tbody>';
-    tr.forEach(r => {{
-      h += `<tr><td>${{r.delta_eps_inner.toFixed(2)}}</td><td>${{r.energy_per_site.toFixed(6)}}</td><td>${{r.outer_plane_density.toFixed(4)}}</td><td>${{(r.inner_plane_density ?? 0).toFixed(4)}}</td><td>${{r.outer_layer_mirror_asymmetry.toExponential(2)}}</td><td>${{r.layer_nn_spin_corr[0].toFixed(4)}}</td><td>${{r.layer_nn_spin_corr[1].toFixed(4)}}</td><td>${{r.layer_pair_dwave_disjoint_mean[0].toFixed(5)}}</td><td>${{r.layer_pair_dwave_disjoint_mean[1].toFixed(5)}}</td></tr>`;
-    }});
+    tr.forEach((r, idx) => {
+      const cls = idx === iTr ? ' class="selected-row"' : '';
+      const sOp = (r.layer_nn_spin_corr && r.layer_nn_spin_corr[0] !== undefined) ? r.layer_nn_spin_corr[0].toFixed(4) : '0.0000';
+      const sIp = (r.layer_nn_spin_corr && r.layer_nn_spin_corr[1] !== undefined) ? r.layer_nn_spin_corr[1].toFixed(4) : '0.0000';
+      const pOp = (r.layer_pair_dwave_disjoint_mean && r.layer_pair_dwave_disjoint_mean[0] !== undefined) ? r.layer_pair_dwave_disjoint_mean[0].toFixed(5) : '0.00000';
+      const pIp = (r.layer_pair_dwave_disjoint_mean && r.layer_pair_dwave_disjoint_mean[1] !== undefined) ? r.layer_pair_dwave_disjoint_mean[1].toFixed(5) : '0.00000';
+      h += `<tr${cls}><td>${(r.delta_eps_inner >= 0 ? '+' : '') + r.delta_eps_inner.toFixed(2)}</td><td>${r.energy_per_site.toFixed(6)}</td><td>${r.outer_plane_density.toFixed(4)}</td><td>${(r.inner_plane_density ?? 0).toFixed(4)}</td><td>${r.outer_layer_mirror_asymmetry.toExponential(2)}</td><td>${sOp}</td><td>${sIp}</td><td>${pOp}</td><td>${pIp}</td></tr>`;
+    });
     document.getElementById('tbl-trilayer').innerHTML = h + '</tbody></table>';
-  }}
+  }
 
-  const cb = DATA.camps_benchmarks || [];
-  if (cb.length) {{
+  const cb = normalizeCampsBenchmarks();
+  if (cb.length) {
     let h = '<table><thead><tr><th>Cluster (Qubits)</th><th>Method</th><th>E₀/N</th><th>S<sub>EE</sub><sup>max</sup></th><th>S<sub>EE</sub>(rung)</th><th>⟨(−1)<sup>N</sup>⟩</th><th>P<sub>⊥</sub><sup>conn</sup>(NN)</th></tr></thead><tbody>';
-    cb.forEach(r => {{
-      h += `<tr><td>${{r.label}}</td><td>${{r.method.toUpperCase()}}</td><td>${{r.energy_per_site.toFixed(6)}}</td><td>${{(r.mps_max_entropy ?? r.half_cut_entropy ?? 0).toFixed(4)}}</td><td>${{(r.mean_interlayer_bond_entropy ?? 0).toFixed(4)}}</td><td>${{(r.fermion_parity_expectation ?? 1.0).toFixed(6)}}</td><td>${{r.pair_interlayer_nonlocal_nn_mean.toFixed(5)}}</td></tr>`;
-    }});
+    cb.forEach(r => {
+      const parity = r.fermion_parity_expectation ?? r.fermion_parity ?? 1.0;
+      const sRung = r.mean_interlayer_bond_entropy !== undefined && r.mean_interlayer_bond_entropy !== null ? r.mean_interlayer_bond_entropy.toFixed(4) : '—';
+      h += `<tr><td>${r.label || 'Cluster'}</td><td><span class="badge">${String(r.method || '').toUpperCase()}</span></td><td>${r.energy_per_site.toFixed(6)}</td><td>${(r.mps_max_entropy ?? r.half_cut_entropy ?? 0).toFixed(4)}</td><td>${sRung}</td><td>${Number(parity).toFixed(6)}</td><td>${(r.pair_interlayer_nonlocal_nn_mean ?? 0).toFixed(5)}</td></tr>`;
+    });
     document.getElementById('tbl-camps').innerHTML = h + '</tbody></table>';
-  }}
-}}
+  }
+}
 
-function renderAll() {{
-  const tp = DATA.bilayer_tperp_scan || [];
-  if (tp.length) {{
+function renderAll() {
+  renderKpis();
+
+  const tp = getTperpScan();
+  const iTp = Number(document.getElementById('sl-tperp')?.value || 0);
+  if (tp.length) {
     const xs = tp.map(r => r.t_perp);
     drawLineChart('cv-tperp-pair', xs, [
-      {{ label: 'Interlayer s± P_perp(NN)', color: '#38bdf8', ys: tp.map(r => r.pair_interlayer_nonlocal_nn_mean) }},
-      {{ label: 'Intralayer P_par(disj)', color: '#f472b6', ys: tp.map(r => r.pair_intralayer_parallel_disjoint_mean) }},
-      {{ label: 'On-site s-wave sum', color: '#fbbf24', ys: tp.map(r => r.pair_onsite_swave_nonlocal_sum) }}
-    ], 'Interlayer hopping t_perp / t', '');
+      { label: 'Interlayer s± P_⊥(NN)', color: '#38bdf8', ys: tp.map(r => r.pair_interlayer_nonlocal_nn_mean) },
+      { label: 'Intralayer P_∥(par)', color: '#f472b6', ys: tp.map(r => r.pair_intralayer_parallel_disjoint_mean) },
+      { label: 'Intralayer P_⊥(perp)', color: '#fbbf24', ys: tp.map(r => r.pair_intralayer_perp_disjoint_mean) }
+    ], 'Interlayer hopping t_perp / t (3×2×2 doped bilayer, U/t = 8)', iTp);
     drawLineChart('cv-tperp-band', xs, [
-      {{ label: 'Interband P_BA (s± < 0)', color: '#5eead4', ys: tp.map(r => r.pair_band_BA_interband_nonlocal_sum) }},
-      {{ label: 'Rung spin <S0.S1>', color: '#a78bfa', ys: tp.map(r => r.mean_interlayer_rung_spin_corr) }},
-      {{ label: 'Spin gap Δ_s', color: '#fb923c', ys: tp.map(r => r.spin_gap) }}
-    ], 'Interlayer hopping t_perp / t', '');
-  }}
+      { label: 'Interband P_BA (s± < 0)', color: '#5eead4', ys: tp.map(r => r.pair_band_BA_interband_nonlocal_sum) },
+      { label: 'Rung spin ⟨S₀·S₁⟩_⊥', color: '#a78bfa', ys: tp.map(r => r.mean_interlayer_rung_spin_corr) },
+      { label: 'Spin gap Δ_s / t', color: '#fb923c', ys: tp.map(r => r.spin_gap) }
+    ], 'Interlayer hopping t_perp / t', iTp);
+  }
 
-  const jp = DATA.bilayer_jperp_3x2x2_scan || [];
-  if (jp.length) {{
+  const jp = getJperpScan();
+  const iJp = Number(document.getElementById('sl-jperp')?.value || 0);
+  if (jp.length) {
     const xs = jp.map(r => r.J_perp);
     drawLineChart('cv-jperp-pair', xs, [
-      {{ label: 'Interlayer s± P_perp(NN)', color: '#38bdf8', ys: jp.map(r => r.pair_interlayer_nonlocal_nn_mean) }},
-      {{ label: 'Intralayer par (>0)', color: '#f472b6', ys: jp.map(r => r.pair_intralayer_parallel_disjoint_mean) }},
-      {{ label: 'Intralayer perp (<0 d-wave)', color: '#fbbf24', ys: jp.map(r => r.pair_intralayer_perp_disjoint_mean) }}
-    ], 'Interlayer superexchange J_perp / t (3×2×2, P=24)', '');
+      { label: 'Interlayer s± P_⊥(NN)', color: '#38bdf8', ys: jp.map(r => r.pair_interlayer_nonlocal_nn_mean) },
+      { label: 'Intralayer par (>0)', color: '#f472b6', ys: jp.map(r => r.pair_intralayer_parallel_disjoint_mean) },
+      { label: 'Intralayer perp (<0 d-wave)', color: '#fbbf24', ys: jp.map(r => r.pair_intralayer_perp_disjoint_mean) }
+    ], 'Interlayer superexchange J_perp / t (3×2×2, P=24, δ=1/3)', iJp);
     drawLineChart('cv-jperp-spin', xs, [
-      {{ label: 'Interlayer <S0.S1>', color: '#38bdf8', ys: jp.map(r => r.mean_interlayer_rung_spin_corr) }},
-      {{ label: 'Intralayer <Si.Sj>_xy', color: '#f472b6', ys: jp.map(r => r.mean_intralayer_nn_spin_corr) }},
-      {{ label: 'Spin gap Δ_s', color: '#5eead4', ys: jp.map(r => r.spin_gap) }}
-    ], 'Interlayer superexchange J_perp / t (3×2×2, P=24)', '');
-  }}
+      { label: 'Interlayer ⟨S₀·S₁⟩_⊥', color: '#38bdf8', ys: jp.map(r => r.mean_interlayer_rung_spin_corr) },
+      { label: 'Intralayer ⟨S_i·S_j⟩_xy', color: '#f472b6', ys: jp.map(r => r.mean_intralayer_nn_spin_corr) },
+      { label: 'Spin gap Δ_s / t', color: '#5eead4', ys: jp.map(r => r.spin_gap) }
+    ], 'Interlayer superexchange J_perp / t (3×2×2, P=24)', iJp);
+  }
 
-  const tr = DATA.trilayer_scan || [];
-  if (tr.length) {{
+  const tr = getTrilayerScan();
+  const iTr = Number(document.getElementById('sl-tri')?.value || 0);
+  if (tr.length) {
     const xs = tr.map(r => r.delta_eps_inner);
     drawLineChart('cv-tri-dens', xs, [
-      {{ label: 'Outer Plane n_OP (ℓ=0,2)', color: '#38bdf8', ys: tr.map(r => r.outer_plane_density) }},
-      {{ label: 'Inner Plane n_IP (ℓ=1)', color: '#a78bfa', ys: tr.map(r => r.inner_plane_density) }}
-    ], 'Inner-plane potential offset Δε_IP / t (2×2×3 Trilayer, P=24)', '');
+      { label: 'Outer Plane n_OP (ℓ=0,2)', color: '#38bdf8', ys: tr.map(r => r.outer_plane_density) },
+      { label: 'Inner Plane n_IP (ℓ=1)', color: '#a78bfa', ys: tr.map(r => r.inner_plane_density) }
+    ], 'Inner-plane potential offset Δε_IP / t (2×2×3 Trilayer, P=24)', iTr);
     drawLineChart('cv-tri-pair', xs, [
-      {{ label: 'OP pair P_d(OP)', color: '#38bdf8', ys: tr.map(r => r.layer_pair_dwave_disjoint_mean[0]) }},
-      {{ label: 'IP pair P_d(IP)', color: '#a78bfa', ys: tr.map(r => r.layer_pair_dwave_disjoint_mean[1]) }},
-      {{ label: 'Interlayer OP-IP P_perp', color: '#5eead4', ys: tr.map(r => r.pair_interlayer_nonlocal_nn_mean) }}
-    ], 'Inner-plane potential offset Δε_IP / t (2×2×3 Trilayer, P=24)', '');
-  }}
+      { label: 'OP pair P_d(OP)', color: '#38bdf8', ys: tr.map(r => (r.layer_pair_dwave_disjoint_mean || [])[0] ?? 0) },
+      { label: 'IP pair P_d(IP)', color: '#a78bfa', ys: tr.map(r => (r.layer_pair_dwave_disjoint_mean || [])[1] ?? 0) },
+      { label: 'OP AFM −⟨S·S⟩/10', color: '#5eead4', ys: tr.map(r => -0.1 * ((r.layer_nn_spin_corr || [])[0] ?? 0)) },
+      { label: 'IP AFM −⟨S·S⟩/10', color: '#fbbf24', ys: tr.map(r => -0.1 * ((r.layer_nn_spin_corr || [])[1] ?? 0)) }
+    ], 'Inner-plane potential offset Δε_IP / t (2×2×3 Trilayer, P=24)', iTr);
+  }
 
   const ent = DATA.camps_bond_profile || null;
-  if (ent) {{
+  if (ent && ent.camps && ent.mps) {
     const bs = ent.camps.map((_, i) => i + 1);
     drawLineChart('cv-camps-ent', bs, [
-      {{ label: '12-Coset Z2F CAMPS S_EE(b)', color: '#5eead4', ys: ent.camps }},
-      {{ label: 'Standard 2-Site DMRG (MPS) S_EE(b)', color: '#f472b6', ys: ent.mps }}
-    ], 'MPS bond index b (vertical-rung-major ordering)', '');
-  }}
-  const cb = DATA.camps_benchmarks || [];
-  if (cb.length) {{
-    const xs = cb.map((_, i) => i + 1);
-    drawLineChart('cv-camps-bar', xs, [
-      {{ label: 'Max bond entropy S_EE^max', color: '#f472b6', ys: cb.map(r => r.mps_max_entropy ?? r.half_cut_entropy ?? 0) }},
-      {{ label: '10 × Interlayer s± P_perp(NN)', color: '#38bdf8', ys: cb.map(r => 10.0 * r.pair_interlayer_nonlocal_nn_mean) }}
-    ], 'Benchmark index (see table below)', '');
-  }}
-}}
+      { label: '12-Coset Z₂F CAMPS S_EE(b)', color: '#5eead4', ys: ent.camps },
+      { label: 'Standard 2-Site DMRG (MPS) S_EE(b)', color: '#f472b6', ys: ent.mps }
+    ], 'MPS bond index b across 4×2×2 (P = 32, vertical-rung-major ordering)');
+  }
 
-window.addEventListener('resize', renderAll);
+  const cb = normalizeCampsBenchmarks();
+  if (cb.length) {
+    const labelsSeen = [];
+    cb.forEach(r => {
+      if ((r.method === 'camps' || r.method === 'mps') && !labelsSeen.includes(r.label)) {
+        labelsSeen.push(r.label);
+      }
+    });
+    if (labelsSeen.length) {
+      const shortNames = labelsSeen.map(l => {
+        if (l.includes('U=0')) return '2×1×2 (U=0)';
+        if (l.includes('U=6')) return '2×1×2 (U=6)';
+        if (l.includes('2×2×2')) return '2×2×2 (P=16)';
+        if (l.includes('4×2×2')) return '4×2×2 (P=32)';
+        return l.slice(0, 14);
+      });
+      const findVal = (lbl, meth, key) => {
+        const rec = cb.find(r => r.label === lbl && r.method === meth);
+        return rec ? (rec[key] ?? rec.mps_max_entropy ?? 0) : 0;
+      };
+      drawGroupedBars('cv-camps-bar', shortNames, [
+        { label: 'CAMPS S_EE(rung)', color: '#5eead4', ys: labelsSeen.map(l => findVal(l, 'camps', 'mean_interlayer_bond_entropy')) },
+        { label: 'MPS S_EE(rung)', color: '#f472b6', ys: labelsSeen.map(l => findVal(l, 'mps', 'mean_interlayer_bond_entropy')) },
+        { label: 'CAMPS S_EE^max', color: '#38bdf8', ys: labelsSeen.map(l => findVal(l, 'camps', 'mps_max_entropy')) },
+        { label: 'MPS S_EE^max', color: '#fbbf24', ys: labelsSeen.map(l => findVal(l, 'mps', 'mps_max_entropy')) }
+      ], 'Bilayer cluster benchmark (vertical-rung & peak MPS entanglement)');
+    }
+  }
+}
+
+window.addEventListener('resize', () => requestAnimationFrame(renderAll));
+initSliders();
 renderTables();
 renderAll();
+requestAnimationFrame(renderAll);
 </script>
 </body>
 </html>

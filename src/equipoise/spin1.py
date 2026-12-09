@@ -67,6 +67,12 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .stm import (
+    current_bound_run,
+    stm_check_stopped,
+    stm_publish_variational_sweep,
+)
+
 
 MAX_LOCAL_SECTOR_ED_DIM = 650_000
 
@@ -696,7 +702,7 @@ def run_local_dmrg_mps(
 
     w_list = mpo_opt.tensors
 
-    for init_mps in candidates:
+    for tr_idx, init_mps in enumerate(candidates):
         mps = [t.copy() for t in init_mps]
         r_envs: List[np.ndarray] = [np.zeros((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
         r_envs[n] = np.ones((1, 1, 1), dtype=np.complex128)
@@ -706,13 +712,18 @@ def run_local_dmrg_mps(
         l_envs[0] = np.ones((1, 1, 1), dtype=np.complex128)
 
         sweep_energies: List[float] = []
+        phys_sweep_ep: List[float] = []
         bond_entropies = [0.0 for _ in range(n - 1)]
         prev_e = float("inf")
+        tot_sw = max(1, int(n_sweeps))
 
-        for sw in range(max(1, int(n_sweeps))):
+        for sw in range(tot_sw):
+            stm_check_stopped()
             # Left-to-right half-sweep
             e_last = prev_e
             for i in range(n - 1):
+                if (i & 3) == 0:
+                    stm_check_stopped()
                 theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))  # (cl, di, dip1, cr)
                 cl, di, dip1, cr = theta0.shape
                 e_last, theta = _lanczos_two_site_mpo_ground(
@@ -736,6 +747,8 @@ def run_local_dmrg_mps(
 
             # Right-to-left half-sweep
             for i in range(n - 2, -1, -1):
+                if (i & 3) == 0:
+                    stm_check_stopped()
                 theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))
                 cl, di, dip1, cr = theta0.shape
                 e_last, theta = _lanczos_two_site_mpo_ground(
@@ -758,6 +771,22 @@ def run_local_dmrg_mps(
                 r_envs[i + 1] = push_right(r_envs[i + 2], mps[i + 1], w_list[i + 1])
 
             sweep_energies.append(float(e_last))
+            if current_bound_run() is not None:
+                e_phys_sw = float(phys.expectation(mps)) if mpo_phys is not None else float(e_last)
+                ep_sw = e_phys_sw / max(1, n)
+                phys_sweep_ep.append(ep_sw)
+                stm_publish_variational_sweep(
+                    sweep=sw + 1,
+                    n_sweeps=tot_sw,
+                    energy=e_phys_sw,
+                    energy_per_spin=ep_sw,
+                    sweep_energies=phys_sweep_ep,
+                    bond_entropies=bond_entropies,
+                    max_bond_dim_used=max(int(t.shape[2]) for t in mps[:-1]),
+                    disentangle_moves=0,
+                    trial=tr_idx,
+                    n_trials=len(candidates),
+                )
             if sw >= 1 and abs(e_last - prev_e) < tol:
                 break
             prev_e = e_last

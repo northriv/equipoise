@@ -56,6 +56,7 @@ from .jkgamma import (
     stabilizer_renyi_entropy_exact_statevector,
     stabilizer_renyi_entropy_mps_markov,
 )
+from .stm import stm_check_stopped, stm_publish_krylov_step
 
 
 def _mul_complex_pauli_dicts(
@@ -194,6 +195,8 @@ def _lanczos_hermitian_sector(
         k_used = m_steps
         prev_e = float("inf")
         for j in range(m_steps):
+            if (j & 7) == 0:
+                stm_check_stopped()
             w = matvec_fn(V[j])
             if orth_to is not None:
                 w -= np.vdot(orth_to, w) * orth_to
@@ -217,6 +220,14 @@ def _lanczos_hermitian_sector(
                 te, tv = np.linalg.eigh(t_mat)
                 cur_e = float(te[0])
                 res = bj * abs(float(tv[j, 0]))
+                if orth_to is None:
+                    stm_publish_krylov_step(
+                        sector_dim=dim,
+                        lanczos_iter=j + 1,
+                        max_iter=m_steps,
+                        ritz_energy_per_spin=cur_e,
+                        residual_norm=res,
+                    )
                 if bj < 1e-13 or (res < tol and abs(cur_e - prev_e) < tol) or j == m_steps - 1:
                     k_used = j + 1
                     break
@@ -2206,11 +2217,22 @@ class FermionicLatticeModel:
 
 
 class _PenalizedFermionPauliAdapter:
-    """Adapter passing `H_penalized` to `CliffordAugmentedMPS`."""
+    """Adapter passing `H_penalized` (plus optional unpenalized `phys_table`) to `CliffordAugmentedMPS`."""
 
-    def __init__(self, num_qubits: int, h_table: PauliSumTable):
+    def __init__(
+        self,
+        num_qubits: int,
+        h_table: PauliSumTable,
+        *,
+        phys_table: PauliSumTable | None = None,
+        phys_const: float = 0.0,
+    ):
         self.P = int(num_qubits)
         self._h = h_table.copy()
+        self.phys_table = phys_table.copy() if phys_table is not None else None
+        self.phys_const = float(phys_const)
+        self.trial_idx = 0
+        self.n_trials = 1
         self.plaquettes: List[List[Tuple[int, str]]] = []
         self.l1 = self.P
         self.l2 = 1
@@ -2272,13 +2294,16 @@ def run_fermionic_camps(
     t0 = time.perf_counter()
     c_phys, h_phys = model.physical_hamiltonian_pauli_table()
     _, h_pen = model.sector_penalized_pauli_table()
-    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen)
+    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
 
     best_solver: CliffordAugmentedMPS | None = None
     best_pen_e = float("inf")
     best_run_info: Dict[str, Any] | None = None
+    tot_trials = max(1, int(n_trials))
+    adapter.n_trials = tot_trials
 
-    for tr in range(max(1, int(n_trials))):
+    for tr in range(tot_trials):
+        adapter.trial_idx = tr
         tr_seed = int(seed) + 1009 * tr
         rng = np.random.default_rng(tr_seed)
         # Every trial starts in a freshly diversified Z_2^F parity-graded canonical multi-Slater seed MPS

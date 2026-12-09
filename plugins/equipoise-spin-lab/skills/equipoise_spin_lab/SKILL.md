@@ -44,9 +44,10 @@ Use `Equipoise` so that **the LLM plans the physics investigation while `Equipoi
    - For `majorana_qmc`, read `statistical_error.sampling_warnings`: a single-flip acceptance below 1% at the lowest temperature means the chain may be trapped in its initial flux sector, which the Jackknife errors do not reveal.
 2. **Resource Check (`estimate_resources`)**:
    - Check estimated wall time; if `estimated_wall_time_s > 10` or scanning multiple points, launch via `execute_code_async` and monitor live intermediate CoW payloads via `tree("active")` / `get_result(job_id)` / `execute_code("shot = Snapshot(Root()['active']); shot.table()")` (never quoting `shot.provisional == True` intermediate numbers as certified results).
-3. **Execute & Cross-Validate (`run_experiment` / `compare_solvers` / `scan_parameter`)**:
-   - When `P <= 18`, cross-check `camps` against exact `ed` via `compare_solvers` before scaling `camps` to `P = 24..36`.
-   - Export `html_out` whenever the user asks for plots, phase scans, or educational visual demonstrations.
+3. **Execute & Cross-Validate (`eq.run_experiment` / `eq.compare_solvers` / `eq.scan_parameter` via `execute_code` / `execute_code_async`)**:
+   - Invoke `eq.run_experiment`, `eq.compare_solvers`, and `eq.scan_parameter` inside `execute_code` (quick runs) or `execute_code_async` (scans / multi-sweep runs) rather than writing ad-hoc many-body solver scripts from scratch; `execute_code` is the orchestration, `Snapshot` inspection, and plotting layer over Equipoise's verified solvers.
+   - When `P <= 18`, cross-check `camps` against exact `ed` via `eq.compare_solvers` before scaling `camps` to `P = 24..36`.
+   - Export `html_out` (or return `eq.render_*_html(...)` / `matplotlib` figures in `execute_code`) whenever the user asks for plots, phase scans, or educational visual demonstrations.
 4. **Phase-3 Scientific Audit Report**:
    - Separate your report into three explicit sections:
      1. **Exact Operator & Numerical Results** (`S = sigma/2` convention, `E/P`, `<W_p>`, `||[H, W_p]||_HS`, Bragg order `m_AFM`, excitation gap `Delta`).

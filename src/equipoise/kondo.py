@@ -1480,7 +1480,7 @@ def run_kondo_lattice_camps(
         ten[0, int(occ_bits[q]), 0] += 1.0
         init_tensors.append(ten)
 
-    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen)
+    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
     bond_cosets = build_kondo_hybrid_bond_cosets(L) if m_norm == "camps" else None
     solver = CliffordAugmentedMPS(
         adapter,  # type: ignore[arg-type]
@@ -2518,7 +2518,7 @@ def run_periodic_anderson_camps(
         if m_norm == "camps"
         else (CL2_U1_NUMBER_CONSERVING_COSETS if m_norm == "camps_u1" else None)
     )
-    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen)
+    adapter = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
     solver = CliffordAugmentedMPS(
         adapter,  # type: ignore[arg-type]
         chi_max=int(chi_max),

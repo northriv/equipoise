@@ -234,6 +234,85 @@ class TestNotebookMcpAndStmPayloads(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(r_fin["status"], "stopped")
 
+    def test_pure_python_subpoint_variational_sweep_telemetry_and_mid_sweep_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disp = EquipoiseMcpDispatcher(workspace_dir=tmp)
+
+            # 1. Single pure-Python variational run_experiment streams sweep-by-sweep telemetry
+            started_single = disp.call_tool(
+                "execute_code_async",
+                {
+                    "code": (
+                        "sp1 = SpinModelSpec(family='hubbard_1d', n_sites=4, boundary='open', U=4.0, n_up=2, n_down=2)\n"
+                        "res1 = eq.run_experiment(sp1, solver='camps', chi_max=10, n_sweeps=5, n_trials=1, use_cpp=False)\n"
+                    )
+                },
+            )
+            jid1 = started_single["job_id"]
+            deadline1 = time.time() + 20.0
+            while time.time() < deadline1:
+                st1 = disp.call_tool("get_result", {"job_id": jid1})
+                if st1["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st1["status"], "done")
+            self.assertGreaterEqual(st1["snapshot"]["stm_commits"], 3)
+            chk1 = disp.call_tool(
+                "execute_code",
+                {
+                    "code": (
+                        "s = Snapshot(Root()['active'])\n"
+                        "(s.kind, int(s.sweep) >= 3, len(s.sweep_energies) == int(s.sweep), s.provisional)"
+                    )
+                },
+            )
+            self.assertTrue(chk1["ok"])
+            self.assertEqual(chk1["result"], "('variational_sweeps', True, True, False)")
+
+            # 2. Pure-Python scan_parameter updates generations & energy_per_spin sweep-by-sweep BEFORE point 0 completes,
+            #    and stop_job halts mid-sweep cooperatively.
+            started_scan = disp.call_tool(
+                "execute_code_async",
+                {
+                    "code": (
+                        "sp_lad = SpinModelSpec(family='hubbard_2d', l1=4, l2=2, boundary='open', t=1.0, t_perp=1.0, U=4.0, n_up=3, n_down=3)\n"
+                        "lad_scan = eq.scan_parameter(sp_lad, 'U', [0.0, 2.0, 4.0, 6.0], solvers=['camps'], chi_max=20, n_sweeps=10, n_trials=1, use_cpp=False)\n"
+                    )
+                },
+            )
+            jid_s = started_scan["job_id"]
+            saw_subpoint_sweep = False
+            deadline_s = time.time() + 25.0
+            while time.time() < deadline_s:
+                probe = disp.call_tool(
+                    "execute_code",
+                    {
+                        "code": (
+                            "sh = Snapshot(Root()['active'])\n"
+                            "(sh.kind, sh.status, int(sh.generations[0]) if len(sh.generations) else 0, "
+                            "sh.states[0] if len(sh.states) else '', int(sh.completed_units))"
+                        )
+                    },
+                )
+                if probe["ok"] and "sweeping(" in probe["result"]:
+                    saw_subpoint_sweep = True
+                    break
+                st_s = disp.call_tool("get_result", {"job_id": jid_s})
+                if st_s["status"] != "running":
+                    break
+                time.sleep(0.03)
+
+            self.assertTrue(saw_subpoint_sweep, "Expected live sub-point sweeping(...) state in pure-Python scan")
+            disp.call_tool("stop_job", {"job_id": jid_s})
+            t_stop = time.time()
+            while time.time() - t_stop < 6.0:
+                st_fin = disp.call_tool("get_result", {"job_id": jid_s})
+                if st_fin["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st_fin["status"], "stopped")
+            self.assertTrue(st_fin["snapshot"]["provisional"])
+
     def test_cpp20_kamestm_live_intermediate_snapshot_tree_and_stop(self):
         if not getattr(eq.lab, "HAS_CPP", False):
             self.skipTest("equipoise_cpp extension not built")

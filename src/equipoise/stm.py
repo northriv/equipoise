@@ -649,6 +649,7 @@ class RunNode(XNodeBase):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._py_revision = 1
+        self._py_commits = 0
         self._cpp_handle = (
             _cpp.StmRunHandleCpp(rid, self.family, self.solver) if _cpp is not None else None
         )
@@ -763,6 +764,162 @@ class RunNode(XNodeBase):
             cur["states"] = tuple(sts)
             cur["point_scalars"] = tuple(pscal)
             cur["completed_units"] = int(sum(1 for s in sts if s in ("done", "refused")))
+            self._py_commits += 1
+            self._py_revision += 1
+            self._py_payload = types.MappingProxyType(cur)
+
+    def publish_python_variational_sweep(
+        self,
+        *,
+        sweep: int,
+        n_sweeps: int,
+        energy: float,
+        energy_per_spin: float,
+        sweep_energies: Sequence[float],
+        bond_entropies: Sequence[float],
+        max_bond_dim_used: int,
+        disentangle_moves: int = 0,
+        trial: int = 0,
+        n_trials: int = 1,
+        point_index: int | None = None,
+    ) -> None:
+        self.check_stopped()
+        be_arr = np.asarray(bond_entropies, dtype=np.float64)
+        half_s = float(be_arr[len(be_arr) // 2]) if len(be_arr) > 0 else 0.0
+        max_s = float(np.max(be_arr)) if len(be_arr) > 0 else 0.0
+        with self._lock:
+            cur = dict(self._py_payload)
+            if cur.get("kind") == "parameter_scan" and point_index is not None:
+                n = len(cur.get("values", ()))
+                if 0 <= point_index < n:
+                    ens = np.array(cur["energies"], dtype=np.float64, copy=True)
+                    eps = np.array(cur["energies_per_spin"], dtype=np.float64, copy=True)
+                    gens = np.array(cur["generations"], dtype=np.int32, copy=True)
+                    hs = np.array(cur["half_cut_entropies"], dtype=np.float64, copy=True)
+                    ms = np.array(cur["max_entropies"], dtype=np.float64, copy=True)
+                    bds = np.array(cur["max_bond_dims"], dtype=np.int32, copy=True)
+                    sts = list(cur.get("states", ("pending",) * n))
+
+                    if math.isnan(float(ens[point_index])) or float(energy) <= float(ens[point_index]) or trial == 0:
+                        ens[point_index] = float(energy)
+                        eps[point_index] = float(energy_per_spin)
+                        hs[point_index] = half_s
+                        ms[point_index] = max_s
+                    bds[point_index] = max(int(bds[point_index]), int(max_bond_dim_used))
+                    gens[point_index] += 1
+                    sts[point_index] = f"sweeping({sweep}/{n_sweeps})"
+
+                    cur["energies"] = _freeze_array(ens)
+                    cur["energies_per_spin"] = _freeze_array(eps)
+                    cur["generations"] = _freeze_array(gens, dtype=np.int32)
+                    cur["half_cut_entropies"] = _freeze_array(hs)
+                    cur["max_entropies"] = _freeze_array(ms)
+                    cur["max_bond_dims"] = _freeze_array(bds, dtype=np.int32)
+                    cur["states"] = tuple(sts)
+                    cur["phase"] = f"point_{point_index + 1}/{n}_sweep_{sweep}/{n_sweeps}"
+                    cur["active_point_index"] = int(point_index)
+            else:
+                prev_best = float(cur.get("best_energy_per_spin", float("nan")))
+                best_ep = (
+                    float(energy_per_spin)
+                    if math.isnan(prev_best)
+                    else min(prev_best, float(energy_per_spin))
+                )
+                cur["kind"] = "variational_sweeps"
+                cur["status"] = "running"
+                cur["phase"] = f"trial_{trial + 1}/{max(1, n_trials)}_sweep_{sweep}/{max(1, n_sweeps)}"
+                cur["best_energy_per_spin"] = best_ep
+                cur["completed_units"] = int(trial * max(1, n_sweeps) + sweep)
+                cur["total_units"] = int(max(1, n_trials) * max(1, n_sweeps))
+
+            cur["backend"] = "python"
+            cur["trial"] = int(trial)
+            cur["n_trials"] = int(max(1, n_trials))
+            cur["sweep"] = int(sweep)
+            cur["n_sweeps"] = int(max(1, n_sweeps))
+            cur["sweep_energies"] = _freeze_array(sweep_energies, dtype=np.float64)
+            cur["bond_entropies"] = _freeze_array(be_arr, dtype=np.float64)
+            cur["max_bond_dim_used"] = int(max_bond_dim_used)
+            cur["disentangle_moves"] = int(disentangle_moves)
+            self._py_commits += 1
+            self._py_revision += 1
+            self._py_payload = types.MappingProxyType(cur)
+
+    def publish_python_qmc_sweep(
+        self,
+        *,
+        temperatures: Sequence[float],
+        completed_sweeps: int,
+        thermalization_sweeps: int,
+        total_sweeps: int,
+        swap_accept_rates: Sequence[float],
+        log_zf: Sequence[float],
+        running_energy_per_spin: Sequence[float],
+    ) -> None:
+        self.check_stopped()
+        n_t = len(temperatures)
+        phase = "measuring" if completed_sweeps > thermalization_sweeps else "thermalizing"
+        with self._lock:
+            cur = dict(self._py_payload)
+            cur["kind"] = "qmc_parallel_tempering"
+            cur["backend"] = "python"
+            cur["status"] = "running"
+            cur["phase"] = phase
+            cur["temperatures"] = _freeze_array(temperatures, dtype=np.float64)
+            cur["swept_sweeps"] = _freeze_array(np.full(n_t, int(completed_sweeps), dtype=np.int32), dtype=np.int32)
+            cur["thermalization_sweeps"] = int(thermalization_sweeps)
+            cur["total_sweeps"] = int(total_sweeps)
+            cur["swap_accept_rates"] = _freeze_array(swap_accept_rates, dtype=np.float64)
+            cur["log_zf"] = _freeze_array(log_zf, dtype=np.float64)
+            cur["running_energy_per_spin"] = _freeze_array(running_energy_per_spin, dtype=np.float64)
+            cur["completed_units"] = int(completed_sweeps) * max(1, n_t)
+            cur["total_units"] = int(total_sweeps) * max(1, n_t)
+            self._py_commits += 1
+            self._py_revision += 1
+            self._py_payload = types.MappingProxyType(cur)
+
+    def publish_python_krylov_step(
+        self,
+        *,
+        sector_dim: int,
+        lanczos_iter: int,
+        max_iter: int,
+        ritz_energy_per_spin: float,
+        residual_norm: float,
+        stage: str = "ground_state",
+        point_index: int | None = None,
+    ) -> None:
+        self.check_stopped()
+        with self._lock:
+            cur = dict(self._py_payload)
+            prev_ritz = list(cur.get("ritz_energies", ()))
+            prev_ritz.append(float(ritz_energy_per_spin))
+            if cur.get("kind") == "parameter_scan" and point_index is not None:
+                n = len(cur.get("values", ()))
+                if 0 <= point_index < n:
+                    eps = np.array(cur["energies_per_spin"], dtype=np.float64, copy=True)
+                    gens = np.array(cur["generations"], dtype=np.int32, copy=True)
+                    sts = list(cur.get("states", ("pending",) * n))
+                    eps[point_index] = float(ritz_energy_per_spin)
+                    gens[point_index] += 1
+                    sts[point_index] = f"lanczos({lanczos_iter})"
+                    cur["energies_per_spin"] = _freeze_array(eps)
+                    cur["generations"] = _freeze_array(gens, dtype=np.int32)
+                    cur["states"] = tuple(sts)
+                    cur["phase"] = f"point_{point_index + 1}/{n}_lanczos_{lanczos_iter}"
+            else:
+                cur["kind"] = "krylov_ed"
+                cur["status"] = "running"
+                cur["phase"] = f"{stage}_iter_{lanczos_iter}"
+                cur["completed_units"] = int(lanczos_iter)
+                cur["total_units"] = int(max(1, max_iter))
+            cur["backend"] = "python"
+            cur["stage"] = str(stage)
+            cur["sector_dim"] = int(sector_dim)
+            cur["lanczos_iter"] = int(lanczos_iter)
+            cur["ritz_energies"] = _freeze_array(prev_ritz[-64:], dtype=np.float64)
+            cur["residual_norm"] = float(residual_norm)
+            self._py_commits += 1
             self._py_revision += 1
             self._py_payload = types.MappingProxyType(cur)
 
@@ -853,7 +1010,7 @@ class RunNode(XNodeBase):
                 if py_pl.get("point_scalars"):
                     merged["point_scalars"] = py_pl["point_scalars"]
             else:
-                merged.setdefault("backend", "python_or_cpp")
+                merged.setdefault("backend", "python")
         else:
             merged.setdefault("backend", "python")
 
@@ -865,7 +1022,8 @@ class RunNode(XNodeBase):
             if py_pl["status"] == "done" and int(merged.get("total_units", 0)) > 0:
                 merged["completed_units"] = int(merged["total_units"])
 
-        merged["stm_commits"] = cpp_commits
+        total_commits = int(cpp_commits + self._py_commits)
+        merged["stm_commits"] = total_commits
         merged["revision"] = int(py_rev + cpp_commits)
         return RunSnapshot(merged)
 
@@ -1064,6 +1222,102 @@ def current_bound_run() -> RunNode | None:
     return getattr(_TLS_RUN, "run_node", None)
 
 
+def current_scan_point_index() -> int | None:
+    return getattr(_TLS_RUN, "scan_point_index", None)
+
+
+@contextlib.contextmanager
+def bind_scan_point_index(index: int) -> Iterator[None]:
+    prev = getattr(_TLS_RUN, "scan_point_index", None)
+    _TLS_RUN.scan_point_index = int(index)
+    try:
+        yield
+    finally:
+        _TLS_RUN.scan_point_index = prev
+
+
+def stm_check_stopped() -> None:
+    """Checks cooperative cancellation on the currently bound pure-Python `RunNode`."""
+    node = current_bound_run()
+    if node is not None:
+        node.check_stopped()
+
+
+def stm_publish_variational_sweep(
+    *,
+    sweep: int,
+    n_sweeps: int,
+    energy: float,
+    energy_per_spin: float,
+    sweep_energies: Sequence[float],
+    bond_entropies: Sequence[float],
+    max_bond_dim_used: int,
+    disentangle_moves: int = 0,
+    trial: int = 0,
+    n_trials: int = 1,
+) -> None:
+    node = current_bound_run()
+    if node is not None:
+        node.publish_python_variational_sweep(
+            sweep=sweep,
+            n_sweeps=n_sweeps,
+            energy=energy,
+            energy_per_spin=energy_per_spin,
+            sweep_energies=sweep_energies,
+            bond_entropies=bond_entropies,
+            max_bond_dim_used=max_bond_dim_used,
+            disentangle_moves=disentangle_moves,
+            trial=trial,
+            n_trials=n_trials,
+            point_index=current_scan_point_index(),
+        )
+
+
+def stm_publish_qmc_sweep(
+    *,
+    temperatures: Sequence[float],
+    completed_sweeps: int,
+    thermalization_sweeps: int,
+    total_sweeps: int,
+    swap_accept_rates: Sequence[float],
+    log_zf: Sequence[float],
+    running_energy_per_spin: Sequence[float],
+) -> None:
+    node = current_bound_run()
+    if node is not None:
+        node.publish_python_qmc_sweep(
+            temperatures=temperatures,
+            completed_sweeps=completed_sweeps,
+            thermalization_sweeps=thermalization_sweeps,
+            total_sweeps=total_sweeps,
+            swap_accept_rates=swap_accept_rates,
+            log_zf=log_zf,
+            running_energy_per_spin=running_energy_per_spin,
+        )
+
+
+def stm_publish_krylov_step(
+    *,
+    sector_dim: int,
+    lanczos_iter: int,
+    max_iter: int,
+    ritz_energy_per_spin: float,
+    residual_norm: float,
+    stage: str = "ground_state",
+) -> None:
+    node = current_bound_run()
+    if node is not None:
+        node.publish_python_krylov_step(
+            sector_dim=sector_dim,
+            lanczos_iter=lanczos_iter,
+            max_iter=max_iter,
+            ritz_energy_per_spin=ritz_energy_per_spin,
+            residual_norm=residual_norm,
+            stage=stage,
+            point_index=current_scan_point_index(),
+        )
+
+
 @contextlib.contextmanager
 def bind_async_job_context(
     on_run_started: Callable[[RunNode], None],
@@ -1189,10 +1443,11 @@ def render_stm_tree(path: str = "", depth: int = 2) -> str:
             v = nd._snapshot_value()
             if "value" in v:
                 ev = v.get("energy_per_spin")
+                st = v.get("state", "pending")
                 es = f"{ev:.6f}" if isinstance(ev, float) else "pending"
                 lines.append(
                     f"{prefix}{label} (ScanPoint) = {v.get('param_name')}={v.get('value')}: "
-                    f"E/P={es}, gen={v.get('stm_generation')}, coop={v.get('coop_improvements')}"
+                    f"E/P={es} [{st}], gen={v.get('stm_generation')}, coop={v.get('coop_improvements')}"
                 )
             elif "T" in v:
                 ev = v.get("energy_per_spin")

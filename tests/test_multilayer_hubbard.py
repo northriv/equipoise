@@ -434,6 +434,11 @@ class TestMultilayerHubbardSuperconductivity(unittest.TestCase):
         self.assertIn("Multilayer 2D Hubbard", demo_html)
         self.assertNotIn("https://", demo_html)
         self.assertNotIn("http://", demo_html)
+        demo_html_no_data = "\n".join(
+            ln for ln in demo_html.splitlines() if not ln.startswith("const DATA = ")
+        )
+        self.assertNotIn("{{", demo_html_no_data)
+        self.assertNotIn("}}", demo_html_no_data)
 
 
 if __name__ == "__main__":

@@ -1130,7 +1130,8 @@ def run_anderson_impurity_camps(
 
     c0_phys, tab_phys = model.build_pauli_hamiltonian(penalty_weight=0.0)
     c0_opt, tab_opt = model.build_pauli_hamiltonian(penalty_weight=lam)
-    adapter = _PenalizedFermionPauliAdapter(P, tab_opt)
+    adapter = _PenalizedFermionPauliAdapter(P, tab_opt, phys_table=tab_phys, phys_const=c0_phys)
+    adapter.n_trials = 2
 
     def build_parity_graded_seed_mps(tr_rng: np.random.Generator) -> List[np.ndarray]:
         k_states = min(max(3, int(chi_max)), 8)
@@ -1210,6 +1211,7 @@ def run_anderson_impurity_camps(
     best_e_opt = float("inf")
     best_res_opt: Dict[str, Any] = {}
     for tr_idx in range(2):
+        adapter.trial_idx = tr_idx
         tr_seed = int(seed) + 1009 * tr_idx
         init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed))
         solver = CliffordAugmentedMPS(
