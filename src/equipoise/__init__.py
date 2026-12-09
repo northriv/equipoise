@@ -33,6 +33,13 @@ from .ftlm import (
     FTLMResult,
     run_ftlm_thermodynamics,
 )
+from .purification import (
+    PurificationCandidateSpec,
+    PurificationResult,
+    benchmark_purification_gauges,
+    exact_xx_open_chain_thermodynamics,
+    run_purification_thermodynamics,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -339,6 +346,11 @@ __all__ = [
     "run_downfolding_pipeline",
     "FTLMResult",
     "run_ftlm_thermodynamics",
+    "PurificationResult",
+    "PurificationCandidateSpec",
+    "run_purification_thermodynamics",
+    "exact_xx_open_chain_thermodynamics",
+    "benchmark_purification_gauges",
     "NuclearIsotope",
     "NUCLEAR_ISOTOPES",
     "get_nuclear_isotope",
