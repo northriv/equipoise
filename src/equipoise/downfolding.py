@@ -67,6 +67,8 @@ import numpy as np
 from .ftlm import FTLMResult, run_ftlm_thermodynamics
 from .jkgamma import CRYST_TO_CUBIC_MATRIX
 from .lab import SpinModelSpec, run_experiment
+from .metts import METTSResult, run_metts_thermodynamics
+from .purification import PurificationResult, run_purification_thermodynamics
 from .resonance import (
     ESRProbe,
     NMRProbe,
@@ -1264,7 +1266,8 @@ def build_lattice_spec_from_downfolding(
                 f"Spin-1 chain {fam_raw!r} requires S_eff = 1.0 (triplet projection), got S_eff = {s_eff}."
             )
         # Spin1HaldaneChain convention: H = J sum [S_i.S_{i+1} + beta (S_i.S_{i+1})^2] + D sum (S_i^z)^2 - hz sum S_i^z - hx sum S_i^x
-        h_eff_mev = -MUB_MEV_PER_T * (b_cubic_vec_T @ od.g_tensor_signed)
+        # Matching M_spin = g_pos @ <S> (with H_Zeeman = -mu_B B . g_pos . S):
+        h_eff_mev = MUB_MEV_PER_T * (b_cubic_vec_T @ od.g_tensor)
         return SpinModelSpec(
             family="spin1_haldane_chain",
             J=float(b_rep.J_spin1_haldane_meV),
@@ -1300,6 +1303,7 @@ class DownfoldingPipelineResult:
     all_certificates_valid: bool
     warnings: Tuple[str, ...] = ()
     ftlm_result: FTLMResult | None = None
+    thermo_result: FTLMResult | PurificationResult | METTSResult | None = None
     observations: Dict[str, Any] = field(default_factory=dict)
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -1314,6 +1318,110 @@ class DownfoldingPipelineResult:
         }
 
 
+def _run_stage5_lattice_thermodynamics(
+    spec: SpinModelSpec,
+    temps_arr: np.ndarray,
+    *,
+    obs_cfg: Mapping[str, Any],
+    compute_susceptibility: bool,
+) -> FTLMResult | PurificationResult | METTSResult:
+    """
+    Dispatches Stage-5 finite-temperature lattice thermodynamics across:
+      - `'exact_full'` / `'ftlm'` (Kubo FTLM for `P <= 18` spin-1/2 or `L_active <= 9` Spin-1),
+      - `'purification'` (sign-problem-free `d = 2, 3` super-site MPS Purification with Hauschild
+        ancilla gauges & bilateral Choi-conjugate frames, automatically chosen by `'auto'` whenever
+        `P > 18` or `L_active > 9` exceeds FTLM's statevector ceiling),
+      - `'metts'` (pure-state Minimally Entangled Typical Thermal States with Wootters-Fields /
+        Pauli MUB collapse and CRN Boltzmann-reweighted Kubo susceptibility).
+    """
+    ft_cfg = dict(obs_cfg.get("ftlm", {}) or {})
+    pu_cfg = dict(obs_cfg.get("purification", {}) or {})
+    mt_cfg = dict(obs_cfg.get("metts", {}) or {})
+
+    if "thermo_method" in obs_cfg and obs_cfg["thermo_method"] is not None:
+        raw_m = str(obs_cfg["thermo_method"]).strip().lower()
+    elif "purification" in obs_cfg and obs_cfg["purification"] is not None:
+        raw_m = "purification"
+    elif "metts" in obs_cfg and obs_cfg["metts"] is not None:
+        raw_m = "metts"
+    else:
+        raw_m = str(ft_cfg.get("method", obs_cfg.get("ftlm_method", "auto"))).strip().lower()
+
+    if spec.is_spin1:
+        n_act = int(spec.resolved_n_sites()) - len(set(int(v) for v in spec.vacancy_sites))
+        exceeds_ftlm = n_act > 9
+    else:
+        exceeds_ftlm = int(spec.P) > 18
+
+    if raw_m == "auto":
+        chosen = "purification" if exceeds_ftlm else "ftlm_auto"
+    elif raw_m in ("exact_full", "exact", "ftlm"):
+        chosen = raw_m
+    elif raw_m in ("purification", "mps_purification", "tfd"):
+        chosen = "purification"
+    elif raw_m == "metts":
+        chosen = "metts"
+    else:
+        raise ValueError(
+            f"Unknown Stage-5 thermo_method {raw_m!r}; expected 'auto', 'exact_full', 'ftlm', 'purification', or 'metts'."
+        )
+
+    if chosen == "purification":
+        chi_p = int(pu_cfg.get("chi_max", obs_cfg.get("thermo_chi_max", 24)))
+        gauge_p = str(pu_cfg.get("ancilla_gauge", obs_cfg.get("ancilla_gauge", "auto"))).strip().lower()
+        if gauge_p == "auto":
+            # Respect U(1) block speedup on U(1)-conserving 1D chains; use Hauschild U(4) on frustrated/2D models
+            gauge_p = "hauschild_u1" if (spec.family in ("heisenberg_xyz_chain", "spin1_haldane_chain")) else "hauschild_u4"
+            # Fall back cleanly if transverse/DM terms break U(1)
+            if spec.family == "heisenberg_xyz_chain" and (
+                (spec.Jx is not None and spec.Jy is not None and abs(float(spec.Jx) - float(spec.Jy)) > 1.0e-12)
+                or (spec.Dm is not None and any(abs(float(x)) > 1.0e-12 for x in spec.Dm[:2]))
+            ):
+                gauge_p = "hauschild_u4"
+            if spec.family == "spin1_haldane_chain" and spec.hx is not None and abs(float(spec.hx)) > 1.0e-12:
+                gauge_p = "hauschild_u4"
+        p_frame = pu_cfg.get("physical_frame", obs_cfg.get("physical_frame", None))
+        return run_purification_thermodynamics(
+            spec,
+            temps_arr,
+            chi_max=chi_p,
+            ancilla_gauge=gauge_p,
+            physical_frame=p_frame,
+            use_u1_symmetry=pu_cfg.get("use_u1_symmetry", "auto"),
+            evolver=str(pu_cfg.get("evolver", "auto")),
+            dbeta_max=pu_cfg.get("dbeta_max", None),
+            compute_susceptibility=compute_susceptibility,
+        )
+
+    if chosen == "metts":
+        chi_m = int(mt_cfg.get("chi_max", obs_cfg.get("thermo_chi_max", 16)))
+        return run_metts_thermodynamics(
+            spec,
+            temps_arr,
+            chi_max=chi_m,
+            n_samples=int(mt_cfg.get("n_samples", obs_cfg.get("metts_n_samples", 20))),
+            n_warmup=int(mt_cfg.get("n_warmup", obs_cfg.get("metts_n_warmup", 4))),
+            n_jackknife_blocks=int(mt_cfg.get("n_jackknife_blocks", 5)),
+            evolver=str(mt_cfg.get("evolver", "auto")),
+            dbeta_max=mt_cfg.get("dbeta_max", None),
+            compute_susceptibility=compute_susceptibility,
+            seed=int(mt_cfg.get("seed", 42)),
+        )
+
+    ft_method = "auto" if chosen == "ftlm_auto" else chosen
+    return run_ftlm_thermodynamics(
+        spec,
+        temps_arr,
+        compute_susceptibility=compute_susceptibility,
+        method=ft_method,
+        exact_dim_threshold=int(ft_cfg.get("exact_dim_threshold", 1024)),
+        n_samples=int(ft_cfg.get("n_samples", 20)),
+        n_krylov=int(ft_cfg.get("n_krylov", 45)),
+        n_deflate=int(ft_cfg.get("n_deflate", 8)),
+        seed=int(ft_cfg.get("seed", 42)),
+    )
+
+
 def _execute_observe_stage(
     obs_cfg: Mapping[str, Any],
     *,
@@ -1324,7 +1432,7 @@ def _execute_observe_stage(
     lat_spec: SpinModelSpec | None,
     exp_obs: Dict[str, Any],
     all_warnings: List[str],
-) -> Tuple[Dict[str, Any], FTLMResult | None, Dict[str, Any]]:
+) -> Tuple[Dict[str, Any], FTLMResult | PurificationResult | METTSResult | None, Dict[str, Any]]:
     """
     Executes Stage 5 (`stage: "observe"`), converting single-ion or downfolded lattice solutions
     into forward experimental probes:
@@ -1340,7 +1448,7 @@ def _execute_observe_stage(
         quants = {str(q).strip().lower() for q in raw_quants}
     else:
         quants = set()
-        if "temperatures_K" in obs_cfg or "ftlm" in obs_cfg:
+        if "temperatures_K" in obs_cfg or any(k in obs_cfg for k in ("ftlm", "purification", "metts", "thermo_method")):
             quants.update({"chi_t", "c_t", "s_t"})
         if "fields_T" in obs_cfg:
             quants.add("m_h")
@@ -1358,7 +1466,7 @@ def _execute_observe_stage(
     want_mh = bool(({"m_h", "magnetization"} & quants) or "fields_T" in obs_cfg)
 
     obs_out: Dict[str, Any] = {}
-    ftlm_res: FTLMResult | None = None
+    thermo_res: FTLMResult | PurificationResult | METTSResult | None = None
     chi_tensors_vs_T: np.ndarray | None = None
     temps_arr: np.ndarray | None = None
     is_exact_obs = True
@@ -1377,21 +1485,15 @@ def _execute_observe_stage(
             )
 
         if lat_spec is not None:
-            ft_cfg = dict(obs_cfg.get("ftlm", {}) or {})
-            ftlm_res = run_ftlm_thermodynamics(
+            thermo_res = _run_stage5_lattice_thermodynamics(
                 lat_spec,
                 temps_arr,
+                obs_cfg=obs_cfg,
                 compute_susceptibility=want_chi,
-                method=str(ft_cfg.get("method", obs_cfg.get("ftlm_method", "auto"))),
-                exact_dim_threshold=int(ft_cfg.get("exact_dim_threshold", 1024)),
-                n_samples=int(ft_cfg.get("n_samples", 20)),
-                n_krylov=int(ft_cfg.get("n_krylov", 45)),
-                n_deflate=int(ft_cfg.get("n_deflate", 8)),
-                seed=int(ft_cfg.get("seed", 42)),
             )
-            obs_out["thermodynamics"] = ftlm_res.to_summary_dict()
-            chi_tensors_vs_T = ftlm_res.chi_kubo_tensor_emu_per_mol
-            if ftlm_res.method_used != "exact_full":
+            obs_out["thermodynamics"] = thermo_res.to_summary_dict()
+            chi_tensors_vs_T = thermo_res.chi_kubo_tensor_emu_per_mol
+            if thermo_res.method_used != "exact_full":
                 is_exact_obs = False
         else:
             # Exact full multi-level single-ion CEF thermodynamics
@@ -1421,7 +1523,6 @@ def _execute_observe_stage(
         u_dir = d_raw / max(float(np.linalg.norm(d_raw)), 1.0e-15)
 
         if lat_spec is not None and lat_cfg is not None:
-            ft_cfg = dict(obs_cfg.get("ftlm", {}) or {})
             m_proj_muB: List[float] = []
             m_vecs_muB: List[List[float]] = []
             for b_val in fields_arr:
@@ -1430,20 +1531,15 @@ def _execute_observe_stage(
                     l_cfg_b.pop(k_rm, None)
                 l_cfg_b["B_cubic_T"] = tuple(float(x) for x in (float(b_val) * u_dir))
                 sp_b = build_lattice_spec_from_downfolding(proj_res, bonds_out, l_cfg_b)
-                ft_b = run_ftlm_thermodynamics(
+                th_b = _run_stage5_lattice_thermodynamics(
                     sp_b,
-                    [t_mh],
+                    np.asarray([t_mh], dtype=np.float64),
+                    obs_cfg=obs_cfg,
                     compute_susceptibility=False,
-                    method=str(ft_cfg.get("method", "auto")),
-                    exact_dim_threshold=int(ft_cfg.get("exact_dim_threshold", 1024)),
-                    n_samples=int(ft_cfg.get("n_samples", 16)),
-                    n_krylov=int(ft_cfg.get("n_krylov", 40)),
-                    n_deflate=int(ft_cfg.get("n_deflate", 8)),
-                    seed=int(ft_cfg.get("seed", 42)),
                 )
-                if ft_b.method_used != "exact_full":
+                if th_b.method_used != "exact_full":
                     is_exact_obs = False
-                mv = ft_b.magnetization_per_site_muB[0]
+                mv = th_b.magnetization_per_site_muB[0]
                 m_vecs_muB.append([float(mv[0]), float(mv[1]), float(mv[2])])
                 m_proj_muB.append(float(np.dot(mv, u_dir)))
             obs_out["magnetization_vs_field"] = {
@@ -1669,9 +1765,10 @@ def _execute_observe_stage(
         "stage": "observe",
         "stage_kind": StageKind.OBSERVABLE_FORWARD.value,
         "is_exact": is_exact_obs,
+        "thermo_method_used": (thermo_res.method_used if thermo_res is not None else None),
         "computed_probes": sorted(obs_out.keys()),
     }
-    return obs_out, ftlm_res, ledger_entry
+    return obs_out, thermo_res, ledger_entry
 
 
 def run_downfolding_pipeline(
@@ -1814,79 +1911,101 @@ def run_downfolding_pipeline(
     if "lattice" in by_name:
         lat_cfg = dict(by_name["lattice"])
         lat_spec = build_lattice_spec_from_downfolding(proj_res, bonds_out, lat_cfg)
-        solver_name = str(lat_cfg.get("solver", "ed"))
-        lat_res = run_experiment(
-            lat_spec,
-            solver=solver_name,
-            chi_max=int(lat_cfg.get("chi_max", 24)),
-            n_sweeps=int(lat_cfg.get("n_sweeps", 8)),
-            n_trials=int(lat_cfg.get("n_trials", 2)),
-            compute_gap=bool(lat_cfg.get("compute_gap", True)),
-            use_cpp=bool(lat_cfg.get("use_cpp", True)),
-            seed=int(lat_cfg.get("seed", 42)),
-        )
-        ob = lat_res["observables"]
-        e_mev = float(ob["energy"])
-        ep_mev = float(ob.get("energy_per_spin", e_mev / max(1, lat_spec.P)))
-        gap_mev = ob.get("gap", ob.get("spin_gap"))
-
-        # Reconstruct physical magnetic moment per ion [mu_B] = mu_spin + mu_Van_Vleck(B)!
-        od = proj_res.operator_dictionary
-        b_vec_T = np.asarray(lat_spec.metadata.get("B_cubic_T", [0.0, 0.0, 0.0]), dtype=np.float64)
-        # Check if solver reported <S_x, S_y, S_z> (`magnetization_xyz` or `mean_sz`)
-        s_exp = np.zeros(3, dtype=np.float64)
-        for m_key in ("magnetization_cubic", "magnetization_xyz", "magnetization"):
-            if isinstance(ob.get(m_key), (list, tuple)) and len(ob[m_key]) == 3:
-                s_exp = np.asarray(ob[m_key], dtype=np.float64)
-                break
+        if "solver" in lat_cfg and lat_cfg["solver"] is not None:
+            solver_name = str(lat_cfg["solver"]).strip()
         else:
-            if isinstance(ob.get("mean_sz"), (int, float)):
-                s_exp = np.array([0.0, 0.0, float(ob["mean_sz"])], dtype=np.float64)
+            # Default to exact ED for small clusters, automatically upgrading to variational "auto" beyond ED ceiling
+            exceeds_ed = (lat_spec.is_spin1 and lat_spec.resolved_n_sites() > 10) or (not lat_spec.is_spin1 and lat_spec.P > 16)
+            solver_name = "auto" if exceeds_ed else "ed"
+        if solver_name.lower() not in ("none", "skip", "thermo_only"):
+            lat_res = run_experiment(
+                lat_spec,
+                solver=solver_name,
+                chi_max=int(lat_cfg.get("chi_max", 24)),
+                n_sweeps=int(lat_cfg.get("n_sweeps", 8)),
+                n_trials=int(lat_cfg.get("n_trials", 2)),
+                compute_gap=bool(lat_cfg.get("compute_gap", True)),
+                use_cpp=bool(lat_cfg.get("use_cpp", True)),
+                seed=int(lat_cfg.get("seed", 42)),
+            )
+            ob = lat_res["observables"]
+            e_mev = float(ob["energy"])
+            ep_mev = float(ob.get("energy_per_spin", e_mev / max(1, lat_spec.P)))
+            gap_mev = ob.get("gap", ob.get("spin_gap"))
 
-        # In jkgamma / SpinModelSpec convention (-mu_B B . g_pos . S), <mu_spin / mu_B> = g_pos @ <S>:
-        mu_spin_muB = od.g_tensor @ s_exp
-        # Van Vleck induced moment per ion: chi_VV [mu_B^2 / meV] * (mu_B [meV/T] * B [T]) = [mu_B]
-        mu_vv_muB = od.van_vleck_chi_ion_muB2_per_meV @ (MUB_MEV_PER_T * b_vec_T)
-        mu_tot_muB = mu_spin_muB + mu_vv_muB
+            # Reconstruct physical magnetic moment per ion [mu_B] = mu_spin + mu_Van_Vleck(B)!
+            od = proj_res.operator_dictionary
+            b_vec_T = np.asarray(lat_spec.metadata.get("B_cubic_T", [0.0, 0.0, 0.0]), dtype=np.float64)
+            s_exp = np.zeros(3, dtype=np.float64)
+            for m_key in ("magnetization_cubic", "magnetization_xyz", "magnetization"):
+                if isinstance(ob.get(m_key), (list, tuple)) and len(ob[m_key]) == 3:
+                    s_exp = np.asarray(ob[m_key], dtype=np.float64)
+                    break
+            else:
+                if isinstance(ob.get("mean_sz"), (int, float)):
+                    s_exp = np.array([0.0, 0.0, float(ob["mean_sz"])], dtype=np.float64)
 
-        exp_obs.update(
-            {
-                "lattice_family": lat_spec.family,
-                "solver": lat_res["solver"],
-                "num_sites_or_spins": int(lat_spec.P),
-                "ground_energy_meV": e_mev,
-                "energy_per_site_meV": ep_mev,
-                "energy_per_site_K": ep_mev * MEV_TO_K,
-                "gap_meV": float(gap_mev) if isinstance(gap_mev, (int, float)) else None,
-                "gap_K": float(gap_mev) * MEV_TO_K if isinstance(gap_mev, (int, float)) else None,
-                "gap_GHz": float(gap_mev) * MEV_TO_GHZ if isinstance(gap_mev, (int, float)) else None,
-                "applied_field_cubic_T": [float(x) for x in b_vec_T],
-                "pseudospin_expectation": [float(x) for x in s_exp],
-                "magnetic_moment_spin_muB": [float(x) for x in mu_spin_muB],
-                "magnetic_moment_van_vleck_muB": [float(x) for x in mu_vv_muB],
-                "magnetic_moment_total_muB": [float(x) for x in mu_tot_muB],
-                "magnetization_total_emu_per_mol": [
-                    float(x * MU_B_PER_ION_TO_EMU_PER_MOL) for x in mu_tot_muB
-                ],
-            }
-        )
-        ledger.append(
-            {
-                "stage": "lattice",
-                "stage_kind": StageKind.EXACT_SOLVER.value if lat_res["solver"] == "ed" else "certified_variational",
-                "is_exact": bool(lat_res["solver"] == "ed"),
-                "family": lat_spec.family,
-                "solver": lat_res["solver"],
-                "energy_per_site_meV": ep_mev,
-                "gap_meV": exp_obs["gap_meV"],
-            }
-        )
+            mu_spin_muB = od.g_tensor @ s_exp
+            mu_vv_muB = od.van_vleck_chi_ion_muB2_per_meV @ (MUB_MEV_PER_T * b_vec_T)
+            mu_tot_muB = mu_spin_muB + mu_vv_muB
 
-    # Stage 5: observe (OBSERVABLE_FORWARD — FTLM chi(T)/C(T)/S(T), M(H), NMR/NQR, ESR, ODMR)
+            exp_obs.update(
+                {
+                    "lattice_family": lat_spec.family,
+                    "solver": lat_res["solver"],
+                    "num_sites_or_spins": int(lat_spec.P),
+                    "ground_energy_meV": e_mev,
+                    "energy_per_site_meV": ep_mev,
+                    "energy_per_site_K": ep_mev * MEV_TO_K,
+                    "gap_meV": float(gap_mev) if isinstance(gap_mev, (int, float)) else None,
+                    "gap_K": float(gap_mev) * MEV_TO_K if isinstance(gap_mev, (int, float)) else None,
+                    "gap_GHz": float(gap_mev) * MEV_TO_GHZ if isinstance(gap_mev, (int, float)) else None,
+                    "applied_field_cubic_T": [float(x) for x in b_vec_T],
+                    "pseudospin_expectation": [float(x) for x in s_exp],
+                    "magnetic_moment_spin_muB": [float(x) for x in mu_spin_muB],
+                    "magnetic_moment_van_vleck_muB": [float(x) for x in mu_vv_muB],
+                    "magnetic_moment_total_muB": [float(x) for x in mu_tot_muB],
+                    "magnetization_total_emu_per_mol": [
+                        float(x * MU_B_PER_ION_TO_EMU_PER_MOL) for x in mu_tot_muB
+                    ],
+                }
+            )
+            ledger.append(
+                {
+                    "stage": "lattice",
+                    "stage_kind": StageKind.EXACT_SOLVER.value if lat_res["solver"] == "ed" else "certified_variational",
+                    "is_exact": bool(lat_res["solver"] == "ed"),
+                    "family": lat_spec.family,
+                    "solver": lat_res["solver"],
+                    "energy_per_site_meV": ep_mev,
+                    "gap_meV": exp_obs["gap_meV"],
+                }
+            )
+        else:
+            b_vec_T = np.asarray(lat_spec.metadata.get("B_cubic_T", [0.0, 0.0, 0.0]), dtype=np.float64)
+            exp_obs.update(
+                {
+                    "lattice_family": lat_spec.family,
+                    "solver": "skipped_for_thermo",
+                    "num_sites_or_spins": int(lat_spec.P),
+                    "applied_field_cubic_T": [float(x) for x in b_vec_T],
+                }
+            )
+            ledger.append(
+                {
+                    "stage": "lattice",
+                    "stage_kind": "spec_construction_only",
+                    "is_exact": True,
+                    "family": lat_spec.family,
+                    "solver": "none",
+                }
+            )
+
+    # Stage 5: observe (OBSERVABLE_FORWARD — FTLM / Purification / METTS chi(T)/C(T)/S(T), M(H), NMR/NQR, ESR, ODMR)
     obs_out: Dict[str, Any] = {}
-    ftlm_res: FTLMResult | None = None
+    thermo_res: FTLMResult | PurificationResult | METTSResult | None = None
     if "observe" in by_name:
-        obs_out, ftlm_res, obs_ledger = _execute_observe_stage(
+        obs_out, thermo_res, obs_ledger = _execute_observe_stage(
             by_name["observe"],
             ion_res=ion_res,
             proj_res=proj_res,
@@ -1901,6 +2020,7 @@ def run_downfolding_pipeline(
     certs_ok = proj_res.certificate.passed_guardrail and all(
         b.certificate.passed_guardrail for b in bonds_out.values()
     )
+    ftlm_compat = thermo_res if isinstance(thermo_res, FTLMResult) else None
     return DownfoldingPipelineResult(
         single_ion=ion_res,
         projection=proj_res,
@@ -1911,6 +2031,7 @@ def run_downfolding_pipeline(
         stage_ledger=ledger,
         all_certificates_valid=certs_ok,
         warnings=tuple(all_warnings),
-        ftlm_result=ftlm_res,
+        ftlm_result=ftlm_compat,
+        thermo_result=thermo_res,
         observations=obs_out,
     )

@@ -1147,7 +1147,7 @@ def _krylov_exp_hermitian(
     vec0: np.ndarray,
     dtau: float,
     *,
-    max_krylov: int = 7,
+    max_krylov: int = 10,
     tol: float = 1.0e-11,
 ) -> Tuple[np.ndarray, float]:
     """
@@ -1542,8 +1542,13 @@ class PurificationResult:
     kubo_linearity_max_rel_diff: float | None
     wall_time_s: float
 
+    @property
+    def method_used(self) -> str:
+        return "purification"
+
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
+            "method_used": "purification",
             "evolver_used": self.evolver_used,
             "ancilla_gauge": self.ancilla_gauge,
             "physical_frame_name": self.physical_frame_name,
@@ -1560,6 +1565,10 @@ class PurificationResult:
             "chi_xx_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 0, 0].tolist(),
             "chi_yy_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 1, 1].tolist(),
             "chi_zz_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist(),
+            "magnetization_per_site_muB": self.magnetization_per_site_muB.tolist(),
+            "van_vleck_chi_iso_added_emu_per_mol": float(
+                np.trace(self.van_vleck_chi_added_emu_per_mol) / 3.0
+            ),
             "half_cut_entropies": self.half_cut_entropies.tolist(),
             "max_bond_entropies": self.max_bond_entropies.tolist(),
             "max_bond_dims_used": self.max_bond_dims_used.tolist(),
@@ -1608,6 +1617,8 @@ def _cool_single_trajectory(
 
     beta_cur = 0.0
     log_psi_norm = 0.0
+    int_u_dbeta = 0.0
+    u_prev_step = float(ext.const_shift_meV)
     total_moves = 0
     m_pts = betas_asc.size
 
@@ -1626,10 +1637,18 @@ def _cool_single_trajectory(
             # Fine step `db_cap` throughout high/intermediate T (`beta * E_typ <= 2.5`), transitioning
             # smoothly to a strictly Trotter-bounded step `<= 2.5 * db_cap` in the low-T tail so
             # O(dtau^2) BCH shift never pollutes `ln Z + beta * U` at large beta!
-            if beta_cur * ext.energy_scale_typical_meV <= 2.5:
-                geom_cap = db_cap
+            if use_tebd:
+                if beta_cur * ext.energy_scale_typical_meV <= 2.5:
+                    geom_cap = db_cap
+                else:
+                    geom_cap = min(3.8 * db_cap, max(db_cap, 0.05 * beta_cur))
             else:
-                geom_cap = min(3.8 * db_cap, max(db_cap, 0.05 * beta_cur))
+                # 2-site Krylov TDVP integrates the full MPO without Trotter bond-splitting error,
+                # allowing smooth logarithmic beta-stepping once out of the initial W^I seed window.
+                if beta_cur * ext.energy_scale_typical_meV <= 1.2:
+                    geom_cap = db_cap
+                else:
+                    geom_cap = min(12.0 * db_cap, max(db_cap, 0.14 * beta_cur))
             rem = float(b_targ) - beta_cur
             if rem <= 1.25 * geom_cap:
                 db_step = rem
@@ -1674,8 +1693,8 @@ def _cool_single_trajectory(
             elif use_w1_mpo or (
                 use_hybrid_tdvp
                 and (
-                    beta_cur * ext.energy_scale_typical_meV < 0.18
-                    or max(int(t.shape[3]) for t in tensors[:-1]) < min(int(chi_max), 8)
+                    beta_cur * ext.energy_scale_typical_meV < 0.16
+                    or max(int(t.shape[3]) for t in tensors[:-1]) <= min(int(chi_max) - 1, 2)
                 )
             ):
                 # Cap step size for Taylor-type W^I MPO stability (`dtau * E_typ <= 0.025`)
@@ -1705,14 +1724,23 @@ def _cool_single_trajectory(
                 log_psi_norm += dl
                 total_moves += mv
             beta_cur += db_step
+            if measure_energy_and_c and not use_tebd:
+                u_now_step = _expectation_physical_mpo(tensors, ext.mpo_meV)
+                int_u_dbeta += 0.5 * db_step * (u_prev_step + u_now_step)
+                u_prev_step = u_now_step
 
-        ln_z_arr[idx] = float(n) * math.log(float(d)) + 2.0 * log_psi_norm
+        if measure_energy_and_c and not use_tebd:
+            # Thermodynamic beta-integration ln Z(beta) = N ln d - int_0^beta U(b') db'
+            # eliminates cumulative 2-site/1-site TDVP subspace mismatch and SVD norm drift at finite chi!
+            ln_z_arr[idx] = float(n) * math.log(float(d)) - int_u_dbeta
+        else:
+            ln_z_arr[idx] = float(n) * math.log(float(d)) + 2.0 * log_psi_norm
         half_s_arr[idx] = float(last_ents[(n - 1) // 2])
         max_s_arr[idx] = float(np.max(last_ents))
         max_chi_arr[idx] = max(int(t.shape[3]) for t in tensors[:-1])
 
         if measure_energy_and_c:
-            e_val = _expectation_physical_mpo(tensors, ext.mpo_meV)
+            e_val = u_prev_step if (not use_tebd and beta_cur > 0.0) else _expectation_physical_mpo(tensors, ext.mpo_meV)
             e2_val = _expectation_physical_mpo_squared(tensors, ext.mpo_meV)
             u_tot_arr[idx] = e_val
             var_h_arr[idx] = max(0.0, e2_val - e_val * e_val)
