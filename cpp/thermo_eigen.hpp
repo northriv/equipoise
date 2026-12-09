@@ -154,7 +154,7 @@ inline void thin_svd_rowmat(
     const Eigen::Index n = mat.cols();
     const Eigen::Index k = std::min(m, n);
     Eigen::MatrixXcd col_mat = mat;
-    if (k <= 8) {
+    if (k <= 24) {
         Eigen::JacobiSVD<Eigen::MatrixXcd> svd(col_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
         u_out = svd.matrixU();
         s_out = svd.singularValues();
@@ -199,10 +199,30 @@ inline void thin_svd_rowmat(
 
     Eigen::BDCSVD<Eigen::MatrixXcd> svd(col_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
     s_out = svd.singularValues();
-    u_out = svd.matrixU();
-    vh_out = svd.matrixV().adjoint();
-    // Guard against Eigen 3.4 BDCSVD complex divide-and-conquer NaN on degenerate/block-sparse inputs
-    if (!s_out.allFinite() || !u_out.allFinite() || !vh_out.allFinite()) {
+    const Eigen::MatrixXcd& u_bdc = svd.matrixU();
+    const Eigen::MatrixXcd vh_bdc = svd.matrixV().adjoint();
+    // Guard against Eigen 3.4 BDCSVD<MatrixXcd> complex divide-and-conquer bugs on block-sparse /
+    // degenerate TFD tensors: BDCSVD can either emit NaNs OR silently corrupt degenerate singular
+    // subspaces (breaking ||U S V^H - M||_F or isometry U^H U = I without NaNs).
+    const double ref_sq = col_mat.squaredNorm();
+    bool bdc_ok = s_out.allFinite() && u_bdc.allFinite() && vh_bdc.allFinite();
+    if (bdc_ok && ref_sq > 0.0) {
+        const double recon_err_sq = (u_bdc * s_out.asDiagonal() * vh_bdc - col_mat).squaredNorm();
+        if (!(recon_err_sq <= 1.0e-20 * ref_sq)) {
+            bdc_ok = false;
+        } else {
+            const Eigen::MatrixXcd id_k = Eigen::MatrixXcd::Identity(k, k);
+            const double u_iso_sq = (u_bdc.adjoint() * u_bdc - id_k).squaredNorm();
+            const double v_iso_sq = (vh_bdc * vh_bdc.adjoint() - id_k).squaredNorm();
+            if (!(u_iso_sq <= 1.0e-20 * static_cast<double>(k) && v_iso_sq <= 1.0e-20 * static_cast<double>(k))) {
+                bdc_ok = false;
+            }
+        }
+    }
+    if (bdc_ok) {
+        u_out = u_bdc;
+        vh_out = vh_bdc;
+    } else {
         Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(col_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
         u_out = jsvd.matrixU();
         s_out = jsvd.singularValues();
@@ -2205,6 +2225,74 @@ inline std::vector<cd_t> measure_all_sites_super_overlap_cpp(
     return vals;
 }
 
+inline std::vector<std::vector<cd_t>> measure_multi_axes_sites_super_overlap_cpp(
+    const std::vector<SuperSiteTensorCpp>& psi_bra,
+    const std::vector<SuperSiteTensorCpp>& phi_ket,
+    const std::vector<std::vector<RowMatXcd>>& ops_axes
+) {
+    const int n = static_cast<int>(psi_bra.size());
+    const size_t n_ax = ops_axes.size();
+    const int d = psi_bra[0].d;
+    const int d2 = d * d;
+    std::vector<RowMatXcd> r_ov(static_cast<size_t>(n + 1));
+    r_ov[static_cast<size_t>(n)] = RowMatXcd::Ones(1, 1);
+
+    for (int k = n - 1; k >= 1; --k) {
+        const auto& b = psi_bra[static_cast<size_t>(k)];
+        const auto& kt = phi_ket[static_cast<size_t>(k)];
+        Eigen::Map<const RowMatXcd> b_mat(b.data.data(), b.cl * d2, b.cr);
+        RowMatXcd t1 = b_mat.conjugate() * r_ov[static_cast<size_t>(k + 1)];
+        RowMatXcd rk = RowMatXcd::Zero(b.cl, kt.cl);
+        Eigen::Map<const RowMatXcd> k_mat(kt.data.data(), kt.cl, d2 * kt.cr);
+        for (int bl = 0; bl < b.cl; ++bl) {
+            Eigen::Map<const RowMatXcd> t1_blk(t1.data() + static_cast<size_t>(bl) * d2 * kt.cr, 1, d2 * kt.cr);
+            rk.row(bl).noalias() = (k_mat * t1_blk.transpose()).transpose();
+        }
+        r_ov[static_cast<size_t>(k)] = std::move(rk);
+    }
+
+    std::vector<std::vector<cd_t>> vals_axes(n_ax, std::vector<cd_t>(static_cast<size_t>(n), cd_t(0.0, 0.0)));
+    RowMatXcd l_ov = RowMatXcd::Ones(1, 1);
+    for (int j = 0; j < n; ++j) {
+        const auto& b = psi_bra[static_cast<size_t>(j)];
+        const auto& kt = phi_ket[static_cast<size_t>(j)];
+        Eigen::Map<const RowMatXcd> b_mat(b.data.data(), b.cl, d2 * b.cr);
+        RowMatXcd lb = l_ov.transpose() * b_mat.conjugate();
+
+        for (size_t ax = 0; ax < n_ax; ++ax) {
+            const RowMatXcd& op_a = ops_axes[ax][static_cast<size_t>(j)];
+            RowMatXcd mid_op = RowMatXcd::Zero(b.cr, kt.cr);
+            for (int pb = 0; pb < d; ++pb) {
+                for (int pk = 0; pk < d; ++pk) {
+                    const cd_t av = op_a(pb, pk);
+                    if (std::norm(av) <= 1.0e-32) continue;
+                    for (int kl = 0; kl < kt.cl; ++kl) {
+                        for (int a = 0; a < d; ++a) {
+                            const cd_t* lb_ptr = &lb(kl, (pb * d + a) * b.cr);
+                            const cd_t* kt_ptr = &kt.data[((static_cast<size_t>(kl) * d + pk) * d + a) * kt.cr];
+                            Eigen::Map<const Eigen::RowVectorXcd> v_l(lb_ptr, b.cr);
+                            Eigen::Map<const Eigen::RowVectorXcd> v_k(kt_ptr, kt.cr);
+                            mid_op.noalias() += av * (v_l.transpose() * v_k);
+                        }
+                    }
+                }
+            }
+            vals_axes[ax][static_cast<size_t>(j)] = (mid_op.cwiseProduct(r_ov[static_cast<size_t>(j + 1)])).sum();
+        }
+
+        if (j < n - 1) {
+            RowMatXcd l_nxt = RowMatXcd::Zero(b.cr, kt.cr);
+            for (int kl = 0; kl < kt.cl; ++kl) {
+                Eigen::Map<const RowMatXcd> lb_blk(&lb(kl, 0), d2, b.cr);
+                Eigen::Map<const RowMatXcd> kt_blk(&kt.data[static_cast<size_t>(kl) * d2 * kt.cr], d2, kt.cr);
+                l_nxt.noalias() += lb_blk.transpose() * kt_blk;
+            }
+            l_ov = std::move(l_nxt);
+        }
+    }
+    return vals_axes;
+}
+
 }  // namespace detail_thermo
 
 // ============================================================================
@@ -2792,6 +2880,8 @@ inline MettsStepOutCpp run_metts_step_cpp(
 struct BarthelCorrelatorOutCpp {
     // Shape ((n_steps + 1), num_sites): entry (step_m, site_j) = G^W_{A_j, B_{r0}}(t_m; T)
     Eigen::MatrixXcd wightman_spacetime;
+    // Optional multi-axis target measurements (one ((n_steps + 1), num_sites) matrix per target axis alpha)
+    std::vector<Eigen::MatrixXcd> wightman_spacetime_axes;
     Eigen::VectorXd half_cut_entropies;
     Eigen::VectorXi max_bond_dims;
 };
@@ -2810,7 +2900,9 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
     int temp_orig_idx = 0,
     int progress_offset = 0,
     int progress_total = 0,
-    const std::string& phase_label = "barthel_realtime"
+    const std::string& phase_label = "barthel_realtime",
+    const std::vector<std::vector<RowMatXcd>>* multi_target_ops_xyz = nullptr,
+    int diag_axis_idx = 0
 ) {
     const int n = ham.num_sites;
     const int d = ham.d;
@@ -2842,11 +2934,24 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
 
     BarthelCorrelatorOutCpp out;
     out.wightman_spacetime = Eigen::MatrixXcd::Zero(n_steps + 1, n);
+    if (multi_target_ops_xyz != nullptr) {
+        out.wightman_spacetime_axes.assign(multi_target_ops_xyz->size(), Eigen::MatrixXcd::Zero(n_steps + 1, n));
+    }
     out.half_cut_entropies = Eigen::VectorXd::Zero(n_steps + 1);
     out.max_bond_dims = Eigen::VectorXi::Ones(n_steps + 1);
 
     // Measure exact t = 0 overlap directly on un-truncated |Phi(0)> before right-to-left chi_max canonicalization!
-    {
+    if (multi_target_ops_xyz != nullptr) {
+        const auto rows0 = detail_thermo::measure_multi_axes_sites_super_overlap_cpp(tfd_beta_state, phi, *multi_target_ops_xyz);
+        for (size_t ax = 0; ax < rows0.size(); ++ax) {
+            for (int j = 0; j < n; ++j) {
+                out.wightman_spacetime_axes[ax](0, j) = rows0[ax][static_cast<size_t>(j)];
+            }
+        }
+        if (static_cast<size_t>(diag_axis_idx) < rows0.size()) {
+            out.wightman_spacetime.row(0) = out.wightman_spacetime_axes[static_cast<size_t>(diag_axis_idx)].row(0);
+        }
+    } else {
         const auto row0 = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
         for (int j = 0; j < n; ++j) {
             out.wightman_spacetime(0, j) = row0[static_cast<size_t>(j)];
@@ -2907,9 +3012,21 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
 
         if (step > 0) {
             const double amp_scale = std::exp(log_phi_norm);
-            const auto row_vals = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
-            for (int j = 0; j < n; ++j) {
-                out.wightman_spacetime(step, j) = amp_scale * row_vals[static_cast<size_t>(j)];
+            if (multi_target_ops_xyz != nullptr) {
+                const auto rows_m = detail_thermo::measure_multi_axes_sites_super_overlap_cpp(tfd_beta_state, phi, *multi_target_ops_xyz);
+                for (size_t ax = 0; ax < rows_m.size(); ++ax) {
+                    for (int j = 0; j < n; ++j) {
+                        out.wightman_spacetime_axes[ax](step, j) = amp_scale * rows_m[ax][static_cast<size_t>(j)];
+                    }
+                }
+                if (static_cast<size_t>(diag_axis_idx) < rows_m.size()) {
+                    out.wightman_spacetime.row(step) = out.wightman_spacetime_axes[static_cast<size_t>(diag_axis_idx)].row(step);
+                }
+            } else {
+                const auto row_vals = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
+                for (int j = 0; j < n; ++j) {
+                    out.wightman_spacetime(step, j) = amp_scale * row_vals[static_cast<size_t>(j)];
+                }
             }
         }
         int mx_c = 1;
@@ -3028,7 +3145,13 @@ inline std::vector<BarthelCorrelatorOutCpp> evolve_barthel_batch_parallel_cpp(
             n_steps,
             chi_max,
             evolver,
-            false
+            false,
+            tk.temp_orig_idx,
+            0,
+            0,
+            "barthel_realtime",
+            &ops_xyz,
+            tk.axis_idx
         );
         const int done_now = live_cnt->fetch_add(n_steps, std::memory_order_acq_rel) + n_steps;
         if (run_h) {

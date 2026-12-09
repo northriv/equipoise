@@ -1126,9 +1126,23 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(d_cpp.backend_used, "cpp20_kamestm")
         self.assertLessEqual(int(np.max(d_cpp.max_bond_dim_used)), 32)
         self.assertLessEqual(int(np.max(d_py.max_bond_dim_used)), 32)
-        self.assertTrue(np.allclose(d_cpp.wightman_spacetime, ex_d.wightman_spacetime, atol=5e-3))
-        self.assertTrue(np.allclose(d_py.wightman_spacetime, ex_d.wightman_spacetime, atol=5e-3))
-        self.assertTrue(np.allclose(d_cpp.wightman_spacetime, d_py.wightman_spacetime, atol=5e-3))
+        err_cpp_ex = np.abs(d_cpp.wightman_spacetime - ex_d.wightman_spacetime)
+        err_py_ex = np.abs(d_py.wightman_spacetime - ex_d.wightman_spacetime)
+        err_cpp_py = np.abs(d_cpp.wightman_spacetime - d_py.wightman_spacetime)
+        idx_ce = np.unravel_index(int(np.argmax(err_cpp_ex)), err_cpp_ex.shape)
+        idx_cp = np.unravel_index(int(np.argmax(err_cpp_py)), err_cpp_py.shape)
+        self.assertLess(
+            float(err_cpp_ex[idx_ce]),
+            5e-3,
+            msg=f"max|cpp - exact|={float(err_cpp_ex[idx_ce]):.3e} at {idx_ce} "
+                f"(cpp={d_cpp.wightman_spacetime[idx_ce]}, ex={ex_d.wightman_spacetime[idx_ce]})",
+        )
+        self.assertLess(float(np.max(err_py_ex)), 5e-3)
+        self.assertLess(
+            float(err_cpp_py[idx_cp]),
+            5e-3,
+            msg=f"max|cpp - py|={float(err_cpp_py[idx_cp]):.3e} at {idx_cp}",
+        )
         self.assertTrue(np.allclose(d_cpp.nmr_inv_t1_s_inv, ex_d.nmr_inv_t1_s_inv, rtol=5e-3))
 
         shot_done = Snapshot(Root()["active"])
@@ -1160,6 +1174,84 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertFalse(th_p.is_alive())
         self.assertTrue(bool(stopped_ok))
         self.assertEqual(Snapshot(Root()["active"]).status, "stopped")
+
+    def test_cpp20_full_3x3_off_diagonal_dynamics_and_d4_multilevel_cef_parity(self) -> None:
+        from equipoise import (
+            LocalMultipletExpansion,
+            SpinModelSpec,
+            run_finite_t_spin_dynamics,
+            solve_single_ion,
+        )
+
+        # 1. C++20 vs Python exact bit-level parity on 3x3 off-diagonal S_{ab}(q, w; T) & tensorial NMR 1/T1
+        sp_dm = SpinModelSpec(
+            family="heisenberg_xyz_chain",
+            l1=4,
+            bc_x="open",
+            Jx=1.2,
+            Jy=0.7,
+            Jz=1.5,
+            Dm=(0.35, -0.25, 0.55),
+            hz=0.4,
+            hx=0.3,
+        )
+        a_hf = np.array([[2.2, 0.9, 0.4], [0.9, 1.8, -0.3], [0.4, -0.3, 2.5]], dtype=np.float64)
+        w_grid = np.linspace(-8.0, 8.0, 121)
+        dc = run_finite_t_spin_dynamics(
+            sp_dm,
+            [20.0, 8.0],
+            method="barthel_tfd",
+            omegas_meV=w_grid,
+            t_max_meV_inv=2.4,
+            dt_meV_inv=0.08,
+            chi_cool=20,
+            chi_dyn=24,
+            source_sites="all",
+            nmr_isotope="63Cu",
+            hyperfine_T_per_muB=a_hf,
+            field_direction=(0.5, 0.3, 0.81240384),
+            use_cpp=True,
+        )
+        dp = run_finite_t_spin_dynamics(
+            sp_dm,
+            [20.0, 8.0],
+            method="barthel_tfd",
+            omegas_meV=w_grid,
+            t_max_meV_inv=2.4,
+            dt_meV_inv=0.08,
+            chi_cool=20,
+            chi_dyn=24,
+            source_sites="all",
+            nmr_isotope="63Cu",
+            hyperfine_T_per_muB=a_hf,
+            field_direction=(0.5, 0.3, 0.81240384),
+            use_cpp=False,
+        )
+        self.assertEqual(dc.backend_used, "cpp20_kamestm")
+        self.assertEqual(dp.backend_used, "python")
+        self.assertTrue(np.allclose(dc.sqw_tensor, dp.sqw_tensor, atol=1.0e-10))
+        self.assertTrue(np.allclose(dc.nmr_inv_t1_s_inv, dp.nmr_inv_t1_s_inv, rtol=1.0e-10))
+        self.assertGreater(float(np.max(np.abs(dc.nmr_off_diagonal_t1_contribution_s_inv))), 50.0)
+
+        # 2. C++20 vs Python parity on d_keep = 4 multi-level Yb3+ CEF Purification & 5-basis MUB METTS
+        ion = solve_single_ion(
+            {"shell": "4f13", "crystal_field": {"B40": 0.015, "B44": 0.075, "B20": -0.35}}
+        )
+        lme = LocalMultipletExpansion.from_angular_momentum_exchange(
+            ion, keep=4, num_sites=3, bonds=[(0, 1, "nn"), (1, 2, "nn")], bond_j_tensors_meV={"nn": 0.25}
+        )
+        pc = lme.solve([40.0, 15.0], method="purification", chi_max=20, use_cpp=True)
+        pp = lme.solve([40.0, 15.0], method="purification", chi_max=20, use_cpp=False)
+        self.assertEqual(pc.backend_used, "cpp20_kamestm")
+        self.assertEqual(pp.backend_used, "python")
+        self.assertTrue(np.allclose(pc.internal_energy_per_site_meV, pp.internal_energy_per_site_meV, atol=1.0e-9))
+        self.assertTrue(np.allclose(pc.chi_iso_emu_per_mol, pp.chi_iso_emu_per_mol, atol=1.0e-9))
+
+        mc = lme.solve([30.0], method="metts", chi_max=12, n_samples=8, metts_n_warmup=2, seed=23, use_cpp=True)
+        mp = lme.solve([30.0], method="metts", chi_max=12, n_samples=8, metts_n_warmup=2, seed=23, use_cpp=False)
+        self.assertEqual(mc.backend_used, "cpp20_kamestm")
+        self.assertTrue(np.allclose(mc.internal_energy_per_site_meV, mp.internal_energy_per_site_meV, atol=1.0e-9))
+        self.assertTrue(np.allclose(mc.chi_iso_emu_per_mol, mp.chi_iso_emu_per_mol, atol=1.0e-9))
 
 
 if __name__ == "__main__":

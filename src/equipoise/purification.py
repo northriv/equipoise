@@ -519,7 +519,7 @@ def _resolve_g_and_vv(
 
 
 def _extract_purification_hamiltonian(
-    spec: SpinModelSpec,
+    spec: Any,
     *,
     energy_scale_meV: float,
     g_tensor_override: np.ndarray | None = None,
@@ -528,6 +528,15 @@ def _extract_purification_hamiltonian(
     physical_frame: UnitaryFrame | str | None = None,
     extra_field_cubic_T: Sequence[float] | None = None,
 ) -> _ExtractedPhysicalHamiltonian:
+    if hasattr(spec, "to_extracted_purification_hamiltonian"):
+        return spec.to_extracted_purification_hamiltonian(
+            energy_scale_meV=energy_scale_meV,
+            g_tensor_override=g_tensor_override,
+            van_vleck_chi_override=van_vleck_chi_override,
+            include_metadata_van_vleck=include_metadata_van_vleck,
+            physical_frame=physical_frame,
+            extra_field_cubic_T=extra_field_cubic_T,
+        )
     g_mat, vv_molar, mu_vv_site = _resolve_g_and_vv(
         spec,
         g_tensor_override=g_tensor_override,
@@ -1858,8 +1867,10 @@ def _cool_single_trajectory(
     return out_d
 
 
-def _spec_is_time_reversal_symmetric(spec: SpinModelSpec) -> bool:
+def _spec_is_time_reversal_symmetric(spec: Any) -> bool:
     """Returns `True` when `H_0` has zero external magnetic / chiral fields (`<M(-dB)> == -<M(+dB)>` identically)."""
+    if hasattr(spec, "is_time_reversal_symmetric"):
+        return bool(spec.is_time_reversal_symmetric())
     for fld in ("h111", "kappa", "hz", "hx", "hx_toric", "hz_toric"):
         val = getattr(spec, fld, None)
         if val is not None and abs(float(val)) > 1.0e-15:
@@ -1875,7 +1886,7 @@ def _spec_is_time_reversal_symmetric(spec: SpinModelSpec) -> bool:
 
 
 def run_purification_thermodynamics(
-    spec: SpinModelSpec | Mapping[str, Any],
+    spec: Any,
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     chi_max: int = 24,
@@ -1910,14 +1921,16 @@ def run_purification_thermodynamics(
       differentiation on all 3 axes).
     """
     t0 = time.perf_counter()
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
+    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps_in.size == 0 or np.any(temps_in <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
         e_unit = str(sp.metadata["energy_unit"])
     else:
         e_unit = "meV"
@@ -1940,7 +1953,7 @@ def run_purification_thermodynamics(
         if ev_low.startswith("tebd") and not ext0.is_nearest_neighbor_1d:
             raise ValueError(
                 f"TEBD requires nearest-neighbor 1D interactions; use evolver='hybrid_w1_tdvp2', "
-                f"'w1_mpo', 'tdvp2', or 'auto' for {sp.family!r} / periodic / framed models."
+                f"'w1_mpo', 'tdvp2', or 'auto' for {fam_label!r} / periodic / framed models."
             )
         ev_used = ev_low
     else:
@@ -2072,7 +2085,7 @@ def run_purification_thermodynamics(
 
     with scoped_solver_run(
         action="run_purification_thermodynamics",
-        family=sp.family,
+        family=fam_label,
         solver="purification",
     ) as (run_node, is_top):
         if is_top:

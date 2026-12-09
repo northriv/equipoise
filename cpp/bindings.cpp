@@ -3569,6 +3569,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             for (const auto& r : res_vec) {
                 py::dict d;
                 d["wightman_spacetime"] = r.wightman_spacetime;
+                py::list ax_list;
+                for (const auto& m_ax : r.wightman_spacetime_axes) {
+                    ax_list.append(m_ax);
+                }
+                d["wightman_spacetime_axes"] = std::move(ax_list);
                 d["half_cut_entropies"] = r.half_cut_entropies;
                 d["max_bond_dims"] = r.max_bond_dims;
                 out_list.append(std::move(d));

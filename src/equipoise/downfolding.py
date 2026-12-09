@@ -1568,6 +1568,23 @@ def _execute_observe_stage(
 
         if lme_model is not None:
             dyn_cfg_lme = dict(obs_cfg.get("dynamics", {}) or {})
+            pu_cfg_lme = dict(obs_cfg.get("purification", {}) or {})
+            mt_cfg_lme = dict(obs_cfg.get("metts", {}) or {})
+            ft_cfg_lme = dict(obs_cfg.get("ftlm", {}) or {})
+            if "thermo_method" in obs_cfg and obs_cfg["thermo_method"] is not None:
+                lme_m = str(obs_cfg["thermo_method"])
+            elif "purification" in obs_cfg and obs_cfg["purification"] is not None:
+                lme_m = "purification"
+            elif "metts" in obs_cfg and obs_cfg["metts"] is not None:
+                lme_m = "metts"
+            else:
+                lme_m = "auto"
+            chi_lme = int(
+                pu_cfg_lme.get(
+                    "chi_max",
+                    mt_cfg_lme.get("chi_max", obs_cfg.get("thermo_chi_max", 24)),
+                )
+            )
             iso_lme = (
                 str(dyn_cfg_lme.get("nmr_isotope", nmr_cfg_peek.get("isotope", "35Cl")))
                 if (want_nmr_t1 or "nmr_isotope" in dyn_cfg_lme)
@@ -1581,10 +1598,24 @@ def _execute_observe_stage(
                 b_dir_lme = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             lme_solved = lme_model.solve(
                 temps_arr,
-                method=str(obs_cfg.get("thermo_method", "auto")),
+                method=lme_m,
+                chi_max=chi_lme,
+                ancilla_gauge=str(pu_cfg_lme.get("ancilla_gauge", obs_cfg.get("ancilla_gauge", "hauschild_u4"))),
+                evolver=str(pu_cfg_lme.get("evolver", mt_cfg_lme.get("evolver", "auto"))),
+                dbeta_max=pu_cfg_lme.get("dbeta_max", mt_cfg_lme.get("dbeta_max", None)),
+                krylov_dim=int(ft_cfg_lme.get("n_krylov", 40)),
+                n_samples=int(mt_cfg_lme.get("n_samples", ft_cfg_lme.get("n_samples", 16))),
+                metts_n_warmup=int(mt_cfg_lme.get("n_warmup", 4)),
+                seed=int(mt_cfg_lme.get("seed", ft_cfg_lme.get("seed", 42))),
                 unkept_cef_thermal_mode=str(obs_cfg.get("unkept_cef_thermal_mode", "residual_vv_only")),
                 strict=strict,
                 compute_dynamics=want_dyn,
+                dynamics_method=str(dyn_cfg_lme.get("method", "auto")),
+                chi_cool=int(dyn_cfg_lme.get("chi_cool", chi_lme)),
+                chi_dyn=int(dyn_cfg_lme.get("chi_dyn", max(24, chi_lme))),
+                t_max_meV_inv=float(dyn_cfg_lme.get("t_max_meV_inv", 6.0)),
+                dt_meV_inv=float(dyn_cfg_lme.get("dt_meV_inv", 0.08)),
+                source_sites=dyn_cfg_lme.get("source_sites", "auto"),
                 q_vectors=dyn_cfg_lme.get("q_vectors", None),
                 omegas_meV=dyn_cfg_lme.get("omegas_meV", None),
                 eta_broadening_meV=dyn_cfg_lme.get("eta_broadening_meV", None),
@@ -1593,6 +1624,8 @@ def _execute_observe_stage(
                 hyperfine_T_per_muB=dyn_cfg_lme.get("hyperfine_T_per_muB", nmr_cfg_peek.get("hyperfine_T_per_muB", None)),
                 field_direction=b_dir_lme,
                 larmor_freq_MHz=float(dyn_cfg_lme.get("larmor_freq_MHz", nmr_cfg_peek.get("larmor_freq_MHz", 0.0))),
+                use_off_diagonal_correlations=bool(dyn_cfg_lme.get("use_off_diagonal_correlations", True)),
+                use_cpp=bool(obs_cfg.get("use_cpp", True)),
             )
             thermo_res = lme_solved
             obs_out["thermodynamics"] = lme_solved.to_summary_dict()
@@ -1659,12 +1692,21 @@ def _execute_observe_stage(
                     offdiag_mixing_meV=lme_model.offdiag_mixing_meV,
                     degeneracy_tol_meV=lme_model.degeneracy_tol_meV,
                 )
-                rb_lme = lme_b.solve(np.asarray([t_mh], dtype=np.float64))
+                rb_lme = lme_b.solve(
+                    np.asarray([t_mh], dtype=np.float64),
+                    method=str(obs_cfg.get("thermo_method", "auto")),
+                    chi_max=int(obs_cfg.get("thermo_chi_max", 24)),
+                    use_cpp=bool(obs_cfg.get("use_cpp", True)),
+                )
                 if not rb_lme.is_exact:
                     is_exact_obs = False
-                # Add ONLY unkept (n >= d_keep) residual Van Vleck induced moment (0 when d_keep == D_ion!)
-                vv_ion_unkept = rb_lme.chi_unkept_residual_vv_emu_per_mol[0] / CHI_ION_MEV_TO_EMU_PER_MOL
-                mv_tot = rb_lme.magnetization_per_site_muB[0] + vv_ion_unkept @ (MUB_MEV_PER_T * b_vec_cur)
+                # Notice: rb_lme.magnetization_per_site_muB already includes unkept residual VV moment when
+                # solved via _solve_mps_multilevel; only add vv_ion_unkept when method_used is exact/ftlm!
+                if rb_lme.method_used in ("multilevel_purification", "multilevel_metts"):
+                    mv_tot = rb_lme.magnetization_per_site_muB[0]
+                else:
+                    vv_ion_unkept = rb_lme.chi_unkept_residual_vv_emu_per_mol[0] / CHI_ION_MEV_TO_EMU_PER_MOL
+                    mv_tot = rb_lme.magnetization_per_site_muB[0] + vv_ion_unkept @ (MUB_MEV_PER_T * b_vec_cur)
                 m_vecs_muB_lme.append([float(mv_tot[0]), float(mv_tot[1]), float(mv_tot[2])])
                 m_proj_muB_lme.append(float(np.dot(mv_tot, u_dir)))
             obs_out["magnetization_vs_field"] = {
@@ -1919,7 +1961,7 @@ def _execute_observe_stage(
     if lme_solved is not None and want_dyn:
         dyn_res = lme_solved
         obs_out["dynamics"] = {
-            "method_used": lme_solved.method_used,
+            "method_used": lme_solved.dynamics_method_used or lme_solved.method_used,
             "is_exact": lme_solved.is_exact,
             "d_keep": lme_solved.d_keep,
             "num_sites": lme_solved.num_sites,
@@ -1927,6 +1969,7 @@ def _execute_observe_stage(
             "omegas_meV": lme_solved.omegas_meV.tolist() if lme_solved.omegas_meV is not None else [],
             "q_vectors": lme_solved.q_vectors.tolist() if lme_solved.q_vectors is not None else [],
             "sqw_total": lme_solved.sqw_total.tolist() if lme_solved.sqw_total is not None else [],
+            "has_full_3x3_sqw_tensor": lme_solved.sqw_tensor is not None,
             "zeroth_moment_sum_rule_rel_error": lme_solved.zeroth_moment_sum_rule_rel_error,
             "kms_detailed_balance_rel_error": lme_solved.kms_detailed_balance_rel_error,
         }
@@ -1938,6 +1981,14 @@ def _execute_observe_stage(
                 if lme_solved.nmr_inv_t1_T_s_inv_K_inv is not None
                 else None
             )
+            if lme_solved.nmr_inv_t1_diagonal_only_s_inv is not None:
+                obs_out["nmr"]["inv_t1_diagonal_only_vs_T_s_inv"] = (
+                    lme_solved.nmr_inv_t1_diagonal_only_s_inv.tolist()
+                )
+            if lme_solved.nmr_off_diagonal_t1_contribution_s_inv is not None:
+                obs_out["nmr"]["inv_t1_off_diagonal_contribution_vs_T_s_inv"] = (
+                    lme_solved.nmr_off_diagonal_t1_contribution_s_inv.tolist()
+                )
     elif want_dyn and lat_spec is None and lme_model is None:
         dyn_cfg_ion = dict(obs_cfg.get("dynamics", {}) or {})
         t_ion_dyn = (

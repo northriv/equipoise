@@ -82,42 +82,73 @@ except Exception:  # pragma: no cover - pure-Python fallback
 # ============================================================================
 
 
+def _is_odd_prime(n: int) -> bool:
+    if n < 3 or (n % 2) == 0:
+        return False
+    r = int(math.isqrt(n))
+    for f in range(3, r + 1, 2):
+        if (n % f) == 0:
+            return False
+    return True
+
+
 def _local_collapse_bases(d: int) -> Tuple[np.ndarray, ...]:
     """
-    Returns a tuple of `d x d` unitary matrices `B` whose columns `B[:, m]` form complete
-    orthonormal single-site collapse bases (`B^dag B = I_d`).
+    Returns a tuple of `d x d` unitary matrices `B` whose columns `B[:, m]` form exact
+    Mutually Unbiased Bases (MUBs, `B^dag B = I_d` and `|<b_m | b'_{m'}>|^2 == 1 / d`
+    identically for every distinct pair of bases!) for arbitrary local Hilbert dimension `d >= 2`:
+      - `d == 2`: complete `d + 1 = 3` Pauli MUBs (`Z, X, Y`),
+      - `d == 4`: complete `d + 1 = 5` two-qubit stabilizer MUBs (`I_4`, `H (x) H`,
+        `(S H) (x) (S H)`, `(I (x) S) CZ (H (x) H)`, `(S (x) I) CZ (H (x) H)`),
+      - odd prime `d >= 3` (`d in {3, 5, 7, 11, ...}`): complete `d + 1` Wootters-Fields
+        Weyl-Heisenberg MUBs (`I_d` plus `d` quadratic-phase Fourier bases
+        `d^{-1/2} exp(2 pi i (a s^2 + s m) / d)` for `a = 0 .. d - 1`),
+      - composite even/odd `d >= 6` (`d = 6, 8, 9, 10, ...`): 3 exact Landsberg-Schaar
+        quadratic Gauss-sum MUBs (`I_d`, DFT `F_d`, and chirped DFT `G_d`).
     """
+    if d < 2:
+        return (np.eye(max(1, int(d)), dtype=np.complex128),)
     if d == 2:
         rt2 = 1.0 / math.sqrt(2.0)
         b_z = np.eye(2, dtype=np.complex128)
         b_x = np.array([[rt2, rt2], [rt2, -rt2]], dtype=np.complex128)
         b_y = np.array([[rt2, rt2], [1.0j * rt2, -1.0j * rt2]], dtype=np.complex128)
         return (b_z, b_x, b_y)
-    if d == 3:
-        # Complete set of d + 1 = 4 Wootters-Fields Weyl-Heisenberg Mutually Unbiased Bases (MUBs)
-        # in prime dimension d = 3: for every pair a != b and every m, m' in {0, 1, 2},
-        # |<(B_a)_m | (B_b)_{m'}>|^2 == 1/3 identically, preventing |Sz = 0> autocorrelation trapping!
-        om = complex(math.cos(2.0 * math.pi / 3.0), math.sin(2.0 * math.pi / 3.0))
-        inv_rt3 = 1.0 / math.sqrt(3.0)
-        b0 = np.eye(3, dtype=np.complex128)
-        b1 = np.array(
-            [[(om ** (s * m)) * inv_rt3 for m in range(3)] for s in range(3)],
-            dtype=np.complex128,
-        )
-        b2 = np.array(
-            [[(om ** (s * s + s * m)) * inv_rt3 for m in range(3)] for s in range(3)],
-            dtype=np.complex128,
-        )
-        b3 = np.array(
-            [[(om ** (2 * s * s + s * m)) * inv_rt3 for m in range(3)] for s in range(3)],
-            dtype=np.complex128,
-        )
-        return (b0, b1, b2, b3)
-    # Generic d: computational basis + DFT Fourier basis
+    if d == 4:
+        rt2 = 1.0 / math.sqrt(2.0)
+        h1 = np.array([[rt2, rt2], [rt2, -rt2]], dtype=np.complex128)
+        s1 = np.array([[1.0, 0.0], [0.0, 1.0j]], dtype=np.complex128)
+        i2 = np.eye(2, dtype=np.complex128)
+        cz = np.diag(np.array([1.0, 1.0, 1.0, -1.0], dtype=np.complex128))
+        hh = np.kron(h1, h1)
+        b0 = np.eye(4, dtype=np.complex128)
+        b1 = hh
+        b2 = np.kron(s1 @ h1, s1 @ h1)
+        b3 = np.kron(i2, s1) @ cz @ hh
+        b4 = np.kron(s1, i2) @ cz @ hh
+        return (b0, b1, b2, b3, b4)
+    if _is_odd_prime(d):
+        inv_rtd = 1.0 / math.sqrt(float(d))
+        s_idx = np.arange(d, dtype=np.int64)[:, None]
+        m_idx = np.arange(d, dtype=np.int64)[None, :]
+        bases_p: List[np.ndarray] = [np.eye(d, dtype=np.complex128)]
+        for a in range(d):
+            phase = (2.0 * math.pi / float(d)) * ((a * (s_idx * s_idx) + s_idx * m_idx) % d)
+            bases_p.append(inv_rtd * np.exp(1.0j * phase))
+        return tuple(bases_p)
+
+    # General composite d >= 6 (even or odd): 3 exact quadratic Gauss-sum MUBs (|<b | b'>|^2 == 1/d)
+    inv_rtd = 1.0 / math.sqrt(float(d))
     b_id = np.eye(d, dtype=np.complex128)
     idx = np.arange(d, dtype=np.float64)
-    b_ft = np.exp(2.0j * math.pi * np.outer(idx, idx) / float(d)) / math.sqrt(float(d))
-    return (b_id, b_ft)
+    sm_grid = np.outer(idx, idx)
+    b_ft = inv_rtd * np.exp((2.0j * math.pi / float(d)) * sm_grid)
+    s_sq = (idx * idx)[:, None]
+    if (d % 2) == 0:
+        b_chirp = inv_rtd * np.exp((1.0j * math.pi / float(d)) * (s_sq + 2.0 * sm_grid))
+    else:
+        b_chirp = inv_rtd * np.exp((2.0j * math.pi / float(d)) * (s_sq + sm_grid))
+    return (b_id, b_ft, b_chirp)
 
 
 def _cps_vectors_to_mps(site_kets: Sequence[np.ndarray]) -> List[np.ndarray]:
@@ -630,7 +661,7 @@ class METTSResult:
 
 
 def run_metts_thermodynamics(
-    spec: SpinModelSpec | Mapping[str, Any],
+    spec: Any,
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     chi_max: int = 16,
@@ -654,7 +685,9 @@ def run_metts_thermodynamics(
     with Block-Jackknife 1-sigma statistical uncertainties.
     """
     t0 = time.perf_counter()
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
+    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
@@ -663,7 +696,7 @@ def run_metts_thermodynamics(
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
         e_unit = str(sp.metadata["energy_unit"])
     else:
         e_unit = "meV"
@@ -686,7 +719,7 @@ def run_metts_thermodynamics(
         ev_used = "tebd" if ext0.is_nearest_neighbor_1d else "hybrid_w1_tdvp2"
     elif ev_low in ("tebd", "tebd2", "w1_mpo", "tdvp2", "hybrid_w1_tdvp2"):
         if ev_low.startswith("tebd") and not ext0.is_nearest_neighbor_1d:
-            raise ValueError(f"TEBD requires nearest-neighbor 1D interactions (got {sp.family!r}).")
+            raise ValueError(f"TEBD requires nearest-neighbor 1D interactions (got {fam_label!r}).")
         ev_used = ev_low
     else:
         raise ValueError(f"Unknown evolver {evolver!r}.")
@@ -730,7 +763,7 @@ def run_metts_thermodynamics(
 
     with scoped_solver_run(
         action="run_metts_thermodynamics",
-        family=sp.family,
+        family=fam_label,
         solver="metts",
     ) as (run_node, is_top):
         if is_top:
@@ -1065,7 +1098,7 @@ def run_metts_thermodynamics(
 
 
 def compare_purification_and_metts(
-    spec: SpinModelSpec | Mapping[str, Any],
+    spec: Any,
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     purification_chi_max: int = 20,
@@ -1085,7 +1118,9 @@ def compare_purification_and_metts(
     """
     from .ftlm import run_ftlm_thermodynamics
 
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
+    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
 
     pu: PurificationResult = run_purification_thermodynamics(
@@ -1108,12 +1143,16 @@ def compare_purification_and_metts(
         seed=seed,
     )
 
-    dim_full = (3 ** sp.resolved_n_sites()) if sp.is_spin1 else (1 << min(30, sp.P))
     exact_ref = None
-    if (sp.is_spin1 and sp.resolved_n_sites() <= 6) or (not sp.is_spin1 and sp.P <= 10 and dim_full <= 1024):
-        exact_ref = run_ftlm_thermodynamics(
-            sp, temps, method="exact_full", compute_susceptibility=compute_susceptibility
-        )
+    if is_custom_lme:
+        if int(getattr(sp, "lattice_hilbert_dim", 10 ** 9)) <= 1024 and hasattr(sp, "solve"):
+            exact_ref = sp.solve(temps, method="exact_lehmann", include_residual_van_vleck=True)
+    else:
+        dim_full = (3 ** sp.resolved_n_sites()) if sp.is_spin1 else (1 << min(30, sp.P))
+        if (sp.is_spin1 and sp.resolved_n_sites() <= 6) or (not sp.is_spin1 and sp.P <= 10 and dim_full <= 1024):
+            exact_ref = run_ftlm_thermodynamics(
+                sp, temps, method="exact_full", compute_susceptibility=compute_susceptibility
+            )
 
     per_temp: List[Dict[str, Any]] = []
     for idx, t_k in enumerate(temps):
@@ -1147,7 +1186,7 @@ def compare_purification_and_metts(
         per_temp.append(row)
 
     return {
-        "family": sp.family,
+        "family": fam_label,
         "num_sites": pu.num_sites,
         "purification_wall_time_s": float(pu.wall_time_s),
         "metts_wall_time_s": float(mt.wall_time_s),

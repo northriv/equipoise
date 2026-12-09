@@ -60,6 +60,14 @@ from .downfolding import (
     _solve_closed_or_open_tm_sector,
     build_octahedral_hopping_matrix,
 )
+from .frames import IdentityFrame
+from .metts import run_metts_thermodynamics
+from .purification import (
+    _ExtractedPhysicalHamiltonian,
+    _build_general_fsa_mpo,
+    _check_one_body_sum_commutes,
+    run_purification_thermodynamics,
+)
 from .sectors import _reorth_lanczos_basis_and_ritz
 from .single_ion import (
     ProjectionRefusalError,
@@ -72,12 +80,18 @@ from .single_ion import (
     _fermion_create_sign_and_state,
     solve_single_ion,
 )
+from .spin1 import LocalHilbertSpace
 from .stm import scoped_solver_run, stm_check_stopped
-from .thermo_dynamics import _compute_si_moriya_nmr_t1
+from .thermo_dynamics import (
+    _compute_si_moriya_nmr_t1,
+    _project_hermitian_3x3_psd,
+    run_finite_t_spin_dynamics,
+)
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
     MEV_TO_K,
+    MEV_TO_MHZ,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
@@ -615,24 +629,34 @@ class MultiLevelCEFLatticeResult:
     specific_heat_err_J_per_mol_K: np.ndarray
     chi_iso_err_emu_per_mol: np.ndarray
     krylov_truncation_rel_audit: float
-    # Momentum- & frequency-resolved dynamical magnetic response S_{aa}(q, omega; T)
+    # Momentum- & frequency-resolved dynamical magnetic response S_{ab}(q, omega; T)
     q_vectors: np.ndarray | None = None
     omegas_meV: np.ndarray | None = None
     eta_broadening_meV: float = 0.0
     sqw_components: np.ndarray | None = None  # (n_T, 3, n_q, n_omega)
     sqw_total: np.ndarray | None = None  # (n_T, n_q, n_omega)
     chi_imag_components: np.ndarray | None = None  # (n_T, 3, n_q, n_omega)
+    sqw_tensor: np.ndarray | None = None  # (n_T, 3, 3, n_q, n_omega) complex128 Hermitian PSD
+    chi_imag_tensor: np.ndarray | None = None  # (n_T, 3, 3, n_q, n_omega) complex128
     zeroth_moment_sum_rule_rel_error: float = 0.0
     kms_detailed_balance_rel_error: float = 0.0
-    # Optional direct SI Moriya NMR 1 / T_1(T) [s^-1]
+    # Optional direct SI Moriya NMR 1 / T_1(T) [s^-1] (full 3x3 tensor + off-diagonal audit)
     nmr_isotope: str | None = None
     nmr_inv_t1_s_inv: np.ndarray | None = None
     nmr_inv_t1_T_s_inv_K_inv: np.ndarray | None = None
+    nmr_inv_t1_diagonal_only_s_inv: np.ndarray | None = None
+    nmr_off_diagonal_t1_contribution_s_inv: np.ndarray | None = None
+    # Optional MPS Purification / METTS entanglement & bond-dimension diagnostics
+    half_cut_entropies: np.ndarray | None = None
+    max_bond_dims_used: np.ndarray | None = None
+    dynamics_method_used: str | None = None
+    backend_used: str = "python"
     elapsed_s: float = 0.0
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "method_used": self.method_used,
+            "backend_used": self.backend_used,
             "is_exact": self.is_exact,
             "shell": self.shell,
             "num_sites": self.num_sites,
@@ -642,10 +666,14 @@ class MultiLevelCEFLatticeResult:
             "unkept_cef_thermal_mode": self.unkept_cef_thermal_mode,
             "cef_cutoff_audit": self.cef_cutoff_audit.to_dict(),
             "temperatures_K": self.temperatures_K.tolist(),
-            "free_energy_per_site_meV": self.free_energy_per_site_meV.tolist(),
+            "free_energy_per_site_meV": [
+                None if math.isnan(float(x)) else float(x) for x in self.free_energy_per_site_meV
+            ],
             "internal_energy_per_site_meV": self.internal_energy_per_site_meV.tolist(),
             "specific_heat_J_per_mol_K": self.specific_heat_J_per_mol_K.tolist(),
-            "entropy_J_per_mol_K": self.entropy_J_per_mol_K.tolist(),
+            "entropy_J_per_mol_K": [
+                None if math.isnan(float(x)) else float(x) for x in self.entropy_J_per_mol_K
+            ],
             "magnetization_per_site_muB": self.magnetization_per_site_muB.tolist(),
             "chi_retained_iso_emu_per_mol": (
                 np.trace(self.chi_retained_lattice_emu_per_mol, axis1=1, axis2=2) / 3.0
@@ -663,8 +691,15 @@ class MultiLevelCEFLatticeResult:
             "krylov_truncation_rel_audit": self.krylov_truncation_rel_audit,
             "zeroth_moment_sum_rule_rel_error": self.zeroth_moment_sum_rule_rel_error,
             "kms_detailed_balance_rel_error": self.kms_detailed_balance_rel_error,
+            "has_full_3x3_sqw_tensor": self.sqw_tensor is not None,
             "elapsed_s": round(self.elapsed_s, 4),
         }
+        if self.dynamics_method_used is not None:
+            out["dynamics_method_used"] = self.dynamics_method_used
+        if self.half_cut_entropies is not None:
+            out["half_cut_entropies"] = self.half_cut_entropies.tolist()
+        if self.max_bond_dims_used is not None:
+            out["max_bond_dims_used"] = self.max_bond_dims_used.tolist()
         if self.nmr_inv_t1_s_inv is not None:
             out["nmr_t1"] = {
                 "isotope": self.nmr_isotope,
@@ -672,6 +707,16 @@ class MultiLevelCEFLatticeResult:
                 "inv_t1_T_s_inv_K_inv": (
                     self.nmr_inv_t1_T_s_inv_K_inv.tolist()
                     if self.nmr_inv_t1_T_s_inv_K_inv is not None
+                    else None
+                ),
+                "inv_t1_diagonal_only_s_inv": (
+                    self.nmr_inv_t1_diagonal_only_s_inv.tolist()
+                    if self.nmr_inv_t1_diagonal_only_s_inv is not None
+                    else None
+                ),
+                "off_diagonal_contribution_s_inv": (
+                    self.nmr_off_diagonal_t1_contribution_s_inv.tolist()
+                    if self.nmr_off_diagonal_t1_contribution_s_inv is not None
                     else None
                 ),
             }
@@ -794,8 +839,186 @@ class LocalMultipletExpansion:
                 self.site_positions = self.site_positions[:, None]
 
     @property
+    def family(self) -> str:
+        return "multilevel_cef"
+
+    @property
     def lattice_hilbert_dim(self) -> int:
         return int(self.d_keep ** self.num_sites)
+
+    def is_time_reversal_symmetric(self) -> bool:
+        """Returns `True` when both lattice `applied_field_cubic_T` and single-ion `b_ext_T` vanish."""
+        if float(np.linalg.norm(self.applied_field_cubic_T)) > 1.0e-15:
+            return False
+        b_ion = getattr(self.ion_result.spec, "b_ext_T", (0.0, 0.0, 0.0))
+        if b_ion is not None and float(np.linalg.norm(np.asarray(b_ion, dtype=np.float64))) > 1.0e-15:
+            return False
+        return True
+
+    def extract_lattice_geometry(self) -> Tuple[np.ndarray, np.ndarray, Tuple[int, ...]]:
+        """Returns `(positions, default_q_vectors, auto_source_sites)` for `thermo_dynamics`."""
+        pos = self.site_positions.copy()
+        n_s = self.num_sites
+        if pos.shape[1] == 1:
+            has_wrap = n_s >= 3 and any(abs(u - v) == n_s - 1 for u, v, _ in self.bonds)
+            deg = [0] * n_s
+            for u, v, _ in self.bonds:
+                deg[u] += 1
+                deg[v] += 1
+            is_uniform_ring = has_wrap and all(d_i == deg[0] for d_i in deg)
+            nq = n_s if (is_uniform_ring and n_s >= 4) else max(n_s, 16)
+            m_g = np.arange(nq, dtype=np.float64)
+            q1 = 2.0 * math.pi * m_g / float(nq)
+            q1 = np.where(q1 > math.pi + 1.0e-12, q1 - 2.0 * math.pi, q1)
+            q_def = q1.reshape(nq, 1)
+            if is_uniform_ring:
+                srcs = (0,)
+            elif n_s <= 6:
+                srcs = tuple(range(n_s))
+            else:
+                srcs = (n_s // 2 - 1, n_s // 2) if (n_s % 2 == 0) else (n_s // 2,)
+            return pos, q_def, srcs
+
+        q_def_nd = np.zeros((1, pos.shape[1]), dtype=np.float64)
+        srcs_nd = tuple(range(n_s)) if n_s <= 6 else (n_s // 2,)
+        return pos, q_def_nd, srcs_nd
+
+    def to_extracted_purification_hamiltonian(
+        self,
+        *,
+        energy_scale_meV: float = 1.0,
+        g_tensor_override: np.ndarray | None = None,
+        van_vleck_chi_override: np.ndarray | None = None,
+        include_metadata_van_vleck: bool = True,
+        physical_frame: Any = None,
+        extra_field_cubic_T: Sequence[float] | None = None,
+    ) -> _ExtractedPhysicalHamiltonian:
+        """
+        Builds `_ExtractedPhysicalHamiltonian` for arbitrary `d_keep >= 2` multi-level CEF + exchange
+        lattices, enabling `run_purification_thermodynamics`, `run_metts_thermodynamics`, and
+        `run_finite_t_spin_dynamics` (`method="barthel_tfd"`) in both Python and C++20 `equipoise_cpp`:
+          - Splits 1-site and 2-site traces into `const_shift_meV` so `Tr(H) / d_keep^N == const_shift_meV`
+            identically at `beta = 0` (`T -> inf`).
+          - Populates `van_vleck_chi_emu_per_mol` ONLY with the unkept (`m < d_keep <-> n >= d_keep`)
+            residual Van Vleck tensor (exact `0` when `d_keep == D_ion` or `include_metadata_van_vleck=False`),
+            guaranteeing zero `chi_VV` double-counting!
+        """
+        if physical_frame is not None and not isinstance(physical_frame, IdentityFrame):
+            if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
+                raise ValueError(
+                    "Qubit physical UnitaryFrame is not applicable to multi-level CEF LocalMultipletExpansion."
+                )
+        _ = g_tensor_override
+        dk = self.d_keep
+        n_s = self.num_sites
+        if n_s < 2:
+            raise ValueError("Purification / METTS / Barthel MPS solvers require num_sites >= 2.")
+        sp_loc = LocalHilbertSpace(
+            kind=f"cef_d{dk}",
+            dim=dk,
+            basis_labels=tuple(f"cef_{m}" for m in range(dk)),
+            u1_charges=None,
+            u1_scale=1.0,
+            operators={
+                "Mx": self.moment_ops_keep_muB[0],
+                "My": self.moment_ops_keep_muB[1],
+                "Mz": self.moment_ops_keep_muB[2],
+            },
+        )
+        e_sc = float(energy_scale_meV)
+        db_vec = (
+            np.asarray(extra_field_cubic_T, dtype=np.float64).reshape(3)
+            if extra_field_cubic_T is not None
+            else np.zeros(3, dtype=np.float64)
+        )
+
+        h1_loc = e_sc * self.h_site_meV.copy()
+        if float(np.linalg.norm(db_vec)) > 0.0:
+            for a in range(3):
+                if abs(float(db_vec[a])) > 0.0:
+                    h1_loc = h1_loc - (MUB_MEV_PER_T * float(db_vec[a])) * self.moment_ops_keep_muB[a]
+        h1_loc = 0.5 * (h1_loc + h1_loc.conj().T)
+
+        i_dk = np.eye(dk, dtype=np.complex128)
+        i_d2 = np.eye(dk * dk, dtype=np.complex128)
+        const_shift_val = 0.0
+
+        tr1 = float(np.real(np.trace(h1_loc))) / float(dk)
+        const_shift_val += float(n_s) * tr1
+        h1_trless = h1_loc - tr1 * i_dk
+        onsite_ops: Dict[int, np.ndarray] = {}
+        if float(np.linalg.norm(h1_trless)) > 1.0e-15:
+            for k in range(n_s):
+                onsite_ops[k] = h1_trless.copy()
+
+        raw_two_site: Dict[Tuple[int, int], np.ndarray] = {}
+        for u, v, lbl in self.bonds:
+            b_op = e_sc * self.bond_exchange_ops_meV[lbl]
+            if u < v:
+                pair = (u, v)
+                b_ord = b_op
+            else:
+                pair = (v, u)
+                b_ord = b_op.reshape(dk, dk, dk, dk).transpose(1, 0, 3, 2).reshape(dk * dk, dk * dk)
+            raw_two_site[pair] = raw_two_site.get(
+                pair, np.zeros((dk * dk, dk * dk), dtype=np.complex128)
+            ) + b_ord
+
+        two_site_ops: Dict[Tuple[int, int], np.ndarray] = {}
+        for pair, h2_mat in sorted(raw_two_site.items()):
+            h2_h = 0.5 * (h2_mat + h2_mat.conj().T)
+            tr2 = float(np.real(np.trace(h2_h))) / float(dk * dk)
+            const_shift_val += tr2
+            h2_trless = h2_h - tr2 * i_d2
+            if float(np.linalg.norm(h2_trless)) > 1.0e-15:
+                two_site_ops[pair] = h2_trless
+
+        mpo_mev = _build_general_fsa_mpo(sp_loc, n_s, const_shift_val, onsite_ops, two_site_ops, [])
+        mag_ops: Tuple[List[np.ndarray], ...] = tuple(
+            [self.moment_ops_keep_muB[a].copy() for _ in range(n_s)] for a in range(3)
+        )
+        is_nn_1d = all((j - i) == 1 for (i, j) in two_site_ops.keys())
+        mag_comm = tuple(
+            _check_one_body_sum_commutes(n_s, dk, onsite_ops, two_site_ops, [], mag_ops[a])
+            for a in range(3)
+        )
+        n2_max = max((float(np.linalg.norm(m, ord=2)) for m in two_site_ops.values()), default=0.0)
+        n1_max = max((float(np.linalg.norm(m, ord=2)) for m in onsite_ops.values()), default=0.0)
+        if is_nn_1d and n2_max > 0.0:
+            # In 1D TEBD each 2-site gate exponentiates h_1 + H_12 analytically; Trotter error scales with
+            # ||[h_1 + H_12, H_23]|| <= O(sqrt(n2_max * (n2_max + n1_max))), avoiding tiny steps when Delta_CEF >> J!
+            e_typ = max(0.5, 2.0 * n2_max, math.sqrt(n2_max * (n2_max + n1_max)))
+        else:
+            e_typ = max(0.25, max(n2_max, n1_max) if (n2_max > 0.0 or n1_max > 0.0) else 1.0)
+
+        if van_vleck_chi_override is not None:
+            vv_molar = np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
+        elif include_metadata_van_vleck and self.d_keep < self.ion_result.dim:
+            # T -> 0 limit of unkept P_keep <-> Q_unkept residual Van Vleck ONLY (zero double-counting!)
+            vv_molar = self.unkept_residual_van_vleck_vs_T_emu_per_mol(np.array([0.05], dtype=np.float64))[0]
+        else:
+            vv_molar = np.zeros((3, 3), dtype=np.float64)
+        vv_ion = vv_molar / CHI_ION_MEV_TO_EMU_PER_MOL
+        mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * (self.applied_field_cubic_T + db_vec))
+
+        return _ExtractedPhysicalHamiltonian(
+            num_sites=n_s,
+            local_space=sp_loc,
+            const_shift_meV=const_shift_val,
+            onsite_ops_meV=onsite_ops,
+            two_site_ops_meV=two_site_ops,
+            multi_site_flights_meV=[],
+            mpo_meV=mpo_mev,
+            mag_site_ops_muB=mag_ops,  # type: ignore[arg-type]
+            mag_mpos_muB=(None, None, None),
+            mag_commutes_with_h=mag_comm,  # type: ignore[arg-type]
+            is_nearest_neighbor_1d=is_nn_1d,
+            conserves_u1_sz=False,
+            energy_scale_typical_meV=e_typ,
+            van_vleck_chi_emu_per_mol=vv_molar,
+            mu_vv_per_site_muB=mu_vv_per_site,
+            physical_frame=None,
+        )
 
     def unkept_residual_van_vleck_vs_T_emu_per_mol(
         self,
@@ -1178,13 +1401,25 @@ class LocalMultipletExpansion:
         *,
         method: str = "auto",
         exact_dim_threshold: int = 2048,
+        ftlm_dim_threshold: int = 16384,
         krylov_dim: int = 40,
         n_samples: int = 16,
+        metts_n_warmup: int = 4,
+        chi_max: int = 24,
+        ancilla_gauge: str = "hauschild_u4",
+        evolver: str = "auto",
+        dbeta_max: float | None = None,
         seed: int = 42,
         include_residual_van_vleck: bool = True,
         unkept_cef_thermal_mode: str = "residual_vv_only",
         strict: bool = True,
         compute_dynamics: bool = False,
+        dynamics_method: str = "auto",
+        chi_cool: int | None = None,
+        chi_dyn: int = 32,
+        t_max_meV_inv: float = 6.0,
+        dt_meV_inv: float = 0.08,
+        source_sites: Sequence[int] | str = "auto",
         q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
         omegas_meV: Sequence[float] | np.ndarray | None = None,
         eta_broadening_meV: float | None = None,
@@ -1193,11 +1428,19 @@ class LocalMultipletExpansion:
         hyperfine_T_per_muB: Any = None,
         field_direction: Sequence[float] = (0.0, 0.0, 1.0),
         larmor_freq_MHz: float = 0.0,
+        use_off_diagonal_correlations: bool = True,
+        use_cpp: bool = True,
     ) -> MultiLevelCEFLatticeResult:
         """
         Solves finite-temperature thermodynamics, zero-double-counted Kubo susceptibility,
-        and optional dynamical `S(q, omega; T)` + SI Moriya NMR `1/T_1(T)` on the multi-level
-        `d_keep^N` CEF + exchange lattice.
+        and optional full 3x3 dynamical `S_{ab}(q, omega; T)` + SI Moriya NMR `1/T_1(T)` on the
+        multi-level `d_keep^N` CEF + exchange lattice:
+          - `method="auto"`: selects `"exact_lehmann"` for `d_keep^N <= exact_dim_threshold` (`2,048`),
+            `"ftlm"` for intermediate clusters without dynamics (`d_keep^N <= ftlm_dim_threshold`),
+            and `"purification"` (with `"barthel_tfd"` real-time dynamics when requested) for all
+            larger multi-level lattices (`L = 10, 12, 16, 24+`, `d_keep^N >> 65,536`).
+          - `method="purification"` / `"metts"`: sign-problem-free general-`d_keep` super-site TFD
+            MPS Purification (Hauschild `U(d_keep^2)` ancilla gauge) or general-`d_keep` MUB METTS.
         """
         t0 = time.perf_counter()
         temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -1227,24 +1470,46 @@ class LocalMultipletExpansion:
             )
 
         dim = self.lattice_hilbert_dim
-        if dim > 65536:
-            raise ValueError(
-                f"LocalMultipletExpansion Hilbert dimension d_keep^N = {self.d_keep}^{self.num_sites} = {dim} "
-                f"exceeds 65,536."
-            )
-
+        want_dyn = bool(
+            compute_dynamics
+            or nmr_isotope is not None
+            or hyperfine_bonds is not None
+            or hyperfine_T_per_muB is not None
+        )
         m_req = str(method).strip().lower()
         if m_req == "auto":
-            use_exact = dim <= int(exact_dim_threshold)
+            if dim <= int(exact_dim_threshold):
+                chosen = "exact_lehmann"
+            elif dim <= int(ftlm_dim_threshold) and (not want_dyn or self.num_sites < 2):
+                chosen = "ftlm"
+            elif self.num_sites >= 2:
+                chosen = "purification"
+            else:
+                chosen = "exact_lehmann"
         elif m_req in ("exact", "exact_lehmann", "exact_full"):
-            use_exact = True
+            if dim > 4096:
+                raise ValueError(
+                    f"Exact multi-level Lehmann restricted to d_keep^N <= 4,096 (got {self.d_keep}^{self.num_sites} = {dim}); "
+                    f"use method='purification', 'metts', or 'auto'."
+                )
+            chosen = "exact_lehmann"
         elif m_req == "ftlm":
-            use_exact = False
+            if dim > 65536:
+                raise ValueError(
+                    f"Multi-level FTLM statevector dimension d_keep^N = {self.d_keep}^{self.num_sites} = {dim} "
+                    f"exceeds 65,536; use method='purification', 'metts', or 'auto'."
+                )
+            chosen = "ftlm"
+        elif m_req in ("purification", "mps_purification", "tfd"):
+            chosen = "purification"
+        elif m_req == "metts":
+            chosen = "metts"
         else:
-            raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_lehmann', or 'ftlm'.")
+            raise ValueError(
+                f"Unknown method {method!r}; expected 'auto', 'exact_lehmann', 'ftlm', 'purification', or 'metts'."
+            )
 
-        want_dyn = bool(compute_dynamics or nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None)
-        if use_exact:
+        if chosen == "exact_lehmann":
             return self._solve_exact_multilevel(
                 temps,
                 audit=audit,
@@ -1259,16 +1524,75 @@ class LocalMultipletExpansion:
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
                 field_direction=field_direction,
                 larmor_freq_MHz=larmor_freq_MHz,
+                use_off_diagonal_correlations=use_off_diagonal_correlations,
                 t0=t0,
             )
-        return self._solve_ftlm_multilevel(
+
+        if chosen == "ftlm":
+            base_res = self._solve_ftlm_multilevel(
+                temps,
+                audit=audit,
+                krylov_dim=krylov_dim,
+                n_samples=n_samples,
+                seed=seed,
+                include_residual_van_vleck=include_residual_van_vleck,
+                unkept_mode=u_mode,
+                t0=t0,
+            )
+            if want_dyn and self.num_sites >= 2:
+                base_res = self._attach_realtime_dynamics(
+                    base_res,
+                    temps=temps,
+                    dynamics_method=dynamics_method,
+                    chi_cool=(int(chi_cool) if chi_cool is not None else int(chi_max)),
+                    chi_dyn=int(chi_dyn),
+                    t_max_meV_inv=t_max_meV_inv,
+                    dt_meV_inv=dt_meV_inv,
+                    source_sites=source_sites,
+                    q_vectors=q_vectors,
+                    omegas_meV=omegas_meV,
+                    eta_broadening_meV=eta_broadening_meV,
+                    nmr_isotope=nmr_isotope,
+                    hyperfine_bonds=hyperfine_bonds,
+                    hyperfine_T_per_muB=hyperfine_T_per_muB,
+                    field_direction=field_direction,
+                    larmor_freq_MHz=larmor_freq_MHz,
+                    use_off_diagonal_correlations=use_off_diagonal_correlations,
+                    use_cpp=use_cpp,
+                    t0=t0,
+                )
+            return base_res
+
+        return self._solve_mps_multilevel(
             temps,
+            solver_kind=chosen,
             audit=audit,
-            krylov_dim=krylov_dim,
-            n_samples=n_samples,
-            seed=seed,
+            chi_max=int(chi_max),
+            ancilla_gauge=ancilla_gauge,
+            evolver=evolver,
+            dbeta_max=dbeta_max,
+            n_samples=int(n_samples),
+            metts_n_warmup=int(metts_n_warmup),
+            seed=int(seed),
             include_residual_van_vleck=include_residual_van_vleck,
             unkept_mode=u_mode,
+            want_dyn=want_dyn,
+            dynamics_method=dynamics_method,
+            chi_cool=(int(chi_cool) if chi_cool is not None else int(chi_max)),
+            chi_dyn=int(chi_dyn),
+            t_max_meV_inv=t_max_meV_inv,
+            dt_meV_inv=dt_meV_inv,
+            source_sites=source_sites,
+            q_vectors=q_vectors,
+            omegas_meV=omegas_meV,
+            eta_broadening_meV=eta_broadening_meV,
+            nmr_isotope=nmr_isotope,
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+            use_off_diagonal_correlations=use_off_diagonal_correlations,
+            use_cpp=use_cpp,
             t0=t0,
         )
 
@@ -1395,6 +1719,7 @@ class LocalMultipletExpansion:
         hyperfine_T_per_muB: Any,
         field_direction: Sequence[float],
         larmor_freq_MHz: float,
+        use_off_diagonal_correlations: bool = True,
         t0: float,
     ) -> MultiLevelCEFLatticeResult:
         dim = self.lattice_hilbert_dim
@@ -1496,11 +1821,15 @@ class LocalMultipletExpansion:
             sqw_comp = None
             sqw_tot = None
             chi_im = None
+            sqw_ten = None
+            chi_im_ten = None
             sum_rule_err = 0.0
             kms_err = 0.0
             nmr_iso_out = None
             nmr_t1 = None
             nmr_t1t = None
+            nmr_t1_diag = None
+            nmr_t1_off = None
             eta = (
                 max(1.0e-4, float(eta_broadening_meV))
                 if eta_broadening_meV is not None
@@ -1533,42 +1862,48 @@ class LocalMultipletExpansion:
                 pref_gauss = math.sqrt(2.0 * math.pi) / eta
 
                 sqw_comp = np.zeros((n_t, 3, n_q, n_w), dtype=np.float64)
-                de_mat = e_rel[:, None] - e_rel[None, :]
+                sqw_ten = np.zeros((n_t, 3, 3, n_q, n_w), dtype=np.complex128)
+                de_mat = e_rel[:, None] - e_rel[None, :]  # row m_f (final), col n_i (initial): E_{m_f} - E_{n_i}
                 exact_m0_q = np.zeros((n_t, 3, n_q), dtype=np.float64)
                 kms_num = 0.0
                 kms_den = 0.0
 
-                # Also build real-time greater correlator C_{aa}(q, t; T) if Moriya NMR 1/T1 requested
                 need_t1 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
-                t_max_t1 = max(8.0, 2.6 / eta)
-                dt_t1 = min(0.08, math.pi / max(float(np.max(np.abs(omegas_out))) * 1.5, 10.0))
-                times_t1 = np.arange(max(16, int(round(t_max_t1 / dt_t1))) + 1, dtype=np.float64) * dt_t1
-                c_qt_3 = (
-                    np.zeros((n_t, 3, n_q, times_t1.size), dtype=np.complex128) if need_t1 else None
+                omega0_meV = abs(float(larmor_freq_MHz)) / MEV_TO_MHZ
+                g_w0_mat = (
+                    pref_gauss * np.exp(-0.5 * (((omega0_meV - de_mat) / eta) ** 2))
+                    if need_t1
+                    else None
                 )
+                sqw_w0_33 = np.zeros((n_t, 3, 3, n_q), dtype=np.complex128) if need_t1 else None
+                sqw_w0_3 = np.zeros((n_t, 3, n_q), dtype=np.float64) if need_t1 else None
 
-                for a in range(3):
-                    for iq in range(n_q):
-                        phases_q = np.exp(-1j * (self.site_positions @ qs_out[iq])) / math.sqrt(float(n_sites))
-                        mq_eig = np.zeros((dim, dim), dtype=np.complex128)
+                for iq in range(n_q):
+                    phases_q = np.exp(-1j * (self.site_positions @ qs_out[iq])) / math.sqrt(float(n_sites))
+                    mq_eig_3 = [np.zeros((dim, dim), dtype=np.complex128) for _ in range(3)]
+                    for a in range(3):
                         for j in range(n_sites):
-                            mq_eig += phases_q[j] * site_m_eig[(a, j)]
+                            mq_eig_3[a] += phases_q[j] * site_m_eig[(a, j)]
 
-                        for ti, beta in enumerate(betas):
-                            bol = np.exp(-beta * e_rel)
-                            p_n = bol / float(np.sum(bol))
-                            mq_mean = np.sum(p_n * np.diag(mq_eig))
-                            mq_conn = mq_eig - np.diag(np.full(dim, mq_mean, dtype=np.complex128))
-                            # For O = dM_q, S(q, w; T) = (2pi / Z) sum_{m, n} e^{-beta E_m} |<n | dM_q^dag | m>|^2 delta(w - (E_n - E_m))
-                            mq_dag = mq_conn.conj().T
-                            mod_sq = (mq_dag.real ** 2) + (mq_dag.imag ** 2)
+                    for ti, beta in enumerate(betas):
+                        bol = np.exp(-beta * e_rel)
+                        p_n = bol / float(np.sum(bol))
+                        # Column = initial state n_i, Row = final state m_f:
+                        # (dM_{q, a}^T)[m_f, n_i] == <n_i | dM_{q, a} | m_f>
+                        mq_tr_3: List[np.ndarray] = []
+                        for a in range(3):
+                            mq_mean = np.sum(p_n * np.diag(mq_eig_3[a]))
+                            mq_conn = mq_eig_3[a] - np.diag(np.full(dim, mq_mean, dtype=np.complex128))
+                            mq_tr_3.append(mq_conn.T)
+
+                        for a in range(3):
+                            mod_sq = (mq_tr_3[a].real ** 2) + (mq_tr_3[a].imag ** 2)
                             w_poles = mod_sq * p_n[None, :]
                             exact_m0_q[ti, a, iq] = float(np.sum(w_poles))
 
                             if iq == 0:
                                 safe = np.abs(beta * de_mat) <= 40.0
                                 if np.any(safe):
-                                    # At q = 0, dM_0 is Hermitian so mod_sq is symmetric
                                     lhs = w_poles.T[safe]
                                     rhs = np.exp(-beta * de_mat[safe]) * w_poles[safe]
                                     kms_num = max(kms_num, float(np.max(np.abs(lhs - rhs))))
@@ -1581,17 +1916,34 @@ class LocalMultipletExpansion:
                                 g_mat_w = pref_gauss * np.exp(
                                     -0.5 * (((omegas_out[None, :] - poles_f[:, None]) / eta) ** 2)
                                 )
-                                sqw_comp[ti, a, iq] = wf_nz @ g_mat_w
+                                s_aa_w = wf_nz @ g_mat_w
+                                sqw_comp[ti, a, iq] = s_aa_w
+                                sqw_ten[ti, a, a, iq] = s_aa_w
+                            if sqw_w0_3 is not None and sqw_w0_33 is not None and g_w0_mat is not None:
+                                v_aa_0 = float(np.sum(w_poles * g_w0_mat))
+                                sqw_w0_3[ti, a, iq] = v_aa_0
+                                sqw_w0_33[ti, a, a, iq] = v_aa_0
 
-                            if c_qt_3 is not None:
-                                # Physical greater correlator C(q, t; T) = sum_{m,n} p_m |<n|dM_q^dag|m>|^2 exp(-i (E_n - E_m) t)
-                                # so int dt exp(+i w t) C(q, t; T) peaks at w = +(E_n - E_m)!
-                                nz_c = w_poles > 1.0e-18
-                                if np.any(nz_c):
-                                    pf_c = de_mat[nz_c]
-                                    wf_c = w_poles[nz_c]
-                                    c_qt_3[ti, a, iq] = wf_c @ np.exp(-1j * np.outer(pf_c, times_t1))
+                        for a in range(3):
+                            for b in range(a + 1, 3):
+                                # W_{ab}[m_f, n_i] = p_{n_i} <n_i | dM_{q, a} | m_f> <m_f | dM_{q, b}^dag | n_i>
+                                w_ab = (mq_tr_3[a] * np.conj(mq_tr_3[b])) * p_n[None, :]
+                                nz_ab = np.abs(w_ab) > 1.0e-18
+                                if np.any(nz_ab):
+                                    poles_ab = de_mat[nz_ab]
+                                    wf_ab = w_ab[nz_ab]
+                                    g_ab_w = pref_gauss * np.exp(
+                                        -0.5 * (((omegas_out[None, :] - poles_ab[:, None]) / eta) ** 2)
+                                    )
+                                    s_ab_w = wf_ab @ g_ab_w
+                                    sqw_ten[ti, a, b, iq] = s_ab_w
+                                    sqw_ten[ti, b, a, iq] = np.conj(s_ab_w)
+                                if sqw_w0_33 is not None and g_w0_mat is not None:
+                                    v_ab_0 = complex(np.sum(w_ab * g_w0_mat))
+                                    sqw_w0_33[ti, a, b, iq] = v_ab_0
+                                    sqw_w0_33[ti, b, a, iq] = np.conj(v_ab_0)
 
+                sqw_ten = _project_hermitian_3x3_psd(sqw_ten.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_tot = np.sum(sqw_comp, axis=1)
                 neg_q_idx = np.arange(n_q, dtype=np.int64)
                 for iq in range(n_q):
@@ -1602,21 +1954,26 @@ class LocalMultipletExpansion:
                 neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
                 sqw_neg = sqw_comp[:, :, neg_q_idx, :][:, :, :, neg_w_idx]
                 chi_im = 0.5 * (sqw_comp - sqw_neg)
+                sqw_ba_neg = np.swapaxes(sqw_ten, 1, 2)[:, :, :, neg_q_idx, :][:, :, :, :, neg_w_idx]
+                chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg)
 
                 dw = np.gradient(omegas_out)
                 num_m0 = np.sum(sqw_comp * dw[None, None, None, :], axis=3) / (2.0 * math.pi)
                 sum_rule_err = float(np.max(np.abs(num_m0 - exact_m0_q) / np.maximum(1.0e-12, exact_m0_q)))
                 kms_err = kms_num / max(1.0e-15, kms_den)
 
-                if need_t1 and c_qt_3 is not None:
+                if need_t1 and sqw_w0_3 is not None and sqw_w0_33 is not None:
                     nmr_iso_out = str(nmr_isotope or "63Cu")
                     t1_d = _compute_si_moriya_nmr_t1(
                         temperatures_K=temps,
                         omegas_meV=omegas_out,
                         q_vectors=qs_out,
                         components=("x", "y", "z"),
-                        wightman_qt_3=c_qt_3,
-                        times_meV_inv=times_t1,
+                        wightman_qt_3=None,
+                        sqw_3_at_w0=sqw_w0_3,
+                        sqw_tensor_33_at_w0=sqw_w0_33,
+                        use_off_diagonal_correlations=use_off_diagonal_correlations,
+                        times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
                         eta_meV=eta,
                         isotope=nmr_iso_out,
                         hyperfine_bonds=hyperfine_bonds,
@@ -1626,6 +1983,8 @@ class LocalMultipletExpansion:
                     )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)
                     nmr_t1t = np.asarray(t1_d["inv_t1_T_s_inv_K_inv"], dtype=np.float64)
+                    nmr_t1_diag = np.asarray(t1_d["inv_t1_diagonal_only_s_inv"], dtype=np.float64)
+                    nmr_t1_off = np.asarray(t1_d["off_diagonal_contribution_s_inv"], dtype=np.float64)
 
             if is_top:
                 run_node.publish_python_finite_temperature(
@@ -1675,11 +2034,17 @@ class LocalMultipletExpansion:
             sqw_components=sqw_comp,
             sqw_total=sqw_tot,
             chi_imag_components=chi_im,
+            sqw_tensor=sqw_ten,
+            chi_imag_tensor=chi_im_ten,
             zeroth_moment_sum_rule_rel_error=sum_rule_err,
             kms_detailed_balance_rel_error=kms_err,
             nmr_isotope=nmr_iso_out,
             nmr_inv_t1_s_inv=nmr_t1,
             nmr_inv_t1_T_s_inv_K_inv=nmr_t1t,
+            nmr_inv_t1_diagonal_only_s_inv=nmr_t1_diag,
+            nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
+            dynamics_method_used=("exact_multilevel_lehmann" if want_dyn else None),
+            backend_used="python_exact_ed",
             elapsed_s=time.perf_counter() - t0,
         )
 
@@ -1884,3 +2249,249 @@ class LocalMultipletExpansion:
             krylov_truncation_rel_audit=krylov_audit,
             elapsed_s=time.perf_counter() - t0,
         )
+
+    def _attach_realtime_dynamics(
+        self,
+        base_res: MultiLevelCEFLatticeResult,
+        *,
+        temps: np.ndarray,
+        dynamics_method: str,
+        chi_cool: int,
+        chi_dyn: int,
+        t_max_meV_inv: float,
+        dt_meV_inv: float,
+        source_sites: Sequence[int] | str,
+        q_vectors: Sequence[Sequence[float]] | np.ndarray | None,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta_broadening_meV: float | None,
+        nmr_isotope: str | None,
+        hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None,
+        hyperfine_T_per_muB: Any,
+        field_direction: Sequence[float],
+        larmor_freq_MHz: float,
+        use_off_diagonal_correlations: bool,
+        use_cpp: bool,
+        t0: float,
+    ) -> MultiLevelCEFLatticeResult:
+        dm_low = str(dynamics_method).strip().lower()
+        dyn_meth = (
+            ("exact_lehmann" if self.lattice_hilbert_dim <= 256 else "barthel_tfd")
+            if dm_low == "auto"
+            else dm_low
+        )
+        dyn_out = run_finite_t_spin_dynamics(
+            self,
+            temps,
+            method=dyn_meth,
+            chi_cool=int(chi_cool),
+            chi_dyn=int(chi_dyn),
+            t_max_meV_inv=float(t_max_meV_inv),
+            dt_meV_inv=float(dt_meV_inv),
+            source_sites=source_sites,
+            q_vectors=q_vectors,
+            omegas_meV=omegas_meV,
+            eta_broadening_meV=eta_broadening_meV,
+            nmr_isotope=nmr_isotope,
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+            use_off_diagonal_correlations=use_off_diagonal_correlations,
+            use_cpp=use_cpp,
+        )
+        base_res.q_vectors = dyn_out.q_vectors
+        base_res.omegas_meV = dyn_out.omegas_meV
+        base_res.eta_broadening_meV = dyn_out.eta_broadening_meV
+        base_res.sqw_components = dyn_out.sqw_components
+        base_res.sqw_total = dyn_out.sqw_total
+        base_res.chi_imag_components = dyn_out.chi_imag_components
+        base_res.sqw_tensor = dyn_out.sqw_tensor
+        base_res.chi_imag_tensor = dyn_out.chi_imag_tensor
+        base_res.kms_detailed_balance_rel_error = float(
+            dyn_out.tensor_kms_antisym_error
+            if dyn_out.tensor_kms_antisym_error is not None
+            else dyn_out.detailed_balance_max_rel_error
+        )
+        base_res.nmr_isotope = dyn_out.nmr_isotope
+        base_res.nmr_inv_t1_s_inv = dyn_out.nmr_inv_t1_s_inv
+        base_res.nmr_inv_t1_T_s_inv_K_inv = dyn_out.nmr_inv_t1_T_s_inv_K_inv
+        base_res.nmr_inv_t1_diagonal_only_s_inv = dyn_out.nmr_inv_t1_diagonal_only_s_inv
+        base_res.nmr_off_diagonal_t1_contribution_s_inv = dyn_out.nmr_off_diagonal_t1_contribution_s_inv
+        base_res.dynamics_method_used = dyn_out.method_used
+        base_res.elapsed_s = time.perf_counter() - t0
+        return base_res
+
+    def _solve_mps_multilevel(
+        self,
+        temps: np.ndarray,
+        *,
+        solver_kind: str,
+        audit: CEFCutoffAudit,
+        chi_max: int,
+        ancilla_gauge: str,
+        evolver: str,
+        dbeta_max: float | None,
+        n_samples: int,
+        metts_n_warmup: int,
+        seed: int,
+        include_residual_van_vleck: bool,
+        unkept_mode: str,
+        want_dyn: bool,
+        dynamics_method: str,
+        chi_cool: int,
+        chi_dyn: int,
+        t_max_meV_inv: float,
+        dt_meV_inv: float,
+        source_sites: Sequence[int] | str,
+        q_vectors: Sequence[Sequence[float]] | np.ndarray | None,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta_broadening_meV: float | None,
+        nmr_isotope: str | None,
+        hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None,
+        hyperfine_T_per_muB: Any,
+        field_direction: Sequence[float],
+        larmor_freq_MHz: float,
+        use_off_diagonal_correlations: bool,
+        use_cpp: bool,
+        t0: float,
+    ) -> MultiLevelCEFLatticeResult:
+        """
+        Scales multi-level `d_keep >= 2` CEF + exchange lattices to `L = 10, 12, 16, 24+` sites
+        via super-site TFD MPS Purification (`solver_kind == 'purification'`) or general-`d_keep`
+        MUB METTS (`solver_kind == 'metts'`), keeping `include_metadata_van_vleck=False` inside
+        the MPS call so `_apply_unkept_cef_correction` adds `chi_unkept_residual_vv_emu_per_mol(T)`
+        exactly once with zero `chi_VV` double-counting!
+        """
+        n_t = int(temps.size)
+        zeros_t = np.zeros(n_t, dtype=np.float64)
+        kbt = KB_MEV_PER_K * temps
+
+        if solver_kind == "purification":
+            gauge_eff = (
+                "hauschild_u4"
+                if str(ancilla_gauge).strip().lower() in ("auto", "hauschild", "hauschild_u1")
+                else ancilla_gauge
+            )
+            pu = run_purification_thermodynamics(
+                self,
+                temps,
+                chi_max=int(chi_max),
+                ancilla_gauge=gauge_eff,
+                use_u1_symmetry=False,
+                evolver=evolver,
+                dbeta_max=dbeta_max,
+                include_metadata_van_vleck=False,
+                compute_susceptibility=True,
+                use_cpp=use_cpp,
+            )
+            f_lat = pu.free_energy_per_site_meV
+            u_lat = pu.internal_energy_per_site_meV
+            c_lat = pu.specific_heat_J_per_mol_K
+            s_lat = pu.entropy_J_per_mol_K
+            mag_site = pu.magnetization_per_site_muB.copy()
+            chi_ret = pu.chi_kubo_tensor_emu_per_mol
+            u_err = zeros_t
+            c_err = zeros_t
+            chi_err = zeros_t
+            half_s = pu.half_cut_entropies
+            max_chi_arr = pu.max_bond_dims_used
+            meth_label = "multilevel_purification"
+            backend_str = pu.backend_used
+        else:
+            mt = run_metts_thermodynamics(
+                self,
+                temps,
+                chi_max=int(chi_max),
+                n_samples=int(n_samples),
+                n_warmup=int(metts_n_warmup),
+                evolver=evolver,
+                dbeta_max=dbeta_max,
+                include_metadata_van_vleck=False,
+                compute_susceptibility=True,
+                use_cpp=use_cpp,
+                seed=int(seed),
+            )
+            u_lat = mt.internal_energy_per_site_meV
+            c_lat = mt.specific_heat_J_per_mol_K
+            s_lat = mt.entropy_J_per_mol_K
+            f_lat = u_lat - kbt * (s_lat / R_GAS_J_PER_MOL_K)
+            mag_site = mt.magnetization_per_site_muB.copy()
+            chi_ret = mt.chi_kubo_tensor_emu_per_mol
+            u_err = mt.internal_energy_err_meV
+            c_err = mt.specific_heat_err_J_per_mol_K
+            chi_err = mt.chi_iso_err_emu_per_mol
+            half_s = mt.mean_half_cut_entropies
+            max_chi_arr = mt.max_bond_dims_used
+            meth_label = "multilevel_metts"
+            backend_str = mt.backend_used
+
+        f_fin, u_fin, c_fin, s_fin, vv_res, chi_qq, chi_tot, vv_inc = self._apply_unkept_cef_correction(
+            temps,
+            f_lat,
+            u_lat,
+            c_lat,
+            s_lat,
+            chi_ret,
+            include_residual_van_vleck=include_residual_van_vleck,
+            unkept_mode=unkept_mode,
+        )
+        if vv_inc and float(np.linalg.norm(self.applied_field_cubic_T)) > 1.0e-15:
+            for ti in range(n_t):
+                vv_ion_ti = vv_res[ti] / CHI_ION_MEV_TO_EMU_PER_MOL
+                mag_site[ti] = mag_site[ti] + vv_ion_ti @ (MUB_MEV_PER_T * self.applied_field_cubic_T)
+        chi_iso = np.trace(chi_tot, axis1=1, axis2=2) / 3.0
+
+        res = MultiLevelCEFLatticeResult(
+            method_used=meth_label,
+            is_exact=False,
+            shell=self.ion_result.spec.shell,
+            num_sites=self.num_sites,
+            d_keep=self.d_keep,
+            source_ion_dim=self.ion_result.dim,
+            lattice_hilbert_dim=self.lattice_hilbert_dim,
+            unkept_cef_thermal_mode=unkept_mode,
+            cef_cutoff_audit=audit,
+            temperatures_K=temps,
+            free_energy_per_site_meV=f_fin,
+            internal_energy_per_site_meV=u_fin,
+            specific_heat_J_per_mol_K=c_fin,
+            entropy_J_per_mol_K=s_fin,
+            magnetization_per_site_muB=mag_site,
+            chi_retained_lattice_emu_per_mol=chi_ret,
+            chi_unkept_residual_vv_emu_per_mol=vv_res,
+            chi_unkept_excited_approx_emu_per_mol=chi_qq,
+            chi_kubo_tensor_emu_per_mol=chi_tot,
+            chi_iso_emu_per_mol=chi_iso,
+            van_vleck_included=vv_inc,
+            internal_energy_err_meV=u_err,
+            specific_heat_err_J_per_mol_K=c_err,
+            chi_iso_err_emu_per_mol=chi_err,
+            krylov_truncation_rel_audit=0.0,
+            half_cut_entropies=half_s,
+            max_bond_dims_used=max_chi_arr,
+            backend_used=backend_str,
+            elapsed_s=time.perf_counter() - t0,
+        )
+        if want_dyn:
+            res = self._attach_realtime_dynamics(
+                res,
+                temps=temps,
+                dynamics_method=dynamics_method,
+                chi_cool=chi_cool,
+                chi_dyn=chi_dyn,
+                t_max_meV_inv=t_max_meV_inv,
+                dt_meV_inv=dt_meV_inv,
+                source_sites=source_sites,
+                q_vectors=q_vectors,
+                omegas_meV=omegas_meV,
+                eta_broadening_meV=eta_broadening_meV,
+                nmr_isotope=nmr_isotope,
+                hyperfine_bonds=hyperfine_bonds,
+                hyperfine_T_per_muB=hyperfine_T_per_muB,
+                field_direction=field_direction,
+                larmor_freq_MHz=larmor_freq_MHz,
+                use_off_diagonal_correlations=use_off_diagonal_correlations,
+                use_cpp=use_cpp,
+                t0=t0,
+            )
+        return res

@@ -1,0 +1,1392 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Effective-Model Asymptotic Limit Certificates & Inter-Cluster / Perturbative Residual Couplings
+(`equipoise.effective_models`)
+===============================================================================================
+
+Completes the typed representation & downfolding hierarchy by strictly separating:
+  - `StageKind.EXACT_UNITARY` (`UnitaryFrame` in `equipoise.frames`: isospectral unitary conjugation
+    `H_eff = U^dag H U` with zero truncation error across the entire Hilbert space), from
+  - `StageKind.SUBSPACE_PROJECTION` (`EffectiveModel`, `LimitCertificate`, and `ResidualCoupling`
+    in this module: low-energy / strong-coupling subspace reductions `M_parent(lambda) -> M_eff`
+    that carry an explicit **operator pullback dictionary** AND **measured small-cluster ED
+    residuals** at both the physical operating point and across an asymptotic sequence `epsilon -> 0`).
+
+Core Components:
+----------------
+1. **`EffectiveModel` & `LimitCertificate` (`LimitPointAudit`)**:
+   - Certifies asymptotic convergence `M_parent(lambda) -> M_eff` as `epsilon(lambda) -> 0` with:
+     * Exact analytical vacuum-shift subtraction (e.g., `-U_f / 2 - J_K^{SW} / 4` per unit cell
+       for symmetric Periodic Anderson -> Kondo Lattice Schrieffer-Wolff reduction),
+     * Measured small-cluster exact-diagonalization residuals on ground-state energy, low-energy
+       excitation gap, pulled-back physical observables, and excluded-subspace leakage,
+     * Log-log empirical power-law exponent verification against theoretical order `O(epsilon^p)`,
+     * Three honest machine-checked verdicts:
+       - `"certified_within_tol"`: asymptotic `O(epsilon^p)` convergence verified AND residuals at
+         the operating point lie within `(energy_tol, observable_rel_tol, leakage_tol)`,
+       - `"asymptotic_converging_but_large_finite_residual"`: `O(epsilon^p)` convergence verified
+         as `epsilon -> 0`, **but** the requested finite operating point (e.g., `U_f = 12` or `48`
+         under tight tolerance) still carries a non-negligible finite-parameter discrepancy,
+       - `"breakdown_refused"`: subspace separation collapsed or asymptotic convergence failed
+         (raises `ProjectionRefusalError` when `strict=True`).
+
+2. **`ResidualCoupling` Engines**:
+   - **`cluster_perturbation_susceptibility`** (Cluster Perturbation Theory / RPA Inter-Cluster
+     Magnetic Dressing):
+     Couples exact or MPS-solved cluster static (`chi_0(T)` in `emu/mol`) or dynamical
+     (`chi_0(q, omega; T)` in `mu_B^2 / meV`) susceptibility tensors across inter-chain /
+     inter-layer residual exchange bonds `{(delta_perp, J_perp [meV])}` via
+         `chi_CPT(q, omega; T) = [I_3 + chi_0^{ion}(q, omega; T) J_tilde_inter(q)]^{-1} chi_0^{ion}(q, omega; T)`,
+     where `J_tilde_inter(q) = (g^{-1})^T J_inter(q) g^{-1}` reproduces the exact Curie-Weiss
+     scale `k_B Theta_CW = -(z_perp S(S+1) / 3) J_perp` (`J_perp > 0` antiferromagnetic) and audits
+     the dimensionless Stoner/RPA ordering eigenvalue `lambda_max(T)` (refusing unphysical sub-`T_N`
+     paramagnetic inversion in `strict=True` mode).
+   - **`project_residual_perturbation`** (1st + 2nd-Order Takahashi / Schrieffer-Wolff Inter-Subspace
+     Residual Perturbation + Dressed Observable Pullback):
+     Given an unperturbed Hermitian reference `H_0` and residual coupling `V`, constructs `H_eff^{(1)}`,
+     `H_eff^{(2)}`, and polar-orthonormalized 1st-order Schrieffer-Wolff dressed basis vectors `U_SW`
+     for `O_eff^{(2)} = U_SW^dag O U_SW`, cross-checked against exact `(H_0 + V)` diagonalization.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .boson import BoseHubbardChain
+from .downfolding import (
+    build_octahedral_hopping_matrix,
+    downfold_two_site_exchange,
+)
+from .kondo import KondoLatticeChain, PeriodicAndersonChain
+from .multiplet_lattice import LocalMultipletExpansion
+from .single_ion import (
+    ProjectionRefusalError,
+    SingleIonResult,
+    StageKind,
+    project_low_energy_multiplet,
+    solve_single_ion,
+)
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MEV_TO_K,
+)
+
+
+# ============================================================================
+# 1. Asymptotic Limit Audit Dataclasses (`LimitPointAudit`, `LimitCertificate`)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class LimitPointAudit:
+    """Measured parent-vs-effective exact-diagonalization residuals at a single control point."""
+
+    control_value: float
+    small_parameter_epsilon: float
+    parent_energy_shifted: float
+    effective_energy: float
+    energy_abs_error: float
+    energy_rel_error: float
+    parent_gap: float
+    effective_gap: float
+    gap_abs_error: float
+    observable_residuals: Dict[str, Dict[str, float]]
+    max_observable_abs_error: float
+    max_observable_rel_error: float
+    subspace_leakage: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "control_value": float(self.control_value),
+            "small_parameter_epsilon": float(self.small_parameter_epsilon),
+            "parent_energy_shifted": float(self.parent_energy_shifted),
+            "effective_energy": float(self.effective_energy),
+            "energy_abs_error": float(self.energy_abs_error),
+            "energy_rel_error": float(self.energy_rel_error),
+            "parent_gap": float(self.parent_gap),
+            "effective_gap": float(self.effective_gap),
+            "gap_abs_error": float(self.gap_abs_error),
+            "observable_residuals": {
+                k: {sk: float(sv) for sk, sv in v.items()}
+                for k, v in self.observable_residuals.items()
+            },
+            "max_observable_abs_error": float(self.max_observable_abs_error),
+            "max_observable_rel_error": float(self.max_observable_rel_error),
+            "subspace_leakage": float(self.subspace_leakage),
+        }
+
+
+@dataclass(frozen=True)
+class LimitCertificate:
+    """
+    Machine-checked certificate for an asymptotic effective-model reduction
+    `M_parent(lambda) -> M_eff` (`StageKind.SUBSPACE_PROJECTION`, `is_exact = False`).
+    """
+
+    stage_kind: StageKind
+    is_exact: bool
+    reduction_kind: str
+    parent_description: str
+    effective_description: str
+    control_parameter_name: str
+    small_parameter_formula: str
+    theoretical_error_order: int
+    empirical_energy_exponent: float
+    empirical_observable_exponent: float
+    monotone_residual_decay: bool
+    operating_point: LimitPointAudit
+    asymptotic_points: Tuple[LimitPointAudit, ...]
+    operator_pullback_dictionary: Dict[str, Any]
+    energy_tol: float
+    observable_rel_tol: float
+    leakage_tol: float
+    verdict: str
+    passed_asymptotic_convergence: bool
+    passed_operating_tolerance: bool
+    warnings: Tuple[str, ...]
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "stage_kind": self.stage_kind.value,
+            "is_exact": bool(self.is_exact),
+            "reduction_kind": self.reduction_kind,
+            "parent_description": self.parent_description,
+            "effective_description": self.effective_description,
+            "control_parameter_name": self.control_parameter_name,
+            "small_parameter_formula": self.small_parameter_formula,
+            "theoretical_error_order": int(self.theoretical_error_order),
+            "empirical_energy_exponent": (
+                round(float(self.empirical_energy_exponent), 4)
+                if math.isfinite(self.empirical_energy_exponent)
+                else float(self.empirical_energy_exponent)
+            ),
+            "empirical_observable_exponent": (
+                round(float(self.empirical_observable_exponent), 4)
+                if math.isfinite(self.empirical_observable_exponent)
+                else float(self.empirical_observable_exponent)
+            ),
+            "monotone_residual_decay": bool(self.monotone_residual_decay),
+            "operating_point": self.operating_point.to_dict(),
+            "asymptotic_points": [pt.to_dict() for pt in self.asymptotic_points],
+            "operator_pullback_dictionary": dict(self.operator_pullback_dictionary),
+            "energy_tol": float(self.energy_tol),
+            "observable_rel_tol": float(self.observable_rel_tol),
+            "leakage_tol": float(self.leakage_tol),
+            "verdict": self.verdict,
+            "passed_asymptotic_convergence": bool(self.passed_asymptotic_convergence),
+            "passed_operating_tolerance": bool(self.passed_operating_tolerance),
+            "warnings": list(self.warnings),
+        }
+
+
+def _estimate_power_law_exponent(eps_arr: np.ndarray, err_arr: np.ndarray) -> float:
+    """Fits log(err) ~ p * log(eps) + c across the asymptotic tail (smallest `eps` points with `err > 1e-13`)."""
+    order = np.argsort(eps_arr)  # ascending epsilon (deepest asymptotic points first!)
+    ep_s = eps_arr[order]
+    er_s = err_arr[order]
+    valid = (ep_s > 1.0e-14) & (er_s > 1.0e-13)
+    if int(np.sum(valid)) < 2:
+        return float("inf")
+    ep_v = ep_s[valid]
+    er_v = er_s[valid]
+    # Fit on the 3 smallest-epsilon valid points so non-asymptotic strong-coupling curvature doesn't bias p!
+    k_use = min(3, ep_v.size)
+    lx = np.log(ep_v[:k_use])
+    ly = np.log(er_v[:k_use])
+    var_x = float(np.sum((lx - np.mean(lx)) ** 2))
+    if var_x <= 1.0e-15:
+        return 0.0
+    slope = float(np.sum((lx - np.mean(lx)) * (ly - np.mean(ly))) / var_x)
+    return slope
+
+
+def _build_observable_residual_map(
+    obs_pairs: Mapping[str, Tuple[float, float]],
+    *,
+    rel_floor: float = 1.0e-2,
+) -> Tuple[Dict[str, Dict[str, float]], float, float]:
+    out: Dict[str, Dict[str, float]] = {}
+    max_abs = 0.0
+    max_rel = 0.0
+    for name, (v_par, v_eff) in obs_pairs.items():
+        ae = abs(float(v_par) - float(v_eff))
+        denom = max(float(rel_floor), abs(float(v_eff)), abs(float(v_par)))
+        re = ae / denom
+        out[str(name)] = {
+            "parent": float(v_par),
+            "effective": float(v_eff),
+            "abs_error": ae,
+            "rel_error": re,
+        }
+        max_abs = max(max_abs, ae)
+        max_rel = max(max_rel, re)
+    return out, max_abs, max_rel
+
+
+# ============================================================================
+# 2. `EffectiveModel` (`StageKind.SUBSPACE_PROJECTION`)
+# ============================================================================
+
+
+class EffectiveModel:
+    """
+    Declarative effective-model reduction `M_parent(lambda) -> M_eff` (`StageKind.SUBSPACE_PROJECTION`)
+    pairing an explicit operator pullback dictionary with an executable small-cluster ED residual
+    evaluator across control parameter `lambda`.
+    """
+
+    stage_kind: StageKind = StageKind.SUBSPACE_PROJECTION
+
+    def __init__(
+        self,
+        *,
+        reduction_kind: str,
+        parent_description: str,
+        effective_description: str,
+        control_parameter_name: str,
+        small_parameter_formula: str,
+        theoretical_error_order: int,
+        operating_control_value: float,
+        default_sequence: Sequence[float],
+        operator_pullback_dictionary: Mapping[str, Any],
+        point_evaluator: Callable[[float], LimitPointAudit],
+        effective_model_object: Any = None,
+    ) -> None:
+        self.reduction_kind = str(reduction_kind)
+        self.parent_description = str(parent_description)
+        self.effective_description = str(effective_description)
+        self.control_parameter_name = str(control_parameter_name)
+        self.small_parameter_formula = str(small_parameter_formula)
+        self.theoretical_error_order = int(theoretical_error_order)
+        self.operating_control_value = float(operating_control_value)
+        self.default_sequence = tuple(float(x) for x in default_sequence)
+        self.operator_pullback_dictionary = dict(operator_pullback_dictionary)
+        self._point_evaluator = point_evaluator
+        self.effective_model_object = effective_model_object
+
+    def evaluate_point(self, control_value: float | None = None) -> LimitPointAudit:
+        val = self.operating_control_value if control_value is None else float(control_value)
+        return self._point_evaluator(val)
+
+    def certify_limit(
+        self,
+        control_sequence: Sequence[float] | None = None,
+        *,
+        operating_value: float | None = None,
+        energy_tol: float = 0.05,
+        observable_rel_tol: float = 0.12,
+        leakage_tol: float = 0.08,
+        strict: bool = False,
+    ) -> LimitCertificate:
+        """
+        Evaluates exact small-cluster residuals at `operating_value` and across `control_sequence`,
+        auditing monotone `epsilon -> 0` decay, empirical power-law exponent `p_emp`, and finite-point
+        operating accuracy.
+        """
+        op_val = self.operating_control_value if operating_value is None else float(operating_value)
+        seq_vals = list(self.default_sequence if control_sequence is None else [float(x) for x in control_sequence])
+        if all(abs(x - op_val) > 1.0e-12 for x in seq_vals):
+            seq_vals.append(op_val)
+
+        pts_raw: List[LimitPointAudit] = [self._point_evaluator(v) for v in seq_vals]
+        # Order from largest epsilon (strongest perturbation) down to smallest epsilon (deepest limit)
+        pts_sorted = tuple(sorted(pts_raw, key=lambda p: p.small_parameter_epsilon, reverse=True))
+        op_pt = min(pts_sorted, key=lambda p: abs(p.control_value - op_val))
+
+        eps_arr = np.array([p.small_parameter_epsilon for p in pts_sorted], dtype=np.float64)
+        e_err_arr = np.array([p.energy_abs_error for p in pts_sorted], dtype=np.float64)
+        o_err_arr = np.array([p.max_observable_rel_error for p in pts_sorted], dtype=np.float64)
+
+        p_emp_e = _estimate_power_law_exponent(eps_arr, e_err_arr)
+        p_emp_o = _estimate_power_law_exponent(eps_arr, o_err_arr)
+
+        # Check overall residual decay from largest epsilon to smallest epsilon (allowing tiny 1e-11 numerical floor)
+        if len(pts_sorted) >= 2:
+            e_monotone = all(
+                e_err_arr[k + 1] <= 1.05 * e_err_arr[k] + 1.0e-10 for k in range(len(pts_sorted) - 1)
+            ) and (e_err_arr[-1] <= 0.55 * max(e_err_arr[0], 1.0e-12) + 1.0e-10)
+            o_monotone = all(
+                o_err_arr[k + 1] <= 1.08 * o_err_arr[k] + 1.0e-9 for k in range(len(pts_sorted) - 1)
+            ) and (o_err_arr[-1] <= 0.65 * max(o_err_arr[0], 1.0e-12) + 1.0e-9)
+            monotone_ok = bool(e_monotone and o_monotone)
+        else:
+            monotone_ok = True
+
+        min_exp_req = 0.68 * float(self.theoretical_error_order)
+        exp_ok = (p_emp_e >= min_exp_req) and (p_emp_o >= min_exp_req)
+        asym_ok = bool(monotone_ok and exp_ok)
+
+        op_ok = bool(
+            op_pt.energy_abs_error <= float(energy_tol)
+            and op_pt.max_observable_rel_error <= float(observable_rel_tol)
+            and op_pt.subspace_leakage <= float(leakage_tol)
+            and op_pt.small_parameter_epsilon < 0.85
+        )
+
+        warnings: List[str] = []
+        if not asym_ok:
+            warnings.append(
+                f"Asymptotic convergence check failed for {self.reduction_kind}: "
+                f"monotone={monotone_ok}, empirical exponents (p_E={p_emp_e:.2f}, p_obs={p_emp_o:.2f}) "
+                f"vs theoretical O(epsilon^{self.theoretical_error_order})."
+            )
+        if op_pt.small_parameter_epsilon >= 0.85 or op_pt.subspace_leakage > max(0.35, 3.0 * float(leakage_tol)):
+            verdict = "breakdown_refused"
+            warnings.append(
+                f"Effective-model breakdown at {self.control_parameter_name}={op_pt.control_value:g} "
+                f"(epsilon={op_pt.small_parameter_epsilon:.3f}, leakage={op_pt.subspace_leakage:.3f})."
+            )
+        elif not asym_ok:
+            verdict = "breakdown_refused"
+        elif op_ok:
+            verdict = "certified_within_tol"
+        else:
+            verdict = "asymptotic_converging_but_large_finite_residual"
+            warnings.append(
+                f"Asymptotic limit O(epsilon^{self.theoretical_error_order}) verified, but operating point "
+                f"{self.control_parameter_name}={op_pt.control_value:g} (epsilon={op_pt.small_parameter_epsilon:.4f}) "
+                f"retains measured residuals (|dE|={op_pt.energy_abs_error:.4g}, "
+                f"max_obs_rel_err={op_pt.max_observable_rel_error:.2%}, leakage={op_pt.subspace_leakage:.2%}) "
+                f"exceeding tolerances ({energy_tol:g}, {observable_rel_tol:.1%}, {leakage_tol:.1%})."
+            )
+
+        if strict and verdict == "breakdown_refused":
+            raise ProjectionRefusalError("; ".join(warnings) or f"Limit breakdown in {self.reduction_kind}.")
+
+        return LimitCertificate(
+            stage_kind=StageKind.SUBSPACE_PROJECTION,
+            is_exact=False,
+            reduction_kind=self.reduction_kind,
+            parent_description=self.parent_description,
+            effective_description=self.effective_description,
+            control_parameter_name=self.control_parameter_name,
+            small_parameter_formula=self.small_parameter_formula,
+            theoretical_error_order=self.theoretical_error_order,
+            empirical_energy_exponent=float(p_emp_e),
+            empirical_observable_exponent=float(p_emp_o),
+            monotone_residual_decay=monotone_ok,
+            operating_point=op_pt,
+            asymptotic_points=pts_sorted,
+            operator_pullback_dictionary=self.operator_pullback_dictionary,
+            energy_tol=float(energy_tol),
+            observable_rel_tol=float(observable_rel_tol),
+            leakage_tol=float(leakage_tol),
+            verdict=verdict,
+            passed_asymptotic_convergence=asym_ok,
+            passed_operating_tolerance=op_ok,
+            warnings=tuple(warnings),
+        )
+
+    # ------------------------------------------------------------------------
+    # Canonical Reduction 1: Symmetric Periodic Anderson -> Kondo Lattice
+    # ------------------------------------------------------------------------
+
+    @classmethod
+    def pam_to_kondo_lattice(
+        cls,
+        n_sites: int = 4,
+        *,
+        bc: str = "open",
+        t: float = 1.0,
+        J_K_target: float = 1.6,
+        J_H: float = 0.0,
+        U_f_operating: float = 48.0,
+        U_f_sequence: Sequence[float] = (6.0, 12.0, 24.0, 48.0, 96.0),
+        n_elec_conduction: int | None = None,
+    ) -> "EffectiveModel":
+        """
+        Schrieffer-Wolff strong-coupling reduction of the symmetric 1D Periodic Anderson Model
+        (`eps_f = -U_f / 2`, `V_hyb(U_f) = sqrt(J_K * U_f / 8)`) onto `KondoLatticeChain(J_K = J_K_target)`
+        as `U_f -> inf` (`epsilon = J_K_target / U_f -> 0`, theoretical order `O(epsilon^1)`).
+
+        Subtracts the exact 2nd-order Schrieffer-Wolff scalar potential shift per unit cell:
+            `E_vac / L = -U_f / 2 - J_K_target / 4`
+        (valid across all conduction occupancies `n_{c,i} in {0, 1, 2}` at symmetric `eps_f = -U_f / 2`).
+        """
+        L = int(n_sites)
+        nc = L if n_elec_conduction is None else int(n_elec_conduction)
+        tot_e_pam = nc + L
+        n_up = (tot_e_pam + (tot_e_pam % 2)) // 2
+        n_dn = tot_e_pam - n_up
+        two_sz_klm = n_up - n_dn
+
+        if float(J_K_target) <= 0.0:
+            raise ValueError("J_K_target must be > 0 for Schrieffer-Wolff PAM -> KLM reduction.")
+        if abs(float(J_H)) > 1.0e-14:
+            raise ValueError(
+                "Bare PeriodicAndersonChain has t_f = 0 (J_H = 0 at O(V^2/U_f)); pass J_H = 0.0 for exact SW limit."
+            )
+
+        klm = KondoLatticeChain(
+            L,
+            bc=bc,
+            t=float(t),
+            J_K=float(J_K_target),
+            J_H=0.0,
+            n_elec=nc,
+            two_sz=two_sz_klm,
+        )
+        klm_ed = klm.exact_sector_ed(compute_gap=True, compute_charge_gap=False, use_cpp=True)
+        e_klm = float(klm_ed["energy_per_cell"])
+        gap_klm = float(
+            klm_ed["spin_gap"] if klm_ed.get("spin_gap") is not None else (klm_ed.get("intra_sector_gap") or 0.0)
+        )
+        kondo_klm = float(klm_ed["mean_local_kondo_singlet"])
+        ff_nn_klm = float(klm_ed["mean_nn_f_spin_corr"])
+        s_ff_pi_klm = float(klm_ed["s_ff_qpi"])
+
+        def _eval_uf(uf_val: float) -> LimitPointAudit:
+            uf = float(uf_val)
+            if uf <= 0.0:
+                raise ProjectionRefusalError(f"U_f must be > 0 (got {uf}).")
+            v_hyb = math.sqrt(float(J_K_target) * uf / 8.0)
+            eps = max(float(J_K_target), abs(float(t))) / uf
+            pam = PeriodicAndersonChain(
+                L,
+                bc=bc,
+                t=float(t),
+                t_f=0.0,
+                V_hyb=v_hyb,
+                U=uf,
+                eps_f=-0.5 * uf,
+                n_up=n_up,
+                n_down=n_dn,
+            )
+            pam_ed = pam.exact_sector_ed(compute_gap=True, compute_spectral=False, use_cpp=True)
+            e_shift_cell = -0.5 * uf - 0.25 * float(J_K_target)
+            e_pam_shifted = float(pam_ed["energy_per_cell"]) - e_shift_cell
+            gap_pam = float(
+                pam_ed["spin_gap"] if pam_ed.get("spin_gap") is not None else (pam_ed.get("intra_sector_gap") or 0.0)
+            )
+            # Local f-charge fluctuation probability P(n_f = 0) + P(n_f = 2) = 1 - (<n_f> - 2 <d_f>) (= 2 <d_f> at <n_f>=1)
+            nf_mean = float(np.mean(pam_ed["f_density_profile"]))
+            df_mean = float(np.mean(pam_ed["f_double_occupancy_profile"]))
+            charge_leak = max(0.0, 1.0 - (nf_mean - 2.0 * df_mean))
+
+            obs_map, max_oa, max_or = _build_observable_residual_map(
+                {
+                    "mean_local_kondo_singlet": (float(pam_ed["mean_local_kondo_singlet"]), kondo_klm),
+                    "mean_nn_f_spin_corr": (float(pam_ed["mean_nn_f_spin_corr"]), ff_nn_klm),
+                    "s_ff_qpi": (float(pam_ed["s_ff_qpi"]), s_ff_pi_klm),
+                    "spin_gap": (gap_pam, gap_klm),
+                },
+                rel_floor=0.02,
+            )
+            e_abs = abs(e_pam_shifted - e_klm)
+            e_rel = e_abs / max(0.05, abs(e_klm))
+            return LimitPointAudit(
+                control_value=uf,
+                small_parameter_epsilon=eps,
+                parent_energy_shifted=e_pam_shifted,
+                effective_energy=e_klm,
+                energy_abs_error=e_abs,
+                energy_rel_error=e_rel,
+                parent_gap=gap_pam,
+                effective_gap=gap_klm,
+                gap_abs_error=abs(gap_pam - gap_klm),
+                observable_residuals=obs_map,
+                max_observable_abs_error=max_oa,
+                max_observable_rel_error=max_or,
+                subspace_leakage=charge_leak,
+            )
+
+        pullback_dict = {
+            "f_local_moment_S_f": "P_1 (1/2 c_f^dag sigma c_f) P_1 + O(V_hyb / U_f) charge-dressing",
+            "kondo_exchange_J_K_SW": f"8 * V_hyb^2 / U_f = {float(J_K_target):.6g}",
+            "scalar_vacuum_shift_per_cell": "-U_f / 2 - J_K_SW / 4",
+            "f_local_s2_limit": 0.75,
+        }
+        return cls(
+            reduction_kind="pam_to_kondo_lattice",
+            parent_description=f"1D Symmetric Periodic Anderson Chain (L={L}, bc={bc!r}, t={t:g}, eps_f=-U_f/2)",
+            effective_description=f"1D Kondo Lattice Chain (L={L}, bc={bc!r}, t={t:g}, J_K={J_K_target:g})",
+            control_parameter_name="U_f",
+            small_parameter_formula="max(J_K_SW, |t|) / U_f",
+            theoretical_error_order=1,
+            operating_control_value=float(U_f_operating),
+            default_sequence=U_f_sequence,
+            operator_pullback_dictionary=pullback_dict,
+            point_evaluator=_eval_uf,
+            effective_model_object=klm,
+        )
+
+    # ------------------------------------------------------------------------
+    # Canonical Reduction 2: Multi-Level CEF + Exchange -> Ground Pseudospin + chi_VV
+    # ------------------------------------------------------------------------
+
+    @classmethod
+    def multilevel_cef_to_pseudospin(
+        cls,
+        ion_spec: Mapping[str, Any],
+        *,
+        num_sites: int = 3,
+        bonds: Sequence[Tuple[int, int, str]] | None = None,
+        bond_j_tensors_meV: Mapping[str, Any] | None = None,
+        generator: str = "J",
+        temperature_K: float = 8.0,
+        cef_scale_operating: float = 1.0,
+        cef_scale_sequence: Sequence[float] = (0.5, 1.0, 2.0, 4.0, 8.0),
+    ) -> "EffectiveModel":
+        """
+        Certifies the projection of a full `D_ion`-level CEF + angular-momentum exchange lattice
+        (`LocalMultipletExpansion` with `d_keep = D_ion`, `is_exact = True`) onto its ground
+        multiplet (`d_0` states) + single-ion residual Van Vleck tensor `chi_VV^{(0)}(lambda)`
+        as the crystal-field splitting scale `lambda * H_CEF -> inf` (`epsilon = max(||H_ex||, k_B T) / Delta_CEF -> 0`,
+        theoretical order `O(epsilon^1)`).
+        """
+        n_s = int(num_sites)
+        b_list = list(bonds) if bonds is not None else [(i, i + 1, "nn") for i in range(n_s - 1)]
+        j_map = dict(bond_j_tensors_meV) if bond_j_tensors_meV is not None else {"nn": 0.20}
+        t_eval = float(temperature_K)
+        base_spec = dict(ion_spec)
+        base_cf = dict(base_spec.get("crystal_field", {}) or {})
+        if not base_cf:
+            raise ValueError("ion_spec must define non-empty 'crystal_field' parameters to scale Delta_CEF.")
+
+        ion_base = solve_single_ion(base_spec)
+        proj_base = project_low_energy_multiplet(ion_base, keep="lowest_multiplet")
+        d0 = int(proj_base.certificate.target_dim)
+
+        def _scale_ion_spec(lam: float) -> Dict[str, Any]:
+            sp_scaled = dict(base_spec)
+            cf_scaled: Dict[str, Any] = {}
+            for k, v in base_cf.items():
+                if isinstance(v, (int, float)):
+                    cf_scaled[k] = float(lam) * float(v)
+                else:
+                    cf_scaled[k] = v
+            sp_scaled["crystal_field"] = cf_scaled
+            # For transition metals where SOC sets j_eff splitting alongside crystal_field, scale soc_meV if requested
+            if "soc_meV" in sp_scaled and sp_scaled["soc_meV"] is not None:
+                sp_scaled["soc_meV"] = float(lam) * float(sp_scaled["soc_meV"])
+            return sp_scaled
+
+        def _eval_cef_scale(lam_val: float) -> LimitPointAudit:
+            lam = float(lam_val)
+            if lam <= 0.0:
+                raise ProjectionRefusalError(f"cef_scale must be > 0 (got {lam}).")
+            ion_lam = solve_single_ion(_scale_ion_spec(lam))
+            lme_full = LocalMultipletExpansion.from_angular_momentum_exchange(
+                ion_lam,
+                keep="all",
+                num_sites=n_s,
+                bonds=b_list,
+                bond_j_tensors_meV=j_map,
+                generator=generator,
+            )
+            lme_proj = LocalMultipletExpansion.from_angular_momentum_exchange(
+                ion_lam,
+                keep=d0,
+                num_sites=n_s,
+                bonds=b_list,
+                bond_j_tensors_meV=j_map,
+                generator=generator,
+            )
+            t_arr = np.array([t_eval], dtype=np.float64)
+            r_full = lme_full.solve(t_arr, method="exact_lehmann", include_residual_van_vleck=False)
+            r_proj = lme_proj.solve(t_arr, method="exact_lehmann", include_residual_van_vleck=True)
+
+            delta_cef = float(ion_lam.energies_meV[d0] - ion_lam.energies_meV[d0 - 1])
+            kbt = KB_MEV_PER_K * t_eval
+            eps = max(lme_proj.exchange_scale_per_site_meV, kbt) / max(delta_cef, 1.0e-12)
+            # Leakage combines single-ion Boltzmann weight above d0 + virtual exchange mixing ratio^2
+            p_therm = float(r_proj.cef_cutoff_audit.discarded_single_ion_population_at_tmax)
+            mix_sq = float(r_proj.cef_cutoff_audit.offdiag_inter_subspace_mixing_ratio) ** 2
+            leak = min(1.0, p_therm + mix_sq)
+
+            f_full = float(r_full.free_energy_per_site_meV[0])
+            f_proj = float(r_proj.free_energy_per_site_meV[0])
+            u_full = float(r_full.internal_energy_per_site_meV[0])
+            u_proj = float(r_proj.internal_energy_per_site_meV[0])
+            c_full = float(r_full.specific_heat_J_per_mol_K[0])
+            c_proj = float(r_proj.specific_heat_J_per_mol_K[0])
+            chi_full = float(r_full.chi_iso_emu_per_mol[0])
+            chi_proj = float(r_proj.chi_iso_emu_per_mol[0])
+
+            obs_map, max_oa, max_or = _build_observable_residual_map(
+                {
+                    "chi_iso_emu_per_mol": (chi_full, chi_proj),
+                    "internal_energy_per_site_meV": (u_full, u_proj),
+                    "specific_heat_J_per_mol_K": (c_full, c_proj),
+                },
+                rel_floor=1.0e-3,
+            )
+            f_err = abs(f_full - f_proj)
+            return LimitPointAudit(
+                control_value=lam,
+                small_parameter_epsilon=eps,
+                parent_energy_shifted=f_full,
+                effective_energy=f_proj,
+                energy_abs_error=f_err,
+                energy_rel_error=f_err / max(0.05, abs(f_proj)),
+                parent_gap=delta_cef,
+                effective_gap=delta_cef,
+                gap_abs_error=0.0,
+                observable_residuals=obs_map,
+                max_observable_abs_error=max_oa,
+                max_observable_rel_error=max_or,
+                subspace_leakage=leak,
+            )
+
+        od = proj_base.operator_dictionary
+        pullback_dict = {
+            "retained_ground_dim": d0,
+            "source_ion_dim": ion_base.dim,
+            "operator_dictionary": od.to_summary_dict(),
+            "temperature_K": t_eval,
+        }
+        return cls(
+            reduction_kind="multilevel_cef_to_pseudospin",
+            parent_description=f"Full {ion_base.dim}-level {ion_base.spec.shell} CEF + exchange lattice (N={n_s}, T={t_eval:g} K)",
+            effective_description=f"Ground {d0}-state pseudospin lattice + unkept residual Van Vleck chi_VV(lambda)",
+            control_parameter_name="cef_scale_lambda",
+            small_parameter_formula="max(||H_ex||, k_B T) / Delta_CEF(lambda)",
+            theoretical_error_order=1,
+            operating_control_value=float(cef_scale_operating),
+            default_sequence=cef_scale_sequence,
+            operator_pullback_dictionary=pullback_dict,
+            point_evaluator=_eval_cef_scale,
+            effective_model_object=proj_base,
+        )
+
+    # ------------------------------------------------------------------------
+    # Canonical Reduction 3: Soft-Core Extended Bose-Hubbard -> Hard-Core Bosons
+    # ------------------------------------------------------------------------
+
+    @classmethod
+    def softcore_to_hardcore_boson(
+        cls,
+        n_sites: int = 6,
+        *,
+        n_bosons: int = 3,
+        bc: str = "open",
+        t: float = 1.0,
+        V: float = 0.5,
+        n_max_soft: int = 3,
+        U_operating: float = 32.0,
+        U_sequence: Sequence[float] = (4.0, 8.0, 16.0, 32.0, 64.0),
+    ) -> "EffectiveModel":
+        """
+        Strong on-site repulsion reduction of the 1D soft-core Extended Bose-Hubbard chain
+        (`n_max >= 2`) onto the `n_max = 1` hard-core boson (XXZ spin-1/2) chain at `n_bosons <= n_sites`
+        as `U / |t| -> inf` (`epsilon = |t| / U -> 0`, theoretical order `O(epsilon^1)`).
+        """
+        L = int(n_sites)
+        nb = int(n_bosons)
+        if nb > L:
+            raise ProjectionRefusalError(
+                f"Hard-core boson limit (n_max = 1) does not exist for n_bosons = {nb} > n_sites = {L}."
+            )
+        if int(n_max_soft) < 2:
+            raise ValueError("n_max_soft must be >= 2 for soft-core -> hard-core comparison.")
+
+        hc = BoseHubbardChain(L, bc=bc, n_max=1, n_bosons=nb, t=float(t), U=0.0, V=float(V))
+        hc_ed = hc.exact_sector_ed(compute_gap=True)
+        e_hc = float(hc_ed["energy_per_site"])
+        gap_hc = float(hc_ed["neutral_gap"] or 0.0)
+        f_cond_hc = float(hc_ed["condensate_fraction"])
+        k_est_hc = float(hc_ed["luttinger_K_est"])
+        var_n_hc = float(hc_ed["onsite_number_variance"])
+
+        def _eval_u(u_val: float) -> LimitPointAudit:
+            u_f = float(u_val)
+            if u_f <= 0.0:
+                raise ProjectionRefusalError(f"Bosonic on-site U must be > 0 (got {u_f}).")
+            eps = abs(float(t)) / u_f
+            sc = BoseHubbardChain(
+                L, bc=bc, n_max=int(n_max_soft), n_bosons=nb, t=float(t), U=u_f, V=float(V)
+            )
+            sc_ed = sc.exact_sector_ed(compute_gap=True)
+            e_sc = float(sc_ed["energy_per_site"])
+            gap_sc = float(sc_ed["neutral_gap"] or 0.0)
+            var_n_sc = float(sc_ed["onsite_number_variance"])
+            n_fill = float(nb) / float(L)
+            # Exact mean <n_i (n_i - 1) / 2> = 0.5 * (<n_i^2> - <n_i>) = 0.5 * (Var(n_i) + n_fill^2 - n_fill)
+            # (strictly 0 in the hard-core n_i in {0, 1} subspace where n_i^2 == n_i!)
+            multi_occ_leak = max(0.0, 0.5 * (var_n_sc + n_fill * n_fill - n_fill))
+
+            obs_map, max_oa, max_or = _build_observable_residual_map(
+                {
+                    "condensate_fraction": (float(sc_ed["condensate_fraction"]), f_cond_hc),
+                    "luttinger_K_est": (float(sc_ed["luttinger_K_est"]), k_est_hc),
+                    "onsite_number_variance": (var_n_sc, var_n_hc),
+                },
+                rel_floor=0.02,
+            )
+            e_abs = abs(e_sc - e_hc)
+            return LimitPointAudit(
+                control_value=u_f,
+                small_parameter_epsilon=eps,
+                parent_energy_shifted=e_sc,
+                effective_energy=e_hc,
+                energy_abs_error=e_abs,
+                energy_rel_error=e_abs / max(0.05, abs(e_hc)),
+                parent_gap=gap_sc,
+                effective_gap=gap_hc,
+                gap_abs_error=abs(gap_sc - gap_hc),
+                observable_residuals=obs_map,
+                max_observable_abs_error=max_oa,
+                max_observable_rel_error=max_or,
+                subspace_leakage=multi_occ_leak,
+            )
+
+        pullback_dict = {
+            "boson_annihilation_b_i": "P_{n<=1} b_i P_{n<=1} == S_i^- (Matsubara-Matsuda hard-core map)",
+            "number_operator_n_i": "S_i^z + 1/2 (n_i^2 == n_i)",
+            "superexchange_correction_order": "-O(t^2 / U) virtual n_i = 2 excursion",
+        }
+        return cls(
+            reduction_kind="softcore_to_hardcore_boson",
+            parent_description=f"1D Soft-Core Extended Bose-Hubbard Chain (L={L}, N={nb}, n_max={n_max_soft}, V={V:g})",
+            effective_description=f"1D Hard-Core Boson / XXZ Chain (L={L}, N={nb}, n_max=1, V={V:g})",
+            control_parameter_name="U",
+            small_parameter_formula="|t| / U",
+            theoretical_error_order=1,
+            operating_control_value=float(U_operating),
+            default_sequence=U_sequence,
+            operator_pullback_dictionary=pullback_dict,
+            point_evaluator=_eval_u,
+            effective_model_object=hc,
+        )
+
+    # ------------------------------------------------------------------------
+    # Canonical Reduction 4: 2-Ion Fock Cluster -> 2nd-Order SW Spin Exchange
+    # ------------------------------------------------------------------------
+
+    @classmethod
+    def fock_cluster_to_spin_exchange(
+        cls,
+        ion_or_spec: SingleIonResult | Mapping[str, Any],
+        *,
+        bond_spec: Mapping[str, Any],
+        axis: str = "z",
+        hopping_scale_operating: float = 1.0,
+        hopping_scale_sequence: Sequence[float] = (1.6, 1.0, 0.5, 0.25, 0.125),
+    ) -> "EffectiveModel":
+        """
+        Certifies Stage-3 2nd-order Schrieffer-Wolff spin-exchange downfolding against exact
+        non-perturbative 2-ion Fock-space Löwdin ED as hopping `alpha * t_0 -> 0`
+        (`epsilon = ||alpha * t_0||_2 / U -> 0`).
+
+        Normalizes energies and exchange couplings by `alpha^2` so the leading `O(t^2 / U)`
+        superexchange stays fixed (`O(1)`) while 4th-order `O(t^4 / U^3)` deviations and
+        charge-transfer subspace leakage both decay quadratically as `O(epsilon^2)` (`p_th = 2`)!
+        """
+        ion_res = ion_or_spec if isinstance(ion_or_spec, SingleIonResult) else solve_single_ion(ion_or_spec)
+        proj = project_low_energy_multiplet(ion_res, keep="lowest_multiplet")
+        u_coul = max(
+            100.0,
+            float(getattr(ion_res.model, "U_meV", getattr(ion_res.spec, "U_meV", 2500.0)) or 2500.0),
+        )
+        t_base_mev, geom_lbl = build_octahedral_hopping_matrix(
+            bond_spec, n_orb=ion_res.model.n_orb, default_axis=axis, energy_unit="meV"
+        )
+        t_norm_base = max(1.0e-6, float(np.linalg.norm(t_base_mev, ord=2)))
+
+        # Exact reference in the alpha -> 0 limit IS the exact alpha^2-scaled 2nd-order SW tensor!
+        sw_ref = downfold_two_site_exchange(
+            proj,
+            {"matrix": t_base_mev, "axis": axis, "geometry": geom_lbl},
+            bond_label=axis,
+            method="second_order_sw",
+            strict=False,
+        )
+        ew_sw = np.sort(np.linalg.eigvalsh(sw_ref.effective_hamiltonian_meV))
+        e_mean_sw = float(np.mean(ew_sw))
+        spread_sw = float(ew_sw[-1] - ew_sw[0])
+        j_sw_ten = sw_ref.exchange_tensor_meV.copy()
+        j_scale = max(1.0e-4, float(np.linalg.norm(j_sw_ten, ord="fro")), spread_sw)
+
+        def _eval_hop_scale(alpha_val: float) -> LimitPointAudit:
+            alpha = float(alpha_val)
+            if alpha <= 0.0:
+                raise ProjectionRefusalError(f"hopping_scale must be > 0 (got {alpha}).")
+            t_cur = alpha * t_base_mev
+            eps = (alpha * t_norm_base) / u_coul
+            ex_low = downfold_two_site_exchange(
+                proj,
+                {"matrix": t_cur, "axis": axis, "geometry": geom_lbl},
+                bond_label=axis,
+                method="exact_lowdin",
+                strict=False,
+            )
+            inv_a2 = 1.0 / (alpha * alpha)
+            ew_ex = np.sort(np.linalg.eigvalsh(ex_low.effective_hamiltonian_meV)) * inv_a2
+            e_mean_ex = float(np.mean(ew_ex))
+            spread_ex = float(ew_ex[-1] - ew_ex[0])
+            j_ex_ten = ex_low.exchange_tensor_meV * inv_a2
+            leak = float(ex_low.certificate.leakage_weight)
+
+            obs_map, max_oa, max_or = _build_observable_residual_map(
+                {
+                    "J_meV_normalized": (float(ex_low.J_meV * inv_a2), float(sw_ref.J_meV)),
+                    "K_meV_normalized": (float(ex_low.K_meV * inv_a2), float(sw_ref.K_meV)),
+                    "Gamma_meV_normalized": (float(ex_low.Gamma_meV * inv_a2), float(sw_ref.Gamma_meV)),
+                    "multiplet_bandwidth_meV_normalized": (spread_ex, spread_sw),
+                    "exchange_frobenius_norm_normalized": (
+                        float(np.linalg.norm(j_ex_ten, ord="fro")),
+                        float(np.linalg.norm(j_sw_ten, ord="fro")),
+                    ),
+                },
+                rel_floor=0.05 * j_scale,
+            )
+            # Full 4-state multiplet spectral error max_m |E_m^{Fock}(alpha)/alpha^2 - E_m^{SW2}|
+            e_abs = float(np.max(np.abs(ew_ex - ew_sw)))
+            return LimitPointAudit(
+                control_value=alpha,
+                small_parameter_epsilon=eps,
+                parent_energy_shifted=e_mean_ex,
+                effective_energy=e_mean_sw,
+                energy_abs_error=e_abs,
+                energy_rel_error=e_abs / j_scale,
+                parent_gap=spread_ex,
+                effective_gap=spread_sw,
+                gap_abs_error=abs(spread_ex - spread_sw),
+                observable_residuals=obs_map,
+                max_observable_abs_error=max_oa,
+                max_observable_rel_error=max_or,
+                subspace_leakage=leak,
+            )
+
+        pullback_dict = {
+            "two_ion_vacuum_shift_meV": 2.0 * float(ion_res.ground_energy_raw_meV),
+            "sw2_reference_JKGamma_meV": {
+                "J": float(sw_ref.J_meV),
+                "K": float(sw_ref.K_meV),
+                "Gamma": float(sw_ref.Gamma_meV),
+                "Gamma_prime": float(sw_ref.Gamma_prime_meV),
+            },
+            "operator_dictionary": proj.operator_dictionary.to_summary_dict(),
+        }
+        return cls(
+            reduction_kind="fock_cluster_to_spin_exchange",
+            parent_description=f"2-Ion {ion_res.spec.shell} Fock-Space Cluster Exact Löwdin (U={u_coul:g} meV, {axis}-bond)",
+            effective_description=f"2nd-Order Schrieffer-Wolff Pseudospin S={proj.effective_spin:g} Exchange Dimer",
+            control_parameter_name="hopping_scale_alpha",
+            small_parameter_formula="||alpha * t_0||_2 / U_meV",
+            theoretical_error_order=2,
+            operating_control_value=float(hopping_scale_operating),
+            default_sequence=hopping_scale_sequence,
+            operator_pullback_dictionary=pullback_dict,
+            point_evaluator=_eval_hop_scale,
+            effective_model_object=sw_ref,
+        )
+
+
+# ============================================================================
+# 3. `ResidualCoupling` Engine A: Inter-Cluster CPT / RPA Susceptibility
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ClusterPerturbationResult:
+    """
+    CPT / RPA inter-cluster magnetic dressing result (`StageKind.SUBSPACE_PROJECTION`, `is_exact=False`),
+    auditing Stoner magnetic ordering instabilities `lambda_max(T) >= 1`.
+    """
+
+    stage_kind: StageKind
+    is_exact: bool
+    temperatures_K: np.ndarray
+    q_vectors: np.ndarray
+    chi_bare_emu_per_mol: np.ndarray  # (n_T, n_q, 3, 3) static bare cluster tensor
+    chi_cpt_emu_per_mol: np.ndarray  # (n_T, n_q, 3, 3) dressed static tensor
+    chi_cpt_q0_emu_per_mol: np.ndarray  # (n_T, 3, 3) uniform q = 0 bulk susceptibility
+    chi_cpt_q0_iso_emu_per_mol: np.ndarray  # (n_T,)
+    stoner_max_eigenvalue_vs_T: np.ndarray  # (n_T,) max_{q, alpha} eig(-chi_0^{1/2} J_tilde(q) chi_0^{1/2})
+    ordering_q_index_vs_T: np.ndarray  # (n_T,) int64
+    estimated_neel_temperature_K: float | None
+    is_paramagnetic_stable: bool
+    omegas_meV: np.ndarray | None = None
+    chi_dyn_cpt_ion_muB2_per_meV: np.ndarray | None = None  # optional (n_T, 3, 3, n_q, n_omega) complex128
+    sqw_cpt_tensor_muB2_per_meV: np.ndarray | None = None  # optional FDT-reconstructed S_{ab}^{CPT}(q, w; T)
+    warnings: Tuple[str, ...] = ()
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "stage_kind": self.stage_kind.value,
+            "is_exact": False,
+            "temperatures_K": self.temperatures_K.tolist(),
+            "q_vectors": self.q_vectors.tolist(),
+            "chi_cpt_q0_iso_emu_per_mol": self.chi_cpt_q0_iso_emu_per_mol.tolist(),
+            "stoner_max_eigenvalue_vs_T": self.stoner_max_eigenvalue_vs_T.tolist(),
+            "estimated_neel_temperature_K": self.estimated_neel_temperature_K,
+            "is_paramagnetic_stable": bool(self.is_paramagnetic_stable),
+            "has_dynamical_cpt": self.chi_dyn_cpt_ion_muB2_per_meV is not None,
+            "warnings": list(self.warnings),
+        }
+
+
+def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarray) -> np.ndarray:
+    """
+    Hilbert / Kramers-Kronig principal-value transform on a uniform or general `omegas` grid:
+        `chi'(w_i) = (1 / pi) P int dw' chi''(w') / (w' - w_i)`
+    evaluated via singularity-subtracted trapezoidal quadrature (`[chi''(w') - chi''(w_i)] / (w' - w_i)`).
+    """
+    n_w = int(omegas.size)
+    dw = np.gradient(omegas)
+    # Broadcast: chi_imag_w has shape (..., n_w)
+    orig_shape = chi_imag_w.shape
+    flat = chi_imag_w.reshape(-1, n_w)
+    out = np.zeros_like(flat)
+    w_min, w_max = float(omegas[0]), float(omegas[-1])
+    for i in range(n_w):
+        wi = float(omegas[i])
+        diff_w = omegas - wi
+        safe = np.abs(diff_w) > 1.0e-12
+        num = flat - flat[:, i : i + 1]
+        quot = np.zeros_like(flat)
+        quot[:, safe] = num[:, safe] / diff_w[None, safe]
+        integral = quot @ dw
+        # Principal-value boundary log term: chi''(w_i) * ln |(w_max - w_i) / (w_i - w_min)|
+        d_hi = abs(w_max - wi)
+        d_lo = abs(wi - w_min)
+        if d_hi > 1.0e-12 and d_lo > 1.0e-12:
+            integral = integral + flat[:, i] * math.log(d_hi / d_lo)
+        out[:, i] = integral / math.pi
+    return out.reshape(orig_shape)
+
+
+def cluster_perturbation_susceptibility(
+    cluster_chi_or_result: Any,
+    inter_cluster_bonds: Sequence[Tuple[Sequence[float], Any]],
+    *,
+    temperatures_K: Sequence[float] | np.ndarray | None = None,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    g_tensor: np.ndarray | Sequence[Sequence[float]] | float = 2.0,
+    exchange_acts_on: str = "spin",
+    strict: bool = True,
+) -> ClusterPerturbationResult:
+    """
+    Dresses exact or MPS cluster magnetic susceptibilities `chi_0` with residual inter-cluster
+    exchange `V_inter = (1/2) sum_{delta} S_i^T J_delta S_{i + delta}` via CPT / RPA:
+
+        `chi_CPT^{ion}(q, w; T) = [I_3 + chi_0^{ion}(q, w; T) J_tilde(q)]^{-1} chi_0^{ion}(q, w; T)`,
+
+    where `J(q) = sum_{delta} J_delta exp(-i q . delta)` sums over directed inter-cluster neighbor
+    vectors `delta` (`J_delta > 0` = antiferromagnetic!) and:
+      - `exchange_acts_on="spin"` (default): `mu = g S => J_tilde(q) = (g^{-1})^T J(q) g^{-1}` [`meV / mu_B^2`],
+        reproducing exact Curie-Weiss `k_B Theta_CW = -(z_perp S(S+1) / 3) J_perp` at `q = 0`!
+      - `exchange_acts_on="moment"`: `V_inter` is already written in `mu_B` dipole units (`J_tilde(q) = J(q)`).
+
+    Accepts:
+      - Raw `(n_T, 3, 3)` or `(n_T, n_q, 3, 3)` static molar `chi_0` arrays [in `emu / mol`],
+      - `FTLMResult`, `PurificationResult`, `METTSResult`, `SectorThermalResult`, `MultiLevelCEFLatticeResult`,
+      - `FiniteTDynamicsResult` (dressing **both** static `q`-resolved susceptibility AND full 3x3
+        frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!).
+    """
+    # Resolve bare static (and optional dynamical) cluster susceptibility
+    dyn_omegas: np.ndarray | None = None
+    chi_im_33_tqw: np.ndarray | None = None
+
+    if hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol"):
+        temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
+        chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_tensor_emu_per_mol, dtype=np.float64)
+        chi_bare_tq_mol = chi_q0_mol[:, None, :, :]  # q-independent single-cluster / q_par=0 tensor
+    elif hasattr(cluster_chi_or_result, "chi_kubo_sum_rule_tensor_emu_per_mol") and (
+        cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol is not None
+    ):
+        temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
+        if q_vectors is None:
+            q_vectors = cluster_chi_or_result.q_vectors
+        dyn_omegas = np.asarray(cluster_chi_or_result.omegas_meV, dtype=np.float64).reshape(-1)
+        if cluster_chi_or_result.chi_imag_tensor is not None:
+            chi_im_33_tqw = np.asarray(cluster_chi_or_result.chi_imag_tensor, dtype=np.complex128)
+        chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol, dtype=np.float64)
+        chi_bare_tq_mol = chi_q0_mol[:, None, :, :]
+    else:
+        if temperatures_K is None:
+            raise ValueError("temperatures_K is required when passing a raw susceptibility ndarray.")
+        temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        arr = np.asarray(cluster_chi_or_result, dtype=np.float64)
+        if arr.ndim == 3 and arr.shape[1:] == (3, 3):
+            chi_bare_tq_mol = arr[:, None, :, :]
+        elif arr.ndim == 4 and arr.shape[2:] == (3, 3):
+            chi_bare_tq_mol = arr
+        else:
+            raise ValueError(
+                f"Expected raw susceptibility shape (n_T, 3, 3) or (n_T, n_q, 3, 3), got {arr.shape}."
+            )
+
+    if not inter_cluster_bonds:
+        raise ValueError("inter_cluster_bonds must contain at least one (delta_vec, J_matrix_meV) pair.")
+    d0 = np.asarray(inter_cluster_bonds[0][0], dtype=np.float64).reshape(-1)
+    sp_dim = int(d0.size)
+
+    if q_vectors is None:
+        if sp_dim == 1:
+            qs = np.linspace(0.0, math.pi, 17, dtype=np.float64)[:, None]
+        else:
+            # Include Gamma (0) and standard commensurate ordering points (pi, 0), (0, pi), (pi, pi)
+            pts = [[0.0] * sp_dim]
+            for mask in range(1, 1 << min(sp_dim, 3)):
+                pts.append([math.pi if ((mask >> d_i) & 1) else 0.0 for d_i in range(sp_dim)])
+            qs = np.asarray(pts, dtype=np.float64)
+    else:
+        qs = np.asarray(q_vectors, dtype=np.float64)
+        if qs.ndim == 1:
+            qs = qs[:, None]
+
+    n_t = int(temps.size)
+    n_q = int(qs.shape[0])
+    if chi_bare_tq_mol.shape[1] == 1 and n_q > 1:
+        chi_bare_tq_mol = np.broadcast_to(chi_bare_tq_mol, (n_t, n_q, 3, 3)).copy()
+    elif chi_bare_tq_mol.shape[1] != n_q:
+        raise ValueError(
+            f"Cluster susceptibility q-count {chi_bare_tq_mol.shape[1]} != q_vectors count {n_q}."
+        )
+
+    # Resolve g^{-1} for spin -> magnetic-moment coupling conversion
+    ex_mode = str(exchange_acts_on).strip().lower()
+    if ex_mode == "spin":
+        g_arr = np.asarray(g_tensor, dtype=np.float64)
+        if g_arr.ndim == 0:
+            g_mat = float(g_arr) * np.eye(3, dtype=np.float64)
+        elif g_arr.shape == (3,):
+            g_mat = np.diag(g_arr)
+        else:
+            g_mat = g_arr.reshape(3, 3)
+        g_inv = np.linalg.inv(g_mat)
+    elif ex_mode in ("moment", "magnetic_moment", "mu_b"):
+        g_inv = np.eye(3, dtype=np.float64)
+    else:
+        raise ValueError(f"Unknown exchange_acts_on {exchange_acts_on!r}; expected 'spin' or 'moment'.")
+
+    # Build Hermitian J_tilde(q) = (g^{-1})^T [sum_delta J_delta exp(-i q . delta)] g^{-1} [meV / mu_B^2]
+    j_tilde_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
+    for delta_raw, j_raw in inter_cluster_bonds:
+        dv = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
+        if dv.size != qs.shape[1]:
+            raise ValueError(f"Bond displacement dim {dv.size} != q_vectors dim {qs.shape[1]}.")
+        ja = np.asarray(j_raw, dtype=np.float64)
+        jm = float(ja) * np.eye(3, dtype=np.float64) if ja.ndim == 0 else (np.diag(ja) if ja.shape == (3,) else ja.reshape(3, 3))
+        jm_tilde = g_inv.T @ jm @ g_inv
+        ph = np.exp(-1j * (qs @ dv))
+        j_tilde_q += ph[:, None, None] * jm_tilde[None, :, :]
+    j_tilde_q = 0.5 * (j_tilde_q + np.swapaxes(j_tilde_q.conj(), -1, -2))
+
+    # If dynamical chi''(q, w) is available, reconstruct static q-resolved bare Kubo chi_0^{ion}(q, w=0; T) via FDT/KK!
+    chi_dyn_0_tqw: np.ndarray | None = None
+    if chi_im_33_tqw is not None and dyn_omegas is not None and chi_im_33_tqw.shape[3] == n_q:
+        # Causal response chi_0(q, w) = chi'_0(q, w) + i chi''_0(q, w) via Kramers-Kronig on Hermitian/anti-Hermitian parts:
+        # Note: dissipative susceptibility matrix chi''_{ab}(q, w) = (1 / 2i)[chi_{ab}(q, w) - chi_{ba}^*(q, w)] is Hermitian!
+        # By matrix Kramers-Kronig, reactive Hermitian part chi'_H(q, w) = KK[chi''(q, w)]!
+        chi_re_tqw = _kramers_kronig_real_from_imag_grid(dyn_omegas, chi_im_33_tqw)
+        chi_dyn_0_tqw = chi_re_tqw + 1.0j * chi_im_33_tqw
+        w0_idx = int(np.argmin(np.abs(dyn_omegas)))
+        chi_static_ion_from_kk = np.real(0.5 * (chi_re_tqw[:, :, :, :, w0_idx] + np.swapaxes(chi_re_tqw[:, :, :, :, w0_idx].conj(), 1, 2)))
+        # Add q-independent Van Vleck shift (difference between total q=0 static tensor and KK elastic+inelastic window)
+        q0_i = int(np.argmin(np.linalg.norm(qs, axis=1)))
+        vv_offset_ion = (chi_bare_tq_mol[:, q0_i, :, :] / CHI_ION_MEV_TO_EMU_PER_MOL) - chi_static_ion_from_kk[:, :, :, q0_i]
+        for iq in range(n_q):
+            chi_bare_tq_mol[:, iq, :, :] = CHI_ION_MEV_TO_EMU_PER_MOL * (
+                chi_static_ion_from_kk[:, :, :, iq] + vv_offset_ion
+            )
+            chi_dyn_0_tqw[:, :, :, iq, :] += vv_offset_ion[:, :, :, None]
+
+    eye3 = np.eye(3, dtype=np.complex128)
+    chi_cpt_tq_mol = np.zeros((n_t, n_q, 3, 3), dtype=np.float64)
+    stoner_max = np.zeros(n_t, dtype=np.float64)
+    ord_q_idx = np.zeros(n_t, dtype=np.int64)
+    warnings: List[str] = []
+
+    for ti in range(n_t):
+        best_lam = -1.0e30
+        best_iq = 0
+        for iq in range(n_q):
+            c0_ion = 0.5 * (chi_bare_tq_mol[ti, iq] + chi_bare_tq_mol[ti, iq].T) / CHI_ION_MEV_TO_EMU_PER_MOL
+            ew0, ev0 = np.linalg.eigh(c0_ion)
+            ew0_pos = np.maximum(0.0, ew0)
+            c0_sqrt = (ev0 * np.sqrt(ew0_pos)[None, :]) @ ev0.T
+            m_stoner = -c0_sqrt @ j_tilde_q[iq] @ c0_sqrt
+            m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
+            lam_q = float(np.max(np.linalg.eigvalsh(m_stoner)))
+            if lam_q > best_lam:
+                best_lam = lam_q
+                best_iq = iq
+
+            denom_mat = eye3 + c0_ion.astype(np.complex128) @ j_tilde_q[iq]
+            if lam_q < 0.999999:
+                c_dressed = np.linalg.solve(denom_mat, c0_ion.astype(np.complex128))
+                c_herm = 0.5 * (c_dressed + c_dressed.conj().T)
+                chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+            else:
+                chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
+
+        stoner_max[ti] = best_lam
+        ord_q_idx[ti] = best_iq
+
+    # Estimate mean-field / CPT Néel ordering temperature T_N^{CPT} where stoner_max(T) crosses 1.0
+    t_neel: float | None = None
+    t_order = np.argsort(temps)  # ascending T
+    t_asc = temps[t_order]
+    s_asc = stoner_max[t_order]
+    for k in range(len(t_asc) - 1):
+        if (s_asc[k] >= 1.0 and s_asc[k + 1] < 1.0) or (s_asc[k] < 1.0 and s_asc[k + 1] >= 1.0):
+            ds = float(s_asc[k + 1] - s_asc[k])
+            frac = (1.0 - float(s_asc[k])) / ds if abs(ds) > 1.0e-15 else 0.0
+            t_neel = float(t_asc[k] + frac * (t_asc[k + 1] - t_asc[k]))
+            break
+    if t_neel is None and np.all(s_asc >= 1.0):
+        t_neel = float(t_asc[-1])
+
+    stable = bool(np.all(stoner_max < 1.0))
+    if not stable:
+        bad_i = int(np.argmax(stoner_max))
+        q_ord = qs[int(ord_q_idx[bad_i])].tolist()
+        msg = (
+            f"CPT/RPA Stoner ordering instability lambda_max = {stoner_max[bad_i]:.4f} >= 1.0 "
+            f"at T = {temps[bad_i]:g} K, q_ord = {q_ord}"
+            + (f" (estimated T_N^CPT ~ {t_neel:.3f} K)" if t_neel is not None else "")
+            + "; paramagnetic RPA breaks down in the ordered phase."
+        )
+        warnings.append(msg)
+        if strict:
+            raise ProjectionRefusalError(msg)
+
+    # Optional full 3x3 frequency-dependent CPT dressing & FDT S_{ab}^{CPT}(q, omega; T)
+    chi_dyn_cpt: np.ndarray | None = None
+    sqw_cpt: np.ndarray | None = None
+    if stable and chi_dyn_0_tqw is not None and dyn_omegas is not None:
+        n_w = int(dyn_omegas.size)
+        chi_dyn_cpt = np.zeros_like(chi_dyn_0_tqw)
+        sqw_cpt = np.zeros_like(chi_dyn_0_tqw)
+        betas = 1.0 / (KB_MEV_PER_K * temps)
+        for ti in range(n_t):
+            beta = float(betas[ti])
+            for iq in range(n_q):
+                jt = j_tilde_q[iq]
+                for iw in range(n_w):
+                    c0_w = chi_dyn_0_tqw[ti, :, :, iq, iw]
+                    c_cpt_w = np.linalg.solve(eye3 + c0_w @ jt, c0_w)
+                    chi_dyn_cpt[ti, :, :, iq, iw] = c_cpt_w
+                    # Dissipative Hermitian part: chi''_{CPT} = (1 / 2i) (chi_CPT - chi_CPT^dag)
+                    chi_im_w = -0.5j * (c_cpt_w - c_cpt_w.conj().T)
+                    wv = float(dyn_omegas[iw])
+                    bw = beta * wv
+                    if abs(bw) <= 1.0e-7:
+                        bose_fdt = 2.0 / max(beta, 1.0e-12)
+                    elif bw > 60.0:
+                        bose_fdt = 2.0
+                    elif bw < -60.0:
+                        bose_fdt = 0.0
+                    else:
+                        bose_fdt = 2.0 / (1.0 - math.exp(-bw))
+                    s_mat = bose_fdt * chi_im_w
+                    ew_s, ev_s = np.linalg.eigh(0.5 * (s_mat + s_mat.conj().T))
+                    sqw_cpt[ti, :, :, iq, iw] = (ev_s * np.maximum(0.0, ew_s)[None, :]) @ ev_s.conj().T
+
+    q0_idx = int(np.argmin(np.linalg.norm(qs, axis=1)))
+    chi_q0 = chi_cpt_tq_mol[:, q0_idx, :, :]
+    chi_q0_iso = np.trace(chi_q0, axis1=1, axis2=2) / 3.0
+
+    return ClusterPerturbationResult(
+        stage_kind=StageKind.SUBSPACE_PROJECTION,
+        is_exact=False,
+        temperatures_K=temps,
+        q_vectors=qs,
+        chi_bare_emu_per_mol=chi_bare_tq_mol,
+        chi_cpt_emu_per_mol=chi_cpt_tq_mol,
+        chi_cpt_q0_emu_per_mol=chi_q0,
+        chi_cpt_q0_iso_emu_per_mol=chi_q0_iso,
+        stoner_max_eigenvalue_vs_T=stoner_max,
+        ordering_q_index_vs_T=ord_q_idx,
+        estimated_neel_temperature_K=t_neel,
+        is_paramagnetic_stable=stable,
+        omegas_meV=dyn_omegas,
+        chi_dyn_cpt_ion_muB2_per_meV=chi_dyn_cpt,
+        sqw_cpt_tensor_muB2_per_meV=sqw_cpt,
+        warnings=tuple(warnings),
+    )
+
+
+# ============================================================================
+# 4. `ResidualCoupling` Engine B: 1st + 2nd-Order SW Perturbative Projection
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class PerturbativeResidualResult:
+    """
+    1st- and 2nd-order Takahashi / Schrieffer-Wolff effective Hamiltonian and dressed operator
+    pullback on the lowest `keep_dim` eigenstates of `H_0` under residual coupling `V`.
+    """
+
+    stage_kind: StageKind
+    is_exact: bool
+    full_dim: int
+    keep_dim: int
+    unperturbed_gap: float
+    offdiag_coupling_norm: float
+    perturbation_ratio_v_over_gap: float
+    h_eff_1st_order: np.ndarray  # (keep_dim, keep_dim)
+    h_eff_2nd_order: np.ndarray  # (keep_dim, keep_dim)
+    dressed_subspace_isometry: np.ndarray  # (full_dim, keep_dim) U_SW with U_SW^dag U_SW == I
+    pulled_back_observables_1st: Dict[str, np.ndarray]
+    pulled_back_observables_2nd: Dict[str, np.ndarray]
+    exact_low_eigenvalues: np.ndarray
+    eff_1st_eigenvalues: np.ndarray
+    eff_2nd_eigenvalues: np.ndarray
+    spectrum_max_err_1st: float
+    spectrum_max_err_2nd: float
+    subspace_leakage_exact: float
+    observable_ground_errors_1st: Dict[str, float]
+    observable_ground_errors_2nd: Dict[str, float]
+    warnings: Tuple[str, ...]
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "stage_kind": self.stage_kind.value,
+            "is_exact": False,
+            "full_dim": int(self.full_dim),
+            "keep_dim": int(self.keep_dim),
+            "unperturbed_gap": float(self.unperturbed_gap),
+            "offdiag_coupling_norm": float(self.offdiag_coupling_norm),
+            "perturbation_ratio_v_over_gap": float(self.perturbation_ratio_v_over_gap),
+            "spectrum_max_err_1st": float(self.spectrum_max_err_1st),
+            "spectrum_max_err_2nd": float(self.spectrum_max_err_2nd),
+            "subspace_leakage_exact": float(self.subspace_leakage_exact),
+            "observable_ground_errors_1st": dict(self.observable_ground_errors_1st),
+            "observable_ground_errors_2nd": dict(self.observable_ground_errors_2nd),
+            "warnings": list(self.warnings),
+        }
+
+
+def project_residual_perturbation(
+    h0: np.ndarray,
+    v_residual: np.ndarray,
+    *,
+    keep_dim: int,
+    observables: Mapping[str, np.ndarray] | None = None,
+    degeneracy_tol: float = 1.0e-7,
+    max_perturbation_ratio: float = 0.45,
+    strict: bool = True,
+) -> PerturbativeResidualResult:
+    """
+    Projects `H = H_0 + V` onto the lowest `keep_dim` eigenstates `P_0` of `H_0` via 1st- and
+    2nd-order Takahashi / Schrieffer-Wolff perturbation theory, constructing the polar-orthonormalized
+    dressed basis `U_SW` for 2nd-order observable pullback `O_eff^{(2)} = U_SW^dag O U_SW` and
+    measuring exact residuals against full `(H_0 + V)` diagonalization.
+    """
+    h0_m = np.asarray(h0, dtype=np.complex128)
+    v_m = np.asarray(v_residual, dtype=np.complex128)
+    if h0_m.ndim != 2 or h0_m.shape[0] != h0_m.shape[1] or v_m.shape != h0_m.shape:
+        raise ValueError(f"h0 and v_residual must be matching square matrices (got {h0_m.shape}, {v_m.shape}).")
+    d_full = int(h0_m.shape[0])
+    dk = int(keep_dim)
+    if dk < 1 or dk >= d_full:
+        raise ValueError(f"keep_dim must satisfy 1 <= keep_dim < full_dim ({d_full}), got {dk}.")
+
+    h0_h = 0.5 * (h0_m + h0_m.conj().T)
+    v_h = 0.5 * (v_m + v_m.conj().T)
+    ew0, ev0 = np.linalg.eigh(h0_h)
+    e_p = np.asarray(ew0[:dk], dtype=np.float64)
+    e_q = np.asarray(ew0[dk:], dtype=np.float64)
+    p_vecs = ev0[:, :dk]
+    q_vecs = ev0[:, dk:]
+
+    gap0 = float(e_q[0] - e_p[-1])
+    if gap0 <= float(degeneracy_tol):
+        raise ProjectionRefusalError(
+            f"keep_dim = {dk} cuts across a degenerate or gapless manifold of H_0 "
+            f"(E_{dk} - E_{dk - 1} = {gap0:.3e} <= {degeneracy_tol:.1e})."
+        )
+
+    v_pp = p_vecs.conj().T @ v_h @ p_vecs
+    v_qp = q_vecs.conj().T @ v_h @ p_vecs  # (d_full - dk, dk)
+    off_norm = float(np.linalg.norm(v_qp, ord=2))
+    ratio = off_norm / gap0
+    warnings: List[str] = []
+    if ratio > float(max_perturbation_ratio):
+        msg = (
+            f"Perturbation ratio ||Q V P||_2 / Delta E_0 = {ratio:.3f} exceeds "
+            f"max_perturbation_ratio = {max_perturbation_ratio:.2f}."
+        )
+        warnings.append(msg)
+        if strict:
+            raise ProjectionRefusalError(msg)
+
+    h_eff_1 = np.diag(e_p.astype(np.complex128)) + 0.5 * (v_pp + v_pp.conj().T)
+    # Energy denominators D_{alpha, a} = E_alpha^{(0)} - E_a^{(0)} > 0
+    denom_qa = e_q[:, None] - e_p[None, :]  # (d_q, dk)
+    s_gen_qp = v_qp / denom_qa  # 1st-order SW generator block <alpha | S_1 | a> = -V_{alpha, a} / (E_alpha - E_a)
+    sw2_corr = -0.5 * (v_qp.conj().T @ s_gen_qp + s_gen_qp.conj().T @ v_qp)
+    h_eff_2 = 0.5 * ((h_eff_1 + sw2_corr) + (h_eff_1 + sw2_corr).conj().T)
+
+    # 1st-order Schrieffer-Wolff dressed subspace vectors: |a_dress> = |a> - sum_alpha |alpha> V_{alpha,a} / (E_alpha - E_a)
+    # Polar orthonormalization U_SW = U_raw (U_raw^dag U_raw)^{-1/2} preserves O(V^2 / Delta^2) norm normalization!
+    u_raw = p_vecs - q_vecs @ s_gen_qp
+    u_l, _, vh_r = np.linalg.svd(u_raw, full_matrices=False)
+    u_sw = u_l @ vh_r
+
+    obs_in = dict(observables or {})
+    pb_1: Dict[str, np.ndarray] = {}
+    pb_2: Dict[str, np.ndarray] = {}
+    for name, op_raw in obs_in.items():
+        op_m = np.asarray(op_raw, dtype=np.complex128).reshape(d_full, d_full)
+        o1 = p_vecs.conj().T @ op_m @ p_vecs
+        o2 = u_sw.conj().T @ op_m @ u_sw
+        pb_1[str(name)] = o1
+        pb_2[str(name)] = o2
+
+    # Exact full-space audit against H_0 + V
+    ew_full, ev_full = np.linalg.eigh(h0_h + v_h)
+    # Match the dk eigenstates with maximum overlap onto P_0 (robust against level crossings far above P_0)
+    ov_p = p_vecs.conj().T @ ev_full
+    w_p = np.sum(np.abs(ov_p) ** 2, axis=0)
+    sel = np.sort(np.argsort(w_p)[::-1][:dk])
+    ew_ex = np.sort(np.asarray(ew_full[sel], dtype=np.float64))
+    psi_ex = ev_full[:, sel]
+    leak_ex = max(0.0, float(1.0 - np.sum(w_p[sel]) / float(dk)))
+
+    ew1, u1_e = np.linalg.eigh(h_eff_1)
+    ew2, u2_e = np.linalg.eigh(h_eff_2)
+    err_sp_1 = float(np.max(np.abs(ew1 - ew_ex)))
+    err_sp_2 = float(np.max(np.abs(ew2 - ew_ex)))
+
+    # Ground-state (or degenerate ground-manifold trace-averaged) observable audit
+    g_deg = int(np.sum((ew_ex - ew_ex[0]) <= max(1.0e-9, float(degeneracy_tol))))
+    g_deg = max(1, min(dk, g_deg))
+    psi_g_ex = ev_full[:, np.argsort(ew_full)[:g_deg]]
+    u1_g = u1_e[:, :g_deg]
+    u2_g = u2_e[:, :g_deg]
+
+    obs_err_1: Dict[str, float] = {}
+    obs_err_2: Dict[str, float] = {}
+    for name, op_raw in obs_in.items():
+        op_m = np.asarray(op_raw, dtype=np.complex128).reshape(d_full, d_full)
+        val_ex = float(np.real(np.trace(psi_g_ex.conj().T @ op_m @ psi_g_ex))) / float(g_deg)
+        val_1 = float(np.real(np.trace(u1_g.conj().T @ pb_1[str(name)] @ u1_g))) / float(g_deg)
+        val_2 = float(np.real(np.trace(u2_g.conj().T @ pb_2[str(name)] @ u2_g))) / float(g_deg)
+        obs_err_1[str(name)] = abs(val_1 - val_ex)
+        obs_err_2[str(name)] = abs(val_2 - val_ex)
+
+    return PerturbativeResidualResult(
+        stage_kind=StageKind.SUBSPACE_PROJECTION,
+        is_exact=False,
+        full_dim=d_full,
+        keep_dim=dk,
+        unperturbed_gap=gap0,
+        offdiag_coupling_norm=off_norm,
+        perturbation_ratio_v_over_gap=ratio,
+        h_eff_1st_order=h_eff_1,
+        h_eff_2nd_order=h_eff_2,
+        dressed_subspace_isometry=u_sw,
+        pulled_back_observables_1st=pb_1,
+        pulled_back_observables_2nd=pb_2,
+        exact_low_eigenvalues=ew_ex,
+        eff_1st_eigenvalues=np.asarray(ew1, dtype=np.float64),
+        eff_2nd_eigenvalues=np.asarray(ew2, dtype=np.float64),
+        spectrum_max_err_1st=err_sp_1,
+        spectrum_max_err_2nd=err_sp_2,
+        subspace_leakage_exact=leak_ex,
+        observable_ground_errors_1st=obs_err_1,
+        observable_ground_errors_2nd=obs_err_2,
+        warnings=tuple(warnings),
+    )
