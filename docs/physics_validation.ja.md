@@ -1,0 +1,86 @@
+# Equipoise 物理検算・アルゴリズム詳細・適用限界ドキュメント
+
+[← `README.ja.md` に戻る](../README.ja.md) | [English (`docs/physics_validation.md`)](./physics_validation.md) | [ベンチマーク一覧 (`docs/benchmarks.md`)](./benchmarks.md) | [参考文献 (`docs/references.md`)](./references.md)
+
+本ドキュメントでは、Equipoise の各モジュールにおける主張を以下の 3 水準に明確に区別して整理します。
+1. **数学的・代数的に厳密な性質**（シンプレクティック代数または倍精度丸め誤差の範囲で恒等的に成立）、
+2. **有限クラスタ・有限パラメータでの数値検算結果**（独立な厳密対角化 ED 等と照合された経験的精度）、
+3. **特定条件下で期待される物理的傾向と適用限界**（有限サイズ効果・離散浴・切断誤差の制約）。
+
+---
+
+## 1. アーキテクチャ・`TV = 0` の対象分布・ユニタリー枠変換（`UnitaryFrame`）
+
+### 各モジュールにおける全変動距離 `TV = 0` の対象分布
+`TV = 0`（全変動距離 $\mathrm{TV}(P, Q) = \frac{1}{2}\sum_x \lvert P(x) - Q(x) \rvert = 0$）は、対象ごとに以下の分布間の一致を指します。
+- **一様 Clifford 群サンプリング（`SymplecticCliffordSimulator`）**：Koenig–Smolin アルゴリズムによる有限シンプレクティック群 $\mathrm{Sp}(2P, \mathbb{F}_2)$ 上の一様計数測度との一致。
+- **Born ピン留め（`affine_flag_born_pin` / `KitaevToricCode`）**：固定安定器状態 $\lvert \psi \rangle$ と一様乱数マスク $c \in \{0, 1\}^P$ に対し、可換な $\sigma^z$ 測定の順序に依存せず計算基底の単発 Born 分布 $\lvert \langle x \vert \psi \rangle \rvert^2$ を再現する性質（途中に非可換な局所回転を挟む場合は Bell / Kochen–Specker 文脈依存性により固定割当では再現不可）。
+- **MPS 完全 Pauli サンプリング（`stabilizer_renyi_entropy_mps_markov`）**：右正準 MPS から各 Pauli 弦を厳密重み $\Xi_\psi(P) = 2^{-P}\langle \psi \vert P \vert \psi \rangle^2$ で独立抽出する性質（有限サンプルから推定する magic $M_2$ には通常の $1/\sqrt{N_{\mathrm{samples}}}$ 統計誤差が伴います）。
+- **Majorana QMC 遷移核の境界一致（`thermodynamics_majorana_qmc`）**：低温 BKL 滞在時間選択（$\Sigma(u) \le 3$）と高温 2段階遅延棄却 Metropolis（$\Sigma(u) > 3$）が同一の反対称局所プラケット代理量を用いることで、1 試行あたりの Markov 遷移確率行列がモード切替境界を含め恒等的に一致（$P_{\mathrm{BKL}} \equiv P_{\mathrm{DA}}$）する性質（有限スイープの熱平均値には自己相関を含むモンテカルロ統計誤差が存在し、10 ビン Jackknife 誤差として出力されます）。
+
+### 有限体離散スピノル（`VersorGroupM13` / `FiniteUnitaryMeshM13`）
+- $M_{13} = 8191 = 2^{13} - 1 \equiv 3 \pmod 4$ 上の $\lvert \mathrm{SU}(2, \mathbb{F}_{8191^2}) \rvert = 2 \times 2^{13} + 8189 \times 2^{26} = 549{,}554{,}503{,}680$ を 2 個の特異 Hopf 円と 8,189 個の一般二重位相軌道（部分群ではなく $U(2)$ 対角位相作用の自由軌道）に層別化する全単射です。`FiniteUnitaryMeshM13` は有限群上の厳密モジュラ乱歩であり、Born 確率を伴う物理的量子輸送計算ではありません。
+
+### `UnitaryFrame`・`SpectrumInvarianceCertificate`・`FrameBenchmark`
+- `UnitaryFrame`（`StageKind.EXACT_UNITARY`）は離散 `CliffordFrame`、連続フェルミオン軌道回転 `GaussianOrbitalFrame`（`rung_bonding_frame`、`kinetic_band_mps`、`hartree_fock_natural_orbital_frame`、BdG 回転）、および `CompositeFrame` を統一的に扱います。
+- **近似 MPS 上での無追加近似な $H^2$ 分散評価**：CAMPS / DMRG が返す $\sigma_H^2 = \langle H^2 \rangle - \langle H \rangle^2$ は、MPO 圧縮近似を加えずに $H^2$ 演算子を構成し、**与えられた近似変分 MPS 上での期待値**を無追加近似で評価した値です（真の基底状態の厳密解を意味するものではなく、準縮退励起状態がある場合は ED 等との突合が必要です）。
+- `FrameBenchmark` は**同一 $\chi$ および同一計算時間**での ED 残差・$\sigma_H^2 / P^2$・有効 Pauli 項数・1D スパン伸長比を比較し、エンタングルメントのみ減って変分エネルギーが悪化する `entanglement_only_trap` を自動棄却します。
+
+---
+
+## 2. Kitaev スピン液体・Majorana QMC・フラストレート磁性体 CAMPS
+
+- **微視的 Kato 4 渦ブレイディング（`braid_four_vortices_kato`）**：$P \times P$ 微視的 Majorana 結合の断熱変形と Kato 極分解平行移動（`P = 512..4,608`）により $\lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}$、物理 SU(2) 交換子トレース $0.50002 \to 1/2$ を確認。
+- **Majorana QMC（`thermodynamics_majorana_qmc`）**：$\lVert [H, W_p] \rVert_{\mathrm{HS}} = 0$ の静的 $\mathbb{Z}_2$ ゲージ模型専用（違反時は `SolverRefusalError`）。56 レプリカ並列テンパリングにより、2D ハニカム（`8²`–`16²`）の非発散クロスオーバー（$T_L / J \approx 0.048, C_v \approx 0.31\text{–}0.34$）と 3D ハイパーハニカム `(10,3)b`（`3³`–`6³`, `P <= 864`）のループ増殖相転移ピーク成長（$C_v \to 10.72\pm 2.07$；周期境界 `L <= 6` のみでは転移次数の確定には至りません）を対比。
+- **磁場下 Kitaev・$J\text{-}K\text{-}\Gamma\text{-}J_3$ CAMPS**：ゼロ磁場 `P = 36` 円筒での自由 Majorana 解との機械精度一致（$5.6 \times 10^{-16}$）、`[111]` 磁場誘起ギャップレス U(1) QSL 転移（$h_{\mathrm{spin}}/K \approx 0.35\text{–}0.365$）、および 3D `(J, K, h_[111])` 相図における 4 副格子 Klein 双対性 $(J, K) \leftrightarrow (-J, K + 2J)$ を検証。
+
+---
+
+## 3. 強相関フェルミオン・スピン 1 Haldane・ボソン化・不純物・近藤・多層 Hubbard
+
+- **1D/2D Hubbard・スピンレス $t\text{-}V$（`fermion.py`）**：12 コセット偶パリティ（$\mathbb{Z}_2^F$）Fermionic CAMPS（有限 $\chi$ ペナルティ最適化下でパリティ期待値を数値精度 $\sim 10^{-8}\text{–}10^{-6}$ で保持）とセクター ED（`6×2` ラダー $\dim = 627{,}264$）。Wick 差し引き済みサイト非共有ペア相関は $U = 0$ で機械精度ゼロとなり、斥力 2 本鎖ラダーでのラング対正・直交ラング–レッグ対負の短距離符号反転（Luther–Emery `C1S0` 領域の短距離診断）を確認。
+- **スピン 1（$d = 3$）Haldane / AKLT 鎖（`spin1.py`）**：AKLT 厳密 MPS（$E_0/(J N_{\mathrm{bonds}}) = -2/3$、端磁化の $(-1/3)^i$ 指数減衰、距離非依存ストリング秩序 $4/9 + O(3^{-L})$）、`L = 14` 周期鎖 ED（$\dim = 616{,}227, \Delta = 0.458965 J$）、および疎 FSA-MPO DMRG（有限開放鎖の $S_{\mathrm{tot}}^z = 0$ セクターでは両端結合により Haldane 領域内でも主 Schmidt 値が非縮退化するため、2 重縮退の確認には $S_{\mathrm{tot}}^z = +1$ を用います）。
+- **1D 拡張 Bose–Hubbard・ボソン化（`boson.py`）**：1-RDM 準凝縮率 $f_{\mathrm{cond}}$（1D $T = 0, U > 0$ では Pitaevskii–Stringari の不確定性関係定理により真の BEC は存在せず $L^{-1/(2 K_{\mathrm{LL}})}$ で冪減衰）、正準セクター間電荷ギャップ $\Delta_{\mathrm{charge}}$、および構造因子推定子 $\widehat{K}_{q_1} = L \cdot S_n(2\pi / L)$ と Bethe 仮設厳密値の照合（ギャップ相では $K_{\mathrm{LL}}$ は未定義）。Fock 境界占有率 $> 0.02$（$n_{\max} = 3, U/t = 1.5$ を含む）を自動警告。
+- **Anderson 不純物・$\langle \mathbf{S}_R^2 \rangle$ 距離依存性（`impurity.py`）**：AKLT の $O(1)$ 飽和・空孔誘起端スピンと 1D TLL の CFT 弦対数成長（傾き $1/\pi^2, 1/(2\pi^2), 3/(2\pi^2)$）を対比し、`L = 10` SIAM の局所モーメント形成（$\langle \mathbf{S}_f^2 \rangle = 0.72740$）・半遮蔽半径の収縮（$R_{1/2} = 8.500 \to 6.384$）・連分数スペクトル総和則を検算。
+- **近藤・Heisenberg 格子 & 周期 Anderson（`kondo.py`）**：$(N_c, 2 S_{\mathrm{tot}}^z)$ セクター ED と `(12, 4, 4)` Hybrid CAMPS により、半充填 Doniach RKKY $\leftrightarrow$ 近藤絶縁体クロスオーバー（$\Delta_c > \Delta_s$）、ドープ鎖の二重交換的運動強磁性（有限鎖準位交差）、PAM の混成ギャップ形成と Schrieffer–Wolff 収束を検証。
+- **多層（二層 `327`・三層 `4310`）2D Hubbard / Hubbard–$J_\perp$（`multilayer_hubbard.py`）**：実対称 Kronecker ED（`3×2×2`, `2×2×3`）と縦ラング 12 コセット CAMPS（`4×2×2`, `P = 32`）。$U = J_\perp = V = 0$ での 4 項 Wick 完全相殺、$t_\perp / t$ および $J_\perp / t$ による短距離のサイト非共有層間一重項ペア相関増強（$P_{BA}^{\mathrm{conn}} < 0$；局所ラング過二量体化との分離にはより大きな面内サイズが必要）、および三層 `2×2×3` の外層鏡映対称性と内層・外層自己ドーピング（実銅酸化物に対応する $n_{\mathrm{IP}} > n_{\mathrm{OP}}$ は $\Delta\epsilon_{\mathrm{IP}} < 0$ 側）を検算。
+
+---
+
+## 4. 厳密保存セクター分解と非保存多準位結晶場（CEF）ダウンフォールディング
+
+1. **厳密保存セクター（`equipoise.sectors`：$\lVert [H, P_q] \rVert = 0$）**：
+   - スピン $U(1)_{S^z}$、2D Kitaev $\mathbb{Z}_2$ フラックス、スピン付きフェルミオン $(N_\uparrow, N_\downarrow)$、スピンレス $U(1)_N$、および近藤格子 $(N_c, 2 S_{\mathrm{tot}}^z)$ に対応し、$\lVert [H, P_q] \rVert > 0$ では `SectorConservationError` で独立合算を拒否します。
+   - `log-sum-exp` による $Z(T) = \sum_q Z_q(T)$ と非零選択則ブロック $P_{q'}\mathcal{O}P_q$ のみからボソン型応答（$S_{B^\dagger B}(\omega; T)$, Kubo $\chi_{\alpha\beta}(T)$）およびフェルミオン 1 粒子 Green 関数（`solve_fermionic_greens`：$G_{\alpha\beta}(i\omega_n; T), G_{\alpha\beta}^R(\omega + i\eta; T), A_{\alpha\beta}(\omega; T), G_{\alpha\beta}(\tau; T)$）を計算し、全ブロック完全 Lehmann 分解 `exact_sector_lehmann`（`is_exact=True`）と有限 Krylov 2 セクター近似 `sector_ftlm`（`is_exact=False`、Jackknife 誤差＋Krylov 収束監査付き）を明確に区別します。
+2. **微視的 CEF+SOC ダウンフォールディングと多準位 CEF 格子（`single_ion.py`, `downfolding.py`, `multiplet_lattice.py`）**：
+   - $4f^1\text{–}4f^{13}$ Stevens 結晶場と $3d/4d/5d$ Fock 空間厳密 ED、時間反転対 Kramers ゲージ固定、および 2 サイト Löwdin 正準射影（$\zeta_{\mathrm{SOC}} \ll U$ 摂動極限での Rau–Lee–Kee 発表式 $J, K, \Gamma, \Gamma'$ との一致を確認）を実装。
+   - **基底多重項射影の妥当条件**：基底擬スピン＋定数 $\boldsymbol{\chi}_{\mathrm{VV}}$ への射影が妥当なのは、
+     $$\frac{k_B T_{\max}}{\Delta_{\mathrm{CEF}}} \ll 1 \quad \left(\text{すなわち }\frac{\Delta_{\mathrm{CEF}}}{k_B T_{\max}} \gg 1\right) \qquad \text{かつ} \qquad \frac{\lVert H_{\mathrm{exchange}} \rVert}{\Delta_{\mathrm{CEF}}} \ll 1$$
+     の**双方**が成り立つ場合に限られます。
+   - 励起 CEF 準位が熱占有または交換混合する領域（$[H_{\mathrm{CEF}} + H_{\mathrm{exchange}}, P_n] \neq 0$）では `LocalMultipletExpansion` が多重項完結な $d_{\mathrm{keep}}$ 準位を明示保持します。ボンドごとの 1 イオン CEF 差し引きは 2 サイト加法模型内でのオンサイト項の代数的二重計数除去であり、多体環交換や配位環境依存補正まで保証するものではありません。
+   - **残余 Van Vleck 補正 `chi_unkept_residual_vv` の適用範囲**：保持空間と非保持空間の交差項（$m < d_{\mathrm{keep}} \leftrightarrow n \ge d_{\mathrm{keep}}$）のみを加算する方式は、**非保持準位（$n \ge d_{\mathrm{keep}}$）の熱占有および交換混合が十分小さい低温・弱混合領域での近似**です（非保持準位が熱占有される温度域では、非保持準位内部の Curie・Van Vleck 応答や Schottky 比熱・エントロピーが効くため $d_{\mathrm{keep}}$ を増やす必要があります）。
+
+---
+
+## 5. 有限温度 Kubo 熱力学・$3\times 3$ 動的応答・磁気共鳴・ED-DMFT / 二層 CDMFT
+
+- **Kubo FTLM（`ftlm.py`）・MPS Purification（`purification.py`）・純粋状態 METTS（`metts.py`）**：
+  - 全熱力学ソルバーが虚時間 Kubo 積分 $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$（`emu/mol`）で統一され、$[H, \mathcal{M}_\alpha] \neq 0$ での等時刻分散の偽発散を排除します。
+  - **Purification の誤差特性**：超サイト TFD Purification にはモンテカルロ由来の**サンプリング統計雑音はありません**が、MPS ボンド切断誤差・虚時間 Trotter/TDVP 刻みおよび射影誤差という**決定論的な系統誤差**は残ります。
+  - **METTS の崩壊基底と低温ボンド次元傾向**：非縮退ギャップ系などの低温極限では $\chi_{\mathrm{METTS}} \sim \chi_{\mathrm{GS}}$（対 $\chi_{\mathrm{Purification}} \sim \chi_{\mathrm{GS}}^2$）となる傾向が期待されますが、一般模型に対する計算量保証ではなく縮退基底状態や臨界系では変化します。素数・素数冪次元（$d = 2$ Pauli、$d = 4$ 2量子ビット安定器 5 基底、奇素数 Wootters–Fields $d+1$ 基底）では完全 MUB を用い、一般の合成次元 $d \ge 6$ では実行時に全基底対・全ベクトル対で $\lvert \langle b_i \vert b'_j \rangle \rvert^2 = 1/d$ を検証し、満たされない場合は検証済み直交基底 $(I_d, F_d)$ へ安全にフォールバックします（METTS の正準定常性自体に MUB は必須ではありません）。
+- **完全 $3\times 3$ 実時間 Barthel TFD 動的応答と揺動散逸定理（`thermo_dynamics.py`）**：
+  - $S_{\alpha\beta}(\mathbf{q}, \omega; T) = \int dt\,e^{i\omega t} \langle \delta\mathcal{M}_\alpha(\mathbf{q}, t)\delta\mathcal{M}_\beta(-\mathbf{q}, 0)\rangle_T$ の規約のもとで KMS 条件は $S_{\beta\alpha}(-\mathbf{q}, -\omega; T) = e^{-\beta\hbar\omega} S_{\alpha\beta}(\mathbf{q}, +\omega; T)$ であり、散逸感受率テンソル（`chi_imag_tensor`）は
+    $$\chi''_{\alpha\beta}(\mathbf{q}, \omega; T) = \frac{1}{2}\bigl[S_{\alpha\beta}(\mathbf{q}, +\omega; T) - S_{\beta\alpha}(-\mathbf{q}, -\omega; T)\bigr] = \frac{1 - e^{-\beta\hbar\omega}}{2} S_{\alpha\beta}(\mathbf{q}, \omega; T)$$
+    で与えられます（$\hbar = 1$ エネルギー単位；有限打ち切り時間 $t_{\max}$ と窓幅 $\eta$ による系統誤差が伴い、有限クラスタの NMR $1/T_1(T)$ 絶対値比較には $(N, \eta)$ 外挿が必要です）。
+- **磁気共鳴（`resonance.py`）**：118 核種 IUPAC 2001 $\Xi$ 基準化合物原点に基づく NMR/NQR（`NMRProbe`）、ESR（`ESRProbe`）、ダイヤモンド $\mathrm{NV}^-$ / hBN $\mathrm{V_B}^-$ ODMR（`ODMRProbe`）。
+- **有限温度 Anderson 不純物・単一バンド ED-DMFT・2 サイト二層ラング Cellular DMFT（`dmft.py`）**：
+  - `solve_finite_t_anderson_impurity`：スター浴・鎖浴上の松原 $G_f(i\omega_n; T)$、Dyson 自己エネルギー $\Sigma_f(i\omega_n; T)$、局所／増分 Kubo $\chi_{\mathrm{imp}}(T)$ を計算し、$U_f = 0$ レゾルベント一致・因果律 $\mathrm{Im}\,\Sigma_f(i\omega_n > 0) \le 0$・粒子正孔対称性・高周波モーメント（$\Sigma_\infty, \Sigma_1$）・$T \to 0$ 連分数 Lanczos 収束を自動監査（離散少数浴のため実軸 $A_f(\omega)$ は幅 $\eta$ 依存であり、幅非依存な松原軸を主出力とします）。
+  - `run_ed_dmft` & `audit_ed_dmft_bath_sensitivity`：Bethe 格子（$D = 2t$）・2D 正方格子上の解析的ヤコビアン多初期値 Levenberg–Marquardt 浴フィッティングによる半充填 Mott 金属–絶縁体転移と、浴サイズ $N_b$・周波数重み $1/\omega_n^p$・初期解依存性の定量監査。
+  - `run_bilayer_rung_cdmft` & `compare_bilayer_cdmft_and_clusters`：常伝導 2 サイト層間ダイマー Cellular DMFT（$N_c = 2$＋鏡映結合／反結合浴 $N_b \in \{2, 4\}$）。$U = 0$ 二層状態密度・$t = 0$ 16 状態孤立二量体・$t_\perp = J_\perp = 0$ での単一サイト ED-DMFT への機械精度還元を満たし、ED 限界を超える `2×2×2 + 浴` 熱計算や離散浴アーティファクトと分離できない少数浴 Nambu 超伝導秩序主張を `SolverRefusalError` で決定論的に拒否します。
+
+---
+
+## 6. 有効模型の実測収束監査（`LimitCertificate`）とイオンあたり規格化 CPT/RPA
+
+- **実測収束次数の監査（`EffectiveModel` / `LimitCertificate`）**：有限個の小クラスタ ED 残差から対数回帰指数 $p_{\mathrm{emp}}$ と演算子引き戻し誤差を評価する機構は、数学的な意味での収束証明ではなく**検証した有限サイズ・有限パラメータ範囲における経験的収束検証（実測収束次数の監査）**です（例：周期 Anderson $\to$ 近藤格子で $U_f / t = 48$ でも約 $10\%$ 残る近藤相関残差を明示警告）。
+- **イオンあたり規格化 CPT / RPA（`cluster_perturbation_susceptibility`）**：1 イオンあたりのモル帯磁率 $\boldsymbol{\chi}_0^{\mathrm{ion}}$ と整合するよう、クラスタ間結合行列 $\mathbf{J}_{\mathrm{cluster}}(\mathbf{q})$ をクラスタ内磁性イオン数 $N_{\mathrm{cluster}}$（`result.num_sites` から自動取得）で割る規格化（`bonds_normalization="per_cluster"`）を標準とし（8 サイト周期交替二量体鎖 ED と $10\text{–}60\text{ K}$ で相対誤差 $\le 0.12\%$ で一致）、Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を `ProjectionRefusalError` で拒否します。

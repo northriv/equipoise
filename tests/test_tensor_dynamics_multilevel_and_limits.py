@@ -307,6 +307,50 @@ class TestTensorDynamicsMultilevelAndLimits(unittest.TestCase):
         sqw_cpt_tqw = cpt_dyn.sqw_cpt_tensor_muB2_per_meV.transpose(0, 3, 4, 1, 2)
         self.assertGreaterEqual(float(np.min(np.linalg.eigvalsh(sqw_cpt_tqw))), -1.0e-12)
 
+        # Quantitative alternating dimer chain check (Fable 5.2 audit):
+        # 2-site dimers (J = 1.5 meV) linked by J' = 0.2 meV vs exact 8-site periodic alternating chain ED
+        temps_alt = np.array([60.0, 25.0, 10.0], dtype=np.float64)
+        dimer_th = eq.SectorResolvedThermalSolver(
+            eq.SectorDecomposition.from_u1_sz(
+                eq.SpinModelSpec(family="heisenberg_xyz_chain", l1=2, bc_x="open", J=1.5, metadata={"energy_unit": "meV"})
+            )
+        ).solve(temps_alt, method="exact_sector_lehmann", include_van_vleck=False)
+        cpt_alt = eq.cluster_perturbation_susceptibility(
+            dimer_th, [([1.0], 0.2), ([-1.0], 0.2)], g_tensor=2.0
+        )
+        # Build exact 8-site periodic alternating chain H = sum_{k=0..3} [1.5 S_{2k}.S_{2k+1} + 0.2 S_{2k+1}.S_{2k+2}]
+        sx = np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float64)
+        sy = np.array([[0.0, -0.5j], [0.5j, 0.0]], dtype=np.complex128)
+        sz = np.array([[0.5, 0.0], [0.0, -0.5]], dtype=np.float64)
+        id2 = np.eye(2, dtype=np.complex128)
+
+        def site_op8(op2: np.ndarray, idx: int) -> np.ndarray:
+            out = np.array([[1.0 + 0.0j]])
+            for s_i in range(8):
+                out = np.kron(out, op2 if s_i == idx else id2)
+            return out
+
+        s_ops8 = [(site_op8(sx, i), site_op8(sy, i), site_op8(sz, i)) for i in range(8)]
+        h_alt8 = np.zeros((256, 256), dtype=np.complex128)
+        mz_tot8 = np.zeros((256, 256), dtype=np.complex128)
+        for i in range(8):
+            j_bond = 1.5 if (i % 2 == 0) else 0.2
+            j_next = (i + 1) % 8
+            for c_a in range(3):
+                h_alt8 += j_bond * (s_ops8[i][c_a] @ s_ops8[j_next][c_a])
+            mz_tot8 += 2.0 * s_ops8[i][2]
+        ew8, ev8 = np.linalg.eigh(h_alt8)
+        mz2_diag8 = np.real(np.diag(mz_tot8)) ** 2
+        mz2_eig8 = np.real(np.einsum("im,im->m", np.conj(ev8), mz2_diag8[:, None] * ev8))
+        betas_alt = 1.0 / (eq.KB_MEV_PER_K * temps_alt)
+        chi_ed8 = np.zeros_like(temps_alt)
+        for ti, bt in enumerate(betas_alt):
+            w8 = np.exp(-bt * (ew8 - ew8[0]))
+            w8 /= np.sum(w8)
+            chi_ed8[ti] = eq.CHI_ION_MEV_TO_EMU_PER_MOL * bt * float(np.sum(w8 * mz2_eig8)) / 8.0
+        rel_err_cpt = np.abs(cpt_alt.chi_cpt_q0_iso_emu_per_mol - chi_ed8) / chi_ed8
+        self.assertLess(float(np.max(rel_err_cpt)), 2.5e-3)
+
         # 2. 2nd-order Schrieffer-Wolff residual perturbation & dressed observable pullback
         h0 = np.diag([0.0, 0.2, 4.0, 4.5]).astype(np.complex128)
         v = np.array(

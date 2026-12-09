@@ -957,6 +957,8 @@ def cluster_perturbation_susceptibility(
     cluster_chi_or_result: Any,
     inter_cluster_bonds: Sequence[Tuple[Sequence[float], Any]],
     *,
+    cluster_num_sites: int | None = None,
+    bonds_normalization: str = "per_cluster",
     temperatures_K: Sequence[float] | np.ndarray | None = None,
     q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
     g_tensor: np.ndarray | Sequence[Sequence[float]] | float = 2.0,
@@ -965,15 +967,22 @@ def cluster_perturbation_susceptibility(
 ) -> ClusterPerturbationResult:
     """
     Dresses exact or MPS cluster magnetic susceptibilities `chi_0` with residual inter-cluster
-    exchange `V_inter = (1/2) sum_{delta} S_i^T J_delta S_{i + delta}` via CPT / RPA:
+    exchange `V_inter = (1/2) sum_{R, delta} S_R^T J_delta S_{R + delta}` via CPT / RPA:
 
-        `chi_CPT^{ion}(q, w; T) = [I_3 + chi_0^{ion}(q, w; T) J_tilde(q)]^{-1} chi_0^{ion}(q, w; T)`,
+        `chi_CPT^{ion}(q, w; T) = [I_3 + chi_0^{ion}(q, w; T) J_tilde^{ion}(q)]^{-1} chi_0^{ion}(q, w; T)`,
 
-    where `J(q) = sum_{delta} J_delta exp(-i q . delta)` sums over directed inter-cluster neighbor
-    vectors `delta` (`J_delta > 0` = antiferromagnetic!) and:
-      - `exchange_acts_on="spin"` (default): `mu = g S => J_tilde(q) = (g^{-1})^T J(q) g^{-1}` [`meV / mu_B^2`],
-        reproducing exact Curie-Weiss `k_B Theta_CW = -(z_perp S(S+1) / 3) J_perp` at `q = 0`!
-      - `exchange_acts_on="moment"`: `V_inter` is already written in `mu_B` dipole units (`J_tilde(q) = J(q)`).
+    where `J_cluster(q) = sum_{delta} J_delta exp(-i q . delta)` sums the inter-cluster exchange
+    linking cluster `R` to neighbor cluster `R + delta` (`J_delta > 0` = antiferromagnetic!), and
+    `J^{ion}(q) = J_cluster(q) / N_cluster` normalizes to per-ion coupling (`bonds_normalization="per_cluster"`,
+    default) to match per-ion molar `chi_0^{ion}` (`emu / (mol ion)`):
+      - `cluster_num_sites`: number of magnetic ions `N_cluster` inside the reference cluster.
+        Automatically inferred from `cluster_chi_or_result.num_sites` when a solver result object
+        (`SingleIon` `1`, dimer `2`, etc.) is supplied; defaults to `1` for raw `ndarray` inputs
+        unless `cluster_num_sites` is passed explicitly. Pass `bonds_normalization="per_ion"` if
+        `inter_cluster_bonds` has already been pre-divided by `N_cluster`.
+      - `exchange_acts_on="spin"` (default): `mu = g S => J_tilde^{ion}(q) = (g^{-1})^T J^{ion}(q) g^{-1}`
+        [`meV / mu_B^2`], reproducing exact Curie-Weiss `k_B Theta_CW = -(z_perp S(S+1) / 3) J_perp` at `q = 0`.
+      - `exchange_acts_on="moment"`: `V_inter` is already written in `mu_B` dipole units (`J_tilde = J^{ion}`).
 
     Accepts:
       - Raw `(n_T, 3, 3)` or `(n_T, n_q, 3, 3)` static molar `chi_0` arrays [in `emu / mol`],
@@ -981,9 +990,22 @@ def cluster_perturbation_susceptibility(
       - `FiniteTDynamicsResult` (dressing **both** static `q`-resolved susceptibility AND full 3x3
         frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!).
     """
-    # Resolve bare static (and optional dynamical) cluster susceptibility
+    # Resolve bare static (and optional dynamical) cluster susceptibility & cluster ion count N_cluster
     dyn_omegas: np.ndarray | None = None
     chi_im_33_tqw: np.ndarray | None = None
+    inferred_n_sites = int(getattr(cluster_chi_or_result, "num_sites", 1) or 1)
+    n_cluster = int(cluster_num_sites) if cluster_num_sites is not None else max(1, inferred_n_sites)
+    if n_cluster < 1:
+        raise ValueError(f"cluster_num_sites must be >= 1, got {n_cluster}.")
+    norm_mode = str(bonds_normalization).strip().lower()
+    if norm_mode == "per_cluster":
+        bond_ion_div = float(n_cluster)
+    elif norm_mode == "per_ion":
+        bond_ion_div = 1.0
+    else:
+        raise ValueError(
+            f"Unknown bonds_normalization {bonds_normalization!r}; expected 'per_cluster' or 'per_ion'."
+        )
 
     if hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol"):
         temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
@@ -1065,7 +1087,11 @@ def cluster_perturbation_susceptibility(
         if dv.size != qs.shape[1]:
             raise ValueError(f"Bond displacement dim {dv.size} != q_vectors dim {qs.shape[1]}.")
         ja = np.asarray(j_raw, dtype=np.float64)
-        jm = float(ja) * np.eye(3, dtype=np.float64) if ja.ndim == 0 else (np.diag(ja) if ja.shape == (3,) else ja.reshape(3, 3))
+        jm = (
+            float(ja) * np.eye(3, dtype=np.float64)
+            if ja.ndim == 0
+            else (np.diag(ja) if ja.shape == (3,) else ja.reshape(3, 3))
+        ) / bond_ion_div
         jm_tilde = g_inv.T @ jm @ g_inv
         ph = np.exp(-1j * (qs @ dv))
         j_tilde_q += ph[:, None, None] * jm_tilde[None, :, :]

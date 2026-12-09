@@ -137,7 +137,10 @@ def _local_collapse_bases(d: int) -> Tuple[np.ndarray, ...]:
             bases_p.append(inv_rtd * np.exp(1.0j * phase))
         return tuple(bases_p)
 
-    # General composite d >= 6 (even or odd): 3 exact quadratic Gauss-sum MUBs (|<b | b'>|^2 == 1/d)
+    # General composite d >= 6 (even or odd): parity-adjusted quadratic Gauss-sum bases
+    # (for even d, exp(i pi s^2 / d) is periodic mod d and avoids the zero overlap of exp(2 pi i s^2 / d)),
+    # explicitly verified at runtime for unitarity and mutual unbiasedness |<b_i | b'_j>|^2 == 1/d
+    # across every basis and vector pair (falling back cleanly to verified unitary bases `{I_d, F_d}` if ever violated).
     inv_rtd = 1.0 / math.sqrt(float(d))
     b_id = np.eye(d, dtype=np.complex128)
     idx = np.arange(d, dtype=np.float64)
@@ -148,7 +151,22 @@ def _local_collapse_bases(d: int) -> Tuple[np.ndarray, ...]:
         b_chirp = inv_rtd * np.exp((1.0j * math.pi / float(d)) * (s_sq + 2.0 * sm_grid))
     else:
         b_chirp = inv_rtd * np.exp((2.0j * math.pi / float(d)) * (s_sq + sm_grid))
-    return (b_id, b_ft, b_chirp)
+
+    cand = (b_id, b_ft, b_chirp)
+    eye_d = np.eye(d, dtype=np.complex128)
+    mub_ok = True
+    for i_b, bi in enumerate(cand):
+        if not np.allclose(bi.conj().T @ bi, eye_d, atol=1.0e-10):
+            mub_ok = False
+            break
+        for j_b in range(i_b + 1, len(cand)):
+            ov_sq = np.abs(bi.conj().T @ cand[j_b]) ** 2
+            if not np.allclose(ov_sq, 1.0 / float(d), atol=1.0e-10):
+                mub_ok = False
+                break
+        if not mub_ok:
+            break
+    return cand if mub_ok else (b_id, b_ft)
 
 
 def _cps_vectors_to_mps(site_kets: Sequence[np.ndarray]) -> List[np.ndarray]:
