@@ -357,6 +357,23 @@ inline void atomicStoreRelaxed(T *target, T value) noexcept {
 		#define ALLOC_TLS_IE_ATTR
 		#define ALLOC_TLS __thread
 		#define ALLOC_TLS_IE __thread
+	#elif defined(__ELF__) && defined(KAMEPOOLALLOC_DLOPEN_SAFE_TLS)
+		// dlopen()ed-module carve-out (e.g. a CPython extension, which can
+		// only ever be dlopen()ed): initial-exec TLS needs ~27 KiB of the
+		// static TLS block, far above glibc's surplus for libraries loaded
+		// after startup, so the import fails with "cannot allocate memory
+		// in static TLS block".  Fall back to the default (global-dynamic)
+		// model.  The DTV-growth recursion described above cannot occur
+		// here because this is only allowed when the pool is NOT the
+		// process allocator: glibc then grows the DTV with libc's own
+		// malloc, never re-entering the pool.  Cost: one `__tls_get_addr`
+		// call per hot-path TLS access.
+		#if !defined(KAMEPOOLALLOC_NO_LIBC_INTERPOSE) || !defined(KAMEPOOLALLOC_EXPLICIT_ONLY)
+			#error "KAMEPOOLALLOC_DLOPEN_SAFE_TLS requires KAMEPOOLALLOC_NO_LIBC_INTERPOSE and KAMEPOOLALLOC_EXPLICIT_ONLY (the pool must not be the process allocator)."
+		#endif
+		#define ALLOC_TLS_IE_ATTR
+		#define ALLOC_TLS __thread
+		#define ALLOC_TLS_IE __thread
 	#elif defined(__ELF__)
 		#define ALLOC_TLS_IE_ATTR __attribute__((tls_model("initial-exec")))
 		#define ALLOC_TLS __thread ALLOC_TLS_IE_ATTR
