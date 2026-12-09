@@ -88,6 +88,7 @@ Core functions (`import equipoise as eq`):
 - `cmp = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=24, n_sweeps=8)`
 - `fb = eq.benchmark_frames(spec, chi_max=20, n_sweeps=8, include_equal_time_mps=True)` -> equal-`chi` & equal-wall-time Frame benchmark (`|E - E_ED|/unit`, `sigma_H^2/P^2`, `M_eff/M_0`, `Span_eff/Span_0`, `'strict_win'` vs `'entanglement_only_trap'`)
 - `ion = eq.solve_single_ion({"shell": "t2g5", "crystal_field": {"trigonal": -40.0}, "soc": 400.0})` & `proj = eq.project_low_energy_multiplet(ion, keep="lowest_kramers_doublet")` -> exact `4f^n` / `d^n` CEF+SOC ED, gauge-fixed `g`-tensor, `S >= 1` ZFS `(D, E)`, Van Vleck `chi_VV`, and single-ion `chi(T), M(H), C(T)`
+- `pipe = eq.run_downfolding_pipeline([{"stage": "single_ion", "shell": "t2g5", "soc": 400.0, "U": 2500.0, "hund": 300.0}, {"stage": "project", "keep": "lowest_kramers_doublet"}, {"stage": "exchange", "bonds": {"z": {"angle": 90, "t2": 150.0, "t1": 25.0, "t3": -40.0}}}, {"stage": "lattice", "family": "jkgamma_j3", "l1": 2, "l2": 2, "boundary": "torus", "B_cryst_T": (0.0, 0.0, 5.0), "solver": "ed"}])` -> 2-site Löwdin downfolding `(J, K, Gamma, Gamma', DM, beta_bq)` + leakage certificate + physical-unit lattice pullback
 - `scn = eq.scan_parameter(spec, "t_perp", [0.5, 1.0, 1.25, 1.5, 2.5], solvers=["ed"])`
 - `html = eq.render_experiment_html(scn)` (returning an HTML/SVG string or open `matplotlib` figure from `execute_code` auto-saves it under `.equipoise_mcp/plots/`!)
 """,

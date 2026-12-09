@@ -933,8 +933,9 @@ class TransitionMetalIonCEF:
                 # Standard atomic d-shell relation: J_H = (F^2 + F^4) / 14, F^4 / F^2 = f4_over_f2
                 f2 = 14.0 * self.J_hund_meV / (1.0 + float(f4_over_f2))
                 f4 = float(f4_over_f2) * f2
-            # Shift F^0 so intra-t2g / average U_avg matches U_meV (F^0 = U + (4/49)(F^2 + F^4) -> F^0 = U for constant N)
-            f0 = self.U_meV
+            # Set F^0 = U - (4/49)(F^2 + F^4) so intra-orbital repulsion V[a, a, a, a] == U_meV
+            # identically for all 5 real cubic d orbitals {yz, zx, xy, x^2-y^2, 3z^2-r^2}.
+            f0 = self.U_meV - (4.0 / 49.0) * (f2 + f4)
             self.v2_orb_meV = _slater_condon_real_d_integrals(f0, f2, f4)
 
         # Lift 1-body operators (L, S, M = L + g_s S) and H_ion to the N-electron Fock space

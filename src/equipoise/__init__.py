@@ -20,6 +20,15 @@ from .camps import (
     build_stabilizer_disentangler,
     pauli_table_locality_stats,
 )
+from .downfolding import (
+    BondExchangeResult,
+    DownfoldingPipelineResult,
+    build_lattice_spec_from_downfolding,
+    build_octahedral_hopping_matrix,
+    downfold_two_site_exchange,
+    rau_lee_kee_perturbative_jkgamma,
+    run_downfolding_pipeline,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -283,4 +292,11 @@ __all__ = [
     "ProjectedMultipletResult",
     "solve_single_ion",
     "project_low_energy_multiplet",
+    "BondExchangeResult",
+    "DownfoldingPipelineResult",
+    "rau_lee_kee_perturbative_jkgamma",
+    "build_octahedral_hopping_matrix",
+    "downfold_two_site_exchange",
+    "build_lattice_spec_from_downfolding",
+    "run_downfolding_pipeline",
 ]
