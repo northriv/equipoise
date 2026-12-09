@@ -1,0 +1,1276 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Generalized Local-Spin Magnetic Resonance & Form-Factor Probe Engine (`equipoise.resonance`)
+============================================================================================
+
+Unifies Nuclear Magnetic / Quadrupole Resonance (`NMR` / `NQR`), Electron Spin Resonance
+(`ESR` / `EPR`), and Optically Detected Magnetic Resonance (`ODMR`, e.g. diamond `NV^-`
+and hBN `V_B^-` quantum sensors) on a single exact local-spin cluster engine in pure
+Python + NumPy, while preserving the distinct physics of each spectroscopy:
+
+1. **Shared Generalized Spin-Cluster Kernel (`LocalSpinResonanceSystem`)**:
+   - Arbitrary primary probe spin `S_0` (`I` or `S >= 1/2`) optionally coupled to local
+     ancillary nuclear spins `{I_k}` (`H_loc = H_{S_0} otimes bigotimes_k H_{I_k}`,
+     `dim <= 64`, e.g. `NV^-` `S = 1` + `14N` `I = 1` [`dim = 9`] or `15N` `I = 1/2`
+     [`dim = 6`]).
+   - Exact algebraic equivalence between nuclear electric quadrupole coupling `(nu_Q, eta)`
+     and electronic Zero-Field Splitting `(D_ZFS, E_ZFS)`:
+         (nu_Q / 6) [3 I_z^2 - I(I+1) + eta (I_x^2 - I_y^2)]
+         <=> D_ZFS [S_z^2 - S(S+1)/3] + E_ZFS (S_x^2 - S_y^2)
+     (`D_ZFS = nu_Q / 2`, `E_ZFS = nu_Q * eta / 6`), plus arbitrary rotated `3 x 3`
+     traceless quadrupole / ZFS tensors and higher-order single-ion CEF Hamiltonians
+     imported directly from `equipoise.single_ion`.
+   - Both **frequency-swept** (`NQR`, `ODMR`, pulsed/broadband `NMR`, `THz-ESR`) and
+     **field-swept** (`CW-ESR`, field-swept `NMR`) solvers with single-crystal,
+     internal-field distribution, and spherical Fibonacci powder orientation averaging.
+   - Three physical population & readout regimes:
+     * `"high_temp_linear"` (`h nu << k_B T` standard NMR / NQR),
+     * `"boltzmann"` (exact finite-temperature thermal populations `exp(-E / k_B T) / Z`
+       for high-field / low-`T` GHz-THz ESR),
+     * `"optical_ms0"` (non-thermal optical `m_S = 0` ISC spin polarization and
+       photoluminescence contrast readout `Delta PL` for `ODMR`, capturing off-axis
+       transverse-field state mixing and contrast quenching).
+   - Exact magnetic-dipole Redfield master-equation `T_1` recovery normal-mode solver
+     (`spin_lattice_relaxation_modes`, reproducing `(1:9)` at rates `(1, 6)` for `I = 3/2`
+     NMR central lines, single-exponential rate `3 / T_1` for `I = 3/2` NQR at any `eta`,
+     `(1/84, 3/44, 75/364, 1225/1716)` for `139La` `I = 7/2`, and arbitrary internal-field
+     mixed NQR modes) plus exact analytical 2nd-order quadrupolar shift cross-checks.
+
+2. **Many-Body Lattice-to-Experiment Bridges (`NMRProbe`, `ESRProbe`, `ODMRProbe`)**:
+   - **Static Clogston-Jaccarino & Internal-Field Bridge**: converts many-body or FTLM
+     susceptibility `chi(T) + chi_VV` [`emu / mol`] and site moments `{m_i [mu_B]}` into
+     Knight-shift tensors `K(T)` and internal hyperfine / stray dipolar fields `B_int [T]`.
+   - **Dynamical Form-Factor `1 / T_1` Bridge**: filters q-space dynamical spin structure
+     factors `S^{ab}(q, omega)` through either transferred hyperfine form factors
+     `|A(q)_perp|^2` (Moriya `1 / (T_1 T)` with antiferromagnetic symmetry cancellation)
+     or nanoscale standoff evanescent dipolar filters `|q|^2 exp(-2 |q| d)` (`NV-ODMR`
+     relaxometry).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .single_ion import ProjectedMultipletResult, SingleIonResult, spin_matrices
+from .units import (
+    KB_MEV_PER_K,
+    MEV_TO_MHZ,
+    MU_B_PER_ION_TO_EMU_PER_MOL,
+    MUB_GHZ_PER_T,
+)
+
+MUB_MHZ_PER_T: float = MUB_GHZ_PER_T * 1.0e3  # 13996.2449361 MHz / T
+MHZ_TO_MEV: float = 1.0 / MEV_TO_MHZ
+# Point-dipole field prefactor (mu_0 / 4 pi) * mu_B / (1 Angstrom)^3 in [T * A^3 / mu_B]
+DIPOLE_T_ANG3_PER_MUB: float = 0.92740100783
+
+
+# ============================================================================
+# 1. Nuclear Isotope Reference Table (Spin I, gamma [MHz/T], Q [barn], Abundance)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class NuclearIsotope:
+    symbol: str
+    spin: float
+    gamma_MHz_per_T: float  # signed gyromagnetic ratio nu_L / B = |gamma| [MHz / T]
+    quadrupole_barn: float  # electric quadrupole moment Q [10^-28 m^2 = barn]
+    natural_abundance: float  # fraction in [0, 1]
+
+
+NUCLEAR_ISOTOPES: Dict[str, NuclearIsotope] = {
+    "1H": NuclearIsotope("1H", 0.5, 42.5774785, 0.0, 0.999885),
+    "2H": NuclearIsotope("2H", 1.0, 6.5359023, 0.00286, 0.000115),
+    "7Li": NuclearIsotope("7Li", 1.5, 16.5483, -0.0401, 0.9241),
+    "11B": NuclearIsotope("11B", 1.5, 13.6630, 0.04059, 0.801),
+    "13C": NuclearIsotope("13C", 0.5, 10.7084, 0.0, 0.0107),
+    "14N": NuclearIsotope("14N", 1.0, 3.0777, 0.02044, 0.99636),
+    "15N": NuclearIsotope("15N", 0.5, -4.3173, 0.0, 0.00364),
+    "17O": NuclearIsotope("17O", 2.5, -5.7742, -0.02558, 0.00038),
+    "19F": NuclearIsotope("19F", 0.5, 40.0776, 0.0, 1.0),
+    "23Na": NuclearIsotope("23Na", 1.5, 11.2688, 0.104, 1.0),
+    "27Al": NuclearIsotope("27Al", 2.5, 11.1031, 0.1466, 1.0),
+    "29Si": NuclearIsotope("29Si", 0.5, -8.4655, 0.0, 0.04685),
+    "31P": NuclearIsotope("31P", 0.5, 17.2514, 0.0, 1.0),
+    "35Cl": NuclearIsotope("35Cl", 1.5, 4.1765, -0.08165, 0.7578),
+    "37Cl": NuclearIsotope("37Cl", 1.5, 3.4765, -0.06435, 0.2422),
+    "51V": NuclearIsotope("51V", 3.5, 11.2133, -0.052, 0.9975),
+    "55Mn": NuclearIsotope("55Mn", 2.5, 10.5763, 0.33, 1.0),
+    "59Co": NuclearIsotope("59Co", 3.5, 10.077, 0.42, 1.0),
+    "63Cu": NuclearIsotope("63Cu", 1.5, 11.298, -0.220, 0.6915),
+    "65Cu": NuclearIsotope("65Cu", 1.5, 12.103, -0.204, 0.3085),
+    "75As": NuclearIsotope("75As", 1.5, 7.3150, 0.314, 1.0),
+    "77Se": NuclearIsotope("77Se", 0.5, 8.1568, 0.0, 0.0763),
+    "93Nb": NuclearIsotope("93Nb", 4.5, 10.452, -0.32, 1.0),
+    "101Ru": NuclearIsotope("101Ru", 2.5, -2.193, 0.457, 0.1706),
+    "115In": NuclearIsotope("115In", 4.5, 9.3855, 0.770, 0.9571),
+    "125Te": NuclearIsotope("125Te", 0.5, -13.483, 0.0, 0.0707),
+    "139La": NuclearIsotope("139La", 3.5, 6.0146, 0.20, 0.9991),
+    "195Pt": NuclearIsotope("195Pt", 0.5, 9.1523, 0.0, 0.3383),
+}
+
+
+def get_nuclear_isotope(symbol: str) -> NuclearIsotope:
+    """Looks up a nuclear isotope case-insensitively (e.g. `'139La'`, `'35Cl'`, `'63Cu'`)."""
+    s = str(symbol).strip().lower()
+    for k, iso in NUCLEAR_ISOTOPES.items():
+        if k.lower() == s:
+            return iso
+    raise ValueError(
+        f"Unknown nuclear isotope {symbol!r}; registered isotopes: {sorted(NUCLEAR_ISOTOPES.keys())}"
+    )
+
+
+# ============================================================================
+# 2. Analytical NMR / Hyperfine Formulas & Spherical Orientation Grid
+# ============================================================================
+
+
+def second_order_quadrupolar_shift(
+    spin_I: float,
+    m_upper: float = 0.5,
+    *,
+    nu_Q_MHz: float,
+    eta: float = 0.0,
+    nu_ref_MHz: float,
+    theta_rad: float = 0.0,
+    phi_rad: float = 0.0,
+    K_iso: float = 0.0,
+    K_ax: float = 0.0,
+    K_aniso: float = 0.0,
+    gamma_sign: float = 1.0,
+) -> float:
+    """
+    Analytical 1st + 2nd-order perturbation fractional frequency shift `(nu_{m <-> m-1} - nu_ref) / nu_ref`
+    for magnetic transition `|m_upper> <-> |m_upper - 1>` of a spin-`I` nucleus in high field
+    (`nu_Q << nu_ref`), with `(theta_rad, phi_rad)` polar angles of `B_0` in the standard Abragam
+    EFG principal frame `H_Q = (nu_Q / 6) [3 I_z^2 - I(I+1) + eta (I_x^2 - I_y^2)]`.
+
+    At `m_upper = +1/2` and `eta = 0`, reduces to the classic central-transition shift:
+        `K(theta) + (nu_Q^2 / (16 nu_ref^2)) (I(I+1) - 3/4) (1 - cos^2 theta)(1 - 9 cos^2 theta)`.
+    """
+    I = float(spin_I)
+    m_s = float(m_upper)
+    # For gamma > 0, H_Z = -|gamma| B_0 I_z' gives E_Z(m_s) = -m_s nu_L, so energy-increasing index is m_E = 1 - m_s;
+    # for gamma < 0, E_Z(m_s) = +m_s nu_L, so m_E = m_s. (For central m_s = +1/2, m_E == +1/2 either way!)
+    m_e = (1.0 - m_s) if float(gamma_sign) >= 0.0 else m_s
+    nuq = float(nu_Q_MHz)
+    et = float(eta)
+    nuref = abs(float(nu_ref_MHz))
+    if nuref <= 1.0e-12:
+        raise ValueError("nu_ref_MHz must be non-zero for perturbation shift.")
+    mu = math.cos(float(theta_rad))
+    cos2ph = math.cos(2.0 * float(phi_rad))
+
+    k_knight = (
+        float(K_iso)
+        + 0.5 * float(K_ax) * (3.0 * mu * mu - 1.0)
+        - 0.5 * float(K_aniso) * (1.0 - mu * mu) * cos2ph
+    )
+    k_obs = k_knight + (0.5 * nuq * (m_e - 0.5) / nuref) * (
+        (3.0 * mu * mu - 1.0) + et * (1.0 - mu * mu) * cos2ph
+    )
+    # 2nd-order quadrupolar perturbation (Abragam / Narita-Yamada-Idogaki mapped to +eta(I_x^2 - I_y^2))
+    ec = -et * cos2ph
+    ii1 = I * (I + 1.0)
+    mm1 = m_e * (m_e - 1.0)
+    nuref_eff = nuref * (1.0 + k_knight)
+    k_obs += (
+        (nuq * nuq / (32.0 * nuref_eff * nuref))
+        * (1.0 - mu * mu)
+        * (
+            (102.0 * mm1 - 18.0 * ii1 + 39.0) * (mu * mu) * (1.0 + (2.0 / 3.0) * ec)
+            - (6.0 * mm1 - 2.0 * ii1 + 3.0) * (1.0 - (2.0 / 3.0) * ec)
+        )
+    )
+    k_obs += (
+        (et * et * nuq * nuq / (72.0 * nuref_eff * nuref))
+        * (
+            24.0 * mm1
+            - 4.0 * ii1
+            + 9.0
+            - (30.0 * mm1 - 6.0 * ii1 + 12.0) * (mu * mu)
+            - (25.5 * mm1 - 4.5 * ii1 + 9.75) * (cos2ph * cos2ph) * ((mu * mu - 1.0) ** 2)
+        )
+    )
+    return float(k_obs)
+
+
+def knight_shift_from_susceptibility(
+    chi_emu_per_mol: np.ndarray | float,
+    hyperfine_T_per_muB: np.ndarray | float,
+    *,
+    K_orbital: np.ndarray | float = 0.0,
+) -> np.ndarray:
+    """
+    Clogston-Jaccarino conversion from molar susceptibility `chi` [`emu / mol`] and hyperfine
+    coupling tensor `A_hf` [`T / mu_B`] to dimensionless fractional Knight-shift tensor `K`:
+
+        K(T) = A_hf [T / mu_B] * (chi [emu / mol] / (N_A * mu_B [erg / Oe] * 10^-4)) + K_orb
+             = A_hf * (chi / 0.55849398) + K_orb.
+    """
+    denom = MU_B_PER_ION_TO_EMU_PER_MOL * 1.0e-4  # 0.55849398... T * emu / (mol * mu_B)
+    chi_arr = np.asarray(chi_emu_per_mol, dtype=np.float64)
+    a_arr = np.asarray(hyperfine_T_per_muB, dtype=np.float64)
+    k_orb = np.asarray(K_orbital, dtype=np.float64)
+    if a_arr.ndim == 0 or chi_arr.ndim == 0:
+        return (a_arr * chi_arr) / denom + k_orb
+    if chi_arr.ndim == 2 and a_arr.shape == (3, 3):
+        return (a_arr @ chi_arr) / denom + k_orb
+    if chi_arr.ndim == 3 and a_arr.shape == (3, 3):
+        return np.einsum("ab,tbc->tac", a_arr, chi_arr) / denom + k_orb
+    return (a_arr * chi_arr) / denom + k_orb
+
+
+def point_dipole_field_tensor_T_per_muB(displacement_angstrom: Sequence[float]) -> np.ndarray:
+    """
+    Classical point-dipole magnetic field tensor `D(r)` [in `T / mu_B`] at displacement
+    `r = r_probe - R_spin` [in Ångströms]:
+        `B_dip [T] = D(r) @ m [mu_B]`,   `D(r) = (0.92740100783 / |r|^3) (3 r_hat r_hat^T - I_3)`.
+    """
+    r_vec = np.asarray(displacement_angstrom, dtype=np.float64).reshape(3)
+    r_norm = float(np.linalg.norm(r_vec))
+    if r_norm <= 1.0e-12:
+        raise ValueError("Dipole displacement vector must be non-zero.")
+    r_hat = r_vec / r_norm
+    return (DIPOLE_T_ANG3_PER_MUB / (r_norm ** 3)) * (3.0 * np.outer(r_hat, r_hat) - np.eye(3))
+
+
+def fibonacci_sphere_directions(n_orientations: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Deterministic quasi-uniform Fibonacci lattice on the unit sphere `S^2` for fast,
+    aliasing-free powder NMR / ESR orientation averaging. Returns `(unit_vectors [N x 3], weights [N])`.
+    """
+    n = max(1, int(n_orientations))
+    if n == 1:
+        return np.array([[0.0, 0.0, 1.0]], dtype=np.float64), np.array([1.0], dtype=np.float64)
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    idx = np.arange(n, dtype=np.float64)
+    z = 1.0 - 2.0 * (idx + 0.5) / float(n)
+    r_xy = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    phi = golden * idx
+    vecs = np.column_stack([r_xy * np.cos(phi), r_xy * np.sin(phi), z])
+    weights = np.full(n, 1.0 / float(n), dtype=np.float64)
+    return vecs, weights
+
+
+# ============================================================================
+# 3. Generalized Local-Spin Cluster Resonance Engine (NMR / NQR / ESR / ODMR)
+# ============================================================================
+
+
+@dataclass
+class CoupledHyperfineSpin:
+    """
+    Ancillary local spin `I_k` coupled to the primary probe spin `S_0` via `S_0 . A_k . I_k`
+    (e.g. host `14N` [`I = 1`] or `15N` [`I = 1/2`] or `13C` [`I = 1/2`] on an `NV^-` center
+    or transition-metal / rare-earth ESR ion).
+    """
+
+    spin: float
+    hyperfine_MHz: np.ndarray | Tuple[float, float, float] | float
+    gamma_MHz_per_T: float = 0.0
+    quadrupole_P_MHz: float = 0.0  # axial P * [I_z^2 - I(I+1)/3] (e.g. -4.95 MHz for 14N in NV^-)
+    eta: float = 0.0
+
+    def resolved_hyperfine_matrix_MHz(self) -> np.ndarray:
+        a = self.hyperfine_MHz
+        if isinstance(a, (int, float)):
+            return float(a) * np.eye(3, dtype=np.float64)
+        arr = np.asarray(a, dtype=np.float64)
+        if arr.shape == (3,):
+            return np.diag(arr)
+        if arr.shape == (3, 3):
+            return arr.copy()
+        raise ValueError(f"hyperfine_MHz must be scalar, (3,), or (3, 3), got shape {arr.shape}")
+
+
+def _build_zfs_matrix_MHz(
+    spin_s: float,
+    *,
+    zfs_D_MHz: float = 0.0,
+    zfs_E_MHz: float = 0.0,
+    zfs_tensor_MHz: np.ndarray | None = None,
+    nu_Q_MHz: float | None = None,
+    eta: float = 0.0,
+    nu_Q_tensor_MHz: np.ndarray | None = None,
+    efg_rotation: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Constructs the exact `(2S + 1) x (2S + 1)` quadratic traceless anisotropy Hamiltonian
+    [in `MHz`] from either `(nu_Q_MHz, eta)` / `nu_Q_tensor_MHz` (NMR/NQR convention) or
+    `(zfs_D_MHz, zfs_E_MHz)` / `zfs_tensor_MHz` (ESR/ODMR convention).
+    """
+    sm = spin_matrices(spin_s)
+    sx, sy, sz, s2 = sm["Sx"], sm["Sy"], sm["Sz"], sm["S2"]
+    s_ops = (sx, sy, sz)
+    dim = sz.shape[0]
+    if dim < 2:
+        return np.zeros((dim, dim), dtype=np.complex128)
+
+    if nu_Q_tensor_MHz is not None:
+        # Matches previousNMR/nmr.py setupHQ: HQ = (1/9) sum_{a,b} nu_{ab} [3/2 (I_a I_b + I_b I_a) - delta_{ab} I^2]
+        nu_t = np.asarray(nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3)
+        hq = np.zeros((dim, dim), dtype=np.complex128)
+        for a in range(3):
+            for b in range(3):
+                if abs(nu_t[a, b]) <= 1.0e-15:
+                    continue
+                if a == b:
+                    hq += nu_t[a, a] * (3.0 * (s_ops[a] @ s_ops[a]) - s2)
+                else:
+                    hq += nu_t[a, b] * 1.5 * (s_ops[a] @ s_ops[b] + s_ops[b] @ s_ops[a])
+        return 0.5 * (hq + hq.conj().T) / 9.0
+
+    if zfs_tensor_MHz is not None:
+        d_ten = np.asarray(zfs_tensor_MHz, dtype=np.float64).reshape(3, 3)
+    else:
+        if nu_Q_MHz is not None:
+            d_val = 0.5 * float(nu_Q_MHz)
+            e_val = float(nu_Q_MHz) * float(eta) / 6.0
+        else:
+            d_val = float(zfs_D_MHz)
+            e_val = float(zfs_E_MHz)
+        d_ten = np.diag([-(d_val / 3.0) + e_val, -(d_val / 3.0) - e_val, (2.0 * d_val / 3.0)])
+        if efg_rotation is not None:
+            r_mat = np.asarray(efg_rotation, dtype=np.float64).reshape(3, 3)
+            d_ten = r_mat @ d_ten @ r_mat.T
+
+    # H_ZFS = sum_{a,b} D_{ab} * 1/2 (S_a S_b + S_b S_a) (for traceless D_ten, trace shift is zero!)
+    d_trless = d_ten - (float(np.trace(d_ten)) / 3.0) * np.eye(3)
+    hzfs = np.zeros((dim, dim), dtype=np.complex128)
+    for a in range(3):
+        for b in range(3):
+            if abs(d_trless[a, b]) > 1.0e-15:
+                hzfs += 0.5 * d_trless[a, b] * (s_ops[a] @ s_ops[b] + s_ops[b] @ s_ops[a])
+    return 0.5 * (hzfs + hzfs.conj().T)
+
+
+class LocalSpinResonanceSystem:
+    """
+    Unified exact local-spin resonance diagonalizer & spectrum simulator supporting
+    `NMR` / `NQR`, `ESR`, and `ODMR` over `H_loc = H_{S_0} (otimes H_{I_1} otimes ...)`.
+
+    All internal Hamiltonian matrix elements are stored in **`MHz`** (`H / h`).
+    """
+
+    def __init__(
+        self,
+        spin: float,
+        *,
+        mode: str = "nmr",  # "nmr", "esr", or "odmr"
+        gamma_MHz_per_T: float | None = None,
+        g_tensor: np.ndarray | Sequence[float] | float | None = None,
+        knight_shift_tensor: np.ndarray | Sequence[float] | float | None = None,
+        K_iso: float = 0.0,
+        K_ax: float = 0.0,
+        K_aniso: float = 0.0,
+        nu_Q_MHz: float | None = None,
+        eta: float = 0.0,
+        nu_Q_tensor_MHz: np.ndarray | None = None,
+        zfs_D_MHz: float = 0.0,
+        zfs_E_MHz: float = 0.0,
+        zfs_tensor_MHz: np.ndarray | None = None,
+        efg_rotation: np.ndarray | None = None,
+        extra_static_H_MHz: np.ndarray | None = None,
+        coupled_spins: Sequence[CoupledHyperfineSpin] = (),
+        optical_polarization: float = 0.85,
+    ) -> None:
+        self.primary_spin = float(spin)
+        self.mode = str(mode).strip().lower()
+        if self.mode not in ("nmr", "nqr", "esr", "epr", "odmr"):
+            raise ValueError(f"Unsupported resonance mode {mode!r}; expected 'nmr', 'esr', or 'odmr'.")
+        self.is_electronic = self.mode in ("esr", "epr", "odmr")
+        self.optical_polarization = float(optical_polarization)
+        self.coupled_spins = tuple(coupled_spins)
+
+        dims = [int(round(2.0 * self.primary_spin + 1.0))] + [
+            int(round(2.0 * cs.spin + 1.0)) for cs in self.coupled_spins
+        ]
+        self.sub_dims = tuple(dims)
+        self.dim = int(math.prod(dims))
+        if self.dim > 128:
+            raise ValueError(
+                f"LocalSpinResonanceSystem local cluster dim = {self.dim} exceeds 128; reduce coupled ancillary spins."
+            )
+
+        # Lift single-spin operators S_0^{x,y,z} and I_k^{x,y,z} to full tensor-product space
+        def _embed_op(slot: int, op_mat: np.ndarray) -> np.ndarray:
+            cur = np.array([[1.0]], dtype=np.complex128)
+            for idx, d_i in enumerate(self.sub_dims):
+                cur = np.kron(
+                    cur,
+                    op_mat if idx == slot else np.eye(d_i, dtype=np.complex128),
+                )
+            return cur
+
+        sm0 = spin_matrices(self.primary_spin)
+        self.S0_ops = (
+            _embed_op(0, sm0["Sx"]),
+            _embed_op(0, sm0["Sy"]),
+            _embed_op(0, sm0["Sz"]),
+        )
+        self.anc_ops: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for k_idx, cs in enumerate(self.coupled_spins):
+            sm_k = spin_matrices(cs.spin)
+            self.anc_ops.append(
+                (
+                    _embed_op(k_idx + 1, sm_k["Sx"]),
+                    _embed_op(k_idx + 1, sm_k["Sy"]),
+                    _embed_op(k_idx + 1, sm_k["Sz"]),
+                )
+            )
+
+        # Bright-state projector P_{m_S = 0} for ODMR optical pumping & PL contrast readout
+        d0 = self.sub_dims[0]
+        p_ms0_sub = np.zeros((d0, d0), dtype=np.complex128)
+        if (d0 & 1) == 1:
+            # Integer spin S_0 (e.g. S_0 = 1 triplet: index S_0 corresponds to m_S == 0!)
+            p_ms0_sub[d0 // 2, d0 // 2] = 1.0
+        else:
+            p_ms0_sub[0, 0] = 1.0
+        self.P_ms0 = _embed_op(0, p_ms0_sub)
+
+        # Static zero-field Hamiltonian H_0 [MHz]: primary ZFS/quadrupole + extra CEF + hyperfine + ancillary quadrupole
+        h0_prim = _build_zfs_matrix_MHz(
+            self.primary_spin,
+            zfs_D_MHz=zfs_D_MHz,
+            zfs_E_MHz=zfs_E_MHz,
+            zfs_tensor_MHz=zfs_tensor_MHz,
+            nu_Q_MHz=nu_Q_MHz,
+            eta=eta,
+            nu_Q_tensor_MHz=nu_Q_tensor_MHz,
+            efg_rotation=efg_rotation,
+        )
+        if extra_static_H_MHz is not None:
+            ex_h = np.asarray(extra_static_H_MHz, dtype=np.complex128)
+            if ex_h.shape != (d0, d0):
+                raise ValueError(f"extra_static_H_MHz shape {ex_h.shape} != ({d0}, {d0})")
+            h0_prim = h0_prim + ex_h
+        h_static = _embed_op(0, h0_prim)
+
+        for k_idx, cs in enumerate(self.coupled_spins):
+            a_mat = cs.resolved_hyperfine_matrix_MHz()
+            ik_ops = self.anc_ops[k_idx]
+            for a in range(3):
+                for b in range(3):
+                    if abs(a_mat[a, b]) > 1.0e-15:
+                        h_static = h_static + a_mat[a, b] * (self.S0_ops[a] @ ik_ops[b])
+            if abs(cs.quadrupole_P_MHz) > 1.0e-15 and int(round(2.0 * cs.spin)) >= 2:
+                # P_Q [I_z^2 - I(I+1)/3] corresponds to zfs_D_MHz = P_Q
+                hq_k = _build_zfs_matrix_MHz(
+                    cs.spin, zfs_D_MHz=cs.quadrupole_P_MHz, zfs_E_MHz=cs.quadrupole_P_MHz * cs.eta / 3.0
+                )
+                h_static = h_static + _embed_op(k_idx + 1, hq_k)
+
+        self.H_static_MHz = 0.5 * (h_static + h_static.conj().T)
+
+        # Zeeman tensor coupling Z_eff [MHz / T] such that H_Zeeman(B) = sum_a B_a * (Z_op_a)
+        #   - Electronic (ESR/ODMR): H_Z / h = +(mu_B / h) B . g . S_0 - sum_k gamma_k B . I_k
+        #   - Nuclear (NMR/NQR):     H_Z / h = -gamma_n B_ext . (I + K) . I_0 - gamma_n B_int . I_0
+        if self.is_electronic:
+            if g_tensor is None:
+                g_mat = 2.0023193 * np.eye(3, dtype=np.float64)
+            elif isinstance(g_tensor, (int, float)):
+                g_mat = float(g_tensor) * np.eye(3, dtype=np.float64)
+            else:
+                g_arr = np.asarray(g_tensor, dtype=np.float64)
+                g_mat = np.diag(g_arr) if g_arr.shape == (3,) else g_arr.reshape(3, 3)
+            self.g_tensor = g_mat
+            self.gamma_MHz_per_T = float(gamma_MHz_per_T or 0.0)
+            self.knight_tensor = np.zeros((3, 3), dtype=np.float64)
+            # Primary coupling tensor [MHz / T]: +(mu_B / h) * g_mat
+            self.zeeman_coupling_ext_MHz_per_T = MUB_MHZ_PER_T * g_mat
+            self.zeeman_coupling_int_MHz_per_T = MUB_MHZ_PER_T * g_mat
+        else:
+            gam = float(gamma_MHz_per_T if gamma_MHz_per_T is not None else 10.0)
+            self.gamma_MHz_per_T = gam
+            self.g_tensor = np.eye(3, dtype=np.float64)
+            if knight_shift_tensor is not None:
+                k_arr = np.asarray(knight_shift_tensor, dtype=np.float64)
+                k_mat = (
+                    float(k_arr) * np.eye(3)
+                    if k_arr.ndim == 0
+                    else (np.diag(k_arr) if k_arr.shape == (3,) else k_arr.reshape(3, 3))
+                )
+            else:
+                # Standard principal-frame Knight shift:
+                # K(theta, phi) = K_iso + K_ax (3 cos^2 theta - 1)/2 - (K_aniso / 2) sin^2 theta cos(2 phi)
+                # => K_xx = K_iso - K_ax/2 - K_aniso/2, K_yy = K_iso - K_ax/2 + K_aniso/2, K_zz = K_iso + K_ax
+                k_mat = np.diag(
+                    [
+                        float(K_iso) - 0.5 * float(K_ax) - 0.5 * float(K_aniso),
+                        float(K_iso) - 0.5 * float(K_ax) + 0.5 * float(K_aniso),
+                        float(K_iso) + float(K_ax),
+                    ]
+                )
+                if efg_rotation is not None:
+                    r_mat = np.asarray(efg_rotation, dtype=np.float64).reshape(3, 3)
+                    k_mat = r_mat @ k_mat @ r_mat.T
+            self.knight_tensor = k_mat
+            self.zeeman_coupling_ext_MHz_per_T = -gam * (np.eye(3) + k_mat)
+            self.zeeman_coupling_int_MHz_per_T = -gam * np.eye(3)
+
+        # RF / Microwave B_1 drive dipole operators (dimensionless normalized by primary coupling scale)
+        if self.is_electronic:
+            # B_1 couples primarily to g . S_0
+            self.drive_ops = tuple(
+                self.g_tensor[a, 0] * self.S0_ops[0]
+                + self.g_tensor[a, 1] * self.S0_ops[1]
+                + self.g_tensor[a, 2] * self.S0_ops[2]
+                for a in range(3)
+            )
+        else:
+            self.drive_ops = self.S0_ops
+
+    def hamiltonian_MHz(
+        self,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> np.ndarray:
+        """Builds the full `dim x dim` Hermitian spin Hamiltonian `H / h` [in `MHz`]."""
+        be = np.asarray(b_ext_T, dtype=np.float64).reshape(3)
+        bi = np.asarray(b_int_T, dtype=np.float64).reshape(3)
+        h = self.H_static_MHz.copy()
+
+        c_prim = be @ self.zeeman_coupling_ext_MHz_per_T + bi @ self.zeeman_coupling_int_MHz_per_T
+        for a in range(3):
+            if abs(c_prim[a]) > 1.0e-15:
+                h = h + float(c_prim[a]) * self.S0_ops[a]
+
+        btot = be + bi
+        if float(np.linalg.norm(btot)) > 1.0e-15:
+            for k_idx, cs in enumerate(self.coupled_spins):
+                if abs(cs.gamma_MHz_per_T) > 1.0e-15:
+                    ik_ops = self.anc_ops[k_idx]
+                    for a in range(3):
+                        if abs(btot[a]) > 1.0e-15:
+                            h = h - (cs.gamma_MHz_per_T * float(btot[a])) * ik_ops[a]
+
+        return 0.5 * (h + h.conj().T)
+
+    def transitions(
+        self,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        population_mode: str | None = None,
+        temperature_K: float = 4.2,
+        coil_direction: Sequence[float] | None = None,
+        min_freq_MHz: float = 1.0e-3,
+    ) -> List[Dict[str, float]]:
+        """
+        Diagonalizes `H(B_ext, B_int)` and returns all resonance transitions `(a -> b)` with
+        `freq_MHz`, `freq_GHz`, `matrix_element_sq`, `intensity`, and (for ODMR) `pl_contrast`.
+        """
+        pop_mode = (
+            str(population_mode).strip().lower()
+            if population_mode is not None
+            else ("optical_ms0" if self.mode == "odmr" else ("boltzmann" if self.is_electronic else "high_temp_linear"))
+        )
+
+        h_mat = self.hamiltonian_MHz(b_ext_T=b_ext_T, b_int_T=b_int_T)
+        w, v = np.linalg.eigh(h_mat)
+
+        # Evaluate microwave/RF transition matrix element squared |<b | V_drive | a>|^2
+        if coil_direction is not None:
+            c_vec = np.asarray(coil_direction, dtype=np.float64).reshape(3)
+            cn = float(np.linalg.norm(c_vec))
+            if cn <= 1.0e-15:
+                raise ValueError("coil_direction must be non-zero.")
+            u_c = c_vec / cn
+            d_op = (
+                u_c[0] * self.drive_ops[0]
+                + u_c[1] * self.drive_ops[1]
+                + u_c[2] * self.drive_ops[2]
+            )
+            m_sq = np.abs(v.conj().T @ d_op @ v) ** 2
+        else:
+            # Isotropic unpolarized / powder RF average (1/3) sum_{a=x,y,z} |<b | D_a | a>|^2
+            # or perpendicular microwave average when B_ext != 0:
+            be = np.asarray(b_ext_T, dtype=np.float64).reshape(3)
+            bn = float(np.linalg.norm(be))
+            if bn > 1.0e-9:
+                # Average over the 2 transverse directions perpendicular to B_ext!
+                b_hat = be / bn
+                ref = np.array([1.0, 0.0, 0.0]) if abs(b_hat[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+                e1 = np.cross(b_hat, ref)
+                e1 /= float(np.linalg.norm(e1))
+                e2 = np.cross(b_hat, e1)
+                op1 = e1[0] * self.drive_ops[0] + e1[1] * self.drive_ops[1] + e1[2] * self.drive_ops[2]
+                op2 = e2[0] * self.drive_ops[0] + e2[1] * self.drive_ops[1] + e2[2] * self.drive_ops[2]
+                m_sq = 0.5 * (
+                    np.abs(v.conj().T @ op1 @ v) ** 2 + np.abs(v.conj().T @ op2 @ v) ** 2
+                )
+            else:
+                m_sq = (
+                    np.abs(v.conj().T @ self.drive_ops[0] @ v) ** 2
+                    + np.abs(v.conj().T @ self.drive_ops[1] @ v) ** 2
+                    + np.abs(v.conj().T @ self.drive_ops[2] @ v) ** 2
+                ) / 3.0
+
+        # Eigenstate populations & ODMR bright-state weights w_n^(0) = <n | P_{m_S = 0} | n>
+        ms0_weights = np.real(np.einsum("in,ij,jn->n", v.conj(), self.P_ms0, v))
+        if pop_mode == "boltzmann":
+            t_k = max(1.0e-4, float(temperature_K))
+            beta_mhz = MHZ_TO_MEV / (KB_MEV_PER_K * t_k)
+            e_shift = w - float(w[0])
+            boltz = np.exp(-beta_mhz * e_shift)
+            pops = boltz / float(np.sum(boltz))
+        elif pop_mode == "optical_ms0":
+            # Non-thermal optical ISC pumping into m_S = 0 bright character
+            pol = max(0.0, min(1.0, self.optical_polarization))
+            raw_p = (1.0 - pol) / float(self.dim) + pol * ms0_weights
+            pops = raw_p / max(float(np.sum(raw_p)), 1.0e-15)
+        elif pop_mode == "high_temp_linear":
+            pops = np.full(self.dim, 1.0 / float(self.dim), dtype=np.float64)
+        else:
+            raise ValueError(
+                f"Unknown population_mode {pop_mode!r}; expected 'high_temp_linear', 'boltzmann', or 'optical_ms0'."
+            )
+
+        out: List[Dict[str, float]] = []
+        for a in range(self.dim):
+            for b in range(a + 1, self.dim):
+                df = float(w[b] - w[a])
+                if df < float(min_freq_MHz):
+                    continue
+                msq = float(np.real(m_sq[a, b]))
+                if msq <= 1.0e-14:
+                    continue
+                if pop_mode == "high_temp_linear":
+                    intens = msq
+                    contrast = 0.0
+                elif pop_mode == "boltzmann":
+                    intens = abs(float(pops[a] - pops[b])) * msq
+                    contrast = 0.0
+                else:
+                    # ODMR Delta PL contrast: microwave saturation equalizes (p_a, p_b) -> 0.5*(p_a + p_b),
+                    # changing bright fluorescence by -0.5 * (p_a - p_b) * (w_a^(0) - w_b^(0)) * saturation_eff!
+                    contrast = float(
+                        0.5 * (pops[a] - pops[b]) * (ms0_weights[a] - ms0_weights[b]) * msq
+                    )
+                    intens = abs(contrast)
+                out.append(
+                    {
+                        "level_low": float(a),
+                        "level_high": float(b),
+                        "freq_MHz": df,
+                        "freq_GHz": df * 1.0e-3,
+                        "matrix_element_sq": msq,
+                        "intensity": intens,
+                        "odmr_pl_contrast": contrast,
+                    }
+                )
+        return out
+
+    def frequency_spectrum(
+        self,
+        freqs_MHz: Sequence[float] | np.ndarray,
+        *,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        internal_field_distribution: Sequence[Tuple[float, Sequence[float]]] | None = None,
+        powder_orientations: int = 0,
+        b_ext_magnitude_T: float | None = None,
+        fwhm_MHz: float = 0.15,
+        lineshape: str = "lorentzian",
+        population_mode: str | None = None,
+        temperature_K: float = 4.2,
+        coil_direction: Sequence[float] | None = None,
+    ) -> Dict[str, Any]:
+        """
+        Simulates a frequency-swept `NMR`, `NQR`, `ESR`, or `ODMR` spectrum over `freqs_MHz`
+        (supporting single-crystal, multi-component internal-field distributions such as SDW
+        sublattices, or `powder_orientations > 0` spherical powder averaging).
+        """
+        f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
+        spec = np.zeros_like(f_grid, dtype=np.float64)
+        odmr_dip = np.zeros_like(f_grid, dtype=np.float64)
+        hwhm = 0.5 * max(1.0e-9, float(fwhm_MHz))
+        sigma_g = float(fwhm_MHz) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+        ls = str(lineshape).strip().lower()
+
+        configs: List[Tuple[float, np.ndarray, np.ndarray]] = []
+        if powder_orientations and int(powder_orientations) > 1:
+            b_mag = (
+                float(b_ext_magnitude_T)
+                if b_ext_magnitude_T is not None
+                else float(np.linalg.norm(b_ext_T))
+            )
+            dirs, wts = fibonacci_sphere_directions(int(powder_orientations))
+            bi_base = np.asarray(b_int_T, dtype=np.float64).reshape(3)
+            for u_vec, wt in zip(dirs, wts):
+                configs.append((float(wt), b_mag * u_vec, bi_base))
+        elif internal_field_distribution is not None:
+            be_base = np.asarray(b_ext_T, dtype=np.float64).reshape(3)
+            for wt, bi_vec in internal_field_distribution:
+                configs.append((float(wt), be_base, np.asarray(bi_vec, dtype=np.float64).reshape(3)))
+        else:
+            configs.append(
+                (
+                    1.0,
+                    np.asarray(b_ext_T, dtype=np.float64).reshape(3),
+                    np.asarray(b_int_T, dtype=np.float64).reshape(3),
+                )
+            )
+
+        all_lines: List[Dict[str, float]] = []
+        for wt, be_v, bi_v in configs:
+            lines = self.transitions(
+                b_ext_T=be_v,
+                b_int_T=bi_v,
+                population_mode=population_mode,
+                temperature_K=temperature_K,
+                coil_direction=coil_direction if powder_orientations <= 1 else None,
+            )
+            if len(configs) == 1:
+                all_lines = lines
+            for ln in lines:
+                f0 = ln["freq_MHz"]
+                amp = wt * ln["intensity"]
+                c_amp = wt * ln["odmr_pl_contrast"]
+                df = f_grid - f0
+                if ls == "gaussian":
+                    prof = np.exp(-0.5 * (df / sigma_g) ** 2) / (
+                        sigma_g * math.sqrt(2.0 * math.pi)
+                    )
+                else:
+                    # Area-normalized Lorentzian (1 / pi) * hwhm / (df^2 + hwhm^2)
+                    prof = (hwhm / math.pi) / (df * df + hwhm * hwhm)
+                spec += amp * prof
+                odmr_dip -= c_amp * prof
+
+        return {
+            "freqs_MHz": f_grid,
+            "freqs_GHz": f_grid * 1.0e-3,
+            "intensity": spec,
+            "odmr_normalized_pl": 1.0 + odmr_dip / max(1.0, float(np.max(np.abs(odmr_dip))) * 10.0)
+            if self.mode == "odmr"
+            else None,
+            "odmr_delta_pl": odmr_dip if self.mode == "odmr" else None,
+            "transitions": all_lines,
+        }
+
+    def field_swept_spectrum(
+        self,
+        freq_MHz: float,
+        fields_T: Sequence[float] | np.ndarray,
+        *,
+        direction: Sequence[float] = (0.0, 0.0, 1.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        powder_orientations: int = 0,
+        fwhm_T: float = 0.01,
+        population_mode: str | None = None,
+        temperature_K: float = 4.2,
+    ) -> Dict[str, Any]:
+        """
+        Simulates a field-swept CW-`ESR` or field-swept `NMR` spectrum at fixed irradiation
+        frequency `freq_MHz` across `fields_T` (solving exact level-crossing roots
+        `E_b(B) - E_a(B) = freq_MHz` via bracketed interpolation + secant refinement).
+        """
+        target_f = float(freq_MHz)
+        if target_f <= 0.0:
+            raise ValueError(f"Excitation frequency freq_MHz must be positive, got {target_f}")
+        b_grid = np.asarray(fields_T, dtype=np.float64).reshape(-1)
+        if b_grid.size < 2:
+            raise ValueError("fields_T must contain at least 2 field points.")
+
+        spec = np.zeros_like(b_grid, dtype=np.float64)
+        hwhm_b = 0.5 * max(1.0e-9, float(fwhm_T))
+        bi_vec = np.asarray(b_int_T, dtype=np.float64).reshape(3)
+
+        if powder_orientations and int(powder_orientations) > 1:
+            dirs, wts = fibonacci_sphere_directions(int(powder_orientations))
+        else:
+            d_raw = np.asarray(direction, dtype=np.float64).reshape(3)
+            dn = float(np.linalg.norm(d_raw))
+            if dn <= 1.0e-15:
+                raise ValueError("Field direction vector must be non-zero.")
+            dirs = (d_raw / dn)[None, :]
+            wts = np.array([1.0], dtype=np.float64)
+
+        # Coarse root-bracketing grid across [min(b_grid), max(b_grid)]
+        b_min, b_max = float(np.min(b_grid)), float(np.max(b_grid))
+        n_coarse = min(80, max(24, b_grid.size // 4))
+        b_coarse = np.linspace(b_min, b_max, n_coarse)
+
+        resonances: List[Dict[str, float]] = []
+        for u_dir, wt in zip(dirs, wts):
+            e_coarse = np.array(
+                [
+                    np.linalg.eigvalsh(self.hamiltonian_MHz(b_ext_T=b_c * u_dir, b_int_T=bi_vec))
+                    for b_c in b_coarse
+                ],
+                dtype=np.float64,
+            )  # shape (n_coarse, dim)
+
+            for a in range(self.dim):
+                for b in range(a + 1, self.dim):
+                    df_c = e_coarse[:, b] - e_coarse[:, a] - target_f
+                    # Locate sign changes between consecutive coarse grid points
+                    crossings = np.flatnonzero(df_c[:-1] * df_c[1:] <= 0.0)
+                    for idx_c in crossings:
+                        bl, br = float(b_coarse[idx_c]), float(b_coarse[idx_c + 1])
+                        fl, fr = float(df_c[idx_c]), float(df_c[idx_c + 1])
+                        if abs(fl - fr) < 1.0e-15:
+                            b_res = 0.5 * (bl + br)
+                        else:
+                            b_res = bl - fl * (br - bl) / (fr - fl)
+                        # 3-step bracketed secant/bisection polish
+                        for _ in range(4):
+                            w_mid = np.linalg.eigvalsh(
+                                self.hamiltonian_MHz(b_ext_T=b_res * u_dir, b_int_T=bi_vec)
+                            )
+                            fm = float(w_mid[b] - w_mid[a] - target_f)
+                            if abs(fm) < 1.0e-6 * target_f:
+                                break
+                            if fl * fm <= 0.0:
+                                br, fr = b_res, fm
+                            else:
+                                bl, fl = b_res, fm
+                            b_res = (
+                                0.5 * (bl + br)
+                                if abs(fr - fl) < 1.0e-15
+                                else (bl - fl * (br - bl) / (fr - fl))
+                            )
+
+                        # Evaluate intensity and field-sweep Jacobian |d(df)/dB|^-1 at b_res
+                        db_j = max(1.0e-5, 1.0e-4 * max(1.0, abs(b_res)))
+                        wp = np.linalg.eigvalsh(
+                            self.hamiltonian_MHz(b_ext_T=(b_res + db_j) * u_dir, b_int_T=bi_vec)
+                        )
+                        wm = np.linalg.eigvalsh(
+                            self.hamiltonian_MHz(b_ext_T=(b_res - db_j) * u_dir, b_int_T=bi_vec)
+                        )
+                        slope = abs(float((wp[b] - wp[a]) - (wm[b] - wm[a])) / (2.0 * db_j))
+                        if slope <= 1.0e-9:
+                            continue
+
+                        tr_list = self.transitions(
+                            b_ext_T=b_res * u_dir,
+                            b_int_T=bi_vec,
+                            population_mode=population_mode,
+                            temperature_K=temperature_K,
+                        )
+                        # Match transition (a, b)
+                        amp_ab = 0.0
+                        for tr in tr_list:
+                            if int(tr["level_low"]) == a and int(tr["level_high"]) == b:
+                                amp_ab = tr["intensity"]
+                                break
+                        if amp_ab <= 1.0e-15:
+                            continue
+
+                        eff_weight = wt * amp_ab / slope
+                        if dirs.shape[0] == 1:
+                            resonances.append(
+                                {
+                                    "field_T": b_res,
+                                    "level_low": float(a),
+                                    "level_high": float(b),
+                                    "intensity": eff_weight,
+                                    "df_dB_MHz_per_T": slope,
+                                }
+                            )
+                        db_arr = b_grid - b_res
+                        spec += eff_weight * ((hwhm_b / math.pi) / (db_arr * db_arr + hwhm_b * hwhm_b))
+
+        return {
+            "freq_MHz": target_f,
+            "freq_GHz": target_f * 1.0e-3,
+            "fields_T": b_grid,
+            "intensity": spec,
+            "resonances": resonances,
+        }
+
+    def spin_lattice_relaxation_modes(
+        self,
+        *,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        level_low: int | None = None,
+        level_high: int | None = None,
+        target_freq_MHz: float | None = None,
+        degeneracy_tol_MHz: float = 1.0e-4,
+    ) -> Dict[str, Any]:
+        """
+        Solves the exact magnetic-dipole Redfield master equation `dp / dt = Gamma p` in the
+        eigenbasis of `H(B_ext, B_int)` under the standard NMR/NQR normalization `1 / T_1 == 2 W`
+        (transverse magnetic transition probabilities `R_{ab} = W (|<a|S_+|b>|^2 + |<a|S_-|b>|^2)`
+        along the field quantization axis in high field, or isotropic `(2/3)`-scaled 3-axis average
+        in zero-field NQR, automatically grouping Kramers-degenerate NQR doublets!):
+
+            [M(inf) - M(t)] / M(inf) = sum_m weight_m * exp(-rate_multiplier_m * t / T_1),
+            sum_m weight_m == 1.0.
+        """
+        h_mat = self.hamiltonian_MHz(b_ext_T=b_ext_T, b_int_T=b_int_T)
+        w, v = np.linalg.eigh(h_mat)
+
+        btot = np.asarray(b_ext_T, dtype=np.float64).reshape(3) + np.asarray(
+            b_int_T, dtype=np.float64
+        ).reshape(3)
+        bn = float(np.linalg.norm(btot))
+
+        # Construct symmetric transition rate matrix R_{ab} / W (with 1 / T_1 == 2 W => R / (1/T_1) = 0.5 * R / W)
+        if bn > 1.0e-6:
+            # Quantize transverse magnetic fluctuations perpendicular to total static field btot
+            b_hat = btot / bn
+            ref = np.array([1.0, 0.0, 0.0]) if abs(b_hat[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+            e1 = np.cross(b_hat, ref)
+            e1 /= float(np.linalg.norm(e1))
+            e2 = np.cross(b_hat, e1)
+            s_perp1 = e1[0] * self.S0_ops[0] + e1[1] * self.S0_ops[1] + e1[2] * self.S0_ops[2]
+            s_perp2 = e2[0] * self.S0_ops[0] + e2[1] * self.S0_ops[1] + e2[2] * self.S0_ops[2]
+            # |<a|S_+|b>|^2 + |<a|S_-|b>|^2 = 2 (|<a|S_perp1|b>|^2 + |<a|S_perp2|b>|^2)
+            # So R_{ab} / (1 / T_1) = 0.5 * 2 * (...) = |<a|S_perp1|b>|^2 + |<a|S_perp2|b>|^2!
+            r_mat = (
+                np.abs(v.conj().T @ s_perp1 @ v) ** 2
+                + np.abs(v.conj().T @ s_perp2 @ v) ** 2
+            )
+        else:
+            # Zero-field NQR: isotropic magnetic fluctuations along x, y, z with W_x = W_y = W_z = W
+            # Total rate between |m> and |m+-1> via (I_x, I_y) has R / (2W) = |<a|I_x|b>|^2 + |<a|I_y|b>|^2 + |<a|I_z|b>|^2?
+            # Check I = 3/2 NQR (+-3/2 <-> +-1/2): sum_{alpha=x,y,z} |<+3/2 | I_alpha | m'>|^2:
+            #   |<+3/2 | I_x | +1/2>|^2 = 3/4, |<+3/2 | I_y | +1/2>|^2 = 3/4, |<+3/2 | I_z | +1/2>|^2 = 0 => sum = 3/2!
+            #   Wait: inside {+1/2, -1/2}, I_x, I_y connect +1/2 <-> -1/2, while between doublets {+-3/2} and {+-1/2},
+            #   rate per state is 3 W = (3/2) * (1/T_1), so difference dp_{3/2} - dp_{1/2} decays at 2 * (3/2) = 3 / T_1!
+            r_mat = (
+                np.abs(v.conj().T @ self.S0_ops[0] @ v) ** 2
+                + np.abs(v.conj().T @ self.S0_ops[1] @ v) ** 2
+                + np.abs(v.conj().T @ self.S0_ops[2] @ v) ** 2
+            )
+
+        np.fill_diagonal(r_mat, 0.0)
+        # Master-equation generator in units of (1 / T_1): dp / dt = G p, G_{ab} = R_{ab} (a != b), G_{aa} = -sum_{b!=a} R_{ab}
+        g_gen = r_mat - np.diag(np.sum(r_mat, axis=1))
+        g_gen = 0.5 * (g_gen + g_gen.T)
+
+        # Group degenerate energy levels (e.g. zero-field Kramers NQR doublets) around the saturated transition
+        if target_freq_MHz is not None:
+            best_pair = (0, self.dim - 1)
+            best_df_err = float("inf")
+            for a in range(self.dim):
+                for b in range(a + 1, self.dim):
+                    df = float(w[b] - w[a])
+                    if r_mat[a, b] > 1.0e-8 and abs(df - float(target_freq_MHz)) < best_df_err:
+                        best_df_err = abs(df - float(target_freq_MHz))
+                        best_pair = (a, b)
+            low_i, high_i = best_pair
+        elif level_low is not None and level_high is not None:
+            low_i, high_i = int(level_low), int(level_high)
+        else:
+            # Default: central transition for half-integer spin in field, or lowest nonzero transition
+            mid = self.dim // 2
+            low_i, high_i = max(0, mid - 1), min(self.dim - 1, mid)
+            if abs(float(w[high_i] - w[low_i])) <= float(degeneracy_tol_MHz) and self.dim >= 3:
+                # Zero-field NQR: pick first transition across ground doublet -> first excited doublet
+                for b in range(1, self.dim):
+                    if float(w[b] - w[0]) > float(degeneracy_tol_MHz):
+                        low_i, high_i = 0, b
+                        break
+
+        low_group = [i for i in range(self.dim) if abs(float(w[i] - w[low_i])) <= float(degeneracy_tol_MHz)]
+        high_group = [i for i in range(self.dim) if abs(float(w[i] - w[high_i])) <= float(degeneracy_tol_MHz)]
+
+        # Symmetric initial population deviation vector delta_p(0) & detection vector d_obs:
+        dp0 = np.zeros(self.dim, dtype=np.float64)
+        for i in high_group:
+            dp0[i] = 1.0 / float(len(high_group))
+        for i in low_group:
+            dp0[i] = -1.0 / float(len(low_group))
+
+        # Diagonalize symmetric G_gen: eigenvalues lam <= 0 => decay multipliers gamma_m = -lam_m >= 0
+        lam, u_modes = np.linalg.eigh(g_gen)
+        rates = np.maximum(0.0, -lam)
+        proj_weights = (u_modes.T @ dp0) ** 2
+        norm_w = float(np.sum(proj_weights))
+        if norm_w > 1.0e-15:
+            proj_weights = proj_weights / norm_w
+
+        # Merge degenerate rate multipliers within 1e-6
+        order = np.argsort(rates)
+        merged: List[Tuple[float, float]] = []
+        for idx_m in order:
+            rt = float(rates[idx_m])
+            wt = float(proj_weights[idx_m])
+            if wt <= 1.0e-7 or rt <= 1.0e-8:
+                continue
+            if merged and abs(rt - merged[-1][0]) <= 1.0e-5 * max(1.0, rt):
+                w_sum = merged[-1][1] + wt
+                r_avg = (merged[-1][0] * merged[-1][1] + rt * wt) / w_sum
+                merged[-1] = (r_avg, w_sum)
+            else:
+                merged.append((rt, wt))
+
+        tot_merged = sum(wt for _, wt in merged)
+        if tot_merged > 1.0e-12:
+            merged = [(rt, wt / tot_merged) for rt, wt in merged]
+
+        return {
+            "transition_freq_MHz": float(w[high_i] - w[low_i]),
+            "low_levels": low_group,
+            "high_levels": high_group,
+            "modes": [{"rate_multiplier": float(r), "weight": float(wt)} for r, wt in merged],
+        }
+
+
+# ============================================================================
+# 4. High-Level Physical Probes (`NMRProbe`, `ESRProbe`, `ODMRProbe`) & 1/T_1
+# ============================================================================
+
+
+def moriya_t1_form_factor_rate(
+    q_vectors: np.ndarray,
+    sqw_low_freq: np.ndarray,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], np.ndarray | float]],
+    *,
+    gamma_MHz_per_T: float = 1.0,
+    field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+) -> Dict[str, Any]:
+    """
+    Evaluates the q-space hyperfine form-factor-filtered Moriya `1 / T_1` relaxation sum:
+        `A(q) = sum_j A_j exp(-i q . delta_j)`,
+        `F_perp(q) = Tr(P_perp A(q) A(q)^dag)`,
+        `rate_index = gamma_n^2 * (1 / N_q) sum_q F_perp(q) S(q, omega_0)`
+    where `P_perp = I_3 - b_hat b_hat^T` projects onto fluctuations perpendicular to `field_direction`.
+    """
+    qs = np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    n_q, spatial_dim = qs.shape
+    sqw = np.asarray(sqw_low_freq, dtype=np.float64).reshape(n_q)
+
+    b_vec = np.asarray(field_direction, dtype=np.float64).reshape(3)
+    b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1.0e-15)
+    p_perp = np.eye(3, dtype=np.float64) - np.outer(b_hat, b_hat)
+
+    a_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
+    for delta_raw, a_raw in hyperfine_bonds:
+        d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
+        if d_vec.size != spatial_dim:
+            raise ValueError(
+                f"Hyperfine bond displacement dim {d_vec.size} != q_vectors dim {spatial_dim}"
+            )
+        if isinstance(a_raw, (int, float)):
+            a_mat = float(a_raw) * np.eye(3, dtype=np.float64)
+        else:
+            arr = np.asarray(a_raw, dtype=np.float64)
+            a_mat = np.diag(arr) if arr.shape == (3,) else arr.reshape(3, 3)
+        phase = np.exp(-1j * (qs @ d_vec))
+        a_q += phase[:, None, None] * a_mat[None, :, :]
+
+    # Transverse hyperfine form factor F_perp(q) = Re Tr(P_perp @ A(q) @ A(q)^dag)
+    aa_dag = np.einsum("qab,qcb->qac", a_q, a_q.conj())
+    f_perp = np.real(np.einsum("ab,qba->q", p_perp, aa_dag))
+    gam2 = (2.0 * math.pi * float(gamma_MHz_per_T)) ** 2  # (rad / (us * T))^2
+    rate_val = gam2 * float(np.mean(f_perp * sqw))
+    return {
+        "form_factor_perp": f_perp,
+        "mean_form_factor_perp": float(np.mean(f_perp)),
+        "filtered_relaxation_rate": rate_val,
+    }
+
+
+def nv_stray_field_t1_rate(
+    q_vectors_inv_angstrom: np.ndarray,
+    sqw_at_nv_freq: np.ndarray,
+    standoff_distance_angstrom: float,
+    *,
+    nv_axis: Sequence[float] = (0.0, 0.0, 1.0),
+) -> Dict[str, Any]:
+    """
+    Evaluates the nanoscale `NV-ODMR` evanescent magnetic-noise relaxation integral above a 2D
+    spin lattice at standoff distance `d` [in Ångströms]:
+        `F_NV(q, d) = |q|^2 * exp(-2 |q| d) * geom_factor(q_hat, n_NV)`.
+    """
+    qs = np.asarray(q_vectors_inv_angstrom, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    n_q = qs.shape[0]
+    sqw = np.asarray(sqw_at_nv_freq, dtype=np.float64).reshape(n_q)
+    d_val = float(standoff_distance_angstrom)
+    if d_val <= 0.0:
+        raise ValueError(f"standoff_distance_angstrom must be positive, got {d_val}")
+
+    q_mag = np.linalg.norm(qs, axis=1)
+    n_hat = np.asarray(nv_axis, dtype=np.float64).reshape(3)
+    n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1.0e-15)
+    # Out-of-plane & in-plane evanescent dipolar filter weight |q|^2 exp(-2 |q| d)
+    evan = (q_mag * q_mag) * np.exp(-2.0 * q_mag * d_val)
+    rate_idx = float(np.mean(evan * sqw)) * (1.0 + float(n_hat[2] * n_hat[2]))
+    return {
+        "q_magnitudes_inv_angstrom": q_mag,
+        "evanescent_filter": evan,
+        "nv_relaxation_rate_index": rate_idx,
+    }
+
+
+class NMRProbe:
+    """
+    Convenience experimental `NMR` / `NQR` forward-probe wrapper around `LocalSpinResonanceSystem`
+    and `NUCLEAR_ISOTOPES`.
+    """
+
+    def __init__(
+        self,
+        isotope: str,
+        *,
+        nu_Q_MHz: float = 0.0,
+        eta: float = 0.0,
+        nu_Q_tensor_MHz: np.ndarray | None = None,
+        K_iso: float = 0.0,
+        K_ax: float = 0.0,
+        K_aniso: float = 0.0,
+        knight_shift_tensor: np.ndarray | None = None,
+        efg_rotation: np.ndarray | None = None,
+    ) -> None:
+        self.isotope = get_nuclear_isotope(isotope)
+        self.system = LocalSpinResonanceSystem(
+            self.isotope.spin,
+            mode="nmr",
+            gamma_MHz_per_T=self.isotope.gamma_MHz_per_T,
+            knight_shift_tensor=knight_shift_tensor,
+            K_iso=K_iso,
+            K_ax=K_ax,
+            K_aniso=K_aniso,
+            nu_Q_MHz=nu_Q_MHz,
+            eta=eta,
+            nu_Q_tensor_MHz=nu_Q_tensor_MHz,
+            efg_rotation=efg_rotation,
+        )
+
+
+class ESRProbe:
+    """
+    Experimental `ESR` / `EPR` forward-probe wrapper accepting either a downfolded
+    `ProjectedMultipletResult` (`g_tensor_signed` + `zfs_tensor_meV`), a full multi-level
+    `SingleIonResult` (for inter-multiplet THz-ESR), or explicit `(spin, g_tensor, D_GHz, E_GHz)`.
+    """
+
+    def __init__(
+        self,
+        *,
+        spin: float = 0.5,
+        g_tensor: np.ndarray | Sequence[float] | float = 2.0023193,
+        zfs_D_GHz: float = 0.0,
+        zfs_E_GHz: float = 0.0,
+        coupled_spins: Sequence[CoupledHyperfineSpin] = (),
+    ) -> None:
+        self.system = LocalSpinResonanceSystem(
+            spin,
+            mode="esr",
+            g_tensor=g_tensor,
+            zfs_D_MHz=float(zfs_D_GHz) * 1.0e3,
+            zfs_E_MHz=float(zfs_E_GHz) * 1.0e3,
+            coupled_spins=coupled_spins,
+        )
+
+    @classmethod
+    def from_projected_multiplet(
+        cls,
+        projected: ProjectedMultipletResult,
+        *,
+        coupled_spins: Sequence[CoupledHyperfineSpin] = (),
+    ) -> "ESRProbe":
+        od = projected.operator_dictionary
+        probe = cls.__new__(cls)
+        probe.system = LocalSpinResonanceSystem(
+            od.effective_spin,
+            mode="esr",
+            g_tensor=od.g_tensor_signed,
+            zfs_tensor_MHz=od.zfs_tensor_meV * MEV_TO_MHZ,
+            coupled_spins=coupled_spins,
+        )
+        return probe
+
+    @classmethod
+    def from_full_single_ion(cls, ion_result: SingleIonResult) -> "ESRProbe":
+        """Constructs a full-CEF multi-level ESR/THz-ESR probe directly on `SingleIonResult` (`4f^n`!)."""
+        from .single_ion import RareEarthJMultipletCEF
+
+        mod = ion_result.model
+        if not isinstance(mod, RareEarthJMultipletCEF):
+            raise ValueError(
+                "from_full_single_ion currently targets 4f RareEarthJMultipletCEF J-manifolds; "
+                "use from_projected_multiplet for d^n Fock-space ions."
+            )
+        probe = cls.__new__(cls)
+        h_rel_mhz = (
+            mod.H_ion_meV - ion_result.ground_energy_raw_meV * np.eye(mod.dim, dtype=np.complex128)
+        ) * MEV_TO_MHZ
+        probe.system = LocalSpinResonanceSystem(
+            mod.J,
+            mode="esr",
+            g_tensor=mod.g_J,
+            extra_static_H_MHz=h_rel_mhz,
+        )
+        return probe
+
+
+class ODMRProbe:
+    """
+    Optically Detected Magnetic Resonance (`ODMR`) defect quantum-sensor probe (`NV^-` in
+    diamond, `V_B^-` in hBN, or custom triplet defect) with `m_S = 0` optical polarization,
+    optional `14N` / `15N` host hyperfine coupling, and `Delta PL` contrast readout.
+    """
+
+    def __init__(
+        self,
+        *,
+        spin: float = 1.0,
+        zfs_D_GHz: float = 2.870,
+        zfs_E_GHz: float = 0.0,
+        g_tensor: np.ndarray | Sequence[float] | float = 2.0028,
+        host_nitrogen: str | None = None,  # "14N", "15N", or None
+        optical_polarization: float = 0.85,
+        coupled_spins: Sequence[CoupledHyperfineSpin] = (),
+    ) -> None:
+        anc = list(coupled_spins)
+        if host_nitrogen is not None:
+            hn = str(host_nitrogen).strip().upper()
+            if hn == "14N":
+                anc.insert(
+                    0,
+                    CoupledHyperfineSpin(
+                        spin=1.0,
+                        hyperfine_MHz=(-2.70, -2.70, -2.16),
+                        gamma_MHz_per_T=3.0777,
+                        quadrupole_P_MHz=-4.95,
+                    ),
+                )
+            elif hn == "15N":
+                anc.insert(
+                    0,
+                    CoupledHyperfineSpin(
+                        spin=0.5,
+                        hyperfine_MHz=(3.65, 3.65, 3.03),
+                        gamma_MHz_per_T=-4.3173,
+                    ),
+                )
+            else:
+                raise ValueError(f"Unsupported host_nitrogen preset {host_nitrogen!r}; use '14N' or '15N'.")
+
+        self.system = LocalSpinResonanceSystem(
+            spin,
+            mode="odmr",
+            g_tensor=g_tensor,
+            zfs_D_MHz=float(zfs_D_GHz) * 1.0e3,
+            zfs_E_MHz=float(zfs_E_GHz) * 1.0e3,
+            coupled_spins=anc,
+            optical_polarization=optical_polarization,
+        )
+
+    @classmethod
+    def diamond_nv_minus(cls, *, host_nitrogen: str | None = "14N", zfs_E_GHz: float = 0.0) -> "ODMRProbe":
+        return cls(zfs_D_GHz=2.870, zfs_E_GHz=zfs_E_GHz, g_tensor=2.0028, host_nitrogen=host_nitrogen)
+
+    @classmethod
+    def hbn_vb_minus(cls, *, zfs_E_GHz: float = 0.050) -> "ODMRProbe":
+        return cls(zfs_D_GHz=3.470, zfs_E_GHz=zfs_E_GHz, g_tensor=2.000, host_nitrogen=None)

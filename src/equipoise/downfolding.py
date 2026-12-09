@@ -64,8 +64,16 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .ftlm import FTLMResult, run_ftlm_thermodynamics
 from .jkgamma import CRYST_TO_CUBIC_MATRIX
 from .lab import SpinModelSpec, run_experiment
+from .resonance import (
+    ESRProbe,
+    NMRProbe,
+    ODMRProbe,
+    knight_shift_from_susceptibility,
+    point_dipole_field_tensor_T_per_muB,
+)
 from .single_ion import (
     ProjectedMultipletResult,
     ProjectionCertificate,
@@ -1322,7 +1330,7 @@ def build_lattice_spec_from_downfolding(
 @dataclass
 class DownfoldingPipelineResult:
     """
-    Complete multi-stage execution record for `single_ion -> project -> exchange [-> lattice]`,
+    Complete multi-stage execution record for `single_ion -> project -> exchange [-> lattice] [-> observe]`,
     keeping exact stages (`exact_solver`) separated from projections (`subspace_projection`)
     and mapping many-body observables back into physical experimental units via `OperatorDictionary`.
     """
@@ -1336,6 +1344,8 @@ class DownfoldingPipelineResult:
     stage_ledger: List[Dict[str, Any]]
     all_certificates_valid: bool
     warnings: Tuple[str, ...] = ()
+    ftlm_result: FTLMResult | None = None
+    observations: Dict[str, Any] = field(default_factory=dict)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -1345,7 +1355,368 @@ class DownfoldingPipelineResult:
             "projection": self.projection.to_summary_dict(),
             "exchange_bonds": {k: v.to_summary_dict() for k, v in self.exchange_bonds.items()},
             "experimental_observables": self.experimental_observables,
+            "observations": self.observations,
         }
+
+
+def _execute_observe_stage(
+    obs_cfg: Mapping[str, Any],
+    *,
+    ion_res: SingleIonResult,
+    proj_res: ProjectedMultipletResult,
+    bonds_out: Mapping[str, BondExchangeResult],
+    lat_cfg: Mapping[str, Any] | None,
+    lat_spec: SpinModelSpec | None,
+    exp_obs: Dict[str, Any],
+    all_warnings: List[str],
+) -> Tuple[Dict[str, Any], FTLMResult | None, Dict[str, Any]]:
+    """
+    Executes Stage 5 (`stage: "observe"`), converting single-ion or downfolded lattice solutions
+    into forward experimental probes:
+      - Finite-temperature bulk thermodynamics (`chi_T` + `chi_VV`, `C_T`, `S_T`) via `equipoise.ftlm`
+        (or exact full single-ion CEF thermodynamics when no `lattice` stage is requested),
+      - Field-swept magnetization `M_H` (`mu_B / ion` and `emu / mol`, including `chi_VV B`),
+      - `NMR` / `NQR` Knight-shift `K(T)`, quadrupolar/internal-field lines & Redfield `T_1` modes,
+      - `ESR` / `THz-ESR` CW field-swept and frequency-swept spectra,
+      - `ODMR` defect quantum-sensor (`NV^-` / `V_B^-`) `Delta PL` contrast spectra.
+    """
+    raw_quants = obs_cfg.get("quantities", None)
+    if raw_quants is not None:
+        quants = {str(q).strip().lower() for q in raw_quants}
+    else:
+        quants = set()
+        if "temperatures_K" in obs_cfg or "ftlm" in obs_cfg:
+            quants.update({"chi_t", "c_t", "s_t"})
+        if "fields_T" in obs_cfg:
+            quants.add("m_h")
+        for k_sub in ("nmr", "esr", "odmr"):
+            if k_sub in obs_cfg and obs_cfg[k_sub] is not None:
+                quants.add(k_sub)
+
+    want_chi = bool(
+        {"chi_t", "chi", "susceptibility", "thermodynamics"} & quants
+        or ("nmr" in obs_cfg and obs_cfg.get("nmr") and "hyperfine_T_per_muB" in obs_cfg["nmr"])
+    )
+    want_thermo = bool(
+        want_chi or ({"c_t", "s_t", "specific_heat", "entropy"} & quants) or "temperatures_K" in obs_cfg
+    )
+    want_mh = bool(({"m_h", "magnetization"} & quants) or "fields_T" in obs_cfg)
+
+    obs_out: Dict[str, Any] = {}
+    ftlm_res: FTLMResult | None = None
+    chi_tensors_vs_T: np.ndarray | None = None
+    temps_arr: np.ndarray | None = None
+    is_exact_obs = True
+
+    if want_thermo:
+        temps_arr = np.asarray(
+            obs_cfg.get("temperatures_K", [2.0, 10.0, 50.0, 150.0, 300.0]),
+            dtype=np.float64,
+        ).reshape(-1)
+        t_ceil = proj_res.certificate.valid_below_temperature_K
+        if lat_spec is not None and not math.isinf(t_ceil) and float(np.max(temps_arr)) > t_ceil:
+            all_warnings.append(
+                f"Stage 'observe': max(temperatures_K) = {float(np.max(temps_arr)):.1f} K exceeds "
+                f"Stage-2 pseudospin validity ceiling ({t_ceil:.1f} K = 0.20 * Delta_CEF); "
+                f"thermal occupation of discarded CEF levels is omitted beyond static Van Vleck chi_VV."
+            )
+
+        if lat_spec is not None:
+            ft_cfg = dict(obs_cfg.get("ftlm", {}) or {})
+            ftlm_res = run_ftlm_thermodynamics(
+                lat_spec,
+                temps_arr,
+                compute_susceptibility=want_chi,
+                method=str(ft_cfg.get("method", obs_cfg.get("ftlm_method", "auto"))),
+                exact_dim_threshold=int(ft_cfg.get("exact_dim_threshold", 1024)),
+                n_samples=int(ft_cfg.get("n_samples", 20)),
+                n_krylov=int(ft_cfg.get("n_krylov", 45)),
+                n_deflate=int(ft_cfg.get("n_deflate", 8)),
+                seed=int(ft_cfg.get("seed", 42)),
+            )
+            obs_out["thermodynamics"] = ftlm_res.to_summary_dict()
+            chi_tensors_vs_T = ftlm_res.chi_kubo_tensor_emu_per_mol
+            if ftlm_res.method_used != "exact_full":
+                is_exact_obs = False
+        else:
+            # Exact full multi-level single-ion CEF thermodynamics
+            chi_ion_d = ion_res.susceptibility_tensor_vs_T(
+                temps_arr,
+                molecular_field_K=obs_cfg.get("molecular_field_K"),
+            )
+            cs_ion_d = ion_res.specific_heat_and_entropy_vs_T(temps_arr)
+            chi_tensors_vs_T = chi_ion_d["chi_tensor_emu_per_mol"]
+            obs_out["thermodynamics"] = {
+                "method_used": "single_ion_exact_cef",
+                "temperatures_K": temps_arr.tolist(),
+                "chi_iso_emu_per_mol": chi_ion_d["chi_iso_emu_per_mol"].tolist(),
+                "chi_xx_emu_per_mol": chi_ion_d["chi_xx_emu_per_mol"].tolist(),
+                "chi_yy_emu_per_mol": chi_ion_d["chi_yy_emu_per_mol"].tolist(),
+                "chi_zz_emu_per_mol": chi_ion_d["chi_zz_emu_per_mol"].tolist(),
+                "specific_heat_J_per_mol_K": cs_ion_d["specific_heat_J_per_mol_K"].tolist(),
+                "entropy_J_per_mol_K": cs_ion_d["entropy_J_per_mol_K"].tolist(),
+            }
+
+    if want_mh:
+        fields_arr = np.asarray(obs_cfg.get("fields_T", [0.0, 1.0, 3.0, 7.0]), dtype=np.float64).reshape(-1)
+        t_mh = float(obs_cfg.get("field_temperature_K", 2.0))
+        d_raw = np.asarray(obs_cfg.get("field_direction", (0.0, 0.0, 1.0)), dtype=np.float64).reshape(3)
+        if str(obs_cfg.get("field_frame", "cubic")).strip().lower().startswith("cryst"):
+            d_raw = CRYST_TO_CUBIC_MATRIX @ d_raw
+        u_dir = d_raw / max(float(np.linalg.norm(d_raw)), 1.0e-15)
+
+        if lat_spec is not None and lat_cfg is not None:
+            ft_cfg = dict(obs_cfg.get("ftlm", {}) or {})
+            m_proj_muB: List[float] = []
+            m_vecs_muB: List[List[float]] = []
+            for b_val in fields_arr:
+                l_cfg_b = dict(lat_cfg)
+                for k_rm in ("B_cryst_T", "B_cryst", "B_spherical_cryst_T", "B_spherical_cryst", "B_T", "B_cubic"):
+                    l_cfg_b.pop(k_rm, None)
+                l_cfg_b["B_cubic_T"] = tuple(float(x) for x in (float(b_val) * u_dir))
+                sp_b = build_lattice_spec_from_downfolding(proj_res, bonds_out, l_cfg_b)
+                ft_b = run_ftlm_thermodynamics(
+                    sp_b,
+                    [t_mh],
+                    compute_susceptibility=False,
+                    method=str(ft_cfg.get("method", "auto")),
+                    exact_dim_threshold=int(ft_cfg.get("exact_dim_threshold", 1024)),
+                    n_samples=int(ft_cfg.get("n_samples", 16)),
+                    n_krylov=int(ft_cfg.get("n_krylov", 40)),
+                    n_deflate=int(ft_cfg.get("n_deflate", 8)),
+                    seed=int(ft_cfg.get("seed", 42)),
+                )
+                if ft_b.method_used != "exact_full":
+                    is_exact_obs = False
+                mv = ft_b.magnetization_per_site_muB[0]
+                m_vecs_muB.append([float(mv[0]), float(mv[1]), float(mv[2])])
+                m_proj_muB.append(float(np.dot(mv, u_dir)))
+            obs_out["magnetization_vs_field"] = {
+                "temperature_K": t_mh,
+                "direction_cubic": [float(x) for x in u_dir],
+                "fields_T": fields_arr.tolist(),
+                "M_parallel_muB_per_site": m_proj_muB,
+                "M_parallel_emu_per_mol": [x * MU_B_PER_ION_TO_EMU_PER_MOL for x in m_proj_muB],
+                "M_vector_muB_per_site": m_vecs_muB,
+            }
+        else:
+            mh_ion = ion_res.magnetization_vs_field(fields_arr, temperature_K=t_mh, direction=u_dir)
+            obs_out["magnetization_vs_field"] = {
+                "temperature_K": t_mh,
+                "direction_cubic": [float(x) for x in u_dir],
+                "fields_T": fields_arr.tolist(),
+                "M_parallel_muB_per_site": mh_ion["M_muB_per_ion"].tolist(),
+                "M_parallel_emu_per_mol": mh_ion["M_emu_per_mol"].tolist(),
+            }
+
+    # Resolve static site magnetic moment [mu_B] from Stage 4 (if any) for internal hyperfine / stray fields
+    m_site_muB = np.asarray(
+        exp_obs.get("magnetic_moment_total_muB", [0.0, 0.0, 0.0]), dtype=np.float64
+    ).reshape(3)
+
+    if ("nmr" in obs_cfg and obs_cfg["nmr"] is not None) or ("nmr" in quants):
+        nmr_cfg = dict(obs_cfg.get("nmr", {}) or {})
+        iso_sym = str(nmr_cfg.get("isotope", "35Cl"))
+        k_ten_active: np.ndarray | None = None
+        k_vs_t_list: List[float] | None = None
+        k_ten_vs_t_list: List[List[List[float]]] | None = None
+
+        if "knight_shift_tensor" in nmr_cfg and nmr_cfg["knight_shift_tensor"] is not None:
+            k_ten_active = np.asarray(nmr_cfg["knight_shift_tensor"], dtype=np.float64)
+        elif "hyperfine_T_per_muB" in nmr_cfg and chi_tensors_vs_T is not None:
+            a_hf_raw = nmr_cfg["hyperfine_T_per_muB"]
+            a_hf_arr = np.asarray(a_hf_raw, dtype=np.float64)
+            a_hf_mat = (
+                float(a_hf_arr) * np.eye(3)
+                if a_hf_arr.ndim == 0
+                else (np.diag(a_hf_arr) if a_hf_arr.shape == (3,) else a_hf_arr.reshape(3, 3))
+            )
+            k_ten_t = knight_shift_from_susceptibility(
+                chi_tensors_vs_T,
+                a_hf_mat,
+                K_orbital=nmr_cfg.get("K_orbital", 0.0),
+            )
+            k_vs_t_list = (np.trace(k_ten_t, axis1=1, axis2=2) / 3.0).tolist()
+            k_ten_vs_t_list = k_ten_t.tolist()
+            t_idx = int(nmr_cfg.get("temperature_index", 0))
+            k_ten_active = k_ten_t[max(0, min(t_idx, k_ten_t.shape[0] - 1))]
+
+        if "b_int_T" in nmr_cfg and nmr_cfg["b_int_T"] is not None:
+            b_int_nmr = np.asarray(nmr_cfg["b_int_T"], dtype=np.float64).reshape(3)
+        elif "hyperfine_T_per_muB" in nmr_cfg and float(np.linalg.norm(m_site_muB)) > 1.0e-12:
+            a_arr = np.asarray(nmr_cfg["hyperfine_T_per_muB"], dtype=np.float64)
+            a_mat = (
+                float(a_arr) * np.eye(3)
+                if a_arr.ndim == 0
+                else (np.diag(a_arr) if a_arr.shape == (3,) else a_arr.reshape(3, 3))
+            )
+            b_int_nmr = a_mat @ m_site_muB
+        else:
+            b_int_nmr = np.zeros(3, dtype=np.float64)
+
+        b_ext_nmr = np.asarray(
+            nmr_cfg.get("b_ext_T", exp_obs.get("applied_field_cubic_T", (0.0, 0.0, 0.0))),
+            dtype=np.float64,
+        ).reshape(3)
+
+        nmr_probe = NMRProbe(
+            iso_sym,
+            nu_Q_MHz=float(nmr_cfg.get("nu_Q_MHz", 0.0)),
+            eta=float(nmr_cfg.get("eta", 0.0)),
+            K_iso=float(nmr_cfg.get("K_iso", 0.0)),
+            K_ax=float(nmr_cfg.get("K_ax", 0.0)),
+            K_aniso=float(nmr_cfg.get("K_aniso", 0.0)),
+            knight_shift_tensor=k_ten_active,
+            efg_rotation=(
+                np.asarray(nmr_cfg["efg_rotation"], dtype=np.float64)
+                if nmr_cfg.get("efg_rotation") is not None
+                else None
+            ),
+        )
+        nmr_trs = nmr_probe.system.transitions(b_ext_T=b_ext_nmr, b_int_T=b_int_nmr)
+        t1_info = nmr_probe.system.spin_lattice_relaxation_modes(
+            b_ext_T=b_ext_nmr, b_int_T=b_int_nmr
+        )
+        nmr_summary: Dict[str, Any] = {
+            "isotope": nmr_probe.isotope.symbol,
+            "spin_I": nmr_probe.isotope.spin,
+            "gamma_MHz_per_T": nmr_probe.isotope.gamma_MHz_per_T,
+            "natural_abundance": nmr_probe.isotope.natural_abundance,
+            "b_ext_T": b_ext_nmr.tolist(),
+            "b_int_T": b_int_nmr.tolist(),
+            "knight_shift_iso_vs_T": k_vs_t_list,
+            "knight_shift_tensor_vs_T": k_ten_vs_t_list,
+            "transitions": nmr_trs,
+            "t1_relaxation_modes": t1_info["modes"],
+        }
+        if "freqs_MHz" in nmr_cfg and nmr_cfg["freqs_MHz"] is not None:
+            sp_nmr = nmr_probe.system.frequency_spectrum(
+                nmr_cfg["freqs_MHz"],
+                b_ext_T=b_ext_nmr,
+                b_int_T=b_int_nmr,
+                powder_orientations=int(nmr_cfg.get("powder_orientations", 0)),
+                fwhm_MHz=float(nmr_cfg.get("fwhm_MHz", 0.12)),
+            )
+            nmr_summary["spectrum"] = {
+                "freqs_MHz": sp_nmr["freqs_MHz"].tolist(),
+                "intensity": sp_nmr["intensity"].tolist(),
+            }
+        obs_out["nmr"] = nmr_summary
+
+    if ("esr" in obs_cfg and obs_cfg["esr"] is not None) or ("esr" in quants):
+        esr_cfg = dict(obs_cfg.get("esr", {}) or {})
+        esr_probe = (
+            ESRProbe.from_full_single_ion(ion_res)
+            if bool(esr_cfg.get("full_ion", False))
+            else ESRProbe.from_projected_multiplet(proj_res)
+        )
+        t_esr = float(esr_cfg.get("temperature_K", 4.2))
+        esr_summary: Dict[str, Any] = {
+            "effective_spin": esr_probe.system.primary_spin,
+            "temperature_K": t_esr,
+        }
+        if "freq_GHz" in esr_cfg or "freq_MHz" in esr_cfg or "fields_T" in esr_cfg:
+            f_mhz = (
+                float(esr_cfg["freq_MHz"])
+                if "freq_MHz" in esr_cfg
+                else float(esr_cfg.get("freq_GHz", 9.4)) * 1.0e3
+            )
+            b_sweep = np.asarray(
+                esr_cfg.get("fields_T", np.linspace(0.01, 1.20, 160)), dtype=np.float64
+            )
+            cw = esr_probe.system.field_swept_spectrum(
+                f_mhz,
+                b_sweep,
+                direction=esr_cfg.get("direction", (0.0, 0.0, 1.0)),
+                powder_orientations=int(esr_cfg.get("powder_orientations", 0)),
+                fwhm_T=float(esr_cfg.get("fwhm_T", 0.01)),
+                temperature_K=t_esr,
+            )
+            esr_summary["field_swept"] = {
+                "freq_GHz": cw["freq_GHz"],
+                "fields_T": cw["fields_T"].tolist(),
+                "intensity": cw["intensity"].tolist(),
+                "resonances": cw["resonances"],
+            }
+        if "freqs_GHz" in esr_cfg or "freqs_MHz" in esr_cfg:
+            f_grid_mhz = (
+                np.asarray(esr_cfg["freqs_MHz"], dtype=np.float64)
+                if "freqs_MHz" in esr_cfg and esr_cfg["freqs_MHz"] is not None
+                else np.asarray(esr_cfg["freqs_GHz"], dtype=np.float64) * 1.0e3
+            )
+            fw = esr_probe.system.frequency_spectrum(
+                f_grid_mhz,
+                b_ext_T=esr_cfg.get("b_ext_T", (0.0, 0.0, 0.0)),
+                powder_orientations=int(esr_cfg.get("powder_orientations", 0)),
+                fwhm_MHz=float(esr_cfg.get("fwhm_MHz", 50.0)),
+                temperature_K=t_esr,
+            )
+            esr_summary["frequency_swept"] = {
+                "freqs_GHz": fw["freqs_GHz"].tolist(),
+                "intensity": fw["intensity"].tolist(),
+                "transitions": fw["transitions"],
+            }
+        obs_out["esr"] = esr_summary
+
+    if ("odmr" in obs_cfg and obs_cfg["odmr"] is not None) or ("odmr" in quants):
+        odmr_cfg = dict(obs_cfg.get("odmr", {}) or {})
+        defect = str(odmr_cfg.get("defect", "diamond_nv_minus")).strip().lower()
+        if defect in ("diamond_nv_minus", "nv_minus", "nv"):
+            odmr_probe = ODMRProbe.diamond_nv_minus(
+                host_nitrogen=odmr_cfg.get("host_nitrogen", "14N"),
+                zfs_E_GHz=float(odmr_cfg.get("zfs_E_GHz", 0.0)),
+            )
+        elif defect in ("hbn_vb_minus", "vb_minus", "vb"):
+            odmr_probe = ODMRProbe.hbn_vb_minus(
+                zfs_E_GHz=float(odmr_cfg.get("zfs_E_GHz", 0.050))
+            )
+        else:
+            odmr_probe = ODMRProbe(
+                spin=float(odmr_cfg.get("spin", 1.0)),
+                zfs_D_GHz=float(odmr_cfg.get("zfs_D_GHz", 2.870)),
+                zfs_E_GHz=float(odmr_cfg.get("zfs_E_GHz", 0.0)),
+                g_tensor=odmr_cfg.get("g_tensor", 2.0028),
+                host_nitrogen=odmr_cfg.get("host_nitrogen", None),
+            )
+        b_ext_odmr = np.asarray(odmr_cfg.get("b_ext_T", (0.0, 0.0, 0.0)), dtype=np.float64).reshape(3)
+        if "b_int_T" in odmr_cfg and odmr_cfg["b_int_T"] is not None:
+            b_int_odmr = np.asarray(odmr_cfg["b_int_T"], dtype=np.float64).reshape(3)
+        elif "dipole_displacement_angstrom" in odmr_cfg and float(np.linalg.norm(m_site_muB)) > 1.0e-12:
+            d_ten = point_dipole_field_tensor_T_per_muB(odmr_cfg["dipole_displacement_angstrom"])
+            b_int_odmr = d_ten @ m_site_muB
+        else:
+            b_int_odmr = np.zeros(3, dtype=np.float64)
+
+        if "freqs_GHz" in odmr_cfg and odmr_cfg["freqs_GHz"] is not None:
+            f_odmr_mhz = np.asarray(odmr_cfg["freqs_GHz"], dtype=np.float64) * 1.0e3
+        elif "freqs_MHz" in odmr_cfg and odmr_cfg["freqs_MHz"] is not None:
+            f_odmr_mhz = np.asarray(odmr_cfg["freqs_MHz"], dtype=np.float64)
+        else:
+            f_odmr_mhz = np.linspace(2750.0, 2990.0, 241)
+
+        sp_odmr = odmr_probe.system.frequency_spectrum(
+            f_odmr_mhz,
+            b_ext_T=b_ext_odmr,
+            b_int_T=b_int_odmr,
+            fwhm_MHz=float(odmr_cfg.get("fwhm_MHz", 1.8)),
+        )
+        obs_out["odmr"] = {
+            "defect": defect,
+            "b_ext_T": b_ext_odmr.tolist(),
+            "b_stray_int_T": b_int_odmr.tolist(),
+            "freqs_GHz": sp_odmr["freqs_GHz"].tolist(),
+            "odmr_delta_pl": sp_odmr["odmr_delta_pl"].tolist(),
+            "odmr_normalized_pl": sp_odmr["odmr_normalized_pl"].tolist(),
+            "transitions": sp_odmr["transitions"],
+        }
+
+    ledger_entry = {
+        "stage": "observe",
+        "stage_kind": StageKind.OBSERVABLE_FORWARD.value,
+        "is_exact": is_exact_obs,
+        "computed_probes": sorted(obs_out.keys()),
+    }
+    return obs_out, ftlm_res, ledger_entry
 
 
 def run_downfolding_pipeline(
@@ -1484,6 +1855,7 @@ def run_downfolding_pipeline(
         ),
     }
 
+    lat_cfg: Dict[str, Any] | None = None
     if "lattice" in by_name:
         lat_cfg = dict(by_name["lattice"])
         lat_spec = build_lattice_spec_from_downfolding(proj_res, bonds_out, lat_cfg)
@@ -1508,12 +1880,13 @@ def run_downfolding_pipeline(
         b_vec_T = np.asarray(lat_spec.metadata.get("B_cubic_T", [0.0, 0.0, 0.0]), dtype=np.float64)
         # Check if solver reported <S_x, S_y, S_z> (`magnetization_xyz` or `mean_sz`)
         s_exp = np.zeros(3, dtype=np.float64)
-        if isinstance(ob.get("magnetization_cubic"), (list, tuple)) and len(ob["magnetization_cubic"]) == 3:
-            s_exp = np.asarray(ob["magnetization_cubic"], dtype=np.float64)
-        elif isinstance(ob.get("magnetization_xyz"), (list, tuple)) and len(ob["magnetization_xyz"]) == 3:
-            s_exp = np.asarray(ob["magnetization_xyz"], dtype=np.float64)
-        elif isinstance(ob.get("mean_sz"), (int, float)):
-            s_exp = np.array([0.0, 0.0, float(ob["mean_sz"])], dtype=np.float64)
+        for m_key in ("magnetization_cubic", "magnetization_xyz", "magnetization"):
+            if isinstance(ob.get(m_key), (list, tuple)) and len(ob[m_key]) == 3:
+                s_exp = np.asarray(ob[m_key], dtype=np.float64)
+                break
+        else:
+            if isinstance(ob.get("mean_sz"), (int, float)):
+                s_exp = np.array([0.0, 0.0, float(ob["mean_sz"])], dtype=np.float64)
 
         # In jkgamma / SpinModelSpec convention (-mu_B B . g_pos . S), <mu_spin / mu_B> = g_pos @ <S>:
         mu_spin_muB = od.g_tensor @ s_exp
@@ -1554,6 +1927,22 @@ def run_downfolding_pipeline(
             }
         )
 
+    # Stage 5: observe (OBSERVABLE_FORWARD — FTLM chi(T)/C(T)/S(T), M(H), NMR/NQR, ESR, ODMR)
+    obs_out: Dict[str, Any] = {}
+    ftlm_res: FTLMResult | None = None
+    if "observe" in by_name:
+        obs_out, ftlm_res, obs_ledger = _execute_observe_stage(
+            by_name["observe"],
+            ion_res=ion_res,
+            proj_res=proj_res,
+            bonds_out=bonds_out,
+            lat_cfg=lat_cfg,
+            lat_spec=lat_spec,
+            exp_obs=exp_obs,
+            all_warnings=all_warnings,
+        )
+        ledger.append(obs_ledger)
+
     certs_ok = proj_res.certificate.passed_guardrail and all(
         b.certificate.passed_guardrail for b in bonds_out.values()
     )
@@ -1567,4 +1956,6 @@ def run_downfolding_pipeline(
         stage_ledger=ledger,
         all_certificates_valid=certs_ok,
         warnings=tuple(all_warnings),
+        ftlm_result=ftlm_res,
+        observations=obs_out,
     )

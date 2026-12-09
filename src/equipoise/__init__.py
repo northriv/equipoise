@@ -29,6 +29,10 @@ from .downfolding import (
     rau_lee_kee_perturbative_jkgamma,
     run_downfolding_pipeline,
 )
+from .ftlm import (
+    FTLMResult,
+    run_ftlm_thermodynamics,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -109,6 +113,22 @@ from .statevector import (
     kramers_doublet_splittings,
 )
 from .notebook_kernel import EmbeddedLabKernel
+from .resonance import (
+    CoupledHyperfineSpin,
+    ESRProbe,
+    LocalSpinResonanceSystem,
+    NMRProbe,
+    NUCLEAR_ISOTOPES,
+    NuclearIsotope,
+    ODMRProbe,
+    fibonacci_sphere_directions,
+    get_nuclear_isotope,
+    knight_shift_from_susceptibility,
+    moriya_t1_form_factor_rate,
+    nv_stray_field_t1_rate,
+    point_dipole_field_tensor_T_per_muB,
+    second_order_quadrupolar_shift,
+)
 from .single_ion import (
     D_ORBITAL_NAMES,
     OperatorDictionary,
@@ -299,4 +319,20 @@ __all__ = [
     "downfold_two_site_exchange",
     "build_lattice_spec_from_downfolding",
     "run_downfolding_pipeline",
+    "FTLMResult",
+    "run_ftlm_thermodynamics",
+    "NuclearIsotope",
+    "NUCLEAR_ISOTOPES",
+    "get_nuclear_isotope",
+    "second_order_quadrupolar_shift",
+    "knight_shift_from_susceptibility",
+    "point_dipole_field_tensor_T_per_muB",
+    "fibonacci_sphere_directions",
+    "CoupledHyperfineSpin",
+    "LocalSpinResonanceSystem",
+    "moriya_t1_form_factor_rate",
+    "nv_stray_field_t1_rate",
+    "NMRProbe",
+    "ESRProbe",
+    "ODMRProbe",
 ]
