@@ -204,6 +204,26 @@ from .stm import (
     bind_run,
     render_stm_tree,
 )
+from .sectors import (
+    ConservedSectorBlock,
+    InterSectorBlock,
+    InterSectorOperator,
+    SectorConservationError,
+    SectorDecomposition,
+    SectorResolvedThermalSolver,
+    SectorThermalResult,
+    compare_kitaev_flux_sectors_with_majorana_reference,
+)
+from .multiplet_lattice import (
+    CEFCutoffAudit,
+    LocalMultipletExpansion,
+    MultiLevelCEFLatticeResult,
+    SingleIonCEFLehmannResult,
+    audit_cef_projection_cutoff,
+    group_cef_multiplets,
+    resolve_multiplet_complete_d_keep,
+    single_ion_cef_lehmann_response,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -383,4 +403,20 @@ __all__ = [
     "NMRProbe",
     "ESRProbe",
     "ODMRProbe",
+    "SectorConservationError",
+    "ConservedSectorBlock",
+    "SectorDecomposition",
+    "InterSectorBlock",
+    "InterSectorOperator",
+    "SectorThermalResult",
+    "SectorResolvedThermalSolver",
+    "compare_kitaev_flux_sectors_with_majorana_reference",
+    "CEFCutoffAudit",
+    "SingleIonCEFLehmannResult",
+    "MultiLevelCEFLatticeResult",
+    "LocalMultipletExpansion",
+    "group_cef_multiplets",
+    "resolve_multiplet_complete_d_keep",
+    "audit_cef_projection_cutoff",
+    "single_ion_cef_lehmann_response",
 ]

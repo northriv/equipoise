@@ -2840,11 +2840,23 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
         st = std::move(rot);
     }
 
+    BarthelCorrelatorOutCpp out;
+    out.wightman_spacetime = Eigen::MatrixXcd::Zero(n_steps + 1, n);
+    out.half_cut_entropies = Eigen::VectorXd::Zero(n_steps + 1);
+    out.max_bond_dims = Eigen::VectorXi::Ones(n_steps + 1);
+
+    // Measure exact t = 0 overlap directly on un-truncated |Phi(0)> before right-to-left chi_max canonicalization!
+    {
+        const auto row0 = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
+        for (int j = 0; j < n; ++j) {
+            out.wightman_spacetime(0, j) = row0[static_cast<size_t>(j)];
+        }
+    }
+
     // Track overall scalar norm factor of |Phi(t)> (since B_source is not necessarily unitary!)
-    // At t = 0, normalize |Phi(0)> via right-to-left QR or measure its norm directly during evolution
     double log_phi_norm = 0.0;
     {
-        // Right-to-left SVD sweep with cutoff 0 (lossless canonicalization) to extract exact ||Phi(0)||!
+        // Right-to-left SVD canonicalization capped strictly at chi_max so max_bond_dims never exceeds chi_max!
         std::vector<int> dq;
         for (int i = n - 2; i >= 0; --i) {
             const int cl = phi[static_cast<size_t>(i)].cl;
@@ -2854,26 +2866,16 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
             Eigen::Map<const RowMatXcd> mr(phi[static_cast<size_t>(i + 1)].data.data(), cm, d2 * cr);
             RowMatXcd th = ml * mr;
             if (th.norm() <= 1.0e-30) {
-                // B_source annihilated |Psi(beta)> identically => correlator is identically zero!
-                BarthelCorrelatorOutCpp zero_out;
-                zero_out.wightman_spacetime = Eigen::MatrixXcd::Zero(n_steps + 1, n);
-                zero_out.half_cut_entropies = Eigen::VectorXd::Zero(n_steps + 1);
-                zero_out.max_bond_dims = Eigen::VectorXi::Ones(n_steps + 1);
-                return zero_out;
+                return out;
             }
             SuperSiteTensorCpp al, ar;
             double nrm_s = 1.0, s_vn = 0.0;
-            detail_thermo::svd_split_super_two_site_cpp(th, cl, d, cr, std::max(chi_max, cm), false, false, {}, {}, {}, al, ar, nrm_s, s_vn, dq);
+            detail_thermo::svd_split_super_two_site_cpp(th, cl, d, cr, chi_max, false, false, {}, {}, {}, al, ar, nrm_s, s_vn, dq);
             log_phi_norm += std::log(nrm_s);
             phi[static_cast<size_t>(i)] = std::move(al);
             phi[static_cast<size_t>(i + 1)] = std::move(ar);
         }
     }
-
-    BarthelCorrelatorOutCpp out;
-    out.wightman_spacetime = Eigen::MatrixXcd::Zero(n_steps + 1, n);
-    out.half_cut_entropies = Eigen::VectorXd::Zero(n_steps + 1);
-    out.max_bond_dims = Eigen::VectorXi::Ones(n_steps + 1);
 
     const bool use_tebd = (evolver == "tebd" || evolver == "tebd2");
     std::vector<RowMatXcd> gates_phys_half, gates_anc_half;
@@ -2903,10 +2905,12 @@ inline BarthelCorrelatorOutCpp evolve_barthel_wightman_correlator_cpp(
             }
         }
 
-        const double amp_scale = std::exp(log_phi_norm);
-        const auto row_vals = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
-        for (int j = 0; j < n; ++j) {
-            out.wightman_spacetime(step, j) = amp_scale * row_vals[static_cast<size_t>(j)];
+        if (step > 0) {
+            const double amp_scale = std::exp(log_phi_norm);
+            const auto row_vals = detail_thermo::measure_all_sites_super_overlap_cpp(tfd_beta_state, phi, target_site_ops_a);
+            for (int j = 0; j < n; ++j) {
+                out.wightman_spacetime(step, j) = amp_scale * row_vals[static_cast<size_t>(j)];
+            }
         }
         int mx_c = 1;
         for (int k = 0; k < n - 1; ++k) mx_c = std::max(mx_c, phi[static_cast<size_t>(k)].cr);
