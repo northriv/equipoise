@@ -27,6 +27,11 @@ import math
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from .camps import pauli_table_locality_stats
+from .frames import (
+    IdentityFrame,
+    UnitaryFrame,
+    run_framed_experiment,
+)
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
@@ -34,6 +39,27 @@ from .lab import (
     build_pauli_hamiltonian,
     run_experiment,
 )
+
+
+_FRAMED_SOLVER_PRESETS: Dict[str, Tuple[str, str]] = {
+    "gaussian_rung_mps": ("gaussian_rung", "mps"),
+    "gaussian_rung_camps": ("gaussian_rung", "camps"),
+    "gaussian_rung_grouped_mps": ("gaussian_rung_grouped", "mps"),
+    "gaussian_band_mps": ("gaussian_band", "mps"),
+    "gaussian_band_camps": ("gaussian_band", "camps"),
+    "gaussian_rhf_mps": ("gaussian_rhf", "mps"),
+    "gaussian_rhf_camps": ("gaussian_rhf", "camps"),
+}
+
+
+def _is_identity_frame_spec(frame_spec: Any) -> bool:
+    if frame_spec is None:
+        return True
+    if isinstance(frame_spec, IdentityFrame):
+        return True
+    if isinstance(frame_spec, str) and frame_spec.strip().lower() in ("identity", "id", "none"):
+        return True
+    return False
 
 
 DEFAULT_PRIMARY_OBSERVABLES: Dict[str, Tuple[str, ...]] = {
@@ -64,6 +90,7 @@ class FrameCandidateSpec:
     chi_max: int | None = None
     n_sweeps: int | None = None
     n_trials: int | None = None
+    frame: UnitaryFrame | str | None = None
 
 
 def _energy_unit_info(spec: SpinModelSpec, obs: Mapping[str, Any]) -> Tuple[str, int, float]:
@@ -100,7 +127,11 @@ def _extract_entropies(obs: Mapping[str, Any]) -> Tuple[float, float]:
     return half_s, max_s
 
 
-def _default_candidates_for_spec(spec: SpinModelSpec) -> List[FrameCandidateSpec]:
+def _default_candidates_for_spec(
+    spec: SpinModelSpec,
+    *,
+    include_gaussian_frames: bool = False,
+) -> List[FrameCandidateSpec]:
     fam = spec.family
     if fam in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
         return [
@@ -129,11 +160,30 @@ def _default_candidates_for_spec(spec: SpinModelSpec) -> List[FrameCandidateSpec
         "periodic_anderson_1d",
         "multilayer_hubbard_2d",
     ):
-        return [
+        base = [
             FrameCandidateSpec("identity_mps", "mps", "Jordan-Wigner 2-site DMRG (C = I)"),
             FrameCandidateSpec("clifford_u1_4coset", "camps_u1", "4-coset U(1)_N number-conserving CAMPS"),
             FrameCandidateSpec("clifford_z2f_12coset", "camps", "12-coset Grassmann-even Z_2^F Fermionic CAMPS"),
         ]
+        if include_gaussian_frames:
+            if fam in ("hubbard_2d", "periodic_anderson_1d", "multilayer_hubbard_2d"):
+                base.append(
+                    FrameCandidateSpec(
+                        "gaussian_rung_mps",
+                        "mps",
+                        "Local dimer/rung/cell Fermionic Gaussian orbital frame + 2-site DMRG",
+                        frame="gaussian_rung",
+                    )
+                )
+            base.append(
+                FrameCandidateSpec(
+                    "gaussian_rhf_mps",
+                    "mps",
+                    "Self-consistent RHF Fermionic Gaussian orbital frame + 2-site DMRG",
+                    frame="gaussian_rhf",
+                )
+            )
+        return base
     if fam in ("spin1_haldane_chain", "bose_hubbard_1d"):
         return [
             FrameCandidateSpec("identity_mps", "mps", "d >= 3 LocalHilbertSpace sparse FSA-MPO 2-site DMRG"),
@@ -264,12 +314,13 @@ def _classify_candidate_verdict(
 def benchmark_frames(
     spec: SpinModelSpec | Mapping[str, Any],
     *,
-    candidates: Sequence[FrameCandidateSpec | str] | None = None,
+    candidates: Sequence[FrameCandidateSpec | UnitaryFrame | str] | None = None,
     chi_max: int = 20,
     n_sweeps: int = 8,
     n_trials: int = 2,
     include_ed_reference: bool = True,
     include_equal_time_mps: bool = True,
+    include_gaussian_frames: bool = False,
     equal_time_chi_cap: int = 96,
     primary_observables: Sequence[str] | None = None,
     use_cpp: bool = False,
@@ -324,35 +375,80 @@ def benchmark_frames(
             }
 
     # 2. Resolve candidate frame specifications (guaranteeing an identity_mps baseline first)
-    raw_cands = list(candidates) if candidates is not None else _default_candidates_for_spec(sp)
+    raw_cands = (
+        list(candidates)
+        if candidates is not None
+        else _default_candidates_for_spec(sp, include_gaussian_frames=include_gaussian_frames)
+    )
     cand_specs: List[FrameCandidateSpec] = []
     for c in raw_cands:
         if isinstance(c, FrameCandidateSpec):
             cand_specs.append(c)
+        elif isinstance(c, UnitaryFrame):
+            nm = "identity_mps" if isinstance(c, IdentityFrame) else c.name
+            cand_specs.append(
+                FrameCandidateSpec(
+                    name=nm,
+                    solver="mps",
+                    description=f"UnitaryFrame ({c.frame_kind}) + 2-site DMRG",
+                    frame=c,
+                )
+            )
         else:
-            s_str = str(c)
-            nm = "identity_mps" if s_str in ("mps", "dmrg") else f"frame_{s_str}"
-            cand_specs.append(FrameCandidateSpec(name=nm, solver=s_str))
-    if not any(c.solver in ("mps", "dmrg") for c in cand_specs):
-        cand_specs.insert(0, FrameCandidateSpec("identity_mps", "mps", "Identity frame (C = I) + 2-site DMRG"))
+            s_str = str(c).strip()
+            if s_str in _FRAMED_SOLVER_PRESETS:
+                fr_name, post_slv = _FRAMED_SOLVER_PRESETS[s_str]
+                cand_specs.append(
+                    FrameCandidateSpec(
+                        name=s_str,
+                        solver=post_slv,
+                        description=f"Exact UnitaryFrame ({fr_name}) + {post_slv.upper()}",
+                        frame=fr_name,
+                    )
+                )
+            else:
+                nm = "identity_mps" if s_str in ("mps", "dmrg") else f"frame_{s_str}"
+                cand_specs.append(FrameCandidateSpec(name=nm, solver=s_str))
+    if not any(
+        (c.solver in ("mps", "dmrg") and _is_identity_frame_spec(c.frame)) for c in cand_specs
+    ):
+        cand_specs.insert(
+            0, FrameCandidateSpec("identity_mps", "mps", "Identity frame (C = I) + 2-site DMRG")
+        )
 
     def _run_one(cs: FrameCandidateSpec, role: str, chi_override: int | None = None) -> Dict[str, Any]:
         c_chi = int(chi_override if chi_override is not None else (cs.chi_max or chi_max))
         c_sw = int(cs.n_sweeps or n_sweeps)
         c_tr = int(cs.n_trials or n_trials)
         try:
-            r = run_experiment(
-                sp,
-                solver=cs.solver,
-                chi_max=c_chi,
-                n_sweeps=c_sw,
-                n_trials=c_tr,
-                compute_gap=False,
-                compute_magic=False,
-                use_cpp=use_cpp,
-                seed=seed,
-            )
-        except SolverRefusalError as exc:
+            if cs.frame is not None or cs.solver in _FRAMED_SOLVER_PRESETS:
+                if cs.frame is not None:
+                    fr_arg: Any = cs.frame
+                    post_slv = cs.solver
+                else:
+                    fr_arg, post_slv = _FRAMED_SOLVER_PRESETS[cs.solver]
+                r = run_framed_experiment(
+                    sp,
+                    frame=fr_arg,
+                    post_solver=post_slv,
+                    chi_max=c_chi,
+                    n_sweeps=c_sw,
+                    n_trials=c_tr,
+                    seed=seed,
+                )
+            else:
+                r = run_experiment(
+                    sp,
+                    solver=cs.solver,
+                    chi_max=c_chi,
+                    n_sweeps=c_sw,
+                    n_trials=c_tr,
+                    compute_gap=False,
+                    compute_magic=False,
+                    use_cpp=use_cpp,
+                    seed=seed,
+                )
+        except (SolverRefusalError, ValueError) as exc:
             return {
                 "name": cs.name,
                 "solver": cs.solver,
@@ -387,19 +483,22 @@ def benchmark_frames(
         else:
             p_drift = None
 
+        is_plain_mps = (cs.solver in ("mps", "dmrg")) and _is_identity_frame_spec(cs.frame)
         m0 = int(init_pauli_stats["pauli_num_terms"]) if init_pauli_stats else None
         m_eff = int(ob.get("effective_pauli_terms", m0)) if m0 is not None else None
         span0 = float(init_pauli_stats["mean_pauli_span"]) if init_pauli_stats else None
         span_eff = (
             float(ob["effective_mean_pauli_span"])
-            if isinstance(ob.get("effective_mean_pauli_span"), (int, float)) and float(ob.get("effective_mean_pauli_span", 0.0)) >= 0.0 and "effective_mean_pauli_span" in ob
-            else (span0 if cs.solver in ("mps", "dmrg") else None)
+            if isinstance(ob.get("effective_mean_pauli_span"), (int, float))
+            and float(ob.get("effective_mean_pauli_span", 0.0)) >= 0.0
+            and "effective_mean_pauli_span" in ob
+            else (span0 if is_plain_mps else None)
         )
         w0 = float(init_pauli_stats["mean_pauli_weight"]) if init_pauli_stats else None
         w_eff = (
             float(ob["effective_mean_pauli_weight"])
             if "effective_mean_pauli_weight" in ob
-            else (w0 if cs.solver in ("mps", "dmrg") else None)
+            else (w0 if is_plain_mps else None)
         )
 
         ed_diff = (ep_u - float(ed_ref["energy_per_unit"])) if ed_ref is not None else None
@@ -449,6 +548,8 @@ def benchmark_frames(
             ),
             "observables": obs_vals,
             "observable_abs_errors": obs_errs,
+            "frame_kind": ob.get("frame_kind", "identity" if is_plain_mps else "clifford"),
+            "stage_kind": ob.get("stage_kind", "exact_unitary"),
             "backend_used": cert.get("backend_used", ob.get("backend", "python")),
         }
 
@@ -457,7 +558,11 @@ def benchmark_frames(
     max_nonbase_wall = 0.0
 
     for cs in cand_specs:
-        is_base = (base_mps_rec is None) and (cs.solver in ("mps", "dmrg"))
+        is_base = (
+            (base_mps_rec is None)
+            and (cs.solver in ("mps", "dmrg"))
+            and _is_identity_frame_spec(cs.frame)
+        )
         rec = _run_one(cs, role=("baseline" if is_base else "candidate"))
         records.append(rec)
         if is_base and rec.get("eligible"):
