@@ -110,11 +110,27 @@ class TestTwoSiteDownfoldingAndPipeline(unittest.TestCase):
             proj, {"angle": 90, "axis": "z", "t1": t1, "t2": t2, "t3": t3, "t4": t4}
         )
         rlk = rau_lee_kee_perturbative_jkgamma(t1=t1, t2=t2, t3=t3, t4=t4, U=u_val, J_hund=jh_val)
+        self.assertAlmostEqual(b_full.J_meV, rlk["J_meV"], delta=abs(rlk["J_meV"]) * 0.03)
         self.assertAlmostEqual(b_full.K_meV, rlk["K_meV"], delta=abs(rlk["K_meV"]) * 0.03)
-        self.assertAlmostEqual(b_full.Gamma_meV, rlk["Gamma_meV"], delta=abs(rlk["Gamma_meV"]) * 0.15)
+        self.assertAlmostEqual(b_full.Gamma_meV, rlk["Gamma_meV"], delta=abs(rlk["Gamma_meV"]) * 0.03)
         self.assertAlmostEqual(
             b_full.Gamma_prime_meV, rlk["Gamma_prime_meV"], delta=abs(rlk["Gamma_prime_meV"]) * 0.03
         )
+        # Also verify pure-t1, pure-t3, pure-t4, and mixed (3, 5, -4, 0) sign-reversal J cases at zeta = 5 meV
+        ion_atomic = solve_single_ion({"shell": "t2g5", "U": 8000.0, "hund": 800.0, "soc": 5.0})
+        proj_atomic = project_low_energy_multiplet(ion_atomic, keep="lowest_kramers_doublet")
+        for c_t1, c_t2, c_t3, c_t4 in [(5.0, 0.0, 0.0, 0.0), (0.0, 0.0, 5.0, 0.0), (0.0, 0.0, 0.0, 5.0), (3.0, 5.0, -4.0, 0.0)]:
+            b_c = downfold_two_site_exchange(
+                proj_atomic,
+                {"angle": 90, "axis": "z", "t1": c_t1, "t2": c_t2, "t3": c_t3, "t4": c_t4},
+                method="second_order_sw",
+            )
+            rlk_c = rau_lee_kee_perturbative_jkgamma(
+                t1=c_t1, t2=c_t2, t3=c_t3, t4=c_t4, U=8000.0, J_hund=800.0
+            )
+            self.assertAlmostEqual(b_c.J_meV, rlk_c["J_meV"], delta=max(1e-6, abs(rlk_c["J_meV"]) * 0.01))
+            self.assertAlmostEqual(b_c.K_meV, rlk_c["K_meV"], delta=max(1e-6, abs(rlk_c["K_meV"]) * 0.01))
+            self.assertAlmostEqual(b_c.Gamma_meV, rlk_c["Gamma_meV"], delta=max(1e-6, abs(rlk_c["Gamma_meV"]) * 0.01))
 
         # 2. Non-perturbative Löwdin vs 2nd-order SW difference scales strictly as O(t^4 / U^3) (16x drop when t -> t/2)!
         ion_tr = solve_single_ion(

@@ -40,6 +40,16 @@ from .frame_benchmark import (
     render_frame_benchmark_markdown,
     run_representative_frame_suite,
 )
+from .frames import (
+    CliffordFrame,
+    CompositeFrame,
+    GaussianOrbitalFrame,
+    IdentityFrame,
+    SpectrumInvarianceCertificate,
+    UnitaryFrame,
+    resolve_named_frame,
+    run_framed_experiment,
+)
 from .fermion import (
     FermionicLatticeModel,
     fermion_monomial_hermitian_pauli_terms,
@@ -281,6 +291,14 @@ __all__ = [
     "benchmark_frames",
     "run_representative_frame_suite",
     "render_frame_benchmark_markdown",
+    "SpectrumInvarianceCertificate",
+    "UnitaryFrame",
+    "IdentityFrame",
+    "CliffordFrame",
+    "GaussianOrbitalFrame",
+    "CompositeFrame",
+    "resolve_named_frame",
+    "run_framed_experiment",
     "KB_MEV_PER_K",
     "MEV_TO_K",
     "MUB_MEV_PER_T",

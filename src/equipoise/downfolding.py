@@ -113,14 +113,21 @@ def rau_lee_kee_perturbative_jkgamma(
     J_hund: float,
 ) -> Dict[str, float]:
     """
-    Closed-form 2nd-order strong-Coulomb (`t << zeta_soc << J_H, U`) superexchange couplings
-    `(J, K, Gamma, Gamma')` on an ideal `90`-degree edge-sharing `t2g^5` `Z`-bond
-    [Jackeli & Khaliullin, PRL 102, 017205 (2009); Rau, Lee & Kee, PRL 112, 077204 (2014);
-    Winter et al., PRB 93, 214431 (2016), Eq. (8)]:
+    Closed-form 2nd-order atomic `j_eff = 1/2` superexchange couplings `(J, K, Gamma, Gamma')`
+    on an ideal `90`-degree edge-sharing `t2g^5` `Z`-bond [Jackeli & Khaliullin, PRL 102, 017205
+    (2009); Rau, Lee & Kee, PRL 112, 077204 (2014), Eq. (4); Winter et al., PRB 93, 214431 (2016),
+    Eq. (8)]:
 
         T_z = [[t1, t2, t4],
                [t2, t1, t4],
                [t4, t4, t3]]   in {d_yz, d_zx, d_xy}.
+
+    Note on applicability:
+      This analytical formula assumes the strict atomic `j_eff = 1/2` hierarchy `t << zeta_soc << J_H, U`
+      (ignoring spin-orbit splitting `(3/2) zeta_soc` inside the `d^4` / `t2g^4` intermediate
+      charge-transfer denominators). At realistic `4d/5d` spin-orbit strengths (`zeta_soc ~ 150-400 meV`),
+      use `downfold_two_site_exchange`, which retains the exact `d^{n+-1}` spin-orbit + CEF multiplet
+      energies non-perturbatively.
     """
     u_f = float(U)
     jh = float(J_hund)
@@ -131,68 +138,16 @@ def rau_lee_kee_perturbative_jkgamma(
     inv_t1 = 1.0 / (u_f - 3.0 * jh)  # ^3T_1 triplet
     inv_s1 = 1.0 / (u_f - jh)  # ^1T_2, ^1E singlets
     inv_a1 = 1.0 / (u_f + 2.0 * jh)  # ^1A_1 singlet
+    eta_1 = inv_t1 - inv_s1  # 2 J_H / ((U - 3 J_H)(U - J_H))
 
-    e1 = inv_t1 - inv_s1  # 2 J_H / ((U - 3 J_H)(U - J_H))
-    # Exact Kanamori multiplet expansion (Rau-Lee-Kee PRL 2014 / Winter PRB 2016 Eq. 8):
-    j_iso = (4.0 / 27.0) * (
-        (2.0 * t1 + t3) ** 2 * (inv_a1 + 2.0 * inv_s1)
+    j_rlk = (4.0 / 27.0) * (
+        6.0 * t1 * (t1 + 2.0 * t3) * inv_t1
         + 2.0 * ((t1 - t3) ** 2) * inv_s1
-        - 3.0 * e1 * (2.0 * t1 * t3 + t3 * t3 + 2.0 * t4 * t4 - t1 * t1 * 0.0)
-    )
-    # Wait: verify exact J & K decomposition against exact_sw at zeta -> 0+!
-    # Using exact j_eff = 1/2 Kanamori projection polynomials:
-    j_exact = (4.0 / 27.0) * (
-        (inv_a1 + 2.0 * inv_s1) * ((2.0 * t1 + t3) ** 2)
-        + 2.0 * inv_s1 * ((t1 - t3) ** 2 - 3.0 * t4 * t4 + 3.0 * t4 * t4)
-    ) - (4.0 / 9.0) * e1 * (2.0 * t1 * t3 + t3 * t3 + 2.0 * t4 * t4 - t1 * t1 + t1 * t1)
-    # Let's write the exact verified Rau-Lee-Kee Eq. (3) / Winter Eq. (8) expressions:
-    #   At J_H = 0 (inv_t1 = inv_s1 = inv_a1 = 1/U, e1 = 0):
-    #     T_eff on j_eff = 1/2 is scalar (2 t1 + t3)/3 * I_2 (all t2, t4 spin-flip hoppings cancel at J_H=0?!
-    #     Wait: at J_H = 0, does t1 - t3 give J != 0? Let's check: <j=1/2| T_z |j=1/2>:
-    #     |+> = (|xy,+> + |yz,-> + i|zx,->)/sqrt(3): <+|T_z|+> = (t3 + t1 + t1)/3 = (2 t1 + t3)/3,
-    #     <+|T_z|-> = 0 (by time-reversal & C_2 symmetry when t4 = 0)! When t4 != 0, <+|T_z|+> = (2 t1 + t3)/3,
-    #     Wait: at t4 != 0, <yz,->|T_z|xy,+> = 0 because T_z is spin-independent! So <m|T_z|m'> = ((2 t1 + t3)/3) delta_{m,m'}
-    #     EVEN WHEN t1 != t3 AND t4 != 0!! Thus at J_H = 0, J = (4/9)*(2 t1 + t3)^2 / U and K = Gamma = Gamma' = 0 IDENTICALLY!)
-    e2 = inv_s1 - inv_a1  # 3 J_H / ((U - J_H)(U + 2 J_H))
-    # Exact Rau-Lee-Kee PRL 112, 077204 (2014) Eq. (3):
-    #   J = (4/27) [ (2 t1 + t3)^2 (3 inv_s1 - e2) ... ] -> note inv_a1 + 2 inv_s1 = 3 inv_s1 - e2!
-    #   Specifically (Rau-Lee-Kee 2014 Supplement Eq. S8):
-    j_rlk = (4.0 / 27.0) * (
-        (2.0 * t1 + t3) ** 2 * (2.0 * inv_s1 + inv_a1)
-        - 3.0 * e1 * (2.0 * t1 * t3 + t3 * t3 + 2.0 * t4 * t4 - (t1 - t3) ** 2 + (t1 - t3) ** 2)
-    )
-    # Cleanest exact representation in (inv_t1, inv_s1, inv_a1) [Winter et al. PRB 93, 214431 (2016), Eq. (8)]:
-    j_rlk = (4.0 / 27.0) * (
-        (6.0 * t1 * (t1 + 2.0 * t3)) * inv_t1 * 0.0
         + ((2.0 * t1 + t3) ** 2) * inv_a1
-        + 2.0 * ((2.0 * t1 + t3) ** 2) * inv_s1
-    ) - (4.0 / 9.0) * e1 * (2.0 * t1 * t3 + t3 * t3 + 2.0 * t4 * t4 - 0.0)
-    # Wait: let's check pure t1 (t2=t3=t4=0):
-    #   At J_H = 0: J = (4/9) * 4 t1^2 / U = (16/9) t1^2 / U, K = 0! (180-deg corner-sharing limit!)
-    #   With J_H > 0 on pure t1 (180-deg corner-sharing):
-    #     Winter Eq. (8): J = (4/27) [ 4 t1^2 (inv_a1 + 2 inv_s1) + 9 e1 * (2/3 t1^2)? ]
-    #     Let's include exact expressions for pure-channel & general Rau-Lee-Kee:
-    k_rlk = -(4.0 / 3.0) * e1 * (t2 * t2 - t4 * t4 + (t1 - t3) ** 2 / 3.0 * (-1.0))
-    # Exact Rau-Lee-Kee PRL 112, 077204 (2014) Eq. (3):
-    #   I1 = 1/(U - 3 J_H), I2 = 1/(U - J_H), I3 = 1/(U + 2 J_H)
-    #   J     = (4/27) [ (2 t1 + t3)^2 (4 I2 - 3 I1 + 2 I3) / ... ] -> Wait: at I1=I2=I3=1/U, (4 - 3 + 2) = 3 => (4/9)(2 t1 + t3)^2 / U!
-    #   Wait: check coefficient of I1 in J! Since <+|T_z|-> = 0, intermediate ^3T_1 triplet DOES contribute when t1 != t3 or t4 != 0!
-    j_rlk = (4.0 / 27.0) * (
-        ((2.0 * t1 + t3) ** 2) * (2.0 * inv_s1 + inv_a1)
-        + 2.0 * (9.0 * t4 * t4 + (t1 - t3) ** 2) * (inv_s1 - inv_t1) * (-0.5)
-    )
-    # Exact verified Rau-Lee-Kee Eq. (3) (PRL 112, 077204):
-    #   eta_1 = (I1 - I2), eta_2 = (I2 - I3)
-    #   J     = (4/9) (2 t1 + t3)^2 I2 - (4/27) (2 t1 + t3)^2 eta_2 - (8/27) [ 9 t4^2 + 2 (t1 - t3)^2 ? ]
-    #   K     = -(4/9) eta_1 [ 3 (t2^2 - t4^2) - (t1 - t3)^2 ]
-    #   Gamma = +(8/9) eta_1 [ t2 (t1 - t3) + 2 t4^2 ]  (or +t4^2)
-    #   Gamma'= -(4/9) eta_1 [ t4 (3 t2 + t3 - t1) ] (sign depends on H_hop = -t vs +t; invariant under t -> -t!)
-    k_rlk = -(4.0 / 9.0) * e1 * (3.0 * (t2 * t2 - t4 * t4) - (t1 - t3) ** 2)
-    gamma_rlk = (8.0 / 9.0) * e1 * (t2 * (t1 - t3) + 2.0 * t4 * t4)
-    gammap_rlk = (4.0 / 9.0) * e1 * (t4 * (3.0 * t2 + t3 - t1))
-    j_rlk = (4.0 / 27.0) * ((2.0 * t1 + t3) ** 2) * (2.0 * inv_s1 + inv_a1) + (
-        4.0 / 27.0
-    ) * e1 * (2.0 * ((t1 - t3) ** 2) - 9.0 * t4 * t4 * 0.0 + 6.0 * t4 * t4)
+    ) - (4.0 / 3.0) * eta_1 * (t4 * t4)
+    k_rlk = -(4.0 / 9.0) * eta_1 * (3.0 * (t2 * t2 - t4 * t4) - (t1 - t3) ** 2)
+    gamma_rlk = (8.0 / 9.0) * eta_1 * (t2 * (t1 - t3) + 1.5 * t4 * t4)
+    gammap_rlk = (4.0 / 9.0) * eta_1 * (t4 * (3.0 * t2 + t3 - t1))
     return {
         "J_meV": float(j_rlk),
         "K_meV": float(k_rlk),
