@@ -58,7 +58,8 @@ define_macros = [
 if platform.system() == "Linux":
     # A CPython extension is always dlopen()ed, and kamepoolalloc's default initial-exec TLS (~27 KiB)
     # does not fit glibc's static-TLS surplus for late-loaded libraries ("cannot allocate memory in
-    # static TLS block").  Safe here because the pool is explicit-only and never interposes libc malloc.
+    # static TLS block").  Safe here because the pool never interposes libc malloc (the upstream guard,
+    # KAME 8686b091b / INV-22, requires KAMEPOOLALLOC_NO_LIBC_INTERPOSE and no KAMEPOOLALLOC_FULL_INTERCEPT).
     define_macros.append(("KAMEPOOLALLOC_DLOPEN_SAFE_TLS", "1"))
 if os.environ.get("EQUIPOISE_PORTABLE_CPP") == "1":
     define_macros.append(("EQUIPOISE_PORTABLE_CPP", "1"))
