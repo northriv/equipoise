@@ -226,6 +226,9 @@ SOLVER_ALIASES: Dict[str, str] = {
     "free_majorana": "free_majorana",
     "stabilizer": "stabilizer",
     "clifford": "stabilizer",
+    "lswt": "lswt",
+    "spin_wave": "lswt",
+    "spinwave": "lswt",
 }
 
 
@@ -2178,6 +2181,10 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 "eligible": False,
                 "reason": "Inapplicable: Analytical AKLT Valence-Bond-Solid MPS applies only to d = 3 Spin-1 chains at beta_bq = 1/3.",
             },
+            "lswt": {
+                "eligible": False,
+                "reason": "Inapplicable: Holstein-Primakoff Linear Spin-Wave Theory applies to bilinear spin Hamiltonians, not Bose-Hubbard Fock lattices.",
+            },
         }
 
         return {
@@ -2309,6 +2316,14 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                     f"Exact analytical Affleck-Kennedy-Lieb-Tasaki Valence-Bond-Solid MPS (beta_bq = 1/3, D = B = 0, E_0 = -(2/3)*J*N_bonds = {-(2.0/3.0)*s1.J*len(s1.bonds()):.6f}, sigma_H^2 = 0) applies."
                     if aklt_ok
                     else f"Refused: Analytical AKLT MPS applies only at the integrable point beta_bq = 1/3, D = 0, hz = hx = 0, J > 0 (current beta_bq = {s1.beta_bq:.6f}, D = {s1.D:.4f}, hz = {s1.hz:.4f}, hx = {s1.hx:.4f})."
+                ),
+            },
+            "lswt": {
+                "eligible": abs(s1.beta_bq) < 1.0e-15,
+                "reason": (
+                    "Multi-sublattice Colpa para-unitary Linear Spin-Wave Theory with coherent-state (1 - 1/(2S)) single-ion renormalization applies (subject to 1/S ordered-moment audit Delta S < S)."
+                    if abs(s1.beta_bq) < 1.0e-15
+                    else f"Refused: Bilinear LSWT is inapplicable to biquadratic Spin-1 coupling beta_bq = {s1.beta_bq:.6f} != 0."
                 ),
             },
         }
@@ -2811,6 +2826,30 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "eligible": False,
             "reason": f"Inapplicable: analytical VBS AKLT MPS applies only to S = 1 spin1_haldane_chain at beta_bq = 1/3 (got family={spec.family!r}).",
         },
+        "lswt": {
+            "eligible": not (
+                spec.is_fermionic
+                or spec.is_multilayer_hubbard
+                or spec.is_impurity
+                or spec.is_kondo_lattice
+                or spec.is_periodic_anderson
+                or spec.family == "toric_code_2d"
+                or (spec.family == "kitaev_honeycomb" and abs(spec.kappa) > 1.0e-15)
+            ),
+            "reason": (
+                f"Multi-sublattice Colpa para-unitary Linear Spin-Wave Theory (torque stationarity + dynamical stability + 1/S contraction guardrails, INS S(q,w) & q=0 ESR/AFMR) applies (P = {p})."
+                if not (
+                    spec.is_fermionic
+                    or spec.is_multilayer_hubbard
+                    or spec.is_impurity
+                    or spec.is_kondo_lattice
+                    or spec.is_periodic_anderson
+                    or spec.family == "toric_code_2d"
+                    or (spec.family == "kitaev_honeycomb" and abs(spec.kappa) > 1.0e-15)
+                )
+                else f"Refused: Bilinear Holstein-Primakoff LSWT does not apply to itinerant fermion, 4-spin Toric Code, or 3-spin chiral kappa={spec.kappa} Hamiltonians."
+            ),
+        },
     }
 
     return {
@@ -2918,6 +2957,9 @@ def estimate_resources(
         est_time_s = scale * n_temperatures * (n_sweeps / 100.0) * ((p / 64.0) ** 2.4)
     elif s_key == "aklt_exact":
         est_mem_mib = 0.05
+    elif s_key == "lswt":
+        est_mem_mib = max(0.1, (4.0 * p * p * 16.0 * 4.0) / (1024.0 * 1024.0))
+        est_time_s = 0.015 + 1.0e-6 * ((2 * p) ** 3)
         est_time_s = 0.002 + 5e-5 * p
     elif s_key == "ed":
         if spec.is_bosonic:
@@ -3072,7 +3114,7 @@ def select_solver(
         }
 
     check_key = "camps" if req in ("camps_id", "camps_u1") else req
-    if t_val > 0.0 and check_key != "majorana_qmc":
+    if t_val > 0.0 and check_key not in ("majorana_qmc", "lswt"):
         refusal = {
             "eligible": False,
             "requested_solver": req,
@@ -3391,6 +3433,17 @@ def _run_experiment_impl(
         obs["n_therm_sweeps"] = n_th
         obs["n_meas_sweeps"] = n_ms
         obs["elapsed_s"] = round(time.perf_counter() - t0, 6)
+
+    elif chosen == "lswt":
+        from .lswt import run_lswt_experiment
+
+        backend_used = "python_colpa_paraunitary_lswt"
+        raw_lswt = run_lswt_experiment(spec, temperature_K=float(temperature), seed=seed)
+        obs = _clean_json_scalars(raw_lswt)
+        cross_checks["lswt_max_torque_norm_meV"] = obs.get("max_torque_norm_meV")
+        cross_checks["lswt_max_paraunitary_residual"] = obs.get("max_paraunitary_residual")
+        cross_checks["lswt_dynamically_stable"] = obs.get("dynamically_stable")
+        cross_checks["lswt_one_over_s_order_valid"] = obs.get("one_over_s_order_valid")
 
     elif chosen == "ed":
         if isinstance(native, BoseHubbardChain):
@@ -4042,6 +4095,13 @@ def _run_experiment_impl(
             "n_temperature_replicas": len(obs.get("temperatures", [])),
             "jackknife_bins": min(10, int(obs.get("n_meas_sweeps") or 0)),
         }
+    elif chosen == "lswt":
+        conv_crit = {
+            "method": "colpa_paraunitary_bogoliubov_lswt",
+            "torque_tol_meV": 1.0e-7,
+            "dynamically_stable": obs.get("dynamically_stable"),
+            "one_over_s_order_valid": obs.get("one_over_s_order_valid"),
+        }
     else:
         conv_crit = {"method": "exact_polynomial_reduction", "tol": 0.0}
 
@@ -4096,9 +4156,13 @@ def _run_experiment_impl(
             "exact"
             if chosen in ("stabilizer", "free_majorana", "aklt_exact", "ed")
             else (
-                "high (sigma_H^2 / P^2 < 1e-4)"
-                if (var_ps2 is not None and var_ps2 < 1e-4)
-                else ("moderate (increase chi_max / n_sweeps for tighter convergence)" if var_ps2 is not None else "statistical_qmc")
+                "semiclassical_1_over_S_lswt"
+                if chosen == "lswt"
+                else (
+                    "high (sigma_H^2 / P^2 < 1e-4)"
+                    if (var_ps2 is not None and var_ps2 < 1e-4)
+                    else ("moderate (increase chi_max / n_sweeps for tighter convergence)" if var_ps2 is not None else "statistical_qmc")
+                )
             )
         ),
         "cross_checks": cross_checks,

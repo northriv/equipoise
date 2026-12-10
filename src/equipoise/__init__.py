@@ -257,6 +257,23 @@ from .classical_mc import (
     luttinger_tisza_lower_bound,
     run_classical_spin_mc,
 )
+from .lswt import (
+    CrystalBond,
+    LinearSpinWaveModel,
+    build_kagome_3sublattice_crystal_lswt,
+    build_square_neel_crystal_lswt,
+    build_triangular_3sublattice_crystal_lswt,
+    compare_triangular_uud_coplanar_zpe,
+    run_lswt_experiment,
+)
+from .spin_ice import (
+    PYROCHLORE_EASY_AXES,
+    SPIN_ICE_MATERIAL_PRESETS,
+    PyrochloreSpinIceModel,
+    build_ewald_dipolar_matrix_K,
+    render_lswt_spin_ice_html,
+    scan_kagome_ice_111_field,
+)
 from .effective_models import (
     ClusterPerturbationResult,
     EffectiveModel,
@@ -495,4 +512,17 @@ __all__ = [
     "luttinger_tisza_lower_bound",
     "run_classical_spin_mc",
     "compare_quantum_and_classical_plateaus",
+    "CrystalBond",
+    "LinearSpinWaveModel",
+    "build_square_neel_crystal_lswt",
+    "build_triangular_3sublattice_crystal_lswt",
+    "build_kagome_3sublattice_crystal_lswt",
+    "compare_triangular_uud_coplanar_zpe",
+    "run_lswt_experiment",
+    "PYROCHLORE_EASY_AXES",
+    "SPIN_ICE_MATERIAL_PRESETS",
+    "build_ewald_dipolar_matrix_K",
+    "PyrochloreSpinIceModel",
+    "scan_kagome_ice_111_field",
+    "render_lswt_spin_ice_html",
 ]
