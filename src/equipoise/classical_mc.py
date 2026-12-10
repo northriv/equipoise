@@ -320,6 +320,15 @@ class ClassicalSpinLattice:
         onsite_k: np.ndarray | None = None
         sub_lbl: np.ndarray | None = None
 
+        if sp.family == "custom_spin_lattice":
+            return sp.to_spin_graph().to_classical_spin_lattice(
+                spin_length=s_len,
+                energy_unit=u_str,
+                energy_scale_meV=e_scale,
+                field_tesla=field_tesla,
+                g_tensor_override=g_tensor_override,
+            )
+
         if sp.is_frustrated_2d_spin:
             fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
             vac_set = set(fm2.vacancy_sites)

@@ -241,6 +241,7 @@ def compare_finite_t_solvers(
         if (
             full_dim <= 4096
             and not sp.is_fermionic
+            and not getattr(sp, "is_custom_fermion_lattice", False)
             and not sp.is_kondo_lattice
             and not sp.is_periodic_anderson
             and not sp.is_multilayer_hubbard
@@ -261,7 +262,15 @@ def compare_finite_t_solvers(
                 cand_list.append("majorana_qmc")
         if (
             not is_2d_torus
-            and sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain", "jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg")
+            and sp.family
+            in (
+                "heisenberg_xyz_chain",
+                "spin1_haldane_chain",
+                "jkgamma_j3",
+                "kitaev_honeycomb",
+                "kitaev_heisenberg",
+                "custom_spin_lattice",
+            )
             and n_dof <= 24
         ):
             cand_list.append("purification")

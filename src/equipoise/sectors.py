@@ -255,6 +255,7 @@ class SectorDecomposition:
             "triangular_2d",
             "kagome_2d",
             "shastry_sutherland_2d",
+            "custom_spin_lattice",
         ):
             raise SectorConservationError(
                 f"Spin-1/2 U(1)_Sz decomposition does not apply to model family {sp.family!r}."
@@ -1301,6 +1302,16 @@ class SectorDecomposition:
             up_q = [int(mm.mode_index(s, 0)) for s in range(n_sites)]
             dn_q = [int(mm.mode_index(s, 1)) for s in range(n_sites)]
             pos = np.array([list(mm.site_coords(s)) for s in range(n_sites)], dtype=np.float64)
+        elif fam == "custom_fermion_lattice":
+            fg = sp.to_fermion_graph()
+            c0_raw, h_raw = fg.physical_hamiltonian_pauli_table()
+            n_sites = int(fg.n_orbitals)
+            if fg.spinful:
+                up_q = [2 * i for i in range(n_sites)]
+                dn_q = [2 * i + 1 for i in range(n_sites)]
+            else:
+                sl_q = list(range(n_sites))
+            pos = fg.site_positions.copy()
         elif fam == "kondo_lattice_1d":
             km = sp.to_kondo_lattice_model()
             h_raw, c0_raw = km.build_pauli_hamiltonian(penalty_weight=0.0)
@@ -1396,6 +1407,7 @@ class SectorDecomposition:
             "periodic_anderson_1d",
             "multilayer_hubbard_2d",
             "kondo_lattice_1d",
+            "custom_fermion_lattice",
         ):
             return cls.from_fermion_number(sp, mu_meV=mu_meV, energy_unit=energy_unit, tol=tol)
         if sp.family == "kitaev_honeycomb":

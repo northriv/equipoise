@@ -193,6 +193,14 @@ MODEL_ALIASES: Dict[str, str] = {
     "ss_2d": "shastry_sutherland_2d",
     "orthogonal_dimer": "shastry_sutherland_2d",
     "srcu2bo32": "shastry_sutherland_2d",
+    "custom_spin_lattice": "custom_spin_lattice",
+    "custom_spin": "custom_spin_lattice",
+    "spin_graph": "custom_spin_lattice",
+    "crystal_spin": "custom_spin_lattice",
+    "custom_fermion_lattice": "custom_fermion_lattice",
+    "custom_fermion": "custom_fermion_lattice",
+    "fermion_graph": "custom_fermion_lattice",
+    "crystal_fermion": "custom_fermion_lattice",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -446,6 +454,31 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "camps / mps (dimer-adjacent 20-coset Spin CAMPS disentangling orthogonal dimer singlets to chi = 1, P <= 64)",
             ],
         },
+        {
+            "family": "custom_spin_lattice",
+            "aliases": ["custom_spin", "spin_graph", "crystal_spin"],
+            "geometry": "Arbitrary 1D/2D/3D Spin-1/2 crystal supercell or weighted bond graph (CrystalSpinGraph, optional RCM 1D bandwidth ordering)",
+            "hamiltonian": "H = sum_{<uv>} S_u^T J_{uv} S_v - mu_B sum_i B.(g S_i) - sum_i h_{loc,i}.S_i",
+            "spin_convention": "S^alpha = sigma^alpha / 2; routes U(1)_Sz graphs directly to C++20 u1_sz_sector_lanczos (P<=36) & plateau/NMR solvers, and general 3x3 Kitaev-Gamma-DM graphs to PauliSumTable / CAMPS / Purification / METTS / Barthel / Classical MC / LSWT",
+            "native_solvers": [
+                "ed (C++20 / Python bipartite U(1)_Sz Lanczos when [H, S_tot^z]=0; full-space Lanczos P<=18 otherwise)",
+                "camps / mps (20-coset Spin CAMPS / DMRG with optional RCM bandwidth minimization, P<=64)",
+                "lswt (Colpa para-unitary multi-sublattice LSWT)",
+                "solve_magnetization_plateaus / run_purification_thermodynamics / run_finite_t_spin_dynamics / run_classical_spin_mc",
+            ],
+        },
+        {
+            "family": "custom_fermion_lattice",
+            "aliases": ["custom_fermion", "fermion_graph", "crystal_fermion"],
+            "geometry": "Arbitrary-graph & multi-orbital correlated fermion lattice (FermionGraphModel, P = 2*N_orb spinful or N_orb spinless, optional RCM ordering)",
+            "hamiltonian": "H = -sum_{<ij>,s} t_{ij,s}(c_{is}^dag c_{js}+h.c.) + sum_{i,s} eps_{i,s} n_{is} + sum_i U_i n_{i,up}n_{i,dn} + sum_<ij> V_{ij} n_i n_j + sum_<ij> J_{ij} S_i.S_j",
+            "spin_convention": "Orbital-interleaved Jordan-Wigner mapping; zero-overhead L2-resident BLAS-Kronecker (N_up, N_dn) sector Lanczos ED + 12-coset Z_2^F / 4-coset U(1)_N Fermionic CAMPS",
+            "native_solvers": [
+                "ed (BLAS-Kronecker (N_up, N_dn) sector Lanczos ED + <S_tot^2>, spin/charge gaps & 1-RDM natural orbitals, dim <= 860,000)",
+                "camps / camps_u1 / mps (12-coset Z_2^F & 4-coset U(1)_N Fermionic CAMPS / DMRG, P<=64)",
+                "SectorDecomposition (finite-T multi-sector thermodynamics & Matsubara G_{ab}(i*omega_n; T))",
+            ],
+        },
     ]
 
 
@@ -549,6 +582,12 @@ class SpinModelSpec:
     cluster_preset: str | None = None
     pinning_field: float = 0.0
     pinning_sublattice: int = 0
+    # Generalized arbitrary crystal / graph parameters (custom_spin_lattice, custom_fermion_lattice)
+    custom_bonds: Sequence[Any] | None = None
+    custom_hoppings: Sequence[Any] | None = None
+    site_positions: Sequence[Sequence[float]] | None = None
+    sublattice_labels: Sequence[int] | None = None
+    optimize_1d_ordering: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -673,6 +712,97 @@ class SpinModelSpec:
     def is_frustrated_2d_spin(self) -> bool:
         return self.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d")
 
+    @property
+    def is_custom_spin_lattice(self) -> bool:
+        return self.family == "custom_spin_lattice"
+
+    @property
+    def is_custom_fermion_lattice(self) -> bool:
+        return self.family == "custom_fermion_lattice"
+
+    def to_spin_graph(self) -> Any:
+        from .lattice_graph import CrystalSpinGraph
+
+        bonds_in = list(self.custom_bonds or ())
+        n_s = int(self.n_sites or self.num_spins or 0)
+        if n_s <= 0 and bonds_in:
+            max_idx = 0
+            for b in bonds_in:
+                if isinstance(b, Mapping):
+                    max_idx = max(max_idx, int(b["u"]), int(b["v"]))
+                else:
+                    max_idx = max(max_idx, int(b[0]), int(b[1]))
+            n_s = max_idx + 1
+        if n_s <= 0:
+            n_s = max(2, int(self.l1))
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        g_ovr = meta.get("g_tensor_override")
+        g_mat = np.asarray(g_ovr, dtype=np.float64).reshape(3, 3) if g_ovr is not None else self.resolved_g_tensor()
+        return CrystalSpinGraph(
+            n_s,
+            bonds_in,
+            site_positions=self.site_positions,
+            sublattice_labels=self.sublattice_labels,
+            three_color_labels=meta.get("three_color_labels"),
+            B_field=self.resolved_b_cubic(),
+            g_tensor=g_mat,
+            mu_b=self.mu_b,
+            local_fields=meta.get("local_fields"),
+            vacancy_sites=self.vacancy_sites,
+            pinning_field=self.pinning_field,
+            pinning_sublattice=self.pinning_sublattice,
+            optimize_1d_ordering=bool(self.optimize_1d_ordering),
+            has_periodic_wrap_multiedges=bool(meta.get("has_periodic_wrap_multiedges", False)),
+            label=str(self.cluster_preset or meta.get("custom_label") or "custom_spin_lattice"),
+        )
+
+    def to_fermion_graph(self) -> Any:
+        from .lattice_graph import FermionGraphModel
+
+        hops_in = list(self.custom_hoppings or ())
+        raw_bonds = list(self.custom_bonds or ())
+        dens_in: List[Tuple[int, int, float]] = []
+        exch_in: List[Tuple[int, int, float]] = []
+        for b in raw_bonds:
+            if isinstance(b, Mapping):
+                kd = str(b.get("kind", "density")).lower()
+                if kd == "exchange" or ("J" in b and "V" not in b):
+                    exch_in.append((int(b["u"]), int(b["v"]), float(b.get("J", 0.0))))
+                else:
+                    dens_in.append((int(b["u"]), int(b["v"]), float(b.get("V", 0.0))))
+            else:
+                dens_in.append((int(b[0]), int(b[1]), float(b[2])))
+        n_orb = int(self.n_sites or self.num_spins or 0)
+        if n_orb <= 0:
+            max_i = 1
+            for h in hops_in:
+                u_i = int(h["u"]) if isinstance(h, Mapping) else int(h[0])
+                v_i = int(h["v"]) if isinstance(h, Mapping) else int(h[1])
+                max_i = max(max_i, u_i, v_i)
+            n_orb = max_i + 1
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        spinful = bool(meta.get("spinful", True))
+        u_arg = meta.get("U_onsite") if meta.get("U_onsite") is not None else float(self.U)
+        eps_arg = meta.get("onsite_potentials") if meta.get("onsite_potentials") is not None else 0.0
+        _, _, bz = self.resolved_b_cubic()
+        return FermionGraphModel(
+            n_orb,
+            hops_in,
+            spinful=spinful,
+            U=u_arg,
+            onsite_potentials=eps_arg,
+            density_bonds=dens_in,
+            exchange_bonds=exch_in,
+            hz=bz,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            n_elec=self.n_elec,
+            site_positions=self.site_positions,
+            orbital_labels=meta.get("orbital_labels"),
+            optimize_1d_ordering=bool(self.optimize_1d_ordering),
+            label=str(self.cluster_preset or meta.get("custom_label") or "custom_fermion_lattice"),
+        )
+
     def resolved_frustrated_2d_couplings(self) -> Tuple[float, float, float, float]:
         exp = set(self.metadata.get("explicit_keys", []))
         if self.family == "shastry_sutherland_2d":
@@ -698,6 +828,8 @@ class SpinModelSpec:
         return int(self.l1), int(self.l2)
 
     def to_frustrated_2d_model(self) -> FrustratedSpin2DModel:
+        if self.is_custom_spin_lattice:
+            return self.to_spin_graph().to_frustrated_2d_model()
         l1_r, l2_r = self.resolved_frustrated_2d_dims()
         j_val, jz_val, jp, jzp = self.resolved_frustrated_2d_couplings()
         return FrustratedSpin2DModel(
@@ -918,6 +1050,10 @@ class SpinModelSpec:
 
     @property
     def P(self) -> int:
+        if self.is_custom_fermion_lattice:
+            return int(self.to_fermion_graph().P)
+        if self.is_custom_spin_lattice:
+            return int(self.to_spin_graph().P)
         if self.family == "periodic_anderson_1d":
             return 4 * self.resolved_n_sites()
         if self.family == "kondo_lattice_1d":
@@ -1131,6 +1267,21 @@ class SpinModelSpec:
             if b_mag > 1e-15:
                 s += f" - sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).S_i"
             return s + "   [S = sigma/2]"
+        if self.is_custom_fermion_lattice:
+            fg = self.to_fermion_graph()
+            return (
+                f"H = -sum_<ij>,s t_ij (c_{{is}}^dag c_{{js}} + h.c.) + sum_i U_i n_{{i,up}} n_{{i,dn}} "
+                f"+ sum_<ij> V_ij n_i n_j + sum_<ij> J_ij S_i.S_j   "
+                f"[{fg.label}: N_orb={fg.n_orbitals}, P={fg.P}, #hop={len(fg.hop_bonds)}, "
+                f"sector=({fg.n_up},{fg.n_down}) dim={fg.sector_dimension:,d}]"
+            )
+        if self.is_custom_spin_lattice:
+            sg = self.to_spin_graph()
+            return (
+                f"H = sum_<uv> S_u^T J_uv S_v - mu_B sum_i B.(g S_i)   "
+                f"[{sg.label}: P={sg.num_sites} spins, #bonds={len(sg.bonds)}, "
+                f"U(1)_Sz={sg.u1_sz_conserved}, S = sigma/2]"
+            )
         if self.is_frustrated_2d_spin:
             fm2 = self.to_frustrated_2d_model()
             if self.family == "shastry_sutherland_2d":
@@ -1335,6 +1486,35 @@ class SpinModelSpec:
                 }
             )
             return items
+        if self.is_custom_fermion_lattice:
+            fg = self.to_fermion_graph()
+            items.append(
+                {
+                    "parameter": "Custom fermion graph connectivity & canonical (N_up, N_down) sector",
+                    "resolved_value": (
+                        f"{fg.label}: N_orb = {fg.n_orbitals} (P = {fg.P} modes, spinful = {fg.spinful}), "
+                        f"#hop = {len(fg.hop_bonds)}, #V = {len(fg.density_bonds)}, #J = {len(fg.exchange_bonds)}, "
+                        f"sector ({fg.n_up}, {fg.n_down}) dim = {fg.sector_dimension:,d}"
+                    ),
+                    "explicitly_specified": True,
+                    "confirm_if_ambiguous": "Confirm hopping sign convention H_hop = -t (c_i^dag c_j + h.c.) and canonical spin sector (N_up, N_down).",
+                }
+            )
+            return items
+        if self.is_custom_spin_lattice:
+            sg = self.to_spin_graph()
+            items.append(
+                {
+                    "parameter": "Custom spin crystal / graph bonds & U(1)_Sz symmetry",
+                    "resolved_value": (
+                        f"{sg.label}: P = {sg.num_sites} spins, #bonds = {len(sg.bonds)}, "
+                        f"U(1)_Sz conserved = {sg.u1_sz_conserved}, 1D max span = {sg.bandwidth_stats['max_span_after']:.0f}"
+                    ),
+                    "explicitly_specified": True,
+                    "confirm_if_ambiguous": "Confirm S^alpha = sigma^alpha / 2 exchange scale (H = sum S_u^T J_uv S_v) and DM orientation u < v.",
+                }
+            )
+            return items
         if self.is_frustrated_2d_spin:
             fm2 = self.to_frustrated_2d_model()
             items.append(
@@ -1471,6 +1651,11 @@ class SpinModelSpec:
             "cluster_preset": self.cluster_preset,
             "pinning_field": self.pinning_field,
             "pinning_sublattice": self.pinning_sublattice,
+            "custom_bonds": list(self.custom_bonds) if self.custom_bonds is not None else None,
+            "custom_hoppings": list(self.custom_hoppings) if self.custom_hoppings is not None else None,
+            "site_positions": [list(p) for p in self.site_positions] if self.site_positions is not None else None,
+            "sublattice_labels": [int(x) for x in self.sublattice_labels] if self.sublattice_labels is not None else None,
+            "optimize_1d_ordering": bool(self.optimize_1d_ordering),
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -1490,6 +1675,7 @@ class SpinModelSpec:
             "J_K", "J_H", "U_c", "t_f", "two_sz", "spectral_eta",
             "n_layers", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "layer_potentials",
             "J_prime", "Jz_prime", "cluster_preset", "pinning_field", "pinning_sublattice",
+            "custom_bonds", "custom_hoppings", "site_positions", "sublattice_labels", "optimize_1d_ordering",
             "metadata",
         }
         alias_key_map = {
@@ -1942,6 +2128,21 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         _, h_tab = im.build_pauli_hamiltonian(penalty_weight=0.0)
         empty_p = PauliSumTable.from_terms(im.P, [])
         return h_tab, empty_p, im
+
+    if spec.is_custom_fermion_lattice:
+        fg = spec.to_fermion_graph()
+        _, h_tab = fg.physical_hamiltonian_pauli_table()
+        empty_p = PauliSumTable.from_terms(fg.P, [])
+        return h_tab, empty_p, fg
+
+    if spec.is_custom_spin_lattice:
+        sg = spec.to_spin_graph()
+        if sg.u1_sz_conserved_zero_field and sg.num_sites >= 2:
+            fm2 = sg.to_frustrated_2d_model()
+            return fm2.hamiltonian_pauli_table(), fm2.plaquette_pauli_table(), fm2
+        h_tab = sg.to_pauli_hamiltonian()
+        empty_p = PauliSumTable.from_terms(sg.P, [])
+        return h_tab, empty_p, GenericPauliSpinModel(sg.P, h_tab, (), l1=sg.P, l2=1)
 
     if spec.is_frustrated_2d_spin:
         fm2 = spec.to_frustrated_2d_model()
@@ -2504,7 +2705,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
                 _, pn = pauli_commutator_table(h_tab, par_tab)
                 z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
-            if spec.is_fermionic or spec.is_impurity:
+            if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
                 fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
                 u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
     else:
@@ -2629,6 +2830,10 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             geometry_warnings.append(
                 "Odd periodic circumference frustrates 4-sublattice Zigzag/Stripy unit cells; use even periodic lengths (e.g. 4x2 or 4x4) for exact Klein-duality parity."
             )
+    if spec.is_custom_spin_lattice and spec.to_spin_graph().has_periodic_wrap_multiedges:
+        geometry_warnings.append(
+            f"Custom spin graph {spec.to_spin_graph().label!r} merged duplicate periodic-wrap edges onto the same site pair (multi-edges); verify periodic supercell lengths >= 3 along short axes."
+        )
     if spec.is_frustrated_2d_spin:
         fm2_ana = spec.to_frustrated_2d_model()
         if fm2_ana.has_periodic_wrap_multiedges:
@@ -2688,7 +2893,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
                 else (
                     "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, multilayer Hubbard, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
-                    if (spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
+                    if (spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
                     else (
                         f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
                         if not pure_kitaev_bilinear
@@ -2710,12 +2915,15 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                     bool(spec.to_impurity_model().sector_dimension <= MAX_LOCAL_SECTOR_ED_DIM)
                     if spec.is_impurity
                     else (
-                        bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
-                        if spec.is_fermionic
+                        bool(spec.to_fermion_graph().sector_dimension <= spec.to_fermion_graph().MAX_SECTOR_ED_DIM)
+                        if spec.is_custom_fermion_lattice
+                        else (
+                            bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
+                            if spec.is_fermionic
                             else bool(
                                 p <= 18
                                 or (
-                                    spec.is_frustrated_2d_spin
+                                    (spec.is_frustrated_2d_spin or (spec.is_custom_spin_lattice and spec.to_spin_graph().u1_sz_conserved_zero_field))
                                     and spec.to_frustrated_2d_model().u1_sz_conserved
                                     and math.comb(
                                         spec.P - len(spec.vacancy_sites),
@@ -2733,6 +2941,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                                 )
                             )
                         )
+                    )
                     )
                 )
             ),
@@ -2766,27 +2975,35 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                             if spec.is_impurity
                             else (
                                 (
-                                    f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
-                                    if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
-                                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
+                                    f"BLAS-Kronecker canonical (N_up, N_dn) FermionGraph Lanczos ED applies (N_orb = {spec.to_fermion_graph().n_orbitals}, P = {p}, sector dim = {spec.to_fermion_graph().sector_dimension:,d} <= {spec.to_fermion_graph().MAX_SECTOR_ED_DIM:,d})."
+                                    if spec.to_fermion_graph().sector_dimension <= spec.to_fermion_graph().MAX_SECTOR_ED_DIM
+                                    else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermion_graph().sector_dimension:,d} exceeds {spec.to_fermion_graph().MAX_SECTOR_ED_DIM:,d} limit; use 12-coset 'camps' or 'mps'."
                                 )
-                                if spec.is_fermionic
+                                if spec.is_custom_fermion_lattice
                                 else (
-                                    f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
-                                    if (
-                                        p <= 18
-                                        or (spec.family == "heisenberg_xyz_chain" and p <= 20)
-                                        or (
-                                            spec.is_frustrated_2d_spin
-                                            and spec.to_frustrated_2d_model().u1_sz_conserved
-                                            and math.comb(
-                                                spec.P - len(spec.vacancy_sites),
-                                                (spec.P - len(spec.vacancy_sites)) // 2,
-                                            )
-                                            <= MAX_PLATEAU_SECTOR_ED_DIM
-                                        )
+                                    (
+                                        f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
+                                        if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
+                                        else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
                                     )
-                                    else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
+                                    if spec.is_fermionic
+                                    else (
+                                        f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
+                                        if (
+                                            p <= 18
+                                            or (spec.family == "heisenberg_xyz_chain" and p <= 20)
+                                            or (
+                                                (spec.is_frustrated_2d_spin or (spec.is_custom_spin_lattice and spec.to_spin_graph().u1_sz_conserved_zero_field))
+                                                and spec.to_frustrated_2d_model().u1_sz_conserved
+                                                and math.comb(
+                                                    spec.P - len(spec.vacancy_sites),
+                                                    (spec.P - len(spec.vacancy_sites)) // 2,
+                                                )
+                                                <= MAX_PLATEAU_SECTOR_ED_DIM
+                                            )
+                                        )
+                                        else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
+                                    )
                                 )
                             )
                         )
@@ -2801,7 +3018,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 if (spec.is_kondo_lattice and p <= 64)
                 else (
                     f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p} modes)."
-                    if ((spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
+                    if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
                     else (
                         f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
                         if (spec.family != "hyperhoneycomb_3d" and p <= 64)
@@ -2814,7 +3031,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
             "reason": (
                 f"Standard Jordan-Wigner 2-site Fermionic/Hybrid DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes/qubits)."
-                if ((spec.is_fermionic or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
+                if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
                 else (
                     f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
                     if (spec.family != "hyperhoneycomb_3d" and p <= 64)
@@ -2829,6 +3046,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
         "lswt": {
             "eligible": not (
                 spec.is_fermionic
+                or spec.is_custom_fermion_lattice
                 or spec.is_multilayer_hubbard
                 or spec.is_impurity
                 or spec.is_kondo_lattice
@@ -2840,6 +3058,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                 f"Multi-sublattice Colpa para-unitary Linear Spin-Wave Theory (torque stationarity + dynamical stability + 1/S contraction guardrails, INS S(q,w) & q=0 ESR/AFMR) applies (P = {p})."
                 if not (
                     spec.is_fermionic
+                    or spec.is_custom_fermion_lattice
                     or spec.is_multilayer_hubbard
                     or spec.is_impurity
                     or spec.is_kondo_lattice
@@ -2879,7 +3098,11 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                         else (
                             spec.to_impurity_model().sector_dimension
                             if spec.is_impurity
-                            else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                            else (
+                                spec.to_fermion_graph().sector_dimension
+                                if spec.is_custom_fermion_lattice
+                                else (spec.to_fermionic_model().sector_dimension if spec.is_fermionic else None)
+                            )
                         )
                     )
                 )
@@ -2887,7 +3110,11 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             "hole_doping": (
                 round(spec.to_multilayer_hubbard_model().hole_doping, 8)
                 if spec.is_multilayer_hubbard
-                else (round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None)
+                else (
+                    round(spec.to_fermion_graph().hole_doping, 8)
+                    if spec.is_custom_fermion_lattice
+                    else (round(spec.to_fermionic_model().hole_doping, 8) if spec.is_fermionic else None)
+                )
             ),
             "hermitian_verified": True,
             "cpp_backend_available": HAS_CPP,
@@ -2992,6 +3219,10 @@ def estimate_resources(
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             scale = 0.08 if HAS_CPP else 1.1
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
+        elif spec.is_custom_fermion_lattice:
+            s_dim = float(spec.to_fermion_graph().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
+            est_time_s = 0.01 + 0.35 * (s_dim / 65536.0)
         elif spec.is_fermionic:
             s_dim = float(spec.to_fermionic_model().sector_dimension)
             est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
@@ -3571,6 +3802,9 @@ def _run_experiment_impl(
                 cross_checks["spectral_first_moment_error"] = obs.get("spectral_first_moment_error")
             if obs.get("noninteracting_gf_max_error") is not None:
                 cross_checks["noninteracting_gf_max_error"] = obs["noninteracting_gf_max_error"]
+        elif spec.is_custom_fermion_lattice:
+            backend_used = "python_blas_kronecker_fermion_graph_lanczos"
+            obs = _clean_json_scalars(native.exact_sector_ed(compute_gap=compute_gap, seed=seed))
         elif isinstance(native, FermionicLatticeModel):
             if (
                 use_cpp
@@ -3868,6 +4102,23 @@ def _run_experiment_impl(
                         seed=seed,
                     )
                 )
+        elif spec.is_custom_fermion_lattice:
+            fg_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
+            backend_used = (
+                "python_fermion_graph_dmrg"
+                if fg_m == "mps"
+                else ("python_4coset_u1_fermion_graph_camps" if fg_m == "camps_u1" else "python_12coset_fermion_graph_camps")
+            )
+            obs = _clean_json_scalars(
+                native.run_camps(
+                    method=fg_m,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    n_trials=n_trials,
+                    compute_variance=True,
+                    seed=seed,
+                )
+            )
         elif isinstance(native, FermionicLatticeModel):
             if (
                 use_cpp

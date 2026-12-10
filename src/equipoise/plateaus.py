@@ -217,7 +217,133 @@ class FrustratedSpin2DModel:
             self.bonds = tuple(b for b in self.bonds if (b.u not in vac_set and b.v not in vac_set))
 
         self.P = self.n_sites
+        self.local_hz = np.zeros(self.n_sites, dtype=np.float64)
         self.plaquettes: Tuple[List[Tuple[int, str]], ...] = ()
+
+    @classmethod
+    def from_bonds(
+        cls,
+        n_sites: int,
+        bonds: Sequence[SpinBond2D | Tuple[int, int, float, float] | Tuple[int, int, float, float, Sequence[float]]],
+        *,
+        site_positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+        sublattice_labels: Sequence[int] | np.ndarray | None = None,
+        three_color_labels: Sequence[int] | np.ndarray | None = None,
+        B_field: Tuple[float, float, float] | Sequence[float] = (0.0, 0.0, 0.0),
+        g_tensor: np.ndarray | None = None,
+        mu_b: float = 1.0,
+        local_hz: Sequence[float] | np.ndarray | None = None,
+        vacancy_sites: Sequence[int] = (),
+        pinning_field: float = 0.0,
+        pinning_sublattice: int = 0,
+        dimer_pairs: Sequence[Tuple[int, int]] = (),
+        has_periodic_wrap_multiedges: bool = False,
+        geometry_tag: str = "custom_spin_graph",
+    ) -> "FrustratedSpin2DModel":
+        """
+        Constructs a `FrustratedSpin2DModel` directly from an arbitrary weighted `XXZ + Dz` bond graph
+        (zero lattice hard-coding), routing straight into C++20 `u1_sz_sector_lanczos` (`N <= 36`),
+        `solve_magnetization_plateaus`, and `simulate_plateau_nmr_spectrum`.
+        """
+        n = int(n_sites)
+        if n < 2:
+            raise ValueError(f"n_sites must be >= 2, got {n}")
+        obj = cls.__new__(cls)
+        obj.family = "custom_spin_lattice"
+        obj.l1 = n
+        obj.l2 = 1
+        obj.bc_x = "open"
+        obj.bc_y = "open"
+        obj.cluster_preset = str(geometry_tag)
+        obj.B_field = (float(B_field[0]), float(B_field[1]), float(B_field[2]))
+        obj.g_tensor = (
+            np.eye(3, dtype=np.float64)
+            if g_tensor is None
+            else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3).copy()
+        )
+        obj.mu_b = float(mu_b)
+        obj.eff_field = obj.mu_b * (np.asarray(obj.B_field, dtype=np.float64) @ obj.g_tensor)
+        obj.pinning_field = float(pinning_field)
+        obj.pinning_sublattice = int(pinning_sublattice)
+        obj.n_sites = n
+        obj.P = n
+        obj.plaquettes = ()
+
+        if site_positions is None:
+            pos = np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n, dtype=np.float64)])
+        else:
+            pos_raw = np.asarray(site_positions, dtype=np.float64)
+            if pos_raw.ndim == 1:
+                pos = np.column_stack([pos_raw.reshape(n), np.zeros(n, dtype=np.float64)])
+            elif pos_raw.shape[1] >= 2:
+                pos = pos_raw[:, :2].copy()
+            else:
+                pos = np.column_stack([pos_raw[:, 0], np.zeros(n, dtype=np.float64)])
+        obj.site_positions = pos
+        obj.sublattice_labels = (
+            np.zeros(n, dtype=np.int64)
+            if sublattice_labels is None
+            else np.asarray(sublattice_labels, dtype=np.int64).reshape(n).copy()
+        )
+        obj.three_color_labels = (
+            obj.sublattice_labels.copy()
+            if three_color_labels is None
+            else np.asarray(three_color_labels, dtype=np.int64).reshape(n).copy()
+        )
+        obj.local_hz = (
+            np.zeros(n, dtype=np.float64)
+            if local_hz is None
+            else np.asarray(local_hz, dtype=np.float64).reshape(n).copy()
+        )
+
+        vac_tup = tuple(sorted({int(v) for v in vacancy_sites}))
+        vac_set = set(vac_tup)
+        for v in vac_tup:
+            if not (0 <= v < n):
+                raise ValueError(f"vacancy site {v} out of range [0, {n})")
+        obj.vacancy_sites = vac_tup
+
+        merged: Dict[Tuple[int, int], Tuple[float, float, Tuple[float, float, float], str]] = {}
+        multiedge = bool(has_periodic_wrap_multiedges)
+        for raw_b in bonds:
+            if isinstance(raw_b, SpinBond2D):
+                u0, v0, jxy, jz, dmv, kd = raw_b.u, raw_b.v, raw_b.j_xy, raw_b.j_z, raw_b.dm_vec, raw_b.kind
+            elif len(raw_b) == 4:
+                u0, v0, jxy, jz = int(raw_b[0]), int(raw_b[1]), float(raw_b[2]), float(raw_b[3])
+                dmv, kd = (0.0, 0.0, 0.0), "nn"
+            else:
+                u0, v0, jxy, jz = int(raw_b[0]), int(raw_b[1]), float(raw_b[2]), float(raw_b[3])
+                d_s = raw_b[4]
+                dmv, kd = (float(d_s[0]), float(d_s[1]), float(d_s[2])), "nn"
+            if u0 == v0 or u0 in vac_set or v0 in vac_set:
+                continue
+            if u0 < v0:
+                key, dm_o = (u0, v0), dmv
+            else:
+                key, dm_o = (v0, u0), (-dmv[0], -dmv[1], -dmv[2])
+            if key in merged:
+                multiedge = True
+                ox, oz, od, ok = merged[key]
+                merged[key] = (ox + jxy, oz + jz, (od[0] + dm_o[0], od[1] + dm_o[1], od[2] + dm_o[2]), ok)
+            else:
+                merged[key] = (jxy, jz, dm_o, kd)
+
+        obj.bonds = tuple(
+            SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kd)
+            for (u, v), (jx, jz, dmv, kd) in sorted(merged.items())
+            if (abs(jx) > 1.0e-15 or abs(jz) > 1.0e-15 or any(abs(d) > 1.0e-15 for d in dmv))
+        )
+        obj.J = float(obj.bonds[0].j_xy) if obj.bonds else 1.0
+        obj.Jz = float(obj.bonds[0].j_z) if obj.bonds else 1.0
+        obj.J_prime = 0.0
+        obj.Jz_prime = 0.0
+        obj.Dm = obj.bonds[0].dm_vec if obj.bonds else (0.0, 0.0, 0.0)
+        obj.dimer_pairs = tuple((int(a), int(b)) for a, b in dimer_pairs)
+        obj.hexagon_loops = ()
+        obj.hexagon_loop_colors = ()
+        obj.has_periodic_wrap_multiedges = multiedge
+        obj.geometry_tag = str(geometry_tag)
+        return obj
 
     @property
     def crystallographic_sites_per_cell(self) -> int:
@@ -225,12 +351,18 @@ class FrustratedSpin2DModel:
             return 1
         if self.family == "kagome_2d":
             return 3
+        if self.family == "custom_spin_lattice":
+            return max(1, int(len(set(int(x) for x in self.sublattice_labels))))
         return 4
 
     @property
     def u1_sz_conserved_zero_field(self) -> bool:
         """Checks whether the field-free exchange + DM Hamiltonian conserves `S_tot^z`."""
-        return abs(self.Dm[0]) <= 1.0e-14 and abs(self.Dm[1]) <= 1.0e-14
+        return (
+            abs(self.Dm[0]) <= 1.0e-14
+            and abs(self.Dm[1]) <= 1.0e-14
+            and all(abs(b.dm_vec[0]) <= 1.0e-14 and abs(b.dm_vec[1]) <= 1.0e-14 for b in self.bonds)
+        )
 
     @property
     def u1_sz_conserved(self) -> bool:
@@ -754,8 +886,9 @@ class FrustratedSpin2DModel:
                 continue
             for ax_i, ch in enumerate(("x", "y", "z")):
                 hv = float(self.eff_field[ax_i])
-                if ax_i == 2 and abs(self.pinning_field) > 1.0e-15:
-                    if int(self.three_color_labels[q]) == int(self.pinning_sublattice):
+                if ax_i == 2:
+                    hv += float(self.local_hz[q])
+                    if abs(self.pinning_field) > 1.0e-15 and int(self.three_color_labels[q]) == int(self.pinning_sublattice):
                         hv += self.pinning_field
                 if abs(hv) > 1.0e-15:
                     terms.append((-0.5 * hv, [(q, ch)]))
@@ -964,7 +1097,7 @@ class FrustratedSpin2DModel:
         hz_act = np.zeros(n_act, dtype=np.float64)
         bz_eff = float(self.eff_field[2]) if include_zeeman else 0.0
         for s_orig, a_idx in site_to_act.items():
-            hv = bz_eff
+            hv = bz_eff + (float(self.local_hz[s_orig]) if include_zeeman else 0.0)
             if include_zeeman and abs(self.pinning_field) > 1.0e-15:
                 if int(self.three_color_labels[s_orig]) == int(self.pinning_sublattice):
                     hv += self.pinning_field
@@ -1334,7 +1467,7 @@ class FrustratedSpin2DModel:
             bz_eff = float(self.eff_field[2]) if include_zeeman else 0.0
             hz_act: List[float] = []
             for s_orig in act_sites:
-                hv = bz_eff
+                hv = bz_eff + (float(self.local_hz[s_orig]) if include_zeeman else 0.0)
                 if include_zeeman and abs(self.pinning_field) > 1.0e-15:
                     if int(self.three_color_labels[s_orig]) == int(self.pinning_sublattice):
                         hv += self.pinning_field
@@ -1926,7 +2059,7 @@ def solve_magnetization_plateaus(
         from .lab import SpinModelSpec
 
         sp = spec_or_model if isinstance(spec_or_model, SpinModelSpec) else SpinModelSpec.from_dict(spec_or_model)
-        if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+        if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice"):
             base_mod = sp.to_frustrated_2d_model()
         elif sp.family == "heisenberg_xyz_chain":
             # Allow 1D XXZ chain cross-checks through the same U(1) Legendre engine
@@ -1943,7 +2076,7 @@ def solve_magnetization_plateaus(
         else:
             raise ValueError(
                 f"solve_magnetization_plateaus expects 'triangular_2d', 'kagome_2d', 'shastry_sutherland_2d', "
-                f"or U(1) 'heisenberg_xyz_chain' (got {sp.family!r})."
+                f"'custom_spin_lattice', or U(1) 'heisenberg_xyz_chain' (got {sp.family!r})."
             )
 
     if not base_mod.u1_sz_conserved_zero_field:
@@ -2631,22 +2764,41 @@ def simulate_plateau_nmr_spectrum(
         pin_used = float(pinning_field)
         auto_pinned = False
 
-    mod_calc = FrustratedSpin2DModel(
-        base_mod.family,
-        l1=base_mod.l1,
-        l2=base_mod.l2,
-        bc_x=base_mod.bc_x,
-        bc_y=base_mod.bc_y,
-        cluster_preset=base_mod.cluster_preset,
-        J=base_mod.J,
-        Jz=base_mod.Jz,
-        J_prime=base_mod.J_prime,
-        Jz_prime=base_mod.Jz_prime,
-        Dm=base_mod.Dm,
-        vacancy_sites=base_mod.vacancy_sites,
-        pinning_field=pin_used,
-        pinning_sublattice=pinning_sublattice,
-    )
+    if base_mod.family == "custom_spin_lattice":
+        mod_calc = FrustratedSpin2DModel.from_bonds(
+            base_mod.n_sites,
+            base_mod.bonds,
+            site_positions=base_mod.site_positions,
+            sublattice_labels=base_mod.sublattice_labels,
+            three_color_labels=base_mod.three_color_labels,
+            B_field=base_mod.B_field,
+            g_tensor=base_mod.g_tensor,
+            mu_b=base_mod.mu_b,
+            local_hz=base_mod.local_hz,
+            vacancy_sites=base_mod.vacancy_sites,
+            pinning_field=pin_used,
+            pinning_sublattice=pinning_sublattice,
+            dimer_pairs=base_mod.dimer_pairs,
+            has_periodic_wrap_multiedges=base_mod.has_periodic_wrap_multiedges,
+            geometry_tag=base_mod.geometry_tag,
+        )
+    else:
+        mod_calc = FrustratedSpin2DModel(
+            base_mod.family,
+            l1=base_mod.l1,
+            l2=base_mod.l2,
+            bc_x=base_mod.bc_x,
+            bc_y=base_mod.bc_y,
+            cluster_preset=base_mod.cluster_preset,
+            J=base_mod.J,
+            Jz=base_mod.Jz,
+            J_prime=base_mod.J_prime,
+            Jz_prime=base_mod.Jz_prime,
+            Dm=base_mod.Dm,
+            vacancy_sites=base_mod.vacancy_sites,
+            pinning_field=pin_used,
+            pinning_sublattice=pinning_sublattice,
+        )
     sec_res = mod_calc.exact_u1_sector_ed(
         n_down=nd_target,
         include_zeeman=True,
