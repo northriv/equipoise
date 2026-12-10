@@ -304,6 +304,40 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         self.assertIn("Frustrated 2D Magnetization Plateaus", html)
         self.assertIn("unscaled_finite_cluster_candidate", html)
 
+    def test_coupling_units_mev_kelvin_and_field_units_j_vs_tesla(self) -> None:
+        # 1. Dimensionless J=1 model scaled via j_coupling_value=18.5 K vs direct J=18.5 in energy_unit='K'
+        sp_dimless = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0, Jz=1.2)
+        p_dimless_j = eq.solve_magnetization_plateaus(sp_dimless, energy_unit="J", field_unit="J", compute_correlations_on_hull=False)
+        self.assertIsNone(p_dimless_j.saturation_field_tesla)
+        self.assertEqual(p_dimless_j.field_unit, "J")
+
+        p_scaled_k = eq.solve_magnetization_plateaus(
+            sp_dimless,
+            j_coupling_value=18.5,
+            j_coupling_unit="K",
+            field_unit="T",
+            g_zz=3.85,
+            compute_correlations_on_hull=False,
+        )
+        sp_direct_k = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=18.5, Jz=18.5 * 1.2)
+        p_direct_k = eq.solve_magnetization_plateaus(
+            sp_direct_k,
+            energy_unit="K",
+            field_unit="T",
+            g_zz=3.85,
+            compute_correlations_on_hull=False,
+        )
+        assert p_scaled_k.saturation_field_tesla is not None and p_direct_k.saturation_field_tesla is not None
+        self.assertAlmostEqual(p_scaled_k.saturation_field_tesla, p_direct_k.saturation_field_tesla, places=10)
+        self.assertAlmostEqual(float(p_scaled_k.j_scale_K or 0.0), 18.5, places=12)
+        self.assertAlmostEqual(
+            float(p_scaled_k.j_scale_meV or 0.0),
+            18.5 * eq.KB_MEV_PER_K,
+            places=12,
+        )
+        assert p_scaled_k.field_grid is not None and p_scaled_k.field_grid_tesla is not None
+        np.testing.assert_allclose(p_scaled_k.field_grid, p_scaled_k.field_grid_tesla, atol=1.0e-12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

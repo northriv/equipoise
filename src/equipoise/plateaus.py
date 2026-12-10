@@ -780,6 +780,7 @@ class FrustratedSpin2DModel:
         n_down: int,
         *,
         include_zeeman: bool = True,
+        max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
     ) -> Tuple[Callable[[np.ndarray], np.ndarray], Dict[str, Any]]:
         """
         Constructs a zero-hash-table bipartite `(N_A, N_B)` matrix-free `H |Psi>` closure on the
@@ -799,9 +800,9 @@ class FrustratedSpin2DModel:
         if n_down < 0 or n_down > n_act:
             raise ValueError(f"n_down = {n_down} out of range [0, {n_act}]")
         dim_tot = int(math.comb(n_act, n_down))
-        if dim_tot > MAX_PLATEAU_SECTOR_ED_DIM:
+        if dim_tot > int(max_sector_dim):
             raise ValueError(
-                f"U(1)_Sz sector dim comb({n_act}, {n_down}) = {dim_tot:,} exceeds {MAX_PLATEAU_SECTOR_ED_DIM:,}"
+                f"U(1)_Sz sector dim comb({n_act}, {n_down}) = {dim_tot:,} exceeds {int(max_sector_dim):,}"
             )
 
         na = n_act // 2
@@ -1112,6 +1113,7 @@ class FrustratedSpin2DModel:
         tol: float = 1.0e-12,
         seed: int = 42,
         evaluate_dimer_product_residual: bool = False,
+        max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
     ) -> Dict[str, Any]:
         """
         Solves a single canonical `U(1)_{S^z}` sector (`n_down` flipped spins,
@@ -1122,7 +1124,9 @@ class FrustratedSpin2DModel:
         t0 = time.perf_counter()
         n_act = self.n_sites - len(self.vacancy_sites)
         nd = (n_act // 2) if n_down is None else int(n_down)
-        apply_h, meta = self._build_bipartite_u1_operator(nd, include_zeeman=include_zeeman)
+        apply_h, meta = self._build_bipartite_u1_operator(
+            nd, include_zeeman=include_zeeman, max_sector_dim=max_sector_dim
+        )
         dim = int(meta["dim"])
         dtype = meta["dtype"]
         n_want = max(int(k_lowest), 2 if compute_gap else 1)
@@ -1545,8 +1549,14 @@ class MagnetizationPlateauResult:
     guardrail_warnings: List[str] = field(default_factory=list)
     analytical_benchmarks: Dict[str, Any] = field(default_factory=dict)
     elapsed_s: float = 0.0
+    field_unit: str = "J"
+    field_grid_tesla: np.ndarray | None = None
+    field_grid: np.ndarray | None = None
+    j_scale_meV: float | None = None
+    j_scale_K: float | None = None
 
     def to_dict(self) -> Dict[str, Any]:
+        fg_primary = self.field_grid if self.field_grid is not None else self.field_grid_h
         return {
             "family": self.family,
             "geometry_tag": self.geometry_tag,
@@ -1555,6 +1565,9 @@ class MagnetizationPlateauResult:
             "method": self.method,
             "is_exact_zero_t": self.is_exact_zero_t,
             "energy_unit": self.energy_unit,
+            "field_unit": self.field_unit,
+            "j_scale_meV": self.j_scale_meV,
+            "j_scale_K": self.j_scale_K,
             "g_zz": self.g_zz,
             "saturation_field_h": self.saturation_field_h,
             "saturation_field_tesla": self.saturation_field_tesla,
@@ -1562,7 +1575,11 @@ class MagnetizationPlateauResult:
             "convex_hull_steps": self.convex_hull_steps,
             "candidate_plateaus": self.candidate_plateaus,
             "metamagnetic_jumps": self.metamagnetic_jumps,
+            "field_grid": fg_primary.tolist(),
             "field_grid_h": self.field_grid_h.tolist(),
+            "field_grid_tesla": (
+                None if self.field_grid_tesla is None else self.field_grid_tesla.tolist()
+            ),
             "magnetization_zero_t": self.magnetization_zero_t.tolist(),
             "temperatures_K": None if self.temperatures_K is None else self.temperatures_K.tolist(),
             "magnetization_finite_t": (
@@ -1585,8 +1602,12 @@ def solve_magnetization_plateaus(
     min_m_over_msat: float = 0.0,
     max_n_down: int | None = None,
     field_grid_h: Sequence[float] | np.ndarray | None = None,
+    field_grid_tesla: Sequence[float] | np.ndarray | None = None,
     temperatures_K: Sequence[float] | None = None,
     energy_unit: str = "meV",
+    field_unit: str = "J",
+    j_coupling_value: float | None = None,
+    j_coupling_unit: str = "meV",
     g_zz: float = 2.0,
     plateau_enhancement_threshold: float = 1.55,
     min_ordering_peak: float = 0.45,
@@ -1707,7 +1728,9 @@ def solve_magnetization_plateaus(
         for nd in range(nd_cap, -1, -1):
             stm_check_stopped()
             if need_full_spectrum:
-                apply_h0, meta0 = base_mod._build_bipartite_u1_operator(nd, include_zeeman=False)
+                apply_h0, meta0 = base_mod._build_bipartite_u1_operator(
+                    nd, include_zeeman=False, max_sector_dim=max_sector_dim
+                )
                 d0 = int(meta0["dim"])
                 dt0 = meta0["dtype"]
                 hd = np.zeros((d0, d0), dtype=dt0)
@@ -1727,6 +1750,7 @@ def solve_magnetization_plateaus(
                 compute_correlations=False,
                 k_lowest=2,
                 seed=seed,
+                max_sector_dim=max_sector_dim,
             )
             ev_low = r_sec["lowest_eigenvalues"]
             intra_g = float(ev_low[1] - ev_low[0]) if len(ev_low) >= 2 else 0.0
@@ -1933,37 +1957,83 @@ def solve_magnetization_plateaus(
                 cand_rec["thermodynamic_certification"] = "unscaled_finite_cluster_candidate"
                 candidates.append(cand_rec)
 
-        # Physical Tesla conversion when energy_unit is convertible to meV (e.g. "meV", "K", "J" -> None if dimensionless)
+        # Resolve energy scale (`meV`, `K`, or dimensionless `J`) and magnetic-field unit (`J` vs `T` Tesla).
+        # Note: in spin-model notation, `energy_unit="J"` means dimensionless exchange-coupling units (NOT SI Joules!).
+        eu_norm = str(energy_unit).strip().lower()
+        fu_norm = str(field_unit).strip().lower()
+        if fu_norm in ("t", "tesla"):
+            resolved_field_unit = "T"
+        elif fu_norm in ("j", "h", "h/j", "model", "exchange"):
+            resolved_field_unit = "J"
+        else:
+            raise ValueError(f"Unsupported field_unit {field_unit!r}; expected 'J' (or 'model') or 'T' ('Tesla').")
+
         h_sat_tesla: float | None = None
         e_scale_mev: float | None = None
-        try:
-            e_scale_mev = float(energy_to_mev(1.0, energy_unit))
-            if abs(float(g_zz)) > 1.0e-12:
-                h_sat_tesla = (h_sat * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                for st in hull_steps:
-                    st["B_c1_T"] = (float(st["h_c1"]) * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                    st["B_c2_T"] = (
-                        None
-                        if st["h_c2"] is None
-                        else (float(st["h_c2"]) * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                    )
-                for cand in candidates:
-                    cand["B_c1_T"] = (float(cand["h_c1"]) * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                    cand["B_c2_T"] = (
-                        None
-                        if cand["h_c2"] is None
-                        else (float(cand["h_c2"]) * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                    )
-        except Exception:
-            h_sat_tesla = None
+        j_scale_mev: float | None = None
+        j_scale_k: float | None = None
 
-        # Zero-T M(h) curve on requested or automatic field grid
-        if field_grid_h is None:
+        if j_coupling_value is not None:
+            ju_norm = str(j_coupling_unit).strip().lower()
+            if ju_norm in ("j", "exchange", "dimensionless"):
+                raise ValueError("j_coupling_unit must be a physical energy/temperature unit such as 'meV' or 'K'.")
+            # 1 model unit of J corresponds to `j_coupling_value` in `j_coupling_unit` (`meV` or `K`)
+            j_ref_model = abs(float(base_mod.J)) if abs(float(base_mod.J)) > 1.0e-12 else 1.0
+            j_phys_mev = float(energy_to_mev(float(j_coupling_value), j_coupling_unit))
+            e_scale_mev = j_phys_mev / j_ref_model
+        elif eu_norm not in ("j", "exchange", "dimensionless", "model"):
+            eu_lookup = "j" if eu_norm in ("joule", "joules") else energy_unit
+            try:
+                e_scale_mev = float(energy_to_mev(1.0, eu_lookup))
+            except Exception:
+                e_scale_mev = None
+
+        if resolved_field_unit == "T" and (e_scale_mev is None or abs(float(g_zz)) <= 1.0e-12):
+            raise ValueError(
+                "field_unit='T' requires a physical exchange energy unit (energy_unit='meV' or 'K', or j_coupling_value "
+                "with j_coupling_unit='meV' or 'K') and non-zero g_zz."
+            )
+
+        if e_scale_mev is not None:
+            j_mod_abs = abs(float(base_mod.J)) if abs(float(base_mod.J)) > 1.0e-12 else 1.0
+            j_scale_mev = j_mod_abs * e_scale_mev
+            j_scale_k = j_scale_mev / KB_MEV_PER_K
+            for rec in sector_records:
+                rec["energy_zero_field_meV"] = float(rec["energy_zero_field"]) * e_scale_mev
+                rec["energy_zero_field_K"] = (float(rec["energy_zero_field"]) * e_scale_mev) / KB_MEV_PER_K
+            if abs(float(g_zz)) > 1.0e-12:
+                t_per_model_h = e_scale_mev / (abs(float(g_zz)) * MUB_MEV_PER_T)
+                h_sat_tesla = h_sat * t_per_model_h
+                for st in hull_steps:
+                    st["B_c1_T"] = float(st["h_c1"]) * t_per_model_h
+                    st["B_c2_T"] = None if st["h_c2"] is None else float(st["h_c2"]) * t_per_model_h
+                    st["width_T"] = None if st["width_h"] is None else float(st["width_h"]) * t_per_model_h
+                for cand in candidates:
+                    cand["B_c1_T"] = float(cand["h_c1"]) * t_per_model_h
+                    cand["B_c2_T"] = None if cand["h_c2"] is None else float(cand["h_c2"]) * t_per_model_h
+                    cand["width_T"] = None if cand["width_h"] is None else float(cand["width_h"]) * t_per_model_h
+                for jmp in jumps:
+                    jmp["critical_field_tesla"] = float(jmp["critical_field_h"]) * t_per_model_h
+
+        # Zero-T M(h) curve on requested (`field_grid_tesla` or `field_grid_h`) or automatic field grid
+        if field_grid_tesla is not None:
+            if e_scale_mev is None or abs(float(g_zz)) <= 1.0e-12:
+                raise ValueError("field_grid_tesla requires physical energy_unit ('meV' or 'K') or j_coupling_value.")
+            b_grid_arr = np.asarray(field_grid_tesla, dtype=np.float64).reshape(-1)
+            h_grid = (b_grid_arr * abs(float(g_zz)) * MUB_MEV_PER_T) / e_scale_mev
+        elif field_grid_h is None:
             h_top = max(1.0, 1.15 * h_sat)
             h_low = float(hull_steps[0]["h_c1"]) if hull_steps else 0.0
             h_grid = np.linspace(h_low, h_top, 241, dtype=np.float64)
         else:
             h_grid = np.asarray(field_grid_h, dtype=np.float64).reshape(-1)
+
+        field_grid_t_out: np.ndarray | None = (
+            (h_grid * e_scale_mev) / (abs(float(g_zz)) * MUB_MEV_PER_T)
+            if (e_scale_mev is not None and abs(float(g_zz)) > 1.0e-12)
+            else None
+        )
+        primary_field_grid = field_grid_t_out if (resolved_field_unit == "T" and field_grid_t_out is not None) else h_grid
 
         sz_arr = np.array([rec["sz"] for rec in sector_records], dtype=np.float64)
         e0_arr = np.array([rec["energy_zero_field"] for rec in sector_records], dtype=np.float64)
@@ -2059,6 +2129,11 @@ def solve_magnetization_plateaus(
             guardrail_warnings=warnings_list,
             analytical_benchmarks=benchmarks,
             elapsed_s=time.perf_counter() - t0,
+            field_unit=resolved_field_unit,
+            field_grid_tesla=field_grid_t_out,
+            field_grid=primary_field_grid,
+            j_scale_meV=j_scale_mev,
+            j_scale_K=j_scale_k,
         )
 
 
