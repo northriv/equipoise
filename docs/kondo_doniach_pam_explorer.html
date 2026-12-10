@@ -170,12 +170,103 @@
   }
   th { color: var(--accent); background: rgba(25, 35, 61, 0.7); font-family: inherit; }
   th:first-child, td:first-child { text-align: left; }
+  .eq-topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-nav a, .eq-actions a {
+    text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel); font-weight: 500;
+  }
+  .eq-nav a:hover, .eq-actions a:hover { color: var(--text); border-color: var(--accent2); }
+  .eq-nav a.active {
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.2), rgba(96, 165, 250, 0.2));
+    color: var(--accent); border-color: var(--accent);
+  }
+  .eq-actions { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-spec-box {
+    margin-top: 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); overflow: hidden;
+  }
+  .eq-spec-box > summary {
+    cursor: pointer; padding: 8px 14px; font-size: 0.82rem; font-weight: 700;
+    color: var(--text); display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 8px; list-style: none;
+  }
+  .eq-spec-box > summary::-webkit-details-marker { display: none; }
+  .eq-spec-box[open] > summary { border-bottom: 1px solid var(--border); }
+  .eq-spec-badge {
+    font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+  }
+  .eq-spec-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 10px; padding: 10px 14px; font-size: 0.76rem; line-height: 1.5; color: var(--muted);
+  }
+  .eq-spec-item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    background: var(--panel-2);
+  }
+  .eq-spec-item strong { color: var(--text); }
+  .eq-spec-title {
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+  }
+  .eq-spec-box code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
+    padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text);
+  }
 </style>
 </head>
 <body>
 <header>
+  <div class="eq-topbar">
+    <nav class="eq-nav">
+      <a href="./index.html">⌂ Portal</a>
+      <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+      <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+      <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+      <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+      <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+      <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+      <a href="./kondo_doniach_pam_explorer.html" class="active">Kondo / PAM</a>
+      <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+      <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
+    </nav>
+    <div class="eq-actions">
+      <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+    </div>
+  </div>
   <h1>Equipoise — 1D Kondo Lattice, Doniach Phase Diagram &amp; Periodic Anderson Explorer</h1>
   <p>Canonical Sector Lanczos ED + Continued-Fraction Spectral Functions A_c(&omega;), A_f(&omega;) + Bond-Selective (12, 4, 4) Z<sub>2</sub><sup>F</sup> Hybrid Fermion-Spin CAMPS</p>
+  <details class="eq-spec-box" open>
+    <summary>
+      <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+      <span class="eq-spec-badge">Spin S^α = σ^α/2 · Interleaved 3L JW + Bond-Selective (12, 4, 4) ℤ₂^F CAMPS</span>
+    </summary>
+    <div class="eq-spec-grid">
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">1. Exact Hamiltonians &amp; Spin Normalization</div>
+        Uses spin-1/2 <strong><code>S^α = σ^α/2</code></strong> and <code>s_{c,i} = (1/2)∑ c_{iα}† τ_{αβ} c_{iβ}</code>:
+        <strong>Kondo–Heisenberg (KLM)</strong>: <code>H = −t ∑_{i,σ}(c_{iσ}† c_{i+1,σ} + h.c.) + J_K ∑_i s_{c,i}·S_{f,i} + J_H ∑_i S_{f,i}·S_{f,i+1}</code> (<code>J_K &gt; 0</code> AFM, open chain).
+        <strong>Periodic Anderson (PAM)</strong>: <code>H = −t ∑(c_{iσ}† c_{i+1,σ} + h.c.) + ε_f ∑ n_{fiσ} + U_f ∑ n_{fi↑} n_{fi↓} + V_hyb ∑(c_{iσ}† f_{iσ} + h.c.)</code> (symmetric <code>ε_f = −U_f/2</code>, <code>J_K^SW = 8 V_hyb² / U_f</code>).
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">2. Basis &amp; Interleaved 3L-Qubit JW Ordering</div>
+        <strong>Canonical ED</strong>: Conserved <code>(N_c, 2S_tot^z)</code> fermion <code>⊗</code> localized-spin Kronecker basis (<code>L = 6</code> half-filled <code>dim = 15,184</code> vs <code>8^6 = 262,144</code>; PAM <code>L = 4</code> <code>4↑+4↓</code> <code>dim = 4,900</code>).
+        <strong>Variational CAMPS / DMRG</strong>: Maps onto an <strong>interleaved <code>3L</code>-qubit chain <code>(3i = c_{i↑}, 3i+1 = c_{i↓}, 3i+2 = S_{f,i})</code></strong> where Jordan–Wigner <code>Z</code>-strings traverse conduction qubits <code>{3j, 3j+1}</code> ONLY (skipping <code>S_{f,j}</code>) + penalty <code>λ(N_c − N_target)²</code>.
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">3. Bond-Selective (12, 4, 4) ℤ₂^F Stabilizer Frame</div>
+        <code>|Ψ⟩ = C |ψ_MPS⟩</code> restricts 2-qubit Clifford disentanglers by bond statistics: <strong>12 Grassmann-even cosets</strong> (<code>w† Z₀Z₁ w = +Z₀Z₁</code>) on <code>FF</code> bonds <code>(3i, 3i+1)</code>, and <strong>4 fermion-half-parity-preserving cosets</strong> (<code>w† Z_F w = ±Z_F</code>) on <code>FS</code> <code>(3i+1, 3i+2)</code> and <code>SF</code> <code>(3i+2, 3i+3)</code> bonds—preventing global fermion parity <code>(−1)^{N_c} = ∏_i Z_{3i} Z_{3i+1}</code> from mixing into localized <code>f</code>-spins while disentangling on-site Kondo singlets.
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">4. Solver Pipeline &amp; Schrieffer–Wolff Audit</div>
+        Canonical-sector Lanczos ED + 2-sector continued-fraction Lanczos <code>A_c(ω), A_f(ω)</code> (broadening <code>η = 0.12</code>, sum rule <code>1.0000</code>) + 2-site Hybrid <code>(12, 4, 4)</code> <code>CAMPS</code> vs standard 2-site <code>DMRG</code> (<code>L = 6, 10</code>, <code>χ = 24–32</code>), paired with empirical <code>LimitCertificate</code> verification of finite-<code>U_f</code> PAM → KLM convergence.
+      </div>
+    </div>
+  </details>
 </header>
 
 <div class="tabs">

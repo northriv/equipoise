@@ -79,6 +79,34 @@
     .eq-header { margin-bottom: 12px; }
     .eq-header h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
     .eq-header p { margin: 0; font-size: 12.8px; color: var(--muted); }
+    .eq-spec-box {
+      margin-bottom: 13px; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--card); overflow: hidden;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer; padding: 8px 14px; font-size: 12.6px; font-weight: 700;
+      color: var(--fg); display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 8px; list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom: 1px solid var(--border); }
+    .eq-spec-badge {
+      font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+    }
+    .eq-spec-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+      gap: 9px; padding: 10px 14px; font-size: 11.9px; line-height: 1.48; color: var(--muted);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+      background: var(--card-2);
+    }
+    .eq-spec-item strong { color: var(--fg); }
+    .eq-spec-title {
+      font-size: 11.2px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+    }
 
     .unit-bar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 13px;
@@ -250,6 +278,32 @@
       <h1>Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</h1>
       <p>Exact bipartite <code>U(1)_{S^z}</code> Kronecker Lanczos convex-hull magnetization curves, Oshikawa–Yamanaka–Affleck (OYA) supercell audits, classical <code>O(3)</code> thermal order-by-disorder comparison, and quadrupolar superlattice NMR line-splitting spectra (<code>equipoise.plateaus</code> &amp; <code>equipoise.classical_mc</code>).</p>
     </div>
+
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Spin S^α = σ^α/2 · Bipartite U(1)_{S^z} Lanczos (dim ≤ 9.41×10⁷) + 20-Coset Dimer CAMPS</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Spin &amp; Quadrupolar NMR Hamiltonians</div>
+          <strong>Electronic (<code>S^α = σ^α/2</code>)</strong>: <code>H = ∑_{(u,v)}[J_{uv}^{xy}(S_u^x S_v^x + S_u^y S_v^y) + J_{uv}^z S_u^z S_v^z + D_{uv}·(S_u×S_v)] − ∑_i(μ_B B·g S_i + h_{pin,i} S_i^z)</code> (on Shastry–Sutherland, <strong><code>J</code> = intradimer diagonal, <code>J'</code> = interdimer square</strong>; periodic <code>C₆</code> <code>bernu_12</code>, <code>3×3</code> <code>N=27</code>, and <code>D₆</code> tilted <code>kagome_36</code> <code>N=36</code> tori).
+          <strong>Nuclear <code>I</code></strong>: <code>H_NMR = −γħ I·[(1+K_orb)B₀ + ∑_j A_{ij}⟨μ_j⟩] + (hν_Q/6)[3I_z² − I(I+1) + (η/2)(I_+² + I_−²)]</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Bipartite (N_A, N_B) U(1)_{S^z} Kronecker Basis</div>
+          When <code>[H, S_tot^z] = 0</code>, active spins <code>N ≤ 36</code> split into <code>(N_A, N_B)</code> (<code>N_A, N_B ≤ 18</code>) fixed-hamming-weight bitmask sub-blocks <code>|m_A⟩ ⊗ |m_B⟩</code> (<code>bit 0 = ↑, bit 1 = ↓</code>, <code>k_A + k_B = N_down</code>), solved via lock-free C++20 destination-row-gather 3-term Lanczos up to <code>dim = C(36,9) = 94,143,280</code> (3 Krylov vectors in RAM) + exact lower convex hull <code>E_GS(h) = min_{S^z}[E₀(S^z) − h S^z]</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. 20-Coset Orthogonal-Dimer Stabilizer Frame</div>
+          On <code>4×4</code> Shastry–Sutherland (Tab 3, <code>N = 16</code>, 8 dimers), intradimer spins occupy <strong>adjacent 1D qubits <code>(2d, 2d+1)</code></strong>. Two-site <strong>20-coset Spin Cliffords <code>Cl₂ / (Cl₁ × Cl₁)</code></strong> map Bell-singlet stabilizers <code>⟨−X_{2d}X_{2d+1}, −Y_{2d}Y_{2d+1}, −Z_{2d}Z_{2d+1}⟩</code> of <code>(|↑↓⟩ − |↓↑⟩)/√2</code> onto computational product stabilizers <code>⟨Z_{2d}, Z_{2d+1}⟩</code> (<code>|00⟩</code>), collapsing the exact dimer phase (<code>J'/J &lt; 0.675</code>) from MPS <code>χ = 2</code> (<code>S_EE = ln 2</code>) to <strong>exact <code>χ = 1</code> (<code>S_EE = 0</code>)</strong>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Pipeline, OYA Audits &amp; Guardrails</div>
+          C++20 <code>U(1)_{S^z}</code> Lanczos ED (<code>N = 27</code> full <code>m ∈ [0,1]</code> certifying <code>1/3</code> &amp; <code>7/9</code>; <code>N = 36</code> high-field <code>m ≥ 1/2</code> certifying widened <code>5/9</code> [<code>0.3379 J</code>] &amp; <code>7/9</code> + <code>Δm = 2/9</code> jump) + classical <code>O(3)</code> PT-MC + exact <code>(2I+1)×(2I+1)</code> NMR ED (<code>⁵⁹Co</code>, <code>¹¹B</code>, <code>⁶³Cu</code>). Enforces OYA <code>q_cell S(1 − m/m_sat) ∈ ℤ</code> and flags finite-size / short-wrap artifacts.
+        </div>
+      </div>
+    </details>
 
     <!-- GLOBAL EXCHANGE COUPLING (meV / K) & MAGNETIC FIELD (J / T) UNIT BAR -->
     <div class="unit-bar">
