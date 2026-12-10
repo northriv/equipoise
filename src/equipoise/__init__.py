@@ -237,6 +237,16 @@ from .multiplet_lattice import (
     resolve_multiplet_complete_d_keep,
     single_ion_cef_lehmann_response,
 )
+from .plateaus import (
+    FrustratedSpin2DModel,
+    MAX_PLATEAU_SECTOR_ED_DIM,
+    MagnetizationPlateauResult,
+    SpinBond2D,
+    audit_plateau_commensurability,
+    scan_field_magnetization,
+    simulate_plateau_nmr_spectrum,
+    solve_magnetization_plateaus,
+)
 from .effective_models import (
     ClusterPerturbationResult,
     EffectiveModel,
@@ -459,4 +469,12 @@ __all__ = [
     "PerturbativeResidualResult",
     "cluster_perturbation_susceptibility",
     "project_residual_perturbation",
+    "SpinBond2D",
+    "FrustratedSpin2DModel",
+    "MAX_PLATEAU_SECTOR_ED_DIM",
+    "MagnetizationPlateauResult",
+    "audit_plateau_commensurability",
+    "solve_magnetization_plateaus",
+    "scan_field_magnetization",
+    "simulate_plateau_nmr_spectrum",
 ]

@@ -1257,6 +1257,51 @@ class NMRProbe:
             efg_rotation=efg_rotation,
         )
 
+    def simulate_plateau_spectrum(
+        self,
+        spec_or_model: Any,
+        *,
+        target_m_over_msat: Any = (1, 3),
+        b_ext_T: float = 12.0,
+        hyperfine_T_per_muB: Any = -10.0,
+        probe_geometry: str = "onsite",
+        ligand_couplings: Any = None,
+        g_tensor: Any = 2.0,
+        pinning_field: float | None = None,
+        pinning_sublattice: int = 0,
+        freqs_MHz: Sequence[float] | np.ndarray | None = None,
+        fwhm_MHz: float = 0.25,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """
+        Forwards a frustrated-magnet plateau state (`triangular_2d`, `kagome_2d`, or
+        `shastry_sutherland_2d`) directly to a site-resolved internal-field NMR spectrum
+        using this probe's isotope, quadrupolar `(nu_Q_MHz, eta)`, and orbital shift `K_iso`.
+        """
+        from .plateaus import simulate_plateau_nmr_spectrum
+
+        nuq_val = float(self.system.nu_Q_MHz) if hasattr(self.system, "nu_Q_MHz") else 0.0
+        eta_val = float(self.system.eta) if hasattr(self.system, "eta") else 0.0
+        k_iso_val = float(np.trace(self.system.knight_tensor) / 3.0)
+        return simulate_plateau_nmr_spectrum(
+            spec_or_model,
+            target_m_over_msat=target_m_over_msat,
+            isotope=self.isotope.symbol,
+            b_ext_T=b_ext_T,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            probe_geometry=probe_geometry,
+            ligand_couplings=ligand_couplings,
+            g_tensor=g_tensor,
+            pinning_field=pinning_field,
+            pinning_sublattice=pinning_sublattice,
+            nu_Q_MHz=nuq_val,
+            eta=eta_val,
+            K_orbital=k_iso_val,
+            freqs_MHz=freqs_MHz,
+            fwhm_MHz=fwhm_MHz,
+            seed=seed,
+        )
+
 
 class ESRProbe:
     """

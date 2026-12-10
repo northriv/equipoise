@@ -75,7 +75,7 @@
 - **磁気共鳴（`resonance.py`）**：118 核種 IUPAC 2001 $\Xi$ 基準化合物原点に基づく NMR/NQR（`NMRProbe`）、ESR（`ESRProbe`）、ダイヤモンド $\mathrm{NV}^-$ / hBN $\mathrm{V_B}^-$ ODMR（`ODMRProbe`）。
 - **有限温度 Anderson 不純物・単一バンド ED-DMFT・2 サイト二層ラング Cellular DMFT（`dmft.py`）**：
   - `solve_finite_t_anderson_impurity`：スター浴・鎖浴上の松原 $G_f(i\omega_n; T)$、Dyson 自己エネルギー $\Sigma_f(i\omega_n; T)$、局所／増分 Kubo $\chi_{\mathrm{imp}}(T)$ を計算し、$U_f = 0$ レゾルベント一致・因果律 $\mathrm{Im}\,\Sigma_f(i\omega_n > 0) \le 0$・粒子正孔対称性・高周波モーメント（$\Sigma_\infty, \Sigma_1$）・$T \to 0$ 連分数 Lanczos 収束を自動監査（離散少数浴のため実軸 $A_f(\omega)$ は幅 $\eta$ 依存であり、幅非依存な松原軸を主出力とします）。
-  - `run_ed_dmft` & `audit_ed_dmft_bath_sensitivity`：Bethe 格子（$D = 2t$）・2D 正方格子上の解析的ヤコビアン多初期値 Levenberg–Marquardt 浴フィッティングによる半充填 Mott 金属–絶縁体転移と、浴サイズ $N_b$・周波数重み $1/\omega_n^p$・初期解依存性の定量監査。
+  - `run_ed_dmft` & `audit_ed_dmft_bath_sensitivity`：Bethe 格子（$D = 2t$）・2D 正方格子上の解析的ヤコビアン多初期値 Levenberg–Marquardt 浴フィッティング（対話実行は $N_b \in \{2, 3, 4\}$ で 1 秒未満；$N_b \ge 6$ は `allow_large_bath=True` 指定時を除き拒否）により、半充填 Mott 金属–絶縁体クロスオーバー（$k_B T / D > 0.025$）および低温転移における浴サイズ $N_b$・周波数重み $1/\omega_n^p$・初期解依存性を定量監査し、未収束時は `phase_diagnosis = "unconverged_*"` と警告を明示します。
   - `run_bilayer_rung_cdmft` & `compare_bilayer_cdmft_and_clusters`：常伝導 2 サイト層間ダイマー Cellular DMFT（$N_c = 2$＋鏡映結合／反結合浴 $N_b \in \{2, 4\}$）。$U = 0$ 二層状態密度・$t = 0$ 16 状態孤立二量体・$t_\perp = J_\perp = 0$ での単一サイト ED-DMFT への機械精度還元を満たし、ED 限界を超える `2×2×2 + 浴` 熱計算や離散浴アーティファクトと分離できない少数浴 Nambu 超伝導秩序主張を `SolverRefusalError` で決定論的に拒否します。
 
 ---
@@ -84,3 +84,17 @@
 
 - **実測収束次数の監査（`EffectiveModel` / `LimitCertificate`）**：有限個の小クラスタ ED 残差から対数回帰指数 $p_{\mathrm{emp}}$ と演算子引き戻し誤差を評価する機構は、数学的な意味での収束証明ではなく**検証した有限サイズ・有限パラメータ範囲における経験的収束検証（実測収束次数の監査）**です（例：周期 Anderson $\to$ 近藤格子で $U_f / t = 48$ でも約 $10\%$ 残る近藤相関残差を明示警告）。
 - **イオンあたり規格化 CPT / RPA（`cluster_perturbation_susceptibility`）**：1 イオンあたりのモル帯磁率 $\boldsymbol{\chi}_0^{\mathrm{ion}}$ と整合するよう、クラスタ間結合行列 $\mathbf{J}_{\mathrm{cluster}}(\mathbf{q})$ をクラスタ内磁性イオン数 $N_{\mathrm{cluster}}$（`result.num_sites` から自動取得）で割る規格化（`bonds_normalization="per_cluster"`）を標準とし（8 サイト周期交替二量体鎖 ED と $10\text{–}60\text{ K}$ で相対誤差 $\le 0.12\%$ で一致）、Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を `ProjectionRefusalError` で拒否します。
+
+---
+
+## 7. 2D フラストレート磁化プラトー・OYA 整合監査と超格子 NMR 分裂（`plateaus.py`）
+
+- **二部分割 $U(1)_{S^z}$ Kronecker Lanczos と下側凸包 Legendre 変換（`solve_magnetization_plateaus`）**：
+  - `triangular_2d`（$C_6$ 対称かつ 3 副格子 $\mathbf{K} = (4\pi/3, 0)$ 整合な Bernu 傾斜トーラス `bernu_12` [$N = 12$]・`bernu_21` [$N = 21$] 対応）、`kagome_2d`（$N = 3 l_1 l_2$）、および `shastry_sutherland_2d`（ダイマー隣接配列 `(2d, 2d+1)`, $N = 4 l_1 l_2$）を実装し、XXZ 異方性と $U(1)_{S^z}$ を保存する面外 Dzyaloshinskii–Moriya 相互作用 $D_z$ に対応（独立な $2^N$ 密行列 ED と $T = 0$ 各セクター $E_0(S^z)$・有限温度 Boltzmann トレース $M(H, T)$ の双方で $< 10^{-14}$ 一致を確認）。
+  - 1 回の全セクター走査から下側凸包により臨界磁場 $(h_{c1}, h_{c2})$・プラトー幅 $\Delta h$・**1 次メタ磁性および独立局在マグノンによる巨視的磁化ジャンプ**（$\Delta S^z > 1$）を厳密構成します（$[H_0, S_{\mathrm{tot}}^z] \neq 0$ は `SectorConservationError` で拒否し、傾いた磁場・面内 DM 用に `scan_field_magnetization` を提供）。
+- **解析的固有状態検算と $\chi = 1$ Clifford 分離**：
+  - **カゴメ格子 $m / m_{\mathrm{sat}} = 7/9$ 局在マグノン六角形結晶** [Schulenburg et al., *PRL* **88**, 167207 (2002)]：$3\times 3$ 周期カゴメ（$N = 27$, 全空間 $2^{27} = 134{,}217{,}728$）において `verify_kagome_localized_magnon_crystal()` が非接触六角形上の 3 マグノン厳密固有状態（$E_0 = +4.5 J$, 固有状態残差 $1.5 \times 10^{-15}$, 分散 $\sigma_H^2 = 2.4 \times 10^{-30}$）を構成し、飽和磁場 $h_{\mathrm{sat}} = 3 J$ 直下の巨視的ジャンプ $\Delta(m / m_{\mathrm{sat}}) = 2/9$ を `1.07 s` で再現します。
+  - **Shastry–Sutherland 直交ダイマー一重項** [Shastry & Sutherland, *Physica B+C* **108**, 1069 (1981)]：ダイマー対間の必要十分消滅条件 $\lvert J_{u_1 u_2} - J_{u_1 v_2} - J_{v_1 u_2} + J_{v_1 v_2} \rvert = 0$ と厳密基底エネルギー $E_0 = -\frac{3}{8} J' N$（$N = 16$ で残差 $7.1 \times 10^{-15}$）を検証し、さらに 20 コセット Spin `CAMPS` が直交ダイマー一重項相を **$\chi = 1$（$S_{\max} = 0$）** へ分離することを実証しています（通常 `MPS` は $\chi = 2, S_{\max} = \ln 2$）。
+- **OYA 定理・クラスタ整合監査と超格子 NMR スペクトル接続（`audit_plateau_commensurability`, `simulate_plateau_nmr_spectrum`）**：
+  - Oshikawa–Yamanaka–Affleck 条件 $V_{\mathrm{mag}} (S - \langle S^z \rangle) \in \mathbb{Z}$ [Oshikawa, Yamanaka, Affleck, *PRL* **78**, 1984 (1997)] と周期境界超格子の整合性を事前監査し、不整合クラスタ（例：$\mathbf{K}$ 点を阻害する $4\times 4$ や $3\times 4$ 矩形三角トーラス）を警告します。
+  - プラトー上の局所磁気モーメント $\boldsymbol{\mu}_j = \mathbf{g}\langle \mathbf{S}_j \rangle$ を `NMRProbe`（`onsite`, `bond_midpoint`, `dimer_bridging`, または任意の転移超微細結合 `ligand_couplings`）へ直結し、三角 $1/3$ プラトーの `2:1`（`uud`）二峰性分裂や Shastry–Sutherland $1/2$ プラトーの ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$ 超格子線分裂を出力します（周期トーラスでの微小副格子対称性破れ磁場 `pinning_field` と未ピン留め並進対称平均の違いを出力に明記）。

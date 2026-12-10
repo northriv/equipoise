@@ -2,7 +2,10 @@
 
 **English** | [日本語](./README.ja.md) | [Interactive Explorers (GitHub Pages)](https://northriv.github.io/equipoise/) | [Physics & Validation](./docs/physics_validation.md) | [Benchmarks](./docs/benchmarks.md) | [References](./docs/references.md)
 
-**Equipoise** is a pure Python + NumPy laboratory (zero `scipy`/`sympy` runtime dependencies, MIT License; optional C++20 / `Eigen` / `kamestm` extension in [`cpp/`](./cpp/README.md)) for taking quantum spin ($S = 1/2, S = 1$), correlated fermionic, multilayer Hubbard, Kondo / heavy-fermion, quantum impurity, bosonic, and crystal-electric-field (CEF) models from declarative Hamiltonian construction and exact symmetry audits through multi-solver computation, finite-temperature dynamics, and experimental forward probes (NMR / ESR / ODMR) on a single laptop.
+**Equipoise** is a lightweight Python + NumPy experimental laboratory (zero `scipy`/`sympy` runtime dependencies, MIT License; with optional C++20 / NEON / `kamestm` kernels in [`cpp/`](./cpp/README.md)) enabling researchers, students, and LLM agents to take quantum spin ($S = 1/2$ and $S = 1$), correlated fermionic, multilayer (bilayer & trilayer) 2D Hubbard / Hubbard–Heisenberg superconductivity (intralayer $d_{x^2-y^2}$ vs interlayer singlet $s_\pm$ pairing, pressurized `La3Ni2O7` / `La4Ni3O10`-type $J_\perp$ exchange, and trilayer inner/outer self-doping), Kondo lattice / heavy-fermion (Doniach RKKY–Kondo competition & Periodic Anderson hybridization gap), magnetic/non-magnetic impurity (Single-Impurity Anderson / Kondo, lattice vacancy, and ED-DMFT / Bilayer Rung CDMFT), lattice bosonic (superfluid–Mott & bosonization), and crystal-electric-field (CEF+SOC to NMR / ESR / ODMR) models from Hamiltonian construction and exact symmetry diagnosis through multi-solver computation, mutual cross-validation, finite-temperature dynamics, and interactive visualization. Rather than competing on cluster-scale raw speed against dedicated HPC solvers, Equipoise is built around two core strengths: **Agentic AI affinity with deterministic scientific guardrails** and **single-laptop tractability (milliseconds to ~2 hours)**:
+
+- **Agent Affinity & Algebraic Guardrails (two-layer separation: verified solvers + notebook orchestration)**: From a declarative specification (`SpinModelSpec`), Equipoise builds the Pauli-string Hamiltonian, previews the exact operator formula, units, and potentially ambiguous conventions upfront (`hamiltonian_preview` / `assumption_checklist`), evaluates polynomial-time operator commutators and symmetries ($\lVert [H, W_p] \rVert_{\mathrm{HS}}$, 4-sublattice Klein duality, Kramers doublets), enforces registered solver guardrails (`SolverRefusalError`), cross-validates **ED ↔ CAMPS ↔ Free Majorana / Sign-Free Majorana QMC / Pauli Stabilizer / Finite-T Kubo & Sector Solvers** on the identical model, and emits a machine-checked `ValidationCertificate` (variational $\sigma_H^2 / P^2$ variance, statistical error, finite-size constraints, environment, and seed) alongside zero-CDN interactive HTML reports—usable identically via `stdio` MCP or serverless standalone CLI. Rather than letting an LLM write unchecked many-body solver kernels from scratch, MCP's KAME-style `execute_code` / `.ipynb` notebook layer executes host Python to orchestrate Equipoise's verified solvers, inspect live CoW `Snapshot` intermediate arrays (`provisional == True`), and run custom post-processing or plotting (scientific certification applies strictly to completed `provisional == False` solver outputs carrying a `ValidationCertificate`, and `execute_code` operates within the host Python trust boundary).
+- **Single-Laptop Tractability (milliseconds to a few hours)**: By switching representations where algebraic or gauge structure allows (see [Physics & Validation](./docs/physics_validation.md)) and disentangling stabilizer or orbital structure via verified `UnitaryFrame` circuits, interactive symmetry checks and small-cluster cross-validations (`P <= 18`) finish in **milliseconds to seconds**, while full production phase-diagram and finite-size scaling runs—such as `3,757`-voxel 3D phase diagrams (`99.3 min`), `36`-spin ($\dim = 2^{36}$) magnetic-field scans (`117.7 min`), and `864`-spin 56-replica 3D Majorana QMC (`103.9 min`)—complete in **minutes to ~2 hours on a standard laptop** (integrating uniform discrete Clifford group sampling and `1,000,000`-spin Toric Code closed-loop computational-basis Born pinning inside one codebase).
 
 ## Core Differentiators
 
@@ -14,26 +17,44 @@
 | **`EffectiveModel` & Empirical `LimitCertificate`** | Audits non-exact subspace reductions (`StageKind.SUBSPACE_PROJECTION`) with operator pullback dictionaries and **measured small-cluster exact-ED residuals**, paired with per-ion normalized CPT/RPA (`cluster_perturbation_susceptibility`) and 2nd-order Schrieffer–Wolff residual projection. |
 | **Microscopic-to-Observable Pipeline** | Connects $4f^n$ Stevens and $3d/4d/5d$ Fock CEF+SOC single-ion ED, 2-site Löwdin exchange downfolding, and multi-level CEF lattices (`LocalMultipletExpansion`) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR. |
 
-## Supported Model Families (15 Registered Families + CEF & Impurity/DMFT)
+## Supported Model Families (18 Registered Families + CEF & Impurity/DMFT)
 
 | Category | Model Families (`SpinModelSpec.family`) | Primary Representations & Diagnostics |
 | :--- | :--- | :--- |
-| **Topological & Frustrated $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain` | Pauli stabilizer (`P <= 4,096`; `10^6`-spin Toric loops), free Majorana (`P <= 10^5`), 56-replica Majorana QMC (`P <= 864`), 20-coset Spin CAMPS (`P <= 36`), $U(1)$ XXZ Lanczos & TLL CFT $\langle \mathbf{S}_R^2 \rangle$. |
+| **Topological & Frustrated $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d` | Pauli stabilizer (`P <= 4,096`; `10^6`-spin Toric loops), free Majorana (`P <= 10^5`), 56-replica Majorana QMC (`P <= 864`), 20-coset Spin CAMPS (`P <= 36`; $\chi = 1$ SS dimer disentangling), $U(1)_{S^z}$ convex-hull magnetization plateaus (`P <= 36`), OYA commensurability & superlattice NMR line splitting. |
 | **Correlated Fermions & Multilayer Hubbard** | `hubbard_1d`, `hubbard_2d` (2-leg ladder), `tv_chain_1d` (spinless), `multilayer_hubbard_2d` (bilayer $\mathrm{La_3Ni_2O_7}$ & trilayer $\mathrm{La_4Ni_3O_{10}}$ / cuprate) | Canonical $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ Kronecker Lanczos ED ($\dim \le 860{,}000$), 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS (`P <= 32`), 4-term Wick-subtracted site-disjoint $d_{x^2-y^2}$ vs. interlayer $s_\pm$ pairing, and 2-site Bilayer Rung CDMFT. |
 | **Quantum Impurity, Kondo & Heavy Fermions** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ continued-fraction & finite-$T$ Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$, Kondo screening cloud $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$, $(N_c, 2 S_{\mathrm{tot}}^z)$ ED, `(12, 4, 4)` Hybrid CAMPS, and single-band ED-DMFT (`run_ed_dmft`). |
 | **$S = 1$ SPT & Lattice Bosons ($d \ge 3$)** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | Analytical `aklt_exact` MPS, bipartite $U(1)$ sector ED, sparse FSA-MPO DMRG (`L <= 64`), string order $O_{\mathrm{str}}^z$, 1-RDM quasi-condensate $f_{\mathrm{cond}}$, Bethe-ansatz $K_{\mathrm{LL}}$, and Fock-cutoff audit. |
 
 ![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
 
-*Live interactive explorers ([GitHub Pages](https://northriv.github.io/equipoise/)):*
-[2D Kitaev Braiding & Toric Loops](https://northriv.github.io/equipoise/kitaev_explorer.html) ·
-[Majorana QMC, Thermal Hall & $S(\mathbf{q},\omega)$](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html) ·
-[2D Honeycomb QMC Scaling](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html) ·
-[3D Hyperhoneycomb Transition](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html) ·
-[3D $(J, K, h_{[111]})$ Phase Domes](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html) ·
-[Haldane / TLL / Kondo $\langle \mathbf{S}^2(R) \rangle$ & $A_f(\omega)$](https://northriv.github.io/equipoise/haldane_tll_kondo_s2_explorer.html) ·
-[Kondo Doniach & Periodic Anderson](https://northriv.github.io/equipoise/kondo_doniach_pam_explorer.html) ·
-[Multilayer 2D Hubbard $s_\pm$ / $d$-Wave](https://northriv.github.io/equipoise/multilayer_hubbard_sc_explorer.html)
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_explorer.html) ([source `./docs/kitaev_explorer.html`](./docs/kitaev_explorer.html)) — 4-vortex Kato non-Abelian braiding, chiral edge vacancy detour & Toric Code loop Born pinning*
+
+![Kitaev Honeycomb Majorana QMC Thermodynamics, Half-Integer Thermal Hall & Dynamical Spin Structure Factor](./docs/kitaev_thermodynamics_sqw.png)
+
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html) ([source `./docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html)) — Majorana QMC fractionalized entropy, half-integer thermal Hall conductance & dynamical spin structure factor*
+
+![2D Kitaev Honeycomb Finite-Temperature Crossover Convergence & Finite-Size Scaling](./docs/honeycomb_2d_qmc.png)
+
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html) ([source `./docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html)) — 2D honeycomb Majorana QMC finite-size scaling (`8²`–`16²`, 56 temperature replicas)*
+
+![3D Hyperhoneycomb (10,3)b Finite-Temperature Topological Phase Transition & Finite-Size Scaling](./docs/hyperhoneycomb_3d_qmc.png)
+
+*Interactive viewer: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html) ([source `./docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html)) — 3D hyperhoneycomb `(10,3)b` loop-proliferation phase transition scaling (`3³`–`6³`, `P <= 864`)*
+
+![[111]-Field Antiferromagnetic Kitaev Honeycomb CAMPS Entanglement Decomposition & Phase Diagram](./docs/kitaev_magnetic_field_camps.png?v=2)
+
+![Magnetic-Field Response of Antiferromagnetic J-K-Gamma-J3 Honeycomb Models: 7-Metric CAMPS Validation, Gap Softening & 30/32-Spin Cylinders](./docs/kitaev_jkgamma_magnetic_response.png)
+
+![Orthogonal 3D (J, K, h_[111]) Phase Diagram of the Spin-1/2 Kitaev-Heisenberg Honeycomb Model, Klein Duality & 32-Spin CAMPS Cross-Sections](./docs/kitaev_jkh_3d_phase_diagram.png)
+
+*Interactive 3D phase diagram: [**Live 3D Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html) ([source `./docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html)) — rotatable orthogonal 3D `(J, K, h_[111])` phase domes, `h_[111] / K / J` cross-section slices & `4×4` (`2^32` CAMPS) overlay*
+
+*Interactive $\langle \mathbf{S}^2(R) \rangle$ & impurity spectral viewer: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/haldane_tll_kondo_s2_explorer.html) ([source `./docs/haldane_tll_kondo_s2_explorer.html`](./docs/haldane_tll_kondo_s2_explorer.html)) — AKLT/Haldane SPT bounded block-spin variance, vacancy-nucleated $S = 1/2$ edge moments, 1D TLL CFT chord-logarithm growth, Kondo singlet screening cloud $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$ & impurity retarded spectral density $A_f(\omega)$ explorer*
+
+*Interactive Kondo lattice & Periodic Anderson heavy-fermion viewer: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kondo_doniach_pam_explorer.html) ([source `./docs/kondo_doniach_pam_explorer.html`](./docs/kondo_doniach_pam_explorer.html)) — 4-tab explorer covering half-filled Doniach RKKY $\leftrightarrow$ Kondo-insulator crossover, doped Tsunetsugu–Sigrist–Ueda kinetic ferromagnetism, Periodic Anderson orbital-resolved spectral hybridization gap $A_c(\omega), A_f(\omega)$ & Schrieffer–Wolff convergence, and bond-selective `(12, 4, 4)` Hybrid CAMPS*
+
+*Interactive Multilayer 2D Hubbard superconductivity viewer (bilayer $s_\pm$ vs $d_{x^2-y^2}$, $\mathrm{La_3Ni_2O_7}$ $J_\perp$, and trilayer OP/IP self-doping): [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/multilayer_hubbard_sc_explorer.html) ([source `./docs/multilayer_hubbard_sc_explorer.html`](./docs/multilayer_hubbard_sc_explorer.html)) — 4-tab explorer covering 4-point Wick-subtracted site-disjoint bilayer $t_\perp / t$ pairing domes & interband $P_{BA}^{\mathrm{conn}} \lt 0$, $\mathrm{La_3Ni_2O_7}$ `3×2×2` $J_\perp / t$ crossover, `2×2×3` trilayer inner/outer plane self-doping & mirror symmetry, and vertical-rung 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS up to `4×2×2` (`P = 32`)*
 
 ## Solver & Finite-Temperature Selection Guide
 
@@ -46,7 +67,8 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | Frustrated small clusters (`P <= 18`, Spin-1 `L <= 9`, $d_{\mathrm{keep}}^N \le 65{,}536$) | `run_ftlm_thermodynamics` / `exact_lehmann_dynamical_spin_correlations` | Imaginary-time Kubo $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$ avoids false $1/T$ equal-time variance divergence when $[H, \mathcal{M}_\alpha] \neq 0$. |
 | 1D chains, width-2/3 2D cylinders (`P = 20..32+`), & multi-level CEF ($d_{\mathrm{keep}}^N > 65{,}536$) | `run_purification_thermodynamics` (intermediate/high $T$) or `run_metts_thermodynamics` (low $T$) | Purification has zero MC sampling noise (with deterministic SVD/Trotter/TDVP errors); METTS uses runtime-verified MUB / orthonormal collapse + CRN Kubo $\chi_{\alpha\beta}$ with block-Jackknife errors. |
 | Real-time $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & tensorial Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel ancilla-backwards TFD $\mathcal{L} = H \otimes I - I \otimes H^*$ (3 trajectories/source, strict `chi_dyn` cap; finite-$(t_{\max}, \eta)$ windowing). |
-| Finite-$T$ quantum impurity, single-band Mott transition & bilayer dimer correlations | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | Broadening-free Matsubara $G(i\omega_n), \Sigma(i\omega_n)$ + bath-sensitivity audits (`audit_ed_dmft_bath_sensitivity`); refuses `2×2×2 + bath` thermal ED & small-bath broken-symmetry Nambu claims. |
+| Frustrated 2D magnetization plateaus ($1/3, 5/9, 7/9$, SS triplons) & high-field NMR | `solve_magnetization_plateaus` / `simulate_plateau_nmr_spectrum` / `scan_field_magnetization` | Single-pass $U(1)_{S^z}$ lower convex hull (`SectorConservationError` if $[H_0, S^z] \neq 0$), OYA + cluster-tiling audit (`audit_plateau_commensurability`), & `NMRProbe` superlattice splitting (`2:1` `uud`, ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$). |
+| Finite-$T$ quantum impurity, single-band Mott crossover/transition & bilayer dimer correlations | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | Broadening-free Matsubara $G(i\omega_n), \Sigma(i\omega_n)$ + bath-sensitivity audits (`N_b in {2..4}` interactive; flags `unconverged_*`); refuses `2×2×2 + bath` thermal ED & small-bath broken-symmetry Nambu claims. |
 | Weakly coupled ions/dimers above $T_c$ ($H = H_0 + V_{\mathrm{inter}}$) | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | Per-ion normalized CPT/RPA (`bonds_normalization="per_cluster"`); refuses Stoner instabilities $\lambda_{\max}(T) \ge 1$. |
 
 ## Representative Benchmarks
@@ -62,7 +84,8 @@ Full 21-row payload, memory, and timing tables (Python + NumPy vs. C++20 / NEON 
 | Spin-1 SPT & Extended Bosons | `14`–`64` sites ($d = 3, n_{\max}+1$) | `L = 14` PBC Haldane gap (`4.65 s`), `L = 20` Bethe-ansatz $K_{\mathrm{LL}}$ & $U/t$ DMRG scan |
 | Finite-Temperature Purification & METTS | `32` sites (1D) / `24` spins (`4×3` cyl.) | `L = 32` $U(1)$ Purification (`2.91 s`), `5×2` Kubo $\chi(T)$ (`6.04 s`), general-$d$ CEF METTS |
 | $3\times 3$ Real-Time Dynamics & NMR $1/T_1$ | `6`–`12` sites ($d \ge 2$) | Barthel off-diagonal DM/CEF $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & SI-calibrated Moriya $1/T_1(T)$ (`2.26 s`) |
-| Fermion Sectors, Finite-$T$ SIAM & DMFT | `N_orb = 2..6` (`N_b = 2..4`) | Exact multi-sector $G(i\omega_n; T)$, Bethe Mott transition (`~0.25 s`) & 2-site Bilayer Rung CDMFT (`~0.9 s`) |
+| Frustrated 2D Magnetization Plateaus & NMR | `12`–`36` spins (`bernu_12`, `3×3` Kagome `P=27`, `2×2` SS) | Triangular $1/3$ `uud` (`2:1` ${}^{59}\mathrm{Co}$ NMR, `0.34 s`), Kagome $7/9$ magnon crystal & $\Delta m = 2/9$ jump (`1.07 s`), SS $\chi = 1$ CAMPS & ${}^{11}\mathrm{B}$ splitting (`1.31 s`) |
+| Fermion Sectors, Finite-$T$ SIAM & DMFT | `N_orb = 2..5` (`N_b = 2..4` interactive) | Exact multi-sector $G(i\omega_n; T)$, Bethe Mott metal–insulator crossover (`~0.25 s`) & 2-site Bilayer Rung CDMFT (`~0.9 s`) |
 
 ## Installation & Quickstart
 
@@ -93,10 +116,16 @@ pipe = eq.run_downfolding_pipeline([
     {"stage": "observe", "temperatures_K": [5.0, 20.0, 100.0], "nmr": {"isotope": "35Cl", "hyperfine_T_per_muB": 1.2}},
 ])
 
-# 3. Conserved-sector finite-T Green's function & single-band Bethe ED-DMFT Mott transition
+# 3. Conserved-sector finite-T Green's function & single-band Bethe ED-DMFT Mott crossover (k_B T / D ~ 0.05)
 dmft_fl = eq.run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.2, lattice="bethe", n_bath=4)
 dmft_mi = eq.run_ed_dmft(U_meV=7.2, t_meV=1.0, temperature_K=1.2, lattice="bethe", n_bath=4, initial_guess="insulating")
 assert dmft_fl.quasiparticle_weight_z > 0.60 and dmft_mi.quasiparticle_weight_z < 0.06
+
+# 4. Frustrated 2D magnetization plateaus (U(1)_Sz convex hull + OYA audit + 2:1 uud 59Co NMR splitting)
+sp_tri = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0, Jz=1.2)
+plat = eq.solve_magnetization_plateaus(sp_tri)
+nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
+assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1 (8 up : 4 down) bimodal uud splitting
 ```
 
 ## CLI & Agentic MCP Server (`Snapshot` CoW Telemetry)
@@ -127,3 +156,7 @@ Detailed derivations and validations are provided in [`docs/physics_validation.m
 - **Detailed Documentation**: [`docs/physics_validation.md`](./docs/physics_validation.md) ([日本語](./docs/physics_validation.ja.md)) · [`docs/benchmarks.md`](./docs/benchmarks.md) · [`docs/references.md`](./docs/references.md) · [`cpp/README.md`](./cpp/README.md) · [`plugins/equipoise-spin-lab/README.md`](./plugins/equipoise-spin-lab/README.md)
 - **Origin & Making-Of**: Built through repeated rounds of adversarial collaboration between **Gemini 4 Carbon** (mathematical design and implementation) and **Opus 5.0/5.5** and **Fable 5.2** (independent critique via executable Python counterexamples, exhaustive enumeration, independent exact-diagonalization cross-checks, and literature verification).
 - **License**: Core Python package (`src/equipoise/`, `tests/`, `examples/`) under [MIT License](./LICENSE); optional `cpp/` extension bundling `kamestm` / `kamepoolalloc` under `MIT AND (Apache-2.0 OR GPL-2.0-or-later)` ([`cpp/LICENSE`](./cpp/LICENSE)).
+
+---
+
+*This README was generated by Gemini 4 Carbon.*

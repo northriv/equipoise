@@ -72,6 +72,11 @@ from .multilayer_hubbard import (
     MultilayerHubbardModel,
     run_multilayer_hubbard_camps,
 )
+from .plateaus import (
+    FrustratedSpin2DModel,
+    MAX_PLATEAU_SECTOR_ED_DIM,
+    audit_plateau_commensurability,
+)
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
     JKGammaJ3Honeycomb,
@@ -175,6 +180,19 @@ MODEL_ALIASES: Dict[str, str] = {
     "bilayer_hubbard_2d": "multilayer_hubbard_2d",
     "trilayer_hubbard": "multilayer_hubbard_2d",
     "trilayer_hubbard_2d": "multilayer_hubbard_2d",
+    "triangular": "triangular_2d",
+    "triangular_2d": "triangular_2d",
+    "triangular_heisenberg": "triangular_2d",
+    "triangular_xxz": "triangular_2d",
+    "kagome": "kagome_2d",
+    "kagome_2d": "kagome_2d",
+    "kagome_heisenberg": "kagome_2d",
+    "kagome_xxz": "kagome_2d",
+    "shastry_sutherland": "shastry_sutherland_2d",
+    "shastry_sutherland_2d": "shastry_sutherland_2d",
+    "ss_2d": "shastry_sutherland_2d",
+    "orthogonal_dimer": "shastry_sutherland_2d",
+    "srcu2bo32": "shastry_sutherland_2d",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -389,6 +407,42 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "mps (Jordan-Wigner 2-site DMRG baseline)",
             ],
         },
+        {
+            "family": "triangular_2d",
+            "aliases": ["triangular", "triangular_heisenberg", "triangular_xxz"],
+            "geometry": "2D Triangular Spin-1/2 lattice (l1 x l2 Bravais mesh or C_6 tilted 'bernu_12' [N=12] / 'bernu_21' [N=21] tori)",
+            "hamiltonian": "H = sum_<ij> [ J (S_i^x S_j^x + S_i^y S_j^y) + Jz S_i^z S_j^z + D.(S_i x S_j) ] - mu_B sum_i B.(g S_i)",
+            "spin_convention": "S^alpha = sigma^alpha / 2; quantum zero-point fluctuations stabilize the 3-sublattice K=(4*pi/3,0) m/m_sat = 1/3 (uud) plateau (2:1 NMR splitting)",
+            "native_solvers": [
+                "ed (bipartite U(1)_Sz Kronecker Lanczos up to N <= 22 across all sectors or high-field sectors up to N <= 36; full-space Lanczos P <= 18 when U(1) broken)",
+                "solve_magnetization_plateaus (single-pass U(1)_Sz lower convex hull M(H, T), OYA commensurability audit & NMR superlattice splitting)",
+                "camps / mps (2D snake-ordered Spin CAMPS / DMRG up to P <= 64)",
+            ],
+        },
+        {
+            "family": "kagome_2d",
+            "aliases": ["kagome", "kagome_heisenberg", "kagome_xxz"],
+            "geometry": "2D Kagome corner-sharing triangle lattice (l1 x l2 unit cells, 3 sites & 1 hexagon per cell, P = 3*l1*l2)",
+            "hamiltonian": "H = sum_<ij> [ J (S_i^x S_j^x + S_i^y S_j^y) + Jz S_i^z S_j^z + D.(S_i x S_j) ] - mu_B sum_i B.(g S_i)",
+            "spin_convention": "S^alpha = sigma^alpha / 2; hosts m/m_sat = 1/3, 5/9, 7/9 plateaus and exact localized-magnon hexagon crystal (Delta m = 2/9 jump at h_sat = 2*Jz + J)",
+            "native_solvers": [
+                "ed (bipartite U(1)_Sz Kronecker Lanczos for P <= 21 full sectors & high-field sectors m >= 5/9, 7/9 up to P = 36)",
+                "solve_magnetization_plateaus (exact U(1)_Sz Legendre convex hull + Schulenburg-Richter-Honecker zero-variance magnon-crystal certificate)",
+                "camps / mps (Spin CAMPS / DMRG up to P <= 64)",
+            ],
+        },
+        {
+            "family": "shastry_sutherland_2d",
+            "aliases": ["shastry_sutherland", "ss_2d", "orthogonal_dimer", "srcu2bo32"],
+            "geometry": "2D Shastry-Sutherland orthogonal-dimer lattice (l1 x l2 4-spin cells = (2*l1)x(2*l2) square sites, P = 4*l1*l2, 2*l1*l2 orthogonal dimers)",
+            "hamiltonian": "H = J' sum_{<ij>_dimer} S_i.S_j + J sum_{<ij>_square} S_i.S_j + sum D.(S_i x S_j) - mu_B sum_i B.(g S_i)",
+            "spin_convention": "Ordered dimer-by-dimer (2d, 2d+1): exact zero-variance dimer-singlet product ground state E_0 = -(3/8) J' P for J/J' < 0.675 (disentangled to chi = 1 in CAMPS) + triplon plateaus & 63Cu/11B NMR splitting",
+            "native_solvers": [
+                "ed (bipartite U(1)_Sz Kronecker Lanczos + exact dimer-singlet eigenstate residual verification)",
+                "solve_magnetization_plateaus (exact U(1)_Sz Legendre convex hull + OYA supercell audit + Cu/11B NMR internal-field spectrum)",
+                "camps / mps (dimer-adjacent 20-coset Spin CAMPS disentangling orthogonal dimer singlets to chi = 1, P <= 64)",
+            ],
+        },
     ]
 
 
@@ -482,6 +536,12 @@ class SpinModelSpec:
     V_intra: float = 0.0
     delta_eps_inner: float = 0.0
     layer_potentials: Tuple[float, ...] | None = None
+    # Frustrated 2D magnetization-plateau lattice parameters (triangular_2d, kagome_2d, shastry_sutherland_2d)
+    J_prime: float | None = None
+    Jz_prime: float | None = None
+    cluster_preset: str | None = None
+    pinning_field: float = 0.0
+    pinning_sublattice: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -546,6 +606,11 @@ class SpinModelSpec:
         self.delta_eps_inner = float(self.delta_eps_inner)
         if self.layer_potentials is not None:
             self.layer_potentials = tuple(float(x) for x in self.layer_potentials)
+        self.J_prime = None if self.J_prime is None else float(self.J_prime)
+        self.Jz_prime = None if self.Jz_prime is None else float(self.Jz_prime)
+        self.cluster_preset = None if self.cluster_preset is None else str(self.cluster_preset).strip().lower()
+        self.pinning_field = float(self.pinning_field)
+        self.pinning_sublattice = int(self.pinning_sublattice)
         if self.B_cubic is not None:
             self.B_cubic = (float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2]))
         if self.B_cryst is not None:
@@ -584,6 +649,55 @@ class SpinModelSpec:
     @property
     def is_multilayer_hubbard(self) -> bool:
         return self.family == "multilayer_hubbard_2d"
+
+    @property
+    def is_frustrated_2d_spin(self) -> bool:
+        return self.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d")
+
+    def resolved_frustrated_2d_couplings(self) -> Tuple[float, float, float, float]:
+        exp = set(self.metadata.get("explicit_keys", []))
+        if self.family == "shastry_sutherland_2d":
+            jp = 1.0 if self.J_prime is None else float(self.J_prime)
+            jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
+            j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 0.5
+            jz_val = j_val if self.Jz is None else float(self.Jz)
+            return j_val, jz_val, jp, jzp
+        j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 1.0
+        jz_val = j_val if self.Jz is None else float(self.Jz)
+        jp = 0.0 if self.J_prime is None else float(self.J_prime)
+        jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
+        return j_val, jz_val, jp, jzp
+
+    def resolved_frustrated_2d_dims(self) -> Tuple[int, int]:
+        if "explicit_keys" in self.metadata and self.family in ("kagome_2d", "shastry_sutherland_2d"):
+            exp = set(self.metadata.get("explicit_keys", []))
+            l1_r = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
+            l2_r = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
+            return l1_r, l2_r
+        return int(self.l1), int(self.l2)
+
+    def to_frustrated_2d_model(self) -> FrustratedSpin2DModel:
+        l1_r, l2_r = self.resolved_frustrated_2d_dims()
+        j_val, jz_val, jp, jzp = self.resolved_frustrated_2d_couplings()
+        return FrustratedSpin2DModel(
+            self.family,
+            l1=l1_r,
+            l2=l2_r,
+            bc_x=self.bc_x,
+            bc_y=self.bc_y,
+            cluster_preset=self.cluster_preset,
+            J=j_val,
+            Jz=jz_val,
+            J_prime=jp,
+            Jz_prime=jzp,
+            Dm=self.Dm,
+            B_field=self.resolved_b_cubic(),
+            g_tensor=self.resolved_g_tensor(),
+            mu_b=self.mu_b,
+            vacancy_sites=self.vacancy_sites,
+            pinning_field=self.pinning_field,
+            pinning_sublattice=self.pinning_sublattice,
+        )
 
     def resolved_multilayer_dims(self) -> Tuple[int, int, int]:
         nl = int(self.n_layers) if self.n_layers is not None else max(2, int(self.l3))
@@ -793,6 +907,8 @@ class SpinModelSpec:
             return self.resolved_n_sites()
         if self.family == "hyperhoneycomb_3d":
             return 4 * self.l1 * self.l2 * self.l3
+        if self.is_frustrated_2d_spin:
+            return self.to_frustrated_2d_model().n_sites
         return 2 * self.l1 * self.l2
 
     def resolved_b_cubic(self) -> Tuple[float, float, float]:
@@ -994,6 +1110,22 @@ class SpinModelSpec:
             if b_mag > 1e-15:
                 s += f" - sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).S_i"
             return s + "   [S = sigma/2]"
+        if self.is_frustrated_2d_spin:
+            fm2 = self.to_frustrated_2d_model()
+            if self.family == "shastry_sutherland_2d":
+                s = (
+                    f"H = sum_<ij>_dimer [ {fm2.J_prime:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz_prime:+.4f} S_i^z S_j^z ]"
+                    f" + sum_<ij>_square [ {fm2.J:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz:+.4f} S_i^z S_j^z ]"
+                )
+            else:
+                s = f"H = sum_<ij> [ {fm2.J:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz:+.4f} S_i^z S_j^z ]"
+                if abs(fm2.J_prime) > 1e-15 or abs(fm2.Jz_prime) > 1e-15:
+                    s += f" + sum_<<ij>> [ {fm2.J_prime:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz_prime:+.4f} S_i^z S_j^z ]"
+            if any(abs(d) > 1e-15 for d in fm2.Dm):
+                s += f" + sum_<ij> ({fm2.Dm[0]:+.4f},{fm2.Dm[1]:+.4f},{fm2.Dm[2]:+.4f}).(S_i x S_j)"
+            if b_mag > 1e-15:
+                s += f" - {fm2.mu_b:.4f} sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).(g S_i)"
+            return f"{s}   [{fm2.geometry_tag}, P={fm2.n_sites}, bc=({fm2.bc_x},{fm2.bc_y}), S = sigma/2]"
         kx, ky, kz = self.resolved_kitaev_couplings()
         return f"H = sum_<ij>_gamma ({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma   [3D (10,3)b hyperhoneycomb, S = sigma/2]"
 
@@ -1182,6 +1314,25 @@ class SpinModelSpec:
                 }
             )
             return items
+        if self.is_frustrated_2d_spin:
+            fm2 = self.to_frustrated_2d_model()
+            items.append(
+                {
+                    "parameter": "Frustrated 2D exchange couplings, U(1)_Sz conservation & plateau commensurability",
+                    "resolved_value": (
+                        f"{fm2.geometry_tag} (P = {fm2.n_sites}, bc = ({fm2.bc_x}, {fm2.bc_y})), "
+                        f"J_xy = {fm2.J:+.4f}, J_z = {fm2.Jz:+.4f}, J'_xy = {fm2.J_prime:+.4f}, J'_z = {fm2.Jz_prime:+.4f}, "
+                        f"Dm = {list(fm2.Dm)}, U(1)_Sz conserved = {fm2.u1_sz_conserved}"
+                    ),
+                    "explicitly_specified": bool({"J", "Jz", "J_prime", "Jz_prime", "Dm", "cluster_preset"} & exp),
+                    "confirm_if_ambiguous": (
+                        "Confirm J / J' ratio on shastry_sutherland_2d (dimer singlet for J/J' < 0.675; SrCu2(BO3)2 has J/J' ~ 0.63) "
+                        if self.family == "shastry_sutherland_2d"
+                        else "Confirm cluster commensurability with target plateau (e.g. 3-sublattice sqrt(3)xsqrt(3) K-point requires periodic lengths divisible by 3 or cluster_preset='bernu_12'/'bernu_21')."
+                    ),
+                }
+            )
+            return items
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
             kx, ky, kz = self.resolved_kitaev_couplings()
             items.append(
@@ -1288,6 +1439,11 @@ class SpinModelSpec:
                 if self.is_multilayer_hubbard
                 else (list(self.layer_potentials) if self.layer_potentials is not None else None)
             ),
+            "J_prime": self.J_prime,
+            "Jz_prime": self.Jz_prime,
+            "cluster_preset": self.cluster_preset,
+            "pinning_field": self.pinning_field,
+            "pinning_sublattice": self.pinning_sublattice,
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -1306,6 +1462,7 @@ class SpinModelSpec:
             "V_hyb", "eps_f", "U_bath", "hz_imp", "vacancy_sites", "impurity_site", "V_imp",
             "J_K", "J_H", "U_c", "t_f", "two_sz", "spectral_eta",
             "n_layers", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "layer_potentials",
+            "J_prime", "Jz_prime", "cluster_preset", "pinning_field", "pinning_sublattice",
             "metadata",
         }
         kw: Dict[str, Any] = {}
@@ -1359,6 +1516,7 @@ class SpinModelSpec:
             "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
             "J_K", "J_H", "U_c", "t_f",
             "J_perp", "V_perp", "V_intra", "delta_eps_inner",
+            "J_prime", "Jz_prime", "pinning_field",
         ):
             if p == "delta_eps_inner":
                 d["layer_potentials"] = None
@@ -1751,6 +1909,10 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         _, h_tab = im.build_pauli_hamiltonian(penalty_weight=0.0)
         empty_p = PauliSumTable.from_terms(im.P, [])
         return h_tab, empty_p, im
+
+    if spec.is_frustrated_2d_spin:
+        fm2 = spec.to_frustrated_2d_model()
+        return fm2.hamiltonian_pauli_table(), fm2.plaquette_pauli_table(), fm2
 
     if fam == "spin1_haldane_chain":
         raise ValueError(
@@ -2422,6 +2584,22 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
             geometry_warnings.append(
                 "Odd periodic circumference frustrates 4-sublattice Zigzag/Stripy unit cells; use even periodic lengths (e.g. 4x2 or 4x4) for exact Klein-duality parity."
             )
+    if spec.is_frustrated_2d_spin:
+        fm2_ana = spec.to_frustrated_2d_model()
+        if fm2_ana.has_periodic_wrap_multiedges:
+            geometry_warnings.append(
+                f"Periodic axis on {fm2_ana.geometry_tag} is < 3 sites long and folds nearest-neighbor bonds onto the same site pair (multi-edges); use periodic lengths >= 3 for quantitative plateau widths."
+            )
+        if spec.family in ("triangular_2d", "kagome_2d") and not fm2_ana.is_k_point_three_sublattice_commensurate():
+            geometry_warnings.append(
+                f"Cluster {fm2_ana.geometry_tag} (bc=({fm2_ana.bc_x},{fm2_ana.bc_y})) frustrates 3-sublattice sqrt(3)xsqrt(3) K=(4*pi/3,0) plateau states (e.g. triangular 1/3 uud or kagome 5/9, 7/9 magnon crystals); use periodic lengths divisible by 3 or cluster_preset='bernu_12'/'bernu_21'."
+            )
+        if spec.family == "shastry_sutherland_2d":
+            oya_1_3 = audit_plateau_commensurability(fm2_ana, (1, 3))
+            if not oya_1_3["commensurate_on_cluster"]:
+                geometry_warnings.append(
+                    f"Cluster {fm2_ana.geometry_tag} accommodates m/m_sat = 0 and 1/2 (and 1/4 if l1*l2 is even), while the m/m_sat = 1/3 triplon supercell (k_SSB = 3) requires l1*l2 divisible by 3 (e.g. l1=3, l2=2 -> P=24)."
+                )
 
     # Algebraic solver eligibility predicates
     pure_kitaev_bilinear = (
@@ -2489,7 +2667,26 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                     else (
                         bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
                         if spec.is_fermionic
-                            else bool(p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20 and spec.Dm == (0.0, 0.0, 0.0) and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14 and abs(b_cub[0]) < 1e-14 and abs(b_cub[1]) < 1e-14))
+                            else bool(
+                                p <= 18
+                                or (
+                                    spec.is_frustrated_2d_spin
+                                    and spec.to_frustrated_2d_model().u1_sz_conserved
+                                    and math.comb(
+                                        spec.P - len(spec.vacancy_sites),
+                                        (spec.P - len(spec.vacancy_sites)) // 2,
+                                    )
+                                    <= MAX_PLATEAU_SECTOR_ED_DIM
+                                )
+                                or (
+                                    spec.family == "heisenberg_xyz_chain"
+                                    and p <= 20
+                                    and spec.Dm == (0.0, 0.0, 0.0)
+                                    and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14
+                                    and abs(b_cub[0]) < 1e-14
+                                    and abs(b_cub[1]) < 1e-14
+                                )
+                            )
                         )
                     )
                 )
@@ -2531,8 +2728,20 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
                                 if spec.is_fermionic
                                 else (
                                     f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
-                                    if (p <= 18 or (spec.family == "heisenberg_xyz_chain" and p <= 20))
-                                    else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18)."
+                                    if (
+                                        p <= 18
+                                        or (spec.family == "heisenberg_xyz_chain" and p <= 20)
+                                        or (
+                                            spec.is_frustrated_2d_spin
+                                            and spec.to_frustrated_2d_model().u1_sz_conserved
+                                            and math.comb(
+                                                spec.P - len(spec.vacancy_sites),
+                                                (spec.P - len(spec.vacancy_sites)) // 2,
+                                            )
+                                            <= MAX_PLATEAU_SECTOR_ED_DIM
+                                        )
+                                    )
+                                    else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
                                 )
                             )
                         )
@@ -3082,6 +3291,17 @@ def _run_experiment_impl(
                 "mean_flux": 1.0,
                 "elapsed_s": time.perf_counter() - t0,
             }
+        elif isinstance(native, FrustratedSpin2DModel) and native.u1_sz_conserved:
+            backend_used = "python_bipartite_u1_sz_kronecker_lanczos"
+            obs = _clean_json_scalars(native.exact_ground_ed_across_sectors(compute_gap=compute_gap, seed=seed))
+            if native.family == "shastry_sutherland_2d" and abs(float(native.eff_field[2])) <= 1.0e-15:
+                ss_chk = native.verify_shastry_sutherland_dimer_singlet_eigenstate()
+                cross_checks["shastry_sutherland_dimer_singlet_energy_per_spin"] = round(
+                    float(ss_chk["analytic_dimer_energy_per_spin"]), 12
+                )
+                cross_checks["shastry_sutherland_dimer_eigenstate_residual_norm"] = ss_chk.get(
+                    "numerical_eigenstate_residual_norm"
+                )
         elif isinstance(native, JKGammaJ3Honeycomb):
             e0 = native.zero_field_majorana_ground_energy()
             obs = {
@@ -3312,6 +3532,17 @@ def _run_experiment_impl(
                 backend_used = "python_sector_lanczos"
                 obs = _clean_json_scalars(
                     native.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
+                )
+        elif isinstance(native, FrustratedSpin2DModel) and native.u1_sz_conserved:
+            backend_used = "python_bipartite_u1_sz_kronecker_lanczos"
+            obs = _clean_json_scalars(native.exact_ground_ed_across_sectors(compute_gap=compute_gap, seed=seed))
+            if native.family == "shastry_sutherland_2d" and abs(float(native.eff_field[2])) <= 1.0e-15:
+                ss_chk = native.verify_shastry_sutherland_dimer_singlet_eigenstate()
+                cross_checks["shastry_sutherland_dimer_singlet_energy_per_spin"] = round(
+                    float(ss_chk["analytic_dimer_energy_per_spin"]), 12
+                )
+                cross_checks["shastry_sutherland_dimer_eigenstate_residual_norm"] = ss_chk.get(
+                    "numerical_eigenstate_residual_norm"
                 )
         elif isinstance(native, JKGammaJ3Honeycomb):
             if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
@@ -3704,11 +3935,19 @@ def _run_experiment_impl(
                 if (compute_magic and p <= 10)
                 else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=seed + 3333) if compute_magic else float("nan"))
             )
+            # Evaluate single-site spin expectations <S_q^alpha> = 0.5 * <sigma_q^alpha>
+            single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(p) for ax_c in ("x", "y", "z")]
+            single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(p, single_terms)).reshape(p, 3)
             obs = _clean_json_scalars(
                 {
                     "energy": e0,
                     "energy_per_spin": e0 / p,
                     "energy_variance": var_v,
+                    "mx": float(np.mean(single_vals[:, 0])),
+                    "my": float(np.mean(single_vals[:, 1])),
+                    "mz": float(np.mean(single_vals[:, 2])),
+                    "magnetization_m_over_msat": 2.0 * float(np.mean(single_vals[:, 2])),
+                    "local_sz": single_vals[:, 2].tolist(),
                     "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
                     "mps_max_entropy": float(best_r["mps_max_entropy"]),
                     "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
