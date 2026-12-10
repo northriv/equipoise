@@ -305,9 +305,12 @@ from .spin_ice import (
     PYROCHLORE_EASY_AXES,
     SPIN_ICE_MATERIAL_PRESETS,
     PyrochloreSpinIceModel,
+    build_ewald_dipolar_field_tensor_T,
     build_ewald_dipolar_matrix_K,
+    build_pyrochlore_oxygen_sites,
     render_lswt_spin_ice_html,
     scan_kagome_ice_111_field,
+    simulate_spin_ice_17o_nmr,
 )
 from .effective_models import (
     ClusterPerturbationResult,
@@ -586,7 +589,10 @@ __all__ = [
     "PYROCHLORE_EASY_AXES",
     "SPIN_ICE_MATERIAL_PRESETS",
     "build_ewald_dipolar_matrix_K",
+    "build_ewald_dipolar_field_tensor_T",
+    "build_pyrochlore_oxygen_sites",
     "PyrochloreSpinIceModel",
     "scan_kagome_ice_111_field",
+    "simulate_spin_ice_17o_nmr",
     "render_lswt_spin_ice_html",
 ]

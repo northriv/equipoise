@@ -8,7 +8,14 @@ import unittest
 import numpy as np
 
 from equipoise.lab import SpinModelSpec, run_experiment
-from equipoise.spin_ice import PyrochloreSpinIceModel, render_lswt_spin_ice_html, scan_kagome_ice_111_field
+from equipoise.spin_ice import (
+    PyrochloreSpinIceModel,
+    build_ewald_dipolar_field_tensor_T,
+    build_pyrochlore_oxygen_sites,
+    render_lswt_spin_ice_html,
+    scan_kagome_ice_111_field,
+    simulate_spin_ice_17o_nmr,
+)
 from equipoise.stm import _cpp
 
 
@@ -187,6 +194,80 @@ class TestPyrochloreSpinIceDeterministicCMC(unittest.TestCase):
         )
         self.assertEqual(lswt_exp["certificate"]["solver_used"], "lswt")
         self.assertTrue(lswt_exp["observables"]["dynamically_stable"])
+
+    def test_spin_ice_17o_nmr_ewald_alpha_invariance_monopole_coulomb_and_48f_quadrupolar(self) -> None:
+        dy1 = PyrochloreSpinIceModel(lx=1, material_preset="dy2ti2o7")
+        oxy = build_pyrochlore_oxygen_sites(dy1, x_48f=0.329)
+        self.assertEqual(oxy["tet_center_positions"].shape, (8, 3))
+        self.assertEqual(oxy["bridging_48f_positions"].shape, (48, 3))
+        self.assertAlmostEqual(oxy["tet_center_dy_distance_angstrom"], 2.1919, delta=0.002)
+        self.assertAlmostEqual(oxy["bridging_48f_dy_distance_angstrom"], 2.4900, delta=0.002)
+
+        # Verify SO(3) orthonormality (R^T R == I_3, det(R) == +1) of all 48 C_{2v} EFG frames
+        rots = oxy["bridging_48f_efg_rotations"]
+        for p in range(48):
+            np.testing.assert_allclose(rots[p].T @ rots[p], np.eye(3), atol=1.0e-13)
+            self.assertAlmostEqual(float(np.linalg.det(rots[p])), 1.0, places=13)
+
+        # 14-digit Ewald splitting-parameter alpha invariance for 3D dipolar internal-field tensor at both 8a/8b & 48f!
+        for pos_arr in (oxy["tet_center_positions"], oxy["bridging_48f_positions"][:12]):
+            f_a1 = build_ewald_dipolar_field_tensor_T(
+                pos_arr, dy1.positions, dy1.easy_axes, dy1.box_lengths, alpha=2.1, lattice_a_angstrom=dy1.lattice_a_angstrom
+            )
+            f_a2 = build_ewald_dipolar_field_tensor_T(
+                pos_arr, dy1.positions, dy1.easy_axes, dy1.box_lengths, alpha=3.3, lattice_a_angstrom=dy1.lattice_a_angstrom
+            )
+            self.assertLess(float(np.max(np.abs(f_a1 - f_a2))), 1.0e-12)
+
+        # Zero-field Dy2Ti2O7 17O NMR across ice-rule (0.35 K) and thermally excited monopole gas (4.5 K)
+        nmr0 = simulate_spin_ice_17o_nmr(
+            lx=2,
+            material_preset="dy2ti2o7",
+            temperatures_K=[0.35, 4.5],
+            oxygen_site="both",
+            nu_Q_48f_MHz=0.85,
+            eta_48f=0.35,
+            n_therm=250,
+            n_meas=640,
+            n_snapshots_per_T=24,
+            seed=99,
+        )
+        r_low = nmr0["results_per_T"][0]
+        r_hi = nmr0["results_per_T"][1]
+        self.assertGreater(r_low["ice_rule_fraction"], 0.99)
+        self.assertGreater(r_hi["single_monopole_density"], 0.20)
+
+        # Tetrahedral-center (8a/8b): full 3D Ewald ice-rule <100> peak ~4.33 T (reinforced above bare 4-spin 4.07 T by
+        # correlated ice-rule loops!), monopole <111> peak ~3.67 T, and > 4x monopole 1/r^2 Coulomb broadening with T!
+        tet_low = r_low["tet_center_8a_8b"]
+        tet_hi = r_hi["tet_center_8a_8b"]
+        self.assertAlmostEqual(tet_low["mean_B_ice_rule_T"], 4.33, delta=0.12)
+        self.assertAlmostEqual(tet_hi["mean_B_monopole_T"], 3.67, delta=0.18)
+        self.assertGreater(tet_hi["coulomb_broadening_std_B_ice_T"], 3.0 * tet_low["coulomb_broadening_std_B_ice_T"])
+
+        # Bridging 48f O(2): exact 2/3 : 1/3 (2 : 1) antiparallel in-out vs parallel in-in/out-out split in 2-in-2-out state!
+        b48_low = r_low["bridging_48f"]
+        self.assertAlmostEqual(b48_low["antiparallel_in_out_fraction"], 2.0 / 3.0, delta=0.015)
+        self.assertAlmostEqual(b48_low["parallel_in_in_fraction"], 1.0 / 3.0, delta=0.015)
+        self.assertLess(b48_low["mean_B_antiparallel_T"], b48_low["mean_B_parallel_T"])
+
+        # High [111] field (1.8 T -> 3-in-1-out monopole crystal): 48f O(2) switches from 2:1 to 1:1 (0.50 : 0.50)!
+        b111_hi = tuple(1.8 / math.sqrt(3.0) for _ in range(3))
+        nmr_111 = simulate_spin_ice_17o_nmr(
+            lx=1,
+            material_preset="dy2ti2o7",
+            field_tesla=b111_hi,
+            temperatures_K=[0.28],
+            oxygen_site="O(2)",
+            n_therm=200,
+            n_meas=400,
+            n_snapshots_per_T=16,
+            seed=123,
+        )
+        r_sat = nmr_111["results_per_T"][0]
+        self.assertGreater(r_sat["single_monopole_density"], 0.98)
+        self.assertAlmostEqual(r_sat["bridging_48f"]["antiparallel_in_out_fraction"], 0.50, delta=0.02)
+        self.assertAlmostEqual(r_sat["bridging_48f"]["parallel_in_in_fraction"], 0.50, delta=0.02)
 
 
 if __name__ == "__main__":
