@@ -148,3 +148,7 @@ PYTHONPATH=src:cpp python3 -m equipoise mcp --notebook equipoise_lab.ipynb
 - **詳細ドキュメント**：[`docs/physics_validation.ja.md`](./docs/physics_validation.ja.md)（[English](./docs/physics_validation.md)） · [`docs/benchmarks.md`](./docs/benchmarks.md) · [`docs/references.md`](./docs/references.md) · [`cpp/README.md`](./cpp/README.md) · [`plugins/equipoise-spin-lab/README.md`](./plugins/equipoise-spin-lab/README.md)
 - **背景・メイキング**：開発にあたっては **Gemini 4 Carbon** が数理設計と実装を担い、**Opus 5.0/5.5** および **Fable 5.2** が Python の反証・完全列挙スクリプトや独立な厳密対角化による検算、文献照合を通じて仮借ない査読を行うサイクルを繰り返しています。
 - **ライセンス**：Python コア（`src/equipoise/`, `tests/`, `examples/`）は [MIT License](./LICENSE)；`kamestm` / `kamepoolalloc` を同梱するオプション C++20 拡張（`cpp/`）は `MIT AND (Apache-2.0 OR GPL-2.0-or-later)`（[`cpp/LICENSE`](./cpp/LICENSE)）。
+
+---
+
+*この README は Gemini 4 Carbon によって生成されました。*
