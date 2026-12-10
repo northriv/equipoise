@@ -1135,6 +1135,80 @@ def _suite_disorder_sdrg_and_stretched_nmr(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_abinitio_wannier_gipaw_covariance(seed: int) -> CrossCheckItem:
+    from .abinitio import (
+        AbInitioMaterialModel,
+        audit_abinitio_consistency,
+        parse_qe_gipaw_output,
+        parse_qe_pw_structure,
+        parse_wannier90_hr,
+    )
+    from .downfolding import rau_lee_kee_perturbative_jkgamma
+
+    t0 = time.perf_counter()
+    pw = parse_qe_pw_structure(
+        """
+CELL_PARAMETERS (angstrom)
+  5.980000  0.000000  0.000000
+ -2.990000  5.178832  0.000000
+  0.000000  0.000000 15.000000
+ATOMIC_POSITIONS (crystal)
+  Ru  0.33333333  0.66666667  0.00000000
+  Ru  0.66666667  0.33333333  0.00000000
+  Cl  0.50000000  0.50000000  0.11000000
+""",
+        magnetic_elements=["Ru"],
+    )
+    t_z = np.array([[5.0, 15.0, 0.0], [15.0, 5.0, 0.0], [0.0, 0.0, -4.0]], dtype=np.float64)
+    hr = [" w90", " 6", " 1", " 1"]
+    h0 = np.zeros((6, 6), dtype=np.float64)
+    h0[0:3, 3:6] = -t_z * 1.0e-3
+    h0[3:6, 0:3] = -t_z.T * 1.0e-3
+    for m in range(6):
+        for n in range(6):
+            hr.append(f"   0   0   0 {m+1:3d} {n+1:3d} {h0[m, n]:14.9f} {0.0:14.9f}")
+    w_tb = parse_wannier90_hr("\n".join(hr), orbital_site_indices=[0, 0, 0, 1, 1, 1])
+    gip = parse_qe_gipaw_output(
+        """
+Atom: 3 Cl   total EFG tensor (a.u.):
+   0.180000   0.045000   0.000000
+   0.045000   0.120000   0.000000
+   0.000000   0.000000  -0.300000
+""",
+        site_isotopes={2: "35Cl"},
+    )
+    mat = AbInitioMaterialModel(
+        name="Ru2Cl6_dimer",
+        structure=pw["structure"],
+        wannier=w_tb,
+        interactions_meV={"U_meV": 8000.0, "J_hund_meV": 800.0, "soc_meV": 20.0},
+        efg_sites=gip["efg_sites"],
+    )
+    mat.derive_exchange_from_wannier([(0, 1, (0, 0, 0), "z")], shell="t2g5")
+    aud = audit_abinitio_consistency(mat, supercell=(1, 1, 1), bc=("open", "open", "open"), seed=seed)
+    dec_z = mat.decompose_exchange((0, 1, (0, 0, 0)), convention="kitaev", bond_axis="z")["kitaev_projection"]
+    rlk = rau_lee_kee_perturbative_jkgamma(t1=5.0, t2=15.0, t3=-4.0, U=8000.0, J_hund=800.0)
+    rlk_err = max(abs(dec_z["J_meV"] - rlk["J_meV"]), abs(dec_z["K_meV"] - rlk["K_meV"]), abs(dec_z["Gamma_meV"] - rlk["Gamma_meV"]))
+    cov_err = max(
+        aud["checks"]["local_so3_frame_covariance"]["ground_energy_infield_diff_meV"],
+        aud["checks"]["local_so3_frame_covariance"]["kubo_chi_tensor_max_diff_emu_per_mol"],
+        aud["checks"]["wannier_orbital_gauge_invariance"]["max_band_dispersion_diff_meV"],
+        aud["checks"]["efg_pas_hamiltonian_equivalence"]["max_pas_vs_cartesian_spectrum_diff_MHz"],
+    )
+    disc = max(cov_err, rlk_err)
+    tol = 1.0e-3
+    return CrossCheckItem(
+        suite="abinitio_wannier_gipaw_covariance",
+        title="Wannier90 -> 2-Site Lowdin 3x3 J_ij vs RLK, Local SO(3)^N Frame Covariance & GIPAW EFG PAS Identity",
+        methods_compared=("Wannier_Lowdin_vs_RLK", "Global_vs_Local_SO3_Frames", "EFG_Cartesian_vs_PAS_NMR"),
+        metric_name="max(|ΔJ_RLK|, |ΔE_SO3|, |Δχ_SO3|, |ΔH_Q|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(aud["all_passed"] and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1148,6 +1222,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "spin_ice_cmc_and_ewald": ("1x1x1 2^16 Exact vs Loop/BKL Spin-Ice CMC & 3D Ewald (N=1/3) vs Sphere Cutoff", _suite_spin_ice_cmc_and_ewald),
     "thermal_hall_and_bec_qcp": ("Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs ED, Ward & BEC Maxwell", _suite_thermal_hall_and_bec_qcp),
     "disorder_sdrg_stretched_nmr": ("1D Log-SDRG vs 4-Spin ED, Quenched NMR Sum Rule & Johnston beta=1/2", _suite_disorder_sdrg_and_stretched_nmr),
+    "abinitio_wannier_gipaw_covariance": ("Wannier90 -> 3x3 J_ij vs RLK, Local SO(3)^N Spin-Frame Covariance & GIPAW EFG PAS Identity", _suite_abinitio_wannier_gipaw_covariance),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1175,6 +1250,9 @@ _SUITE_ALIASES: Dict[str, str] = {
     "bec": "thermal_hall_and_bec_qcp",
     "disorder": "disorder_sdrg_stretched_nmr",
     "sdrg": "disorder_sdrg_stretched_nmr",
+    "abinitio": "abinitio_wannier_gipaw_covariance",
+    "gipaw": "abinitio_wannier_gipaw_covariance",
+    "wannier": "abinitio_wannier_gipaw_covariance",
 }
 
 

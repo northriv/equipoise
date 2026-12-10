@@ -142,6 +142,28 @@ def _extract_lattice_geometry(
             srcs = (hc.site_index(c1, c2, 0), hc.site_index(c1, c2, 1))
         return pos, q_default, srcs
 
+    if getattr(spec, "family", None) == "custom_spin_lattice" and getattr(spec, "site_positions", None):
+        pos_raw = np.asarray(spec.site_positions, dtype=np.float64)
+        vac = set(int(v) for v in (getattr(spec, "vacancy_sites", None) or ()))
+        if vac and pos_raw.shape[0] > num_sites:
+            pos_raw = np.asarray([pos_raw[i] for i in range(pos_raw.shape[0]) if i not in vac], dtype=np.float64)
+        pos_d = pos_raw.reshape(num_sites, -1)
+        s_dim = pos_d.shape[1]
+        # Build symmetric reciprocal grid spanning [-pi, pi) across active spatial axes
+        spans = np.ptp(pos_d, axis=0)
+        q_axes = [
+            np.linspace(-math.pi, math.pi, 4, endpoint=False) if float(spans[ax]) > 1.0e-8 else np.array([0.0])
+            for ax in range(s_dim)
+        ]
+        grids = np.meshgrid(*q_axes, indexing="ij")
+        q_default = np.column_stack([g.reshape(-1) for g in grids])
+        # Put q = 0 first so q_vectors[0] == 0 for Kubo sum rule!
+        q0_i = int(np.argmin(np.linalg.norm(q_default, axis=1)))
+        if q0_i != 0:
+            q_default[[0, q0_i]] = q_default[[q0_i, 0]]
+        srcs = tuple(range(num_sites)) if num_sites <= 6 else (num_sites // 2 - 1, num_sites // 2)
+        return pos_d, q_default, srcs
+
     # 1D chains (accounting for optional Spin-1 vacancies)
     is_ring_1d = str(spec.bc_x) == "periodic"
     if spec.is_spin1 and spec.vacancy_sites:

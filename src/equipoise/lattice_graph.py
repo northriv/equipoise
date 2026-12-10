@@ -785,16 +785,17 @@ class CrystalSpinGraph:
         optimize_1d_ordering: bool = True,
     ) -> "CrystalSpinGraph":
         """
-        Builds the 6-sublattice `z = 5` Archimedian Maple-Leaf lattice (`1/7`-depleted triangular lattice,
-        e.g. spangolite / bluebellite; exact product dimer-singlet ground state `-3/8 J_dimer` per spin
-        for large `J_dimer / max(J_tri, J_hex)`).
+        Builds the 6-sublattice `z = 5` Archimedian `(3^4.6)` Maple-Leaf lattice (`1/7`-depleted
+        triangular lattice, wallpaper group `p6`; exact unit-length NN bonds `|r_ij| == 1`, `8`
+        triangles + `1` depleted hexagon per 6-site cell, and Ghosh-Siddharthan-Shastry exact
+        product dimer-singlet ground state `E_0 / N = -(3/8) J_dimer` when `J_tri == J_hex == J`
+        and `J_dimer >= 2 J`, PRB 106, L180403 [2022]).
         """
         s3 = math.sqrt(3.0)
+        # Underlying triangular basis e1 = (1, 0), e2 = (1/2, sqrt(3)/2):
+        # sqrt(7) x sqrt(7) Bravais vectors a1 = 2 e1 + e2, a2 = R_{60}(a1) = -e1 + 3 e2 (60 deg, area = 7)
         a1 = [2.5, 0.5 * s3]
-        a2 = [-0.5, 1.5 * s3]
-        # 6 sites forming a hexagon inside the 7-site triangular supercell (center depleted);
-        # dimer bonds pair (0,3)_inter, (1,4)_inter, (2,5)_intra so every site belongs to 1 J_dimer,
-        # 2 J_hex (intra-hexagon), and 2 J_tri (inter-hexagon triangle) bonds => exact z = 5!
+        a2 = [0.5, 1.5 * s3]
         taus = [
             [1.0, 0.0],
             [0.5, 0.5 * s3],
@@ -804,26 +805,26 @@ class CrystalSpinGraph:
             [0.5, -0.5 * s3],
         ]
         uc_bonds: List[Tuple[int, int, Sequence[int], Any]] = []
-        # 6 intra-cell hexagon perimeter bonds (J_hex): degree +2 per site
+        # 6 intra-cell hexagon perimeter bonds (J_hex, |dr| = 1): degree +2 per site
         for k in range(6):
             uc_bonds.append((k, (k + 1) % 6, (0, 0), {"J": J_hex, "Jz": J_hex, "kind": "hex"}))
-        # 3 exact disjoint dimer bonds (J_dimer): degree +1 per site (covers all 6 sublattices 0..5!)
+        # 3 C6-symmetric disjoint dimer bonds (J_dimer, |dr| = 1): degree +1 per site
         uc_bonds.extend(
             [
-                (0, 2, (1, 0), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
-                (1, 3, (1, 1), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
-                (5, 4, (0, -1), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
+                (0, 3, (1, 0), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
+                (1, 4, (0, 1), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
+                (5, 2, (1, -1), {"J": J_dimer, "Jz": J_dimer, "kind": "dimer"}),
             ]
         )
-        # 6 inter-cell triangle bonds (J_tri): degree +2 per site -> total z = 5 uniform coordination!
+        # 6 inter-cell triangle bonds forming 2 equilateral J_tri triangles/cell (|dr| = 1): degree +2 -> z = 5!
         uc_bonds.extend(
             [
-                (0, 3, (1, 0), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
+                (0, 2, (1, -1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
                 (0, 4, (1, 0), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
-                (1, 4, (1, 1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
+                (1, 3, (1, 0), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
                 (1, 5, (0, 1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
-                (2, 5, (0, 1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
-                (2, 3, (1, 1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
+                (2, 4, (0, 1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
+                (5, 3, (1, -1), {"J": J_tri, "Jz": J_tri, "kind": "tri"}),
             ]
         )
         return cls.from_unit_cell(
@@ -1063,6 +1064,7 @@ class FermionGraphModel:
             + \sum_i U_i n_{i\uparrow} n_{i\downarrow}
             + \sum_{(i < j)} V_{ij} n_i n_j
             + \sum_{(i < j)} J_{ij} \mathbf{S}_i \cdot \mathbf{S}_j
+            + \sum_{(i < j)} J_{ij}^{\mathrm{pair}} (c_{i\uparrow}^\dagger c_{i\downarrow}^\dagger c_{j\downarrow} c_{j\uparrow} + \mathrm{h.c.})
             - h_z \sum_i S_i^z
 
     Provides:
@@ -1087,6 +1089,7 @@ class FermionGraphModel:
         onsite_potentials: float | Sequence[float] = 0.0,
         density_bonds: Sequence[Tuple[int, int, float]] = (),
         exchange_bonds: Sequence[Tuple[int, int, float]] = (),
+        pair_hopping_bonds: Sequence[Tuple[int, int, float]] = (),
         hz: float = 0.0,
         n_up: int | None = None,
         n_down: int | None = None,
@@ -1166,6 +1169,7 @@ class FermionGraphModel:
             v_acc[key] = v_acc.get(key, 0.0) + vv
 
         j_acc: Dict[Tuple[int, int], float] = {}
+        p_acc: Dict[Tuple[int, int], float] = {}
         if self.spinful:
             for j_ent in exchange_bonds:
                 if isinstance(j_ent, Mapping):
@@ -1176,8 +1180,18 @@ class FermionGraphModel:
                     continue
                 key = (min(u_r, v_r), max(u_r, v_r))
                 j_acc[key] = j_acc.get(key, 0.0) + jv
+            for p_ent in pair_hopping_bonds:
+                if isinstance(p_ent, Mapping):
+                    u_r, v_r = int(p_ent["u"]), int(p_ent["v"])
+                    pv = float(p_ent.get("J_pair", p_ent.get("J", 0.0)))
+                else:
+                    u_r, v_r, pv = int(p_ent[0]), int(p_ent[1]), float(p_ent[2])
+                if u_r == v_r or abs(pv) <= 1.0e-15:
+                    continue
+                key = (min(u_r, v_r), max(u_r, v_r))
+                p_acc[key] = p_acc.get(key, 0.0) + pv
 
-        all_edges = sorted(set(hop_acc.keys()) | set(v_acc.keys()) | set(j_acc.keys()))
+        all_edges = sorted(set(hop_acc.keys()) | set(v_acc.keys()) | set(j_acc.keys()) | set(p_acc.keys()))
         if optimize_1d_ordering and all_edges:
             mps_to_orig, orig_to_mps, bw_stats = reverse_cuthill_mckee_order(n_orb, all_edges)
             if bw_stats["reordered"] > 0.5:
@@ -1196,6 +1210,10 @@ class FermionGraphModel:
                 j_acc = {
                     (min(int(orig_to_mps[u]), int(orig_to_mps[v])), max(int(orig_to_mps[u]), int(orig_to_mps[v]))): val
                     for (u, v), val in j_acc.items()
+                }
+                p_acc = {
+                    (min(int(orig_to_mps[u]), int(orig_to_mps[v])), max(int(orig_to_mps[u]), int(orig_to_mps[v]))): val
+                    for (u, v), val in p_acc.items()
                 }
             self.mps_to_orig = mps_to_orig
             self.orig_to_mps = orig_to_mps
@@ -1227,6 +1245,9 @@ class FermionGraphModel:
         ]
         self.exchange_bonds: List[Tuple[int, int, float]] = [
             (u, v, jv) for (u, v), jv in sorted(j_acc.items()) if abs(jv) > 1.0e-15
+        ]
+        self.pair_hopping_bonds: List[Tuple[int, int, float]] = [
+            (u, v, pv) for (u, v), pv in sorted(p_acc.items()) if abs(pv) > 1.0e-15
         ]
 
         if self.spinful:
@@ -1339,6 +1360,16 @@ class FermionGraphModel:
                 )
                 c0 += dc_sf
                 terms.extend(dt_sf)
+
+            for u, v, pv in self.pair_hopping_bonds:
+                # J_pair * (c_{u,up}^dag c_{u,dn}^dag c_{v,dn} c_{v,up} + h.c.)
+                dc_ph, dt_ph = fermion_monomial_hermitian_pauli_terms(
+                    self.P,
+                    [(2 * u, True), (2 * u + 1, True), (2 * v + 1, False), (2 * v, False)],
+                    coeff=2.0 * pv,
+                )
+                c0 += dc_ph
+                terms.extend(dt_ph)
         else:
             for u, v, tu, _ in self.hop_bonds:
                 if abs(tu) > 1.0e-15:
@@ -1484,6 +1515,18 @@ class FermionGraphModel:
             dn_uv = _build_directed_1p_hop(t_dn["masks"], t_dn["mask_to_idx"], u, v)
             if up_vu[0].size > 0 and dn_uv[0].size > 0:
                 sf_ops.append((-0.5 * jv, up_vu, dn_uv))
+
+        for u, v, pv in self.pair_hopping_bonds:
+            # +J_pair * (c_{u,up}^dag c_{u,dn}^dag c_{v,dn} c_{v,up} + h.c.)
+            # = +J_pair * ((c_{u,up}^dag c_{v,up})(c_{u,dn}^dag c_{v,dn}) + (c_{v,up}^dag c_{u,up})(c_{v,dn}^dag c_{u,dn}))
+            up_uv = _build_directed_1p_hop(t_up["masks"], t_up["mask_to_idx"], u, v)
+            dn_uv = _build_directed_1p_hop(t_dn["masks"], t_dn["mask_to_idx"], u, v)
+            if up_uv[0].size > 0 and dn_uv[0].size > 0:
+                sf_ops.append((+pv, up_uv, dn_uv))
+            up_vu = _build_directed_1p_hop(t_up["masks"], t_up["mask_to_idx"], v, u)
+            dn_vu = _build_directed_1p_hop(t_dn["masks"], t_dn["mask_to_idx"], v, u)
+            if up_vu[0].size > 0 and dn_vu[0].size > 0:
+                sf_ops.append((+pv, up_vu, dn_vu))
 
         hu_dense = t_up["dense_h"]
         hd_dense_T = None if t_dn["dense_h"] is None else np.ascontiguousarray(t_dn["dense_h"].T)
@@ -1912,6 +1955,10 @@ class FermionGraphModel:
             "custom_bonds": [
                 *[{"u": int(u), "v": int(v), "V": float(vv), "kind": "density"} for u, v, vv in self.density_bonds],
                 *[{"u": int(u), "v": int(v), "J": float(jv), "kind": "exchange"} for u, v, jv in self.exchange_bonds],
+                *[
+                    {"u": int(u), "v": int(v), "J_pair": float(pv), "kind": "pair_hopping"}
+                    for u, v, pv in self.pair_hopping_bonds
+                ],
             ],
             "metadata": {
                 "custom_label": self.label,
@@ -2013,28 +2060,48 @@ class FermionGraphModel:
         t_ab: float = 0.15,
         U_a: float = 6.0,
         U_b: float = 6.0,
-        U_interorb: float = 3.0,
+        U_interorb: float | None = 3.0,
         J_hund: float = -0.8,
+        J_pair: float = 0.0,
+        kanamori_J_H: float | None = None,
         delta_cf: float = 0.3,
         n_up: int | None = None,
         n_down: int | None = None,
         bc: str = "open",
     ) -> "FermionGraphModel":
         """
-        Builds a 2-orbital (`e_g`-like `a = d_{x^2-y^2}`, `b = d_{z^2}`) correlated chain (`N_orb = 2 * n_cells`)
-        with intra-orbital Hubbard `(U_a, U_b)`, inter-orbital Kanamori density `U' = U_interorb`,
-        ferromagnetic Hund spin exchange `J_hund * S_{i,a} . S_{i,b}` (`J_hund < 0`), and crystal-field
-        splitting `delta_cf = eps_b - eps_a`.
+        Builds a 2-orbital (`e_g`-like `a = d_{x^2-y^2}`, `b = d_{z^2}`) correlated chain (`N_orb = 2 * n_cells`):
+          - **Direct density + Hund spin-exchange parameterization (default, `kanamori_J_H=None`)**:
+            `U_a n_{a,up} n_{a,dn} + U_b n_{b,up} n_{b,dn} + U_interorb n_a n_b + J_hund S_a . S_b`
+            `+ J_pair (c_{a,up}^dag c_{a,dn}^dag c_{b,dn} c_{b,up} + h.c.)`, where `J_hund` is the direct
+            `S_a . S_b` exchange coefficient (`J_hund = -2 J_H < 0` for ferromagnetic Hund coupling `J_H > 0`).
+          - **Full rotationally-invariant Kanamori parameterization (`kanamori_J_H = J_H > 0` set)**:
+            Uses standard Kanamori `J_H > 0` (`U' = U_interorb` if provided else `0.5*(U_a+U_b) - 2 J_H`),
+            setting `(U' - J_H/2) n_a n_b - 2 J_H S_a . S_b + J_H (c_{a,up}^dag c_{a,dn}^dag c_{b,dn} c_{b,up} + h.c.)`
+            so parallel-spin & triplet states have energy `U' - J_H`, inter-orbital singlet has `U' + J_H`,
+            and pair-coupled double occupancies split into `U - J_H` and `U + J_H`.
         """
         L = int(n_cells)
         n_orb = 2 * L
         hops: List[Tuple[int, int, float]] = []
         dens: List[Tuple[int, int, float]] = []
         exch: List[Tuple[int, int, float]] = []
+        pairs: List[Tuple[int, int, float]] = []
         u_vec = np.zeros(n_orb, dtype=np.float64)
         eps_vec = np.zeros(n_orb, dtype=np.float64)
         pos = np.zeros((n_orb, 2), dtype=np.float64)
         lbls: List[str] = []
+
+        if kanamori_J_H is not None:
+            jh = float(kanamori_J_H)
+            u_p = float(0.5 * (float(U_a) + float(U_b)) - 2.0 * jh if U_interorb is None else U_interorb)
+            v_eff = u_p - 0.5 * jh
+            j_spin_eff = -2.0 * jh
+            j_pair_eff = jh
+        else:
+            v_eff = float(0.0 if U_interorb is None else U_interorb)
+            j_spin_eff = float(J_hund)
+            j_pair_eff = float(J_pair)
 
         for x in range(L):
             oa, ob = 2 * x, 2 * x + 1
@@ -2042,10 +2109,12 @@ class FermionGraphModel:
             eps_vec[oa], eps_vec[ob] = 0.0, float(delta_cf)
             pos[oa], pos[ob] = [float(x), 0.0], [float(x), 0.35]
             lbls.extend([f"cell{x}_a", f"cell{x}_b"])
-            if abs(U_interorb) > 1.0e-15:
-                dens.append((oa, ob, float(U_interorb)))
-            if abs(J_hund) > 1.0e-15:
-                exch.append((oa, ob, float(J_hund)))
+            if abs(v_eff) > 1.0e-15:
+                dens.append((oa, ob, v_eff))
+            if abs(j_spin_eff) > 1.0e-15:
+                exch.append((oa, ob, j_spin_eff))
+            if abs(j_pair_eff) > 1.0e-15:
+                pairs.append((oa, ob, j_pair_eff))
 
         n_links = L if (bc.strip().lower() == "periodic" and L >= 3) else (L - 1)
         for x in range(n_links):
@@ -2065,6 +2134,7 @@ class FermionGraphModel:
             onsite_potentials=eps_vec,
             density_bonds=dens,
             exchange_bonds=exch,
+            pair_hopping_bonds=pairs,
             n_up=L if n_up is None else n_up,
             n_down=L if n_down is None else n_down,
             site_positions=pos,
