@@ -1404,17 +1404,18 @@ def build_kagome_3sublattice_crystal_lswt(
     tau2 = 0.5 * a2
     pos = np.stack([tau0, tau1, tau2], axis=0)
 
-    # Counterclockwise orientation around up-triangle (0 -> 1 -> 2 -> 0) and down-triangle
+    # Inversion-symmetric Elhajal-Canals-Lacroix / Katsura-Nagaosa-Lee uniform out-of-plane DM:
+    # counterclockwise orientation (0 -> 1 -> 2 -> 0) around BOTH up-triangles and down-triangles!
     j_ccw = np.diag([j_xy, j_xy, j_z]) + _dm_antisymmetric_matrix((0.0, 0.0, dz))
     bonds = [
-        # Up-triangle inside R0: 0 -> 1 (+a1/2), 1 -> 2 ((a2 - a1)/2), 2 -> 0 (-a2/2)
-        CrystalBond(0, 1, tau1 - tau0, j_ccw),
-        CrystalBond(1, 2, tau2 - tau1, j_ccw),
-        CrystalBond(2, 0, tau0 - tau2, j_ccw),
-        # Down-triangle bonds: 1(R0) -> 0(R0 + a1) (+a1/2), 2(R0) -> 1(R0 + a2 - a1) ((a2 - a1)/2), 0(R0) -> 2(R0 - a2) (-a2/2)
-        CrystalBond(1, 0, tau1 - tau0, j_ccw),
-        CrystalBond(2, 1, tau2 - tau1, j_ccw),
-        CrystalBond(0, 2, tau0 - tau2, j_ccw),
+        # Up-triangle inside R0: 0(R0) -> 1(R0) (+a1/2), 1(R0) -> 2(R0) ((a2 - a1)/2), 2(R0) -> 0(R0) (-a2/2)
+        CrystalBond(0, 1, +(tau1 - tau0), j_ccw),
+        CrystalBond(1, 2, +(tau2 - tau1), j_ccw),
+        CrystalBond(2, 0, +(tau0 - tau2), j_ccw),
+        # Down-triangle: 0(R0 + a1) -> 1(R0) (-a1/2), 1(R0) -> 2(R0 + a1 - a2) (-(a2 - a1)/2), 2(R0 + a1 - a2) -> 0(R0 + a1) (+a2/2)
+        CrystalBond(0, 1, -(tau1 - tau0), j_ccw),
+        CrystalBond(1, 2, -(tau2 - tau1), j_ccw),
+        CrystalBond(2, 0, -(tau0 - tau2), j_ccw),
     ]
     mod = LinearSpinWaveModel(
         num_sublattices=3,
@@ -1426,10 +1427,13 @@ def build_kagome_3sublattice_crystal_lswt(
         label="kagome_3sublattice_crystal",
     )
 
-    h_sat = (2.0 * j_xy + 4.0 * j_z) * s_val
+    h_sat = max(0.0, (2.0 * j_xy + 4.0 * j_z) * s_val)
     st = state
     if st == "auto":
-        st = "polarized" if h_val >= h_sat - 1.0e-12 else "q0_120"
+        if j_xy < 0.0 and j_z < 0.0 and h_val >= 0.0:
+            st = "polarized"
+        else:
+            st = "polarized" if h_val >= h_sat - 1.0e-12 else "q0_120"
 
     if st == "polarized":
         n_dirs = np.tile([0.0, 0.0, 1.0], (3, 1)).astype(np.float64)
@@ -1446,6 +1450,123 @@ def build_kagome_3sublattice_crystal_lswt(
     else:
         raise ValueError(f"Unknown kagome state={state!r}")
     return mod, n_dirs
+
+
+def build_kagome_ferromagnet_dm_lswt(
+    *,
+    J_fm_meV: float = 1.0,
+    Dm_z_meV: float = 0.25,
+    field_z_meV: float = 0.40,
+    spin_s: float = 0.5,
+) -> Tuple[LinearSpinWaveModel, np.ndarray]:
+    """
+    3-sublattice thermodynamic-limit 2D Kagome Ferromagnet with inversion-symmetric out-of-plane
+    Dzyaloshinskii-Moriya interaction `D_z` in an axial polarizing field `field_z_meV = g mu_B B_z`:
+        `H = sum_{<ij>} [-J_fm S_i . S_j + D_z z . (S_i x S_j)] - field_z_meV sum_i S_i^z`
+    (Katsura-Nagaosa-Lee [Phys. Rev. Lett. 104, 066403 (2010)] / Onose et al. `Lu_2V_2O_7` topological
+    magnon benchmark with isolated Chern bands `C = (+1, 0, -1)` for `D_z > 0, B_z > 0`).
+    """
+    j_fm = float(J_fm_meV)
+    if j_fm <= 0.0:
+        raise ValueError(f"J_fm_meV must be > 0 for ferromagnetic Kagome exchange, got {j_fm}")
+    mod, n_dirs = build_kagome_3sublattice_crystal_lswt(
+        J_meV=-j_fm,
+        Jz_meV=-j_fm,
+        Dm_z_meV=float(Dm_z_meV),
+        field_z_meV=float(field_z_meV),
+        spin_s=float(spin_s),
+        state="polarized",
+    )
+    mod.label = "kagome_ferromagnet_dm_crystal"
+    if float(field_z_meV) < 0.0:
+        n_dirs = -n_dirs
+    return mod, n_dirs
+
+
+def build_honeycomb_jkgamma_crystal_lswt(
+    *,
+    J_meV: float = -0.5,
+    K_meV: float = -5.0,
+    Gamma_meV: float = 2.5,
+    Gamma_prime_meV: float = 0.0,
+    J3_meV: float = 0.5,
+    field_tesla: float = 14.0,
+    theta_deg: float = 60.0,
+    phi_deg: float = 0.0,
+    b_cubic_tesla: Sequence[float] | None = None,
+    g_ab: float = 2.3,
+    g_c: float = 1.3,
+    spin_s: float = 0.5,
+    seed: int = 42,
+) -> Tuple[LinearSpinWaveModel, np.ndarray]:
+    """
+    2-sublattice thermodynamic-limit 2D Honeycomb `J-K-Gamma-Gamma'-J3` crystal LSWT builder in an
+    arbitrary crystallographic `(B [T], theta_deg, phi_deg)` or cubic `(Bx, By, Bz)` magnetic field
+    (McClarty et al., Phys. Rev. B 98, 060404 [2018] high-field polarized `alpha-RuCl3` topological
+    magnon benchmark):
+      - `theta_deg = 0`: field along `c* || [111]`,
+      - `theta_deg = 90, phi_deg = 0`: in-plane field along `a || [11-2]` (planar thermal Hall active),
+      - `theta_deg = 90, phi_deg = 90`: in-plane field along `b || [-110]` (`C_{2b}` Dirac transition line).
+    """
+    from .jkgamma import field_cryst_to_cubic, uniaxial_g_tensor_cubic
+
+    a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
+    tau_a = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    tau_b = np.array([0.0, 1.0 / math.sqrt(3.0), 0.0], dtype=np.float64)
+
+    # Nearest-neighbor bond vectors in (a, b) honeycomb plane matching CRYST_TO_CUBIC_MATRIX
+    d_x = np.array([-0.5, -0.5 / math.sqrt(3.0), 0.0], dtype=np.float64)
+    d_y = np.array([+0.5, -0.5 / math.sqrt(3.0), 0.0], dtype=np.float64)
+    d_z = np.array([0.0, +1.0 / math.sqrt(3.0), 0.0], dtype=np.float64)
+
+    jv, kv, gv, gpv, j3v = float(J_meV), float(K_meV), float(Gamma_meV), float(Gamma_prime_meV), float(J3_meV)
+    jx_mat = np.array([[jv + kv, gpv, gpv], [gpv, jv, gv], [gpv, gv, jv]], dtype=np.float64)
+    jy_mat = np.array([[jv, gpv, gv], [gpv, jv + kv, gpv], [gv, gpv, jv]], dtype=np.float64)
+    jz_mat = np.array([[jv, gv, gpv], [gv, jv, gpv], [gpv, gpv, jv + kv]], dtype=np.float64)
+
+    bonds: List[CrystalBond] = [
+        CrystalBond(0, 1, d_x, jx_mat),
+        CrystalBond(0, 1, d_y, jy_mat),
+        CrystalBond(0, 1, d_z, jz_mat),
+    ]
+    if abs(j3v) > 1.0e-15:
+        j3_mat = j3v * np.eye(3, dtype=np.float64)
+        bonds.extend(
+            [
+                CrystalBond(0, 1, -2.0 * d_x, j3_mat),
+                CrystalBond(0, 1, -2.0 * d_y, j3_mat),
+                CrystalBond(0, 1, -2.0 * d_z, j3_mat),
+            ]
+        )
+
+    g_cub = uniaxial_g_tensor_cubic(g_ab=float(g_ab), g_c=float(g_c))
+    if b_cubic_tesla is None:
+        b_cub = np.asarray(
+            field_cryst_to_cubic(float(field_tesla), theta_deg=float(theta_deg), phi_deg=float(phi_deg)),
+            dtype=np.float64,
+        )
+    else:
+        b_cub = np.asarray(b_cubic_tesla, dtype=np.float64).reshape(3)
+    h_eff = MUB_MEV_PER_T * (g_cub.T @ b_cub)
+
+    mod = LinearSpinWaveModel(
+        num_sublattices=2,
+        bonds=bonds,
+        spin_lengths=float(spin_s),
+        sublattice_positions=np.stack([tau_a, tau_b], axis=0),
+        lattice_vectors=np.stack([a1, a2], axis=0),
+        eff_field_meV=h_eff,
+        g_tensors=g_cub,
+        label="honeycomb_jkgamma_crystal",
+    )
+    init_guesses: List[np.ndarray] = []
+    hn = float(np.linalg.norm(h_eff))
+    if hn > 1.0e-12:
+        h_hat = h_eff / hn
+        init_guesses.append(np.stack([h_hat, h_hat], axis=0))
+    gs = mod.find_classical_ground_state(seed=int(seed), n_restarts=14, initial_guesses=init_guesses)
+    return mod, gs["spin_dirs"]
 
 
 def run_lswt_experiment(
