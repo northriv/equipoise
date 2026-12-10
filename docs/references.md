@@ -129,6 +129,8 @@
 - T. Sakakibara, T. Tayama, Z. Hiroi, K. Matsuhira, and S. Takagi, "Observation of a liquid-gas-type transition in the pyrochlore spin ice compound $\mathrm{Dy_2Ti_2O_7}$ in a magnetic field," *Phys. Rev. Lett.* **90**, 207205 (2003). [doi:10.1103/PhysRevLett.90.207205](https://doi.org/10.1103/PhysRevLett.90.207205)
 - C. Castelnovo, R. Moessner, and S. L. Sondhi, "Magnetic monopoles in spin ice," *Nature* **451**, 42–45 (2008). [doi:10.1038/nature06433](https://doi.org/10.1038/nature06433), [arXiv:0710.5515](https://arxiv.org/abs/0710.5515)
 - T. Fennell, P. P. Deen, A. R. Wildes, K. Schmalzl, D. Prabhakaran, A. T. Boothroyd, R. J. Aldus, D. F. McMorrow, and S. T. Bramwell, "Magnetic Coulomb phase in the spin ice $\mathrm{Ho_2Ti_2O_7}$," *Science* **326**, 415–417 (2009). [doi:10.1126/science.1177582](https://doi.org/10.1126/science.1177582), [arXiv:0907.0954](https://arxiv.org/abs/0907.0954)
+- K. Kitagawa, R. Higashinaka, K. Ishida, Y. Maeno, and M. Takigawa, "High-temperature spin relaxation process in $\mathrm{Dy_2Ti_2O_7}$ probed by $^{47}\mathrm{Ti}$-NQR," *Phys. Rev. B* **77**, 214403 (2008). [doi:10.1103/PhysRevB.77.214403](https://doi.org/10.1103/PhysRevB.77.214403), [arXiv:0804.1413](https://arxiv.org/abs/0804.1413)
+- G. Sala, C. Castelnovo, R. Moessner, S. L. Sondhi, K. Kitagawa, M. Takigawa, R. Higashinaka, and Y. Maeno, "Magnetic Coulomb Fields of Monopoles in Spin Ice and Their Signatures in the Internal Field Distribution," *Phys. Rev. Lett.* **108**, 217203 (2012). [doi:10.1103/PhysRevLett.108.217203](https://doi.org/10.1103/PhysRevLett.108.217203), [arXiv:1112.3363](https://arxiv.org/abs/1112.3363)
 
 ## 11. Topological Magnon / Triplon Thermal Hall Effect & Quasi-2D Magnon BEC Quantum Criticality
 
