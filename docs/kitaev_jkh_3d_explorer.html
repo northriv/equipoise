@@ -308,6 +308,7 @@
         <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
         <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
+        <a href="./lswt_spin_ice_explorer.html">LSWT &amp; Spin Ice CMC</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -316,7 +317,7 @@
     </div>
     <div class="eq-header">
       <h1>Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h1>
-      <p>3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality K = −2J, and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
+      <p>3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality (J, K) ↔ (−J, K + 2J) (hidden SU(2) line K = −2J), and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
@@ -326,7 +327,7 @@
       <div class="eq-spec-grid">
         <div class="eq-spec-item">
           <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
-          <code>H = ∑_{⟨i,j⟩_γ} [K σ_i^γ σ_j^γ + J σ_i·σ_j] − (h_[111]/√3) ∑_i (σ_i^x + σ_i^y + σ_i^z)</code> on 2D honeycomb bonds <code>γ ∈ {x,y,z}</code>. Uses <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong> (spin-1/2 <code>S^α = σ^α/2</code> differs by <code>4×</code> on <code>J, K</code> and <code>2×</code> on <code>h_[111]</code>). Exact 4-sublattice Klein duality maps <code>(J, K) ↦ (−J, K + 4J)</code> (self-dual <code>K = −2J</code>). Periodic torus on <code>3×3</code> (<code>P = 18</code>) &amp; <code>4×2</code> (<code>P = 16</code>); PBC-<code>y</code> / OBC-<code>x</code> cylinder on <code>4×4</code> (<code>P = 32</code>).
+          <code>H = ∑_{⟨i,j⟩_γ} [K σ_i^γ σ_j^γ + J σ_i·σ_j] − (h_[111]/√3) ∑_i (σ_i^x + σ_i^y + σ_i^z)</code> on 2D honeycomb bonds <code>γ ∈ {x,y,z}</code>. Uses <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong> (spin-1/2 <code>S^α = σ^α/2</code> differs by <code>4×</code> on <code>J, K</code> and <code>2×</code> on <code>h_[111]</code>). At <code>h_[111] = 0</code>, exact 4-sublattice Klein duality maps <code>(J, K) ↦ (−J, K + 2J)</code> (mapping <code>K = −2J</code> onto the hidden <code>SU(2)</code> Heisenberg line <code>K' = 0</code>). Periodic torus on <code>3×3</code> (<code>P = 18</code>) &amp; <code>4×2</code> (<code>P = 16</code>); PBC-<code>y</code> / OBC-<code>x</code> cylinder on <code>4×4</code> (<code>P = 32</code>).
         </div>
         <div class="eq-spec-item">
           <div class="eq-spec-title">2. Hilbert-Space Basis &amp; 1D Qubit Ordering</div>
@@ -648,7 +649,7 @@
         }
       }
 
-      // Klein duality floor line K = -2J at h = 0 (J in [-0.75, 0.75])
+      // Hidden SU(2) Klein-dual floor line K = -2J (maps to K' = 0) at h = 0 (J in [-0.75, 0.75])
       const kl0 = P.proj(-0.75, 1.0, -0.83);
       const kl1 = P.proj(0.75, -1.0, -0.83);
       ctx.save();
@@ -917,7 +918,7 @@
       }
       ctx.stroke();
 
-      // Reference lines (J=0 / K=0 axes + Klein duality line K = -2J on h-slice)
+      // Reference lines (J=0 / K=0 axes + hidden SU(2) Klein-dual line K = -2J on h-slice)
       ctx.save();
       ctx.setLineDash([3, 3]);
       ctx.strokeStyle = tc.isLight ? "rgba(15,23,42,0.42)" : "rgba(248,250,252,0.42)";

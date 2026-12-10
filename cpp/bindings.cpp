@@ -25,6 +25,7 @@
 #include "multilayer_hubbard_eigen.hpp"
 #include "plateaus_eigen.hpp"
 #include "spin1_eigen.hpp"
+#include "spin_ice_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "thermo_eigen.hpp"
 #include "versor_eigen.hpp"
@@ -3664,5 +3665,90 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("compute_szz") = false,
         py::arg("compute_variance") = true,
         py::arg("full_reorth_max_dim") = 65536
+    );
+
+    // -----------------------------------------------------------------------
+    // 14. Pyrochlore Dipolar & Nearest-Neighbor Spin Ice Deterministic CMC
+    // -----------------------------------------------------------------------
+    m.def(
+        "run_spin_ice_cmc",
+        [](const Eigen::MatrixXd& m_mat_K,
+           const Eigen::VectorXd& h_zeeman_K,
+           const Eigen::MatrixXd& easy_axes,
+           const std::vector<std::array<int, 4>>& tet_spins,
+           const std::vector<std::array<int, 2>>& spin_tets,
+           const Eigen::VectorXd& temperatures_K,
+           int n_therm,
+           int n_meas,
+           int chunk_sweeps,
+           int loop_moves_per_sweep,
+           bool enable_loop_updates,
+           bool enable_bkl_low_t,
+           bool use_stm_wavefront,
+           bool record_low_t_corr,
+           uint64_t master_seed) {
+            equipoise::SpinIceCmcResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::run_spin_ice_cmc_cpp(
+                    m_mat_K,
+                    h_zeeman_K,
+                    easy_axes,
+                    tet_spins,
+                    spin_tets,
+                    temperatures_K,
+                    n_therm,
+                    n_meas,
+                    chunk_sweeps,
+                    loop_moves_per_sweep,
+                    enable_loop_updates,
+                    enable_bkl_low_t,
+                    use_stm_wavefront,
+                    record_low_t_corr,
+                    master_seed
+                );
+            }
+            std::vector<int> final_sig(res.final_low_T_sigma.begin(), res.final_low_T_sigma.end());
+            py::dict out;
+            out["n_spins"] = res.n_spins;
+            out["n_tet"] = res.n_tet;
+            out["n_temp"] = res.n_temp;
+            out["stm_commits"] = res.stm_commits;
+            out["total_single_flips"] = res.total_single_flips;
+            out["total_bkl_jumps"] = res.total_bkl_jumps;
+            out["total_loop_attempts"] = res.total_loop_attempts;
+            out["total_loop_accepts"] = res.total_loop_accepts;
+            out["elapsed_s"] = res.elapsed_s;
+            out["energy_per_spin_K"] = res.energy_per_spin_K;
+            out["energy_err_K"] = res.energy_err_K;
+            out["specific_heat_per_spin_kB"] = res.specific_heat_per_spin_kB;
+            out["specific_heat_err_kB"] = res.specific_heat_err_kB;
+            out["ice_rule_fraction"] = res.ice_rule_fraction;
+            out["single_monopole_density"] = res.single_monopole_density;
+            out["double_monopole_density"] = res.double_monopole_density;
+            out["magnetization_vec_per_spin"] = res.magnetization_vec_per_spin;
+            out["mag_parallel_err"] = res.mag_parallel_err;
+            out["swap_accept_rate"] = res.swap_accept_rate;
+            out["spin_corr_low_T"] = (res.spin_corr_low_T.size() > 0) ? py::cast(res.spin_corr_low_T) : py::none();
+            out["final_low_T_sigma"] = final_sig;
+            out["backend"] = use_stm_wavefront ? "cpp20_kamestm_causal_wavefront_spin_ice_cmc"
+                                               : "cpp20_synchronous_spin_ice_cmc";
+            return out;
+        },
+        py::arg("m_mat_K"),
+        py::arg("h_zeeman_K"),
+        py::arg("easy_axes"),
+        py::arg("tet_spins"),
+        py::arg("spin_tets"),
+        py::arg("temperatures_K"),
+        py::arg("n_therm") = 400,
+        py::arg("n_meas") = 1200,
+        py::arg("chunk_sweeps") = 10,
+        py::arg("loop_moves_per_sweep") = 4,
+        py::arg("enable_loop_updates") = true,
+        py::arg("enable_bkl_low_t") = true,
+        py::arg("use_stm_wavefront") = true,
+        py::arg("record_low_t_corr") = true,
+        py::arg("master_seed") = 42ULL
     );
 }

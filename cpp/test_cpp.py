@@ -1287,6 +1287,26 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         for s_c, s_p in zip(p_cpp.sectors, p_py.sectors):
             self.assertAlmostEqual(float(s_c["energy_zero_field"]), float(s_p["energy_zero_field"]), places=10)
 
+    def test_cpp20_spin_ice_deterministic_cmc_wavefront_parity(self) -> None:
+        import math
+        from equipoise import PyrochloreSpinIceModel
+
+        b111 = (0.12 / math.sqrt(3.0), 0.12 / math.sqrt(3.0), 0.12 / math.sqrt(3.0))
+        mod = PyrochloreSpinIceModel(lx=1, material_preset="dy2ti2o7", field_tesla=b111)
+        t_grid = [25.0, 6.0, 1.8, 0.55, 0.20]
+        r_stm = mod.run_cmc(t_grid, n_therm=40, n_meas=100, chunk_sweeps=5, loop_moves_per_sweep=3, use_stm_wavefront=True, use_cpp=True, seed=98765)
+        r_sync = mod.run_cmc(t_grid, n_therm=40, n_meas=100, chunk_sweeps=5, loop_moves_per_sweep=3, use_stm_wavefront=False, use_cpp=True, seed=98765)
+        r_py = mod.run_cmc(t_grid, n_therm=40, n_meas=100, chunk_sweeps=5, loop_moves_per_sweep=3, use_cpp=False, seed=98765)
+
+        self.assertEqual(r_stm["backend"], "cpp20_kamestm_causal_wavefront_spin_ice_cmc")
+        self.assertGreater(r_stm["stm_commits"], 0)
+        self.assertEqual(r_stm["total_single_flips"], r_sync["total_single_flips"])
+        self.assertEqual(r_stm["total_bkl_jumps"], r_sync["total_bkl_jumps"])
+        self.assertEqual(r_stm["total_loop_accepts"], r_sync["total_loop_accepts"])
+        self.assertEqual(r_stm["final_low_T_sigma"], r_py["final_low_T_sigma"])
+        self.assertTrue(np.allclose(r_stm["energy_per_spin_K"], r_sync["energy_per_spin_K"], atol=1.0e-14))
+        self.assertTrue(np.allclose(r_stm["energy_per_spin_K"], r_py["energy_per_spin_K"], atol=1.0e-13))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
