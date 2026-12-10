@@ -17,6 +17,7 @@ ln -s "$(pwd)/plugins/equipoise-spin-lab" ~/.gemini/config/plugins/equipoise-spi
 All functionality is equally available without any server or plugin via the standalone CLI:
 
 ```bash
+PYTHONPATH=src:cpp python3 -m equipoise verify
 PYTHONPATH=src:cpp python3 -m equipoise models
 PYTHONPATH=src:cpp python3 -m equipoise analyze --model jkgamma_j3 --l1 3 --l2 3 --J 0.4 --K 0.6 --h111 0.2
 ```

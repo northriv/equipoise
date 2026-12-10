@@ -2477,6 +2477,12 @@ def benchmark_purification_gauges(
 
     # Optional equal-wall-time U(1)-block (or dense) standard Purification calibration!
     non_std_times = [r["wall_time_s"] for r in records if r["ancilla_gauge"] != "none"]
+    cl_times = [
+        r["wall_time_s"]
+        for r in records
+        if r["ancilla_gauge"] in ("ancilla_clifford", "ancilla_u1_clifford")
+    ]
+    has_dense_nonstd = any((r["ancilla_gauge"] != "none") and (not r["used_u1_symmetry"]) for r in records)
     std_fastest = min(
         [r for r in records if r["ancilla_gauge"] == "none"],
         key=lambda r: r["wall_time_s"],
@@ -2486,13 +2492,20 @@ def benchmark_purification_gauges(
         include_equal_time_standard
         and std_fastest is not None
         and non_std_times
-        and max(non_std_times) > 1.35 * std_fastest["wall_time_s"]
+        and (
+            max(non_std_times) > 1.35 * std_fastest["wall_time_s"]
+            or (bool(std_fastest["used_u1_symmetry"]) and has_dense_nonstd)
+        )
     ):
-        target_wall = float(np.median(non_std_times))
+        target_wall = max(float(np.median(non_std_times)), max(cl_times, default=0.0))
         use_u1_eq = bool(std_fastest["used_u1_symmetry"])
         chi0 = int(std_fastest["chi_max"])
+        # When U(1)-block symmetry is available against a U(1)-breaking gauge (e.g. ancilla_clifford),
+        # U(1) block sparsity deterministically gives >= 4x lower flop count at equal chi, so start the
+        # equal-budget sweep at 2.0 * chi0 to avoid premature break on shared-CI wall-clock jitter.
+        mult_schedule = (2.0, 2.5) if (use_u1_eq and has_dense_nonstd) else (1.5, 2.0, 2.5)
         eq_rec: Dict[str, Any] | None = None
-        for mult in (1.5, 2.0, 2.5):
+        for mult in mult_schedule:
             chi_try = min(int(reference_chi_max), max(chi0 + 4, int(round(mult * chi0))))
             if chi_try <= chi0:
                 continue

@@ -1163,9 +1163,12 @@ def build_ewald_dipolar_field_tensor_T(
         `\mathbf{B}_{\mathrm{dip}}(\mathbf{r}_p) = \sum_{j=0}^{N_s - 1} \mathbf{F}_{\mathrm{Ewald}}[p, :, j] \, \sigma_j`.
 
     Mathematically invariant to the Ewald splitting parameter `\alpha > 0` (`< 10^{-14} T`).
-    For a spherical crystal (`demag_factor = 1/3`, default, matching Sala, ..., Kitagawa, Takigawa
-    et al., Phys. Rev. Lett. 108, 217203 [2012]), the macroscopic Lorentz cavity field `+(1/3)\mu_0\mathbf{M}`
-    cancels the demagnetizing field `-(1/3)\mu_0\mathbf{M}` identically.
+    Note that the standard 3D Ewald sum `f_real + f_recip(G != 0)` corresponds to zero internal
+    demagnetizing field ("tin-foil" boundary condition `N_d = 0`), which already includes the
+    Lorentz cavity field `+(1/3)\mu_0\mathbf{M}`. Subtracting the shape demagnetizing field
+    `-N_d \mu_0 \mathbf{M}` (`f_macro = -(4\pi / V) N_d`) cancels the Lorentz cavity field for a
+    spherical crystal in vacuum (`demag_factor = 1/3`, default, matching open-space spherical cutoff
+    summation and Sala, ..., Kitagawa, Takigawa et al., Phys. Rev. Lett. 108, 217203 [2012]).
     """
     from .resonance import DIPOLE_T_ANG3_PER_MUB
 
@@ -1229,12 +1232,15 @@ def build_ewald_dipolar_field_tensor_T(
     psi_jg = (d_ax @ g_keep.T) * np.exp(1.0j * (r_s @ g_keep.T)) * sqrt_w[None, :]  # (N_s, M_G)
     f_recip = -np.real(np.einsum("pag,jg->paj", phi_pag, psi_jg.conj()))
 
-    # 3. G = 0 Lorentz cavity + demagnetizing boundary term
+    # 3. G = 0 macroscopic shape-demagnetizing boundary term:
+    # `f_real + f_recip(G != 0)` already contains the +(1/3) mu_0 M Lorentz cavity contribution (N_d = 0
+    # tin-foil limit), so the shape demagnetizing field enters as -N_d mu_0 M (cancelling the Lorentz
+    # cavity field at N_d = 1/3 for a spherical crystal in open space).
     if isinstance(demag_factor, (int, float)):
         nd_3 = np.full(3, float(demag_factor), dtype=np.float64)
     else:
         nd_3 = np.asarray(demag_factor, dtype=np.float64).reshape(3)
-    f_macro = ((4.0 * math.pi / vol) * (1.0 / 3.0 - nd_3))[None, :, None] * d_ax.T[None, :, :]
+    f_macro = (-(4.0 * math.pi / vol) * nd_3)[None, :, None] * d_ax.T[None, :, :]
 
     pref_tesla = (DIPOLE_T_ANG3_PER_MUB * float(mu_eff_muB)) / (float(lattice_a_angstrom) ** 3)
     return pref_tesla * (f_real + f_recip + f_macro)
@@ -1479,16 +1485,20 @@ def simulate_spin_ice_17o_nmr(
 
     - **Tetrahedral-Center Site (`tet_center`, `8a` `O(1)` in Sala, ..., Kitagawa, Takigawa et al.,
       PRL 108, 217203 [2012] / `8b` `O(2)` in `Fd\bar{3}m` Origin Choice 2, `1 / f.u.`, `\nu_Q = 0`)**:
-      Resolves the high-field `2-in-2-out` ice-rule `<100>` peak (`~4.07 T` pure dipolar, `~23.5 MHz`),
+      Resolves the high-field `2-in-2-out` ice-rule `<100>` peak (`4.068 T` bare 4-spin nearest-neighbor
+      dipole, reinforced by correlated 3D Ewald ice-rule loops to `~4.33 T` / `~24.97 MHz`),
       the discrete `\sqrt{3}/2 = 86.6%` lower-field `3-in-1-out` magnetic-monopole `<111>` satellite
-      (`~3.52 T`, `~20.3 MHz`), the `0 T` double-monopole peak, and the `1/r^2` magnetic Coulomb
-      internal-field broadening `\sigma_{|B|, \mathrm{ice}}(T)` of `2-in-2-out` tetrahedra.
+      (`3.523 T` bare 4-spin, `~3.69 T` / `~21.3 MHz` full 3D Ewald), the `0 T` double-monopole peak,
+      and the `~4.5–5×` `1/r^2` magnetic Coulomb internal-field broadening `\sigma_{|B|, \mathrm{ice}}(T)`
+      of `2-in-2-out` tetrahedra.
     - **Framework Bridging Site (`bridging_48f`, `48f` `O(2)` in Sala et al. PRL 2012 / `O(1)` in
       Origin Choice 2, `6 / f.u.`, `C_{2v}` EFG `\nu_Q \neq 0, \eta \neq 0`)**:
-      Resolves the `2 : 1` ice-rule bimodal split between antiparallel `in-out` `R_2` pairs
-      (`|B_{\mathrm{nn2}}| \approx 0.501 T`, weight `4/6`) and parallel `in-in / out-out` `R_2` pairs
-      (`|B_{\mathrm{nn2}}| \approx 1.158 T`, weight `2/6`), together with exact `6 \times 6` `I = 5/2`
-      quadrupolar satellite splittings under zero or arbitrary external vector magnetic field `\mathbf{B}_{\mathrm{ext}}`.
+      Resolves the `2 : 1` ice-rule bimodal split between antiparallel `in-out` `R_2` pairs (weight `4/6`:
+      bare nearest-neighbor 2-spin field `|B_{\mathrm{nn2}}| \approx 0.501 T`, screened by further-neighbor
+      3D Ewald ice-rule flux to `|B_{\mathrm{Ewald}}| \approx 0.17–0.18 T` at `0.35 K`) and parallel
+      `in-in / out-out` `R_2` pairs (weight `2/6`: bare 2-spin `|B_{\mathrm{nn2}}| \approx 1.158 T`,
+      3D Ewald `|B_{\mathrm{Ewald}}| \approx 0.79–0.80 T` at `0.35 K`), together with exact `6 \times 6`
+      `I = 5/2` quadrupolar satellite splittings under zero or arbitrary external vector magnetic field `\mathbf{B}_{\mathrm{ext}}`.
     - **Bloembergen-Purcell-Pound (BPP) Monopole + CEF-Orbach `1 / T_1(T)`**:
       Combines the CMC transverse internal-field variance `\langle \delta B_\perp^2 \rangle_T` with
       activated monopole hopping and high-`T` crystal-field Orbach spin flips [K. Kitagawa et al.,

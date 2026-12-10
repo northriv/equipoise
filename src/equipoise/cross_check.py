@@ -1,0 +1,1220 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+cross_check.py — Unified Multi-Method Cross-Verification Engine for Equipoise
+=============================================================================
+
+Provides one-call, deterministic cross-verification across mathematically distinct
+representations and algorithms on the **identical physical problem**:
+
+1. **Ad-hoc Arbitrary-Model Multi-Solver Comparators**:
+   - Ground-state & excitation gap (`T = 0`): `compare_solvers(spec, solvers=...)` (in `lab.py`,
+     re-exported here for convenience; compares `ed`, `camps`, `mps`, `free_majorana`, `stabilizer`,
+     `aklt_exact`, `dmrg`, `lswt`).
+   - Finite-temperature thermodynamics (`T > 0`): `compare_finite_t_solvers(spec, temperatures_K, ...)`
+     comparing `exact_full`, `sector_exact` (`U(1)_{S^z}`, Kitaev `\mathbb{Z}_2` flux, fermion number),
+     `free_xx_exact` (Jordan-Wigner), `ftlm`, `purification` (TFD), `metts`, and `majorana_qmc`
+     in identical physical units (`meV/site`, `J/(mol·K)`, `emu/mol`).
+   - Finite-temperature real-time dynamics & NMR `1/T_1(T)`: `compare_dynamical_solvers(spec, ...)`
+     comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
+     ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
+
+2. **Built-in 12-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+   Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
+   (completing all 12 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .bec_qcp import Quasi2DMagnonBECModel
+from .classical_mc import exact_fisher_1d_classical_chain, run_classical_spin_mc
+from .disorder import (
+    fit_stretched_exponential_recovery,
+    run_dasgupta_ma_sdrg,
+    run_disordered_spin_ensemble,
+    simulate_disordered_nmr_and_stretched_t1,
+)
+from .dmft import (
+    compare_finite_t_impurity_with_zero_t_lanczos,
+    run_ed_dmft,
+    solve_finite_t_anderson_impurity,
+)
+from .downfolding import downfold_two_site_exchange, rau_lee_kee_perturbative_jkgamma
+from .ftlm import run_ftlm_thermodynamics
+from .kitaev import KitaevHoneycombModel
+from .lab import (
+    SolverRefusalError,
+    SpinModelSpec,
+    analyze_model,
+    compare_solvers,
+    run_experiment,
+)
+from .lswt import LinearSpinWaveModel
+from .metts import run_metts_thermodynamics
+from .multiplet_lattice import LocalMultipletExpansion
+from .plateaus import solve_magnetization_plateaus
+from .purification import (
+    exact_xx_open_chain_thermodynamics,
+    run_purification_thermodynamics,
+)
+from .resonance import DIPOLE_T_ANG3_PER_MUB
+from .sectors import (
+    SectorConservationError,
+    SectorDecomposition,
+    SectorResolvedThermalSolver,
+    compare_kitaev_flux_sectors_with_majorana_reference,
+)
+from .single_ion import project_low_energy_multiplet, solve_single_ion
+from .spin_ice import (
+    PyrochloreSpinIceModel,
+    build_ewald_dipolar_field_tensor_T,
+    build_pyrochlore_oxygen_sites,
+)
+from .thermal_hall import (
+    compute_open_cluster_kubo_thermal_hall,
+    verify_thermal_hall_solvable_limits,
+)
+from .thermo_dynamics import run_finite_t_spin_dynamics
+from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, energy_to_mev
+
+
+# ============================================================================
+# 1. Finite-Temperature Multi-Solver Comparator on Arbitrary `SpinModelSpec`
+# ============================================================================
+
+
+@dataclass
+class FiniteTComparisonReport:
+    """Structured multi-solver finite-temperature comparison on a single `SpinModelSpec`."""
+
+    spec_dict: Dict[str, Any]
+    temperatures_K: List[float]
+    reference_solver: str | None
+    runs: Dict[str, Dict[str, Any]]
+    max_energy_discrepancy_meV: float
+    max_specific_heat_discrepancy_J_mol_K: float
+    max_chi_zz_discrepancy_emu_mol: float | None
+    energy_tolerance_meV: float
+    all_consistent: bool
+    elapsed_s: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": "finite_t_comparison",
+            "spec": self.spec_dict,
+            "temperatures_K": list(self.temperatures_K),
+            "reference_solver": self.reference_solver,
+            "runs": self.runs,
+            "max_energy_discrepancy_meV": self.max_energy_discrepancy_meV,
+            "max_specific_heat_discrepancy_J_mol_K": self.max_specific_heat_discrepancy_J_mol_K,
+            "max_chi_zz_discrepancy_emu_mol": self.max_chi_zz_discrepancy_emu_mol,
+            "energy_tolerance_meV": self.energy_tolerance_meV,
+            "all_consistent": self.all_consistent,
+            "elapsed_s": round(self.elapsed_s, 4),
+        }
+
+    def format_table(self) -> str:
+        lines: List[str] = []
+        fam = self.spec_dict.get("family", "model")
+        p_cnt = self.spec_dict.get("P", self.spec_dict.get("n_sites", "?"))
+        lines.append(
+            f"=== Finite-T Multi-Solver Cross-Check: {fam} (sites/qubits={p_cnt}, ref={self.reference_solver}) ==="
+        )
+        lines.append(
+            f"{'Solver':<18s} {'Status':<10s} {'Max |Δu| [meV]':>15s} {'Max |ΔC| [J/molK]':>18s} "
+            f"{'Max |Δχ_zz|':>13s} {'Time [s]':>9s}"
+        )
+        lines.append("-" * 88)
+        for s_name, rec in self.runs.items():
+            if not rec.get("eligible", False):
+                reason = str(rec.get("reason", "ineligible"))[:46]
+                lines.append(f"{s_name:<18s} {'refused':<10s}   ({reason})")
+                continue
+            du = rec.get("max_abs_energy_diff_meV")
+            dc = rec.get("max_abs_cv_diff_J_mol_K")
+            dx = rec.get("max_abs_chi_zz_diff_emu_mol")
+            du_s = f"{du:.3e}" if du is not None else "ref"
+            dc_s = f"{dc:.3e}" if dc is not None else "ref"
+            dx_s = f"{dx:.3e}" if dx is not None else ("—" if rec.get("chi_zz_emu_per_mol") is None else "ref")
+            lines.append(
+                f"{s_name:<18s} {'ok':<10s} {du_s:>15s} {dc_s:>18s} {dx_s:>13s} {rec.get('elapsed_s', 0.0):>8.3f}s"
+            )
+        verdict = "PASS" if self.all_consistent else "EXCEEDED_TOLERANCE"
+        lines.append(
+            f"Verdict: {verdict} (max |Δu| = {self.max_energy_discrepancy_meV:.3e} meV <= tol {self.energy_tolerance_meV:.2e} meV, "
+            f"elapsed = {self.elapsed_s:.3f}s)"
+        )
+        return "\n".join(lines)
+
+
+def _resolve_g_zz(sp: SpinModelSpec) -> float:
+    if (
+        isinstance(sp.metadata, Mapping)
+        and isinstance(sp.metadata.get("operator_dictionary"), Mapping)
+        and "g_tensor" in sp.metadata["operator_dictionary"]
+    ):
+        g_mat = np.asarray(sp.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
+        return float(np.linalg.norm(g_mat[:, 2]))
+    exp_keys = set(sp.metadata.get("explicit_keys", [])) if isinstance(sp.metadata, Mapping) else set()
+    if (
+        abs(float(sp.g_ab) - 1.0) > 1.0e-15
+        or abs(float(sp.g_c) - 1.0) > 1.0e-15
+        or "g_ab" in exp_keys
+        or "g_c" in exp_keys
+    ):
+        g_raw = sp.resolved_g_tensor()
+        g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
+        return float(np.linalg.norm(g_mat[:, 2]))
+    return 2.0
+
+
+def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
+    if sp.family != "heisenberg_xyz_chain" or str(sp.bc_x) != "open" or sp.vacancy_sites:
+        return False, 0.0, 0
+    if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.hx, sp.hz, sp.h111)):
+        return False, 0.0, 0
+    if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.B_cubic or ())):
+        return False, 0.0, 0
+    if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.Dm or ())):
+        return False, 0.0, 0
+    jx = float(sp.J if sp.Jx is None else sp.Jx)
+    jy = float(sp.J if sp.Jy is None else sp.Jy)
+    jz = float(sp.J if sp.Jz is None else sp.Jz)
+    if abs(jx - jy) <= 1.0e-12 and abs(jz) <= 1.0e-12 and abs(jx) > 1.0e-12:
+        e_unit = str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV"
+        return True, jx * energy_to_mev(1.0, e_unit), int(sp.resolved_n_sites())
+    return False, 0.0, 0
+
+
+def compare_finite_t_solvers(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] = (8.0, 25.0, 80.0),
+    *,
+    solvers: Sequence[str] | None = None,
+    chi_max: int = 16,
+    ftlm_samples: int = 28,
+    ftlm_krylov_dim: int = 32,
+    metts_samples: int = 20,
+    qmc_therm_sweeps: int = 120,
+    qmc_meas_sweeps: int = 360,
+    compute_susceptibility: bool = True,
+    energy_tol_meV: float = 2.5e-2,
+    seed: int = 42,
+) -> FiniteTComparisonReport:
+    """
+    Runs multiple independent finite-temperature solvers head-to-head on the **same `SpinModelSpec`**
+    and verifies mutual consistency across `u(T)` [`meV/site`], `C(T)` [`J/(mol·K)`], `S(T)` [`J/(mol·K)`],
+    and Kubo susceptibility `chi_zz(T)` [`emu/mol`].
+
+    Supported solver keys:
+      - `"exact_full"`: Full-Hilbert-space dense Lehmann Gibbs trace (`dim <= 4,096`)
+      - `"sector_exact"`: Conserved-symmetry sector decomposition (`U(1)_{S^z}`, Kitaev `Z_2` flux, fermion `N`)
+      - `"free_xx_exact"`: Exact Jordan-Wigner free-fermion thermodynamics on open 1D XX chains
+      - `"kitaev_majorana_exact"`: Exact co-tree Majorana sector partition function on pure `2x2` / `3x2` Kitaev tori
+      - `"majorana_qmc"`: Sign-problem-free Majorana QMC when `[H, W_p] == 0`
+      - `"purification"`: Thermofield-double ancilla-gauge MPS Purification (`Hauschild` gauge)
+      - `"ftlm"`: Stochastic Finite-Temperature Lanczos Method (`dim <= 65,536`)
+      - `"metts"`: Minimally Entangled Typical Thermal States (included when listed explicitly or `solvers=("all",)`)
+    """
+    t0 = time.perf_counter()
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+
+    is_xx, j_xx_mev, n_xx = _is_pure_open_xx_chain(sp)
+    local_d = 3 if sp.is_spin1 else ((int(sp.n_max) + 1) if sp.is_bosonic else 2)
+    n_dof = int(sp.resolved_n_sites()) if (sp.is_spin1 or sp.is_bosonic) else int(sp.P)
+    full_dim = (local_d ** n_dof) if n_dof <= 20 else (1 << 30)
+
+    if solvers is None:
+        cand_list: List[str] = []
+        if is_xx:
+            cand_list.append("free_xx_exact")
+        if (
+            full_dim <= 4096
+            and not sp.is_fermionic
+            and not sp.is_kondo_lattice
+            and not sp.is_periodic_anderson
+            and not sp.is_multilayer_hubbard
+            and sp.family != "anderson_impurity_1d"
+        ):
+            cand_list.append("exact_full")
+        cand_list.append("sector_exact")
+        is_2d_torus = (
+            sp.family not in ("heisenberg_xyz_chain", "spin1_haldane_chain")
+            and str(sp.bc_x) == "periodic"
+            and str(sp.bc_y) == "periodic"
+        )
+        if sp.family == "kitaev_honeycomb" and is_2d_torus:
+            ana_k = analyze_model(sp)
+            if ana_k["symmetries"]["plaquette_flux_conserved"] and abs(float(sp.kappa or 0.0)) <= 1.0e-12:
+                if int(sp.P) <= 18:
+                    cand_list.append("kitaev_majorana_exact")
+                cand_list.append("majorana_qmc")
+        if (
+            not is_2d_torus
+            and sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain", "jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg")
+            and n_dof <= 24
+        ):
+            cand_list.append("purification")
+        if full_dim <= 4096 and "exact_full" in cand_list:
+            cand_list.append("ftlm")
+    elif tuple(solvers) == ("all",):
+        cand_list = [
+            "free_xx_exact",
+            "exact_full",
+            "sector_exact",
+            "kitaev_majorana_exact",
+            "purification",
+            "ftlm",
+            "metts",
+            "majorana_qmc",
+        ]
+    else:
+        cand_list = [str(s).strip().lower() for s in solvers]
+
+    runs: Dict[str, Dict[str, Any]] = {}
+    e_unit = str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV"
+    e_scale = energy_to_mev(1.0, e_unit)
+
+    for s_name in cand_list:
+        ts0 = time.perf_counter()
+        try:
+            if s_name == "free_xx_exact":
+                if not is_xx:
+                    msg_xx = "free_xx_exact requires an open zero-field 1D XX chain (Jx == Jy, Jz == 0)."
+                    raise SolverRefusalError(msg_xx, {"requested_solver": s_name, "eligible": False, "reason": msg_xx})
+                rx = exact_xx_open_chain_thermodynamics(n_xx, temps, J_meV=j_xx_mev, g_zz=_resolve_g_zz(sp))
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": True,
+                    "u_meV": np.asarray(rx["internal_energy_per_site_meV"], dtype=np.float64).tolist(),
+                    "cv_J_mol_K": np.asarray(rx["specific_heat_J_per_mol_K"], dtype=np.float64).tolist(),
+                    "s_J_mol_K": np.asarray(rx["entropy_J_per_mol_K"], dtype=np.float64).tolist(),
+                    "chi_zz_emu_per_mol": (
+                        np.asarray(rx["chi_zz_emu_per_mol"], dtype=np.float64).tolist()
+                        if compute_susceptibility
+                        else None
+                    ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name == "exact_full":
+                rf = run_ftlm_thermodynamics(sp, temps, method="exact_full")
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": True,
+                    "u_meV": rf.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rf.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": rf.entropy_J_per_mol_K.tolist(),
+                    "chi_zz_emu_per_mol": (
+                        rf.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist() if compute_susceptibility else None
+                    ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name == "sector_exact":
+                decomp = SectorDecomposition.from_spec(sp, energy_unit=e_unit)
+                use_sec_chi = bool(compute_susceptibility and decomp.symmetry_kind == "u1_sz")
+                rs = SectorResolvedThermalSolver(decomp).solve(
+                    temps,
+                    method="exact_sector_lehmann",
+                    compute_susceptibility=use_sec_chi,
+                )
+                chi_zz_sec = (
+                    rs.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist()
+                    if (use_sec_chi and rs.chi_kubo_tensor_emu_per_mol is not None)
+                    else None
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": bool(rs.is_exact),
+                    "symmetry_kind": decomp.symmetry_kind,
+                    "num_sectors": decomp.num_sectors,
+                    "u_meV": rs.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rs.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": rs.entropy_J_per_mol_K.tolist(),
+                    "chi_zz_emu_per_mol": chi_zz_sec,
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name in ("kitaev_majorana_exact", "majorana_qmc"):
+                ana = analyze_model(sp)
+                if sp.family != "kitaev_honeycomb" or not ana["symmetries"]["plaquette_flux_conserved"] or abs(float(sp.kappa or 0.0)) > 1.0e-12:
+                    msg_kit = f"{s_name} requires pure zero-field 2D Kitaev honeycomb with [H, W_p] == 0."
+                    raise SolverRefusalError(msg_kit, {"requested_solver": s_name, "eligible": False, "reason": msg_kit})
+                if str(sp.bc_x) != "periodic" or str(sp.bc_y) != "periodic":
+                    msg_bc = f"{s_name} comparison requires periodic torus boundary conditions."
+                    raise SolverRefusalError(msg_bc, {"requested_solver": s_name, "eligible": False, "reason": msg_bc})
+                kx = float(sp.K if sp.Kx is None else sp.Kx) * e_scale
+                ky = float(sp.K if sp.Ky is None else sp.Ky) * e_scale
+                kz = float(sp.K if sp.Kz is None else sp.Kz) * e_scale
+                # H_spec = +(K_g/4) sigma^g sigma^g == -J_maj sigma^g sigma^g  =>  J_maj = -K_g / 4
+                maj = KitaevHoneycombModel(int(sp.l1), int(sp.l2), jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz)
+                t_dimless = KB_MEV_PER_K * temps
+                if s_name == "kitaev_majorana_exact":
+                    tm = maj.thermodynamics_exact_sectors(t_dimless, parity_projection=True)
+                    is_ex = True
+                else:
+                    tm = maj.thermodynamics_majorana_qmc(
+                        t_dimless,
+                        n_therm=int(qmc_therm_sweeps),
+                        n_sweeps=int(qmc_meas_sweeps),
+                        rng=np.random.default_rng(int(seed)),
+                    )
+                    is_ex = False
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": is_ex,
+                    "u_meV": np.asarray(tm["energy_per_spin"], dtype=np.float64).tolist(),
+                    "cv_J_mol_K": (R_GAS_J_PER_MOL_K * np.asarray(tm["specific_heat_per_spin"], dtype=np.float64)).tolist(),
+                    "s_J_mol_K": (R_GAS_J_PER_MOL_K * np.asarray(tm["entropy_per_spin"], dtype=np.float64)).tolist(),
+                    "chi_zz_emu_per_mol": None,
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name == "purification":
+                rp = run_purification_thermodynamics(
+                    sp,
+                    temps,
+                    chi_max=int(chi_max),
+                    ancilla_gauge="hauschild_u4",
+                    compute_susceptibility=compute_susceptibility,
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": False,
+                    "u_meV": rp.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rp.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": rp.entropy_J_per_mol_K.tolist(),
+                    "chi_zz_emu_per_mol": (
+                        rp.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist()
+                        if (compute_susceptibility and rp.chi_kubo_tensor_emu_per_mol is not None)
+                        else None
+                    ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name == "ftlm":
+                rft = run_ftlm_thermodynamics(
+                    sp,
+                    temps,
+                    method="ftlm",
+                    n_samples=int(ftlm_samples),
+                    n_krylov=int(ftlm_krylov_dim),
+                    seed=int(seed),
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": False,
+                    "u_meV": rft.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rft.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": rft.entropy_J_per_mol_K.tolist(),
+                    "chi_zz_emu_per_mol": (
+                        rft.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist() if compute_susceptibility else None
+                    ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name == "metts":
+                rm = run_metts_thermodynamics(
+                    sp,
+                    temps,
+                    chi_max=int(chi_max),
+                    n_samples=int(metts_samples),
+                    n_warmup=3,
+                    compute_susceptibility=compute_susceptibility,
+                    seed=int(seed),
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": False,
+                    "u_meV": rm.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rm.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": None,
+                    "chi_zz_emu_per_mol": (
+                        rm.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist()
+                        if (compute_susceptibility and rm.chi_kubo_tensor_emu_per_mol is not None)
+                        else None
+                    ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            else:
+                raise ValueError(f"Unknown finite-T solver {s_name!r}.")
+        except (SolverRefusalError, SectorConservationError, ValueError) as exc:
+            runs[s_name] = {
+                "eligible": False,
+                "reason": str(exc),
+                "elapsed_s": time.perf_counter() - ts0,
+            }
+
+    ref_order = ("exact_full", "sector_exact", "free_xx_exact", "kitaev_majorana_exact", "purification", "ftlm", "metts", "majorana_qmc")
+    ref_solver: str | None = None
+    for rk in ref_order:
+        if rk in runs and runs[rk].get("eligible"):
+            ref_solver = rk
+            break
+
+    max_du = 0.0
+    max_dc = 0.0
+    max_dx: float | None = None
+
+    if ref_solver is not None:
+        u_ref = np.asarray(runs[ref_solver]["u_meV"], dtype=np.float64)
+        c_ref = np.asarray(runs[ref_solver]["cv_J_mol_K"], dtype=np.float64)
+        x_ref_raw = runs[ref_solver].get("chi_zz_emu_per_mol")
+        x_ref = np.asarray(x_ref_raw, dtype=np.float64) if x_ref_raw is not None else None
+
+        for s_name, rec in runs.items():
+            if not rec.get("eligible") or s_name == ref_solver:
+                continue
+            du = float(np.max(np.abs(np.asarray(rec["u_meV"], dtype=np.float64) - u_ref)))
+            dc = float(np.max(np.abs(np.asarray(rec["cv_J_mol_K"], dtype=np.float64) - c_ref)))
+            rec["max_abs_energy_diff_meV"] = du
+            rec["max_abs_cv_diff_J_mol_K"] = dc
+            max_du = max(max_du, du)
+            max_dc = max(max_dc, dc)
+            if x_ref is not None and rec.get("chi_zz_emu_per_mol") is not None:
+                dx = float(np.max(np.abs(np.asarray(rec["chi_zz_emu_per_mol"], dtype=np.float64) - x_ref)))
+                rec["max_abs_chi_zz_diff_emu_mol"] = dx
+                max_dx = dx if max_dx is None else max(max_dx, dx)
+
+    eligible_cnt = sum(1 for r in runs.values() if r.get("eligible"))
+    all_ok = bool(eligible_cnt >= 2 and max_du <= float(energy_tol_meV))
+    return FiniteTComparisonReport(
+        spec_dict=sp.to_dict(),
+        temperatures_K=temps.tolist(),
+        reference_solver=ref_solver,
+        runs=runs,
+        max_energy_discrepancy_meV=max_du,
+        max_specific_heat_discrepancy_J_mol_K=max_dc,
+        max_chi_zz_discrepancy_emu_mol=max_dx,
+        energy_tolerance_meV=float(energy_tol_meV),
+        all_consistent=all_ok,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+# ============================================================================
+# 2. Finite-T Real-Time Dynamics & NMR 1/T1 Comparator (`exact_lehmann` vs `barthel_tfd`)
+# ============================================================================
+
+
+@dataclass
+class DynamicalComparisonReport:
+    """Head-to-head comparison between exact Lehmann `3x3` `S(q, w; T)` and Barthel TFD MPS dynamics."""
+
+    num_sites: int
+    temperatures_K: List[float]
+    wightman_tensor_max_abs_diff: float
+    sqw_total_rel_l2_diff: float
+    nmr_inv_t1_exact_s_inv: List[float]
+    nmr_inv_t1_barthel_s_inv: List[float]
+    nmr_inv_t1_max_rel_diff: float
+    kms_error_exact: float
+    kms_error_barthel: float
+    passed: bool
+    elapsed_s: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": "dynamical_comparison",
+            "num_sites": self.num_sites,
+            "temperatures_K": list(self.temperatures_K),
+            "wightman_tensor_max_abs_diff": self.wightman_tensor_max_abs_diff,
+            "sqw_total_rel_l2_diff": self.sqw_total_rel_l2_diff,
+            "nmr_inv_t1_exact_s_inv": list(self.nmr_inv_t1_exact_s_inv),
+            "nmr_inv_t1_barthel_s_inv": list(self.nmr_inv_t1_barthel_s_inv),
+            "nmr_inv_t1_max_rel_diff": self.nmr_inv_t1_max_rel_diff,
+            "kms_error_exact": self.kms_error_exact,
+            "kms_error_barthel": self.kms_error_barthel,
+            "passed": self.passed,
+            "elapsed_s": round(self.elapsed_s, 4),
+        }
+
+    def format_table(self) -> str:
+        verdict = "PASS" if self.passed else "EXCEEDED_TOLERANCE"
+        return (
+            f"=== Finite-T Dynamical Cross-Check (N={self.num_sites}, T={self.temperatures_K} K): {verdict} ===\n"
+            f"  max |C_ab^Barthel(q,t) - C_ab^Lehmann(q,t)| = {self.wightman_tensor_max_abs_diff:.3e}\n"
+            f"  rel-L2 ||S^Barthel(q,w) - S^Lehmann(q,w)||  = {self.sqw_total_rel_l2_diff:.3e}\n"
+            f"  NMR 1/T_1 Lehmann [s^-1] = {[round(x, 3) for x in self.nmr_inv_t1_exact_s_inv]}\n"
+            f"  NMR 1/T_1 Barthel [s^-1] = {[round(x, 3) for x in self.nmr_inv_t1_barthel_s_inv]} "
+            f"(max rel diff = {100.0 * self.nmr_inv_t1_max_rel_diff:.2f}%)\n"
+            f"  elapsed = {self.elapsed_s:.3f}s"
+        )
+
+
+def compare_dynamical_solvers(
+    spec: Any,
+    temperatures_K: Sequence[float] = (8.0,),
+    *,
+    t_max_meV_inv: float = 6.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float = 0.28,
+    chi_cool: int = 24,
+    chi_dyn: int = 32,
+    nmr_isotope: str = "63Cu",
+    hyperfine_T_per_muB: float = 1.0,
+    wightman_tol: float = 1.0e-2,
+    t1_rel_tol: float = 5.0e-2,
+    use_cpp: bool = True,
+) -> DynamicalComparisonReport:
+    """
+    Compares **Exact Full-Spectrum Lehmann `3x3` `S_{ab}(q, w; T)`** (`method="exact_lehmann"`)
+    directly against **Barthel Ancilla-Backwards TFD Real-Time MPS Dynamics** (`method="barthel_tfd"`)
+    and SI-calibrated tensorial Moriya NMR `1 / T_1(T)` under identical `(t_max, dt, eta)` windowing.
+    """
+    t0 = time.perf_counter()
+    common_kw = dict(
+        t_max_meV_inv=float(t_max_meV_inv),
+        dt_meV_inv=float(dt_meV_inv),
+        eta_broadening_meV=float(eta_broadening_meV),
+        chi_cool=int(chi_cool),
+        chi_dyn=int(chi_dyn),
+        nmr_isotope=str(nmr_isotope),
+        hyperfine_T_per_muB=float(hyperfine_T_per_muB),
+        use_off_diagonal_correlations=True,
+        use_cpp=bool(use_cpp),
+    )
+    res_ex = run_finite_t_spin_dynamics(spec, temperatures_K, method="exact_lehmann", **common_kw)
+    res_bt = run_finite_t_spin_dynamics(spec, temperatures_K, method="barthel_tfd", **common_kw)
+
+    if res_ex.wightman_tensor_qt is not None and res_bt.wightman_tensor_qt is not None:
+        w_diff = float(np.max(np.abs(res_bt.wightman_tensor_qt - res_ex.wightman_tensor_qt)))
+    else:
+        w_diff = float(np.max(np.abs(res_bt.wightman_qt - res_ex.wightman_qt)))
+
+    denom_sqw = max(1.0e-15, float(np.linalg.norm(res_ex.sqw_total)))
+    sqw_rel = float(np.linalg.norm(res_bt.sqw_total - res_ex.sqw_total)) / denom_sqw
+
+    t1_ex = np.asarray(res_ex.nmr_inv_t1_s_inv, dtype=np.float64)
+    t1_bt = np.asarray(res_bt.nmr_inv_t1_s_inv, dtype=np.float64)
+    t1_rel = float(np.max(np.abs(t1_bt - t1_ex) / np.maximum(1.0e-12, np.abs(t1_ex))))
+
+    ok = bool(w_diff <= float(wightman_tol) and t1_rel <= float(t1_rel_tol))
+    return DynamicalComparisonReport(
+        num_sites=res_ex.num_sites,
+        temperatures_K=res_ex.temperatures_K.tolist(),
+        wightman_tensor_max_abs_diff=w_diff,
+        sqw_total_rel_l2_diff=sqw_rel,
+        nmr_inv_t1_exact_s_inv=t1_ex.tolist(),
+        nmr_inv_t1_barthel_s_inv=t1_bt.tolist(),
+        nmr_inv_t1_max_rel_diff=t1_rel,
+        kms_error_exact=float(res_ex.detailed_balance_max_rel_error),
+        kms_error_barthel=float(res_bt.detailed_balance_max_rel_error),
+        passed=ok,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+# ============================================================================
+# 3. Built-In 12-Domain Canonical Multi-Method Cross-Verification Suite
+# ============================================================================
+
+
+@dataclass
+class CrossCheckItem:
+    """Single multi-method verification record within `CrossCheckSuiteReport`."""
+
+    suite: str
+    title: str
+    methods_compared: Tuple[str, ...]
+    metric_name: str
+    measured_discrepancy: float
+    tolerance: float
+    passed: bool
+    elapsed_s: float
+    details: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "suite": self.suite,
+            "title": self.title,
+            "methods_compared": list(self.methods_compared),
+            "metric_name": self.metric_name,
+            "measured_discrepancy": self.measured_discrepancy,
+            "tolerance": self.tolerance,
+            "passed": self.passed,
+            "elapsed_s": round(self.elapsed_s, 4),
+            "details": self.details,
+        }
+
+
+@dataclass
+class CrossCheckSuiteReport:
+    """Aggregated report returned by `verify_cross_methods` / CLI `equipoise verify`."""
+
+    items: List[CrossCheckItem]
+    total_elapsed_s: float
+
+    @property
+    def all_passed(self) -> bool:
+        return len(self.items) > 0 and all(it.passed for it in self.items)
+
+    @property
+    def num_passed(self) -> int:
+        return sum(1 for it in self.items if it.passed)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": "cross_method_verification_suite",
+            "all_passed": self.all_passed,
+            "num_passed": self.num_passed,
+            "num_total": len(self.items),
+            "total_elapsed_s": round(self.total_elapsed_s, 4),
+            "items": [it.to_dict() for it in self.items],
+        }
+
+    def format_table(self) -> str:
+        lines: List[str] = [
+            f"=== Equipoise Multi-Method Cross-Verification Suite ({self.num_passed}/{len(self.items)} PASSED in {self.total_elapsed_s:.2f}s) ===",
+            f"{'Suite':<26s} {'Methods Compared':<38s} {'Discrepancy':>13s} {'Tol':>10s} {'Status':>7s}",
+            "-" * 98,
+        ]
+        for it in self.items:
+            m_str = " <-> ".join(it.methods_compared)
+            if len(m_str) > 37:
+                m_str = m_str[:34] + "..."
+            st = "PASS" if it.passed else "FAIL"
+            lines.append(
+                f"{it.suite:<26s} {m_str:<38s} {it.measured_discrepancy:>13.3e} {it.tolerance:>10.1e} {st:>7s}"
+            )
+        return "\n".join(lines)
+
+
+def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 1) T=0 ground state on 3x2 torus (12 spins, avoids circumference-2 duplicate-edge flux twist):
+    #    Lanczos ED <-> Free Majorana BdG <-> 20-Coset Spin CAMPS
+    sp = SpinModelSpec(family="kitaev_honeycomb", l1=3, l2=2, boundary="torus", K=-4.0)
+    cmp_gs = compare_solvers(sp, solvers=["ed", "free_majorana", "camps"], chi_max=20, n_sweeps=8, seed=seed)
+    per = cmp_gs["comparison"]["per_solver"]
+    gs_err = max(
+        float(per["free_majorana"]["abs_energy_error_per_spin"]),
+        float(per["camps"]["abs_energy_error_per_spin"]),
+    )
+    # 2) Finite-T & real-time 2-vison quench across all 32 Z_2 flux sectors <-> Free Majorana BdG Pfaffian
+    fx = compare_kitaev_flux_sectors_with_majorana_reference(l1=3, l2=2, temperatures_T=(0.4, 1.2))
+    disc = max(gs_err, float(fx["thermo_energy_max_abs_err"]), float(fx["realtime_s_aa_max_abs_err"]))
+    tol = 1.0e-6
+    return CrossCheckItem(
+        suite="kitaev_representations",
+        title="2D Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench)",
+        methods_compared=("Lanczos_ED", "Free_Majorana", "Z2_Flux_Sectors", "Spin_CAMPS"),
+        metric_name="max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"gs_err_per_spin": gs_err, "thermo_err": fx["thermo_energy_max_abs_err"], "quench_err": fx["realtime_s_aa_max_abs_err"]},
+    )
+
+
+def _suite_stabilizer_vs_statevector(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    sp = SpinModelSpec(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=1.0)
+    cmp_tc = compare_solvers(sp, solvers=["ed", "stabilizer", "camps"], chi_max=8, n_sweeps=4, seed=seed)
+    per = cmp_tc["comparison"]["per_solver"]
+    disc = max(
+        float(per["stabilizer"]["abs_energy_error_per_spin"]),
+        float(per["camps"]["abs_energy_error_per_spin"]),
+    )
+    tol = 1.0e-11
+    return CrossCheckItem(
+        suite="stabilizer_toric_code",
+        title="2D Toric Code Stabilizer Tableau vs Exact Statevector ED vs chi=1 Spin CAMPS",
+        methods_compared=("Pauli_Stabilizer", "Lanczos_ED", "Spin_CAMPS"),
+        metric_name="max |ΔE0/P|",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    sp = SpinModelSpec(family="spin1_haldane_chain", n_sites=6, boundary="open", J=1.0, beta_bq=1.0 / 3.0)
+    cmp_s1 = compare_solvers(sp, solvers=["aklt_exact", "ed", "mps"], chi_max=16, n_sweeps=8, seed=seed)
+    per = cmp_s1["comparison"]["per_solver"]
+    e_aklt = float(per["aklt_exact"]["energy_per_bond"])
+    disc = max(
+        abs(e_aklt - (-2.0 / 3.0)),
+        float(per["ed"]["abs_energy_error_per_spin"]),
+        float(per["mps"]["abs_energy_error_per_spin"]),
+    )
+    tol = 1.0e-8
+    return CrossCheckItem(
+        suite="spin1_aklt_spt",
+        title="Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG",
+        methods_compared=("AKLT_Exact_MPS", "U1_Sector_ED", "Spin1_DMRG"),
+        metric_name="max(|E_bond + 2/3|, |ΔE0/L|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _suite_fermion_and_kondo(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 2x2 Hubbard ladder: Canonical (N_up, N_dn) Kronecker ED vs 12-Coset Z2^F Fermionic CAMPS vs MPS
+    sp_hub = SpinModelSpec(family="hubbard_2d", l1=2, l2=2, boundary="open", t=1.0, t_perp=1.2, U=4.0, n_up=2, n_down=2)
+    cmp_f = compare_solvers(sp_hub, solvers=["ed", "camps", "mps"], chi_max=28, n_sweeps=8, seed=seed)
+    per_f = cmp_f["comparison"]["per_solver"]
+    err_f = max(
+        float(per_f["camps"]["abs_energy_error_per_spin"]),
+        float(per_f["mps"]["abs_energy_error_per_spin"]),
+    )
+    # 1D Kondo lattice (L=3): Canonical (N_c, 2Sz) ED vs Hybrid (12,4,4) Fermion-Spin CAMPS
+    sp_kl = SpinModelSpec(family="kondo_lattice_1d", n_sites=3, boundary="open", t=1.0, J_K=2.5, J_H=0.3)
+    cmp_k = compare_solvers(sp_kl, solvers=["ed", "camps"], chi_max=28, n_sweeps=8, seed=seed)
+    err_k = float(cmp_k["comparison"]["per_solver"]["camps"]["abs_energy_error_per_spin"])
+    disc = max(err_f, err_k)
+    tol = 1.0e-4
+    return CrossCheckItem(
+        suite="fermion_kondo_camps",
+        title="Canonical Fermion/Kondo Sector Kronecker ED vs 12-Coset Z2^F & (12,4,4) Hybrid CAMPS",
+        methods_compared=("Canonical_Sector_ED", "12Coset_Fermion_CAMPS", "Hybrid_Kondo_CAMPS"),
+        metric_name="max |ΔE0/mode|",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    sp_xx = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="open", Jx=2.0, Jy=2.0, Jz=0.0)
+    rep = compare_finite_t_solvers(
+        sp_xx,
+        temperatures_K=(6.0, 20.0, 60.0),
+        solvers=("free_xx_exact", "exact_full", "sector_exact", "purification"),
+        chi_max=16,
+        energy_tol_meV=5.0e-3,
+        seed=seed,
+    )
+    disc = max(rep.max_energy_discrepancy_meV, float(rep.max_chi_zz_discrepancy_emu_mol or 0.0))
+    tol = 5.0e-3
+    return CrossCheckItem(
+        suite="finite_t_four_way",
+        title="Finite-T 4-Method Equivalence: Free-Fermion JW vs Full-2^L Gibbs vs U(1) Sectors vs TFD Purification",
+        methods_compared=("Jordan_Wigner_Exact", "Full_Lehmann", "U1_Sector_Gibbs", "TFD_Purification"),
+        metric_name="max(|Δu| [meV], |Δχ_zz| [emu/mol])",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(rep.all_consistent and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _suite_dynamics_and_nmr_t1(seed: int) -> CrossCheckItem:
+    _ = seed
+    sp_dm = SpinModelSpec(
+        family="heisenberg_xyz_chain",
+        n_sites=5,
+        boundary="open",
+        Jx=1.0,
+        Jy=0.7,
+        Jz=1.3,
+        Dm=(0.0, 0.0, 0.35),
+    )
+    rep = compare_dynamical_solvers(
+        sp_dm,
+        temperatures_K=(8.0,),
+        t_max_meV_inv=5.0,
+        dt_meV_inv=0.08,
+        eta_broadening_meV=0.30,
+        chi_cool=20,
+        chi_dyn=24,
+        nmr_isotope="63Cu",
+        hyperfine_T_per_muB=1.0,
+    )
+    disc = max(rep.wightman_tensor_max_abs_diff, 0.1 * rep.nmr_inv_t1_max_rel_diff)
+    tol = 6.0e-3
+    return CrossCheckItem(
+        suite="dynamics_barthel_vs_lehmann",
+        title="Off-Diagonal 3x3 S_ab(q,w;T) & SI Moriya 63Cu 1/T1: Exact Lehmann vs Barthel Ancilla-Backwards TFD",
+        methods_compared=("Exact_Lehmann_3x3", "Barthel_TFD_MPS"),
+        metric_name="max(|ΔC_ab(t)|, 0.1·rel_err(1/T1))",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(rep.passed and disc <= tol),
+        elapsed_s=rep.elapsed_s,
+        details={"t1_rel_diff": rep.nmr_inv_t1_max_rel_diff, "wightman_diff": rep.wightman_tensor_max_abs_diff},
+    )
+
+
+def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
+    _ = seed
+    t0 = time.perf_counter()
+    # 1) 2-site 36x36 Fock SW/Lowdin downfolding vs closed-form Rau-Lee-Kee formula (zeta << J_H << U)
+    ion = solve_single_ion({"shell": "t2g5", "U": 8000.0, "hund": 800.0, "soc": 5.0})
+    proj = project_low_energy_multiplet(ion, keep="lowest_kramers_doublet")
+    t1, t2, t3, t4 = 3.0, 5.0, -4.0, 1.5
+    b_sw = downfold_two_site_exchange(
+        proj, {"angle": 90, "axis": "z", "t1": t1, "t2": t2, "t3": t3, "t4": t4}, method="second_order_sw"
+    )
+    rlk = rau_lee_kee_perturbative_jkgamma(t1=t1, t2=t2, t3=t3, t4=t4, U=8000.0, J_hund=800.0)
+    rlk_diff = max(
+        abs(b_sw.J_meV - rlk["J_meV"]),
+        abs(b_sw.K_meV - rlk["K_meV"]),
+        abs(b_sw.Gamma_meV - rlk["Gamma_meV"]),
+        abs(b_sw.Gamma_prime_meV - rlk["Gamma_prime_meV"]),
+    )
+    # 2) Multi-level CEF dimer: LocalMultipletExpansion exact_full vs TFD Purification on d=4 kept CEF quartet
+    ion_yb = solve_single_ion({"shell": "Yb3+", "crystal_field": {"B20": -0.04, "B40": 0.002, "B44": 0.01}})
+    lme = LocalMultipletExpansion.from_angular_momentum_exchange(
+        ion_yb,
+        keep=4,
+        num_sites=2,
+        bonds=[(0, 1, "b")],
+        bond_j_tensors_meV={"b": 0.05},
+    )
+    r_lme_ex = lme.solve((5.0, 20.0), method="exact_full")
+    r_lme_pu = lme.solve((5.0, 20.0), method="purification", chi_max=16)
+    lme_diff = float(np.max(np.abs(r_lme_ex.chi_kubo_tensor_emu_per_mol - r_lme_pu.chi_kubo_tensor_emu_per_mol)))
+    disc = max(rlk_diff, lme_diff)
+    tol = 2.5e-3
+    return CrossCheckItem(
+        suite="cef_downfolding_multilevel",
+        title="2-Site Fock Exchange Downfolding vs Rau-Lee-Kee Formula & Multi-Level CEF Exact vs Purification",
+        methods_compared=("Fock_2Site_Downfolding", "Rau_Lee_Kee_Analytic", "MultiLevel_CEF_Exact_vs_TFD"),
+        metric_name="max(|Δ(J,K,Γ,Γ')| [meV], |Δχ_CEF| [emu/mol])",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"rlk_max_diff_meV": rlk_diff, "multilevel_chi_diff": lme_diff},
+    )
+
+
+def _suite_impurity_and_dmft_limits(seed: int) -> CrossCheckItem:
+    _ = seed
+    t0 = time.perf_counter()
+    # 1) Finite-T -> 0 multi-sector Lehmann Anderson impurity A_f(w) vs T = 0 continued-fraction Lanczos
+    cmp_imp = compare_finite_t_impurity_with_zero_t_lanczos(n_sites=3, low_temperature_K=0.04, eta_broadening_meV=0.12)
+    spec_diff = float(cmp_imp["spectral_A_max_abs_diff"])
+    # 2) U = 0 non-interacting Matsubara Green's function G_0(iw_n) vs multi-sector Lehmann solver
+    imp_u0 = solve_finite_t_anderson_impurity(
+        (10.0,),
+        U_f_meV=0.0,
+        eps_f_meV=-0.4,
+        bath_energies_meV=(-0.8, +0.9),
+        bath_hybridizations_meV=(0.35, 0.45),
+        n_matsubara=32,
+        compute_susceptibility=False,
+    )
+    u0_err = float(imp_u0.noninteracting_resolvent_max_abs_error)
+    # 3) Bethe-lattice ED-DMFT self-consistency residual |Delta - t^2 G_imp| & |G_loc - G_imp|
+    dmft = run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.5, lattice="bethe", n_bath=4, max_iter=35)
+    dmft_err = max(float(dmft.self_consistency_delta_diff_meV), float(dmft.gloc_gimp_matsubara_max_diff))
+    disc = max(spec_diff, u0_err, dmft_err)
+    tol = 5.0e-3
+    return CrossCheckItem(
+        suite="impurity_and_dmft",
+        title="Finite-T->0 Sector Lehmann vs T=0 Lanczos A_f(w), U=0 Analytic G(iw_n) & Bethe ED-DMFT Fixed Point",
+        methods_compared=("Sector_Lehmann_SIAM", "ZeroT_CF_Lanczos", "Analytic_U0_Greens", "Bethe_ED_DMFT"),
+        metric_name="max(|ΔA(w)|, |ΔG_U0|, |Δ-t^2 G_imp|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"spectral_diff": spec_diff, "u0_greens_err": u0_err, "dmft_self_consistency_err": dmft_err},
+    )
+
+
+def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 1) Polarized Bernu-12 Triangular XXZ + DM: all 12 1-magnon exact quantum ED modes vs 24x24 Colpa LSWT!
+    sp_b12 = SpinModelSpec(
+        family="triangular_2d",
+        cluster_preset="bernu_12",
+        J=1.0,
+        Jz=1.2,
+        Dm=(0.0, 0.0, 0.15),
+        B_cubic=(0.0, 0.0, 8.0),
+    )
+    f_mod = sp_b12.to_frustrated_2d_model()
+    e0_sat = float(f_mod.exact_u1_sector_ed(0)["energy"])
+    sec1 = f_mod.exact_u1_sector_ed(1, k_lowest=12)
+    ed_gaps = np.sort(np.asarray(sec1["lowest_eigenvalues"], dtype=np.float64) - e0_sat)
+    lswt_mod = LinearSpinWaveModel.from_spec(sp_b12)
+    out_lswt = lswt_mod.solve_spectrum([[0.0, 0.0, 0.0]], spin_dirs=np.tile([0.0, 0.0, 1.0], (12, 1)))
+    w12 = np.sort(np.asarray(out_lswt["omegas_meV"][0], dtype=np.float64))
+    err_1mag = max(
+        abs(e0_sat - float(out_lswt["lswt_ground_energy_per_cell_meV"])),
+        float(np.max(np.abs(w12 - ed_gaps))),
+    )
+
+    # 2) Shastry-Sutherland 2x2 torus (N=16) dimer singlet: exact -3/8 J per spin vs chi=1 Spin CAMPS vs U(1)_Sz Plateau ED
+    sp_ss = SpinModelSpec(family="shastry_sutherland_2d", l1=2, l2=2, boundary="torus", J=1.0, J_prime=0.35)
+    cmp_ss = compare_solvers(sp_ss, solvers=["ed", "camps"], chi_max=4, n_sweeps=4, seed=seed)
+    plat_ss = solve_magnetization_plateaus(sp_ss)
+    e_ss_ed = float(cmp_ss["comparison"]["per_solver"]["ed"]["energy_per_spin"])
+    e_ss_camps = float(cmp_ss["comparison"]["per_solver"]["camps"]["energy_per_spin"])
+    e_ss_plat = float(min(s["energy_per_spin_zero_field"] for s in plat_ss.sectors))
+    err_ss = max(abs(e_ss_ed - (-0.375)), abs(e_ss_camps - (-0.375)), abs(e_ss_plat - (-0.375)))
+
+    # 3) Open 1D Classical O(3) Heisenberg Chain: Fisher (1964) analytical exact vs PT Heatbath+Overrelaxation MC
+    sp_cl = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=10, boundary="open", J=1.0)
+    temps_cl = [4.0, 12.0, 30.0]
+    mc_cl = run_classical_spin_mc(sp_cl, temps_cl, spin_length=0.5, n_therm=400, n_sweeps=1400, seed=seed)
+    ex_cl = exact_fisher_1d_classical_chain(temps_cl, num_sites=10, J_meV=1.0, spin_length=0.5)
+    err_cl = float(np.max(np.abs(mc_cl.internal_energy_per_site_meV - ex_cl["internal_energy_per_site_meV"])))
+
+    disc = max(err_1mag, err_ss, err_cl)
+    tol = 1.5e-2
+    return CrossCheckItem(
+        suite="plateaus_lswt_classical",
+        title="Bernu-12 1-Magnon ED vs Colpa LSWT, SS Dimer ED vs chi=1 CAMPS & Fisher Analytic vs Classical O(3) MC",
+        methods_compared=("1Magnon_ED_vs_Colpa_LSWT", "SS_Plateau_ED_vs_chi1_CAMPS", "Fisher1964_vs_Classical_MC"),
+        metric_name="max(|Δω_1mag|, |ΔE_SS|, |Δu_classical|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(err_1mag < 1.0e-11 and err_ss < 1.0e-11 and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"bernu12_1mag_diff_meV": err_1mag, "ss_dimer_diff": err_ss, "fisher_mc_diff_meV": err_cl},
+    )
+
+
+def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 1) 1x1x1 (N=16) Dipolar Spin Ice: Exact 2^16 = 65,536 Boltzmann Partition Function vs Deterministic Loop+BKL CMC
+    dy1 = PyrochloreSpinIceModel(lx=1, material_preset="dy2ti2o7")
+    t_grid = np.geomspace(40.0, 0.40, 12)
+    ex16 = dy1.exact_partition_function_thermodynamics(t_grid)
+    cmc16 = dy1.run_cmc(t_grid, n_therm=450, n_meas=2000, chunk_sweeps=10, loop_moves_per_sweep=5, seed=seed)
+    cmc_err = float(np.max(np.abs(cmc16["energy_per_spin_K"] - np.asarray(ex16["energy_per_spin_K"]))))
+
+    # 2) 3D Ewald dipolar internal field (demag_factor = 1/3) vs open-space spherical cutoff direct lattice sum on magnetized q=0 state
+    oxy = build_pyrochlore_oxygen_sites(dy1)
+    sigma_q0 = np.array([1.0 if (s in (0, 1)) else -1.0 for s in dy1.sublattices], dtype=np.float64)
+    pref_t = (DIPOLE_T_ANG3_PER_MUB * dy1.mu_eff_muB) / (dy1.lattice_a_angstrom ** 3)
+    rcut = 12.0
+    g1d = np.arange(-13, 14, dtype=np.float64)
+    nx, ny, nz = np.meshgrid(g1d, g1d, g1d, indexing="ij")
+    shifts = np.stack([nx.reshape(-1), ny.reshape(-1), nz.reshape(-1)], axis=1)
+    p0 = oxy["tet_center_positions"][0]
+    b_sph = np.zeros(3, dtype=np.float64)
+    for j in range(dy1.n_spins):
+        dv = p0 - (dy1.positions[j] + shifts)
+        r2 = np.sum(dv * dv, axis=1)
+        m = (r2 > 1.0e-12) & (r2 <= rcut * rcut)
+        dvm, rvm = dv[m], np.sqrt(r2[m])
+        mu_d = sigma_q0[j] * dy1.easy_axes[j]
+        b_sph += pref_t * np.sum((3.0 * (dvm @ mu_d)[:, None] * dvm / (rvm[:, None] ** 5)) - (mu_d[None, :] / (rvm[:, None] ** 3)), axis=0)
+    f_ew = build_ewald_dipolar_field_tensor_T(p0[None, :], dy1.positions, dy1.easy_axes, dy1.box_lengths, mu_eff_muB=dy1.mu_eff_muB, lattice_a_angstrom=dy1.lattice_a_angstrom, demag_factor=1.0 / 3.0)
+    ew_sphere_diff = float(np.max(np.abs(f_ew[0] @ sigma_q0 - b_sph)))
+
+    disc = max(cmc_err, ew_sphere_diff)
+    tol = 4.5e-2
+    return CrossCheckItem(
+        suite="spin_ice_cmc_and_ewald",
+        title="2^16 Exact Partition Function vs Deterministic Loop+BKL CMC & 3D Ewald (N=1/3) vs Open-Sphere Dipole Sum",
+        methods_compared=("Exact_2^16_Boltzmann", "Loop_BKL_Deterministic_CMC", "Ewald_vs_Spherical_Direct_Sum"),
+        metric_name="max(|ΔE_CMC| [K], |ΔB_Ewald| [T])",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(ew_sphere_diff < 3.0e-3 and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"cmc_vs_exact_K": cmc_err, "ewald_vs_sphere_T": ew_sphere_diff},
+    )
+
+
+def _suite_thermal_hall_and_bec_qcp(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 1) Colpa symplectic c2 Berry curvature vs 1-magnon spin-flip Bloch Chern + 4-spin dimer ED vs bond-operator BdG
+    th_lim = verify_thermal_hall_solvable_limits(nk=16, seed=seed)
+    # 2) Open-cluster Lehmann energy-current Kubo + Qin-Niu-Shi +2 M_E^z / T Ward cancellation
+    pos_4 = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+    j_dm = -1.0 * np.eye(3, dtype=np.float64) + np.array([[0.0, 0.3, 0.0], [-0.3, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    bonds_4 = [(0, 1, j_dm), (1, 2, j_dm), (2, 3, j_dm), (3, 0, j_dm)]
+    ward = compute_open_cluster_kubo_thermal_hall(pos_4, bonds_4, (10.0,), eff_field_meV=(0.0, 0.0, 0.4))
+    ward_res = max(float(ward.ward_identity_eta0_residual), float(ward.origin_shift_invariance_residual))
+    # 3) YbCl3 BEC-QCP Maxwell magnetocaloric relation |(dM/dT)_H - (dS/dH)_T| & H >= H_s LSWT vs exact 1-magnon
+    bec = Quasi2DMagnonBECModel()
+    sc = bec.scan_phase_diagram((0.25, 0.60), (5.0, 6.2))
+    lswt_2d, n_pol = bec.build_2d_lswt_model(6.5)
+    q_chk = np.array([[0.4, 0.7, 0.0], [1.1, -0.5, 0.0]])
+    w_lswt = np.sort(np.asarray(lswt_2d.solve_spectrum(q_chk, spin_dirs=n_pol)["omegas_meV"]), axis=1)
+    bec_2d = Quasi2DMagnonBECModel(J_perp_over_J=0.0)
+    w_ex = np.sort(bec_2d.exact_high_field_magnon_dispersion_meV(q_chk[:, :2], 6.5), axis=1)
+    bec_lswt_diff = float(np.max(np.abs(w_lswt - w_ex)))
+
+    disc = max(
+        float(th_lim["exact_1magnon_vs_colpa_max_omega_err_meV"]),
+        float(th_lim["exact_1magnon_vs_colpa_max_kappa_err"]),
+        float(th_lim["random_u1_gauge_invariance_residual"]),
+        float(th_lim["isolated_dimer_triplon_vs_ed16_max_err_meV"]),
+        ward_res,
+        float(sc.maxwell_consistency_residual_muB_per_K),
+        bec_lswt_diff,
+    )
+    tol = 1.0e-7
+    return CrossCheckItem(
+        suite="thermal_hall_and_bec_qcp",
+        title="Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs 4-Spin ED, Kubo+2M_E/T Ward & BEC Maxwell Identity",
+        methods_compared=("Colpa_c2_vs_1Magnon_Bloch", "Triplon_vs_4Spin_ED", "Kubo_QinNiuShi_Ward", "BEC_Maxwell_LSWT"),
+        metric_name="max(Berry/dimer/Ward/Maxwell/LSWT residual)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(bool(th_lim["passed_all_audits"]) and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _suite_disorder_sdrg_and_stretched_nmr(seed: int) -> CrossCheckItem:
+    t0 = time.perf_counter()
+    # 1) 1D XXZ log-variable SDRG decimation vs exact 4-site open quantum ED
+    j_4 = (0.015, 2.0, 0.012)
+    rg4 = run_dasgupta_ma_sdrg(4, couplings_perp=j_4, anisotropy_delta=0.5, boundary="open")
+    from .single_ion import spin_matrices
+
+    s_ops = spin_matrices(0.5)
+    sx, sy, sz = s_ops["Sx"], s_ops["Sy"], s_ops["Sz"]
+    id2 = np.eye(2, dtype=np.complex128)
+
+    def _op4(op: np.ndarray, idx: int) -> np.ndarray:
+        mats = [op if k == idx else id2 for k in range(4)]
+        out = mats[0]
+        for m in mats[1:]:
+            out = np.kron(out, m)
+        return out
+
+    h4 = np.zeros((16, 16), dtype=np.complex128)
+    for b_i, jb in enumerate(j_4):
+        h4 += jb * (_op4(sx, b_i) @ _op4(sx, b_i + 1) + _op4(sy, b_i) @ _op4(sy, b_i + 1) + 0.5 * (_op4(sz, b_i) @ _op4(sz, b_i + 1)))
+    ev4 = np.linalg.eigvalsh(h4)
+    gap_ed = float(ev4[1] - ev4[0])
+    gap_rg = float(rg4.singlet_bonds[-1].singlet_triplet_gap_meV)
+    sdrg_err = abs(gap_ed - gap_rg)
+
+    # 2) Quenched-disorder U(1)_Sz ensemble local-vs-bulk susceptibility & NMR 1st-moment Knight-shift sum rule
+    ens = run_disordered_spin_ensemble("1d_chain", n_sites=6, temperatures_K=(0.5, 2.0), b_ext_T=2.0, n_samples=4, disorder_delta=0.6, seed=seed)
+    nmr_d = simulate_disordered_nmr_and_stretched_t1(ens)
+    sum_rule_err = max(float(ens.site_vs_bulk_chi_sum_rule_residual), float(nmr_d.first_moment_vs_bulk_sum_rule_residual_percent))
+
+    # 3) Analytical beta = 1/2 Pollak-Johnston inverse-Laplace pair vs stretched-exponential fitter
+    t_delays = np.geomspace(1.0e-3, 25.0, 60)
+    r_exact_half = np.exp(-np.sqrt(t_delays / 1.0))
+    fit_half = fit_stretched_exponential_recovery(t_delays, r_exact_half)
+    johnston_err = max(abs(fit_half.stretched_exponent_beta - 0.5), abs(fit_half.johnston_mean_t1_s - 2.0) / 2.0)
+
+    disc = max(sdrg_err, sum_rule_err, johnston_err)
+    tol = 2.5e-3
+    return CrossCheckItem(
+        suite="disorder_sdrg_stretched_nmr",
+        title="Log-SDRG vs 4-Spin ED, Quenched-Disorder NMR First-Moment Sum Rule & Pollak-Johnston beta=1/2 Identity",
+        methods_compared=("Log_SDRG_vs_4Spin_ED", "Local_vs_Bulk_NMR_SumRule", "Pollak_Johnston_Laplace"),
+        metric_name="max(|Δ_SDRG|, |ΔK_1st_moment|, |Δβ_Johnston|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=(disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+_SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
+    "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
+    "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
+    "spin1_aklt_spt": ("Spin-1 AKLT analytical MPS (-2/3) vs U(1) ED vs Spin-1 DMRG", _suite_spin1_haldane_aklt),
+    "fermion_kondo_camps": ("Canonical Fermion & Kondo sector ED vs 12-coset & Hybrid CAMPS", _suite_fermion_and_kondo),
+    "finite_t_four_way": ("Finite-T 4-way: Jordan-Wigner vs Full Gibbs vs U(1) Sectors vs TFD Purification", _suite_finite_t_four_way),
+    "dynamics_barthel_vs_lehmann": ("Off-diagonal 3x3 S(q,w;T) & Moriya 1/T1: Exact Lehmann vs Barthel TFD", _suite_dynamics_and_nmr_t1),
+    "cef_downfolding_multilevel": ("2-site Fock downfolding vs Rau-Lee-Kee & Multi-level CEF Exact vs Purification", _suite_cef_downfolding_and_multilevel),
+    "impurity_and_dmft": ("Finite-T->0 Sector SIAM vs T=0 Lanczos, U=0 G(iw_n) & Bethe ED-DMFT", _suite_impurity_and_dmft_limits),
+    "plateaus_lswt_classical": ("Bernu-12 1-magnon ED vs Colpa LSWT, SS dimer CAMPS & Fisher vs Classical MC", _suite_plateaus_lswt_and_classical),
+    "spin_ice_cmc_and_ewald": ("1x1x1 2^16 Exact vs Loop/BKL Spin-Ice CMC & 3D Ewald (N=1/3) vs Sphere Cutoff", _suite_spin_ice_cmc_and_ewald),
+    "thermal_hall_and_bec_qcp": ("Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs ED, Ward & BEC Maxwell", _suite_thermal_hall_and_bec_qcp),
+    "disorder_sdrg_stretched_nmr": ("1D Log-SDRG vs 4-Spin ED, Quenched NMR Sum Rule & Johnston beta=1/2", _suite_disorder_sdrg_and_stretched_nmr),
+}
+
+_SUITE_ALIASES: Dict[str, str] = {
+    "kitaev": "kitaev_representations",
+    "toric": "stabilizer_toric_code",
+    "stabilizer": "stabilizer_toric_code",
+    "spin1": "spin1_aklt_spt",
+    "aklt": "spin1_aklt_spt",
+    "fermion": "fermion_kondo_camps",
+    "kondo": "fermion_kondo_camps",
+    "thermo": "finite_t_four_way",
+    "finite_t": "finite_t_four_way",
+    "dynamics": "dynamics_barthel_vs_lehmann",
+    "t1": "dynamics_barthel_vs_lehmann",
+    "cef": "cef_downfolding_multilevel",
+    "downfolding": "cef_downfolding_multilevel",
+    "impurity": "impurity_and_dmft",
+    "dmft": "impurity_and_dmft",
+    "plateaus": "plateaus_lswt_classical",
+    "lswt": "plateaus_lswt_classical",
+    "classical": "plateaus_lswt_classical",
+    "spin_ice": "spin_ice_cmc_and_ewald",
+    "ewald": "spin_ice_cmc_and_ewald",
+    "thermal_hall": "thermal_hall_and_bec_qcp",
+    "bec": "thermal_hall_and_bec_qcp",
+    "disorder": "disorder_sdrg_stretched_nmr",
+    "sdrg": "disorder_sdrg_stretched_nmr",
+}
+
+
+def list_cross_check_suites() -> List[Dict[str, str]]:
+    """Lists all 12 built-in multi-method verification suites and their descriptions."""
+    return [
+        {"suite": k, "description": desc}
+        for k, (desc, _) in _SUITE_REGISTRY.items()
+    ]
+
+
+def verify_cross_methods(
+    suites: str | Sequence[str] = "all",
+    *,
+    seed: int = 42,
+    raise_on_failure: bool = False,
+) -> CrossCheckSuiteReport:
+    """
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 12
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,spin_ice"` for a subset).
+    """
+    t0 = time.perf_counter()
+    if isinstance(suites, str):
+        raw_tokens = [tok.strip().lower() for tok in suites.split(",") if tok.strip()]
+    else:
+        raw_tokens = [str(tok).strip().lower() for tok in suites if str(tok).strip()]
+
+    if not raw_tokens or raw_tokens == ["all"]:
+        selected_keys = list(_SUITE_REGISTRY.keys())
+    else:
+        selected_keys = []
+        for tok in raw_tokens:
+            if tok == "all":
+                selected_keys = list(_SUITE_REGISTRY.keys())
+                break
+            resolved = _SUITE_ALIASES.get(tok, tok)
+            if resolved not in _SUITE_REGISTRY:
+                valid = ", ".join(list(_SUITE_REGISTRY.keys()) + sorted(_SUITE_ALIASES.keys()))
+                raise ValueError(f"Unknown cross-check suite {tok!r}. Valid suites/aliases: {valid}")
+            if resolved not in selected_keys:
+                selected_keys.append(resolved)
+
+    items: List[CrossCheckItem] = []
+    for sk in selected_keys:
+        _, fn = _SUITE_REGISTRY[sk]
+        items.append(fn(int(seed)))
+
+    report = CrossCheckSuiteReport(items=items, total_elapsed_s=time.perf_counter() - t0)
+    if raise_on_failure and not report.all_passed:
+        failed = [it.suite for it in items if not it.passed]
+        raise AssertionError(f"Cross-method verification failed in suites {failed}:\n{report.format_table()}")
+    return report

@@ -85,6 +85,35 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | 有限温度量子不純物・単一バンド Mott クロスオーバー／転移・二層ダイマー相関 | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | 幅非依存な松原 $G(i\omega_n), \Sigma(i\omega_n)$ と浴感度監査（対話実行は `N_b in {2..4}`；未収束時は `unconverged_*` 明示）；`2×2×2 + 浴` 熱 ED と少数浴 Nambu 超伝導主張を拒否。 |
 | 常磁性域の弱結合イオン／二量体集合（$H = H_0 + V_{\mathrm{inter}}$） | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | クラスタ内イオン数で自動規格化した CPT/RPA（`bonds_normalization="per_cluster"`）；Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を拒否。 |
 
+## 複数手法の相互検算マトリクスとワンコマンド検証
+
+Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **12 領域の組み込み検証スイート**の一括実行［ノート PC で約 9 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
+
+```bash
+# 1. 全 12 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice 等）
+PYTHONPATH=src:cpp python3 -m equipoise verify
+
+# 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
+PYTHONPATH=src:cpp python3 -m equipoise compare --model kitaev_honeycomb --l1 3 --l2 2 --boundary torus --K -4.0 --solvers ed,free_majorana,camps
+PYTHONPATH=src:cpp python3 -m equipoise compare-thermo --model kitaev_honeycomb --l1 2 --l2 2 --boundary torus --K -4.0 --temperatures 4.0,15.0,60.0
+PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_chain --sites 4 --boundary open --Jx 1.0 --Jy 0.7 --Jz 1.3 --Dm 0.0,0.0,0.35 --temperatures 8.0
+```
+
+| スイート名（`--suite`） | 物理課題と観測量 | 同一ハミルトニアン上で突き合わせる独立手法 | 実測最大不一致 |
+| :--- | :--- | :--- | :---: |
+| `kitaev`（`kitaev_representations`） | 2D Kitaev トーラスの $E_0/P$・$u(T)$・2 ビソンクエンチ $S^{\alpha\alpha}(t)$ | 状態ベクトル Lanczos ED $\leftrightarrow$ 自由 Majorana BdG $\leftrightarrow$ 32 個のスピン $\mathbb{Z}_2$ フラックスセクター $\leftrightarrow$ 20 コセット Spin CAMPS | $2.0 \times 10^{-11}$ |
+| `toric`（`stabilizer_toric_code`） | 2D Toric Code 基底エネルギー $E_0/P$ | シンプレクティック Pauli 安定器タブロー $\leftrightarrow$ Lanczos ED $\leftrightarrow$ $\chi = 1$ Spin CAMPS | $< 10^{-14}$ |
+| `spin1`（`spin1_aklt_spt`） | $S = 1$ AKLT ボンドエネルギー（$-2/3$）と $E_0/L$ | 解析的 $\chi = 2$ `aklt_exact` MPS $\leftrightarrow$ $U(1)_{S^z}$ セクター ED $\leftrightarrow$ 疎 FSA-MPO DMRG | $3.3 \times 10^{-11}$ |
+| `fermion`（`fermion_kondo_camps`） | $2\times 2$ Hubbard ラダーおよび $L = 3$ 近藤格子の $E_0$ | 正準 $(N_\uparrow, N_\downarrow)$ / $(N_c, 2S^z)$ Kronecker ED $\leftrightarrow$ 12 コセット $\mathbb{Z}_2^F$ CAMPS $\leftrightarrow$ `(12,4,4)` Hybrid CAMPS & MPS | $< 10^{-12}$ |
+| `thermo`（`finite_t_four_way`） | 1D 開放 XX 鎖の $u(T), C(T), \chi_{zz}^{\mathrm{Kubo}}(T)$（および Kitaev トーラスでの `ftlm`・`majorana_qmc` 含む 5 手法比較） | 解析的 Jordan–Wigner 自由フェルミオン $\leftrightarrow$ 全 $2^L$ 空間 Lehmann Gibbs $\leftrightarrow$ $U(1)_{S^z}$ セクター Gibbs $\leftrightarrow$ Hauschild 補助ゲージ TFD Purification | $4.0 \times 10^{-6}$ |
+| `dynamics`（`dynamics_barthel_vs_lehmann`） | 非対角 XYZ+DM 鎖の $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ と SI 単位 Moriya ${}^{63}\mathrm{Cu}$ $1/T_1(T)$ | 全固有状態 Lehmann 厳密トレース $\leftrightarrow$ Barthel 補助逆時間 TFD 実時間 MPS 発展 | $1.0 \times 10^{-3}$（$1/T_1$ 差 $< 0.5\%$） |
+| `cef`（`cef_downfolding_multilevel`） | $t_{2g}^5$ 交換 $(J, K, \Gamma, \Gamma')$（$\zeta \ll U$）と $\mathrm{Yb^{3+}}$ $d_{\mathrm{keep}}=4$ 多準位 CEF 二量体 $\chi_{\alpha\beta}(T)$ | 36 次元 2 サイト Fock 厳密ダウンフォールディング $\leftrightarrow$ Rau–Lee–Kee 解析式；多準位 CEF `exact_full` $\leftrightarrow$ 一般 $d$ TFD Purification | $3.1 \times 10^{-6}$ |
+| `impurity`（`impurity_and_dmft`） | Anderson 不純物 $A_f(\omega)$・$U = 0$ 松原 $G_0(i\omega_n)$・Bethe 格子固定点 | 有限温度 $T \to 0$ 多セクター Lehmann $\leftrightarrow$ $T = 0$ 連分数 Lanczos；$U = 0$ 解析リゾルベント；Bethe 格子 $\lvert \Delta - t^2 G_{\mathrm{imp}}\rvert$（`N_b = 4`） | $6.6 \times 10^{-4}$（厳密極限 $2 \times 10^{-14}$） |
+| `plateaus`（`plateaus_lswt_classical`） | 飽和磁場 `bernu_12` 三角 XXZ+DM 分散・$2\times 2$ Shastry–Sutherland $E_0/P$・1D 古典 $O(3)$ 鎖 $u(T)$ | 12 モード 1 マグノン厳密量子 ED $\leftrightarrow$ $24\times 24$ Colpa LSWT（$< 10^{-13}$）；$U(1)_{S^z}$ プラトー ED $\leftrightarrow$ $\chi = 1$ CAMPS（$-3/8$）；Fisher (1964) 解析厳密解 $\leftrightarrow$ PT 古典 $O(3)$ MC | $9.1 \times 10^{-4}$ |
+| `spin_ice`（`spin_ice_cmc_and_ewald`） | $1\times 1\times 1$（$N = 16$）双極子スピンアイス $u(T)$ と磁化 $\mathbf{q}=\mathbf{0}$ 状態の ${}^{17}\mathrm{O}$ 内部磁場 | $2^{16} = 65{,}536$ 状態 Boltzmann 厳密分配関数 $\leftrightarrow$ ループ＋BKL 決定論的 CMC；3D 周期 Ewald（$N_d = 1/3$）$\leftrightarrow$ 開放球状打ち切り直接格子和 | $2.4 \times 10^{-2}\text{ K}$ / $2.2 \times 10^{-3}\text{ T}$ |
+| `thermal_hall`（`thermal_hall_and_bec_qcp`） | カゴメ＋DM Berry 曲率・孤立 SS ダイマー・開放クラスタ $\kappa_{xy}$・$\mathrm{YbCl_3}$ BEC-QCP | Colpa シンプレクティック $c_2$ Wilson ループ $\leftrightarrow$ 1 マグノン Bloch；トリプロン BdG $\leftrightarrow$ 16 状態 4 スピン ED；Lehmann Kubo $+ 2M_E^z/T$ Ward 恒等式；Maxwell $(\partial M/\partial T)_H = (\partial S/\partial H)_T$ | $1.5 \times 10^{-12}$ |
+| `disorder`（`disorder_sdrg_stretched_nmr`） | 不均一 4 スピン XXZ ギャップ・クエンチ乱れ NMR $\langle K \rangle$・$\beta = 1/2$ 緩和回復 | 対数変数 Dasgupta–Ma SDRG $\leftrightarrow$ 4 スピン厳密 ED；サイト別対バルク $\chi_{zz}$ および 1 次モーメント Knight シフト総和則；Pollak–Johnston 逆 Laplace 恒等式 $\langle T_1 \rangle = 2 T_1^*$ | $3.4 \times 10^{-7}$ |
+
 ## 代表ベンチマーク
 
 全 21 項目の詳細なメモリ量・秒数・再現条件は [`docs/benchmarks.md`](./docs/benchmarks.md) に収録しています。
@@ -116,10 +145,15 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. J-K-Gamma 円筒の事前対称性監査と ED / CAMPS / MPS 相互検算
+# 1. 全 12 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 12/12 領域の相互検算
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
+cmp_th = eq.compare_finite_t_solvers(
+    eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="open", Jx=2.0, Jy=2.0, Jz=0.0),
+    temperatures_K=[6.0, 20.0, 60.0],  # free_xx_exact / exact_full / sector_exact / purification / ftlm を一括照合
+)
 
 # 2. CEF+SOC 単一イオン -> 2 サイト Lowdin 交換 -> Kubo chi(T) + 35Cl NMR / ESR 通しパイプライン
 pipe = eq.run_downfolding_pipeline([

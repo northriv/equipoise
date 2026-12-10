@@ -219,6 +219,41 @@ class TestPyrochloreSpinIceDeterministicCMC(unittest.TestCase):
             )
             self.assertLess(float(np.max(np.abs(f_a1 - f_a2))), 1.0e-12)
 
+        # Direct open-space spherical cutoff verification of the G = 0 demagnetizing term (demag_factor = 1/3)
+        # on a net-magnetized q = 0 2-in-2-out state (M != 0, where Lorentz cavity +1/3 and sphere demag -1/3 cancel!):
+        from equipoise.resonance import DIPOLE_T_ANG3_PER_MUB
+
+        sigma_q0 = np.array([1.0 if (s in (0, 1)) else -1.0 for s in dy1.sublattices], dtype=np.float64)
+        pref_t = (DIPOLE_T_ANG3_PER_MUB * dy1.mu_eff_muB) / (dy1.lattice_a_angstrom ** 3)
+        rcut = 14.0
+        grid_1d = np.arange(-15, 16, dtype=np.float64)
+        nx, ny, nz = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing="ij")
+        shifts = np.stack([nx.reshape(-1), ny.reshape(-1), nz.reshape(-1)], axis=1)
+        for p_probe in (oxy["tet_center_positions"][0], oxy["bridging_48f_positions"][0]):
+            b_sphere = np.zeros(3, dtype=np.float64)
+            for j in range(dy1.n_spins):
+                d_vec = p_probe - (dy1.positions[j] + shifts)
+                r2 = np.sum(d_vec * d_vec, axis=1)
+                mask = (r2 > 1.0e-12) & (r2 <= rcut * rcut)
+                dv = d_vec[mask]
+                rv = np.sqrt(r2[mask])
+                mu_dir = sigma_q0[j] * dy1.easy_axes[j]
+                mdotr = dv @ mu_dir
+                b_sphere += pref_t * np.sum(
+                    (3.0 * mdotr[:, None] * dv / (rv[:, None] ** 5)) - (mu_dir[None, :] / (rv[:, None] ** 3)),
+                    axis=0,
+                )
+            f_ew_sphere = build_ewald_dipolar_field_tensor_T(
+                p_probe[None, :],
+                dy1.positions,
+                dy1.easy_axes,
+                dy1.box_lengths,
+                mu_eff_muB=dy1.mu_eff_muB,
+                lattice_a_angstrom=dy1.lattice_a_angstrom,
+                demag_factor=1.0 / 3.0,
+            )
+            np.testing.assert_allclose(f_ew_sphere[0] @ sigma_q0, b_sphere, atol=2.0e-3)
+
         # Zero-field Dy2Ti2O7 17O NMR across ice-rule (0.35 K) and thermally excited monopole gas (4.5 K)
         nmr0 = simulate_spin_ice_17o_nmr(
             lx=2,
