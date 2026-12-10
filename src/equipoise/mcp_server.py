@@ -50,7 +50,7 @@ EQUIPOISE_MCP_INSTRUCTIONS = """\
 You are connected to the Equipoise Quantum Spin Laboratory via its embedded interactive Python kernel and Copy-on-Write Software Transactional Memory (STM) tree (`kamestm`).
 Pre-imported kernel globals: `eq` (`equipoise`), `np` (`numpy`), `SpinModelSpec`, `Root()`, `Snapshot()`, `Transaction()`, `RunNode`, `sleep(sec)`, and `mcp_checkpoint(progress)`.
 
-IMPORTANT: Call `equipoise_api` first to learn the Python API, the 15 supported quantum lattice model families, scientific guardrails, and the `Snapshot(Root()["active"])` intermediate-state payload interface.
+IMPORTANT: Call `equipoise_api` first to learn the Python API, the 18 supported quantum lattice model families, scientific guardrails, and the `Snapshot(Root()["active"])` intermediate-state payload interface.
 
 Workflow for calculations & live intermediate-state inspection:
 1. Pre-flight audit: Always run `eq.analyze_model(spec)` (or the `analyze_model` tool) first, display `hamiltonian_preview`, and verify `assumption_checklist`, `geometry_warnings`, and `solver_eligibility`.
@@ -99,7 +99,8 @@ Core functions (`import equipoise as eq`):
 - `lme = eq.LocalMultipletExpansion.from_angular_momentum_exchange(ion, keep="ground_plus_first_excited", num_sites=10, bonds=[(i,i+1,"b") for i in range(9)], bond_j_tensors_meV={"b": 0.2})` (or `.from_fock_downfolding(...)`) & `lme.solve([4.0, 15.0, 40.0], method="auto", chi_max=24)` -> non-conserved multi-level CEF + exchange lattice (`[H, P_n] != 0`), dual `CEFCutoffAudit`, zero-`chi_VV`-double-counted Schottky `C(T)`, `chi(T)`, full `3x3` `S_{ab}(q, omega; T)`, & NMR `1/T_1(T)`, scaling beyond `d_keep^N = 65,536` via general-`d` MPS `"purification"`, `"metts"`, and `"barthel_tfd"` dynamics
 - `em = eq.EffectiveModel.pam_to_kondo_lattice(n_sites=4, J_K_target=1.6)` (or `.multilevel_cef_to_pseudospin(...)` / `.softcore_to_hardcore_boson(...)` / `.fock_cluster_to_spin_exchange(...)`); `cert = em.certify_limit()` -> `StageKind.SUBSPACE_PROJECTION` `LimitCertificate` auditing small-cluster ED residuals, operator pullbacks, and empirical power-law `O(epsilon^p)` convergence; plus `eq.cluster_perturbation_susceptibility(...)` (CPT/RPA inter-cluster magnetic dressing with Stoner `T_N` audit) and `eq.project_residual_perturbation(...)` (2nd-order Schrieffer-Wolff residual projection & dressed observable pullback)
 - `nmr = eq.NMRProbe("139La", nu_Q_MHz=5.952, eta=0.05)` / `esr = eq.ESRProbe.from_projected_multiplet(proj)` / `nv = eq.ODMRProbe.diamond_nv_minus(host_nitrogen="14N")` -> unified local-spin magnetic resonance spectra, Redfield `T_1` normal modes, & `moriya_t1_form_factor_rate` / `nv_stray_field_t1_rate`
-- `plat = eq.solve_magnetization_plateaus(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))` (or `"kagome_2d"`, `"shastry_sutherland_2d"`), `eq.audit_plateau_commensurability(spec, (1, 3))`, `eq.simulate_plateau_nmr_spectrum(spec, target_m_over_msat=(1, 3), isotope="59Co")`, & `eq.scan_field_magnetization(spec, fields_h)` -> exact single-pass `U(1)_{S^z}` convex-hull `M(H, T)`, OYA commensurability & 1st-order localized-magnon / metamagnetic jump audits, & superlattice NMR line splitting
+- `plat = eq.solve_magnetization_plateaus(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))` (or `"kagome_2d"`, `"shastry_sutherland_2d"` [Miyahara-Ueda convention: `J` = intradimer diagonal, `J_prime` = interdimer square]), `eq.audit_plateau_commensurability(spec, (1, 3))`, `eq.simulate_plateau_nmr_spectrum(spec, target_m_over_msat=(1, 3), isotope="59Co")`, `eq.scan_field_magnetization(spec, fields_h)`, & `eq.render_frustrated_plateaus_nmr_html()` -> exact single-pass `U(1)_{S^z}` convex-hull `M(H, T)`, OYA commensurability & 1st-order localized-magnon / metamagnetic jump audits (`hc1_within_scanned_window`, `thermodynamic_certification="unscaled_finite_cluster_candidate"`), & superlattice NMR line splitting
+- `cmc = eq.run_classical_spin_mc(spec, [0.5, 2.0, 10.0, 40.0], n_therm=400, n_sweeps=1000, n_overrelaxation=3)`, `eq.luttinger_tisza_lower_bound(spec)`, `eq.exact_fisher_1d_classical_chain(temps)`, & `eq.compare_quantum_and_classical_plateaus(J_meV=1.0)` -> color-sublattice-vectorized classical `O(3)` spin Parallel-Tempering spherical Heatbath + Overrelaxation MC across arbitrary `3x3` bond exchange + DM + single-ion anisotropy (with live STM `qmc_parallel_tempering` snapshots, Jackknife errors, `tau_int`, Luttinger-Tisza lower bounds, and `S^2` vs `S(S+1)` / classical equipartition guardrails)
 - `scn = eq.scan_parameter(spec, "t_perp", [0.5, 1.0, 1.25, 1.5, 2.5], solvers=["ed"])`
 - `html = eq.render_experiment_html(scn)` (returning an HTML/SVG string or open `matplotlib` figure from `execute_code` auto-saves it under `.equipoise_mcp/plots/`!)
 """,
@@ -152,7 +153,7 @@ Pattern:
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification across all 15 supported model families.",
+    "description": "Declarative quantum lattice model specification across all 18 supported model families.",
     "properties": {
         "family": {
             "type": "string",

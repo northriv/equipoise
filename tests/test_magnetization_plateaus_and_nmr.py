@@ -13,9 +13,10 @@ Comprehensive unit and physics-validation tests for `equipoise.plateaus` and DMF
      (`||H|Psi> - E|Psi>|| < 1e-13`, `sigma_H^2 < 1e-26`) and macroscopic `Delta(m/m_sat) = 2/9`
      jump at `h_sat = 3 J`.
   4. Shastry-Sutherland orthogonal-dimer lattice (`2x2` cells = `4x4` sites, `N = 16`, `8` dimers):
-     exact zero-variance dimer-singlet ground state `E_0 = -(3/4) J' N_dimer`, `chi = 1` (`S_max = 0`)
-     20-coset Spin `CAMPS` disentangling vs `chi = 2` (`S_max = ln 2`) standard `MPS`, `m = 0, 1/4, 1/2`
-     plateaus, and `11B` (`dimer_bridging`) / `63Cu` (`onsite`, quadrupolar `I = 3/2`) NMR splitting.
+     standard `SrCu_2(BO_3)_2` literature convention (`J` = intradimer diagonal, `J_prime` = `J'` =
+     interdimer square), exact zero-variance dimer-singlet ground state `E_0 = -(3/4) J N_dimer`,
+     `chi = 1` (`S_max = 0`) 20-coset Spin `CAMPS` disentangling vs `chi = 2` (`S_max = ln 2`)
+     standard `MPS`, `m = 0, 1/2` plateaus, and `11B` (`dimer_bridging`) / `63Cu` NMR splitting.
   5. Deterministic guardrails (`SectorConservationError` on broken `U(1)_Sz`, `SolverRefusalError`
      on sector-dimension caps, `scan_field_magnetization` tilted-field fallback, and ED-DMFT
      unconverged flag + bath-cap guardrails).
@@ -119,7 +120,11 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         # Exact analytical saturation field on K-commensurate triangular lattice: h_sat = 3*Jz + 1.5*J = 5.1
         self.assertAlmostEqual(plat.saturation_field_h, 3.0 * 1.2 + 1.5 * 1.0, places=11)
         cand_map = {c["m_fraction"]: c for c in plat.candidate_plateaus}
-        self.assertIn("1/3", cand_map)
+        # Reject finite-size 1/N steps m=0 (enh=1.07) and m=2/3 (enh=1.37, S^zz=0.23); keep only 1/3 uud!
+        self.assertEqual(list(cand_map.keys()), ["1/3"])
+        self.assertTrue(cand_map["1/3"]["hc1_within_scanned_window"])
+        self.assertEqual(cand_map["1/3"]["thermodynamic_certification"], "unscaled_finite_cluster_candidate")
+        self.assertNotIn("lower_bound_certified", cand_map["1/3"])
         self.assertGreater(cand_map["1/3"]["width_over_mean_fs_step"], 1.5)
         self.assertGreater(cand_map["1/3"]["szz_ordering_peak"], 0.8)
 
@@ -178,14 +183,20 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         self.assertGreater(cand_map["7/9"]["width_h"], 0.05)
 
     def test_shastry_sutherland_exact_dimer_singlet_camps_chi1_and_superlattice_nmr(self) -> None:
+        # Standard Miyahara-Ueda / SrCu2(BO3)2 convention: J = intradimer diagonal (1.0), J_prime = interdimer square (0.35)
         sp_ss = eq.SpinModelSpec(
             family="shastry_sutherland_2d",
             l1=2,
             l2=2,
             boundary="torus",
-            J=0.35,
-            J_prime=1.0,
+            J=1.0,
+            J_prime=0.35,
         )
+        # Also verify explicit J_dimer / J_inter aliases resolve to identical couplings
+        sp_ss_alias = eq.SpinModelSpec.from_dict(
+            {"family": "shastry_sutherland_2d", "l1": 2, "l2": 2, "boundary": "torus", "J_dimer": 1.0, "J_inter": 0.35}
+        )
+        self.assertEqual(sp_ss.resolved_frustrated_2d_couplings(), sp_ss_alias.resolved_frustrated_2d_couplings())
         self.assertEqual(sp_ss.P, 16)
         plat = eq.solve_magnetization_plateaus(sp_ss)
         cert = plat.analytical_benchmarks["shastry_sutherland_dimer_singlet"]
@@ -268,6 +279,30 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
 
         with self.assertRaises(eq.SolverRefusalError):
             eq.run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.5, n_bath=6)
+
+    def test_safe_svd_gram_urv_fallback_accuracy(self) -> None:
+        from equipoise.spin1 import safe_svd
+
+        rng = np.random.default_rng(20261210)
+        for m, n in ((12, 7), (7, 12), (9, 9)):
+            a_cplx = rng.standard_normal((m, n)) + 1.0j * rng.standard_normal((m, n))
+            # Inject exact degeneracies + rank deficiency + multiscale singular values
+            u0, _, vh0 = np.linalg.svd(a_cplx, full_matrices=False)
+            k = min(m, n)
+            sv_targ = np.array([3.0, 3.0, 1.0e-2, 1.0e-4, 1.0e-4, 1.0e-7, 1.0e-9, 0.0, 0.0][:k], dtype=np.float64)
+            mat = (u0 * sv_targ[None, :]) @ vh0
+
+            u_fb, sv_fb, vh_fb = safe_svd(mat, force_fallback=True)
+            self.assertEqual(u_fb.shape, (m, k))
+            self.assertEqual(vh_fb.shape, (k, n))
+            np.testing.assert_allclose(u_fb.conj().T @ u_fb, np.eye(k), atol=1.0e-13)
+            np.testing.assert_allclose(vh_fb @ vh_fb.conj().T, np.eye(k), atol=1.0e-13)
+            np.testing.assert_allclose(sv_fb, np.sort(sv_targ)[::-1], atol=1.0e-13)
+            np.testing.assert_allclose((u_fb * sv_fb[None, :]) @ vh_fb, mat, atol=1.0e-13)
+
+        html = eq.render_frustrated_plateaus_nmr_html()
+        self.assertIn("Frustrated 2D Magnetization Plateaus", html)
+        self.assertIn("unscaled_finite_cluster_candidate", html)
 
 
 if __name__ == "__main__":

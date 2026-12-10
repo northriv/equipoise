@@ -69,7 +69,7 @@ from .camps import (
 from .frames import IdentityFrame, UnitaryFrame, resolve_named_frame
 from .lab import SpinModelSpec, build_pauli_hamiltonian
 from .single_ion import spin_matrices
-from .spin1 import LocalHilbertSpace, LocalOperatorMPO
+from .spin1 import LocalHilbertSpace, LocalOperatorMPO, safe_svd
 from .stm import RunNode, scoped_solver_run, stm_check_stopped
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
@@ -99,7 +99,7 @@ _CL2_U1_4_UNITARIES: Tuple[np.ndarray, ...] = tuple(
 
 
 def _polar_unitary(mat: np.ndarray) -> np.ndarray:
-    u, _, vh = np.linalg.svd(mat, full_matrices=False)
+    u, _, vh = safe_svd(mat)
     return u @ vh
 
 
@@ -869,7 +869,7 @@ def _svd_split_super_two_site(
     )
 
     if not use_u1:
-        u_m, sv, vh_m = np.linalg.svd(mat, full_matrices=False)
+        u_m, sv, vh_m = safe_svd(mat)
         keep = min(int(chi_max), int(np.sum(sv > svd_cutoff * float(sv[0]))))
         keep = max(1, keep)
         u_k = u_m[:, :keep]
@@ -898,7 +898,7 @@ def _svd_split_super_two_site(
             sub = mat[np.ix_(r_idx, c_idx)]
             if float(np.linalg.norm(sub)) <= 1.0e-16:
                 continue
-            ub, sb, vhb = np.linalg.svd(sub, full_matrices=False)
+            ub, sb, vhb = safe_svd(sub)
             b_slot = len(block_u_list)
             block_u_list.append((r_idx, c_idx, ub, vhb, int(q_val)))
             for k_i, sval in enumerate(sb):
@@ -1347,7 +1347,7 @@ def _apply_mpo_zipup_and_compress(
                 cur_list.append(q_m.reshape(cz, d, d, kp))
                 carry_3 = r_m.reshape(kp, wr, cr)
             else:
-                u_m, sv, vh_m = np.linalg.svd(mat, full_matrices=False)
+                u_m, sv, vh_m = safe_svd(mat)
                 kp = min(chi_zip, sv.size)
                 s_k = sv[:kp]
                 sn = float(np.linalg.norm(s_k))

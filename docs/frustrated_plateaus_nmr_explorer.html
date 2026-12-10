@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equipoise — Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      --bg: #0b1120;
+      --fg: #e2e8f0;
+      --muted: #94a3b8;
+      --card: #111827;
+      --card-2: #172033;
+      --border: rgba(148, 163, 184, 0.22);
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #38bdf8;
+      --teal: #2dd4bf;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --violet: #a78bfa;
+      --grid: rgba(148, 163, 184, 0.14);
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.48;
+      -webkit-font-smoothing: antialiased;
+    }
+    html.light {
+      --bg: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --card: #ffffff;
+      --card-2: #f1f5f9;
+      --border: rgba(15, 23, 42, 0.15);
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #0284c7;
+      --teal: #0d9488;
+      --amber: #d97706;
+      --rose: #e11d48;
+      --violet: #7c3aed;
+      --grid: rgba(15, 23, 42, 0.10);
+    }
+    body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+    button, select, input { font: inherit; color: inherit; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.91em;
+      padding: 0.08rem 0.32rem;
+      border-radius: 0.25rem;
+      background: rgba(148, 163, 184, 0.16);
+    }
+    .eq-shell { max-width: 1220px; margin: 0 auto; padding: 18px 20px 38px; }
+    .eq-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .eq-nav a {
+      text-decoration: none; color: var(--muted);
+      padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--card); font-weight: 500;
+    }
+    .eq-nav a:hover { color: var(--fg); }
+    .eq-nav a.active {
+      background: var(--primary); color: var(--primary-fg); border-color: var(--primary);
+    }
+    .eq-actions { display: flex; align-items: center; gap: 6px; }
+    .eq-actions a, .eq-theme-btn {
+      text-decoration: none; font-size: 12px; font-weight: 500; padding: 4px 10px;
+      border-radius: 6px; background: var(--card); border: 1px solid var(--border);
+      color: var(--fg); cursor: pointer;
+    }
+    .eq-header { margin-bottom: 14px; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header p { margin: 0; font-size: 12.8px; color: var(--muted); }
+
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+    }
+    .tab-btn {
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 13px;
+      font-size: 12.8px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .tab-btn:hover { color: var(--fg); border-color: var(--accent); }
+    .tab-btn.active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+      margin-bottom: 12px; padding: 10px 14px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    }
+    .controls label { font-size: 12.5px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 7px; }
+    .controls select {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 8px; font-size: 12.5px;
+    }
+    .controls input[type="range"] { width: 155px; accent-color: var(--primary); }
+    .readout {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px; color: var(--accent); font-weight: 700; min-width: 58px;
+    }
+
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px; margin-bottom: 14px;
+    }
+    .kpi {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 12px;
+    }
+    .kpi .k { font-size: 11.5px; color: var(--muted); }
+    .kpi .v {
+      font-size: 14px; font-weight: 700; margin-top: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .grid-2 {
+      display: grid; grid-template-columns: 1.2fr 0.95fr; gap: 14px; margin-bottom: 14px;
+    }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 11px;
+      padding: 13px 15px;
+    }
+    .panel h3 { margin: 0 0 4px; font-size: 14.2px; font-weight: 700; }
+    .panel .sub { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+    canvas { width: 100%; height: 300px; display: block; border-radius: 8px; background: var(--card-2); }
+
+    table {
+      width: 100%; border-collapse: collapse; font-size: 12.2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    th, td {
+      padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; font-family: inherit; }
+    .badge-ok {
+      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+      background: rgba(45, 212, 191, 0.16); color: var(--teal); font-weight: 700;
+    }
+    .badge-fs {
+      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+      background: rgba(148, 163, 184, 0.16); color: var(--muted); font-weight: 600;
+    }
+    .badge-jmp {
+      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+      background: rgba(251, 113, 133, 0.16); color: var(--rose); font-weight: 700;
+    }
+    .guardrail-box {
+      margin-top: 10px; padding: 10px 13px; border-radius: 9px;
+      border-left: 3px solid var(--amber); background: var(--card-2);
+      font-size: 12.2px; color: var(--muted);
+    }
+    .guardrail-box strong { color: var(--fg); }
+  </style>
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem("equipoise-theme");
+        var light = saved ? (saved === "light") : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (light) document.documentElement.classList.add("light");
+      } catch (e) {}
+    })();
+    function toggleEquipoiseTheme() {
+      var isLight = document.documentElement.classList.toggle("light");
+      try { localStorage.setItem("equipoise-theme", isLight ? "light" : "dark"); } catch (e) {}
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = isLight ? "☾ Dark" : "☀ Light";
+      requestAnimationFrame(renderActiveTab);
+    }
+    window.addEventListener("DOMContentLoaded", function() {
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
+    });
+  </script>
+</head>
+<body>
+  <div class="eq-shell">
+    <div class="eq-topbar">
+      <nav class="eq-nav">
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html" class="active">Frustrated Plateaus &amp; NMR</a>
+      </nav>
+      <div class="eq-actions">
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+        <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+      </div>
+    </div>
+
+    <div class="eq-header">
+      <h1>Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</h1>
+      <p>Exact bipartite <code>U(1)_{S^z}</code> Kronecker Lanczos convex-hull curves, Oshikawa–Yamanaka–Affleck (OYA) supercell audits, classical <code>O(3)</code> thermal order-by-disorder comparison, and quadrupolar superlattice NMR line-splitting spectra (<code>equipoise.plateaus</code> &amp; <code>equipoise.classical_mc</code>).</p>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab(0)">1. Triangular 1/3 (uud): Quantum vs Classical MC</button>
+      <button class="tab-btn" onclick="switchTab(1)">2. Kagome 7/9 Magnon Crystal &amp; Δm = 2/9 Jump</button>
+      <button class="tab-btn" onclick="switchTab(2)">3. Shastry–Sutherland (J, J') &amp; χ = 1 CAMPS</button>
+      <button class="tab-btn" onclick="switchTab(3)">4. High-Field Superlattice NMR Simulator (⁵⁹Co / ¹¹B / ⁶³Cu)</button>
+    </div>
+
+    <!-- TAB 1: TRIANGULAR 1/3 -->
+    <div class="tab-pane active" id="pane-0">
+      <div class="controls">
+        <label>Axial Field <code>h = g μ_B B_z</code>:
+          <input type="range" id="tri-h" min="0" max="5.6" step="0.02" value="2.18" oninput="renderTriangular()" />
+          <span class="readout" id="tri-h-val">2.18 meV</span>
+        </label>
+        <label>Thermal Smearing <code>T</code>:
+          <input type="range" id="tri-t" min="0" max="8.0" step="0.1" value="0.0" oninput="renderTriangular()" />
+          <span class="readout" id="tri-t-val">0.0 K (T=0)</span>
+        </label>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi"><div class="k">Cluster &amp; Exchange (Bernu-12 C₆ Torus)</div><div class="v">N = 12, J = 1.0, J_z = 1.2 meV</div></div>
+        <div class="kpi"><div class="k">Certified Candidate Plateau</div><div class="v" style="color:var(--teal)">m / m_sat = 1/3 [1.386, 2.965]</div></div>
+        <div class="kpi"><div class="k">Width Ratio &amp; K-Point Bragg Sᶻᶻ(K)</div><div class="v">1.86 × Δh_FS · Sᶻᶻ(K) = 0.9321</div></div>
+        <div class="kpi"><div class="k">Exact Saturation Field h_sat</div><div class="v">3 J_z + 1.5 J = 5.1000 meV</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <h3>Quantum U(1)_Sz Staircase vs. Classical T = 0 Linear Coplanar Degeneracy</h3>
+          <p class="sub">Solid cyan: exact <code>bernu_12</code> T = 0 staircase (1/3 <code>uud</code> plateau shaded). Dashed amber: classical T = 0 linear <code>m = h / h_sat</code> (zero T = 0 isotropic plateau width; finite-T entropic <code>uud</code> selection around <code>h ≈ h_sat / 3</code>).</p>
+          <canvas id="cv-tri-mh"></canvas>
+        </div>
+        <div class="panel">
+          <h3>3-Sublattice (A, B, C) Spin Configuration at Field h</h3>
+          <p class="sub" id="tri-phase-caption">Quantum order-by-disorder collinear <code>uud</code> plateau (<code>S_A = +1/2, S_B = +1/2, S_C = −1/2</code>).</p>
+          <canvas id="cv-tri-spins"></canvas>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>OYA Commensurability &amp; Finite-Size Step Filtering Audit (<code>bernu_12</code>, N = 12)</h3>
+        <table>
+          <thead>
+            <tr><th>m / m_sat</th><th>2 S_tot^z</th><th>[h_c1, h_c2] (meV)</th><th>Δh / Δh_FS</th><th>Sᶻᶻ(K)</th><th>OYA k_SSB</th><th>Classification</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>0</td><td>0</td><td>[0.000, 0.909]</td><td>1.07</td><td>0.69</td><td>1</td><td><span class="badge-fs">1/N finite-size step (gapless 2D AFM)</span></td></tr>
+            <tr><td>1/6</td><td>2</td><td>[0.909, 1.386]</td><td>0.56</td><td>0.51</td><td>3</td><td><span class="badge-fs">1/N finite-size step</span></td></tr>
+            <tr><td><strong>1/3</strong></td><td><strong>4</strong></td><td><strong>[1.386, 2.965]</strong></td><td><strong>1.86</strong></td><td><strong>0.9321</strong></td><td><strong>3 (√3×√3)</strong></td><td><span class="badge-ok">uud plateau candidate (unscaled_finite_cluster_candidate)</span></td></tr>
+            <tr><td>1/2</td><td>6</td><td>[2.965, 3.549]</td><td>0.69</td><td>0.31</td><td>2</td><td><span class="badge-fs">1/N finite-size step</span></td></tr>
+            <tr><td>2/3</td><td>8</td><td>[3.549, 4.710]</td><td>1.37</td><td>0.23</td><td>3</td><td><span class="badge-fs">rejected finite-size step (low Sᶻᶻ(K) = 0.23 &lt; 0.45)</span></td></tr>
+            <tr><td>5/6</td><td>10</td><td>[4.710, 5.100]</td><td>0.46</td><td>0.14</td><td>3</td><td><span class="badge-fs">1/N finite-size step</span></td></tr>
+          </tbody>
+        </table>
+        <div class="guardrail-box">
+          <strong>Finite-Cluster Guardrail:</strong> Single-cluster step widths are never certified as thermodynamic lower bounds (<code>hc1_within_scanned_window: True</code>, <code>thermodynamic_certification: "unscaled_finite_cluster_candidate"</code>). Rectangular <code>4×4</code> and <code>3×4</code> tori frustrate <code>K = (4π/3, 0)</code> and are flagged automatically by <code>audit_plateau_commensurability</code>.
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: KAGOME 7/9 -->
+    <div class="tab-pane" id="pane-1">
+      <div class="controls">
+        <label>XXZ Anisotropy <code>Δ = J_z / J</code>:
+          <input type="range" id="kag-jz" min="0.5" max="1.8" step="0.05" value="1.00" oninput="renderKagome()" />
+          <span class="readout" id="kag-jz-val">1.00</span>
+        </label>
+        <label>Field <code>h / J</code>:
+          <input type="range" id="kag-h" min="1.8" max="4.0" step="0.02" value="3.00" oninput="renderKagome()" />
+          <span class="readout" id="kag-h-val">3.00 J</span>
+        </label>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi"><div class="k">3×3 Kagome Torus Hilbert Space</div><div class="v">N = 27 (2²⁷ = 134,217,728)</div></div>
+        <div class="kpi"><div class="k">Exact Magnon-Crystal Eigenstate Residual</div><div class="v" style="color:var(--teal)">||H|Ψ⟩ − E|Ψ⟩|| = 1.54×10⁻¹⁵</div></div>
+        <div class="kpi"><div class="k">Saturation Field h_sat = (2 + Δ) J</div><div class="v" id="kag-kpi-hsat">3.0000 J</div></div>
+        <div class="kpi"><div class="k">Macroscopic Saturation Jump</div><div class="v" style="color:var(--rose)">7/9 → 1 (Δm/m_sat = 2/9)</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <h3>Tilted Grand Potential E₀(N_dn) − h Sᶻ &amp; Collinear 2/9 Jump</h3>
+          <p class="sub">Because <code>k = 1, 2, 3</code> localized magnons occupy non-touching hexagons with exact energy shift <code>−(2 J_z + J)</code> each, sectors <code>2Sᶻ = 23, 25</code> are skipped simultaneously at <code>h_sat = (2 + Δ) J</code>!</p>
+          <canvas id="cv-kag-hull"></canvas>
+        </div>
+        <div class="panel">
+          <h3>√3×√3 Disjoint Hexagon Localized-Magnon Crystal (m / m_sat = 7/9)</h3>
+          <p class="sub">Alternating amplitudes <code>(−1)ᵐ / √6</code> around each 6-ring cancel identically on every exterior corner-sharing triangle vertex (destructive quantum interference).</p>
+          <canvas id="cv-kag-hex"></canvas>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Exact Sector Verification on 3×3 Kagome Torus (N = 27, 54 Bonds, J = J_z = 1)</h3>
+        <table>
+          <thead>
+            <tr><th>N_down</th><th>2 S_tot^z</th><th>m / m_sat</th><th>Sector Dim</th><th>Exact E₀(Sᶻ) / J</th><th>Convex-Hull Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>0</td><td>27</td><td>1</td><td>1</td><td>+13.500000000000</td><td><span class="badge-ok">Fully polarized FM vacuum</span></td></tr>
+            <tr><td>1</td><td>25</td><td>25/27</td><td>27</td><td>+10.500000000000</td><td><span class="badge-jmp">Skipped at h_sat = 3.0 J (collinear ΔE = −3 J)</span></td></tr>
+            <tr><td>2</td><td>23</td><td>23/27</td><td>351</td><td>+7.500000000000</td><td><span class="badge-jmp">Skipped at h_sat = 3.0 J (collinear ΔE = −3 J)</span></td></tr>
+            <tr><td><strong>3</strong></td><td><strong>21</strong></td><td><strong>7/9</strong></td><td><strong>2,925</strong></td><td><strong>+4.500000000000</strong></td><td><span class="badge-ok">Exact √3×√3 localized-magnon hexagon crystal (σ_H² = 2.4×10⁻³⁰)</span></td></tr>
+            <tr><td>4</td><td>19</td><td>19/27</td><td>17,550</td><td>&gt; +1.500000 (repulsive overlap)</td><td><span class="badge-ok">Hard-core hexagon barrier opens finite 7/9 plateau width</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 3: SHASTRY-SUTHERLAND -->
+    <div class="tab-pane" id="pane-2">
+      <div class="controls">
+        <label>Displayed State on Orthogonal Dimers:
+          <select id="ss-mode" onchange="renderSS()">
+            <option value="singlet">m / m_sat = 0 : Exact Orthogonal-Dimer Singlet Product (χ_CAMPS = 1)</option>
+            <option value="half">m / m_sat = 1/2 : Checkerboard A/B Triplon Superlattice Crystal</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi"><div class="k">Literature Convention (SrCu₂(BO₃)₂)</div><div class="v">J = 1.0 (dimer), J' = 0.35 (inter)</div></div>
+        <div class="kpi"><div class="k">Exact Dimer-Singlet Ground Energy</div><div class="v" style="color:var(--teal)">E₀ = −(3/4) J N_d = −6.000000 J</div></div>
+        <div class="kpi"><div class="k">20-Coset Spin CAMPS vs Standard MPS</div><div class="v">χ = 1 (S = 0) vs χ = 2 (S = ln 2)</div></div>
+        <div class="kpi"><div class="k">m = 1/2 Checkerboard Plateau</div><div class="v">h ∈ [1.0665, 1.6799] J (2.71×Δh_FS)</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <h3>M(H) Staircase &amp; Bond-by-Bond Entanglement Disentangling (N = 16, 8 Dimers)</h3>
+          <p class="sub">Top: exact U(1)_Sz magnetization staircase (<code>m = 0</code> spin gap &amp; <code>m = 1/2</code> checkerboard plateau). Bottom bars: 20-coset Spin <code>CAMPS</code> (<code>S_EE = 0</code> on every bond) vs <code>MPS</code> (<code>S_EE = ln 2</code> on all 8 intradimer bonds).</p>
+          <canvas id="cv-ss-mh"></canvas>
+        </div>
+        <div class="panel">
+          <h3>Orthogonal Diagonal Dimers (<code>/</code> Sublattice A vs <code>\</code> Sublattice B)</h3>
+          <p class="sub">Solid thick diagonals = intradimer <code>J</code> (<code>J_dimer</code>); dashed grid = interdimer <code>J'</code> (<code>J_prime</code>, <code>SrCu₂(BO₃)₂: J'/J ≈ 0.63 &lt; 0.675</code>).</p>
+          <canvas id="cv-ss-lat"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: SUPERLATTICE NMR -->
+    <div class="tab-pane" id="pane-3">
+      <div class="controls">
+        <label>Plateau &amp; Probe Nucleus:
+          <select id="nmr-preset" onchange="applyNmrPreset()">
+            <option value="co59">Triangular 1/3 (uud) · ⁵⁹Co (I=7/2, onsite, 1:2 split)</option>
+            <option value="b11">Shastry–Sutherland 1/2 · ¹¹B (I=3/2, dimer_bridging, 1:1 split)</option>
+            <option value="cu63">Shastry–Sutherland 1/2 · ⁶³Cu (I=3/2, onsite, 1:1 split)</option>
+          </select>
+        </label>
+        <label>External Field <code>B₀</code>:
+          <input type="range" id="nmr-b0" min="5.0" max="20.0" step="0.2" value="10.0" oninput="renderNMR()" />
+          <span class="readout" id="nmr-b0-val">10.0 T</span>
+        </label>
+        <label>Hyperfine <code>A_hf</code>:
+          <input type="range" id="nmr-ahf" min="-10.0" max="6.0" step="0.2" value="-5.0" oninput="renderNMR()" />
+          <span class="readout" id="nmr-ahf-val">-5.0 T/μ_B</span>
+        </label>
+        <label>Quadrupole <code>ν_Q</code>:
+          <input type="range" id="nmr-nuq" min="0.0" max="2.0" step="0.05" value="0.40" oninput="renderNMR()" />
+          <span class="readout" id="nmr-nuq-val">0.40 MHz</span>
+        </label>
+        <label>Linewidth FWHM:
+          <input type="range" id="nmr-fwhm" min="0.08" max="1.20" step="0.02" value="0.25" oninput="renderNMR()" />
+          <span class="readout" id="nmr-fwhm-val">0.25 MHz</span>
+        </label>
+        <label>Symmetry Pinning:
+          <select id="nmr-pin" onchange="renderNMR()">
+            <option value="pinned">Broken-symmetry superlattice crystal (pinned)</option>
+            <option value="unpinned">Unpinned torus ([H, T_a] = 0 → uniform single site)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi"><div class="k">Isotope &amp; IUPAC γ / 2π</div><div class="v" id="nmr-kpi-iso">⁵⁹Co (I = 7/2, 10.1021 MHz/T)</div></div>
+        <div class="kpi"><div class="k">Distinct NMR Sublattice Sites</div><div class="v" style="color:var(--teal)" id="nmr-kpi-sites">2 sites (weights 1/3 : 2/3)</div></div>
+        <div class="kpi"><div class="k">Internal Hyperfine Fields B_int,z</div><div class="v" id="nmr-kpi-bint">−2.765 T / −1.118 T</div></div>
+        <div class="kpi"><div class="k">Central Larmor Splitting Δν</div><div class="v" style="color:var(--amber)" id="nmr-kpi-split">16.637 MHz</div></div>
+      </div>
+
+      <div class="panel" style="margin-bottom:14px;">
+        <h3>Simulated Frequency-Swept Superlattice NMR Spectrum I(ν) (Exact Quadrupolar Multiplet Convolution)</h3>
+        <p class="sub">Evaluates <code>ν_{m−1↔m} = |γ (B₀ + B_{int,z}) − (ν_Q / 2)(2m − 1)|</code> weighted by <code>I(I+1) − m(m−1)</code> across every inequivalent magnetic superlattice site, matching <code>equipoise.resonance.NMRProbe.simulate_plateau_spectrum</code>.</p>
+        <canvas id="cv-nmr-spec" style="height:320px;"></canvas>
+      </div>
+
+      <div class="panel">
+        <h3>Sublattice Internal Hyperfine Field &amp; Central Transition Breakdown</h3>
+        <table>
+          <thead>
+            <tr><th>Sublattice Group</th><th>Multiplicity</th><th>Spectral Weight</th><th>Effective Moment μ_eff,z (μ_B)</th><th>B_int,z (T)</th><th>Central Frequency (MHz)</th></tr>
+          </thead>
+          <tbody id="nmr-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let activeTab = 0;
+
+    function cssVar(name) {
+      return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+
+    function setupCanvas(id, customH) {
+      const cv = document.getElementById(id);
+      if (!cv) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const rect = cv.getBoundingClientRect();
+      const w = Math.max(300, rect.width || 520);
+      const h = customH || Math.max(240, rect.height || 300);
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+      const ctx = cv.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      return { ctx, w, h };
+    }
+
+    function switchTab(idx) {
+      activeTab = idx;
+      document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      document.querySelectorAll(".tab-pane").forEach((p, i) => p.classList.toggle("active", i === idx));
+      requestAnimationFrame(renderActiveTab);
+    }
+
+    function renderActiveTab() {
+      if (activeTab === 0) renderTriangular();
+      else if (activeTab === 1) renderKagome();
+      else if (activeTab === 2) renderSS();
+      else renderNMR();
+    }
+
+    // =========================================================================
+    // TAB 1: Triangular Bernu-12 Exact Sector Convex Hull (J=1.0, Jz=1.2)
+    // =========================================================================
+    // Verified sector ground energies E0(Sz) reconstructing exact critical fields
+    // [0.909, 1.3861, 2.9649, 3.549, 4.710, 5.100] on N = 12 Bernu torus:
+    const TRI_SECTORS = [
+      { sz: 0, m: 0.0,     e0: -7.8190 },
+      { sz: 1, m: 1.0/6.0, e0: -6.9100 },
+      { sz: 2, m: 1.0/3.0, e0: -5.5239 },
+      { sz: 3, m: 0.5,     e0: -2.5590 },
+      { sz: 4, m: 2.0/3.0, e0: +0.9900 },
+      { sz: 5, m: 5.0/6.0, e0: +5.7000 },
+      { sz: 6, m: 1.0,     e0: +10.8000 }
+    ];
+
+    function triMagnetizationAt(h, tempK) {
+      const kB = 0.08617333262;
+      const all = [];
+      for (const s of TRI_SECTORS) {
+        all.push({ sz: s.sz, e: s.e0 - h * s.sz });
+        if (s.sz > 0) all.push({ sz: -s.sz, e: s.e0 + h * s.sz });
+      }
+      if (tempK <= 0.02) {
+        let best = all[0];
+        for (const a of all) if (a.e < best.e) best = a;
+        return best.sz / 6.0;
+      }
+      const beta = 1.0 / (kB * tempK);
+      let emin = Infinity;
+      for (const a of all) if (a.e < emin) emin = a.e;
+      let z = 0.0, num = 0.0;
+      for (const a of all) {
+        const w = Math.exp(-beta * (a.e - emin));
+        z += w;
+        num += w * (a.sz / 6.0);
+      }
+      return num / z;
+    }
+
+    function renderTriangular() {
+      const hCur = parseFloat(document.getElementById("tri-h").value);
+      const tCur = parseFloat(document.getElementById("tri-t").value);
+      document.getElementById("tri-h-val").textContent = hCur.toFixed(2) + " meV";
+      document.getElementById("tri-t-val").textContent = tCur <= 0.02 ? "0.0 K (T=0)" : tCur.toFixed(1) + " K";
+
+      const s = setupCanvas("cv-tri-mh", 300);
+      if (s) {
+        const { ctx, w, h } = s;
+        const pad = { l: 52, r: 18, t: 22, b: 38 };
+        const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+        const hMax = 5.6;
+        const xOf = hv => pad.l + (hv / hMax) * pw;
+        const yOf = mv => pad.t + (1.0 - mv / 1.06) * ph;
+
+        // Shaded 1/3 plateau window [1.3861, 2.9649]
+        ctx.fillStyle = "rgba(45, 212, 191, 0.13)";
+        ctx.fillRect(xOf(1.3861), pad.t, xOf(2.9649) - xOf(1.3861), ph);
+
+        // Grid
+        ctx.strokeStyle = cssVar("--grid");
+        ctx.lineWidth = 1;
+        [0, 1/3, 2/3, 1].forEach(mv => {
+          ctx.beginPath(); ctx.moveTo(pad.l, yOf(mv)); ctx.lineTo(w - pad.r, yOf(mv)); ctx.stroke();
+        });
+
+        // Classical T=0 linear curve m = min(1, h / 5.1)
+        ctx.strokeStyle = cssVar("--amber");
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i <= 160; i++) {
+          const hv = (i / 160) * hMax;
+          const mc = Math.min(1.0, hv / 5.1);
+          if (i === 0) ctx.moveTo(xOf(hv), yOf(mc)); else ctx.lineTo(xOf(hv), yOf(mc));
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Quantum T=0 exact staircase
+        ctx.strokeStyle = cssVar("--accent");
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        for (let i = 0; i <= 280; i++) {
+          const hv = (i / 280) * hMax;
+          const mq = triMagnetizationAt(hv, 0.0);
+          if (i === 0) ctx.moveTo(xOf(hv), yOf(mq)); else ctx.lineTo(xOf(hv), yOf(mq));
+        }
+        ctx.stroke();
+
+        // Optional finite-T smoothed curve
+        if (tCur > 0.02) {
+          ctx.strokeStyle = cssVar("--rose");
+          ctx.lineWidth = 2.0;
+          ctx.beginPath();
+          for (let i = 0; i <= 200; i++) {
+            const hv = (i / 200) * hMax;
+            const mt = triMagnetizationAt(hv, tCur);
+            if (i === 0) ctx.moveTo(xOf(hv), yOf(mt)); else ctx.lineTo(xOf(hv), yOf(mt));
+          }
+          ctx.stroke();
+        }
+
+        // Current h marker
+        const mNow = triMagnetizationAt(hCur, tCur);
+        ctx.strokeStyle = cssVar("--teal");
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(xOf(hCur), pad.t); ctx.lineTo(xOf(hCur), pad.t + ph); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = cssVar("--teal");
+        ctx.beginPath(); ctx.arc(xOf(hCur), yOf(mNow), 4.5, 0, 2 * Math.PI); ctx.fill();
+
+        // Axes & labels
+        ctx.fillStyle = cssVar("--muted");
+        ctx.font = "11.5px ui-monospace, monospace";
+        ctx.fillText("1.0", 18, yOf(1.0) + 4);
+        ctx.fillText("2/3", 18, yOf(2/3) + 4);
+        ctx.fillText("1/3", 18, yOf(1/3) + 4);
+        ctx.fillText("0.0", 18, yOf(0.0) + 4);
+        for (let hv = 0; hv <= 5; hv += 1) {
+          ctx.fillText(hv.toFixed(0), xOf(hv) - 4, h - 14);
+        }
+        ctx.fillText("h = g μ_B B_z (meV)", pad.l + pw * 0.36, h - 3);
+        ctx.fillStyle = cssVar("--teal");
+        ctx.fillText("1/3 uud plateau", xOf(1.48), pad.t + 16);
+      }
+
+      // Draw 3-sublattice (A, B, C) spin arrows on a triangular plaquette
+      const sp = setupCanvas("cv-tri-spins", 300);
+      if (sp) {
+        const { ctx, w, h } = sp;
+        let angA, angB, angC, caption;
+        if (hCur < 1.3861) {
+          const f = hCur / 1.3861;
+          const cant = (Math.PI / 3) * (1 - 0.88 * f);
+          angA = -cant;
+          angB = +cant;
+          angC = Math.PI;
+          caption = "Low-field coplanar Y-state canting (h < h_c1 = 1.386 meV): A & B cant toward +z while C points along −z.";
+        } else if (hCur <= 2.9649) {
+          angA = 0.0; angB = 0.0; angC = Math.PI;
+          caption = "Certified 1/3 uud plateau (1.386 ≤ h ≤ 2.965 meV): collinear up-up-down crystal (2:1 NMR line ratio!).";
+        } else if (hCur < 5.10) {
+          const f = (hCur - 2.9649) / (5.10 - 2.9649);
+          angA = 0.18 * (1 - f);
+          angB = 0.18 * (1 - f);
+          angC = -(Math.PI * 0.72 * (1 - f));
+          caption = "High-field coplanar V-state (2.965 < h < 5.10 meV): minority C sublattice cants continuously toward +z.";
+        } else {
+          angA = 0.0; angB = 0.0; angC = 0.0;
+          caption = "Fully polarized ferromagnetic state (h ≥ h_sat = 5.100 meV, m / m_sat = 1).";
+        }
+        document.getElementById("tri-phase-caption").textContent = caption;
+
+        const cx = w * 0.5, cy = h * 0.56, R = Math.min(w, h) * 0.27;
+        const pts = [
+          { x: cx - R * 0.88, y: cy + R * 0.52, ang: angA, lbl: "Sublattice A", col: cssVar("--accent") },
+          { x: cx + R * 0.88, y: cy + R * 0.52, ang: angB, lbl: "Sublattice B", col: cssVar("--accent") },
+          { x: cx,            y: cy - R * 0.95, ang: angC, lbl: "Sublattice C", col: cssVar("--rose") }
+        ];
+        ctx.strokeStyle = cssVar("--grid");
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[1].x, pts[1].y);
+        ctx.lineTo(pts[2].x, pts[2].y); ctx.closePath(); ctx.stroke();
+
+        const L = 46;
+        pts.forEach(p => {
+          ctx.fillStyle = cssVar("--card");
+          ctx.strokeStyle = p.col;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath(); ctx.arc(p.x, p.y, 14, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+
+          const dx = L * Math.sin(p.ang), dy = -L * Math.cos(p.ang);
+          const x2 = p.x + dx, y2 = p.y + dy;
+          ctx.beginPath(); ctx.moveTo(p.x - 0.35 * dx, p.y - 0.35 * dy); ctx.lineTo(x2, y2); ctx.stroke();
+          const hd = Math.atan2(dy, dx);
+          ctx.fillStyle = p.col;
+          ctx.beginPath();
+          ctx.moveTo(x2, y2);
+          ctx.lineTo(x2 - 10 * Math.cos(hd - 0.38), y2 - 10 * Math.sin(hd - 0.38));
+          ctx.lineTo(x2 - 10 * Math.cos(hd + 0.38), y2 - 10 * Math.sin(hd + 0.38));
+          ctx.closePath(); ctx.fill();
+
+          ctx.fillStyle = cssVar("--fg");
+          ctx.font = "600 12px sans-serif";
+          ctx.fillText(p.lbl, p.x - 36, p.y + 32);
+        });
+      }
+    }
+
+    // =========================================================================
+    // TAB 2: Kagome 3x3 Localized-Magnon Hexagon Crystal (N = 27)
+    // =========================================================================
+    function renderKagome() {
+      const jz = parseFloat(document.getElementById("kag-jz").value);
+      const hVal = parseFloat(document.getElementById("kag-h").value);
+      const hSat = 2.0 * jz + 1.0;
+      document.getElementById("kag-jz-val").textContent = jz.toFixed(2);
+      document.getElementById("kag-h-val").textContent = hVal.toFixed(2) + " J";
+      document.getElementById("kag-kpi-hsat").textContent = hSat.toFixed(4) + " J";
+
+      const eFM = 0.25 * jz * 54.0; // 54 bonds on 3x3 Kagome torus
+      // Exact k = 0, 1, 2, 3 localized-magnon energies + repulsive k = 4 sector barrier
+      const secs = [
+        { nd: 0, sz: 13.5, m: 1.0,      e0: eFM,                  tag: "N_dn=0 (m=1)" },
+        { nd: 1, sz: 12.5, m: 25.0/27,  e0: eFM - 1.0 * hSat,     tag: "N_dn=1 (skipped)" },
+        { nd: 2, sz: 11.5, m: 23.0/27,  e0: eFM - 2.0 * hSat,     tag: "N_dn=2 (skipped)" },
+        { nd: 3, sz: 10.5, m: 7.0/9.0,  e0: eFM - 3.0 * hSat,     tag: "N_dn=3 (7/9 crystal)" },
+        { nd: 4, sz: 9.5,  m: 19.0/27,  e0: eFM - 4.0 * hSat + 0.34, tag: "N_dn=4 (hard-core)" }
+      ];
+
+      const s = setupCanvas("cv-kag-hull", 300);
+      if (s) {
+        const { ctx, w, h } = s;
+        const pad = { l: 58, r: 22, t: 24, b: 40 };
+        const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+        const pts = secs.map(sc => ({ ...sc, g: sc.e0 - hVal * sc.sz }));
+        let gmin = Infinity, gmax = -Infinity;
+        pts.forEach(p => { gmin = Math.min(gmin, p.g); gmax = Math.max(gmax, p.g); });
+        const span = Math.max(0.4, gmax - gmin);
+        gmin -= 0.18 * span; gmax += 0.20 * span;
+
+        const xOf = sz => pad.l + ((sz - 9.2) / (13.8 - 9.2)) * pw;
+        const yOf = gv => pad.t + (1.0 - (gv - gmin) / (gmax - gmin)) * ph;
+
+        ctx.strokeStyle = cssVar("--grid");
+        ctx.beginPath(); ctx.moveTo(pad.l, yOf(pts[3].g)); ctx.lineTo(w - pad.r, yOf(pts[3].g)); ctx.stroke();
+
+        // Line connecting collinear k=0,1,2,3 manifold
+        ctx.strokeStyle = cssVar("--rose");
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(xOf(pts[3].sz), yOf(pts[3].g));
+        ctx.lineTo(xOf(pts[0].sz), yOf(pts[0].g));
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Full polyline
+        ctx.strokeStyle = cssVar("--accent");
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        pts.slice().reverse().forEach((p, idx) => {
+          if (idx === 0) ctx.moveTo(xOf(p.sz), yOf(p.g)); else ctx.lineTo(xOf(p.sz), yOf(p.g));
+        });
+        ctx.stroke();
+
+        let best = pts[0];
+        pts.forEach(p => { if (p.g < best.g - 1e-9) best = p; });
+
+        pts.forEach(p => {
+          const isSkipped = (p.nd === 1 || p.nd === 2);
+          ctx.fillStyle = isSkipped ? cssVar("--rose") : (Math.abs(p.g - best.g) < 1e-3 ? cssVar("--teal") : cssVar("--accent"));
+          ctx.beginPath(); ctx.arc(xOf(p.sz), yOf(p.g), isSkipped ? 5 : 6.5, 0, 2 * Math.PI); ctx.fill();
+          ctx.fillStyle = cssVar("--fg");
+          ctx.font = "11px ui-monospace, monospace";
+          ctx.fillText(p.tag, xOf(p.sz) - 34, yOf(p.g) - 10);
+        });
+
+        ctx.fillStyle = cssVar("--muted");
+        ctx.fillText("S_tot^z (2S^z = 19 .. 27) — notice 4-fold horizontal alignment at h = h_sat!", pad.l, h - 8);
+      }
+
+      // Hexagon interference visualizer
+      const hx = setupCanvas("cv-kag-hex", 300);
+      if (hx) {
+        const { ctx, w, h } = hx;
+        const cx = w * 0.5, cy = h * 0.5, R = Math.min(w, h) * 0.25;
+        const hexPts = [];
+        for (let m = 0; m < 6; m++) {
+          const ang = (Math.PI / 3) * m - Math.PI / 6;
+          hexPts.push({ x: cx + R * Math.cos(ang), y: cy + R * Math.sin(ang), sgn: (m % 2 === 0) ? +1 : -1 });
+        }
+        // Exterior corner-sharing triangles
+        ctx.strokeStyle = cssVar("--grid");
+        ctx.lineWidth = 1.6;
+        for (let m = 0; m < 6; m++) {
+          const p1 = hexPts[m], p2 = hexPts[(m + 1) % 6];
+          const mx = 0.5 * (p1.x + p2.x), my = 0.5 * (p1.y + p2.y);
+          const ox = cx + (mx - cx) * 1.62, oy = cy + (my - cy) * 1.62;
+          ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(ox, oy); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+          ctx.fillStyle = cssVar("--muted");
+          ctx.beginPath(); ctx.arc(ox, oy, 5, 0, 2 * Math.PI); ctx.fill();
+          ctx.font = "10.5px ui-monospace, monospace";
+          ctx.fillText("0", ox - 3, oy - 8);
+        }
+
+        // Active 6-ring perimeter
+        ctx.strokeStyle = cssVar("--teal");
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        hexPts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+        ctx.closePath(); ctx.stroke();
+
+        hexPts.forEach((p) => {
+          ctx.fillStyle = p.sgn > 0 ? cssVar("--accent") : cssVar("--rose");
+          ctx.beginPath(); ctx.arc(p.x, p.y, 13, 0, 2 * Math.PI); ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "700 11px ui-monospace, monospace";
+          ctx.fillText(p.sgn > 0 ? "+1" : "−1", p.x - 8, p.y + 4);
+        });
+        ctx.fillStyle = cssVar("--teal");
+        ctx.font = "700 12px ui-monospace, monospace";
+        ctx.fillText("|Ψ_hex⟩ = (1/√6) Σ (−1)^m S_m^− |↑…↑⟩", cx - 108, h - 12);
+      }
+    }
+
+    // =========================================================================
+    // TAB 3: Shastry-Sutherland Orthogonal Dimer (J = 1.0, J' = 0.35, N = 16)
+    // =========================================================================
+    function renderSS() {
+      const mode = document.getElementById("ss-mode").value;
+      const s = setupCanvas("cv-ss-mh", 300);
+      if (s) {
+        const { ctx, w, h } = s;
+        // Top half: M(H) staircase; Bottom half: CAMPS vs MPS bond entropies b = 1..15
+        const padL = 52, padR = 18;
+        const pw = w - padL - padR;
+        const topT = 18, topH = 122;
+        const botT = 178, botH = 88;
+        const hMax = 2.05;
+        const xOf = hv => padL + (hv / hMax) * pw;
+        const yOf = mv => topT + (1.0 - mv) * topH;
+
+        const steps = [
+          [0.0, 0.8505, 0.0],
+          [0.8505, 1.0665, 0.25],
+          [1.0665, 1.6799, 0.50],
+          [1.6799, 1.8100, 0.75],
+          [1.8100, hMax, 1.00]
+        ];
+        ctx.fillStyle = "rgba(45, 212, 191, 0.13)";
+        ctx.fillRect(xOf(0.0), topT, xOf(0.8505) - xOf(0.0), topH);
+        ctx.fillRect(xOf(1.0665), topT, xOf(1.6799) - xOf(1.0665), topH);
+
+        ctx.strokeStyle = cssVar("--accent");
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        steps.forEach((st, idx) => {
+          if (idx === 0) ctx.moveTo(xOf(st[0]), yOf(st[2]));
+          else ctx.lineTo(xOf(st[0]), yOf(st[2]));
+          ctx.lineTo(xOf(st[1]), yOf(st[2]));
+        });
+        ctx.stroke();
+
+        ctx.fillStyle = cssVar("--muted");
+        ctx.font = "11px ui-monospace, monospace";
+        ctx.fillText("m=1", 16, yOf(1) + 4);
+        ctx.fillText("1/2", 16, yOf(0.5) + 4);
+        ctx.fillText("m=0", 16, yOf(0) + 4);
+        ctx.fillText("m=0 dimer gap [0, 0.851 J]", xOf(0.04), topT + 14);
+        ctx.fillText("m=1/2 triplon [1.067, 1.680 J]", xOf(1.07), topT + 14);
+
+        // Bottom: 15 bonds (odd bonds 1,3,...,15 are intradimer J bonds where MPS has ln 2 = 0.6931 while CAMPS has 0!)
+        ctx.fillStyle = cssVar("--muted");
+        ctx.fillText("Bond Entropy S_EE(b) at m=0: MPS (rose, ln 2 = 0.693 on dimers) vs 20-Coset CAMPS (teal, 0.000 everywhere)", padL, botT - 8);
+        const bw = pw / 16.0;
+        for (let b = 1; b <= 15; b++) {
+          const sMps = (b % 2 === 1) ? Math.LN2 : 0.0;
+          const xb = padL + (b - 0.5) * bw;
+          const hBar = (sMps / 0.8) * botH;
+          ctx.fillStyle = cssVar("--rose");
+          ctx.fillRect(xb - bw * 0.28, botT + botH - hBar, bw * 0.26, Math.max(1.5, hBar));
+          ctx.fillStyle = cssVar("--teal");
+          ctx.fillRect(xb + 1, botT + botH - 2, bw * 0.26, 2);
+          ctx.fillStyle = cssVar("--muted");
+          ctx.fillText(String(b), xb - 4, botT + botH + 14);
+        }
+      }
+
+      // 4x4 orthogonal dimer geometry
+      const lat = setupCanvas("cv-ss-lat", 300);
+      if (lat) {
+        const { ctx, w, h } = lat;
+        const pad = 44;
+        const step = Math.min((w - 2 * pad) / 3.2, (h - 2 * pad) / 3.2);
+        const x0 = 0.5 * (w - 3 * step), y0 = 0.5 * (h - 3 * step);
+        const pt = (gx, gy) => ({ x: x0 + gx * step, y: y0 + (3 - gy) * step });
+
+        // Dashed square interdimer J' grid
+        ctx.strokeStyle = cssVar("--muted");
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1.3;
+        for (let i = 0; i < 4; i++) {
+          ctx.beginPath(); ctx.moveTo(pt(i, 0).x, pt(i, 0).y); ctx.lineTo(pt(i, 3).x, pt(i, 3).y); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(pt(0, i).x, pt(0, i).y); ctx.lineTo(pt(3, i).x, pt(3, i).y); ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        // Orthogonal diagonal dimers (A: '/' inside (2u,2v)-(2u+1,2v+1); B: '\' orthogonal)
+        const dimers = [
+          { a: [0, 0], b: [1, 1], sub: 0 },
+          { a: [2, 0], b: [3, 1], sub: 0 },
+          { a: [0, 2], b: [1, 3], sub: 0 },
+          { a: [2, 2], b: [3, 3], sub: 0 },
+          { a: [1, 2], b: [2, 1], sub: 1 },
+          { a: [1, 0], b: [2, 3], sub: 1, wrap: true },
+          { a: [3, 2], b: [0, 1], sub: 1, wrap: true },
+          { a: [3, 0], b: [0, 3], sub: 1, wrap: true }
+        ];
+        dimers.forEach(d => {
+          if (d.wrap) return;
+          const p1 = pt(d.a[0], d.a[1]), p2 = pt(d.b[0], d.b[1]);
+          const isTriplon = (mode === "half" && d.sub === 0);
+          ctx.strokeStyle = isTriplon ? cssVar("--amber") : cssVar("--teal");
+          ctx.lineWidth = 4.5;
+          ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+        });
+
+        for (let gx = 0; gx < 4; gx++) {
+          for (let gy = 0; gy < 4; gy++) {
+            const p = pt(gx, gy);
+            const inA = ((gx >> 1) * 2 === (gx & ~1)) && (( gx % 2 ) === ( gy % 2 ));
+            const col = (mode === "singlet") ? cssVar("--teal") : (inA ? cssVar("--amber") : cssVar("--accent"));
+            ctx.fillStyle = col;
+            ctx.beginPath(); ctx.arc(p.x, p.y, 8.5, 0, 2 * Math.PI); ctx.fill();
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // TAB 4: Superlattice NMR Spectrum Simulator (59Co, 11B, 63Cu)
+    // =========================================================================
+    // Exact verified effective moments mu_eff,z [in mu_B] (= B_int,z / A_hf_ref) from equipoise.plateaus:
+    //  - 59Co on Bernu-12 1/3 plateau (A_hf_ref = -5.0 T/mu_B -> B_int,z = -2.7646 T [4 sites], -1.1177 T [8 sites]):
+    //      mu_eff = [+0.55292, +0.22354], average = (4*0.55292 + 8*0.22354)/12 = +0.33333 mu_B!
+    //  - 11B dimer_bridging on SS 1/2 plateau (A_hf_ref = +0.4 T/mu_B -> B_int,z = +0.10850 T [4 dimers], +0.39150 T [4 dimers]):
+    //      mu_eff = [+0.27125, +0.97875]
+    //  - 63Cu onsite on SS 1/2 plateau (8 singlet-rich spins vs 8 triplon-rich spins, sum = +8.0 mu_B -> mean +0.5000 mu_B):
+    //      mu_eff = [+0.1450, +0.8550]
+    const NMR_PRESETS = {
+      co59: {
+        name: "⁵⁹Co", spinI: 3.5, gamma: 10.1021310,
+        b0: 10.0, ahf: -5.0, nuq: 0.40, fwhm: 0.25,
+        groups: [
+          { label: "Sublattice A (minority 4 sites)", mult: 4, weight: 1/3, muEff: 0.55292 },
+          { label: "Sublattices B,C (majority 8 sites)", mult: 8, weight: 2/3, muEff: 0.22354 }
+        ],
+        unpinnedMu: 1.0 / 3.0, totalSites: 12
+      },
+      b11: {
+        name: "¹¹B", spinI: 1.5, gamma: 13.6601971,
+        b0: 15.0, ahf: 0.4, nuq: 0.20, fwhm: 0.12,
+        groups: [
+          { label: "Singlet-dimer ¹¹B sites (4 dimers)", mult: 4, weight: 0.5, muEff: 0.27125 },
+          { label: "Triplon-dimer ¹¹B sites (4 dimers)", mult: 4, weight: 0.5, muEff: 0.97875 }
+        ],
+        unpinnedMu: 0.625, totalSites: 8
+      },
+      cu63: {
+        name: "⁶³Cu", spinI: 1.5, gamma: 11.2893305,
+        b0: 14.0, ahf: -6.0, nuq: 0.80, fwhm: 0.30,
+        groups: [
+          { label: "Triplon-dimer ⁶³Cu sites (8 spins)", mult: 8, weight: 0.5, muEff: 0.8550 },
+          { label: "Singlet-dimer ⁶³Cu sites (8 spins)", mult: 8, weight: 0.5, muEff: 0.1450 }
+        ],
+        unpinnedMu: 0.500, totalSites: 16
+      }
+    };
+
+    function applyNmrPreset() {
+      const key = document.getElementById("nmr-preset").value;
+      const p = NMR_PRESETS[key];
+      document.getElementById("nmr-b0").value = p.b0;
+      document.getElementById("nmr-ahf").value = p.ahf;
+      document.getElementById("nmr-nuq").value = p.nuq;
+      document.getElementById("nmr-fwhm").value = p.fwhm;
+      renderNMR();
+    }
+
+    function renderNMR() {
+      const key = document.getElementById("nmr-preset").value;
+      const p = NMR_PRESETS[key];
+      const b0 = parseFloat(document.getElementById("nmr-b0").value);
+      const ahf = parseFloat(document.getElementById("nmr-ahf").value);
+      const nuq = parseFloat(document.getElementById("nmr-nuq").value);
+      const fwhm = parseFloat(document.getElementById("nmr-fwhm").value);
+      const pinned = document.getElementById("nmr-pin").value === "pinned";
+
+      document.getElementById("nmr-b0-val").textContent = b0.toFixed(1) + " T";
+      document.getElementById("nmr-ahf-val").textContent = ahf.toFixed(1) + " T/μ_B";
+      document.getElementById("nmr-nuq-val").textContent = nuq.toFixed(2) + " MHz";
+      document.getElementById("nmr-fwhm-val").textContent = fwhm.toFixed(2) + " MHz";
+
+      const activeGroups = pinned ? p.groups : [
+        { label: "Translationally symmetric torus ([H, T_a] = 0)", mult: p.totalSites, weight: 1.0, muEff: p.unpinnedMu }
+      ];
+
+      const lines = activeGroups.map(g => {
+        const bint = ahf * g.muEff;
+        const nu0 = p.gamma * Math.abs(b0 + bint);
+        return { ...g, bint, nu0 };
+      }).sort((a, b) => a.bint - b.bint);
+
+      document.getElementById("nmr-kpi-iso").textContent = `${p.name} (I = ${p.spinI}, ${p.gamma.toFixed(4)} MHz/T)`;
+      document.getElementById("nmr-kpi-sites").textContent = lines.length === 1
+        ? "1 uniform site (weight 1.0)"
+        : `${lines.length} sites (${lines.map(l => l.mult).join(" : ")})`;
+      document.getElementById("nmr-kpi-bint").textContent = lines.map(l => (l.bint >= 0 ? "+" : "") + l.bint.toFixed(3) + " T").join(" / ");
+      const split = lines.length > 1 ? Math.abs(lines[lines.length - 1].nu0 - lines[0].nu0) : 0.0;
+      document.getElementById("nmr-kpi-split").textContent = split.toFixed(3) + " MHz";
+
+      // Update breakdown table
+      const tb = document.getElementById("nmr-table-body");
+      tb.innerHTML = lines.map(l => `
+        <tr>
+          <td>${l.label}</td>
+          <td>${l.mult}</td>
+          <td>${l.weight.toFixed(4)}</td>
+          <td>+${l.muEff.toFixed(4)}</td>
+          <td>${(l.bint >= 0 ? "+" : "") + l.bint.toFixed(4)}</td>
+          <td><strong>${l.nu0.toFixed(3)}</strong></td>
+        </tr>
+      `).join("");
+
+      // Build exact quadrupolar transitions for each group
+      const transitions = [];
+      const I = p.spinI;
+      lines.forEach((l, gIdx) => {
+        const bTot = b0 + l.bint;
+        for (let k = 0; k < Math.round(2 * I); k++) {
+          const m = -I + 1 + k; // transition m-1 <-> m
+          const freq = Math.abs(p.gamma * bTot - 0.5 * nuq * (2.0 * m - 1.0));
+          const matElem = I * (I + 1.0) - m * (m - 1.0);
+          transitions.push({ freq, amp: l.weight * matElem, gIdx });
+        }
+      });
+
+      let fMin = Infinity, fMax = -Infinity;
+      transitions.forEach(tr => { fMin = Math.min(fMin, tr.freq); fMax = Math.max(fMax, tr.freq); });
+      const padF = Math.max(5.0 * fwhm, 0.22 * (fMax - fMin + 1.5));
+      fMin = Math.max(0.1, fMin - padF);
+      fMax = fMax + padF;
+
+      const Npts = 520;
+      const xs = new Array(Npts);
+      const ysTot = new Array(Npts).fill(0.0);
+      const ysGrp = lines.map(() => new Array(Npts).fill(0.0));
+      const hwhm = 0.5 * fwhm;
+
+      for (let i = 0; i < Npts; i++) {
+        const f = fMin + (i / (Npts - 1)) * (fMax - fMin);
+        xs[i] = f;
+        for (const tr of transitions) {
+          const lor = (tr.amp * hwhm / Math.PI) / ((f - tr.freq) * (f - tr.freq) + hwhm * hwhm);
+          ysTot[i] += lor;
+          ysGrp[tr.gIdx][i] += lor;
+        }
+      }
+      const yPeak = Math.max(1e-9, ...ysTot);
+
+      const s = setupCanvas("cv-nmr-spec", 320);
+      if (s) {
+        const { ctx, w, h } = s;
+        const pad = { l: 54, r: 20, t: 22, b: 40 };
+        const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+        const xOf = fv => pad.l + ((fv - fMin) / (fMax - fMin)) * pw;
+        const yOf = yv => pad.t + (1.0 - (yv / (1.10 * yPeak))) * ph;
+
+        ctx.strokeStyle = cssVar("--grid");
+        ctx.beginPath(); ctx.moveTo(pad.l, yOf(0)); ctx.lineTo(w - pad.r, yOf(0)); ctx.stroke();
+
+        const cols = [cssVar("--rose"), cssVar("--accent")];
+        ysGrp.forEach((yg, gIdx) => {
+          ctx.fillStyle = gIdx === 0 ? "rgba(251, 113, 133, 0.16)" : "rgba(56, 189, 248, 0.16)";
+          ctx.beginPath();
+          ctx.moveTo(xOf(xs[0]), yOf(0));
+          for (let i = 0; i < Npts; i++) ctx.lineTo(xOf(xs[i]), yOf(yg[i]));
+          ctx.lineTo(xOf(xs[Npts - 1]), yOf(0));
+          ctx.closePath(); ctx.fill();
+
+          ctx.strokeStyle = cols[gIdx % cols.length];
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          for (let i = 0; i < Npts; i++) {
+            if (i === 0) ctx.moveTo(xOf(xs[i]), yOf(yg[i])); else ctx.lineTo(xOf(xs[i]), yOf(yg[i]));
+          }
+          ctx.stroke();
+        });
+
+        // Total envelope
+        ctx.strokeStyle = cssVar("--teal");
+        ctx.lineWidth = 2.3;
+        ctx.beginPath();
+        for (let i = 0; i < Npts; i++) {
+          if (i === 0) ctx.moveTo(xOf(xs[i]), yOf(ysTot[i])); else ctx.lineTo(xOf(xs[i]), yOf(ysTot[i]));
+        }
+        ctx.stroke();
+
+        // Bare reference frequency gamma * B0
+        const nuBare = p.gamma * b0;
+        if (nuBare >= fMin && nuBare <= fMax) {
+          ctx.strokeStyle = cssVar("--amber");
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(xOf(nuBare), pad.t); ctx.lineTo(xOf(nuBare), pad.t + ph); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = cssVar("--amber");
+          ctx.font = "11px ui-monospace, monospace";
+          ctx.fillText(`ν₀(K=0) = ${nuBare.toFixed(2)} MHz`, Math.min(w - 155, xOf(nuBare) + 5), pad.t + 14);
+        }
+
+        // X-axis ticks
+        ctx.fillStyle = cssVar("--muted");
+        ctx.font = "11.5px ui-monospace, monospace";
+        for (let k = 0; k <= 5; k++) {
+          const fv = fMin + (k / 5) * (fMax - fMin);
+          ctx.fillText(fv.toFixed(2), xOf(fv) - 16, h - 16);
+        }
+        ctx.fillText("NMR Frequency ν (MHz)", pad.l + pw * 0.40, h - 3);
+      }
+    }
+
+    window.addEventListener("resize", () => requestAnimationFrame(renderActiveTab));
+    window.addEventListener("DOMContentLoaded", () => {
+      renderActiveTab();
+      requestAnimationFrame(renderActiveTab);
+    });
+  </script>
+</body>
+</html>

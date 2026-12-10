@@ -99,9 +99,13 @@
 - G. Kotliar, S. Y. Savrasov, G. Pálsson, and G. Biroli, "Cellular dynamical mean field approach to strongly correlated systems," *Phys. Rev. Lett.* **87**, 186401 (2001). [doi:10.1103/PhysRevLett.87.186401](https://doi.org/10.1103/PhysRevLett.87.186401), [arXiv:cond-mat/0010328](https://arxiv.org/abs/cond-mat/0010328)
 - K. Kitagawa, "Formally verified lock-free software transactional memory for scientific measurement," [arXiv:2608.12024](https://arxiv.org/abs/2608.12024) (2026).
 
-## 9. Frustrated 2D Magnetization Plateaus, Localized Magnons & Orthogonal-Dimer Lattices
+## Frustrated 2D Magnetization Plateaus, Localized Magnons, Orthogonal Dimers & Classical Spin MC
 
+- J. M. Luttinger and L. Tisza, "Theory of dipole interaction in crystals," *Phys. Rev.* **70**, 954–964 (1946). [doi:10.1103/PhysRev.70.954](https://doi.org/10.1103/PhysRev.70.954)
+- M. E. Fisher, "Magnetism in one-dimensional systems—the Heisenberg model for infinite spin," *Am. J. Phys.* **32**, 343–346 (1964). [doi:10.1119/1.1970340](https://doi.org/10.1119/1.1970340)
 - B. S. Shastry and B. Sutherland, "Exact ground state of a quantum mechanical antiferromagnet," *Physica B+C* **108**, 1069–1070 (1981). [doi:10.1016/0378-4363(81)90838-X](https://doi.org/10.1016/0378-4363(81)90838-X)
+- H. Kawamura and S. Miyashita, "Phase transition of the Heisenberg antiferromagnet on the triangular lattice in a magnetic field," *J. Phys. Soc. Jpn.* **54**, 4530–4538 (1985). [doi:10.1143/JPSJ.54.4530](https://doi.org/10.1143/JPSJ.54.4530)
 - A. V. Chubukov and D. I. Golosov, "Quantum theory of an antiferromagnet on a triangular lattice in a magnetic field," *J. Phys.: Condens. Matter* **3**, 69–82 (1991). [doi:10.1088/0953-8984/3/1/005](https://doi.org/10.1088/0953-8984/3/1/005)
 - M. Oshikawa, M. Yamanaka, and I. Affleck, "Magnetization plateaus in spin chains: 'Haldane gap' for half-integer spins," *Phys. Rev. Lett.* **78**, 1984–1987 (1997). [doi:10.1103/PhysRevLett.78.1984](https://doi.org/10.1103/PhysRevLett.78.1984), [arXiv:cond-mat/9610168](https://arxiv.org/abs/cond-mat/9610168)
+- S. Miyahara and K. Ueda, "Exact dimer ground state of the two dimensional Heisenberg spin system $\mathrm{SrCu_2(BO_3)_2}$," *Phys. Rev. Lett.* **82**, 3701–3704 (1999). [doi:10.1103/PhysRevLett.82.3701](https://doi.org/10.1103/PhysRevLett.82.3701), [arXiv:cond-mat/9807075](https://arxiv.org/abs/cond-mat/9807075)
 - J. Schulenburg, A. Honecker, J. Schnack, J. Richter, and H.-J. Schmidt, "Macroscopic magnetization jumps due to independent magnons in frustrated quantum spin lattices," *Phys. Rev. Lett.* **88**, 167207 (2002). [doi:10.1103/PhysRevLett.88.167207](https://doi.org/10.1103/PhysRevLett.88.167207), [arXiv:cond-mat/0108498](https://arxiv.org/abs/cond-mat/0108498)
