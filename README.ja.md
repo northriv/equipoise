@@ -2,7 +2,10 @@
 
 [English](./README.md) | **日本語** | [インタラクティブ可視化 (GitHub Pages)](https://northriv.github.io/equipoise/) | [物理検算・詳細](./docs/physics_validation.ja.md) | [ベンチマーク一覧](./docs/benchmarks.md) | [参考文献](./docs/references.md)
 
-**Equipoise** は、量子スピン系（$S = 1/2, S = 1$）・強相関フェルミオン・多層 Hubbard 超伝導・近藤／重い電子格子・量子不純物・ボソン系・結晶場（CEF）模型について、ハミルトニアン構築と代数的対称性監査から複数ソルバーによる基底状態／有限温度／動的応答計算・相互検算・磁気共鳴（NMR / ESR / ODMR）実験量への接続までを 1 台のノート PC 上で完結させる Python + NumPy 実験室ライブラリ（実行時の `scipy` / `sympy` 依存ゼロ、MIT License；[`cpp/`](./cpp/README.md) に C++20 / `Eigen` / `kamestm` オプション高速化を収録）です。
+**Equipoise** は、研究者・学生・LLM エージェントが量子スピン（$S = 1/2$ および $S = 1$）、強相関フェルミオン・多層（2層／3層）2次元 Hubbard / Hubbard–Heisenberg 超伝導（層内 $d_{x^2-y^2}$ 波 vs 層間シングレット $s_\pm$ 波・加圧ニッケル酸化物 $\mathrm{La_3Ni_2O_7}$ / $\mathrm{La_4Ni_3O_{10}}$ 型 $J_\perp$ 機構・3層内外層自己ドーピング）・近藤格子／重い電子系（Doniach RKKY–近藤競合・周期 Anderson 混成ギャップ）・磁性／非磁性不純物（単一不純物 Anderson / Kondo 模型・格子空孔・ED-DMFT / 二層ラング CDMFT）・格子ボソン（超流動–Mott 転移・Bosonization）・結晶場（CEF+SOC から NMR / ESR / ODMR 実験量まで）模型のハミルトニアン構築から対称性診断、複数ソルバーによる基底状態／有限温度／動的応答計算・相互検算、可視化までを一貫実行できる軽量な Python + NumPy 実験環境（実行時の `scipy` / `sympy` 依存ゼロ、MIT License；[`cpp/`](./cpp/README.md) にオプション C++20 / NEON / `kamestm` 高速化カーネル同梱）です。大規模クラスター向けの最速専用ソルバーを目指すのではなく、**Agentic AI との親和性**と**一般的なノート PC で数ミリ秒〜数時間程度で完結する計算規模**の 2点を核に設計されています：
+
+- **Agent 親和性と代数的ガードレール（多体ソルバー本体を LLM にスクラッチ実装させない 2層設計）**: 宣言的模型仕様（`SpinModelSpec`）から Pauli 文字列ハミルトニアンを構築し、演算子規約・単位系・曖昧になりやすい条件の事前明示（`hamiltonian_preview` / `assumption_checklist`）、多項式時間の厳密交換関係・対称性診断（$\lVert [H, W_p] \rVert_{\mathrm{HS}}$、4副格子 Klein 双対性、クラマース縮退）、および登録済み適用条件に基づく不適切ソルバーの拒否（`SolverRefusalError`）を経て、**ED ↔ CAMPS ↔ 自由 Majorana / 符号問題なし Majorana QMC / パウリ安定器 / 有限温度 Kubo・保存セクターソルバー**を同一模型定義上で横断比較し、近似 MPS 上のエネルギー分散 $\sigma_H^2 / P^2$・統計誤差・有限サイズ制約・乱数シードを記録した検算証明書（`ValidationCertificate`）と CDN 不要のインタラクティブ HTML を出力します（`stdio` MCP サーバーとサーバー不要の通常 CLI に両対応。なお KAME 方式の MCP `execute_code`／`.ipynb` ノートブック層は、これら検証済みソルバーのオーケストレーション・実行中 CoW `Snapshot` の途中診断・後処理プロットのためにホスト Python を実行する層であり、物理的妥当性の保証は `provisional == False` かつ `ValidationCertificate` 発行済みのソルバー出力に対してのみ与えられます）。
+- **ノート PC 1台（数ミリ秒〜2時間程度）で完結する実用スケール**: 既知の可解なゲージ・安定器構造や `UnitaryFrame` エンタングルメント・軌道分離（[物理検算・詳細](./docs/physics_validation.ja.md)）を適材適所で切り替えることで、対話的な対称性確認・小クラスタ相互検算（`P <= 18`）は**数ミリ秒〜数秒**、`3,757` ボクセルの直交3次元相図（`99.3 min`）・`36` スピン（$\dim = 2^{36}$）磁場スキャン（`117.7 min`）・`864` スピン 56温度レプリカ 3D Majorana QMC（`103.9 min`）といった相図・有限サイズスケーリング計算も**一般的なノート PC 上の数十分〜2時間程度**で再現できます（一様離散 Clifford 群サンプリングや `1,000,000` スピン Toric Code 閉ループ計算基底 Born ピン留めも同一基盤に統合）。
 
 ## 5 つの中核技術
 
@@ -23,17 +26,35 @@
 | **量子不純物・近藤・重い電子系** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ 連分数および有限温度 Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$、近藤遮蔽雲 $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$、$(N_c, 2 S_{\mathrm{tot}}^z)$ ED、`(12, 4, 4)` Hybrid CAMPS、単一バンド ED-DMFT（`run_ed_dmft`）。 |
 | **$S = 1$ SPT 鎖・格子ボソン（$d \ge 3$）** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | 解析的 `aklt_exact` MPS、二部 $U(1)$ セクター ED、疎 FSA-MPO DMRG（`L <= 64`）、ストリング秩序 $O_{\mathrm{str}}^z$、1-RDM 準凝縮率 $f_{\mathrm{cond}}$、Bethe 仮設 $K_{\mathrm{LL}}$、Fock 切断監査。 |
 
-![Kitaev Topological Spin Liquids & Real-Time Dynamics Showcase](./docs/kitaev_showcase.png)
+![Kitaev トポロジカル・スピン液体と実時間ダイナミクスの数値検証](./docs/kitaev_showcase.png)
 
-*インタラクティブ可視化デモ（[GitHub Pages](https://northriv.github.io/equipoise/)）：*
-[2D Kitaev 4渦ブレイディング & Toric ループ](https://northriv.github.io/equipoise/kitaev_explorer.html) ·
-[Majorana QMC・熱ホール伝導度・$S(\mathbf{q},\omega)$](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html) ·
-[2D ハニカム QMC スケーリング](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html) ·
-[3D ハイパーハニカム相転移](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html) ·
-[3D $(J, K, h_{[111]})$ 相図ドーム](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html) ·
-[Haldane / TLL / 近藤 $\langle \mathbf{S}^2(R) \rangle$ & $A_f(\omega)$](https://northriv.github.io/equipoise/haldane_tll_kondo_s2_explorer.html) ·
-[近藤 Doniach & 周期 Anderson](https://northriv.github.io/equipoise/kondo_doniach_pam_explorer.html) ·
-[多層 2D Hubbard $s_\pm$ / $d$ 波](https://northriv.github.io/equipoise/multilayer_hubbard_sc_explorer.html)
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_explorer.html)（[ソース `./docs/kitaev_explorer.html`](./docs/kitaev_explorer.html)）— 4渦 Kato 非可換ブレイディング・カイラル端波束空孔迂回・Toric Code 閉ループ Born pinning*
+
+![Kitaev ハニカム模型の有限温度 Majorana QMC 熱力学・半整数熱ホール伝導率・動的スピン構造因子](./docs/kitaev_thermodynamics_sqw.png)
+
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_thermo_sqw.html)（[ソース `./docs/kitaev_thermo_sqw.html`](./docs/kitaev_thermo_sqw.html)）— Majorana QMC 分数化エントロピー・半整数熱ホール伝導率・動的スピン構造因子*
+
+![2D Kitaev ハニカム模型の有限温度クロスオーバー収束と有限サイズスケーリング](./docs/honeycomb_2d_qmc.png)
+
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/honeycomb_2d_qmc_explorer.html)（[ソース `./docs/honeycomb_2d_qmc_explorer.html`](./docs/honeycomb_2d_qmc_explorer.html)）— 2D ハニカム Majorana QMC 有限サイズスケーリング（`8²`–`16²`, 56温度レプリカ）*
+
+![3D ハイパーハニカム (10,3)b Kitaev スピン液体の有限温度トポロジカル相転移と有限サイズスケーリング](./docs/hyperhoneycomb_3d_qmc.png)
+
+*インタラクティブ表示: [**Live Demo (GitHub Pages)**](https://northriv.github.io/equipoise/hyperhoneycomb_3d_explorer.html)（[ソース `./docs/hyperhoneycomb_3d_explorer.html`](./docs/hyperhoneycomb_3d_explorer.html)）— 3D ハイパーハニカム `(10,3)b` ループ増殖相転移スケーリング（`3³`–`6³`, `P <= 864`）*
+
+![[111] 磁場付き反強磁性 Kitaev ハニカム模型の CAMPS エンタングルメント分解と相転移ベンチマーク](./docs/kitaev_magnetic_field_camps.png?v=2)
+
+![磁場付き反強磁性 J-K-Γ-J3 ハニカム模型の 7指標 CAMPS 検算・励起ギャップ軟化・30/32スピン円筒磁場応答](./docs/kitaev_jkgamma_magnetic_response.png)
+
+![スピン1/2 Kitaev–Heisenberg ハニカム模型の直交3次元 (J, K, h_[111]) 相図・Klein 双対性・32スピン CAMPS 断面](./docs/kitaev_jkh_3d_phase_diagram.png)
+
+*インタラクティブ 3D 相図: [**Live 3D Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kitaev_jkh_3d_explorer.html)（[ソース `./docs/kitaev_jkh_3d_explorer.html`](./docs/kitaev_jkh_3d_explorer.html)）— マウス回転可能な直交3次元 `(J, K, h_[111])` 相ドーム・`h_[111] / K / J` 任意断面スライス・`4×4` (`2^32` CAMPS) 照合*
+
+*インタラクティブ $\langle \mathbf{S}^2(R) \rangle$ ・不純物スペクトル比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/haldane_tll_kondo_s2_explorer.html)（[ソース `./docs/haldane_tll_kondo_s2_explorer.html`](./docs/haldane_tll_kondo_s2_explorer.html)）— AKLT/Haldane SPT ブロックスピン分散の O(1) 抑制・非磁性空孔による分数化 $S = 1/2$ 端モーメント・1D TLL の CFT 弦長対数成長・Kondo 一重項遮蔽雲 $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$ ・不純物遅延スペクトル関数 $A_f(\omega)$ の 5タブ比較*
+
+*インタラクティブ近藤格子・周期 Anderson 重い電子系比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/kondo_doniach_pam_explorer.html)（[ソース `./docs/kondo_doniach_pam_explorer.html`](./docs/kondo_doniach_pam_explorer.html)）— 半充填 Doniach RKKY ↔ 近藤絶縁体クロスオーバー・ドープ系 Tsunetsugu–Sigrist–Ueda 運動機構強磁性転移・周期 Anderson 軌道分解スペクトル混成ギャップ $A_c(\omega), A_f(\omega)$ & Schrieffer–Wolff 収束・ボンド選択型 `(12, 4, 4)` Hybrid CAMPS の 4タブ比較*
+
+*インタラクティブ多層 2D Hubbard 超伝導（2層 $s_\pm$ vs $d_{x^2-y^2}$ ・ $\mathrm{La_3Ni_2O_7}$ 型 $J_\perp$ ・3層自己ドーピング）比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/multilayer_hubbard_sc_explorer.html)（[ソース `./docs/multilayer_hubbard_sc_explorer.html`](./docs/multilayer_hubbard_sc_explorer.html)）— 4点 Wick 差し引き済みサイト非共有の2層 $t_\perp / t$ ペアドームとバンド間 $P_{BA}^{\mathrm{conn}} \lt 0$ ・ $\mathrm{La_3Ni_2O_7}$ 型 `3×2×2` $J_\perp / t$ クロスオーバー・3層 `2×2×3` 内外層（IP/OP）自己ドーピングと鏡映対称性・縦ラング配列 12コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`4×2×2`, `P = 32`）の 4タブ比較*
 
 ## ソルバーおよび有限温度・セクター計算の選択表
 
