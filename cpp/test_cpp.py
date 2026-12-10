@@ -1253,6 +1253,40 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertTrue(np.allclose(mc.internal_energy_per_site_meV, mp.internal_energy_per_site_meV, atol=1.0e-9))
         self.assertTrue(np.allclose(mc.chi_iso_emu_per_mol, mp.chi_iso_emu_per_mol, atol=1.0e-9))
 
+    def test_cpp20_bipartite_u1_sz_lanczos_reorth_3term_and_kagome36_parity(self) -> None:
+        from equipoise import FrustratedSpin2DModel, SpinModelSpec, solve_magnetization_plateaus
+
+        # 1. Exact parity between C++20 (both full-reorth and forced 3-term 2-pass) and Python U(1)_Sz ED
+        # including complex out-of-plane Dzyaloshinskii-Moriya D_z != 0 and sublattice pinning
+        mod = FrustratedSpin2DModel(
+            "triangular_2d",
+            cluster_preset="bernu_12",
+            J=1.0,
+            Jz=1.25,
+            Dm=(0.0, 0.0, 0.22),
+            pinning_field=0.04,
+        )
+        hz_act = [0.04 if int(mod.three_color_labels[s]) == 0 else 0.0 for s in range(12)]
+        btups = [(b.u, b.v, b.j_xy, b.j_z, b.dm_vec[2]) for b in mod.bonds]
+        for nd in (0, 2, 4, 6):
+            r_py = mod.exact_u1_sector_ed(n_down=nd, include_zeeman=True, compute_gap=True, compute_correlations=True, use_cpp=False)
+            r_cpp = mod.exact_u1_sector_ed(n_down=nd, include_zeeman=True, compute_gap=True, compute_correlations=True, use_cpp=True)
+            r_3t = cpp.u1_sz_sector_lanczos(
+                12, nd, hz_act, btups, k_lowest=2, compute_local_sz=True, compute_szz=True, full_reorth_max_dim=140
+            )
+            self.assertAlmostEqual(float(r_cpp["energy"]), float(r_py["energy"]), places=11)
+            self.assertAlmostEqual(float(r_3t["energy"]), float(r_py["energy"]), places=11)
+            self.assertTrue(np.allclose(r_cpp["local_sz"], r_py["local_sz"], atol=1.0e-8))
+            self.assertTrue(np.allclose(r_3t["local_sz_active"], r_py["local_sz"], atol=1.0e-7))
+            self.assertTrue(np.allclose(r_cpp["szz_corr_matrix"], r_py["szz_corr_matrix"], atol=1.0e-8))
+
+        # 2. C++20 vs Python convex-hull plateau parity on 36-site D_6 Kagome (`kagome_36`, n_down = 0..5)
+        sp36 = SpinModelSpec(family="kagome_2d", cluster_preset="kagome_36", J=1.0, Jz=1.1)
+        p_cpp = solve_magnetization_plateaus(sp36, max_n_down=5, compute_correlations_on_hull=False, use_cpp=True)
+        p_py = solve_magnetization_plateaus(sp36, max_n_down=5, compute_correlations_on_hull=False, use_cpp=False)
+        for s_c, s_p in zip(p_cpp.sectors, p_py.sectors):
+            self.assertAlmostEqual(float(s_c["energy_zero_field"]), float(s_p["energy_zero_field"]), places=10)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

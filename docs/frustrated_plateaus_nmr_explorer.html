@@ -279,11 +279,17 @@
         </select>
       </label>
       <span class="unit-conv-note" id="unit-conv-summary">J = 1.000 meV (= 11.60 K) · 1 J ↔ 8.638 T</span>
+      <div id="unit-preset-citation" style="width:100%;font-size:11.6px;color:var(--muted);border-top:1px solid var(--border);padding-top:6px;margin-top:2px;">
+        <strong>Reference Scale Sources:</strong>
+        Ba₃CoSb₂O₉ (<code>J/k_B ≈ 18.5 K, g_ab ≈ 3.85</code>): Y. Shirata et al., <em>PRL</em> <strong>108</strong>, 057205 (2012); T. Susuki et al., <em>PRL</em> <strong>110</strong>, 267201 (2013) ·
+        Cd-kapellasite (<code>J/k_B ≈ 45 K, g ≈ 2.15</code>): R. Okuma et al., <em>PRB</em> <strong>95</strong>, 094427 (2017); <em>Nat. Commun.</em> <strong>10</strong>, 1229 (2019) ·
+        SrCu₂(BO₃)₂ (<code>J/k_B ≈ 85 K, J'/J ≈ 0.63, g_c ≈ 2.28</code>): H. Kageyama et al., <em>PRL</em> <strong>82</strong>, 3168 (1999); S. Miyahara &amp; K. Ueda, <em>J. Phys.: Condens. Matter</em> <strong>15</strong>, R327 (2003).
+      </div>
     </div>
 
     <div class="tabs">
       <button class="tab-btn active" onclick="switchTab(0)">1. Triangular 1/3 (uud): Quantum vs Classical MC</button>
-      <button class="tab-btn" onclick="switchTab(1)">2. Kagome M(H): 1/3, 5/9, 7/9 Crystal &amp; Δm = 2/9 Jump</button>
+      <button class="tab-btn" onclick="switchTab(1)">2. Kagome M(H) (N = 27 &amp; 36): 1/9, 1/3, 5/9, 7/9 &amp; Δm = 2/9 Jump</button>
       <button class="tab-btn" onclick="switchTab(2)">3. Shastry–Sutherland (J, J') &amp; χ = 1 CAMPS</button>
       <button class="tab-btn" onclick="switchTab(3)">4. High-Field Superlattice NMR Simulator (⁵⁹Co / ¹¹B / ⁶³Cu)</button>
     </div>
@@ -335,54 +341,67 @@
       </div>
     </div>
 
-    <!-- TAB 2: KAGOME M(H) & 7/9 MAGNON CRYSTAL -->
+    <!-- TAB 2: KAGOME M(H) & 7/9 MAGNON CRYSTAL (N = 27 FULL [0,1] & N = 36 D6 TILTED TORUS) -->
     <div class="tab-pane" id="pane-1">
       <div class="controls">
+        <label>Cluster View:
+          <select id="kag-cluster" onchange="renderKagome()">
+            <option value="overlay" selected>Overlay: N = 27 Full [0, 1] + N = 36 D₆ Torus (m ≥ 1/2)</option>
+            <option value="n36">N = 36 D₆ Tilted Torus (kagome_36, 2³⁶ = 6.87×10¹⁰, m ≥ 1/2)</option>
+            <option value="n27">N = 27 3×3 Torus (2²⁷ = 1.34×10⁸, Full [0, 1])</option>
+          </select>
+        </label>
         <label>XXZ Anisotropy <code>Δ = J_z / J</code>:
-          <input type="range" id="kag-jz" min="0.50" max="1.50" step="0.05" value="1.00" oninput="renderKagome()" />
+          <input type="range" id="kag-jz" min="0.50" max="1.50" step="0.10" value="1.00" oninput="renderKagome()" />
           <span class="readout" id="kag-jz-val">1.00</span>
         </label>
         <label>Applied Field <code id="kag-h-lbl">h / J</code>:
           <input type="range" id="kag-u" min="0.00" max="4.40" step="0.02" value="2.92" oninput="renderKagome()" />
           <span class="readout" id="kag-h-val">2.92 J</span>
         </label>
+        <span class="badge-ok">All 11 Δ stops: 100% Exact ED (no interpolation)</span>
       </div>
 
       <div class="kpi-row">
-        <div class="kpi"><div class="k">3×3 Kagome Torus &amp; Coupling Scale</div><div class="v" id="kag-kpi-j">N = 27 (2²⁷ = 1.34×10⁸) · J = 1.00 meV</div></div>
-        <div class="kpi"><div class="k">5/9 &amp; 7/9 Plateaus (3×3, N = 27)</div><div class="v" style="color:var(--teal)" id="kag-kpi-plats">5/9: [2.31, 2.62] · 7/9: [2.86, 3.00] J</div></div>
-        <div class="kpi"><div class="k">Saturation Field H_sat = (2 + Δ) J</div><div class="v" id="kag-kpi-hsat">3.000 J (25.91 T)</div></div>
-        <div class="kpi"><div class="k">Macroscopic Saturation Jump</div><div class="v" style="color:var(--rose)">7/9 → 1 (Δm/m_sat = 2/9, σ_H² = 2.4×10⁻³⁰)</div></div>
+        <div class="kpi"><div class="k">Commensurate Kagome Tori &amp; Coupling</div><div class="v" id="kag-kpi-j">N = 27 (3×3) &amp; N = 36 (D₆, 2³⁶) · J = 1.00 meV</div></div>
+        <div class="kpi"><div class="k" id="kag-kpi-plats-lbl">5/9 &amp; 7/9 Plateaus (D₆ N = 36, dim ≤ 9.41×10⁷)</div><div class="v" style="color:var(--teal)" id="kag-kpi-plats">5/9: [2.28, 2.62] · 7/9: [2.89, 3.00] J</div></div>
+        <div class="kpi"><div class="k">Saturation Field H_sat = (2 Δ + 1) J</div><div class="v" id="kag-kpi-hsat">3.000 J (25.91 T)</div></div>
+        <div class="kpi"><div class="k">Macroscopic Saturation Jump</div><div class="v" style="color:var(--rose)">7/9 → 1 (Δm/m_sat = 2/9, σ_H² = 1.0×10⁻³⁰)</div></div>
       </div>
 
       <div class="grid-2">
         <div class="panel">
-          <h3>Kagome Magnetization Curve M(H): 1/3, 5/9, 7/9 Plateaus &amp; Macroscopic Δm = 2/9 Jump</h3>
-          <p class="sub">Bold cyan: exact <code>3×3</code> torus (<code>N = 27</code>, <code>m ≥ 13/27</code>, capturing <code>5/9</code>, <code>7/9</code> crystal &amp; vertical <code>Δm = 2/9</code> jump in rose). Dashed violet: exact full-range <code>3×2</code> torus (<code>N = 18</code>, <code>0 ≤ m ≤ 1</code>, capturing the wide <code>m = 1/3</code> plateau).</p>
+          <h3>Single-Cluster Full-[0, 1] N = 27 (3×3) &amp; High-Field N = 36 (D₆) Kagome M(H)</h3>
+          <p class="sub">Cyan: single-cluster full-range <code>3×3</code> torus (<code>N = 27</code>, all 14 sectors up to <code>dim = 20,058,300</code>, zero stitching). Bold amber: larger <code>D₆</code> tilted <code>kagome_36</code> torus (<code>N = 36</code>, <code>n_down = 0..9</code> up to <code>dim = 94,143,280</code>, widening <code>5/9</code> to <code>2.03×ΔH_FS</code> &amp; confirming <code>7/9 → 1</code> jump in rose).</p>
           <canvas id="cv-kag-mh"></canvas>
         </div>
         <div class="panel">
           <h3>√3×√3 Disjoint Hexagon Localized-Magnon Crystal (m / m_sat = 7/9)</h3>
-          <p class="sub">Alternating amplitudes <code>(−1)ᵐ / √6</code> around each 6-ring cancel identically on every exterior corner-sharing triangle vertex (eigenstate residual <code>1.54×10⁻¹⁵</code>).</p>
+          <p class="sub">Alternating amplitudes <code>(−1)ᵐ / √6</code> on <code>k = N/9</code> disjoint 6-rings (<code>3</code> on <code>N=27</code>, <code>4</code> on <code>N=36</code>) cancel identically on every exterior triangle vertex (residual <code>1.02×10⁻¹⁵</code> on <code>N=36</code>).</p>
           <canvas id="cv-kag-hex"></canvas>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="panel">
-          <h3>Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (3×3, N = 27)</h3>
-          <p class="sub">Independent localized magnons (<code>N_dn = 1, 2, 3</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 21, 23, 25, 27</code> horizontally at <code>H = H_sat</code> so sectors <code>23, 25</code> are skipped!</p>
+          <h3 id="kag-hull-title">Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (D₆ N = 36)</h3>
+          <p class="sub" id="kag-hull-sub">Four independent localized magnons (<code>N_dn = 1..4</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 28, 30, 32, 34, 36</code> horizontally at <code>H = H_sat</code> so sectors <code>30, 32, 34</code> are skipped (<code>Δm = 8/36 = 2/9</code>)!</p>
           <canvas id="cv-kag-hull" style="height:260px;"></canvas>
         </div>
         <div class="panel">
-          <h3>Exact 3×3 Kagome (N = 27) Sector &amp; Critical-Field Table</h3>
+          <h3 id="kag-table-title">Exact D₆ Kagome (N = 36, n_down = 0..9) Sector &amp; Convex-Hull Table</h3>
           <table>
             <thead>
-              <tr><th>N_dn</th><th>m/m_sat</th><th id="kag-th-e0">E₀ (J)</th><th id="kag-th-hc">[H_c1, H_c2] (J)</th><th>Convex-Hull Status</th></tr>
+              <tr><th>N_dn</th><th>m/m_sat</th><th id="kag-th-e0">E₀ (meV)</th><th id="kag-th-hc">[H_c1, H_c2] (J)</th><th>Convex-Hull Status</th></tr>
             </thead>
             <tbody id="kag-table-body"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="guardrail-box">
+        <strong>Literature Kagome Plateau Series &amp; Finite-Size Geometry Guardrail:</strong>
+        Thermodynamic 2D Spin-1/2 Kagome hosts the established <code>m / m_sat = 1/9, 1/3, 5/9, 7/9</code> plateau series [S. Nishimoto, N. Shibata &amp; C. Hotta, <em>Nat. Commun.</em> <strong>4</strong>, 2287 (2013); S. Capponi et al., <em>Phys. Rev. B</em> <strong>88</strong>, 144416 (2013); J. Schulenburg et al., <em>PRL</em> <strong>88</strong>, 167207 (2002); experimentally observed in Cd-kapellasite by R. Okuma et al., <em>Nat. Commun.</em> <strong>10</strong>, 1229 (2019)]. On both 2D commensurate clusters (<code>3×3</code> <code>N = 27</code> and <code>D₆</code> <code>kagome_36</code> <code>N = 36</code>), <code>m = 2/3</code> is NOT a plateau candidate (unlike <code>3×2</code> <code>N = 18</code> where periodic length <code>L₂ = 2</code> wraps 6-site hexagons across the boundary, flagged by Equipoise as <code>short_periodic_axis_finite_size_artifact_candidate</code>). Note also the known <code>N = 27</code> finite-size broadening at <code>m = 11/27</code> above <code>1/3</code> [Capponi et al. (2013)], which Equipoise's OYA supercell rule (<code>V_mag = 27 == N</code>) automatically rejects from plateau candidates.
       </div>
     </div>
 
@@ -851,60 +870,97 @@
     }
 
     // =========================================================================
-    // TAB 2: Kagome Exact Magnetization Curve M(H) (N = 27 3x3 & N = 18 3x2)
+    // TAB 2: Kagome Exact Magnetization Curve M(H) — Single-Cluster Full-[0, 1]
+    //        3x3 Torus (N = 27, dim <= 20,058,300) & D6 Tilted Torus (`kagome_36`,
+    //        N = 36, 2^36 = 6.87e10, n_down = 0..9, dim <= 94,143,280)
     // =========================================================================
-    // Exact U(1)_Sz Lanczos ED sector energies E0(two_sz) / J at Delta = 0.5, 1.0, 1.5
-    // verified directly from equipoise.solve_magnetization_plateaus:
-    const KAG18_ANCHORS = {
-      // two_sz = [0, 2, 4, 6 (1/3), 8, 10, 12 (2/3), 14, 16, 18 (1)]
-      sz:   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-      e05:  [-6.73566707, -6.51245095, -6.09503586, -5.58763019, -4.57788829, -3.17459247, -1.5, +0.5, +2.5, +4.5],
-      e10:  [-8.04827077, -7.76370360, -7.19215929, -6.48481298, -4.83356612, -2.59034902,  0.0, +3.0, +6.0, +9.0],
-      e15:  [-9.41108778, -9.08130619, -8.38655933, -7.51511851, -5.15267152, -2.02930157, +1.5, +5.5, +9.5, +13.5]
+    // Every slider stop Delta in {0.50, 0.60, ..., 1.50} is 8-digit exact U(1)_Sz Lanczos ED
+    // from equipoise.solve_magnetization_plateaus (ZERO interpolation, ZERO curve stitching!).
+    const KAG27_EXACT = {
+      nd: [13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+      mStr: ["1/27", "1/9", "5/27", "7/27", "1/3", "11/27", "13/27", "5/9", "17/27", "19/27", "7/9", "23/27", "25/27", "1"],
+      sz: [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5],
+      eByDelta: {
+        "0.50": [-9.86931047, -9.67004742, -9.27704786, -8.79214765, -8.16445713, -7.3368268, -6.08695347, -4.61259495, -2.92401888, -1.13259616, 0.75, 2.75, 4.75, 6.75],
+        "0.60": [-10.24174069, -10.02702424, -9.60053787, -9.07084701, -8.3913517, -7.46525118, -6.0677848, -4.43074515, -2.5582092, -0.57694966, 1.5, 3.7, 5.9, 8.1],
+        "0.70": [-10.61943407, -10.39007615, -9.93159267, -9.35827899, -8.62909502, -7.60107759, -6.05305956, -4.25136949, -2.1936924, -0.02178743, 2.25, 4.65, 7.05, 9.45],
+        "0.80": [-11.00190418, -10.75868051, -10.26967128, -9.65399231, -8.8771821, -7.74370617, -6.04237438, -4.07418105, -1.83031461, 0.53295039, 3.0, 5.6, 8.2, 10.8],
+        "0.90": [-11.38872152, -11.13237066, -10.61427367, -9.95756625, -9.13513331, -7.89259834, -6.03537511, -3.89893724, -1.46794578, 1.08731417, 3.75, 6.55, 9.35, 12.15],
+        "1.00": [-11.77950499, -11.51072818, -10.96493768, -10.26860338, -9.40248906, -8.04726866, -6.03174871, -3.72543118, -1.10647512, 1.64134657, 4.5, 7.5, 10.5, 13.5],
+        "1.10": [-12.173915, -11.89337659, -11.32123626, -10.58672489, -9.67880641, -8.20727818, -6.03121691, -3.55348517, -0.74580766, 2.195084, 5.25, 8.45, 11.65, 14.85],
+        "1.20": [-12.57164802, -12.27997619, -11.68277491, -10.91156761, -9.9636572, -8.37222897, -6.03353117, -3.38294556, -0.38586147, 2.74855771, 6.0, 9.4, 12.8, 16.2],
+        "1.30": [-12.97243188, -12.67021975, -12.04918931, -11.24278227, -10.25662698, -8.54175941, -6.03846861, -3.21367871, -0.02656548, 3.30179468, 6.75, 10.35, 13.95, 17.55],
+        "1.40": [-13.37602193, -13.06382878, -12.42014303, -11.58003261, -10.55731464, -8.71554024, -6.04582866, -3.04556771, 0.33214231, 3.85481834, 7.5, 11.3, 15.1, 18.9],
+        "1.50": [-13.78219777, -13.4605504, -12.79532542, -11.92299493, -10.86533241, -8.89327107, -6.05543024, -2.87850986, 0.6903162, 4.40764912, 8.25, 12.25, 16.25, 20.25]
+      }
     };
 
-    const KAG27_ANCHORS = {
-      // n_down = [7, 6 (5/9), 5, 4, 3 (7/9), 2, 1, 0 (1)] => sz = [6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5]
-      nd:   [7, 6, 5, 4, 3, 2, 1, 0],
-      mStr: ["13/27", "5/9", "17/27", "19/27", "7/9", "23/27", "25/27", "1"],
-      sz:   [6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5],
-      e05:  [-6.08695347, -4.61259495, -2.92401888, -1.13259616, +0.75, +2.75, +4.75, +6.75],
-      e10:  [-6.03174871, -3.72543118, -1.10647512, +1.64134657, +4.50, +7.50, +10.50, +13.50],
-      e15:  [-6.05543024, -2.87850986, +0.69031620, +4.40764912, +8.25, +12.25, +16.25, +20.25]
+    const KAG36_EXACT = {
+      nd: [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+      mStr: ["1/2", "5/9", "11/18", "2/3", "13/18", "7/9", "5/6", "8/9", "17/18", "1"],
+      sz: [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0],
+      eByDelta: {
+        "0.50": [-7.57319615, -6.13553805, -4.4365039, -2.75697785, -0.90532189, 1.0, 3.0, 5.0, 7.0, 9.0],
+        "0.60": [-7.49207199, -5.89056272, -4.0088591, -2.14593146, -0.10116551, 2.0, 4.2, 6.4, 8.6, 10.8],
+        "0.70": [-7.41657018, -5.64897134, -3.58345762, -1.53582442, 0.70261249, 3.0, 5.4, 7.8, 10.2, 12.6],
+        "0.80": [-7.34613597, -5.4103904, -3.16003315, -0.92653722, 1.50606221, 4.0, 6.6, 9.2, 11.8, 14.4],
+        "0.90": [-7.28028673, -5.17450097, -2.73836077, -0.31797047, 2.30922517, 5.0, 7.8, 10.6, 13.4, 16.2],
+        "1.00": [-7.21859993, -4.9410286, -2.31824904, 0.28995924, 3.11213609, 6.0, 9.0, 12.0, 15.0, 18.0],
+        "1.10": [-7.16070358, -4.70973562, -1.89979465, 0.89732257, 3.91482426, 7.0, 10.2, 13.4, 16.6, 19.8],
+        "1.20": [-7.10626864, -4.48041497, -1.4826284, 1.50417983, 4.71731454, 8.0, 11.4, 14.8, 18.2, 21.6],
+        "1.30": [-7.05500278, -4.2528853, -1.06658601, 2.11058282, 5.51962821, 9.0, 12.6, 16.2, 19.8, 23.4],
+        "1.40": [-7.00664535, -4.02698706, -0.65155994, 2.71657635, 6.32178356, 10.0, 13.8, 17.6, 21.4, 25.2],
+        "1.50": [-6.96096313, -3.80257923, -0.23745603, 3.32219939, 7.12379644, 11.0, 15.0, 19.0, 23.0, 27.0]
+      }
     };
 
-    function quadInterpDelta(jz, y05, y10, y15) {
-      // 3-point Lagrange interpolation at Delta in {0.5, 1.0, 1.5} (exact linear on localized-magnon sectors!)
-      const l0 = ((jz - 1.0) * (jz - 1.5)) / ((0.5 - 1.0) * (0.5 - 1.5));
-      const l1 = ((jz - 0.5) * (jz - 1.5)) / ((1.0 - 0.5) * (1.0 - 1.5));
-      const l2 = ((jz - 0.5) * (jz - 1.0)) / ((1.5 - 0.5) * (1.5 - 1.0));
-      return l0 * y05 + l1 * y10 + l2 * y15;
-    }
-
-    function kagomeSectors27(jz) {
-      return KAG27_ANCHORS.sz.map((sz, i) => ({
-        nd: KAG27_ANCHORS.nd[i],
-        mStr: KAG27_ANCHORS.mStr[i],
+    function kagomeExactSectors(tableObj, jz, nSpins) {
+      const key = (Math.round(jz * 10) / 10).toFixed(2);
+      const eArr = tableObj.eByDelta[key] || tableObj.eByDelta["1.00"];
+      return tableObj.sz.map((sz, i) => ({
+        nd: tableObj.nd[i],
+        mStr: tableObj.mStr[i],
         sz,
-        m: (2.0 * sz) / 27.0,
-        e0: quadInterpDelta(jz, KAG27_ANCHORS.e05[i], KAG27_ANCHORS.e10[i], KAG27_ANCHORS.e15[i])
+        m: (2.0 * sz) / nSpins,
+        e0: eArr[i]
       }));
     }
 
-    function kagomeSectors18(jz) {
-      return KAG18_ANCHORS.sz.map((sz, i) => ({
-        sz,
-        m: (2.0 * sz) / 18.0,
-        e0: quadInterpDelta(jz, KAG18_ANCHORS.e05[i], KAG18_ANCHORS.e10[i], KAG18_ANCHORS.e15[i])
-      }));
+    function buildLowerConvexHull(sectors, isFullRange) {
+      const hull = [];
+      for (let i = 0; i < sectors.length; i++) {
+        const cur = sectors[i];
+        while (hull.length >= 2) {
+          const p1 = sectors[hull[hull.length - 2]];
+          const p2 = sectors[hull[hull.length - 1]];
+          const s12 = (p2.e0 - p1.e0) / (p2.sz - p1.sz);
+          const s23 = (cur.e0 - p2.e0) / (cur.sz - p2.sz);
+          if (s23 <= s12 + 1e-7) hull.pop();
+          else break;
+        }
+        hull.push(i);
+      }
+      const steps = new Map();
+      for (let p = 0; p < hull.length; p++) {
+        const idx = hull[p];
+        const cur = sectors[idx];
+        const hc1 = (p === 0)
+          ? (isFullRange ? 0.0 : null)
+          : Math.max(0.0, (cur.e0 - sectors[hull[p - 1]].e0) / (cur.sz - sectors[hull[p - 1]].sz));
+        const hc2 = (p + 1 < hull.length)
+          ? Math.max(hc1 || 0.0, (sectors[hull[p + 1]].e0 - cur.e0) / (sectors[hull[p + 1]].sz - cur.sz))
+          : null;
+        steps.set(cur.nd, { hc1, hc2, onHull: true });
+      }
+      return steps;
     }
 
-    function hullMagnetizationAt(sectors, uOverJ, nSpins) {
+    function hullMagnetizationAt(sectors, uOverJ, nSpins, includeMirrorZero) {
+      if (includeMirrorZero && uOverJ <= 1e-12) return 0.0;
       let best = sectors[0];
       let bestG = best.e0 - uOverJ * best.sz;
       for (let i = 1; i < sectors.length; i++) {
         const g = sectors[i].e0 - uOverJ * sectors[i].sz;
-        // Tie-break toward higher Sz at exact jump field
         if (g < bestG - 1e-9 || (Math.abs(g - bestG) <= 1e-9 && sectors[i].sz > best.sz)) {
           best = sectors[i];
           bestG = g;
@@ -913,37 +969,59 @@
       return (2.0 * best.sz) / nSpins;
     }
 
+    function findHullInterval(hullMap, nd, uSat) {
+      const st = hullMap.get(nd);
+      if (!st) return { hc1: 0.0, hc2: 0.0, onHull: false };
+      return {
+        hc1: st.hc1 === null ? 0.0 : st.hc1,
+        hc2: st.hc2 === null ? uSat : st.hc2,
+        onHull: true
+      };
+    }
+
     function renderKagome() {
-      const jz = parseFloat(document.getElementById("kag-jz").value);
+      const clusterMode = document.getElementById("kag-cluster").value;
+      const jz = Math.round(parseFloat(document.getElementById("kag-jz").value) * 10) / 10;
       const uVal = parseFloat(document.getElementById("kag-u").value);
       const uSat = 2.0 * jz + 1.0;
       const fu = fieldUnitSymbol();
 
       document.getElementById("kag-jz-val").textContent = jz.toFixed(2);
       document.getElementById("kag-h-val").textContent = `${fmtField(uVal)} ${fu}`;
-      document.getElementById("kag-kpi-j").textContent = `N = 27 (2²⁷ = 1.34×10⁸) · J = ${fmtJDisplay()}`;
+      document.getElementById("kag-kpi-j").textContent =
+        clusterMode === "n27"
+          ? `N = 27 (3×3, 2²⁷ = 1.34×10⁸) · J = ${fmtJDisplay()}`
+          : (clusterMode === "n36"
+              ? `N = 36 (D₆ kagome_36, 2³⁶ = 6.87×10¹⁰) · J = ${fmtJDisplay()}`
+              : `N = 27 (3×3) & N = 36 (D₆, 2³⁶) · J = ${fmtJDisplay()}`);
       document.getElementById("kag-kpi-hsat").textContent = unitState.fieldUnit === "T"
         ? `${fmtField(uSat, 2)} T (${uSat.toFixed(2)} J)`
         : `${uSat.toFixed(3)} J (${(uSat * teslaPerJ()).toFixed(2)} T)`;
 
-      const sec27 = kagomeSectors27(jz);
-      const sec18 = kagomeSectors18(jz);
+      const sec27 = kagomeExactSectors(KAG27_EXACT, jz, 27.0);
+      const sec36 = kagomeExactSectors(KAG36_EXACT, jz, 36.0);
+      const hull27 = buildLowerConvexHull(sec27, true);
+      const hull36 = buildLowerConvexHull(sec36, false);
 
-      // Exact critical fields on 3x3 Kagome (N = 27):
-      // indices in sec27: 0->nd=7(13/27), 1->nd=6(5/9), 2->nd=5(17/27), 3->nd=4(19/27), 4->nd=3(7/9), 5->nd=2, 6->nd=1, 7->nd=0(1)
-      const hc1_59 = sec27[1].e0 - sec27[0].e0;
-      const hc2_59 = sec27[2].e0 - sec27[1].e0;
-      const hc2_17 = sec27[3].e0 - sec27[2].e0;
-      const hc1_79 = sec27[4].e0 - sec27[3].e0;
-      const hc2_79 = uSat;
-      // Exact 1/3 plateau on 3x2 Kagome (N = 18): index 3 (sz=3, m=1/3)
-      const hc1_13 = sec18[3].e0 - sec18[2].e0;
-      const hc2_13 = sec18[4].e0 - sec18[3].e0;
+      const p19_27 = findHullInterval(hull27, 12, uSat);
+      const p13_27 = findHullInterval(hull27, 9, uSat);
+      const p59_27 = findHullInterval(hull27, 6, uSat);
+      const p79_27 = findHullInterval(hull27, 3, uSat);
 
-      document.getElementById("kag-kpi-plats").textContent =
-        `5/9: [${fmtField(hc1_59, 2)}, ${fmtField(hc2_59, 2)}] · 7/9: [${fmtField(hc1_79, 2)}, ${fmtField(hc2_79, 2)}] ${fu}`;
+      const p59_36 = findHullInterval(hull36, 8, uSat);
+      const p79_36 = findHullInterval(hull36, 4, uSat);
 
-      // 1. Draw Kagome Magnetization Curve M(H)!
+      const use36Primary = (clusterMode !== "n27");
+      const p59 = use36Primary ? p59_36 : p59_27;
+      const p79 = use36Primary ? p79_36 : p79_27;
+      document.getElementById("kag-kpi-plats-lbl").textContent = use36Primary
+        ? "5/9 & 7/9 Plateaus (D₆ N = 36, dim ≤ 9.41×10⁷)"
+        : "1/3, 5/9 & 7/9 Plateaus (3×3 N = 27, Full [0, 1])";
+      document.getElementById("kag-kpi-plats").textContent = use36Primary
+        ? `5/9: [${fmtField(p59.hc1, 2)}, ${fmtField(p59.hc2, 2)}] · 7/9: [${fmtField(p79.hc1, 2)}, ${fmtField(p79.hc2, 2)}] ${fu}`
+        : `1/3: [${fmtField(p13_27.hc1, 2)}, ${fmtField(p13_27.hc2, 2)}] · 5/9: [${fmtField(p59_27.hc1, 2)}, ${fmtField(p59_27.hc2, 2)}] ${fu}`;
+
+      // 1. Draw Kagome Magnetization Curve M(H) (zero multi-cluster stitching!)
       const mh = setupCanvas("cv-kag-mh", 300);
       if (mh) {
         const { ctx, w, h } = mh;
@@ -954,45 +1032,51 @@
         const xOfU = uv => pad.l + (uv / uMax) * pw;
         const yOf = mv => pad.t + (1.0 - mv / 1.06) * ph;
 
-        // Shaded plateau bands: 1/3 (violet), 5/9 (teal), 7/9 (teal)
-        ctx.fillStyle = "rgba(167, 139, 250, 0.12)";
-        ctx.fillRect(xOfU(hc1_13), pad.t, Math.max(1, xOfU(hc2_13) - xOfU(hc1_13)), ph);
+        // Shaded plateau bands: 1/9 & 1/3 (from N=27 when N=27 shown), 5/9 & 7/9 (from N=36 or N=27)
+        if (clusterMode !== "n36") {
+          ctx.fillStyle = "rgba(167, 139, 250, 0.11)";
+          ctx.fillRect(xOfU(p19_27.hc1), pad.t, Math.max(1, xOfU(p19_27.hc2) - xOfU(p19_27.hc1)), ph);
+          ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+          ctx.fillRect(xOfU(p13_27.hc1), pad.t, Math.max(1, xOfU(p13_27.hc2) - xOfU(p13_27.hc1)), ph);
+        }
         ctx.fillStyle = "rgba(45, 212, 191, 0.14)";
-        ctx.fillRect(xOfU(hc1_59), pad.t, Math.max(1, xOfU(hc2_59) - xOfU(hc1_59)), ph);
+        ctx.fillRect(xOfU(p59.hc1), pad.t, Math.max(1, xOfU(p59.hc2) - xOfU(p59.hc1)), ph);
         ctx.fillStyle = "rgba(45, 212, 191, 0.22)";
-        ctx.fillRect(xOfU(hc1_79), pad.t, Math.max(1, xOfU(hc2_79) - xOfU(hc1_79)), ph);
+        ctx.fillRect(xOfU(p79.hc1), pad.t, Math.max(1, xOfU(p79.hc2) - xOfU(p79.hc1)), ph);
 
-        // Horizontal grid at m = 0, 1/3, 5/9, 7/9, 1
+        // Horizontal grid at literature Kagome plateaus m = 0, 1/9, 1/3, 5/9, 7/9, 1
         ctx.strokeStyle = cssVar("--grid");
         ctx.lineWidth = 1;
-        [0, 1/3, 5/9, 7/9, 1].forEach(mv => {
+        [0, 1/9, 1/3, 5/9, 7/9, 1].forEach(mv => {
           ctx.beginPath(); ctx.moveTo(pad.l, yOf(mv)); ctx.lineTo(w - pad.r, yOf(mv)); ctx.stroke();
         });
 
-        // Full [0, 1] curve from 3x2 Kagome (N = 18)
-        ctx.strokeStyle = cssVar("--violet");
-        ctx.setLineDash([5, 3]);
-        ctx.lineWidth = 1.9;
-        ctx.beginPath();
-        for (let i = 0; i <= 300; i++) {
-          const uv = (i / 300) * uMax;
-          const m18 = hullMagnetizationAt(sec18, uv, 18.0);
-          if (i === 0) ctx.moveTo(xOfU(uv), yOf(m18)); else ctx.lineTo(xOfU(uv), yOf(m18));
+        // Complete single-cluster [0, 1] curve on 3x3 Kagome (N = 27)
+        if (clusterMode !== "n36") {
+          ctx.strokeStyle = cssVar("--accent");
+          ctx.lineWidth = clusterMode === "overlay" ? 2.1 : 2.6;
+          ctx.beginPath();
+          for (let i = 0; i <= 360; i++) {
+            const uv = (i / 360) * uMax;
+            const m27 = hullMagnetizationAt(sec27, uv, 27.0, true);
+            if (i === 0) ctx.moveTo(xOfU(uv), yOf(m27)); else ctx.lineTo(xOfU(uv), yOf(m27));
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
-        ctx.setLineDash([]);
 
-        // Exact 3x3 Kagome (N = 27) high-field curve (for u >= hc1_59)
-        ctx.strokeStyle = cssVar("--accent");
-        ctx.lineWidth = 2.6;
-        ctx.beginPath();
-        const uStart27 = Math.max(0.0, hc1_59 - 0.14);
-        for (let i = 0; i <= 260; i++) {
-          const uv = uStart27 + (i / 260) * (uMax - uStart27);
-          const m27 = hullMagnetizationAt(sec27, uv, 27.0);
-          if (i === 0) ctx.moveTo(xOfU(uv), yOf(m27)); else ctx.lineTo(xOfU(uv), yOf(m27));
+        // Larger D6 tilted 36-site Kagome torus (`kagome_36`, N = 36, m >= 1/2, n_down = 0..9)
+        const uStart36 = Math.max(0.0, p59_36.hc1 - 0.22);
+        if (clusterMode !== "n27") {
+          ctx.strokeStyle = cssVar("--amber");
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          for (let i = 0; i <= 260; i++) {
+            const uv = uStart36 + (i / 260) * (uMax - uStart36);
+            const m36 = hullMagnetizationAt(sec36, uv, 36.0, false);
+            if (i === 0) ctx.moveTo(xOfU(uv), yOf(m36)); else ctx.lineTo(xOfU(uv), yOf(m36));
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
 
         // Highlight macroscopic Delta m = 2/9 jump at uSat in rose!
         ctx.strokeStyle = cssVar("--rose");
@@ -1003,9 +1087,9 @@
         ctx.stroke();
 
         // Current field cursor
-        const mCur = uVal >= uStart27
-          ? hullMagnetizationAt(sec27, uVal, 27.0)
-          : hullMagnetizationAt(sec18, uVal, 18.0);
+        const mCur = (clusterMode === "n36" || (clusterMode === "overlay" && uVal >= p59_36.hc1))
+          ? hullMagnetizationAt(sec36, Math.max(uVal, uStart36), 36.0, false)
+          : hullMagnetizationAt(sec27, uVal, 27.0, true);
         ctx.strokeStyle = cssVar("--teal");
         ctx.setLineDash([3, 3]);
         ctx.lineWidth = 1.4;
@@ -1016,11 +1100,12 @@
 
         // Labels
         ctx.fillStyle = cssVar("--muted");
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "10.8px ui-monospace, monospace";
         ctx.fillText("1.0", 18, yOf(1.0) + 4);
         ctx.fillText("7/9", 18, yOf(7/9) + 4);
         ctx.fillText("5/9", 18, yOf(5/9) + 4);
         ctx.fillText("1/3", 18, yOf(1/3) + 4);
+        ctx.fillText("1/9", 18, yOf(1/9) + 4);
         ctx.fillText("0.0", 18, yOf(0.0) + 4);
 
         for (let k = 0; k <= 5; k++) {
@@ -1033,29 +1118,42 @@
           : `Dimensionless Magnetic Field h / J = g μ_B B / J  [units of J]`;
         ctx.fillText(xTitle, pad.l + pw * 0.12, h - 3);
 
-        ctx.fillStyle = cssVar("--violet");
-        ctx.fillText("1/3 (N=18)", xOfU(0.5 * (hc1_13 + hc2_13)) - 26, yOf(1/3) - 7);
+        if (clusterMode !== "n36") {
+          ctx.fillStyle = cssVar("--violet");
+          ctx.fillText("1/9", xOfU(p19_27.hc1) + 1, yOf(1/9) - 6);
+          ctx.fillStyle = cssVar("--accent");
+          ctx.fillText("1/3 (N=27)", xOfU(0.5 * (p13_27.hc1 + p13_27.hc2)) - 26, yOf(1/3) - 6);
+        }
+        ctx.fillStyle = use36Primary ? cssVar("--amber") : cssVar("--teal");
+        ctx.fillText(use36Primary ? "5/9 (N=36)" : "5/9", xOfU(p59.hc1) - 6, yOf(5/9) - 7);
         ctx.fillStyle = cssVar("--teal");
-        ctx.fillText("5/9", xOfU(hc1_59) + 2, yOf(5/9) - 7);
-        ctx.fillText("7/9", xOfU(hc1_79) - 4, yOf(7/9) - 7);
+        ctx.fillText("7/9", xOfU(p79.hc1) - 4, yOf(7/9) - 7);
         ctx.fillStyle = cssVar("--rose");
         ctx.fillText("Δm=2/9 jump", Math.min(w - 92, xOfU(uSat) + 5), yOf(0.89));
       }
 
-      // 2. Tilted Grand Potential near saturation (N_dn = 0..4)
+      // 2. Tilted Grand Potential near saturation (N = 36 4-magnon or N = 27 3-magnon collinear alignment)
+      document.getElementById("kag-hull-title").textContent = use36Primary
+        ? "Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (D₆ N = 36)"
+        : "Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (3×3 N = 27)";
+      document.getElementById("kag-hull-sub").innerHTML = use36Primary
+        ? "Four independent localized magnons (<code>N_dn = 1..4</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 28, 30, 32, 34, 36</code> horizontally at <code>H = H_sat</code> so sectors <code>30, 32, 34</code> are skipped (<code>Δm = 8/36 = 2/9</code>)!"
+        : "Three independent localized magnons (<code>N_dn = 1..3</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 21, 23, 25, 27</code> horizontally at <code>H = H_sat</code> so sectors <code>23, 25</code> are skipped (<code>Δm = 6/27 = 2/9</code>)!";
+
       const s = setupCanvas("cv-kag-hull", 260);
       if (s) {
         const { ctx, w, h } = s;
         const pad = { l: 54, r: 22, t: 22, b: 36 };
         const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-        const subSecs = sec27.slice(3); // nd = 4, 3, 2, 1, 0
+        const subSecs = use36Primary ? sec36.slice(4) : sec27.slice(9); // nd = 5..0 on N=36, or nd = 4..0 on N=27
         const pts = subSecs.map(sc => ({ ...sc, g: sc.e0 - uVal * sc.sz }));
         let gmin = Infinity, gmax = -Infinity;
         pts.forEach(p => { gmin = Math.min(gmin, p.g); gmax = Math.max(gmax, p.g); });
         const span = Math.max(0.4, gmax - gmin);
         gmin -= 0.18 * span; gmax += 0.22 * span;
 
-        const xOf = sz => pad.l + ((sz - 9.2) / (13.8 - 9.2)) * pw;
+        const szLo = pts[0].sz - 0.35, szHi = pts[pts.length - 1].sz + 0.35;
+        const xOf = sz => pad.l + ((sz - szLo) / (szHi - szLo)) * pw;
         const yOf = gv => pad.t + (1.0 - (gv - gmin) / (gmax - gmin)) * ph;
 
         ctx.strokeStyle = cssVar("--grid");
@@ -1066,11 +1164,11 @@
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(xOf(pts[1].sz), yOf(pts[1].g));
-        ctx.lineTo(xOf(pts[4].sz), yOf(pts[4].g));
+        ctx.lineTo(xOf(pts[pts.length - 1].sz), yOf(pts[pts.length - 1].g));
         ctx.stroke();
         ctx.setLineDash([]);
 
-        ctx.strokeStyle = cssVar("--accent");
+        ctx.strokeStyle = use36Primary ? cssVar("--amber") : cssVar("--accent");
         ctx.lineWidth = 2.1;
         ctx.beginPath();
         pts.forEach((p, idx) => {
@@ -1078,31 +1176,82 @@
         });
         ctx.stroke();
 
+        const kMagMax = use36Primary ? 4 : 3;
         let best = pts[0];
         pts.forEach(p => { if (p.g < best.g - 1e-9) best = p; });
         pts.forEach(p => {
-          const isSkipped = (p.nd === 1 || p.nd === 2);
+          const isSkipped = (p.nd >= 1 && p.nd < kMagMax);
           ctx.fillStyle = isSkipped ? cssVar("--rose") : (Math.abs(p.g - best.g) < 1e-3 ? cssVar("--teal") : cssVar("--accent"));
           ctx.beginPath(); ctx.arc(xOf(p.sz), yOf(p.g), isSkipped ? 4.8 : 6.0, 0, 2 * Math.PI); ctx.fill();
           ctx.fillStyle = cssVar("--fg");
-          ctx.font = "10.5px ui-monospace, monospace";
+          ctx.font = "10.3px ui-monospace, monospace";
           ctx.fillText(`m=${p.mStr}`, xOf(p.sz) - 20, yOf(p.g) - 9);
         });
         ctx.fillStyle = cssVar("--muted");
-        ctx.fillText("S_tot^z (2S^z = 19 .. 27) at current field H", pad.l, h - 7);
+        ctx.fillText(
+          use36Primary ? "S_tot^z (2S^z = 26 .. 36) at current field H" : "S_tot^z (2S^z = 19 .. 27) at current field H",
+          pad.l, h - 7
+        );
       }
 
-      // 3. Exact 3x3 Kagome Sector & Critical-Field Table (in J or T, and E0 in meV or K!)
+      // 3. Exact Sector & Convex-Hull Table (100% genuine exact ED at every Delta slider stop!)
       document.getElementById("kag-th-e0").textContent = `E₀ (${unitState.jUnit})`;
       document.getElementById("kag-th-hc").textContent = `[H_c1, H_c2] (${fu})`;
-      const rowsKag = [
-        { nd: 6, m: "5/9",   e0: sec27[1].e0, hc: `[${fmtField(hc1_59)}, ${fmtField(hc2_59)}]`, cls: "badge-ok",  st: "5/9 plateau (dim = 296,010)" },
-        { nd: 5, m: "17/27", e0: sec27[2].e0, hc: `[${fmtField(hc2_59)}, ${fmtField(hc2_17)}]`, cls: "badge-fs",  st: "1/N finite-size step" },
-        { nd: 4, m: "19/27", e0: sec27[3].e0, hc: `[${fmtField(hc2_17)}, ${fmtField(hc1_79)}]`, cls: "badge-fs",  st: "Hard-core hexagon barrier" },
-        { nd: 3, m: "7/9",   e0: sec27[4].e0, hc: `[${fmtField(hc1_79)}, ${fmtField(hc2_79)}]`, cls: "badge-ok",  st: "Exact √3×√3 magnon crystal" },
-        { nd: "2,1", m: "23/27,25/27", e0: sec27[5].e0, hc: "skipped",                          cls: "badge-jmp", st: `Collinear Δm = 2/9 jump @ ${fmtField(uSat)} ${fu}` },
-        { nd: 0, m: "1",     e0: sec27[7].e0, hc: `≥ ${fmtField(uSat)}`,                        cls: "badge-ok",  st: "Polarized FM vacuum" }
-      ];
+      let rowsKag = [];
+      if (use36Primary) {
+        document.getElementById("kag-table-title").textContent =
+          `Exact D₆ Kagome (N = 36, n_down = 0..9, Δ = ${jz.toFixed(2)}) Convex-Hull Table`;
+        if (clusterMode === "overlay") {
+          rowsKag.push(
+            { nd: "12 (N=27)", m: "1/9", e0: sec27[1].e0, hc: `[${fmtField(p19_27.hc1)}, ${fmtField(p19_27.hc2)}]`, cls: "badge-fs", st: "N=27 1/9 step (dim = 17.38M)" },
+            { nd: "9 (N=27)",  m: "1/3", e0: sec27[4].e0, hc: `[${fmtField(p13_27.hc1)}, ${fmtField(p13_27.hc2)}]`, cls: "badge-ok", st: "N=27 1/3 plateau (dim = 4.69M)" }
+          );
+        }
+        const st59 = hull36.get(8);
+        const st7 = hull36.get(7);
+        const st6 = hull36.get(6);
+        const st5 = hull36.get(5);
+        const st4 = hull36.get(4);
+        rowsKag.push(
+          { nd: 8, m: "5/9", e0: sec36[1].e0, hc: `[${fmtField(st59.hc1)}, ${fmtField(st59.hc2)}]`, cls: "badge-ok", st: "5/9 plateau (dim = 30,260,340)" },
+          st7
+            ? { nd: 7, m: "11/18", e0: sec36[2].e0, hc: `[${fmtField(st7.hc1)}, ${fmtField(st7.hc2)}]`, cls: "badge-fs", st: "1/N finite-size step" }
+            : { nd: 7, m: "11/18", e0: sec36[2].e0, hc: "skipped", cls: "badge-fs", st: "Concave finite-size step skipped" },
+          { nd: 6, m: "2/3", e0: sec36[3].e0, hc: `[${fmtField(st6.hc1)}, ${fmtField(st6.hc2)}]`, cls: "badge-fs", st: "1/N step (not a 2D plateau)" },
+          { nd: 5, m: "13/18", e0: sec36[4].e0, hc: `[${fmtField(st5.hc1)}, ${fmtField(st5.hc2)}]`, cls: "badge-fs", st: "Hard-core hexagon barrier" },
+          { nd: 4, m: "7/9", e0: sec36[5].e0, hc: `[${fmtField(st4.hc1)}, ${fmtField(uSat)}]`, cls: "badge-ok", st: "Exact 4-magnon √3×√3 crystal" },
+          { nd: "3,2,1", m: "5/6..17/18", e0: sec36[6].e0, hc: "skipped", cls: "badge-jmp", st: `Collinear Δm = 2/9 jump @ ${fmtField(uSat)} ${fu}` },
+          { nd: 0, m: "1", e0: sec36[9].e0, hc: `≥ ${fmtField(uSat)}`, cls: "badge-ok", st: "Polarized FM vacuum" }
+        );
+      } else {
+        document.getElementById("kag-table-title").textContent =
+          `Exact 3×3 Kagome (N = 27, Full [0, 1], Δ = ${jz.toFixed(2)}) Convex-Hull Table`;
+        const keyNds = [12, 9, 8, 6, 4, 3];
+        const notes27 = {
+          12: ["badge-fs", "1/9 sector (dim = 17,383,860)"],
+          9:  ["badge-ok", "1/3 plateau (dim = 4,686,825)"],
+          8:  ["badge-fs", "N=27 finite-size step (OYA V_mag=27)"],
+          6:  ["badge-ok", "5/9 plateau (dim = 296,010)"],
+          4:  ["badge-fs", "Hard-core hexagon barrier"],
+          3:  ["badge-ok", "Exact 3-magnon √3×√3 crystal"]
+        };
+        keyNds.forEach(ndVal => {
+          const sc = sec27.find(x => x.nd === ndVal);
+          const iv = findHullInterval(hull27, ndVal, uSat);
+          rowsKag.push({
+            nd: ndVal,
+            m: sc.mStr,
+            e0: sc.e0,
+            hc: iv.onHull ? `[${fmtField(iv.hc1)}, ${fmtField(iv.hc2)}]` : "skipped",
+            cls: notes27[ndVal][0],
+            st: notes27[ndVal][1]
+          });
+        });
+        rowsKag.push(
+          { nd: "2,1", m: "23/27,25/27", e0: sec27[11].e0, hc: "skipped", cls: "badge-jmp", st: `Collinear Δm = 2/9 jump @ ${fmtField(uSat)} ${fu}` },
+          { nd: 0, m: "1", e0: sec27[13].e0, hc: `≥ ${fmtField(uSat)}`, cls: "badge-ok", st: "Polarized FM vacuum" }
+        );
+      }
       document.getElementById("kag-table-body").innerHTML = rowsKag.map(r => `<tr>
         <td>${r.nd}</td>
         <td><strong>${r.m}</strong></td>

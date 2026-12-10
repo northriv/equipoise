@@ -56,7 +56,7 @@
 
 *インタラクティブ多層 2D Hubbard 超伝導（2層 $s_\pm$ vs $d_{x^2-y^2}$ ・ $\mathrm{La_3Ni_2O_7}$ 型 $J_\perp$ ・3層自己ドーピング）比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/multilayer_hubbard_sc_explorer.html)（[ソース `./docs/multilayer_hubbard_sc_explorer.html`](./docs/multilayer_hubbard_sc_explorer.html)）— 4点 Wick 差し引き済みサイト非共有の2層 $t_\perp / t$ ペアドームとバンド間 $P_{BA}^{\mathrm{conn}} \lt 0$ ・ $\mathrm{La_3Ni_2O_7}$ 型 `3×2×2` $J_\perp / t$ クロスオーバー・3層 `2×2×3` 内外層（IP/OP）自己ドーピングと鏡映対称性・縦ラング配列 12コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`4×2×2`, `P = 32`）の 4タブ比較*
 
-*インタラクティブ 2D フラストレート磁化プラトー・古典熱的秩序選択と超格子 NMR スペクトル比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/frustrated_plateaus_nmr_explorer.html)（[ソース `./docs/frustrated_plateaus_nmr_explorer.html`](./docs/frustrated_plateaus_nmr_explorer.html)）— 三角格子 $1/3$（`uud`）量子零点対古典 $O(3)$ 熱的 order-by-disorder プラトー・$3\times 3$ カゴメ（$N = 27$）厳密 $7/9$ 局在マグノン六角形結晶と $\Delta m = 2/9$ ジャンプ・Shastry–Sutherland 直交ダイマー（$J, J'$）$\chi = 1$ Spin CAMPS 分離・四重極 ${}^{59}\mathrm{Co}$ / ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$ 超格子 NMR 線分裂の 4タブ比較*
+*インタラクティブ 2D フラストレート磁化プラトー・古典熱的秩序選択と超格子 NMR スペクトル比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/frustrated_plateaus_nmr_explorer.html)（[ソース `./docs/frustrated_plateaus_nmr_explorer.html`](./docs/frustrated_plateaus_nmr_explorer.html)）— 三角格子 $1/3$（`uud`）量子零点対古典 $O(3)$ 熱的 order-by-disorder プラトー・単一クラスタ全域 $[0, 1]$ $3\times 3$（$N = 27$）および $D_6$ 対称 36 サイト（`kagome_36`, $N = 36$, $2^{36}$）カゴメ $1/9, 1/3, 5/9, 7/9$ プラトーと $\Delta m = 2/9$ ジャンプ（`meV`/`K`・`J`/`T` 単位切替付き）・Shastry–Sutherland 直交ダイマー（$J, J'$）$\chi = 1$ Spin CAMPS 分離・四重極 ${}^{59}\mathrm{Co}$ / ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$ 超格子 NMR 線分裂の 4タブ比較*
 
 ## ソルバーおよび有限温度・セクター計算の選択表
 
@@ -87,7 +87,7 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | スピン 1 SPT 鎖・拡張ボソン | `14`–`64` サイト（$d = 3, n_{\max}+1$） | `L = 14` 周期鎖 Haldane ギャップ（`4.65 s`）・`L = 20` Bethe 仮設 $K_{\mathrm{LL}}$ 照合 |
 | 有限温度 Purification & METTS | `32` サイト（1D）/ `24` スピン（`4×3` 円筒） | `L = 32` $U(1)$ Purification（`2.91 s`）・`5×2` Kubo $\chi(T)$（`6.04 s`）・多準位 CEF METTS |
 | $3\times 3$ 動的応答 & NMR $1/T_1(T)$ | `6`–`12` サイト（$d \ge 2$） | Barthel 非対角 DM/CEF $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ と SI 単位系 Moriya $1/T_1(T)$（`2.26 s`） |
-| 2D フラストレート磁化プラトー & NMR | `12`–`36` スピン（`bernu_12`, カゴメ `3×3` `P=27`, SS `2×2`） | 三角 $1/3$ `uud`（2:1 ${}^{59}\mathrm{Co}$ NMR, `0.34 s`）・カゴメ $7/9$ 局在マグノン結晶と $\Delta m = 2/9$ ジャンプ（`1.07 s`）・SS $\chi = 1$ CAMPS と ${}^{11}\mathrm{B}$ 分裂（`1.31 s`） |
+| 2D フラストレート磁化プラトー & NMR | `12`–`36` スピン（`bernu_12`, カゴメ `P=27,36`, SS `2×2`） | 三角 $1/3$ `uud`（2:1 ${}^{59}\mathrm{Co}$ NMR, `0.34 s`）・全域 `N=27` & `N=36` カゴメ $5/9, 7/9$ 結晶と $\Delta m = 2/9$ ジャンプ（$\dim \le 9.4 \times 10^7$）・SS $\chi = 1$ CAMPS と ${}^{11}\mathrm{B}$ 分裂 |
 | フェルミオンセクター・有限温度 SIAM & DMFT | `N_orb = 2..5`（対話 `N_b = 2..4`） | 多セクター厳密 $G(i\omega_n; T)$・Bethe 格子 Mott クロスオーバー（`~0.25 s`）・2 サイト二層 CDMFT（`~0.9 s`） |
 
 ## インストールとクイックスタート
