@@ -146,11 +146,14 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         with self.assertRaises(eq.SolverRefusalError):
             eq.compute_magnon_thermal_hall(mod_low, [10.0], spin_dirs=n_low, nk=24)
 
-        # Unified 4-mechanism comparison
+        # Unified 4-mechanism comparison (verify Majorana summary sign matches computed plateau -0.5)
         cmp = eq.compare_thermal_hall_mechanisms(temperatures_K=[0.4, 2.0, 12.0, 30.0], nk=20)
+        maj_summary = cmp["mechanisms"]["kitaev_chiral_majorana"]
+        self.assertEqual(maj_summary["low_T_limit_over_kappa0"], -0.5)
+        self.assertEqual(maj_summary["chern_number"], -1)
         self.assertAlmostEqual(
-            cmp["mechanisms"]["kitaev_chiral_majorana"]["kappa_xy_over_T_over_kappa0"][0],
-            -0.5,
+            maj_summary["kappa_xy_over_T_over_kappa0"][0],
+            maj_summary["low_T_limit_over_kappa0"],
             places=3,
         )
 
@@ -247,8 +250,10 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         m_2d = eq.Quasi2DMagnonBECModel(J_perp_meV=0.0)
         self.assertAlmostEqual(m_q2d.saturation_field_T, 5.93, delta=0.01)
 
-        # Mermin-Wagner theorem: T_c == 0 when J_perp == 0, while T_c > 0 for J_perp > 0 below H_s
+        # Mermin-Wagner theorem: T_c == 0 when J_perp == 0 (while 2D BKT quasi-condensate T_BKT > 0), and T_c > 0 for J_perp > 0
         self.assertEqual(m_2d.critical_temperature_K(4.5), 0.0)
+        self.assertGreater(m_2d.estimate_2d_bkt_temperature_K(4.5), 0.20)
+        self.assertEqual(m_2d.estimate_2d_bkt_temperature_K(6.2), 0.0)
         self.assertGreater(m_q2d.critical_temperature_K(4.5), 0.25)
         self.assertEqual(m_q2d.critical_temperature_K(6.2), 0.0)
 
@@ -277,6 +282,25 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         # Exact conserved-U(1)_{S^z} P = 8 (2x2) honeycomb cluster benchmark
         ed8 = eq.exact_honeycomb_cluster_thermodynamics([1.5, 4.0], [m_2d.saturation_field_T, 7.5], l1=2, l2=2)
         self.assertAlmostEqual(ed8["cluster_saturation_field_T"], m_2d.saturation_field_T, places=8)
+
+        # Low-field dilute Bose-gas validity guardrail + pure hard-core u_bare_meV=math.inf support
+        m_hc = eq.Quasi2DMagnonBECModel(u_bare_meV=math.inf)
+        self.assertGreater(m_hc.effective_2d_t_matrix_u_meV(0.20, m_hc.saturation_field_T), 0.0)
+        with self.assertRaises(ValueError):
+            m_q2d.critical_temperature_K(1.0, strict_dilute_window=True)
+        res_low = m_q2d.scan_phase_diagram([0.20], [1.0, 5.5, 6.2])
+        self.assertTrue(bool(res_low.warnings))
+        self.assertFalse(bool(res_low.dilute_validity_mask[0, 0]))
+        self.assertTrue(bool(res_low.dilute_validity_mask[0, 1]))
+
+    def test_cross_representation_solvable_limit_mutual_verification(self) -> None:
+        audit = eq.verify_thermal_hall_solvable_limits(nk=20)
+        self.assertTrue(audit["passed_all_audits"])
+        self.assertLess(audit["exact_1magnon_vs_colpa_max_omega_err_meV"], 1.0e-12)
+        self.assertLess(audit["exact_1magnon_vs_colpa_max_kappa_err"], 1.0e-12)
+        self.assertLess(audit["random_u1_gauge_invariance_residual"], 1.0e-13)
+        self.assertLess(audit["isolated_dimer_triplon_vs_ed16_max_err_meV"], 1.0e-12)
+        self.assertEqual(audit["hole_cherns_neg_metric"], [-c for c in audit["particle_cherns"]])
 
 
 if __name__ == "__main__":

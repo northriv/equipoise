@@ -176,6 +176,7 @@
         <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
         <a href="./lswt_spin_ice_explorer.html">LSWT &amp; Spin Ice CMC</a>
         <a href="./thermal_hall_bec_qcp_explorer.html" class="active">Thermal Hall &amp; BEC-QCP</a>
+        <a href="./random_singlet_nmr_explorer.html">Random-Singlet &amp; Stretched NMR</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -195,9 +196,9 @@
       </summary>
       <div class="eq-spec-grid">
         <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Microscopic Hamiltonians</div>
-          <strong>Thermal Hall Suite</strong>: Chiral Kitaev <code>H_K + H_κ</code> (Majorana <code>±1/2</code>), high-field honeycomb <code>J-K-Γ-J₃ − μ_B B·(g S)</code>, Kagome FM+DM <code>∑[−J_fm S_i·S_j + D_z ẑ·(S_i×S_j)]</code>, and <code>I4̄2m</code> Shastry–Sutherland <code>J, J', D_intra, D'⊥, D'∥, B_z</code>.
-          <strong><code>YbCl₃</code> BEC-QCP</strong>: Stage 1–2 <code>Yb³⁺</code> (<code>⁴F_{7/2}</code>, <code>Δ₁ = 20.94 meV</code>) → honeycomb <code>S_eff = 1/2</code> AFM (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, <code>J_⊥/J = 2×10⁻⁵</code>, <code>H_s = 5.93 T</code>).
+          <div class="eq-spec-title">1. Exact Microscopic Hamiltonians &amp; Approximation Tiers</div>
+          <strong>Distinct Carrier Tiers</strong>: Chiral Kitaev <code>H_K + H_κ</code> (<em>exact solvable vortex-free Majorana sector</em>, <code>±1/2</code>), Kagome FM+DM &amp; <code>14 T</code> tilted <code>α-RuCl₃</code> <code>J-K-Γ-J₃</code> (<em>harmonic 1/S LSWT ordered / field-polarized magnons</em> — distinct from low-field Kitaev QSL Majoranas), and <code>SrCu₂(BO₃)₂</code> (<em>harmonic dimer-singlet bond-operator triplons</em>).
+          <strong><code>YbCl₃</code> BEC-QCP</strong>: Stage 1–2 <code>Yb³⁺</code> (<code>⁴F_{7/2}</code>, <code>Δ₁ = 20.94 meV</code>) → honeycomb <code>S_eff = 1/2</code> AFM (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, <code>J_⊥/J = 2×10⁻⁵</code>; <code>H_s = 5.93 T</code> for <code>H ∥ a</code>).
         </div>
         <div class="eq-spec-item">
           <div class="eq-spec-title">2. Symplectic Nambu, SU(4) Dimer &amp; Conserved U(1) Bases</div>
@@ -211,8 +212,8 @@
         </div>
         <div class="eq-spec-item">
           <div class="eq-spec-title">4. Guardrails &amp; Machine-Precision Identities</div>
-          <strong>Thermal Hall Guardrails</strong>: Refuses unstable/gapless modes, <code>J'/J ≥ 0.675</code>, triplon BEC gap closure, and periodic-torus <code>M_E^z</code> (<code>SolverRefusalError</code>); certifies open-cluster 0D Ward cancellation <code>|κ_xy^Kubo(η→0⁺) + 2 M_E^z/T| = 3.5×10⁻¹⁷</code>.
-          <strong>BEC-QCP Guardrails</strong>: Obeys Mermin–Wagner <code>T_c(J_⊥=0) ≡ 0</code>, matches Colpa LSWT above <code>H_s</code> to <code>4.4×10⁻¹⁶</code>, and satisfies Maxwell <code>|(∂M/∂T)_H − (∂S/∂H)_T| = 3.2×10⁻¹²</code>.
+          <strong>Thermal Hall Guardrails</strong>: Refuses unstable/gapless modes, <code>J'/J ≥ 0.675</code>, triplon BEC gap closure, and periodic-torus <code>M_E^z</code>; certifies <code>3×3</code> exact 1-magnon parity (<code>&lt; 10⁻¹³</code>), random <code>U(1)^M</code> gauge invariance (<code>&lt; 10⁻¹⁴</code>), and 0D Ward cancellation (<code>3.5×10⁻¹⁷</code>).
+          <strong>BEC-QCP Guardrails</strong>: Distinguishes strict-2D Mermin–Wagner <code>T_c^{3D} ≡ 0</code> (with 2D BKT crossover <code>T_BKT &gt; 0</code>) from <code>J_⊥ &gt; 0</code> 3D BEC, flags quantitative dilute Bose-gas window <code>H ≥ 0.65 H_s ≈ 3.85 T</code>, and satisfies Maxwell to <code>3.2×10⁻¹²</code>.
         </div>
       </div>
     </details>
@@ -245,7 +246,7 @@
       <div class="grid-2">
         <div class="card">
           <h3>Dimensionless 2D Thermal Hall Conductance (κ_xy / T) / (κ₀ / T)</h3>
-          <p>Contrast low-T half-quantized Chiral Kitaev Majorana plateau (<code>±0.5</code>) against thermally activated bosonic Matsumoto–Murakami <code>c₂(n_B)</code> magnon &amp; triplon peaks (<code>κ₀/T = π k_B² / 6ℏ</code>).</p>
+          <p>Contrast low-T half-quantized Chiral Kitaev Majorana plateau (<code>±0.5</code>, exact vortex-free sector) against thermally activated bosonic <code>c₂(n_B)</code> peaks (<code>1/S</code> LSWT ordered/polarized magnons &amp; dimer-singlet bond-operator triplons; <code>14 T</code> <code>α-RuCl₃</code> curve shows field-polarized magnons, not low-field QSL Majoranas).</p>
           <canvas id="cv-hall-curves" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Chiral Kitaev Majorana (C = ±1 → ∓1/2)</span>
@@ -308,7 +309,7 @@
       <div class="grid-2">
         <div class="card">
           <h3 id="title-bec-map">YbCl₃ (H, T) Quantum Critical Fan, J_⊥ BEC Dome T_c(H) &amp; Maxwell Entropy Ridge</h3>
-          <p>White solid curve: <code>J_⊥/J = 2×10⁻⁵</code> 3D BEC dome <code>T_c(H)</code> terminating at <code>H_s = 5.93 T</code> (<code>T_c ≡ 0</code> when <code>J_⊥ = 0</code>). Dashed amber curve: Maxwell entropy ridge <code>(∂M/∂T)_H = 0</code>.</p>
+          <p>White solid curve: <code>J_⊥/J = 2×10⁻⁵</code> 3D BEC dome <code>T_c(H)</code> terminating at <code>H_s = 5.93 T</code> (<code>H ∥ a</code>; strict 2D <code>J_⊥ = 0</code> has <code>T_c^{3D} ≡ 0</code> with 2D BKT quasi-condensate <code>T_BKT &gt; 0</code>). Quantitative dilute Bose-gas regime: <code>H ≥ 0.65 H_s ≈ 3.85 T</code>. Dashed amber: Maxwell ridge <code>(∂M/∂T)_H = 0</code>.</p>
           <canvas id="cv-bec-heatmap" width="580" height="315"></canvas>
         </div>
         <div class="card">
