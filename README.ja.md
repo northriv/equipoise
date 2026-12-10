@@ -17,11 +17,11 @@
 | **`EffectiveModel` & 実測 `LimitCertificate`** | 有効模型への射影（`StageKind.SUBSPACE_PROJECTION`）に演算子引き戻し辞書と**小クラスタ ED に対する実測残差監査**を持たせ、イオンあたり規格化 CPT/RPA（`cluster_perturbation_susceptibility`）および 2 次 Schrieffer–Wolff 残余摂動と連携。 |
 | **Microscopic-to-Observable Pipeline** | $4f^n$ Stevens・$3d/4d/5d$ Fock 単一イオン CEF+SOC 厳密 ED、2 サイト Löwdin 交換ダウンフォールディング、多準位 CEF 格子（`LocalMultipletExpansion`）を、Kubo 帯磁率 $\chi_{\alpha\beta}(T)$・完全 $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・118 核種 IUPAC $\Xi$ 基準 NMR/NQR（$K(T)$, テンソル Moriya $1/T_1$）・ESR・ODMR に直結。 |
 
-## 対応する 15 量子格子模型族（＋多準位 CEF・不純物／DMFT）
+## 対応する 18 量子格子模型族（＋多準位 CEF・不純物／DMFT）
 
 | 分野 | 模型族（`SpinModelSpec.family`） | 主な表現と物理診断 |
 | :--- | :--- | :--- |
-| **トポロジカル・フラストレート $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain` | Pauli 安定器（`P <= 4,096`；100 万スピン Toric 閉ループ）、自由 Majorana（`P <= 10^5`）、56 レプリカ Majorana QMC（`P <= 864`）、20 コセット Spin CAMPS（`P <= 36`）、$U(1)$ XXZ Lanczos & TLL CFT $\langle \mathbf{S}_R^2 \rangle$。 |
+| **トポロジカル・フラストレート $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d` | Pauli 安定器（`P <= 4,096`；100 万スピン Toric 閉ループ）、自由 Majorana（`P <= 10^5`）、56 レプリカ Majorana QMC（`P <= 864`）、20 コセット Spin CAMPS（`P <= 36`；SS 直交ダイマーの $\chi = 1$ 分離）、$U(1)_{S^z}$ 下側凸包磁化プラトー（`P <= 36`）、OYA 整合監査、超格子 NMR 線分裂。 |
 | **強相関フェルミオン・多層 Hubbard** | `hubbard_1d`, `hubbard_2d`（2 本鎖ラダー）, `tv_chain_1d`（スピンレス）, `multilayer_hubbard_2d`（二層 $\mathrm{La_3Ni_2O_7}$・三層 $\mathrm{La_4Ni_3O_{10}}$ / 銅酸化物） | 正準 $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ Kronecker Lanczos ED（$\dim \le 860{,}000$）、12 コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`P <= 32`）、4 項 Wick 差し引きサイト非共有 $d_{x^2-y^2}$ 対 $s_\pm$ ペア診断、2 サイト二層ラング CDMFT。 |
 | **量子不純物・近藤・重い電子系** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ 連分数および有限温度 Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$、近藤遮蔽雲 $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$、$(N_c, 2 S_{\mathrm{tot}}^z)$ ED、`(12, 4, 4)` Hybrid CAMPS、単一バンド ED-DMFT（`run_ed_dmft`）。 |
 | **$S = 1$ SPT 鎖・格子ボソン（$d \ge 3$）** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | 解析的 `aklt_exact` MPS、二部 $U(1)$ セクター ED、疎 FSA-MPO DMRG（`L <= 64`）、ストリング秩序 $O_{\mathrm{str}}^z$、1-RDM 準凝縮率 $f_{\mathrm{cond}}$、Bethe 仮設 $K_{\mathrm{LL}}$、Fock 切断監査。 |
@@ -67,7 +67,8 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | 一般フラストレート小クラスタ（`P <= 18`、スピン 1 `L <= 9`、$d_{\mathrm{keep}}^N \le 65{,}536$） | `run_ftlm_thermodynamics` / `exact_lehmann_dynamical_spin_correlations` | 虚時間 Kubo 積分 $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$ により $[H, \mathcal{M}_\alpha] \neq 0$ での偽の $1/T$ 発散を防止。 |
 | 1D 鎖・幅 2〜3 円筒（`P = 20..32+`）・多準位 CEF 格子（$d_{\mathrm{keep}}^N > 65{,}536$） | `run_purification_thermodynamics`（中〜高温）または `run_metts_thermodynamics`（低温） | Purification は統計雑音ゼロ（SVD 切断・Trotter/TDVP の決定論的系統誤差あり）；METTS は実行時検証済み MUB／直交基底崩壊＋CRN Kubo $\chi_{\alpha\beta}$ とブロック Jackknife 誤差。 |
 | 実時間 $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ とテンソル Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel 補助逆時間 TFD 発展 $\mathcal{L} = H \otimes I - I \otimes H^*$（ソースあたり 3 軌道、`chi_dyn` 厳守；有限 $(t_{\max}, \eta)$ 窓誤差あり）。 |
-| 有限温度量子不純物・単一バンド Mott 転移・二層ダイマー相関 | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | 幅非依存な松原 $G(i\omega_n), \Sigma(i\omega_n)$ と浴感度監査（`audit_ed_dmft_bath_sensitivity`）；`2×2×2 + 浴` 熱 ED と少数浴 Nambu 超伝導主張を拒否。 |
+| 2D フラストレート磁化プラトー（$1/3, 5/9, 7/9$、SS トリプロン結晶）と高磁場 NMR | `solve_magnetization_plateaus` / `simulate_plateau_nmr_spectrum` / `scan_field_magnetization` | 1 回の $U(1)_{S^z}$ セクター走査＋下側凸包（$[H_0, S^z] \neq 0$ は `SectorConservationError` で拒否）、OYA 定理＋超格子整合監査（`audit_plateau_commensurability`）、`NMRProbe` 内部磁場分裂（三角 `uud` 2:1、${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$）。 |
+| 有限温度量子不純物・単一バンド Mott クロスオーバー／転移・二層ダイマー相関 | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | 幅非依存な松原 $G(i\omega_n), \Sigma(i\omega_n)$ と浴感度監査（対話実行は `N_b in {2..4}`；未収束時は `unconverged_*` 明示）；`2×2×2 + 浴` 熱 ED と少数浴 Nambu 超伝導主張を拒否。 |
 | 常磁性域の弱結合イオン／二量体集合（$H = H_0 + V_{\mathrm{inter}}$） | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | クラスタ内イオン数で自動規格化した CPT/RPA（`bonds_normalization="per_cluster"`）；Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を拒否。 |
 
 ## 代表ベンチマーク
@@ -83,7 +84,8 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | スピン 1 SPT 鎖・拡張ボソン | `14`–`64` サイト（$d = 3, n_{\max}+1$） | `L = 14` 周期鎖 Haldane ギャップ（`4.65 s`）・`L = 20` Bethe 仮設 $K_{\mathrm{LL}}$ 照合 |
 | 有限温度 Purification & METTS | `32` サイト（1D）/ `24` スピン（`4×3` 円筒） | `L = 32` $U(1)$ Purification（`2.91 s`）・`5×2` Kubo $\chi(T)$（`6.04 s`）・多準位 CEF METTS |
 | $3\times 3$ 動的応答 & NMR $1/T_1(T)$ | `6`–`12` サイト（$d \ge 2$） | Barthel 非対角 DM/CEF $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ と SI 単位系 Moriya $1/T_1(T)$（`2.26 s`） |
-| フェルミオンセクター・有限温度 SIAM & DMFT | `N_orb = 2..6`（`N_b = 2..4`） | 多セクター厳密 $G(i\omega_n; T)$・Bethe Mott 転移（`~0.25 s`）・2 サイト二層 CDMFT（`~0.9 s`） |
+| 2D フラストレート磁化プラトー & NMR | `12`–`36` スピン（`bernu_12`, カゴメ `3×3` `P=27`, SS `2×2`） | 三角 $1/3$ `uud`（2:1 ${}^{59}\mathrm{Co}$ NMR, `0.34 s`）・カゴメ $7/9$ 局在マグノン結晶と $\Delta m = 2/9$ ジャンプ（`1.07 s`）・SS $\chi = 1$ CAMPS と ${}^{11}\mathrm{B}$ 分裂（`1.31 s`） |
+| フェルミオンセクター・有限温度 SIAM & DMFT | `N_orb = 2..5`（対話 `N_b = 2..4`） | 多セクター厳密 $G(i\omega_n; T)$・Bethe 格子 Mott クロスオーバー（`~0.25 s`）・2 サイト二層 CDMFT（`~0.9 s`） |
 
 ## インストールとクイックスタート
 
@@ -114,10 +116,16 @@ pipe = eq.run_downfolding_pipeline([
     {"stage": "observe", "temperatures_K": [5.0, 20.0, 100.0], "nmr": {"isotope": "35Cl", "hyperfine_T_per_muB": 1.2}},
 ])
 
-# 3. 保存セクター有限温度 Green 関数と単一バンド Bethe ED-DMFT 半充填 Mott 転移
+# 3. 保存セクター有限温度 Green 関数と単一バンド Bethe ED-DMFT 半充填 Mott クロスオーバー（k_B T / D ~ 0.05）
 dmft_fl = eq.run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.2, lattice="bethe", n_bath=4)
 dmft_mi = eq.run_ed_dmft(U_meV=7.2, t_meV=1.0, temperature_K=1.2, lattice="bethe", n_bath=4, initial_guess="insulating")
 assert dmft_fl.quasiparticle_weight_z > 0.60 and dmft_mi.quasiparticle_weight_z < 0.06
+
+# 4. フラストレート 2D 磁化プラトー（U(1)_Sz 下側凸包 + OYA 整合監査 + 三角 uud 2:1 59Co NMR 分裂）
+sp_tri = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0, Jz=1.2)
+plat = eq.solve_magnetization_plateaus(sp_tri)
+nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
+assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1（up 8サイト : down 4サイト）二峰性分裂
 ```
 
 ## スタンドアロン CLI と Agentic MCP サーバー（STM `Snapshot`）

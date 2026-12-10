@@ -252,6 +252,9 @@ class SectorDecomposition:
             "jkgamma_j3",
             "toric_code_2d",
             "hyperhoneycomb_3d",
+            "triangular_2d",
+            "kagome_2d",
+            "shastry_sutherland_2d",
         ):
             raise SectorConservationError(
                 f"Spin-1/2 U(1)_Sz decomposition does not apply to model family {sp.family!r}."
@@ -437,6 +440,8 @@ class SectorDecomposition:
                 for r2 in range(sp.l2):
                     pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
                     pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
+        elif sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+            pos = sp.to_frustrated_2d_model().site_positions.copy()
         else:
             pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
 

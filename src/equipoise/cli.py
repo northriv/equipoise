@@ -109,6 +109,10 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--V-perp", dest="V_perp", type=float, default=None, help="Interlayer vertical density repulsion V_perp in V_perp n_{r,l} n_{r,l+1} for multilayer_hubbard_2d")
     p.add_argument("--V-intra", dest="V_intra", type=float, default=None, help="Intralayer nearest-neighbor density repulsion V_intra for multilayer_hubbard_2d")
     p.add_argument("--delta-eps-inner", dest="delta_eps_inner", type=float, default=None, help="Inner-plane vs outer-plane potential offset delta_eps_inner = eps_IP - eps_OP for trilayer+ multilayer_hubbard_2d")
+    p.add_argument("--J-prime", "--j-prime", dest="J_prime", type=float, default=None, help="Orthogonal intradimer exchange J' for shastry_sutherland_2d (or NNN J2 on triangular_2d)")
+    p.add_argument("--Jz-prime", dest="Jz_prime", type=float, default=None, help="Axial intradimer exchange Jz' for shastry_sutherland_2d")
+    p.add_argument("--cluster-preset", dest="cluster_preset", type=str, default=None, help="Tilted cluster preset (e.g. bernu_12, bernu_21 for triangular_2d)")
+    p.add_argument("--pinning-field", dest="pinning_field", type=float, default=None, help="Infinitesimal sublattice symmetry-breaking z-field for superlattice plateau states")
     p.add_argument("--hz", type=float, default=None, help="Longitudinal Zeeman field hz along z")
     p.add_argument("--hx", type=float, default=None, help="Transverse Zeeman field hx along x")
     p.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
@@ -181,6 +185,10 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "V_perp": args.V_perp,
         "V_intra": args.V_intra,
         "delta_eps_inner": args.delta_eps_inner,
+        "J_prime": args.J_prime,
+        "Jz_prime": args.Jz_prime,
+        "cluster_preset": args.cluster_preset,
+        "pinning_field": args.pinning_field,
         "hz": args.hz,
         "hx": args.hx,
     }

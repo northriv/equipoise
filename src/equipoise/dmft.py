@@ -51,7 +51,7 @@ Krylov infrastructure (`equipoise.sectors`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
@@ -1191,6 +1191,7 @@ class EDDMFTResult:
     iteration_history: List[Dict[str, float]]
     impurity_result: FiniteTAndersonImpurityResult
     elapsed_s: float
+    warnings: List[str] = field(default_factory=list)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -1222,6 +1223,7 @@ class EDDMFTResult:
                 f"ED-DMFT with N_b={self.n_bath} discrete star-bath orbitals approximates continuous "
                 "Delta(i*omega_n); always inspect audit_ed_dmft_bath_sensitivity across N_b and weight_power."
             ),
+            "warnings": list(self.warnings),
             "elapsed_s": round(self.elapsed_s, 4),
         }
 
@@ -1290,6 +1292,7 @@ def run_ed_dmft(
     eta_broadening_meV: float = 0.08,
     omegas_meV: Sequence[float] | np.ndarray | None = None,
     n_multistart: int = 8,
+    allow_large_bath: bool = False,
     seed: int = 42,
 ) -> EDDMFTResult:
     """
@@ -1299,16 +1302,21 @@ def run_ed_dmft(
 
     Convention: bare local orbital energy is ``0``, so half-filling on bipartite lattices
     (``t_prime_meV = 0``) corresponds to ``mu_meV = U_meV / 2`` (default when ``mu_meV is None``).
+    Interactive laptop runs should use ``n_bath in {2, 3, 4}`` (``n_bath == 5`` takes ~10 s;
+    ``n_bath >= 6`` is refused unless ``allow_large_bath=True`` because ``4^(1 + n_bath) >= 16,384``
+    sectors per DMFT iteration become prohibitively slow in pure Python).
     """
     t0 = time.perf_counter()
     lat = str(lattice).strip().lower()
     if lat not in ("bethe", "square_2d"):
         raise ValueError(f"lattice must be 'bethe' or 'square_2d', got {lattice!r}")
     nb = int(n_bath)
-    if nb < 1 or nb > 7:
+    nb_cap = 6 if bool(allow_large_bath) else 5
+    if nb < 1 or nb > nb_cap:
         msg = (
-            f"Single-site finite-T ED-DMFT supports 1 <= n_bath <= 7 (got n_bath={nb}); "
-            "larger baths exceed exact multi-sector thermal ED limits."
+            f"Single-site finite-T ED-DMFT interactive cap is 1 <= n_bath <= {nb_cap} (got n_bath={nb}); "
+            "n_bath in {2, 3, 4} finishes in < 1 s while n_bath >= 6 requires 4^7 = 16,384-state multi-sector "
+            "diagonalizations at every DMFT iteration (pass allow_large_bath=True up to n_bath=6 only for offline runs)."
         )
         raise SolverRefusalError(
             msg,
@@ -1317,7 +1325,7 @@ def run_ed_dmft(
                 "eligible": False,
                 "n_bath": nb,
                 "reason": msg,
-                "valid_alternatives": ["run_ed_dmft(n_bath=4)", "run_ed_dmft(n_bath=6)"],
+                "valid_alternatives": ["run_ed_dmft(n_bath=4)", "run_ed_dmft(n_bath=5)"],
             },
         )
     temp_k = float(temperature_K)
@@ -1407,6 +1415,7 @@ def run_ed_dmft(
             bath_geometry="star",
             bath_energies_meV=eb,
             bath_hybridizations_meV=vb,
+            method="exact_sector_lehmann",
             n_matsubara=n_iw,
             omegas_meV=np.array([0.0]),
             eta_broadening_meV=float(eta_broadening_meV),
@@ -1468,6 +1477,7 @@ def run_ed_dmft(
         bath_geometry="star",
         bath_energies_meV=eb,
         bath_hybridizations_meV=vb,
+        method="exact_sector_lehmann",
         n_matsubara=n_iw,
         omegas_meV=omegas_meV,
         eta_broadening_meV=float(eta_broadening_meV),
@@ -1500,6 +1510,25 @@ def run_ed_dmft(
         phase = "mott_insulator"
     else:
         phase = "correlated_fermi_liquid"
+
+    dmft_warnings: List[str] = []
+    if not converged:
+        phase = f"unconverged_{phase}"
+        dmft_warnings.append(
+            f"ED-DMFT did not meet bath_step_diff <= {tol_meV:.2e} meV within max_iter={max_iter} "
+            f"(final self_consistency_delta_diff = {sc_diff:.3e} meV); phase_diagnosis is flagged '{phase}'. "
+            "Increase max_iter, adjust mixing, or compare metallic vs insulating initial_guess."
+        )
+    if lat == "bethe" and d_bw > 1.0e-12 and (kbt / d_bw) > 0.025 and abs(u_val) > 0.5 * d_bw:
+        dmft_warnings.append(
+            f"At k_B T / D = {kbt / d_bw:.3f} (> T_c / D ~ 0.02), single-site Bethe DMFT probes the smooth "
+            "finite-temperature metal-insulator crossover rather than first-order coexistence."
+        )
+    if nb >= 5:
+        dmft_warnings.append(
+            f"n_bath = {nb} (4^{1 + nb} = {4 ** (1 + nb):,d} Fock states per iteration) increases runtime; "
+            "use n_bath in {2, 3, 4} for rapid parameter sweeps."
+        )
 
     sum_v2 = float(np.sum(vb * vb))
     m2_mismatch = abs(sum_v2 - m2_dos)
@@ -1541,6 +1570,7 @@ def run_ed_dmft(
         iteration_history=history,
         impurity_result=imp_final,
         elapsed_s=time.perf_counter() - t0,
+        warnings=dmft_warnings,
     )
 
 

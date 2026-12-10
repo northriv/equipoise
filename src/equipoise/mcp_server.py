@@ -80,7 +80,7 @@ Pre-imported globals in `execute_code` / `execute_code_async`:
 - `sleep(sec)` — interruptible sleep checking `mcp_checkpoint` every 20 ms
 
 Core functions (`import equipoise as eq`):
-- `eq.list_supported_models()` -> list of all 15 quantum lattice model families
+- `eq.list_supported_models()` -> list of all 18 quantum lattice model families
 - `spec = SpinModelSpec(family="multilayer_hubbard_2d", l1=3, l2=2, n_layers=2, t=1.0, t_perp=1.25, U=8.0, n_up=5, n_down=5)`
 - `ana = eq.analyze_model(spec)` -> `hamiltonian_preview`, `symmetries`, `geometry_warnings`, `solver_eligibility`, `assumption_checklist`
 - `est = eq.estimate_resources(spec, solver="auto", chi_max=32, n_sweeps=8)`
@@ -99,6 +99,7 @@ Core functions (`import equipoise as eq`):
 - `lme = eq.LocalMultipletExpansion.from_angular_momentum_exchange(ion, keep="ground_plus_first_excited", num_sites=10, bonds=[(i,i+1,"b") for i in range(9)], bond_j_tensors_meV={"b": 0.2})` (or `.from_fock_downfolding(...)`) & `lme.solve([4.0, 15.0, 40.0], method="auto", chi_max=24)` -> non-conserved multi-level CEF + exchange lattice (`[H, P_n] != 0`), dual `CEFCutoffAudit`, zero-`chi_VV`-double-counted Schottky `C(T)`, `chi(T)`, full `3x3` `S_{ab}(q, omega; T)`, & NMR `1/T_1(T)`, scaling beyond `d_keep^N = 65,536` via general-`d` MPS `"purification"`, `"metts"`, and `"barthel_tfd"` dynamics
 - `em = eq.EffectiveModel.pam_to_kondo_lattice(n_sites=4, J_K_target=1.6)` (or `.multilevel_cef_to_pseudospin(...)` / `.softcore_to_hardcore_boson(...)` / `.fock_cluster_to_spin_exchange(...)`); `cert = em.certify_limit()` -> `StageKind.SUBSPACE_PROJECTION` `LimitCertificate` auditing small-cluster ED residuals, operator pullbacks, and empirical power-law `O(epsilon^p)` convergence; plus `eq.cluster_perturbation_susceptibility(...)` (CPT/RPA inter-cluster magnetic dressing with Stoner `T_N` audit) and `eq.project_residual_perturbation(...)` (2nd-order Schrieffer-Wolff residual projection & dressed observable pullback)
 - `nmr = eq.NMRProbe("139La", nu_Q_MHz=5.952, eta=0.05)` / `esr = eq.ESRProbe.from_projected_multiplet(proj)` / `nv = eq.ODMRProbe.diamond_nv_minus(host_nitrogen="14N")` -> unified local-spin magnetic resonance spectra, Redfield `T_1` normal modes, & `moriya_t1_form_factor_rate` / `nv_stray_field_t1_rate`
+- `plat = eq.solve_magnetization_plateaus(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))` (or `"kagome_2d"`, `"shastry_sutherland_2d"`), `eq.audit_plateau_commensurability(spec, (1, 3))`, `eq.simulate_plateau_nmr_spectrum(spec, target_m_over_msat=(1, 3), isotope="59Co")`, & `eq.scan_field_magnetization(spec, fields_h)` -> exact single-pass `U(1)_{S^z}` convex-hull `M(H, T)`, OYA commensurability & 1st-order localized-magnon / metamagnetic jump audits, & superlattice NMR line splitting
 - `scn = eq.scan_parameter(spec, "t_perp", [0.5, 1.0, 1.25, 1.5, 2.5], solvers=["ed"])`
 - `html = eq.render_experiment_html(scn)` (returning an HTML/SVG string or open `matplotlib` figure from `execute_code` auto-saves it under `.equipoise_mcp/plots/`!)
 """,
