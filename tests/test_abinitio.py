@@ -120,9 +120,12 @@ class TestAbInitioMaterialBridge(unittest.TestCase):
         self.assertGreater(efg_o.C_Q_MHz, 0.0)  # Q < 0 and V_ZZ < 0 => C_Q > 0!
         self.assertAlmostEqual(float(np.linalg.det(efg_o.R_pas_so3)), 1.0, places=12)
 
-        # Rydberg a.u. is exactly 1/2 of Hartree a.u.
-        efg_ry = eq.EFGSiteData.from_efg_tensor(0, "17O", 2.0 * v_cart, unit="rydberg_au")
+        # True Rydberg a.u. (q_0 = e / sqrt(2), E_0 = 1 Ry) is 1 / sqrt(2) of Hartree a.u.;
+        # mixed Ry / (e * Bohr^2) is 1 / 2 of Hartree a.u.
+        efg_ry = eq.EFGSiteData.from_efg_tensor(0, "17O", np.sqrt(2.0) * v_cart, unit="rydberg_au")
         self.assertAlmostEqual(efg_o.C_Q_MHz, efg_ry.C_Q_MHz, places=12)
+        efg_ry_e = eq.EFGSiteData.from_efg_tensor(0, "17O", 2.0 * v_cart, unit="ry_per_e_bohr2")
+        self.assertAlmostEqual(efg_o.C_Q_MHz, efg_ry_e.C_Q_MHz, places=12)
 
         # Exact Hamiltonian spectrum match between Cartesian nu_Q_tensor_MHz and (nu_Q_signed_MHz, eta_Q, R_pas_so3)
         p_cart = eq.NMRProbe("17O", nu_Q_tensor_MHz=efg_o.nu_Q_tensor_MHz)
@@ -319,6 +322,140 @@ class TestAbInitioMaterialBridge(unittest.TestCase):
         e_w = fg_w.exact_sector_ed()["energy"]
         e_ref = fg_ref.exact_sector_ed()["energy"]
         self.assertAlmostEqual(e_w, e_ref, places=11)
+
+    def test_real_fortran_qe_pw_and_gipaw_stdout_formats(self) -> None:
+        pw_stdout = """
+     Program PWSCF v.7.3 starts on 10Dec2026
+     lattice parameter (alat)  =      11.30056214  a.u.
+     crystal axes: (cart. coord. in units of alat)
+               a(1) = (   1.000000   0.000000   0.000000 )
+               a(2) = (  -0.500000   0.866025   0.000000 )
+               a(3) = (   0.000000   0.000000   2.500000 )
+
+     Cartesian axes
+     site n.     atom                  positions (alat units)
+         1           Ru  tau(   1) = (   0.0000000   0.5773503   0.0000000  )
+         2           Cl  tau(   2) = (   0.5000000   0.2886751   0.2500000  )
+         3           Ce  tau(   3) = (   0.0000000   0.0000000   0.5000000  )
+
+     the Fermi energy is     5.8124 ev
+     atom:    1    charge:   14.2105    magn:    0.9142    constr:    0.0000
+     atom:    2    charge:    6.8947    magn:    0.0429    constr:    0.0000
+"""
+        pw_res = eq.parse_qe_pw_structure(pw_stdout)
+        self.assertEqual(len(pw_res["structure"].sites), 3)
+        self.assertTrue(pw_res["structure"].sites[0].is_magnetic)
+        self.assertAlmostEqual(pw_res["fermi_energy_eV"], 5.8124, places=6)
+        self.assertAlmostEqual(pw_res["site_moments_muB"][0], 0.9142, places=6)
+
+        # Authentic Fortran stdout layout from qe-gipaw: efg.f90, nmr_shift.f90, hyperfine.f90, g_tensor_crystal.f90
+        gipaw_fortran_stdout = """
+     Program QE-GIPAW v.7.3 starts on 10Dec2026
+
+     ----- total EFG -----
+     Cl  2        0.180000        0.045000        0.000000
+     Cl  2        0.045000        0.120000        0.000000
+     Cl  2        0.000000        0.000000       -0.300000
+
+     Cl  2    Vxx=    0.0983    axis=( -0.435162  0.900352  0.000000)
+     Cl  2    Vyy=    0.2017    axis=(  0.900352  0.435162  0.000000)
+     Cl  2    Vzz=   -0.3000    axis=(  0.000000  0.000000  1.000000)
+     Cl  2    Q  =   -8.1650 1e-30 m^2
+     Cl  2    Cq =    5.7555 MHz
+     Cl  2    eta=    0.34469
+
+     Total NMR chemical shifts in ppm:
+     Atom  2  Cl   pos: (  0.500000  0.288675  0.250000)  Total sigma:     983.33
+          920.0000       15.0000        0.0000
+           15.0000      950.0000        0.0000
+            0.0000        0.0000     1080.0000
+
+     ----- dipolar in MHz -----
+     ----- total dipolar (symmetrized) -----
+     Ru  1        4.200000        0.000000        0.000000
+     Ru  1        0.000000        4.200000        0.000000
+     Ru  1        0.000000        0.000000       -8.400000
+
+     Cl  2        1.700000        1.100000        0.000000
+     Cl  2        1.100000        1.300000        0.000000
+     Cl  2        0.000000        0.000000       -3.000000
+
+     Ce  3        0.000000        0.000000        0.000000
+     Ce  3        0.000000        0.000000        0.000000
+     Ce  3        0.000000        0.000000        0.000000
+
+     Cl  2    Axx=    0.3819    axis=( -0.633989  0.773342  0.000000)
+     Cl  2    Ayy=    2.6181    axis=(  0.773342  0.633989  0.000000)
+     Cl  2    Azz=   -3.0000    axis=(  0.000000  0.000000  1.000000)
+
+     ----- Fermi contact in MHz -----
+                  bare            GIPAW        core-relax         total
+     Ru  1      -18.500000       -4.200000      -12.300000      -35.000000
+     Cl  2        9.100000        4.200000       -0.800000       12.500000
+     Ce  3        0.000000        0.000000        0.000000        0.000000
+
+     Delta g - relativistic-mass-correction
+     -181.8418
+
+     Delta g - spin-orbit-bare
+       58.4845    0.0000    0.0000
+        0.0000 -528.6593    0.0000
+        0.0000    0.0000 1030.3405
+
+     Delta g - total
+      -12500.0     400.0       0.0
+         400.0  -12500.0       0.0
+           0.0       0.0   18200.0
+"""
+        parsed = eq.parse_qe_gipaw_output(gipaw_fortran_stdout, site_isotopes={1: "35Cl"})
+        # 1. EFG on Atom 2 (0-based index 1) did NOT leak into dipolar block
+        self.assertEqual(list(parsed["efg_sites"].keys()), [1])
+        self.assertAlmostEqual(parsed["efg_sites"][1].C_Q_MHz, 5.7555, places=3)
+
+        # 2. NMR chemical shielding on Atom 2 (0-based index 1)
+        self.assertIn(1, parsed["shielding_sites"])
+        self.assertAlmostEqual(float(np.mean(np.diag(parsed["shielding_sites"][1].sigma_tensor_ppm))), 983.333333, places=4)
+
+        # 3. Hyperfine from `total dipolar (symmetrized)` + `Fermi contact in MHz` (4-column total);
+        # spinless Ce (index 2, I=0, zero coupling) is skipped cleanly while Ru (0) and 35Cl (1) are parsed!
+        hf_by_site = {h.nucleus_index: h for h in parsed["hyperfine_entries"]}
+        self.assertEqual(sorted(hf_by_site.keys()), [0, 1])
+        cl_hf = hf_by_site[1]
+        expected_tot_mhz = np.array(
+            [
+                [14.2, 1.1, 0.0],
+                [1.1, 13.8, 0.0],
+                [0.0, 0.0, 9.5],
+            ],
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(
+            cl_hf.spin_hyperfine_matrix_MHz("35Cl", g_tensor=2.0),
+            expected_tot_mhz,
+            atol=1.0e-11,
+        )
+        self.assertIsNotNone(cl_hf.A_fermi_contact_T_per_muB)
+        self.assertIsNotNone(cl_hf.A_dipolar_T_per_muB)
+        self.assertAlmostEqual(float(np.trace(cl_hf.A_dipolar_T_per_muB)), 0.0, places=12)
+
+        # 4. EPR `Delta g - total` (ignoring intermediate `Delta g - spin-orbit-bare`)
+        self.assertIsNotNone(parsed["epr_g_tensor"])
+        self.assertAlmostEqual(float(parsed["epr_g_tensor"][2, 2]), eq.FREE_ELECTRON_G + 0.0182, places=9)
+        self.assertAlmostEqual(float(parsed["epr_g_tensor"][0, 1]), 0.0004, places=9)
+
+        # 5. Gauss output unit conversion check
+        gipaw_gauss = """
+     ----- total dipolar (symmetrized) -----
+     Cl  1        2.000000        0.000000        0.000000
+     Cl  1        0.000000       -1.000000        0.000000
+     Cl  1        0.000000        0.000000       -1.000000
+     ----- Fermi contact in Gauss -----
+                  bare            GIPAW        core-relax         total
+     Cl  1        3.000000        1.000000        0.000000        4.000000
+"""
+        p_g = eq.parse_qe_gipaw_output(gipaw_gauss, site_isotopes={0: "35Cl"})
+        a_mhz_g = p_g["hyperfine_entries"][0].spin_hyperfine_matrix_MHz("35Cl", g_tensor=2.0)
+        self.assertAlmostEqual(float(a_mhz_g[0, 0]), 6.0 * (eq.FREE_ELECTRON_G * 13.996244936 * 1.0e-4 * 1.0e3), delta=1.0e-3)
 
 
 if __name__ == "__main__":
