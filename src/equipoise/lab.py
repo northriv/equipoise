@@ -763,10 +763,13 @@ class SpinModelSpec:
         raw_bonds = list(self.custom_bonds or ())
         dens_in: List[Tuple[int, int, float]] = []
         exch_in: List[Tuple[int, int, float]] = []
+        pair_in: List[Tuple[int, int, float]] = []
         for b in raw_bonds:
             if isinstance(b, Mapping):
                 kd = str(b.get("kind", "density")).lower()
-                if kd == "exchange" or ("J" in b and "V" not in b):
+                if kd == "pair_hopping" or "J_pair" in b:
+                    pair_in.append((int(b["u"]), int(b["v"]), float(b.get("J_pair", b.get("J", 0.0)))))
+                elif kd == "exchange" or ("J" in b and "V" not in b):
                     exch_in.append((int(b["u"]), int(b["v"]), float(b.get("J", 0.0))))
                 else:
                     dens_in.append((int(b["u"]), int(b["v"]), float(b.get("V", 0.0))))
@@ -793,6 +796,7 @@ class SpinModelSpec:
             onsite_potentials=eps_arg,
             density_bonds=dens_in,
             exchange_bonds=exch_in,
+            pair_hopping_bonds=pair_in,
             hz=bz,
             n_up=self.n_up,
             n_down=self.n_down,

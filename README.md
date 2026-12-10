@@ -15,14 +15,14 @@
 | **`UnitaryFrame` & `FrameBenchmark`** | Separates exact unitary basis transformations (`StageKind.EXACT_UNITARY`: `CliffordFrame`, Fermionic `GaussianOrbitalFrame`, `CompositeFrame` with `SpectrumInvarianceCertificate`) from projections, benchmarking candidate frames at **both equal $\chi$ and equal wall-clock time** to reject `entanglement_only_trap` cases. |
 | **Sector-Resolved Thermodynamics, Dynamics & DMFT** | Decomposes verified conserved symmetries ($\lVert [H, P_q] \rVert = 0$: spin $U(1)_{S^z}$, Kitaev $\mathbb{Z}_2$ flux, fermionic $(N_\uparrow, N_\downarrow)$ & $U(1)_N$, Kondo $(N_c, 2 S_{\mathrm{tot}}^z)$) for `log-sum-exp` $Z = \sum_q Z_q$, selection-rule $S_{AB}(\omega; T)$, finite-$T$ Green's functions $G(i\omega_n; T)$, finite-$T$ Anderson impurity, single-band ED-DMFT, and normal-state 2-site Bilayer Rung CDMFT. |
 | **`EffectiveModel` & Empirical `LimitCertificate`** | Audits non-exact subspace reductions (`StageKind.SUBSPACE_PROJECTION`) with operator pullback dictionaries and **measured small-cluster exact-ED residuals**, paired with per-ion normalized CPT/RPA (`cluster_perturbation_susceptibility`) and 2nd-order Schrieffer–Wolff residual projection. |
-| **Microscopic-to-Observable Pipeline** | Connects $4f^n$ Stevens and $3d/4d/5d$ Fock CEF+SOC single-ion ED, 2-site Löwdin exchange downfolding, and multi-level CEF lattices (`LocalMultipletExpansion`) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR. |
+| **Microscopic-to-Observable & Ab Initio (`QE`/`Wannier90`/`GIPAW`) Pipeline** | Connects Quantum ESPRESSO `pw.x`, Wannier90 `_hr.dat` ($t_{mn}(\mathbf{R})$), QE-GIPAW ($V_n^{\mathrm{EFG}} \to C_Q, \nu_Q, \eta_Q$; shielding $\boldsymbol{\sigma}_n \to K_{\mathrm{chem}}$; $3\times 3$ hyperfine $A_{ni}$), `TB2J`, $4f^n$ Stevens / $3d\text{–}5d$ Fock CEF+SOC single-ion ED, and 2-site Löwdin $J_{ij} \in \mathbb{R}^{3\times 3}$ (`9 = 1 + 5 + 3`, local $R_i \in SO(3)$ frames) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR (`AbInitioMaterialModel`). |
 
 ## Supported Model Families (20 Registered Families + CEF & Impurity/DMFT)
 
 | Category | Model Families (`SpinModelSpec.family`) | Primary Representations & Diagnostics |
 | :--- | :--- | :--- |
 | **Topological & Frustrated $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`, `custom_spin_lattice` (`CrystalSpinGraph`: arbitrary 1D/2D/3D Bravais unit cells & $3\times 3$ bond graphs + RCM ordering, e.g. $J_1$–$J_2$ square, $z = 5$ Maple-Leaf, breathing Kagome / 3D Pyrochlore) | Pauli stabilizer (`P <= 4,096`; `10^6`-spin Toric loops), free Majorana (`P <= 10^5`), 56-replica Majorana QMC (`P <= 864`), 20-coset Spin CAMPS (`P <= 36`; $\chi = 1$ SS dimer disentangling), $U(1)_{S^z}$ convex-hull magnetization plateaus (`P <= 36`), OYA commensurability & superlattice NMR line splitting. |
-| **Correlated Fermions & Multilayer Hubbard** | `hubbard_1d`, `hubbard_2d` (2-leg ladder), `tv_chain_1d` (spinless), `multilayer_hubbard_2d` (bilayer $\mathrm{La_3Ni_2O_7}$ & trilayer $\mathrm{La_4Ni_3O_{10}}$ / cuprate), `custom_fermion_lattice` (`FermionGraphModel`: arbitrary graphs & multi-orbital Kanamori $U, U', J_{\mathrm{Hund}}$) | Canonical $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED ($\dim \le 860{,}000$), 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS (`P <= 32`), 4-term Wick-subtracted site-disjoint $d_{x^2-y^2}$ vs. interlayer $s_\pm$ pairing, finite-$T$ multi-sector $G_{ab}(i\omega_n; T)$, and 2-site Bilayer Rung CDMFT. |
+| **Correlated Fermions & Multilayer Hubbard** | `hubbard_1d`, `hubbard_2d` (2-leg ladder), `tv_chain_1d` (spinless), `multilayer_hubbard_2d` (bilayer $\mathrm{La_3Ni_2O_7}$ & trilayer $\mathrm{La_4Ni_3O_{10}}$ / cuprate), `custom_fermion_lattice` (`FermionGraphModel`: arbitrary graphs, Hund spin-exchange $J_{\mathrm{hund}} \mathbf{S}_a \cdot \mathbf{S}_b$ & full pair-hopping Kanamori `kanamori_J_H`) | Canonical $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED ($\dim \le 860{,}000$), 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS (`P <= 32`), 4-term Wick-subtracted site-disjoint $d_{x^2-y^2}$ vs. interlayer $s_\pm$ pairing, finite-$T$ multi-sector $G_{ab}(i\omega_n; T)$, and 2-site Bilayer Rung CDMFT. |
 | **Quantum Impurity, Kondo & Heavy Fermions** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ continued-fraction & finite-$T$ Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$, Kondo screening cloud $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$, $(N_c, 2 S_{\mathrm{tot}}^z)$ ED, `(12, 4, 4)` Hybrid CAMPS, and single-band ED-DMFT (`run_ed_dmft`). |
 | **$S = 1$ SPT & Lattice Bosons ($d \ge 3$)** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | Analytical `aklt_exact` MPS, bipartite $U(1)$ sector ED, sparse FSA-MPO DMRG (`L <= 64`), string order $O_{\mathrm{str}}^z$, 1-RDM quasi-condensate $f_{\mathrm{cond}}$, Bethe-ansatz $K_{\mathrm{LL}}$, and Fock-cutoff audit. |
 
@@ -84,13 +84,14 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | Quenched bond disorder, 1D random-singlet SDRG & inhomogeneous NMR / stretched-$T_1$ diagnostics | `run_dasgupta_ma_sdrg`, `run_disordered_spin_ensemble`, `simulate_disordered_nmr_and_stretched_t1` | Underflow-free log-variable XXZ Dasgupta–Ma–Fisher SDRG ($L \le 4000$, refuses $J \le 0$ & $\Delta > 1$; flags weak-disorder pre-asymptotic regime) + conserved-$U(1)_{S^z}$ full-Lehmann disorder/vacancy ensembles (`P_active <= 12`), certifying $\lvert P^{-1}\sum_i \chi_i^{\mathrm{unif}} - \chi_{\mathrm{bulk}}^{zz}\rvert < 10^{-15}$, $\langle K \rangle_{\mathrm{spec}} \equiv K_{\mathrm{orb}} + A_{\mathrm{hf}} m_{\mathrm{bulk}}/B_0$ vs $K_{\mathrm{peak}}(T)$, and Johnston $\langle T_1 \rangle = (T_1^*/\beta)\Gamma(1/\beta)$. |
 | Finite-$T$ quantum impurity, single-band Mott crossover/transition & bilayer dimer correlations | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | Broadening-free Matsubara $G(i\omega_n), \Sigma(i\omega_n)$ + bath-sensitivity audits (`N_b in {2..4}` interactive; flags `unconverged_*`); refuses `2×2×2 + bath` thermal ED & small-bath broken-symmetry Nambu claims. |
 | Weakly coupled ions/dimers above $T_c$ ($H = H_0 + V_{\mathrm{inter}}$) | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | Per-ion normalized CPT/RPA (`bonds_normalization="per_cluster"`); refuses Stoner instabilities $\lambda_{\max}(T) \ge 1$. |
+| First-principles `QE` + `Wannier90` + `QE-GIPAW` / `TB2J` material bridge | `AbInitioMaterialModel` (`derive_exchange_from_wannier`, `simulate_many_body_nmr`, `audit_abinitio_consistency`) | First-class $J_{ij} \in \mathbb{R}^{3\times 3}$ (`9 = 1 + 5 + 3`) + site $R_i \in SO(3)$ covariance ($< 10^{-13}$), signed $C_Q$ vs $\nu_Q$ (`234.965 MHz/(barn·a.u.)`), $K_{\mathrm{chem}} \approx \sigma_{\mathrm{ref}} I - \boldsymbol{\sigma}$ sign guardrail, and `site_summed` vs multi-config `bond_resolved` $A_{ni}$ Moriya-$T_1$ refusal (`SolverRefusalError`). |
 
 ## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
 
-Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **12 canonical domain suites** in one command (~9 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **13 canonical domain suites** in one command (~9 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
 
 ```bash
-# 1. Run all 12 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice)
+# 1. Run all 13 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio)
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
@@ -113,6 +114,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `spin_ice` (`spin_ice_cmc_and_ewald`) | $1\times 1\times 1$ ($N = 16$) Dipolar Spin Ice $u(T)$ & magnetized $\mathbf{q}=\mathbf{0}$ ${}^{17}\mathrm{O}$ internal field | Exact $2^{16} = 65{,}536$-State Boltzmann Partition Function $\leftrightarrow$ Loop+BKL Deterministic CMC; 3D Periodic Ewald ($N_d = 1/3$) $\leftrightarrow$ Direct Open-Sphere Lattice Sum | $2.4 \times 10^{-2}\text{ K}$ / $2.2 \times 10^{-3}\text{ T}$ |
 | `thermal_hall` (`thermal_hall_and_bec_qcp`) | Kagome+DM Berry curvature, isolated SS dimer, open-cluster $\kappa_{xy}$, & $\mathrm{YbCl_3}$ BEC-QCP | Colpa Symplectic $c_2$ Wilson Loop $\leftrightarrow$ 1-Magnon Spin-Flip Bloch; Triplon BdG $\leftrightarrow$ 16-State 4-Spin ED; Lehmann Kubo $+ 2M_E^z/T$ Ward Identity; Maxwell $(\partial M/\partial T)_H = (\partial S/\partial H)_T$ | $1.5 \times 10^{-12}$ |
 | `disorder` (`disorder_sdrg_stretched_nmr`) | Inhomogeneous 4-spin XXZ gap, quenched-disorder NMR $\langle K \rangle$, & $\beta = 1/2$ recovery | Log-Variable Dasgupta–Ma SDRG $\leftrightarrow$ 4-Spin ED; Site-Resolved vs Bulk $\chi_{zz}$ & First-Moment Knight-Shift Sum Rule; Pollak–Johnston Laplace Identity $\langle T_1 \rangle = 2 T_1^*$ | $3.4 \times 10^{-7}$ |
+| `abinitio` (`abinitio_wannier_gipaw_covariance`) | Wannier90 `_hr.dat` $t_{mn}(\mathbf{R}) \to J_{ij}$, local $SO(3)^N$ frames, & GIPAW EFG NMR | 2-Site Löwdin $3\times 3$ $J_{ij}$ $\leftrightarrow$ Rau–Lee–Kee; Global vs Random Site-Rotated $SO(3)^N$ $E_0(\mathbf{B}), \chi_{\alpha\beta}(T)$; Wannier $U(N_{\mathrm{orb}})$ Gauge; Cartesian `nu_Q_tensor` $\leftrightarrow$ PAS $H_Q$ | $3.2 \times 10^{-5}$ ($< 10^{-14}$ exact covariances) |
 
 ## Representative Benchmarks
 
@@ -145,8 +147,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. One-call 12-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 12/12 multi-representation checks
+# 1. One-call 13-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 13/13 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
@@ -175,10 +177,10 @@ plat = eq.solve_magnetization_plateaus(sp_tri)
 nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
 assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1 (8 up : 4 down) bimodal uud splitting
 
-# 5. Zero-overhead arbitrary spin & multi-orbital fermion crystal graphs (CrystalSpinGraph / FermionGraphModel)
-g_maple = eq.CrystalSpinGraph.maple_leaf_2d(1, 1, J_dimer=1.5, J_tri=1.0, J_hex=0.8, bc_x="open", bc_y="open")
-res_ml = eq.compare_solvers(g_maple.to_spec(), solvers=["ed", "camps"], chi_max=16, n_sweeps=8)
-fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.0, U_b=3.5, U_interorb=2.0, J_hund=-0.7)
+# 5. Zero-overhead arbitrary crystal graphs (z=5 Ghosh-Shastry Maple-Leaf & full pair-hopping Kanamori 2-orbital chain)
+g_maple = eq.CrystalSpinGraph.maple_leaf_2d(2, 1, J_dimer=2.5, J_tri=1.0, J_hex=1.0, bc_x="periodic", bc_y="periodic")
+assert abs(eq.run_experiment(g_maple.to_spec(), solver="ed")["observables"]["energy_per_spin"] - (-0.375 * 2.5)) < 1e-11
+fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.5, U_b=4.5, U_interorb=None, kanamori_J_H=0.5)
 res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 ```
 

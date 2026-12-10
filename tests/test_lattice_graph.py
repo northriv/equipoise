@@ -69,27 +69,45 @@ class TestLatticeGraphGeneralization(unittest.TestCase):
         self.assertAlmostEqual(p_ref.saturation_field_h, p_gen.saturation_field_h, places=11)
 
     def test_maple_leaf_2d_z5_archimedian_and_dimer_singlet_limit(self) -> None:
-        # Pure dimer limit (J_tri = J_hex = 0): N/2 isolated spin-1/2 singlets with E0/N = -(3/8) J_dimer
-        g_dim = eq.CrystalSpinGraph.maple_leaf_2d(
-            2, 1, J_dimer=2.4, J_tri=0.0, J_hex=0.0, bc_x="periodic", bc_y="periodic"
-        )
-        r_dim = eq.run_experiment(g_dim.to_spec(), solver="ed")
-        self.assertAlmostEqual(r_dim["observables"]["energy_per_spin"], -0.375 * 2.4, places=11)
-
-        # Full z=5 Archimedian Maple-Leaf coordination check on 2x2 periodic supercell (24 sites)
+        # Full z=5 Archimedian (3^4.6) Maple-Leaf geometry check on 2x2 periodic supercell (24 sites):
+        # all minimum-image bond lengths == 1.0, uniform degree 5, and 8 triangles per 6-site unit cell!
+        s3 = float(np.sqrt(3.0))
+        a_super = np.array([[5.0, s3], [1.0, 3.0 * s3]], dtype=np.float64)
+        a_inv = np.linalg.inv(a_super)
         g_ml24 = eq.CrystalSpinGraph.maple_leaf_2d(
-            2, 2, J_dimer=1.4, J_tri=1.0, J_hex=1.0, bc_x="periodic", bc_y="periodic"
+            2, 2, J_dimer=1.4, J_tri=1.0, J_hex=1.0, bc_x="periodic", bc_y="periodic", optimize_1d_ordering=False
         )
         deg = np.zeros(g_ml24.num_sites, dtype=int)
+        adj = {i: set() for i in range(g_ml24.num_sites)}
         for u, v, _, _ in g_ml24.bonds:
             deg[u] += 1
             deg[v] += 1
+            adj[u].add(v)
+            adj[v].add(u)
+            dr = g_ml24.site_positions[v, :2] - g_ml24.site_positions[u, :2]
+            frac = dr @ a_inv
+            frac -= np.round(frac)
+            self.assertAlmostEqual(float(np.linalg.norm(frac @ a_super)), 1.0, places=12)
         self.assertEqual(set(deg.tolist()), {5})
-
-        # Open N=6 Maple-Leaf unit cell: ED vs 20-coset CAMPS parity
-        g_ml6 = eq.CrystalSpinGraph.maple_leaf_2d(
-            1, 1, J_dimer=1.5, J_tri=1.0, J_hex=0.8, bc_x="open", bc_y="open"
+        n_tris = sum(
+            1 for u in range(g_ml24.num_sites) for v in adj[u] if v > u for w in (adj[u] & adj[v]) if w > v
         )
+        self.assertEqual(n_tris, 8 * 4)
+
+        # Ghosh-Siddharthan-Shastry exact dimer theorem (PRB 106, L180403): even at non-zero J_tri == J_hex == 1.0,
+        # for J_dimer = 2.5 >= 2.0 the exact ground state is the product of dimer singlets E0/N = -(3/8) J_dimer!
+        g_gss = eq.CrystalSpinGraph.maple_leaf_2d(
+            2, 1, J_dimer=2.5, J_tri=1.0, J_hex=1.0, bc_x="periodic", bc_y="periodic"
+        )
+        r_gss = eq.run_experiment(g_gss.to_spec(), solver="ed")
+        self.assertAlmostEqual(r_gss["observables"]["energy_per_spin"], -0.375 * 2.5, places=11)
+
+        # 1x1 periodic Maple-Leaf (N=6, K_6 with 3 J_dimer + 6 J_tri + 6 J_hex, zero multi-edges): ED vs CAMPS
+        g_ml6 = eq.CrystalSpinGraph.maple_leaf_2d(
+            1, 1, J_dimer=1.5, J_tri=1.0, J_hex=0.8, bc_x="periodic", bc_y="periodic"
+        )
+        self.assertFalse(g_ml6.has_periodic_wrap_multiedges)
+        self.assertEqual(len(g_ml6.bonds), 15)
         r_ed = eq.run_experiment(g_ml6.to_spec(), solver="ed")
         r_ca = eq.run_experiment(g_ml6.to_spec(), solver="camps", chi_max=16, n_sweeps=8, seed=11)
         self.assertAlmostEqual(r_ed["observables"]["energy"], r_ca["observables"]["energy"], places=6)
@@ -236,6 +254,21 @@ class TestLatticeGraphGeneralization(unittest.TestCase):
         fg_kag = eq.FermionGraphModel.kagome_hubbard(1, 2, t=1.0, U=4.0, n_up=3, n_down=3, bc_x="open", bc_y="open")
         r_kag = eq.run_experiment(fg_kag.to_spec(), solver="ed")
         self.assertLess(r_kag["observables"]["energy_variance"], 1.0e-20)
+
+        # Full rotationally-invariant Kanamori (with pair-hopping J_H) 1-site & 2-cell checks
+        fg_kan1 = eq.FermionGraphModel.two_orbital_chain_or_ladder(
+            n_cells=1, t_a=0.0, t_b=0.0, t_ab=0.0, U_a=5.0, U_b=5.0, U_interorb=None, kanamori_J_H=0.6, delta_cf=0.0, n_up=1, n_down=1
+        )
+        ew_kan1, _, _, _ = fg_kan1._solve_sector_lanczos(1, 1, k_states=4)
+        np.testing.assert_allclose(ew_kan1, [3.2, 4.4, 4.4, 5.6], atol=1.0e-12)
+
+        fg_kan2 = eq.FermionGraphModel.two_orbital_chain_or_ladder(
+            n_cells=2, t_a=1.0, t_b=0.5, t_ab=0.25, U_a=4.5, U_b=4.5, U_interorb=None, kanamori_J_H=0.5, delta_cf=0.2, n_up=2, n_down=2
+        )
+        sp_kan2 = eq.SpinModelSpec.from_dict(json.loads(json.dumps(fg_kan2.to_spec().to_dict())))
+        r_k2_ed = eq.run_experiment(sp_kan2, solver="ed")
+        r_k2_ca = eq.run_experiment(sp_kan2, solver="camps", chi_max=32, n_sweeps=8, seed=5)
+        self.assertAlmostEqual(r_k2_ed["observables"]["energy"], r_k2_ca["observables"]["energy"], places=6)
 
 
 if __name__ == "__main__":
