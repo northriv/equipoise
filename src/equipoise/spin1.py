@@ -77,6 +77,73 @@ from .stm import (
 MAX_LOCAL_SECTOR_ED_DIM = 650_000
 
 
+def _gram_qr_svd_tall(
+    a: np.ndarray,
+    *,
+    force_gram_eigh: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Unconditionally convergent fallback SVD for `a` of shape `(m, n)` with `m >= n` when
+    LAPACK `?gesdd` (`np.linalg.svd`) raises `LinAlgError("SVD did not converge")`.
+    Combines QR preconditioning (`a = Q_0 R_0`), retry on triangular `R_0`, and Hermitian
+    Gram `eigh(R_0^dag R_0)` followed by two Golub-Kahan `URV` QR sweeps so both `U` and `Vh`
+    are strictly isometric to machine precision without squared-condition-number singular-value loss.
+    """
+    m, n = a.shape
+    scale = float(np.max(np.abs(a)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        return np.eye(m, n, dtype=a.dtype), np.zeros(n, dtype=np.float64), np.eye(n, n, dtype=a.dtype)
+    a_s = a / scale
+    q0, r0 = np.linalg.qr(a_s, mode="reduced")
+    if not force_gram_eigh:
+        try:
+            ur, sr, vhr = np.linalg.svd(r0, full_matrices=False)
+            return q0 @ ur, np.asarray(sr, dtype=np.float64) * scale, vhr
+        except np.linalg.LinAlgError:
+            pass
+
+    gram = r0.conj().T @ r0
+    gram = 0.5 * (gram + gram.conj().T)
+    _, v_cols = np.linalg.eigh(gram)
+    v_cols = v_cols[:, ::-1]
+    b0 = r0 @ v_cols
+    qu1, ra = np.linalg.qr(b0, mode="reduced")
+    qv1, rb = np.linalg.qr(ra.conj().T, mode="reduced")
+    qu2, r_fin = np.linalg.qr(rb.conj().T, mode="reduced")
+
+    u_sub = qu1 @ qu2
+    v_tot = v_cols @ qv1
+    d_fin = np.diag(r_fin)
+    sv_raw = np.abs(d_fin).astype(np.float64)
+    phases = np.ones(n, dtype=a_s.dtype)
+    nz = sv_raw > 0.0
+    phases[nz] = d_fin[nz] / sv_raw[nz]
+    u_tot = (q0 @ u_sub) * phases[None, :]
+    vh_tot = v_tot.conj().T
+    order = np.argsort(sv_raw)[::-1]
+    return u_tot[:, order], sv_raw[order] * scale, vh_tot[order, :]
+
+
+def safe_svd(mat: np.ndarray, *, force_fallback: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Drop-in replacement for `np.linalg.svd(mat, full_matrices=False)` with automatic fallback
+    to QR-preconditioned Hermitian Gram `eigh` + `URV` refinement if LAPACK `gesdd` fails to converge.
+    """
+    arr = np.asarray(mat)
+    if not np.issubdtype(arr.dtype, np.inexact):
+        arr = arr.astype(np.float64)
+    if not force_fallback:
+        try:
+            return np.linalg.svd(arr, full_matrices=False)
+        except np.linalg.LinAlgError:
+            pass
+    m, n = arr.shape
+    if m < n:
+        u_t, sv_t, vh_t = _gram_qr_svd_tall(arr.conj().T, force_gram_eigh=force_fallback)
+        return vh_t.conj().T, sv_t, u_t.conj().T
+    return _gram_qr_svd_tall(arr, force_gram_eigh=force_fallback)
+
+
 @dataclass(frozen=True)
 class LocalHilbertSpace:
     """
@@ -208,7 +275,7 @@ def decompose_two_site_operator(
     mat = np.asarray(op_ij, dtype=np.complex128).reshape(d_i, d_j, d_i, d_j)
     # Permute (s_i, s_j, s_i', s_j') -> (s_i, s_i', s_j, s_j')
     reord = mat.transpose(0, 2, 1, 3).reshape(d_i * d_i, d_j * d_j)
-    u, sv, vh = np.linalg.svd(reord, full_matrices=False)
+    u, sv, vh = safe_svd(reord)
     terms: List[Tuple[np.ndarray, np.ndarray]] = []
     for r, s_val in enumerate(sv):
         if float(s_val) <= tol:
@@ -459,7 +526,7 @@ def mps_schmidt_spectrum_at_cut(tensors: Sequence[np.ndarray], cut: int | None =
         _, d_nxt, cr_nxt = rc[k + 1].shape
         cur = (r @ rc[k + 1].reshape(cr, d_nxt * cr_nxt)).reshape(r.shape[0], d_nxt, cr_nxt)
     cl, d_c, cr = cur.shape
-    sv = np.linalg.svd(cur.reshape(cl * d_c, cr), compute_uv=False)
+    _, sv, _ = safe_svd(cur.reshape(cl * d_c, cr))
     p = np.real(sv * sv).astype(np.float64)
     s_tot = float(np.sum(p))
     if s_tot > 0.0:
@@ -729,7 +796,7 @@ def run_local_dmrg_mps(
                 e_last, theta = _lanczos_two_site_mpo_ground(
                     l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
                 )
-                u, sv, vh = np.linalg.svd(theta.reshape(cl * di, dip1 * cr), full_matrices=False)
+                u, sv, vh = safe_svd(theta.reshape(cl * di, dip1 * cr))
                 keep = min(chi_cap, len(sv))
                 while keep > 1 and float(sv[keep - 1]) < svd_cutoff:
                     keep -= 1
@@ -754,7 +821,7 @@ def run_local_dmrg_mps(
                 e_last, theta = _lanczos_two_site_mpo_ground(
                     l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
                 )
-                u, sv, vh = np.linalg.svd(theta.reshape(cl * di, dip1 * cr), full_matrices=False)
+                u, sv, vh = safe_svd(theta.reshape(cl * di, dip1 * cr))
                 keep = min(chi_cap, len(sv))
                 while keep > 1 and float(sv[keep - 1]) < svd_cutoff:
                     keep -= 1

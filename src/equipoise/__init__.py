@@ -133,6 +133,7 @@ from .spin1 import (
     aklt_exact_mps_tensors,
     run_local_dmrg_mps,
     run_spin1_mps,
+    safe_svd,
 )
 from .statevector import (
     ExchangeSpinSimulator,
@@ -243,9 +244,18 @@ from .plateaus import (
     MagnetizationPlateauResult,
     SpinBond2D,
     audit_plateau_commensurability,
+    render_frustrated_plateaus_nmr_html,
     scan_field_magnetization,
     simulate_plateau_nmr_spectrum,
     solve_magnetization_plateaus,
+)
+from .classical_mc import (
+    ClassicalMCResult,
+    ClassicalSpinLattice,
+    compare_quantum_and_classical_plateaus,
+    exact_fisher_1d_classical_chain,
+    luttinger_tisza_lower_bound,
+    run_classical_spin_mc,
 )
 from .effective_models import (
     ClusterPerturbationResult,
@@ -295,6 +305,7 @@ __all__ = [
     "aklt_exact_mps_tensors",
     "run_local_dmrg_mps",
     "run_spin1_mps",
+    "safe_svd",
     "BoseHubbardChain",
     "run_bose_hubbard_mps",
     "SingleImpurityAndersonChain",
@@ -477,4 +488,11 @@ __all__ = [
     "solve_magnetization_plateaus",
     "scan_field_magnetization",
     "simulate_plateau_nmr_spectrum",
+    "render_frustrated_plateaus_nmr_html",
+    "ClassicalSpinLattice",
+    "ClassicalMCResult",
+    "exact_fisher_1d_classical_chain",
+    "luttinger_tisza_lower_bound",
+    "run_classical_spin_mc",
+    "compare_quantum_and_classical_plateaus",
 ]

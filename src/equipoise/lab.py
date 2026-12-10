@@ -435,8 +435,8 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "family": "shastry_sutherland_2d",
             "aliases": ["shastry_sutherland", "ss_2d", "orthogonal_dimer", "srcu2bo32"],
             "geometry": "2D Shastry-Sutherland orthogonal-dimer lattice (l1 x l2 4-spin cells = (2*l1)x(2*l2) square sites, P = 4*l1*l2, 2*l1*l2 orthogonal dimers)",
-            "hamiltonian": "H = J' sum_{<ij>_dimer} S_i.S_j + J sum_{<ij>_square} S_i.S_j + sum D.(S_i x S_j) - mu_B sum_i B.(g S_i)",
-            "spin_convention": "Ordered dimer-by-dimer (2d, 2d+1): exact zero-variance dimer-singlet product ground state E_0 = -(3/8) J' P for J/J' < 0.675 (disentangled to chi = 1 in CAMPS) + triplon plateaus & 63Cu/11B NMR splitting",
+            "hamiltonian": "H = J sum_{<ij>_dimer} S_i.S_j + J' sum_{<ij>_square} S_i.S_j + sum D.(S_i x S_j) - mu_B sum_i B.(g S_i)",
+            "spin_convention": "Standard SrCu2(BO3)2 convention [Miyahara & Ueda]: J (alias J_dimer, default 1.0) = intradimer diagonal coupling, J_prime (alias J_inter, default 0.5) = interdimer square coupling; exact zero-variance dimer-singlet product ground state E_0 = -(3/8) J P for J'/J < 0.675 (disentangled to chi = 1 in CAMPS) + triplon plateaus & 63Cu/11B NMR splitting",
             "native_solvers": [
                 "ed (bipartite U(1)_Sz Kronecker Lanczos + exact dimer-singlet eigenstate residual verification)",
                 "solve_magnetization_plateaus (exact U(1)_Sz Legendre convex hull + OYA supercell audit + Cu/11B NMR internal-field spectrum)",
@@ -539,6 +539,10 @@ class SpinModelSpec:
     # Frustrated 2D magnetization-plateau lattice parameters (triangular_2d, kagome_2d, shastry_sutherland_2d)
     J_prime: float | None = None
     Jz_prime: float | None = None
+    J_dimer: float | None = None
+    Jz_dimer: float | None = None
+    J_inter: float | None = None
+    Jz_inter: float | None = None
     cluster_preset: str | None = None
     pinning_field: float = 0.0
     pinning_sublattice: int = 0
@@ -606,6 +610,18 @@ class SpinModelSpec:
         self.delta_eps_inner = float(self.delta_eps_inner)
         if self.layer_potentials is not None:
             self.layer_potentials = tuple(float(x) for x in self.layer_potentials)
+        if self.J_dimer is not None:
+            self.J = float(self.J_dimer)
+            ek = list(self.metadata.get("explicit_keys", []))
+            if "J_dimer" not in ek:
+                ek.append("J_dimer")
+                self.metadata["explicit_keys"] = sorted(set(ek))
+        if self.Jz_dimer is not None:
+            self.Jz = float(self.Jz_dimer)
+        if self.J_inter is not None:
+            self.J_prime = float(self.J_inter)
+        if self.Jz_inter is not None:
+            self.Jz_prime = float(self.Jz_inter)
         self.J_prime = None if self.J_prime is None else float(self.J_prime)
         self.Jz_prime = None if self.Jz_prime is None else float(self.Jz_prime)
         self.cluster_preset = None if self.cluster_preset is None else str(self.cluster_preset).strip().lower()
@@ -657,10 +673,12 @@ class SpinModelSpec:
     def resolved_frustrated_2d_couplings(self) -> Tuple[float, float, float, float]:
         exp = set(self.metadata.get("explicit_keys", []))
         if self.family == "shastry_sutherland_2d":
-            jp = 1.0 if self.J_prime is None else float(self.J_prime)
-            jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
-            j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 0.5
+            # Literature SrCu2(BO3)2 convention: J (J_dimer, default 1.0) = intradimer diagonal coupling,
+            # J_prime (J_inter, default 0.5) = interdimer square-lattice coupling.
+            j_val = float(self.J) if (({"J", "J_dimer"} & exp) or abs(self.J) > 1.0e-15) else 1.0
             jz_val = j_val if self.Jz is None else float(self.Jz)
+            jp = 0.5 if self.J_prime is None else float(self.J_prime)
+            jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
             return j_val, jz_val, jp, jzp
         j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 1.0
         jz_val = j_val if self.Jz is None else float(self.Jz)
@@ -1114,8 +1132,8 @@ class SpinModelSpec:
             fm2 = self.to_frustrated_2d_model()
             if self.family == "shastry_sutherland_2d":
                 s = (
-                    f"H = sum_<ij>_dimer [ {fm2.J_prime:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz_prime:+.4f} S_i^z S_j^z ]"
-                    f" + sum_<ij>_square [ {fm2.J:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz:+.4f} S_i^z S_j^z ]"
+                    f"H = sum_<ij>_dimer [ {fm2.J:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz:+.4f} S_i^z S_j^z ]"
+                    f" + sum_<ij>_square [ {fm2.J_prime:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz_prime:+.4f} S_i^z S_j^z ]"
                 )
             else:
                 s = f"H = sum_<ij> [ {fm2.J:+.4f}(S_i^x S_j^x + S_i^y S_j^y) {fm2.Jz:+.4f} S_i^z S_j^z ]"
@@ -1321,12 +1339,18 @@ class SpinModelSpec:
                     "parameter": "Frustrated 2D exchange couplings, U(1)_Sz conservation & plateau commensurability",
                     "resolved_value": (
                         f"{fm2.geometry_tag} (P = {fm2.n_sites}, bc = ({fm2.bc_x}, {fm2.bc_y})), "
-                        f"J_xy = {fm2.J:+.4f}, J_z = {fm2.Jz:+.4f}, J'_xy = {fm2.J_prime:+.4f}, J'_z = {fm2.Jz_prime:+.4f}, "
-                        f"Dm = {list(fm2.Dm)}, U(1)_Sz conserved = {fm2.u1_sz_conserved}"
+                        + (
+                            f"intradimer (J, Jz) = ({fm2.J:+.4f}, {fm2.Jz:+.4f}), interdimer (J', Jz') = ({fm2.J_prime:+.4f}, {fm2.Jz_prime:+.4f}), "
+                            if self.family == "shastry_sutherland_2d"
+                            else f"J_xy = {fm2.J:+.4f}, J_z = {fm2.Jz:+.4f}, J'_xy = {fm2.J_prime:+.4f}, J'_z = {fm2.Jz_prime:+.4f}, "
+                        )
+                        + f"Dm = {list(fm2.Dm)}, U(1)_Sz conserved = {fm2.u1_sz_conserved}"
                     ),
-                    "explicitly_specified": bool({"J", "Jz", "J_prime", "Jz_prime", "Dm", "cluster_preset"} & exp),
+                    "explicitly_specified": bool(
+                        {"J", "Jz", "J_prime", "Jz_prime", "J_dimer", "Jz_dimer", "J_inter", "Jz_inter", "Dm", "cluster_preset"} & exp
+                    ),
                     "confirm_if_ambiguous": (
-                        "Confirm J / J' ratio on shastry_sutherland_2d (dimer singlet for J/J' < 0.675; SrCu2(BO3)2 has J/J' ~ 0.63) "
+                        "Confirm J' / J ratio on shastry_sutherland_2d (SrCu2(BO3)2 literature convention: J = intradimer diagonal, J_prime = J' = interdimer square; exact dimer singlet for J'/J < 0.675, SrCu2(BO3)2 has J'/J ~ 0.63) "
                         if self.family == "shastry_sutherland_2d"
                         else "Confirm cluster commensurability with target plateau (e.g. 3-sublattice sqrt(3)xsqrt(3) K-point requires periodic lengths divisible by 3 or cluster_preset='bernu_12'/'bernu_21')."
                     ),
@@ -1465,21 +1489,20 @@ class SpinModelSpec:
             "J_prime", "Jz_prime", "cluster_preset", "pinning_field", "pinning_sublattice",
             "metadata",
         }
+        alias_key_map = {
+            "model": "family",
+            "D": "D_aniso",
+            "beta": "beta_bq",
+            "eta": "spectral_eta",
+            "layers": "n_layers",
+            "J_dimer": "J",
+            "Jz_dimer": "Jz",
+            "J_inter": "J_prime",
+            "Jz_inter": "Jz_prime",
+        }
         kw: Dict[str, Any] = {}
         for k, v in data.items():
-            key = (
-                "family"
-                if k == "model"
-                else (
-                    "D_aniso"
-                    if k == "D"
-                    else (
-                        "beta_bq"
-                        if k == "beta"
-                        else ("spectral_eta" if k == "eta" else ("n_layers" if k == "layers" else k))
-                    )
-                )
-            )
+            key = alias_key_map.get(k, k)
             if key in allowed and v is not None:
                 kw[key] = v
         if ("hx" in data or "hz" in data) and kw.get("B_cubic") is None:
@@ -1535,6 +1558,13 @@ class SpinModelSpec:
             d["beta_bq"] = float(value)
         elif p in ("D",):
             d["D_aniso"] = float(value)
+        elif p in ("J_dimer", "Jz_dimer", "J_inter", "Jz_inter"):
+            mapped_p = {"J_dimer": "J", "Jz_dimer": "Jz", "J_inter": "J_prime", "Jz_inter": "Jz_prime"}[p]
+            d[mapped_p] = float(value)
+            meta = dict(d.get("metadata") or {})
+            if "explicit_keys" in meta and mapped_p not in meta["explicit_keys"]:
+                meta["explicit_keys"] = sorted(set(meta["explicit_keys"]) | {mapped_p})
+                d["metadata"] = meta
         elif p in ("n_elec", "n_up", "n_down", "sz_target", "two_sz", "n_bosons", "n_max"):
             d[p] = int(round(value))
             if p == "n_elec" and self.is_kondo_lattice and "two_sz" not in set((d.get("metadata") or {}).get("explicit_keys", [])):

@@ -21,10 +21,12 @@ variational magnetization-plateau diagnostics:
      localized-magnon hexagon crystal** at `m / m_sat = 7/9` with macroscopic saturation jump
      `Delta(m / m_sat) = 2/9` at `h_sat = (2 + Delta_xxz) J` (`= 3 J` at `Delta_xxz = 1`).
    - `shastry_sutherland_2d` (aliases `shastry_sutherland`, `ss_2d`, `orthogonal_dimer`, `srcu2bo32`):
-     Orthogonal checkerboard diagonal dimers (`J_prime`, `2` dimers = `4` spins per `2 x 2` cell,
-     `N = 4 * l1 * l2`) coupled by square-lattice interdimer `J` (`SrCu_2(BO_3)_2` geometry),
+     Standard `SrCu_2(BO_3)_2` literature convention [Shastry & Sutherland (1981); Miyahara & Ueda (1999)]:
+     orthogonal checkerboard diagonal dimers with **intradimer coupling `J` (`Jz`, alias `J_dimer`)**
+     (`2` dimers = `4` spins per `2 x 2` cell, `N = 4 * l1 * l2`) coupled by square-lattice **interdimer
+     coupling `J_prime` (`Jz_prime`, alias `J_inter`)** (`SrCu_2(BO_3)_2` has `J' / J ~ 0.63`),
      ordered dimer-by-dimer `(2d, 2d+1)` so the **exact dimer-singlet product ground state**
-     (`E_0 = -(3/8) J' N`, `sigma_H^2 == 0` for `J / J' < (J / J')_c ~ 0.675`) is disentangled to
+     (`E_0 = -(3/8) J N`, `sigma_H^2 == 0` for `J' / J < (J' / J)_c ~ 0.675`) is disentangled to
      bond dimension `chi = 1` by 2-qubit Clifford gates in `CAMPS`.
 
 2. **Matrix-Free Bipartite `U(1)_{S^z}` Kronecker Lanczos & Legendre Convex Hull**:
@@ -55,6 +57,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import combinations
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
@@ -112,6 +115,10 @@ class FrustratedSpin2DModel:
         Jz: float | None = None,
         J_prime: float | None = None,
         Jz_prime: float | None = None,
+        J_dimer: float | None = None,
+        Jz_dimer: float | None = None,
+        J_inter: float | None = None,
+        Jz_inter: float | None = None,
         Dm: Tuple[float, float, float] = (0.0, 0.0, 0.0),
         B_field: Tuple[float, float, float] = (0.0, 0.0, 0.0),
         g_tensor: np.ndarray | None = None,
@@ -135,12 +142,19 @@ class FrustratedSpin2DModel:
         self.bc_y = "periodic" if str(bc_y).strip().lower() in ("periodic", "torus", "pbc", "ring") else "open"
         self.cluster_preset = None if cluster_preset is None else str(cluster_preset).strip().lower()
 
-        self.J = float(J)
-        self.Jz = float(self.J if Jz is None else Jz)
         if self.family == "shastry_sutherland_2d":
-            self.J_prime = float(1.0 if J_prime is None else J_prime)
-            self.Jz_prime = float(self.J_prime if Jz_prime is None else Jz_prime)
+            # Literature SrCu2(BO3)2 convention: J (J_dimer) = intradimer diagonal coupling,
+            # J_prime (J_inter) = interdimer square-lattice coupling (J'/J ~ 0.63 < 0.675 in SrCu2(BO3)2).
+            self.J = float(J if J_dimer is None else J_dimer)
+            jz_d_raw = Jz_dimer if Jz_dimer is not None else Jz
+            self.Jz = float(self.J if jz_d_raw is None else jz_d_raw)
+            jp_raw = J_inter if J_inter is not None else J_prime
+            self.J_prime = float(0.5 if jp_raw is None else jp_raw)
+            jzp_raw = Jz_inter if Jz_inter is not None else Jz_prime
+            self.Jz_prime = float(self.J_prime if jzp_raw is None else jzp_raw)
         else:
+            self.J = float(J)
+            self.Jz = float(self.J if Jz is None else Jz)
             self.J_prime = float(0.0 if J_prime is None else J_prime)
             self.Jz_prime = float(self.J_prime if Jz_prime is None else Jz_prime)
 
@@ -462,9 +476,9 @@ class FrustratedSpin2DModel:
                 f"kagome_{self.l1}x{self.l2}",
             )
 
-        # Shastry-Sutherland orthogonal-dimer lattice:
+        # Shastry-Sutherland orthogonal-dimer lattice (Miyahara-Ueda / SrCu2(BO3)2 convention):
         # Underlying (2*l1) x (2*l2) square lattice (N = 4 * l1 * l2 spins, 2 * l1 * l2 orthogonal dimers).
-        # Sites are ordered dimer-by-dimer `(2*d, 2*d + 1)` so every intradimer J' bond is an adjacent
+        # Sites are ordered dimer-by-dimer `(2*d, 2*d + 1)` so every intradimer J bond is an adjacent
         # 1D MPS / CAMPS bond, allowing exact chi = 1 Clifford disentangling of the dimer-singlet phase!
         lx = 2 * self.l1
         ly = 2 * self.l2
@@ -493,7 +507,7 @@ class FrustratedSpin2DModel:
                 sub_lbl[s_a0], sub_lbl[s_a1] = 0, 1
                 col_lbl[s_a0], col_lbl[s_a1] = 0, 0
                 dimers_l.append((s_a0, s_a1))
-                bond_acc[(s_a0, s_a1)] = (self.J_prime, self.Jz_prime, "dimer")
+                bond_acc[(s_a0, s_a1)] = (self.J, self.Jz, "dimer")
 
                 # Dimer B(u, v): (2u + 1, 2v) <-> ((2u + 2) mod Lx, (2v - 1) mod Ly) ('\' orthogonal diagonal)
                 xb0, yb0 = 2 * u + 1, 2 * v
@@ -512,10 +526,10 @@ class FrustratedSpin2DModel:
                 )
                 if in_bounds_b:
                     dimers_l.append((s_b0, s_b1))
-                    bond_acc[(s_b0, s_b1)] = (self.J_prime, self.Jz_prime, "dimer")
+                    bond_acc[(s_b0, s_b1)] = (self.J, self.Jz, "dimer")
 
         assert len(xy_to_idx) == n
-        # Interdimer square-lattice J bonds
+        # Interdimer square-lattice J' (J_prime) bonds
         for x in range(lx):
             for y in range(ly):
                 u_s = xy_to_idx[(x, y)]
@@ -536,9 +550,9 @@ class FrustratedSpin2DModel:
                     if pair in bond_acc:
                         multiedge = True
                         ojx, ojz, okind = bond_acc[pair]
-                        bond_acc[pair] = (ojx + self.J, ojz + self.Jz, okind)
+                        bond_acc[pair] = (ojx + self.J_prime, ojz + self.Jz_prime, okind)
                     else:
-                        bond_acc[pair] = (self.J, self.Jz, "interdimer")
+                        bond_acc[pair] = (self.J_prime, self.Jz_prime, "interdimer")
 
         bonds_l = [
             SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm, kind=kind)
@@ -602,14 +616,14 @@ class FrustratedSpin2DModel:
         """
         Analytically and numerically verifies that the orthogonal-dimer singlet product state
         `|Psi_SS> = bigotimes_{d=1}^{N_dimer} (|up, dn> - |dn, up>) / sqrt(2)` is an **exact
-        zero-variance eigenstate** of `H_0` (`E_dimer = -(3/4) * (0.5 * J_xy' + 0.25 * J_z'? -> -(2*J_xy' + J_z')/4) * N_dimer`)
-        at zero DM and zero external field for arbitrary interdimer `J / J'`.
+        zero-variance eigenstate** of `H_0` (`E_dimer = -(2*J_xy + J_z)/4 * N_dimer = -(3/4) J * N_dimer`)
+        at zero DM and zero external field for arbitrary interdimer `J' / J` (ground state for `J' / J < 0.675`).
         """
         if self.family != "shastry_sutherland_2d":
             raise ValueError("verify_shastry_sutherland_dimer_singlet_eigenstate applies only to shastry_sutherland_2d.")
         n_dimers = len(self.dimer_pairs)
         complete_tiling = (2 * n_dimers == self.n_sites) and (len(self.vacancy_sites) == 0)
-        e_single_dimer = -0.5 * self.J_prime - 0.25 * self.Jz_prime  # = -(3/4) J' when Jz' == J'
+        e_single_dimer = -0.5 * self.J - 0.25 * self.Jz  # = -(3/4) J when Jz == J
         e_analytic = float(n_dimers) * e_single_dimer
 
         # Exact dimer-pair singlet-annihilation audit:
@@ -1574,7 +1588,8 @@ def solve_magnetization_plateaus(
     temperatures_K: Sequence[float] | None = None,
     energy_unit: str = "meV",
     g_zz: float = 2.0,
-    plateau_enhancement_threshold: float = 1.25,
+    plateau_enhancement_threshold: float = 1.55,
+    min_ordering_peak: float = 0.45,
     collinear_tol: float = 1.0e-9,
     max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
     compute_correlations_on_hull: bool = True,
@@ -1855,7 +1870,7 @@ def solve_magnetization_plateaus(
                     "h_c1": float(h_c1),
                     "h_c2": None if h_c2 is None else float(h_c2),
                     "width_h": width_h,
-                    "lower_bound_certified": lower_bounded,
+                    "hc1_within_scanned_window": lower_bounded,
                     "is_odd_cluster_kramers_floor": is_odd_floor,
                     "szz_ordering_peak": cur.get("szz_ordering_peak"),
                     "szz_secondary_peak": cur.get("szz_secondary_peak"),
@@ -1867,11 +1882,13 @@ def solve_magnetization_plateaus(
         h_sat = float(hull_steps[-1]["h_c1"]) if hull_steps else 0.0
         mean_fs_step = (2.0 * h_sat / float(max(1, n_act))) if h_sat > 1.0e-12 else 1.0
 
-        # Identify prominent OYA-audited candidate plateaus (excluding saturation m=1 and odd-N 1/N Kramers floor)
+        # Identify prominent OYA-commensurate candidate plateaus while rejecting 1/N finite-size steps
+        # (gapless m=0 finite-size gaps with enh ~ 1.0 and weakly correlated high-m steps with low S^zz(Q)).
+        # Single-cluster widths are NEVER certified as thermodynamic plateau-width lower bounds.
         candidates: List[Dict[str, Any]] = []
         for idx_st, st in enumerate(hull_steps):
             w_h = st["width_h"]
-            if w_h is None or not st["lower_bound_certified"]:
+            if w_h is None or not st["hc1_within_scanned_window"]:
                 continue
             enh = float(w_h / mean_fs_step) if mean_fs_step > 1.0e-12 else 0.0
             st["width_over_mean_fs_step"] = enh
@@ -1884,7 +1901,7 @@ def solve_magnetization_plateaus(
                 for j in (idx_st - 1, idx_st + 1)
                 if 0 <= j < len(hull_steps)
                 and hull_steps[j]["width_h"] is not None
-                and hull_steps[j]["lower_bound_certified"]
+                and hull_steps[j]["hc1_within_scanned_window"]
             ]
             local_ratio = float(w_h / max(1.0e-12, float(np.mean(nbr_widths)))) if nbr_widths else enh
             st["local_neighbor_width_ratio"] = local_ratio
@@ -1893,13 +1910,28 @@ def solve_magnetization_plateaus(
                 int(jmp["from_two_sz"]) == int(st["two_sz"]) or int(jmp["to_two_sz"]) == int(st["two_sz"])
                 for jmp in jumps
             )
-            if (
-                (is_spin_gap_zero and enh >= 0.85)
-                or enh >= float(plateau_enhancement_threshold)
-                or (local_ratio >= 1.35 and enh >= 0.75)
-                or (is_jump_adjacent and float(w_h) > 1.0e-6)
-            ):
-                candidates.append(dict(st))
+            szz_pk = st.get("szz_ordering_peak")
+            oya_ok = bool(st.get("oya_commensurate_on_cluster", False))
+            has_bragg_order = (szz_pk is None) or (float(szz_pk) >= float(min_ordering_peak))
+
+            keep_cand = False
+            if is_spin_gap_zero:
+                # Gapless 2D magnets on N ~ 12..21 clusters have m=0 finite-size step enh ~ 1.0..1.2;
+                # require clear spin-gap enhancement >= max(1.60, plateau_enhancement_threshold).
+                keep_cand = oya_ok and (enh >= max(1.60, float(plateau_enhancement_threshold)))
+            else:
+                if is_jump_adjacent and oya_ok and float(w_h) > 1.0e-6:
+                    keep_cand = True
+                elif oya_ok and has_bragg_order and (
+                    enh >= float(plateau_enhancement_threshold)
+                    or (local_ratio >= 1.80 and enh >= 1.35)
+                ):
+                    keep_cand = True
+
+            if keep_cand:
+                cand_rec = dict(st)
+                cand_rec["thermodynamic_certification"] = "unscaled_finite_cluster_candidate"
+                candidates.append(cand_rec)
 
         # Physical Tesla conversion when energy_unit is convertible to meV (e.g. "meV", "K", "J" -> None if dimensionless)
         h_sat_tesla: float | None = None
@@ -2413,3 +2445,22 @@ def simulate_plateau_nmr_spectrum(
         "intensity": spec_out["intensity"].tolist(),
         "transitions": spec_out.get("transitions", []),
     }
+
+
+def render_frustrated_plateaus_nmr_html(output_path: str | Path | None = None) -> str:
+    """
+    Loads (and optionally writes to `output_path`) the zero-CDN standalone interactive HTML/Canvas
+    explorer `docs/frustrated_plateaus_nmr_explorer.html` covering Triangular `1/3` (`uud`) quantum
+    vs. classical thermal order-by-disorder plateaus, Kagome `7/9` localized-magnon hexagon crystal
+    & `Delta m = 2/9` jump, Shastry-Sutherland orthogonal-dimer (`J`, `J'`) `chi = 1` CAMPS, and
+    high-field superlattice NMR line splitting (`59Co`, `11B`, `63Cu`).
+    """
+    repo_html = Path(__file__).resolve().parents[2] / "docs" / "frustrated_plateaus_nmr_explorer.html"
+    if not repo_html.is_file():
+        raise FileNotFoundError(f"Interactive HTML explorer not found at {repo_html}")
+    html_text = repo_html.read_text(encoding="utf-8")
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(html_text, encoding="utf-8")
+    return html_text

@@ -61,7 +61,7 @@ from .purification import (
     _spec_is_time_reversal_symmetric,
     run_purification_thermodynamics,
 )
-from .spin1 import LocalOperatorMPO, canonicalize_mps_right
+from .spin1 import LocalOperatorMPO, canonicalize_mps_right, safe_svd
 from .stm import scoped_solver_run, stm_check_stopped
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
@@ -231,7 +231,7 @@ def _svd_split_pure_two_site(
     if raw_norm <= 1.0e-30:
         raise RuntimeError("Pure METTS state collapsed to zero norm during cooling.")
     mat = mat / raw_norm
-    u_m, sv, vh_m = np.linalg.svd(mat, full_matrices=False)
+    u_m, sv, vh_m = safe_svd(mat)
     keep = max(1, min(int(chi_max), int(np.sum(sv > svd_cutoff * float(sv[0])))))
     u_k = u_m[:, :keep]
     s_k = sv[:keep]
@@ -319,7 +319,7 @@ def _pure_w1_zipup_and_compress(
                 cur_list.append(q_m.reshape(cz, d, kp))
                 carry_3 = r_m.reshape(kp, wr, cr)
             else:
-                u_m, sv, vh_m = np.linalg.svd(mat, full_matrices=False)
+                u_m, sv, vh_m = safe_svd(mat)
                 kp = min(chi_zip, sv.size)
                 s_k = sv[:kp]
                 sn = float(np.linalg.norm(s_k))
