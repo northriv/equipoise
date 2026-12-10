@@ -17,12 +17,12 @@
 | **`EffectiveModel` & 実測 `LimitCertificate`** | 有効模型への射影（`StageKind.SUBSPACE_PROJECTION`）に演算子引き戻し辞書と**小クラスタ ED に対する実測残差監査**を持たせ、イオンあたり規格化 CPT/RPA（`cluster_perturbation_susceptibility`）および 2 次 Schrieffer–Wolff 残余摂動と連携。 |
 | **Microscopic-to-Observable Pipeline** | $4f^n$ Stevens・$3d/4d/5d$ Fock 単一イオン CEF+SOC 厳密 ED、2 サイト Löwdin 交換ダウンフォールディング、多準位 CEF 格子（`LocalMultipletExpansion`）を、Kubo 帯磁率 $\chi_{\alpha\beta}(T)$・完全 $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・118 核種 IUPAC $\Xi$ 基準 NMR/NQR（$K(T)$, テンソル Moriya $1/T_1$）・ESR・ODMR に直結。 |
 
-## 対応する 18 量子格子模型族（＋多準位 CEF・不純物／DMFT）
+## 対応する 20 量子格子模型族（＋多準位 CEF・不純物／DMFT）
 
 | 分野 | 模型族（`SpinModelSpec.family`） | 主な表現と物理診断 |
 | :--- | :--- | :--- |
-| **トポロジカル・フラストレート $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d` | Pauli 安定器（`P <= 4,096`；100 万スピン Toric 閉ループ）、自由 Majorana（`P <= 10^5`）、56 レプリカ Majorana QMC（`P <= 864`）、20 コセット Spin CAMPS（`P <= 36`；SS 直交ダイマーの $\chi = 1$ 分離）、$U(1)_{S^z}$ 下側凸包磁化プラトー（`P <= 36`）、OYA 整合監査、超格子 NMR 線分裂。 |
-| **強相関フェルミオン・多層 Hubbard** | `hubbard_1d`, `hubbard_2d`（2 本鎖ラダー）, `tv_chain_1d`（スピンレス）, `multilayer_hubbard_2d`（二層 $\mathrm{La_3Ni_2O_7}$・三層 $\mathrm{La_4Ni_3O_{10}}$ / 銅酸化物） | 正準 $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ Kronecker Lanczos ED（$\dim \le 860{,}000$）、12 コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`P <= 32`）、4 項 Wick 差し引きサイト非共有 $d_{x^2-y^2}$ 対 $s_\pm$ ペア診断、2 サイト二層ラング CDMFT。 |
+| **トポロジカル・フラストレート $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`, `custom_spin_lattice`（`CrystalSpinGraph`：任意 1D/2D/3D Bravais 単位胞・$3\times 3$ ボンドグラフ＋RCM 1D 配列最適化；$J_1$–$J_2$ 正方・$z = 5$ Maple-Leaf・呼吸カゴメ／3D パイロクロア等） | Pauli 安定器（`P <= 4,096`；100 万スピン Toric 閉ループ）、自由 Majorana（`P <= 10^5`）、56 レプリカ Majorana QMC（`P <= 864`）、20 コセット Spin CAMPS（`P <= 36`；SS 直交ダイマーの $\chi = 1$ 分離）、$U(1)_{S^z}$ 下側凸包磁化プラトー（`P <= 36`）、OYA 整合監査、超格子 NMR 線分裂。 |
+| **強相関フェルミオン・多層 Hubbard** | `hubbard_1d`, `hubbard_2d`（2 本鎖ラダー）, `tv_chain_1d`（スピンレス）, `multilayer_hubbard_2d`（二層 $\mathrm{La_3Ni_2O_7}$・三層 $\mathrm{La_4Ni_3O_{10}}$ / 銅酸化物）, `custom_fermion_lattice`（`FermionGraphModel`：任意グラフ・多軌道 Kanamori $U, U', J_{\mathrm{Hund}}$ 相関フェルミオン） | 正準 $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED（$\dim \le 860{,}000$）、12 コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`P <= 32`）、4 項 Wick 差し引きサイト非共有 $d_{x^2-y^2}$ 対 $s_\pm$ ペア診断、有限温度多セクター $G_{ab}(i\omega_n; T)$、2 サイト二層ラング CDMFT。 |
 | **量子不純物・近藤・重い電子系** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ 連分数および有限温度 Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$、近藤遮蔽雲 $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$、$(N_c, 2 S_{\mathrm{tot}}^z)$ ED、`(12, 4, 4)` Hybrid CAMPS、単一バンド ED-DMFT（`run_ed_dmft`）。 |
 | **$S = 1$ SPT 鎖・格子ボソン（$d \ge 3$）** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | 解析的 `aklt_exact` MPS、二部 $U(1)$ セクター ED、疎 FSA-MPO DMRG（`L <= 64`）、ストリング秩序 $O_{\mathrm{str}}^z$、1-RDM 準凝縮率 $f_{\mathrm{cond}}$、Bethe 仮説 $K_{\mathrm{LL}}$、Fock 切断監査。 |
 
@@ -174,6 +174,12 @@ sp_tri = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1
 plat = eq.solve_magnetization_plateaus(sp_tri)
 nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
 assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1（up 8サイト : down 4サイト）二峰性分裂
+
+# 5. ゼロオーバーヘッド任意結晶スピン・多軌道フェルミオングラフ（CrystalSpinGraph / FermionGraphModel）
+g_maple = eq.CrystalSpinGraph.maple_leaf_2d(1, 1, J_dimer=1.5, J_tri=1.0, J_hex=0.8, bc_x="open", bc_y="open")
+res_ml = eq.compare_solvers(g_maple.to_spec(), solvers=["ed", "camps"], chi_max=16, n_sweeps=8)
+fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.0, U_b=3.5, U_interorb=2.0, J_hund=-0.7)
+res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 ```
 
 ## スタンドアロン CLI と Agentic MCP サーバー（STM `Snapshot`）

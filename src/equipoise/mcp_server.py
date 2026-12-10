@@ -80,7 +80,8 @@ Pre-imported globals in `execute_code` / `execute_code_async`:
 - `sleep(sec)` — interruptible sleep checking `mcp_checkpoint` every 20 ms
 
 Core functions (`import equipoise as eq`):
-- `eq.list_supported_models()` -> list of all 18 quantum lattice model families
+- `eq.list_supported_models()` -> list of all 20 quantum lattice model families
+- `g_sp = eq.CrystalSpinGraph.from_unit_cell(bravais, sublattices, bonds, shape=(3, 3), bc="periodic")` (or `.square_j1_j2`, `.maple_leaf_2d`, `.breathing_kagome_2d`, `.breathing_pyrochlore_3d`) -> `g_sp.to_spec()` (`family="custom_spin_lattice"`, zero-overhead dispatch across C++20 `u1_sz_sector_lanczos` up to `N = 36`, 20-coset `CAMPS`, `Purification`, `METTS`, `Barthel` `3x3` dynamics, `solve_magnetization_plateaus`, `NMR`, `ClassicalSpinLattice` MC, and Colpa `LSWT`, with RCM 1D MPS bandwidth minimization); `fg = eq.FermionGraphModel(n_orb, hoppings, U=..., density_bonds=..., exchange_bonds=...)` (or `.two_orbital_chain_or_ladder`, `.triangular_hubbard`, `.kagome_hubbard`) -> `fg.to_spec()` (`family="custom_fermion_lattice"`, BLAS-Kronecker `(N_up, N_dn)` ED + 12-coset `Z_2^F` CAMPS + `SectorDecomposition` Matsubara `G_{ab}(i*omega_n; T)`)
 - `spec = SpinModelSpec(family="multilayer_hubbard_2d", l1=3, l2=2, n_layers=2, t=1.0, t_perp=1.25, U=8.0, n_up=5, n_down=5)`
 - `ana = eq.analyze_model(spec)` -> `hamiltonian_preview`, `symmetries`, `geometry_warnings`, `solver_eligibility`, `assumption_checklist`
 - `est = eq.estimate_resources(spec, solver="auto", chi_max=32, n_sweeps=8)`
@@ -159,15 +160,16 @@ Pattern:
 
 MODEL_SPEC_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "description": "Declarative quantum lattice model specification across all 18 supported model families.",
+    "description": "Declarative quantum lattice model specification across all 20 supported model families.",
     "properties": {
         "family": {
             "type": "string",
             "description": (
                 "Model family: 'kitaev_honeycomb', 'kitaev_heisenberg', 'jkgamma_j3', 'toric_code_2d', "
-                "'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'hubbard_1d', 'hubbard_2d', "
-                "'multilayer_hubbard_2d', 'tv_chain_1d', 'spin1_haldane_chain', 'bose_hubbard_1d', "
-                "'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'."
+                "'heisenberg_xyz_chain', 'hyperhoneycomb_3d', 'triangular_2d', 'kagome_2d', "
+                "'shastry_sutherland_2d', 'custom_spin_lattice', 'hubbard_1d', 'hubbard_2d', "
+                "'multilayer_hubbard_2d', 'tv_chain_1d', 'custom_fermion_lattice', 'spin1_haldane_chain', "
+                "'bose_hubbard_1d', 'anderson_impurity_1d', 'kondo_lattice_1d', or 'periodic_anderson_1d'."
             ),
         },
         "l1": {"type": "integer"},
@@ -237,6 +239,10 @@ MODEL_SPEC_SCHEMA: Dict[str, Any] = {
         "layer_potentials": {"type": "array", "items": {"type": "number"}},
         "hz": {"type": "number"},
         "hx": {"type": "number"},
+        "custom_bonds": {"type": "array", "items": {"type": "object"}},
+        "custom_hoppings": {"type": "array", "items": {"type": "object"}},
+        "site_positions": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+        "sublattice_labels": {"type": "array", "items": {"type": "integer"}},
     },
 }
 
@@ -245,7 +251,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "equipoise_api",
         "description": (
-            "Retrieve the Equipoise embedded Python kernel API, all 15 supported quantum lattice "
+            "Retrieve the Equipoise embedded Python kernel API, all 20 supported quantum lattice "
             "model families, the KAME-style STM `Root()` / `Snapshot()` intermediate-state payload "
             "reference, and scientific guardrail rules. Call this before writing `execute_code` scripts."
         ),

@@ -331,6 +331,14 @@ from .cross_check import (
     list_cross_check_suites,
     verify_cross_methods,
 )
+from .lattice_graph import (
+    CrystalSpinGraph,
+    FermionGraphModel,
+    dm_vector_to_antisymmetric_matrix,
+    graph_1d_bandwidth_stats,
+    parse_spin_bond_entry,
+    reverse_cuthill_mckee_order,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -613,4 +621,10 @@ __all__ = [
     "compare_dynamical_solvers",
     "list_cross_check_suites",
     "verify_cross_methods",
+    "CrystalSpinGraph",
+    "FermionGraphModel",
+    "reverse_cuthill_mckee_order",
+    "graph_1d_bandwidth_stats",
+    "parse_spin_bond_entry",
+    "dm_vector_to_antisymmetric_matrix",
 ]

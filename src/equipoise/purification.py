@@ -608,6 +608,7 @@ def _extract_purification_hamiltonian(
         or spec.is_kondo_lattice
         or spec.is_periodic_anderson
         or spec.is_impurity
+        or getattr(spec, "is_custom_fermion_lattice", False)
     ):
         raise ValueError(
             f"Purification magnetic thermodynamics currently targets spin-1/2 and spin-1 lattice "

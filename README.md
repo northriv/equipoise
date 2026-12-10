@@ -17,12 +17,12 @@
 | **`EffectiveModel` & Empirical `LimitCertificate`** | Audits non-exact subspace reductions (`StageKind.SUBSPACE_PROJECTION`) with operator pullback dictionaries and **measured small-cluster exact-ED residuals**, paired with per-ion normalized CPT/RPA (`cluster_perturbation_susceptibility`) and 2nd-order Schrieffer–Wolff residual projection. |
 | **Microscopic-to-Observable Pipeline** | Connects $4f^n$ Stevens and $3d/4d/5d$ Fock CEF+SOC single-ion ED, 2-site Löwdin exchange downfolding, and multi-level CEF lattices (`LocalMultipletExpansion`) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR. |
 
-## Supported Model Families (18 Registered Families + CEF & Impurity/DMFT)
+## Supported Model Families (20 Registered Families + CEF & Impurity/DMFT)
 
 | Category | Model Families (`SpinModelSpec.family`) | Primary Representations & Diagnostics |
 | :--- | :--- | :--- |
-| **Topological & Frustrated $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d` | Pauli stabilizer (`P <= 4,096`; `10^6`-spin Toric loops), free Majorana (`P <= 10^5`), 56-replica Majorana QMC (`P <= 864`), 20-coset Spin CAMPS (`P <= 36`; $\chi = 1$ SS dimer disentangling), $U(1)_{S^z}$ convex-hull magnetization plateaus (`P <= 36`), OYA commensurability & superlattice NMR line splitting. |
-| **Correlated Fermions & Multilayer Hubbard** | `hubbard_1d`, `hubbard_2d` (2-leg ladder), `tv_chain_1d` (spinless), `multilayer_hubbard_2d` (bilayer $\mathrm{La_3Ni_2O_7}$ & trilayer $\mathrm{La_4Ni_3O_{10}}$ / cuprate) | Canonical $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ Kronecker Lanczos ED ($\dim \le 860{,}000$), 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS (`P <= 32`), 4-term Wick-subtracted site-disjoint $d_{x^2-y^2}$ vs. interlayer $s_\pm$ pairing, and 2-site Bilayer Rung CDMFT. |
+| **Topological & Frustrated $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`, `custom_spin_lattice` (`CrystalSpinGraph`: arbitrary 1D/2D/3D Bravais unit cells & $3\times 3$ bond graphs + RCM ordering, e.g. $J_1$–$J_2$ square, $z = 5$ Maple-Leaf, breathing Kagome / 3D Pyrochlore) | Pauli stabilizer (`P <= 4,096`; `10^6`-spin Toric loops), free Majorana (`P <= 10^5`), 56-replica Majorana QMC (`P <= 864`), 20-coset Spin CAMPS (`P <= 36`; $\chi = 1$ SS dimer disentangling), $U(1)_{S^z}$ convex-hull magnetization plateaus (`P <= 36`), OYA commensurability & superlattice NMR line splitting. |
+| **Correlated Fermions & Multilayer Hubbard** | `hubbard_1d`, `hubbard_2d` (2-leg ladder), `tv_chain_1d` (spinless), `multilayer_hubbard_2d` (bilayer $\mathrm{La_3Ni_2O_7}$ & trilayer $\mathrm{La_4Ni_3O_{10}}$ / cuprate), `custom_fermion_lattice` (`FermionGraphModel`: arbitrary graphs & multi-orbital Kanamori $U, U', J_{\mathrm{Hund}}$) | Canonical $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED ($\dim \le 860{,}000$), 12-coset $\mathbb{Z}_2^F$ Fermionic CAMPS (`P <= 32`), 4-term Wick-subtracted site-disjoint $d_{x^2-y^2}$ vs. interlayer $s_\pm$ pairing, finite-$T$ multi-sector $G_{ab}(i\omega_n; T)$, and 2-site Bilayer Rung CDMFT. |
 | **Quantum Impurity, Kondo & Heavy Fermions** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ continued-fraction & finite-$T$ Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$, Kondo screening cloud $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$, $(N_c, 2 S_{\mathrm{tot}}^z)$ ED, `(12, 4, 4)` Hybrid CAMPS, and single-band ED-DMFT (`run_ed_dmft`). |
 | **$S = 1$ SPT & Lattice Bosons ($d \ge 3$)** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | Analytical `aklt_exact` MPS, bipartite $U(1)$ sector ED, sparse FSA-MPO DMRG (`L <= 64`), string order $O_{\mathrm{str}}^z$, 1-RDM quasi-condensate $f_{\mathrm{cond}}$, Bethe-ansatz $K_{\mathrm{LL}}$, and Fock-cutoff audit. |
 
@@ -174,6 +174,12 @@ sp_tri = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1
 plat = eq.solve_magnetization_plateaus(sp_tri)
 nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
 assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1 (8 up : 4 down) bimodal uud splitting
+
+# 5. Zero-overhead arbitrary spin & multi-orbital fermion crystal graphs (CrystalSpinGraph / FermionGraphModel)
+g_maple = eq.CrystalSpinGraph.maple_leaf_2d(1, 1, J_dimer=1.5, J_tri=1.0, J_hex=0.8, bc_x="open", bc_y="open")
+res_ml = eq.compare_solvers(g_maple.to_spec(), solvers=["ed", "camps"], chi_max=16, n_sweeps=8)
+fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.0, U_b=3.5, U_interorb=2.0, J_hund=-0.7)
+res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 ```
 
 ## CLI & Agentic MCP Server (`Snapshot` CoW Telemetry)

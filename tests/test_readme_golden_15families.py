@@ -48,6 +48,8 @@ class TestReadmeGolden15Families(unittest.TestCase):
             "triangular_2d",
             "kagome_2d",
             "shastry_sutherland_2d",
+            "custom_spin_lattice",
+            "custom_fermion_lattice",
         }
         self.assertEqual(families, expected)
 
