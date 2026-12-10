@@ -109,3 +109,23 @@
 - **厳密解析参照と量子零点対古典熱的プラトー比較**：
   - 開放 1D 古典 Heisenberg 鎖の厳密解析解 [M. E. Fisher, *Am. J. Phys.* **32**, 343 (1964)] およびゼロ磁場 $(3N)\times (3N)$ 行列による厳密 Luttinger–Tisza 基底エネルギー下界 $E_{\mathrm{cl}} / N \ge \lambda_{\min}(\mathbf{M}) S^2$ [Luttinger & Tisza, *Phys. Rev.* **70**, 954 (1946)]（$S = 1/2$ で三角 $120^\circ$ の $-0.375 J$、カゴメの $-0.25 J$）と照合します。
   - `compare_quantum_and_classical_plateaus` により、等方三角格子の $T = 0$ 古典線形磁化 $m / m_{\mathrm{sat}} = h / (4.5 J)$（連続共面縮退により $T = 0$ プラトー幅ゼロ）と、`bernu_12` の $T = 0$ 量子零点 `1/3` プラトーおよび有限温度での古典エントロピー的 `uud` 共線秩序選択 [Kawamura & Miyashita, *J. Phys. Soc. Jpn.* **54**, 4530 (1985)] を直接比較できます。
+
+
+---
+
+## 9. 横断トポロジカル熱ホール効果の近似階層と準 2 次元マグノン BEC 量子臨界点（`thermal_hall.py`, `bec_qcp.py`）
+
+- **近似階層の明示と可解極限の異表現相互検算（`verify_thermal_hall_solvable_limits`）**：
+  - 4 種の熱ホール機構に `approximation_tier` を付与し、厳密可解無渦セクターの自由 Majorana（カイラル 2D Kitaev $H_K + H_\kappa$）、磁気秩序・磁場偏極状態の調和 $1/S$ LSWT マグノン（カゴメ強磁性＋DM $\mathrm{Lu_2V_2O_7}$ および高磁場傾斜 $\alpha\text{-}\mathrm{RuCl_3}$；`14 T` LSWT 曲線は磁場偏極相のマグノンでありゼロ〜低磁場 Kitaev スピン液体の Majorana とは別領域）、ダイマー一重項相のボンド演算子トリプロン（$\mathrm{SrCu_2(BO_3)_2}$ $12\times 12$ Nambu BdG）、および孤立開放クラスタの有限幅診断 `"open_cluster_finite_eta_diagnostic_only"`（$\eta \to 0^+$ での 0 次元 Ward 相殺 $< 10^{-16}$ は孤立小片の恒等式であり熱力学極限の輸送量子化とは区別）を明確に分離します。
+  - `verify_thermal_hall_solvable_limits()` により、偏極カゴメ強磁性＋DM における $6\times 6$ Colpa パラユニタリ LSWT と $S_{\mathrm{tot}}^z = N/2 - 1$ の厳密 1 マグノン $3\times 3$ Bloch ハミルトニアンの $< 10^{-13}$ 一致、ランダム $\mathbf{q}$ 依存 $U(1)^M$ 固有ベクトル位相ゲージ不変性（$< 10^{-14}$）、粒子正孔共役 Chern 双対 $C_{\nu, -}^{(-\Sigma_z)} = -C_{\nu, +}^{(+\Sigma_z)}$、$k$ メッシュ収束（$N_k = 16 \to 24 \to 36$）、および孤立ダイマー極限での 4 スピン 16 次元厳密 ED との $< 10^{-13}$ 一致を検証します。
+- **$\mathrm{YbCl_3}$ 準 2 次元マグノン BEC-QCP・2D BKT クロスオーバーと希薄気体妥当窓（`Quasi2DMagnonBECModel`）**：
+  - 2 次元対数 T 行列頂点 $U_{\mathrm{eff}}(T, H) = [U_{\mathrm{bare}}^{-1} + \Pi_{\mathrm{2D}}(\mathcal{E})]^{-1}$（短距離 UV 尺度 $U_{\mathrm{bare}}$ と純ハードコア極限 $U_{\mathrm{bare}} = \infty$ の双方に対応）を単一の $C^1$ 連続 Bogoliubov–Popov グランドポテンシャル $\Omega(T, H)$ で評価し（Maxwell 残差 $< 10^{-11}$；$H_s \approx 5.93\text{ T}$ は面内磁場 $\mathbf{H} \parallel a$ および $(J = 0.421\text{ meV}, g_a = 3.68)$ に対応）、純 2D（$J_\perp = 0$）での Mermin–Wagner $T_c^{\mathrm{3D\text{-}BEC}} \equiv 0$ と 2D BKT 準凝縮転移 `estimate_2d_bkt_temperature_K`（$T_{\mathrm{BKT}}(H) > 0$）、および微小層間結合 $J_\perp > 0$ による 3D BEC ドームを区別します。また $H_s$ 近傍の希薄ボース気体展開が定量的に妥当な磁場領域 $H \ge 0.65 H_s \approx 3.85\text{ T}$ を `audit_dilute_bose_gas_validity`（`dilute_validity_mask`, `strict_dilute_window`）で自動監査します。
+
+---
+
+## 10. クエンチボンド乱れ・強乱れ繰り込み群ランダム一重項状態と不均一 NMR／拡張指数 $T_1$（`disorder.py`）
+
+- **対数変数によるアンダーフロー耐性 Dasgupta–Ma–Fisher 強乱れ繰り込み群（`run_dasgupta_ma_sdrg`）**：
+  - 1D ランダムボンド XXZ 鎖（$0 \le \Delta \le 1, L \le 4000$）を $(\ln J_b^\perp, \ln J_b^z)$ の双方向連結グラフ上で繰り込み、2 次 Schrieffer–Wolff 消去則 $\tilde{J}_{\mathrm{eff}}^\perp = \frac{J_L^\perp J_R^\perp}{\Omega_\perp + \Omega_z}, \tilde{J}_{\mathrm{eff}}^z = \frac{J_L^z J_R^z}{2\Omega_\perp}$ と 2 次自己エネルギー補正・周期リング並列ボンド `logaddexp` 合算により（$\Delta \in \{0, 0.5, 1\}$ の 4 サイト開放／周期厳密 ED と $< 10^{-5}\text{ meV}$ で一致）、Fisher の無限乱れ固定点における活性化トンネルスケーリング $\ln(\Omega_0/\Omega) \propto \sqrt{r}$、一重項長分布 $P(r) \propto r^{-2}$、および滑らかな 4 準位 RG ダイマー熱力学 $\chi(T), C(T), S(T)$ を再現します（強磁性ボンド $J \le 0$・Ising 域 $\Delta > 1$ は `SolverRefusalError` で拒否、弱乱れ前漸近域を自動警告）。
+- **保存 $U(1)_{S^z}$ クエンチ乱れアンサンブル・不均一 NMR 広幅化と Johnston 拡張指数 $T_1$（`run_disordered_spin_ensemble`, `simulate_disordered_nmr_and_stretched_t1`）**：
+  - `1d_chain`, `kagome_2d`, `triangular_2d`, `honeycomb_2d`（`P_active <= 12`, $\max\dim = 924$）上でクエンチボンド乱れと非磁性サイト空孔の $N_{\mathrm{samples}}$ 実現を全 $U(1)_{S^z}$ セクター完全対角化し、サイト別・バルク帯磁率総和則 $\lvert P^{-1}\sum_i \chi_i^{\mathrm{unif}}(T) - \chi_{\mathrm{bulk}}^{zz}(T) \rvert < 10^{-15}$ と NMR スペクトル 1 次モーメント重心恒等式 $\langle K \rangle_{\mathrm{spec}}(T) \equiv K_{\mathrm{orb}} + A_{\mathrm{hf}} m_{\mathrm{bulk}}(T, B_0)/B_0$ を機械精度で保証しつつ、低温での一重項凍結ピーク $K_{\mathrm{peak}}(T) \to K_{\mathrm{orb}}$ と孤立スピン裾野による $\langle K \rangle(T)$ の乖離、およびセクター間 Lehmann 緩和率 $\{W_{1, s, k}(T)\}$ の多サイト緩和 $R(t) \approx \exp[-(t/T_1^*)^\beta]$ と Johnston の 1 次モーメント平均緩和時間 $\langle T_1 \rangle = (T_1^*/\beta)\Gamma(1/\beta)$（解析的 $\beta = 1/2$ Pollak–Johnston 逆 Laplace 分布で誤差 $< 2 \times 10^{-3}$）を検算します。

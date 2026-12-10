@@ -127,6 +127,14 @@
     }
     .eq-card-title { margin: 0; font-size: 15.5px; font-weight: 700; }
     .eq-card-desc { font-size: 12.5px; color: var(--muted-foreground); line-height: 1.45; }
+    .eq-group-section { margin-top: 22px; }
+    .eq-group-section:first-of-type { margin-top: 8px; }
+    .eq-group-head {
+      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+      gap: 6px; margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--card-border);
+    }
+    .eq-group-title { margin: 0; font-size: 14.5px; font-weight: 700; letter-spacing: -0.005em; }
+    .eq-group-sub { font-size: 11.8px; color: var(--muted-foreground); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
     /* Utility classes used by the interactive widgets */
     .p-0 { padding: 0; }
@@ -245,100 +253,151 @@
         <a href="./frustrated_plateaus_nmr_explorer.html" class="">Frustrated Plateaus &amp; NMR</a>
         <a href="./lswt_spin_ice_explorer.html" class="">LSWT &amp; Spin Ice CMC</a>
         <a href="./thermal_hall_bec_qcp_explorer.html" class="">Thermal Hall &amp; BEC-QCP</a>
+        <a href="./random_singlet_nmr_explorer.html" class="">Random-Singlet &amp; Stretched NMR</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
-    <div class="eq-header" style="margin-bottom: 18px;">
+    <div class="eq-header" style="margin-bottom: 16px;">
       <h1>Agentic Quantum Spin Laboratory, Equipoise</h1>
-      <p>Laptop-scale interactive explorers &amp; CLI/MCP laboratory for 2D/3D Kitaev topological spin liquids, sign-free Majorana QMC thermodynamics, and Clifford-Augmented MPS (CAMPS) magnetic-field phase diagrams.</p>
+      <p>12 zero-CDN interactive explorers &amp; CLI/MCP laboratory spanning topological thermal transport, quenched random-singlet NMR, 2D/3D Kitaev spin liquids, frustrated magnetization plateaus &amp; spin ice, Kondo/heavy-fermion lattices, and multilayer Hubbard superconductivity.</p>
     </div>
-    <div class="eq-grid-cards">
-      <a href="./kitaev_jkh_3d_explorer.html" class="eq-card-link eq-card-featured">
-        <img src="./kitaev_jkh_3d_phase_diagram.png" alt="Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer" class="eq-card-thumb" loading="lazy" />
-        <div class="eq-card-body">
-          <span class="eq-badge">P = 16, 18, 32 (dim ≤ 2³²) · 8 Quantum Phases</span>
-          <h2 class="eq-card-title">Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h2>
-          <p class="eq-card-desc">3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality (J, K) ↔ (−J, K + 2J) (hidden SU(2) line K = −2J), and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
-        </div>
-      </a>
-      <a href="./kitaev_explorer.html" class="eq-card-link">
-        <img src="./kitaev_showcase.png" alt="Kitaev Topological Spin Liquids & Real-Time Dynamics" class="eq-card-thumb" loading="lazy" />
-        <div class="eq-card-body">
-          <span class="eq-badge">P ≤ 1,000,000 · SU(2) Braid = 0.50002</span>
-          <h2 class="eq-card-title">Kitaev Topological Spin Liquids & Real-Time Dynamics</h2>
-          <p class="eq-card-desc">Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
-        </div>
-      </a>
-      <a href="./kitaev_thermo_sqw.html" class="eq-card-link">
-        <img src="./kitaev_thermodynamics_sqw.png" alt="Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)" class="eq-card-thumb" loading="lazy" />
-        <div class="eq-card-body">
-          <span class="eq-badge">κ_xy / T → ±1/2 · Δ_2v ≈ 0.27 J</span>
-          <h2 class="eq-card-title">Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)</h2>
-          <p class="eq-card-desc">Sign-problem-free Majorana QMC fractionalized (1/2)ln 2 entropy plateau, half-integer quantized thermal Hall conductance κ_xy/T → ±1/2, and Knolle 2-vison quench dynamical spin structure factor.</p>
-        </div>
-      </a>
-      <a href="./honeycomb_2d_qmc_explorer.html" class="eq-card-link">
-        <img src="./honeycomb_2d_qmc.png" alt="2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling" class="eq-card-thumb" loading="lazy" />
-        <div class="eq-card-body">
-          <span class="eq-badge">P = 128..512 · 34.4M MC Steps</span>
-          <h2 class="eq-card-title">2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</h2>
-          <p class="eq-card-desc">56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
-        </div>
-      </a>
-      <a href="./hyperhoneycomb_3d_explorer.html" class="eq-card-link">
-        <img src="./hyperhoneycomb_3d_qmc.png" alt="3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition" class="eq-card-thumb" loading="lazy" />
-        <div class="eq-card-body">
-          <span class="eq-badge">P = 108..864 (2⁸⁶⁴) · T_c ≈ 0.0234 J</span>
-          <h2 class="eq-card-title">3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</h2>
-          <p class="eq-card-desc">56-replica causal-wavefront Majorana QMC across L = 3, 4, 5, 6 (P = 108..864, dim = 2^864, 44.7M MC steps): diverging specific heat C_v(T_c) = 10.72 and loop susceptibility χ_W(T_c) = 76.9.</p>
-        </div>
-      </a>
-      <a href="./haldane_tll_kondo_s2_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">Haldane SPT vs 1D TLL CFT Chord Log vs Anderson / Kondo Impurity</span>
-          <h2 class="eq-card-title">Multi-Regime ⟨S²(R)⟩ Distance Dependence, Vacancy S=1/2 Edge Modes &amp; Impurity Spectral A_f(ω)</h2>
-          <p class="eq-card-desc">5-tab interactive comparison of gapped S = 1 AKLT/Heisenberg area-law ⟨S_R²⟩ → 3/2 &amp; vacancy-nucleated S = 1/2 moments, gapless 1D TLL CFT chord-logarithm growth ~ ln[(L/π)sin(πR/L)], SIAM Kondo singlet screening cloud ⟨S_cloud(R)²⟩, and continued-fraction Lanczos retarded spectral function A_f(ω).</p>
-        </div>
-      </a>
-      <a href="./kondo_doniach_pam_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">Doniach Crossover · Tsunetsugu FM · PAM A_c(ω)/A_f(ω) · Hybrid (12,4,4) CAMPS</span>
-          <h2 class="eq-card-title">1D Kondo–Heisenberg Lattice, Doniach Phase Diagram &amp; Periodic Anderson Explorer</h2>
-          <p class="eq-card-desc">4-tab interactive explorer of half-filled Doniach J_K vs J_H Kondo-insulator / RKKY competition, doped Tsunetsugu–Sigrist–Ueda kinetic ferromagnetism (⟨S_tot²⟩ = 0 → S_max(S_max+1)), Periodic Anderson orbital-resolved hybridization gap A_c(ω), A_f(ω) &amp; Schrieffer–Wolff convergence, and bond-selective (12, 4, 4) Z₂ᶠ Hybrid Fermion–Spin CAMPS.</p>
-        </div>
-      </a>
-      <a href="./multilayer_hubbard_sc_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">3×2×2 Bilayer s± vs d_{x²−y²} · La₃Ni₂O₇ J_⊥ · 2×2×3 Trilayer OP/IP · P=32 CAMPS</span>
-          <h2 class="eq-card-title">Multilayer 2D Hubbard Superconductivity Explorer (Bilayer &amp; Trilayer)</h2>
-          <p class="eq-card-desc">4-tab interactive explorer of 4-point Wick-subtracted site-disjoint bilayer intralayer d_{x²−y²} vs interlayer singlet s± pairing (P_BA^conn &lt; 0), pressurized La₃Ni₂O₇-inspired J_⊥ crossover (3×2×2, P = 24), 2×2×3 trilayer inner/outer plane self-doping &amp; mirror symmetry, and vertical-rung 12-coset Z₂ᶠ Fermionic CAMPS up to 4×2×2 (P = 32, dim = 6.41×10⁷).</p>
-        </div>
-      </a>
-      <a href="./frustrated_plateaus_nmr_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">Triangular 1/3 uud · Kagome N=27 [0,1] &amp; N=36 (2³⁶) 5/9, 7/9 Δm=2/9 · SS χ=1 CAMPS · ⁵⁹Co/¹¹B/⁶³Cu NMR</span>
-          <h2 class="eq-card-title">Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</h2>
-          <p class="eq-card-desc">4-tab interactive explorer (with J [meV/K] &amp; H [J/T] unit switching) of exact U(1)_Sz convex-hull magnetization staircases: Bernu-12 triangular 1/3 uud quantum vs classical MC, single-cluster full-[0, 1] 3×3 Kagome (N = 27, 1/3 &amp; 7/9 plateaus) + high-field m ≥ 1/2 D₆ tilted 36-site Kagome (N = 36, dim ≤ 9.41×10⁷, 5/9 &amp; 7/9 plateaus &amp; Δm = 2/9 jump), Shastry–Sutherland (J, J') χ = 1 Spin CAMPS, and quadrupolar superlattice NMR splitting.</p>
-        </div>
-      </a>
-      <a href="./lswt_spin_ice_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">Colpa Non-Collinear LSWT · INS I(q,ω) &amp; ESR · Pyrochlore Ewald Dipolar Spin Ice kamestm Loop/BKL CMC</span>
-          <h2 class="eq-card-title">General Non-Collinear Linear Spin-Wave Theory (LSWT) &amp; 3D Pyrochlore Spin Ice Deterministic CMC Explorer</h2>
-          <p class="eq-card-desc">4-tab interactive explorer of Colpa J-orthogonal para-unitary magnon dispersions, INS cross-sections &amp; q = 0 Larmor ESR modes, Chubukov–Golosov triangular 1/3 quantum ZPE selection &amp; 1-magnon ED parity (&lt; 2×10⁻¹³), paired with KAME-style schedule-invariant 3D Pyrochlore Dipolar Spin Ice (Dy₂Ti₂O₇, Ho₂Ti₂O₇) Deterministic CMC resolving both Ramirez ½ ln(3/2) Pauling entropy, Melko–Gingras T_c ≈ 0.18 K ordering, [h, h, l] neutron pinch points, and the [111] Kagome-Ice 3.33 μ_B plateau.</p>
-        </div>
-      </a>
-      <a href="./thermal_hall_bec_qcp_explorer.html" class="eq-card-link">
-        <div class="eq-card-body">
-          <span class="eq-badge">Majorana ±1/2 vs Symplectic c₂ Magnon &amp; SrCu₂(BO₃)₂ Triplon Hall · +2M_E^z/T Ward Audit · YbCl₃ BEC-QCP</span>
-          <h2 class="eq-card-title">Generalized Topological Thermal Hall (Majorana / Magnon / Triplon) &amp; YbCl₃ Quasi-2D Magnon BEC-QCP Explorer</h2>
-          <p class="eq-card-desc">4-tab interactive explorer contrasting half-quantized Chiral Kitaev Majorana thermal Hall plateaus against Matsumoto–Murakami symplectic c₂(ρ) Berry curvature in Kagome+DM (Lu₂V₂O₇), tilted high-field α-RuCl₃, and field-tunable SrCu₂(BO₃)₂ bond-operator triplons (C_comp = (+2, 0, −2) → (0, 0, 0)), open-cluster Lehmann Kubo + Qin–Niu–Shi 2M_E^z/T Ward cancellation (&lt; 10⁻¹⁶), and YbCl₃ quasi-2D honeycomb magnon BEC quantum criticality (H_s = 5.93 T, 2D logarithmic T-matrix renormalization, J_⊥ BEC dome, Maxwell entropy ridge, &amp; ³⁵Cl NMR 1/T₁).</p>
-        </div>
-      </a>
-    </div>
+
+    <section class="eq-group-section">
+      <div class="eq-group-head">
+        <h2 class="eq-group-title">Cross-Cutting Diagnostics — Topological Thermal Transport, Quenched Disorder &amp; Quantum Criticality</h2>
+        <span class="eq-group-sub">Majorana / Magnon / Triplon κ_xy · YbCl₃ BEC-QCP · SDRG Random-Singlet · Stretched-T₁ NMR</span>
+      </div>
+      <div class="eq-grid-cards">
+        <a href="./thermal_hall_bec_qcp_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Majorana ±1/2 vs Symplectic c₂ Magnon &amp; SrCu₂(BO₃)₂ Triplon Hall · +2M_E^z/T Ward Audit · YbCl₃ BEC-QCP</span>
+            <h2 class="eq-card-title">Generalized Topological Thermal Hall (Majorana / Magnon / Triplon) &amp; YbCl₃ Quasi-2D Magnon BEC-QCP Explorer</h2>
+            <p class="eq-card-desc">4-tab interactive explorer contrasting half-quantized Chiral Kitaev Majorana plateaus against Matsumoto–Murakami symplectic c₂(ρ) Berry curvature in Kagome+DM (Lu₂V₂O₇), tilted 14 T α-RuCl₃ field-polarized magnons, and field-tunable SrCu₂(BO₃)₂ bond-operator triplons (C_comp = (+2, 0, −2) → (0, 0, 0)), open-cluster Lehmann Kubo + Qin–Niu–Shi 2M_E^z/T Ward cancellation (&lt; 10⁻¹⁶), and YbCl₃ quasi-2D honeycomb magnon BEC quantum criticality (H_s = 5.93 T for H ∥ a, 2D log T-matrix renormalization, J_⊥ BEC dome, Maxwell ridge, &amp; ³⁵Cl NMR 1/T₁).</p>
+          </div>
+        </a>
+        <a href="./random_singlet_nmr_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Dasgupta–Ma–Fisher SDRG ln(Ω₀/Ω) ~ √r · Quenched U(1)_Sz Ensembles · K_peak ≠ ⟨K⟩ · Stretched T₁ β(T)</span>
+            <h2 class="eq-card-title">Quenched Bond Disorder, Strong-Disorder RG Random-Singlet State &amp; Inhomogeneous NMR / Stretched-T₁ Explorer</h2>
+            <p class="eq-card-desc">4-tab interactive explorer of 1D random-bond XXZ Dasgupta–Ma–Fisher Strong-Disorder RG (non-crossing random-singlet arches, Fisher infinite-randomness tunneling ln(Ω₀/Ω) ∝ √r, P(r) ∝ r⁻², 4-level RG-dimer χ(T), C(T)/T) and exact conserved-U(1)_Sz frustrated 2D Kagome / Honeycomb quenched-disorder ensembles, exposing the K_peak(T) ≠ ⟨K⟩(T) Knight-shift paradox and stretched-exponential 1/T₁* recovery with Johnston's exact ⟨T₁⟩ = (T₁*/β)Γ(1/β).</p>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <section class="eq-group-section">
+      <div class="eq-group-head">
+        <h2 class="eq-group-title">Group A — 2D/3D Kitaev Spin Liquids, Sign-Free Majorana QMC &amp; Magnetic-Field CAMPS Phase Diagrams</h2>
+        <span class="eq-group-sub">Kitaev–Heisenberg 3D Domes · Non-Abelian Braiding · 2D Honeycomb &amp; 3D Hyperhoneycomb QMC</span>
+      </div>
+      <div class="eq-grid-cards">
+        <a href="./kitaev_jkh_3d_explorer.html" class="eq-card-link eq-card-featured">
+          <img src="./kitaev_jkh_3d_phase_diagram.png" alt="Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">P = 16, 18, 32 (dim ≤ 2³²) · 8 Quantum Phases</span>
+            <h2 class="eq-card-title">Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h2>
+            <p class="eq-card-desc">3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality (J, K) ↔ (−J, K + 2J) (hidden SU(2) line K = −2J), and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
+          </div>
+        </a>
+        <a href="./kitaev_explorer.html" class="eq-card-link">
+          <img src="./kitaev_showcase.png" alt="Kitaev Topological Spin Liquids &amp; Real-Time Dynamics" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">P ≤ 1,000,000 · SU(2) Braid = 0.50002</span>
+            <h2 class="eq-card-title">Kitaev Topological Spin Liquids &amp; Real-Time Dynamics</h2>
+            <p class="eq-card-desc">Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
+          </div>
+        </a>
+        <a href="./kitaev_thermo_sqw.html" class="eq-card-link">
+          <img src="./kitaev_thermodynamics_sqw.png" alt="Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall &amp; S(q, ω)" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">κ_xy / T → ±1/2 · Δ_2v ≈ 0.27 J</span>
+            <h2 class="eq-card-title">Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall &amp; S(q, ω)</h2>
+            <p class="eq-card-desc">Sign-problem-free Majorana QMC fractionalized (1/2)ln 2 entropy plateau, half-integer quantized thermal Hall conductance κ_xy/T → ±1/2, and Knolle 2-vison quench dynamical spin structure factor.</p>
+          </div>
+        </a>
+        <a href="./honeycomb_2d_qmc_explorer.html" class="eq-card-link">
+          <img src="./honeycomb_2d_qmc.png" alt="2D Kitaev Honeycomb Finite-Temperature Crossover &amp; Scaling" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">P = 128..512 · 34.4M MC Steps</span>
+            <h2 class="eq-card-title">2D Kitaev Honeycomb Finite-Temperature Crossover &amp; Scaling</h2>
+            <p class="eq-card-desc">56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
+          </div>
+        </a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="eq-card-link">
+          <img src="./hyperhoneycomb_3d_qmc.png" alt="3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">P = 108..864 (2⁸⁶⁴) · T_c ≈ 0.0234 J</span>
+            <h2 class="eq-card-title">3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</h2>
+            <p class="eq-card-desc">56-replica causal-wavefront Majorana QMC across L = 3, 4, 5, 6 (P = 108..864, dim = 2^864, 44.7M MC steps): diverging specific heat C_v(T_c) = 10.72 and loop susceptibility χ_W(T_c) = 76.9.</p>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <section class="eq-group-section">
+      <div class="eq-group-head">
+        <h2 class="eq-group-title">Group B — Frustrated 2D Magnetization Plateaus, Non-Collinear LSWT &amp; 3D Pyrochlore Spin Ice</h2>
+        <span class="eq-group-sub">Triangular 1/3 · Kagome N=27/36 · Shastry–Sutherland · Colpa INS/ESR · Dipolar Spin Ice CMC</span>
+      </div>
+      <div class="eq-grid-cards">
+        <a href="./frustrated_plateaus_nmr_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Triangular 1/3 uud · Kagome N=27 [0,1] &amp; N=36 (2³⁶) 5/9, 7/9 Δm=2/9 · SS χ=1 CAMPS · ⁵⁹Co/¹¹B/⁶³Cu NMR</span>
+            <h2 class="eq-card-title">Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</h2>
+            <p class="eq-card-desc">4-tab interactive explorer (with J [meV/K] &amp; H [J/T] unit switching) of exact U(1)_Sz convex-hull magnetization staircases: Bernu-12 triangular 1/3 uud quantum vs classical MC, single-cluster full-[0, 1] 3×3 Kagome (N = 27, 1/3 &amp; 7/9 plateaus) + high-field m ≥ 1/2 D₆ tilted 36-site Kagome (N = 36, dim ≤ 9.41×10⁷, 5/9 &amp; 7/9 plateaus &amp; Δm = 2/9 jump), Shastry–Sutherland (J, J') χ = 1 Spin CAMPS, and quadrupolar superlattice NMR splitting.</p>
+          </div>
+        </a>
+        <a href="./lswt_spin_ice_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Colpa Non-Collinear LSWT · INS I(q,ω) &amp; ESR · Pyrochlore Ewald Dipolar Spin Ice kamestm Loop/BKL CMC</span>
+            <h2 class="eq-card-title">General Non-Collinear Linear Spin-Wave Theory (LSWT) &amp; 3D Pyrochlore Spin Ice Deterministic CMC Explorer</h2>
+            <p class="eq-card-desc">4-tab interactive explorer of Colpa J-orthogonal para-unitary magnon dispersions, INS cross-sections &amp; q = 0 Larmor ESR modes, Chubukov–Golosov triangular 1/3 quantum ZPE selection &amp; 1-magnon ED parity (&lt; 2×10⁻¹³), paired with KAME-style schedule-invariant 3D Pyrochlore Dipolar Spin Ice (Dy₂Ti₂O₇, Ho₂Ti₂O₇) Deterministic CMC resolving both Ramirez ½ ln(3/2) Pauling entropy, Melko–Gingras T_c ≈ 0.18 K ordering, [h, h, l] neutron pinch points, and the [111] Kagome-Ice 3.33 μ_B plateau.</p>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <section class="eq-group-section">
+      <div class="eq-group-head">
+        <h2 class="eq-group-title">Group C — Spin-1 Haldane SPT, 1D Luttinger Liquids, Kondo Impurity &amp; Heavy-Fermion Lattices</h2>
+        <span class="eq-group-sub">AKLT Edge Modes · TLL Chord Logarithm · Kondo Cloud &amp; Doniach / Periodic Anderson Hybridization</span>
+      </div>
+      <div class="eq-grid-cards">
+        <a href="./haldane_tll_kondo_s2_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Haldane SPT vs 1D TLL CFT Chord Log vs Anderson / Kondo Impurity</span>
+            <h2 class="eq-card-title">Multi-Regime ⟨S²(R)⟩ Distance Dependence, Vacancy S=1/2 Edge Modes &amp; Impurity Spectral A_f(ω)</h2>
+            <p class="eq-card-desc">5-tab interactive comparison of gapped S = 1 AKLT/Heisenberg area-law ⟨S_R²⟩ → 3/2 &amp; vacancy-nucleated S = 1/2 moments, gapless 1D TLL CFT chord-logarithm growth ~ ln[(L/π)sin(πR/L)], SIAM Kondo singlet screening cloud ⟨S_cloud(R)²⟩, and continued-fraction Lanczos retarded spectral function A_f(ω).</p>
+          </div>
+        </a>
+        <a href="./kondo_doniach_pam_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Doniach Crossover · Tsunetsugu FM · PAM A_c(ω)/A_f(ω) · Hybrid (12,4,4) CAMPS</span>
+            <h2 class="eq-card-title">1D Kondo–Heisenberg Lattice, Doniach Phase Diagram &amp; Periodic Anderson Explorer</h2>
+            <p class="eq-card-desc">4-tab interactive explorer of half-filled Doniach J_K vs J_H Kondo-insulator / RKKY competition, doped Tsunetsugu–Sigrist–Ueda kinetic ferromagnetism (⟨S_tot²⟩ = 0 → S_max(S_max+1)), Periodic Anderson orbital-resolved hybridization gap A_c(ω), A_f(ω) &amp; Schrieffer–Wolff convergence, and bond-selective (12, 4, 4) Z₂ᶠ Hybrid Fermion–Spin CAMPS.</p>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <section class="eq-group-section">
+      <div class="eq-group-head">
+        <h2 class="eq-group-title">Group D — Correlated 2D Fermions &amp; Multilayer Hubbard Superconductivity</h2>
+        <span class="eq-group-sub">Bilayer s± vs d_{x²−y²} · Pressurized La₃Ni₂O₇ J_⊥ · Trilayer Self-Doping · 12-Coset Z₂ᶠ CAMPS</span>
+      </div>
+      <div class="eq-grid-cards">
+        <a href="./multilayer_hubbard_sc_explorer.html" class="eq-card-link eq-card-featured">
+          <div class="eq-card-body">
+            <span class="eq-badge">3×2×2 Bilayer s± vs d_{x²−y²} · La₃Ni₂O₇ J_⊥ · 2×2×3 Trilayer OP/IP · P=32 CAMPS</span>
+            <h2 class="eq-card-title">Multilayer 2D Hubbard Superconductivity Explorer (Bilayer &amp; Trilayer)</h2>
+            <p class="eq-card-desc">4-tab interactive explorer of 4-point Wick-subtracted site-disjoint bilayer intralayer d_{x²−y²} vs interlayer singlet s± pairing (P_BA^conn &lt; 0), pressurized La₃Ni₂O₇-inspired J_⊥ crossover (3×2×2, P = 24), 2×2×3 trilayer inner/outer plane self-doping &amp; mirror symmetry, and vertical-rung 12-coset Z₂ᶠ Fermionic CAMPS up to 4×2×2 (P = 32, dim = 6.41×10⁷).</p>
+          </div>
+        </a>
+      </div>
+    </section>
   </div>
 </body>
 </html>

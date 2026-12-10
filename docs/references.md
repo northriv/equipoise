@@ -140,3 +140,12 @@
 - J. Romhányi, K. Penc, and R. Ganesh, "Hall effect of triplons in a dimerized quantum magnet," *Nat. Commun.* **6**, 6805 (2015). [doi:10.1038/ncomms7805](https://doi.org/10.1038/ncomms7805), [arXiv:1406.1163](https://arxiv.org/abs/1406.1163)
 - P. A. McClarty, X.-Y. Dong, M. Gohlke, J. G. Rau, F. Pollmann, R. Moessner, and K. Penc, "Topological magnons in Kitaev magnets at high fields," *Phys. Rev. B* **98**, 060404 (2018). [doi:10.1103/PhysRevB.98.060404](https://doi.org/10.1103/PhysRevB.98.060404), [arXiv:1802.04283](https://arxiv.org/abs/1802.04283)
 - Y. Matsumoto, S. Schnierer, J. A. N. Bruin, J. Nuss, P. Reiss, G. Jackeli, K. Kitagawa, and H. Takagi, "A quantum critical Bose gas of magnons in the quasi-two-dimensional antiferromagnet $\mathrm{YbCl_3}$ under magnetic fields," *Nat. Phys.* **20**, 1131–1138 (2024). [doi:10.1038/s41567-024-02498-w](https://doi.org/10.1038/s41567-024-02498-w), [arXiv:2207.02329](https://arxiv.org/abs/2207.02329)
+
+
+## 12. Quenched Bond Disorder, Strong-Disorder RG Random-Singlet States & Stretched-Exponential NMR Relaxation
+
+- C. Dasgupta and S.-k. Ma, "Low-temperature properties of the random Heisenberg antiferromagnetic chain," *Phys. Rev. B* **22**, 1305–1319 (1980). [doi:10.1103/PhysRevB.22.1305](https://doi.org/10.1103/PhysRevB.22.1305)
+- D. S. Fisher, "Random antiferromagnetic quantum spin chains," *Phys. Rev. B* **50**, 3799–3821 (1994). [doi:10.1103/PhysRevB.50.3799](https://doi.org/10.1103/PhysRevB.50.3799)
+- D. C. Johnston, "Stretched exponential relaxation arising from a continuous sum of exponential decays," *Phys. Rev. B* **74**, 184430 (2006). [doi:10.1103/PhysRevB.74.184430](https://doi.org/10.1103/PhysRevB.74.184430), [arXiv:cond-mat/0609331](https://arxiv.org/abs/cond-mat/0609331)
+- I. Kimchi, A. Nahum, and T. Senthil, "Valence Bonds in Random Quantum Magnets: Theory and Application to $\mathrm{YbMgGaO_4}$," *Phys. Rev. X* **8**, 031028 (2018). [doi:10.1103/PhysRevX.8.031028](https://doi.org/10.1103/PhysRevX.8.031028), [arXiv:1710.06860](https://arxiv.org/abs/1710.06860)
+- K. Kitagawa, T. Takayama, Y. Matsumoto, A. Kato, R. Takano, Y. Kishimoto, S. Bette, R. Dinnebier, G. Jackeli, and H. Takagi, "A spin–orbital-entangled quantum liquid on a honeycomb lattice," *Nature* **554**, 341–345 (2018). [doi:10.1038/nature25482](https://doi.org/10.1038/nature25482)
