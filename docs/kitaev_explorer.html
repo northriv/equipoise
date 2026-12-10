@@ -206,6 +206,71 @@
     .cursor-crosshair { cursor: crosshair; }
     .cursor-grab { cursor: grab; }
     .active\:cursor-grabbing:active { cursor: grabbing; }
+    .eq-spec-box {
+      margin-bottom: 0.75rem;
+      border: 1px solid var(--card-border);
+      border-radius: 0.65rem;
+      background: var(--card);
+      overflow: hidden;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid transparent;
+      list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom-color: var(--card-border); }
+    .eq-spec-badge {
+      font-size: 0.68rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .eq-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      padding: 0.65rem 0.85rem;
+      font-size: 0.73rem;
+      line-height: 1.48;
+      color: var(--muted-foreground);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--card-border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.65rem;
+      background: rgba(127, 127, 127, 0.04);
+    }
+    .eq-spec-item strong { color: var(--foreground); font-weight: 600; }
+    .eq-spec-title {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--primary);
+      margin-bottom: 0.25rem;
+    }
+    .eq-spec-box code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      padding: 0.05rem 0.28rem;
+      border-radius: 0.22rem;
+      border: 1px solid var(--card-border);
+      color: var(--foreground);
+    }
   </style>
 
   <script>
@@ -233,15 +298,19 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./index.html" class="">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="active">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html" class="active">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
       </nav>
       <div class="eq-actions">
-        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
@@ -249,6 +318,30 @@
       <h1>Kitaev Topological Spin Liquids & Real-Time Dynamics</h1>
       <p>Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
     </div>
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Pauli σ^α = ±1 · ℤ₂ Majorana BdG + 𝔽₂ Stabilizer Tableau</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Hamiltonians &amp; Operator Conventions</div>
+          <strong>Tabs 1–2 (Chiral Kitaev)</strong>: <code>H = −∑_{⟨ij⟩_γ} K_γ σ_i^γ σ_j^γ − κ ∑_{⟨⟨ijk⟩⟩} σ_i^x σ_j^y σ_k^z</code> (<strong>Pauli <code>σ^α ∈ {±1}</code></strong>, conserved hexagon flux <code>[H, W_p] = 0</code>, chiral <code>κ &gt; 0</code> opening Chern <code>ν = ±1</code> gap). <strong>Tab 3 (2D Toric Code)</strong>: <code>H_TC = −J_e ∑_v A_v − J_m ∑_p B_p</code> (<code>A_v = ∏_{e∋v} X_e</code>, <code>B_p = ∏_{e∈∂p} Z_p</code>) on a <code>500×1000</code> torus (<code>P = 1,000,000</code> link qubits).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Hilbert-Space Basis (Fixed-Gauge Majorana BdG)</div>
+          Kitaev 4-Majorana representation <code>σ_j^α = i b_j^α c_j</code> in a fixed conserved <code>ℤ₂</code> bond-gauge sector <code>u_{jk}^α = i b_j^α b_k^α = ±1</code> (<code>W_p = ∏_{∂p} u_{jk}^α</code>; <code>π</code>-flux visons <code>W_p = −1</code> placed via bond-sign strings, site vacancies removing <code>c_v</code>). Reduces <code>2^P</code> spin Hilbert space to the <strong><code>P × P</code> real skew-symmetric single-particle Majorana basis</strong> <code>H_Maj(u) = (i/4) c^T A(u) c</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. Stabilizer Tableau Frame (Toric Code Born Pinning)</div>
+          Tab 3 tracks exact stabilizer generators <code>{±A_v, ±B_p, ±X_e, ±Z_e}</code> in the <strong>Aaronson–Gottesman symplectic binary tableau <code>(X, Z, r) ∈ 𝔽_2^{P × (2P+1)}</code></strong> (accelerated via exact <code>𝔽₂</code> homological closed-loop parity representation): sequential non-commuting projective <code>X_e / Z_e</code> measurements update the Clifford stabilizer state in polynomial time with exact <code>P = 1/2</code> anticommuting Born branching.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
+          <strong>Tab 1 (<code>48×48</code>, <code>P = 4,608</code>)</strong>: Skew-symmetric BdG + <strong>Kato adiabatic projector</strong> <code>∏_s P(s+ds)P(s)</code> certifying non-Abelian Ising braid phase <code>π/4</code> (<code>P = 0.5000</code>). <strong>Tab 2 (<code>P = 100,000</code>)</strong>: Sparse ARM NEON <strong>Chebyshev propagator</strong> <code>e^{−A(u)t}</code> (<code>&lt; 10^{−13}</code>). Any flux-breaking <code>[H, W_p] ≠ 0</code> term is deterministically refused (<code>SolverRefusalError</code>).
+        </div>
+      </div>
+    </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2.5">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">

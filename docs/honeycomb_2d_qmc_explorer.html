@@ -206,6 +206,71 @@
     .cursor-crosshair { cursor: crosshair; }
     .cursor-grab { cursor: grab; }
     .active\:cursor-grabbing:active { cursor: grabbing; }
+    .eq-spec-box {
+      margin-bottom: 0.75rem;
+      border: 1px solid var(--card-border);
+      border-radius: 0.65rem;
+      background: var(--card);
+      overflow: hidden;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid transparent;
+      list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom-color: var(--card-border); }
+    .eq-spec-badge {
+      font-size: 0.68rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .eq-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      padding: 0.65rem 0.85rem;
+      font-size: 0.73rem;
+      line-height: 1.48;
+      color: var(--muted-foreground);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--card-border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.65rem;
+      background: rgba(127, 127, 127, 0.04);
+    }
+    .eq-spec-item strong { color: var(--foreground); font-weight: 600; }
+    .eq-spec-title {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--primary);
+      margin-bottom: 0.25rem;
+    }
+    .eq-spec-box code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      padding: 0.05rem 0.28rem;
+      border-radius: 0.22rem;
+      border: 1px solid var(--card-border);
+      color: var(--foreground);
+    }
   </style>
 
   <script>
@@ -233,15 +298,19 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./index.html" class="">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
         <a href="./honeycomb_2d_qmc_explorer.html" class="active">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
       </nav>
       <div class="eq-actions">
-        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
@@ -249,6 +318,30 @@
       <h1>2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</h1>
       <p>56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
     </div>
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Pauli σ^α = ±1 · Axial ℤ₂ Gauge × Bipartite SVD Majorana QMC</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
+          Isotropic 2D Kitaev honeycomb Hamiltonian <code>H = −K ∑_{⟨ij⟩_γ} σ_i^γ σ_j^γ</code> (<code>K = 1</code>, <code>γ ∈ {x,y,z}</code>, <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong>) on periodic <code>L × L</code> tori for <code>L ∈ {8, 10, 12, 16}</code> (<code>P = 2L² = 128, 200, 288, 512</code> spins; Hilbert space up to <code>2^{512}</code>). Conserves all <code>L²</code> hexagonal plaquette fluxes <code>[H, W_p] = 0</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Basis (Axial ℤ₂ Gauge × Bipartite Majorana SVD)</div>
+          Fixes axial bond gauge <code>u_{jk}^x = u_{jk}^y = +1</code> and samples <code>L²</code> classical <code>z</code>-bond variables <code>{u_r^z ∈ {±1}}</code> (torus constraint <code>∏_p W_p = +1</code>). Each configuration defines a <code>(P/2)×(P/2)</code> real bipartite Majorana hopping matrix <code>M(u)</code> (<code>P/2 ≤ 256</code>) whose singular values <code>ε_m(u) ≥ 0</code> yield exact free-fermion Boltzmann weights <code>F_f(u, T) = −T ∑_m ln[2 cosh(ε_m(u)/2T)]</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. Commuting ℤ₂ Plaquette Stabilizer Structure</div>
+          Hexagonal stabilizers <code>W_p = σ_1^x σ_2^y σ_3^z σ_4^x σ_5^y σ_6^z = ±1</code> commute pairwise without 3D volume loop constraints (apart from global <code>∏_p W_p = +1</code>): 2D <code>π</code>-flux visons (<code>W_p = −1</code>) are <strong>0D point defects</strong> (pair gap <code>Δ_{2v} ≈ 0.263 K</code>) that thermally disorder via a smooth non-diverging crossover (<code>C_v(T_L)</code> and <code>χ_W(T) → O(1)</code> as <code>L → ∞</code>).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
+          56-temperature (<code>N_T = 56</code>) lock-free C++20 <code>kamestm</code> Parallel-Tempering Majorana QMC (<code>34.4M</code> MC steps across <code>L = 8..16</code>, minimum replica-swap acceptance <code>52%</code> across <code>T_L ≈ 0.012 K</code>, BKL rejection-free low-<code>T</code> updates, 10-bin Jackknife statistical errors; strictly refuses any <code>[H, W_p] ≠ 0</code> term).
+        </div>
+      </div>
+    </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">

@@ -195,12 +195,101 @@
     font-size: 0.81rem;
     color: var(--muted);
   }
+  .eq-topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-nav a, .eq-actions a {
+    text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel); font-weight: 500;
+  }
+  .eq-nav a:hover, .eq-actions a:hover { color: var(--text); border-color: var(--spm); }
+  .eq-nav a.active {
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.2), rgba(56, 189, 248, 0.2));
+    color: var(--accent); border-color: var(--accent);
+  }
+  .eq-actions { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-spec-box {
+    margin-top: 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); overflow: hidden;
+  }
+  .eq-spec-box > summary {
+    cursor: pointer; padding: 8px 14px; font-size: 0.82rem; font-weight: 700;
+    color: var(--text); display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 8px; list-style: none;
+  }
+  .eq-spec-box > summary::-webkit-details-marker { display: none; }
+  .eq-spec-box[open] > summary { border-bottom: 1px solid var(--border); }
+  .eq-spec-badge {
+    font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+  }
+  .eq-spec-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 10px; padding: 10px 14px; font-size: 0.76rem; line-height: 1.5; color: var(--muted);
+  }
+  .eq-spec-item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    background: var(--panel-2);
+  }
+  .eq-spec-item strong { color: var(--text); }
+  .eq-spec-title {
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+  }
+  .eq-spec-box code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
+    padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text);
+  }
 </style>
 </head>
 <body>
 <header>
+  <div class="eq-topbar">
+    <nav class="eq-nav">
+      <a href="./index.html">⌂ Portal</a>
+      <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+      <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+      <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+      <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+      <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+      <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+      <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+      <a href="./multilayer_hubbard_sc_explorer.html" class="active">Multilayer Hubbard SC</a>
+      <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
+    </nav>
+    <div class="eq-actions">
+      <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+    </div>
+  </div>
   <h1>Equipoise — Multilayer 2D Hubbard Superconductivity Explorer</h1>
   <p class="subtitle">Bilayer Intralayer d<sub>x²−y²</sub> vs Interlayer Singlet s<sub>±</sub> Pairing, La₃Ni₂O₇-Inspired J<sub>⊥</sub> Crossover, 2D Trilayer Inner/Outer Self-Doping &amp; 12-Coset Z₂<sup>F</sup> Fermionic CAMPS</p>
+  <details class="eq-spec-box" open>
+    <summary>
+      <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+      <span class="eq-spec-badge">Spin S^α = σ^α/2 · Vertical-Rung JW + 12-Coset ℤ₂^F Fermionic CAMPS</span>
+    </summary>
+    <div class="eq-spec-grid">
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">1. Exact Hamiltonian &amp; Spin Exchange Convention</div>
+        <code>H = −t ∑_{⟨r,r'⟩,ℓ,σ}(c_{rℓσ}† c_{r'ℓσ} + h.c.) − t_⊥ ∑_{r,ℓ,σ}(c_{r,ℓ,σ}† c_{r,ℓ+1,σ} + h.c.) + U ∑_{r,ℓ} n_{rℓ↑} n_{rℓ↓} + J_⊥ ∑_{r,ℓ} S_{r,ℓ}·S_{r,ℓ+1} + Δε_IP ∑_{r,σ} n_{r,ℓ=1,σ}</code> with <strong><code>S_{r,ℓ} = (1/2)∑ c† τ c</code></strong> (pure spin exchange without <code>−(1/4) n_{r,ℓ} n_{r,ℓ+1}</code>; open stacking <code>ℓ = 0..L_z−1</code> and open planar BCs on <code>3×2×2</code>, <code>2×2×3</code>, <code>2×2×2</code>, <code>4×2×2</code>).
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">2. Basis &amp; Vertical-Rung 1D JW Ordering</div>
+        <strong>Canonical ED</strong>: Factorized <code>(N_↑, N_↓)</code> Slater-determinant bitmask Kronecker basis <code>|m_↑⟩ ⊗ |m_↓⟩</code> (<code>P = 24</code> spin-orbitals: <code>5↑+5↓</code> <code>dim = 627,264</code>, <code>4↑+4↓</code> <code>dim = 245,025</code>).
+        <strong>Variational CAMPS / MPS</strong>: Uses <strong>column-spin-grouped vertical-rung JW ordering <code>q(col, σ, ℓ) = (2·col + σ)·L_z + ℓ</code></strong>, placing same-spin interlayer rung orbitals on <strong>adjacent qubits <code>(2m, 2m+1)</code></strong> + penalty <code>λ[(N_↑−N_↑⁰)² + (N_↓−N_↓⁰)²]</code>.
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">3. 12-Coset ℤ₂^F Grassmann-Even Stabilizer Frame</div>
+        <code>|Ψ⟩ = C |ψ_MPS⟩</code> restricts 2-qubit Cliffords to the <strong>12 Grassmann-even (<code>ℤ₂^F</code>) cosets</strong> satisfying <code>w† (Z₀ Z₁) w = +Z₀ Z₁</code> (preserving <code>⟨(−1)^N⟩ = 1 − O(10^{−8}..10^{−6})</code>) and disentangling interlayer rung dimers to <code>χ = 1</code>. (<code>FrameBenchmark</code> tradeoff: vertical-rung JW cuts max bond entropy up to <code>4.4×–10.3×</code> at the cost of longer planar JW strings, so on <code>2×2×2</code> at fixed <code>χ = 36</code> standard MPS attains slightly lower energy.)
+      </div>
+      <div class="eq-spec-item">
+        <div class="eq-spec-title">4. Solver Pipeline &amp; Wick-Subtraction Guardrails</div>
+        Matrix-free <code>(N_↑, N_↓)</code> Lanczos ED (<code>3×2×2</code>, <code>2×2×3</code>) + 2-site 12-coset Fermionic <code>CAMPS</code> (<code>4×2×2</code>, <code>P = 32</code>, sector <code>dim = 6.41 × 10^7</code>, <code>χ = 32</code>). All Cooper-pair correlations are <strong>site-disjoint 4-point Wick-subtracted</strong> <code>P_α^conn = ⟨Δ†Δ⟩ − ⟨Δ†Δ⟩_Wick</code> (certified <code>≡ 0</code> to <code>&lt; 10^{−14}</code> at <code>U = J_⊥ = 0</code>).
+      </div>
+    </div>
+  </details>
 </header>
 
 <div class="tabs">

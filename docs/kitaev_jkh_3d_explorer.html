@@ -206,6 +206,71 @@
     .cursor-crosshair { cursor: crosshair; }
     .cursor-grab { cursor: grab; }
     .active\:cursor-grabbing:active { cursor: grabbing; }
+    .eq-spec-box {
+      margin-bottom: 0.75rem;
+      border: 1px solid var(--card-border);
+      border-radius: 0.65rem;
+      background: var(--card);
+      overflow: hidden;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid transparent;
+      list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom-color: var(--card-border); }
+    .eq-spec-badge {
+      font-size: 0.68rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .eq-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      padding: 0.65rem 0.85rem;
+      font-size: 0.73rem;
+      line-height: 1.48;
+      color: var(--muted-foreground);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--card-border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.65rem;
+      background: rgba(127, 127, 127, 0.04);
+    }
+    .eq-spec-item strong { color: var(--foreground); font-weight: 600; }
+    .eq-spec-title {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--primary);
+      margin-bottom: 0.25rem;
+    }
+    .eq-spec-box code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      padding: 0.05rem 0.28rem;
+      border-radius: 0.22rem;
+      border: 1px solid var(--card-border);
+      color: var(--foreground);
+    }
   </style>
 
   <script>
@@ -233,15 +298,19 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./index.html" class="">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="active">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html" class="active">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
       </nav>
       <div class="eq-actions">
-        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
@@ -249,6 +318,30 @@
       <h1>Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h1>
       <p>3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality K = −2J, and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
     </div>
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Pauli σ^α = ±1 · 2^18 ED + 20-Coset Cl₂ Spin CAMPS</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
+          <code>H = ∑_{⟨i,j⟩_γ} [K σ_i^γ σ_j^γ + J σ_i·σ_j] − (h_[111]/√3) ∑_i (σ_i^x + σ_i^y + σ_i^z)</code> on 2D honeycomb bonds <code>γ ∈ {x,y,z}</code>. Uses <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong> (spin-1/2 <code>S^α = σ^α/2</code> differs by <code>4×</code> on <code>J, K</code> and <code>2×</code> on <code>h_[111]</code>). Exact 4-sublattice Klein duality maps <code>(J, K) ↦ (−J, K + 4J)</code> (self-dual <code>K = −2J</code>). Periodic torus on <code>3×3</code> (<code>P = 18</code>) &amp; <code>4×2</code> (<code>P = 16</code>); PBC-<code>y</code> / OBC-<code>x</code> cylinder on <code>4×4</code> (<code>P = 32</code>).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Hilbert-Space Basis &amp; 1D Qubit Ordering</div>
+          Full spin-1/2 computational <code>Z</code>-eigenbasis <code>{|0⟩, |1⟩}^{⊗P}</code> (<code>σ^z|0⟩ = +|0⟩, σ^z|1⟩ = −|1⟩</code>; non-commuting <code>K</code> and <code>h_[111]</code> break <code>U(1)_{S^z}</code> and flux <code>[H, W_p] ≠ 0</code>). For <code>4×4</code> cylinder <code>CAMPS</code>, 2D honeycomb sites are ordered along a 1D brickwall column-snake path minimizing maximum <code>x/y/z</code> bond span.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. Stabilizer / Clifford Frame (20-Coset Spin CAMPS)</div>
+          Variational ansatz <code>|Ψ⟩ = C |ψ_MPS⟩</code> with <code>H_eff = C† H C</code> conjugated analytically in the symplectic binary Pauli table <code>PauliSumTable</code> (<code>𝔽_2^{2P}</code>). Two-site sweeps optimize MPS tensors jointly with 2-qubit Cliffords over the <strong>20 entangling cosets <code>Cl₂ / (Cl₁ × Cl₁)</code></strong> (<code>|Cl₂| = 11,520 = 20 × 24²</code>), audited by Clifford-invariant stabilizer Rényi-2 magic <code>M₂ = −ln ∑_P 2^{−N} ⟨Ψ|P|Ψ⟩⁴</code> (<code>FrameBenchmark</code> note: Clifford frames remove stabilizer/dimer entanglement exactly, while at generic non-integrable points larger equal-time MPS <code>χ</code> competes on energy).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Combination &amp; Guardrails</div>
+          <strong>3D Dome</strong>: Exact full-space <code>2^18 = 262,144</code> Lanczos ED across <code>3,757</code> <code>(J, K, h_[111])</code> voxels + <code>3,757</code>-voxel <code>4×2</code> (<code>dim = 65,536</code>) gap <code>Δ = E₁ − E₀</code> (residual <code>&lt; 10^{−11}</code>). <strong>Cross-Sections</strong>: Cooperative C++20 <code>kamestm</code> 2-site Spin <code>CAMPS</code> on <code>4×4</code> (<code>P = 32</code>, <code>dim = 2^32</code>, <code>χ ≤ 48</code>, multi-trial cross-field continuation enforcing <code>TV = 0</code>).
+        </div>
+      </div>
+    </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">

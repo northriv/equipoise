@@ -206,6 +206,71 @@
     .cursor-crosshair { cursor: crosshair; }
     .cursor-grab { cursor: grab; }
     .active\:cursor-grabbing:active { cursor: grabbing; }
+    .eq-spec-box {
+      margin-bottom: 0.75rem;
+      border: 1px solid var(--card-border);
+      border-radius: 0.65rem;
+      background: var(--card);
+      overflow: hidden;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid transparent;
+      list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom-color: var(--card-border); }
+    .eq-spec-badge {
+      font-size: 0.68rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .eq-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      padding: 0.65rem 0.85rem;
+      font-size: 0.73rem;
+      line-height: 1.48;
+      color: var(--muted-foreground);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--card-border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.65rem;
+      background: rgba(127, 127, 127, 0.04);
+    }
+    .eq-spec-item strong { color: var(--foreground); font-weight: 600; }
+    .eq-spec-title {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--primary);
+      margin-bottom: 0.25rem;
+    }
+    .eq-spec-box code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      padding: 0.05rem 0.28rem;
+      border-radius: 0.22rem;
+      border: 1px solid var(--card-border);
+      color: var(--foreground);
+    }
   </style>
 
   <script>
@@ -233,15 +298,19 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./index.html" class="">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="active">3D Hyperhoneycomb QMC</a>
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html">QMC &amp; Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html" class="active">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
       </nav>
       <div class="eq-actions">
-        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
@@ -249,6 +318,30 @@
       <h1>3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</h1>
       <p>56-replica causal-wavefront Majorana QMC across L = 3, 4, 5, 6 (P = 108..864, dim = 2^864, 44.7M MC steps): diverging specific heat C_v(T_c) = 10.72 and loop susceptibility χ_W(T_c) = 76.9.</p>
     </div>
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Pauli σ^α = ±1 · 3D (10,3)b Closed-Loop W₁₀ Majorana QMC</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
+          Isotropic 3D Kitaev Hamiltonian <code>H = −K ∑_{⟨ij⟩_γ} σ_i^γ σ_j^γ</code> (<code>K = 1</code>, <code>γ ∈ {x,y,z}</code>, <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong>) on the tricoordinated <strong>3D <code>(10,3)b</code> hyperhoneycomb lattice</strong> (<code>4</code> sites per unit cell, periodic <code>L × L × L</code> torus for <code>L ∈ {3, 4, 5, 6}</code>, <code>P = 4L³ = 108, 256, 500, 864</code> spins; Hilbert space up to <code>2^{864}</code>).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Basis (3D ℤ₂ Bond-Gauge × Bipartite Majorana SVD)</div>
+          Bipartite sublattices <code>(A, B)</code> (<code>|A| = |B| = 2L³ ≤ 432</code>) factorize the <code>2^P</code> trace into classical <code>ℤ₂</code> <code>z</code>-bond signs <code>{u_r^z ∈ {±1}}</code> (<code>L³</code> active <code>z</code>-bonds in axial gauge <code>u^x = u^y = +1</code>) weighted by singular values <code>ε_m(u) ≥ 0</code> of the <code>(2L³)×(2L³)</code> bipartite Majorana hopping matrix <code>M(u)</code>: <code>F_f(u, T) = −T ∑_{m=1}^{2L³} ln[2 cosh(ε_m(u)/2T)]</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. Commuting 3D W₁₀ Loop Stabilizer Constraint</div>
+          Conserved elementary stabilizers are <strong>10-bond decagonal loops <code>W₁₀ = ∏_{e∈∂p₁₀} σ_i^{γ_e} σ_j^{γ_e} = ±1</code></strong> (<code>[H, W₁₀] = 0</code>). Local 3D volume identities <code>∏_{p∈∂V} W_{10,p} = +1</code> forbid isolated monopoles and force <code>W₁₀ = −1</code> excitations to form <strong>closed topological 1D flux loops</strong> with finite line tension, driving a genuine 3D loop-proliferation transition at <code>T_c / K ≈ 0.0039</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
+          56-replica (<code>N_T = 56</code>) causal-wavefront lock-free C++20 <code>kamestm</code> Parallel-Tempering Majorana QMC (<code>44.7M</code> MC steps across <code>L = 3..6</code>, BKL rejection-free low-<code>T</code> waiting-time updates, 10-bin Jackknife statistical errors) resolving diverging <code>C_v(T_c) = 10.72</code> and <code>χ_W(T_c) = 76.9</code> at <code>L = 6</code> (<code>P = 864</code>).
+        </div>
+      </div>
+    </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">

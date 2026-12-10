@@ -206,6 +206,71 @@
     .cursor-crosshair { cursor: crosshair; }
     .cursor-grab { cursor: grab; }
     .active\:cursor-grabbing:active { cursor: grabbing; }
+    .eq-spec-box {
+      margin-bottom: 0.75rem;
+      border: 1px solid var(--card-border);
+      border-radius: 0.65rem;
+      background: var(--card);
+      overflow: hidden;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      border-bottom: 1px solid transparent;
+      list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom-color: var(--card-border); }
+    .eq-spec-badge {
+      font-size: 0.68rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--card-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .eq-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 0.6rem;
+      padding: 0.65rem 0.85rem;
+      font-size: 0.73rem;
+      line-height: 1.48;
+      color: var(--muted-foreground);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--card-border);
+      border-radius: 0.45rem;
+      padding: 0.5rem 0.65rem;
+      background: rgba(127, 127, 127, 0.04);
+    }
+    .eq-spec-item strong { color: var(--foreground); font-weight: 600; }
+    .eq-spec-title {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--primary);
+      margin-bottom: 0.25rem;
+    }
+    .eq-spec-box code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      padding: 0.05rem 0.28rem;
+      border-radius: 0.22rem;
+      border: 1px solid var(--card-border);
+      color: var(--foreground);
+    }
   </style>
 
   <script>
@@ -233,15 +298,19 @@
   <div class="eq-shell">
     <div class="eq-topbar">
       <nav class="eq-nav">
-        <a href="./index.html" class="">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="active">QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_jkh_3d_explorer.html">3D (J, K, h_[111])</a>
+        <a href="./kitaev_explorer.html">Topological &amp; Dynamics</a>
+        <a href="./kitaev_thermo_sqw.html" class="active">QMC &amp; Thermal Hall</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">2D Honeycomb QMC</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">3D Hyperhoneycomb</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo / PAM</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard SC</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Frustrated Plateaus &amp; NMR</a>
       </nav>
       <div class="eq-actions">
-        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
         <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
       </div>
     </div>
@@ -249,6 +318,30 @@
       <h1>Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)</h1>
       <p>Sign-problem-free Majorana QMC fractionalized (1/2)ln 2 entropy plateau, half-integer quantized thermal Hall conductance κ_xy/T → ±1/2, and Knolle 2-vison quench dynamical spin structure factor.</p>
     </div>
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
+        <span class="eq-spec-badge">Pauli σ^α = ±1 · ℤ₂ Gauge × Majorana QMC + Knolle 2-Vison Quench</span>
+      </summary>
+      <div class="eq-spec-grid">
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
+          <code>H = −∑_{⟨ij⟩_γ} K_γ σ_i^γ σ_j^γ − h̃ ∑_{⟨⟨ijk⟩⟩} σ_i^x σ_j^y σ_k^z</code> on periodic <code>L×L</code> honeycomb tori (<code>P = 2L²</code>, <strong>Pauli <code>σ^α ∈ {±1}</code></strong>, isotropic <code>K_x = K_y = K_z = 1</code>). Perturbative 3-spin chiral term <code>h̃ ∼ h_x h_y h_z / K²</code> opens a bulk Chern <code>ν = ±1</code> gap while strictly conserving all hexagon plaquette fluxes <code>[H, W_p] = 0</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">2. Basis (Static ℤ₂ Bond-Gauge × Free-Majorana Basis)</div>
+          Bipartite sublattices <code>(A, B)</code> factorize the <code>2^P</code> trace into classical <code>ℤ₂</code> <code>z</code>-bond signs <code>{u_r ∈ {±1}}</code> (axial gauge <code>u^x = u^y = +1</code>) times free-Majorana eigenmodes <code>Z ∝ ∑_{{u}} ∏_{m=1}^{P/2} 2 cosh(β ε_m(u)/2)</code> (from <code>(P/2)×(P/2)</code> bipartite hopping <code>M(u)</code> at <code>h̃ = 0</code> or <code>P×P</code> skew-symmetric <code>A(u)</code> at <code>h̃ ≠ 0</code>; uniform <code>2^{P/2}</code> gauge redundancy cancels in thermal averages).
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">3. Commuting ℤ₂ Flux Stabilizers &amp; 2-Vison Quench</div>
+          Plaquette operators <code>{W_p}</code> form an exact commuting <code>ℤ₂</code> stabilizer algebra (no variational Clifford approximation needed). For <code>S^{zz}(q=0, ω)</code> (Tab 3), acting with <code>σ_j^z = i b_j^z c_j</code> flips two adjacent plaquettes <code>W_p: +1 → −1</code> (flux-free sector <code>u₀ →</code> 2-vison sector <code>u₀'</code>), evaluated via the <strong>Knolle inter-sector determinant quench</strong> <code>⟨0_{u₀}| e^{i H(u₀) t} c_i e^{−i H(u₀') t} c_j |0_{u₀}⟩</code>.
+        </div>
+        <div class="eq-spec-item">
+          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
+          <strong>Tab 1</strong>: Sign-problem-free <code>kamestm</code> Parallel-Tempering + BKL waiting-time Majorana QMC resolving double-peak <code>C_v(T)</code> and the <code>(1/2) ln 2</code> plateau (10-bin Jackknife errors). <strong>Tab 2</strong>: Momentum-space BdG Berry curvature + energy-magnetization integration certifying quantized <code>κ_{xy}/T → ±(1/2)(π k_B² / 6ħ)</code>. Refuses any <code>[H, W_p] ≠ 0</code> coupling.
+        </div>
+      </div>
+    </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2.5">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
