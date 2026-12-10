@@ -19,9 +19,9 @@ representations and algorithms on the **identical physical problem**:
      comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
      ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
 
-2. **Built-in 12-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+2. **Built-in 14-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
    Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
-   (completing all 12 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+   (completing all 14 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
 """
 
 from __future__ import annotations
@@ -1209,6 +1209,105 @@ Atom: 3 Cl   total EFG tensor (a.u.):
     )
 
 
+def _suite_automatic_symmetry_reduction(seed: int) -> CrossCheckItem:
+    from .lattice_graph import CrystalSpinGraph
+    from .symmetry import verify_symmetry_reduction_against_unreduced
+
+    t0 = time.perf_counter()
+    # 1) Periodic SU(2) + Translation + Reflection Heisenberg ring (Wigner-Eckart S(q, w; T) & Moriya 1/T1)
+    sp_su2 = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.4)
+    v_su2 = verify_symmetry_reduction_against_unreduced(
+        sp_su2,
+        temperatures_K=(5.0, 25.0),
+        t_max_meV_inv=4.0,
+        dt_meV_inv=0.2,
+        eta_broadening_meV=0.35,
+        nmr_isotope="63Cu",
+        hyperfine_T_per_muB=1.5,
+    )
+
+    # 2) Arbitrary tilted continuous U(1)_n axis with off-diagonal DM + anisotropic g-tensor + longitudinal field
+    u_axis = np.array([1.0, -2.0, 1.5], dtype=np.float64)
+    u_axis /= float(np.linalg.norm(u_axis))
+    e1 = np.cross(u_axis, np.array([1.0, 0.0, 0.0]))
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(u_axis, e1)
+    j_tilt = (
+        1.1 * (np.outer(e1, e1) + np.outer(e2, e2))
+        + 1.8 * np.outer(u_axis, u_axis)
+        + 0.35 * (np.outer(e1, e2) - np.outer(e2, e1))
+    )
+    g_aniso = np.array([[2.2, 0.15, 0.0], [0.15, 1.9, -0.1], [0.0, -0.1, 2.5]], dtype=np.float64)
+    b_aligned = np.linalg.solve(g_aniso.T, 1.25 * u_axis)
+    g_tilt = CrystalSpinGraph.from_unit_cell(
+        bravais_vectors=[[1.0, 0.0, 0.0]],
+        sublattice_positions=[[0.0, 0.0, 0.0]],
+        unit_cell_bonds=[(0, 0, (1,), j_tilt)],
+        shape=(5,),
+        bc="periodic",
+        g_tensor=g_aniso,
+        B_field=b_aligned.tolist(),
+        label="tilted_u1_ring5",
+    )
+    v_tilt = verify_symmetry_reduction_against_unreduced(
+        g_tilt.to_spec(),
+        temperatures_K=(6.0, 20.0),
+        t_max_meV_inv=4.0,
+        dt_meV_inv=0.2,
+        eta_broadening_meV=0.35,
+        nmr_isotope="63Cu",
+        hyperfine_T_per_muB=1.35,
+    )
+
+    # 3) Coupled Spin-Space Group on 2x2 J-K-Gamma honeycomb torus under [111] field (C_{3v} spin-orbit irreps)
+    sp_jkg = SpinModelSpec(
+        family="jkgamma_j3",
+        l1=2,
+        l2=2,
+        boundary="torus",
+        J=-0.5,
+        K=-5.0,
+        Gamma=2.5,
+        B_cryst=(0.0, 0.0, 2.0),
+    )
+    v_jkg = verify_symmetry_reduction_against_unreduced(
+        sp_jkg,
+        temperatures_K=(10.0, 40.0),
+        t_max_meV_inv=4.0,
+        dt_meV_inv=0.2,
+        eta_broadening_meV=0.45,
+    )
+
+    disc = max(
+        float(v_su2["spectral_residual_meV"]),
+        float(v_su2["dynamics_comparison"]["sqw_tensor_max_abs_diff"]),
+        float(v_su2["dynamics_comparison"]["nmr_inv_t1_max_rel_diff_same_broadening"]),
+        float(v_tilt["spectral_residual_meV"]),
+        float(v_tilt["kubo_chi_tensor_residual_emu_mol"]),
+        float(v_tilt["dynamics_comparison"]["sqw_tensor_max_abs_diff"]),
+        float(v_tilt["dynamics_comparison"]["nmr_inv_t1_max_rel_diff_same_broadening"]),
+        float(v_jkg["spectral_residual_meV"]),
+        float(v_jkg["dynamics_comparison"]["sqw_tensor_max_abs_diff"]),
+    )
+    tol = 1.0e-11
+    all_ok = bool(
+        v_su2["all_exact_within_rounding"]
+        and v_tilt["all_exact_within_rounding"]
+        and v_jkg["all_exact_within_rounding"]
+        and disc <= tol
+    )
+    return CrossCheckItem(
+        suite="automatic_symmetry_reduction",
+        title="SU(2) Wigner-Eckart, Tilted-Axis U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED",
+        methods_compared=("SU2_Wigner_Eckart_Irreps", "Tilted_U1_n_Irreps", "SpinSpace_C3v_JKGamma_vs_Full_ED"),
+        metric_name="max(|ΔE_spec|, |Δχ_3x3|, |ΔS_3x3(q,ω)|, |Δ(1/T1)|/|1/T1|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=all_ok,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1223,6 +1322,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "thermal_hall_and_bec_qcp": ("Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs ED, Ward & BEC Maxwell", _suite_thermal_hall_and_bec_qcp),
     "disorder_sdrg_stretched_nmr": ("1D Log-SDRG vs 4-Spin ED, Quenched NMR Sum Rule & Johnston beta=1/2", _suite_disorder_sdrg_and_stretched_nmr),
     "abinitio_wannier_gipaw_covariance": ("Wannier90 -> 3x3 J_ij vs RLK, Local SO(3)^N Spin-Frame Covariance & GIPAW EFG PAS Identity", _suite_abinitio_wannier_gipaw_covariance),
+    "automatic_symmetry_reduction": ("SU(2) Wigner-Eckart, Tilted U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED", _suite_automatic_symmetry_reduction),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1253,11 +1353,14 @@ _SUITE_ALIASES: Dict[str, str] = {
     "abinitio": "abinitio_wannier_gipaw_covariance",
     "gipaw": "abinitio_wannier_gipaw_covariance",
     "wannier": "abinitio_wannier_gipaw_covariance",
+    "symmetry": "automatic_symmetry_reduction",
+    "irrep": "automatic_symmetry_reduction",
+    "su2": "automatic_symmetry_reduction",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 12 built-in multi-method verification suites and their descriptions."""
+    """Lists all 14 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1271,8 +1374,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 12
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,spin_ice"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 14
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

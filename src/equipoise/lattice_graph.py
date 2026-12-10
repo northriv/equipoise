@@ -606,6 +606,7 @@ class CrystalSpinGraph:
                 "local_fields": self.local_fields.tolist() if float(np.max(np.abs(self.local_fields))) > 0.0 else None,
                 "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
                 "g_tensor_override": self.g_tensor.tolist() if float(np.max(np.abs(self.g_tensor - np.eye(3)))) > 1e-15 else None,
+                "unit_cell_info": getattr(self, "unit_cell_info", None),
             },
         }
         base.update(overrides)
@@ -712,7 +713,8 @@ class CrystalSpinGraph:
                     continue
                 compiled_bonds.append({"u": u_site, "v": v_site, "J_tensor": j_mat, "kind": kind})
 
-        return cls(
+        raw_cell_coords = [list(r_tup) for r_tup in cells for _ in range(m_sub)]
+        g_inst = cls(
             n_sites,
             compiled_bonds,
             site_positions=pos,
@@ -726,6 +728,14 @@ class CrystalSpinGraph:
             optimize_1d_ordering=optimize_1d_ordering,
             label=label,
         )
+        g_inst.unit_cell_info = {
+            "bravais_vectors": a_vecs.tolist(),
+            "sublattice_positions": taus.tolist(),
+            "shape": list(shp),
+            "bc": list(bc_norm),
+            "cell_coords": [raw_cell_coords[int(orig)] for orig in g_inst.mps_to_orig],
+        }
+        return g_inst
 
     @classmethod
     def square_j1_j2(

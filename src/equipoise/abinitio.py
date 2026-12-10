@@ -888,9 +888,17 @@ class WannierTightBinding:
         return out
 
     def apply_local_orbital_gauge(self, site_unitaries: Mapping[int, np.ndarray]) -> "WannierTightBinding":
-        """
-        Applies a site-block-diagonal orbital unitary gauge transformation `|w'_m> = sum_n |w_n> U_{nm}`
-        (`H'(R) = U^dag H(R) U`), preserving Bloch band dispersions `E_nu(k)` to machine precision!
+        r"""
+        Applies a site-block-diagonal orbital unitary gauge transformation `|w'_a> = \sum_m |w_m> U_{ma}`
+        (`H'(R) = U^\dagger H(R) U`), preserving **1-body Bloch band dispersions `E_\nu(k)`** to machine precision.
+
+        Important many-body gauge guardrail:
+          Transforming 1-body hoppings `H(R)` alone does **not** preserve interacting many-body spectra or
+          downfolded exchange `J_{ij}` unless the local 4-index Coulomb tensor `U_{mnpq}` (via
+          `rotate_four_index_coulomb_tensor`) and on-site SOC matrix are simultaneously rotated by `U`!
+          In particular, the 3-parameter real Kanamori form `(U, U' = U - 2 J_H, J_H)` is closed only under
+          real orthogonal `O(N_{orb})` rotations of degenerate orbitals (complex `U(N_{orb})` rotations generate
+          phase-shifted pair-hopping terms quantified by `project_four_index_to_kanamori`).
         """
         u_full = np.eye(self.num_wann, dtype=np.complex128)
         for s_idx, u_blk in site_unitaries.items():
@@ -913,6 +921,193 @@ class WannierTightBinding:
         )
 
 
+def build_kanamori_four_index_tensor(
+    num_orb: int,
+    U_meV: float | Sequence[float],
+    J_hund_meV: float,
+    *,
+    U_prime_meV: float | None = None,
+) -> np.ndarray:
+    r"""
+    Builds the local 4-index Coulomb tensor `U_{mnpq}` [`meV`, shape `(M, M, M, M)`] for
+        `H_{int} = (1/2) \sum_{m,n,p,q} \sum_{\sigma,\sigma'} U_{mnpq} c_{m\sigma}^\dagger c_{n\sigma'}^\dagger c_{q\sigma'} c_{p\sigma}`
+    parameterized by Kanamori `(U_m, U', J_H)`:
+      - `U_{mmmm} = U_m`,
+      - `U_{mnmn} = U'` (`m != n`, inter-orbital direct density),
+      - `U_{mnnm} = J_H` (`m != n`, Hund spin-exchange),
+      - `U_{mmnn} = J_H` (`m != n`, pair-hopping).
+    When `U_m == U` and `U' = U - 2 J_H` (default), `U_{mnpq} = (U - 2 J_H)\delta_{mp}\delta_{nq} + J_H \delta_{mq}\delta_{np} + J_H \delta_{mn}\delta_{pq}`
+    is strictly invariant under real orthogonal `O(M)` orbital rotations (`W^T W = I_M`).
+    """
+    m_orb = int(num_orb)
+    if m_orb < 1:
+        raise ValueError("num_orb must be >= 1.")
+    jh = float(J_hund_meV)
+    if isinstance(U_meV, (int, float, np.floating)):
+        u_diag = np.full(m_orb, float(U_meV), dtype=np.float64)
+    else:
+        u_diag = np.asarray(U_meV, dtype=np.float64).reshape(m_orb)
+    up_val = float(np.mean(u_diag) - 2.0 * jh) if U_prime_meV is None else float(U_prime_meV)
+
+    u4 = np.zeros((m_orb, m_orb, m_orb, m_orb), dtype=np.complex128)
+    for m in range(m_orb):
+        u4[m, m, m, m] = u_diag[m]
+        for n in range(m_orb):
+            if m != n:
+                u4[m, n, m, n] = up_val
+                u4[m, n, n, m] = jh
+                u4[m, m, n, n] = jh
+    return u4
+
+
+def rotate_four_index_coulomb_tensor(
+    u_four_index_meV: np.ndarray,
+    orbital_unitary: np.ndarray,
+) -> np.ndarray:
+    r"""
+    Transforms the general 4-index Coulomb interaction tensor `U_{mnpq}` under a unitary Wannier orbital
+    gauge change `|w'_a> = \sum_m |w_m> W_{ma}` (`c'_{a\sigma} = \sum_m W^*_{ma} c_{m\sigma}`):
+
+        U'_{abcd} = \sum_{m,n,p,q} W^*_{ma} W^*_{nb} U_{mnpq} W_{pc} W_{qd}.
+
+    Unlike the restricted 3-parameter Kanamori parameterization, transforming `(H_{1-body}, U_{mnpq})`
+    together preserves the exact interacting many-body spectrum under **all** `W \in U(N_{orb})`.
+    """
+    u4 = np.asarray(u_four_index_meV, dtype=np.complex128)
+    m_orb = u4.shape[0]
+    u4 = u4.reshape(m_orb, m_orb, m_orb, m_orb)
+    w = np.asarray(orbital_unitary, dtype=np.complex128).reshape(m_orb, m_orb)
+    if float(np.max(np.abs(w.conj().T @ w - np.eye(m_orb)))) > 1.0e-10:
+        raise ValueError("orbital_unitary must be unitary (W^dag W == I).")
+    return np.einsum("ma,nb,mnpq,pc,qd->abcd", w.conj(), w.conj(), u4, w, w)
+
+
+def project_four_index_to_kanamori(u_four_index_meV: np.ndarray) -> Dict[str, Any]:
+    """
+    Projects a general 4-index interaction tensor `U_{mnpq}` onto the real Kanamori subspace
+    `(U_diag, U'_eff, J_H_eff)` and quantifies the exact Frobenius projection error
+    `non_kanamori_residual_meV = ||U_{mnpq} - U_{mnpq}^{Kan,proj}||_F`!
+    """
+    u4 = np.asarray(u_four_index_meV, dtype=np.complex128)
+    m_orb = u4.shape[0]
+    u4 = u4.reshape(m_orb, m_orb, m_orb, m_orb)
+    u_diag = np.array([float(np.real(u4[m, m, m, m])) for m in range(m_orb)], dtype=np.float64)
+    if m_orb == 1:
+        u_proj = build_kanamori_four_index_tensor(1, u_diag, 0.0, U_prime_meV=0.0)
+        res = float(np.linalg.norm(u4 - u_proj))
+        return {
+            "U_diag_meV": u_diag.tolist(),
+            "U_prime_eff_meV": 0.0,
+            "J_hund_eff_meV": 0.0,
+            "non_kanamori_residual_meV": res,
+            "relative_residual": res / max(1.0e-15, float(np.linalg.norm(u4))),
+            "exact_kanamori_closed": bool(res <= 1.0e-9),
+        }
+
+    up_vals: List[float] = []
+    jh_vals: List[float] = []
+    for m in range(m_orb):
+        for n in range(m_orb):
+            if m != n:
+                up_vals.append(float(np.real(u4[m, n, m, n])))
+                jh_vals.append(0.5 * float(np.real(u4[m, n, n, m] + u4[m, m, n, n])))
+    up_eff = float(np.mean(up_vals))
+    jh_eff = float(np.mean(jh_vals))
+    u_proj = build_kanamori_four_index_tensor(m_orb, u_diag, jh_eff, U_prime_meV=up_eff)
+    res = float(np.linalg.norm(u4 - u_proj))
+    tot_norm = max(1.0e-15, float(np.linalg.norm(u4)))
+    return {
+        "U_diag_meV": u_diag.tolist(),
+        "U_prime_eff_meV": up_eff,
+        "J_hund_eff_meV": jh_eff,
+        "non_kanamori_residual_meV": res,
+        "relative_residual": res / tot_norm,
+        "exact_kanamori_closed": bool(res <= 1.0e-9),
+    }
+
+
+def two_particle_coulomb_spectrum_meV(
+    onsite_1body_meV: np.ndarray,
+    u_four_index_meV: np.ndarray,
+) -> np.ndarray:
+    """
+    Exact 2-fermion Fock-space eigenvalues (`dim = C(2 M, 2)`) of `H_1 + H_{int}(U_{mnpq})` on one site,
+    used to certify exact many-body `U(M)` gauge invariance when `(H_1, U_{mnpq})` are rotated together!
+    """
+    h1 = np.asarray(onsite_1body_meV, dtype=np.complex128)
+    m_orb = h1.shape[0]
+    u4 = np.asarray(u_four_index_meV, dtype=np.complex128).reshape(m_orb, m_orb, m_orb, m_orb)
+    n_so = 2 * m_orb  # spin-orbital index alpha = 2*m + sigma (sigma in {0=up, 1=dn})
+    pairs = [(a, b) for a in range(n_so) for b in range(a + 1, n_so)]
+    dim2 = len(pairs)
+    pair_idx = {p: i for i, p in enumerate(pairs)}
+    h_mat = np.zeros((dim2, dim2), dtype=np.complex128)
+
+    # 1-body term: sum_{m, n, sigma} h1[m, n] c_{m,s}^dag c_{n,s}
+    for col, (a, b) in enumerate(pairs):
+        ma, sa = a // 2, a % 2
+        mb, sb = b // 2, b % 2
+        for m_new in range(m_orb):
+            # Hop first fermion a -> a_new
+            a_new = 2 * m_new + sa
+            if a_new != b and abs(h1[m_new, ma]) > 1.0e-15:
+                p_new, sgn = ((a_new, b), 1.0) if a_new < b else ((b, a_new), -1.0)
+                h_mat[pair_idx[p_new], col] += sgn * h1[m_new, ma]
+            # Hop second fermion b -> b_new
+            b_new = 2 * m_new + sb
+            if b_new != a and abs(h1[m_new, mb]) > 1.0e-15:
+                p_new, sgn = ((a, b_new), 1.0) if a < b_new else ((b_new, a), -1.0)
+                h_mat[pair_idx[p_new], col] += sgn * h1[m_new, mb]
+
+        # 2-body term on |a, b> = c_a^dag c_b^dag |0> (a < b):
+        # (1/2) sum U_{mnpq} c_{m,s1}^dag c_{n,s2}^dag c_{q,s2} c_{p,s1} (c_a^dag c_b^dag |0>):
+        # Non-zero when (p,s1)==a, (q,s2)==b [c_b c_a c_a^dag c_b^dag |0> = +|0>]
+        # OR when (p,s1)==b, (q,s2)==a [c_a c_b c_a^dag c_b^dag |0> = -|0>]!
+        for m in range(m_orb):
+            for n in range(m_orb):
+                # Channel 1: s1 = sa (p = ma), s2 = sb (q = mb)
+                u_val1 = u4[m, n, ma, mb]
+                if abs(u_val1) > 1.0e-15:
+                    i1, i2 = 2 * m + sa, 2 * n + sb
+                    if i1 != i2:
+                        p_dst, sgn = ((i1, i2), 1.0) if i1 < i2 else ((i2, i1), -1.0)
+                        h_mat[pair_idx[p_dst], col] += 0.5 * sgn * u_val1
+                # Channel 2: s1 = sb (p = mb), s2 = sa (q = ma) -> carries minus sign from c_a c_b!
+                u_val2 = u4[m, n, mb, ma]
+                if abs(u_val2) > 1.0e-15:
+                    i1, i2 = 2 * m + sb, 2 * n + sa
+                    if i1 != i2:
+                        p_dst, sgn = ((i1, i2), 1.0) if i1 < i2 else ((i2, i1), -1.0)
+                        h_mat[pair_idx[p_dst], col] += -0.5 * sgn * u_val2
+
+    h_mat = 0.5 * (h_mat + h_mat.conj().T)
+    return np.linalg.eigvalsh(h_mat)
+
+
+def lande_spin_projection_factor(L: int | float, S: float, J: float) -> Dict[str, float]:
+    r"""
+    Computes the Landé `g_J` factor and spin-projection factor `(g_J - 1) / g_J` mapping free-ion
+    `4f^n` spin `<S>` onto magnetic moment `\mu = -g_J \mu_B J` (`<S> = (g_J - 1) <J>`):
+      - e.g. `Yb^{3+}` (`^2F_{7/2}`, `L = 3, S = 1/2, J = 7/2`): `g_J = 8/7`, `(g_J - 1)/g_J = +1/8 = 0.125`,
+        and the scale from a collinear open-4f DFT reference state of spin `S_{DFT} = 1/2` to
+        `[T / \mu_B]` per total `J`-moment is `((g_J - 1) / g_J) / S_{DFT} = 0.25`.
+    """
+    lv, sv, jv = float(L), float(S), float(J)
+    if jv <= 0.0:
+        raise ValueError("Total angular momentum J must be > 0 for Lande g_J projection.")
+    jj = jv * (jv + 1.0)
+    ss = sv * (sv + 1.0)
+    ll = lv * (lv + 1.0)
+    g_j = 1.0 + (jj + ss - ll) / (2.0 * jj)
+    s_over_mu = (g_j - 1.0) / g_j
+    return {
+        "g_J": g_j,
+        "S_over_J": g_j - 1.0,
+        "spin_per_muB_J_factor": s_over_mu,
+        "dft_spin_to_J_moment_scale": s_over_mu / max(1.0e-12, sv),
+    }
+
+
 # ============================================================================
 # 4. Pure-Python Zero-Dependency Parsers (QE pw.x, Wannier90, QE-GIPAW, TB2J)
 # ============================================================================
@@ -927,6 +1122,524 @@ def _read_text_or_path(text_or_path: str | pathlib.Path) -> str:
         if p.exists() and p.is_file():
             return p.read_text(encoding="utf-8")
     return s
+
+
+def _parse_cif_float(token: str) -> float:
+    """Parses a CIF numeric token while stripping optional parenthesized ESDs such as `'5.39478(12)'`."""
+    cleaned = re.sub(r"\(\d+\)$", "", str(token).strip())
+    return float(cleaned)
+
+
+def _tokenize_cif_line(line: str) -> List[str]:
+    """Splits a CIF data line into tokens while preserving single- and double-quoted strings."""
+    return [
+        m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+        for m in re.finditer(r"'([^']*)'|\"([^\"]*)\"|(\S+)", line)
+    ]
+
+
+def _parse_cif_symop_xyz(op_str: str) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Parses a crystallographic affine symmetry string such as `'-x+1/2, y+1/2, -z+1/4'` or
+    `'-x+y, -x, z+1/3'` into `(W_3x3, t_3)` (`f' = W @ f + t`) without calling `eval()`.
+    """
+    parts = [p.strip().lower().replace(" ", "") for p in str(op_str).split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"CIF symmetry operation must have 3 comma-separated components, got {op_str!r}.")
+    w_mat = np.zeros((3, 3), dtype=np.float64)
+    t_vec = np.zeros(3, dtype=np.float64)
+    var_map = {"x": 0, "y": 1, "z": 2}
+
+    for row_i, expr in enumerate(parts):
+        if not expr:
+            raise ValueError(f"Empty component in CIF symmetry operation {op_str!r}.")
+        if expr[0] not in "+-":
+            expr = "+" + expr
+        for term_m in re.finditer(r"([+-])([^+-]+)", expr):
+            sgn = 1.0 if term_m.group(1) == "+" else -1.0
+            body = term_m.group(2)
+            if body in var_map:
+                w_mat[row_i, var_map[body]] += sgn
+            elif body[-1] in var_map:
+                coeff_str = body[:-1].rstrip("*")
+                if "/" in coeff_str:
+                    num_s, den_s = coeff_str.split("/", 1)
+                    c_val = float(num_s) / float(den_s)
+                else:
+                    c_val = float(coeff_str) if coeff_str else 1.0
+                w_mat[row_i, var_map[body[-1]]] += sgn * c_val
+            elif "/" in body:
+                num_s, den_s = body.split("/", 1)
+                t_vec[row_i] += sgn * (float(num_s) / float(den_s))
+            else:
+                t_vec[row_i] += sgn * float(body)
+    return w_mat, t_vec
+
+
+def _cell_lengths_angles_to_vectors_angstrom(
+    a: float, b: float, c: float, alpha_deg: float, beta_deg: float, gamma_deg: float
+) -> np.ndarray:
+    """
+    Converts `(a, b, c, alpha, beta, gamma)` into a right-handed `3 x 3` row-vector lattice matrix
+    (`a_1` along `+x`, `a_2` in `xy`-plane), snapping exact `90 deg` cosines to `0.0`.
+    """
+    def _cos_d(ang: float) -> float:
+        return 0.0 if abs(float(ang) - 90.0) <= 1.0e-12 else math.cos(math.radians(float(ang)))
+
+    def _sin_d(ang: float) -> float:
+        return 1.0 if abs(float(ang) - 90.0) <= 1.0e-12 else math.sin(math.radians(float(ang)))
+
+    ca, cb, cg = _cos_d(alpha_deg), _cos_d(beta_deg), _cos_d(gamma_deg)
+    sg = _sin_d(gamma_deg)
+    if abs(sg) <= 1.0e-12:
+        raise ValueError(f"Invalid CIF cell angle gamma = {gamma_deg} deg.")
+    a1 = np.array([float(a), 0.0, 0.0], dtype=np.float64)
+    a2 = np.array([float(b) * cg, float(b) * sg, 0.0], dtype=np.float64)
+    cx = float(c) * cb
+    cy = float(c) * (ca - cb * cg) / sg
+    cz_sq = max(0.0, (float(c) ** 2) - cx * cx - cy * cy)
+    a3 = np.array([cx, cy, math.sqrt(cz_sq)], dtype=np.float64)
+    return np.vstack([a1, a2, a3])
+
+
+def parse_cif_structure(
+    text_or_path: str | pathlib.Path,
+    *,
+    magnetic_elements: Sequence[str] = (),
+    default_spin_s: float = 0.5,
+    reduce_to_primitive: bool = False,
+    symprec_angstrom: float = 1.0e-3,
+) -> Dict[str, Any]:
+    """
+    Pure-Python crystallographic `.cif` importer (zero `ase` / `pymatgen` runtime dependencies)
+    expanding `_space_group_symop_operation_xyz` / `_symmetry_equiv_pos_as_xyz` Wyckoff orbits
+    into a validated `CrystalStructure`, with full Wyckoff orbit provenance (`wyckoff_orbits`)
+    and optional Bravais centering reduction (`reduce_to_primitive=True` for `A, B, C, I, F` cells
+    while keeping global Cartesian crystal axes `(a, b, c*)` unrotated!).
+    """
+    txt = _read_text_or_path(text_or_path)
+    mag_elems = {_strip_element_symbol(e) for e in magnetic_elements}
+
+    # Strip `#` comments outside quoted strings line by line
+    clean_lines: List[str] = []
+    for raw_ln in txt.splitlines():
+        in_sq = False
+        in_dq = False
+        cut = len(raw_ln)
+        for ch_i, ch in enumerate(raw_ln):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                cut = ch_i
+                break
+        s_ln = raw_ln[:cut].strip()
+        if s_ln:
+            clean_lines.append(s_ln)
+
+    scalars: Dict[str, str] = {}
+    loops: List[Tuple[List[str], List[List[str]]]] = []
+    data_block_name = ""
+
+    i = 0
+    n_ln = len(clean_lines)
+    while i < n_ln:
+        ln = clean_lines[i]
+        if ln.lower().startswith("data_"):
+            data_block_name = ln[5:].strip()
+            i += 1
+            continue
+        if ln.lower() == "loop_":
+            i += 1
+            headers: List[str] = []
+            while i < n_ln and clean_lines[i].startswith("_"):
+                headers.append(clean_lines[i].split()[0].lower())
+                i += 1
+            n_cols = len(headers)
+            row_tokens: List[str] = []
+            while i < n_ln:
+                cur = clean_lines[i]
+                if cur.lower() == "loop_" or cur.lower().startswith("data_") or cur.startswith("_"):
+                    break
+                if cur.startswith(";"):
+                    # Multiline text field
+                    buf = [cur[1:]]
+                    i += 1
+                    while i < n_ln and not clean_lines[i].startswith(";"):
+                        buf.append(clean_lines[i])
+                        i += 1
+                    row_tokens.append("\n".join(buf).strip())
+                    i += 1
+                    continue
+                row_tokens.extend(_tokenize_cif_line(cur))
+                i += 1
+            rows: List[List[str]] = []
+            if n_cols > 0:
+                for r_start in range(0, (len(row_tokens) // n_cols) * n_cols, n_cols):
+                    rows.append(row_tokens[r_start : r_start + n_cols])
+            loops.append((headers, rows))
+            continue
+
+        if ln.startswith("_"):
+            toks = _tokenize_cif_line(ln)
+            key = toks[0].lower()
+            if len(toks) >= 2:
+                scalars[key] = toks[1]
+                i += 1
+            elif i + 1 < n_ln and not clean_lines[i + 1].startswith(("_", "loop_")):
+                t_next = _tokenize_cif_line(clean_lines[i + 1])
+                if t_next:
+                    scalars[key] = t_next[0]
+                i += 2
+            else:
+                i += 1
+            continue
+        i += 1
+
+    try:
+        a_len = _parse_cif_float(scalars["_cell_length_a"])
+        b_len = _parse_cif_float(scalars["_cell_length_b"])
+        c_len = _parse_cif_float(scalars["_cell_length_c"])
+    except KeyError as exc:
+        raise ValueError("CIF is missing required `_cell_length_a/b/c` tags.") from exc
+
+    alpha_deg = _parse_cif_float(scalars.get("_cell_angle_alpha", "90"))
+    beta_deg = _parse_cif_float(scalars.get("_cell_angle_beta", "90"))
+    gamma_deg = _parse_cif_float(scalars.get("_cell_angle_gamma", "90"))
+    lat_conv = _cell_lengths_angles_to_vectors_angstrom(a_len, b_len, c_len, alpha_deg, beta_deg, gamma_deg)
+
+    hm_symbol = (
+        scalars.get("_space_group_name_h-m_alt")
+        or scalars.get("_symmetry_space_group_name_h-m")
+        or "P 1"
+    ).strip()
+
+    # Extract symmetry operations & asymmetric atom sites from loops
+    symop_strings: List[str] = []
+    atom_headers: List[str] = []
+    atom_rows: List[List[str]] = []
+    for hdrs, rws in loops:
+        for sym_tag in ("_space_group_symop_operation_xyz", "_symmetry_equiv_pos_as_xyz"):
+            if sym_tag in hdrs:
+                c_idx = hdrs.index(sym_tag)
+                symop_strings.extend(r[c_idx] for r in rws if c_idx < len(r))
+        if "_atom_site_fract_x" in hdrs and "_atom_site_fract_y" in hdrs and "_atom_site_fract_z" in hdrs:
+            atom_headers = hdrs
+            atom_rows = rws
+
+    if not atom_rows:
+        raise ValueError("CIF contains no `_atom_site_fract_x/y/z` loop.")
+
+    if not symop_strings:
+        # Centering fallback from leading Hermann-Mauguin letter when explicit symops are omitted
+        lead = hm_symbol[0].upper() if hm_symbol else "P"
+        centering_ops = {
+            "P": ["x,y,z"],
+            "A": ["x,y,z", "x,y+1/2,z+1/2"],
+            "B": ["x,y,z", "x+1/2,y,z+1/2"],
+            "C": ["x,y,z", "x+1/2,y+1/2,z"],
+            "I": ["x,y,z", "x+1/2,y+1/2,z+1/2"],
+            "F": ["x,y,z", "x,y+1/2,z+1/2", "x+1/2,y,z+1/2", "x+1/2,y+1/2,z"],
+        }
+        symop_strings = centering_ops.get(lead, ["x,y,z"])
+
+    symops = [_parse_cif_symop_xyz(s) for s in symop_strings]
+
+    # Detect lattice centering translations {t : W == I_3}
+    pure_trans: List[np.ndarray] = []
+    for w_m, t_v in symops:
+        if float(np.max(np.abs(w_m - np.eye(3)))) <= 1.0e-9:
+            tw = t_v - np.floor(t_v + 1.0e-12)
+            tw[np.abs(tw - 1.0) <= 1.0e-9] = 0.0
+            if float(np.linalg.norm(tw)) > 1.0e-6:
+                pure_trans.append(tw)
+
+    def _has_trans(target: Tuple[float, float, float]) -> bool:
+        tgt = np.asarray(target, dtype=np.float64)
+        return any(float(np.linalg.norm(((pt - tgt + 0.5) % 1.0) - 0.5)) <= 1.0e-5 for pt in pure_trans)
+
+    detected_centering = "P"
+    prim_matrix = np.eye(3, dtype=np.float64)
+    if _has_trans((0.0, 0.5, 0.5)) and _has_trans((0.5, 0.0, 0.5)) and _has_trans((0.5, 0.5, 0.0)):
+        detected_centering = "F"
+        prim_matrix = np.array([[0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]], dtype=np.float64)
+    elif _has_trans((0.5, 0.5, 0.5)):
+        detected_centering = "I"
+        prim_matrix = np.array([[-0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, -0.5]], dtype=np.float64)
+    elif _has_trans((0.0, 0.5, 0.5)):
+        detected_centering = "A"
+        prim_matrix = np.array([[1.0, 0.0, 0.0], [0.0, 0.5, 0.5], [0.0, -0.5, 0.5]], dtype=np.float64)
+    elif _has_trans((0.5, 0.0, 0.5)):
+        detected_centering = "B"
+        prim_matrix = np.array([[0.5, 0.0, 0.5], [0.0, 1.0, 0.0], [-0.5, 0.0, 0.5]], dtype=np.float64)
+    elif _has_trans((0.5, 0.5, 0.0)):
+        detected_centering = "C"
+        prim_matrix = np.array([[0.5, 0.5, 0.0], [-0.5, 0.5, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    lat_target = (prim_matrix @ lat_conv) if (reduce_to_primitive and detected_centering != "P") else lat_conv
+    lat_target_inv = np.linalg.inv(lat_target)
+
+    col_lbl = atom_headers.index("_atom_site_label") if "_atom_site_label" in atom_headers else -1
+    col_sym = atom_headers.index("_atom_site_type_symbol") if "_atom_site_type_symbol" in atom_headers else col_lbl
+    col_fx = atom_headers.index("_atom_site_fract_x")
+    col_fy = atom_headers.index("_atom_site_fract_y")
+    col_fz = atom_headers.index("_atom_site_fract_z")
+    col_occ = atom_headers.index("_atom_site_occupancy") if "_atom_site_occupancy" in atom_headers else -1
+
+    sites_out: List[CrystalSite] = []
+    wyckoff_orbits: List[Dict[str, Any]] = []
+    partial_occupancy_warnings: List[str] = []
+
+    def _wrap01(f_vec: np.ndarray) -> np.ndarray:
+        w = f_vec - np.floor(f_vec)
+        w[np.abs(w - 1.0) <= 1.0e-11] = 0.0
+        w[np.abs(w) <= 1.0e-11] = 0.0
+        return w
+
+    for r_idx, row in enumerate(atom_rows):
+        raw_lbl = row[col_lbl] if col_lbl >= 0 else f"site_{r_idx + 1}"
+        raw_el = row[col_sym] if col_sym >= 0 else raw_lbl
+        elem = _strip_element_symbol(raw_el)
+        f_asym = np.array(
+            [_parse_cif_float(row[col_fx]), _parse_cif_float(row[col_fy]), _parse_cif_float(row[col_fz])],
+            dtype=np.float64,
+        )
+        occ = _parse_cif_float(row[col_occ]) if col_occ >= 0 else 1.0
+        if abs(occ - 1.0) > 1.0e-3:
+            partial_occupancy_warnings.append(
+                f"Wyckoff site {raw_lbl} ({elem}) has partial occupancy {occ:.4f} != 1.0."
+            )
+
+        orbit_indices: List[int] = []
+        for w_m, t_v in symops:
+            f_conv = _wrap01(w_m @ f_asym + t_v)
+            r_cart = f_conv @ lat_conv
+            f_tgt = _wrap01(r_cart @ lat_target_inv)
+            r_tgt = f_tgt @ lat_target
+
+            # Deduplicate against already generated sites under target lattice minimum image
+            is_dup = False
+            for existing in sites_out:
+                df = f_tgt - np.asarray(existing.frac_coords, dtype=np.float64)
+                df -= np.round(df)
+                d_ang = float(np.linalg.norm(df @ lat_target))
+                if d_ang <= float(symprec_angstrom):
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+
+            new_idx = len(sites_out)
+            sites_out.append(
+                CrystalSite(
+                    index=new_idx,
+                    label=raw_lbl,
+                    element=elem,
+                    frac_coords=(float(f_tgt[0]), float(f_tgt[1]), float(f_tgt[2])),
+                    cart_coords_angstrom=(float(r_tgt[0]), float(r_tgt[1]), float(r_tgt[2])),
+                    is_magnetic=(elem in mag_elems),
+                    spin_s=float(default_spin_s),
+                )
+            )
+            orbit_indices.append(new_idx)
+
+        if orbit_indices:
+            wyckoff_orbits.append(
+                {
+                    "wyckoff_label": raw_lbl,
+                    "element": elem,
+                    "multiplicity": len(orbit_indices),
+                    "representative_site_index": orbit_indices[0],
+                    "site_indices": orbit_indices,
+                    "asymmetric_frac_conv": f_asym.tolist(),
+                    "occupancy": occ,
+                }
+            )
+
+    # Compose compact empirical / unit-cell formula preserving element encounter order
+    elem_totals: Dict[str, int] = {}
+    for s in sites_out:
+        elem_totals[s.element] = elem_totals.get(s.element, 0) + 1
+    gcd_all = 0
+    for cnt in elem_totals.values():
+        gcd_all = math.gcd(gcd_all, cnt)
+    gcd_use = max(1, gcd_all)
+    empirical_formula = "".join(
+        f"{el}{(cnt // gcd_use) if (cnt // gcd_use) > 1 else ''}" for el, cnt in elem_totals.items()
+    )
+
+    return {
+        "structure": CrystalStructure(lat_target, sites_out, formula=empirical_formula),
+        "data_block": data_block_name,
+        "space_group_hm": hm_symbol,
+        "detected_centering": detected_centering,
+        "reduced_to_primitive": bool(reduce_to_primitive and detected_centering != "P"),
+        "primitive_transformation_matrix": (
+            prim_matrix.tolist() if (reduce_to_primitive and detected_centering != "P") else np.eye(3).tolist()
+        ),
+        "conventional_cell_parameters": {
+            "a_angstrom": a_len,
+            "b_angstrom": b_len,
+            "c_angstrom": c_len,
+            "alpha_deg": alpha_deg,
+            "beta_deg": beta_deg,
+            "gamma_deg": gamma_deg,
+        },
+        "formula_units_Z": gcd_use,
+        "wyckoff_orbits": wyckoff_orbits,
+        "num_symops": len(symops),
+        "warnings": partial_occupancy_warnings,
+    }
+
+
+def export_qe_pw_input(
+    structure: CrystalStructure,
+    *,
+    prefix: str = "equipoise_scf",
+    pseudo_dir: str = "./pseudo",
+    outdir: str = "./tmp",
+    pseudopotentials: Mapping[str, str] | None = None,
+    atomic_masses: Mapping[str, float] | None = None,
+    ecutwfc_ry: float = 65.0,
+    ecutrho_ry: float = 520.0,
+    kgrid: Tuple[int, int, int] = (6, 6, 2),
+    kshift: Tuple[int, int, int] = (0, 0, 0),
+    occupations: str = "smearing",
+    smearing: str = "mv",
+    degauss_ry: float = 0.01,
+    site_starting_magnetization: Mapping[int | str, float] | None = None,
+    hubbard_u_eV: Mapping[str, float] | None = None,
+    conv_thr: float = 1.0e-9,
+) -> str:
+    """
+    Exports a `CrystalStructure` (e.g. from `parse_cif_structure`) directly into a deterministic
+    Quantum ESPRESSO 7.x `pw.x` SCF input deck (`ibrav = 0`, `CELL_PARAMETERS (angstrom)`,
+    `ATOMIC_POSITIONS (crystal)`), automatically splitting magnetic sublattice species labels when
+    `site_starting_magnetization` assigns distinct signs/moments (by integer site index, Wyckoff
+    `site.label`, or element symbol, e.g. `{"Ni1": 0.5, "Ni2": -0.5}` or `{6: 0.5, 7: -0.5}`) to
+    different sites of the same element!
+    """
+    default_masses = {
+        "H": 1.008, "Li": 6.94, "B": 10.81, "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998,
+        "Na": 22.990, "Mg": 24.305, "Al": 26.982, "Si": 28.085, "P": 30.974, "S": 32.06, "Cl": 35.45,
+        "K": 39.098, "Ca": 40.078, "Ti": 47.867, "V": 50.942, "Cr": 51.996, "Mn": 54.938, "Fe": 55.845,
+        "Co": 58.933, "Ni": 58.693, "Cu": 63.546, "Zn": 65.38, "Ga": 69.723, "Ge": 72.630, "As": 74.922,
+        "Se": 78.971, "Br": 79.904, "Rb": 85.468, "Sr": 87.62, "Y": 88.906, "Zr": 91.224, "Nb": 92.906,
+        "Mo": 95.95, "Ru": 101.07, "Rh": 102.91, "Pd": 106.42, "Ag": 107.87, "Sn": 118.71, "Sb": 121.76,
+        "Te": 127.60, "I": 126.90, "Cs": 132.91, "Ba": 137.33, "La": 138.905, "Ce": 140.116, "Nd": 144.24,
+        "Gd": 157.25, "Dy": 162.50, "Ho": 164.93, "Er": 167.26, "Tm": 168.93, "Yb": 173.045, "Lu": 174.967,
+        "Hf": 178.49, "Ta": 180.95, "W": 183.84, "Re": 186.21, "Os": 190.23, "Ir": 192.22, "Pt": 195.08,
+        "Bi": 208.98,
+    }
+    pp_map = dict(pseudopotentials or {})
+    mass_map = {**default_masses, **dict(atomic_masses or {})}
+    mag_by_site: Dict[int, float] = {}
+    for k, v in (site_starting_magnetization or {}).items():
+        if isinstance(k, int) or (isinstance(k, str) and k.strip().isdigit()):
+            mag_by_site[int(k)] = float(v)
+        else:
+            k_str = str(k).strip()
+            matched_any = False
+            for s in structure.sites:
+                if s.label == k_str or s.element == k_str:
+                    mag_by_site[s.index] = float(v)
+                    matched_any = True
+            if not matched_any:
+                raise KeyError(f"No site index, Wyckoff label, or element matched {k!r} in CrystalStructure.")
+    has_spin = any(abs(v) > 1.0e-12 for v in mag_by_site.values())
+
+    # Assign QE species labels (splitting magnetic elements into e.g. Ni1, Ni2 if distinct starting_magnetization)
+    species_order: List[Tuple[str, str, float]] = []  # (qe_species_tag, element, start_mag)
+    site_species_tags: List[str] = []
+    seen_key_to_tag: Dict[Tuple[str, float], str] = {}
+    elem_variant_count: Dict[str, int] = {}
+
+    # Count distinct starting magnetizations per element first
+    distinct_mags_per_el: Dict[str, set[float]] = {}
+    for s in structure.sites:
+        m_v = round(mag_by_site.get(s.index, 0.0), 6)
+        distinct_mags_per_el.setdefault(s.element, set()).add(m_v)
+
+    for s in structure.sites:
+        m_v = round(mag_by_site.get(s.index, 0.0), 6)
+        key = (s.element, m_v)
+        if key not in seen_key_to_tag:
+            if len(distinct_mags_per_el[s.element]) == 1:
+                tag = s.element
+            else:
+                cnt = elem_variant_count.get(s.element, 0) + 1
+                elem_variant_count[s.element] = cnt
+                tag = f"{s.element}{cnt}"
+            seen_key_to_tag[key] = tag
+            species_order.append((tag, s.element, m_v))
+        site_species_tags.append(seen_key_to_tag[key])
+
+    lines_out = [
+        "&CONTROL",
+        "  calculation = 'scf'",
+        f"  prefix = '{prefix}'",
+        f"  outdir = '{outdir}'",
+        f"  pseudo_dir = '{pseudo_dir}'",
+        "  tprnfor = .true.",
+        "  tstress = .true.",
+        "/",
+        "&SYSTEM",
+        "  ibrav = 0",
+        f"  nat = {len(structure.sites)}",
+        f"  ntyp = {len(species_order)}",
+        f"  ecutwfc = {float(ecutwfc_ry):.2f}",
+        f"  ecutrho = {float(ecutrho_ry):.2f}",
+        f"  occupations = '{occupations}'",
+    ]
+    if occupations != "fixed":
+        lines_out.append(f"  smearing = '{smearing}'")
+        lines_out.append(f"  degauss = {float(degauss_ry):.4f}")
+    if has_spin:
+        lines_out.append("  nspin = 2")
+        for idx_sp, (_, _, m_v) in enumerate(species_order, start=1):
+            if abs(m_v) > 1.0e-12:
+                lines_out.append(f"  starting_magnetization({idx_sp}) = {m_v:.4f}")
+    lines_out.extend(
+        [
+            "/",
+            "&ELECTRONS",
+            f"  conv_thr = {float(conv_thr):.1e}",
+            "  mixing_beta = 0.35",
+            "/",
+            "ATOMIC_SPECIES",
+        ]
+    )
+    for tag, el, _ in species_order:
+        pp_file = pp_map.get(tag, pp_map.get(el, f"{el}.UPF"))
+        mass_v = mass_map.get(el, 1.0)
+        lines_out.append(f"  {tag:<4s} {mass_v:9.4f}  {pp_file}")
+
+    lines_out.append("CELL_PARAMETERS (angstrom)")
+    for r_i in range(3):
+        v = structure.lattice_vectors_angstrom[r_i]
+        lines_out.append(f"  {v[0]:16.10f} {v[1]:16.10f} {v[2]:16.10f}")
+
+    lines_out.append("ATOMIC_POSITIONS (crystal)")
+    for s, tag in zip(structure.sites, site_species_tags):
+        fc = s.frac_coords
+        lines_out.append(f"  {tag:<4s} {fc[0]:16.10f} {fc[1]:16.10f} {fc[2]:16.10f}")
+
+    lines_out.append("K_POINTS automatic")
+    lines_out.append(f"  {int(kgrid[0])} {int(kgrid[1])} {int(kgrid[2])}  {int(kshift[0])} {int(kshift[1])} {int(kshift[2])}")
+
+    if hubbard_u_eV:
+        lines_out.append("HUBBARD (ortho-atomic)")
+        for spec_key, u_val in hubbard_u_eV.items():
+            # Allow keys like "Ni-3d" (expanded across split species Ni1-3d, Ni2-3d!) or explicit "Ni1-3d"
+            if "-" in spec_key:
+                el_part, orb_part = spec_key.split("-", 1)
+                matched = [tag for tag, el, _ in species_order if tag == el_part or el == el_part]
+                for m_tag in matched:
+                    lines_out.append(f"  U {m_tag}-{orb_part} {float(u_val):.4f}")
+            else:
+                lines_out.append(f"  U {spec_key} {float(u_val):.4f}")
+    return "\n".join(lines_out) + "\n"
 
 
 def parse_qe_pw_structure(
@@ -1216,6 +1929,8 @@ def parse_qe_gipaw_output(
     site_g_tensors: Mapping[int, np.ndarray | float] | None = None,
     total_spin_S_per_magnetic_ion: float = 0.5,
     num_magnetic_ions_in_cell: int = 1,
+    include_core_relax: bool = True,
+    spin_projection_factor: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Parses official `qe-gipaw` Fortran stdout (`efg.f90`, `nmr_shift.f90`, `hyperfine.f90`,
@@ -1224,7 +1939,11 @@ def parse_qe_gipaw_output(
       2. `nmr`: `Atom N El ... Total sigma:` `3 x 3` NMR chemical shielding tensors (`ppm`) -> `NMRShieldingSiteData`,
       3. `hyperfine`: `----- total dipolar (symmetrized) -----` (`3 x 3` per atom) +
          `----- Fermi contact in MHz|Gauss|10^-4 cm^-1 -----` (`bare / GIPAW / core-relax / total`)
-         -> `HyperfineCouplingEntry` (`resolution="site_summed"`),
+         -> `HyperfineCouplingEntry` (`resolution="site_summed"`).
+         Set `include_core_relax=False` to take valence `bare + GIPAW` columns only (recommended on dense
+         solids where `qe-gipaw`'s experimental fixed `r_max = 5.0 Bohr` core-relaxation sphere overlaps
+         neighboring ions!), and `spin_projection_factor` (e.g. from `lande_spin_projection_factor`)
+         to project DFT spin moments onto `4f` `J`-multiplet moments,
       4. `g_tensor`: `Delta g - total` (or `Delta_g total (ppm)`) -> `g_e * I_3 + 10^-6 Delta_g`.
     """
     txt = _read_text_or_path(text_or_path)
@@ -1427,7 +2146,12 @@ def parse_qe_gipaw_output(
                     at_i = int(m_fc_row.group(2)) - 1
                     cols = [float(x) for x in m_fc_row.group(3).split()]
                     if cols:
-                        gipaw_fc_raw[at_i] = (el_s, float(cols[-1]), fc_unit)
+                        if (not include_core_relax) and len(cols) >= 4:
+                            # Columns: [bare, GIPAW, core-relax, total] -> take valence bare + GIPAW only!
+                            fc_pick = float(cols[0] + cols[1])
+                        else:
+                            fc_pick = float(cols[-1])
+                        gipaw_fc_raw[at_i] = (el_s, fc_pick, fc_unit)
                         seen_fc_rows = True
                         idx += 1
                         continue
@@ -1519,8 +2243,8 @@ def parse_qe_gipaw_output(
         el_s = el_fc or el_dip
         dip_scale = _hfi_unit_to_mhz_scale(last_hfi_unit if at_i not in gipaw_fc_raw else fc_u)
         fc_scale = _hfi_unit_to_mhz_scale(fc_u)
-        dip_mhz = dip_scale * dip_raw
-        fc_mhz = fc_scale * float(fc_raw)
+        dip_mhz = float(spin_projection_factor) * dip_scale * dip_raw
+        fc_mhz = float(spin_projection_factor) * fc_scale * float(fc_raw)
         tot_mhz = dip_mhz + fc_mhz * np.eye(3, dtype=np.float64)
         iso_sym = iso_map.get(at_i, el_s)
         try:
@@ -1557,6 +2281,8 @@ def parse_qe_gipaw_output(
             "total_spin_S_per_magnetic_ion": float(total_spin_S_per_magnetic_ion),
             "num_magnetic_ions_in_cell": int(num_magnetic_ions_in_cell),
             "hyperfine_output_unit": last_hfi_unit,
+            "include_core_relax": bool(include_core_relax),
+            "spin_projection_factor": float(spin_projection_factor),
         },
     }
 
@@ -1573,6 +2299,15 @@ def parse_tb2j_exchange(
     converting deterministically into Equipoise's quantum spin Hamiltonian convention:
 
         H_{Equipoise} = +\sum_{(u, v, R)} S_u^T J_{uv}(R) S_{v, R}   [meV].
+
+    Methodological scope (`TB2J` vs. 2-site Fock / Löwdin downfolding):
+      `TB2J` evaluates infinitesimal spin-rotation Green's-function perturbations (Liechtenstein-Katsnelson-
+      Antropov-Gubanov magnetic force theorem) around a **specific broken-symmetry collinear/non-collinear
+      DFT(+U) reference state**, whereas `AbInitioMaterialModel.derive_exchange_from_wannier` performs
+      **local many-body Fock / Löwdin strong-coupling superexchange projection** from paramagnetic Wannier
+      hoppings `t_{mn}(R)` + local `(U, J_H, \lambda_{SOC})`. Differences between the two reflect distinct
+      physical approximation regimes and reference states (itinerant/MFT vs. localized Mott superexchange),
+      not numerical implementation bugs.
 
     Convention guardrails:
       - `"tb2j_neg_unit_e"` (standard `TB2J` default `H = -\sum_{i \neq j} e_i^T J^{TB2J}_{ij} e_j`
@@ -2742,27 +3477,55 @@ def audit_abinitio_consistency(
                 "kubo_chi_tensor_max_diff_emu_per_mol": chi_err,
             }
 
-    # 2. Wannier orbital-gauge band invariance
-    if material.wannier is not None:
-        w = material.wannier
-        u_sites: Dict[int, np.ndarray] = {}
-        for s in material.structure.sites:
-            orbs = w.orbitals_on_site(s.index)
-            if len(orbs) >= 2:
-                z_mat = rng.normal(size=(len(orbs), len(orbs))) + 1j * rng.normal(size=(len(orbs), len(orbs)))
-                q_u, _ = np.linalg.qr(z_mat)
-                u_sites[s.index] = q_u
-        w_rot = w.apply_local_orbital_gauge(u_sites)
-        k_test = [[0.0, 0.0, 0.0], [0.25, 0.37, -0.19], [0.5, 0.5, 0.0]]
-        b0 = w.band_energies_meV(k_test)
-        b1 = w_rot.band_energies_meV(k_test)
-        band_err = float(np.max(np.abs(b0 - b1)))
-        ok_w = band_err < 1.0e-10
-        all_ok = all_ok and ok_w
-        checks["wannier_orbital_gauge_invariance"] = {
-            "passed": ok_w,
-            "max_band_dispersion_diff_meV": band_err,
-        }
+        # 2. Wannier orbital-gauge band invariance + 4-index U_{mnpq} vs Kanamori projection audit
+        if material.wannier is not None:
+            w = material.wannier
+            u_sites: Dict[int, np.ndarray] = {}
+            four_idx_spec_err = 0.0
+            orth_kan_res = 0.0
+            complex_kan_res = 0.0
+            for s in material.structure.sites:
+                orbs = w.orbitals_on_site(s.index)
+                n_o = len(orbs)
+                if n_o >= 2:
+                    z_mat = rng.normal(size=(n_o, n_o)) + 1j * rng.normal(size=(n_o, n_o))
+                    q_u, _ = np.linalg.qr(z_mat)
+                    u_sites[s.index] = q_u
+
+                    # Audit full 4-index Coulomb U(N_orb) covariance vs real-orthogonal O(N_orb) Kanamori closure!
+                    u_val = float(material.interactions_meV.get("U_meV", 4000.0))
+                    jh_val = float(material.interactions_meV.get("J_hund_meV", 400.0))
+                    u4_0 = build_kanamori_four_index_tensor(n_o, u_val, jh_val)
+                    h1_0 = w.onsite_block_meV(s.index, shift_fermi=False)
+                    h1_rot = q_u.conj().T @ h1_0 @ q_u
+                    u4_complex = rotate_four_index_coulomb_tensor(u4_0, q_u)
+                    ev0 = two_particle_coulomb_spectrum_meV(h1_0, u4_0)
+                    ev1 = two_particle_coulomb_spectrum_meV(h1_rot, u4_complex)
+                    four_idx_spec_err = max(four_idx_spec_err, float(np.max(np.abs(ev0 - ev1))))
+                    complex_kan_res = max(
+                        complex_kan_res, float(project_four_index_to_kanamori(u4_complex)["non_kanamori_residual_meV"])
+                    )
+                    q_orth, _ = np.linalg.qr(rng.normal(size=(n_o, n_o)))
+                    u4_orth = rotate_four_index_coulomb_tensor(u4_0, q_orth)
+                    orth_kan_res = max(
+                        orth_kan_res, float(project_four_index_to_kanamori(u4_orth)["non_kanamori_residual_meV"])
+                    )
+
+            w_rot = w.apply_local_orbital_gauge(u_sites)
+            k_test = [[0.0, 0.0, 0.0], [0.25, 0.37, -0.19], [0.5, 0.5, 0.0]]
+            b0 = w.band_energies_meV(k_test)
+            b1 = w_rot.band_energies_meV(k_test)
+            band_err = float(np.max(np.abs(b0 - b1)))
+            ok_w = band_err < 1.0e-10 and four_idx_spec_err < 1.0e-9 and orth_kan_res < 1.0e-9
+            all_ok = all_ok and ok_w
+            checks["wannier_orbital_gauge_invariance"] = {
+                "passed": ok_w,
+                "scope": "1body_U_N_and_4index_coulomb_U_N_with_O_N_kanamori_closure",
+                "max_band_dispersion_diff_meV": band_err,
+                "four_index_two_particle_spectrum_diff_meV": four_idx_spec_err,
+                "real_orthogonal_O_N_kanamori_residual_meV": orth_kan_res,
+                "complex_U_N_non_kanamori_projection_residual_meV": complex_kan_res,
+            }
 
     # 3. EFG & PAS Hamiltonian equivalence
     if material.efg_sites:

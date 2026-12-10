@@ -13,9 +13,9 @@
 | :--- | :--- |
 | **Agentic Validation & Guardrails** | Previews exact operator conventions (`analyze_model`), checks polynomial-time Pauli commutators ($\lVert [H, W_p] \rVert_{\mathrm{HS}}$, $\lVert [H, \mathbf{S}_{\mathrm{tot}}] \rVert_{\mathrm{HS}}$, Klein duality), deterministically refuses invalid solver calls (`SolverRefusalError`), and issues `ValidationCertificate` records (`provisional == False` only upon completion). |
 | **`UnitaryFrame` & `FrameBenchmark`** | Separates exact unitary basis transformations (`StageKind.EXACT_UNITARY`: `CliffordFrame`, Fermionic `GaussianOrbitalFrame`, `CompositeFrame` with `SpectrumInvarianceCertificate`) from projections, benchmarking candidate frames at **both equal $\chi$ and equal wall-clock time** to reject `entanglement_only_trap` cases. |
-| **Sector-Resolved Thermodynamics, Dynamics & DMFT** | Decomposes verified conserved symmetries ($\lVert [H, P_q] \rVert = 0$: spin $U(1)_{S^z}$, Kitaev $\mathbb{Z}_2$ flux, fermionic $(N_\uparrow, N_\downarrow)$ & $U(1)_N$, Kondo $(N_c, 2 S_{\mathrm{tot}}^z)$) for `log-sum-exp` $Z = \sum_q Z_q$, selection-rule $S_{AB}(\omega; T)$, finite-$T$ Green's functions $G(i\omega_n; T)$, finite-$T$ Anderson impurity, single-band ED-DMFT, and normal-state 2-site Bilayer Rung CDMFT. |
+| **Sector-Resolved & Automatic Irrep Reduction (`SymmetryReducedSolver`)** | Decomposes verified conserved symmetries ($\lVert [H, P_q] \rVert = 0$: spin $U(1)_{S^z}$, tilted $U(1)_{\hat{\mathbf{n}}}$ with $[P_q, U_g] = 0$ stabilizer audit, highest-weight Wigner–Eckart $SU(2)$, Bravais translations, factor-system-audited coupled spin-space irreps $J_{g(i)g(j)} = R_g J_{ij} R_g^T$, term-wise GF(2) Kitaev $\mathbb{Z}_2$ flux, fermionic $(N_\uparrow, N_\downarrow)$ & Kondo $(N_c, 2 S_{\mathrm{tot}}^z)$) for `log-sum-exp` $Z = \sum_q Z_q$, selection-rule $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, INS, Moriya $1/T_1$, finite-$T$ $G(i\omega_n; T)$, and ED-DMFT / 2-site Bilayer Rung CDMFT. |
 | **`EffectiveModel` & Empirical `LimitCertificate`** | Audits non-exact subspace reductions (`StageKind.SUBSPACE_PROJECTION`) with operator pullback dictionaries and **measured small-cluster exact-ED residuals**, paired with per-ion normalized CPT/RPA (`cluster_perturbation_susceptibility`) and 2nd-order Schrieffer–Wolff residual projection. |
-| **Microscopic-to-Observable & Ab Initio (`QE`/`Wannier90`/`GIPAW`) Pipeline** | Connects Quantum ESPRESSO `pw.x`, Wannier90 `_hr.dat` ($t_{mn}(\mathbf{R})$), QE-GIPAW ($V_n^{\mathrm{EFG}} \to C_Q, \nu_Q, \eta_Q$; shielding $\boldsymbol{\sigma}_n \to K_{\mathrm{chem}}$; $3\times 3$ hyperfine $A_{ni}$), `TB2J`, $4f^n$ Stevens / $3d\text{–}5d$ Fock CEF+SOC single-ion ED, and 2-site Löwdin $J_{ij} \in \mathbb{R}^{3\times 3}$ (`9 = 1 + 5 + 3`, local $R_i \in SO(3)$ frames) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR (`AbInitioMaterialModel`). |
+| **Microscopic-to-Observable & Ab Initio (`CIF`/`QE`/`Wannier90`/`GIPAW`) Pipeline** | Connects crystallographic `.cif` (`parse_cif_structure`, primitive reduction preserving crystal axes, `export_qe_pw_input`), Quantum ESPRESSO `pw.x`, Wannier90 `_hr.dat` ($t_{mn}(\mathbf{R})$ & 4-index $U_{mnpq}$ gauge tools), QE-GIPAW ($V_n^{\mathrm{EFG}} \to C_Q, \nu_Q, \eta_Q$; shielding $\boldsymbol{\sigma}_n \to K_{\mathrm{chem}}$; $3\times 3$ hyperfine $A_{ni}$ with `include_core_relax`), `TB2J`, $4f^n$ Stevens / $3d\text{–}5d$ Fock CEF+SOC single-ion ED, and 2-site Löwdin $J_{ij} \in \mathbb{R}^{3\times 3}$ (`9 = 1 + 5 + 3`, local $R_i \in SO(3)$ frames) directly to $[H, \mathcal{M}_\alpha] \neq 0$-safe Kubo $\chi_{\alpha\beta}(T)$, full $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, 118-isotope IUPAC $\Xi$ NMR/NQR ($K(T)$, tensorial Moriya $1/T_1$), ESR, and ODMR (`AbInitioMaterialModel`). |
 
 ## Supported Model Families (20 Registered Families + CEF & Impurity/DMFT)
 
@@ -72,6 +72,7 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | :--- | :--- | :--- |
 | Pure 2D/3D Kitaev ($\lVert [H, W_p] \rVert = 0$, `P <= 864`) | `thermodynamics_majorana_qmc` / `free_majorana` | Refuses $[H, W_p] \neq 0$ (`SolverRefusalError`); 10-bin Jackknife MC errors. |
 | Conserved spin $U(1)_{S^z}$, Kitaev flux, fermion $(N_\uparrow, N_\downarrow), U(1)_N$, Kondo $(N_c, 2 S^z)$ | `SectorResolvedThermalSolver` (`.solve`, `.solve_fermionic_greens`) | Refuses $\lVert [H, P_q] \rVert > 0$ (`SectorConservationError`); separates `exact_sector_lehmann` (`is_exact=True`) from stochastic `sector_ftlm` (`is_exact=False`). |
+| Automatic Hamiltonian symmetry discovery & irrep block reduction (`SU(2)`, tilted `U(1)_n`, translations, coupled spin-space point groups) | `SymmetryReducedSolver` (`discover_symmetries`, `build_irrep_decomposition`, `verify_symmetry_reduction_against_unreduced`) | Audits `[P_q, U_g] = 0` fixed-$M$ stabilizers, projective ray factors (deterministic cyclic fallback), & $\sum g_b \dim H_b = D_{\mathrm{Hilbert}}$; single-channel Wigner–Eckart $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, INS & Moriya $1/T_1$ with separate $R_{\mathrm{dim}}$ and $R_{\mathrm{time}}$ reporting. |
 | Frustrated small clusters (`P <= 18`, Spin-1 `L <= 9`, $d_{\mathrm{keep}}^N \le 65{,}536$) | `run_ftlm_thermodynamics` / `exact_lehmann_dynamical_spin_correlations` | Imaginary-time Kubo $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$ avoids false $1/T$ equal-time variance divergence when $[H, \mathcal{M}_\alpha] \neq 0$. |
 | 1D chains, width-2/3 2D cylinders (`P = 20..32+`), & multi-level CEF ($d_{\mathrm{keep}}^N > 65{,}536$) | `run_purification_thermodynamics` (intermediate/high $T$) or `run_metts_thermodynamics` (low $T$) | Purification has zero MC sampling noise (with deterministic SVD/Trotter/TDVP errors); METTS uses runtime-verified MUB / orthonormal collapse + CRN Kubo $\chi_{\alpha\beta}$ with block-Jackknife errors. |
 | Real-time $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & tensorial Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel ancilla-backwards TFD $\mathcal{L} = H \otimes I - I \otimes H^*$ (3 trajectories/source, strict `chi_dyn` cap; finite-$(t_{\max}, \eta)$ windowing). |
@@ -88,10 +89,10 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 
 ## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
 
-Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **13 canonical domain suites** in one command (~9 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **14 canonical domain suites** in one command (~10 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
 
 ```bash
-# 1. Run all 13 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio)
+# 1. Run all 14 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry)
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
@@ -115,6 +116,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `thermal_hall` (`thermal_hall_and_bec_qcp`) | Kagome+DM Berry curvature, isolated SS dimer, open-cluster $\kappa_{xy}$, & $\mathrm{YbCl_3}$ BEC-QCP | Colpa Symplectic $c_2$ Wilson Loop $\leftrightarrow$ 1-Magnon Spin-Flip Bloch; Triplon BdG $\leftrightarrow$ 16-State 4-Spin ED; Lehmann Kubo $+ 2M_E^z/T$ Ward Identity; Maxwell $(\partial M/\partial T)_H = (\partial S/\partial H)_T$ | $1.5 \times 10^{-12}$ |
 | `disorder` (`disorder_sdrg_stretched_nmr`) | Inhomogeneous 4-spin XXZ gap, quenched-disorder NMR $\langle K \rangle$, & $\beta = 1/2$ recovery | Log-Variable Dasgupta–Ma SDRG $\leftrightarrow$ 4-Spin ED; Site-Resolved vs Bulk $\chi_{zz}$ & First-Moment Knight-Shift Sum Rule; Pollak–Johnston Laplace Identity $\langle T_1 \rangle = 2 T_1^*$ | $3.4 \times 10^{-7}$ |
 | `abinitio` (`abinitio_wannier_gipaw_covariance`) | Wannier90 `_hr.dat` $t_{mn}(\mathbf{R}) \to J_{ij}$, local $SO(3)^N$ frames, & GIPAW EFG NMR | 2-Site Löwdin $3\times 3$ $J_{ij}$ $\leftrightarrow$ Rau–Lee–Kee; Global vs Random Site-Rotated $SO(3)^N$ $E_0(\mathbf{B}), \chi_{\alpha\beta}(T)$; Wannier $U(N_{\mathrm{orb}})$ Gauge; Cartesian `nu_Q_tensor` $\leftrightarrow$ PAS $H_Q$ | $3.2 \times 10^{-5}$ ($< 10^{-14}$ exact covariances) |
+| `symmetry` (`automatic_symmetry_reduction`) | $SU(2)$ ring, tilted-axis $U(1)_{\hat{\mathbf{n}}}$+DM, & `[111]`-field $J$-$K$-$\Gamma$ $3\times 3$ $S(\mathbf{q}, \omega; T)$ & $1/T_1$ | Wigner–Eckart Highest-Weight $(S, \mathbf{k}, G_{\mathbf{k}})$ Irreps & Tilted $U(1)_{\hat{\mathbf{n}}}$ / Coupled $C_{3v}$ Spin-Space Irreps $\leftrightarrow$ Unreduced Full-$2^N$ Spectrum, Kubo $\chi_{\alpha\beta}(T)$ & Lehmann $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ | $1.4 \times 10^{-13}$ |
 
 ## Representative Benchmarks
 
@@ -147,8 +149,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. One-call 13-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 13/13 multi-representation checks
+# 1. One-call 14-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 14/14 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
@@ -182,6 +184,10 @@ g_maple = eq.CrystalSpinGraph.maple_leaf_2d(2, 1, J_dimer=2.5, J_tri=1.0, J_hex=
 assert abs(eq.run_experiment(g_maple.to_spec(), solver="ed")["observables"]["energy_per_spin"] - (-0.375 * 2.5)) < 1e-11
 fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.5, U_b=4.5, U_interorb=None, kanamori_J_H=0.5)
 res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
+
+# 6. Automatic Hamiltonian symmetry discovery & Wigner-Eckart / spin-space irrep solver (157x dim compression on Bernu-12)
+sym = eq.SymmetryReducedSolver(sp_tri)
+th_sym = sym.solve_thermodynamics([5.0, 20.0], method="exact_irrep_lehmann")
 ```
 
 ## CLI & Agentic MCP Server (`Snapshot` CoW Telemetry)
@@ -206,6 +212,7 @@ Detailed derivations and validations are provided in [`docs/physics_validation.m
 - **Fluctuation–Dissipation tensor convention**: For $S_{\alpha\beta}(\mathbf{q}, \omega) = \int dt\,e^{i\omega t}\langle \delta\mathcal{M}_\alpha(\mathbf{q}, t)\delta\mathcal{M}_\beta(-\mathbf{q}, 0)\rangle_T$, KMS detailed balance is $S_{\beta\alpha}(-\mathbf{q}, -\omega) = e^{-\beta\hbar\omega} S_{\alpha\beta}(\mathbf{q}, +\omega)$ and the dissipative susceptibility tensor is $\chi''_{\alpha\beta}(\mathbf{q}, \omega) = \frac{1}{2\hbar}[S_{\alpha\beta}(\mathbf{q}, +\omega) - S_{\beta\alpha}(-\mathbf{q}, -\omega)] = \frac{1 - e^{-\beta\hbar\omega}}{2\hbar} S_{\alpha\beta}(\mathbf{q}, \omega)$ (`chi_imag_tensor` is stored in $\hbar = 1$ energy units `meV^-1`).
 - **METTS collapse bases & Purification systematics**: Complete $d + 1$ MUBs are used for prime/prime-power $d$ ($d = 2, 4$, odd primes); for composite $d \ge 6$, candidate bases are verified for $\lvert \langle b_i \vert b'_j \rangle \rvert^2 = 1/d$ at runtime with orthonormal fallback $(I_d, F_d)$. Low-$T$ bond scaling $\chi_{\mathrm{METTS}} \sim \chi_{\mathrm{GS}}$ vs. $\chi_{\mathrm{Purification}} \sim \chi_{\mathrm{GS}}^2$ is a typical non-degenerate heuristic trend rather than a general complexity guarantee. Purification eliminates Monte Carlo sampling noise while retaining deterministic SVD truncation and Trotter/TDVP discretization errors.
 - **Variational $H^2$ variance, `TV = 0` targets & empirical `LimitCertificate`**: $\sigma_H^2$ evaluates $\langle H^2 \rangle - \langle H \rangle^2$ without additional MPO approximation on the **given variational MPS**. `LimitCertificate` provides an **empirical convergence audit** over tested finite cluster sizes and parameter grids rather than a mathematical convergence proof. Each `TV = 0` guarantee applies to its specific discrete target measure (see [Section 1 of `docs/physics_validation.md`](./docs/physics_validation.md#1-architecture-exact-sampling-tv--0-target-distributions--unitaryframe)); Monte Carlo estimators of thermal averages and $M_2$ retain finite-sample statistical uncertainties.
+- **Wannier 4-index $U_{mnpq}$ vs $O(N_{\mathrm{orb}})$ Kanamori, `TB2J` vs Löwdin, & `ValidationCertificate` scope**: Under general complex Wannier orbital gauge transformations $W \in U(N_{\mathrm{orb}})$, exact many-body spectrum invariance requires co-rotating $(H_1, U_{mnpq})$ (`rotate_four_index_coulomb_tensor`); the 3-parameter real Kanamori form is closed only under real orthogonal $O(N_{\mathrm{orb}})$ rotations (`project_four_index_to_kanamori`). `parse_tb2j_exchange` ingests magnetic-force-theorem Green's-function exchange around a reference state (distinct from strong-coupling 2-site Fock/Löwdin `derive_exchange_from_wannier`). Finally, `ValidationCertificate` records mathematical/numerical consistency **within the specified model Hamiltonian and declared representation scope** rather than guaranteeing agreement with an arbitrary real material outside the model's assumptions.
 
 ## Documentation, Origin & License
 

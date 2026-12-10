@@ -457,6 +457,160 @@ class TestAbInitioMaterialBridge(unittest.TestCase):
         a_mhz_g = p_g["hyperfine_entries"][0].spin_hyperfine_matrix_MHz("35Cl", g_tensor=2.0)
         self.assertAlmostEqual(float(a_mhz_g[0, 0]), 6.0 * (eq.FREE_ELECTRON_G * 13.996244936 * 1.0e-4 * 1.0e3), delta=1.0e-3)
 
+        # 6. `include_core_relax=False` excludes fixed-5-Bohr core-relax overlap column (`bare + GIPAW` only)
+        # and `spin_projection_factor` rescales rare-earth Lande `(g_J - 1) / (g_J * S_DFT)` cleanly
+        p_nocr = eq.parse_qe_gipaw_output(
+            gipaw_fortran_stdout,
+            site_isotopes={1: "35Cl"},
+            include_core_relax=False,
+            spin_projection_factor=0.25,
+        )
+        cl_nocr = {h.nucleus_index: h for h in p_nocr["hyperfine_entries"]}[1]
+        # For Cl 2 above: bare (9.1) + GIPAW (4.2) = 13.3 MHz (vs total 12.5 MHz with core-relax -0.8), scaled by 0.25
+        expected_nocr_mhz = 0.25 * (
+            13.3 * np.eye(3)
+            + np.array([[1.7, 1.1, 0.0], [1.1, 1.3, 0.0], [0.0, 0.0, -3.0]], dtype=np.float64)
+        )
+        np.testing.assert_allclose(
+            cl_nocr.spin_hyperfine_matrix_MHz("35Cl", g_tensor=2.0),
+            expected_nocr_mhz,
+            atol=1.0e-11,
+        )
+
+    def test_cif_importer_centering_primitive_reduction_and_qe_pw_exporter(self) -> None:
+        # 1. Polar orthorhombic A-centered (A m 2 m) synthetic bilayer oxide CIF (conventional Z=2 -> primitive Z=1)
+        cif_am2m = """
+data_synthetic_bilayer_am2m
+_cell_length_a    5.4000(3)
+_cell_length_b    5.4500(3)
+_cell_length_c    20.5000(8)
+_cell_angle_alpha 90
+_cell_angle_beta  90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'A m 2 m'
+loop_
+_space_group_symop_operation_xyz
+  'x, y, z'
+  '-x, y, -z'
+  '-x, y, z'
+  'x, y, -z'
+  'x, y+1/2, z+1/2'
+  '-x, y+1/2, -z+1/2'
+  '-x, y+1/2, z+1/2'
+  'x, y+1/2, -z+1/2'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+  La1  La3+  0.00000  0.25000  0.50000  1.0
+  M1   Ni2+  0.00000  0.25100  0.09600  1.0
+  M2   Ni2+  0.50000  0.24900  0.40400  1.0
+  O1   O2-   0.25000  0.00200  0.09500  1.0
+  O2   O2-   0.00000  0.24500  0.00000  0.98
+"""
+        conv = eq.parse_cif_structure(cif_am2m, magnetic_elements=["Ni"], reduce_to_primitive=False)
+        prim = eq.parse_cif_structure(cif_am2m, magnetic_elements=["Ni"], reduce_to_primitive=True)
+        self.assertEqual(conv["detected_centering"], "A")
+        self.assertFalse(conv["reduced_to_primitive"])
+        self.assertTrue(prim["reduced_to_primitive"])
+        # Conventional volume is 2x primitive volume, and global x || a axis is preserved unrotated!
+        self.assertEqual(len(conv["structure"].sites), 2 * len(prim["structure"].sites))
+        self.assertAlmostEqual(
+            conv["structure"].volume_angstrom3,
+            2.0 * prim["structure"].volume_angstrom3,
+            places=8,
+        )
+        np.testing.assert_allclose(prim["structure"].lattice_vectors_angstrom[0], [5.4, 0.0, 0.0], atol=1.0e-12)
+        self.assertEqual(len(prim["warnings"]), 1)  # O2 occupancy 0.98 warning
+
+        # Export QE pw.x input with sublattice-split starting magnetization + Hubbard U and round-trip parse
+        qe_in = eq.export_qe_pw_input(
+            prim["structure"],
+            prefix="am2m_test",
+            pseudopotentials={"La": "La.UPF", "Ni": "Ni.UPF", "O": "O.UPF"},
+            site_starting_magnetization={"M1": 0.5, "M2": -0.5},
+            hubbard_u_eV={"Ni-3d": 3.5},
+            kgrid=(6, 6, 2),
+        )
+        self.assertIn("nspin = 2", qe_in)
+        self.assertIn("U Ni1-3d 3.5000", qe_in)
+        self.assertIn("U Ni2-3d 3.5000", qe_in)
+        rt = eq.parse_qe_pw_structure(qe_in, magnetic_elements=["Ni"])
+        self.assertEqual(len(rt["structure"].sites), len(prim["structure"].sites))
+        np.testing.assert_allclose(
+            rt["structure"].lattice_vectors_angstrom,
+            prim["structure"].lattice_vectors_angstrom,
+            atol=1.0e-8,
+        )
+
+        # 2. Monoclinic C-centered (C 2/m) halide CIF reduction check
+        cif_c2m = """
+data_monoclinic_c2m
+_cell_length_a    6.530
+_cell_length_b    11.330
+_cell_length_c    6.530
+_cell_angle_alpha 90
+_cell_angle_beta  110.4
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'C 2/m'
+loop_
+_symmetry_equiv_pos_as_xyz
+  'x, y, z'
+  '-x, y, -z'
+  '-x, -y, -z'
+  'x, -y, z'
+  'x+1/2, y+1/2, z'
+  '-x+1/2, y+1/2, -z'
+  '-x+1/2, -y+1/2, -z'
+  'x+1/2, -y+1/2, z'
+loop_
+_atom_site_label
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+  Yb1  0.0000  0.1667  0.0000
+  Cl1  0.2520  0.3240  0.2360
+  Cl2  0.2380  0.0000  0.2280
+"""
+        c2m_conv = eq.parse_cif_structure(cif_c2m, magnetic_elements=["Yb"], reduce_to_primitive=False)
+        c2m_prim = eq.parse_cif_structure(cif_c2m, magnetic_elements=["Yb"], reduce_to_primitive=True)
+        self.assertEqual(c2m_prim["detected_centering"], "C")
+        self.assertEqual(len(c2m_conv["structure"].sites), 16)
+        self.assertEqual(len(c2m_prim["structure"].sites), 8)
+        self.assertEqual(c2m_prim["structure"].formula, "YbCl3")
+
+    def test_four_index_wannier_coulomb_gauge_invariance_and_lande_projection(self) -> None:
+        u4 = eq.build_kanamori_four_index_tensor(3, 3200.0, 480.0)
+        h1 = np.diag([0.0, 95.0, 210.0]).astype(np.complex128)
+        rng = np.random.default_rng(31)
+
+        # Complex U(3) Wannier gauge change preserves exact 2-particle Fock spectrum when (H_1, U_{mnpq}) co-rotate,
+        # while breaking restricted 3-parameter real Kanamori closure!
+        q_u, _ = np.linalg.qr(rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)))
+        q_o, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        u4_u = eq.rotate_four_index_coulomb_tensor(u4, q_u)
+        u4_o = eq.rotate_four_index_coulomb_tensor(u4, q_o)
+
+        spec_orig = eq.two_particle_coulomb_spectrum_meV(h1, u4)
+        spec_rot_u = eq.two_particle_coulomb_spectrum_meV(q_u.conj().T @ h1 @ q_u, u4_u)
+        np.testing.assert_allclose(spec_orig, spec_rot_u, atol=1.0e-10)
+
+        proj_o = eq.project_four_index_to_kanamori(u4_o)
+        proj_u = eq.project_four_index_to_kanamori(u4_u)
+        self.assertTrue(proj_o["exact_kanamori_closed"])
+        self.assertLess(proj_o["non_kanamori_residual_meV"], 1.0e-10)
+        self.assertFalse(proj_u["exact_kanamori_closed"])
+        self.assertGreater(proj_u["non_kanamori_residual_meV"], 100.0)
+
+        # Yb3+ (^2F_{7/2}: L=3, S=1/2, J=7/2) Lande g_J = 8/7 and spin projection (g_J - 1)/g_J = +1/8
+        yb_proj = eq.lande_spin_projection_factor(3, 0.5, 3.5)
+        self.assertAlmostEqual(yb_proj["g_J"], 8.0 / 7.0, places=12)
+        self.assertAlmostEqual(yb_proj["spin_per_muB_J_factor"], 0.125, places=12)
+        self.assertAlmostEqual(yb_proj["dft_spin_to_J_moment_scale"], 0.25, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()
