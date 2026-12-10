@@ -23,6 +23,7 @@
 #include "kitaev_eigen.hpp"
 #include "kondo_eigen.hpp"
 #include "multilayer_hubbard_eigen.hpp"
+#include "plateaus_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "thermo_eigen.hpp"
@@ -3588,5 +3589,80 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("n_steps"),
         py::arg("chi_max"),
         py::arg("evolver")
+    );
+
+    m.def(
+        "u1_sz_sector_lanczos",
+        [](int n_active,
+           int n_down,
+           const std::vector<double>& hz_act,
+           const std::vector<std::tuple<int, int, double, double, double>>& bond_tuples,
+           int k_lowest,
+           int max_iter,
+           double tol,
+           uint64_t seed,
+           bool compute_local_sz,
+           bool compute_szz,
+           bool compute_variance,
+           int64_t full_reorth_max_dim) -> py::dict {
+            std::vector<equipoise::U1SzBondInputCpp> bonds;
+            bonds.reserve(bond_tuples.size());
+            for (const auto& bt : bond_tuples) {
+                bonds.push_back({
+                    std::get<0>(bt),
+                    std::get<1>(bt),
+                    std::get<2>(bt),
+                    std::get<3>(bt),
+                    std::get<4>(bt),
+                });
+            }
+            equipoise::U1SzSectorResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::u1_sz_sector_lanczos_cpp(
+                    n_active,
+                    n_down,
+                    hz_act,
+                    bonds,
+                    k_lowest,
+                    max_iter,
+                    tol,
+                    seed,
+                    compute_local_sz,
+                    compute_szz,
+                    compute_variance,
+                    full_reorth_max_dim
+                );
+            }
+            py::dict out;
+            out["n_active"] = res.n_active;
+            out["n_down"] = res.n_down;
+            out["two_sz"] = res.two_sz;
+            out["sector_dimension"] = res.sector_dimension;
+            out["lanczos_iterations"] = res.lanczos_iterations;
+            out["used_three_term_mode"] = res.used_three_term_mode;
+            out["energy"] = res.energy;
+            out["energy_variance"] = res.energy_variance;
+            out["lowest_eigenvalues"] = res.lowest_eigenvalues;
+            out["local_sz_active"] = res.has_local_sz ? py::cast(res.local_sz_active) : py::none();
+            out["szz_matrix_active"] = res.has_szz_matrix ? py::cast(res.szz_matrix_active) : py::none();
+            out["elapsed_s"] = res.elapsed_s;
+            out["backend"] = res.used_three_term_mode
+                                 ? "cpp20_eigen_bipartite_u1_sz_3term_lanczos"
+                                 : "cpp20_eigen_bipartite_u1_sz_reorth_lanczos";
+            return out;
+        },
+        py::arg("n_active"),
+        py::arg("n_down"),
+        py::arg("hz_act"),
+        py::arg("bonds"),
+        py::arg("k_lowest") = 1,
+        py::arg("max_iter") = 180,
+        py::arg("tol") = 1.0e-12,
+        py::arg("seed") = 42,
+        py::arg("compute_local_sz") = true,
+        py::arg("compute_szz") = false,
+        py::arg("compute_variance") = true,
+        py::arg("full_reorth_max_dim") = 65536
     );
 }

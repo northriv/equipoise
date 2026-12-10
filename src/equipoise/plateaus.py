@@ -57,6 +57,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import combinations
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
@@ -69,8 +70,32 @@ from .resonance import NMRProbe
 from .stm import scoped_solver_run, stm_check_stopped
 from .units import KB_MEV_PER_K, MUB_MEV_PER_T, energy_to_mev
 
+try:
+    import equipoise_cpp as _cpp  # type: ignore[import-not-found]
 
-MAX_PLATEAU_SECTOR_ED_DIM = 750_000
+    HAS_PLATEAU_CPP = hasattr(_cpp, "u1_sz_sector_lanczos")
+except Exception:  # pragma: no cover
+    _cpp = None
+    HAS_PLATEAU_CPP = False
+
+
+MAX_PLATEAU_SECTOR_ED_DIM_PYTHON = 750_000
+MAX_PLATEAU_SECTOR_ED_DIM_CPP = 35_000_000
+MAX_PLATEAU_SECTOR_ED_DIM = MAX_PLATEAU_SECTOR_ED_DIM_PYTHON
+
+KAGOME_36_PRESETS = ("kagome_36", "tilted_36", "leung_36", "pw_36")
+
+
+def _can_use_plateau_cpp() -> bool:
+    return bool(HAS_PLATEAU_CPP and os.environ.get("EQUIPOISE_PURE_PYTHON") != "1")
+
+
+def _resolve_max_sector_dim(max_sector_dim: int | None, *, use_cpp: bool = True) -> int:
+    if max_sector_dim is not None:
+        return int(max_sector_dim)
+    if use_cpp and _can_use_plateau_cpp():
+        return MAX_PLATEAU_SECTOR_ED_DIM_CPP
+    return MAX_PLATEAU_SECTOR_ED_DIM_PYTHON
 
 
 # ============================================================================
@@ -178,6 +203,7 @@ class FrustratedSpin2DModel:
             self.bonds,
             self.dimer_pairs,
             self.hexagon_loops,
+            self.hexagon_loop_colors,
             self.has_periodic_wrap_multiedges,
             self.geometry_tag,
         ) = self._build_geometry()
@@ -215,6 +241,20 @@ class FrustratedSpin2DModel:
             and abs(float(self.eff_field[1])) <= 1.0e-14
         )
 
+    @property
+    def has_short_periodic_wrap(self) -> bool:
+        """
+        True when periodic wrap length is `< 3` Bravais cells on triangular/kagome (or produces
+        multi-edges). On `3x2` Kagome (`l2 = 2`), 6-site hexagons wrap around the short periodic
+        axis and touch themselves, shifting the localized-magnon crystal from `7/9` to `2/3`.
+        """
+        if self.has_periodic_wrap_multiedges:
+            return True
+        if self.family in ("triangular_2d", "kagome_2d") and self.cluster_preset is None:
+            if (self.bc_x == "periodic" and self.l1 < 3) or (self.bc_y == "periodic" and self.l2 < 3):
+                return True
+        return False
+
     def is_k_point_three_sublattice_commensurate(self) -> bool:
         """
         Checks whether periodic boundary wraps preserve the 3-sublattice `sqrt(3) x sqrt(3)`
@@ -222,7 +262,7 @@ class FrustratedSpin2DModel:
         """
         if self.family == "shastry_sutherland_2d":
             return False
-        if self.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21"):
+        if self.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS:
             return True
         ok_x = (self.bc_x != "periodic") or (self.l1 % 3 == 0)
         ok_y = (self.bc_y != "periodic") or (self.l2 % 3 == 0)
@@ -242,6 +282,7 @@ class FrustratedSpin2DModel:
         Tuple[SpinBond2D, ...],
         Tuple[Tuple[int, int], ...],
         Tuple[Tuple[int, ...], ...],
+        Tuple[int, ...],
         bool,
         str,
     ]:
@@ -316,7 +357,7 @@ class FrustratedSpin2DModel:
                     SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm if kind == "nn" else (0.0, 0.0, 0.0), kind=kind)
                     for (u, v), (jx, jz, kind) in sorted(bond_acc.items())
                 ]
-                return n_det, pos, sub_lbl, col_lbl, tuple(bonds_l), (), (), multiedge, tag
+                return n_det, pos, sub_lbl, col_lbl, tuple(bonds_l), (), (), (), multiedge, tag
 
             if self.cluster_preset is not None:
                 raise ValueError(
@@ -367,15 +408,125 @@ class FrustratedSpin2DModel:
                 SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm, kind=kind)
                 for (u, v), (jx, jz, kind) in sorted(bond_acc.items())
             ]
-            return n, pos, col_lbl.copy(), col_lbl, tuple(bonds_l), (), (), multiedge, f"triangular_{self.l1}x{self.l2}"
+            return n, pos, col_lbl.copy(), col_lbl, tuple(bonds_l), (), (), (), multiedge, f"triangular_{self.l1}x{self.l2}"
 
         if self.family == "kagome_2d":
-            n = 3 * self.l1 * self.l2
             taus = (
                 np.array([0.0, 0.0], dtype=np.float64),
                 0.5 * a1,
                 0.5 * a2,
             )
+            if self.cluster_preset in KAGOME_36_PRESETS:
+                # D_6-symmetric 12-cell tilted Kagome torus (T_1 = 2 a_1 + 2 a_2, T_2 = -2 a_1 + 4 a_2,
+                # det = 12 cells x 3 sublattices = 36 spins, 72 NN bonds, shortest periodic wrap 2*sqrt(3) = 3.464,
+                # preserving 3-sublattice sqrt(3)xsqrt(3) coloring with 4 disjoint localized-magnon hexagons).
+                t_mat = np.array([[2, -2], [2, 4]], dtype=np.int64)
+                n_det = 12
+                n = 3 * n_det
+                adj_mat = np.array([[t_mat[1, 1], -t_mat[0, 1]], [-t_mat[1, 0], t_mat[0, 0]]], dtype=np.int64)
+
+                def key_k36(r1: int, r2: int) -> Tuple[int, int]:
+                    u0 = int((adj_mat[0, 0] * r1 + adj_mat[0, 1] * r2) % n_det)
+                    u1 = int((adj_mat[1, 0] * r1 + adj_mat[1, 1] * r2) % n_det)
+                    return (u0, u1)
+
+                center = 0.5 * ((t_mat[0, 0] + t_mat[0, 1]) * a1 + (t_mat[1, 0] + t_mat[1, 1]) * a2)
+                best_rep_k36: Dict[Tuple[int, int], Tuple[float, int, int]] = {}
+                for r1 in range(-8, 12):
+                    for r2 in range(-8, 12):
+                        k = key_k36(r1, r2)
+                        pos_c = r1 * a1 + r2 * a2
+                        dist2 = float(np.sum((pos_c - center) ** 2))
+                        if k not in best_rep_k36 or dist2 < best_rep_k36[k][0] - 1.0e-12:
+                            best_rep_k36[k] = (dist2, r1, r2)
+                assert len(best_rep_k36) == n_det
+                sorted_cells = sorted(best_rep_k36.keys(), key=lambda kk: (best_rep_k36[kk][2], best_rep_k36[kk][1]))
+                cell_to_idx = {kk: c_i for c_i, kk in enumerate(sorted_cells)}
+
+                pos = np.zeros((n, 2), dtype=np.float64)
+                sub_lbl = np.zeros(n, dtype=np.int64)
+                col_lbl = np.zeros(n, dtype=np.int64)
+                for c_i, kk in enumerate(sorted_cells):
+                    _, r1, r2 = best_rep_k36[kk]
+                    cell_c = (r1 - r2) % 3
+                    for s in (0, 1, 2):
+                        s_idx = 3 * c_i + s
+                        pos[s_idx] = r1 * a1 + r2 * a2 + taus[s]
+                        sub_lbl[s_idx] = s
+                        col_lbl[s_idx] = 3 * cell_c + s
+
+                def resolve_k36(rr1: int, rr2: int, ss: int) -> int:
+                    return 3 * cell_to_idx[key_k36(rr1, rr2)] + ss
+
+                bond_acc = {}
+                multiedge = False
+                for kk in sorted_cells:
+                    _, r1, r2 = best_rep_k36[kk]
+                    s0 = resolve_k36(r1, r2, 0)
+                    s1 = resolve_k36(r1, r2, 1)
+                    s2 = resolve_k36(r1, r2, 2)
+                    cand_edges = [
+                        (s0, s1),
+                        (s1, s2),
+                        (s2, s0),
+                        (s1, resolve_k36(r1 + 1, r2, 0)),
+                        (resolve_k36(r1, r2 + 1, 0), s2),
+                        (s2, resolve_k36(r1 - 1, r2 + 1, 1)),
+                    ]
+                    for u_raw, v_raw in cand_edges:
+                        if u_raw == v_raw:
+                            continue
+                        pair = (min(u_raw, v_raw), max(u_raw, v_raw))
+                        if pair in bond_acc:
+                            multiedge = True
+                            ojx, ojz, okind = bond_acc[pair]
+                            bond_acc[pair] = (ojx + self.J, ojz + self.Jz, okind)
+                        else:
+                            bond_acc[pair] = (self.J, self.Jz, "nn")
+
+                hex_loops_36: List[Tuple[int, ...]] = []
+                hex_cols_36: List[int] = []
+                for kk in sorted_cells:
+                    _, r1, r2 = best_rep_k36[kk]
+                    v_ints = (
+                        resolve_k36(r1, r2, 1),
+                        resolve_k36(r1 + 1, r2, 0),
+                        resolve_k36(r1 + 1, r2, 2),
+                        resolve_k36(r1, r2 + 1, 1),
+                        resolve_k36(r1, r2 + 1, 0),
+                        resolve_k36(r1, r2, 2),
+                    )
+                    if len(set(v_ints)) == 6 and all(
+                        (min(v_ints[k], v_ints[(k + 1) % 6]), max(v_ints[k], v_ints[(k + 1) % 6])) in bond_acc
+                        for k in range(6)
+                    ):
+                        hex_loops_36.append(v_ints)
+                        hex_cols_36.append(int((r1 - r2) % 3))
+
+                bonds_l = [
+                    SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm, kind=kind)
+                    for (u, v), (jx, jz, kind) in sorted(bond_acc.items())
+                ]
+                return (
+                    n,
+                    pos,
+                    sub_lbl,
+                    col_lbl,
+                    tuple(bonds_l),
+                    (),
+                    tuple(hex_loops_36),
+                    tuple(hex_cols_36),
+                    multiedge,
+                    "kagome_36_tilted_d6_torus",
+                )
+
+            if self.cluster_preset is not None:
+                raise ValueError(
+                    f"Unknown kagome_2d cluster_preset {self.cluster_preset!r}; "
+                    f"supported: None, 'kagome_36' (aliases: 'tilted_36', 'leung_36', 'pw_36')."
+                )
+
+            n = 3 * self.l1 * self.l2
             pos = np.zeros((n, 2), dtype=np.float64)
             sub_lbl = np.zeros(n, dtype=np.int64)
             col_lbl = np.zeros(n, dtype=np.int64)
@@ -441,6 +592,7 @@ class FrustratedSpin2DModel:
 
             # Complete 6-site hexagon loops for exact localized-magnon verification
             hex_loops: List[Tuple[int, ...]] = []
+            hex_cols: List[int] = []
             for r1 in range(self.l1):
                 for r2 in range(self.l2):
                     verts = [
@@ -459,6 +611,7 @@ class FrustratedSpin2DModel:
                             for k in range(6)
                         ):
                             hex_loops.append(v_ints)
+                            hex_cols.append(int((r1 - r2) % 3))
 
             bonds_l = [
                 SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm, kind=kind)
@@ -472,6 +625,7 @@ class FrustratedSpin2DModel:
                 tuple(bonds_l),
                 (),
                 tuple(hex_loops),
+                tuple(hex_cols),
                 multiedge,
                 f"kagome_{self.l1}x{self.l2}",
             )
@@ -565,6 +719,7 @@ class FrustratedSpin2DModel:
             col_lbl,
             tuple(bonds_l),
             tuple(dimers_l),
+            (),
             (),
             multiedge,
             f"shastry_sutherland_{self.l1}x{self.l2}_cells_{lx}x{ly}_sites",
@@ -683,28 +838,23 @@ class FrustratedSpin2DModel:
         """
         if self.family != "kagome_2d":
             raise ValueError("verify_kagome_localized_magnon_crystal applies only to kagome_2d.")
-        if not (self.bc_x == "periodic" and self.bc_y == "periodic"):
+        if not ((self.bc_x == "periodic" and self.bc_y == "periodic") or (self.cluster_preset in KAGOME_36_PRESETS)):
             raise ValueError("Localized-magnon hexagon crystal audit requires periodic torus boundaries.")
 
         # Select non-touching sqrt(3) x sqrt(3) hexagons `(r1 - r2) mod 3 == hexagon_color`
         chosen_hexes: List[Tuple[int, ...]] = []
         used_vertices: set[int] = set()
         adj_set = {(b.u, b.v) for b in self.bonds} | {(b.v, b.u) for b in self.bonds}
-        idx_h = 0
-        for r1 in range(self.l1):
-            for r2 in range(self.l2):
-                if idx_h >= len(self.hexagon_loops):
-                    break
-                h_verts = self.hexagon_loops[idx_h]
-                idx_h += 1
-                if (r1 - r2) % 3 != (int(hexagon_color) % 3):
-                    continue
-                if any(v in used_vertices for v in h_verts):
-                    continue
-                if any((v, u_prev) in adj_set for v in h_verts for u_prev in used_vertices):
-                    continue
-                chosen_hexes.append(h_verts)
-                used_vertices.update(h_verts)
+        target_col = int(hexagon_color) % 3
+        for h_verts, h_col in zip(self.hexagon_loops, self.hexagon_loop_colors):
+            if int(h_col) != target_col:
+                continue
+            if any(v in used_vertices for v in h_verts):
+                continue
+            if any((v, u_prev) in adj_set for v in h_verts for u_prev in used_vertices):
+                continue
+            chosen_hexes.append(h_verts)
+            used_vertices.update(h_verts)
 
         k_mag = len(chosen_hexes)
         n_bonds = len(self.bonds)
@@ -1101,6 +1251,39 @@ class FrustratedSpin2DModel:
         }
         return apply_h, meta
 
+    def _evaluate_szz_structure_factors(
+        self,
+        szz_full: np.ndarray,
+        local_sz: np.ndarray,
+    ) -> Tuple[float | None, float | None]:
+        conn_zz = szz_full - np.outer(local_sz, local_sz)
+        if self.family in ("triangular_2d", "kagome_2d"):
+            q_k = np.array([4.0 * math.pi / 3.0, 0.0], dtype=np.float64)
+            ph_k = np.exp(-1j * (self.site_positions @ q_k))
+            szz_k_point = float(np.real(np.vdot(ph_k, szz_full @ ph_k)) / float(self.n_sites))
+            return szz_k_point, None
+        s_ab = np.where(self.three_color_labels == 0, 1.0, -1.0)
+        szz_k_point = float((s_ab @ szz_full @ s_ab) / float(self.n_sites))
+        q_candidates = [
+            np.array([0.5 * math.pi, 0.0]),
+            np.array([0.0, 0.5 * math.pi]),
+            np.array([math.pi / 3.0, 0.0]),
+            np.array([0.5 * math.pi, 0.5 * math.pi]),
+        ]
+        szz_stripe_max = max(
+            float(
+                np.real(
+                    np.vdot(
+                        np.exp(-1j * (self.site_positions @ qc)),
+                        conn_zz @ np.exp(-1j * (self.site_positions @ qc)),
+                    )
+                )
+                / float(self.n_sites)
+            )
+            for qc in q_candidates
+        )
+        return szz_k_point, szz_stripe_max
+
     def exact_u1_sector_ed(
         self,
         n_down: int | None = None,
@@ -1108,28 +1291,144 @@ class FrustratedSpin2DModel:
         include_zeeman: bool = True,
         compute_gap: bool = False,
         compute_correlations: bool = True,
+        compute_local_sz: bool = True,
+        compute_variance: bool = True,
         k_lowest: int = 1,
         max_iter: int = 180,
         tol: float = 1.0e-12,
         seed: int = 42,
         evaluate_dimer_product_residual: bool = False,
-        max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
+        max_sector_dim: int | None = None,
+        use_cpp: bool = True,
     ) -> Dict[str, Any]:
         """
         Solves a single canonical `U(1)_{S^z}` sector (`n_down` flipped spins,
-        `S_tot^z = N_active / 2 - n_down`) via reorthogonalized Lanczos (or exact `eigh`
-        when `dim <= 128`), returning ground-state energy, intra-sector gap, site-resolved
-        `<S_i^z>`, longitudinal structure factor `S^{zz}(q)`, and `<S_i^z S_j^z>`.
+        `S_tot^z = N_active / 2 - n_down`) via multi-threaded C++20 bipartite Kronecker
+        Lanczos when `equipoise_cpp` is available (3-term two-pass mode for large sectors
+        up to `3.5e7+`), or pure-Python reorthogonalized Lanczos / `eigh` fallback.
         """
         t0 = time.perf_counter()
-        n_act = self.n_sites - len(self.vacancy_sites)
+        eff_max_dim = _resolve_max_sector_dim(max_sector_dim, use_cpp=use_cpp)
+        vac_set = set(self.vacancy_sites)
+        act_sites = [s for s in range(self.n_sites) if s not in vac_set]
+        n_act = len(act_sites)
         nd = (n_act // 2) if n_down is None else int(n_down)
+        n_want = max(int(k_lowest), 2 if compute_gap else 1)
+
+        if use_cpp and _can_use_plateau_cpp() and not evaluate_dimer_product_residual:
+            if not (self.u1_sz_conserved if include_zeeman else self.u1_sz_conserved_zero_field):
+                from .sectors import SectorConservationError
+
+                raise SectorConservationError(
+                    f"Refusing U(1)_{{S^z}} sector operator on {self.family}: transverse field or in-plane DM breaks [H, S_tot^z] = 0."
+                )
+            if nd < 0 or nd > n_act:
+                raise ValueError(f"n_down = {nd} out of range [0, {n_act}]")
+            dim_tot = int(math.comb(n_act, nd))
+            if dim_tot > eff_max_dim:
+                raise ValueError(
+                    f"U(1)_Sz sector dim comb({n_act}, {nd}) = {dim_tot:,} exceeds {eff_max_dim:,}"
+                )
+
+            site_to_act = {s: idx for idx, s in enumerate(act_sites)}
+            bz_eff = float(self.eff_field[2]) if include_zeeman else 0.0
+            hz_act: List[float] = []
+            for s_orig in act_sites:
+                hv = bz_eff
+                if include_zeeman and abs(self.pinning_field) > 1.0e-15:
+                    if int(self.three_color_labels[s_orig]) == int(self.pinning_sublattice):
+                        hv += self.pinning_field
+                hz_act.append(hv)
+
+            bond_tuples: List[Tuple[int, int, float, float, float]] = []
+            for b in self.bonds:
+                au = site_to_act[b.u]
+                av = site_to_act[b.v]
+                if au < av:
+                    bond_tuples.append((au, av, float(b.j_xy), float(b.j_z), float(b.dm_vec[2])))
+                else:
+                    bond_tuples.append((av, au, float(b.j_xy), float(b.j_z), -float(b.dm_vec[2])))
+
+            want_szz = bool(compute_correlations and dim_tot <= 5_000_000)
+            want_sz = bool(compute_local_sz or want_szz)
+            eff_max_iter = max(int(max_iter), 320) if dim_tot > 500_000 else int(max_iter)
+            assert _cpp is not None
+            rcpp = _cpp.u1_sz_sector_lanczos(
+                n_active=n_act,
+                n_down=nd,
+                hz_act=hz_act,
+                bonds=bond_tuples,
+                k_lowest=n_want,
+                max_iter=eff_max_iter,
+                tol=float(tol),
+                seed=int(seed + 37 * nd),
+                compute_local_sz=want_sz,
+                compute_szz=want_szz,
+                compute_variance=bool(compute_variance),
+                full_reorth_max_dim=65536,
+            )
+            e0 = float(rcpp["energy"])
+            evals = np.asarray(rcpp["lowest_eigenvalues"], dtype=np.float64)
+            intra_gap = (
+                float(max(0.0, evals[1] - evals[0]))
+                if (compute_gap and evals.size >= 2)
+                else (0.0 if compute_gap else None)
+            )
+            two_sz = n_act - 2 * nd
+            local_sz = np.zeros(self.n_sites, dtype=np.float64)
+            if rcpp["local_sz_active"] is not None:
+                sz_act_arr = np.asarray(rcpp["local_sz_active"], dtype=np.float64)
+                for ai, si in enumerate(act_sites):
+                    local_sz[si] = sz_act_arr[ai]
+                sz_sum_err = abs(float(np.sum(local_sz)) - 0.5 * float(two_sz))
+            else:
+                if n_act > 0:
+                    avg_sz = (0.5 * float(two_sz)) / float(n_act)
+                    for si in act_sites:
+                        local_sz[si] = avg_sz
+                sz_sum_err = 0.0
+
+            szz_k_point: float | None = None
+            szz_stripe_max: float | None = None
+            szz_mat_out: np.ndarray | None = None
+            if want_szz and rcpp["szz_matrix_active"] is not None:
+                szz_act_arr = np.asarray(rcpp["szz_matrix_active"], dtype=np.float64)
+                szz_full = np.zeros((self.n_sites, self.n_sites), dtype=np.float64)
+                ix = np.asarray(act_sites, dtype=np.int64)
+                szz_full[np.ix_(ix, ix)] = szz_act_arr
+                szz_mat_out = szz_full
+                szz_k_point, szz_stripe_max = self._evaluate_szz_structure_factors(szz_full, local_sz)
+
+            e_var_raw = float(rcpp["energy_variance"])
+            out_cpp: Dict[str, Any] = {
+                "energy": e0,
+                "energy_per_spin": e0 / float(self.n_sites),
+                "energy_variance": 0.0 if math.isnan(e_var_raw) else max(0.0, e_var_raw),
+                "gap": intra_gap,
+                "intra_sector_gap": intra_gap,
+                "n_down": nd,
+                "two_sz": two_sz,
+                "sz_total": 0.5 * float(two_sz),
+                "magnetization_m_over_msat": float(two_sz) / float(max(1, n_act)),
+                "sector_dimension": dim_tot,
+                "lowest_eigenvalues": evals.tolist(),
+                "local_sz": local_sz.tolist(),
+                "local_sz_sum_error": sz_sum_err,
+                "szz_ordering_peak": szz_k_point,
+                "szz_secondary_peak": szz_stripe_max,
+                "backend": str(rcpp["backend"]),
+                "lanczos_iterations": int(rcpp["lanczos_iterations"]),
+                "elapsed_s": time.perf_counter() - t0,
+            }
+            if szz_mat_out is not None:
+                out_cpp["szz_corr_matrix"] = szz_mat_out
+            return out_cpp
+
         apply_h, meta = self._build_bipartite_u1_operator(
-            nd, include_zeeman=include_zeeman, max_sector_dim=max_sector_dim
+            nd, include_zeeman=include_zeeman, max_sector_dim=eff_max_dim
         )
         dim = int(meta["dim"])
         dtype = meta["dtype"]
-        n_want = max(int(k_lowest), 2 if compute_gap else 1)
 
         if dim == 1:
             v1 = np.ones(1, dtype=dtype)
@@ -1207,28 +1506,7 @@ class FrustratedSpin2DModel:
                 for aj, sj in enumerate(act_sites):
                     szz_full[si, sj] = szz_act[ai, aj]
             szz_mat_out = szz_full
-            conn_zz = szz_full - np.outer(local_sz, local_sz)
-
-            # Evaluate connected & total S^{zz}(q) at characteristic ordering wavevectors
-            if self.family in ("triangular_2d", "kagome_2d"):
-                # K = (4 pi / 3, 0) for triangular (a=1) and K_3x3 = (4 pi / 3, 0) on Bravais cell
-                q_k = np.array([4.0 * math.pi / 3.0, 0.0], dtype=np.float64)
-                ph_k = np.exp(-1j * (self.site_positions @ q_k))
-                szz_k_point = float(np.real(np.vdot(ph_k, szz_full @ ph_k)) / float(self.n_sites))
-            else:
-                # Shastry-Sutherland dimer-magnetization Fourier modes (checkerboard A-vs-B & stripe)
-                s_ab = np.where(self.three_color_labels == 0, 1.0, -1.0)
-                szz_k_point = float((s_ab @ szz_full @ s_ab) / float(self.n_sites))
-                q_candidates = [
-                    np.array([0.5 * math.pi, 0.0]),
-                    np.array([0.0, 0.5 * math.pi]),
-                    np.array([math.pi / 3.0, 0.0]),
-                    np.array([0.5 * math.pi, 0.5 * math.pi]),
-                ]
-                szz_stripe_max = max(
-                    float(np.real(np.vdot(np.exp(-1j * (self.site_positions @ qc)), conn_zz @ np.exp(-1j * (self.site_positions @ qc)))) / float(self.n_sites))
-                    for qc in q_candidates
-                )
+            szz_k_point, szz_stripe_max = self._evaluate_szz_structure_factors(szz_full, local_sz)
 
         dimer_res_norm: float | None = None
         if evaluate_dimer_product_residual and self.family == "shastry_sutherland_2d" and 2 * len(self.dimer_pairs) == self.n_sites and nd == self.n_sites // 2:
@@ -1493,10 +1771,22 @@ def audit_plateau_commensurability(
                 f"tile l1 * l2 = {mod.l1} * {mod.l2} = {n_cryst_cells} cells."
             )
 
+    if min_k_ssb > 1 and n_act >= 9 and min_magnetic_unit_cell_spins >= n_act:
+        geometry_commensurate = False
+        warnings.append(
+            f"OYA minimal magnetic unit cell ({min_magnetic_unit_cell_spins} spins, k_SSB = {min_k_ssb}) "
+            f"equals or exceeds the entire N_active = {n_act} cluster (<= 1 supercell copy; 1/N finite-size step)."
+        )
+
     if mod.has_periodic_wrap_multiedges:
         warnings.append(
             f"Short periodic axis on {mod.geometry_tag} produces wrap-around multi-edges; use periodic lengths >= 3 "
             "(or >= 2 dimer cells on shastry_sutherland_2d) for quantitative plateau widths."
+        )
+    elif mod.has_short_periodic_wrap:
+        warnings.append(
+            f"Short periodic axis (< 3 cells) on {mod.geometry_tag} wraps 6-site hexagons across the periodic seam "
+            "(e.g. shifting localized-magnon packing from 7/9 to 2/3 on 3x2 Kagome); use 3x3 (N=27) or cluster_preset='kagome_36' (N=36)."
         )
 
     return {
@@ -1612,8 +1902,9 @@ def solve_magnetization_plateaus(
     plateau_enhancement_threshold: float = 1.55,
     min_ordering_peak: float = 0.45,
     collinear_tol: float = 1.0e-9,
-    max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
+    max_sector_dim: int | None = None,
     compute_correlations_on_hull: bool = True,
+    use_cpp: bool = True,
     seed: int = 42,
 ) -> MagnetizationPlateauResult:
     """
@@ -1673,6 +1964,7 @@ def solve_magnetization_plateaus(
         )
 
     with scoped_solver_run(action="solve_magnetization_plateaus", family=base_mod.family, solver="u1_convex_hull"):
+        eff_max_dim = _resolve_max_sector_dim(max_sector_dim, use_cpp=use_cpp)
         n_act = base_mod.n_sites - len(base_mod.vacancy_sites)
         if max_n_down is not None:
             nd_cap = min(n_act // 2, int(max_n_down))
@@ -1682,12 +1974,12 @@ def solve_magnetization_plateaus(
 
         # Verify sector dimension wall upfront
         worst_dim = max(int(math.comb(n_act, nd)) for nd in range(0, nd_cap + 1))
-        if worst_dim > int(max_sector_dim):
+        if worst_dim > eff_max_dim:
             from .lab import SolverRefusalError
 
             msg = (
                 f"Requested U(1)_Sz sector range n_down = 0..{nd_cap} on N_active = {n_act} reaches "
-                f"dim = {worst_dim:,} > max_sector_dim = {max_sector_dim:,}; set min_m_over_msat > 0 "
+                f"dim = {worst_dim:,} > max_sector_dim = {eff_max_dim:,}; set min_m_over_msat > 0 "
                 "(or max_n_down) to focus on high-field plateaus, or use scan_field_magnetization(..., solver='mps')."
             )
             raise SolverRefusalError(
@@ -1697,7 +1989,7 @@ def solve_magnetization_plateaus(
                     "eligible": False,
                     "n_active": n_act,
                     "max_requested_sector_dim": worst_dim,
-                    "max_sector_dim_limit": int(max_sector_dim),
+                    "max_sector_dim_limit": eff_max_dim,
                     "reason": msg,
                     "recommended_alternatives": [
                         "solve_magnetization_plateaus(..., min_m_over_msat=0.5)",
@@ -1712,6 +2004,10 @@ def solve_magnetization_plateaus(
         if base_mod.has_periodic_wrap_multiedges:
             warnings_list.append(
                 f"Cluster {base_mod.geometry_tag} has short periodic wrap-around multi-edges; use periodic lengths >= 3 for quantitative critical fields."
+            )
+        elif base_mod.has_short_periodic_wrap:
+            warnings_list.append(
+                f"Cluster {base_mod.geometry_tag} has a short periodic axis (< 3 cells), wrapping 6-site hexagons across the boundary (e.g. producing a finite-size 2/3 step on 3x2 Kagome instead of the 2D thermodynamic 1/9, 1/3, 5/9, 7/9 series; prefer 3x3 [N=27] or cluster_preset='kagome_36' [N=36])."
             )
         if nd_cap < n_act // 2:
             m_min_cov = float(n_act - 2 * nd_cap) / float(n_act)
@@ -1729,7 +2025,7 @@ def solve_magnetization_plateaus(
             stm_check_stopped()
             if need_full_spectrum:
                 apply_h0, meta0 = base_mod._build_bipartite_u1_operator(
-                    nd, include_zeeman=False, max_sector_dim=max_sector_dim
+                    nd, include_zeeman=False, max_sector_dim=eff_max_dim
                 )
                 d0 = int(meta0["dim"])
                 dt0 = meta0["dtype"]
@@ -1743,14 +2039,18 @@ def solve_magnetization_plateaus(
                 ev_all = np.linalg.eigvalsh(hd)
                 full_eigs_by_two_sz[int(meta0["two_sz"])] = np.asarray(ev_all, dtype=np.float64)
 
+            dim_nd = int(math.comb(n_act, nd))
             r_sec = base_mod.exact_u1_sector_ed(
                 n_down=nd,
                 include_zeeman=False,
                 compute_gap=False,
                 compute_correlations=False,
-                k_lowest=2,
+                compute_local_sz=False,
+                compute_variance=False,
+                k_lowest=2 if dim_nd <= 65_536 else 1,
                 seed=seed,
-                max_sector_dim=max_sector_dim,
+                max_sector_dim=eff_max_dim,
+                use_cpp=use_cpp,
             )
             ev_low = r_sec["lowest_eigenvalues"]
             intra_g = float(ev_low[1] - ev_low[0]) if len(ev_low) >= 2 else 0.0
@@ -1802,16 +2102,20 @@ def solve_magnetization_plateaus(
 
         # Evaluate structure factors S^{zz}(Q) on hull vertices
         hull_set = set(hull_indices)
+        corr_dim_cap = 5_000_000 if (use_cpp and _can_use_plateau_cpp()) else 250_000
         if compute_correlations_on_hull:
             for idx_h in hull_indices:
                 nd_h = int(sector_records[idx_h]["n_down"])
-                if int(sector_records[idx_h]["dim"]) <= 250_000:
+                if int(sector_records[idx_h]["dim"]) <= corr_dim_cap:
                     rc = base_mod.exact_u1_sector_ed(
                         n_down=nd_h,
                         include_zeeman=False,
                         compute_gap=False,
                         compute_correlations=True,
+                        compute_variance=False,
                         seed=seed,
+                        max_sector_dim=eff_max_dim,
+                        use_cpp=use_cpp,
                     )
                     sector_records[idx_h]["szz_ordering_peak"] = rc.get("szz_ordering_peak")
                     sector_records[idx_h]["szz_secondary_peak"] = rc.get("szz_secondary_peak")
@@ -1930,8 +2234,9 @@ def solve_magnetization_plateaus(
             local_ratio = float(w_h / max(1.0e-12, float(np.mean(nbr_widths)))) if nbr_widths else enh
             st["local_neighbor_width_ratio"] = local_ratio
             is_spin_gap_zero = (int(st["two_sz"]) == 0 and float(w_h) > 1.0e-9)
-            is_jump_adjacent = any(
-                int(jmp["from_two_sz"]) == int(st["two_sz"]) or int(jmp["to_two_sz"]) == int(st["two_sz"])
+            is_localized_magnon_jump_base = any(
+                jmp.get("mechanism") == "collinear_independent_localized_magnons"
+                and int(jmp["from_two_sz"]) == int(st["two_sz"])
                 for jmp in jumps
             )
             szz_pk = st.get("szz_ordering_peak")
@@ -1944,7 +2249,7 @@ def solve_magnetization_plateaus(
                 # require clear spin-gap enhancement >= max(1.60, plateau_enhancement_threshold).
                 keep_cand = oya_ok and (enh >= max(1.60, float(plateau_enhancement_threshold)))
             else:
-                if is_jump_adjacent and oya_ok and float(w_h) > 1.0e-6:
+                if is_localized_magnon_jump_base and oya_ok and float(w_h) > 1.0e-6:
                     keep_cand = True
                 elif oya_ok and has_bragg_order and (
                     enh >= float(plateau_enhancement_threshold)
@@ -1954,7 +2259,11 @@ def solve_magnetization_plateaus(
 
             if keep_cand:
                 cand_rec = dict(st)
-                cand_rec["thermodynamic_certification"] = "unscaled_finite_cluster_candidate"
+                cand_rec["thermodynamic_certification"] = (
+                    "short_periodic_axis_finite_size_artifact_candidate"
+                    if base_mod.has_short_periodic_wrap
+                    else "unscaled_finite_cluster_candidate"
+                )
                 candidates.append(cand_rec)
 
         # Resolve energy scale (`meV`, `K`, or dimensionless `J`) and magnetic-field unit (`J` vs `T` Tesla).
@@ -2101,7 +2410,10 @@ def solve_magnetization_plateaus(
             benchmarks["shastry_sutherland_dimer_singlet"] = (
                 base_mod.verify_shastry_sutherland_dimer_singlet_eigenstate()
             )
-        elif base_mod.family == "kagome_2d" and base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic":
+        elif base_mod.family == "kagome_2d" and (
+            (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic")
+            or (base_mod.cluster_preset in KAGOME_36_PRESETS)
+        ):
             benchmarks["kagome_localized_magnon_crystal"] = (
                 base_mod.verify_kagome_localized_magnon_crystal()
             )
@@ -2309,7 +2621,7 @@ def simulate_plateau_nmr_spectrum(
     nd_target = int(oya["target_n_down"])
 
     is_full_torus = (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic") or (
-        base_mod.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21")
+        base_mod.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS
     )
     if pinning_field is None:
         j_scale = max(abs(base_mod.J), abs(base_mod.J_prime), 1.0e-3)

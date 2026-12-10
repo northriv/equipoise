@@ -338,6 +338,50 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         assert p_scaled_k.field_grid is not None and p_scaled_k.field_grid_tesla is not None
         np.testing.assert_allclose(p_scaled_k.field_grid, p_scaled_k.field_grid_tesla, atol=1.0e-12)
 
+    def test_kagome_36_tilted_d6_torus_4magnon_crystal_and_short_axis_guardrail(self) -> None:
+        # 1. D_6-symmetric 36-site Kagome torus (2^36 = 68,719,476,736): exact 4-magnon m/m_sat = 7/9 crystal
+        # and Delta m = 2/9 jump (n_down = 0..5 reaches max dim = comb(36, 5) = 376,992 <= 750,000, so this runs
+        # deterministically in BOTH C++20 and pure-Python CI!)
+        sp_k36 = eq.SpinModelSpec(family="kagome_2d", cluster_preset="kagome_36", J=1.0, Jz=1.0)
+        self.assertEqual(sp_k36.P, 36)
+        mod36 = sp_k36.to_frustrated_2d_model()
+        self.assertEqual(len(mod36.bonds), 72)
+        self.assertEqual(len(mod36.hexagon_loops), 12)
+        self.assertTrue(mod36.is_k_point_three_sublattice_commensurate())
+        self.assertFalse(mod36.has_short_periodic_wrap)
+
+        p36 = eq.solve_magnetization_plateaus(sp_k36, max_n_down=5, compute_correlations_on_hull=False)
+        self.assertAlmostEqual(p36.saturation_field_h, 3.0, places=11)
+        cert36 = p36.analytical_benchmarks["kagome_localized_magnon_crystal"]
+        self.assertTrue(cert36["is_full_sqrt3_crystal_7_over_9"])
+        self.assertEqual(cert36["num_localized_magnons"], 4)
+        self.assertAlmostEqual(cert36["analytic_energy_zero_field"], 6.0, places=12)
+        self.assertAlmostEqual(cert36["numerical_energy_zero_field"], 6.0, places=12)
+        self.assertLess(cert36["eigenstate_residual_norm"], 1.0e-13)
+        self.assertLess(cert36["energy_variance"], 1.0e-26)
+
+        self.assertEqual(len(p36.metamagnetic_jumps), 1)
+        jmp36 = p36.metamagnetic_jumps[0]
+        self.assertAlmostEqual(jmp36["from_m_over_msat"], 7.0 / 9.0, places=12)
+        self.assertAlmostEqual(jmp36["to_m_over_msat"], 1.0, places=12)
+        self.assertAlmostEqual(jmp36["delta_m_over_msat"], 2.0 / 9.0, places=12)
+        self.assertEqual(jmp36["skipped_two_sz_sectors"], [30, 32, 34])
+        cands36 = {c["m_fraction"]: c for c in p36.candidate_plateaus}
+        self.assertIn("7/9", cands36)
+        self.assertAlmostEqual(cands36["7/9"]["width_h"], 0.1121, places=3)
+
+        # 2. Short periodic axis guardrail: 3x2 Kagome (l2 = 2 < 3) wraps 6-site hexagons across the boundary
+        # and is explicitly flagged as short_periodic_axis_finite_size_artifact_candidate
+        sp_k18 = eq.SpinModelSpec(family="kagome_2d", l1=3, l2=2, boundary="torus", J=1.0)
+        self.assertTrue(sp_k18.to_frustrated_2d_model().has_short_periodic_wrap)
+        p18 = eq.solve_magnetization_plateaus(sp_k18, max_n_down=4, compute_correlations_on_hull=False)
+        self.assertTrue(any("short periodic axis" in w for w in p18.guardrail_warnings))
+        for cand in p18.candidate_plateaus:
+            self.assertEqual(
+                cand["thermodynamic_certification"],
+                "short_periodic_axis_finite_size_artifact_candidate",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

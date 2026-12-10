@@ -422,11 +422,11 @@ def list_supported_models() -> List[Dict[str, Any]]:
         {
             "family": "kagome_2d",
             "aliases": ["kagome", "kagome_heisenberg", "kagome_xxz"],
-            "geometry": "2D Kagome corner-sharing triangle lattice (l1 x l2 unit cells, 3 sites & 1 hexagon per cell, P = 3*l1*l2)",
+            "geometry": "2D Kagome corner-sharing triangle lattice (l1 x l2 unit cells [P = 3*l1*l2] or D_6 tilted 'kagome_36' [P = 36, 12 cells] torus)",
             "hamiltonian": "H = sum_<ij> [ J (S_i^x S_j^x + S_i^y S_j^y) + Jz S_i^z S_j^z + D.(S_i x S_j) ] - mu_B sum_i B.(g S_i)",
-            "spin_convention": "S^alpha = sigma^alpha / 2; hosts m/m_sat = 1/3, 5/9, 7/9 plateaus and exact localized-magnon hexagon crystal (Delta m = 2/9 jump at h_sat = 2*Jz + J)",
+            "spin_convention": "S^alpha = sigma^alpha / 2; hosts m/m_sat = 1/9, 1/3, 5/9, 7/9 plateaus and exact localized-magnon hexagon crystal (Delta m = 2/9 jump at h_sat = 2*Jz + J)",
             "native_solvers": [
-                "ed (bipartite U(1)_Sz Kronecker Lanczos for P <= 21 full sectors & high-field sectors m >= 5/9, 7/9 up to P = 36)",
+                "ed (multi-threaded C++20 / Python bipartite U(1)_Sz Kronecker Lanczos across full [0, 1] sectors up to P = 27 and high-field sectors m >= 5/9, 7/9 on P = 36 'kagome_36')",
                 "solve_magnetization_plateaus (exact U(1)_Sz Legendre convex hull + Schulenburg-Richter-Honecker zero-variance magnon-crystal certificate)",
                 "camps / mps (Spin CAMPS / DMRG up to P <= 64)",
             ],
