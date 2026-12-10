@@ -87,9 +87,16 @@ FREE_ELECTRON_G: float = 2.00231930436256
 # Exact SI elementary charge and Planck constant
 _E_CHARGE_C: float = 1.602176634e-19
 _H_PLANCK_JS: float = 6.62607015e-34
-# 1 Hartree atomic unit of EFG = E_h / (e * a_0^2) [in V / m^2] = 9.7173624292...e21 V/m^2
+# 1 Hartree atomic unit of EFG = E_h / (e * a_0^2) [in V / m^2] = 9.7173624292...e21 V/m^2 (QE-GIPAW native unit)
 EFG_HARTREE_AU_TO_V_PER_M2: float = HARTREE_TO_EV / ((BOHR_TO_ANGSTROM * 1.0e-10) ** 2)
-EFG_RYDBERG_AU_TO_V_PER_M2: float = 0.5 * EFG_HARTREE_AU_TO_V_PER_M2
+# True Rydberg atomic units (hbar = 2 m_e = e^2 / 2 = 1 => q_0 = e / sqrt(2), E_0 = 1 Ry = E_h / 2):
+# 1 Ry a.u. of EFG = (E_h / 2) / ((e / sqrt(2)) * a_0^2) = (1 / sqrt(2)) * E_h / (e * a_0^2)
+EFG_RYDBERG_AU_TO_V_PER_M2: float = (1.0 / math.sqrt(2.0)) * EFG_HARTREE_AU_TO_V_PER_M2
+# Mixed Ry / (e * Bohr^2) potential derivative unit = 0.5 * E_h / (e * a_0^2)
+EFG_RY_PER_E_BOHR2_TO_V_PER_M2: float = 0.5 * EFG_HARTREE_AU_TO_V_PER_M2
+# EPR / QE-GIPAW hyperfine Gauss -> MHz: (g_e * mu_B * 10^-4 T) / (h * 10^6) = 2.80249514... MHz / Gauss
+HFI_GAUSS_TO_MHZ: float = (FREE_ELECTRON_G * (MUB_MEV_PER_T * 1.0e-3 * _E_CHARGE_C) * 1.0e-4) / (_H_PLANCK_JS * 1.0e6)
+HFI_1E4_CMINV_TO_MHZ: float = 2.99792458  # 10^-4 cm^-1 * c / 10^6 MHz
 # C_Q [MHz] = (e * 10^-28 / (h * 10^6)) * Q [barn] * V_ZZ [V/m^2]
 # For V_ZZ in 10^21 V/m^2: 24.17989242... MHz / (barn * 10^21 V/m^2)
 # For V_ZZ in Hartree a.u.: 234.96478... MHz / (barn * a.u.)
@@ -375,24 +382,44 @@ class EFGSiteData:
         isotope_or_element: str,
         v_tensor: np.ndarray | Sequence[Sequence[float]],
         *,
-        unit: Literal["hartree_au", "au", "rydberg_au", "1e21_V_per_m2", "V_per_m2"] = "hartree_au",
+        unit: Literal[
+            "hartree_au",
+            "au",
+            "rydberg_au",
+            "ry_per_e_bohr2",
+            "1e21_V_per_m2",
+            "V_per_m2",
+        ] = "hartree_au",
         quadrupole_barn_override: float | None = None,
         source: str = "qe_gipaw",
     ) -> "EFGSiteData":
+        """
+        Constructs `EFGSiteData` from a `3 x 3` Cartesian EFG tensor `V_{\\alpha\\beta}`.
+
+        Unit conventions:
+          - `'hartree_au'` (`'au'`, QE-GIPAW native output): `E_h / (e * a_0^2) = 9.71736243e21 V/m^2`.
+          - `'rydberg_au'`: Gaussian Rydberg atomic units (`q_0 = e / sqrt(2)`, `E_0 = 1 Ry = E_h / 2`),
+            so `1 rydberg_au = (1 / sqrt(2)) * E_h / (e * a_0^2)`.
+          - `'ry_per_e_bohr2'`: mixed `1 Ry / (e * a_0^2) = 0.5 * E_h / (e * a_0^2)`.
+          - `'1e21_V_per_m2'` or `'V_per_m2'`: SI electric field gradient units.
+        """
         iso = default_nmr_isotope_for_element(isotope_or_element)
         q_barn = float(iso.quadrupole_barn if quadrupole_barn_override is None else quadrupole_barn_override)
         u_low = str(unit).strip().lower()
-        if u_low in ("hartree_au", "au", "ha_per_bohr2"):
+        if u_low in ("hartree_au", "au", "ha_per_bohr2", "ha_per_e_bohr2"):
             scale_vm2 = EFG_HARTREE_AU_TO_V_PER_M2
-        elif u_low in ("rydberg_au", "ry_per_bohr2"):
+        elif u_low == "rydberg_au":
             scale_vm2 = EFG_RYDBERG_AU_TO_V_PER_M2
+        elif u_low in ("ry_per_e_bohr2", "ry_per_bohr2"):
+            scale_vm2 = EFG_RY_PER_E_BOHR2_TO_V_PER_M2
         elif u_low in ("1e21_v_per_m2", "10^21_v_per_m2"):
             scale_vm2 = 1.0e21
         elif u_low == "v_per_m2":
             scale_vm2 = 1.0
         else:
             raise ValueError(
-                f"Unknown EFG unit {unit!r}; expected 'hartree_au' ('au'), 'rydberg_au', '1e21_V_per_m2', or 'V_per_m2'."
+                f"Unknown EFG unit {unit!r}; expected 'hartree_au' ('au'), 'rydberg_au', "
+                "'ry_per_e_bohr2', '1e21_V_per_m2', or 'V_per_m2'."
             )
 
         v_raw = scale_vm2 * np.asarray(v_tensor, dtype=np.float64).reshape(3, 3)
@@ -1171,6 +1198,17 @@ def parse_wannier90_hr(
     )
 
 
+def _hfi_unit_to_mhz_scale(unit_str: str) -> float:
+    u = str(unit_str).strip().lower().replace(" ", "")
+    if u in ("mhz", ""):
+        return 1.0
+    if u in ("g", "gauss"):
+        return HFI_GAUSS_TO_MHZ
+    if "10^-4cm^-1" in u or "1e-4cm^-1" in u:
+        return HFI_1E4_CMINV_TO_MHZ
+    raise ValueError(f"Unsupported QE-GIPAW hyperfine output unit {unit_str!r}; expected 'MHz', 'Gauss' ('G'), or '10^-4 cm^-1'.")
+
+
 def parse_qe_gipaw_output(
     text_or_path: str | pathlib.Path,
     *,
@@ -1180,11 +1218,14 @@ def parse_qe_gipaw_output(
     num_magnetic_ions_in_cell: int = 1,
 ) -> Dict[str, Any]:
     """
-    Parses official QE-GIPAW output text for:
-      1. `efg`: total `3 x 3` EFG tensors (`a.u.` = Hartree atomic units, or `10^21 V/m^2`) -> `EFGSiteData`,
-      2. `nmr`: total `3 x 3` NMR chemical shielding tensors (`ppm`) -> `NMRShieldingSiteData`,
-      3. `hyperfine`: Fermi-contact + dipolar (`MHz`) -> `HyperfineCouplingEntry` (`resolution="site_summed"`),
-      4. `g_tensor`: EPR `Delta g` (`ppm`) or total `g_tensor` (`g_e * I_3 + 10^-6 Delta_g`).
+    Parses official `qe-gipaw` Fortran stdout (`efg.f90`, `nmr_shift.f90`, `hyperfine.f90`,
+    `g_tensor_crystal.f90`) as well as explicit per-atom tensor blocks for:
+      1. `efg`: `----- total EFG -----` / `----- total EFG (symmetrized) -----` (`a.u.` = Hartree a.u.) -> `EFGSiteData`,
+      2. `nmr`: `Atom N El ... Total sigma:` `3 x 3` NMR chemical shielding tensors (`ppm`) -> `NMRShieldingSiteData`,
+      3. `hyperfine`: `----- total dipolar (symmetrized) -----` (`3 x 3` per atom) +
+         `----- Fermi contact in MHz|Gauss|10^-4 cm^-1 -----` (`bare / GIPAW / core-relax / total`)
+         -> `HyperfineCouplingEntry` (`resolution="site_summed"`),
+      4. `g_tensor`: `Delta g - total` (or `Delta_g total (ppm)`) -> `g_e * I_3 + 10^-6 Delta_g`.
     """
     txt = _read_text_or_path(text_or_path)
     lines = txt.splitlines()
@@ -1194,19 +1235,33 @@ def parse_qe_gipaw_output(
     efg_sites: Dict[int, EFGSiteData] = {}
     shielding_sites: Dict[int, NMRShieldingSiteData] = {}
     hyperfine_entries: List[HyperfineCouplingEntry] = []
+    explicit_hf_atoms: set[int] = set()
+    gipaw_dip_raw: Dict[int, Tuple[str, np.ndarray]] = {}
+    gipaw_fc_raw: Dict[int, Tuple[str, float, str]] = {}
+    last_hfi_unit = "MHz"
     epr_g_tensor: np.ndarray | None = None
 
     float_re = r"[+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?"
     row3_re = re.compile(rf"^\s*(?:[A-Za-z]+\s+\d+\s+)?({float_re})\s+({float_re})\s+({float_re})\s*$")
+    atom_row3_re = re.compile(
+        rf"^\s*([A-Za-z]{{1,2}}\d*)\s+(\d+)\s+({float_re})\s+({float_re})\s+({float_re})\s*$"
+    )
 
     idx = 0
     while idx < len(lines):
         ln = lines[idx]
+        ln_norm = ln.replace("D", "e").replace("d", "e")
 
-        # (A) QE-GIPAW EFG tensor block:
-        # e.g. `----- total EFG (symmetrized) -----` or `Atom: 1 Cl   EFG tensor (a.u.):`
+        # Track upstream `----- dipolar in <unit> -----` unit header if present in hyperfine.f90
+        m_dip_unit = re.search(r"-----\s*dipolar\s+in\s+([A-Za-z0-9^\-\/\s]+?)\s*-----", ln, flags=re.IGNORECASE)
+        if m_dip_unit:
+            last_hfi_unit = m_dip_unit.group(1).strip()
+            idx += 1
+            continue
+
+        # (A1) Explicit single-atom EFG header: `Atom: 1 Cl   EFG tensor (a.u.):`
         m_efg_hdr = re.search(
-            r"Atom\s*:?\s*(\d+)\s+([A-Za-z]{1,2}\d*)\s+.*?(?:total\s+)?EFG.*?\((a\.u\.|hartree_au|rydberg_au|10\^21\s*V/m\^2|1e21_V_per_m2)\)",
+            r"Atom\s*:?\s*(\d+)\s+([A-Za-z]{1,2}\d*)\s+.*?(?:total\s+)?EFG.*?\((a\.u\.|hartree_au|rydberg_au|ry_per_e_bohr2|10\^21\s*V/m\^2|1e21_V_per_m2)\)",
             ln,
             flags=re.IGNORECASE,
         )
@@ -1214,7 +1269,14 @@ def parse_qe_gipaw_output(
             at_i = int(m_efg_hdr.group(1)) - 1
             el_s = m_efg_hdr.group(2)
             u_raw = m_efg_hdr.group(3).lower().replace(" ", "")
-            u_norm: Any = "1e21_V_per_m2" if "21" in u_raw else ("rydberg_au" if "ry" in u_raw else "hartree_au")
+            if "21" in u_raw:
+                u_norm: Any = "1e21_V_per_m2"
+            elif "ry_per" in u_raw:
+                u_norm = "ry_per_e_bohr2"
+            elif "ry" in u_raw:
+                u_norm = "rydberg_au"
+            else:
+                u_norm = "hartree_au"
             rows_v = []
             for k in range(1, 5):
                 if idx + k < len(lines):
@@ -1229,33 +1291,45 @@ def parse_qe_gipaw_output(
                 idx += 3
                 continue
 
-        # Also support standard QE-GIPAW `----- total EFG -----` multi-atom listing:
+        # (A2) Official QE-GIPAW `efg.f90` `----- total EFG -----` / `----- total EFG (symmetrized) -----`:
         if "total efg" in ln.lower() and "atom" not in ln.lower():
             idx += 1
             while idx < len(lines):
-                m_at = re.match(
-                    rf"^\s*([A-Za-z]{{1,2}}\d*)\s+(\d+)\s+({float_re})\s+({float_re})\s+({float_re})",
-                    lines[idx],
-                )
+                s_cur = lines[idx].strip()
+                if not s_cur:
+                    idx += 1
+                    continue
+                if s_cur.startswith(("---", "===", "***")) or re.search(
+                    r"\b(?:Vxx|Vyy|Vzz|Cq|NQR|NMR|Atom|dipolar|Fermi|Delta[_\s-]*g|JOB\s+DONE)\b",
+                    s_cur,
+                    flags=re.IGNORECASE,
+                ):
+                    break
+                m_at = atom_row3_re.match(lines[idx].replace("D", "e").replace("d", "e"))
                 if m_at and idx + 2 < len(lines):
                     el_s = m_at.group(1)
                     at_i = int(m_at.group(2)) - 1
                     r0 = [float(m_at.group(3)), float(m_at.group(4)), float(m_at.group(5))]
-                    t1 = lines[idx + 1].split()
-                    t2 = lines[idx + 2].split()
-                    if len(t1) >= 3 and len(t2) >= 3:
+                    m1 = atom_row3_re.match(lines[idx + 1].replace("D", "e").replace("d", "e"))
+                    m2 = atom_row3_re.match(lines[idx + 2].replace("D", "e").replace("d", "e"))
+                    if m1 and m2:
+                        r1 = [float(m1.group(3)), float(m1.group(4)), float(m1.group(5))]
+                        r2 = [float(m2.group(3)), float(m2.group(4)), float(m2.group(5))]
+                    else:
+                        t1 = lines[idx + 1].split()
+                        t2 = lines[idx + 2].split()
+                        if len(t1) < 3 or len(t2) < 3:
+                            break
                         r1 = [float(t1[-3]), float(t1[-2]), float(t1[-1])]
                         r2 = [float(t2[-3]), float(t2[-2]), float(t2[-1])]
-                        iso_sym = iso_map.get(at_i, el_s)
-                        efg_sites[at_i] = EFGSiteData.from_efg_tensor(at_i, iso_sym, [r0, r1, r2], unit="hartree_au")
-                        idx += 3
-                        continue
-                elif lines[idx].strip().startswith(("=", "*")) or "NQR" in lines[idx] or "NMR" in lines[idx]:
-                    break
-                idx += 1
+                    iso_sym = iso_map.get(at_i, el_s)
+                    efg_sites[at_i] = EFGSiteData.from_efg_tensor(at_i, iso_sym, [r0, r1, r2], unit="hartree_au")
+                    idx += 3
+                    continue
+                break
             continue
 
-        # (B) QE-GIPAW NMR chemical shielding block:
+        # (B) Official QE-GIPAW `nmr_shift.f90` NMR chemical shielding block:
         # `Atom  1  Cl   pos: (...)  Total sigma: ...` followed by 3x3 matrix in ppm
         m_sig = re.search(
             r"Atom\s*:?\s*(\d+)\s+([A-Za-z]{1,2}\d*).*?(?:Total\s+sigma|NMR\s+shielding\s+tensor)",
@@ -1278,7 +1352,91 @@ def parse_qe_gipaw_output(
                 idx += 3
                 continue
 
-        # (C) QE-GIPAW Hyperfine block (`Atom: 1 Cl ... Hyperfine tensor (MHz):` or `dipolar (MHz)` + `Fermi contact (MHz)`)
+        # (C1) Official QE-GIPAW `hyperfine.f90` `----- total dipolar (symmetrized) -----`
+        # Format 1000: `5X,A,I3,2X,3(F14.6,2X)` (3 rows per atom na = 1..nat)
+        if re.search(r"-----\s*total\s+dipolar", ln, flags=re.IGNORECASE):
+            m_inline_u = re.search(r"\bin\s+(MHz|Gauss|G|10\^-4\s*cm\^-1)\b", ln, flags=re.IGNORECASE)
+            if m_inline_u:
+                last_hfi_unit = m_inline_u.group(1).strip()
+            idx += 1
+            while idx < len(lines):
+                s_cur = lines[idx].strip()
+                if not s_cur:
+                    idx += 1
+                    continue
+                if s_cur.startswith(("---", "===", "***")) or re.search(
+                    r"\b(?:Axx|Ayy|Azz|axis\s*=|Fermi|Atom|Total\s+sigma|EFG|Delta[_\s-]*g|JOB\s+DONE)\b",
+                    s_cur,
+                    flags=re.IGNORECASE,
+                ):
+                    break
+                m0 = atom_row3_re.match(lines[idx].replace("D", "e").replace("d", "e"))
+                if m0 and idx + 2 < len(lines):
+                    m1 = atom_row3_re.match(lines[idx + 1].replace("D", "e").replace("d", "e"))
+                    m2 = atom_row3_re.match(lines[idx + 2].replace("D", "e").replace("d", "e"))
+                    if m1 and m2 and m0.group(2) == m1.group(2) == m2.group(2):
+                        el_s = m0.group(1)
+                        at_i = int(m0.group(2)) - 1
+                        dip_mat = np.array(
+                            [
+                                [float(m0.group(3)), float(m0.group(4)), float(m0.group(5))],
+                                [float(m1.group(3)), float(m1.group(4)), float(m1.group(5))],
+                                [float(m2.group(3)), float(m2.group(4)), float(m2.group(5))],
+                            ],
+                            dtype=np.float64,
+                        )
+                        gipaw_dip_raw[at_i] = (el_s, dip_mat)
+                        idx += 3
+                        continue
+                break
+            continue
+
+        # (C2) Official QE-GIPAW `hyperfine.f90` `----- Fermi contact in MHz|Gauss|10^-4 cm^-1 -----`
+        # Header: `bare   GIPAW   core-relax   total`
+        # Format 1002: `5X,A,I3,2X,4(F14.6,2X)` (total is final column)
+        m_fc_hdr = re.search(
+            r"-----\s*Fermi\s+contact(?:\s+in\s+([A-Za-z0-9^\-\/\s]+?))?\s*-----",
+            ln,
+            flags=re.IGNORECASE,
+        )
+        if m_fc_hdr:
+            fc_unit = (m_fc_hdr.group(1) or last_hfi_unit).strip()
+            last_hfi_unit = fc_unit
+            idx += 1
+            seen_fc_rows = False
+            while idx < len(lines):
+                s_cur = lines[idx].strip()
+                if not s_cur:
+                    idx += 1
+                    continue
+                if re.search(r"\bbare\b.*?\bgipaw\b.*?\btotal\b", s_cur, flags=re.IGNORECASE):
+                    idx += 1
+                    continue
+                if s_cur.startswith(("---", "===", "***")) or re.search(
+                    r"\b(?:Atom|Total\s+sigma|EFG|Delta[_\s-]*g|dipolar|JOB\s+DONE)\b",
+                    s_cur,
+                    flags=re.IGNORECASE,
+                ):
+                    break
+                m_fc_row = re.match(
+                    rf"^\s*([A-Za-z]{{1,2}}\d*)\s+(\d+)\s+((?:{float_re}\s*)+)$",
+                    lines[idx].replace("D", "e").replace("d", "e"),
+                )
+                if m_fc_row:
+                    el_s = m_fc_row.group(1)
+                    at_i = int(m_fc_row.group(2)) - 1
+                    cols = [float(x) for x in m_fc_row.group(3).split()]
+                    if cols:
+                        gipaw_fc_raw[at_i] = (el_s, float(cols[-1]), fc_unit)
+                        seen_fc_rows = True
+                        idx += 1
+                        continue
+                if seen_fc_rows:
+                    break
+                idx += 1
+            continue
+
+        # (C3) Explicit single-atom Hyperfine block (`Atom: 1 Cl ... Hyperfine tensor (MHz|T/mu_B):`)
         m_hf = re.search(
             r"Atom\s*:?\s*(\d+)\s+([A-Za-z]{1,2}\d*).*?Hyperfine\s+tensor\s*\((MHz|T/mu_B)\)",
             ln,
@@ -1302,8 +1460,6 @@ def parse_qe_gipaw_output(
             if len(rows_h) == 3:
                 mat_h = np.array(rows_h, dtype=np.float64)
                 if hf_unit == "mhz":
-                    # Note: QE-GIPAW total hyperfine in MHz is normalized to total cell spin S_tot = N_mag * S_ion;
-                    # per-ion summed coupling scales by 1.0 (since sum_i A_{ni} S_ion == A_tot * S_ion)!
                     g_loc = g_map.get(at_i, 2.0)
                     ent = HyperfineCouplingEntry.from_spin_hyperfine_MHz(
                         at_i,
@@ -1328,11 +1484,17 @@ def parse_qe_gipaw_output(
                         source="qe_gipaw",
                     )
                 hyperfine_entries.append(ent)
+                explicit_hf_atoms.add(at_i)
                 idx += 3
                 continue
 
-        # (D) QE-GIPAW EPR Delta-g tensor (in ppm): `Delta_g total (ppm)` or `g-tensor:`
-        if re.search(r"Delta[_\s-]*g\s+(?:total\s*)?\(ppm\)", ln, flags=re.IGNORECASE):
+        # (D) Official QE-GIPAW `g_tensor_crystal.f90` EPR Delta-g tensor (in ppm):
+        # Matches `Delta g - total`, `Delta_g total (ppm)`, `Delta g - total (in ppm)`
+        if re.search(
+            r"^\s*Delta[_\s-]*g\s*(?:-\s*)?total(?:\s*\((?:in\s+)?ppm\))?\s*:?\s*$",
+            ln,
+            flags=re.IGNORECASE,
+        ) or re.search(r"Delta[_\s-]*g\s+(?:total\s*)?\(ppm\)", ln, flags=re.IGNORECASE):
             rows_g = []
             for k in range(1, 5):
                 if idx + k < len(lines):
@@ -1348,6 +1510,44 @@ def parse_qe_gipaw_output(
 
         idx += 1
 
+    # Assemble official QE-GIPAW `hyperfine.f90` (`total dipolar` + `Fermi contact`) entries
+    for at_i in sorted(set(gipaw_dip_raw.keys()) | set(gipaw_fc_raw.keys())):
+        if at_i in explicit_hf_atoms:
+            continue
+        el_dip, dip_raw = gipaw_dip_raw.get(at_i, ("", np.zeros((3, 3), dtype=np.float64)))
+        el_fc, fc_raw, fc_u = gipaw_fc_raw.get(at_i, ("", 0.0, last_hfi_unit))
+        el_s = el_fc or el_dip
+        dip_scale = _hfi_unit_to_mhz_scale(last_hfi_unit if at_i not in gipaw_fc_raw else fc_u)
+        fc_scale = _hfi_unit_to_mhz_scale(fc_u)
+        dip_mhz = dip_scale * dip_raw
+        fc_mhz = fc_scale * float(fc_raw)
+        tot_mhz = dip_mhz + fc_mhz * np.eye(3, dtype=np.float64)
+        iso_sym = iso_map.get(at_i, el_s)
+        try:
+            iso_o = default_nmr_isotope_for_element(iso_sym)
+        except KeyError:
+            if float(np.max(np.abs(tot_mhz))) <= 1.0e-12 and at_i not in iso_map:
+                continue
+            raise
+        g_loc = g_map.get(at_i, 2.0)
+        ent = HyperfineCouplingEntry.from_spin_hyperfine_MHz(
+            at_i,
+            iso_o.symbol,
+            tot_mhz,
+            g_tensor=g_loc,
+            spin_site_index=None,
+            resolution="site_summed",
+            source="qe_gipaw",
+        )
+        g_m = float(g_loc) * np.eye(3) if isinstance(g_loc, (int, float)) else np.asarray(g_loc).reshape(3, 3)
+        g_inv = np.linalg.inv(g_m)
+        gamma_val = float(iso_o.gamma_MHz_per_T)
+        ent.A_fermi_contact_T_per_muB = (fc_mhz / gamma_val) * g_inv
+        ent.A_dipolar_T_per_muB = (dip_mhz / gamma_val) @ g_inv
+        hyperfine_entries.append(ent)
+
+    hyperfine_entries.sort(key=lambda h: int(h.nucleus_index))
+
     return {
         "efg_sites": efg_sites,
         "shielding_sites": shielding_sites,
@@ -1356,6 +1556,7 @@ def parse_qe_gipaw_output(
         "meta": {
             "total_spin_S_per_magnetic_ion": float(total_spin_S_per_magnetic_ion),
             "num_magnetic_ions_in_cell": int(num_magnetic_ions_in_cell),
+            "hyperfine_output_unit": last_hfi_unit,
         },
     }
 

@@ -38,7 +38,8 @@ class TestNotebookMcpAndStmPayloads(unittest.TestCase):
 
             api_doc = disp.call_tool("equipoise_api", {"topic": "all"})
             self.assertIn("Snapshot", api_doc["stm_snapshot"])
-            self.assertEqual(len(api_doc["models"]), 18)
+            self.assertEqual(len(api_doc["models"]), len(eq.list_supported_models()))
+            self.assertEqual(len(api_doc["models"]), 20)
 
             # 1. Bare expression evaluation, persistent globals, stdout isolation
             r1 = disp.call_tool(
