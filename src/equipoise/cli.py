@@ -14,6 +14,12 @@ import pathlib
 import sys
 from typing import Any, Dict, List, Sequence
 
+from .cross_check import (
+    compare_dynamical_solvers,
+    compare_finite_t_solvers,
+    list_cross_check_suites,
+    verify_cross_methods,
+)
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
@@ -43,6 +49,13 @@ def _parse_float_list(raw: str) -> List[float]:
     parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
     if len(parts) < 2:
         raise argparse.ArgumentTypeError(f"Expected >= 2 comma-separated floats, got {raw!r}")
+    return parts
+
+
+def _parse_one_or_more_floats(raw: str) -> List[float]:
+    parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
+    if len(parts) < 1:
+        raise argparse.ArgumentTypeError(f"Expected >= 1 comma-separated float(s), got {raw!r}")
     return parts
 
 
@@ -281,7 +294,71 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_scn.add_argument("--json-out", type=str, default=None)
     p_scn.add_argument("--html-out", type=str, default=None)
 
-    # 7. mcp
+    # 7. verify (12-domain built-in cross-method verification suite)
+    p_ver = sub.add_parser(
+        "verify",
+        help="Run built-in 12-domain multi-method cross-verification suites (exact vs variational / QMC / TFD / LSWT / CMC)",
+    )
+    p_ver.add_argument(
+        "--suite",
+        type=str,
+        default="all",
+        help="Comma-separated suite names or aliases (default 'all'; e.g. 'kitaev,thermo,dynamics,spin_ice')",
+    )
+    p_ver.add_argument("--list", action="store_true", help="List available cross-verification suites and exit")
+    p_ver.add_argument("--seed", type=int, default=42)
+    p_ver.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
+    p_ver.add_argument("--json-out", type=str, default=None, help="Optional JSON output file path")
+
+    # 8. compare-thermo (ad-hoc multi-method finite-T thermodynamics cross-check)
+    p_cth = sub.add_parser(
+        "compare-thermo",
+        help="Compare finite-T solvers (exact_full, sector_exact, free_xx_exact, purification, ftlm, metts, majorana_qmc) on one model",
+    )
+    _add_model_args(p_cth)
+    p_cth.add_argument(
+        "--temperatures",
+        type=_parse_one_or_more_floats,
+        default=[8.0, 25.0, 80.0],
+        help="Comma-separated temperatures in K (default 8.0,25.0,80.0)",
+    )
+    p_cth.add_argument(
+        "--solvers",
+        type=str,
+        default="auto",
+        help="Comma-separated finite-T solver list or 'auto' / 'all'",
+    )
+    p_cth.add_argument("--chi", type=int, default=16, help="Max MPS bond dimension for purification/metts")
+    p_cth.add_argument("--ftlm-samples", type=int, default=28, help="Stochastic FTLM samples")
+    p_cth.add_argument("--metts-samples", type=int, default=20, help="METTS Markov samples")
+    p_cth.add_argument("--tol", type=float, default=2.5e-2, help="Energy discrepancy tolerance in meV/site")
+    p_cth.add_argument("--no-susceptibility", action="store_true", help="Skip Kubo chi_zz(T) comparison")
+    p_cth.add_argument("--seed", type=int, default=42)
+    p_cth.add_argument("--json-out", type=str, default=None)
+
+    # 9. compare-dynamics (ad-hoc exact Lehmann vs Barthel TFD S(q,w;T) & NMR 1/T1 cross-check)
+    p_cdy = sub.add_parser(
+        "compare-dynamics",
+        help="Compare exact full-spectrum Lehmann 3x3 S(q,w;T) vs Barthel TFD real-time MPS & Moriya NMR 1/T1",
+    )
+    _add_model_args(p_cdy)
+    p_cdy.add_argument(
+        "--temperatures",
+        type=_parse_one_or_more_floats,
+        default=[8.0],
+        help="Comma-separated temperatures in K (default 8.0)",
+    )
+    p_cdy.add_argument("--t-max", dest="t_max", type=float, default=6.0, help="Max real-time horizon in meV^-1")
+    p_cdy.add_argument("--dt", type=float, default=0.08, help="Real-time step in meV^-1")
+    p_cdy.add_argument("--broadening", type=float, default=None, help="Gaussian/Lorentzian broadening eta in meV (default 0.28)")
+    p_cdy.add_argument("--chi-cool", type=int, default=24, help="TFD imaginary-time cooling bond dimension")
+    p_cdy.add_argument("--chi-dyn", type=int, default=32, help="Barthel real-time evolution bond dimension")
+    p_cdy.add_argument("--isotope", type=str, default="63Cu", help="NMR nuclear isotope for Moriya 1/T1 check")
+    p_cdy.add_argument("--hyperfine", type=float, default=1.0, help="Hyperfine coupling A_hf in T / mu_B")
+    p_cdy.add_argument("--no-cpp", action="store_true", help="Force pure-Python execution")
+    p_cdy.add_argument("--json-out", type=str, default=None)
+
+    # 10. mcp
     p_mcp = sub.add_parser("mcp", help="Run the KAME-style embedded-kernel & .ipynb stdio MCP JSON-RPC 2.0 server")
     p_mcp.add_argument("--notebook", type=str, default=None, help="Bind to a specific .ipynb notebook path on disk")
     p_mcp.add_argument("--workspace", type=str, default=None, help="Workspace directory for relative notebook/plot paths")
@@ -311,7 +388,79 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"    Solvers    : {', '.join(m['native_solvers'])}")
         return 0
 
+    if args.cmd == "verify":
+        if args.list:
+            suites_meta = list_cross_check_suites()
+            if args.json:
+                print(json.dumps(suites_meta, indent=2, ensure_ascii=False))
+            else:
+                for sm in suites_meta:
+                    print(f"- {sm['suite']:<30s}: {sm['description']}")
+            return 0
+        rep = verify_cross_methods(args.suite, seed=args.seed, raise_on_failure=False)
+        payload = rep.to_dict()
+        _save_outputs(payload, args.json_out, None, quiet=args.json)
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(rep.format_table())
+        return 0 if rep.all_passed else 2
+
     spec = _build_spec_from_args(args)
+
+    if args.cmd == "compare-thermo":
+        s_arg = str(args.solvers).strip()
+        solvers_sel: Sequence[str] | None
+        if not s_arg or s_arg.lower() == "auto":
+            solvers_sel = None
+        elif s_arg.lower() == "all":
+            solvers_sel = ("all",)
+        else:
+            solvers_sel = [tok.strip() for tok in s_arg.split(",") if tok.strip()]
+        rep_th = compare_finite_t_solvers(
+            spec,
+            args.temperatures,
+            solvers=solvers_sel,
+            chi_max=args.chi,
+            ftlm_samples=args.ftlm_samples,
+            metts_samples=args.metts_samples,
+            compute_susceptibility=not args.no_susceptibility,
+            energy_tol_meV=args.tol,
+            seed=args.seed,
+        )
+        payload_th = rep_th.to_dict()
+        _save_outputs(payload_th, args.json_out, None, quiet=args.json)
+        if args.json:
+            print(json.dumps(payload_th, indent=2, ensure_ascii=False))
+        else:
+            print(rep_th.format_table())
+        return 0 if rep_th.all_consistent else 2
+
+    if args.cmd == "compare-dynamics":
+        eta_dyn = (
+            float(args.broadening)
+            if args.broadening is not None
+            else (float(args.spectral_eta) if args.spectral_eta is not None else 0.28)
+        )
+        rep_dy = compare_dynamical_solvers(
+            spec,
+            args.temperatures,
+            t_max_meV_inv=args.t_max,
+            dt_meV_inv=args.dt,
+            eta_broadening_meV=eta_dyn,
+            chi_cool=args.chi_cool,
+            chi_dyn=args.chi_dyn,
+            nmr_isotope=args.isotope,
+            hyperfine_T_per_muB=args.hyperfine,
+            use_cpp=not args.no_cpp,
+        )
+        payload_dy = rep_dy.to_dict()
+        _save_outputs(payload_dy, args.json_out, None, quiet=args.json)
+        if args.json:
+            print(json.dumps(payload_dy, indent=2, ensure_ascii=False))
+        else:
+            print(rep_dy.format_table())
+        return 0 if rep_dy.passed else 2
 
     if args.cmd == "analyze":
         ana = analyze_model(spec)

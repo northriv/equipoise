@@ -321,6 +321,16 @@ from .effective_models import (
     cluster_perturbation_susceptibility,
     project_residual_perturbation,
 )
+from .cross_check import (
+    CrossCheckItem,
+    CrossCheckSuiteReport,
+    DynamicalComparisonReport,
+    FiniteTComparisonReport,
+    compare_dynamical_solvers,
+    compare_finite_t_solvers,
+    list_cross_check_suites,
+    verify_cross_methods,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -595,4 +605,12 @@ __all__ = [
     "scan_kagome_ice_111_field",
     "simulate_spin_ice_17o_nmr",
     "render_lswt_spin_ice_html",
+    "FiniteTComparisonReport",
+    "DynamicalComparisonReport",
+    "CrossCheckItem",
+    "CrossCheckSuiteReport",
+    "compare_finite_t_solvers",
+    "compare_dynamical_solvers",
+    "list_cross_check_suites",
+    "verify_cross_methods",
 ]

@@ -4451,6 +4451,10 @@ def _compare_solvers_impl(
             "impurity_entanglement_entropy": ob.get("impurity_entanglement_entropy"),
             "kondo_peak_A0": ob.get("kondo_peak_A0"),
             "regime_diagnosis": ob.get("regime_diagnosis"),
+            "classical_energy_per_spin": ob.get("classical_energy_per_spin"),
+            "zero_point_energy_per_spin": ob.get("zero_point_energy_per_spin"),
+            "dynamically_stable": ob.get("dynamically_stable"),
+            "esr_active_modes_GHz": ob.get("esr_active_modes_GHz"),
             "elapsed_s": ob.get("elapsed_s"),
         }
         comparison_metrics["per_solver"][s_name] = entry

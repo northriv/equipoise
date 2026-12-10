@@ -85,6 +85,35 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | Finite-$T$ quantum impurity, single-band Mott crossover/transition & bilayer dimer correlations | `solve_finite_t_anderson_impurity`, `run_ed_dmft`, `run_bilayer_rung_cdmft` | Broadening-free Matsubara $G(i\omega_n), \Sigma(i\omega_n)$ + bath-sensitivity audits (`N_b in {2..4}` interactive; flags `unconverged_*`); refuses `2×2×2 + bath` thermal ED & small-bath broken-symmetry Nambu claims. |
 | Weakly coupled ions/dimers above $T_c$ ($H = H_0 + V_{\mathrm{inter}}$) | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | Per-ion normalized CPT/RPA (`bonds_normalization="per_cluster"`); refuses Stoner instabilities $\lambda_{\max}(T) \ge 1$. |
 
+## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
+
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **12 canonical domain suites** in one command (~9 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+
+```bash
+# 1. Run all 12 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice)
+PYTHONPATH=src:cpp python3 -m equipoise verify
+
+# 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
+PYTHONPATH=src:cpp python3 -m equipoise compare --model kitaev_honeycomb --l1 3 --l2 2 --boundary torus --K -4.0 --solvers ed,free_majorana,camps
+PYTHONPATH=src:cpp python3 -m equipoise compare-thermo --model kitaev_honeycomb --l1 2 --l2 2 --boundary torus --K -4.0 --temperatures 4.0,15.0,60.0
+PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_chain --sites 4 --boundary open --Jx 1.0 --Jy 0.7 --Jz 1.3 --Dm 0.0,0.0,0.35 --temperatures 8.0
+```
+
+| Suite Key (`--suite`) | Physical Problem & Observable | Independent Methods Cross-Checked Head-to-Head | Verified Discrepancy |
+| :--- | :--- | :--- | :---: |
+| `kitaev` (`kitaev_representations`) | 2D Kitaev torus $E_0/P$, $u(T)$, & 2-vison quench $S^{\alpha\alpha}(t)$ | Statevector Lanczos ED $\leftrightarrow$ Free Majorana BdG $\leftrightarrow$ 32 Spin $\mathbb{Z}_2$ Flux Sectors $\leftrightarrow$ 20-Coset Spin CAMPS | $2.0 \times 10^{-11}$ |
+| `toric` (`stabilizer_toric_code`) | 2D Toric Code ground-state energy $E_0/P$ | Symplectic Pauli Stabilizer Tableau $\leftrightarrow$ Lanczos ED $\leftrightarrow$ $\chi = 1$ Spin CAMPS | $< 10^{-14}$ |
+| `spin1` (`spin1_aklt_spt`) | $S = 1$ AKLT bond energy ($-2/3$) & $E_0/L$ | Analytical $\chi = 2$ `aklt_exact` MPS $\leftrightarrow$ $U(1)_{S^z}$ Sector ED $\leftrightarrow$ Sparse FSA-MPO DMRG | $3.3 \times 10^{-11}$ |
+| `fermion` (`fermion_kondo_camps`) | $2\times 2$ Hubbard ladder & $L = 3$ Kondo lattice $E_0$ | Canonical $(N_\uparrow, N_\downarrow)$ / $(N_c, 2S^z)$ Kronecker ED $\leftrightarrow$ 12-Coset $\mathbb{Z}_2^F$ CAMPS $\leftrightarrow$ `(12,4,4)` Hybrid CAMPS & MPS | $< 10^{-12}$ |
+| `thermo` (`finite_t_four_way`) | Open 1D XX chain $u(T), C(T), \chi_{zz}^{\mathrm{Kubo}}(T)$ (plus 5-way Kitaev torus with `ftlm` & `majorana_qmc`) | Analytical Jordan–Wigner Free Fermions $\leftrightarrow$ Full-$2^L$ Lehmann Gibbs $\leftrightarrow$ $U(1)_{S^z}$ Sector Gibbs $\leftrightarrow$ Hauschild TFD MPS Purification | $4.0 \times 10^{-6}$ |
+| `dynamics` (`dynamics_barthel_vs_lehmann`) | Off-diagonal XYZ+DM $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & SI Moriya ${}^{63}\mathrm{Cu}$ $1/T_1(T)$ | Exact Full-Spectrum Lehmann Trace $\leftrightarrow$ Barthel Ancilla-Backwards TFD Real-Time MPS | $1.0 \times 10^{-3}$ ($< 0.5\%$ in $1/T_1$) |
+| `cef` (`cef_downfolding_multilevel`) | $t_{2g}^5$ exchange $(J, K, \Gamma, \Gamma')$ ($\zeta \ll U$) & $\mathrm{Yb^{3+}}$ $d_{\mathrm{keep}}=4$ multi-level CEF $\chi_{\alpha\beta}(T)$ | 36-State 2-Site Fock Downfolding $\leftrightarrow$ Closed-Form Rau–Lee–Kee Formula; Multi-Level CEF `exact_full` $\leftrightarrow$ General-$d$ TFD Purification | $3.1 \times 10^{-6}$ |
+| `impurity` (`impurity_and_dmft`) | Anderson impurity $A_f(\omega)$, $U = 0$ $G_0(i\omega_n)$, & Bethe lattice fixed point | Finite-$T \to 0$ Multi-Sector Lehmann $\leftrightarrow$ $T = 0$ Continued-Fraction Lanczos; Analytic $U=0$ Resolvent; Bethe $\lvert \Delta - t^2 G_{\mathrm{imp}}\rvert$ (`N_b = 4`) | $6.6 \times 10^{-4}$ ($2 \times 10^{-14}$ exact limits) |
+| `plateaus` (`plateaus_lswt_classical`) | Saturated `bernu_12` XXZ+DM modes, $2\times 2$ Shastry–Sutherland $E_0/P$, & 1D $O(3)$ $u(T)$ | 12-Mode 1-Magnon Quantum ED $\leftrightarrow$ $24\times 24$ Colpa LSWT ($< 10^{-13}$); $U(1)_{S^z}$ Plateau ED $\leftrightarrow$ $\chi = 1$ CAMPS ($-3/8$); Fisher (1964) Exact $\leftrightarrow$ PT Classical $O(3)$ MC | $9.1 \times 10^{-4}$ |
+| `spin_ice` (`spin_ice_cmc_and_ewald`) | $1\times 1\times 1$ ($N = 16$) Dipolar Spin Ice $u(T)$ & magnetized $\mathbf{q}=\mathbf{0}$ ${}^{17}\mathrm{O}$ internal field | Exact $2^{16} = 65{,}536$-State Boltzmann Partition Function $\leftrightarrow$ Loop+BKL Deterministic CMC; 3D Periodic Ewald ($N_d = 1/3$) $\leftrightarrow$ Direct Open-Sphere Lattice Sum | $2.4 \times 10^{-2}\text{ K}$ / $2.2 \times 10^{-3}\text{ T}$ |
+| `thermal_hall` (`thermal_hall_and_bec_qcp`) | Kagome+DM Berry curvature, isolated SS dimer, open-cluster $\kappa_{xy}$, & $\mathrm{YbCl_3}$ BEC-QCP | Colpa Symplectic $c_2$ Wilson Loop $\leftrightarrow$ 1-Magnon Spin-Flip Bloch; Triplon BdG $\leftrightarrow$ 16-State 4-Spin ED; Lehmann Kubo $+ 2M_E^z/T$ Ward Identity; Maxwell $(\partial M/\partial T)_H = (\partial S/\partial H)_T$ | $1.5 \times 10^{-12}$ |
+| `disorder` (`disorder_sdrg_stretched_nmr`) | Inhomogeneous 4-spin XXZ gap, quenched-disorder NMR $\langle K \rangle$, & $\beta = 1/2$ recovery | Log-Variable Dasgupta–Ma SDRG $\leftrightarrow$ 4-Spin ED; Site-Resolved vs Bulk $\chi_{zz}$ & First-Moment Knight-Shift Sum Rule; Pollak–Johnston Laplace Identity $\langle T_1 \rangle = 2 T_1^*$ | $3.4 \times 10^{-7}$ |
+
 ## Representative Benchmarks
 
 Full 21-row payload, memory, and timing tables (Python + NumPy vs. C++20 / NEON / `kamestm`) are documented in [`docs/benchmarks.md`](./docs/benchmarks.md).
@@ -116,10 +145,15 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. Pre-flight algebraic symmetry audit & ground-state cross-check on a J-K-Gamma cylinder
+# 1. One-call 12-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 12/12 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
+cmp_th = eq.compare_finite_t_solvers(
+    eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="open", Jx=2.0, Jy=2.0, Jz=0.0),
+    temperatures_K=[6.0, 20.0, 60.0],  # compares free_xx_exact, exact_full, sector_exact, purification, ftlm
+)
 
 # 2. Microscopic CEF+SOC -> 2-site Lowdin exchange -> Kubo chi(T) + 35Cl NMR / ESR pipeline
 pipe = eq.run_downfolding_pipeline([
