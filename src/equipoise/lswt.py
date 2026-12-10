@@ -93,12 +93,7 @@ def _orthonormal_local_triads(spin_dirs: np.ndarray) -> Tuple[np.ndarray, np.nda
             e1[mu] = np.array([sgn, 0.0, 0.0], dtype=np.float64)
             e2[mu] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         else:
-            # Project x-axis or z-axis orthogonal to v
-            ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            c2 = np.cross(v, ref)
-            c2 /= np.linalg.norm(c2)
-            # Set e1 = c2 x v? Check (e1 x e2): if e2 = (v x ref)/|...|, then e2 x v = ...
-            # Wait: let e1 = (ref x v)/|ref x v| or e2 = v x e1 so e1 x e2 = e1 x (v x e1) = v!
+            # Construct right-handed orthonormal triad (e1, e2, v) with e1 x e2 == v
             e1_vec = np.cross(np.array([0.0, 1.0, 0.0], dtype=np.float64), v)
             if np.linalg.norm(e1_vec) < 1.0e-8:
                 e1_vec = np.cross(np.array([1.0, 0.0, 0.0], dtype=np.float64), v)
@@ -1161,8 +1156,8 @@ def build_triangular_3sublattice_crystal_lswt(
     Supports exact classical stationary states across the coplanar manifold:
       - `"120"`: Zero-field 120-degree coplanar order (`h = 0`, `J_z <= J`).
       - `"Y"`: Low-field `0 <= h <= 3 J_z S` coplanar `Y` state (one spin along `-z`, two canted
-        symmetrically with `\cos\theta = (h + J S) / [(2 J_z + J) S]` at isotropic `J_z = J`: `\cos\theta = (h / (3 J S) + 1/3)`?
-        Exact formula below verified via `audit_stationarity` to `< 10^-14`!).
+        symmetrically with `\cos\theta = (3 J_z S + h) / [3 (J + J_z) S]`, verified via
+        `audit_stationarity` to `< 10^-14`).
       - `"uud"`: Exact collinear `1/3` plateau state `(0, 0, +1), (0, 0, +1), (0, 0, -1)` (classically
         degenerate with `"Y"` and `"V"` at `h = 3 J S` when `J_z = J`, and stabilized over finite
         `[h_c1, h_c2]` by quantum zero-point energy `Delta E_ZPE`!).
@@ -1178,19 +1173,8 @@ def build_triangular_3sublattice_crystal_lswt(
     e1 = np.array([1.0, 0.0, 0.0])
     e2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0])
     e3 = np.array([-0.5, 0.5 * math.sqrt(3.0), 0.0])
-    # In the 3-sublattice sqrt(3) x sqrt(3) coloring (c(m, n) = (m - n) mod 3 or (m + n) mod 3):
-    # With c(m*e1 + n*e2) = (m + 2n) mod 3:
-    #   +e1 shifts +1, +e2 shifts +2 (-1), +e3 = e2 - e1 shifts +1!
-    # Wait: let c(m, n) = (m + n) mod 3:
-    #   +e1: +1;  -e1: +2
-    #   +e2: +1;  -e2: +2
-    #   +e3 = e2 - e1: 0!! NO, e3 must connect DIFFERENT sublattices!
-    # Check c(m, n) = (m - n) mod 3:
-    #   +e1 (1, 0): +1; -e1: -1 (+2)
-    #   +e2 (0, 1): -1 (+2); -e2: +1
-    #   +e3 = e2 - e1 (-1, 1): (-1 - 1) = -2 = +1; -e3: -1 (+2)!
-    # EVERY SINGLE NN BOND CONNECTS DIFFERENT SUBLATTICES:
-    #   From sublattice u to sublattice (u + 1) mod 3 along {+e1, -e2, +e3} (3 bonds per sublattice -> 9 bonds per 3-site cell = 3 bonds/spin)!
+    # 3-sublattice sqrt(3) x sqrt(3) coloring c(m * e1 + n * e2) = (m - n) mod 3:
+    # From sublattice u to sublattice (u + 1) mod 3 along {+e1, -e2, +e3} (3 bonds/spin).
     pos = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -1289,20 +1273,15 @@ def compare_triangular_uud_coplanar_zpe(
     Chubukov-Golosov [J. Phys.: Condens. Matter 3, 2663 (1991)] quantum order-by-disorder diagnostic
     at the isotropic triangular `m / m_sat = 1/3` field `h = 3 J S`:
 
-    At `h = 3 J S`, an entire continuous 1-parameter family of coplanar umbrella/V-like states
-    `(S_A + S_B + S_C = (0, 0, S))` shares the **exact same classical energy** `E_cl / N = -J S^2`,
-    parametrized continuously by tilting angle `psi` away from collinear `uud` (`psi = 0`):
-        `n_A = n_B = (sin psi, 0, cos psi)`,
-        `n_C = (-2 sin psi, 0, 1 - 2 cos psi)` where `|n_C| = 1 <=> cos psi = (4 - 1) ...`
-    Wait: for general coplanar `S_A + S_B + S_C = (0, 0, 1)` with `|n_A| = |n_B| = |n_C| = 1`:
-      - Collinear `uud`: `n_A = (0,0,1), n_B = (0,0,1), n_C = (0,0,-1)` (`S_tot = (0, 0, 1)`).
-      - Continuous coplanar family at `h = 3 J S`: let `n_A = (sin a, 0, cos a)`,
-        `n_B = (sin b, 0, cos b)`, `n_C = (-sin a - sin b, 0, 1 - cos a - cos b)` with `|n_C|^2 == 1`!
-        For instance, choose `a` freely in `(0, pi/3]`: `|n_C|^2 = (sin a + sin b)^2 + (1 - cos a - cos b)^2 = 1`
-        solves analytically to `cos(b - a/2) = 1 / (2 cos(a/2))`!
+    At `h = 3 J S`, an entire continuous 1-parameter family of coplanar states with total cell spin
+    `S_A + S_B + S_C = (0, 0, S)` shares the **exact same classical energy** `E_cl / N = -J S^2`:
+      - Collinear `uud` (`psi = 0`): `n_A = (0, 0, -1), n_B = (0, 0, +1), n_C = (0, 0, +1)`.
+      - Continuous coplanar tilt family (`0 < psi <= 90 deg`): given `n_A = (sin a, 0, cos a)`
+        (`a = pi - psi`), `n_B` and `n_C` are uniquely determined up to reflection by
+        `n_B + n_C = (-sin a, 0, 1 - cos a)` with `|n_B| = |n_C| = 1`.
     Evaluates both classical and quantum `E_GS^{LSWT}` across this continuously degenerate classical
     manifold on an `n_q_grid x n_q_grid` Brillouin-zone mesh, proving `E_cl` is flat to `< 10^-14`
-    while quantum zero-point fluctuations uniquely select collinear `uud` (`a = 0`)!
+    while quantum zero-point fluctuations uniquely select collinear `uud` (`psi = 0`).
     """
     j_val = float(J_meV)
     s_val = float(spin_s)
@@ -1387,8 +1366,7 @@ def build_kagome_3sublattice_crystal_lswt(
     3-sublattice thermodynamic-limit 2D Kagome Lattice XXZ + out-of-plane `D_z` Antiferromagnet
     (`a_1 = (1, 0)`, `a_2 = (1/2, sqrt(3)/2)`, sublattices `tau_0 = (0,0)`, `tau_1 = a_1/2`, `tau_2 = a_2/2`).
     Resolves both the zero-field `q = 0` 120-degree flat weathervane zero-energy mode (`D_z >= 0`)
-    and the high-field (`h >= h_sat = (2 J + 4 J_z) S`? Check: coordination `z = 4` -> `h_sat = (2 J + 4 J_z) S`!
-    Wait: for isotropic `J_z = J = 1, S = 1/2`, localized hexagon magnon has `E_1 - E_0 = h - 3 J = h - 6 J S` -> `h_sat = (2 J + 4 J_z) S = 6 J S = 3 J`!)
+    and the high-field (`h >= h_sat = (2 J + 4 J_z) S`, i.e., `h_sat = 3 J` for isotropic `S = 1/2`)
     exact flat lowest magnon band responsible for the Kagome `7/9` localized-magnon crystal & `Delta m = 2/9` jump.
     """
     j_xy = float(J_meV)

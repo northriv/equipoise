@@ -30,12 +30,17 @@ Python + NumPy (zero `scipy`):
 
 3. **2D Logarithmic T-Matrix Renormalization & Maxwell-Consistent Quasi-2D Hartree-Fock-Popov BEC Dome
    (`Quasi2DMagnonBECModel`)**:
-   - Evaluates the exact 2D honeycomb two-magnon Bethe-Salpeter ladder polarization `\Pi_{\mathrm{2D}}(\mathcal{E})`
+   - Evaluates the 2D honeycomb two-magnon Bethe-Salpeter ladder polarization `\Pi_{\mathrm{2D}}(\mathcal{E})`
      showing the **logarithmic suppression of effective magnon-magnon repulsion** at the `d = 2, z = 2`
-     upper critical dimension:
+     upper critical dimension (`u_bare_meV = math.inf` pure hard-core `S = 1/2` limit or empirical
+     short-range lattice UV scale `u_bare_meV = 3(J_{xy} + J_z)`):
          `U_{\mathrm{eff}}(\mathcal{E}) = [U_{\mathrm{bare}}^{-1} + \Pi_{\mathrm{2D}}(\mathcal{E})]^{-1}
               \sim (4 \pi J / \sqrt{3}) / \ln(\Lambda_{\mathrm{eff}} / \mathcal{E}) \to 0^+`  as `\mathcal{E} = \max(k_B T, |\mu|) \to 0^+`,
-     explaining why `YbCl_3` realizes a nearly free quantum critical 2D Bose gas.
+     explaining why `YbCl_3` realizes a nearly free quantum critical 2D Bose gas near `H_s`.
+   - Tracks the **dilute Bose-gas validity window** around `H_s` (`H >= 0.65 H_s` and total magnon density
+     `n_0 + n_{\mathrm{th}} <= 0.20`), explicitly flagging and warning when field scans extend into the
+     dense low-field antiferromagnetic regime (`H << H_s`, where an `H_s`-centered single-species dilute
+     Bose gas monotonically overestimates `T_c(H \to 0)` relative to the experimental `T_N(0) \approx 0.60\text{ K}` dome).
    - Derives magnetization `M(T, H)`, differential susceptibility `\chi_H = (\partial M / \partial H)_T`,
      entropy `S(T, H)`, specific heat `C_{\mathrm{mag}}(T, H) / T`, and magnetocaloric derivative
      `(\partial M / \partial T)_H \equiv (\partial S / \partial H)_T` from a **single `C^1` variational
@@ -188,6 +193,9 @@ class MagnonBECTrajectoryResult:
     cl35_nmr_inv_T1_s_inv: np.ndarray  # shape (n_T, n_H)
     bec_dome_Tc_K: np.ndarray  # shape (n_H,)
     entropy_ridge_field_T: np.ndarray  # shape (n_T,) field where (dM/dT)_H crosses 0 / maximizes S(H)_T
+    dilute_min_recommended_field_T: float = 0.0
+    dilute_validity_mask: np.ndarray | None = None  # shape (n_T, n_H)
+    warnings: List[str] | None = None
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -197,12 +205,14 @@ class MagnonBECTrajectoryResult:
             "J_perp_meV": self.J_perp_meV,
             "g_field": self.g_field,
             "saturation_field_T": self.saturation_field_T,
+            "dilute_min_recommended_field_T": self.dilute_min_recommended_field_T,
             "dos_2d_at_band_edge_per_meV": self.dos_2d_at_band_edge_per_meV,
             "temperatures_K": self.temperatures_K.tolist(),
             "fields_T": self.fields_T.tolist(),
             "bec_dome_Tc_K": self.bec_dome_Tc_K.tolist(),
             "entropy_ridge_field_T": self.entropy_ridge_field_T.tolist(),
             "maxwell_consistency_residual_muB_per_K": self.maxwell_consistency_residual_muB_per_K,
+            "warnings": [] if self.warnings is None else list(self.warnings),
         }
 
 
@@ -264,10 +274,14 @@ class Quasi2DMagnonBECModel:
         self.h_sat_zeeman_meV = 1.5 * (j_xy + j_z) + 2.0 * j_perp
         self.saturation_field_T = self.h_sat_zeeman_meV / self.g_mub_meV_per_T
 
-        # Bare contact + NN repulsion scale U_bare (hard-core + z=3 NN J_z: effective bare lattice vertex ~ 3 (J_xy + J_z))
+        # Empirical short-range lattice UV vertex scale U_bare (default 3(J_xy + J_z); pass u_bare_meV=math.inf
+        # for pure hard-core S = 1/2 contact limit U_eff(E) = 1 / Pi_2D(E)).
         self.u_bare_meV = float(3.0 * (j_xy + j_z) if u_bare_meV is None else u_bare_meV)
         if self.u_bare_meV <= 0.0:
-            raise ValueError(f"u_bare_meV must be > 0, got {self.u_bare_meV}")
+            raise ValueError(f"u_bare_meV must be > 0 (or math.inf), got {self.u_bare_meV}")
+        self.dilute_min_field_fraction = 0.65
+        self.dilute_max_magnon_density = 0.20
+        self.dilute_min_recommended_field_T = self.dilute_min_field_fraction * self.saturation_field_T
 
         # Exact 2D band-edge constant density of states per spin: rho_2D(0) = sqrt(3) / (2 pi J_xy)
         self.dos_2d_band_edge_per_meV = math.sqrt(3.0) / (2.0 * math.pi * j_xy)
@@ -420,17 +434,52 @@ class Quasi2DMagnonBECModel:
         r"""
         Evaluates the smooth 2D two-magnon Bethe-Salpeter ladder T-matrix effective vertex
             `U_{\mathrm{eff}}(T, H) = [U_{\mathrm{bare}}^{-1} + \Pi_{\mathrm{2D}}(\mathcal{E}(T, H))]^{-1}`
-        using a `C^\infty` infrared energy regulator `\mathcal{E}(T, H) = \sqrt{(2 k_B T)^2 + \mu(H)^2 + (2 J_\perp)^2}`
-        so `\Omega(T, H)` is everywhere `C^\infty` inside each phase and `U_{\mathrm{eff}} \to 0^+`
-        logarithmically at the 2D QCP `(T \to 0, H \to H_s, J_\perp \to 0)`.
+        (with `U_{\mathrm{bare}}^{-1} = 0` when `u_bare_meV == math.inf`, or empirical lattice UV scale
+        `3(J_{xy} + J_z)` by default) using a `C^\infty` infrared energy regulator
+        `\mathcal{E}(T, H) = \sqrt{(2 k_B T)^2 + \mu(H)^2 + (2 J_\perp)^2}` so `\Omega(T, H)` is everywhere
+        `C^\infty` inside each phase and `U_{\mathrm{eff}} \to 0^+` logarithmically at the 2D QCP.
         """
         if not self.t_matrix_renormalization:
+            if math.isinf(self.u_bare_meV):
+                raise ValueError("t_matrix_renormalization=False requires finite u_bare_meV.")
             return self.u_bare_meV
         kbt = KB_MEV_PER_K * float(temperature_K)
         mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
         e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
         pi_2d = float(np.sum(self._eps_2d_weights / (2.0 * self._eps_2d_nodes + e_scale)))
-        return 1.0 / ((1.0 / self.u_bare_meV) + pi_2d)
+        inv_u0 = 0.0 if math.isinf(self.u_bare_meV) else (1.0 / self.u_bare_meV)
+        return 1.0 / (inv_u0 + pi_2d)
+
+    def audit_dilute_bose_gas_validity(
+        self,
+        field_T: float,
+        *,
+        total_magnon_density: float | None = None,
+    ) -> Dict[str, Any]:
+        r"""
+        Audits whether `field_T` lies inside the asymptotic dilute magnon Bose-gas window around `H_s`
+        (`field_T >= 0.65 H_s` and `n_tot <= 0.20` magnons/site). Far below `H_s`, single-species dilute
+        magnon expansion around `|\uparrow\uparrow\dots\uparrow\rangle` neglects hard-core lattice
+        saturation (`n <= 1/2`) and overestimates `T_c(H -> 0)`.
+        """
+        h_t = float(field_T)
+        h_ratio = h_t / max(1.0e-15, self.saturation_field_T)
+        field_ok = bool(h_t >= self.dilute_min_recommended_field_T - 1.0e-12)
+        dens_ok = True if total_magnon_density is None else bool(float(total_magnon_density) <= self.dilute_max_magnon_density)
+        valid = bool(field_ok and dens_ok)
+        reason = "dilute_bec_qcp_regime" if valid else (
+            f"Outside dilute magnon Bose-gas window (H/H_s = {h_ratio:.3f} < {self.dilute_min_field_fraction:.2f} "
+            f"or n_mag > {self.dilute_max_magnon_density:.2f}): single-species dilute expansion around H_s "
+            "overestimates low-field T_c(H -> 0) relative to the dense antiferromagnetic dome."
+        )
+        return {
+            "within_dilute_window": valid,
+            "field_T": h_t,
+            "field_over_Hs": h_ratio,
+            "dilute_min_recommended_field_T": self.dilute_min_recommended_field_T,
+            "total_magnon_density": total_magnon_density,
+            "reason": reason,
+        }
 
     def _bose_free_energy_and_density(self, kbt_meV: float, delta_eff_meV: float) -> Tuple[float, float, float]:
         """
@@ -534,13 +583,20 @@ class Quasi2DMagnonBECModel:
             "u_eff_meV": u_eff,
         }
 
-    def critical_temperature_K(self, field_T: float) -> float:
+    def critical_temperature_K(self, field_T: float, *, strict_dilute_window: bool = False) -> float:
         """
         Computes the quasi-2D magnon BEC phase boundary `T_c(H)` [K] for `field_T < H_s`:
           - Identically `0.0 K` when `J_perp_meV == 0` (exact Mermin-Wagner theorem in 2D) or `H >= H_s`,
           - Solves `2 U_eff(T_c, H) n_th(T_c, delta=0; J_perp) == g mu_B (H_s - H)` via bisection for `J_perp > 0`.
+          - Note: Valid asymptotically in the dilute BEC-QCP window `H >= 0.65 H_s`; pass
+            `strict_dilute_window=True` to raise `ValueError` for `H < 0.65 H_s` (where dilute single-species
+            Bose theory overestimates `T_c(H -> 0)`).
         """
         h_t = float(field_T)
+        if strict_dilute_window:
+            aud = self.audit_dilute_bose_gas_validity(h_t)
+            if not aud["within_dilute_window"]:
+                raise ValueError(aud["reason"])
         if self.J_perp_meV <= 0.0 or h_t >= self.saturation_field_T - 1.0e-12:
             return 0.0
         mu = self.g_mub_meV_per_T * (self.saturation_field_T - h_t)
@@ -564,6 +620,32 @@ class Quasi2DMagnonBECModel:
             else:
                 t_hi = t_mid
         return 0.5 * (t_lo + t_hi)
+
+    def estimate_2d_bkt_temperature_K(self, field_T: float) -> float:
+        r"""
+        Prokof'ev-Ruebenacker-Svistunov [Phys. Rev. Lett. 87, 270402 (2001)] weakly interacting 2D Bose-gas
+        Berezinskii-Kosterlitz-Thouless (BKT) algebraic quasi-condensate transition estimate `T_BKT(H)` [K]
+        in the strictly 2D limit (`J_\perp = 0`, where true 3D BEC long-range order has `T_c == 0` by
+        Mermin-Wagner while 2D vortex-binding superfluid stiffness can still turn on at `T_BKT > 0` for `H < H_s`):
+            `k_B T_BKT \simeq \mu(H) / [(m^* U_eff / \pi \hbar^2) \ln(\xi_\mu / (m^* U_eff / \hbar^2))]`.
+        """
+        h_t = float(field_T)
+        if h_t >= self.saturation_field_T - 1.0e-12:
+            return 0.0
+        mu = self.g_mub_meV_per_T * (self.saturation_field_T - h_t)
+        # Dimensionless 2D coupling g_2d = (m^* / hbar^2) * A_spin * U_eff = 2 pi * rho_2D(0) * U_eff
+        t_guess = max(1.0e-3, (0.25 * mu) / KB_MEV_PER_K)
+        for _ in range(12):
+            u_eff = self.effective_2d_t_matrix_u_meV(t_guess, h_t)
+            g_dimless = max(1.0e-4, 2.0 * math.pi * self.dos_2d_band_edge_per_meV * u_eff)
+            # Prokof'ev-Svistunov constant xi_mu = 13.2 for 2D weakly interacting Bose gas
+            denom = (g_dimless / math.pi) * max(1.2, math.log(13.2 * 2.0 * math.pi / g_dimless))
+            t_next = (mu / max(1.0e-12, denom)) / KB_MEV_PER_K
+            if abs(t_next - t_guess) < 1.0e-8:
+                t_guess = t_next
+                break
+            t_guess = 0.5 * (t_guess + t_next)
+        return max(0.0, t_guess)
 
     def cl35_nmr_t1_rate_s_inv(
         self,
@@ -718,6 +800,23 @@ class Quasi2DMagnonBECModel:
             else:
                 ridge_h[it] = float(h_arr[idx_max])
 
+        u_ref = (4.0 * math.pi * self.J_xy_meV / math.sqrt(3.0)) if math.isinf(self.u_bare_meV) else self.u_bare_meV
+        n_tot_grid = n0_grid + nth_grid
+        dilute_mask = (h_arr[None, :] >= self.dilute_min_recommended_field_T - 1.0e-12) & (
+            n_tot_grid <= self.dilute_max_magnon_density
+        )
+        warnings: List[str] = []
+        min_h = float(np.min(h_arr))
+        max_ntot = float(np.max(n_tot_grid))
+        if min_h < self.dilute_min_recommended_field_T - 1.0e-9 or max_ntot > self.dilute_max_magnon_density:
+            warnings.append(
+                f"Field scan extends outside the asymptotic dilute magnon Bose-gas window around H_s = "
+                f"{self.saturation_field_T:.3f} T (min H = {min_h:.2f} T < {self.dilute_min_recommended_field_T:.2f} T "
+                f"or max n_mag = {max_ntot:.3f} > {self.dilute_max_magnon_density:.2f}): dilute single-species Bose "
+                "theory around |up...up> monotonically overestimates low-field T_c(H -> 0) relative to the dense "
+                "antiferromagnetic dome; restrict quantitative BEC-QCP fits to dilute_validity_mask == True."
+            )
+
         return MagnonBECTrajectoryResult(
             preset_name=self.preset_name,
             J_xy_meV=self.J_xy_meV,
@@ -733,7 +832,7 @@ class Quasi2DMagnonBECModel:
             thermal_magnon_density=nth_grid,
             condensate_density_n0=n0_grid,
             renormalized_U_eff_meV=ueff_grid,
-            u_eff_over_u_bare=ueff_grid / self.u_bare_meV,
+            u_eff_over_u_bare=ueff_grid / u_ref,
             magnetization_muB_per_ion=m_grid,
             susceptibility_dMdH_muB_per_T=chi_h_grid,
             entropy_J_per_mol_K=s_mol_grid,
@@ -745,6 +844,9 @@ class Quasi2DMagnonBECModel:
             cl35_nmr_inv_T1_s_inv=inv_t1_grid,
             bec_dome_Tc_K=tc_dome,
             entropy_ridge_field_T=ridge_h,
+            dilute_min_recommended_field_T=self.dilute_min_recommended_field_T,
+            dilute_validity_mask=dilute_mask,
+            warnings=warnings,
         )
 
 

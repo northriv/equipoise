@@ -279,6 +279,7 @@ from .thermal_hall import (
     compute_magnon_thermal_hall,
     compute_open_cluster_kubo_thermal_hall,
     compute_triplon_thermal_hall,
+    verify_thermal_hall_solvable_limits,
 )
 from .bec_qcp import (
     MagnonBECTrajectoryResult,
@@ -552,6 +553,7 @@ __all__ = [
     "OpenClusterThermalHallDiagnostic",
     "compute_open_cluster_kubo_thermal_hall",
     "compare_thermal_hall_mechanisms",
+    "verify_thermal_hall_solvable_limits",
     "YBCL3_DEFAULT_PRESET",
     "solve_ybcl3_single_ion_cef",
     "MagnonBECTrajectoryResult",
