@@ -874,6 +874,529 @@ class SectorDecomposition:
             },
         )
 
+    @staticmethod
+    def _pauli_z_charge_commutator_norm(
+        h_tab: PauliSumTable,
+        signed_weights_meV: np.ndarray,
+        z_coeffs: np.ndarray,
+    ) -> float:
+        """
+        Exact polynomial-time Hilbert-Schmidt norm `||[H, sum_q z_coeffs[q] Z_q]||_HS`
+        evaluated symbolically on `PauliSumTable` without allocating `2^P` matrices.
+        """
+        comm_map: Dict[Tuple[bytes, bytes], complex] = {}
+        zc = np.asarray(z_coeffs, dtype=np.float64)
+        for m_idx in range(h_tab.num_terms):
+            w_m = float(signed_weights_meV[m_idx])
+            if abs(w_m) <= 1.0e-15:
+                continue
+            xb = h_tab.x_bits[m_idx]
+            zb = h_tab.z_bits[m_idx]
+            for q in np.flatnonzero(xb):
+                cq = float(zc[int(q)])
+                if abs(cq) <= 1.0e-16:
+                    continue
+                zb_new = zb.copy()
+                if int(zb[int(q)]) == 0:
+                    # [X, c_q Z] = -2i c_q Y
+                    zb_new[int(q)] = 1
+                    c_add = -2.0j * w_m * cq
+                else:
+                    # [Y, c_q Z] = +2i c_q X
+                    zb_new[int(q)] = 0
+                    c_add = +2.0j * w_m * cq
+                key = (xb.tobytes(), zb_new.tobytes())
+                comm_map[key] = comm_map.get(key, 0.0j) + c_add
+        return math.sqrt(sum(float((v.real ** 2) + (v.imag ** 2)) for v in comm_map.values()))
+
+    @classmethod
+    def from_pauli_fermion_hamiltonian(
+        cls,
+        h_tab: PauliSumTable,
+        *,
+        const_shift_meV: float = 0.0,
+        up_qubits: Sequence[int] = (),
+        down_qubits: Sequence[int] = (),
+        spin_qubits: Sequence[int] = (),
+        spinless_qubits: Sequence[int] = (),
+        mu_meV: float = 0.0,
+        num_sites: int | None = None,
+        energy_unit: str = "meV",
+        family: str = "custom_fermion",
+        site_positions: np.ndarray | None = None,
+        g_tensor: np.ndarray | None = None,
+        van_vleck_chi_emu_per_mol: np.ndarray | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
+        tol: float = 1.0e-12,
+    ) -> "SectorDecomposition":
+        """
+        Builds a verified conserved-sector decomposition `H - mu N = (+)_q H_q` for Jordan-Wigner
+        fermion and hybrid fermion-spin `PauliSumTable` Hamiltonians (`|0> <-> n_q = 0, Z_q = +1`;
+        `|1> <-> n_q = 1, Z_q = -1`; for localized spin qubits `q in spin_qubits`, `2 S_q^z = +Z_q`).
+
+        Supported exact symmetry classifications:
+          - `"fermion_n_up_n_dn"`: canonical spinful `(N_up, N_dn)` conservation (`up_qubits`, `down_qubits`),
+          - `"fermion_u1_n"`: spinless fermion number `(N_elec,)` conservation (`spinless_qubits`),
+          - `"kondo_nc_sz"`: hybrid Kondo `(N_c, 2 S_tot^z)` conservation (`up_qubits`, `down_qubits`, `spin_qubits`).
+        """
+        p_qubits = int(h_tab.num_qubits)
+        if p_qubits > 20:
+            raise ValueError(
+                f"Full multi-sector thermal enumeration requires P <= 20 qubits (got P = {p_qubits})."
+            )
+        up_q = tuple(int(q) for q in up_qubits)
+        dn_q = tuple(int(q) for q in down_qubits)
+        sp_q = tuple(int(q) for q in spin_qubits)
+        sl_q = tuple(int(q) for q in spinless_qubits)
+
+        sw = np.asarray(h_tab.signed_weights(), dtype=np.float64)
+        if sl_q:
+            if up_q or dn_q or sp_q:
+                raise ValueError("spinless_qubits cannot be combined with up_qubits/down_qubits/spin_qubits.")
+            sym_kind = "fermion_u1_n"
+            n_orb = len(sl_q)
+            ferm_q = tuple(sorted(sl_q))
+            zc_n = np.zeros(p_qubits, dtype=np.float64)
+            for q in sl_q:
+                zc_n[q] = -0.5
+            comm_norm = cls._pauli_z_charge_commutator_norm(h_tab, sw, zc_n)
+            if comm_norm > float(tol):
+                raise SectorConservationError(
+                    f"Refusing spinless fermion U(1)_N sector decomposition for {family!r}: "
+                    f"||[H, N_elec]||_HS = {comm_norm:.4e} meV > tol ({tol:.1e} meV)."
+                )
+        elif sp_q:
+            if len(up_q) != len(dn_q) or len(up_q) == 0:
+                raise ValueError("kondo_nc_sz requires equal non-empty up_qubits and down_qubits.")
+            sym_kind = "kondo_nc_sz"
+            n_orb = len(up_q)
+            ferm_q = tuple(sorted(set(up_q) | set(dn_q)))
+            zc_nc = np.zeros(p_qubits, dtype=np.float64)
+            zc_sz = np.zeros(p_qubits, dtype=np.float64)
+            for q in up_q:
+                zc_nc[q] = -0.5
+                zc_sz[q] = -0.25
+            for q in dn_q:
+                zc_nc[q] = -0.5
+                zc_sz[q] = +0.25
+            for q in sp_q:
+                zc_sz[q] = +0.5
+            c_nc = cls._pauli_z_charge_commutator_norm(h_tab, sw, zc_nc)
+            c_sz = cls._pauli_z_charge_commutator_norm(h_tab, sw, zc_sz)
+            comm_norm = max(c_nc, c_sz)
+            if comm_norm > float(tol):
+                raise SectorConservationError(
+                    f"Refusing Kondo (N_c, 2Sz) sector decomposition for {family!r}: "
+                    f"max(||[H, N_c]||_HS, ||[H, Sz]||_HS) = {comm_norm:.4e} meV > tol ({tol:.1e} meV)."
+                )
+        else:
+            if len(up_q) != len(dn_q) or len(up_q) == 0:
+                raise ValueError("fermion_n_up_n_dn requires equal non-empty up_qubits and down_qubits.")
+            sym_kind = "fermion_n_up_n_dn"
+            n_orb = len(up_q)
+            ferm_q = tuple(sorted(set(up_q) | set(dn_q)))
+            zc_up = np.zeros(p_qubits, dtype=np.float64)
+            zc_dn = np.zeros(p_qubits, dtype=np.float64)
+            for q in up_q:
+                zc_up[q] = -0.5
+            for q in dn_q:
+                zc_dn[q] = -0.5
+            c_up = cls._pauli_z_charge_commutator_norm(h_tab, sw, zc_up)
+            c_dn = cls._pauli_z_charge_commutator_norm(h_tab, sw, zc_dn)
+            comm_norm = max(c_up, c_dn)
+            if comm_norm > float(tol):
+                raise SectorConservationError(
+                    f"Refusing (N_up, N_dn) sector decomposition for {family!r}: "
+                    f"max(||[H, N_up]||_HS, ||[H, N_dn]||_HS) = {comm_norm:.4e} meV > tol ({tol:.1e} meV)."
+                )
+
+        total_dim = 1 << p_qubits
+        all_states = np.arange(total_dim, dtype=np.uint32)
+
+        def _mask_for_qubits(qs: Sequence[int]) -> np.uint32:
+            m_val = 0
+            for q in qs:
+                m_val |= 1 << (p_qubits - 1 - int(q))
+            return np.uint32(m_val)
+
+        if sym_kind == "fermion_u1_n":
+            m_sl = _mask_for_qubits(sl_q)
+            n_sl_arr = np.bitwise_count(all_states & m_sl).astype(np.int32)
+            labels_per_state = [(int(v),) for v in range(n_orb + 1)]
+            _ = labels_per_state
+            key_arr = n_sl_arr
+            unique_keys: List[Tuple[int, Tuple[int, ...], str, int]] = [
+                (n_e, (n_e,), f"N={n_e}", n_e) for n_e in range(n_orb + 1)
+            ]
+        elif sym_kind == "fermion_n_up_n_dn":
+            m_up = _mask_for_qubits(up_q)
+            m_dn = _mask_for_qubits(dn_q)
+            n_up_arr = np.bitwise_count(all_states & m_up).astype(np.int32)
+            n_dn_arr = np.bitwise_count(all_states & m_dn).astype(np.int32)
+            stride = n_orb + 1
+            key_arr = n_up_arr * stride + n_dn_arr
+            unique_keys = [
+                (nu * stride + nd, (nu, nd), f"(N_up={nu},N_dn={nd})", nu + nd)
+                for nu in range(n_orb + 1)
+                for nd in range(n_orb + 1)
+            ]
+        else:
+            m_up = _mask_for_qubits(up_q)
+            m_dn = _mask_for_qubits(dn_q)
+            m_sp = _mask_for_qubits(sp_q)
+            n_up_arr = np.bitwise_count(all_states & m_up).astype(np.int32)
+            n_dn_arr = np.bitwise_count(all_states & m_dn).astype(np.int32)
+            n_sp1_arr = np.bitwise_count(all_states & m_sp).astype(np.int32)
+            nc_arr = n_up_arr + n_dn_arr
+            two_sz_arr = (n_up_arr - n_dn_arr) + (len(sp_q) - 2 * n_sp1_arr)
+            max_2sz = n_orb + len(sp_q)
+            stride = 2 * max_2sz + 3
+            key_arr = nc_arr * stride + (two_sz_arr + max_2sz)
+            seen_pairs = sorted(
+                set(zip(nc_arr.tolist(), two_sz_arr.tolist()))
+            )
+            unique_keys = [
+                (nc * stride + (tsz + max_2sz), (int(nc), int(tsz)), f"(Nc={nc},2Sz={tsz:+d})", int(nc))
+                for nc, tsz in seen_pairs
+            ]
+
+        # Pre-extract non-zero Pauli strings in big-endian bitmask form
+        x_masks_list: List[int] = []
+        z_masks_list: List[int] = []
+        phases_list: List[complex] = []
+        for m_idx in range(h_tab.num_terms):
+            w_m = float(sw[m_idx])
+            if abs(w_m) <= 1.0e-15:
+                continue
+            xm = 0
+            zm = 0
+            ph = complex(w_m, 0.0)
+            for q in range(p_qubits):
+                bit = 1 << (p_qubits - 1 - q)
+                xq = int(h_tab.x_bits[m_idx, q])
+                zq = int(h_tab.z_bits[m_idx, q])
+                if xq == 1 and zq == 0:
+                    xm |= bit
+                elif xq == 0 and zq == 1:
+                    zm |= bit
+                elif xq == 1 and zq == 1:
+                    xm |= bit
+                    zm |= bit
+                    ph *= 1j
+            x_masks_list.append(xm)
+            z_masks_list.append(zm)
+            phases_list.append(ph)
+
+        x_masks = np.asarray(x_masks_list, dtype=np.uint32)
+        z_masks = np.asarray(z_masks_list, dtype=np.uint32)
+        term_phases = np.asarray(phases_list, dtype=np.complex128)
+
+        order = np.argsort(key_arr, kind="stable")
+        sorted_keys = key_arr[order]
+        inv_pos = np.empty(total_dim, dtype=np.int32)
+        inv_sec = np.full(total_dim, -1, dtype=np.int32)
+
+        sectors_out: List[ConservedSectorBlock] = []
+        sec_idx = 0
+        mu_f = float(mu_meV)
+        c0_f = float(const_shift_meV)
+
+        for k_code, lbl_tup, lbl_str, n_ferm_tot in unique_keys:
+            lo = int(np.searchsorted(sorted_keys, k_code, side="left"))
+            hi = int(np.searchsorted(sorted_keys, k_code, side="right"))
+            if hi <= lo:
+                continue
+            st_slice = np.sort(order[lo:hi]).astype(np.uint32)
+            d_sec = int(st_slice.size)
+            inv_pos[st_slice] = np.arange(d_sec, dtype=np.int32)
+            inv_sec[st_slice] = sec_idx
+
+            base_shift = c0_f - mu_f * float(n_ferm_tot)
+
+            def _make_ferm_closures(
+                basis_u32: np.ndarray,
+                s_id: int,
+                shift_val: float,
+            ) -> Tuple[Callable[[np.ndarray], np.ndarray], Callable[[], np.ndarray]]:
+                d_loc = int(basis_u32.size)
+                diag_vec = np.full(d_loc, complex(shift_val, 0.0), dtype=np.complex128)
+                off_rows_l: List[np.ndarray] = []
+                off_cols_l: List[np.ndarray] = []
+                off_vals_l: List[np.ndarray] = []
+                cols_idx = np.arange(d_loc, dtype=np.int32)
+                for xm, zm, ph in zip(x_masks, z_masks, term_phases):
+                    z_par = np.bitwise_count(basis_u32 & zm) & 1
+                    sgn = np.where(z_par == 1, -1.0, 1.0)
+                    vals = ph * sgn
+                    if int(xm) == 0:
+                        diag_vec += vals
+                    else:
+                        tgt = basis_u32 ^ xm
+                        keep = inv_sec[tgt] == s_id
+                        if np.any(keep):
+                            off_rows_l.append(inv_pos[tgt[keep]])
+                            off_cols_l.append(cols_idx[keep])
+                            off_vals_l.append(vals[keep])
+
+                if off_rows_l:
+                    off_r = np.concatenate(off_rows_l)
+                    off_c = np.concatenate(off_cols_l)
+                    off_v = np.concatenate(off_vals_l)
+                else:
+                    off_r = np.empty(0, dtype=np.int32)
+                    off_c = np.empty(0, dtype=np.int32)
+                    off_v = np.empty(0, dtype=np.complex128)
+
+                def apply_h(v: np.ndarray) -> np.ndarray:
+                    vc = np.asarray(v, dtype=np.complex128)
+                    out = diag_vec * vc
+                    if off_r.size > 0:
+                        np.add.at(out, off_r, off_v * vc[off_c])
+                    return out
+
+                def build_dense() -> np.ndarray:
+                    hd = np.diag(diag_vec.astype(np.complex128))
+                    if off_r.size > 0:
+                        np.add.at(hd, (off_r, off_c), off_v)
+                    return 0.5 * (hd + hd.conj().T)
+
+                return apply_h, build_dense
+
+            ap_h, bd_h = _make_ferm_closures(st_slice, sec_idx, base_shift)
+            sectors_out.append(
+                ConservedSectorBlock(
+                    index=sec_idx,
+                    label=lbl_tup,
+                    label_str=lbl_str,
+                    dim=d_sec,
+                    apply_h_meV=ap_h,
+                    build_dense_h_meV=bd_h,
+                    basis_states=st_slice.astype(np.int64),
+                )
+            )
+            sec_idx += 1
+
+        n_sites_eff = int(num_sites) if num_sites is not None else int(n_orb)
+        pos_arr = (
+            np.asarray(site_positions, dtype=np.float64)
+            if site_positions is not None
+            else np.arange(n_sites_eff, dtype=np.float64).reshape(n_sites_eff, 1)
+        )
+        g_mat = (
+            2.0 * np.eye(3, dtype=np.float64)
+            if g_tensor is None
+            else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+        )
+        vv_mat = (
+            np.zeros((3, 3), dtype=np.float64)
+            if van_vleck_chi_emu_per_mol is None
+            else np.asarray(van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
+        )
+        meta: Dict[str, Any] = {
+            "family": str(family),
+            "num_qubits": p_qubits,
+            "n_orbitals": n_orb,
+            "up_qubits": up_q,
+            "down_qubits": dn_q,
+            "spin_qubits": sp_q,
+            "spinless_qubits": sl_q,
+            "fermion_mode_qubits": ferm_q,
+            "mu_meV": mu_f,
+            "const_shift_meV": c0_f,
+            "inv_pos": inv_pos,
+            "inv_sec": inv_sec,
+        }
+        if extra_metadata:
+            meta.update(dict(extra_metadata))
+
+        return cls(
+            symmetry_kind=sym_kind,
+            num_sites=n_sites_eff,
+            local_dim=4 if sym_kind == "fermion_n_up_n_dn" else (8 if sym_kind == "kondo_nc_sz" else 2),
+            total_hilbert_dim=total_dim,
+            energy_unit=str(energy_unit),
+            commutator_leakage_norm=comm_norm,
+            sectors=tuple(sectors_out),
+            site_positions=pos_arr,
+            g_tensor=g_mat,
+            van_vleck_chi_emu_per_mol=vv_mat,
+            metadata=meta,
+        )
+
+    @classmethod
+    def from_fermion_number(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        mu_meV: float = 0.0,
+        energy_unit: str | None = None,
+        g_tensor: np.ndarray | None = None,
+        van_vleck_chi_emu_per_mol: np.ndarray | None = None,
+        tol: float = 1.0e-12,
+    ) -> "SectorDecomposition":
+        """
+        Builds an exact conserved particle-number / magnetization sector decomposition across all 7
+        fermionic, impurity, Kondo, heavy-fermion, and multilayer Hubbard model families:
+          - `(N_up, N_dn)` for `anderson_impurity_1d`, `hubbard_1d`, `hubbard_2d`,
+            `periodic_anderson_1d`, and `multilayer_hubbard_2d`,
+          - `U(1)_N` for spinless `tv_chain_1d`,
+          - `(N_c, 2 S_tot^z)` for `kondo_lattice_1d`.
+        """
+        from .jkgamma import deduplicate_pauli_terms
+
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+        g_mat, vv_mat = _resolve_g_And_vv(
+            sp,
+            g_tensor_override=g_tensor,
+            van_vleck_override_emu_per_mol=van_vleck_chi_emu_per_mol,
+        )
+
+        fam = sp.family
+        up_q: List[int] = []
+        dn_q: List[int] = []
+        sp_q: List[int] = []
+        sl_q: List[int] = []
+
+        if fam == "anderson_impurity_1d":
+            im = sp.to_impurity_model()
+            c0_raw, h_raw = im.build_pauli_hamiltonian(penalty_weight=0.0)
+            n_sites = int(im.n_sites)
+            up_q = [2 * i for i in range(n_sites)]
+            dn_q = [2 * i + 1 for i in range(n_sites)]
+            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+        elif fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
+            fm = sp.to_fermionic_model()
+            c0_raw, h_raw = fm.physical_hamiltonian_pauli_table()
+            n_sites = int(fm.n_sites)
+            if fm.spinful:
+                up_q = [2 * i for i in range(n_sites)]
+                dn_q = [2 * i + 1 for i in range(n_sites)]
+            else:
+                sl_q = list(range(n_sites))
+            if fm.is_2d:
+                pos = np.array(
+                    [[float(s // fm.ly), float(s % fm.ly)] for s in range(n_sites)],
+                    dtype=np.float64,
+                )
+            else:
+                pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+        elif fam == "periodic_anderson_1d":
+            pm = sp.to_periodic_anderson_model()
+            h_raw, c0_raw = pm.build_pauli_hamiltonian(penalty_weight=0.0)
+            n_sites = int(pm.n_sites)
+            # Orbital 2*i = c_i, orbital 2*i + 1 = f_i
+            up_q = [2 * orb for orb in range(2 * n_sites)]
+            dn_q = [2 * orb + 1 for orb in range(2 * n_sites)]
+            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+        elif fam == "multilayer_hubbard_2d":
+            mm = sp.to_multilayer_hubbard_model()
+            c0_raw, h_raw = mm.physical_hamiltonian_pauli_table()
+            n_sites = int(mm.n_sites)
+            up_q = [int(mm.mode_index(s, 0)) for s in range(n_sites)]
+            dn_q = [int(mm.mode_index(s, 1)) for s in range(n_sites)]
+            pos = np.array([list(mm.site_coords(s)) for s in range(n_sites)], dtype=np.float64)
+        elif fam == "kondo_lattice_1d":
+            km = sp.to_kondo_lattice_model()
+            h_raw, c0_raw = km.build_pauli_hamiltonian(penalty_weight=0.0)
+            n_sites = int(km.n_sites)
+            up_q = [3 * i for i in range(n_sites)]
+            dn_q = [3 * i + 1 for i in range(n_sites)]
+            sp_q = [3 * i + 2 for i in range(n_sites)]
+            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+        else:
+            raise SectorConservationError(
+                f"Fermion particle-number sector decomposition does not apply to family {fam!r}."
+            )
+
+        # If caller explicitly passed transverse hx / hy fields on a spinful fermion / Kondo spec,
+        # inject those spin-flip Zeeman terms so Condition A's commutator audit deterministically refuses!
+        p_qubits = int(h_raw.num_qubits)
+        terms_scaled: List[Tuple[float, List[Tuple[int, str]]]] = []
+        sw_raw = h_raw.signed_weights()
+        for m_i in range(h_raw.num_terms):
+            w_m = float(e_scale * sw_raw[m_i])
+            if abs(w_m) <= 1.0e-15:
+                continue
+            ops_m: List[Tuple[int, str]] = []
+            for q in range(p_qubits):
+                xq = int(h_raw.x_bits[m_i, q])
+                zq = int(h_raw.z_bits[m_i, q])
+                if xq == 1 and zq == 0:
+                    ops_m.append((q, "x"))
+                elif xq == 0 and zq == 1:
+                    ops_m.append((q, "z"))
+                elif xq == 1 and zq == 1:
+                    ops_m.append((q, "y"))
+            terms_scaled.append((w_m, ops_m))
+
+        raw_hx = getattr(sp, "hx", 0.0)
+        raw_hy = getattr(sp, "hy", 0.0)
+        hx_v = float(e_scale * float(0.0 if raw_hx is None else raw_hx))
+        hy_v = float(e_scale * float(0.0 if raw_hy is None else raw_hy))
+        if (abs(hx_v) > 1.0e-15 or abs(hy_v) > 1.0e-15) and up_q:
+            from .fermion import fermion_monomial_hermitian_pauli_terms
+
+            for orb_i in range(len(up_q)):
+                qu, qd = up_q[orb_i], dn_q[orb_i]
+                if abs(hx_v) > 1.0e-15:
+                    # -hx * S_x = -0.5 * hx * (c_up^dag c_dn + c_dn^dag c_up)
+                    _, t_hx = fermion_monomial_hermitian_pauli_terms(
+                        p_qubits, [(qu, True), (qd, False)], coeff=-hx_v
+                    )
+                    terms_scaled.extend(t_hx)
+                if abs(hy_v) > 1.0e-15:
+                    terms_scaled.append((-0.5 * hy_v, [(qu, "x"), (qd, "y")]))
+                    terms_scaled.append((+0.5 * hy_v, [(qu, "y"), (qd, "x")]))
+            for qf in sp_q:
+                if abs(hx_v) > 1.0e-15:
+                    terms_scaled.append((-0.5 * hx_v, [(qf, "x")]))
+                if abs(hy_v) > 1.0e-15:
+                    terms_scaled.append((-0.5 * hy_v, [(qf, "y")]))
+
+        h_scaled = deduplicate_pauli_terms(p_qubits, terms_scaled)
+        return cls.from_pauli_fermion_hamiltonian(
+            h_scaled,
+            const_shift_meV=float(e_scale * c0_raw),
+            up_qubits=up_q,
+            down_qubits=dn_q,
+            spin_qubits=sp_q,
+            spinless_qubits=sl_q,
+            mu_meV=float(mu_meV),
+            num_sites=n_sites,
+            energy_unit=e_unit,
+            family=fam,
+            site_positions=pos,
+            g_tensor=g_mat,
+            van_vleck_chi_emu_per_mol=vv_mat,
+            tol=tol,
+        )
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        mu_meV: float = 0.0,
+        energy_unit: str | None = None,
+        tol: float = 1.0e-12,
+    ) -> "SectorDecomposition":
+        """Dispatches automatically to `from_fermion_number`, `from_kitaev_flux`, or `from_u1_sz`."""
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        if sp.family in (
+            "anderson_impurity_1d",
+            "hubbard_1d",
+            "hubbard_2d",
+            "tv_chain_1d",
+            "periodic_anderson_1d",
+            "multilayer_hubbard_2d",
+            "kondo_lattice_1d",
+        ):
+            return cls.from_fermion_number(sp, mu_meV=mu_meV, energy_unit=energy_unit, tol=tol)
+        if sp.family == "kitaev_honeycomb":
+            return cls.from_kitaev_flux(sp, energy_unit=energy_unit, tol=tol)
+        return cls.from_u1_sz(sp, energy_unit=energy_unit, tol=tol)
+
 
 # ============================================================================
 # 2. `InterSectorBlock` & `InterSectorOperator` (Selection-Rule-Driven)
@@ -900,14 +1423,24 @@ class InterSectorOperator:
     """
     Physical operator decomposed strictly over its non-zero conserved-sector transition blocks
     `O = sum_{(q -> q') in blocks} O_{q' <- q}` (Condition C).
+
+    `statistics`:
+      - `"bosonic"`: spin / density / pair operators obeying bosonic KMS detailed balance
+        `S_{BA}(-w) = exp(-beta w) S_{AB}(+w)` and Kubo response `(e^{-beta E_m} - e^{-beta E_n}) / (E_n - E_m)`.
+      - `"fermionic"`: single-fermion creation/annihilation operators obeying anticommutation
+        relations and fermionic Lehmann response `(e^{-beta E_m} + e^{-beta E_n}) / (z - (E_n - E_m))`.
     """
 
     name: str
     blocks: Tuple[InterSectorBlock, ...]
     is_hermitian: bool = False
+    statistics: str = "bosonic"
 
     def blocks_from_sector(self, src_index: int) -> List[InterSectorBlock]:
         return [b for b in self.blocks if b.src_index == int(src_index)]
+
+    def blocks_to_sector(self, dst_index: int) -> List[InterSectorBlock]:
+        return [b for b in self.blocks if b.dst_index == int(dst_index)]
 
     def block_between(self, src_index: int, dst_index: int) -> InterSectorBlock | None:
         for b in self.blocks:
@@ -935,6 +1468,74 @@ class InterSectorOperator:
             name=name or f"({self.name})^dag",
             blocks=tuple(adj_blocks),
             is_hermitian=self.is_hermitian,
+            statistics=self.statistics,
+        )
+
+    def compose(
+        self,
+        right: "InterSectorOperator",
+        *,
+        name: str | None = None,
+        is_hermitian: bool = False,
+        statistics: str | None = None,
+    ) -> "InterSectorOperator":
+        """Returns the exact block composition `self @ right` (`P_{q''} self P_{q'} right P_q`)."""
+        by_pair: Dict[Tuple[int, int], np.ndarray] = {}
+        meta_pair: Dict[Tuple[int, int], Tuple[Tuple[int, ...], Tuple[int, ...], int, int]] = {}
+        left_by_src: Dict[int, List[InterSectorBlock]] = {}
+        for lb in self.blocks:
+            left_by_src.setdefault(lb.src_index, []).append(lb)
+        for rb in right.blocks:
+            for lb in left_by_src.get(rb.dst_index, ()):
+                prod = lb.build_dense_block() @ rb.build_dense_block()
+                if float(np.linalg.norm(prod)) <= 1.0e-15:
+                    continue
+                key = (rb.src_index, lb.dst_index)
+                if key in by_pair:
+                    by_pair[key] = by_pair[key] + prod
+                else:
+                    by_pair[key] = prod
+                    meta_pair[key] = (rb.src_label, lb.dst_label, rb.src_dim, lb.dst_dim)
+
+        out_blocks: List[InterSectorBlock] = []
+        for (sq, dq), mat in sorted(by_pair.items()):
+            if float(np.linalg.norm(mat)) <= 1.0e-15:
+                continue
+            s_lbl, d_lbl, d_src, d_dst = meta_pair[(sq, dq)]
+
+            def _mk_comp_blk(m_c: np.ndarray) -> Tuple[Callable, Callable, Callable]:
+                mc = m_c.copy()
+                mch = mc.conj().T.copy()
+                return (
+                    lambda v, m=mc: m @ np.asarray(v, dtype=np.complex128),
+                    lambda v, mh=mch: mh @ np.asarray(v, dtype=np.complex128),
+                    lambda m=mc: m.copy(),
+                )
+
+            ap, ap_adj, bd = _mk_comp_blk(mat)
+            out_blocks.append(
+                InterSectorBlock(
+                    src_index=sq,
+                    dst_index=dq,
+                    src_label=s_lbl,
+                    dst_label=d_lbl,
+                    src_dim=d_src,
+                    dst_dim=d_dst,
+                    apply_vec=ap,
+                    apply_adjoint_vec=ap_adj,
+                    build_dense_block=bd,
+                )
+            )
+        if statistics is None:
+            f_cnt = int(self.statistics == "fermionic") + int(right.statistics == "fermionic")
+            stat_out = "fermionic" if (f_cnt % 2 == 1) else "bosonic"
+        else:
+            stat_out = str(statistics)
+        return InterSectorOperator(
+            name=name or f"({self.name})({right.name})",
+            blocks=tuple(out_blocks),
+            is_hermitian=bool(is_hermitian),
+            statistics=stat_out,
         )
 
     @classmethod
@@ -1319,6 +1920,323 @@ class InterSectorOperator:
             is_hermitian=abs(float(scale).imag) == 0.0,
         )
 
+    @classmethod
+    def _resolve_fermion_mode_qubit_and_delta(
+        cls,
+        decomp: SectorDecomposition,
+        orbital: int,
+        spin: str,
+        is_creation: bool,
+    ) -> Tuple[int, Tuple[int, ...]]:
+        orb = int(orbital)
+        sp_s = str(spin).strip().lower()
+        sgn = +1 if is_creation else -1
+        if decomp.symmetry_kind == "fermion_u1_n":
+            sl_q: Tuple[int, ...] = decomp.metadata["spinless_qubits"]
+            if not (0 <= orb < len(sl_q)):
+                raise ValueError(f"Orbital index {orb} out of range for {len(sl_q)} spinless orbitals.")
+            return int(sl_q[orb]), (sgn,)
+        if decomp.symmetry_kind == "fermion_n_up_n_dn":
+            up_q: Tuple[int, ...] = decomp.metadata["up_qubits"]
+            dn_q: Tuple[int, ...] = decomp.metadata["down_qubits"]
+            if not (0 <= orb < len(up_q)):
+                raise ValueError(f"Orbital index {orb} out of range for {len(up_q)} orbitals.")
+            if sp_s in ("up", "u", "+", "0"):
+                return int(up_q[orb]), (sgn, 0)
+            if sp_s in ("down", "dn", "d", "-", "1"):
+                return int(dn_q[orb]), (0, sgn)
+            raise ValueError(f"Unknown spin {spin!r}; expected 'up' or 'down'.")
+        if decomp.symmetry_kind == "kondo_nc_sz":
+            up_q = decomp.metadata["up_qubits"]
+            dn_q = decomp.metadata["down_qubits"]
+            if not (0 <= orb < len(up_q)):
+                raise ValueError(f"Conduction orbital index {orb} out of range for {len(up_q)} cells.")
+            if sp_s in ("up", "u", "+", "0"):
+                return int(up_q[orb]), (sgn, sgn)
+            if sp_s in ("down", "dn", "d", "-", "1"):
+                return int(dn_q[orb]), (sgn, -sgn)
+            raise ValueError(f"Unknown spin {spin!r}; expected 'up' or 'down'.")
+        raise ValueError(
+            f"Fermion creation/annihilation operators require a fermionic SectorDecomposition, got {decomp.symmetry_kind!r}."
+        )
+
+    @classmethod
+    def fermion_annihilation(
+        cls,
+        decomp: SectorDecomposition,
+        orbital: int,
+        spin: str = "up",
+        *,
+        scale: complex = 1.0,
+    ) -> "InterSectorOperator":
+        """
+        Builds exact Jordan-Wigner fermion annihilation operator `scale * c_{orbital, spin}`
+        (`statistics="fermionic"`) storing only non-zero `q -> q - e_sigma` transition blocks.
+        """
+        q_mode, delta_lbl = cls._resolve_fermion_mode_qubit_and_delta(
+            decomp, orbital, spin, is_creation=False
+        )
+        p_qubits = int(decomp.metadata["num_qubits"])
+        ferm_q: Tuple[int, ...] = decomp.metadata["fermion_mode_qubits"]
+        inv_pos: np.ndarray = decomp.metadata["inv_pos"]
+        label_to_sec = {s.label: s for s in decomp.sectors}
+
+        mode_bit = np.int64(1 << (p_qubits - 1 - q_mode))
+        jw_prefix = 0
+        for q_prev in ferm_q:
+            if int(q_prev) < q_mode:
+                jw_prefix |= 1 << (p_qubits - 1 - int(q_prev))
+        jw_mask = np.int64(jw_prefix)
+        sc = complex(scale)
+
+        blocks: List[InterSectorBlock] = []
+        for src in decomp.sectors:
+            dst_lbl = tuple(int(a + b) for a, b in zip(src.label, delta_lbl))
+            dst = label_to_sec.get(dst_lbl)
+            if dst is None:
+                continue
+            src_st = src.basis_states
+            assert src_st is not None
+            hit = (src_st & mode_bit) != 0
+            if not np.any(hit):
+                continue
+            st_hit = src_st[hit]
+            tgt_st = st_hit ^ mode_bit
+            jw_par = np.bitwise_count((st_hit & jw_mask).astype(np.uint64)) & 1
+            vals = sc * np.where(jw_par == 1, -1.0, 1.0).astype(np.complex128)
+            r_arr = inv_pos[tgt_st].astype(np.int32)
+            c_arr = np.flatnonzero(hit).astype(np.int32)
+            d_src = src.dim
+            d_dst = dst.dim
+
+            def _mk_ferm_blk(
+                ra: np.ndarray, ca: np.ndarray, va: np.ndarray, ds: int, dd: int
+            ) -> Tuple[Callable, Callable, Callable]:
+                def fwd(vec: np.ndarray) -> np.ndarray:
+                    vc = np.asarray(vec, dtype=np.complex128)
+                    out = np.zeros(dd, dtype=np.complex128)
+                    np.add.at(out, ra, va * vc[ca])
+                    return out
+
+                def adj(vec: np.ndarray) -> np.ndarray:
+                    vc = np.asarray(vec, dtype=np.complex128)
+                    out = np.zeros(ds, dtype=np.complex128)
+                    np.add.at(out, ca, np.conj(va) * vc[ra])
+                    return out
+
+                def dense() -> np.ndarray:
+                    mat = np.zeros((dd, ds), dtype=np.complex128)
+                    np.add.at(mat, (ra, ca), va)
+                    return mat
+
+                return fwd, adj, dense
+
+            ap, ap_adj, bd = _mk_ferm_blk(r_arr, c_arr, vals, d_src, d_dst)
+            blocks.append(
+                InterSectorBlock(
+                    src_index=src.index,
+                    dst_index=dst.index,
+                    src_label=src.label,
+                    dst_label=dst.label,
+                    src_dim=d_src,
+                    dst_dim=d_dst,
+                    apply_vec=ap,
+                    apply_adjoint_vec=ap_adj,
+                    build_dense_block=bd,
+                )
+            )
+        sp_tag = "" if decomp.symmetry_kind == "fermion_u1_n" else f",{spin}"
+        return cls(
+            name=f"c_({orbital}{sp_tag})",
+            blocks=tuple(blocks),
+            is_hermitian=False,
+            statistics="fermionic",
+        )
+
+    @classmethod
+    def fermion_creation(
+        cls,
+        decomp: SectorDecomposition,
+        orbital: int,
+        spin: str = "up",
+        *,
+        scale: complex = 1.0,
+    ) -> "InterSectorOperator":
+        """Builds exact Jordan-Wigner fermion creation operator `scale * c_{orbital, spin}^dag` (`statistics="fermionic"`)."""
+        sp_tag = "" if decomp.symmetry_kind == "fermion_u1_n" else f",{spin}"
+        ann = cls.fermion_annihilation(decomp, orbital, spin=spin, scale=np.conj(complex(scale)))
+        return ann.adjoint(name=f"c^dag_({orbital}{sp_tag})")
+
+    @classmethod
+    def fermion_number_orbital(
+        cls,
+        decomp: SectorDecomposition,
+        orbital: int,
+        spin: str = "up",
+    ) -> "InterSectorOperator":
+        """Builds intra-sector number operator `n_{orbital, spin} = c^dag c` (`statistics="bosonic"`)."""
+        cdag = cls.fermion_creation(decomp, orbital, spin=spin)
+        c = cls.fermion_annihilation(decomp, orbital, spin=spin)
+        return cdag.compose(c, name=f"n_({orbital},{spin})", is_hermitian=True, statistics="bosonic")
+
+    @classmethod
+    def fermion_magnetic_moment(
+        cls,
+        decomp: SectorDecomposition,
+        axis: int | str,
+        *,
+        orbitals: Sequence[int] | None = None,
+        include_kondo_local_spins: bool = True,
+        g_tensor: np.ndarray | None = None,
+    ) -> "InterSectorOperator":
+        """
+        Builds total (or orbital-subset) magnetic moment `M_alpha = sum_i (g S_i)_alpha` across
+        spinful `(N_up, N_dn)` or hybrid Kondo `(N_c, 2 S_tot^z)` conserved sectors (`statistics="bosonic"`).
+        """
+        if decomp.symmetry_kind not in ("fermion_n_up_n_dn", "kondo_nc_sz"):
+            raise ValueError(
+                f"fermion_magnetic_moment requires spinful fermion_n_up_n_dn or kondo_nc_sz, got {decomp.symmetry_kind!r}."
+            )
+        ax_idx = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}[str(axis).strip().lower()]
+        g_mat = decomp.g_tensor if g_tensor is None else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+        n_orb = int(decomp.metadata["n_orbitals"])
+        orb_sel = tuple(range(n_orb)) if orbitals is None else tuple(int(o) for o in orbitals)
+
+        c_z = complex(float(g_mat[ax_idx, 2]), 0.0)
+        c_plus = 0.5 * complex(float(g_mat[ax_idx, 0]), -float(g_mat[ax_idx, 1]))
+        c_minus = 0.5 * complex(float(g_mat[ax_idx, 0]), +float(g_mat[ax_idx, 1]))
+
+        blocks_all: List[InterSectorBlock] = []
+        for orb in orb_sel:
+            c_up_dag = cls.fermion_creation(decomp, orb, "up")
+            c_up = cls.fermion_annihilation(decomp, orb, "up")
+            c_dn_dag = cls.fermion_creation(decomp, orb, "down")
+            c_dn = cls.fermion_annihilation(decomp, orb, "down")
+            if abs(c_plus) > 1.0e-15:
+                s_plus = c_up_dag.compose(c_dn, statistics="bosonic")
+                for b in s_plus.blocks:
+                    mb = c_plus * b.build_dense_block()
+                    m_cp = mb.copy()
+                    m_cph = m_cp.conj().T.copy()
+                    blocks_all.append(
+                        InterSectorBlock(
+                            src_index=b.src_index,
+                            dst_index=b.dst_index,
+                            src_label=b.src_label,
+                            dst_label=b.dst_label,
+                            src_dim=b.src_dim,
+                            dst_dim=b.dst_dim,
+                            apply_vec=(lambda v, m=m_cp: m @ np.asarray(v, dtype=np.complex128)),
+                            apply_adjoint_vec=(lambda v, mh=m_cph: mh @ np.asarray(v, dtype=np.complex128)),
+                            build_dense_block=(lambda m=m_cp: m.copy()),
+                        )
+                    )
+            if abs(c_minus) > 1.0e-15:
+                s_minus = c_dn_dag.compose(c_up, statistics="bosonic")
+                for b in s_minus.blocks:
+                    mb = c_minus * b.build_dense_block()
+                    m_cm = mb.copy()
+                    m_cmh = m_cm.conj().T.copy()
+                    blocks_all.append(
+                        InterSectorBlock(
+                            src_index=b.src_index,
+                            dst_index=b.dst_index,
+                            src_label=b.src_label,
+                            dst_label=b.dst_label,
+                            src_dim=b.src_dim,
+                            dst_dim=b.dst_dim,
+                            apply_vec=(lambda v, m=m_cm: m @ np.asarray(v, dtype=np.complex128)),
+                            apply_adjoint_vec=(lambda v, mh=m_cmh: mh @ np.asarray(v, dtype=np.complex128)),
+                            build_dense_block=(lambda m=m_cm: m.copy()),
+                        )
+                    )
+            if abs(c_z) > 1.0e-15:
+                n_up_op = c_up_dag.compose(c_up, statistics="bosonic")
+                n_dn_op = c_dn_dag.compose(c_dn, statistics="bosonic")
+                for sgn_z, n_op in ((+0.5 * c_z, n_up_op), (-0.5 * c_z, n_dn_op)):
+                    for b in n_op.blocks:
+                        mb = sgn_z * b.build_dense_block()
+                        m_cz = mb.copy()
+                        m_czh = m_cz.conj().T.copy()
+                        blocks_all.append(
+                            InterSectorBlock(
+                                src_index=b.src_index,
+                                dst_index=b.dst_index,
+                                src_label=b.src_label,
+                                dst_label=b.dst_label,
+                                src_dim=b.src_dim,
+                                dst_dim=b.dst_dim,
+                                apply_vec=(lambda v, m=m_cz: m @ np.asarray(v, dtype=np.complex128)),
+                                apply_adjoint_vec=(lambda v, mh=m_czh: mh @ np.asarray(v, dtype=np.complex128)),
+                                build_dense_block=(lambda m=m_cz: m.copy()),
+                            )
+                        )
+
+        if decomp.symmetry_kind == "kondo_nc_sz" and include_kondo_local_spins:
+            p_qubits = int(decomp.metadata["num_qubits"])
+            sp_q: Tuple[int, ...] = decomp.metadata["spin_qubits"]
+            inv_pos: np.ndarray = decomp.metadata["inv_pos"]
+            label_to_sec = {s.label: s for s in decomp.sectors}
+            sp_sel = tuple(orb for orb in orb_sel if 0 <= orb < len(sp_q))
+            for src in decomp.sectors:
+                src_st = src.basis_states
+                assert src_st is not None
+                if abs(c_z) > 1.0e-15:
+                    diag_w = np.zeros(src.dim, dtype=np.complex128)
+                    for orb in sp_sel:
+                        qf = int(sp_q[orb])
+                        bit = np.int64(1 << (p_qubits - 1 - qf))
+                        diag_w += c_z * np.where((src_st & bit) != 0, -0.5, +0.5)
+                    if float(np.linalg.norm(diag_w)) > 1.0e-15:
+                        dw_c = diag_w.copy()
+                        blocks_all.append(
+                            InterSectorBlock(
+                                src_index=src.index,
+                                dst_index=src.index,
+                                src_label=src.label,
+                                dst_label=src.label,
+                                src_dim=src.dim,
+                                dst_dim=src.dim,
+                                apply_vec=(lambda v, d=dw_c: d * np.asarray(v, dtype=np.complex128)),
+                                apply_adjoint_vec=(lambda v, d=dw_c.conj(): d * np.asarray(v, dtype=np.complex128)),
+                                build_dense_block=(lambda d=dw_c: np.diag(d)),
+                            )
+                        )
+                for delta_2sz, c_pm in ((+2, c_plus), (-2, c_minus)):
+                    if abs(c_pm) <= 1.0e-15:
+                        continue
+                    dst = label_to_sec.get((src.label[0], src.label[1] + delta_2sz))
+                    if dst is None:
+                        continue
+                    mat_pm = np.zeros((dst.dim, src.dim), dtype=np.complex128)
+                    c_idx = np.arange(src.dim, dtype=np.int32)
+                    for orb in sp_sel:
+                        qf = int(sp_q[orb])
+                        bit = np.int64(1 << (p_qubits - 1 - qf))
+                        hit = ((src_st & bit) != 0) if delta_2sz == +2 else ((src_st & bit) == 0)
+                        if np.any(hit):
+                            r_idx = inv_pos[src_st[hit] ^ bit]
+                            np.add.at(mat_pm, (r_idx, c_idx[hit]), c_pm)
+                    if float(np.linalg.norm(mat_pm)) > 1.0e-15:
+                        mp = mat_pm.copy()
+                        mph = mp.conj().T.copy()
+                        blocks_all.append(
+                            InterSectorBlock(
+                                src_index=src.index,
+                                dst_index=dst.index,
+                                src_label=src.label,
+                                dst_label=dst.label,
+                                src_dim=src.dim,
+                                dst_dim=dst.dim,
+                                apply_vec=(lambda v, m=mp: m @ np.asarray(v, dtype=np.complex128)),
+                                apply_adjoint_vec=(lambda v, mh=mph: mh @ np.asarray(v, dtype=np.complex128)),
+                                build_dense_block=(lambda m=mp: m.copy()),
+                            )
+                        )
+
+        ax_name = ("x", "y", "z")[ax_idx]
+        return cls(name=f"M_ferm_{ax_name}", blocks=tuple(blocks_all), is_hermitian=True, statistics="bosonic")
+
 
 # ============================================================================
 # 3. Lanczos Primitives & `SectorResolvedThermalSolver`
@@ -1610,6 +2528,12 @@ class SectorResolvedThermalSolver:
                             )
                 ops3.append(InterSectorOperator(name=f"M_{a_nm}", blocks=tuple(blks_a), is_hermitian=True))
             return (ops3[0], ops3[1], ops3[2])
+        if self.decomp.symmetry_kind in ("fermion_n_up_n_dn", "kondo_nc_sz"):
+            return (
+                InterSectorOperator.fermion_magnetic_moment(self.decomp, "x"),
+                InterSectorOperator.fermion_magnetic_moment(self.decomp, "y"),
+                InterSectorOperator.fermion_magnetic_moment(self.decomp, "z"),
+            )
         return None
 
     def _solve_exact_lehmann(
@@ -2526,6 +3450,739 @@ class SectorResolvedThermalSolver:
             active_transition_blocks=n_active_blks,
             elapsed_s=time.perf_counter() - t0,
         )
+
+    def solve_fermionic_greens(
+        self,
+        temperatures_K: Sequence[float] | np.ndarray,
+        *,
+        orbitals: Sequence[int] | None = None,
+        spin: str = "up",
+        n_matsubara: int = 64,
+        omegas_meV: Sequence[float] | np.ndarray | None = None,
+        eta_broadening_meV: float = 0.12,
+        tau_rel_grid: Sequence[float] | np.ndarray | None = None,
+        method: str = "auto",
+        compute_thermodynamics: bool = True,
+        exact_sector_dim_cutoff: int = 128,
+        krylov_dim: int = 40,
+        n_samples_per_sector: int = 12,
+        n_deflate: int = 4,
+        seed: int = 42,
+    ) -> "SectorFermionGreensResult":
+        """
+        Evaluates finite-temperature fermionic single-particle Green's functions across conserved
+        particle-number sectors `H = (+)_q H_q` using the exact fermionic anticommutation Lehmann weight
+        `(exp(-beta E_{m,q}) + exp(-beta E_{n,q'})) / (z - (E_{n,q'} - E_{m,q}))`:
+          - Matsubara Green's function `G_{ab}(i omega_n; T)` on `omega_n = (2n + 1) pi k_B T`,
+          - Retarded Green's function `G_{ab}^R(omega + i eta; T)` and spectral density
+            `A_{ab}(omega; T) = -(1 / (2 pi i)) [G^R(w + i eta) - G^R(w + i eta)^dag]`,
+          - Imaginary-time Green's function `G_{ab}(tau; T) = -<c_a(tau) c_b^dag(0)>_T` on `0 <= tau <= beta`,
+          - Thermal orbital occupancies `<n_{a, spin}>_T` and double occupancies `<n_{a,up} n_{a,dn}>_T`.
+
+        Explicitly distinguishes exact full-sector Lehmann (`method="exact_sector_lehmann"`, `is_exact=True`)
+        from finite-Krylov two-sector stochastic FTLM (`method="sector_ftlm"`, `is_exact=False` with
+        Leave-One-Out Jackknife 1-sigma error bars and Krylov-dimension truncation audit).
+        """
+        t0 = time.perf_counter()
+        if self.decomp.symmetry_kind not in ("fermion_n_up_n_dn", "fermion_u1_n", "kondo_nc_sz"):
+            raise SectorConservationError(
+                f"solve_fermionic_greens requires a fermionic SectorDecomposition, got {self.decomp.symmetry_kind!r}."
+            )
+        temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        if temps.size == 0 or np.any(temps <= 0.0):
+            raise ValueError("temperatures_K must be a non-empty array of positive temperatures [K].")
+
+        n_orb_tot = int(self.decomp.metadata["n_orbitals"])
+        orb_sel = (0,) if orbitals is None else tuple(int(o) for o in orbitals)
+        for o in orb_sel:
+            if not (0 <= o < n_orb_tot):
+                raise ValueError(f"Orbital index {o} out of range [0, {n_orb_tot}).")
+        n_sel = len(orb_sel)
+        n_iw = max(4, int(n_matsubara))
+        eta = max(1.0e-5, float(eta_broadening_meV))
+        u_tau = (
+            np.linspace(0.0, 1.0, 41, dtype=np.float64)
+            if tau_rel_grid is None
+            else np.asarray(tau_rel_grid, dtype=np.float64).reshape(-1)
+        )
+        if np.any((u_tau < -1.0e-12) | (u_tau > 1.0 + 1.0e-12)):
+            raise ValueError("tau_rel_grid entries must lie in [0, 1] (tau / beta).")
+        u_tau = np.clip(u_tau, 0.0, 1.0)
+
+        max_sec_dim = max(self.decomp.sector_dims)
+        m_req = str(method).strip().lower()
+        if m_req == "auto":
+            use_exact = max_sec_dim <= max(int(exact_sector_dim_cutoff), 256) and self.decomp.total_hilbert_dim <= 4096
+        elif m_req in ("exact", "exact_lehmann", "exact_sector_lehmann"):
+            use_exact = True
+        elif m_req in ("ftlm", "sector_ftlm"):
+            use_exact = False
+        else:
+            raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_sector_lehmann', or 'sector_ftlm'.")
+
+        c_ops = [InterSectorOperator.fermion_annihilation(self.decomp, o, spin=spin) for o in orb_sel]
+        cdag_ops = [op.adjoint(name=f"({op.name})^dag") for op in c_ops]
+
+        thermo_res = (
+            self.solve(
+                temps,
+                method=("exact_sector_lehmann" if use_exact else "sector_ftlm"),
+                compute_susceptibility=(self.decomp.symmetry_kind != "fermion_u1_n"),
+                exact_sector_dim_cutoff=exact_sector_dim_cutoff,
+                krylov_dim=krylov_dim,
+                n_samples_per_sector=n_samples_per_sector,
+                n_deflate=n_deflate,
+                seed=seed,
+            )
+            if compute_thermodynamics
+            else None
+        )
+
+        if use_exact:
+            return self._solve_fermionic_greens_exact(
+                temps=temps,
+                orb_sel=orb_sel,
+                spin=spin,
+                c_ops=c_ops,
+                cdag_ops=cdag_ops,
+                n_iw=n_iw,
+                omegas_meV=omegas_meV,
+                eta=eta,
+                u_tau=u_tau,
+                thermo_res=thermo_res,
+                t0=t0,
+            )
+        return self._solve_fermionic_greens_ftlm(
+            temps=temps,
+            orb_sel=orb_sel,
+            spin=spin,
+            c_ops=c_ops,
+            cdag_ops=cdag_ops,
+            n_iw=n_iw,
+            omegas_meV=omegas_meV,
+            eta=eta,
+            u_tau=u_tau,
+            thermo_res=thermo_res,
+            exact_sector_dim_cutoff=exact_sector_dim_cutoff,
+            krylov_dim=krylov_dim,
+            n_samples_per_sector=n_samples_per_sector,
+            n_deflate=n_deflate,
+            seed=seed,
+            t0=t0,
+        )
+
+    def _solve_fermionic_greens_exact(
+        self,
+        *,
+        temps: np.ndarray,
+        orb_sel: Tuple[int, ...],
+        spin: str,
+        c_ops: List[InterSectorOperator],
+        cdag_ops: List[InterSectorOperator],
+        n_iw: int,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta: float,
+        u_tau: np.ndarray,
+        thermo_res: SectorThermalResult | None,
+        t0: float,
+    ) -> "SectorFermionGreensResult":
+        n_sec = self.decomp.num_sectors
+        n_t = int(temps.size)
+        n_sel = len(orb_sel)
+        kbt = KB_MEV_PER_K * temps
+        betas = 1.0 / kbt
+
+        evals_by_sec: List[np.ndarray] = []
+        evecs_by_sec: List[np.ndarray] = []
+        e_min = float("inf")
+        e_max = -float("inf")
+        for sec in self.decomp.sectors:
+            stm_check_stopped()
+            ew, ev = np.linalg.eigh(sec.build_dense_h_meV())
+            ew_f = np.asarray(ew, dtype=np.float64)
+            evals_by_sec.append(ew_f)
+            evecs_by_sec.append(ev)
+            e_min = min(e_min, float(ew_f[0]))
+            e_max = max(e_max, float(ew_f[-1]))
+
+        bw_est = max(2.0, e_max - e_min)
+        w_grid = (
+            np.linspace(-1.2 * bw_est - 6.0 * eta, +1.2 * bw_est + 6.0 * eta, 401, dtype=np.float64)
+            if omegas_meV is None
+            else np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        )
+        n_w = int(w_grid.size)
+        n_tau = int(u_tau.size)
+
+        # Partition function log_z_tot with global E_min shift
+        log_z_sec = np.zeros((n_t, n_sec), dtype=np.float64)
+        for q_idx in range(n_sec):
+            de_q = evals_by_sec[q_idx] - e_min
+            for ti, beta in enumerate(betas):
+                bw = -beta * de_q
+                sh = float(np.max(bw))
+                log_z_sec[ti, q_idx] = sh + math.log(float(np.sum(np.exp(bw - sh))))
+        max_lz = np.max(log_z_sec, axis=1, keepdims=True)
+        log_z_tot = max_lz[:, 0] + np.log(np.sum(np.exp(log_z_sec - max_lz), axis=1))
+
+        #Matsubara frequencies: shape (n_T, n_iw)
+        n_idx = np.arange(n_iw, dtype=np.float64)
+        matsubara_w = (2.0 * n_idx[None, :] + 1.0) * math.pi * kbt[:, None]
+
+        g_iw = np.zeros((n_t, n_iw, n_sel, n_sel), dtype=np.complex128)
+        g_ret = np.zeros((n_t, n_w, n_sel, n_sel), dtype=np.complex128)
+        g_tau = np.zeros((n_t, n_tau, n_sel, n_sel), dtype=np.complex128)
+        pole_weight_sums = np.zeros((n_t, n_sel, n_sel), dtype=np.complex128)
+
+        # Transform creation blocks cdag_ops[b]: H_q -> H_{q'} into sector eigenbases
+        cdag_eig: List[Dict[Tuple[int, int], np.ndarray]] = [{} for _ in range(n_sel)]
+        active_pairs = set()
+        for b_i in range(n_sel):
+            for blk in cdag_ops[b_i].blocks:
+                key = (blk.src_index, blk.dst_index)
+                m_eig = evecs_by_sec[blk.dst_index].conj().T @ blk.build_dense_block() @ evecs_by_sec[blk.src_index]
+                cdag_eig[b_i][key] = (cdag_eig[b_i][key] + m_eig) if key in cdag_eig[b_i] else m_eig
+                active_pairs.add(key)
+
+        z_ret_grid = w_grid + 1j * eta  # (n_w,)
+
+        for sq, dq in sorted(active_pairs):
+            de_s = evals_by_sec[sq] - e_min  # (d_s,)
+            de_d = evals_by_sec[dq] - e_min  # (d_d,)
+            poles = (de_d[:, None] - de_s[None, :]).reshape(-1)  # E_{n,dq} - E_{m,sq}, shape (d_d * d_s,)
+
+            for ti, beta in enumerate(betas):
+                p_s = np.exp(-beta * de_s - log_z_tot[ti])  # (d_s,)
+                p_d = np.exp(-beta * de_d - log_z_tot[ti])  # (d_d,)
+                therm_sum = (p_d[:, None] + p_s[None, :]).reshape(-1)  # e^{-beta E_m}/Z + e^{-beta E_n}/Z
+                nz_mask = therm_sum > 1.0e-18
+                if not np.any(nz_mask):
+                    continue
+                poles_nz = poles[nz_mask]
+                th_nz = therm_sum[nz_mask]
+
+                # Precompute Matsubara, Retarded, and Tau kernels for active poles
+                iw_vec = 1j * matsubara_w[ti]  # (n_iw,)
+                kern_iw = 1.0 / (iw_vec[:, None] - poles_nz[None, :])  # (n_iw, n_poles)
+                kern_ret = 1.0 / (z_ret_grid[:, None] - poles_nz[None, :])  # (n_w, n_poles)
+
+                # Imaginary-time kernel: -exp(-((beta - tau) de_s + tau de_d) - log_z_tot)
+                # Using u = tau / beta in [0, 1]: -exp(-beta * ((1 - u) de_s + u de_d) - log_z_tot)
+                de_s_flat = np.broadcast_to(de_s[None, :], (de_d.size, de_s.size)).reshape(-1)[nz_mask]
+                de_d_flat = np.broadcast_to(de_d[:, None], (de_d.size, de_s.size)).reshape(-1)[nz_mask]
+                tau_exp_arg = -beta * ((1.0 - u_tau[:, None]) * de_s_flat[None, :] + u_tau[:, None] * de_d_flat[None, :]) - log_z_tot[ti]
+                kern_tau = -np.exp(np.maximum(-700.0, tau_exp_arg))  # (n_tau, n_poles)
+
+                for a_i in range(n_sel):
+                    ma = cdag_eig[a_i].get((sq, dq))
+                    if ma is None:
+                        continue
+                    # <m, sq | c_a | n, dq> = conj(<n, dq | c_a^dag | m, sq>) = conj(ma[n, m])
+                    ma_conj_flat = np.conj(ma).reshape(-1)[nz_mask]
+                    for b_i in range(n_sel):
+                        mb = cdag_eig[b_i].get((sq, dq))
+                        if mb is None:
+                            continue
+                        mb_flat = mb.reshape(-1)[nz_mask]
+                        mat_elem = ma_conj_flat * mb_flat
+                        weights = th_nz * mat_elem  # (n_poles,)
+                        pole_weight_sums[ti, a_i, b_i] += np.sum(weights)
+                        g_iw[ti, :, a_i, b_i] += kern_iw @ weights
+                        g_ret[ti, :, a_i, b_i] += kern_ret @ weights
+                        g_tau[ti, :, a_i, b_i] += kern_tau @ mat_elem
+
+        # Spectral density matrix A(w) = -(1 / (2 pi i)) [G^R(w) - G^R(w)^dag]
+        spec_mat = (-1.0 / (2.0 * math.pi * 1j)) * (g_ret - np.swapaxes(np.conj(g_ret), -1, -2))
+        spec_diag = np.real(np.diagonal(spec_mat, axis1=-2, axis2=-1))  # (n_T, n_w, n_sel)
+
+        # Thermal occupancies <n_{orb, spin}>_T and double occupancies <n_{orb, up} n_{orb, dn}>_T
+        occ = np.zeros((n_t, n_sel), dtype=np.float64)
+        double_occ = np.zeros((n_t, n_sel), dtype=np.float64)
+        p_qubits = int(self.decomp.metadata["num_qubits"])
+        has_both_spins = self.decomp.symmetry_kind in ("fermion_n_up_n_dn", "kondo_nc_sz")
+        for idx_o, orb in enumerate(orb_sel):
+            q_mode, _ = InterSectorOperator._resolve_fermion_mode_qubit_and_delta(self.decomp, orb, spin, False)
+            bit_m = np.int64(1 << (p_qubits - 1 - q_mode))
+            if has_both_spins:
+                qu = int(self.decomp.metadata["up_qubits"][orb])
+                qd = int(self.decomp.metadata["down_qubits"][orb])
+                bu = np.int64(1 << (p_qubits - 1 - qu))
+                bd = np.int64(1 << (p_qubits - 1 - qd))
+            for q_idx, sec in enumerate(self.decomp.sectors):
+                st = sec.basis_states
+                assert st is not None
+                ev = evecs_by_sec[q_idx]
+                prob_basis = (ev.real ** 2) + (ev.imag ** 2)  # (dim, dim_eig)
+                n_vec = ((st & bit_m) != 0).astype(np.float64)
+                n_eig = n_vec @ prob_basis
+                if has_both_spins:
+                    d_vec = (((st & bu) != 0) & ((st & bd) != 0)).astype(np.float64)
+                    d_eig = d_vec @ prob_basis
+                de_q = evals_by_sec[q_idx] - e_min
+                for ti, beta in enumerate(betas):
+                    p_abs = np.exp(-beta * de_q - log_z_tot[ti])
+                    occ[ti, idx_o] += float(np.sum(p_abs * n_eig))
+                    if has_both_spins:
+                        double_occ[ti, idx_o] += float(np.sum(p_abs * d_eig))
+
+        eye_sel = np.eye(n_sel, dtype=np.complex128)
+        pole_sr_err = float(np.max(np.abs(pole_weight_sums - eye_sel[None, :, :])))
+        if w_grid.size >= 2:
+            dw = np.gradient(w_grid)
+            quad_sr = np.sum(spec_diag * dw[None, :, None], axis=1)
+            quad_sr_err = float(np.max(np.abs(quad_sr - 1.0)))
+        else:
+            quad_sr_err = 0.0
+
+        # KMS imaginary-time boundary check: -G(0^+) - G(beta^-) == I, and -G_{aa}(beta^-) == <n_a>_T
+        kms_tau_err = 0.0
+        if u_tau.size >= 2 and abs(float(u_tau[0])) <= 1.0e-12 and abs(float(u_tau[-1]) - 1.0) <= 1.0e-12:
+            anticomm_tau = -(g_tau[:, 0, :, :] + g_tau[:, -1, :, :])
+            occ_tau = -np.real(np.diagonal(g_tau[:, -1, :, :], axis1=-2, axis2=-1))
+            kms_tau_err = max(
+                float(np.max(np.abs(anticomm_tau - eye_sel[None, :, :]))),
+                float(np.max(np.abs(occ_tau - occ))),
+            )
+
+        # High-frequency Matsubara tail check: |i * omega_{N-1} * G(i omega_{N-1}) - I|
+        iw_top = 1j * matsubara_w[:, -1]
+        tail_err = float(np.max(np.abs(iw_top[:, None, None] * g_iw[:, -1, :, :] - eye_sel[None, :, :])))
+
+        return SectorFermionGreensResult(
+            method_used="exact_sector_lehmann",
+            is_exact=True,
+            symmetry_kind=self.decomp.symmetry_kind,
+            orbitals=orb_sel,
+            spin=str(spin),
+            temperatures_K=temps,
+            matsubara_omegas_meV=matsubara_w,
+            greens_matsubara=g_iw,
+            omegas_meV=w_grid,
+            eta_broadening_meV=eta,
+            greens_retarded=g_ret,
+            spectral_matrix=spec_mat,
+            spectral_density_diag=spec_diag,
+            tau_rel_grid=u_tau,
+            greens_tau=g_tau,
+            occupancies=occ,
+            double_occupancies=double_occ,
+            pole_sum_rule_max_abs_error=pole_sr_err,
+            quadrature_sum_rule_max_abs_error=quad_sr_err,
+            kms_tau_boundary_max_abs_error=kms_tau_err,
+            matsubara_high_freq_tail_error=tail_err,
+            greens_matsubara_err=np.zeros_like(np.real(g_iw)),
+            spectral_diag_err=np.zeros_like(spec_diag),
+            krylov_truncation_rel_audit=0.0,
+            active_transition_blocks=len(active_pairs),
+            thermodynamics=thermo_res,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    def _solve_fermionic_greens_ftlm(
+        self,
+        *,
+        temps: np.ndarray,
+        orb_sel: Tuple[int, ...],
+        spin: str,
+        c_ops: List[InterSectorOperator],
+        cdag_ops: List[InterSectorOperator],
+        n_iw: int,
+        omegas_meV: Sequence[float] | np.ndarray | None,
+        eta: float,
+        u_tau: np.ndarray,
+        thermo_res: SectorThermalResult | None,
+        exact_sector_dim_cutoff: int,
+        krylov_dim: int,
+        n_samples_per_sector: int,
+        n_deflate: int,
+        seed: int,
+        t0: float,
+    ) -> "SectorFermionGreensResult":
+        """
+        Two-sector Finite-Temperature Lanczos fermionic Green's function estimator (`is_exact=False`),
+        evaluating both particle-addition (`c_b^dag |v_q>`) and hole-removal (`c_a |v_q>`) Krylov spaces
+        with Leave-One-Out Jackknife 1-sigma uncertainties and Krylov convergence auditing.
+        """
+        rng = np.random.default_rng(int(seed) + 137)
+        n_sec = self.decomp.num_sectors
+        n_t = int(temps.size)
+        n_sel = len(orb_sel)
+        kbt = KB_MEV_PER_K * temps
+        betas = 1.0 / kbt
+        r_samp = max(2, int(n_samples_per_sector))
+        m_kry = max(6, int(krylov_dim))
+        m_sub = max(4, int(round(0.75 * m_kry)))
+
+        n_idx = np.arange(n_iw, dtype=np.float64)
+        matsubara_w = (2.0 * n_idx[None, :] + 1.0) * math.pi * kbt[:, None]
+
+        # Build primary sector deflated states and stochastic Ritz vectors
+        det_evals: List[np.ndarray] = []
+        det_vecs: List[np.ndarray] = []
+        stoch_samples: List[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
+        e_min = float("inf")
+        e_max = -float("inf")
+        for sec in self.decomp.sectors:
+            stm_check_stopped()
+            if sec.dim <= int(exact_sector_dim_cutoff):
+                ew, ev = np.linalg.eigh(sec.build_dense_h_meV())
+                ew_f = np.asarray(ew, dtype=np.float64)
+                det_evals.append(ew_f)
+                det_vecs.append(ev)
+                stoch_samples.append([])
+                e_min = min(e_min, float(ew_f[0]))
+                e_max = max(e_max, float(ew_f[-1]))
+            else:
+                ew_d, ev_d = _deflate_lowest_sector_eigenpairs(sec, n_deflate, m_kry, rng)
+                det_evals.append(ew_d)
+                det_vecs.append(ev_d)
+                k_def = int(ew_d.size)
+                rem_dim = sec.dim - k_def
+                s_list = []
+                if k_def > 0:
+                    e_min = min(e_min, float(ew_d[0]))
+                    e_max = max(e_max, float(ew_d[-1]))
+                for _ in range(r_samp):
+                    stm_check_stopped()
+                    rv_raw = rng.standard_normal(sec.dim) + 1j * rng.standard_normal(sec.dim)
+                    if k_def > 0:
+                        rv_raw -= ev_d @ (ev_d.conj().T @ rv_raw)
+                    nrm_rv = float(np.linalg.norm(rv_raw))
+                    if nrm_rv <= 1.0e-14 or rem_dim <= 0:
+                        continue
+                    r_sc = rv_raw * (math.sqrt(float(rem_dim)) / nrm_rv)
+                    ew_k, rvecs_k, ov_k, _ = _reorth_lanczos_basis_and_ritz(
+                        sec.apply_h_meV, r_sc, m_kry, ortho_projector_cols=ev_d
+                    )
+                    w_amp = ov_k * math.sqrt(float(rem_dim))
+                    s_list.append((ew_k, rvecs_k, w_amp, r_sc))
+                    if ew_k.size > 0:
+                        e_min = min(e_min, float(ew_k[0]))
+                        e_max = max(e_max, float(ew_k[-1]))
+                stoch_samples.append(s_list)
+
+        bw_est = max(2.0, e_max - e_min)
+        w_grid = (
+            np.linspace(-1.2 * bw_est - 6.0 * eta, +1.2 * bw_est + 6.0 * eta, 401, dtype=np.float64)
+            if omegas_meV is None
+            else np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        )
+        n_w = int(w_grid.size)
+        n_tau = int(u_tau.size)
+        z_ret_grid = w_grid + 1j * eta
+
+        z_rep = np.zeros((r_samp, n_t), dtype=np.float64)
+        giw_rep = np.zeros((r_samp, n_t, n_iw, n_sel, n_sel), dtype=np.complex128)
+        gret_rep = np.zeros((r_samp, n_t, n_w, n_sel, n_sel), dtype=np.complex128)
+        gtau_rep = np.zeros((r_samp, n_t, n_tau, n_sel, n_sel), dtype=np.complex128)
+        pole_w_rep = np.zeros((r_samp, n_t, n_sel, n_sel), dtype=np.complex128)
+        giw_sub_acc = np.zeros((n_t, n_iw, n_sel, n_sel), dtype=np.complex128)
+        occ_rep = np.zeros((r_samp, n_t, n_sel), dtype=np.float64)
+        docc_rep = np.zeros((r_samp, n_t, n_sel), dtype=np.float64)
+
+        p_qubits = int(self.decomp.metadata["num_qubits"])
+        has_both_spins = self.decomp.symmetry_kind in ("fermion_n_up_n_dn", "kondo_nc_sz")
+        mode_bits = [
+            np.int64(1 << (p_qubits - 1 - InterSectorOperator._resolve_fermion_mode_qubit_and_delta(self.decomp, o, spin, False)[0]))
+            for o in orb_sel
+        ]
+
+        active_pairs = set()
+        for b_i in range(n_sel):
+            for blk in cdag_ops[b_i].blocks:
+                active_pairs.add((blk.src_index, blk.dst_index))
+
+        def _accum_state_pair(
+            e_init: float,
+            psi_ket: np.ndarray,
+            bra_vec: np.ndarray,
+            q_idx: int,
+            rep_indices: Sequence[int],
+            rep_scale: float,
+            audit_sub: bool = False,
+        ) -> None:
+            # Particle-addition: cdag_ops[b]: H_q -> H_{q_plus}; <bra_vec | c_a | nu><nu | c_b^dag | psi_ket> / (z - (E_nu - e_init))
+            # Hole-removal:     c_ops[a]:    H_q -> H_{q_minus}; <bra_vec | c_b^dag | mu><mu | c_a | psi_ket> / (z - (e_init - E_mu))
+            bw_factors = np.exp(-betas * (e_init - e_min)) * float(rep_scale)  # (n_T,)
+            if float(np.max(bw_factors)) <= 1.0e-20:
+                return
+
+            # 1) Particle addition from sector q_idx
+            for b_i in range(n_sel):
+                for blk_b in cdag_ops[b_i].blocks_from_sector(q_idx):
+                    dq = blk_b.dst_index
+                    sec_d = self.decomp.sectors[dq]
+                    phi_ket = blk_b.apply_vec(psi_ket)
+                    if float(np.linalg.norm(phi_ket)) <= 1.0e-15:
+                        continue
+                    ew2, rv2, _, _ = _reorth_lanczos_basis_and_ritz(sec_d.apply_h_meV, phi_ket, m_kry)
+                    if ew2.size == 0:
+                        continue
+                    ov_ket = rv2.conj().T @ phi_ket  # <nu | c_b^dag | psi_ket>
+                    poles = ew2 - e_init  # E_nu - E_m
+                    for a_i in range(n_sel):
+                        blk_a_dag = cdag_ops[a_i].block_between(q_idx, dq)
+                        if blk_a_dag is None:
+                            continue
+                        phi_bra = blk_a_dag.apply_vec(bra_vec)  # c_a^dag |bra_vec>
+                        ov_bra = phi_bra.conj() @ rv2  # <bra_vec | c_a | nu>
+                        mel = ov_bra * ov_ket
+                        for ti, beta in enumerate(betas):
+                            wt = bw_factors[ti] * mel
+                            iw_v = 1j * matsubara_w[ti]
+                            val_iw = (1.0 / (iw_v[:, None] - poles[None, :])) @ wt
+                            val_ret = (1.0 / (z_ret_grid[:, None] - poles[None, :])) @ wt
+                            tau_arg = -beta * ((1.0 - u_tau[:, None]) * (e_init - e_min) + u_tau[:, None] * (ew2[None, :] - e_min))
+                            val_tau = (-np.exp(np.maximum(-700.0, tau_arg)) * float(rep_scale)) @ mel
+                            pw = np.sum(wt)
+                            for r_i in rep_indices:
+                                giw_rep[r_i, ti, :, a_i, b_i] += val_iw
+                                gret_rep[r_i, ti, :, a_i, b_i] += val_ret
+                                gtau_rep[r_i, ti, :, a_i, b_i] += val_tau
+                                pole_w_rep[r_i, ti, a_i, b_i] += pw
+                    if audit_sub and b_i == 0:
+                        ew2_s, rv2_s, _, _ = _reorth_lanczos_basis_and_ritz(sec_d.apply_h_meV, phi_ket, m_sub)
+                        if ew2_s.size > 0:
+                            ov_k_s = rv2_s.conj().T @ phi_ket
+                            ov_b_s = (blk_b.apply_vec(bra_vec)).conj() @ rv2_s
+                            mel_s = ov_b_s * ov_k_s
+                            poles_s = ew2_s - e_init
+                            for ti in range(n_t):
+                                giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
+                                    bw_factors[ti] * mel_s / float(len(rep_indices))
+                                )
+
+            # 2) Hole removal from sector q_idx (here q_idx plays the role of q', and c_a maps q_idx -> q_minus!)
+            for a_i in range(n_sel):
+                for blk_a in c_ops[a_i].blocks_from_sector(q_idx):
+                    mq = blk_a.dst_index
+                    sec_m = self.decomp.sectors[mq]
+                    chi_ket = blk_a.apply_vec(psi_ket)  # c_a |psi_ket> in H_{q_minus}
+                    if float(np.linalg.norm(chi_ket)) <= 1.0e-15:
+                        continue
+                    ew2, rv2, _, _ = _reorth_lanczos_basis_and_ritz(sec_m.apply_h_meV, chi_ket, m_kry)
+                    if ew2.size == 0:
+                        continue
+                    ov_ket = rv2.conj().T @ chi_ket  # <mu | c_a | psi_ket>
+                    poles = e_init - ew2  # E_{n, q'} - E_{mu, q_minus}
+                    for b_i in range(n_sel):
+                        blk_b = c_ops[b_i].block_between(q_idx, mq)
+                        if blk_b is None:
+                            continue
+                        chi_bra = blk_b.apply_vec(bra_vec)  # c_b |bra_vec>
+                        ov_bra = chi_bra.conj() @ rv2  # <bra_vec | c_b^dag | mu>
+                        mel = ov_bra * ov_ket
+                        for ti, beta in enumerate(betas):
+                            wt = bw_factors[ti] * mel
+                            iw_v = 1j * matsubara_w[ti]
+                            val_iw = (1.0 / (iw_v[:, None] - poles[None, :])) @ wt
+                            val_ret = (1.0 / (z_ret_grid[:, None] - poles[None, :])) @ wt
+                            tau_arg = -beta * ((1.0 - u_tau[:, None]) * (ew2[None, :] - e_min) + u_tau[:, None] * (e_init - e_min))
+                            val_tau = (-np.exp(np.maximum(-700.0, tau_arg)) * float(rep_scale)) @ mel
+                            pw = np.sum(wt)
+                            for r_i in rep_indices:
+                                giw_rep[r_i, ti, :, a_i, b_i] += val_iw
+                                gret_rep[r_i, ti, :, a_i, b_i] += val_ret
+                                gtau_rep[r_i, ti, :, a_i, b_i] += val_tau
+                                pole_w_rep[r_i, ti, a_i, b_i] += pw
+                    if audit_sub and a_i == 0:
+                        ew2_s, rv2_s, _, _ = _reorth_lanczos_basis_and_ritz(sec_m.apply_h_meV, chi_ket, m_sub)
+                        if ew2_s.size > 0:
+                            ov_k_s = rv2_s.conj().T @ chi_ket
+                            ov_b_s = (blk_a.apply_vec(bra_vec)).conj() @ rv2_s
+                            mel_s = ov_b_s * ov_k_s
+                            poles_s = e_init - ew2_s
+                            for ti in range(n_t):
+                                giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
+                                    bw_factors[ti] * mel_s / float(len(rep_indices))
+                                )
+
+        all_reps = tuple(range(r_samp))
+        for q_idx, sec in enumerate(self.decomp.sectors):
+            stm_check_stopped()
+            st = sec.basis_states
+            assert st is not None
+            ew_d = det_evals[q_idx]
+            ev_d = det_vecs[q_idx]
+            for j in range(ew_d.size):
+                vj = ev_d[:, j]
+                bw_j = np.exp(-betas * (float(ew_d[j]) - e_min))
+                z_rep += bw_j[None, :]
+                pj = (vj.real ** 2) + (vj.imag ** 2)
+                for idx_o, orb in enumerate(orb_sel):
+                    n_val = float(np.sum(pj[((st & mode_bits[idx_o]) != 0)]))
+                    occ_rep[:, :, idx_o] += (bw_j * n_val)[None, :]
+                    if has_both_spins:
+                        qu = int(self.decomp.metadata["up_qubits"][orb])
+                        qd = int(self.decomp.metadata["down_qubits"][orb])
+                        bu = np.int64(1 << (p_qubits - 1 - qu))
+                        bd = np.int64(1 << (p_qubits - 1 - qd))
+                        d_val = float(np.sum(pj[(((st & bu) != 0) & ((st & bd) != 0))]))
+                        docc_rep[:, :, idx_o] += (bw_j * d_val)[None, :]
+                _accum_state_pair(float(ew_d[j]), vj, vj, q_idx, all_reps, 1.0, audit_sub=True)
+
+            s_list = stoch_samples[q_idx]
+            n_s_act = max(1, len(s_list))
+            # Notice each stochastic sample estimates the full complement trace (already scaled by rem_dim);
+            # inside replicate s_i we store that single replicate's estimate, so averaging across replicates gives 1/R!
+            _ = n_s_act
+            for s_i, (ew_k, rvecs_k, w_amp, r_sc) in enumerate(s_list):
+                for j in range(ew_k.size):
+                    psi_j = rvecs_k[:, j]
+                    amp_j = complex(w_amp[j])  # <r_sc | psi_j>
+                    w_sq = float((amp_j.real ** 2) + (amp_j.imag ** 2))
+                    bw_j = np.exp(-betas * (float(ew_k[j]) - e_min))
+                    z_rep[s_i] += bw_j * w_sq
+                    # Symmetric trace estimator Re(<r_sc | psi_j><psi_j | n | r_sc>)
+                    for idx_o, orb in enumerate(orb_sel):
+                        mask_n = (st & mode_bits[idx_o]) != 0
+                        n_est = float(np.real(np.conj(amp_j) * np.vdot(psi_j[mask_n], r_sc[mask_n])))
+                        occ_rep[s_i, :, idx_o] += bw_j * n_est
+                        if has_both_spins:
+                            qu = int(self.decomp.metadata["up_qubits"][orb])
+                            qd = int(self.decomp.metadata["down_qubits"][orb])
+                            bu = np.int64(1 << (p_qubits - 1 - qu))
+                            bd = np.int64(1 << (p_qubits - 1 - qd))
+                            mask_d = ((st & bu) != 0) & ((st & bd) != 0)
+                            d_est = float(np.real(np.conj(amp_j) * np.vdot(psi_j[mask_d], r_sc[mask_d])))
+                            docc_rep[s_i, :, idx_o] += bw_j * d_est
+                    # In <r_sc | O | psi_j> <psi_j | r_sc>: pass ket = amp_j * psi_j (Wait: <nu|c^dag|ket> scales linearly with ket, so ket = np.conj(amp_j) * psi_j since <psi_j | r_sc> = conj(<r_sc | psi_j>) = conj(amp_j)!)
+                    _accum_state_pair(float(ew_k[j]), np.conj(amp_j) * psi_j, r_sc, q_idx, (s_i,), 1.0, audit_sub=True)
+
+        z_mean = np.maximum(1.0e-300, np.mean(z_rep, axis=0))
+        g_iw = np.mean(giw_rep, axis=0) / z_mean[:, None, None, None]
+        g_ret = np.mean(gret_rep, axis=0) / z_mean[:, None, None, None]
+        g_tau = np.mean(gtau_rep, axis=0) / z_mean[:, None, None, None]
+        pole_w = np.mean(pole_w_rep, axis=0) / z_mean[:, None, None]
+        occ = np.clip(np.mean(occ_rep, axis=0) / z_mean[:, None], 0.0, 1.0)
+        double_occ = np.clip(np.mean(docc_rep, axis=0) / z_mean[:, None], 0.0, 1.0)
+
+        spec_mat = (-1.0 / (2.0 * math.pi * 1j)) * (g_ret - np.swapaxes(np.conj(g_ret), -1, -2))
+        spec_diag = np.real(np.diagonal(spec_mat, axis1=-2, axis2=-1))
+
+        # Leave-One-Out Jackknife 1-sigma uncertainties
+        jk_pref = math.sqrt(float(r_samp - 1))
+        giw_jk = np.zeros((r_samp, n_t, n_iw, n_sel, n_sel), dtype=np.float64)
+        sp_jk = np.zeros((r_samp, n_t, n_w, n_sel), dtype=np.float64)
+        for s_i in range(r_samp):
+            z_loo = np.maximum(1.0e-300, (np.sum(z_rep, axis=0) - z_rep[s_i]) / float(r_samp - 1))
+            giw_loo = ((np.sum(giw_rep, axis=0) - giw_rep[s_i]) / float(r_samp - 1)) / z_loo[:, None, None, None]
+            gr_loo = ((np.sum(gret_rep, axis=0) - gret_rep[s_i]) / float(r_samp - 1)) / z_loo[:, None, None, None]
+            sm_loo = (-1.0 / (2.0 * math.pi * 1j)) * (gr_loo - np.swapaxes(np.conj(gr_loo), -1, -2))
+            giw_jk[s_i] = np.abs(giw_loo - g_iw)
+            sp_jk[s_i] = np.real(np.diagonal(sm_loo, axis1=-2, axis2=-1))
+        giw_err = jk_pref * np.sqrt(np.mean(giw_jk ** 2, axis=0))
+        sp_err = jk_pref * np.std(sp_jk, axis=0, ddof=0)
+
+        giw_00_sub = giw_sub_acc[:, :, 0, 0] / z_mean[:, None]
+        krylov_audit = float(
+            np.max(np.abs(g_iw[:, :, 0, 0] - giw_00_sub)) / max(1.0e-12, float(np.max(np.abs(g_iw[:, :, 0, 0]))))
+        )
+
+        eye_sel = np.eye(n_sel, dtype=np.complex128)
+        pole_sr_err = float(np.max(np.abs(pole_w - eye_sel[None, :, :])))
+        if w_grid.size >= 2:
+            dw = np.gradient(w_grid)
+            quad_sr_err = float(np.max(np.abs(np.sum(spec_diag * dw[None, :, None], axis=1) - 1.0)))
+        else:
+            quad_sr_err = 0.0
+        kms_tau_err = 0.0
+        if u_tau.size >= 2 and abs(float(u_tau[0])) <= 1.0e-12 and abs(float(u_tau[-1]) - 1.0) <= 1.0e-12:
+            kms_tau_err = float(np.max(np.abs(-(g_tau[:, 0, :, :] + g_tau[:, -1, :, :]) - eye_sel[None, :, :])))
+        iw_top = 1j * matsubara_w[:, -1]
+        tail_err = float(np.max(np.abs(iw_top[:, None, None] * g_iw[:, -1, :, :] - eye_sel[None, :, :])))
+
+        return SectorFermionGreensResult(
+            method_used="sector_ftlm",
+            is_exact=False,
+            symmetry_kind=self.decomp.symmetry_kind,
+            orbitals=orb_sel,
+            spin=str(spin),
+            temperatures_K=temps,
+            matsubara_omegas_meV=matsubara_w,
+            greens_matsubara=g_iw,
+            omegas_meV=w_grid,
+            eta_broadening_meV=eta,
+            greens_retarded=g_ret,
+            spectral_matrix=spec_mat,
+            spectral_density_diag=spec_diag,
+            tau_rel_grid=u_tau,
+            greens_tau=g_tau,
+            occupancies=occ,
+            double_occupancies=double_occ,
+            pole_sum_rule_max_abs_error=pole_sr_err,
+            quadrature_sum_rule_max_abs_error=quad_sr_err,
+            kms_tau_boundary_max_abs_error=kms_tau_err,
+            matsubara_high_freq_tail_error=tail_err,
+            greens_matsubara_err=giw_err,
+            spectral_diag_err=sp_err,
+            krylov_truncation_rel_audit=krylov_audit,
+            active_transition_blocks=len(active_pairs),
+            thermodynamics=thermo_res,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+
+@dataclass
+class SectorFermionGreensResult:
+    """
+    Finite-temperature conserved-sector single-particle fermionic Green's function result across
+    Matsubara (`i omega_n`), real-frequency (`omega + i eta`), and imaginary-time (`tau in [0, beta]`)
+    representations.
+    """
+
+    method_used: str  # "exact_sector_lehmann" or "sector_ftlm"
+    is_exact: bool
+    symmetry_kind: str
+    orbitals: Tuple[int, ...]
+    spin: str
+    temperatures_K: np.ndarray  # (n_T,)
+    matsubara_omegas_meV: np.ndarray  # (n_T, n_iw)
+    greens_matsubara: np.ndarray  # (n_T, n_iw, n_orb, n_orb) complex128
+    omegas_meV: np.ndarray  # (n_w,)
+    eta_broadening_meV: float
+    greens_retarded: np.ndarray  # (n_T, n_w, n_orb, n_orb) complex128
+    spectral_matrix: np.ndarray  # (n_T, n_w, n_orb, n_orb) complex128
+    spectral_density_diag: np.ndarray  # (n_T, n_w, n_orb) float64
+    tau_rel_grid: np.ndarray  # (n_tau,) u = tau / beta in [0, 1]
+    greens_tau: np.ndarray  # (n_T, n_tau, n_orb, n_orb) complex128
+    occupancies: np.ndarray  # (n_T, n_orb)
+    double_occupancies: np.ndarray  # (n_T, n_orb)
+    pole_sum_rule_max_abs_error: float
+    quadrature_sum_rule_max_abs_error: float
+    kms_tau_boundary_max_abs_error: float
+    matsubara_high_freq_tail_error: float
+    greens_matsubara_err: np.ndarray  # (n_T, n_iw, n_orb, n_orb) float64 (0 for exact)
+    spectral_diag_err: np.ndarray  # (n_T, n_w, n_orb) float64 (0 for exact)
+    krylov_truncation_rel_audit: float
+    active_transition_blocks: int
+    thermodynamics: SectorThermalResult | None
+    elapsed_s: float
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "method_used": self.method_used,
+            "is_exact": self.is_exact,
+            "symmetry_kind": self.symmetry_kind,
+            "orbitals": list(self.orbitals),
+            "spin": self.spin,
+            "temperatures_K": self.temperatures_K.tolist(),
+            "n_matsubara": int(self.matsubara_omegas_meV.shape[1]),
+            "eta_broadening_meV": self.eta_broadening_meV,
+            "occupancies": self.occupancies.tolist(),
+            "double_occupancies": self.double_occupancies.tolist(),
+            "pole_sum_rule_max_abs_error": self.pole_sum_rule_max_abs_error,
+            "quadrature_sum_rule_max_abs_error": self.quadrature_sum_rule_max_abs_error,
+            "kms_tau_boundary_max_abs_error": self.kms_tau_boundary_max_abs_error,
+            "matsubara_high_freq_tail_error": self.matsubara_high_freq_tail_error,
+            "krylov_truncation_rel_audit": self.krylov_truncation_rel_audit,
+            "active_transition_blocks": self.active_transition_blocks,
+            "real_axis_eta_caveat": (
+                "On finite discrete baths/clusters, real-frequency spectral peaks A(omega; T) depend on "
+                "Lorentzian broadening eta_broadening_meV; Matsubara G(i*omega_n; T) is broadening-free."
+            ),
+            "elapsed_s": round(self.elapsed_s, 4),
+        }
 
 
 # ============================================================================
