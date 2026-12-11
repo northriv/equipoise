@@ -1,10 +1,10 @@
 {
   "software": {
     "equipoise_version": "0.7.0",
-    "git_commit": "39875df47dcce6e27f0c45f0965d29e7e5b46f38",
+    "git_commit": "9d048f456f6c6e11336f34bb25b01c441308861d",
     "git_dirty": false,
-    "git_describe": "39875df",
-    "timestamp_utc": "2026-12-11T04:03:04Z",
+    "git_describe": "9d048f4",
+    "timestamp_utc": "2026-12-11T13:29:46Z",
     "python_version": "3.13.18",
     "numpy_version": "2.5.3"
   },
@@ -83,15 +83,9 @@
       ]
     },
     {
-      "page": "thermal_hall_bec_qcp_explorer.html",
+      "page": "thermal_hall_explorer.html",
       "data_entry": "static HTML with embedded data",
       "exact_diagonalization": [
-        {
-          "calculation": "3x2 periodic honeycomb XXZ thermodynamics (P = 12)",
-          "code": "bec_qcp.exact_honeycomb_cluster_thermodynamics",
-          "reduction_used": "U(1) S^z sectors with S^z -> -S^z reuse",
-          "unreduced_comparison": "see checks"
-        },
         {
           "calculation": "open kagome flake Kubo thermal Hall (P = 6)",
           "code": "thermal_hall.compute_open_cluster_kubo_thermal_hall",
@@ -101,7 +95,19 @@
       ]
     },
     {
-      "page": "lswt_spin_ice_explorer.html",
+      "page": "ybcl3_saturation_qcp_explorer.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": [
+        {
+          "calculation": "3x2 periodic honeycomb XXZ thermodynamics (P = 12)",
+          "code": "bec_qcp.exact_honeycomb_cluster_thermodynamics",
+          "reduction_used": "U(1) S^z sectors with S^z -> -S^z reuse",
+          "unreduced_comparison": "see checks"
+        }
+      ]
+    },
+    {
+      "page": "spin_wave_explorer.html",
       "data_entry": "static HTML with embedded data",
       "exact_diagonalization": [
         {
@@ -120,6 +126,11 @@
     {
       "page": "hyperhoneycomb_3d_explorer.html",
       "data_entry": "static HTML; docs/hyperhoneycomb_3d_qmc_results.json",
+      "exact_diagonalization": []
+    },
+    {
+      "page": "spin_ice_explorer.html",
+      "data_entry": "static HTML with embedded data",
       "exact_diagonalization": []
     },
     {
@@ -144,10 +155,10 @@
       "quantity": "E0(n_down), n_down = 0..12 [units of J]",
       "max_abs_residual": 5.329070518200751e-15,
       "same_size_as_page": true,
-      "elapsed_s": 4.52
+      "elapsed_s": 4.72
     },
     {
-      "page": "thermal_hall_bec_qcp_explorer.html",
+      "page": "ybcl3_saturation_qcp_explorer.html",
       "calculation": "3x2 periodic honeycomb spin-1/2 XXZ cluster thermodynamics (ed12)",
       "num_sites": 12,
       "hilbert_dim": 4096,
@@ -174,7 +185,7 @@
       "max_abs_residual_specific_heat_J_per_mol_K": 7.530159829016725e-11,
       "same_size_as_page": true,
       "parameters_note": "parameters chosen here, not read from the page",
-      "elapsed_s": 4.43
+      "elapsed_s": 3.78
     },
     {
       "page": "haldane_tll_kondo_s2_explorer.html",
@@ -206,7 +217,7 @@
       "max_abs_residual": 4.440892098500626e-15,
       "same_size_as_page": false,
       "size_note": "the page shows L = 16 (sector dim 12870, full dim 65536); checked here at L = 12 with the same code",
-      "elapsed_s": 12.15
+      "elapsed_s": 10.82
     }
   ]
 }
