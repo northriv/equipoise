@@ -466,6 +466,150 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
         assert float(int_kmc["auger_quenched_fraction"][0, 0]) < 5.0e-3
         assert float(int_kmc["auger_quenched_fraction"][1, 0]) > 0.25
 
+    def test_f21_native_spacegroup_spin_dipolar_zfs_qe_wfc_and_fnv_thermodynamics(self) -> None:
+        import struct
+
+        # 1. Native crystal space-group symmetry discovery resolves h vs k Wyckoff sites and all 4 PL1-PL4 4H-SiC divacancies
+        sic_all = eq.enumerate_defect_candidates(
+            "4h-sic",
+            supercell=(2, 2, 1),
+            vacancies=["Si"],
+            pair_complexes=[
+                {
+                    "host_element_1": "Si",
+                    "defect_1": "vacancy",
+                    "host_element_2": "C",
+                    "defect_2": "vacancy",
+                    "max_distance_A": 2.1,
+                }
+            ],
+        )
+        v_si = [c for c in sic_all if c.defect_kind == "vacancy"]
+        vv_4h = [c for c in sic_all if c.defect_kind == "divacancy"]
+        assert len(v_si) == 2  # h and k inequivalent Si vacancies
+        assert len(vv_4h) == 4  # hh, kk (C3v axial) + hk, kh (Cs basal)
+        assert sum(1 for c in vv_4h if c.candidate_point_group == "C3v") == 2
+        assert sum(1 for c in vv_4h if c.candidate_point_group == "Cs") == 2
+
+        # 2. Native pure-NumPy McWeeny-Mizuno spin-spin dipolar ZFS vs analytical point-dipole formula (-1.5 * 52041.0315 / R^3 MHz)
+        box_L = 15.0
+        lat = np.diag([box_L, box_L, box_L])
+        n_g = 36
+        coords = (np.arange(n_g, dtype=np.float64) / float(n_g)) * box_L
+        x_g, y_g, z_g = np.meshgrid(coords, coords, coords, indexing="ij")
+        sep_R = 3.6
+        sig_orb = 0.55  # 6.5 sigma separation (Newton shell theorem exact) + smooth G-space decay
+        psi1 = np.exp(
+            -((x_g - 7.5) ** 2 + (y_g - 7.5) ** 2 + (z_g - (7.5 - 0.5 * sep_R)) ** 2)
+            / (2.0 * sig_orb ** 2)
+        )
+        psi2 = np.exp(
+            -((x_g - 7.5) ** 2 + (y_g - 7.5) ** 2 + (z_g - (7.5 + 0.5 * sep_R)) ** 2)
+            / (2.0 * sig_orb ** 2)
+        )
+
+        zfs_orb = eq.compute_spin_dipolar_zfs_from_orbitals(
+            lat, [psi1, psi2], g_electron=2.00231930436256
+        )
+        d_exact_mhz = -1.5 * 52041.0315 / (sep_R ** 3)
+        assert zfs_orb.source == "equipoise_abinitio_ss_zfs"
+        assert abs(zfs_orb.D_MHz - d_exact_mhz) / abs(d_exact_mhz) < 5.0e-3
+        assert abs(zfs_orb.E_MHz) < 1.0e-3
+
+        # Direct QE 7.x Fortran unformatted binary wfc1.dat (gamma_only = .TRUE.) round-trip -> spin-dipolar ZFS
+        c1_fft = np.fft.fftn(psi1) / float(n_g ** 3)
+        c2_fft = np.fft.fftn(psi2) / float(n_g ** 3)
+        mills, ev1, ev2 = [], [], []
+        freq_i = np.round(np.fft.fftfreq(n_g) * n_g).astype(int)
+        for ix, hx in enumerate(freq_i):
+            if abs(hx) >= n_g // 2:
+                continue
+            for iy, hy in enumerate(freq_i):
+                if abs(hy) >= n_g // 2:
+                    continue
+                for iz, hz in enumerate(freq_i):
+                    if abs(hz) >= n_g // 2:
+                        continue
+                    if (hx > 0) or (hx == 0 and hy > 0) or (hx == 0 and hy == 0 and hz >= 0):
+                        mills.append((hx, hy, hz))
+                        ev1.append(c1_fft[ix, iy, iz])
+                        ev2.append(c2_fft[ix, iy, iz])
+        igwx = len(mills)
+
+        def _f_rec(payload: bytes) -> bytes:
+            return struct.pack("<I", len(payload)) + payload + struct.pack("<I", len(payload))
+
+        b_bohr_inv = (2.0 * math.pi * np.linalg.inv(lat / 0.529177210903).T).astype("<f8")
+        wfc_bin = b"".join(
+            [
+                _f_rec(struct.pack("<i3diid", 1, 0.0, 0.0, 0.0, 1, 1, 1.0)),
+                _f_rec(struct.pack("<4i", igwx, igwx, 1, 2)),
+                _f_rec(b_bohr_inv.tobytes()),
+                _f_rec(np.asarray(mills, dtype="<i4").tobytes()),
+                _f_rec(np.asarray(ev1, dtype="<c16").tobytes()),
+                _f_rec(np.asarray(ev2, dtype="<c16").tobytes()),
+            ]
+        )
+        wfc_parsed = eq.parse_qe_wfc_dat(wfc_bin, fft_grid=(n_g, n_g, n_g))
+        zfs_wfc = eq.compute_spin_dipolar_zfs_from_orbitals(
+            wfc_parsed["lattice_vectors_angstrom"],
+            [wfc_parsed["orbitals_by_band"][0], wfc_parsed["orbitals_by_band"][1]],
+        )
+        assert abs(zfs_wfc.D_MHz - zfs_orb.D_MHz) < 0.25
+
+        # Gaussian .cube volumetric parser check
+        cube_txt = (
+            "QE pp.x cube test\n"
+            "electrostatic potential\n"
+            "   1   0.000000   0.000000   0.000000\n"
+            "  -2   5.000000   0.000000   0.000000\n"
+            "  -2   0.000000   5.000000   0.000000\n"
+            "  -2   0.000000   0.000000   5.000000\n"
+            "   6   6.000000   0.000000   0.000000   0.000000\n"
+            " 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8\n"
+        )
+        cb = eq.parse_gaussian_cube(cube_txt)
+        assert cb["grid_shape"] == (2, 2, 2)
+        assert np.allclose(cb["lattice_vectors_angstrom"], np.diag([10.0, 10.0, 10.0]))
+
+        # 3. Native anisotropic FNV / Kumagai-Oba eFNV vs 9-digit simple-cubic Madelung constant alpha_SC = 2.837297479
+        l_sc = 10.0
+        eps_dia = 5.7
+        fnv_08 = eq.compute_fnv_charge_correction(np.diag([l_sc] * 3), -1, eps_dia, gaussian_width_A=0.8)
+        fnv_11 = eq.compute_fnv_charge_correction(np.diag([l_sc] * 3), -1, eps_dia, gaussian_width_A=1.1)
+        e_mad_exact = 2.837297479 * 14.39964547842567 / (2.0 * eps_dia * l_sc)
+        assert abs(fnv_08["total_correction_eV"] - e_mad_exact) < 1.0e-6
+        assert abs(fnv_11["total_correction_eV"] - e_mad_exact) < 1.0e-6
+
+        fnv_aniso = eq.compute_fnv_charge_correction(
+            np.diag([10.0, 10.0, 12.0]),
+            -2,
+            (9.34, 9.34, 11.54),
+            gaussian_width_A=0.9,
+        )
+        assert fnv_aniso["total_correction_eV"] > 0.5
+        assert 9.34 < fnv_aniso["effective_isotropic_dielectric"] < 11.54
+
+        # 4. Native charged-defect formation energies E^f[X^q](E_F) and thermodynamic transition levels epsilon(q1/q2)
+        form = eq.compute_defect_formation_energies(
+            bulk_energy_eV=-1000.0,
+            vbm_eV=10.0,
+            band_gap_eV=5.47,
+            chemical_potentials_eV={"C": -155.0, "N": -270.0},
+            charge_state_runs={
+                1: {
+                    "qe_pw_output": "!    total energy              =     -82.30000000 Ry\n",
+                    "delta_atoms": {"C": -2, "N": 1},
+                    "fnv_correction_eV": 0.35,
+                },
+                0: {"total_energy_eV": -1107.2, "delta_atoms": {"C": -2, "N": 1}, "fnv_correction_eV": 0.0},
+                -1: {"total_energy_eV": -1094.8, "delta_atoms": {"C": -2, "N": 1}, "fnv_correction_eV": fnv_08},
+            },
+        )
+        assert len(form["in_gap_transition_levels"]) >= 1
+        tr_0_m1 = [t for t in form["transition_levels"] if t["label"] == "(+0/-1)"][0]
+        assert 2.5 < tr_0_m1["level_above_vbm_eV"] < 3.0
+
 
 if __name__ == "__main__":
     unittest.main()

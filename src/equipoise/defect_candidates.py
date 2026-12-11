@@ -88,8 +88,9 @@ class DefectCandidate:
     candidate_point_group: str = "C1"
     removed_host_sites: Tuple[Dict[str, Any], ...] = ()
     added_impurity_sites: Tuple[Dict[str, Any], ...] = ()
-    charge_state_policy: str = "delegated_to_external_dft_or_doped"
-    finite_size_correction_policy: str = "delegated_to_external_fnv_or_doped"
+    wyckoff_orbit_id: int = 0
+    charge_state_policy: str = "equipoise_native_fnv_and_formation_energy"
+    finite_size_correction_policy: str = "equipoise_native_anisotropic_efnv"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -210,6 +211,107 @@ def _infer_pair_orientation_and_point_group(
     return "basal_or_tilted", "Cs", axis_t
 
 
+def discover_space_group_operations(
+    unit_cell: CrystalStructure,
+    *,
+    symprec_A: float = 1.0e-2,
+) -> List[Dict[str, Any]]:
+    """
+    Discovers all exact crystallographic space-group operations `(W_frac, t_frac, R_cart)` of
+    `unit_cell` in pure NumPy (zero `spglib` / `pymatgen` dependency):
+      `f' = (f @ W_frac + t_frac) mod 1`,   `r_cart' = r_cart @ R_cart_row + t_frac @ L`.
+    """
+    lat = unit_cell.lattice_vectors_angstrom
+    inv_lat = np.linalg.inv(lat)
+    metric = lat @ lat.T
+    metric_scale = max(1.0, float(np.max(np.abs(metric))))
+
+    # Enumerate all 3x3 integer matrices W in {-1, 0, 1}^(3x3) with |det W| == 1 preserving G = L L^T
+    grid = np.array(np.meshgrid([-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), dtype=np.int64).reshape(3, -1).T  # (27, 3)
+    # Keep non-zero candidate rows
+    nz_rows = grid[np.any(grid != 0, axis=1)]  # (26, 3)
+    lattice_point_ops: List[np.ndarray] = []
+    for r0 in nz_rows:
+        g00 = float(r0 @ metric @ r0)
+        if abs(g00 - float(metric[0, 0])) > 1.0e-3 * metric_scale:
+            continue
+        for r1 in nz_rows:
+            if abs(float(r1 @ metric @ r1) - float(metric[1, 1])) > 1.0e-3 * metric_scale:
+                continue
+            if abs(float(r0 @ metric @ r1) - float(metric[0, 1])) > 1.0e-3 * metric_scale:
+                continue
+            for r2 in nz_rows:
+                w_cand = np.stack([r0, r1, r2], axis=0).astype(np.float64)
+                det_w = round(float(np.linalg.det(w_cand)))
+                if abs(det_w) != 1:
+                    continue
+                if float(np.max(np.abs(w_cand @ metric @ w_cand.T - metric))) <= 1.0e-3 * metric_scale:
+                    lattice_point_ops.append(w_cand)
+
+    if not unit_cell.sites:
+        return [
+            {
+                "W_frac": w,
+                "t_frac": np.zeros(3, dtype=np.float64),
+                "R_cart": (inv_lat @ w @ lat).T,
+                "site_permutation": (),
+            }
+            for w in lattice_point_ops
+        ]
+
+    n_sites = len(unit_cell.sites)
+    fracs = np.array([s.frac_coords for s in unit_cell.sites], dtype=np.float64) % 1.0
+    elems = [s.element for s in unit_cell.sites]
+    by_el: Dict[str, List[int]] = {}
+    for idx_s, el in enumerate(elems):
+        by_el.setdefault(el, []).append(idx_s)
+    anchor_el = min(by_el.keys(), key=lambda k: len(by_el[k]))
+    anchor_indices = by_el[anchor_el]
+    i_ref = anchor_indices[0]
+    f_ref = fracs[i_ref]
+
+    ops_out: List[Dict[str, Any]] = []
+    for w in lattice_point_ops:
+        fw_all = fracs @ w
+        fw_ref = f_ref @ w
+        for j_cand in anchor_indices:
+            t_cand = (fracs[j_cand] - fw_ref) % 1.0
+            t_cand = np.where(np.abs(t_cand - 1.0) < 1.0e-9, 0.0, t_cand)
+            mapped = (fw_all + t_cand[None, :]) % 1.0
+            perm = [-1] * n_sites
+            valid = True
+            for i_s in range(n_sites):
+                same_el_idx = by_el[elems[i_s]]
+                df = mapped[i_s][None, :] - fracs[same_el_idx]
+                df -= np.round(df)
+                d_cart = np.linalg.norm(df @ lat, axis=1)
+                best_loc = int(np.argmin(d_cart))
+                if float(d_cart[best_loc]) > float(symprec_A):
+                    valid = False
+                    break
+                perm[i_s] = same_el_idx[best_loc]
+            if valid and len(set(perm)) == n_sites:
+                # Deduplicate identical (W, t mod 1)
+                dup = False
+                for prev in ops_out:
+                    if float(np.max(np.abs(prev["W_frac"] - w))) < 1.0e-7:
+                        dt = (prev["t_frac"] - t_cand) % 1.0
+                        dt -= np.round(dt)
+                        if float(np.linalg.norm(dt @ lat)) <= float(symprec_A):
+                            dup = True
+                            break
+                if not dup:
+                    r_row = inv_lat @ w @ lat
+                    ops_out.append(
+                        {
+                            "W_frac": w,
+                            "t_frac": t_cand,
+                            "R_cart": r_row.T,  # standard column-vector O(3): r_col' = R_cart @ r_col + t_cart
+                            "R_cart_row": r_row,
+                            "site_permutation": tuple(perm),
+                        }
+                    )
+    return ops_out
 def _infer_point_defect_point_group(host_name: str) -> str:
     h_low = host_name.strip().lower()
     if "diamond" in h_low or h_low in ("si", "silicon"):
@@ -383,44 +485,19 @@ def enumerate_defect_candidates(
         (u_idx, cell_t): sc_i for sc_i, (u_idx, cell_t) in enumerate(origin_map)
     }
 
-    # Representative unit-cell sites per element (group inequivalent z/coordination environments cleanly)
+    # Exact Wyckoff site orbits under crystal space-group operations (resolving e.g. h vs k sites in 4H-SiC!)
+    sg_ops = discover_space_group_operations(unit_cell)
+    site_orbit_id: Dict[int, int] = {}
     rep_unit_sites_by_el: Dict[str, List[CrystalSite]] = {}
+    next_orb = 0
     for us in unit_cell.sites:
-        el_key = us.element
-        rep_unit_sites_by_el.setdefault(el_key, [])
-        # Check local coordination environment signature (sorted nearest-neighbor distances within 3.2 A)
-        b1, b2, b3 = _lattice_search_bounds(unit_cell.lattice_vectors_angstrom, 3.3)
-        r0 = np.asarray(us.cart_coords_angstrom, dtype=np.float64)
-        d_sig_list: List[float] = []
-        for i1 in range(-b1, b1 + 1):
-            for i2 in range(-b2, b2 + 1):
-                for i3 in range(-b3, b3 + 1):
-                    sh_v = i1 * unit_cell.lattice_vectors_angstrom[0] + i2 * unit_cell.lattice_vectors_angstrom[1] + i3 * unit_cell.lattice_vectors_angstrom[2]
-                    for vs in unit_cell.sites:
-                        dv = float(np.linalg.norm((np.asarray(vs.cart_coords_angstrom) + sh_v) - r0))
-                        if 0.2 < dv <= 3.25:
-                            d_sig_list.append(round(dv, 3))
-        d_sig_list.sort()
-        sig_tuple = tuple(d_sig_list[:16])
-        already = False
-        for prev in rep_unit_sites_by_el[el_key]:
-            # Compare against existing representative signatures
-            r_p = np.asarray(prev.cart_coords_angstrom, dtype=np.float64)
-            dp_list: List[float] = []
-            for i1 in range(-b1, b1 + 1):
-                for i2 in range(-b2, b2 + 1):
-                    for i3 in range(-b3, b3 + 1):
-                        sh_v = i1 * unit_cell.lattice_vectors_angstrom[0] + i2 * unit_cell.lattice_vectors_angstrom[1] + i3 * unit_cell.lattice_vectors_angstrom[2]
-                        for vs in unit_cell.sites:
-                            dv = float(np.linalg.norm((np.asarray(vs.cart_coords_angstrom) + sh_v) - r_p))
-                            if 0.2 < dv <= 3.25:
-                                dp_list.append(round(dv, 3))
-            dp_list.sort()
-            if tuple(dp_list[:16]) == sig_tuple:
-                already = True
-                break
-        if not already:
-            rep_unit_sites_by_el[el_key].append(us)
+        if us.index in site_orbit_id:
+            continue
+        orb_members = {int(op["site_permutation"][us.index]) for op in sg_ops} if sg_ops else {us.index}
+        for m_idx in orb_members:
+            site_orbit_id[m_idx] = next_orb
+        rep_unit_sites_by_el.setdefault(us.element, []).append(us)
+        next_orb += 1
 
     candidates: List[DefectCandidate] = []
     pt_pg = _infer_point_defect_point_group(h_label)
@@ -516,8 +593,8 @@ def enumerate_defect_candidates(
             )
 
         out_pairs: List[Tuple[int, int, float, np.ndarray, str]] = []
-        seen_keys: set[Tuple[int, float, str]] = set()
-        for r_i, us1 in enumerate(rep_unit_sites_by_el[el1_c]):
+        seen_bond_orbits: List[Tuple[int, int, np.ndarray]] = []  # (u1_unit, u2_unit, dr_cart)
+        for us1 in rep_unit_sites_by_el[el1_c]:
             idx1 = sc_index_by_u_cell[(us1.index, c_cell)]
             p1 = np.asarray(pristine_sc.sites[idx1].cart_coords_angstrom, dtype=np.float64)
             for s2 in pristine_sc.sites:
@@ -528,14 +605,32 @@ def enumerate_defect_candidates(
                 dr = df @ sc_lat
                 dist = float(np.linalg.norm(dr))
                 if 0.2 < dist <= float(max_dist_A) + 1.0e-4:
-                    orient_cls, _, _ = _infer_pair_orientation_and_point_group(
-                        h_label, dr, same_species_endpoints=(el1_c == s2.element)
-                    )
-                    key = (r_i, round(dist, 3), orient_cls)
-                    if key not in seen_keys:
-                        seen_keys.add(key)
+                    u1_id = origin_map[idx1][0]
+                    u2_id = origin_map[int(s2.index)][0]
+                    same_el_pair = el1_c.lower() == s2.element.lower()
+                    # Check exact space-group orbit equivalence against already accepted bonds!
+                    is_equiv = False
+                    for prev_u1, prev_u2, prev_dr in seen_bond_orbits:
+                        for op in sg_ops:
+                            perm = op["site_permutation"]
+                            dr_rot = dr @ op["R_cart_row"]
+                            if perm[u1_id] == prev_u1 and perm[u2_id] == prev_u2:
+                                if float(np.linalg.norm(dr_rot - prev_dr)) <= 2.0e-2:
+                                    is_equiv = True
+                                    break
+                            if same_el_pair and perm[u2_id] == prev_u1 and perm[u1_id] == prev_u2:
+                                if float(np.linalg.norm(-dr_rot - prev_dr)) <= 2.0e-2:
+                                    is_equiv = True
+                                    break
+                        if is_equiv:
+                            break
+                    if not is_equiv:
+                        seen_bond_orbits.append((u1_id, u2_id, dr.copy()))
+                        orient_cls, _, _ = _infer_pair_orientation_and_point_group(
+                            h_label, dr, same_species_endpoints=same_el_pair
+                        )
                         out_pairs.append((idx1, int(s2.index), dist, dr, orient_cls))
-        out_pairs.sort(key=lambda x: (x[2], x[4]))
+        out_pairs.sort(key=lambda x: (round(x[2], 4), x[4]))
         return out_pairs
 
     # 3. Pair complexes (substituent-vacancy such as NV in diamond / C_B-V_N in hBN, or divacancies V_Si-V_C in 4H-SiC)
@@ -1237,6 +1332,10 @@ def ingest_defect_dft_results(
     ground_spin: float = 1.0,
     pyzfs_ground: ZeroFieldSplittingData | str | Path | Mapping[str, Any] | None = None,
     pyzfs_excited: ZeroFieldSplittingData | str | Path | Mapping[str, Any] | None = None,
+    qe_wfc_ground: str | Path | bytes | None = None,
+    unpaired_band_indices: Sequence[int] | None = None,
+    spin_up_orbitals: Sequence[np.ndarray] | None = None,
+    spin_down_orbitals: Sequence[np.ndarray] = (),
     g_iso: TaggedParameter | Mapping[str, Any] | Any = None,
     zpl_eV: TaggedParameter | Mapping[str, Any] | Any = None,
     qe_gipaw_output: str | Path | Mapping[str, Any] | None = None,
@@ -1250,7 +1349,28 @@ def ingest_defect_dft_results(
     ledger: Dict[str, Dict[str, Any]] = {}
 
     g_zfs: ZeroFieldSplittingData | None = None
-    if pyzfs_ground is not None:
+    if qe_wfc_ground is not None:
+        wfc_d = parse_qe_wfc_dat(
+            qe_wfc_ground,
+            band_indices=unpaired_band_indices,
+            lattice_vectors_angstrom=candidate.defect_supercell.lattice_vectors_angstrom,
+        )
+        orbs_up = [wfc_d["orbitals_by_band"][k] for k in sorted(wfc_d["orbitals_by_band"].keys())]
+        g_zfs = compute_spin_dipolar_zfs_from_orbitals(
+            wfc_d["lattice_vectors_angstrom"],
+            orbs_up,
+            spin=ground_spin,
+        )
+        ledger["ground_zfs"] = g_zfs.provenance.to_dict()
+    elif spin_up_orbitals is not None:
+        g_zfs = compute_spin_dipolar_zfs_from_orbitals(
+            candidate.defect_supercell.lattice_vectors_angstrom,
+            spin_up_orbitals,
+            spin_down_orbitals,
+            spin=ground_spin,
+        )
+        ledger["ground_zfs"] = g_zfs.provenance.to_dict()
+    elif pyzfs_ground is not None:
         if isinstance(pyzfs_ground, ZeroFieldSplittingData):
             g_zfs = pyzfs_ground
         elif isinstance(pyzfs_ground, Mapping) and "source" not in pyzfs_ground:
@@ -1349,3 +1469,753 @@ def ingest_defect_dft_results(
     )
     pkg.assert_complete_provenance()
     return pkg
+
+
+# ============================================================================
+# 4. Native Pure-NumPy Spin-Spin Dipolar ZFS Solver from QE Orbitals / Cubes
+#    (Eliminates external `PyZFS` dependency!)
+# ============================================================================
+
+# CODATA 2018 constants:
+#   (mu_0 / 4pi) * (mu_B)^2 / (h * 1 A^3 * 1 MHz) = 12995.125732622706 MHz * A^3 (before g_e^2)
+_BOHR_TO_A: float = 0.529177210903
+_RY_TO_EV: float = 13.605693122994
+_E2_OVER_4PI_EPS0_EV_A: float = 2.0 * _RY_TO_EV * _BOHR_TO_A  # 14.39964547842567 eV * A
+_DIPOLAR_PREFACTOR_MHZ_A3_PER_G2: float = (
+    1.0e-7 * (9.2740100783e-24 ** 2) / (6.62607015e-34 * 1.0e-30 * 1.0e6)
+)  # * g_e^2 -> 52041.0315 MHz * A^3
+
+
+def parse_gaussian_cube(text_or_path: str | Path) -> Dict[str, Any]:
+    """
+    Parses a standard Gaussian `.cube` volumetric file (as written by Quantum ESPRESSO `pp.x`
+    with `output_format = 6` for Kohn-Sham orbitals `|psi|^2` / signed `psi`, spin density
+    `plot_num = 6`, or electrostatic potential `plot_num = 11`).
+
+    Note: `.cube` headers store origin and voxel step vectors in **Bohr** (`> 0`) or **Angstrom**
+    (`< 0` voxel counts); both conventions are converted to **Angstrom**.
+    """
+    if isinstance(text_or_path, Path):
+        txt = text_or_path.read_text(encoding="utf-8")
+    else:
+        s_in = str(text_or_path)
+        p_maybe = Path(s_in)
+        if "\n" not in s_in and len(s_in) < 260 and p_maybe.exists():
+            txt = p_maybe.read_text(encoding="utf-8")
+        else:
+            txt = s_in
+
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if len(lines) < 7:
+        raise ValueError("Gaussian .cube file requires at least 2 comment lines, 4 header lines, and grid data.")
+
+    # Line 2 (0-based): n_atoms origin_x origin_y origin_z (if n_atoms < 0, extra MO header line follows atoms!)
+    hdr_atoms = lines[2].split()
+    n_atoms_raw = int(hdr_atoms[0])
+    has_mo_header = n_atoms_raw < 0
+    n_atoms = abs(n_atoms_raw)
+    origin_raw = np.array([float(hdr_atoms[1]), float(hdr_atoms[2]), float(hdr_atoms[3])], dtype=np.float64)
+
+    nx_list: List[int] = []
+    step_vecs = np.zeros((3, 3), dtype=np.float64)
+    unit_scales = np.zeros(3, dtype=np.float64)
+    for ax in range(3):
+        toks = lines[3 + ax].split()
+        n_raw = int(toks[0])
+        nx_list.append(abs(n_raw))
+        sc = _BOHR_TO_A if n_raw > 0 else 1.0
+        unit_scales[ax] = sc
+        step_vecs[ax] = sc * np.array([float(toks[1]), float(toks[2]), float(toks[3])], dtype=np.float64)
+
+    origin_A = origin_raw * unit_scales[0]
+    lattice_A = step_vecs * np.array(nx_list, dtype=np.float64)[:, None]
+
+    atoms: List[Dict[str, Any]] = []
+    ptr = 6
+    for _ in range(n_atoms):
+        at_toks = lines[ptr].split()
+        z_num = int(at_toks[0])
+        chg = float(at_toks[1])
+        pos_A = unit_scales[0] * np.array([float(at_toks[2]), float(at_toks[3]), float(at_toks[4])], dtype=np.float64)
+        atoms.append({"atomic_number": z_num, "charge": chg, "cart_coords_angstrom": pos_A})
+        ptr += 1
+
+    if has_mo_header:
+        n_mo = int(lines[ptr].split()[0])
+        # Skip MO index tokens (1 + n_mo integers, possibly wrapped across lines)
+        mo_toks_read = len(lines[ptr].split())
+        ptr += 1
+        while mo_toks_read < 1 + n_mo and ptr < len(lines):
+            mo_toks_read += len(lines[ptr].split())
+            ptr += 1
+
+    val_str = " ".join(lines[ptr:])
+    vals = np.fromstring(val_str, sep=" ", dtype=np.float64)
+    n_tot = nx_list[0] * nx_list[1] * nx_list[2]
+    if vals.size != n_tot:
+        raise ValueError(f"Expected {n_tot} volumetric grid values in .cube, parsed {vals.size}.")
+    data_3d = vals.reshape((nx_list[0], nx_list[1], nx_list[2]))
+    return {
+        "grid_shape": tuple(nx_list),
+        "origin_angstrom": origin_A,
+        "voxel_vectors_angstrom": step_vecs,
+        "lattice_vectors_angstrom": lattice_A,
+        "atoms": atoms,
+        "data": data_3d,
+    }
+
+
+def parse_qe_wfc_dat(
+    wfc_path_or_bytes: str | Path | bytes,
+    *,
+    band_indices: Sequence[int] | None = None,
+    fft_grid: Tuple[int, int, int] | None = None,
+    lattice_vectors_angstrom: np.ndarray | None = None,
+) -> Dict[str, Any]:
+    """
+    Directly parses a Quantum ESPRESSO 6.x / 7.x Fortran unformatted binary wavefunction file
+    (`prefix.save/wfc1.dat`, `wfcup1.dat`, `wfcdw1.dat`) in pure Python (`struct` + `np.frombuffer`,
+    zero `h5py` / `PyZFS` dependency) and reconstructs selected bands on a 3D real-space FFT grid.
+
+    Supports both full k-point plane-wave spheres (`gamma_only = .FALSE.`) and Hermitian half-spheres
+    (`gamma_only = .TRUE.`, populating `C(-G) = C(G)^*`).
+    """
+    import struct
+
+    raw = (
+        wfc_path_or_bytes
+        if isinstance(wfc_path_or_bytes, (bytes, bytearray))
+        else Path(wfc_path_or_bytes).read_bytes()
+    )
+    mv = memoryview(raw)
+    if len(mv) < 32:
+        raise ValueError("QE wfc.dat buffer is too short.")
+
+    # Auto-detect endianness from first Fortran record marker (44 bytes in standard QE write_wfc)
+    r0_le = struct.unpack_from("<I", mv, 0)[0]
+    endian = "<" if r0_le < 65536 else ">"
+
+    offset = 0
+
+    def _read_record() -> memoryview:
+        nonlocal offset
+        if offset + 4 > len(mv):
+            raise EOFError("Unexpected EOF reading Fortran record header in QE wfc.dat.")
+        n_bytes = struct.unpack_from(f"{endian}I", mv, offset)[0]
+        offset += 4
+        if offset + n_bytes + 4 > len(mv):
+            raise ValueError(f"Corrupt Fortran record of length {n_bytes} at byte {offset} in QE wfc.dat.")
+        payload = mv[offset : offset + n_bytes]
+        offset += n_bytes
+        n_trail = struct.unpack_from(f"{endian}I", mv, offset)[0]
+        offset += 4
+        if n_trail != n_bytes:
+            raise ValueError(f"Fortran record marker mismatch ({n_bytes} != {n_trail}) in QE wfc.dat.")
+        return payload
+
+    rec1 = _read_record()
+    ik, xk1, xk2, xk3, ispin, gamma_int, scalef = struct.unpack(f"{endian}i3dii d".replace(" ", ""), rec1)
+    gamma_only = bool(gamma_int != 0)
+
+    rec2 = _read_record()
+    ngw, igwx, npol, nbnd = struct.unpack(f"{endian}4i", rec2)
+
+    rec3 = _read_record()
+    b_bohr_inv = np.frombuffer(rec3, dtype=f"{endian}f8").reshape(3, 3).astype(np.float64)
+    # b_i . a_j = 2 * pi * delta_{ij} => L_bohr = 2 * pi * inv(B)^T
+    lat_from_b_A = (2.0 * math.pi * np.linalg.inv(b_bohr_inv).T) * _BOHR_TO_A
+    lat_A = (
+        np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+        if lattice_vectors_angstrom is not None
+        else lat_from_b_A
+    )
+
+    rec4 = _read_record()
+    mill = np.frombuffer(rec4, dtype=f"{endian}i4").reshape(igwx, 3).astype(np.int64)
+
+    if fft_grid is None:
+        max_h = np.max(np.abs(mill), axis=0)
+        fft_shape = tuple(max(8, 2 * int(m_i) + 4) for m_i in max_h)
+    else:
+        fft_shape = (int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2]))
+    nx, ny, nz = fft_shape
+    vol_A3 = abs(float(np.linalg.det(lat_A)))
+    dv_A3 = vol_A3 / float(nx * ny * nz)
+
+    want_bands = set(range(nbnd)) if band_indices is None else {int(b) for b in band_indices}
+    orbitals_out: Dict[int, np.ndarray] = {}
+
+    h_pos = mill[:, 0] % nx
+    k_pos = mill[:, 1] % ny
+    l_pos = mill[:, 2] % nz
+    h_neg = (-mill[:, 0]) % nx
+    k_neg = (-mill[:, 1]) % ny
+    l_neg = (-mill[:, 2]) % nz
+    non_zero_g = (mill[:, 0] != 0) | (mill[:, 1] != 0) | (mill[:, 2] != 0)
+
+    for ib in range(nbnd):
+        rec_b = _read_record()
+        if ib not in want_bands:
+            continue
+        evc = np.frombuffer(rec_b, dtype=f"{endian}c16").astype(np.complex128) * float(scalef)
+        if npol == 1:
+            c_grid = np.zeros(fft_shape, dtype=np.complex128)
+            c_grid[h_pos, k_pos, l_pos] = evc[:igwx]
+            if gamma_only:
+                c_grid[h_neg[non_zero_g], k_neg[non_zero_g], l_neg[non_zero_g]] = np.conj(evc[:igwx][non_zero_g])
+            # psi(r) = sum_G c(G) exp(+i G.r) corresponds to N_grid * ifftn(c_grid)
+            psi_r = np.fft.ifftn(c_grid) * float(nx * ny * nz)
+            norm = math.sqrt(max(1.0e-30, float(np.sum(np.abs(psi_r) ** 2)) * dv_A3))
+            orbitals_out[ib] = psi_r / norm
+        else:
+            # Noncollinear 2-component spinor (2, Nx, Ny, Nz)
+            spinor_r = np.zeros((2, nx, ny, nz), dtype=np.complex128)
+            for ip in range(2):
+                sl_ev = evc[ip * igwx : (ip + 1) * igwx]
+                c_grid = np.zeros(fft_shape, dtype=np.complex128)
+                c_grid[h_pos, k_pos, l_pos] = sl_ev
+                spinor_r[ip] = np.fft.ifftn(c_grid) * float(nx * ny * nz)
+            norm = math.sqrt(max(1.0e-30, float(np.sum(np.abs(spinor_r) ** 2)) * dv_A3))
+            orbitals_out[ib] = spinor_r / norm
+
+    return {
+        "ik": int(ik),
+        "xk": (float(xk1), float(xk2), float(xk3)),
+        "ispin": int(ispin),
+        "gamma_only": gamma_only,
+        "ngw": int(ngw),
+        "igwx": int(igwx),
+        "npol": int(npol),
+        "nbnd": int(nbnd),
+        "fft_grid": fft_shape,
+        "lattice_vectors_angstrom": lat_A,
+        "orbitals_by_band": orbitals_out,
+    }
+
+
+def _inscribed_sphere_radius_A(lattice_vectors_angstrom: np.ndarray) -> float:
+    """Radius `R_c` of the largest Wigner-Seitz sphere inscribed inside the periodic supercell."""
+    inv_lat = np.linalg.inv(np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3))
+    perp_heights = 1.0 / np.linalg.norm(inv_lat, axis=0)
+    return 0.5 * float(np.min(perp_heights))
+
+
+def compute_spin_dipolar_zfs_from_orbitals(
+    lattice_vectors_angstrom: np.ndarray,
+    spin_up_orbitals: Sequence[np.ndarray],
+    spin_down_orbitals: Sequence[np.ndarray] = (),
+    *,
+    spin: float | None = None,
+    g_electron: float = 2.00231930436256,
+    spherical_cutoff: bool = True,
+    cutoff_radius_A: float | None = None,
+    include_exchange: bool = True,
+    reference: str | None = None,
+) -> ZeroFieldSplittingData:
+    r"""
+    Computes the first-principles electronic spin-spin magnetic dipolar Zero-Field Splitting (`ZFS`)
+    tensor `D_{ab}` [in `MHz`] directly from real-space Kohn-Sham orbitals `{\psi_{i\uparrow}(r)}`,
+    `{\psi_{j\downarrow}(r)}` on a periodic 3D grid `(N_x, N_y, N_z)` in pure NumPy (replacing
+    external `PyZFS`, Rayson & Briddon, PRB 77, 035119 (2008); Ma, Govoni & Galli, npj Comput. Mater.
+    6, 85 (2020)):
+
+    $$
+    D_{ab} = \frac{1}{4 S (2S - 1)} \frac{\mu_0 (g_e \mu_B)^2}{4\pi h \, \Omega}
+             \sum_{\mathbf{G} \neq \mathbf{0}} W_{\mathrm{eff}}(\mathbf{G}) \, \tilde{K}_{ab}(\mathbf{G}; R_c),
+    $$
+
+    where `\tilde{K}_{ab}(\mathbf{G}; R_c) = 4\pi [1 - 3 j_1(G R_c)/(G R_c)] (G_a G_b / G^2 - \delta_{ab}/3)`
+    truncates periodic supercell image dipole crosstalk outside the inscribed Wigner-Seitz sphere `R_c`.
+    Note that in restricted open-shell / unpolarized-core supercells, all doubly-occupied valence
+    pairs `(\psi_{n\uparrow} = \psi_{n\downarrow})` cancel identically (`1 + 1 - 1 - 1 = 0`), so
+    passing just the `2S` unpaired defect gap orbitals gives the exact open-shell spin-dipolar ZFS!
+    """
+    lat = np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    vol_A3 = abs(float(np.linalg.det(lat)))
+    if vol_A3 <= 1.0e-10:
+        raise ValueError("Supercell volume must be positive in compute_spin_dipolar_zfs_from_orbitals.")
+
+    up_list = [np.asarray(psi, dtype=np.complex128) for psi in spin_up_orbitals]
+    dw_list = [np.asarray(psi, dtype=np.complex128) for psi in spin_down_orbitals]
+    if not up_list and not dw_list:
+        raise ValueError("At least one Kohn-Sham orbital is required to compute spin-dipolar ZFS.")
+
+    grid_shape = (up_list[0] if up_list else dw_list[0]).shape
+    if len(grid_shape) != 3:
+        raise ValueError(f"Expected 3D orbital grid (Nx, Ny, Nz), got shape {grid_shape}.")
+    nx, ny, nz = grid_shape
+    dv_A3 = vol_A3 / float(nx * ny * nz)
+
+    s_val = 0.5 * abs(float(len(up_list) - len(dw_list))) if spin is None else float(spin)
+    if s_val < 0.999:
+        raise ValueError(f"Spin-spin ZFS requires total spin S >= 1, got S = {s_val}.")
+
+    # Normalize each orbital so sum |psi|^2 dV == 1
+    def _norm_list(lst: List[np.ndarray]) -> List[np.ndarray]:
+        out_l: List[np.ndarray] = []
+        for arr in lst:
+            if arr.shape != grid_shape:
+                raise ValueError(f"Mismatched orbital grid shape {arr.shape} != {grid_shape}.")
+            nrm = math.sqrt(max(1.0e-30, float(np.sum(np.abs(arr) ** 2)) * dv_A3))
+            out_l.append(arr / nrm)
+        return out_l
+
+    up_n = _norm_list(up_list)
+    dw_n = _norm_list(dw_list)
+
+    # Reciprocal-space wavevectors G = m_1 b_1 + m_2 b_2 + m_3 b_3 [A^-1]
+    b_vecs = 2.0 * math.pi * np.linalg.inv(lat).T  # rows b_1, b_2, b_3
+    fx = np.round(np.fft.fftfreq(nx) * nx).astype(np.float64)
+    fy = np.round(np.fft.fftfreq(ny) * ny).astype(np.float64)
+    fz = np.round(np.fft.fftfreq(nz) * nz).astype(np.float64)
+    mx, my, mz = np.meshgrid(fx, fy, fz, indexing="ij")
+    g_cart = (
+        mx[..., None] * b_vecs[0][None, None, None, :]
+        + my[..., None] * b_vecs[1][None, None, None, :]
+        + mz[..., None] * b_vecs[2][None, None, None, :]
+    )  # (Nx, Ny, Nz, 3)
+    g2 = np.sum(g_cart * g_cart, axis=-1)
+    nz_mask = g2 > 1.0e-18
+    g_safe = np.where(nz_mask, np.sqrt(np.maximum(g2, 1.0e-30)), 1.0)
+
+    if spherical_cutoff:
+        rc = float(cutoff_radius_A) if cutoff_radius_A is not None else _inscribed_sphere_radius_A(lat)
+        x_gr = g_safe * rc
+        # 1 - 3 * j_1(x) / x = 1 - 3 * (sin x - x cos x) / x^3 (C^infty, -> x^2 / 5 as x -> 0)
+        small_x = x_gr < 1.0e-3
+        j1_over_x = np.where(
+            small_x,
+            (1.0 / 3.0) - (x_gr * x_gr) / 30.0,
+            (np.sin(x_gr) - x_gr * np.cos(x_gr)) / np.maximum(x_gr ** 3, 1.0e-30),
+        )
+        trunc_factor = np.where(nz_mask, 1.0 - 3.0 * j1_over_x, 0.0)
+    else:
+        trunc_factor = np.where(nz_mask, 1.0, 0.0)
+
+    # Effective pair structure factor W_eff(G) = |c_M(G)|^2 - Exchange(G)
+    spin_dens = np.zeros(grid_shape, dtype=np.float64)
+    for psi in up_n:
+        spin_dens += np.abs(psi) ** 2
+    for psi in dw_n:
+        spin_dens -= np.abs(psi) ** 2
+    c_m = dv_A3 * np.fft.fftn(spin_dens)
+    w_eff = np.abs(c_m) ** 2
+
+    if include_exchange:
+        for same_spin_orbs in (up_n, dw_n):
+            m_orb = len(same_spin_orbs)
+            for i in range(m_orb):
+                rho_ii = np.abs(same_spin_orbs[i]) ** 2
+                c_ii = dv_A3 * np.fft.fftn(rho_ii)
+                w_eff -= np.abs(c_ii) ** 2
+                for j in range(i + 1, m_orb):
+                    rho_ij = np.conj(same_spin_orbs[i]) * same_spin_orbs[j]
+                    c_ij = dv_A3 * np.fft.fftn(rho_ij)
+                    w_eff -= 2.0 * (np.abs(c_ij) ** 2)
+
+    weight_g = 4.0 * math.pi * trunc_factor * w_eff
+    pref_mhz = (
+        _DIPOLAR_PREFACTOR_MHZ_A3_PER_G2
+        * (float(g_electron) ** 2)
+        / (4.0 * s_val * (2.0 * s_val - 1.0) * vol_A3)
+    )
+
+    g_hat = g_cart / g_safe[..., None]
+    d_mat = np.zeros((3, 3), dtype=np.float64)
+    for a in range(3):
+        for b in range(a, 3):
+            kab = g_hat[..., a] * g_hat[..., b] - (1.0 / 3.0 if a == b else 0.0)
+            val = pref_mhz * float(np.sum(weight_g[nz_mask] * kab[nz_mask]))
+            d_mat[a, b] = val
+            d_mat[b, a] = val
+
+    return ZeroFieldSplittingData.from_tensor(
+        d_mat,
+        unit="MHz",
+        spin=s_val,
+        source="equipoise_abinitio_ss_zfs",
+        reference=reference or "McWeeny-Mizuno reciprocal-space spherical-cutoff spin-dipolar ZFS (native NumPy)",
+    )
+
+
+# ============================================================================
+# 5. Native Anisotropic FNV / Kumagai-Oba (`eFNV`) Charged-Defect Finite-Size
+#    Correction & Thermodynamic Charge-Transition Levels (Replaces `doped`!)
+# ============================================================================
+
+
+def parse_qe_pw_total_energy_eV(pw_out_text_or_path: str | Path) -> Dict[str, Any]:
+    """
+    Extracts the final converged Kohn-Sham total energy (`!    total energy = ... Ry` -> `eV`),
+    Fermi energy / highest occupied level (`eV`), and total magnetization from a Quantum ESPRESSO
+    `pw.x` stdout log.
+    """
+    if isinstance(pw_out_text_or_path, Path):
+        txt = pw_out_text_or_path.read_text(encoding="utf-8")
+    else:
+        s_in = str(pw_out_text_or_path)
+        p_maybe = Path(s_in)
+        if "\n" not in s_in and len(s_in) < 260 and p_maybe.exists():
+            txt = p_maybe.read_text(encoding="utf-8")
+        else:
+            txt = s_in
+
+    e_matches = re.findall(
+        r"!\s+total\s+energy\s*=\s*([-+]?\d+(?:\.\d+)?(?:[eEdD][-+]?\d+)?)\s*Ry",
+        txt,
+    )
+    if not e_matches:
+        raise ValueError("No converged '!    total energy = ... Ry' line found in QE pw.x output.")
+    e_ry = float(e_matches[-1].replace("D", "e").replace("d", "e"))
+
+    ef_matches = re.findall(
+        r"(?:the\s+Fermi\s+energy\s+is|highest\s+occupied\s+level\s*\(ev\)\s*:)\s*([-+]?\d+(?:\.\d+)?)",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    ef_ev = float(ef_matches[-1]) if ef_matches else None
+
+    mag_matches = re.findall(
+        r"total\s+magnetization\s*=\s*([-+]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    tot_mag = float(mag_matches[-1]) if mag_matches else None
+
+    return {
+        "total_energy_Ry": e_ry,
+        "total_energy_eV": e_ry * _RY_TO_EV,
+        "fermi_or_homo_eV": ef_ev,
+        "total_magnetization_muB": tot_mag,
+    }
+
+
+def _anisotropic_inverse_dielectric_spherical_average(eps_tensor: np.ndarray) -> float:
+    """
+    Evaluates `(1 / 4pi) int_{S^2} dOmega (u^T eps u)^{-1}` to ~15-digit precision via
+    32 x 64 Gauss-Legendre x uniform-azimuth quadrature (`< 0.1 ms` in pure NumPy).
+    """
+    eps_sym = 0.5 * (eps_tensor + eps_tensor.T)
+    evals = np.linalg.eigvalsh(eps_sym)
+    if np.any(evals <= 0.0):
+        raise ValueError(f"Dielectric tensor must be symmetric positive-definite; eigenvalues = {evals}.")
+    if float(np.max(evals) - np.min(evals)) <= 1.0e-12 * float(np.max(evals)):
+        return 1.0 / float(np.mean(evals))
+
+    cos_th, w_th = np.polynomial.legendre.leggauss(32)
+    sin_th = np.sqrt(np.maximum(0.0, 1.0 - cos_th * cos_th))
+    phis = np.linspace(0.0, 2.0 * math.pi, 64, endpoint=False)
+    w_phi = 2.0 * math.pi / 64.0
+
+    ux = sin_th[:, None] * np.cos(phis[None, :])
+    uy = sin_th[:, None] * np.sin(phis[None, :])
+    uz = np.broadcast_to(cos_th[:, None], ux.shape)
+    u = np.stack([ux, uy, uz], axis=-1)  # (32, 64, 3)
+    denom = np.einsum("...i,ij,...j->...", u, eps_sym, u)
+    integrand = 1.0 / denom
+    return float(np.sum(w_th[:, None] * w_phi * integrand)) / (4.0 * math.pi)
+
+
+def compute_fnv_charge_correction(
+    lattice_vectors_angstrom: np.ndarray,
+    charge_state: int | float,
+    dielectric_tensor: float | Sequence[float] | np.ndarray,
+    *,
+    defect_center_cart_A: Sequence[float] = (0.0, 0.0, 0.0),
+    gaussian_width_A: float = 1.0,
+    g_shell_max: int = 14,
+    defect_potential: np.ndarray | Sequence[float] | None = None,
+    bulk_potential: np.ndarray | Sequence[float] | None = None,
+    sample_positions_cart_A: np.ndarray | Sequence[Sequence[float]] | None = None,
+    potential_unit: str = "V",
+    alignment_cutoff_radius_A: float | None = None,
+) -> Dict[str, Any]:
+    r"""
+    Computes the anisotropic Freysoldt-Neugebauer-Van de Walle (`FNV`, PRL 102, 016402 (2009)) /
+    Kumagai-Oba (`eFNV`, PRB 89, 195205 (2014)) finite-size electrostatic supercell correction
+    `E_corr = E_lat + q * Delta_V` [in `eV`] for a charged point defect `X^q` in pure NumPy:
+
+    1. **Anisotropic Lattice Image-Charge Energy (`E_lat`)**:
+       - Evaluates `E_iso^model - E_per^model` for a localized Gaussian charge
+         `\rho_m(r) = q (2\pi \sigma_G^2)^{-3/2} \exp(-|r - r_0|^2 / 2\sigma_G^2)` in arbitrary
+         `3 x 3` static dielectric tensor `\varepsilon` (scalar `\varepsilon_r`, uniaxial
+         `(\varepsilon_\perp, \varepsilon_\perp, \varepsilon_\parallel)`, or full `3 x 3`).
+       - When no DFT potential map is provided, includes the analytical `\mathbf{G} \to \mathbf{0}`
+         zero-average Gaussian baseline `-2\pi q^2 \sigma_G^2 / (\bar{\varepsilon} \Omega)` so
+         `E_lat` equals the exact point-charge anisotropic Madelung energy `\alpha q^2 / (2 \varepsilon L)`
+         independently of `\sigma_G`!
+    2. **Electrostatic Potential Alignment (`q * Delta_V`)**:
+       - Supports both Kumagai-Oba atomic-site potentials (`sample_positions_cart_A` shape `(N_atoms, 3)`)
+         and 3D volumetric `.cube` grids (from Quantum ESPRESSO `pp.x` `plot_num = 11`).
+       - Explicitly handles QE's electron-energy sign convention:
+         `potential_unit="V"` (electrostatic potential `+V` in Volts),
+         `potential_unit="qe_ry"` (`pp.x plot_num=11` electron energy `-e V` in Rydberg -> `V = -13.605693 * U_Ry`),
+         `potential_unit="qe_eV"` (`-e V` in `eV` -> `V = -U_eV`).
+    """
+    q = float(charge_state)
+    lat = np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    vol_A3 = abs(float(np.linalg.det(lat)))
+    inv_lat = np.linalg.inv(lat)
+
+    eps_arr = np.asarray(dielectric_tensor, dtype=np.float64)
+    if eps_arr.ndim == 0:
+        eps_mat = float(eps_arr) * np.eye(3, dtype=np.float64)
+    elif eps_arr.size == 3:
+        eps_mat = np.diag(eps_arr.reshape(3))
+    else:
+        eps_mat = eps_arr.reshape(3, 3)
+    eps_mat = 0.5 * (eps_mat + eps_mat.T)
+
+    if abs(q) <= 1.0e-12:
+        return {
+            "charge_state": 0.0,
+            "total_correction_eV": 0.0,
+            "lattice_energy_eV": 0.0,
+            "alignment_correction_eV": 0.0,
+            "potential_alignment_V": 0.0,
+            "alignment_std_V": 0.0,
+            "effective_isotropic_dielectric": 1.0 / _anisotropic_inverse_dielectric_spherical_average(eps_mat),
+            "provenance": ParameterProvenance(
+                source="equipoise_native_efnv",
+                convention="Freysoldt-Neugebauer-Van de Walle / Kumagai-Oba anisotropic eFNV (q = 0 -> 0 eV)",
+                unit="eV",
+            ).to_dict(),
+        }
+
+    sig = float(gaussian_width_A)
+    if sig <= 0.05:
+        raise ValueError(f"gaussian_width_A must be > 0.05 A, got {sig}.")
+
+    inv_eps_avg = _anisotropic_inverse_dielectric_spherical_average(eps_mat)
+    eps_eff = 1.0 / inv_eps_avg
+
+    # 1. Isolated Gaussian self-energy in anisotropic medium
+    e_iso_eV = (_E2_OVER_4PI_EPS0_EV_A * (q * q) / (2.0 * math.sqrt(math.pi) * sig)) * inv_eps_avg
+
+    # 2. Periodic Gaussian energy on reciprocal lattice G != 0
+    b_vecs = 2.0 * math.pi * inv_lat.T
+    rng_m = np.arange(-int(g_shell_max), int(g_shell_max) + 1, dtype=np.float64)
+    m1, m2, m3 = np.meshgrid(rng_m, rng_m, rng_m, indexing="ij")
+    m_all = np.stack([m1.reshape(-1), m2.reshape(-1), m3.reshape(-1)], axis=-1)
+    nz = np.any(m_all != 0.0, axis=1)
+    m_nz = m_all[nz]
+    g_vecs = m_nz @ b_vecs  # (N_G, 3)
+    g2 = np.sum(g_vecs * g_vecs, axis=1)
+    g_eps_g = np.einsum("ni,ij,nj->n", g_vecs, eps_mat, g_vecs)
+
+    # Fourier weight (4pi e^2 / Omega) * exp(-sigma^2 G^2) / (G^T eps G)
+    pref_4pi = 4.0 * math.pi * _E2_OVER_4PI_EPS0_EV_A / vol_A3
+    e_per_eV = 0.5 * pref_4pi * (q * q) * float(np.sum(np.exp(-(sig * sig) * g2) / g_eps_g))
+
+    # G -> 0 Gaussian-vs-point-charge zero-average shift:
+    #   lim_{G->0} (1/2)(4pi e^2 / Omega) q^2 [exp(-sigma^2 G^2) - 1] / (G^T eps G)
+    #   = - (2pi e^2 q^2 sigma^2 / Omega) * (1/4pi int dOmega / (u^T eps u)) = -2pi e^2 q^2 sigma^2 inv_eps_avg / Omega
+    g0_gauss_shift_eV = 2.0 * math.pi * _E2_OVER_4PI_EPS0_EV_A * (q * q) * (sig * sig) * inv_eps_avg / vol_A3
+
+    r0 = np.asarray(defect_center_cart_A, dtype=np.float64).reshape(3)
+    u_pot = str(potential_unit).strip().lower()
+    if u_pot in ("v", "volt", "volts"):
+        pot_to_V = 1.0
+    elif u_pot in ("qe_ry", "ry_electron", "pp_ry"):
+        pot_to_V = -_RY_TO_EV
+    elif u_pot in ("qe_ev", "ev_electron"):
+        pot_to_V = -1.0
+    else:
+        raise ValueError(f"Unsupported potential_unit {potential_unit!r}; expected 'V', 'qe_ry', or 'qe_eV'.")
+
+    delta_v_align = 0.0
+    align_std_v = 0.0
+    if defect_potential is not None and bulk_potential is not None:
+        v_def_V = pot_to_V * np.asarray(defect_potential, dtype=np.float64)
+        v_blk_V = pot_to_V * np.asarray(bulk_potential, dtype=np.float64)
+        if v_def_V.shape != v_blk_V.shape:
+            raise ValueError(f"Mismatched defect_potential {v_def_V.shape} vs bulk_potential {v_blk_V.shape}.")
+        dv_dft = v_def_V - v_blk_V
+
+        if sample_positions_cart_A is not None:
+            pts = np.asarray(sample_positions_cart_A, dtype=np.float64).reshape(-1, 3)
+            dv_flat = dv_dft.reshape(-1)
+        elif dv_dft.ndim == 3:
+            nx_p, ny_p, nz_p = dv_dft.shape
+            fx = np.arange(nx_p, dtype=np.float64) / float(nx_p)
+            fy = np.arange(ny_p, dtype=np.float64) / float(ny_p)
+            fz = np.arange(nz_p, dtype=np.float64) / float(nz_p)
+            gx, gy, gz = np.meshgrid(fx, fy, fz, indexing="ij")
+            pts = np.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], axis=-1) @ lat
+            dv_flat = dv_dft.reshape(-1)
+        else:
+            raise ValueError("Provide sample_positions_cart_A when defect_potential is a 1D atomic-site array.")
+
+        # Minimum-image distances from defect center r0 to select far-field plateau region r >= R_cut
+        df = (pts - r0[None, :]) @ inv_lat
+        df -= np.round(df)
+        dr = df @ lat
+        dists = np.linalg.norm(dr, axis=1)
+        r_ws = _inscribed_sphere_radius_A(lat)
+        r_cut = float(alignment_cutoff_radius_A) if alignment_cutoff_radius_A is not None else (0.65 * r_ws)
+        far_mask = dists >= r_cut
+        if not np.any(far_mask):
+            far_mask = dists >= float(np.quantile(dists, 0.75))
+
+        dr_far = dr[far_mask]
+        dv_far = dv_flat[far_mask]
+        # Evaluate periodic model potential V_per^model(r_far) [in Volts] at far-field points:
+        # V_per(r) = (4pi e^2 / Omega) * q * sum_{G!=0} exp(-0.5 sigma^2 G^2) cos(G . dr) / (G^T eps G)
+        v_coeff = pref_4pi * q * np.exp(-0.5 * (sig * sig) * g2) / g_eps_g  # (N_G,)
+        phases = np.cos(dr_far @ g_vecs.T)  # (N_far, N_G)
+        v_model_far = phases @ v_coeff
+        diff_far = dv_far - v_model_far
+        delta_v_align = float(np.mean(diff_far))
+        align_std_v = float(np.std(diff_far))
+        # Note: in full FNV (E_iso - E_per) + q * Delta_V, the +-g0_gauss_shift_eV cancels identically!
+        e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
+        e_align_report = q * delta_v_align - g0_gauss_shift_eV
+        e_tot_corr = (e_iso_eV - e_per_eV) + q * delta_v_align
+    else:
+        # Pure point-charge Madelung lattice correction: E_lat,PC = (E_iso - E_per) + 2*pi*q^2*sigma^2 / (eps * Omega)
+        e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
+        e_align_report = 0.0
+        e_tot_corr = e_lat_report
+
+    return {
+        "charge_state": q,
+        "total_correction_eV": float(e_tot_corr),
+        "lattice_energy_eV": float(e_lat_report),
+        "alignment_correction_eV": float(e_align_report),
+        "potential_alignment_V": float(delta_v_align),
+        "alignment_std_V": float(align_std_v),
+        "effective_isotropic_dielectric": float(eps_eff),
+        "gaussian_width_A": sig,
+        "provenance": ParameterProvenance(
+            source="equipoise_native_efnv",
+            convention=(
+                "Anisotropic Kumagai-Oba / FNV electrostatic supercell correction "
+                "E_corr = (E_iso - E_per) + q * Delta_V [eV]"
+            ),
+            reference="Freysoldt et al., PRL 102, 016402 (2009); Kumagai & Oba, PRB 89, 195205 (2014)",
+            unit="eV",
+        ).to_dict(),
+    }
+
+
+def compute_defect_formation_energies(
+    *,
+    bulk_energy_eV: float,
+    vbm_eV: float,
+    band_gap_eV: float,
+    charge_state_runs: Mapping[int, Mapping[str, Any]],
+    chemical_potentials_eV: Mapping[str, float] | None = None,
+    fermi_grid_points: int = 101,
+) -> Dict[str, Any]:
+    r"""
+    Computes charged-defect formation energies `E^f[X^q](E_F)` across `E_F \in [0, E_{\mathrm{gap}}]`
+    and extracts all thermodynamic charge-transition levels `\varepsilon(q_1 / q_2)` (in `eV` above
+    `E_{\mathrm{VBM}}`) directly from Quantum ESPRESSO supercell DFT energies + `compute_fnv_charge_correction`:
+
+    $$
+    E^f[X^q](E_F) = E_{\mathrm{tot}}[X^q] - E_{\mathrm{tot}}[\mathrm{bulk}]
+                    - \sum_{\alpha} \Delta n_\alpha \mu_\alpha
+                    + q (E_{\mathrm{VBM}} + E_F) + E_{\mathrm{corr}}^{\mathrm{FNV}}(q).
+    $$
+
+    Each entry `charge_state_runs[q]` accepts:
+      - `"total_energy_eV"` (or `"qe_pw_output"` parsed via `parse_qe_pw_total_energy_eV`),
+      - `"delta_atoms"`: optional mapping `{element: delta_n}` (`+1` added, `-1` removed relative to bulk),
+      - `"fnv_correction_eV"`: precomputed scalar or dict from `compute_fnv_charge_correction` (default `0.0`).
+    """
+    if float(band_gap_eV) <= 0.0:
+        raise ValueError(f"band_gap_eV must be > 0, got {band_gap_eV}.")
+    if not charge_state_runs:
+        raise ValueError("charge_state_runs must contain at least one charge state.")
+
+    mu_map = {str(k): float(v) for k, v in (chemical_potentials_eV or {}).items()}
+    ef_0_by_q: Dict[int, float] = {}
+    per_q_details: Dict[int, Dict[str, float]] = {}
+
+    for q_raw, cfg in sorted(charge_state_runs.items(), key=lambda kv: int(kv[0])):
+        q = int(q_raw)
+        if "total_energy_eV" in cfg and cfg["total_energy_eV"] is not None:
+            e_def = float(cfg["total_energy_eV"])
+        elif "qe_pw_output" in cfg and cfg["qe_pw_output"] is not None:
+            e_def = float(parse_qe_pw_total_energy_eV(cfg["qe_pw_output"])["total_energy_eV"])
+        else:
+            raise ValueError(f"charge_state_runs[{q}] must provide 'total_energy_eV' or 'qe_pw_output'.")
+
+        fnv_in = cfg.get("fnv_correction_eV", 0.0)
+        e_corr = float(fnv_in["total_correction_eV"]) if isinstance(fnv_in, Mapping) else float(fnv_in)
+
+        chem_term = 0.0
+        for el, dn in dict(cfg.get("delta_atoms", {}) or {}).items():
+            if int(dn) != 0:
+                if str(el) not in mu_map:
+                    raise ValueError(f"Missing chemical potential mu[{el!r}] for delta_atoms in charge state q={q}.")
+                chem_term += float(dn) * mu_map[str(el)]
+
+        # Formation energy at E_F = 0 (at VBM)
+        ef0 = (e_def - float(bulk_energy_eV)) - chem_term + float(q) * float(vbm_eV) + e_corr
+        ef_0_by_q[q] = ef0
+        per_q_details[q] = {
+            "E_f_at_vbm_eV": ef0,
+            "fnv_correction_eV": e_corr,
+            "raw_energy_diff_eV": e_def - float(bulk_energy_eV),
+        }
+
+    ef_grid = np.linspace(0.0, float(band_gap_eV), max(2, int(fermi_grid_points)))
+    q_sorted = sorted(ef_0_by_q.keys(), reverse=True)  # descending slope q
+    curves = {q: ef_0_by_q[q] + float(q) * ef_grid for q in q_sorted}
+    hull = np.min(np.stack([curves[q] for q in q_sorted], axis=0), axis=0)
+    stable_q_grid = np.array(
+        [q_sorted[int(np.argmin([ef_0_by_q[q] + float(q) * x for q in q_sorted]))] for x in ef_grid],
+        dtype=np.int64,
+    )
+
+    # Exact piecewise-linear lower convex hull intersections for thermodynamic transition levels epsilon(q1/q2)
+    transitions: List[Dict[str, Any]] = []
+    # Sweep E_F from -inf to +inf along lines y_q(x) = ef0_q + q * x (sorted by decreasing slope q)
+    hull_lines: List[Tuple[int, float]] = []  # (q, x_left_intersection)
+    for q in q_sorted:
+        c_q = ef_0_by_q[q]
+        while hull_lines:
+            q_prev, x_prev = hull_lines[-1]
+            # Intersection of (q_prev, ef0_prev) and (q, c_q): ef0_prev + q_prev * x = c_q + q * x
+            x_int = (c_q - ef_0_by_q[q_prev]) / float(q_prev - q)
+            if x_int <= x_prev + 1.0e-12:
+                hull_lines.pop()
+            else:
+                hull_lines.append((q, x_int))
+                break
+        if not hull_lines:
+            hull_lines.append((q, -float("inf")))
+
+    for idx_h in range(1, len(hull_lines)):
+        q1 = hull_lines[idx_h - 1][0]
+        q2, eps_tr = hull_lines[idx_h]
+        transitions.append(
+            {
+                "label": f"({q1:+d}/{q2:+d})",
+                "q_high": int(q1),
+                "q_low": int(q2),
+                "level_above_vbm_eV": float(eps_tr),
+                "in_band_gap": bool(0.0 <= eps_tr <= float(band_gap_eV)),
+                "formation_energy_at_transition_eV": float(ef_0_by_q[q1] + float(q1) * eps_tr),
+            }
+        )
+
+    return {
+        "band_gap_eV": float(band_gap_eV),
+        "vbm_eV": float(vbm_eV),
+        "fermi_energy_grid_eV": ef_grid,
+        "formation_energies_by_q_eV": curves,
+        "lower_hull_eV": hull,
+        "stable_charge_state_on_grid": stable_q_grid,
+        "charge_state_summary": per_q_details,
+        "transition_levels": transitions,
+        "in_gap_transition_levels": [t for t in transitions if t["in_band_gap"]],
+        "provenance": ParameterProvenance(
+            source="equipoise_native_dft_thermodynamics",
+            convention="Zhang-Northrup charged-defect formation energy E^f[X^q](E_F) with native anisotropic eFNV",
+            reference="Freysoldt et al., Rev. Mod. Phys. 86, 253 (2014)",
+            unit="eV",
+        ).to_dict(),
+    }
+
