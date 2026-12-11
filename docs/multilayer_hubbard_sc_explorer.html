@@ -242,6 +242,12 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
     padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text);
   }
+  .method { margin: 8px 0 0; padding: 7px 9px; font-size: 0.72rem; line-height: 1.5; color: var(--muted, #8b98a9); border-left: 3px solid var(--accent, #38bdf8); background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; text-align: left; }
+  .method b { color: var(--text, inherit); font-weight: 600; margin-right: 3px; }
+  .method b:not(:first-child) { margin-left: 8px; }
+  .mtable { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
+  .mtable th, .mtable td { text-align: left !important; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.25); }
+  .mtable td { color: var(--muted, #8b98a9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
 </style>
 </head>
 <body>
@@ -268,40 +274,34 @@
       <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
     </div>
   </div>
-  <h1>Equipoise — Multilayer 2D Hubbard Superconductivity Explorer</h1>
-  <p class="subtitle">Bilayer Intralayer d<sub>x²−y²</sub> vs Interlayer Singlet s<sub>±</sub> Pairing, La₃Ni₂O₇-Inspired J<sub>⊥</sub> Crossover, 2D Trilayer Inner/Outer Self-Doping &amp; 12-Coset Z₂<sup>F</sup> Fermionic CAMPS</p>
+  <h1>Pairing in Bilayer and Trilayer Hubbard Models</h1>
+  <p class="subtitle">How do interlayer hopping and interlayer exchange change the pairing symmetry of a doped bilayer, and how do carriers and pairing distribute between the planes of a trilayer? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
   <details class="eq-spec-box" open>
-    <summary>
-      <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-      <span class="eq-spec-badge">Spin S^α = σ^α/2 · Vertical-Rung JW + 12-Coset ℤ₂^F Fermionic CAMPS</span>
-    </summary>
-    <div class="eq-spec-grid">
-      <div class="eq-spec-item">
-        <div class="eq-spec-title">1. Exact Hamiltonian &amp; Spin Exchange Convention</div>
-        <code>H = −t ∑_{⟨r,r'⟩,ℓ,σ}(c_{rℓσ}† c_{r'ℓσ} + h.c.) − t_⊥ ∑_{r,ℓ,σ}(c_{r,ℓ,σ}† c_{r,ℓ+1,σ} + h.c.) + U ∑_{r,ℓ} n_{rℓ↑} n_{rℓ↓} + J_⊥ ∑_{r,ℓ} S_{r,ℓ}·S_{r,ℓ+1} + Δε_IP ∑_{r,σ} n_{r,ℓ=1,σ}</code> with <strong><code>S_{r,ℓ} = (1/2)∑ c† τ c</code></strong> (pure spin exchange without <code>−(1/4) n_{r,ℓ} n_{r,ℓ+1}</code>; open stacking <code>ℓ = 0..L_z−1</code> and open planar BCs on <code>3×2×2</code>, <code>2×2×3</code>, <code>2×2×2</code>, <code>4×2×2</code>).
+      <summary>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
+      </summary>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · all panels</td><td>Doped bilayer Hubbard model, 3×2×2 cluster, 5↑ + 5↓</td><td>Exact ground state in the block of fixed N<sub>↑</sub>, N<sub>↓</sub> (627,264 states)</td><td>Exact for 12 sites</td></tr>
+          <tr><td>2 · all panels</td><td>Same with interlayer exchange J<sub>⊥</sub>, 4↑ + 4↓</td><td>Same (245,025 states)</td><td>Exact for 12 sites; minimal model</td></tr>
+          <tr><td>3 · all panels</td><td>Doped trilayer Hubbard model, 2×2×3 cluster, 5↑ + 5↓</td><td>Same (627,264 states)</td><td>Exact for 12 sites</td></tr>
+          <tr><td>4 · benchmark</td><td>Bilayer clusters up to 4×2×2 (16 sites)</td><td>Variational matrix-product states with and without Clifford transformations</td><td>Variational; method comparison, not physics</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">All pair correlations have the free-electron (Wick) part subtracted and vanish to <code>10⁻¹⁴</code> at <code>U = J_⊥ = 0</code>. Blocks of fixed N<sub>↑</sub>, N<sub>↓</sub> are the only symmetry reduction; no comparison with an unreduced diagonalization has been run for these clusters. Code: <code>equipoise.multilayer_hubbard</code>.</p>
+        </details>
       </div>
-      <div class="eq-spec-item">
-        <div class="eq-spec-title">2. Basis &amp; Vertical-Rung 1D JW Ordering</div>
-        <strong>Canonical ED</strong>: Factorized <code>(N_↑, N_↓)</code> Slater-determinant bitmask Kronecker basis <code>|m_↑⟩ ⊗ |m_↓⟩</code> (<code>P = 24</code> spin-orbitals: <code>5↑+5↓</code> <code>dim = 627,264</code>, <code>4↑+4↓</code> <code>dim = 245,025</code>).
-        <strong>Variational CAMPS / MPS</strong>: Uses <strong>column-spin-grouped vertical-rung JW ordering <code>q(col, σ, ℓ) = (2·col + σ)·L_z + ℓ</code></strong>, placing same-spin interlayer rung orbitals on <strong>adjacent qubits <code>(2m, 2m+1)</code></strong> + penalty <code>λ[(N_↑−N_↑⁰)² + (N_↓−N_↓⁰)²]</code>.
-      </div>
-      <div class="eq-spec-item">
-        <div class="eq-spec-title">3. 12-Coset ℤ₂^F Grassmann-Even Stabilizer Frame</div>
-        <code>|Ψ⟩ = C |ψ_MPS⟩</code> restricts 2-qubit Cliffords to the <strong>12 Grassmann-even (<code>ℤ₂^F</code>) cosets</strong> satisfying <code>w† (Z₀ Z₁) w = +Z₀ Z₁</code> (preserving <code>⟨(−1)^N⟩ = 1 − O(10^{−8}..10^{−6})</code>) and disentangling interlayer rung dimers to <code>χ = 1</code>. (<code>FrameBenchmark</code> tradeoff: vertical-rung JW cuts max bond entropy up to <code>4.4×–10.3×</code> at the cost of longer planar JW strings, so on <code>2×2×2</code> at fixed <code>χ = 36</code> standard MPS attains slightly lower energy.)
-      </div>
-      <div class="eq-spec-item">
-        <div class="eq-spec-title">4. Solver Pipeline &amp; Wick-Subtraction Guardrails</div>
-        Matrix-free <code>(N_↑, N_↓)</code> Lanczos ED (<code>3×2×2</code>, <code>2×2×3</code>) + 2-site 12-coset Fermionic <code>CAMPS</code> (<code>4×2×2</code>, <code>P = 32</code>, sector <code>dim = 6.41 × 10^7</code>, <code>χ = 32</code>). All Cooper-pair correlations are <strong>site-disjoint 4-point Wick-subtracted</strong> <code>P_α^conn = ⟨Δ†Δ⟩ − ⟨Δ†Δ⟩_Wick</code> (certified <code>≡ 0</code> to <code>&lt; 10^{−14}</code> at <code>U = J_⊥ = 0</code>).
-      </div>
-    </div>
-  </details>
+    </details>
 </header>
 
 <div class="tabs">
-  <button class="tab-btn active" onclick="switchTab(0)">1. Bilayer t<sub>⊥</sub>/t Pairing Dome (d vs s<sub>±</sub>)</button>
-  <button class="tab-btn" onclick="switchTab(1)">2. La₃Ni₂O₇-Inspired Bilayer J<sub>⊥</sub>/t (3×2×2, P=24)</button>
-  <button class="tab-btn" onclick="switchTab(2)">3. 2D Trilayer (2×2×3, P=24) OP/IP Self-Doping</button>
-  <button class="tab-btn" onclick="switchTab(3)">4. Vertical-Rung 12-Coset Z₂<sup>F</sup> CAMPS vs MPS</button>
+  <button class="tab-btn active" onclick="switchTab(0)">1. Bilayer: pairing versus interlayer hopping</button>
+  <button class="tab-btn" onclick="switchTab(1)">2. Bilayer with interlayer exchange</button>
+  <button class="tab-btn" onclick="switchTab(2)">3. Trilayer: inner and outer planes</button>
+  <button class="tab-btn" onclick="switchTab(3)">4. Method benchmark</button>
 </div>
 
 <div class="container">
@@ -314,19 +314,23 @@
     <div class="kpi-row" id="kpi-tperp"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>Site-Disjoint Non-Local Interlayer s<sub>±</sub> vs Intralayer Bond Pairing vs t<sub>⊥</sub>/t</h3>
-        <p>4-point Wick-subtracted connected Cooper-pair correlations (identically 0 at U = J<sub>⊥</sub> = 0): intermediate interlayer hopping t<sub>⊥</sub>/t = 1.25 builds a non-monotonic interlayer singlet dome before over-dimerizing at large t<sub>⊥</sub>/t.</p>
+        <h3>Pairing correlations versus interlayer hopping t<sub>⊥</sub>/t</h3>
+        <p>Pair correlations with the free-electron contribution subtracted, so that only pairing caused by the interaction remains (the result is zero without interaction). Interlayer singlet pairing is strongest at intermediate hopping, around t<sub>⊥</sub>/t = 1.25, and falls again when the two layers lock into rung dimers.</p>
         <canvas id="cv-tperp-pair"></canvas>
+        <div class="method"><b>Model</b> doped bilayer Hubbard model, 3×2×2 cluster (12 sites), open boundaries, 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h3>Bonding (k<sub>z</sub>=0) vs Antibonding (k<sub>z</sub>=π) Band Contrast &amp; Spin Gap Δ<sub>s</sub></h3>
-        <p>Negative interband pair correlation P<sub>BA</sub><sup>conn</sup> &lt; 0 confirms opposite-sign s<sub>±</sub> pairing between bonding and antibonding sheets alongside interlayer AFM rung binding.</p>
+        <h3>Relative sign of pairing on the bonding and antibonding bands, and the spin gap</h3>
+        <p>A negative pair correlation between the bonding (k<sub>z</sub> = 0) and antibonding (k<sub>z</sub> = π) bands means that the pair amplitude has opposite sign on the two: s<sub>±</sub> pairing. It comes with antiferromagnetic correlations across the rungs and a spin gap.</p>
         <canvas id="cv-tperp-band"></canvas>
+        <div class="method"><b>Model</b> doped bilayer Hubbard model, 3×2×2 cluster (12 sites), open boundaries, 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — Doped 3×2×2 Bilayer t<sub>⊥</sub>/t Scan (N = 5↑ + 5↓, dim = 627,264)</h3>
+      <h3>Numbers behind the two plots</h3>
+      <p>Ground-state values at each t<sub>⊥</sub>/t.</p>
       <div class="table-wrap" id="tbl-tperp"></div>
+      <div class="method"><b>Model</b> doped bilayer Hubbard model, 3×2×2 cluster (12 sites), open boundaries, 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. Block dimension 627,264. <b>Status</b> exact for 12 sites. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
     </div>
   </div>
 
@@ -339,19 +343,23 @@
     <div class="kpi-row" id="kpi-jperp"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>3×2×2 Doped Bilayer (P=24, 4¹²=16.8M Space): d<sub>x²−y²</sub> → Interlayer Singlet Crossover vs J<sub>⊥</sub>/t</h3>
-        <p>At J<sub>⊥</sub>=0, site-disjoint parallel (&gt;0) vs orthogonal (&lt;0) bonds exhibit intralayer d<sub>x²−y²</sub> sign reversal; increasing interlayer exchange J<sub>⊥</sub> strongly enhances short-range nearest-neighbor interlayer singlet correlations P<sub>⊥</sub><sup>conn</sup>(NN).</p>
+        <h3>From in-plane d-wave pairing to interlayer singlets as J<sub>⊥</sub> grows</h3>
+        <p>At J<sub>⊥</sub> = 0 the pair correlations on parallel and perpendicular in-plane bonds have opposite signs, the d<sub>x²−y²</sub> pattern. Increasing the interlayer exchange strengthens singlet pairing between the layers instead. Strong interlayer exchange is the feature that motivates this model for pressurized La₃Ni₂O₇.</p>
         <canvas id="cv-jperp-pair"></canvas>
+        <div class="method"><b>Model</b> doped bilayer Hubbard model with an added interlayer exchange J<sub>⊥</sub>, 3×2×2 cluster, 4↑ + 4↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. A minimal model, not a material-specific calculation. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h3>Interlayer vs Intralayer AFM Spin Correlations &amp; Spin Gap Δ<sub>s</sub> (3×2×2)</h3>
-        <p>Evolution of ⟨S<sub>r,0</sub>·S<sub>r,1</sub>⟩, intralayer ⟨S<sub>i</sub>·S<sub>j</sub>⟩<sub>xy</sub>, and triplet spin gap Δ<sub>s</sub> (opening from 0.0412 → 0.8990 as local vertical rung singlets form at large J<sub>⊥</sub>/t).</p>
+        <h3>Spin correlations and spin gap versus J<sub>⊥</sub></h3>
+        <p>The spin correlation across a rung grows and the spin gap opens (from 0.04 to 0.90) as singlets form on the rungs.</p>
         <canvas id="cv-jperp-spin"></canvas>
+        <div class="method"><b>Model</b> doped bilayer Hubbard model with an added interlayer exchange J<sub>⊥</sub>, 3×2×2 cluster, 4↑ + 4↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — 3×2×2 Doped Bilayer Hubbard–J<sub>⊥</sub> Scan (N = 4↑ + 4↓, dim = 245,025)</h3>
+      <h3>Numbers behind the two plots</h3>
+      <p>Ground-state values at each J<sub>⊥</sub>/t.</p>
       <div class="table-wrap" id="tbl-jperp"></div>
+      <div class="method"><b>Model</b> doped bilayer Hubbard model with an added interlayer exchange J<sub>⊥</sub>, 3×2×2 cluster, 4↑ + 4↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. Block dimension 245,025. <b>Status</b> exact for 12 sites. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
     </div>
   </div>
 
@@ -364,19 +372,23 @@
     <div class="kpi-row" id="kpi-tri"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>2D Trilayer (2×2×3, P=24) Inner-Plane (IP) vs Outer-Plane (OP) Self-Doping</h3>
-        <p>Layer fillings n<sub>OP</sub> (ℓ=0,2; exact mirror symmetry |n₀−n₂| &lt; 10⁻¹³) vs n<sub>IP</sub> (ℓ=1): open-z kinetic coordination at Δε<sub>IP</sub>=0 leaves more holes on IP, whereas empirical trilayer cuprates (n<sub>IP</sub> &gt; n<sub>OP</sub>) correspond to Δε<sub>IP</sub> &lt; 0 [Nishiguchi et al. 2017, 2018].</p>
+        <h3>Trilayer: how the carriers distribute between inner and outer planes</h3>
+        <p>Electron densities on the two outer planes (equal by mirror symmetry) and on the inner plane. With equal site energies the inner plane, which has two neighbouring planes, ends up with more holes. Trilayer cuprates show the opposite (fewer holes on the inner plane), which in this model corresponds to a lower site energy on the inner plane (Nishiguchi et al. 2017, 2018).</p>
         <canvas id="cv-tri-dens"></canvas>
+        <div class="method"><b>Model</b> doped trilayer Hubbard model, 2×2×3 cluster (12 sites), 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h3>Layer-Resolved AFM Spin Correlations &amp; Disjoint Bond Pairing (OP vs IP)</h3>
-        <p>The plane closer to half-filling develops stronger AFM spin correlations ⟨S·S⟩, while the self-doped carrier-rich plane enhances disjoint parallel-bond pairing P<sub>d</sub><sup>conn</sup>.</p>
+        <h3>Spin correlations and pairing, plane by plane</h3>
+        <p>The plane closer to half filling has the stronger antiferromagnetic correlations; the plane with more carriers has the stronger pairing correlations.</p>
         <canvas id="cv-tri-pair"></canvas>
+        <div class="method"><b>Model</b> doped trilayer Hubbard model, 2×2×3 cluster (12 sites), 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
     </div>
     <div class="card">
-      <h3>Exact Sector ED Summary — 2×2×3 Doped 2D Trilayer Hubbard Model (N = 5↑ + 5↓, dim = 627,264)</h3>
+      <h3>Numbers behind the two plots</h3>
+      <p>Ground-state values of the trilayer scan.</p>
       <div class="table-wrap" id="tbl-trilayer"></div>
+      <div class="method"><b>Model</b> doped trilayer Hubbard model, 2×2×3 cluster (12 sites), 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. Block dimension 627,264. <b>Status</b> exact for 12 sites. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
     </div>
   </div>
 
@@ -384,19 +396,23 @@
     <div class="kpi-row" id="kpi-camps"></div>
     <div class="grid-2">
       <div class="card">
-        <h3>4×2×2 (P=32) MPS Bond Entanglement Profile S<sub>EE</sub>(b): 12-Coset Z₂<sup>F</sup> CAMPS vs Standard DMRG</h3>
-        <p>Column-spin-grouped vertical-rung ordering places interlayer dimers on adjacent qubits; 12-coset parity-even Cliffords (w<sup>†</sup>Z₀Z₁w = +Z₀Z₁) disentangle rung entanglement while penalty-constrained MPS optimization preserves ⟨(−1)<sup>N</sup>⟩ within 10⁻⁸–10⁻⁶.</p>
+        <h3>Benchmark: entanglement across each bond in two representations (4×2×2 cluster)</h3>
+        <p>This tab compares numerical representations, not physics. When the two sites of a rung are neighbours in the one-dimensional ordering, a Clifford basis change removes most of the rung entanglement that a plain matrix-product state has to carry.</p>
         <canvas id="cv-camps-ent"></canvas>
+        <div class="method"><b>Model</b> bilayer Hubbard clusters 2×1×2, 2×2×2 and 4×2×2. <b>Method</b> variational matrix-product state with and without Clifford transformations that conserve fermion parity; exact diagonalization for the two smaller clusters. <b>Status</b> variational. <b>Code</b> <code>multilayer_hubbard (camps_benchmarks)</code></div>
       </div>
       <div class="card">
-        <h3>Rung &amp; Peak Entanglement Reduction Across Bilayer Benchmarks (CAMPS vs MPS)</h3>
-        <p>Comparison of mean vertical-rung entanglement S<sub>EE</sub>(rung) and peak bond entropy S<sub>EE</sub><sup>max</sup> from decoupled/correlated dimers (4.40× reduction) to 2×2×2 (P=16) and beyond-ED 4×2×2 (P=32, dim = 6.41×10⁷).</p>
+        <h3>Benchmark: entanglement reduction for three cluster sizes</h3>
+        <p>Mean entanglement on the rung bonds and the largest bond entanglement, with and without the basis change.</p>
         <canvas id="cv-camps-bar"></canvas>
+        <div class="method"><b>Model</b> bilayer Hubbard clusters 2×1×2, 2×2×2 and 4×2×2. <b>Method</b> variational matrix-product state with and without Clifford transformations that conserve fermion parity; exact diagonalization for the two smaller clusters. <b>Status</b> variational. <b>Code</b> <code>multilayer_hubbard (camps_benchmarks)</code></div>
       </div>
     </div>
     <div class="card">
-      <h3>Multilayer Fermionic CAMPS vs Sector ED &amp; 2-Site DMRG (MPS) Benchmark Table</h3>
+      <h3>Benchmark: energies against exact diagonalization</h3>
+      <p>Variational energies of the two representations next to the exact result where one exists.</p>
       <div class="table-wrap" id="tbl-camps"></div>
+      <div class="method"><b>Model</b> bilayer Hubbard clusters 2×1×2, 2×2×2 and 4×2×2. <b>Method</b> variational matrix-product state with and without Clifford transformations that conserve fermion parity; exact diagonalization for the two smaller clusters. <b>Status</b> variational versus exact. <b>Code</b> <code>multilayer_hubbard (camps_benchmarks)</code></div>
     </div>
   </div>
 </div>
