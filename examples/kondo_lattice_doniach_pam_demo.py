@@ -184,6 +184,8 @@ def main() -> None:
     args = parser.parse_args()
 
     payload = run_benchmarks()
+    payload = dict(payload)
+    payload["software_provenance"] = __import__("equipoise").software_provenance()
     html = render_kondo_doniach_pam_html(payload)
     out_path = Path(args.html_out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

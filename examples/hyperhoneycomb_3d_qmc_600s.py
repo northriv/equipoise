@@ -576,6 +576,7 @@ def main() -> None:
     else:
         ckpt_target = None if args.quick else json_path
         data = run_qmc_suite(quick=args.quick, checkpoint_json=ckpt_target)
+        data["software_provenance"] = __import__("equipoise").software_provenance()
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         print(f"Saved {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)

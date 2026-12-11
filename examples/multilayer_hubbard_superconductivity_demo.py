@@ -234,6 +234,7 @@ def run_demo(*, use_cpp: bool = True, html_out: str | None = None, json_out: str
         },
         "total_elapsed_s": round(time.perf_counter() - t_all, 3),
     }
+    payload["software_provenance"] = __import__("equipoise").software_provenance()
 
     if json_out:
         from equipoise.multilayer_hubbard import _json_clean_recursive

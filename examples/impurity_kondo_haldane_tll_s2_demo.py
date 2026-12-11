@@ -224,6 +224,8 @@ def main() -> None:
         except SolverRefusalError as exc:
             print(f"  [Guardrail OK] Refused '{bad_s}': {str(exc).splitlines()[0][:96]}...")
 
+    s2_payload = dict(s2_payload)
+    s2_payload["software_provenance"] = __import__("equipoise").software_provenance()
     s2_html = render_haldane_tll_kondo_s2_html(s2_payload)
     out_p = pathlib.Path(args.s2_html_out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
