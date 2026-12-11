@@ -2217,7 +2217,7 @@ def inspect_upf_pseudopotential(
         )
     if rho_cutoff_ry > 600.0:
         warnings.append(
-            f"hard_semicore_dataset ({element or 'UPF'}): suggested `rho_cutoff = {rho_cutoff_ry:.1f} Ry` (> 600 Ry) "
+            f"high_rho_cutoff_dataset ({element or 'UPF'}): suggested `rho_cutoff = {rho_cutoff_ry:.1f} Ry` (> 600 Ry) "
             "requires `ecutrho >= rho_cutoff` and `mixing_mode = 'plain'`."
         )
 
@@ -2277,12 +2277,15 @@ def preflight_qe_gipaw_calculation(
          attributes, `ecutwfc` / `ecutrho` sufficiency vs UPF headers, and `nbnd` vs valence electrons.
       2. Bulk PAW `mixing_mode = 'local-TF'` singularity hazard (`QE` `mix_rho.f90` weights by
          `|\\tilde{\\rho}(r)|^{-1/3}`).
-      3. Upstream `qe-gipaw` `gipaw_setup.f90` `two_fermi_energies` + metallic smearing bug:
+      3. `qe-gipaw` `gipaw_setup.f90` `two_fermi_energies` + metallic smearing bug in releases up to
+         7.4 (fixed on current `master`, which uses `ef_up` / `ef_dw`):
          when `tot_magnetization` is fixed under `occupations = 'smearing'`, `pw.x` sets `ef_up, ef_dw`
          and leaves `pwcom%ef = 0.0 Ry`; `gipaw_setup.f90` only blocks `job = 'nmr'/'epr'` (line 81)
-         and truncates `nbnd_occ(ik)` at `ef + xmax * degauss ~ 0.0 Ry` (line 105), discarding valence
-         bands between `0 Ry` and `E_F` and corrupting `efg` / `hyperfine` by ~2x! (Unconstrained
-         `nspin = 2` with `starting_magnetization` has a single Fermi energy `ef` and is exact.)
+         and truncates `nbnd_occ(ik)` at `ef + xmax * degauss ~ 0.0 Ry` (line 105 in 7.4), dropping
+         valence bands between `0 Ry` and `E_F` from the GIPAW reconstruction term of `efg` /
+         `hyperfine` (the bare term is unaffected; the size of the error depends on where `0 Ry` falls
+         in the bands, and there is none when `E_F` lies below it). Unconstrained `nspin = 2` with
+         `starting_magnetization` has a single Fermi energy `ef` and is unaffected.
       4. `qe-gipaw` `core_relax_r_max` (`5.0 Bohr = 2.646 A` default) sphere overlap with neighboring
          magnetic cations on short-bond ligands (`d < r_max`).
     """
@@ -2303,9 +2306,10 @@ def preflight_qe_gipaw_calculation(
     if nspin_i == 2 and (tot_magnetization is not None) and occ_low != "fixed" and jobs_norm:
         errors.append(
             "qe_gipaw_two_fermi_energies_smearing_bug: fixing `tot_magnetization` with metallic smearing sets "
-            "`two_fermi_energies = .true.` and leaves `pwcom%ef = 0.0 Ry` in `pw.x`. Upstream `qe-gipaw` "
-            "(`src/gipaw_setup.f90` lines 81-110) only blocks `nmr`/`epr` and truncates `nbnd_occ(ik)` at "
-            "`0.0 + xmax * degauss`, discarding valence bands up to `E_F` (~2x corruption of `efg`/`hyperfine`)! "
+            "`two_fermi_energies = .true.` and leaves `pwcom%ef = 0.0 Ry` in `pw.x`. Released `qe-gipaw` up to 7.4 "
+            "(`src/gipaw_setup.f90`; fixed on current `master`) only blocks `nmr`/`epr` and truncates `nbnd_occ(ik)` at "
+            "`0.0 + xmax * degauss`, dropping valence bands between `0 Ry` and `E_F` from the GIPAW reconstruction "
+            "term of `efg`/`hyperfine` (error size is system dependent). "
             "Use unconstrained `starting_magnetization` without `tot_magnetization` (or `occupations = 'fixed'` on gapped insulators)."
         )
 
@@ -2569,7 +2573,8 @@ def parse_qe_gipaw_output(
       4. `g_tensor`: `Delta g - total` (or `Delta_g total (ppm)`) -> `g_e * I_3 + 10^-6 Delta_g`.
 
     Deterministic post-flight safeguards (`result["warnings"]` and `strict_two_fermi_check`):
-      - Detects upstream `qe-gipaw` `gipaw_setup.f90` `two_fermi_energies` + metallic smearing bug
+      - Detects the `qe-gipaw` `gipaw_setup.f90` `two_fermi_energies` + metallic smearing bug of
+        releases up to 7.4 (fixed on current `master`)
         (`tot_magnetization` fixed with smearing -> `pwcom%ef = 0.0 Ry`, truncating `nbnd_occ(ik)` at
         `0.0 + xmax * degauss` in `efg` / `hyperfine`), emitting `"qe_gipaw_two_fermi_energies_smearing_bug: ..."`
         (or raising `SolverRefusalError` when `strict_two_fermi_check=True`). Unconstrained `nspin = 2`
@@ -3000,9 +3005,10 @@ def parse_qe_gipaw_output(
     if (efg_sites or hyperfine_entries) and detected_two_fermi_smearing:
         tf_bug_msg = (
             "qe_gipaw_two_fermi_energies_smearing_bug: `gipaw.x` output was evaluated on a metallic `two_fermi_energies` "
-            "(`tot_magnetization` + smearing) SCF state! Upstream `qe-gipaw` (`src/gipaw_setup.f90` line 105) evaluates "
-            "`target = ef + xmax * degauss` with `pwcom%ef = 0.0 Ry`, truncating `nbnd_occ(ik)` below `E_F` and corrupting "
-            "GIPAW `efg` / `hyperfine` reconstruction by ~2x. Re-run `pw.x` without `tot_magnetization` (use `starting_magnetization`)."
+            "(`tot_magnetization` + smearing) SCF state! Released `qe-gipaw` up to 7.4 (`src/gipaw_setup.f90`; fixed on current "
+            "`master`) evaluates `target = ef + xmax * degauss` with `pwcom%ef = 0.0 Ry`, truncating `nbnd_occ(ik)` below `E_F` "
+            "in the GIPAW `efg` / `hyperfine` reconstruction term (error size is system dependent). Re-run `pw.x` without "
+            "`tot_magnetization` (use `starting_magnetization`), or use a `qe-gipaw` build that includes the fix."
         )
         if strict_two_fermi_check:
             raise SolverRefusalError(
