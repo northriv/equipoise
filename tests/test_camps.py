@@ -133,5 +133,32 @@ class TestKitaevMagneticCAMPS(unittest.TestCase):
         self.assertLess(float(res_cam_f["mps_max_entropy"]), 0.50 * float(res_mps_f["mps_max_entropy"]))
 
 
+class TestPauliSumTableReadableOutput(unittest.TestCase):
+    def test_to_terms_and_format_show_a_dimer_before_and_after_a_clifford_frame(self) -> None:
+        from equipoise.camps import PauliSumTable
+        from equipoise.frames import CliffordFrame
+
+        # J S1.S2 with S = sigma / 2 and J = 1
+        h = PauliSumTable.from_terms(
+            2, [(0.25, [(0, "x"), (1, "x")]), (0.25, [(0, "y"), (1, "y")]), (0.25, [(0, "z"), (1, "z")])]
+        )
+        self.assertEqual(h.format(), "+0.250000  X0 X1\n+0.250000  Y0 Y1\n+0.250000  Z0 Z1")
+        # Round trip through the readable form
+        self.assertEqual(PauliSumTable.from_terms(2, h.to_terms()).to_terms(), h.to_terms())
+
+        # CNOT then Hadamard maps the dimer exchange to a diagonal operator: (Z0 + Z1 - Z0 Z1) / 4
+        _, h_t = CliffordFrame(2, [("CX", 0, 1), ("H", 0, -1)]).transform_pauli_table(h)
+        self.assertEqual(
+            h_t.to_terms(),
+            [(0.25, ((0, "Z"),)), (0.25, ((1, "Z"),)), (-0.25, ((0, "Z"), (1, "Z")))],
+        )
+        self.assertEqual(h_t.format(one_based=True).splitlines()[-1], "-0.250000  Z1 Z2")
+
+        # Truncated output says how many terms were left out
+        txt = h.format(max_terms=2)
+        self.assertIn("1 more terms", txt)
+        self.assertEqual(len(txt.splitlines()), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

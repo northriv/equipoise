@@ -247,6 +247,61 @@ class PauliSumTable:
     def signed_weights(self) -> np.ndarray:
         return np.where(self.signs == 1, -self.weights, self.weights)
 
+    def to_terms(self, *, tol: float = 1.0e-12, combine: bool = True) -> List[Tuple[float, Tuple[Tuple[int, str], ...]]]:
+        """
+        Readable form of the operator: `[(coefficient, ((qubit, 'X'|'Y'|'Z'), ...)), ...]`, sorted by
+        the number of qubits a term acts on, then by qubit. Identical Pauli strings are added together
+        when `combine=True`, and terms with `|coefficient| <= tol` are dropped. The empty tuple is the
+        identity. `PauliSumTable.from_terms(num_qubits, table.to_terms())` rebuilds the same operator.
+        """
+        letters = {(1, 0): "X", (0, 1): "Z", (1, 1): "Y"}
+        sw = self.signed_weights()
+        acc: Dict[Tuple[Tuple[int, str], ...], float] = {}
+        order: List[Tuple[Tuple[int, str], ...]] = []
+        out: List[Tuple[float, Tuple[Tuple[int, str], ...]]] = []
+        for m_i in range(self.num_terms):
+            ops = tuple(
+                (int(q), letters[(int(self.x_bits[m_i, q]), int(self.z_bits[m_i, q]))])
+                for q in range(self.num_qubits)
+                if self.x_bits[m_i, q] or self.z_bits[m_i, q]
+            )
+            if not combine:
+                out.append((float(sw[m_i]), ops))
+            elif ops in acc:
+                acc[ops] += float(sw[m_i])
+            else:
+                acc[ops] = float(sw[m_i])
+                order.append(ops)
+        if combine:
+            out = [(acc[ops], ops) for ops in order]
+        out = [(c, ops) for c, ops in out if abs(c) > float(tol)]
+        out.sort(key=lambda t: (len(t[1]), tuple(q for q, _ in t[1]), tuple(ch for _, ch in t[1])))
+        return out
+
+    def format(self, *, max_terms: int | None = 40, tol: float = 1.0e-12, digits: int = 6, one_based: bool = False) -> str:
+        """
+        One term per line, e.g. `+0.250000  Z0 Z1`. `max_terms` limits the number of lines (the largest
+        `|coefficient|` are kept and the number of omitted terms is stated); `one_based=True` numbers
+        qubits from 1. Use it to read a Hamiltonian before and after a frame change, for example
+        `CliffordFrame.from_camps_solver(solver).transform_pauli_table(h)[1].format()`.
+        """
+        terms = self.to_terms(tol=tol)
+        shown = terms
+        omitted = 0
+        if max_terms is not None and len(terms) > int(max_terms):
+            keep = sorted(terms, key=lambda t: -abs(t[0]))[: int(max_terms)]
+            keep_set = {ops for _, ops in keep}
+            shown = [t for t in terms if t[1] in keep_set]
+            omitted = len(terms) - len(shown)
+        off = 1 if one_based else 0
+        lines = []
+        for coeff, ops in shown:
+            body = " ".join(f"{ch}{q + off}" for q, ch in ops) if ops else "I"
+            lines.append(f"{coeff:+.{int(digits)}f}  {body}")
+        if omitted:
+            lines.append(f"... {omitted} more terms with smaller |coefficient| ({len(terms)} in total)")
+        return "\n".join(lines) if lines else "0"
+
     def conjugate_gate_in_place(self, op: str, q0: int, q1: int = -1, *, adjoint: bool = True) -> None:
         """
         Updates every Pauli string `P_m` in-place:
