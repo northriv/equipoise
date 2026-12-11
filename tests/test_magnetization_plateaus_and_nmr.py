@@ -301,7 +301,7 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
             np.testing.assert_allclose((u_fb * sv_fb[None, :]) @ vh_fb, mat, atol=1.0e-13)
 
         html = eq.render_frustrated_plateaus_nmr_html()
-        self.assertIn("Frustrated 2D Magnetization Plateaus", html)
+        self.assertIn("Magnetization Plateaus of Frustrated Magnets", html)
         self.assertIn("unscaled_finite_cluster_candidate", html)
 
     def test_coupling_units_mev_kelvin_and_field_units_j_vs_tesla(self) -> None:
