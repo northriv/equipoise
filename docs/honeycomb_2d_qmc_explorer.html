@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — 2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</title>
+  <title>Equipoise — Kitaev Honeycomb Model at Finite Temperature</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -271,6 +271,17 @@
       border: 1px solid var(--card-border);
       color: var(--foreground);
     }
+      .method, .eq-cap p { color: var(--muted, var(--muted-foreground)); }
+    .eq-cap { margin: 10px 0 0; font-size: 12.4px; line-height: 1.55; }
+    .eq-cap h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent, var(--primary)); }
+    .eq-cap p { margin: 0 0 6px; }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; border-left: 3px solid var(--accent, var(--primary)); background: var(--card-2, var(--card)); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg, var(--foreground)); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
+    .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
+    .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
 
   <script>
@@ -320,41 +331,35 @@
       </div>
     </div>
     <div class="eq-header">
-      <h1>2D Kitaev Honeycomb Finite-Temperature Crossover & Scaling</h1>
-      <p>56-replica parallel-tempering Majorana QMC finite-size scaling across L = 8, 10, 12, 16 (P = 128..512, 34.4M MC steps): non-diverging point-vison crossover C_v(T) and χ_W(T) → 1.</p>
+      <h1>Kitaev Honeycomb Model at Finite Temperature: Two Crossovers, No Phase Transition</h1>
+      <p>On cooling, a Kitaev spin liquid gives up its entropy in two steps: first the spins break up into itinerant Majorana fermions, then the fluxes freeze. In two dimensions a flux excitation is a point defect, so the lower step is a smooth crossover. The plots compare four system sizes to show that nothing diverges, with the three-dimensional case (a separate page) as contrast.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Pauli σ^α = ±1 · Axial ℤ₂ Gauge × Bipartite SVD Majorana QMC</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
-          Isotropic 2D Kitaev honeycomb Hamiltonian <code>H = −K ∑_{⟨ij⟩_γ} σ_i^γ σ_j^γ</code> (<code>K = 1</code>, <code>γ ∈ {x,y,z}</code>, <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong>) on periodic <code>L × L</code> tori for <code>L ∈ {8, 10, 12, 16}</code> (<code>P = 2L² = 128, 200, 288, 512</code> spins; Hilbert space up to <code>2^{512}</code>). Conserves all <code>L²</code> hexagonal plaquette fluxes <code>[H, W_p] = 0</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Basis (Axial ℤ₂ Gauge × Bipartite Majorana SVD)</div>
-          Fixes axial bond gauge <code>u_{jk}^x = u_{jk}^y = +1</code> and samples <code>L²</code> classical <code>z</code>-bond variables <code>{u_r^z ∈ {±1}}</code> (torus constraint <code>∏_p W_p = +1</code>). Each configuration defines a <code>(P/2)×(P/2)</code> real bipartite Majorana hopping matrix <code>M(u)</code> (<code>P/2 ≤ 256</code>) whose singular values <code>ε_m(u) ≥ 0</code> yield exact free-fermion Boltzmann weights <code>F_f(u, T) = −T ∑_m ln[2 cosh(ε_m(u)/2T)]</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Commuting ℤ₂ Plaquette Stabilizer Structure</div>
-          Hexagonal stabilizers <code>W_p = σ_1^x σ_2^y σ_3^z σ_4^x σ_5^y σ_6^z = ±1</code> commute pairwise without 3D volume loop constraints (apart from global <code>∏_p W_p = +1</code>): 2D <code>π</code>-flux visons (<code>W_p = −1</code>) are <strong>0D point defects</strong> (pair gap <code>Δ_{2v} ≈ 0.263 K</code>) that thermally disorder via a smooth non-diverging crossover (<code>C_v(T_L)</code> and <code>χ_W(T) → O(1)</code> as <code>L → ∞</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
-          56-temperature (<code>N_T = 56</code>) lock-free C++20 <code>kamestm</code> Parallel-Tempering Majorana QMC (<code>34.4M</code> MC steps across <code>L = 8..16</code>, minimum replica-swap acceptance <code>52%</code> across <code>T_L ≈ 0.012 K</code>, BKL rejection-free low-<code>T</code> updates, 10-bin Jackknife statistical errors; strictly refuses any <code>[H, W_p] ≠ 0</code> term).
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>Specific heat, entropy, flux</td><td>Kitaev honeycomb model, <code>L = 8, 10, 12, 16</code> (128 to 512 spins)</td><td>Quantum Monte Carlo over fluxes with exact Majorana diagonalization; 56 temperatures with replica exchange</td><td>Numerically exact with statistical errors; finite size</td></tr>
+          <tr><td>3D reference curve</td><td>Kitaev model on the hyperhoneycomb lattice, 864 spins</td><td>Same method</td><td>Same</td></tr>
+          <tr><td>Simulation diagnostic</td><td>—</td><td>Replica-exchange acceptance rates</td><td>Diagnostic only</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted, var(--muted-foreground));">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted, var(--muted-foreground)); margin: 8px 0 0;">34.4 million Monte Carlo steps in total; error bars from 10 jackknife bins; minimum replica-exchange acceptance 52 %. Code: <code>examples/honeycomb_2d_qmc_600s.py, docs/honeycomb_2d_qmc_results.json</code>.</p>
+        </details>
       </div>
     </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
       <div class="flex items-center gap-1.5" id="tabs">
-        <button data-mode="cv" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">C_v(T) Scaling</button>
-        <button data-mode="sw" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">S/ln2 &amp; ⟨W_p⟩</button>
-        <button data-mode="chi" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">χ_W(T) 2D vs 3D</button>
-        <button data-mode="swap" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Swap (56T)</button>
+        <button data-mode="cv" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">Specific heat</button>
+        <button data-mode="sw" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Entropy and flux</button>
+        <button data-mode="chi" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Flux susceptibility: 2D versus 3D</button>
+        <button data-mode="swap" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Simulation diagnostic</button>
       </div>
       <div class="flex items-center gap-2">
         <label class="flex items-center gap-1.5 text-[var(--muted-foreground)] cursor-pointer">
@@ -368,6 +373,7 @@
 
     <div class="relative w-full">
       <canvas id="plot" class="w-full block cursor-crosshair" height="340"></canvas>
+      <div id="eq-cap" class="eq-cap"></div>
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--card-border)] text-xs">
@@ -591,5 +597,13 @@
   </script>
     </div>
   </div>
+<script>
+(function(){
+  const CAP = {"cv": "<h3>Specific heat versus temperature for four system sizes</h3><p>Two peaks. The upper one marks the formation of itinerant Majorana fermions, the lower one the freezing of the fluxes. The lower peak does not sharpen as the system grows: it is a crossover, not a phase transition.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings, periodic <code>L × L</code> clusters with <code>2L²</code> spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>cpp KitaevHoneycombCpp.thermodynamics_qmc_parallel (examples/honeycomb_2d_qmc_600s.py)</code></div>", "sw": "<h3>Entropy (in units of ln 2) and average flux</h3><p>Between the two specific-heat peaks the entropy sits on a plateau at <code>½ ln 2</code> per spin: the Majorana half has been released, the flux half has not. Below the lower crossover the average flux <code>⟨W_p⟩</code> approaches 1, the flux-free ground state.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings, periodic <code>L × L</code> clusters with <code>2L²</code> spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. Entropy by integrating the specific heat. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>same</code></div>", "chi": "<h3>Flux susceptibility: two dimensions versus three</h3><p>In two dimensions the flux susceptibility stays finite at all temperatures. The three-dimensional hyperhoneycomb result (reference curve, <code>L = 6</code>) has a sharp peak at its transition, because there the flux excitations are closed loops.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings, periodic <code>L × L</code> clusters with <code>2L²</code> spins. Reference: hyperhoneycomb lattice, 864 spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>same</code></div>", "swap": "<h3>Simulation diagnostic: replica-exchange acceptance</h3><p>Not a physical quantity. Fraction of accepted exchanges between neighbouring temperatures; it stays above 52 %, so the low-temperature replicas remain connected to the high-temperature ones.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings, periodic <code>L × L</code> clusters with <code>2L²</code> spins. <b>Method</b> replica-exchange statistics of the Monte Carlo run. <b>Status</b> diagnostic. <b>Code</b> <code>same</code></div>"};
+  function show(k){ const el=document.getElementById("eq-cap"); if(el && CAP[k]) el.innerHTML=CAP[k]; }
+  document.getElementById("tabs").addEventListener("click", function(e){ const b=e.target.closest("button[data-mode]"); if(b) show(b.dataset.mode); });
+  show("cv");
+})();
+</script>
 </body>
 </html>

@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — 3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</title>
+  <title>Equipoise — Kitaev Model in Three Dimensions: Finite-Temperature Transition</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -271,6 +271,17 @@
       border: 1px solid var(--card-border);
       color: var(--foreground);
     }
+      .method, .eq-cap p { color: var(--muted, var(--muted-foreground)); }
+    .eq-cap { margin: 10px 0 0; font-size: 12.4px; line-height: 1.55; }
+    .eq-cap h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent, var(--primary)); }
+    .eq-cap p { margin: 0 0 6px; }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; border-left: 3px solid var(--accent, var(--primary)); background: var(--card-2, var(--card)); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg, var(--foreground)); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
+    .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
+    .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
 
   <script>
@@ -320,41 +331,35 @@
       </div>
     </div>
     <div class="eq-header">
-      <h1>3D Hyperhoneycomb (10,3)b Topological Loop-Proliferation Phase Transition</h1>
-      <p>56-replica causal-wavefront Majorana QMC across L = 3, 4, 5, 6 (P = 108..864, dim = 2^864, 44.7M MC steps): diverging specific heat C_v(T_c) = 10.72 and loop susceptibility χ_W(T_c) = 76.9.</p>
+      <h1>Kitaev Spin Liquid in Three Dimensions: a Finite-Temperature Phase Transition</h1>
+      <p>In three dimensions the flux excitations of a Kitaev spin liquid cannot be isolated points: they form closed loops. On heating, these loops grow and proliferate at a definite temperature, which makes the lower of the two thermal features a true phase transition, unlike in two dimensions (see the 2D page). The plots follow the specific heat and the loop susceptibility as the system size grows.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Pauli σ^α = ±1 · 3D (10,3)b Closed-Loop W₁₀ Majorana QMC</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
-          Isotropic 3D Kitaev Hamiltonian <code>H = −K ∑_{⟨ij⟩_γ} σ_i^γ σ_j^γ</code> (<code>K = 1</code>, <code>γ ∈ {x,y,z}</code>, <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong>) on the tricoordinated <strong>3D <code>(10,3)b</code> hyperhoneycomb lattice</strong> (<code>4</code> sites per unit cell, periodic <code>L × L × L</code> torus for <code>L ∈ {3, 4, 5, 6}</code>, <code>P = 4L³ = 108, 256, 500, 864</code> spins; Hilbert space up to <code>2^{864}</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Basis (3D ℤ₂ Bond-Gauge × Bipartite Majorana SVD)</div>
-          Bipartite sublattices <code>(A, B)</code> (<code>|A| = |B| = 2L³ ≤ 432</code>) factorize the <code>2^P</code> trace into classical <code>ℤ₂</code> <code>z</code>-bond signs <code>{u_r^z ∈ {±1}}</code> (<code>L³</code> active <code>z</code>-bonds in axial gauge <code>u^x = u^y = +1</code>) weighted by singular values <code>ε_m(u) ≥ 0</code> of the <code>(2L³)×(2L³)</code> bipartite Majorana hopping matrix <code>M(u)</code>: <code>F_f(u, T) = −T ∑_{m=1}^{2L³} ln[2 cosh(ε_m(u)/2T)]</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Commuting 3D W₁₀ Loop Stabilizer Constraint</div>
-          Conserved elementary stabilizers are <strong>10-bond decagonal loops <code>W₁₀ = ∏_{e∈∂p₁₀} σ_i^{γ_e} σ_j^{γ_e} = ±1</code></strong> (<code>[H, W₁₀] = 0</code>). Local 3D volume identities <code>∏_{p∈∂V} W_{10,p} = +1</code> forbid isolated monopoles and force <code>W₁₀ = −1</code> excitations to form <strong>closed topological 1D flux loops</strong> with finite line tension, driving a genuine 3D loop-proliferation transition at <code>T_c / K ≈ 0.0039</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
-          56-replica (<code>N_T = 56</code>) causal-wavefront lock-free C++20 <code>kamestm</code> Parallel-Tempering Majorana QMC (<code>44.7M</code> MC steps across <code>L = 3..6</code>, BKL rejection-free low-<code>T</code> waiting-time updates, 10-bin Jackknife statistical errors) resolving diverging <code>C_v(T_c) = 10.72</code> and <code>χ_W(T_c) = 76.9</code> at <code>L = 6</code> (<code>P = 864</code>).
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>Specific heat, entropy, flux, susceptibility</td><td>Kitaev model on the hyperhoneycomb lattice, <code>L = 3, 4, 5, 6</code> (108 to 864 spins)</td><td>Quantum Monte Carlo over fluxes with exact Majorana diagonalization; 56 temperatures with replica exchange</td><td>Numerically exact with statistical errors; finite size</td></tr>
+          <tr><td>2D reference curve</td><td>Kitaev honeycomb model, 128 spins</td><td>Same method</td><td>Same</td></tr>
+          <tr><td>Simulation diagnostic</td><td>—</td><td>Replica-exchange acceptance rates</td><td>Diagnostic only</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted, var(--muted-foreground));">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted, var(--muted-foreground)); margin: 8px 0 0;">44.7 million Monte Carlo steps in total; error bars from 10 jackknife bins. The nature of the transition is not analysed on this page beyond the growth of the peaks with size. Code: <code>examples/hyperhoneycomb_3d_qmc_600s.py, docs/hyperhoneycomb_3d_qmc_results.json</code>.</p>
+        </details>
       </div>
     </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
       <div class="flex flex-wrap items-center gap-1.5" id="tabs">
-        <button data-mode="cv" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">3D C_v(T) Scaling</button>
-        <button data-mode="ent" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">½ ln 2 &amp; ⟨W₁₀⟩(T)</button>
-        <button data-mode="chi" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">χ_W(T) Divergence</button>
-        <button data-mode="swap" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Swap (56T)</button>
+        <button data-mode="cv" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">Specific heat</button>
+        <button data-mode="ent" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Entropy and flux</button>
+        <button data-mode="chi" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Loop susceptibility</button>
+        <button data-mode="swap" class="px-2.5 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Simulation diagnostic</button>
       </div>
       <div class="flex items-center gap-2">
         <button id="zoom-btn" class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono">
@@ -366,6 +371,7 @@
 
     <div class="relative w-full">
       <canvas id="plot" class="w-full block cursor-crosshair" height="340"></canvas>
+      <div id="eq-cap" class="eq-cap"></div>
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--card-border)] text-xs">
@@ -599,5 +605,13 @@
   </script>
     </div>
   </div>
+<script>
+(function(){
+  const CAP = {"cv": "<h3>Specific heat versus temperature for four system sizes</h3><p>The low-temperature peak grows and sharpens with system size (up to <code>C_v = 10.72</code> at <code>L = 6</code>), the behaviour expected at a phase transition. The two-dimensional honeycomb curve is shown for contrast.</p><div class=\"method\"><b>Model</b> Kitaev model on the three-dimensional hyperhoneycomb lattice, periodic <code>L³</code> cells with <code>4L³</code> spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>cpp KitaevHyperhoneycomb3DCpp.thermodynamics_qmc_parallel (examples/hyperhoneycomb_3d_qmc_600s.py)</code></div>", "ent": "<h3>Entropy (in units of ln 2) and average loop flux</h3><p>As in two dimensions the entropy pauses at <code>½ ln 2</code> per spin after the Majorana fermions have formed. The remaining half is released at the transition, where the flux through the ten-site loops <code>⟨W₁₀⟩</code> orders.</p><div class=\"method\"><b>Model</b> Kitaev model on the three-dimensional hyperhoneycomb lattice, periodic <code>L³</code> cells with <code>4L³</code> spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. Entropy by integrating the specific heat. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>same</code></div>", "chi": "<h3>Loop-flux susceptibility</h3><p>The susceptibility of the loop flux peaks at the transition and the peak grows with system size (<code>76.9</code> at <code>L = 6</code>).</p><div class=\"method\"><b>Model</b> Kitaev model on the three-dimensional hyperhoneycomb lattice, periodic <code>L³</code> cells with <code>4L³</code> spins. <b>Method</b> quantum Monte Carlo over the conserved fluxes with the Majorana fermions diagonalized exactly for each flux configuration (no sign problem); 56 temperatures with replica exchange. <b>Status</b> numerically exact up to statistical error bars; finite clusters. <b>Code</b> <code>same</code></div>", "swap": "<h3>Simulation diagnostic: replica-exchange acceptance</h3><p>Not a physical quantity. Fraction of accepted exchanges between neighbouring temperatures of the Monte Carlo run.</p><div class=\"method\"><b>Model</b> Kitaev model on the three-dimensional hyperhoneycomb lattice, periodic <code>L³</code> cells with <code>4L³</code> spins. <b>Method</b> replica-exchange statistics of the Monte Carlo run. <b>Status</b> diagnostic. <b>Code</b> <code>same</code></div>"};
+  function show(k){ const el=document.getElementById("eq-cap"); if(el && CAP[k]) el.innerHTML=CAP[k]; }
+  document.getElementById("tabs").addEventListener("click", function(e){ const b=e.target.closest("button[data-mode]"); if(b) show(b.dataset.mode); });
+  show("cv");
+})();
+</script>
 </body>
 </html>

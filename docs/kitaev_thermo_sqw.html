@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)</title>
+  <title>Equipoise — Kitaev Honeycomb Model: Entropy, Thermal Hall Plateau and Spin Dynamics</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -271,6 +271,17 @@
       border: 1px solid var(--card-border);
       color: var(--foreground);
     }
+      .method, .eq-cap p { color: var(--muted, var(--muted-foreground)); }
+    .eq-cap { margin: 10px 0 0; font-size: 12.4px; line-height: 1.55; }
+    .eq-cap h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent, var(--primary)); }
+    .eq-cap p { margin: 0 0 6px; }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; border-left: 3px solid var(--accent, var(--primary)); background: var(--card-2, var(--card)); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg, var(--foreground)); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
+    .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
+    .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
 
   <script>
@@ -320,31 +331,25 @@
       </div>
     </div>
     <div class="eq-header">
-      <h1>Kitaev Majorana QMC Thermodynamics, Half-Integer Thermal Hall & S(q, ω)</h1>
-      <p>Sign-problem-free Majorana QMC fractionalized (1/2)ln 2 entropy plateau, half-integer quantized thermal Hall conductance κ_xy/T → ±1/2, and Knolle 2-vison quench dynamical spin structure factor.</p>
+      <h1>Three Signatures of the Kitaev Spin Liquid: Half Entropy, Half-Quantized Thermal Hall Effect, Gapped Spin Response</h1>
+      <p>A Kitaev spin liquid splits each spin into a Majorana fermion and a flux. This page shows three consequences: the entropy is released in two halves, a field-induced chiral phase carries a half-quantized thermal Hall conductance, and the dynamical spin response has a gap even though the fermions are gapless. Size dependence of the thermodynamics is on the 2D and 3D pages; other thermal Hall mechanisms are on the thermal Hall page.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Pauli σ^α = ±1 · ℤ₂ Gauge × Majorana QMC + Knolle 2-Vison Quench</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
-          <code>H = −∑_{⟨ij⟩_γ} K_γ σ_i^γ σ_j^γ − h̃ ∑_{⟨⟨ijk⟩⟩} σ_i^x σ_j^y σ_k^z</code> on periodic <code>L×L</code> honeycomb tori (<code>P = 2L²</code>, <strong>Pauli <code>σ^α ∈ {±1}</code></strong>, isotropic <code>K_x = K_y = K_z = 1</code>). Perturbative 3-spin chiral term <code>h̃ ∼ h_x h_y h_z / K²</code> opens a bulk Chern <code>ν = ±1</code> gap while strictly conserving all hexagon plaquette fluxes <code>[H, W_p] = 0</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Basis (Static ℤ₂ Bond-Gauge × Free-Majorana Basis)</div>
-          Bipartite sublattices <code>(A, B)</code> factorize the <code>2^P</code> trace into classical <code>ℤ₂</code> <code>z</code>-bond signs <code>{u_r ∈ {±1}}</code> (axial gauge <code>u^x = u^y = +1</code>) times free-Majorana eigenmodes <code>Z ∝ ∑_{{u}} ∏_{m=1}^{P/2} 2 cosh(β ε_m(u)/2)</code> (from <code>(P/2)×(P/2)</code> bipartite hopping <code>M(u)</code> at <code>h̃ = 0</code> or <code>P×P</code> skew-symmetric <code>A(u)</code> at <code>h̃ ≠ 0</code>; uniform <code>2^{P/2}</code> gauge redundancy cancels in thermal averages).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Commuting ℤ₂ Flux Stabilizers &amp; 2-Vison Quench</div>
-          Plaquette operators <code>{W_p}</code> form an exact commuting <code>ℤ₂</code> stabilizer algebra (no variational Clifford approximation needed). For <code>S^{zz}(q=0, ω)</code> (Tab 3), acting with <code>σ_j^z = i b_j^z c_j</code> flips two adjacent plaquettes <code>W_p: +1 → −1</code> (flux-free sector <code>u₀ →</code> 2-vison sector <code>u₀'</code>), evaluated via the <strong>Knolle inter-sector determinant quench</strong> <code>⟨0_{u₀}| e^{i H(u₀) t} c_i e^{−i H(u₀') t} c_j |0_{u₀}⟩</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
-          <strong>Tab 1</strong>: Sign-problem-free <code>kamestm</code> Parallel-Tempering + BKL waiting-time Majorana QMC resolving double-peak <code>C_v(T)</code> and the <code>(1/2) ln 2</code> plateau (10-bin Jackknife errors). <strong>Tab 2</strong>: Momentum-space BdG Berry curvature + energy-magnetization integration certifying quantized <code>κ_{xy}/T → ±(1/2)(π k_B² / 6ħ)</code>. Refuses any <code>[H, W_p] ≠ 0</code> coupling.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · specific heat, entropy</td><td>Kitaev honeycomb model, periodic cluster</td><td>Quantum Monte Carlo over fluxes with exact Majorana diagonalization</td><td>Numerically exact with statistical errors</td></tr>
+          <tr><td>2 · thermal Hall</td><td>Kitaev model with three-spin term, flux-free sector</td><td>Majorana band Chern number and Berry curvature in momentum space</td><td>Exact for the flux-free sector</td></tr>
+          <tr><td>3 · S(q = 0, ω)</td><td>Kitaev honeycomb model, 10 × 10 cluster</td><td>Flux-pair quench of free Majorana fermions</td><td>Exact for the finite cluster</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted, var(--muted-foreground));">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted, var(--muted-foreground)); margin: 8px 0 0;">The thermal Hall value approaches <code>±1/2</code> at low temperature and changes sign with the three-spin term. Code: <code>equipoise.kitaev</code>.</p>
+        </details>
       </div>
     </details>
     <div class="eq-panel">
@@ -352,13 +357,13 @@
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
       <div class="flex items-center gap-1.5">
         <button id="tab-qmc" onclick="setTab('qmc')" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">
-          #5a Majorana QMC (C_v &amp; ½ln2)
+          1. Specific heat and entropy
         </button>
         <button id="tab-hall" onclick="setTab('hall')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
-          #5b Thermal Hall κ_xy/T &amp; Speedup
+          2. Thermal Hall conductance
         </button>
         <button id="tab-sqw" onclick="setTab('sqw')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
-          #2 Spin Structure S(q=0, ω)
+          3. Spin dynamics S(q = 0, ω)
         </button>
       </div>
       <span id="readout" class="font-mono tabular-nums text-[var(--muted-foreground)]">
@@ -369,6 +374,7 @@
     <div class="grid grid-cols-12 gap-3 items-center">
       <div class="col-span-8">
         <canvas id="plot-canvas" width="530" height="270" class="w-full rounded border border-[var(--card-border)] bg-[var(--card)] cursor-crosshair"></canvas>
+      <div id="eq-cap" class="eq-cap"></div>
       </div>
       <div id="side-panel" class="col-span-4 space-y-2 text-xs"></div>
     </div>
@@ -590,5 +596,13 @@
   </script>
     </div>
   </div>
+<script>
+(function(){
+  const CAP = {"qmc": "<h3>Specific heat and entropy versus temperature</h3><p>The specific heat has two peaks and the entropy pauses at <code>½ ln 2</code> per spin between them: the upper peak releases the Majorana half, the lower one the flux half.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings. Periodic cluster. <b>Method</b> quantum Monte Carlo over fluxes with exact Majorana diagonalization for each flux configuration (no sign problem). <b>Status</b> numerically exact with statistical errors; finite size. <b>Code</b> <code>examples/kitaev_thermodynamics_and_spectra.py</code></div>", "hall": "<h3>Thermal Hall conductance κ_xy / T versus temperature</h3><p>A three-spin term, which stands for a weak magnetic field, gaps the Majorana fermions and gives their band a Chern number <code>±1</code>. The thermal Hall conductance then approaches half of the quantum <code>κ₀ / T</code> at low temperature, with the sign set by the sign of the field.</p><div class=\"method\"><b>Model</b> Kitaev model with the three-spin term, flux-free sector. <b>Method</b> free Majorana band structure in momentum space; Berry curvature integrated over the Brillouin zone. <b>Status</b> exact for the flux-free sector; thermally excited fluxes are not included. <b>Code</b> <code>kitaev.KitaevHoneycombModel.thermal_hall_conductance</code></div>", "sqw": "<h3>Dynamical spin structure factor S(q = 0, ω)</h3><p>A spin flip creates a pair of fluxes as well as Majorana fermions. The response therefore starts only above the energy of the flux pair, giving a gap, followed by a broad continuum instead of sharp magnon peaks.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model, isotropic couplings. 10 × 10 cluster. <b>Method</b> exact mapping to a sudden change of the flux background for the Majorana fermions (Knolle et al.). <b>Status</b> exact for the model on the finite cluster. <b>Code</b> <code>examples/kitaev_thermodynamics_and_spectra.py</code></div>"};
+  function show(k){ const el=document.getElementById("eq-cap"); if(el && CAP[k]) el.innerHTML=CAP[k]; }
+  ["qmc","hall","sqw"].forEach(function(k){ const b=document.getElementById("tab-"+k); if(b) b.addEventListener("click", function(){ show(k); }); });
+  show("qmc");
+})();
+</script>
 </body>
 </html>
