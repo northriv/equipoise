@@ -282,6 +282,9 @@
     .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
     .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
     .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
+      .xform { margin: 10px 0 0; padding: 9px 11px; font-size: 12px; line-height: 1.6; border: 1px dashed var(--border, var(--card-border, #8884)); border-radius: 8px; color: var(--muted, var(--muted-foreground, #8b98a9)); }
+    .xform b { color: var(--fg, var(--foreground, inherit)); }
+    .xform .eqn { display: block; margin: 4px 0 4px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg, var(--foreground, inherit)); }
   </style>
 
   <script>
@@ -352,6 +355,14 @@
         </details>
       </div>
     </details>
+
+    <details class="eq-spec-box"><summary><span>▾ The Hamiltonian after the transformation to Majorana fermions</span></summary>
+      <div class="xform" style="border: none; margin: 0;">Each spin is written with four Majorana operators, <span class="eqn">σ_j^γ = i b_j^γ c_j (γ = x, y, z)</span>
+      On a bond of type γ the product u_jk = i b_j^γ b_k^γ commutes with the Hamiltonian and takes the values ±1. The spin model then reads (j on one sublattice, k on the other; overall sign depends on convention)
+      <span class="eqn">H = −K Σ σ_j^γ σ_k^γ → H = i K Σ_⟨jk⟩ u_jk c_j c_k</span>
+      For a fixed set of signs {u} this is a quadratic Hamiltonian of free Majorana fermions, with single-particle energies ε_m(u) obtained from one matrix diagonalization. Only the gauge-invariant products of u around each hexagon, the fluxes W_p = ±1, are physical. The partition function becomes a sum over classical flux configurations with a positive weight,
+      <span class="eqn">Z = Σ_{u} Π_m 2 cosh(β ε_m(u) / 2)</span>
+      which is what the Monte Carlo samples: there is no sign problem, and the two entropy steps correspond to the fermions c (upper) and the fluxes W_p (lower).</div></details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">

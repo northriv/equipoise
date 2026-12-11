@@ -39,6 +39,12 @@ class TestProvenance(unittest.TestCase):
         self.assertTrue(cmp_["all_exact_within_rounding"])
         self.assertLess(cmp_["spectral_residual_meV"], 1.0e-10)
         self.assertTrue(cmp_["dynamics_compared"])
+        # The reduced Hamiltonian is listed block by block; block dimensions times degeneracies fill the space
+        self.assertFalse(audit["blocks_truncated"])
+        self.assertEqual(sum(b["dim"] * b["degeneracy"] for b in audit["blocks"]), 2 ** 6)
+        one_dim = [b for b in audit["blocks"] if b["dim"] == 1]
+        self.assertTrue(one_dim)
+        self.assertAlmostEqual(one_dim[0]["matrix_meV"][0][0], one_dim[0]["eigenvalues_meV"][0], places=12)
         self.assertIn("N = 6", audit["scope_statement"])
         self.assertEqual(audit["software"]["equipoise_version"], eq.__version__)
 

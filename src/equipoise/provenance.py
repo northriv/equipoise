@@ -109,18 +109,65 @@ def _reduction_description(disc: Any, cert: Any, blocks: Sequence[Any]) -> Dict[
     }
 
 
+def _json_ready(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_ready(value.tolist())
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, complex):
+        return [float(value.real), float(value.imag)]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _block_table(blocks: Sequence[Any], max_blocks: int, max_matrix_dim: int) -> List[Dict[str, Any]]:
+    """
+    The Hamiltonian after the reduction, block by block: label, quantum numbers, dimension and how many
+    degenerate copies the block stands for. Blocks of dimension `<= max_matrix_dim` also carry the
+    matrix itself (`matrix_meV`, as `[real, imag]` pairs when complex) and its eigenvalues.
+    """
+    rows: List[Dict[str, Any]] = []
+    for blk in list(blocks)[: int(max_blocks)]:
+        row: Dict[str, Any] = {
+            "label": str(blk.label),
+            "quantum_numbers": _json_ready(blk.quantum_numbers),
+            "dim": int(blk.dim),
+            "degeneracy": int(blk.degeneracy),
+        }
+        if int(blk.dim) <= int(max_matrix_dim):
+            h = np.asarray(blk.h_dense_meV)
+            row["eigenvalues_meV"] = [float(x) for x in np.linalg.eigvalsh(h)]
+            if np.iscomplexobj(h) and float(np.max(np.abs(h.imag))) > 0.0:
+                row["matrix_meV"] = [[[float(z.real), float(z.imag)] for z in r] for r in h]
+            else:
+                row["matrix_meV"] = [[float(np.real(z)) for z in r] for r in h]
+        rows.append(row)
+    return rows
+
+
 def symmetry_reduction_audit(
     model_or_spec: Any,
     *,
     temperatures_K: Sequence[float] = (8.0, 25.0),
     compare_against_unreduced: bool = True,
     max_unreduced_hilbert_dim: int = 4096,
+    max_listed_blocks: int = 64,
+    max_block_matrix_dim: int = 3,
     **verify_kwargs: Any,
 ) -> Dict[str, Any]:
     """
     JSON-ready audit of the symmetry reduction applied to `model_or_spec`.
 
-    Always reports which reduction is used (`reduction`). When `compare_against_unreduced=True` and
+    Always reports which reduction is used (`reduction`) and what the Hamiltonian looks like after it
+    (`blocks`: label, quantum numbers, dimension and degeneracy of each block, with the matrix itself
+    for blocks of dimension `<= max_block_matrix_dim`). When `compare_against_unreduced=True` and
     the full Hilbert space fits (`dim <= max_unreduced_hilbert_dim`), also runs
     `verify_symmetry_reduction_against_unreduced` on this exact model and reports the residuals
     (`comparison`); otherwise `comparison["performed"]` is `False` with the reason, and no numerical
@@ -183,6 +230,8 @@ def symmetry_reduction_audit(
         "model_family": str(disc.model_family),
         "num_sites": int(disc.num_sites),
         "reduction": reduction,
+        "blocks": _block_table(solver.thermo_decomposition.blocks, max_listed_blocks, max_block_matrix_dim),
+        "blocks_truncated": len(solver.thermo_decomposition.blocks) > int(max_listed_blocks),
         "comparison": comparison,
         "scope_statement": scope,
         "software": software_provenance(),

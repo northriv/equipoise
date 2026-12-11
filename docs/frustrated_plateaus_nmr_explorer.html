@@ -238,6 +238,9 @@
     .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
     .mtable th { color: var(--fg); font-weight: 600; }
     .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
+      .xform { margin: 10px 0 0; padding: 9px 11px; font-size: 12px; line-height: 1.6; border: 1px dashed var(--border, var(--card-border, #8884)); border-radius: 8px; color: var(--muted, var(--muted-foreground, #8b98a9)); }
+    .xform b { color: var(--fg, var(--foreground, inherit)); }
+    .xform .eqn { display: block; margin: 4px 0 4px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg, var(--foreground, inherit)); }
   </style>
   <script>
     (function() {
@@ -500,6 +503,11 @@
           <h3>Magnetization curve and entanglement of the dimer state (16 sites, 8 dimers)</h3>
           <p class="sub">Top: the magnetization stays zero up to the spin gap, because the ground state is a product of singlets on the dimers, and has a plateau at 1/2 where triplets crystallize in a checkerboard pattern. Bottom: entanglement entropy across each bond when the spins are arranged on a line. It is <code>ln 2</code> on every dimer bond in the original spin basis, and zero after a change of basis that turns each singlet into a product state.</p>
           <canvas id="cv-ss-mh"></canvas>
+          <div class="xform"><b>What the basis change does to one dimer.</b> Before: the two spins of a dimer interact as
+            <span class="eqn">H = J S₁·S₂ = (J/4)(X₁X₂ + Y₁Y₂ + Z₁Z₂), ground state (|↑↓⟩ − |↓↑⟩)/√2, energy −3J/4</span>
+            an entangled state. Apply the two-spin Clifford transformation U = H₁ · CNOT₁→₂ (Hadamard on spin 1 after a controlled-NOT). It maps X₁X₂ → Z₁, Z₁Z₂ → Z₂, Y₁Y₂ → −Z₁Z₂, so
+            <span class="eqn">U H U† = (J/4)(Z₁ + Z₂ − Z₁Z₂), ground state |↓↓⟩, energy −3J/4; the three triplets have +J/4</span>
+            The dimer Hamiltonian is now diagonal and the singlet is a product state with zero entanglement. The inter-dimer coupling J′ turns into products of Pauli operators on both dimers; for J′/J &lt; 0.675 it does not change the ground state, which is why one basis state per dimer suffices. (The library's transformation differs from this one by single-spin rotations.)</div>
           <div class="method"><b>Model</b> Shastry–Sutherland model, 4×4 cluster. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. Entanglement of the exact dimer-singlet state in two representations (matrix-product state before and after a two-site Clifford basis change). <b>Status</b> exact for 16 sites; the singlet product is the exact ground state for <code>J'/J &lt; 0.675</code>. <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed, verify_shastry_sutherland_dimer_singlet_eigenstate</code></div>
         </div>
         <div class="panel">
