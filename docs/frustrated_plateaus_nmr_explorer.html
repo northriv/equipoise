@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</title>
+  <title>Equipoise — Magnetization Plateaus of Frustrated Magnets</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -231,6 +231,13 @@
       font-size: 12.2px; color: var(--muted);
     }
     .guardrail-box strong { color: var(--fg); }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
   <script>
     (function() {
@@ -280,33 +287,28 @@
     </div>
 
     <div class="eq-header">
-      <h1>Frustrated 2D Magnetization Plateaus, Classical Order-by-Disorder &amp; Superlattice NMR Explorer</h1>
-      <p>Exact bipartite <code>U(1)_{S^z}</code> Kronecker Lanczos convex-hull magnetization curves, Oshikawa–Yamanaka–Affleck (OYA) supercell audits, classical <code>O(3)</code> thermal order-by-disorder comparison, and quadrupolar superlattice NMR line-splitting spectra (<code>equipoise.plateaus</code> &amp; <code>equipoise.classical_mc</code>).</p>
+      <h1>Magnetization Plateaus of Frustrated Magnets and How NMR Detects Them</h1>
+      <p>In frustrated quantum magnets the magnetization can stay constant over a range of field at a simple fraction of saturation. This page shows three cases, the triangular lattice (1/3), the kagome lattice (1/3, 5/9, 7/9 and a jump to saturation) and the Shastry–Sutherland lattice (1/2), and how the spin superstructure of a plateau appears as split lines in an NMR spectrum. Each panel states under the figure which model and which calculation produced it.</p>
     </div>
 
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Spin S^α = σ^α/2 · Bipartite U(1)_{S^z} Lanczos (dim ≤ 9.41×10⁷) + 20-Coset Dimer CAMPS</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Spin &amp; Quadrupolar NMR Hamiltonians</div>
-          <strong>Electronic (<code>S^α = σ^α/2</code>)</strong>: <code>H = ∑_{(u,v)}[J_{uv}^{xy}(S_u^x S_v^x + S_u^y S_v^y) + J_{uv}^z S_u^z S_v^z + D_{uv}·(S_u×S_v)] − ∑_i(μ_B B·g S_i + h_{pin,i} S_i^z)</code> (on Shastry–Sutherland, <strong><code>J</code> = intradimer diagonal, <code>J'</code> = interdimer square</strong>; periodic <code>C₆</code> <code>bernu_12</code>, <code>3×3</code> <code>N=27</code>, and <code>D₆</code> tilted <code>kagome_36</code> <code>N=36</code> tori).
-          <strong>Nuclear <code>I</code></strong>: <code>H_NMR = −γħ I·[(1+K_orb)B₀ + ∑_j A_{ij}⟨μ_j⟩] + (hν_Q/6)[3I_z² − I(I+1) + (η/2)(I_+² + I_−²)]</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Bipartite (N_A, N_B) U(1)_{S^z} Kronecker Basis</div>
-          When <code>[H, S_tot^z] = 0</code>, active spins <code>N ≤ 36</code> split into <code>(N_A, N_B)</code> (<code>N_A, N_B ≤ 18</code>) fixed-hamming-weight bitmask sub-blocks <code>|m_A⟩ ⊗ |m_B⟩</code> (<code>bit 0 = ↑, bit 1 = ↓</code>, <code>k_A + k_B = N_down</code>), solved via lock-free C++20 destination-row-gather 3-term Lanczos up to <code>dim = C(36,9) = 94,143,280</code> (3 Krylov vectors in RAM) + exact lower convex hull <code>E_GS(h) = min_{S^z}[E₀(S^z) − h S^z]</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. 20-Coset Orthogonal-Dimer Stabilizer Frame</div>
-          On <code>4×4</code> Shastry–Sutherland (Tab 3, <code>N = 16</code>, 8 dimers), intradimer spins occupy <strong>adjacent 1D qubits <code>(2d, 2d+1)</code></strong>. Two-site <strong>20-coset Spin Cliffords <code>Cl₂ / (Cl₁ × Cl₁)</code></strong> map Bell-singlet stabilizers <code>⟨−X_{2d}X_{2d+1}, −Y_{2d}Y_{2d+1}, −Z_{2d}Z_{2d+1}⟩</code> of <code>(|↑↓⟩ − |↓↑⟩)/√2</code> onto computational product stabilizers <code>⟨Z_{2d}, Z_{2d+1}⟩</code> (<code>|00⟩</code>), collapsing the exact dimer phase (<code>J'/J &lt; 0.675</code>) from MPS <code>χ = 2</code> (<code>S_EE = ln 2</code>) to <strong>exact <code>χ = 1</code> (<code>S_EE = 0</code>)</strong>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Pipeline, OYA Audits &amp; Guardrails</div>
-          C++20 <code>U(1)_{S^z}</code> Lanczos ED (<code>N = 27</code> full <code>m ∈ [0,1]</code> certifying <code>1/3</code> &amp; <code>7/9</code>; <code>N = 36</code> high-field <code>m ≥ 1/2</code> certifying widened <code>5/9</code> [<code>0.3379 J</code>] &amp; <code>7/9</code> + <code>Δm = 2/9</code> jump) + classical <code>O(3)</code> PT-MC + exact <code>(2I+1)×(2I+1)</code> NMR ED (<code>⁵⁹Co</code>, <code>¹¹B</code>, <code>⁶³Cu</code>). Enforces OYA <code>q_cell S(1 − m/m_sat) ∈ ℤ</code> and flags finite-size / short-wrap artifacts.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · magnetization curve</td><td>Triangular XXZ antiferromagnet, <code>J_z / J = 1.2</code>, 12 sites</td><td>Exact lowest energy in each block of fixed total <code>S^z</code>; magnetization from minimizing <code>E₀ − h S^z</code>. Classical line: analytic</td><td>Exact for 12 sites</td></tr>
+          <tr><td>2 · curve, table, jump</td><td>Kagome XXZ antiferromagnet, 27 and 36 sites</td><td>Same, with blocks up to 94 million states</td><td>Exact for these clusters; 36 sites only for <code>m ≥ 1/2</code></td></tr>
+          <tr><td>2 · 7/9 state</td><td>Kagome XXZ antiferromagnet</td><td>Analytic localized-magnon state, checked numerically</td><td>Exact</td></tr>
+          <tr><td>3 · curve and entanglement</td><td>Shastry–Sutherland model, 16 sites</td><td>Same exact diagonalization; entanglement of the dimer-singlet state in two bases</td><td>Exact for 16 sites; singlet product exact for <code>J'/J &lt; 0.675</code></td></tr>
+          <tr><td>4 · spectrum and table</td><td>Site moments of a plateau state plus nuclear parameters</td><td>Hyperfine fields and first-order quadrupole splitting</td><td>Illustrative nuclear parameters</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">Every step of a finite-cluster curve is tested against the Oshikawa–Yamanaka–Affleck condition, and clusters whose periodic boundaries wrap too closely are flagged. Blocks of fixed total <code>S^z</code> are the only symmetry reduction; the 12-site block energies agree with an unreduced diagonalization of all 4096 states (see <code>docs/explorer_reduction_audit.json</code>). Code: <code>equipoise.plateaus</code>.</p>
+        </details>
       </div>
     </details>
 
@@ -347,10 +349,10 @@
     </div>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab(0)">1. Triangular 1/3 (uud): Quantum vs Classical MC</button>
-      <button class="tab-btn" onclick="switchTab(1)">2. Kagome M(H) (N = 27 &amp; 36): 1/9, 1/3, 5/9, 7/9 &amp; Δm = 2/9 Jump</button>
-      <button class="tab-btn" onclick="switchTab(2)">3. Shastry–Sutherland (J, J') &amp; χ = 1 CAMPS</button>
-      <button class="tab-btn" onclick="switchTab(3)">4. High-Field Superlattice NMR Simulator (⁵⁹Co / ¹¹B / ⁶³Cu)</button>
+      <button class="tab-btn active" onclick="switchTab(0)">1. Triangular lattice: the 1/3 plateau</button>
+      <button class="tab-btn" onclick="switchTab(1)">2. Kagome lattice: plateaus and the jump to saturation</button>
+      <button class="tab-btn" onclick="switchTab(2)">3. Shastry–Sutherland lattice: dimer singlets and the 1/2 plateau</button>
+      <button class="tab-btn" onclick="switchTab(3)">4. NMR spectrum of a plateau state</button>
     </div>
 
     <!-- TAB 1: TRIANGULAR 1/3 -->
@@ -375,19 +377,22 @@
 
       <div class="grid-2">
         <div class="panel">
-          <h3>Quantum U(1)_Sz Magnetization Curve M(H) vs. Classical T = 0 Linear Degeneracy</h3>
-          <p class="sub">Solid cyan: exact <code>bernu_12</code> T = 0 staircase (1/3 <code>uud</code> plateau shaded). Dashed amber: classical T = 0 linear <code>m = H / H_sat</code> (zero T = 0 isotropic plateau width; finite-T entropic <code>uud</code> selection around <code>H ≈ H_sat / 3</code>).</p>
+          <h3>Magnetization curve: quantum plateau versus classical straight line</h3>
+          <p class="sub">At zero temperature the spin-1/2 model has a flat stretch at one third of saturation (shaded): the collinear up-up-down state. The classical model has no plateau at <code>T = 0</code>; its magnetization rises linearly, <code>m = H / H_sat</code> (dashed amber), and the up-up-down state is favoured only at finite temperature by thermal fluctuations.</p>
           <canvas id="cv-tri-mh"></canvas>
+          <div class="method"><b>Model</b> triangular-lattice XXZ antiferromagnet (<code>J_z / J = 1.2</code>), 12-site periodic cluster. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. <b>Status</b> exact for 12 sites; the other steps are finite-size steps (see the table below). <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>
         <div class="panel">
-          <h3>3-Sublattice (A, B, C) Spin Configuration at Current Field</h3>
+          <h3>Spin arrangement on the three sublattices at the current field</h3>
           <p class="sub" id="tri-phase-caption">Quantum order-by-disorder collinear <code>uud</code> plateau (<code>S_A = +1/2, S_B = +1/2, S_C = −1/2</code>).</p>
           <canvas id="cv-tri-spins"></canvas>
+          <div class="method"><b>Model</b> three-sublattice picture of the triangular antiferromagnet. <b>Method</b> sketch of the state corresponding to the magnetization at the selected field. <b>Status</b> illustration. <b>Code</b> <code>—</code></div>
         </div>
       </div>
 
       <div class="panel">
-        <h3>OYA Commensurability &amp; Finite-Size Step Filtering Audit (<code>bernu_12</code>, N = 12, J_z / J = 1.2)</h3>
+        <h3>Which steps of the 12-site curve are genuine plateaus?</h3>
+          <p class="sub">A plateau at magnetization <code>m</code> is allowed only if <code>n S (1 − m / m_sat)</code> is an integer, where <code>n</code> is the number of spins in the magnetic unit cell (Oshikawa, Yamanaka and Affleck). Steps of the finite cluster that fail this test are artefacts of its size.</p>
         <table>
           <thead>
             <tr><th>m / m_sat</th><th>2 S_tot^z</th><th id="tri-th-hc">[H_c1, H_c2] (J)</th><th>ΔH / ΔH_FS</th><th>Sᶻᶻ(K)</th><th>OYA k_SSB</th><th>Classification</th></tr>
@@ -397,7 +402,8 @@
         <div class="guardrail-box">
           <strong>Finite-Cluster Guardrail:</strong> Single-cluster step widths are never certified as thermodynamic lower bounds (<code>hc1_within_scanned_window: True</code>, <code>thermodynamic_certification: "unscaled_finite_cluster_candidate"</code>). Rectangular <code>4×4</code> and <code>3×4</code> tori frustrate <code>K = (4π/3, 0)</code> and are flagged automatically by <code>audit_plateau_commensurability</code>.
         </div>
-      </div>
+          <div class="method"><b>Model</b> same 12-site cluster. <b>Method</b> the commensurability condition applied to every step of the exact curve. <b>Status</b> exact criterion; it says which plateaus are allowed, not which ones occur. <b>Code</b> <code>plateaus.solve_magnetization_plateaus</code></div>
+        </div>
     </div>
 
     <!-- TAB 2: KAGOME M(H) & 7/9 MAGNON CRYSTAL (N = 27 FULL [0,1] & N = 36 D6 TILTED TORUS) -->
@@ -405,9 +411,9 @@
       <div class="controls">
         <label>Cluster View:
           <select id="kag-cluster" onchange="renderKagome()">
-            <option value="overlay" selected>Overlay: N = 27 Full [0, 1] + N = 36 D₆ Torus (m ≥ 1/2)</option>
-            <option value="n36">N = 36 D₆ Tilted Torus (kagome_36, 2³⁶ = 6.87×10¹⁰, m ≥ 1/2)</option>
-            <option value="n27">N = 27 3×3 Torus (2²⁷ = 1.34×10⁸, Full [0, 1])</option>
+            <option value="overlay" selected>27 sites (full range) and 36 sites (m ≥ 1/2) together</option>
+            <option value="n36">36 sites (m ≥ 1/2)</option>
+            <option value="n27">27 sites (full range)</option>
           </select>
         </label>
         <label>XXZ Anisotropy <code>Δ = J_z / J</code>:
@@ -430,25 +436,28 @@
 
       <div class="grid-2">
         <div class="panel">
-          <h3>Single-Cluster Full-[0, 1] N = 27 (3×3) &amp; High-Field N = 36 (D₆) Kagome M(H)</h3>
-          <p class="sub">Cyan: single-cluster full-range <code>3×3</code> torus (<code>N = 27</code>, all 14 sectors up to <code>dim = 20,058,300</code>, zero stitching). Bold amber: larger <code>D₆</code> tilted <code>kagome_36</code> torus (<code>N = 36</code>, <code>n_down = 0..9</code> up to <code>dim = 94,143,280</code>, widening <code>5/9</code> to <code>2.03×ΔH_FS</code> &amp; confirming <code>7/9 → 1</code> jump in rose).</p>
+          <h3>Magnetization curve of the kagome antiferromagnet (27 and 36 sites)</h3>
+          <p class="sub">Cyan: 27-site cluster over the whole range from zero to saturation. Amber: 36-site cluster, upper half only (<code>m ≥ 1/2</code>). On the larger cluster the 5/9 plateau is about twice as wide as a finite-size step, and the magnetization jumps from 7/9 straight to saturation (rose).</p>
           <canvas id="cv-kag-mh"></canvas>
+          <div class="method"><b>Model</b> kagome XXZ antiferromagnet on a 3×3 torus (27 sites) and a 36-site torus with the full hexagonal symmetry. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. Largest block: 94 million states. <b>Status</b> exact for these clusters; 36 sites cover only up to 9 flipped spins. Blocks of fixed <code>S^z</code> are the only reduction used. <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>
         <div class="panel">
-          <h3>√3×√3 Disjoint Hexagon Localized-Magnon Crystal (m / m_sat = 7/9)</h3>
-          <p class="sub">Alternating amplitudes <code>(−1)ᵐ / √6</code> on <code>k = N/9</code> disjoint 6-rings (<code>3</code> on <code>N=27</code>, <code>4</code> on <code>N=36</code>) cancel identically on every exterior triangle vertex (residual <code>1.02×10⁻¹⁵</code> on <code>N=36</code>).</p>
+          <h3>The 7/9 state: spin flips trapped on hexagons</h3>
+          <p class="sub">Just below saturation a flipped spin can be confined to one hexagon with amplitudes alternating in sign, <code>±1/√6</code>. They cancel on every neighbouring triangle, so the flip cannot hop. One such magnon on every third hexagon (3 on 27 sites, 4 on 36) is an exact eigenstate with <code>m / m_sat = 7/9</code>.</p>
           <canvas id="cv-kag-hex"></canvas>
+          <div class="method"><b>Model</b> kagome XXZ antiferromagnet. <b>Method</b> analytic construction of the state, verified numerically (residual <code>1.0×10⁻¹⁵</code> on 36 sites). <b>Status</b> exact. <b>Code</b> <code>plateaus.FrustratedSpin2DModel.verify_kagome_localized_magnon_crystal</code></div>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="panel">
-          <h3 id="kag-hull-title">Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (D₆ N = 36)</h3>
+          <h3 id="kag-hull-title">Why the magnetization jumps: energy versus number of flipped spins at saturation (36 sites)</h3>
           <p class="sub" id="kag-hull-sub">Four independent localized magnons (<code>N_dn = 1..4</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 28, 30, 32, 34, 36</code> horizontally at <code>H = H_sat</code> so sectors <code>30, 32, 34</code> are skipped (<code>Δm = 8/36 = 2/9</code>)!</p>
           <canvas id="cv-kag-hull" style="height:260px;"></canvas>
+          <div class="method"><b>Model</b> same kagome clusters. <b>Method</b> exact block energies <code>E₀</code> plotted as <code>E₀ − h S^z</code> at the saturation field. <b>Status</b> exact for the cluster. <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>
         <div class="panel">
-          <h3 id="kag-table-title">Exact D₆ Kagome (N = 36, n_down = 0..9) Sector &amp; Convex-Hull Table</h3>
+          <h3 id="kag-table-title">Kagome, 36 sites: field range of each magnetization step</h3>
           <table>
             <thead>
               <tr><th>N_dn</th><th>m/m_sat</th><th id="kag-th-e0">E₀ (meV)</th><th id="kag-th-hc">[H_c1, H_c2] (J)</th><th>Convex-Hull Status</th></tr>
@@ -473,8 +482,8 @@
         </label>
         <label>Displayed Dimer Pattern:
           <select id="ss-mode" onchange="renderSS()">
-            <option value="singlet">m / m_sat = 0 : Exact Orthogonal-Dimer Singlet Product (χ_CAMPS = 1)</option>
-            <option value="half" selected>m / m_sat = 1/2 : Checkerboard A/B Triplon Superlattice Crystal</option>
+            <option value="singlet">m = 0: singlets on all dimers</option>
+            <option value="half" selected>m = 1/2: checkerboard crystal of triplets</option>
           </select>
         </label>
       </div>
@@ -488,14 +497,16 @@
 
       <div class="grid-2">
         <div class="panel">
-          <h3>M(H) Staircase &amp; Bond-by-Bond Entanglement Disentangling (N = 16, 8 Dimers)</h3>
-          <p class="sub">Top: exact U(1)_Sz magnetization curve (<code>m = 0</code> dimer spin gap &amp; <code>m = 1/2</code> checkerboard triplon plateau). Bottom: 20-coset Spin <code>CAMPS</code> (<code>S_EE = 0</code> everywhere) vs <code>MPS</code> (<code>S_EE = ln 2</code> on all 8 intradimer bonds).</p>
+          <h3>Magnetization curve and entanglement of the dimer state (16 sites, 8 dimers)</h3>
+          <p class="sub">Top: the magnetization stays zero up to the spin gap, because the ground state is a product of singlets on the dimers, and has a plateau at 1/2 where triplets crystallize in a checkerboard pattern. Bottom: entanglement entropy across each bond when the spins are arranged on a line. It is <code>ln 2</code> on every dimer bond in the original spin basis, and zero after a change of basis that turns each singlet into a product state.</p>
           <canvas id="cv-ss-mh"></canvas>
+          <div class="method"><b>Model</b> Shastry–Sutherland model, 4×4 cluster. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. Entanglement of the exact dimer-singlet state in two representations (matrix-product state before and after a two-site Clifford basis change). <b>Status</b> exact for 16 sites; the singlet product is the exact ground state for <code>J'/J &lt; 0.675</code>. <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed, verify_shastry_sutherland_dimer_singlet_eigenstate</code></div>
         </div>
         <div class="panel">
-          <h3>Orthogonal Diagonal Dimers (<code>/</code> Sublattice A vs <code>\</code> Sublattice B)</h3>
+          <h3>The lattice: mutually orthogonal dimers</h3>
           <p class="sub">Solid thick diagonals = intradimer <code>J</code> (<code>J_dimer</code>); dashed grid = interdimer <code>J'</code> (<code>J_prime</code>, <code>SrCu₂(BO₃)₂: J'/J ≈ 0.63 &lt; 0.675</code>).</p>
           <canvas id="cv-ss-lat"></canvas>
+          <div class="method"><b>Model</b> Shastry–Sutherland lattice; thick diagonals are the dimer bonds <code>J</code>, dashed lines the inter-dimer bonds <code>J'</code> (SrCu₂(BO₃)₂: <code>J'/J ≈ 0.63</code>). <b>Method</b> sketch of the selected state. <b>Status</b> illustration. <b>Code</b> <code>—</code></div>
         </div>
       </div>
     </div>
@@ -542,20 +553,22 @@
       </div>
 
       <div class="panel" style="margin-bottom:14px;">
-        <h3>Simulated Frequency-Swept Superlattice NMR Spectrum I(ν) (Exact Quadrupolar Multiplet Convolution)</h3>
-        <p class="sub">Evaluates <code>ν_{m−1↔m} = |γ (B₀ + B_{int,z}) − (ν_Q / 2)(2m − 1)|</code> weighted by <code>I(I+1) − m(m−1)</code> across every inequivalent magnetic superlattice site, matching <code>equipoise.resonance.NMRProbe.simulate_plateau_spectrum</code>.</p>
+        <h3>NMR spectrum of a plateau state</h3>
+        <p class="sub">On a plateau the spins form a superstructure with inequivalent sites. Nuclei at different sites see different internal fields, so the line splits, with intensities in the ratio of the site multiplicities (1 : 2 for up-up-down). For nuclear spin <code>I &gt; 1/2</code> each line splits further into <code>2I</code> quadrupolar satellites at <code>ν = |γ (B₀ + B_int) − (ν_Q / 2)(2m − 1)|</code>. If the superstructure is not pinned, every site sees the same average field and the splitting disappears.</p>
         <canvas id="cv-nmr-spec" style="height:320px;"></canvas>
-      </div>
+          <div class="method"><b>Model</b> site moments of the plateau state; hyperfine coupling and quadrupole frequency of the chosen nucleus (presets, not fitted to data). <b>Method</b> line positions to first order in the quadrupole coupling, intensities <code>I(I+1) − m(m−1)</code>, summed over inequivalent sites. <b>Status</b> first order in <code>ν_Q</code>; nuclear parameters are illustrative. <b>Code</b> <code>plateaus.simulate_plateau_nmr_spectrum</code></div>
+        </div>
 
       <div class="panel">
-        <h3>Sublattice Internal Hyperfine Field &amp; Central Transition Breakdown</h3>
+        <h3>Internal field and central-line frequency of each sublattice</h3>
         <table>
           <thead>
             <tr><th>Sublattice Group</th><th>Multiplicity</th><th>Spectral Weight</th><th>Effective Moment μ_eff,z (μ_B)</th><th>B_int,z (T)</th><th>Central Frequency (MHz)</th></tr>
           </thead>
           <tbody id="nmr-table-body"></tbody>
         </table>
-      </div>
+          <div class="method"><b>Model</b> same as the spectrum above. <b>Method</b> site moment times hyperfine coupling. <b>Status</b> illustrative nuclear parameters. <b>Code</b> <code>plateaus.simulate_plateau_nmr_spectrum</code></div>
+        </div>
     </div>
   </div>
 
@@ -1193,8 +1206,8 @@
 
       // 2. Tilted Grand Potential near saturation (N = 36 4-magnon or N = 27 3-magnon collinear alignment)
       document.getElementById("kag-hull-title").textContent = use36Primary
-        ? "Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (D₆ N = 36)"
-        : "Tilted Grand Potential E₀(N_dn) − h Sᶻ Near Saturation (3×3 N = 27)";
+        ? "Why the magnetization jumps: energy versus number of flipped spins at saturation (36 sites)"
+        : "Why the magnetization jumps: energy versus number of flipped spins at saturation (27 sites)";
       document.getElementById("kag-hull-sub").innerHTML = use36Primary
         ? "Four independent localized magnons (<code>N_dn = 1..4</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 28, 30, 32, 34, 36</code> horizontally at <code>H = H_sat</code> so sectors <code>30, 32, 34</code> are skipped (<code>Δm = 8/36 = 2/9</code>)!"
         : "Three independent localized magnons (<code>N_dn = 1..3</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 21, 23, 25, 27</code> horizontally at <code>H = H_sat</code> so sectors <code>23, 25</code> are skipped (<code>Δm = 6/27 = 2/9</code>)!";
@@ -1259,7 +1272,7 @@
       let rowsKag = [];
       if (use36Primary) {
         document.getElementById("kag-table-title").textContent =
-          `Exact D₆ Kagome (N = 36, n_down = 0..9, Δ = ${jz.toFixed(2)}) Convex-Hull Table`;
+          `Kagome, 36 sites (J_z / J = ${jz.toFixed(2)}): field range of each magnetization step`;
         if (clusterMode === "overlay") {
           rowsKag.push(
             { nd: "12 (N=27)", m: "1/9", e0: sec27[1].e0, hc: `[${fmtField(p19_27.hc1)}, ${fmtField(p19_27.hc2)}]`, cls: "badge-fs", st: "N=27 1/9 step (dim = 17.38M)" },
@@ -1284,7 +1297,7 @@
         );
       } else {
         document.getElementById("kag-table-title").textContent =
-          `Exact 3×3 Kagome (N = 27, Full [0, 1], Δ = ${jz.toFixed(2)}) Convex-Hull Table`;
+          `Kagome, 27 sites (J_z / J = ${jz.toFixed(2)}): field range of each magnetization step`;
         const keyNds = [12, 9, 8, 6, 4, 3];
         const notes27 = {
           12: ["badge-fs", "1/9 sector (dim = 17,383,860)"],
