@@ -1511,6 +1511,11 @@ def export_qe_pw_input(
     site_starting_magnetization: Mapping[int | str, float] | None = None,
     hubbard_u_eV: Mapping[str, float] | None = None,
     conv_thr: float = 1.0e-9,
+    mixing_mode: Literal["plain", "TF", "local-TF"] = "plain",
+    mixing_beta: float | None = None,
+    nbnd: int | None = None,
+    verbosity: str | None = None,
+    allow_unsafe_local_tf: bool = False,
 ) -> str:
     """
     Exports a `CrystalStructure` (e.g. from `parse_cif_structure`) directly into a deterministic
@@ -1519,6 +1524,13 @@ def export_qe_pw_input(
     `site_starting_magnetization` assigns distinct signs/moments (by integer site index, Wyckoff
     `site.label`, or element symbol, e.g. `{"Ni1": 0.5, "Ni2": -0.5}` or `{6: 0.5, 7: -0.5}`) to
     different sites of the same element!
+
+    Deterministic magnetic PAW safeguards:
+      - Rejects `mixing_mode="local-TF"` on spin-polarized (`nspin = 2`) runs unless
+        `allow_unsafe_local_tf=True` (`local-TF` weights by `|\\tilde{\\rho}(r)|^{-1/3}`, diverging at
+        PAW smooth-density semicore node zero-crossings in bulk crystals).
+      - Defaults `verbosity="high"` and `mixing_beta=0.25` when `nspin = 2` so per-site atomic
+        magnetic moments (`atom: i ... magn: ...`) are always printed for `qe-gipaw` normalization.
     """
     default_masses = {
         "H": 1.008, "Li": 6.94, "B": 10.81, "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998,
@@ -1548,6 +1560,17 @@ def export_qe_pw_input(
             if not matched_any:
                 raise KeyError(f"No site index, Wyckoff label, or element matched {k!r} in CrystalStructure.")
     has_spin = any(abs(v) > 1.0e-12 for v in mag_by_site.values())
+    mix_norm = str(mixing_mode).strip()
+    if has_spin and mix_norm.lower() == "local-tf" and not allow_unsafe_local_tf:
+        raise SolverRefusalError(
+            "unsafe_local_tf_magnetic_paw_mixing: `mixing_mode='local-TF'` weights charge mixing by "
+            "`|\\tilde{\\rho}(r)|^{-1/3}`, causing negative-density spikes and SCF charge sloshing at PAW "
+            "semicore node zero-crossings in spin-polarized (`nspin=2`) bulk crystals. Use `mixing_mode='plain'` "
+            "or `'TF'` (or pass `allow_unsafe_local_tf=True` strictly for slab/vacuum geometries).",
+            {"solver": "export_qe_pw_input", "eligible": False, "reason": "unsafe_local_tf_magnetic_paw_mixing"},
+        )
+    verb_use = ("high" if has_spin else None) if verbosity is None else str(verbosity).strip()
+    beta_use = (0.25 if has_spin else 0.35) if mixing_beta is None else float(mixing_beta)
 
     # Assign QE species labels (splitting magnetic elements into e.g. Ni1, Ni2 if distinct starting_magnetization)
     species_order: List[Tuple[str, str, float]] = []  # (qe_species_tag, element, start_mag)
@@ -1581,17 +1604,25 @@ def export_qe_pw_input(
         f"  prefix = '{prefix}'",
         f"  outdir = '{outdir}'",
         f"  pseudo_dir = '{pseudo_dir}'",
-        "  tprnfor = .true.",
-        "  tstress = .true.",
-        "/",
-        "&SYSTEM",
-        "  ibrav = 0",
-        f"  nat = {len(structure.sites)}",
-        f"  ntyp = {len(species_order)}",
-        f"  ecutwfc = {float(ecutwfc_ry):.2f}",
-        f"  ecutrho = {float(ecutrho_ry):.2f}",
-        f"  occupations = '{occupations}'",
     ]
+    if verb_use:
+        lines_out.append(f"  verbosity = '{verb_use}'")
+    lines_out.extend(
+        [
+            "  tprnfor = .true.",
+            "  tstress = .true.",
+            "/",
+            "&SYSTEM",
+            "  ibrav = 0",
+            f"  nat = {len(structure.sites)}",
+            f"  ntyp = {len(species_order)}",
+            f"  ecutwfc = {float(ecutwfc_ry):.2f}",
+            f"  ecutrho = {float(ecutrho_ry):.2f}",
+            f"  occupations = '{occupations}'",
+        ]
+    )
+    if nbnd is not None:
+        lines_out.append(f"  nbnd = {int(nbnd)}")
     if occupations != "fixed":
         lines_out.append(f"  smearing = '{smearing}'")
         lines_out.append(f"  degauss = {float(degauss_ry):.4f}")
@@ -1605,7 +1636,13 @@ def export_qe_pw_input(
             "/",
             "&ELECTRONS",
             f"  conv_thr = {float(conv_thr):.1e}",
-            "  mixing_beta = 0.35",
+        ]
+    )
+    if has_spin or mix_norm.lower() != "plain":
+        lines_out.append(f"  mixing_mode = '{mix_norm}'")
+    lines_out.extend(
+        [
+            f"  mixing_beta = {beta_use:.2f}",
             "/",
             "ATOMIC_SPECIES",
         ]
@@ -1796,10 +1833,481 @@ def parse_qe_pw_structure(
             if abs(site_moments[at_idx]) > 0.05 and not mag_elems:
                 sites[at_idx].is_magnetic = True
 
+    # Deterministic SCF / spin / PAW negative-density diagnostics
+    nspin_detected = 1
+    if re.search(r"noncolin\s*=\s*\.true\.|non-collinear", txt, flags=re.IGNORECASE):
+        nspin_detected = 4
+    elif (
+        re.search(r"nspin\s*=\s*2|spin-polarized|total\s+magnetization", txt, flags=re.IGNORECASE)
+        or bool(site_moments)
+        or bool(re.search(r"starting_magnetization", txt, flags=re.IGNORECASE))
+    ):
+        nspin_detected = 2
+
+    scf_converged: bool | None = None
+    if re.search(r"convergence\s+has\s+been\s+achieved", txt, flags=re.IGNORECASE):
+        scf_converged = True
+    elif re.search(r"convergence\s+NOT\s+achieved", txt, flags=re.IGNORECASE):
+        scf_converged = False
+
+    m_tot_mag = re.findall(
+        r"total\s+magnetization\s*=\s*([+-]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    m_abs_mag = re.findall(
+        r"absolute\s+magnetization\s*=\s*([+-]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    tot_mag_mub = float(m_tot_mag[-1]) if m_tot_mag else None
+    abs_mag_mub = float(m_abs_mag[-1]) if m_abs_mag else None
+
+    neg_rho_vals: List[float] = []
+    for m_nr in re.finditer(
+        r"negative\s+rho\s*\(up,\s*down\)\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)\s+([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)",
+        txt,
+        flags=re.IGNORECASE,
+    ):
+        u_nr = abs(float(m_nr.group(1).replace("D", "e").replace("d", "e")))
+        d_nr = abs(float(m_nr.group(2).replace("D", "e").replace("d", "e")))
+        neg_rho_vals.append(u_nr + d_nr)
+    max_neg_rho = max(neg_rho_vals) if neg_rho_vals else 0.0
+    final_neg_rho = neg_rho_vals[-1] if neg_rho_vals else 0.0
+
+    pw_warnings: List[str] = []
+    if scf_converged is False:
+        pw_warnings.append(
+            "scf_not_converged: Quantum ESPRESSO `pw.x` reported `convergence NOT achieved`; "
+            "do not feed unconverged charge/spin density into `gipaw.x` or `wannier90.x`."
+        )
+    if final_neg_rho > 1.0e-2:
+        pw_warnings.append(
+            f"residual_negative_rho: `pw.x` reported `negative rho (up, down)` summing to {final_neg_rho:.4f} e "
+            f"(peak {max_neg_rho:.4f} e); switch `mixing_mode` from `'local-TF'` to `'plain'` or increase `ecutrho`."
+        )
+    if nspin_detected == 2 and scf_converged is True and not site_moments:
+        pw_warnings.append(
+            "missing_site_moments_set_verbosity_high: spin-polarized `pw.x` output contains no per-site "
+            "`atom: i ... magn:` lines; set `verbosity = 'high'` in `&CONTROL` for GIPAW hyperfine normalization."
+        )
+
     return {
         "structure": CrystalStructure(lat_mat, sites, formula=formula),
         "fermi_energy_eV": fermi_ev,
         "site_moments_muB": site_moments,
+        "nspin": nspin_detected,
+        "scf_converged": scf_converged,
+        "total_magnetization_muB": tot_mag_mub,
+        "absolute_magnetization_muB": abs_mag_mub,
+        "max_negative_rho_charge": max_neg_rho,
+        "final_negative_rho_charge": final_neg_rho,
+        "warnings": pw_warnings,
+    }
+
+
+def _shortest_magnetic_neighbor_distances_angstrom(
+    structure: CrystalStructure,
+) -> Dict[int, Tuple[int, float]]:
+    """
+    Computes shortest non-zero periodic distance (`3 x 3 x 3` supercell minimum image)
+    from every site `n` to any magnetic site `m` (`m.is_magnetic == True`).
+    Returns `{site_index: (nearest_magnetic_site_index, min_distance_angstrom)}`.
+    """
+    mag_indices = [s.index for s in structure.sites if s.is_magnetic]
+    if not mag_indices:
+        return {}
+    lat = structure.lattice_vectors_angstrom
+    shifts = [
+        np.array([sx, sy, sz], dtype=np.float64) @ lat
+        for sx in (-1, 0, 1)
+        for sy in (-1, 0, 1)
+        for sz in (-1, 0, 1)
+    ]
+    out: Dict[int, Tuple[int, float]] = {}
+    for s_n in structure.sites:
+        rn = np.asarray(s_n.cart_coords_angstrom, dtype=np.float64)
+        best_d = float("inf")
+        best_m = -1
+        for m_idx in mag_indices:
+            rm = np.asarray(structure.sites[m_idx].cart_coords_angstrom, dtype=np.float64)
+            base_dr = rm - rn
+            for sh_vec in shifts:
+                if m_idx == s_n.index and float(np.dot(sh_vec, sh_vec)) <= 1.0e-18:
+                    continue
+                d = float(np.linalg.norm(base_dr + sh_vec))
+                if 1.0e-6 < d < best_d:
+                    best_d = d
+                    best_m = m_idx
+        if best_m >= 0 and math.isfinite(best_d):
+            out[s_n.index] = (best_m, best_d)
+    return out
+
+
+def patch_upf_gipaw_orbital_cutoffs(
+    upf_text: str,
+    *,
+    default_cutoff_radius_bohr: float = 1.60,
+) -> Tuple[str, int]:
+    """
+    Deterministically repairs missing `cutoff_radius` / `ultrasoft_cutoff_radius` attributes on
+    `<PP_GIPAW_ORBITAL...>` tags (and negative `cutoff_r="-1.0"` sentinels on `<PP_AUGMENTATION>`
+    when `<PP_R>` + `cutoff_r_index` are present) in UPF v2 XML pseudopotential files.
+
+    Returns `(patched_upf_text, num_patched_tags)`.
+    """
+    # 1. Extract per-orbital (cutoff_radius, ultrasoft_cutoff_radius) from <PP_CHI.k>, <PP_BETA.k>, or <PP_INFO>
+    label_cutoffs: Dict[str, Tuple[float, float]] = {}
+    for m_cb in re.finditer(
+        r"<PP_(?:CHI|BETA)(?:\.\d+)?\b([^>]*)>",
+        upf_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        attrs = m_cb.group(1)
+        m_lbl = re.search(r'\blabel\s*=\s*"([^"]+)"', attrs, flags=re.IGNORECASE)
+        m_rc = re.search(r'\bcutoff_radius\s*=\s*"([^"]+)"', attrs, flags=re.IGNORECASE)
+        m_rcus = re.search(r'\bultrasoft_cutoff_radius\s*=\s*"([^"]+)"', attrs, flags=re.IGNORECASE)
+        if m_lbl and m_rc:
+            rc_v = float(m_rc.group(1).replace("D", "e").replace("d", "e"))
+            rcus_v = float(m_rcus.group(1).replace("D", "e").replace("d", "e")) if m_rcus else rc_v
+            if rc_v > 0.0:
+                label_cutoffs.setdefault(m_lbl.group(1).strip().upper(), (rc_v, max(rc_v, rcus_v)))
+
+    # Parse radial grid <PP_R> if available
+    r_mesh: np.ndarray | None = None
+    m_ppr = re.search(r"<PP_R\b[^>]*>(.*?)</PP_R>", upf_text, flags=re.IGNORECASE | re.DOTALL)
+    if m_ppr:
+        toks_r = m_ppr.group(1).replace("D", "e").replace("d", "e").split()
+        if toks_r:
+            try:
+                r_mesh = np.array([float(x) for x in toks_r], dtype=np.float64)
+            except ValueError:
+                r_mesh = None
+
+    n_patched = 0
+
+    def _fix_gipaw_orb(match: re.Match[str]) -> str:
+        nonlocal n_patched
+        tag_name = match.group(1)
+        attrs = match.group(2)
+        has_rc = bool(re.search(r"\b(?:cutoff_radius|cutoff_r)\s*=", attrs, flags=re.IGNORECASE))
+        if has_rc:
+            return match.group(0)
+        m_lbl = re.search(r'\blabel\s*=\s*"([^"]+)"', attrs, flags=re.IGNORECASE)
+        lbl_key = m_lbl.group(1).strip().upper() if m_lbl else ""
+        rc_v, rcus_v = label_cutoffs.get(
+            lbl_key, (float(default_cutoff_radius_bohr), float(default_cutoff_radius_bohr))
+        )
+        extra = f' cutoff_radius="{rc_v:.12f}" ultrasoft_cutoff_radius="{rcus_v:.12f}"'
+        if r_mesh is not None and r_mesh.size > 0:
+            idx_1 = int(np.searchsorted(r_mesh, rcus_v, side="right"))
+            idx_1 = max(1, min(int(r_mesh.size), idx_1))
+            extra += f' cutoff_r="{rcus_v:.12f}" cutoff_r_index="{idx_1}"'
+        n_patched += 1
+        return f"<{tag_name}{attrs}{extra}>"
+
+    patched = re.sub(
+        r"<(PP_GIPAW_ORBITAL(?:\.\d+)?)\b([^>]*)>",
+        _fix_gipaw_orb,
+        upf_text,
+        flags=re.IGNORECASE,
+    )
+
+    # Also repair negative `cutoff_r="-1.0"` sentinel in `<PP_AUGMENTATION ...>` if `<PP_R>` and `cutoff_r_index` exist
+    if r_mesh is not None and r_mesh.size > 0:
+        def _fix_aug(match: re.Match[str]) -> str:
+            nonlocal n_patched
+            attrs = match.group(1)
+            m_cr = re.search(r'\bcutoff_r\s*=\s*"([^"]+)"', attrs, flags=re.IGNORECASE)
+            m_cri = re.search(r'\bcutoff_r_index\s*=\s*"(\d+)"', attrs, flags=re.IGNORECASE)
+            if m_cr and m_cri:
+                cr_val = float(m_cr.group(1).replace("D", "e").replace("d", "e"))
+                cri_val = int(m_cri.group(1))
+                if cr_val <= 0.0 and 1 <= cri_val <= int(r_mesh.size):
+                    r_true = float(r_mesh[cri_val - 1])
+                    attrs_new = re.sub(
+                        r'\bcutoff_r\s*=\s*"[^"]+"',
+                        f'cutoff_r="{r_true:.12f}"',
+                        attrs,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                    n_patched += 1
+                    return f"<PP_AUGMENTATION{attrs_new}>"
+            return match.group(0)
+
+        patched = re.sub(r"<PP_AUGMENTATION\b([^>]*)>", _fix_aug, patched, flags=re.IGNORECASE | re.DOTALL)
+
+    return patched, n_patched
+
+
+def inspect_upf_pseudopotential(
+    upf_text_or_path: str | pathlib.Path,
+    *,
+    fix_missing_gipaw_orbital_cutoffs: bool = False,
+) -> Dict[str, Any]:
+    """
+    Deterministically inspects a Quantum ESPRESSO UPF pseudopotential file/string for
+    PAW / GIPAW reconstruction metadata (`<PP_HEADER>`, `<PP_GIPAW>` / `<PP_GIPAW_RECONSTRUCTION_DATA>`,
+    `<PP_GIPAW_ORBITAL>` cutoff attributes, suggested `wfc_cutoff` / `rho_cutoff`, and `z_valence`).
+    """
+    txt = _read_text_or_path(upf_text_or_path)
+    m_hdr = re.search(r"<PP_HEADER\b([^>]*)/?>", txt, flags=re.IGNORECASE | re.DOTALL)
+
+    def _attr(src: str, name: str, default: str = "") -> str:
+        m = re.search(rf'\b{name}\s*=\s*"([^"]*)"', src, flags=re.IGNORECASE)
+        return m.group(1).strip() if m else default
+
+    def _bool_attr(src: str, name: str) -> bool:
+        return _attr(src, name, "false").lower() in ("true", "t", ".true.", "1")
+
+    def _float_attr(src: str, name: str, default: float = 0.0) -> float:
+        raw = _attr(src, name, "")
+        if not raw:
+            return default
+        try:
+            return float(raw.replace("D", "e").replace("d", "e"))
+        except ValueError:
+            return default
+
+    hdr_src = m_hdr.group(1) if m_hdr else ""
+    element = _strip_element_symbol(_attr(hdr_src, "element", ""))
+    if not element:
+        m_el_info = re.search(r"^\s*Element\s*:\s*([A-Za-z]{1,2})", txt, flags=re.MULTILINE | re.IGNORECASE)
+        if m_el_info:
+            element = _strip_element_symbol(m_el_info.group(1))
+
+    pseudo_type = _attr(hdr_src, "pseudo_type", "UNKNOWN").upper()
+    is_paw = _bool_attr(hdr_src, "is_paw") or (pseudo_type == "PAW") or ("<PP_PAW" in txt.upper())
+    is_ultrasoft = _bool_attr(hdr_src, "is_ultrasoft") or is_paw or (pseudo_type in ("US", "USPP"))
+    paw_as_gipaw = _bool_attr(hdr_src, "paw_as_gipaw")
+    z_valence = _float_attr(hdr_src, "z_valence", 0.0)
+    wfc_cutoff_ry = _float_attr(hdr_src, "wfc_cutoff", 0.0)
+    rho_cutoff_ry = _float_attr(hdr_src, "rho_cutoff", 0.0)
+    mesh_size = int(round(_float_attr(hdr_src, "mesh_size", 0.0)))
+
+    if wfc_cutoff_ry <= 0.0:
+        m_wc = re.search(r"Suggested minimum cutoff for wavefunctions:\s*([0-9.]+)\s*Ry", txt, flags=re.IGNORECASE)
+        if m_wc:
+            wfc_cutoff_ry = float(m_wc.group(1))
+    if rho_cutoff_ry <= 0.0:
+        m_rc = re.search(r"Suggested minimum cutoff for charge density:\s*([0-9.]+)\s*Ry", txt, flags=re.IGNORECASE)
+        if m_rc:
+            rho_cutoff_ry = float(m_rc.group(1))
+
+    has_gipaw_section = bool(
+        re.search(r"<PP_GIPAW(?:\b|_RECONSTRUCTION_DATA\b)", txt, flags=re.IGNORECASE)
+    )
+    has_gipaw_hdr = _bool_attr(hdr_src, "has_gipaw")
+    has_gipaw_core = bool(re.search(r"<PP_GIPAW_CORE_ORBITAL", txt, flags=re.IGNORECASE))
+    has_gipaw_reconstruction = bool(has_gipaw_section and (has_gipaw_hdr or has_gipaw_core))
+
+    orb_tags = re.findall(r"<PP_GIPAW_ORBITAL(?:\.\d+)?\b([^>]*)>", txt, flags=re.IGNORECASE)
+    missing_orb_cutoffs = sum(
+        1
+        for a_s in orb_tags
+        if not re.search(r"\b(?:cutoff_radius|cutoff_r)\s*=", a_s, flags=re.IGNORECASE)
+    )
+
+    m_aug = re.search(r"<PP_AUGMENTATION\b([^>]*)>", txt, flags=re.IGNORECASE | re.DOTALL)
+    aug_negative_cutoff_r = False
+    if m_aug:
+        cr_aug = _float_attr(m_aug.group(1), "cutoff_r", 1.0)
+        if cr_aug <= 0.0:
+            aug_negative_cutoff_r = True
+
+    warnings: List[str] = []
+    if not has_gipaw_reconstruction:
+        warnings.append(
+            f"upf_missing_gipaw_reconstruction ({element or 'UPF'}): UPF lacks `<PP_GIPAW>` / "
+            "`<PP_GIPAW_RECONSTRUCTION_DATA>`; `gipaw.x` EFG, NMR shielding, and hyperfine reconstruction require a GIPAW PAW/USPP dataset."
+        )
+    if missing_orb_cutoffs > 0:
+        warnings.append(
+            f"upf_missing_gipaw_orbital_cutoff_attrs ({element or 'UPF'}): {missing_orb_cutoffs} `<PP_GIPAW_ORBITAL>` "
+            "tag(s) lack `cutoff_radius` / `cutoff_r` attributes; repair via `patch_upf_gipaw_orbital_cutoffs`."
+        )
+    if rho_cutoff_ry > 600.0:
+        warnings.append(
+            f"hard_semicore_paw_dataset ({element or 'UPF'}): suggested `rho_cutoff = {rho_cutoff_ry:.1f} Ry` (> 600 Ry) "
+            "indicates tight semicore radial nodes; use `mixing_mode = 'plain'` and `ecutrho >= rho_cutoff` in magnetic SCF."
+        )
+
+    out: Dict[str, Any] = {
+        "element": element,
+        "pseudo_type": pseudo_type,
+        "is_paw": bool(is_paw),
+        "is_ultrasoft": bool(is_ultrasoft),
+        "paw_as_gipaw": bool(paw_as_gipaw),
+        "z_valence": float(z_valence),
+        "wfc_cutoff_ry": float(wfc_cutoff_ry),
+        "rho_cutoff_ry": float(rho_cutoff_ry),
+        "mesh_size": int(mesh_size),
+        "has_gipaw_reconstruction_data": bool(has_gipaw_reconstruction),
+        "num_gipaw_valence_orbitals": len(orb_tags),
+        "missing_gipaw_cutoff_attributes": int(missing_orb_cutoffs),
+        "augmentation_negative_cutoff_r": bool(aug_negative_cutoff_r),
+        "warnings": warnings,
+    }
+    if fix_missing_gipaw_orbital_cutoffs:
+        patched_txt, n_fix = patch_upf_gipaw_orbital_cutoffs(txt)
+        out["patched_upf_text"] = patched_txt
+        out["num_patched_tags"] = int(n_fix)
+    return out
+
+
+def preflight_qe_gipaw_calculation(
+    structure: CrystalStructure,
+    *,
+    upf_files: Mapping[str, str | pathlib.Path] | None = None,
+    ecutwfc_ry: float = 65.0,
+    ecutrho_ry: float = 520.0,
+    nbnd: int | None = None,
+    nspin: int = 1,
+    mixing_mode: str = "plain",
+    gipaw_jobs: Sequence[str] = ("efg",),
+    core_relax_r_max_bohr: float = 5.0,
+    include_core_relax: bool = True,
+) -> Dict[str, Any]:
+    """
+    Deterministic preflight audit for Quantum ESPRESSO `pw.x` + `QE-GIPAW` `gipaw.x` runs.
+
+    Catches mechanical PAW / GIPAW pitfalls BEFORE launching expensive DFT SCF calculations:
+      1. UPF `<PP_GIPAW>` reconstruction presence, missing `<PP_GIPAW_ORBITAL>` cutoff attributes,
+         `ecutwfc` / `ecutrho` sufficiency vs UPF headers, and `nbnd` vs total valence electrons.
+      2. Spin-polarized (`nspin = 2`) bulk PAW `mixing_mode = 'local-TF'` singularity hazard.
+      3. Upstream `qe-gipaw` `efg.f90` `nspin = 2` factor-of-2 charge-density bug (`job = 'efg'`
+         must be evaluated on an `nspin = 1` SCF).
+      4. `qe-gipaw` `core_relax_r_max` (`5.0 Bohr = 2.646 A` default) sphere overlap with neighboring
+         magnetic cations on short-bond ligands (`d < r_max`).
+    """
+    jobs_norm = {str(j).strip().lower() for j in gipaw_jobs if str(j).strip()}
+    mix_low = str(mixing_mode).strip().lower()
+    nspin_i = int(nspin)
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if nspin_i == 2 and mix_low == "local-tf":
+        errors.append(
+            "unsafe_local_tf_magnetic_paw_mixing: `nspin = 2` with `mixing_mode = 'local-TF'` causes "
+            "`|\\tilde{\\rho}(r)|^{-1/3}` singularities and negative-density SCF sloshing at PAW semicore "
+            "nodes in bulk crystals; use `mixing_mode = 'plain'` (or `'TF'`)."
+        )
+
+    if nspin_i == 2 and "efg" in jobs_norm:
+        errors.append(
+            "qe_gipaw_efg_nspin2_bug: upstream `qe-gipaw` (`src/efg.f90`) adds `rho_s(:,1) + rho_s(:,2)` before "
+            "calling `get_rho_up_down`, corrupting `nspin = 2` EFG (`C_Q, nu_Q`) by ~2x. Run `gipaw.x (job='efg')` "
+            "on an `nspin = 1` SCF and reserve `nspin = 2` strictly for `job = 'hyperfine'`."
+        )
+
+    upf_reports: Dict[str, Dict[str, Any]] = {}
+    any_paw_or_us = False
+    max_req_wfc = 0.0
+    max_req_rho = 0.0
+    z_by_el: Dict[str, float] = {}
+    if upf_files:
+        for key, upf_src in upf_files.items():
+            rep = inspect_upf_pseudopotential(upf_src)
+            el_k = rep["element"] or _strip_element_symbol(key)
+            upf_reports[str(key)] = rep
+            any_paw_or_us = any_paw_or_us or rep["is_paw"] or rep["is_ultrasoft"]
+            max_req_wfc = max(max_req_wfc, float(rep["wfc_cutoff_ry"]))
+            max_req_rho = max(max_req_rho, float(rep["rho_cutoff_ry"]))
+            if rep["z_valence"] > 0.0:
+                z_by_el[el_k] = float(rep["z_valence"])
+                z_by_el[_strip_element_symbol(key)] = float(rep["z_valence"])
+            if jobs_norm and not rep["has_gipaw_reconstruction_data"]:
+                errors.append(
+                    f"upf_missing_gipaw_reconstruction ({key}): pseudopotential lacks `<PP_GIPAW>` reconstruction data required by `gipaw.x`."
+                )
+            for w_msg in rep["warnings"]:
+                if not w_msg.startswith("upf_missing_gipaw_reconstruction"):
+                    warnings.append(w_msg)
+
+    if max_req_wfc > 0.0 and float(ecutwfc_ry) + 1.0e-6 < max_req_wfc:
+        warnings.append(
+            f"insufficient_ecutwfc: `ecutwfc = {float(ecutwfc_ry):.1f} Ry` is below UPF suggested minimum `{max_req_wfc:.1f} Ry`."
+        )
+    if max_req_rho > 0.0 and float(ecutrho_ry) + 1.0e-6 < max_req_rho:
+        warnings.append(
+            f"insufficient_ecutrho: `ecutrho = {float(ecutrho_ry):.1f} Ry` is below UPF suggested minimum `{max_req_rho:.1f} Ry`."
+        )
+    if any_paw_or_us and float(ecutrho_ry) < 8.0 * float(ecutwfc_ry) - 1.0e-6:
+        warnings.append(
+            f"low_paw_ecutrho_ratio: `ecutrho / ecutwfc = {float(ecutrho_ry) / max(float(ecutwfc_ry), 1e-9):.2f}` < 8.0 "
+            "for PAW/USPP; use `ecutrho >= 8 * ecutwfc` to prevent PAW augmentation negative-charge artifacts."
+        )
+
+    total_electrons: float | None = None
+    min_occ_bands: int | None = None
+    rec_nbnd: int | None = None
+    if z_by_el and all(s.element in z_by_el for s in structure.sites):
+        total_electrons = float(sum(z_by_el[s.element] for s in structure.sites))
+        min_occ_bands = int(math.ceil(0.5 * total_electrons))
+        rec_nbnd = int(max(math.ceil(0.60 * total_electrons), min_occ_bands + max(4, len(structure.sites) // 2)))
+        if nbnd is not None:
+            if int(nbnd) < min_occ_bands:
+                errors.append(
+                    f"nbnd_below_occupied_electrons: `nbnd = {int(nbnd)}` cannot hold `{total_electrons:.1f}` valence electrons "
+                    f"(minimum `{min_occ_bands}`, recommended `{rec_nbnd}`)."
+                )
+            elif nspin_i == 2 and int(nbnd) < min_occ_bands + 3:
+                warnings.append(
+                    f"nbnd_insufficient_empty_states: `nbnd = {int(nbnd)}` leaves almost no empty bands above `{min_occ_bands}` "
+                    f"occupied states for `nspin = 2` metallic/magnetic smearing (recommended `nbnd >= {rec_nbnd}`)."
+                )
+
+    r_max_ang = float(core_relax_r_max_bohr) * BOHR_TO_ANGSTROM
+    mag_dists = _shortest_magnetic_neighbor_distances_angstrom(structure)
+    overlaps: List[Dict[str, Any]] = []
+    for s_idx, (mag_idx, d_ang) in sorted(mag_dists.items()):
+        if d_ang < r_max_ang:
+            s_cur = structure.sites[s_idx]
+            s_mag = structure.sites[mag_idx]
+            overlaps.append(
+                {
+                    "site_index": int(s_idx),
+                    "site_label": s_cur.label,
+                    "element": s_cur.element,
+                    "nearest_magnetic_site_index": int(mag_idx),
+                    "nearest_magnetic_label": s_mag.label,
+                    "distance_angstrom": float(d_ang),
+                    "distance_bohr": float(d_ang / BOHR_TO_ANGSTROM),
+                }
+            )
+    if overlaps and "hyperfine" in jobs_norm and bool(include_core_relax):
+        first_ov = overlaps[0]
+        warnings.append(
+            f"core_relax_neighbor_overlap: {len(overlaps)} site(s) (shortest: {first_ov['site_label']}–"
+            f"{first_ov['nearest_magnetic_label']} at {first_ov['distance_angstrom']:.3f} A = "
+            f"{first_ov['distance_bohr']:.2f} Bohr < core_relax_r_max = {float(core_relax_r_max_bohr):.2f} Bohr) "
+            "lie inside `qe-gipaw`'s radial core-polarization sphere, enclosing neighboring magnetic spin density! "
+            "Pass `include_core_relax=False` to `parse_qe_gipaw_output` or set `core_relax_method = 0` in `&INPUTGIPAW`."
+        )
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "total_valence_electrons": total_electrons,
+        "min_occupied_bands": min_occ_bands,
+        "recommended_nbnd": rec_nbnd,
+        "recommended_settings": {
+            "ecutwfc_ry": max(float(ecutwfc_ry), math.ceil(max_req_wfc)) if max_req_wfc > 0 else float(ecutwfc_ry),
+            "ecutrho_ry": max(
+                float(ecutrho_ry),
+                math.ceil(max_req_rho),
+                8.0 * (max(float(ecutwfc_ry), math.ceil(max_req_wfc)) if any_paw_or_us else 0.0),
+            ),
+            "mixing_mode": "plain" if nspin_i == 2 else str(mixing_mode),
+            "mixing_beta": 0.25 if nspin_i == 2 else 0.35,
+            "verbosity": "high" if nspin_i == 2 else "low",
+            "nbnd": rec_nbnd,
+            "include_core_relax": False if overlaps else bool(include_core_relax),
+        },
+        "short_bond_core_relax_overlaps": overlaps,
+        "upf_reports": upf_reports,
     }
 
 
@@ -1931,6 +2439,11 @@ def parse_qe_gipaw_output(
     num_magnetic_ions_in_cell: int = 1,
     include_core_relax: bool = True,
     spin_projection_factor: float = 1.0,
+    structure: CrystalStructure | None = None,
+    pw_nspin: int | None = None,
+    core_relax_r_max_bohr: float = 5.0,
+    site_quadrupole_barn_overrides: Mapping[int | str, float] | None = None,
+    strict_efg_nspin1: bool = False,
 ) -> Dict[str, Any]:
     """
     Parses official `qe-gipaw` Fortran stdout (`efg.f90`, `nmr_shift.f90`, `hyperfine.f90`,
@@ -1945,11 +2458,40 @@ def parse_qe_gipaw_output(
          neighboring ions!), and `spin_projection_factor` (e.g. from `lande_spin_projection_factor`)
          to project DFT spin moments onto `4f` `J`-multiplet moments,
       4. `g_tensor`: `Delta g - total` (or `Delta_g total (ppm)`) -> `g_e * I_3 + 10^-6 Delta_g`.
+
+    Deterministic post-flight safeguards (`result["warnings"]` and `strict_efg_nspin1`):
+      - Detects upstream `qe-gipaw` `efg.f90` `nspin = 2` ~2x bug (`SPIN  2` / `Atomic magnetic moment`
+        in `gipaw.out`, `<lsda>true</lsda>` in referenced `.save/data-file-schema.xml`, or `pw_nspin == 2`),
+        emitting `"qe_gipaw_efg_nspin2_bug: ..."` (or raising `SolverRefusalError` when `strict_efg_nspin1=True`).
+      - Audits `select_spin: s_maj=... s_min=... rho_diff=...` global sign flips (`s_maj == 2`) and
+        unnormalized `spin_den` (`|rho_diff| != 1.0 mu_B`).
+      - Flags short-bond `core-relax` neighbor overlap whenever `include_core_relax=True` and `structure`
+        places a magnetic ion within `core_relax_r_max_bohr` of a parsed hyperfine site.
     """
     txt = _read_text_or_path(text_or_path)
     lines = txt.splitlines()
     iso_map = dict(site_isotopes or {})
     g_map = dict(site_g_tensors or {})
+    q_overrides_raw = dict(site_quadrupole_barn_overrides or {})
+
+    def _resolve_q_override(at_idx: int, iso_or_el: str) -> float | None:
+        if at_idx in q_overrides_raw:
+            return float(q_overrides_raw[at_idx])
+        if str(at_idx) in q_overrides_raw:
+            return float(q_overrides_raw[str(at_idx)])
+        s_clean = str(iso_or_el).strip()
+        if s_clean in q_overrides_raw:
+            return float(q_overrides_raw[s_clean])
+        el_clean = _strip_element_symbol(s_clean)
+        if el_clean in q_overrides_raw:
+            return float(q_overrides_raw[el_clean])
+        try:
+            iso_resolved = default_nmr_isotope_for_element(s_clean).symbol
+            if iso_resolved in q_overrides_raw:
+                return float(q_overrides_raw[iso_resolved])
+        except KeyError:
+            pass
+        return None
 
     efg_sites: Dict[int, EFGSiteData] = {}
     shielding_sites: Dict[int, NMRShieldingSiteData] = {}
@@ -1957,6 +2499,7 @@ def parse_qe_gipaw_output(
     explicit_hf_atoms: set[int] = set()
     gipaw_dip_raw: Dict[int, Tuple[str, np.ndarray]] = {}
     gipaw_fc_raw: Dict[int, Tuple[str, float, str]] = {}
+    gipaw_fc_cols: Dict[int, Dict[str, float]] = {}
     last_hfi_unit = "MHz"
     epr_g_tensor: np.ndarray | None = None
 
@@ -2006,7 +2549,13 @@ def parse_qe_gipaw_output(
                         break
             if len(rows_v) == 3:
                 iso_sym = iso_map.get(at_i, el_s)
-                efg_sites[at_i] = EFGSiteData.from_efg_tensor(at_i, iso_sym, rows_v, unit=u_norm)
+                efg_sites[at_i] = EFGSiteData.from_efg_tensor(
+                    at_i,
+                    iso_sym,
+                    rows_v,
+                    unit=u_norm,
+                    quadrupole_barn_override=_resolve_q_override(at_i, iso_sym),
+                )
                 idx += 3
                 continue
 
@@ -2042,7 +2591,13 @@ def parse_qe_gipaw_output(
                         r1 = [float(t1[-3]), float(t1[-2]), float(t1[-1])]
                         r2 = [float(t2[-3]), float(t2[-2]), float(t2[-1])]
                     iso_sym = iso_map.get(at_i, el_s)
-                    efg_sites[at_i] = EFGSiteData.from_efg_tensor(at_i, iso_sym, [r0, r1, r2], unit="hartree_au")
+                    efg_sites[at_i] = EFGSiteData.from_efg_tensor(
+                        at_i,
+                        iso_sym,
+                        [r0, r1, r2],
+                        unit="hartree_au",
+                        quadrupole_barn_override=_resolve_q_override(at_i, iso_sym),
+                    )
                     idx += 3
                     continue
                 break
@@ -2146,6 +2701,13 @@ def parse_qe_gipaw_output(
                     at_i = int(m_fc_row.group(2)) - 1
                     cols = [float(x) for x in m_fc_row.group(3).split()]
                     if cols:
+                        if len(cols) >= 4:
+                            gipaw_fc_cols[at_i] = {
+                                "bare": float(cols[0]),
+                                "gipaw": float(cols[1]),
+                                "core_relax": float(cols[2]),
+                                "total": float(cols[3]),
+                            }
                         if (not include_core_relax) and len(cols) >= 4:
                             # Columns: [bare, GIPAW, core-relax, total] -> take valence bare + GIPAW only!
                             fc_pick = float(cols[0] + cols[1])
@@ -2272,17 +2834,100 @@ def parse_qe_gipaw_output(
 
     hyperfine_entries.sort(key=lambda h: int(h.nucleus_index))
 
+    # Deterministic post-flight audit checks on `qe-gipaw` stdout
+    gipaw_warnings: List[str] = []
+    select_spin_info: Dict[str, Any] | None = None
+    m_sel = re.findall(
+        r"select_spin\s*:\s*s_maj\s*=\s*(\d+)\s+s_min\s*=\s*(\d+)\s+rho_diff\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if m_sel:
+        s_maj_i, s_min_i, rho_d_s = m_sel[-1]
+        rho_diff_val = float(rho_d_s.replace("D", "e").replace("d", "e"))
+        sign_flipped = int(s_maj_i) == 2
+        select_spin_info = {
+            "s_maj": int(s_maj_i),
+            "s_min": int(s_min_i),
+            "rho_diff_muB": rho_diff_val,
+            "global_sign_flipped": sign_flipped,
+        }
+        if sign_flipped:
+            gipaw_warnings.append(
+                f"gipaw_select_spin_sign_flipped: `qe-gipaw` reported `s_maj=2, s_min=1` (`rho_diff = {rho_diff_val:.6f} mu_B < 0`), "
+                "multiplying all hyperfine tensors by `-1`; restore the sign when fitting against signed sublattice DFT moments."
+            )
+        if abs(abs(rho_diff_val) - 1.0) > 0.05:
+            gipaw_warnings.append(
+                f"gipaw_unnormalized_spin_density: `qe-gipaw` integrated `rho_diff = {rho_diff_val:.6f} mu_B/cell` (!= 1.0 mu_B) "
+                "and does NOT divide by `tot_magnetization`; normalize `A_MHz / (2 * gamma_n)` against converged per-site moments."
+            )
+
+    # Detect spin-polarized (`nspin = 2`) EFG runs affected by upstream `qe-gipaw` `src/efg.f90` ~2x bug
+    detected_nspin2 = bool(
+        (pw_nspin is not None and int(pw_nspin) == 2)
+        or bool(m_sel)
+        or bool(re.search(r"^\s*SPIN\s+2\s*$|Atomic\s+magnetic\s+moment\s+for\s+atom|\bnspin\s*=\s*2\b", txt, flags=re.MULTILINE | re.IGNORECASE))
+    )
+    if (not detected_nspin2) and efg_sites:
+        m_save = re.search(r"Reading\s+xml\s+data\s+from\s+directory\s*:\s*(\S+)", txt, flags=re.IGNORECASE)
+        if m_save:
+            schema_xml = pathlib.Path(m_save.group(1).strip()) / "data-file-schema.xml"
+            if schema_xml.is_file():
+                try:
+                    xml_head = schema_xml.read_text(encoding="utf-8", errors="ignore")[:32768]
+                    if re.search(r"<lsda>\s*true\s*</lsda>", xml_head, flags=re.IGNORECASE):
+                        detected_nspin2 = True
+                except OSError:
+                    pass
+
+    if efg_sites and detected_nspin2:
+        efg_bug_msg = (
+            "qe_gipaw_efg_nspin2_bug: EFG output was generated from a spin-polarized (`nspin = 2`) SCF state! "
+            "Upstream `qe-gipaw` (`src/efg.f90`) adds `rho_s(:,1) + rho_s(:,2)` before calling `get_rho_up_down`, "
+            "corrupting `nspin = 2` EFG (`C_Q, nu_Q`) by ~2x. Re-run `gipaw.x (job='efg')` on an `nspin = 1` SCF."
+        )
+        if strict_efg_nspin1:
+            raise SolverRefusalError(
+                efg_bug_msg,
+                {"solver": "parse_qe_gipaw_output(strict_efg_nspin1=True)", "eligible": False, "reason": "qe_gipaw_efg_nspin2_bug"},
+            )
+        gipaw_warnings.append(efg_bug_msg)
+
+    # Detect short-bond `core-relax` (`r_max` sphere) neighbor spin-density overlap when `include_core_relax=True`
+    if include_core_relax and gipaw_fc_cols and structure is not None:
+        r_max_ang = float(core_relax_r_max_bohr) * BOHR_TO_ANGSTROM
+        mag_dists = _shortest_magnetic_neighbor_distances_angstrom(structure)
+        ov_sites = [
+            (at_i, mag_dists[at_i][1])
+            for at_i in sorted(gipaw_fc_cols.keys())
+            if at_i in mag_dists
+            and mag_dists[at_i][1] < r_max_ang
+            and abs(gipaw_fc_cols[at_i]["core_relax"]) > 1.0e-9
+        ]
+        if ov_sites:
+            s0_i, d0_a = ov_sites[0]
+            gipaw_warnings.append(
+                f"core_relax_neighbor_overlap: {len(ov_sites)} hyperfine site(s) (e.g. site {s0_i} at {d0_a:.3f} A < "
+                f"{r_max_ang:.3f} A = {float(core_relax_r_max_bohr):.2f} Bohr) include non-zero `core-relax` columns inside a "
+                "sphere overlapping neighboring magnetic ions; re-parse with `include_core_relax=False`."
+            )
+
     return {
         "efg_sites": efg_sites,
         "shielding_sites": shielding_sites,
         "hyperfine_entries": hyperfine_entries,
         "epr_g_tensor": epr_g_tensor,
+        "warnings": gipaw_warnings,
         "meta": {
             "total_spin_S_per_magnetic_ion": float(total_spin_S_per_magnetic_ion),
             "num_magnetic_ions_in_cell": int(num_magnetic_ions_in_cell),
             "hyperfine_output_unit": last_hfi_unit,
             "include_core_relax": bool(include_core_relax),
             "spin_projection_factor": float(spin_projection_factor),
+            "detected_nspin2": bool(detected_nspin2),
+            "select_spin": select_spin_info,
+            "fermi_contact_columns": gipaw_fc_cols,
         },
     }
 
