@@ -128,6 +128,13 @@
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
     .card h3 { margin: 0 0 4px; font-size: 14.2px; color: var(--accent); }
     .card p { margin: 0 0 10px; font-size: 12.2px; color: var(--muted); }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
     canvas { width: 100%; height: 315px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
     table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
     th, td {
@@ -185,44 +192,38 @@
     </div>
 
     <div class="eq-header">
-      <h1>Generalized Topological Thermal Hall (Majorana / Magnon / Triplon) &amp; YbCl₃ Quasi-2D Magnon BEC-QCP Explorer</h1>
-      <p>Symplectic bosonic <code>c₂(ρ)</code> Berry-curvature thermal Hall across Kagome+DM, tilted high-field <code>α-RuCl₃</code>, and <code>SrCu₂(BO₃)₂</code> bond-operator triplons + open-cluster Qin–Niu–Shi <code>+2 M_E^z / T</code> Ward audit (<code>equipoise.thermal_hall</code>), paired with <code>YbCl₃</code> quasi-2D honeycomb magnon BEC quantum criticality (<code>equipoise.bec_qcp</code>).</p>
+      <h1>Thermal Hall Effect of Majoranas, Magnons and Triplons &amp; the Field-Induced Quantum Critical Point of YbCl₃</h1>
+      <p>Two physics questions. (1) How does the thermal Hall conductance of a Kitaev spin liquid differ from that of ordered magnets and dimer magnets? (2) What happens in the honeycomb magnet YbCl₃ as the field approaches saturation at <code>H_s = 5.93 T</code>? Each panel states under the figure which model and which calculation produced it; the table below collects them.</p>
     </div>
 
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Symplectic c₂(ρ) Colpa Wilson-Loop Hall + 2D Log T-Matrix Bogoliubov–Popov BEC-QCP</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Microscopic Hamiltonians &amp; Approximation Tiers</div>
-          <strong>Distinct Carrier Tiers</strong>: Chiral Kitaev <code>H_K + H_κ</code> (<em>exact solvable vortex-free Majorana sector</em>, <code>±1/2</code>), Kagome FM+DM &amp; <code>14 T</code> tilted <code>α-RuCl₃</code> <code>J-K-Γ-J₃</code> (<em>harmonic 1/S LSWT ordered / field-polarized magnons</em> — distinct from low-field Kitaev QSL Majoranas), and <code>SrCu₂(BO₃)₂</code> (<em>harmonic dimer-singlet bond-operator triplons</em>).
-          <strong><code>YbCl₃</code> BEC-QCP</strong>: Stage 1–2 <code>Yb³⁺</code> (<code>⁴F_{7/2}</code>, <code>Δ₁ = 20.94 meV</code>) → honeycomb <code>S_eff = 1/2</code> AFM (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, <code>J_⊥/J = 2×10⁻⁵</code>; <code>H_s = 5.93 T</code> for <code>H ∥ a</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Symplectic Nambu, SU(4) Dimer &amp; Conserved U(1) Bases</div>
-          <strong>Magnon / Triplon BdG</strong>: Bloch-periodic intracell gauge <code>|ψ̃_ν(q)⟩ = P_τ(q) T_{:,ν}(q)</code> on <code>2M×2M</code> (LSWT) and <code>12×12</code> (2-dimer × 3-flavor self-consistent <code>SU(4)</code> triplon) Nambu spaces on half-shifted Monkhorst–Pack meshes.
-          <strong>Many-Body Audits</strong>: Full <code>2^P</code> Lehmann eigenbasis for open-cluster <code>J_E = (i/ℏ)[H, ∑ r_i h_i]</code> (<code>P ≤ 10</code>) and exact conserved-<code>U(1)_{Sz}</code> sectors on <code>3×2</code> honeycomb (<code>P = 12, dim = 4096</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Non-Abelian Wilson-Loop Frame &amp; 2D T-Matrix EOS</div>
-          <strong>4-Corner Cayley Wilson Loop</strong>: Evaluates symplectic non-Abelian Berry curvature <code>Φ_g = 2 arctan[−i(I − Ŵ_g)(I + Ŵ_g)⁻¹]</code> (<code>C = I</code> physical spin frame), guaranteeing <code>&lt; 10⁻¹⁵</code> <code>B → −B</code> antisymmetry and <code>∑ C_ν = 0</code> across glide/Dirac stickings.
-          <strong>2D Log T-Matrix + C¹ HFP</strong>: Bethe–Salpeter ladder vertex <code>U_eff(ℰ) = [U_bare⁻¹ + Π_2D(ℰ)]⁻¹ → 0⁺</code> inside a single <code>C¹</code> Bogoliubov–Popov grand potential <code>Ω(T, H)</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Guardrails &amp; Machine-Precision Identities</div>
-          <strong>Thermal Hall Guardrails</strong>: Refuses unstable/gapless modes, <code>J'/J ≥ 0.675</code>, triplon BEC gap closure, and periodic-torus <code>M_E^z</code>; certifies <code>3×3</code> exact 1-magnon parity (<code>&lt; 10⁻¹³</code>), random <code>U(1)^M</code> gauge invariance (<code>&lt; 10⁻¹⁴</code>), and 0D Ward cancellation (<code>3.5×10⁻¹⁷</code>).
-          <strong>BEC-QCP Guardrails</strong>: Distinguishes strict-2D Mermin–Wagner <code>T_c^{3D} ≡ 0</code> (with 2D BKT crossover <code>T_BKT &gt; 0</code>) from <code>J_⊥ &gt; 0</code> 3D BEC, flags quantitative dilute Bose-gas window <code>H ≥ 0.65 H_s ≈ 3.85 T</code>, and satisfies Maxwell to <code>3.2×10⁻¹²</code>.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · Kitaev curve</td><td>Kitaev honeycomb model with the three-spin term <code>κ</code> (chiral spin liquid)</td><td>Free Majorana fermions in the flux-free sector, band Chern number in momentum space</td><td>Exact for this model</td></tr>
+          <tr><td>1 · Kagome and α-RuCl₃ curves, Berry-flux maps</td><td>Kagome ferromagnet with DM interaction; <code>J-K-Γ-J₃</code> model of α-RuCl₃ polarized by a tilted 14 T field</td><td>Linear spin-wave theory; magnon Berry curvature integrated over the Brillouin zone</td><td>Approximate: non-interacting magnons</td></tr>
+          <tr><td>1 · SrCu₂(BO₃)₂ curve and field sweep</td><td>Shastry–Sutherland dimer model with DM interaction</td><td>Bond-operator theory; triplon Berry curvature</td><td>Approximate: non-interacting triplons</td></tr>
+          <tr><td>2 · both panels</td><td>Kagome ferromagnet with DM, 6-site open cluster</td><td>Exact diagonalization of all 64 states; Kubo formula for the energy current plus the energy-magnetization term</td><td>Exact for the cluster; a 6-site cluster with level broadening <code>η</code> is a consistency check, not a bulk prediction</td></tr>
+          <tr><td>3 · both panels; 4 · solid lines, NMR</td><td>YbCl₃ as a spin-1/2 honeycomb antiferromagnet (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, weak interlayer <code>J_⊥/J = 2×10⁻⁵</code>)</td><td>Magnons near saturation treated as a dilute two-dimensional Bose gas with a T-matrix interaction</td><td>Approximate: quantitative only for <code>H ≥ 0.65 H_s ≈ 3.85 T</code></td></tr>
+          <tr><td>4 · circles in M(H)</td><td>Same spin model on a 12-site periodic honeycomb cluster</td><td>Exact diagonalization of the full spectrum, block-diagonal in total <code>S^z</code></td><td>Exact for the cluster; finite-size effects remain</td></tr>
+          <tr><td>4 · magnon dispersion</td><td>Same spin model above saturation</td><td>One-magnon states of the fully polarized state</td><td>Exact for <code>H ≥ H_s</code></td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">Thermal Hall: <code>κ_xy</code> is odd under field reversal and the band Chern numbers sum to zero to rounding; the spin-wave result agrees with the exact one-magnon spectrum of a 3×3 cluster; on an isolated cluster the Kubo term and the energy-magnetization term cancel (residual <code>3.5×10⁻¹⁷</code>). The calculation refuses unstable or gapless spin-wave spectra and the Shastry–Sutherland model beyond <code>J'/J = 0.675</code>. YbCl₃: the Maxwell relation <code>(∂M/∂T)_H = (∂S/∂H)_T</code> holds to <code>3.2×10⁻¹²</code>; a strictly two-dimensional system has no long-range order at <code>T &gt; 0</code>, so the ordering dome exists only with <code>J_⊥ &gt; 0</code>. Code: <code>equipoise.thermal_hall</code>, <code>equipoise.bec_qcp</code>.</p>
+        </details>
       </div>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Topological Thermal Hall (Majorana vs Magnon vs Triplon)</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Open-Cluster Lehmann Kubo + Qin–Niu–Shi 2M_E^z/T Audit</button>
-      <button class="tab-btn" onclick="setTab(2)">3. YbCl₃ Quasi-2D Magnon BEC-QCP Fan &amp; 2D Log T-Matrix</button>
-      <button class="tab-btn" onclick="setTab(3)">4. YbCl₃ M(H) vs U(1) ED, INS Gap Closing &amp; ³⁵Cl NMR 1/T₁</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. Thermal Hall: Majorana vs magnon vs triplon</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Finite-cluster check of the thermal Hall formula</button>
+      <button class="tab-btn" onclick="setTab(2)">3. YbCl₃ near saturation: critical fan and ordering dome</button>
+      <button class="tab-btn" onclick="setTab(3)">4. YbCl₃: magnetization, magnon gap and NMR 1/T₁</button>
     </div>
 
     <!-- TAB 0 -->
@@ -234,19 +235,19 @@
             <option value="-1">Time-Reversed (−κ / −B / −D_z → Exact −κ_xy)</option>
           </select>
         </label>
-        <label>Right-Panel Diagnostic:
+        <label>Right panel:
           <select id="sel-hall-right" onchange="renderTab0()">
-            <option value="ss_dome">SrCu₂(BO₃)₂ Field-Tunable Triplon Chern Dome κ_xy(B_z) at 15 K</option>
-            <option value="kag_flux">Kagome FM+DM Lowest-Band Berry Flux Φ₀(q)/2π (C₀ = +1)</option>
-            <option value="ru_flux">Tilted α-RuCl₃ (14 T) Lowest-Band Berry Flux Φ₀(q)/2π (C₀ = −1)</option>
+            <option value="ss_dome">SrCu₂(BO₃)₂: κ_xy versus field at 15 K</option>
+            <option value="kag_flux">Kagome ferromagnet with DM: Berry flux map of the lowest magnon band</option>
+            <option value="ru_flux">α-RuCl₃ at 14 T: Berry flux map of the lowest magnon band</option>
           </select>
         </label>
       </div>
       <div class="kpi-row" id="kpi-hall"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Dimensionless 2D Thermal Hall Conductance (κ_xy / T) / (κ₀ / T)</h3>
-          <p>Contrast low-T half-quantized Chiral Kitaev Majorana plateau (<code>±0.5</code>, exact vortex-free sector) against thermally activated bosonic <code>c₂(n_B)</code> peaks (<code>1/S</code> LSWT ordered/polarized magnons &amp; dimer-singlet bond-operator triplons; <code>14 T</code> <code>α-RuCl₃</code> curve shows field-polarized magnons, not low-field QSL Majoranas).</p>
+          <h3>Thermal Hall conductance κ_xy / T versus temperature (units of κ₀ / T)</h3>
+          <p>The Kitaev spin liquid shows a half-quantized plateau (<code>±1/2</code>) as <code>T → 0</code>, carried by a chiral Majorana edge mode. Magnons and triplons are bosons: their Hall signal vanishes as <code>T → 0</code> and peaks when the topological bands become thermally populated. The α-RuCl₃ curve is for the field-polarized state at 14 T, not the low-field spin-liquid regime.</p>
           <canvas id="cv-hall-curves" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Chiral Kitaev Majorana (C = ±1 → ∓1/2)</span>
@@ -254,11 +255,13 @@
             <span><i class="sw" style="background:#fbbf24"></i>Tilted α-RuCl₃ 14 T Magnon (C = −1,+1)</span>
             <span><i class="sw" style="background:#a78bfa"></i>SrCu₂(BO₃)₂ 1.4 T Triplon ×10 (C_comp = +2,0,−2)</span>
           </div>
+          <div class="method"><b>Model</b> four different models, one per curve. <b>Method</b> Kitaev: free Majoranas. Kagome, α-RuCl₃: linear spin-wave theory. SrCu₂(BO₃)₂: bond-operator triplons. <b>Status</b> Kitaev exact; the others neglect magnon / triplon interactions. <b>Code</b> <code>thermal_hall.compare_thermal_hall_mechanisms</code></div>
         </div>
         <div class="card">
-          <h3 id="title-hall-right">SrCu₂(BO₃)₂ Field-Swept Triplon Thermal Hall &amp; Topological Transition</h3>
-          <p id="desc-hall-right">Composite 2-band Chern numbers jump from <code>C_comp = (+2, 0, −2)</code> to <code>(0, 0, 0)</code> across the spin-1 Dirac-cone closing field <code>|B_c| ≈ 2.5 T</code>, while <code>κ_xy(B_z = 0) ≡ 0</code>.</p>
+          <h3 id="title-hall-right">SrCu₂(BO₃)₂: thermal Hall conductance versus field at 15 K</h3>
+          <p id="desc-hall-right"></p>
           <canvas id="cv-hall-right" width="580" height="315"></canvas>
+          <div class="method" id="meth-hall-right"></div>
         </div>
       </div>
     </div>
@@ -277,19 +280,21 @@
       <div class="kpi-row" id="kpi-kubo"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Bare Open-Cluster Kubo vs Circulating Energy Magnetization +2 M_E^z / T</h3>
-          <p>On any isolated open 0D cluster (<code>P = 6</code> Kagome FM+DM flake, <code>dim = 64</code>), <code>J_E = (i/ℏ)[H, P_E]</code> enforces the exact Ward cancellation <code>κ_xy^Kubo(η→0⁺) + 2 M_E^z/T ≡ 0</code>.</p>
+          <h3>Two contributions to the thermal Hall response of an isolated cluster</h3>
+          <p>The Kubo formula alone does not give the transport thermal Hall conductance: equilibrium energy currents circulating at the edge must be subtracted through the energy magnetization <code>M_E^z</code>. On an isolated cluster no heat can flow through, so the two terms must cancel exactly: <code>κ_xy^Kubo(η→0⁺) + 2 M_E^z / T = 0</code>.</p>
           <canvas id="cv-kubo-ward" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#fb7185"></i>Bare Kubo (η → 0⁺)</span>
             <span><i class="sw" style="background:#2dd4bf"></i>+2 M_E^z(T) / T (Equilibrium Edge Circulation)</span>
             <span><i class="sw" style="background:#fbbf24"></i>Broadened Bare Kubo (η &gt; 0)</span>
           </div>
+          <div class="method"><b>Model</b> kagome ferromagnet with DM, 6-site open cluster. <b>Method</b> exact diagonalization of all 64 states; Kubo formula for the energy current. <b>Status</b> exact for the cluster. <b>Code</b> <code>thermal_hall.compute_open_cluster_kubo_thermal_hall</code></div>
         </div>
         <div class="card">
-          <h3>Qin–Niu–Shi Corrected Finite-η Diagnostic κ_xy^tr(T; η) = κ_xy^Kubo(η) + 2 M_E^z / T</h3>
-          <p>Tagged <code>open_cluster_finite_eta_diagnostic_only</code>: reproduces the negative bulk Kagome FM+DM Hall sign without claiming thermodynamic-limit plateau quantization.</p>
+          <h3>Sum of the two terms with level broadening η</h3>
+          <p>With a finite broadening <code>η</code> the cancellation is incomplete and a net signal <code>κ_xy^Kubo(η) + 2 M_E^z / T</code> appears. Its sign agrees with the bulk kagome result of tab 1, but its size depends on <code>η</code>: this is a check of the formula on a small cluster, not a prediction for the bulk.</p>
           <canvas id="cv-kubo-corr" width="580" height="315"></canvas>
+          <div class="method"><b>Model</b> same 6-site cluster. <b>Method</b> same exact diagonalization, Lorentzian broadening <code>η</code> chosen above. <b>Status</b> diagnostic only; depends on <code>η</code> and cluster size. <b>Code</b> <code>thermal_hall.compute_open_cluster_kubo_thermal_hall</code></div>
         </div>
       </div>
     </div>
@@ -308,13 +313,14 @@
       <div class="kpi-row" id="kpi-bec"></div>
       <div class="grid-2">
         <div class="card">
-          <h3 id="title-bec-map">YbCl₃ (H, T) Quantum Critical Fan, J_⊥ BEC Dome T_c(H) &amp; Maxwell Entropy Ridge</h3>
-          <p>White solid curve: <code>J_⊥/J = 2×10⁻⁵</code> 3D BEC dome <code>T_c(H)</code> terminating at <code>H_s = 5.93 T</code> (<code>H ∥ a</code>; strict 2D <code>J_⊥ = 0</code> has <code>T_c^{3D} ≡ 0</code> with 2D BKT quasi-condensate <code>T_BKT &gt; 0</code>). Quantitative dilute Bose-gas regime: <code>H ≥ 0.65 H_s ≈ 3.85 T</code>. Dashed amber: Maxwell ridge <code>(∂M/∂T)_H = 0</code>.</p>
+          <h3 id="title-bec-map">YbCl₃ field–temperature map near saturation</h3>
+          <p>Below the saturation field <code>H_s = 5.93 T</code> (<code>H ∥ a</code>) the magnons condense and the magnet orders; above it the spins are polarized and gapped. White curve: ordering temperature <code>T_c(H)</code>, which exists only because of the weak interlayer coupling (a strictly two-dimensional layer has no long-range order at <code>T &gt; 0</code>). Dashed amber: line where <code>(∂M/∂T)_H = 0</code>, the entropy ridge of the quantum critical fan.</p>
           <canvas id="cv-bec-heatmap" width="580" height="315"></canvas>
+          <div class="method"><b>Model</b> YbCl₃ spin-1/2 honeycomb antiferromagnet, <code>J_⊥/J = 2×10⁻⁵</code>. <b>Method</b> dilute Bose gas of magnons with a two-dimensional T-matrix interaction. <b>Status</b> approximate; quantitative for <code>H ≥ 0.65 H_s ≈ 3.85 T</code>. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code></div>
         </div>
         <div class="card">
-          <h3>2D Bethe–Salpeter Logarithmic T-Matrix Repulsion Suppression U_eff(T, H) / U_bare</h3>
-          <p>At upper critical dimension <code>d = 2, z = 2</code>, ladder scattering suppresses effective boson repulsion as <code>U_eff / U_bare ~ 1 / ln(Λ / max(k_B T, |μ|)) → 0⁺</code> toward <code>H_s = 5.93 T</code>.</p>
+          <h3>Effective magnon–magnon repulsion U_eff / U_bare near H_s</h3>
+          <p>In two dimensions repeated scattering weakens the repulsion between dilute magnons logarithmically, <code>U_eff / U_bare ~ 1 / ln(Λ / max(k_B T, |μ|))</code>, so it vanishes on approaching <code>H_s</code> at low temperature. This is why the critical behaviour carries logarithmic corrections.</p>
           <canvas id="cv-bec-tmatrix" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>T = 0.06 K</span>
@@ -322,6 +328,7 @@
             <span><i class="sw" style="background:#fbbf24"></i>T = 0.56 K</span>
             <span><i class="sw" style="background:#fb7185"></i>T = 1.10 K</span>
           </div>
+          <div class="method"><b>Model</b> same Bose-gas description of YbCl₃. <b>Method</b> sum of ladder diagrams for two-magnon scattering in two dimensions. <b>Status</b> approximate (dilute limit). <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code></div>
         </div>
       </div>
     </div>
@@ -329,28 +336,30 @@
     <!-- TAB 3 -->
     <div class="tab-pane" id="pane-3">
       <div class="controls">
-        <label>Right-Panel Experimental Probe:
+        <label>Right panel:
           <select id="sel-bec-probe" onchange="renderTab3()">
-            <option value="nmr_t1">³⁵Cl NMR Relaxation Rate 1 / T₁(T, H) [s⁻¹] (Critical Fan vs Activated Gap)</option>
-            <option value="ins_disp">Exact H ≥ H_s Magnon Dispersion ω_±(q; H) along Γ → K → M → Γ (z = 2 Closing)</option>
+            <option value="nmr_t1">³⁵Cl NMR relaxation rate 1 / T₁(T, H)</option>
+            <option value="ins_disp">Magnon dispersion above saturation (what neutron scattering sees)</option>
           </select>
         </label>
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>Magnetization M(H) [μ_B / Yb]: Quasi-2D Bose Gas vs Exact P = 12 U(1)_Sz Honeycomb ED</h3>
-          <p>Solid curves: thermodynamic-limit 2D T-matrix HFP Bose gas. Circles: exact full-spectrum 12-site (<code>3×2, dim = 4096</code>) conserved-<code>U(1)_{Sz}</code> honeycomb ED (matching <code>H_s = 5.929 T</code>).</p>
+          <h3>Magnetization M(H) of YbCl₃ [μ_B / Yb]</h3>
+          <p>Magnetization rises to saturation at <code>H_s</code>; temperature rounds the approach. Two independent calculations are compared: the Bose-gas theory for the infinite system (lines) and a small cluster solved exactly (circles). Both give the same saturation field, <code>5.93 T</code>.</p>
           <canvas id="cv-bec-mh" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>T = 0.50 K (q2D line / ED12 dots)</span>
             <span><i class="sw" style="background:#fbbf24"></i>T = 1.10 K (q2D line / ED12 dots)</span>
             <span><i class="sw" style="background:#fb7185"></i>T = 2.20 K (q2D line / ED12 dots)</span>
           </div>
+          <div class="method"><b>Model</b> YbCl₃ spin-1/2 honeycomb antiferromagnet. <b>Method</b> lines: dilute Bose gas of magnons (infinite system). Circles: exact diagonalization of a 12-site periodic cluster (4096 states, blocks of fixed total <code>S^z</code>). <b>Status</b> lines approximate; circles exact for the cluster, with finite-size effects. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel, bec_qcp.exact_honeycomb_cluster_thermodynamics</code></div>
         </div>
         <div class="card">
-          <h3 id="title-bec-probe">³⁵Cl NMR Two-Magnon Raman Relaxation 1 / T₁(T, H) Across H_s = 5.93 T</h3>
-          <p id="desc-bec-probe">Critical peak tracks <code>T_c(H)</code> &amp; the <code>H_s = 5.93 T</code> QCP fan, crossing over into exponential gap activation <code>∝ T exp(−g_a μ_B (H − H_s)/k_B T)</code> for <code>H &gt; H_s</code>.</p>
+          <h3 id="title-bec-probe">³⁵Cl NMR relaxation rate 1 / T₁ across H_s</h3>
+          <p id="desc-bec-probe"></p>
           <canvas id="cv-bec-probe" width="580" height="315"></canvas>
+          <div class="method" id="meth-bec-probe"></div>
         </div>
       </div>
     </div>
@@ -467,8 +476,9 @@
 
       const c2 = setupCanvas("cv-hall-right");
       if (modeR === "ss_dome") {
-        document.getElementById("title-hall-right").textContent = "SrCu₂(BO₃)₂ Field-Swept Triplon Thermal Hall & Topological Transition (T = 15 K)";
-        document.getElementById("desc-hall-right").innerHTML = "Exact oddness <code>κ_xy(−B_z) = −κ_xy(+B_z)</code>, <code>κ_xy(0) = 0</code>, and topological drop from <code>C_comp = (±2, 0, ∓2)</code> to <code>(0, 0, 0)</code> across the spin-1 Dirac cone closing.";
+        document.getElementById("title-hall-right").textContent = "SrCu₂(BO₃)₂: thermal Hall conductance versus field at 15 K";
+        document.getElementById("desc-hall-right").innerHTML = "The signal is odd in field and vanishes at <code>B_z = 0</code>. Near <code>|B_c| ≈ 2.5 T</code> the triplon bands touch and their Chern numbers change from <code>(±2, 0, ∓2)</code> to <code>(0, 0, 0)</code>: the bands become topologically trivial.";
+        document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> Shastry–Sutherland dimer model with DM interaction. <b>Method</b> bond-operator theory; Chern numbers of the triplon bands. <b>Status</b> approximate (non-interacting triplons). <b>Code</b> <code>thermal_hall.ShastrySutherlandTriplonThermalHall</code>';
         const bs = H.ss_bz_scan_T;
         const ys = H.ss_bz_kxy_15K.map(v => v * 1e3);
         const ym = Math.max(...ys.map(Math.abs)) * 1.18;
@@ -485,9 +495,10 @@
         const grid = (modeR === "kag_flux" ? H.kagome_flux_band0 : H.rucl3_flux_band0);
         const nk = grid.length;
         document.getElementById("title-hall-right").textContent = modeR === "kag_flux"
-          ? "Kagome FM+DM Lowest-Band Plaquette Berry Flux Φ₀(q)/2π (Sum C₀ = " + (sgn > 0 ? "+1" : "−1") + ")"
-          : "Tilted α-RuCl₃ (14 T) Lowest-Band Plaquette Berry Flux Φ₀(q)/2π (Sum C₀ = " + (sgn > 0 ? "−1" : "+1") + ")";
-        document.getElementById("desc-hall-right").innerHTML = "4-corner-symmetrized symplectic Colpa Wilson loop over the Monkhorst–Pack 2D Brillouin zone (<code>q = f₁ b₁ + f₂ b₂</code>).";
+          ? "Kagome ferromagnet with DM: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "+1" : "−1") + ")"
+          : "α-RuCl₃ at 14 T: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "−1" : "+1") + ")";
+        document.getElementById("desc-hall-right").innerHTML = "Where in the Brillouin zone the lowest magnon band acquires its Berry curvature (axes: <code>q = f₁ b₁ + f₂ b₂</code>). The total over the zone is the band Chern number that sets the sign of the thermal Hall signal.";
+        document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> spin-wave Hamiltonian of the ordered / polarized state. <b>Method</b> Berry flux of the lowest magnon band on each plaquette of a discretized Brillouin zone; the sum over plaquettes is the Chern number. <b>Status</b> approximate (linear spin-wave theory). <b>Code</b> <code>thermal_hall.compute_magnon_thermal_hall</code>';
         let vmax = 1e-9;
         for (let i = 0; i < nk; i++) for (let j = 0; j < nk; j++) vmax = Math.max(vmax, Math.abs(grid[i][j]));
         const pw = (c2.w - pad.l - pad.r) / nk, ph = (c2.h - pad.t - pad.b) / nk;
@@ -618,8 +629,9 @@
 
       const c2 = setupCanvas("cv-bec-probe");
       if (probe === "nmr_t1") {
-        document.getElementById("title-bec-probe").textContent = "³⁵Cl NMR Two-Magnon Raman Relaxation log₁₀(1 / T₁ [s⁻¹]) Across H_s = 5.93 T";
-        document.getElementById("desc-bec-probe").innerHTML = "Sharp quantum critical peak at <code>H_s = 5.93 T</code> &amp; <code>T_c(H)</code> crossing over into exponential gap activation <code>∝ T exp(−Δ(H)/k_B T)</code> for <code>H &gt; H_s</code>.";
+        document.getElementById("title-bec-probe").textContent = "³⁵Cl NMR relaxation rate log₁₀(1 / T₁ [s⁻¹]) across H_s = 5.93 T";
+        document.getElementById("desc-bec-probe").innerHTML = "The relaxation rate peaks at the quantum critical point and along <code>T_c(H)</code>, where low-energy magnons are most abundant. Above <code>H_s</code> a gap opens and the rate falls off as <code>∝ T exp(−Δ(H)/k_B T)</code>.";
+        document.getElementById("meth-bec-probe").innerHTML = '<b>Model</b> same Bose-gas description of YbCl₃. <b>Method</b> relaxation by scattering of a thermal magnon off the nucleus (two-magnon Raman process). <b>Status</b> approximate (dilute limit). <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code>';
         drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, hmax, -3.5, 3.2, "Magnetic Field H ∥ a (T)", "log₁₀(1 / T₁ [s⁻¹])");
         const tIdxs = [2, 6, 12, 21], pCols = ["#38bdf8", "#2dd4bf", "#fbbf24", "#fb7185"];
         tIdxs.forEach((it, k) => {
@@ -627,8 +639,9 @@
           plotLine(c2.ctx, B.fields_T, ys, pad, c2.w, c2.h, hmin, hmax, -3.5, 3.2, pCols[k], 2.2);
         });
       } else {
-        document.getElementById("title-bec-probe").textContent = "Exact H ≥ H_s Magnon Dispersion ω_±(q; H) [meV] Along Γ → K → M → Γ";
-        document.getElementById("desc-bec-probe").innerHTML = "Exact parabolic <code>z = 2</code> acoustic gap closing <code>Δ(H) = g_a μ_B (H − H_s) → 0</code> at <code>Γ</code> as <code>H → 5.93 T⁺</code> (solid: acoustic <code>ω_−</code>; dashed: optical <code>ω_+</code>).";
+        document.getElementById("title-bec-probe").textContent = "Magnon dispersion ω_±(q; H) [meV] above saturation, along Γ → K → M → Γ";
+        document.getElementById("desc-bec-probe").innerHTML = "Above <code>H_s</code> the magnon gap at <code>Γ</code> is <code>Δ(H) = g_a μ_B (H − H_s)</code>; it closes with a parabolic band bottom as <code>H → H_s</code>, which is what inelastic neutron scattering would see (solid: lower branch <code>ω_−</code>; dashed: upper branch <code>ω_+</code>).";
+        document.getElementById("meth-bec-probe").innerHTML = '<b>Model</b> YbCl₃ spin model above saturation. <b>Method</b> one-magnon states of the fully polarized state. <b>Status</b> exact for <code>H ≥ H_s</code>. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code>';
         const keys = Object.keys(B.disp_by_H);
         const nq = B.disp_by_H[keys[0]].acoustic_meV.length;
         const xs = Array.from({ length: nq }, (_, i) => i / (nq - 1));
