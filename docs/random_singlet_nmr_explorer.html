@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Quenched Disorder, SDRG Random-Singlet State &amp; Inhomogeneous NMR / Stretched-T₁ Explorer</title>
+  <title>Equipoise — Disorder, Random Singlets and NMR</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -131,6 +131,13 @@
     canvas { width: 100%; height: 315px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
     .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
     .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
   <script>
     (function() {
@@ -180,44 +187,34 @@
     </div>
 
     <div class="eq-header">
-      <h1>Quenched Bond Disorder, Strong-Disorder RG Random-Singlet State &amp; Inhomogeneous NMR / Stretched-T₁ Explorer</h1>
-      <p>Dasgupta–Ma–Fisher Strong-Disorder RG (<code>ln(Ω₀/Ω) ~ √r</code> infinite-randomness tunneling) + exact conserved-<code>U(1)_{Sz}</code> quenched-disorder frustrated spin ensembles, exposing the experimental <code>K_peak(T) ≠ ⟨K⟩(T)</code> Knight-shift trap and stretched-exponential <code>1/T₁*</code> relaxation (<code>equipoise.disorder</code>).</p>
+      <h1>Quantum Magnets with Random Couplings: Random Singlets and What NMR Sees</h1>
+      <p>When exchange couplings vary from bond to bond, spins pair into singlets over a wide range of length and energy scales. This page shows how that state forms in one dimension, what it does to the susceptibility and specific heat, and why NMR line shapes and relaxation curves of disordered magnets cannot be read like those of clean ones. Each panel states under the figure which model and which calculation produced it.</p>
     </div>
 
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Log-Variable Dasgupta–Ma–Fisher SDRG + Exact Conserved-U(1)_Sz Lehmann NMR &amp; Stretched T₁</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Disordered Microscopic Hamiltonians</div>
-          <strong>1D Random-Bond XXZ Chain</strong>: <code>H = ∑_b [J_b^⊥(S_u^x S_v^x + S_u^y S_v^y) + J_b^z S_u^z S_v^z]</code> (<code>0 ≤ Δ ≤ 1</code>, <code>L ≤ 4000</code>, box / singular <code>P(J) ∝ J^{−1+1/δ}</code> / log-uniform / bimodal).
-          <strong>2D Frustrated Ensembles</strong>: Quenched bond randomness &amp; non-magnetic site vacancies on <code>kagome_2d</code>, <code>honeycomb_2d</code>, and <code>triangular_2d</code> (<code>P ≤ 12</code>) under NMR field <code>B₀ ẑ</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Log-RG &amp; Conserved U(1)_Sz Bases</div>
-          <strong>Underflow-Free Log SDRG</strong>: Doubly-linked active site/bond graph in <code>(ln J^⊥, ln J^z)</code> resolving hierarchical singlets down to <code>Γ = ln(Ω₀/Ω) &gt; 100</code> with exact periodic-ring <code>logaddexp</code> merging.
-          <strong>Exact <code>U(1)_{Sz}</code> Lehmann Ensemble</strong>: Full-spectrum diagonalization across all <code>P + 1</code> magnetization sectors (<code>max dim = 924</code> at <code>P = 12</code>) over <code>N_samples</code> realizations.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Decimation Algebra &amp; NMR Forward Probes</div>
-          <strong>General-XXZ Decimation</strong>: <code>J̃^⊥ = J_L^⊥ J_R^⊥ / (Ω_⊥ + Ω_z)</code>, <code>J̃^z = J_L^z J_R^z / (2Ω_⊥)</code> + 2nd-order self-energy shifts &amp; smooth 4-level RG-dimer <code>χ(T), C(T), S(T)</code>.
-          <strong>NMR &amp; Stretched <code>T₁</code></strong>: Inter-sector Lehmann <code>W_{1,s,k}(T)</code> → <code>R(t) = N⁻¹∑ e^{−W_{1,k} t} ≈ exp[−(t/T₁*)^β]</code> + Johnston 1st moment <code>⟨T₁⟩ = (T₁*/β)Γ(1/β)</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Guardrails &amp; Sum-Rule Identities</div>
-          <strong>Deterministic Guardrails</strong>: Refuses ferromagnetic couplings (<code>J ≤ 0</code>), Ising anisotropy (<code>Δ &gt; 1</code>), and <code>P_act &gt; 12</code> full-Lehmann calls via <code>SolverRefusalError</code>; flags weak-disorder pre-asymptotic SDRG.
-          <strong>Exact Sum Rules</strong>: Certifies <code>|P⁻¹∑_i χ_i^unif(T) − χ_bulk^zz(T)| &lt; 10⁻¹⁵</code> and NMR center-of-gravity <code>⟨K⟩_spec(T) ≡ K_orb + A_hf m_bulk(T, B₀)/B₀</code>.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · both panels</td><td>Spin-1/2 XXZ chain with random antiferromagnetic bonds; 64 and 400 sites</td><td>Strong-disorder renormalization group (Dasgupta–Ma–Fisher)</td><td>Approximate; exact at low energy for strong disorder</td></tr>
+          <tr><td>2 · both panels</td><td>Random-bond Heisenberg chain, 10 sites, 18 samples; clean ring and random chain with one vacancy for reference</td><td>Exact diagonalization of every sample, in blocks of fixed total <code>S^z</code>; renormalization-group pair approximation for comparison</td><td>Exact per sample; few samples, short chain</td></tr>
+          <tr><td>3 and 4 · all panels</td><td>12-site kagome and honeycomb clusters with random bonds</td><td>Exact diagonalization of every sample; local susceptibility and relaxation rate at each site</td><td>Exact per sample; small clusters, qualitative line shapes</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">The site-resolved susceptibilities sum to the bulk susceptibility to <code>10⁻¹⁵</code>, and the centre of gravity of each spectrum equals <code>K_orb + A_hf m / B₀</code>. The calculation refuses ferromagnetic bonds, Ising-like anisotropy (<code>Δ &gt; 1</code>) and clusters above 12 sites, and flags weak disorder where the renormalization group is not yet asymptotic. Code: <code>equipoise.disorder</code>.</p>
+        </details>
       </div>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. 1D SDRG Random-Singlet Arches &amp; Fisher IRFP ln(Ω₀/Ω) ~ √r</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Random-Singlet χ(T), C(T)/T &amp; SDRG ↔ Exact U(1)_Sz ED Parity</button>
-      <button class="tab-btn" onclick="setTab(2)">3. Inhomogeneous NMR Line Broadening &amp; K_peak(T) ≠ ⟨K⟩(T) Paradox</button>
-      <button class="tab-btn" onclick="setTab(3)">4. Stretched-Exponential R(t), Weibull Slope β(T) &amp; Johnston ⟨T₁⟩</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. Random singlets in a disordered chain</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Thermodynamics of the random-singlet state</button>
+      <button class="tab-btn" onclick="setTab(2)">3. NMR line shape: why the peak shift misleads</button>
+      <button class="tab-btn" onclick="setTab(3)">4. NMR relaxation: stretched-exponential recovery</button>
     </div>
 
     <!-- TAB 0 -->
@@ -232,27 +229,29 @@
         </label>
         <label>Right-Panel IRFP Diagnostic (L = 400):
           <select id="sel-sdrg-right" onchange="renderTab0()">
-            <option value="tunneling">Activated Tunneling Scaling Γ = ln(Ω₀ / Ω) vs √r</option>
-            <option value="length_dist">Singlet-Length Distribution P(r) vs r⁻² Reference</option>
+            <option value="tunneling">Energy scale versus singlet length</option>
+            <option value="length_dist">Distribution of singlet lengths P(r)</option>
           </select>
         </label>
       </div>
       <div class="kpi-row" id="kpi-sdrg"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Real-Space Random-Singlet Pairing Arches (L = 64 Open Chain)</h3>
-          <p>Each arch connects a decimated spin-1/2 singlet pair <code>(u, v)</code> across distance <code>r = |v − u|</code>; color encodes log RG energy scale <code>Γ = ln(Ω₀ / Ω)</code> from UV dimers (sky) to nested IR singlets (rose).</p>
+          <h3>Which spins pair into singlets (64-site chain)</h3>
+          <p>The two spins on the strongest bond lock into a singlet first. Their neighbours then interact weakly across it, and the same step repeats at lower and lower energy. Each arch joins one singlet pair; colour shows the energy scale <code>Γ = ln(Ω₀ / Ω)</code> at which it formed, from early, strong, short pairs (sky) to late, weak, long ones (rose).</p>
           <canvas id="cv-sdrg-arches" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Early UV Decimation (Small Γ, Ω ~ Ω₀)</span>
             <span><i class="sw" style="background:#fbbf24"></i>Intermediate RG Scale</span>
             <span><i class="sw" style="background:#fb7185"></i>Deep IR Long-Range Singlet (Large Γ ~ √r)</span>
           </div>
+          <div class="method"><b>Model</b> spin-1/2 XXZ chain with random antiferromagnetic bonds (distribution in the selector). <b>Method</b> strong-disorder renormalization group (Dasgupta–Ma–Fisher): repeatedly replace the strongest bond by a singlet and an effective weaker bond. <b>Status</b> approximate; becomes exact at low energy for strong disorder. <b>Code</b> <code>disorder.run_dasgupta_ma_sdrg</code></div>
         </div>
         <div class="card">
-          <h3 id="title-sdrg-right">Fisher Infinite-Randomness Activated Scaling Γ = ln(Ω₀ / Ω) ~ √r (L = 400)</h3>
+          <h3 id="title-sdrg-right">Energy scale of a singlet versus its length (400-site chain)</h3>
           <p id="desc-sdrg-right">Unlike clean 1D CFTs (<code>Ω ~ 1/r ⇒ Γ ~ ln r</code>), random-singlet tunneling gaps decay stretched-exponentially with length: <code>ln(Ω₀ / Ω) ∝ √r</code> (<code>z = ∞</code>).</p>
           <canvas id="cv-sdrg-right" width="580" height="315"></canvas>
+          <div class="method"><b>Model</b> spin-1/2 XXZ chain with random antiferromagnetic bonds (distribution in the selector). 400 sites. <b>Method</b> strong-disorder renormalization group (Dasgupta–Ma–Fisher): repeatedly replace the strongest bond by a singlet and an effective weaker bond. <b>Status</b> approximate; the laws shown are Fisher's asymptotic results for the infinite chain. <b>Code</b> <code>disorder.run_dasgupta_ma_sdrg</code></div>
         </div>
       </div>
     </div>
@@ -262,22 +261,22 @@
       <div class="controls">
         <label>Left-Panel Susceptibility View:
           <select id="sel-th-left" onchange="renderTab1()">
-            <option value="chi">Molar Susceptibility χ(T) [emu / mol] (Sub-Curie Divergence)</option>
-            <option value="chiT">Effective Moment Product T · χ(T) [emu K / mol] (Curie = 0.375)</option>
+            <option value="chi">Susceptibility χ(T) [emu / mol]</option>
+            <option value="chiT">T · χ(T) [emu K / mol] (free spins: 0.375)</option>
           </select>
         </label>
         <label>Right-Panel Thermal Observable:
           <select id="sel-th-right" onchange="renderTab1()">
-            <option value="ct">Specific Heat C(T) / T [J / (mol K²)] (Low-T Random-Singlet Tail)</option>
-            <option value="entropy">Magnetic Entropy S(T) [J / (mol K)] (R ln 2 = 5.763 Limit)</option>
+            <option value="ct">Specific heat C(T) / T [J / (mol K²)]</option>
+            <option value="entropy">Entropy S(T) [J / (mol K)]</option>
           </select>
         </label>
       </div>
       <div class="kpi-row" id="kpi-thermo"></div>
       <div class="grid-2">
         <div class="card">
-          <h3 id="title-th-left">1D Chain (L = 10): SDRG 4-Level RG-Dimers vs Exact U(1)_Sz ED &amp; Clean / Vacancy Limits</h3>
-          <p>Sample-averaged over the identical 18 singular disorder draws (<code>δ = 1.8</code>): smooth 4-level SDRG dimer sum tracks exact <code>2¹⁰ = 1024</code> <code>U(1)_{Sz}</code> ED while diverging strongly above the clean ring.</p>
+          <h3 id="title-th-left">Susceptibility of a random chain compared with a clean one</h3>
+          <p>Singlets bound by very weak bonds are still broken at low temperature, so some spins stay effectively free however far one cools: <code>χ(T)</code> keeps rising, more slowly than a Curie law, whereas the clean ring's susceptibility drops. The renormalization-group estimate, which treats every singlet pair as an independent two-spin system, follows the exact result for the same 18 samples.</p>
           <canvas id="cv-th-left" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#fb7185"></i>Exact U(1)_Sz Disordered Ensemble (δ = 1.8)</span>
@@ -285,11 +284,13 @@
             <span><i class="sw" style="background:#a78bfa"></i>Disordered + 1 Non-Magnetic Vacancy</span>
             <span><i class="sw" style="background:#38bdf8"></i>Clean Periodic Chain (Δ_J = 0)</span>
           </div>
+          <div class="method"><b>Model</b> random-bond Heisenberg chain of 10 sites, 18 disorder samples; for reference, the clean ring and the random chain with one non-magnetic vacancy. <b>Method</b> exact diagonalization of each sample (1024 states, in blocks of fixed total <code>S^z</code>), averaged; compared with the renormalization-group pair approximation. <b>Status</b> exact per sample; only 18 samples and 10 sites. <b>Code</b> <code>disorder.run_disordered_spin_ensemble, disorder.run_dasgupta_ma_sdrg</code></div>
         </div>
         <div class="card">
-          <h3 id="title-th-right">Specific Heat C(T) / T &amp; Low-Energy Density of Excitations</h3>
-          <p id="desc-th-right">Quenched bond randomness piles low-energy singlet-triplet excitations into <code>T ≪ J</code>, replacing the clean Bonner–Fisher peak with an enhanced low-<code>T</code> <code>C(T)/T</code> tail.</p>
+          <h3 id="title-th-right">Specific heat C(T) / T [J / (mol K²)]: random versus clean chain</h3>
+          <p id="desc-th-right">Random bonds move excitations to energies far below <code>J</code>. The broad maximum of the clean chain is replaced by extra weight in <code>C(T)/T</code> at low temperature, and the entropy is released over a much wider temperature range.</p>
           <canvas id="cv-th-right" width="580" height="315"></canvas>
+          <div class="method"><b>Model</b> random-bond Heisenberg chain of 10 sites, 18 disorder samples; for reference, the clean ring and the random chain with one non-magnetic vacancy. <b>Method</b> same exact diagonalization and pair approximation as the left panel. <b>Status</b> exact per sample; only 18 samples and 10 sites. <b>Code</b> <code>disorder.run_disordered_spin_ensemble</code></div>
         </div>
       </div>
     </div>
@@ -311,24 +312,26 @@
       <div class="kpi-row" id="kpi-nmr"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Inhomogeneous NMR Knight-Shift Spectrum I(K; T) — Peak Shift vs Exact Center of Gravity</h3>
-          <p>At low <code>T</code>, frozen local singlets pile up near <code>K_orb = +0.05%</code> (rose dashed <code>K_peak</code>), falsely mimicking a spin gap, while unscreened orphan/weak-dimer wings carry the bulk susceptibility in <code>⟨K⟩</code> (amber solid)!</p>
+          <h3>NMR spectrum of a disordered magnet</h3>
+          <p>Each nucleus measures the susceptibility of its own site. Spins locked in singlets give almost no shift, so at low temperature the line piles up near the orbital shift <code>K_orb = +0.05 %</code>; the peak position (rose dashed) then looks as if a spin gap had opened. The few unpaired or weakly paired spins form broad wings, and it is the centre of gravity <code>⟨K⟩</code> (amber) that follows the bulk susceptibility.</p>
           <canvas id="cv-nmr-spec" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Normalized NMR Line Shape I(K; T)</span>
             <span><i class="sw" style="background:#fb7185"></i>Peak Position K_peak(T)</span>
             <span><i class="sw" style="background:#fbbf24"></i>Exact 1st-Moment ⟨K⟩(T) ≡ K_orb + A_hf m_bulk / B₀</span>
           </div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> exact diagonalization of each sample gives the local susceptibility of every site; the spectrum is the histogram of the resulting shifts. <b>Status</b> exact per sample; 12 sites, so the line shape is qualitative. <b>Code</b> <code>disorder.simulate_disordered_nmr_and_stretched_t1</code></div>
         </div>
         <div class="card">
-          <h3>Temperature Evolution of K_peak(T) vs ⟨K⟩(T) &amp; Inhomogeneous Width σ_K(T)</h3>
-          <p>In clean magnets <code>K_peak(T) ≡ ⟨K⟩(T)</code> and <code>σ_K ≡ 0</code>; under quenched disorder <code>|K_peak − ⟨K⟩|</code> and <code>σ_K(T)</code> diverge as <code>T → 0</code>.</p>
+          <h3>Peak shift, mean shift and line width versus temperature</h3>
+          <p>In a clean magnet the peak and the mean coincide and the line has no magnetic width. With random bonds they separate on cooling and the width <code>σ_K</code> grows: the peak position is no longer a measure of the susceptibility.</p>
           <canvas id="cv-nmr-trends" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#fb7185"></i>K_peak(T) [%]</span>
             <span><i class="sw" style="background:#fbbf24"></i>Exact ⟨K⟩(T) [%]</span>
             <span><i class="sw" style="background:#2dd4bf"></i>−σ_K,inhom(T) [%] (Inhomogeneous Spread)</span>
           </div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> same local susceptibilities as the left panel. <b>Status</b> exact per sample; 12 sites. <b>Code</b> <code>disorder.simulate_disordered_nmr_and_stretched_t1</code></div>
         </div>
       </div>
     </div>
@@ -349,14 +352,14 @@
         <label>Left-Panel Relaxation Coordinates:
           <select id="sel-t1-plot" onchange="renderTab3()">
             <option value="recovery">Magnetization Recovery R(t) vs log₁₀(t [s])</option>
-            <option value="weibull">Weibull Linearization ln(−ln R(t)) vs ln(t [s]) (Slope = β)</option>
+            <option value="weibull">ln(−ln R) versus ln t (slope = β)</option>
           </select>
         </label>
       </div>
       <div class="kpi-row" id="kpi-t1"></div>
       <div class="grid-2">
         <div class="card">
-          <h3 id="title-t1-left">Multi-Site Nuclear Spin-Lattice Recovery R(t) = N⁻¹ ∑ exp(−W₁,k t)</h3>
+          <h3 id="title-t1-left">Recovery of the nuclear magnetization R(t)</h3>
           <p id="desc-t1-left">Circles: exact Lehmann ensemble recovery. Solid teal: stretched fit <code>exp[−(t/T₁*)^β]</code>. Dashed rose: unstretched single-exponential <code>β = 1</code> reference at the same <code>T₁*</code>.</p>
           <canvas id="cv-t1-rec" width="580" height="315"></canvas>
           <div class="legend">
@@ -364,15 +367,17 @@
             <span><i class="sw" style="background:#2dd4bf"></i>Stretched Fit exp[−(t / T₁*)^β]</span>
             <span><i class="sw" style="background:#fb7185"></i>Single-Exponential exp(−t / T₁*) (β = 1)</span>
           </div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> relaxation rate of every site from its exact spin fluctuation spectrum; recovery curves of all sites and samples summed, then fitted. <b>Status</b> exact per sample; 12 sites. <b>Code</b> <code>disorder.simulate_disordered_nmr_and_stretched_t1, disorder.fit_stretched_exponential_recovery</code></div>
         </div>
         <div class="card">
-          <h3>Stretched Exponent β(T) &amp; Johnston Mean Rate Ratio ⟨T₁⟩ / T₁* = β⁻¹ Γ(1/β)</h3>
-          <p>Cooling into the random-singlet regime stretches <code>W_{1,k}</code> across decades, depressing <code>β(T)</code> well below <code>1</code> while inflating Johnston's 1st-moment <code>⟨T₁⟩ / T₁*</code> above unity.</p>
+          <h3>Stretching exponent β(T) and the mean relaxation time</h3>
+          <p>On cooling into the random-singlet regime the site-to-site relaxation rates spread over decades. The exponent <code>β</code> falls well below 1, and the mean relaxation time <code>⟨T₁⟩ = T₁* Γ(1/β) / β</code> (Johnston) becomes longer than the fitted <code>T₁*</code>.</p>
           <canvas id="cv-t1-beta" width="580" height="315"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#2dd4bf"></i>Stretched Exponent β(T) ∈ (0, 1]</span>
             <span><i class="sw" style="background:#fbbf24"></i>Inverse Johnston Ratio T₁* / ⟨T₁⟩_Johnston</span>
           </div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> stretched-exponential fits of the summed recovery at each temperature. <b>Status</b> exact rates per sample; 12 sites. <b>Code</b> <code>disorder.fit_stretched_exponential_recovery</code></div>
         </div>
       </div>
     </div>
@@ -539,8 +544,8 @@
       const c2 = setupCanvas("cv-sdrg-right");
       const pad2 = { l: 56, r: 18, t: 16, b: 34 };
       if (modeR === "tunneling") {
-        document.getElementById("title-sdrg-right").textContent = "Fisher Infinite-Randomness Activated Scaling Γ = ln(Ω₀ / Ω) ~ √r (L = 400)";
-        document.getElementById("desc-sdrg-right").innerHTML = "Dots: 200 decimated singlets on <code>L = 400</code>. Solid teal: binned mean <code>⟨ln(Ω₀/Ω)⟩(r)</code> growing linearly with <code>√r</code>.";
+        document.getElementById("title-sdrg-right").textContent = "Energy scale of a singlet versus its length (400-site chain)";
+        document.getElementById("desc-sdrg-right").innerHTML = "In a clean chain the energy of an excitation of length <code>r</code> falls as <code>1/r</code>. With random bonds it falls much faster, <code>ln(Ω₀/Ω) ∝ √r</code> (Fisher's infinite-randomness fixed point). Dots: the 200 singlets of one chain. Teal: binned mean, linear in <code>√r</code>.";
         const xs = S.irfp_points.map(p => p[0]);
         const ys = S.irfp_points.map(p => p[1]);
         const xmax = Math.max(...xs) * 1.06;
@@ -549,8 +554,8 @@
         plotDots(c2.ctx, xs, ys, pad2, c2.w, c2.h, 0.8, xmax, 0, ymax, "rgba(56, 189, 248, 0.55)", 2.9);
         plotLine(c2.ctx, S.binned_sqrt_r, S.binned_gamma, pad2, c2.w, c2.h, 0.8, xmax, 0, ymax, "#2dd4bf", 2.6);
       } else {
-        document.getElementById("title-sdrg-right").textContent = "Random-Singlet Length Distribution log₁₀ P(r) vs log₁₀ r (P(r) ∝ r⁻²)";
-        document.getElementById("desc-sdrg-right").innerHTML = "Empirical singlet-span probabilities across <code>L = 400</code> compared against Fisher's asymptotic algebraic law <code>P(r) ≈ (2/3) r⁻²</code>.";
+        document.getElementById("title-sdrg-right").textContent = "How long are the singlets? Distribution P(r) (400-site chain)";
+        document.getElementById("desc-sdrg-right").innerHTML = "Long singlets are rare but not exponentially so: Fisher's law for the infinite chain is <code>P(r) ≈ (2/3) r⁻²</code> (line), compared with the singlets found on one 400-site chain.";
         const lx = S.dist_r.map(r => Math.log10(r));
         const ly = S.dist_p.map(p => Math.log10(Math.max(1e-5, p)));
         const refY = S.dist_r.map(r => Math.log10((2.0 / 3.0) * Math.pow(r, -2.0)));
@@ -597,8 +602,8 @@
       const rCl = modeR === "ct" ? Th.ed_clean_ct : Th.ed_clean_s;
       const ymax2 = Math.max(...rEd, ...rSd, ...rVa, ...rCl, modeR === "entropy" ? 5.9 : 0.1) * 1.08;
       document.getElementById("title-th-right").textContent = modeR === "ct"
-        ? "Specific Heat Coefficient C(T) / T [J / (mol K²)]"
-        : "Magnetic Entropy S(T) [J / (mol K)] → R ln 2 = 5.763";
+        ? "Specific heat C(T) / T [J / (mol K²)]: random versus clean chain"
+        : "Magnetic entropy S(T) [J / (mol K)], approaching R ln 2 = 5.763";
       drawAxes(c2.ctx, c2.w, c2.h, pad, lt[0], lt[lt.length - 1], 0, ymax2, "log₁₀(Temperature T [K])", modeR === "ct" ? "C(T) / T [J / (mol K²)]" : "S(T) [J / (mol K)]");
       plotLine(c2.ctx, lt, rCl, pad, c2.w, c2.h, lt[0], lt[lt.length - 1], 0, ymax2, "#38bdf8", 2.2);
       plotLine(c2.ctx, lt, rVa, pad, c2.w, c2.h, lt[0], lt[lt.length - 1], 0, ymax2, "#a78bfa", 2.1, [4, 3]);
@@ -684,8 +689,8 @@
       const pad = { l: 58, r: 16, t: 16, b: 34 };
       const c1 = setupCanvas("cv-t1-rec");
       if (plotMode === "recovery") {
-        document.getElementById("title-t1-left").textContent = "Multi-Site Nuclear Spin-Lattice Recovery R(t) = N⁻¹ ∑ exp(−W₁,k t)";
-        document.getElementById("desc-t1-left").innerHTML = "Dots: exact Lehmann ensemble recovery. Solid teal: stretched fit <code>exp[−(t/T₁*)^β]</code>. Dashed rose: single-exponential <code>β = 1</code> reference.";
+        document.getElementById("title-t1-left").textContent = "Recovery of the nuclear magnetization R(t)";
+        document.getElementById("desc-t1-left").innerHTML = "Every site relaxes at its own rate, so the summed recovery is not a single exponential. Dots: sum over all sites and samples. Teal: stretched-exponential fit <code>exp[−(t/T₁*)^β]</code>. Rose dashed: single exponential with the same <code>T₁*</code>.";
         const lts = Rec.times_s.map(t => Math.log10(t));
         const wStar = C.inv_t1_star[tIdx];
         const singleExp = Rec.times_s.map(t => Math.exp(-Math.min(700, wStar * t)));
@@ -694,8 +699,8 @@
         plotLine(c1.ctx, lts, Rec.fitted, pad, c1.w, c1.h, lts[0], lts[lts.length - 1], -0.02, 1.04, "#2dd4bf", 2.6);
         plotDots(c1.ctx, lts.filter((_, i) => i % 2 === 0), Rec.measured.filter((_, i) => i % 2 === 0), pad, c1.w, c1.h, lts[0], lts[lts.length - 1], -0.02, 1.04, "#38bdf8", 3.1);
       } else {
-        document.getElementById("title-t1-left").textContent = "Weibull Linearization ln(−ln R(t)) vs ln(t [s]) — Slope Equals β(T)";
-        document.getElementById("desc-t1-left").innerHTML = "Under <code>R(t) = exp[−(t/T₁*)^β]</code>, <code>ln(−ln R) = β ln t − β ln T₁*</code> has slope <code>β</code> (teal) vs unit slope <code>β = 1</code> (rose dashed).";
+        document.getElementById("title-t1-left").textContent = "The same recovery plotted so that a stretched exponential is a straight line";
+        document.getElementById("desc-t1-left").innerHTML = "For <code>R(t) = exp[−(t/T₁*)^β]</code>, <code>ln(−ln R)</code> against <code>ln t</code> is a line of slope <code>β</code> (teal); a single exponential has slope 1 (rose dashed).";
         const wx = Rec.wb_x, wy = Rec.wb_y;
         const wStar = C.inv_t1_star[tIdx], bVal = C.beta[tIdx];
         const fitLine = wx.map(x => bVal * (x + Math.log(wStar)));
