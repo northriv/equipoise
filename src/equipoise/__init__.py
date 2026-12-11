@@ -410,6 +410,19 @@ from .symmetry import (
     verify_symmetry_reduction_against_unreduced,
 )
 from .provenance import software_provenance, symmetry_reduction_audit
+from .p1_bath import (
+    DIAMOND_LATTICE_CONSTANT_NM,
+    DIAMOND_ATOM_DENSITY_PER_NM3,
+    P1_CENTER_PARAMETERS,
+    electron_dipolar_constant_MHz_nm3,
+    kittel_abrahams_hwhm_MHz,
+    p1_center_hamiltonian_MHz,
+    p1_center_states,
+    sample_p1_sites_nm,
+    nv_bare_transitions,
+    simulate_nv_p1_static_spectrum,
+    broaden_spectrum_with_shift_samples,
+)
 from .open_system import (
     ElectronicManifold,
     MHZ_TO_K,
@@ -968,4 +981,15 @@ __all__ = [
     "compute_fnv_charge_correction",
     "compute_defect_formation_energies",
     "ingest_defect_dft_results",
+    "DIAMOND_LATTICE_CONSTANT_NM",
+    "DIAMOND_ATOM_DENSITY_PER_NM3",
+    "P1_CENTER_PARAMETERS",
+    "electron_dipolar_constant_MHz_nm3",
+    "kittel_abrahams_hwhm_MHz",
+    "p1_center_hamiltonian_MHz",
+    "p1_center_states",
+    "sample_p1_sites_nm",
+    "nv_bare_transitions",
+    "simulate_nv_p1_static_spectrum",
+    "broaden_spectrum_with_shift_samples",
 ]
