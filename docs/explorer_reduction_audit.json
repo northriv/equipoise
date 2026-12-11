@@ -1,0 +1,212 @@
+{
+  "software": {
+    "equipoise_version": "0.7.0",
+    "git_commit": "39875df47dcce6e27f0c45f0965d29e7e5b46f38",
+    "git_dirty": false,
+    "git_describe": "39875df",
+    "timestamp_utc": "2026-12-11T04:03:04Z",
+    "python_version": "3.13.18",
+    "numpy_version": "2.5.3"
+  },
+  "symmetry_reduced_solver_note": "No explorer page uses equipoise.SymmetryReducedSolver. The reductions listed are the conserved-quantum-number sectors of each page's own exact-diagonalization code.",
+  "pages": [
+    {
+      "page": "frustrated_plateaus_nmr_explorer.html",
+      "data_entry": "static HTML with embedded constants",
+      "exact_diagonalization": [
+        {
+          "calculation": "triangular bernu_12 (N = 12), kagome 3x3 torus (N = 27), kagome_36 (N = 36) sector ground energies",
+          "code": "plateaus.FrustratedSpin2DModel.exact_u1_sector_ed",
+          "reduction_used": "U(1) S^z sectors; translations and point group not used",
+          "unreduced_comparison": "N = 12: see checks. N = 27, 36: not performed (full space 2^27, 2^36)"
+        }
+      ]
+    },
+    {
+      "page": "haldane_tll_kondo_s2_explorer.html",
+      "data_entry": "generated (impurity.render_haldane_tll_kondo_s2_html)",
+      "exact_diagonalization": [
+        {
+          "calculation": "spin-1/2 chains L = 16; spin-1 chains L = 10, 11; Hubbard and Anderson-impurity chains L = 10",
+          "code": "impurity.SpinHalfXXZChain / spin1.Spin1HaldaneChain / fermion.FermionicLatticeModel / impurity.SingleImpurityAndersonChain .exact_sector_ed",
+          "reduction_used": "S^z sector (spins); (N_up, N_down) sector (fermions); momentum and reflection not used",
+          "unreduced_comparison": "spin-1/2 chain at L = 12: see checks. Sizes shown on the page: not performed (full space 2^16, 3^10, 4^10)"
+        }
+      ]
+    },
+    {
+      "page": "kitaev_jkh_3d_explorer.html",
+      "data_entry": "static HTML; arrays from docs/kitaev_jkh_3d_phase_diagram_results.json",
+      "exact_diagonalization": [
+        {
+          "calculation": "Kitaev-Heisenberg model in a [111] field, 3x3 cylinder (P = 18) and 4x2 torus (P = 16)",
+          "code": "cpp JKGammaJ3CampsCpp.scan_jkh_grid_ed (full-space Lanczos)",
+          "reduction_used": "none (full 2^P space)",
+          "unreduced_comparison": "not applicable: the calculation is already unreduced"
+        }
+      ]
+    },
+    {
+      "page": "kondo_doniach_pam_explorer.html",
+      "data_entry": "generated (kondo.render_kondo_doniach_pam_html)",
+      "exact_diagonalization": [
+        {
+          "calculation": "Kondo lattice chain L = 6; periodic Anderson chain L = 4, 5 (open boundaries)",
+          "code": "kondo.KondoLatticeChain / kondo.PeriodicAndersonChain .exact_sector_ed",
+          "reduction_used": "(N_c, 2 S^z) sector; (N_up, N_down) sector",
+          "unreduced_comparison": "not performed (full space 2^16 .. 2^20; no unreduced reference written)"
+        }
+      ]
+    },
+    {
+      "page": "multilayer_hubbard_sc_explorer.html",
+      "data_entry": "generated (multilayer_hubbard.render_multilayer_hubbard_html)",
+      "exact_diagonalization": [
+        {
+          "calculation": "bilayer 3x2x2 and trilayer 2x2x3 Hubbard clusters (12 sites, open boundaries)",
+          "code": "multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed",
+          "reduction_used": "(N_up, N_down) sector; layer mirror symmetry measured but not used",
+          "unreduced_comparison": "not performed (full space 4^12)"
+        }
+      ]
+    },
+    {
+      "page": "random_singlet_nmr_explorer.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": [
+        {
+          "calculation": "disordered chains L = 10 and kagome / honeycomb clusters P = 12, full spectrum per sample",
+          "code": "disorder.run_disordered_spin_ensemble",
+          "reduction_used": "U(1) S^z sectors, each diagonalized in full",
+          "unreduced_comparison": "not performed in this script"
+        }
+      ]
+    },
+    {
+      "page": "thermal_hall_bec_qcp_explorer.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": [
+        {
+          "calculation": "3x2 periodic honeycomb XXZ thermodynamics (P = 12)",
+          "code": "bec_qcp.exact_honeycomb_cluster_thermodynamics",
+          "reduction_used": "U(1) S^z sectors with S^z -> -S^z reuse",
+          "unreduced_comparison": "see checks"
+        },
+        {
+          "calculation": "open kagome flake Kubo thermal Hall (P = 6)",
+          "code": "thermal_hall.compute_open_cluster_kubo_thermal_hall",
+          "reduction_used": "none (full 2^6 space)",
+          "unreduced_comparison": "not applicable: the calculation is already unreduced"
+        }
+      ]
+    },
+    {
+      "page": "lswt_spin_ice_explorer.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": [
+        {
+          "calculation": "1-magnon sector of bernu_12 (dim 12) used as a spin-wave cross-check",
+          "code": "plateaus.FrustratedSpin2DModel.exact_u1_sector_ed",
+          "reduction_used": "U(1) S^z sector",
+          "unreduced_comparison": "covered by the N = 12 sector check (n_down = 1)"
+        }
+      ]
+    },
+    {
+      "page": "honeycomb_2d_qmc_explorer.html",
+      "data_entry": "static HTML; docs/honeycomb_2d_qmc_results.json",
+      "exact_diagonalization": []
+    },
+    {
+      "page": "hyperhoneycomb_3d_explorer.html",
+      "data_entry": "static HTML; docs/hyperhoneycomb_3d_qmc_results.json",
+      "exact_diagonalization": []
+    },
+    {
+      "page": "kitaev_explorer.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": []
+    },
+    {
+      "page": "kitaev_thermo_sqw.html",
+      "data_entry": "static HTML with embedded data",
+      "exact_diagonalization": []
+    }
+  ],
+  "checks": [
+    {
+      "page": "frustrated_plateaus_nmr_explorer.html",
+      "calculation": "triangular bernu_12 XXZ (J = 1, Jz = 1.2): ground energy of each S^z sector",
+      "num_sites": 12,
+      "hilbert_dim": 4096,
+      "reduction_checked": "U(1) S^z sectors (FrustratedSpin2DModel.exact_u1_sector_ed, pure-Python path)",
+      "reference": "dense diagonalization of the full 2^12 space; S^z read from eigenvectors",
+      "quantity": "E0(n_down), n_down = 0..12 [units of J]",
+      "max_abs_residual": 5.329070518200751e-15,
+      "same_size_as_page": true,
+      "elapsed_s": 4.52
+    },
+    {
+      "page": "thermal_hall_bec_qcp_explorer.html",
+      "calculation": "3x2 periodic honeycomb spin-1/2 XXZ cluster thermodynamics (ed12)",
+      "num_sites": 12,
+      "hilbert_dim": 4096,
+      "parameters": {
+        "J_xy_meV": 0.42,
+        "J_z_meV": 0.4074,
+        "g": 3.6,
+        "temperatures_K": [
+          0.3,
+          1.0,
+          4.0
+        ],
+        "fields_T": [
+          0.0,
+          2.0,
+          5.5,
+          7.0
+        ]
+      },
+      "reduction_checked": "U(1) S^z sectors with S^z -> -S^z reuse of sector spectra (bec_qcp.exact_honeycomb_cluster_thermodynamics)",
+      "reference": "dense diagonalization of the full 2^12 space; S^z read from eigenvectors; own constants",
+      "max_abs_residual_magnetization_muB_per_ion": 1.4335865827774796e-11,
+      "max_abs_residual_entropy_J_per_mol_K": 1.233519952847928e-10,
+      "max_abs_residual_specific_heat_J_per_mol_K": 7.530159829016725e-11,
+      "same_size_as_page": true,
+      "parameters_note": "parameters chosen here, not read from the page",
+      "elapsed_s": 4.43
+    },
+    {
+      "page": "haldane_tll_kondo_s2_explorer.html",
+      "calculation": "periodic spin-1/2 XXZ chain, L = 12: ground energy in a fixed S^z sector",
+      "num_sites": 12,
+      "hilbert_dim": 4096,
+      "reduction_checked": "U(1) S^z sector (impurity.SpinHalfXXZChain.exact_sector_ed)",
+      "reference": "dense diagonalization of the full 2^12 space; S^z read from eigenvectors",
+      "cases": [
+        {
+          "delta": 1.0,
+          "two_sz": 0,
+          "E0_sector": -5.387390917445205,
+          "E0_unreduced": -5.3873909174452095
+        },
+        {
+          "delta": 0.0,
+          "two_sz": 0,
+          "E0_sector": -3.863703305156271,
+          "E0_unreduced": -3.8637033051562746
+        },
+        {
+          "delta": 1.0,
+          "two_sz": 2,
+          "E0_sector": -5.03154340374244,
+          "E0_unreduced": -5.031543403742439
+        }
+      ],
+      "max_abs_residual": 4.440892098500626e-15,
+      "same_size_as_page": false,
+      "size_note": "the page shows L = 16 (sector dim 12870, full dim 65536); checked here at L = 12 with the same code",
+      "elapsed_s": 12.15
+    }
+  ]
+}
