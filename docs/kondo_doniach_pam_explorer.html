@@ -223,6 +223,9 @@
   .mtable { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
   .mtable th, .mtable td { text-align: left !important; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.25); }
   .mtable td { color: var(--muted, #8b98a9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .xform { margin: 10px 0 0; padding: 9px 11px; font-size: 0.76rem; line-height: 1.6; border: 1px dashed rgba(127,127,127,0.4); border-radius: 8px; color: var(--muted, var(--muted-foreground, #8b98a9)); text-align: left; }
+  .xform b { color: var(--text, var(--fg, var(--foreground, inherit))); }
+  .xform .eqn { display: block; margin: 4px 0 4px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text, var(--fg, var(--foreground, inherit))); }
 </style>
 </head>
 <body>
@@ -376,6 +379,11 @@
           <span><i class="dot" style="background:#5eead4"></i>Hybrid (12, 4, 4) Z<sub>2</sub><sup>F</sup> CAMPS</span>
           <span><i class="dot" style="background:#fb7185"></i>Standard 2-Site DMRG (MPS, C = I)</span>
         </div>
+        <div class="xform"><b>What the basis change does to one Kondo cell.</b> Three qubits per cell: conduction electron with spin up (0) and down (1), written as occupations, and the local moment (2). Before, the Kondo exchange is
+        <span class="eqn">J<sub>K</sub> s<sub>c</sub>&middot;S<sub>f</sub> = (J<sub>K</sub>/8) [ &minus;Z0 Z2 + Z1 Z2 + X0 X1 X2 + X0 Y1 Y2 &minus; Y0 X1 Y2 + Y0 Y1 X2 ]</span>
+        For decoupled cells the solver learns four gates per cell (three controlled-NOTs and a Hadamard), after which
+        <span class="eqn">(J<sub>K</sub>/8) [ Z0 &minus; Z1 + Z2 &minus; Z0 Z2 + Z1 Z2 &minus; Z0 Z1 Z2 ]</span>
+        Every term is diagonal, so the eight basis states of a cell are eigenstates: one with energy &minus;3J<sub>K</sub>/4 (the Kondo singlet, now a product state), three with +J<sub>K</sub>/4 (the triplet), four with 0 (conduction site empty or doubly occupied). Hopping between cells becomes four-qubit products that connect these classical configurations. Reproduce with <code>examples/camps_transformed_hamiltonians.py</code>.</div>
         <div class="method"><b>Model</b> Kondo lattice chains of 6 and 10 unit cells. <b>Method</b> variational matrix-product state with and without Clifford transformations (bond dimension 24). <b>Status</b> variational; compared with exact diagonalization where available. <b>Code</b> <code>kondo.run_kondo_lattice_camps</code></div>
       </div>
       <div class="card">

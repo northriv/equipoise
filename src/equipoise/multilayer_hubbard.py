@@ -1724,6 +1724,7 @@ def run_multilayer_hubbard_camps(
         "mean_interlayer_bond_entropy": float(np.mean(intra_rung_bonds)) if intra_rung_bonds else 0.0,
         "mean_intercolumn_bond_entropy": float(np.mean(inter_col_bonds)) if inter_col_bonds else 0.0,
         "num_clifford_gates": int(best_out["num_clifford_gates"]),
+        "clifford_gates": [[str(g[0]), int(g[1]), int(g[2])] for g in best_solver.clifford_gates],
         "disentangle_moves": int(best_out["disentangle_moves"]),
         "max_bond_dim_used": int(best_out["max_bond_dim_used"]),
         "effective_pauli_terms": int(best_out["effective_pauli_terms"]),
@@ -2212,6 +2213,9 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
   .mtable { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
   .mtable th, .mtable td { text-align: left !important; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.25); }
   .mtable td { color: var(--muted, #8b98a9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .xform { margin: 10px 0 0; padding: 9px 11px; font-size: 0.76rem; line-height: 1.6; border: 1px dashed rgba(127,127,127,0.4); border-radius: 8px; color: var(--muted, var(--muted-foreground, #8b98a9)); text-align: left; }
+  .xform b { color: var(--text, var(--fg, var(--foreground, inherit))); }
+  .xform .eqn { display: block; margin: 4px 0 4px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text, var(--fg, var(--foreground, inherit))); }
 </style>
 </head>
 <body>
@@ -2322,6 +2326,11 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
         <h3>Benchmark: entanglement across each bond in two representations (4×2×2 cluster)</h3>
         <p>This tab compares numerical representations, not physics. When the two sites of a rung are neighbours in the one-dimensional ordering, a Clifford basis change removes most of the rung entanglement that a plain matrix-product state has to carry.</p>
         <canvas id="cv-camps-ent"></canvas>
+        <div class="xform"><b>What the basis change does to one rung.</b> Two qubits: the orbitals of the two layers on one rung, for one spin. Before, the interlayer hopping is
+        <span class="eqn">&minus;t<sub>⊥</sub> (c<sub>1</sub><sup>†</sup> c<sub>2</sub> + h.c.) = &minus;(t<sub>⊥</sub>/2) (X0 X1 + Y0 Y1)</span>
+        For decoupled rungs the solver learns a controlled-NOT, a Hadamard and a controlled-NOT, after which
+        <span class="eqn">&minus;(t<sub>⊥</sub>/2) (Z0 &minus; Z1)</span>
+        The new qubits are the occupations of the bonding and antibonding orbitals of the rung, and the hopping is diagonal. With in-plane hopping and interaction switched on (t = 1, t<sub>⊥</sub> = 2, U = 4 on the 2×1×2 cluster) the transformed Hamiltonian has terms acting on up to eight qubits and is no longer readable; the gates then only lower the entanglement on average. Reproduce with <code>examples/camps_transformed_hamiltonians.py</code>.</div>
         <div class="method"><b>Model</b> bilayer Hubbard clusters 2×1×2, 2×2×2 and 4×2×2. <b>Method</b> variational matrix-product state with and without Clifford transformations that conserve fermion parity; exact diagonalization for the two smaller clusters. <b>Status</b> variational. <b>Code</b> <code>multilayer_hubbard (camps_benchmarks)</code></div>
       </div>
       <div class="card">

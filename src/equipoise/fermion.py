@@ -2371,6 +2371,7 @@ def run_fermionic_camps(
         "fermion_parity_error": abs(fermion_parity - float(model.target_fermion_parity)),
         "disentangle_moves": int(best_run_info["disentangle_moves"]),
         "num_clifford_gates": len(best_solver.clifford_gates),
+        "clifford_gates": [[str(g[0]), int(g[1]), int(g[2])] for g in best_solver.clifford_gates],
         "mps_max_entropy": float(best_run_info["mps_max_entropy"]),
         "max_bond_dim_used": int(best_run_info["max_bond_dim_used"]),
         "effective_pauli_terms": int(best_run_info["effective_pauli_terms"]),

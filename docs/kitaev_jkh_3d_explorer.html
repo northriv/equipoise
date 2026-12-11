@@ -356,6 +356,11 @@
       </div>
     </details>
 
+    <details class="eq-spec-box"><summary><span>▾ The fluxes as single qubits: the basis change used for the 32-site points</span></summary>
+      <div class="xform" style="border: none; margin: 0;">The flux through a hexagon is a product of six Pauli operators. A fixed Clifford transformation turns every independent flux into a single qubit. On a 2 × 2 torus (8 spins):
+      <span class="eqn">Y0 X1 Z2 Z5 X6 Y7 → Z0, &nbsp; X0 Y1 Z3 Z4 Y6 X7 → Z1, &nbsp; Z0 Y2 X3 X4 Y5 Z7 → Z2, &nbsp; Z1 X2 Y3 Y4 X5 Z6 → Z0 Z1 Z2</span>
+      (the fourth is the product of the other three). The pure Kitaev Hamiltonian then acts on qubits 0, 1, 2 only through Z: in the ground state they are simply fixed, and the remaining qubits carry the Majorana fermions. A field or Heisenberg exchange adds terms that flip these qubits, which is how the fluxes become dynamical. The variational calculation starts from this basis and from the untransformed one and keeps the lower energy. Reproduce with <code>examples/camps_transformed_hamiltonians.py</code>.</div></details>
+
     <details class="eq-spec-box"><summary><span>▾ A transformation that makes part of the phase diagram exactly solvable</span></summary>
       <div class="xform" style="border: none; margin: 0;">Divide the lattice into four sublattices and rotate the spins by π about the x, y or z axis on three of them (none on the fourth). At zero field the Hamiltonian keeps its form with new couplings,
       <span class="eqn">H(J, K) = Σ [K σ_i^γ σ_j^γ + J σ_i·σ_j] → H(−J, K + 2J)</span>

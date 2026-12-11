@@ -1342,6 +1342,7 @@ def run_anderson_impurity_camps(
         "particle_number_variance": n_var,
         "sector_dimension": model.sector_dimension,
         "num_clifford_gates": len(best_solver.clifford_gates),
+        "clifford_gates": [[str(g[0]), int(g[1]), int(g[2])] for g in best_solver.clifford_gates],
         "disentangle_moves": int(best_res_opt.get("disentangle_moves", 0)),
         "max_bond_dim_used": int(best_res_opt.get("max_bond_dim_used", chi_max)),
         "mps_max_entropy": float(best_res_opt.get("mps_max_entropy", 0.0)),
