@@ -629,7 +629,18 @@ def run_ftlm_thermodynamics(
             h_dense = build_dense()
             stm_check_stopped()
             mean_d = float(np.real(np.trace(h_dense))) / float(dim)
-            w_c, v_eig = np.linalg.eigh(h_dense - mean_d * np.eye(dim, dtype=np.complex128))
+            h_sh = h_dense - mean_d * np.eye(dim, dtype=h_dense.dtype)
+            if float(np.max(np.abs(np.imag(h_sh)))) <= 1.0e-15:
+                w_c, v_r = np.linalg.eigh(np.real(h_sh))
+                v_eig = v_r.astype(np.complex128)
+            else:
+                try:
+                    w_c, v_eig = np.linalg.eigh(h_sh)
+                except np.linalg.LinAlgError:
+                    a_r, b_i = np.real(h_sh), np.imag(h_sh)
+                    w2, u2 = np.linalg.eigh(np.block([[a_r, -b_i], [b_i, a_r]]))
+                    w_c = w2[0::2]
+                    v_eig = u2[:dim, 0::2] + 1.0j * u2[dim:, 0::2]
             e_raw = np.asarray(w_c + mean_d, dtype=np.float64)
             e0 = float(e_raw[0])
             e_rel = e_raw - e0
