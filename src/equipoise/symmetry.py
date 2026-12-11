@@ -1950,6 +1950,9 @@ def _build_spin_half_ambient_sparse_coo(
     return diag, r_all, c_all, v_all
 
 
+_SPARSE_APPLY_BUFFER_BYTES: int = 128 * 1024 * 1024
+
+
 def _apply_sparse_coo_to_isometry(
     diag: np.ndarray,
     row_idx: np.ndarray,
@@ -1959,10 +1962,30 @@ def _apply_sparse_coo_to_isometry(
 ) -> np.ndarray:
     """Evaluates `H @ V` for `V` of shape `(D_ambient, r)` in `O((D_ambient + nnz) * r)`."""
     hv = diag[:, None].astype(np.complex128) * v_iso.astype(np.complex128)
-    if row_idx.size > 0:
-        contrib = off_vals[:, None] * v_iso[col_idx, :]
-        np.add.at(hv, row_idx, contrib)
+    n_nz = int(row_idx.size)
+    if n_nz > 0:
+        # Bound the `(nnz_chunk, r)` gather buffer (~128 MiB) instead of materializing all `nnz * r` entries at once
+        r_cols = max(1, int(v_iso.shape[1]))
+        chunk = max(1, _SPARSE_APPLY_BUFFER_BYTES // (16 * r_cols))
+        for lo in range(0, n_nz, chunk):
+            hi = min(n_nz, lo + chunk)
+            np.add.at(hv, row_idx[lo:hi], off_vals[lo:hi, None] * v_iso[col_idx[lo:hi], :])
     return hv
+
+
+def _dense_from_sparse_coo(
+    diag: np.ndarray,
+    row_idx: np.ndarray,
+    col_idx: np.ndarray,
+    off_vals: np.ndarray,
+) -> np.ndarray:
+    """Scatters `(diag, COO off-diagonals)` into a dense `(D, D)` complex matrix in `O(D^2 + nnz)` memory."""
+    dim = int(diag.size)
+    h_dense = np.zeros((dim, dim), dtype=np.complex128)
+    h_dense[np.arange(dim), np.arange(dim)] = diag
+    if row_idx.size > 0:
+        np.add.at(h_dense, (row_idx, col_idx), off_vals)
+    return h_dense
 
 
 def _build_translation_bloch_isometries(
@@ -4209,7 +4232,7 @@ def verify_symmetry_reduction_against_unreduced(
     diag_f, r_f, c_f, v_f = _build_spin_half_ambient_sparse_coo(
         h_tab, np.arange(dim_f, dtype=np.uint32), solver.thermo_decomposition.energy_scale_meV
     )
-    hm_full = _apply_sparse_coo_to_isometry(diag_f, r_f, c_f, v_f, np.eye(dim_f, dtype=np.complex128))
+    hm_full = _dense_from_sparse_coo(diag_f, r_f, c_f, v_f)
     hm_full = 0.5 * (hm_full + hm_full.conj().T)
     if float(np.max(np.abs(np.imag(hm_full)))) <= 1.0e-15:
         spec_un = np.linalg.eigvalsh(np.real(hm_full))
