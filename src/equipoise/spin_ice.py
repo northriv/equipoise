@@ -1119,12 +1119,12 @@ def scan_kagome_ice_111_field(
 def render_lswt_spin_ice_html(output_path: str | os.PathLike[str] | None = None) -> str:
     """
     Loads (and optionally writes to `output_path`) the zero-CDN standalone interactive HTML/Canvas
-    explorer `docs/lswt_spin_ice_explorer.html` covering General Non-Collinear Linear Spin-Wave
-    Theory (`equipoise.lswt`) and 3D Pyrochlore Dipolar Spin Ice Deterministic CMC (`equipoise.spin_ice`).
+    explorer `docs/spin_ice_explorer.html` on pyrochlore dipolar spin ice (`equipoise.spin_ice`). The
+    spin-wave panels that used to share this page are in `docs/spin_wave_explorer.html`.
     """
     from pathlib import Path
 
-    repo_html = Path(__file__).resolve().parents[2] / "docs" / "lswt_spin_ice_explorer.html"
+    repo_html = Path(__file__).resolve().parents[2] / "docs" / "spin_ice_explorer.html"
     if not repo_html.is_file():
         raise FileNotFoundError(f"Interactive HTML explorer not found at {repo_html}")
     html_text = repo_html.read_text(encoding="utf-8")

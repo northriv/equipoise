@@ -100,7 +100,7 @@ def check_triangular_plateau_sectors() -> Dict[str, Any]:
 
 
 def check_honeycomb_xxz_thermodynamics() -> Dict[str, Any]:
-    """`thermal_hall_bec_qcp_explorer` (`ed12_*`): 3x2 periodic honeycomb XXZ, M / S / C over a (T, H) grid."""
+    """`ybcl3_saturation_qcp_explorer` (`ed12_*`): 3x2 periodic honeycomb XXZ, M / S / C over a (T, H) grid."""
     t0 = time.perf_counter()
     l1, l2, j_xy, j_z, g = 3, 2, 0.42, 0.42 * 0.97, 3.6
     temps = [0.3, 1.0, 4.0]
@@ -133,7 +133,7 @@ def check_honeycomb_xxz_thermodynamics() -> Dict[str, Any]:
             s_ref[it, ih] = (R_GAS / n) * (math.log(z) + beta * e_mean)
             c_ref[it, ih] = (R_GAS / n) * beta * beta * float(np.sum(p * (de - e_mean) ** 2))
     return {
-        "page": "thermal_hall_bec_qcp_explorer.html",
+        "page": "ybcl3_saturation_qcp_explorer.html",
         "calculation": "3x2 periodic honeycomb spin-1/2 XXZ cluster thermodynamics (ed12)",
         "num_sites": n,
         "hilbert_dim": 1 << n,
@@ -256,15 +256,9 @@ PAGES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "page": "thermal_hall_bec_qcp_explorer.html",
+        "page": "thermal_hall_explorer.html",
         "data_entry": "static HTML with embedded data",
         "exact_diagonalization": [
-            {
-                "calculation": "3x2 periodic honeycomb XXZ thermodynamics (P = 12)",
-                "code": "bec_qcp.exact_honeycomb_cluster_thermodynamics",
-                "reduction_used": "U(1) S^z sectors with S^z -> -S^z reuse",
-                "unreduced_comparison": "see checks",
-            },
             {
                 "calculation": "open kagome flake Kubo thermal Hall (P = 6)",
                 "code": "thermal_hall.compute_open_cluster_kubo_thermal_hall",
@@ -274,7 +268,19 @@ PAGES: List[Dict[str, Any]] = [
         ],
     },
     {
-        "page": "lswt_spin_ice_explorer.html",
+        "page": "ybcl3_saturation_qcp_explorer.html",
+        "data_entry": "static HTML with embedded data",
+        "exact_diagonalization": [
+            {
+                "calculation": "3x2 periodic honeycomb XXZ thermodynamics (P = 12)",
+                "code": "bec_qcp.exact_honeycomb_cluster_thermodynamics",
+                "reduction_used": "U(1) S^z sectors with S^z -> -S^z reuse",
+                "unreduced_comparison": "see checks",
+            },
+        ],
+    },
+    {
+        "page": "spin_wave_explorer.html",
         "data_entry": "static HTML with embedded data",
         "exact_diagonalization": [
             {
@@ -287,6 +293,7 @@ PAGES: List[Dict[str, Any]] = [
     },
     {"page": "honeycomb_2d_qmc_explorer.html", "data_entry": "static HTML; docs/honeycomb_2d_qmc_results.json", "exact_diagonalization": []},
     {"page": "hyperhoneycomb_3d_explorer.html", "data_entry": "static HTML; docs/hyperhoneycomb_3d_qmc_results.json", "exact_diagonalization": []},
+    {"page": "spin_ice_explorer.html", "data_entry": "static HTML with embedded data", "exact_diagonalization": []},
     {"page": "kitaev_explorer.html", "data_entry": "static HTML with embedded data", "exact_diagonalization": []},
     {"page": "kitaev_thermo_sqw.html", "data_entry": "static HTML with embedded data", "exact_diagonalization": []},
 ]

@@ -242,18 +242,20 @@
     <div class="eq-topbar">
       <nav class="eq-nav">
         <a href="./index.html" class="active">⌂ Portal</a>
-        <a href="./kitaev_jkh_3d_explorer.html" class="">3D (J, K, h_[111]) Phase Diagram</a>
-        <a href="./kitaev_explorer.html" class="">Topological & Dynamics</a>
-        <a href="./kitaev_thermo_sqw.html" class="">QMC & Thermal Hall</a>
-        <a href="./honeycomb_2d_qmc_explorer.html" class="">2D Honeycomb QMC</a>
-        <a href="./hyperhoneycomb_3d_explorer.html" class="">3D Hyperhoneycomb QMC</a>
-        <a href="./haldane_tll_kondo_s2_explorer.html" class="">Haldane / TLL / Kondo ⟨S²(R)⟩</a>
-        <a href="./kondo_doniach_pam_explorer.html" class="">Kondo Lattice / Doniach &amp; PAM</a>
-        <a href="./multilayer_hubbard_sc_explorer.html" class="">Multilayer 2D Hubbard SC</a>
-        <a href="./frustrated_plateaus_nmr_explorer.html" class="">Frustrated Plateaus &amp; NMR</a>
-        <a href="./lswt_spin_ice_explorer.html" class="">LSWT &amp; Spin Ice CMC</a>
-        <a href="./thermal_hall_bec_qcp_explorer.html" class="">Thermal Hall &amp; BEC-QCP</a>
-        <a href="./random_singlet_nmr_explorer.html" class="">Random-Singlet &amp; Stretched NMR</a>
+        <a href="./kitaev_explorer.html">Kitaev: vortices &amp; edge modes</a>
+        <a href="./kitaev_thermo_sqw.html">Kitaev: thermodynamics &amp; S(q, ω)</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">Kitaev 2D: finite-T crossover</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">Kitaev 3D: phase transition</a>
+        <a href="./kitaev_jkh_3d_explorer.html">Kitaev–Heisenberg phase diagram</a>
+        <a href="./thermal_hall_explorer.html">Thermal Hall effect</a>
+        <a href="./ybcl3_saturation_qcp_explorer.html">YbCl₃ quantum critical point</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
+        <a href="./spin_wave_explorer.html">Spin waves</a>
+        <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -271,11 +273,18 @@
         <span class="eq-group-sub">Majorana / Magnon / Triplon κ_xy · YbCl₃ BEC-QCP · SDRG Random-Singlet · Stretched-T₁ NMR</span>
       </div>
       <div class="eq-grid-cards">
-        <a href="./thermal_hall_bec_qcp_explorer.html" class="eq-card-link">
+        <a href="./thermal_hall_explorer.html" class="eq-card-link">
           <div class="eq-card-body">
-            <span class="eq-badge">Majorana ±1/2 vs Symplectic c₂ Magnon &amp; SrCu₂(BO₃)₂ Triplon Hall · +2M_E^z/T Ward Audit · YbCl₃ BEC-QCP</span>
-            <h2 class="eq-card-title">Generalized Topological Thermal Hall (Majorana / Magnon / Triplon) &amp; YbCl₃ Quasi-2D Magnon BEC-QCP Explorer</h2>
-            <p class="eq-card-desc">4-tab interactive explorer contrasting half-quantized Chiral Kitaev Majorana plateaus against Matsumoto–Murakami symplectic c₂(ρ) Berry curvature in Kagome+DM (Lu₂V₂O₇), tilted 14 T α-RuCl₃ field-polarized magnons, and field-tunable SrCu₂(BO₃)₂ bond-operator triplons (C_comp = (+2, 0, −2) → (0, 0, 0)), open-cluster Lehmann Kubo + Qin–Niu–Shi 2M_E^z/T Ward cancellation (&lt; 10⁻¹⁶), and YbCl₃ quasi-2D honeycomb magnon BEC quantum criticality (H_s = 5.93 T for H ∥ a, 2D log T-matrix renormalization, J_⊥ BEC dome, Maxwell ridge, &amp; ³⁵Cl NMR 1/T₁).</p>
+            <span class="eq-badge">Methods: free Majoranas (exact) · linear spin-wave theory · bond-operator theory · 6-site exact diagonalization</span>
+            <h2 class="eq-card-title">Thermal Hall Effect of Majoranas, Magnons and Triplons</h2>
+            <p class="eq-card-desc">Why the Kitaev spin liquid shows a half-quantized thermal Hall plateau at low temperature while magnons (kagome ferromagnet, polarized α-RuCl₃) and triplons (SrCu₂(BO₃)₂) give a signal that vanishes as T → 0, and what the Kubo formula measures on a finite cluster.</p>
+          </div>
+        </a>
+        <a href="./ybcl3_saturation_qcp_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Methods: dilute magnon Bose gas (approximate) · 12-site exact diagonalization</span>
+            <h2 class="eq-card-title">YbCl₃: Quantum Critical Point at the Saturation Field</h2>
+            <p class="eq-card-desc">Magnon condensation below H_s = 5.93 T, the gapped polarized state above it, and the quantum critical fan between them: specific heat, entropy, magnetization, magnon gap and ³⁵Cl NMR 1/T₁ of the honeycomb antiferromagnet YbCl₃.</p>
           </div>
         </a>
         <a href="./random_singlet_nmr_explorer.html" class="eq-card-link">
@@ -350,11 +359,18 @@
             <p class="eq-card-desc">4-tab interactive explorer (with J [meV/K] &amp; H [J/T] unit switching) of exact U(1)_Sz convex-hull magnetization staircases: Bernu-12 triangular 1/3 uud quantum vs classical MC, single-cluster full-[0, 1] 3×3 Kagome (N = 27, 1/3 &amp; 7/9 plateaus) + high-field m ≥ 1/2 D₆ tilted 36-site Kagome (N = 36, dim ≤ 9.41×10⁷, 5/9 &amp; 7/9 plateaus &amp; Δm = 2/9 jump), Shastry–Sutherland (J, J') χ = 1 Spin CAMPS, and quadrupolar superlattice NMR splitting.</p>
           </div>
         </a>
-        <a href="./lswt_spin_ice_explorer.html" class="eq-card-link">
+        <a href="./spin_wave_explorer.html" class="eq-card-link">
           <div class="eq-card-body">
-            <span class="eq-badge">Colpa Non-Collinear LSWT · INS I(q,ω) &amp; ESR · Pyrochlore Spin Ice kamestm Loop/BKL CMC · ¹⁷O(1)/¹⁷O(2) NMR</span>
-            <h2 class="eq-card-title">General Non-Collinear Linear Spin-Wave Theory (LSWT) &amp; 3D Pyrochlore Spin Ice Deterministic CMC Explorer</h2>
-            <p class="eq-card-desc">5-tab interactive explorer of Colpa J-orthogonal para-unitary magnon dispersions, INS cross-sections &amp; q = 0 Larmor ESR modes, Chubukov–Golosov triangular 1/3 quantum ZPE selection &amp; 1-magnon ED parity (&lt; 2×10⁻¹³), paired with KAME-style schedule-invariant 3D Pyrochlore Dipolar Spin Ice (Dy₂Ti₂O₇, Ho₂Ti₂O₇) Deterministic CMC resolving Ramirez ½ ln(3/2) Pauling entropy, Melko–Gingras T_c ≈ 0.18 K ordering, [h, h, l] neutron pinch points, [111] Kagome-Ice 3.33 μ_B plateau, and exact 3D Ewald + I = 5/2 quadrupolar ¹⁷O(1)/¹⁷O(2) NMR monopole Coulomb broadening (8a/8b 4.33 T ice &amp; 3.7 T monopole peaks + 48f O(2) 2:1 → 1:1 split).</p>
+            <span class="eq-badge">Method: linear spin-wave theory, checked against exact one-magnon states</span>
+            <h2 class="eq-card-title">Spin Waves in Non-Collinear Magnets</h2>
+            <p class="eq-card-desc">Magnon bands and inelastic neutron cross-sections of non-collinear ordered magnets, and how quantum zero-point fluctuations select the up-up-down state of the triangular lattice at one third of saturation.</p>
+          </div>
+        </a>
+        <a href="./spin_ice_explorer.html" class="eq-card-link">
+          <div class="eq-card-body">
+            <span class="eq-badge">Method: classical Monte Carlo of dipolar Ising spins · Ewald sums for ¹⁷O NMR</span>
+            <h2 class="eq-card-title">Pyrochlore Spin Ice</h2>
+            <p class="eq-card-desc">Freezing into the two-in-two-out manifold and the Pauling residual entropy, pinch points in polarized neutron scattering, the kagome-ice plateau in a [111] field, and the local fields that magnetic monopoles produce at the oxygen nuclei (¹⁷O NMR).</p>
           </div>
         </a>
       </div>

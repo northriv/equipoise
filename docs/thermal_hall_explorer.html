@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 Kentaro KITAGAWA | SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Equipoise — Thermal Hall Effect: Majoranas, Magnons and Triplons</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html {
+      --bg: #0b1120;
+      --fg: #e2e8f0;
+      --muted: #94a3b8;
+      --card: #111827;
+      --card-2: #172033;
+      --border: rgba(148, 163, 184, 0.22);
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #38bdf8;
+      --teal: #2dd4bf;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --violet: #a78bfa;
+      --grid: rgba(148, 163, 184, 0.14);
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.48;
+      -webkit-font-smoothing: antialiased;
+    }
+    html.light {
+      --bg: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --card: #ffffff;
+      --card-2: #f1f5f9;
+      --border: rgba(15, 23, 42, 0.15);
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --accent: #0284c7;
+      --teal: #0d9488;
+      --amber: #d97706;
+      --rose: #e11d48;
+      --violet: #7c3aed;
+      --grid: rgba(15, 23, 42, 0.10);
+    }
+    body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
+    button, select, input { font: inherit; color: inherit; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.91em; padding: 0.08rem 0.32rem; border-radius: 0.25rem;
+      background: rgba(148, 163, 184, 0.16);
+    }
+    .eq-shell { max-width: 1260px; margin: 0 auto; padding: 18px 20px 40px; }
+    .eq-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+    .eq-nav a {
+      text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--card); font-weight: 500;
+    }
+    .eq-nav a:hover { color: var(--fg); }
+    .eq-nav a.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .eq-actions { display: flex; align-items: center; gap: 6px; }
+    .eq-actions a, .eq-theme-btn {
+      text-decoration: none; font-size: 12px; font-weight: 500; padding: 4px 10px;
+      border-radius: 6px; background: var(--card); border: 1px solid var(--border);
+      color: var(--fg); cursor: pointer;
+    }
+    .eq-header { margin-bottom: 12px; }
+    .eq-header h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+    .eq-header p { margin: 0; font-size: 12.8px; color: var(--muted); }
+    .eq-spec-box {
+      margin-bottom: 13px; border: 1px solid var(--border); border-radius: 10px;
+      background: var(--card); overflow: hidden;
+    }
+    .eq-spec-box > summary {
+      cursor: pointer; padding: 8px 14px; font-size: 12.6px; font-weight: 700;
+      color: var(--fg); display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 8px; list-style: none;
+    }
+    .eq-spec-box > summary::-webkit-details-marker { display: none; }
+    .eq-spec-box[open] > summary { border-bottom: 1px solid var(--border); }
+    .eq-spec-badge {
+      font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+    }
+    .eq-spec-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(265px, 1fr));
+      gap: 9px; padding: 10px 14px; font-size: 11.9px; line-height: 1.48; color: var(--muted);
+    }
+    .eq-spec-item {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; background: var(--card-2);
+    }
+    .eq-spec-item strong { color: var(--fg); }
+    .eq-spec-title {
+      font-size: 11.2px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab-btn {
+      background: var(--card); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 13px; font-size: 12.8px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--fg); border-color: var(--accent); }
+    .tab-btn.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 12px;
+      padding: 10px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    }
+    .controls label { font-size: 12.5px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 7px; }
+    .controls select, .controls input[type="range"] {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12.5px;
+    }
+    .kpi-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 14px;
+    }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; }
+    .kpi .k { font-size: 11.2px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+    @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+    .card h3 { margin: 0 0 4px; font-size: 14.2px; color: var(--accent); }
+    .card p { margin: 0 0 10px; font-size: 12.2px; color: var(--muted); }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
+    canvas { width: 100%; height: 315px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+    th, td {
+      padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--accent); font-family: inherit; background: var(--card-2); }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
+    .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+  </style>
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem("equipoise-theme");
+        var light = saved ? (saved === "light") : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (light) document.documentElement.classList.add("light");
+      } catch (e) {}
+    })();
+    function toggleEquipoiseTheme() {
+      var isLight = document.documentElement.classList.toggle("light");
+      try { localStorage.setItem("equipoise-theme", isLight ? "light" : "dark"); } catch (e) {}
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = isLight ? "☾ Dark" : "☀ Light";
+      if (typeof renderAll === "function") requestAnimationFrame(renderAll);
+    }
+    window.addEventListener("DOMContentLoaded", function() {
+      var btn = document.getElementById("eq-theme-toggle");
+      if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
+    });
+  </script>
+</head>
+<body>
+  <div class="eq-shell">
+    <div class="eq-topbar">
+      <nav class="eq-nav">
+        <a href="./index.html">⌂ Portal</a>
+        <a href="./kitaev_explorer.html">Kitaev: vortices &amp; edge modes</a>
+        <a href="./kitaev_thermo_sqw.html">Kitaev: thermodynamics &amp; S(q, ω)</a>
+        <a href="./honeycomb_2d_qmc_explorer.html">Kitaev 2D: finite-T crossover</a>
+        <a href="./hyperhoneycomb_3d_explorer.html">Kitaev 3D: phase transition</a>
+        <a href="./kitaev_jkh_3d_explorer.html">Kitaev–Heisenberg phase diagram</a>
+        <a href="./thermal_hall_explorer.html" class="active">Thermal Hall effect</a>
+        <a href="./ybcl3_saturation_qcp_explorer.html">YbCl₃ quantum critical point</a>
+        <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
+        <a href="./spin_wave_explorer.html">Spin waves</a>
+        <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
+        <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
+        <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+      </nav>
+      <div class="eq-actions">
+        <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+        <button id="eq-theme-toggle" class="eq-theme-btn" onclick="toggleEquipoiseTheme()">☀ Light</button>
+      </div>
+    </div>
+
+    <div class="eq-header">
+      <h1>Thermal Hall Effect of Majoranas, Magnons and Triplons</h1>
+      <p>How does the thermal Hall conductance of a Kitaev spin liquid differ from that of ordered magnets and dimer magnets, and what does the Kubo formula actually measure on a finite cluster? Each panel states under the figure which model and which calculation produced it; the table below collects them.</p>
+    </div>
+
+    <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
+      </summary>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · Kitaev curve</td><td>Kitaev honeycomb model with the three-spin term <code>κ</code> (chiral spin liquid)</td><td>Free Majorana fermions in the flux-free sector, band Chern number in momentum space</td><td>Exact for this model</td></tr>
+          <tr><td>1 · Kagome and α-RuCl₃ curves, Berry-flux maps</td><td>Kagome ferromagnet with DM interaction; <code>J-K-Γ-J₃</code> model of α-RuCl₃ polarized by a tilted 14 T field</td><td>Linear spin-wave theory; magnon Berry curvature integrated over the Brillouin zone</td><td>Approximate: non-interacting magnons</td></tr>
+          <tr><td>1 · SrCu₂(BO₃)₂ curve and field sweep</td><td>Shastry–Sutherland dimer model with DM interaction</td><td>Bond-operator theory; triplon Berry curvature</td><td>Approximate: non-interacting triplons</td></tr>
+          <tr><td>2 · both panels</td><td>Kagome ferromagnet with DM, 6-site open cluster</td><td>Exact diagonalization of all 64 states; Kubo formula for the energy current plus the energy-magnetization term</td><td>Exact for the cluster; a 6-site cluster with level broadening <code>η</code> is a consistency check, not a bulk prediction</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">Thermal Hall: <code>κ_xy</code> is odd under field reversal and the band Chern numbers sum to zero to rounding; the spin-wave result agrees with the exact one-magnon spectrum of a 3×3 cluster; on an isolated cluster the Kubo term and the energy-magnetization term cancel (residual <code>3.5×10⁻¹⁷</code>). The calculation refuses unstable or gapless spin-wave spectra and the Shastry–Sutherland model beyond <code>J'/J = 0.675</code>. Code: <code>equipoise.thermal_hall</code>.</p>
+        </details>
+      </div>
+    </details>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="setTab(0)">1. Thermal Hall: Majorana vs magnon vs triplon</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Finite-cluster check of the thermal Hall formula</button>
+    </div>
+
+    <!-- TAB 0 -->
+    <div class="tab-pane active" id="pane-0">
+      <div class="controls">
+        <label>Chirality / Field Polarity:
+          <select id="sel-polarity" onchange="renderTab0()">
+            <option value="1">Positive (+κ / +B / +D_z)</option>
+            <option value="-1">Time-Reversed (−κ / −B / −D_z → Exact −κ_xy)</option>
+          </select>
+        </label>
+        <label>Right panel:
+          <select id="sel-hall-right" onchange="renderTab0()">
+            <option value="ss_dome">SrCu₂(BO₃)₂: κ_xy versus field at 15 K</option>
+            <option value="kag_flux">Kagome ferromagnet with DM: Berry flux map of the lowest magnon band</option>
+            <option value="ru_flux">α-RuCl₃ at 14 T: Berry flux map of the lowest magnon band</option>
+          </select>
+        </label>
+      </div>
+      <div class="kpi-row" id="kpi-hall"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Thermal Hall conductance κ_xy / T versus temperature (units of κ₀ / T)</h3>
+          <p>The Kitaev spin liquid shows a half-quantized plateau (<code>±1/2</code>) as <code>T → 0</code>, carried by a chiral Majorana edge mode. Magnons and triplons are bosons: their Hall signal vanishes as <code>T → 0</code> and peaks when the topological bands become thermally populated. The α-RuCl₃ curve is for the field-polarized state at 14 T, not the low-field spin-liquid regime.</p>
+          <canvas id="cv-hall-curves" width="580" height="315"></canvas>
+          <div class="legend">
+            <span><i class="sw" style="background:#38bdf8"></i>Chiral Kitaev Majorana (C = ±1 → ∓1/2)</span>
+            <span><i class="sw" style="background:#fb7185"></i>Kagome FM+DM Magnon (C = +1,0,−1)</span>
+            <span><i class="sw" style="background:#fbbf24"></i>Tilted α-RuCl₃ 14 T Magnon (C = −1,+1)</span>
+            <span><i class="sw" style="background:#a78bfa"></i>SrCu₂(BO₃)₂ 1.4 T Triplon ×10 (C_comp = +2,0,−2)</span>
+          </div>
+          <div class="method"><b>Model</b> four different models, one per curve. <b>Method</b> Kitaev: free Majoranas. Kagome, α-RuCl₃: linear spin-wave theory. SrCu₂(BO₃)₂: bond-operator triplons. <b>Status</b> Kitaev exact; the others neglect magnon / triplon interactions. <b>Code</b> <code>thermal_hall.compare_thermal_hall_mechanisms</code></div>
+        </div>
+        <div class="card">
+          <h3 id="title-hall-right">SrCu₂(BO₃)₂: thermal Hall conductance versus field at 15 K</h3>
+          <p id="desc-hall-right"></p>
+          <canvas id="cv-hall-right" width="580" height="315"></canvas>
+          <div class="method" id="meth-hall-right"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 1 -->
+    <div class="tab-pane" id="pane-1">
+      <div class="controls">
+        <label>Lorentzian Broadening η (meV):
+          <select id="sel-kubo-eta" onchange="renderTab1()">
+            <option value="0.12">η = 0.12 meV (Sharp Discrete-Level Regime)</option>
+            <option value="0.25" selected>η = 0.25 meV (Intermediate Crossover Window)</option>
+            <option value="0.50">η = 0.50 meV (Over-Broadened Suppression)</option>
+          </select>
+        </label>
+      </div>
+      <div class="kpi-row" id="kpi-kubo"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Two contributions to the thermal Hall response of an isolated cluster</h3>
+          <p>The Kubo formula alone does not give the transport thermal Hall conductance: equilibrium energy currents circulating at the edge must be subtracted through the energy magnetization <code>M_E^z</code>. On an isolated cluster no heat can flow through, so the two terms must cancel exactly: <code>κ_xy^Kubo(η→0⁺) + 2 M_E^z / T = 0</code>.</p>
+          <canvas id="cv-kubo-ward" width="580" height="315"></canvas>
+          <div class="legend">
+            <span><i class="sw" style="background:#fb7185"></i>Bare Kubo (η → 0⁺)</span>
+            <span><i class="sw" style="background:#2dd4bf"></i>+2 M_E^z(T) / T (Equilibrium Edge Circulation)</span>
+            <span><i class="sw" style="background:#fbbf24"></i>Broadened Bare Kubo (η &gt; 0)</span>
+          </div>
+          <div class="method"><b>Model</b> kagome ferromagnet with DM, 6-site open cluster. <b>Method</b> exact diagonalization of all 64 states; Kubo formula for the energy current. <b>Status</b> exact for the cluster. <b>Code</b> <code>thermal_hall.compute_open_cluster_kubo_thermal_hall</code></div>
+        </div>
+        <div class="card">
+          <h3>Sum of the two terms with level broadening η</h3>
+          <p>With a finite broadening <code>η</code> the cancellation is incomplete and a net signal <code>κ_xy^Kubo(η) + 2 M_E^z / T</code> appears. Its sign agrees with the bulk kagome result of tab 1, but its size depends on <code>η</code>: this is a check of the formula on a small cluster, not a prediction for the bulk.</p>
+          <canvas id="cv-kubo-corr" width="580" height="315"></canvas>
+          <div class="method"><b>Model</b> same 6-site cluster. <b>Method</b> same exact diagonalization, Lorentzian broadening <code>η</code> chosen above. <b>Status</b> diagnostic only; depends on <code>η</code> and cluster size. <b>Code</b> <code>thermal_hall.compute_open_cluster_kubo_thermal_hall</code></div>
+        </div>
+      </div>
+    </div>
+
+
+  </div>
+
+  <script>
+    const DATA = {"hall":{"temperatures_K":[0.4,0.8,1.4,2.2,3.5,5.5,8.5,13.0,20.0,32.0,50.0,80.0],"kappa0_W_per_K2":9.46431151638664e-13,"kitaev_majorana":[-0.5,-0.5,-0.499982,-0.498409,-0.474663,-0.380688,-0.233778,-0.110513,-0.041482,-0.012054,-0.003407,-0.000861],"rucl3_magnon":[-0.0,-0.0,-1e-06,-0.000159,-0.003266,-0.011487,0.0055,0.060055,0.09946,0.096429,0.073414,0.049456],"rucl3_cherns":[-1,1],"rucl3_flux_band0":[[-0.00207,-0.00211,-0.00218,-0.00225,-0.00232,-0.00237,-0.00243,-0.00253,-0.0027,-0.00294,-0.00313,-0.00314,-0.00295,-0.00272,-0.00254,-0.00244,-0.00238,-0.00232,-0.00225,-0.00218,-0.00211,-0.00207],[-0.00198,-0.00199,-0.00204,-0.0021,-0.00216,-0.0022,-0.00226,-0.00236,-0.00256,-0.00293,-0.00339,-0.00364,-0.00344,-0.00298,-0.0026,-0.00237,-0.00227,-0.00221,-0.00216,-0.0021,-0.00204,-0.00199],[-0.00182,-0.00182,-0.00185,-0.00189,-0.00193,-0.00196,-0.00199,-0.00204,-0.00224,-0.00271,-0.0036,-0.00463,-0.00473,-0.00375,-0.00279,-0.00227,-0.00206,-0.002,-0.00197,-0.00194,-0.0019,-0.00185],[-0.00157,-0.00155,-0.00156,-0.00161,-0.00165,-0.00168,-0.00166,-0.00164,-0.00171,-0.00208,-0.00323,-0.00582,-0.00826,-0.00635,-0.00345,-0.00215,-0.00173,-0.00165,-0.00167,-0.00169,-0.00167,-0.00162],[-0.00115,-0.00109,-0.00108,-0.00114,-0.00122,-0.0013,-0.0013,-0.00122,-0.00112,-0.00119,-0.00192,-0.00525,-0.01642,-0.01944,-0.00615,-0.00205,-0.00122,-0.00113,-0.00123,-0.00132,-0.00132,-0.00125],[-0.00051,-0.00036,-0.0003,-0.00035,-0.00049,-0.00067,-0.00081,-0.00079,-0.00061,-0.0004,-0.00047,-0.00207,-0.01746,-0.10153,-0.02409,-0.00225,-0.00049,-0.00041,-0.00062,-0.00081,-0.00083,-0.0007],[0.00035,0.0006,0.00072,0.00072,0.00061,0.00037,6e-05,-0.00015,-0.0001,0.00018,0.00047,0.00029,-0.00395,-0.08141,-0.06256,-0.00343,0.00032,0.00047,0.00017,-0.00012,-0.00018,3e-05],[0.00136,0.00165,0.00174,0.00175,0.00174,0.00165,0.00136,0.00095,0.0007,0.0008,0.00113,0.00134,0.00067,-0.00622,-0.01859,-0.00428,0.00082,0.00136,0.00112,0.00078,0.00067,0.00094],[0.0024,0.00263,0.00256,0.00242,0.00241,0.00255,0.0026,0.00238,0.00197,0.00175,0.00189,0.0021,0.00199,0.00069,-0.00276,-0.00227,0.00094,0.00202,0.00209,0.00187,0.00174,0.00198],[0.00322,0.00331,0.00307,0.00265,0.00241,0.00263,0.00305,0.00328,0.00318,0.00291,0.00282,0.00291,0.00285,0.00235,0.00111,0.00023,0.00125,0.0024,0.00286,0.0029,0.00282,0.00293],[0.00343,0.00345,0.0032,0.0026,0.00189,0.00186,0.00256,0.00318,0.00344,0.0034,0.00332,0.0034,0.00344,0.00318,0.00256,0.00186,0.00189,0.0026,0.0032,0.00345,0.00343,0.00335],[0.00282,0.0029,0.00286,0.0024,0.00125,0.00023,0.00111,0.00235,0.00285,0.00291,0.00282,0.00291,0.00318,0.00328,0.00305,0.00263,0.00241,0.00265,0.00307,0.00331,0.00322,0.00293],[0.00174,0.00187,0.00209,0.00202,0.00094,-0.00227,-0.00276,0.00069,0.00199,0.0021,0.00189,0.00175,0.00197,0.00238,0.0026,0.00255,0.00241,0.00242,0.00256,0.00263,0.0024,0.00198],[0.00067,0.00078,0.00112,0.00136,0.00082,-0.00428,-0.01859,-0.00622,0.00067,0.00134,0.00113,0.0008,0.0007,0.00095,0.00136,0.00165,0.00174,0.00175,0.00174,0.00165,0.00136,0.00094],[-0.00018,-0.00012,0.00017,0.00047,0.00032,-0.00343,-0.06256,-0.08141,-0.00395,0.00029,0.00047,0.00018,-0.0001,-0.00015,6e-05,0.00037,0.00061,0.00072,0.00072,0.0006,0.00035,3e-05],[-0.00083,-0.00081,-0.00062,-0.00041,-0.00049,-0.00225,-0.02409,-0.10153,-0.01746,-0.00207,-0.00047,-0.0004,-0.00061,-0.00079,-0.00081,-0.00067,-0.00049,-0.00035,-0.0003,-0.00036,-0.00051,-0.0007],[-0.00132,-0.00132,-0.00123,-0.00113,-0.00122,-0.00205,-0.00615,-0.01944,-0.01642,-0.00525,-0.00192,-0.00119,-0.00112,-0.00122,-0.0013,-0.0013,-0.00122,-0.00114,-0.00108,-0.00109,-0.00115,-0.00125],[-0.00167,-0.00169,-0.00167,-0.00165,-0.00173,-0.00215,-0.00345,-0.00635,-0.00826,-0.00582,-0.00323,-0.00208,-0.00171,-0.00164,-0.00166,-0.00168,-0.00165,-0.00161,-0.00156,-0.00155,-0.00157,-0.00162],[-0.0019,-0.00194,-0.00197,-0.002,-0.00206,-0.00227,-0.00279,-0.00375,-0.00473,-0.00463,-0.0036,-0.00271,-0.00224,-0.00204,-0.00199,-0.00196,-0.00193,-0.00189,-0.00185,-0.00182,-0.00182,-0.00185],[-0.00204,-0.0021,-0.00216,-0.00221,-0.00227,-0.00237,-0.0026,-0.00298,-0.00344,-0.00364,-0.00339,-0.00293,-0.00256,-0.00236,-0.00226,-0.0022,-0.00216,-0.0021,-0.00204,-0.00199,-0.00198,-0.00199],[-0.00211,-0.00218,-0.00225,-0.00232,-0.00238,-0.00244,-0.00254,-0.00272,-0.00295,-0.00314,-0.00313,-0.00294,-0.0027,-0.00253,-0.00243,-0.00237,-0.00232,-0.00225,-0.00218,-0.00211,-0.00207,-0.00207],[-0.00212,-0.00218,-0.00226,-0.00233,-0.00239,-0.00245,-0.00251,-0.00262,-0.00278,-0.00295,-0.00303,-0.00295,-0.00278,-0.00262,-0.00251,-0.00245,-0.00239,-0.00233,-0.00226,-0.00218,-0.00212,-0.0021]],"kagome_magnon":[-1e-06,-4.1e-05,-0.000427,-0.002404,-0.017109,-0.084361,-0.216319,-0.340512,-0.376638,-0.316026,-0.22916,-0.151392],"kagome_cherns":[1,0,-1],"kagome_high_T_W_per_K":-1.1888106229393331e-11,"kagome_flux_band0":[[0.0,1e-05,2e-05,4e-05,8e-05,0.00014,0.00025,0.00043,0.00076,0.0013,0.00184,0.00186,0.00133,0.00078,0.00044,0.00025,0.00015,8e-05,5e-05,2e-05,1e-05,0.0],[1e-05,1e-05,2e-05,4e-05,6e-05,0.0001,0.00017,0.00029,0.00053,0.00096,0.0016,0.00199,0.00163,0.00099,0.00054,0.0003,0.00017,0.0001,6e-05,4e-05,2e-05,1e-05],[3e-05,3e-05,4e-05,5e-05,6e-05,9e-05,0.00013,0.00022,0.00039,0.00074,0.0014,0.00218,0.00221,0.00143,0.00075,0.00039,0.00022,0.00014,9e-05,6e-05,5e-05,4e-05],[7e-05,7e-05,7e-05,7e-05,8e-05,0.0001,0.00014,0.0002,0.00033,0.00061,0.00127,0.00246,0.00331,0.00252,0.00129,0.00062,0.00033,0.0002,0.00014,0.0001,8e-05,7e-05],[0.00012,0.00012,0.00012,0.00012,0.00013,0.00015,0.00017,0.00022,0.00033,0.00058,0.00121,0.00275,0.00514,0.00523,0.00281,0.00122,0.00058,0.00033,0.00022,0.00017,0.00015,0.00013],[0.00022,0.00021,0.00021,0.00021,0.00022,0.00023,0.00025,0.0003,0.0004,0.00062,0.00122,0.00292,0.00718,0.01111,0.00734,0.00295,0.00122,0.00062,0.00039,0.0003,0.00025,0.00023],[0.00037,0.00036,0.00035,0.00035,0.00035,0.00037,0.00039,0.00044,0.00054,0.00075,0.0013,0.00284,0.00745,0.01639,0.01624,0.00734,0.00281,0.00129,0.00075,0.00054,0.00044,0.00039],[0.00063,0.0006,0.00059,0.00058,0.00059,0.0006,0.00063,0.00068,0.00078,0.00098,0.00145,0.00258,0.00554,0.01194,0.01639,0.01111,0.00523,0.00252,0.00143,0.00099,0.00078,0.00068],[0.00108,0.00103,0.001,0.00099,0.00099,0.001,0.00102,0.00107,0.00116,0.00133,0.00165,0.00229,0.00352,0.00554,0.00745,0.00718,0.00514,0.00331,0.00221,0.00163,0.00133,0.00116],[0.00176,0.00175,0.00174,0.00174,0.00174,0.00174,0.00174,0.00175,0.00177,0.00182,0.0019,0.00205,0.00229,0.00258,0.00284,0.00292,0.00275,0.00246,0.00218,0.00199,0.00186,0.0018],[0.00243,0.00272,0.00297,0.00316,0.00327,0.00328,0.00318,0.003,0.00276,0.00248,0.00218,0.0019,0.00165,0.00145,0.0013,0.00122,0.00121,0.00127,0.0014,0.0016,0.00184,0.00213],[0.00241,0.00324,0.00427,0.0054,0.00639,0.00684,0.0065,0.00555,0.0044,0.00334,0.00248,0.00182,0.00133,0.00098,0.00075,0.00062,0.00058,0.00061,0.00074,0.00096,0.0013,0.00177],[0.00173,0.00269,0.00426,0.00685,0.0107,0.01462,0.015,0.01125,0.00715,0.0044,0.00276,0.00177,0.00116,0.00078,0.00054,0.0004,0.00033,0.00033,0.00039,0.00053,0.00076,0.00114],[0.00106,0.00173,0.00295,0.00543,0.01082,0.0215,0.03056,0.0226,0.01125,0.00555,0.003,0.00175,0.00107,0.00068,0.00044,0.0003,0.00022,0.0002,0.00022,0.00029,0.00043,0.00067],[0.00062,0.00101,0.00173,0.00316,0.00648,0.015,0.03055,0.03056,0.015,0.0065,0.00318,0.00174,0.00102,0.00063,0.00039,0.00025,0.00017,0.00014,0.00013,0.00017,0.00025,0.00039],[0.00036,0.00059,0.00099,0.00173,0.00328,0.00694,0.015,0.0215,0.01462,0.00684,0.00328,0.00174,0.001,0.0006,0.00037,0.00023,0.00015,0.0001,9e-05,0.0001,0.00014,0.00022],[0.00021,0.00035,0.00058,0.00098,0.00173,0.00328,0.00648,0.01082,0.0107,0.00639,0.00327,0.00174,0.00099,0.00059,0.00035,0.00022,0.00013,8e-05,6e-05,6e-05,8e-05,0.00013],[0.00012,0.00021,0.00034,0.00057,0.00098,0.00173,0.00316,0.00543,0.00685,0.0054,0.00316,0.00174,0.00099,0.00058,0.00035,0.00021,0.00012,7e-05,5e-05,4e-05,4e-05,7e-05],[7e-05,0.00012,0.0002,0.00034,0.00058,0.00099,0.00173,0.00295,0.00426,0.00427,0.00297,0.00174,0.001,0.00059,0.00035,0.00021,0.00012,7e-05,4e-05,2e-05,2e-05,4e-05],[3e-05,6e-05,0.00012,0.00021,0.00035,0.00059,0.00101,0.00173,0.00269,0.00324,0.00272,0.00175,0.00103,0.0006,0.00036,0.00021,0.00012,7e-05,3e-05,1e-05,1e-05,1e-05],[1e-05,3e-05,7e-05,0.00012,0.00021,0.00036,0.00062,0.00106,0.00173,0.00241,0.00243,0.00176,0.00108,0.00063,0.00037,0.00022,0.00012,7e-05,3e-05,1e-05,0.0,0.0],[0.0,1e-05,4e-05,7e-05,0.00013,0.00022,0.00039,0.00067,0.00114,0.00177,0.00213,0.0018,0.00116,0.00068,0.00039,0.00023,0.00013,7e-05,4e-05,1e-05,0.0,-0.0]],"ss_triplon":[0.0,0.0,0.0,-0.0,-0.0,-0.000195,-0.005407,-0.028685,-0.057531,-0.064136,-0.051976,-0.036014],"ss_cherns_1p4T":[2,0,-2],"ss_bz_scan_T":[-3.6,-3.3,-3.0,-2.7,-2.4,-2.1,-1.8,-1.5,-1.2,-0.9,-0.6,-0.3,-0.0,0.3,0.6,0.9,1.2,1.5,1.8,2.1,2.4,2.7,3.0,3.3,3.6],"ss_bz_kxy_15K":[0.025634,0.033168,0.037012,0.039592,0.041147,0.041776,0.041492,0.040235,0.037862,0.034108,0.02848,0.019985,-0.0,-0.019985,-0.02848,-0.034108,-0.037862,-0.040235,-0.041492,-0.041776,-0.041147,-0.039592,-0.037012,-0.033168,-0.025634],"ss_bz_cherns":[[-2,1,1],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[-2,0,2],[0,0,0],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,0,-2],[2,-1,-1]],"ss_bz_gaps_meV":[5.2347,5.2742,5.3136,5.3531,5.3925,5.4319,5.4713,5.5107,5.55,5.5893,5.6283,5.6666,5.6946,5.6666,5.6283,5.5893,5.55,5.5107,5.4713,5.4319,5.3925,5.3531,5.3136,5.2742,5.2347]},"kubo":{"temperatures_K":[1.5,3.39,5.28,7.17,9.07,10.96,12.85,14.74,16.63,18.52,20.41,22.3,24.2,26.09,27.98,29.87,31.76,33.65,35.54,37.43,39.33,41.22,43.11,45.0],"runs":{"0.12":{"eta_meV":0.12,"ward_residual":1.1796119636642288e-16,"origin_residual":2.862293735361732e-17,"two_me":[0.0400734,0.0401213,0.0259157,0.0156391,0.0092842,0.0055787,0.0034407,0.0021893,0.001438,0.0009735,0.0006777,0.0004837,0.0003532,0.0002632,0.0001997,0.000154,0.0001205,9.56e-05,7.67e-05,6.22e-05,5.1e-05,4.22e-05,3.52e-05,2.95e-05],"bare_eta0":[-0.0400734,-0.0401213,-0.0259157,-0.0156391,-0.0092842,-0.0055787,-0.0034407,-0.0021893,-0.001438,-0.0009735,-0.0006777,-0.0004837,-0.0003532,-0.0002632,-0.0001997,-0.000154,-0.0001205,-9.56e-05,-7.67e-05,-6.22e-05,-5.1e-05,-4.22e-05,-3.52e-05,-2.95e-05],"bare_broad":[-0.0399044,-0.0404686,-0.0266026,-0.0161942,-0.0096527,-0.0058138,-0.0035922,-0.0022895,-0.0015064,-0.0010216,-0.0007124,-0.0005094,-0.0003727,-0.0002782,-0.0002115,-0.0001635,-0.0001282,-0.0001019,-8.19e-05,-6.66e-05,-5.47e-05,-4.53e-05,-3.79e-05,-3.19e-05],"qns_corr":[0.000169,-0.0003473,-0.0006869,-0.0005551,-0.0003685,-0.0002351,-0.0001515,-0.0001002,-6.83e-05,-4.8e-05,-3.47e-05,-2.57e-05,-1.95e-05,-1.51e-05,-1.19e-05,-9.5e-06,-7.7e-06,-6.3e-06,-5.2e-06,-4.4e-06,-3.7e-06,-3.2e-06,-2.7e-06,-2.3e-06]},"0.25":{"eta_meV":0.25,"ward_residual":1.1796119636642288e-16,"origin_residual":2.862293735361732e-17,"two_me":[0.0400734,0.0401213,0.0259157,0.0156391,0.0092842,0.0055787,0.0034407,0.0021893,0.001438,0.0009735,0.0006777,0.0004837,0.0003532,0.0002632,0.0001997,0.000154,0.0001205,9.56e-05,7.67e-05,6.22e-05,5.1e-05,4.22e-05,3.52e-05,2.95e-05],"bare_eta0":[-0.0400734,-0.0401213,-0.0259157,-0.0156391,-0.0092842,-0.0055787,-0.0034407,-0.0021893,-0.001438,-0.0009735,-0.0006777,-0.0004837,-0.0003532,-0.0002632,-0.0001997,-0.000154,-0.0001205,-9.56e-05,-7.67e-05,-6.22e-05,-5.1e-05,-4.22e-05,-3.52e-05,-2.95e-05],"bare_broad":[-0.0393342,-0.0407752,-0.0275569,-0.0169863,-0.0101782,-0.0061479,-0.0038072,-0.002432,-0.0016041,-0.0010907,-0.0007628,-0.0005472,-0.0004016,-0.0003009,-0.0002295,-0.000178,-0.0001401,-0.0001118,-9.02e-05,-7.36e-05,-6.07e-05,-5.05e-05,-4.23e-05,-3.58e-05],"qns_corr":[0.0007392,-0.0006539,-0.0016411,-0.0013472,-0.000894,-0.0005691,-0.0003664,-0.0002427,-0.000166,-0.0001172,-8.52e-05,-6.35e-05,-4.84e-05,-3.77e-05,-2.98e-05,-2.4e-05,-1.96e-05,-1.62e-05,-1.35e-05,-1.14e-05,-9.7e-06,-8.3e-06,-7.2e-06,-6.2e-06]},"0.50":{"eta_meV":0.5,"ward_residual":1.1796119636642288e-16,"origin_residual":2.862293735361732e-17,"two_me":[0.0400734,0.0401213,0.0259157,0.0156391,0.0092842,0.0055787,0.0034407,0.0021893,0.001438,0.0009735,0.0006777,0.0004837,0.0003532,0.0002632,0.0001997,0.000154,0.0001205,9.56e-05,7.67e-05,6.22e-05,5.1e-05,4.22e-05,3.52e-05,2.95e-05],"bare_eta0":[-0.0400734,-0.0401213,-0.0259157,-0.0156391,-0.0092842,-0.0055787,-0.0034407,-0.0021893,-0.001438,-0.0009735,-0.0006777,-0.0004837,-0.0003532,-0.0002632,-0.0001997,-0.000154,-0.0001205,-9.56e-05,-7.67e-05,-6.22e-05,-5.1e-05,-4.22e-05,-3.52e-05,-2.95e-05],"bare_broad":[-0.0371675,-0.0393817,-0.027468,-0.0171846,-0.0103625,-0.0062805,-0.0038998,-0.0024982,-0.001653,-0.0011282,-0.0007923,-0.000571,-0.0004212,-0.0003171,-0.0002433,-0.0001897,-0.0001502,-0.0001205,-9.78e-05,-8.03e-05,-6.66e-05,-5.57e-05,-4.7e-05,-4e-05],"qns_corr":[0.0029058,0.0007396,-0.0015523,-0.0015455,-0.0010783,-0.0007018,-0.000459,-0.0003089,-0.000215,-0.0001547,-0.0001147,-8.73e-05,-6.8e-05,-5.4e-05,-4.36e-05,-3.57e-05,-2.96e-05,-2.49e-05,-2.11e-05,-1.81e-05,-1.56e-05,-1.35e-05,-1.18e-05,-1.04e-05]}}}};
+    let activeTab = 0;
+
+    function cssVar(name) {
+      return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+
+    function setTab(idx) {
+      activeTab = idx;
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("onclick") === "setTab(" + idx + ")"));
+      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + idx));
+      renderAll();
+    }
+
+    function setupCanvas(id) {
+      const cv = document.getElementById(id);
+      const dpr = window.devicePixelRatio || 1;
+      const rect = cv.getBoundingClientRect();
+      const w = Math.max(320, Math.round(rect.width || 580));
+      const h = Math.max(220, Math.round(rect.height || 315));
+      cv.width = w * dpr;
+      cv.height = h * dpr;
+      const ctx = cv.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      return { ctx, w, h };
+    }
+
+    function drawAxes(ctx, w, h, pad, xmin, xmax, ymin, ymax, xlabel, ylabel) {
+      const fg = cssVar("--fg"), muted = cssVar("--muted"), grid = cssVar("--grid");
+      ctx.strokeStyle = grid;
+      ctx.lineWidth = 1;
+      ctx.fillStyle = muted;
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (h - pad.t - pad.b) * (i / 4);
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        const val = ymax - (ymax - ymin) * (i / 4);
+        ctx.textAlign = "right";
+        ctx.fillText(Math.abs(val) < 1e-2 && val !== 0 ? val.toExponential(1) : val.toFixed(2), pad.l - 6, y + 3);
+      }
+      for (let i = 0; i <= 4; i++) {
+        const x = pad.l + (w - pad.l - pad.r) * (i / 4);
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
+        const val = xmin + (xmax - xmin) * (i / 4);
+        ctx.textAlign = "center";
+        ctx.fillText(val.toFixed(1), x, h - pad.b + 15);
+      }
+      if (ymin < 0 && ymax > 0) {
+        const y0 = pad.t + (h - pad.t - pad.b) * (ymax / (ymax - ymin));
+        ctx.strokeStyle = muted;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(pad.l, y0); ctx.lineTo(w - pad.r, y0); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.fillStyle = fg;
+      ctx.font = "600 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(xlabel, pad.l + (w - pad.l - pad.r) / 2, h - 5);
+      ctx.save();
+      ctx.translate(13, pad.t + (h - pad.t - pad.b) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(ylabel, 0, 0);
+      ctx.restore();
+    }
+
+    function plotLine(ctx, xs, ys, pad, w, h, xmin, xmax, ymin, ymax, color, lw, dash) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw || 2.2;
+      ctx.setLineDash(dash || []);
+      ctx.beginPath();
+      for (let i = 0; i < xs.length; i++) {
+        const px = pad.l + ((xs[i] - xmin) / (xmax - xmin)) * (w - pad.l - pad.r);
+        const py = pad.t + ((ymax - ys[i]) / (ymax - ymin)) * (h - pad.t - pad.b);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    function renderTab0() {
+      const sgn = parseFloat(document.getElementById("sel-polarity").value);
+      const modeR = document.getElementById("sel-hall-right").value;
+      const H = DATA.hall;
+      const ts = H.temperatures_K;
+      const yMaj = H.kitaev_majorana.map(v => sgn * v);
+      const yKag = H.kagome_magnon.map(v => sgn * v);
+      const yRu = H.rucl3_magnon.map(v => sgn * v);
+      const ySS10 = H.ss_triplon.map(v => sgn * v * 10.0);
+
+      document.getElementById("kpi-hall").innerHTML = `
+        <div class="kpi"><div class="k">Kitaev Majorana Low-T Limit</div><div class="v">${(yMaj[0]).toFixed(4)} κ₀/T</div></div>
+        <div class="kpi"><div class="k">Kagome FM+DM Chern</div><div class="v">[${H.kagome_cherns.map(c => c * sgn).join(", ")}] (∑C = 0)</div></div>
+        <div class="kpi"><div class="k">Tilted α-RuCl₃ 14 T Chern</div><div class="v">[${H.rucl3_cherns.map(c => c * sgn).join(", ")}] (∑C = 0)</div></div>
+        <div class="kpi"><div class="k">SrCu₂(BO₃)₂ 1.4 T Composite C</div><div class="v">[${H.ss_cherns_1p4T.map(c => c * sgn).join(", ")}]</div></div>
+      `;
+
+      const c1 = setupCanvas("cv-hall-curves");
+      const pad = { l: 54, r: 16, t: 16, b: 34 };
+      const allY = yMaj.concat(yKag, yRu, ySS10);
+      const ymin = Math.min(-0.56, ...allY) * 1.08;
+      const ymax = Math.max(0.56, ...allY) * 1.08;
+      drawAxes(c1.ctx, c1.w, c1.h, pad, 0, 80, ymin, ymax, "Temperature T (K)", "(κ_xy / T) / (κ₀ / T)");
+      plotLine(c1.ctx, ts, yMaj, pad, c1.w, c1.h, 0, 80, ymin, ymax, "#38bdf8", 2.4);
+      plotLine(c1.ctx, ts, yKag, pad, c1.w, c1.h, 0, 80, ymin, ymax, "#fb7185", 2.2);
+      plotLine(c1.ctx, ts, yRu, pad, c1.w, c1.h, 0, 80, ymin, ymax, "#fbbf24", 2.2);
+      plotLine(c1.ctx, ts, ySS10, pad, c1.w, c1.h, 0, 80, ymin, ymax, "#a78bfa", 2.2, [5, 3]);
+
+      const c2 = setupCanvas("cv-hall-right");
+      if (modeR === "ss_dome") {
+        document.getElementById("title-hall-right").textContent = "SrCu₂(BO₃)₂: thermal Hall conductance versus field at 15 K";
+        document.getElementById("desc-hall-right").innerHTML = "The signal is odd in field and vanishes at <code>B_z = 0</code>. Near <code>|B_c| ≈ 2.5 T</code> the triplon bands touch and their Chern numbers change from <code>(±2, 0, ∓2)</code> to <code>(0, 0, 0)</code>: the bands become topologically trivial.";
+        document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> Shastry–Sutherland dimer model with DM interaction. <b>Method</b> bond-operator theory; Chern numbers of the triplon bands. <b>Status</b> approximate (non-interacting triplons). <b>Code</b> <code>thermal_hall.ShastrySutherlandTriplonThermalHall</code>';
+        const bs = H.ss_bz_scan_T;
+        const ys = H.ss_bz_kxy_15K.map(v => v * 1e3);
+        const ym = Math.max(...ys.map(Math.abs)) * 1.18;
+        drawAxes(c2.ctx, c2.w, c2.h, pad, bs[0], bs[bs.length - 1], -ym, ym, "Axial Field B_z (T)", "10³ × (κ_xy / T) / (κ₀ / T)");
+        plotLine(c2.ctx, bs, ys, pad, c2.w, c2.h, bs[0], bs[bs.length - 1], -ym, ym, "#a78bfa", 2.4);
+        for (let i = 0; i < bs.length; i++) {
+          const px = pad.l + ((bs[i] - bs[0]) / (bs[bs.length - 1] - bs[0])) * (c2.w - pad.l - pad.r);
+          const py = pad.t + ((ym - ys[i]) / (2 * ym)) * (c2.h - pad.t - pad.b);
+          const topo = H.ss_bz_cherns[i][0] !== 0;
+          c2.ctx.fillStyle = Math.abs(bs[i]) < 1e-6 ? "#94a3b8" : (topo ? "#2dd4bf" : "#fb7185");
+          c2.ctx.beginPath(); c2.ctx.arc(px, py, 3.6, 0, 2 * Math.PI); c2.ctx.fill();
+        }
+      } else {
+        const grid = (modeR === "kag_flux" ? H.kagome_flux_band0 : H.rucl3_flux_band0);
+        const nk = grid.length;
+        document.getElementById("title-hall-right").textContent = modeR === "kag_flux"
+          ? "Kagome ferromagnet with DM: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "+1" : "−1") + ")"
+          : "α-RuCl₃ at 14 T: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "−1" : "+1") + ")";
+        document.getElementById("desc-hall-right").innerHTML = "Where in the Brillouin zone the lowest magnon band acquires its Berry curvature (axes: <code>q = f₁ b₁ + f₂ b₂</code>). The total over the zone is the band Chern number that sets the sign of the thermal Hall signal.";
+        document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> spin-wave Hamiltonian of the ordered / polarized state. <b>Method</b> Berry flux of the lowest magnon band on each plaquette of a discretized Brillouin zone; the sum over plaquettes is the Chern number. <b>Status</b> approximate (linear spin-wave theory). <b>Code</b> <code>thermal_hall.compute_magnon_thermal_hall</code>';
+        let vmax = 1e-9;
+        for (let i = 0; i < nk; i++) for (let j = 0; j < nk; j++) vmax = Math.max(vmax, Math.abs(grid[i][j]));
+        const pw = (c2.w - pad.l - pad.r) / nk, ph = (c2.h - pad.t - pad.b) / nk;
+        for (let i = 0; i < nk; i++) {
+          for (let j = 0; j < nk; j++) {
+            const u = (sgn * grid[i][j]) / vmax;
+            const r = u > 0 ? Math.round(40 + 210 * u) : Math.round(40 * (1 + u));
+            const b = u < 0 ? Math.round(40 + 210 * (-u)) : Math.round(40 * (1 - u));
+            const g = Math.round(45 + 110 * (1 - Math.abs(u)));
+            c2.ctx.fillStyle = `rgb(${r},${g},${b})`;
+            c2.ctx.fillRect(pad.l + i * pw, pad.t + (nk - 1 - j) * ph, Math.ceil(pw), Math.ceil(ph));
+          }
+        }
+        drawAxes(c2.ctx, c2.w, c2.h, pad, 0, 1, 0, 1, "Reciprocal Fraction f₁ (b₁)", "Reciprocal Fraction f₂ (b₂)");
+      }
+    }
+
+    function renderTab1() {
+      const etaKey = document.getElementById("sel-kubo-eta").value;
+      const K = DATA.kubo;
+      const R = K.runs[etaKey];
+      const ts = K.temperatures_K;
+      document.getElementById("kpi-kubo").innerHTML = `
+        <div class="kpi"><div class="k">0D Ward Residual (η → 0⁺)</div><div class="v">${R.ward_residual.toExponential(2)}</div></div>
+        <div class="kpi"><div class="k">Origin-Shift M_E^z Residual</div><div class="v">${R.origin_residual.toExponential(2)}</div></div>
+        <div class="kpi"><div class="k">Broadening η</div><div class="v">${R.eta_meV.toFixed(2)} meV</div></div>
+        <div class="kpi"><div class="k">Certification Scope</div><div class="v">finite_eta_diagnostic</div></div>
+      `;
+      const pad = { l: 58, r: 16, t: 16, b: 34 };
+      const c1 = setupCanvas("cv-kubo-ward");
+      const all1 = R.bare_eta0.concat(R.two_me, R.bare_broad);
+      const ym1 = Math.max(...all1.map(Math.abs)) * 1.15;
+      drawAxes(c1.ctx, c1.w, c1.h, pad, ts[0], ts[ts.length - 1], -ym1, ym1, "Temperature T (K)", "(κ_xy / T) / (κ₀ / T)");
+      plotLine(c1.ctx, ts, R.bare_eta0, pad, c1.w, c1.h, ts[0], ts[ts.length - 1], -ym1, ym1, "#fb7185", 2.3);
+      plotLine(c1.ctx, ts, R.two_me, pad, c1.w, c1.h, ts[0], ts[ts.length - 1], -ym1, ym1, "#2dd4bf", 2.3);
+      plotLine(c1.ctx, ts, R.bare_broad, pad, c1.w, c1.h, ts[0], ts[ts.length - 1], -ym1, ym1, "#fbbf24", 2.1, [5, 3]);
+
+      const c2 = setupCanvas("cv-kubo-corr");
+      const allC = Object.values(K.runs).flatMap(o => o.qns_corr);
+      const ymin2 = Math.min(...allC, 0) * 1.18, ymax2 = Math.max(...allC, 1e-4) * 1.18;
+      drawAxes(c2.ctx, c2.w, c2.h, pad, ts[0], ts[ts.length - 1], ymin2, ymax2, "Temperature T (K)", "Corrected κ_xy^tr(T; η) / (κ₀)");
+      plotLine(c2.ctx, ts, K.runs["0.12"].qns_corr, pad, c2.w, c2.h, ts[0], ts[ts.length - 1], ymin2, ymax2, "#38bdf8", etaKey === "0.12" ? 2.8 : 1.5);
+      plotLine(c2.ctx, ts, K.runs["0.25"].qns_corr, pad, c2.w, c2.h, ts[0], ts[ts.length - 1], ymin2, ymax2, "#2dd4bf", etaKey === "0.25" ? 2.8 : 1.5);
+      plotLine(c2.ctx, ts, K.runs["0.50"].qns_corr, pad, c2.w, c2.h, ts[0], ts[ts.length - 1], ymin2, ymax2, "#a78bfa", etaKey === "0.50" ? 2.8 : 1.5);
+    }
+
+    function renderTab2() {
+      const B = DATA.bec;
+      const obsKey = document.getElementById("sel-bec-map").value;
+      document.getElementById("kpi-bec").innerHTML = `
+        <div class="kpi"><div class="k">Saturation QCP H_s (H ∥ a)</div><div class="v">${B.H_s_T.toFixed(3)} T</div></div>
+        <div class="kpi"><div class="k">Yb³⁺ CEF Gap Δ₁ / g_a</div><div class="v">${B.cef_energies_meV[2].toFixed(2)} meV / ${B.g_in_plane.toFixed(2)}</div></div>
+        <div class="kpi"><div class="k">Interlayer Ratio J_⊥ / J</div><div class="v">${B.J_perp_over_J.toExponential(1)}</div></div>
+        <div class="kpi"><div class="k">Maxwell |(∂M/∂T)−(∂S/∂H)|</div><div class="v">${B.maxwell_residual.toExponential(2)}</div></div>
+      `;
+      const pad = { l: 54, r: 16, t: 16, b: 34 };
+      const c1 = setupCanvas("cv-bec-heatmap");
+      const mat = B[obsKey];
+      const nt = B.temperatures_K.length, nh = B.fields_T.length;
+      const hmin = B.fields_T[0], hmax = B.fields_T[nh - 1];
+      const tmin = B.temperatures_K[0], tmax = B.temperatures_K[nt - 1];
+      let vmin = Infinity, vmax = -Infinity;
+      for (let it = 0; it < nt; it++) for (let ih = 0; ih < nh; ih++) {
+        let v = mat[it][ih];
+        if (obsKey === "C_over_T") v = Math.min(v, 3.2);
+        vmin = Math.min(vmin, v); vmax = Math.max(vmax, v);
+      }
+      const cw = (c1.w - pad.l - pad.r) / nh, ch = (c1.h - pad.t - pad.b) / nt;
+      for (let it = 0; it < nt; it++) {
+        for (let ih = 0; ih < nh; ih++) {
+          let v = mat[it][ih];
+          if (obsKey === "C_over_T") v = Math.min(v, 3.2);
+          if (obsKey === "dMdT") {
+            const lim = Math.max(Math.abs(vmin), Math.abs(vmax), 1e-6);
+            const u = v / lim;
+            const r = u > 0 ? Math.round(35 + 215 * u) : Math.round(35 * (1 + u));
+            const b = u < 0 ? Math.round(35 + 215 * (-u)) : Math.round(35 * (1 - u));
+            const g = Math.round(40 + 130 * (1 - Math.abs(u)));
+            c1.ctx.fillStyle = `rgb(${r},${g},${b})`;
+          } else {
+            const u = Math.max(0, Math.min(1, (v - vmin) / Math.max(1e-9, vmax - vmin)));
+            const r = Math.round(18 + 235 * Math.pow(u, 0.85));
+            const g = Math.round(28 + 165 * Math.sin(Math.PI * Math.pow(u, 0.75)));
+            const b = Math.round(65 + 175 * (1 - u));
+            c1.ctx.fillStyle = `rgb(${r},${g},${b})`;
+          }
+          c1.ctx.fillRect(pad.l + ih * cw, pad.t + (nt - 1 - it) * ch, Math.ceil(cw), Math.ceil(ch));
+        }
+      }
+      drawAxes(c1.ctx, c1.w, c1.h, pad, hmin, hmax, tmin, tmax, "Magnetic Field H ∥ a (T)", "Temperature T (K)");
+      // Overlay BEC dome T_c(H)
+      plotLine(c1.ctx, B.fields_T, B.Tc_dome_K.map(t => Math.max(tmin, Math.min(tmax, t))), pad, c1.w, c1.h, hmin, hmax, tmin, tmax, "#ffffff", 2.4);
+      // Overlay Maxwell entropy ridge H_ridge(T)
+      c1.ctx.strokeStyle = "#fbbf24"; c1.ctx.lineWidth = 2.0; c1.ctx.setLineDash([5, 4]);
+      c1.ctx.beginPath();
+      for (let it = 0; it < nt; it++) {
+        const px = pad.l + ((B.entropy_ridge_T[it] - hmin) / (hmax - hmin)) * (c1.w - pad.l - pad.r);
+        const py = pad.t + ((tmax - B.temperatures_K[it]) / (tmax - tmin)) * (c1.h - pad.t - pad.b);
+        if (it === 0) c1.ctx.moveTo(px, py); else c1.ctx.lineTo(px, py);
+      }
+      c1.ctx.stroke(); c1.ctx.setLineDash([]);
+
+      // Right canvas: 2D Log T-matrix U_eff / U_bare
+      const c2 = setupCanvas("cv-bec-tmatrix");
+      drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, hmax, 0.10, 0.45, "Magnetic Field H ∥ a (T)", "U_eff(T, H) / U_bare");
+      const idxs = [0, 4, 10, nt - 1], cols = ["#38bdf8", "#2dd4bf", "#fbbf24", "#fb7185"];
+      idxs.forEach((it, k) => plotLine(c2.ctx, B.fields_T, B.U_ratio[it], pad, c2.w, c2.h, hmin, hmax, 0.10, 0.45, cols[k], 2.2));
+    }
+
+    function renderTab3() {
+      const B = DATA.bec;
+      const probe = document.getElementById("sel-bec-probe").value;
+      const pad = { l: 56, r: 16, t: 16, b: 34 };
+      const hmin = B.fields_T[0], hmax = B.fields_T[B.fields_T.length - 1];
+
+      const c1 = setupCanvas("cv-bec-mh");
+      drawAxes(c1.ctx, c1.w, c1.h, pad, hmin, hmax, 0.85, 1.90, "Magnetic Field H ∥ a (T)", "Magnetization M (μ_B / Yb)");
+      const cols = ["#38bdf8", "#fbbf24", "#fb7185"];
+      for (let k = 0; k < 3; k++) {
+        plotLine(c1.ctx, B.fields_T, B.q2d_cmp_M_muB[k], pad, c1.w, c1.h, hmin, hmax, 0.85, 1.90, cols[k], 2.2);
+        c1.ctx.fillStyle = cols[k];
+        for (let ih = 0; ih < B.fields_T.length; ih += 2) {
+          const px = pad.l + ((B.fields_T[ih] - hmin) / (hmax - hmin)) * (c1.w - pad.l - pad.r);
+          const py = pad.t + ((1.90 - B.ed12_M_muB[k][ih]) / (1.90 - 0.85)) * (c1.h - pad.t - pad.b);
+          c1.ctx.beginPath(); c1.ctx.arc(px, py, 3.0, 0, 2 * Math.PI); c1.ctx.fill();
+        }
+      }
+
+      const c2 = setupCanvas("cv-bec-probe");
+      if (probe === "nmr_t1") {
+        document.getElementById("title-bec-probe").textContent = "³⁵Cl NMR relaxation rate log₁₀(1 / T₁ [s⁻¹]) across H_s = 5.93 T";
+        document.getElementById("desc-bec-probe").innerHTML = "The relaxation rate peaks at the quantum critical point and along <code>T_c(H)</code>, where low-energy magnons are most abundant. Above <code>H_s</code> a gap opens and the rate falls off as <code>∝ T exp(−Δ(H)/k_B T)</code>.";
+        document.getElementById("meth-bec-probe").innerHTML = '<b>Model</b> same Bose-gas description of YbCl₃. <b>Method</b> relaxation by scattering of a thermal magnon off the nucleus (two-magnon Raman process). <b>Status</b> approximate (dilute limit). <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code>';
+        drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, hmax, -3.5, 3.2, "Magnetic Field H ∥ a (T)", "log₁₀(1 / T₁ [s⁻¹])");
+        const tIdxs = [2, 6, 12, 21], pCols = ["#38bdf8", "#2dd4bf", "#fbbf24", "#fb7185"];
+        tIdxs.forEach((it, k) => {
+          const ys = B.inv_T1[it].map(v => Math.max(-3.5, Math.min(3.2, Math.log10(Math.max(1e-4, v)))));
+          plotLine(c2.ctx, B.fields_T, ys, pad, c2.w, c2.h, hmin, hmax, -3.5, 3.2, pCols[k], 2.2);
+        });
+      } else {
+        document.getElementById("title-bec-probe").textContent = "Magnon dispersion ω_±(q; H) [meV] above saturation, along Γ → K → M → Γ";
+        document.getElementById("desc-bec-probe").innerHTML = "Above <code>H_s</code> the magnon gap at <code>Γ</code> is <code>Δ(H) = g_a μ_B (H − H_s)</code>; it closes with a parabolic band bottom as <code>H → H_s</code>, which is what inelastic neutron scattering would see (solid: lower branch <code>ω_−</code>; dashed: upper branch <code>ω_+</code>).";
+        document.getElementById("meth-bec-probe").innerHTML = '<b>Model</b> YbCl₃ spin model above saturation. <b>Method</b> one-magnon states of the fully polarized state. <b>Status</b> exact for <code>H ≥ H_s</code>. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel</code>';
+        const keys = Object.keys(B.disp_by_H);
+        const nq = B.disp_by_H[keys[0]].acoustic_meV.length;
+        const xs = Array.from({ length: nq }, (_, i) => i / (nq - 1));
+        drawAxes(c2.ctx, c2.w, c2.h, pad, 0, 1, 0, 1.65, "BZ Path Γ (0) → K (0.35) → M (0.63) → Γ (1)", "Magnon Energy ħω (meV)");
+        const dCols = ["#38bdf8", "#2dd4bf", "#fb7185"];
+        keys.forEach((hk, k) => {
+          plotLine(c2.ctx, xs, B.disp_by_H[hk].acoustic_meV, pad, c2.w, c2.h, 0, 1, 0, 1.65, dCols[k], 2.3);
+          plotLine(c2.ctx, xs, B.disp_by_H[hk].optical_meV, pad, c2.w, c2.h, 0, 1, 0, 1.65, dCols[k], 1.7, [4, 3]);
+        });
+      }
+    }
+
+    function renderAll() {
+      if (activeTab === 0) renderTab0();
+      else if (activeTab === 1) renderTab1();
+      else if (activeTab === 2) renderTab2();
+      else renderTab3();
+    }
+
+    window.addEventListener("resize", () => requestAnimationFrame(renderAll));
+    window.addEventListener("DOMContentLoaded", renderAll);
+  </script>
+</body>
+</html>

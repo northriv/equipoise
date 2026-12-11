@@ -186,7 +186,7 @@ class TestPyrochloreSpinIceDeterministicCMC(unittest.TestCase):
         self.assertAlmostEqual(ki["points"][0]["M_111_muB_per_ion"], 10.0 / 3.0, delta=0.18)
         self.assertAlmostEqual(ki["points"][1]["M_111_muB_per_ion"], 5.0, delta=0.10)
         html_txt = render_lswt_spin_ice_html()
-        self.assertIn("lswt_spin_ice_explorer.html", html_txt)
+        self.assertIn("spin_ice_explorer.html", html_txt)
 
         lswt_exp = run_experiment(
             SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0, Jz=1.2, B_cubic=(0.0, 0.0, 2.0)),
