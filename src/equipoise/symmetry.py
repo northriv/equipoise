@@ -4190,6 +4190,17 @@ class SymmetryReducedSolver:
 # ============================================================================
 
 
+def _unreduced_dynamics_reference_bytes(dim: int, n_sites: int, n_times: int) -> int:
+    """
+    Peak complex128 storage of `exact_lehmann_dynamical_spin_correlations` on the full 3x3 tensor path:
+    site operators in the eigenbasis held twice (dict + stacked, `2 * 3 * n_sites` matrices), the
+    `(n_times, dim, dim)` phase tensor, one `(n_sites, dim, dim)` product buffer, the `(3, 3, dim, dim)`
+    cross term and the Hamiltonian / eigenvector workspace (about 4 matrices).
+    """
+    n_mats = 2 * 3 * int(n_sites) + int(n_times) + int(n_sites) + 9 + 4
+    return 16 * int(dim) * int(dim) * n_mats
+
+
 def verify_symmetry_reduction_against_unreduced(
     model_or_spec: Any,
     *,
@@ -4201,12 +4212,19 @@ def verify_symmetry_reduction_against_unreduced(
     t_max_meV_inv: float = 6.0,
     dt_meV_inv: float = 0.1,
     eta_broadening_meV: float = 0.45,
+    max_dynamics_reference_GiB: float = 4.0,
 ) -> Dict[str, Any]:
     """
     Cross-validates `SymmetryReducedSolver` directly against unreduced full-Hilbert-space solvers
     (`run_ftlm_thermodynamics(method="exact_full")` and `exact_lehmann_dynamical_spin_correlations`),
     separating rounding-precision algebraic residuals (`< 10^{-10}`) from measured wall-clock speedup
     `R_time = t_unreduced / t_reduced`!
+
+    The unreduced dynamics reference keeps every site operator and the full `(n_times, dim, dim)`
+    phase tensor in memory (about 2.3 GiB for 10 spin-1/2 sites, 9.4 GiB for 11, 40 GiB for 12 with the
+    default time grid). When that estimate exceeds `max_dynamics_reference_GiB` the dynamics comparison
+    is skipped (`dynamics_comparison is None`, reason in `dynamics_skipped_reason`) and the spectral
+    and thermodynamic comparisons are still returned.
     """
     from .ftlm import run_ftlm_thermodynamics
     from .thermo_dynamics import exact_lehmann_dynamical_spin_correlations
@@ -4262,7 +4280,20 @@ def verify_symmetry_reduction_against_unreduced(
 
     dyn_report: Dict[str, Any] | None = None
     obs_res = max(u_res, f_res, s_res, c_res, chi_res)
-    if check_dynamics and dim_f <= 4096:
+    dyn_skipped_reason: str | None = None
+    if not check_dynamics:
+        dyn_skipped_reason = "check_dynamics=False"
+    elif dim_f > 4096:
+        dyn_skipped_reason = f"unreduced dynamics reference limited to dim <= 4096 (got dim = {dim_f})"
+    else:
+        n_times_ref = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv)))) + 1
+        ref_gib = _unreduced_dynamics_reference_bytes(dim_f, int(solver.discovery.num_sites), n_times_ref) / float(1 << 30)
+        if ref_gib > float(max_dynamics_reference_GiB):
+            dyn_skipped_reason = (
+                f"unreduced dynamics reference needs about {ref_gib:.1f} GiB "
+                f"(> max_dynamics_reference_GiB = {float(max_dynamics_reference_GiB):g})"
+            )
+    if dyn_skipped_reason is None:
         t_d_red0 = time.perf_counter()
         dyn_red = solver.solve_dynamical_correlations(
             temps,
@@ -4324,6 +4355,7 @@ def verify_symmetry_reduction_against_unreduced(
         "specific_heat_residual_J_mol_K": c_res,
         "kubo_chi_tensor_residual_emu_mol": chi_res,
         "dynamics_comparison": dyn_report,
+        "dynamics_skipped_reason": dyn_skipped_reason,
         "all_exact_within_rounding": bool(
             solver.certificate.dimension_sum_verified
             and spec_res < 1.0e-9

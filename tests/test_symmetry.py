@@ -239,8 +239,16 @@ class TestAutomaticSymmetryReduction(unittest.TestCase):
         )
         sol_xxz = eq.SymmetryReducedSolver(sp_xxz)
         self.assertLess(sol_xxz.certificate.num_blocks, sol_dm.certificate.num_blocks)
-        ver_xxz = eq.verify_symmetry_reduction_against_unreduced(sp_xxz, temperatures_K=(2.0, 20.0))
+        self.assertIsNone(ver_dm["dynamics_skipped_reason"])
+        self.assertIsNotNone(ver_dm["dynamics_comparison"])
+        # A reference dynamics run above the memory budget is skipped, not attempted
+        ver_xxz = eq.verify_symmetry_reduction_against_unreduced(
+            sp_xxz, temperatures_K=(2.0, 20.0), max_dynamics_reference_GiB=0.0
+        )
         self.assertLess(ver_xxz["spectral_residual_meV"], 1.0e-10)
+        self.assertIsNone(ver_xxz["dynamics_comparison"])
+        self.assertIn("max_dynamics_reference_GiB", ver_xxz["dynamics_skipped_reason"])
+        self.assertTrue(ver_xxz["all_exact_within_rounding"])
 
 if __name__ == "__main__":
     unittest.main()
