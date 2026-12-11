@@ -387,6 +387,7 @@ from .symmetry import (
     discover_symmetries,
     verify_symmetry_reduction_against_unreduced,
 )
+from .provenance import software_provenance, symmetry_reduction_audit
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -397,7 +398,7 @@ from .versor import (
     VersorGroupM13,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -719,4 +720,6 @@ __all__ = [
     "SymmetryReducedSolver",
     "compute_ins_unpolarized_cross_section",
     "verify_symmetry_reduction_against_unreduced",
+    "software_provenance",
+    "symmetry_reduction_audit",
 ]
