@@ -211,6 +211,36 @@ class TestAutomaticSymmetryReduction(unittest.TestCase):
         # Every Kramers pair (2k, 2k+1) must be degenerate to machine precision
         np.testing.assert_allclose(spec_odd[0::2], spec_odd[1::2], atol=1.0e-12)
 
+    def test_dm_ring_u1_translation_blocks_do_not_double_fold_k_and_m(self) -> None:
+        # Uniform DM_z on a periodic XXZ ring: E(M, k) != E(M, -k). Time reversal only pairs
+        # (M, k) <-> (-M, -k), so +-k and +-M must not both be folded at fixed M != 0.
+        sp_dm = eq.SpinModelSpec(
+            family="heisenberg_xyz_chain",
+            n_sites=8,
+            boundary="periodic",
+            Jx=1.0,
+            Jy=1.0,
+            Jz=1.3,
+            Dm=(0.0, 0.0, 0.35),
+        )
+        sol_dm = eq.SymmetryReducedSolver(sp_dm)
+        self.assertEqual(sol_dm.discovery.continuous_spin_symmetry, "U(1)")
+        self.assertTrue(sol_dm.certificate.dimension_sum_verified)
+        ver_dm = eq.verify_symmetry_reduction_against_unreduced(sp_dm, temperatures_K=(2.0, 20.0))
+        self.assertLess(ver_dm["spectral_residual_meV"], 1.0e-10)
+        self.assertLess(ver_dm["internal_energy_residual_meV"], 1.0e-10)
+        # 1-magnon band: E(k) - E(-k) = -2 D sin(k) != 0 must be resolved as distinct blocks
+        spec_dm = sol_dm.full_spectrum_meV()
+        self.assertEqual(spec_dm.size, 256)
+
+        # Without DM the bond-reflection symmetry (k -> -k at fixed M) keeps the cheaper folded blocks
+        sp_xxz = eq.SpinModelSpec(
+            family="heisenberg_xyz_chain", n_sites=8, boundary="periodic", Jx=1.0, Jy=1.0, Jz=1.3
+        )
+        sol_xxz = eq.SymmetryReducedSolver(sp_xxz)
+        self.assertLess(sol_xxz.certificate.num_blocks, sol_dm.certificate.num_blocks)
+        ver_xxz = eq.verify_symmetry_reduction_against_unreduced(sp_xxz, temperatures_K=(2.0, 20.0))
+        self.assertLess(ver_xxz["spectral_residual_meV"], 1.0e-10)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1941,7 +1941,7 @@ def parse_qe_gipaw_output(
          `----- Fermi contact in MHz|Gauss|10^-4 cm^-1 -----` (`bare / GIPAW / core-relax / total`)
          -> `HyperfineCouplingEntry` (`resolution="site_summed"`).
          Set `include_core_relax=False` to take valence `bare + GIPAW` columns only (recommended on dense
-         solids where `qe-gipaw`'s experimental fixed `r_max = 5.0 Bohr` core-relaxation sphere overlaps
+         solids where `qe-gipaw`'s experimental default `core_relax_r_max = 5.0 Bohr` core-relaxation sphere overlaps
          neighboring ions!), and `spin_projection_factor` (e.g. from `lande_spin_projection_factor`)
          to project DFT spin moments onto `4f` `J`-multiplet moments,
       4. `g_tensor`: `Delta g - total` (or `Delta_g total (ppm)`) -> `g_e * I_3 + 10^-6 Delta_g`.

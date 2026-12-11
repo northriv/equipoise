@@ -2670,7 +2670,35 @@ def build_irrep_decomposition(
             "using fast U(1)_Sz x Translation x PointGroup decomposition."
         )
 
-    fold_neg_k = bool(fold_sym and (disc.time_reversal_conserved or any(g.is_improper_spatial and g.preserves_u1_axis for g in disc.generators)))
+    # +k <-> -k folding must be justified by a symmetry acting INSIDE the block family being folded:
+    #   - a unitary generator conjugating every translation into its inverse (g T g^-1 = T^-1) maps k -> -k;
+    #     at fixed U(1) magnetization M it must also preserve the U(1) axis (otherwise it maps M -> -M too),
+    #   - antiunitary time reversal maps (M, k) -> (-M, -k): it justifies the fold only where M -> -M is
+    #     immaterial (no U(1) splitting, SU(2) multiplets, or the M = 0 sector). With e.g. a uniform DM
+    #     vector E(M, k) != E(M, -k), so folding both +-k and +-M would double-count.
+    def _inverts_all_translations(g_perm: Sequence[int] | None) -> bool:
+        if g_perm is None or not t_perms:
+            return False
+        gp = np.asarray(g_perm, dtype=np.int64)
+        if gp.size != n_sites:
+            return False
+        for t_p in t_perms:
+            tp = np.asarray(t_p, dtype=np.int64)
+            t_inv = np.empty_like(tp)
+            t_inv[tp] = np.arange(tp.size, dtype=np.int64)
+            if not np.array_equal(gp[tp], t_inv[gp]):
+                return False
+        return True
+
+    _k_inverting_gens = [
+        g
+        for g in disc.generators
+        if g.kind in ("point_group", "spin_space_group") and _inverts_all_translations(g.site_permutation)
+    ]
+    fold_neg_k_any = bool(fold_sym and (disc.time_reversal_conserved or len(_k_inverting_gens) > 0))
+    fold_neg_k_fixed_m = bool(fold_sym and any(g.preserves_u1_axis for g in _k_inverting_gens))
+    fold_neg_k_m0 = bool(fold_sym and (fold_neg_k_fixed_m or disc.time_reversal_conserved))
+    fold_neg_k = fold_neg_k_any
     blocks_out: List[IrrepBlock] = []
     ambient_bases: Dict[Any, np.ndarray] = {}
     max_leak_mev = 0.0
@@ -2787,7 +2815,11 @@ def build_irrep_decomposition(
                 st_nd = sector_states[nd]
                 diag_nd, r_nd, c_nd, v_nd = _build_spin_half_ambient_sparse_coo(h_tab, st_nd, e_scale)
                 bloch_list = _build_translation_bloch_isometries(
-                    st_nd, n_sites, t_periods, t_perms, fold_neg_k=fold_neg_k
+                    st_nd,
+                    n_sites,
+                    t_periods,
+                    t_perms,
+                    fold_neg_k=(fold_neg_k_m0 if two_sz == 0 else fold_neg_k_fixed_m),
                 )
                 for m_tup, k_deg, v_k in bloch_list:
                     hv_k = _apply_sparse_coo_to_isometry(diag_nd, r_nd, c_nd, v_nd, v_k)
