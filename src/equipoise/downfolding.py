@@ -173,11 +173,15 @@ def build_octahedral_hopping_matrix(
 
     Supported formats in `bond_spec`:
       1. Explicit matrix: `{"matrix": [[...]], "axis": "z"}`
-      2. `90`-degree edge-sharing octahedra (`"geometry": "edge_90"` or `"angle": 90`):
+      2. Corundum / CIF Slater-Koster `d-p-d` + direct `d-d` pair geometry (`F8`):
+         `{"geometry": "corundum_sk", "shell_index": 1, "pressure_GPa": 0.0, ...}`
+      3. Wannier90 `*_hr.dat` (`WannierTightBinding`) block (`F8`):
+         `{"wannier_tb": tb, "R": (0, 0, 0), "site1_orbitals": [...], "site2_orbitals": [...]}`
+      4. `90`-degree edge-sharing octahedra (`"geometry": "edge_90"` or `"angle": 90`):
          Rau-Lee-Kee parameters `t2` (or `t`, oxygen `d-p-d` pi hopping), `t1`, `t3`, `t4`
          on `{d_yz, d_zx, d_xy}`, cyclically permuted for `axis in {"x", "y", "z"}` (plus
          optional `t_eg` direct `e_g` overlap when `n_orb == 5`).
-      3. `180`-degree corner-sharing octahedra (`"geometry": "corner_180"` or `"angle": 180`):
+      5. `180`-degree corner-sharing octahedra (`"geometry": "corner_180"` or `"angle": 180`):
          `t_pi` (or `t` when `n_orb == 3`) on the two active `t_2g` pi-orbitals and `t_sigma`
          (or `t` when `n_orb == 5` and `t_pi` is omitted, or explicit `t_sigma`) on the active
          axial `e_g` sigma-orbital (`d_{3z^2-r^2}` for `z`, `(+-sqrt(3)/2 d_{x^2-y^2} - 1/2 d_{3z^2-r^2})`
@@ -195,6 +199,32 @@ def build_octahedral_hopping_matrix(
                 f"Explicit bond hopping matrix shape {mat.shape} does not match n_orb = {n_orb}."
             )
         return mat, axis
+
+    if "wannier_tb" in bond_spec or "wannier_hr_text" in bond_spec:
+        mat_w = extract_wannier_pair_hopping_matrix(bond_spec, n_orb=n_orb)
+        return mat_w, axis
+
+    geom_chk = str(bond_spec.get("geometry", "")).strip().lower()
+    if geom_chk in ("corundum", "corundum_sk", "cif_sk", "slater_koster") or (
+        "shell_index" in bond_spec and ("cif" in bond_spec or "structure" in bond_spec or not geom_chk)
+    ):
+        sk_info = build_corundum_pair_hopping_matrix(
+            structure_or_cif=bond_spec.get("structure", bond_spec.get("cif", "corundum")),
+            shell_index=int(bond_spec.get("shell_index", 1)),
+            center_element=str(bond_spec.get("center_element", "Al")),
+            anion_element=str(bond_spec.get("anion_element", "O")),
+            pressure_GPa=float(bond_spec.get("pressure_GPa", 0.0)),
+            n_orb=n_orb,
+            V_pds_eV=float(bond_spec.get("V_pds_eV", -1.85)),
+            V_pdp_eV=float(bond_spec.get("V_pdp_eV", 0.95)),
+            delta_pd_eV=float(bond_spec.get("delta_pd_eV", 5.5)),
+            V_dds_eV=float(bond_spec.get("V_dds_eV", -0.55)),
+            V_ddp_eV=float(bond_spec.get("V_ddp_eV", 0.30)),
+            V_ddd_eV=float(bond_spec.get("V_ddd_eV", -0.06)),
+            r0_pd_A=float(bond_spec.get("r0_pd_A", 1.91)),
+            r0_dd_A=float(bond_spec.get("r0_dd_A", 2.654)),
+        )
+        return np.asarray(sk_info["hopping_matrix_meV"], dtype=np.complex128), axis
 
     # Also allow `t` to be passed directly as a nested 2D list/matrix (matching YAML `t: [[...]]`)
     t_raw = bond_spec.get("t")
@@ -628,8 +658,17 @@ def _second_order_sw_superexchange(
     h_sw = np.kron(h0_1, np.eye(d2, dtype=np.complex128)) + np.kron(
         np.eye(d1, dtype=np.complex128), h0_2
     )
-    e0_ground_sum = float(proj1.ion_result.ground_energy_raw_meV + proj2.ion_result.ground_energy_raw_meV)
-    # Diagonal energy approximation for denominators: E_0^(1) + E_0^(2) + diag(h_sw)
+    off1_arr = proj1.operator_dictionary.effective_operators.get("H_eff_abs_offset_meV")
+    off2_arr = proj2.operator_dictionary.effective_operators.get("H_eff_abs_offset_meV")
+    off1 = float(np.real(off1_arr[0, 0])) if off1_arr is not None else 0.0
+    off2 = float(np.real(off2_arr[0, 0])) if off2_arr is not None else 0.0
+    e0_ground_sum = float(
+        proj1.ion_result.ground_energy_raw_meV
+        + off1
+        + proj2.ion_result.ground_energy_raw_meV
+        + off2
+    )
+    # Diagonal energy approximation for denominators: E_base^(1) + E_base^(2) + diag(h_sw)
     e_ref_diag = e0_ground_sum + np.real(np.diag(h_sw))
 
     leak_sum = 0.0
@@ -912,11 +951,267 @@ class BondExchangeResult:
         }
 
 
+def _block_krylov_two_site_sector_factored(
+    m1: TransitionMetalIonCEF,
+    m2: TransitionMetalIonCEF,
+    t_orb_meV: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    n_eig: int,
+    *,
+    n_extra_rand: int = 3,
+    max_block_steps: int = 16,
+    tol: float = 1.0e-11,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Exact 2-site Fock-space Block Krylov eigensolver factored across charge sectors
+    `(n_1, n_2 = N_tot - n_1)`. Algebraically identical to `_build_two_site_sparse_coo`
+    to machine precision (`1e-14`) while avoiding `2.5M`-element `np.add.at` scatter loops
+    and solving `38,760`-dimensional `d^3 - d^3` (`Cr^3+ - Cr^3+`) on 1 CPU in `< 0.4 s`.
+
+    Returns `(w_low_ext, v_low_ext, v0_embedded)` in the concatenated charge-sector Fock basis.
+    """
+    n_o = m1.n_orb
+    m_modes = 2 * n_o
+    tot_elec = m1.n_elec + m2.n_elec
+    n1_min = max(0, tot_elec - m_modes)
+    n1_max = min(m_modes, tot_elec)
+    n1_list = list(range(n1_min, n1_max + 1))
+
+    def _build_site_sector_h(
+        ref_mod: TransitionMetalIonCEF, n_target: int
+    ) -> Tuple[Tuple[int, ...], Dict[int, int], np.ndarray]:
+        if n_target == 0:
+            return (0,), {0: 0}, np.zeros((1, 1), dtype=np.complex128)
+        if n_target == m_modes:
+            bs, s2i, w_closed, _ = _solve_closed_or_open_tm_sector(ref_mod, m_modes)
+            return bs, s2i, np.array([[complex(w_closed[0])]], dtype=np.complex128)
+        if n_target == ref_mod.n_elec:
+            return ref_mod.basis_states, ref_mod._state_to_idx, ref_mod.H_ion_meV
+        sec = TransitionMetalIonCEF(
+            f"{ref_mod.subshell}{n_target}",
+            one_body_cef_matrix_meV=ref_mod.h_cef_1body_meV,
+            soc_meV=ref_mod.soc_meV,
+            U_meV=ref_mod.U_meV,
+            J_hund_meV=ref_mod.J_hund_meV,
+            g_spin=ref_mod.g_spin,
+        )
+        if not np.allclose(sec.v2_orb_meV, ref_mod.v2_orb_meV, atol=1e-13):
+            sec.v2_orb_meV = ref_mod.v2_orb_meV.copy()
+            h_many = sec._lift_one_body(sec.h1_spin_orbital_meV)
+            if n_target >= 2:
+                h_many = h_many + sec._lift_two_body_orbital(sec.v2_orb_meV)
+            sec.H_ion_meV = 0.5 * (h_many + h_many.conj().T)
+        return sec.basis_states, sec._state_to_idx, sec.H_ion_meV
+
+    def _build_creation_tensor(
+        bs_lo: Tuple[int, ...], s2i_hi: Dict[int, int], d_hi: int
+    ) -> np.ndarray:
+        c_arr = np.zeros((m_modes, d_hi, len(bs_lo)), dtype=np.float64)
+        for col, st in enumerate(bs_lo):
+            for mode in range(m_modes):
+                sg, st_n = _fermion_create_sign_and_state(st, mode)
+                if sg:
+                    c_arr[mode, s2i_hi[st_n], col] = float(sg)
+        return c_arr
+
+    site1_h: Dict[int, Tuple[Tuple[int, ...], Dict[int, int], np.ndarray]] = {}
+    site2_h: Dict[int, Tuple[Tuple[int, ...], Dict[int, int], np.ndarray]] = {}
+    for n1 in n1_list:
+        site1_h[n1] = _build_site_sector_h(m1, n1)
+    if m1 is m2:
+        for n1 in n1_list:
+            n2 = tot_elec - n1
+            site2_h[n2] = site1_h[n2] if n2 in site1_h else _build_site_sector_h(m2, n2)
+    else:
+        for n1 in n1_list:
+            n2 = tot_elec - n1
+            site2_h[n2] = _build_site_sector_h(m2, n2)
+
+    # Offsets and dimensions of each (n1, n2) sector
+    sectors: List[Tuple[int, int, int, int, int]] = []  # (n1, n2, d1, d2, offset)
+    off = 0
+    trace_sum = 0.0
+    for n1 in n1_list:
+        n2 = tot_elec - n1
+        h1_mat = site1_h[n1][2]
+        h2_mat = site2_h[n2][2]
+        d1_s, d2_s = h1_mat.shape[0], h2_mat.shape[0]
+        sectors.append((n1, n2, d1_s, d2_s, off))
+        trace_sum += float(np.real(np.trace(h1_mat))) * d2_s + float(np.real(np.trace(h2_mat))) * d1_s
+        off += d1_s * d2_s
+    d_cluster = off
+    mean_d = trace_sum / float(max(1, d_cluster))
+
+    # Build creation operators C_1[n1 -> n1+1] and pre-contracted hopping operators A2_tilde[n2 -> n2-1]
+    hop_links: List[Tuple[int, int, float, np.ndarray, np.ndarray]] = []
+    # Each link: (k_lo, k_hi, coeff_sign, C1_modes [active_p, d1_hi, d1_lo], A2_tilde [active_p, d2_hi_for_lo_n1=n2-1, d2_lo=n2])
+    c1_cache: Dict[int, np.ndarray] = {}
+    c2_cache: Dict[int, np.ndarray] = {}
+    for k in range(len(sectors) - 1):
+        n1_lo, n2_lo, d1_lo, d2_lo, _ = sectors[k]
+        n1_hi, n2_hi, d1_hi, d2_hi, _ = sectors[k + 1]
+        # Note: n1_hi == n1_lo + 1 and n2_hi == n2_lo - 1
+        if n1_lo not in c1_cache:
+            c1_cache[n1_lo] = _build_creation_tensor(site1_h[n1_lo][0], site1_h[n1_hi][1], d1_hi)
+        if m1 is m2 and n2_hi in c1_cache:
+            c2_n2hi = c1_cache[n2_hi]
+        else:
+            if n2_hi not in c2_cache:
+                c2_cache[n2_hi] = _build_creation_tensor(site2_h[n2_hi][0], site2_h[n2_lo][1], d2_lo)
+            c2_n2hi = c2_cache[n2_hi]
+
+        c1_arr = c1_cache[n1_lo]  # (m_modes, d1_hi, d1_lo)
+        # Annihilation on site 2 from n2_lo -> n2_hi = n2_lo - 1 is transpose of creation n2_hi -> n2_lo:
+        a2_arr = np.transpose(c2_n2hi, (0, 2, 1))  # (m_modes, d2_hi, d2_lo)
+
+        c1_active: List[np.ndarray] = []
+        a2_tilde_active: List[np.ndarray] = []
+        for a in range(n_o):
+            row_t = t_orb_meV[a, :]
+            if np.max(np.abs(row_t)) <= 1.0e-15:
+                continue
+            for s in (0, 1):
+                p = 2 * a + s
+                # Sum_b T[a, b] A_2[2*b + s]
+                a2_comb = np.zeros((d2_hi, d2_lo), dtype=np.complex128)
+                for b in range(n_o):
+                    tab = complex(row_t[b])
+                    if abs(tab) > 1.0e-15:
+                        a2_comb += tab * a2_arr[2 * b + s]
+                if np.max(np.abs(a2_comb)) > 1.0e-15:
+                    c1_active.append(c1_arr[p])
+                    a2_tilde_active.append(a2_comb)
+
+        if c1_active:
+            # H_hop^(2->1) = sum_{a,b,s} (-T_{ab}) c^+_{1, 2a+s} c_{2, 2b+s}; acting on |n1_lo, n2_lo> picks up (-1)^{n1_lo}
+            ferm_sign = -1.0 if (n1_lo & 1) else 1.0
+            coeff_fwd = -ferm_sign
+            hop_links.append(
+                (
+                    k,
+                    k + 1,
+                    coeff_fwd,
+                    np.asarray(c1_active, dtype=np.complex128),
+                    np.asarray(a2_tilde_active, dtype=np.complex128),
+                )
+            )
+
+    h1_mats = [site1_h[s[0]][2] for s in sectors]
+    h2_mats_T = [site2_h[s[1]][2].T for s in sectors]
+
+    def _matvec_block(x_blk: np.ndarray) -> np.ndarray:
+        b_w = x_blk.shape[1]
+        out = -mean_d * x_blk
+        # 1. Exact intra-sector single-ion Hamiltonians H_1^(n1) otimes I + I otimes H_2^(n2)
+        for k, (_, _, d1_s, d2_s, off_s) in enumerate(sectors):
+            sl = slice(off_s, off_s + d1_s * d2_s)
+            psi = x_blk[sl, :].reshape(d1_s, d2_s, b_w)
+            # H1 @ psi: (d1_s, d1_s) @ (d1_s, d2_s * b_w)
+            y1 = (h1_mats[k] @ psi.reshape(d1_s, d2_s * b_w)).reshape(d1_s, d2_s, b_w)
+            # psi @_2 H2^T: permute (d1_s, b_w, d2_s) @ H2^T -> permute back
+            psi_p = psi.transpose(0, 2, 1).reshape(d1_s * b_w, d2_s)
+            y2 = (psi_p @ h2_mats_T[k]).reshape(d1_s, b_w, d2_s).transpose(0, 2, 1)
+            out[sl, :] += (y1 + y2).reshape(d1_s * d2_s, b_w)
+
+        # 2. Exact inter-sector hopping (2 -> 1 and exact Hermitian adjoint 1 -> 2)
+        for k_lo, k_hi, c_fwd, c1_act, a2_act in hop_links:
+            _, _, d1_lo, d2_lo, off_lo = sectors[k_lo]
+            _, _, d1_hi, d2_hi, off_hi = sectors[k_hi]
+            sl_lo = slice(off_lo, off_lo + d1_lo * d2_lo)
+            sl_hi = slice(off_hi, off_hi + d1_hi * d2_hi)
+            psi_lo = x_blk[sl_lo, :].reshape(d1_lo, d2_lo, b_w)
+            psi_hi = x_blk[sl_hi, :].reshape(d1_hi, d2_hi, b_w)
+
+            acc_hi = np.zeros((d1_hi, d2_hi, b_w), dtype=np.complex128)
+            acc_lo = np.zeros((d1_lo, d2_lo, b_w), dtype=np.complex128)
+            for idx_p in range(c1_act.shape[0]):
+                c1_p = c1_act[idx_p]  # (d1_hi, d1_lo), real
+                a2_p = a2_act[idx_p]  # (d2_hi, d2_lo), complex
+                # Forward: c_fwd * C1_p @ psi_lo @ A2_p^T
+                tmp_f = (c1_p @ psi_lo.reshape(d1_lo, d2_lo * b_w)).reshape(d1_hi, d2_lo, b_w)
+                tmp_f2 = (
+                    tmp_f.transpose(0, 2, 1).reshape(d1_hi * b_w, d2_lo) @ a2_p.T
+                ).reshape(d1_hi, b_w, d2_hi).transpose(0, 2, 1)
+                acc_hi += c_fwd * tmp_f2
+
+                # Exact Hermitian conjugate: c_fwd * C1_p^T @ psi_hi @ A2_p^*
+                tmp_b = (c1_p.conj().T @ psi_hi.reshape(d1_hi, d2_hi * b_w)).reshape(d1_lo, d2_hi, b_w)
+                tmp_b2 = (
+                    tmp_b.transpose(0, 2, 1).reshape(d1_lo * b_w, d2_hi) @ np.conj(a2_p)
+                ).reshape(d1_lo, b_w, d2_lo).transpose(0, 2, 1)
+                acc_lo += c_fwd * tmp_b2
+
+            out[sl_hi, :] += acc_hi.reshape(d1_hi * d2_hi, b_w)
+            out[sl_lo, :] += acc_lo.reshape(d1_lo * d2_lo, b_w)
+        return out
+
+    # Embed reference V_0 = V_1 otimes V_2 directly into the neutral (m1.n_elec, m2.n_elec) block
+    d12 = v1.shape[1] * v2.shape[1]
+    v0 = np.zeros((d_cluster, d12), dtype=np.complex128)
+    for n1_s, n2_s, d1_s, d2_s, off_s in sectors:
+        if n1_s == m1.n_elec and n2_s == m2.n_elec:
+            v0[off_s : off_s + d1_s * d2_s, :] = np.kron(v1, v2)
+            break
+
+    rng = np.random.default_rng(seed)
+    r_extra = rng.standard_normal((d_cluster, n_extra_rand)) + 1j * rng.standard_normal(
+        (d_cluster, n_extra_rand)
+    )
+    seed_blk = np.hstack([v0, r_extra])
+    q_basis, _ = np.linalg.qr(seed_blk)
+    b_width = q_basis.shape[1]
+
+    basis_blocks: List[np.ndarray] = [q_basis]
+    hq_blocks: List[np.ndarray] = []
+    q_all = q_basis
+
+    w_best = np.zeros(n_eig, dtype=np.float64)
+    v_best = q_all[:, :n_eig]
+
+    for _ in range(max_block_steps):
+        cur_q = basis_blocks[-1]
+        hq = _matvec_block(cur_q)
+        hq_blocks.append(hq)
+
+        hq_all = np.hstack(hq_blocks)
+        h_proj = q_all.conj().T @ hq_all
+        h_proj = 0.5 * (h_proj + h_proj.conj().T)
+        ew, ev = np.linalg.eigh(h_proj)
+        k_use = min(n_eig, ew.size)
+        r_vecs = q_all @ ev[:, :k_use]
+        hr_vecs = hq_all @ ev[:, :k_use]
+        res_vecs = hr_vecs - r_vecs * ew[None, :k_use]
+        max_res = float(np.max(np.linalg.norm(res_vecs, axis=0)))
+        w_best = ew[:k_use] + mean_d
+        v_best = r_vecs
+        if max_res <= tol and k_use >= n_eig:
+            break
+        if q_all.shape[1] + b_width >= d_cluster:
+            break
+
+        w_next = hq - q_all @ (q_all.conj().T @ hq)
+        w_next = w_next - q_all @ (q_all.conj().T @ w_next)
+        q_next, r_mat = np.linalg.qr(w_next)
+        keep_cols = [j for j in range(q_next.shape[1]) if abs(r_mat[j, j]) > 1.0e-12]
+        if not keep_cols:
+            break
+        q_next = q_next[:, keep_cols]
+        basis_blocks.append(q_next)
+        q_all = np.hstack([q_all, q_next])
+
+    return w_best, v_best, v0
+
+
 def downfold_two_site_exchange(
-    proj1: ProjectedMultipletResult,
+    proj1: ProjectedMultipletResult | SingleIonResult,
     bond_spec: Mapping[str, Any] | np.ndarray,
     *,
-    proj2: ProjectedMultipletResult | None = None,
+    proj2: ProjectedMultipletResult | SingleIonResult | None = None,
+    keep: Any = None,
+    keep1: Any = None,
+    keep2: Any = None,
     bond_label: str = "z",
     energy_unit: str = "meV",
     method: str = "auto",
@@ -928,11 +1223,29 @@ def downfold_two_site_exchange(
 ) -> BondExchangeResult:
     """
     Executes Stage 3 (`exchange`) on a 2-ion bond `(proj1, proj2)` coupled by `bond_spec`
-    (either a declarative dict `{"angle": 90, "axis": "z", "t2": 150.0, ...}` or an explicit
-    `n_orb x n_orb` hopping matrix in `energy_unit`).
+    (an explicit `n_orb x n_orb` matrix, octahedral `edge_90` / `corner_180` dict, corundum/CIF
+    Slater-Koster `{"geometry": "corundum_sk", "shell_index": 1, ...}` dict, or Wannier90 block).
+    Also accepts raw `SingleIonResult` objects together with `F4` multiplet selectors `keep` /
+    `keep1` / `keep2` (e.g. `keep={"label": "4A2"}` or `keep={"label": "2E"}`).
     """
-    p2 = proj2 if proj2 is not None else proj1
-    m1 = proj1.ion_result.model
+    if isinstance(proj1, SingleIonResult):
+        sel1 = keep1 if keep1 is not None else (keep if keep is not None else "lowest_multiplet")
+        p1 = project_low_energy_multiplet(proj1, keep=sel1, strict=strict)
+    else:
+        p1 = proj1
+
+    if proj2 is None:
+        if keep2 is not None and keep2 != (keep1 if keep1 is not None else keep):
+            p2 = project_low_energy_multiplet(p1.ion_result, keep=keep2, strict=strict)
+        else:
+            p2 = p1
+    elif isinstance(proj2, SingleIonResult):
+        sel2 = keep2 if keep2 is not None else (keep if keep is not None else "lowest_multiplet")
+        p2 = project_low_energy_multiplet(proj2, keep=sel2, strict=strict)
+    else:
+        p2 = proj2
+
+    m1 = p1.ion_result.model
     m2 = p2.ion_result.model
     if not isinstance(m1, TransitionMetalIonCEF) or not isinstance(m2, TransitionMetalIonCEF):
         raise ValueError(
@@ -954,11 +1267,11 @@ def downfold_two_site_exchange(
     tot_modes = 2 * (2 * m1.n_orb)
     tot_elec = m1.n_elec + m2.n_elec
     d_cluster = math.comb(tot_modes, tot_elec)
-    v1 = proj1.operator_dictionary.isometry
+    v1 = p1.operator_dictionary.isometry
     v2 = p2.operator_dictionary.isometry
     d1, d2 = v1.shape[1], v2.shape[1]
     d12 = d1 * d2
-    s1 = proj1.effective_spin
+    s1 = p1.effective_spin
     s2 = p2.effective_spin
 
     meth = str(method).strip().lower()
@@ -979,24 +1292,60 @@ def downfold_two_site_exchange(
         )
 
     # Always compute exact full-multiplet 2nd-order SW resolvent (< 15 ms even for d^5-d^5)
-    h_sw, leak_sw, ct_gap_sw = _second_order_sw_superexchange(proj1, p2, t_mat_meV)
+    h_sw, leak_sw, ct_gap_sw = _second_order_sw_superexchange(p1, p2, t_mat_meV)
     dec_sw = _decompose_two_site_spin_hamiltonian(h_sw, s1, s2, bond_axis=axis)
     j_sw_mat = dec_sw["exchange_tensor_meV"]
 
     if use_exact_lowdin:
-        states, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(m1, m2, t_mat_meV)
-        m_modes = 2 * m1.n_orb
-        # Embed reference product isometry V_0 = V_1 otimes V_2 (d_cluster x d12)
-        b1 = np.asarray(m1.basis_states, dtype=np.int32)
-        b2 = np.asarray(m2.basis_states, dtype=np.int32)
-        prod_masks = (b1[:, None] | (b2[None, :] << m_modes)).reshape(-1)
-        prod_rows = idx_lut[prod_masks]
-        v0_prod = np.kron(v1, v2)  # (D1 * D2, d12)
-        v0 = np.zeros((d_cluster, d12), dtype=np.complex128)
-        v0[prod_rows, :] = v0_prod
-
+        is_ground_pair = (
+            len(p1.certificate.selected_indices) > 0
+            and p1.certificate.selected_indices[0] == 0
+            and len(p2.certificate.selected_indices) > 0
+            and p2.certificate.selected_indices[0] == 0
+        )
+        if not is_ground_pair and d_cluster > 1500:
+            raise ProjectionRefusalError(
+                "exact_lowdin on excited single-ion multiplets requires d_cluster <= 1500 (e.g. shell='t2g3'); "
+                "use method='second_order_sw' or downfold_excited_pair_exchange for full 5-orbital excited pairs."
+            )
         n_target_eig = min(d_cluster, d12 + 2)
-        if d_cluster <= 600:
+        if d_cluster <= 1500 and not is_ground_pair:
+            states, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(m1, m2, t_mat_meV)
+            m_modes = 2 * m1.n_orb
+            b1 = np.asarray(m1.basis_states, dtype=np.int32)
+            b2 = np.asarray(m2.basis_states, dtype=np.int32)
+            prod_masks = (b1[:, None] | (b2[None, :] << m_modes)).reshape(-1)
+            prod_rows = idx_lut[prod_masks]
+            v0 = np.zeros((d_cluster, d12), dtype=np.complex128)
+            v0[prod_rows, :] = np.kron(v1, v2)
+            h_dense = np.zeros((d_cluster, d_cluster), dtype=np.complex128)
+            np.add.at(h_dense, (rows, cols), vals)
+            h_dense = 0.5 * (h_dense + h_dense.conj().T)
+            mean_d = float(np.real(np.trace(h_dense))) / float(d_cluster)
+            w_all, v_all = np.linalg.eigh(
+                h_dense - mean_d * np.eye(d_cluster, dtype=np.complex128)
+            )
+            w_all = np.asarray(w_all + mean_d, dtype=np.float64)
+            # State-specific target-subspace selection by maximum overlap with V_0
+            ov_weights = np.sum(np.abs(v0.conj().T @ v_all) ** 2, axis=0)
+            sel_cols = np.sort(np.argsort(ov_weights)[-d12:])
+            e_rel_low = np.asarray(w_all[sel_cols] - float(w_all[sel_cols[0]]), dtype=np.float64)
+            psi_low = v_all[:, sel_cols]
+            other_idx = [idx for idx in range(d_cluster) if idx not in set(int(x) for x in sel_cols)]
+            gap_mev = (
+                min(min(abs(float(w_all[idx] - ev)) for ev in w_all[sel_cols]) for idx in other_idx)
+                if other_idx
+                else float("inf")
+            )
+        elif d_cluster <= 600:
+            states, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(m1, m2, t_mat_meV)
+            m_modes = 2 * m1.n_orb
+            b1 = np.asarray(m1.basis_states, dtype=np.int32)
+            b2 = np.asarray(m2.basis_states, dtype=np.int32)
+            prod_masks = (b1[:, None] | (b2[None, :] << m_modes)).reshape(-1)
+            prod_rows = idx_lut[prod_masks]
+            v0 = np.zeros((d_cluster, d12), dtype=np.complex128)
+            v0[prod_rows, :] = np.kron(v1, v2)
             h_dense = np.zeros((d_cluster, d_cluster), dtype=np.complex128)
             np.add.at(h_dense, (rows, cols), vals)
             h_dense = 0.5 * (h_dense + h_dense.conj().T)
@@ -1006,18 +1355,24 @@ def downfold_two_site_exchange(
             )
             w_low_ext = np.asarray(w_all[:n_target_eig] + mean_d, dtype=np.float64)
             v_low_ext = v_all[:, :n_target_eig]
-        else:
-            w_low_ext, v_low_ext = _block_krylov_lowest_eigenpairs(
-                d_cluster, rows, cols, vals, v0, n_target_eig
+            e_rel_low = np.asarray(w_low_ext[:d12] - float(w_low_ext[0]), dtype=np.float64)
+            gap_mev = (
+                float(w_low_ext[d12] - w_low_ext[d12 - 1])
+                if w_low_ext.size > d12
+                else float("inf")
             )
-
-        e_rel_low = np.asarray(w_low_ext[:d12] - float(w_low_ext[0]), dtype=np.float64)
-        gap_mev = (
-            float(w_low_ext[d12] - w_low_ext[d12 - 1])
-            if w_low_ext.size > d12
-            else float("inf")
-        )
-        psi_low = v_low_ext[:, :d12]
+            psi_low = v_low_ext[:, :d12]
+        else:
+            w_low_ext, v_low_ext, v0 = _block_krylov_two_site_sector_factored(
+                m1, m2, t_mat_meV, v1, v2, n_target_eig
+            )
+            e_rel_low = np.asarray(w_low_ext[:d12] - float(w_low_ext[0]), dtype=np.float64)
+            gap_mev = (
+                float(w_low_ext[d12] - w_low_ext[d12 - 1])
+                if w_low_ext.size > d12
+                else float("inf")
+            )
+            psi_low = v_low_ext[:, :d12]
 
         # Löwdin symmetric canonical projection: S = V_0^dag Psi_low = U_S Sigma_S W_S^dag
         s_ov = v0.conj().T @ psi_low
@@ -2451,4 +2806,886 @@ def run_downfolding_pipeline(
         ftlm_result=ftlm_compat,
         thermo_result=thermo_res,
         observations=obs_out,
+    )
+
+
+# ============================================================================
+# 6. F8: Corundum/CIF Slater-Koster, Wannier90 Pair Hopping, Resource Estimator
+#    & Resonant Excited-Pair (`^2E x ^4A_2 (+) ^4A_2 x ^2E`) Downfolding
+# ============================================================================
+
+
+@functools.lru_cache(maxsize=1)
+def _real_d_quadrupole_tensors() -> np.ndarray:
+    """
+    Returns the 5 orthonormal `3 x 3` symmetric traceless Cartesian tensors `Q_alpha`
+    (`Tr(Q_a Q_b) = delta_{ab}`) for real cubic `d`-orbitals ordered as
+    `(0: d_yz, 1: d_zx, 2: d_xy, 3: d_{x^2-y^2}, 4: d_{3z^2-r^2})`.
+    """
+    q = np.zeros((5, 3, 3), dtype=np.float64)
+    s2 = 1.0 / math.sqrt(2.0)
+    s6 = 1.0 / math.sqrt(6.0)
+    # 0: d_yz
+    q[0, 1, 2] = q[0, 2, 1] = s2
+    # 1: d_zx
+    q[1, 0, 2] = q[1, 2, 0] = s2
+    # 2: d_xy
+    q[2, 0, 1] = q[2, 1, 0] = s2
+    # 3: d_{x^2 - y^2}
+    q[3, 0, 0] = s2
+    q[3, 1, 1] = -s2
+    # 4: d_{3z^2 - r^2}
+    q[4, 0, 0] = -s6
+    q[4, 1, 1] = -s6
+    q[4, 2, 2] = 2.0 * s6
+    return q
+
+
+def _d_orbital_rotation_matrix(rot_3x3: np.ndarray) -> np.ndarray:
+    """
+    Exact `SO(5)` Wigner `l = 2` rotation matrix `D^(2)(R)` (`5 x 5`) mapping local real cubic
+    `d`-orbitals (oriented by `R in SO(3)`, `r_global = R @ r_local`) into global real `d`-orbitals:
+    `D^(2)_{a, b}(R) = Tr(Q_a R Q_b R^T)`.
+    """
+    r = np.asarray(rot_3x3, dtype=np.float64).reshape(3, 3)
+    q = _real_d_quadrupole_tensors()
+    # Rotated local tensors in global frame: Q_rot[b, i, j] = sum_{m,n} R[i,m] Q[b,m,n] R[j,n]
+    q_rot = np.einsum("im,bmn,jn->bij", r, q, r)
+    return np.einsum("aij,bij->ab", q, q_rot)
+
+
+def slater_koster_dp_matrix(
+    bond_vec_d_to_p_A: Sequence[float],
+    *,
+    V_pds_meV: float,
+    V_pdp_meV: float,
+) -> np.ndarray:
+    """
+    Exact `SO(3)`-covariant Slater-Koster (1954, Table I) `5 x 3` `d-p` hopping matrix
+    `<d_alpha(0) | H | p_j(r)>` along `r = r_p - r_d` for real `d = (yz, zx, xy, x^2-y^2, 3z^2-r^2)`
+    and real `p = (p_x, p_y, p_z)`.
+    """
+    rv = np.asarray(bond_vec_d_to_p_A, dtype=np.float64).reshape(3)
+    dist = float(np.linalg.norm(rv))
+    if dist <= 1.0e-12:
+        raise ValueError("Zero-length d-p bond vector in slater_koster_dp_matrix.")
+    u = rv / dist
+    q = _real_d_quadrupole_tensors()
+    q_sig = math.sqrt(1.5) * (np.outer(u, u) - np.eye(3, dtype=np.float64) / 3.0)
+    v_sig = np.einsum("aij,ij->a", q, q_sig)  # (5,)
+    proj_perp = np.eye(3, dtype=np.float64) - np.outer(u, u)
+    qu = np.einsum("aij,j->ai", q, u)  # (5, 3)
+    t_sig = float(V_pds_meV) * np.outer(v_sig, u)
+    t_pi = float(V_pdp_meV) * math.sqrt(2.0) * (qu @ proj_perp)
+    return t_sig + t_pi
+
+
+def slater_koster_dd_matrix(
+    bond_vec_1_to_2_A: Sequence[float],
+    *,
+    V_dds_meV: float,
+    V_ddp_meV: float,
+    V_ddd_meV: float,
+) -> np.ndarray:
+    """
+    Exact `SO(3)`-covariant Slater-Koster (1954, Table I) `5 x 5` `d-d` hopping matrix
+    `<d_alpha(r_1) | H | d_beta(r_2)>` along `r = r_2 - r_1`.
+    """
+    rv = np.asarray(bond_vec_1_to_2_A, dtype=np.float64).reshape(3)
+    dist = float(np.linalg.norm(rv))
+    if dist <= 1.0e-12:
+        raise ValueError("Zero-length d-d bond vector in slater_koster_dd_matrix.")
+    u = rv / dist
+    q = _real_d_quadrupole_tensors()
+    q_sig = math.sqrt(1.5) * (np.outer(u, u) - np.eye(3, dtype=np.float64) / 3.0)
+    v_sig = np.einsum("aij,ij->a", q, q_sig)
+    p_sig = np.outer(v_sig, v_sig)
+
+    proj_perp = np.eye(3, dtype=np.float64) - np.outer(u, u)
+    qu = np.einsum("aij,j->ai", q, u)  # (5, 3)
+    p_pi = 2.0 * (qu @ proj_perp @ qu.T)
+    p_del = np.eye(5, dtype=np.float64) - p_sig - p_pi
+    return float(V_dds_meV) * p_sig + float(V_ddp_meV) * p_pi + float(V_ddd_meV) * p_del
+
+
+def apply_hydrostatic_pressure_to_structure(
+    structure_or_cif: Any = "corundum",
+    pressure_GPa: float = 0.0,
+    *,
+    linear_compressibility_ab_per_GPa: float = 1.22e-3,
+    linear_compressibility_c_per_GPa: float = 1.36e-3,
+) -> Any:
+    """
+    Applies anisotropic hydrostatic compression to a crystal structure (defaulting to
+    experimental `alpha-Al2O3` linear compressibilities `beta_a = 1.22e-3 GPa^-1`,
+    `beta_c = 1.36e-3 GPa^-1` [Finger & Hazen, J. Appl. Phys. 49, 5823 (1978)] for `2 GPa`
+    exchange-trend studies in `F8`).
+    """
+    from dataclasses import replace as _dc_replace
+    from .substitutional_lattice import resolve_crystal_structure
+
+    struct = resolve_crystal_structure(structure_or_cif)
+    p = float(pressure_GPa)
+    if abs(p) <= 1.0e-15:
+        return struct
+
+    # Murnaghan-like positive scaling (1 + 3 * beta * P)^(-1/3) ~ 1 - beta * P at low pressure
+    if 1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p <= 0.05:
+        raise ValueError(f"Unphysical tensile/negative volume at pressure_GPa={p}.")
+    s_ab = (1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p) ** (-1.0 / 3.0)
+    s_c = (1.0 + 3.0 * float(linear_compressibility_c_per_GPa) * p) ** (-1.0 / 3.0)
+    strain_diag = np.array([s_ab, s_ab, s_c], dtype=np.float64)
+
+    new_lat = struct.lattice_vectors_angstrom * strain_diag[None, :]
+    new_sites = tuple(
+        _dc_replace(s, cart_coords_angstrom=(s.frac_coords @ new_lat)) for s in struct.sites
+    )
+    return _dc_replace(struct, lattice_vectors_angstrom=new_lat, sites=new_sites)
+
+
+def _fit_local_trigonal_octahedral_frame(ligand_vecs_A: Sequence[np.ndarray]) -> np.ndarray:
+    """
+    Fits a right-handed local octahedral cubic frame `R in SO(3)` (`r_cryst = R @ r_local_cubic`)
+    whose trigonal `[1, 1, 1] / sqrt(3)` axis aligns strictly with crystallographic `+c = (0, 0, 1)`
+    (matching `SingleIonSpec` / `CRYST_TO_CUBIC_MATRIX`) while aligning `(+x, +y, +z)` with the 3
+    upper (`z > 0`) ligand bonds and `(-x, -y, -z)` with the 3 lower (`z < 0`) ligand bonds.
+    """
+    r_base = CRYST_TO_CUBIC_MATRIX.T  # columns = cubic x, y, z in crystallographic frame; [1,1,1]/sqrt(3) = +z_cryst
+
+    def _c3_director(vecs: Sequence[np.ndarray]) -> complex:
+        acc = 0.0 + 0.0j
+        for v in vecs:
+            vv = np.asarray(v, dtype=np.float64).reshape(3)
+            rho = math.hypot(float(vv[0]), float(vv[1]))
+            if rho <= 1.0e-12:
+                continue
+            ang = math.atan2(float(vv[1]), float(vv[0]))
+            if float(vv[2]) < 0.0:
+                ang += math.pi
+            acc += complex(math.cos(3.0 * ang), math.sin(3.0 * ang))
+        return acc
+
+    z_base = _c3_director([r_base[:, 0], r_base[:, 1], r_base[:, 2], -r_base[:, 0], -r_base[:, 1], -r_base[:, 2]])
+    z_site = _c3_director(ligand_vecs_A)
+    if abs(z_site) <= 1.0e-12 or abs(z_base) <= 1.0e-12:
+        return r_base.copy()
+    dphi = (cmath_phase := math.atan2(z_site.imag, z_site.real) - math.atan2(z_base.imag, z_base.real)) / 3.0
+    c_p, s_p = math.cos(dphi), math.sin(dphi)
+    rz = np.array([[c_p, -s_p, 0.0], [s_p, c_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ r_base
+
+
+def build_corundum_pair_hopping_matrix(
+    structure_or_cif: Any = "corundum",
+    shell_index: int = 1,
+    *,
+    center_element: str = "Al",
+    anion_element: str = "O",
+    pressure_GPa: float = 0.0,
+    n_orb: int = 5,
+    V_pds_eV: float = -1.85,
+    V_pdp_eV: float = 0.95,
+    delta_pd_eV: float = 5.5,
+    V_dds_eV: float = -0.55,
+    V_ddp_eV: float = 0.30,
+    V_ddd_eV: float = -0.06,
+    r0_pd_A: float = 1.91,
+    r0_dd_A: float = 2.654,
+    anion_bond_cutoff_A: float = 2.25,
+) -> Dict[str, Any]:
+    """
+    Constructs the microscopic inter-site `d-d` + oxygen-mediated `d-p-d` Slater-Koster hopping
+    matrix `T` [in `meV`, for `H_hop = -sum_{a,b,s} (T_{ab} c^+_{1,a,s} c_{2,b,s} + h.c.)`] for
+    neighbor shell `shell_index` (`1 = face-sharing 1nn`, `2 = edge-sharing 2nn`, `3 = corner-sharing 3nn`,
+    `4 = corner-sharing 4nn`) directly from a corundum or general oxide CIF (`F8` + `F11`).
+
+    Handles non-ideal bond angles (`~84.6 deg` face-sharing `1nn`, `~93.6 deg` edge-sharing `2nn`,
+    `~120.4 deg` / `~132.2 deg` corner-sharing `3nn`/`4nn`), sublattice octahedral rotations around
+    the trigonal `c`-axis, and hydrostatic pressure compression (`pressure_GPa`, e.g. `2.0 GPa`)
+    via Harrison power-law scaling `V_pd ~ (r0_pd / r)^3.5` and `V_dd ~ (r0_dd / r)^5.0`.
+    """
+    from .substitutional_lattice import _lattice_search_bounds, enumerate_neighbor_shells
+
+    if n_orb not in (3, 5):
+        raise ValueError(f"n_orb must be 3 ('t2g') or 5 ('d'), got {n_orb}.")
+    if float(delta_pd_eV) <= 0.0:
+        raise ValueError(f"Charge-transfer gap delta_pd_eV must be positive, got {delta_pd_eV}.")
+
+    struct = apply_hydrostatic_pressure_to_structure(structure_or_cif, pressure_GPa=pressure_GPa)
+    shell_data = enumerate_neighbor_shells(
+        struct,
+        center_element=center_element,
+        anion_element=anion_element,
+        max_distance_A=4.5,
+        anion_bond_cutoff_A=anion_bond_cutoff_A,
+    )
+    shells = shell_data["shells"]
+    sh_match = [s for s in shells if int(s.shell_index) == int(shell_index)]
+    if not sh_match:
+        raise ValueError(
+            f"Requested shell_index={shell_index} not found within 4.5 A; available shells: "
+            f"{[int(s.shell_index) for s in shells]}."
+        )
+    sh_info = sh_match[0]
+
+    cat_sites = [s for s in struct.sites if s.element.lower() == center_element.strip().lower()]
+    anion_sites = [s for s in struct.sites if s.element.lower() == anion_element.strip().lower()]
+    lat = struct.lattice_vectors_angstrom
+
+    r1 = np.asarray(cat_sites[0].cart_coords_angstrom, dtype=np.float64)
+    dr = np.asarray(sh_info.representative_vector_A, dtype=np.float64)
+    r2 = r1 + dr
+    r_mm = float(np.linalg.norm(dr))
+
+    # Locate first-shell anion ligands around r1 and r2
+    b1, b2, b3 = _lattice_search_bounds(lat, float(anion_bond_cutoff_A) + r_mm + 0.2)
+    anion_carts = np.array([s.cart_coords_angstrom for s in anion_sites], dtype=np.float64)
+
+    lig1_map: Dict[Tuple[int, int, int, int], np.ndarray] = {}
+    lig2_map: Dict[Tuple[int, int, int, int], np.ndarray] = {}
+    for i1 in range(-b1, b1 + 1):
+        for i2 in range(-b2, b2 + 1):
+            for i3 in range(-b3, b3 + 1):
+                sh_c = i1 * lat[0] + i2 * lat[1] + i3 * lat[2]
+                pts = anion_carts + sh_c[None, :]
+                d1 = np.linalg.norm(pts - r1[None, :], axis=1)
+                d2 = np.linalg.norm(pts - r2[None, :], axis=1)
+                for ia in np.where((d1 > 1.0e-5) & (d1 <= float(anion_bond_cutoff_A)))[0]:
+                    lig1_map[(int(ia), i1, i2, i3)] = pts[int(ia)]
+                for ia in np.where((d2 > 1.0e-5) & (d2 <= float(anion_bond_cutoff_A)))[0]:
+                    lig2_map[(int(ia), i1, i2, i3)] = pts[int(ia)]
+
+    r_frame1 = _fit_local_trigonal_octahedral_frame([p - r1 for p in lig1_map.values()])
+    r_frame2 = _fit_local_trigonal_octahedral_frame([p - r2 for p in lig2_map.values()])
+    d_rot1 = _d_orbital_rotation_matrix(r_frame1)  # global <- local_1
+    d_rot2 = _d_orbital_rotation_matrix(r_frame2)  # global <- local_2
+
+    # 1. Direct metal-metal d-d hopping (Harrison r^-5 scaling)
+    scale_dd = (float(r0_dd_A) / r_mm) ** 5.0
+    t_dd_glob = slater_koster_dd_matrix(
+        dr,
+        V_dds_meV=1000.0 * float(V_dds_eV) * scale_dd,
+        V_ddp_meV=1000.0 * float(V_ddp_eV) * scale_dd,
+        V_ddd_meV=1000.0 * float(V_ddd_eV) * scale_dd,
+    )
+    # Convention: H_hop = -T c_1^+ c_2 => T = -<d_1 | H_1body | d_2>
+    t_direct_local = -(d_rot1.T @ t_dd_glob @ d_rot2)
+
+    # 2. Oxygen-mediated d-p-d super-hopping across all shared bridging anions:
+    #    H_eff(1<-2) = -sum_k <d_1|H|p_k><p_k|H|d_2> / Delta_pd => T_dpd = +sum_k V_{1,p_k} V_{2,p_k}^T / Delta_pd
+    shared_keys = sorted(set(lig1_map.keys()).intersection(lig2_map.keys()))
+    delta_pd_mev = 1000.0 * float(delta_pd_eV)
+    t_dpd_glob = np.zeros((5, 5), dtype=np.float64)
+    bridging_details: List[Dict[str, float]] = []
+    for k_sh in shared_keys:
+        ro = lig1_map[k_sh]
+        v_1o = ro - r1
+        v_2o = ro - r2
+        d_1o = float(np.linalg.norm(v_1o))
+        d_2o = float(np.linalg.norm(v_2o))
+        sc1 = (float(r0_pd_A) / d_1o) ** 3.5
+        sc2 = (float(r0_pd_A) / d_2o) ** 3.5
+        v1_dp = slater_koster_dp_matrix(
+            v_1o,
+            V_pds_meV=1000.0 * float(V_pds_eV) * sc1,
+            V_pdp_meV=1000.0 * float(V_pdp_eV) * sc1,
+        )
+        v2_dp = slater_koster_dp_matrix(
+            v_2o,
+            V_pds_meV=1000.0 * float(V_pds_eV) * sc2,
+            V_pdp_meV=1000.0 * float(V_pdp_eV) * sc2,
+        )
+        t_dpd_glob += (v1_dp @ v2_dp.T) / delta_pd_mev
+        cos_ang = float(np.clip(np.dot(-v_1o, -v_2o) / max(1.0e-15, d_1o * d_2o), -1.0, 1.0))
+        bridging_details.append(
+            {
+                "d1_O_A": d_1o,
+                "d2_O_A": d_2o,
+                "angle_M_O_M_deg": math.degrees(math.acos(cos_ang)),
+            }
+        )
+
+    t_dpd_local = d_rot1.T @ t_dpd_glob @ d_rot2
+    t_tot_5 = (t_direct_local + t_dpd_local).astype(np.complex128)
+    t_out = t_tot_5[:3, :3].copy() if n_orb == 3 else t_tot_5
+    t_dir_out = t_direct_local[:3, :3].copy() if n_orb == 3 else t_direct_local
+    t_dpd_out = t_dpd_local[:3, :3].copy() if n_orb == 3 else t_dpd_local
+
+    return {
+        "shell_index": int(shell_index),
+        "pressure_GPa": float(pressure_GPa),
+        "distance_A": r_mm,
+        "sharing_topology": sh_info.sharing_topology,
+        "shared_anion_count": len(shared_keys),
+        "bridging_angles_deg": list(sh_info.bridging_angles_deg),
+        "bridging_bonds": bridging_details,
+        "hopping_matrix_meV": t_out,
+        "direct_dd_matrix_meV": np.asarray(t_dir_out, dtype=np.complex128),
+        "oxygen_dpd_matrix_meV": np.asarray(t_dpd_out, dtype=np.complex128),
+        "site1_local_cubic_frame": r_frame1,
+        "site2_local_cubic_frame": r_frame2,
+    }
+
+
+def extract_wannier_pair_hopping_matrix(
+    bond_spec: Mapping[str, Any],
+    *,
+    n_orb: int = 5,
+) -> np.ndarray:
+    """
+    Extracts the `n_orb x n_orb` inter-site hopping matrix `T` [in `meV`, following the
+    Equipoise convention `H_hop = -T c_1^+ c_2 + h.c.` => `T = -H_Wannier(R)[orb1, orb2]`]
+    from a `WannierTightBinding` object or `*_hr.dat` text (`F8`).
+    """
+    from .abinitio import WannierTightBinding, parse_wannier90_hr
+
+    if "wannier_tb" in bond_spec and isinstance(bond_spec["wannier_tb"], WannierTightBinding):
+        tb = bond_spec["wannier_tb"]
+    elif "wannier_hr_text" in bond_spec:
+        tb = parse_wannier90_hr(str(bond_spec["wannier_hr_text"]))
+    else:
+        raise ValueError("Expected 'wannier_tb' (WannierTightBinding) or 'wannier_hr_text' in bond_spec.")
+
+    r_cell_raw = bond_spec.get("R", bond_spec.get("cell_offset", (0, 0, 0)))
+    r_cell = (int(r_cell_raw[0]), int(r_cell_raw[1]), int(r_cell_raw[2]))
+    if "site_u" in bond_spec and "site_v" in bond_spec:
+        t_blk = tb.hopping_block_meV(int(bond_spec["site_u"]), int(bond_spec["site_v"]), r_cell)
+        if t_blk.shape != (n_orb, n_orb):
+            raise ValueError(f"Wannier site hopping block shape {t_blk.shape} does not match n_orb={n_orb}.")
+        return np.asarray(t_blk, dtype=np.complex128)
+
+    orb1 = list(bond_spec.get("site1_orbitals", list(range(n_orb))))
+    orb2 = list(
+        bond_spec.get(
+            "site2_orbitals",
+            list(range(n_orb, 2 * n_orb)) if tb.num_wann >= 2 * n_orb else list(range(n_orb)),
+        )
+    )
+    if len(orb1) != n_orb or len(orb2) != n_orb:
+        raise ValueError(
+            f"Wannier orbital index slices ({len(orb1)}, {len(orb2)}) must match n_orb={n_orb}."
+        )
+    idx = tb._find_r_index(r_cell)
+    if idx is None:
+        return np.zeros((n_orb, n_orb), dtype=np.complex128)
+    sign_conv = float(bond_spec.get("wannier_sign", -1.0))
+    h_slice = tb.h_r_meV[idx][np.ix_(orb1, orb2)] / float(tb.ndegen[idx])
+    return (sign_conv * np.asarray(h_slice, dtype=np.complex128)).reshape(n_orb, n_orb)
+
+
+def estimate_two_site_downfolding_resources(
+    spec: Any,
+    *,
+    method: str = "auto",
+    max_exact_2site_dim: int = 10000,
+) -> Dict[str, Any]:
+    """
+    Predicts Hilbert-space dimension (e.g. `38,760` for `5`-orbital `d^3 - d^3` `Cr^3+` pairs),
+    charge-sector decomposition, memory footprint (`MiB`), and 1-CPU wall-clock runtime (`s`)
+    before launching `downfold_two_site_exchange` or `downfold_excited_pair_exchange` (`F8`).
+    """
+    from .single_ion import _TM_ION_PRESETS
+
+    def _infer_norb_nelec_tdim(obj: Any) -> Tuple[int, int, int, str]:
+        if isinstance(obj, ProjectedMultipletResult):
+            mod = obj.ion_result.model
+            if not isinstance(mod, TransitionMetalIonCEF):
+                raise ValueError("2-site downfolding resource estimator requires a transition-metal ion.")
+            return mod.n_orb, mod.n_elec, obj.certificate.target_dim, obj.ion_result.spec.shell
+        if isinstance(obj, SingleIonResult):
+            mod = obj.model
+            if not isinstance(mod, TransitionMetalIonCEF):
+                raise ValueError("2-site downfolding resource estimator requires a transition-metal ion.")
+            return mod.n_orb, mod.n_elec, 4, obj.spec.shell
+        if isinstance(obj, SingleIonSpec):
+            sh = obj.shell.strip().lower()
+            if sh in _TM_ION_PRESETS:
+                sub, nel = _TM_ION_PRESETS[sh]
+                return (3 if sub == "t2g" else 5), nel, 4, obj.shell
+        if isinstance(obj, Mapping):
+            sh_raw = str(obj.get("shell", obj.get("ion", "d3"))).strip().lower()
+            if sh_raw in _TM_ION_PRESETS:
+                sub, nel = _TM_ION_PRESETS[sh_raw]
+                n_o = 3 if sub == "t2g" else 5
+            elif sh_raw.startswith("t2g") and sh_raw[3:].isdigit():
+                n_o, nel = 3, int(sh_raw[3:])
+            elif sh_raw.startswith("d") and sh_raw[1:].isdigit():
+                n_o, nel = 5, int(sh_raw[1:])
+            else:
+                raise ValueError(f"Unrecognized transition-metal shell {sh_raw!r} in resource estimate.")
+            t_dim = int(obj.get("site_target_dim", 4))
+            return n_o, nel, t_dim, sh_raw
+        raise TypeError(f"Unsupported spec type {type(obj).__name__} for estimate_two_site_downfolding_resources.")
+
+    req_method = str(method).strip().lower()
+    target_dim_override: int | None = None
+    excited_pair = False
+    if isinstance(spec, tuple) and len(spec) == 2:
+        n_o1, nel1, td1, sh1 = _infer_norb_nelec_tdim(spec[0])
+        n_o2, nel2, td2, _ = _infer_norb_nelec_tdim(spec[1])
+        if n_o1 != n_o2:
+            raise ValueError(f"Mismatched orbital counts {n_o1} vs {n_o2}.")
+        n_orb = n_o1
+        d12 = td1 * td2
+        sh_label = sh1
+    elif isinstance(spec, Mapping):
+        n_orb, nel1, td1, sh_label = _infer_norb_nelec_tdim(spec)
+        nel2 = int(spec.get("n_elec_2", nel1))
+        excited_pair = bool(spec.get("excited_pair", False))
+        if "method" in spec and req_method == "auto":
+            req_method = str(spec["method"]).strip().lower()
+        if "max_exact_2site_dim" in spec:
+            max_exact_2site_dim = int(spec["max_exact_2site_dim"])
+        if "target_dim" in spec:
+            target_dim_override = int(spec["target_dim"])
+        d12 = target_dim_override if target_dim_override is not None else ((2 * td1 * td1) if excited_pair else (td1 * td1))
+    else:
+        n_orb, nel1, td1, sh_label = _infer_norb_nelec_tdim(spec)
+        nel2 = nel1
+        d12 = td1 * td1
+
+    m_modes = 2 * n_orb
+    tot_modes = 2 * m_modes
+    tot_elec = nel1 + nel2
+    d_cluster = math.comb(tot_modes, tot_elec)
+    d_site1 = math.comb(m_modes, nel1)
+    d_site2 = math.comb(m_modes, nel2)
+
+    sectors_info: List[Dict[str, int]] = []
+    op_bytes = 0
+    for n1 in range(max(0, tot_elec - m_modes), min(m_modes, tot_elec) + 1):
+        n2 = tot_elec - n1
+        ds1 = math.comb(m_modes, n1)
+        ds2 = math.comb(m_modes, n2)
+        sectors_info.append({"n1": n1, "n2": n2, "dim1": ds1, "dim2": ds2, "sector_dim": ds1 * ds2})
+        op_bytes += (ds1 * ds1 + ds2 * ds2) * 16 + m_modes * ds1 * max(1, ds2) * 8
+
+    if req_method in ("auto", ""):
+        chosen = "exact_lowdin" if (d_cluster <= int(max_exact_2site_dim) and not (excited_pair and d_cluster > 1500)) else "second_order_sw"
+    elif req_method in ("exact", "lowdin", "exact_lowdin", "ed"):
+        chosen = "exact_lowdin"
+    elif req_method in ("sw", "sw2", "second_order", "second_order_sw", "perturbative"):
+        chosen = "second_order_sw"
+    else:
+        chosen = req_method
+
+    hard_cap = max(int(max_exact_2site_dim), 60000)
+    if chosen == "exact_lowdin":
+        eligible = (d_cluster <= hard_cap) and not (excited_pair and d_cluster > 1500)
+        reason = (
+            f"Exact charge-sector-factored 2-site Block Krylov + Löwdin projection (dim = {d_cluster})."
+            if eligible
+            else f"2-site Fock dimension {d_cluster} (excited_pair={excited_pair}) exceeds exact_lowdin limit; use 'second_order_sw'."
+        )
+        if d_cluster <= 600:
+            est_mem_mib = max(0.5, (d_cluster * d_cluster * 16.0 * 2.5) / (1024.0 * 1024.0))
+            est_time_s = 0.008 + 2.5e-9 * (d_cluster ** 3)
+        else:
+            b_width = d12 + 3
+            n_steps_est = 10
+            krylov_cols = b_width * n_steps_est
+            # Q_all + HQ_all + working buffers (complex128 = 16 B) + sector operators
+            vec_bytes = 2.6 * float(d_cluster) * float(krylov_cols) * 16.0
+            est_mem_mib = (vec_bytes + float(op_bytes)) / (1024.0 * 1024.0)
+            est_time_s = 0.05 + 1.95e-4 * float(d_cluster) * (float(b_width) / 19.0)
+    else:
+        eligible = True
+        reason = f"Exact full-multiplet 2nd-order Schrieffer-Wolff charge-transfer resolvent (cluster dim = {d_cluster})."
+        ct_dim = math.comb(m_modes, min(m_modes, nel1 + 1)) * math.comb(m_modes, max(0, nel2 - 1))
+        est_mem_mib = max(1.0, (2.5 * float(ct_dim) * float(d12) * 16.0 + float(op_bytes)) / (1024.0 * 1024.0))
+        est_time_s = 0.01 + 1.6e-5 * float(ct_dim) * (float(d12) / 16.0)
+
+    return {
+        "family": "two_site_downfolding",
+        "shell": sh_label,
+        "solver": chosen,
+        "method": chosen,
+        "eligible": bool(eligible),
+        "reason": reason,
+        "cluster_hilbert_dim": int(d_cluster),
+        "single_site_dims": (int(d_site1), int(d_site2)),
+        "target_subspace_dim": int(d12),
+        "charge_sectors": sectors_info,
+        "estimated_memory_mib": round(float(est_mem_mib), 3),
+        "estimated_wall_time_s": round(float(est_time_s), 3),
+    }
+
+
+@dataclass
+class ExcitedPairExchangeResult:
+    """
+    Output of `F8` microscopic downfolding onto the 32-dimensional resonant excited-pair
+    direct-sum subspace `(^2E otimes ^4A_2) (+) (^4A_2 otimes ^2E)` (or general `(E_1 x G_2) (+) (G_1 x E_2)`).
+    """
+
+    bond_label: str
+    method_used: str
+    cluster_hilbert_dim: int
+    sector_dim: int  # 16 for ^2E (4) x ^4A_2 (4)
+    total_target_dim: int  # 32 for (^2E x ^4A_2) (+) (^4A_2 x ^2E)
+    hopping_matrix_meV: np.ndarray
+    effective_hamiltonian_meV: np.ndarray  # (32, 32)
+    block_EG_meV: np.ndarray  # H_{AA} (16, 16): site 1 excited, site 2 ground
+    block_GE_meV: np.ndarray  # H_{BB} (16, 16): site 1 ground, site 2 excited
+    resonant_transfer_block_meV: np.ndarray  # H_{AB} (16, 16): exciton transfer
+    eigenvalues_rel_meV: np.ndarray  # 32 relative eigenvalues [meV]
+    excitation_origin_meV: float  # bare E(^2E) - E(^4A_2) + diagonal superexchange shift [meV]
+    delta_2E_meV: float  # single-ion ^2E Kramers splitting [meV]
+    J_exc_isotropic_meV: float  # isotropic excited-ground spin exchange J_a [meV]
+    J_exc_orbital_diff_meV: float  # orbital-dependent exchange J_b [meV]
+    V_res_scalar_meV: float  # scalar exciton-swap amplitude Tr(P_swap^dag H_AB) / 16 [meV]
+    V_res_rms_meV: float  # total RMS exciton-transfer coupling ||H_AB||_F / sqrt(16) [meV]
+    certificate: ProjectionCertificate
+
+    def to_ruby_pair_spec(
+        self,
+        ground_exchange: BondExchangeResult,
+        *,
+        pair_type: str = "1nn",
+    ) -> Any:
+        """Bridges microscopic `F8` ground + excited pair results directly into an `F7` `RubyPairSpec`."""
+        from .ruby_pair import RubyPairSpec
+        from .units import convert_energy
+
+        mev_to_cm = float(convert_energy(1.0, "meV", "cm^-1"))
+        j_gnd_iso = float(np.trace(ground_exchange.exchange_tensor_meV) / 3.0)
+        return RubyPairSpec(
+            pair_type=str(pair_type),
+            J_cm_inv=j_gnd_iso * mev_to_cm,
+            j_cm_inv=float(ground_exchange.J_biquadratic_meV) * mev_to_cm,
+            D1_cm_inv=0.0,
+            E0_cm_inv=float(self.excitation_origin_meV) * mev_to_cm,
+            Delta_2E_cm_inv=float(self.delta_2E_meV) * mev_to_cm,
+            J_a_cm_inv=float(self.J_exc_isotropic_meV) * mev_to_cm,
+            J_b_cm_inv=float(self.J_exc_orbital_diff_meV) * mev_to_cm,
+            V_res_cm_inv=float(self.V_res_scalar_meV) * mev_to_cm,
+            homonuclear_resonance=True,
+            source="downfolded_f8",
+            reference="Microscopic two-site Slater-Koster / Schrieffer-Wolff downfolding (F8)",
+        )
+
+
+def downfold_excited_pair_exchange(
+    ion_or_excited_proj: SingleIonResult | ProjectedMultipletResult,
+    bond_spec: Mapping[str, Any] | np.ndarray,
+    *,
+    ground_proj: ProjectedMultipletResult | None = None,
+    ground_keep: Any = None,
+    excited_keep: Any = None,
+    bond_label: str = "corundum_pair",
+    energy_unit: str = "meV",
+    method: str = "second_order_sw",
+    max_leakage_weight: float = 0.15,
+    min_overlap_sv: float = 0.85,
+    strict: bool = True,
+) -> ExcitedPairExchangeResult:
+    """
+    Constructs the microscopic effective Hamiltonian in the 32-dimensional resonant excited-pair
+    direct-sum subspace `(^2E otimes ^4A_2) (+) (^4A_2 otimes ^2E)` (`F8`), extracting both the
+    excited-ground superexchange `(J_a, J_b)` and the off-diagonal superexchange-mediated resonant
+    exciton transfer block `H_{AB}` (`V_res`).
+
+    Supports `method="second_order_sw"` (`< 25 ms` on 5-orbital `d^3 - d^3`, `dim = 38,760`) and
+    `method="exact_lowdin"` (exact target-subspace Löwdin projection for `d_cluster <= 1,500`,
+    such as `t2g^3 - t2g^3` `dim = 924`, for non-perturbative cross-verification).
+    """
+    if isinstance(ion_or_excited_proj, SingleIonResult):
+        ion_res = ion_or_excited_proj
+        g_sel = ground_keep if ground_keep is not None else {"label": "4A2"}
+        e_sel = excited_keep if excited_keep is not None else {"label": "2E"}
+        p_gnd = ground_proj if ground_proj is not None else project_low_energy_multiplet(ion_res, keep=g_sel, strict=strict)
+        p_exc = project_low_energy_multiplet(ion_res, keep=e_sel, strict=strict)
+    else:
+        p_exc = ion_or_excited_proj
+        ion_res = p_exc.ion_result
+        g_sel = ground_keep if ground_keep is not None else "lowest_multiplet"
+        p_gnd = ground_proj if ground_proj is not None else project_low_energy_multiplet(ion_res, keep=g_sel, strict=strict)
+
+    m = ion_res.model
+    if not isinstance(m, TransitionMetalIonCEF):
+        raise ValueError("downfold_excited_pair_exchange requires a TransitionMetalIonCEF model (e.g. 'Cr3+', 'd3', 't2g3').")
+
+    if isinstance(bond_spec, np.ndarray):
+        b_dict: Mapping[str, Any] = {"matrix": bond_spec, "axis": "z"}
+    else:
+        b_dict = bond_spec
+    t_mat_meV, _ = build_octahedral_hopping_matrix(
+        b_dict, n_orb=m.n_orb, default_axis="z", energy_unit=energy_unit
+    )
+
+    n_o = m.n_orb
+    n_m = 2 * n_o
+    tot_modes = 2 * n_m
+    tot_elec = 2 * m.n_elec
+    d_cluster = math.comb(tot_modes, tot_elec)
+
+    v_e = p_exc.operator_dictionary.isometry  # (D_ion, d_e)
+    v_g = p_gnd.operator_dictionary.isometry  # (D_ion, d_g)
+    d_e = v_e.shape[1]
+    d_g = v_g.shape[1]
+    d_sec = d_e * d_g  # 16
+    d_tot = 2 * d_sec  # 32
+
+    if float(np.linalg.norm(v_e.conj().T @ v_g)) > 1.0e-8:
+        raise ValueError("Excited and ground multiplets must be orthogonal subspaces of the single-ion Hamiltonian.")
+
+    h0_e = p_exc.operator_dictionary.effective_operators["H_eff_meV"]
+    h0_g = p_gnd.operator_dictionary.effective_operators["H_eff_meV"]
+    off_e_arr = p_exc.operator_dictionary.effective_operators.get("H_eff_abs_offset_meV")
+    off_g_arr = p_gnd.operator_dictionary.effective_operators.get("H_eff_abs_offset_meV")
+    off_e = float(np.real(off_e_arr[0, 0])) if off_e_arr is not None else 0.0
+    off_g = float(np.real(off_g_arr[0, 0])) if off_g_arr is not None else 0.0
+
+    # Unperturbed 32x32 block-diagonal Hamiltonian (relative to E_0(ground) + E_0(excited))
+    h0_aa = np.kron(h0_e, np.eye(d_g, dtype=np.complex128)) + np.kron(np.eye(d_e, dtype=np.complex128), h0_g)
+    h0_bb = np.kron(h0_g, np.eye(d_e, dtype=np.complex128)) + np.kron(np.eye(d_g, dtype=np.complex128), h0_e)
+    h_sw_32 = np.zeros((d_tot, d_tot), dtype=np.complex128)
+    h_sw_32[:d_sec, :d_sec] = h0_aa
+    h_sw_32[d_sec:, d_sec:] = h0_bb
+
+    e_base_pair = 2.0 * float(ion_res.ground_energy_raw_meV) + off_e + off_g
+    e_ref_32 = e_base_pair + np.real(np.diag(h_sw_32))
+
+    # Build creation/annihilation matrices onto exact d^{n+1} and d^{n-1} eigenstates once for [V_e, V_g]
+    v_eg_cat = np.hstack([v_e, v_g])  # (D_ion, d_e + d_g)
+    _, s2i_p, wp, vp = _solve_closed_or_open_tm_sector(m, m.n_elec + 1)
+    _, s2i_m, wm, vm = _solve_closed_or_open_tm_sector(m, m.n_elec - 1)
+    dp, dm = len(wp), len(wm)
+
+    c_raw = np.zeros((n_m, dp, m.dim), dtype=np.complex128)
+    a_raw = np.zeros((n_m, dm, m.dim), dtype=np.complex128)
+    for col, st in enumerate(m.basis_states):
+        for mode in range(n_m):
+            sg_c, st_c = _fermion_create_sign_and_state(st, mode)
+            if sg_c:
+                c_raw[mode, s2i_p[st_c], col] = float(sg_c)
+            sg_a, st_a = _fermion_annihilate_sign_and_state(st, mode)
+            if sg_a:
+                a_raw[mode, s2i_m[st_a], col] = float(sg_a)
+
+    c_cat = [vp.conj().T @ c_raw[p] @ v_eg_cat for p in range(n_m)]
+    a_cat = [vm.conj().T @ a_raw[p] @ v_eg_cat for p in range(n_m)]
+    c_e = [x[:, :d_e] for x in c_cat]
+    c_g = [x[:, d_e:] for x in c_cat]
+    a_e = [x[:, :d_e] for x in a_cat]
+    a_g = [x[:, d_e:] for x in a_cat]
+
+    leak_sum = 0.0
+    min_ct_gap = float("inf")
+    e_inter_pm = (wp[:, None] + wm[None, :]).reshape(-1)
+    e_inter_mp = (wm[:, None] + wp[None, :]).reshape(-1)
+
+    # Channel A (2 -> 1): N+1 on site 1, N-1 on site 2
+    sign_2to1 = -1.0 if (m.n_elec & 1) else 1.0
+    w_a_21 = np.zeros((dp * dm, d_sec), dtype=np.complex128)
+    w_b_21 = np.zeros((dp * dm, d_sec), dtype=np.complex128)
+    for a in range(n_o):
+        for b in range(n_o):
+            tab = complex(t_mat_meV[a, b])
+            if abs(tab) <= 1.0e-15:
+                continue
+            for s in (0, 1):
+                p_idx, q_idx = 2 * a + s, 2 * b + s
+                w_a_21 += (-tab * sign_2to1) * np.kron(c_e[p_idx], a_g[q_idx])
+                w_b_21 += (-tab * sign_2to1) * np.kron(c_g[p_idx], a_e[q_idx])
+    w_21 = np.hstack([w_a_21, w_b_21])  # (dp*dm, 32)
+    denom_21 = e_inter_pm[:, None] - e_ref_32[None, :]
+    min_ct_gap = min(min_ct_gap, float(np.min(denom_21)))
+    if np.min(denom_21) <= 1.0e-6:
+        raise ProjectionRefusalError(
+            f"Excited-pair 2nd-order superexchange denominator collapsed (min gap = {float(np.min(denom_21)):.4e} meV)."
+        )
+    w_21_div = w_21 / denom_21
+    h_sw_32 = h_sw_32 - 0.5 * (w_21.conj().T @ w_21_div + w_21_div.conj().T @ w_21)
+    leak_sum += float(np.sum(np.abs(w_21_div) ** 2)) / float(d_tot)
+
+    # Channel B (1 -> 2): N-1 on site 1, N+1 on site 2
+    sign_1to2 = -1.0 if ((m.n_elec - 1) & 1) else 1.0
+    w_a_12 = np.zeros((dm * dp, d_sec), dtype=np.complex128)
+    w_b_12 = np.zeros((dm * dp, d_sec), dtype=np.complex128)
+    for a in range(n_o):
+        for b in range(n_o):
+            tab = complex(t_mat_meV[a, b])
+            if abs(tab) <= 1.0e-15:
+                continue
+            for s in (0, 1):
+                p_idx, q_idx = 2 * a + s, 2 * b + s
+                w_a_12 += (-np.conj(tab) * sign_1to2) * np.kron(a_e[p_idx], c_g[q_idx])
+                w_b_12 += (-np.conj(tab) * sign_1to2) * np.kron(a_g[p_idx], c_e[q_idx])
+    w_12 = np.hstack([w_a_12, w_b_12])  # (dm*dp, 32)
+    denom_12 = e_inter_mp[:, None] - e_ref_32[None, :]
+    min_ct_gap = min(min_ct_gap, float(np.min(denom_12)))
+    if np.min(denom_12) <= 1.0e-6:
+        raise ProjectionRefusalError(
+            f"Excited-pair 2nd-order superexchange denominator collapsed (min gap = {float(np.min(denom_12)):.4e} meV)."
+        )
+    w_12_div = w_12 / denom_12
+    h_sw_32 = h_sw_32 - 0.5 * (w_12.conj().T @ w_12_div + w_12_div.conj().T @ w_12)
+    leak_sum += float(np.sum(np.abs(w_12_div) ** 2)) / float(d_tot)
+    h_sw_32 = 0.5 * (h_sw_32 + h_sw_32.conj().T)
+
+    meth = str(method).strip().lower()
+    if meth in ("auto", ""):
+        use_exact = d_cluster <= 1500
+    elif meth in ("exact", "lowdin", "exact_lowdin"):
+        if d_cluster > 1500:
+            raise ProjectionRefusalError(
+                f"exact_lowdin on excited-pair subspace requires d_cluster <= 1500 (got {d_cluster}); "
+                "use shell='t2g3' for exact_lowdin verification or method='second_order_sw' for full d^3."
+            )
+        use_exact = True
+    elif meth in ("sw", "sw2", "second_order", "second_order_sw", "perturbative"):
+        use_exact = False
+    else:
+        raise ValueError(f"Unknown method {method!r} in downfold_excited_pair_exchange.")
+
+    if use_exact:
+        _, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(m, m, t_mat_meV)
+        b_ion = np.asarray(m.basis_states, dtype=np.int32)
+        prod_masks = (b_ion[:, None] | (b_ion[None, :] << n_m)).reshape(-1)
+        prod_rows = idx_lut[prod_masks]
+        v0_32 = np.zeros((d_cluster, d_tot), dtype=np.complex128)
+        v0_32[prod_rows, :d_sec] = np.kron(v_e, v_g)
+        v0_32[prod_rows, d_sec:] = np.kron(v_g, v_e)
+
+        h_dense = np.zeros((d_cluster, d_cluster), dtype=np.complex128)
+        np.add.at(h_dense, (rows, cols), vals)
+        h_dense = 0.5 * (h_dense + h_dense.conj().T)
+        mean_d = float(np.real(np.trace(h_dense))) / float(d_cluster)
+        w_all, v_all = np.linalg.eigh(h_dense - mean_d * np.eye(d_cluster, dtype=np.complex128))
+        w_all = np.asarray(w_all + mean_d, dtype=np.float64)
+
+        ov_w = np.sum(np.abs(v0_32.conj().T @ v_all) ** 2, axis=0)
+        sel_cols = np.sort(np.argsort(ov_w)[-d_tot:])
+        psi_32 = v_all[:, sel_cols]
+        s_ov = v0_32.conj().T @ psi_32
+        u_s, sig_s, wt_s = np.linalg.svd(s_ov)
+        sigma_min = float(np.min(sig_s))
+        leak_w = max(0.0, float(1.0 - np.sum(sig_s * sig_s) / float(d_tot)))
+        u_eff = u_s @ wt_s
+        # Express H_eff relative to bare e_base_pair so diagonal shift matches h_sw_32 convention!
+        w_shifted = w_all[sel_cols] - e_base_pair
+        h_eff_32 = u_eff @ np.diag(w_shifted.astype(np.complex128)) @ u_eff.conj().T
+        h_eff_32 = 0.5 * (h_eff_32 + h_eff_32.conj().T)
+        other_idx = [i for i in range(d_cluster) if i not in set(int(x) for x in sel_cols)]
+        gap_mev = (
+            min(min(abs(float(w_all[i] - ev)) for ev in w_all[sel_cols]) for i in other_idx)
+            if other_idx
+            else float("inf")
+        )
+        used_method = "exact_lowdin"
+    else:
+        h_eff_32 = h_sw_32
+        leak_w = max(0.0, leak_sum)
+        sigma_min = math.sqrt(max(0.0, 1.0 - leak_w))
+        gap_mev = min_ct_gap
+        used_method = "second_order_sw"
+
+    w_32 = np.linalg.eigvalsh(h_eff_32)
+    e_rel_32 = np.asarray(w_32 - float(w_32[0]), dtype=np.float64)
+    h_aa = h_eff_32[:d_sec, :d_sec]
+    h_bb = h_eff_32[d_sec:, d_sec:]
+    h_ab = h_eff_32[:d_sec, d_sec:]
+
+    # Extract isotropic excited-ground spin exchange J_a and orbital anisotropy J_b using projected physical spins
+    se_ops = [
+        p_exc.operator_dictionary.effective_operators["S_phys_x"],
+        p_exc.operator_dictionary.effective_operators["S_phys_y"],
+        p_exc.operator_dictionary.effective_operators["S_phys_z"],
+    ]
+    sg_ops = [
+        p_gnd.operator_dictionary.effective_operators["S_phys_x"],
+        p_gnd.operator_dictionary.effective_operators["S_phys_y"],
+        p_gnd.operator_dictionary.effective_operators["S_phys_z"],
+    ]
+    se_dot_sg = (
+        np.kron(se_ops[0], sg_ops[0])
+        + np.kron(se_ops[1], sg_ops[1])
+        + np.kron(se_ops[2], sg_ops[2])
+    )
+    # Remove 1-body partial traces from H_AA before projecting onto s_e . s_g
+    e_c_aa = float(np.real(np.trace(h_aa))) / float(d_sec)
+    h_aa_sh = h_aa - e_c_aa * np.eye(d_sec, dtype=np.complex128)
+    t_aa = h_aa_sh.reshape(d_e, d_g, d_e, d_g)
+    h1_e = np.einsum("aibj,ij->ab", t_aa, np.eye(d_g)) / float(d_g)
+    h1_g = np.einsum("iajb,ij->ab", t_aa, np.eye(d_e)) / float(d_e)
+    h_aa_int = h_aa_sh - np.kron(h1_e, np.eye(d_g, dtype=np.complex128)) - np.kron(np.eye(d_e, dtype=np.complex128), h1_g)
+
+    denom_eg = float(np.real(np.trace(se_dot_sg @ se_dot_sg)))
+    j_a_mev = float(np.real(np.trace(h_aa_int @ se_dot_sg))) / denom_eg if denom_eg > 1.0e-12 else 0.0
+
+    # If d_e == 4 (two Kramers sub-doublets Ebar and 2Abar), measure orbital difference J_b along tau_z
+    j_b_mev = 0.0
+    if d_e == 4:
+        # Project onto lower 2 states vs upper 2 states of h0_e
+        _, u_e_eig = np.linalg.eigh(h0_e)
+        tau_z_e = u_e_eig @ np.diag([-0.5, -0.5, 0.5, 0.5]).astype(np.complex128) @ u_e_eig.conj().T
+        op_jb = np.kron(tau_z_e, np.eye(d_g, dtype=np.complex128)) @ se_dot_sg
+        op_jb = 0.5 * (op_jb + op_jb.conj().T)
+        denom_jb = float(np.real(np.trace(op_jb @ op_jb)))
+        if denom_jb > 1.0e-12:
+            j_b_mev = float(np.real(np.trace(h_aa_int @ op_jb))) / denom_jb
+
+    # Resonant exciton-swap amplitude P_swap |g_1, e_2>_B = |e_1, g_2>_A
+    p_swap = np.zeros((d_sec, d_sec), dtype=np.complex128)
+    for ie in range(d_e):
+        for ig in range(d_g):
+            p_swap[ie * d_g + ig, ig * d_e + ie] = 1.0
+    v_res_scalar = float(np.real(np.trace(p_swap.conj().T @ h_ab))) / float(d_sec)
+    v_res_rms = float(np.linalg.norm(h_ab, ord="fro")) / math.sqrt(float(d_sec))
+
+    w_e_loc = np.linalg.eigvalsh(h0_e)
+    delta_2e_mev = float(w_e_loc[-1] - w_e_loc[0])
+    exc_origin_mev = float((off_e - off_g) + e_c_aa + 0.5 * delta_2e_mev)
+
+    spread = float(e_rel_32[-1] - e_rel_32[0])
+    ratio = 0.0 if math.isinf(gap_mev) else (spread / max(gap_mev, 1.0e-15))
+    warnings: List[str] = []
+    passed = True
+    if leak_w > float(max_leakage_weight) or sigma_min < float(min_overlap_sv):
+        passed = False
+        msg = (
+            f"Excited pair {bond_label!r}: leakage weight {leak_w:.4f} (sigma_min={sigma_min:.4f}) "
+            f"exceeds guardrail ({max_leakage_weight:.2f})."
+        )
+        warnings.append(msg)
+        if strict:
+            raise ProjectionRefusalError(msg)
+
+    gap_k = float("inf") if math.isinf(gap_mev) else (gap_mev * MEV_TO_K)
+    cert = ProjectionCertificate(
+        stage_kind=StageKind.SUBSPACE_PROJECTION,
+        source_dim=d_cluster,
+        target_dim=d_tot,
+        effective_spin=p_gnd.effective_spin,
+        subspace_energy_spread_meV=spread,
+        excitation_gap_meV=gap_mev,
+        excitation_gap_K=gap_k,
+        spread_to_gap_ratio=ratio,
+        min_singular_value=sigma_min,
+        leakage_weight=leak_w,
+        valid_below_temperature_K=(float("inf") if math.isinf(gap_k) else 0.20 * gap_k),
+        passed_guardrail=passed,
+        warnings=tuple(warnings),
+    )
+
+    return ExcitedPairExchangeResult(
+        bond_label=str(bond_label),
+        method_used=used_method,
+        cluster_hilbert_dim=d_cluster,
+        sector_dim=d_sec,
+        total_target_dim=d_tot,
+        hopping_matrix_meV=t_mat_meV,
+        effective_hamiltonian_meV=h_eff_32,
+        block_EG_meV=h_aa,
+        block_GE_meV=h_bb,
+        resonant_transfer_block_meV=h_ab,
+        eigenvalues_rel_meV=e_rel_32,
+        excitation_origin_meV=exc_origin_mev,
+        delta_2E_meV=delta_2e_mev,
+        J_exc_isotropic_meV=j_a_mev,
+        J_exc_orbital_diff_meV=j_b_mev,
+        V_res_scalar_meV=v_res_scalar,
+        V_res_rms_meV=v_res_rms,
+        certificate=cert,
     )

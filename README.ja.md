@@ -140,6 +140,8 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 
 ## インストールとクイックスタート
 
+> **注記（`Python >= 3.10`）**：直接 `import equipoise` する場合は **Python 3.10 以上**が必要です（Fock 空間ビット演算の `int.bit_count()` 等を使用しているため、macOS 標準の `/usr/bin/python3` [3.9] では動作しません。MCP 経由では `mcp_entry.py` が `uv` で自動解決します）。
+
 ```bash
 # 1. 純 Python + NumPy（ビルド不要；Python >= 3.10）
 pip install -e .

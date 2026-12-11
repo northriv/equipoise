@@ -1,0 +1,927 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Cluster-Correlation Expansion (CCE) Hahn-Echo `T_2` Solver (`F19`)
+==================================================================
+
+Computes nuclear-spin-bath-limited Hahn-echo coherence `\mathcal{L}(t = 2\tau)` and coherence times
+`T_2` (with stretched-exponential decay `\exp(-(t / T_2)^n)` and Leave-One-Realization-Out Jackknife
+uncertainties) for solid-state defect spin qubits (`NV^-` in diamond, divacancies in `4H-SiC`,
+spin-`1/2` donors/defects in `Si`, `V_B^-` in `hBN`, or arbitrary CIF host crystals) built on `F11`
+(`equipoise.substitutional_lattice.generate_nuclear_spin_bath`):
+
+- **Microscopic Bath Hamiltonian (in `Hz`)** conditioned on secular electron spin projection
+  `m_s \in \{m_\alpha, m_\beta\}` along defect quantization axis `\hat{z}_e`:
+  `H_C^{(m_s)} / h = \sum_{n \in C} [ -\gamma_n B \cdot I_n + m_s (\hat{z}_e \cdot A_n \cdot I_n) + H_{Q, n} / h ]`
+  `                 + \sum_{n < m \in C} I_n \cdot D_{nm} \cdot I_m`,
+  with exact SI point-dipole electron-nuclear hyperfine tensors `A_n` (plus optional DFT/custom site
+  hyperfine overrides), exact SI nuclear-nuclear magnetic dipole-dipole tensors `D_{nm}`, and
+  optional axial nuclear electric-quadrupole couplings `C_Q = e^2 q Q / h` (`I >= 1`, e.g. `11B`,
+  `10B`, `14N` in `hBN`).
+- **Cluster-Correlation Expansion (`CCE-1`, `CCE-2`, `CCE-3`)**:
+  Evaluates exact Hahn-echo (`\pi/2 - \tau - \pi - \tau`, total time `t = 2\tau`) cluster traces
+  `L_C(t) = (1 / d_C) \mathrm{Tr}[ U_C^{(\alpha)\dagger}(\tau) U_C^{(\beta)\dagger}(\tau) U_C^{(\alpha)}(\tau) U_C^{(\beta)}(\tau) ]`
+  via batched unitary spectral decomposition (`np.linalg.eigh`), recursive irreducible cluster
+  factorization `\tilde{L}_C(t) = L_C(t) / \prod_{C' \subsetneq C} \tilde{L}_{C'}(t)` with `pyCCE`-compatible
+  ESEEM node stabilization, and multi-host benchmarks against `pyCCE` (Onizhuk & Galli 2021) and
+  Kanai et al., *Proc. Natl. Acad. Sci. U.S.A.* **119**, e2121808119 (2022).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, replace
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .abinitio import CrystalStructure
+from .fitting import levenberg_marquardt_least_squares
+from .single_ion import spin_matrices
+from .substitutional_lattice import generate_nuclear_spin_bath
+
+# Exact CODATA 2018 / SI physical constants
+_MU0_OVER_4PI: float = 1.0e-7  # T * m / A
+_PLANCK_H_J_S: float = 6.62607015e-34  # J * s
+_BOHR_MAGNETON_J_PER_T: float = 9.2740100783e-24  # J / T
+# Electron-nuclear point-dipole prefactor: (mu_0 / 4pi) * mu_B / (1 Angstrom)^3 * 1e6 [Hz * A^3 / (MHz/T)]
+# so A_dip [Hz] = _HYPERFINE_DIP_HZ_A3_PER_GE_GAMMA * g_e * gamma_MHz_per_T * (3 r_hat r_hat^T - I) / r_A^3
+_HYPERFINE_DIP_HZ_A3_PER_GE_GAMMA: float = (
+    _MU0_OVER_4PI * _BOHR_MAGNETON_J_PER_T * 1.0e6 / 1.0e-30
+)  # 9.2740100783e5 Hz * A^3 / (MHz/T)
+# Nuclear-nuclear point-dipole prefactor: (mu_0 / 4pi) * h * 1e12 / (1 Angstrom)^3 [Hz * A^3 / (MHz/T)^2]
+# so D_nm [Hz] = _NUC_DIP_HZ_A3_PER_GAMMA2 * gamma1_MHz_T * gamma2_MHz_T * (I - 3 r_hat r_hat^T) / r_A^3
+_NUC_DIP_HZ_A3_PER_GAMMA2: float = (
+    _MU0_OVER_4PI * _PLANCK_H_J_S * 1.0e12 / 1.0e-30
+)  # 66.2607015 Hz * A^3 / (MHz/T)^2
+
+
+# ============================================================================
+# 1. Host-Defect CCE Presets & Declarative Specification
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class CCESpec:
+    """Declarative specification for a Cluster-Correlation Expansion Hahn-echo `T_2` calculation (`F19`)."""
+
+    preset_name: str = "custom"
+    structure_or_cif: CrystalStructure | str | Path = "diamond"
+    center_cart_A: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    exclude_positions_A: Tuple[Tuple[float, float, float], ...] = ()
+    exclude_tol_A: float = 0.25
+    min_radius_A: float = 0.25
+    bath_radius_A: float = 22.0
+    pair_cutoff_A: float = 8.0
+    triple_cutoff_A: float = 5.2
+    order: int = 2  # 1 (CCE-1), 2 (CCE-2), or 3 (CCE-3)
+    max_pairs: int = 4000
+    max_triples: int = 600
+
+    # Qubit & external magnetic field
+    qubit_ms: Tuple[float, float] = (0.0, -1.0)
+    g_electron: float = 2.0028
+    quantization_axis: Tuple[float, float, float] | None = (
+        0.5773502691896258,
+        0.5773502691896258,
+        0.5773502691896258,
+    )
+    b_ext_T: Tuple[float, float, float] = (
+        0.02886751345948129,
+        0.02886751345948129,
+        0.02886751345948129,
+    )  # 0.05 T || [111]
+
+    # Optional isotope abundance overrides & axial nuclear quadrupole couplings C_Q = e^2 q Q / h [MHz]
+    abundance_overrides: Mapping[str, float] | None = None
+    quadrupole_cq_MHz_by_isotope: Mapping[str, float] = field(default_factory=dict)
+    quadrupole_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+    default_max_time_ms: float = 2.0
+
+    # Disorder ensemble averaging
+    n_realizations: int = 20
+    seed: int = 2026
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        if not isinstance(self.structure_or_cif, str):
+            d["structure_or_cif"] = str(self.structure_or_cif)
+        return d
+
+
+def get_cce_host_preset(
+    name: str,
+    *,
+    b_field_T: float | Sequence[float] = 0.05,
+    n_realizations: int = 20,
+    order: int = 2,
+    seed: int = 2026,
+    **overrides: Any,
+) -> CCESpec:
+    """
+    Returns literature-calibrated host-defect `CCESpec` presets for `pyCCE` and Kanai et al.
+    (*PNAS* **119**, e2121808119 (2022)) coherence comparisons:
+      - `'diamond_nv_minus'` (`'diamond'`, `'nv_minus'`): `NV^-` along `[111]` in natural diamond (`1.07% 13C`)
+      - `'4h_sic_divacancy'` (`'4h_sic'`, `'sic'`): axial `hh` `V_Si V_C^0` divacancy along `[0001]` in `4H-SiC`
+      - `'silicon_donor'` (`'silicon'`, `'si'`): substitutional `S = 1/2` spin in natural silicon (`4.68% 29Si`)
+      - `'hbn_vb_minus'` (`'hbn'`, `'vb_minus'`): negatively charged boron vacancy `V_B^-` along `[0001]` in `hBN`
+    """
+    key = str(name).strip().lower().replace("-", "_")
+
+    def _resolve_b_vec(axis_hat: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        if isinstance(b_field_T, (int, float, np.floating, np.integer)):
+            bm = float(b_field_T)
+            return (bm * axis_hat[0], bm * axis_hat[1], bm * axis_hat[2])
+        bv = tuple(float(x) for x in b_field_T)
+        if len(bv) != 3:
+            raise ValueError(f"b_field_T vector must have length 3, got {b_field_T!r}.")
+        return (bv[0], bv[1], bv[2])
+
+    if key in ("diamond_nv_minus", "diamond", "nv_minus", "diamond_nv"):
+        a = 3.5668
+        inv_s3 = 1.0 / math.sqrt(3.0)
+        ax = (inv_s3, inv_s3, inv_s3)
+        base = CCESpec(
+            preset_name="diamond_nv_minus",
+            structure_or_cif="diamond",
+            center_cart_A=(0.0, 0.0, 0.0),
+            exclude_positions_A=((0.0, 0.0, 0.0), (0.25 * a, 0.25 * a, 0.25 * a)),
+            bath_radius_A=40.0,
+            pair_cutoff_A=12.0,
+            triple_cutoff_A=5.5,
+            max_pairs=5000,
+            order=int(order),
+            qubit_ms=(0.0, -1.0),
+            g_electron=2.0028,
+            quantization_axis=ax,
+            b_ext_T=_resolve_b_vec(ax),
+            default_max_time_ms=2.0,
+            n_realizations=int(n_realizations),
+            seed=int(seed),
+        )
+    elif key in ("4h_sic_divacancy", "4h_sic", "sic", "sic_vv0"):
+        c = 10.0530
+        ax = (0.0, 0.0, 1.0)
+        base = CCESpec(
+            preset_name="4h_sic_divacancy",
+            structure_or_cif="4h_sic",
+            center_cart_A=(0.0, 0.0, 0.09375 * c),
+            exclude_positions_A=((0.0, 0.0, 0.0), (0.0, 0.0, 0.1875 * c)),
+            bath_radius_A=40.0,
+            pair_cutoff_A=12.5,
+            triple_cutoff_A=6.0,
+            max_pairs=5000,
+            order=int(order),
+            qubit_ms=(0.0, -1.0),
+            g_electron=2.0028,
+            quantization_axis=ax,
+            b_ext_T=_resolve_b_vec(ax),
+            default_max_time_ms=2.4,
+            n_realizations=int(n_realizations),
+            seed=int(seed),
+        )
+    elif key in ("silicon_donor", "silicon", "si", "si_spin_half", "silicon_defect", "si_t_center"):
+        # Note: in cubic diamond-lattice Si, [001] has 4 equivalent nearest-neighbor directions and
+        # sets the standard high-field reference orientation of Abe et al. (PRB 2010) & Kanai et al. (PNAS 2022).
+        # 'silicon_defect' / 'si_t_center' uses S=1 (0, -1) matching Kanai et al. (PNAS 2022) standardized S=1 benchmark (~2.1 ms),
+        # while 'silicon_donor' uses S=1/2 (+1/2, -1/2).
+        ax = (0.0, 0.0, 1.0)
+        b_vec = _resolve_b_vec(ax)
+        b_norm = math.sqrt(b_vec[0] ** 2 + b_vec[1] ** 2 + b_vec[2] ** 2)
+        q_ax = (b_vec[0] / b_norm, b_vec[1] / b_norm, b_vec[2] / b_norm) if b_norm > 1.0e-12 else ax
+        is_s1 = key in ("silicon_defect", "si_t_center")
+        base = CCESpec(
+            preset_name="silicon_defect" if is_s1 else "silicon_donor",
+            structure_or_cif="silicon",
+            center_cart_A=(0.0, 0.0, 0.0),
+            exclude_positions_A=((0.0, 0.0, 0.0),),
+            bath_radius_A=42.0,
+            pair_cutoff_A=15.0,
+            triple_cutoff_A=8.0,
+            max_pairs=6000,
+            order=int(order),
+            qubit_ms=(0.0, -1.0) if is_s1 else (0.5, -0.5),
+            g_electron=1.9985,
+            quantization_axis=q_ax,
+            b_ext_T=b_vec,
+            default_max_time_ms=4.2,
+            n_realizations=int(n_realizations),
+            seed=int(seed),
+        )
+    elif key in ("hbn_vb_minus", "hbn", "vb_minus"):
+        # In HBN_CIF: B1 is at fractional (1/3, 2/3, 1/4) -> Cartesian (0.0, 1.44568, 1.66525)
+        a_hbn, c_hbn = 2.5040, 6.6610
+        # a1 = (a, 0, 0), a2 = (-a/2, a*sqrt(3)/2, 0) -> (1/3)*a1 + (2/3)*a2 = (0, a/sqrt(3), 0)
+        b1_cart = (0.0, a_hbn / math.sqrt(3.0), 0.25 * c_hbn)
+        ax = (0.0, 0.0, 1.0)
+        base = CCESpec(
+            preset_name="hbn_vb_minus",
+            structure_or_cif="hbn",
+            center_cart_A=b1_cart,
+            exclude_positions_A=(b1_cart,),
+            # Dense 100% spin-full bath: r_bath = 9.5 A encloses ~360 spins, r_pair = 4.5 A captures 1st-4th neighbor shells
+            bath_radius_A=9.5,
+            pair_cutoff_A=4.5,
+            triple_cutoff_A=2.8,
+            order=int(order),
+            max_pairs=2500,
+            qubit_ms=(0.0, -1.0),
+            g_electron=2.0000,
+            quantization_axis=ax,
+            b_ext_T=_resolve_b_vec(ax),
+            quadrupole_cq_MHz_by_isotope={"11B": 2.90, "10B": 6.05, "14N": 0.14},
+            quadrupole_axis=ax,
+            default_max_time_ms=0.09,
+            n_realizations=min(int(n_realizations), 8),
+            seed=int(seed),
+        )
+    else:
+        raise KeyError(
+            f"Unknown CCE host preset {name!r}; available: 'diamond_nv_minus', '4h_sic_divacancy', "
+            "'silicon_donor', 'hbn_vb_minus'."
+        )
+    if overrides:
+        base = replace(base, **overrides)
+    return base
+
+
+def list_cce_host_presets() -> Tuple[str, ...]:
+    return ("diamond_nv_minus", "4h_sic_divacancy", "silicon_defect", "silicon_donor", "hbn_vb_minus")
+
+
+# ============================================================================
+# 2. Spin Operator Cache, Dipolar Tensors & Batched Hahn-Echo Trace Kernel
+# ============================================================================
+
+
+_SPIN_MAT_CACHE: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _get_spin_ops(spin_val: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Returns cached `(Ix, Iy, Iz, I_eye)` complex128 matrices of dimension `2I + 1`."""
+    two_i = int(round(2.0 * float(spin_val)))
+    if two_i not in _SPIN_MAT_CACHE:
+        s_ops = spin_matrices(0.5 * two_i)
+        ix, iy, iz = s_ops["Sx"], s_ops["Sy"], s_ops["Sz"]
+        eye = np.eye(two_i + 1, dtype=np.complex128)
+        _SPIN_MAT_CACHE[two_i] = (
+            np.asarray(ix, dtype=np.complex128),
+            np.asarray(iy, dtype=np.complex128),
+            np.asarray(iz, dtype=np.complex128),
+            eye,
+        )
+    return _SPIN_MAT_CACHE[two_i]
+
+
+def compute_hyperfine_dipole_tensors_Hz(
+    positions_rel_A: np.ndarray,
+    gamma_MHz_per_T: np.ndarray,
+    *,
+    g_electron: float = 2.0028,
+) -> np.ndarray:
+    """
+    Computes exact SI point-dipole electron-nuclear hyperfine tensors `A_n` [`(N, 3, 3)` in `Hz`]:
+        `A_{n, uv} = (mu_0 / 4pi h) * (g_e mu_B) * (h gamma_n) * (3 r_hat_u r_hat_v - delta_{uv}) / r_n^3`.
+    """
+    pos = np.asarray(positions_rel_A, dtype=np.float64).reshape(-1, 3)
+    gam = np.asarray(gamma_MHz_per_T, dtype=np.float64).reshape(-1)
+    n = pos.shape[0]
+    if n == 0:
+        return np.zeros((0, 3, 3), dtype=np.float64)
+    r = np.maximum(1.0e-9, np.linalg.norm(pos, axis=1))
+    r_hat = pos / r[:, None]
+    pref = _HYPERFINE_DIP_HZ_A3_PER_GE_GAMMA * float(g_electron) * gam / (r ** 3)
+    rr = np.einsum("nu,nv->nuv", r_hat, r_hat)
+    eye3 = np.eye(3, dtype=np.float64)[None, :, :]
+    return pref[:, None, None] * (3.0 * rr - eye3)
+
+
+def compute_nuclear_dipole_tensors_Hz(
+    dr_nm_A: np.ndarray,
+    gamma_n_MHz_per_T: np.ndarray,
+    gamma_m_MHz_per_T: np.ndarray,
+) -> np.ndarray:
+    """
+    Computes exact SI nuclear-nuclear magnetic dipole-dipole tensors `D_{nm}` [`(M, 3, 3)` in `Hz`]:
+        `D_{nm, uv} = (mu_0 h gamma_n gamma_m / 4pi r_{nm}^3) * (delta_{uv} - 3 r_hat_u r_hat_v)`.
+    """
+    dr = np.asarray(dr_nm_A, dtype=np.float64).reshape(-1, 3)
+    g1 = np.asarray(gamma_n_MHz_per_T, dtype=np.float64).reshape(-1)
+    g2 = np.asarray(gamma_m_MHz_per_T, dtype=np.float64).reshape(-1)
+    m = dr.shape[0]
+    if m == 0:
+        return np.zeros((0, 3, 3), dtype=np.float64)
+    r = np.maximum(1.0e-9, np.linalg.norm(dr, axis=1))
+    r_hat = dr / r[:, None]
+    pref = _NUC_DIP_HZ_A3_PER_GAMMA2 * g1 * g2 / (r ** 3)
+    rr = np.einsum("mu,mv->muv", r_hat, r_hat)
+    eye3 = np.eye(3, dtype=np.float64)[None, :, :]
+    return pref[:, None, None] * (eye3 - 3.0 * rr)
+
+
+def _batched_hahn_echo_coherence(
+    h_alpha_Hz: np.ndarray,
+    h_beta_Hz: np.ndarray,
+    tau_s: np.ndarray,
+    *,
+    chunk_size: int = 256,
+) -> np.ndarray:
+    r"""
+    Evaluates the exact unpolarized-bath Hahn-echo (`\pi/2 - \tau - \pi - \tau`, total time `t = 2\tau`)
+    cluster coherence `L_C(2\tau)` for a batch of `M` clusters of Hilbert dimension `D`:
+        `L_C(2\tau) = (1 / D) \mathrm{Tr}[ e^{+i 2\pi H_\alpha \tau} e^{+i 2\pi H_\beta \tau} e^{-i 2\pi H_\alpha \tau} e^{-i 2\pi H_\beta \tau} ]`
+    using the unitary eigenbasis identity
+        `L_C(2\tau) = (1 / D) \sum_{k, l} |P_{lk}(\tau)|^2 e^{i 2\pi (\lambda_{\beta, l} - \lambda_{\beta, k}) \tau}`,
+    where `P(\tau) = W^\dagger \mathrm{diag}(e^{-i 2\pi \lambda_\alpha \tau}) W` and `W = V_\alpha^\dagger V_\beta`.
+    Returns complex128 array of shape `(M, N_t)`.
+    """
+    m_tot, d_dim, _ = h_alpha_Hz.shape
+    n_t = tau_s.size
+    if m_tot == 0:
+        return np.ones((0, n_t), dtype=np.complex128)
+
+    out = np.empty((m_tot, n_t), dtype=np.complex128)
+    two_pi_tau = (2.0 * math.pi) * np.asarray(tau_s, dtype=np.float64).reshape(1, 1, n_t)
+
+    # Adjust chunk size inversely with D^2 to keep scratch memory < 16 MiB
+    c_sz = max(8, min(int(chunk_size), max(8, 4096 // max(1, d_dim * d_dim))))
+
+    for i0 in range(0, m_tot, c_sz):
+        i1 = min(m_tot, i0 + c_sz)
+        ha = 0.5 * (h_alpha_Hz[i0:i1] + np.swapaxes(h_alpha_Hz[i0:i1].conj(), -1, -2))
+        hb = 0.5 * (h_beta_Hz[i0:i1] + np.swapaxes(h_beta_Hz[i0:i1].conj(), -1, -2))
+        lam_a, va = np.linalg.eigh(ha)  # (mc, D), (mc, D, D)
+        lam_b, vb = np.linalg.eigh(hb)
+        w_ov = np.einsum("mji,mjk->mik", va.conj(), vb)  # (mc, D, D)
+
+        ph_a = np.exp(-1.0j * lam_a[:, :, None] * two_pi_tau)  # (mc, D, N_t)
+        # P_{m, l, k, t} = sum_i W^*_{m, i, l} * ph_a_{m, i, t} * W_{m, i, k}
+        wp = np.einsum("mil,mit->milt", w_ov.conj(), ph_a)
+        p_mat = np.einsum("milt,mik->mlkt", wp, w_ov)
+        p_abs2 = (p_mat.real * p_mat.real + p_mat.imag * p_mat.imag)  # (mc, D, D, N_t)
+
+        dlam_b = lam_b[:, :, None] - lam_b[:, None, :]  # (mc, D_l, D_k)
+        ph_b = np.exp(1.0j * dlam_b[:, :, :, None] * two_pi_tau[:, None, :, :])  # (mc, D, D, N_t)
+        out[i0:i1, :] = np.sum(p_abs2 * ph_b, axis=(1, 2)) / float(d_dim)
+
+    return out
+
+
+# ============================================================================
+# 3. Single-Realization CCE-1 / CCE-2 / CCE-3 Evaluation
+# ============================================================================
+
+
+def _stabilize_irreducible_factor(raw_tilde: np.ndarray, denom: np.ndarray) -> np.ndarray:
+    """
+    `pyCCE`-compatible stabilization of `\tilde{L}_C(t) = L_C(t) / denom(t)` near isolated low-field
+    ESEEM nodes (`|denom| -> 0`): clamps unphysical `|\tilde{L}_C| > 1` overshoot back onto the unit
+    disk while leaving smooth decay (`|\tilde{L}_C| <= 1`) completely untouched.
+    """
+    out = np.where(np.abs(denom) > 1.0e-4, raw_tilde, 1.0 + 0.0j)
+    mag = np.abs(out)
+    over = mag > 1.0
+    if np.any(over):
+        out = np.where(over, out / np.maximum(1.0, mag), out)
+    return out
+
+
+def evaluate_cce_realization(
+    spec: CCESpec,
+    times_ms: np.ndarray,
+    *,
+    realization_seed: int,
+    custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None = None,
+) -> Dict[str, Any]:
+    r"""
+    Generates one random nuclear-spin-bath realization via `F11` and evaluates the CCE coherence
+    curve `\mathcal{L}(t)` up to `spec.order` (`1`, `2`, or `3`) at total echo times `times_ms` (`t = 2\tau`).
+    """
+    t_ms = np.asarray(times_ms, dtype=np.float64).reshape(-1)
+    tau_s = 0.5 * (t_ms * 1.0e-3)  # Hahn echo t_total = 2 * tau
+    n_t = t_ms.size
+
+    bath = generate_nuclear_spin_bath(
+        spec.structure_or_cif,
+        center_cart_A=spec.center_cart_A,
+        cutoff_radius_A=spec.bath_radius_A,
+        min_radius_A=spec.min_radius_A,
+        exclude_positions_A=spec.exclude_positions_A,
+        exclude_tol_A=spec.exclude_tol_A,
+        abundance_overrides=spec.abundance_overrides,
+        seed=int(realization_seed),
+    )
+    n_spins = int(bath["n_nuclear_spins"])
+    if n_spins == 0:
+        ones = np.ones(n_t, dtype=np.complex128)
+        return {
+            "n_nuclear_spins": 0,
+            "n_pairs": 0,
+            "n_triples": 0,
+            "coherence_cce1": ones,
+            "coherence_cce2": ones.copy(),
+            "coherence_cce3": ones.copy(),
+            "coherence": ones.copy(),
+        }
+
+    pos_A = bath["positions_rel_A"]  # (N, 3)
+    spins = bath["spins"]  # (N,)
+    gammas = bath["gamma_MHz_per_T"]  # (N,)
+    isotopes: List[str] = bath["isotopes"]
+
+    b_vec = np.asarray(spec.b_ext_T, dtype=np.float64).reshape(3)
+    b_norm = float(np.linalg.norm(b_vec))
+    if spec.quantization_axis is not None:
+        z_e = np.asarray(spec.quantization_axis, dtype=np.float64).reshape(3)
+    elif b_norm > 1.0e-12:
+        z_e = b_vec / b_norm
+    else:
+        z_e = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    z_e = z_e / max(1.0e-15, float(np.linalg.norm(z_e)))
+
+    q_ax = np.asarray(spec.quadrupole_axis, dtype=np.float64).reshape(3)
+    q_ax = q_ax / max(1.0e-15, float(np.linalg.norm(q_ax)))
+
+    a_tensors_Hz = compute_hyperfine_dipole_tensors_Hz(pos_A, gammas, g_electron=spec.g_electron)
+    if custom_site_hyperfine_Hz:
+        for idx_s, a_ov in custom_site_hyperfine_Hz.items():
+            if 0 <= int(idx_s) < n_spins:
+                a_tensors_Hz[int(idx_s)] = np.asarray(a_ov, dtype=np.float64).reshape(3, 3)
+
+    # Secular hyperfine field vector a_n = z_e . A_n [Hz] (shape (N, 3))
+    a_vecs_Hz = np.einsum("u,nuv->nv", z_e, a_tensors_Hz)
+    # Nuclear Zeeman vector omega_L,n = -gamma_n * B [Hz] (shape (N, 3))
+    zeeman_vecs_Hz = -(gammas[:, None] * 1.0e6) * b_vec[None, :]
+
+    m_a, m_b = float(spec.qubit_ms[0]), float(spec.qubit_ms[1])
+
+    # Precompute single-spin Hamiltonians h1_alpha[n], h1_beta[n] in Hz
+    h1_alpha: List[np.ndarray] = []
+    h1_beta: List[np.ndarray] = []
+    two_spins = np.round(2.0 * spins).astype(np.int32)
+
+    for n in range(n_spins):
+        ix, iy, iz, eye_n = _get_spin_ops(float(spins[n]))
+        iq = q_ax[0] * ix + q_ax[1] * iy + q_ax[2] * iz
+        cq_mhz = float(spec.quadrupole_cq_MHz_by_isotope.get(isotopes[n], 0.0))
+        i_val = float(spins[n])
+        if abs(cq_mhz) > 0.0 and i_val >= 1.0 - 1.0e-9:
+            # H_Q / h = [e^2 q Q / (4 I (2I - 1) h)] * (3 I_q^2 - I(I+1))
+            nu_q_pref_Hz = (cq_mhz * 1.0e6) / (4.0 * i_val * (2.0 * i_val - 1.0))
+            hq_Hz = nu_q_pref_Hz * (3.0 * (iq @ iq) - (i_val * (i_val + 1.0)) * eye_n)
+        else:
+            hq_Hz = np.zeros_like(eye_n)
+
+        fa = zeeman_vecs_Hz[n] + m_a * a_vecs_Hz[n]
+        fb = zeeman_vecs_Hz[n] + m_b * a_vecs_Hz[n]
+        h1_alpha.append(fa[0] * ix + fa[1] * iy + fa[2] * iz + hq_Hz)
+        h1_beta.append(fb[0] * ix + fb[1] * iy + fb[2] * iz + hq_Hz)
+
+    # ---- CCE-1: group single spins by Hilbert dimension 2I+1 ----
+    l1_each = np.ones((n_spins, n_t), dtype=np.complex128)
+    for two_i_val in sorted(set(int(x) for x in two_spins)):
+        idxs = [n for n in range(n_spins) if int(two_spins[n]) == two_i_val]
+        ha_b = np.stack([h1_alpha[n] for n in idxs], axis=0)
+        hb_b = np.stack([h1_beta[n] for n in idxs], axis=0)
+        l1_grp = _batched_hahn_echo_coherence(ha_b, hb_b, tau_s)
+        for k_loc, n_glob in enumerate(idxs):
+            l1_each[n_glob] = l1_grp[k_loc]
+
+    l_cce1 = np.prod(l1_each, axis=0)
+    if int(spec.order) <= 1 or n_spins < 2:
+        return {
+            "n_nuclear_spins": n_spins,
+            "n_pairs": 0,
+            "n_triples": 0,
+            "coherence_cce1": l_cce1,
+            "coherence_cce2": l_cce1.copy(),
+            "coherence_cce3": l_cce1.copy(),
+            "coherence": l_cce1.copy(),
+        }
+
+    # ---- CCE-2: enumerate pairs within `pair_cutoff_A` ----
+    dr_mat = pos_A[None, :, :] - pos_A[:, None, :]  # dr[i, j] = r_j - r_i
+    dist_mat = np.linalg.norm(dr_mat, axis=-1)
+    pi_arr, pj_arr = np.where((np.triu(dist_mat, k=1) > 1.0e-6) & (np.triu(dist_mat, k=1) <= float(spec.pair_cutoff_A)))
+    if pi_arr.size > int(spec.max_pairs):
+        # Keep the strongest dipolarly coupled (shortest internuclear distance) pairs
+        d_sub = dist_mat[pi_arr, pj_arr]
+        keep_ord = np.argsort(d_sub, kind="mergesort")[: int(spec.max_pairs)]
+        pi_arr = pi_arr[keep_ord]
+        pj_arr = pj_arr[keep_ord]
+
+    n_pairs = int(pi_arr.size)
+    if n_pairs == 0:
+        return {
+            "n_nuclear_spins": n_spins,
+            "n_pairs": 0,
+            "n_triples": 0,
+            "coherence_cce1": l_cce1,
+            "coherence_cce2": l_cce1.copy(),
+            "coherence_cce3": l_cce1.copy(),
+            "coherence": l_cce1.copy(),
+        }
+
+    dr_pairs = dr_mat[pi_arr, pj_arr]
+    d_tensors_Hz = compute_nuclear_dipole_tensors_Hz(dr_pairs, gammas[pi_arr], gammas[pj_arr])
+
+    # Group pairs by `(two_I_i, two_I_j)` so Kronecker products are vectorized per dimension block!
+    pair_groups: Dict[Tuple[int, int], List[int]] = {}
+    for p_idx in range(n_pairs):
+        key_g = (int(two_spins[int(pi_arr[p_idx])]), int(two_spins[int(pj_arr[p_idx])]))
+        pair_groups.setdefault(key_g, []).append(p_idx)
+
+    tilde_l2 = np.ones((n_pairs, n_t), dtype=np.complex128)
+    for (ti1, ti2), p_indices in pair_groups.items():
+        ix1, iy1, iz1, e1 = _get_spin_ops(0.5 * ti1)
+        ix2, iy2, iz2, e2 = _get_spin_ops(0.5 * ti2)
+        d12 = (ti1 + 1) * (ti2 + 1)
+        # Precompute the 9 two-spin basis operators I_{1u} x I_{2v} once per spin-species pair!
+        ops1 = (ix1, iy1, iz1)
+        ops2 = (ix2, iy2, iz2)
+        kron_12 = np.array(
+            [[np.kron(ops1[u], ops2[v]) for v in range(3)] for u in range(3)],
+            dtype=np.complex128,
+        )  # (3, 3, d12, d12)
+
+        p_arr = np.array(p_indices, dtype=np.int32)
+        i_nodes = pi_arr[p_arr]
+        j_nodes = pj_arr[p_arr]
+        m_grp = p_arr.size
+
+        h_dip_grp = np.einsum("muv,uvab->mab", d_tensors_Hz[p_arr], kron_12)  # (m_grp, d12, d12)
+        ha1_grp = np.stack([h1_alpha[int(i)] for i in i_nodes], axis=0)
+        ha2_grp = np.stack([h1_alpha[int(j)] for j in j_nodes], axis=0)
+        hb1_grp = np.stack([h1_beta[int(i)] for i in i_nodes], axis=0)
+        hb2_grp = np.stack([h1_beta[int(j)] for j in j_nodes], axis=0)
+
+        # Batched Kronecker sum H1 x I2 + I1 x H2 + H_dip
+        ha_pair = (
+            np.einsum("mab,cd->macbd", ha1_grp, e2).reshape(m_grp, d12, d12)
+            + np.einsum("ab,mcd->macbd", e1, ha2_grp).reshape(m_grp, d12, d12)
+            + h_dip_grp
+        )
+        hb_pair = (
+            np.einsum("mab,cd->macbd", hb1_grp, e2).reshape(m_grp, d12, d12)
+            + np.einsum("ab,mcd->macbd", e1, hb2_grp).reshape(m_grp, d12, d12)
+            + h_dip_grp
+        )
+        l2_grp = _batched_hahn_echo_coherence(ha_pair, hb_pair, tau_s)
+        denom_grp = l1_each[i_nodes] * l1_each[j_nodes]
+        tilde_grp = _stabilize_irreducible_factor(
+            l2_grp / np.where(np.abs(denom_grp) > 1.0e-12, denom_grp, 1.0),
+            denom_grp,
+        )
+        tilde_l2[p_arr] = tilde_grp
+
+    l_cce2 = l_cce1 * np.prod(tilde_l2, axis=0)
+    if int(spec.order) <= 2 or n_spins < 3:
+        return {
+            "n_nuclear_spins": n_spins,
+            "n_pairs": n_pairs,
+            "n_triples": 0,
+            "coherence_cce1": l_cce1,
+            "coherence_cce2": l_cce2,
+            "coherence_cce3": l_cce2.copy(),
+            "coherence": l_cce2.copy(),
+        }
+
+    # ---- Optional CCE-3: connected 3-spin clusters within `triple_cutoff_A` ----
+    r3_cut = float(spec.triple_cutoff_A)
+    pair_lookup: Dict[Tuple[int, int], int] = {
+        (int(pi_arr[p]), int(pj_arr[p])): p for p in range(n_pairs)
+    }
+    adj3: List[List[int]] = [[] for _ in range(n_spins)]
+    for p in range(n_pairs):
+        ia, ib = int(pi_arr[p]), int(pj_arr[p])
+        if dist_mat[ia, ib] <= r3_cut:
+            adj3[ia].append(ib)
+            adj3[ib].append(ia)
+
+    triples_set: set[Tuple[int, int, int]] = set()
+    for center in range(n_spins):
+        nbs = sorted(adj3[center])
+        for idx_a in range(len(nbs)):
+            for idx_b in range(idx_a + 1, len(nbs)):
+                tri = tuple(sorted((center, nbs[idx_a], nbs[idx_b])))
+                triples_set.add(tri)  # connected 3-spin graph (>= 2 bonds within r3_cut)
+
+    triples_list = sorted(triples_set)
+    if len(triples_list) > int(spec.max_triples):
+        triples_list.sort(key=lambda t: dist_mat[t[0], t[1]] + dist_mat[t[1], t[2]] + dist_mat[t[0], t[2]])
+        triples_list = triples_list[: int(spec.max_triples)]
+
+    n_triples = len(triples_list)
+    l_cce3 = l_cce2.copy()
+    if n_triples > 0:
+        for i, j, k in triples_list:
+            ops_i = _get_spin_ops(float(spins[i]))
+            ops_j = _get_spin_ops(float(spins[j]))
+            ops_k = _get_spin_ops(float(spins[k]))
+            ei, ej, ek = ops_i[3], ops_j[3], ops_k[3]
+
+            def _kron3(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+                return np.kron(np.kron(a, b), c)
+
+            ha3 = _kron3(h1_alpha[i], ej, ek) + _kron3(ei, h1_alpha[j], ek) + _kron3(ei, ej, h1_alpha[k])
+            hb3 = _kron3(h1_beta[i], ej, ek) + _kron3(ei, h1_beta[j], ek) + _kron3(ei, ej, h1_beta[k])
+
+            for u_idx, v_idx, pos_slot in ((i, j, "ij"), (i, k, "ik"), (j, k, "jk")):
+                d_uv = compute_nuclear_dipole_tensors_Hz(
+                    (pos_A[v_idx] - pos_A[u_idx])[None, :],
+                    np.array([gammas[u_idx]]),
+                    np.array([gammas[v_idx]]),
+                )[0]
+                ou = _get_spin_ops(float(spins[u_idx]))
+                ov = _get_spin_ops(float(spins[v_idx]))
+                for a_c in range(3):
+                    for b_c in range(3):
+                        val_d = float(d_uv[a_c, b_c])
+                        if abs(val_d) <= 1.0e-12:
+                            continue
+                        if pos_slot == "ij":
+                            term = _kron3(ou[a_c], ov[b_c], ek)
+                        elif pos_slot == "ik":
+                            term = _kron3(ou[a_c], ej, ov[b_c])
+                        else:
+                            term = _kron3(ei, ou[a_c], ov[b_c])
+                        ha3 = ha3 + val_d * term
+                        hb3 = hb3 + val_d * term
+
+            l3_val = _batched_hahn_echo_coherence(ha3[None, :, :], hb3[None, :, :], tau_s)[0]
+            denom3 = l1_each[i] * l1_each[j] * l1_each[k]
+            for pa, pb in ((i, j), (i, k), (j, k)):
+                p_id = pair_lookup.get((pa, pb))
+                if p_id is not None:
+                    denom3 = denom3 * tilde_l2[p_id]
+            tilde3 = _stabilize_irreducible_factor(
+                l3_val / np.where(np.abs(denom3) > 1.0e-12, denom3, 1.0),
+                denom3,
+            )
+            l_cce3 = l_cce3 * tilde3
+
+    return {
+        "n_nuclear_spins": n_spins,
+        "n_pairs": n_pairs,
+        "n_triples": n_triples,
+        "coherence_cce1": l_cce1,
+        "coherence_cce2": l_cce2,
+        "coherence_cce3": l_cce3,
+        "coherence": l_cce3,
+    }
+
+
+# ============================================================================
+# 4. Stretched-Exponential Envelope Fitting & Ensemble Jackknife CCE Solver
+# ============================================================================
+
+
+def fit_cce_stretched_exponential(
+    times_ms: np.ndarray,
+    coherence_envelope: np.ndarray,
+    *,
+    use_upper_envelope_if_modulated: bool = True,
+) -> Dict[str, float]:
+    r"""
+    Fits `|\mathcal{L}(t)|` to `\exp(-(t / T_2)^n)` via `levenberg_marquardt_least_squares`.
+    When low-field ESEEM modulations cause non-monotonic revivals, extracts local revival peaks
+    so `T_2` reflects the true irreversible decoherence envelope rather than the first ESEEM dip.
+    """
+    t = np.asarray(times_ms, dtype=np.float64).reshape(-1)
+    y_raw = np.clip(np.asarray(coherence_envelope, dtype=np.float64).reshape(-1), 0.0, 1.05)
+    if t.size < 3:
+        return {"T2_ms": float("nan"), "stretch_exponent": float("nan"), "fit_rmse": float("nan")}
+
+    # Detect non-monotonic ESEEM revivals (> 4% upward bounce after dropping)
+    diffs = np.diff(y_raw)
+    is_modulated = bool(use_upper_envelope_if_modulated and np.max(diffs) > 0.04 and t.size >= 8)
+    if is_modulated:
+        # Select t=0 + local maxima + running reverse-cummax anchor points
+        pk_mask = np.zeros(t.size, dtype=bool)
+        pk_mask[0] = True
+        for idx in range(1, t.size - 1):
+            if y_raw[idx] >= y_raw[idx - 1] and y_raw[idx] >= y_raw[idx + 1]:
+                pk_mask[idx] = True
+        pk_mask[-1] = True
+        if int(np.sum(pk_mask)) >= 4:
+            t_fit = t[pk_mask]
+            y_fit = y_raw[pk_mask]
+        else:
+            t_fit, y_fit = t, np.maximum.accumulate(y_raw[::-1])[::-1]
+    else:
+        t_fit, y_fit = t, y_raw
+
+    # Initial T2 seed from 1/e crossing (or log extrapolation if curve hasn't reached 1/e yet)
+    inv_e = math.exp(-1.0)
+    below = np.where(y_fit <= inv_e)[0]
+    if below.size > 0:
+        ib = int(below[0])
+        if ib > 0 and y_fit[ib - 1] > y_fit[ib]:
+            frac = (y_fit[ib - 1] - inv_e) / (y_fit[ib - 1] - y_fit[ib])
+            t2_init = float(t_fit[ib - 1] + frac * (t_fit[ib] - t_fit[ib - 1]))
+        else:
+            t2_init = max(1.0e-5, float(t_fit[ib]))
+    else:
+        y_end = max(1.0e-4, min(0.995, float(y_fit[-1])))
+        t2_init = max(1.0e-5, float(t_fit[-1]) / ((-math.log(y_end)) ** 0.5))
+
+    def _res_fn(p: np.ndarray) -> np.ndarray:
+        t2_v = max(1.0e-7, float(p[0]))
+        n_v = max(0.2, min(6.0, float(p[1])))
+        pred = np.exp(-((np.maximum(0.0, t_fit) / t2_v) ** n_v))
+        return pred - y_fit
+
+    lm = levenberg_marquardt_least_squares(
+        _res_fn,
+        np.array([t2_init, 2.0], dtype=np.float64),
+        lower=np.array([1.0e-6, 0.3], dtype=np.float64),
+        upper=np.array([1.0e4, 5.5], dtype=np.float64),
+        max_iter=120,
+    )
+    t2_opt = float(lm["x"][0])
+    n_opt = float(lm["x"][1])
+    pred_full = np.exp(-((np.maximum(0.0, t_fit) / t2_opt) ** n_opt))
+    rmse = float(np.sqrt(np.mean((pred_full - y_fit) ** 2)))
+    return {
+        "T2_ms": t2_opt,
+        "T2_us": t2_opt * 1.0e3,
+        "stretch_exponent": n_opt,
+        "fit_rmse": rmse,
+        "eseem_modulated": is_modulated,
+    }
+
+
+def compute_cce_hahn_echo_t2(
+    spec_or_preset: CCESpec | Mapping[str, Any] | str = "diamond_nv_minus",
+    *,
+    times_ms: Sequence[float] | None = None,
+    n_time_points: int = 49,
+    custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None = None,
+    **preset_overrides: Any,
+) -> Dict[str, Any]:
+    r"""
+    Computes disorder-averaged Hahn-echo coherence `\mathcal{L}(t = 2\tau)` and `T_2` (with
+    Leave-One-Realization-Out Jackknife uncertainty) via the Cluster-Correlation Expansion (`F19`).
+    """
+    if isinstance(spec_or_preset, str):
+        sp = get_cce_host_preset(spec_or_preset, **preset_overrides)
+    elif isinstance(spec_or_preset, CCESpec):
+        sp = replace(spec_or_preset, **preset_overrides) if preset_overrides else spec_or_preset
+    elif isinstance(spec_or_preset, Mapping):
+        merged = dict(spec_or_preset)
+        merged.update(preset_overrides)
+        if "preset_name" in merged and merged["preset_name"] != "custom" and "structure_or_cif" not in merged:
+            p_nm = str(merged.pop("preset_name"))
+            sp = get_cce_host_preset(p_nm, **merged)
+        else:
+            sp = CCESpec(**{k: v for k, v in merged.items() if k in CCESpec.__dataclass_fields__})
+    else:
+        raise TypeError(f"Expected CCESpec, preset name, or dict, got {type(spec_or_preset).__name__}.")
+
+    if times_ms is None:
+        t_arr = np.linspace(0.0, float(sp.default_max_time_ms), max(9, int(n_time_points)), dtype=np.float64)
+    else:
+        t_arr = np.asarray(times_ms, dtype=np.float64).reshape(-1)
+    if t_arr.size < 3:
+        raise ValueError("times_ms must contain at least 3 time points.")
+
+    n_r = max(1, int(sp.n_realizations))
+    root_ss = np.random.SeedSequence(int(sp.seed))
+    child_streams = root_ss.spawn(n_r)
+    realization_seeds: List[int] = []
+
+    coh_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
+    coh_cce1_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
+    coh_cce2_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
+    spin_counts: List[int] = []
+    pair_counts: List[int] = []
+    triple_counts: List[int] = []
+
+    for r_idx, ch_ss in enumerate(child_streams):
+        r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
+        realization_seeds.append(r_seed)
+        ev = evaluate_cce_realization(
+            sp,
+            t_arr,
+            realization_seed=r_seed,
+            custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
+        )
+        # Physical Hahn-echo <sigma_x> signal on unpolarized bath is Re L(t); envelope is |Re L(t)| or |L(t)|
+        coh_reals[r_idx] = np.real(ev["coherence"])
+        coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
+        coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
+        spin_counts.append(int(ev["n_nuclear_spins"]))
+        pair_counts.append(int(ev["n_pairs"]))
+        triple_counts.append(int(ev["n_triples"]))
+
+    coh_mean = np.mean(coh_reals, axis=0)
+    coh_cce1_mean = np.mean(coh_cce1_reals, axis=0)
+    coh_cce2_mean = np.mean(coh_cce2_reals, axis=0)
+    if n_r > 1:
+        coh_se = np.sqrt(np.sum((coh_reals - coh_mean[None, :]) ** 2, axis=0) / float(n_r * (n_r - 1)))
+    else:
+        coh_se = np.zeros_like(coh_mean)
+
+    env_mean = np.abs(coh_mean)
+    fit_main = fit_cce_stretched_exponential(t_arr, env_mean)
+
+    # Leave-one-realization-out Jackknife uncertainty on T2 and stretch exponent n
+    if n_r > 1:
+        tot_c = np.sum(coh_reals, axis=0)
+        jk_t2 = np.zeros(n_r, dtype=np.float64)
+        jk_n = np.zeros(n_r, dtype=np.float64)
+        for r_idx in range(n_r):
+            c_leave = (tot_c - coh_reals[r_idx]) / float(n_r - 1)
+            f_jk = fit_cce_stretched_exponential(t_arr, np.abs(c_leave))
+            jk_t2[r_idx] = f_jk["T2_ms"]
+            jk_n[r_idx] = f_jk["stretch_exponent"]
+        t2_bar = float(np.mean(jk_t2))
+        n_bar = float(np.mean(jk_n))
+        t2_se_ms = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_t2 - t2_bar) ** 2))))
+        n_se = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_n - n_bar) ** 2))))
+    else:
+        t2_se_ms = 0.0
+        n_se = 0.0
+
+    return {
+        "spec": sp.to_dict(),
+        "preset_name": sp.preset_name,
+        "order": int(sp.order),
+        "times_ms": t_arr,
+        "coherence_mean": coh_mean,
+        "coherence_se": coh_se,
+        "coherence_envelope": env_mean,
+        "coherence_cce1_mean": coh_cce1_mean,
+        "coherence_cce2_mean": coh_cce2_mean,
+        "coherence_realizations": coh_reals,
+        "T2_ms": float(fit_main["T2_ms"]),
+        "T2_se_ms": t2_se_ms,
+        "T2_us": float(fit_main["T2_us"]),
+        "T2_se_us": t2_se_ms * 1.0e3,
+        "stretch_exponent": float(fit_main["stretch_exponent"]),
+        "stretch_exponent_se": n_se,
+        "fit_rmse": float(fit_main["fit_rmse"]),
+        "eseem_modulated": bool(fit_main["eseem_modulated"]),
+        "bath_statistics": {
+            "mean_nuclear_spins": float(np.mean(spin_counts)),
+            "mean_pairs": float(np.mean(pair_counts)),
+            "mean_triples": float(np.mean(triple_counts)),
+        },
+        "certificate": {
+            "seed": int(sp.seed),
+            "realization_seeds": realization_seeds,
+            "n_realizations": n_r,
+            "uncertainty_method": "leave_one_realization_out_jackknife",
+            "reference_benchmarks": (
+                "Onizhuk & Galli, Adv. Theory Simul. 4, 2100254 (2021) [pyCCE]; "
+                "Kanai et al., PNAS 119, e2121808119 (2022)"
+            ),
+        },
+    }
+
+
+def compare_host_coherence_kanai2022(
+    hosts: Sequence[str] = ("silicon_defect", "4h_sic_divacancy", "diamond_nv_minus", "hbn_vb_minus"),
+    *,
+    b_field_T: float = 5.0,
+    n_realizations: int = 16,
+    order: int = 2,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """
+    Evaluates and ranks natural-abundance Hahn-echo `T_2` across multiple host crystals in the
+    high-field decoupled regime (`b_field_T = 5.0 T` by default, matching Materials & Methods of
+    Kanai et al., *PNAS* **119**, e2121808119 (2022)), reproducing the multi-host coherence ordering
+    `Si (~2.1 ms) > 4H-SiC (~1.2 ms) > diamond (~0.89 ms) >> hBN (~0.02-0.05 ms)`.
+    """
+    results_by_host: Dict[str, Dict[str, Any]] = {}
+    summary_table: List[Dict[str, Any]] = []
+    for idx_h, h_name in enumerate(hosts):
+        res_h = compute_cce_hahn_echo_t2(
+            h_name,
+            b_field_T=b_field_T,
+            n_realizations=n_realizations,
+            order=order,
+            seed=int(seed) + 7919 * idx_h,
+        )
+        results_by_host[h_name] = res_h
+        summary_table.append(
+            {
+                "host_preset": res_h["preset_name"],
+                "T2_ms": res_h["T2_ms"],
+                "T2_se_ms": res_h["T2_se_ms"],
+                "T2_us": res_h["T2_us"],
+                "stretch_exponent": res_h["stretch_exponent"],
+                "mean_nuclear_spins": res_h["bath_statistics"]["mean_nuclear_spins"],
+                "mean_pairs": res_h["bath_statistics"]["mean_pairs"],
+            }
+        )
+    ranked = sorted(summary_table, key=lambda r: -float(r["T2_ms"]))
+    return {
+        "b_field_T": float(b_field_T),
+        "order": int(order),
+        "summary_table": summary_table,
+        "ranked_by_T2_desc": [r["host_preset"] for r in ranked],
+        "results": results_by_host,
+    }

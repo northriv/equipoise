@@ -1,0 +1,2169 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Experimental Dataset Ingestion (`F12`) & Declarative Multi-Dataset Fitter (`F6`) (`equipoise.fitting`)
+======================================================================================================
+
+Provides the shared pure-Python + NumPy (zero `scipy` dependencies) experimental data ingestion,
+declarative parameter fitting, identifiability SVD auditing, and single-crystal tensor inversion
+infrastructure used across both Ruby optical thermometry (`F1-F13`) and NMR/ODMR (`F14-F22`):
+
+1. **Experimental Dataset Loader & Validator (`load_dataset`, `LoadedDataset`, F12)**:
+   - Reads standard 1-header-row CSV files paired with a declarative JSON manifest (`manifest.json`
+     or Python `dict`), explicitly rejecting binary/opaque formats (`.xlsx`, `.xls`, `.pkl`,
+     `.parquet`).
+   - Validates column presence, unit consistency, and wavelength medium (`'air'` vs `'vacuum'`,
+     with Edlén 1966 standard-air refractive index conversion), applies declarative exclusion rules
+     (such as detector saturation `"N2_val > 10000"` or sweep direction `"tdown"`), and populates
+     Equipoise's `assumption_checklist`.
+
+2. **Declarative Multi-Dataset Levenberg-Marquardt Fitter & `FitCertificate` (`run_declarative_fit`, F6)**:
+   - Supports global (`scope="global"`), per-dataset/per-sweep (`scope="per_dataset"`), fixed
+     (`fixed=True`), box-bounded (`min`, `max`), log-scaled (`log_scale=True`), and algebraically
+     tied (`tie="expr"`) parameters across linear or logarithmic residuals.
+   - Fits user Python callables, `RateEquationEngine` (`F9`), symmetry-label-matched `SingleIonSpec`
+     level tables (`F1-F3`, warning on parameter-induced level crossings), `RubyPairModel` (`F7`),
+     and `NMRProbe` single-crystal rotation patterns (`F15` / `F22`).
+   - Audits Jacobian rank and right singular vectors to detect inactive parameters and product/linear
+     parameter degeneracies, raising `FitRefusalError` with suggested parameters to fix whenever
+     `n_data < n_free` or `rank(J) < n_free` (or solving in the identifiable subspace for tensor
+     tomography via `fit_rotation_pattern_tensors`).
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .open_system import RateEquationEngine, _eval_expr, _rref_nullspace_clean
+from .resonance import NMRProbe
+from .single_ion import SingleIonResult, SingleIonSpec, solve_single_ion
+from .units import convert_energy
+
+
+# ============================================================================
+# 1. Standard-Air Edlén (1966) Wavelength <-> Vacuum Wavenumber Conversion
+# ============================================================================
+
+
+def edlen_air_refractive_index(wavelength_vac_nm: float | np.ndarray) -> float | np.ndarray:
+    r"""
+    Standard dry-air refractive index `n_{\mathrm{air}}` at `15 degC`, `101.325 kPa` (Edlén,
+    *Metrologia* **2**, 71 (1966)), valid across `200 - 2000 nm`:
+        `(n - 1) * 10^8 = 8342.54 + 2406147 / (130 - sigma^2) + 15998 / (38.9 - sigma^2)`,
+    where `sigma = 1 / lambda_{\mathrm{vac, \mu m}}` [`\mu m^{-1}`].
+    """
+    lam_um = np.asarray(wavelength_vac_nm, dtype=np.float64) * 1.0e-3
+    sig2 = 1.0 / np.maximum(1.0e-12, lam_um * lam_um)
+    n_minus_1 = 1.0e-8 * (8342.54 + 2406147.0 / (130.0 - sig2) + 15998.0 / (38.9 - sig2))
+    out = 1.0 + n_minus_1
+    if np.ndim(wavelength_vac_nm) == 0:
+        return float(out)
+    return out
+
+
+def wavelength_nm_to_vacuum_cm_inv(
+    wavelength_nm: float | np.ndarray,
+    *,
+    medium: str | None = None,
+) -> float | np.ndarray:
+    """
+    Converts wavelength [in `nm`] to vacuum wavenumber [in `cm^-1`], strictly requiring
+    `medium='air'` or `medium='vacuum'` (refusing ambiguous unspecified media).
+    """
+    if medium is None or not str(medium).strip():
+        raise ValueError(
+            "Wavelength conversion from 'nm' requires explicit medium='air' or medium='vacuum'."
+        )
+    m_low = str(medium).strip().lower()
+    lam = np.asarray(wavelength_nm, dtype=np.float64)
+    if np.any(lam <= 0.0):
+        raise ValueError("wavelength_nm must be strictly positive.")
+    if m_low in ("vacuum", "vac"):
+        lam_vac = lam
+    elif m_low in ("air", "standard_air", "dry_air"):
+        # 3 fixed-point iterations converge lambda_vac = n_air(lambda_vac) * lambda_air to < 10^-15 nm
+        lam_vac = lam * edlen_air_refractive_index(lam)
+        for _ in range(3):
+            lam_vac = lam * edlen_air_refractive_index(lam_vac)
+    else:
+        raise ValueError(f"Unsupported optical medium {medium!r}; expected 'air' or 'vacuum'.")
+
+    wn = 1.0e7 / lam_vac
+    return float(wn) if np.ndim(wavelength_nm) == 0 else wn
+
+
+def vacuum_cm_inv_to_wavelength_nm(
+    wavenumber_cm_inv: float | np.ndarray,
+    *,
+    medium: str | None = None,
+) -> float | np.ndarray:
+    """
+    Converts vacuum wavenumber [in `cm^-1`] to wavelength [in `nm`] in `medium='air'` or `'vacuum'`,
+    strictly refusing unspecified media.
+    """
+    if medium is None or not str(medium).strip():
+        raise ValueError(
+            "Wavelength conversion to 'nm' requires explicit medium='air' or medium='vacuum'."
+        )
+    m_low = str(medium).strip().lower()
+    wn = np.asarray(wavenumber_cm_inv, dtype=np.float64)
+    if np.any(wn <= 0.0):
+        raise ValueError("wavenumber_cm_inv must be strictly positive.")
+    lam_vac = 1.0e7 / wn
+    if m_low in ("vacuum", "vac"):
+        lam_out = lam_vac
+    elif m_low in ("air", "standard_air", "dry_air"):
+        lam_out = lam_vac / edlen_air_refractive_index(lam_vac)
+    else:
+        raise ValueError(f"Unsupported optical medium {medium!r}; expected 'air' or 'vacuum'.")
+    return float(lam_out) if np.ndim(wavenumber_cm_inv) == 0 else lam_out
+
+
+# ============================================================================
+# 2. F12: Experimental Dataset Ingestion & Validation (`load_dataset`)
+# ============================================================================
+
+_FORBIDDEN_DATASET_EXTENSIONS = (".xlsx", ".xls", ".pkl", ".pickle", ".parquet", ".feather", ".h5", ".hdf5")
+
+_RECOMMENDED_CONVENTION_KEYS = (
+    "intensity",
+    "T_K",
+    "wavelength",
+    "normalization",
+    "direction",
+    "power",
+    "units",
+    "medium",
+)
+
+
+def _evaluate_row_predicate(row: Mapping[str, Any], rule_col: str, expr: Any) -> bool:
+    """
+    Evaluates a simple declarative exclusion/inclusion rule on a CSV row dictionary:
+      - `bool`: `bool(row[rule_col]) == expr` (handles `'true'`, `'1'`, `1`, `True`),
+      - comparison string on `rule_col` or arbitrary column: e.g. `'N2_val > 10000'`, `'> 10000'`,
+        `'!= tdown'`, `'== tup'`, `'<= 0'`.
+    Returns `True` if the predicate matches the row.
+    """
+    def _to_bool(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return float(v) != 0.0 and not math.isnan(float(v))
+        s = str(v).strip().lower()
+        return s in ("1", "true", "yes", "y", "t", "saturated")
+
+    if isinstance(expr, bool):
+        return _to_bool(row.get(rule_col, False)) == expr
+    if isinstance(expr, (int, float)):
+        try:
+            return float(row.get(rule_col, float("nan"))) == float(expr)
+        except (TypeError, ValueError):
+            return False
+    if callable(expr):
+        return bool(expr(row))
+
+    s_expr = str(expr).strip()
+    # Match "[col_name] <op> <rhs>" or "<op> <rhs>" or exact string match
+    m_full = re.match(r"^([A-Za-z_][A-Za-z0-9_/\+\-\(\)]*)\s*(>=|<=|!=|==|>|<)\s*(.+)$", s_expr)
+    if m_full:
+        col_use = m_full.group(1)
+        op_s = m_full.group(2)
+        rhs_s = m_full.group(3).strip().strip("'\"")
+    else:
+        m_short = re.match(r"^(>=|<=|!=|==|>|<)\s*(.+)$", s_expr)
+        if m_short:
+            col_use = rule_col
+            op_s = m_short.group(1)
+            rhs_s = m_short.group(2).strip().strip("'\"")
+        else:
+            # Bare value equality on rule_col (e.g. "true" or "tup")
+            if s_expr.lower() in ("true", "false"):
+                return _to_bool(row.get(rule_col, False)) == (s_expr.lower() == "true")
+            return str(row.get(rule_col, "")).strip() == s_expr.strip("'\"")
+
+    if col_use not in row:
+        # If column is absent (e.g. manifest declares `"N2_val > 10000"` on an already-aggregated CSV
+        # that only carries `saturated` boolean column), fall back to boolean `row[rule_col]` if present!
+        if rule_col in row:
+            return _to_bool(row[rule_col])
+        return False
+
+    lhs_raw = row[col_use]
+    try:
+        lhs_f = float(lhs_raw)
+        rhs_f = float(rhs_s)
+        if math.isnan(lhs_f):
+            return False
+        if op_s == ">":
+            return lhs_f > rhs_f
+        if op_s == ">=":
+            return lhs_f >= rhs_f
+        if op_s == "<":
+            return lhs_f < rhs_f
+        if op_s == "<=":
+            return lhs_f <= rhs_f
+        if op_s == "==":
+            return lhs_f == rhs_f
+        if op_s == "!=":
+            return lhs_f != rhs_f
+    except (TypeError, ValueError):
+        lhs_str = str(lhs_raw).strip()
+        if op_s == "==":
+            return lhs_str == rhs_s
+        if op_s == "!=":
+            return lhs_str != rhs_s
+    return False
+
+
+@dataclass
+class LoadedDataset:
+    """
+    Validated experimental dataset loaded from a CSV + JSON manifest or level-list JSON (`F12`),
+    carrying column/unit metadata, exclusion audit counts, and `assumption_checklist`.
+    """
+
+    name: str
+    kind: str  # "tabular_csv" or "level_list"
+    columns: Tuple[str, ...]
+    rows: List[Dict[str, Any]]
+    units: Dict[str, str]
+    manifest: Dict[str, Any]
+    n_rows_raw: int
+    n_rows_kept: int
+    n_rows_excluded: int
+    excluded_breakdown: Dict[str, int]
+    assumption_checklist: List[Dict[str, Any]]
+    warnings: List[str] = field(default_factory=list)
+
+    def column_array(self, col: str, *, dtype: Any = np.float64) -> np.ndarray:
+        if col not in self.columns and not (self.rows and col in self.rows[0]):
+            raise KeyError(f"Column {col!r} not found in dataset {self.name!r}; available: {self.columns}")
+        return np.array([r[col] for r in self.rows], dtype=dtype)
+
+    def filter_rows(self, **equals_filters: Any) -> "LoadedDataset":
+        """Returns a filtered view of `self` keeping rows where `row[k] == v` for all `equals_filters`."""
+        kept = [
+            r
+            for r in self.rows
+            if all(str(r.get(k, "")) == str(v) or r.get(k) == v for k, v in equals_filters.items())
+        ]
+        return LoadedDataset(
+            name=f"{self.name}[filtered]",
+            kind=self.kind,
+            columns=self.columns,
+            rows=kept,
+            units=dict(self.units),
+            manifest=dict(self.manifest),
+            n_rows_raw=self.n_rows_kept,
+            n_rows_kept=len(kept),
+            n_rows_excluded=self.n_rows_kept - len(kept),
+            excluded_breakdown={"filter_rows": self.n_rows_kept - len(kept)},
+            assumption_checklist=list(self.assumption_checklist),
+            warnings=list(self.warnings),
+        )
+
+    def group_values(self, group_col: str) -> Tuple[str, ...]:
+        seen: List[str] = []
+        for r in self.rows:
+            gv = str(r[group_col])
+            if gv not in seen:
+                seen.append(gv)
+        return tuple(seen)
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "columns": list(self.columns),
+            "units": dict(self.units),
+            "n_rows_raw": self.n_rows_raw,
+            "n_rows_kept": self.n_rows_kept,
+            "n_rows_excluded": self.n_rows_excluded,
+            "excluded_breakdown": dict(self.excluded_breakdown),
+            "assumption_checklist": list(self.assumption_checklist),
+            "warnings": list(self.warnings),
+        }
+
+
+def load_dataset(
+    manifest_or_path: str | Path | Mapping[str, Any],
+    *,
+    base_dir: str | Path | None = None,
+) -> LoadedDataset:
+    """
+    Loads and validates an experimental dataset from a declarative JSON manifest (`manifest.json`
+    or `dict`) + 1-header-row CSV (or level-table JSON, §4 F12 & §5).
+
+    Enforces:
+      - Plain 1-header-row CSV only (rejects `.xlsx`, `.xls`, `.pkl`, `.parquet`, etc.).
+      - Column & unit consistency checks (including explicit `'air'` vs `'vacuum'` medium whenever
+        optical wavelengths in `'nm'` are declared).
+      - Propagates manifest conventions (`intensity`, `T_K`, `wavelength`, `normalization`,
+        `direction`, `power`, etc.) into `assumption_checklist`.
+      - Applies declarative `exclude` rules (e.g. `{"saturated": "N2_val > 10000"}`) and `include`
+        filters (e.g. `direction="tdown のみ"` when `"direction"` column exists).
+    """
+    resolved_base: Path | None = Path(base_dir) if base_dir is not None else None
+    if isinstance(manifest_or_path, (str, Path)):
+        m_path = Path(manifest_or_path)
+        if m_path.suffix.lower() in _FORBIDDEN_DATASET_EXTENSIONS:
+            raise ValueError(
+                f"Forbidden binary/spreadsheet format {m_path.suffix!r} in load_dataset; use plain 1-header-row CSV + JSON manifest."
+            )
+        if m_path.suffix.lower() == ".csv":
+            raise ValueError(
+                f"load_dataset expects a declarative JSON manifest (not a bare CSV {m_path.name!r}) so units and conventions are audited."
+            )
+        manifest = json.loads(m_path.read_text(encoding="utf-8"))
+        if resolved_base is None:
+            resolved_base = m_path.parent
+        ds_name = str(manifest.get("name", m_path.stem))
+    elif isinstance(manifest_or_path, Mapping):
+        manifest = dict(manifest_or_path)
+        ds_name = str(manifest.get("name", manifest.get("file", "inline_dataset")))
+    else:
+        raise TypeError(f"Expected manifest path or dict in load_dataset, got {type(manifest_or_path).__name__}.")
+
+    warnings: List[str] = []
+    checklist: List[Dict[str, Any]] = []
+
+    # Audit wavelength medium if wavelength in nm is declared
+    wl_decl = manifest.get("wavelength")
+    unit_decl = manifest.get("unit")
+    medium_decl = manifest.get("medium")
+    if wl_decl is not None:
+        wl_s = str(wl_decl).strip().lower()
+        if "nm" in wl_s and not any(tok in wl_s for tok in ("air", "vac")) and not medium_decl:
+            raise ValueError(
+                f"Manifest declares wavelength={wl_decl!r} in nm without specifying 'air' or 'vacuum' medium."
+            )
+    if unit_decl is not None and str(unit_decl).strip().lower() == "nm" and not medium_decl:
+        if wl_decl is None or not any(tok in str(wl_decl).lower() for tok in ("air", "vac")):
+            raise ValueError(
+                "Manifest declares unit='nm' without specifying medium='air' or medium='vacuum'."
+            )
+
+    # Record all declared conventions into assumption_checklist
+    meta_skip = {"file", "files", "csv_text", "rows", "levels", "exclude", "include", "required_columns", "name"}
+    for k_m, v_m in manifest.items():
+        if k_m in meta_skip:
+            continue
+        checklist.append(
+            {
+                "parameter": f"dataset_convention:{k_m}",
+                "resolved_value": v_m if isinstance(v_m, str) else json.dumps(v_m, ensure_ascii=False),
+                "explicitly_specified": True,
+                "confirm_if_ambiguous": f"Experimental dataset convention declared in manifest[{k_m!r}].",
+            }
+        )
+
+    # Mode A: Experimental spectroscopic level list JSON (§5 (3))
+    if "levels" in manifest and isinstance(manifest["levels"], Sequence):
+        top_unit = str(manifest.get("unit", "cm-1"))
+        top_med = manifest.get("medium")
+        lvl_rows: List[Dict[str, Any]] = []
+        for idx_l, item in enumerate(manifest["levels"]):
+            d_l = dict(item)
+            if "label" not in d_l or "value" not in d_l:
+                raise ValueError(f"Level entry #{idx_l} in dataset {ds_name!r} must contain 'label' and 'value'.")
+            u_l = str(d_l.get("unit", top_unit))
+            m_l = d_l.get("medium", top_med)
+            val_f = float(d_l["value"])
+            if u_l.strip().lower() == "nm":
+                cm_val = float(wavelength_nm_to_vacuum_cm_inv(val_f, medium=m_l))
+            else:
+                cm_val = convert_energy(val_f, u_l, "cm-1")
+            sig_raw = d_l.get("sigma")
+            sig_cm: float | None = None
+            if sig_raw is not None:
+                sig_f = float(sig_raw)
+                if u_l.strip().lower() == "nm":
+                    # |d(10^7 / lambda)| = (10^7 / lambda^2) d_lambda
+                    sig_cm = abs(cm_val / val_f) * sig_f
+                else:
+                    sig_cm = abs(convert_energy(sig_f, u_l, "cm-1"))
+            lvl_rows.append(
+                {
+                    **d_l,
+                    "value": val_f,
+                    "unit": u_l,
+                    "medium": m_l,
+                    "energy_cm_inv": cm_val,
+                    "sigma_cm_inv": sig_cm,
+                }
+            )
+        cols_lvl = ("label", "value", "unit", "medium", "energy_cm_inv", "sigma_cm_inv", "src")
+        return LoadedDataset(
+            name=ds_name,
+            kind="level_list",
+            columns=cols_lvl,
+            rows=lvl_rows,
+            units={"energy_cm_inv": "cm-1", "value": top_unit},
+            manifest=manifest,
+            n_rows_raw=len(lvl_rows),
+            n_rows_kept=len(lvl_rows),
+            n_rows_excluded=0,
+            excluded_breakdown={},
+            assumption_checklist=checklist,
+            warnings=warnings,
+        )
+
+    # Mode B: Standard 1-header-row CSV + JSON manifest (§4 F12 & §5 (1)-(2))
+    csv_text: str | None = manifest.get("csv_text")
+    raw_rows_in: Sequence[Mapping[str, Any]] | None = manifest.get("rows")
+    file_ref = manifest.get("file")
+
+    if file_ref is not None:
+        f_path = Path(str(file_ref))
+        if f_path.suffix.lower() in _FORBIDDEN_DATASET_EXTENSIONS:
+            raise ValueError(
+                f"Forbidden non-CSV dataset file {f_path.name!r}; F12 requires plain 1-header-row CSV."
+            )
+        if not f_path.is_absolute() and resolved_base is not None:
+            f_path = resolved_base / f_path
+        csv_text = f_path.read_text(encoding="utf-8")
+
+    if csv_text is not None:
+        lines_nonempty = [ln for ln in csv_text.splitlines() if ln.strip()]
+        if not lines_nonempty:
+            raise ValueError(f"CSV for dataset {ds_name!r} is empty.")
+        reader = csv.DictReader(lines_nonempty)
+        if not reader.fieldnames:
+            raise ValueError(f"CSV for dataset {ds_name!r} has no header row.")
+        columns = tuple(str(h).strip() for h in reader.fieldnames)
+        if any(c == "" for c in columns) or len(set(columns)) != len(columns):
+            raise ValueError(f"CSV header in {ds_name!r} contains empty or duplicate column names: {columns}")
+        parsed_raw_rows: List[Dict[str, Any]] = []
+        for row_idx, r_dict in enumerate(reader):
+            if None in r_dict:
+                raise ValueError(f"CSV row #{row_idx + 1} in {ds_name!r} has extra unheaded columns.")
+            clean_r: Dict[str, Any] = {}
+            for col_k in columns:
+                v_str = (r_dict.get(col_k) or "").strip()
+                if v_str == "":
+                    clean_r[col_k] = None
+                    continue
+                if v_str.lower() in ("true", "false"):
+                    clean_r[col_k] = v_str.lower() == "true"
+                    continue
+                try:
+                    clean_r[col_k] = float(v_str)
+                except ValueError:
+                    clean_r[col_k] = v_str
+            parsed_raw_rows.append(clean_r)
+    elif raw_rows_in is not None:
+        parsed_raw_rows = [dict(r) for r in raw_rows_in]
+        if not parsed_raw_rows:
+            raise ValueError(f"Inline 'rows' in dataset {ds_name!r} is empty.")
+        columns = tuple(str(k) for k in parsed_raw_rows[0].keys())
+    else:
+        raise ValueError(f"Manifest for {ds_name!r} must specify 'file', 'csv_text', 'rows', or 'levels'.")
+
+    # Check required columns & unit map
+    req_cols = list(manifest.get("required_columns", []) or [])
+    units_map: Dict[str, str] = {str(k): str(v) for k, v in dict(manifest.get("units", {}) or {}).items()}
+    # Infer standard physical column units from column suffixes if not explicitly in `units`
+    for col_k in columns:
+        if col_k not in units_map:
+            if col_k == "T_K" or col_k.endswith("_K"):
+                units_map[col_k] = "K"
+            elif col_k.endswith("_GPa"):
+                units_map[col_k] = "GPa"
+            elif col_k.endswith("_mW"):
+                units_map[col_k] = "mW"
+            elif col_k.endswith("_MHz"):
+                units_map[col_k] = "MHz"
+            elif col_k.endswith("_GHz"):
+                units_map[col_k] = "GHz"
+            elif col_k.endswith("_deg"):
+                units_map[col_k] = "deg"
+            elif col_k.endswith("_T"):
+                units_map[col_k] = "T"
+            elif col_k.endswith("_pct"):
+                units_map[col_k] = "%"
+
+    for uk in units_map.keys():
+        if uk not in columns:
+            raise ValueError(f"Manifest 'units' references missing column {uk!r}; CSV columns: {columns}")
+    for rc in req_cols:
+        if str(rc) not in columns:
+            raise ValueError(f"Required column {rc!r} missing from CSV {ds_name!r}; CSV columns: {columns}")
+
+    # Check whether key experimental conventions are documented
+    has_any_conv = any(k in manifest for k in _RECOMMENDED_CONVENTION_KEYS)
+    if not has_any_conv:
+        warnings.append(
+            f"missing_conventions: manifest for {ds_name!r} does not document any standard convention keys "
+            f"({_RECOMMENDED_CONVENTION_KEYS}); add units/conventions so assumption_checklist is complete."
+        )
+        checklist.append(
+            {
+                "parameter": "dataset_conventions",
+                "resolved_value": "unspecified",
+                "explicitly_specified": False,
+                "confirm_if_ambiguous": "Confirm physical units, normalization, and saturation/exclusion criteria.",
+            }
+        )
+
+    # Apply declarative exclude & include filters
+    exclude_cfg = dict(manifest.get("exclude", {}) or {})
+    include_cfg = dict(manifest.get("include", {}) or {})
+    # Support manifest shorthand `"direction": "tdown のみ"` when column `"direction"` exists
+    if "direction" in columns and isinstance(manifest.get("direction"), str):
+        dir_s = str(manifest["direction"]).strip()
+        if "tdown" in dir_s and "tup" not in dir_s and "direction" not in include_cfg:
+            if "のみ" in dir_s or "only" in dir_s.lower() or dir_s == "tdown":
+                include_cfg["direction"] = "tdown"
+
+    kept_rows: List[Dict[str, Any]] = []
+    excl_counts: Dict[str, int] = {}
+
+    for r in parsed_raw_rows:
+        excluded_reason: str | None = None
+        for ex_key, ex_rule in exclude_cfg.items():
+            # Also honor boolean `saturated` column directly if ex_key == 'saturated' and row['saturated'] is True
+            if ex_key in r and isinstance(r[ex_key], bool) and r[ex_key] is True:
+                excluded_reason = str(ex_key)
+                break
+            if _evaluate_row_predicate(r, str(ex_key), ex_rule):
+                excluded_reason = str(ex_key)
+                break
+        if excluded_reason is None:
+            for in_key, in_rule in include_cfg.items():
+                if not _evaluate_row_predicate(r, str(in_key), in_rule):
+                    excluded_reason = f"not_{in_key}"
+                    break
+        if excluded_reason is not None:
+            excl_counts[excluded_reason] = excl_counts.get(excluded_reason, 0) + 1
+        else:
+            kept_rows.append(r)
+
+    return LoadedDataset(
+        name=ds_name,
+        kind="tabular_csv",
+        columns=columns,
+        rows=kept_rows,
+        units=units_map,
+        manifest=manifest,
+        n_rows_raw=len(parsed_raw_rows),
+        n_rows_kept=len(kept_rows),
+        n_rows_excluded=len(parsed_raw_rows) - len(kept_rows),
+        excluded_breakdown=excl_counts,
+        assumption_checklist=checklist,
+        warnings=warnings,
+    )
+
+
+# ============================================================================
+# 3. F6: Shared Pure-NumPy Levenberg-Marquardt, FitCertificate & Refusals
+# ============================================================================
+
+
+class FitRefusalError(ValueError):
+    """
+    Raised when a declarative fit is mathematically underdetermined (`n_data < n_free`) or
+    rank-deficient (`rank(J) < n_free`), carrying actionable diagnostics (`inactive_parameters`,
+    `unidentifiable_combinations`, `product_degeneracies`, `suggested_parameters_to_fix`).
+    """
+
+    def __init__(self, message: str, diagnostics: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.diagnostics: Dict[str, Any] = dict(diagnostics or {})
+
+
+@dataclass
+class FitCertificate:
+    """
+    Machine-checked scientific certificate for a completed multi-dataset fit (`F6`), mirroring
+    Equipoise's `ValidationCertificate` philosophy with full covariance, rank/SVD identifiability,
+    temperature-band RMS breakdown, and multi-start dispersion diagnostics.
+    """
+
+    parameters: Dict[str, float]
+    standard_errors: Dict[str, float]
+    relative_standard_errors: Dict[str, float]
+    free_parameter_names: Tuple[str, ...]
+    fixed_or_tied_parameters: Dict[str, float]
+    covariance_matrix: np.ndarray
+    correlation_matrix: np.ndarray
+    n_data: int
+    n_free: int
+    dof: int
+    rss: float
+    rms_residual: float
+    chi2: float
+    chi2_red: float
+    aic: float
+    bic: float
+    residual_mode: str
+    jacobian_singular_values: Tuple[float, ...]
+    jacobian_right_singular_vectors: np.ndarray  # rows = right singular vectors V^T in scaled parameter space
+    condition_number: float
+    inactive_parameters: Tuple[str, ...]
+    unidentifiable_combinations: List[Dict[str, float]]
+    product_degeneracies: List[Tuple[str, str]]
+    band_rms_by_dataset: Dict[str, Dict[str, float]]
+    multistart_dispersion: Dict[str, float]
+    n_starts_converged: int
+    converged: bool
+    n_iterations: int
+    assumption_checklist: List[Dict[str, Any]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    prior_pulls: Dict[str, float] = field(default_factory=dict)
+    prior_provenance: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    data_only_unidentifiable_combinations: List[Dict[str, float]] = field(default_factory=list)
+    data_only_inactive_parameters: Tuple[str, ...] = ()
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "parameters": dict(self.parameters),
+            "standard_errors": dict(self.standard_errors),
+            "relative_standard_errors": dict(self.relative_standard_errors),
+            "free_parameter_names": list(self.free_parameter_names),
+            "fixed_or_tied_parameters": dict(self.fixed_or_tied_parameters),
+            "covariance_matrix": self.covariance_matrix.tolist(),
+            "correlation_matrix": self.correlation_matrix.tolist(),
+            "n_data": self.n_data,
+            "n_free": self.n_free,
+            "dof": self.dof,
+            "rss": self.rss,
+            "rms_residual": self.rms_residual,
+            "chi2": self.chi2,
+            "chi2_red": self.chi2_red,
+            "aic": self.aic,
+            "bic": self.bic,
+            "residual_mode": self.residual_mode,
+            "jacobian_singular_values": list(self.jacobian_singular_values),
+            "condition_number": self.condition_number,
+            "inactive_parameters": list(self.inactive_parameters),
+            "unidentifiable_combinations": list(self.unidentifiable_combinations),
+            "product_degeneracies": [list(p) for p in self.product_degeneracies],
+            "band_rms_by_dataset": dict(self.band_rms_by_dataset),
+            "multistart_dispersion": dict(self.multistart_dispersion),
+            "n_starts_converged": self.n_starts_converged,
+            "converged": self.converged,
+            "n_iterations": self.n_iterations,
+            "warnings": list(self.warnings),
+        }
+
+
+def _finite_difference_jacobian(
+    resid_fn: Callable[[np.ndarray], np.ndarray],
+    x: np.ndarray,
+    r0: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    *,
+    centered: bool = False,
+    rel_step: float | None = None,
+) -> np.ndarray:
+    """Computes bounded forward (`O(h)`) or centered (`O(h^2)`) finite-difference Jacobian `dr / dx`."""
+    p = x.size
+    n = r0.size
+    j_mat = np.zeros((n, p), dtype=np.float64)
+    step_fac = float(rel_step if rel_step is not None else (1.0e-6 if centered else 1.4901161193847656e-8))
+    for k in range(p):
+        xk = float(x[k])
+        h = step_fac * max(1.0, abs(xk))
+        lo_k, hi_k = float(lower[k]), float(upper[k])
+        if centered and (xk - h >= lo_k) and (xk + h <= hi_k):
+            xp = x.copy()
+            xm = x.copy()
+            xp[k] = xk + h
+            xm[k] = xk - h
+            j_mat[:, k] = (resid_fn(xp) - resid_fn(xm)) / (2.0 * h)
+        else:
+            if xk + h <= hi_k:
+                xp = x.copy()
+                xp[k] = xk + h
+                j_mat[:, k] = (resid_fn(xp) - r0) / h
+            elif xk - h >= lo_k:
+                xm = x.copy()
+                xm[k] = xk - h
+                j_mat[:, k] = (r0 - resid_fn(xm)) / h
+            else:
+                span = hi_k - lo_k
+                if span > 1.0e-15:
+                    xp = x.copy()
+                    xm = x.copy()
+                    xp[k] = hi_k
+                    xm[k] = lo_k
+                    j_mat[:, k] = (resid_fn(xp) - resid_fn(xm)) / span
+    return j_mat
+
+
+def levenberg_marquardt_least_squares(
+    resid_fn: Callable[[np.ndarray], np.ndarray],
+    x0: Sequence[float] | np.ndarray,
+    *,
+    lower: Sequence[float] | np.ndarray | None = None,
+    upper: Sequence[float] | np.ndarray | None = None,
+    max_iter: int = 150,
+    ftol: float = 1.0e-11,
+    xtol: float = 1.0e-11,
+    gtol: float = 1.0e-11,
+    subspace_svd_tol: float | None = None,
+) -> Dict[str, Any]:
+    """
+    Shared pure-NumPy box-constrained damped Levenberg-Marquardt nonlinear least-squares solver
+    (Nielsen smooth damping schedule + final `O(h^2)` centered-difference Jacobian polish).
+    If `subspace_svd_tol` is provided, steps strictly orthogonal to any rank-deficient Jacobian
+    nullspace (`sigma_k <= subspace_svd_tol * sigma_max`, minimum-norm Gauss-Newton step).
+    """
+    x = np.asarray(x0, dtype=np.float64).reshape(-1).copy()
+    p = x.size
+    lo = np.full(p, -np.inf, dtype=np.float64) if lower is None else np.asarray(lower, dtype=np.float64).reshape(p)
+    hi = np.full(p, +np.inf, dtype=np.float64) if upper is None else np.asarray(upper, dtype=np.float64).reshape(p)
+    if np.any(lo > hi):
+        raise ValueError("Invalid parameter bounds: lower > upper.")
+    x = np.clip(x, lo, hi)
+
+    r = np.asarray(resid_fn(x), dtype=np.float64).reshape(-1)
+    if not np.all(np.isfinite(r)):
+        raise ValueError("Initial residual vector contains NaN or Inf.")
+    cost = 0.5 * float(np.dot(r, r))
+    if p == 0:
+        return {
+            "x": x,
+            "fun": r,
+            "jac": np.zeros((r.size, 0), dtype=np.float64),
+            "cost": cost,
+            "converged": True,
+            "n_iter": 0,
+        }
+
+    j_mat = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=False)
+    jtj_diag = np.sum(j_mat * j_mat, axis=0)
+    lam = 1.0e-3 * max(1.0, float(np.max(jtj_diag)) if jtj_diag.size > 0 else 1.0)
+    nu = 2.0
+    converged = False
+    it_used = 0
+
+    for it in range(1, int(max_iter) + 1):
+        it_used = it
+        grad = j_mat.T @ r
+        if float(np.max(np.abs(grad))) <= gtol:
+            converged = True
+            break
+
+        if subspace_svd_tol is not None:
+            u_s, s_vals, vt_s = np.linalg.svd(j_mat, full_matrices=False)
+            s_max = float(s_vals[0]) if s_vals.size > 0 else 0.0
+            keep_m = s_vals > float(subspace_svd_tol) * max(1.0e-15, s_max)
+            if not np.any(keep_m):
+                converged = True
+                break
+            s_k = s_vals[keep_m]
+            # Damped SVD step: -V_k diag(s / (s^2 + lam)) U_k^T r
+            ut_r = u_s[:, keep_m].T @ r
+            step = -(vt_s[keep_m, :].T @ ((s_k / (s_k * s_k + lam)) * ut_r))
+        else:
+            jtj = j_mat.T @ j_mat
+            d_marq = np.maximum(1.0e-8, np.diag(jtj))
+            try:
+                step = np.linalg.solve(jtj + lam * np.diag(d_marq), -grad)
+            except np.linalg.LinAlgError:
+                u_s, s_vals, vt_s = np.linalg.svd(j_mat, full_matrices=False)
+                step = -(vt_s.T @ ((s_vals / (s_vals * s_vals + max(lam, 1.0e-8))) * (u_s.T @ r)))
+
+        x_cand = np.clip(x + step, lo, hi)
+        d_eff = x_cand - x
+        if float(np.linalg.norm(d_eff)) <= xtol * (1.0 + float(np.linalg.norm(x))):
+            converged = True
+            break
+
+        try:
+            r_cand = np.asarray(resid_fn(x_cand), dtype=np.float64).reshape(-1)
+            cand_ok = bool(np.all(np.isfinite(r_cand)))
+        except Exception:
+            cand_ok = False
+            r_cand = r
+
+        if not cand_ok:
+            lam *= nu
+            nu *= 2.0
+            continue
+
+        cost_cand = 0.5 * float(np.dot(r_cand, r_cand))
+        actual_red = cost - cost_cand
+        j_deff = j_mat @ d_eff
+        pred_red = -float(np.dot(grad, d_eff) + 0.5 * np.dot(j_deff, j_deff))
+
+        if actual_red > 0.0 and pred_red > 0.0:
+            rho_gain = actual_red / pred_red
+            x = x_cand
+            r = r_cand
+            prev_cost = cost
+            cost = cost_cand
+            if actual_red <= ftol * max(1.0e-30, prev_cost) and float(np.linalg.norm(d_eff)) <= 10.0 * xtol * (1.0 + float(np.linalg.norm(x))):
+                converged = True
+                break
+            lam = max(1.0e-13, lam * max(1.0 / 3.0, 1.0 - (2.0 * rho_gain - 1.0) ** 3))
+            nu = 2.0
+            # Switch to centered Jacobian when close to optimum for superlinear final polish
+            use_cent = actual_red < 1.0e-5 * max(1.0, prev_cost)
+            j_mat = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=use_cent)
+        else:
+            lam *= nu
+            nu = min(64.0, nu * 2.0)
+            if lam > 1.0e16:
+                break
+
+    # Final O(h^2) centered Jacobian at optimum
+    j_final = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=True)
+    return {
+        "x": x,
+        "fun": r,
+        "jac": j_final,
+        "cost": cost,
+        "converged": converged,
+        "n_iter": it_used,
+    }
+
+
+def _audit_jacobian_identifiability(
+    j_phys: np.ndarray,
+    free_names: Sequence[str],
+    x_phys: np.ndarray,
+    *,
+    rank_tol: float = 1.0e-7,
+) -> Dict[str, Any]:
+    """
+    Audits the `N x P` physical Jacobian `dr / d theta` in scale-normalized coordinates
+    `s_k = |theta_k|` (when `|theta_k| > 1e-4`, else `1.0`), separating:
+      - `inactive_parameters`: columns with zero norm (`||J_scaled[:, k]|| <= rank_tol * max_col`),
+      - `active_rank`, `singular_values`, `right_singular_vectors`,
+      - `unidentifiable_combinations` & `product_degeneracies` (via RREF-cleaned nullvectors),
+      - `suggested_parameters_to_fix`: concrete subset of parameters whose fixation restores full rank!
+    """
+    p = len(free_names)
+    if p == 0:
+        return {
+            "scales": np.zeros(0, dtype=np.float64),
+            "singular_values": (),
+            "right_singular_vectors": np.zeros((0, 0), dtype=np.float64),
+            "rank": 0,
+            "is_full_rank": True,
+            "condition_number": 1.0,
+            "inactive_parameters": (),
+            "unidentifiable_combinations": [],
+            "product_degeneracies": [],
+            "suggested_parameters_to_fix": [],
+        }
+
+    scales = np.where(np.abs(x_phys) > 1.0e-4, np.abs(x_phys), 1.0)
+    j_scaled = j_phys * scales[None, :]
+    col_norms = np.linalg.norm(j_scaled, axis=0)
+    max_cn = float(np.max(col_norms)) if col_norms.size > 0 else 0.0
+    inact_thresh = float(rank_tol) * max(1.0e-12, max_cn)
+
+    inactive_idx = [i for i in range(p) if col_norms[i] <= inact_thresh]
+    active_idx = [i for i in range(p) if col_norms[i] > inact_thresh]
+    inactive_names = tuple(free_names[i] for i in inactive_idx)
+
+    _, s_all, vh_all = np.linalg.svd(j_scaled, full_matrices=True)
+    s_max = float(s_all[0]) if s_all.size > 0 else 0.0
+    rank_tot = int(np.sum(s_all > float(rank_tol) * max(1.0e-12, s_max)))
+    cond_num = (s_max / float(s_all[-1])) if (s_all.size > 0 and float(s_all[-1]) > 1.0e-30) else float("inf")
+
+    unidentifiable: List[Dict[str, float]] = []
+    prod_deg: List[Tuple[str, str]] = []
+    suggested_fix: List[str] = list(inactive_names)
+
+    if active_idx:
+        j_act = j_scaled[:, active_idx]
+        _, s_act, vh_act = np.linalg.svd(j_act, full_matrices=True)
+        s_act_max = float(s_act[0]) if s_act.size > 0 else 0.0
+        rank_act = int(np.sum(s_act > float(rank_tol) * max(1.0e-12, s_act_max)))
+        if rank_act < len(active_idx):
+            # 1) Relative-perturbation RREF (d theta_k / s_k) cleanly isolates product degeneracies theta_i * theta_j
+            vh_null_rel = _rref_nullspace_clean(vh_act[rank_act:, :], tol=1.0e-3)
+            for row_v in vh_null_rel:
+                nz_rel = [
+                    (free_names[active_idx[k]], float(row_v[k]), abs(float(x_phys[active_idx[k]])) > 1.0e-4)
+                    for k in range(len(active_idx))
+                    if abs(float(row_v[k])) > 1.0e-3
+                ]
+                if len(nz_rel) == 2 and nz_rel[0][2] and nz_rel[1][2]:
+                    (n1, c1, _), (n2, c2, _) = nz_rel[0], nz_rel[1]
+                    if abs(abs(c1) - abs(c2)) <= 1.0e-2 * max(abs(c1), abs(c2)) and (c1 * c2 < 0.0):
+                        pair_s = (min(n1, n2), max(n1, n2))
+                        if pair_s not in prod_deg:
+                            prod_deg.append(pair_s)
+
+            # 2) Physical-perturbation RREF (d theta_k = s_k * u_k) cleanly isolates additive/trace & component degeneracies
+            scales_act = scales[active_idx]
+            vh_phys_raw = vh_act[rank_act:, :] * scales_act[None, :]
+            row_norms = np.maximum(1.0e-15, np.linalg.norm(vh_phys_raw, axis=1, keepdims=True))
+            vh_null_phys = _rref_nullspace_clean(vh_phys_raw / row_norms, tol=1.0e-3)
+            for row_p in vh_null_phys:
+                nz = [
+                    (free_names[active_idx[k]], float(row_p[k]))
+                    for k in range(len(active_idx))
+                    if abs(float(row_p[k])) > 1.0e-3
+                ]
+                if not nz:
+                    continue
+                unidentifiable.append({nm: round(val, 6) for nm, val in nz})
+                # Pick the trailing non-zero parameter in each RREF nullvector as the natural candidate to fix
+                cand_fix = nz[-1][0]
+                if cand_fix not in suggested_fix:
+                    suggested_fix.append(cand_fix)
+
+    for nm_in in inactive_names:
+        unidentifiable.append({nm_in: 1.0})
+
+    return {
+        "scales": scales,
+        "singular_values": tuple(float(x) for x in s_all),
+        "right_singular_vectors": vh_all,
+        "rank": rank_tot,
+        "is_full_rank": (rank_tot == p),
+        "condition_number": cond_num,
+        "inactive_parameters": inactive_names,
+        "unidentifiable_combinations": unidentifiable,
+        "product_degeneracies": prod_deg,
+        "suggested_parameters_to_fix": suggested_fix,
+    }
+
+
+def _compute_band_rms(
+    x_vals: np.ndarray | None,
+    res_vec: np.ndarray,
+    bands: Sequence[Tuple[str, float, float]],
+) -> Dict[str, float]:
+    out: Dict[str, float] = {"all": float(np.sqrt(np.mean(res_vec * res_vec)))} if res_vec.size > 0 else {"all": 0.0}
+    if x_vals is None or x_vals.size != res_vec.size:
+        return out
+    for lbl, lo, hi in bands:
+        if math.isinf(hi):
+            m = x_vals >= lo
+        else:
+            m = (x_vals >= lo) & (x_vals < hi)
+        if np.any(m):
+            out[lbl] = float(np.sqrt(np.mean(res_vec[m] ** 2)))
+    return out
+
+
+_DEFAULT_TEMP_BANDS: Tuple[Tuple[str, float, float], ...] = (
+    ("1.8-5", 1.8, 5.0),
+    ("T<20", 0.0, 20.0),
+    ("20-60", 20.0, 60.0),
+    ("60-150", 60.0, 150.0),
+    (">150", 150.0, float("inf")),
+)
+
+
+def _match_single_ion_level_by_label(
+    ion_res: SingleIonResult,
+    target_label: str,
+    *,
+    unit: str = "cm-1",
+) -> Tuple[float, int]:
+    """
+    Matches an experimental level or splitting label (e.g. `'2E(Ebar)'`, `'2E(2Abar)'`, `'R1'`,
+    `'R2'`, `'4T2'`, `'4A2 ZFS 2D'`) against `SingleIonResult.level_table()` **by F3 symmetry label**
+    rather than raw eigenvalue index, returning `(predicted_value_in_unit, matched_multiplet_index)`.
+    """
+    lt = ion_res.level_table()
+    s = str(target_label).strip()
+    s_low = s.lower()
+
+    # Special ground-state ZFS 2D observable: E(4A2, 2Abar) - E(4A2, Ebar)
+    if "zfs" in s_low or "2d" in s_low:
+        eb_row = next((r for r in lt[:3] if r.get("cubic_parent") == "4A2" and r.get("c3_irrep") == "Ebar"), None)
+        ab_row = next((r for r in lt[:3] if r.get("cubic_parent") == "4A2" and r.get("c3_irrep") == "2Abar"), None)
+        if eb_row is not None and ab_row is not None:
+            de_mev = float(ab_row["energy_meV"] - eb_row["energy_meV"])
+            return convert_energy(de_mev, "meV", unit), int(ab_row["multiplet_index"])
+        return 0.0, 0
+
+    # Parse target (cubic_parent, optional c3_irrep, optional occurrence rank)
+    want_parent: str | None = None
+    want_c3: str | None = None
+    if "r1" in s_low or "2e(ebar)" in s_low:
+        want_parent, want_c3 = "2E", "Ebar"
+    elif "r2" in s_low or "2e(2abar)" in s_low:
+        want_parent, want_c3 = "2E", "2Abar"
+    else:
+        m_lbl = re.match(r"^([0-9][A-Za-z0-9_]+)(?:\(([A-Za-z0-9_+\-\s]+)\))?", s)
+        if m_lbl:
+            want_parent = m_lbl.group(1)
+            want_c3 = m_lbl.group(2).strip() if m_lbl.group(2) else None
+
+    for row in lt:
+        if row.get("label") == s:
+            return convert_energy(float(row["energy_meV"]), "meV", unit), int(row["multiplet_index"])
+        if want_parent and row.get("cubic_parent") == want_parent:
+            if want_c3 is None or row.get("c3_irrep") == want_c3:
+                return convert_energy(float(row["energy_meV"]), "meV", unit), int(row["multiplet_index"])
+
+    raise KeyError(
+        f"Could not match symmetry label {target_label!r} in SingleIonResult.level_table(); "
+        f"available labels: {[r.get('label') for r in lt[:12]]}"
+    )
+
+
+def run_declarative_fit(
+    spec: Mapping[str, Any],
+    *,
+    n_starts: int | None = None,
+    seed: int = 42,
+    rank_tol: float = 1.0e-7,
+    refuse_on_rank_deficiency: bool = True,
+    max_iter: int = 150,
+    x_bands: Sequence[Tuple[str, float, float]] = _DEFAULT_TEMP_BANDS,
+) -> FitCertificate:
+    """
+    Executes a declarative multi-dataset nonlinear least-squares fit (`F6`) and emits a verified
+    `FitCertificate` (or raises `FitRefusalError` with parameter-fix suggestions when underdetermined
+    or rank-deficient).
+
+    Declarative `spec` schema:
+    ```python
+    {
+        "parameters": {
+            "p1": {"init": 0.4, "min": 0.0, "max": 2.0},
+            "B1": {"init": 37.0, "min": 1e-3, "log_scale": True},
+            "Delta1": {"init": 267.6168, "fixed": True},
+            "alpha": {"init": 1.0, "min": 0.01, "scope": "per_dataset"},
+            "two_p1": {"tie": "2 * p1"},
+        },
+        "datasets": [
+            {
+                "name": "N1/R",
+                "data": loaded_dataset_or_manifest_or_dict,
+                "x_col": "T_K", "y_col": "value", "sigma_col": "sigma",
+                "group_col": "sweep",  # optional: expands into per-group sub-datasets for scope="per_dataset"
+                "model": callable_or_rate_engine_or_single_ion_spec_dict,
+                "observable": "N1/R",
+            },
+            ...
+        ],
+        "residual": "log",  # "linear" or "log" (or dict {"mode": "log", "scale_cov": "auto"})
+    }
+    ```
+    """
+    raw_params = spec.get("parameters")
+    if not isinstance(raw_params, Mapping) or len(raw_params) == 0:
+        raise ValueError("run_declarative_fit spec['parameters'] must be a non-empty mapping.")
+    raw_datasets = spec.get("datasets")
+    if not isinstance(raw_datasets, Sequence) or len(raw_datasets) == 0:
+        raise ValueError("run_declarative_fit spec['datasets'] must be a non-empty sequence.")
+
+    res_cfg = spec.get("residual", "linear")
+    if isinstance(res_cfg, Mapping):
+        res_mode = str(res_cfg.get("mode", "linear")).strip().lower()
+        cov_scaling = str(res_cfg.get("cov_scaling", "auto")).strip().lower()
+    else:
+        res_mode = str(res_cfg).strip().lower()
+        cov_scaling = "auto"
+    if res_mode not in ("linear", "log"):
+        raise ValueError(f"Unsupported residual mode {res_mode!r}; expected 'linear' or 'log'.")
+
+    # 1. Normalize & expand datasets (splitting by `group_col` when per-sweep / per-group scope is used)
+    checklist_all: List[Dict[str, Any]] = []
+    warnings_all: List[str] = []
+    expanded_ds: List[Dict[str, Any]] = []
+    any_explicit_sigma = False
+
+    for idx_d, ds_entry_raw in enumerate(raw_datasets):
+        dse = dict(ds_entry_raw)
+        data_src = dse.get("data")
+        loaded_obj: LoadedDataset | None = None
+        if isinstance(data_src, LoadedDataset):
+            loaded_obj = data_src
+        elif isinstance(data_src, (str, Path)):
+            loaded_obj = load_dataset(data_src)
+        elif isinstance(data_src, Mapping) and ("file" in data_src or "csv_text" in data_src or "levels" in data_src or "rows" in data_src):
+            loaded_obj = load_dataset(data_src)
+
+        if loaded_obj is not None:
+            for ci in loaded_obj.assumption_checklist:
+                if ci not in checklist_all:
+                    checklist_all.append(ci)
+            for w in loaded_obj.warnings:
+                if w not in warnings_all:
+                    warnings_all.append(w)
+
+        base_name = str(dse.get("name", loaded_obj.name if loaded_obj is not None else f"dataset_{idx_d}"))
+        group_col = dse.get("group_col")
+
+        if loaded_obj is not None and loaded_obj.kind == "level_list":
+            labels_l = [str(r["label"]) for r in loaded_obj.rows]
+            y_arr = np.array([float(r["energy_cm_inv"]) for r in loaded_obj.rows], dtype=np.float64)
+            has_sig = all(r.get("sigma_cm_inv") is not None for r in loaded_obj.rows)
+            sig_arr = (
+                np.array([float(r["sigma_cm_inv"]) for r in loaded_obj.rows], dtype=np.float64)
+                if has_sig
+                else None
+            )
+            if has_sig:
+                any_explicit_sigma = True
+            expanded_ds.append(
+                {
+                    "name": base_name,
+                    "scope_key": str(dse.get("scope_key", base_name)),
+                    "is_level_list": True,
+                    "labels": labels_l,
+                    "x": None,
+                    "y": y_arr,
+                    "sigma": sig_arr,
+                    "weights": dse.get("weights"),
+                    "model": dse["model"],
+                    "observable": dse.get("observable"),
+                    "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                }
+            )
+            continue
+
+        if loaded_obj is not None:
+            sub_datasets: List[Tuple[str, LoadedDataset]] = []
+            rs_filter = dse.get("filter")
+            ds_work = loaded_obj.filter_rows(**rs_filter) if isinstance(rs_filter, Mapping) else loaded_obj
+            if group_col and group_col in ds_work.columns:
+                for gv in ds_work.group_values(str(group_col)):
+                    sub_datasets.append((str(gv), ds_work.filter_rows(**{str(group_col): gv})))
+            else:
+                sub_datasets.append((str(dse.get("scope_key", base_name)), ds_work))
+
+            x_col = str(dse.get("x_col", "T_K"))
+            y_col = str(dse.get("y_col", "value"))
+            sig_col = dse.get("sigma_col", "sigma" if "sigma" in ds_work.columns else None)
+            for sk, sub_ds in sub_datasets:
+                if sub_ds.n_rows_kept == 0:
+                    continue
+                x_a = sub_ds.column_array(x_col)
+                y_a = sub_ds.column_array(y_col)
+                sig_a: np.ndarray | None = None
+                if sig_col and sig_col in sub_ds.columns:
+                    raw_s = [r.get(sig_col) for r in sub_ds.rows]
+                    if all(v is not None and float(v) > 0.0 for v in raw_s):
+                        sig_a = np.array([float(v) for v in raw_s], dtype=np.float64)
+                        any_explicit_sigma = True
+                expanded_ds.append(
+                    {
+                        "name": f"{base_name}:{sk}" if sk != base_name else base_name,
+                        "scope_key": sk,
+                        "is_level_list": False,
+                        "labels": None,
+                        "x": x_a,
+                        "y": y_a,
+                        "sigma": sig_a,
+                        "weights": dse.get("weights"),
+                        "model": dse["model"],
+                        "observable": dse.get("observable"),
+                        "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                    }
+                )
+        else:
+            # Inline x / y arrays
+            src_map = dict(data_src) if isinstance(data_src, Mapping) else dse
+            y_a = np.asarray(src_map["y"], dtype=np.float64).reshape(-1)
+            x_a = (
+                np.asarray(src_map["x"], dtype=np.float64).reshape(-1)
+                if src_map.get("x") is not None
+                else None
+            )
+            labels_in = list(src_map["labels"]) if src_map.get("labels") is not None else None
+            sig_a = (
+                np.asarray(src_map["sigma"], dtype=np.float64).reshape(-1)
+                if src_map.get("sigma") is not None
+                else None
+            )
+            if sig_a is not None:
+                any_explicit_sigma = True
+            sk = str(dse.get("scope_key", base_name))
+            expanded_ds.append(
+                {
+                    "name": base_name,
+                    "scope_key": sk,
+                    "is_level_list": labels_in is not None,
+                    "labels": labels_in,
+                    "x": x_a,
+                    "y": y_a,
+                    "sigma": sig_a,
+                    "weights": src_map.get("weights", dse.get("weights")),
+                    "model": dse["model"],
+                    "observable": dse.get("observable"),
+                    "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                }
+            )
+
+    if not expanded_ds:
+        raise ValueError("No non-empty datasets remained after filtering in run_declarative_fit.")
+
+    scope_keys: List[str] = []
+    for eds in expanded_ds:
+        if eds["scope_key"] not in scope_keys:
+            scope_keys.append(eds["scope_key"])
+
+    # 2. Expand parameter specifications (global, per_dataset, fixed, tied, log_scale)
+    free_specs: List[Dict[str, Any]] = []
+    fixed_values: Dict[str, float] = {}
+    tied_exprs: List[Tuple[str, str, str | None]] = []  # (full_key, expr_str, scope_key_or_None)
+    per_ds_base_names: set[str] = set()
+
+    for p_name, p_raw in raw_params.items():
+        p_cfg = {"init": float(p_raw)} if isinstance(p_raw, (int, float)) else dict(p_raw)
+        scope = str(p_cfg.get("scope", "global")).strip().lower()
+        if scope not in ("global", "per_dataset", "per_sweep", "per_group"):
+            raise ValueError(f"Parameter {p_name!r} has invalid scope={scope!r}; expected 'global' or 'per_dataset'.")
+        is_per_ds = scope != "global"
+        if is_per_ds:
+            per_ds_base_names.add(str(p_name))
+
+        targets = [(f"{p_name}[{sk}]", sk) for sk in scope_keys] if is_per_ds else [(str(p_name), None)]
+        for full_k, sk_opt in targets:
+            if p_cfg.get("tie") is not None:
+                tied_exprs.append((full_k, str(p_cfg["tie"]), sk_opt))
+                continue
+            init_map = p_cfg.get("init_by_dataset", {})
+            if sk_opt is not None and isinstance(init_map, Mapping) and sk_opt in init_map:
+                init_val = float(init_map[sk_opt])
+            else:
+                init_val = float(p_cfg.get("init", 1.0))
+            if bool(p_cfg.get("fixed", False)):
+                fixed_values[full_k] = init_val
+                continue
+            use_log = bool(p_cfg.get("log_scale", False))
+            lo_p = float(p_cfg["min"]) if p_cfg.get("min") is not None else (1.0e-12 if use_log else -np.inf)
+            hi_p = float(p_cfg["max"]) if p_cfg.get("max") is not None else +np.inf
+            if use_log and (init_val <= 0.0 or lo_p <= 0.0):
+                raise ValueError(f"log_scale=True parameter {full_k!r} requires init > 0 and min > 0.")
+            free_specs.append(
+                {
+                    "full_name": full_k,
+                    "base_name": str(p_name),
+                    "scope_key": sk_opt,
+                    "init": init_val,
+                    "min": lo_p,
+                    "max": hi_p,
+                    "log_scale": use_log,
+                }
+            )
+
+    free_names = tuple(fs["full_name"] for fs in free_specs)
+    n_free = len(free_specs)
+    n_data = int(sum(eds["y"].size for eds in expanded_ds))
+
+    # Optional Gaussian priors (`F22`): spec["priors"] or per-parameter {"prior_mean": ..., "prior_sigma": ...}
+    raw_priors = dict(spec.get("priors", {}) or {})
+    prior_entries: List[Dict[str, Any]] = []
+    prior_prov_out: Dict[str, Dict[str, Any]] = {}
+    for idx_p, fs in enumerate(free_specs):
+        fnm = fs["full_name"]
+        bnm = fs["base_name"]
+        p_cfg_orig = raw_params.get(bnm)
+        pr_cfg: Dict[str, Any] | None = None
+        if fnm in raw_priors:
+            pr_cfg = dict(raw_priors[fnm])
+        elif bnm in raw_priors:
+            pr_cfg = dict(raw_priors[bnm])
+        elif isinstance(p_cfg_orig, Mapping) and p_cfg_orig.get("prior_mean") is not None and p_cfg_orig.get("prior_sigma") is not None:
+            pr_cfg = {
+                "mean": float(p_cfg_orig["prior_mean"]),
+                "sigma": float(p_cfg_orig["prior_sigma"]),
+                "provenance": p_cfg_orig.get("prior_provenance", {"source": str(p_cfg_orig.get("prior_source", "prior"))}),
+            }
+        if pr_cfg is not None:
+            sig_pr = float(pr_cfg["sigma"])
+            if sig_pr <= 0.0:
+                raise ValueError(f"Prior sigma for parameter {fnm!r} must be > 0, got {sig_pr}.")
+            mu_pr = float(pr_cfg["mean"])
+            prov_pr = dict(pr_cfg.get("provenance", {"source": str(pr_cfg.get("source", "ab_initio_prior"))}))
+            prior_entries.append({"free_idx": idx_p, "name": fnm, "mean": mu_pr, "sigma": sig_pr, "provenance": prov_pr})
+            prior_prov_out[fnm] = prov_pr
+            any_explicit_sigma = True
+
+    n_priors = len(prior_entries)
+    n_eff_obs = n_data + n_priors
+
+    # Refusal Rule 1: Underdetermined fit (n_data + n_priors < n_free)
+    if n_eff_obs < n_free:
+        excess = n_free - n_eff_obs
+        suggested = list(free_names[-excess:]) if excess > 0 else []
+        raise FitRefusalError(
+            f"Refusing underdetermined fit: n_data={n_data} (+ {n_priors} priors) < n_free={n_free} "
+            f"free parameters. Fix at least {excess} parameter(s), e.g. {suggested}.",
+            {
+                "reason": "underdetermined_n_data_lt_n_free",
+                "n_data": n_data,
+                "n_priors": n_priors,
+                "n_free": n_free,
+                "suggested_parameters_to_fix": suggested,
+            },
+        )
+
+    # Helper mapping raw optimizer vector z -> full physical parameter dict + dataset-local dict
+    def _unpack_all_params(x_phys: np.ndarray) -> Dict[str, float]:
+        out = dict(fixed_values)
+        for idx_p, fs in enumerate(free_specs):
+            out[fs["full_name"]] = float(x_phys[idx_p])
+        # Resolve tied expressions in declaration order (allowing chained ties)
+        for full_k, expr_s, sk_opt in tied_exprs:
+            ctx = dict(out)
+            if sk_opt is not None:
+                for bn in per_ds_base_names:
+                    scoped_k = f"{bn}[{sk_opt}]"
+                    if scoped_k in out:
+                        ctx[bn] = out[scoped_k]
+            out[full_k] = float(_eval_expr(expr_s, ctx))
+        return out
+
+    def _local_params_for_scope(all_p: Mapping[str, float], sk: str) -> Dict[str, float]:
+        loc = dict(all_p)
+        for bn in per_ds_base_names:
+            scoped_k = f"{bn}[{sk}]"
+            if scoped_k in all_p:
+                loc[bn] = all_p[scoped_k]
+        return loc
+
+    # Track reference level ordering on initial guess for SingleIonSpec level-crossing warnings
+    level_order_baseline: Dict[Tuple[int, str], int] = {}
+    crossing_events: set[str] = set()
+
+    def _predict_dataset(idx_ds: int, eds: Mapping[str, Any], loc_p: Mapping[str, float], record_baseline: bool = False) -> np.ndarray:
+        mod = eds["model"]
+        obs_name = eds.get("observable")
+
+        # (A) User Python callable
+        if callable(mod):
+            pred = mod(eds["x"], loc_p) if eds["x"] is not None else mod(loc_p)
+            pred_arr = np.asarray(pred, dtype=np.float64).reshape(-1)
+        # (B) F9 RateEquationEngine
+        elif isinstance(mod, RateEquationEngine):
+            x_t = np.asarray(eds["x"], dtype=np.float64).reshape(-1)
+            st = mod.solve_steady_state(x_t, loc_p, audit_sensitivity=False, audit_conventions=False)
+            use_norm = bool(eds.get("normalized", mod.normalize_at_K is not None))
+            src_obs = st["normalized_observables"] if (use_norm and st["normalized_observables"] is not None) else st["observables"]
+            if obs_name is None:
+                if len(src_obs) == 1:
+                    obs_name = next(iter(src_obs.keys()))
+                else:
+                    raise ValueError(f"Dataset {eds['name']!r} using RateEquationEngine must specify 'observable'.")
+            pred_arr = np.asarray(src_obs[str(obs_name)], dtype=np.float64).reshape(-1)
+        # (C) F1-F3 SingleIonSpec / dict with {"shell": ...} (label-matched level fitting!)
+        elif isinstance(mod, SingleIonSpec) or (isinstance(mod, Mapping) and "shell" in mod):
+            base_sp = mod.to_dict() if isinstance(mod, SingleIonSpec) else dict(mod)
+            cf_new = dict(base_sp.get("crystal_field", {}) or {})
+            for k_cf in list(cf_new.keys()):
+                if isinstance(cf_new[k_cf], str):
+                    cf_new[k_cf] = float(_eval_expr(cf_new[k_cf], loc_p))
+            for k_p, v_p in loc_p.items():
+                if k_p in ("ten_Dq", "10Dq", "Dq", "racah_B", "racah_C", "F2", "F4", "trigonal", "trigonal_v", "trigonal_v_prime", "tetragonal", "orthorhombic"):
+                    cf_new[k_p] = float(v_p)
+                elif k_p in ("soc", "U", "J_hund", "hund", "g_spin", "orbital_reduction_k", "k_orbital"):
+                    base_sp["orbital_reduction_k" if k_p == "k_orbital" else k_p] = float(v_p)
+            base_sp["crystal_field"] = cf_new
+            ion_res = solve_single_ion(base_sp)
+            lbls = eds["labels"]
+            if not lbls:
+                raise ValueError("SingleIon level fitting requires symmetry 'labels' on dataset.")
+            vals_out: List[float] = []
+            for lb in lbls:
+                val_cm, m_idx = _match_single_ion_level_by_label(ion_res, str(lb), unit="cm-1")
+                vals_out.append(val_cm)
+                b_key = (idx_ds, str(lb))
+                if record_baseline:
+                    level_order_baseline[b_key] = m_idx
+                elif b_key in level_order_baseline and level_order_baseline[b_key] != m_idx:
+                    crossing_events.add(
+                        f"level_crossing_detected on {eds['name']!r} label {lb!r}: multiplet index shifted "
+                        f"{level_order_baseline[b_key]} -> {m_idx} during parameter optimization."
+                    )
+            pred_arr = np.asarray(vals_out, dtype=np.float64)
+        # (D) Generic object with `.predict_for_fit(x, params, observable=...)` (e.g. F7 RubyPairModel!)
+        elif hasattr(mod, "predict_for_fit"):
+            pred_arr = np.asarray(
+                mod.predict_for_fit(eds["x"], loc_p, observable=obs_name, labels=eds["labels"]),
+                dtype=np.float64,
+            ).reshape(-1)
+        else:
+            raise TypeError(f"Unsupported model type {type(mod).__name__} in dataset {eds['name']!r}.")
+
+        # Optional per-dataset/per-sweep multiplicative scale `alpha` if defined in parameters and not handled inside callable
+        if not callable(mod) and "alpha" in loc_p and "alpha" in per_ds_base_names:
+            pred_arr = float(loc_p["alpha"]) * pred_arr
+        return pred_arr
+
+    def _eval_residual_blocks(x_phys: np.ndarray, record_baseline: bool = False) -> List[np.ndarray]:
+        all_p = _unpack_all_params(x_phys)
+        blocks: List[np.ndarray] = []
+        for idx_ds, eds in enumerate(expanded_ds):
+            loc_p = _local_params_for_scope(all_p, eds["scope_key"])
+            x_eff_ds = eds["x"]
+            # Optional per-dataset/global additive temperature shift `delta_T_K` for callable/engine if not explicitly consumed
+            y_pred = _predict_dataset(idx_ds, eds, loc_p, record_baseline=record_baseline)
+            y_obs = eds["y"]
+            if y_pred.size != y_obs.size:
+                raise ValueError(
+                    f"Model prediction length {y_pred.size} != data length {y_obs.size} on dataset {eds['name']!r}."
+                )
+            rm = eds["residual"]
+            sig = eds["sigma"]
+            wts = eds["weights"]
+            if rm == "log":
+                if np.any(y_obs <= 0.0) or np.any(y_pred <= 0.0):
+                    raise ValueError(f"Log residual on dataset {eds['name']!r} requires strictly positive y_obs and y_pred.")
+                raw_r = np.log(y_pred) - np.log(y_obs)
+                if sig is not None:
+                    # Relative error sigma_log = sigma / y_obs
+                    raw_r = raw_r / np.maximum(1.0e-15, sig / y_obs)
+            else:
+                raw_r = y_pred - y_obs
+                if sig is not None:
+                    raw_r = raw_r / np.maximum(1.0e-15, sig)
+            if wts is not None:
+                w_arr = np.asarray(wts, dtype=np.float64)
+                raw_r = raw_r * np.sqrt(np.maximum(0.0, w_arr))
+            blocks.append(raw_r)
+        return blocks
+
+    def _eval_data_flat_phys(x_phys: np.ndarray) -> np.ndarray:
+        return np.concatenate(_eval_residual_blocks(x_phys, record_baseline=False))
+
+    def _eval_prior_residuals(x_phys: np.ndarray) -> np.ndarray:
+        if not prior_entries:
+            return np.zeros(0, dtype=np.float64)
+        return np.array(
+            [(float(x_phys[pe["free_idx"]]) - float(pe["mean"])) / float(pe["sigma"]) for pe in prior_entries],
+            dtype=np.float64,
+        )
+
+    def _eval_flat_phys(x_phys: np.ndarray) -> np.ndarray:
+        r_d = _eval_data_flat_phys(x_phys)
+        if not prior_entries:
+            return r_d
+        return np.concatenate([r_d, _eval_prior_residuals(x_phys)])
+
+    # Map between optimizer coordinates z (log for log_scale=True, linear otherwise) and physical x_phys
+    is_log = np.array([bool(fs["log_scale"]) for fs in free_specs], dtype=bool)
+    x0_phys = np.array([float(fs["init"]) for fs in free_specs], dtype=np.float64)
+    lo_phys = np.array([float(fs["min"]) for fs in free_specs], dtype=np.float64)
+    hi_phys = np.array([float(fs["max"]) for fs in free_specs], dtype=np.float64)
+
+    def _phys_to_z(xp: np.ndarray) -> np.ndarray:
+        z = xp.copy()
+        z[is_log] = np.log(xp[is_log])
+        return z
+
+    def _z_to_phys(z: np.ndarray) -> np.ndarray:
+        xp = z.copy()
+        xp[is_log] = np.exp(np.minimum(700.0, z[is_log]))
+        return xp
+
+    z0 = _phys_to_z(x0_phys)
+    z_lo = np.where(is_log, np.log(np.maximum(1.0e-300, lo_phys)), lo_phys)
+    z_hi = np.where(is_log, np.where(np.isfinite(hi_phys), np.log(np.maximum(1.0e-300, hi_phys)), np.inf), hi_phys)
+
+    # Record initial level-ordering baseline & audit initial Jacobian rank BEFORE running long iterations
+    r0_data_init = np.concatenate(_eval_residual_blocks(x0_phys, record_baseline=True))
+    r0_init = np.concatenate([r0_data_init, _eval_prior_residuals(x0_phys)]) if prior_entries else r0_data_init
+    j0_phys = _finite_difference_jacobian(_eval_flat_phys, x0_phys, r0_init, lo_phys, hi_phys, centered=True)
+    id_init = _audit_jacobian_identifiability(j0_phys, free_names, x0_phys, rank_tol=rank_tol)
+
+    if refuse_on_rank_deficiency and not id_init["is_full_rank"]:
+        raise FitRefusalError(
+            f"Refusing rank-deficient fit at initial parameters: Jacobian rank {id_init['rank']} < n_free={n_free}. "
+            f"Inactive parameters: {list(id_init['inactive_parameters'])}; "
+            f"product degeneracies: {id_init['product_degeneracies']}; "
+            f"unidentifiable combinations: {id_init['unidentifiable_combinations']}. "
+            f"Suggested parameter(s) to fix: {id_init['suggested_parameters_to_fix']}.",
+            {
+                "reason": "rank_deficient_jacobian",
+                "n_data": n_data,
+                "n_free": n_free,
+                "rank": id_init["rank"],
+                "singular_values": list(id_init["singular_values"]),
+                "inactive_parameters": list(id_init["inactive_parameters"]),
+                "product_degeneracies": list(id_init["product_degeneracies"]),
+                "unidentifiable_combinations": id_init["unidentifiable_combinations"],
+                "suggested_parameters_to_fix": id_init["suggested_parameters_to_fix"],
+            },
+        )
+
+    # 3. Multi-start pure-NumPy Levenberg-Marquardt optimization
+    explicit_starts = spec.get("initial_guesses")
+    n_st = int(n_starts if n_starts is not None else spec.get("n_starts", 1))
+    rng = np.random.default_rng(int(seed))
+    z_starts: List[np.ndarray] = [z0]
+    if explicit_starts is not None:
+        for st_dict in explicit_starts:
+            xp_s = np.array(
+                [float(st_dict.get(fs["full_name"], st_dict.get(fs["base_name"], fs["init"]))) for fs in free_specs],
+                dtype=np.float64,
+            )
+            xp_s = np.clip(xp_s, lo_phys, hi_phys)
+            z_starts.append(_phys_to_z(xp_s))
+    else:
+        for _ in range(max(0, n_st - 1)):
+            jitter = rng.normal(0.0, 0.15, size=n_free)
+            z_cand = z0 + np.where(is_log, jitter, jitter * np.maximum(0.1, np.abs(z0)))
+            z_starts.append(np.clip(z_cand, z_lo, z_hi))
+
+    sub_tol = None if refuse_on_rank_deficiency else float(rank_tol)
+    solutions: List[Dict[str, Any]] = []
+    for zs in z_starts:
+        try:
+            sol = levenberg_marquardt_least_squares(
+                lambda z_vec: _eval_flat_phys(_z_to_phys(z_vec)),
+                zs,
+                lower=z_lo,
+                upper=z_hi,
+                max_iter=max_iter,
+                subspace_svd_tol=sub_tol,
+            )
+            solutions.append(sol)
+        except Exception:
+            continue
+
+    if not solutions:
+        raise FitRefusalError("All Levenberg-Marquardt initial starts failed to evaluate finite residuals.")
+
+    solutions.sort(key=lambda s: float(s["cost"]))
+    best_sol = solutions[0]
+    x_opt_phys = _z_to_phys(best_sol["x"])
+    r_blocks_opt = _eval_residual_blocks(x_opt_phys, record_baseline=False)
+    r_data_opt = np.concatenate(r_blocks_opt)
+    r_prior_opt = _eval_prior_residuals(x_opt_phys)
+    r_opt = np.concatenate([r_data_opt, r_prior_opt]) if prior_entries else r_data_opt
+    j_opt_phys = _finite_difference_jacobian(_eval_flat_phys, x_opt_phys, r_opt, lo_phys, hi_phys, centered=True)
+
+    # Audit Jacobian identifiability at converged optimum (and data-only identifiability when priors are present!)
+    id_opt = _audit_jacobian_identifiability(j_opt_phys, free_names, x_opt_phys, rank_tol=rank_tol)
+    if prior_entries:
+        j_data_only = j_opt_phys[: r_data_opt.size, :]
+        id_data_only = _audit_jacobian_identifiability(j_data_only, free_names, x_opt_phys, rank_tol=rank_tol)
+        data_unid = id_data_only["unidentifiable_combinations"]
+        data_inact = id_data_only["inactive_parameters"]
+    else:
+        data_unid = id_opt["unidentifiable_combinations"]
+        data_inact = id_opt["inactive_parameters"]
+
+    prior_pulls_out = {
+        pe["name"]: (float(x_opt_phys[pe["free_idx"]]) - float(pe["mean"])) / float(pe["sigma"])
+        for pe in prior_entries
+    }
+    if refuse_on_rank_deficiency and not id_opt["is_full_rank"]:
+        raise FitRefusalError(
+            f"Refusing rank-deficient fit at converged point: Jacobian rank {id_opt['rank']} < n_free={n_free}. "
+            f"Suggested parameter(s) to fix: {id_opt['suggested_parameters_to_fix']}.",
+            {
+                "reason": "rank_deficient_jacobian_at_optimum",
+                "n_data": n_data,
+                "n_free": n_free,
+                "rank": id_opt["rank"],
+                "singular_values": list(id_opt["singular_values"]),
+                "inactive_parameters": list(id_opt["inactive_parameters"]),
+                "product_degeneracies": list(id_opt["product_degeneracies"]),
+                "unidentifiable_combinations": id_opt["unidentifiable_combinations"],
+                "suggested_parameters_to_fix": id_opt["suggested_parameters_to_fix"],
+            },
+        )
+
+    for ce in sorted(crossing_events):
+        warnings_all.append(ce)
+
+    # 4. Covariance, standard errors, chi2_red, AIC/BIC, multi-start dispersion, & band RMS
+    rss = float(np.dot(r_data_opt, r_data_opt))
+    rms_all = math.sqrt(rss / max(1, n_data))
+    dof = max(1, n_eff_obs - n_free)
+    chi2 = float(np.dot(r_opt, r_opt))
+    chi2_red = chi2 / float(dof)
+
+    if cov_scaling == "none" or (cov_scaling == "auto" and any_explicit_sigma):
+        s2_scale = 1.0
+        aic = chi2 + 2.0 * n_free
+        bic = chi2 + float(n_free) * math.log(max(1, n_data))
+    elif cov_scaling == "mean":
+        s2_scale = rss / max(1, n_data)
+        aic = float(n_data) * math.log(max(1.0e-300, s2_scale)) + 2.0 * n_free
+        bic = float(n_data) * math.log(max(1.0e-300, s2_scale)) + float(n_free) * math.log(max(1, n_data))
+    else:
+        # Unweighted empirical residual variance s^2 = RSS / (N - P)
+        s2_scale = chi2_red
+        mle_var = rss / max(1, n_data)
+        aic = float(n_data) * math.log(max(1.0e-300, mle_var)) + 2.0 * n_free
+        bic = float(n_data) * math.log(max(1.0e-300, mle_var)) + float(n_free) * math.log(max(1, n_data))
+
+    if n_free > 0:
+        u_j, s_j, vt_j = np.linalg.svd(j_opt_phys, full_matrices=False)
+        s_j_max = float(s_j[0]) if s_j.size > 0 else 0.0
+        keep_sv = s_j > float(rank_tol) * max(1.0e-15, s_j_max)
+        inv_s2 = np.where(keep_sv, 1.0 / np.maximum(1.0e-300, s_j * s_j), 0.0)
+        cov_mat = s2_scale * (vt_j.T * inv_s2[None, :]) @ vt_j
+        se_vec = np.sqrt(np.maximum(0.0, np.diag(cov_mat)))
+        denom_c = np.outer(se_vec, se_vec)
+        corr_mat = np.where(denom_c > 1.0e-30, cov_mat / np.maximum(1.0e-30, denom_c), np.eye(n_free))
+        np.fill_diagonal(corr_mat, 1.0)
+    else:
+        cov_mat = np.zeros((0, 0), dtype=np.float64)
+        corr_mat = np.zeros((0, 0), dtype=np.float64)
+        se_vec = np.zeros(0, dtype=np.float64)
+
+    all_params_opt = _unpack_all_params(x_opt_phys)
+    se_dict: Dict[str, float] = {}
+    rel_se_dict: Dict[str, float] = {}
+    for idx_p, nm_p in enumerate(free_names):
+        se_v = float(se_vec[idx_p])
+        val_v = float(x_opt_phys[idx_p])
+        se_dict[nm_p] = se_v
+        rel_se_dict[nm_p] = se_v / abs(val_v) if abs(val_v) > 1.0e-15 else float("nan")
+
+    fixed_or_tied = {k: v for k, v in all_params_opt.items() if k not in se_dict}
+
+    # Multi-start dispersion across starts within 5% of best cost (or all starts if >= 2)
+    near_best = [
+        _z_to_phys(s["x"])
+        for s in solutions
+        if float(s["cost"]) <= max(1.0e-24, 1.05 * float(best_sol["cost"])) + 1.0e-12
+    ]
+    if len(near_best) >= 2 and n_free > 0:
+        arr_nb = np.asarray(near_best, dtype=np.float64)
+        disp_vec = np.std(arr_nb, axis=0)
+        disp_dict = {free_names[i]: float(disp_vec[i]) for i in range(n_free)}
+    else:
+        disp_dict = {nm_p: 0.0 for nm_p in free_names}
+
+    band_rms_ds: Dict[str, Dict[str, float]] = {}
+    for eds, r_blk in zip(expanded_ds, r_blocks_opt):
+        band_rms_ds[eds["name"]] = _compute_band_rms(eds["x"], r_blk, x_bands)
+
+    return FitCertificate(
+        parameters=all_params_opt,
+        standard_errors=se_dict,
+        relative_standard_errors=rel_se_dict,
+        free_parameter_names=free_names,
+        fixed_or_tied_parameters=fixed_or_tied,
+        covariance_matrix=cov_mat,
+        correlation_matrix=corr_mat,
+        n_data=n_data,
+        n_free=n_free,
+        dof=dof,
+        rss=rss,
+        rms_residual=rms_all,
+        chi2=chi2,
+        chi2_red=chi2_red,
+        aic=aic,
+        bic=bic,
+        residual_mode=res_mode,
+        jacobian_singular_values=id_opt["singular_values"],
+        jacobian_right_singular_vectors=id_opt["right_singular_vectors"],
+        condition_number=float(id_opt["condition_number"]),
+        inactive_parameters=id_opt["inactive_parameters"],
+        unidentifiable_combinations=id_opt["unidentifiable_combinations"],
+        product_degeneracies=id_opt["product_degeneracies"],
+        band_rms_by_dataset=band_rms_ds,
+        multistart_dispersion=disp_dict,
+        n_starts_converged=len(near_best),
+        converged=bool(best_sol["converged"]),
+        n_iterations=int(best_sol["n_iter"]),
+        assumption_checklist=checklist_all,
+        warnings=warnings_all,
+        prior_pulls=prior_pulls_out,
+        prior_provenance=prior_prov_out,
+        data_only_unidentifiable_combinations=data_unid,
+        data_only_inactive_parameters=data_inact,
+    )
+
+
+# ============================================================================
+# 4. Single-Crystal Rotation Pattern Tensor Inversion (`F6` #5 & `F22` v1)
+# ============================================================================
+
+
+def fit_rotation_pattern_tensors(
+    isotope: str,
+    rotation_sweeps: Sequence[Mapping[str, Any]],
+    *,
+    fit_knight_shift: bool = True,
+    fit_quadrupole: bool = True,
+    enforce_traceless_nu_Q: bool = True,
+    canonicalize_nu_Q_sign: bool = True,
+    initial_K: np.ndarray | None = None,
+    initial_nu_Q_MHz: np.ndarray | None = None,
+    priors: Mapping[str, Mapping[str, Any]] | None = None,
+    rank_tol: float = 1.0e-6,
+) -> Dict[str, Any]:
+    """
+    Inverts single-crystal NMR angular rotation frequency data (`F15` `NMRProbe.rotation_pattern`
+    format: one or more sweeps `{ "angles_deg": ..., "rotation_axis": ..., "initial_direction": ...,
+    "b_ext_T": ..., "frequencies_MHz": (n_angles, n_lines) }`) for the symmetric `3 x 3` Knight-shift
+    tensor `K` and quadrupolar coupling tensor `nu_Q` (`MHz`) via `run_declarative_fit` (`F6`).
+
+    Automatically operates in the SVD-identifiable subspace (`refuse_on_rank_deficiency=False`),
+    reconstructing all identifiable tensor components to machine/noise precision while reporting
+    every unidentifiable combination (e.g. out-of-plane `K_zz, K_xz, K_yz, nu_Q_xz, nu_Q_yz` on
+    single-axis data, or `nu_Q_xx + nu_Q_yy + nu_Q_zz` trace invariance when `enforce_traceless_nu_Q=False`)
+    in `result["certificate"].unidentifiable_combinations`.
+
+    Note on exact `Z_2` quadrupole sign symmetry: under time-reversal, `H(B, K, -nu_Q)` has the
+    exact negated spectrum of `H(B, K, +nu_Q)` to all orders, so unlabeled unpolarized NMR transition
+    frequencies are strictly invariant under `nu_Q -> -nu_Q`. When `canonicalize_nu_Q_sign=True`
+    (and `initial_nu_Q_MHz` is not explicitly given), the global sign of `nu_Q` is canonicalized in
+    standard PAS convention (`nu_{Q,ZZ} > 0` for the largest-magnitude principal value), and the
+    exact `Z_2` ambiguity is recorded in `result["discrete_ambiguities"]`.
+    """
+    user_q0 = initial_nu_Q_MHz is not None
+    k0 = np.zeros((3, 3), dtype=np.float64) if initial_K is None else np.asarray(initial_K, dtype=np.float64).reshape(3, 3)
+    if user_q0:
+        q0 = np.asarray(initial_nu_Q_MHz, dtype=np.float64).reshape(3, 3)
+    else:
+        q0 = np.zeros((3, 3), dtype=np.float64)
+        if fit_quadrupole and len(rotation_sweeps) > 0:
+            # Build a strictly traceless, in-subspace symmetry-breaking seed s * (b0 b0^T - b1 b1^T)
+            # so LM starts away from the exact Q = 0 Z_2 saddle without leaking into unmeasured axes.
+            sw0 = rotation_sweeps[0]
+            f0_arr = np.asarray(sw0["frequencies_MHz"], dtype=np.float64)
+            spread = float(np.ptp(f0_arr[0])) if (f0_arr.ndim == 2 and f0_arr.shape[1] > 1) else 0.05
+            s_est = max(1.0e-3, 0.25 * spread)
+            probe_tmp = NMRProbe(isotope)
+            ang0 = np.asarray(sw0["angles_deg"], dtype=np.float64).reshape(-1)
+            rp_tmp = probe_tmp.rotation_pattern(
+                ang0[: min(ang0.size, 4)],
+                rotation_axis=tuple(float(x) for x in sw0.get("rotation_axis", (0.0, 0.0, 1.0))),
+                b_ext_T=float(sw0.get("b_ext_T", 10.0)),
+                initial_direction=(
+                    tuple(float(x) for x in sw0["initial_direction"])
+                    if sw0.get("initial_direction") is not None
+                    else None
+                ),
+                rotate=str(sw0.get("rotate", "field")),
+            )
+            b_vecs = np.asarray(rp_tmp["field_vectors_T"], dtype=np.float64)
+            b_norms = np.maximum(1.0e-15, np.linalg.norm(b_vecs, axis=1, keepdims=True))
+            b_dirs = b_vecs / b_norms
+            if b_dirs.shape[0] >= 2:
+                b_a = b_dirs[0]
+                # Pick the direction least collinear with b_a
+                dots = np.abs(b_dirs @ b_a)
+                b_b = b_dirs[int(np.argmin(dots))]
+                q0 = s_est * (np.outer(b_a, b_a) - np.outer(b_b, b_b))
+
+    params_spec: Dict[str, Any] = {}
+    if fit_knight_shift:
+        params_spec.update(
+            {
+                "K_xx": {"init": float(k0[0, 0])},
+                "K_yy": {"init": float(k0[1, 1])},
+                "K_zz": {"init": float(k0[2, 2])},
+                "K_xy": {"init": float(k0[0, 1])},
+                "K_yz": {"init": float(k0[1, 2])},
+                "K_xz": {"init": float(k0[0, 2])},
+            }
+        )
+    if fit_quadrupole:
+        params_spec.update(
+            {
+                "nu_Q_xx": {"init": float(q0[0, 0])},
+                "nu_Q_yy": {"init": float(q0[1, 1])},
+                "nu_Q_zz": (
+                    {"tie": "-nu_Q_xx - nu_Q_yy"}
+                    if enforce_traceless_nu_Q
+                    else {"init": float(q0[2, 2])}
+                ),
+                "nu_Q_xy": {"init": float(q0[0, 1])},
+                "nu_Q_yz": {"init": float(q0[1, 2])},
+                "nu_Q_xz": {"init": float(q0[0, 2])},
+            }
+        )
+
+    datasets_spec: List[Dict[str, Any]] = []
+    for idx_s, sw in enumerate(rotation_sweeps):
+        ang = np.asarray(sw["angles_deg"], dtype=np.float64).reshape(-1)
+        rot_ax = tuple(float(x) for x in sw.get("rotation_axis", (0.0, 0.0, 1.0)))
+        init_dir = (
+            tuple(float(x) for x in sw["initial_direction"])
+            if sw.get("initial_direction") is not None
+            else None
+        )
+        b_mag = float(sw.get("b_ext_T", 10.0))
+        f_obs = np.asarray(sw["frequencies_MHz"], dtype=np.float64)
+        if f_obs.ndim == 2:
+            f_obs_sorted = np.sort(f_obs, axis=1).reshape(-1)
+            n_lines = f_obs.shape[1]
+        else:
+            f_obs_sorted = f_obs.reshape(-1)
+            n_lines = 1
+        sig_sw = sw.get("sigma_MHz")
+
+        rot_mode = str(sw.get("rotate", "field"))
+
+        def _make_sweep_model(
+            ang_a: np.ndarray,
+            ax_t: Tuple[float, float, float],
+            id_t: Tuple[float, float, float] | None,
+            b_t: float,
+            nl: int,
+            rm_t: str,
+        ) -> Callable[[Any, Mapping[str, float]], np.ndarray]:
+            def _fn(_x: Any, prm: Mapping[str, float]) -> np.ndarray:
+                k_ten = np.array(
+                    [
+                        [prm.get("K_xx", 0.0), prm.get("K_xy", 0.0), prm.get("K_xz", 0.0)],
+                        [prm.get("K_xy", 0.0), prm.get("K_yy", 0.0), prm.get("K_yz", 0.0)],
+                        [prm.get("K_xz", 0.0), prm.get("K_yz", 0.0), prm.get("K_zz", 0.0)],
+                    ],
+                    dtype=np.float64,
+                )
+                q_ten = np.array(
+                    [
+                        [prm.get("nu_Q_xx", 0.0), prm.get("nu_Q_xy", 0.0), prm.get("nu_Q_xz", 0.0)],
+                        [prm.get("nu_Q_xy", 0.0), prm.get("nu_Q_yy", 0.0), prm.get("nu_Q_yz", 0.0)],
+                        [prm.get("nu_Q_xz", 0.0), prm.get("nu_Q_yz", 0.0), prm.get("nu_Q_zz", 0.0)],
+                    ],
+                    dtype=np.float64,
+                )
+                probe = NMRProbe(
+                    isotope,
+                    knight_shift_tensor=k_ten if fit_knight_shift else None,
+                    nu_Q_tensor_MHz=q_ten if fit_quadrupole else None,
+                )
+                rp = probe.rotation_pattern(
+                    ang_a,
+                    rotation_axis=ax_t,
+                    b_ext_T=b_t,
+                    initial_direction=id_t,
+                    rotate=rm_t,
+                )
+                out_f = np.zeros((ang_a.size, nl), dtype=np.float64)
+                for ia, trs in enumerate(rp["transitions_per_angle"]):
+                    # Keep the `nl` strongest allowed Delta m = +-1 NMR transitions, sorted ascending by frequency
+                    top_trs = sorted(trs, key=lambda t: -float(t["intensity"]))[:nl]
+                    out_f[ia, :] = sorted(float(t["freq_MHz"]) for t in top_trs)
+                return out_f.reshape(-1)
+
+            return _fn
+
+        datasets_spec.append(
+            {
+                "name": str(sw.get("name", f"sweep_{idx_s}")),
+                "x": np.repeat(ang, n_lines),
+                "y": f_obs_sorted,
+                "sigma": np.full_like(f_obs_sorted, float(sig_sw)) if isinstance(sig_sw, (int, float)) else sig_sw,
+                "model": _make_sweep_model(ang, rot_ax, init_dir, b_mag, n_lines, rot_mode),
+            }
+        )
+
+    fit_spec_rot: Dict[str, Any] = {
+        "parameters": params_spec,
+        "datasets": datasets_spec,
+        "residual": "linear",
+    }
+    if priors:
+        fit_spec_rot["priors"] = dict(priors)
+
+    cert = run_declarative_fit(
+        fit_spec_rot,
+        refuse_on_rank_deficiency=False,
+        rank_tol=rank_tol,
+        x_bands=(),
+    )
+    prm_f = cert.parameters
+    k_rec = np.array(
+        [
+            [prm_f.get("K_xx", 0.0), prm_f.get("K_xy", 0.0), prm_f.get("K_xz", 0.0)],
+            [prm_f.get("K_xy", 0.0), prm_f.get("K_yy", 0.0), prm_f.get("K_yz", 0.0)],
+            [prm_f.get("K_xz", 0.0), prm_f.get("K_yz", 0.0), prm_f.get("K_zz", 0.0)],
+        ],
+        dtype=np.float64,
+    )
+    q_raw = np.array(
+        [
+            [prm_f.get("nu_Q_xx", 0.0), prm_f.get("nu_Q_xy", 0.0), prm_f.get("nu_Q_xz", 0.0)],
+            [prm_f.get("nu_Q_xy", 0.0), prm_f.get("nu_Q_yy", 0.0), prm_f.get("nu_Q_yz", 0.0)],
+            [prm_f.get("nu_Q_xz", 0.0), prm_f.get("nu_Q_yz", 0.0), prm_f.get("nu_Q_zz", 0.0)],
+        ],
+        dtype=np.float64,
+    )
+    q_traceless = q_raw - (float(np.trace(q_raw)) / 3.0) * np.eye(3, dtype=np.float64)
+    discrete_ambiguities: List[str] = []
+    if fit_quadrupole:
+        discrete_ambiguities.append(
+            "overall_nu_Q_sign: +nu_Q and -nu_Q yield identical unpolarized NMR transition frequency spectra "
+            "(exact time-reversal antiunitary equivalence H(B, K, -nu_Q) ~ -H(B, K, +nu_Q))."
+        )
+        if user_q0 and float(np.linalg.norm(q0)) > 1.0e-12:
+            if float(np.sum(q_traceless * q0)) < 0.0:
+                q_traceless = -q_traceless
+                q_raw = -q_raw
+        elif canonicalize_nu_Q_sign and float(np.linalg.norm(q_traceless)) > 1.0e-12:
+            evals_q = np.linalg.eigvalsh(q_traceless)
+            idx_max = int(np.argmax(np.abs(evals_q)))
+            if float(evals_q[idx_max]) < 0.0:
+                q_traceless = -q_traceless
+                q_raw = -q_raw
+        sign_conv_str = (
+            "matched_initial_nu_Q" if user_q0 else ("pas_largest_principal_value_positive" if canonicalize_nu_Q_sign else "raw_optimizer_branch")
+        )
+        cert.assumption_checklist.append(
+            {
+                "parameter": "quadrupole_sign_convention",
+                "resolved_value": sign_conv_str,
+                "explicitly_specified": bool(user_q0),
+                "confirm_if_ambiguous": "Unpolarized NMR spectra are invariant under nu_Q <-> -nu_Q; global sign canonicalized.",
+            }
+        )
+    return {
+        "K_tensor": k_rec,
+        "nu_Q_tensor_MHz": q_traceless,
+        "nu_Q_raw_tensor_MHz": q_raw,
+        "certificate": cert,
+        "unidentifiable_combinations": cert.unidentifiable_combinations,
+        "data_only_unidentifiable_combinations": cert.data_only_unidentifiable_combinations,
+        "inactive_parameters": cert.inactive_parameters,
+        "discrete_ambiguities": discrete_ambiguities,
+    }
+
+
+# ============================================================================
+# 5. ODMR Hamiltonian & Rate Inversion with First-Principles Priors (`F22` v2)
+# ============================================================================
+
+
+def invert_odmr_parameters(
+    base_cycle: Any,
+    odmr_sweeps: Sequence[Mapping[str, Any]],
+    *,
+    free_parameters: Sequence[str] = (
+        "zfs_D_GHz",
+        "zfs_E_GHz",
+        "g_iso",
+        "dephasing_rate_per_us",
+        "isc_upper_ms1_per_us",
+        "isc_lower_ms0_per_us",
+    ),
+    priors: Mapping[str, Mapping[str, Any]] | None = None,
+    initial_overrides: Mapping[str, float] | None = None,
+    parameter_bounds: Mapping[str, Tuple[float, float]] | None = None,
+    adiabatic_elimination: bool = False,
+    max_iter: int = 80,
+    rank_tol: float = 1.0e-5,
+) -> Dict[str, Any]:
+    """
+    Inverts CW ODMR spectra (at one or more magnetic fields / orientations / microwave drives)
+    for spin-Hamiltonian (`zfs_D_GHz`, `zfs_E_GHz`, `g_iso`) and open-system optical-cycle rate
+    parameters (`dephasing_rate_per_us`, `isc_upper_ms0_per_us`, `isc_upper_ms1_per_us`,
+    `isc_lower_ms0_per_us`, `isc_lower_ms1_per_us`, `radiative_rate_per_us`, `t1_rate_per_us`)
+    using `run_declarative_fit` (`F6`) with first-principles / literature Gaussian priors (`F21`, `F22`).
+
+    Each entry in `odmr_sweeps` may contain:
+      - `frequencies_MHz` (or `frequencies_GHz`): microwave frequency grid,
+      - `contrast` (`(I_off - I_on) / I_off`) OR `normalized_pl` (`I_on / I_off = 1 - contrast`),
+      - `b_ext_T`: 3-vector `(Bx, By, Bz)` in Tesla (default `(0, 0, 0)`),
+      - `mw_rabi_MHz`: microwave Rabi frequency in `MHz` (default `0.5`),
+      - `laser_rate_per_us`: optical pump rate in `us^-1` (default `1.0`),
+      - `sigma`: optional per-point or scalar measurement standard deviation.
+
+    Returns MAP parameter estimates, posterior `FitCertificate` (including `prior_pulls`,
+    `prior_provenance`, and `data_only_unidentifiable_combinations` distinguishing data-determined
+    vs prior-stabilized rate combinations), and the fitted `OpticalCycleModel`.
+    """
+    from .odmr_uncertainty import (
+        apply_optical_cycle_parameter_overrides,
+        extract_nominal_optical_cycle_parameters,
+    )
+
+    if not odmr_sweeps:
+        raise ValueError("invert_odmr_parameters requires at least one ODMR sweep.")
+
+    nom = extract_nominal_optical_cycle_parameters(base_cycle)
+    init_ov = dict(initial_overrides or {})
+    bounds_ov = dict(parameter_bounds or {})
+    priors_in = dict(priors or {})
+
+    # Alias F21 IngestedDefectPackage rate names cleanly if passed directly in priors
+    prior_alias = {
+        "k_rad_per_us": "radiative_rate_per_us",
+        "k_isc_ms0_per_us": "isc_upper_ms0_per_us",
+        "k_isc_ms1_per_us": "isc_upper_ms1_per_us",
+        "k_shelf_to_ms0_per_us": "isc_lower_ms0_per_us",
+        "k_shelf_to_ms1_per_us": "isc_lower_ms1_per_us",
+        "spin_T1_rate_per_us": "t1_rate_per_us",
+    }
+    norm_priors: Dict[str, Dict[str, Any]] = {}
+    for pk, pv in priors_in.items():
+        canon_k = prior_alias.get(str(pk), str(pk))
+        norm_priors[canon_k] = dict(pv)
+
+    default_bounds: Dict[str, Tuple[float, float]] = {
+        "zfs_D_GHz": (-20.0, 20.0),
+        "zfs_E_GHz": (-6.0, 6.0),
+        "g_iso": (0.5, 4.0),
+        "dephasing_rate_per_us": (0.05, 500.0),
+        "t1_rate_per_us": (1.0e-6, 100.0),
+        "radiative_rate_per_us": (0.1, 1000.0),
+        "isc_upper_ms0_per_us": (0.0, 1000.0),
+        "isc_upper_ms1_per_us": (0.0, 1000.0),
+        "isc_lower_ms0_per_us": (0.0, 1000.0),
+        "isc_lower_ms1_per_us": (0.0, 1000.0),
+    }
+
+    # Automatic spectroscopic peak-centroid seeding for narrow Lorentzian ODMR dips so local LM starts
+    # inside the resonance capture basin even when first-principles PyZFS priors are 50-150 MHz off!
+    auto_seeds: Dict[str, float] = {}
+    sweep_summaries: List[Tuple[float, float, float]] = []  # (|B|_T, mean_GHz, half_split_GHz)
+    for sw in odmr_sweeps:
+        f_m = (
+            np.asarray(sw["frequencies_MHz"], dtype=np.float64).reshape(-1)
+            if "frequencies_MHz" in sw
+            else 1000.0 * np.asarray(sw["frequencies_GHz"], dtype=np.float64).reshape(-1)
+        )
+        c_m = (
+            np.asarray(sw["contrast"], dtype=np.float64).reshape(-1)
+            if ("contrast" in sw and sw["contrast"] is not None)
+            else (1.0 - np.asarray(sw["normalized_pl"], dtype=np.float64).reshape(-1))
+        )
+        if f_m.size < 5 or float(np.max(c_m) - np.min(c_m)) <= 1.0e-6:
+            continue
+        b_mag = float(np.linalg.norm(np.asarray(sw.get("b_ext_T", (0.0, 0.0, 0.0)), dtype=np.float64)))
+        idx_p1 = int(np.argmax(c_m))
+        f1 = float(f_m[idx_p1])
+        df_step = float(np.median(np.abs(np.diff(f_m)))) if f_m.size > 1 else 2.0
+        # Mask exclusion window around peak 1 to locate secondary resonance branch
+        far_mask = np.abs(f_m - f1) >= max(4.0 * df_step, 8.0)
+        if np.any(far_mask):
+            c_far = np.where(far_mask, c_m, -np.inf)
+            idx_p2 = int(np.argmax(c_far))
+            if float(c_m[idx_p2]) >= 0.25 * float(c_m[idx_p1]):
+                f2 = float(f_m[idx_p2])
+                sweep_summaries.append((b_mag, 0.5e-3 * (f1 + f2), 0.5e-3 * abs(f2 - f1)))
+                continue
+        sweep_summaries.append((b_mag, 1.0e-3 * f1, 0.0))
+
+    if sweep_summaries:
+        sweep_summaries.sort(key=lambda t: t[0])
+        b_lo_s, d_est_ghz, hs_lo_ghz = sweep_summaries[0]
+        if abs(float(nom.get("zfs_D_GHz", 1.0))) > 1.0e-6 and float(nom.get("zfs_D_GHz", 1.0)) < 0.0:
+            d_est_ghz = -d_est_ghz
+        auto_seeds["zfs_D_GHz"] = d_est_ghz
+        if b_lo_s <= 1.0e-5 and hs_lo_ghz > 0.0:
+            auto_seeds["zfs_E_GHz"] = hs_lo_ghz
+        if len(sweep_summaries) >= 2:
+            b_hi_s, _, hs_hi_ghz = sweep_summaries[-1]
+            if b_hi_s - b_lo_s > 5.0e-4 and hs_hi_ghz > hs_lo_ghz:
+                # (hs_hi)^2 - (hs_lo)^2 ~ (g * mu_B / h)^2 * (B_hi^2 - B_lo^2), mu_B/h = 13.996245 GHz/T
+                denom_b2 = (b_hi_s * b_hi_s) - (b_lo_s * b_lo_s)
+                if denom_b2 > 1.0e-12:
+                    g_est = math.sqrt(max(0.0, hs_hi_ghz * hs_hi_ghz - hs_lo_ghz * hs_lo_ghz) / denom_b2) / 13.996244936
+                    if 0.5 <= g_est <= 4.0:
+                        auto_seeds["g_iso"] = g_est
+                        e2_est = hs_lo_ghz * hs_lo_ghz - (g_est * 13.996244936 * b_lo_s) ** 2
+                        if e2_est > 0.0:
+                            auto_seeds["zfs_E_GHz"] = math.sqrt(e2_est)
+
+    params_spec: Dict[str, Any] = {}
+    for p_nm in free_parameters:
+        k_s = str(p_nm)
+        if k_s in init_ov:
+            v0 = float(init_ov[k_s])
+        elif k_s in auto_seeds:
+            v0 = float(auto_seeds[k_s])
+        elif k_s in norm_priors and "mean" in norm_priors[k_s]:
+            v0 = float(norm_priors[k_s]["mean"])
+        elif k_s in nom:
+            v0 = float(nom[k_s])
+        else:
+            raise ValueError(f"Unknown ODMR parameter {k_s!r} in invert_odmr_parameters.")
+        lo_b, hi_b = bounds_ov.get(k_s, default_bounds.get(k_s, (-np.inf, np.inf)))
+        v0 = float(np.clip(v0, lo_b, hi_b))
+        params_spec[k_s] = {"init": v0, "min": float(lo_b), "max": float(hi_b)}
+
+    datasets_spec: List[Dict[str, Any]] = []
+    for idx_s, sw in enumerate(odmr_sweeps):
+        if "frequencies_MHz" in sw:
+            f_mhz = np.asarray(sw["frequencies_MHz"], dtype=np.float64).reshape(-1)
+        elif "frequencies_GHz" in sw:
+            f_mhz = 1000.0 * np.asarray(sw["frequencies_GHz"], dtype=np.float64).reshape(-1)
+        else:
+            raise ValueError(f"ODMR sweep {idx_s} must specify 'frequencies_MHz' or 'frequencies_GHz'.")
+
+        if "contrast" in sw and sw["contrast"] is not None:
+            y_obs = np.asarray(sw["contrast"], dtype=np.float64).reshape(-1)
+            obs_mode = "contrast"
+        elif "normalized_pl" in sw and sw["normalized_pl"] is not None:
+            y_obs = np.asarray(sw["normalized_pl"], dtype=np.float64).reshape(-1)
+            obs_mode = "normalized_pl"
+        else:
+            raise ValueError(f"ODMR sweep {idx_s} must specify 'contrast' or 'normalized_pl'.")
+
+        b_vec = tuple(float(x) for x in sw.get("b_ext_T", (0.0, 0.0, 0.0)))
+        rabi_v = float(sw.get("mw_rabi_MHz", 0.5))
+        laser_v = float(sw.get("laser_rate_per_us", 1.0))
+        coil_v = sw.get("coil_direction")
+        sig_v = sw.get("sigma")
+
+        def _make_odmr_model(
+            f_arr: np.ndarray,
+            bv: Tuple[float, float, float],
+            rv: float,
+            lv: float,
+            cv: Any,
+            om: str,
+        ) -> Callable[[Any, Mapping[str, float]], np.ndarray]:
+            def _fn(_x: Any, prm: Mapping[str, float]) -> np.ndarray:
+                cyc = apply_optical_cycle_parameter_overrides(base_cycle, prm)
+                res = cyc.cw_spectrum(
+                    f_arr,
+                    b_ext_T=bv,
+                    laser_rate_per_us=lv,
+                    mw_rabi_MHz=rv,
+                    coil_direction=cv,
+                    adiabatic_elimination=adiabatic_elimination,
+                )
+                c_arr = np.asarray(res["contrast"], dtype=np.float64)
+                return c_arr if om == "contrast" else (1.0 - c_arr)
+
+            return _fn
+
+        datasets_spec.append(
+            {
+                "name": str(sw.get("name", f"odmr_sweep_{idx_s}")),
+                "x": f_mhz,
+                "y": y_obs,
+                "sigma": (
+                    np.full_like(y_obs, float(sig_v))
+                    if isinstance(sig_v, (int, float))
+                    else (np.asarray(sig_v, dtype=np.float64) if sig_v is not None else None)
+                ),
+                "model": _make_odmr_model(f_mhz, b_vec, rabi_v, laser_v, coil_v, obs_mode),
+            }
+        )
+
+    active_priors = {k: v for k, v in norm_priors.items() if k in params_spec}
+    fit_spec: Dict[str, Any] = {
+        "parameters": params_spec,
+        "datasets": datasets_spec,
+        "residual": "linear",
+    }
+    if active_priors:
+        fit_spec["priors"] = active_priors
+
+    cert = run_declarative_fit(
+        fit_spec,
+        refuse_on_rank_deficiency=False,
+        rank_tol=rank_tol,
+        max_iter=max_iter,
+        x_bands=(),
+    )
+    fitted_cycle = apply_optical_cycle_parameter_overrides(base_cycle, cert.parameters)
+    return {
+        "parameters": dict(cert.parameters),
+        "standard_errors": dict(cert.standard_errors),
+        "prior_pulls": dict(cert.prior_pulls),
+        "prior_provenance": dict(cert.prior_provenance),
+        "data_only_unidentifiable_combinations": list(cert.data_only_unidentifiable_combinations),
+        "data_only_inactive_parameters": tuple(cert.data_only_inactive_parameters),
+        "certificate": cert,
+        "fitted_cycle": fitted_cycle,
+    }
