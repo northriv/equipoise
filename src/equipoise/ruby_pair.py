@@ -1,0 +1,1027 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Phenomenological Exchange-Coupled `Cr^3+–Cr^3+` Pair Model (`F7`) (`equipoise.ruby_pair`)
+=========================================================================================
+
+Implements the phenomenological ground- and excited-state pair Hamiltonians, exact `\Delta S = 0`
+Tanabe-Moriya-Sugano exchange-dipole `N`-line transitions, thermal sublevel occupancies, 1st–4th
+nearest-neighbor presets (`RubyPairRegistry`), `RateEquationEngine` (`F9` / `F10`) acceptor
+thermal occupancy hooks (§1.1 candidate (b)), and `run_declarative_fit` (`F6`) prediction hooks:
+
+1. **Ground Manifold (`^4A_2 \otimes ^4A_2`, `S_1 = S_2 = 3/2`, 16 states)**:
+   $$
+   H_{\mathrm{gnd}} = J (\mathbf{S}_1 \cdot \mathbf{S}_2)
+     + j (\mathbf{S}_1 \cdot \mathbf{S}_2)^2
+     + J_z S_{1z} S_{2z}
+     + \sum_{i=1}^{2} D_i \left(S_{iz}^2 - \frac{5}{4}\right)
+     + \mu_B \mathbf{B} \cdot (g_1 \mathbf{S}_1 + g_2 \mathbf{S}_2)
+   $$
+   Under the explicit `+J (\mathbf{S}_1 \cdot \mathbf{S}_2)` sign convention, `J > 0` is
+   **antiferromagnetic** (`S = 0` lowest) and `J < 0` is **ferromagnetic** (`S = 3` lowest),
+   satisfying Landé's interval rule `E(S) = (J / 2)[S(S + 1) - 15/2]` at `j = D_i = J_z = B = 0`.
+
+2. **Excited Manifold (`(^2E \otimes ^4A_2) \oplus (^4A_2 \otimes ^2E)`, 32 states; or 16-state single-sector)**:
+   - Represents the `^2E` orbital doublet by spin-`1/2` pseudospin `\boldsymbol{\tau} = \frac{1}{2}\boldsymbol{\sigma}`
+     (`\tau_z = \pm 1/2`), coupled to excited spin `s_e = 1/2` and ground-partner spin `s_g = 3/2`
+     (`S^* \in \{1, 2\}`).
+   - Includes single-ion `^2E` trigonal+SOC Kramers splitting `\Delta_{2E} (2 \tau_z s_{e,z})`
+     (eigenvalues `\pm \Delta_{2E}/2`, separation `\Delta_{2E} \approx 29\ \mathrm{cm}^{-1}`),
+     orbital-dependent exchange `(J_a I + J_b \tau_z + J_c \tau_x)(\mathbf{s}_e \cdot \mathbf{s}_g)
+     + J_{z,\mathrm{exc}} s_{e,z} s_{g,z} + j_{\mathrm{exc}}(\mathbf{s}_e \cdot \mathbf{s}_g)^2`,
+     partner `^4A_2` axial ZFS `D_g (s_{g,z}^2 - 5/4)`, homonuclear exciton resonance transfer
+     `(V_{\mathrm{res}} I + V_{\mathrm{res}, z}\tau_z + V_{\mathrm{res}, x}\tau_x)\hat{P}_{\mathrm{ex}}`
+     splitting symmetric (`+`) and antisymmetric (`-`) pair states, and Zeeman coupling.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import math
+import re
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .fitting import vacuum_cm_inv_to_wavelength_nm
+from .units import INV_CM_TO_K, MUB_J_PER_T, INV_CM_TO_J, convert_energy
+
+
+MUB_CM_INV_PER_T: float = MUB_J_PER_T / INV_CM_TO_J  # 0.46686447782909446 cm^-1 / T
+
+
+# ============================================================================
+# 1. Exact Spin Operators & Degenerate-Subspace Quantum-Number Resolution
+# ============================================================================
+
+
+def _spin_matrices(spin_s: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns `(Sx, Sy, Sz)` in descending `m_s = +S, S-1, ..., -S` basis."""
+    two_s = int(round(2.0 * float(spin_s)))
+    d = two_s + 1
+    m_vals = np.array([0.5 * (two_s - 2 * k) for k in range(d)], dtype=np.float64)
+    sz = np.diag(m_vals).astype(np.complex128)
+    sp = np.zeros((d, d), dtype=np.complex128)
+    for k in range(d - 1):
+        m_low = m_vals[k + 1]
+        sp[k, k + 1] = math.sqrt(float(spin_s) * (float(spin_s) + 1.0) - m_low * (m_low + 1.0))
+    sm = sp.conj().T
+    sx = 0.5 * (sp + sm)
+    sy = -0.5j * (sp - sm)
+    return sx, sy, sz
+
+
+def _simultaneous_resolve_degenerate_eigenspaces(
+    evals: np.ndarray,
+    evecs: np.ndarray,
+    commuting_hermitian_ops: Sequence[np.ndarray],
+    *,
+    deg_tol: float = 1.0e-9,
+) -> np.ndarray:
+    """
+    Rotates orthonormal eigenvectors within each degenerate energy cluster (without altering the
+    exact Hamiltonian eigenvalues `evals`) to simultaneously diagonalize `commuting_hermitian_ops`
+    in sequence (e.g. `[P_ex, S_tot^2, S_tot_z]`), so every eigenstate carries clean `(S, M_S, parity)`
+    labels even at `B = D = 0`.
+    """
+    v_out = np.asarray(evecs, dtype=np.complex128).copy()
+    n = evals.size
+
+    def _refine_block(cols_start: int, cols_end: int, op_idx: int) -> None:
+        if op_idx >= len(commuting_hermitian_ops) or (cols_end - cols_start) <= 1:
+            return
+        v_sub = v_out[:, cols_start:cols_end]
+        op = commuting_hermitian_ops[op_idx]
+        sub_mat = 0.5 * (v_sub.conj().T @ op @ v_sub)
+        sub_mat = sub_mat + sub_mat.conj().T
+        w_sub, u_sub = np.linalg.eigh(sub_mat)
+        v_out[:, cols_start:cols_end] = v_sub @ u_sub
+        # Partition further by eigenvalues of `op`
+        i0 = 0
+        m_sub = w_sub.size
+        while i0 < m_sub:
+            i1 = i0 + 1
+            while i1 < m_sub and abs(float(w_sub[i1] - w_sub[i0])) <= 1.0e-7:
+                i1 += 1
+            _refine_block(cols_start + i0, cols_start + i1, op_idx + 1)
+            i0 = i1
+
+    c0 = 0
+    while c0 < n:
+        c1 = c0 + 1
+        while c1 < n and abs(float(evals[c1] - evals[c0])) <= deg_tol:
+            c1 += 1
+        if (c1 - c0) > 1:
+            _refine_block(c0, c1, 0)
+        c0 = c1
+    return v_out
+
+
+def _infer_effective_spin_from_s2(s2_val: float) -> float:
+    """Maps `<S^2> = S(S + 1)` to `S >= 0` (`S = (-1 + sqrt(1 + 4 <S^2>)) / 2`)."""
+    return 0.5 * (-1.0 + math.sqrt(max(0.0, 1.0 + 4.0 * max(0.0, float(s2_val)))))
+
+
+# Precompute static 16x16 ground and 32x32 (and 16x16) excited operator algebras once at import
+_S32_X, _S32_Y, _S32_Z = _spin_matrices(1.5)
+_S12_X, _S12_Y, _S12_Z = _spin_matrices(0.5)
+_I4 = np.eye(4, dtype=np.complex128)
+_I2 = np.eye(2, dtype=np.complex128)
+
+# Ground 16-dimensional basis |m1, m2> (m1, m2 in {+3/2, +1/2, -1/2, -3/2})
+_GND_S1 = tuple(np.kron(op, _I4) for op in (_S32_X, _S32_Y, _S32_Z))
+_GND_S2 = tuple(np.kron(_I4, op) for op in (_S32_X, _S32_Y, _S32_Z))
+_GND_S1_DOT_S2 = (
+    _GND_S1[0] @ _GND_S2[0] + _GND_S1[1] @ _GND_S2[1] + _GND_S1[2] @ _GND_S2[2]
+)
+_GND_S1_DOT_S2_SQ = _GND_S1_DOT_S2 @ _GND_S1_DOT_S2
+_GND_STOT = tuple(_GND_S1[a] + _GND_S2[a] for a in range(3))
+_GND_STOT_SQ = _GND_STOT[0] @ _GND_STOT[0] + _GND_STOT[1] @ _GND_STOT[1] + _GND_STOT[2] @ _GND_STOT[2]
+
+# Site permutation P12_gnd |m1, m2> = |m2, m1>
+_GND_P12 = np.zeros((16, 16), dtype=np.complex128)
+for _i1 in range(4):
+    for _i2 in range(4):
+        _GND_P12[4 * _i2 + _i1, 4 * _i1 + _i2] = 1.0
+
+# Exact total-spin projectors Pi_S on ground 16-space for S = 0, 1, 2, 3
+_GND_W_S2, _GND_V_S2 = np.linalg.eigh(_GND_STOT_SQ)
+_GND_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
+for _s_int in (0, 1, 2, 3):
+    _target_s2 = float(_s_int * (_s_int + 1))
+    _mask_s = np.abs(_GND_W_S2 - _target_s2) < 1.0e-8
+    _vs = _GND_V_S2[:, _mask_s]
+    _GND_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
+
+# Single-sector 16-dimensional excited basis |tau_z, m_e, m_g> (2_tau x 2_{s_e=1/2} x 4_{s_g=3/2} = 16)
+_TAU_X, _TAU_Y, _TAU_Z = _S12_X, _S12_Y, _S12_Z  # eigenvalues +-1/2
+_EXC16_TAU = tuple(np.kron(np.kron(op, _I2), _I4) for op in (_TAU_X, _TAU_Y, _TAU_Z))
+_EXC16_SE = tuple(np.kron(np.kron(_I2, op), _I4) for op in (_S12_X, _S12_Y, _S12_Z))
+_EXC16_SG = tuple(np.kron(np.kron(_I2, _I2), op) for op in (_S32_X, _S32_Y, _S32_Z))
+_EXC16_SE_DOT_SG = (
+    _EXC16_SE[0] @ _EXC16_SG[0] + _EXC16_SE[1] @ _EXC16_SG[1] + _EXC16_SE[2] @ _EXC16_SG[2]
+)
+_EXC16_SE_DOT_SG_SQ = _EXC16_SE_DOT_SG @ _EXC16_SE_DOT_SG
+_EXC16_STOT = tuple(_EXC16_SE[a] + _EXC16_SG[a] for a in range(3))
+_EXC16_STOT_SQ = (
+    _EXC16_STOT[0] @ _EXC16_STOT[0] + _EXC16_STOT[1] @ _EXC16_STOT[1] + _EXC16_STOT[2] @ _EXC16_STOT[2]
+)
+
+# Exact total-spin projectors Pi_S on 16-dim excited sector for S* = 1, 2
+_EXC16_W_S2, _EXC16_V_S2 = np.linalg.eigh(_EXC16_STOT_SQ)
+_EXC16_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
+for _s_int in (1, 2):
+    _target_s2 = float(_s_int * (_s_int + 1))
+    _mask_s = np.abs(_EXC16_W_S2 - _target_s2) < 1.0e-8
+    _vs = _EXC16_V_S2[:, _mask_s]
+    _EXC16_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
+
+
+def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.ndarray]:
+    r"""
+    Constructs the exact `16_{gnd} x 16_{exc_sector}` `\Delta S = 0, \Delta M_S = 0`
+    Tanabe-Moriya-Sugano spin-conserving transition operators `T_{sector, tau, S}` for
+    `sector in ('A', 'B')`, `tau_idx in (0 [+1/2], 1 [-1/2])`, and `S in (1, 2)`.
+
+    To guarantee canonical phase alignment between Sector A (`1* 2`, spin `1/2 x 3/2`) and
+    Sector B (`1 2*`, where swapping site 1 and site 2 reverses coupling order `3/2 x 1/2`),
+    we construct `|S, M_S>` by lowering `(S_-)^{S - M_S}` from the highest-weight state `|S, +S>`
+    defined directly through the physical single-ion spin operators:
+      - Ground `|gnd; S=2, M=+2>`: antisymmetric `(|+3/2, +1/2> - |+1/2, +3/2>) / sqrt(2)`,
+        Ground `|gnd; S=1, M=+1>`: symmetric `sqrt(3/10)|+3/2, -1/2> - sqrt(2/5)|+1/2, +1/2> + sqrt(3/10)|-1/2, +3/2>`.
+      - Excited Sector A (`s_1=1/2, s_2=3/2`):
+          `|A, tau; S=2, M=+2> = |tau, m_1=+1/2, m_2=+3/2>`,
+          `|A, tau; S=1, M=+1> = sqrt(3/4)|tau, -1/2, +3/2> - sqrt(1/4)|tau, +1/2, +1/2>`.
+      - Excited Sector B (`s_1=3/2, s_2=1/2` mapped into `|B; tau, m_e=m_2, m_g=m_1>`):
+        Under site permutation `1 <-> 2`, `1/2 x 3/2 -> 3/2 x 1/2` picks up the exact Clebsch-Gordan
+        exchange phase `(-1)^{1/2 + 3/2 - S} = (-1)^{2 - S}` (`+1` for `S = 2`, `-1` for `S = 1`)!
+    """
+    gnd_sm = _GND_STOT[0] - 1.0j * _GND_STOT[1]
+    exc_sm = _EXC16_STOT[0] - 1.0j * _EXC16_STOT[1]
+
+    # Highest-weight ground states |gnd; S, +S>
+    ket_gnd_s2_top = np.zeros(16, dtype=np.complex128)
+    # m1=+3/2 (idx 0), m2=+1/2 (idx 1) -> 0*4 + 1 = 1; m1=+1/2 (idx 1), m2=+3/2 (idx 0) -> 1*4 + 0 = 4
+    ket_gnd_s2_top[1] = 1.0 / math.sqrt(2.0)
+    ket_gnd_s2_top[4] = -1.0 / math.sqrt(2.0)
+
+    # Obtain |gnd; S=1, M=+1> cleanly as the unique normalized vector in Pi_{S=1} & (M_S == +1)
+    # with positive overlap on |+3/2, -1/2> + |-1/2, +3/2> (idx 2 and idx 8)
+    pi1 = _GND_SPIN_PROJECTORS[1]
+    seed_s1 = np.zeros(16, dtype=np.complex128)
+    seed_s1[2] = 1.0
+    seed_s1[8] = 1.0
+    ket_gnd_s1_top = pi1 @ seed_s1
+    ket_gnd_s1_top /= float(np.linalg.norm(ket_gnd_s1_top))
+
+    gnd_ladders: Dict[int, List[np.ndarray]] = {}
+    for s_val, top_ket in ((1, ket_gnd_s1_top), (2, ket_gnd_s2_top)):
+        ladder: List[np.ndarray] = [top_ket]
+        cur = top_ket
+        for _ in range(2 * s_val):
+            nxt = gnd_sm @ cur
+            nxt /= float(np.linalg.norm(nxt))
+            ladder.append(nxt)
+            cur = nxt
+        gnd_ladders[s_val] = ladder
+
+    ops_out: Dict[Tuple[str, int, int], np.ndarray] = {}
+    for tau_idx in (0, 1):
+        # In _EXC16 basis |tau (0..1), m_e (0..1: +1/2,-1/2), m_g (0..3: +3/2,+1/2,-1/2,-3/2)>:
+        # index = 8 * tau_idx + 4 * me_idx + mg_idx
+        base = 8 * tau_idx
+        ket_exc_s2_top = np.zeros(16, dtype=np.complex128)
+        ket_exc_s2_top[base + 4 * 0 + 0] = 1.0  # |tau, +1/2, +3/2>
+
+        ket_exc_s1_top = np.zeros(16, dtype=np.complex128)
+        ket_exc_s1_top[base + 4 * 1 + 0] = math.sqrt(0.75)   # |tau, -1/2, +3/2>
+        ket_exc_s1_top[base + 4 * 0 + 1] = -math.sqrt(0.25)  # -|tau, +1/2, +1/2>
+
+        for s_val, top_e in ((1, ket_exc_s1_top), (2, ket_exc_s2_top)):
+            t_mat_a = np.zeros((16, 16), dtype=np.complex128)
+            cur_e = top_e
+            for step_m, ket_g in enumerate(gnd_ladders[s_val]):
+                if step_m > 0:
+                    cur_e = exc_sm @ cur_e
+                    cur_e /= float(np.linalg.norm(cur_e))
+                t_mat_a += np.outer(ket_g, cur_e.conj())
+            ops_out[("A", tau_idx, s_val)] = t_mat_a
+            # Sector B swaps ion 1 <-> ion 2: P12_gnd @ T_A carries exact CG swap sign
+            ops_out[("B", tau_idx, s_val)] = _GND_P12 @ t_mat_a
+
+    return ops_out
+
+
+_TMS_OPS_16 = _build_delta_s_zero_transition_operators()
+
+
+# ============================================================================
+# 2. `RubyPairSpec`, `RubyPairModel`, and `RubyPairRegistry` (`F7`)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class RubyPairSpec:
+    """
+    Phenomenological exchange-coupled `Cr^3+–Cr^3+` pair parameter specification (`F7`).
+    All energetic parameters (`J_cm_inv`, `j_cm_inv`, `D1_cm_inv`, `E0_cm_inv`, `J_a_cm_inv`, ...)
+    are given in vacuum wavenumbers [`cm^-1`].
+    """
+
+    pair_type: str = "4nn"
+    # Ground ^4A_2 x ^4A_2 parameters (+J S1.S2 convention: J > 0 antiferromagnetic, J < 0 ferromagnetic)
+    J_cm_inv: float = -6.95
+    j_cm_inv: float = 0.10
+    Jz_cm_inv: float = 0.0
+    D1_cm_inv: float = -0.19
+    D2_cm_inv: float | None = None  # defaults to D1_cm_inv when None
+    g_ground: float = 1.984
+    zfs_traceless: bool = True  # True: D (S_z^2 - 5/4); False: D S_z^2
+
+    # Excited (^2E x ^4A_2) (+) (^4A_2 x ^2E) parameters
+    E0_cm_inv: float = 14286.2
+    Delta_2E_cm_inv: float = 29.0
+    J_a_cm_inv: float = -12.0
+    J_b_cm_inv: float = 3.0
+    J_c_cm_inv: float = 0.0
+    Jz_exc_cm_inv: float = 0.0
+    j_exc_cm_inv: float = 0.0
+    Dg_exc_cm_inv: float = -0.19
+    homonuclear_resonance: bool = True
+    V_res_cm_inv: float = -5.5
+    V_res_z_cm_inv: float = 0.0
+    V_res_x_cm_inv: float = 0.0
+    g_exc_spin: float = 1.98
+    g_exc_orb_z: float = 0.46
+    dipole_weight_sym: float = 1.0
+    dipole_weight_antisym: float = 1.0
+
+    # External magnetic field (in Tesla, crystal frame with z || c-axis)
+    b_ext_T: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    # Provenance & convention metadata (§3.2)
+    source: str = "literature"
+    convention: str = "H_gnd = +J (S1.S2) + j (S1.S2)^2 + sum_i D_i (S_iz^2 - 5/4); J>0 AFM, J<0 FM"
+    reference: str = "Imbusch, Phys. Rev. 153, 326 (1967); Kisliuk et al., Phys. Rev. 184, 367 (1969)"
+    notes: str = ""
+
+    def with_updates(self, params: Mapping[str, Any] | None = None, **kwargs: Any) -> "RubyPairSpec":
+        merged: Dict[str, Any] = {}
+        if params:
+            merged.update(params)
+        merged.update(kwargs)
+        if not merged:
+            return self
+        alias_map = {
+            "J": "J_cm_inv",
+            "j": "j_cm_inv",
+            "Jz": "Jz_cm_inv",
+            "D": "D1_cm_inv",
+            "D1": "D1_cm_inv",
+            "D2": "D2_cm_inv",
+            "E0": "E0_cm_inv",
+            "Delta_2E": "Delta_2E_cm_inv",
+            "J_a": "J_a_cm_inv",
+            "J_b": "J_b_cm_inv",
+            "J_c": "J_c_cm_inv",
+            "Jz_exc": "Jz_exc_cm_inv",
+            "j_exc": "j_exc_cm_inv",
+            "Dg_exc": "Dg_exc_cm_inv",
+            "V_res": "V_res_cm_inv",
+            "V_res_z": "V_res_z_cm_inv",
+            "V_res_x": "V_res_x_cm_inv",
+        }
+        valid_fields = set(self.__dataclass_fields__.keys())
+        upd: Dict[str, Any] = {}
+        for k, v in merged.items():
+            # Also support pair-scoped parameter names like `J_4nn` or `E0_N1`
+            k_clean = k
+            if k_clean not in valid_fields and k_clean not in alias_map:
+                suffix = f"_{self.pair_type}"
+                if k_clean.endswith(suffix):
+                    k_clean = k_clean[: -len(suffix)]
+            target_k = alias_map.get(k_clean, k_clean)
+            if target_k in valid_fields:
+                if target_k == "D1_cm_inv" and "D" in merged and "D2" not in merged and "D2_cm_inv" not in merged and self.D2_cm_inv is not None:
+                    upd["D2_cm_inv"] = float(v)
+                upd[target_k] = float(v) if isinstance(getattr(self, target_k), float) and v is not None else v
+        return replace(self, **upd)
+
+
+class RubyPairModel:
+    """
+    Diagonalizes the ground (`16 x 16`) and excited (`32 x 32` or `16 x 16`) `Cr^3+–Cr^3+` pair
+    Hamiltonians (`F7`), providing spin/symmetry-labeled energy tables, exact `Delta S = 0`
+    `N`-line transition positions & Boltzmann strengths, temperature-dependent thermal occupancies,
+    `RateEquationEngine` (`F9`/`F10`) acceptor thermal factors, and `run_declarative_fit` (`F6`)
+    observables.
+    """
+
+    def __init__(self, spec: RubyPairSpec | Mapping[str, Any] | str = "4nn") -> None:
+        if isinstance(spec, str):
+            self.spec = RubyPairRegistry.get_spec(spec)
+        elif isinstance(spec, RubyPairSpec):
+            self.spec = spec
+        elif isinstance(spec, Mapping):
+            base_pt = str(spec.get("pair_type", "custom"))
+            base = RubyPairRegistry.get_spec(base_pt) if RubyPairRegistry.has_preset(base_pt) else RubyPairSpec(pair_type=base_pt)
+            self.spec = base.with_updates(spec)
+        else:
+            raise TypeError(f"Expected RubyPairSpec, dict, or preset name, got {type(spec).__name__}.")
+        self._cache: Dict[str, Any] | None = None
+
+    @property
+    def assumption_checklist(self) -> List[Dict[str, Any]]:
+        sp = self.spec
+        return [
+            {
+                "parameter": f"ruby_pair[{sp.pair_type}].exchange_sign_convention",
+                "resolved_value": sp.convention,
+                "explicitly_specified": True,
+                "confirm_if_ambiguous": "+J (S1.S2): J > 0 is antiferromagnetic (S=0 lowest), J < 0 is ferromagnetic (S=3 lowest).",
+            },
+            {
+                "parameter": f"ruby_pair[{sp.pair_type}].zfs_convention",
+                "resolved_value": "D_i (S_iz^2 - 5/4) [traceless]" if sp.zfs_traceless else "D_i S_iz^2 [raw]",
+                "explicitly_specified": True,
+                "confirm_if_ambiguous": "Single-ion axial ZFS baseline shift convention on S=3/2 sites.",
+            },
+            {
+                "parameter": f"ruby_pair[{sp.pair_type}].tau_pseudospin_convention",
+                "resolved_value": "tau = sigma / 2 (eigenvalues +-1/2); Kramers term = Delta_2E * (2 tau_z s_{e,z})",
+                "explicitly_specified": True,
+                "confirm_if_ambiguous": "^2E orbital doublet pseudospin normalization.",
+            },
+            {
+                "parameter": f"ruby_pair[{sp.pair_type}].source",
+                "resolved_value": f"{sp.source} ({sp.reference})",
+                "explicitly_specified": True,
+                "confirm_if_ambiguous": "Provenance of pair Hamiltonian parameters.",
+            },
+        ]
+
+    def ground_hamiltonian_cm_inv(self) -> np.ndarray:
+        sp = self.spec
+        d1 = float(sp.D1_cm_inv)
+        d2 = float(sp.D1_cm_inv if sp.D2_cm_inv is None else sp.D2_cm_inv)
+        shift = 1.25 if sp.zfs_traceless else 0.0
+        eye16 = np.eye(16, dtype=np.complex128)
+        h = (
+            float(sp.J_cm_inv) * _GND_S1_DOT_S2
+            + float(sp.j_cm_inv) * _GND_S1_DOT_S2_SQ
+            + float(sp.Jz_cm_inv) * (_GND_S1[2] @ _GND_S2[2])
+            + d1 * (_GND_S1[2] @ _GND_S1[2] - shift * eye16)
+            + d2 * (_GND_S2[2] @ _GND_S2[2] - shift * eye16)
+        )
+        bx, by, bz = (float(x) for x in sp.b_ext_T)
+        if abs(bx) + abs(by) + abs(bz) > 0.0:
+            pref = MUB_CM_INV_PER_T * float(sp.g_ground)
+            h = h + pref * (bx * _GND_STOT[0] + by * _GND_STOT[1] + bz * _GND_STOT[2])
+        return 0.5 * (h + h.conj().T)
+
+    def excited_hamiltonian_cm_inv(self) -> np.ndarray:
+        sp = self.spec
+        eye16 = np.eye(16, dtype=np.complex128)
+        shift_g = 1.25 if sp.zfs_traceless else 0.0
+
+        # Single-sector 16x16 Hamiltonian H_sec on |tau_z, m_e, m_g>
+        exch_orb = (
+            float(sp.J_a_cm_inv) * eye16
+            + float(sp.J_b_cm_inv) * _EXC16_TAU[2]
+            + float(sp.J_c_cm_inv) * _EXC16_TAU[0]
+        )
+        h16 = (
+            float(sp.E0_cm_inv) * eye16
+            + float(sp.Delta_2E_cm_inv) * (2.0 * (_EXC16_TAU[2] @ _EXC16_SE[2]))
+            + exch_orb @ _EXC16_SE_DOT_SG
+            + float(sp.Jz_exc_cm_inv) * (_EXC16_SE[2] @ _EXC16_SG[2])
+            + float(sp.j_exc_cm_inv) * _EXC16_SE_DOT_SG_SQ
+            + float(sp.Dg_exc_cm_inv) * (_EXC16_SG[2] @ _EXC16_SG[2] - shift_g * eye16)
+        )
+        bx, by, bz = (float(x) for x in sp.b_ext_T)
+        if abs(bx) + abs(by) + abs(bz) > 0.0:
+            h16 = h16 + MUB_CM_INV_PER_T * (
+                float(sp.g_exc_spin) * (bx * _EXC16_SE[0] + by * _EXC16_SE[1] + bz * _EXC16_SE[2])
+                + float(sp.g_ground) * (bx * _EXC16_SG[0] + by * _EXC16_SG[1] + bz * _EXC16_SG[2])
+                + float(sp.g_exc_orb_z) * bz * (2.0 * _EXC16_TAU[2])
+            )
+
+        if not sp.homonuclear_resonance:
+            return 0.5 * (h16 + h16.conj().T)
+
+        # 32x32 homonuclear direct sum H_A (+) H_B + V_res(tau) P_ex
+        v16 = (
+            float(sp.V_res_cm_inv) * eye16
+            + float(sp.V_res_z_cm_inv) * _EXC16_TAU[2]
+            + float(sp.V_res_x_cm_inv) * _EXC16_TAU[0]
+        )
+        h32 = np.zeros((32, 32), dtype=np.complex128)
+        h32[:16, :16] = h16
+        h32[16:, 16:] = h16
+        h32[:16, 16:] = v16
+        h32[16:, :16] = v16.conj().T
+        return 0.5 * (h32 + h32.conj().T)
+
+    def solve(self) -> Dict[str, Any]:
+        if self._cache is not None:
+            return self._cache
+
+        sp = self.spec
+        h_g = self.ground_hamiltonian_cm_inv()
+        eg_raw, vg_raw = np.linalg.eigh(h_g)
+        vg = _simultaneous_resolve_degenerate_eigenspaces(
+            eg_raw, vg_raw, [_GND_P12, _GND_STOT_SQ, _GND_STOT[2]]
+        )
+
+        h_e = self.excited_hamiltonian_cm_inv()
+        ee_raw, ve_raw = np.linalg.eigh(h_e)
+        if sp.homonuclear_resonance:
+            p_ex32 = np.zeros((32, 32), dtype=np.complex128)
+            p_ex32[:16, 16:] = np.eye(16, dtype=np.complex128)
+            p_ex32[16:, :16] = np.eye(16, dtype=np.complex128)
+            s2_32 = np.kron(_I2, _EXC16_STOT_SQ)
+            sz_32 = np.kron(_I2, _EXC16_STOT[2])
+            tauz_32 = np.kron(_I2, _EXC16_TAU[2])
+            ve = _simultaneous_resolve_degenerate_eigenspaces(
+                ee_raw, ve_raw, [p_ex32, s2_32, sz_32, tauz_32]
+            )
+        else:
+            p_ex32 = None
+            s2_32 = _EXC16_STOT_SQ
+            sz_32 = _EXC16_STOT[2]
+            tauz_32 = _EXC16_TAU[2]
+            ve = _simultaneous_resolve_degenerate_eigenspaces(
+                ee_raw, ve_raw, [s2_32, sz_32, tauz_32]
+            )
+
+        # Ground level table
+        e_g_min = float(eg_raw[0])
+        gnd_levels: List[Dict[str, Any]] = []
+        gnd_s_weights = np.zeros((16, 4), dtype=np.float64)
+        for i in range(16):
+            psi = vg[:, i]
+            s2_exp = float(np.real(psi.conj().T @ _GND_STOT_SQ @ psi))
+            s_eff = _infer_effective_spin_from_s2(s2_exp)
+            s_round = int(round(s_eff))
+            ms_exp = float(np.real(psi.conj().T @ _GND_STOT[2] @ psi))
+            par_exp = float(np.real(psi.conj().T @ _GND_P12 @ psi))
+            for s_int in (0, 1, 2, 3):
+                gnd_s_weights[i, s_int] = float(np.real(psi.conj().T @ _GND_SPIN_PROJECTORS[s_int] @ psi))
+            par_lbl = "sym" if par_exp >= 0.0 else "antisym"
+            e_cm = float(eg_raw[i])
+            rel_cm = e_cm - e_g_min
+            gnd_levels.append(
+                {
+                    "index": i,
+                    "energy_cm_inv": e_cm,
+                    "rel_energy_cm_inv": rel_cm,
+                    "rel_energy_K": rel_cm * INV_CM_TO_K,
+                    "rel_energy_meV": convert_energy(rel_cm, "cm-1", "meV"),
+                    "S_eff": s_eff,
+                    "S_nearest": s_round,
+                    "M_S": ms_exp,
+                    "exchange_parity": par_exp,
+                    "spin_weights": {s_int: float(gnd_s_weights[i, s_int]) for s_int in (0, 1, 2, 3)},
+                    "label": f"4A2x4A2(S={s_round},M_S={ms_exp:+.1f},{par_lbl})",
+                }
+            )
+
+        # Excited level table
+        n_exc = ee_raw.size
+        e_e_min = float(ee_raw[0])
+        exc_levels: List[Dict[str, Any]] = []
+        exc_s_weights = np.zeros((n_exc, 3), dtype=np.float64)  # columns for S* = 1 (idx 1), S* = 2 (idx 2)
+        pi_exc_s = {
+            s_int: (np.kron(_I2, _EXC16_SPIN_PROJECTORS[s_int]) if sp.homonuclear_resonance else _EXC16_SPIN_PROJECTORS[s_int])
+            for s_int in (1, 2)
+        }
+        kramers_op = np.kron(_I2, 2.0 * (_EXC16_TAU[2] @ _EXC16_SE[2])) if sp.homonuclear_resonance else (2.0 * (_EXC16_TAU[2] @ _EXC16_SE[2]))
+        for f in range(n_exc):
+            psi_e = ve[:, f]
+            s2_exp = float(np.real(psi_e.conj().T @ s2_32 @ psi_e))
+            s_eff = _infer_effective_spin_from_s2(s2_exp)
+            s_round = int(round(s_eff))
+            ms_exp = float(np.real(psi_e.conj().T @ sz_32 @ psi_e))
+            kr_exp = float(np.real(psi_e.conj().T @ kramers_op @ psi_e))
+            kr_lbl = "Ebar" if kr_exp <= 0.0 else "2Abar"
+            if p_ex32 is not None:
+                pex_exp = float(np.real(psi_e.conj().T @ p_ex32 @ psi_e))
+                pex_lbl = "sym" if pex_exp >= 0.0 else "antisym"
+            else:
+                pex_exp = 1.0
+                pex_lbl = "single"
+            for s_int in (1, 2):
+                exc_s_weights[f, s_int] = float(np.real(psi_e.conj().T @ pi_exc_s[s_int] @ psi_e))
+            e_cm = float(ee_raw[f])
+            rel_cm = e_cm - e_e_min
+            exc_levels.append(
+                {
+                    "index": f,
+                    "energy_cm_inv": e_cm,
+                    "rel_energy_cm_inv": rel_cm,
+                    "rel_energy_K": rel_cm * INV_CM_TO_K,
+                    "rel_energy_meV": convert_energy(rel_cm, "cm-1", "meV"),
+                    "S_eff": s_eff,
+                    "S_nearest": s_round,
+                    "M_S": ms_exp,
+                    "exciton_parity": pex_exp,
+                    "exciton_branch": pex_lbl,
+                    "kramers_parent": kr_lbl,
+                    "spin_weights": {1: float(exc_s_weights[f, 1]), 2: float(exc_s_weights[f, 2])},
+                    "label": f"2Ex4A2(S*={s_round},M_S={ms_exp:+.1f},{kr_lbl},{pex_lbl})",
+                }
+            )
+
+        # Exact Delta S = 0, Delta M_S = 0 transition weight matrix W_dS0[i_gnd, f_exc]
+        w_ds0 = np.zeros((16, n_exc), dtype=np.float64)
+        for s_val in (1, 2):
+            for tau_idx in (0, 1):
+                ta = _TMS_OPS_16[("A", tau_idx, s_val)]
+                if sp.homonuclear_resonance:
+                    tb = _TMS_OPS_16[("B", tau_idx, s_val)]
+                    t_sym = np.hstack([ta, tb]) / math.sqrt(2.0)
+                    t_anti = np.hstack([ta, -tb]) / math.sqrt(2.0)
+                    m_sym = vg.conj().T @ t_sym @ ve
+                    m_anti = vg.conj().T @ t_anti @ ve
+                    w_ds0 += float(sp.dipole_weight_sym) * (np.abs(m_sym) ** 2) + float(sp.dipole_weight_antisym) * (
+                        np.abs(m_anti) ** 2
+                    )
+                else:
+                    m_single = vg.conj().T @ ta @ ve
+                    w_ds0 += np.abs(m_single) ** 2
+
+        self._cache = {
+            "ground_evals_cm_inv": eg_raw,
+            "ground_evecs": vg,
+            "ground_levels": gnd_levels,
+            "ground_spin_weights": gnd_s_weights,
+            "excited_evals_cm_inv": ee_raw,
+            "excited_evecs": ve,
+            "excited_levels": exc_levels,
+            "excited_spin_weights": exc_s_weights,
+            "delta_s0_weight_matrix": w_ds0,
+        }
+        return self._cache
+
+    def ground_levels(self) -> List[Dict[str, Any]]:
+        return list(self.solve()["ground_levels"])
+
+    def excited_levels(self) -> List[Dict[str, Any]]:
+        return list(self.solve()["excited_levels"])
+
+    def thermal_populations(
+        self,
+        temperatures_K: float | Sequence[float] | np.ndarray,
+        *,
+        side: str = "ground",
+    ) -> Dict[str, Any]:
+        """
+        Computes Boltzmann level occupancies `P_n(T)` and spin-sector occupancies `P_S(T)` across
+        `temperatures_K` for `side='ground'` (`S = 0, 1, 2, 3`) or `side='excited'` (`S* = 1, 2`).
+        """
+        sol = self.solve()
+        scalar_in = np.ndim(temperatures_K) == 0
+        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        if np.any(t_arr <= 0.0):
+            raise ValueError("temperatures_K must be strictly positive.")
+
+        s_low = str(side).strip().lower()
+        if s_low in ("ground", "gnd"):
+            evals_cm = sol["ground_evals_cm_inv"]
+            sw_mat = sol["ground_spin_weights"]
+            s_keys = (0, 1, 2, 3)
+        elif s_low in ("excited", "exc"):
+            evals_cm = sol["excited_evals_cm_inv"]
+            sw_mat = sol["excited_spin_weights"]
+            s_keys = (1, 2)
+        else:
+            raise ValueError(f"side must be 'ground' or 'excited', got {side!r}.")
+
+        de_k = (evals_cm - float(evals_cm[0])) * INV_CM_TO_K
+        # Shape: (N_T, N_levels)
+        expo = np.minimum(700.0, de_k[None, :] / t_arr[:, None])
+        boltz = np.exp(-expo)
+        z_part = np.sum(boltz, axis=1, keepdims=True)
+        p_lvl = boltz / z_part
+
+        spin_pops: Dict[int, np.ndarray | float] = {}
+        for sk in s_keys:
+            p_s = p_lvl @ sw_mat[:, sk]
+            spin_pops[sk] = float(p_s[0]) if scalar_in else p_s
+
+        return {
+            "side": s_low,
+            "temperatures_K": float(t_arr[0]) if scalar_in else t_arr,
+            "partition_function": float(z_part[0, 0]) if scalar_in else z_part.reshape(-1),
+            "level_populations": p_lvl[0] if scalar_in else p_lvl,
+            "spin_sector_populations": spin_pops,
+        }
+
+    def n_transitions(
+        self,
+        *,
+        temperature_K: float = 4.2,
+        medium: str = "air",
+        min_weight: float = 1.0e-6,
+        group_tol_cm_inv: float | None = 1.0e-4,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns all `Delta S = 0` exchange-dipole `N`-line transitions between the excited and
+        ground pair manifolds, reporting vacuum `cm^-1`, `meV`, `K`, explicit `medium` (`'air'` or
+        `'vacuum'`) wavelength in `nm`, `delta_s0_weight`, and Boltzmann-weighted emission &
+        absorption intensities at `temperature_K`.
+
+        When `group_tol_cm_inv` is set (default `1e-4 cm^-1`), degenerate `(M_S)` Zeeman/multiplet
+        components at identical transition energy are summed into a single spectroscopic line.
+        """
+        sol = self.solve()
+        eg = sol["ground_evals_cm_inv"]
+        ee = sol["excited_evals_cm_inv"]
+        gl = sol["ground_levels"]
+        el = sol["excited_levels"]
+        w_mat = sol["delta_s0_weight_matrix"]
+
+        p_gnd = np.asarray(self.thermal_populations(float(temperature_K), side="ground")["level_populations"])
+        p_exc = np.asarray(self.thermal_populations(float(temperature_K), side="excited")["level_populations"])
+
+        raw_lines: List[Dict[str, Any]] = []
+        for f in range(ee.size):
+            for i in range(eg.size):
+                w_if = float(w_mat[i, f])
+                if w_if < float(min_weight):
+                    continue
+                wn_cm = float(ee[f] - eg[i])
+                if wn_cm <= 0.0:
+                    continue
+                raw_lines.append(
+                    {
+                        "ground_index": i,
+                        "excited_index": f,
+                        "ground_S": int(gl[i]["S_nearest"]),
+                        "excited_S": int(el[f]["S_nearest"]),
+                        "exciton_branch": str(el[f]["exciton_branch"]),
+                        "kramers_parent": str(el[f]["kramers_parent"]),
+                        "ground_label": str(gl[i]["label"]),
+                        "excited_label": str(el[f]["label"]),
+                        "energy_cm_inv": wn_cm,
+                        "delta_s0_weight": w_if,
+                        "emission_intensity": float(p_exc[f]) * w_if,
+                        "absorption_intensity": float(p_gnd[i]) * w_if,
+                    }
+                )
+
+        raw_lines.sort(key=lambda d: d["energy_cm_inv"])
+        if group_tol_cm_inv is not None and float(group_tol_cm_inv) > 0.0 and raw_lines:
+            tol = float(group_tol_cm_inv)
+            grouped: List[Dict[str, Any]] = []
+            for ln in raw_lines:
+                if (
+                    grouped
+                    and abs(ln["energy_cm_inv"] - grouped[-1]["energy_cm_inv"]) <= tol
+                    and ln["ground_S"] == grouped[-1]["ground_S"]
+                    and ln["excited_S"] == grouped[-1]["excited_S"]
+                    and ln["exciton_branch"] == grouped[-1]["exciton_branch"]
+                ):
+                    g_prev = grouped[-1]
+                    w_tot = g_prev["delta_s0_weight"] + ln["delta_s0_weight"]
+                    g_prev["energy_cm_inv"] = (
+                        g_prev["energy_cm_inv"] * g_prev["delta_s0_weight"]
+                        + ln["energy_cm_inv"] * ln["delta_s0_weight"]
+                    ) / max(1.0e-30, w_tot)
+                    g_prev["delta_s0_weight"] = w_tot
+                    g_prev["emission_intensity"] += ln["emission_intensity"]
+                    g_prev["absorption_intensity"] += ln["absorption_intensity"]
+                    g_prev["multiplicity"] += 1
+                else:
+                    entry = dict(ln)
+                    entry["multiplicity"] = 1
+                    grouped.append(entry)
+            lines_use = grouped
+        else:
+            lines_use = [dict(ln, multiplicity=1) for ln in raw_lines]
+
+        out: List[Dict[str, Any]] = []
+        for ln in lines_use:
+            wn = float(ln["energy_cm_inv"])
+            lam_med = float(vacuum_cm_inv_to_wavelength_nm(wn, medium=medium))
+            lam_vac = float(vacuum_cm_inv_to_wavelength_nm(wn, medium="vacuum"))
+            ln["energy_meV"] = convert_energy(wn, "cm-1", "meV")
+            ln["energy_K"] = wn * INV_CM_TO_K
+            ln["wavelength_nm"] = lam_med
+            ln["wavelength_medium"] = str(medium)
+            ln["wavelength_vacuum_nm"] = lam_vac
+            out.append(ln)
+        return out
+
+    def acceptor_thermal_factor_callable(
+        self,
+        *,
+        allowed_spins: Sequence[int] = (1, 2),
+        spin_weights: Mapping[int, float] | None = None,
+        floor: float | str = 0.0,
+        dynamic_params: bool = False,
+    ) -> Callable[[float, Mapping[str, float]], float]:
+        r"""
+        Returns a callable `f_acc(T_K, params) -> float` for `RateEquationEngine` (`F9`) and `F10`
+        `acceptor_thermal_factor` hooks (§1.1 candidate (b)), evaluating the thermal occupancy of
+        `\Delta S = 0`-accessible ground spin sectors (`S \in \{1, 2\}` by default) plus an optional
+        SOC-enabled floor `floor` (`float` or parameter name in `params`):
+            `f_acc(T) = floor + sum_{S} w_S P_{gnd, S}(T)` (or `(1 - floor) * sum_S w_S P_S + floor`
+            when `spin_weights` are normalized to `<= 1`).
+        """
+        w_map: Dict[int, float] = (
+            {int(k): float(v) for k, v in spin_weights.items()}
+            if spin_weights is not None
+            else {int(s): 1.0 for s in allowed_spins}
+        )
+
+        def _fn(t_k: float, prm: Mapping[str, float]) -> float:
+            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            sp_pops = mod.thermal_populations(float(t_k), side="ground")["spin_sector_populations"]
+            fl_val = float(prm[floor]) if isinstance(floor, str) and floor in prm else float(floor if not isinstance(floor, str) else 0.0)
+            acc = sum(w_s * float(sp_pops.get(s_int, 0.0)) for s_int, w_s in w_map.items())
+            return max(0.0, fl_val + (1.0 - fl_val) * acc if spin_weights is None else (fl_val + acc))
+
+        return _fn
+
+    def _match_line_or_level_label_cm_inv(self, label: str, *, temperature_K: float = 4.2) -> float:
+        """
+        Resolves a spectroscopic transition or ground-splitting label to vacuum wavenumber [`cm^-1`]
+        for declarative fitting (`F6` `run_declarative_fit`).
+        """
+        sol = self.solve()
+        gl = sol["ground_levels"]
+        s = str(label).strip()
+        s_low = s.lower()
+
+        # Ground spin-sector average relative energies E_gnd(S) - E_gnd_min
+        gnd_by_s: Dict[int, float] = {}
+        for s_int in (0, 1, 2, 3):
+            eb = [float(r["rel_energy_cm_inv"]) for r in gl if int(r["S_nearest"]) == s_int]
+            if eb:
+                gnd_by_s[s_int] = float(np.mean(eb))
+
+        # 1) Explicit ground difference: e.g. "gnd(S=2)-gnd(S=1)"
+        m_diff = re.match(r"^gnd\(s=([0-3])\)\s*-\s*gnd\(s=([0-3])\)$", s_low)
+        if m_diff:
+            return gnd_by_s[int(m_diff.group(1))] - gnd_by_s[int(m_diff.group(2))]
+
+        # 2) Single ground multiplet relative energy: "gnd(S=2)"
+        m_gnd = re.match(r"^gnd\(s=([0-3])\)$", s_low)
+        if m_gnd:
+            return gnd_by_s[int(m_gnd.group(1))]
+
+        lines = self.n_transitions(temperature_K=temperature_K, medium="air", min_weight=1.0e-8)
+        if not lines:
+            raise ValueError(f"No allowed Delta S = 0 N-transitions found on pair {self.spec.pair_type!r}.")
+
+        # 3) Main / centroid / N1 / N2 lowest-excited dominant emission line
+        if s_low in ("n_main", "n_lowest", "n1", "n2", "n_centroid", "n1_c", "n2_c"):
+            w_em = np.array([float(ln["emission_intensity"]) for ln in lines], dtype=np.float64)
+            e_em = np.array([float(ln["energy_cm_inv"]) for ln in lines], dtype=np.float64)
+            if float(np.sum(w_em)) > 1.0e-30:
+                if "centroid" in s_low or s_low.endswith("_c"):
+                    return float(np.sum(w_em * e_em) / np.sum(w_em))
+                return float(lines[int(np.argmax(w_em))]["energy_cm_inv"])
+            return float(lines[0]["energy_cm_inv"])
+
+        # 4) Transition terminating on a specific ground S from lowest bright excited manifold:
+        #    e.g. "N(gnd:S=2)", "N(S=2)", "N(exc:lowest -> gnd:S=1)", "N(exc:sym -> gnd:S=2)"
+        m_tr = re.search(r"s\s*=\s*([12])", s_low)
+        if m_tr:
+            want_s = int(m_tr.group(1))
+            want_branch: str | None = None
+            if "antisym" in s_low:
+                want_branch = "antisym"
+            elif "sym" in s_low:
+                want_branch = "sym"
+            want_kr: str | None = None
+            if "2abar" in s_low:
+                want_kr = "2Abar"
+            elif "ebar" in s_low:
+                want_kr = "Ebar"
+
+            cands = [
+                ln
+                for ln in lines
+                if int(ln["ground_S"]) == want_s
+                and (want_branch is None or ln["exciton_branch"] == want_branch)
+                and (want_kr is None or ln["kramers_parent"] == want_kr)
+            ]
+            if not cands:
+                raise KeyError(f"No Delta S = 0 N-transition matching label {label!r} on pair {self.spec.pair_type!r}.")
+            if "high" in s_low:
+                return float(max(cands, key=lambda d: d["energy_cm_inv"])["energy_cm_inv"])
+            if "bright" in s_low or "em" in s_low or "low" in s_low:
+                # Lowest-energy excited state with strong Delta S = 0 weight into `want_s`
+                cands_sorted = sorted(cands, key=lambda d: (d["excited_index"], -d["delta_s0_weight"]))
+                return float(cands_sorted[0]["energy_cm_inv"])
+            cands_sorted = sorted(cands, key=lambda d: (-d["emission_intensity"], d["excited_index"]))
+            return float(cands_sorted[0]["energy_cm_inv"])
+
+        raise KeyError(
+            f"Unrecognized RubyPairModel label {label!r}; supported forms include "
+            "'N_main', 'N1_c', 'N2_c', 'N(S=1)', 'N(S=2)', 'N(sym,S=2)', 'gnd(S=2)', 'gnd(S=2)-gnd(S=1)'."
+        )
+
+    def predict_for_fit(
+        self,
+        x: Any,
+        params: Mapping[str, float],
+        *,
+        observable: str | None = None,
+        labels: Sequence[str] | None = None,
+    ) -> np.ndarray:
+        """
+        Hook for `run_declarative_fit` (`F6`), supporting both spectroscopic level/transition-list
+        datasets (`labels` in vacuum `cm^-1`) and temperature-swept datasets (`x = T_K`, predicting
+        Boltzmann-weighted `N`-line emission centroids in `cm^-1` or air/vacuum `nm`).
+        """
+        mod = RubyPairModel(self.spec.with_updates(params))
+        t_ref = float(params.get("T_ref_K", 4.2))
+        if labels is not None:
+            return np.array(
+                [mod._match_line_or_level_label_cm_inv(str(lb), temperature_K=t_ref) for lb in labels],
+                dtype=np.float64,
+            )
+
+        t_arr = np.asarray(x, dtype=np.float64).reshape(-1)
+        obs = str(observable or "primary_line_cm_inv").strip().lower()
+        if obs in ("primary_line_cm_inv", "primary_line_nm_air", "primary_line_nm_vacuum"):
+            wn0 = mod._match_line_or_level_label_cm_inv("N_main", temperature_K=t_ref)
+            arr_cm = np.full(t_arr.shape, float(wn0), dtype=np.float64)
+            if obs == "primary_line_cm_inv":
+                return arr_cm
+            med = "air" if "air" in obs else "vacuum"
+            return np.asarray(vacuum_cm_inv_to_wavelength_nm(arr_cm, medium=med), dtype=np.float64)
+
+        if obs in ("emission_centroid_cm_inv", "emission_centroid_nm_air", "emission_centroid_nm_vacuum"):
+            sol = mod.solve()
+            eg = sol["ground_evals_cm_inv"]
+            ee = sol["excited_evals_cm_inv"]
+            w_mat = sol["delta_s0_weight_matrix"]
+            wn_mat = ee[None, :] - eg[:, None]  # (16, n_exc)
+            p_exc_all = np.asarray(mod.thermal_populations(t_arr, side="excited")["level_populations"])
+            if p_exc_all.ndim == 1:
+                p_exc_all = p_exc_all[None, :]
+            # For each T: sum_{i,f} P_exc(f; T) W_{i,f} wn_{i,f} / sum_{i,f} P_exc(f; T) W_{i,f}
+            w_per_f = np.sum(w_mat, axis=0)
+            w_wn_per_f = np.sum(w_mat * wn_mat, axis=0)
+            num = p_exc_all @ w_wn_per_f
+            den = np.maximum(1.0e-30, p_exc_all @ w_per_f)
+            cent_cm = num / den
+            if obs == "emission_centroid_cm_inv":
+                return cent_cm
+            med = "air" if "air" in obs else "vacuum"
+            return np.asarray(vacuum_cm_inv_to_wavelength_nm(cent_cm, medium=med), dtype=np.float64)
+
+        if obs in ("p_gnd_s0", "p_gnd_s1", "p_gnd_s2", "p_gnd_s3"):
+            s_want = int(obs[-1])
+            return np.asarray(
+                mod.thermal_populations(t_arr, side="ground")["spin_sector_populations"][s_want],
+                dtype=np.float64,
+            ).reshape(-1)
+
+        raise ValueError(
+            f"Unsupported RubyPairModel observable {observable!r}; expected 'emission_centroid_cm_inv', "
+            "'emission_centroid_nm_air', 'emission_centroid_nm_vacuum', or 'P_gnd_S{0..3}'."
+        )
+
+
+class RubyPairRegistry:
+    """
+    Literature parameter presets for 1st–4th nearest-neighbor `Cr^3+–Cr^3+` pairs in ruby
+    (`alpha-Al_2O_3:Cr^3+`, §4 F7), with explicit provenance and sign-convention tags (§3.2).
+    """
+
+    _PRESETS: Dict[str, RubyPairSpec] = {
+        "1nn": RubyPairSpec(
+            pair_type="1nn",
+            J_cm_inv=240.0,
+            j_cm_inv=-10.0,
+            D1_cm_inv=-0.19,
+            E0_cm_inv=14120.0,
+            Delta_2E_cm_inv=29.0,
+            J_a_cm_inv=135.0,
+            J_b_cm_inv=18.0,
+            V_res_cm_inv=-25.0,
+            source="literature",
+            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969); Kaplyanskii & Przhevuskii (1967)",
+            notes="1st-nn face-sharing pair along c-axis (r ~ 2.65 A, z_1 = 1); strong antiferromagnetic J > 0 (S=0 ground).",
+        ),
+        "2nn": RubyPairSpec(
+            pair_type="2nn",
+            J_cm_inv=83.6,
+            j_cm_inv=-1.8,
+            D1_cm_inv=-0.19,
+            E0_cm_inv=14195.0,
+            Delta_2E_cm_inv=29.0,
+            J_a_cm_inv=48.0,
+            J_b_cm_inv=8.0,
+            V_res_cm_inv=-12.0,
+            source="literature",
+            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969)",
+            notes="2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J > 0 (S=0 ground).",
+        ),
+        "3nn": RubyPairSpec(
+            pair_type="3nn",
+            J_cm_inv=44.6,
+            j_cm_inv=-0.60,
+            D1_cm_inv=-0.19,
+            E0_cm_inv=14137.4,
+            Delta_2E_cm_inv=29.0,
+            J_a_cm_inv=24.0,
+            J_b_cm_inv=5.0,
+            V_res_cm_inv=-8.0,
+            source="literature",
+            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969); Imbusch, Phys. Rev. 153, 326 (1967)",
+            notes=(
+                "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), assigned by Kisliuk (1969) to the N1 "
+                "(~704.0 nm air) antiferromagnetic pair (denoted 'pair2nn' in Jamison & Imbusch 1997)."
+            ),
+        ),
+        "4nn": RubyPairSpec(
+            pair_type="4nn",
+            J_cm_inv=-6.95,
+            j_cm_inv=0.10,
+            D1_cm_inv=-0.19,
+            E0_cm_inv=14299.2,
+            Delta_2E_cm_inv=29.0,
+            J_a_cm_inv=-12.0,
+            J_b_cm_inv=3.0,
+            V_res_cm_inv=-5.5,
+            source="literature",
+            reference="Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al. (1969)",
+            notes="4th-nn corner-sharing pair (r ~ 3.50 A, z_4 = 6); ferromagnetic J < 0 (S=3 ground), N2 (~700.9 nm air) emission.",
+        ),
+    }
+
+    _ALIASES: Dict[str, str] = {
+        "n1": "3nn",
+        "pair_n1": "3nn",
+        "n2": "4nn",
+        "pair_n2": "4nn",
+    }
+
+    @classmethod
+    def list_presets(cls) -> Tuple[str, ...]:
+        return tuple(cls._PRESETS.keys())
+
+    @classmethod
+    def has_preset(cls, name: str) -> bool:
+        key = str(name).strip().lower()
+        return key in cls._PRESETS or key in cls._ALIASES
+
+    @classmethod
+    def get_spec(cls, name: str, **overrides: Any) -> RubyPairSpec:
+        key = str(name).strip().lower()
+        key = cls._ALIASES.get(key, key)
+        if key not in cls._PRESETS:
+            raise KeyError(
+                f"Unknown RubyPairRegistry preset {name!r}; available: {list(cls._PRESETS.keys())} (aliases: 'N1', 'N2')."
+            )
+        return cls._PRESETS[key].with_updates(overrides)
+
+    @classmethod
+    def get_model(cls, name: str, **overrides: Any) -> RubyPairModel:
+        return RubyPairModel(cls.get_spec(name, **overrides))

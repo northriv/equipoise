@@ -2309,11 +2309,29 @@ def _lanczos_ed_generic_pauli_table(
     }
 
 
-def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
+def analyze_model(spec: Any) -> Dict[str, Any]:
     """
     Performs exact algebraic symmetry, conservation-law, Klein-duality, geometry-trap,
-    and solver-eligibility analysis on `spec` without exponential `2^P` / `d^L` statevector allocation.
+    and solver-eligibility analysis on `spec` (`SpinModelSpec`, `SingleIonSpec`, `SingleIonResult`,
+    or declarative `dict`) without exponential `2^P` / `d^L` statevector allocation.
     """
+    from .single_ion import SingleIonResult, SingleIonSpec
+
+    if isinstance(spec, SingleIonSpec):
+        return spec.analyze()
+    if isinstance(spec, SingleIonResult):
+        return {
+            "spec": spec.spec.to_dict(),
+            "ion_kind": spec.ion_kind,
+            "hilbert_space_dim": spec.dim,
+            "hamiltonian_preview": spec.hamiltonian_preview,
+            "assumption_checklist": spec.assumption_checklist,
+            "conventions": spec.cef_conventions(),
+        }
+    if isinstance(spec, Mapping):
+        if "shell" in spec and "family" not in spec:
+            return SingleIonSpec.from_dict(spec).analyze()
+        spec = SpinModelSpec.from_dict(spec)
     if spec.is_bosonic:
         bm = spec.to_boson_model()
         n_s = bm.n_sites
@@ -3148,7 +3166,7 @@ def analyze_model(spec: SpinModelSpec) -> Dict[str, Any]:
 
 
 def estimate_resources(
-    spec: SpinModelSpec,
+    spec: SpinModelSpec | Any,
     *,
     solver: str = "auto",
     chi_max: int = 24,
@@ -3156,6 +3174,36 @@ def estimate_resources(
     n_temperatures: int = 16,
 ) -> Dict[str, Any]:
     """Estimates memory footprint and wall-clock runtime before launching a calculation."""
+    if not isinstance(spec, SpinModelSpec):
+        if type(spec).__name__ == "ExcitationKMCSpec" or (
+            isinstance(spec, Mapping)
+            and (
+                str(spec.get("family", "")).strip().lower() in ("excitation_kmc", "ruby_kmc", "f10_kmc")
+                or ("concentration" in spec and "supercell" in spec)
+            )
+        ):
+            from .excitation_kmc import estimate_excitation_kmc_resources
+
+            return estimate_excitation_kmc_resources(spec, solver=solver, n_temperatures=n_temperatures)
+        if (
+            type(spec).__name__ in ("ProjectedMultipletResult", "SingleIonResult", "SingleIonSpec")
+            or (
+                isinstance(spec, tuple)
+                and len(spec) == 2
+                and type(spec[0]).__name__ in ("ProjectedMultipletResult", "SingleIonResult", "SingleIonSpec")
+            )
+            or (
+                isinstance(spec, Mapping)
+                and (
+                    str(spec.get("family", "")).strip().lower()
+                    in ("two_site_downfolding", "two_site_exchange", "pair_downfolding", "f8_downfolding")
+                    or ("shell" in spec and "family" not in spec)
+                )
+            )
+        ):
+            from .downfolding import estimate_two_site_downfolding_resources
+
+            return estimate_two_site_downfolding_resources(spec, method=solver)
     analysis = analyze_model(spec)
     p = spec.P
     s_key = SOLVER_ALIASES.get(solver.strip().lower(), solver.strip().lower())

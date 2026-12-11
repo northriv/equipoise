@@ -74,12 +74,69 @@ from .jkgamma import CRYST_TO_CUBIC_MATRIX
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
+    MEV_TO_INV_CM,
     MEV_TO_K,
     MU_B_PER_ION_TO_EMU_PER_MOL,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    convert_energy,
     energy_to_mev,
 )
+
+# Right-handed orthonormal C3 ([111] = c-axis of corundum/ruby) -> cubic (x, y, z) rotation matrix:
+#   col 0 (X_c3) = [1, 1, -2] / sqrt(6)
+#   col 1 (Y_c3) = [-1, 1, 0] / sqrt(2)
+#   col 2 (Z_c3) = [1, 1, 1]  / sqrt(3)   (trigonal C3 axis || [111])
+TRIGONAL_C3_TO_CUBIC_MATRIX: np.ndarray = CRYST_TO_CUBIC_MATRIX.copy()
+
+
+def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0) -> np.ndarray:
+    """
+    Converts spherical angles `(theta_deg, phi_deg)` measured from the trigonal `C_3` (`c || [111]`)
+    axis (`theta = 0` along `Z_c3 = [1, 1, 1]/sqrt(3)`; `theta = 90, phi = 0` along
+    `X_c3 = [1, 1, -2]/sqrt(6)`; `theta = 90, phi = 90` along `Y_c3 = [-1, 1, 0]/sqrt(2)`)
+    into a unit vector `(u_x, u_y, u_z)` in the octahedral cubic `(x, y, z)` frame.
+    """
+    th = math.radians(float(theta_deg))
+    ph = math.radians(float(phi_deg))
+    st = math.sin(th)
+    v_c3 = np.array([st * math.cos(ph), st * math.sin(ph), math.cos(th)], dtype=np.float64)
+    return TRIGONAL_C3_TO_CUBIC_MATRIX @ v_c3
+
+
+def field_c3_to_cubic(
+    b_mag_T: float,
+    theta_deg: float = 0.0,
+    phi_deg: float = 0.0,
+) -> Tuple[float, float, float]:
+    """
+    Converts magnetic field magnitude `b_mag_T` [in `Tesla`] and polar/azimuthal angles
+    `(theta_deg, phi_deg)` relative to the trigonal `C_3` (`c || [111]`) axis into cubic `(Bx, By, Bz)`.
+    """
+    vec = float(b_mag_T) * direction_c3_to_cubic(theta_deg=theta_deg, phi_deg=phi_deg)
+    return (float(vec[0]), float(vec[1]), float(vec[2]))
+
+
+def racah_bc_to_slater_f2_f4(racah_B: float, racah_C: float) -> Tuple[float, float]:
+    """
+    Converts Racah `d`-shell electrostatic parameters `(B, C)` into Condon-Shortley **unnormalized**
+    Slater radial integrals `(F^2, F^4)` (where `F_2 = F^2 / 49`, `F_4 = F^4 / 441`,
+    `B = F_2 - 5 F_4`, `C = 35 F_4`):
+        `F^2 = 49 * B + 7 * C`,   `F^4 = (63 / 5) * C = 12.6 * C`.
+    """
+    b_val = float(racah_B)
+    c_val = float(racah_C)
+    return (49.0 * b_val + 7.0 * c_val, 12.6 * c_val)
+
+
+def slater_f2_f4_to_racah_bc(slater_F2: float, slater_F4: float) -> Tuple[float, float]:
+    """
+    Inverse conversion from unnormalized Condon-Shortley Slater integrals `(F^2, F^4)` to Racah `(B, C)`:
+        `B = F^2 / 49 - (5 / 441) * F^4`,   `C = (5 / 63) * F^4`.
+    """
+    f2 = float(slater_F2)
+    f4 = float(slater_F4)
+    return (f2 / 49.0 - (5.0 / 441.0) * f4, (5.0 / 63.0) * f4)
 
 
 class ProjectionRefusalError(ValueError):
@@ -313,6 +370,11 @@ class ProjectionCertificate:
     valid_below_temperature_K: float
     passed_guardrail: bool
     warnings: Tuple[str, ...] = ()
+    selected_indices: Tuple[int, ...] = ()
+    gap_below_meV: float = float("inf")
+    gap_above_meV: float = float("inf")
+    spread_to_gap_below: float = 0.0
+    spread_to_gap_above: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -321,10 +383,15 @@ class ProjectionCertificate:
             "source_dim": int(self.source_dim),
             "target_dim": int(self.target_dim),
             "effective_spin": float(self.effective_spin),
+            "selected_indices": list(self.selected_indices),
             "subspace_energy_spread_meV": float(self.subspace_energy_spread_meV),
             "excitation_gap_meV": float(self.excitation_gap_meV),
             "excitation_gap_K": float(self.excitation_gap_K),
+            "gap_below_meV": float(self.gap_below_meV),
+            "gap_above_meV": float(self.gap_above_meV),
             "spread_to_gap_ratio": float(self.spread_to_gap_ratio),
+            "spread_to_gap_below": float(self.spread_to_gap_below),
+            "spread_to_gap_above": float(self.spread_to_gap_above),
             "min_singular_value": float(self.min_singular_value),
             "leakage_weight": float(self.leakage_weight),
             "valid_below_temperature_K": float(self.valid_below_temperature_K),
@@ -673,7 +740,9 @@ _TM_ION_PRESETS: Dict[str, Tuple[str, int]] = {
     "ti3+": ("d", 1),
     "v4+": ("d", 1),
     "v3+": ("d", 2),
+    "v2+": ("d", 3),
     "cr3+": ("d", 3),
+    "mn4+": ("d", 3),
     "mn3+": ("d", 4),
     "ru4+": ("t2g", 4),
     "ir5+": ("t2g", 4),
@@ -801,12 +870,440 @@ def _fermion_annihilate_sign_and_state(state: int, mode: int) -> Tuple[int, int]
     return (-1 if parity else 1), (state ^ bit)
 
 
+@functools.lru_cache(maxsize=1)
+def _stk_trigonal_basis_unitary() -> np.ndarray:
+    """
+    Unitary `5 x 5` transformation `U_trig` (`|cubic> -> |STK_trig>`) whose columns in the real cubic
+    basis `{d_yz (xi), d_zx (eta), d_xy (zeta), d_{x^2-y^2} (v), d_{3z^2-r^2} (u)}` are the canonical
+    Sugano-Tanabe-Kamimura (1970, Ch. 7, Eq. 7.2) trigonal orbitals `[t2_x0, t2_x+, t2_x-, e_u+, e_u-]`:
+      - `|t2 x_0> = (1 / sqrt(3)) (|xi> + |eta> + |zeta>)`
+      - `|t2 x_+> = -(1 / sqrt(3)) (omega |xi> + omega^2 |eta> + |zeta>)`
+      - `|t2 x_-> = +(1 / sqrt(3)) (omega^2 |xi> + omega |eta> + |zeta>)`
+      - `|e  u_+> = -(1 / sqrt(2)) (|u> + i |v>)`
+      - `|e  u_-> = +(1 / sqrt(2)) (|u> - i |v>)`,   `omega = exp(+2 pi i / 3)`.
+    """
+    w = complex(math.cos(2.0 * math.pi / 3.0), math.sin(2.0 * math.pi / 3.0))
+    w2 = w.conjugate()
+    s3 = 1.0 / math.sqrt(3.0)
+    s2 = 1.0 / math.sqrt(2.0)
+    x0 = np.array([s3, s3, s3, 0.0, 0.0], dtype=np.complex128)
+    xp = np.array([-s3 * w, -s3 * w2, -s3, 0.0, 0.0], dtype=np.complex128)
+    xm = np.array([s3 * w2, s3 * w, s3, 0.0, 0.0], dtype=np.complex128)
+    # Note: index 3 is d_{x^2-y^2} (v), index 4 is d_{3z^2-r^2} (u)
+    up = np.array([0.0, 0.0, 0.0, -1j * s2, -s2], dtype=np.complex128)
+    um = np.array([0.0, 0.0, 0.0, -1j * s2, +s2], dtype=np.complex128)
+    return np.column_stack([x0, xp, xm, up, um])
+
+
+def stk_trigonal_cef_matrix(
+    trigonal_v: float = 0.0,
+    trigonal_v_prime: float = 0.0,
+    *,
+    n_orb: int = 5,
+) -> np.ndarray:
+    r"""
+    Constructs the real symmetric `n_orb x n_orb` one-electron trigonal crystal-field matrix
+    `H_trig(v, v')` along `C_3 || [111]` in the real cubic `d`-orbital basis
+    `{d_yz, d_zx, d_xy[, d_{x^2-y^2}, d_{3z^2-r^2}]}`, following Sugano, Tanabe & Kamimura,
+    *Multiplets of Transition-Metal Ions in Crystals* (Academic Press, 1970, Ch. 7) and
+    Macfarlane, *J. Chem. Phys.* **39**, 3118 (1963) / **47**, 2066 (1967):
+
+      - Intra-`t_2g` splitting (`v`):
+          `<t2 x_0 | V_trig | t2 x_0> = +(2 / 3) v`,
+          `<t2 x_+- | V_trig | t2 x_+-> = -(1 / 3) v`,
+        so `E(a_1[x_0]) - E(e[x_+-]) = +v` (identical in value and sign to `trigonal` / `Delta_trig`
+        when `v' = 0`).
+      - `t_2g(e)` - `e_g(e)` trigonal mixing (`v'`):
+          `<t2 x_+- | V_trig | e u_+-> = <e u_+- | V_trig | t2 x_+-> = v'`,
+          `<e  u_+- | V_trig | e u_+-> = 0`.
+
+    Sign check on ruby (`Cr^3+:alpha-Al_2O_3`, `d^3`, `zeta > 0`):
+      Macfarlane's ruby parameters `v > 0` (`~ +800 cm^-1`), `v' > 0` (`~ +680 cm^-1`) place
+      `^2E(Ebar)` (`R_1`) below `^2E(2Abar)` (`R_2`), `^4T_2(^4E)` below `^4T_2(^4A_1)`, and
+      `^4A_2(2Abar, +-3/2)` below `^4A_2(Ebar, +-1/2)` (`2D < 0`, matching `2D_exp = -0.38 cm^-1`).
+    """
+    v_f = float(trigonal_v)
+    vp_f = float(trigonal_v_prime)
+    if n_orb == 3:
+        if abs(vp_f) > 1.0e-15:
+            raise ValueError(
+                "trigonal_v_prime mixes t2g(e) and eg(e) orbitals and requires a 5-orbital 'd' shell "
+                "(got 3-orbital 't2g' shell)."
+            )
+        mat3 = np.zeros((3, 3), dtype=np.float64)
+        off = v_f / 3.0
+        for a in range(3):
+            for b in range(3):
+                if a != b:
+                    mat3[a, b] = off
+        return mat3
+    if n_orb != 5:
+        raise ValueError(f"n_orb must be 3 or 5, got {n_orb}")
+
+    u_trig = _stk_trigonal_basis_unitary()
+    h_stk = np.zeros((5, 5), dtype=np.complex128)
+    h_stk[0, 0] = (2.0 / 3.0) * v_f
+    h_stk[1, 1] = -(1.0 / 3.0) * v_f
+    h_stk[2, 2] = -(1.0 / 3.0) * v_f
+    h_stk[1, 3] = vp_f
+    h_stk[3, 1] = vp_f
+    h_stk[2, 4] = vp_f
+    h_stk[4, 2] = vp_f
+    h_cub = u_trig @ h_stk @ u_trig.conj().T
+    return np.real(0.5 * (h_cub + h_cub.conj().T)).astype(np.float64)
+
+
+@functools.lru_cache(maxsize=1)
+def _c3_spherical_d_basis_unitary() -> np.ndarray:
+    """
+    Returns `5 x 5` unitary `U_c3_sph` whose columns in the real cubic `d` basis
+    `{d_yz, d_zx, d_xy, d_{x^2-y^2}, d_{3z^2-r^2}}` are the canonical Condon-Shortley spherical
+    harmonics `|l = 2, M>_{C_3}` (`M = +2, +1, 0, -1, -2`) quantized along the trigonal frame
+    `(X_c3 = [1,1,-2]/sqrt(6), Y_c3 = [-1,1,0]/sqrt(2), Z_c3 = [1,1,1]/sqrt(3))`:
+      - `|2, +2> = +sqrt(2/3) |x_-> + sqrt(1/3) |u_->`
+      - `|2, +1> = +sqrt(1/3) |x_+> - sqrt(2/3) |u_+>`
+      - `|2,  0> = |x_0>`
+      - `|2, -1> = +sqrt(1/3) |x_-> - sqrt(2/3) |u_->`
+      - `|2, -2> = -sqrt(2/3) |x_+> - sqrt(1/3) |u_+>`.
+    """
+    u_trig = _stk_trigonal_basis_unitary()
+    s13 = math.sqrt(1.0 / 3.0)
+    s23 = math.sqrt(2.0 / 3.0)
+    w_trig_to_m = np.zeros((5, 5), dtype=np.complex128)
+    # col 0 (M=+2): +sqrt(2/3) x- (idx 2) + sqrt(1/3) u- (idx 4)
+    w_trig_to_m[2, 0] = +s23
+    w_trig_to_m[4, 0] = +s13
+    # col 1 (M=+1): +sqrt(1/3) x+ (idx 1) - sqrt(2/3) u+ (idx 3)
+    w_trig_to_m[1, 1] = +s13
+    w_trig_to_m[3, 1] = -s23
+    # col 2 (M= 0): +1 x0 (idx 0)
+    w_trig_to_m[0, 2] = 1.0
+    # col 3 (M=-1): +sqrt(1/3) x- (idx 2) - sqrt(2/3) u- (idx 4)
+    w_trig_to_m[2, 3] = +s13
+    w_trig_to_m[4, 3] = -s23
+    # col 4 (M=-2): -sqrt(2/3) x+ (idx 1) - sqrt(1/3) u+ (idx 3)
+    w_trig_to_m[1, 4] = -s23
+    w_trig_to_m[3, 4] = -s13
+    return u_trig @ w_trig_to_m
+
+
+def c3_spherical_tensor_cef_matrix(
+    bkq: Mapping[Any, complex | float],
+) -> np.ndarray:
+    r"""
+    Constructs the `5 x 5` Hermitian one-electron crystal-field matrix in the real cubic `d` basis
+    from general `C_3`-frame (`Z_{C_3} || [111]`, `X_{C_3} || [1, 1, -2]`) Wybourne spherical-tensor
+    parameters `B^k_q` (`k in {2, 4}`, `q in {0, +3, -3}`, or general `|q| <= k`):
+        `H_{CEF} = sum_{k, q} B^k_q C^{(k)}_q(Theta_{C_3}, Phi_{C_3})`,
+    enforcing Hermiticity `B^k_{-q} = (-1)^q (B^k_q)^*` (if only `q > 0` is given, `B^k_{-q}` is
+    populated automatically; if both `+q` and `-q` are given, non-Hermitian pairs raise `ValueError`).
+    Accepts keys such as `'B20'`, `'B40'`, `'B43'`, `'B4-3'`, `'B4_3'`, or `(k, q)` integer tuples.
+    """
+    parsed: Dict[Tuple[int, int], complex] = {}
+    for raw_k, raw_v in bkq.items():
+        if isinstance(raw_k, tuple) and len(raw_k) == 2:
+            k_i, q_i = int(raw_k[0]), int(raw_k[1])
+        else:
+            s = str(raw_k).strip().replace("_", "").replace("^", "")
+            if s.upper().startswith("B"):
+                s = s[1:]
+            if len(s) < 2 or not s[0].isdigit():
+                raise ValueError(
+                    f"Cannot parse C3 spherical-tensor key {raw_k!r}; expected e.g. 'B20', 'B40', 'B43', 'B4-3', or (k, q)."
+                )
+            k_i = int(s[0])
+            q_i = int(s[1:])
+        if k_i not in (2, 4) or abs(q_i) > k_i:
+            raise ValueError(f"Unsupported d-shell spherical-tensor rank/component (k={k_i}, q={q_i}); expected k in {{2, 4}}, |q| <= k.")
+        parsed[(k_i, q_i)] = complex(raw_v)
+
+    full_bkq: Dict[Tuple[int, int], complex] = {}
+    for (k_i, q_i), val in parsed.items():
+        if q_i == 0:
+            if abs(val.imag) > 1.0e-12:
+                raise ValueError(f"B^{k_i}_0 must be real for Hermitian H_CEF, got {val!r}.")
+            full_bkq[(k_i, 0)] = complex(val.real, 0.0)
+        else:
+            sign_q = -1.0 if (abs(q_i) & 1) else 1.0
+            conj_partner = sign_q * val.conjugate()
+            if (k_i, -q_i) in parsed:
+                if abs(parsed[(k_i, -q_i)] - conj_partner) > 1.0e-9 * max(1.0, abs(val)):
+                    raise ValueError(
+                        f"Non-Hermitian C3 B^{k_i}_{{+-{abs(q_i)}}}: B^{k_i}_{-q_i}={parsed[(k_i, -q_i)]!r} "
+                        f"!= (-1)^q (B^{k_i}_{q_i})^* = {conj_partner!r}."
+                    )
+                full_bkq[(k_i, q_i)] = val
+            else:
+                full_bkq[(k_i, q_i)] = val
+                full_bkq[(k_i, -q_i)] = conj_partner
+
+    m_vals = (2, 1, 0, -1, -2)
+    h_m = np.zeros((5, 5), dtype=np.complex128)
+    for (k_i, q_i), coeff in full_bkq.items():
+        if abs(coeff) <= 1.0e-15:
+            continue
+        for i1, m1 in enumerate(m_vals):
+            for i2, m2 in enumerate(m_vals):
+                if m1 - m2 == q_i:
+                    h_m[i1, i2] += coeff * gaunt_ckq(2, 2, m1, m2, k_i, q_i)
+
+    u_c3_sph = _c3_spherical_d_basis_unitary()
+    h_cub = u_c3_sph @ h_m @ u_c3_sph.conj().T
+    return 0.5 * (h_cub + h_cub.conj().T)
+
+
+@functools.lru_cache(maxsize=1)
+def _octahedral_group_5d_elements() -> Tuple[Tuple[str, np.ndarray], ...]:
+    """
+    Generates all 24 exact proper octahedral rotations `g in O`, returning `(class_name, R_5x5)`
+    in the real cubic `d`-orbital basis `{d_yz, d_zx, d_xy, d_{x^2-y^2}, d_{3z^2-r^2}}`, where
+    `class_name in {'E', '8C3', '3C2', '6C4', '6C2p'}`.
+    """
+    _, lx, ly, lz = _build_d_orbital_basis_and_L()
+
+    def _exp_l(l_mat: np.ndarray, angle: float) -> np.ndarray:
+        w, v = np.linalg.eigh(l_mat)
+        u = v @ np.diag(np.exp(-1j * angle * w)) @ v.conj().T
+        return np.real(u).astype(np.float64)
+
+    r4z_5 = _exp_l(lz, 0.5 * math.pi)
+    r4x_5 = _exp_l(lx, 0.5 * math.pi)
+    g4z_3 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    g4x_3 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+
+    elems: List[Tuple[np.ndarray, np.ndarray]] = [(np.eye(3), np.eye(5))]
+    queue = [(np.eye(3), np.eye(5))]
+    while queue:
+        g3, r5 = queue.pop(0)
+        for gen3, gen5 in ((g4z_3, r4z_5), (g4x_3, r4x_5)):
+            ng3 = gen3 @ g3
+            nr5 = gen5 @ r5
+            if not any(float(np.max(np.abs(ng3 - eg3))) < 1.0e-8 for eg3, _ in elems):
+                elems.append((ng3, nr5))
+                queue.append((ng3, nr5))
+
+    classified: List[Tuple[str, np.ndarray]] = []
+    for g3, r5 in elems:
+        tr = float(np.trace(g3))
+        if abs(tr - 3.0) < 1.0e-8:
+            cls_name = "E"
+        elif abs(tr) < 1.0e-8:
+            cls_name = "8C3"
+        elif abs(tr - 1.0) < 1.0e-8:
+            cls_name = "6C4"
+        else:
+            # tr == -1: distinguish 3C2 (diagonal axes) vs 6C2' (off-diagonal face axes)
+            off_norm = float(np.linalg.norm(g3 - np.diag(np.diag(g3))))
+            cls_name = "3C2" if off_norm < 1.0e-8 else "6C2p"
+        classified.append((cls_name, r5))
+    return tuple(classified)
+
+
+def _lift_orbital_unitary_to_fock(
+    u_orb: np.ndarray,
+    basis_states: Tuple[int, ...],
+    n_orb: int,
+) -> np.ndarray:
+    """
+    Lifts a single-particle `n_orb x n_orb` orbital matrix `u_orb` (acting identically on spin-up
+    and spin-down: `u_orb otimes I_2`) to the `N`-electron Fock space via block-sparse Slater
+    compound determinants.
+    """
+    dim = len(basis_states)
+    u_mat = np.asarray(u_orb, dtype=np.complex128)
+    out = np.zeros((dim, dim), dtype=np.complex128)
+
+    # Group basis states by (k_up, k_dn)
+    sectors: Dict[Tuple[int, int], List[Tuple[int, Tuple[int, ...], Tuple[int, ...], float]]] = {}
+    for idx, st in enumerate(basis_states):
+        up_orbs = tuple(o for o in range(n_orb) if (st & (1 << (2 * o))))
+        dn_orbs = tuple(o for o in range(n_orb) if (st & (1 << (2 * o + 1))))
+        swaps = sum(1 for od in dn_orbs for ou in up_orbs if od < ou)
+        ph = -1.0 if (swaps & 1) else 1.0
+        sectors.setdefault((len(up_orbs), len(dn_orbs)), []).append((idx, up_orbs, dn_orbs, ph))
+
+    def _compound_det_table(k: int) -> Tuple[Dict[Tuple[int, ...], int], np.ndarray]:
+        combs = list(combinations(range(n_orb), k))
+        c2i = {c: i for i, c in enumerate(combs)}
+        m = len(combs)
+        if k == 0:
+            return c2i, np.ones((1, 1), dtype=np.complex128)
+        tab = np.empty((m, m), dtype=np.complex128)
+        for i_r, cr in enumerate(combs):
+            sub_r = u_mat[cr, :]
+            for i_c, cc in enumerate(combs):
+                tab[i_r, i_c] = np.linalg.det(sub_r[:, cc])
+        return c2i, tab
+
+    comp_cache: Dict[int, Tuple[Dict[Tuple[int, ...], int], np.ndarray]] = {}
+    for (k_u, k_d), entries in sectors.items():
+        if k_u not in comp_cache:
+            comp_cache[k_u] = _compound_det_table(k_u)
+        if k_d not in comp_cache:
+            comp_cache[k_d] = _compound_det_table(k_d)
+        u2i, tab_u = comp_cache[k_u]
+        d2i, tab_d = comp_cache[k_d]
+        idxs = np.array([e[0] for e in entries], dtype=np.int64)
+        iu = np.array([u2i[e[1]] for e in entries], dtype=np.int64)
+        idn = np.array([d2i[e[2]] for e in entries], dtype=np.int64)
+        phs = np.array([e[3] for e in entries], dtype=np.float64)
+        block = (phs[:, None] * phs[None, :]) * tab_u[np.ix_(iu, iu)] * tab_d[np.ix_(idn, idn)]
+        out[np.ix_(idxs, idxs)] = block
+    return out
+
+
+@functools.lru_cache(maxsize=24)
+def _tm_fock_symmetry_analyzers(subshell: str, n_elec: int) -> Dict[str, Any]:
+    """
+    Precomputes and caches exact cubic `O_h` term projectors `P_{^{2S+1}Gamma}`, `S^2`, strong-field
+    `t_{2g}^k e_g^{N-k}` configuration masks, and the `C_3 || [111]` double-group rotation `U_{C_3}`
+    for `(subshell, n_elec)`.
+    """
+    n_o = 3 if subshell == "t2g" else 5
+    n_modes = 2 * n_o
+    basis_states = tuple(
+        sorted(
+            sum(1 << m for m in comb)
+            for comb in combinations(range(n_modes), n_elec)
+        )
+    )
+    dim = len(basis_states)
+
+    # 1. Many-body S_x, S_y, S_z, S^2
+    s_half = spin_matrices(0.5)
+    eye_o = np.eye(n_o, dtype=np.complex128)
+
+    def _lift1(mat_so: np.ndarray) -> np.ndarray:
+        out = np.zeros((dim, dim), dtype=np.complex128)
+        s2i = {st: i for i, st in enumerate(basis_states)}
+        nz = [
+            (p, q, complex(mat_so[p, q]))
+            for p in range(n_modes)
+            for q in range(n_modes)
+            if abs(mat_so[p, q]) > 1.0e-15
+        ]
+        for col, st in enumerate(basis_states):
+            for p, q, val in nz:
+                if not (st & (1 << q)):
+                    continue
+                s1, st1 = _fermion_annihilate_sign_and_state(st, q)
+                s2, st2 = _fermion_create_sign_and_state(st1, p)
+                if s2 != 0:
+                    out[s2i[st2], col] += (s1 * s2) * val
+        return out
+
+    sx = _lift1(np.kron(eye_o, s_half["Sx"]))
+    sy = _lift1(np.kron(eye_o, s_half["Sy"]))
+    sz = _lift1(np.kron(eye_o, s_half["Sz"]))
+    s2_op = np.real(0.5 * ((sx @ sx + sy @ sy + sz @ sz) + (sx @ sx + sy @ sy + sz @ sz).conj().T))
+
+    # Exact spin projectors P_S via Lagrange polynomial over allowed S values
+    max_two_s = min(n_elec, n_modes - n_elec)
+    two_s_list = list(range(n_elec & 1, max_two_s + 1, 2))
+    s_vals = [0.5 * ts for ts in two_s_list]
+    eye_d = np.eye(dim, dtype=np.float64)
+    spin_projs: Dict[int, np.ndarray] = {}
+    for ts, sv in zip(two_s_list, s_vals):
+        lam_s = sv * (sv + 1.0)
+        p_s = eye_d.copy()
+        for sv_other in s_vals:
+            if abs(sv_other - sv) < 1.0e-9:
+                continue
+            lam_o = sv_other * (sv_other + 1.0)
+            p_s = p_s @ ((s2_op - lam_o * eye_d) / (lam_s - lam_o))
+        if float(np.trace(p_s)) > 0.5:
+            spin_projs[ts + 1] = 0.5 * (p_s + p_s.T)  # key = multiplicity 2S + 1
+
+    # 2. Exact octahedral orbital irrep projectors P_Gamma (Gamma in A1, A2, E, T1, T2)
+    # Character table of O across ('E', '8C3', '3C2', '6C4', '6C2p'):
+    char_table_O: Dict[str, Tuple[int, Dict[str, float]]] = {
+        "A1": (1, {"E": 1.0, "8C3": 1.0, "3C2": 1.0, "6C4": 1.0, "6C2p": 1.0}),
+        "A2": (1, {"E": 1.0, "8C3": 1.0, "3C2": 1.0, "6C4": -1.0, "6C2p": -1.0}),
+        "E": (2, {"E": 2.0, "8C3": -1.0, "3C2": 2.0, "6C4": 0.0, "6C2p": 0.0}),
+        "T1": (3, {"E": 3.0, "8C3": 0.0, "3C2": -1.0, "6C4": 1.0, "6C2p": -1.0}),
+        "T2": (3, {"E": 3.0, "8C3": 0.0, "3C2": -1.0, "6C4": -1.0, "6C2p": 1.0}),
+    }
+    class_sums: Dict[str, np.ndarray] = {
+        c: np.zeros((dim, dim), dtype=np.float64) for c in ("E", "8C3", "3C2", "6C4", "6C2p")
+    }
+    for cls_name, r5 in _octahedral_group_5d_elements():
+        r_sub = r5[:n_o, :n_o]
+        u_fock = np.real(_lift_orbital_unitary_to_fock(r_sub, basis_states, n_o))
+        class_sums[cls_name] += u_fock
+
+    orb_projs: Dict[str, np.ndarray] = {}
+    for irrep_name, (d_ir, chars) in char_table_O.items():
+        p_g = np.zeros((dim, dim), dtype=np.float64)
+        for cls_name, ch_v in chars.items():
+            if ch_v != 0.0:
+                p_g += ch_v * class_sums[cls_name]
+        p_g *= float(d_ir) / 24.0
+        p_g = 0.5 * (p_g + p_g.T)
+        if float(np.trace(p_g)) > 0.5:
+            orb_projs[irrep_name] = p_g
+
+    cubic_term_projs: Dict[str, np.ndarray] = {}
+    for mult in sorted(spin_projs.keys(), reverse=True):
+        ps = spin_projs[mult]
+        for irrep_name in ("A1", "A2", "E", "T1", "T2"):
+            if irrep_name not in orb_projs:
+                continue
+            pt = ps @ orb_projs[irrep_name]
+            pt = 0.5 * (pt + pt.T)
+            if float(np.trace(pt)) > 0.5:
+                cubic_term_projs[f"{mult}{irrep_name}"] = pt
+
+    # 3. Exact C_3 || [111] double-group rotation U_{C_3} = U_orb(C_3^{[111]}) * exp(-i * 2pi/3 * S_{[111]})
+    # Using exact 3D space rotation U_orb_5x5[:n_o, :n_o] avoids TP-projection sign inversion on 3-orbital t2g!
+    _, lx5, ly5, lz5 = _build_d_orbital_basis_and_L()
+    l111_5 = (lx5 + ly5 + lz5) / math.sqrt(3.0)
+    w_l5, v_l5 = np.linalg.eigh(l111_5)
+    u_c3_orb5 = v_l5 @ np.diag(np.exp(-1j * (2.0 * math.pi / 3.0) * w_l5)) @ v_l5.conj().T
+    u_c3_orb_fock = _lift_orbital_unitary_to_fock(u_c3_orb5[:n_o, :n_o], basis_states, n_o)
+
+    s111 = (sx + sy + sz) / math.sqrt(3.0)
+    w_s, v_s = np.linalg.eigh(s111)
+    u_c3_spin_fock = v_s @ np.diag(np.exp(-1j * (2.0 * math.pi / 3.0) * w_s)) @ v_s.conj().T
+    u_c3_full = u_c3_orb_fock @ u_c3_spin_fock
+
+    # 4. Strong-field t2g^k eg^(N-k) configuration masks
+    config_masks: Dict[str, np.ndarray] = {}
+    if n_o == 5:
+        t2g_counts = np.array([(st & 0b111111).bit_count() for st in basis_states], dtype=np.int64)
+        for k_t2g in sorted(set(int(x) for x in t2g_counts), reverse=True):
+            k_eg = n_elec - k_t2g
+            config_masks[f"t2g^{k_t2g} e_g^{k_eg}"] = (t2g_counts == k_t2g)
+    else:
+        config_masks[f"t2g^{n_elec}"] = np.ones(dim, dtype=bool)
+
+    return {
+        "S2": s2_op,
+        "cubic_term_projs": cubic_term_projs,
+        "u_c3": u_c3_full,
+        "u_c3_sq": u_c3_full @ u_c3_full,
+        "is_kramers": bool(n_elec & 1),
+        "config_masks": config_masks,
+    }
+
+
 class TransitionMetalIonCEF:
     """
     Exact second-quantized Fock-space single-ion solver for `t2g^n` (`1 <= n <= 5`, 6 spin-orbitals)
     and full 5-orbital `d^n` (`1 <= n <= 9`, 10 spin-orbitals, `dim <= 252`).
 
-    Spin-orbital indexing: `mode(orb, spin) = 2 * orb + spin`, where `spin = 0 (up), 1 (down)`.
+    Spin-orbital indexing: `mode(orb, spin) = 2 * orb + spin`, where `spin = 0 (up), 1 (down)`
+    and `orb` indexes `{d_yz, d_zx, d_xy[, d_{x^2-y^2}, d_{3z^2-r^2}]}`.
+
+    Trigonal crystal-field conventions (`C_3 || [111]`):
+      - `trigonal_meV` (`crystal_field['trigonal']` / `Delta_trig`): legacy intra-`t_{2g}`-only
+        splitting `(Delta_trig / 3) sum_{a != b in t2g} |a><b|` (`E(a_1) - E(e) = Delta_trig`),
+        equivalent to Sugano-Tanabe-Kamimura `v = Delta_trig` with `v' = 0` (no `t_{2g}`-`e_g` mixing).
+      - `trigonal_v_meV`, `trigonal_v_prime_meV` (`crystal_field['trigonal_v']`, `trigonal_v_prime`):
+        full 5-orbital Sugano-Tanabe-Kamimura (1970, Ch. 7) trigonal field along `C_3 || [111]`,
+        where `<t2 x_0 | V | t2 x_0> = +(2/3) v`, `<t2 x_+- | V | t2 x_+-> = -(1/3) v`, and
+        `<t2 x_+- | V | e u_+-> = v'` (`t_{2g}(e)` - `e_g(e)` mixing required for `d^3` `^4A_2` ZFS).
+      - `c3_bkq_meV` (`crystal_field['Bkq_c3']` / `trigonal_Bkq`): general `C_3`-frame Wybourne
+        spherical-tensor parameters `B^k_q` (`k = 2, 4`, `q = 0, +-3`) quantized along `Z_{C_3} || [111]`.
     """
 
     def __init__(
@@ -815,6 +1312,9 @@ class TransitionMetalIonCEF:
         *,
         ten_Dq_meV: float = 0.0,
         trigonal_meV: float = 0.0,
+        trigonal_v_meV: float | None = None,
+        trigonal_v_prime_meV: float | None = None,
+        c3_bkq_meV: Mapping[Any, complex | float] | None = None,
         tetragonal_t2g_meV: float = 0.0,
         tetragonal_eg_meV: float = 0.0,
         orthorhombic_meV: float = 0.0,
@@ -825,8 +1325,11 @@ class TransitionMetalIonCEF:
         J_hund_meV: float = 0.0,
         slater_F2_meV: float | None = None,
         slater_F4_meV: float | None = None,
+        racah_B_meV: float | None = None,
+        racah_C_meV: float | None = None,
         f4_over_f2: float = 0.625,
         g_spin: float = 2.0,
+        orbital_reduction_k: float = 1.0,
     ) -> None:
         subshell, n_elec = self._parse_shell(shell)
         self.shell_label = str(shell)
@@ -835,6 +1338,51 @@ class TransitionMetalIonCEF:
         self.n_modes = 2 * self.n_orb
         self.n_elec = n_elec
         self.g_spin = float(g_spin)
+        self.orbital_reduction_k = float(orbital_reduction_k)
+        if self.orbital_reduction_k < 0.0:
+            raise ValueError(f"orbital_reduction_k must be non-negative, got {orbital_reduction_k}.")
+        self.ten_Dq_meV = float(ten_Dq_meV)
+        self.legacy_trigonal_meV = float(trigonal_meV)
+
+        if trigonal_meV != 0.0 and (trigonal_v_meV is not None or trigonal_v_prime_meV is not None):
+            raise ValueError(
+                "Cannot specify legacy intra-t2g 'trigonal' ('Delta_trig') simultaneously with "
+                "Sugano-Tanabe-Kamimura 'trigonal_v' / 'trigonal_v_prime'; use 'trigonal_v' (which "
+                "equals 'trigonal' when 'trigonal_v_prime' == 0) and 'trigonal_v_prime'."
+            )
+
+        self.trigonal_v_meV = (
+            float(trigonal_v_meV) if trigonal_v_meV is not None else float(trigonal_meV)
+        )
+        self.trigonal_v_prime_meV = (
+            float(trigonal_v_prime_meV) if trigonal_v_prime_meV is not None else 0.0
+        )
+        self.used_stk_trigonal = (trigonal_v_meV is not None) or (trigonal_v_prime_meV is not None)
+        self.c3_bkq_meV: Dict[str, complex] | None = (
+            {str(k): complex(v) for k, v in c3_bkq_meV.items()} if c3_bkq_meV else None
+        )
+
+        if (racah_B_meV is not None or racah_C_meV is not None) and (
+            slater_F2_meV is not None or slater_F4_meV is not None
+        ):
+            raise ValueError(
+                "Cannot specify Racah parameters ('racah_B', 'racah_C') simultaneously with Slater "
+                "integrals ('F2', 'F4'); provide either ('racah_B', 'racah_C') or ('F2', 'F4')."
+            )
+        if (racah_B_meV is None) != (racah_C_meV is None):
+            raise ValueError(
+                "Both 'racah_B' and 'racah_C' must be supplied together when using Racah electrostatic input."
+            )
+        if subshell == "t2g" and (
+            racah_B_meV is not None
+            or racah_C_meV is not None
+            or slater_F2_meV is not None
+            or slater_F4_meV is not None
+        ):
+            raise ValueError(
+                "Racah ('racah_B', 'racah_C') and 5-orbital Slater ('F2', 'F4') inputs require a full "
+                "5-orbital 'd1'..'d9' shell (got 3-orbital 't2g' shell, which uses Kanamori 'U', 'J_hund')."
+            )
 
         # Build canonical Fock sector basis (sorted bitmasks with popcount == n_elec)
         basis_states: List[int] = []
@@ -865,14 +1413,25 @@ class TransitionMetalIonCEF:
             for a in (3, 4):
                 h_orb[a, a] += 0.6 * dq10
 
-        if trigonal_meV != 0.0:
-            # [111] trigonal field on t2g {yz, zx, xy}: (Delta_trig / 3) * sum_{a != b} |a><b|
-            # Splits 1-electron E(a_1g) - E(e_g^pi) = Delta_trig.
+        if self.used_stk_trigonal:
+            h_orb = h_orb + stk_trigonal_cef_matrix(
+                self.trigonal_v_meV,
+                self.trigonal_v_prime_meV,
+                n_orb=n_o,
+            )
+        elif trigonal_meV != 0.0:
+            # Legacy intra-t2g [111] trigonal field on {yz, zx, xy}: (Delta_trig / 3) * sum_{a != b} |a><b|
+            # Splits 1-electron E(a_1g) - E(e_g^pi) = Delta_trig (equivalent to STK v = Delta_trig, v' = 0).
             dt = float(trigonal_meV) / 3.0
             for a in range(3):
                 for b in range(3):
                     if a != b:
                         h_orb[a, b] += dt
+
+        if c3_bkq_meV:
+            if n_o != 5:
+                raise ValueError("C3 spherical-tensor crystal field 'Bkq_c3' requires a 5-orbital 'd' shell.")
+            h_orb = h_orb + c3_spherical_tensor_cef_matrix(c3_bkq_meV)
 
         if tetragonal_t2g_meV != 0.0:
             # Tetragonal [001] splitting inside t2g: E(xy) - E(yz, zx) = tetragonal_t2g_meV
@@ -911,11 +1470,11 @@ class TransitionMetalIonCEF:
         self.U_meV = float(U_meV)
         self.J_hund_meV = float(J_hund_meV)
 
-        # Build 1-body spin-orbital matrix h_1body (2*n_orb x 2*n_orb)
+        # Build 1-body spin-orbital matrix h_1body (2*n_orb x 2*n_orb), scaling L by orbital_reduction_k (F5)
         s_half = spin_matrices(0.5)
         h1_so = np.kron(self.h_cef_1body_meV, np.eye(2, dtype=np.complex128))
-        if self.soc_meV != 0.0:
-            h1_so = h1_so + self.soc_meV * (
+        if self.soc_meV != 0.0 and self.orbital_reduction_k != 0.0:
+            h1_so = h1_so + (self.orbital_reduction_k * self.soc_meV) * (
                 np.kron(self.l1_x, s_half["Sx"])
                 + np.kron(self.l1_y, s_half["Sy"])
                 + np.kron(self.l1_z, s_half["Sz"])
@@ -923,19 +1482,39 @@ class TransitionMetalIonCEF:
         self.h1_spin_orbital_meV = 0.5 * (h1_so + h1_so.conj().T)
 
         # Build 2-body Coulomb tensor V[a, b, c, d]
+        self.coulomb_parametrization: str
         if subshell == "t2g":
+            self.coulomb_parametrization = "kanamori_t2g"
+            self.slater_F0_meV = 0.0
+            self.slater_F2_meV = 0.0
+            self.slater_F4_meV = 0.0
+            self.racah_B_meV = 0.0
+            self.racah_C_meV = 0.0
             self.v2_orb_meV = _kanamori_t2g_integrals(self.U_meV, self.J_hund_meV)
         else:
-            if slater_F2_meV is not None or slater_F4_meV is not None:
+            if racah_B_meV is not None and racah_C_meV is not None:
+                self.coulomb_parametrization = "racah_BC"
+                f2, f4 = racah_bc_to_slater_f2_f4(racah_B_meV, racah_C_meV)
+                b_eff, c_eff = float(racah_B_meV), float(racah_C_meV)
+            elif slater_F2_meV is not None or slater_F4_meV is not None:
+                self.coulomb_parametrization = "slater_F2_F4"
                 f2 = float(slater_F2_meV or 0.0)
                 f4 = float(slater_F4_meV if slater_F4_meV is not None else f4_over_f2 * f2)
+                b_eff, c_eff = slater_f2_f4_to_racah_bc(f2, f4)
             else:
+                self.coulomb_parametrization = "hund_JH_ratio"
                 # Standard atomic d-shell relation: J_H = (F^2 + F^4) / 14, F^4 / F^2 = f4_over_f2
                 f2 = 14.0 * self.J_hund_meV / (1.0 + float(f4_over_f2))
                 f4 = float(f4_over_f2) * f2
+                b_eff, c_eff = slater_f2_f4_to_racah_bc(f2, f4)
             # Set F^0 = U - (4/49)(F^2 + F^4) so intra-orbital repulsion V[a, a, a, a] == U_meV
             # identically for all 5 real cubic d orbitals {yz, zx, xy, x^2-y^2, 3z^2-r^2}.
             f0 = self.U_meV - (4.0 / 49.0) * (f2 + f4)
+            self.slater_F0_meV = float(f0)
+            self.slater_F2_meV = float(f2)
+            self.slater_F4_meV = float(f4)
+            self.racah_B_meV = float(b_eff)
+            self.racah_C_meV = float(c_eff)
             self.v2_orb_meV = _slater_condon_real_d_integrals(f0, f2, f4)
 
         # Lift 1-body operators (L, S, M = L + g_s S) and H_ion to the N-electron Fock space
@@ -947,9 +1526,9 @@ class TransitionMetalIonCEF:
         self.Sx = self._lift_one_body(np.kron(eye_o, s_half["Sx"]))
         self.Sy = self._lift_one_body(np.kron(eye_o, s_half["Sy"]))
         self.Sz = self._lift_one_body(np.kron(eye_o, s_half["Sz"]))
-        self.Mx = self.Lx + self.g_spin * self.Sx
-        self.My = self.Ly + self.g_spin * self.Sy
-        self.Mz = self.Lz + self.g_spin * self.Sz
+        self.Mx = self.orbital_reduction_k * self.Lx + self.g_spin * self.Sx
+        self.My = self.orbital_reduction_k * self.Ly + self.g_spin * self.Sy
+        self.Mz = self.orbital_reduction_k * self.Lz + self.g_spin * self.Sz
         self.u_time_reversal = self._build_many_body_time_reversal()
 
         h_many = self._lift_one_body(self.h1_spin_orbital_meV)
@@ -1158,11 +1737,16 @@ class SingleIonSpec:
     U: float = 0.0
     J_hund: float = 0.0
     g_spin: float = 2.0
+    orbital_reduction_k: float = 1.0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SingleIonSpec":
         unit = str(data.get("energy_unit", data.get("unit", "meV")))
         cf = dict(data.get("crystal_field", {}) or {})
+        k_orb = data.get(
+            "orbital_reduction_k",
+            data.get("k_orbital", cf.get("orbital_reduction_k", cf.get("k_orbital", 1.0))),
+        )
         return cls(
             shell=str(data["shell"]),
             energy_unit=unit,
@@ -1171,7 +1755,39 @@ class SingleIonSpec:
             U=float(data.get("U", 0.0)),
             J_hund=float(data.get("J_hund", data.get("hund", 0.0))),
             g_spin=float(data.get("g_spin", 2.0)),
+            orbital_reduction_k=float(k_orb),
         )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "shell": self.shell,
+            "energy_unit": self.energy_unit,
+            "crystal_field": dict(self.crystal_field),
+            "soc": self.soc,
+            "U": self.U,
+            "J_hund": self.J_hund,
+            "g_spin": self.g_spin,
+            "orbital_reduction_k": self.orbital_reduction_k,
+        }
+
+    def analyze(self) -> Dict[str, Any]:
+        """Builds and audits the single-ion Hamiltonian conventions, 1-body CEF matrix, and assumption checklist."""
+        res = solve_single_ion(self)
+        return {
+            "spec": self.to_dict(),
+            "ion_kind": res.ion_kind,
+            "hilbert_space_dim": res.dim,
+            "hamiltonian_preview": res.hamiltonian_preview,
+            "assumption_checklist": res.assumption_checklist,
+            "conventions": res.cef_conventions(),
+        }
+
+    @property
+    def hamiltonian_preview(self) -> str:
+        return solve_single_ion(self).hamiltonian_preview
+
+    def assumption_checklist(self) -> List[Dict[str, Any]]:
+        return solve_single_ion(self).assumption_checklist
 
 
 @dataclass
@@ -1194,23 +1810,354 @@ class SingleIonResult:
     def ground_degeneracy(self, tol_meV: float = 1.0e-6) -> int:
         return int(np.sum((self.energies_meV - self.energies_meV[0]) <= float(tol_meV)))
 
+    def one_body_cef_matrix(self, unit: str | None = None) -> np.ndarray:
+        """
+        Returns the `n_orb x n_orb` (`5 x 5` for `d^n`, `3 x 3` for `t2g^n`) one-body crystal-field
+        matrix in the real cubic `d`-orbital basis `{d_yz, d_zx, d_xy[, d_{x^2-y^2}, d_{3z^2-r^2}]}`,
+        converted to `unit` (defaults to `self.spec.energy_unit`).
+        """
+        if not isinstance(self.model, TransitionMetalIonCEF):
+            raise ValueError("one_body_cef_matrix applies to transition-metal Fock-space ions ('d^n' / 't2g^n').")
+        dst_unit = self.spec.energy_unit if unit is None else str(unit)
+        scale = convert_energy(1.0, "meV", dst_unit)
+        mat = self.model.h_cef_1body_meV * scale
+        if float(np.max(np.abs(np.imag(mat)))) < 1.0e-12:
+            return np.real(mat).astype(np.float64)
+        return mat
+
+    def cef_conventions(self) -> Dict[str, Any]:
+        """Returns explicit coordinate-axis, Slater/Racah, and Sugano-Tanabe-Kamimura sign conventions."""
+        u = self.spec.energy_unit
+        scale = convert_energy(1.0, "meV", u)
+        if not isinstance(self.model, TransitionMetalIonCEF):
+            mod4f = self.model
+            return {
+                "ion_kind": self.ion_kind,
+                "shell": self.spec.shell,
+                "energy_unit": u,
+                "J": mod4f.J,
+                "L": mod4f.L,
+                "S": mod4f.S,
+                "g_J": mod4f.g_J,
+            }
+        mod = self.model
+        orb_names = list(D_ORBITAL_NAMES[: mod.n_orb])
+        out: Dict[str, Any] = {
+            "ion_kind": self.ion_kind,
+            "shell": self.spec.shell,
+            "subshell": mod.subshell,
+            "energy_unit": u,
+            "orbital_basis": orb_names,
+            "one_body_cef_matrix": self.one_body_cef_matrix(unit=u).tolist(),
+            "c3_trigonal_frame": {
+                "Z_c3_cubic": [1.0 / math.sqrt(3.0), 1.0 / math.sqrt(3.0), 1.0 / math.sqrt(3.0)],
+                "X_c3_cubic": [1.0 / math.sqrt(6.0), 1.0 / math.sqrt(6.0), -2.0 / math.sqrt(6.0)],
+                "Y_c3_cubic": [-1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0), 0.0],
+                "c3_to_cubic_matrix": TRIGONAL_C3_TO_CUBIC_MATRIX.tolist(),
+                "stk_sign_convention": (
+                    "<t2 x_0 | V_trig | t2 x_0> = +(2/3) v, <t2 x_+- | V_trig | t2 x_+-> = -(1/3) v "
+                    "(so E(a_1) - E(e) = +v, matching legacy 'trigonal' when v' = 0), "
+                    "<t2 x_+- | V_trig | e u_+-> = v' (Sugano-Tanabe-Kamimura 1970 Ch. 7). "
+                    "For d^3 (Cr^3+ in ruby, zeta > 0): v > 0 places ^2E(Ebar = R_1) below ^2E(2Abar = R_2), "
+                    "and v' > 0 places ^4A_2(2Abar, +-3/2) below ^4A_2(Ebar, +-1/2) (2D < 0)."
+                ),
+                "legacy_trigonal_note": (
+                    "crystal_field['trigonal'] ('Delta_trig') acts strictly inside the 3-orbital t2g block "
+                    "(equivalent to STK v = trigonal with v' = 0, omitting t2g-eg mixing)."
+                ),
+            },
+        }
+        if mod.subshell == "d":
+            out["slater_racah_convention"] = {
+                "parametrization": mod.coulomb_parametrization,
+                "slater_definition": (
+                    "Unnormalized Condon-Shortley radial integrals F^k (k = 0, 2, 4), NOT reduced F_k "
+                    "(F^2 = 49 F_2, F^4 = 441 F_4)."
+                ),
+                "conversion_formula": "F^2 = 49 * B + 7 * C, F^4 = (63 / 5) * C = 12.6 * C",
+                f"F2_{u}": mod.slater_F2_meV * scale,
+                f"F4_{u}": mod.slater_F4_meV * scale,
+                f"racah_B_{u}": mod.racah_B_meV * scale,
+                f"racah_C_{u}": mod.racah_C_meV * scale,
+                "F2_meV": mod.slater_F2_meV,
+                "F4_meV": mod.slater_F4_meV,
+                "racah_B_meV": mod.racah_B_meV,
+                "racah_C_meV": mod.racah_C_meV,
+            }
+        return out
+
+    @property
+    def hamiltonian_preview(self) -> str:
+        u = self.spec.energy_unit
+        scale = convert_energy(1.0, "meV", u)
+        if not isinstance(self.model, TransitionMetalIonCEF):
+            return (
+                f"H_CEF({self.spec.shell}, 4f J={self.model.J:g}, dim={self.dim}, unit={u})"
+            )
+        mod = self.model
+        parts = [
+            f"H_ion({self.spec.shell} [{mod.subshell}^{mod.n_elec}], dim={self.dim}, unit={u}) = H_CEF + zeta (L . S) + H_ee"
+        ]
+        cef_terms = []
+        if mod.n_orb == 5 and abs(mod.ten_Dq_meV) > 1.0e-15:
+            cef_terms.append(f"10Dq={mod.ten_Dq_meV * scale:.4g} {u}")
+        if mod.used_stk_trigonal or abs(mod.trigonal_v_meV) > 1.0e-15 or abs(mod.trigonal_v_prime_meV) > 1.0e-15:
+            if mod.used_stk_trigonal:
+                cef_terms.append(
+                    f"STK_trig(v={mod.trigonal_v_meV * scale:+.4g}, v'={mod.trigonal_v_prime_meV * scale:+.4g} {u}; C3||[111])"
+                )
+            else:
+                cef_terms.append(
+                    f"trigonal_t2g_only(Delta_trig={mod.legacy_trigonal_meV * scale:+.4g} {u} [v'=0])"
+                )
+        if mod.c3_bkq_meV:
+            cef_terms.append(f"Bkq_c3={list(mod.c3_bkq_meV.keys())}")
+        cef_terms.append(f"zeta={mod.soc_meV * scale:.4g} {u}")
+        parts.append("[" + ", ".join(cef_terms) + "]")
+        if mod.subshell == "d":
+            parts.append(
+                f"Slater F^k (unnormalized F^k, NOT reduced F_k; F^2 = 49*B + 7*C, F^4 = 63*C/5): "
+                f"B={mod.racah_B_meV * scale:.4g}, C={mod.racah_C_meV * scale:.4g} {u} "
+                f"-> F^2={mod.slater_F2_meV * scale:.6g} {u} ({mod.slater_F2_meV:.4f} meV), "
+                f"F^4={mod.slater_F4_meV * scale:.6g} {u} ({mod.slater_F4_meV:.4f} meV)"
+            )
+        else:
+            parts.append(
+                f"Kanamori t2g: U={mod.U_meV * scale:.4g} {u}, J_H={mod.J_hund_meV * scale:.4g} {u}"
+            )
+        return " | ".join(parts)
+
+    @property
+    def assumption_checklist(self) -> List[Dict[str, Any]]:
+        u = self.spec.energy_unit
+        scale = convert_energy(1.0, "meV", u)
+        cf = self.spec.crystal_field or {}
+        items: List[Dict[str, Any]] = []
+        if not isinstance(self.model, TransitionMetalIonCEF):
+            items.append(
+                {
+                    "parameter": "4f Stevens operator convention",
+                    "resolved_value": f"shell={self.spec.shell}, J={self.model.J:g}, g_J={self.model.g_J:.6f}",
+                    "explicitly_specified": True,
+                    "confirm_if_ambiguous": "Confirm Hutchings (1964) O_k^q normalization vs Wybourne B^k_q spherical tensors.",
+                }
+            )
+            return items
+
+        mod = self.model
+        if mod.subshell == "d":
+            items.append(
+                {
+                    "parameter": "Slater integrals F^k vs reduced F_k & Racah (B, C) conversion",
+                    "resolved_value": (
+                        f"Convention: unnormalized Condon-Shortley F^k (NOT F_k; F^2 = 49 F_2, F^4 = 441 F_4); "
+                        f"formula: F^2 = 49*B + 7*C, F^4 = (63/5)*C; "
+                        f"values ({mod.coulomb_parametrization}): B = {mod.racah_B_meV * scale:.6g} {u}, "
+                        f"C = {mod.racah_C_meV * scale:.6g} {u} <=> "
+                        f"F^2 = {mod.slater_F2_meV * scale:.6g} {u} ({mod.slater_F2_meV:.6g} meV), "
+                        f"F^4 = {mod.slater_F4_meV * scale:.6g} {u} ({mod.slater_F4_meV:.6g} meV)"
+                    ),
+                    "explicitly_specified": bool(
+                        {"racah_B", "racah_C", "F2", "F4"} & set(cf.keys()) or abs(self.spec.J_hund) > 0.0
+                    ),
+                    "confirm_if_ambiguous": (
+                        "Verify input uses unnormalized F^k (or racah_B/racah_C) rather than Condon-Shortley "
+                        "reduced F_2 = F^2/49, F_4 = F^4/441."
+                    ),
+                }
+            )
+
+        items.append(
+            {
+                "parameter": "Trigonal crystal-field parameterization (STK v, v' vs intra-t2g 'trigonal')",
+                "resolved_value": (
+                    f"C_3 || [111]; v = {mod.trigonal_v_meV * scale:+.6g} {u}, "
+                    f"v' = {mod.trigonal_v_prime_meV * scale:+.6g} {u} "
+                    f"({'Sugano-Tanabe-Kamimura 5-orbital (v, v_prime)' if mod.used_stk_trigonal else 'legacy intra-t2g-only trigonal (v_prime = 0)'}); "
+                    "STK matrix elements: <t2 x_0|V|t2 x_0> = +(2/3)v, <t2 x_+-|V|t2 x_+-> = -(1/3)v, "
+                    "<t2 x_+-|V|e u_+-> = v'. For d^3 (Cr^3+, zeta > 0), v > 0 puts ^2E(Ebar = R_1) below "
+                    "^2E(2Abar = R_2) and v' > 0 yields 2D(^4A_2) < 0 (+-3/2 = 2Abar below +-1/2 = Ebar)."
+                ),
+                "explicitly_specified": bool(
+                    {"trigonal", "Delta_trig", "trigonal_v", "trigonal_v_prime", "Bkq_c3", "trigonal_Bkq"}
+                    & set(cf.keys())
+                ),
+                "confirm_if_ambiguous": (
+                    "Note that crystal_field['trigonal'] acts ONLY within t2g (v' = 0) and underestimates "
+                    "d^3 ^4A_2 zero-field splitting by ~16x; pass 'trigonal_v' and 'trigonal_v_prime' for "
+                    "t2g-eg trigonal mixing."
+                ),
+            }
+        )
+        items.append(
+            {
+                "parameter": "Orbital reduction factor k (covalency scaling on L in SOC & Zeeman)",
+                "resolved_value": f"k = {mod.orbital_reduction_k:.6g} (H_SO = k * zeta * L.S, mu = -mu_B * (k * L + g_s * S))",
+                "explicitly_specified": abs(mod.orbital_reduction_k - 1.0) > 1.0e-12,
+                "confirm_if_ambiguous": "Set orbital_reduction_k < 1 to model covalent orbital angular momentum quenching.",
+            }
+        )
+        return items
+
     def level_table(self, tol_meV: float = 1.0e-5) -> List[Dict[str, Any]]:
-        """Groups exact eigenvalues into degenerate multiplets with energies in `meV` and `K`."""
+        """
+        Groups exact eigenvalues into degenerate multiplets with energies in `meV`, `K`, and `cm^-1`,
+        annotating each multiplet with total spin `S` (from `<S^2>`), octahedral `O_h` parent term
+        projection weights (`^{2S+1}Gamma`), strong-field `t_{2g}^k e_g^{N-k}` configuration weights,
+        and `C_3` (`[111]`) double-group irrep labels (`Ebar`, `2Abar`, `A`, `E`, etc.).
+        """
         levels: List[Dict[str, Any]] = []
         if self.dim == 0:
             return levels
+
+        tm_sym: Dict[str, Any] | None = None
+        c3_commutes_globally = False
+        if isinstance(self.model, TransitionMetalIonCEF):
+            tm_sym = _tm_fock_symmetry_analyzers(self.model.subshell, self.model.n_elec)
+            u_c3 = tm_sym["u_c3"]
+            h_norm = max(1.0, float(np.linalg.norm(self.model.H_ion_meV)))
+            comm_err = float(np.linalg.norm(self.model.H_ion_meV @ u_c3 - u_c3 @ self.model.H_ion_meV)) / h_norm
+            c3_commutes_globally = comm_err <= 1.0e-8
+
         start = 0
         for idx in range(1, self.dim + 1):
             if idx == self.dim or (self.energies_meV[idx] - self.energies_meV[start]) > tol_meV:
+                deg = int(idx - start)
                 e_mean = float(np.mean(self.energies_meV[start:idx]))
-                levels.append(
-                    {
-                        "multiplet_index": len(levels),
-                        "degeneracy": int(idx - start),
-                        "energy_meV": e_mean,
-                        "energy_K": e_mean * MEV_TO_K,
-                    }
-                )
+                row: Dict[str, Any] = {
+                    "multiplet_index": len(levels),
+                    "state_indices": list(range(start, idx)),
+                    "degeneracy": deg,
+                    "energy_meV": e_mean,
+                    "energy_K": e_mean * MEV_TO_K,
+                    "energy_cm_inv": e_mean * MEV_TO_INV_CM,
+                }
+                if tm_sym is not None:
+                    v_sub = self.eigenvectors[:, start:idx]  # shape (D, deg)
+                    s2_mat = tm_sym["S2"]
+                    s2_exp = float(np.real(np.trace(v_sub.conj().T @ (s2_mat @ v_sub)))) / float(deg)
+                    s2_exp = max(0.0, s2_exp)
+                    s_val = 0.5 * (math.sqrt(1.0 + 4.0 * s2_exp) - 1.0)
+                    row["spin_S"] = round(s_val, 6)
+                    row["spin_S2_expectation"] = s2_exp
+
+                    # Strong-field t2g^k eg^(N-k) configuration weights
+                    prob_per_basis = np.sum(np.abs(v_sub) ** 2, axis=1) / float(deg)
+                    cfg_w: Dict[str, float] = {}
+                    for cfg_lbl, mask in tm_sym["config_masks"].items():
+                        w_cfg = float(np.sum(prob_per_basis[mask]))
+                        if w_cfg > 1.0e-6:
+                            cfg_w[cfg_lbl] = round(w_cfg, 6)
+                    row["config_weights"] = cfg_w
+
+                    # Cubic O_h parent term weights ^{2S+1}Gamma
+                    cub_w: Dict[str, float] = {}
+                    best_term = ""
+                    best_term_w = -1.0
+                    for term_lbl, p_term in tm_sym["cubic_term_projs"].items():
+                        pv = p_term @ v_sub
+                        wt = float(np.real(np.sum(np.conj(v_sub) * pv))) / float(deg)
+                        wt = max(0.0, wt)
+                        if wt > best_term_w:
+                            best_term_w = wt
+                            best_term = term_lbl
+                        if wt >= 1.0e-4:
+                            cub_w[term_lbl] = round(wt, 6)
+                    row["cubic_parent"] = best_term
+                    row["cubic_parent_weights"] = dict(
+                        sorted(cub_w.items(), key=lambda kv: kv[1], reverse=True)
+                    )
+
+                    # C_3 || [111] double-group irrep classification
+                    u_c3 = tm_sym["u_c3"]
+                    u_c3_sq = tm_sym["u_c3_sq"]
+                    c3_sub = v_sub.conj().T @ (u_c3 @ v_sub)
+                    c3_sq_sub = v_sub.conj().T @ (u_c3_sq @ v_sub)
+                    closure = float(np.linalg.norm(c3_sub) ** 2) / float(deg)
+                    c3_preserved = bool(c3_commutes_globally and abs(closure - 1.0) <= 1.0e-4)
+                    row["c3_symmetry_preserved"] = c3_preserved
+
+                    tr1 = complex(np.trace(c3_sub)) / float(deg)
+                    tr2 = complex(np.trace(c3_sq_sub)) / float(deg)
+                    if tm_sym["is_kramers"]:
+                        # Spinor double group of C_3 (U^3 = -I):
+                        #   Gamma_4: lam = exp(-i pi/3), Gamma_5: lam = exp(+i pi/3) -> Kramers pair Ebar
+                        #   Gamma_6: lam = -1                                       -> Kramers pair 2Abar
+                        lam_g4 = complex(0.5, -0.5 * math.sqrt(3.0))
+                        lam_g5 = complex(0.5, +0.5 * math.sqrt(3.0))
+                        lam_g6 = complex(-1.0, 0.0)
+                        w_g4 = max(0.0, float((1.0 + tr1 / lam_g4 + tr2 / (lam_g4 * lam_g4)).real) / 3.0)
+                        w_g5 = max(0.0, float((1.0 + tr1 / lam_g5 + tr2 / (lam_g5 * lam_g5)).real) / 3.0)
+                        w_g6 = max(0.0, float((1.0 + tr1 / lam_g6 + tr2 / (lam_g6 * lam_g6)).real) / 3.0)
+                        w_ebar = min(1.0, w_g4 + w_g5)
+                        w_2abar = min(1.0, w_g6)
+                        row["c3_irrep_weights"] = {
+                            "Ebar": round(w_ebar, 6),
+                            "2Abar": round(w_2abar, 6),
+                        }
+                        if not c3_preserved:
+                            c3_lbl = "mixed_C3_broken"
+                        elif deg == 1:
+                            if w_g6 > 0.9:
+                                c3_lbl = "Abar"
+                            elif w_g4 >= w_g5:
+                                c3_lbl = "Ebar(+1/2)"
+                            else:
+                                c3_lbl = "Ebar(-1/2)"
+                        else:
+                            n_eb = int(round(0.5 * deg * w_ebar))
+                            n_2a = int(round(0.5 * deg * w_2abar))
+                            if 2 * (n_eb + n_2a) == deg and (n_eb > 0 or n_2a > 0):
+                                parts_c3 = []
+                                if n_eb > 0:
+                                    parts_c3.append("Ebar" if n_eb == 1 else f"{n_eb}Ebar")
+                                if n_2a > 0:
+                                    parts_c3.append("2Abar" if n_2a == 1 else f"{n_2a}(2Abar)")
+                                c3_lbl = " + ".join(parts_c3)
+                            else:
+                                c3_lbl = "Ebar" if w_ebar >= w_2abar else "2Abar"
+                        row["c3_irrep"] = c3_lbl
+                    else:
+                        # Single-valued irreps of C_3 (U^3 = +I): A (lam = +1), E (lam = exp(+-i 2pi/3))
+                        lam_a = complex(1.0, 0.0)
+                        lam_ep = complex(-0.5, -0.5 * math.sqrt(3.0))
+                        lam_em = complex(-0.5, +0.5 * math.sqrt(3.0))
+                        w_a = max(0.0, float((1.0 + tr1 / lam_a + tr2 / (lam_a * lam_a)).real) / 3.0)
+                        w_ep = max(0.0, float((1.0 + tr1 / lam_ep + tr2 / (lam_ep * lam_ep)).real) / 3.0)
+                        w_em = max(0.0, float((1.0 + tr1 / lam_em + tr2 / (lam_em * lam_em)).real) / 3.0)
+                        w_e = min(1.0, w_ep + w_em)
+                        row["c3_irrep_weights"] = {
+                            "A": round(min(1.0, w_a), 6),
+                            "E": round(w_e, 6),
+                        }
+                        if not c3_preserved:
+                            c3_lbl = "mixed_C3_broken"
+                        elif deg == 1:
+                            c3_lbl = "A" if w_a > 0.9 else ("E(+)" if w_ep >= w_em else "E(-)")
+                        else:
+                            n_a = int(round(deg * w_a))
+                            n_e = int(round(0.5 * deg * w_e))
+                            if n_a + 2 * n_e == deg and (n_a > 0 or n_e > 0):
+                                parts_c3 = []
+                                if n_a > 0:
+                                    parts_c3.append("A" if n_a == 1 else f"{n_a}A")
+                                if n_e > 0:
+                                    parts_c3.append("E" if n_e == 1 else f"{n_e}E")
+                                c3_lbl = " + ".join(parts_c3)
+                            else:
+                                c3_lbl = "E" if w_e >= w_a else "A"
+                        row["c3_irrep"] = c3_lbl
+
+                    row["label"] = (
+                        f"{best_term}({row['c3_irrep']})" if c3_preserved else best_term
+                    )
+                else:
+                    mod4f = self.model
+                    row["spin_S"] = float(mod4f.S)
+                    row["total_J"] = float(mod4f.J)
+                    row["label"] = f"J={mod4f.J:g}[{len(levels)}]"
+
+                levels.append(row)
                 start = idx
         return levels
 
@@ -1315,15 +2262,20 @@ class SingleIonResult:
         temperature_K: float,
         *,
         direction: Sequence[float] = (0.0, 0.0, 1.0),
+        direction_c3_deg: Tuple[float, float] | None = None,
     ) -> Dict[str, np.ndarray]:
         """
         Computes exact finite-field magnetization `M(B, T)` [in `mu_B / ion` and `emu / mol`]
-        along unit vector `direction` at `temperature_K`.
+        along unit vector `direction` (in cubic `(x, y, z)`) or `direction_c3_deg = (theta_deg, phi_deg)`
+        measured from the trigonal `C_3` (`c || [111]`) axis at `temperature_K`.
         """
         t_k = float(temperature_K)
         if t_k <= 0.0:
             raise ValueError(f"temperature_K must be positive, got {t_k}")
-        d_vec = np.asarray(direction, dtype=np.float64)
+        if direction_c3_deg is not None:
+            d_vec = direction_c3_to_cubic(float(direction_c3_deg[0]), float(direction_c3_deg[1]))
+        else:
+            d_vec = np.asarray(direction, dtype=np.float64)
         d_norm = float(np.linalg.norm(d_vec))
         if d_norm < 1e-15:
             raise ValueError("Magnetic-field direction vector must be non-zero.")
@@ -1366,17 +2318,27 @@ class SingleIonResult:
         temperatures_K: Sequence[float] | np.ndarray,
         *,
         b_field_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_field_c3_spherical: Tuple[float, float, float] | None = None,
     ) -> Dict[str, np.ndarray]:
         """
         Computes exact statistical internal energy `U(T)`, variance specific heat
         `C_mag(T) = N_A Var(E) / (k_B T^2)` [in `J / (mol K)`], and magnetic entropy
         `S_mag(T) = R (ln Z + beta <E>)` [in `J / (mol K)`] without numerical differentiation.
+        If `b_field_c3_spherical = (B_mag_T, theta_deg, phi_deg)` is passed, rotates the field
+        from the `C_3 || [111]` frame into cubic `(Bx, By, Bz)`.
         """
         temps = np.asarray(temperatures_K, dtype=np.float64)
         if np.any(temps <= 0.0):
             raise ValueError("All temperatures_K must be strictly positive.")
 
-        bx, by, bz = float(b_field_T[0]), float(b_field_T[1]), float(b_field_T[2])
+        if b_field_c3_spherical is not None:
+            bx, by, bz = field_c3_to_cubic(
+                float(b_field_c3_spherical[0]),
+                float(b_field_c3_spherical[1]),
+                float(b_field_c3_spherical[2]),
+            )
+        else:
+            bx, by, bz = float(b_field_T[0]), float(b_field_T[1]), float(b_field_T[2])
         if abs(bx) + abs(by) + abs(bz) > 1e-15:
             h_tot = self.model.H_ion_meV + MUB_MEV_PER_T * (
                 bx * self.model.Mx + by * self.model.My + bz * self.model.Mz
@@ -1461,6 +2423,22 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
         else:
             dq10 = 0.0
         trig = energy_to_mev(float(cf.get("trigonal", cf.get("Delta_trig", 0.0))), unit)
+        trig_v_opt = (
+            energy_to_mev(float(cf["trigonal_v"]), unit)
+            if "trigonal_v" in cf and cf["trigonal_v"] is not None
+            else None
+        )
+        trig_vp_opt = (
+            energy_to_mev(float(cf["trigonal_v_prime"]), unit)
+            if "trigonal_v_prime" in cf and cf["trigonal_v_prime"] is not None
+            else None
+        )
+        raw_bkq_c3 = cf.get("Bkq_c3", cf.get("trigonal_Bkq"))
+        bkq_c3_mev: Dict[Any, complex] | None = None
+        if raw_bkq_c3 is not None:
+            u_scale = energy_to_mev(1.0, unit)
+            bkq_c3_mev = {k: complex(v) * u_scale for k, v in dict(raw_bkq_c3).items()}
+
         tet_t2g = energy_to_mev(
             float(cf.get("tetragonal_t2g", cf.get("tetragonal", 0.0))), unit
         )
@@ -1484,10 +2462,23 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
         f4_opt = (
             energy_to_mev(float(cf["F4"]), unit) if "F4" in cf and cf["F4"] is not None else None
         )
+        racah_b_opt = (
+            energy_to_mev(float(cf["racah_B"]), unit)
+            if "racah_B" in cf and cf["racah_B"] is not None
+            else None
+        )
+        racah_c_opt = (
+            energy_to_mev(float(cf["racah_C"]), unit)
+            if "racah_C" in cf and cf["racah_C"] is not None
+            else None
+        )
         model = TransitionMetalIonCEF(
             sp.shell,
             ten_Dq_meV=dq10,
             trigonal_meV=trig,
+            trigonal_v_meV=trig_v_opt,
+            trigonal_v_prime_meV=trig_vp_opt,
+            c3_bkq_meV=bkq_c3_mev,
             tetragonal_t2g_meV=tet_t2g,
             tetragonal_eg_meV=tet_eg,
             orthorhombic_meV=ortho,
@@ -1498,7 +2489,10 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
             J_hund_meV=energy_to_mev(sp.J_hund, unit),
             slater_F2_meV=f2_opt,
             slater_F4_meV=f4_opt,
+            racah_B_meV=racah_b_opt,
+            racah_C_meV=racah_c_opt,
             g_spin=sp.g_spin,
+            orbital_reduction_k=sp.orbital_reduction_k,
         )
         ion_kind = "tm_fock_space"
 
@@ -1697,12 +2691,14 @@ def _extract_zfs_tensor(h_eff_meV: np.ndarray, s_eff: float) -> Tuple[np.ndarray
 class ProjectedMultipletResult:
     """
     Output of Stage 2 (`project`): gauge-fixed effective pseudospin space, `OperatorDictionary`,
-    and `ProjectionCertificate`.
+    `ProjectionCertificate`, and (for even-dimension Kramers subspaces such as Ruby `^2E`)
+    resolved per-Kramers-doublet effective `g`-tensors (`g_c3_parallel`, `g_c3_perp`).
     """
 
     ion_result: SingleIonResult
     operator_dictionary: OperatorDictionary
     certificate: ProjectionCertificate
+    kramers_doublets: Tuple[Dict[str, Any], ...] = ()
 
     @property
     def effective_spin(self) -> float:
@@ -1769,41 +2765,56 @@ class ProjectedMultipletResult:
         }
 
     def to_summary_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "stage": "project",
             "shell": self.ion_result.spec.shell,
             "ion_kind": self.ion_result.ion_kind,
             "certificate": self.certificate.to_dict(),
             "operators": self.operator_dictionary.to_summary_dict(),
         }
+        if self.kramers_doublets:
+            out["kramers_doublets"] = [
+                {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in kd.items() if k != "isometry"}
+                for kd in self.kramers_doublets
+            ]
+        return out
 
 
-def project_low_energy_multiplet(
+_CUBIC_IRREP_DIM: Dict[str, int] = {"A1": 1, "A2": 1, "E": 2, "T1": 3, "T2": 3}
+
+
+def _expected_cubic_term_dimension(term_label: str) -> int | None:
+    """Returns `(2S + 1) * dim(Gamma)` for a cubic term symbol like `'2E'`, `'4A2'`, `'4T2'`."""
+    s = str(term_label).strip()
+    if len(s) >= 2 and s[0].isdigit():
+        mult = int(s[0])
+        irrep = s[1:]
+        if irrep in _CUBIC_IRREP_DIM:
+            return mult * _CUBIC_IRREP_DIM[irrep]
+    return None
+
+
+def _resolve_subspace_indices(
     ion_result: SingleIonResult,
+    keep: Any,
     *,
-    keep: str | int = "lowest_kramers_doublet",
     degeneracy_tol_meV: float = 1.0e-4,
-    min_gap_meV: float = 1.0e-4,
-    max_spread_to_gap_ratio: float = 0.25,
-    strict: bool = True,
-) -> ProjectedMultipletResult:
+) -> List[int]:
     """
-    Executes Stage 2 (`project`): selects the low-energy `d_eff`-dimensional multiplet of
-    `ion_result`, enforces multiplet-isolation guardrails, applies canonical gauge fixing,
-    and constructs the `OperatorDictionary` (`g`-tensor, `D_ZFS`, `chi_VV`) and
-    `ProjectionCertificate`.
-
-    Supported `keep` specifications:
-      - `"lowest_kramers_doublet"` / `"doublet"` / `2`: `d_eff = 2` (`S_eff = 1/2`)
-      - `"lowest_triplet"` / `"triplet"` / `3`: `d_eff = 3` (`S_eff = 1`)
-      - `"lowest_singlet"` / `"singlet"` / `1`: `d_eff = 1` (`S_eff = 0` Van Vleck singlet)
-      - `"lowest_multiplet"` / `"auto"`: automatically detects ground degeneracy within `degeneracy_tol_meV`
-      - integer `d_eff >= 1` (`S_eff = (d_eff - 1) / 2`).
+    Resolves `keep` (legacy `str`/`int`, sequence of indices, or `F4` mapping `{"label": ...}`,
+    `{"window": [lo, hi], "unit": ...}`, `{"levels": [...]}`) into sorted unique 0-based eigenstate
+    indices `[i_0, ..., i_{d-1}]`.
     """
-    if isinstance(keep, int):
+    if isinstance(keep, (int, np.integer)):
         d_eff = int(keep)
-    else:
-        k_str = str(keep).strip().lower()
+        if d_eff < 1 or d_eff > ion_result.dim:
+            raise ProjectionRefusalError(
+                f"Requested target dimension d_eff = {d_eff} invalid for single-ion Hilbert space dim = {ion_result.dim}."
+            )
+        return list(range(d_eff))
+
+    if isinstance(keep, str):
+        k_str = keep.strip().lower()
         if k_str in ("lowest_kramers_doublet", "kramers_doublet", "doublet"):
             d_eff = 2
         elif k_str in ("lowest_triplet", "triplet", "spin1"):
@@ -1813,46 +2824,288 @@ def project_low_energy_multiplet(
         elif k_str in ("lowest_multiplet", "auto"):
             d_eff = ion_result.ground_degeneracy(tol_meV=degeneracy_tol_meV)
         else:
-            raise ValueError(
-                f"Unknown keep specification {keep!r}; expected 'lowest_kramers_doublet', "
-                f"'lowest_multiplet', 'triplet', 'singlet', or integer d_eff >= 1."
+            # Allow shorthand label string if it matches a cubic term / irrep label like "2E" or "4A2"
+            return _resolve_subspace_indices(ion_result, {"label": keep}, degeneracy_tol_meV=degeneracy_tol_meV)
+        if d_eff < 1 or d_eff > ion_result.dim:
+            raise ProjectionRefusalError(
+                f"Requested target dimension d_eff = {d_eff} invalid for single-ion Hilbert space dim = {ion_result.dim}."
+            )
+        return list(range(d_eff))
+
+    if isinstance(keep, Sequence) and not isinstance(keep, (str, bytes)):
+        idxs = sorted({int(i) for i in keep})
+        if not idxs or idxs[0] < 0 or idxs[-1] >= ion_result.dim:
+            raise ProjectionRefusalError(
+                f"Level indices {list(keep)!r} out of range for single-ion Hilbert space dim = {ion_result.dim}."
+            )
+        return idxs
+
+    if isinstance(keep, Mapping):
+        if "levels" in keep and keep["levels"] is not None:
+            return _resolve_subspace_indices(ion_result, list(keep["levels"]), degeneracy_tol_meV=degeneracy_tol_meV)
+
+        if "window" in keep and keep["window"] is not None:
+            win = list(keep["window"])
+            if len(win) != 2:
+                raise ValueError(f"keep['window'] must be a [low, high] pair, got {win!r}.")
+            u_win = str(keep.get("unit", ion_result.spec.energy_unit))
+            lo_mev = energy_to_mev(float(win[0]), u_win)
+            hi_mev = energy_to_mev(float(win[1]), u_win)
+            if lo_mev > hi_mev:
+                lo_mev, hi_mev = hi_mev, lo_mev
+            idxs = [
+                i
+                for i, ev in enumerate(ion_result.energies_meV)
+                if (lo_mev - 1.0e-9) <= float(ev) <= (hi_mev + 1.0e-9)
+            ]
+            if not idxs:
+                raise ProjectionRefusalError(
+                    f"No eigenstates found inside energy window [{win[0]}, {win[1]}] {u_win}."
+                )
+            return idxs
+
+        if "label" in keep and keep["label"] is not None:
+            lbl_raw = str(keep["label"]).strip()
+            lbl_low = lbl_raw.lower()
+            occurrence = int(keep.get("occurrence", 0))
+            if lbl_low == "r1":
+                lbl_raw, lbl_low = "2E(Ebar)", "2e(ebar)"
+            elif lbl_low == "r2":
+                lbl_raw, lbl_low = "2E(2Abar)", "2e(2abar)"
+
+            lt = ion_result.level_table(tol_meV=max(1.0e-5, float(degeneracy_tol_meV)))
+            # Case A: Exact full label match (e.g. "2E(Ebar)", "2E(2Abar)", "4A2(Ebar)")
+            exact_rows = [r for r in lt if str(r.get("label", "")).lower() == lbl_low]
+            if exact_rows:
+                if occurrence >= len(exact_rows):
+                    raise ProjectionRefusalError(
+                        f"Requested occurrence={occurrence} of label {lbl_raw!r}, but only {len(exact_rows)} found."
+                    )
+                return list(exact_rows[occurrence]["state_indices"])
+
+            # Case B: Cubic parent term match (e.g. "2E", "4A2", "4T2", "2T1") -> group into full spin-orbital term
+            parent_rows = [r for r in lt if str(r.get("cubic_parent", "")).lower() == lbl_low]
+            if parent_rows:
+                target_dim = _expected_cubic_term_dimension(parent_rows[0]["cubic_parent"])
+                if target_dim is not None:
+                    groups: List[List[int]] = []
+                    cur_grp: List[int] = []
+                    for pr in parent_rows:
+                        cur_grp.extend(pr["state_indices"])
+                        if len(cur_grp) >= target_dim:
+                            groups.append(sorted(cur_grp[:target_dim]))
+                            cur_grp = []
+                    if cur_grp:
+                        groups.append(sorted(cur_grp))
+                    if occurrence >= len(groups):
+                        raise ProjectionRefusalError(
+                            f"Requested occurrence={occurrence} of cubic term {lbl_raw!r}, only {len(groups)} found."
+                        )
+                    return groups[occurrence]
+                return sorted(idx for pr in parent_rows for idx in pr["state_indices"])
+
+            raise ProjectionRefusalError(
+                f"Label {lbl_raw!r} did not match any multiplet in SingleIonResult.level_table(); "
+                f"available labels: {[r.get('label') for r in lt[:10]]}."
             )
 
-    if d_eff < 1 or d_eff > ion_result.dim:
-        raise ProjectionRefusalError(
-            f"Requested target dimension d_eff = {d_eff} invalid for single-ion Hilbert space dim = {ion_result.dim}."
-        )
+    raise ValueError(
+        f"Unsupported keep specification {keep!r}; expected 'lowest_kramers_doublet', integer d_eff, "
+        "{'label': ...}, {'window': [lo, hi], 'unit': ...}, or {'levels': [...]}."
+    )
 
+
+def _extract_kramers_subdoublets(
+    ion_result: SingleIonResult,
+    idx_keep: Sequence[int],
+    *,
+    degeneracy_tol_meV: float = 1.0e-4,
+) -> Tuple[Dict[str, Any], ...]:
+    """
+    When `idx_keep` spans one or more Kramers doublets (odd-electron `d^n` or half-integer-`J` `4f`),
+    extracts each 2-state Kramers doublet's gauge-fixed `3 x 3` `g`-tensor plus axial `C_3 || [111]`
+    `g_c3_parallel` (`g_||`) and `g_c3_perp` (`g_perp`) values (`F4`).
+    """
+    mod = ion_result.model
+    is_kr = (
+        (mod.n_elec % 2 == 1)
+        if isinstance(mod, TransitionMetalIonCEF)
+        else (int(round(2.0 * mod.J)) % 2 == 1)
+    )
+    if not is_kr or len(idx_keep) < 2 or (len(idx_keep) % 2 != 0):
+        return ()
+
+    e_vals = ion_result.energies_meV
+    pairs: List[Tuple[int, int]] = []
+    for k in range(0, len(idx_keep), 2):
+        ia, ib = int(idx_keep[k]), int(idx_keep[k + 1])
+        if abs(float(e_vals[ib] - e_vals[ia])) > max(1.0e-3, 5.0 * float(degeneracy_tol_meV)):
+            return ()
+        pairs.append((ia, ib))
+
+    lt = ion_result.level_table(tol_meV=max(1.0e-5, float(degeneracy_tol_meV)))
+    idx_to_row: Dict[int, Dict[str, Any]] = {}
+    for r in lt:
+        for si in r.get("state_indices", ()):
+            idx_to_row[int(si)] = r
+
+    m_ops = (mod.Mx, mod.My, mod.Mz)
+    j_ops = (mod.Lx + mod.Sx, mod.Ly + mod.Sy, mod.Lz + mod.Sz)
+    sm_half = spin_matrices(0.5)
+    s_half_list = (sm_half["Sx"], sm_half["Sy"], sm_half["Sz"])
+    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX  # columns: X_C3, Y_C3, Z_C3 || [111]
+    z_c3 = r_c3[:, 2]
+
+    out_kds: List[Dict[str, Any]] = []
+    for ia, ib in pairs:
+        v_pair_raw = ion_result.eigenvectors[:, [ia, ib]]
+        v_kd = _gauge_fix_kramers_doublet(v_pair_raw, mod.u_time_reversal, m_ops, j_ops)
+        m_kd = [v_kd.conj().T @ m_ops[a] @ v_kd for a in range(3)]
+        g_sig = np.zeros((3, 3), dtype=np.float64)
+        for a in range(3):
+            for b in range(3):
+                # Tr(S_b^2) = (1/2)*(3/2)*2 / 3 = 0.5 for S = 1/2
+                g_sig[a, b] = 2.0 * float(np.real(np.trace(m_kd[a] @ s_half_list[b])))
+        det_k = float(np.linalg.det(g_sig))
+        sgn_k = -1 if det_k < -1.0e-10 else (1 if det_k > 1.0e-10 else (-1 if np.trace(g_sig) < 0 else 1))
+        g_pos_k = (-1.0 if sgn_k < 0 else 1.0) * g_sig
+
+        # Exact SU(2)-gauge-invariant Zeeman metric G = g_sig @ g_sig^T in C_3 || [111] frame
+        gg_cubic = 0.5 * (g_sig @ g_sig.T + (g_sig @ g_sig.T).T)
+        gg_c3 = r_c3.T @ gg_cubic @ r_c3
+        g_par = math.sqrt(max(0.0, float(gg_c3[2, 2])))
+        g_perp = math.sqrt(max(0.0, 0.5 * float(gg_c3[0, 0] + gg_c3[1, 1])))
+        pvals = tuple(float(math.sqrt(max(0.0, x))) for x in np.linalg.eigvalsh(gg_cubic))
+
+        # Also evaluate signed g_parallel along Z_{C_3} || [111] on the J_{C_3, z} >= 0 eigenstate
+        mz_c3_sub = z_c3[0] * m_kd[0] + z_c3[1] * m_kd[1] + z_c3[2] * m_kd[2]
+        jz_c3_op = z_c3[0] * j_ops[0] + z_c3[1] * j_ops[1] + z_c3[2] * j_ops[2]
+        jz_sub = v_kd.conj().T @ jz_c3_op @ v_kd
+        wj, uj = np.linalg.eigh(0.5 * (jz_sub + jz_sub.conj().T))
+        ket_plus = uj[:, int(np.argmax(wj))]
+        g_par_signed = 2.0 * float(np.real(ket_plus.conj().T @ mz_c3_sub @ ket_plus))
+
+        row_meta = idx_to_row.get(ia, {})
+        e_mev = 0.5 * float(e_vals[ia] + e_vals[ib])
+        out_kds.append(
+            {
+                "state_indices": (ia, ib),
+                "label": str(row_meta.get("label", f"KD[{ia},{ib}]")),
+                "cubic_parent": str(row_meta.get("cubic_parent", "")),
+                "c3_irrep": str(row_meta.get("c3_irrep", "")),
+                "energy_meV": e_mev,
+                "energy_cm_inv": e_mev * MEV_TO_INV_CM,
+                "energy_K": e_mev * MEV_TO_K,
+                "g_c3_parallel": g_par,
+                "g_c3_parallel_signed": g_par_signed,
+                "g_c3_perp": g_perp,
+                "g_principal_values": pvals,
+                "g_tensor": g_pos_k,
+                "g_tensor_signed": g_sig,
+                "isometry": v_kd,
+            }
+        )
+    return tuple(out_kds)
+
+
+def project_low_energy_multiplet(
+    ion_result: SingleIonResult,
+    *,
+    keep: Any = "lowest_kramers_doublet",
+    degeneracy_tol_meV: float = 1.0e-4,
+    min_gap_meV: float = 1.0e-4,
+    max_spread_to_gap_ratio: float = 0.25,
+    strict: bool = True,
+) -> ProjectedMultipletResult:
+    """
+    Executes Stage 2 (`project`): selects an isolated `d_eff`-dimensional multiplet (either ground
+    or excited, `F4`) of `ion_result`, enforces **two-sided** multiplet-isolation guardrails (both
+    below and above the selected window), applies canonical gauge fixing, constructs the
+    `OperatorDictionary` (`g`-tensor, `D_ZFS`, `chi_VV`) and `ProjectionCertificate`, and resolves
+    individual Kramers sub-doublet `(g_||, g_perp)` tensors when projecting split Kramers manifolds
+    such as Ruby `^2E` (`Ebar` + `2Abar`).
+
+    Supported `keep` specifications:
+      - `"lowest_kramers_doublet"` / `"doublet"` / `2`: ground `d_eff = 2` (`S_eff = 1/2`)
+      - `"lowest_triplet"` / `"triplet"` / `3`: ground `d_eff = 3` (`S_eff = 1`)
+      - `"lowest_singlet"` / `"singlet"` / `1`: ground `d_eff = 1` (`S_eff = 0`)
+      - `"lowest_multiplet"` / `"auto"`: automatically detects ground degeneracy
+      - integer `d_eff >= 1`: ground `0 .. d_eff - 1`
+      - `{"label": "2E"}` / `{"label": "2E(Ebar)"}` / `"2E"`: symmetry-label selection (`F3`/`F4`)
+      - `{"window": [14000, 14600], "unit": "cm-1"}`: energy-window selection (`F4`)
+      - `{"levels": [4, 5, 6, 7]}` or `[4, 5, 6, 7]`: explicit 0-based eigenstate index selection (`F4`).
+    """
+    idx_keep = _resolve_subspace_indices(ion_result, keep, degeneracy_tol_meV=degeneracy_tol_meV)
+    d_eff = len(idx_keep)
     s_eff = 0.5 * float(d_eff - 1)
     e_vals = ion_result.energies_meV
-    spread = float(e_vals[d_eff - 1] - e_vals[0])
-    gap = float(e_vals[d_eff] - e_vals[d_eff - 1]) if d_eff < ion_result.dim else float("inf")
-    ratio = 0.0 if math.isinf(gap) else (spread / max(gap, 1.0e-15))
+    e_sel = e_vals[idx_keep]
+    e_min_sel = float(np.min(e_sel))
+    e_max_sel = float(np.max(e_sel))
+    spread = float(e_max_sel - e_min_sel)
+
+    keep_set = set(idx_keep)
+    below_gaps = [e_min_sel - float(e_vals[i]) for i in range(ion_result.dim) if i not in keep_set and i < idx_keep[0]]
+    above_gaps = [float(e_vals[i]) - e_max_sel for i in range(ion_result.dim) if i not in keep_set and i > idx_keep[-1]]
+    internal_unkept = [i for i in range(idx_keep[0], idx_keep[-1] + 1) if i not in keep_set]
+
+    gap_below = min(below_gaps) if below_gaps else float("inf")
+    gap_above = min(above_gaps) if above_gaps else float("inf")
+    if internal_unkept:
+        # Non-contiguous index slice skipped an intermediate state inside [e_min_sel, e_max_sel]!
+        min_int = min(min(abs(float(e_vals[i] - ev)) for ev in e_sel) for i in internal_unkept)
+        gap_below = min(gap_below, min_int)
+        gap_above = min(gap_above, min_int)
+
+    ratio_below = 0.0 if math.isinf(gap_below) else (spread / max(gap_below, 1.0e-15))
+    ratio_above = 0.0 if math.isinf(gap_above) else (spread / max(gap_above, 1.0e-15))
+    gap = min(gap_below, gap_above)
+    ratio = max(ratio_below, ratio_above)
 
     warnings: List[str] = []
     passed = True
-    if d_eff < ion_result.dim and gap < float(min_gap_meV):
+    if not math.isinf(gap_below) and gap_below < float(min_gap_meV):
         passed = False
         msg = (
-            f"Subspace cut breaks an almost-degenerate multiplet: gap E_{d_eff} - E_{d_eff - 1} = "
-            f"{gap:.3e} meV < min_gap_meV ({min_gap_meV:.3e} meV)."
+            f"Lower subspace boundary breaks an almost-degenerate multiplet: gap_below = "
+            f"{gap_below:.3e} meV < min_gap_meV ({min_gap_meV:.3e} meV)."
         )
         warnings.append(msg)
         if strict:
             raise ProjectionRefusalError(msg)
 
-    if d_eff < ion_result.dim and ratio > float(max_spread_to_gap_ratio):
+    if not math.isinf(gap_above) and gap_above < float(min_gap_meV):
+        passed = False
+        msg = (
+            f"Upper subspace boundary breaks an almost-degenerate multiplet: gap_above = "
+            f"{gap_above:.3e} meV < min_gap_meV ({min_gap_meV:.3e} meV)."
+        )
+        warnings.append(msg)
+        if strict:
+            raise ProjectionRefusalError(msg)
+
+    if not math.isinf(gap_below) and ratio_below > float(max_spread_to_gap_ratio):
         passed = False
         msg = (
             f"Internal multiplet splitting ({spread:.4f} meV) exceeds {max_spread_to_gap_ratio:.0%} "
-            f"of excitation gap ({gap:.4f} meV); perturbative separation is poorly controlled."
+            f"of lower excitation gap ({gap_below:.4f} meV); perturbative separation below is poorly controlled."
+        )
+        warnings.append(msg)
+        if strict:
+            raise ProjectionRefusalError(msg)
+
+    if not math.isinf(gap_above) and ratio_above > float(max_spread_to_gap_ratio):
+        passed = False
+        msg = (
+            f"Internal multiplet splitting ({spread:.4f} meV) exceeds {max_spread_to_gap_ratio:.0%} "
+            f"of upper excitation gap ({gap_above:.4f} meV); perturbative separation above is poorly controlled."
         )
         warnings.append(msg)
         if strict:
             raise ProjectionRefusalError(msg)
 
     # Canonical gauge fixing of V (D x d_eff)
-    v_raw = ion_result.eigenvectors[:, :d_eff]
+    v_raw = ion_result.eigenvectors[:, idx_keep]
     mod = ion_result.model
     m_ops = (mod.Mx, mod.My, mod.Mz)
     j_ops = (mod.Lx + mod.Sx, mod.Ly + mod.Sy, mod.Lz + mod.Sz)
@@ -1865,10 +3118,10 @@ def project_low_energy_multiplet(
     # Effective pseudospin operators S_eff and projected physical operators
     sm_eff = spin_matrices(s_eff)
     s_eff_list = (sm_eff["Sx"], sm_eff["Sy"], sm_eff["Sz"])
-    # Avoid catastrophic floating-point cancellation of large U * N(N-1)/2 offsets by transforming
-    # the already-shifted relative eigenvalues e_vals[:d_eff] via u_gauge = v_raw^dag @ v_fixed:
+    # Shift local eigenvalues relative to e_min_sel (equals 0 when projecting ground multiplet)
+    e_local_rel = (e_sel - e_min_sel).astype(np.complex128)
     u_gauge = v_raw.conj().T @ v_fixed
-    h_eff_raw = u_gauge.conj().T @ np.diag(e_vals[:d_eff].astype(np.complex128)) @ u_gauge
+    h_eff_raw = u_gauge.conj().T @ np.diag(e_local_rel) @ u_gauge
     h_eff = 0.5 * (h_eff_raw + h_eff_raw.conj().T)
 
     mx_eff = v_fixed.conj().T @ mod.Mx @ v_fixed
@@ -1876,8 +3129,6 @@ def project_low_energy_multiplet(
     mz_eff = v_fixed.conj().T @ mod.Mz @ v_fixed
     m_eff_list = (mx_eff, my_eff, mz_eff)
 
-    # Extract 3x3 g_tensor_signed from Tr(M_a S_b) / Tr(S_b^2)
-    # Note: Tr(S_b^2) = S_eff (S_eff + 1) (2 S_eff + 1) / 3
     tr_sb2 = s_eff * (s_eff + 1.0) * (2.0 * s_eff + 1.0) / 3.0
     g_signed = np.zeros((3, 3), dtype=np.float64)
     if tr_sb2 > 1.0e-15:
@@ -1893,7 +3144,6 @@ def project_low_energy_multiplet(
         g_sign = -1 if tr_g < -1.0e-10 else (1 if tr_g > 1.0e-10 else 0)
     g_pos = (-1.0 if g_sign < 0 else 1.0) * g_signed
 
-    # Principal g-values sqrt(eig(g g^T)) and honeycomb crystallographic (g_ab, g_c*) components
     gg_t = g_signed @ g_signed.T
     g_pvals_sq = np.maximum(0.0, np.linalg.eigvalsh(0.5 * (gg_t + gg_t.T)))
     g_pvals = tuple(float(math.sqrt(x)) for x in g_pvals_sq)
@@ -1903,23 +3153,19 @@ def project_low_energy_multiplet(
     g_ab = 0.5 * (abs(float(g_cryst[0, 0])) + abs(float(g_cryst[1, 1])))
     g_c = abs(float(g_cryst[2, 2]))
 
-    # Extract ZFS tensor D_ZFS (non-trivial for S_eff >= 1)
     zfs_mat, zfs_d, zfs_e = _extract_zfs_tensor(h_eff, s_eff)
 
-    # Extract second-order T -> 0 Van Vleck susceptibility tensor from discarded high-energy states (n >= d_eff):
-    #   chi_VV^{ab} = (2 / g_0) sum_{m < d_eff, E_m == E_0} sum_{n >= d_eff} Re(<m|M_a|n><n|M_b|m>) / (E_n - E_m)  [mu_B^2 / meV]
-    # Weighting strictly over the ground degenerate manifold (g_0 states with E_m - E_0 <= degeneracy_tol_meV)
-    # agrees identically with 2 / d_eff for unsplit multiplets while preventing T -> 0 bias if d_eff holds split states.
+    # Second-order Van Vleck susceptibility tensor from all unkept states outside idx_keep
+    unkept_idx = [i for i in range(ion_result.dim) if i not in keep_set]
     vv_ion = np.zeros((3, 3), dtype=np.float64)
-    if d_eff < ion_result.dim:
-        v_high = ion_result.eigenvectors[:, d_eff:]
-        e_low = e_vals[:d_eff]
-        e_high = e_vals[d_eff:]
+    if unkept_idx:
+        v_high = ion_result.eigenvectors[:, unkept_idx]
+        e_low = e_sel
+        e_high = e_vals[unkept_idx]
         gs_mask = (e_low - float(e_low[0])) <= max(1.0e-9, float(degeneracy_tol_meV))
         g0_deg = max(1, int(np.sum(gs_mask)))
-        # Use raw ground eigenvectors v_raw[:, gs_mask]; Tr_{ground} is unitary-invariant!
         v_gs = v_raw[:, gs_mask]
-        denom_mat = e_high[None, :] - e_low[gs_mask, None]  # shape (g0_deg, D - d_eff)
+        denom_mat = e_high[None, :] - e_low[gs_mask, None]
         m_lh = [v_gs.conj().T @ m_ops[a] @ v_high for a in range(3)]
         for a in range(3):
             for b in range(a, 3):
@@ -1931,6 +3177,7 @@ def project_low_energy_multiplet(
 
     eff_ops: Dict[str, np.ndarray] = {
         "H_eff_meV": h_eff,
+        "H_eff_abs_offset_meV": np.array([[e_min_sel]], dtype=np.float64),
         "Sx": sm_eff["Sx"],
         "Sy": sm_eff["Sy"],
         "Sz": sm_eff["Sz"],
@@ -1981,9 +3228,197 @@ def project_low_energy_multiplet(
         valid_below_temperature_K=valid_t_k,
         passed_guardrail=passed,
         warnings=tuple(warnings),
+        selected_indices=tuple(idx_keep),
+        gap_below_meV=gap_below,
+        gap_above_meV=gap_above,
+        spread_to_gap_below=ratio_below,
+        spread_to_gap_above=ratio_above,
     )
+    kds = _extract_kramers_subdoublets(ion_result, idx_keep, degeneracy_tol_meV=degeneracy_tol_meV)
     return ProjectedMultipletResult(
         ion_result=ion_result,
         operator_dictionary=op_dict,
         certificate=cert,
+        kramers_doublets=kds,
     )
+
+
+def transition_table(
+    ion_result: SingleIonResult,
+    initial: Any = None,
+    final: Any = None,
+    *,
+    medium: str | None = "air",
+    group_multiplets: bool = True,
+    degeneracy_tol_meV: float = 1.0e-5,
+    min_energy_cm_inv: float = 1.0e-6,
+    phenomenological_odd_parity_ed: float | None = None,
+) -> List[Dict[str, Any]]:
+    """
+    Constructs a spectroscopic transition table (`F5`) between `initial` and `final` eigenstates or
+    multiplets of `ion_result`:
+      - Energies in vacuum `cm^-1`, `meV`, and `K`,
+      - Wavelength in `nm` with mandatory explicit `medium='air'` (Edlén 1966) or `'vacuum'`
+        (refuses missing/unspecified `medium`),
+      - Symmetry labels of initial and final multiplets (`F3`),
+      - Magnetic-dipole (`M1`) transition strength `sum_{a=x,y,z} |<f | k L_a + g_s S_a | i>|^2`
+        [`mu_B^2`], decomposed into `C_3 || [111]` `pi` (`M_Z`) and `sigma` (`M_X, M_Y`) components,
+      - Explicit parity status for electric-dipole (`E1`) `d-d` / `f-f` transitions (parity-forbidden
+        within a single `l^N` configuration without odd-parity crystal-field mixing; optionally scaled
+        phenomenologically via `phenomenological_odd_parity_ed`).
+    """
+    from .fitting import vacuum_cm_inv_to_wavelength_nm
+
+    if medium is None or not str(medium).strip():
+        raise ValueError(
+            "transition_table requires explicit medium='air' or medium='vacuum' for wavelength (nm) output."
+        )
+    med_str = str(medium).strip().lower()
+    if med_str not in ("air", "standard_air", "dry_air", "vacuum", "vac"):
+        raise ValueError(f"Unsupported optical medium {medium!r}; expected 'air' or 'vacuum'.")
+
+    lt = ion_result.level_table(tol_meV=degeneracy_tol_meV)
+    if not lt:
+        return []
+
+    if initial is None:
+        # Default to ground cubic term (e.g. all 4 states of ^4A_2 even when split by small ZFS < 5 cm^-1)
+        g0 = lt[0]
+        if g0.get("cubic_parent"):
+            init_idxs = _resolve_subspace_indices(
+                ion_result, {"label": g0["cubic_parent"]}, degeneracy_tol_meV=max(1.0e-4, degeneracy_tol_meV)
+            )
+        else:
+            init_idxs = list(g0["state_indices"])
+    else:
+        init_idxs = _resolve_subspace_indices(ion_result, initial, degeneracy_tol_meV=max(1.0e-4, degeneracy_tol_meV))
+
+    if final is None:
+        init_set = set(init_idxs)
+        final_idxs = [i for i in range(ion_result.dim) if i not in init_set]
+    else:
+        final_idxs = _resolve_subspace_indices(ion_result, final, degeneracy_tol_meV=max(1.0e-4, degeneracy_tol_meV))
+
+    v = ion_result.eigenvectors
+    mod = ion_result.model
+    mx_eig = v.conj().T @ mod.Mx @ v
+    my_eig = v.conj().T @ mod.My @ v
+    mz_eig = v.conj().T @ mod.Mz @ v
+
+    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX
+    mx_c3 = r_c3[0, 0] * mx_eig + r_c3[1, 0] * my_eig + r_c3[2, 0] * mz_eig
+    my_c3 = r_c3[0, 1] * mx_eig + r_c3[1, 1] * my_eig + r_c3[2, 1] * mz_eig
+    mz_c3 = r_c3[0, 2] * mx_eig + r_c3[1, 2] * my_eig + r_c3[2, 2] * mz_eig
+
+    ed_status = (
+        "phenomenological_odd_parity_cef_parameterized"
+        if phenomenological_odd_parity_ed is not None
+        else "parity_forbidden_within_pure_lN_configuration (requires odd-parity crystal-field admixture)"
+    )
+
+    state_to_mult: Dict[int, Dict[str, Any]] = {}
+    for row in lt:
+        for si in row["state_indices"]:
+            state_to_mult[int(si)] = row
+
+    rows_out: List[Dict[str, Any]] = []
+    if group_multiplets:
+        init_mults: List[Dict[str, Any]] = []
+        seen_im: set[int] = set()
+        for ii in init_idxs:
+            mr = state_to_mult[ii]
+            mi = int(mr["multiplet_index"])
+            if mi not in seen_im:
+                seen_im.add(mi)
+                init_mults.append(mr)
+
+        fin_mults: List[Dict[str, Any]] = []
+        seen_fm: set[int] = set()
+        for fi in final_idxs:
+            mr = state_to_mult[fi]
+            mi = int(mr["multiplet_index"])
+            if mi not in seen_fm:
+                seen_fm.add(mi)
+                fin_mults.append(mr)
+
+        init_set = set(init_idxs)
+        fin_set = set(final_idxs)
+        for im in init_mults:
+            i_sub = [i for i in im["state_indices"] if i in init_set]
+            for fm in fin_mults:
+                if int(fm["multiplet_index"]) == int(im["multiplet_index"]):
+                    continue
+                f_sub = [f for f in fm["state_indices"] if f in fin_set]
+                de_mev = float(fm["energy_meV"] - im["energy_meV"])
+                de_cm = abs(de_mev) * MEV_TO_INV_CM
+                if de_cm < float(min_energy_cm_inv):
+                    continue
+                s_pi = float(np.sum(np.abs(mz_c3[np.ix_(f_sub, i_sub)]) ** 2))
+                s_sig = float(
+                    np.sum(np.abs(mx_c3[np.ix_(f_sub, i_sub)]) ** 2 + np.abs(my_c3[np.ix_(f_sub, i_sub)]) ** 2)
+                )
+                s_tot = s_pi + s_sig
+                lam_nm = float(vacuum_cm_inv_to_wavelength_nm(de_cm, medium=med_str))
+                lam_vac = float(vacuum_cm_inv_to_wavelength_nm(de_cm, medium="vacuum"))
+                entry: Dict[str, Any] = {
+                    "initial_label": str(im["label"]),
+                    "final_label": str(fm["label"]),
+                    "initial_indices": list(i_sub),
+                    "final_indices": list(f_sub),
+                    "direction": "absorption" if de_mev >= 0.0 else "emission",
+                    "energy_cm_inv": de_cm,
+                    "energy_meV": abs(de_mev),
+                    "energy_K": abs(de_mev) * MEV_TO_K,
+                    "wavelength_nm": lam_nm,
+                    "wavelength_medium": "air" if "air" in med_str else "vacuum",
+                    "wavelength_vacuum_nm": lam_vac,
+                    "m1_strength_muB2": s_tot,
+                    "m1_pi_c3_muB2": s_pi,
+                    "m1_sigma_c3_muB2": s_sig,
+                    "electric_dipole_status": ed_status,
+                }
+                if phenomenological_odd_parity_ed is not None:
+                    # Phenomenological Judd-Ofelt / odd-parity spin-allowed + SOC-borrowed weight
+                    entry["e1_phenomenological_strength"] = float(phenomenological_odd_parity_ed) * float(
+                        len(i_sub) * len(f_sub)
+                    )
+                rows_out.append(entry)
+    else:
+        e_vals = ion_result.energies_meV
+        for ii in init_idxs:
+            im = state_to_mult[ii]
+            for fi in final_idxs:
+                if fi == ii:
+                    continue
+                fm = state_to_mult[fi]
+                de_mev = float(e_vals[fi] - e_vals[ii])
+                de_cm = abs(de_mev) * MEV_TO_INV_CM
+                if de_cm < float(min_energy_cm_inv):
+                    continue
+                s_pi = float(abs(mz_c3[fi, ii]) ** 2)
+                s_sig = float(abs(mx_c3[fi, ii]) ** 2 + abs(my_c3[fi, ii]) ** 2)
+                lam_nm = float(vacuum_cm_inv_to_wavelength_nm(de_cm, medium=med_str))
+                lam_vac = float(vacuum_cm_inv_to_wavelength_nm(de_cm, medium="vacuum"))
+                entry = {
+                    "initial_label": f"{im['label']}#{ii}",
+                    "final_label": f"{fm['label']}#{fi}",
+                    "initial_indices": [ii],
+                    "final_indices": [fi],
+                    "direction": "absorption" if de_mev >= 0.0 else "emission",
+                    "energy_cm_inv": de_cm,
+                    "energy_meV": abs(de_mev),
+                    "energy_K": abs(de_mev) * MEV_TO_K,
+                    "wavelength_nm": lam_nm,
+                    "wavelength_medium": "air" if "air" in med_str else "vacuum",
+                    "wavelength_vacuum_nm": lam_vac,
+                    "m1_strength_muB2": s_pi + s_sig,
+                    "m1_pi_c3_muB2": s_pi,
+                    "m1_sigma_c3_muB2": s_sig,
+                    "electric_dipole_status": ed_status,
+                }
+                if phenomenological_odd_parity_ed is not None:
+                    entry["e1_phenomenological_strength"] = float(phenomenological_odd_parity_ed)
+                rows_out.append(entry)
+
+    rows_out.sort(key=lambda r: (r["energy_cm_inv"], r["initial_indices"][0], r["final_indices"][0]))
+    return rows_out

@@ -2585,6 +2585,14 @@ def parse_qe_gipaw_output(
         places a magnetic ion within `core_relax_r_max_bohr` of a parsed hyperfine site.
     """
     txt = _read_text_or_path(text_or_path)
+    if txt.lstrip().startswith("#$magres-abinitio"):
+        return parse_magres(
+            txt,
+            site_isotopes=site_isotopes,
+            site_g_tensors=site_g_tensors,
+            spin_projection_factor=spin_projection_factor,
+            site_quadrupole_barn_overrides=site_quadrupole_barn_overrides,
+        )
     lines = txt.splitlines()
     iso_map = dict(site_isotopes or {})
     g_map = dict(site_g_tensors or {})
@@ -3056,6 +3064,306 @@ def parse_qe_gipaw_output(
             "detected_two_fermi_smearing": bool(detected_two_fermi_smearing),
             "select_spin": select_spin_info,
             "fermi_contact_columns": gipaw_fc_cols,
+        },
+    }
+
+
+def parse_magres(
+    text_or_path: str | pathlib.Path,
+    *,
+    site_isotopes: Mapping[int, str] | None = None,
+    site_g_tensors: Mapping[int, np.ndarray | float] | None = None,
+    spin_projection_factor: float = 1.0,
+    site_quadrupole_barn_overrides: Mapping[int | str, float] | None = None,
+    magnetic_elements: Sequence[str] = (),
+    default_spin_s: float = 0.5,
+    source: str = "qe_gipaw_magres",
+) -> Dict[str, Any]:
+    """
+    Parses CCP-NC / QE-GIPAW 7.x `magres-abinitio-v1.0` (`.magres`) files into Equipoise's
+    canonical `EFGSiteData`, `NMRShieldingSiteData`, `HyperfineCouplingEntry`, and `CrystalStructure`
+    objects (matching `parse_qe_gipaw_output` keys for seamless `AbInitioMaterialModel` ingestion).
+    """
+    txt = _read_text_or_path(text_or_path)
+    lines = txt.splitlines()
+    iso_map = dict(site_isotopes or {})
+    g_map = dict(site_g_tensors or {})
+    q_overrides_raw = dict(site_quadrupole_barn_overrides or {})
+    mag_elems = {_strip_element_symbol(e) for e in magnetic_elements}
+
+    def _resolve_q_override(at_idx: int, iso_or_el: str) -> float | None:
+        if at_idx in q_overrides_raw:
+            return float(q_overrides_raw[at_idx])
+        if str(at_idx) in q_overrides_raw:
+            return float(q_overrides_raw[str(at_idx)])
+        s_clean = str(iso_or_el).strip()
+        if s_clean in q_overrides_raw:
+            return float(q_overrides_raw[s_clean])
+        el_clean = _strip_element_symbol(s_clean)
+        if el_clean in q_overrides_raw:
+            return float(q_overrides_raw[el_clean])
+        try:
+            iso_resolved = default_nmr_isotope_for_element(s_clean).symbol
+            if iso_resolved in q_overrides_raw:
+                return float(q_overrides_raw[iso_resolved])
+        except KeyError:
+            pass
+        return None
+
+    magres_version = ""
+    for raw_ln in lines[:10]:
+        s_top = raw_ln.strip()
+        if s_top.startswith("#$magres-abinitio"):
+            magres_version = s_top.lstrip("#$")
+            break
+
+    section: str | None = None
+    calc_meta: Dict[str, Any] = {}
+    pspots: List[str] = []
+    units_map: Dict[str, str] = {
+        "lattice": "Angstrom",
+        "atom": "Angstrom",
+        "efg": "au",
+        "ms": "ppm",
+        "sus": "10^-6.cm^3.mol^-1",
+        "hfc": "MHz",
+        "g": "ppm",
+    }
+    lattice_ang: np.ndarray | None = None
+    atoms_raw: List[Tuple[int, str, str, np.ndarray]] = []  # (0_based_idx, species, label, cart_ang)
+    efg_total_raw: Dict[int, Tuple[str, np.ndarray, str]] = {}
+    efg_parts_raw: Dict[int, Tuple[str, np.ndarray, str]] = {}
+    ms_total_raw: Dict[int, Tuple[str, np.ndarray, str]] = {}
+    ms_parts_raw: Dict[int, Tuple[str, np.ndarray, str]] = {}
+    hfc_raw: Dict[int, Tuple[str, np.ndarray, str]] = {}
+    sus_tensor: np.ndarray | None = None
+    epr_g_tensor: np.ndarray | None = None
+    warnings: List[str] = []
+
+    def _len_scale_to_ang(u_str: str) -> float:
+        ul = u_str.strip().lower()
+        if ul in ("angstrom", "ang", "a"):
+            return 1.0
+        if ul in ("bohr", "au", "a.u."):
+            return BOHR_TO_ANGSTROM
+        raise ValueError(f"Unsupported .magres length unit {u_str!r}; expected 'Angstrom' or 'Bohr'.")
+
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[/") and s.endswith("]"):
+            section = None
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip().lower()
+            continue
+
+        toks = s.split()
+        if not toks:
+            continue
+
+        if section == "calculation":
+            k_calc = toks[0]
+            v_calc = s[len(k_calc) :].strip()
+            if k_calc == "calc_pspot":
+                pspots.append(v_calc)
+            else:
+                calc_meta[k_calc] = v_calc
+            continue
+
+        if toks[0].lower() == "units" and len(toks) >= 3:
+            units_map[toks[1].lower()] = " ".join(toks[2:])
+            continue
+
+        if section == "atoms":
+            tag = toks[0].lower()
+            if tag == "lattice" and len(toks) >= 10:
+                l_scale = _len_scale_to_ang(units_map.get("lattice", "Angstrom"))
+                vals = [float(x.replace("D", "e").replace("d", "e")) * l_scale for x in toks[1:10]]
+                lattice_ang = np.array(vals, dtype=np.float64).reshape(3, 3)
+            elif tag == "atom" and len(toks) >= 7:
+                a_scale = _len_scale_to_ang(units_map.get("atom", "Angstrom"))
+                sp_s = toks[1]
+                lbl_s = toks[2]
+                idx_0 = int(toks[3]) - 1
+                xyz = np.array(
+                    [float(x.replace("D", "e").replace("d", "e")) * a_scale for x in toks[4:7]],
+                    dtype=np.float64,
+                )
+                atoms_raw.append((idx_0, sp_s, lbl_s, xyz))
+            continue
+
+        if section == "magres":
+            tag = toks[0].lower()
+            if tag == "sus" and len(toks) >= 10:
+                vals = [float(x.replace("D", "e").replace("d", "e")) for x in toks[1:10]]
+                sus_tensor = np.array(vals, dtype=np.float64).reshape(3, 3)
+            elif tag in ("g", "gtensor", "delta_g") and len(toks) >= 10:
+                vals = [float(x.replace("D", "e").replace("d", "e")) for x in toks[1:10]]
+                g_raw = np.array(vals, dtype=np.float64).reshape(3, 3)
+                u_g = units_map.get(tag, units_map.get("g", "ppm")).lower()
+                if "ppm" in u_g:
+                    epr_g_tensor = FREE_ELECTRON_G * np.eye(3, dtype=np.float64) + 1.0e-6 * g_raw
+                else:
+                    epr_g_tensor = g_raw
+            elif (tag == "efg" or tag.startswith("efg_")) and len(toks) >= 12:
+                lbl_s = toks[1]
+                idx_0 = int(toks[2]) - 1
+                vals = [float(x.replace("D", "e").replace("d", "e")) for x in toks[3:12]]
+                mat3 = np.array(vals, dtype=np.float64).reshape(3, 3)
+                u_e = units_map.get(tag, units_map.get("efg", "au"))
+                if tag == "efg":
+                    efg_total_raw[idx_0] = (lbl_s, mat3, u_e)
+                else:
+                    prev_lbl, prev_m, prev_u = efg_parts_raw.get(
+                        idx_0, (lbl_s, np.zeros((3, 3), dtype=np.float64), u_e)
+                    )
+                    efg_parts_raw[idx_0] = (prev_lbl, prev_m + mat3, prev_u)
+            elif (tag == "ms" or tag.startswith("ms_")) and len(toks) >= 12:
+                lbl_s = toks[1]
+                idx_0 = int(toks[2]) - 1
+                vals = [float(x.replace("D", "e").replace("d", "e")) for x in toks[3:12]]
+                mat3 = np.array(vals, dtype=np.float64).reshape(3, 3)
+                u_m = units_map.get(tag, units_map.get("ms", "ppm"))
+                if tag == "ms":
+                    ms_total_raw[idx_0] = (lbl_s, mat3, u_m)
+                else:
+                    prev_lbl, prev_m, prev_u = ms_parts_raw.get(
+                        idx_0, (lbl_s, np.zeros((3, 3), dtype=np.float64), u_m)
+                    )
+                    ms_parts_raw[idx_0] = (prev_lbl, prev_m + mat3, prev_u)
+            elif tag in ("hfc", "hyperfine") and len(toks) >= 12:
+                lbl_s = toks[1]
+                idx_0 = int(toks[2]) - 1
+                vals = [float(x.replace("D", "e").replace("d", "e")) for x in toks[3:12]]
+                mat3 = np.array(vals, dtype=np.float64).reshape(3, 3)
+                u_h = units_map.get(tag, units_map.get("hfc", "MHz"))
+                hfc_raw[idx_0] = (lbl_s, mat3, u_h)
+
+    if pspots:
+        calc_meta["calc_pspots"] = pspots
+    if magres_version:
+        calc_meta["magres_version"] = magres_version
+
+    # Reconstruct CrystalStructure if [atoms] was present
+    structure: CrystalStructure | None = None
+    atom_species_by_idx: Dict[int, str] = {}
+    if atoms_raw:
+        atoms_sorted = sorted(atoms_raw, key=lambda x: x[0])
+        for idx_0, sp_s, _, _ in atoms_sorted:
+            atom_species_by_idx[idx_0] = sp_s
+        if lattice_ang is not None:
+            lat_inv = np.linalg.inv(lattice_ang)
+            c_sites: List[CrystalSite] = []
+            elem_counts: Dict[str, int] = {}
+            for idx_0, sp_s, lbl_s, cart_v in atoms_sorted:
+                el_clean = _strip_element_symbol(sp_s)
+                elem_counts[el_clean] = elem_counts.get(el_clean, 0) + 1
+                fc = cart_v @ lat_inv
+                c_sites.append(
+                    CrystalSite(
+                        index=idx_0,
+                        label=lbl_s,
+                        element=el_clean,
+                        frac_coords=(float(fc[0]), float(fc[1]), float(fc[2])),
+                        cart_coords_angstrom=(float(cart_v[0]), float(cart_v[1]), float(cart_v[2])),
+                        is_magnetic=(el_clean in mag_elems),
+                        spin_s=float(default_spin_s),
+                    )
+                )
+            gcd_all = 0
+            for c_v in elem_counts.values():
+                gcd_all = math.gcd(gcd_all, c_v)
+            gcd_use = max(1, gcd_all)
+            formula = "".join(
+                f"{el}{(cnt // gcd_use) if (cnt // gcd_use) > 1 else ''}"
+                for el, cnt in elem_counts.items()
+            )
+            structure = CrystalStructure(lattice_ang, c_sites, formula=formula)
+
+    def _map_efg_unit(u_raw: str) -> Any:
+        ul = u_raw.strip().lower().replace(" ", "")
+        if ul in ("au", "a.u.", "hartree_au", "ha/bohr^2"):
+            return "hartree_au"
+        if "21" in ul:
+            return "1e21_V_per_m2"
+        if ul in ("v/m^2", "v_per_m2", "v.m^-2"):
+            return "V_per_m2"
+        if "ry_per" in ul:
+            return "ry_per_e_bohr2"
+        if "ry" in ul:
+            return "rydberg_au"
+        raise ValueError(f"Unsupported .magres EFG unit {u_raw!r}.")
+
+    efg_src = efg_total_raw if efg_total_raw else efg_parts_raw
+    efg_sites: Dict[int, EFGSiteData] = {}
+    for at_i in sorted(efg_src.keys()):
+        lbl_s, mat3, u_e = efg_src[at_i]
+        sp_fallback = atom_species_by_idx.get(at_i, lbl_s)
+        iso_sym = iso_map.get(at_i, sp_fallback)
+        try:
+            efg_sites[at_i] = EFGSiteData.from_efg_tensor(
+                at_i,
+                iso_sym,
+                mat3,
+                unit=_map_efg_unit(u_e),
+                quadrupole_barn_override=_resolve_q_override(at_i, iso_sym),
+                source=source,
+            )
+        except KeyError as exc:
+            warnings.append(f"skipped_non_nmr_element_site_{at_i} ({iso_sym}): {exc}")
+
+    ms_src = ms_total_raw if ms_total_raw else ms_parts_raw
+    shielding_sites: Dict[int, NMRShieldingSiteData] = {}
+    for at_i in sorted(ms_src.keys()):
+        lbl_s, mat3, u_m = ms_src[at_i]
+        if u_m.strip().lower() != "ppm":
+            raise ValueError(f"Unsupported .magres magnetic shielding unit {u_m!r}; expected 'ppm'.")
+        el_clean = _strip_element_symbol(atom_species_by_idx.get(at_i, lbl_s))
+        shielding_sites[at_i] = NMRShieldingSiteData(
+            site_index=at_i,
+            element=el_clean,
+            sigma_tensor_ppm=mat3,
+            source=source,
+        )
+
+    hyperfine_entries: List[HyperfineCouplingEntry] = []
+    for at_i in sorted(hfc_raw.keys()):
+        lbl_s, mat3, u_h = hfc_raw[at_i]
+        scale_mhz = _hfi_unit_to_mhz_scale(u_h)
+        sp_fallback = atom_species_by_idx.get(at_i, lbl_s)
+        iso_sym = iso_map.get(at_i, sp_fallback)
+        g_loc = g_map.get(at_i, 2.0)
+        try:
+            hyperfine_entries.append(
+                HyperfineCouplingEntry.from_spin_hyperfine_MHz(
+                    at_i,
+                    iso_sym,
+                    float(spin_projection_factor) * scale_mhz * mat3,
+                    g_tensor=g_loc,
+                    spin_site_index=None,
+                    resolution="site_summed",
+                    source=source,
+                )
+            )
+        except KeyError as exc:
+            warnings.append(f"skipped_non_nmr_hyperfine_site_{at_i} ({iso_sym}): {exc}")
+
+    return {
+        "efg_sites": efg_sites,
+        "shielding_sites": shielding_sites,
+        "hyperfine_entries": hyperfine_entries,
+        "epr_g_tensor": epr_g_tensor,
+        "structure": structure,
+        "susceptibility_tensor_1e6_cm3_per_mol": sus_tensor,
+        "warnings": warnings,
+        "meta": {
+            "format": magres_version or "magres-abinitio-v1.0",
+            "calculation": calc_meta,
+            "units": units_map,
+            "spin_projection_factor": float(spin_projection_factor),
+            "source": source,
         },
     }
 
