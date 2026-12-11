@@ -2660,7 +2660,7 @@ def run_periodic_anderson_camps(
 def render_kondo_doniach_pam_html(
     payload: Mapping[str, Any],
     *,
-    title: str = "Equipoise — 1D Kondo Lattice, Doniach Phase Diagram & Periodic Anderson Explorer",
+    title: str = "Kondo Lattice and Heavy Fermions in One Dimension: Screening, Ferromagnetism and the Periodic Anderson Model",
 ) -> str:
     """
     Renders a standalone zero-CDN interactive 4-tab HTML/Canvas explorer for:
@@ -2848,19 +2848,25 @@ def render_kondo_doniach_pam_html(
   }}
   th {{ color: var(--accent); background: rgba(25, 35, 61, 0.7); font-family: inherit; }}
   th:first-child, td:first-child {{ text-align: left; }}
+  .method {{ margin: 8px 0 0; padding: 7px 9px; font-size: 0.72rem; line-height: 1.5; color: var(--muted, #8b98a9); border-left: 3px solid var(--accent, #38bdf8); background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; text-align: left; }}
+  .method b {{ color: var(--text, inherit); font-weight: 600; margin-right: 3px; }}
+  .method b:not(:first-child) {{ margin-left: 8px; }}
+  .mtable {{ width: 100%; border-collapse: collapse; font-size: 0.76rem; }}
+  .mtable th, .mtable td {{ text-align: left !important; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.25); }}
+  .mtable td {{ color: var(--muted, #8b98a9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }}
 </style>
 </head>
 <body>
 <header>
   <h1>{safe_title}</h1>
-  <p>Canonical Sector Lanczos ED + Continued-Fraction Spectral Functions A_c(&omega;), A_f(&omega;) + Bond-Selective (12, 4, 4) Z<sub>2</sub><sup>F</sup> Hybrid Fermion-Spin CAMPS</p>
+  <p>Local moments coupled to conduction electrons: when do they form Kondo singlets, when do they order, and how does the periodic Anderson model reduce to the Kondo lattice? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
 </header>
 
 <div class="tabs">
-  <button class="tab-btn active" data-tab="tab-doniach">1. Half-Filled Doniach Competition (J_K vs J_H)</button>
-  <button class="tab-btn" data-tab="tab-doped">2. Doped Ferromagnetism vs Heavy-Fermion TLL</button>
-  <button class="tab-btn" data-tab="tab-pam">3. Periodic Anderson A_c(&omega;), A_f(&omega;) &amp; Schrieffer-Wolff</button>
-  <button class="tab-btn" data-tab="tab-camps">4. Hybrid (12, 4, 4) Z2F CAMPS vs 2-Site DMRG</button>
+  <button class="tab-btn active" data-tab="tab-doniach">1. Kondo screening versus magnetic correlations</button>
+  <button class="tab-btn" data-tab="tab-doped">2. Doped Kondo lattice: ferromagnetism</button>
+  <button class="tab-btn" data-tab="tab-pam">3. Periodic Anderson model: spectra and the Kondo limit</button>
+  <button class="tab-btn" data-tab="tab-camps">4. Method benchmark</button>
 </div>
 
 <main>
@@ -2872,8 +2878,8 @@ def render_kondo_doniach_pam_html(
     </div>
     <div class="grid-2">
       <div class="card">
-        <h2>Doniach Crossover: Local Kondo Singlet vs RKKY AFM &amp; Gaps</h2>
-        <p class="sub">Half-filled 1D Kondo-Heisenberg lattice (N_c = L): competition between on-site Kondo singlet formation &langle;s_c &middot; S_f&rangle; &rarr; &minus;3/4 and inter-site AFM exchange &langle;S<sub>f,i</sub> &middot; S<sub>f,i+1</sub>&rangle;.</p>
+        <h2>Kondo singlets versus antiferromagnetic correlations</h2>
+        <p class="sub">A local moment can either bind the conduction electron on its own site into a singlet (&langle;s<sub>c</sub> &middot; S<sub>f</sub>&rangle; &rarr; &minus;3/4) or correlate antiferromagnetically with the neighbouring moments. A larger Kondo coupling J<sub>K</sub> favours the first, exchange J<sub>H</sub> between moments the second: Doniach's competition. Spin and charge gaps are shown for the same points.</p>
         <canvas id="cv-doniach-corr"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#5eead4"></i>&minus;&langle;s<sub>c,i</sub> &middot; S<sub>f,i</sub>&rangle; (local Kondo singlet)</span>
@@ -2881,12 +2887,14 @@ def render_kondo_doniach_pam_html(
           <span><i class="dot" style="background:#fbbf24"></i>Spin gap &Delta;<sub>s</sub> / t</span>
           <span><i class="dot" style="background:#c084fc"></i>Charge gap &Delta;<sub>c</sub> / t</span>
         </div>
+        <div class="method"><b>Model</b> one-dimensional Kondo–Heisenberg lattice at half filling, 6 unit cells, open ends. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. A chain has no true long-range order; this is a crossover between correlation regimes. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h2>f-Spin Momentum Structure Factor S<sub>ff</sub>(q)</h2>
-        <p class="sub">Suppression of the antiferromagnetic q = &pi; RKKY peak as local Kondo singlets screen the f-moments.</p>
+        <h2>Spin structure factor of the local moments S<sub>ff</sub>(q)</h2>
+        <p class="sub">The peak at q = &pi; measures antiferromagnetic correlations between the moments. It is suppressed as Kondo singlets screen them.</p>
         <canvas id="cv-doniach-sq"></canvas>
         <div class="kpi-row" id="kpi-doniach"></div>
+        <div class="method"><b>Model</b> one-dimensional Kondo–Heisenberg lattice at half filling, 6 unit cells, open ends. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
       </div>
     </div>
   </section>
@@ -2899,20 +2907,22 @@ def render_kondo_doniach_pam_html(
     </div>
     <div class="grid-2">
       <div class="card">
-        <h2>Tsunetsugu-Sigrist-Ueda Kinetic Ferromagnetism: &langle;S<sub>tot</sub><sup>2</sup>&rangle; vs J_K / t</h2>
-        <p class="sub">Ground-state total spin jump from &langle;S<sub>tot</sub><sup>2</sup>&rangle; = 0 (paramagnetic heavy-fermion TLL) to saturated S<sub>tot</sub> = (L &minus; N<sub>c</sub>)/2 at strong J_K / t, and AFM J_H suppression.</p>
+        <h2>Ferromagnetism of the doped Kondo lattice</h2>
+        <p class="sub">With fewer conduction electrons than moments, strong Kondo coupling makes the ground state ferromagnetic: the total spin jumps from zero to (L &minus; N<sub>c</sub>)/2 (Tsunetsugu, Sigrist and Ueda). Antiferromagnetic exchange J<sub>H</sub> between the moments works against it.</p>
         <canvas id="cv-doped-s2"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#5eead4"></i>&langle;S<sub>tot</sub><sup>2</sup>&rangle; (J<sub>H</sub> = 0)</span>
           <span><i class="dot" style="background:#60a5fa"></i>S<sub>ff</sub>(q = 0) Bragg weight</span>
           <span><i class="dot" style="background:#fb7185"></i>&langle;S<sub>tot</sub><sup>2</sup>&rangle; (with AFM J<sub>H</sub> &gt; 0)</span>
         </div>
+        <div class="method"><b>Model</b> Kondo lattice with 4 conduction electrons on 6 unit cells, open ends. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h2>Unit-Cell Block Spin Fluctuations &langle;S<sub>tot, R</sub><sup>2</sup>&rangle;</h2>
-        <p class="sub">Macroscopic quadratic growth R(L&minus;R)+... in the ferromagnetic metal vs bounded/TLL profile in the paramagnetic regime.</p>
+        <h2>Spin of a block of R unit cells, &langle;S<sub>tot, R</sub><sup>2</sup>&rangle;</h2>
+        <p class="sub">In the ferromagnetic state the squared spin of a block grows quadratically with its size; in the paramagnetic state it stays small.</p>
         <canvas id="cv-doped-block"></canvas>
         <div class="kpi-row" id="kpi-doped"></div>
+        <div class="method"><b>Model</b> same doped chain. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
       </div>
     </div>
   </section>
@@ -2925,20 +2935,22 @@ def render_kondo_doniach_pam_html(
     </div>
     <div class="grid-2">
       <div class="card">
-        <h2>Orbital-Resolved Spectral Functions A<sub>c</sub>(&omega;) &amp; A<sub>f</sub>(&omega;)</h2>
-        <p class="sub">Continued-fraction Lanczos local retarded spectral densities at half-filling (N<sub>&uarr;</sub> = N<sub>&darr;</sub> = L): Kondo hybridization coherence gap at &omega; = 0 + Hubbard bands at &plusmn;U<sub>f</sub>/2.</p>
+        <h2>Spectral functions of the conduction and f electrons</h2>
+        <p class="sub">At half filling the hybridization between conduction and f electrons opens a gap at &omega; = 0 in both spectra, and the f electrons show Hubbard bands near &plusmn;U<sub>f</sub>/2.</p>
         <canvas id="cv-pam-spec"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#60a5fa"></i>Conduction A<sub>c</sub>(&omega;)</span>
           <span><i class="dot" style="background:#fb7185"></i>Correlated f-orbital A<sub>f</sub>(&omega;)</span>
         </div>
         <div class="kpi-row" id="kpi-pam"></div>
+        <div class="method"><b>Model</b> periodic Anderson model at half filling, 4 unit cells, open ends. <b>Method</b> exact ground state in the block of fixed N<sub>&uarr;</sub>, N<sub>&darr;</sub>; local Green's function by Lanczos continued fraction. <b>Status</b> exact for 4 unit cells; the discrete levels are broadened. <b>Code</b> <code>kondo.PeriodicAndersonChain.exact_sector_ed</code></div>
       </div>
       <div class="card">
-        <h2>Schrieffer-Wolff Convergence: PAM &rarr; Kondo Lattice (Fixed J<sub>K</sub><sup>SW</sup> = 8 V<sub>hyb</sub><sup>2</sup> / U<sub>f</sub>)</h2>
-        <p class="sub">As U<sub>f</sub> / t grows at fixed J<sub>K</sub><sup>SW</sup>, f-orbital double occupancy d<sub>f</sub> &rarr; 0 (&langle;S<sub>f</sub><sup>2</sup>&rangle; &rarr; 3/4) and PAM correlations converge quantitatively to KLM.</p>
+        <h2>From the Anderson model to the Kondo lattice</h2>
+        <p class="sub">When U<sub>f</sub> is increased at fixed J<sub>K</sub> = 8 V<sub>hyb</sub><sup>2</sup> / U<sub>f</sub>, double occupancy of the f level disappears (&langle;S<sub>f</sub><sup>2</sup>&rangle; &rarr; 3/4) and the correlations approach those of the Kondo lattice with that J<sub>K</sub> (Schrieffer–Wolff mapping).</p>
         <canvas id="cv-pam-sw"></canvas>
         <div id="sw-table-wrap"></div>
+        <div class="method"><b>Model</b> periodic Anderson model and Kondo lattice, 4 unit cells. <b>Method</b> exact ground states of both models compared. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.PeriodicAndersonChain.exact_sector_ed, kondo.KondoLatticeChain.exact_sector_ed</code></div>
       </div>
     </div>
   </section>
@@ -2946,19 +2958,21 @@ def render_kondo_doniach_pam_html(
   <section id="tab-camps" class="tab-pane">
     <div class="grid-2">
       <div class="card">
-        <h2>Bond-Resolved Entanglement Entropy S<sub>EE</sub>(k): Hybrid (12, 4, 4) CAMPS vs MPS</h2>
-        <p class="sub">Interleaved qubits (c<sub>i,&uarr;</sub>, c<sub>i,&darr;</sub>, S<sub>f,i</sub>): bond-selective FF (12), FS (4), SF (4) Clifford unitaries disentangle intra-cell Kondo Bell singlets while preserving (&minus;1)<sup>N<sub>c</sub></sup>.</p>
+        <h2>Benchmark: entanglement across each bond in two representations</h2>
+        <p class="sub">This tab compares numerical representations, not physics. A matrix-product state needs entanglement <i>ln 2</i> across the bond inside each Kondo singlet; a preceding Clifford basis change on selected bonds removes it while keeping the fermion parity.</p>
         <canvas id="cv-camps-ent"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#5eead4"></i>Hybrid (12, 4, 4) Z<sub>2</sub><sup>F</sup> CAMPS</span>
           <span><i class="dot" style="background:#fb7185"></i>Standard 2-Site DMRG (MPS, C = I)</span>
         </div>
+        <div class="method"><b>Model</b> Kondo lattice chains of 6 and 10 unit cells. <b>Method</b> variational matrix-product state with and without Clifford transformations (bond dimension 24). <b>Status</b> variational; compared with exact diagonalization where available. <b>Code</b> <code>kondo.run_kondo_lattice_camps</code></div>
       </div>
       <div class="card">
-        <h2>Variational Benchmark Summary Against Canonical Sector ED</h2>
-        <p class="sub">Direct comparison of variational energy, intra-cell FF/FS entanglement suppression, and conserved quantum numbers.</p>
+        <h2>Benchmark: variational energies against exact diagonalization</h2>
+        <p class="sub">Energy, entanglement and conserved quantum numbers of the two variational representations, next to the exact result.</p>
         <div class="kpi-row" id="kpi-camps"></div>
         <div id="camps-table-wrap" style="margin-top:12px;"></div>
+        <div class="method"><b>Model</b> same chains. <b>Method</b> as on the left. <b>Status</b> variational versus exact. <b>Code</b> <code>kondo.run_kondo_lattice_camps</code></div>
       </div>
     </div>
   </section>
