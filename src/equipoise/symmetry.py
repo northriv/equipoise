@@ -628,9 +628,14 @@ def _discover_continuous_spin_symmetry_pauli(
             if v != 0.0:
                 c_mat[r_i, a_ax] = v
 
-    gram = c_mat.T @ c_mat
-    evals, evecs = np.linalg.eigh(gram)
-    svals = tuple(float(math.sqrt(max(0.0, float(ev)))) for ev in evals)
+    # Singular values of C itself, not eigenvalues of the Gram matrix C^T C: squaring halves the
+    # precision (a conserved axis then shows up as ~1e-8 * |H| of rounding noise, whose size depends
+    # on the row order of `all_keys`, i.e. on the hash seed) and made U(1) detection flaky.
+    if c_mat.shape[0] < 3:
+        c_mat = np.vstack([c_mat, np.zeros((3 - c_mat.shape[0], 3), dtype=np.float64)])
+    _, sing, vt = np.linalg.svd(c_mat, full_matrices=False)
+    evecs = vt[::-1].T  # columns ordered by ascending singular value
+    svals = tuple(float(x) for x in sing[::-1])
 
     if svals[2] <= float(tol):
         return "SU(2)", (0.0, 0.0, 1.0), np.eye(3, dtype=np.float64), svals
