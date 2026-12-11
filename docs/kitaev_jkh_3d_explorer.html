@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</title>
+  <title>Equipoise — Kitaev–Heisenberg Model in a [111] Field: Phase Diagram</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -271,6 +271,17 @@
       border: 1px solid var(--card-border);
       color: var(--foreground);
     }
+      .method, .eq-cap p { color: var(--muted, var(--muted-foreground)); }
+    .eq-cap { margin: 10px 0 0; font-size: 12.4px; line-height: 1.55; }
+    .eq-cap h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent, var(--primary)); }
+    .eq-cap p { margin: 0 0 6px; }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; border-left: 3px solid var(--accent, var(--primary)); background: var(--card-2, var(--card)); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg, var(--foreground)); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
+    .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
+    .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
 
   <script>
@@ -320,50 +331,44 @@
       </div>
     </div>
     <div class="eq-header">
-      <h1>Orthogonal 3D (J, K, h_[111]) Kitaev–Heisenberg Phase Diagram Explorer</h1>
-      <p>3,757-voxel 3×3 (2^18 Lanczos ED) 3D phase domes, 3,757-voxel 4×2 periodic torus gap Δ, exact 4-sublattice Klein duality (J, K) ↔ (−J, K + 2J) (hidden SU(2) line K = −2J), and 84 4×4 (P = 32, 2^32 kamestm CAMPS) cross-section states with TV = 0 magic M₂/P.</p>
+      <h1>Phase Diagram of the Kitaev–Heisenberg Model in a [111] Magnetic Field</h1>
+      <p>Real Kitaev materials have Heisenberg exchange <code>J</code> besides the Kitaev coupling <code>K</code>. The cube shows which state wins as <code>J</code>, <code>K</code> and a field along [111] are varied: four magnetically ordered states (Néel, zigzag, stripy, ferromagnet), the two Kitaev spin liquids that survive near <code>J = 0</code>, an intermediate-field region for antiferromagnetic <code>K</code>, and the field-polarized state. At zero field the diagram has an exact symmetry <code>(J, K) → (−J, K + 2J)</code>.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Pauli σ^α = ±1 · 2^18 ED + 20-Coset Cl₂ Spin CAMPS</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Hamiltonian &amp; Operator Convention</div>
-          <code>H = ∑_{⟨i,j⟩_γ} [K σ_i^γ σ_j^γ + J σ_i·σ_j] − (h_[111]/√3) ∑_i (σ_i^x + σ_i^y + σ_i^z)</code> on 2D honeycomb bonds <code>γ ∈ {x,y,z}</code>. Uses <strong>Pauli normalization <code>σ^α ∈ {±1}</code></strong> (spin-1/2 <code>S^α = σ^α/2</code> differs by <code>4×</code> on <code>J, K</code> and <code>2×</code> on <code>h_[111]</code>). At <code>h_[111] = 0</code>, exact 4-sublattice Klein duality maps <code>(J, K) ↦ (−J, K + 2J)</code> (mapping <code>K = −2J</code> onto the hidden <code>SU(2)</code> Heisenberg line <code>K' = 0</code>). Periodic torus on <code>3×3</code> (<code>P = 18</code>) &amp; <code>4×2</code> (<code>P = 16</code>); PBC-<code>y</code> / OBC-<code>x</code> cylinder on <code>4×4</code> (<code>P = 32</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Hilbert-Space Basis &amp; 1D Qubit Ordering</div>
-          Full spin-1/2 computational <code>Z</code>-eigenbasis <code>{|0⟩, |1⟩}^{⊗P}</code> (<code>σ^z|0⟩ = +|0⟩, σ^z|1⟩ = −|1⟩</code>; non-commuting <code>K</code> and <code>h_[111]</code> break <code>U(1)_{S^z}</code> and flux <code>[H, W_p] ≠ 0</code>). For <code>4×4</code> cylinder <code>CAMPS</code>, 2D honeycomb sites are ordered along a 1D brickwall column-snake path minimizing maximum <code>x/y/z</code> bond span.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Stabilizer / Clifford Frame (20-Coset Spin CAMPS)</div>
-          Variational ansatz <code>|Ψ⟩ = C |ψ_MPS⟩</code> with <code>H_eff = C† H C</code> conjugated analytically in the symplectic binary Pauli table <code>PauliSumTable</code> (<code>𝔽_2^{2P}</code>). Two-site sweeps optimize MPS tensors jointly with 2-qubit Cliffords over the <strong>20 entangling cosets <code>Cl₂ / (Cl₁ × Cl₁)</code></strong> (<code>|Cl₂| = 11,520 = 20 × 24²</code>), audited by Clifford-invariant stabilizer Rényi-2 magic <code>M₂ = −ln ∑_P 2^{−N} ⟨Ψ|P|Ψ⟩⁴</code> (<code>FrameBenchmark</code> note: Clifford frames remove stabilizer/dimer entanglement exactly, while at generic non-integrable points larger equal-time MPS <code>χ</code> competes on energy).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Combination &amp; Guardrails</div>
-          <strong>3D Dome</strong>: Exact full-space <code>2^18 = 262,144</code> Lanczos ED across <code>3,757</code> <code>(J, K, h_[111])</code> voxels + <code>3,757</code>-voxel <code>4×2</code> (<code>dim = 65,536</code>) gap <code>Δ = E₁ − E₀</code> (residual <code>&lt; 10^{−11}</code>). <strong>Cross-Sections</strong>: Cooperative C++20 <code>kamestm</code> 2-site Spin <code>CAMPS</code> on <code>4×4</code> (<code>P = 32</code>, <code>dim = 2^32</code>, <code>χ ≤ 48</code>, multi-trial cross-field continuation enforcing <code>TV = 0</code>).
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>Phase colours, flux, order parameter</td><td>Kitaev–Heisenberg model in a [111] field, 18-site cluster (3 × 3 cells), 17 × 17 × 13 parameter points</td><td>Exact ground state of the full <code>2¹⁸</code>-dimensional space at every point; the phase is assigned by thresholds on the flux <code>⟨W_p⟩</code>, the ordered moments and the polarization</td><td>Ground states exact for 18 sites; phase labels and boundaries are a finite-size classification, not thermodynamic-limit boundaries</td></tr>
+          <tr><td>Gap</td><td>Same model, 16-site periodic cluster (4 × 2 cells)</td><td>Exact lowest two energies of the full <code>2¹⁶</code>-dimensional space</td><td>Exact for 16 sites</td></tr>
+          <tr><td>Marked cross-section points</td><td>Same model, 32 sites (4 × 4 cells)</td><td>Variational matrix-product state combined with Clifford transformations, bond dimension up to 48</td><td>Variational: an upper bound on the energy</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted, var(--muted-foreground));">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted, var(--muted-foreground)); margin: 8px 0 0;">No symmetry reduction is used in the exact diagonalizations (the field breaks spin conservation and makes the fluxes dynamical). Total run time of the scan: 99 minutes. Code: <code>examples/kitaev_heisenberg_jkh_3d_phase_diagram.py, docs/kitaev_jkh_3d_phase_diagram_results.json</code>.</p>
+        </details>
       </div>
     </details>
     <div class="eq-panel">
       <div class="py-2 space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
       <div class="flex flex-wrap items-center gap-1.5" id="axis-tabs">
-        <button data-ax="h" class="px-2 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">h_[111] Slice</button>
-        <button data-ax="K" class="px-2 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">K Slice</button>
-        <button data-ax="J" class="px-2 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">J Slice</button>
+        <button data-ax="h" class="px-2 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">Slice at fixed field</button>
+        <button data-ax="K" class="px-2 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Slice at fixed K</button>
+        <button data-ax="J" class="px-2 py-1 rounded font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Slice at fixed J</button>
         <input id="slice-slider" type="range" min="0" max="12" value="0" class="w-24 accent-[var(--primary)] ml-1" />
         <span id="slice-label" class="font-mono tabular-nums font-semibold min-w-[86px]">h = +0.00</span>
       </div>
       <div class="flex flex-wrap items-center gap-1.5">
         <select id="metric-sel" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] text-[var(--foreground)] font-medium">
-          <option value="phase">Color: Quantum Phase</option>
-          <option value="flux">Color: Flux ⟨W_p⟩</option>
-          <option value="ent">Color: Entanglement S_EE</option>
-          <option value="order">Color: Max Bragg Order m</option>
-          <option value="gap">Color: 4×2 Torus Gap Δ</option>
+          <option value="phase">Colour: phase</option>
+          <option value="flux">Colour: flux ⟨W_p⟩</option>
+          <option value="ent">Colour: entanglement entropy</option>
+          <option value="order">Colour: largest ordered moment</option>
+          <option value="gap">Colour: excitation gap (16 sites)</option>
         </select>
         <button id="pol-btn" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--card-border)] font-mono">
           Polarized: Clear
@@ -382,6 +387,7 @@
         <canvas id="slice2d" class="w-full block cursor-crosshair" height="410"></canvas>
       </div>
     </div>
+    <div class="eq-cap"><h3>How to read the cube</h3><p>Left: the three-dimensional parameter space; drag to rotate. Right: the selected slice. The Kitaev spin liquids are identified as the regions where the flux <code>⟨W_p⟩</code> stays large without magnetic order. The colour options show the quantities used to tell the phases apart.</p><div class="method"><b>Model</b> Kitaev–Heisenberg model in a [111] field, 18 sites (phases) and 16 sites (gap). <b>Method</b> exact ground states; phases assigned by thresholds on flux, ordered moments and polarization. <b>Status</b> exact for the clusters; phase boundaries are finite-size estimates. <b>Code</b> <code>examples/kitaev_heisenberg_jkh_3d_phase_diagram.py</code></div></div>
 
     <div class="space-y-1 pt-1.5 border-t border-[var(--card-border)] text-xs">
       <div id="readout" class="font-mono tabular-nums text-[var(--foreground)] truncate"></div>

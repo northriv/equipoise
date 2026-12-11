@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Kitaev Topological Spin Liquids & Real-Time Dynamics</title>
+  <title>Equipoise — Kitaev Spin Liquid: Vortices, Edge Modes and the Toric Code</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -271,6 +271,17 @@
       border: 1px solid var(--card-border);
       color: var(--foreground);
     }
+      .method, .eq-cap p { color: var(--muted, var(--muted-foreground)); }
+    .eq-cap { margin: 10px 0 0; font-size: 12.4px; line-height: 1.55; }
+    .eq-cap h3 { margin: 0 0 4px; font-size: 14px; color: var(--accent, var(--primary)); }
+    .eq-cap p { margin: 0 0 6px; }
+    .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; border-left: 3px solid var(--accent, var(--primary)); background: var(--card-2, var(--card)); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg, var(--foreground)); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border, var(--card-border)); }
+    .mtable th { color: var(--fg, var(--foreground)); font-weight: 600; }
+    .mtable td { color: var(--muted, var(--muted-foreground)); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
 
   <script>
@@ -320,31 +331,25 @@
       </div>
     </div>
     <div class="eq-header">
-      <h1>Kitaev Topological Spin Liquids & Real-Time Dynamics</h1>
-      <p>Microscopic 48×48 Kato 4-vortex non-Abelian Ising braiding, chiral Majorana edge vacancy bypass (P = 100,000 NEON Chebyshev), and 2D Toric Code closed-loop Born pinning (P = 1,000,000).</p>
+      <h1>Excitations of the Kitaev Spin Liquid: Majorana Zero Modes at Vortices, Chiral Edge Currents, and the Toric-Code Limit</h1>
+      <p>Two phases of the Kitaev honeycomb model are shown. In the chiral phase (tabs 1 and 2) each flux vortex binds a Majorana zero mode, exchanging vortices acts as a non-Abelian operation, and a one-way Majorana mode runs along edges and around defects. In the gapped phase with one dominant bond coupling the model reduces to the toric code (tab 3), whose excitations are Abelian and whose ground states are labelled by loops winding around the torus.</p>
     </div>
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Pauli σ^α = ±1 · ℤ₂ Majorana BdG + 𝔽₂ Stabilizer Tableau</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Hamiltonians &amp; Operator Conventions</div>
-          <strong>Tabs 1–2 (Chiral Kitaev)</strong>: <code>H = −∑_{⟨ij⟩_γ} K_γ σ_i^γ σ_j^γ − κ ∑_{⟨⟨ijk⟩⟩} σ_i^x σ_j^y σ_k^z</code> (<strong>Pauli <code>σ^α ∈ {±1}</code></strong>, conserved hexagon flux <code>[H, W_p] = 0</code>, chiral <code>κ &gt; 0</code> opening Chern <code>ν = ±1</code> gap). <strong>Tab 3 (2D Toric Code)</strong>: <code>H_TC = −J_e ∑_v A_v − J_m ∑_p B_p</code> (<code>A_v = ∏_{e∋v} X_e</code>, <code>B_p = ∏_{e∈∂p} Z_e</code>) on a <code>500×1000</code> torus (<code>P = 1,000,000</code> link qubits).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Hilbert-Space Basis (Fixed-Gauge Majorana BdG)</div>
-          Kitaev 4-Majorana representation <code>σ_j^α = i b_j^α c_j</code> in a fixed conserved <code>ℤ₂</code> bond-gauge sector <code>u_{jk}^α = i b_j^α b_k^α = ±1</code> (<code>W_p = ∏_{∂p} u_{jk}^α</code>; <code>π</code>-flux visons <code>W_p = −1</code> placed via bond-sign strings, site vacancies removing <code>c_v</code>). Reduces <code>2^P</code> spin Hilbert space to the <strong><code>P × P</code> real skew-symmetric single-particle Majorana basis</strong> <code>H_Maj(u) = (i/4) c^T A(u) c</code>.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Stabilizer Tableau Frame (Toric Code Born Pinning)</div>
-          Tab 3 tracks exact stabilizer generators <code>{±A_v, ±B_p, ±X_e, ±Z_e}</code> in the <strong>Aaronson–Gottesman symplectic binary tableau <code>(X, Z, r) ∈ 𝔽_2^{P × (2P+1)}</code></strong> (accelerated via exact <code>𝔽₂</code> homological closed-loop parity representation): sequential non-commuting projective <code>X_e / Z_e</code> measurements update the Clifford stabilizer state in polynomial time with exact <code>P = 1/2</code> anticommuting Born branching.
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Pipeline &amp; Guardrails</div>
-          <strong>Tab 1 (<code>48×48</code>, <code>P = 4,608</code>)</strong>: Skew-symmetric BdG + <strong>Kato adiabatic projector</strong> <code>∏_s P(s+ds)P(s)</code> certifying non-Abelian Ising braid phase <code>π/4</code> (<code>P = 0.5000</code>). <strong>Tab 2 (<code>P = 100,000</code>)</strong>: Sparse ARM NEON <strong>Chebyshev propagator</strong> <code>e^{−A(u)t}</code> (<code>&lt; 10^{−13}</code>). Any flux-breaking <code>[H, W_p] ≠ 0</code> term is deterministically refused (<code>SolverRefusalError</code>).
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · vortices and braiding</td><td>Kitaev honeycomb model with three-spin term (chiral phase), four vortices; 16 × 16 cluster shown, braiding on 48 × 48</td><td>Free Majorana fermions in a fixed flux background; adiabatic transport of the vortices</td><td>Exact for the model on the finite cluster</td></tr>
+          <tr><td>2 · edge mode</td><td>Same model on a cylinder with a vacancy</td><td>Time evolution of a Majorana wave packet in the fixed flux background</td><td>Exact for free Majoranas; numerical time stepping</td></tr>
+          <tr><td>3 · toric code</td><td>Toric code on a torus</td><td>Stabilizer formalism: successive measurements of non-commuting loop and bond operators</td><td>Exact</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted, var(--muted-foreground));">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted, var(--muted-foreground)); margin: 8px 0 0;">Braiding two vortices on the 48 × 48 cluster gives the transition probability 0.5000 expected for Ising anyons. Terms that would make the fluxes dynamical are refused, because the free-Majorana description would no longer hold. Code: <code>equipoise.kitaev</code>.</p>
+        </details>
       </div>
     </details>
     <div class="eq-panel">
@@ -352,13 +357,13 @@
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)] text-xs">
       <div class="flex items-center gap-1.5">
         <button id="tab-mzm" onclick="setTab('mzm')" class="px-2.5 py-1 rounded font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">
-          4-Vortex Majorana &amp; Kato Braid
+          1. Vortices and Majorana zero modes
         </button>
         <button id="tab-edge" onclick="setTab('edge')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
-          Chiral Edge Vacancy Bypass
+          2. Chiral edge mode
         </button>
         <button id="tab-toric" onclick="setTab('toric')" class="px-2.5 py-1 rounded font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--card-border)]">
-          Toric Code Loop Pinning
+          3. Toric-code limit
         </button>
       </div>
       <div id="controls-edge" class="hidden items-center gap-2">
@@ -385,6 +390,7 @@
     <div class="grid grid-cols-12 gap-3 items-center">
       <div class="col-span-8">
         <canvas id="vis-canvas" width="520" height="276" class="w-full rounded border border-[var(--card-border)] bg-[var(--card)]"></canvas>
+        <div id="eq-cap" class="eq-cap"></div>
       </div>
       <div id="side-metrics" class="col-span-4 space-y-2 text-xs"></div>
     </div>
@@ -613,5 +619,13 @@
   </script>
     </div>
   </div>
+<script>
+(function(){
+  const CAP = {"mzm": "<h3>Majorana zero modes bound to four vortices</h3><p>Brightness shows where the zero-energy Majorana states live: one is localized at each flux vortex. Four vortices share two fermionic levels, and moving one vortex around another rotates the state within that space. The operation depends only on the topology of the path, the defining property of non-Abelian anyons.</p><div class=\"method\"><b>Model</b> Kitaev honeycomb model with three-spin term, four vortices. <b>Method</b> free Majorana fermions in a fixed flux background; the braid by adiabatic transport on a 48 × 48 cluster. <b>Status</b> exact for the model on the finite cluster. <b>Code</b> <code>kitaev.KitaevHoneycombModel</code></div>", "edge": "<h3>A one-way Majorana wave packet travelling around a defect</h3><p>In the chiral phase the edge carries Majorana fermions in one direction only. The packet goes around the vacancy without being reflected, and reversing the sign of the three-spin term reverses its direction. This edge mode is what carries the half-quantized thermal Hall current.</p><div class=\"method\"><b>Model</b> same model on a cylinder with one site removed. <b>Method</b> time evolution of a Majorana wave packet in the fixed flux background. <b>Status</b> exact for free Majoranas; numerical time stepping. <b>Code</b> <code>kitaev.KitaevHoneycombModel</code></div>", "toric": "<h3>Toric code: fixing a ground state by measuring loops</h3><p>On a torus the toric code has four ground states, distinguished by the parity of loops winding around each direction (the sector selected above). Measuring individual bonds fixes the loop configuration step by step.</p><div class=\"method\"><b>Model</b> toric code on a torus. <b>Method</b> stabilizer formalism with successive projective measurements. <b>Status</b> exact. <b>Code</b> <code>kitaev.KitaevToricCode</code></div>"};
+  function show(k){ const el=document.getElementById("eq-cap"); if(el && CAP[k]) el.innerHTML=CAP[k]; }
+  ["mzm","edge","toric"].forEach(function(k){ const b=document.getElementById("tab-"+k); if(b) b.addEventListener("click", function(){ show(k); }); });
+  show("mzm");
+})();
+</script>
 </body>
 </html>
