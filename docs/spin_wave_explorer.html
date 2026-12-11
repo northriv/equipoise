@@ -138,6 +138,13 @@
     th { color: var(--accent); font-family: inherit; background: var(--card-2); }
     .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
     .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
   <script>
     (function() {
@@ -193,36 +200,26 @@
 
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Colpa J-Orthogonal Bogoliubov LSWT + kamestm Causal-Wavefront Loop/BKL Spin-Ice CMC</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Spin-Wave &amp; Dipolar Spin-Ice Hamiltonians</div>
-          <strong>LSWT (<code>S^α</code> spin-<code>S</code>)</strong>: <code>H = ∑_{(u,v)} S_u^T J_{uv} S_v + ∑_i S_i^T K_i S_i − ∑_i μ_B B·(g_i S_i)</code> with <code>SU(2)</code> coherent-state single-ion renormalization <code>K_i^eff = (1 − 1/2S_i) K_i</code> (<code>≡ 0</code> at <code>S=1/2</code>; exact <code>(2S−1)|D|</code> at <code>S ≥ 1</code>).
-          <strong>Pyrochlore Spin Ice (<code>σ_i = ±1</code> along local <code>⟨111⟩</code> <code>d̂_μ</code>)</strong>: <code>H/k_B = −J ∑_{⟨ij⟩} S_i·S_j + D r_nn³ ∑_{i&lt;j}[S_i·S_j/r³ − 3(S_i·r)(S_j·r)/r⁵]_Ewald − (μ_eff μ_B/k_B)∑_i (B·d̂_i)σ_i</code> (<code>J_eff = J/3 + 5D/3</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Local Holstein–Primakoff &amp; Tetrahedral Ising Bases</div>
-          <strong>LSWT Basis</strong>: Right-handed local spin triads <code>(e_{i,1}, e_{i,2}, e_{i,3}=n̂_i)</code> with <code>u_i = e_{i,1} − i e_{i,2}</code> and gauge-covariant site-phase Fourier modes <code>a_{R,μ} = N_cell^{−1/2} ∑_q e^{+i q·(R+τ_μ)} a_{q,μ}</code> forming the <code>2M×2M</code> Hermitian Nambu matrix <code>D(q)</code>.
-          <strong>Spin-Ice &amp; ¹⁷O NMR Bases</strong>: <code>16 L³</code> pyrochlore Ising spins coupled via 3D periodic Ewald dipole tensors <code>F_Ewald[p, α, j]</code> to both <code>8 L³</code> <code>Td</code> tetrahedral-center (<code>8a/8b</code>, <code>ν_Q = 0</code>) and <code>48 L³</code> <code>C₂v</code> bridging (<code>48f</code>, <code>6×6</code> <code>I = 5/2</code> rotated EFG <code>R_EFG = [ê_DyDy, ê_C2, ê_TiTi]</code>) oxygen nuclei (disambiguating <code>Fd-3m</code> Origin Choices 1 &amp; 2).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Para-Unitary Frame &amp; Ice-Rule Loop / BKL Kernel</div>
-          <strong>LSWT Frame</strong>: Colpa Cholesky Bogoliubov frame <code>T(q) Σ_z T(q)† = Σ_z</code> diagonalizing <code>T† D(q) T = diag(ω(q), ω(−q))</code> (Identity spin frame <code>C = I</code>).
-          <strong>Deterministic Spin-Ice CMC</strong>: Combines reversible <strong>Melko–Barkema <code>2-in-2-out</code> short-loop worm updates</strong> (tunneling across the Pauling manifold without <code>4 J_eff</code> monopole barriers) with <strong>discrete-geometric BKL residence-time jumps</strong> (<code>P_BKL ≡ P_Metropolis</code>, <code>TV = 0</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Guardrails &amp; Exact Verification</div>
-          <strong>LSWT</strong>: Refuses non-stationary states (<code>‖S_i × h_i^mol‖ &gt; ε</code> → <code>SolverRefusalError</code>), flags dynamical instabilities &amp; <code>1/S</code> breakdown (<code>ΔS_μ ≥ S_μ</code>), and matches <code>Bernu-12</code> XXZ+DM &amp; <code>Spin-1</code> 1-magnon ED to <code>&lt; 2×10^{−13}</code>.
-          <strong>Spin-Ice CMC</strong>: Slot-keyed <code>SplitMix64</code> + barrier-free <code>kamestm</code> 1D causal-wavefront PT achieves <strong>bit-for-bit parity (<code>max |ΔE| = 0.0</code>)</strong> across multi-threaded C++20 and Python, validated against exact <code>2^{16} = 65,536</code> partition functions.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · both panels</td><td>Triangular, kagome and square-lattice antiferromagnets with anisotropy, DM interaction and field (selector)</td><td>Linear spin-wave theory about the classical ordered state; neutron intensity from the transverse spin correlations</td><td>Approximate: non-interacting magnons</td></tr>
+          <tr><td>2 · state selection</td><td>Triangular Heisenberg antiferromagnet at <code>h = 3JS</code></td><td>Spin-wave zero-point energy of each classically degenerate state</td><td>Approximate: leading order in <code>1/S</code></td></tr>
+          <tr><td>2 · check</td><td>Fully polarized 12-site triangular cluster; 5-site spin-1 chain</td><td>Exact one-spin-flip states compared with spin-wave energies</td><td>Exact; agreement to <code>2×10⁻¹³</code></td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">The calculation refuses a starting state that is not a stationary point of the classical energy, and reports unstable modes and cases where the spin reduction exceeds the spin length. For <code>S ≥ 1</code> single-ion anisotropy is rescaled by <code>1 − 1/2S</code>. Code: <code>equipoise.lswt</code>.</p>
+        </details>
       </div>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Non-Collinear LSWT Dispersion &amp; INS I(q, ω)</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Triangular 1/3 Quantum ZPE Selection &amp; 1-Magnon ED Parity</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. Magnon bands and neutron scattering</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Why the 1/3 plateau is up-up-down</button>
     </div>
 
     <!-- TAB 0: LSWT DISPERSION & INS -->
@@ -241,14 +238,16 @@
       <div class="kpi-row" id="kpi-lswt"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Unpolarized INS Cross-Section Heatmap I_INS(q, ω) [μ_B² / meV] &amp; Magnon Branches</h3>
-          <p>Colpa para-unitary Bogoliubov branches ω_ν(q) overlaid on dipole-projected transverse neutron scattering intensity (δ_{αβ} − q̂_α q̂_β) S_m^{αβ}(q, ω).</p>
+          <h3>Inelastic neutron scattering intensity I(q, ω) [μ_B² / meV]</h3>
+          <p>What an unpolarized neutron experiment would measure along a high-symmetry path: intensity follows the magnon branches, weighted by how much each mode moves the spins perpendicular to the momentum transfer.</p>
           <canvas id="cv-lswt-ins"></canvas>
+          <div class="method"><b>Model</b> Heisenberg / XXZ model with DM and field, chosen in the selector above. <b>Method</b> linear spin-wave theory about the classical ordered state. Intensity from the transverse spin correlations of each mode. <b>Status</b> approximate: non-interacting magnons, no damping. <b>Code</b> <code>lswt.LinearSpinWaveModel</code></div>
         </div>
         <div class="card">
-          <h3>Spin-Wave Dispersion Branches ω_ν(q) [meV] Along High-Symmetry Path</h3>
-          <p>Exact unshifted eigenvalues of Σ_z D(q) preserving Goldstone zero modes, flat weathervane bands, and Larmor q = 0 uniform precession.</p>
+          <h3>Magnon energies ω(q) [meV] along the same path</h3>
+          <p>Features to look for: gapless Goldstone modes where a continuous symmetry is broken, the zero-energy flat band of the kagome antiferromagnet (lifted by the DM interaction), and the uniform <code>q = 0</code> precession mode at the Larmor frequency in a field.</p>
           <canvas id="cv-lswt-bands"></canvas>
+          <div class="method"><b>Model</b> same as the left panel. <b>Method</b> linear spin-wave theory about the classical ordered state. <b>Status</b> approximate: non-interacting magnons. <b>Code</b> <code>lswt.LinearSpinWaveModel</code></div>
         </div>
       </div>
     </div>
@@ -263,18 +262,20 @@
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>Chubukov–Golosov Quantum Order-by-Disorder at m/m_sat = 1/3 (h = 3 J S)</h3>
-          <p>Classical energy E_cl/N ≡ −0.5000 J is strictly degenerate across the continuous coplanar manifold S_A + S_B + S_C = (0,0,S), while quantum zero-point energy E_LSWT uniquely selects collinear uud (ψ = 0°).</p>
+          <h3>Which three-sublattice state wins at one third of saturation?</h3>
+          <p>At <code>h = 3JS</code> every coplanar state with <code>S_A + S_B + S_C = (0, 0, S)</code> has the same classical energy, <code>−0.5 J</code> per site. Quantum zero-point motion of the spin waves lifts this degeneracy and selects the collinear up-up-down state (<code>ψ = 0°</code>): order by disorder (Chubukov and Golosov).</p>
           <canvas id="cv-obd"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#94a3b8"></i>Classical Coherent Energy E_cl / N</span>
             <span><i class="sw" style="background:#38bdf8"></i>Quantum Zero-Point Corrected E_LSWT / N</span>
           </div>
+          <div class="method"><b>Model</b> triangular-lattice Heisenberg antiferromagnet in a field. <b>Method</b> zero-point energy of the spin waves, evaluated for each state of the degenerate classical manifold. <b>Status</b> approximate: leading order in <code>1/S</code>. <b>Code</b> <code>lswt.compare_triangular_uud_coplanar_zpe</code></div>
         </div>
         <div class="card">
-          <h3>Machine-Precision 1-Magnon Exact ED vs LSWT Verification</h3>
-          <p>All 12 modes on C₆ Bernu-12 Triangular XXZ + D_z (B_z = 8) and all 5 modes on periodic Spin-1 Easy-Axis Chain (D = −0.6, h_z = 15, coherent-state κ = 1 − 1/2S = 1/2).</p>
+          <h3>Check: spin-wave energies against exact one-magnon states</h3>
+          <p>In a fully polarized state a single spin flip is an exact eigenstate problem, and spin-wave theory must reproduce it exactly. Compared here: all 12 modes of a 12-site triangular XXZ cluster with DM interaction, and all 5 modes of a 5-site spin-1 chain with easy-axis anisotropy.</p>
           <div id="tbl-ed-parity" style="max-height:310px;overflow-y:auto;"></div>
+          <div class="method"><b>Model</b> fully polarized 12-site triangular cluster; 5-site spin-1 chain. <b>Method</b> exact diagonalization of the one-spin-flip sector versus linear spin-wave theory. <b>Status</b> both exact in this limit; agreement is a test of the implementation. <b>Code</b> <code>lswt.LinearSpinWaveModel, plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>
       </div>
     </div>

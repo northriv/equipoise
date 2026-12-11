@@ -138,6 +138,13 @@
     th { color: var(--accent); font-family: inherit; background: var(--card-2); }
     .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
     .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
+    .method b:not(:first-child) { margin-left: 8px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .mtable th { color: var(--fg); font-weight: 600; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
   </style>
   <script>
     (function() {
@@ -193,37 +200,30 @@
 
     <details class="eq-spec-box" open>
       <summary>
-        <span>▾ Model Hamiltonian, Solver Pipeline &amp; Basis / Stabilizer Frame Specification</span>
-        <span class="eq-spec-badge">Colpa J-Orthogonal Bogoliubov LSWT + kamestm Causal-Wavefront Loop/BKL Spin-Ice CMC</span>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
       </summary>
-      <div class="eq-spec-grid">
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">1. Exact Spin-Wave &amp; Dipolar Spin-Ice Hamiltonians</div>
-          <strong>LSWT (<code>S^α</code> spin-<code>S</code>)</strong>: <code>H = ∑_{(u,v)} S_u^T J_{uv} S_v + ∑_i S_i^T K_i S_i − ∑_i μ_B B·(g_i S_i)</code> with <code>SU(2)</code> coherent-state single-ion renormalization <code>K_i^eff = (1 − 1/2S_i) K_i</code> (<code>≡ 0</code> at <code>S=1/2</code>; exact <code>(2S−1)|D|</code> at <code>S ≥ 1</code>).
-          <strong>Pyrochlore Spin Ice (<code>σ_i = ±1</code> along local <code>⟨111⟩</code> <code>d̂_μ</code>)</strong>: <code>H/k_B = −J ∑_{⟨ij⟩} S_i·S_j + D r_nn³ ∑_{i&lt;j}[S_i·S_j/r³ − 3(S_i·r)(S_j·r)/r⁵]_Ewald − (μ_eff μ_B/k_B)∑_i (B·d̂_i)σ_i</code> (<code>J_eff = J/3 + 5D/3</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">2. Local Holstein–Primakoff &amp; Tetrahedral Ising Bases</div>
-          <strong>LSWT Basis</strong>: Right-handed local spin triads <code>(e_{i,1}, e_{i,2}, e_{i,3}=n̂_i)</code> with <code>u_i = e_{i,1} − i e_{i,2}</code> and gauge-covariant site-phase Fourier modes <code>a_{R,μ} = N_cell^{−1/2} ∑_q e^{+i q·(R+τ_μ)} a_{q,μ}</code> forming the <code>2M×2M</code> Hermitian Nambu matrix <code>D(q)</code>.
-          <strong>Spin-Ice &amp; ¹⁷O NMR Bases</strong>: <code>16 L³</code> pyrochlore Ising spins coupled via 3D periodic Ewald dipole tensors <code>F_Ewald[p, α, j]</code> to both <code>8 L³</code> <code>Td</code> tetrahedral-center (<code>8a/8b</code>, <code>ν_Q = 0</code>) and <code>48 L³</code> <code>C₂v</code> bridging (<code>48f</code>, <code>6×6</code> <code>I = 5/2</code> rotated EFG <code>R_EFG = [ê_DyDy, ê_C2, ê_TiTi]</code>) oxygen nuclei (disambiguating <code>Fd-3m</code> Origin Choices 1 &amp; 2).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">3. Para-Unitary Frame &amp; Ice-Rule Loop / BKL Kernel</div>
-          <strong>LSWT Frame</strong>: Colpa Cholesky Bogoliubov frame <code>T(q) Σ_z T(q)† = Σ_z</code> diagonalizing <code>T† D(q) T = diag(ω(q), ω(−q))</code> (Identity spin frame <code>C = I</code>).
-          <strong>Deterministic Spin-Ice CMC</strong>: Combines reversible <strong>Melko–Barkema <code>2-in-2-out</code> short-loop worm updates</strong> (tunneling across the Pauling manifold without <code>4 J_eff</code> monopole barriers) with <strong>discrete-geometric BKL residence-time jumps</strong> (<code>P_BKL ≡ P_Metropolis</code>, <code>TV = 0</code>).
-        </div>
-        <div class="eq-spec-item">
-          <div class="eq-spec-title">4. Solver Guardrails &amp; Exact Verification</div>
-          <strong>LSWT</strong>: Refuses non-stationary states (<code>‖S_i × h_i^mol‖ &gt; ε</code> → <code>SolverRefusalError</code>), flags dynamical instabilities &amp; <code>1/S</code> breakdown (<code>ΔS_μ ≥ S_μ</code>), and matches <code>Bernu-12</code> XXZ+DM &amp; <code>Spin-1</code> 1-magnon ED to <code>&lt; 2×10^{−13}</code>.
-          <strong>Spin-Ice CMC</strong>: Slot-keyed <code>SplitMix64</code> + barrier-free <code>kamestm</code> 1D causal-wavefront PT achieves <strong>bit-for-bit parity (<code>max |ΔE| = 0.0</code>)</strong> across multi-threaded C++20 and Python, validated against exact <code>2^{16} = 65,536</code> partition functions.
-        </div>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · both panels</td><td>Dipolar spin ice (Dy₂Ti₂O₇, Ho₂Ti₂O₇) or nearest-neighbour spin ice; 128 Ising spins</td><td>Classical Monte Carlo with loop moves and rejection-free single-spin updates; entropy by thermodynamic integration</td><td>Numerically exact for 128 spins; finite-size effects remain</td></tr>
+          <tr><td>1 · 16-spin option</td><td>Dy₂Ti₂O₇ parameters, one cubic cell</td><td>Enumeration of all <code>2¹⁶</code> states compared with Monte Carlo</td><td>Exact</td></tr>
+          <tr><td>2 · pinch points</td><td>Dipolar or nearest-neighbour spin ice at 0.18 K</td><td>Spin-flip structure factor of Monte Carlo configurations</td><td>Numerically exact for 128 spins</td></tr>
+          <tr><td>2 · [111] field</td><td>Nearest-neighbour spin ice in a field</td><td>Monte Carlo magnetization</td><td>Numerically exact for the cluster</td></tr>
+          <tr><td>3 · spectra</td><td>Dy₂Ti₂O₇; ¹⁷O at tetrahedron centres (8a/8b) and bridging sites (48f)</td><td>Dipolar fields by Ewald summation over Monte Carlo configurations; 48f spectrum from the <code>I = 5/2</code> Zeeman plus quadrupole Hamiltonian</td><td>Dipolar fields only, no adjustable parameter</td></tr>
+          <tr><td>3 · 1/T₁</td><td>Dy₂Ti₂O₇</td><td>Rate model: monopole hopping plus crystal-field activation</td><td>Phenomenological</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">Monte Carlo results agree with the exact enumeration of the 16-spin cell, and the C++ and Python implementations give identical energies. The loop moves connect two-in-two-out states without creating monopoles. Code: <code>equipoise.spin_ice</code>.</p>
+        </details>
       </div>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(2)">1. Dipolar Spin Ice CMC vs Single-Spin Freezing (Pauling &amp; T_c)</button>
-      <button class="tab-btn" onclick="setTab(3)">2. [h, h, l] Neutron Pinch Points &amp; [111] Kagome-Ice Plateau</button>
-      <button class="tab-btn" onclick="setTab(4)">3. Pyrochlore ¹⁷O(1) / ¹⁷O(2) NMR &amp; Monopole Coulomb Field</button>
+      <button class="tab-btn active" onclick="setTab(2)">1. Freezing, residual entropy and ordering</button>
+      <button class="tab-btn" onclick="setTab(3)">2. Pinch points and the kagome-ice plateau</button>
+      <button class="tab-btn" onclick="setTab(4)">3. ¹⁷O NMR: local fields from monopoles</button>
     </div>
 
     <!-- TAB 0: LSWT DISPERSION & INS -->
@@ -245,24 +245,26 @@
       <div class="kpi-row" id="kpi-ice"></div>
       <div class="grid-2">
         <div class="card">
-          <h3>Ramirez Entropy S(T)/k_B: Pauling ½ ln(3/2) Plateau &amp; Melko–Gingras Ordering</h3>
-          <p>First-moment logarithmic-mean thermodynamic integration from ln 2: single-spin Metropolis freezes on the 0.203 k_B plateau (dashed rose), whereas reversible short-loop CMC resolves the T_c ≈ 0.18 K dipolar ordering drop!</p>
+          <h3>Entropy S(T) / k_B: the Pauling plateau and what lies below it</h3>
+          <p>On cooling, the spins settle into two-in-two-out states and the entropy stops near the Pauling value <code>½ ln(3/2) ≈ 0.203 k_B</code> per spin, as in Ramirez's experiment. With single-spin-flip dynamics the simulation stays stuck there (dashed rose). Collective loop moves let it equilibrate further and reveal the long-range order that dipolar interactions favour below <code>T_c ≈ 0.18 K</code> (Melko and Gingras).</p>
           <canvas id="cv-ice-ent"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#2dd4bf"></i>Loop + BKL Deterministic CMC S(T)/k_B</span>
             <span><i class="sw" style="background:#fb7185"></i>Frozen Single-Spin Metropolis / Exact 2¹⁶ Ref</span>
             <span><i class="sw" style="background:#fbbf24"></i>Pauling ½ ln(3/2) = 0.20273 k_B</span>
           </div>
+          <div class="method"><b>Model</b> dipolar spin ice: Ising spins along local ⟨111⟩ axes with nearest-neighbour exchange and long-range dipolar interaction (Ewald sum); material chosen in the selector. <b>Method</b> classical Monte Carlo of Ising spins on the pyrochlore lattice (2×2×2 cubic cells, 128 spins) with loop moves that stay inside the two-in-two-out manifold. Entropy by integrating <code>C/T</code> down from <code>ln 2</code>. <b>Status</b> numerically exact for 128 spins; finite-size effects remain. <b>Code</b> <code>spin_ice.PyrochloreSpinIceModel</code></div>
         </div>
         <div class="card">
-          <h3>Specific Heat C_v(T)/k_B, 2-in-2-out Ice-Rule Fraction &amp; Monopole Density</h3>
-          <p>Schottky ice-freezing peak near T ~ J_eff, thermal monopole suppression n_mono(T) → 0, and sharp dipolar loop-ordering specific-heat spike at T_c ≈ 0.18 K in Dy₂Ti₂O₇.</p>
+          <h3>Specific heat, ice-rule fraction and monopole density</h3>
+          <p>The broad peak near <code>T ~ J_eff</code> marks the freezing into two-in-two-out tetrahedra; the density of ice-rule defects (magnetic monopoles) falls to zero below it. In Dy₂Ti₂O₇ a second, sharp peak at <code>T_c ≈ 0.18 K</code> signals dipolar ordering.</p>
           <canvas id="cv-ice-cv"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Specific Heat C_v(T)/k_B (Loop CMC)</span>
             <span><i class="sw" style="background:#fb7185"></i>Frozen Single-Spin C_v / Exact 2¹⁶ Ref</span>
             <span><i class="sw" style="background:#a78bfa"></i>Single-Monopole Density n_mono(T)</span>
           </div>
+          <div class="method"><b>Model</b> same as the left panel. <b>Method</b> classical Monte Carlo of Ising spins on the pyrochlore lattice (2×2×2 cubic cells, 128 spins) with loop moves that stay inside the two-in-two-out manifold. <b>Status</b> numerically exact for 128 spins. <b>Code</b> <code>spin_ice.PyrochloreSpinIceModel</code></div>
         </div>
       </div>
     </div>
@@ -279,19 +281,21 @@
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>[h, h, l] Polarized Neutron Scattering Pinch-Point Map I_SF(h, h, l)</h3>
-          <p>Divergence-free ice-rule constraint ∇·M = 0 creates bow-tie pinch-point singularities at (0, 0, ±2), (±1, ±1, ±1), and (±2, ±2, 0) in reciprocal lattice units.</p>
+          <h3>Polarized neutron scattering map in the (h, h, l) plane</h3>
+          <p>The ice rule makes the magnetization divergence-free, <code>∇·M = 0</code>. In reciprocal space this produces bow-tie shaped pinch points at <code>(0, 0, ±2)</code>, <code>(±1, ±1, ±1)</code> and <code>(±2, ±2, 0)</code>, the signature seen in Ho₂Ti₂O₇ (Fennell et al.).</p>
           <canvas id="cv-pinch" style="height:340px;"></canvas>
+          <div class="method"><b>Model</b> dipolar or nearest-neighbour spin ice at 0.18 K (selector). <b>Method</b> classical Monte Carlo of Ising spins on the pyrochlore lattice (2×2×2 cubic cells, 128 spins) with loop moves that stay inside the two-in-two-out manifold. Spin-flip structure factor from the sampled configurations. <b>Status</b> numerically exact for 128 spins; the map is coarse in <code>q</code>. <b>Code</b> <code>spin_ice.PyrochloreSpinIceModel</code></div>
         </div>
         <div class="card">
-          <h3>[111] Magnetic-Field Kagome-Ice 3.33 μ_B/ion Plateau &amp; Monopole Jump</h3>
-          <p>Pinning apical d̂₀ spins along B ∥ [111] stabilizes the 2D Kagome-Ice plateau at M_[111] = (1/3) μ_eff = 3.33 μ_B/ion before jumping to (1/2) μ_eff = 5.00 μ_B/ion (3-in-1-out) saturation.</p>
+          <h3>Magnetization in a [111] field: the kagome-ice plateau</h3>
+          <p>A field along [111] first pins the one spin per tetrahedron whose axis is parallel to it. The other three, lying in kagome planes, still obey the ice rule and stay disordered: a plateau at <code>M = μ_eff / 3 = 3.33 μ_B</code> per ion. A stronger field breaks the ice rule (three-in-one-out on every tetrahedron) and the magnetization jumps to <code>μ_eff / 2 = 5.00 μ_B</code>.</p>
           <canvas id="cv-kagome-ice" style="height:340px;"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Dy₂Ti₂O₇ Dipolar Spin Ice (T = 0.28 K)</span>
             <span><i class="sw" style="background:#2dd4bf"></i>NN Spin Ice (J_nn = 1 K, T = 0.22 K)</span>
             <span><i class="sw" style="background:#fbbf24"></i>Kagome-Ice 3.33 μ_B &amp; Saturation 5.00 μ_B</span>
           </div>
+          <div class="method"><b>Model</b> nearest-neighbour spin ice in a [111] field. <b>Method</b> classical Monte Carlo of Ising spins on the pyrochlore lattice (2×2×2 cubic cells, 128 spins) with loop moves that stay inside the two-in-two-out manifold. <b>Status</b> numerically exact for the simulated cluster. <b>Code</b> <code>spin_ice.scan_kagome_ice_111_field</code></div>
         </div>
       </div>
     </div>
@@ -330,6 +334,7 @@
             <span><i class="sw" style="background:#2dd4bf"></i>2-in-2-out Ice-Rule Tetrahedra (|Q| = 0)</span>
             <span><i class="sw" style="background:#fb7185"></i>3-in-1-out Magnetic Monopoles (|Q| = 1)</span>
           </div>
+          <div class="method"><b>Model</b> Dy₂Ti₂O₇ spin ice; oxygen at the centre of each Dy tetrahedron (no quadrupole splitting). <b>Method</b> dipolar field of every Dy³⁺ moment at the oxygen sites, summed over the periodic lattice (Ewald), for spin configurations sampled by Monte Carlo. <b>Status</b> dipolar fields only, no adjustable parameter. <b>Code</b> <code>spin_ice.simulate_spin_ice_17o_nmr</code></div>
         </div>
         <div class="card">
           <h3 id="title-o17-right">48f Bridging Framework ¹⁷O NMR (O(2) in Sala–Kitagawa 2012 / O(1) in Origin Choice 2, I = 5/2 C₂v EFG)</h3>
@@ -340,22 +345,24 @@
             <span><i class="sw" style="background:#38bdf8"></i>Antiparallel in-out Dy₂ Edge (2/3 in Ice Rule)</span>
             <span><i class="sw" style="background:#fbbf24"></i>Parallel in-in / out-out Dy₂ Edge (1/3 in Ice Rule)</span>
           </div>
+          <div class="method"><b>Model</b> same; oxygen bridging two Dy and two Ti (<code>I = 5/2</code>, <code>ν_Q = 1.15 MHz</code>, <code>η = 0.35</code>). <b>Method</b> dipolar field of every Dy³⁺ moment at the oxygen sites, summed over the periodic lattice (Ewald), for spin configurations sampled by Monte Carlo. Spectrum from the 6×6 nuclear Zeeman plus quadrupole Hamiltonian. <b>Status</b> exact for the nuclear spin; dipolar fields only. <b>Code</b> <code>spin_ice.simulate_spin_ice_17o_nmr</code></div>
         </div>
       </div>
       <div class="grid-2">
         <div class="card">
-          <h3>Monopole Coulomb Broadening σ_|B|,ice(T) &amp; Dual-Mechanism 1/T₁(T) (Monopole BPP + Kitagawa 2008 Orbach)</h3>
-          <p>Left scale (teal / amber): 8a/8b 2-in-2-out Coulomb field width σ_B [mT] &amp; monopole percentage. Right log₁₀ scale (violet): BPP monopole hopping peak around 2–5 K crossing over to high-T exp(−Δ_CEF/T) Orbach relaxation (Δ_CEF ≈ 300 K, Kitagawa et al. PRB 2008).</p>
+          <h3>Line width and relaxation rate versus temperature</h3>
+          <p>Left scale (teal, amber): width of the local-field distribution at the tetrahedron-centre oxygen in two-in-two-out surroundings, and the monopole fraction. Thermally excited monopoles act as magnetic charges and broaden the line through their <code>1/r²</code> fields. Right scale (violet, log): <code>1/T₁</code>, with a peak at 2–5 K from monopole hopping and thermally activated relaxation through the excited crystal-field level at higher temperature (<code>Δ_CEF ≈ 300 K</code>, Kitagawa et al., PRB 2008).</p>
           <canvas id="cv-o17-relax" style="height:285px;"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#2dd4bf"></i>8a/8b Coulomb Width σ_|B|,ice [mT]</span>
             <span><i class="sw" style="background:#fbbf24"></i>Monopole Fraction 100·n_mono [%]</span>
             <span><i class="sw" style="background:#a78bfa"></i>48f O(2) 20·log₁₀(1 + 1/T₁ [s⁻¹]) (Monopole + Orbach)</span>
           </div>
+          <div class="method"><b>Model</b> Dy₂Ti₂O₇ spin ice. <b>Method</b> width from the sampled field distribution; <code>1/T₁</code> from a two-mechanism rate model (monopole hopping, crystal-field activation). <b>Status</b> width: no adjustable dipolar parameter. <code>1/T₁</code>: phenomenological model. <b>Code</b> <code>spin_ice.simulate_spin_ice_17o_nmr</code></div>
         </div>
         <div class="card">
-          <h3>Fd-3m Crystallographic Site Disambiguation (Origin Choice 1 vs 2) &amp; 3D Ewald Verification</h3>
-          <p>Both International Tables conventions appear in spin-ice literature, and ¹⁷O₂ gas annealing enriches both sites simultaneously (1 : 6 ratio). <code>simulate_spin_ice_17o_nmr</code> simulates both explicitly with zero free dipolar parameters.</p>
+          <h3>Which oxygen is O(1)? Two labelling conventions</h3>
+          <p>The two settings of space group Fd-3m (origin choices 1 and 2) swap the labels O(1) and O(2), and both appear in the spin-ice literature. ¹⁷O enrichment by gas annealing populates both sites (ratio 1 : 6), so both are simulated and labelled here by Wyckoff position (8a/8b and 48f).</p>
           <table>
             <thead>
               <tr>
@@ -397,6 +404,7 @@
               </tr>
             </tbody>
           </table>
+          <div class="method"><b>Model</b> pyrochlore structure of Dy₂Ti₂O₇. <b>Method</b> site positions from the space group; fields as above. <b>Status</b> exact geometry. <b>Code</b> <code>spin_ice.simulate_spin_ice_17o_nmr</code></div>
         </div>
       </div>
     </div>
