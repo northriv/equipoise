@@ -180,7 +180,11 @@ NUCLEAR_ISOTOPES: Dict[str, NuclearIsotope] = {
     "135Ba": NuclearIsotope("135Ba", 1.5, 4.2297329, 0.160, 0.06592),
     "137Ba": NuclearIsotope("137Ba", 1.5, 4.7314833, 0.245, 0.11232),
     "138La": NuclearIsotope("138La", 5.0, 5.6176563, 0.450, 0.00090),
-    "139La": NuclearIsotope("139La", 3.5, 6.0141876, 0.200, 0.99910),
+    # Q(139La) = +0.206(4) barn: IAEA evaluated nuclear electric quadrupole moment
+    # (N. J. Stone, At. Data Nucl. Data Tables 111-112, 1 (2016); INDC(NDS)-0833 (2021))
+    # from relativistic Fock-space coupled-cluster atomic hyperfine calibration
+    # (I. Itkin, E. Eliav, & U. Kaldor, Theor. Chem. Acc. 129, 409 (2011); P. Pyykko, Mol. Phys. 116, 1328 (2018)).
+    "139La": NuclearIsotope("139La", 3.5, 6.0141876, 0.206, 0.99910),
     "141Pr": NuclearIsotope("141Pr", 2.5, 13.037, -0.0589, 1.0),
     "143Nd": NuclearIsotope("143Nd", 3.5, -2.320, -0.630, 0.122),
     "145Nd": NuclearIsotope("145Nd", 3.5, -1.431, -0.330, 0.083),

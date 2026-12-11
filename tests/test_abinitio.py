@@ -611,6 +611,154 @@ _atom_site_fract_z
         self.assertAlmostEqual(yb_proj["spin_per_muB_J_factor"], 0.125, places=12)
         self.assertAlmostEqual(yb_proj["dft_spin_to_J_moment_scale"], 0.25, places=12)
 
+    def test_139la_iaea_quadrupole_moment_and_deterministic_paw_gipaw_safeguards(self) -> None:
+        # (A) IAEA Stone (2016/2021) / Itkin-Eliav-Kaldor (2011) Q(139La) = +0.206(4) barn & override scaling
+        la_iso = eq.get_nuclear_isotope("139La")
+        self.assertAlmostEqual(la_iso.quadrupole_barn, 0.206, places=9)
+        efg_sample = """
+     ----- total EFG -----
+     La  1        0.750000        0.000000        0.000000
+     La  1        0.000000        0.750000        0.000000
+     La  1        0.000000        0.000000       -1.500000
+"""
+        p_iaea = eq.parse_qe_gipaw_output(efg_sample)
+        p_legacy = eq.parse_qe_gipaw_output(efg_sample, site_quadrupole_barn_overrides={"139La": 0.200})
+        self.assertAlmostEqual(
+            p_legacy["efg_sites"][0].nu_Q_MHz / p_iaea["efg_sites"][0].nu_Q_MHz,
+            0.200 / 0.206,
+            places=12,
+        )
+
+        # (B1) UPF XML metadata inspection & deterministic repair of missing GIPAW orbital cutoff attributes
+        upf_no_gipaw = '<UPF version="2.0.1"><PP_HEADER element="O" pseudo_type="PAW" is_paw="true" has_gipaw="false" z_valence="6.0" wfc_cutoff="48.0" rho_cutoff="380.0" mesh_size="4"/></UPF>'
+        rep_no = eq.inspect_upf_pseudopotential(upf_no_gipaw)
+        self.assertFalse(rep_no["has_gipaw_reconstruction_data"])
+        self.assertTrue(any("upf_missing_gipaw_reconstruction" in w for w in rep_no["warnings"]))
+
+        upf_missing_attrs = """<UPF version="2.0.1">
+  <PP_HEADER element="La" pseudo_type="PAW" is_paw="true" has_gipaw="true" paw_as_gipaw="false" z_valence="11.0" wfc_cutoff="45.0" rho_cutoff="360.0" mesh_size="4"/>
+  <PP_MESH mesh="4"><PP_R>0.50 1.20 1.65 2.40</PP_R></PP_MESH>
+  <PP_PSWFC>
+    <PP_CHI.1 index="1" label="5P" l="1" cutoff_radius="1.50" ultrasoft_cutoff_radius="1.65"></PP_CHI.1>
+  </PP_PSWFC>
+  <PP_PAW>
+    <PP_AUGMENTATION cutoff_r="-1.0" cutoff_r_index="3"></PP_AUGMENTATION>
+  </PP_PAW>
+  <PP_GIPAW gipaw_data_format="2">
+    <PP_GIPAW_CORE_ORBITALS number_of_core_orbitals="1">
+      <PP_GIPAW_CORE_ORBITAL.1 index="1" label="1S"></PP_GIPAW_CORE_ORBITAL.1>
+    </PP_GIPAW_CORE_ORBITALS>
+    <PP_GIPAW_ORBITALS number_of_valence_orbitals="1">
+      <PP_GIPAW_ORBITAL.1 index="1" label="5P" l="1"></PP_GIPAW_ORBITAL.1>
+    </PP_GIPAW_ORBITALS>
+  </PP_GIPAW>
+</UPF>"""
+        rep_fix = eq.inspect_upf_pseudopotential(upf_missing_attrs, fix_missing_gipaw_orbital_cutoffs=True)
+        self.assertTrue(rep_fix["has_gipaw_reconstruction_data"])
+        self.assertEqual(rep_fix["missing_gipaw_cutoff_attributes"], 1)
+        self.assertTrue(rep_fix["augmentation_negative_cutoff_r"])
+        self.assertEqual(rep_fix["num_patched_tags"], 2)
+        rep_recheck = eq.inspect_upf_pseudopotential(rep_fix["patched_upf_text"])
+        self.assertEqual(rep_recheck["missing_gipaw_cutoff_attributes"], 0)
+        self.assertFalse(rep_recheck["augmentation_negative_cutoff_r"])
+
+        # (B2) Magnetic PAW `local-TF` refusal in `export_qe_pw_input` & preflight pitfall audit
+        struct_ox = eq.CrystalStructure(
+            np.diag([3.90, 3.90, 12.00]),
+            [
+                eq.CrystalSite(0, "M1", "Ni", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), is_magnetic=True),
+                eq.CrystalSite(1, "O1", "O", (0.5, 0.0, 0.0), (1.95, 0.0, 0.0), is_magnetic=False),
+                eq.CrystalSite(2, "La1", "La", (0.5, 0.5, 0.25), (1.95, 1.95, 3.00), is_magnetic=False),
+            ],
+            formula="LaNiO",
+        )
+        with self.assertRaises(eq.SolverRefusalError):
+            eq.export_qe_pw_input(
+                struct_ox,
+                site_starting_magnetization={"M1": 0.4},
+                mixing_mode="local-TF",
+            )
+        pw_safe = eq.export_qe_pw_input(struct_ox, site_starting_magnetization={"M1": 0.4})
+        self.assertIn("verbosity = 'high'", pw_safe)
+        self.assertIn("mixing_mode = 'plain'", pw_safe)
+        self.assertIn("mixing_beta = 0.25", pw_safe)
+
+        upf_ni = '<UPF version="2.0.1"><PP_HEADER element="Ni" pseudo_type="PAW" is_paw="true" has_gipaw="true" paw_as_gipaw="true" z_valence="10.0" wfc_cutoff="52.0" rho_cutoff="416.0" mesh_size="4"/><PP_GIPAW gipaw_data_format="2"><PP_GIPAW_CORE_ORBITALS number_of_core_orbitals="1"><PP_GIPAW_CORE_ORBITAL.1/></PP_GIPAW_CORE_ORBITALS></PP_GIPAW></UPF>'
+        upf_o = '<UPF version="2.0.1"><PP_HEADER element="O" pseudo_type="PAW" is_paw="true" has_gipaw="true" paw_as_gipaw="true" z_valence="6.0" wfc_cutoff="48.0" rho_cutoff="384.0" mesh_size="4"/><PP_GIPAW gipaw_data_format="2"><PP_GIPAW_CORE_ORBITALS number_of_core_orbitals="1"><PP_GIPAW_CORE_ORBITAL.1/></PP_GIPAW_CORE_ORBITALS></PP_GIPAW></UPF>'
+        upfs = {"Ni": upf_ni, "O": upf_o, "La": rep_fix["patched_upf_text"]}
+
+        pf_bad = eq.preflight_qe_gipaw_calculation(
+            struct_ox,
+            upf_files=upfs,
+            ecutwfc_ry=40.0,
+            ecutrho_ry=240.0,
+            nbnd=10,
+            nspin=2,
+            mixing_mode="local-TF",
+            gipaw_jobs=("efg", "hyperfine"),
+            include_core_relax=True,
+        )
+        self.assertFalse(pf_bad["passed"])
+        err_joined = "\n".join(pf_bad["errors"])
+        warn_joined = "\n".join(pf_bad["warnings"])
+        self.assertIn("unsafe_local_tf_magnetic_paw_mixing", err_joined)
+        self.assertIn("qe_gipaw_efg_nspin2_bug", err_joined)
+        self.assertIn("nbnd_below_occupied_electrons", err_joined)
+        self.assertIn("insufficient_ecutwfc", warn_joined)
+        self.assertIn("low_paw_ecutrho_ratio", warn_joined)
+        self.assertIn("core_relax_neighbor_overlap", warn_joined)
+
+        pf_good_efg = eq.preflight_qe_gipaw_calculation(
+            struct_ox, upf_files=upfs, ecutwfc_ry=56.0, ecutrho_ry=448.0, nspin=1, gipaw_jobs=("efg",)
+        )
+        self.assertTrue(pf_good_efg["passed"])
+        self.assertEqual(pf_good_efg["errors"], [])
+
+        # (B3) Post-flight `pw.out` and `gipaw.out` safeguards (`nspin=2` EFG bug, `select_spin` flip, `core-relax` overlap)
+        pw_bad_out = """
+     CELL_PARAMETERS (angstrom)
+       3.90 0.00 0.00
+       0.00 3.90 0.00
+       0.00 0.00 12.0
+     ATOMIC_POSITIONS (crystal)
+       Ni 0.0 0.0 0.0
+       O  0.5 0.0 0.0
+     negative rho (up, down):  0.420E+00  0.180E+00
+     total magnetization       =     1.24 Bohr mag/cell
+     convergence NOT achieved after 100 iterations: stopping
+"""
+        pw_diag = eq.parse_qe_pw_structure(pw_bad_out)
+        self.assertEqual(pw_diag["nspin"], 2)
+        self.assertFalse(pw_diag["scf_converged"])
+        self.assertTrue(any("scf_not_converged" in w for w in pw_diag["warnings"]))
+        self.assertTrue(any("residual_negative_rho" in w for w in pw_diag["warnings"]))
+
+        gipaw_nspin2_out = """
+     SPIN  1
+     SPIN  2
+     select_spin: s_maj=2 s_min=1 rho_diff=   -1.850000
+     ----- total EFG -----
+     O   2        0.200000        0.000000        0.000000
+     O   2        0.000000        0.200000        0.000000
+     O   2        0.000000        0.000000       -0.400000
+     ----- total dipolar (symmetrized) -----
+     O   2        1.000000        0.000000        0.000000
+     O   2        0.000000        1.000000        0.000000
+     O   2        0.000000        0.000000       -2.000000
+     ----- Fermi contact in MHz -----
+                  bare            GIPAW        core-relax         total
+     O   2       -8.000000       -4.000000       25.000000       13.000000
+"""
+        g_diag = eq.parse_qe_gipaw_output(gipaw_nspin2_out, structure=struct_ox, include_core_relax=True)
+        gw = "\n".join(g_diag["warnings"])
+        self.assertIn("qe_gipaw_efg_nspin2_bug", gw)
+        self.assertIn("gipaw_select_spin_sign_flipped", gw)
+        self.assertIn("gipaw_unnormalized_spin_density", gw)
+        self.assertIn("core_relax_neighbor_overlap", gw)
+        self.assertTrue(g_diag["meta"]["select_spin"]["global_sign_flipped"])
+        with self.assertRaises(eq.SolverRefusalError):
+            eq.parse_qe_gipaw_output(gipaw_nspin2_out, strict_efg_nspin1=True)
+
 
 if __name__ == "__main__":
     unittest.main()
