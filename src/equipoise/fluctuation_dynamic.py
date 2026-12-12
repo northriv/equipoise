@@ -74,6 +74,8 @@ class DynamicSusceptibility:
     n_tau: int | None
     dtau_times_bandwidth: float | None
     orbital_occupations_per_spin: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    # chi0(q, tau = beta^-); equals chi_tau0 for density pairs, differs for pairs of different orbitals
+    chi_tau_beta: np.ndarray | None = None
 
     @property
     def n_matsubara(self) -> int:
@@ -191,6 +193,7 @@ def matsubara_bare_susceptibility(
     f = _fermi(ns.xi / ns.kT)
     beta = 1.0 / ns.kT
     chi_tau0 = _correlate(_band_function(ns, f, True), _band_function(ns, 1.0 - f, False), pb)
+    chi_tau_beta = _correlate(_band_function(ns, 1.0 - f, True), _band_function(ns, f, False), pb)
     tail = high_frequency_tail_coefficient(ns, pb)
     occ = np.einsum("ijan,ijn->a", np.abs(ns.evecs) ** 2, f) / float(n1 * n2)
     key = str(method).strip().lower()
@@ -205,24 +208,33 @@ def matsubara_bare_susceptibility(
         dtau = beta / nt
         dtw = dtau * float(np.max(ns.xi) - np.min(ns.xi))
         theta = omegas * dtau
-        atten = np.where(theta == 0.0, 1.0, (np.sin(0.5 * theta) / np.where(theta == 0.0, 1.0, 0.5 * theta)) ** 2)
+        safe = np.where(theta == 0.0, 1.0, theta)
+        atten = np.where(theta == 0.0, 1.0, 2.0 * (1.0 - np.cos(safe)) / safe**2)
+        # end-point weight of the piecewise-linear interpolant; chi0(tau) of pairs of different orbitals is
+        # not periodic (chi0(0+) - chi0(beta-) is a commutator), so tau = 0 and tau = beta are kept separately
+        edge = np.where(theta == 0.0, 0.5, (1.0 + 1j * safe - np.exp(1j * safe)) / safe**2)
         x0 = np.zeros((nm, n1, n2, pb.size, pb.size), dtype=np.complex128)
         log_f = -np.logaddexp(0.0, ns.xi * beta)  # log f
         log_h = -np.logaddexp(0.0, -ns.xi * beta)  # log (1 - f)
-        for j in range(nt):
+        for j in range(nt + 1):
             tau = j * dtau
             chi = _correlate(
                 _band_function(ns, np.exp(tau * ns.xi + log_f), True),
                 _band_function(ns, np.exp(-tau * ns.xi + log_h), False),
                 pb,
             )
-            phase = atten * dtau * np.exp(1j * omegas * tau)
+            if j == 0:
+                phase = edge * dtau
+            elif j == nt:
+                phase = np.conj(edge) * dtau  # exp(i Omega beta) = 1
+            else:
+                phase = atten * dtau * np.exp(1j * omegas * tau)
             x0 += phase[:, None, None, None, None] * chi[None]
     else:
         raise ValueError("method must be 'fft' or 'direct'.")
     return DynamicSusceptibility(
         x0=x0, omegas=omegas, tail=tail, chi_tau0=chi_tau0, pairs=pb, kT=float(ns.kT), method=key, n_tau=nt, dtau_times_bandwidth=dtw,
-        orbital_occupations_per_spin=np.real(occ),
+        orbital_occupations_per_spin=np.real(occ), chi_tau_beta=chi_tau_beta,
     )
 
 
@@ -241,7 +253,8 @@ def audit_dynamic_susceptibility(dyn: DynamicSusceptibility, ns: NormalState, *,
         discretization error of the FFT route; machine precision for `direct`);
       * `tail_rel`: `Omega^2 X0` at the largest frequency against the analytic `C2` (how far the
         cutoff is into the asymptotic regime; informational);
-      * `sum_rule_rel`: `kT sum_j X0(i Omega_j)` closed with the `C2` tail against `chi0(tau = 0)`;
+      * `sum_rule_rel`: `kT sum_j X0(i Omega_j)` closed with the `C2` tail against
+        `[chi0(tau = 0^+) + chi0(tau = beta^-)] / 2` (the two limits differ only for pairs of different orbitals);
       * `local_sum_rule_abs`: `(1/N) sum_q chi0_{(aa),(aa)}(tau = 0) = n_a (1 - n_a)` per spin (Wick).
     """
     static = bare_susceptibility(ns, dyn.pairs).x0
@@ -256,7 +269,9 @@ def audit_dynamic_susceptibility(dyn: DynamicSusceptibility, ns: NormalState, *,
     herm = dyn.x0[1:] + np.conj(np.swapaxes(dyn.x0[1:], -1, -2))
     total = dyn.kT * (dyn.x0[0] + np.sum(herm, axis=0))
     total = total + dyn.kT * 2.0 * dyn.tail * _tail_sum(nm, 2) / (2.0 * math.pi * dyn.kT) ** 2
-    out["sum_rule_rel"] = float(np.max(np.abs(total - dyn.chi_tau0))) / max(float(np.max(np.abs(dyn.chi_tau0))), 1.0e-300)
+    # the symmetric frequency sum converges to the mean of the two one-sided limits
+    target = dyn.chi_tau0 if dyn.chi_tau_beta is None else 0.5 * (dyn.chi_tau0 + dyn.chi_tau_beta)
+    out["sum_rule_rel"] = float(np.max(np.abs(total - target))) / max(float(np.max(np.abs(target))), 1.0e-300)
     dens = dyn.pairs.density_indices()
     n1, n2 = dyn.chi_tau0.shape[:2]
     local = np.real(np.sum(dyn.chi_tau0[:, :, dens, dens], axis=(0, 1))) / float(n1 * n2)

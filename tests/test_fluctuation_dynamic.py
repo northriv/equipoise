@@ -60,6 +60,33 @@ class TestBareMatsubaraSusceptibility(unittest.TestCase):
         self.assertGreater(fd.audit_dynamic_susceptibility(self.ref, self.ns)["tail_rel"], audit["tail_rel"])
 
 
+class TestMultiOrbitalSite(unittest.TestCase):
+    """Pairs of different orbitals on one site: chi0(tau) is not periodic (jump = a commutator)."""
+
+    def test_fft_route_is_second_order_for_orbital_off_diagonal_pairs(self):
+        import equipoise as eq
+
+        blocks = {(0, 0, 0): [[0.3, 0.15], [0.15, -0.4]], (1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]], (-1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]],
+                  (0, 1, 0): [[-0.8, -0.2], [-0.2, -0.5]], (0, -1, 0): [[-0.8, -0.2], [-0.2, -0.5]]}
+        keys = sorted(blocks)
+        wtb = eq.WannierTightBinding(num_wann=2, r_vectors=np.array(keys), ndegen=np.ones(len(keys), dtype=np.int64),
+                                     h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128), orbital_site_indices=[0, 0], orbital_labels=["a", "b"])
+        ns = fp.normal_state(wtb, nk=6, kT=0.25, density=1.6)
+        pairs = fp.same_site_pairs(ns.orbital_site_indices)
+        ref = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=4, method="direct")
+        self.assertGreater(float(np.max(np.abs(ref.chi_tau0 - ref.chi_tau_beta))), 1e-2)  # the jump exists
+        dens = pairs.density_indices()
+        self.assertLess(float(np.max(np.abs((ref.chi_tau0 - ref.chi_tau_beta)[:, :, dens, dens]))), 1e-12)  # not for densities
+        errs = []
+        for nt in (64, 128):
+            d = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=4, n_tau=nt)
+            errs.append(max(float(np.max(np.abs(d.x0[m] - ref.x0[m])) / np.max(np.abs(ref.x0[m]))) for m in range(4)))
+        self.assertLess(errs[1], 3e-3)
+        self.assertAlmostEqual(errs[0] / errs[1], 4.0, delta=0.6)  # a periodic transform would give 2 (first order)
+        big = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=64, method="direct")
+        self.assertLess(fd.audit_dynamic_susceptibility(big, ns)["sum_rule_rel"], 1e-3)
+
+
 class TestEqualTimeCorrelations(unittest.TestCase):
     def test_noninteracting_limit_and_pauli_violation_at_second_order(self):
         ns = _bilayer_state()
