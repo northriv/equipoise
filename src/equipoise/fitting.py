@@ -6,7 +6,7 @@ Experimental Dataset Ingestion (`F12`) & Declarative Multi-Dataset Fitter (`F6`)
 
 Provides the shared pure-Python + NumPy (zero `scipy` dependencies) experimental data ingestion,
 declarative parameter fitting, identifiability SVD auditing, and single-crystal tensor inversion
-infrastructure used across both Ruby optical thermometry (`F1-F13`) and NMR/ODMR (`F14-F22`):
+infrastructure used across both ruby optical spectroscopy (`F1-F13`) and NMR/ODMR (`F14-F22`):
 
 1. **Experimental Dataset Loader & Validator (`load_dataset`, `LoadedDataset`, F12)**:
    - Reads standard 1-header-row CSV files paired with a declarative JSON manifest (`manifest.json`

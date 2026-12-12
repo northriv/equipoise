@@ -5,7 +5,7 @@ CIF Neighbor-Shell Enumeration, Substitutional Disordered Lattices & Nuclear Spi
 ===============================================================================================
 
 Provides the shared crystallographic structure-to-disorder foundation (`equipoise.substitutional_lattice`)
-used across Ruby optical thermometry (`F8` pair bond geometry, `F10` excitation migration KMC) and
+used across ruby optical spectroscopy (`F8` pair bond geometry, `F10` excitation migration KMC) and
 NMR/ODMR (`F19` Cluster-Correlation Expansion nuclear spin baths, `F21` defect pair enumeration):
 
 1. **Neighbor-Shell & Polyhedral Sharing Topology Enumeration (`enumerate_neighbor_shells`)**:
