@@ -216,6 +216,37 @@ class MagnonBECTrajectoryResult:
         }
 
 
+@dataclass
+class MagnonBECPointState:
+    r"""
+    Stationary state of the Hartree-Fock-Popov potential at one `(T, H)` point (`Quasi2DMagnonBECModel.point_state`).
+
+    Energies are per spin in meV. `sigma_an_meV` is the Bogoliubov stiffness `\sigma_{an}^2 / \mu` in the condensed
+    phase (0 outside it) and `effective_gap_meV` the magnon gap in the normal phase (0 inside the dome). `magnetization_muB`
+    is `M = -(1/\mu_B) \partial\Omega/\partial H` per ion (it includes `g`), `spin_polarization = M / g = <S_\parallel>`,
+    `dM_dH_muB_per_T` the differential susceptibility and `spin_susceptibility_per_meV = -\partial^2\Omega/\partial h^2`
+    with `h = g \mu_B H` the Zeeman energy. `M(H)` is odd: `M(0) = 0` and a negative field gives `-M(|H|)`.
+    """
+
+    temperature_K: float
+    field_T: float
+    condensed: bool
+    condensate_density_n0: float
+    thermal_magnon_density: float
+    effective_gap_meV: float
+    sigma_an_meV: float
+    u_eff_meV: float
+    grand_potential_meV: float
+    magnetization_muB: float
+    spin_polarization: float
+    dM_dH_muB_per_T: float
+    spin_susceptibility_per_meV: float
+    within_dilute_window: bool
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {k: (bool(v) if isinstance(v, (bool, np.bool_)) else float(v)) for k, v in self.__dict__.items()}
+
+
 class Quasi2DMagnonBECModel:
     r"""
     Quasi-2D Honeycomb Spin-`1/2` Antiferromagnet Dilute Magnon Bose Gas & Quantum Critical Point
@@ -582,6 +613,54 @@ class Quasi2DMagnonBECModel:
             "n_0": 0.0,
             "u_eff_meV": u_eff,
         }
+
+    def point_state(self, temperature_K: float, field_T: float, *, field_step_T: float = 1.0e-4) -> MagnonBECPointState:
+        r"""
+        Public single-point evaluation: the stationary state of `\Omega(T, H)` plus `M` and `dM/dH`.
+
+        `M` and `dM/dH` are central differences of `\Omega` with step `field_step_T` (as in `scan_phase_diagram`). The
+        potential is written for `H >= 0`; `M(H)` is odd, so the state at `|H|` is used and `M` takes the sign of `H`.
+        Below one step (`|H| < field_step_T`) the differences are taken at `field_step_T`, and at `H = 0` exactly `M` is
+        set to 0: a one-sided difference there would report a moment in zero field. Outside the dilute window
+        (`within_dilute_window` false, e.g. `H < 0.65 H_s`) the numbers are those of the dilute theory, not of the
+        dense antiferromagnet (`M` can even turn negative at low field).
+        """
+        t_k = float(temperature_K)
+        if t_k <= 0.0:
+            raise ValueError(f"temperature_K must be > 0, got {t_k}")
+        dh = float(field_step_T)
+        if dh <= 0.0:
+            raise ValueError(f"field_step_T must be > 0, got {dh}")
+        h_signed = float(field_T)
+        h_abs = abs(h_signed)
+        sign = 1.0 if h_signed >= 0.0 else -1.0
+        pt = self._solve_point_state(t_k, h_abs)
+
+        def _om(h: float) -> float:
+            return self._solve_point_state(t_k, h)["grand_potential_meV"]
+
+        h_c = max(h_abs, dh)
+        om_p, om_0, om_m = _om(h_c + dh), (pt["grand_potential_meV"] if h_c == h_abs else _om(h_c)), _om(h_c - dh)
+        m_abs = 0.0 if h_abs == 0.0 else -(om_p - om_m) / (2.0 * dh * MUB_MEV_PER_T)
+        dmdh = -(om_p - 2.0 * om_0 + om_m) / (dh * dh * MUB_MEV_PER_T)
+        n_tot = float(pt["n_0"]) + float(pt["n_th"])
+        valid = bool(self.audit_dilute_bose_gas_validity(h_abs, total_magnon_density=n_tot)["within_dilute_window"])
+        return MagnonBECPointState(
+            temperature_K=t_k,
+            field_T=h_signed,
+            condensed=bool(float(pt["n_0"]) > 0.0),
+            condensate_density_n0=float(pt["n_0"]),
+            thermal_magnon_density=float(pt["n_th"]),
+            effective_gap_meV=float(pt["delta_eff_meV"]),
+            sigma_an_meV=float(pt["sigma_an_meV"]),
+            u_eff_meV=float(pt["u_eff_meV"]),
+            grand_potential_meV=float(pt["grand_potential_meV"]),
+            magnetization_muB=sign * m_abs,
+            spin_polarization=sign * m_abs / self.g_field,
+            dM_dH_muB_per_T=dmdh,
+            spin_susceptibility_per_meV=dmdh / (self.g_field * self.g_field * MUB_MEV_PER_T),
+            within_dilute_window=valid,
+        )
 
     def critical_temperature_K(self, field_T: float, *, strict_dilute_window: bool = False) -> float:
         """

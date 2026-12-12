@@ -701,6 +701,113 @@ def _finite_difference_jacobian(
     return j_mat
 
 
+@dataclass
+class NelderMeadResult:
+    """Result of `nelder_mead_minimize`."""
+
+    x: np.ndarray
+    fun: float
+    n_iter: int
+    n_eval: int
+    converged: bool
+
+
+def nelder_mead_minimize(
+    fn: Callable[[np.ndarray], float],
+    x0: Sequence[float] | np.ndarray,
+    step: float | Sequence[float] | np.ndarray = 0.1,
+    *,
+    bounds: Tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray] | None = None,
+    max_iter: int = 200,
+    tol: float = 1.0e-7,
+    callback: Callable[[int, np.ndarray, float], None] | None = None,
+) -> NelderMeadResult:
+    """
+    Deterministic bounded Nelder-Mead simplex minimizer (pure NumPy), for objectives without usable derivatives:
+    noisy or piecewise ones, or ones that are expensive and only need a few dozen evaluations.
+
+    The initial simplex is `x0` plus `step` along each axis (stepping back instead where that would leave the box).
+    Reflection 1, expansion 2, inside and outside contraction 1/2, shrink 1/2 toward the best vertex; every trial
+    point is clipped into `bounds = (lo, hi)` (unbounded by default). Stops after `max_iter` iterations or when both
+    the spread of the function values and the simplex size fall below `tol`. `callback(iteration, x_best, f_best)`
+    is called after each iteration, e.g. to print progress. Fit in transformed variables (logarithms of positive
+    parameters, for example) when the scales differ by orders of magnitude.
+    """
+    x_start = np.asarray(x0, dtype=np.float64).reshape(-1)
+    n_dim = int(x_start.size)
+    if n_dim == 0:
+        raise ValueError("x0 must not be empty")
+    steps = np.broadcast_to(np.asarray(step, dtype=np.float64), (n_dim,)).copy()
+    if bounds is None:
+        lo = np.full(n_dim, -np.inf)
+        hi = np.full(n_dim, np.inf)
+    else:
+        lo = np.broadcast_to(np.asarray(bounds[0], dtype=np.float64), (n_dim,)).copy()
+        hi = np.broadcast_to(np.asarray(bounds[1], dtype=np.float64), (n_dim,)).copy()
+        if np.any(lo > hi):
+            raise ValueError("bounds must satisfy lo <= hi")
+    n_eval = 0
+
+    def _f(x: np.ndarray) -> float:
+        nonlocal n_eval
+        n_eval += 1
+        return float(fn(x))
+
+    x_init = np.clip(x_start, lo, hi)
+    simplex = np.zeros((n_dim + 1, n_dim), dtype=np.float64)
+    simplex[0] = x_init
+    for k in range(n_dim):
+        xk = x_init.copy()
+        delta = float(steps[k])
+        if xk[k] + delta <= hi[k]:
+            xk[k] += delta
+        else:
+            xk[k] = max(lo[k], xk[k] - delta)
+        simplex[k + 1] = np.clip(xk, lo, hi)
+
+    f_vals = np.array([_f(v) for v in simplex], dtype=np.float64)
+    converged = False
+    n_done = 0
+    for it in range(int(max_iter)):
+        order = np.argsort(f_vals)
+        simplex = simplex[order]
+        f_vals = f_vals[order]
+        if float(np.max(np.abs(f_vals - f_vals[0]))) <= tol and float(np.max(np.abs(simplex[1:] - simplex[0]))) <= tol:
+            converged = True
+            break
+        centroid = np.mean(simplex[:-1], axis=0)
+        xr = np.clip(centroid + (centroid - simplex[-1]), lo, hi)
+        fr = _f(xr)
+        if fr < f_vals[0]:
+            xe = np.clip(centroid + 2.0 * (xr - centroid), lo, hi)
+            fe = _f(xe)
+            if fe < fr:
+                simplex[-1], f_vals[-1] = xe, fe
+            else:
+                simplex[-1], f_vals[-1] = xr, fr
+        elif fr < f_vals[-2]:
+            simplex[-1], f_vals[-1] = xr, fr
+        else:
+            if fr < f_vals[-1]:
+                xc = np.clip(centroid + 0.5 * (xr - centroid), lo, hi)
+            else:
+                xc = np.clip(centroid + 0.5 * (simplex[-1] - centroid), lo, hi)
+            fc = _f(xc)
+            if fc < f_vals[-1]:
+                simplex[-1], f_vals[-1] = xc, fc
+            else:
+                for k in range(1, n_dim + 1):
+                    simplex[k] = np.clip(0.5 * (simplex[0] + simplex[k]), lo, hi)
+                    f_vals[k] = _f(simplex[k])
+        n_done += 1
+        if callback is not None:
+            ib = int(np.argmin(f_vals))
+            callback(it, simplex[ib].copy(), float(f_vals[ib]))
+    best_i = int(np.argmin(f_vals))
+    return NelderMeadResult(x=simplex[best_i].copy(), fun=float(f_vals[best_i]), n_iter=n_done,
+                            n_eval=n_eval, converged=converged)
+
+
 def levenberg_marquardt_least_squares(
     resid_fn: Callable[[np.ndarray], np.ndarray],
     x0: Sequence[float] | np.ndarray,

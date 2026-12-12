@@ -2,6 +2,23 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **Magnon-BEC point state** (`Quasi2DMagnonBECModel.point_state`, `MagnonBECPointState`): the stationary state of the Hartree–Fock–Popov potential at one `(T, H)` point, with `M`, `dM/dH` and the spin susceptibility. `M(H)` is odd and `M(0) = 0`.
+- **Static operator susceptibility** (`static_operator_susceptibility`): the isothermal Kubo (Lehmann) susceptibility of any Hermitian operators for any finite level scheme, for example a crystal-field multiplet in a magnetic field with Stark, quadrupole or strain operators. It uses the same overflow-free kernel as the magnetic `susceptibility_tensor_vs_T`.
+- **Property-tensor symmetry** (`equipoise.property_tensors`): projection onto, and a basis of, the tensors a point group allows. Each index is polar or axial, and an optional one-dimensional character covers sublattice parity or time reversal. Symmetric index pairs are supported. Ill-formed characters are refused.
+- **Superposition-model crystal field** (`equipoise.cef_superposition`):
+  - Newman superposition Hamiltonian on any `J` multiplet, ligand shells with periodic images, and a least-squares fit of the intrinsic parameters with a choice of target orientation.
+  - Stevens coefficients of a Hamiltonian.
+  - Stark operators `dH/dE` from field-induced ionic displacements (`dfpt.field_induced_displacements`).
+- **Public Nelder–Mead** (`nelder_mead_minimize`, `NelderMeadResult`): bounded, deterministic, with an iteration callback. The NQR internal-field fit now calls it and gives the same results as before.
+
+### Changed
+
+- `stevens_operators` now returns all `2k + 1` operators of each rank: it adds `O41`, `O4-1`, `O61`, `O6-1`, `O65` and `O6-5`, following Hutchings. Existing keys are unchanged. The docstring now notes that `O43`, `O4-3`, `O63` and `O6-3` are half of Hutchings' normalization.
+
 ## [0.8.0] - 2026-12-12
 
 Equipoise 0.8.0 adds open-system ODMR and NMR modelling of color centers, spin-stress coupling for any host crystal, multilayer spin/charge-fluctuation pairing, and new Quantum ESPRESSO bridges. Everything stays pure NumPy, with no SciPy dependency. First tagged release; it covers all changes since the 0.7.0 version bump (6d93708).

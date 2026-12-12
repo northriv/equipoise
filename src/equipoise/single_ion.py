@@ -523,6 +523,11 @@ def stevens_operators(J: float) -> Dict[str, np.ndarray]:
     Constructs standard Hutchings (1964) Hermitian Stevens equivalent operators `O_k^q`
     (`k = 2, 4, 6`, `q >= 0` cosine-like and `q < 0` sine-like where standard) on a spin-`J`
     manifold (`dim = 2J + 1`).
+
+    All `2k + 1` operators of each rank are present (`O41`, `O61` and `O65` with their sine partners complete the
+    set), so any crystal field within the multiplet decomposes exactly. Note: `O43`, `O4-3`, `O63` and `O6-3` here
+    are half of Hutchings' `(1/4)[f(J_z), J_+^3 +- J_-^3]_+`; a coefficient `B_43` from a table in Hutchings'
+    normalization enters as `2 B_43` (likewise `B_63`). The q = 1 and q = 5 operators follow Hutchings exactly.
     """
     sm = spin_matrices(J)
     jx, jy, jz = sm["Sx"], sm["Sy"], sm["Sz"]
@@ -567,6 +572,9 @@ def stevens_operators(J: float) -> Dict[str, np.ndarray]:
     ops["O4-3"] = _sym(jz, -0.25j * (jp3 - jm3))
     ops["O44"] = 0.5 * (jp4 + jm4)
     ops["O4-4"] = -0.5j * (jp4 - jm4)
+    f41 = 7.0 * jz3 - (3.0 * jj1 + 1.0) * jz
+    ops["O41"] = _sym(f41, 0.5 * (jp + jm))
+    ops["O4-1"] = _sym(f41, -0.5j * (jp - jm))
     ops["O4_cubic"] = ops["O40"] + 5.0 * ops["O44"]
 
     # Rank 6 (Hutchings 1964 Table I)
@@ -587,6 +595,14 @@ def stevens_operators(J: float) -> Dict[str, np.ndarray]:
     ops["O6-4"] = _sym(f64, -0.5j * (jp4 - jm4))
     ops["O66"] = 0.5 * (jp6 + jm6)
     ops["O6-6"] = -0.5j * (jp6 - jm6)
+    jz5 = jz4 @ jz
+    jp5 = jp4 @ jp
+    jm5 = jm4 @ jm
+    f61 = 33.0 * jz5 - (30.0 * jj1 - 15.0) * jz3 + (5.0 * jj1 * jj1 - 10.0 * jj1 + 12.0) * jz
+    ops["O61"] = _sym(f61, 0.5 * (jp + jm))
+    ops["O6-1"] = _sym(f61, -0.5j * (jp - jm))
+    ops["O65"] = _sym(jz, 0.5 * (jp5 + jm5))
+    ops["O6-5"] = _sym(jz, -0.5j * (jp5 - jm5))
     ops["O6_cubic"] = ops["O60"] - 21.0 * ops["O64"]
     return ops
 
@@ -1663,6 +1679,62 @@ def _expm1c(x: np.ndarray) -> np.ndarray:
     out[small] = 1.0 + xs * (0.5 + xs * (1.0 / 6.0 + xs / 24.0))
     xl = x[~small]
     out[~small] = np.expm1(xl) / xl
+    return out
+
+
+def static_operator_susceptibility(
+    hamiltonian_meV: np.ndarray,
+    operators: Sequence[np.ndarray],
+    temperatures_K: Sequence[float] | np.ndarray,
+) -> np.ndarray:
+    r"""
+    Isothermal static susceptibility `\chi_{ab}(T) = \partial <A_a> / \partial h_b` of Hermitian operators `A_a` for
+    `H' = H - \sum_b h_b A_b`, from the Lehmann (Kubo) sum in the eigenbasis of `hamiltonian_meV`:
+
+        `\chi_{ab} = \sum_{nm} (p_n - p_m) / (E_m - E_n) Re(<n|A_a|m><m|A_b|n>) - \beta <A_a><A_b>`,
+
+    with the degenerate (`E_n = E_m`, Curie) terms taken by the smooth divided-difference limit `\beta p_n` (the
+    same kernel as `SingleIonResult.susceptibility_tensor_vs_T`, overflow-free down to `T -> 0`). Any finite level
+    scheme works: a crystal-field multiplet in a magnetic field (pass `H_CEF + Zeeman`), Stark operators
+    `D_a = \partial H / \partial E_a`, quadrupoles or strain operators. Units: `meV^{-1}` times the operators' units
+    squared. Returns an array `(n_T, n_ops, n_ops)`.
+    """
+    h = np.asarray(hamiltonian_meV, dtype=np.complex128)
+    if h.ndim != 2 or h.shape[0] != h.shape[1]:
+        raise ValueError(f"hamiltonian_meV must be square, got shape {h.shape}")
+    if not np.allclose(h, h.conj().T, atol=1.0e-9 * max(1.0, float(np.max(np.abs(h))))):
+        raise ValueError("hamiltonian_meV must be Hermitian")
+    ops = [np.asarray(a, dtype=np.complex128) for a in operators]
+    if not ops:
+        raise ValueError("operators must not be empty")
+    for a in ops:
+        if a.shape != h.shape:
+            raise ValueError(f"operator shape {a.shape} does not match the Hamiltonian {h.shape}")
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive")
+    e_vals, vecs = np.linalg.eigh(h)
+    e_vals = np.real(e_vals) - float(np.min(np.real(e_vals)))
+    ops_eig = [vecs.conj().T @ a @ vecs for a in ops]
+    n_ops = len(ops_eig)
+    s_ab = np.empty((n_ops, n_ops) + h.shape, dtype=np.float64)
+    for ia in range(n_ops):
+        for ib in range(ia, n_ops):
+            prod = np.real(ops_eig[ia] * ops_eig[ib].T)
+            s_ab[ia, ib] = prod
+            s_ab[ib, ia] = prod.T
+    diag = np.array([np.real(np.diag(a)) for a in ops_eig])  # (n_ops, dim)
+    e_min = np.minimum(e_vals[:, None], e_vals[None, :])
+    abs_de = np.abs(e_vals[None, :] - e_vals[:, None])
+    out = np.zeros((temps.size, n_ops, n_ops), dtype=np.float64)
+    for it, t_k in enumerate(temps):
+        beta = 1.0 / (KB_MEV_PER_K * float(t_k))
+        boltz = np.exp(-beta * e_vals)
+        z_part = float(np.sum(boltz))
+        kern = (np.exp(-beta * e_min) / z_part) * beta * _expm1c(-beta * abs_de)
+        mean = diag @ (boltz / z_part)
+        chi = np.einsum("nm,abnm->ab", kern, s_ab) - beta * np.outer(mean, mean)
+        out[it] = 0.5 * (chi + chi.T)
     return out
 
 

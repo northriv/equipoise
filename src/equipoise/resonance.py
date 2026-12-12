@@ -3567,55 +3567,11 @@ def _nelder_mead_minimize(
     max_iter: int = 160,
     tol: float = 1.0e-7,
 ) -> Tuple[np.ndarray, float]:
-    """Deterministic pure-NumPy bounded Nelder-Mead simplex minimizer (zero `scipy` dependency)."""
-    n_dim = int(x0.size)
-    x_init = np.clip(np.asarray(x0, dtype=np.float64), bounds_lo, bounds_hi)
-    simplex = np.zeros((n_dim + 1, n_dim), dtype=np.float64)
-    simplex[0] = x_init
-    for k in range(n_dim):
-        xk = x_init.copy()
-        delta = float(step[k])
-        if xk[k] + delta <= bounds_hi[k]:
-            xk[k] += delta
-        else:
-            xk[k] = max(bounds_lo[k], xk[k] - delta)
-        simplex[k + 1] = np.clip(xk, bounds_lo, bounds_hi)
+    """Bounded Nelder-Mead (`fitting.nelder_mead_minimize`), returning `(x_best, f_best)`."""
+    from .fitting import nelder_mead_minimize  # fitting imports this module
 
-    f_vals = np.array([float(fn(s)) for s in simplex], dtype=np.float64)
-    for _ in range(int(max_iter)):
-        order = np.argsort(f_vals)
-        simplex = simplex[order]
-        f_vals = f_vals[order]
-        if float(np.max(np.abs(f_vals - f_vals[0]))) <= tol and float(
-            np.max(np.abs(simplex[1:] - simplex[0]))
-        ) <= tol:
-            break
-        centroid = np.mean(simplex[:-1], axis=0)
-        xr = np.clip(centroid + (centroid - simplex[-1]), bounds_lo, bounds_hi)
-        fr = float(fn(xr))
-        if fr < f_vals[0]:
-            xe = np.clip(centroid + 2.0 * (xr - centroid), bounds_lo, bounds_hi)
-            fe = float(fn(xe))
-            if fe < fr:
-                simplex[-1], f_vals[-1] = xe, fe
-            else:
-                simplex[-1], f_vals[-1] = xr, fr
-        elif fr < f_vals[-2]:
-            simplex[-1], f_vals[-1] = xr, fr
-        else:
-            if fr < f_vals[-1]:
-                xc = np.clip(centroid + 0.5 * (xr - centroid), bounds_lo, bounds_hi)
-            else:
-                xc = np.clip(centroid + 0.5 * (simplex[-1] - centroid), bounds_lo, bounds_hi)
-            fc = float(fn(xc))
-            if fc < f_vals[-1]:
-                simplex[-1], f_vals[-1] = xc, fc
-            else:
-                for k in range(1, n_dim + 1):
-                    simplex[k] = np.clip(0.5 * (simplex[0] + simplex[k]), bounds_lo, bounds_hi)
-                    f_vals[k] = float(fn(simplex[k]))
-    best_i = int(np.argmin(f_vals))
-    return simplex[best_i].copy(), float(f_vals[best_i])
+    res = nelder_mead_minimize(fn, x0, step, bounds=(bounds_lo, bounds_hi), max_iter=max_iter, tol=tol)
+    return res.x, res.fun
 
 
 def fit_nqr_internal_field(
