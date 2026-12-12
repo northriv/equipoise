@@ -459,6 +459,20 @@ from .nv_stress import (
     fit_nv_stress_parameters,
     nv_lattice_deformation,
 )
+from .elasticity import (
+    ElasticStiffness,
+    HostCrystal,
+    HOST_CRYSTALS,
+    point_group_operations,
+)
+from .spin_stress import (
+    SpinStrainCoupling,
+    DefectInHost,
+    nv_defect_in_diamond,
+    hbn_vb_defect,
+    ruby_cr3_defect,
+    stressed_ground_zfs,
+)
 from .open_system import (
     ElectronicManifold,
     MHZ_TO_K,
@@ -1058,4 +1072,14 @@ __all__ = [
     "stressed_nv_zfs",
     "fit_nv_stress_parameters",
     "nv_lattice_deformation",
+    "ElasticStiffness",
+    "HostCrystal",
+    "HOST_CRYSTALS",
+    "point_group_operations",
+    "SpinStrainCoupling",
+    "DefectInHost",
+    "nv_defect_in_diamond",
+    "hbn_vb_defect",
+    "ruby_cr3_defect",
+    "stressed_ground_zfs",
 ]

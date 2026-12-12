@@ -2743,17 +2743,39 @@ class ODMRProbe:
         )
 
     @classmethod
-    def hbn_vb_minus(cls, *, zfs_E_GHz: float = 0.050) -> "ODMRProbe":
+    def hbn_vb_minus(
+        cls,
+        *,
+        zfs_E_GHz: float = 0.050,
+        stress_GPa: np.ndarray | None = None,
+        spin_stress: Any = None,
+        defect_orientation: int = 0,
+        zfs: "ZeroFieldSplittingData | None" = None,
+        zfs_reference_stress_GPa: np.ndarray | None = None,
+    ) -> "ODMRProbe":
+        """
+        hBN V_B^- (defect frame: z || c). `stress_GPa` (host frame z || c, x || a; tensile +) needs
+        `spin_stress` (`spin_stress.hbn_vb_defect(coefficients)`, e.g. fitted to DFT); a supplied `zfs`
+        needs `zfs_reference_stress_GPa` so that only the stress increment is added.
+        """
         ref_vb = "Gottscholl et al., Nat. Mater. 19, 540 (2020)"
-        zfs_vb = ZeroFieldSplittingData.from_D_E(
-            3.470,
-            zfs_E_GHz,
-            unit="GHz",
-            spin=1.0,
-            source="literature",
-            convention="hBN V_B^- ^3A_2' ground-state ZFS along c-axis: H_ZFS/h = D (S_z^2 - 2/3) + E (S_x^2 - S_y^2), T ~ 300 K",
+        from .spin_stress import stressed_ground_zfs
+
+        zfs_vb = stressed_ground_zfs(
+            spin=1.0, zfs_D_GHz=3.470, zfs_E_GHz=zfs_E_GHz, stress_GPa=stress_GPa, spin_stress=spin_stress,
+            orientation=defect_orientation, ground_zfs=zfs, ground_zfs_reference_stress_GPa=zfs_reference_stress_GPa,
             reference=ref_vb,
         )
+        if zfs_vb is None:
+            zfs_vb = ZeroFieldSplittingData.from_D_E(
+                3.470,
+                zfs_E_GHz,
+                unit="GHz",
+                spin=1.0,
+                source="literature",
+                convention="hBN V_B^- ^3A_2' ground-state ZFS along c-axis: H_ZFS/h = D (S_z^2 - 2/3) + E (S_x^2 - S_y^2), T ~ 300 K",
+                reference=ref_vb,
+            )
         return cls(
             spin=1.0,
             zfs=zfs_vb,
