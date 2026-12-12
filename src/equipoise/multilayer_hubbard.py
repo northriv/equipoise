@@ -264,6 +264,7 @@ class MultilayerHubbardModel:
           `+ V_intra sum_{l=0}^{L_z-1} sum_{<r,r'>_xy} n_{r,l} n_{r',l}`
           `+ sum_{l=0}^{L_z-1} eps_l sum_{r, s} n_{r,l,s}`
           `- hz sum_{r, l} S_{r,l}^z`
+          `- sum_{l=0}^{L_z-1} h_l sum_r S_{r,l}^z`   (`layer_fields`, default all zero)
 
     Site ordering is vertical-rung-major: `s(x, y, l) = (x * L_y + y) * L_z + l` with
     spin-orbitals `(2*s = up, 2*s + 1 = down)`. Adjacent layers at fixed `(x, y)` sit on
@@ -294,6 +295,7 @@ class MultilayerHubbardModel:
         n_up: int | None = None,
         n_down: int | None = None,
         n_elec: int | None = None,
+        layer_fields: Sequence[float] | None = None,
     ):
         self.lx = int(lx)
         self.ly = int(ly)
@@ -325,6 +327,14 @@ class MultilayerHubbardModel:
         self.V_intra = float(V_intra)
         self.delta_eps_inner = float(delta_eps_inner)
         self.hz = float(hz)
+        # Layer-resolved Zeeman fields `-h_l S^z` (e.g. `(+h, -h)` probes the layer-odd spin response).
+        # Only the Python ED / Pauli paths know them; the C++ engine is bypassed when any is nonzero.
+        if layer_fields is not None and len(layer_fields) != int(n_layers):
+            raise ValueError(f"layer_fields length ({len(layer_fields)}) must equal n_layers ({int(n_layers)})")
+        self.layer_fields: Tuple[float, ...] = (
+            tuple(0.0 for _ in range(int(n_layers))) if layer_fields is None else tuple(float(v) for v in layer_fields)
+        )
+        self.has_layer_fields = bool(any(abs(v) > 1e-15 for v in self.layer_fields))
 
         if layer_potentials is not None:
             if len(layer_potentials) != self.n_layers:
@@ -533,10 +543,11 @@ class MultilayerHubbardModel:
                 c0 += eps_l
                 terms.append((-0.5 * eps_l, [(qu, "z")]))
                 terms.append((-0.5 * eps_l, [(qd, "z")]))
-            if abs(self.hz) > 1e-15:
-                # -hz * 0.5 * (n_u - n_d) = -hz * 0.25 * (-Z_u + Z_d)
-                terms.append((+0.25 * self.hz, [(qu, "z")]))
-                terms.append((-0.25 * self.hz, [(qd, "z")]))
+            h_tot = self.hz + self.layer_fields[ell]
+            if abs(h_tot) > 1e-15:
+                # -h * 0.5 * (n_u - n_d) = -h * 0.25 * (-Z_u + Z_d)
+                terms.append((+0.25 * h_tot, [(qu, "z")]))
+                terms.append((-0.25 * h_tot, [(qd, "z")]))
 
         # 3. Interlayer & intralayer density interactions: n_a n_b = (1 - 0.5 Z_{au} - 0.5 Z_{ad})(1 - 0.5 Z_{bu} - 0.5 Z_{bd})
         def _add_density_density(sa: int, sb: int, v_amp: float) -> None:
@@ -645,8 +656,9 @@ class MultilayerHubbardModel:
         bits_d = ((st_d[:, None] >> np.arange(ns)[None, :]) & 1).astype(np.float64)
 
         eps_vec = np.array([self.layer_potentials[self.site_coords(s)[2]] for s in range(ns)], dtype=np.float64)
-        eu = bits_u @ eps_vec - 0.5 * self.hz * float(nu)
-        ed = bits_d @ eps_vec + 0.5 * self.hz * float(nd)
+        h_vec = np.array([self.layer_fields[self.site_coords(s)[2]] for s in range(ns)], dtype=np.float64)
+        eu = bits_u @ (eps_vec - 0.5 * h_vec) - 0.5 * self.hz * float(nu)
+        ed = bits_d @ (eps_vec + 0.5 * h_vec) + 0.5 * self.hz * float(nd)
 
         # Intra-spin density terms (V_perp, V_intra, J_perp S^z S^z)
         v_bonds: List[Tuple[int, int, float, float]] = []  # (a, b, coeff_same_spin, coeff_opp_spin)
@@ -749,7 +761,7 @@ class MultilayerHubbardModel:
         evaluating layer-resolved fillings/double-occupancies/spin correlations, spin gap, and
         all 4-point Wick-subtracted interlayer `s_+-` & intralayer `d_{x^2-y^2}` pair correlations.
         """
-        if use_cpp and HAS_CPP:
+        if use_cpp and HAS_CPP and not self.has_layer_fields:
             eng = _cpp.MultilayerHubbardCpp(
                 self.lx,
                 self.ly,
@@ -804,6 +816,7 @@ class MultilayerHubbardModel:
         if (
             compute_gap
             and abs(self.hz) < 1e-14
+            and not self.has_layer_fields
             and self.n_up == self.n_down
             and self.n_up + 1 <= self.n_sites
             and self.n_down >= 1
@@ -1584,7 +1597,7 @@ def run_multilayer_hubbard_camps(
     else:
         raise ValueError(f"Unsupported multilayer solver method {method!r} (use 'camps', 'camps_u1', or 'mps')")
 
-    if use_cpp and HAS_CPP:
+    if use_cpp and HAS_CPP and not model.has_layer_fields:
         eng = _cpp.MultilayerHubbardCpp(
             model.lx,
             model.ly,

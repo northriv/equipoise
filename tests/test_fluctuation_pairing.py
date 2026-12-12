@@ -434,6 +434,240 @@ class TestFalsification(unittest.TestCase):
         self.assertFalse(fp.audit_layer_mirror(occupations((0.4, 0.0, 0.0)), (2, 1, 0))["passed"])
 
 
+class TestMultiOrbitalAndIntersite(unittest.TestCase):
+    """Stage P1: multi-orbital pairing (S7), interlayer exchange (S8), inter-site V (S16)."""
+
+    def test_pairing_eigenvalues_invariant_under_real_orbital_rotation(self) -> None:
+        wtb = _two_orbital_site()
+        th = 0.37
+        rot = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        kw = dict(kT=0.15, density=1.6, alpha_stoner_target=0.85, nk=16, nk_fs=12, energy_unit="t")
+        a = fp.run_fluctuation_pairing(wtb, kernel=fp.kanamori_kernel([0, 0], 2.0, 0.3), **kw)
+        b = fp.run_fluctuation_pairing(wtb.apply_local_orbital_gauge({0: rot}), kernel=fp.kanamori_kernel([0, 0], 2.0, 0.3), **kw)
+        self.assertLess(abs(a.interaction_scale - b.interaction_scale), 1e-9)
+        self.assertLess(abs(a.rpa.alpha_charge - b.rpa.alpha_charge), 1e-9)
+        self.assertLess(np.max(np.abs(a.solution.eigenvalues - b.solution.eigenvalues)), 1e-9)
+        self.assertTrue(a.certificate.passed)
+
+    def test_decoupled_orbitals_reduce_to_single_orbital_results(self) -> None:
+        def band(t: float, e0: float) -> dict:
+            return {(0, 0, 0): e0, (1, 0, 0): -t, (-1, 0, 0): -t, (0, 1, 0): -t, (0, -1, 0): -t}
+
+        b0, b1 = band(1.0, 0.0), band(0.6, 0.35)
+        r_list = sorted(b0)
+
+        def wtb_of(blocks: list, sites: list) -> eq.WannierTightBinding:
+            m = len(blocks)
+            h = np.zeros((len(r_list), m, m), dtype=np.complex128)
+            for i, r in enumerate(r_list):
+                for a, blk in enumerate(blocks):
+                    h[i, a, a] = blk[r]
+            return eq.WannierTightBinding(
+                num_wann=m, r_vectors=np.array(r_list), ndegen=np.ones(len(r_list), dtype=np.int64), h_r_meV=h,
+                orbital_site_indices=sites, orbital_labels=[f"o{a}" for a in range(m)],
+            )
+
+        u, mu = 1.4, -0.4
+        kw = dict(kT=0.1, mu=mu, nk=16, nk_fs=12, energy_unit="t")
+        both = fp.run_fluctuation_pairing(wtb_of([b0, b1], [0, 0]), kernel=fp.kanamori_kernel([0, 0], u, 0.0, U_prime=0.0), **kw)
+        singles = [fp.run_fluctuation_pairing(wtb_of([b], [0]), hubbard_u=u, **kw) for b in (b0, b1)]
+        union = np.sort(np.concatenate([r.solution.eigenvalues for r in singles]))[::-1][:4]
+        self.assertLess(np.max(np.abs(both.solution.eigenvalues[:4] - union)), 1e-9)
+        self.assertAlmostEqual(both.rpa.alpha_spin, max(r.rpa.alpha_spin for r in singles), places=10)
+
+    def test_trilayer_inner_and_outer_planes(self) -> None:
+        wtb = fp.layered_stack_wannier(n_layers=3, t_prime=-0.2, t_perp=0.8, layer_potentials=(0.0, 0.25, 0.0))
+        res = fp.run_fluctuation_pairing(wtb, kT=KT, density=2.6, hubbard_u=1.0, alpha_stoner_target=0.9, nk=16, nk_fs=12, energy_unit="t")
+        occ = res.normal_state.orbital_occupations()
+        self.assertTrue(fp.audit_layer_mirror(occ, (2, 1, 0))["passed"])
+        self.assertGreater(occ[0], occ[1])  # inner plane raised in energy -> fewer electrons
+        weights = res.leading["pair_weight_by_orbitals"]
+        self.assertAlmostEqual(weights["L0|L0"], weights["L2|L2"], places=8)
+        self.assertAlmostEqual(weights["L0|L1"], weights["L1|L2"], places=8)
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=10)
+
+    def test_zero_intersite_terms_change_nothing(self) -> None:
+        wtb = _bilayer(0.9)
+        base = fp.hubbard_kernel([0, 1], 1.5)
+        extra = fp.with_intersite_terms(base, density_bonds=[(0, 1, (0, 0), 0.0)], exchange_bonds=[(0, 1, (0, 0), 0.0)], exchange_origin="independent_exchange")
+        kw = dict(kT=KT, density=1.8, nk=12, nk_fs=8, energy_unit="t")
+        a = fp.run_fluctuation_pairing(wtb, kernel=base, **kw)
+        b = fp.run_fluctuation_pairing(wtb, kernel=extra, **kw)
+        self.assertLess(np.max(np.abs(a.solution.eigenvalues - b.solution.eigenvalues)), 1e-12)
+        self.assertLess(np.max(np.abs(b.vertex.intersite)), 1e-14)
+
+    def test_interlayer_exchange_bare_vertex_and_parity_channels(self) -> None:
+        j = 0.4
+        wtb = _bilayer(1.0)
+        kern = fp.with_intersite_terms(fp.hubbard_kernel([0, 1], 0.0), exchange_bonds=[(0, 1, (0, 0), j)], exchange_origin="independent_exchange")
+        d_s, d_c = kern.q_dependent(np.array([[0.13, 0.4]]))
+        self.assertAlmostEqual(d_s[0, 0, 1].real, -j / 2)  # even / odd spin kernels U -/+ J/2
+        self.assertEqual(float(np.max(np.abs(d_c))), 0.0)
+        ns = fp.normal_state(wtb, nk=12, kT=KT, density=1.8)
+        fs = fp.fermi_surface(ns, nk_fs=8)
+        bare = fp.bare_susceptibility(ns)
+        vert = fp.pairing_vertex(fs, bare, kern)
+        same = fs.band[:, None] == fs.band[None, :]
+        # interlayer singlet = (Delta_bonding, Delta_antibonding) ~ (1, -1): -(3/8) J [[1, -1], [-1, 1]] has eigenvalue -(3/4) J
+        self.assertLess(np.max(np.abs(vert.intersite[same] + 3 * j / 8)), 1e-12)
+        self.assertLess(np.max(np.abs(vert.intersite[~same] - 3 * j / 8)), 1e-12)
+        tri = fp.pairing_vertex(fs, bare, kern, channel="triplet")
+        self.assertLess(np.max(np.abs(tri.intersite)), 1e-12)  # k-independent interlayer triplet has no intraband component
+        # J_perp > 0 enhances the layer-odd spin response and suppresses the layer-even one
+        u = 1.2
+        plain = fp.rpa_susceptibility(bare, fp.hubbard_kernel([0, 1], u))
+        with_j = fp.rpa_susceptibility(bare, fp.with_intersite_terms(fp.hubbard_kernel([0, 1], u), exchange_bonds=[(0, 1, (0, 0), j)], exchange_origin="independent_exchange"))
+        for sign, key in ((1, "odd"), (-1, "even")):
+            before = np.real(fp.permutation_parity_blocks(plain.chi_spin, (1, 0))[key][..., 0, 0])
+            after = np.real(fp.permutation_parity_blocks(with_j.chi_spin, (1, 0))[key][..., 0, 0])
+            self.assertTrue(np.all(sign * (after - before) > 0))
+        res = fp.run_fluctuation_pairing(wtb, kT=KT, density=1.8, kernel=fp.with_intersite_terms(fp.hubbard_kernel([0, 1], u), exchange_bonds=[(0, 1, (0, 0), j)], exchange_origin="independent_exchange"), nk=12, nk_fs=8, energy_unit="t")
+        self.assertIn("fluctuation_mediated_without_intersite_bare", res.contribution_eigenvalues)
+        self.assertIn("intersite_bare_plus_local_bare", res.contribution_eigenvalues)
+        self.assertEqual(res.certificate.interaction_metadata["exchange_origin"], "independent_exchange")
+        self.assertTrue(res.leading["is_s_plus_minus"])
+        self.assertTrue(fp.audit_pairing_vertex(res.fermi_surface, res.vertex, res.solution)["passed"])
+
+    def test_exchange_origin_decides_double_counting(self) -> None:
+        base = fp.hubbard_kernel([0, 1], 1.5)
+        bond = [(0, 1, (0, 0), 0.3)]
+        with self.assertRaises(ValueError):
+            fp.with_intersite_terms(base, exchange_bonds=bond)
+        with self.assertRaises(fp.FluctuationPairingRefusal):
+            fp.with_intersite_terms(base, exchange_bonds=bond, exchange_origin="derived_from_included_hopping")
+        with self.assertRaises(fp.FluctuationPairingRefusal):
+            fp.with_intersite_terms(base, exchange_bonds=bond, exchange_origin="downfolded_from_excluded_orbitals", excluded_orbitals=["dz2"], orbital_labels=["dx2", "dz2"])
+        ok = fp.with_intersite_terms(base, exchange_bonds=bond, exchange_origin="downfolded_from_excluded_orbitals", excluded_orbitals=["dz2"], orbital_labels=["L0", "L1"])
+        self.assertEqual(ok.metadata["exchange_excluded_orbitals"], ["dz2"])
+        diag = fp.with_intersite_terms(base, exchange_bonds=bond, exchange_origin="derived_from_included_hopping", allow_double_counting_diagnostic=True)
+        res = fp.run_fluctuation_pairing(_bilayer(0.9), kT=KT, density=1.8, kernel=diag, alpha_stoner_target=0.8, nk=12, nk_fs=8, energy_unit="t")
+        self.assertTrue(res.certificate.diagnostic_only)
+        self.assertFalse(res.certificate.passed)
+        # falsification: adding the exchange twice changes the two-site bare vertex and is visible in the audit value
+        twice = fp.with_intersite_terms(ok, exchange_bonds=bond, exchange_origin="independent_exchange")
+        self.assertAlmostEqual(twice.q_dependent(np.zeros((1, 2)))[0][0, 0, 1].real, -0.3)
+        self.assertAlmostEqual(ok.q_dependent(np.zeros((1, 2)))[0][0, 0, 1].real, -0.15)
+
+    def test_intersite_repulsion_charge_kernel_and_instability(self) -> None:
+        u, v = 2.0, 0.5
+        bonds = [(0, 0, (1, 0), v), (0, 0, (0, 1), v)]
+        kern = fp.with_intersite_terms(fp.hubbard_kernel([0], u), density_bonds=bonds)
+        _us, uc = kern.matrices_at(np.array([[0.5, 0.5], [0.0, 0.0]]))
+        self.assertAlmostEqual(uc[0, 0, 0].real, u - 8 * v)
+        self.assertAlmostEqual(uc[1, 0, 0].real, u + 8 * v)
+        ns = fp.normal_state(_single_layer(t_prime=0.0), nk=16, kT=0.2, density=1.0)  # half filling, both maxima at (pi, pi)
+        bare = fp.bare_susceptibility(ns)
+        a_s, a_c = fp.stoner_factors(bare.x0, fp.with_intersite_terms(fp.hubbard_kernel([0], u), density_bonds=bonds))  # U = 4 V
+        self.assertAlmostEqual(a_s, a_c, places=10)
+        strong = fp.with_intersite_terms(fp.hubbard_kernel([0], 0.5), density_bonds=[(0, 0, (1, 0), 1.2), (0, 0, (0, 1), 1.2)])
+        rpa = fp.rpa_susceptibility(bare, strong, orbital_labels=["s"])
+        self.assertFalse(rpa.stable)
+        self.assertEqual([m.channel for m in rpa.instabilities], ["charge"])
+        self.assertEqual(rpa.charge_mode.q_frac, (0.5, 0.5))
+        self.assertGreater(rpa.alpha_charge, rpa.alpha_spin)
+        doped = fp.run_fluctuation_pairing(_single_layer(), kT=KT, density=0.88, kernel=kern.scaled(0.5), nk=16, nk_fs=12, energy_unit="t")
+        plain = fp.run_fluctuation_pairing(_single_layer(), kT=KT, density=0.88, hubbard_u=0.5 * u, nk=16, nk_fs=12, energy_unit="t")
+        def lam(res, irrep):
+            return max(lev["eigenvalues"][0] for lev in res.classification if lev["irrep"] == irrep)
+
+        self.assertEqual(plain.leading["irrep"], "B1g")
+        # nearest-neighbour repulsion acts directly in the d_{x^2-y^2} channel, lowering it by ~ V N(0);
+        # the g-wave (A2g) form factor has no nearest-neighbour component and is left almost untouched
+        self.assertLess(lam(doped, "B1g"), lam(plain, "B1g") - 0.02)
+        self.assertLess(abs(lam(doped, "A2g") - lam(plain, "A2g")), 0.5 * (lam(plain, "B1g") - lam(doped, "B1g")))
+
+    def test_intersite_direct_term_error_is_first_order_in_v(self) -> None:
+        """Unlike on-site U, a direct-only treatment of V misses the exchange terms already at O(V)."""
+        delta = 0.02
+        diffs = []
+        for v in (0.1, 0.2):
+            def energy(d: float) -> float:
+                mod = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=0.0, V_perp=v, layer_potentials=(d, -d), n_up=3, n_down=3)
+                return float(mod.exact_sector_ed(compute_gap=False, tol=1e-13, use_cpp=False)["energy"])
+
+            e0 = energy(0.0)
+            c1 = (energy(delta) + energy(-delta) - 2 * e0) / delta**2
+            c2 = (energy(2 * delta) + energy(-2 * delta) - 2 * e0) / (2 * delta) ** 2
+            chi_ed = -(4 * c1 - c2) / 3
+            base = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=0.0, n_up=3, n_down=3)
+            h1 = fp.multilayer_hubbard_one_body_matrix(base)
+            u_c = np.zeros((8, 8))
+            for a, b, _x, _y, _l in base.interlayer_vertical_rungs():
+                u_c[a, b] = u_c[b, a] = 2 * v
+            signs = np.array([1.0 if base.site_coords(s)[2] == 0 else -1.0 for s in range(8)])
+            rs = fp.real_space_rpa(h1, np.zeros((8, 8)), u_c, n_occ=3)
+            diffs.append(abs(chi_ed - 2.0 * float(np.real(signs @ rs["chi_charge"] @ signs))))
+        self.assertGreater(diffs[0], 1e-4)
+        self.assertGreater(diffs[1] / diffs[0], 1.6)
+        self.assertLess(diffs[1] / diffs[0], 2.6)
+
+
+class TestSensitivityAndClusterComparison(unittest.TestCase):
+    """Stage P1: sensitivity maps (S9) and comparison with exact diagonalization (S10)."""
+
+    def test_sensitivity_map_is_reproducible_and_separates_statuses(self) -> None:
+        def build(t_perp: float, u: float) -> dict:
+            return {"wtb": _bilayer(t_perp, t_prime=0.0), "hubbard_u": u, "density": 1.8}
+
+        kw = dict(alpha_stoner_target=0.9, kT=KT, nk=16, nk_fs=8, energy_unit="t")
+        axes = {"t_perp": [0.3, 2.0], "u": [1.0, 6.0]}
+        a = fp.pairing_sensitivity_map(build, axes, **kw)
+        b = fp.pairing_sensitivity_map(build, axes, **kw)
+        self.assertEqual(json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True))
+        self.assertEqual(len(a["points"]), 8)
+        rob = a["robustness"]
+        self.assertEqual(rob["fixed_stoner"]["n_ok"], 4)
+        self.assertTrue(rob["fixed_stoner"]["leading_channel_changes"])  # d-wave at small t_perp, s+- at large
+        self.assertEqual(set(rob["fixed_stoner"]["leading_counts"]), {"B1g", "s+-"})
+        self.assertAlmostEqual(sum(rob["fixed_stoner"]["leading_fractions"].values()), 1.0)
+        self.assertEqual(rob["fixed_interaction"]["n_stoner_unstable"], 2)  # U = 6 t is beyond the RPA paramagnet
+        for p in a["points"]:
+            if p["mode"] == "fixed_stoner":  # same alpha_S, different U: the interaction scale is what changes
+                self.assertAlmostEqual(p["alpha_spin"], 0.9, places=9)
+        html = fp.render_pairing_sensitivity_html(a, "t_perp", "u")
+        self.assertIn("s+-", html)
+        self.assertIn("B1g", html)
+
+    def test_layer_fields_default_changes_nothing_and_spin_response_matches_ed_to_first_order(self) -> None:
+        plain = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=0.4, n_up=3, n_down=3)
+        zero = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=0.4, n_up=3, n_down=3, layer_fields=(0.0, 0.0))
+        e_a = plain.exact_sector_ed(compute_gap=False, tol=1e-13, use_cpp=False)["energy"]
+        e_b = zero.exact_sector_ed(compute_gap=False, tol=1e-13, use_cpp=False)["energy"]
+        self.assertLess(abs(e_a - e_b), 1e-12)
+        delta = 0.02
+        diffs = []
+        for u in (0.0, 0.2, 0.4):
+            def energy(d: float) -> float:
+                mod = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=u, layer_fields=(d, -d), n_up=3, n_down=3)
+                return float(mod.exact_sector_ed(compute_gap=False, tol=1e-13)["energy"])
+
+            e0 = energy(0.0)
+            c1 = (energy(delta) + energy(-delta) - 2 * e0) / delta**2
+            c2 = (energy(2 * delta) + energy(-2 * delta) - 2 * e0) / (2 * delta) ** 2
+            chi_ed = -(4 * c1 - c2) / 3
+            base = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.2, U=u, n_up=3, n_down=3)
+            signs = np.array([1.0 if base.site_coords(s)[2] == 0 else -1.0 for s in range(8)])
+            rs = fp.real_space_rpa(fp.multilayer_hubbard_one_body_matrix(base), u * np.eye(8), u * np.eye(8), n_occ=3)
+            diffs.append(abs(chi_ed - 0.5 * float(np.real(signs @ rs["chi_spin"] @ signs))))
+        self.assertLess(diffs[0], 2e-6)
+        self.assertGreater(diffs[2] / diffs[1], 3.2)
+        self.assertLess(diffs[2] / diffs[1], 5.0)
+
+    def test_comparison_with_cluster_ed(self) -> None:
+        model = MultilayerHubbardModel(2, 2, 2, t=1.0, t_perp=1.5, U=6.0, n_up=3, n_down=3)
+        rep = fp.compare_rpa_with_cluster_ed(model, kT=KT, alpha_stoner_target=0.9, nk=16, nk_fs=8)
+        self.assertFalse(rep["rpa_paramagnet_stable_at_model_interaction"])  # U = 6 t: weak coupling refuses
+        self.assertTrue(rep["rpa_fixed_stoner"]["stable"])
+        self.assertEqual([r["quantity"] for r in rep["comparison"]][0], "pairing symmetry")
+        spin_rows = rep["comparison"][1:]
+        self.assertTrue(all(r["agree"] for r in spin_rows))  # antiferromagnetic on rungs and in plane in both
+        self.assertEqual(spin_rows[0]["rpa"], -1)
+        self.assertEqual(len(rep["caveats"]), 3)
+        json.dumps(rep)
+        with self.assertRaises(ValueError):  # J_perp needs a declared origin
+            fp.compare_rpa_with_cluster_ed(MultilayerHubbardModel(2, 2, 2, U=2.0, J_perp=0.3, n_up=3, n_down=3), kT=KT, nk=8, nk_fs=8, ed_result={})
+
+
 class TestCrossCheckRegistration(unittest.TestCase):
     def test_suite_is_registered_and_passes(self) -> None:
         names = [s["suite"] for s in eq.list_cross_check_suites()]

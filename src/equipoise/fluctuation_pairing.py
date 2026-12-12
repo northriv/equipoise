@@ -74,6 +74,8 @@ APPROXIMATIONS = (
     "bare_G0_no_self_energy",
     "fermi_surface_projection_intraband_time_reversed_pairs",
     "two_dimensional_k_mesh_no_kz",
+    "layer_and_orbital_occupations_from_H0_only_no_hartree_redistribution",
+    "inter_site_interactions_as_direct_terms_only_no_exchange_ladder",
     "no_spin_orbit_coupling",
 )
 
@@ -409,8 +411,10 @@ class InteractionKernel:
     u_bare: np.ndarray
     description: str = ""
     q_dependent: Callable[[np.ndarray], Tuple[np.ndarray, np.ndarray]] | None = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     def scaled(self, factor: float) -> "InteractionKernel":
+        """Scales every term (local and inter-site) by the same factor."""
         s = float(factor)
         qd = self.q_dependent
         return InteractionKernel(
@@ -420,6 +424,7 @@ class InteractionKernel:
             u_bare=self.u_bare * s,
             description=f"{self.description} (scaled by {s:.12g})",
             q_dependent=None if qd is None else (lambda q, _f=qd, _s=s: tuple(_s * x for x in _f(q))),
+            metadata=dict(self.metadata),
         )
 
     def matrices_at(self, q_frac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -492,6 +497,122 @@ def hubbard_kernel(
     u_vals = [float(U)] * len(sites) if isinstance(U, (int, float, np.floating)) else [float(v) for v in U]
     tensors = {s: np.full((1, 1, 1, 1), u_vals[a], dtype=np.complex128) for a, s in enumerate(sites)}
     return local_interaction_kernel(sites, tensors, pairs=pairs, description="on-site Hubbard U")
+
+
+def kanamori_kernel(
+    orbital_site_indices: Sequence[int],
+    U: float,
+    J_hund: float,
+    *,
+    U_prime: float | None = None,
+    pairs: PairBasis | None = None,
+) -> InteractionKernel:
+    """Rotationally invariant Kanamori interaction (`U' = U - 2 J` by default) on every site."""
+    from .abinitio import build_kanamori_four_index_tensor
+
+    sites = [int(s) for s in orbital_site_indices]
+    counts: Dict[int, int] = {}
+    for s in sites:
+        counts[s] = counts.get(s, 0) + 1
+    tensors = {s: build_kanamori_four_index_tensor(m, float(U), float(J_hund), U_prime_meV=U_prime) for s, m in counts.items()}
+    return local_interaction_kernel(sites, tensors, pairs=pairs, description=f"Kanamori U={U:g}, J={J_hund:g}")
+
+
+J_PERP_ORIGINS = ("independent_exchange", "downfolded_from_excluded_orbitals", "derived_from_included_hopping")
+
+
+def with_intersite_terms(
+    kernel: InteractionKernel,
+    *,
+    density_bonds: Sequence[Tuple[int, int, Tuple[int, int], float]] = (),
+    exchange_bonds: Sequence[Tuple[int, int, Tuple[int, int], float]] = (),
+    exchange_origin: str | None = None,
+    excluded_orbitals: Sequence[str] = (),
+    orbital_labels: Sequence[str] | None = None,
+    allow_double_counting_diagnostic: bool = False,
+) -> InteractionKernel:
+    r"""
+    Adds inter-site interactions as *direct* terms (exchange / ladder terms are neglected):
+
+      * `density_bonds = [(a, b, (R1, R2), V), ...]`: `V n_a(r) n_b(r + R)`, each bond once;
+        `U^c_{(aa),(bb)}(q) += 2 V exp(2 pi i q.R)` (+ Hermitian conjugate), so for a square lattice
+        `U^c(q) = U + 2 V(q)`, `V(q) = 2 V (cos q_x + cos q_y)`.
+      * `exchange_bonds = [(a, b, (R1, R2), J), ...]`: `J S_a(r) . S_b(r + R)`;
+        `U^s_{(aa),(bb)}(q) += -(J / 2) exp(2 pi i q.R)` (+ h.c.): for a vertical rung `J_perp` the
+        layer-even / odd spin kernels are `U -/+ J_perp / 2`.
+
+    In the Cooper channel these terms enter with their own bare vertex,
+    `(1/2) dU^c + (3/2) dU^s` (singlet) or `(1/2) dU^c - (1/2) dU^s` (triplet) at `q = k' - k`,
+    i.e. `-(3/4) J` / `+(1/4) J` for an interlayer singlet / triplet and `+V` for both.
+
+    `exchange_origin` is mandatory with exchange bonds and decides double counting by where the
+    exchange comes from, not by which orbitals exist:
+      `"independent_exchange"` — allowed;
+      `"downfolded_from_excluded_orbitals"` — allowed if `excluded_orbitals` are named and absent from the model;
+      `"derived_from_included_hopping"` — refused (the same microscopic process would enter twice),
+        unless `allow_double_counting_diagnostic=True`, which marks every result diagnostic-only.
+    """
+    pb = kernel.pairs
+    meta = dict(kernel.metadata)
+    if exchange_bonds:
+        if exchange_origin not in J_PERP_ORIGINS:
+            raise ValueError(f"exchange_origin must be one of {J_PERP_ORIGINS} when exchange bonds are given.")
+        if exchange_origin == "downfolded_from_excluded_orbitals":
+            names = [str(x) for x in excluded_orbitals]
+            if not names:
+                raise ValueError("Name the excluded_orbitals the exchange was downfolded from.")
+            present = sorted(set(names) & set(str(x) for x in (orbital_labels or ())))
+            if present:
+                raise FluctuationPairingRefusal(
+                    f"Orbitals {present} are declared as downfolded but are explicit in the model: the exchange would be double counted.",
+                    {"reason": "exchange_double_counting", "orbitals": present},
+                )
+            meta["exchange_excluded_orbitals"] = names
+        if exchange_origin == "derived_from_included_hopping":
+            if not allow_double_counting_diagnostic:
+                raise FluctuationPairingRefusal(
+                    "An exchange derived from hoppings and interactions that are already in the model would put the same "
+                    "microscopic process into the Hamiltonian twice. (This is an inconsistency of the input, not a statement "
+                    "that RPA reproduces superexchange.) Pass allow_double_counting_diagnostic=True for a diagnostic-only run.",
+                    {"reason": "exchange_double_counting", "origin": exchange_origin},
+                )
+            meta["diagnostic_only"] = True
+        meta["exchange_origin"] = exchange_origin
+        meta["exchange_treatment"] = "direct term in U^s plus bare Cooper vertex; exchange (ladder) terms neglected"
+    if density_bonds:
+        meta["intersite_density_treatment"] = "direct (Hartree) term in U^c plus bare Cooper vertex; exchange (Fock/ladder) terms neglected"
+    terms: List[Tuple[int, int, np.ndarray, float, int]] = []
+    for a, b, r, v in density_bonds:
+        terms.append((pb.index(int(a), int(a)), pb.index(int(b), int(b)), np.asarray(r, dtype=np.float64).reshape(2), 2.0 * float(v), 1))
+    for a, b, r, j in exchange_bonds:
+        terms.append((pb.index(int(a), int(a)), pb.index(int(b), int(b)), np.asarray(r, dtype=np.float64).reshape(2), -0.5 * float(j), 0))
+    previous = kernel.q_dependent
+    p = pb.size
+
+    def q_dependent(q_frac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        q = np.asarray(q_frac, dtype=np.float64).reshape(-1, 2)
+        d_s = np.zeros((q.shape[0], p, p), dtype=np.complex128)
+        d_c = np.zeros((q.shape[0], p, p), dtype=np.complex128)
+        if previous is not None:
+            ps, pc = previous(q)
+            d_s += np.asarray(ps)
+            d_c += np.asarray(pc)
+        for ia, ib, r, coeff, is_charge in terms:
+            ph = coeff * np.exp(2.0j * math.pi * (q @ r))
+            target = d_c if is_charge else d_s
+            target[:, ia, ib] += ph
+            target[:, ib, ia] += np.conj(ph)
+        return d_s, d_c
+
+    return InteractionKernel(
+        pairs=pb,
+        u_spin=kernel.u_spin,
+        u_charge=kernel.u_charge,
+        u_bare=kernel.u_bare,
+        description=f"{kernel.description} + {len(density_bonds)} density bond(s) + {len(exchange_bonds)} exchange bond(s)",
+        q_dependent=q_dependent,
+        metadata=meta,
+    )
 
 
 # =============================================================================
@@ -1120,6 +1241,18 @@ def fermi_surface(ns: NormalState, *, nk_fs: int | Tuple[int, int] = 24) -> Ferm
     eps, vec = np.linalg.eigh(tb.bloch(k))
     evec = vec[np.arange(n), :, band]
     xi = eps[np.arange(n), band] - ns.mu
+    # Degenerate bands: the eigenbasis returned by the diagonalization is arbitrary inside a degenerate
+    # group. Fix it canonically by diagonalizing the (real, diagonal) orbital-index operator inside the
+    # group, which selects site/block-localized states whenever the degenerate states live on different
+    # sites. The r-th band of the group (by band index) takes the r-th state (by orbital-index value).
+    deg_tol = 1.0e-8 * max(float(np.max(np.abs(eps))), 1.0e-300)
+    close = np.abs(eps - eps[np.arange(n), band][:, None]) <= deg_tol
+    orbital_index = np.arange(m, dtype=np.float64)
+    for i in np.nonzero(close.sum(axis=1) > 1)[0]:
+        group = np.nonzero(close[i])[0]
+        sub = vec[i][:, group]
+        _val, rot = np.linalg.eigh(np.conj(sub.T) @ (orbital_index[:, None] * sub))
+        evec[i] = (sub @ rot)[:, int(np.nonzero(group == band[i])[0][0])]
     splitting = np.abs(eps - eps[np.arange(n), band][:, None])
     splitting[np.arange(n), band] = np.inf
     min_split = float(np.min(splitting)) if m > 1 else float("inf")
@@ -1155,6 +1288,9 @@ def fermi_surface(ns: NormalState, *, nk_fs: int | Tuple[int, int] = 24) -> Ferm
         sheet[idx] = label
     w = 0.5 * (w + w[partner])
     seg = 0.5 * (seg + seg[partner])
+    # time-reversed partners are defined, not diagonalized independently: u(-k) = conj(u(k))
+    first = np.nonzero(np.arange(n) < partner)[0]
+    evec[partner[first]] = np.conj(evec[first])
     return FermiSurface(
         k=k, band=band, weight=w, length=seg, evec=evec, xi=xi, partner=partner, sheet=sheet, nk_fs=(f1, f2), min_band_splitting=min_split
     )
@@ -1224,9 +1360,10 @@ class PairingVertex:
 
     channel: str
     total: np.ndarray
-    bare: np.ndarray
-    spin: np.ndarray
-    charge: np.ndarray
+    bare: np.ndarray  # local interaction
+    spin: np.ndarray  # fluctuation exchange, spin channel
+    charge: np.ndarray  # fluctuation exchange, charge channel
+    intersite: np.ndarray  # bare vertex of the inter-site direct terms (V, J_perp)
     hermiticity_error: float
     imaginary_part_max: float
 
@@ -1251,18 +1388,15 @@ def pairing_vertex(
     ch = str(channel).strip().lower()
     if ch not in ("singlet", "triplet"):
         raise ValueError("channel must be 'singlet' or 'triplet'.")
-    if kernel.q_dependent is not None:
-        raise FluctuationPairingRefusal(
-            "Pairing with q-dependent (inter-site) interaction terms is not implemented in stage P0.",
-            {"reason": "q_dependent_kernel_pairing_not_implemented"},
-        )
     grid = x0.x0 if isinstance(x0, BareSusceptibility) else np.asarray(x0)
     pairs = kernel.pairs
     p = pairs.size
     n = fs.size
     u_s, u_c, u_b = kernel.u_spin, kernel.u_charge, kernel.u_bare
     c_spin, c_charge = (1.5, -0.5) if ch == "singlet" else (-0.5, -0.5)
+    c_inter_spin = 1.5 if ch == "singlet" else -0.5
     eye = np.eye(p, dtype=np.complex128)
+    g_inter = np.zeros((n, n), dtype=np.complex128)
     g_bare = np.zeros((n, n), dtype=np.complex128)
     g_spin = np.zeros((n, n), dtype=np.complex128)
     g_charge = np.zeros((n, n), dtype=np.complex128)
@@ -1273,23 +1407,33 @@ def pairing_vertex(
         stop = min(n, start + rows_per_chunk)
         q = fs.k[start:stop, None, :] - fs.k[None, :, :]
         x0q = _bilinear(grid, q)
-        chi_s = np.linalg.solve(eye - x0q @ u_s, x0q)
-        chi_c = np.linalg.solve(eye + x0q @ u_c, x0q)
-        phi_s = u_s @ chi_s @ u_s
-        phi_c = u_c @ chi_c @ u_c
         w = u_out[start:stop, None, :] * u_in[None, :, :]  # (rows, n, P)
         w_t = np.conj(w[:, :, pairs.transpose])
+        us_q, uc_q = u_s, u_c
+        if kernel.q_dependent is not None:
+            d_s, d_c = kernel.q_dependent(q.reshape(-1, 2))
+            d_s = np.asarray(d_s).reshape(q.shape[:2] + (p, p))
+            d_c = np.asarray(d_c).reshape(q.shape[:2] + (p, p))
+            us_q, uc_q = u_s + d_s, u_c + d_c
+            g_inter[start:stop] = np.einsum("ijp,ijpq,ijq->ij", w, c_inter_spin * d_s + 0.5 * d_c, w_t)
+        chi_s = np.linalg.solve(eye - x0q @ us_q, x0q)
+        chi_c = np.linalg.solve(eye + x0q @ uc_q, x0q)
+        phi_s = us_q @ chi_s @ us_q
+        phi_c = uc_q @ chi_c @ uc_q
         g_bare[start:stop] = np.einsum("ijp,pq,ijq->ij", w, u_b, w_t)
         g_spin[start:stop] = c_spin * np.einsum("ijp,ijpq,ijq->ij", w, phi_s, w_t)
         g_charge[start:stop] = c_charge * np.einsum("ijp,ijpq,ijq->ij", w, phi_c, w_t)
     bare = _symmetrize_channel(g_bare, fs.partner, ch)
     spin = _symmetrize_channel(g_spin, fs.partner, ch)
     charge = _symmetrize_channel(g_charge, fs.partner, ch)
-    total = bare + spin + charge
+    inter = _symmetrize_channel(g_inter, fs.partner, ch)
+    total = bare + spin + charge + inter
     scale = max(float(np.max(np.abs(total))), 1.0e-300)
     herm = float(np.max(np.abs(total - np.conj(total.T)))) / scale
     imag = float(np.max(np.abs(np.imag(total)))) / scale
-    return PairingVertex(channel=ch, total=total, bare=bare, spin=spin, charge=charge, hermiticity_error=herm, imaginary_part_max=imag)
+    return PairingVertex(
+        channel=ch, total=total, bare=bare, spin=spin, charge=charge, intersite=inter, hermiticity_error=herm, imaginary_part_max=imag
+    )
 
 
 # =============================================================================
@@ -1518,6 +1662,13 @@ def classify_pairing_symmetry(
                         else:
                             w_diff += abs(mat[a, b]) ** 2
             tot = max(w_same + w_diff, 1.0e-300)
+            labels = ns.orbital_labels
+            by_pair: Dict[str, float] = {}
+            for a in range(m):
+                for b in range(a, m):
+                    val = sum(abs(mat[a, b]) ** 2 + (abs(mat[b, a]) ** 2 if a != b else 0.0) for mat in amps.values())
+                    by_pair[f"{labels[a]}|{labels[b]}"] = float(val / tot)
+            entry["pair_weight_by_orbitals"] = by_pair
             entry["intra_site_pair_weight"] = float(w_same / tot)
             entry["inter_site_pair_weight"] = float(w_diff / tot)
             entry["onsite_pair_amplitude"] = [[[float(np.real(z)), float(np.imag(z))] for z in row] for row in amps[(0, 0)]]
@@ -1565,6 +1716,8 @@ class PairingCertificate:
     mesh_convergence: Dict[str, Any] | None
     j_perp_treatment: str
     warnings: List[str]
+    interaction_metadata: Dict[str, Any] = field(default_factory=dict)
+    diagnostic_only: bool = False
     tc_claim_refused: bool = True
 
     @property
@@ -1572,6 +1725,7 @@ class PairingCertificate:
         conv_ok = True if self.mesh_convergence is None else bool(self.mesh_convergence.get("converged", False))
         return bool(
             self.stable
+            and not self.diagnostic_only
             and self.max_eigen_residual <= 1.0e-9
             and self.vertex_hermiticity_error <= 1.0e-8
             and self.max_parity_error <= 1.0e-8
@@ -1694,12 +1848,20 @@ def run_fluctuation_pairing(
         vert = pairing_vertex(fs, bare, kern, channel=channel)
         sol = solve_linearized_gap(fs, vert.total, channel=channel, n_eig=n_eig)
         classification = classify_pairing_symmetry(ns, fs, sol, degeneracy_tol=degeneracy_tol)
-        for name, part in (("spin_plus_bare", vert.spin + vert.bare), ("charge_plus_bare", vert.charge + vert.bare), ("spin_only", vert.spin)):
+        parts = [("spin_plus_bare", vert.spin + vert.bare), ("charge_plus_bare", vert.charge + vert.bare), ("spin_only", vert.spin)]
+        if kern.q_dependent is not None:
+            parts += [
+                ("fluctuation_mediated_without_intersite_bare", vert.spin + vert.charge + vert.bare),
+                ("intersite_bare_plus_local_bare", vert.intersite + vert.bare),
+            ]
+        for name, part in parts:
             contrib[name] = [float(v) for v in solve_linearized_gap(fs, part, channel=channel, n_eig=min(3, n_eig)).eigenvalues]
+        if kern.metadata.get("diagnostic_only"):
+            warnings.append("Diagnostic only: an exchange derived from hoppings already in the model was added (double counting).")
         if fs.min_band_splitting < 1.0e-6 * max(float(np.max(np.abs(ns.xi))), 1.0e-300):
             warnings.append(
-                "Degenerate bands on the Fermi surface: the intraband time-reversed-pair projection uses the "
-                "eigenbasis returned by the diagonalization and misses inter-band pairs inside the degenerate space."
+                "Degenerate bands on the Fermi surface: the intraband time-reversed-pair projection uses a "
+                "canonically fixed degenerate eigenbasis (site/block-localized states) and misses inter-band pairs inside the degenerate space."
             )
         topology = fermi_surface_topology(ns, fs)
         if topology["near_van_hove"]:
@@ -1773,8 +1935,10 @@ def run_fluctuation_pairing(
         fs_topology=topology,
         degenerate_levels=[lev["indices"] for lev in classification if lev["degeneracy"] > 1],
         mesh_convergence=convergence,
-        j_perp_treatment="not_included",
+        j_perp_treatment=str(kern.metadata.get("exchange_treatment", "not_included")),
         warnings=warnings,
+        interaction_metadata=dict(kern.metadata),
+        diagnostic_only=bool(kern.metadata.get("diagnostic_only", False)),
     )
     return FluctuationPairingResult(
         stable=rpa.stable,
@@ -1841,7 +2005,7 @@ def scan_fluctuation_pairing(
 def audit_pairing_vertex(fs: FermiSurface, vertex: PairingVertex, solution: GapSolution, *, tol: float = 1.0e-8) -> Dict[str, Any]:
     """Hermiticity of the vertex, sum of its contributions, parity of the gap functions and eigen-residuals."""
     scale = max(float(np.max(np.abs(vertex.total))), 1.0e-300)
-    parts = float(np.max(np.abs(vertex.total - vertex.bare - vertex.spin - vertex.charge))) / scale
+    parts = float(np.max(np.abs(vertex.total - vertex.bare - vertex.spin - vertex.charge - vertex.intersite))) / scale
     live = np.abs(solution.eigenvalues) > 1.0e-10 * max(float(np.max(np.abs(solution.eigenvalues))), 1.0e-300)
     parity = float(np.max(solution.parity_errors[live], initial=0.0))
     resid = float(np.max(solution.residuals))
@@ -1896,3 +2060,320 @@ def audit_orbital_rotation_invariance(
         "tolerance": float(tol),
         "passed": bool(dev <= tol),
     }
+
+
+# =============================================================================
+# 12. Parameter-sensitivity maps (S9)
+# =============================================================================
+
+
+def _leading_label(level: Mapping[str, Any]) -> str:
+    base = "s+-" if level.get("is_s_plus_minus") else str(level["irrep"])
+    return base + (f" x{level['degeneracy']}" if int(level["degeneracy"]) > 1 else "")
+
+
+def pairing_sensitivity_map(
+    build: Callable[..., Mapping[str, Any]],
+    axes: Mapping[str, Sequence[float]],
+    *,
+    alpha_stoner_target: float = 0.9,
+    modes: Sequence[str] = ("fixed_stoner", "fixed_interaction"),
+    check_convergence: bool = False,
+    **run_kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Leading pairing channel on a parameter grid, in two comparison modes:
+
+      * `"fixed_stoner"`: the interaction is rescaled at every point to the same `alpha_S`
+        (equal distance from the magnetic instability; removes differences in interaction strength);
+      * `"fixed_interaction"`: the interaction is used as given (points with `alpha >= 1` are
+        reported as `stoner_unstable`, not skipped).
+
+    `build(**params)` returns the per-point inputs of `run_fluctuation_pairing`: `wtb`, one of
+    `kernel` / `hubbard_u`, one of `density` / `mu`, and optionally `kT`. Every point carries its
+    status (`ok`, `stoner_unstable`, `not_converged`, `refused`), so numerical non-convergence and
+    instability stay distinguishable. The result is deterministic and JSON-ready.
+    """
+    names = list(axes.keys())
+    grids = [[float(v) for v in axes[k]] for k in names]
+    points: List[Dict[str, Any]] = []
+    for combo in itertools.product(*grids):
+        params = dict(zip(names, combo))
+        inputs = dict(build(**params))
+        for mode in modes:
+            if mode not in ("fixed_stoner", "fixed_interaction"):
+                raise ValueError(f"unknown mode {mode!r}")
+            kw = dict(run_kwargs)
+            kw.update(inputs)
+            if mode == "fixed_stoner":
+                kw["alpha_stoner_target"] = float(alpha_stoner_target)
+            row: Dict[str, Any] = {"params": params, "mode": mode}
+            try:
+                res = run_fluctuation_pairing(check_convergence=check_convergence, **kw)
+            except FluctuationPairingRefusal as exc:
+                row.update({"status": "refused", "reason": str(exc)})
+                points.append(row)
+                continue
+            cert = res.certificate
+            row.update(
+                {
+                    "alpha_spin": res.rpa.alpha_spin,
+                    "alpha_charge": res.rpa.alpha_charge,
+                    "q_alpha_spin": list(res.rpa.spin_mode.q_frac),
+                    "interaction_scale": res.interaction_scale,
+                    "certificate_passed": cert.passed,
+                    "warnings": list(cert.warnings),
+                }
+            )
+            if not res.stable:
+                row["status"] = "stoner_unstable"
+                row["unstable_channels"] = [m.channel for m in res.rpa.instabilities]
+            else:
+                lev = res.classification
+                conv = cert.mesh_convergence
+                row["status"] = "not_converged" if (conv is not None and not conv.get("converged", False)) else "ok"
+                row["leading"] = _leading_label(lev[0])
+                row["lambda_1"] = float(lev[0]["eigenvalues"][0])
+                row["second"] = _leading_label(lev[1]) if len(lev) > 1 else None
+                row["lambda_2"] = float(lev[1]["eigenvalues"][0]) if len(lev) > 1 else None
+                row["lambda_gap"] = None if row["lambda_2"] is None else row["lambda_1"] - row["lambda_2"]
+                row["fs_sheets_per_band"] = cert.fs_topology["sheets_per_band"]
+                row["near_van_hove"] = cert.fs_topology["near_van_hove"]
+                row["inter_site_pair_weight"] = lev[0].get("inter_site_pair_weight")
+                row["mesh_convergence"] = conv
+            points.append(row)
+    return {
+        "axes": {k: g for k, g in zip(names, grids)},
+        "modes": list(modes),
+        "alpha_stoner_target": float(alpha_stoner_target),
+        "points": points,
+        "robustness": {mode: leading_channel_robustness(points, mode) for mode in modes},
+        "tc_claim_refused": True,
+    }
+
+
+def leading_channel_robustness(points: Sequence[Mapping[str, Any]], mode: str) -> Dict[str, Any]:
+    """
+    Fraction of grid points (taken as the parameter-uncertainty range) on which each channel leads.
+    Unstable, non-converged and refused points are counted separately and excluded from the fractions.
+    """
+    sel = [p for p in points if p["mode"] == mode]
+    ok = [p for p in sel if p["status"] == "ok"]
+    counts: Dict[str, int] = {}
+    for p in ok:
+        counts[p["leading"]] = counts.get(p["leading"], 0) + 1
+    gaps = [p["lambda_gap"] for p in ok if p.get("lambda_gap") is not None]
+    majority = max(counts.items(), key=lambda kv: kv[1])[0] if counts else None
+    return {
+        "n_points": len(sel),
+        "n_ok": len(ok),
+        "n_stoner_unstable": sum(p["status"] == "stoner_unstable" for p in sel),
+        "n_not_converged": sum(p["status"] == "not_converged" for p in sel),
+        "n_refused": sum(p["status"] == "refused" for p in sel),
+        "n_near_van_hove": sum(bool(p.get("near_van_hove")) for p in ok),
+        "leading_counts": counts,
+        "leading_fractions": {k: v / float(len(ok)) for k, v in counts.items()} if ok else {},
+        "majority_channel": majority,
+        "leading_channel_changes": bool(len(counts) > 1),
+        "min_lambda_gap": min(gaps) if gaps else None,
+    }
+
+
+def render_pairing_sensitivity_html(result: Mapping[str, Any], x_axis: str, y_axis: str, *, mode: str = "fixed_stoner", fixed: Mapping[str, float] | None = None) -> str:
+    """Self-contained HTML table (one cell per grid point) of the leading channel on a 2D slice of the map."""
+    fixed = dict(fixed or {})
+    palette = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#b279a2", "#9d755d", "#bab0ac"]
+    colors: Dict[str, str] = {}
+    cells: Dict[Tuple[float, float], Mapping[str, Any]] = {}
+    for p in result["points"]:
+        if p["mode"] != mode or any(abs(p["params"].get(k, v) - v) > 1e-12 for k, v in fixed.items()):
+            continue
+        cells[(p["params"][x_axis], p["params"][y_axis])] = p
+    xs, ys = result["axes"][x_axis], result["axes"][y_axis]
+    rows = [f"<tr><th>{y_axis} \\ {x_axis}</th>" + "".join(f"<th>{x:g}</th>" for x in xs) + "</tr>"]
+    for y in ys:
+        tds = []
+        for x in xs:
+            p = cells.get((x, y))
+            if p is None:
+                tds.append("<td></td>")
+            elif p["status"] in ("ok", "not_converged"):
+                col = colors.setdefault(p["leading"], palette[len(colors) % len(palette)])
+                mark = " *" if p["status"] == "not_converged" else ""
+                tds.append(f'<td style="background:{col};color:#fff">{p["leading"]}{mark}<br><small>λ₁−λ₂ = {p["lambda_gap"]:.3f}</small></td>')
+            else:
+                tds.append(f'<td style="background:#ddd">{p["status"]}</td>')
+        rows.append(f"<tr><th>{y:g}</th>" + "".join(tds) + "</tr>")
+    title = f"Leading pairing channel ({mode}" + (f", alpha_S = {result['alpha_stoner_target']:g}" if mode == "fixed_stoner" else "") + ")"
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>" + title + "</title>"
+        "<style>body{font-family:sans-serif}table{border-collapse:collapse}td,th{border:1px solid #999;padding:6px 10px;text-align:center}</style>"
+        "</head><body><h3>" + title + "</h3><p>" + ", ".join(f"{k} = {v:g}" for k, v in fixed.items()) + "</p><table>" + "".join(rows)
+        + "</table><p><small>* mesh convergence not reached. λ ranks channels only; no T<sub>c</sub> is implied.</small></p></body></html>"
+    )
+
+
+# =============================================================================
+# 13. Comparison with strong-coupling cluster solvers (S10)
+# =============================================================================
+
+_ED_CANDIDATE_TO_CHANNEL = {
+    "interlayer_singlet_spm_wave_dominant": "s+-",
+    "intralayer_dwave_bond_singlet_dominant": "B1g",
+}
+
+
+def compare_rpa_with_cluster_ed(
+    model: Any,
+    *,
+    kT: float,
+    alpha_stoner_target: float = 0.9,
+    nk: int | Tuple[int, int] = 32,
+    nk_fs: int | Tuple[int, int] = 16,
+    exchange_origin: str | None = None,
+    excluded_orbitals: Sequence[str] = (),
+    ed_result: Mapping[str, Any] | None = None,
+    cdmft_kwargs: Mapping[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """
+    Solves the same multilayer Hubbard(-Heisenberg-V) parameters with the weak-coupling RPA on the
+    periodic lattice and with exact diagonalization on the finite cluster of `model`
+    (`MultilayerHubbardModel`), and tabulates what can legitimately be compared: the pairing
+    symmetry, the sign of the interlayer and in-plane spin correlations, and whether the RPA
+    paramagnet is stable at the model's own interaction strength.
+
+    The RPA `lambda` and the cluster pair correlations are different quantities, so no numerical
+    agreement between them is asserted. `ed_result` may pass a precomputed `exact_sector_ed()` (or
+    CAMPS) result with the same keys. `cdmft_kwargs` additionally runs `run_bilayer_rung_cdmft`.
+    """
+    n_layers = int(model.n_layers)
+    wtb = multilayer_hubbard_wannier(model)
+    density = float(model.n_elec) / float(model.lx * model.ly)
+    kern = hubbard_kernel(list(range(n_layers)), float(model.U))
+    density_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
+    exchange_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
+    for ell in range(n_layers - 1):
+        if abs(model.V_perp) > 0.0:
+            density_bonds.append((ell, ell + 1, (0, 0), float(model.V_perp)))
+        if abs(model.J_perp) > 0.0:
+            exchange_bonds.append((ell, ell + 1, (0, 0), float(model.J_perp)))
+    if abs(model.V_intra) > 0.0:
+        for ell in range(n_layers):
+            density_bonds += [(ell, ell, (1, 0), float(model.V_intra)), (ell, ell, (0, 1), float(model.V_intra))]
+    if density_bonds or exchange_bonds:
+        kern = with_intersite_terms(
+            kern,
+            density_bonds=density_bonds,
+            exchange_bonds=exchange_bonds,
+            exchange_origin=exchange_origin,
+            excluded_orbitals=excluded_orbitals,
+            orbital_labels=wtb.orbital_labels,
+        )
+    common = dict(kT=kT, density=density, nk=nk, nk_fs=nk_fs, energy_unit="t")
+    fixed = run_fluctuation_pairing(wtb, kernel=kern, **common)
+    scaled = run_fluctuation_pairing(wtb, kernel=kern, alpha_stoner_target=alpha_stoner_target, **common)
+
+    def rpa_block(res: FluctuationPairingResult) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "stable": res.stable,
+            "alpha_spin": res.rpa.alpha_spin,
+            "alpha_charge": res.rpa.alpha_charge,
+            "interaction_scale": res.interaction_scale,
+            "unstable_channels": [m.channel for m in res.rpa.instabilities],
+        }
+        if res.stable:
+            lev = res.classification[0]
+            dens = res.rpa.pairs.density_indices()
+            chi = np.real(res.rpa.chi_spin[:, :, dens][:, :, :, dens])
+            n1, n2 = chi.shape[:2]
+            cos_x = np.cos(2.0 * math.pi * np.arange(n1) / n1)[:, None]
+            out.update(
+                {
+                    "leading": _leading_label(lev),
+                    "lambda_1": float(lev["eigenvalues"][0]),
+                    "inter_site_pair_weight": lev.get("inter_site_pair_weight"),
+                    "interlayer_rung_spin_response": float(np.mean(chi[:, :, 0, 1])) if n_layers > 1 else None,
+                    "intralayer_nn_spin_response": float(np.mean(chi[:, :, 0, 0] * cos_x)),
+                    "certificate_passed": res.certificate.passed,
+                }
+            )
+        return out
+
+    ed = dict(model.exact_sector_ed(compute_gap=False)) if ed_result is None else dict(ed_result)
+    ed_channel = _ED_CANDIDATE_TO_CHANNEL.get(str(ed.get("dominant_pairing_candidate")), "other")
+    rpa_fixed, rpa_scaled = rpa_block(fixed), rpa_block(scaled)
+
+    def sign(x: Any) -> int | None:
+        return None if x is None else int(np.sign(float(x)))
+
+    rows = [
+        {
+            "quantity": "pairing symmetry",
+            "rpa": rpa_scaled.get("leading"),
+            "cluster": ed_channel,
+            "agree": bool(str(rpa_scaled.get("leading", "")).split(" ")[0] == ed_channel),
+            "note": "leading RPA eigenvector at fixed alpha_S vs dominant connected pair correlation of the cluster",
+        },
+        {
+            "quantity": "sign of interlayer (rung) spin correlation",
+            "rpa": sign(rpa_scaled.get("interlayer_rung_spin_response")),
+            "cluster": sign(ed.get("mean_interlayer_rung_spin_corr")),
+            "agree": sign(rpa_scaled.get("interlayer_rung_spin_response")) == sign(ed.get("mean_interlayer_rung_spin_corr")),
+            "note": "static local response (RPA) vs equal-time <S.S> (cluster)",
+        },
+        {
+            "quantity": "sign of in-plane nearest-neighbour spin correlation",
+            "rpa": sign(rpa_scaled.get("intralayer_nn_spin_response")),
+            "cluster": sign(ed.get("mean_intralayer_nn_spin_corr")),
+            "agree": sign(rpa_scaled.get("intralayer_nn_spin_response")) == sign(ed.get("mean_intralayer_nn_spin_corr")),
+            "note": "static response (RPA) vs equal-time <S.S> (cluster)",
+        },
+    ]
+    out: Dict[str, Any] = {
+        "parameters": {
+            "t": model.t, "t_prime": model.t_prime, "t_perp": model.t_perp, "U": model.U, "J_perp": model.J_perp,
+            "V_perp": model.V_perp, "V_intra": model.V_intra, "filling_per_site": density / n_layers,
+            "cluster": [model.lx, model.ly, n_layers],
+        },
+        "rpa_fixed_interaction": rpa_fixed,
+        "rpa_fixed_stoner": rpa_scaled,
+        "cluster": {
+            k: ed.get(k)
+            for k in (
+                "method", "dominant_pairing_candidate", "s_pm_sign_reversal_verified", "intralayer_d_wave_sign_reversal_verified",
+                "pair_spm_band_contrast_nonlocal_sum", "pair_plaquette_dwave_conn_mean", "pair_plaquette_ext_s_conn_mean",
+                "mean_interlayer_rung_spin_corr", "mean_intralayer_nn_spin_corr", "layer_densities", "energy",
+            )
+        },
+        "comparison": rows,
+        "all_agree": bool(all(r["agree"] for r in rows)),
+        "rpa_paramagnet_stable_at_model_interaction": rpa_fixed["stable"],
+        "caveats": [
+            "The RPA eigenvalue and cluster pair correlations are different physical quantities; only symmetry, signs and trends are compared.",
+            "The cluster has a handful of k points and, unless Lx = Ly, no C4 symmetry, so its d-wave / s+- discrimination is weak.",
+            "If the RPA paramagnet is unstable at the model's U, the weak-coupling ranking exists only at a reduced interaction (fixed alpha_S).",
+        ],
+    }
+    if cdmft_kwargs is not None:
+        from .dmft import run_bilayer_rung_cdmft
+
+        if n_layers != 2:
+            raise ValueError("run_bilayer_rung_cdmft handles bilayers only.")
+        c = run_bilayer_rung_cdmft(
+            U_meV=float(model.U), t_meV=float(model.t), t_prime_meV=float(model.t_prime), t_perp_meV=float(model.t_perp),
+            J_perp_meV=float(model.J_perp), **dict(cdmft_kwargs),
+        )
+        band_fill = fermi_surface_topology(scaled.normal_state, scaled.fermi_surface)["band_fillings"] if scaled.stable else None
+        out["cdmft"] = {
+            "converged": c.converged,
+            "layer_occupancy": c.layer_occupancy,
+            "bonding_occupancy": c.bonding_occupancy,
+            "antibonding_occupancy": c.antibonding_occupancy,
+            "z_bonding": c.z_bonding,
+            "z_antibonding": c.z_antibonding,
+            "local_interlayer_pair_weight": c.local_interlayer_pair_weight,
+            "regime_diagnosis": c.regime_diagnosis,
+            "rpa_noninteracting_band_fillings": band_fill,
+            "note": "CDMFT filling is set by its own mu; compare only if layer_occupancy matches filling_per_site.",
+        }
+    return out
