@@ -104,6 +104,13 @@ from .multilayer_hubbard import (
     render_multilayer_hubbard_html,
     run_multilayer_hubbard_camps,
 )
+from .fluctuation_nmr import (
+    NuclearSite,
+    korringa_constant_s_K,
+    nmr_observables,
+    nuclear_sites_from_hyperfine_entries,
+    rpa_spin_spectral_slope,
+)
 from .fluctuation_pairing import (
     FluctuationPairingRefusal,
     FluctuationPairingResult,
@@ -646,6 +653,11 @@ __all__ = [
     "hubbard_kernel",
     "kanamori_kernel",
     "compare_rpa_with_cluster_ed",
+    "NuclearSite",
+    "korringa_constant_s_K",
+    "nmr_observables",
+    "nuclear_sites_from_hyperfine_entries",
+    "rpa_spin_spectral_slope",
     "pairing_sensitivity_map",
     "render_pairing_sensitivity_html",
     "with_intersite_terms",
