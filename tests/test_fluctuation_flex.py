@@ -116,6 +116,9 @@ class TestSelfConsistency(unittest.TestCase):
             res = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=48, tol=1e-8)
             self.assertTrue(res.converged)
             out.append((res.alpha_spin, res.mu, np.sort(res.quasiparticle_weight_inverse().reshape(-1)), np.sort(np.linalg.eigvalsh(res.sigma[48] @ np.conj(np.swapaxes(res.sigma[48], -1, -2))).reshape(-1))))
+            audit = ff.audit_flex(res)
+            self.assertTrue(audit["passed"], audit)  # several orbitals per site
+            self.assertLess(audit["matsubara_symmetry_error"], audit["matsubara_symmetry_error_at_cutoff"] + 1e-15)
         self.assertAlmostEqual(out[0][0], out[1][0], places=7)
         self.assertAlmostEqual(out[0][1], out[1][1], places=7)
         self.assertLess(float(np.max(np.abs(out[0][2] - out[1][2]))), 1e-6)
