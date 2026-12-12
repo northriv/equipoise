@@ -110,15 +110,28 @@ from .fluctuation_dynamic import (
     equal_time_correlations,
     high_frequency_tail_coefficient,
     matsubara_bare_susceptibility,
+    leading_spin_mode_width,
     matsubara_rpa,
 )
 from .fluctuation_eliashberg import (
     EliashbergSolution,
+    channel_frequency_profiles,
     dynamic_vertices,
     projected_normal_vertex,
     run_linearized_eliashberg,
     solve_linearized_eliashberg,
     static_log_factor,
+)
+from .fluctuation_flex import (
+    FlexResult,
+    audit_flex,
+    run_flex,
+)
+from .fluctuation_flex_gap import (
+    FlexGapSolution,
+    noninteracting_reference,
+    run_flex_gap,
+    solve_flex_gap,
 )
 from .fluctuation_nmr import (
     NuclearSite,
@@ -753,6 +766,13 @@ __all__ = [
     "hubbard_kernel",
     "kanamori_kernel",
     "compare_rpa_with_cluster_ed",
+    "FlexResult",
+    "audit_flex",
+    "run_flex",
+    "FlexGapSolution",
+    "noninteracting_reference",
+    "run_flex_gap",
+    "solve_flex_gap",
     "EliashbergSolution",
     "dynamic_vertices",
     "projected_normal_vertex",
@@ -765,6 +785,8 @@ __all__ = [
     "high_frequency_tail_coefficient",
     "matsubara_bare_susceptibility",
     "matsubara_rpa",
+    "channel_frequency_profiles",
+    "leading_spin_mode_width",
     "NuclearSite",
     "korringa_constant_s_K",
     "nmr_observables",
