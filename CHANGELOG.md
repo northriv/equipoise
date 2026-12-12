@@ -4,8 +4,19 @@ All notable changes to Equipoise are listed here, newest first.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-13
+
+Equipoise 0.8.1 fixes the Matsubara bubble for models with several orbitals on one site and adds a self-consistent fluctuation-exchange (FLEX) normal state with its gap equation, generic response and symmetry tools, and a superposition-model crystal field.
+
+### Fixed
+
+- **Matsubara bubble with several orbitals per site** (`matsubara_bare_susceptibility`, `method="fft"`): for pairs of different orbitals `chi0(tau)` is not periodic, and the transform to frequency treated it as periodic. The error decreased only as `1/N` in the number of `tau` points, about 0.3 % in a two-orbital bilayer at the default settings. The two end points are now treated separately and the error is second order again. Models with one orbital per site are unaffected. Results of 0.8.0 that use the dynamic susceptibility of a multi-orbital-site model (`run_linearized_eliashberg`, `matsubara_rpa`, `equal_time_correlations`) change at that level.
+
 ### Added
 
+- **Self-consistent FLEX normal state** (`equipoise.fluctuation_flex`: `run_flex`, `FlexResult`, `audit_flex`): the Green's function dressed by the self-energy from its own spin and charge fluctuations, at fixed density, with an adaptive ramp of the interaction and an audit of density, self-consistency, Matsubara symmetry and causality. The frequency-independent (Hartree–Fock) self-energy is dropped.
+- **Gap equation with the dressed Green's function** (`equipoise.fluctuation_flex_gap`: `run_flex_gap`, `solve_flex_gap`, `noninteracting_reference`): the linearized gap equation on all mesh momenta and Matsubara frequencies in the orbital basis, for a FLEX solution or for a bare reference on the same grids. Solutions carry their point-group label, frequency parity and Fermi-surface weight; inter-band pairs that open no gap on the Fermi surface are listed separately. No transition temperature is reported.
+- **Static-vertex diagnostics** (`leading_spin_mode_width`, `channel_frequency_profiles`, `static_ranking_caveat`): the frequency width of the leading spin mode and the frequency dependence of the coupling in each static pairing channel. Near a magnetic instability a static vertex overweights the channels carried by the critical mode; the results now say so.
 - **Magnon-BEC point state** (`Quasi2DMagnonBECModel.point_state`, `MagnonBECPointState`): the stationary state of the Hartree–Fock–Popov potential at one `(T, H)` point, with `M`, `dM/dH` and the spin susceptibility. `M(H)` is odd and `M(0) = 0`.
 - **Static operator susceptibility** (`static_operator_susceptibility`): the isothermal Kubo (Lehmann) susceptibility of any Hermitian operators for any finite level scheme, for example a crystal-field multiplet in a magnetic field with Stark, quadrupole or strain operators. It uses the same overflow-free kernel as the magnetic `susceptibility_tensor_vs_T`.
 - **Property-tensor symmetry** (`equipoise.property_tensors`): projection onto, and a basis of, the tensors a point group allows. Each index is polar or axial, and an optional one-dimensional character covers sublattice parity or time reversal. Symmetric index pairs are supported. Ill-formed characters are refused.
@@ -17,7 +28,10 @@ All notable changes to Equipoise are listed here, newest first.
 
 ### Changed
 
+- `audit_flex` tests `Sigma(-i w) = Sigma(i w)^dagger` below half the frequency cutoff, where the `tau` discretization does not spoil it, and reports the value over all frequencies separately.
 - `stevens_operators` now returns all `2k + 1` operators of each rank: it adds `O41`, `O4-1`, `O61`, `O6-1`, `O65` and `O6-5`, following Hutchings. Existing keys are unchanged. The docstring now notes that `O43`, `O4-3`, `O63` and `O6-3` are half of Hutchings' normalization.
+
+**Full changes**: https://github.com/northriv/equipoise/compare/v0.8.0...v0.8.1
 
 ## [0.8.0] - 2026-12-12
 
