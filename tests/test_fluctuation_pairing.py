@@ -668,6 +668,63 @@ class TestSensitivityAndClusterComparison(unittest.TestCase):
             fp.compare_rpa_with_cluster_ed(MultilayerHubbardModel(2, 2, 2, U=2.0, J_perp=0.3, n_up=3, n_down=3), kT=KT, nk=8, nk_fs=8, ed_result={})
 
 
+def _folded_supercell(wtb: eq.WannierTightBinding, l: int) -> eq.WannierTightBinding:
+    """Exact `l x l` enlargement of the unit cell: the same model with folded, crossing bands."""
+    m = wtb.num_wann
+    blocks = {}
+    for r, h in zip(wtb.r_vectors, wtb.h_r_meV):
+        for i in range(l):
+            for j in range(l):
+                ti, tj = i + int(r[0]), j + int(r[1])
+                key = (ti // l, tj // l, 0)
+                blk = blocks.setdefault(key, np.zeros((l * l * m, l * l * m), dtype=np.complex128))
+                c0, c1 = (i * l + j) * m, ((ti % l) * l + (tj % l)) * m
+                blk[c0 : c0 + m, c1 : c1 + m] += h
+    keys = sorted(blocks)
+    return eq.WannierTightBinding(
+        num_wann=l * l * m,
+        r_vectors=np.array(keys),
+        ndegen=np.ones(len(keys), dtype=np.int64),
+        h_r_meV=np.array([blocks[k] for k in keys]),
+        orbital_site_indices=list(range(l * l * m)),
+        orbital_labels=[f"o{a}" for a in range(l * l * m)],
+    )
+
+
+class TestDensityOfStatesCheck(unittest.TestCase):
+    """The Fermi-surface DOS must agree with the thermal DOS; a gross mismatch fails the certificate."""
+
+    def test_ordinary_runs_are_consistent(self) -> None:
+        res = fp.run_fluctuation_pairing(_bilayer(1.0, t_prime=0.0), kT=KT, density=1.8, hubbard_u=2.0, nk=32, nk_fs=16, energy_unit="t")
+        cert = res.certificate
+        self.assertLess(cert.dos_relative_mismatch, 0.1)
+        self.assertTrue(cert.dos_consistent)
+        self.assertTrue(cert.passed)
+        self.assertIn("dos_consistent", cert.to_dict())
+        self.assertGreater(cert.dos_thermal_per_spin, 0.0)
+
+    def test_unresolved_band_crossings_fail_the_certificate(self) -> None:
+        sup = _folded_supercell(_bilayer(1.0, t_prime=0.0), 2)
+        clean = fp.run_fluctuation_pairing(_bilayer(1.0, t_prime=0.0), kT=KT, density=1.8, hubbard_u=2.0, nk=32, nk_fs=16, energy_unit="t")
+        coarse = fp.run_fluctuation_pairing(sup, kT=KT, density=4 * 1.8, hubbard_u=2.0, nk=16, nk_fs=8, energy_unit="t")
+        fine = fp.run_fluctuation_pairing(sup, kT=KT, density=4 * 1.8, hubbard_u=2.0, nk=16, nk_fs=16, energy_unit="t")
+        # same model, so the Stoner factor is identical; only the Fermi-surface discretization differs
+        self.assertAlmostEqual(coarse.rpa.alpha_spin, clean.rpa.alpha_spin, places=9)
+        self.assertGreater(coarse.certificate.dos_relative_mismatch, 0.5)
+        self.assertFalse(coarse.certificate.passed)
+        self.assertTrue(any("certificate fails" in w for w in coarse.certificate.warnings))
+        self.assertGreater(coarse.solution.eigenvalues[0] / clean.solution.eigenvalues[0], 1.5)  # the wrong answer it guards against
+        self.assertLess(fine.certificate.dos_relative_mismatch, 0.05)
+        self.assertTrue(fine.certificate.passed)
+        self.assertAlmostEqual(fine.solution.eigenvalues[0] / clean.solution.eigenvalues[0], 1.0, delta=0.03)
+
+    def test_thresholds_are_adjustable(self) -> None:
+        sup = _folded_supercell(_bilayer(1.0, t_prime=0.0), 2)
+        loose = fp.run_fluctuation_pairing(sup, kT=KT, density=4 * 1.8, hubbard_u=2.0, nk=16, nk_fs=8, energy_unit="t", dos_tolerance=5.0, dos_failure_tolerance=5.0)
+        self.assertTrue(loose.certificate.dos_consistent)
+        self.assertFalse(any("thermal DOS" in w for w in loose.certificate.warnings))
+
+
 class TestCrossCheckRegistration(unittest.TestCase):
     def test_suite_is_registered_and_passes(self) -> None:
         names = [s["suite"] for s in eq.list_cross_check_suites()]

@@ -1719,12 +1719,25 @@ class PairingCertificate:
     interaction_metadata: Dict[str, Any] = field(default_factory=dict)
     diagnostic_only: bool = False
     tc_claim_refused: bool = True
+    # Fermi-surface DOS (sum of dl / |grad xi|) against the thermal DOS (mean of -f') on the k mesh.
+    # They differ slightly by thermal smearing; a gross mismatch means the Fermi-surface mesh does not
+    # resolve the bands (e.g. kinks of energy-sorted bands at crossings) and the eigenvalues are wrong.
+    dos_thermal_per_spin: float | None = None
+    dos_relative_mismatch: float | None = None
+    dos_warn_tolerance: float = 0.15
+    dos_failure_tolerance: float = 0.5
+
+    @property
+    def dos_consistent(self) -> bool:
+        return self.dos_relative_mismatch is None or self.dos_relative_mismatch <= self.dos_warn_tolerance
 
     @property
     def passed(self) -> bool:
         conv_ok = True if self.mesh_convergence is None else bool(self.mesh_convergence.get("converged", False))
+        dos_ok = self.dos_relative_mismatch is None or self.dos_relative_mismatch <= self.dos_failure_tolerance
         return bool(
             self.stable
+            and dos_ok
             and not self.diagnostic_only
             and self.max_eigen_residual <= 1.0e-9
             and self.vertex_hermiticity_error <= 1.0e-8
@@ -1738,6 +1751,7 @@ class PairingCertificate:
         for key in ("nk", "nk_fs", "q_alpha_spin", "q_alpha_charge"):
             d[key] = list(d[key])
         d["passed"] = self.passed
+        d["dos_consistent"] = self.dos_consistent
         return d
 
 
@@ -1808,6 +1822,8 @@ def run_fluctuation_pairing(
     warn_threshold: float = 0.98,
     check_convergence: bool = False,
     convergence_tol: float = 0.02,
+    dos_tolerance: float = 0.15,
+    dos_failure_tolerance: float = 0.5,
 ) -> FluctuationPairingResult:
     """
     One-call driver: normal state -> `X0` -> RPA -> Fermi surface -> vertex -> gap equation ->
@@ -1843,8 +1859,24 @@ def run_fluctuation_pairing(
     classification: List[Dict[str, Any]] = []
     contrib: Dict[str, List[float]] = {}
     convergence: Dict[str, Any] | None = None
+    occ = _fermi(ns.xi / ns.kT)
+    dos_thermal = float(np.sum(occ * (1.0 - occ))) / (ns.kT * ns.nk[0] * ns.nk[1])
+    dos_mismatch: float | None = None
     if rpa.stable:
         fs = fermi_surface(ns, nk_fs=nkfs)
+        if dos_thermal > 0.0:
+            dos_mismatch = abs(fs.dos - dos_thermal) / dos_thermal
+            if dos_mismatch > float(dos_tolerance):
+                gross = dos_mismatch > float(dos_failure_tolerance)
+                warnings.append(
+                    f"Fermi-surface DOS {fs.dos:.4g} differs from the thermal DOS {dos_thermal:.4g} by {dos_mismatch:.0%}: "
+                    + (
+                        "the Fermi-surface mesh does not resolve the bands (typically crossings of energy-sorted bands); "
+                        "the pairing eigenvalues are not reliable and the certificate fails. Increase nk_fs."
+                        if gross
+                        else "check nk_fs and nk (a van Hove point near the Fermi level or kT below the level spacing of the k mesh can also cause this)."
+                    )
+                )
         vert = pairing_vertex(fs, bare, kern, channel=channel)
         sol = solve_linearized_gap(fs, vert.total, channel=channel, n_eig=n_eig)
         classification = classify_pairing_symmetry(ns, fs, sol, degeneracy_tol=degeneracy_tol)
@@ -1939,6 +1971,10 @@ def run_fluctuation_pairing(
         warnings=warnings,
         interaction_metadata=dict(kern.metadata),
         diagnostic_only=bool(kern.metadata.get("diagnostic_only", False)),
+        dos_thermal_per_spin=dos_thermal,
+        dos_relative_mismatch=dos_mismatch,
+        dos_warn_tolerance=float(dos_tolerance),
+        dos_failure_tolerance=float(dos_failure_tolerance),
     )
     return FluctuationPairingResult(
         stable=rpa.stable,
