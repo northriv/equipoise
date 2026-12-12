@@ -535,6 +535,19 @@ from .defect_candidates import (
     parse_qe_pw_total_energy_eV,
     parse_qe_wfc_dat,
 )
+from .dfpt import (
+    GammaDielectricAnalysis,
+    QEGammaDynamicalMatrix,
+    analyze_gamma_dielectric,
+    capacitance_relative_change,
+    dielectric_principal_axes,
+    field_induced_displacements,
+    impose_gamma_acoustic_sum_rule,
+    lattice_dielectric_from_displacements,
+    parse_qe_dynmat_output,
+    parse_qe_fildyn,
+    parse_qe_ph_dielectric,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -996,4 +1009,15 @@ __all__ = [
     "parse_mcif_magnetic_structure",
     "compute_lattice_point_dipole_field",
     "decompose_two_pathway_hyperfine_tensors",
+    "QEGammaDynamicalMatrix",
+    "GammaDielectricAnalysis",
+    "parse_qe_fildyn",
+    "parse_qe_ph_dielectric",
+    "parse_qe_dynmat_output",
+    "impose_gamma_acoustic_sum_rule",
+    "analyze_gamma_dielectric",
+    "field_induced_displacements",
+    "lattice_dielectric_from_displacements",
+    "capacitance_relative_change",
+    "dielectric_principal_axes",
 ]
