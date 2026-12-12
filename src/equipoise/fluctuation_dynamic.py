@@ -1,0 +1,338 @@
+r"""
+Matsubara-frequency dependence of the bare and RPA susceptibilities of `fluctuation_pairing`.
+
+Conventions (same pair basis, normalization and `q` convention as the static `X0`):
+
+    chi0_{PQ}(q, tau) = (1/N) sum_k sum_{mn} x_P x_Q^* f(xi_m) [1 - f(xi_n)] exp[tau (xi_m - xi_n)],   0 <= tau <= beta,
+    X0_{PQ}(q, i Omega) = int_0^beta dtau exp(i Omega tau) chi0(q, tau)
+                        = (1/N) sum x_P x_Q^* { -[f(xi_m) - f(xi_n)] / (xi_m - xi_n + i Omega) },
+
+with `x_P = conj(u_{P1}(k, m)) u_{P2}(k + q, n)`, `xi_m` at `k`, `xi_n` at `k + q`, bosonic
+`Omega_j = 2 pi j kT`. At `Omega = 0` this is the static `X0`; `X0(-i Omega) = X0(i Omega)^dagger`.
+
+Two evaluations are provided:
+
+  * `method="direct"`: the band sum above, exact at each frequency (reference; cost of one static
+    `X0` per frequency, no symmetry reduction);
+  * `method="fft"`: `chi0(q, tau)` as a convolution of two imaginary-time propagators evaluated
+    analytically on a uniform `tau` grid, by FFT over `k`; the `tau -> Omega` transform is the exact
+    transform of the periodic piecewise-linear interpolant (attenuation factor
+    `[sin(theta/2) / (theta/2)]^2`, `theta = Omega dtau`), which has the correct `1 / Omega^2` decay.
+    The only error is the `tau` discretization, `O((dtau * bandwidth)^2)`; it is measured, not assumed.
+
+The high-frequency tail `X0 -> C2 / Omega^2`, `C2 = (1/N) sum x x^* (xi_m - xi_n)[f(xi_n) - f(xi_m)]`
+(the first-moment / f-sum-rule coefficient), is computed analytically and used to audit the cutoff
+and to close frequency sums.
+
+`equal_time_correlations` sums the RPA susceptibilities over frequency. RPA equal-time correlators
+are exact to first order in an on-site `U` but violate the Pauli principle beyond it (the double
+occupancy obtained from the spin and from the charge channel differ at `O(U^2)`); both are reported.
+No statement about `T_c` is made anywhere in this module.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Sequence, Tuple
+
+import numpy as np
+
+from .fluctuation_pairing import (
+    FluctuationPairingRefusal,
+    InteractionKernel,
+    NormalState,
+    PairBasis,
+    _fermi,
+    _q_grid,
+    bare_susceptibility,
+    same_site_pairs,
+)
+
+__all__ = [
+    "DynamicSusceptibility",
+    "matsubara_bare_susceptibility",
+    "high_frequency_tail_coefficient",
+    "audit_dynamic_susceptibility",
+    "matsubara_rpa",
+    "equal_time_correlations",
+]
+
+
+@dataclass
+class DynamicSusceptibility:
+    """`x0[j, i1, i2]` is the pair-space matrix at `Omega_j = 2 pi j kT`, `q = (i1/n1, i2/n2)`."""
+
+    x0: np.ndarray  # (n_matsubara, n1, n2, P, P)
+    omegas: np.ndarray  # (n_matsubara,)
+    tail: np.ndarray  # (n1, n2, P, P): C2 in X0 -> C2 / Omega^2
+    chi_tau0: np.ndarray  # (n1, n2, P, P): chi0(q, tau = 0) = kT sum_j X0(q, i Omega_j)
+    pairs: PairBasis
+    kT: float
+    method: str
+    n_tau: int | None
+    dtau_times_bandwidth: float | None
+    orbital_occupations_per_spin: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+    @property
+    def n_matsubara(self) -> int:
+        return int(self.omegas.size)
+
+
+def _pair_basis(ns: NormalState, pairs: PairBasis | None) -> PairBasis:
+    return same_site_pairs(ns.orbital_site_indices) if pairs is None else pairs
+
+
+def _correlate(a: np.ndarray, b: np.ndarray, pb: PairBasis) -> np.ndarray:
+    """
+    `out[q, P, Q] = (1/N) sum_k a[k, P1, Q1] b[k + q, P2, Q2]` for `a`, `b` of shape `(n1, n2, M, M)`
+    (FFT over `k`): `sum_k a(k) b(k + q) = ifft2[ fft2(a)(-r) * fft2(b)(r) ]`.
+    """
+    n1, n2 = a.shape[:2]
+    ah = np.fft.fft2(a, axes=(0, 1))
+    bh = np.fft.fft2(b, axes=(0, 1))
+    i1 = (-np.arange(n1)) % n1
+    i2 = (-np.arange(n2)) % n2
+    ah = ah[i1][:, i2]
+    f, s = np.asarray(pb.first), np.asarray(pb.second)
+    prod = ah[:, :, f[:, None], f[None, :]] * bh[:, :, s[:, None], s[None, :]]
+    return np.fft.ifft2(prod, axes=(0, 1)) / float(n1 * n2)
+
+
+def _band_function(ns: NormalState, g: np.ndarray, conj_first: bool) -> np.ndarray:
+    """`sum_n conj(u_a) u_b g_n` (`conj_first`) or `sum_n u_a conj(u_b) g_n` on the mesh, shape `(n1, n2, M, M)`."""
+    u = ns.evecs
+    if conj_first:
+        return np.einsum("ijan,ijn,ijbn->ijab", np.conj(u), g, u)
+    return np.einsum("ijan,ijn,ijbn->ijab", u, g, np.conj(u))
+
+
+def high_frequency_tail_coefficient(ns: NormalState, pairs: PairBasis | None = None) -> np.ndarray:
+    """
+    `C2(q)` in `X0(q, i Omega) -> C2 / Omega^2`:
+    `C2 = (1/N) sum x x^* (xi_m - xi_n) [f(xi_n) - f(xi_m)]`, positive semidefinite; by FFT over `k`.
+    """
+    pb = _pair_basis(ns, pairs)
+    f = _fermi(ns.xi / ns.kT)
+    one = np.ones_like(ns.xi)
+    terms = (
+        (ns.xi, f, 1.0),  # xi_m f_n
+        (ns.xi * f, one, -1.0),  # - xi_m f_m
+        (one, ns.xi * f, -1.0),  # - xi_n f_n
+        (f, ns.xi, 1.0),  # f_m xi_n
+    )
+    out = None
+    for gm, gn, sign in terms:
+        c = sign * _correlate(_band_function(ns, gm, True), _band_function(ns, gn, False), pb)
+        out = c if out is None else out + c
+    return out
+
+
+def _direct(ns: NormalState, pb: PairBasis, omegas: np.ndarray) -> np.ndarray:
+    n1, n2 = ns.nk
+    f = _fermi(ns.xi / ns.kT)
+    a_conj = np.conj(ns.evecs[:, :, pb.first, :])
+    out = np.zeros((omegas.size, n1, n2, pb.size, pb.size), dtype=np.complex128)
+    kT = ns.kT
+    for s1 in range(n1):
+        for s2 in range(n2):
+            xi_q = np.roll(ns.xi, shift=(-s1, -s2), axis=(0, 1))
+            f_q = np.roll(f, shift=(-s1, -s2), axis=(0, 1))
+            b_q = np.roll(ns.evecs, shift=(-s1, -s2), axis=(0, 1))[:, :, pb.second, :]
+            x = a_conj[:, :, :, :, None] * b_q[:, :, :, None, :]
+            x = np.transpose(x, (2, 0, 1, 3, 4)).reshape(pb.size, -1)
+            d = (ns.xi[:, :, :, None] - xi_q[:, :, None, :]).reshape(-1)
+            df = (f[:, :, :, None] - f_q[:, :, None, :]).reshape(-1)
+            fm = _fermi(0.5 * (ns.xi[:, :, :, None] + xi_q[:, :, None, :]) / kT).reshape(-1)
+            for j, om in enumerate(omegas):
+                if om == 0.0:
+                    small = np.abs(d) < 1.0e-5 * kT
+                    w = np.where(small, fm * (1.0 - fm) / kT, -df / np.where(small, 1.0, d)).astype(np.complex128)
+                else:
+                    w = -df / (d + 1j * om)
+                out[j, s1, s2] = (x * w[None, :]) @ np.conj(x).T
+    return out / float(n1 * n2)
+
+
+def default_n_tau(ns: NormalState, n_matsubara: int, target: float = 0.25) -> int:
+    """Power of two with `dtau * (band width) <= target` and at least `8 * n_matsubara` points."""
+    width = float(np.max(ns.xi) - np.min(ns.xi))
+    need = max(width / (ns.kT * target), 8.0 * n_matsubara, 16.0)
+    return int(2 ** math.ceil(math.log2(need)))
+
+
+def matsubara_bare_susceptibility(
+    ns: NormalState,
+    pairs: PairBasis | None = None,
+    *,
+    n_matsubara: int = 16,
+    method: str = "fft",
+    n_tau: int | None = None,
+    max_bytes: float = 2.0e9,
+) -> DynamicSusceptibility:
+    """
+    `X0(q, i Omega_j)` for `j = 0 .. n_matsubara - 1` on the full `q` mesh, with the tail coefficient
+    and `chi0(q, tau = 0)`. `method="fft"` needs `n_tau >= 4 n_matsubara` (the attenuation-corrected
+    transform is used only up to a quarter of the `tau`-grid Nyquist range).
+    """
+    pb = _pair_basis(ns, pairs)
+    n1, n2 = ns.nk
+    nm = int(n_matsubara)
+    if nm < 1:
+        raise ValueError("n_matsubara must be >= 1.")
+    size = 16.0 * nm * n1 * n2 * pb.size * pb.size
+    if size > max_bytes:
+        raise FluctuationPairingRefusal(
+            f"X0(q, i Omega) would need {size / 1e9:.1f} GB (> max_bytes); reduce n_matsubara, the mesh or the pair basis.",
+            {"reason": "dynamic_susceptibility_too_large", "bytes": size},
+        )
+    omegas = 2.0 * math.pi * ns.kT * np.arange(nm, dtype=np.float64)
+    f = _fermi(ns.xi / ns.kT)
+    beta = 1.0 / ns.kT
+    chi_tau0 = _correlate(_band_function(ns, f, True), _band_function(ns, 1.0 - f, False), pb)
+    tail = high_frequency_tail_coefficient(ns, pb)
+    occ = np.einsum("ijan,ijn->a", np.abs(ns.evecs) ** 2, f) / float(n1 * n2)
+    key = str(method).strip().lower()
+    if key == "direct":
+        x0 = _direct(ns, pb, omegas)
+        nt = None
+        dtw = None
+    elif key == "fft":
+        nt = default_n_tau(ns, nm) if n_tau is None else int(n_tau)
+        if nt < 4 * nm:
+            raise ValueError("n_tau must be at least 4 * n_matsubara.")
+        dtau = beta / nt
+        dtw = dtau * float(np.max(ns.xi) - np.min(ns.xi))
+        theta = omegas * dtau
+        atten = np.where(theta == 0.0, 1.0, (np.sin(0.5 * theta) / np.where(theta == 0.0, 1.0, 0.5 * theta)) ** 2)
+        x0 = np.zeros((nm, n1, n2, pb.size, pb.size), dtype=np.complex128)
+        log_f = -np.logaddexp(0.0, ns.xi * beta)  # log f
+        log_h = -np.logaddexp(0.0, -ns.xi * beta)  # log (1 - f)
+        for j in range(nt):
+            tau = j * dtau
+            chi = _correlate(
+                _band_function(ns, np.exp(tau * ns.xi + log_f), True),
+                _band_function(ns, np.exp(-tau * ns.xi + log_h), False),
+                pb,
+            )
+            phase = atten * dtau * np.exp(1j * omegas * tau)
+            x0 += phase[:, None, None, None, None] * chi[None]
+    else:
+        raise ValueError("method must be 'fft' or 'direct'.")
+    return DynamicSusceptibility(
+        x0=x0, omegas=omegas, tail=tail, chi_tau0=chi_tau0, pairs=pb, kT=float(ns.kT), method=key, n_tau=nt, dtau_times_bandwidth=dtw,
+        orbital_occupations_per_spin=np.real(occ),
+    )
+
+
+def _tail_sum(n_start: int, power: int) -> float:
+    """`sum_{j >= n_start} j^(-power)` (direct sum plus Euler-Maclaurin remainder)."""
+    j = np.arange(n_start, n_start + 2000, dtype=np.float64)
+    m = float(n_start + 2000)
+    return float(np.sum(j ** (-power))) + m ** (1 - power) / (power - 1) - 0.5 * m ** (-power)
+
+
+def audit_dynamic_susceptibility(dyn: DynamicSusceptibility, ns: NormalState, *, tol_static: float = 2.0e-2) -> Dict[str, Any]:
+    """
+    Checks that do not need a second calculation:
+
+      * `static_rel`: `X0(i Omega = 0)` against the static `bare_susceptibility` (measures the `tau`
+        discretization error of the FFT route; machine precision for `direct`);
+      * `tail_rel`: `Omega^2 X0` at the largest frequency against the analytic `C2` (how far the
+        cutoff is into the asymptotic regime; informational);
+      * `sum_rule_rel`: `kT sum_j X0(i Omega_j)` closed with the `C2` tail against `chi0(tau = 0)`;
+      * `local_sum_rule_abs`: `(1/N) sum_q chi0_{(aa),(aa)}(tau = 0) = n_a (1 - n_a)` per spin (Wick).
+    """
+    static = bare_susceptibility(ns, dyn.pairs).x0
+    scale = max(float(np.max(np.abs(static))), 1.0e-300)
+    static_rel = float(np.max(np.abs(dyn.x0[0] - static))) / scale
+    nm = dyn.n_matsubara
+    out: Dict[str, Any] = {"static_rel": static_rel, "tol_static": float(tol_static), "n_matsubara": nm, "method": dyn.method}
+    if nm > 1:
+        om = float(dyn.omegas[-1])
+        tscale = max(float(np.max(np.abs(dyn.tail))), 1.0e-300)
+        out["tail_rel"] = float(np.max(np.abs(om * om * dyn.x0[-1] - dyn.tail))) / tscale
+    herm = dyn.x0[1:] + np.conj(np.swapaxes(dyn.x0[1:], -1, -2))
+    total = dyn.kT * (dyn.x0[0] + np.sum(herm, axis=0))
+    total = total + dyn.kT * 2.0 * dyn.tail * _tail_sum(nm, 2) / (2.0 * math.pi * dyn.kT) ** 2
+    out["sum_rule_rel"] = float(np.max(np.abs(total - dyn.chi_tau0))) / max(float(np.max(np.abs(dyn.chi_tau0))), 1.0e-300)
+    dens = dyn.pairs.density_indices()
+    n1, n2 = dyn.chi_tau0.shape[:2]
+    local = np.real(np.sum(dyn.chi_tau0[:, :, dens, dens], axis=(0, 1))) / float(n1 * n2)
+    n = dyn.orbital_occupations_per_spin
+    out["local_sum_rule_abs"] = float(np.max(np.abs(local - n * (1.0 - n)))) if n.size == len(dens) else None
+    out["dtau_times_bandwidth"] = dyn.dtau_times_bandwidth
+    out["passed"] = bool(static_rel <= tol_static and (out["local_sum_rule_abs"] is None or out["local_sum_rule_abs"] <= 1.0e-9))
+    return out
+
+
+def matsubara_rpa(dyn: DynamicSusceptibility, kernel: InteractionKernel) -> Dict[str, Any]:
+    """
+    `chi_s(q, i Omega_j) = [1 - X0 U^s]^{-1} X0` and `chi_c = [1 + X0 U^c]^{-1} X0` at every stored
+    frequency. Refused when the paramagnet is unstable in the static limit.
+    """
+    n1, n2 = dyn.x0.shape[1:3]
+    u_s, u_c = kernel.matrices_at(_q_grid(n1, n2))
+    x_static = 0.5 * (dyn.x0[0] + np.conj(np.swapaxes(dyn.x0[0], -1, -2)))
+    d, v = np.linalg.eigh(x_static)
+    root = (v * np.sqrt(np.maximum(d, 0.0))[..., None, :]) @ np.conj(np.swapaxes(v, -1, -2))
+    a_s = float(np.max(np.linalg.eigvalsh(0.5 * (root @ u_s @ root + np.conj(np.swapaxes(root @ u_s @ root, -1, -2))))))
+    a_c = float(np.max(np.linalg.eigvalsh(-0.5 * (root @ u_c @ root + np.conj(np.swapaxes(root @ u_c @ root, -1, -2))))))
+    if a_s >= 1.0 or a_c >= 1.0:
+        raise FluctuationPairingRefusal(
+            f"Paramagnetic state unstable (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}): dynamic RPA is not defined.",
+            {"reason": "stoner_unstable", "alpha_spin": a_s, "alpha_charge": a_c},
+        )
+    eye = np.eye(dyn.pairs.size, dtype=np.complex128)
+    chi_s = np.linalg.solve(eye - dyn.x0 @ u_s[None], dyn.x0)
+    chi_c = np.linalg.solve(eye + dyn.x0 @ u_c[None], dyn.x0)
+    return {"chi_spin": chi_s, "chi_charge": chi_c, "alpha_spin": a_s, "alpha_charge": a_c, "u_spin": u_s, "u_charge": u_c}
+
+
+def equal_time_correlations(dyn: DynamicSusceptibility, kernel: InteractionKernel, *, orbital_density: Sequence[float] | None = None) -> Dict[str, Any]:
+    """
+    Equal-time RPA correlators from the frequency sum
+    `S(q) = chi0(q, tau = 0) + kT sum_j [chi_RPA(i Omega_j) - X0(i Omega_j)]` (the difference decays as
+    `1 / Omega^4`; its tail is closed with `+/- C2 U C2 / Omega^4` and reported as `tail_fraction`).
+
+    Returns orbital-resolved `spin_zz[q]` (`<S^z_a S^z_b>`, connected) and `charge[q]` (`<dn_a dn_b>`),
+    their real-space transforms `*_r[R1, R2, a, b]` (orbital `a` in cell 0, `b` in cell `R`), the local
+    moment `<S^z_a^2>`, and the double occupancy of single-orbital sites from the spin channel
+    (`n/2 - 2 <S_z^2>`) and from the charge channel (`(<dn^2> + n^2 - n) / 2`). The two agree to
+    first order in `U`; their difference measures the Pauli-principle violation of RPA.
+    """
+    rpa = matsubara_rpa(dyn, kernel)
+    nm = dyn.n_matsubara
+    n1, n2 = dyn.x0.shape[1:3]
+    nq = n1 * n2
+    w4 = dyn.kT * 2.0 * _tail_sum(nm, 4) / (2.0 * math.pi * dyn.kT) ** 4
+    res: Dict[str, Any] = {"alpha_spin": rpa["alpha_spin"], "alpha_charge": rpa["alpha_charge"], "n_matsubara": nm}
+    dens = dyn.pairs.density_indices()
+    sums: Dict[str, np.ndarray] = {}
+    for name, chi, u, sign in (("spin", rpa["chi_spin"], rpa["u_spin"], 1.0), ("charge", rpa["chi_charge"], rpa["u_charge"], -1.0)):
+        delta = chi - dyn.x0
+        part = delta[0] + np.sum(delta[1:] + np.conj(np.swapaxes(delta[1:], -1, -2)), axis=0)
+        tail = sign * w4 * (dyn.tail @ u @ dyn.tail)
+        total = dyn.chi_tau0 + dyn.kT * part + tail
+        sums[name] = 0.5 * (total + np.conj(np.swapaxes(total, -1, -2)))
+        corr = float(np.max(np.abs(dyn.kT * part + tail)))
+        res[f"{name}_tail_fraction"] = float(np.max(np.abs(tail))) / max(corr, 1.0e-300) if corr > 0.0 else 0.0
+    spin = 0.5 * sums["spin"][:, :, dens, :][:, :, :, dens]
+    charge = 2.0 * sums["charge"][:, :, dens, :][:, :, :, dens]
+    res["spin_zz"] = spin
+    res["charge"] = charge
+    # chi_ab(q) = sum_R chi(a 0; b R) exp(2 pi i q.R)  ->  chi(a 0; b R) = (1/N) sum_q exp(-2 pi i q.R) chi_ab(q)
+    res["spin_zz_r"] = np.real(np.fft.fft2(spin, axes=(0, 1))) / float(nq)
+    res["charge_r"] = np.real(np.fft.fft2(charge, axes=(0, 1))) / float(nq)
+    m = len(dens)
+    s_loc = np.array([res["spin_zz_r"][0, 0, a, a] for a in range(m)])
+    c_loc = np.array([res["charge_r"][0, 0, a, a] for a in range(m)])
+    res["local_moment_sz2"] = s_loc
+    n_orb = 2.0 * dyn.orbital_occupations_per_spin if orbital_density is None else np.asarray(orbital_density, dtype=np.float64)
+    if n_orb.size == m:
+        res["double_occupancy_from_spin"] = 0.5 * n_orb - 2.0 * s_loc
+        res["double_occupancy_from_charge"] = 0.5 * (c_loc + n_orb * n_orb - n_orb)
+        res["double_occupancy_uncorrelated"] = 0.25 * n_orb * n_orb
+        res["pauli_violation"] = float(np.max(np.abs(res["double_occupancy_from_spin"] - res["double_occupancy_from_charge"])))
+    res["note"] = "RPA equal-time correlators: exact to first order in an on-site U, not beyond; not a statement about T_c."
+    return res

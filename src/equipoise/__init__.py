@@ -104,6 +104,14 @@ from .multilayer_hubbard import (
     render_multilayer_hubbard_html,
     run_multilayer_hubbard_camps,
 )
+from .fluctuation_dynamic import (
+    DynamicSusceptibility,
+    audit_dynamic_susceptibility,
+    equal_time_correlations,
+    high_frequency_tail_coefficient,
+    matsubara_bare_susceptibility,
+    matsubara_rpa,
+)
 from .fluctuation_nmr import (
     NuclearSite,
     korringa_constant_s_K,
@@ -653,6 +661,12 @@ __all__ = [
     "hubbard_kernel",
     "kanamori_kernel",
     "compare_rpa_with_cluster_ed",
+    "DynamicSusceptibility",
+    "audit_dynamic_susceptibility",
+    "equal_time_correlations",
+    "high_frequency_tail_coefficient",
+    "matsubara_bare_susceptibility",
+    "matsubara_rpa",
     "NuclearSite",
     "korringa_constant_s_K",
     "nmr_observables",
