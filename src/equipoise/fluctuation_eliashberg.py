@@ -1,0 +1,385 @@
+r"""
+Frequency-dependent linearized Eliashberg equation on the Fermi surface (non-self-consistent).
+
+Extends the static gap equation of `fluctuation_pairing` by the Matsubara-frequency dependence of
+the RPA vertex and by the normal self-energy (mass renormalization `Z`), keeping the momenta on
+the Fermi surface. After the energy integration normal to the Fermi surface
+(`int dxi G G = pi / (Z |omega|)`, wide-band limit):
+
+    Z_i(n)       = 1 + (pi kT / omega_n) sum_{n'} sum_j w_j V^Z_ij(omega_n - omega_n') sgn(omega_n'),
+    lambda phi_i(n) = - pi kT sum_{n'} sum_j Gamma_ij(omega_n - omega_n') w_j phi_j(n') / (|omega_n'| Z_j(n')),
+
+with `phi = Delta Z`, `w_j = dl / |grad xi|`, `Gamma` the singlet / triplet pairing vertex of
+`pairing_vertex` evaluated with `chi(q, i Omega)`, and the normal vertex
+
+    V^n(q, i Omega) = (3/2) U^s chi_s U^s + (1/2) U^c chi_c U^c - (1/4) (U^s + U^c) chi_0 (U^s + U^c),
+    V^Z_ij = sum_{PQ} x_P^* V^n_{PQ}(k_i - k_j) x_Q,   x_P = conj(u_{P1}(k_j)) u_{P2}(k_i)
+
+(single band: `(3/2) U^2 chi_s + (1/2) U^2 chi_c - U^2 chi_0`). Only even-frequency solutions are
+kept (`phi(-omega) = phi(omega)`), so the equation is solved on `omega_n > 0` with the kernel
+`K(|n - n'|) + K(n + n' + 1)`.
+
+Checks built in or tested:
+
+  * static vertex, `Z = 1`: the eigenvalues are exactly `lambda_static * L`,
+    `L = sum_{n < N} 2 / (2n + 1)`, with the same gap functions (same ranking as the static equation);
+  * isotropic Einstein-phonon kernel: the strong-coupling limit `T_c = 0.1827 Omega_E sqrt(lambda)`;
+  * matrix-free Lanczos against dense diagonalization.
+
+Scope. Bare `G_0` and RPA vertex (no self-consistency, i.e. not FLEX); momenta on the Fermi
+surface; wide-band energy integration; even frequency only. The eigenvalue depends on temperature
+and on the Matsubara cutoff (logarithmically when the frequency-independent part of the vertex does
+not vanish in the channel); `lambda = 1` is the instability condition *of this approximation* and
+is not reported as a transition temperature of a material.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Sequence, Tuple
+
+import numpy as np
+
+from .fluctuation_dynamic import DynamicSusceptibility, audit_dynamic_susceptibility, matsubara_bare_susceptibility
+from .fluctuation_pairing import (
+    FermiSurface,
+    FluctuationPairingRefusal,
+    GapSolution,
+    InteractionKernel,
+    NormalState,
+    _bilinear,
+    classify_pairing_symmetry,
+    fermi_surface,
+    pairing_vertex,
+    solve_linearized_gap,
+    stoner_factors,
+)
+
+__all__ = [
+    "EliashbergSolution",
+    "static_log_factor",
+    "solve_linearized_eliashberg",
+    "projected_normal_vertex",
+    "dynamic_vertices",
+    "run_linearized_eliashberg",
+]
+
+
+@dataclass
+class EliashbergSolution:
+    eigenvalues: np.ndarray  # descending
+    phi: np.ndarray  # (n_eig, N, n_fs): anomalous self-energy phi = Delta Z on omega_n > 0
+    z: np.ndarray  # (N, n_fs)
+    omegas: np.ndarray  # (N,) fermionic omega_n = (2n + 1) pi kT
+    kT: float
+    method: str
+    iterations: int
+    residuals: np.ndarray
+
+    def gap(self, index: int = 0) -> np.ndarray:
+        """`Delta_i(n) = phi_i(n) / Z_i(n)`."""
+        return self.phi[int(index)] / self.z
+
+
+def static_log_factor(n_matsubara: int) -> float:
+    """`L = pi kT sum_{|omega_n| < cutoff} 1 / |omega_n| = sum_{n < N} 2 / (2n + 1)`."""
+    return float(np.sum(2.0 / (2.0 * np.arange(int(n_matsubara)) + 1.0)))
+
+
+def _extend(kernel: np.ndarray, n_needed: int, kT: float, asymptote: np.ndarray | float) -> Tuple[np.ndarray, float]:
+    """
+    Extends `kernel[m]` (bosonic `m = 0 .. M-1`) to `n_needed` frequencies with the tail
+    `K(m) = K_inf + [K(M-1) - K_inf] (Omega_{M-1} / Omega_m)^2`. Returns the array and the largest
+    relative size of the extrapolated part (0 if nothing was extrapolated).
+    """
+    k = np.asarray(kernel, dtype=np.float64)
+    m_have = k.shape[0]
+    if m_have >= n_needed:
+        return k[:n_needed], 0.0
+    if m_have < 2:
+        raise ValueError("At least two bosonic frequencies are needed to extrapolate the kernel.")
+    inf = np.broadcast_to(np.asarray(asymptote, dtype=np.float64), k.shape[1:])
+    last = k[-1] - inf
+    ms = np.arange(m_have, n_needed, dtype=np.float64)
+    ext = inf[None] + last[None] * ((m_have - 1.0) / ms)[:, None, None] ** 2
+    frac = float(np.max(np.abs(last))) / max(float(np.max(np.abs(k[0] - inf))), 1.0e-300)
+    return np.concatenate([k, ext], axis=0), frac
+
+
+def _lanczos_largest(matvec: Callable[[np.ndarray], np.ndarray], dim: int, n_eig: int, *, max_iter: int, tol: float, seed: int) -> Tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """Largest eigenpairs of a real symmetric operator: Lanczos with full reorthogonalization."""
+    rng = np.random.default_rng(int(seed))
+    v = rng.standard_normal(dim)
+    v /= np.linalg.norm(v)
+    basis = [v]
+    alphas: List[float] = []
+    betas: List[float] = []
+    vals = np.zeros(0)
+    vecs = np.zeros((0, 0))
+    res = np.zeros(0)
+    k_max = min(int(max_iter), dim)
+    for it in range(1, k_max + 1):
+        w = matvec(basis[-1])
+        alphas.append(float(basis[-1] @ w))
+        q = np.array(basis)
+        for _ in range(2):
+            w = w - q.T @ (q @ w)
+        beta = float(np.linalg.norm(w))
+        t = np.diag(alphas) + np.diag(betas, 1) + np.diag(betas, -1)
+        vals, vecs = np.linalg.eigh(t)
+        take = min(n_eig, it)
+        res = np.abs(beta * vecs[-1, -take:])[::-1]
+        scale = max(float(np.max(np.abs(vals))), 1.0e-300)
+        if (it >= n_eig and float(np.max(res)) <= tol * scale) or beta <= 1.0e-14 * scale or it == k_max:
+            q = np.array(basis)
+            order = np.argsort(vals)[::-1][:take]
+            return vals[order], (vecs[:, order].T @ q), it, res
+        betas.append(beta)
+        basis.append(w / beta)
+    raise RuntimeError("unreachable")
+
+
+def solve_linearized_eliashberg(
+    weights: Sequence[float],
+    pairing_kernel: np.ndarray,
+    *,
+    kT: float,
+    n_matsubara: int,
+    normal_kernel: np.ndarray | None = None,
+    pairing_asymptote: np.ndarray | float = 0.0,
+    n_eig: int = 4,
+    method: str = "lanczos",
+    max_iter: int = 300,
+    tol: float = 1.0e-10,
+    seed: int = 0,
+) -> Tuple[EliashbergSolution, Dict[str, Any]]:
+    """
+    Solves the even-frequency linearized Eliashberg equation for kernels given on bosonic
+    frequencies `m = 0 .. M-1` (`pairing_kernel[m, i, j]`, `normal_kernel[m, i, j]`, real, the
+    pairing kernel symmetric in `(i, j)`). `2 N` bosonic frequencies are needed for `N` fermionic
+    ones; missing ones are extrapolated with a `1 / Omega^2` tail towards `pairing_asymptote` (the
+    frequency-independent part of the vertex) and towards zero for the normal kernel.
+    `normal_kernel=None` sets `Z = 1`. `method`: `"lanczos"` (matrix-free) or `"dense"`.
+    """
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    nf = w.size
+    n = int(n_matsubara)
+    if n < 1:
+        raise ValueError("n_matsubara must be >= 1.")
+    kt = float(kT)
+    k_ext, frac_k = _extend(pairing_kernel, 2 * n, kt, pairing_asymptote)
+    if k_ext.shape[1:] != (nf, nf):
+        raise ValueError("pairing_kernel must have shape (M, n_fs, n_fs).")
+    k_ext = 0.5 * (k_ext + np.swapaxes(k_ext, 1, 2))
+    omegas = (2.0 * np.arange(n) + 1.0) * math.pi * kt
+    idx_minus = np.abs(np.arange(n)[:, None] - np.arange(n)[None, :])
+    idx_plus = np.arange(n)[:, None] + np.arange(n)[None, :] + 1
+    z = np.ones((n, nf))
+    frac_z = 0.0
+    if normal_kernel is not None:
+        v_ext, frac_z = _extend(normal_kernel, 2 * n, kt, 0.0)
+        a = v_ext @ w  # (2N, n_fs)
+        z = 1.0 + (math.pi * kt / omegas)[:, None] * np.sum(a[idx_minus] - a[idx_plus], axis=1)
+        if float(np.min(z)) <= 0.0:
+            raise FluctuationPairingRefusal(
+                "Z <= 0: the normal vertex is not positive enough for the quasiparticle picture of this approximation.",
+                {"reason": "negative_mass_renormalization", "min_z": float(np.min(z))},
+            )
+    sa = np.sqrt(w[None, :] / (omegas[:, None] * z))  # sqrt(w_j / (omega_n Z_j(n)))
+    pref = -math.pi * kt
+
+    def matvec(y: np.ndarray) -> np.ndarray:
+        x = sa * y.reshape(n, nf)
+        out = np.empty((n, nf))
+        for i in range(n):
+            out[i] = np.einsum("pij,pj->i", k_ext[idx_minus[i]] + k_ext[idx_plus[i]], x)
+        return (pref * sa * out).reshape(-1)
+
+    key = str(method).strip().lower()
+    dim = n * nf
+    if key == "dense":
+        mat = np.empty((n, nf, n, nf))
+        for i in range(n):
+            mat[i] = np.transpose(k_ext[idx_minus[i]] + k_ext[idx_plus[i]], (1, 0, 2))
+        mat = pref * sa[:, :, None, None] * mat * sa[None, None, :, :]
+        mat = mat.reshape(dim, dim)
+        mat = 0.5 * (mat + mat.T)
+        vals, vecs = np.linalg.eigh(mat)
+        order = np.argsort(vals)[::-1][: int(n_eig)]
+        vals, y = vals[order], vecs[:, order].T
+        its = 0
+        res = np.linalg.norm(mat @ y.T - y.T * vals[None, :], axis=0)
+    elif key == "lanczos":
+        vals, y, its, res = _lanczos_largest(matvec, dim, min(int(n_eig), dim), max_iter=max_iter, tol=tol, seed=seed)
+    else:
+        raise ValueError("method must be 'lanczos' or 'dense'.")
+    phi = y.reshape(-1, n, nf) / sa[None]
+    for a_idx in range(phi.shape[0]):
+        piv = phi[a_idx, 0, int(np.argmax(np.abs(phi[a_idx, 0])))]
+        nrm = math.sqrt(float(np.sum(w * phi[a_idx, 0] ** 2)))
+        phi[a_idx] *= (1.0 if piv >= 0.0 else -1.0) / max(nrm, 1.0e-300)
+    sol = EliashbergSolution(eigenvalues=np.asarray(vals), phi=phi, z=z, omegas=omegas, kT=kt, method=key, iterations=int(its), residuals=np.asarray(res))
+    info = {
+        "n_matsubara": n,
+        "n_boson_given": int(np.asarray(pairing_kernel).shape[0]),
+        "n_boson_needed": 2 * n,
+        "pairing_tail_fraction": frac_k,
+        "normal_tail_fraction": frac_z,
+        "dimension": dim,
+    }
+    return sol, info
+
+
+# =============================================================================
+# Vertices from the dynamic RPA
+# =============================================================================
+
+
+def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: InteractionKernel, *, max_chunk_bytes: int = 256 * 1024 * 1024) -> np.ndarray:
+    """
+    `V^Z_ij = sum_{PQ} x_P^* V^n_PQ(k_i - k_j) x_Q` at one bosonic frequency (`x0_grid` is `X0(q, i Omega)`
+    on the mesh), with `V^n = (3/2) U^s chi_s U^s + (1/2) U^c chi_c U^c - (1/4)(U^s + U^c) X0 (U^s + U^c)`.
+    `x` has the index structure of the bubble (`X0 = sum x x^dagger`), so this contraction is invariant
+    under unitary orbital rotations. Complex in general; its real part enters `Z`.
+    """
+    pairs = kernel.pairs
+    p = pairs.size
+    n = fs.size
+    eye = np.eye(p, dtype=np.complex128)
+    out = np.zeros((n, n), dtype=np.complex128)
+    rows_per_chunk = max(1, int(max_chunk_bytes // max(1, 16 * 6 * n * p * p)))
+    u_j = np.conj(fs.evec[:, pairs.first])
+    u_i = fs.evec[:, pairs.second]
+    for start in range(0, n, rows_per_chunk):
+        stop = min(n, start + rows_per_chunk)
+        q = fs.k[start:stop, None, :] - fs.k[None, :, :]
+        x0q = _bilinear(x0_grid, q)
+        us_q, uc_q = kernel.u_spin, kernel.u_charge
+        if kernel.q_dependent is not None:
+            d_s, d_c = kernel.q_dependent(q.reshape(-1, 2))
+            us_q = us_q + np.asarray(d_s).reshape(q.shape[:2] + (p, p))
+            uc_q = uc_q + np.asarray(d_c).reshape(q.shape[:2] + (p, p))
+        chi_s = np.linalg.solve(eye - x0q @ us_q, x0q)
+        chi_c = np.linalg.solve(eye + x0q @ uc_q, x0q)
+        u_sum = us_q + uc_q
+        vn = 1.5 * (us_q @ chi_s @ us_q) + 0.5 * (uc_q @ chi_c @ uc_q) - 0.25 * (u_sum @ x0q @ u_sum)
+        x = u_i[start:stop, None, :] * u_j[None, :, :]
+        out[start:stop] = np.einsum("ijp,ijpq,ijq->ij", np.conj(x), vn, x)
+    return out
+
+
+def dynamic_vertices(fs: FermiSurface, dyn: DynamicSusceptibility, kernel: InteractionKernel, *, channel: str = "singlet", include_z: bool = True) -> Dict[str, Any]:
+    """
+    Pairing vertex `Gamma[m, i, j]` (and normal vertex `V^Z[m, i, j]`) on the Fermi surface for every
+    stored bosonic frequency. Returns the real parts used by the solver, the frequency-independent
+    part of the pairing vertex (its `Omega -> infinity` limit) and the size of the discarded
+    imaginary parts.
+    """
+    nm = dyn.n_matsubara
+    n = fs.size
+    gam = np.zeros((nm, n, n))
+    vz = np.zeros((nm, n, n)) if include_z else None
+    imag = 0.0
+    herm = 0.0
+    asym = None
+    for m in range(nm):
+        v = pairing_vertex(fs, dyn.x0[m], kernel, channel=channel)
+        gam[m] = np.real(v.total)
+        imag = max(imag, v.imaginary_part_max)
+        herm = max(herm, v.hermiticity_error)
+        if asym is None:
+            asym = np.real(v.bare + v.intersite)
+        if vz is not None:
+            z = projected_normal_vertex(fs, dyn.x0[m], kernel)
+            vz[m] = np.real(z)
+    return {"pairing": gam, "normal": vz, "pairing_asymptote": asym, "max_imaginary_part": imag, "max_hermiticity_error": herm}
+
+
+def run_linearized_eliashberg(
+    ns: NormalState,
+    kernel: InteractionKernel,
+    *,
+    n_matsubara: int = 16,
+    n_boson: int | None = None,
+    nk_fs: int = 16,
+    channel: str = "singlet",
+    include_z: bool = True,
+    n_eig: int = 4,
+    method: str = "lanczos",
+    dynamic_method: str = "fft",
+    classify: bool = True,
+) -> Dict[str, Any]:
+    """
+    Driver: `X0(q, i Omega)` -> dynamic vertices on the Fermi surface -> linearized Eliashberg.
+
+    Besides the dynamic solution (with `Z` unless `include_z=False`) it returns, from the same
+    vertices, the static-vertex solution without `Z` (exactly `lambda_static * L`, the built-in
+    consistency check) and the dynamic one without `Z`, so the effect of retardation and of the
+    mass renormalization can be read off separately. `n_boson` bosonic frequencies are computed
+    (default `2 * n_matsubara`, no extrapolation).
+    """
+    nb = 2 * int(n_matsubara) if n_boson is None else int(n_boson)
+    dyn = matsubara_bare_susceptibility(ns, kernel.pairs, n_matsubara=nb, method=dynamic_method)
+    a_s, a_c = stoner_factors(0.5 * (dyn.x0[0] + np.conj(np.swapaxes(dyn.x0[0], -1, -2))), kernel)
+    if a_s >= 1.0 or a_c >= 1.0:
+        raise FluctuationPairingRefusal(
+            f"Paramagnetic state unstable (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}); no Eliashberg equation is solved.",
+            {"reason": "stoner_unstable", "alpha_spin": float(a_s), "alpha_charge": float(a_c)},
+        )
+    fs = fermi_surface(ns, nk_fs=nk_fs)
+    vert = dynamic_vertices(fs, dyn, kernel, channel=channel, include_z=True)
+    common = dict(kT=ns.kT, n_matsubara=n_matsubara, pairing_asymptote=vert["pairing_asymptote"], n_eig=n_eig, method=method)
+    full, info = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=vert["normal"] if include_z else None, **common)
+    no_z, _ = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=None, **common)
+    static_kernel = np.broadcast_to(vert["pairing"][0], (2 * int(n_matsubara),) + vert["pairing"][0].shape)
+    static, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method)
+    ref = solve_linearized_gap(fs, vert["pairing"][0], channel=channel, n_eig=n_eig)
+    log_l = static_log_factor(n_matsubara)
+    k_cmp = min(len(static.eigenvalues), len(ref.eigenvalues))
+    static_err = float(np.max(np.abs(static.eigenvalues[:k_cmp] - log_l * ref.eigenvalues[:k_cmp]))) / max(abs(log_l * ref.eigenvalues[0]), 1.0e-300)
+
+    def labels(sol: EliashbergSolution) -> List[Dict[str, Any]]:
+        if not classify:
+            return []
+        g = np.stack([sol.phi[a, 0] / sol.z[0] for a in range(sol.phi.shape[0])], axis=1)
+        for a in range(g.shape[1]):
+            g[:, a] /= max(math.sqrt(float(np.sum(fs.weight * g[:, a] ** 2))), 1.0e-300)
+        fake = GapSolution(channel=channel, eigenvalues=np.asarray(sol.eigenvalues), gaps=g, residuals=np.asarray(sol.residuals), parity_errors=np.zeros(g.shape[1]))
+        out = []
+        for lev in classify_pairing_symmetry(ns, fs, fake):
+            out.append({"eigenvalue": float(lev["eigenvalues"][0]), "irrep": lev["irrep"], "hint": lev.get("hint"), "degeneracy": lev["degeneracy"], "is_s_plus_minus": lev.get("is_s_plus_minus")})
+        return out
+
+    z0 = full.z[0]
+    warnings: List[str] = []
+    if vert["max_imaginary_part"] > 1.0e-6:
+        warnings.append(f"Imaginary part of the projected pairing vertex up to {vert['max_imaginary_part']:.2e} (relative) was discarded.")
+    if info["pairing_tail_fraction"] > 0.2:
+        warnings.append("More than 20 % of the frequency-dependent vertex is still present at the bosonic cutoff; increase n_boson.")
+    return {
+        "kT": float(ns.kT),
+        "alpha_spin": float(a_s),
+        "alpha_charge": float(a_c),
+        "n_fs_points": int(fs.size),
+        "channel": channel,
+        "solution": full,
+        "eigenvalues": [float(v) for v in full.eigenvalues],
+        "eigenvalues_dynamic_without_z": [float(v) for v in no_z.eigenvalues],
+        "eigenvalues_static_without_z": [float(v) for v in static.eigenvalues],
+        "static_gap_equation_eigenvalues": [float(v) for v in ref.eigenvalues],
+        "static_log_factor": log_l,
+        "static_limit_error_rel": static_err,
+        "classification": labels(full),
+        "classification_static": labels(static),
+        "z_lowest_frequency": {"mean": float(np.sum(fs.weight * z0) / np.sum(fs.weight)), "min": float(np.min(z0)), "max": float(np.max(z0))},
+        "solver": info,
+        "dynamic_audit": audit_dynamic_susceptibility(dyn, ns),
+        "max_vertex_imaginary_part": float(vert["max_imaginary_part"]),
+        "warnings": warnings,
+        "scope": (
+            "non-self-consistent (bare G0, RPA vertex), momenta on the Fermi surface, wide-band energy integration, "
+            "even frequency; the eigenvalue depends on T and on the Matsubara cutoff; not a transition temperature"
+        ),
+        "tc_claim_refused": True,
+    }

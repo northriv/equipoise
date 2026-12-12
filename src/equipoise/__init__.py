@@ -112,6 +112,14 @@ from .fluctuation_dynamic import (
     matsubara_bare_susceptibility,
     matsubara_rpa,
 )
+from .fluctuation_eliashberg import (
+    EliashbergSolution,
+    dynamic_vertices,
+    projected_normal_vertex,
+    run_linearized_eliashberg,
+    solve_linearized_eliashberg,
+    static_log_factor,
+)
 from .fluctuation_nmr import (
     NuclearSite,
     korringa_constant_s_K,
@@ -661,6 +669,12 @@ __all__ = [
     "hubbard_kernel",
     "kanamori_kernel",
     "compare_rpa_with_cluster_ed",
+    "EliashbergSolution",
+    "dynamic_vertices",
+    "projected_normal_vertex",
+    "run_linearized_eliashberg",
+    "solve_linearized_eliashberg",
+    "static_log_factor",
     "DynamicSusceptibility",
     "audit_dynamic_susceptibility",
     "equal_time_correlations",
