@@ -2698,17 +2698,41 @@ class ODMRProbe:
         )
 
     @classmethod
-    def diamond_nv_minus(cls, *, host_nitrogen: str | None = "14N", zfs_E_GHz: float = 0.0) -> "ODMRProbe":
+    def diamond_nv_minus(
+        cls,
+        *,
+        host_nitrogen: str | None = "14N",
+        zfs_E_GHz: float = 0.0,
+        stress_GPa: np.ndarray | None = None,
+        nv_orientation: int = 0,
+        stress_parameters: str | Mapping[str, float] = "experiment",
+        zfs: "ZeroFieldSplittingData | None" = None,
+        zfs_reference_stress_GPa: np.ndarray | None = None,
+    ) -> "ODMRProbe":
+        """
+        Diamond NV^- (NV frame: z || NV axis). `stress_GPa` (crystal frame, tensile +) adds the ground-state
+        spin-stress coupling of NV orientation `nv_orientation` (`equipoise.nv_stress`). A supplied `zfs`
+        (e.g. from a DFT supercell) needs `zfs_reference_stress_GPa` when stress is applied, so that only
+        the stress increment is added (no double counting).
+        """
         ref_nv = "Doherty et al., Phys. Rep. 528, 1 (2013); Felton et al., Phys. Rev. B 79, 075203 (2009)"
-        zfs_nv = ZeroFieldSplittingData.from_D_E(
-            2.870,
-            zfs_E_GHz,
-            unit="GHz",
-            spin=1.0,
-            source="literature",
-            convention="Diamond NV^- ^3A_2 ground-state ZFS along C_3v [111]: H_ZFS/h = D (S_z^2 - 2/3) + E (S_x^2 - S_y^2), T ~ 300 K",
-            reference=ref_nv,
-        )
+        if stress_GPa is None and zfs is None:
+            zfs_nv = ZeroFieldSplittingData.from_D_E(
+                2.870,
+                zfs_E_GHz,
+                unit="GHz",
+                spin=1.0,
+                source="literature",
+                convention="Diamond NV^- ^3A_2 ground-state ZFS along C_3v [111]: H_ZFS/h = D (S_z^2 - 2/3) + E (S_x^2 - S_y^2), T ~ 300 K",
+                reference=ref_nv,
+            )
+        else:
+            from .nv_stress import stressed_nv_zfs
+
+            zfs_nv = stressed_nv_zfs(
+                stress_GPa, nv_orientation, stress_parameters, base_zfs=zfs,
+                base_reference_stress_GPa=zfs_reference_stress_GPa, zfs_E_GHz=zfs_E_GHz,
+            )
         return cls(
             spin=1.0,
             zfs=zfs_nv,

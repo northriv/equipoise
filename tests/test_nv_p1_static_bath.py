@@ -163,7 +163,7 @@ class TestNVP1StaticBath(unittest.TestCase):
     def test_refusal_at_nv_p1_cross_relaxation_field(self) -> None:
         with self.assertRaises(eq.SolverRefusalError) as ctx:
             eq.simulate_nv_p1_static_spectrum(1.0, (0.0, 0.0, 0.0512), n_configurations=10)
-        self.assertLess(ctx.exception.structured["nv_p1_gap_MHz"], 30.0)
+        self.assertLess(ctx.exception.structured["nv_p1_gap_MHz"], ctx.exception.structured["crossing_window_MHz"])
 
     def test_lattice_site_sampling(self) -> None:
         rng = np.random.default_rng(31)

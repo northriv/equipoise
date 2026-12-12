@@ -29,8 +29,19 @@ dynamics: P1 flip-flops and the resulting spectral diffusion belong to stage 2, 
   effects come out without perturbation theory.
 
 Configurations near an NV-P1 cross-relaxation resonance (an NV transition within
-`crossing_window_MHz` of a P1 ESR transition) or near the NV GSLAC are refused with
-`SolverRefusalError`: there the bath cannot be treated as static (stage 1.5).
+`crossing_window_MHz` (default max(5 MHz, 10 x Kittel-Abrahams HWHM)) of a P1 ESR transition) or near
+the NV GSLAC are refused with
+`SolverRefusalError`: there the bath cannot be treated as static (stage 1.5). First-order far-field
+shifts are also refused when NV levels coupled by `S_z` are nearly degenerate (the 14N `m_I = 0`
+doublet near B = 0); `method="monte_carlo", far_field="mean_field"` diagonalizes the far field instead.
+
+Charged defects (Monte Carlo)
+-----------------------------
+With `charge_environment` (`charge_environment.ChargeEnvironment`), the nitrogen that gave its electron
+to the NV (N_s^+, nonmagnetic) and the other charged defects are placed by a correlation model; the
+P1 bath is the remaining neutral nitrogen and the electric field at the NV enters through the NV^-
+ground-state Stark coupling. `charge_neutrality.solve_charge_neutrality` gives the P1 and N_s^+
+densities from the total N and NV concentrations.
 
 Check
 -----
@@ -47,6 +58,12 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .charge_environment import (
+    NV_STARK_PARAMETERS,
+    ChargeEnvironment,
+    nv_stark_hamiltonian_MHz,
+    sample_charge_configuration,
+)
 from .lab import SolverRefusalError
 from .resonance import MUB_MHZ_PER_T, ODMRProbe, ParameterProvenance
 from .single_ion import spin_matrices
@@ -284,8 +301,58 @@ def sample_p1_sites_nm(
 # ----------------------------------------------------------------------------------------------
 
 
-def _nv_system(host_nitrogen: str | None):
-    return ODMRProbe.diamond_nv_minus(host_nitrogen=host_nitrogen).system
+def _stress_spec(stress_GPa, nv_orientation: int, stress_parameters) -> Tuple | None:
+    """Hashable description of the applied stress (for caching NV systems and pair tables)."""
+    if stress_GPa is None:
+        return None
+    s = np.asarray(stress_GPa, dtype=np.float64).reshape(3, 3)
+    p = stress_parameters if isinstance(stress_parameters, str) else tuple(
+        sorted((str(k), float(v)) for k, v in dict(stress_parameters).items())
+    )
+    return (tuple(np.round(0.5 * (s + s.T).ravel(), 12)), int(nv_orientation), p)
+
+
+def _nv_system(host_nitrogen: str | None, stress: Tuple | None = None):
+    if stress is None:
+        return ODMRProbe.diamond_nv_minus(host_nitrogen=host_nitrogen).system
+    s, k, p = stress
+    return ODMRProbe.diamond_nv_minus(
+        host_nitrogen=host_nitrogen, stress_GPa=np.asarray(s).reshape(3, 3), nv_orientation=k,
+        stress_parameters=p if isinstance(p, str) else dict(p),
+    ).system
+
+
+def _lattice_deformation(stress: Tuple | None, lattice_deformation) -> np.ndarray:
+    """`F` acting on the bath positions (frame with the NV along [111]); user `F` is in the crystal frame."""
+    from .nv_stress import _ORIENT_ROT, nv_lattice_deformation
+
+    k = 0 if stress is None else int(stress[1])
+    if lattice_deformation is not None:
+        r = _ORIENT_ROT[k]
+        return r @ np.asarray(lattice_deformation, dtype=np.float64).reshape(3, 3) @ r.T
+    if stress is None:
+        return np.eye(3)
+    return nv_lattice_deformation(np.asarray(stress[0]).reshape(3, 3), k)
+
+
+def _stress_report(stress: Tuple | None, f_def: np.ndarray) -> Dict[str, Any]:
+    from .nv_stress import NV_STRESS_PARAMETER_SETS, nv_stress_couplings_MHz
+
+    if stress is None and np.allclose(f_def, np.eye(3)):
+        return {}
+    out: Dict[str, Any] = {"lattice_deformation": f_def, "lattice_volume_ratio": float(np.linalg.det(f_def))}
+    if stress is not None:
+        s, k, p = stress
+        params = p if isinstance(p, str) else dict(p)
+        out.update({
+            "stress_GPa": np.asarray(s).reshape(3, 3), "nv_orientation": k,
+            "stress_couplings_MHz": nv_stress_couplings_MHz(np.asarray(s).reshape(3, 3), k, params),
+            "stress_parameter_provenance": (
+                {kk: vv[1].to_dict() for kk, vv in NV_STRESS_PARAMETER_SETS[p].items()} if isinstance(p, str)
+                else {"custom": dict(p)}
+            ),
+        })
+    return out
 
 
 def _transition_table(
@@ -315,19 +382,32 @@ def _transition_table(
     }
 
 
+def _eigh_sz_resolved(h: np.ndarray, sz: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    `eigh` with exact degeneracies resolved in the NV `S_z` basis (degenerate perturbation theory for the
+    first-order bath shift, whose only within-(+-1) matrix elements are those of `S_z`). The tie-breaker
+    is 1e-7 MHz, far below any physical scale.
+    """
+    return np.linalg.eigh(0.5 * (h + h.conj().T) + 1.0e-7 * sz)
+
+
 def nv_bare_transitions(
     b_nv_T: Sequence[float],
     *,
     coil_direction: Sequence[float] = (1.0, 0.0, 0.0),
     host_nitrogen: str | None = "14N",
+    stress_GPa: np.ndarray | None = None,
+    nv_orientation: int = 0,
+    stress_parameters: str | Mapping[str, float] = "experiment",
 ) -> Dict[str, np.ndarray]:
     """
     Bare NV^- ODMR transitions in the NV frame with optical m_S = 0 initialization (nuclear spin
     unpolarized): `freq_MHz`, `weight` (relative line strength), and `delta_S` (= <S>_f - <S>_i).
+    `stress_GPa` (crystal frame, tensile +) adds the spin-stress coupling of NV orientation `nv_orientation`.
     """
-    sysm = _nv_system(host_nitrogen)
+    sysm = _nv_system(host_nitrogen, _stress_spec(stress_GPa, nv_orientation, stress_parameters))
     b = np.asarray(b_nv_T, dtype=np.float64).reshape(3)
-    w, v = np.linalg.eigh(sysm.hamiltonian_MHz(b_ext_T=b))
+    w, v = _eigh_sz_resolved(sysm.hamiltonian_MHz(b_ext_T=b), sysm.S0_ops[2])
     c = np.asarray(coil_direction, dtype=np.float64).reshape(3)
     c = c / np.linalg.norm(c)
     drive = sum(c[a] * sysm.S0_ops[a] for a in range(3))
@@ -370,10 +450,15 @@ class _ExactPair:
             self._p1_cache[orient] = (h, rho)
         return self._p1_cache[orient]
 
-    def transitions(self, t_dd: np.ndarray, orient: int) -> Dict[str, np.ndarray]:
+    def transitions(
+        self, t_dd: np.ndarray, orient: int, h_nv_extra: np.ndarray | None = None
+    ) -> Dict[str, np.ndarray]:
+        """Pair transitions; `h_nv_extra` (NV-space, MHz) adds e.g. a Stark term and a static mean field."""
         h_p1, rho_p1 = self._p1(orient)
         h = self.h_nv_full + np.kron(self.eye_nv, h_p1) + np.einsum("ac,acij->ij", t_dd, self.ss)
-        w, v = np.linalg.eigh(0.5 * (h + h.conj().T))
+        if h_nv_extra is not None:
+            h = h + np.kron(h_nv_extra, self.eye_p1)
+        w, v = _eigh_sz_resolved(h, self.s_nv[2])
         rho0 = np.kron(self.rho_nv, rho_p1)
         rho_diag = np.real(np.sum(v.conj() * (rho0 @ v), axis=0))
         return _transition_table(w, v, rho_diag, self.drive, self.s_nv)
@@ -384,8 +469,46 @@ class _ExactPair:
 # ----------------------------------------------------------------------------------------------
 
 
-def _check_static_bath_validity(b_nv: np.ndarray, bare: Mapping[str, np.ndarray], crossing_window_MHz: float):
-    """Refuses NV-P1 cross relaxation and the NV GSLAC, where the bath cannot be static."""
+def _sz_coupled_gap_MHz(sysm, b_nv: np.ndarray) -> float:
+    """Smallest splitting between NV eigenstates connected by `S_z` (the within-(+-1) bath coupling)."""
+    w, v = _eigh_sz_resolved(sysm.hamiltonian_MHz(b_ext_T=b_nv), sysm.S0_ops[2])
+    sz = np.abs(v.conj().T @ sysm.S0_ops[2] @ v)
+    np.fill_diagonal(sz, 0.0)
+    ii, jj = np.nonzero(sz > 0.05)
+    return float(np.min(np.abs(w[ii] - w[jj]))) if ii.size else float("inf")
+
+
+def _check_static_bath_validity(
+    b_nv: np.ndarray,
+    bare: Mapping[str, np.ndarray],
+    crossing_window_MHz: float | None,
+    concentration_ppm: float,
+    nv_system=None,
+):
+    """
+    Refuses NV-P1 cross relaxation and the NV GSLAC, where the bath cannot be static. The default window
+    is `max(5 MHz, 10 x Kittel-Abrahams HWHM)`: P1 fields must stay small compared with the NV level
+    spacing and the NV-P1 detuning. With `nv_system` (first-order far field) it also refuses NV levels
+    coupled by `S_z` that are split by less than the window (e.g. the 14N m_I = 0 doublet near B = 0,
+    split only by ~kHz second-order hyperfine terms): there the far field must be diagonalized
+    (`far_field="mean_field"`).
+    """
+    if crossing_window_MHz is None:
+        crossing_window_MHz = max(5.0, 10.0 * kittel_abrahams_hwhm_MHz(concentration_ppm))
+    if nv_system is not None:
+        sz_gap = _sz_coupled_gap_MHz(nv_system, b_nv)
+        if sz_gap < crossing_window_MHz:
+            raise SolverRefusalError(
+                f"NV levels coupled by S_z are split by only {sz_gap:.3g} MHz (< {crossing_window_MHz} MHz): "
+                "first-order bath shifts are invalid; use method='monte_carlo' with far_field='mean_field'.",
+                {
+                    "solver": "simulate_nv_p1_static_spectrum",
+                    "eligible": False,
+                    "sz_coupled_gap_MHz": sz_gap,
+                    "crossing_window_MHz": float(crossing_window_MHz),
+                    "recommended": ["method='monte_carlo', far_field='mean_field'"],
+                },
+            )
     p1_lines = _p1_esr_frequencies_MHz(b_nv)
     nv_lines = bare["freq_MHz"]
     gap = float(np.min(np.abs(nv_lines[:, None] - p1_lines[None, :]))) if p1_lines.size else float("inf")
@@ -399,6 +522,7 @@ def _check_static_bath_validity(b_nv: np.ndarray, bare: Mapping[str, np.ndarray]
                 "eligible": False,
                 "nv_p1_gap_MHz": gap,
                 "lowest_nv_line_MHz": float(np.min(nv_lines)),
+                "crossing_window_MHz": float(crossing_window_MHz),
                 "recommended": ["move the field away from the NV-P1 resonance", "stage 1.5 dynamic NV+P1 model"],
             },
         )
@@ -429,10 +553,16 @@ def _simulate_monte_carlo(
     min_distance_nm: float = 0.5,
     radius_factor: float = 10.0,
     min_radius_nm: float = 5.0,
-    crossing_window_MHz: float = 30.0,
+    crossing_window_MHz: float | None = None,
     host_nitrogen: str | None = "14N",
     seed: int = 2026,
     keep_shift_samples: bool = True,
+    charge_environment: ChargeEnvironment | None = None,
+    far_field: str | None = None,
+    stress_GPa: np.ndarray | None = None,
+    nv_orientation: int = 0,
+    stress_parameters: str | Mapping[str, float] = "experiment",
+    lattice_deformation: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """
     Configuration-averaged static ODMR spectrum of one NV^- (NV frame: z || NV axis) in a random P1 bath.
@@ -441,21 +571,40 @@ def _simulate_monte_carlo(
     Returns the averaged line strength on `freqs_MHz` (Lorentzian intrinsic width
     `intrinsic_fwhm_MHz`), the bare transitions, far-field shift samples per bare transition,
     the Kittel-Abrahams reference width, and bookkeeping on exact pairs and excluded sites.
+
+    `far_field="first_order"` shifts the bare lines by `Delta<S> . h_far`; `"mean_field"` adds
+    `S_NV . h_far` (and the Stark term) to the NV Hamiltonian and diagonalizes it for each configuration,
+    which stays exact for the static bath when the far field is not small compared with an NV level
+    splitting (e.g. near B = 0 with a transverse electric field). With `charge_environment` the bath is
+    placed by `sample_charge_configuration` and `"mean_field"` is the default.
     """
     conc = float(concentration_ppm)
     if conc < 0.0:
         raise ValueError("concentration_ppm must be non-negative.")
+    if far_field is None:
+        far_field = "mean_field" if charge_environment is not None else "first_order"
+    far_field = str(far_field).strip().lower()
+    if far_field not in ("first_order", "mean_field"):
+        raise ValueError(f"far_field must be 'first_order' or 'mean_field', got {far_field!r}.")
+    mean_field = far_field == "mean_field"
+    env = charge_environment
     b_nv = np.asarray(b_ext_T, dtype=np.float64).reshape(3)
-    sysm = _nv_system(host_nitrogen)
+    stress = _stress_spec(stress_GPa, nv_orientation, stress_parameters)
+    f_def = _lattice_deformation(stress, lattice_deformation)
+    vol_ratio = float(np.linalg.det(f_def))
+    sysm = _nv_system(host_nitrogen, stress)
     c = np.asarray(coil_direction, dtype=np.float64).reshape(3)
     c = c / np.linalg.norm(c)
     drive = sum(c[a] * sysm.S0_ops[a] for a in range(3))
 
-    bare = nv_bare_transitions(b_nv, coil_direction=c, host_nitrogen=host_nitrogen)
+    bare = nv_bare_transitions(b_nv, coil_direction=c, host_nitrogen=host_nitrogen, stress_GPa=stress_GPa,
+                               nv_orientation=nv_orientation, stress_parameters=stress_parameters)
     if bare["freq_MHz"].size == 0:
         raise ValueError("No allowed NV transitions for this field / coil direction.")
 
-    p1_lines, gap = _check_static_bath_validity(b_nv, bare, crossing_window_MHz)
+    p1_lines, gap = _check_static_bath_validity(
+        b_nv, bare, crossing_window_MHz, conc, nv_system=None if mean_field else sysm
+    )
     nv_lines = bare["freq_MHz"]
 
     n_nm3 = conc * 1.0e-6 * DIAMOND_ATOM_DENSITY_PER_NM3
@@ -471,16 +620,37 @@ def _simulate_monte_carlo(
     rng = np.random.default_rng(int(seed))
     pair = _ExactPair(sysm, b_nv, drive, float(temperature_K)) if exact_pair_radius_nm > 0.0 else None
     n_bare = nv_lines.size
-    shifts = np.zeros((int(n_configurations), n_bare))
+    n_conf = int(n_configurations)
+    shifts = np.zeros((n_conf, n_bare))
     centers: List[np.ndarray] = []
     weights: List[np.ndarray] = []
     n_exact = 0
     n_excluded = 0
     n_p1_total = 0
     exact_distances: List[float] = []
+    h_nv0 = sysm.hamiltonian_MHz(b_ext_T=b_nv)
+    rho_nv0 = sysm.P_ms0 / np.real(np.trace(sysm.P_ms0))
+    e_fields = np.zeros((n_conf, 3))
+    nearest_plus = np.full(n_conf, np.inf)
+    n_plus_total = 0
 
-    for k in range(int(n_configurations)):
-        sites, n_exc = sample_p1_sites_nm(conc, rng, radius_nm=radius_nm, min_distance_nm=min_distance_nm)
+    for k in range(n_conf):
+        h_extra = None
+        if env is not None:
+            cfg = sample_charge_configuration(conc, env, rng, radius_nm=radius_nm, min_distance_nm=min_distance_nm,
+                                              deformation=None if vol_ratio == 1.0 and np.allclose(f_def, np.eye(3)) else f_def)
+            sites, n_exc = cfg["p1_sites_nm"], cfg["n_excluded"]
+            e_fields[k] = _CRYSTAL_TO_NV @ cfg["electric_field_V_per_cm"]
+            nearest_plus[k] = cfg["nearest_ionized_donor_nm"]
+            n_plus_total += cfg["ionized_donor_sites_nm"].shape[0]
+            h_extra = nv_stark_hamiltonian_MHz(
+                e_fields[k], sysm.S0_ops,
+                d_parallel_Hz_cm_per_V=env.d_parallel_Hz_cm_per_V, d_perp_Hz_cm_per_V=env.d_perp_Hz_cm_per_V,
+            )
+        else:
+            sites, n_exc = sample_p1_sites_nm(conc, rng, radius_nm=radius_nm, min_distance_nm=min_distance_nm)
+            if stress is not None or lattice_deformation is not None:
+                sites = sites @ f_def.T
         n_excluded += n_exc
         n_p1_total += sites.shape[0]
         h_loc = np.zeros(3)
@@ -502,6 +672,21 @@ def _simulate_monte_carlo(
                 far[near_idx] = False
             h_loc = np.einsum("nab,nb->a", t_dd[far], mom[far])
         shifts[k] = bare["delta_S"] @ h_loc
+        if mean_field:
+            h_mf = sum(h_loc[a] * sysm.S0_ops[a] for a in range(3))
+            if h_extra is not None:
+                h_mf = h_mf + h_extra
+            if near_idx >= 0:
+                n_exact += 1
+                exact_distances.append(float(dist[near_idx]))
+                tr = pair.transitions(t_dd[near_idx], int(orient[near_idx]), h_nv_extra=h_mf)
+            else:
+                w_k, v_k = _eigh_sz_resolved(h_nv0 + h_mf, sysm.S0_ops[2])
+                rd = np.real(np.sum(v_k.conj() * (rho_nv0 @ v_k), axis=0))
+                tr = _transition_table(w_k, v_k, rd, drive, sysm.S0_ops)
+            centers.append(tr["freq_MHz"])
+            weights.append(tr["weight"])
+            continue
         if near_idx >= 0:
             n_exact += 1
             exact_distances.append(float(dist[near_idx]))
@@ -517,23 +702,58 @@ def _simulate_monte_carlo(
     if freqs_MHz is None:
         lo, hi = float(np.min(nv_lines)), float(np.max(nv_lines))
         pad = max(10.0, 20.0 * kittel_abrahams_hwhm_MHz(conc) + 5.0 * intrinsic_fwhm_MHz)
+        if env is not None:
+            e_perp = np.linalg.norm(e_fields[:, :2], axis=1)
+            pad += 2.0 * float(np.percentile(e_perp, 95.0)) * env.d_perp_Hz_cm_per_V * 1.0e-6
         freqs = np.linspace(lo - pad, hi + pad, 4001)
     else:
         freqs = np.asarray(freqs_MHz, dtype=np.float64)
     spectrum = _lorentzian_sum(freqs, all_c, all_w, float(intrinsic_fwhm_MHz))
 
     p_exact_expected = (
-        1.0 - math.exp(-n_nm3 * (4.0 / 3.0) * math.pi * (exact_pair_radius_nm**3 - min_distance_nm**3))
+        1.0 - math.exp(-n_nm3 / vol_ratio * (4.0 / 3.0) * math.pi * (exact_pair_radius_nm**3 - min_distance_nm**3))
         if exact_pair_radius_nm > min_distance_nm
         else 0.0
     )
+    assumptions = [
+        "static (frozen) P1 bath: no flip-flop dynamics or spectral diffusion (stage 2: CCE)",
+        "point-dipole NV-P1 coupling; NV spin density at the vacancy site",
+        "nearest P1 within exact_pair_radius_nm diagonalized exactly; all others "
+        + ("as a static mean field in the NV Hamiltonian" if mean_field else "first order"),
+        "P1 Jahn-Teller orientations equally likely; P1 states thermal at temperature_K",
+        "single NV orientation (NV frame); no sample-shape (demagnetizing) mean field",
+        f"NV-P1 sites closer than {min_distance_nm} nm excluded (other defect complexes)",
+    ]
+    out_charge: Dict[str, Any] = {}
+    if env is not None:
+        assumptions += [
+            f"charged defects placed by model {env.model!r}; point charges screened by eps_r = "
+            f"{env.relative_permittivity}; NV^- charge at the vacancy site",
+            "NV ground-state Stark coupling only (no strain, no field gradients); charges beyond the bath "
+            "radius ignored",
+        ]
+        out_charge = {
+            "charge_environment": env.to_dict(),
+            "electric_field_V_per_cm": e_fields,
+            "nearest_ionized_donor_nm": nearest_plus,
+            "mean_ionized_donors_per_configuration": n_plus_total / float(n_conf),
+            "stark_parameter_provenance": {k: v[1].to_dict() for k, v in NV_STARK_PARAMETERS.items()},
+        }
+    if stress is not None or lattice_deformation is not None:
+        assumptions.append(
+            "NV ground-state spin-stress coupling (linear, nv_stress); bath positions deformed by F = I + "
+            "epsilon (linear elasticity unless lattice_deformation is given); P1 parameters unstressed"
+        )
     return {
+        **out_charge,
+        **_stress_report(stress, f_def),
+        "far_field": far_field,
         "freqs_MHz": freqs,
         "line_strength": spectrum,
         "stick_freqs_MHz": all_c,
         "stick_weights": all_w,
         "bare_transitions": bare,
-        "shift_samples_MHz": shifts if keep_shift_samples else None,
+        "shift_samples_MHz": shifts if (keep_shift_samples and not mean_field) else None,
         "kittel_abrahams_hwhm_MHz": kittel_abrahams_hwhm_MHz(conc),
         "p1_number_density_per_nm3": n_nm3,
         "bath_radius_nm": radius_nm,
@@ -544,14 +764,7 @@ def _simulate_monte_carlo(
         "excluded_sites_per_configuration": n_excluded / float(n_configurations),
         "nv_p1_gap_MHz": gap,
         "p1_esr_lines_MHz": p1_lines,
-        "assumptions": [
-            "static (frozen) P1 bath: no flip-flop dynamics or spectral diffusion (stage 2: CCE)",
-            "point-dipole NV-P1 coupling; NV spin density at the vacancy site",
-            "nearest P1 within exact_pair_radius_nm diagonalized exactly; all others first order",
-            "P1 Jahn-Teller orientations equally likely; P1 states thermal at temperature_K",
-            "single NV orientation (NV frame); no sample-shape (demagnetizing) mean field",
-            f"NV-P1 sites closer than {min_distance_nm} nm excluded (other defect complexes)",
-        ],
+        "assumptions": assumptions,
         "parameter_provenance": {k: v[1].to_dict() for k, v in P1_CENTER_PARAMETERS.items()},
         "method": "monte_carlo",
     }
@@ -718,13 +931,15 @@ def _enumerate_near_sites_nm(r_max_nm: float, r_min_nm: float) -> np.ndarray:
 def _near_pair_table(
     sysm, b_nv: np.ndarray, coil: np.ndarray, drive: np.ndarray, temperature_K: float,
     r_exact: float, r_min: float, host_nitrogen: str | None,
+    stress: Tuple | None = None, f_def: np.ndarray | None = None,
 ) -> Dict[str, Any]:
+    f_def = np.eye(3) if f_def is None else f_def
     key = (tuple(np.round(b_nv, 12)), tuple(np.round(coil, 12)), float(temperature_K), float(r_exact),
-           float(r_min), host_nitrogen)
+           float(r_min), host_nitrogen, stress, tuple(np.round(f_def.ravel(), 12)))
     if key in _PAIR_CACHE:
         return _PAIR_CACHE[key]
     sites = _enumerate_near_sites_nm(r_exact, r_min)
-    r_nv = sites @ _CRYSTAL_TO_NV.T
+    r_nv = sites @ f_def.T @ _CRYSTAL_TO_NV.T
     j0 = electron_dipolar_constant_MHz_nm3()
     t_dd = _dipolar_tensors_MHz(r_nv, j0) if sites.shape[0] else np.zeros((0, 3, 3))
     pair = _ExactPair(sysm, b_nv, drive, float(temperature_K))
@@ -751,11 +966,15 @@ def _simulate_enumerate(
     min_distance_nm: float,
     radius_factor: float,
     min_radius_nm: float,
-    crossing_window_MHz: float,
+    crossing_window_MHz: float | None,
     host_nitrogen: str | None,
     seed: int,
     keep_shift_samples: bool,
     n_shell_bins: int,
+    stress_GPa: np.ndarray | None = None,
+    nv_orientation: int = 0,
+    stress_parameters: str | Mapping[str, float] = "experiment",
+    lattice_deformation: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     conc = float(concentration_ppm)
     if conc < 0.0:
@@ -765,22 +984,28 @@ def _simulate_enumerate(
     if fwhm <= 0.0:
         raise ValueError("intrinsic_fwhm_MHz must be positive for the enumerated spectrum.")
     b_nv = np.asarray(b_ext_T, dtype=np.float64).reshape(3)
-    sysm = _nv_system(host_nitrogen)
+    stress = _stress_spec(stress_GPa, nv_orientation, stress_parameters)
+    f_def = _lattice_deformation(stress, lattice_deformation)
+    vol_ratio = float(np.linalg.det(f_def))
+    sysm = _nv_system(host_nitrogen, stress)
     coil = np.asarray(coil_direction, dtype=np.float64).reshape(3)
     coil = coil / np.linalg.norm(coil)
     drive = sum(coil[a] * sysm.S0_ops[a] for a in range(3))
-    bare = nv_bare_transitions(b_nv, coil_direction=coil, host_nitrogen=host_nitrogen)
+    bare = nv_bare_transitions(b_nv, coil_direction=coil, host_nitrogen=host_nitrogen, stress_GPa=stress_GPa,
+                               nv_orientation=nv_orientation, stress_parameters=stress_parameters)
     if bare["freq_MHz"].size == 0:
         raise ValueError("No allowed NV transitions for this field / coil direction.")
-    p1_lines, gap = _check_static_bath_validity(b_nv, bare, crossing_window_MHz)
-    nu_b, w_b, ds_b = bare["freq_MHz"], bare["weight"], bare["delta_S"]
+    p1_lines, gap = _check_static_bath_validity(b_nv, bare, crossing_window_MHz, conc, nv_system=sysm)
+    # Spectrum classes: lines carrying >= 1e-3 of the strongest weight (the validity check used all lines).
+    keep = bare["weight"] >= 1.0e-3 * float(np.max(bare["weight"]))
+    nu_b, w_b, ds_b = bare["freq_MHz"][keep], bare["weight"][keep], bare["delta_S"][keep]
     n_cls = nu_b.size
 
     r_exact = float(exact_pair_radius_nm)
     r_min = float(min_distance_nm)
     use_near = r_exact > r_min
     tab = (
-        _near_pair_table(sysm, b_nv, coil, drive, temperature_K, r_exact, r_min, host_nitrogen)
+        _near_pair_table(sysm, b_nv, coil, drive, temperature_K, r_exact, r_min, host_nitrogen, stress, f_def)
         if use_near
         else {"sites_nm": np.zeros((0, 3)), "r_nm": np.zeros(0), "t_dd": np.zeros((0, 3, 3)), "lines": []}
     )
@@ -803,7 +1028,7 @@ def _simulate_enumerate(
     r_lat = max(r_far_in + 1.5, 3.0)
     shell = _enumerate_near_sites_nm(r_lat, r_far_in)
     shell = shell[np.linalg.norm(shell, axis=1) > r_far_in + 1.0e-9]
-    t_shell = _dipolar_tensors_MHz(shell @ _CRYSTAL_TO_NV.T, j0) if shell.shape[0] else np.zeros((0, 3, 3))
+    t_shell = _dipolar_tensors_MHz(shell @ f_def.T @ _CRYSTAL_TO_NV.T, j0) if shell.shape[0] else np.zeros((0, 3, 3))
     radius_nm = float("inf")
 
     # ---- assign pair lines to bare classes (by Delta<S>) ----
@@ -874,7 +1099,9 @@ def _simulate_enumerate(
             w_l, d_l = _shift_cf_terms(t_shell)
             ck = (tuple(np.round(ds_b[b], 6)), n_pts, round(df, 12))
             if ck not in cont_cache:
-                cont_cache[ck] = _continuum_log_cf(t, ds_b[b], p1_mom, p1_pw, c_frac, r_lat, j0)
+                cont_cache[ck] = _continuum_log_cf(
+                    t, ds_b[b], p1_mom, p1_pw, c_frac / vol_ratio, r_lat * vol_ratio ** (1.0 / 3.0), j0
+                )
             log_far = -c_frac * (w_l - d_l) + cont_cache[ck]
         # near sites beyond the nearest one (bins > j) as first-order spins
         log_bin = np.zeros((max(1, n_bins), n_pts), dtype=np.complex128)
@@ -911,9 +1138,11 @@ def _simulate_enumerate(
         spectrum += np.interp(freqs, gx, gy, left=0.0, right=0.0)
 
     return {
+        **_stress_report(stress, f_def),
         "freqs_MHz": freqs,
         "line_strength": spectrum,
-        "bare_transitions": bare,
+        "bare_transitions": {k: v[keep] for k, v in bare.items()},  # indexed like shift_kernels
+        "all_bare_transitions": bare,
         "shift_samples_MHz": None,
         "shift_kernels": shift_kernels,
         "kittel_abrahams_hwhm_MHz": ka,
@@ -956,17 +1185,31 @@ def simulate_nv_p1_static_spectrum(
     min_distance_nm: float = 0.5,
     radius_factor: float = 10.0,
     min_radius_nm: float = 5.0,
-    crossing_window_MHz: float = 30.0,
+    crossing_window_MHz: float | None = None,
     host_nitrogen: str | None = "14N",
     seed: int = 2026,
     keep_shift_samples: bool = True,
     method: str = "enumerate",
     n_shell_bins: int = 12,
+    charge_environment: ChargeEnvironment | None = None,
+    far_field: str | None = None,
+    stress_GPa: np.ndarray | None = None,
+    nv_orientation: int = 0,
+    stress_parameters: str | Mapping[str, float] = "experiment",
+    lattice_deformation: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """
     Configuration-averaged static ODMR spectrum of one NV^- (NV frame: z || NV axis) in a random P1 bath.
 
     `b_ext_T` and `coil_direction` are given in the NV frame (x' || [-1,-1,2], z' || [111]).
+
+    `stress_GPa` (crystal frame, tensile positive; `nv_stress.hydrostatic_stress_GPa(P)` for pressure P)
+    adds the NV ground-state spin-stress coupling of orientation `nv_orientation` (0-3: [111], [1-1-1],
+    [-11-1], [-1-11]; `b_ext_T` stays in that NV's frame) with `stress_parameters` (a set name or a
+    mapping, e.g. couplings fitted to DFT with `fit_nv_stress_parameters`), and deforms the bath lattice
+    by `F = I + epsilon` (linear elasticity of diamond). `lattice_deformation` (crystal frame) overrides
+    `F`, e.g. from a measured equation of state at tens of GPa. Radii (`exact_pair_radius_nm`,
+    `min_distance_nm`, bath radius) refer to the undeformed lattice.
 
     `method="enumerate"` (default, deterministic): every lattice site within `exact_pair_radius_nm` is
     weighted by the probability that it holds the nearest P1 (`c (1 - c)^{#closer sites}`); that P1 is
@@ -980,17 +1223,33 @@ def simulate_nv_p1_static_spectrum(
     Returns the averaged line strength on `freqs_MHz` (density per MHz; Lorentzian intrinsic width
     `intrinsic_fwhm_MHz`), the bare transitions, first-order shift samples of the whole bath per bare
     transition, the Kittel-Abrahams reference width, and bookkeeping.
+
+    `charge_environment` (Monte Carlo only): ionized donors (N_s^+) and charged acceptors are placed by
+    `ChargeEnvironment.model` (see `charge_environment.py`); `concentration_ppm` stays the neutral P1
+    density, the electric field at the NV enters through its ground-state Stark coupling, and the
+    far bath is treated as a per-configuration static mean field (`far_field="mean_field"`). Use
+    `solve_charge_neutrality` + `charge_environment_from_neutrality` to get both from the total
+    nitrogen and NV concentrations.
     """
+    m = str(method).strip().lower()
+    if m == "enumerate" and (charge_environment is not None or (far_field or "first_order") != "first_order"):
+        raise ValueError(
+            "charge_environment and far_field='mean_field' need method='monte_carlo' (the enumerated kernel "
+            "assumes independent, uniformly occupied sites and first-order far-field shifts)."
+        )
     kw = dict(
         freqs_MHz=freqs_MHz, coil_direction=coil_direction, temperature_K=temperature_K,
         n_configurations=n_configurations, intrinsic_fwhm_MHz=intrinsic_fwhm_MHz,
         exact_pair_radius_nm=exact_pair_radius_nm, min_distance_nm=min_distance_nm,
         radius_factor=radius_factor, min_radius_nm=min_radius_nm, crossing_window_MHz=crossing_window_MHz,
         host_nitrogen=host_nitrogen, seed=seed, keep_shift_samples=keep_shift_samples,
+        stress_GPa=stress_GPa, nv_orientation=nv_orientation, stress_parameters=stress_parameters,
+        lattice_deformation=lattice_deformation,
     )
-    m = str(method).strip().lower()
     if m == "monte_carlo":
-        return _simulate_monte_carlo(concentration_ppm, b_ext_T, **kw)
+        return _simulate_monte_carlo(
+            concentration_ppm, b_ext_T, charge_environment=charge_environment, far_field=far_field, **kw
+        )
     if m == "enumerate":
         return _simulate_enumerate(concentration_ppm, b_ext_T, n_shell_bins=n_shell_bins, **kw)
     raise ValueError(f"Unknown method {method!r}; expected 'enumerate' or 'monte_carlo'.")

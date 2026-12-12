@@ -3944,11 +3944,21 @@ class OpticalCycleModel:
         dephasing_rate_per_us: float = 1.2,
         temperature_K: float = 300.0,
         max_liouvillian_dim: int = 6561,
+        stress_GPa: Any = None,
+        nv_orientation: int = 0,
+        stress_parameters: Any = "experiment",
+        ground_zfs: ZeroFieldSplittingData | None = None,
+        ground_zfs_reference_stress_GPa: Any = None,
     ) -> "OpticalCycleModel":
         """
         Room-temperature diamond `NV^-` optical cycle (`^3A_2` [`S=1`] + `^3E` [`S=1`] + metastable
         singlet [`S=0`], `7` electronic states `x` nuclear spin space) with provenance-tagged literature
         parameters (Robledo et al. 2011; Tetienne et al. 2012; Doherty et al. 2013; Felton et al. 2009).
+
+        `stress_GPa` (crystal frame, tensile +) adds the ground-state spin-stress coupling of NV
+        orientation `nv_orientation` (`equipoise.nv_stress`); the excited state is left unstressed.
+        A supplied `ground_zfs` (e.g. DFT) needs `ground_zfs_reference_stress_GPa` when stress is
+        applied: only the stress increment is added, so nothing is counted twice.
         """
         ref_nv = (
             "Robledo et al., New J. Phys. 13, 025013 (2011); "
@@ -3987,10 +3997,20 @@ class OpticalCycleModel:
             else:
                 raise ValueError(f"Unsupported host_nitrogen {host_nitrogen!r}; expected '14N', '15N', or None.")
 
+        ground_zfs_obj = None
+        if stress_GPa is not None or ground_zfs is not None:
+            from .nv_stress import stressed_nv_zfs
+
+            ground_zfs_obj = stressed_nv_zfs(
+                stress_GPa, nv_orientation, stress_parameters, base_zfs=ground_zfs,
+                base_reference_stress_GPa=ground_zfs_reference_stress_GPa,
+                zfs_D_GHz=zfs_D_GHz, zfs_E_GHz=zfs_E_GHz,
+            )
         mans = [
             ElectronicManifold(
                 name="3A2",
                 spin=1.0,
+                zfs=ground_zfs_obj,
                 zfs_D_GHz=zfs_D_GHz,
                 zfs_E_GHz=zfs_E_GHz,
                 g_tensor=g_tensor,
@@ -4052,6 +4072,8 @@ class OpticalCycleModel:
                 unit="1/us",
             )
         }
+        if ground_zfs_obj is not None:
+            sources["nv_ground_zfs_with_stress"] = ground_zfs_obj.provenance
         return cls(
             manifolds=mans,
             nuclei=nucs,
