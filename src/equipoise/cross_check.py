@@ -19,9 +19,9 @@ representations and algorithms on the **identical physical problem**:
      comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
      ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
 
-2. **Built-in 14-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+2. **Built-in 15-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
    Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
-   (completing all 14 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+   (completing all 15 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
 """
 
 from __future__ import annotations
@@ -1308,6 +1308,79 @@ def _suite_automatic_symmetry_reduction(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
+    from .fluctuation_pairing import (
+        audit_pairing_vertex,
+        bare_susceptibility,
+        hubbard_kernel,
+        layered_stack_wannier,
+        normal_state,
+        real_space_rpa,
+        rpa_susceptibility,
+        run_fluctuation_pairing,
+    )
+
+    t0 = time.perf_counter()
+    n, u, kt, t_perp = 4, 1.1, 0.3, 0.7
+    wtb = layered_stack_wannier(t=1.0, t_prime=-0.2, n_layers=2, t_perp=t_perp)
+    ns = normal_state(wtb, nk=n, kT=kt, density=1.7)
+    bare = bare_susceptibility(ns)
+    kern = hubbard_kernel(ns.orbital_site_indices, u)
+    rpa = rpa_susceptibility(bare, kern)
+    # (a) k-space RPA vs real-space RPA on the same 4 x 4 x 2 torus
+    idx = lambda x, y, ell: ((x % n) * n + (y % n)) * 2 + ell
+    h1 = np.zeros((2 * n * n, 2 * n * n), dtype=np.float64)
+    for x in range(n):
+        for y in range(n):
+            h1[idx(x, y, 0), idx(x, y, 1)] = h1[idx(x, y, 1), idx(x, y, 0)] = -t_perp
+            for ell in range(2):
+                for dx, dy, amp in ((1, 0, -1.0), (0, 1, -1.0), (1, 1, 0.2), (1, -1, 0.2)):
+                    h1[idx(x, y, ell), idx(x + dx, y + dy, ell)] += amp
+                    h1[idx(x + dx, y + dy, ell), idx(x, y, ell)] += amp
+    rs = real_space_rpa(h1, u * np.eye(2 * n * n), u * np.eye(2 * n * n), kT=kt, mu=ns.mu)
+    err_rs = 0.0
+    for name, grid in (("chi_spin", rpa.chi_spin), ("chi_charge", rpa.chi_charge)):
+        for i in range(n):
+            for j in range(n):
+                ft = np.zeros((2, 2), dtype=np.complex128)
+                for x in range(n):
+                    for y in range(n):
+                        ph = np.exp(2.0j * math.pi * (i * x + j * y) / n)
+                        for a in range(2):
+                            for b in range(2):
+                                ft[a, b] += rs[name][idx(0, 0, a), idx(x, y, b)] * ph
+                err_rs = max(err_rs, float(np.max(np.abs(ft - grid[i, j]))))
+    # (b) multi-orbital code vs scalar single-band formula chi0 / (1 -/+ U chi0)
+    ns1 = normal_state(layered_stack_wannier(t=1.0, t_prime=-0.2, n_layers=1), nk=12, kT=0.1, density=0.9)
+    b1 = bare_susceptibility(ns1)
+    r1 = rpa_susceptibility(b1, hubbard_kernel(ns1.orbital_site_indices, u))
+    x0 = np.real(b1.x0[:, :, 0, 0])
+    err_scalar = max(
+        float(np.max(np.abs(r1.chi_spin[:, :, 0, 0] - x0 / (1.0 - u * x0)))),
+        float(np.max(np.abs(r1.chi_charge[:, :, 0, 0] - x0 / (1.0 + u * x0)))),
+    )
+    # (c) gap equation: residual, vertex audit and the d-wave benchmark of the square lattice
+    res = run_fluctuation_pairing(
+        layered_stack_wannier(t=1.0, t_prime=-0.2, n_layers=1),
+        kT=0.08, density=0.88, hubbard_u=1.0, alpha_stoner_target=0.95, nk=24, nk_fs=12, energy_unit="t",
+    )
+    aud = audit_pairing_vertex(res.fermi_surface, res.vertex, res.solution)
+    d_wave = bool(res.leading is not None and res.leading["irrep"] == "B1g")
+    disc = max(err_rs, err_scalar, float(aud["checks"]["max_eigen_residual"]), float(aud["checks"]["hermiticity_rel"]))
+    tol = 1.0e-9
+    return CrossCheckItem(
+        suite="fluctuation_pairing_rpa",
+        title="Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Hubbard Formula & FS Gap-Equation d-Wave Benchmark",
+        methods_compared=("k_space_RPA", "real_space_cluster_RPA", "scalar_Hubbard_RPA_formula", "FS_linearized_gap_equation"),
+        metric_name="max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(disc <= tol and aud["passed"] and d_wave and res.certificate.passed),
+        elapsed_s=time.perf_counter() - t0,
+        details={"leading_irrep": None if res.leading is None else res.leading["irrep"], "alpha_spin": res.rpa.alpha_spin},
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1323,6 +1396,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "disorder_sdrg_stretched_nmr": ("1D Log-SDRG vs 4-Spin ED, Quenched NMR Sum Rule & Johnston beta=1/2", _suite_disorder_sdrg_and_stretched_nmr),
     "abinitio_wannier_gipaw_covariance": ("Wannier90 -> 3x3 J_ij vs RLK, Local SO(3)^N Spin-Frame Covariance & GIPAW EFG PAS Identity", _suite_abinitio_wannier_gipaw_covariance),
     "automatic_symmetry_reduction": ("SU(2) Wigner-Eckart, Tilted U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED", _suite_automatic_symmetry_reduction),
+    "fluctuation_pairing_rpa": ("Multi-orbital RPA k-space vs real-space torus vs scalar formula & FS gap-equation d-wave benchmark", _suite_fluctuation_pairing_rpa),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1356,11 +1430,13 @@ _SUITE_ALIASES: Dict[str, str] = {
     "symmetry": "automatic_symmetry_reduction",
     "irrep": "automatic_symmetry_reduction",
     "su2": "automatic_symmetry_reduction",
+    "rpa": "fluctuation_pairing_rpa",
+    "pairing": "fluctuation_pairing_rpa",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 14 built-in multi-method verification suites and their descriptions."""
+    """Lists all 15 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1374,7 +1450,7 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 14
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 15
     domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry"` for a subset).
     """
     t0 = time.perf_counter()

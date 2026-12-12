@@ -93,10 +93,10 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 
 ## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
 
-Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **14 canonical domain suites** in one command (~10 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **15 canonical domain suites** in one command (~10 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
 
 ```bash
-# 1. Run all 14 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry)
+# 1. Run all 15 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry)
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
@@ -155,8 +155,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. One-call 14-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 14/14 multi-representation checks
+# 1. One-call 15-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 15/15 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
