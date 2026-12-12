@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-Stage-P0 Gate Verification Suite for Ruby Optical Thermometry & Open-System NMR/ODMR Extensions:
+Stage-P0 Gate Verification Suite for Ruby Optical Spectroscopy & Open-System NMR/ODMR Extensions:
   - F1: Racah `(B, C)` input -> Condon-Shortley unnormalized `(F^2, F^4)`, cubic `4T2 - 4A2 == 10Dq`,
         and independent Tanabe-Sugano `d^3` secular-matrix parity (`< 1e-6`),
   - F2: Sugano-Tanabe-Kamimura trigonal `(v, v')` & general `C_3` `B^k_q`, `v' = 0` legacy parity,

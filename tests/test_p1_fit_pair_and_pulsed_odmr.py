@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-Stage-P1 Gate Verification Suite for Ruby Optical Thermometry & Open-System NMR/ODMR Extensions:
+Stage-P1 Gate Verification Suite for Ruby Optical Spectroscopy & Open-System NMR/ODMR Extensions:
   - F12: `load_dataset` / `LoadedDataset` declarative CSV + JSON manifest ingestion, Edlén (1966)
          standard-air <-> vacuum wavenumber conversion, mandatory medium audit, binary-format &
          bare-CSV rejection, saturation/direction row exclusion, and `assumption_checklist` flow.

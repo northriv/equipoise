@@ -3944,11 +3944,21 @@ class OpticalCycleModel:
         dephasing_rate_per_us: float = 1.2,
         temperature_K: float = 300.0,
         max_liouvillian_dim: int = 6561,
+        stress_GPa: Any = None,
+        nv_orientation: int = 0,
+        stress_parameters: Any = "experiment",
+        ground_zfs: ZeroFieldSplittingData | None = None,
+        ground_zfs_reference_stress_GPa: Any = None,
     ) -> "OpticalCycleModel":
         """
         Room-temperature diamond `NV^-` optical cycle (`^3A_2` [`S=1`] + `^3E` [`S=1`] + metastable
         singlet [`S=0`], `7` electronic states `x` nuclear spin space) with provenance-tagged literature
         parameters (Robledo et al. 2011; Tetienne et al. 2012; Doherty et al. 2013; Felton et al. 2009).
+
+        `stress_GPa` (crystal frame, tensile +) adds the ground-state spin-stress coupling of NV
+        orientation `nv_orientation` (`equipoise.nv_stress`); the excited state is left unstressed.
+        A supplied `ground_zfs` (e.g. DFT) needs `ground_zfs_reference_stress_GPa` when stress is
+        applied: only the stress increment is added, so nothing is counted twice.
         """
         ref_nv = (
             "Robledo et al., New J. Phys. 13, 025013 (2011); "
@@ -3987,10 +3997,20 @@ class OpticalCycleModel:
             else:
                 raise ValueError(f"Unsupported host_nitrogen {host_nitrogen!r}; expected '14N', '15N', or None.")
 
+        ground_zfs_obj = None
+        if stress_GPa is not None or ground_zfs is not None:
+            from .nv_stress import stressed_nv_zfs
+
+            ground_zfs_obj = stressed_nv_zfs(
+                stress_GPa, nv_orientation, stress_parameters, base_zfs=ground_zfs,
+                base_reference_stress_GPa=ground_zfs_reference_stress_GPa,
+                zfs_D_GHz=zfs_D_GHz, zfs_E_GHz=zfs_E_GHz,
+            )
         mans = [
             ElectronicManifold(
                 name="3A2",
                 spin=1.0,
+                zfs=ground_zfs_obj,
                 zfs_D_GHz=zfs_D_GHz,
                 zfs_E_GHz=zfs_E_GHz,
                 g_tensor=g_tensor,
@@ -4052,6 +4072,8 @@ class OpticalCycleModel:
                 unit="1/us",
             )
         }
+        if ground_zfs_obj is not None:
+            sources["nv_ground_zfs_with_stress"] = ground_zfs_obj.provenance
         return cls(
             manifolds=mans,
             nuclei=nucs,
@@ -4074,6 +4096,11 @@ class OpticalCycleModel:
         dephasing_rate_per_us: float = 18.0,
         temperature_K: float = 300.0,
         max_liouvillian_dim: int = 6561,
+        stress_GPa: Any = None,
+        spin_stress: Any = None,
+        defect_orientation: int = 0,
+        ground_zfs: ZeroFieldSplittingData | None = None,
+        ground_zfs_reference_stress_GPa: Any = None,
     ) -> "OpticalCycleModel":
         """
         Hexagonal boron nitride `V_B^-` negatively charged boron-vacancy optical cycle (`^3A_2'` +
@@ -4081,6 +4108,14 @@ class OpticalCycleModel:
         Hilbert `dim = 7 x 27 = 189` -> `81` after adiabatic elimination; Gottscholl et al. 2020).
         """
         ref_vb = "Gottscholl et al., Nat. Mater. 19, 540 (2020); Ivady et al., npj Comput. Mater. 6, 41 (2020)"
+        from .spin_stress import stressed_ground_zfs
+
+        # stress: ground state only, via spin_stress (spin_stress.hbn_vb_defect); see stressed_ground_zfs
+        ground_zfs_obj = stressed_ground_zfs(
+            spin=1.0, zfs_D_GHz=zfs_D_GHz, zfs_E_GHz=zfs_E_GHz, stress_GPa=stress_GPa, spin_stress=spin_stress,
+            orientation=defect_orientation, ground_zfs=ground_zfs,
+            ground_zfs_reference_stress_GPa=ground_zfs_reference_stress_GPa, reference=ref_vb,
+        )
         nucs = [
             CoupledHyperfineSpin(
                 spin=1.0,
@@ -4096,6 +4131,7 @@ class OpticalCycleModel:
             ElectronicManifold(
                 name="3A2p",
                 spin=1.0,
+                zfs=ground_zfs_obj,
                 zfs_D_GHz=zfs_D_GHz,
                 zfs_E_GHz=zfs_E_GHz,
                 g_tensor=2.000,
@@ -4160,6 +4196,11 @@ class OpticalCycleModel:
         phonon_2E_f0_per_s: float = 1.0e8,
         t1_rate_per_us: float = 1.0e-3,
         dephasing_rate_per_us: float = 0.8,
+        stress_GPa: Any = None,
+        spin_stress: Any = None,
+        defect_orientation: int = 0,
+        ground_zfs: ZeroFieldSplittingData | None = None,
+        ground_zfs_reference_stress_GPa: Any = None,
     ) -> "OpticalCycleModel":
         r"""
         Ruby (`Cr^3+ : \alpha-Al_2O_3`) optical cycle (`^4A_2` [`S = 3/2`] -> `^4T_2` pump band
@@ -4172,10 +4213,20 @@ class OpticalCycleModel:
         )
         # H_ZFS = D [S_z^2 - 5/4] => E(+-3/2) - E(+-1/2) = 2 D => D = (2D) / 2
         d_4a2_ghz = convert_energy(0.5 * float(zfs_4A2_2D_cm_inv), "cm-1", "GHz")
+        from .spin_stress import stressed_ground_zfs
+
+        # stress: 4A2 ground-state ZFS only, via spin_stress (spin_stress.ruby_cr3_defect); the R lines
+        # (2E) are not stress-shifted here
+        ground_zfs_obj = stressed_ground_zfs(
+            spin=1.5, zfs_D_GHz=d_4a2_ghz, zfs_E_GHz=0.0, stress_GPa=stress_GPa, spin_stress=spin_stress,
+            orientation=defect_orientation, ground_zfs=ground_zfs,
+            ground_zfs_reference_stress_GPa=ground_zfs_reference_stress_GPa, reference=ref_ruby,
+        )
         mans = [
             ElectronicManifold(
                 name="4A2",
                 spin=1.5,
+                zfs=ground_zfs_obj,
                 zfs_D_GHz=d_4a2_ghz,
                 g_tensor=1.984,
                 role="ground",
