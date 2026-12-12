@@ -57,10 +57,12 @@ from .lab import SolverRefusalError, SpinModelSpec
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel, dm_vector_to_antisymmetric_matrix
 from .lswt import LinearSpinWaveModel
 from .resonance import (
+    DIPOLE_T_ANG3_PER_MUB,
     ESRProbe,
     NMRProbe,
     NUCLEAR_ISOTOPES,
     NuclearIsotope,
+    canonicalize_quadrupole_frame,
     get_nuclear_isotope,
     knight_shift_from_susceptibility,
     moriya_t1_form_factor_rate,
@@ -486,6 +488,178 @@ class EFGSiteData:
             "raw_trace_residual_V_per_m2": self.raw_trace_residual_V_per_m2,
             "source": self.source,
         }
+
+    def in_fixed_frame(
+        self,
+        *,
+        frame_so3: np.ndarray | Sequence[Sequence[float]] | None = None,
+        symmetry_axis: Sequence[float] | None = None,
+        z_reference_axis: Sequence[float] = (0.0, 0.0, 1.0),
+        symmetry_slot: Literal["x", "y"] = "x",
+        axis_labels: Tuple[str, str, str] = ("x", "y", "z"),
+    ) -> Dict[str, Any]:
+        """
+        Evaluates this site's EFG tensor in a **fixed** `(x, y, z)` analysis frame without sorting
+        `|V_zz| >= |V_yy| >= |V_xx|` or clamping `eta` to `[0, 1]` during sweeps/fits, and attaches
+        the conclusion-time canonical PAS relabeling (`canonical`).
+        """
+        return analyze_efg_in_fixed_frame(
+            self.V_tensor_hartree_au,
+            self.isotope,
+            unit="hartree_au",
+            quadrupole_barn_override=self.quadrupole_barn,
+            frame_so3=frame_so3,
+            symmetry_axis=symmetry_axis,
+            z_reference_axis=z_reference_axis,
+            symmetry_slot=symmetry_slot,
+            axis_labels=axis_labels,
+        )
+
+
+def analyze_efg_in_fixed_frame(
+    v_tensor: np.ndarray | Sequence[Sequence[float]],
+    isotope_or_element: str = "139La",
+    *,
+    unit: Literal[
+        "hartree_au",
+        "au",
+        "rydberg_au",
+        "ry_per_e_bohr2",
+        "1e21_V_per_m2",
+        "V_per_m2",
+    ] = "hartree_au",
+    quadrupole_barn_override: float | None = None,
+    frame_so3: np.ndarray | Sequence[Sequence[float]] | None = None,
+    symmetry_axis: Sequence[float] | None = None,
+    z_reference_axis: Sequence[float] = (0.0, 0.0, 1.0),
+    symmetry_slot: Literal["x", "y"] = "x",
+    axis_labels: Tuple[str, str, str] = ("x", "y", "z"),
+) -> Dict[str, Any]:
+    r"""
+    Analyzes a `3 x 3` EFG tensor `V_{\alpha\beta}` in a **fixed** right-handed frame `R_fixed = [e_x, e_y, e_z]`
+    so principal axes never jump discontinuously across `eta = 0` or `eta = +-1` during parameter sweeps,
+    then provides the exact conclusion-time canonical NQR relabeling via `canonicalize_quadrupole_frame`.
+
+    Two frame-locking modes:
+      1. **3D fixed basis (`frame_so3` supplied, or `I_3` when neither `frame_so3` nor `symmetry_axis` is set)**:
+         Projects `V_loc = R_fixed^T V R_fixed`, keeps `(x, y, z)` strictly fixed, reads `(V_xx, V_yy, V_zz)`
+         with unclamped `eta_fixed = (V_xx - V_yy) / V_zz in (-inf, +inf)`, and reports any residual
+         off-diagonal norm `off_diagonal_frobenius_norm_au`.
+      2. **Mirror-plane / symmetry-axis locked basis (`symmetry_axis` supplied, e.g. `(1, 0, 0)`)**:
+         Fixes `e_sym` (`symmetry_slot="x"` or `"y"`) along `symmetry_axis`, diagonalizes ONLY the orthogonal
+         `2 x 2` planar block, locks `e_z` to the larger-`|V|` planar eigenvector oriented with
+         `e_z . z_reference_axis >= 0` (yielding a smooth signed tilt angle `tilt_from_z_ref_deg`), and
+         completes `[e_x, e_y, e_z] in SO(3)` without ever swapping `x <-> y` when `|V_xx|` crosses `|V_yy|`.
+    """
+    efg_std = EFGSiteData.from_efg_tensor(
+        0,
+        isotope_or_element,
+        v_tensor,
+        unit=unit,
+        quadrupole_barn_override=quadrupole_barn_override,
+    )
+    v_au = efg_std.V_tensor_hartree_au.copy()
+    labels = (str(axis_labels[0]), str(axis_labels[1]), str(axis_labels[2]))
+
+    tilt_deg: float | None = None
+    mirror_res_au = 0.0
+
+    if symmetry_axis is not None:
+        s_vec = np.asarray(symmetry_axis, dtype=np.float64).reshape(3)
+        sn = float(np.linalg.norm(s_vec))
+        if sn <= 1.0e-15:
+            raise ValueError("symmetry_axis must be non-zero.")
+        e_sym = s_vec / sn
+
+        z_ref = np.asarray(z_reference_axis, dtype=np.float64).reshape(3)
+        z_proj = z_ref - float(np.dot(z_ref, e_sym)) * e_sym
+        zn = float(np.linalg.norm(z_proj))
+        if zn <= 1.0e-12:
+            fallback = np.array([0.0, 0.0, 1.0]) if abs(e_sym[2]) < 0.8 else np.array([0.0, 1.0, 0.0])
+            z_proj = fallback - float(np.dot(fallback, e_sym)) * e_sym
+            zn = float(np.linalg.norm(z_proj))
+        u_zref = z_proj / zn
+        # Right-handed in-plane companion u_pref such that (e_sym, u_pref, u_zref) has det == +1
+        u_pref = np.cross(u_zref, e_sym)
+        u_pref /= float(np.linalg.norm(u_pref))
+
+        basis_0 = np.column_stack([e_sym, u_pref, u_zref])  # det == +1
+        v_0 = basis_0.T @ v_au @ basis_0
+        mirror_res_au = float(max(abs(v_0[0, 1]), abs(v_0[0, 2])))
+        v_plane = 0.5 * (v_0[1:, 1:] + v_0[1:, 1:].T)
+        evals_p, evecs_p = np.linalg.eigh(v_plane)
+        i_zz = int(np.argmax(np.abs(evals_p)))
+        vec_z2 = evecs_p[:, i_zz].copy()  # components along (u_pref, u_zref)
+        if float(vec_z2[1]) < 0.0:
+            vec_z2 = -vec_z2
+        e_z = float(vec_z2[0]) * u_pref + float(vec_z2[1]) * u_zref
+        e_z /= float(np.linalg.norm(e_z))
+        # Signed tilt angle from u_zref toward u_pref in [-90, +90] deg
+        tilt_deg = math.degrees(math.atan2(float(vec_z2[0]), float(vec_z2[1])))
+
+        slot = str(symmetry_slot).strip().lower()
+        if slot == "x":
+            e_x = e_sym
+            e_y = np.cross(e_z, e_x)
+            e_y /= float(np.linalg.norm(e_y))
+        elif slot == "y":
+            e_y = e_sym
+            e_x = np.cross(e_y, e_z)
+            e_x /= float(np.linalg.norm(e_x))
+        else:
+            raise ValueError(f"symmetry_slot must be 'x' or 'y', got {symmetry_slot!r}.")
+        r_fix = verify_so3_rotation_matrix(np.column_stack([e_x, e_y, e_z]))
+    elif frame_so3 is not None:
+        r_fix = verify_so3_rotation_matrix(np.asarray(frame_so3, dtype=np.float64))
+    else:
+        r_fix = np.eye(3, dtype=np.float64)
+
+    v_loc = r_fix.T @ v_au @ r_fix
+    v_xx, v_yy, v_zz = float(v_loc[0, 0]), float(v_loc[1, 1]), float(v_loc[2, 2])
+    off_mat = v_loc - np.diag([v_xx, v_yy, v_zz])
+    off_norm = float(np.linalg.norm(off_mat, ord="fro"))
+    eta_fix = 0.0 if abs(v_zz) <= 1.0e-14 else float((v_xx - v_yy) / v_zz)
+
+    cq_fix = CQ_MHZ_PER_BARN_PER_HARTREE_AU * efg_std.quadrupole_barn * v_zz
+    spin_i = efg_std.nuclear_spin_I
+    if spin_i >= 1.0 - 1.0e-9 and abs(efg_std.quadrupole_barn) > 0.0:
+        nu_q_fix_signed = (3.0 * cq_fix) / (2.0 * spin_i * (2.0 * spin_i - 1.0))
+    else:
+        nu_q_fix_signed = 0.0
+
+    can = canonicalize_quadrupole_frame(
+        nu_q_fix_signed,
+        eta_fix,
+        frame_so3=r_fix,
+        axis_labels=labels,
+    )
+
+    if symmetry_axis is not None:
+        v_sym = v_xx if str(symmetry_slot).strip().lower() == "x" else v_yy
+        v_perp = v_yy if str(symmetry_slot).strip().lower() == "x" else v_xx
+        delta_sym = 0.0 if abs(v_zz) <= 1.0e-14 else float((abs(v_sym) - abs(v_perp)) / abs(v_zz))
+    else:
+        delta_sym = 0.0 if abs(v_zz) <= 1.0e-14 else float((abs(v_xx) - abs(v_yy)) / abs(v_zz))
+
+    return {
+        "isotope": efg_std.isotope,
+        "nuclear_spin_I": spin_i,
+        "quadrupole_barn": efg_std.quadrupole_barn,
+        "R_fixed_so3": r_fix,
+        "axis_labels": labels,
+        "V_fixed_diagonal_hartree_au": (v_xx, v_yy, v_zz),
+        "V_fixed_matrix_hartree_au": v_loc,
+        "off_diagonal_frobenius_norm_au": off_norm,
+        "mirror_off_diagonal_max_au": mirror_res_au,
+        "eta_fixed": eta_fix,
+        "Delta_sym_minus_perp": delta_sym,
+        "C_Q_fixed_MHz": float(cq_fix),
+        "nu_Q_fixed_MHz": abs(float(nu_q_fix_signed)),
+        "nu_Q_fixed_signed_MHz": float(nu_q_fix_signed),
+        "tilt_from_z_ref_deg": tilt_deg,
+        "nu_Q_tensor_MHz": efg_std.nu_Q_tensor_MHz.copy(),
+        "canonical": can,
+    }
 
 
 @dataclass
@@ -2205,6 +2379,14 @@ def inspect_upf_pseudopotential(
         if cr_aug <= 0.0:
             aug_negative_cutoff_r = True
 
+    has_f_channel = bool(
+        re.search(
+            r'<PP_(?:CHI|BETA|GIPAW_ORBITAL)(?:\.\d+)?\b[^>]*(?:\bl\s*=\s*"3"|\blabel\s*=\s*"[45]F")',
+            txt,
+            flags=re.IGNORECASE,
+        )
+    )
+
     if not has_gipaw_reconstruction:
         warnings.append(
             f"upf_missing_gipaw_reconstruction ({element or 'UPF'}): UPF lacks `<PP_GIPAW>` / "
@@ -2234,6 +2416,7 @@ def inspect_upf_pseudopotential(
         "mesh_size": int(mesh_size),
         "has_gipaw_reconstruction_data": bool(has_gipaw_reconstruction),
         "num_gipaw_valence_orbitals": int(n_val_gipaw_orbs),
+        "has_f_channel": bool(has_f_channel),
         "missing_gipaw_cutoff_attributes": int(missing_orb_cutoffs),
         "augmentation_negative_cutoff_r": bool(aug_negative_cutoff_r),
         "warnings": warnings,
@@ -2318,6 +2501,7 @@ def preflight_qe_gipaw_calculation(
     max_req_wfc = 0.0
     max_req_rho = 0.0
     z_by_el: Dict[str, float] = {}
+    f_chan_by_el: Dict[str, bool] = {}
     if upf_files:
         for key, upf_src in upf_files.items():
             rep = inspect_upf_pseudopotential(upf_src)
@@ -2326,6 +2510,8 @@ def preflight_qe_gipaw_calculation(
             any_paw_or_us = any_paw_or_us or rep["is_paw"] or rep["is_ultrasoft"]
             max_req_wfc = max(max_req_wfc, float(rep["wfc_cutoff_ry"]))
             max_req_rho = max(max_req_rho, float(rep["rho_cutoff_ry"]))
+            f_chan_by_el[el_k] = bool(rep.get("has_f_channel", False))
+            f_chan_by_el[_strip_element_symbol(key)] = bool(rep.get("has_f_channel", False))
             if rep["z_valence"] > 0.0:
                 z_by_el[el_k] = float(rep["z_valence"])
                 z_by_el[_strip_element_symbol(key)] = float(rep["z_valence"])
@@ -2354,15 +2540,32 @@ def preflight_qe_gipaw_calculation(
     total_electrons: float | None = None
     min_occ_bands: int | None = None
     rec_nbnd: int | None = None
+    empty_f_elements = {"Cs", "Ba", "La", "Ce", "Pr", "Ac", "Th"}
+    n_empty_f_bands = sum(
+        7
+        for s in structure.sites
+        if f_chan_by_el.get(s.element, False) and s.element in empty_f_elements
+    )
     if z_by_el and all(s.element in z_by_el for s in structure.sites):
         total_electrons = float(sum(z_by_el[s.element] for s in structure.sites))
         min_occ_bands = int(math.ceil(0.5 * total_electrons))
-        rec_nbnd = int(max(math.ceil(0.60 * total_electrons), min_occ_bands + max(4, len(structure.sites) // 2)))
+        rec_nbnd = int(
+            max(
+                math.ceil(0.60 * total_electrons),
+                min_occ_bands + n_empty_f_bands + max(4, len(structure.sites) // 2),
+            )
+        )
         if nbnd is not None:
             if int(nbnd) < min_occ_bands:
                 errors.append(
                     f"nbnd_below_occupied_electrons: `nbnd = {int(nbnd)}` cannot hold `{total_electrons:.1f}` valence electrons "
                     f"(minimum `{min_occ_bands}`, recommended `{rec_nbnd}`)."
+                )
+            elif n_empty_f_bands > 0 and int(nbnd) < min_occ_bands + n_empty_f_bands + 4:
+                warnings.append(
+                    f"nbnd_cuts_empty_f_resonance_manifold: `nbnd = {int(nbnd)}` cuts inside or right at the "
+                    f"`{n_empty_f_bands}` flat empty `f`-channel bands above `{min_occ_bands}` occupied bands, "
+                    f"causing Davidson subspace stalling and charge sloshing; increase `nbnd >= {rec_nbnd}` and prefer `mixing_mode = 'TF'`."
                 )
             elif nspin_i == 2 and int(nbnd) < min_occ_bands + 3:
                 warnings.append(
@@ -4639,4 +4842,789 @@ def audit_abinitio_consistency(
         "material": material.name,
         "all_passed": all_ok,
         "checks": checks,
+    }
+
+
+# ============================================================================
+# 8. QE-GIPAW Input Exporter, `pw.out` Parser, Magnetic `.mcif` Importer,
+#    and Neutral-Cell Lattice Point-Dipole / Shell-Resolved Hyperfine Tools
+# ============================================================================
+
+# Nuclear magneton over Planck constant in [MHz / T] (CODATA 2018: mu_N / h = 7.6225932291 MHz/T)
+_MU_N_OVER_H_MHZ_PER_T: float = 5.0507837461e-27 / (_H_PLANCK_JS * 1.0e6)
+
+
+def export_qe_gipaw_input(
+    prefix: str,
+    *,
+    job: Literal["efg", "hyperfine", "nmr", "g_tensor"] = "efg",
+    tmp_dir: str = "./tmp/",
+    pw_input_text: str | None = None,
+    species_order: Sequence[str] | None = None,
+    isotope_overrides: Mapping[str, str] | None = None,
+    quadrupole_barn_overrides: Mapping[str, float] | None = None,
+    spline_ps: bool = False,
+    verbosity: str = "high",
+    hfi_output_unit: str = "MHz",
+    core_relax_method: int | None = None,
+    q_gipaw: float | None = None,
+) -> str:
+    """
+    Generates a ready-to-run `&INPUTGIPAW` file for `gipaw.x`, automatically preserving the exact
+    `1..ntyp` `ATOMIC_SPECIES` ordering of `pw.in` — including split magnetic sublattice tags
+    (`Ni1, Ni2, Ni3, Ni4`, `Fe1, Fe2`, etc.) — so `q_efg(i)` (in `10^-2 barn = fm^2`, `qe-gipaw`'s
+    native convention) and `hfi_nuclear_g_factor(i)` (`gamma_n / (mu_N / h)`) are never mis-indexed.
+    """
+    sp_tags: List[Tuple[str, str]] = []
+    if species_order is not None:
+        for tag in species_order:
+            sp_tags.append((str(tag).strip(), _strip_element_symbol(tag)))
+    elif pw_input_text is not None:
+        lines = str(pw_input_text).splitlines()
+        in_sp = False
+        for ln in lines:
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            up = s_ln.upper()
+            if up.startswith("ATOMIC_SPECIES"):
+                in_sp = True
+                continue
+            if in_sp:
+                if up.startswith(("ATOMIC_POSITIONS", "CELL_PARAMETERS", "K_POINTS", "HUBBARD", "OCCUPATIONS", "&")):
+                    break
+                toks = s_ln.split()
+                if len(toks) >= 3:
+                    sp_tags.append((toks[0], _strip_element_symbol(toks[0])))
+
+    job_low = str(job).strip().lower()
+    if job_low not in ("efg", "hyperfine", "nmr", "g_tensor"):
+        raise ValueError(f"Unsupported gipaw job {job!r}; expected 'efg', 'hyperfine', 'nmr', or 'g_tensor'.")
+    if job_low in ("efg", "hyperfine") and not sp_tags:
+        raise ValueError("Provide `pw_input_text` or `species_order` when exporting `efg` or `hyperfine` gipaw.in.")
+
+    iso_map = {str(k): str(v) for k, v in (isotope_overrides or {}).items()}
+    q_over = {str(k): float(v) for k, v in (quadrupole_barn_overrides or {}).items()}
+
+    td = str(tmp_dir)
+    if td and not td.endswith("/"):
+        td += "/"
+
+    body_lines = [
+        "&INPUTGIPAW",
+        f"  job = '{job_low}'",
+        f"  prefix = '{str(prefix)}'",
+        f"  tmp_dir = '{td}'",
+        f"  verbosity = '{str(verbosity)}'",
+        f"  spline_ps = {'.true.' if spline_ps else '.false.'}",
+    ]
+    if q_gipaw is not None:
+        body_lines.append(f"  q_gipaw = {float(q_gipaw):.6f}")
+    if core_relax_method is not None:
+        body_lines.append(f"  core_relax_method = {int(core_relax_method)}")
+
+    if job_low == "efg":
+        for idx, (tag, elem) in enumerate(sp_tags, 1):
+            iso_key = iso_map.get(tag, iso_map.get(elem, elem))
+            iso_obj = default_nmr_isotope_for_element(iso_key)
+            q_barn = q_over.get(tag, q_over.get(elem, q_over.get(iso_obj.symbol, iso_obj.quadrupole_barn)))
+            # qe-gipaw expects q_efg(i) in units of 10^-30 m^2 = 10^-2 barn = fm^2!
+            body_lines.append(f"  q_efg({idx}) = {100.0 * float(q_barn):.6f}")
+    elif job_low == "hyperfine":
+        body_lines.append(f"  hfi_output_unit = '{str(hfi_output_unit)}'")
+        for idx, (tag, elem) in enumerate(sp_tags, 1):
+            iso_key = iso_map.get(tag, iso_map.get(elem, elem))
+            iso_obj = default_nmr_isotope_for_element(iso_key)
+            g_nuc = float(iso_obj.gamma_MHz_per_T) / _MU_N_OVER_H_MHZ_PER_T
+            body_lines.append(f"  hfi_nuclear_g_factor({idx}) = {g_nuc:.8f}")
+
+    body_lines.append("/")
+    return "\n".join(body_lines) + "\n"
+
+
+def parse_qe_pw_output(
+    pw_out_text_or_path: str | pathlib.Path,
+    *,
+    base_structure: CrystalStructure | None = None,
+) -> Dict[str, Any]:
+    """
+    Deterministically parses a Quantum ESPRESSO `pw.x` standard output (`scf` or `relax`) for:
+      - SCF convergence status, iteration count, final accuracy `[Ry]`, total energy `[Ry]`,
+      - Single Fermi energy `fermi_energy_eV` or `two_fermi_energies_eV = (ef_up, ef_dw)`,
+      - Cell `total_magnetization_muB_cell`, `absolute_magnetization_muB_cell`, and per-atom
+        PAW-sphere magnetic moments `site_moments_muB` (`{1-based_atom_index: moment_muB}`),
+      - `HUBBARD` on-site `3d`/`4f` occupation & magnetic-moment summaries `hubbard_occupations`,
+      - Charge-density health (`last_negative_rho`),
+      - BFGS geometry optimization status (`bfgs_converged`, `n_bfgs_steps`, `total_force_ry_bohr`,
+        and — when `base_structure` is supplied — `relaxed_structure` and `max_displacement_angstrom`).
+    """
+    txt = _read_text_or_path(pw_out_text_or_path)
+
+    m_conv = re.search(r"convergence has been achieved in\s+(\d+)\s+iterations", txt)
+    scf_converged = m_conv is not None
+    scf_iters = int(m_conv.group(1)) if m_conv else len(re.findall(r"iteration #\s*\d+", txt))
+
+    energies = [float(x) for x in re.findall(r"!\s+total energy\s+=\s+([+-]?[0-9.]+)\s+Ry", txt)]
+    if not energies:
+        energies = [float(x) for x in re.findall(r"total energy\s+=\s+([+-]?[0-9.]+)\s+Ry", txt)]
+    accs = [float(x) for x in re.findall(r"estimated scf accuracy\s+<\s+([0-9.Ee+-]+)\s+Ry", txt)]
+
+    efs = [float(x) for x in re.findall(r"the Fermi energy is\s+([+-]?[0-9.]+)\s+ev", txt, flags=re.IGNORECASE)]
+    two_efs = re.findall(
+        r"the spin up/dw Fermi energies are\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)\s+ev",
+        txt,
+        flags=re.IGNORECASE,
+    )
+
+    tot_mags = [float(x) for x in re.findall(r"total magnetization\s*=\s*([+-]?[0-9.]+)\s*Bohr", txt)]
+    abs_mags = [float(x) for x in re.findall(r"absolute magnetization\s*=\s*([+-]?[0-9.]+)\s*Bohr", txt)]
+    forces = [float(x) for x in re.findall(r"Total force\s*=\s*([0-9.Ee+-]+)", txt)]
+    neg_rhos = re.findall(r"negative rho \(up, down\):\s*([0-9.Ee+-]+)\s+([0-9.Ee+-]+)", txt)
+    nk_m = re.search(r"number of k points=\s*(\d+)", txt)
+
+    # Parse last atomic sphere magnetic moment block (`atom:   i    charge: ...    magn: ...`)
+    site_moments: Dict[int, float] = {}
+    for m_at in re.finditer(
+        r"atom:\s*(\d+)\s+charge:\s*([+-]?[0-9.]+)\s+magn:\s*([+-]?[0-9.]+)",
+        txt,
+    ):
+        site_moments[int(m_at.group(1))] = float(m_at.group(3))
+
+    # Parse last HUBBARD atomic occupation matrices (`atom  i   Tr[ns(na)] = ...` or spin 1 / spin 2)
+    hubbard_occ: Dict[int, Dict[str, Any]] = {}
+    for m_hub in re.finditer(
+        r"atom\s+(\d+)\s+Tr\[ns\(na\)\]\s*\(up,\s*down,\s*total\)\s*=\s*([+-]?[0-9.]+)\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)",
+        txt,
+    ):
+        at_id = int(m_hub.group(1))
+        n_up, n_dn, n_tot = float(m_hub.group(2)), float(m_hub.group(3)), float(m_hub.group(4))
+        hubbard_occ[at_id] = {
+            "n_up": n_up,
+            "n_down": n_dn,
+            "total_occ": n_tot,
+            "moment_muB": n_up - n_dn,
+        }
+    for m_hub_nm in re.finditer(
+        r"atom\s+(\d+)\s+Tr\[ns\(na\)\]\s*=\s*([+-]?[0-9.]+)",
+        txt,
+    ):
+        at_id = int(m_hub_nm.group(1))
+        if at_id not in hubbard_occ:
+            hubbard_occ[at_id] = {"total_occ": float(m_hub_nm.group(2)), "moment_muB": 0.0}
+
+    bfgs_conv = ("bfgs converged" in txt.lower()) or ("End of BFGS Geometry Optimization" in txt)
+    n_bfgs = len(re.findall(r"number of bfgs steps\s*=", txt))
+
+    relaxed_struct: CrystalStructure | None = None
+    max_disp_ang: float | None = None
+    if base_structure is not None:
+        pos_blocks = list(
+            re.finditer(
+                r"ATOMIC_POSITIONS\s*\(\s*(crystal|angstrom)\s*\)\s*\n((?:\s*[A-Za-z]{1,2}\d*\s+[+-]?[0-9.]+\s+[+-]?[0-9.]+\s+[+-]?[0-9.]+.*\n)+)",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+        if pos_blocks:
+            unit_kind = pos_blocks[-1].group(1).strip().lower()
+            raw_rows = pos_blocks[-1].group(2).strip().splitlines()
+            if len(raw_rows) == len(base_structure.sites):
+                lat = base_structure.lattice_vectors_angstrom.copy()
+                inv_lat = np.linalg.inv(lat)
+                new_sites: List[CrystalSite] = []
+                max_d = 0.0
+                for s_old, r_ln in zip(base_structure.sites, raw_rows):
+                    tks = r_ln.split()
+                    vec = np.array([float(tks[1]), float(tks[2]), float(tks[3])], dtype=np.float64)
+                    if unit_kind == "crystal":
+                        fc_new = vec
+                        cart_new = fc_new @ lat
+                    else:
+                        cart_new = vec
+                        fc_new = cart_new @ inv_lat
+                    df = (fc_new - np.asarray(s_old.frac_coords, dtype=np.float64))
+                    df -= np.round(df)
+                    d_ang = float(np.linalg.norm(df @ lat))
+                    max_d = max(max_d, d_ang)
+                    new_sites.append(
+                        CrystalSite(
+                            index=s_old.index,
+                            label=s_old.label,
+                            element=s_old.element,
+                            frac_coords=(float(fc_new[0]), float(fc_new[1]), float(fc_new[2])),
+                            cart_coords_angstrom=(float(cart_new[0]), float(cart_new[1]), float(cart_new[2])),
+                            is_magnetic=s_old.is_magnetic,
+                            spin_s=s_old.spin_s,
+                            local_frame_so3=s_old.local_frame_so3,
+                        )
+                    )
+                relaxed_struct = CrystalStructure(lat, new_sites, formula=base_structure.formula)
+                max_disp_ang = max_d
+        elif bfgs_conv:
+            relaxed_struct = base_structure
+            max_disp_ang = 0.0
+
+    return {
+        "scf_converged": bool(scf_converged),
+        "scf_iterations": int(scf_iters),
+        "final_scf_accuracy_ry": accs[-1] if accs else None,
+        "total_energy_ry": energies[-1] if energies else None,
+        "fermi_energy_eV": efs[-1] if efs else None,
+        "two_fermi_energies_eV": (float(two_efs[-1][0]), float(two_efs[-1][1])) if two_efs else None,
+        "n_irreducible_kpoints": int(nk_m.group(1)) if nk_m else None,
+        "total_magnetization_muB_cell": tot_mags[-1] if tot_mags else None,
+        "absolute_magnetization_muB_cell": abs_mags[-1] if abs_mags else None,
+        "site_moments_muB": site_moments,
+        "hubbard_occupations": hubbard_occ,
+        "last_negative_rho": (float(neg_rhos[-1][0]), float(neg_rhos[-1][1])) if neg_rhos else (0.0, 0.0),
+        "bfgs_converged": bool(bfgs_conv),
+        "n_bfgs_steps": int(n_bfgs),
+        "initial_total_force_ry_bohr": forces[0] if forces else None,
+        "total_force_ry_bohr": forces[-1] if forces else None,
+        "relaxed_structure": relaxed_struct,
+        "max_displacement_angstrom": max_disp_ang,
+    }
+
+
+def _parse_mcif_symop_xyzt(op_str: str) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Parses a 4-component Shubnikov magnetic space-group symmetry operation such as
+    `'-x+1/2, y, -z+1/2, -1'` (or 3-component `'-x, y, -z'` -> `theta = +1.0`) into
+    `(W_3x3, t_3, theta_time_reversal)`.
+    """
+    parts = [p.strip() for p in str(op_str).split(",")]
+    if len(parts) == 4:
+        xyz_part = ",".join(parts[:3])
+        th_val = float(parts[3].replace(" ", ""))
+        theta = -1.0 if th_val < 0.0 else 1.0
+    elif len(parts) == 3:
+        xyz_part = ",".join(parts)
+        theta = 1.0
+    else:
+        raise ValueError(f"Magnetic CIF operation must have 3 or 4 comma-separated fields, got {op_str!r}.")
+    w_mat, t_vec = _parse_cif_symop_xyz(xyz_part)
+    return w_mat, t_vec, theta
+
+
+def parse_mcif_magnetic_structure(
+    text_or_path: str | pathlib.Path,
+    *,
+    default_spin_s: float = 0.5,
+    symprec_angstrom: float = 1.0e-3,
+) -> Dict[str, Any]:
+    r"""
+    Pure-NumPy magnetic `.mcif` (`magn_CIF` / Bilbao / ISODISTORT) importer expanding Shubnikov
+    magnetic space-group operations (`_space_group_symop_magn_operation.xyz` composed with
+    `_space_group_symop_magn_centering.xyz`) onto both fractional atomic positions and axial-vector
+    magnetic moments `_atom_site_moment.crystalaxis_x/y/z` [`\mu_B`]:
+
+        x' = (W x + t) mod 1,
+        m_cart' = theta * det(R_cart) * R_cart @ m_cart,
+        m_cryst' = theta * det(W) * D_cell @ W @ D_cell^{-1} @ m_cryst,
+
+    where `D_cell = diag(a, b, c)` and `m_cart = sum_{alpha=1}^3 m_{cryst, alpha} (a_alpha / |a_alpha|)`.
+    """
+    txt = _read_text_or_path(text_or_path)
+
+    clean_lines: List[str] = []
+    for raw_ln in txt.splitlines():
+        in_sq = False
+        in_dq = False
+        cut = len(raw_ln)
+        for ch_i, ch in enumerate(raw_ln):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                cut = ch_i
+                break
+        s_ln = raw_ln[:cut].strip()
+        if s_ln:
+            clean_lines.append(s_ln)
+
+    scalars: Dict[str, str] = {}
+    loops: List[Tuple[List[str], List[List[str]]]] = []
+    i = 0
+    n_ln = len(clean_lines)
+    while i < n_ln:
+        ln = clean_lines[i]
+        if ln.lower().startswith("data_"):
+            i += 1
+            continue
+        if ln.lower() == "loop_":
+            i += 1
+            headers: List[str] = []
+            while i < n_ln and clean_lines[i].startswith("_"):
+                headers.append(clean_lines[i].split()[0].lower())
+                i += 1
+            n_cols = len(headers)
+            row_tokens: List[str] = []
+            while i < n_ln:
+                cur = clean_lines[i]
+                if cur.lower() == "loop_" or cur.lower().startswith("data_") or cur.startswith("_"):
+                    break
+                if cur.startswith(";"):
+                    buf = [cur[1:]]
+                    i += 1
+                    while i < n_ln and not clean_lines[i].startswith(";"):
+                        buf.append(clean_lines[i])
+                        i += 1
+                    row_tokens.append("\n".join(buf).strip())
+                    i += 1
+                    continue
+                row_tokens.extend(_tokenize_cif_line(cur))
+                i += 1
+            rows: List[List[str]] = []
+            if n_cols > 0:
+                for r_start in range(0, (len(row_tokens) // n_cols) * n_cols, n_cols):
+                    rows.append(row_tokens[r_start : r_start + n_cols])
+            loops.append((headers, rows))
+            continue
+        if ln.startswith("_"):
+            toks = _tokenize_cif_line(ln)
+            key = toks[0].lower()
+            if len(toks) >= 2:
+                scalars[key] = toks[1]
+                i += 1
+            elif i + 1 < n_ln and not clean_lines[i + 1].startswith(("_", "loop_")):
+                t_next = _tokenize_cif_line(clean_lines[i + 1])
+                if t_next:
+                    scalars[key] = t_next[0]
+                i += 2
+            else:
+                i += 1
+            continue
+        i += 1
+
+    a_len = _parse_cif_float(scalars["_cell_length_a"])
+    b_len = _parse_cif_float(scalars["_cell_length_b"])
+    c_len = _parse_cif_float(scalars["_cell_length_c"])
+    alpha_deg = _parse_cif_float(scalars.get("_cell_angle_alpha", "90"))
+    beta_deg = _parse_cif_float(scalars.get("_cell_angle_beta", "90"))
+    gamma_deg = _parse_cif_float(scalars.get("_cell_angle_gamma", "90"))
+    lat = _cell_lengths_angles_to_vectors_angstrom(a_len, b_len, c_len, alpha_deg, beta_deg, gamma_deg)
+    d_cell = np.diag([a_len, b_len, c_len])
+    d_cell_inv = np.diag([1.0 / a_len, 1.0 / b_len, 1.0 / c_len])
+    # Columns of e_axes are unit crystal vectors a_1/|a_1|, a_2/|a_2|, a_3/|a_3|
+    e_axes = lat.T @ d_cell_inv
+
+    op_strings: List[str] = []
+    cent_strings: List[str] = []
+    atom_hdrs: List[str] = []
+    atom_rows: List[List[str]] = []
+    mom_hdrs: List[str] = []
+    mom_rows: List[List[str]] = []
+
+    for hdrs, rws in loops:
+        for op_tag in (
+            "_space_group_symop_magn_operation.xyz",
+            "_space_group_symop.magn_operation_xyz",
+            "_space_group_symop_magn_operation_xyz",
+            "_space_group_symop_operation_xyz",
+            "_symmetry_equiv_pos_as_xyz",
+        ):
+            if op_tag in hdrs:
+                idx_c = hdrs.index(op_tag)
+                op_strings.extend(r[idx_c] for r in rws)
+                break
+        for c_tag in (
+            "_space_group_symop_magn_centering.xyz",
+            "_space_group_symop.magn_centering_xyz",
+            "_space_group_symop_magn_centering_xyz",
+        ):
+            if c_tag in hdrs:
+                idx_c = hdrs.index(c_tag)
+                cent_strings.extend(r[idx_c] for r in rws)
+                break
+        if ("_atom_site_fract_x" in hdrs or "_atom_site.fract_x" in hdrs) and not atom_rows:
+            atom_hdrs, atom_rows = hdrs, rws
+        if (
+            "_atom_site_moment.crystalaxis_x" in hdrs
+            or "_atom_site_moment_crystalaxis_x" in hdrs
+        ) and not mom_rows:
+            mom_hdrs, mom_rows = hdrs, rws
+
+    if not op_strings:
+        op_strings = ["x, y, z, +1"]
+    if not cent_strings:
+        cent_strings = ["x, y, z, +1"]
+
+    parsed_ops = [_parse_mcif_symop_xyzt(s) for s in op_strings]
+    parsed_cents = [_parse_mcif_symop_xyzt(s) for s in cent_strings]
+    full_ops: List[Tuple[np.ndarray, np.ndarray, float]] = []
+    for w_c, t_c, th_c in parsed_cents:
+        for w_o, t_o, th_o in parsed_ops:
+            w_tot = w_c @ w_o
+            t_tot = (w_c @ t_o + t_c) % 1.0
+            full_ops.append((w_tot, t_tot, th_c * th_o))
+
+    def _col(hdr_list: List[str], *candidates: str) -> int:
+        for c_name in candidates:
+            if c_name in hdr_list:
+                return hdr_list.index(c_name)
+        return -1
+
+    if not atom_rows:
+        raise ValueError("mCIF file contains no `_atom_site_fract_x/y/z` loop.")
+
+    i_lbl = _col(atom_hdrs, "_atom_site_label", "_atom_site.label")
+    i_sym = _col(atom_hdrs, "_atom_site_type_symbol", "_atom_site.type_symbol")
+    i_fx = _col(atom_hdrs, "_atom_site_fract_x", "_atom_site.fract_x")
+    i_fy = _col(atom_hdrs, "_atom_site_fract_y", "_atom_site.fract_y")
+    i_fz = _col(atom_hdrs, "_atom_site_fract_z", "_atom_site.fract_z")
+    if min(i_lbl, i_fx, i_fy, i_fz) < 0:
+        raise ValueError("mCIF `_atom_site` loop is missing label or fractional coordinate columns.")
+
+    asym_moments: Dict[str, np.ndarray] = {}
+    if mom_rows:
+        im_l = _col(mom_hdrs, "_atom_site_moment.label", "_atom_site_moment_label")
+        im_x = _col(mom_hdrs, "_atom_site_moment.crystalaxis_x", "_atom_site_moment_crystalaxis_x")
+        im_y = _col(mom_hdrs, "_atom_site_moment.crystalaxis_y", "_atom_site_moment_crystalaxis_y")
+        im_z = _col(mom_hdrs, "_atom_site_moment.crystalaxis_z", "_atom_site_moment_crystalaxis_z")
+        if min(im_l, im_x, im_y, im_z) >= 0:
+            for r in mom_rows:
+                asym_moments[r[im_l]] = np.array(
+                    [_parse_cif_float(r[im_x]), _parse_cif_float(r[im_y]), _parse_cif_float(r[im_z])],
+                    dtype=np.float64,
+                )
+
+    expanded_sites: List[CrystalSite] = []
+    moments_cryst_list: List[np.ndarray] = []
+    moments_cart_list: List[np.ndarray] = []
+    wyckoff_labels: List[str] = []
+    max_sym_moment_inconsistency = 0.0
+
+    for r in atom_rows:
+        lbl = r[i_lbl]
+        elem = _strip_element_symbol(r[i_sym] if i_sym >= 0 else lbl)
+        f0 = np.array(
+            [_parse_cif_float(r[i_fx]), _parse_cif_float(r[i_fy]), _parse_cif_float(r[i_fz])],
+            dtype=np.float64,
+        ) % 1.0
+        m0_cryst = asym_moments.get(lbl, np.zeros(3, dtype=np.float64))
+        has_mag = (lbl in asym_moments) or (float(np.linalg.norm(m0_cryst)) > 1.0e-12)
+
+        orbit_pos: List[np.ndarray] = []
+        orbit_m_acc: List[List[np.ndarray]] = []
+        for w_mat, t_vec, th_sgn in full_ops:
+            f_new = (w_mat @ f0 + t_vec) % 1.0
+            f_new = np.where(np.abs(f_new - 1.0) < 1.0e-9, 0.0, f_new)
+            det_w = float(np.linalg.det(w_mat))
+            det_sgn = -1.0 if det_w < 0.0 else 1.0
+            m_new_cryst = (th_sgn * det_sgn) * (d_cell @ w_mat @ d_cell_inv @ m0_cryst)
+
+            matched_k = -1
+            for k_ex, f_ex in enumerate(orbit_pos):
+                df = f_new - f_ex
+                df -= np.round(df)
+                if float(np.linalg.norm(df @ lat)) <= float(symprec_angstrom):
+                    matched_k = k_ex
+                    break
+            if matched_k < 0:
+                orbit_pos.append(f_new)
+                orbit_m_acc.append([m_new_cryst])
+            else:
+                orbit_m_acc[matched_k].append(m_new_cryst)
+
+        for f_pt, m_samples in zip(orbit_pos, orbit_m_acc):
+            m_avg_cryst = np.mean(np.stack(m_samples, axis=0), axis=0)
+            for ms in m_samples:
+                max_sym_moment_inconsistency = max(
+                    max_sym_moment_inconsistency,
+                    float(np.linalg.norm(ms - m_avg_cryst)),
+                )
+            m_cart = e_axes @ m_avg_cryst
+            c_pt = f_pt @ lat
+            idx_cur = len(expanded_sites)
+            expanded_sites.append(
+                CrystalSite(
+                    index=idx_cur,
+                    label=lbl,
+                    element=elem,
+                    frac_coords=(float(f_pt[0]), float(f_pt[1]), float(f_pt[2])),
+                    cart_coords_angstrom=(float(c_pt[0]), float(c_pt[1]), float(c_pt[2])),
+                    is_magnetic=bool(has_mag),
+                    spin_s=float(default_spin_s),
+                )
+            )
+            moments_cryst_list.append(m_avg_cryst)
+            moments_cart_list.append(m_cart)
+            wyckoff_labels.append(lbl)
+
+    m_cryst_arr = np.asarray(moments_cryst_list, dtype=np.float64)
+    m_cart_arr = np.asarray(moments_cart_list, dtype=np.float64)
+    net_m_cart = np.sum(m_cart_arr, axis=0) if m_cart_arr.size > 0 else np.zeros(3, dtype=np.float64)
+    msg_name = (
+        scalars.get("_space_group_magn.name_bns")
+        or scalars.get("_space_group_magn_name_bns")
+        or scalars.get("_space_group_name_h-m_alt")
+        or "P1"
+    )
+    struct = CrystalStructure(lat, expanded_sites, formula=msg_name)
+
+    return {
+        "magnetic_space_group": msg_name,
+        "structure": struct,
+        "site_moments_crystalaxis_muB": m_cryst_arr,
+        "site_moments_cart_muB": m_cart_arr,
+        "wyckoff_labels": wyckoff_labels,
+        "net_moment_cart_muB": net_m_cart,
+        "is_antiferromagnetic_compensated": bool(float(np.linalg.norm(net_m_cart)) <= 1.0e-6),
+        "max_symmetry_moment_inconsistency_muB": max_sym_moment_inconsistency,
+        "num_magnetic_symops": len(full_ops),
+    }
+
+
+def compute_lattice_point_dipole_field(
+    structure: CrystalStructure,
+    site_moments_cart_muB: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    target_site_indices: Sequence[int] | None = None,
+    target_cart_positions_angstrom: Sequence[Sequence[float]] | np.ndarray | None = None,
+    cutoff_radius_angstrom: float = 80.0,
+    summation_mode: Literal["magnetic_cell", "spherical_site"] = "magnetic_cell",
+    verify_half_cutoff: bool = True,
+) -> Dict[str, Any]:
+    r"""
+    Evaluates the classical magnetic point-dipole internal field (`[T]`, prefactor
+    `(\mu_0 / 4 \pi) \mu_B / \AA^3 = 0.92740100783 T \AA^3 / \mu_B`) at nuclear probe sites:
+
+        B_{dip}(r) = \sum_{R, j} (0.92740100783 / |d|^3) [3 (m_j . \hat{d}) \hat{d} - m_j],
+        d = r - (r_j + R),  |d| > 10^{-6} \AA.
+
+    Two deterministic cutoff modes (`summation_mode`) are supported:
+      - `"magnetic_cell"` (default): includes **intact magnetic unit cells** whose magnetic centroid
+        `R + r_{mag,center}` lies within `|(R + r_{mag,center}) - r_{target}| <= cutoff_radius_angstrom`
+        around each target site. Keeping whole magnetic cells intact preserves zero net dipole moment
+        per cell in compensated antiferromagnets / SDW supercells (eliminating broken-cell surface
+        dipole boundary artifacts).
+      - `"spherical_site"`: includes every individual magnetic dipole satisfying
+        `|r_{target} - (r_j + R)| <= cutoff_radius_angstrom` inside an exact Euclidean sphere
+        centered on `r_{target}` (preserving exact `O(3)` point-group and Shubnikov anti-translation
+        symmetries at any finite `R_{cut}`, and corresponding to a spherical Lorentz cavity for
+        ferromagnets).
+
+    Also evaluates `R_{cut} / 2` when `verify_half_cutoff=True` to certify spatial convergence
+    `max_half_cutoff_diff_T`.
+    """
+    mode = str(summation_mode).strip().lower()
+    if mode not in ("magnetic_cell", "spherical_site"):
+        raise ValueError(
+            f"summation_mode must be 'magnetic_cell' or 'spherical_site', got {summation_mode!r}."
+        )
+    m_arr = np.asarray(site_moments_cart_muB, dtype=np.float64).reshape(len(structure.sites), 3)
+    r_cut = float(cutoff_radius_angstrom)
+    if r_cut <= 0.0:
+        raise ValueError(f"cutoff_radius_angstrom must be positive, got {r_cut}.")
+
+    if target_cart_positions_angstrom is not None:
+        targets = np.asarray(target_cart_positions_angstrom, dtype=np.float64).reshape(-1, 3)
+        t_indices = list(range(targets.shape[0]))
+    else:
+        t_indices = (
+            [int(i) for i in target_site_indices]
+            if target_site_indices is not None
+            else list(range(len(structure.sites)))
+        )
+        targets = np.array(
+            [structure.sites[idx].cart_coords_angstrom for idx in t_indices],
+            dtype=np.float64,
+        ).reshape(-1, 3)
+
+    active_mag = [
+        (np.asarray(structure.sites[j].cart_coords_angstrom, dtype=np.float64), m_arr[j])
+        for j in range(len(structure.sites))
+        if float(np.linalg.norm(m_arr[j])) > 1.0e-14
+    ]
+    if not active_mag or targets.shape[0] == 0:
+        zeros = np.zeros_like(targets)
+        return {
+            "target_site_indices": t_indices,
+            "summation_mode": mode,
+            "dipole_fields_cart_T": zeros,
+            "dipole_field_magnitudes_T": np.zeros(targets.shape[0], dtype=np.float64),
+            "cutoff_radius_angstrom": r_cut,
+            "num_cells_summed": 0,
+            "half_cutoff_fields_cart_T": zeros if verify_half_cutoff else None,
+            "max_half_cutoff_diff_T": 0.0,
+        }
+
+    src_pos = np.array([p for p, _ in active_mag], dtype=np.float64)  # (M, 3)
+    src_mom = np.array([m for _, m in active_mag], dtype=np.float64)  # (M, 3)
+    mag_centroid = np.mean(src_pos, axis=0)
+
+    if mode == "magnetic_cell":
+        max_offset = float(np.max(np.linalg.norm(targets - mag_centroid[None, :], axis=1)))
+    else:
+        pair_offsets = targets[:, None, :] - src_pos[None, :, :]
+        max_offset = float(np.max(np.linalg.norm(pair_offsets.reshape(-1, 3), axis=1)))
+
+    lat = structure.lattice_vectors_angstrom
+    inv_lat = np.linalg.inv(lat)
+    col_norms = np.linalg.norm(inv_lat, axis=0)
+    r_box = r_cut + max_offset + 1.0e-6
+    n1_max = max(1, int(math.ceil(r_box * float(col_norms[0]))))
+    n2_max = max(1, int(math.ceil(r_box * float(col_norms[1]))))
+    n3_max = max(1, int(math.ceil(r_box * float(col_norms[2]))))
+
+    g1 = np.arange(-n1_max, n1_max + 1, dtype=np.float64)
+    g2 = np.arange(-n2_max, n2_max + 1, dtype=np.float64)
+    g3 = np.arange(-n3_max, n3_max + 1, dtype=np.float64)
+    nn = np.stack(np.meshgrid(g1, g2, g3, indexing="ij"), axis=-1).reshape(-1, 3)
+    r_vecs = nn @ lat
+    # Coarse pre-filter around target centroid so outer empty corners of the box are skipped
+    t_center = np.mean(targets, axis=0)
+    t_spread = float(np.max(np.linalg.norm(targets - t_center[None, :], axis=1)))
+    src_spread = float(np.max(np.linalg.norm(src_pos - mag_centroid[None, :], axis=1)))
+    coarse_lim = r_cut + t_spread + (0.0 if mode == "magnetic_cell" else src_spread) + 1.0e-6
+    coarse_mask = np.linalg.norm((r_vecs + mag_centroid[None, :]) - t_center[None, :], axis=1) <= coarse_lim
+    r_candidates = r_vecs[coarse_mask]
+
+    def _evaluate_for_radius(rad_ang: float) -> Tuple[np.ndarray, int]:
+        rad2 = (rad_ang + 1.0e-9) ** 2
+        out_b = np.zeros((targets.shape[0], 3), dtype=np.float64)
+        cells_t0 = 0
+        c_step = 1024
+        for t_i in range(targets.shape[0]):
+            t_vec = targets[t_i]
+            if mode == "magnetic_cell":
+                c_diff = (r_candidates + mag_centroid[None, :]) - t_vec[None, :]
+                c_sel = r_candidates[np.einsum("ij,ij->i", c_diff, c_diff) <= rad2]
+                if t_i == 0:
+                    cells_t0 = int(c_sel.shape[0])
+                for c0 in range(0, c_sel.shape[0], c_step):
+                    sh = c_sel[c0 : c0 + c_step]
+                    pos_cm = (sh[:, None, :] + src_pos[None, :, :]).reshape(-1, 3)
+                    mom_cm = np.broadcast_to(
+                        src_mom[None, :, :], (sh.shape[0], src_mom.shape[0], 3)
+                    ).reshape(-1, 3)
+                    d_vec = t_vec[None, :] - pos_cm
+                    r2 = np.einsum("ij,ij->i", d_vec, d_vec)
+                    valid = r2 > 1.0e-12
+                    if not np.any(valid):
+                        continue
+                    dv = d_vec[valid]
+                    mv = mom_cm[valid]
+                    r2v = r2[valid]
+                    inv_r3 = 1.0 / (r2v * np.sqrt(r2v))
+                    mdotd = np.einsum("ij,ij->i", mv, dv)
+                    term = (3.0 * (mdotd / r2v)[:, None] * dv - mv) * inv_r3[:, None]
+                    out_b[t_i] += DIPOLE_T_ANG3_PER_MUB * np.sum(term, axis=0)
+            else:
+                if t_i == 0:
+                    c_diff0 = (r_candidates + mag_centroid[None, :]) - t_vec[None, :]
+                    cells_t0 = int(np.sum(np.einsum("ij,ij->i", c_diff0, c_diff0) <= rad2))
+                for c0 in range(0, r_candidates.shape[0], c_step):
+                    sh = r_candidates[c0 : c0 + c_step]
+                    pos_cm = (sh[:, None, :] + src_pos[None, :, :]).reshape(-1, 3)
+                    mom_cm = np.broadcast_to(
+                        src_mom[None, :, :], (sh.shape[0], src_mom.shape[0], 3)
+                    ).reshape(-1, 3)
+                    d_vec = t_vec[None, :] - pos_cm
+                    r2 = np.einsum("ij,ij->i", d_vec, d_vec)
+                    valid = (r2 > 1.0e-12) & (r2 <= rad2)
+                    if not np.any(valid):
+                        continue
+                    dv = d_vec[valid]
+                    mv = mom_cm[valid]
+                    r2v = r2[valid]
+                    inv_r3 = 1.0 / (r2v * np.sqrt(r2v))
+                    mdotd = np.einsum("ij,ij->i", mv, dv)
+                    term = (3.0 * (mdotd / r2v)[:, None] * dv - mv) * inv_r3[:, None]
+                    out_b[t_i] += DIPOLE_T_ANG3_PER_MUB * np.sum(term, axis=0)
+        return out_b, cells_t0
+
+    b_full, n_cells_t0 = _evaluate_for_radius(r_cut)
+    max_half_diff = 0.0
+    b_half: np.ndarray | None = None
+    if verify_half_cutoff:
+        b_half, _ = _evaluate_for_radius(0.5 * r_cut)
+        max_half_diff = float(np.max(np.linalg.norm(b_full - b_half, axis=1)))
+
+    return {
+        "target_site_indices": t_indices,
+        "summation_mode": mode,
+        "dipole_fields_cart_T": b_full,
+        "dipole_field_magnitudes_T": np.linalg.norm(b_full, axis=1),
+        "cutoff_radius_angstrom": r_cut,
+        "num_cells_summed": int(n_cells_t0),
+        "half_cutoff_fields_cart_T": b_half,
+        "max_half_cutoff_diff_T": max_half_diff,
+    }
+
+
+def decompose_two_pathway_hyperfine_tensors(
+    b_total_parallel_T: np.ndarray | Sequence[Sequence[float]],
+    b_total_antiparallel_T: np.ndarray | Sequence[Sequence[float]],
+    *,
+    b_fc_iso_parallel_T: float | None = None,
+    b_fc_iso_antiparallel_T: float | None = None,
+    moment_pathway_1_muB: float = 1.0,
+    moment_pathway_2_muB: float = 1.0,
+    dipole_tensor_pathway_1_T_per_muB: np.ndarray | Sequence[Sequence[float]] | None = None,
+    dipole_tensor_pathway_2_T_per_muB: np.ndarray | Sequence[Sequence[float]] | None = None,
+) -> Dict[str, Any]:
+    r"""
+    Separates a nuclear probe's transferred hyperfine coupling tensor `A` [`T / \mu_B`] cleanly into
+    two distinct magnetic neighbor pathways (e.g. Pathway 1 = same-layer `N_1` nearest neighbors vs
+    Pathway 2 = inter-layer apical-bridged neighbor) from a pair of collinear magnetic DFT+GIPAW
+    configurations `(++ parallel, +- antiparallel)` with identical local orbital moments:
+
+        B^{(++)} = B_1 + B_2,   B^{(+-)} = B_1 - B_2
+        => A_1 = (B^{(++)} + B^{(+-)}) / (2 m_1),   A_2 = (B^{(++)} - B^{(+-)}) / (2 m_2),
+
+    and subtracts optional classical Lorentz point-dipole tensors `A_{dip, k}` to isolate pure
+    covalent pseudo-dipolar anisotropy `A_{cov,aniso, k} = (A_{tot, k} - A_{iso, k} I_3) - A_{dip, k}`.
+    """
+    m1 = float(moment_pathway_1_muB)
+    m2 = float(moment_pathway_2_muB)
+    if abs(m1) <= 1.0e-12 or abs(m2) <= 1.0e-12:
+        raise ValueError("moment_pathway_1_muB and moment_pathway_2_muB must be non-zero.")
+
+    b_pp = np.asarray(b_total_parallel_T, dtype=np.float64).reshape(3, 3)
+    b_pm = np.asarray(b_total_antiparallel_T, dtype=np.float64).reshape(3, 3)
+    b1 = 0.5 * (b_pp + b_pm)
+    b2 = 0.5 * (b_pp - b_pm)
+    a1_tot = b1 / m1
+    a2_tot = b2 / m2
+
+    if b_fc_iso_parallel_T is not None and b_fc_iso_antiparallel_T is not None:
+        a1_iso = 0.5 * (float(b_fc_iso_parallel_T) + float(b_fc_iso_antiparallel_T)) / m1
+        a2_iso = 0.5 * (float(b_fc_iso_parallel_T) - float(b_fc_iso_antiparallel_T)) / m2
+    else:
+        a1_iso = float(np.trace(a1_tot) / 3.0)
+        a2_iso = float(np.trace(a2_tot) / 3.0)
+
+    dip1 = (
+        np.asarray(dipole_tensor_pathway_1_T_per_muB, dtype=np.float64).reshape(3, 3)
+        if dipole_tensor_pathway_1_T_per_muB is not None
+        else np.zeros((3, 3), dtype=np.float64)
+    )
+    dip2 = (
+        np.asarray(dipole_tensor_pathway_2_T_per_muB, dtype=np.float64).reshape(3, 3)
+        if dipole_tensor_pathway_2_T_per_muB is not None
+        else np.zeros((3, 3), dtype=np.float64)
+    )
+
+    a1_cov = (a1_tot - a1_iso * np.eye(3)) - dip1
+    a2_cov = (a2_tot - a2_iso * np.eye(3)) - dip2
+
+    return {
+        "pathway_1": {
+            "moment_norm_muB": m1,
+            "B_field_tensor_T": b1,
+            "A_iso_T_per_muB": float(a1_iso),
+            "A_total_tensor_T_per_muB": a1_tot,
+            "A_dipole_tensor_T_per_muB": dip1,
+            "A_covalent_aniso_tensor_T_per_muB": a1_cov,
+        },
+        "pathway_2": {
+            "moment_norm_muB": m2,
+            "B_field_tensor_T": b2,
+            "A_iso_T_per_muB": float(a2_iso),
+            "A_total_tensor_T_per_muB": a2_tot,
+            "A_dipole_tensor_T_per_muB": dip2,
+            "A_covalent_aniso_tensor_T_per_muB": a2_cov,
+        },
     }

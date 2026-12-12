@@ -975,6 +975,28 @@ class LocalSpinResonanceSystem:
         self.zfs_data: ZeroFieldSplittingData | None = zfs
         self.nu_Q_MHz = float(nu_Q_MHz) if nu_Q_MHz is not None else 0.0
         self.eta = float(eta)
+        if efg_rotation is not None:
+            r_efg = np.asarray(efg_rotation, dtype=np.float64).reshape(3, 3)
+            if float(np.max(np.abs(r_efg.T @ r_efg - np.eye(3)))) > 1.0e-8 or abs(
+                float(np.linalg.det(r_efg)) - 1.0
+            ) > 1.0e-8:
+                raise ValueError("efg_rotation must belong to SO(3) (R^T R = I, det R = +1).")
+            self.efg_rotation_so3 = r_efg.copy()
+        else:
+            self.efg_rotation_so3 = np.eye(3, dtype=np.float64)
+        if nu_Q_tensor_MHz is not None:
+            self.nu_Q_tensor_MHz: np.ndarray | None = np.asarray(nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3).copy()
+        elif nu_Q_MHz is not None:
+            q_diag = np.diag(
+                [
+                    -0.5 * self.nu_Q_MHz * (1.0 - self.eta),
+                    -0.5 * self.nu_Q_MHz * (1.0 + self.eta),
+                    self.nu_Q_MHz,
+                ]
+            ).astype(np.float64)
+            self.nu_Q_tensor_MHz = self.efg_rotation_so3 @ q_diag @ self.efg_rotation_so3.T
+        else:
+            self.nu_Q_tensor_MHz = None
         if zfs is not None:
             zfs_tensor_MHz = zfs.D_tensor_MHz
 
@@ -1150,6 +1172,7 @@ class LocalSpinResonanceSystem:
         temperature_K: float = 4.2,
         coil_direction: Sequence[float] | None = None,
         min_freq_MHz: float = 1.0e-3,
+        frequency_exponent: float = 0.0,
     ) -> List[Dict[str, float]]:
         """
         Diagonalizes `H(B_ext, B_int)` and returns all resonance transitions `(a -> b)` with
@@ -1243,6 +1266,8 @@ class LocalSpinResonanceSystem:
                         0.5 * (pops[a] - pops[b]) * (ms0_weights[a] - ms0_weights[b]) * msq
                     )
                     intens = abs(contrast)
+                if abs(float(frequency_exponent)) > 1.0e-15:
+                    intens = float(intens) * (df ** float(frequency_exponent))
                 out.append(
                     {
                         "level_low": float(a),
@@ -1267,9 +1292,11 @@ class LocalSpinResonanceSystem:
         b_ext_magnitude_T: float | None = None,
         fwhm_MHz: float = 0.15,
         lineshape: str = "lorentzian",
+        empirical_kernel: Mapping[str, Any] | None = None,
         population_mode: str | None = None,
         temperature_K: float = 4.2,
         coil_direction: Sequence[float] | None = None,
+        frequency_exponent: float = 0.0,
     ) -> Dict[str, Any]:
         """
         Simulates a frequency-swept `NMR`, `NQR`, `ESR`, or `ODMR` spectrum over `freqs_MHz`
@@ -1308,6 +1335,12 @@ class LocalSpinResonanceSystem:
             )
 
         all_lines: List[Dict[str, float]] = []
+        kern_offsets: np.ndarray | None = None
+        kern_values: np.ndarray | None = None
+        if empirical_kernel is not None:
+            kern_offsets = np.asarray(empirical_kernel["offset_freqs_MHz"], dtype=np.float64).reshape(-1)
+            kern_values = np.asarray(empirical_kernel["kernel_density_per_MHz"], dtype=np.float64).reshape(-1)
+
         for wt, be_v, bi_v in configs:
             lines = self.transitions(
                 b_ext_T=be_v,
@@ -1315,6 +1348,7 @@ class LocalSpinResonanceSystem:
                 population_mode=population_mode,
                 temperature_K=temperature_K,
                 coil_direction=coil_direction if powder_orientations <= 1 else None,
+                frequency_exponent=frequency_exponent,
             )
             if len(configs) == 1:
                 all_lines = lines
@@ -1323,7 +1357,9 @@ class LocalSpinResonanceSystem:
                 amp = wt * ln["intensity"]
                 c_amp = wt * ln["odmr_pl_contrast"]
                 df = f_grid - f0
-                if ls == "gaussian":
+                if kern_offsets is not None and kern_values is not None:
+                    prof = np.interp(df, kern_offsets, kern_values, left=0.0, right=0.0)
+                elif ls == "gaussian":
                     prof = np.exp(-0.5 * (df / sigma_g) ** 2) / (
                         sigma_g * math.sqrt(2.0 * math.pi)
                     )
@@ -1355,6 +1391,7 @@ class LocalSpinResonanceSystem:
         fwhm_T: float = 0.01,
         population_mode: str | None = None,
         temperature_K: float = 4.2,
+        p1_over_T1: float | None = None,
     ) -> Dict[str, Any]:
         """
         Simulates a field-swept CW-`ESR` or field-swept `NMR` spectrum at fixed irradiation
@@ -1454,7 +1491,21 @@ class LocalSpinResonanceSystem:
                         if amp_ab <= 1.0e-15:
                             continue
 
-                        eff_weight = wt * amp_ab / slope
+                        sat_factor = 1.0
+                        if p1_over_T1 is not None and float(p1_over_T1) > 0.0:
+                            rel_ab = self.spin_lattice_relaxation_modes(
+                                b_ext_T=b_res * u_dir,
+                                b_int_T=bi_vec,
+                                level_low=a,
+                                level_high=b,
+                            )
+                            rem = sum(
+                                float(m["weight"]) * math.exp(-float(m["rate_multiplier"]) * float(p1_over_T1))
+                                for m in rel_ab["modes"]
+                            )
+                            sat_factor = max(0.0, 1.0 - rem)
+
+                        eff_weight = wt * amp_ab * sat_factor / slope
                         if dirs.shape[0] == 1:
                             resonances.append(
                                 {
@@ -2267,12 +2318,24 @@ class NMRProbe:
         K_aniso: float = 0.0,
         knight_shift_tensor: np.ndarray | None = None,
         efg_rotation: np.ndarray | None = None,
+        gamma_MHz_per_T_override: float | None = None,
+        axis_labels: Tuple[str, str, str] = ("x", "y", "z"),
     ) -> None:
         self.isotope = get_nuclear_isotope(isotope)
+        self.axis_labels: Tuple[str, str, str] = (
+            str(axis_labels[0]),
+            str(axis_labels[1]),
+            str(axis_labels[2]),
+        )
+        gam_val = (
+            float(gamma_MHz_per_T_override)
+            if gamma_MHz_per_T_override is not None
+            else self.isotope.gamma_MHz_per_T
+        )
         self.system = LocalSpinResonanceSystem(
             self.isotope.spin,
             mode="nmr",
-            gamma_MHz_per_T=self.isotope.gamma_MHz_per_T,
+            gamma_MHz_per_T=gam_val,
             knight_shift_tensor=knight_shift_tensor,
             K_iso=K_iso,
             K_ax=K_ax,
@@ -2281,6 +2344,211 @@ class NMRProbe:
             eta=eta,
             nu_Q_tensor_MHz=nu_Q_tensor_MHz,
             efg_rotation=efg_rotation,
+        )
+
+    @classmethod
+    def from_efg(
+        cls,
+        efg_or_v_tensor: Any,
+        isotope: str | None = None,
+        *,
+        unit: str = "hartree_au",
+        quadrupole_barn_override: float | None = None,
+        gamma_MHz_per_T_override: float | None = None,
+        rescale_to_obs_freq_MHz: float | None = None,
+        rescale_branch_index: int = -1,
+        K_iso: float = 0.0,
+        K_ax: float = 0.0,
+        K_aniso: float = 0.0,
+        knight_shift_tensor: np.ndarray | None = None,
+    ) -> "NMRProbe":
+        """
+        Constructs an `NMRProbe` directly from an `EFGSiteData` instance or a raw `3 x 3` EFG
+        tensor `V_{\\alpha\\beta}`, optionally rescaling the overall quadrupolar magnitude so a chosen
+        zero-field NQR transition branch (`rescale_branch_index=-1` for the highest-frequency
+        zero-field NQR peak, e.g. `nu_0 = nu_Q sqrt(1 + eta^2 / 3)` for `I = 3/2` or `3 nu_Q` for
+        `I = 7/2`) matches an experimentally observed paramagnetic reference frequency
+        `rescale_to_obs_freq_MHz` while preserving the exact ab-initio `eta` and `3 x 3` principal
+        orientation!
+        """
+        if hasattr(efg_or_v_tensor, "nu_Q_tensor_MHz") and hasattr(efg_or_v_tensor, "isotope"):
+            iso_sym = str(isotope if isotope is not None else efg_or_v_tensor.isotope)
+            nu_ten = np.asarray(efg_or_v_tensor.nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3).copy()
+            if quadrupole_barn_override is not None and abs(float(efg_or_v_tensor.quadrupole_barn)) > 0.0:
+                nu_ten *= float(quadrupole_barn_override) / float(efg_or_v_tensor.quadrupole_barn)
+        else:
+            if isotope is None:
+                raise ValueError("isotope must be specified when passing a raw 3x3 EFG tensor to NMRProbe.from_efg.")
+            from .abinitio import EFGSiteData
+
+            efg_obj = EFGSiteData.from_efg_tensor(
+                0,
+                isotope,
+                efg_or_v_tensor,
+                unit=unit,  # type: ignore[arg-type]
+                quadrupole_barn_override=quadrupole_barn_override,
+            )
+            iso_sym = efg_obj.isotope
+            nu_ten = efg_obj.nu_Q_tensor_MHz.copy()
+
+        if rescale_to_obs_freq_MHz is not None:
+            f_obs = float(rescale_to_obs_freq_MHz)
+            if f_obs <= 0.0:
+                raise ValueError(f"rescale_to_obs_freq_MHz must be positive, got {f_obs}.")
+            probe0 = cls(
+                iso_sym,
+                nu_Q_tensor_MHz=nu_ten,
+                gamma_MHz_per_T_override=gamma_MHz_per_T_override,
+            )
+            zf_trs = probe0.transitions(min_freq_MHz=1.0e-5)
+            # Deduplicate degenerate zero-field NQR branches
+            uniq_freqs: List[float] = []
+            for tr in sorted(zf_trs, key=lambda d: d["freq_MHz"]):
+                f_cur = float(tr["freq_MHz"])
+                if not uniq_freqs or abs(f_cur - uniq_freqs[-1]) > 1.0e-5:
+                    uniq_freqs.append(f_cur)
+            if not uniq_freqs:
+                raise ValueError("Cannot rescale zero EFG tensor to observed NQR frequency.")
+            f_ref = float(uniq_freqs[int(rescale_branch_index)])
+            nu_ten = nu_ten * (f_obs / f_ref)
+
+        return cls(
+            iso_sym,
+            nu_Q_tensor_MHz=nu_ten,
+            K_iso=K_iso,
+            K_ax=K_ax,
+            K_aniso=K_aniso,
+            knight_shift_tensor=knight_shift_tensor,
+            gamma_MHz_per_T_override=gamma_MHz_per_T_override,
+        )
+
+    def transitions(
+        self,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        coil_direction: Sequence[float] | None = None,
+        min_freq_MHz: float = 1.0e-3,
+        frequency_exponent: float = 0.0,
+        population_mode: str | None = None,
+        temperature_K: float = 4.2,
+    ) -> List[Dict[str, float]]:
+        """Exact `(2I + 1) x (2I + 1)` diagonalized NQR / NMR transition frequencies and intensities."""
+        return self.system.transitions(
+            b_ext_T=b_ext_T,
+            b_int_T=b_int_T,
+            population_mode=population_mode,
+            temperature_K=temperature_K,
+            coil_direction=coil_direction,
+            min_freq_MHz=min_freq_MHz,
+            frequency_exponent=frequency_exponent,
+        )
+
+    def frequency_spectrum(
+        self,
+        freqs_MHz: Sequence[float] | np.ndarray,
+        *,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        internal_field_distribution: Sequence[Tuple[float, Sequence[float]]] | None = None,
+        powder_orientations: int = 0,
+        b_ext_magnitude_T: float | None = None,
+        fwhm_MHz: float = 0.15,
+        lineshape: str = "lorentzian",
+        empirical_kernel: Mapping[str, Any] | None = None,
+        coil_direction: Sequence[float] | None = None,
+        frequency_exponent: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Frequency-swept NQR or NMR spectrum over `freqs_MHz`."""
+        return self.system.frequency_spectrum(
+            freqs_MHz,
+            b_ext_T=b_ext_T,
+            b_int_T=b_int_T,
+            internal_field_distribution=internal_field_distribution,
+            powder_orientations=powder_orientations,
+            b_ext_magnitude_T=b_ext_magnitude_T,
+            fwhm_MHz=fwhm_MHz,
+            lineshape=lineshape,
+            empirical_kernel=empirical_kernel,
+            coil_direction=coil_direction,
+            frequency_exponent=frequency_exponent,
+        )
+
+    def field_swept_spectrum(
+        self,
+        freq_MHz: float,
+        fields_T: Sequence[float] | np.ndarray,
+        *,
+        direction: Sequence[float] = (0.0, 0.0, 1.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        powder_orientations: int = 0,
+        fwhm_T: float = 0.01,
+        p1_over_T1: float | None = None,
+    ) -> Dict[str, Any]:
+        """Field-swept NMR spectrum at fixed irradiation frequency `freq_MHz`."""
+        return self.system.field_swept_spectrum(
+            freq_MHz,
+            fields_T,
+            direction=direction,
+            b_int_T=b_int_T,
+            powder_orientations=powder_orientations,
+            fwhm_T=fwhm_T,
+            p1_over_T1=p1_over_T1,
+        )
+
+    def relaxation_modes(
+        self,
+        *,
+        b_ext_T: Sequence[float] = (0.0, 0.0, 0.0),
+        b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+        level_low: int | None = None,
+        level_high: int | None = None,
+        target_freq_MHz: float | None = None,
+    ) -> Dict[str, Any]:
+        """Exact Redfield magnetic-dipole `T_1` normal modes `sum_m w_m exp(-lambda_m t / T_1)`."""
+        return self.system.spin_lattice_relaxation_modes(
+            b_ext_T=b_ext_T,
+            b_int_T=b_int_T,
+            level_low=level_low,
+            level_high=level_high,
+            target_freq_MHz=target_freq_MHz,
+        )
+
+    def canonicalize_efg(
+        self,
+        *,
+        axis_labels: Tuple[str, str, str] | None = None,
+    ) -> Dict[str, Any]:
+        """
+        Converts fixed-frame quadrupolar parameters `(nu_Q_MHz, eta)` (where `eta` may be negative
+        or exceed `1` during continuous sweeps/fits with fixed `(x, y, z)` axes) into the standard
+        canonical NQR Principal Axis System (`|V_ZZ| >= |V_YY| >= |V_XX|`, `eta_Q in [0, 1]`).
+        """
+        labels = axis_labels if axis_labels is not None else self.axis_labels
+        if self.system.nu_Q_tensor_MHz is not None and abs(self.system.nu_Q_MHz) <= 1.0e-15:
+            # Diagonalize full 3x3 nu_Q_tensor_MHz directly into canonical PAS
+            q_sym = 0.5 * (self.system.nu_Q_tensor_MHz + self.system.nu_Q_tensor_MHz.T)
+            q_sym = q_sym - (float(np.trace(q_sym)) / 3.0) * np.eye(3)
+            evals, evecs = np.linalg.eigh(q_sym)
+            ord_abs = np.argsort(np.abs(evals), kind="stable")
+            qx, qy, qz = float(evals[ord_abs[0]]), float(evals[ord_abs[1]]), float(evals[ord_abs[2]])
+            r_pas = evecs[:, ord_abs].copy()
+            if float(np.linalg.det(r_pas)) < 0.0:
+                r_pas[:, 0] *= -1.0
+            eta_c = 0.0 if abs(qz) <= 1.0e-15 else float(max(0.0, min(1.0, (qx - qy) / qz)))
+            return {
+                "nu_Q_MHz": abs(qz),
+                "nu_Q_signed_MHz": qz,
+                "eta_Q": eta_c,
+                "principal_values_MHz": (qx, qy, qz),
+                "R_pas_so3": r_pas,
+                "nu_Q_tensor_MHz": q_sym,
+            }
+        return canonicalize_quadrupole_frame(
+            self.system.nu_Q_MHz,
+            self.system.eta,
+            frame_so3=self.system.efg_rotation_so3,
+            axis_labels=labels,
         )
 
     def rotation_pattern(
@@ -2738,3 +3006,1093 @@ class ODMRProbe:
             source="literature",
             reference=ref_vb,
         )
+
+
+# ============================================================================
+# 5. Fixed-Frame Quadrupolar Canonicalization, NQR Internal-Field Fitting,
+#    Empirical Lineshape Kernels, and Distributed T_1 / Stretched T_2 Analysis
+# ============================================================================
+
+
+def canonicalize_quadrupole_frame(
+    nu_Q_MHz: float,
+    eta_fixed: float,
+    *,
+    frame_so3: np.ndarray | Sequence[Sequence[float]] | None = None,
+    axis_labels: Tuple[str, str, str] = ("x", "y", "z"),
+) -> Dict[str, Any]:
+    r"""
+    Maps a **fixed-frame** nuclear electric quadrupole parameterization `(nu_Q_MHz, eta_fixed)`
+    — where the analysis basis `frame_so3 = [e_x, e_y, e_z]` was kept fixed without sorting
+    `|V_zz| >= |V_yy| >= |V_xx|` and `eta_fixed = (V_xx - V_yy) / V_zz` was allowed to take **any
+    real value** in `(-inf, +inf)` (avoiding discontinuous eigenvector jumps across `eta = 0` or
+    `eta = +-1` during DFT sweeps and NQR fits!) — onto the standard canonical NQR Principal Axis
+    System (`|V_ZZ| >= |V_YY| >= |V_XX|`, `eta_Q in [0, 1]`, `det(R_pas) == +1`).
+
+    Exact algebraic invariance:
+      In the fixed frame `(e_x, e_y, e_z)`,
+        `H_Q / h = (nu_Q / 6) [3 I_z^2 - I(I+1) + eta_fixed (I_x^2 - I_y^2)]`
+      corresponds to the traceless diagonal tensor
+        `q_x = -(nu_Q / 2) (1 - eta_fixed)`, `q_y = -(nu_Q / 2) (1 + eta_fixed)`, `q_z = +nu_Q`,
+      satisfying `q_x + q_y + q_z == 0` and `(q_x - q_y) / q_z == eta_fixed` for all `eta_fixed in R`.
+      Permuting `(x, y, z) -> (X, Y, Z)` by `P in SO(3)` preserves `H_Q` (and `H_Q + H_Z(B)`)
+      identically to machine precision (`< 10^-14 MHz`), while transforming any field vector
+      `B_fixed` expressed in the fixed frame via `B_canonical_pas = P^T @ B_fixed`.
+    """
+    nu_q = float(nu_Q_MHz)
+    eta_f = float(eta_fixed)
+    if frame_so3 is None:
+        r_fix = np.eye(3, dtype=np.float64)
+    else:
+        r_fix = np.asarray(frame_so3, dtype=np.float64).reshape(3, 3)
+        if float(np.max(np.abs(r_fix.T @ r_fix - np.eye(3)))) > 1.0e-8 or abs(
+            float(np.linalg.det(r_fix)) - 1.0
+        ) > 1.0e-8:
+            raise ValueError("frame_so3 must belong to SO(3) (R^T R = I, det R = +1).")
+        r_fix = r_fix.copy()
+
+    labels = (str(axis_labels[0]), str(axis_labels[1]), str(axis_labels[2]))
+    q_fixed = np.array(
+        [
+            -0.5 * nu_q * (1.0 - eta_f),
+            -0.5 * nu_q * (1.0 + eta_f),
+            nu_q,
+        ],
+        dtype=np.float64,
+    )
+    q_ten_cryst = r_fix @ np.diag(q_fixed) @ r_fix.T
+
+    if abs(nu_q) <= 1.0e-15 and float(np.max(np.abs(q_fixed))) <= 1.0e-15:
+        return {
+            "input_nu_Q_MHz": nu_q,
+            "input_eta_fixed": eta_f,
+            "fixed_principal_values_MHz": (0.0, 0.0, 0.0),
+            "nu_Q_MHz": 0.0,
+            "nu_Q_signed_MHz": 0.0,
+            "eta_Q": 0.0,
+            "canonical_principal_values_MHz": (0.0, 0.0, 0.0),
+            "R_fixed_so3": r_fix,
+            "permutation_so3": np.eye(3, dtype=np.float64),
+            "R_pas_so3": r_fix.copy(),
+            "canonical_to_fixed_axis_map": {"V_xx": labels[0], "V_yy": labels[1], "V_zz": labels[2]},
+            "fixed_to_canonical_axis_map": {labels[0]: "V_xx", labels[1]: "V_yy", labels[2]: "V_zz"},
+            "axes_swapped_xy": False,
+            "principal_axis_reassigned_z": False,
+            "nu_Q_tensor_MHz": q_ten_cryst,
+        }
+
+    ord_abs = [int(i) for i in np.argsort(np.abs(q_fixed), kind="stable")]
+    ix, iy, iz = ord_abs[0], ord_abs[1], ord_abs[2]
+    p_mat = np.zeros((3, 3), dtype=np.float64)
+    p_mat[ix, 0] = 1.0
+    p_mat[iy, 1] = 1.0
+    p_mat[iz, 2] = 1.0
+    if float(np.linalg.det(p_mat)) < 0.0:
+        p_mat[:, 0] *= -1.0
+
+    qx, qy, qz = float(q_fixed[ix]), float(q_fixed[iy]), float(q_fixed[iz])
+    eta_can = 0.0 if abs(qz) <= 1.0e-15 else float(max(0.0, min(1.0, (qx - qy) / qz)))
+    r_pas = r_fix @ p_mat
+
+    can_to_fix = {"V_xx": labels[ix], "V_yy": labels[iy], "V_zz": labels[iz]}
+    fix_to_can = {labels[ix]: "V_xx", labels[iy]: "V_yy", labels[iz]: "V_zz"}
+
+    return {
+        "input_nu_Q_MHz": nu_q,
+        "input_eta_fixed": eta_f,
+        "fixed_principal_values_MHz": (float(q_fixed[0]), float(q_fixed[1]), float(q_fixed[2])),
+        "nu_Q_MHz": abs(qz),
+        "nu_Q_signed_MHz": qz,
+        "eta_Q": eta_can,
+        "canonical_principal_values_MHz": (qx, qy, qz),
+        "R_fixed_so3": r_fix,
+        "permutation_so3": p_mat,
+        "R_pas_so3": r_pas,
+        "canonical_to_fixed_axis_map": can_to_fix,
+        "fixed_to_canonical_axis_map": fix_to_can,
+        "axes_swapped_xy": bool(ix != 0 or iy != 1),
+        "principal_axis_reassigned_z": bool(iz != 2),
+        "nu_Q_tensor_MHz": q_ten_cryst,
+    }
+
+
+def extract_empirical_lineshape_kernel(
+    freqs_MHz: Sequence[float] | np.ndarray,
+    signal: Sequence[float] | np.ndarray,
+    *,
+    peak_window_MHz: Tuple[float, float] | None = None,
+    baseline_windows_MHz: Sequence[Tuple[float, float]] | None = None,
+    baseline_half_offset_MHz: Tuple[float, float] | None = None,
+    width_stretch: float = 1.0,
+    grid_step_MHz: float = 0.001,
+    clip_negative: bool = True,
+) -> Dict[str, Any]:
+    """
+    Extracts an area-normalized (`integral == 1.0`) empirical paramagnetic NQR/NMR lineshape kernel
+    `K(Delta f)` centered at `Delta f = 0` from an observed reference frequency sweep `(freqs_MHz, signal)`.
+
+    Steps:
+      1. Restricts to `peak_window_MHz` (if provided) and locates the peak center `f_peak_MHz` by a
+         3-point parabolic vertex refinement around the discrete maximum.
+      2. Estimates the background baseline as the median over `baseline_windows_MHz` (or symmetric
+         flank windows `[f_peak +- hi, f_peak +- lo]` when `baseline_half_offset_MHz=(lo, hi)` is given).
+      3. Subtracts the baseline, optionally clips negative wing noise (`clip_negative=True`), applies
+         horizontal width stretching `Delta f -> width_stretch * Delta f`, and resamples onto a uniform
+         offset grid of spacing `grid_step_MHz` normalized to unit area.
+    """
+    f_arr = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(signal, dtype=np.float64).reshape(-1)
+    if f_arr.size != y_arr.size or f_arr.size < 5:
+        raise ValueError("freqs_MHz and signal must have matching length >= 5.")
+    if float(width_stretch) <= 0.0 or float(grid_step_MHz) <= 0.0:
+        raise ValueError("width_stretch and grid_step_MHz must be strictly positive.")
+
+    order = np.argsort(f_arr)
+    f_arr = f_arr[order]
+    y_arr = y_arr[order]
+
+    if peak_window_MHz is not None:
+        lo_p, hi_p = float(peak_window_MHz[0]), float(peak_window_MHz[1])
+        mask_p = (f_arr >= lo_p) & (f_arr <= hi_p)
+        if int(np.sum(mask_p)) < 3:
+            raise ValueError(f"Fewer than 3 points fall inside peak_window_MHz={peak_window_MHz}.")
+        f_win = f_arr[mask_p]
+        y_win = y_arr[mask_p]
+    else:
+        f_win = f_arr
+        y_win = y_arr
+
+    i_max = int(np.argmax(y_win))
+    if 0 < i_max < (f_win.size - 1):
+        # Quadratic Lagrange vertex interpolation through (i_max - 1, i_max, i_max + 1)
+        x0, x1, x2 = float(f_win[i_max - 1]), float(f_win[i_max]), float(f_win[i_max + 1])
+        y0, y1, y2 = float(y_win[i_max - 1]), float(y_win[i_max]), float(y_win[i_max + 1])
+        denom = (x0 - x1) * (x0 - x2) * (x1 - x2)
+        a_quad = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / denom if abs(denom) > 1e-18 else 0.0
+        b_quad = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / denom if abs(denom) > 1e-18 else 0.0
+        if a_quad < -1.0e-15:
+            f_peak = -b_quad / (2.0 * a_quad)
+            f_peak = max(x0, min(x2, f_peak))
+        else:
+            f_peak = x1
+    else:
+        f_peak = float(f_win[i_max])
+
+    baseline = 0.0
+    if baseline_windows_MHz is not None and len(baseline_windows_MHz) > 0:
+        b_mask = np.zeros_like(f_arr, dtype=bool)
+        for bw_lo, bw_hi in baseline_windows_MHz:
+            b_mask |= (f_arr >= float(bw_lo)) & (f_arr <= float(bw_hi))
+        if np.any(b_mask):
+            baseline = float(np.median(y_arr[b_mask]))
+    elif baseline_half_offset_MHz is not None:
+        d_lo, d_hi = float(baseline_half_offset_MHz[0]), float(baseline_half_offset_MHz[1])
+        df_abs = np.abs(f_arr - f_peak)
+        b_mask = (df_abs >= d_lo) & (df_abs <= d_hi)
+        if np.any(b_mask):
+            baseline = float(np.median(y_arr[b_mask]))
+
+    y_sub = y_win - baseline
+    if clip_negative:
+        y_sub = np.maximum(0.0, y_sub)
+
+    stretch = float(width_stretch)
+    df_stretched = (f_win - f_peak) * stretch
+    step = float(grid_step_MHz)
+    half_span = max(abs(float(df_stretched[0])), abs(float(df_stretched[-1])))
+    n_half = max(4, int(math.ceil(half_span / step)))
+    offset_grid = np.arange(-n_half, n_half + 1, dtype=np.float64) * step
+    k_vals = np.interp(offset_grid, df_stretched, y_sub, left=0.0, right=0.0)
+    area = float(np.sum(k_vals) * step)
+    if area <= 1.0e-15:
+        raise ValueError("Empirical lineshape kernel has zero positive area after baseline subtraction.")
+    k_vals = k_vals / area
+
+    return {
+        "peak_center_MHz": float(f_peak),
+        "baseline_subtracted": float(baseline),
+        "width_stretch": stretch,
+        "grid_step_MHz": step,
+        "offset_freqs_MHz": offset_grid,
+        "kernel_density_per_MHz": k_vals,
+    }
+
+
+def fit_spectrum_scale_and_baseline(
+    freqs_MHz: Sequence[float] | np.ndarray,
+    observed_signal: Sequence[float] | np.ndarray,
+    model_signal: Sequence[float] | np.ndarray,
+    *,
+    fit_window_MHz: Tuple[float, float] | None = None,
+    baseline_order: int = 0,
+    weights: Sequence[float] | np.ndarray | None = None,
+) -> Dict[str, Any]:
+    """
+    Fits an overall amplitude `scale` and polynomial background `sum_{k=0}^{baseline_order} c_k u^k`
+    (`u = (f - f_mid) / half_width`) to match `model_signal` against `observed_signal` within
+    `fit_window_MHz` via exact weighted linear least squares.
+
+    Reports both raw residual RMS (`rms_raw`), flat-baseline RMS (`flat_line_rms`), model peak
+    height above baseline (`model_peak_height`), and peak-normalized RMS (`rms_over_peak_height`).
+    """
+    f_arr = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
+    y_obs = np.asarray(observed_signal, dtype=np.float64).reshape(-1)
+    y_mod = np.asarray(model_signal, dtype=np.float64).reshape(-1)
+    if not (f_arr.size == y_obs.size == y_mod.size) or f_arr.size < 3:
+        raise ValueError("freqs_MHz, observed_signal, and model_signal must have matching length >= 3.")
+    b_ord = int(baseline_order)
+    if b_ord < -1 or b_ord > 4:
+        raise ValueError("baseline_order must be in [-1, 4] (-1 disables baseline offset).")
+
+    if fit_window_MHz is not None:
+        mask = (f_arr >= float(fit_window_MHz[0])) & (f_arr <= float(fit_window_MHz[1]))
+    else:
+        mask = np.ones_like(f_arr, dtype=bool)
+    if int(np.sum(mask)) < max(3, b_ord + 2):
+        raise ValueError("Insufficient points inside fit_window_MHz for linear scale+baseline fit.")
+
+    fw = f_arr[mask]
+    yw = y_obs[mask]
+    mw = y_mod[mask]
+    if weights is not None:
+        ww = np.maximum(0.0, np.asarray(weights, dtype=np.float64).reshape(-1)[mask])
+    else:
+        ww = np.ones_like(fw)
+    w_sum = float(np.sum(ww))
+    if w_sum <= 1.0e-15:
+        raise ValueError("Total weight in fit_window_MHz must be positive.")
+    sw = np.sqrt(ww)
+
+    f_mid = 0.5 * float(fw[0] + fw[-1])
+    f_half = max(1.0e-9, 0.5 * float(fw[-1] - fw[0]))
+    u_win = (fw - f_mid) / f_half
+    u_all = (f_arr - f_mid) / f_half
+
+    cols_win = [mw] + [u_win ** k for k in range(b_ord + 1)]
+    cols_all = [y_mod] + [u_all ** k for k in range(b_ord + 1)]
+    design_win = np.column_stack(cols_win)
+    design_all = np.column_stack(cols_all)
+
+    coeffs, _, _, _ = np.linalg.lstsq(design_win * sw[:, None], yw * sw, rcond=None)
+    scale = float(coeffs[0])
+    base_coeffs = [float(c) for c in coeffs[1:]]
+
+    fitted_all = design_all @ coeffs
+    fitted_win = design_win @ coeffs
+    base_win = (design_win[:, 1:] @ coeffs[1:]) if b_ord >= 0 else np.zeros_like(fw)
+    resid_win = yw - fitted_win
+
+    rms_raw = math.sqrt(float(np.sum(ww * resid_win * resid_win)) / w_sum)
+    mean_yw = float(np.sum(ww * yw)) / w_sum
+    flat_rms = math.sqrt(float(np.sum(ww * (yw - mean_yw) ** 2)) / w_sum)
+    model_component_win = scale * mw
+    peak_height = float(np.max(model_component_win) - np.min(model_component_win))
+    if peak_height <= 1.0e-15:
+        peak_height = abs(float(np.max(np.abs(model_component_win))))
+    rms_norm = rms_raw / peak_height if peak_height > 1.0e-15 else float("inf")
+    r2 = 1.0 - (rms_raw * rms_raw) / (flat_rms * flat_rms) if flat_rms > 1.0e-15 else 0.0
+
+    return {
+        "scale": scale,
+        "baseline_coeffs": base_coeffs,
+        "fitted_signal": fitted_all,
+        "fitted_window_mask": mask,
+        "baseline_window_signal": base_win,
+        "rms_raw": rms_raw,
+        "flat_line_rms": flat_rms,
+        "model_peak_height": peak_height,
+        "rms_over_peak_height": rms_norm,
+        "r_squared": r2,
+    }
+
+
+def simulate_nqr_internal_field_spectrum(
+    freqs_MHz: Sequence[float] | np.ndarray,
+    *,
+    isotope: str | None = None,
+    spin: float | None = None,
+    gamma_MHz_per_T: float | None = None,
+    nu_Q_MHz: float = 0.0,
+    eta_fixed: float = 0.0,
+    nu_Q_tensor_MHz: np.ndarray | None = None,
+    efg_rotation: np.ndarray | None = None,
+    b_int_T: Sequence[float] = (0.0, 0.0, 0.0),
+    components: Sequence[Tuple[float, Sequence[float]]] | None = None,
+    field_spread_sigma: float = 0.0,
+    n_field_quadrature: int = 17,
+    eta_sigma: float = 0.0,
+    n_eta_quadrature: int = 11,
+    frequency_exponent: float = 0.0,
+    fwhm_MHz: float = 0.10,
+    lineshape: str = "lorentzian",
+    empirical_kernel: Mapping[str, Any] | None = None,
+    min_freq_MHz: float = 0.1,
+) -> Dict[str, Any]:
+    """
+    Simulates a zero-external-field NQR / internal-field NMR frequency spectrum across `freqs_MHz`
+    by exact `(2I + 1) x (2I + 1)` diagonalization of
+      `H / h = (nu_Q / 6) [3 I_z^2 - I(I + 1) + eta_fixed (I_x^2 - I_y^2)] - gamma B_int . I`
+    (or full Cartesian `nu_Q_tensor_MHz`), supporting:
+      - Unclamped fixed-frame `eta_fixed in (-inf, +inf)` (smooth across `eta = 0` without PAS axis swaps!),
+      - Multi-component internal-field mixtures `components = [(weight, B_int_vec_T), ...]`
+        (e.g. commensurate / incommensurate SDW sublattices or zero-field + magnetic-half mixtures),
+      - Gaussian fractional internal-field amplitude spread `(1 + field_spread_sigma * z) B_int` (`z ~ N(0, 1)`),
+      - Gaussian fixed-frame asymmetry distribution `eta_fixed + eta_sigma * z` (`z ~ N(0, 1)`),
+      - Powder RF pickup averaging `(1/3) (|<a|I_x|b>|^2 + |<a|I_y|b>|^2 + |<a|I_z|b>|^2) * f^{frequency_exponent}`,
+      - Broadening by Lorentzian, Gaussian, or an empirical lineshape kernel (`extract_empirical_lineshape_kernel`).
+    """
+    if isotope is not None:
+        iso_obj = get_nuclear_isotope(isotope)
+        s_val = float(iso_obj.spin if spin is None else spin)
+        g_val = float(iso_obj.gamma_MHz_per_T if gamma_MHz_per_T is None else gamma_MHz_per_T)
+    else:
+        if spin is None or gamma_MHz_per_T is None:
+            raise ValueError("Provide either `isotope` or both `spin` and `gamma_MHz_per_T`.")
+        s_val = float(spin)
+        g_val = float(gamma_MHz_per_T)
+
+    comp_list: List[Tuple[float, np.ndarray]] = (
+        [(float(w), np.asarray(bv, dtype=np.float64).reshape(3)) for w, bv in components]
+        if components is not None
+        else [(1.0, np.asarray(b_int_T, dtype=np.float64).reshape(3))]
+    )
+
+    # Gaussian quadrature nodes z ~ N(0, 1) on [-3, +3]
+    def _gauss_nodes_weights(sigma_val: float, n_pts: int) -> List[Tuple[float, float]]:
+        if abs(float(sigma_val)) <= 1.0e-12 or int(n_pts) <= 1:
+            return [(0.0, 1.0)]
+        n_q = max(3, int(n_pts))
+        z_grid = np.linspace(-3.0, 3.0, n_q, dtype=np.float64)
+        w_grid = np.exp(-0.5 * z_grid * z_grid)
+        w_grid /= float(np.sum(w_grid))
+        return [(float(z), float(w)) for z, w in zip(z_grid, w_grid)]
+
+    eta_quad = _gauss_nodes_weights(eta_sigma, n_eta_quadrature)
+    fld_quad = _gauss_nodes_weights(field_spread_sigma, n_field_quadrature)
+
+    f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
+    spec = np.zeros_like(f_grid, dtype=np.float64)
+    f_lo_stick = float(np.min(f_grid)) - 2.5
+    f_hi_stick = float(np.max(f_grid)) + 2.5
+
+    # Fast stick-binning + FFT/discrete convolution when an empirical kernel or dense ensemble is used
+    sticks_f: List[float] = []
+    sticks_w: List[float] = []
+
+    for z_eta, w_eta in eta_quad:
+        eta_cur = float(eta_fixed) + float(eta_sigma) * z_eta
+        sys_cur = LocalSpinResonanceSystem(
+            s_val,
+            mode="nmr",
+            gamma_MHz_per_T=g_val,
+            nu_Q_MHz=nu_Q_MHz if nu_Q_tensor_MHz is None else None,
+            eta=eta_cur,
+            nu_Q_tensor_MHz=nu_Q_tensor_MHz,
+            efg_rotation=efg_rotation,
+        )
+        for comp_w, b_base in comp_list:
+            b_norm = float(np.linalg.norm(b_base))
+            cur_fld_quad = fld_quad if b_norm > 1.0e-12 else [(0.0, 1.0)]
+            for z_f, w_f in cur_fld_quad:
+                wt_tot = float(w_eta) * float(comp_w) * float(w_f)
+                if wt_tot <= 1.0e-15:
+                    continue
+                b_cur = (1.0 + float(field_spread_sigma) * z_f) * b_base
+                trs = sys_cur.transitions(
+                    b_int_T=b_cur,
+                    min_freq_MHz=min_freq_MHz,
+                    frequency_exponent=frequency_exponent,
+                )
+                for tr in trs:
+                    fc = tr["freq_MHz"]
+                    if f_lo_stick <= fc <= f_hi_stick:
+                        sticks_f.append(fc)
+                        sticks_w.append(wt_tot * tr["intensity"])
+
+    sf_arr = np.asarray(sticks_f, dtype=np.float64)
+    sw_arr = np.asarray(sticks_w, dtype=np.float64)
+
+    if empirical_kernel is not None:
+        k_off = np.asarray(empirical_kernel["offset_freqs_MHz"], dtype=np.float64).reshape(-1)
+        k_val = np.asarray(empirical_kernel["kernel_density_per_MHz"], dtype=np.float64).reshape(-1)
+        step = float(empirical_kernel.get("grid_step_MHz", k_off[1] - k_off[0]))
+        pad = max(abs(float(k_off[0])), abs(float(k_off[-1]))) + 10.0 * step
+        g_min = float(np.min(f_grid)) - pad
+        g_max = float(np.max(f_grid)) + pad
+        n_bins = max(16, int(math.ceil((g_max - g_min) / step)) + 1)
+        fine_f = g_min + np.arange(n_bins, dtype=np.float64) * step
+        stick_hist = np.zeros(n_bins, dtype=np.float64)
+        if sf_arr.size > 0:
+            pos = (sf_arr - g_min) / step
+            i0 = np.floor(pos).astype(np.int64)
+            frac = pos - i0
+            valid0 = (i0 >= 0) & (i0 < n_bins)
+            valid1 = (i0 + 1 >= 0) & (i0 + 1 < n_bins)
+            np.add.at(stick_hist, i0[valid0], sw_arr[valid0] * (1.0 - frac[valid0]))
+            np.add.at(stick_hist, (i0 + 1)[valid1], sw_arr[valid1] * frac[valid1])
+        # Convolve stick histogram with kernel (k_off centered around 0)
+        i_zero = int(np.argmin(np.abs(k_off)))
+        conv_full = np.convolve(stick_hist, k_val, mode="full")
+        conv_aligned = conv_full[i_zero : i_zero + n_bins]
+        spec = np.interp(f_grid, fine_f, conv_aligned, left=0.0, right=0.0)
+    else:
+        ls = str(lineshape).strip().lower()
+        hwhm = 0.5 * max(1.0e-9, float(fwhm_MHz))
+        sigma_g = max(1.0e-9, float(fwhm_MHz)) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+        if sf_arr.size > 0:
+            # Chunked vectorized evaluation to keep memory small even for 10,000+ sticks
+            chunk = 512
+            for start in range(0, sf_arr.size, chunk):
+                df_mat = f_grid[:, None] - sf_arr[None, start : start + chunk]
+                w_sub = sw_arr[start : start + chunk]
+                if ls == "gaussian":
+                    prof = np.exp(-0.5 * (df_mat / sigma_g) ** 2) / (
+                        sigma_g * math.sqrt(2.0 * math.pi)
+                    )
+                else:
+                    prof = (hwhm / math.pi) / (df_mat * df_mat + hwhm * hwhm)
+                spec += prof @ w_sub
+
+    return {
+        "freqs_MHz": f_grid,
+        "intensity": spec,
+        "stick_freqs_MHz": sf_arr,
+        "stick_weights": sw_arr,
+        "canonical_efg": canonicalize_quadrupole_frame(
+            nu_Q_MHz,
+            eta_fixed,
+            frame_so3=efg_rotation,
+        )
+        if nu_Q_tensor_MHz is None
+        else None,
+    }
+
+
+def _optimal_1d_injective_sq_error(obs_sorted: np.ndarray, pred_sorted: np.ndarray) -> Tuple[float, List[int]]:
+    """
+    Exact O(K * M) dynamic program minimizing `sum_{i=0}^{K-1} (obs_sorted[i] - pred_sorted[p_i])^2`
+    over strictly increasing indices `0 <= p_0 < p_1 < ... < p_{K-1} < M` (when `M >= K`), or
+    nearest-neighbor matching when `M < K`.
+    """
+    k_len = int(obs_sorted.size)
+    m_len = int(pred_sorted.size)
+    if m_len == 0:
+        return float("inf"), []
+    if m_len < k_len:
+        idxs = [int(np.argmin(np.abs(pred_sorted - f_o))) for f_o in obs_sorted]
+        err = float(np.sum((obs_sorted - pred_sorted[idxs]) ** 2))
+        return err, idxs
+
+    dp = np.full((k_len + 1, m_len + 1), np.inf, dtype=np.float64)
+    choice = np.zeros((k_len + 1, m_len + 1), dtype=np.int64)
+    dp[0, :] = 0.0
+    for i in range(1, k_len + 1):
+        f_i = float(obs_sorted[i - 1])
+        for j in range(i, m_len - (k_len - i) + 1):
+            skip_cost = dp[i, j - 1]
+            take_cost = dp[i - 1, j - 1] + (f_i - float(pred_sorted[j - 1])) ** 2
+            if take_cost <= skip_cost:
+                dp[i, j] = take_cost
+                choice[i, j] = 1
+            else:
+                dp[i, j] = skip_cost
+                choice[i, j] = 0
+
+    matched: List[int] = []
+    i_c, j_c = k_len, m_len
+    while i_c > 0 and j_c > 0:
+        if choice[i_c, j_c] == 1:
+            matched.append(j_c - 1)
+            i_c -= 1
+            j_c -= 1
+        else:
+            j_c -= 1
+    matched.reverse()
+    return float(dp[k_len, m_len]), matched
+
+
+def _nelder_mead_minimize(
+    fn: Any,
+    x0: np.ndarray,
+    step: np.ndarray,
+    *,
+    bounds_lo: np.ndarray,
+    bounds_hi: np.ndarray,
+    max_iter: int = 160,
+    tol: float = 1.0e-7,
+) -> Tuple[np.ndarray, float]:
+    """Deterministic pure-NumPy bounded Nelder-Mead simplex minimizer (zero `scipy` dependency)."""
+    n_dim = int(x0.size)
+    x_init = np.clip(np.asarray(x0, dtype=np.float64), bounds_lo, bounds_hi)
+    simplex = np.zeros((n_dim + 1, n_dim), dtype=np.float64)
+    simplex[0] = x_init
+    for k in range(n_dim):
+        xk = x_init.copy()
+        delta = float(step[k])
+        if xk[k] + delta <= bounds_hi[k]:
+            xk[k] += delta
+        else:
+            xk[k] = max(bounds_lo[k], xk[k] - delta)
+        simplex[k + 1] = np.clip(xk, bounds_lo, bounds_hi)
+
+    f_vals = np.array([float(fn(s)) for s in simplex], dtype=np.float64)
+    for _ in range(int(max_iter)):
+        order = np.argsort(f_vals)
+        simplex = simplex[order]
+        f_vals = f_vals[order]
+        if float(np.max(np.abs(f_vals - f_vals[0]))) <= tol and float(
+            np.max(np.abs(simplex[1:] - simplex[0]))
+        ) <= tol:
+            break
+        centroid = np.mean(simplex[:-1], axis=0)
+        xr = np.clip(centroid + (centroid - simplex[-1]), bounds_lo, bounds_hi)
+        fr = float(fn(xr))
+        if fr < f_vals[0]:
+            xe = np.clip(centroid + 2.0 * (xr - centroid), bounds_lo, bounds_hi)
+            fe = float(fn(xe))
+            if fe < fr:
+                simplex[-1], f_vals[-1] = xe, fe
+            else:
+                simplex[-1], f_vals[-1] = xr, fr
+        elif fr < f_vals[-2]:
+            simplex[-1], f_vals[-1] = xr, fr
+        else:
+            if fr < f_vals[-1]:
+                xc = np.clip(centroid + 0.5 * (xr - centroid), bounds_lo, bounds_hi)
+            else:
+                xc = np.clip(centroid + 0.5 * (simplex[-1] - centroid), bounds_lo, bounds_hi)
+            fc = float(fn(xc))
+            if fc < f_vals[-1]:
+                simplex[-1], f_vals[-1] = xc, fc
+            else:
+                for k in range(1, n_dim + 1):
+                    simplex[k] = np.clip(0.5 * (simplex[0] + simplex[k]), bounds_lo, bounds_hi)
+                    f_vals[k] = float(fn(simplex[k]))
+    best_i = int(np.argmin(f_vals))
+    return simplex[best_i].copy(), float(f_vals[best_i])
+
+
+def fit_nqr_internal_field(
+    observed_freqs_MHz: Sequence[float] | np.ndarray,
+    *,
+    isotope: str,
+    nu_Q_MHz: float = 0.0,
+    eta_fixed: float = 0.0,
+    nu_Q_tensor_MHz: np.ndarray | None = None,
+    efg_or_v_tensor: Any = None,
+    efg_unit: str = "hartree_au",
+    rescale_to_obs_freq_MHz: float | None = None,
+    gamma_MHz_per_T_override: float | None = None,
+    fixed_angles_deg: Tuple[float, float] | None = None,
+    fixed_direction: Sequence[float] | None = None,
+    field_bounds_T: Tuple[float, float] = (0.0, 5.0),
+    min_relative_intensity: float = 0.02,
+    min_freq_MHz: float | None = None,
+    enforce_distinct_transitions: bool = True,
+    n_angle_starts: int = 24,
+) -> Dict[str, Any]:
+    """
+    Inverts an internal hyperfine magnetic field `B_int` (`field_T` and polar/azimuthal angles
+    `(theta_deg, phi_deg)` in the EFG principal frame) from observed Zeeman-split NQR transition
+    frequencies `observed_freqs_MHz` in pure Python + NumPy (generalizing `NQR35Sim` to arbitrary
+    quadrupolar spin `I >= 1`).
+
+    Supports:
+      - Direct fixed-frame `(nu_Q_MHz, eta_fixed)` (`eta_fixed in R`), `nu_Q_tensor_MHz`, or an
+        `EFGSiteData` / raw `3 x 3` EFG tensor with optional `rescale_to_obs_freq_MHz` calibration.
+      - 1D field-magnitude fit when `fixed_angles_deg=(theta_deg, phi_deg)` (in EFG PAS) or
+        `fixed_direction=(ux, uy, uz)` (in crystal frame) is supplied, or full 3D `(B, theta, phi)`
+        inversion via deterministic spherical Fibonacci multi-start + Nelder-Mead simplex polish.
+    """
+    obs_arr = np.sort(np.asarray(observed_freqs_MHz, dtype=np.float64).reshape(-1))
+    if obs_arr.size < 1:
+        raise ValueError("observed_freqs_MHz must contain at least 1 observed NQR line.")
+
+    if efg_or_v_tensor is not None:
+        probe = NMRProbe.from_efg(
+            efg_or_v_tensor,
+            isotope,
+            unit=efg_unit,
+            rescale_to_obs_freq_MHz=rescale_to_obs_freq_MHz,
+            gamma_MHz_per_T_override=gamma_MHz_per_T_override,
+        )
+    else:
+        probe = NMRProbe(
+            isotope,
+            nu_Q_MHz=nu_Q_MHz,
+            eta=eta_fixed,
+            nu_Q_tensor_MHz=nu_Q_tensor_MHz,
+            gamma_MHz_per_T_override=gamma_MHz_per_T_override,
+        )
+
+    can_efg = probe.canonicalize_efg()
+    r_pas = np.asarray(can_efg["R_pas_so3"], dtype=np.float64).reshape(3, 3)
+    f_cut = float(min_freq_MHz) if min_freq_MHz is not None else max(0.05, 0.35 * float(obs_arr[0]))
+    b_lo, b_hi = max(0.0, float(field_bounds_T[0])), max(1.0e-4, float(field_bounds_T[1]))
+
+    def _dir_pas_to_cryst(th_rad: float, ph_rad: float) -> np.ndarray:
+        u_pas = np.array(
+            [
+                math.sin(th_rad) * math.cos(ph_rad),
+                math.sin(th_rad) * math.sin(ph_rad),
+                math.cos(th_rad),
+            ],
+            dtype=np.float64,
+        )
+        return r_pas @ u_pas
+
+    def _eval_b_cryst(b_cryst: np.ndarray) -> Tuple[float, List[Dict[str, float]], List[int]]:
+        trs = probe.transitions(b_int_T=b_cryst, min_freq_MHz=f_cut)
+        if not trs:
+            return 1.0e12, [], []
+        max_int = max(tr["intensity"] for tr in trs)
+        thr = float(min_relative_intensity) * max(max_int, 1.0e-15)
+        active = [tr for tr in trs if tr["intensity"] >= thr]
+        if not active:
+            active = trs
+        active.sort(key=lambda d: d["freq_MHz"])
+        pred_f = np.array([tr["freq_MHz"] for tr in active], dtype=np.float64)
+        if enforce_distinct_transitions:
+            sq_err, idxs = _optimal_1d_injective_sq_error(obs_arr, pred_f)
+        else:
+            idxs = [int(np.argmin(np.abs(pred_f - f_o))) for f_o in obs_arr]
+            sq_err = float(np.sum((obs_arr - pred_f[idxs]) ** 2))
+        return sq_err, active, idxs
+
+    # Rough field scale guess from observed splitting vs gyromagnetic ratio
+    gam_abs = max(1.0e-3, abs(probe.system.gamma_MHz_per_T))
+    split_span = max(0.02, float(obs_arr[-1] - obs_arr[0]))
+    b_guess0 = min(0.8 * b_hi, max(b_lo + 1.0e-3, 0.35 * split_span / gam_abs))
+
+    if fixed_direction is not None or fixed_angles_deg is not None:
+        if fixed_direction is not None:
+            u_c = np.asarray(fixed_direction, dtype=np.float64).reshape(3)
+            un = float(np.linalg.norm(u_c))
+            if un <= 1.0e-15:
+                raise ValueError("fixed_direction must be non-zero.")
+            u_cryst = u_c / un
+            u_pas_fixed = r_pas.T @ u_cryst
+            th_deg_out = math.degrees(math.acos(max(-1.0, min(1.0, float(u_pas_fixed[2])))))
+            ph_deg_out = math.degrees(math.atan2(float(u_pas_fixed[1]), float(u_pas_fixed[0]))) % 360.0
+        else:
+            assert fixed_angles_deg is not None
+            th_deg_out = float(fixed_angles_deg[0])
+            ph_deg_out = float(fixed_angles_deg[1])
+            u_cryst = _dir_pas_to_cryst(math.radians(th_deg_out), math.radians(ph_deg_out))
+
+        # Coarse 1D scan + golden-section refinement
+        b_grid = np.linspace(b_lo, min(b_hi, max(4.0 * b_guess0, 0.2)), 64)
+        errs = [_eval_b_cryst(float(b_v) * u_cryst)[0] for b_v in b_grid]
+        i_min = int(np.argmin(errs))
+        a_b = float(b_grid[max(0, i_min - 1)])
+        c_b = float(b_grid[min(b_grid.size - 1, i_min + 1)])
+        gr = 0.5 * (math.sqrt(5.0) - 1.0)
+        for _ in range(48):
+            x1 = c_b - gr * (c_b - a_b)
+            x2 = a_b + gr * (c_b - a_b)
+            if _eval_b_cryst(x1 * u_cryst)[0] < _eval_b_cryst(x2 * u_cryst)[0]:
+                c_b = x2
+            else:
+                a_b = x1
+        best_b = 0.5 * (a_b + c_b)
+        best_b_vec = best_b * u_cryst
+    else:
+        # 3D multi-start over octant/hemisphere directions (time-reversal symmetry H(-B) ~ H(+B))
+        dirs, _ = fibonacci_sphere_directions(max(8, int(n_angle_starts)))
+        b_seeds = [0.5 * b_guess0, b_guess0, min(b_hi, 1.8 * b_guess0)]
+        candidates: List[Tuple[float, np.ndarray]] = []
+        for u_p in dirs:
+            if u_p[2] < -1.0e-9:
+                continue
+            th0 = math.acos(max(-1.0, min(1.0, float(u_p[2]))))
+            ph0 = math.atan2(float(u_p[1]), float(u_p[0])) % (2.0 * math.pi)
+            u_cr = r_pas @ u_p
+            for bs in b_seeds:
+                err_s = _eval_b_cryst(bs * u_cr)[0]
+                candidates.append((err_s, np.array([bs, th0, ph0], dtype=np.float64)))
+        candidates.sort(key=lambda t: t[0])
+
+        lo_3d = np.array([b_lo, 0.0, -math.pi], dtype=np.float64)
+        hi_3d = np.array([b_hi, math.pi, 3.0 * math.pi], dtype=np.float64)
+        step_3d = np.array([max(0.01, 0.25 * b_guess0), 0.22, 0.35], dtype=np.float64)
+
+        def _obj3(x_vec: np.ndarray) -> float:
+            b_m, th_r, ph_r = float(x_vec[0]), float(x_vec[1]), float(x_vec[2])
+            return _eval_b_cryst(b_m * _dir_pas_to_cryst(th_r, ph_r))[0]
+
+        best_err = float("inf")
+        best_x = candidates[0][1]
+        for _, x_start in candidates[: min(6, len(candidates))]:
+            x_opt, f_opt = _nelder_mead_minimize(
+                _obj3,
+                x_start,
+                step_3d,
+                bounds_lo=lo_3d,
+                bounds_hi=hi_3d,
+                max_iter=180,
+                tol=1.0e-7,
+            )
+            if f_opt < best_err:
+                best_err = f_opt
+                best_x = x_opt
+
+        best_b = float(best_x[0])
+        th_deg_out = math.degrees(float(best_x[1]))
+        ph_deg_out = math.degrees(float(best_x[2])) % 360.0
+        best_b_vec = best_b * _dir_pas_to_cryst(float(best_x[1]), float(best_x[2]))
+
+    sq_err_final, active_final, matched_idxs = _eval_b_cryst(best_b_vec)
+    rms_mhz = math.sqrt(sq_err_final / float(obs_arr.size))
+    b_pas_vec = r_pas.T @ best_b_vec
+    matched_freqs = [float(active_final[idx]["freq_MHz"]) for idx in matched_idxs]
+
+    return {
+        "isotope": probe.isotope.symbol,
+        "nu_Q_MHz": float(can_efg["nu_Q_MHz"]),
+        "eta_Q": float(can_efg["eta_Q"]),
+        "field_T": best_b,
+        "theta_pas_deg": th_deg_out,
+        "phi_pas_deg": ph_deg_out,
+        "b_int_pas_T": b_pas_vec,
+        "b_int_crystal_T": best_b_vec,
+        "observed_freqs_MHz": obs_arr,
+        "matched_predicted_freqs_MHz": np.array(matched_freqs, dtype=np.float64),
+        "rms_freq_error_MHz": rms_mhz,
+        "active_transitions": active_final,
+    }
+
+
+# Precomputed 16-point Gauss-Hermite nodes/weights for log-normal 1/T_1 distributions (pure NumPy)
+_GH16_Z, _GH16_W_RAW = np.polynomial.hermite.hermgauss(16)
+_GH16_W = _GH16_W_RAW / math.sqrt(math.pi)
+
+
+def evaluate_t1_recovery_master_curve(
+    x_scaled: Sequence[float] | np.ndarray,
+    modes: Sequence[Mapping[str, float] | Tuple[float, float]],
+    *,
+    lognormal_sigma: float = 0.0,
+) -> np.ndarray:
+    """
+    Evaluates the normalized spin-lattice relaxation deviation master curve
+      `g(x; sigma) = < sum_m w_m exp(-lambda_m * x * e^{sigma z}) >_{z ~ N(0, 1)}`
+    at dimensionless delay `x = t / T_1 = W_0 * t` using 16-point Gauss-Hermite quadrature.
+    """
+    x_arr = np.asarray(x_scaled, dtype=np.float64).reshape(-1)
+    rates_l: List[float] = []
+    weights_l: List[float] = []
+    for m in modes:
+        if isinstance(m, Mapping):
+            rates_l.append(float(m["rate_multiplier"]))
+            weights_l.append(float(m["weight"]))
+        else:
+            rates_l.append(float(m[0]))
+            weights_l.append(float(m[1]))
+    r_vec = np.asarray(rates_l, dtype=np.float64)
+    w_vec = np.asarray(weights_l, dtype=np.float64)
+    w_sum = float(np.sum(w_vec))
+    if w_sum > 1.0e-15:
+        w_vec = w_vec / w_sum
+
+    sig = max(0.0, float(lognormal_sigma))
+    if sig <= 1.0e-12:
+        return np.exp(-np.outer(x_arr, r_vec)) @ w_vec
+    w_nodes = np.exp(math.sqrt(2.0) * sig * _GH16_Z)
+    exps = np.exp(-np.einsum("i,j,k->ijk", x_arr, r_vec, w_nodes))
+    return np.einsum("ijk,j,k->i", exps, w_vec, _GH16_W)
+
+
+def fit_nmr_t1_recovery(
+    delays_s: Sequence[float] | np.ndarray,
+    signal: Sequence[float] | np.ndarray,
+    *,
+    modes: Sequence[Mapping[str, float] | Tuple[float, float]] | None = None,
+    isotope: str | None = None,
+    spin: float | None = None,
+    resonance_type: str = "nmr_central",
+    eta: float = 0.0,
+    weights: Sequence[float] | np.ndarray | None = None,
+    fit_lognormal_sigma: bool = False,
+    fixed_lognormal_sigma: float = 0.0,
+    sigma_max: float = 1.2,
+) -> Dict[str, Any]:
+    """
+    Fits an experimental NMR or NQR inversion/saturation-recovery curve
+      `M(t) = M_inf - c * g(t / T_1; sigma)`
+    to exact magnetic-dipole Redfield multi-exponential normal modes `g(x; sigma)` in pure NumPy
+    (porting `previousNMR/relaxfit.py` & `t1_distribution.py`).
+
+    `modes` may be passed explicitly as `[{"rate_multiplier": lam_m, "weight": w_m}, ...]` (from
+    `LocalSpinResonanceSystem.spin_lattice_relaxation_modes`) or `[(lam_m, w_m), ...]`, or generated
+    automatically from `isotope` / `spin` and `resonance_type` (`"nmr_central"`, `"nqr_1nuQ"`,
+    `"nqr_2nuQ"`, `"nqr_3nuQ"`).
+    """
+    t_arr = np.asarray(delays_s, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(signal, dtype=np.float64).reshape(-1)
+    if t_arr.size != y_arr.size or t_arr.size < 4:
+        raise ValueError("delays_s and signal must have matching length >= 4.")
+    if np.any(t_arr < 0.0):
+        raise ValueError("delays_s must be non-negative.")
+
+    if weights is not None:
+        wt_arr = np.maximum(0.0, np.asarray(weights, dtype=np.float64).reshape(-1))
+    else:
+        wt_arr = np.ones_like(t_arr)
+    sw = np.sqrt(wt_arr)
+
+    if modes is None:
+        if isotope is not None:
+            s_val = get_nuclear_isotope(isotope).spin
+        elif spin is not None:
+            s_val = float(spin)
+        else:
+            s_val = 0.5
+        rtype = str(resonance_type).strip().lower()
+        if rtype.startswith("nqr") and s_val >= 1.0:
+            sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", nu_Q_MHz=6.0, eta=float(eta))
+            zf_trs = sorted(sys_m.transitions(min_freq_MHz=1.0e-3), key=lambda d: d["freq_MHz"])
+            uniq_f: List[float] = []
+            for tr in zf_trs:
+                if not uniq_f or abs(tr["freq_MHz"] - uniq_f[-1]) > 1.0e-4:
+                    uniq_f.append(tr["freq_MHz"])
+            harm_idx = -1
+            if "1nu" in rtype:
+                harm_idx = 0
+            elif "2nu" in rtype and len(uniq_f) >= 2:
+                harm_idx = min(1, len(uniq_f) - 1)
+            elif "3nu" in rtype and len(uniq_f) >= 3:
+                harm_idx = min(2, len(uniq_f) - 1)
+            resolved_modes = sys_m.spin_lattice_relaxation_modes(target_freq_MHz=uniq_f[harm_idx])["modes"]
+        else:
+            sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", gamma_MHz_per_T=10.0)
+            resolved_modes = sys_m.spin_lattice_relaxation_modes(b_ext_T=(0.0, 0.0, 10.0))["modes"]
+    else:
+        resolved_modes = [
+            {"rate_multiplier": float(m["rate_multiplier"]), "weight": float(m["weight"])}
+            if isinstance(m, Mapping)
+            else {"rate_multiplier": float(m[0]), "weight": float(m[1])}
+            for m in modes
+        ]
+
+    t_pos = t_arr[t_arr > 0.0]
+    t_min = float(np.min(t_pos)) if t_pos.size > 0 else 1.0e-4
+    t_max = max(float(np.max(t_arr)), t_min * 10.0)
+    w_lo = 0.05 / t_max
+    w_hi = 20.0 / t_min
+
+    def _solve_at_sigma(sig_val: float) -> Tuple[float, float, float, float]:
+        def _eval_w(w_rate: float) -> Tuple[float, np.ndarray]:
+            g_vec = evaluate_t1_recovery_master_curve(t_arr * w_rate, resolved_modes, lognormal_sigma=sig_val)
+            mat = np.column_stack([np.ones_like(g_vec), -g_vec])
+            co, _, _, _ = np.linalg.lstsq(mat * sw[:, None], y_arr * sw, rcond=None)
+            res = y_arr - mat @ co
+            return float(np.sum(wt_arr * res * res)), co
+
+        w_grid = np.exp(np.linspace(math.log(w_lo), math.log(w_hi), 180))
+        q_vals = [_eval_w(float(wv))[0] for wv in w_grid]
+        idx_b = int(np.argmin(q_vals))
+        a_w = float(w_grid[max(0, idx_b - 1)])
+        b_w = float(w_grid[min(w_grid.size - 1, idx_b + 1)])
+        gr = 0.5 * (math.sqrt(5.0) - 1.0)
+        for _ in range(56):
+            c1 = b_w - gr * (b_w - a_w)
+            c2 = a_w + gr * (b_w - a_w)
+            if _eval_w(c1)[0] < _eval_w(c2)[0]:
+                b_w = c2
+            else:
+                a_w = c1
+        w_best = 0.5 * (a_w + b_w)
+        chi2_best, co_best = _eval_w(w_best)
+        return chi2_best, float(co_best[0]), float(co_best[1]), w_best
+
+    if fit_lognormal_sigma:
+        s_coarse = np.linspace(0.0, max(0.05, float(sigma_max)), 25)
+        c_coarse = np.array([_solve_at_sigma(float(sv))[0] for sv in s_coarse], dtype=np.float64)
+        j0 = int(np.argmin(c_coarse))
+        s_fine = np.linspace(
+            float(s_coarse[max(0, j0 - 1)]),
+            float(s_coarse[min(s_coarse.size - 1, j0 + 1)]),
+            33,
+        )
+        c_fine = np.array([_solve_at_sigma(float(sv))[0] for sv in s_fine], dtype=np.float64)
+        jf = int(np.argmin(c_fine))
+        best_sig = float(s_fine[jf])
+        chi2_min, m_inf, amp_c, w_opt = _solve_at_sigma(best_sig)
+        dof = max(1, int(t_arr.size) - 4)
+        chi2_scale = max(1.0e-18, chi2_min / float(dof))
+        ok_1s = s_fine[(c_fine - chi2_min) / chi2_scale <= 1.0]
+        sig_err = (
+            (best_sig - float(np.min(ok_1s)), float(np.max(ok_1s)) - best_sig)
+            if ok_1s.size > 0
+            else (0.0, 0.0)
+        )
+    else:
+        best_sig = max(0.0, float(fixed_lognormal_sigma))
+        chi2_min, m_inf, amp_c, w_opt = _solve_at_sigma(best_sig)
+        dof = max(1, int(t_arr.size) - 3)
+        sig_err = (0.0, 0.0)
+
+    # Estimate 1-sigma uncertainty on 1/T_1 from local curvature of profile chi2(W)
+    chi2_scale = max(1.0e-18, chi2_min / float(dof))
+    dw = max(1.0e-6, 0.01 * w_opt)
+    g_p = evaluate_t1_recovery_master_curve(t_arr * (w_opt + dw), resolved_modes, lognormal_sigma=best_sig)
+    g_m = evaluate_t1_recovery_master_curve(t_arr * max(1e-12, w_opt - dw), resolved_modes, lognormal_sigma=best_sig)
+    c_p = float(np.sum(wt_arr * (y_arr - (m_inf - amp_c * g_p)) ** 2))
+    c_m = float(np.sum(wt_arr * (y_arr - (m_inf - amp_c * g_m)) ** 2))
+    d2_chi2 = max(1.0e-18, (c_p - 2.0 * chi2_min + c_m) / (dw * dw))
+    w_err = math.sqrt(2.0 * chi2_scale / d2_chi2)
+
+    g_fit = evaluate_t1_recovery_master_curve(t_arr * w_opt, resolved_modes, lognormal_sigma=best_sig)
+    y_fit = m_inf - amp_c * g_fit
+    t1_s = 1.0 / w_opt
+    t1_err_s = w_err / (w_opt * w_opt)
+    sat_frac = amp_c / m_inf if abs(m_inf) > 1.0e-15 else 0.0
+
+    return {
+        "T1_s": t1_s,
+        "T1_err_s": t1_err_s,
+        "rate_1_over_T1_s_inv": w_opt,
+        "rate_err_s_inv": w_err,
+        "M_inf": m_inf,
+        "amplitude_c": amp_c,
+        "saturation_fraction": sat_frac,
+        "lognormal_sigma": best_sig,
+        "lognormal_sigma_err_asym": sig_err,
+        "chi2": chi2_min,
+        "reduced_chi2": chi2_min / float(dof),
+        "modes": resolved_modes,
+        "fitted_signal": y_fit,
+        "universal_x": t_arr * w_opt,
+        "universal_deviation": (m_inf - y_arr) / amp_c if abs(amp_c) > 1.0e-15 else np.zeros_like(y_arr),
+    }
+
+
+def fit_nmr_t2_decay(
+    two_tau: Sequence[float] | np.ndarray | Sequence[Tuple[Sequence[float], Sequence[float]]],
+    signal: Sequence[float] | np.ndarray | None = None,
+    *,
+    weights: Sequence[float] | np.ndarray | None = None,
+    beta_grid: Sequence[float] | np.ndarray | None = None,
+    n_t2_grid: int = 320,
+) -> Dict[str, Any]:
+    """
+    Fits spin-echo `T_2` decay(s) `y(2 tau) = A exp(-(2 tau / T_2)^beta)` for both single-exponential
+    (`beta = 1`) and stretched/compressed exponential (`beta` profiled on `beta_grid`) in pure NumPy
+    (porting `previousNMR/t2_twopulse.py`, including inverse-variance + Birge-ratio error inflation
+    when multiple repeat decay tuples `[(two_tau_1, signal_1), (two_tau_2, signal_2), ...]` are passed).
+    """
+    repeats: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    if signal is not None:
+        x_a = np.asarray(two_tau, dtype=np.float64).reshape(-1)
+        y_a = np.asarray(signal, dtype=np.float64).reshape(-1)
+        w_a = (
+            np.maximum(0.0, np.asarray(weights, dtype=np.float64).reshape(-1))
+            if weights is not None
+            else np.ones_like(x_a)
+        )
+        repeats.append((x_a, y_a, w_a))
+    else:
+        for item in two_tau:  # type: ignore[union-attr]
+            if len(item) == 3:
+                x_i, y_i, w_i = item  # type: ignore[misc]
+                repeats.append(
+                    (
+                        np.asarray(x_i, dtype=np.float64).reshape(-1),
+                        np.asarray(y_i, dtype=np.float64).reshape(-1),
+                        np.maximum(0.0, np.asarray(w_i, dtype=np.float64).reshape(-1)),
+                    )
+                )
+            else:
+                x_i, y_i = item  # type: ignore[misc]
+                xa = np.asarray(x_i, dtype=np.float64).reshape(-1)
+                ya = np.asarray(y_i, dtype=np.float64).reshape(-1)
+                repeats.append((xa, ya, np.ones_like(xa)))
+
+    if not repeats or any(x.size != y.size or x.size < 3 for x, y, _ in repeats):
+        raise ValueError("Each T2 decay trace must have matching length >= 3.")
+
+    all_x = np.concatenate([x for x, _, _ in repeats])
+    x_pos = all_x[all_x > 0.0]
+    x_min = float(np.min(x_pos)) if x_pos.size > 0 else 1.0e-4
+    x_max = max(float(np.max(all_x)), x_min * 10.0)
+    t2_grid = np.exp(np.linspace(math.log(0.1 * x_min), math.log(10.0 * x_max), max(64, int(n_t2_grid))))
+    betas = (
+        np.asarray(beta_grid, dtype=np.float64).reshape(-1)
+        if beta_grid is not None
+        else np.linspace(0.4, 2.0, 81, dtype=np.float64)
+    )
+
+    def _profile_single_trace(x_tr: np.ndarray, y_tr: np.ndarray, w_tr: np.ndarray) -> Tuple[float, float, float]:
+        # Single exponential beta == 1.0
+        e_mat = np.exp(-x_tr[None, :] / t2_grid[:, None])
+        denom = np.maximum(1.0e-30, (e_mat * e_mat * w_tr[None, :]).sum(axis=1))
+        amp = (e_mat * (w_tr * y_tr)[None, :]).sum(axis=1) / denom
+        chi_v = (((y_tr[None, :] - amp[:, None] * e_mat) ** 2) * w_tr[None, :]).sum(axis=1)
+        j_best = int(np.argmin(chi_v))
+        c_min = float(chi_v[j_best])
+        dof_1 = max(1, int(x_tr.size) - 2)
+        ok = chi_v <= c_min * (1.0 + 1.0 / float(dof_1))
+        t2_ok = t2_grid[ok]
+        r_ok = 1.0 / t2_ok
+        rate_best = 1.0 / float(t2_grid[j_best])
+        rate_err = max(1.0e-12, 0.5 * float(np.max(r_ok) - np.min(r_ok)))
+        return rate_best, rate_err, float(amp[j_best])
+
+    single_fits = [_profile_single_trace(x, y, w) for x, y, w in repeats]
+    rates_rep = np.array([f[0] for f in single_fits], dtype=np.float64)
+    errs_rep = np.array([f[1] for f in single_fits], dtype=np.float64)
+    inv_var = 1.0 / (errs_rep * errs_rep)
+    rate_comb = float(np.sum(inv_var * rates_rep) / np.sum(inv_var))
+    rate_se = float(1.0 / math.sqrt(float(np.sum(inv_var))))
+    birge_ratio = 1.0
+    if len(repeats) > 1:
+        birge_ratio = math.sqrt(
+            float(np.sum(((rates_rep - rate_comb) ** 2) * inv_var)) / float(len(repeats) - 1)
+        )
+        rate_se *= max(1.0, birge_ratio)
+
+    # Joint stretched-exponential profile over (betas, t2_grid) with per-trace amplitude A_k
+    chi_mat = np.zeros((betas.size, t2_grid.size), dtype=np.float64)
+    for i_b, b_val in enumerate(betas):
+        c_tot = np.zeros(t2_grid.size, dtype=np.float64)
+        for x_tr, y_tr, w_tr in repeats:
+            e_mat = np.exp(-((x_tr[None, :] / t2_grid[:, None]) ** float(b_val)))
+            denom = np.maximum(1.0e-30, (e_mat * e_mat * w_tr[None, :]).sum(axis=1))
+            amp = (e_mat * (w_tr * y_tr)[None, :]).sum(axis=1) / denom
+            c_tot += (((y_tr[None, :] - amp[:, None] * e_mat) ** 2) * w_tr[None, :]).sum(axis=1)
+        chi_mat[i_b] = c_tot
+
+    i0, j0 = np.unravel_index(int(np.argmin(chi_mat)), chi_mat.shape)
+    c0 = float(chi_mat[i0, j0])
+    n_pts_tot = int(all_x.size)
+    dof_st = max(1, n_pts_tot - 2 - len(repeats))
+    ok_st = chi_mat <= c0 * (1.0 + 1.0 / float(dof_st))
+    bi_ok, tj_ok = np.where(ok_st)
+    t2_st = float(t2_grid[j0])
+    beta_st = float(betas[i0])
+    t2_st_err = 0.5 * float(np.max(t2_grid[tj_ok]) - np.min(t2_grid[tj_ok])) if tj_ok.size > 0 else 0.0
+    beta_st_err = 0.5 * float(np.max(betas[bi_ok]) - np.min(betas[bi_ok])) if bi_ok.size > 0 else 0.0
+
+    amps_st: List[float] = []
+    fitted_traces: List[np.ndarray] = []
+    for x_tr, y_tr, w_tr in repeats:
+        e_vec = np.exp(-((x_tr / t2_st) ** beta_st))
+        a_k = float(np.sum(w_tr * y_tr * e_vec) / max(1.0e-30, float(np.sum(w_tr * e_vec * e_vec))))
+        amps_st.append(a_k)
+        fitted_traces.append(a_k * e_vec)
+
+    return {
+        "single_exp_T2": 1.0 / rate_comb if rate_comb > 1.0e-15 else float("inf"),
+        "single_exp_T2_err": rate_se / (rate_comb * rate_comb) if rate_comb > 1.0e-15 else 0.0,
+        "single_exp_rate_1_over_T2": rate_comb,
+        "single_exp_rate_err": rate_se,
+        "birge_ratio": birge_ratio,
+        "stretched_T2": t2_st,
+        "stretched_T2_err": t2_st_err,
+        "stretched_beta": beta_st,
+        "stretched_beta_err": beta_st_err,
+        "stretched_amplitudes": amps_st,
+        "reduced_chi2": c0 / float(dof_st),
+        "n_repeats": len(repeats),
+        "fitted_signal": fitted_traces[0] if signal is not None else fitted_traces,
+    }
