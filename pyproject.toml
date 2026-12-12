@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "equipoise"
-version = "0.7.0"
+version = "0.8.0"
 description = "Agentic Quantum Spin Laboratory: CLI & MCP spin-1/2 Hamiltonian analysis, ED/CAMPS/Majorana QMC cross-validation, stabilizer Born pinning, and Versor SL(2, F_8191) bijections."
 authors = [
     { name = "Kentaro KITAGAWA" },
