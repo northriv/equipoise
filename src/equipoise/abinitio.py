@@ -4957,6 +4957,9 @@ def parse_qe_pw_output(
       - Charge-density health (`last_negative_rho`),
       - BFGS geometry optimization status (`bfgs_converged`, `n_bfgs_steps`, `total_force_ry_bohr`,
         and — when `base_structure` is supplied — `relaxed_structure` and `max_displacement_angstrom`).
+        `bfgs_converged` is true only with QE's `bfgs converged in ... bfgs steps` line; a failed BFGS
+        (`bfgs_failed`) or an exhausted `nstep` (`bfgs_max_steps_reached`) also ends with
+        `End of BFGS Geometry Optimization`, which therefore does not count as convergence.
     """
     txt = _read_text_or_path(pw_out_text_or_path)
 
@@ -5012,7 +5015,12 @@ def parse_qe_pw_output(
         if at_id not in hubbard_occ:
             hubbard_occ[at_id] = {"total_occ": float(m_hub_nm.group(2)), "moment_muB": 0.0}
 
-    bfgs_conv = ("bfgs converged" in txt.lower()) or ("End of BFGS Geometry Optimization" in txt)
+    # QE prints "End of BFGS Geometry Optimization" after a converged run, after "bfgs failed after ... convergence
+    # not achieved" and after "The maximum number of steps has been reached." (Modules/bfgs_module.f90,
+    # terminate_bfgs), so only the "bfgs converged in N scf cycles and M bfgs steps" line marks success.
+    bfgs_conv = re.search(r"bfgs converged in\s+\d+\s+scf cycles", txt) is not None
+    bfgs_failed = re.search(r"bfgs failed after\s+\d+\s+scf cycles", txt) is not None
+    max_steps_reached = "The maximum number of steps has been reached." in txt
     n_bfgs = len(re.findall(r"number of bfgs steps\s*=", txt))
 
     relaxed_struct: CrystalStructure | None = None
@@ -5078,6 +5086,8 @@ def parse_qe_pw_output(
         "hubbard_occupations": hubbard_occ,
         "last_negative_rho": (float(neg_rhos[-1][0]), float(neg_rhos[-1][1])) if neg_rhos else (0.0, 0.0),
         "bfgs_converged": bool(bfgs_conv),
+        "bfgs_failed": bool(bfgs_failed),
+        "bfgs_max_steps_reached": bool(max_steps_reached),
         "n_bfgs_steps": int(n_bfgs),
         "initial_total_force_ry_bohr": forces[0] if forces else None,
         "total_force_ry_bohr": forces[-1] if forces else None,

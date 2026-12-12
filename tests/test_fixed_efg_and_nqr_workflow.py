@@ -377,6 +377,51 @@ M1 1.20 0.35 0.00
         np.testing.assert_allclose(dec["pathway_1"]["A_total_tensor_T_per_muB"], a1_true, atol=1.0e-12)
         np.testing.assert_allclose(dec["pathway_2"]["A_total_tensor_T_per_muB"], a2_true, atol=1.0e-12)
 
+    def test_parse_qe_pw_output_bfgs_end_line_is_not_convergence(self) -> None:
+        """
+        QE prints `End of BFGS Geometry Optimization` after a converged, a failed and an `nstep`-exhausted BFGS
+        (`Modules/bfgs_module.f90`, `terminate_bfgs`); only `bfgs converged in ...` marks convergence.
+        """
+        head = """
+     Total force =     0.015000
+     number of bfgs steps    =   1
+ATOMIC_POSITIONS (crystal)
+La   0.00000000   0.00000000   0.00000000
+O    0.50000000   0.50000000   0.25000000
+"""
+        endings = {
+            "converged": (
+                "\n     bfgs converged in   2 scf cycles and   1 bfgs steps\n"
+                "     (criteria: energy <  1.0E-04 Ry, force <  1.0E-03 Ry/Bohr)\n\n"
+                "     End of BFGS Geometry Optimization\n"
+            ),
+            "failed": (
+                "\n     bfgs failed after  12 scf cycles and  11 bfgs steps, convergence not achieved\n"
+                "     (criteria: energy <  1.0E-04 Ry, force <  1.0E-03 Ry/Bohr)\n\n"
+                "     End of BFGS Geometry Optimization\n"
+            ),
+            "max_steps": (
+                "\n     The maximum number of steps has been reached.\n\n"
+                "     End of BFGS Geometry Optimization\n"
+            ),
+        }
+        expected = {
+            "converged": (True, False, False),
+            "failed": (False, True, False),
+            "max_steps": (False, False, True),
+        }
+        for name, tail in endings.items():
+            with self.subTest(name):
+                p = eq.parse_qe_pw_output(head + tail)
+                self.assertEqual(
+                    (p["bfgs_converged"], p["bfgs_failed"], p["bfgs_max_steps_reached"]),
+                    expected[name],
+                )
+        scf_only = eq.parse_qe_pw_output("     convergence has been achieved in  19 iterations\n")
+        self.assertFalse(scf_only["bfgs_converged"])
+        self.assertFalse(scf_only["bfgs_failed"])
+        self.assertFalse(scf_only["bfgs_max_steps_reached"])
+
     def test_export_qe_gipaw_input_pw_output_parser_and_empty_f_nbnd_preflight(self) -> None:
         """
         Tests `export_qe_gipaw_input` (with split magnetic sublattice tags), `parse_qe_pw_output`
@@ -444,6 +489,10 @@ La   0.00000000   0.00000000   0.00000000
 O    0.50000000   0.50000000   0.25000000
 
      Total force =     0.000420
+
+     bfgs converged in   2 scf cycles and   1 bfgs steps
+     (criteria: energy <  1.0E-04 Ry, force <  1.0E-03 Ry/Bohr)
+
      End of BFGS Geometry Optimization
 """
         parsed_pw = eq.parse_qe_pw_output(pw_out_sample, base_structure=base_s)
