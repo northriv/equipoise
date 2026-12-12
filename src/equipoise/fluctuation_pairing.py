@@ -1726,6 +1726,13 @@ class PairingCertificate:
     dos_relative_mismatch: float | None = None
     dos_warn_tolerance: float = 0.15
     dos_failure_tolerance: float = 0.5
+    # The static vertex keeps only Omega = 0. Near a magnetic instability the critical spin mode has a
+    # diverging static weight and a vanishing frequency width, so channels mediated by it are
+    # overweighted relative to a frequency-dependent treatment (`fluctuation_eliashberg`).
+    static_ranking_caveat: str = (
+        "static vertex: channels mediated by the near-critical spin mode are overweighted, most strongly at alpha_S close to 1; "
+        "check close rankings with run_linearized_eliashberg"
+    )
 
     @property
     def dos_consistent(self) -> bool:

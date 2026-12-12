@@ -55,6 +55,7 @@ __all__ = [
     "high_frequency_tail_coefficient",
     "audit_dynamic_susceptibility",
     "matsubara_rpa",
+    "leading_spin_mode_width",
     "equal_time_correlations",
 ]
 
@@ -287,6 +288,45 @@ def matsubara_rpa(dyn: DynamicSusceptibility, kernel: InteractionKernel) -> Dict
     chi_s = np.linalg.solve(eye - dyn.x0 @ u_s[None], dyn.x0)
     chi_c = np.linalg.solve(eye + dyn.x0 @ u_c[None], dyn.x0)
     return {"chi_spin": chi_s, "chi_charge": chi_c, "alpha_spin": a_s, "alpha_charge": a_c, "u_spin": u_s, "u_charge": u_c}
+
+
+def leading_spin_mode_width(dyn: DynamicSusceptibility, kernel: InteractionKernel) -> Dict[str, Any]:
+    """
+    Frequency width of the leading (near-critical) spin mode: the eigenvector `v` of the largest
+    eigenvalue of `chi_s(q, 0)` over the mesh, its static weight `v^dagger chi_s(q, 0) v`, the
+    fraction left at the first bosonic frequency (`retention`) and, assuming a relaxational form
+    `chi(i Omega) = chi(0) / (1 + |Omega| / Gamma)`, the width `Gamma = Omega_1 r / (1 - r)`.
+
+    As `alpha_S -> 1` the static weight diverges like `1 / (1 - alpha_S)` while `Gamma` shrinks in
+    proportion: a static vertex therefore overweights pairing channels mediated by this mode.
+    Needs at least two stored frequencies; the width is a two-point estimate, resolved no finer
+    than `Omega_1 = 2 pi kT`.
+    """
+    if dyn.n_matsubara < 2:
+        raise ValueError("leading_spin_mode_width needs n_matsubara >= 2.")
+    rpa = matsubara_rpa(dyn, kernel)
+    chi0 = rpa["chi_spin"][0]
+    herm = 0.5 * (chi0 + np.conj(np.swapaxes(chi0, -1, -2)))
+    vals, vecs = np.linalg.eigh(herm)
+    n1, n2 = vals.shape[:2]
+    flat = int(np.argmax(vals[:, :, -1]))
+    i, j = flat // n2, flat % n2
+    v = vecs[i, j, :, -1]
+    s0 = float(vals[i, j, -1])
+    s1 = float(np.real(np.vdot(v, rpa["chi_spin"][1][i, j] @ v)))
+    r = s1 / s0 if s0 > 0.0 else float("nan")
+    om1 = float(dyn.omegas[1])
+    dens = dyn.pairs.density_indices()
+    return {
+        "q_frac": [i / float(n1), j / float(n2)],
+        "chi_static": s0,
+        "retention_at_first_boson": r,
+        "omega_1": om1,
+        "gamma": om1 * r / (1.0 - r) if 0.0 < r < 1.0 else float("nan"),
+        "density_weights": [float(abs(v[d]) ** 2) for d in dens],
+        "alpha_spin": float(rpa["alpha_spin"]),
+        "note": "two-point relaxational estimate; not resolved below Omega_1 = 2 pi kT",
+    }
 
 
 def equal_time_correlations(dyn: DynamicSusceptibility, kernel: InteractionKernel, *, orbital_density: Sequence[float] | None = None) -> Dict[str, Any]:

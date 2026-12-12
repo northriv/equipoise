@@ -41,7 +41,7 @@ from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 
-from .fluctuation_dynamic import DynamicSusceptibility, audit_dynamic_susceptibility, matsubara_bare_susceptibility
+from .fluctuation_dynamic import DynamicSusceptibility, audit_dynamic_susceptibility, leading_spin_mode_width, matsubara_bare_susceptibility
 from .fluctuation_pairing import (
     FermiSurface,
     FluctuationPairingRefusal,
@@ -62,6 +62,7 @@ __all__ = [
     "solve_linearized_eliashberg",
     "projected_normal_vertex",
     "dynamic_vertices",
+    "channel_frequency_profiles",
     "run_linearized_eliashberg",
 ]
 
@@ -296,6 +297,54 @@ def dynamic_vertices(fs: FermiSurface, dyn: DynamicSusceptibility, kernel: Inter
     return {"pairing": gam, "normal": vz, "pairing_asymptote": asym, "max_imaginary_part": imag, "max_hermiticity_error": herm}
 
 
+def channel_frequency_profiles(
+    ns: NormalState, fs: FermiSurface, vertices: Dict[str, Any], *, z_lowest: np.ndarray | None = None, channel: str = "singlet", n_eig: int = 12
+) -> List[Dict[str, Any]]:
+    """
+    How the coupling of each *static* pairing channel depends on frequency. For the first gap
+    function `g` of every symmetry label of the static gap equation (`sum w g^2 = 1`):
+
+      * `lambda_m[m] = -<g| w Gamma(i Omega_m) w |g>` (`lambda_m[0]` is the static eigenvalue);
+      * `lambda_bare_part`: the same with the frequency-independent part of the vertex;
+      * `retention_at_first_boson = [lambda_m[1] - bare] / [lambda_m[0] - bare]`;
+      * `z_seen = <g| w Z(omega_0) |g>` if `z_lowest` is given.
+
+    Two channels with the same static eigenvalue but different retention are not equivalent once
+    the frequency dependence is kept: the static gap equation uses only `Omega = 0`, where a
+    near-critical spin mode has its (diverging) maximum and its (vanishing) width does not enter.
+    """
+    gam = np.asarray(vertices["pairing"])
+    asym = np.asarray(vertices["pairing_asymptote"])
+    ref = solve_linearized_gap(fs, gam[0], channel=channel, n_eig=n_eig)
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    w = fs.weight
+    for lev in classify_pairing_symmetry(ns, fs, ref):
+        key = (lev["irrep"], bool(lev.get("is_s_plus_minus")))
+        if key in seen:
+            continue
+        seen.add(key)
+        g = ref.gaps[:, int(lev["indices"][0])]
+        x = w * g
+        lam = [-float(x @ gam[m] @ x) for m in range(gam.shape[0])]
+        bare = -float(x @ asym @ x)
+        den = lam[0] - bare
+        row = {
+            "irrep": lev["irrep"],
+            "hint": lev.get("hint"),
+            "is_s_plus_minus": lev.get("is_s_plus_minus"),
+            "degeneracy": lev["degeneracy"],
+            "lambda_static": float(lev["eigenvalues"][0]),
+            "lambda_m": lam,
+            "lambda_bare_part": bare,
+            "retention_at_first_boson": ((lam[1] - bare) / den) if (len(lam) > 1 and abs(den) > 1.0e-300) else None,
+        }
+        if z_lowest is not None:
+            row["z_seen"] = float(np.sum(w * g * g * np.asarray(z_lowest)))
+        out.append(row)
+    return out
+
+
 def run_linearized_eliashberg(
     ns: NormalState,
     kernel: InteractionKernel,
@@ -314,7 +363,9 @@ def run_linearized_eliashberg(
     Driver: `X0(q, i Omega)` -> dynamic vertices on the Fermi surface -> linearized Eliashberg.
 
     Besides the dynamic solution (with `Z` unless `include_z=False`) it returns, from the same
-    vertices, the static-vertex solution without `Z` (exactly `lambda_static * L`, the built-in
+    vertices, the static-vertex solutions with and without `Z`, the frequency profile of every static
+    channel (`channel_profiles`) and the width of the leading spin mode (`critical_spin_mode`), and the
+    static-vertex solution without `Z` (exactly `lambda_static * L`, the built-in
     consistency check) and the dynamic one without `Z`, so the effect of retardation and of the
     mass renormalization can be read off separately. `n_boson` bosonic frequencies are computed
     (default `2 * n_matsubara`, no extrapolation).
@@ -334,6 +385,7 @@ def run_linearized_eliashberg(
     no_z, _ = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=None, **common)
     static_kernel = np.broadcast_to(vert["pairing"][0], (2 * int(n_matsubara),) + vert["pairing"][0].shape)
     static, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method)
+    static_z, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=vert["normal"], kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method)
     ref = solve_linearized_gap(fs, vert["pairing"][0], channel=channel, n_eig=n_eig)
     log_l = static_log_factor(n_matsubara)
     k_cmp = min(len(static.eigenvalues), len(ref.eigenvalues))
@@ -357,6 +409,16 @@ def run_linearized_eliashberg(
         warnings.append(f"Imaginary part of the projected pairing vertex up to {vert['max_imaginary_part']:.2e} (relative) was discarded.")
     if info["pairing_tail_fraction"] > 0.2:
         warnings.append("More than 20 % of the frequency-dependent vertex is still present at the bosonic cutoff; increase n_boson.")
+    cls_full = labels(full)
+    cls_static = labels(static)
+    if cls_full and cls_static:
+        lead_d = (cls_full[0]["irrep"], bool(cls_full[0]["is_s_plus_minus"]))
+        lead_s = (cls_static[0]["irrep"], bool(cls_static[0]["is_s_plus_minus"]))
+        if lead_d != lead_s:
+            warnings.append(
+                f"The leading channel differs between the static vertex ({cls_static[0]['irrep']}) and the dynamic vertex with Z "
+                f"({cls_full[0]['irrep']}); see channel_profiles and critical_spin_mode."
+            )
     return {
         "kT": float(ns.kT),
         "alpha_spin": float(a_s),
@@ -367,11 +429,19 @@ def run_linearized_eliashberg(
         "eigenvalues": [float(v) for v in full.eigenvalues],
         "eigenvalues_dynamic_without_z": [float(v) for v in no_z.eigenvalues],
         "eigenvalues_static_without_z": [float(v) for v in static.eigenvalues],
+        "eigenvalues_static_with_z": [float(v) for v in static_z.eigenvalues],
+        "channel_profiles": channel_frequency_profiles(ns, fs, vert, z_lowest=full.z[0], channel=channel) if classify else [],
+        "critical_spin_mode": leading_spin_mode_width(dyn, kernel) if dyn.n_matsubara >= 2 else None,
+        "static_ranking_caveat": (
+            "A static vertex uses only Omega = 0, where a near-critical spin mode has its diverging maximum; its shrinking "
+            "frequency width does not enter. Channels mediated by that mode are therefore overweighted by the static gap equation, "
+            "most strongly when parameter sets are compared at equal alpha_S close to 1."
+        ),
         "static_gap_equation_eigenvalues": [float(v) for v in ref.eigenvalues],
         "static_log_factor": log_l,
         "static_limit_error_rel": static_err,
-        "classification": labels(full),
-        "classification_static": labels(static),
+        "classification": cls_full,
+        "classification_static": cls_static,
         "z_lowest_frequency": {"mean": float(np.sum(fs.weight * z0) / np.sum(fs.weight)), "min": float(np.min(z0)), "max": float(np.max(z0))},
         "solver": info,
         "dynamic_audit": audit_dynamic_susceptibility(dyn, ns),

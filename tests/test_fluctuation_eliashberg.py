@@ -134,6 +134,42 @@ class TestDriver(unittest.TestCase):
         # the static-vertex eigenvalue grows with the cutoff like the logarithm L
         self.assertAlmostEqual(fine["eigenvalues_static_without_z"][0] / self.res["eigenvalues_static_without_z"][0], fe.static_log_factor(16) / fe.static_log_factor(8), places=9)
 
+    def test_channel_profiles_and_critical_mode(self):
+        r = self.res
+        prof = r["channel_profiles"]
+        lead = prof[0]
+        self.assertEqual(lead["irrep"], "B1g")
+        # lambda_m[0] is the static eigenvalue; the frequency-dependent part decays monotonically
+        self.assertAlmostEqual(lead["lambda_m"][0], lead["lambda_static"], places=10)
+        self.assertAlmostEqual(lead["lambda_static"], r["static_gap_equation_eigenvalues"][0], places=10)
+        self.assertTrue(np.all(np.diff(lead["lambda_m"]) < 0))
+        self.assertGreater(lead["retention_at_first_boson"], 0.0)
+        self.assertLess(lead["retention_at_first_boson"], 1.0)
+        self.assertAlmostEqual(lead["lambda_bare_part"], 0.0, places=10)  # on-site U has no d-wave projection
+        self.assertGreater(lead["z_seen"], 1.0)
+        self.assertEqual(len({(p["irrep"], bool(p["is_s_plus_minus"])) for p in prof}), len(prof))
+        mode = r["critical_spin_mode"]
+        self.assertAlmostEqual(mode["alpha_spin"], 0.9, places=3)  # from the FFT bubble (tau-grid error ~3e-4)
+        self.assertGreater(mode["gamma"], 0.0)
+        self.assertIn("overweighted", r["static_ranking_caveat"])
+        self.assertEqual(len(r["eigenvalues_static_with_z"]), len(r["eigenvalues_static_without_z"]))
+        self.assertLess(r["eigenvalues_static_with_z"][0], r["eigenvalues_static_without_z"][0])
+
+    def test_static_weight_of_the_critical_mode_grows_while_its_width_shrinks(self):
+        k0 = fp.hubbard_kernel(self.ns.orbital_site_indices, 1.0)
+        x0 = fp.bare_susceptibility(self.ns).x0
+        dyn = fd.matsubara_bare_susceptibility(self.ns, n_matsubara=2, method="direct")
+        rows = [fd.leading_spin_mode_width(dyn, fp.scale_kernel_to_stoner(x0, k0, a)[0]) for a in (0.6, 0.8, 0.95)]
+        chi = [m["chi_static"] for m in rows]
+        gam = [m["gamma"] for m in rows]
+        self.assertTrue(chi[0] < chi[1] < chi[2])
+        self.assertTrue(gam[0] > gam[1] > gam[2])
+        # chi ~ 1 / (1 - alpha), Gamma ~ (1 - alpha): the product varies far less than either factor
+        self.assertLess(max(c * g for c, g in zip(chi, gam)) / min(c * g for c, g in zip(chi, gam)), 0.5 * chi[2] / chi[0])
+        self.assertEqual(rows[0]["q_frac"], rows[2]["q_frac"])
+        res = fp.run_fluctuation_pairing(fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2, t_perp=0.0), kT=0.08, density=0.88, hubbard_u=1.0, nk=16, nk_fs=12, energy_unit="t")
+        self.assertIn("run_linearized_eliashberg", res.certificate.to_dict()["static_ranking_caveat"])
+
     def test_unstable_paramagnet_is_refused(self):
         with self.assertRaises(fp.FluctuationPairingRefusal) as ctx:
             fe.run_linearized_eliashberg(self.ns, fp.hubbard_kernel(self.ns.orbital_site_indices, 6.0), n_matsubara=4, nk_fs=8)
