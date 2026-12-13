@@ -201,17 +201,17 @@ class FlexGapOperator:
 
 def _arnoldi_largest(matvec: Callable[[np.ndarray], np.ndarray], start: np.ndarray, n_eig: int, *, max_iter: int, tol: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Eigenpairs with the largest real part of a general linear operator (no restart, full orthogonalization)."""
-    v = start / np.linalg.norm(start)
-    basis = [v]
     k_max = int(max_iter)
+    basis = np.zeros((k_max + 1, start.shape[0]), dtype=np.complex128)
+    basis[0] = start / np.linalg.norm(start)
     h = np.zeros((k_max + 1, k_max), dtype=np.complex128)
     for it in range(1, k_max + 1):
-        w = matvec(basis[-1])
-        q = np.array(basis)
+        w = matvec(basis[it - 1])
+        q = basis[:it]  # view, no copy
         for _ in range(2):
-            c = np.conj(q) @ w
+            c = np.conj(q @ np.conj(w))
             h[:it, it - 1] += c
-            w = w - q.T @ c
+            w -= c @ q
         beta = float(np.linalg.norm(w))
         h[it, it - 1] = beta
         vals, vecs = np.linalg.eig(h[:it, :it])
@@ -220,7 +220,7 @@ def _arnoldi_largest(matvec: Callable[[np.ndarray], np.ndarray], start: np.ndarr
         scale = max(float(np.max(np.abs(vals))), 1.0e-300)
         if (it >= n_eig and float(np.max(res)) <= tol * scale) or beta <= 1.0e-13 * scale or it == k_max:
             return vals[order], vecs[:, order].T @ q, res / scale, it
-        basis.append(w / beta)
+        basis[it] = w / beta
     raise RuntimeError("unreachable")
 
 

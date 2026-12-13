@@ -181,8 +181,35 @@ def _density(state: FlexState, g_w: np.ndarray, mu: float) -> Tuple[float, np.nd
     return 2.0 * float(np.sum(occ)), occ
 
 
+def _density_slope(state: FlexState, g_w: np.ndarray) -> float:
+    """`d n / d mu` at fixed self-energy: `d tr G / d mu = -tr G^2`, with the `1 / (i w)^2` tail summed analytically."""
+    grid = state.grid
+    m = state.num_orb
+    iw = 1j * grid.omegas[:, None, None]
+    tr2 = np.einsum("wijab,wijba->wij", g_w, g_w)
+    per_k = grid.kT * np.sum(np.real(-tr2 + m / iw**2), axis=0) + m * grid.beta / 4.0
+    return 2.0 * float(np.mean(per_k))
+
+
 def _solve_mu(state: FlexState, sigma: np.ndarray | None, mu_start: float, tol: float = 1.0e-10) -> Tuple[float, np.ndarray]:
-    """Chemical potential for the target density (the density increases monotonically with `mu`)."""
+    """
+    Chemical potential for the target density (the density increases monotonically with `mu`).
+    Newton steps with the analytic slope; the bracketing search is the fallback.
+    """
+    mu = float(mu_start)
+    for _ in range(12):
+        g = _green(state, mu, sigma)
+        f = _density(state, g, mu)[0] - state.density
+        if abs(f) <= tol:
+            return mu, g
+        slope = _density_slope(state, g)
+        if not (slope > 0.0) or abs(f / slope) > 50.0 * max(state.grid.kT, 1.0e-3) + 1.0:
+            break
+        mu -= f / slope
+    return _solve_mu_bracket(state, sigma, mu_start, tol)
+
+
+def _solve_mu_bracket(state: FlexState, sigma: np.ndarray | None, mu_start: float, tol: float = 1.0e-10) -> Tuple[float, np.ndarray]:
     def dens(mu: float) -> float:
         return _density(state, _green(state, mu, sigma), mu)[0] - state.density
 
