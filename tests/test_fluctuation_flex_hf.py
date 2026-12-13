@@ -52,7 +52,7 @@ class TestStaticSelfEnergy(unittest.TestCase):
 
     def test_density_matrix_diagonal_is_the_occupation(self):
         kern = fp.kanamori_kernel([0, 0], 1.0, 0.15)
-        res = ff.run_flex(_two_orbital_site(), kern, kT=0.25, density=1.6, nk=6, n_freq=32)
+        res = ff.run_flex(_two_orbital_site(), kern, kT=0.25, density=1.6, nk=6, n_freq=32, use_cpp=False)
         dm = fh.density_matrix(res)
         self.assertLess(float(np.max(np.abs(np.diagonal(dm).real - res.orbital_occupations_per_spin))), 1e-12)
         self.assertLess(float(np.max(np.abs(dm - np.conj(dm.T)))), 1e-14)
@@ -67,14 +67,14 @@ class TestHartreeFockState(unittest.TestCase):
         kern = fp.kanamori_kernel([0, 0], 0.9, 0.2)
         pb = kern.pairs
         first, second = np.asarray(pb.first), np.asarray(pb.second)
-        base = fh.run_flex_hartree_fock(_two_orbital_site(), kern, mode="full", dynamic=False, hf_tol=1e-12, hf_max_iter=400, **self.KW)
+        base = fh.run_flex_hartree_fock(_two_orbital_site(), kern, mode="full", dynamic=False, hf_tol=1e-12, hf_max_iter=400, **self.KW, use_cpp=False)
         self.assertTrue(base.converged)
         x0 = base.flex.x0[0][0, 0]
         chi_c = np.linalg.solve(np.eye(pb.size) + x0 @ kern.u_charge, x0)
         one = np.array([1.0 if first[p] == second[p] else 0.0 for p in range(pb.size)])
         step = 1.0e-4
         for field in (np.array([[1.0, 0.0], [0.0, 0.0]]), np.array([[0.0, 1.0], [1.0, 0.0]]), np.array([[0.3, 0.2], [0.2, -0.7]])):
-            dms = [fh.run_flex_hartree_fock(_two_orbital_site(sign * step * field), kern, mode="full", dynamic=False, hf_tol=1e-12, hf_max_iter=400, **self.KW).density_matrix for sign in (1.0, -1.0)]
+            dms = [fh.run_flex_hartree_fock(_two_orbital_site(sign * step * field), kern, mode="full", dynamic=False, hf_tol=1e-12, hf_max_iter=400, **self.KW, use_cpp=False).density_matrix for sign in (1.0, -1.0)]
             dn = ((dms[0] - dms[1]) / (2.0 * step))[second, first]
             h = field[second, first].astype(complex)
             lam = -(one @ chi_c @ h) / (one @ chi_c @ one)  # shift of the chemical potential that keeps the density fixed
@@ -85,11 +85,11 @@ class TestHartreeFockState(unittest.TestCase):
     def test_relative_mode_vanishes_without_dynamics_and_full_mode_reduces_layer_polarization(self):
         kern = fp.hubbard_kernel([0, 1], 2.0)
         kw = dict(kT=0.2, density=1.7, nk=8, n_freq=32)
-        rel = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="relative", dynamic=False, **kw)
+        rel = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="relative", dynamic=False, **kw, use_cpp=False)
         self.assertTrue(rel.converged)
         self.assertEqual(rel.iterations, 1)
         self.assertLess(float(np.max(np.abs(rel.sigma_static))), 1e-14)
-        full = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="full", dynamic=False, hf_tol=1e-10, hf_max_iter=200, **kw)
+        full = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="full", dynamic=False, hf_tol=1e-10, hf_max_iter=200, **kw, use_cpp=False)
         self.assertTrue(full.converged)
         free = np.diagonal(rel.density_matrix).real
         hf = np.diagonal(full.density_matrix).real
@@ -102,12 +102,12 @@ class TestHartreeFockState(unittest.TestCase):
     def test_with_dynamics_converges_and_is_self_consistent(self):
         kern = fp.hubbard_kernel([0, 1], 1.6)
         kw = dict(kT=0.2, density=1.7, nk=8, n_freq=32, tol=1e-8)
-        out = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="relative", hf_tol=1e-7, **kw)
+        out = fh.run_flex_hartree_fock(_bilayer(0.4), kern, mode="relative", hf_tol=1e-7, **kw, use_cpp=False)
         self.assertTrue(out.converged)
         self.assertTrue(ff.audit_flex(out.flex)["passed"])
         again = fh.static_self_energy(kern, out.density_matrix - out.reference_density_matrix)
         self.assertLess(float(np.max(np.abs(again - out.sigma_static))), 1e-6)
-        plain = ff.run_flex(_bilayer(0.4), kern, **kw)
+        plain = ff.run_flex(_bilayer(0.4), kern, **kw, use_cpp=False)
         d_plain = plain.orbital_occupations_per_spin
         d_hf = np.diagonal(out.density_matrix).real
         free = np.diagonal(fh.density_matrix(fg.noninteracting_reference(_bilayer(0.4), kern, kT=0.2, density=1.7, nk=8, n_freq=32))).real

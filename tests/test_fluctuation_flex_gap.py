@@ -43,7 +43,7 @@ class TestBareVertexLimit(unittest.TestCase):
             errs = []
             for n in (32, 64):
                 ref = fg.noninteracting_reference(w, kern, kT=kT, density=dens, nk=8, n_freq=n)
-                sol = fg.solve_flex_gap(ref, vertex="bare", n_eig=1, max_iter=20)
+                sol = fg.solve_flex_gap(ref, vertex="bare", n_eig=1, max_iter=20, use_cpp=False)
                 self.assertTrue(sol.converged)
                 errs.append(abs(sol.eigenvalues[0] - exact[0]))
             self.assertLess(errs[1], 1e-6)
@@ -53,7 +53,7 @@ class TestBareVertexLimit(unittest.TestCase):
         ref = fg.noninteracting_reference(_stack(1, 0.0), fp.hubbard_kernel([0], 4.0), kT=0.2, density=0.88, nk=8, n_freq=32)
         self.assertGreater(ref.alpha_spin, 1.0)
         with self.assertRaises(fp.FluctuationPairingRefusal) as ctx:
-            fg.solve_flex_gap(ref)
+            fg.solve_flex_gap(ref, use_cpp=False)
         self.assertEqual(ctx.exception.structured["reason"], "stoner_unstable")
 
 
@@ -84,8 +84,8 @@ class TestDynamicVertex(unittest.TestCase):
     def test_static_vertex_is_the_zero_frequency_limit_and_retardation_lowers_the_eigenvalue(self):
         w = _stack(1, 0.0)
         ref = fg.noninteracting_reference(w, fp.hubbard_kernel([0], 1.6), kT=0.15, density=0.88, nk=8, n_freq=32)
-        dyn = fg.solve_flex_gap(ref, vertex="dynamic", n_eig=1)
-        stat = fg.solve_flex_gap(ref, vertex="static", n_eig=1)
+        dyn = fg.solve_flex_gap(ref, vertex="dynamic", n_eig=1, use_cpp=False)
+        stat = fg.solve_flex_gap(ref, vertex="static", n_eig=1, use_cpp=False)
         self.assertIsNone(stat.d_dyn)
         self.assertGreater(stat.eigenvalues[0], dyn.eigenvalues[0])
         self.assertGreater(dyn.eigenvalues[0], 0.0)
@@ -99,8 +99,8 @@ class TestDynamicVertex(unittest.TestCase):
             vals = []
             for w, t4 in ((_two_orbital_site(), tensor), (_two_orbital_site().apply_local_orbital_gauge({0: rot}), rotate_four_index_coulomb_tensor(tensor, rot))):
                 kern = fp.local_interaction_kernel([0, 0], {0: t4})
-                res = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=32, tol=1e-9)
-                sol = fg.solve_flex_gap(res, channel=channel, n_eig=3, tol=1e-9)
+                res = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=32, tol=1e-9, use_cpp=False)
+                sol = fg.solve_flex_gap(res, channel=channel, n_eig=3, tol=1e-9, use_cpp=False)
                 self.assertTrue(sol.converged)
                 self.assertLess(float(np.max(np.abs(sol.eigenvalue_imaginary_parts))), 1e-6)
                 vals.append(sol.eigenvalues)
@@ -117,9 +117,9 @@ class TestSymmetryAndSelfConsistency(unittest.TestCase):
         w = _stack(1, 0.0)
         kern = fp.hubbard_kernel([0], 1.6)
         ns = fp.normal_state(w, nk=12, kT=0.12, density=0.88)
-        bare = fg.run_flex_gap(fg.noninteracting_reference(w, kern, kT=0.12, density=0.88, nk=12, n_freq=32), ns=ns, n_eig=2, nk_fs=12)
-        res = ff.run_flex(w, kern, kT=0.12, density=0.88, nk=12, n_freq=32)
-        full = fg.run_flex_gap(res, ns=ns, n_eig=2, nk_fs=12)
+        bare = fg.run_flex_gap(fg.noninteracting_reference(w, kern, kT=0.12, density=0.88, nk=12, n_freq=32), ns=ns, n_eig=2, nk_fs=12, use_cpp=False)
+        res = ff.run_flex(w, kern, kT=0.12, density=0.88, nk=12, n_freq=32, use_cpp=False)
+        full = fg.run_flex_gap(res, ns=ns, n_eig=2, nk_fs=12, use_cpp=False)
         self.assertFalse(bare["self_consistent"])
         self.assertTrue(full["self_consistent"])
         for out in (bare, full):
@@ -140,14 +140,14 @@ class TestSymmetryAndSelfConsistency(unittest.TestCase):
         ref = fg.noninteracting_reference(w, kern, kT=0.15, density=1.8, nk=8, n_freq=24)
         k = 2 * math.pi * np.arange(8) / 8
         d = (np.cos(k)[:, None] - np.cos(k)[None, :])[:, :, None, None] * np.eye(2)[None, None]
-        sol = fg.solve_flex_gap(ref, n_eig=1, start=(d.astype(complex), None))
+        sol = fg.solve_flex_gap(ref, n_eig=1, start=(d.astype(complex), None), use_cpp=False)
         fs = fp.fermi_surface(ns, nk_fs=12)
         g, _lost, fsw = fg.fermi_surface_gap(sol, fs, 24)
         self.assertGreater(float(fsw[0]), 0.1)
         for a in range(1):
             one = fp.GapSolution(channel="singlet", eigenvalues=sol.eigenvalues[a : a + 1], gaps=g[:, a : a + 1], residuals=np.zeros(1), parity_errors=np.zeros(1))
             self.assertEqual(fp.classify_pairing_symmetry(ns, fs, one)[0]["irrep"], "B1g")
-        free = fg.run_flex_gap(ref, ns=ns, n_eig=3, nk_fs=12)
+        free = fg.run_flex_gap(ref, ns=ns, n_eig=3, nk_fs=12, use_cpp=False)
         labels = [c["irrep"] for c in free["solutions"]["dynamic"]["classification"]]
         self.assertEqual(labels[0], "A1g")  # interlayer-odd s wave leads at t_perp = t
         self.assertIn("B1g", labels)
@@ -165,7 +165,7 @@ class TestSymmetryAndSelfConsistency(unittest.TestCase):
         self.assertAlmostEqual(lev["irrep_purity"], 1.0, places=6)
         # Single-orbital nk = 1 triplet allows only odd-frequency states under Pauli projection
         ref_odd = fg.noninteracting_reference(_stack(1, 0.0), fp.hubbard_kernel([0], 0.5), kT=0.5, density=0.9, nk=1, n_freq=16)
-        sol_odd = fg.solve_flex_gap(ref_odd, channel="triplet", vertex="dynamic", n_eig=1)
+        sol_odd = fg.solve_flex_gap(ref_odd, channel="triplet", vertex="dynamic", n_eig=1, use_cpp=False)
         self.assertTrue(sol_odd.converged)
         self.assertAlmostEqual(float(sol_odd.frequency_parity[0]), -1.0, places=12)
         # Multi-orbital bare reference keeps exact Pauli symmetry on dynamic vertex application

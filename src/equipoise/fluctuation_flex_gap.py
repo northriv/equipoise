@@ -321,7 +321,7 @@ def solve_flex_gap(
     start: Tuple[np.ndarray, np.ndarray | None] | None = None,
     include_odd_frequency_seed: bool = False,
     max_bytes: float = 4.0e9,
-    use_cpp: bool = False,
+    use_cpp: bool = True,
 ) -> FlexGapSolution:
     """
     Leading eigenvalues of the gap equation for the Green's function and bubble of `res`.
@@ -518,7 +518,7 @@ def run_flex_gap(
     nk_fs: int = 16,
     seed: int = 0,
     fs_weight_min: float = 1.0e-3,
-    use_cpp: bool = False,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Driver: solves the gap equation for each entry of `vertices` and, if the non-interacting

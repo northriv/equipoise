@@ -32,7 +32,7 @@ class TestNonInteractingLimit(unittest.TestCase):
         ref = fd.matsubara_bare_susceptibility(ns, n_matsubara=6, method="direct")
         errs = []
         for n in (64, 128):
-            r = ff.run_flex(w, fp.hubbard_kernel(ns.orbital_site_indices, 0.0), kT=kT, density=1.8, nk=8, n_freq=n)
+            r = ff.run_flex(w, fp.hubbard_kernel(ns.orbital_site_indices, 0.0), kT=kT, density=1.8, nk=8, n_freq=n, use_cpp=False)
             self.assertEqual(float(np.max(np.abs(r.sigma))), 0.0)
             self.assertAlmostEqual(r.mu, ns.mu, delta=5e-5)
             st = r.state
@@ -52,7 +52,7 @@ class TestNonInteractingLimit(unittest.TestCase):
         ns = fp.normal_state(w, nk=6, kT=0.25, density=1.6)
         kern = fp.local_interaction_kernel(ns.orbital_site_indices, {0: 0.0 * eq.build_kanamori_four_index_tensor(2, 1.0, 0.2)})
         ref = fd.matsubara_bare_susceptibility(ns, kern.pairs, n_matsubara=3, method="direct")
-        r = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=128)
+        r = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=128, use_cpp=False)
         self.assertGreater(float(np.max(np.abs(np.imag(ref.x0[0])))), 1e-3)  # genuinely complex pair-space matrix
         for m in range(3):
             # discretization error only (a wrong index contraction would be of order one)
@@ -138,7 +138,7 @@ class TestSelfEnergy(unittest.TestCase):
 
 class TestSelfConsistency(unittest.TestCase):
     def test_converged_solution_passes_the_audit_and_reduces_the_stoner_factor(self):
-        res = ff.run_flex(_single(), fp.hubbard_kernel([0], 2.0), kT=0.2, density=0.88, nk=8, n_freq=64)
+        res = ff.run_flex(_single(), fp.hubbard_kernel([0], 2.0), kT=0.2, density=0.88, nk=8, n_freq=64, use_cpp=False)
         audit = ff.audit_flex(res)
         self.assertTrue(res.converged)
         self.assertTrue(audit["passed"], audit)
@@ -148,12 +148,12 @@ class TestSelfConsistency(unittest.TestCase):
         z = res.quasiparticle_weight_inverse()
         self.assertGreater(float(z.min()), 1.0)
         self.assertNotAlmostEqual(res.mu, res.mu_noninteracting, places=3)
-        fine = ff.run_flex(_single(), fp.hubbard_kernel([0], 2.0), kT=0.2, density=0.88, nk=8, n_freq=128)
+        fine = ff.run_flex(_single(), fp.hubbard_kernel([0], 2.0), kT=0.2, density=0.88, nk=8, n_freq=128, use_cpp=False)
         self.assertAlmostEqual(fine.alpha_spin / res.alpha_spin, 1.0, delta=0.01)
         self.assertAlmostEqual(float(fine.quasiparticle_weight_inverse().max()) / float(z.max()), 1.0, delta=0.01)
 
     def test_paramagnetic_solution_where_rpa_with_the_bare_bubble_is_unstable(self):
-        res = ff.run_flex(_single(), fp.hubbard_kernel([0], 4.0), kT=0.2, density=0.88, nk=8, n_freq=64)
+        res = ff.run_flex(_single(), fp.hubbard_kernel([0], 4.0), kT=0.2, density=0.88, nk=8, n_freq=64, use_cpp=False)
         self.assertGreater(res.alpha_spin_bare, 1.0)
         self.assertTrue(res.converged)
         self.assertLess(res.alpha_spin, 1.0)
@@ -167,7 +167,7 @@ class TestSelfConsistency(unittest.TestCase):
         out = []
         for w, t4 in ((_two_orbital_site(), tensor), (_two_orbital_site().apply_local_orbital_gauge({0: rot}), rotate_four_index_coulomb_tensor(tensor, rot))):
             kern = fp.local_interaction_kernel([0, 0], {0: t4})
-            res = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=48, tol=1e-8)
+            res = ff.run_flex(w, kern, kT=0.25, density=1.6, nk=6, n_freq=48, tol=1e-8, use_cpp=False)
             self.assertTrue(res.converged)
             out.append((res.alpha_spin, res.mu, np.sort(res.quasiparticle_weight_inverse().reshape(-1)), np.sort(np.linalg.eigvalsh(res.sigma[48] @ np.conj(np.swapaxes(res.sigma[48], -1, -2))).reshape(-1))))
             audit = ff.audit_flex(res)
@@ -181,7 +181,7 @@ class TestSelfConsistency(unittest.TestCase):
 
     def test_size_guard(self):
         with self.assertRaises(fp.FluctuationPairingRefusal) as ctx:
-            ff.run_flex(_single(), fp.hubbard_kernel([0], 1.0), kT=0.1, density=0.9, nk=64, n_freq=4096)
+            ff.run_flex(_single(), fp.hubbard_kernel([0], 1.0), kT=0.1, density=0.9, nk=64, n_freq=4096, use_cpp=False)
         self.assertEqual(ctx.exception.structured["reason"], "flex_too_large")
 
     def test_three_dimensional_mesh_diis_and_parameter_scan(self):

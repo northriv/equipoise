@@ -565,7 +565,7 @@ def run_flex(
     initial_mu: float | None = None,
     shift_fermi: bool = True,
     max_bytes: float = 2.0e9,
-    use_cpp: bool = False,
+    use_cpp: bool = True,
 ) -> FlexResult:
     """
     Self-consistent FLEX normal state at fixed electron `density` (per cell, both spins) on a 2D
@@ -576,8 +576,10 @@ def run_flex(
     bare bubble and may be Stoner-unstable where the self-consistent state is not. If the dressed
     Stoner factor reaches 1 during a step, an intermediate interaction strength is inserted
     (half way from the last converged one), up to `max_ramp_splits` times; then the run is refused.
-    `n_freq` fermionic frequencies on each side (`2 n_freq` in all). Automatically dispatches to
-    the C++20 `Eigen` + `kamepoolalloc` streaming kernel when available and `use_cpp=True`.
+    `n_freq` fermionic frequencies on each side (`2 n_freq` in all). Runs the C++20 `Eigen` +
+    `kamepoolalloc` kernel when `equipoise_cpp` is built (`use_cpp=True`, the default) and the NumPy
+    implementation otherwise; `FlexResult.backend_used` records which. The C++ kernel uses all cores
+    unless `EQUIPOISE_NUM_THREADS` or `OMP_NUM_THREADS` is set.
     """
     nk_tup = _normalize_nk(nk)
     nk_tot = int(np.prod(nk_tup))

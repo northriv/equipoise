@@ -139,7 +139,7 @@ def run_flex_hartree_fock(
     hf_tol: float = 1.0e-5,
     hf_max_iter: int = 60,
     initial_sigma_static: np.ndarray | None = None,
-    use_cpp: bool = False,
+    use_cpp: bool = True,
     **flex_kwargs: Any,
 ) -> FlexHartreeFockResult:
     """
