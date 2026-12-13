@@ -1,0 +1,2373 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Thermal Pure Quantum State (`cTPQ` / `mTPQ`) Finite-Temperature & Real-Time Dynamical Engine (`equipoise.tpq`)
+=============================================================================================================
+
+Implements sign-problem-free, entanglement-free, `O(D)`-memory Thermal Pure Quantum (TPQ) state
+thermodynamics and real-time dynamical correlation solvers for general 1D/2D/3D frustrated spin
+systems (`SpinModelSpec`, `FrustratedSpin2DModel`, `CrystalSpinGraph`) and canonical-doping
+correlated fermion systems (`FermionicLatticeModel`, `MultilayerHubbardModel`, `FermionGraphModel`)
+in pure Python + NumPy (zero `scipy`) with automatic multi-core C++20 `Eigen` + `kamestm`
+acceleration (`use_cpp=True`):
+
+1. **Canonical TPQ (`cTPQ`) with Exact Forward-Mode Tangent Chebyshev Kubo Susceptibility**:
+   - Cools Haar-uniform random vectors `|0>` (`|| |0> ||_2^2 == D`) along `|\beta_j> = exp(-\beta_j H / 2) |0>`
+     [S. Sugiura & A. Shimizu, *Phys. Rev. Lett.* **111**, 010401 (2013)] via substepped
+     exponentially-scaled Bessel-Chebyshev expansion (`\alpha_{\mathrm{step}} \le 2.5`, 14+ digit
+     precision, strictly `O(D)` vector memory with zero `D x M` Krylov basis storage).
+   - Evaluates the **true canonical Kubo susceptibility** (`[H, M_a] != 0` safe, converging to the
+     exact finite Van Vleck plateau as `T -> 0` without false `1 / T` Curie divergence) via
+     **forward-mode tangent Chebyshev differentiation**
+     `|\partial_\gamma \beta_j> = \partial_{h_\gamma} exp(-\beta_j (H - h \cdot M) / 2) |0>|_{h=0}`:
+         `\chi_{ab}^{\mathrm{Kubo}}(T) = \frac{1}{N_{\mathrm{sites}}} \left( \frac{\overline{2\,\mathrm{Re}\langle \partial_b \beta | M_a | \beta \rangle}}{\overline{\langle \beta | \beta \rangle}} - \beta \langle M_a \rangle_T \langle M_b \rangle_T \right)`
+     eliminating finite-difference `\pm \delta B` step-size bias and low-temperature Zeeman saturation.
+
+2. **2-Vector Microcanonical TPQ (`mTPQ`) & Finite-Size Ensemble-Equivalence Audit**:
+   - Iterates `|k + 1> = (E_{\mathrm{top}} - H) |k>` [S. Sugiura & A. Shimizu, *Phys. Rev. Lett.*
+     **108**, 240401 (2012)] using only **2 statevectors in RAM**, recording microcanonical
+     trajectories `(k, T_{\mathrm{micro}}(k), u_k)` alongside the exact positive-weight Legendre
+     canonical series (`G_{2k} = <k|k>`, `G_{2k+1} = (E_{\mathrm{top}} - E_k) G_{2k}`) and auditing
+     finite-size ensemble equivalence between `cTPQ` and `mTPQ`.
+
+3. **Canonical-Doping Fermion TPQ & Ensemble-1RDM-Wick-Subtracted Finite-T Pairing**:
+   - Evaluates `U(T)`, `C_v(T)`, `S_{\mathrm{canon}}(T)`, double occupancy `d(T)`, spin-bond
+     correlations `<S_u . S_v>_T` (tracking spin-gap / short-range AFM crossover `T^*`), and
+     connected superconducting pair correlations `P^{\mathrm{conn}}(T)` subtracted against the
+     ensemble-averaged thermal 1-RDMs `G_{\uparrow}(T), G_{\downarrow}(T)` inside the Leave-One-Out
+     Jackknife estimator — guaranteeing `P^{\mathrm{conn}}(T) == 0` identically at `U = V = J = 0`
+     across all temperatures `T > 0` and finite cluster sizes.
+
+4. **Two-Vector Real-Time Symmetric Wightman `cTPQ` Dynamical Structure Factor & Moriya NMR `1/T_1(T)`**:
+   - Prepares `|\psi_L(0)> = exp(-\beta H / 4) |0>` and `|\psi_R(0)> = exp(-\beta H / 2) O_{r_0, b} |\psi_L(0)>`,
+     evolves both in real time via Bessel-Chebyshev polynomials `exp(-i H \Delta t)`, and evaluates
+     the exact KMS-compliant symmetric Wightman spacetime tensor
+     `G^W_{j a, r_0 b}(t; T) = Z^{-1} \mathrm{Tr}[e^{-\beta H / 2} \delta O_{j, a}(t) e^{-\beta H / 2} \delta O_{r_0, b}(0)]`
+     without single-state thermal energy-variance broadening artifacts.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .camps import PauliSumTable
+from .fermion import FermionicLatticeModel
+from .ftlm import (
+    _build_cpp_spin_spec_dict,
+    _build_spin1_operators,
+    _build_spin_half_operators,
+    _deflate_low_eigenstates,
+    _jackknife_mean_and_se,
+    _lanczos_ritz_decomposition,
+    _resolve_spin_g_tensor,
+)
+from .lab import SpinModelSpec, analyze_model
+from .multilayer_hubbard import MultilayerHubbardModel
+from .plateaus import FrustratedSpin2DModel
+from .single_ion import _expm1c
+from .stm import _cpp, scoped_solver_run, stm_check_stopped
+from .thermo_dynamics import (
+    FiniteTDynamicsResult,
+    _build_local_observable_site_ops,
+    _compute_si_moriya_nmr_t1,
+    _extract_lattice_geometry,
+    _extract_purification_hamiltonian,
+    _resolve_component_indices,
+    _wightman_tensor_time_to_frequency_spectra,
+    _wightman_time_to_frequency_spectra,
+)
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    R_GAS_J_PER_MOL_K,
+    energy_to_mev,
+)
+
+
+# ============================================================================
+# 1. Pure-NumPy Miller Bessel Recurrences & Spectral Bound Estimator
+# ============================================================================
+
+
+def _scaled_bessel_i_series_py(alpha: float, tol: float = 1.0e-15) -> np.ndarray:
+    """Returns `tilde_I_n(alpha) = exp(-alpha) I_n(alpha)` (`n = 0 .. M`) via Miller downward recurrence."""
+    if alpha <= 1.0e-15:
+        return np.array([1.0], dtype=np.float64)
+    n_start = max(44, int(math.ceil(alpha)) + 36)
+    b = np.zeros(n_start + 2, dtype=np.float64)
+    b[n_start] = 1.0
+    for n in range(n_start, 0, -1):
+        b[n - 1] = (2.0 * float(n) / alpha) * b[n] + b[n + 1]
+        if b[n - 1] > 1.0e120:
+            b[n - 1 : n_start + 1] *= 1.0e-120
+    norm_s = float(b[0] + 2.0 * np.sum(b[1 : n_start + 1]))
+    out = b[: n_start + 1] / norm_s
+    nz = np.where(2.0 * out >= tol)[0]
+    m_keep = int(nz[-1]) if nz.size > 0 else 0
+    return out[: m_keep + 1].copy()
+
+
+def _bessel_j_series_small_z_py(z: float, tol: float = 1.0e-15) -> np.ndarray:
+    """Returns `J_n(z)` (`0 <= z <= 2.2`, `n = 0 .. M`) via Miller downward recurrence."""
+    if z <= 1.0e-15:
+        return np.array([1.0], dtype=np.float64)
+    n_start = max(44, int(math.ceil(z)) + 36)
+    b = np.zeros(n_start + 2, dtype=np.float64)
+    b[n_start] = 1.0
+    for n in range(n_start, 0, -1):
+        b[n - 1] = (2.0 * float(n) / z) * b[n] - b[n + 1]
+        if abs(b[n - 1]) > 1.0e120:
+            b[n - 1 : n_start + 1] *= 1.0e-120
+    norm_s = float(b[0] + 2.0 * np.sum(b[2 : n_start + 1 : 2]))
+    out = b[: n_start + 1] / norm_s
+    nz = np.where(2.0 * np.abs(out) >= tol)[0]
+    m_keep = int(nz[-1]) if nz.size > 0 else 0
+    return out[: m_keep + 1].copy()
+
+
+def _estimate_spectral_bounds_3term_py(
+    h_mv: Callable[[np.ndarray], np.ndarray],
+    dim: int,
+    rng: np.random.Generator,
+    n_steps: int = 32,
+) -> Tuple[float, float]:
+    if dim <= 1:
+        v = float(np.real(h_mv(np.ones(1, dtype=np.complex128))[0]))
+        return v - 0.5, v + 0.5
+    q_prev = np.zeros(dim, dtype=np.complex128)
+    q_cur = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+    q_cur /= max(1.0e-30, float(np.linalg.norm(q_cur)))
+    alphas: List[float] = []
+    betas: List[float] = []
+    m_lim = min(int(n_steps), dim)
+    b_prev = 0.0
+    for step in range(m_lim):
+        w = np.asarray(h_mv(q_cur), dtype=np.complex128)
+        if step > 0:
+            w = w - b_prev * q_prev
+        ak = float(np.real(np.vdot(q_cur, w)))
+        alphas.append(ak)
+        if step == m_lim - 1:
+            break
+        w = w - ak * q_cur
+        bk = float(np.linalg.norm(w))
+        if bk <= 1.0e-12:
+            break
+        betas.append(bk)
+        q_prev = q_cur
+        q_cur = w / bk
+        b_prev = bk
+    t_mat = np.diag(np.asarray(alphas, dtype=np.float64))
+    if betas:
+        ba = np.asarray(betas[: len(alphas) - 1], dtype=np.float64)
+        t_mat += np.diag(ba, k=1) + np.diag(ba, k=-1)
+    ew = np.linalg.eigvalsh(t_mat)
+    lmin, lmax = float(ew[0]), float(ew[-1])
+    span = max(1.0, lmax - lmin)
+    btail = float(betas[-1]) if betas else 0.0
+    return lmin - btail - 0.15 * span - 0.25, lmax + btail + 0.15 * span + 0.25
+
+
+# ============================================================================
+# 2. `TPQResult` & `run_tpq_thermodynamics` (Spin-1/2, Spin-1, and U(1)_{S^z} Sectors)
+# ============================================================================
+
+
+@dataclass
+class TPQResult:
+    """
+    Certified Thermal Pure Quantum (`cTPQ` / `mTPQ`) thermodynamic, tangent-Chebyshev Kubo
+    susceptibility, custom observable, and finite-size ensemble-equivalence audit profiles.
+    """
+
+    method_used: str
+    backend_used: str
+    hilbert_dim: int
+    num_sites: int
+    n_samples: int
+    n_deflated: int
+    temperatures_K: np.ndarray
+    internal_energy_per_site_meV: np.ndarray
+    internal_energy_err_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_err_J_per_mol_K: np.ndarray
+    entropy_J_per_mol_K: np.ndarray
+    entropy_err_J_per_mol_K: np.ndarray
+    magnetization_per_site_muB: np.ndarray
+    magnetization_err_muB: np.ndarray
+    chi_kubo_tensor_emu_per_mol: np.ndarray
+    chi_kubo_tensor_err_emu_per_mol: np.ndarray
+    chi_iso_emu_per_mol: np.ndarray
+    chi_iso_err_emu_per_mol: np.ndarray
+    van_vleck_chi_added_emu_per_mol: np.ndarray
+    custom_observables_mean: Dict[str, np.ndarray] = field(default_factory=dict)
+    custom_observables_err: Dict[str, np.ndarray] = field(default_factory=dict)
+    mtpq_steps: np.ndarray | None = None
+    mtpq_temperature_K: np.ndarray | None = None
+    mtpq_energy_per_site_meV: np.ndarray | None = None
+    mtpq_energy_variance_meV2: np.ndarray | None = None
+    mtpq_canonical_u_per_site_meV: np.ndarray | None = None
+    mtpq_canonical_u_err_meV: np.ndarray | None = None
+    mtpq_canonical_cv_J_mol_K: np.ndarray | None = None
+    mtpq_canonical_cv_err_J_mol_K: np.ndarray | None = None
+    mtpq_canonical_s_J_mol_K: np.ndarray | None = None
+    mtpq_canonical_s_err_J_mol_K: np.ndarray | None = None
+    ensemble_equivalence_audit: Dict[str, Any] = field(default_factory=dict)
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "method_used": self.method_used,
+            "backend_used": self.backend_used,
+            "hilbert_dim": int(self.hilbert_dim),
+            "num_sites": int(self.num_sites),
+            "n_samples": int(self.n_samples),
+            "n_deflated": int(self.n_deflated),
+            "temperatures_K": self.temperatures_K.tolist(),
+            "internal_energy_per_site_meV": self.internal_energy_per_site_meV.tolist(),
+            "internal_energy_err_meV": self.internal_energy_err_meV.tolist(),
+            "specific_heat_J_per_mol_K": self.specific_heat_J_per_mol_K.tolist(),
+            "specific_heat_err_J_per_mol_K": self.specific_heat_err_J_per_mol_K.tolist(),
+            "entropy_J_per_mol_K": self.entropy_J_per_mol_K.tolist(),
+            "entropy_err_J_per_mol_K": self.entropy_err_J_per_mol_K.tolist(),
+            "chi_iso_emu_per_mol": self.chi_iso_emu_per_mol.tolist(),
+            "chi_iso_err_emu_per_mol": self.chi_iso_err_emu_per_mol.tolist(),
+            "chi_zz_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist(),
+            "magnetization_per_site_muB": self.magnetization_per_site_muB.tolist(),
+            "custom_observables_mean": {k: v.tolist() for k, v in self.custom_observables_mean.items()},
+            "ensemble_equivalence_audit": dict(self.ensemble_equivalence_audit),
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+def _build_ensemble_audit(
+    temps_K: np.ndarray,
+    u_ctpq: np.ndarray | None,
+    u_err_ctpq: np.ndarray | None,
+    cv_ctpq: np.ndarray | None,
+    cv_err_ctpq: np.ndarray | None,
+    u_mtpq_can: np.ndarray | None,
+    u_err_mtpq_can: np.ndarray | None,
+    cv_mtpq_can: np.ndarray | None,
+    cv_err_mtpq_can: np.ndarray | None,
+    mtpq_t_K: np.ndarray | None,
+    mtpq_u_site: np.ndarray | None,
+    num_sites: int,
+) -> Dict[str, Any]:
+    warnings_list: List[str] = []
+    audit: Dict[str, Any] = {"audited": False, "warnings": warnings_list}
+    if u_ctpq is not None and u_mtpq_can is not None and cv_ctpq is not None and cv_mtpq_can is not None:
+        du = np.abs(u_ctpq - u_mtpq_can)
+        dcv = np.abs(cv_ctpq - cv_mtpq_can)
+        sigma_u = np.sqrt(
+            np.maximum(0.0, (u_err_ctpq ** 2 if u_err_ctpq is not None else 0.0))
+            + np.maximum(0.0, (u_err_mtpq_can ** 2 if u_err_mtpq_can is not None else 0.0))
+        )
+        tol_u = np.maximum(5.0e-3, 4.0 * sigma_u)
+        consistent = bool(np.all(du <= tol_u))
+        audit["audited"] = True
+        audit["ctpq_vs_mtpq_legendre_max_du_meV"] = float(np.max(du))
+        audit["ctpq_vs_mtpq_legendre_max_dcv_J_mol_K"] = float(np.max(dcv))
+        audit["ctpq_vs_mtpq_legendre_consistent"] = consistent
+        if not consistent:
+            warnings_list.append(
+                f"cTPQ and Legendre-transformed mTPQ differ by {float(np.max(du)):.4g} meV/site; "
+                "increase mtpq_max_steps or n_samples."
+            )
+
+    if u_ctpq is not None and mtpq_t_K is not None and mtpq_u_site is not None and mtpq_t_K.size >= 4:
+        # Interpolate direct microcanonical `(T_micro(k), u_k)` against canonical `u(T)` inside overlap window
+        t_hi = float(np.max(mtpq_t_K))
+        t_lo = float(np.min(mtpq_t_K))
+        mask = (temps_K >= max(t_lo * 1.15, 1.0e-6)) & (temps_K <= t_hi * 0.85)
+        if np.any(mask):
+            ord_m = np.argsort(mtpq_t_K)
+            u_micro_interp = np.interp(temps_K[mask], mtpq_t_K[ord_m], mtpq_u_site[ord_m])
+            gap_mc = float(np.max(np.abs(u_micro_interp - u_ctpq[mask])))
+            audit["microcanonical_vs_canonical_max_du_meV"] = gap_mc
+            if num_sites <= 16 and gap_mc > 0.05:
+                warnings_list.append(
+                    f"Finite-size microcanonical vs canonical energy difference {gap_mc:.3g} meV/site "
+                    f"on N={num_sites} cluster (expected O(1/N) ensemble difference)."
+                )
+    return audit
+
+
+def _try_extract_u1_sz_bonds(
+    sp: SpinModelSpec,
+    energy_scale_meV: float,
+) -> Tuple[int, List[float], List[Tuple[int, int, float, float, float]], float] | None:
+    """
+    If `sp` is a Spin-1/2 model strictly conserving `U(1)_{S^z}` (`[H, S_tot^z] == 0`), extracts
+    `(n_sites, hz_site_meV, [(u, v, j_xy_meV, j_z_meV, dz_meV)], g_zz)`. Returns `None` otherwise.
+    """
+    if sp.is_spin1:
+        return None
+    scale = float(energy_scale_meV)
+    b_cub = tuple(float(x) for x in sp.resolved_b_cubic())
+    if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+        bz_eff = float(b_cub[2]) if abs(b_cub[2]) > 1.0e-15 else float(sp.hz or 0.0)
+        fmod = FrustratedSpin2DModel(
+            sp.family,
+            l1=int(sp.l1),
+            l2=int(sp.l2),
+            bc_x=str(sp.bc_x),
+            bc_y=str(sp.bc_y),
+            cluster_preset=sp.cluster_preset,
+            J=float(sp.J if sp.J is not None else 1.0),
+            Jz=sp.Jz,
+            J_prime=sp.J_prime,
+            Jz_prime=sp.Jz_prime,
+            Dm=tuple(float(x) for x in (sp.Dm or (0.0, 0.0, 0.0))),
+            B_field=(float(b_cub[0]), float(b_cub[1]), bz_eff),
+            vacancy_sites=sp.vacancy_sites,
+            pinning_field=float(getattr(sp, "pinning_field", 0.0) or 0.0),
+            pinning_sublattice=int(getattr(sp, "pinning_sublattice", 0) or 0),
+        )
+        if not fmod.u1_sz_conserved:
+            return None
+        vac_set = set(fmod.vacancy_sites)
+        active_sites = [s for s in range(fmod.n_sites) if s not in vac_set]
+        n_act = len(active_sites)
+        site_to_act = {s: idx for idx, s in enumerate(active_sites)}
+        hz_act = [
+            scale
+            * (
+                float(fmod.eff_field[2])
+                + float(fmod.local_hz[s])
+                + (
+                    float(fmod.pinning_field)
+                    if (abs(fmod.pinning_field) > 1.0e-15 and int(fmod.three_color_labels[s]) == int(fmod.pinning_sublattice))
+                    else 0.0
+                )
+            )
+            for s in active_sites
+        ]
+        btups = [
+            (
+                int(site_to_act[b.u]),
+                int(site_to_act[b.v]),
+                scale * float(b.j_xy),
+                scale * float(b.j_z),
+                scale * float(b.dm_vec[2]),
+            )
+            for b in fmod.bonds
+        ]
+        g_mat = _resolve_spin_g_tensor(sp, None, is_spin1=False)
+        return n_act, hz_act, btups, float(g_mat[2, 2])
+
+    if sp.family == "heisenberg_xyz_chain":
+        jx = float(sp.J if sp.Jx is None else sp.Jx)
+        jy = float(sp.J if sp.Jy is None else sp.Jy)
+        jz = float(sp.J if sp.Jz is None else sp.Jz)
+        dm = tuple(float(x) for x in (sp.Dm or (0.0, 0.0, 0.0)))
+        if (
+            abs(jx - jy) > 1.0e-12
+            or abs(float(sp.hx or 0.0)) > 1.0e-12
+            or abs(b_cub[0]) > 1.0e-12
+            or abs(b_cub[1]) > 1.0e-12
+            or abs(dm[0]) > 1.0e-12
+            or abs(dm[1]) > 1.0e-12
+        ):
+            return None
+        n_s = int(sp.resolved_n_sites())
+        hz_v = scale * float(b_cub[2])
+        hz_site = [hz_v] * n_s
+        max_b = n_s if (str(sp.bc_x) == "periodic" and n_s > 2) else (n_s - 1)
+        btups = [
+            (i, (i + 1) % n_s, scale * jx, scale * jz, scale * dm[2])
+            for i in range(max_b)
+        ]
+        g_mat = _resolve_spin_g_tensor(sp, None, is_spin1=False)
+        return n_s, hz_site, btups, float(g_mat[2, 2])
+
+    return None
+
+
+def _chebyshev_cool_step_py(
+    h_mv: Callable[[np.ndarray], np.ndarray],
+    m_mvs: Sequence[Callable[[np.ndarray], np.ndarray]],
+    c_center: float,
+    a_halfwidth: float,
+    dbeta: float,
+    v_def: np.ndarray | None,
+    psi_norm: np.ndarray,
+    log_half_z: float,
+    propagate_tangents: bool,
+    eta_list: List[np.ndarray],
+) -> Tuple[np.ndarray, float, List[np.ndarray]]:
+    if dbeta <= 0.0:
+        return psi_norm, log_half_z, eta_list
+
+    def _proj(v: np.ndarray) -> np.ndarray:
+        if v_def is None or v_def.shape[1] == 0:
+            return v
+        v = v - v_def @ (v_def.conj().T @ v)
+        return v - v_def @ (v_def.conj().T @ v)
+
+    inv_a = 1.0 / a_halfwidth
+
+    def _ht(v: np.ndarray) -> np.ndarray:
+        return _proj((np.asarray(h_mv(v), dtype=np.complex128) - c_center * v) * inv_a)
+
+    alpha_tot = 0.5 * dbeta * a_halfwidth
+    n_sub = max(1, int(math.ceil(alpha_tot / 2.5)))
+    db_sub = dbeta / float(n_sub)
+    alpha = 0.5 * db_sub * a_halfwidth
+    ti_bess = _scaled_bessel_i_series_py(alpha, 1.0e-15)
+    mc = int(ti_bess.size) - 1
+
+    psi = psi_norm
+    ell = float(log_half_z)
+    etas = [e.copy() for e in eta_list] if propagate_tangents else []
+
+    for _ in range(n_sub):
+        v_prev = psi
+        phi_acc = ti_bess[0] * v_prev
+        vp_prev = [e.copy() for e in etas] if propagate_tangents else []
+        zeta_acc = [ti_bess[0] * e for e in vp_prev] if propagate_tangents else []
+
+        if mc >= 1:
+            v_cur = _ht(v_prev)
+            w1 = -2.0 * float(ti_bess[1])
+            phi_acc = phi_acc + w1 * v_cur
+            vp_cur: List[np.ndarray] = []
+            if propagate_tangents:
+                for g in range(3):
+                    mv0 = _proj(np.asarray(m_mvs[g](v_prev), dtype=np.complex128))
+                    c1 = _ht(vp_prev[g]) - inv_a * mv0
+                    vp_cur.append(c1)
+                    zeta_acc[g] = zeta_acc[g] + w1 * c1
+
+            for n in range(1, mc):
+                v_nxt = 2.0 * _ht(v_cur) - v_prev
+                wn1 = (-2.0 if ((n + 1) & 1) else 2.0) * float(ti_bess[n + 1])
+                phi_acc = phi_acc + wn1 * v_nxt
+                if propagate_tangents:
+                    for g in range(3):
+                        mvn = _proj(np.asarray(m_mvs[g](v_cur), dtype=np.complex128))
+                        cn1 = 2.0 * _ht(vp_cur[g]) - (2.0 * inv_a) * mvn - vp_prev[g]
+                        zeta_acc[g] = zeta_acc[g] + wn1 * cn1
+                        vp_prev[g] = vp_cur[g]
+                        vp_cur[g] = cn1
+                v_prev = v_cur
+                v_cur = v_nxt
+
+        phi_acc = _proj(phi_acc)
+        rn = max(1.0e-300, float(np.linalg.norm(phi_acc)))
+        psi = phi_acc / rn
+        if propagate_tangents:
+            etas = [_proj(z) / rn for z in zeta_acc]
+        ell += math.log(rn) + alpha - 0.5 * db_sub * c_center
+
+    return psi, ell, etas
+
+
+def run_tpq_thermodynamics(
+    spec: SpinModelSpec | FrustratedSpin2DModel | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    ensemble: str = "both",
+    use_u1_sectors: str | bool = False,
+    exact_sector_cutoff: int = 512,
+    energy_unit: str | None = None,
+    g_tensor: np.ndarray | None = None,
+    van_vleck_chi_emu_per_mol: np.ndarray | None = None,
+    include_metadata_van_vleck: bool = True,
+    compute_susceptibility: bool = True,
+    custom_observables: Mapping[str, PauliSumTable | Callable[[np.ndarray], float]] | None = None,
+    n_samples: int = 16,
+    n_deflate: int = 4,
+    mtpq_max_steps: int = 0,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> TPQResult:
+    """
+    Evaluates finite-temperature thermodynamics (`U(T)`, `C_v(T)`, `S(T)`, `<M(T)>`), exact
+    forward-mode tangent-Chebyshev Kubo susceptibility `chi_{ab}^{Kubo}(T)` [`emu / mol`],
+    custom multi-body observable expectations, and finite-size microcanonical-vs-canonical
+    ensemble equivalence via Thermal Pure Quantum (`cTPQ` / `mTPQ`) states.
+
+    - `ensemble`: `"both"` (default: runs both `cTPQ` and 2-vector `mTPQ` and audits their agreement),
+      `"ctpq"`, or `"mtpq"`.
+    - `use_u1_sectors`: `True` or `"auto"` decomposes `U(1)_{S^z}`-conserving spin-1/2 models across
+      `n_down = 0 .. N` magnetization sectors (`N <= 26` in C++20), solving small sectors (`dim <= exact_sector_cutoff`)
+      by exact diagonalization and larger sectors by `cTPQ` (`chi_{zz}` longitudinal susceptibility).
+    """
+    t0 = time.perf_counter()
+    if isinstance(spec, FrustratedSpin2DModel):
+        sp = SpinModelSpec(
+            family=spec.family,
+            l1=spec.l1,
+            l2=spec.l2,
+            bc_x=spec.bc_x,
+            bc_y=spec.bc_y,
+            cluster_preset=spec.cluster_preset,
+            J=spec.J,
+            Jz=spec.Jz,
+            J_prime=spec.J_prime,
+            Jz_prime=spec.Jz_prime,
+            Dm=tuple(float(x) for x in spec.Dm),
+            B_cubic=(float(spec.B_field[0]), float(spec.B_field[1]), float(spec.B_field[2])),
+            vacancy_sites=tuple(spec.vacancy_sites),
+        )
+    elif isinstance(spec, SpinModelSpec):
+        sp = spec
+    else:
+        sp = SpinModelSpec.from_dict(dict(spec))
+
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+
+    ens = str(ensemble).strip().lower()
+    if ens == "tpq":
+        ens = "both"
+    if ens not in ("ctpq", "mtpq", "both"):
+        raise ValueError(f"Unsupported TPQ ensemble {ensemble!r}; expected 'ctpq', 'mtpq', or 'both'.")
+
+    if energy_unit is not None:
+        e_unit = str(energy_unit)
+    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+        e_unit = str(sp.metadata["energy_unit"])
+    else:
+        e_unit = "meV"
+    e_scale = float(energy_to_mev(1.0, e_unit))
+
+    if (
+        sp.is_bosonic
+        or sp.is_fermionic
+        or sp.is_multilayer_hubbard
+        or sp.is_kondo_lattice
+        or sp.is_periodic_anderson
+        or sp.is_impurity
+        or getattr(sp, "is_custom_fermion_lattice", False)
+    ):
+        raise ValueError(
+            f"run_tpq_thermodynamics targets spin-1/2 and spin-1 models (got family={sp.family!r}); "
+            "use run_fermion_tpq_thermodynamics for canonical correlated fermion models."
+        )
+
+    vv_molar = np.zeros((3, 3), dtype=np.float64)
+    b_vec_T = np.zeros(3, dtype=np.float64)
+    if van_vleck_chi_emu_per_mol is not None:
+        vv_molar = np.asarray(van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
+    elif include_metadata_van_vleck and isinstance(sp.metadata, Mapping):
+        od_meta = sp.metadata.get("operator_dictionary")
+        if isinstance(od_meta, Mapping) and "van_vleck_chi_emu_per_mol" in od_meta:
+            vv_molar = np.asarray(od_meta["van_vleck_chi_emu_per_mol"], dtype=np.float64).reshape(3, 3)
+        if "B_cubic_T" in sp.metadata:
+            b_vec_T = np.asarray(sp.metadata["B_cubic_T"], dtype=np.float64).reshape(3)
+    vv_ion = vv_molar / CHI_ION_MEV_TO_EMU_PER_MOL
+    mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * b_vec_T)
+
+    # Optional U(1)_{S^z} multi-sector hybrid exact + cTPQ fast path (enables N = 20..26 frustrated 2D clusters!)
+    want_u1 = (
+        (use_u1_sectors is True)
+        or (str(use_u1_sectors).strip().lower() == "auto" and int(sp.P) > 16 and not custom_observables)
+    )
+    if want_u1 and not custom_observables:
+        u1_ext = _try_extract_u1_sz_bonds(sp, e_scale)
+        if u1_ext is not None and use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_u1_sz_sectors_cpp"):
+            n_act_u1, hz_u1, b_u1, g_zz_u1 = u1_ext
+            if g_tensor is not None:
+                g_zz_u1 = float(np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)[2, 2])
+            rc = _cpp.run_tpq_u1_sz_sectors_cpp(
+                int(n_act_u1),
+                hz_u1,
+                b_u1,
+                temps,
+                float(g_zz_u1),
+                float(vv_molar[2, 2]),
+                float(mu_vv_per_site[2]),
+                int(max(2, int(n_samples))),
+                int(exact_sector_cutoff),
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+            )
+            return TPQResult(
+                method_used=str(rc["method_used"]),
+                backend_used="cpp20_kamestm",
+                hilbert_dim=int(rc["hilbert_dim"]),
+                num_sites=int(rc["num_sites"]),
+                n_samples=int(rc["n_samples"]),
+                n_deflated=0,
+                temperatures_K=temps,
+                internal_energy_per_site_meV=np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64),
+                internal_energy_err_meV=np.asarray(rc["internal_energy_err_meV"], dtype=np.float64),
+                specific_heat_J_per_mol_K=np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64),
+                specific_heat_err_J_per_mol_K=np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64),
+                entropy_J_per_mol_K=np.asarray(rc["entropy_J_per_mol_K"], dtype=np.float64),
+                entropy_err_J_per_mol_K=np.asarray(rc["entropy_err_J_per_mol_K"], dtype=np.float64),
+                magnetization_per_site_muB=np.asarray(rc["magnetization_per_site_muB"], dtype=np.float64),
+                magnetization_err_muB=np.asarray(rc["magnetization_err_muB"], dtype=np.float64),
+                chi_kubo_tensor_emu_per_mol=np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64),
+                chi_kubo_tensor_err_emu_per_mol=np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64),
+                chi_iso_emu_per_mol=np.asarray(rc["chi_iso_emu_per_mol"], dtype=np.float64),
+                chi_iso_err_emu_per_mol=np.asarray(rc["chi_iso_err_emu_per_mol"], dtype=np.float64),
+                van_vleck_chi_added_emu_per_mol=vv_molar,
+                elapsed_s=time.perf_counter() - t0,
+            )
+
+    obs_dict = dict(custom_observables or {})
+    all_pauli_obs = all(isinstance(v, PauliSumTable) for v in obs_dict.values())
+    can_use_cpp = bool(
+        use_cpp
+        and _cpp is not None
+        and hasattr(_cpp, "run_tpq_spin_cpp")
+        and (all_pauli_obs and (not sp.is_spin1 or len(obs_dict) == 0))
+    )
+
+    if can_use_cpp:
+        _dim_cpp, _ns_cpp, cpp_spec_d = _build_cpp_spin_spec_dict(
+            sp,
+            energy_scale_meV=e_scale,
+            g_tensor_override=g_tensor,
+            max_qubits=24,
+            max_qutrits=13,
+        )
+        obs_names = list(obs_dict.keys())
+        obs_cpp_list = []
+        for nm in obs_names:
+            ot = obs_dict[nm]
+            assert isinstance(ot, PauliSumTable)
+            obs_cpp_list.append(
+                {
+                    "x": np.ascontiguousarray(ot.x_bits, dtype=np.uint8),
+                    "z": np.ascontiguousarray(ot.z_bits, dtype=np.uint8),
+                    "s": np.ascontiguousarray(ot.signs, dtype=np.uint8),
+                    "w": np.ascontiguousarray(ot.weights, dtype=np.float64),
+                }
+            )
+
+        r_samples = max(2, int(n_samples))
+        with scoped_solver_run(
+            action="run_tpq_thermodynamics",
+            family=sp.family,
+            solver=f"tpq_{ens}",
+        ) as (run_node, is_top):
+            if is_top:
+                run_node.init_finite_temperature(
+                    temps,
+                    solver=f"tpq_{ens}",
+                    total_units=r_samples,
+                    total_samples=r_samples,
+                    phase="tpq_sampling",
+                    backend="cpp20_kamestm",
+                )
+            rc = _cpp.run_tpq_spin_cpp(
+                cpp_spec_d,
+                obs_cpp_list,
+                temps,
+                vv_molar,
+                mu_vv_per_site,
+                bool(compute_susceptibility),
+                ens,
+                int(r_samples),
+                int(n_deflate),
+                int(mtpq_max_steps),
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+            )
+            cust_mean: Dict[str, np.ndarray] = {}
+            cust_err: Dict[str, np.ndarray] = {}
+            if obs_names and "custom_obs_mean" in rc:
+                cm = np.asarray(rc["custom_obs_mean"], dtype=np.float64)
+                ce = np.asarray(rc["custom_obs_err"], dtype=np.float64)
+                for idx_o, nm in enumerate(obs_names):
+                    cust_mean[nm] = cm[:, idx_o].copy()
+                    cust_err[nm] = ce[:, idx_o].copy()
+
+            u_c = np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64)
+            ue_c = np.asarray(rc["internal_energy_err_meV"], dtype=np.float64)
+            cv_c = np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64)
+            cve_c = np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64)
+            mt_u = (
+                np.asarray(rc["mtpq_canonical_u_per_site_meV"], dtype=np.float64)
+                if "mtpq_canonical_u_per_site_meV" in rc
+                else None
+            )
+            mt_ue = (
+                np.asarray(rc["mtpq_canonical_u_err_meV"], dtype=np.float64)
+                if "mtpq_canonical_u_err_meV" in rc
+                else None
+            )
+            mt_cv = (
+                np.asarray(rc["mtpq_canonical_cv_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_cv_J_mol_K" in rc
+                else None
+            )
+            mt_cve = (
+                np.asarray(rc["mtpq_canonical_cv_err_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_cv_err_J_mol_K" in rc
+                else None
+            )
+            mt_s = (
+                np.asarray(rc["mtpq_canonical_s_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_s_J_mol_K" in rc
+                else None
+            )
+            mt_se = (
+                np.asarray(rc["mtpq_canonical_s_err_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_s_err_J_mol_K" in rc
+                else None
+            )
+            mt_tk = np.asarray(rc["mtpq_temperature_K"], dtype=np.float64) if "mtpq_temperature_K" in rc else None
+            mt_uk = (
+                np.asarray(rc["mtpq_energy_per_site_meV"], dtype=np.float64)
+                if "mtpq_energy_per_site_meV" in rc
+                else None
+            )
+
+            audit = _build_ensemble_audit(
+                temps,
+                u_c if ens in ("ctpq", "both") else None,
+                ue_c if ens in ("ctpq", "both") else None,
+                cv_c if ens in ("ctpq", "both") else None,
+                cve_c if ens in ("ctpq", "both") else None,
+                mt_u,
+                mt_ue,
+                mt_cv,
+                mt_cve,
+                mt_tk,
+                mt_uk,
+                int(rc["num_sites"]),
+            )
+
+            res_out = TPQResult(
+                method_used=str(rc["method_used"]),
+                backend_used="cpp20_kamestm",
+                hilbert_dim=int(rc["hilbert_dim"]),
+                num_sites=int(rc["num_sites"]),
+                n_samples=int(rc["n_samples"]),
+                n_deflated=int(rc["n_deflated"]),
+                temperatures_K=temps,
+                internal_energy_per_site_meV=u_c,
+                internal_energy_err_meV=ue_c,
+                specific_heat_J_per_mol_K=cv_c,
+                specific_heat_err_J_per_mol_K=cve_c,
+                entropy_J_per_mol_K=np.asarray(rc["entropy_J_per_mol_K"], dtype=np.float64),
+                entropy_err_J_per_mol_K=np.asarray(rc["entropy_err_J_per_mol_K"], dtype=np.float64),
+                magnetization_per_site_muB=np.asarray(rc["magnetization_per_site_muB"], dtype=np.float64),
+                magnetization_err_muB=np.asarray(rc["magnetization_err_muB"], dtype=np.float64),
+                chi_kubo_tensor_emu_per_mol=np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64),
+                chi_kubo_tensor_err_emu_per_mol=np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64),
+                chi_iso_emu_per_mol=np.asarray(rc["chi_iso_emu_per_mol"], dtype=np.float64),
+                chi_iso_err_emu_per_mol=np.asarray(rc["chi_iso_err_emu_per_mol"], dtype=np.float64),
+                van_vleck_chi_added_emu_per_mol=vv_molar,
+                custom_observables_mean=cust_mean,
+                custom_observables_err=cust_err,
+                mtpq_steps=np.asarray(rc["mtpq_steps"], dtype=np.float64) if "mtpq_steps" in rc else None,
+                mtpq_temperature_K=mt_tk,
+                mtpq_energy_per_site_meV=mt_uk,
+                mtpq_energy_variance_meV2=(
+                    np.asarray(rc["mtpq_energy_variance_meV2"], dtype=np.float64)
+                    if "mtpq_energy_variance_meV2" in rc
+                    else None
+                ),
+                mtpq_canonical_u_per_site_meV=mt_u,
+                mtpq_canonical_u_err_meV=mt_ue,
+                mtpq_canonical_cv_J_mol_K=mt_cv,
+                mtpq_canonical_cv_err_J_mol_K=mt_cve,
+                mtpq_canonical_s_J_mol_K=mt_s,
+                mtpq_canonical_s_err_J_mol_K=mt_se,
+                ensemble_equivalence_audit=audit,
+                elapsed_s=time.perf_counter() - t0,
+            )
+            if is_top:
+                run_node.publish_python_finite_temperature(
+                    phase="completed",
+                    completed_units=r_samples,
+                    total_units=r_samples,
+                    state_label="done",
+                    u_per_site_meV=res_out.internal_energy_per_site_meV,
+                    c_J_mol_K=res_out.specific_heat_J_per_mol_K,
+                    s_J_mol_K=res_out.entropy_J_per_mol_K,
+                    chi_iso_emu_mol=(res_out.chi_iso_emu_per_mol if compute_susceptibility else None),
+                    sample_count=np.full(temps.size, r_samples, dtype=np.int32),
+                    backend="cpp20_kamestm",
+                )
+                run_node.mark_completed(certificate_issued=False)
+            return res_out
+
+    # Pure-Python + NumPy fallback (`use_cpp=False` or callable custom observables)
+    if sp.is_spin1:
+        dim, n_sites, h_mv, m_mvs, _ = _build_spin1_operators(
+            sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor
+        )
+    else:
+        dim, n_sites, h_mv, m_mvs, _ = _build_spin_half_operators(
+            sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor
+        )
+
+    obs_names = list(obs_dict.keys())
+    obs_evals: List[Callable[[np.ndarray], float]] = []
+    for nm in obs_names:
+        ov = obs_dict[nm]
+        if isinstance(ov, PauliSumTable):
+            obs_evals.append((lambda tab=ov: (lambda psi: float(np.real(np.vdot(psi, tab.apply_to_statevector(psi))))))())
+        else:
+            obs_evals.append(ov)
+    n_obs = len(obs_evals)
+
+    n_t = temps.size
+    r_samples = max(2, int(n_samples))
+    betas = 1.0 / (KB_MEV_PER_K * temps)
+    order = np.argsort(betas)
+    rng = np.random.default_rng(int(seed))
+
+    elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
+    c_center = 0.5 * (ehi + elo)
+    a_hw = max(0.5, 0.5 * (ehi - elo))
+    e_top = ehi
+
+    ew_low, v_low = _deflate_low_eigenstates(h_mv, dim, max(0, int(n_deflate)), rng)
+    k_def = int(v_low.shape[1])
+    dim_q = dim - k_def
+    v_def_opt = v_low if k_def > 0 else None
+
+    def _proj_q(vec: np.ndarray) -> np.ndarray:
+        vc = np.asarray(vec, dtype=np.complex128)
+        if k_def == 0:
+            return vc
+        vc = vc - v_low @ (v_low.conj().T @ vc)
+        return vc - v_low @ (v_low.conj().T @ vc)
+
+    do_ctpq = ens in ("ctpq", "both")
+    do_mtpq = ens in ("mtpq", "both")
+    k_mtpq = int(mtpq_max_steps)
+    if k_mtpq <= 0:
+        k_mtpq = int(min(5000, max(64, math.ceil(1.35 * float(betas[order[-1]]) * (e_top - elo) + 48.0))))
+
+    log_z_q_s = np.full((r_samples, n_t), -1.0e300, dtype=np.float64)
+    e1_q_s = np.zeros((r_samples, n_t), dtype=np.float64)
+    var_q_s = np.zeros((r_samples, n_t), dtype=np.float64)
+    m_q_s = np.zeros((r_samples, n_t, 3), dtype=np.float64)
+    kubo_q_s = np.zeros((r_samples, n_t, 9), dtype=np.float64)
+    cust_q_s = np.zeros((r_samples, n_t, n_obs), dtype=np.float64)
+
+    mt_log_z_q_s = np.full((r_samples, n_t), -1.0e300, dtype=np.float64)
+    mt_e1_q_s = np.zeros((r_samples, n_t), dtype=np.float64)
+    mt_var_q_s = np.zeros((r_samples, n_t), dtype=np.float64)
+    mt_t_hist_all: List[np.ndarray] = []
+    mt_u_hist_all: List[np.ndarray] = []
+    mt_v_hist_all: List[np.ndarray] = []
+
+    for s_i in range(r_samples):
+        stm_check_stopped()
+        if dim_q <= 0:
+            continue
+        psi0 = _proj_q(rng.standard_normal(dim) + 1j * rng.standard_normal(dim))
+        psi0 /= max(1.0e-30, float(np.linalg.norm(psi0)))
+        ell0 = 0.5 * math.log(float(dim_q))
+
+        if do_ctpq:
+            psi_cur = psi0.copy()
+            ell_cur = ell0
+            etas = [np.zeros(dim, dtype=np.complex128) for _ in range(3)] if compute_susceptibility else []
+            b_prev = 0.0
+            for ti_ord in order:
+                ti = int(ti_ord)
+                db = float(betas[ti]) - b_prev
+                psi_cur, ell_cur, etas = _chebyshev_cool_step_py(
+                    h_mv, m_mvs, c_center, a_hw, db, v_def_opt, psi_cur, ell_cur, bool(compute_susceptibility), etas
+                )
+                b_prev = float(betas[ti])
+                log_z_q_s[s_i, ti] = 2.0 * ell_cur
+                h_psi = np.asarray(h_mv(psi_cur), dtype=np.complex128)
+                e1 = float(np.real(np.vdot(psi_cur, h_psi)))
+                e1_q_s[s_i, ti] = e1
+                var_q_s[s_i, ti] = max(0.0, float(np.linalg.norm(h_psi - e1 * psi_cur) ** 2))
+                for a in range(3):
+                    m_psi = np.asarray(m_mvs[a](psi_cur), dtype=np.complex128)
+                    m_q_s[s_i, ti, a] = float(np.real(np.vdot(psi_cur, m_psi)))
+                    if compute_susceptibility:
+                        for b in range(3):
+                            kubo_q_s[s_i, ti, 3 * a + b] = 2.0 * float(np.real(np.vdot(etas[b], m_psi)))
+                for oi, fn_o in enumerate(obs_evals):
+                    cust_q_s[s_i, ti, oi] = float(fn_o(psi_cur))
+
+        if do_mtpq:
+            psi_k = psi0.copy()
+            lg2k = math.log(float(dim_q))
+            ek_h: List[float] = []
+            vk_h: List[float] = []
+            nuk_h: List[float] = []
+            lg_h: List[float] = []
+            t_tr: List[float] = []
+            u_tr: List[float] = []
+            v_tr: List[float] = []
+            for k in range(k_mtpq + 1):
+                wk = _proj_q(h_mv(psi_k))
+                ek = float(np.real(np.vdot(psi_k, wk)))
+                vk = max(0.0, float(np.linalg.norm(wk - ek * psi_k) ** 2))
+                dt = max(1.0e-12, e_top - ek)
+                ek_h.append(ek)
+                vk_h.append(vk)
+                lg_h.append(lg2k)
+                if k >= 1:
+                    t_tr.append((dt / (2.0 * float(k))) / KB_MEV_PER_K)
+                    u_tr.append(ek / float(n_sites))
+                    v_tr.append(vk)
+                if k == k_mtpq:
+                    nuk_h.append(dt)
+                    break
+                wk_nxt = _proj_q(e_top * psi_k - wk)
+                nu = max(1.0e-300, float(np.linalg.norm(wk_nxt)))
+                nuk_h.append(nu)
+                psi_k = wk_nxt / nu
+                lg2k += 2.0 * math.log(nu)
+
+            mt_t_hist_all.append(np.asarray(t_tr, dtype=np.float64))
+            mt_u_hist_all.append(np.asarray(u_tr, dtype=np.float64))
+            mt_v_hist_all.append(np.asarray(v_tr, dtype=np.float64))
+
+            m_tot = 2 * k_mtpq + 1
+            eref = min(ek_h) - 1.0e-6
+            dtop = e_top - eref
+            lgm = np.zeros(m_tot, dtype=np.float64)
+            etm = np.zeros(m_tot, dtype=np.float64)
+            e2m = np.zeros(m_tot, dtype=np.float64)
+            lfact = np.zeros(m_tot, dtype=np.float64)
+            if m_tot > 1:
+                lfact[1:] = np.cumsum(np.log(np.arange(1, m_tot, dtype=np.float64)))
+            for k in range(k_mtpq + 1):
+                ek = ek_h[k]
+                vk = vk_h[k]
+                dt = max(1.0e-14, e_top - ek)
+                et = max(0.0, ek - eref)
+                lgm[2 * k] = lg_h[k]
+                etm[2 * k] = et
+                e2m[2 * k] = et * et + vk
+                if k < k_mtpq:
+                    nu = nuk_h[k]
+                    etn = max(0.0, ek_h[k + 1] - eref)
+                    lgm[2 * k + 1] = lg_h[k] + math.log(dt)
+                    h1c = (et * dt - vk) / nu
+                    e1o = max(0.0, et - vk / dt)
+                    e2o = max(e1o * e1o, (nu / dt) * (dtop * h1c - nu * etn))
+                    etm[2 * k + 1] = e1o
+                    e2m[2 * k + 1] = e2o
+            m_idx_arr = np.arange(m_tot, dtype=np.float64)
+            for ti in range(n_t):
+                bv = float(betas[ti])
+                lw = m_idx_arr * math.log(bv) - lfact + lgm
+                mlw = float(np.max(lw))
+                wm = np.exp(lw - mlw)
+                sw = max(1.0e-300, float(np.sum(wm)))
+                em = float(np.sum(wm * etm)) / sw
+                vm = max(0.0, float(np.sum(wm * e2m)) / sw - em * em)
+                mt_log_z_q_s[s_i, ti] = -bv * e_top + mlw + math.log(sw)
+                mt_e1_q_s[s_i, ti] = eref + em
+                mt_var_q_s[s_i, ti] = vm
+
+    # Deterministic deflated P block
+    log_z_p = np.full(n_t, -1.0e300, dtype=np.float64)
+    e1_p = np.zeros(n_t, dtype=np.float64)
+    var_p = np.zeros(n_t, dtype=np.float64)
+    m_p = np.zeros((n_t, 3), dtype=np.float64)
+    kubo_p = np.zeros((n_t, 9), dtype=np.float64)
+    cust_p = np.zeros((n_t, n_obs), dtype=np.float64)
+
+    if k_def > 0:
+        e0_p = float(ew_low[0])
+        ew_p_rel = ew_low - e0_p
+        mp_vecs = [np.column_stack([m_mvs[a](v_low[:, n]) for n in range(k_def)]) for a in range(3)]
+        m_pp = [v_low.conj().T @ mp_vecs[a] for a in range(3)]
+        cust_diag_p = np.zeros((k_def, n_obs), dtype=np.float64)
+        for oi, fn_o in enumerate(obs_evals):
+            for n in range(k_def):
+                cust_diag_p[n, oi] = float(fn_o(v_low[:, n]))
+
+        i_pq_rel = np.zeros((n_t, 3, 3), dtype=np.float64)
+        if do_ctpq and compute_susceptibility:
+            for n_idx in range(k_def):
+                en_rel = float(ew_p_rel[n_idx])
+                for b in range(3):
+                    v_nb_q = _proj_q(mp_vecs[b][:, n_idx])
+                    norm_nb, ew_nb_raw, q_nb, u_nb = _lanczos_ritz_decomposition(h_mv, v_nb_q, 36, v_deflate=v_def_opt)
+                    if ew_nb_raw.size == 0 or norm_nb <= 1.0e-14:
+                        continue
+                    ew_nb_rel = np.maximum(0.0, ew_nb_raw - e0_p)
+                    u0_nb = u_nb[0, :]
+                    e_min_pq = np.minimum(en_rel, ew_nb_rel)
+                    abs_de_pq = np.abs(ew_nb_rel - en_rel)
+                    w_pq_a = [
+                        norm_nb * u0_nb * np.real((mp_vecs[a][:, n_idx].conj().T @ q_nb) @ u_nb)
+                        for a in range(3)
+                    ]
+                    for ti, bv in enumerate(betas):
+                        kern_pq = np.exp(-bv * e_min_pq) * bv * _expm1c(-bv * abs_de_pq)
+                        for a in range(3):
+                            i_pq_rel[ti, a, b] += float(np.sum(kern_pq * w_pq_a[a]))
+
+        e_min_pp = np.minimum(ew_p_rel[:, None], ew_p_rel[None, :])
+        abs_de_pp = np.abs(ew_p_rel[None, :] - ew_p_rel[:, None])
+        s_pp = np.empty((3, 3, k_def, k_def), dtype=np.float64)
+        for a in range(3):
+            for b in range(a, 3):
+                pr = np.real(m_pp[a] * m_pp[b].T)
+                s_pp[a, b] = pr
+                s_pp[b, a] = pr
+
+        for ti, bv in enumerate(betas):
+            bp = np.exp(-bv * ew_p_rel)
+            zp = max(1.0e-300, float(np.sum(bp)))
+            pp = bp / zp
+            log_z_p[ti] = -bv * e0_p + math.log(zp)
+            em = float(np.sum(pp * ew_p_rel))
+            e1_p[ti] = e0_p + em
+            var_p[ti] = float(np.sum(pp * ((ew_p_rel - em) ** 2)))
+            for a in range(3):
+                m_p[ti, a] = float(np.sum(pp * np.real(np.diag(m_pp[a]))))
+            for oi in range(n_obs):
+                cust_p[ti, oi] = float(np.sum(pp * cust_diag_p[:, oi]))
+            if do_ctpq and compute_susceptibility:
+                kern_pp = (np.exp(-bv * e_min_pp) / zp) * bv * _expm1c(-bv * abs_de_pp)
+                k_tot_p = np.einsum("nm,abnm->ab", kern_pp, s_pp) + (i_pq_rel[ti] + i_pq_rel[ti].T) / zp
+                kubo_p[ti] = k_tot_p.reshape(9)
+
+    u_c = ue_c = cv_c = cve_c = s_c = se_c = None
+    mag_c = mage_c = chi_c = chie_c = chi_iso_c = chi_isoe_c = None
+    cust_mean_out: Dict[str, np.ndarray] = {}
+    cust_err_out: Dict[str, np.ndarray] = {}
+
+    if do_ctpq:
+        log_scale = np.maximum(log_z_p, np.max(log_z_q_s, axis=0))
+        log_scale = np.where(log_scale > -1.0e290, log_scale, 0.0)
+        e_anchor = e1_p.copy() if k_def > 0 else np.mean(e1_q_s, axis=0)
+
+        packed: List[np.ndarray] = []
+        for s_i in range(r_samples):
+            arr = np.zeros((n_t, 15 + n_obs), dtype=np.float64)
+            wp = np.where((k_def > 0) & ((log_z_p - log_scale) > -700.0), np.exp(np.maximum(-700.0, log_z_p - log_scale)), 0.0)
+            wq = np.where((log_z_q_s[s_i] - log_scale) > -700.0, np.exp(np.maximum(-700.0, log_z_q_s[s_i] - log_scale)), 0.0)
+            dep = e1_p - e_anchor
+            deq = e1_q_s[s_i] - e_anchor
+            arr[:, 0] = wp + wq
+            arr[:, 1] = wp * dep + wq * deq
+            arr[:, 2] = wp * (var_p + dep * dep) + wq * (var_q_s[s_i] + deq * deq)
+            arr[:, 3:6] = wp[:, None] * m_p + wq[:, None] * m_q_s[s_i]
+            if compute_susceptibility:
+                arr[:, 6:15] = wp[:, None] * kubo_p + wq[:, None] * kubo_q_s[s_i]
+            if n_obs > 0:
+                arr[:, 15:] = wp[:, None] * cust_p + wq[:, None] * cust_q_s[s_i]
+            packed.append(arr)
+
+        def _est_c(mean_arr: np.ndarray) -> np.ndarray:
+            out_o = np.zeros((n_t, 16 + n_obs), dtype=np.float64)
+            z_sc = np.maximum(mean_arr[:, 0], 1.0e-300)
+            de_m = mean_arr[:, 1] / z_sc
+            e_tot = e_anchor + de_m
+            var_e = np.maximum(0.0, mean_arr[:, 2] / z_sc - de_m * de_m)
+            ln_z = log_scale + np.log(z_sc)
+            out_o[:, 0] = e_tot / float(n_sites)
+            out_o[:, 1] = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * var_e)
+            out_o[:, 2] = (R_GAS_J_PER_MOL_K / float(n_sites)) * (ln_z + betas * e_tot)
+            m_tot = mean_arr[:, 3:6] / z_sc[:, None]
+            out_o[:, 3:6] = (m_tot / float(n_sites)) + mu_vv_per_site[None, :]
+            if compute_susceptibility:
+                kraw = (mean_arr[:, 6:15] / z_sc[:, None]).reshape(n_t, 3, 3)
+                disc = betas[:, None, None] * (m_tot[:, :, None] * m_tot[:, None, :])
+                chi_s = (kraw - disc) / float(n_sites)
+                chi_m = CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (chi_s + np.swapaxes(chi_s, 1, 2)) + vv_molar[None, :, :]
+                out_o[:, 6:15] = chi_m.reshape(n_t, 9)
+                out_o[:, 15] = (chi_m[:, 0, 0] + chi_m[:, 1, 1] + chi_m[:, 2, 2]) / 3.0
+            if n_obs > 0:
+                out_o[:, 16:] = mean_arr[:, 15:] / z_sc[:, None]
+            return out_o
+
+        est, err = _jackknife_mean_and_se(packed, _est_c)
+        u_c, ue_c = est[:, 0], err[:, 0]
+        cv_c, cve_c = est[:, 1], err[:, 1]
+        s_c, se_c = est[:, 2], err[:, 2]
+        mag_c, mage_c = est[:, 3:6], err[:, 3:6]
+        chi_c, chie_c = est[:, 6:15].reshape(n_t, 3, 3), err[:, 6:15].reshape(n_t, 3, 3)
+        chi_iso_c, chi_isoe_c = est[:, 15], err[:, 15]
+        for oi, nm in enumerate(obs_names):
+            cust_mean_out[nm] = est[:, 16 + oi].copy()
+            cust_err_out[nm] = err[:, 16 + oi].copy()
+
+    mt_steps_arr = mt_tk_arr = mt_uk_arr = mt_vk_arr = None
+    mt_u = mt_ue = mt_cv = mt_cve = mt_s = mt_se = None
+    if do_mtpq:
+        if mt_t_hist_all:
+            min_len = min(a.size for a in mt_t_hist_all)
+            mt_steps_arr = np.arange(1, min_len + 1, dtype=np.float64)
+            mt_tk_arr = np.mean(np.stack([a[:min_len] for a in mt_t_hist_all], axis=0), axis=0)
+            mt_uk_arr = np.mean(np.stack([a[:min_len] for a in mt_u_hist_all], axis=0), axis=0)
+            mt_vk_arr = np.mean(np.stack([a[:min_len] for a in mt_v_hist_all], axis=0), axis=0)
+
+        lsm = np.maximum(log_z_p, np.max(mt_log_z_q_s, axis=0))
+        lsm = np.where(lsm > -1.0e290, lsm, 0.0)
+        eam = e1_p.copy() if k_def > 0 else np.mean(mt_e1_q_s, axis=0)
+        packed_m = []
+        for s_i in range(r_samples):
+            arr = np.zeros((n_t, 3), dtype=np.float64)
+            wp = np.where((k_def > 0) & ((log_z_p - lsm) > -700.0), np.exp(np.maximum(-700.0, log_z_p - lsm)), 0.0)
+            wq = np.where((mt_log_z_q_s[s_i] - lsm) > -700.0, np.exp(np.maximum(-700.0, mt_log_z_q_s[s_i] - lsm)), 0.0)
+            dep = e1_p - eam
+            deq = mt_e1_q_s[s_i] - eam
+            arr[:, 0] = wp + wq
+            arr[:, 1] = wp * dep + wq * deq
+            arr[:, 2] = wp * (var_p + dep * dep) + wq * (mt_var_q_s[s_i] + deq * deq)
+            packed_m.append(arr)
+
+        def _est_m(mean_arr: np.ndarray) -> np.ndarray:
+            oo = np.zeros((n_t, 3), dtype=np.float64)
+            zs = np.maximum(mean_arr[:, 0], 1.0e-300)
+            dm = mean_arr[:, 1] / zs
+            et = eam + dm
+            ve = np.maximum(0.0, mean_arr[:, 2] / zs - dm * dm)
+            oo[:, 0] = et / float(n_sites)
+            oo[:, 1] = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * ve)
+            oo[:, 2] = (R_GAS_J_PER_MOL_K / float(n_sites)) * (lsm + np.log(zs) + betas * et)
+            return oo
+
+        est_m, err_m = _jackknife_mean_and_se(packed_m, _est_m)
+        mt_u, mt_ue = est_m[:, 0], err_m[:, 0]
+        mt_cv, mt_cve = est_m[:, 1], err_m[:, 1]
+        mt_s, mt_se = est_m[:, 2], err_m[:, 2]
+
+        if not do_ctpq:
+            u_c, ue_c = mt_u, mt_ue
+            cv_c, cve_c = mt_cv, mt_cve
+            s_c, se_c = mt_s, mt_se
+            mag_c = np.zeros((n_t, 3), dtype=np.float64)
+            mage_c = np.zeros((n_t, 3), dtype=np.float64)
+            chi_c = np.zeros((n_t, 3, 3), dtype=np.float64)
+            chie_c = np.zeros((n_t, 3, 3), dtype=np.float64)
+            chi_iso_c = np.zeros(n_t, dtype=np.float64)
+            chi_isoe_c = np.zeros(n_t, dtype=np.float64)
+
+    audit = _build_ensemble_audit(
+        temps,
+        u_c if do_ctpq else None,
+        ue_c if do_ctpq else None,
+        cv_c if do_ctpq else None,
+        cve_c if do_ctpq else None,
+        mt_u,
+        mt_ue,
+        mt_cv,
+        mt_cve,
+        mt_tk_arr,
+        mt_uk_arr,
+        n_sites,
+    )
+
+    assert u_c is not None and ue_c is not None and cv_c is not None and cve_c is not None
+    assert s_c is not None and se_c is not None and mag_c is not None and mage_c is not None
+    assert chi_c is not None and chie_c is not None and chi_iso_c is not None and chi_isoe_c is not None
+
+    return TPQResult(
+        method_used=ens,
+        backend_used="python",
+        hilbert_dim=dim,
+        num_sites=n_sites,
+        n_samples=r_samples,
+        n_deflated=k_def,
+        temperatures_K=temps,
+        internal_energy_per_site_meV=u_c,
+        internal_energy_err_meV=ue_c,
+        specific_heat_J_per_mol_K=cv_c,
+        specific_heat_err_J_per_mol_K=cve_c,
+        entropy_J_per_mol_K=s_c,
+        entropy_err_J_per_mol_K=se_c,
+        magnetization_per_site_muB=mag_c,
+        magnetization_err_muB=mage_c,
+        chi_kubo_tensor_emu_per_mol=chi_c,
+        chi_kubo_tensor_err_emu_per_mol=chie_c,
+        chi_iso_emu_per_mol=chi_iso_c,
+        chi_iso_err_emu_per_mol=chi_isoe_c,
+        van_vleck_chi_added_emu_per_mol=vv_molar,
+        custom_observables_mean=cust_mean_out,
+        custom_observables_err=cust_err_out,
+        mtpq_steps=mt_steps_arr,
+        mtpq_temperature_K=mt_tk_arr,
+        mtpq_energy_per_site_meV=mt_uk_arr,
+        mtpq_energy_variance_meV2=mt_vk_arr,
+        mtpq_canonical_u_per_site_meV=mt_u,
+        mtpq_canonical_u_err_meV=mt_ue,
+        mtpq_canonical_cv_J_mol_K=mt_cv,
+        mtpq_canonical_cv_err_J_mol_K=mt_cve,
+        mtpq_canonical_s_J_mol_K=mt_s,
+        mtpq_canonical_s_err_J_mol_K=mt_se,
+        ensemble_equivalence_audit=audit,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+# ============================================================================
+# 3. Canonical-Doping Correlated Fermion `TPQ` (`FermionTPQResult`, `run_fermion_tpq_thermodynamics`)
+# ============================================================================
+
+
+@dataclass
+class FermionTPQResult:
+    """
+    Canonical `(N_up, N_down)` correlated fermion finite-temperature TPQ profiles including
+    double occupancy `d(T)`, spin-bond correlations `<S_u . S_v>_T`, and ensemble-1RDM-Wick-subtracted
+    connected superconducting pair correlations `P^{conn}(T)` (`P^{conn}(T) == 0` at `U = V = J = 0`).
+    """
+
+    method_used: str
+    backend_used: str
+    n_orbitals: int
+    n_up: int
+    n_down: int
+    sector_dimension: int
+    n_samples: int
+    n_deflated: int
+    temperatures_K: np.ndarray
+    internal_energy_per_orbital_meV: np.ndarray
+    internal_energy_err_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_err_J_per_mol_K: np.ndarray
+    canonical_entropy_J_per_mol_K: np.ndarray
+    canonical_entropy_err_J_per_mol_K: np.ndarray
+    double_occupancy: np.ndarray
+    double_occupancy_err: np.ndarray
+    orbital_density: np.ndarray
+    orbital_density_err: np.ndarray
+    spin_probe_bonds: List[Tuple[int, int]]
+    spin_bond_corr: np.ndarray
+    spin_bond_corr_err: np.ndarray
+    pair_probe_labels: List[str]
+    pair_probe_quads: List[Tuple[int, int, int, int]]
+    pair_singlet_raw: np.ndarray
+    pair_singlet_conn: np.ndarray
+    pair_singlet_conn_err: np.ndarray
+    pair_onsite_swave_nonlocal_sum: np.ndarray
+    pair_onsite_swave_nonlocal_err: np.ndarray
+    mtpq_canonical_u_per_orbital_meV: np.ndarray | None = None
+    mtpq_canonical_cv_J_mol_K: np.ndarray | None = None
+    mtpq_canonical_s_J_mol_K: np.ndarray | None = None
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "method_used": self.method_used,
+            "backend_used": self.backend_used,
+            "n_orbitals": int(self.n_orbitals),
+            "n_up": int(self.n_up),
+            "n_down": int(self.n_down),
+            "sector_dimension": int(self.sector_dimension),
+            "n_samples": int(self.n_samples),
+            "temperatures_K": self.temperatures_K.tolist(),
+            "internal_energy_per_orbital_meV": self.internal_energy_per_orbital_meV.tolist(),
+            "specific_heat_J_per_mol_K": self.specific_heat_J_per_mol_K.tolist(),
+            "canonical_entropy_J_per_mol_K": self.canonical_entropy_J_per_mol_K.tolist(),
+            "double_occupancy": self.double_occupancy.tolist(),
+            "pair_onsite_swave_nonlocal_sum": self.pair_onsite_swave_nonlocal_sum.tolist(),
+            "pair_probes": {
+                lbl: self.pair_singlet_conn[:, idx].tolist()
+                for idx, lbl in enumerate(self.pair_probe_labels)
+            },
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+def _extract_fermion_sector_inputs(
+    model: Any,
+    energy_scale_meV: float,
+) -> Tuple[
+    int,
+    int,
+    int,
+    List[Tuple[int, int, complex, complex]],
+    List[float],
+    List[float],
+    List[Tuple[int, int, float]],
+    List[Tuple[int, int, float]],
+    List[Tuple[int, int, float]],
+    float,
+    List[Tuple[int, int]],
+    List[str],
+    List[Tuple[int, int, int, int]],
+]:
+    scale = float(energy_scale_meV)
+    if isinstance(model, SpinModelSpec):
+        if model.family in ("hubbard_1d", "hubbard_2d"):
+            model = model.to_fermionic_model()
+        elif model.family == "multilayer_hubbard_2d":
+            model = model.to_multilayer_hubbard_model()
+        elif getattr(model, "is_custom_fermion_lattice", False):
+            model = model.to_fermion_graph_model()
+        else:
+            raise ValueError(f"Unsupported fermion SpinModelSpec family {model.family!r} for Fermion TPQ.")
+
+    if isinstance(model, FermionicLatticeModel):
+        if not model.spinful:
+            raise ValueError("run_fermion_tpq_thermodynamics requires a spinful (N_up, N_down) model.")
+        n_orb = int(model.n_sites)
+        hops: List[Tuple[int, int, complex, complex]] = []
+        v_bonds: List[Tuple[int, int, float]] = []
+        if model.is_2d:
+            for u, v in model.leg_bonds():
+                hops.append((u, v, complex(scale * model.t), complex(scale * model.t)))
+                if abs(model.V) > 1.0e-15:
+                    v_bonds.append((u, v, scale * model.V))
+            for u, v in model.rung_bonds():
+                hops.append((u, v, complex(scale * model.t_perp), complex(scale * model.t_perp)))
+                if abs(model.V) > 1.0e-15:
+                    v_bonds.append((u, v, scale * model.V))
+        else:
+            for u, v in model.nn_bonds():
+                hops.append((u, v, complex(scale * model.t), complex(scale * model.t)))
+                if abs(model.V) > 1.0e-15:
+                    v_bonds.append((u, v, scale * model.V))
+        for u, v in model.nnn_bonds():
+            if abs(model.t_prime) > 1.0e-15:
+                hops.append((u, v, complex(scale * model.t_prime), complex(scale * model.t_prime)))
+            if abs(model.V_prime) > 1.0e-15:
+                v_bonds.append((u, v, scale * model.V_prime))
+        u_vec = [scale * model.U] * n_orb
+        eps_vec = [0.0] * n_orb
+        if model.impurity_site is not None:
+            eps_vec[int(model.impurity_site)] += scale * model.V_imp
+
+        spin_probes: List[Tuple[int, int]] = []
+        pair_labels: List[str] = []
+        pair_quads: List[Tuple[int, int, int, int]] = []
+        if model.is_2d:
+            rungs = model.rung_bonds()
+            legs = model.leg_bonds()
+            spin_probes.extend(rungs[:4])
+            spin_probes.extend(legs[:4])
+            # Non-overlapping rung-rung and rung-leg singlet pair probes
+            for idx_r in range(len(rungs)):
+                for idx_r2 in range(idx_r + 1, len(rungs)):
+                    a, b = rungs[idx_r]
+                    c, d = rungs[idx_r2]
+                    if len({a, b, c, d}) == 4:
+                        pair_labels.append(f"rung({a},{b})_rung({c},{d})")
+                        pair_quads.append((a, b, c, d))
+            for (a, b) in rungs[:2]:
+                for (c, d) in legs:
+                    if len({a, b, c, d}) == 4:
+                        pair_labels.append(f"rung({a},{b})_leg({c},{d})")
+                        pair_quads.append((a, b, c, d))
+        else:
+            nns = model.nn_bonds()
+            spin_probes.extend(nns[:4])
+            for i in range(len(nns)):
+                for j in range(i + 1, len(nns)):
+                    a, b = nns[i]
+                    c, d = nns[j]
+                    if len({a, b, c, d}) == 4:
+                        pair_labels.append(f"bond({a},{b})_bond({c},{d})")
+                        pair_quads.append((a, b, c, d))
+
+        return (
+            n_orb,
+            int(model.n_up),
+            int(model.n_down),
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            [],
+            [],
+            scale * float(model.hz),
+            spin_probes,
+            pair_labels,
+            pair_quads,
+        )
+
+    if isinstance(model, MultilayerHubbardModel):
+        n_orb = int(model.n_sites)
+        hops = []
+        v_bonds = []
+        j_bonds: List[Tuple[int, int, float]] = []
+        for a, b, _ell, _ax in model.intralayer_nn_bonds():
+            if abs(model.t) > 1.0e-15:
+                hops.append((a, b, complex(scale * model.t), complex(scale * model.t)))
+            if abs(model.V_intra) > 1.0e-15:
+                v_bonds.append((a, b, scale * model.V_intra))
+        for a, b, _ell in model.intralayer_nnn_bonds():
+            if abs(model.t_prime) > 1.0e-15:
+                hops.append((a, b, complex(scale * model.t_prime), complex(scale * model.t_prime)))
+        v_rungs = model.interlayer_vertical_rungs()
+        for a, b, _x, _y, _ell in v_rungs:
+            if abs(model.t_perp) > 1.0e-15:
+                hops.append((a, b, complex(scale * model.t_perp), complex(scale * model.t_perp)))
+            if abs(model.V_perp) > 1.0e-15:
+                v_bonds.append((a, b, scale * model.V_perp))
+            if abs(model.J_perp) > 1.0e-15:
+                j_bonds.append((a, b, scale * model.J_perp))
+
+        u_vec = [scale * model.U] * n_orb
+        eps_vec = [
+            scale * float(model.layer_potentials[s % model.n_layers])
+            for s in range(n_orb)
+        ]
+        spin_probes = [(a, b) for a, b, _, _, _ in v_rungs[:4]]
+        in_nn = [(a, b) for a, b, _, _ in model.intralayer_nn_bonds()[:4]]
+        spin_probes.extend(in_nn)
+        pair_labels = []
+        pair_quads = []
+        for i in range(len(v_rungs)):
+            for j in range(i + 1, len(v_rungs)):
+                a, b = v_rungs[i][0], v_rungs[i][1]
+                c, d = v_rungs[j][0], v_rungs[j][1]
+                if len({a, b, c, d}) == 4:
+                    pair_labels.append(f"interlayer({a},{b})_({c},{d})")
+                    pair_quads.append((a, b, c, d))
+        return (
+            n_orb,
+            int(model.n_up),
+            int(model.n_down),
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            [],
+            scale * float(model.hz),
+            spin_probes,
+            pair_labels,
+            pair_quads,
+        )
+
+    if hasattr(model, "n_orbitals") and hasattr(model, "hop_bonds") and hasattr(model, "U_onsite"):
+        if not getattr(model, "spinful", True):
+            raise ValueError("run_fermion_tpq_thermodynamics requires spinful=True.")
+        n_orb = int(model.n_orbitals)
+        hops = [
+            (int(u), int(v), complex(scale * tu), complex(scale * td))
+            for u, v, tu, td in model.hop_bonds
+        ]
+        u_vec = [scale * float(x) for x in model.U_onsite]
+        eps_vec = [scale * float(x) for x in model.onsite_potentials]
+        v_bonds = [(int(u), int(v), scale * float(c)) for u, v, c in model.density_bonds]
+        j_bonds = [(int(u), int(v), scale * float(c)) for u, v, c in model.exchange_bonds]
+        p_bonds = [(int(u), int(v), scale * float(c)) for u, v, c in model.pair_hopping_bonds]
+        hb_pairs = [(int(u), int(v)) for u, v, _, _ in model.hop_bonds[:6]]
+        pair_labels = []
+        pair_quads = []
+        for i in range(len(hb_pairs)):
+            for j in range(i + 1, len(hb_pairs)):
+                a, b = hb_pairs[i]
+                c, d = hb_pairs[j]
+                if len({a, b, c, d}) == 4:
+                    pair_labels.append(f"bond({a},{b})_({c},{d})")
+                    pair_quads.append((a, b, c, d))
+        return (
+            n_orb,
+            int(model.n_up),
+            int(model.n_down),
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            p_bonds,
+            scale * float(model.hz),
+            hb_pairs[:4],
+            pair_labels[:12],
+            pair_quads[:12],
+        )
+
+    raise TypeError(f"Unsupported fermion model type {type(model).__name__} for run_fermion_tpq_thermodynamics.")
+
+
+def _run_fermion_sector_tpq_python(
+    n_orb: int,
+    n_up: int,
+    n_dn: int,
+    hops: Sequence[Tuple[int, int, complex, complex]],
+    u_vec: Sequence[float],
+    eps_vec: Sequence[float],
+    v_bonds: Sequence[Tuple[int, int, float]],
+    j_bonds: Sequence[Tuple[int, int, float]],
+    p_bonds: Sequence[Tuple[int, int, float]],
+    hz: float,
+    spin_probes: Sequence[Tuple[int, int]],
+    pair_quads: Sequence[Tuple[int, int, int, int]],
+    temps: np.ndarray,
+    ens: str,
+    use_exact: bool,
+    n_samples: int,
+    n_deflate: int,
+    mtpq_max_steps: int,
+    seed: int,
+) -> Dict[str, Any]:
+    """Pure-NumPy canonical `(N_up, N_dn)` Kronecker fermion reference engine (`use_cpp=False`)."""
+    from itertools import combinations
+
+    def _build_basis(k_p: int) -> Tuple[List[int], Dict[int, int], np.ndarray]:
+        if k_p == 0:
+            return [0], {0: 0}, np.zeros((1, n_orb), dtype=np.float64)
+        masks = [sum(1 << idx for idx in comb) for comb in combinations(range(n_orb), k_p)]
+        lut = {m: i for i, m in enumerate(masks)}
+        occ = np.array([[(m >> o) & 1 for o in range(n_orb)] for m in masks], dtype=np.float64)
+        return masks, lut, occ
+
+    def _f_sgn(mask: int, dst: int, src: int) -> float:
+        lo, hi = (dst, src) if dst < src else (src, dst)
+        if hi - lo <= 1:
+            return 1.0
+        btw = ((1 << hi) - 1) ^ ((1 << (lo + 1)) - 1)
+        return -1.0 if ((mask & btw).bit_count() & 1) else 1.0
+
+    m_up, lut_up, occ_up = _build_basis(n_up)
+    m_dn, lut_dn, occ_dn = _build_basis(n_dn)
+    du, dd = len(m_up), len(m_dn)
+    dim = du * dd
+
+    def _hop_1p(masks: List[int], lut: Dict[int, int], dst_o: int, src_o: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        srcs, dsts, sgns = [], [], []
+        for c, m in enumerate(masks):
+            if ((m >> src_o) & 1) and not ((m >> dst_o) & 1):
+                srcs.append(c)
+                dsts.append(lut[m ^ (1 << src_o) ^ (1 << dst_o)])
+                sgns.append(_f_sgn(m, dst_o, src_o))
+        return np.asarray(srcs, dtype=np.int32), np.asarray(dsts, dtype=np.int32), np.asarray(sgns, dtype=np.float64)
+
+    hops_1p_u = {(i, j): _hop_1p(m_up, lut_up, i, j) for i in range(n_orb) for j in range(n_orb) if i != j}
+    hops_1p_d = {(i, j): _hop_1p(m_dn, lut_dn, i, j) for i in range(n_orb) for j in range(n_orb) if i != j}
+
+    eps_arr = np.asarray(eps_vec, dtype=np.float64)
+    u_arr = np.asarray(u_vec, dtype=np.float64)
+    d1_u = occ_up @ (eps_arr - 0.5 * hz)
+    d1_d = occ_dn @ (eps_arr + 0.5 * hz)
+    diag_2p = d1_u[:, None] + d1_d[None, :] + (occ_up * u_arr[None, :]) @ occ_dn.T
+    for u, v, vc in v_bonds:
+        nu_m = occ_up[:, u][:, None] + occ_dn[:, u][None, :]
+        nv_m = occ_up[:, v][:, None] + occ_dn[:, v][None, :]
+        diag_2p = diag_2p + vc * nu_m * nv_m
+    for u, v, jc in j_bonds:
+        szu = 0.5 * (occ_up[:, u][:, None] - occ_dn[:, u][None, :])
+        szv = 0.5 * (occ_up[:, v][:, None] - occ_dn[:, v][None, :])
+        diag_2p = diag_2p + jc * szu * szv
+
+    h1_up = np.zeros((du, du), dtype=np.complex128)
+    h1_dn = np.zeros((dd, dd), dtype=np.complex128)
+    for u, v, tu, td in hops:
+        if u == v:
+            continue
+        su, du_i, sgn_u = hops_1p_u[(u, v)]
+        if su.size > 0 and abs(tu) > 1.0e-15:
+            h1_up[du_i, su] -= tu * sgn_u
+            h1_up[su, du_i] -= np.conj(tu) * sgn_u
+        sd, dd_i, sgn_d = hops_1p_d[(u, v)]
+        if sd.size > 0 and abs(td) > 1.0e-15:
+            h1_dn[dd_i, sd] -= td * sgn_d
+            h1_dn[sd, dd_i] -= np.conj(td) * sgn_d
+
+    def h_mv(psi: np.ndarray) -> np.ndarray:
+        x = np.asarray(psi, dtype=np.complex128).reshape(du, dd)
+        y = diag_2p * x + h1_up @ x + x @ h1_dn.T
+        for u, v, jc in j_bonds:
+            if abs(jc) <= 1.0e-15 or u == v:
+                continue
+            su, r_d, sgu = hops_1p_u[(u, v)]
+            sd, c_d, sgd = hops_1p_d[(v, u)]
+            if su.size > 0 and sd.size > 0:
+                w = -0.5 * jc * np.outer(sgu, sgd)
+                y[np.ix_(r_d, c_d)] += w * x[np.ix_(su, sd)]
+                y[np.ix_(su, sd)] += w * x[np.ix_(r_d, c_d)]
+        for u, v, pc in p_bonds:
+            if abs(pc) <= 1.0e-15 or u == v:
+                continue
+            su, r_d, sgu = hops_1p_u[(u, v)]
+            sd, c_d, sgd = hops_1p_d[(u, v)]
+            if su.size > 0 and sd.size > 0:
+                w = pc * np.outer(sgu, sgd)
+                y[np.ix_(r_d, c_d)] += w * x[np.ix_(su, sd)]
+                y[np.ix_(su, sd)] += w * x[np.ix_(r_d, c_d)]
+        return y.reshape(dim)
+
+    def _measure(psi_norm: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = psi_norm.reshape(du, dd)
+        x2 = np.abs(x) ** 2
+        pu = np.sum(x2, axis=1)
+        pd = np.sum(x2, axis=0)
+        nu = occ_up.T @ pu
+        nd = occ_dn.T @ pd
+        up_x2 = occ_up.T @ x2
+        dbl = np.array([float(up_x2[i] @ occ_dn[:, i]) for i in range(n_orb)], dtype=np.float64)
+
+        gu = np.diag(nu.astype(np.complex128))
+        gd = np.diag(nd.astype(np.complex128))
+        for i in range(n_orb):
+            for j in range(i + 1, n_orb):
+                su, du_i, sgu = hops_1p_u[(i, j)]
+                if su.size > 0:
+                    val_u = complex(np.sum(sgu[:, None] * np.conj(x[du_i, :]) * x[su, :]))
+                    gu[i, j] = val_u
+                    gu[j, i] = np.conj(val_u)
+                sd, dd_i, sgd = hops_1p_d[(i, j)]
+                if sd.size > 0:
+                    val_d = complex(np.sum(sgd[None, :] * np.conj(x[:, dd_i]) * x[:, sd]))
+                    gd[i, j] = val_d
+                    gd[j, i] = np.conj(val_d)
+
+        def _bilin(p: int, q: int, r: int, s: int) -> float:
+            if p == q and r == s:
+                return float(up_x2[p] @ occ_dn[:, r])
+            if p == q:
+                sd, dd_i, sgd = hops_1p_d[(r, s)]
+                if sd.size == 0:
+                    return 0.0
+                mask_u = occ_up[:, p] > 0.5
+                return float(np.real(np.sum(sgd[None, :] * np.conj(x[mask_u][:, dd_i]) * x[mask_u][:, sd])))
+            if r == s:
+                su, du_i, sgu = hops_1p_u[(p, q)]
+                if su.size == 0:
+                    return 0.0
+                mask_d = occ_dn[:, r] > 0.5
+                return float(np.real(np.sum(sgu[:, None] * np.conj(x[du_i][:, mask_d]) * x[su][:, mask_d])))
+            su, du_i, sgu = hops_1p_u[(p, q)]
+            sd, dd_i, sgd = hops_1p_d[(r, s)]
+            if su.size == 0 or sd.size == 0:
+                return 0.0
+            return float(np.real(np.sum(np.outer(sgu, sgd) * np.conj(x[np.ix_(du_i, dd_i)]) * x[np.ix_(su, sd)])))
+
+        sp_out = np.zeros(len(spin_probes), dtype=np.float64)
+        for idx_s, (u, v) in enumerate(spin_probes):
+            if u == v:
+                sp_out[idx_s] = 0.75 * (nu[u] + nd[u] - 2.0 * dbl[u])
+            else:
+                szu = 0.5 * (occ_up[:, u][:, None] - occ_dn[:, u][None, :])
+                szv = 0.5 * (occ_up[:, v][:, None] - occ_dn[:, v][None, :])
+                szz = float(np.sum(x2 * szu * szv))
+                sp_out[idx_s] = szz - _bilin(u, v, v, u)
+
+        sw_raw = np.zeros((n_orb, n_orb), dtype=np.float64)
+        for i in range(n_orb):
+            sw_raw[i, i] = dbl[i]
+            for j in range(i + 1, n_orb):
+                pij = _bilin(i, j, i, j)
+                sw_raw[i, j] = pij
+                sw_raw[j, i] = pij
+
+        pp_raw = np.zeros(len(pair_quads), dtype=np.float64)
+        for idx_p, (a, b, c, d) in enumerate(pair_quads):
+            pp_raw[idx_p] = 0.5 * (
+                _bilin(b, d, a, c) + _bilin(b, c, a, d) + _bilin(a, d, b, c) + _bilin(a, c, b, d)
+            )
+        return float(np.mean(dbl)), nu + nd, gu, gd, sp_out, sw_raw, pp_raw
+
+    n_t = temps.size
+    betas = 1.0 / (KB_MEV_PER_K * temps)
+    n_sp = len(spin_probes)
+    n_pp = len(pair_quads)
+    n_sw_off = (n_orb * (n_orb - 1)) // 2
+    n_g = n_orb * n_orb
+    col_dens = 4
+    col_sp = col_dens + n_orb
+    col_pp = col_sp + n_sp
+    col_sw = col_pp + n_pp
+    col_g = col_sw + n_sw_off
+    tot_cols = col_g + 4 * n_g
+
+    def _pack(dst: np.ndarray, ti: int, wt: float, dbl_m: float, dens: np.ndarray, gu: np.ndarray, gd: np.ndarray, spc: np.ndarray, swr: np.ndarray, ppr: np.ndarray) -> None:
+        dst[ti, 3] += wt * dbl_m
+        dst[ti, col_dens : col_dens + n_orb] += wt * dens
+        dst[ti, col_sp : col_sp + n_sp] += wt * spc
+        dst[ti, col_pp : col_pp + n_pp] += wt * ppr
+        sw_i = 0
+        for i in range(n_orb):
+            for j in range(i + 1, n_orb):
+                dst[ti, col_sw + sw_i] += wt * swr[i, j]
+                sw_i += 1
+        dst[ti, col_g : col_g + n_g] += wt * np.real(gu).reshape(-1)
+        dst[ti, col_g + n_g : col_g + 2 * n_g] += wt * np.imag(gu).reshape(-1)
+        dst[ti, col_g + 2 * n_g : col_g + 3 * n_g] += wt * np.real(gd).reshape(-1)
+        dst[ti, col_g + 3 * n_g : col_g + 4 * n_g] += wt * np.imag(gd).reshape(-1)
+
+    def _decode(mean_arr: np.ndarray, log_sc: np.ndarray, e_anc: np.ndarray) -> np.ndarray:
+        out_o = np.zeros((n_t, 5 + n_orb + n_sp + 2 * n_pp), dtype=np.float64)
+        for ti in range(n_t):
+            zs = max(1.0e-300, float(mean_arr[ti, 0]))
+            dm = float(mean_arr[ti, 1]) / zs
+            et = float(e_anc[ti]) + dm
+            ve = max(0.0, float(mean_arr[ti, 2]) / zs - dm * dm)
+            bv = float(betas[ti])
+            out_o[ti, 0] = et / float(n_orb)
+            out_o[ti, 1] = (R_GAS_J_PER_MOL_K / float(n_orb)) * (bv * bv * ve)
+            out_o[ti, 2] = (R_GAS_J_PER_MOL_K / float(n_orb)) * (float(log_sc[ti]) + math.log(zs) + bv * et)
+            out_o[ti, 3] = float(mean_arr[ti, 3]) / zs
+            gu = (mean_arr[ti, col_g : col_g + n_g] / zs + 1j * mean_arr[ti, col_g + n_g : col_g + 2 * n_g] / zs).reshape(n_orb, n_orb)
+            gd = (mean_arr[ti, col_g + 2 * n_g : col_g + 3 * n_g] / zs + 1j * mean_arr[ti, col_g + 3 * n_g : col_g + 4 * n_g] / zs).reshape(n_orb, n_orb)
+            sw_sum = 0.0
+            sw_i = 0
+            for i in range(n_orb):
+                for j in range(i + 1, n_orb):
+                    raw_ij = float(mean_arr[ti, col_sw + sw_i]) / zs
+                    sw_sum += 2.0 * (raw_ij - float(np.real(gu[i, j] * gd[i, j])))
+                    sw_i += 1
+            out_o[ti, 4] = sw_sum / float(n_orb)
+            oc = 5
+            out_o[ti, oc : oc + n_orb] = mean_arr[ti, col_dens : col_dens + n_orb] / zs
+            oc += n_orb
+            out_o[ti, oc : oc + n_sp] = mean_arr[ti, col_sp : col_sp + n_sp] / zs
+            oc += n_sp
+            for ip, (a, b, c, d) in enumerate(pair_quads):
+                rp = float(mean_arr[ti, col_pp + ip]) / zs
+                wp_wick = 0.5 * float(np.real(gu[b, d] * gd[a, c] + gu[b, c] * gd[a, d] + gu[a, d] * gd[b, c] + gu[a, c] * gd[b, d]))
+                out_o[ti, oc + ip] = rp
+                out_o[ti, oc + n_pp + ip] = rp - wp_wick
+        return out_o
+
+    if use_exact:
+        hd = np.column_stack([h_mv(e_c) for e_c in np.eye(dim, dtype=np.complex128)])
+        hd = 0.5 * (hd + hd.conj().T)
+        ew, ve = np.linalg.eigh(hd)
+        e0 = float(ew[0])
+        erel = ew - e0
+        acc = np.zeros((n_t, tot_cols), dtype=np.float64)
+        lsc = np.zeros(n_t, dtype=np.float64)
+        eanc = np.full(n_t, e0, dtype=np.float64)
+        p_t = []
+        for ti, bv in enumerate(betas):
+            bp = np.exp(-bv * erel)
+            zr = max(1.0e-300, float(np.sum(bp)))
+            pt = bp / zr
+            p_t.append(pt)
+            lsc[ti] = -bv * e0 + math.log(zr)
+            em = float(np.sum(pt * erel))
+            acc[ti, 0] = 1.0
+            acc[ti, 1] = em
+            acc[ti, 2] = float(np.sum(pt * ((erel - em) ** 2))) + em * em
+        for n in range(dim):
+            dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v = _measure(ve[:, n])
+            for ti in range(n_t):
+                if p_t[ti][n] > 1.0e-18:
+                    _pack(acc, ti, float(p_t[ti][n]), dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v)
+        est = _decode(acc, lsc, eanc)
+        err = np.zeros_like(est)
+        return {"method_used": "exact_sector", "sector_dimension": dim, "n_samples": 0, "n_deflated": 0, "est": est, "err": err}
+
+    rng = np.random.default_rng(int(seed))
+    r_samples = max(2, int(n_samples))
+    elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
+    c_c = 0.5 * (ehi + elo)
+    a_hw = max(0.5, 0.5 * (ehi - elo))
+    ew_low, v_low = _deflate_low_eigenstates(h_mv, dim, max(0, int(n_deflate)), rng)
+    k_def = int(v_low.shape[1])
+    dim_q = dim - k_def
+    v_def_opt = v_low if k_def > 0 else None
+
+    def _proj(v: np.ndarray) -> np.ndarray:
+        if k_def == 0:
+            return v
+        v = v - v_low @ (v_low.conj().T @ v)
+        return v - v_low @ (v_low.conj().T @ v)
+
+    order = np.argsort(betas)
+    lz_q = np.full((r_samples, n_t), -1.0e300, dtype=np.float64)
+    e1_q = np.zeros((r_samples, n_t), dtype=np.float64)
+    vr_q = np.zeros((r_samples, n_t), dtype=np.float64)
+    obs_q = np.zeros((r_samples, n_t, tot_cols), dtype=np.float64)
+
+    for s_i in range(r_samples):
+        if dim_q <= 0:
+            continue
+        psi = _proj(rng.standard_normal(dim) + 1j * rng.standard_normal(dim))
+        psi /= max(1.0e-30, float(np.linalg.norm(psi)))
+        ell = 0.5 * math.log(float(dim_q))
+        b_prev = 0.0
+        for ti_ord in order:
+            ti = int(ti_ord)
+            psi, ell, _ = _chebyshev_cool_step_py(h_mv, (), c_c, a_hw, float(betas[ti]) - b_prev, v_def_opt, psi, ell, False, [])
+            b_prev = float(betas[ti])
+            hp = h_mv(psi)
+            e1 = float(np.real(np.vdot(psi, hp)))
+            lz_q[s_i, ti] = 2.0 * ell
+            e1_q[s_i, ti] = e1
+            vr_q[s_i, ti] = max(0.0, float(np.linalg.norm(hp - e1 * psi) ** 2))
+            dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v = _measure(psi)
+            _pack(obs_q[s_i], ti, 1.0, dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v)
+
+    lz_p = np.full(n_t, -1.0e300, dtype=np.float64)
+    e1_p = np.zeros(n_t, dtype=np.float64)
+    vr_p = np.zeros(n_t, dtype=np.float64)
+    obs_p = np.zeros((n_t, tot_cols), dtype=np.float64)
+    if k_def > 0:
+        e0 = float(ew_low[0])
+        erel = ew_low - e0
+        pt_list = []
+        for ti, bv in enumerate(betas):
+            bp = np.exp(-bv * erel)
+            zr = max(1.0e-300, float(np.sum(bp)))
+            pt = bp / zr
+            pt_list.append(pt)
+            lz_p[ti] = -bv * e0 + math.log(zr)
+            em = float(np.sum(pt * erel))
+            e1_p[ti] = e0 + em
+            vr_p[ti] = float(np.sum(pt * ((erel - em) ** 2)))
+        for n in range(k_def):
+            dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v = _measure(v_low[:, n])
+            for ti in range(n_t):
+                _pack(obs_p, ti, float(pt_list[ti][n]), dm_v, dn_v, gu_v, gd_v, sp_v, sw_v, pp_v)
+
+    lsc = np.maximum(lz_p, np.max(lz_q, axis=0))
+    lsc = np.where(lsc > -1.0e290, lsc, 0.0)
+    eanc = e1_p.copy() if k_def > 0 else np.mean(e1_q, axis=0)
+    packed = []
+    for s_i in range(r_samples):
+        arr = np.zeros((n_t, tot_cols), dtype=np.float64)
+        wp = np.where((k_def > 0) & ((lz_p - lsc) > -700.0), np.exp(np.maximum(-700.0, lz_p - lsc)), 0.0)
+        wq = np.where((lz_q[s_i] - lsc) > -700.0, np.exp(np.maximum(-700.0, lz_q[s_i] - lsc)), 0.0)
+        dep = e1_p - eanc
+        deq = e1_q[s_i] - eanc
+        arr[:, 0] = wp + wq
+        arr[:, 1] = wp * dep + wq * deq
+        arr[:, 2] = wp * (vr_p + dep * dep) + wq * (vr_q[s_i] + deq * deq)
+        arr[:, 3:] = wp[:, None] * obs_p[:, 3:] + wq[:, None] * obs_q[s_i, :, 3:]
+        packed.append(arr)
+
+    est, err = _jackknife_mean_and_se(packed, lambda ma: _decode(ma, lsc, eanc))
+    _ = mtpq_max_steps
+    return {"method_used": ens, "sector_dimension": dim, "n_samples": r_samples, "n_deflated": k_def, "est": est, "err": err}
+
+
+def run_fermion_tpq_thermodynamics(
+    model: Any,
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    ensemble: str = "both",
+    method: str = "auto",
+    exact_dim_threshold: int = 256,
+    energy_unit: str = "meV",
+    spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
+    pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
+    pair_probe_labels: Sequence[str] | None = None,
+    n_samples: int = 16,
+    n_deflate: int = 4,
+    mtpq_max_steps: int = 0,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> FermionTPQResult:
+    """
+    Evaluates finite-temperature canonical `(N_up, N_down)` thermodynamics, double occupancy `d(T)`,
+    spin correlations `<S_u . S_v>_T`, and ensemble-1RDM-Wick-subtracted connected superconducting
+    pair correlations `P^{conn}(T)` via `cTPQ` / `mTPQ` (or exact sector diagonalization when
+    `sector_dimension <= exact_dim_threshold` or `method="exact_sector"`).
+    """
+    t0 = time.perf_counter()
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    e_scale = float(energy_to_mev(1.0, energy_unit))
+    ens = str(ensemble).strip().lower()
+    if ens == "tpq":
+        ens = "both"
+    if ens not in ("ctpq", "mtpq", "both"):
+        raise ValueError(f"Unsupported ensemble {ensemble!r}; expected 'ctpq', 'mtpq', or 'both'.")
+
+    (
+        n_orb,
+        n_up,
+        n_dn,
+        hops,
+        u_vec,
+        eps_vec,
+        v_bonds,
+        j_bonds,
+        p_bonds,
+        hz_meV,
+        def_sp,
+        def_plbl,
+        def_pquad,
+    ) = _extract_fermion_sector_inputs(model, e_scale)
+
+    sp_bonds = [(int(u), int(v)) for u, v in (spin_probe_bonds if spin_probe_bonds is not None else def_sp)]
+    if pair_probe_quads is not None:
+        p_quads = [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
+        p_lbls = (
+            [str(x) for x in pair_probe_labels]
+            if pair_probe_labels is not None
+            else [f"pair({a},{b})_({c},{d})" for a, b, c, d in p_quads]
+        )
+    else:
+        p_quads = def_pquad
+        p_lbls = def_plbl
+
+    sec_dim = math.comb(n_orb, n_up) * math.comb(n_orb, n_dn)
+    meth = str(method).strip().lower()
+    if meth == "auto":
+        use_ex = sec_dim <= int(exact_dim_threshold)
+    elif meth in ("exact", "exact_sector", "ed"):
+        if sec_dim > 4096:
+            raise ValueError(f"exact_sector limited to dim <= 4096 (got {sec_dim}); use method='tpq'.")
+        use_ex = True
+    elif meth in ("tpq", "ctpq", "mtpq"):
+        use_ex = False
+    else:
+        raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_sector', or 'tpq'.")
+
+    if use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_fermion_sector_cpp"):
+        rc = _cpp.run_tpq_fermion_sector_cpp(
+            int(n_orb),
+            int(n_up),
+            int(n_dn),
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            p_bonds,
+            float(hz_meV),
+            sp_bonds,
+            p_quads,
+            temps,
+            ens,
+            bool(use_ex),
+            int(max(2, int(n_samples))),
+            int(n_deflate),
+            int(mtpq_max_steps),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+        )
+        return FermionTPQResult(
+            method_used=str(rc["method_used"]),
+            backend_used="cpp20_kamestm",
+            n_orbitals=n_orb,
+            n_up=n_up,
+            n_down=n_dn,
+            sector_dimension=int(rc["sector_dimension"]),
+            n_samples=int(rc["n_samples"]),
+            n_deflated=int(rc["n_deflated"]),
+            temperatures_K=temps,
+            internal_energy_per_orbital_meV=np.asarray(rc["internal_energy_per_orbital_meV"], dtype=np.float64),
+            internal_energy_err_meV=np.asarray(rc["internal_energy_err_meV"], dtype=np.float64),
+            specific_heat_J_per_mol_K=np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64),
+            specific_heat_err_J_per_mol_K=np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64),
+            canonical_entropy_J_per_mol_K=np.asarray(rc["canonical_entropy_J_per_mol_K"], dtype=np.float64),
+            canonical_entropy_err_J_per_mol_K=np.asarray(rc["canonical_entropy_err_J_per_mol_K"], dtype=np.float64),
+            double_occupancy=np.asarray(rc["double_occupancy"], dtype=np.float64),
+            double_occupancy_err=np.asarray(rc["double_occupancy_err"], dtype=np.float64),
+            orbital_density=np.asarray(rc["orbital_density"], dtype=np.float64),
+            orbital_density_err=np.asarray(rc["orbital_density_err"], dtype=np.float64),
+            spin_probe_bonds=sp_bonds,
+            spin_bond_corr=np.asarray(rc["spin_bond_corr"], dtype=np.float64),
+            spin_bond_corr_err=np.asarray(rc["spin_bond_corr_err"], dtype=np.float64),
+            pair_probe_labels=p_lbls,
+            pair_probe_quads=p_quads,
+            pair_singlet_raw=np.asarray(rc["pair_singlet_raw"], dtype=np.float64),
+            pair_singlet_conn=np.asarray(rc["pair_singlet_conn"], dtype=np.float64),
+            pair_singlet_conn_err=np.asarray(rc["pair_singlet_conn_err"], dtype=np.float64),
+            pair_onsite_swave_nonlocal_sum=np.asarray(rc["pair_onsite_swave_nonlocal_sum"], dtype=np.float64),
+            pair_onsite_swave_nonlocal_err=np.asarray(rc["pair_onsite_swave_nonlocal_err"], dtype=np.float64),
+            mtpq_canonical_u_per_orbital_meV=(
+                np.asarray(rc["mtpq_canonical_u_per_orbital_meV"], dtype=np.float64)
+                if "mtpq_canonical_u_per_orbital_meV" in rc
+                else None
+            ),
+            mtpq_canonical_cv_J_mol_K=(
+                np.asarray(rc["mtpq_canonical_cv_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_cv_J_mol_K" in rc
+                else None
+            ),
+            mtpq_canonical_s_J_mol_K=(
+                np.asarray(rc["mtpq_canonical_s_J_mol_K"], dtype=np.float64)
+                if "mtpq_canonical_s_J_mol_K" in rc
+                else None
+            ),
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    rp = _run_fermion_sector_tpq_python(
+        n_orb, n_up, n_dn, hops, u_vec, eps_vec, v_bonds, j_bonds, p_bonds,
+        hz_meV, sp_bonds, p_quads, temps, ens, use_ex, n_samples, n_deflate, mtpq_max_steps, seed
+    )
+    est, err = rp["est"], rp["err"]
+    n_sp = len(sp_bonds)
+    n_pp = len(p_quads)
+    return FermionTPQResult(
+        method_used=str(rp["method_used"]),
+        backend_used="python",
+        n_orbitals=n_orb,
+        n_up=n_up,
+        n_down=n_dn,
+        sector_dimension=int(rp["sector_dimension"]),
+        n_samples=int(rp["n_samples"]),
+        n_deflated=int(rp["n_deflated"]),
+        temperatures_K=temps,
+        internal_energy_per_orbital_meV=est[:, 0],
+        internal_energy_err_meV=err[:, 0],
+        specific_heat_J_per_mol_K=est[:, 1],
+        specific_heat_err_J_per_mol_K=err[:, 1],
+        canonical_entropy_J_per_mol_K=est[:, 2],
+        canonical_entropy_err_J_per_mol_K=err[:, 2],
+        double_occupancy=est[:, 3],
+        double_occupancy_err=err[:, 3],
+        orbital_density=est[:, 5 : 5 + n_orb],
+        orbital_density_err=err[:, 5 : 5 + n_orb],
+        spin_probe_bonds=sp_bonds,
+        spin_bond_corr=est[:, 5 + n_orb : 5 + n_orb + n_sp],
+        spin_bond_corr_err=err[:, 5 + n_orb : 5 + n_orb + n_sp],
+        pair_probe_labels=p_lbls,
+        pair_probe_quads=p_quads,
+        pair_singlet_raw=est[:, 5 + n_orb + n_sp : 5 + n_orb + n_sp + n_pp],
+        pair_singlet_conn=est[:, 5 + n_orb + n_sp + n_pp : 5 + n_orb + n_sp + 2 * n_pp],
+        pair_singlet_conn_err=err[:, 5 + n_orb + n_sp + n_pp : 5 + n_orb + n_sp + 2 * n_pp],
+        pair_onsite_swave_nonlocal_sum=est[:, 4],
+        pair_onsite_swave_nonlocal_err=err[:, 4],
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+# ============================================================================
+# 4. Two-Vector Real-Time Symmetric Wightman `cTPQ` Dynamical Structure Factor & NMR `1/T_1(T)`
+# ============================================================================
+
+
+def _chebyshev_realtime_step_py(
+    h_mv: Callable[[np.ndarray], np.ndarray],
+    c_center: float,
+    a_halfwidth: float,
+    dt_step: float,
+    psi: np.ndarray,
+) -> np.ndarray:
+    if abs(dt_step) <= 1.0e-16:
+        return psi
+    z_tot = abs(dt_step) * a_halfwidth
+    n_sub = max(1, int(math.ceil(z_tot / 1.8)))
+    dt_sub = dt_step / float(n_sub)
+    z = abs(dt_sub) * a_halfwidth
+    sgn = -1.0 if dt_sub >= 0.0 else +1.0
+    jb = _bessel_j_series_small_z_py(z, 1.0e-15)
+    mc = int(jb.size) - 1
+    inv_a = 1.0 / a_halfwidth
+    g_phase = complex(math.cos(-dt_sub * c_center), math.sin(-dt_sub * c_center))
+    cur = psi
+    for _ in range(n_sub):
+        v_prev = cur
+        acc = jb[0] * v_prev
+        if mc >= 1:
+            v_cur = (np.asarray(h_mv(v_prev), dtype=np.complex128) - c_center * v_prev) * inv_a
+            i_pow = 1j * sgn
+            acc = acc + (2.0 * float(jb[1]) * i_pow) * v_cur
+            for n in range(1, mc):
+                v_nxt = 2.0 * ((np.asarray(h_mv(v_cur), dtype=np.complex128) - c_center * v_cur) * inv_a) - v_prev
+                i_pow *= 1j * sgn
+                acc = acc + (2.0 * float(jb[n + 1]) * i_pow) * v_nxt
+                v_prev = v_cur
+                v_cur = v_nxt
+        cur = g_phase * acc
+    return cur
+
+
+def run_tpq_dynamical_correlations(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    t_max_meV_inv: float = 6.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float | None = None,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    source_sites: Sequence[int] | str = "auto",
+    components: Sequence[str | int] = ("x", "y", "z"),
+    observable: str = "magnetic_moment",
+    energy_unit: str | None = None,
+    g_tensor: np.ndarray | None = None,
+    nmr_isotope: str | None = None,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+    hyperfine_T_per_muB: Any = None,
+    field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+    larmor_freq_MHz: float = 0.0,
+    use_off_diagonal_correlations: bool = True,
+    n_samples: int = 16,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> FiniteTDynamicsResult:
+    """
+    Computes finite-temperature dynamical spin / magnetic-moment structure factors `S_{ab}(q, omega; T)`,
+    dissipative susceptibilities `chi''_{ab}(q, omega; T)`, and SI-calibrated Moriya NMR `1 / T_1(T)` [`s^-1`]
+    via two-vector real-time symmetric Wightman `cTPQ` propagation (`method_used = "tpq_realtime"`).
+
+    Unlike Barthel TFD MPS evolution, `run_tpq_dynamical_correlations` is completely insensitive to
+    2D periodic torus entanglement and frustration (`P <= 22` in C++20), while preserving exact
+    KMS detailed balance `S(q, -omega) = exp(-beta omega) S(-q, +omega)` without single-state
+    thermal energy-variance broadening.
+    """
+    t0 = time.perf_counter()
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+
+    if energy_unit is not None:
+        e_unit = str(energy_unit)
+    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+        e_unit = str(sp.metadata["energy_unit"])
+    else:
+        e_unit = "meV"
+    e_scale = float(energy_to_mev(1.0, e_unit))
+
+    ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+    n_sites = ext.num_sites
+    d_loc = ext.local_space.dim
+
+    pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    if isinstance(source_sites, str):
+        sl = source_sites.strip().lower()
+        if sl == "all":
+            srcs = tuple(range(n_sites))
+        elif sl in ("auto", "unit_cell"):
+            srcs = auto_srcs
+        elif sl == "center":
+            srcs = (n_sites // 2,)
+        else:
+            raise ValueError(f"Unknown source_sites mode {source_sites!r}")
+    else:
+        srcs = tuple(int(s) for s in source_sites)
+    if not srcs:
+        raise ValueError("source_sites must not be empty.")
+
+    comp_names, comp_idxs = _resolve_component_indices(components)
+    has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+    ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
+
+    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
+    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(float(times[-1]), 0.5))
+    bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
+    if omegas_meV is None:
+        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+    else:
+        omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+
+    n_t = temps.size
+    n_src = len(srcs)
+    n_q = qs.shape[0]
+    r_samples = max(1, int(n_samples))
+
+    can_use_cpp = bool(use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_realtime_dynamics_cpp"))
+    if can_use_cpp:
+        _, _, cpp_spec_d = _build_cpp_spin_spec_dict(
+            sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor, max_qubits=22, max_qutrits=11
+        )
+        if not sp.is_spin1:
+            # Extract real `(3, n_sites, 3)` Pauli coefficients `(cx, cy, cz)` of `O_{j, alpha} = cx X + cy Y + cz Z`
+            pauli_cf = np.zeros((3, n_sites, 3), dtype=np.float64)
+            for a in range(3):
+                for j in range(n_sites):
+                    mat2 = np.asarray(ops_xyz[a][j], dtype=np.complex128)
+                    pauli_cf[a, j, 0] = 0.5 * float(np.real(mat2[0, 1] + mat2[1, 0]))
+                    pauli_cf[a, j, 1] = 0.5 * float(np.imag(mat2[1, 0] - mat2[0, 1]))
+                    pauli_cf[a, j, 2] = 0.5 * float(np.real(mat2[0, 0] - mat2[1, 1]))
+            site_ops_arg: Any = pauli_cf
+        else:
+            site_ops_arg = [[np.asarray(ops_xyz[a][j], dtype=np.complex128) for j in range(n_sites)] for a in range(3)]
+
+        gw_ten_st = np.asarray(
+            _cpp.run_tpq_realtime_dynamics_cpp(
+                cpp_spec_d,
+                site_ops_arg,
+                [int(s) for s in srcs],
+                temps,
+                float(dt_meV_inv),
+                int(n_steps),
+                int(r_samples),
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+            ),
+            dtype=np.complex128,
+        )
+        backend_str = "cpp20_kamestm"
+    else:
+        backend_str = "python"
+        if sp.is_spin1:
+            dim, _, h_mv, _, _ = _build_spin1_operators(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+        else:
+            dim, _, h_mv, _, _ = _build_spin_half_operators(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
+
+        def _apply_site_py(a_idx: int, j_site: int, psi_in: np.ndarray) -> np.ndarray:
+            op_loc = np.asarray(ops_xyz[a_idx][j_site], dtype=np.complex128)
+            dl = d_loc ** j_site
+            dr = d_loc ** (n_sites - 1 - j_site)
+            v3 = psi_in.reshape(dl, d_loc, dr)
+            return np.einsum("pq,lqr->lpr", op_loc, v3).reshape(dim)
+
+        rng = np.random.default_rng(int(seed))
+        elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
+        c_c = 0.5 * (ehi + elo)
+        a_hw = max(0.5, 0.5 * (ehi - elo))
+
+        log_z_s = np.zeros((r_samples, n_t), dtype=np.float64)
+        st_mean_s = np.zeros((r_samples, n_t, 3, n_sites), dtype=np.float64)
+        raw_gw_s = np.zeros((r_samples, n_t, 3, 3, n_src, n_steps + 1, n_sites), dtype=np.complex128)
+
+        for s_i in range(r_samples):
+            psi0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+            psi0 /= max(1.0e-30, float(np.linalg.norm(psi0)))
+            ell0 = 0.5 * math.log(float(dim))
+            for ti in range(n_t):
+                beta = 1.0 / (KB_MEV_PER_K * float(temps[ti]))
+                psi_b, ell_b, _ = _chebyshev_cool_step_py(h_mv, (), c_c, a_hw, beta, None, psi0, ell0, False, [])
+                log_z_s[s_i, ti] = 2.0 * ell_b
+                for a in range(3):
+                    for j in range(n_sites):
+                        st_mean_s[s_i, ti, a, j] = float(np.real(np.vdot(psi_b, _apply_site_py(a, j, psi_b))))
+
+                psi_r_map: Dict[Tuple[int, int], Tuple[float, np.ndarray]] = {}
+                for b_src in range(3):
+                    for si, r0 in enumerate(srcs):
+                        u_v = _apply_site_py(b_src, r0, psi_b)
+                        ru = float(np.linalg.norm(u_v))
+                        if ru <= 1.0e-30:
+                            continue
+                        psi_r_map[(b_src, si)] = (ru, u_v / ru)
+
+                psi_lt = psi_b.copy()
+                for step in range(n_steps + 1):
+                    if step > 0:
+                        psi_lt = _chebyshev_realtime_step_py(h_mv, c_c, a_hw, float(dt_meV_inv), psi_lt)
+                        for key, (asc, pr) in list(psi_r_map.items()):
+                            psi_r_map[key] = (asc, _chebyshev_realtime_step_py(h_mv, c_c, a_hw, float(dt_meV_inv), pr))
+                    for (b_src, si), (asc, pr) in psi_r_map.items():
+                        for a_tgt in range(3):
+                            for j in range(n_sites):
+                                raw_gw_s[s_i, ti, a_tgt, b_src, si, step, j] = asc * np.vdot(
+                                    psi_lt, _apply_site_py(a_tgt, j, pr)
+                                )
+
+        gw_ten_st = np.zeros((n_t, 3, 3, n_src, n_steps + 1, n_sites), dtype=np.complex128)
+        for ti in range(n_t):
+            lmax = float(np.max(log_z_s[:, ti]))
+            ws = np.exp(np.maximum(-700.0, log_z_s[:, ti] - lmax))
+            z_sum = max(1.0e-300, float(np.sum(ws)))
+            m_st = np.tensordot(ws, st_mean_s[:, ti], axes=([0], [0])) / z_sum  # (3, n_sites)
+            gw_t = np.tensordot(ws, raw_gw_s[:, ti], axes=([0], [0])) / z_sum  # (3, 3, n_src, n_steps+1, n_sites)
+            for a_tgt in range(3):
+                for b_src in range(3):
+                    for si, r0 in enumerate(srcs):
+                        disc = m_st[a_tgt, :][None, :] * float(m_st[b_src, r0])
+                        gw_t[a_tgt, b_src, si] -= disc
+            gw_ten_st[ti] = gw_t
+
+    # Spatial Fourier transform & standard FDT / Moriya NMR 1/T_1 pipeline
+    phases_by_src = [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs]
+    gw_ten_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128)
+    for ti in range(n_t):
+        for a_tgt in range(3):
+            for b_src in range(3):
+                acc_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                for si in range(n_src):
+                    acc_ab += phases_by_src[si] @ gw_ten_st[ti, a_tgt, b_src, si].T
+                gw_ten_qt[ti, a_tgt, b_src] = acc_ab / float(n_src)
+
+    gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax] for ax in comp_idxs], axis=1)
+    gw_st_sel = np.stack([gw_ten_st[:, ax, ax] for ax in comp_idxs], axis=1)
+    gw_loc_sel = np.stack(
+        [
+            np.mean(np.stack([gw_ten_st[:, ax, ax, si, :, srcs[si]] for si in range(n_src)], axis=0), axis=0)
+            for ax in comp_idxs
+        ],
+        axis=1,
+    )
+
+    is_mag_obs = str(observable).strip().lower().startswith("mag")
+    vv_full33 = (
+        np.asarray(ext.van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
+        if is_mag_obs
+        else np.zeros((3, 3), dtype=np.float64)
+    )
+    vv_diag = np.array([float(vv_full33[ax, ax]) for ax in comp_idxs], dtype=np.float64)
+    gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
+        wightman_qt=gw_qt_sel,
+        temperatures_K=temps,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        eta_meV=eta_val,
+        spectral_bandwidth_meV=bandwidth_est,
+        vv_diag_emu_per_mol=vv_diag,
+    )
+    sqw_tot = np.sum(sqw_c, axis=1)
+    sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
+        wightman_tensor_qt=gw_ten_qt,
+        temperatures_K=temps,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        eta_meV=eta_val,
+        vv_tensor_emu_per_mol=vv_full33,
+    )
+    w3_full = np.stack([gw_ten_qt[:, a, a] for a in (0, 1, 2)], axis=1)
+
+    nmr_iso_out = nmr_ff = nmr_t1 = nmr_t1t = nmr_t1_diag = nmr_t1_off = None
+    if has_nmr_req:
+        t1_d = _compute_si_moriya_nmr_t1(
+            temperatures_K=temps,
+            omegas_meV=omegas,
+            q_vectors=qs,
+            components=("x", "y", "z"),
+            wightman_qt_3=w3_full,
+            wightman_tensor_qt_33=gw_ten_qt,
+            use_off_diagonal_correlations=use_off_diagonal_correlations,
+            times_meV_inv=times,
+            eta_meV=eta_val,
+            isotope=str(nmr_isotope or "63Cu"),
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+        )
+        nmr_iso_out = t1_d["isotope"]
+        nmr_ff = t1_d["form_factor_perp"]
+        nmr_t1 = t1_d["inv_t1_s_inv"]
+        nmr_t1t = t1_d["inv_t1_T_s_inv_K_inv"]
+        nmr_t1_diag = t1_d["inv_t1_diagonal_only_s_inv"]
+        nmr_t1_off = t1_d["off_diagonal_contribution_s_inv"]
+
+    return FiniteTDynamicsResult(
+        method_used="tpq_realtime",
+        backend_used=backend_str,
+        observable=observable,
+        num_sites=n_sites,
+        local_dim=d_loc,
+        chi_cool=0,
+        chi_dyn=0,
+        evolver_used="chebyshev_tpq",
+        temperatures_K=temps,
+        times_meV_inv=times,
+        omegas_meV=omegas,
+        q_vectors=qs,
+        source_sites=srcs,
+        components=comp_names,
+        eta_broadening_meV=eta_val,
+        wightman_qt=gw_qt_sel,
+        wightman_local_t=gw_loc_sel,
+        wightman_spacetime=gw_st_sel,
+        wightman_qw=gw_qw,
+        sqw_components=sqw_c,
+        sqw_total=sqw_tot,
+        chi_imag_components=chi_im,
+        chi_kubo_sum_rule_emu_per_mol=chi_sum,
+        detailed_balance_max_rel_error=db_err,
+        half_cut_entropy_max=np.zeros(n_t, dtype=np.float64),
+        max_bond_dim_used=np.zeros(n_t, dtype=np.int64),
+        wightman_tensor_qt=gw_ten_qt,
+        wightman_tensor_spacetime=gw_ten_st,
+        sqw_tensor=sqw_ten_out,
+        chi_imag_tensor=chi_im_ten_out,
+        chi_kubo_sum_rule_tensor_emu_per_mol=chi_sum_ten_out,
+        tensor_kms_antisym_error=ten_kms_err,
+        nmr_isotope=nmr_iso_out,
+        nmr_larmor_freq_MHz=float(larmor_freq_MHz),
+        nmr_form_factor_perp=nmr_ff,
+        nmr_inv_t1_s_inv=nmr_t1,
+        nmr_inv_t1_T_s_inv_K_inv=nmr_t1t,
+        nmr_inv_t1_diagonal_only_s_inv=nmr_t1_diag,
+        nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
+        nv_relaxation_rate_index=None,
+        elapsed_s=time.perf_counter() - t0,
+        _wightman_qt_full3=w3_full,
+        _wightman_tensor_qt_full33=gw_ten_qt,
+    )
+
+
+_ = analyze_model

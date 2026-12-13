@@ -4,6 +4,10 @@ All notable changes to Equipoise are listed here, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-core two-Krylov Kubo `FTLM` and $O(D)$-memory Canonical / Microcanonical Thermal Pure Quantum (`cTPQ` / `mTPQ`) engine** (`equipoise.tpq`: `TPQResult`, `FermionTPQResult`, `run_tpq_thermodynamics`, `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations`; `run_ftlm_thermodynamics(..., use_cpp=True)`; `compare_finite_t_solvers` `"tpq"`/`"ctpq"`/`"mtpq"`; C++20 / `kamestm` kernels in `cpp/ftlm_tpq_eigen.hpp`): multi-core Prelovšek–Bonča deflated two-Krylov `FTLM` (`P <= 20`, Spin-1 `L <= 11`, deterministic `0-ULP` thread-count invariance and live `StmRunHandleCpp` telemetry), Bessel–Chebyshev `cTPQ` (`P <= 24`, Spin-1 `L <= 13`) paired with step-size-free forward-mode tangent Chebyshev differentiation for exact canonical Kubo susceptibility $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$ (`[H, M_a] != 0` safe), 2-vector `mTPQ` + Legendre canonical transform with automatic `cTPQ` vs `mTPQ` ensemble equivalence audit, multi-sector $U(1)_{S^z}$ hybrid exact + `cTPQ` fast path (`N <= 26`), canonical $(N_\uparrow, N_\downarrow)$ Kronecker fermion `cTPQ`/`mTPQ` with ensemble-1RDM-Wick-subtracted connected superconducting pair correlations ($P^{\mathrm{conn}}(T) \equiv 0$ at $U = V = J = 0$), and two-vector Bessel–Chebyshev real-time greater-correlator `cTPQ` dynamics ($S_{\alpha\beta}(\mathbf{q}, \omega; T)$, KMS detailed balance, and SI Moriya NMR $1/T_1(T)$).
+
 ## [0.8.2] - 2026-12-13
 
 Equipoise 0.8.2 corrects the second-order term of the FLEX and linearized Eliashberg self-energy for models with several orbitals on one site, adds the static (Hartree–Fock) self-energy around the FLEX normal state, and adds C++ backends for FLEX, the fluctuation RPA, CAMPS on arbitrary graphs, DMFT and classical Monte Carlo. FLEX uses the C++ backend by default when the extension is built. Fermion models whose orbitals are not all connected by hopping are now detected, and each connected group can be solved separately.

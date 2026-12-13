@@ -22,6 +22,7 @@
 #include "fermion_camps_eigen.hpp"
 #include "flex_eigen.hpp"
 #include "fluctuation_rpa_eigen.hpp"
+#include "ftlm_tpq_eigen.hpp"
 #include "impurity_eigen.hpp"
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
@@ -6106,5 +6107,416 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("z_e"),
         py::arg("b_ext_T"),
         py::arg("quad_axis")
+    );
+
+    // 25. Multi-Core Two-Krylov Kubo FTLM & O(D)-Memory Thermal Pure Quantum (`cTPQ` / `mTPQ`) Suite
+    auto build_generic_spin_ops_py = [parse_bitpacked_pauli_py](const py::dict& spec_d) {
+        equipoise::ftlm_tpq_detail::GenericSpinSystemOps sys;
+        sys.is_spin1 = py::cast<bool>(spec_d["is_spin1"]);
+        sys.num_sites = py::cast<int>(spec_d["num_sites"]);
+        if (!sys.is_spin1) {
+            const int nq = py::cast<int>(spec_d["num_qubits"]);
+            auto h_tab = parse_bitpacked_pauli_py(
+                nq, spec_d["h_x"], spec_d["h_z"], spec_d["h_s"], spec_d["h_w"]
+            );
+            sys.pauli_h = equipoise::ftlm_tpq_detail::FastPauliSpinHalfOpCpp(h_tab, 1.0);
+            sys.dim = sys.pauli_h.dim();
+            py::list m_list = py::cast<py::list>(spec_d["m_tables"]);
+            if (py::len(m_list) != 3) {
+                throw std::invalid_argument("m_tables must contain 3 Pauli tables (Mx, My, Mz).");
+            }
+            for (int a = 0; a < 3; ++a) {
+                py::dict md = py::cast<py::dict>(m_list[a]);
+                auto m_tab = parse_bitpacked_pauli_py(
+                    nq, md["x"], md["z"], md["s"], md["w"]
+                );
+                sys.pauli_m[static_cast<std::size_t>(a)] =
+                    equipoise::ftlm_tpq_detail::FastPauliSpinHalfOpCpp(m_tab, 1.0);
+            }
+        } else {
+            const int n_act = py::cast<int>(spec_d["n_active"]);
+            const Eigen::Matrix3cd h1 = py::cast<Eigen::Matrix3cd>(spec_d["h1_loc"]);
+            const Eigen::Matrix<std::complex<double>, 9, 9> h2 =
+                py::cast<Eigen::Matrix<std::complex<double>, 9, 9>>(spec_d["h2_bond"]);
+            const auto bonds = py::cast<std::vector<std::pair<int, int>>>(spec_d["bonds"]);
+            py::list m3_list = py::cast<py::list>(spec_d["m_ops_3x3"]);
+            std::array<Eigen::Matrix3cd, 3> m3;
+            for (int a = 0; a < 3; ++a) {
+                m3[static_cast<std::size_t>(a)] = py::cast<Eigen::Matrix3cd>(m3_list[a]);
+            }
+            sys.spin1_op = std::make_unique<equipoise::ftlm_tpq_detail::FastSpin1ChainOpCpp>(
+                n_act, h1, h2, bonds, m3
+            );
+            sys.dim = sys.spin1_op->dim();
+        }
+        return sys;
+    };
+
+    auto spin_thermo_to_py_dict = [](const equipoise::ftlm_tpq_detail::SpinThermoOutputCpp& r, int n_t) {
+        py::dict d;
+        d["method_used"] = r.method_used;
+        d["backend_used"] = r.backend_used;
+        d["hilbert_dim"] = r.hilbert_dim;
+        d["num_sites"] = r.num_sites;
+        d["n_samples"] = r.n_samples;
+        d["n_krylov"] = r.n_krylov;
+        d["n_deflated"] = r.n_deflated;
+        d["internal_energy_per_site_meV"] = r.internal_energy_per_site_meV;
+        d["internal_energy_err_meV"] = r.internal_energy_err_meV;
+        d["specific_heat_J_per_mol_K"] = r.specific_heat_J_per_mol_K;
+        d["specific_heat_err_J_per_mol_K"] = r.specific_heat_err_J_per_mol_K;
+        d["entropy_J_per_mol_K"] = r.entropy_J_per_mol_K;
+        d["entropy_err_J_per_mol_K"] = r.entropy_err_J_per_mol_K;
+        d["magnetization_per_site_muB"] = r.magnetization_per_site_muB;
+        d["magnetization_err_muB"] = r.magnetization_err_muB;
+
+        py::array_t<double> chi_arr({static_cast<py::ssize_t>(n_t), py::ssize_t{3}, py::ssize_t{3}});
+        py::array_t<double> chi_err({static_cast<py::ssize_t>(n_t), py::ssize_t{3}, py::ssize_t{3}});
+        if (r.chi_kubo_flat_emu_per_mol.size() == n_t * 9) {
+            std::memcpy(chi_arr.mutable_data(), r.chi_kubo_flat_emu_per_mol.data(),
+                        static_cast<std::size_t>(n_t * 9) * sizeof(double));
+            std::memcpy(chi_err.mutable_data(), r.chi_kubo_err_flat_emu_per_mol.data(),
+                        static_cast<std::size_t>(n_t * 9) * sizeof(double));
+        } else {
+            std::memset(chi_arr.mutable_data(), 0, static_cast<std::size_t>(n_t * 9) * sizeof(double));
+            std::memset(chi_err.mutable_data(), 0, static_cast<std::size_t>(n_t * 9) * sizeof(double));
+        }
+        d["chi_kubo_tensor_emu_per_mol"] = std::move(chi_arr);
+        d["chi_kubo_tensor_err_emu_per_mol"] = std::move(chi_err);
+        d["chi_iso_emu_per_mol"] = r.chi_iso_emu_per_mol;
+        d["chi_iso_err_emu_per_mol"] = r.chi_iso_err_emu_per_mol;
+
+        if (r.custom_obs_mean.cols() > 0) {
+            d["custom_obs_mean"] = r.custom_obs_mean;
+            d["custom_obs_err"] = r.custom_obs_err;
+        }
+        if (r.mtpq_steps.size() > 0) {
+            d["mtpq_steps"] = r.mtpq_steps;
+            d["mtpq_temperature_K"] = r.mtpq_temperature_K;
+            d["mtpq_energy_per_site_meV"] = r.mtpq_energy_per_site_meV;
+            d["mtpq_energy_variance_meV2"] = r.mtpq_energy_variance_meV2;
+        }
+        if (r.mtpq_canonical_u_per_site_meV.size() > 0) {
+            d["mtpq_canonical_u_per_site_meV"] = r.mtpq_canonical_u_per_site_meV;
+            d["mtpq_canonical_u_err_meV"] = r.mtpq_canonical_u_err_meV;
+            d["mtpq_canonical_cv_J_mol_K"] = r.mtpq_canonical_cv_J_mol_K;
+            d["mtpq_canonical_cv_err_J_mol_K"] = r.mtpq_canonical_cv_err_J_mol_K;
+            d["mtpq_canonical_s_J_mol_K"] = r.mtpq_canonical_s_J_mol_K;
+            d["mtpq_canonical_s_err_J_mol_K"] = r.mtpq_canonical_s_err_J_mol_K;
+        }
+        return d;
+    };
+
+    m.def(
+        "run_ftlm_spin_cpp",
+        [build_generic_spin_ops_py, spin_thermo_to_py_dict](
+            const py::dict& spec_d,
+            const Eigen::VectorXd& temperatures_K,
+            const Eigen::Matrix3d& vv_molar,
+            const Eigen::Vector3d& mu_vv_per_site,
+            bool compute_susceptibility,
+            bool use_exact,
+            int n_samples,
+            int n_krylov,
+            int n_deflate,
+            uint64_t seed
+        ) {
+            auto sys = build_generic_spin_ops_py(spec_d);
+            equipoise::ftlm_tpq_detail::SpinThermoOutputCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::ftlm_tpq_detail::run_ftlm_spin_impl(
+                    sys, temperatures_K, vv_molar, mu_vv_per_site,
+                    compute_susceptibility, use_exact, n_samples, n_krylov, n_deflate, seed
+                );
+            }
+            return spin_thermo_to_py_dict(res, static_cast<int>(temperatures_K.size()));
+        },
+        py::arg("spec_dict"),
+        py::arg("temperatures_K"),
+        py::arg("vv_molar"),
+        py::arg("mu_vv_per_site"),
+        py::arg("compute_susceptibility") = true,
+        py::arg("use_exact") = false,
+        py::arg("n_samples") = 24,
+        py::arg("n_krylov") = 45,
+        py::arg("n_deflate") = 8,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_tpq_spin_cpp",
+        [build_generic_spin_ops_py, parse_bitpacked_pauli_py, spin_thermo_to_py_dict](
+            const py::dict& spec_d,
+            const py::list& custom_obs_py,
+            const Eigen::VectorXd& temperatures_K,
+            const Eigen::Matrix3d& vv_molar,
+            const Eigen::Vector3d& mu_vv_per_site,
+            bool compute_susceptibility,
+            const std::string& ensemble_mode,
+            int n_samples,
+            int n_deflate,
+            int mtpq_max_steps,
+            uint64_t seed
+        ) {
+            auto sys = build_generic_spin_ops_py(spec_d);
+            std::vector<equipoise::ftlm_tpq_detail::FastPauliSpinHalfOpCpp> custom_ops;
+            if (!sys.is_spin1) {
+                const int nq = py::cast<int>(spec_d["num_qubits"]);
+                for (auto item : custom_obs_py) {
+                    py::dict od = py::cast<py::dict>(item);
+                    auto otab = parse_bitpacked_pauli_py(nq, od["x"], od["z"], od["s"], od["w"]);
+                    custom_ops.emplace_back(otab, 1.0);
+                }
+            }
+            equipoise::ftlm_tpq_detail::SpinThermoOutputCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::ftlm_tpq_detail::run_tpq_spin_impl(
+                    sys, custom_ops, temperatures_K, vv_molar, mu_vv_per_site,
+                    compute_susceptibility, ensemble_mode, n_samples, n_deflate, mtpq_max_steps, seed
+                );
+            }
+            return spin_thermo_to_py_dict(res, static_cast<int>(temperatures_K.size()));
+        },
+        py::arg("spec_dict"),
+        py::arg("custom_obs_tables"),
+        py::arg("temperatures_K"),
+        py::arg("vv_molar"),
+        py::arg("mu_vv_per_site"),
+        py::arg("compute_susceptibility") = true,
+        py::arg("ensemble_mode") = "both",
+        py::arg("n_samples") = 16,
+        py::arg("n_deflate") = 4,
+        py::arg("mtpq_max_steps") = 0,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_tpq_u1_sz_sectors_cpp",
+        [spin_thermo_to_py_dict](
+            int n_sites,
+            const std::vector<double>& hz_site,
+            const std::vector<std::tuple<int, int, double, double, double>>& bond_tuples,
+            const Eigen::VectorXd& temperatures_K,
+            double g_zz,
+            double vv_zz_emu_per_mol,
+            double mu_vv_z_per_site,
+            int n_samples,
+            int exact_sector_cutoff,
+            uint64_t seed
+        ) {
+            std::vector<equipoise::ftlm_tpq_detail::U1SzBondTpqCpp> bonds;
+            bonds.reserve(bond_tuples.size());
+            for (const auto& [u, v, jxy, jz, dz] : bond_tuples) {
+                bonds.push_back({u, v, jxy, jz, dz});
+            }
+            equipoise::ftlm_tpq_detail::SpinThermoOutputCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::ftlm_tpq_detail::run_tpq_u1_sz_sectors_impl(
+                    n_sites, hz_site, bonds, temperatures_K, g_zz,
+                    vv_zz_emu_per_mol, mu_vv_z_per_site, n_samples, exact_sector_cutoff, seed
+                );
+            }
+            return spin_thermo_to_py_dict(res, static_cast<int>(temperatures_K.size()));
+        },
+        py::arg("n_sites"),
+        py::arg("hz_site"),
+        py::arg("bonds"),
+        py::arg("temperatures_K"),
+        py::arg("g_zz") = 2.0,
+        py::arg("vv_zz_emu_per_mol") = 0.0,
+        py::arg("mu_vv_z_per_site") = 0.0,
+        py::arg("n_samples") = 12,
+        py::arg("exact_sector_cutoff") = 512,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_tpq_fermion_sector_cpp",
+        [](
+            int n_orbitals,
+            int n_up,
+            int n_down,
+            const std::vector<std::tuple<int, int, std::complex<double>, std::complex<double>>>& hop_tuples,
+            const std::vector<double>& u_onsite,
+            const std::vector<double>& onsite_potentials,
+            const std::vector<std::tuple<int, int, double>>& density_tuples,
+            const std::vector<std::tuple<int, int, double>>& exchange_tuples,
+            const std::vector<std::tuple<int, int, double>>& pair_hop_tuples,
+            double hz,
+            const std::vector<std::pair<int, int>>& spin_probes,
+            const std::vector<std::tuple<int, int, int, int>>& pair_probes_tuples,
+            const Eigen::VectorXd& temperatures_K,
+            const std::string& ensemble_mode,
+            bool use_exact,
+            int n_samples,
+            int n_deflate,
+            int mtpq_max_steps,
+            uint64_t seed
+        ) {
+            std::vector<equipoise::ftlm_tpq_detail::FermionHopInputCpp> hops;
+            hops.reserve(hop_tuples.size());
+            for (const auto& [u, v, tu, td] : hop_tuples) hops.push_back({u, v, tu, td});
+            auto parse_sc = [](const std::vector<std::tuple<int, int, double>>& src) {
+                std::vector<equipoise::ftlm_tpq_detail::FermionScalarBondInputCpp> out;
+                out.reserve(src.size());
+                for (const auto& [u, v, c] : src) out.push_back({u, v, c});
+                return out;
+            };
+            const auto v_b = parse_sc(density_tuples);
+            const auto j_b = parse_sc(exchange_tuples);
+            const auto p_b = parse_sc(pair_hop_tuples);
+            std::vector<equipoise::ftlm_tpq_detail::FermionSingletPairProbeCpp> p_probes;
+            p_probes.reserve(pair_probes_tuples.size());
+            for (const auto& [a, b, c, d] : pair_probes_tuples) p_probes.push_back({a, b, c, d});
+
+            equipoise::ftlm_tpq_detail::FermionTpqOutputCpp res;
+            {
+                py::gil_scoped_release release;
+                equipoise::ftlm_tpq_detail::FastFermionKroneckerSectorCpp fop(
+                    n_orbitals, n_up, n_down, hops, u_onsite, onsite_potentials, v_b, j_b, p_b, hz
+                );
+                res = equipoise::ftlm_tpq_detail::run_tpq_fermion_sector_impl(
+                    fop, spin_probes, p_probes, temperatures_K, ensemble_mode,
+                    use_exact, n_samples, n_deflate, mtpq_max_steps, seed
+                );
+            }
+
+            py::dict d;
+            d["method_used"] = res.method_used;
+            d["backend_used"] = res.backend_used;
+            d["n_orbitals"] = res.n_orbitals;
+            d["n_up"] = n_up;
+            d["n_down"] = n_down;
+            d["sector_dimension"] = res.sector_dimension;
+            d["n_samples"] = res.n_samples;
+            d["n_deflated"] = res.n_deflated;
+            d["internal_energy_per_orbital_meV"] = res.internal_energy_per_orbital_meV;
+            d["internal_energy_err_meV"] = res.internal_energy_err_meV;
+            d["specific_heat_J_per_mol_K"] = res.specific_heat_J_per_mol_K;
+            d["specific_heat_err_J_per_mol_K"] = res.specific_heat_err_J_per_mol_K;
+            d["canonical_entropy_J_per_mol_K"] = res.canonical_entropy_J_per_mol_K;
+            d["canonical_entropy_err_J_per_mol_K"] = res.canonical_entropy_err_J_per_mol_K;
+            d["double_occupancy"] = res.double_occupancy;
+            d["double_occupancy_err"] = res.double_occupancy_err;
+            d["orbital_density"] = res.orbital_density;
+            d["orbital_density_err"] = res.orbital_density_err;
+            d["spin_bond_corr"] = res.spin_bond_corr;
+            d["spin_bond_corr_err"] = res.spin_bond_corr_err;
+            d["pair_singlet_raw"] = res.pair_singlet_raw;
+            d["pair_singlet_conn"] = res.pair_singlet_conn;
+            d["pair_singlet_conn_err"] = res.pair_singlet_conn_err;
+            d["pair_onsite_swave_nonlocal_sum"] = res.pair_onsite_swave_nonlocal_sum;
+            d["pair_onsite_swave_nonlocal_err"] = res.pair_onsite_swave_nonlocal_err;
+            if (res.mtpq_canonical_u_per_orbital_meV.size() > 0) {
+                d["mtpq_canonical_u_per_orbital_meV"] = res.mtpq_canonical_u_per_orbital_meV;
+                d["mtpq_canonical_cv_J_mol_K"] = res.mtpq_canonical_cv_J_mol_K;
+                d["mtpq_canonical_s_J_mol_K"] = res.mtpq_canonical_s_J_mol_K;
+            }
+            return d;
+        },
+        py::arg("n_orbitals"),
+        py::arg("n_up"),
+        py::arg("n_down"),
+        py::arg("hop_bonds"),
+        py::arg("u_onsite"),
+        py::arg("onsite_potentials"),
+        py::arg("density_bonds"),
+        py::arg("exchange_bonds"),
+        py::arg("pair_hop_bonds"),
+        py::arg("hz"),
+        py::arg("spin_probes"),
+        py::arg("pair_probes"),
+        py::arg("temperatures_K"),
+        py::arg("ensemble_mode") = "both",
+        py::arg("use_exact") = false,
+        py::arg("n_samples") = 16,
+        py::arg("n_deflate") = 4,
+        py::arg("mtpq_max_steps") = 0,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_tpq_realtime_dynamics_cpp",
+        [build_generic_spin_ops_py](
+            const py::dict& spec_d,
+            const py::object& site_ops_obj,
+            const std::vector<int>& source_sites,
+            const Eigen::VectorXd& temperatures_K,
+            double dt_meV_inv,
+            int n_steps,
+            int n_samples,
+            uint64_t seed
+        ) {
+            auto sys = build_generic_spin_ops_py(spec_d);
+            equipoise::ftlm_tpq_detail::LocalSiteSpinOpsCpp site_ops;
+            site_ops.is_spin1 = sys.is_spin1;
+            site_ops.n_sites = sys.num_sites;
+            site_ops.dim = sys.dim;
+            if (!sys.is_spin1) {
+                py::array_t<double, py::array::c_style | py::array::forcecast> cf_arr =
+                    py::cast<py::array>(site_ops_obj);  // shape (3, n_sites, 3)
+                if (cf_arr.ndim() != 3 || cf_arr.shape(0) != 3 ||
+                    cf_arr.shape(1) != sys.num_sites || cf_arr.shape(2) != 3) {
+                    throw std::invalid_argument("Spin-1/2 site_ops array must have shape (3, n_sites, 3).");
+                }
+                const double* p = cf_arr.data();
+                site_ops.pauli_site_coeffs.resize(static_cast<std::size_t>(3 * sys.num_sites));
+                for (int a = 0; a < 3; ++a) {
+                    for (int j = 0; j < sys.num_sites; ++j) {
+                        const std::size_t idx = static_cast<std::size_t>(a * sys.num_sites + j);
+                        site_ops.pauli_site_coeffs[idx] = {p[3 * idx], p[3 * idx + 1], p[3 * idx + 2]};
+                    }
+                }
+            } else {
+                py::list outer = py::cast<py::list>(site_ops_obj);  // 3 lists of n_sites 3x3 matrices
+                site_ops.spin1_site_mats.resize(static_cast<std::size_t>(3 * sys.num_sites));
+                site_ops.pow3.resize(static_cast<std::size_t>(sys.num_sites + 1), 1);
+                for (int i = 1; i <= sys.num_sites; ++i) {
+                    site_ops.pow3[static_cast<std::size_t>(i)] = 3 * site_ops.pow3[static_cast<std::size_t>(i - 1)];
+                }
+                for (int a = 0; a < 3; ++a) {
+                    py::list sub = py::cast<py::list>(outer[a]);
+                    for (int j = 0; j < sys.num_sites; ++j) {
+                        site_ops.spin1_site_mats[static_cast<std::size_t>(a * sys.num_sites + j)] =
+                            py::cast<Eigen::Matrix3cd>(sub[j]);
+                    }
+                }
+            }
+
+            equipoise::ftlm_tpq_detail::TpqWightmanDynamicsOutputCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::ftlm_tpq_detail::run_tpq_realtime_dynamics_impl(
+                    sys, site_ops, source_sites, temperatures_K, dt_meV_inv, n_steps, n_samples, seed
+                );
+            }
+
+            const py::ssize_t nt_s = static_cast<py::ssize_t>(temperatures_K.size());
+            const py::ssize_t nsrc_s = static_cast<py::ssize_t>(source_sites.size());
+            const py::ssize_t nstep_s = static_cast<py::ssize_t>(n_steps + 1);
+            const py::ssize_t ns_s = static_cast<py::ssize_t>(sys.num_sites);
+            py::array_t<std::complex<double>> gw_arr(
+                {nt_s, py::ssize_t{3}, py::ssize_t{3}, nsrc_s, nstep_s, ns_s}
+            );
+            if (!res.wightman_tensor_spacetime.empty()) {
+                std::memcpy(
+                    gw_arr.mutable_data(),
+                    res.wightman_tensor_spacetime.data(),
+                    res.wightman_tensor_spacetime.size() * sizeof(std::complex<double>)
+                );
+            }
+            return gw_arr;
+        },
+        py::arg("spec_dict"),
+        py::arg("site_ops"),
+        py::arg("source_sites"),
+        py::arg("temperatures_K"),
+        py::arg("dt_meV_inv"),
+        py::arg("n_steps"),
+        py::arg("n_samples") = 12,
+        py::arg("seed") = 42ULL
     );
 }

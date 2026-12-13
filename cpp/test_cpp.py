@@ -2179,6 +2179,117 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         finally:
             cpp.set_max_threads(0)
 
+    def test_cpp20_ftlm_and_tpq_spin_fermion_dynamics_parity(self):
+        from equipoise.fermion import FermionicLatticeModel
+        from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.lab import SpinModelSpec
+        from equipoise.tpq import (
+            run_fermion_tpq_thermodynamics,
+            run_tpq_dynamical_correlations,
+            run_tpq_thermodynamics,
+        )
+
+        # 1. C++20 Two-Krylov Kubo FTLM + cTPQ/mTPQ tangent Chebyshev Kubo on non-commuting J-K-Gamma + B (P = 6)
+        spec_jkg = SpinModelSpec(
+            family="jkgamma_j3",
+            l1=2,
+            l2=2,
+            J=-0.25,
+            K=1.0,
+            Gamma=0.35,
+            B_cubic=(0.18, -0.11, 0.24),
+            bc_x="periodic",
+            bc_y="periodic",
+        )
+        temps = [0.6, 2.5, 10.0, 35.0]
+        ex = run_ftlm_thermodynamics(
+            spec_jkg, temperatures_K=temps, method="exact_full", use_cpp=True
+        )
+        self.assertEqual(ex.backend_used, "cpp20_kamestm")
+        try:
+            cpp.set_max_threads(1)
+            ft1 = run_ftlm_thermodynamics(
+                spec_jkg, temperatures_K=temps, method="ftlm",
+                n_samples=10, n_krylov=36, n_deflate=2, seed=42, use_cpp=True,
+            )
+            cpp.set_max_threads(4)
+            ft4 = run_ftlm_thermodynamics(
+                spec_jkg, temperatures_K=temps, method="ftlm",
+                n_samples=10, n_krylov=36, n_deflate=2, seed=42, use_cpp=True,
+            )
+            self.assertEqual(ft4.backend_used, "cpp20_kamestm")
+            np.testing.assert_array_equal(ft1.internal_energy_per_site_meV, ft4.internal_energy_per_site_meV)
+            np.testing.assert_array_equal(ft1.chi_kubo_tensor_emu_per_mol, ft4.chi_kubo_tensor_emu_per_mol)
+            np.testing.assert_allclose(ft4.internal_energy_per_site_meV, ex.internal_energy_per_site_meV, atol=1.5e-2)
+            np.testing.assert_allclose(ft4.chi_iso_emu_per_mol, ex.chi_iso_emu_per_mol, rtol=3.5e-2, atol=2.0e-3)
+        finally:
+            cpp.set_max_threads(0)
+
+        tpq_both = run_tpq_thermodynamics(
+            spec_jkg, temperatures_K=temps, ensemble="both",
+            n_samples=16, n_deflate=2, mtpq_max_steps=140, seed=77, use_cpp=True,
+        )
+        self.assertEqual(tpq_both.backend_used, "cpp20_kamestm")
+        np.testing.assert_allclose(tpq_both.internal_energy_per_site_meV, ex.internal_energy_per_site_meV, atol=2.0e-2)
+        np.testing.assert_allclose(tpq_both.chi_iso_emu_per_mol, ex.chi_iso_emu_per_mol, rtol=4.5e-2, atol=3.0e-3)
+        self.assertTrue(bool(tpq_both.ensemble_equivalence_audit["ctpq_vs_mtpq_legendre_consistent"]))
+
+        # 2. U(1)_{S^z} sector exact & hybrid cTPQ vs exact_full on XXZ + B_z chain (L = 8)
+        spec_xxz = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=8, J=1.0, Jz=1.3, hz=0.22, bc_x="periodic")
+        ex_xxz = run_ftlm_thermodynamics(spec_xxz, temperatures_K=[1.5, 8.0, 25.0], method="exact_full", use_cpp=True)
+        u1_ex = run_tpq_thermodynamics(
+            spec_xxz, temperatures_K=[1.5, 8.0, 25.0], ensemble="ctpq", use_u1_sectors=True,
+            exact_sector_cutoff=100, use_cpp=True,
+        )
+        self.assertEqual(u1_ex.method_used, "u1_sector_exact")
+        np.testing.assert_allclose(u1_ex.internal_energy_per_site_meV, ex_xxz.internal_energy_per_site_meV, atol=1.0e-13)
+        np.testing.assert_allclose(
+            u1_ex.chi_kubo_tensor_emu_per_mol[:, 2, 2], ex_xxz.chi_kubo_tensor_emu_per_mol[:, 2, 2], atol=1.0e-13
+        )
+
+        ex_xxz_hi = run_ftlm_thermodynamics(spec_xxz, temperatures_K=[8.0, 20.0, 45.0], method="exact_full", use_cpp=True)
+        u1_tpq = run_tpq_thermodynamics(
+            spec_xxz, temperatures_K=[8.0, 20.0, 45.0], ensemble="ctpq", use_u1_sectors=True,
+            exact_sector_cutoff=30, n_samples=20, seed=19, use_cpp=True,
+        )
+        self.assertEqual(u1_tpq.backend_used, "cpp20_kamestm")
+        self.assertEqual(u1_tpq.method_used, "u1_sector_ctpq")
+        np.testing.assert_allclose(u1_tpq.internal_energy_per_site_meV, ex_xxz_hi.internal_energy_per_site_meV, atol=1.5e-2)
+        np.testing.assert_allclose(
+            u1_tpq.chi_kubo_tensor_emu_per_mol[:, 2, 2], ex_xxz_hi.chi_kubo_tensor_emu_per_mol[:, 2, 2], rtol=7.5e-2
+        )
+        self.assertTrue(
+            np.all(
+                np.abs(u1_tpq.chi_kubo_tensor_emu_per_mol[:, 2, 2] - ex_xxz_hi.chi_kubo_tensor_emu_per_mol[:, 2, 2])
+                <= 3.5 * u1_tpq.chi_kubo_tensor_err_emu_per_mol[:, 2, 2] + 5.0e-4
+            )
+        )
+
+        # 3. Canonical (N_up, N_dn) Fermion cTPQ U = 0 Wick-zero guardrail
+        f_free = FermionicLatticeModel(family="hubbard_2d", l1=3, l2=2, t=1.0, t_perp=1.1, U=0.0, n_up=2, n_down=2)
+        tpq_free = run_fermion_tpq_thermodynamics(
+            f_free, temperatures_K=[300.0, 900.0], ensemble="ctpq", n_samples=8, seed=11, use_cpp=True
+        )
+        self.assertEqual(tpq_free.backend_used, "cpp20_kamestm")
+        self.assertLess(float(np.max(np.abs(tpq_free.pair_singlet_conn))), 1.0e-12)
+        self.assertLess(float(np.max(np.abs(tpq_free.pair_onsite_swave_nonlocal_sum))), 1.0e-12)
+
+        # 4. Two-vector Bessel-Chebyshev real-time cTPQ dynamics + KMS + Moriya NMR 1/T_1
+        dyn = run_tpq_dynamical_correlations(
+            SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, J=1.0, Jz=1.0, bc_x="periodic"),
+            temperatures_K=[8.0, 25.0],
+            t_max_meV_inv=5.0,
+            dt_meV_inv=0.10,
+            n_samples=16,
+            nmr_isotope="63Cu",
+            hyperfine_T_per_muB=5.0,
+            seed=23,
+            use_cpp=True,
+        )
+        self.assertEqual(dyn.backend_used, "cpp20_kamestm")
+        self.assertLess(float(dyn.detailed_balance_max_rel_error), 1.0e-12)
+        self.assertTrue(np.all(dyn.nmr_inv_t1_s_inv > 0.0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

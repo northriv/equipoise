@@ -121,6 +121,7 @@ setup(
                 "fermion_camps_eigen.hpp",
                 "flex_eigen.hpp",
                 "fluctuation_rpa_eigen.hpp",
+                "ftlm_tpq_eigen.hpp",
                 "impurity_eigen.hpp",
                 "jkgamma_eigen.hpp",
                 "kame_concurrency.hpp",

@@ -59,6 +59,13 @@ from .thermo_dynamics import (
     exact_lehmann_dynamical_spin_correlations,
     run_finite_t_spin_dynamics,
 )
+from .tpq import (
+    FermionTPQResult,
+    TPQResult,
+    run_fermion_tpq_thermodynamics,
+    run_tpq_dynamical_correlations,
+    run_tpq_thermodynamics,
+)
 from .frame_benchmark import (
     FrameBenchmark,
     FrameCandidateSpec,
@@ -1312,4 +1319,9 @@ __all__ = [
     "hbn_vb_defect",
     "ruby_cr3_defect",
     "stressed_ground_zfs",
+    "TPQResult",
+    "FermionTPQResult",
+    "run_tpq_thermodynamics",
+    "run_fermion_tpq_thermodynamics",
+    "run_tpq_dynamical_correlations",
 ]

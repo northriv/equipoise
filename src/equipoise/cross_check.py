@@ -82,6 +82,7 @@ from .thermal_hall import (
     verify_thermal_hall_solvable_limits,
 )
 from .thermo_dynamics import run_finite_t_spin_dynamics
+from .tpq import run_tpq_thermodynamics
 from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, energy_to_mev
 
 
@@ -201,6 +202,7 @@ def compare_finite_t_solvers(
     chi_max: int = 16,
     ftlm_samples: int = 28,
     ftlm_krylov_dim: int = 32,
+    tpq_samples: int = 20,
     metts_samples: int = 20,
     qmc_therm_sweeps: int = 120,
     qmc_meas_sweeps: int = 360,
@@ -221,6 +223,7 @@ def compare_finite_t_solvers(
       - `"majorana_qmc"`: Sign-problem-free Majorana QMC when `[H, W_p] == 0`
       - `"purification"`: Thermofield-double ancilla-gauge MPS Purification (`Hauschild` gauge)
       - `"ftlm"`: Stochastic Finite-Temperature Lanczos Method (`dim <= 65,536`)
+      - `"tpq"` (or `"ctpq"` / `"mtpq"`): O(D)-memory Thermal Pure Quantum states with tangent-Chebyshev Kubo susceptibility
       - `"metts"`: Minimally Entangled Typical Thermal States (included when listed explicitly or `solvers=("all",)`)
     """
     t0 = time.perf_counter()
@@ -276,6 +279,7 @@ def compare_finite_t_solvers(
             cand_list.append("purification")
         if full_dim <= 4096 and "exact_full" in cand_list:
             cand_list.append("ftlm")
+            cand_list.append("tpq")
     elif tuple(solvers) == ("all",):
         cand_list = [
             "free_xx_exact",
@@ -284,6 +288,7 @@ def compare_finite_t_solvers(
             "kitaev_majorana_exact",
             "purification",
             "ftlm",
+            "tpq",
             "metts",
             "majorana_qmc",
         ]
@@ -433,6 +438,32 @@ def compare_finite_t_solvers(
                     "elapsed_s": time.perf_counter() - ts0,
                 }
 
+            elif s_name in ("tpq", "ctpq", "mtpq"):
+                ens_mode = "both" if s_name == "tpq" else s_name
+                rtpq = run_tpq_thermodynamics(
+                    sp,
+                    temps,
+                    ensemble=ens_mode,
+                    compute_susceptibility=(compute_susceptibility and s_name != "mtpq"),
+                    n_samples=int(tpq_samples),
+                    seed=int(seed),
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": False,
+                    "backend_used": rtpq.backend_used,
+                    "u_meV": rtpq.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rtpq.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": rtpq.entropy_J_per_mol_K.tolist(),
+                    "chi_zz_emu_per_mol": (
+                        rtpq.chi_kubo_tensor_emu_per_mol[:, 2, 2].tolist()
+                        if (compute_susceptibility and s_name != "mtpq")
+                        else None
+                    ),
+                    "ensemble_equivalence_audit": rtpq.ensemble_equivalence_audit,
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
             elif s_name == "metts":
                 rm = run_metts_thermodynamics(
                     sp,
@@ -466,7 +497,7 @@ def compare_finite_t_solvers(
                 "elapsed_s": time.perf_counter() - ts0,
             }
 
-    ref_order = ("exact_full", "sector_exact", "free_xx_exact", "kitaev_majorana_exact", "purification", "ftlm", "metts", "majorana_qmc")
+    ref_order = ("exact_full", "sector_exact", "free_xx_exact", "kitaev_majorana_exact", "purification", "ftlm", "tpq", "ctpq", "mtpq", "metts", "majorana_qmc")
     ref_solver: str | None = None
     for rk in ref_order:
         if rk in runs and runs[rk].get("eligible"):
