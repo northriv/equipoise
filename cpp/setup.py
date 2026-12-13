@@ -113,6 +113,7 @@ setup(
             ],
             depends=[
                 "boson_eigen.hpp",
+                "broken_symmetry_rpa_eigen.hpp",
                 "camps_eigen.hpp",
                 "cce_eigen.hpp",
                 "classical_mc_eigen.hpp",

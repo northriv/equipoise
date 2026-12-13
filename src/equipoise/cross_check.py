@@ -1624,6 +1624,139 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_broken_symmetry_sdw_rpa(seed: int) -> CrossCheckItem:
+    from .abinitio import WannierTightBinding
+    from .broken_symmetry_rpa import (
+        audit_sdw_goldstone_mode,
+        compute_sdw_generalized_rpa,
+        run_sdw_hartree_fock,
+    )
+    from .fluctuation_pairing import kanamori_kernel
+
+    _ = seed
+    t0 = time.perf_counter()
+    on = np.array([[0.15, 0.12], [0.12, -0.20]], dtype=np.complex128)
+    hx = np.array([[-1.0, 0.08], [0.08, -0.65]], dtype=np.complex128)
+    hy = np.array([[-0.95, -0.08], [-0.08, -0.60]], dtype=np.complex128)
+    r_keys = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int64)
+    wtb2 = WannierTightBinding(
+        num_wann=2,
+        r_vectors=r_keys,
+        ndegen=np.ones(5, dtype=np.int64),
+        h_r_meV=np.array([on, hx, hx.T, hy, hy.T], dtype=np.complex128),
+        orbital_site_indices=[0, 0],
+        orbital_labels=["a", "b"],
+    )
+
+    # 1) 2-orbital hybridized Kanamori metallic SDW: exact Ward-Takahashi Goldstone theorem
+    kern_sdw = kanamori_kernel([0, 0], 2.6, 0.35)
+    hf = run_sdw_hartree_fock(
+        wtb2,
+        kern_sdw,
+        supercell=(2, 2, 1),
+        pattern="neel",
+        kT=0.05,
+        density=1.82,
+        nk_super=6,
+        tol=1.0e-12,
+    )
+    ga = audit_sdw_goldstone_mode(hf)
+    wt_err = max(float(ga["ward_takahashi_rel_residual"]), float(ga["goldstone_eigenvalue_error"]))
+
+    # 2) Ku-Berlijn-Lee Bloch ARPES unfolding & sublattice RPA unfolding invariance (1x1 vs 2x2 supercell)
+    kern_pm = kanamori_kernel([0, 0], 0.5, 0.08)
+    hf_pm1 = run_sdw_hartree_fock(wtb2, kern_pm, supercell=(1, 1, 1), seed_amplitude=0.0, kT=0.10, density=1.82, nk_super=12, tol=1.0e-12)
+    hf_pm2 = run_sdw_hartree_fock(wtb2, kern_pm, supercell=(2, 2, 1), seed_amplitude=0.0, kT=0.10, density=1.82, nk_super=6, tol=1.0e-12)
+    k_pts = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.25], [0.5, 0.5]]
+    w_arpes = np.linspace(-2.0, 2.0, 33, dtype=np.float64)
+    a1 = hf_pm1.unfolded_arpes(k_pts, w_arpes)
+    a2 = hf_pm2.unfolded_arpes(k_pts, w_arpes)
+    arpes_unfold_err = max(float(np.max(np.abs(a1.arpes_total - a2.arpes_total))), float(a2.weight_sum_rule_max_error))
+
+    q_pts = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.5], [1.0 / 6.0, 1.0 / 3.0]]
+    w_rpa = np.linspace(0.05, 1.25, 13, dtype=np.float64)
+    r1 = compute_sdw_generalized_rpa(hf_pm1, q_pts, w_rpa, eta_broadening=0.08)
+    r2 = compute_sdw_generalized_rpa(hf_pm2, q_pts, w_rpa, eta_broadening=0.08)
+    rpa_unfold_err = max(
+        float(np.max(np.abs(r1.chi_transverse_xx_imag - r2.chi_transverse_xx_imag))),
+        float(np.max(np.abs(r1.chi_longitudinal_zz_imag - r2.chi_longitudinal_zz_imag))),
+        float(np.max(np.abs(r2.chi_transverse_xx_imag - r2.chi_longitudinal_zz_imag))),
+    )
+
+    # 3) Finite-difference response inside broken-symmetry SDW vs static coupled 2P x 2P longitudinal RPA
+    # Apply antisymmetric perturbation between the two +m sublattice cells (cell 0=(0,0) and cell 3=(1,1)),
+    # preserving exact `mu(+eps) == mu(-eps)` symmetry in the doped metallic SDW!
+    sup = hf.supercell_model
+    pb = sup.kernel_super.pairs
+    p_sz = pb.size
+    m_sup = int(sup.wtb_super.num_wann)
+    v_loc = np.array([[0.7, 0.25], [0.25, -0.4]], dtype=np.complex128)
+    h_pert_up = np.zeros((m_sup, m_sup), dtype=np.complex128)
+    h_pert_dn = np.zeros((m_sup, m_sup), dtype=np.complex128)
+    # Cell 0 is orbitals [0:2], Cell 3 is orbitals [6:8] (both on the +m Neel sublattice)
+    h_pert_up[0:2, 0:2] = v_loc
+    h_pert_up[6:8, 6:8] = -v_loc
+    h_pert_dn[0:2, 0:2] = -0.35 * v_loc
+    h_pert_dn[6:8, 6:8] = +0.35 * v_loc
+
+    eps_fd = 1.0e-4
+    init_m = hf.orbital_moments_muB.copy()
+    hf_plus = run_sdw_hartree_fock(
+        wtb2, kern_sdw, supercell=(2, 2, 1), initial_moments=init_m, kT=0.05, density=1.82, nk_super=6, tol=1.0e-12,
+        external_zeeman_super=(eps_fd * h_pert_up, eps_fd * h_pert_dn),
+    )
+    hf_minus = run_sdw_hartree_fock(
+        wtb2, kern_sdw, supercell=(2, 2, 1), initial_moments=init_m, kT=0.05, density=1.82, nk_super=6, tol=1.0e-12,
+        external_zeeman_super=(-eps_fd * h_pert_up, -eps_fd * h_pert_dn),
+    )
+    nu_p = hf_plus.n0_pair + hf_plus.mz_pair
+    nd_p = hf_plus.n0_pair - hf_plus.mz_pair
+    nu_m = hf_minus.n0_pair + hf_minus.mz_pair
+    nd_m = hf_minus.n0_pair - hf_minus.mz_pair
+    dn_fd = np.concatenate([(nu_p - nu_m) / (2.0 * eps_fd), (nd_p - nd_m) / (2.0 * eps_fd)])
+
+    from .broken_symmetry_rpa import _compute_bare_bubble_py
+
+    _, x0_uu = _compute_bare_bubble_py(hf.xi_up, hf.evecs_up, hf.xi_up, hf.evecs_up, pb, hf.kT, np.zeros(0), 0.05, include_exact_static=True)
+    _, x0_dd = _compute_bare_bubble_py(hf.xi_dn, hf.evecs_dn, hf.xi_dn, hf.evecs_dn, pb, hf.kT, np.zeros(0), 0.05, include_exact_static=True)
+    assert x0_uu is not None and x0_dd is not None
+    u_s = np.real(sup.kernel_super.u_spin)
+    u_c = np.real(sup.kernel_super.u_charge)
+    v_long = 0.5 * np.block([[u_c - u_s, u_c + u_s], [u_c + u_s, u_c - u_s]])
+    x0_2p = np.block([[x0_uu, np.zeros((p_sz, p_sz))], [np.zeros((p_sz, p_sz)), x0_dd]])
+    # Pair potential vector `h_Q = H_pert[Q2, Q1]`
+    dh_vec = np.concatenate([h_pert_up[pb.second, pb.first], h_pert_dn[pb.second, pb.first]])
+    dn_rpa = -np.linalg.solve(np.eye(2 * p_sz, dtype=np.complex128) + x0_2p @ v_long, x0_2p @ dh_vec)
+    fd_rpa_err = float(np.max(np.abs(dn_fd - dn_rpa)))
+
+    disc = max(wt_err, arpes_unfold_err, rpa_unfold_err, fd_rpa_err)
+    tol = 1.0e-7
+    ok = bool(
+        hf.converged
+        and hf.symmetry_broken
+        and hf.is_metallic
+        and hf.condensation_energy_per_prim_cell < -1.0e-3
+        and ga["passed"]
+        and disc <= tol
+    )
+    return CrossCheckItem(
+        suite="broken_symmetry_sdw_rpa",
+        title="Broken-Symmetry SDW HF + Generalized RPA: Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & FD Response",
+        methods_compared=("SDW_Ward_Takahashi_Goldstone", "Ku_Berlijn_Lee_1x1_vs_2x2_Unfolding", "SDW_FiniteDiff_vs_2Px2P_RPA"),
+        metric_name="max(WT_Goldstone, |ΔA_unfold|, |Δχ_unfold|, |Δ(dn/dh)_RPA|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=ok,
+        elapsed_s=time.perf_counter() - t0,
+        details={
+            "ward_takahashi_err": wt_err,
+            "arpes_unfold_err": arpes_unfold_err,
+            "rpa_unfold_err": rpa_unfold_err,
+            "fd_vs_longitudinal_rpa_err": fd_rpa_err,
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1643,6 +1776,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "tpq_and_zero_t_mps_dynamics": ("cTPQ/mTPQ tangent Kubo & KMS vs Exact Gibbs + T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2", _suite_tpq_and_zero_t_mps_dynamics),
     "analytic_continuation_spectroscopy": ("Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES/Optical", _suite_analytic_continuation_spectroscopy),
     "rixs_and_magnetic_raman": ("2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS", _suite_rixs_and_magnetic_raman),
+    "broken_symmetry_sdw_rpa": ("Broken-symmetry SDW HF + Generalized RPA Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & 2Px2P FD Response", _suite_broken_symmetry_sdw_rpa),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1689,11 +1823,14 @@ _SUITE_ALIASES: Dict[str, str] = {
     "pade": "analytic_continuation_spectroscopy",
     "rixs": "rixs_and_magnetic_raman",
     "raman": "rixs_and_magnetic_raman",
+    "sdw": "broken_symmetry_sdw_rpa",
+    "goldstone": "broken_symmetry_sdw_rpa",
+    "broken_symmetry": "broken_symmetry_sdw_rpa",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 18 built-in multi-method verification suites and their descriptions."""
+    """Lists all 19 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1707,8 +1844,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 18
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 19
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

@@ -88,6 +88,7 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | Frustrated small clusters (`P <= 20`, Spin-1 `L <= 11`, $d_{\mathrm{keep}}^N \le 65{,}536$) & $O(D)$-memory larger clusters (`P <= 24`, $U(1)_{S^z}$ `N <= 26`) | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics` (`cTPQ`/`mTPQ`), `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | Multi-core two-Krylov Kubo `FTLM` and $O(D)$-memory forward-mode tangent-Chebyshev `cTPQ` avoid false $1/T$ equal-time variance divergence when $[H, \mathcal{M}_\alpha] \neq 0$, audited against 2-vector `mTPQ` Legendre transformation & KMS-exact real-time `cTPQ`. |
 | Beyond-ED $T = 0$ $3\times 3$ dynamical structure factor (`P = 24..64`), `RIXS` (`P <= 14` KH, `P <= 64` UCL) & Loudon–Fleury Magnetic Raman (`P <= 2,048` Kitaev, `P <= 64` general) | `run_zero_t_mps_dynamical_structure_factor` (`chebyshev_mps` / `tdvp2`), `compute_magnetic_raman`, `compute_rixs_spectrum` | Two-sided 2-qubit Weyl bounds ($\|\widetilde{H}\|_\infty \le 0.97$) + Chebyshev doubling audit inside `CAMPS` frame $C_0$; preconditioned complex BiCGSTAB core-hole Kramers–Heisenberg RIXS (`SC` $\Delta S = 0$ & `NSC` $\Delta S = 1$ + XAS) cross-checked against `UCL` & Majorana BdG Raman. |
 | Causal Matsubara analytic continuation & real-frequency `FLEX` ARPES / optical conductivity / `ED-DMFT` / `RPA` spectroscopy | `continue_nevanlinna`, `continue_maxent`, `continue_pade`, `flex_real_frequency_arpes`, `dmft_real_frequency_spectrum`, `continue_dynamic_susceptibility` | 80-digit Nevanlinna–Schur + Pick PSD causality audit + simplex NNLS causal-cone denoising, Bryan SVD MaxEnt (fermionic & bosonic kernels with posterior $1\sigma$ bars), matrix-Dyson `FLEX` ARPES $A(\mathbf{k},\omega)$ & Wannier-velocity Kubo optical $\sigma_{\alpha\alpha}(\Omega)$. |
+| Broken-symmetry SDW / antiferromagnetic metal (`T < T_SDW` or $\alpha_S \ge 1$): unfolded ARPES, sublattice NQR & Goldstone collective-mode RPA | `run_sdw_hartree_fock`, `compute_sdw_generalized_rpa`, `audit_sdw_goldstone_mode`, `simulate_sdw_nqr_spectrum` | Commensurate `(L_1, L_2, L_3)` Pulay/DIIS multi-orbital Hartree–Fock (`"full"`/`"relative"` DC, $\Delta F \le 0$), Ku–Berlijn–Lee Bloch ARPES ($\sum W_\nu = M_{\mathrm{prim}}$), Ward–Takahashi Goldstone audit $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$ ($< 10^{-11}$), & competing-$\mathbf{q}$ / longitudinal phason saddle-point detection. |
 | 1D chains, width-2/3 2D cylinders (`P = 20..32+`), & multi-level CEF ($d_{\mathrm{keep}}^N > 65{,}536$) | `run_purification_thermodynamics` (intermediate/high $T$) or `run_metts_thermodynamics` (low $T$) | Purification has zero MC sampling noise (with deterministic SVD/Trotter/TDVP errors); METTS uses runtime-verified MUB / orthonormal collapse + CRN Kubo $\chi_{\alpha\beta}$ with block-Jackknife errors. |
 | Real-time $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & tensorial Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel ancilla-backwards TFD $\mathcal{L} = H \otimes I - I \otimes H^*$ (3 trajectories/source, strict `chi_dyn` cap; finite-$(t_{\max}, \eta)$ windowing). |
 | Frustrated 2D magnetization plateaus ($1/3, 5/9, 7/9$, SS triplons) & high-field NMR | `solve_magnetization_plateaus` / `simulate_plateau_nmr_spectrum` / `scan_field_magnetization` | Single-pass $U(1)_{S^z}$ lower convex hull (`SectorConservationError` if $[H_0, S^z] \neq 0$), OYA + Bragg-peak finite-size filtering (`unscaled_finite_cluster_candidate`, `hc1_within_scanned_window`), & `NMRProbe` superlattice splitting (`1:2` `uud`, ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$). |
@@ -103,10 +104,10 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 
 ## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
 
-Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **18 canonical domain suites** in one command (~12 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **19 canonical domain suites** in one command (~15 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
 
 ```bash
-# 1. Run all 18 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs)
+# 1. Run all 19 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw)
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
@@ -135,6 +136,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `tpq` (`tpq_and_zero_t_mps_dynamics`) | Non-commuting XYZ+DM+field ring $u(T), \chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$, KMS, & $T=0$ $S_{\alpha\beta}(\mathbf{q}, \omega)$ | Forward-Mode Tangent `cTPQ` $\leftrightarrow$ `mTPQ` Legendre $\leftrightarrow$ Full Gibbs (`KMS < 10^{-13}`); $T=0$ Lanczos ED $\leftrightarrow$ `CAMPS` Chebyshev-MPS $\leftrightarrow$ 2-Site TDVP | $< 1.5 \times 10^{-2}$ |
 | `continuation` (`analytic_continuation_spectroscopy`) | Correlated Anderson impurity $A_f(\omega)$, Pick causality, & `FLEX` ARPES / optical $\sigma_{\alpha\alpha}(\Omega)$ | 80-Digit Nevanlinna + Pick PSD $\leftrightarrow$ Bryan SVD MaxEnt $\leftrightarrow$ 80-Digit Thiele Padé $\leftrightarrow$ Exact Multi-Sector Lehmann & $C_4$ Wannier Kubo Drude Audit | $< 1.5 \times 10^{-2}$ ($C_4 < 10^{-14}$) |
 | `rixs` (`rixs_and_magnetic_raman`) | 2D Kitaev Loudon–Fleury Raman, Knolle $E_g$ isotropy, & core-hole RIXS `SC`/`NSC` channels | Co-Tree Parity-Projected 2-Majorana BdG $\leftrightarrow$ Full-$2^P$ Quantum Spin ED ($< 10^{-13}$, $I_{xx}=I_{xy}$); Complex BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ Asymptotic `UCL` RIXS & $q=0,\pi$ Selection Rules | $< 1.5 \times 10^{-2}$ (Raman $< 10^{-13}$) |
+| `sdw` (`broken_symmetry_sdw_rpa`) | 2-orbital Kanamori metallic SDW Goldstone mode, unfolded ARPES/RPA, & $2P\times 2P$ longitudinal response | Ward–Takahashi $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$; Ku–Berlijn–Lee $1\times 1 \leftrightarrow 2\times 2$ Supercell Unfolding; Self-Consistent HF Finite Difference $\leftrightarrow$ Coupled $2P\times 2P$ Longitudinal RPA | $< 10^{-9}$ (WT $< 10^{-11}$) |
 
 ## Representative Benchmarks
 
@@ -169,8 +171,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. One-call 18-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 18/18 multi-representation checks
+# 1. One-call 19-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 19/19 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)

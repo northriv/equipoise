@@ -145,6 +145,18 @@ from .fluctuation_flex_hf import (
     FlexHartreeFockResult,
     run_flex_hartree_fock,
 )
+from .broken_symmetry_rpa import (
+    MagneticSupercellModel,
+    SDWGeneralizedRPAResult,
+    SDWHartreeFockResult,
+    SDWUnfoldedARPESResult,
+    audit_sdw_goldstone_mode,
+    build_magnetic_supercell_wannier,
+    compute_sdw_generalized_rpa,
+    predict_sdw_nuclear_fields,
+    run_sdw_hartree_fock,
+    simulate_sdw_nqr_spectrum,
+)
 from .fluctuation_nmr import (
     NuclearSite,
     korringa_constant_s_K,
@@ -1392,4 +1404,14 @@ __all__ = [
     "compare_raman_solvers",
     "compute_rixs_spectrum",
     "compare_rixs_kramers_heisenberg_and_ucl",
+    "MagneticSupercellModel",
+    "SDWHartreeFockResult",
+    "SDWUnfoldedARPESResult",
+    "SDWGeneralizedRPAResult",
+    "build_magnetic_supercell_wannier",
+    "run_sdw_hartree_fock",
+    "audit_sdw_goldstone_mode",
+    "compute_sdw_generalized_rpa",
+    "predict_sdw_nuclear_fields",
+    "simulate_sdw_nqr_spectrum",
 ]

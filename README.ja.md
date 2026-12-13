@@ -88,6 +88,7 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | 一般フラストレート小クラスタ（`P <= 20`、スピン 1 `L <= 11`）と $O(D)$ メモリ中規模クラスタ（`P <= 24`、$U(1)_{S^z}$ `N <= 26`） | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics`（`cTPQ`/`mTPQ`）, `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | マルチコア 2-Krylov Kubo `FTLM` と前進接線 Chebyshev `cTPQ` により $[H, \mathcal{M}_\alpha] \neq 0$ での偽の $1/T$ 発散を防止し、2 ベクトル `mTPQ` Legendre 変換および KMS 厳密遵守の実時間 `cTPQ` と自動照合。 |
 | ED 上限超え絶対零度 $3\times 3$ $S_{\alpha\beta}(\mathbf{q},\omega;T=0)$（`P = 24..64`）・`RIXS`（`P <= 14` KH, `P <= 64` UCL）・Loudon–Fleury 磁気ラマン（`P <= 2,048` Kitaev, `P <= 64` 一般） | `run_zero_t_mps_dynamical_structure_factor`（`chebyshev_mps` / `tdvp2`）, `compute_magnetic_raman`, `compute_rixs_spectrum` | `CAMPS` 分離フレーム $C_0$ 内の両側 2 量子ビット Weyl 境界（$\|\widetilde{H}\|_\infty \le 0.97$）＋Chebyshev 倍角監査；複素 BiCGSTAB 内殻正孔 Kramers–Heisenberg RIXS（`SC` $\Delta S = 0$・`NSC` $\Delta S = 1$＋XAS）と `UCL`・Majorana BdG ラマンの相互検算。 |
 | 因果的松原解析接続と実周波数 `FLEX` ARPES／光学伝導度／`ED-DMFT`／`RPA` 分光 | `continue_nevanlinna`, `continue_maxent`, `continue_pade`, `flex_real_frequency_arpes`, `dmft_real_frequency_spectrum`, `continue_dynamic_susceptibility` | 80 桁 Nevanlinna–Schur＋Pick 半正定値監査＋単体 NNLS 因果錐ノイズ除去、事後 $1\sigma$ 誤差付き Bryan SVD MaxEnt（フェルミオン／ボソン核）、行列 Dyson `FLEX` ARPES $A(\mathbf{k},\omega)$ と Wannier 速度 Kubo 光学伝導度 $\sigma_{\alpha\alpha}(\Omega)$。 |
+| 対称性の破れた SDW／反強磁性金属（$T < T_{\mathrm{SDW}}$・$\alpha_S \ge 1$）：再構成 ARPES・副格子 NQR・Goldstone 集団励起 RPA | `run_sdw_hartree_fock`, `compute_sdw_generalized_rpa`, `audit_sdw_goldstone_mode`, `simulate_sdw_nqr_spectrum` | 整合 `(L_1, L_2, L_3)` 超格子 Pulay/DIIS 多軌道 HF（`"full"`/`"relative"` 二重計上・凝縮自由エネルギー $\Delta F \le 0$）、Ku–Berlijn–Lee Bloch ARPES（$\sum W_\nu = M_{\mathrm{prim}}$）、Ward–Takahashi Goldstone 監査 $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$（$< 10^{-11}$）、および競合波数／縦位相子鞍点検出。 |
 | 1D 鎖・幅 2〜3 円筒（`P = 20..32+`）・多準位 CEF 格子（$d_{\mathrm{keep}}^N > 65{,}536$） | `run_purification_thermodynamics`（中〜高温）または `run_metts_thermodynamics`（低温） | Purification は統計雑音ゼロ（SVD 切断・Trotter/TDVP の決定論的系統誤差あり）；METTS は実行時検証済み MUB／直交基底崩壊＋CRN Kubo $\chi_{\alpha\beta}$ とブロック Jackknife 誤差。 |
 | 実時間 $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ とテンソル Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel 補助逆時間 TFD 発展 $\mathcal{L} = H \otimes I - I \otimes H^*$（ソースあたり 3 軌道、`chi_dyn` 厳守；有限 $(t_{\max}, \eta)$ 窓誤差あり）。 |
 | 2D フラストレート磁化プラトー（$1/3, 5/9, 7/9$、SS トリプロン候補状態）と高磁場 NMR | `solve_magnetization_plateaus` / `simulate_plateau_nmr_spectrum` / `scan_field_magnetization` | 1 回の $U(1)_{S^z}$ セクター走査＋下側凸包（$[H_0, S^z] \neq 0$ は `SectorConservationError` で拒否）、OYA 定理＋Bragg ピークによる $1/N$ 段差フィルタ（`unscaled_finite_cluster_candidate`, `hc1_within_scanned_window`）、`NMRProbe` 内部磁場分裂（三角 `uud` 1:2、${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$）。 |
@@ -103,10 +104,10 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 
 ## 複数手法の相互検算マトリクスとワンコマンド検証
 
-Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **18 領域の組み込み検証スイート**の一括実行［ノート PC で約 12 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
+Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **19 領域の組み込み検証スイート**の一括実行［ノート PC で約 15 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
 
 ```bash
-# 1. 全 18 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs 等）
+# 1. 全 19 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw 等）
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
@@ -135,6 +136,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `tpq`（`tpq_and_zero_t_mps_dynamics`） | 非可換 XYZ+DM+磁場鎖の $u(T), \chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$・KMS と $T=0$ $S_{\alpha\beta}(\mathbf{q}, \omega)$ | 前進接線 `cTPQ` $\leftrightarrow$ `mTPQ` Legendre $\leftrightarrow$ 全固有状態 Gibbs（`KMS < 10^{-13}`）；$T=0$ Lanczos ED $\leftrightarrow$ `CAMPS` Chebyshev-MPS $\leftrightarrow$ 2 サイト TDVP | $< 1.5 \times 10^{-2}$ |
 | `continuation`（`analytic_continuation_spectroscopy`） | 相関 Anderson 不純物 $A_f(\omega)$・Pick 因果性と実周波数 `FLEX` ARPES／光学 $\sigma_{\alpha\alpha}(\Omega)$ | 80 桁 Nevanlinna＋Pick PSD $\leftrightarrow$ Bryan SVD MaxEnt $\leftrightarrow$ 80 桁 Thiele Padé $\leftrightarrow$ 多セクター厳密 Lehmann & $C_4$ Wannier Kubo Drude 監査 | $< 1.5 \times 10^{-2}$（$C_4 < 10^{-14}$） |
 | `rixs`（`rixs_and_magnetic_raman`） | 2D Kitaev Loudon–Fleury ラマン・Knolle $E_g$ 等方性と内殻正孔 RIXS `SC`/`NSC` チャネル | 補木パリティ射影 2-Majorana BdG $\leftrightarrow$ 全 $2^P$ 量子スピン ED（$< 10^{-13}$, $I_{xx}=I_{xy}$）；複素 BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ 漸近 `UCL` RIXS & $q=0,\pi$ 選択則 | $< 1.5 \times 10^{-2}$（ラマン $< 10^{-13}$） |
+| `sdw`（`broken_symmetry_sdw_rpa`） | 2 軌道 Kanamori 金属 SDW Goldstone モード・アンフォールディング ARPES/RPA・$2P\times 2P$ 縦応答 | Ward–Takahashi $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$；Ku–Berlijn–Lee $1\times 1 \leftrightarrow 2\times 2$ 超格子展開一致；自己無撞着 HF 有限差分 $\leftrightarrow$ 結合 $2P\times 2P$ 縦 RPA | $< 10^{-9}$（WT $< 10^{-11}$） |
 
 ## 代表ベンチマーク
 
@@ -169,8 +171,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. 全 18 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 18/18 領域の相互検算
+# 1. 全 19 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 19/19 領域の相互検算
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)

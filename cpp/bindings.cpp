@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "boson_eigen.hpp"
+#include "broken_symmetry_rpa_eigen.hpp"
 #include "camps_eigen.hpp"
 #include "cce_eigen.hpp"
 #include "classical_mc_eigen.hpp"
@@ -6983,5 +6984,139 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("xas_in_weight_sq") = 1.25,
         py::arg("n_krylov") = 120,
         py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "compute_sdw_lindhard_rpa_cpp",
+        [](
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& xi_up,
+            const py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>& evecs_up,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& xi_dn,
+            const py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>& evecs_dn,
+            const std::vector<int>& nk3,
+            const std::vector<std::array<int, 3>>& q_shifts,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& u_spin,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& u_charge,
+            double kT,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& omegas_arr,
+            double eta,
+            bool include_static
+        ) {
+            if (nk3.size() != 3 || nk3[0] < 1 || nk3[1] < 1 || nk3[2] < 1) {
+                throw std::invalid_argument("nk3 must be 3 positive integers.");
+            }
+            const int n1 = nk3[0];
+            const int n2 = nk3[1];
+            const int n3 = nk3[2];
+            const py::ssize_t nk = static_cast<py::ssize_t>(n1) * n2 * n3;
+            if (xi_up.ndim() != 2 || xi_dn.ndim() != 2 || xi_up.shape(0) != nk || xi_dn.shape(0) != nk) {
+                throw std::invalid_argument("xi_up and xi_dn must be 2D arrays of shape (n1*n2*n3, M_orb).");
+            }
+            const int m_orb = static_cast<int>(xi_up.shape(1));
+            if (xi_dn.shape(1) != m_orb) {
+                throw std::invalid_argument("xi_up and xi_dn orbital dimensions must match.");
+            }
+            if (evecs_up.ndim() != 3 || evecs_dn.ndim() != 3 ||
+                evecs_up.shape(0) != nk || evecs_dn.shape(0) != nk ||
+                evecs_up.shape(1) != m_orb || evecs_up.shape(2) != m_orb ||
+                evecs_dn.shape(1) != m_orb || evecs_dn.shape(2) != m_orb) {
+                throw std::invalid_argument("evecs_up and evecs_dn must have shape (N_k, M_orb, M_orb).");
+            }
+            if (pair_first.size() != pair_second.size() || pair_first.empty()) {
+                throw std::invalid_argument("pair_first and pair_second must have equal non-zero length.");
+            }
+            const py::ssize_t p_s = static_cast<py::ssize_t>(pair_first.size());
+            for (std::size_t i = 0; i < pair_first.size(); ++i) {
+                if (pair_first[i] < 0 || pair_first[i] >= m_orb || pair_second[i] < 0 || pair_second[i] >= m_orb) {
+                    throw std::invalid_argument("pair_first/pair_second index out of range [0, M_orb).");
+                }
+            }
+            if (u_spin.ndim() != 2 || u_charge.ndim() != 2 ||
+                u_spin.shape(0) != p_s || u_spin.shape(1) != p_s ||
+                u_charge.shape(0) != p_s || u_charge.shape(1) != p_s) {
+                throw std::invalid_argument("u_spin and u_charge must have shape (P, P).");
+            }
+
+            equipoise::rpa_detail::RowMatXd u_s_mat(p_s, p_s);
+            equipoise::rpa_detail::RowMatXd u_c_mat(p_s, p_s);
+            std::memcpy(u_s_mat.data(), u_spin.data(), static_cast<std::size_t>(p_s * p_s) * sizeof(double));
+            std::memcpy(u_c_mat.data(), u_charge.data(), static_cast<std::size_t>(p_s * p_s) * sizeof(double));
+
+            std::vector<double> omegas_vec(static_cast<std::size_t>(omegas_arr.size()));
+            if (!omegas_vec.empty()) {
+                std::memcpy(omegas_vec.data(), omegas_arr.data(), omegas_vec.size() * sizeof(double));
+            }
+
+            equipoise::sdw_rpa_detail::SdwLindhardRpaCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::sdw_rpa_detail::compute_sdw_lindhard_rpa_impl(
+                    n1,
+                    n2,
+                    n3,
+                    m_orb,
+                    xi_up.data(),
+                    evecs_up.data(),
+                    xi_dn.data(),
+                    evecs_dn.data(),
+                    q_shifts,
+                    pair_first,
+                    pair_second,
+                    u_s_mat,
+                    u_c_mat,
+                    kT,
+                    omegas_vec,
+                    eta,
+                    include_static
+                );
+            }
+
+            const py::ssize_t n_uq_s = static_cast<py::ssize_t>(q_shifts.size());
+            const py::ssize_t n_w_s = static_cast<py::ssize_t>(omegas_vec.size());
+            auto make_4d = [&](const std::vector<std::complex<double>>& src) {
+                py::array_t<std::complex<double>> arr({n_uq_s, n_w_s, p_s, p_s});
+                if (!src.empty()) {
+                    std::memcpy(arr.mutable_data(), src.data(), src.size() * sizeof(std::complex<double>));
+                }
+                return arr;
+            };
+            auto make_3d = [&](const std::vector<std::complex<double>>& src) {
+                py::array_t<std::complex<double>> arr({n_uq_s, p_s, p_s});
+                if (!src.empty()) {
+                    std::memcpy(arr.mutable_data(), src.data(), src.size() * sizeof(std::complex<double>));
+                }
+                return arr;
+            };
+
+            py::dict d;
+            d["rpa_pm"] = make_4d(res.rpa_pm);
+            d["rpa_mp"] = make_4d(res.rpa_mp);
+            d["bare_pm"] = make_4d(res.bare_pm);
+            d["bare_mp"] = make_4d(res.bare_mp);
+            d["rpa_zz"] = make_4d(res.rpa_zz);
+            d["rpa_cc"] = make_4d(res.rpa_cc);
+            if (include_static) {
+                d["chi0_pm_static"] = make_3d(res.chi0_pm_static);
+                d["chi0_uu_static"] = make_3d(res.chi0_uu_static);
+                d["chi0_dd_static"] = make_3d(res.chi0_dd_static);
+            }
+            return d;
+        },
+        py::arg("xi_up"),
+        py::arg("evecs_up"),
+        py::arg("xi_dn"),
+        py::arg("evecs_dn"),
+        py::arg("nk3"),
+        py::arg("q_shifts"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("u_spin"),
+        py::arg("u_charge"),
+        py::arg("kT"),
+        py::arg("omegas"),
+        py::arg("eta") = 0.05,
+        py::arg("include_static") = true
     );
 }

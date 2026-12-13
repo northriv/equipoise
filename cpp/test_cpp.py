@@ -2402,6 +2402,43 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(ucl24.backend_used, "cpp20_kamestm")
         self.assertEqual(ucl24.num_sites, 24)
 
+    def test_broken_symmetry_sdw_rpa_cpp_parity(self) -> None:
+        import equipoise as eq
+        from equipoise import fluctuation_pairing as fp
+
+        on = np.array([[0.15, 0.12], [0.12, -0.20]], dtype=np.complex128)
+        hx = np.array([[-1.0, 0.08], [0.08, -0.65]], dtype=np.complex128)
+        hy = np.array([[-0.95, -0.08], [-0.08, -0.60]], dtype=np.complex128)
+        r_keys = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int64)
+        wtb = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=r_keys,
+            ndegen=np.ones(5, dtype=np.int64),
+            h_r_meV=np.array([on, hx, hx.T, hy, hy.T], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+        kern = fp.kanamori_kernel([0, 0], 2.6, 0.35)
+        hf = eq.run_sdw_hartree_fock(
+            wtb, kern, supercell=(2, 2, 1), pattern="neel", kT=0.05, density=1.82, nk_super=6, tol=1.0e-12
+        )
+        ga_cpp = eq.audit_sdw_goldstone_mode(hf, use_cpp=True)
+        ga_py = eq.audit_sdw_goldstone_mode(hf, use_cpp=False)
+        self.assertTrue(ga_cpp["passed"])
+        self.assertLess(abs(ga_cpp["ward_takahashi_rel_residual"] - ga_py["ward_takahashi_rel_residual"]), 1.0e-12)
+
+        q_pts = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [0.5, 0.5], [1.0 / 6.0, 1.0 / 3.0]]
+        w_grid = np.linspace(0.02, 1.40, 15, dtype=np.float64)
+        r_cpp = eq.compute_sdw_generalized_rpa(hf, q_pts, w_grid, eta_broadening=0.05, use_cpp=True)
+        r_py = eq.compute_sdw_generalized_rpa(hf, q_pts, w_grid, eta_broadening=0.05, use_cpp=False)
+        self.assertEqual(r_cpp.backend_used, "cpp20_eigen")
+        self.assertEqual(r_py.backend_used, "python_numpy")
+        scale_pm = max(1.0, float(np.max(np.abs(r_py.chi_transverse_pm_phys))))
+        self.assertLess(float(np.max(np.abs(r_cpp.chi_transverse_pm_phys - r_py.chi_transverse_pm_phys))) / scale_pm, 1.0e-12)
+        self.assertLess(float(np.max(np.abs(r_cpp.chi_transverse_xx_imag - r_py.chi_transverse_xx_imag))) / scale_pm, 1.0e-12)
+        self.assertLess(float(np.max(np.abs(r_cpp.chi_longitudinal_zz_imag - r_py.chi_longitudinal_zz_imag))), 1.0e-12)
+        self.assertLess(float(np.max(np.abs(r_cpp.chi_charge_cc_imag - r_py.chi_charge_cc_imag))), 1.0e-12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

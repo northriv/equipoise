@@ -166,3 +166,9 @@
 - J. Knolle, G.-W. Chern, D. L. Kovrizhin, R. Moessner, and N. B. Perkins, "Raman Scattering Signatures of Kitaev Spin Liquids in $A_2\mathrm{IrO}_3$ Iridates with $A = \mathrm{Na}$ or $\mathrm{Li}$," *Phys. Rev. Lett.* **113**, 187201 (2014). [doi:10.1103/PhysRevLett.113.187201](https://doi.org/10.1103/PhysRevLett.113.187201), [arXiv:1406.3944](https://arxiv.org/abs/1406.3944)
 - L. J. P. Ament, M. van Veenendaal, T. P. Devereaux, J. P. Hill, and J. van den Brink, "Resonant inelastic x-ray scattering studies of elementary excitations," *Rev. Mod. Phys.* **83**, 705–767 (2011). [doi:10.1103/RevModPhys.83.705](https://doi.org/10.1103/RevModPhys.83.705), [arXiv:1009.3630](https://arxiv.org/abs/1009.3630)
 - G. B. Halász, N. B. Perkins, and J. van den Brink, "Resonant Inelastic X-Ray Scattering Response of the Kitaev Honeycomb Model," *Phys. Rev. Lett.* **117**, 127203 (2016). [doi:10.1103/PhysRevLett.117.127203](https://doi.org/10.1103/PhysRevLett.117.127203), [arXiv:1605.03272](https://arxiv.org/abs/1605.03272)
+
+## 14. Broken-Symmetry SDW Collective-Mode Generalized RPA & Ku–Berlijn–Lee Bloch Unfolding
+
+- J. R. Schrieffer, X.-G. Wen, and S.-C. Zhang, "Dynamic spin fluctuations and the bag mechanism of high-$T_c$ superconductivity," *Phys. Rev. B* **39**, 11663–11679 (1989). [doi:10.1103/PhysRevB.39.11663](https://doi.org/10.1103/PhysRevB.39.11663)
+- J. Knolle, I. Eremin, A. V. Chubukov, and R. Moessner, "Theory of itinerant magnetic excitations in the spin-density-wave phase of iron-based superconductors," *Phys. Rev. B* **81**, 140506(R) (2010). [doi:10.1103/PhysRevB.81.140506](https://doi.org/10.1103/PhysRevB.81.140506), [arXiv:1002.1668](https://arxiv.org/abs/1002.1668)
+- W. Ku, T. Berlijn, and C.-C. Lee, "Unfolding First-Principles Band Structures," *Phys. Rev. Lett.* **104**, 216401 (2010). [doi:10.1103/PhysRevLett.104.216401](https://doi.org/10.1103/PhysRevLett.104.216401), [arXiv:1002.4218](https://arxiv.org/abs/1002.4218)
