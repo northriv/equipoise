@@ -1292,9 +1292,12 @@ def _read_text_or_path(text_or_path: str | pathlib.Path) -> str:
         return text_or_path.read_text(encoding="utf-8")
     s = str(text_or_path)
     if "\n" not in s and len(s) < 4096:
-        p = pathlib.Path(s)
-        if p.exists() and p.is_file():
-            return p.read_text(encoding="utf-8")
+        try:
+            p = pathlib.Path(s)
+            if p.exists() and p.is_file():
+                return p.read_text(encoding="utf-8")
+        except OSError:
+            return s
     return s
 
 
@@ -1670,6 +1673,7 @@ def parse_cif_structure(
 def export_qe_pw_input(
     structure: CrystalStructure,
     *,
+    calculation: Literal["scf", "relax", "vc-relax"] = "scf",
     prefix: str = "equipoise_scf",
     pseudo_dir: str = "./pseudo",
     outdir: str = "./tmp",
@@ -1683,12 +1687,20 @@ def export_qe_pw_input(
     smearing: str = "mv",
     degauss_ry: float = 0.01,
     site_starting_magnetization: Mapping[int | str, float] | None = None,
+    tot_magnetization: float | None = None,
     hubbard_u_eV: Mapping[str, float] | None = None,
     conv_thr: float = 1.0e-9,
     mixing_mode: Literal["plain", "TF", "local-TF"] = "plain",
     mixing_beta: float | None = None,
+    mixing_ndim: int | None = None,
+    electron_maxstep: int | None = None,
+    startingpot: Literal["atomic", "file"] | None = None,
+    startingwfc: str | None = None,
     nbnd: int | None = None,
     verbosity: str | None = None,
+    forc_conv_thr: float | None = None,
+    etot_conv_thr: float | None = None,
+    nstep: int | None = None,
     allow_unsafe_local_tf: bool = False,
 ) -> str:
     """
@@ -1733,7 +1745,10 @@ def export_qe_pw_input(
                     matched_any = True
             if not matched_any:
                 raise KeyError(f"No site index, Wyckoff label, or element matched {k!r} in CrystalStructure.")
-    has_spin = any(abs(v) > 1.0e-12 for v in mag_by_site.values())
+    has_spin = (tot_magnetization is not None) or any(abs(v) > 1.0e-12 for v in mag_by_site.values())
+    calc_norm = str(calculation).strip().lower()
+    if calc_norm not in ("scf", "relax", "vc-relax"):
+        raise ValueError(f"calculation must be 'scf', 'relax', or 'vc-relax', got {calculation!r}.")
     mix_norm = str(mixing_mode).strip()
     if mix_norm.lower() == "local-tf" and not allow_unsafe_local_tf:
         raise SolverRefusalError(
@@ -1774,13 +1789,19 @@ def export_qe_pw_input(
 
     lines_out = [
         "&CONTROL",
-        "  calculation = 'scf'",
+        f"  calculation = '{calc_norm}'",
         f"  prefix = '{prefix}'",
         f"  outdir = '{outdir}'",
         f"  pseudo_dir = '{pseudo_dir}'",
     ]
     if verb_use:
         lines_out.append(f"  verbosity = '{verb_use}'")
+    if nstep is not None:
+        lines_out.append(f"  nstep = {int(nstep)}")
+    if etot_conv_thr is not None:
+        lines_out.append(f"  etot_conv_thr = {float(etot_conv_thr):.2e}")
+    if forc_conv_thr is not None:
+        lines_out.append(f"  forc_conv_thr = {float(forc_conv_thr):.2e}")
     lines_out.extend(
         [
             "  tprnfor = .true.",
@@ -1802,9 +1823,12 @@ def export_qe_pw_input(
         lines_out.append(f"  degauss = {float(degauss_ry):.4f}")
     if has_spin:
         lines_out.append("  nspin = 2")
-        for idx_sp, (_, _, m_v) in enumerate(species_order, start=1):
-            if abs(m_v) > 1.0e-12:
-                lines_out.append(f"  starting_magnetization({idx_sp}) = {m_v:.4f}")
+        if tot_magnetization is not None:
+            lines_out.append(f"  tot_magnetization = {float(tot_magnetization):.6f}")
+        else:
+            for idx_sp, (_, _, m_v) in enumerate(species_order, start=1):
+                if abs(m_v) > 1.0e-12:
+                    lines_out.append(f"  starting_magnetization({idx_sp}) = {m_v:.4f}")
     lines_out.extend(
         [
             "/",
@@ -1812,15 +1836,23 @@ def export_qe_pw_input(
             f"  conv_thr = {float(conv_thr):.1e}",
         ]
     )
+    if electron_maxstep is not None:
+        lines_out.append(f"  electron_maxstep = {int(electron_maxstep)}")
+    if startingpot is not None:
+        lines_out.append(f"  startingpot = '{str(startingpot).strip()}'")
+    if startingwfc is not None:
+        lines_out.append(f"  startingwfc = '{str(startingwfc).strip()}'")
     if has_spin or mix_norm.lower() != "plain":
         lines_out.append(f"  mixing_mode = '{mix_norm}'")
-    lines_out.extend(
-        [
-            f"  mixing_beta = {beta_use:.2f}",
-            "/",
-            "ATOMIC_SPECIES",
-        ]
-    )
+    lines_out.append(f"  mixing_beta = {beta_use:.2f}")
+    if mixing_ndim is not None:
+        lines_out.append(f"  mixing_ndim = {int(mixing_ndim)}")
+    lines_out.append("/")
+    if calc_norm in ("relax", "vc-relax"):
+        lines_out.extend(["&IONS", "  ion_dynamics = 'bfgs'", "/"])
+    if calc_norm == "vc-relax":
+        lines_out.extend(["&CELL", "  cell_dynamics = 'bfgs'", "/"])
+    lines_out.append("ATOMIC_SPECIES")
     for tag, el, _ in species_order:
         pp_file = pp_map.get(tag, pp_map.get(el, f"{el}.UPF"))
         mass_v = mass_map.get(el, 1.0)
@@ -2374,10 +2406,34 @@ def inspect_upf_pseudopotential(
 
     m_aug = re.search(r"<PP_AUGMENTATION\b([^>]*)>", txt, flags=re.IGNORECASE | re.DOTALL)
     aug_negative_cutoff_r = False
+    aug_cutoff_r_bohr: float | None = None
+    aug_nqf: int | None = None
     if m_aug:
-        cr_aug = _float_attr(m_aug.group(1), "cutoff_r", 1.0)
-        if cr_aug <= 0.0:
-            aug_negative_cutoff_r = True
+        aug_attrs = m_aug.group(1)
+        cr_aug = _float_attr(aug_attrs, "cutoff_r", 0.0)
+        if _attr(aug_attrs, "cutoff_r", ""):
+            aug_cutoff_r_bohr = cr_aug
+            if cr_aug <= 0.0:
+                aug_negative_cutoff_r = True
+        if _attr(aug_attrs, "nqf", ""):
+            aug_nqf = int(round(_float_attr(aug_attrs, "nqf", 0.0)))
+    if aug_nqf is None and re.search(r"Q\(r\)\s+pseudized\s+with\s+0\s+coefficients", txt, flags=re.IGNORECASE):
+        aug_nqf = 0
+
+    chi_orbitals: List[Dict[str, Any]] = []
+    for m_chi in re.finditer(r"<PP_CHI(?:\.(\d+))?\b([^>]*)>", txt, flags=re.IGNORECASE):
+        chi_attrs = m_chi.group(2)
+        c_lbl = _attr(chi_attrs, "label", "").upper()
+        c_l = int(round(_float_attr(chi_attrs, "l", -1.0))) if _attr(chi_attrs, "l", "") else None
+        c_occ = _float_attr(chi_attrs, "occupation", 0.0)
+        chi_orbitals.append(
+            {
+                "index": int(m_chi.group(1)) if m_chi.group(1) else len(chi_orbitals) + 1,
+                "label": c_lbl,
+                "l": c_l,
+                "occupation": float(c_occ),
+            }
+        )
 
     has_f_channel = bool(
         re.search(
@@ -2417,8 +2473,11 @@ def inspect_upf_pseudopotential(
         "has_gipaw_reconstruction_data": bool(has_gipaw_reconstruction),
         "num_gipaw_valence_orbitals": int(n_val_gipaw_orbs),
         "has_f_channel": bool(has_f_channel),
+        "chi_orbitals": chi_orbitals,
         "missing_gipaw_cutoff_attributes": int(missing_orb_cutoffs),
         "augmentation_negative_cutoff_r": bool(aug_negative_cutoff_r),
+        "augmentation_cutoff_r_bohr": aug_cutoff_r_bohr,
+        "augmentation_nqf": aug_nqf,
         "warnings": warnings,
     }
     if fix_missing_gipaw_orbital_cutoffs:
@@ -2437,6 +2496,114 @@ def inspect_upf_pseudopotential(
     return out
 
 
+def patch_upf_hubbard_empty_manifold(
+    upf_text_or_path: str | pathlib.Path,
+    manifold_label: str,
+    *,
+    eps_occupation: float = 1.0e-4,
+    donor_label: str | None = None,
+    output_path: str | pathlib.Path | None = None,
+) -> Dict[str, Any]:
+    """
+    Patches a UPF v2 pseudopotential whose target Hubbard `<PP_CHI>` trial atomic orbital has
+    `occupation="0.0"` (e.g., an empty `4F` or `5D` valence resonance shell), which otherwise causes
+    Quantum ESPRESSO 7.4+ `offset_atom_wfc` to abort with
+    `Hubbard manifold with zero occupations is not allowed`.
+
+    Sets the target `<PP_CHI>` `occupation` to `eps_occupation` (`1.0e-4` default) and subtracts
+    `eps_occupation` from an occupied valence `<PP_CHI>` (`donor_label`, or automatically the last
+    `<PP_CHI>` with `occupation >= 0.1`) so `sum(PP_CHI occupations) == z_valence` is preserved
+    without modifying any radial wavefunctions, `<PP_BETA>` projectors, or `<PP_GIPAW>` blocks.
+    """
+    eps = float(eps_occupation)
+    if eps <= 0.0 or eps >= 0.05:
+        raise ValueError(f"eps_occupation must lie in (0, 0.05), got {eps_occupation}.")
+    target_norm = str(manifold_label).strip().upper()
+    txt = _read_text_or_path(upf_text_or_path)
+
+    chi_matches = list(re.finditer(r"(<PP_CHI(?:\.(\d+))?\b[^>]*>)", txt, flags=re.IGNORECASE))
+    if not chi_matches:
+        raise ValueError("UPF contains no `<PP_CHI>` tags to patch.")
+
+    def _get_attr(tag_s: str, attr_name: str) -> str:
+        m_a = re.search(rf'\b{attr_name}\s*=\s*"([^"]*)"', tag_s, flags=re.IGNORECASE)
+        return m_a.group(1).strip() if m_a else ""
+
+    def _replace_occ(tag_s: str, new_occ: float) -> str:
+        return re.sub(
+            r'(\boccupation\s*=\s*")[^"]*(")',
+            rf"\g<1>{new_occ:.10f}\g<2>",
+            tag_s,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+
+    target_idx = -1
+    target_old_occ = 0.0
+    for idx_m, m_c in enumerate(chi_matches):
+        lbl = _get_attr(m_c.group(1), "label").upper()
+        if lbl == target_norm:
+            target_idx = idx_m
+            raw_o = _get_attr(m_c.group(1), "occupation")
+            target_old_occ = float(raw_o.replace("D", "e").replace("d", "e")) if raw_o else 0.0
+            break
+    if target_idx < 0:
+        raise KeyError(f"No `<PP_CHI>` orbital with label {target_norm!r} found in UPF.")
+
+    if target_old_occ > 0.0:
+        if output_path is not None:
+            pathlib.Path(output_path).write_text(txt, encoding="utf-8")
+        return {
+            "patched": False,
+            "manifold_label": target_norm,
+            "previous_occupation": target_old_occ,
+            "new_occupation": target_old_occ,
+            "donor_label": None,
+            "patched_upf_text": txt,
+        }
+
+    donor_idx = -1
+    donor_old_occ = 0.0
+    donor_lbl_used: str | None = None
+    donor_req = str(donor_label).strip().upper() if donor_label else None
+    for idx_m, m_c in enumerate(chi_matches):
+        if idx_m == target_idx:
+            continue
+        lbl = _get_attr(m_c.group(1), "label").upper()
+        raw_o = _get_attr(m_c.group(1), "occupation")
+        occ_v = float(raw_o.replace("D", "e").replace("d", "e")) if raw_o else 0.0
+        if donor_req is not None:
+            if lbl == donor_req:
+                if occ_v < eps + 1.0e-6:
+                    raise ValueError(f"Requested donor_label {donor_req!r} has insufficient occupation {occ_v}.")
+                donor_idx, donor_old_occ, donor_lbl_used = idx_m, occ_v, lbl
+                break
+        elif occ_v >= 0.1:
+            donor_idx, donor_old_occ, donor_lbl_used = idx_m, occ_v, lbl
+
+    edits: List[Tuple[int, int, str]] = []
+    m_t = chi_matches[target_idx]
+    edits.append((m_t.start(1), m_t.end(1), _replace_occ(m_t.group(1), eps)))
+    if donor_idx >= 0:
+        m_d = chi_matches[donor_idx]
+        edits.append((m_d.start(1), m_d.end(1), _replace_occ(m_d.group(1), donor_old_occ - eps)))
+    edits.sort(key=lambda x: x[0], reverse=True)
+    patched_txt = txt
+    for s_pos, e_pos, rep_s in edits:
+        patched_txt = patched_txt[:s_pos] + rep_s + patched_txt[e_pos:]
+
+    if output_path is not None:
+        pathlib.Path(output_path).write_text(patched_txt, encoding="utf-8")
+    return {
+        "patched": True,
+        "manifold_label": target_norm,
+        "previous_occupation": target_old_occ,
+        "new_occupation": eps,
+        "donor_label": donor_lbl_used,
+        "patched_upf_text": patched_txt,
+    }
+
+
 def preflight_qe_gipaw_calculation(
     structure: CrystalStructure,
     *,
@@ -2446,6 +2613,7 @@ def preflight_qe_gipaw_calculation(
     nbnd: int | None = None,
     nspin: int = 1,
     tot_magnetization: float | None = None,
+    hubbard_u_eV: Mapping[str, float] | None = None,
     occupations: str = "smearing",
     mixing_mode: str = "plain",
     gipaw_jobs: Sequence[str] = ("efg",),
@@ -2522,6 +2690,54 @@ def preflight_qe_gipaw_calculation(
             for w_msg in rep["warnings"]:
                 if not w_msg.startswith("upf_missing_gipaw_reconstruction"):
                     warnings.append(w_msg)
+            if (
+                nspin_i == 2
+                and rep["is_paw"]
+                and rep.get("augmentation_nqf") == 0
+                and rep.get("augmentation_cutoff_r_bohr") is not None
+                and 0.0 < float(rep["augmentation_cutoff_r_bohr"]) <= 1.35
+            ):
+                warnings.append(
+                    f"paw_nspin2_short_rc_zero_nqf_negative_rho_risk ({key}): PAW dataset uses 0-coefficient "
+                    f"augmentation pseudization (`nqf = 0`) inside a tight sphere (`cutoff_r = "
+                    f"{float(rep['augmentation_cutoff_r_bohr']):.2f} Bohr <= 1.35 Bohr`), which can develop "
+                    "spurious negative smooth spin density (`negative rho`) and SCF oscillation in `nspin = 2`; "
+                    "use `mixing_mode = 'plain'` (`mixing_beta <= 0.20`) or a standard-valence PAW dataset."
+                )
+
+    if hubbard_u_eV and upf_reports:
+        rep_by_el: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        for k_u, r_u in upf_reports.items():
+            rep_by_el[str(k_u)] = (str(k_u), r_u)
+            if r_u["element"]:
+                rep_by_el[r_u["element"]] = (str(k_u), r_u)
+            rep_by_el[_strip_element_symbol(k_u)] = (str(k_u), r_u)
+        for spec_key, u_val in hubbard_u_eV.items():
+            if abs(float(u_val)) <= 1.0e-12 or "-" not in str(spec_key):
+                continue
+            el_part, orb_part = str(spec_key).strip().split("-", 1)
+            orb_up = orb_part.strip().upper()
+            el_lookup = el_part.strip()
+            matched_u = rep_by_el.get(el_lookup) or rep_by_el.get(_strip_element_symbol(el_lookup))
+            if matched_u is None:
+                continue
+            u_key_name, u_rep = matched_u
+            chi_list = u_rep.get("chi_orbitals", [])
+            if not chi_list:
+                continue
+            matched_chi = [c for c in chi_list if c["label"] == orb_up]
+            if not matched_chi:
+                errors.append(
+                    f"qe_hubbard_missing_chi_manifold ({spec_key}): UPF `{u_key_name}` has no `<PP_CHI label=\"{orb_up}\">` "
+                    "trial atomic wavefunction required to build `HUBBARD (ortho-atomic)` projectors."
+                )
+            elif all(float(c["occupation"]) <= 0.0 for c in matched_chi):
+                errors.append(
+                    f"qe_hubbard_zero_chi_occupation ({spec_key}): UPF `{u_key_name}` has `<PP_CHI label=\"{orb_up}\" "
+                    "occupation=\"0.0\">`, causing QE 7.4+ `offset_atom_wfc` to abort with "
+                    "`Hubbard manifold with zero occupations is not allowed`. Patch the UPF first via "
+                    f"`patch_upf_hubbard_empty_manifold(upf_path, {orb_up!r})`."
+                )
 
     if max_req_wfc > 0.0 and float(ecutwfc_ry) + 1.0e-6 < max_req_wfc:
         warnings.append(
@@ -2760,6 +2976,7 @@ def parse_qe_gipaw_output(
     core_relax_r_max_bohr: float = 5.0,
     site_quadrupole_barn_overrides: Mapping[int | str, float] | None = None,
     strict_two_fermi_check: bool = False,
+    auto_restore_select_spin_sign: bool = False,
 ) -> Dict[str, Any]:
     """
     Parses official `qe-gipaw` Fortran stdout (`efg.f90`, `nmr_shift.f90`, `hyperfine.f90`,
@@ -3164,6 +3381,7 @@ def parse_qe_gipaw_output(
     # Deterministic post-flight audit checks on `qe-gipaw` stdout
     gipaw_warnings: List[str] = []
     select_spin_info: Dict[str, Any] | None = None
+    select_spin_sign_factor = 1.0
     m_sel = re.findall(
         r"select_spin\s*:\s*s_maj\s*=\s*(\d+)\s+s_min\s*=\s*(\d+)\s+rho_diff\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)",
         txt,
@@ -3173,22 +3391,59 @@ def parse_qe_gipaw_output(
         s_maj_i, s_min_i, rho_d_s = m_sel[-1]
         rho_diff_val = float(rho_d_s.replace("D", "e").replace("d", "e"))
         sign_flipped = int(s_maj_i) == 2
+        select_spin_sign_factor = -1.0 if sign_flipped else 1.0
         select_spin_info = {
             "s_maj": int(s_maj_i),
             "s_min": int(s_min_i),
             "rho_diff_muB": rho_diff_val,
             "global_sign_flipped": sign_flipped,
+            "sign_restored_in_entries": bool(sign_flipped and auto_restore_select_spin_sign),
         }
         if sign_flipped:
-            gipaw_warnings.append(
-                f"gipaw_select_spin_sign_flipped: `qe-gipaw` reported `s_maj=2, s_min=1` (`rho_diff = {rho_diff_val:.6f} mu_B < 0`), "
-                "multiplying all hyperfine tensors by `-1`; restore the sign when fitting against signed sublattice DFT moments."
-            )
+            if auto_restore_select_spin_sign:
+                for ent_h in hyperfine_entries:
+                    ent_h.A_total_T_per_muB = -ent_h.A_total_T_per_muB
+                    if ent_h.A_fermi_contact_T_per_muB is not None:
+                        ent_h.A_fermi_contact_T_per_muB = -ent_h.A_fermi_contact_T_per_muB
+                    if ent_h.A_dipolar_T_per_muB is not None:
+                        ent_h.A_dipolar_T_per_muB = -ent_h.A_dipolar_T_per_muB
+                    if ent_h.A_orbital_T_per_muB is not None:
+                        ent_h.A_orbital_T_per_muB = -ent_h.A_orbital_T_per_muB
+                for at_k, col_d in gipaw_fc_cols.items():
+                    gipaw_fc_cols[at_k] = {ck: -float(cv) for ck, cv in col_d.items()}
+            else:
+                gipaw_warnings.append(
+                    f"gipaw_select_spin_sign_flipped: `qe-gipaw` reported `s_maj=2, s_min=1` (`rho_diff = {rho_diff_val:.6f} mu_B < 0`), "
+                    "multiplying all hyperfine tensors by `-1`; pass `auto_restore_select_spin_sign=True` or multiply by "
+                    "`meta['select_spin_sign_factor']` when fitting against signed sublattice DFT moments."
+                )
         if abs(abs(rho_diff_val) - 1.0) > 0.05:
             gipaw_warnings.append(
                 f"gipaw_unnormalized_spin_density: `qe-gipaw` integrated `rho_diff = {rho_diff_val:.6f} mu_B/cell` (!= 1.0 mu_B) "
                 "and does NOT divide by `tot_magnetization`; normalize `A_MHz / (2 * gamma_n)` against converged per-site moments."
             )
+
+    fc_cols_tesla: Dict[int, Dict[str, float]] = {}
+    hfi_to_mhz = _hfi_unit_to_mhz_scale(last_hfi_unit) * float(spin_projection_factor)
+    for at_k, col_d in gipaw_fc_cols.items():
+        el_fc_k = gipaw_fc_raw.get(at_k, ("", 0.0, last_hfi_unit))[0]
+        iso_k = iso_map.get(at_k, el_fc_k)
+        try:
+            gamma_k = float(default_nmr_isotope_for_element(iso_k).gamma_MHz_per_T)
+        except KeyError:
+            continue
+        if abs(gamma_k) > 1.0e-12:
+            # Note: if auto_restore_select_spin_sign=True, gipaw_fc_cols was already sign-restored above;
+            # otherwise apply select_spin_sign_factor so fermi_contact_columns_T is always signed along +z!
+            sgn_t = 1.0 if auto_restore_select_spin_sign else select_spin_sign_factor
+            t_scale = (sgn_t * hfi_to_mhz) / (2.0 * gamma_k)
+            fc_cols_tesla[at_k] = {
+                "B_bare_T": float(t_scale * col_d["bare"]),
+                "B_gipaw_T": float(t_scale * col_d["gipaw"]),
+                "B_valence_bare_plus_gipaw_T": float(t_scale * (col_d["bare"] + col_d["gipaw"])),
+                "B_core_relax_T": float(t_scale * col_d["core_relax"]),
+                "B_total_with_core_relax_T": float(t_scale * col_d["total"]),
+            }
 
     # Detect spin-polarized (`nspin = 2`) and `two_fermi_energies` + metallic smearing (`gipaw_setup.f90` nbnd_occ truncation bug)
     detected_nspin2 = bool(
@@ -3266,7 +3521,9 @@ def parse_qe_gipaw_output(
             "detected_nspin2": bool(detected_nspin2),
             "detected_two_fermi_smearing": bool(detected_two_fermi_smearing),
             "select_spin": select_spin_info,
+            "select_spin_sign_factor": float(select_spin_sign_factor),
             "fermi_contact_columns": gipaw_fc_cols,
+            "fermi_contact_columns_T": fc_cols_tesla,
         },
     }
 
@@ -4985,15 +5242,20 @@ def parse_qe_pw_output(
     neg_rhos = re.findall(r"negative rho \(up, down\):\s*([0-9.Ee+-]+)\s+([0-9.Ee+-]+)", txt)
     nk_m = re.search(r"number of k points=\s*(\d+)", txt)
 
-    # Parse last atomic sphere magnetic moment block (`atom:   i    charge: ...    magn: ...`)
+    # Parse last atomic sphere magnetic moment block:
+    #   - Legacy / USPP colon format: `atom:   13    charge:  7.3061    magn:  0.4893`
+    #   - PAW `verbosity='high'` sphere format: `atom  13 (R=0.144)  charge=  7.3061  magn=  0.4893`
     site_moments: Dict[int, float] = {}
     for m_at in re.finditer(
-        r"atom:\s*(\d+)\s+charge:\s*([+-]?[0-9.]+)\s+magn:\s*([+-]?[0-9.]+)",
+        r"atom\s*(?::\s*(\d+)|(\d+)\s*\(R=[0-9.]+\))\s+charge\s*[:=]\s*([+-]?[0-9.]+)\s+magn\s*[:=]\s*([+-]?[0-9.]+)",
         txt,
     ):
-        site_moments[int(m_at.group(1))] = float(m_at.group(3))
+        at_idx_1b = int(m_at.group(1) or m_at.group(2))
+        site_moments[at_idx_1b] = float(m_at.group(4))
 
-    # Parse last HUBBARD atomic occupation matrices (`atom  i   Tr[ns(na)] = ...` or spin 1 / spin 2)
+    # Parse last HUBBARD atomic occupation matrices:
+    #   - Legacy one-liner `atom  i   Tr[ns(na)] = ...`
+    #   - QE 7.x `=================== HUBBARD OCCUPATIONS ===================` full `5x5` (`3d`) & `7x7` (`4f`) blocks
     hubbard_occ: Dict[int, Dict[str, Any]] = {}
     for m_hub in re.finditer(
         r"atom\s+(\d+)\s+Tr\[ns\(na\)\]\s*\(up,\s*down,\s*total\)\s*=\s*([+-]?[0-9.]+)\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)",
@@ -5014,6 +5276,117 @@ def parse_qe_pw_output(
         at_id = int(m_hub_nm.group(1))
         if at_id not in hubbard_occ:
             hubbard_occ[at_id] = {"total_occ": float(m_hub_nm.group(2)), "moment_muB": 0.0}
+
+    last_hub_pos = txt.rfind("HUBBARD OCCUPATIONS")
+    if last_hub_pos >= 0:
+        hub_tail = txt[last_hub_pos:]
+        hub_blocks = re.split(r"-{10,}\s*ATOM\s+(\d+)\s*-{10,}", hub_tail)
+        for bi in range(1, len(hub_blocks), 2):
+            at_id = int(hub_blocks[bi])
+            btxt = hub_blocks[bi + 1].split("====================================")[0]
+            m_tr1 = re.search(r"Tr\[ns\(\s*\d+\)\]\s*=\s*([+-]?[0-9.]+)", btxt)
+            m_tr2 = re.search(
+                r"Tr\[ns\(\s*\d+\)\]\s*\(up,\s*down,\s*total\)\s*=\s*([+-]?[0-9.]+)\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)",
+                btxt,
+            )
+            m_mag = re.search(r"Atomic magnetic moment for atom\s+\d+\s*=\s*([+-]?[0-9.]+)", btxt)
+            raw_mats: List[np.ndarray] = []
+            for mm in re.finditer(r"occupation matrix ns \(before diag\.\):\s*\n((?:\s*[+-]?[0-9]+\.[0-9]+.*\n)+)", btxt):
+                vals = np.fromstring(mm.group(1), sep=" ")
+                if vals.size == 25:
+                    raw_mats.append(vals.reshape(5, 5))
+                elif vals.size == 49:
+                    raw_mats.append(vals.reshape(7, 7))
+            if not raw_mats:
+                if m_tr2:
+                    n_up, n_dn, n_tot = float(m_tr2.group(1)), float(m_tr2.group(2)), float(m_tr2.group(3))
+                    hubbard_occ[at_id] = {
+                        "n_up": n_up,
+                        "n_down": n_dn,
+                        "total_occ": n_tot,
+                        "moment_muB": float(m_mag.group(1)) if m_mag else (n_up - n_dn),
+                    }
+                elif m_tr1:
+                    hubbard_occ[at_id] = {"total_occ": float(m_tr1.group(1)), "moment_muB": 0.0}
+                continue
+            dim = int(raw_mats[0].shape[0])
+            shell_name = "d" if dim == 5 else "f"
+            if len(raw_mats) == 1:
+                ns = raw_mats[0]
+                tot_tr = float(m_tr1.group(1)) if m_tr1 else float(2.0 * np.trace(ns))
+                scale = 2.0 if abs(tot_tr - 2.0 * float(np.trace(ns))) < 0.05 else 1.0
+                diag_occ = scale * np.diag(ns)
+                h_rec: Dict[str, Any] = {
+                    "shell": shell_name,
+                    "total_occ": tot_tr,
+                    "moment_muB": 0.0,
+                    "orbital_occupations": [float(x) for x in diag_occ],
+                    "ns_matrix": ns.tolist(),
+                }
+                if dim == 5:
+                    # QE `ylmr2.f90` real spherical harmonics for l = 2:
+                    # index 0 = d_z2, 1 = d_xz, 2 = d_yz, 3 = d_{x^2-y^2}, 4 = d_xy (in global Cartesian axes)
+                    d_labels = ("d_z2", "d_xz", "d_yz", "d_x2_y2", "d_xy")
+                    h_rec["orbital_labels"] = list(d_labels)
+                    h_rec["orbital_occupations_by_name"] = {
+                        lbl_d: float(diag_occ[i_d]) for i_d, lbl_d in enumerate(d_labels)
+                    }
+                    h_rec["d_z2_occ"] = float(diag_occ[0])
+                hubbard_occ[at_id] = h_rec
+            else:
+                ns_up, ns_dn = raw_mats[0], raw_mats[1]
+                diag_tot = np.diag(ns_up + ns_dn)
+                diag_mag = np.diag(ns_up - ns_dn)
+                n_up = float(m_tr2.group(1)) if m_tr2 else float(np.trace(ns_up))
+                n_dn = float(m_tr2.group(2)) if m_tr2 else float(np.trace(ns_dn))
+                tot_tr = float(m_tr2.group(3)) if m_tr2 else float(np.sum(diag_tot))
+                mag_v = float(m_mag.group(1)) if m_mag else float(np.sum(diag_mag))
+                h_rec = {
+                    "shell": shell_name,
+                    "n_up": n_up,
+                    "n_down": n_dn,
+                    "total_occ": tot_tr,
+                    "moment_muB": mag_v,
+                    "orbital_occupations": [float(x) for x in diag_tot],
+                    "orbital_moments_muB": [float(x) for x in diag_mag],
+                    "ns_up_matrix": ns_up.tolist(),
+                    "ns_down_matrix": ns_dn.tolist(),
+                }
+                if dim == 5:
+                    d_labels = ("d_z2", "d_xz", "d_yz", "d_x2_y2", "d_xy")
+                    h_rec["orbital_labels"] = list(d_labels)
+                    h_rec["orbital_occupations_by_name"] = {
+                        lbl_d: float(diag_tot[i_d]) for i_d, lbl_d in enumerate(d_labels)
+                    }
+                    h_rec["orbital_moments_by_name_muB"] = {
+                        lbl_d: float(diag_mag[i_d]) for i_d, lbl_d in enumerate(d_labels)
+                    }
+                    h_rec["d_z2_occ"] = float(diag_tot[0])
+                    h_rec["d_z2_mag_muB"] = float(diag_mag[0])
+                hubbard_occ[at_id] = h_rec
+
+    # Parse final Cartesian per-atom force components (`forc_conv_thr` compares against max |F_{i,alpha}|!)
+    force_blocks = re.findall(
+        r"Forces acting on atoms \((?:cartesian axes, )?Ry/au\):\s*\n\n?((?:\s*atom\s+\d+.*\n)+)",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    max_force_comp: float | None = None
+    if force_blocks:
+        f_comps = [
+            abs(float(v))
+            for trip in re.findall(
+                r"force\s*=\s*([+-]?[0-9.Ee+-]+)\s+([+-]?[0-9.Ee+-]+)\s+([+-]?[0-9.Ee+-]+)",
+                force_blocks[-1],
+            )
+            for v in trip
+        ]
+        if f_comps:
+            max_force_comp = max(f_comps)
+    max_neg_rho = max(
+        (max(abs(float(u)), abs(float(d))) for u, d in neg_rhos),
+        default=0.0,
+    )
 
     # QE prints "End of BFGS Geometry Optimization" after a converged run, after "bfgs failed after ... convergence
     # not achieved" and after "The maximum number of steps has been reached." (Modules/bfgs_module.f90,
@@ -5076,6 +5449,7 @@ def parse_qe_pw_output(
         "scf_converged": bool(scf_converged),
         "scf_iterations": int(scf_iters),
         "final_scf_accuracy_ry": accs[-1] if accs else None,
+        "initial_energy_ry": energies[0] if energies else None,
         "total_energy_ry": energies[-1] if energies else None,
         "fermi_energy_eV": efs[-1] if efs else None,
         "two_fermi_energies_eV": (float(two_efs[-1][0]), float(two_efs[-1][1])) if two_efs else None,
@@ -5085,12 +5459,14 @@ def parse_qe_pw_output(
         "site_moments_muB": site_moments,
         "hubbard_occupations": hubbard_occ,
         "last_negative_rho": (float(neg_rhos[-1][0]), float(neg_rhos[-1][1])) if neg_rhos else (0.0, 0.0),
+        "max_negative_rho": float(max_neg_rho),
         "bfgs_converged": bool(bfgs_conv),
         "bfgs_failed": bool(bfgs_failed),
         "bfgs_max_steps_reached": bool(max_steps_reached),
         "n_bfgs_steps": int(n_bfgs),
         "initial_total_force_ry_bohr": forces[0] if forces else None,
         "total_force_ry_bohr": forces[-1] if forces else None,
+        "max_force_component_ry_bohr": max_force_comp,
         "relaxed_structure": relaxed_struct,
         "max_displacement_angstrom": max_disp_ang,
     }
@@ -5637,4 +6013,759 @@ def decompose_two_pathway_hyperfine_tensors(
             "A_dipole_tensor_T_per_muB": dip2,
             "A_covalent_aniso_tensor_T_per_muB": a2_cov,
         },
+    }
+
+
+# ============================================================================
+# 10. PAW Shell-Resolved Fermi Contact, SCF Seed Guard, MPI Planner, & Wyckoff Jacobian
+# ============================================================================
+
+# Exact SI / CODATA Fermi-contact constant for unit spin-density difference delta_rho(0) = 1 Bohr^-3
+# (corresponding to <S_z> = 1/2):
+#   A_FC [MHz] = gamma_n [MHz/T] * (2/3) * mu_0 * g_e * mu_B / a_0^3 * delta_rho(0) [Bohr^-3],
+#   B_FC [T]   = A_FC / (2 * gamma_n) = 0.5 * HFI_FC_TESLA_SPIN_COUPLING_PER_AU * delta_rho(0).
+_MU0_SI: float = 4.0e-7 * math.pi
+_MUB_J_PER_T: float = MUB_MEV_PER_T * 1.0e-3 * _E_CHARGE_C
+HFI_FC_SPIN_COUPLING_T_PER_AU: float = (
+    (2.0 / 3.0) * _MU0_SI * FREE_ELECTRON_G * _MUB_J_PER_T / ((BOHR_TO_ANGSTROM * 1.0e-10) ** 3)
+)
+
+_ELEMENT_ATOMIC_NUMBERS: Dict[str, int] = {
+    "H": 1, "He": 2, "Li": 3, "Be": 4, "B": 5, "C": 6, "N": 7, "O": 8, "F": 9, "Ne": 10,
+    "Na": 11, "Mg": 12, "Al": 13, "Si": 14, "P": 15, "S": 16, "Cl": 17, "Ar": 18,
+    "K": 19, "Ca": 20, "Sc": 21, "Ti": 22, "V": 23, "Cr": 24, "Mn": 25, "Fe": 26,
+    "Co": 27, "Ni": 28, "Cu": 29, "Zn": 30, "Ga": 31, "Ge": 32, "As": 33, "Se": 34, "Br": 35,
+    "Rb": 37, "Sr": 38, "Y": 39, "Zr": 40, "Nb": 41, "Mo": 42, "Ru": 44, "Rh": 45, "Pd": 46,
+    "Ag": 47, "Cd": 48, "In": 49, "Sn": 50, "Sb": 51, "Te": 52, "I": 53,
+    "Cs": 55, "Ba": 56, "La": 57, "Ce": 58, "Pr": 59, "Nd": 60, "Sm": 62, "Eu": 63,
+    "Gd": 64, "Tb": 65, "Dy": 66, "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71,
+    "Hf": 72, "Ta": 73, "W": 74, "Re": 75, "Os": 76, "Ir": 77, "Pt": 78, "Au": 79,
+    "Hg": 80, "Tl": 81, "Pb": 82, "Bi": 83, "Th": 90, "U": 92,
+}
+
+
+def decompose_paw_fermi_contact_shells(
+    paw_txt_or_path: str | pathlib.Path,
+    upf_text_or_path: str | pathlib.Path,
+    *,
+    total_atoms: int,
+    atom_indices: Sequence[int] | None = None,
+    nspin: int = 2,
+    isotope_or_element: str | None = None,
+    atomic_number: int | None = None,
+    contact_kernel: Literal["origin", "thomson"] = "origin",
+    reference_gipaw_MHz: Mapping[int, float] | None = None,
+) -> Dict[str, Any]:
+    r"""
+    Decomposes the one-center PAW Fermi-contact hyperfine interaction into individual `l = 0` (`s`-wave)
+    projector channels (e.g., semicore `n_1 s–n_1 s`, valence `n_2 s–n_2 s`, and off-diagonal cross term
+    `2 * n_1 s–n_2 s`) directly from a converged Quantum ESPRESSO `paw.txt` (`becsum`) file and the
+    species' PAW UPF v2 dataset (`<PP_R>`, `<PP_RAB>`, `<PP_BETA>`, `<PP_AEWFC>`, `<PP_PSWFC>`),
+    without generating modified frozen-semicore pseudopotentials.
+
+    Parameters
+    ----------
+    paw_txt_or_path :
+        Path or text of `outdir/<prefix>.save/paw.txt` (`nspin * total_atoms * [nhm*(nhm+1)/2]` floats).
+    upf_text_or_path :
+        Path or text of the PAW UPF v2 dataset for the target nuclear species.
+    total_atoms :
+        Total number of atoms `nat` in the `pw.x` unit cell.
+    atom_indices :
+        0-based site indices in `[0, total_atoms)` belonging to this UPF species to decompose
+        (defaults to `[0]`).
+    contact_kernel :
+        `"origin"` evaluates `[chi_a(r_0) chi_b(r_0) - tilde_chi_a(r_0) tilde_chi_b(r_0)] / (4 pi r_0^2)`
+        at the innermost logarithmic radial mesh point `r_0` (matching `qe-gipaw` uncalibrated SI output
+        to `~0.2%` on heavy nuclei), while `"thomson"` integrates against Blöchl's scalar-relativistic
+        Thomson-radius weight `w_T(r) = (2 / r_T) / (1 + 2 r / r_T)^2` (`r_T = Z alpha^2`).
+    reference_gipaw_MHz :
+        Optional `{0-based_atom_index: gipaw_column_MHz}` from `gipaw.x` (`----- Fermi contact in MHz -----`
+        `GIPAW` column) to calibrate the radial prefactor identically to `gipaw.x`'s `<PP_GIPAW_ORBITAL>` set.
+    """
+    if int(nspin) != 2:
+        raise ValueError("decompose_paw_fermi_contact_shells requires spin-polarized `nspin = 2` `paw.txt`.")
+    nat = int(total_atoms)
+    if nat <= 0:
+        raise ValueError(f"total_atoms must be positive, got {total_atoms}.")
+    targets = [int(i) for i in (atom_indices if atom_indices is not None else (0,))]
+
+    paw_raw = np.fromstring(_read_text_or_path(paw_txt_or_path), sep=" ", dtype=np.float64)
+    denom_stride = 2 * nat
+    if paw_raw.size == 0 or (paw_raw.size % denom_stride) != 0:
+        raise ValueError(
+            f"`paw.txt` float count ({paw_raw.size}) is not divisible by `2 * total_atoms` ({denom_stride})."
+        )
+    n_tri_max = paw_raw.size // denom_stride
+    becsum = paw_raw.reshape(2, nat, n_tri_max)
+
+    upf_txt = _read_text_or_path(upf_text_or_path)
+    upf_info = inspect_upf_pseudopotential(upf_txt)
+    el_sym = upf_info["element"] or _strip_element_symbol(str(isotope_or_element or "X"))
+    iso_obj = default_nmr_isotope_for_element(isotope_or_element or el_sym)
+    gamma_val = float(iso_obj.gamma_MHz_per_T)
+
+    m_r = re.search(r"<PP_R\b[^>]*>(.*?)</PP_R>", upf_txt, flags=re.IGNORECASE | re.DOTALL)
+    m_rab = re.search(r"<PP_RAB\b[^>]*>(.*?)</PP_RAB>", upf_txt, flags=re.IGNORECASE | re.DOTALL)
+    if not m_r or not m_rab:
+        raise ValueError("UPF v2 dataset is missing `<PP_R>` or `<PP_RAB>` radial mesh blocks.")
+    r_mesh = np.fromstring(m_r.group(1), sep=" ", dtype=np.float64)
+    rab_mesh = np.fromstring(m_rab.group(1), sep=" ", dtype=np.float64)
+
+    # Enumerate projector channels `<PP_BETA.k>` (with angular momentum `angular_momentum` or `l`)
+    beta_matches = list(
+        re.finditer(r"<PP_BETA\.(\d+)\b([^>]*)>", upf_txt, flags=re.IGNORECASE)
+    )
+    if not beta_matches:
+        raise ValueError("UPF v2 dataset contains no `<PP_BETA.k>` projector headers.")
+
+    def _attr_str(src: str, key: str) -> str:
+        m_a = re.search(rf'\b{key}\s*=\s*"([^"]*)"', src, flags=re.IGNORECASE)
+        return m_a.group(1).strip() if m_a else ""
+
+    proj_channels: List[Dict[str, Any]] = []
+    m_state_offset = 0
+    for m_b in sorted(beta_matches, key=lambda m: int(m.group(1))):
+        b_idx = int(m_b.group(1))
+        b_attr = m_b.group(2)
+        l_raw = _attr_str(b_attr, "angular_momentum") or _attr_str(b_attr, "l")
+        l_val = int(l_raw)
+        lbl = _attr_str(b_attr, "label")
+        m_ae = re.search(rf"<PP_AEWFC\.{b_idx}\b([^>]*)>(.*?)</PP_AEWFC\.{b_idx}>", upf_txt, flags=re.IGNORECASE | re.DOTALL)
+        m_ps = re.search(rf"<PP_PSWFC\.{b_idx}\b([^>]*)>(.*?)</PP_PSWFC\.{b_idx}>", upf_txt, flags=re.IGNORECASE | re.DOTALL)
+        if not lbl and m_ae:
+            lbl = _attr_str(m_ae.group(1), "label")
+        if not lbl:
+            lbl = f"beta{b_idx}_l{l_val}"
+        ae_arr = np.fromstring(m_ae.group(2), sep=" ", dtype=np.float64) if m_ae else None
+        ps_arr = np.fromstring(m_ps.group(2), sep=" ", dtype=np.float64) if m_ps else None
+        proj_channels.append(
+            {
+                "beta_index": b_idx,
+                "label": lbl,
+                "l": l_val,
+                "state_offset": m_state_offset,
+                "ae_wfc": ae_arr,
+                "ps_wfc": ps_arr,
+            }
+        )
+        m_state_offset += 2 * l_val + 1
+
+    nh_species = m_state_offset
+    if nh_species * (nh_species + 1) // 2 > n_tri_max:
+        raise ValueError(
+            f"Species projector count nh={nh_species} requires {nh_species*(nh_species+1)//2} triangular entries, "
+            f"exceeding paw.txt stride {n_tri_max}."
+        )
+
+    s_channels = [c for c in proj_channels if c["l"] == 0 and c["ae_wfc"] is not None and c["ps_wfc"] is not None]
+    if not s_channels:
+        raise ValueError("UPF contains no `l = 0` (`<PP_AEWFC>`/`<PP_PSWFC>`) s-wave channels.")
+    # Disambiguate duplicate labels (e.g. two generalized `2S` projectors)
+    seen_lbls: Dict[str, int] = {}
+    for sc in s_channels:
+        base_l = sc["label"]
+        cnt = seen_lbls.get(base_l, 0) + 1
+        seen_lbls[base_l] = cnt
+        sc["unique_label"] = base_l if cnt == 1 else f"{base_l}#{cnt}"
+    # Clean up if a label appeared multiple times so the first is `#1` only when needed
+    for sc in s_channels:
+        base_l = sc["label"]
+        if seen_lbls[base_l] > 1 and sc["unique_label"] == base_l:
+            sc["unique_label"] = f"{base_l}#1"
+
+    kernel_norm = str(contact_kernel).strip().lower()
+    if kernel_norm == "thomson":
+        z_num = int(atomic_number) if atomic_number is not None else _ELEMENT_ATOMIC_NUMBERS.get(el_sym, 1)
+        alpha_fs = 1.0 / 137.035999084
+        r_thomson = float(z_num) * (alpha_fs ** 2)
+        wt = (2.0 / r_thomson) / ((1.0 + 2.0 * r_mesh / r_thomson) ** 2)
+
+        def _contact_ij(u: np.ndarray, v: np.ndarray, up: np.ndarray, vp: np.ndarray) -> float:
+            return float(np.sum(rab_mesh * wt * ((u * v - up * vp) / (r_mesh ** 2))) / (4.0 * math.pi))
+
+    elif kernel_norm == "origin":
+
+        def _contact_ij(u: np.ndarray, v: np.ndarray, up: np.ndarray, vp: np.ndarray) -> float:
+            return float((u[0] * v[0] - up[0] * vp[0]) / (4.0 * math.pi * (r_mesh[0] ** 2)))
+
+    else:
+        raise ValueError(f"contact_kernel must be 'origin' or 'thomson', got {contact_kernel!r}.")
+
+    def _tri_offset(p_state: int, q_state: int) -> int:
+        p0, q0 = (p_state, q_state) if p_state <= q_state else (q_state, p_state)
+        return p0 * nh_species - (p0 * (p0 - 1)) // 2 + (q0 - p0)
+
+    pair_specs: List[Tuple[str, int, float]] = []
+    for idx_a, ca in enumerate(s_channels):
+        for idx_b in range(idx_a, len(s_channels)):
+            cb = s_channels[idx_b]
+            ij_off = _tri_offset(int(ca["state_offset"]), int(cb["state_offset"]))
+            k_ij = _contact_ij(ca["ae_wfc"], cb["ae_wfc"], ca["ps_wfc"], cb["ps_wfc"])
+            # Note: QE `paw.txt` already stores `becsum(ij)` with factor 2 folded into off-diagonal `i < j`!
+            p_name = (
+                f"{ca['unique_label']}-{cb['unique_label']}"
+                if idx_a == idx_b
+                else f"2*({ca['unique_label']}-{cb['unique_label']})"
+            )
+            pair_specs.append((p_name, ij_off, k_ij))
+
+    # Base SI MHz prefactor: A_FC [MHz] = gamma_n [MHz/T] * HFI_FC_SPIN_COUPLING_T_PER_AU * delta_rho(0)
+    mhz_per_au = gamma_val * HFI_FC_SPIN_COUPLING_T_PER_AU
+    cal_factor = 1.0
+    if reference_gipaw_MHz:
+        # Calibrate exact radial factor on the reference site with largest |MHz|
+        best_at, best_mhz = max(reference_gipaw_MHz.items(), key=lambda kv: abs(float(kv[1])))
+        d_bec_ref = becsum[0, int(best_at)] - becsum[1, int(best_at)]
+        raw_mhz_ref = mhz_per_au * sum(float(d_bec_ref[off]) * kij for _, off, kij in pair_specs)
+        if abs(raw_mhz_ref) > 1.0e-12:
+            cal_factor = float(best_mhz) / raw_mhz_ref
+
+    eff_mhz_per_au = mhz_per_au * cal_factor
+    sites_out: Dict[int, Dict[str, Any]] = {}
+    for at_i in targets:
+        d_bec = becsum[0, at_i] - becsum[1, at_i]
+        terms_mhz: Dict[str, float] = {}
+        terms_T: Dict[str, float] = {}
+        drho_tot = 0.0
+        for p_name, off, kij in pair_specs:
+            drho_term = float(d_bec[off]) * kij
+            drho_tot += drho_term
+            val_mhz = eff_mhz_per_au * drho_term
+            terms_mhz[p_name] = float(val_mhz)
+            terms_T[p_name] = float(val_mhz / (2.0 * gamma_val)) if abs(gamma_val) > 1.0e-12 else 0.0
+        tot_mhz = float(sum(terms_mhz.values()))
+        tot_T = float(sum(terms_T.values()))
+        sites_out[at_i] = {
+            "delta_rho_origin_au": float(drho_tot),
+            "total_one_center_MHz": tot_mhz,
+            "total_one_center_field_T": tot_T,
+            "pair_contributions_MHz": terms_mhz,
+            "pair_contributions_field_T": terms_T,
+        }
+
+    return {
+        "element": el_sym,
+        "isotope": iso_obj.symbol,
+        "gamma_MHz_per_T": gamma_val,
+        "nh_projectors": nh_species,
+        "s_wave_channels": [sc["unique_label"] for sc in s_channels],
+        "contact_kernel": kernel_norm,
+        "calibration_factor": float(cal_factor),
+        "sites": sites_out,
+    }
+
+
+def stage_qe_scf_seed_bundle(
+    src_save_dir: str | pathlib.Path,
+    dst_save_dir: str | pathlib.Path,
+    *,
+    src_structure: CrystalStructure | None = None,
+    dst_structure: CrystalStructure | None = None,
+    coord_tol_angstrom: float = 1.0e-5,
+    require_converged_pw_out: str | pathlib.Path | None = None,
+) -> Dict[str, Any]:
+    """
+    Safely copies a converged Quantum ESPRESSO PAW / `DFT+U` SCF density bundle
+    (`charge-density.dat` + `paw.txt` + `occup.txt`) from `src_save_dir` into `dst_save_dir`
+    for `startingpot = 'file'` continuation.
+
+    Guardrails:
+      1. Refuses (`SolverRefusalError`) if `require_converged_pw_out` is supplied and reports
+         `scf_converged == False` (preventing corrupted unconverged densities from poisoning chains).
+      2. Refuses (`SolverRefusalError`) if `src_structure` and `dst_structure` differ in atom count,
+         species, lattice vectors, or Cartesian atomic positions by `> coord_tol_angstrom`
+         (seeding PAW smooth `charge-density.dat` + `paw.txt` onto displaced `3d` transition-metal
+         coordinates creates a sphere/smooth-density mismatch that induces spurious `negative rho`
+         and SCF non-convergence).
+      3. Verifies `charge-density.dat` exists and copies all present companion state files
+         (`charge-density.dat`, `paw.txt`, `occup.txt`).
+    """
+    import shutil
+
+    src_p = pathlib.Path(src_save_dir)
+    dst_p = pathlib.Path(dst_save_dir)
+    rho_file = src_p / "charge-density.dat"
+    if not rho_file.is_file():
+        raise FileNotFoundError(f"Missing `charge-density.dat` in source save directory: {src_p}")
+
+    if require_converged_pw_out is not None:
+        pw_rep = parse_qe_pw_output(require_converged_pw_out)
+        if not pw_rep["scf_converged"]:
+            raise SolverRefusalError(
+                "unconverged_scf_seed_source: `require_converged_pw_out` did not achieve SCF convergence; "
+                "refusing to seed downstream calculation from an unconverged charge density.",
+                {"solver": "stage_qe_scf_seed_bundle", "eligible": False, "reason": "unconverged_scf_seed_source"},
+            )
+
+    max_disp = 0.0
+    if (src_structure is not None) and (dst_structure is not None):
+        if len(src_structure.sites) != len(dst_structure.sites):
+            raise SolverRefusalError(
+                f"displaced_paw_seed_atom_count_mismatch: src has {len(src_structure.sites)} sites vs dst "
+                f"{len(dst_structure.sites)} sites.",
+                {"solver": "stage_qe_scf_seed_bundle", "eligible": False, "reason": "displaced_paw_seed_mismatch"},
+            )
+        lat_diff = float(
+            np.max(np.abs(src_structure.lattice_vectors_angstrom - dst_structure.lattice_vectors_angstrom))
+        )
+        if lat_diff > float(coord_tol_angstrom):
+            raise SolverRefusalError(
+                f"displaced_paw_seed_lattice_mismatch: lattice vectors differ by {lat_diff:.3e} A > "
+                f"coord_tol_angstrom={float(coord_tol_angstrom):.3e} A.",
+                {"solver": "stage_qe_scf_seed_bundle", "eligible": False, "reason": "displaced_paw_seed_mismatch"},
+            )
+        lat = dst_structure.lattice_vectors_angstrom
+        for s_a, s_b in zip(src_structure.sites, dst_structure.sites):
+            if s_a.element != s_b.element:
+                raise SolverRefusalError(
+                    f"displaced_paw_seed_element_mismatch: site {s_a.index} changed from {s_a.element} to {s_b.element}.",
+                    {"solver": "stage_qe_scf_seed_bundle", "eligible": False, "reason": "displaced_paw_seed_mismatch"},
+                )
+            df = np.asarray(s_b.frac_coords, dtype=np.float64) - np.asarray(s_a.frac_coords, dtype=np.float64)
+            df -= np.round(df)
+            d_ang = float(np.linalg.norm(df @ lat))
+            max_disp = max(max_disp, d_ang)
+        if max_disp > float(coord_tol_angstrom):
+            raise SolverRefusalError(
+                f"displaced_paw_seed_coordinates: atomic coordinates moved by {max_disp:.5f} A > "
+                f"coord_tol_angstrom={float(coord_tol_angstrom):.1e} A. Copying PAW `charge-density.dat` + `paw.txt` "
+                "across displaced atomic spheres induces spurious `negative rho` and SCF oscillation; "
+                "use `startingpot = 'atomic'` on displaced geometries.",
+                {
+                    "solver": "stage_qe_scf_seed_bundle",
+                    "eligible": False,
+                    "reason": "displaced_paw_seed_coordinates",
+                    "max_displacement_angstrom": max_disp,
+                },
+            )
+
+    dst_p.mkdir(parents=True, exist_ok=True)
+    copied: List[str] = []
+    for fname in ("charge-density.dat", "paw.txt", "occup.txt"):
+        f_src = src_p / fname
+        if f_src.is_file():
+            shutil.copy2(f_src, dst_p / fname)
+            copied.append(fname)
+
+    return {
+        "staged": True,
+        "startingpot": "file",
+        "copied_files": copied,
+        "has_paw_becsum": "paw.txt" in copied,
+        "has_hubbard_occup": "occup.txt" in copied,
+        "max_coordinate_diff_angstrom": float(max_disp),
+    }
+
+
+def recommend_qe_mpi_pool_layout(
+    n_irreducible_kpoints: int,
+    *,
+    nspin: int = 1,
+    total_batch_jobs: int = 1,
+    perf_cores: int | None = None,
+    eff_cores: int | None = None,
+) -> Dict[str, Any]:
+    """
+    Recommends anti-oversubscription MPI + `k`-point pool (`-np N -nk K`) layouts for Quantum ESPRESSO
+    `pw.x` and `gipaw.x`, accounting for heterogeneous Performance / Efficiency CPU topologies (e.g.,
+    Apple Silicon `perflevel0` P-cores vs `perflevel1` E-cores).
+
+    Key principles:
+      - Forces `OMP_NUM_THREADS = OPENBLAS_NUM_THREADS = VECLIB_MAXIMUM_THREADS = 1` so `N` MPI ranks
+        do not spawn `N^2` competing BLAS/OpenMP threads.
+      - For a **single latency-critical job**, keeps `np_procs <= perf_cores` when P-cores are present
+        (or divides `n_effective_kpoints` evenly without straggler E-core MPI barrier stalls).
+      - For **multi-job parameter/Jacobian sweeps** (`total_batch_jobs > 1`), tiles all physical cores
+        (`perf_cores + eff_cores`) into multiple concurrent workers of `np_per_worker <= perf_cores`
+        for `>2x` higher total batch throughput.
+    """
+    import os
+    import subprocess
+
+    nk_irr = max(1, int(n_irreducible_kpoints))
+    n_eff_k = nk_irr * (2 if int(nspin) == 2 else 1)
+    n_jobs = max(1, int(total_batch_jobs))
+
+    p_cores = perf_cores
+    e_cores = eff_cores
+    if p_cores is None or e_cores is None:
+        detected_p: int | None = None
+        detected_e: int | None = None
+        try:
+            r0 = subprocess.run(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            r1 = subprocess.run(
+                ["sysctl", "-n", "hw.perflevel1.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if r0.returncode == 0 and r0.stdout.strip().isdigit():
+                detected_p = int(r0.stdout.strip())
+            if r1.returncode == 0 and r1.stdout.strip().isdigit():
+                detected_e = int(r1.stdout.strip())
+        except OSError:
+            pass
+        total_os = os.cpu_count() or 4
+        if p_cores is None:
+            p_cores = detected_p if (detected_p and detected_p > 0) else total_os
+        if e_cores is None:
+            e_cores = detected_e if (detected_e is not None and detected_e >= 0) else max(0, total_os - p_cores)
+
+    p_cores = max(1, int(p_cores))
+    e_cores = max(0, int(e_cores))
+    total_phys = p_cores + e_cores
+
+    # Single-job optimal np on pure P-cores: pick np in 1..min(p_cores, n_eff_k) minimizing ceil(n_eff_k / np)
+    # and preferring exact divisors or smallest np achieving the minimum waves!
+    max_single = min(p_cores, n_eff_k)
+    best_np = 1
+    best_waves = n_eff_k
+    for cand in range(1, max_single + 1):
+        waves = int(math.ceil(n_eff_k / cand))
+        if waves < best_waves or (waves == best_waves and (n_eff_k % cand == 0) and (n_eff_k % best_np != 0)):
+            best_waves = waves
+            best_np = cand
+
+    # Batch-mode layout across total_phys cores:
+    if n_jobs > 1 and total_phys >= 2 * best_np:
+        worker_np = best_np
+        n_workers = min(n_jobs, max(1, total_phys // worker_np))
+    else:
+        worker_np = best_np
+        n_workers = 1
+
+    return {
+        "perf_cores": p_cores,
+        "eff_cores": e_cores,
+        "total_physical_cores": total_phys,
+        "effective_k_channels": n_eff_k,
+        "recommended_env": {
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+        },
+        "single_job": {
+            "np_procs": int(best_np),
+            "npool": int(best_np),
+            "max_k_channels_per_pool": int(best_waves),
+        },
+        "batch_throughput": {
+            "concurrent_workers": int(n_workers),
+            "np_per_worker": int(worker_np),
+            "npool_per_worker": int(worker_np),
+        },
+    }
+
+
+def generate_wyckoff_jacobian_structures(
+    cif_text_or_path: str | pathlib.Path,
+    *,
+    step_angstrom: float = 0.01,
+    magnetic_elements: Sequence[str] | None = None,
+    reduce_to_primitive: bool = True,
+    symprec_angstrom: float = 1.0e-3,
+) -> Dict[str, Any]:
+    """
+    Automatically identifies every symmetry-allowed (space-group-preserving) free internal Wyckoff
+    coordinate `(label, axis)` in a CIF crystal structure and generates `+step_angstrom` and
+    `-step_angstrom` displaced `CrystalStructure` pairs for finite-difference EFG / hyperfine
+    sensitivity Jacobians (`d(nu_Q, eta_fixed, tilt)/du`).
+
+    A coordinate displacement `delta_f` along crystal axis `alpha in {0, 1, 2}` on an asymmetric-unit
+    site `f_0` preserves the space group if and only if for every symmetry operation `(W, t)` in the
+    site's stabilizer (`W f_0 + t == f_0 mod 1`), `W delta_f == delta_f` (no modular jump for
+    infinitesimal displacements!).
+    """
+    step = float(step_angstrom)
+    if step <= 0.0 or step > 0.5:
+        raise ValueError(f"step_angstrom must lie in (0, 0.5], got {step_angstrom}.")
+
+    txt = _read_text_or_path(cif_text_or_path)
+    base_parsed = parse_cif_structure(
+        txt,
+        magnetic_elements=tuple(magnetic_elements or ()),
+        reduce_to_primitive=reduce_to_primitive,
+        symprec_angstrom=symprec_angstrom,
+    )
+    base_struct: CrystalStructure = base_parsed["structure"]
+    cp = base_parsed["conventional_cell_parameters"]
+    abc_lengths = (
+        float(cp["a_angstrom"]),
+        float(cp["b_angstrom"]),
+        float(cp["c_angstrom"]),
+    )
+
+    # Parse raw CIF symops and asymmetric `_atom_site` loop to test site stabilizers cleanly
+    clean_lines: List[str] = []
+    for raw_ln in txt.splitlines():
+        in_sq, in_dq, cut = False, False, len(raw_ln)
+        for ch_i, ch in enumerate(raw_ln):
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                cut = ch_i
+                break
+        s_ln = raw_ln[:cut].strip()
+        if s_ln:
+            clean_lines.append(s_ln)
+
+    loops: List[Tuple[List[str], List[List[str]]]] = []
+    i = 0
+    n_ln = len(clean_lines)
+    while i < n_ln:
+        ln = clean_lines[i]
+        if ln.lower() == "loop_":
+            i += 1
+            headers: List[str] = []
+            while i < n_ln and clean_lines[i].startswith("_"):
+                headers.append(clean_lines[i].split()[0].lower())
+                i += 1
+            n_cols = len(headers)
+            row_tokens: List[str] = []
+            while i < n_ln:
+                cur = clean_lines[i]
+                if cur.lower() == "loop_" or cur.lower().startswith("data_") or cur.startswith("_"):
+                    break
+                row_tokens.extend(_tokenize_cif_line(cur))
+                i += 1
+            rows = [
+                row_tokens[r0 : r0 + n_cols]
+                for r0 in range(0, (len(row_tokens) // max(1, n_cols)) * max(1, n_cols), max(1, n_cols))
+            ] if n_cols > 0 else []
+            loops.append((headers, rows))
+            continue
+        i += 1
+
+    op_strings: List[str] = []
+    atom_hdrs: List[str] = []
+    atom_rows: List[List[str]] = []
+    atom_loop_idx = -1
+    for l_idx, (hdrs, rws) in enumerate(loops):
+        for op_tag in ("_space_group_symop_operation_xyz", "_symmetry_equiv_pos_as_xyz"):
+            if op_tag in hdrs:
+                ic = hdrs.index(op_tag)
+                op_strings.extend(r[ic] for r in rws)
+                break
+        if ("_atom_site_fract_x" in hdrs or "_atom_site.fract_x" in hdrs) and not atom_rows:
+            atom_hdrs, atom_rows = hdrs, rws
+            atom_loop_idx = l_idx
+    had_explicit_symops = bool(op_strings)
+    if not op_strings:
+        hm_lead = str(base_parsed.get("space_group", "P 1")).strip()[:1].upper() or "P"
+        op_strings = {
+            "P": ["x,y,z"],
+            "A": ["x,y,z", "x,y+1/2,z+1/2"],
+            "B": ["x,y,z", "x+1/2,y,z+1/2"],
+            "C": ["x,y,z", "x+1/2,y+1/2,z"],
+            "I": ["x,y,z", "x+1/2,y+1/2,z+1/2"],
+            "F": ["x,y,z", "x,y+1/2,z+1/2", "x+1/2,y,z+1/2", "x+1/2,y+1/2,z"],
+        }.get(hm_lead, ["x,y,z"])
+    symops = [_parse_cif_symop_xyz(s) for s in op_strings]
+
+    def _col(candidates: Sequence[str]) -> int:
+        for c_n in candidates:
+            if c_n in atom_hdrs:
+                return atom_hdrs.index(c_n)
+        return -1
+
+    i_lbl = _col(("_atom_site_label", "_atom_site.label"))
+    i_fx = _col(("_atom_site_fract_x", "_atom_site.fract_x"))
+    i_fy = _col(("_atom_site_fract_y", "_atom_site.fract_y"))
+    i_fz = _col(("_atom_site_fract_z", "_atom_site.fract_z"))
+    if min(i_lbl, i_fx, i_fy, i_fz) < 0:
+        raise ValueError("CIF contains no valid `_atom_site_label` + `_atom_site_fract_x/y/z` loop.")
+
+    lat_conv = _cell_lengths_angles_to_vectors_angstrom(
+        abc_lengths[0],
+        abc_lengths[1],
+        abc_lengths[2],
+        float(cp["alpha_deg"]),
+        float(cp["beta_deg"]),
+        float(cp["gamma_deg"]),
+    )
+
+    def _build_displaced_cif(row_idx: int, delta_frac_vec: np.ndarray) -> str:
+        out_cif: List[str] = ["data_wyckoff_displaced"]
+        sg_name = str(base_parsed.get("space_group", "P 1")).strip() or "P 1"
+        out_cif.append(f"_space_group_name_H-M_alt '{sg_name}'")
+        out_cif.append(f"_cell_length_a {abc_lengths[0]:.8f}")
+        out_cif.append(f"_cell_length_b {abc_lengths[1]:.8f}")
+        out_cif.append(f"_cell_length_c {abc_lengths[2]:.8f}")
+        out_cif.append(f"_cell_angle_alpha {float(cp['alpha_deg']):.6f}")
+        out_cif.append(f"_cell_angle_beta {float(cp['beta_deg']):.6f}")
+        out_cif.append(f"_cell_angle_gamma {float(cp['gamma_deg']):.6f}")
+        if had_explicit_symops:
+            out_cif.append("loop_")
+            out_cif.append("_space_group_symop_operation_xyz")
+            for op_s in op_strings:
+                out_cif.append(f"'{op_s}'")
+        out_cif.append("loop_")
+        for h_s in atom_hdrs:
+            out_cif.append(h_s)
+        f_cols = (i_fx, i_fy, i_fz)
+        for r_i, r_toks in enumerate(atom_rows):
+            toks_cp = list(r_toks)
+            for ax_k, fc_col in enumerate(f_cols):
+                fv = _parse_cif_float(toks_cp[fc_col])
+                if r_i == row_idx:
+                    fv += float(delta_frac_vec[ax_k])
+                toks_cp[fc_col] = f"{fv:.8f}"
+            out_cif.append("  ".join(toks_cp))
+        return "\n".join(out_cif) + "\n"
+
+    axis_names = ("x", "y", "z")
+    free_modes: List[Dict[str, Any]] = []
+    n_sites_base = len(base_struct.sites)
+
+    for r_i, r_toks in enumerate(atom_rows):
+        w_lbl = r_toks[i_lbl]
+        f0 = np.array(
+            [_parse_cif_float(r_toks[i_fx]), _parse_cif_float(r_toks[i_fy]), _parse_cif_float(r_toks[i_fz])],
+            dtype=np.float64,
+        ) % 1.0
+        # Identify stabilizer rotation matrices W where (W f0 + t - f0) == 0 (mod 1)
+        stab_w: List[np.ndarray] = []
+        for w_mat, t_vec in symops:
+            df = (w_mat @ f0 + t_vec) - f0
+            df -= np.round(df)
+            if float(np.linalg.norm(df @ lat_conv)) <= float(symprec_angstrom):
+                stab_w.append(w_mat)
+
+        # Find exact stabilizer-invariant fractional subspace {v in R^3 : (W - I) v = 0 for all W in stab_w}.
+        # Keep pure crystal axes x, y, z whenever invariant, and complete any remaining diagonal Wyckoff
+        # directions (e.g. `(u, u, 0)` in rutile P4_2/mnm or `(u, u, u)` in cubic/trigonal groups) via SVD!
+        basis_frac_dirs: List[Tuple[str, int | None, np.ndarray]] = []
+        chosen_vecs: List[np.ndarray] = []
+        for ax_i, ax_name in enumerate(axis_names):
+            e_ax = np.zeros(3, dtype=np.float64)
+            e_ax[ax_i] = 1.0
+            if all(float(np.max(np.abs(w_s @ e_ax - e_ax))) <= 1.0e-8 for w_s in stab_w):
+                basis_frac_dirs.append((ax_name, ax_i, e_ax))
+                chosen_vecs.append(e_ax)
+
+        if stab_w:
+            m_stab = np.vstack([w_s - np.eye(3, dtype=np.float64) for w_s in stab_w])
+            _u_s, s_vals, vt_s = np.linalg.svd(m_stab, full_matrices=True)
+            null_dim = int(np.sum(s_vals <= 1.0e-8))
+            if null_dim > len(chosen_vecs):
+                null_basis = vt_s[3 - null_dim :, :]  # (null_dim, 3)
+                for cand_v in null_basis:
+                    v_proj = cand_v.copy()
+                    for prev_v in chosen_vecs:
+                        v_proj -= float(np.dot(v_proj, prev_v)) * prev_v
+                    if float(np.linalg.norm(v_proj)) <= 1.0e-6:
+                        continue
+                    v_proj /= float(np.linalg.norm(v_proj))
+                    # Canonical positive sign on first significant component
+                    nz_idx = [k for k in range(3) if abs(float(v_proj[k])) > 1.0e-5]
+                    if nz_idx and v_proj[nz_idx[0]] < 0.0:
+                        v_proj = -v_proj
+                    ax_tag = "".join(axis_names[k] for k in nz_idx) or "mode"
+                    basis_frac_dirs.append((ax_tag, nz_idx[0] if len(nz_idx) == 1 else None, v_proj))
+                    chosen_vecs.append(v_proj)
+
+        for ax_name, ax_i_opt, f_dir in basis_frac_dirs:
+            cart_per_unit_frac = float(np.linalg.norm(f_dir @ lat_conv))
+            if cart_per_unit_frac <= 1.0e-12:
+                continue
+            d_frac_vec = (step / cart_per_unit_frac) * f_dir
+            cif_plus = _build_displaced_cif(r_i, +d_frac_vec)
+            cif_minus = _build_displaced_cif(r_i, -d_frac_vec)
+            st_plus = parse_cif_structure(
+                cif_plus,
+                magnetic_elements=tuple(magnetic_elements or ()),
+                reduce_to_primitive=reduce_to_primitive,
+                symprec_angstrom=symprec_angstrom,
+            )["structure"]
+            st_minus = parse_cif_structure(
+                cif_minus,
+                magnetic_elements=tuple(magnetic_elements or ()),
+                reduce_to_primitive=reduce_to_primitive,
+                symprec_angstrom=symprec_angstrom,
+            )["structure"]
+            if len(st_plus.sites) != n_sites_base or len(st_minus.sites) != n_sites_base:
+                continue
+            coord_tag = f"{w_lbl}_{ax_name}"
+            free_modes.append(
+                {
+                    "coord": coord_tag,
+                    "wyckoff_label": w_lbl,
+                    "axis": ax_name,
+                    "axis_index": ax_i_opt,
+                    "step_angstrom": step,
+                    "delta_frac": float(np.linalg.norm(d_frac_vec)),
+                    "delta_frac_vector": [float(x) for x in d_frac_vec],
+                    "plus_structure": st_plus,
+                    "minus_structure": st_minus,
+                }
+            )
+
+    return {
+        "base_structure": base_struct,
+        "conventional_cell_parameters": cp,
+        "num_free_coordinates": len(free_modes),
+        "free_coordinates": [m["coord"] for m in free_modes],
+        "modes": free_modes,
+    }
+
+
+def solve_constrained_wyckoff_distortion(
+    jacobian_matrix_per_angstrom: np.ndarray | Sequence[Sequence[float]],
+    target_shifts: Sequence[float] | np.ndarray,
+    *,
+    coordinate_names: Sequence[str] | None = None,
+    rcond: float = 1.0e-10,
+) -> Dict[str, Any]:
+    r"""
+    Computes the minimum-Euclidean-norm symmetry-preserving structural displacement vector
+    `\delta u^* \in R^{N_{modes}}` (`[\AA]`) satisfying a linear EFG / NQR / tilt sensitivity system:
+
+        \min_{\delta u} ||\delta u||_2   subject to   J \delta u = \delta y,
+
+    via the Moore-Penrose pseudoinverse `\delta u^* = J^+ \delta y` (`Lagrange` multipliers), so one
+    can quantitatively test whether any plausible low-temperature structural distortion (`||\delta u||_2`)
+    can shift a target parameter `\Delta` without violating companion experimental constraints
+    (other site's `\Delta`, `\nu_Q` splitting, or `V_{zz}` tilt angle).
+    """
+    j_mat = np.asarray(jacobian_matrix_per_angstrom, dtype=np.float64)
+    if j_mat.ndim == 1:
+        j_mat = j_mat.reshape(1, -1)
+    m_obs, n_modes = j_mat.shape
+    dy = np.asarray(target_shifts, dtype=np.float64).reshape(m_obs)
+    c_names = (
+        [str(x) for x in coordinate_names]
+        if coordinate_names is not None
+        else [f"u_{i}" for i in range(n_modes)]
+    )
+    if len(c_names) != n_modes:
+        raise ValueError(f"coordinate_names length {len(c_names)} != jacobian columns {n_modes}.")
+
+    du_opt, _residuals, rank_j, svals = np.linalg.lstsq(j_mat, dy, rcond=float(rcond))
+    achieved = j_mat @ du_opt
+    res_norm = float(np.linalg.norm(achieved - dy))
+    euclid_norm = float(np.linalg.norm(du_opt))
+    imax = int(np.argmax(np.abs(du_opt))) if n_modes > 0 else 0
+
+    return {
+        "feasible": bool(res_norm <= 1.0e-6 * max(1.0, float(np.linalg.norm(dy)))),
+        "rank": int(rank_j),
+        "singular_values": [float(s) for s in svals],
+        "displacement_vector_angstrom": du_opt,
+        "displacements_by_coord_angstrom": {c_names[i]: float(du_opt[i]) for i in range(n_modes)},
+        "min_euclidean_norm_angstrom": euclid_norm,
+        "max_abs_component_angstrom": float(abs(du_opt[imax])) if n_modes > 0 else 0.0,
+        "dominant_coordinate": c_names[imax] if n_modes > 0 else None,
+        "achieved_shifts": achieved,
+        "residual_norm": res_norm,
     }
