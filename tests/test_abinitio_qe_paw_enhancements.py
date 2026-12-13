@@ -121,9 +121,24 @@ class TestAbInitioQePawEnhancements(unittest.TestCase):
         ):
             self.assertTrue(hasattr(eq, sym), f"Missing top-level equipoise export: {sym}")
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            importlib.reload(rp)
+        # Execute the module source again under a private name. `importlib.reload` would redefine the
+        # classes of the live module, and objects created by later tests through names bound before the
+        # reload (`eq.RubyPairRegistry`) would then fail their `isinstance` checks.
+        import importlib.util
+        import sys
+
+        probe_name = "equipoise._ruby_pair_import_probe"
+        spec = importlib.util.spec_from_file_location(probe_name, rp.__file__)
+        probe = importlib.util.module_from_spec(spec)
+        sys.modules[probe_name] = probe
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                spec.loader.exec_module(probe)
+        finally:
+            sys.modules.pop(probe_name, None)
+        self.assertIsNot(probe.RubyPairSpec, rp.RubyPairSpec)
+        self.assertIs(eq.RubyPairRegistry, rp.RubyPairRegistry)
         runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
         self.assertEqual(len(runtime_warns), 0)
 
