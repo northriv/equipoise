@@ -157,10 +157,11 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
         )
 
     def test_stage5_pipeline_auto_purification_beyond_ftlm_p20_and_spin1_l10(self) -> None:
-        # 1. Verify FTLM refuses P = 20 (5x2 cylinder, dim = 2^20) whereas Stage 5 auto-dispatches Purification
-        spec_p20 = SpinModelSpec(
+        # 1. FTLM refuses P = 24 (6x2 cylinder, above its P <= 20 limit). Stage 5 still sends anything above
+        #    P = 18 to Purification, so the P = 20 (5x2 cylinder) pipeline below auto-dispatches Purification.
+        spec_p24 = SpinModelSpec(
             family="jkgamma_j3",
-            l1=5,
+            l1=6,
             l2=2,
             boundary="cylinder",
             K=-4.5,
@@ -169,7 +170,7 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
             metadata={"energy_unit": "meV"},
         )
         with self.assertRaises(ValueError):
-            run_ftlm_thermodynamics(spec_p20, [10.0], compute_susceptibility=False)
+            run_ftlm_thermodynamics(spec_p24, [10.0], compute_susceptibility=False)
 
         pipe_2d = run_downfolding_pipeline(
             [
@@ -215,8 +216,9 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
         self.assertLess(s_vals[1], s_vals[2])
         self.assertLessEqual(s_vals[2], R_GAS_J_PER_MOL_K * math.log(2.0) + 0.05)
 
-        # 2. d^8 Ni2+ Spin-1 chain of L = 10 (dim = 3^10 = 59,049 > FTLM Spin-1 L <= 9 ceiling):
+        # 2. d^8 Ni2+ Spin-1 chain of L = 10 (dim = 3^10 = 59,049 > Stage-5 Spin-1 FTLM threshold L <= 9):
         #    cross-check Stage-5 auto Purification vs explicit Stage-5 METTS + 19F NMR Knight shift!
+        #    FTLM itself now accepts L <= 11, so its refusal is checked at L = 12.
         base_ni_stages = [
             {
                 "stage": "single_ion",
@@ -242,7 +244,7 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
         ]
         with self.assertRaises(ValueError):
             run_ftlm_thermodynamics(
-                SpinModelSpec(family="spin1_haldane_chain", n_sites=10, boundary="open", J=1.0),
+                SpinModelSpec(family="spin1_haldane_chain", n_sites=12, boundary="open", J=1.0),
                 [10.0],
                 compute_susceptibility=False,
             )
