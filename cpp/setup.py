@@ -128,6 +128,7 @@ setup(
                 "kitaev_eigen.hpp",
                 "kondo_eigen.hpp",
                 "lattice_graph_camps_eigen.hpp",
+                "mps_dynamics_eigen.hpp",
                 "multilayer_hubbard_eigen.hpp",
                 "plateaus_eigen.hpp",
                 "spin1_eigen.hpp",

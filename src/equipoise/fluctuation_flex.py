@@ -471,6 +471,12 @@ class FlexResult:
         sig = np.einsum("...an,...ab,...bn->...n", np.conj(vec), self.sigma[n], vec)
         return 1.0 - np.imag(sig) / float(st.grid.omegas[n])
 
+    def real_frequency_arpes(self, **kwargs: Any) -> Any:
+        """Continues `FlexResult` to real-frequency ARPES `A(k, omega)`, DOS `N(omega)`, and optical conductivity."""
+        from .analytic_continuation import flex_real_frequency_arpes
+
+        return flex_real_frequency_arpes(self, **kwargs)
+
 
 def _bare_alpha(state: FlexState, kernel: InteractionKernel, mu0: float) -> Tuple[float, float, np.ndarray, np.ndarray]:
     g0 = _green(state, mu0, None)

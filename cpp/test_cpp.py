@@ -2290,6 +2290,56 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertLess(float(dyn.detailed_balance_max_rel_error), 1.0e-12)
         self.assertTrue(np.all(dyn.nmr_inv_t1_s_inv > 0.0))
 
+    def test_cpp20_zero_t_camps_chebyshev_and_tdvp2_dynamics(self):
+        from equipoise.lab import SpinModelSpec
+        from equipoise.mps_dynamics import (
+            compare_zero_t_dynamics_solvers,
+            run_zero_t_mps_dynamical_structure_factor,
+        )
+
+        spec = SpinModelSpec(
+            family="jkgamma_j3",
+            l1=2,
+            l2=2,
+            bc_x="periodic",
+            bc_y="periodic",
+            J=-0.25,
+            K=1.0,
+            Gamma=0.30,
+            B_cubic=(0.15, -0.10, 0.20),
+        )
+        qs = np.array([[0.0, 0.0], [np.pi, 0.0]], dtype=np.float64)
+        w_grid = np.linspace(-0.6, 5.0, 161, dtype=np.float64)
+        comp = compare_zero_t_dynamics_solvers(
+            spec,
+            q_vectors=qs,
+            omegas_meV=w_grid,
+            methods=("exact_lanczos_ed", "chebyshev_mps", "tdvp2"),
+            chi_gs=20,
+            chi_dyn=24,
+            n_cheb=80,
+            t_max_meV_inv=6.4,
+            dt_meV_inv=0.08,
+            eta_broadening_meV=0.30,
+            seed=42,
+            use_cpp=True,
+        )
+        self.assertEqual(comp["results"]["chebyshev_mps"].backend_used, "cpp20_kamestm")
+        self.assertEqual(comp["results"]["tdvp2"].backend_used, "cpp20_kamestm")
+        self.assertTrue(bool(comp["all_consistent"]), msg=str(comp["max_first_moment_diff_meV"]))
+
+        # Verify >18-qubit scalability (`3 x 4` = 24-spin honeycomb cylinder)
+        spec24 = SpinModelSpec(
+            family="kitaev_honeycomb", l1=4, l2=3, bc_x="open", bc_y="periodic", K=-1.0, B_cubic=(0.08, 0.08, 0.08)
+        )
+        r24 = run_zero_t_mps_dynamical_structure_factor(
+            spec24, q_vectors=qs, omegas_meV=w_grid, method="chebyshev_mps", gs_mode="camps_flux",
+            chi_gs=12, chi_dyn=14, n_cheb=40, gs_sweeps=4, gs_polish_sweeps=1, gs_trials=1, use_cpp=True,
+        )
+        self.assertEqual(r24.backend_used, "cpp20_kamestm")
+        self.assertEqual(r24.num_sites, 24)
+        self.assertGreater(r24.gs_num_clifford_gates, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

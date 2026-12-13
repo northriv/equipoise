@@ -1392,6 +1392,12 @@ class EDDMFTResult:
             "elapsed_s": round(self.elapsed_s, 4),
         }
 
+    def real_frequency_spectrum(self, **kwargs: Any) -> Any:
+        """Continues `EDDMFTResult` to smooth thermodynamic-limit `A_loc(omega)` via Dyson & direct continuation."""
+        from .analytic_continuation import dmft_real_frequency_spectrum
+
+        return dmft_real_frequency_spectrum(self, **kwargs)
+
 
 @dataclass
 class DMFTBathSensitivityAudit:

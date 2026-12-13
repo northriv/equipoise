@@ -1,0 +1,1591 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Zero-Temperature Large-Cluster (`N = 24-64`) MPS & Clifford-Augmented MPS (`CAMPS`) Dynamical
+Structure-Factor Engine (`equipoise.mps_dynamics`)
+=============================================================================================
+
+Computes the zero-temperature `3 x 3` dynamical spin / magnetic-moment structure-factor tensor
+`S_{ab}(q, omega; T = 0)` beyond the `P <= 18` Exact-Diagonalization wall across all Spin-1/2
+lattice families (`Kitaev`, `J-K-Gamma-J3`, `kagome_2d`, `triangular_2d`, `shastry_sutherland_2d`,
+`maple_leaf_2d`, `breathing_pyrochlore_3d`, `heisenberg_xyz_chain`, `CrystalSpinGraph`):
+
+  1. **Ground-State Clifford Frame Disentangling (`CAMPS`)**:
+     Finds `|Psi_0> = C_0 |Phi_0>` (`H_eff = C_0^dag H C_0`, exact rank-1 `PauliSumTable` with zero
+     MPO bond-dimension blowup) via 20-coset `Cl_2 / (Cl_1 x Cl_1)` + optional stabilizer flux
+     disentangling (`gs_mode in {"camps_flux", "camps", "flux_mps", "mps"}`), transforming all
+     single-site spin operators `tilde_O_{j, a} = C_0^dag O_{j, a} C_0` into single Pauli strings.
+
+  2. **Jackson-Damped Chebyshev-MPS Spectral Expansion** (`method="chebyshev_mps"`,
+     Holzner et al., Phys. Rev. B 83, 195115 (2011)):
+     - Pair-grouped Weyl 2-qubit eigenvalue upper bound `E_max(H) <= E_Weyl` guarantees
+       `||tilde_H||_infty <= 0.97 < 1` across the entire `2^P` Hilbert space (preventing Chebyshev
+       blowup while 2-3x tighter than `l_1` Pauli-weight bounds).
+     - Variational 2-site tangent projection of `|t_{n+1}> = 2 tilde_H |t_n> - |t_{n-1}>` with exact
+       least-squares scalar amplitude tracking, Jackson positive kernel reconstruction (zero Gibbs
+       ringing, exact sum rule `int d_omega S_{aa}(q, omega) = S_{aa}(q)`), and built-in Chebyshev
+       doubling audit (`mu_{2m} == 2 ||t_m||^2 - mu_0`).
+
+  3. **Symmetric 2-Site Real-Time Krylov TDVP** (`method="tdvp2"`,
+     Haegeman et al., Phys. Rev. B 94, 165116 (2016)):
+     - Evolves source-site excitations `|psi^{(r0, b)}(t)> = exp(-i (H_eff - E_0) t) delta tilde_O_{r0, b} |Phi_0>`
+       and Fourier-transforms `C_{j, r0}^{ab}(t)` to arbitrary 1D/2D/3D Brillouin-zone `q`-paths in
+       a single simulation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .camps import CliffordAugmentedMPS, PauliSumTable, build_stabilizer_disentangler
+from .ftlm import _resolve_spin_g_tensor
+from .jkgamma import JKGammaJ3Honeycomb, deduplicate_pauli_terms
+from .lab import GenericPauliSpinModel, SpinModelSpec, build_pauli_hamiltonian
+from .lattice_graph import CrystalSpinGraph
+from .plateaus import FrustratedSpin2DModel
+from .stm import _cpp, scoped_solver_run
+from .thermo_dynamics import _extract_lattice_geometry
+from .units import energy_to_mev
+
+
+__all__ = [
+    "ZeroTMPSDynamicsResult",
+    "jackson_chebyshev_kernel_weights",
+    "reconstruct_chebyshev_spectrum",
+    "run_zero_t_mps_dynamical_structure_factor",
+    "compare_zero_t_dynamics_solvers",
+]
+
+
+# ============================================================================
+# 1. Jackson Kernel Reconstruction & Result Container
+# ============================================================================
+
+
+def jackson_chebyshev_kernel_weights(n_moments: int) -> np.ndarray:
+    """
+    Returns strictly positive-definite Jackson damping factors `g_0 .. g_{N-1}` (`g_0 == 1`)
+    eliminating Gibbs oscillations while preserving exact 0th-moment sum rules.
+    """
+    n_tot = max(1, int(n_moments))
+    n = np.arange(n_tot, dtype=np.float64)
+    np1 = float(n_tot + 1)
+    ang = math.pi / np1
+    g = ((np1 - n) * np.cos(n * ang) + np.sin(n * ang) / math.tan(ang)) / np1
+    g[0] = 1.0
+    return g
+
+
+def reconstruct_chebyshev_spectrum(
+    moments_q_ab_n: np.ndarray,
+    omegas_meV: np.ndarray,
+    *,
+    a_scale_meV: float,
+    b_shift_meV: float,
+    use_jackson_kernel: bool = True,
+    project_psd: bool = True,
+) -> np.ndarray:
+    """
+    Reconstructs `S_{ab}(q, omega)` (`shape (N_q, 3, 3, N_w)`) from Chebyshev moments
+    `mu_n^{ab}(q) = <chi_{q, a} | T_n((H - E_0 - b_shift)/a_scale) | chi_{q, b}>` (`(N_q, 3, 3, N_cheb)`),
+    normalized so `int d_omega S_{ab}(q, omega) = mu_0^{ab}(q) = S_{ab}^{static}(q)`.
+    When `project_psd=True`, symmetrizes `(S + S^H)/2` and clips any sub-threshold negative `3 x 3`
+    eigenvalues induced by finite-`chi_dyn` MPS SVD truncation onto the positive-semidefinite cone.
+    """
+    mu = np.asarray(moments_q_ab_n, dtype=np.complex128)
+    n_q, _, _, n_mom = mu.shape
+    w = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    n_w = int(w.size)
+
+    g_w = jackson_chebyshev_kernel_weights(n_mom) if use_jackson_kernel else np.ones(n_mom, dtype=np.float64)
+    c_weights = g_w.copy()
+    if n_mom > 1:
+        c_weights[1:] *= 2.0
+
+    x = (w - float(b_shift_meV)) / float(a_scale_meV)
+    inside = np.abs(x) < (1.0 - 1.0e-9)
+    out = np.zeros((n_q, 3, 3, n_w), dtype=np.complex128)
+    if not np.any(inside):
+        return out
+
+    x_in = x[inside]
+    n_in = int(x_in.size)
+    t_polys = np.zeros((n_mom, n_in), dtype=np.float64)
+    t_polys[0] = 1.0
+    if n_mom > 1:
+        t_polys[1] = x_in
+        for n in range(1, n_mom - 1):
+            t_polys[n + 1] = 2.0 * x_in * t_polys[n] - t_polys[n - 1]
+
+    pref = 1.0 / (math.pi * float(a_scale_meV) * np.sqrt(np.maximum(1.0e-18, 1.0 - x_in * x_in)))
+    weighted_t = (c_weights[:, None] * t_polys) * pref[None, :]  # (N_mom, N_in)
+    raw_in = np.einsum("qabn,nw->qabw", mu, weighted_t)
+    # Enforce exact Hermiticity `S_{ab}(q, w) == conj(S_{ba}(q, w))` across `(a, b)`
+    herm_in = 0.5 * (raw_in + np.conj(np.swapaxes(raw_in, 1, 2)))
+    if project_psd:
+        # Vectorized `(N_q, N_in, 3, 3)` eigendecomposition projecting finite-chi truncation ripples onto PSD cone
+        mats = np.moveaxis(herm_in, -1, 1)  # (N_q, N_in, 3, 3)
+        ew, ev = np.linalg.eigh(mats)
+        if np.any(ew < 0.0):
+            ew_psd = np.maximum(0.0, ew)
+            mats_psd = np.einsum("qwai,qwi,qwbi->qwab", ev, ew_psd, np.conj(ev))
+            herm_in = np.moveaxis(mats_psd, 1, -1)
+    out[:, :, :, inside] = herm_in
+    return out
+
+
+@dataclass
+class ZeroTMPSDynamicsResult:
+    """Zero-temperature dynamical spin / magnetic-moment structure-factor tensor `S_{ab}(q, omega)`."""
+
+    method_used: str  # "chebyshev_mps", "tdvp2", or "exact_lanczos_ed"
+    gs_mode_used: str
+    backend_used: str
+    observable: str
+    num_sites: int
+    chi_gs: int
+    chi_dyn: int
+    ground_energy_meV: float
+    ground_energy_per_site_meV: float
+    gs_half_cut_entropy: float
+    gs_disentangle_moves: int
+    gs_num_clifford_gates: int
+    omegas_meV: np.ndarray  # (N_w,)
+    q_vectors: np.ndarray  # (N_q, D)
+    static_sq_tensor: np.ndarray  # (N_q, 3, 3) complex128 exact `<Phi_0 | O_{q,a} O_{q,b}^dag | Phi_0>`
+    static_sq_total: np.ndarray  # (N_q,) float64
+    sqw_tensor: np.ndarray  # (N_q, 3, 3, N_w) complex128 (`int dw S_{ab}(q, w) == static_sq_tensor`)
+    sqw_components: np.ndarray  # (N_q, 3, N_w) float64 diagonal `(S_xx, S_yy, S_zz)`
+    sqw_total: np.ndarray  # (N_q, N_w) float64 `S_xx + S_yy + S_zz`
+    integrated_spectral_weight: np.ndarray  # (N_q,) float64 `int dw S_tot(q, w)`
+    chebyshev_moments: np.ndarray | None = None  # (N_q, 3, 3, N_cheb)
+    times_meV_inv: np.ndarray | None = None  # (N_t,)
+    spacetime_correlator: np.ndarray | None = None  # (3, 3, N_src, N_t, P)
+    max_dyn_bond_entropy: float = 0.0
+    max_svd_truncation_weight: float = 0.0
+    audit: Dict[str, Any] = field(default_factory=dict)
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "method_used": self.method_used,
+            "gs_mode_used": self.gs_mode_used,
+            "backend_used": self.backend_used,
+            "observable": self.observable,
+            "num_sites": int(self.num_sites),
+            "chi_gs": int(self.chi_gs),
+            "chi_dyn": int(self.chi_dyn),
+            "ground_energy_meV": float(self.ground_energy_meV),
+            "ground_energy_per_site_meV": float(self.ground_energy_per_site_meV),
+            "gs_half_cut_entropy": float(self.gs_half_cut_entropy),
+            "gs_disentangle_moves": int(self.gs_disentangle_moves),
+            "max_dyn_bond_entropy": float(self.max_dyn_bond_entropy),
+            "max_svd_truncation_weight": float(self.max_svd_truncation_weight),
+            "audit": dict(self.audit),
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+# ============================================================================
+# 2. Model Extraction, Exact Static Sum-Rule & Pure-Python Fallback Helpers
+# ============================================================================
+
+
+def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
+    if isinstance(model, SpinModelSpec):
+        return model
+    if isinstance(model, CrystalSpinGraph):
+        return model.to_spec()
+    if isinstance(model, FrustratedSpin2DModel):
+        return SpinModelSpec(
+            family=model.family,
+            l1=model.l1,
+            l2=model.l2,
+            bc_x=model.bc_x,
+            bc_y=model.bc_y,
+            cluster_preset=model.cluster_preset,
+            J=model.J,
+            Jz=model.Jz,
+            J_prime=model.J_prime,
+            Jz_prime=model.Jz_prime,
+            Dm=model.Dm,
+            B_cubic=model.B_field,
+            vacancy_sites=model.vacancy_sites,
+            pinning_field=model.pinning_field,
+            pinning_sublattice=model.pinning_sublattice,
+        )
+    if isinstance(model, JKGammaJ3Honeycomb):
+        return SpinModelSpec(
+            family="jkgamma_j3",
+            l1=model.l1,
+            l2=model.l2,
+            bc_x=model.bc_x,
+            bc_y=model.bc_y,
+            J=model.J,
+            K=model.K,
+            Gamma=model.Gamma,
+            J3=model.J3,
+            B_cubic=tuple(float(x) for x in model.B_field),
+        )
+    if isinstance(model, Mapping):
+        return SpinModelSpec.from_dict(dict(model))
+    raise TypeError(f"Unsupported model type {type(model)!r} for zero-temperature MPS/CAMPS spin dynamics.")
+
+
+def _compute_weyl_upper_bound_py(h_tab: PauliSumTable, scale: float) -> float:
+    p = int(h_tab.num_qubits)
+    p1 = {
+        0: np.eye(2, dtype=np.complex128),
+        1: np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
+        2: np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+        3: np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
+    }
+    h1: Dict[int, np.ndarray] = {}
+    h2: Dict[Tuple[int, int], np.ndarray] = {}
+    bound = 0.0
+    sw_all = scale * h_tab.signed_weights()
+    for r in range(h_tab.num_terms):
+        sw = float(sw_all[r])
+        if abs(sw) <= 1.0e-16:
+            continue
+        act: List[Tuple[int, int]] = []
+        for q in range(p):
+            pc = int(h_tab.x_bits[r, q]) | (int(h_tab.z_bits[r, q]) << 1)
+            if pc != 0:
+                act.append((q, pc))
+        if len(act) == 0:
+            bound += sw
+        elif len(act) == 1:
+            q0, pc0 = act[0]
+            h1[q0] = h1.get(q0, np.zeros((2, 2), dtype=np.complex128)) + sw * p1[pc0]
+        elif len(act) == 2:
+            (q0, pc0), (q1, pc1) = act[0], act[1]
+            h2[(q0, q1)] = h2.get((q0, q1), np.zeros((4, 4), dtype=np.complex128)) + sw * np.kron(p1[pc0], p1[pc1])
+        else:
+            bound += abs(sw)
+    for m2 in h1.values():
+        bound += float(np.max(np.linalg.eigvalsh(0.5 * (m2 + m2.conj().T))))
+    for m4 in h2.values():
+        bound += float(np.max(np.linalg.eigvalsh(0.5 * (m4 + m4.conj().T))))
+    return bound
+
+
+def _build_pauli_site_coeffs(
+    sp: SpinModelSpec,
+    p: int,
+    observable: str,
+    g_tensor_override: np.ndarray | None,
+) -> np.ndarray:
+    """Returns `(3 * P, 3)` matrix where row `alpha * P + j` holds `(c_x, c_y, c_z)` of `O_{j, alpha}`."""
+    obs = str(observable).strip().lower()
+    if obs.startswith("mag"):
+        g_mat = _resolve_spin_g_tensor(sp, g_tensor_override, is_spin1=False)
+    elif obs in ("spin", "s"):
+        g_mat = np.eye(3, dtype=np.float64)
+    else:
+        raise ValueError(f"Unsupported observable {observable!r}; expected 'spin' or 'magnetic_moment'.")
+
+    out = np.zeros((3 * p, 3), dtype=np.float64)
+    vac_set = set(sp.vacancy_sites or ())
+    for alpha in range(3):
+        for j in range(p):
+            if j in vac_set:
+                continue
+            out[alpha * p + j, 0] = 0.5 * float(g_mat[alpha, 0])
+            out[alpha * p + j, 1] = 0.5 * float(g_mat[alpha, 1])
+            out[alpha * p + j, 2] = 0.5 * float(g_mat[alpha, 2])
+    return out
+
+
+def _evaluate_exact_static_sq_from_pauli_correlators(
+    p: int,
+    pauli_site_coeffs: np.ndarray,
+    q_phases: np.ndarray,  # (N_q, P) = exp(+i q . R_j) / sqrt(P)
+    measure_pauli_fn: Any,  # Callable[[PauliSumTable], np.ndarray] returning `<Psi_0 | term_r | Psi_0>`
+) -> np.ndarray:
+    """
+    Evaluates the exact ground-state static structure-factor matrix
+    `S_{ab}^{static}(q) = (1/P) sum_{j, r0} exp(-i q . (R_j - R_{r0})) <0 | delta O_{j, a} delta O_{r0, b} | 0>`
+    directly from `<0 | sigma_j^u sigma_{r0}^v | 0>` expectations on `|Psi_0>`, completely free of
+    `chi_dyn` excitation-compression truncation!
+    """
+    axes_ch = ("x", "y", "z")
+    # 1. Single-site expectations `<sigma_j^u>_0` (`3 * P` terms)
+    t1_terms: List[Tuple[float, List[Tuple[int, str]]]] = [
+        (1.0, [(j, axes_ch[u])]) for j in range(p) for u in range(3)
+    ]
+    exp1 = np.asarray(measure_pauli_fn(PauliSumTable.from_terms(p, t1_terms)), dtype=np.float64).reshape(p, 3)
+
+    # 2. Two-site distinct correlators `j < r0`: `<sigma_j^u sigma_{r0}^v>_0` (`9 * P * (P - 1) / 2` terms)
+    pair_keys: List[Tuple[int, int, int, int]] = []
+    t2_terms: List[Tuple[float, List[Tuple[int, str]]]] = []
+    for j in range(p):
+        for r0 in range(j + 1, p):
+            for u in range(3):
+                for v in range(3):
+                    pair_keys.append((j, r0, u, v))
+                    t2_terms.append((1.0, [(j, axes_ch[u]), (r0, axes_ch[v])]))
+
+    corr_pauli = np.zeros((p, 3, p, 3), dtype=np.complex128)
+    # On-site `j == r0`: `sigma^u sigma^v = delta_{uv} I + i eps_{uvw} sigma^w`
+    eps_levi = ((0, 1, 2, +1.0), (1, 2, 0, +1.0), (2, 0, 1, +1.0), (0, 2, 1, -1.0), (2, 1, 0, -1.0), (1, 0, 2, -1.0))
+    for j in range(p):
+        for u in range(3):
+            corr_pauli[j, u, j, u] = 1.0 - exp1[j, u] * exp1[j, u]
+        for u, v, w_ax, sgn in eps_levi:
+            corr_pauli[j, u, j, v] = 1j * sgn * exp1[j, w_ax] - exp1[j, u] * exp1[j, v]
+
+    if t2_terms:
+        exp2 = np.asarray(measure_pauli_fn(PauliSumTable.from_terms(p, t2_terms)), dtype=np.float64)
+        for idx, (j, r0, u, v) in enumerate(pair_keys):
+            c_conn = float(exp2[idx]) - exp1[j, u] * exp1[r0, v]
+            corr_pauli[j, u, r0, v] = c_conn
+            corr_pauli[r0, v, j, u] = c_conn
+
+    # Map `(j, u)` to physical `(alpha, j)` via `pauli_site_coeffs` (`(3, P, 3)`)
+    c_aj_u = pauli_site_coeffs.reshape(3, p, 3)
+    # `C_{a, j, b, r0} = sum_{u, v} c_{a, j, u} corr_pauli[j, u, r0, v] c_{b, r0, v}`
+    c_phys = np.einsum("aju,jurv,brv->ajbr", c_aj_u, corr_pauli, c_aj_u)  # (3, P, 3, P)
+    # `S_{ab}(q) = sum_{j, r0} conj(q_phases[iq, j]) * C_{a, j, b, r0} * q_phases[iq, r0]`
+    sq_static = np.einsum("qj,ajbr,qr->qab", np.conj(q_phases), c_phys, q_phases)
+    return sq_static
+
+
+def _exact_lanczos_zero_t_sqw(
+    h_tab: PauliSumTable,
+    scale_meV: float,
+    pauli_site_coeffs: np.ndarray,
+    q_vectors: np.ndarray,
+    q_phases: np.ndarray,
+    omegas_meV: np.ndarray,
+    *,
+    observable: str,
+    eta_meV: float,
+    n_krylov: int = 100,
+    seed: int = 42,
+) -> ZeroTMPSDynamicsResult:
+    """Matrix-free `2^P` Lanczos continued-fraction exact reference (`P <= 18`)."""
+    t0 = time.perf_counter()
+    p = int(h_tab.num_qubits)
+    if p > 18:
+        raise ValueError(f"exact_lanczos_ed zero-T dynamics requires P <= 18 spins (got P = {p}).")
+    dim = 1 << p
+    w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    n_q = int(q_phases.shape[0])
+    eta = max(1.0e-5, float(eta_meV))
+
+    def h_mv(v: np.ndarray) -> np.ndarray:
+        return scale_meV * h_tab.apply_to_statevector(v)
+
+    # 1. Ground state `(E_0, psi_0)`
+    if dim <= 512:
+        paulis = {
+            (0, 0): np.eye(2, dtype=np.complex128),
+            (1, 0): np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128),
+            (0, 1): np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128),
+            (1, 1): np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128),
+        }
+        hd = np.zeros((dim, dim), dtype=np.complex128)
+        sw = scale_meV * h_tab.signed_weights()
+        for r in range(h_tab.num_terms):
+            if abs(float(sw[r])) <= 1.0e-16:
+                continue
+            cur = np.array([[float(sw[r])]], dtype=np.complex128)
+            for q in range(p):
+                cur = np.kron(cur, paulis[(int(h_tab.x_bits[r, q]), int(h_tab.z_bits[r, q]))])
+            hd += cur
+        ew, ev = np.linalg.eigh(0.5 * (hd + hd.conj().T))
+        e0 = float(ew[0])
+        psi0 = ev[:, 0]
+    else:
+        rng = np.random.default_rng(int(seed))
+        m_gs = min(140, dim)
+        V_gs = np.zeros((m_gs, dim), dtype=np.complex128)
+        v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+        V_gs[0] = v0 / np.linalg.norm(v0)
+        al_g = np.zeros(m_gs)
+        be_g = np.zeros(m_gs)
+        k_g = m_gs
+        for j in range(m_gs):
+            w = h_mv(V_gs[j])
+            if j > 0:
+                w -= be_g[j - 1] * V_gs[j - 1]
+            aj = float(np.real(np.vdot(V_gs[j], w)))
+            al_g[j] = aj
+            w -= aj * V_gs[j]
+            if j > 0:
+                w -= (V_gs[: j + 1].conj() @ w) @ V_gs[: j + 1]
+            bj = float(np.linalg.norm(w))
+            if bj <= 1.0e-13 or j == m_gs - 1:
+                k_g = j + 1
+                break
+            be_g[j] = bj
+            V_gs[j + 1] = w / bj
+        tm = np.diag(al_g[:k_g])
+        if k_g > 1:
+            ib = np.arange(k_g - 1)
+            tm[ib, ib + 1] = be_g[: k_g - 1]
+            tm[ib + 1, ib] = be_g[: k_g - 1]
+        te, tv = np.linalg.eigh(tm)
+        e0 = float(te[0])
+        psi0 = tv[:, 0] @ V_gs[:k_g]
+        psi0 /= np.linalg.norm(psi0)
+
+    # Precompute `sigma_j^b |psi0>` and `<sigma_j^b>_0`
+    axes_ch = ("x", "y", "z")
+    sig_psi0: List[List[np.ndarray]] = []
+    sig_mean = np.zeros((p, 3), dtype=np.float64)
+    for j in range(p):
+        row_l: List[np.ndarray] = []
+        for b in range(3):
+            tab_jb = PauliSumTable.from_terms(p, [(1.0, [(j, axes_ch[b])])])
+            v_jb = tab_jb.apply_to_statevector(psi0)
+            row_l.append(v_jb)
+            sig_mean[j, b] = float(np.real(np.vdot(psi0, v_jb)))
+        sig_psi0.append(row_l)
+
+    static_sq = np.zeros((n_q, 3, 3), dtype=np.complex128)
+    sqw_ten = np.zeros((n_q, 3, 3, w_grid.size), dtype=np.complex128)
+
+    for iq in range(n_q):
+        chis: List[np.ndarray] = []
+        for alpha in range(3):
+            chi_a = np.zeros(dim, dtype=np.complex128)
+            for j in range(p):
+                ph_j = complex(q_phases[iq, j])
+                for b in range(3):
+                    cb = float(pauli_site_coeffs[alpha * p + j, b])
+                    if abs(cb) <= 1.0e-15:
+                        continue
+                    chi_a += (ph_j * cb) * (sig_psi0[j][b] - sig_mean[j, b] * psi0)
+            chis.append(chi_a)
+
+        for a in range(3):
+            for b in range(3):
+                static_sq[iq, a, b] = np.vdot(chis[a], chis[b])
+
+        for beta in range(3):
+            nb_sq = float(np.real(np.vdot(chis[beta], chis[beta])))
+            if nb_sq <= 1.0e-15:
+                continue
+            m_st = min(max(16, int(n_krylov)), dim)
+            V = np.zeros((m_st, dim), dtype=np.complex128)
+            V[0] = chis[beta] / math.sqrt(nb_sq)
+            al = np.zeros(m_st)
+            be = np.zeros(m_st)
+            k_u = m_st
+            for j in range(m_st):
+                w = h_mv(V[j])
+                if j > 0:
+                    w -= be[j - 1] * V[j - 1]
+                aj = float(np.real(np.vdot(V[j], w)))
+                al[j] = aj
+                w -= aj * V[j]
+                if j > 0:
+                    w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
+                bj = float(np.linalg.norm(w))
+                if bj <= 1.0e-13 or j == m_st - 1:
+                    k_u = j + 1
+                    break
+                be[j] = bj
+                V[j + 1] = w / bj
+            tm = np.diag(al[:k_u])
+            if k_u > 1:
+                ib = np.arange(k_u - 1)
+                tm[ib, ib + 1] = be[: k_u - 1]
+                tm[ib + 1, ib] = be[: k_u - 1]
+            te, tv = np.linalg.eigh(tm)
+            poles = te - e0
+            lor = (eta / math.pi) / (((w_grid[:, None] - poles[None, :]) ** 2) + eta * eta)  # (N_w, k_u)
+            ket_r = math.sqrt(nb_sq) * tv[0, :]  # `<ritz_m | chi_beta>`
+            for alpha in range(3):
+                # `<chi_alpha | ritz_m> = sum_j <chi_alpha | V_j> tv[j, m]`
+                ov_v = np.conj(chis[alpha]) @ V[:k_u].T  # `<chi_alpha | V_j>`
+                bra_l = ov_v @ tv  # `<chi_alpha | ritz_m>`
+                weights_ab = bra_l * ket_r
+                sqw_ten[iq, alpha, beta] = lor @ weights_ab
+
+    sqw_comp = np.stack([np.real(sqw_ten[:, a, a]) for a in range(3)], axis=1)
+    sqw_tot = np.sum(sqw_comp, axis=1)
+    st_tot = np.real(static_sq[:, 0, 0] + static_sq[:, 1, 1] + static_sq[:, 2, 2])
+    dw = np.gradient(w_grid)
+    int_w = np.sum(sqw_tot * dw[None, :], axis=1)
+
+    return ZeroTMPSDynamicsResult(
+        method_used="exact_lanczos_ed",
+        gs_mode_used="exact_ed",
+        backend_used="python_lanczos_ed",
+        observable=observable,
+        num_sites=p,
+        chi_gs=dim,
+        chi_dyn=dim,
+        ground_energy_meV=e0,
+        ground_energy_per_site_meV=e0 / float(p),
+        gs_half_cut_entropy=0.0,
+        gs_disentangle_moves=0,
+        gs_num_clifford_gates=0,
+        omegas_meV=w_grid.copy(),
+        q_vectors=np.asarray(q_vectors, dtype=np.float64).copy(),
+        static_sq_tensor=static_sq,
+        static_sq_total=st_tot,
+        sqw_tensor=sqw_ten,
+        sqw_components=sqw_comp,
+        sqw_total=sqw_tot,
+        integrated_spectral_weight=int_w,
+        audit={"eta_broadening_meV": eta, "exact_ed": True},
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+# Pure-NumPy MPS Chebyshev & TDVP2 fallback (for Pure-Python CI when `equipoise_cpp` is absent)
+def _mps_apply_pauli_row_py(tab: PauliSumTable, row: int, tensors: List[np.ndarray]) -> List[np.ndarray]:
+    p = int(tab.num_qubits)
+    out = [t.copy() for t in tensors]
+    for q in range(p):
+        xb = int(tab.x_bits[row, q])
+        zb = int(tab.z_bits[row, q])
+        if xb == 1 and zb == 0:
+            out[q] = out[q][:, [1, 0], :]
+        elif xb == 0 and zb == 1:
+            out[q][:, 1, :] *= -1.0
+        elif xb == 1 and zb == 1:
+            t_old = out[q].copy()
+            out[q][:, 0, :] = -1.0j * t_old[:, 1, :]
+            out[q][:, 1, :] = +1.0j * t_old[:, 0, :]
+    sw = (-1.0 if int(tab.signs[row]) else 1.0) * float(tab.weights[row])
+    out[0] *= sw
+    return out
+
+
+def _mps_inner_py(bra: List[np.ndarray], ket: List[np.ndarray]) -> complex:
+    ov = np.ones((1, 1), dtype=np.complex128)
+    for tb, tk in zip(bra, ket):
+        dbl, _, dbr = tb.shape
+        dkl, _, dkr = tk.shape
+        tmp = (ov @ tk.reshape(dkl, 2 * dkr)).reshape(dbl * 2, dkr)
+        ov = tb.conj().reshape(dbl * 2, dbr).T @ tmp
+    return complex(ov[0, 0])
+
+
+def _split_2site_unit_py(
+    th: np.ndarray,  # (dl, 2, 2, dr)
+    chi_max: int,
+    moving_right: bool,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float]:
+    dl, _, _, dr = th.shape
+    mat = th.reshape(2 * dl, 2 * dr)
+    rn = float(np.linalg.norm(mat))
+    if rn <= 1.0e-30:
+        a = np.zeros((dl, 2, 1), dtype=np.complex128)
+        b = np.zeros((1, 2, dr), dtype=np.complex128)
+        a[0, 0, 0] = 1.0
+        b[0, 0, 0] = 1.0
+        return a, b, 0.0, 0.0, 0.0
+    mat_n = mat / rn
+    try:
+        u, sv, vh = np.linalg.svd(mat_n, full_matrices=False)
+    except np.linalg.LinAlgError:
+        gram = mat_n @ mat_n.conj().T
+        ew, u = np.linalg.eigh(0.5 * (gram + gram.conj().T))
+        idx = np.argsort(ew)[::-1]
+        sv = np.sqrt(np.maximum(0.0, ew[idx]))
+        u = u[:, idx]
+        nz = np.where(sv > 1.0e-15, sv, 1.0)
+        vh = (u.conj().T @ mat_n) / nz[:, None]
+    tot_sq = max(1.0e-30, float(np.dot(sv, sv)))
+    keep = max(1, min(int(chi_max), int(np.sum(sv > 1.0e-13 * sv[0])), int(sv.size)))
+    sk = sv[:keep]
+    tr_w = max(0.0, 1.0 - float(np.dot(sk, sk)) / tot_sq)
+    sk_n = max(1.0e-30, float(np.linalg.norm(sk)))
+    sk_u = sk / sk_n
+    p2 = sk_u * sk_u
+    s_vn = float(-np.sum(p2[p2 > 1.0e-16] * np.log(p2[p2 > 1.0e-16])))
+    uk = u[:, :keep]
+    vhk = vh[:keep, :]
+    if moving_right:
+        ak = uk.reshape(dl, 2, keep)
+        bk1 = (sk_u[:, None] * vhk).reshape(keep, 2, dr)
+    else:
+        ak = (uk * sk_u[None, :]).reshape(dl, 2, keep)
+        bk1 = vhk.reshape(keep, 2, dr)
+    return ak, bk1, rn * sk_n, s_vn, tr_w
+
+
+def _make_rand_rc_mps_py(p: int, chi: int, rng: np.random.Generator) -> List[np.ndarray]:
+    bdims = [1] * (p + 1)
+    c = 1
+    for k in range(1, p):
+        c = min(chi, c * 2)
+        bdims[k] = c
+    c = 1
+    for k in range(p - 1, 0, -1):
+        c = min(chi, c * 2)
+        bdims[k] = min(bdims[k], c)
+    ts = [
+        rng.standard_normal((bdims[q], 2, bdims[q + 1])) + 1j * rng.standard_normal((bdims[q], 2, bdims[q + 1]))
+        for q in range(p)
+    ]
+    for q in range(p - 1, 0, -1):
+        dl, _, dr = ts[q].shape
+        u, sv, vh = np.linalg.svd(ts[q].reshape(dl, 2 * dr), full_matrices=False)
+        rk = max(1, int(sv.size))
+        ts[q] = vh[:rk, :].reshape(rk, 2, dr)
+        ts[q - 1] = np.tensordot(ts[q - 1], u[:, :rk] * sv[None, :rk], axes=([2], [0]))
+    n0 = max(1.0e-30, float(np.linalg.norm(ts[0])))
+    ts[0] /= n0
+    return ts
+
+
+def _fit_mps_lc_py(
+    coeffs: List[complex],
+    terms: List[List[np.ndarray]],
+    chi_max: int,
+    n_sweeps: int,
+    rng: np.random.Generator,
+) -> Tuple[List[np.ndarray], float]:
+    n_k = len(terms)
+    p = len(terms[0])
+    psi = _make_rand_rc_mps_py(p, max(4, chi_max), rng)
+
+    def _step_l(ol: np.ndarray, tb: np.ndarray, tk: np.ndarray) -> np.ndarray:
+        dbl, _, dbr = tb.shape
+        dkl, _, dkr = tk.shape
+        return tb.conj().reshape(dbl * 2, dbr).T @ (ol @ tk.reshape(dkl, 2 * dkr)).reshape(dbl * 2, dkr)
+
+    def _step_r(or_n: np.ndarray, tb: np.ndarray, tk: np.ndarray) -> np.ndarray:
+        dbl, _, dbr = tb.shape
+        dkl, _, dkr = tk.shape
+        # `out[ab, ak] = sum_{s, bb, bk} conj(tb[ab, s, bb]) * or_n[bb, bk] * tk[ak, s, bk]`
+        t1 = np.tensordot(tb.conj(), or_n, axes=([2], [0]))  # (dbl, 2, dkr)
+        return np.tensordot(t1, tk, axes=([1, 2], [1, 2]))  # (dbl, dkl)
+
+    ov_l = [[np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)] for _ in range(n_k)]
+    ov_r = [[np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)] for _ in range(n_k)]
+    for m in range(n_k):
+        for q in range(p - 1, 0, -1):
+            ov_r[m][q] = _step_r(ov_r[m][q + 1], psi[q], terms[m][q])
+
+    nu = 0.0
+    for _ in range(max(2, n_sweeps)):
+        for k in range(p - 1):
+            dl = psi[k].shape[0]
+            dr = psi[k + 1].shape[2]
+            rhs = np.zeros((dl, 2, 2, dr), dtype=np.complex128)
+            for m in range(n_k):
+                th_m = np.tensordot(terms[m][k], terms[m][k + 1], axes=([2], [0]))
+                p1 = np.tensordot(ov_l[m][k], th_m, axes=([1], [0]))
+                rhs += coeffs[m] * np.tensordot(p1, ov_r[m][k + 2], axes=([3], [1]))
+            ak, bk1, nu, _, _ = _split_2site_unit_py(rhs, chi_max, True)
+            if nu <= 1.0e-28:
+                return psi, 0.0
+            psi[k], psi[k + 1] = ak, bk1
+            for m in range(n_k):
+                ov_l[m][k + 1] = _step_l(ov_l[m][k], ak, terms[m][k])
+        for k in range(p - 2, -1, -1):
+            dl = psi[k].shape[0]
+            dr = psi[k + 1].shape[2]
+            rhs = np.zeros((dl, 2, 2, dr), dtype=np.complex128)
+            for m in range(n_k):
+                th_m = np.tensordot(terms[m][k], terms[m][k + 1], axes=([2], [0]))
+                p1 = np.tensordot(ov_l[m][k], th_m, axes=([1], [0]))
+                rhs += coeffs[m] * np.tensordot(p1, ov_r[m][k + 2], axes=([3], [1]))
+            ak, bk1, nu, _, _ = _split_2site_unit_py(rhs, chi_max, False)
+            if nu <= 1.0e-28:
+                return psi, 0.0
+            psi[k], psi[k + 1] = ak, bk1
+            for m in range(n_k):
+                ov_r[m][k + 1] = _step_r(ov_r[m][k + 2], bk1, terms[m][k + 1])
+    return psi, nu
+
+
+def _run_py_chebyshev_or_tdvp(
+    method_low: str,
+    h_tab_meV: PauliSumTable,
+    plaq_tab: PauliSumTable,
+    pauli_site_coeffs: np.ndarray,
+    q_phases: np.ndarray,
+    source_sites: Sequence[int],
+    chi_gs: int,
+    chi_dyn: int,
+    n_cheb: int,
+    dt_meV_inv: float,
+    n_steps: int,
+    gs_sweeps: int,
+    gs_polish_sweeps: int,
+    gs_mode_str: str,
+    energy_ceiling_override: float,
+    seed: int,
+) -> Dict[str, Any]:
+    """Pure-Python CAMPS + Chebyshev-MPS / TDVP2 fallback."""
+    from .camps import _PAULI_2Q_MATS, _PAULI_MATS
+
+    p = int(h_tab_meV.num_qubits)
+    e_weyl = _compute_weyl_upper_bound_py(h_tab_meV, 1.0)
+    e_weyl_lo = -_compute_weyl_upper_bound_py(h_tab_meV, -1.0)
+    use_flux = gs_mode_str in ("camps_flux", "flux_mps") and plaq_tab.num_terms > 0
+    camps_mode = "camps" if gs_mode_str in ("camps_flux", "camps") else "mps"
+
+    plaq_list: List[List[Tuple[int, str]]] = []
+    if use_flux:
+        axes_map = {(1, 0): "x", (0, 1): "z", (1, 1): "y"}
+        for r in range(plaq_tab.num_terms):
+            row_ops = []
+            for q in range(p):
+                key = (int(plaq_tab.x_bits[r, q]), int(plaq_tab.z_bits[r, q]))
+                if key in axes_map:
+                    row_ops.append((q, axes_map[key]))
+            if row_ops:
+                plaq_list.append(row_ops)
+
+    gen_mod = GenericPauliSpinModel(p, h_tab_meV, plaq_list, l1=p, l2=1)
+    solver = CliffordAugmentedMPS(
+        gen_mod, chi_max=max(2, chi_gs), mode=camps_mode, use_flux_init=use_flux, seed=seed
+    )
+    res_gs = solver.run(n_sweeps=max(2, gs_sweeps), polish_sweeps=max(1, gs_polish_sweeps), tol=1.0e-9)
+    e0 = float(res_gs["energy"])
+    phi0 = [t.copy() for t in solver.tensors]
+    h_eff = solver.h_eff.copy()
+    m_terms = int(h_eff.num_terms)
+    sw_h = h_eff.signed_weights()
+    p_codes = (h_eff.x_bits.astype(np.int32) | (h_eff.z_bits.astype(np.int32) << 1))  # (M, P)
+
+    axes_ch = ("x", "y", "z")
+    sp_terms = [(1.0, [(j, axes_ch[b])]) for j in range(p) for b in range(3)]
+    sp_eff = PauliSumTable.from_terms(p, sp_terms)
+    if solver.clifford_gates:
+        sp_eff.conjugate_gates_in_place(solver.clifford_gates, adjoint=True)
+    pauli_phi0 = [_mps_apply_pauli_row_py(sp_eff, r, phi0) for r in range(3 * p)]
+    sp_means = np.array([float(np.real(_mps_inner_py(phi0, pauli_phi0[r]))) for r in range(3 * p)], dtype=np.float64)
+    rng = np.random.default_rng(int(seed) + 17)
+
+    def _c_left_asym(lp: np.ndarray, tb: np.ndarray, tk: np.ndarray, q: int) -> np.ndarray:
+        # lp: (M, dl_b, dl_k) -> (M, dr_b, dr_k)
+        t_mid = np.einsum("mab,bsd->masd", lp, tk)  # (M, dl_b, 2, dr_k)
+        p_m = _PAULI_MATS[p_codes[:, q]]  # (M, 2, 2)
+        p_t = np.einsum("mts,masd->matd", p_m, t_mid)
+        return np.einsum("atc,matd->mcd", np.conj(tb), p_t)
+
+    def _c_right_asym(rn: np.ndarray, tb: np.ndarray, tk: np.ndarray, q: int) -> np.ndarray:
+        # rn: (M, dr_k, dr_b) -> (M, dl_k, dl_b) (ket_bond x bra_bond!)
+        t_mid = np.einsum("aks,msb->makb", tk, rn)  # (M, dl_k, 2, dr_b)
+        p_m = _PAULI_MATS[p_codes[:, q]]  # (M, 2, 2) `P_{t, k}`
+        p_t = np.einsum("mtk,makb->matb", p_m, t_mid)
+        return np.einsum("matb,ctb->mac", p_t, np.conj(tb))
+
+    if method_low == "chebyshev_mps":
+        has_ceil = math.isfinite(energy_ceiling_override) and (energy_ceiling_override > e0 + 0.1)
+        e_top = energy_ceiling_override if has_ceil else max(e0 + 0.5, e_weyl)
+        e_bot = min(e0, e_weyl_lo)
+        w_hi = max(1.0, e_top - e0)
+        w_lo = min(0.0, e_bot - e0)
+        b_shift = 0.5 * (w_hi + w_lo)
+        a_scale = 0.5 * (w_hi - w_lo) / 0.97
+        n_q = int(q_phases.shape[0])
+        n_mom = max(4, int(n_cheb))
+        moments = np.zeros((n_q, 3, 3, n_mom), dtype=np.complex128)
+        init_nsq = np.zeros((n_q, 3), dtype=np.float64)
+        max_s = 0.0
+        max_tr = 0.0
+        max_dbl = 0.0
+
+        def _cheb_step_py(
+            c_h: float, c_n: float, hat_n: List[np.ndarray], c_p: float, hat_p: List[np.ndarray] | None
+        ) -> Tuple[List[np.ndarray], float, float, float]:
+            psi = _make_rand_rc_mps_py(p, max(4, chi_dyn), rng)
+            lh = [np.ones((m_terms, 1, 1), dtype=np.complex128) for _ in range(p + 1)]
+            rh = [np.ones((m_terms, 1, 1), dtype=np.complex128) for _ in range(p + 1)]
+            oln = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+            orn = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+            olp = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+            orp = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+
+            def _sr(or_nx: np.ndarray, tb: np.ndarray, tk: np.ndarray) -> np.ndarray:
+                return np.tensordot(np.tensordot(tb.conj(), or_nx, axes=([2], [0])), tk, axes=([1, 2], [1, 2]))
+
+            def _sl(ol_pr: np.ndarray, tb: np.ndarray, tk: np.ndarray) -> np.ndarray:
+                dbl, _, dbr = tb.shape
+                dkl, _, dkr = tk.shape
+                return tb.conj().reshape(dbl * 2, dbr).T @ (ol_pr @ tk.reshape(dkl, 2 * dkr)).reshape(dbl * 2, dkr)
+
+            for q in range(p - 1, 0, -1):
+                rh[q] = _c_right_asym(rh[q + 1], psi[q], hat_n[q], q)
+                orn[q] = _sr(orn[q + 1], psi[q], hat_n[q])
+                if hat_p is not None:
+                    orp[q] = _sr(orp[q + 1], psi[q], hat_p[q])
+
+            nu_out = 0.0
+            ms_loc = 0.0
+            mt_loc = 0.0
+            for _ in range(2):
+                for moving_r, k_iter in ((True, range(p - 1)), (False, range(p - 2, -1, -1))):
+                    if not moving_r:
+                        ms_loc, mt_loc = 0.0, 0.0
+                    for k in k_iter:
+                        dl_b = psi[k].shape[0]
+                        dr_b = psi[k + 1].shape[2]
+                        th_n = np.tensordot(hat_n[k], hat_n[k + 1], axes=([2], [0]))  # (dl_k, 2, 2, dr_k)
+                        dl_k, _, _, dr_k = th_n.shape
+                        pc2 = (p_codes[:, k] << 2) | p_codes[:, k + 1]
+                        p2_m = _PAULI_2Q_MATS[pc2]  # (M, 4, 4)
+                        p_th = np.einsum("mst,atd->masd", p2_m, th_n.reshape(dl_k, 4, dr_k))  # (M, dl_k, 4, dr_k)
+                        pr_r = np.einsum("masd,mdr->masr", p_th, rh[k + 2])
+                        l_pr = np.einsum("m,mla,masr->lsr", c_h * sw_h, lh[k], pr_r)
+                        rhs = l_pr.reshape(dl_b, 2, 2, dr_b)
+                        rhs += c_n * np.tensordot(np.tensordot(oln[k], th_n, axes=([1], [0])), orn[k + 2], axes=([3], [1]))
+                        if hat_p is not None and abs(c_p) > 1.0e-30:
+                            th_p = np.tensordot(hat_p[k], hat_p[k + 1], axes=([2], [0]))
+                            rhs += c_p * np.tensordot(np.tensordot(olp[k], th_p, axes=([1], [0])), orp[k + 2], axes=([3], [1]))
+                        ak, bk1, nu_out, sv_b, tr_b = _split_2site_unit_py(rhs, chi_dyn, moving_r)
+                        if nu_out <= 1.0e-28:
+                            return psi, 0.0, 0.0, 0.0
+                        psi[k], psi[k + 1] = ak, bk1
+                        if moving_r:
+                            lh[k + 1] = _c_left_asym(lh[k], ak, hat_n[k], k)
+                            oln[k + 1] = _sl(oln[k], ak, hat_n[k])
+                            if hat_p is not None:
+                                olp[k + 1] = _sl(olp[k], ak, hat_p[k])
+                        else:
+                            ms_loc = max(ms_loc, sv_b)
+                            mt_loc = max(mt_loc, tr_b)
+                            rh[k + 1] = _c_right_asym(rh[k + 2], bk1, hat_n[k + 1], k + 1)
+                            orn[k + 1] = _sr(orn[k + 2], bk1, hat_n[k + 1])
+                            if hat_p is not None:
+                                orp[k + 1] = _sr(orp[k + 2], bk1, hat_p[k + 1])
+            return psi, nu_out, ms_loc, mt_loc
+
+        for iq in range(n_q):
+            hat_t0: List[List[np.ndarray]] = [[], [], []]
+            nu0 = [0.0, 0.0, 0.0]
+            for alpha in range(3):
+                lc_c: List[complex] = []
+                lc_t: List[List[np.ndarray]] = []
+                id_sh = 0.0j
+                for j in range(p):
+                    ph_j = complex(q_phases[iq, j])
+                    for b in range(3):
+                        cb = float(pauli_site_coeffs[alpha * p + j, b])
+                        if abs(cb) <= 1.0e-15:
+                            continue
+                        lc_c.append(ph_j * cb)
+                        lc_t.append(pauli_phi0[3 * j + b])
+                        id_sh -= ph_j * (cb * float(sp_means[3 * j + b]))
+                if abs(id_sh) > 1.0e-15:
+                    lc_c.append(id_sh)
+                    lc_t.append(phi0)
+                if lc_t:
+                    hat_t0[alpha], nu0[alpha] = _fit_mps_lc_py(lc_c, lc_t, max(4, chi_dyn), 3, rng)
+                    init_nsq[iq, alpha] = nu0[alpha] ** 2
+
+            for beta in range(3):
+                if nu0[beta] <= 1.0e-15:
+                    continue
+                for alpha in range(3):
+                    if nu0[alpha] > 1.0e-15:
+                        ov = 1.0 + 0.0j if alpha == beta else _mps_inner_py(hat_t0[alpha], hat_t0[beta])
+                        moments[iq, alpha, beta, 0] = (nu0[alpha] * nu0[beta]) * ov
+                nu_hist = [0.0] * n_mom
+                nu_hist[0] = nu0[beta]
+                hat_prev = hat_t0[beta]
+                nu_prev = nu0[beta]
+                hat_cur, nu_cur, s1, tr1 = _cheb_step_py(
+                    nu_prev / a_scale, -nu_prev * (e0 + b_shift) / a_scale, hat_prev, 0.0, None
+                )
+                max_s, max_tr = max(max_s, s1), max(max_tr, tr1)
+                nu_hist[1] = nu_cur
+                if nu_cur > 1.0e-28:
+                    for alpha in range(3):
+                        if nu0[alpha] > 1.0e-15:
+                            moments[iq, alpha, beta, 1] = (nu0[alpha] * nu_cur) * _mps_inner_py(hat_t0[alpha], hat_cur)
+                for n in range(1, n_mom - 1):
+                    if nu_cur <= 1.0e-28 and nu_prev <= 1.0e-28:
+                        break
+                    hat_nxt, nu_nxt, sn, trn = _cheb_step_py(
+                        2.0 * nu_cur / a_scale, -2.0 * nu_cur * (e0 + b_shift) / a_scale, hat_cur, -nu_prev, hat_prev
+                    )
+                    max_s, max_tr = max(max_s, sn), max(max_tr, trn)
+                    nu_hist[n + 1] = nu_nxt
+                    if nu_nxt > 1.0e-28:
+                        for alpha in range(3):
+                            if nu0[alpha] > 1.0e-15:
+                                moments[iq, alpha, beta, n + 1] = (nu0[alpha] * nu_nxt) * _mps_inner_py(
+                                    hat_t0[alpha], hat_nxt
+                                )
+                    if ((n + 1) & 1) == 0:
+                        mh = (n + 1) // 2
+                        mu0 = float(np.real(moments[iq, beta, beta, 0]))
+                        if mu0 > 1.0e-12:
+                            max_dbl = max(
+                                max_dbl,
+                                abs(float(np.real(moments[iq, beta, beta, n + 1])) - (2.0 * (nu_hist[mh] ** 2) - mu0)) / mu0,
+                            )
+                    hat_prev, nu_prev = hat_cur, nu_cur
+                    hat_cur, nu_cur = hat_nxt, nu_nxt
+
+        return {
+            "e0": e0,
+            "e_weyl_upper": e_weyl,
+            "a_scale": a_scale,
+            "b_shift": b_shift,
+            "gs_half_cut_entropy": float(res_gs["mps_half_cut_entropy"]),
+            "gs_disentangle_moves": int(res_gs["disentangle_moves"]),
+            "gs_num_clifford_gates": int(res_gs["num_clifford_gates"]),
+            "max_dyn_entropy": max_s,
+            "max_trunc_weight": max_tr,
+            "max_doubling_audit_error": max_dbl,
+            "init_fit_norm_sq": init_nsq,
+            "moments": moments,
+        }
+
+    # Pure-Python 2-site TDVP fallback
+    def _krylov_exp_py(mv_fn: Any, v0: np.ndarray, dt_s: float, m_k: int = 16) -> np.ndarray:
+        vf = v0.reshape(-1)
+        nrm = float(np.linalg.norm(vf))
+        if nrm <= 1.0e-30 or abs(dt_s) <= 1.0e-16:
+            return v0
+        dim = int(vf.size)
+        ms = min(m_k, dim)
+        V = np.zeros((ms, dim), dtype=np.complex128)
+        V[0] = vf / nrm
+        al = np.zeros(ms)
+        be = np.zeros(ms)
+        ku = ms
+        for j in range(ms):
+            w = mv_fn(V[j].reshape(v0.shape)).reshape(-1) - e0 * V[j]
+            if j > 0:
+                w -= be[j - 1] * V[j - 1]
+            aj = float(np.real(np.vdot(V[j], w)))
+            al[j] = aj
+            w -= aj * V[j]
+            if j > 0:
+                w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
+            bj = float(np.linalg.norm(w))
+            if bj <= 1.0e-13 or j == ms - 1:
+                ku = j + 1
+                break
+            be[j] = bj
+            V[j + 1] = w / bj
+        tm = np.diag(al[:ku])
+        if ku > 1:
+            ib = np.arange(ku - 1)
+            tm[ib, ib + 1] = be[: ku - 1]
+            tm[ib + 1, ib] = be[: ku - 1]
+        te, tv = np.linalg.eigh(tm)
+        ck = tv @ (np.exp(-1j * dt_s * te) * tv[0, :])
+        return (nrm * (ck @ V[:ku])).reshape(v0.shape)
+
+    site_means = np.zeros((3, p), dtype=np.float64)
+    for a in range(3):
+        for j in range(p):
+            site_means[a, j] = float(np.dot(pauli_site_coeffs[a * p + j], sp_means[3 * j : 3 * j + 3]))
+
+    n_src = len(source_sites)
+    corr = np.zeros((3, 3, n_src, n_steps + 1, p), dtype=np.complex128)
+    max_s = 0.0
+    max_tr = 0.0
+    hdt = 0.5 * float(dt_meV_inv)
+
+    for beta in range(3):
+        for si, r0 in enumerate(source_sites):
+            lc_c = []
+            lc_t = []
+            for b in range(3):
+                cb = float(pauli_site_coeffs[beta * p + r0, b])
+                if abs(cb) > 1.0e-15:
+                    lc_c.append(complex(cb))
+                    lc_t.append(pauli_phi0[3 * r0 + b])
+            if abs(site_means[beta, r0]) > 1.0e-15:
+                lc_c.append(complex(-site_means[beta, r0]))
+                lc_t.append(phi0)
+            if not lc_t:
+                continue
+            psi_t, nu0_t = _fit_mps_lc_py(lc_c, lc_t, max(4, chi_dyn), 3, rng)
+            if nu0_t <= 1.0e-15:
+                continue
+
+            for step in range(n_steps + 1):
+                if step > 0:
+                    le = [np.ones((m_terms, 1, 1), dtype=np.complex128) for _ in range(p + 1)]
+                    re = [np.ones((m_terms, 1, 1), dtype=np.complex128) for _ in range(p + 1)]
+                    for q in range(p - 1, 0, -1):
+                        re[q] = _c_right_asym(re[q + 1], psi_t[q], psi_t[q], q)
+
+                    for k in range(p - 1):
+                        th0 = np.tensordot(psi_t[k], psi_t[k + 1], axes=([2], [0]))
+                        dl, _, _, dr = th0.shape
+                        pc2 = (p_codes[:, k] << 2) | p_codes[:, k + 1]
+                        p2m = _PAULI_2Q_MATS[pc2]
+
+                        def _mv2(x_blk: np.ndarray, _le=le[k], _re=re[k + 2], _p2m=p2m, _dl=dl, _dr=dr) -> np.ndarray:
+                            pth = np.einsum("mst,atd->masd", _p2m, x_blk.reshape(_dl, 4, _dr))
+                            pr = np.einsum("masd,mdr->masr", pth, _re)
+                            return np.einsum("m,mla,masr->lsr", sw_h, _le, pr).reshape(_dl, 2, 2, _dr)
+
+                        th_ev = _krylov_exp_py(_mv2, th0, +hdt)
+                        ak, bk1, _, sv_b, tr_b = _split_2site_unit_py(th_ev, chi_dyn, True)
+                        max_s, max_tr = max(max_s, sv_b), max(max_tr, tr_b)
+                        psi_t[k], psi_t[k + 1] = ak, bk1
+                        le[k + 1] = _c_left_asym(le[k], ak, ak, k)
+                        if k < p - 2:
+                            pm1 = _PAULI_MATS[p_codes[:, k + 1]]
+
+                            def _mv1(x1: np.ndarray, _le1=le[k + 1], _re1=re[k + 2], _pm1=pm1) -> np.ndarray:
+                                px = np.einsum("mts,asd->matd", _pm1, x1)
+                                pr = np.einsum("matd,mdr->matr", px, _re1)
+                                return np.einsum("m,mla,matr->ltr", sw_h, _le1, pr)
+
+                            b_back = _krylov_exp_py(_mv1, psi_t[k + 1], -hdt)
+                            psi_t[k + 1] = b_back / max(1.0e-30, float(np.linalg.norm(b_back)))
+
+                    for k in range(p - 2, -1, -1):
+                        th0 = np.tensordot(psi_t[k], psi_t[k + 1], axes=([2], [0]))
+                        dl, _, _, dr = th0.shape
+                        pc2 = (p_codes[:, k] << 2) | p_codes[:, k + 1]
+                        p2m = _PAULI_2Q_MATS[pc2]
+
+                        def _mv2r(x_blk: np.ndarray, _le=le[k], _re=re[k + 2], _p2m=p2m, _dl=dl, _dr=dr) -> np.ndarray:
+                            pth = np.einsum("mst,atd->masd", _p2m, x_blk.reshape(_dl, 4, _dr))
+                            pr = np.einsum("masd,mdr->masr", pth, _re)
+                            return np.einsum("m,mla,masr->lsr", sw_h, _le, pr).reshape(_dl, 2, 2, _dr)
+
+                        th_ev = _krylov_exp_py(_mv2r, th0, +hdt)
+                        ak, bk1, _, sv_b, tr_b = _split_2site_unit_py(th_ev, chi_dyn, False)
+                        max_s, max_tr = max(max_s, sv_b), max(max_tr, tr_b)
+                        psi_t[k], psi_t[k + 1] = ak, bk1
+                        re[k + 1] = _c_right_asym(re[k + 2], bk1, bk1, k + 1)
+                        if k > 0:
+                            pm1 = _PAULI_MATS[p_codes[:, k]]
+
+                            def _mv1l(x1: np.ndarray, _le1=le[k], _re1=re[k + 1], _pm1=pm1) -> np.ndarray:
+                                px = np.einsum("mts,asd->matd", _pm1, x1)
+                                pr = np.einsum("matd,mdr->matr", px, _re1)
+                                return np.einsum("m,mla,matr->ltr", sw_h, _le1, pr)
+
+                            a_back = _krylov_exp_py(_mv1l, psi_t[k], -hdt)
+                            psi_t[k] = a_back / max(1.0e-30, float(np.linalg.norm(a_back)))
+
+                ov0 = _mps_inner_py(phi0, psi_t)
+                pov = np.array([_mps_inner_py(pauli_phi0[r], psi_t) for r in range(3 * p)], dtype=np.complex128)
+                for alpha in range(3):
+                    for j in range(p):
+                        val = -site_means[alpha, j] * ov0 + np.dot(pauli_site_coeffs[alpha * p + j], pov[3 * j : 3 * j + 3])
+                        corr[alpha, beta, si, step, j] = nu0_t * val
+
+    return {
+        "e0": e0,
+        "gs_half_cut_entropy": float(res_gs["mps_half_cut_entropy"]),
+        "gs_disentangle_moves": int(res_gs["disentangle_moves"]),
+        "gs_num_clifford_gates": int(res_gs["num_clifford_gates"]),
+        "max_dyn_entropy": max_s,
+        "max_trunc_weight": max_tr,
+        "correlator": corr,
+    }
+
+
+# ============================================================================
+# 3. Main Zero-Temperature MPS / CAMPS Dynamical Structure-Factor Entry Point
+# ============================================================================
+
+
+def run_zero_t_mps_dynamical_structure_factor(
+    model: SpinModelSpec | CrystalSpinGraph | FrustratedSpin2DModel | JKGammaJ3Honeycomb | Mapping[str, Any],
+    *,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    method: str = "chebyshev_mps",  # "chebyshev_mps", "tdvp2", or "exact_lanczos_ed"
+    gs_mode: str = "camps_flux",  # "camps_flux", "camps", "flux_mps", or "mps"
+    observable: str = "spin",  # "spin" or "magnetic_moment"
+    chi_gs: int = 24,
+    chi_dyn: int = 32,
+    n_cheb: int = 120,
+    n_fit_sweeps: int = 2,
+    t_max_meV_inv: float = 10.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float | None = None,
+    tdvp_window: str = "gaussian",  # "gaussian" or "lorentzian"
+    source_sites: Sequence[int] | str = "auto",
+    gs_sweeps: int = 10,
+    gs_polish_sweeps: int = 2,
+    gs_trials: int = 2,
+    energy_ceiling_meV: float | None = None,
+    energy_unit: str | None = None,
+    g_tensor: np.ndarray | None = None,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> ZeroTMPSDynamicsResult:
+    """
+    Evaluates the zero-temperature `3 x 3` dynamical spin / magnetic-moment structure-factor tensor
+    `S_{ab}(q, omega; T = 0)` (`int d_omega S_{ab}(q, omega) == S_{ab}^{static}(q)`) on Spin-1/2
+    clusters up to `P <= 64` spins using `CAMPS` ground-state disentangling paired with either
+    Jackson-damped Chebyshev-MPS (`method="chebyshev_mps"`) or symmetric 2-site Krylov TDVP (`method="tdvp2"`).
+    """
+    t0 = time.perf_counter()
+    sp = _coerce_spin_half_spec(model)
+    if (
+        sp.is_spin1
+        or sp.is_bosonic
+        or sp.is_fermionic
+        or sp.is_multilayer_hubbard
+        or sp.is_kondo_lattice
+        or sp.is_periodic_anderson
+        or sp.is_impurity
+        or getattr(sp, "is_custom_fermion_lattice", False)
+    ):
+        raise ValueError(
+            f"run_zero_t_mps_dynamical_structure_factor targets Spin-1/2 Pauli-sum models (got family={sp.family!r})."
+        )
+
+    if energy_unit is not None:
+        e_unit = str(energy_unit)
+    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
+        e_unit = str(sp.metadata["energy_unit"])
+    else:
+        e_unit = "meV"
+    e_scale = float(energy_to_mev(1.0, e_unit))
+
+    h_tab_raw, plaq_tab_raw, _ = build_pauli_hamiltonian(sp)
+    p = int(h_tab_raw.num_qubits)
+    h_tab_meV = PauliSumTable(
+        p,
+        h_tab_raw.x_bits.copy(),
+        h_tab_raw.z_bits.copy(),
+        h_tab_raw.signs.copy(),
+        (e_scale * h_tab_raw.weights).astype(np.float64),
+    )
+
+    pos, q_def, auto_srcs = _extract_lattice_geometry(sp, p)
+    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        qs = qs[:, None]
+    if qs.shape[1] != pos.shape[1]:
+        # Pad or slice reciprocal vectors to match `pos` spatial dimension
+        d_pos = int(pos.shape[1])
+        qs_fix = np.zeros((qs.shape[0], d_pos), dtype=np.float64)
+        d_min = min(int(qs.shape[1]), d_pos)
+        qs_fix[:, :d_min] = qs[:, :d_min]
+        qs = qs_fix
+
+    n_q = int(qs.shape[0])
+    q_phases = np.exp(+1j * (qs @ pos.T)) / math.sqrt(float(p))  # (N_q, P)
+    pauli_coeffs = _build_pauli_site_coeffs(sp, p, observable, g_tensor)
+
+    if omegas_meV is None:
+        typ_e = max(1.0, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+        w_grid = np.linspace(-0.5 * typ_e, 4.5 * typ_e, 241, dtype=np.float64)
+    else:
+        w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    dw = np.gradient(w_grid)
+
+    meth = str(method).strip().lower()
+    if meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed"):
+        eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.12, 2.5 * float(np.median(np.diff(w_grid))))
+        return _exact_lanczos_zero_t_sqw(
+            h_tab_raw,
+            e_scale,
+            pauli_coeffs,
+            qs,
+            q_phases,
+            w_grid,
+            observable=observable,
+            eta_meV=eta_ed,
+            seed=seed,
+        )
+    if meth not in ("chebyshev_mps", "tdvp2"):
+        raise ValueError(f"Unsupported zero-T MPS dynamics method {method!r}; expected 'chebyshev_mps', 'tdvp2', or 'exact_lanczos_ed'.")
+
+    gsm = str(gs_mode).strip().lower()
+    gs_mode_map = {"mps": 0, "camps": 1, "camps_id": 1, "camps_flux": 2, "flux_mps": 3}
+    if gsm not in gs_mode_map:
+        raise ValueError(f"Unsupported gs_mode {gs_mode!r}; expected 'camps_flux', 'camps', 'flux_mps', or 'mps'.")
+    gs_mode_int = gs_mode_map[gsm]
+
+    if isinstance(source_sites, str):
+        s_low = source_sites.strip().lower()
+        if s_low == "all":
+            srcs = tuple(range(p))
+        elif s_low in ("auto", "unit_cell"):
+            srcs = tuple(int(s) for s in auto_srcs)
+        elif s_low == "center":
+            srcs = (p // 2,)
+        else:
+            raise ValueError(f"Unknown source_sites mode {source_sites!r}; expected 'auto', 'all', 'center', or site list.")
+    else:
+        srcs = tuple(int(s) for s in source_sites)
+
+    can_cpp = bool(
+        use_cpp
+        and _cpp is not None
+        and hasattr(_cpp, "run_camps_chebyshev_moments_cpp")
+        and hasattr(_cpp, "run_camps_tdvp2_spacetime_cpp")
+    )
+    e_ceil_arg = float(energy_ceiling_meV) if energy_ceiling_meV is not None else float("nan")
+    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
+
+    with scoped_solver_run(
+        action="run_zero_t_mps_dynamical_structure_factor",
+        family=sp.family,
+        solver=f"zero_t_{meth}",
+    ):
+        if meth == "chebyshev_mps":
+            if can_cpp:
+                rc = _cpp.run_camps_chebyshev_moments_cpp(
+                    np.ascontiguousarray(h_tab_meV.x_bits, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_meV.z_bits, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_meV.signs, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_meV.weights, dtype=np.float64),
+                    np.ascontiguousarray(plaq_tab_raw.x_bits, dtype=np.uint8),
+                    np.ascontiguousarray(plaq_tab_raw.z_bits, dtype=np.uint8),
+                    np.ascontiguousarray(plaq_tab_raw.signs, dtype=np.uint8),
+                    np.ascontiguousarray(plaq_tab_raw.weights, dtype=np.float64),
+                    np.ascontiguousarray(pauli_coeffs, dtype=np.float64),
+                    np.ascontiguousarray(q_phases, dtype=np.complex128),
+                    int(chi_gs),
+                    int(chi_dyn),
+                    int(n_cheb),
+                    int(gs_sweeps),
+                    int(gs_polish_sweeps),
+                    int(gs_trials),
+                    int(gs_mode_int),
+                    int(n_fit_sweeps),
+                    float(e_ceil_arg),
+                    int(seed) & 0xFFFFFFFFFFFFFFFF,
+                )
+                backend_str = "cpp20_kamestm"
+                e0 = float(rc["e0"])
+                e_weyl = float(rc["e_weyl_upper"])
+                a_scale = float(rc["a_scale"])
+                b_shift = float(rc["b_shift"])
+                gs_s = float(rc["gs_half_cut_entropy"])
+                gs_mv = int(rc["gs_disentangle_moves"])
+                gs_ng = int(rc["gs_num_clifford_gates"])
+                max_s = float(rc["max_dyn_entropy"])
+                max_tr = float(rc["max_trunc_weight"])
+                max_dbl = float(rc["max_doubling_audit_error"])
+                init_nsq = np.asarray(rc["init_fit_norm_sq"], dtype=np.float64)
+                moments = np.asarray(rc["moments"], dtype=np.complex128).reshape(n_q, 3, 3, max(4, int(n_cheb)))
+            else:
+                backend_str = "python"
+                rp = _run_py_chebyshev_or_tdvp(
+                    "chebyshev_mps",
+                    h_tab_meV,
+                    plaq_tab_raw,
+                    pauli_coeffs,
+                    q_phases,
+                    srcs,
+                    chi_gs,
+                    chi_dyn,
+                    n_cheb,
+                    dt_meV_inv,
+                    n_steps,
+                    gs_sweeps,
+                    gs_polish_sweeps,
+                    gsm,
+                    e_ceil_arg,
+                    seed,
+                )
+                e0 = float(rp["e0"])
+                e_weyl = float(rp["e_weyl_upper"])
+                a_scale = float(rp["a_scale"])
+                b_shift = float(rp["b_shift"])
+                gs_s = float(rp["gs_half_cut_entropy"])
+                gs_mv = int(rp["gs_disentangle_moves"])
+                gs_ng = int(rp["gs_num_clifford_gates"])
+                max_s = float(rp["max_dyn_entropy"])
+                max_tr = float(rp["max_trunc_weight"])
+                max_dbl = float(rp["max_doubling_audit_error"])
+                init_nsq = np.asarray(rp["init_fit_norm_sq"], dtype=np.float64)
+                moments = np.asarray(rp["moments"], dtype=np.complex128)
+
+            sqw_raw = reconstruct_chebyshev_spectrum(
+                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift, use_jackson_kernel=True, project_psd=False
+            )
+            raw_min_diag = float(np.min(np.stack([np.real(sqw_raw[:, a, a]) for a in range(3)], axis=1)))
+            sqw_ten = reconstruct_chebyshev_spectrum(
+                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift, use_jackson_kernel=True, project_psd=True
+            )
+            static_sq = moments[:, :, :, 0].copy()
+            st_tot = np.real(static_sq[:, 0, 0] + static_sq[:, 1, 1] + static_sq[:, 2, 2])
+            sqw_comp = np.stack([np.real(sqw_ten[:, a, a]) for a in range(3)], axis=1)
+            sqw_tot = np.sum(sqw_comp, axis=1)
+            int_w = np.sum(sqw_tot * dw[None, :], axis=1)
+
+            nz_st = st_tot > 1.0e-10
+            sr_err = (
+                float(np.max(np.abs(int_w[nz_st] - st_tot[nz_st]) / st_tot[nz_st]))
+                if np.any(nz_st)
+                else 0.0
+            )
+            audit = {
+                "weyl_upper_bound_meV": e_weyl,
+                "chebyshev_a_scale_meV": a_scale,
+                "chebyshev_b_shift_meV": b_shift,
+                "n_chebyshev_moments": int(moments.shape[-1]),
+                "chebyshev_doubling_audit_rel_error": max_dbl,
+                "sum_rule_window_max_rel_error": sr_err,
+                "raw_unclipped_min_diagonal_value": raw_min_diag,
+                "positivity_min_diagonal_value": float(np.min(sqw_comp)),
+                "init_fit_norm_sq_total": np.sum(init_nsq, axis=1).tolist(),
+            }
+            return ZeroTMPSDynamicsResult(
+                method_used="chebyshev_mps",
+                gs_mode_used=gsm,
+                backend_used=backend_str,
+                observable=observable,
+                num_sites=p,
+                chi_gs=int(chi_gs),
+                chi_dyn=int(chi_dyn),
+                ground_energy_meV=e0,
+                ground_energy_per_site_meV=e0 / float(p),
+                gs_half_cut_entropy=gs_s,
+                gs_disentangle_moves=gs_mv,
+                gs_num_clifford_gates=gs_ng,
+                omegas_meV=w_grid.copy(),
+                q_vectors=qs.copy(),
+                static_sq_tensor=static_sq,
+                static_sq_total=st_tot,
+                sqw_tensor=sqw_ten,
+                sqw_components=sqw_comp,
+                sqw_total=sqw_tot,
+                integrated_spectral_weight=int_w,
+                chebyshev_moments=moments,
+                max_dyn_bond_entropy=max_s,
+                max_svd_truncation_weight=max_tr,
+                audit=audit,
+                elapsed_s=time.perf_counter() - t0,
+            )
+
+        # `method == "tdvp2"`
+        if can_cpp:
+            rc_t = _cpp.run_camps_tdvp2_spacetime_cpp(
+                np.ascontiguousarray(h_tab_meV.x_bits, dtype=np.uint8),
+                np.ascontiguousarray(h_tab_meV.z_bits, dtype=np.uint8),
+                np.ascontiguousarray(h_tab_meV.signs, dtype=np.uint8),
+                np.ascontiguousarray(h_tab_meV.weights, dtype=np.float64),
+                np.ascontiguousarray(plaq_tab_raw.x_bits, dtype=np.uint8),
+                np.ascontiguousarray(plaq_tab_raw.z_bits, dtype=np.uint8),
+                np.ascontiguousarray(plaq_tab_raw.signs, dtype=np.uint8),
+                np.ascontiguousarray(plaq_tab_raw.weights, dtype=np.float64),
+                np.ascontiguousarray(pauli_coeffs, dtype=np.float64),
+                [int(s) for s in srcs],
+                int(chi_gs),
+                int(chi_dyn),
+                float(dt_meV_inv),
+                int(n_steps),
+                18,
+                int(gs_sweeps),
+                int(gs_polish_sweeps),
+                int(gs_trials),
+                int(gs_mode_int),
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+            )
+            backend_str = "cpp20_kamestm"
+            e0 = float(rc_t["e0"])
+            gs_s = float(rc_t["gs_half_cut_entropy"])
+            gs_mv = int(rc_t["gs_disentangle_moves"])
+            gs_ng = int(rc_t["gs_num_clifford_gates"])
+            max_s = float(rc_t["max_dyn_entropy"])
+            max_tr = float(rc_t["max_trunc_weight"])
+            corr_st = np.asarray(rc_t["correlator"], dtype=np.complex128).reshape(3, 3, len(srcs), n_steps + 1, p)
+        else:
+            backend_str = "python"
+            rp_t = _run_py_chebyshev_or_tdvp(
+                "tdvp2",
+                h_tab_meV,
+                plaq_tab_raw,
+                pauli_coeffs,
+                q_phases,
+                srcs,
+                chi_gs,
+                chi_dyn,
+                n_cheb,
+                dt_meV_inv,
+                n_steps,
+                gs_sweeps,
+                gs_polish_sweeps,
+                gsm,
+                e_ceil_arg,
+                seed,
+            )
+            e0 = float(rp_t["e0"])
+            gs_s = float(rp_t["gs_half_cut_entropy"])
+            gs_mv = int(rp_t["gs_disentangle_moves"])
+            gs_ng = int(rp_t["gs_num_clifford_gates"])
+            max_s = float(rp_t["max_dyn_entropy"])
+            max_tr = float(rp_t["max_trunc_weight"])
+            corr_st = np.asarray(rp_t["correlator"], dtype=np.complex128)
+
+        times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+        t_tot = max(0.5, float(times[-1]))
+        eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.4 / t_tot)
+
+        # Spatial Fourier transform:
+        # `C_{ab}(q, t) = (1 / N_src) sum_{s} sum_j exp(-i q . (R_j - R_{r_s})) C_{a, b, s, t, j}`
+        n_src = len(srcs)
+        phases_by_src = [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs]  # list of `(N_q, P)`
+        c_qt = np.zeros((n_q, 3, 3, n_steps + 1), dtype=np.complex128)
+        for a in range(3):
+            for b in range(3):
+                acc_qt = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                for si in range(n_src):
+                    acc_qt += phases_by_src[si] @ corr_st[a, b, si].T
+                c_qt[:, a, b] = acc_qt / float(n_src)
+
+        static_sq = c_qt[:, :, :, 0].copy()
+        st_tot = np.real(static_sq[:, 0, 0] + static_sq[:, 1, 1] + static_sq[:, 2, 2])
+
+        # Time-to-frequency Fourier integral with `W(0) == 1` so `int d_omega S_{ab}(q, omega) == C_{ab}(q, 0)`:
+        # `S_{ab}(q, w) = (1 / (2*pi)) int_0^{t_max} dt W(t) [ exp(+i w t) C_{ab}(q, t) + exp(-i w t) conj(C_{ba}(q, t)) ]`
+        dt_w = _trapezoid_time_weights(times)
+        if str(tdvp_window).strip().lower() == "lorentzian":
+            win_t = np.exp(-eta_val * times)
+        else:
+            win_t = np.exp(-0.5 * ((eta_val * times) ** 2))
+        wt = dt_w * win_t  # (N_t,)
+        exp_p = np.exp(+1j * np.outer(times, w_grid))  # (N_t, N_w)
+        exp_m = np.conj(exp_p)
+
+        c_ba_conj = np.conj(np.swapaxes(c_qt, 1, 2))  # `conj(C_{ba}(q, t))`
+        sqw_ten = (1.0 / (2.0 * math.pi)) * (
+            np.einsum("qabt,tw->qabw", c_qt * wt[None, None, None, :], exp_p)
+            + np.einsum("qabt,tw->qabw", c_ba_conj * wt[None, None, None, :], exp_m)
+        )
+        sqw_comp = np.stack([np.real(sqw_ten[:, a, a]) for a in range(3)], axis=1)
+        sqw_tot = np.sum(sqw_comp, axis=1)
+        int_w = np.sum(sqw_tot * dw[None, :], axis=1)
+
+        nz_st = st_tot > 1.0e-10
+        sr_err = (
+            float(np.max(np.abs(int_w[nz_st] - st_tot[nz_st]) / st_tot[nz_st]))
+            if np.any(nz_st)
+            else 0.0
+        )
+        audit = {
+            "t_max_meV_inv": float(times[-1]),
+            "dt_meV_inv": float(dt_meV_inv),
+            "eta_broadening_meV": eta_val,
+            "tdvp_window": str(tdvp_window),
+            "source_sites": list(srcs),
+            "sum_rule_window_max_rel_error": sr_err,
+            "positivity_min_diagonal_value": float(np.min(sqw_comp)),
+        }
+        return ZeroTMPSDynamicsResult(
+            method_used="tdvp2",
+            gs_mode_used=gsm,
+            backend_used=backend_str,
+            observable=observable,
+            num_sites=p,
+            chi_gs=int(chi_gs),
+            chi_dyn=int(chi_dyn),
+            ground_energy_meV=e0,
+            ground_energy_per_site_meV=e0 / float(p),
+            gs_half_cut_entropy=gs_s,
+            gs_disentangle_moves=gs_mv,
+            gs_num_clifford_gates=gs_ng,
+            omegas_meV=w_grid.copy(),
+            q_vectors=qs.copy(),
+            static_sq_tensor=static_sq,
+            static_sq_total=st_tot,
+            sqw_tensor=sqw_ten,
+            sqw_components=sqw_comp,
+            sqw_total=sqw_tot,
+            integrated_spectral_weight=int_w,
+            times_meV_inv=times,
+            spacetime_correlator=corr_st,
+            max_dyn_bond_entropy=max_s,
+            max_svd_truncation_weight=max_tr,
+            audit=audit,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+
+def _trapezoid_time_weights(times: np.ndarray) -> np.ndarray:
+    n = int(times.size)
+    if n < 2:
+        return np.ones(n, dtype=np.float64)
+    dt = np.diff(times)
+    w = np.empty(n, dtype=np.float64)
+    w[0] = 0.5 * dt[0]
+    w[-1] = 0.5 * dt[-1]
+    if n > 2:
+        w[1:-1] = 0.5 * (dt[:-1] + dt[1:])
+    return w
+
+
+def compare_zero_t_dynamics_solvers(
+    model: SpinModelSpec | CrystalSpinGraph | FrustratedSpin2DModel | JKGammaJ3Honeycomb | Mapping[str, Any],
+    *,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    methods: Sequence[str] = ("exact_lanczos_ed", "chebyshev_mps", "tdvp2"),
+    chi_gs: int = 20,
+    chi_dyn: int = 28,
+    n_cheb: int = 100,
+    t_max_meV_inv: float = 8.0,
+    dt_meV_inv: float = 0.08,
+    eta_broadening_meV: float = 0.28,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> Dict[str, Any]:
+    """
+    Cross-validates independent `T = 0` dynamical structure-factor solvers (`exact_lanczos_ed`,
+    `chebyshev_mps`, `tdvp2`) on the same Spin-1/2 model, comparing ground-state energy `E_0`,
+    static sum rules `S(q)`, and spectral peak / first-moment positions.
+    """
+    t0 = time.perf_counter()
+    results: Dict[str, ZeroTMPSDynamicsResult] = {}
+    for m_name in methods:
+        results[str(m_name)] = run_zero_t_mps_dynamical_structure_factor(
+            model,
+            q_vectors=q_vectors,
+            omegas_meV=omegas_meV,
+            method=str(m_name),
+            chi_gs=chi_gs,
+            chi_dyn=chi_dyn,
+            n_cheb=n_cheb,
+            t_max_meV_inv=t_max_meV_inv,
+            dt_meV_inv=dt_meV_inv,
+            eta_broadening_meV=eta_broadening_meV,
+            source_sites="all",
+            seed=seed,
+            use_cpp=use_cpp,
+        )
+
+    m_keys = list(results.keys())
+    e0_vals = [results[k].ground_energy_per_site_meV for k in m_keys]
+    max_de0 = float(max(e0_vals) - min(e0_vals)) if len(e0_vals) >= 2 else 0.0
+
+    # Compare static sum rules `S_tot(q)` and first spectral moments `<omega>_q = int w S(q, w) dw / int S(q, w) dw`
+    st_arr = np.stack([results[k].static_sq_total for k in m_keys], axis=0)
+    max_dsq = float(np.max(np.max(st_arr, axis=0) - np.min(st_arr, axis=0))) if len(m_keys) >= 2 else 0.0
+
+    first_moments: Dict[str, np.ndarray] = {}
+    for k, r in results.items():
+        w = r.omegas_meV
+        dw = np.gradient(w)
+        pos_mask = w >= -0.5  # physical T = 0 absorption support `omega >= 0` (including broadening wing)
+        num = np.sum((w[pos_mask][None, :] * np.maximum(0.0, r.sqw_total[:, pos_mask])) * dw[pos_mask][None, :], axis=1)
+        den = np.maximum(1.0e-12, np.sum(np.maximum(0.0, r.sqw_total[:, pos_mask]) * dw[pos_mask][None, :], axis=1))
+        first_moments[k] = num / den
+
+    fm_stack = np.stack([first_moments[k] for k in m_keys], axis=0)
+    active_q = np.mean(st_arr, axis=0) > 1.0e-4
+    max_dfm = (
+        float(np.max(np.max(fm_stack[:, active_q], axis=0) - np.min(fm_stack[:, active_q], axis=0)))
+        if (len(m_keys) >= 2 and np.any(active_q))
+        else 0.0
+    )
+
+    return {
+        "methods": m_keys,
+        "results": results,
+        "max_ground_energy_per_site_diff_meV": max_de0,
+        "max_static_sq_diff": max_dsq,
+        "first_spectral_moments_meV": {k: v.tolist() for k, v in first_moments.items()},
+        "max_first_moment_diff_meV": max_dfm,
+        "all_consistent": bool(max_de0 <= 5.0e-3 and max_dsq <= 3.0e-2 and max_dfm <= 0.35),
+        "elapsed_s": time.perf_counter() - t0,
+    }

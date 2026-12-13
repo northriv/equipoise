@@ -29,6 +29,7 @@
 #include "kitaev_eigen.hpp"
 #include "kondo_eigen.hpp"
 #include "lattice_graph_camps_eigen.hpp"
+#include "mps_dynamics_eigen.hpp"
 #include "multilayer_hubbard_eigen.hpp"
 #include "plateaus_eigen.hpp"
 #include "spin1_eigen.hpp"
@@ -6517,6 +6518,198 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("dt_meV_inv"),
         py::arg("n_steps"),
         py::arg("n_samples") = 12,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_camps_chebyshev_moments_cpp",
+        [](
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> h_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> p_w,
+            const Eigen::Ref<const equipoise::mps_dyn_detail::RowMajorMatd>& pauli_site_coeffs,
+            const Eigen::Ref<const equipoise::mps_dyn_detail::RowMajorMatcd>& q_phases,
+            int chi_gs,
+            int chi_dyn,
+            int n_cheb,
+            int gs_sweeps,
+            int gs_polish_sweeps,
+            int gs_trials,
+            int gs_mode,
+            int n_fit_sweeps,
+            double energy_ceiling_override,
+            uint64_t seed
+        ) {
+            if (h_x.ndim() != 2) throw std::invalid_argument("h_x must be a 2D uint8 array (M, P).");
+            const int m_h = static_cast<int>(h_x.shape(0));
+            const int p = static_cast<int>(h_x.shape(1));
+            const int m_p = (p_x.ndim() == 2) ? static_cast<int>(p_x.shape(0)) : 0;
+
+            equipoise::BitPackedPauliSumCpp h_phys = equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                p, h_x.data(), h_z.data(), h_s.data(), h_w.data(), m_h
+            );
+            equipoise::BitPackedPauliSumCpp stab_phys =
+                (m_p > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, p_x.data(), p_z.data(), p_s.data(), p_w.data(), m_p
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+
+            equipoise::mps_dyn_detail::ChebyshevDynamicsCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::mps_dyn_detail::run_camps_chebyshev_moments_impl(
+                    h_phys, stab_phys, pauli_site_coeffs, q_phases,
+                    chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps,
+                    gs_trials, gs_mode, n_fit_sweeps, energy_ceiling_override, seed
+                );
+            }
+
+            const py::ssize_t nq_s = static_cast<py::ssize_t>(q_phases.rows());
+            const py::ssize_t nm_s = static_cast<py::ssize_t>(std::max(4, n_cheb));
+            py::array_t<std::complex<double>> mom_arr({nq_s, py::ssize_t{3}, py::ssize_t{3}, nm_s});
+            if (!res.moments_q_ab_n.empty()) {
+                std::memcpy(
+                    mom_arr.mutable_data(),
+                    res.moments_q_ab_n.data(),
+                    res.moments_q_ab_n.size() * sizeof(std::complex<double>)
+                );
+            }
+
+            py::dict d;
+            d["e0"] = res.e0;
+            d["e_weyl_upper"] = res.e_weyl_upper;
+            d["a_scale"] = res.a_scale;
+            d["b_shift"] = res.b_shift;
+            d["gs_half_cut_entropy"] = res.gs_half_cut_entropy;
+            d["gs_disentangle_moves"] = res.gs_disentangle_moves;
+            d["gs_num_clifford_gates"] = res.gs_num_clifford_gates;
+            d["max_dyn_entropy"] = res.max_dyn_entropy;
+            d["max_trunc_weight"] = res.max_trunc_weight;
+            d["max_doubling_audit_error"] = res.max_doubling_audit_error;
+            d["init_fit_norm_sq"] = res.init_fit_norm_sq;
+            d["moments"] = mom_arr;
+            return d;
+        },
+        py::arg("h_x"),
+        py::arg("h_z"),
+        py::arg("h_s"),
+        py::arg("h_w"),
+        py::arg("p_x"),
+        py::arg("p_z"),
+        py::arg("p_s"),
+        py::arg("p_w"),
+        py::arg("pauli_site_coeffs"),
+        py::arg("q_phases"),
+        py::arg("chi_gs") = 24,
+        py::arg("chi_dyn") = 32,
+        py::arg("n_cheb") = 120,
+        py::arg("gs_sweeps") = 10,
+        py::arg("gs_polish_sweeps") = 2,
+        py::arg("gs_trials") = 2,
+        py::arg("gs_mode") = 2,
+        py::arg("n_fit_sweeps") = 2,
+        py::arg("energy_ceiling_override") = std::numeric_limits<double>::quiet_NaN(),
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_camps_tdvp2_spacetime_cpp",
+        [](
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> h_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> p_w,
+            const Eigen::Ref<const equipoise::mps_dyn_detail::RowMajorMatd>& pauli_site_coeffs,
+            const std::vector<int>& source_sites,
+            int chi_gs,
+            int chi_dyn,
+            double dt_meV_inv,
+            int n_steps,
+            int krylov_dim,
+            int gs_sweeps,
+            int gs_polish_sweeps,
+            int gs_trials,
+            int gs_mode,
+            uint64_t seed
+        ) {
+            if (h_x.ndim() != 2) throw std::invalid_argument("h_x must be a 2D uint8 array (M, P).");
+            const int m_h = static_cast<int>(h_x.shape(0));
+            const int p = static_cast<int>(h_x.shape(1));
+            const int m_p = (p_x.ndim() == 2) ? static_cast<int>(p_x.shape(0)) : 0;
+
+            equipoise::BitPackedPauliSumCpp h_phys = equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                p, h_x.data(), h_z.data(), h_s.data(), h_w.data(), m_h
+            );
+            equipoise::BitPackedPauliSumCpp stab_phys =
+                (m_p > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, p_x.data(), p_z.data(), p_s.data(), p_w.data(), m_p
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+
+            equipoise::mps_dyn_detail::Tdvp2SpacetimeDynamicsCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::mps_dyn_detail::run_camps_tdvp2_spacetime_impl(
+                    h_phys, stab_phys, pauli_site_coeffs, source_sites,
+                    chi_gs, chi_dyn, dt_meV_inv, n_steps, krylov_dim,
+                    gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, seed
+                );
+            }
+
+            const py::ssize_t nsrc_s = static_cast<py::ssize_t>(source_sites.size());
+            const py::ssize_t nst_s = static_cast<py::ssize_t>(std::max(1, n_steps) + 1);
+            const py::ssize_t num_qubits_s = static_cast<py::ssize_t>(p);
+            py::array_t<std::complex<double>> corr_arr(
+                {py::ssize_t{3}, py::ssize_t{3}, nsrc_s, nst_s, num_qubits_s}
+            );
+            if (!res.correlator_ab_src_t_j.empty()) {
+                std::memcpy(
+                    corr_arr.mutable_data(),
+                    res.correlator_ab_src_t_j.data(),
+                    res.correlator_ab_src_t_j.size() * sizeof(std::complex<double>)
+                );
+            }
+
+            py::dict d;
+            d["e0"] = res.e0;
+            d["gs_half_cut_entropy"] = res.gs_half_cut_entropy;
+            d["gs_disentangle_moves"] = res.gs_disentangle_moves;
+            d["gs_num_clifford_gates"] = res.gs_num_clifford_gates;
+            d["max_dyn_entropy"] = res.max_dyn_entropy;
+            d["max_trunc_weight"] = res.max_trunc_weight;
+            d["correlator"] = corr_arr;
+            return d;
+        },
+        py::arg("h_x"),
+        py::arg("h_z"),
+        py::arg("h_s"),
+        py::arg("h_w"),
+        py::arg("p_x"),
+        py::arg("p_z"),
+        py::arg("p_s"),
+        py::arg("p_w"),
+        py::arg("pauli_site_coeffs"),
+        py::arg("source_sites"),
+        py::arg("chi_gs") = 24,
+        py::arg("chi_dyn") = 32,
+        py::arg("dt_meV_inv") = 0.08,
+        py::arg("n_steps") = 125,
+        py::arg("krylov_dim") = 18,
+        py::arg("gs_sweeps") = 10,
+        py::arg("gs_polish_sweeps") = 2,
+        py::arg("gs_trials") = 2,
+        py::arg("gs_mode") = 2,
         py::arg("seed") = 42ULL
     );
 }
