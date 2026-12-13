@@ -74,6 +74,8 @@
 
 *インタラクティブ・フェルミ面スピンゆらぎ超伝導（`RPA` / `Eliashberg` / `FLEX`）・スピンゆらぎ NMR & モット `DMFT` ビューア: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/fluctuation_sc_dmft_explorer.html)（[ソース `./docs/fluctuation_sc_dmft_explorer.html`](./docs/fluctuation_sc_dmft_explorer.html)）— 静的 `RPA`・質量繰り込み $Z(i\omega_n)$ 付き線形化 `Eliashberg`・自己無撞着 `FLEX` の 3 階層にわたる 2D ブリルアンゾーン上のフェルミ面ギャップ $\Delta(\mathbf{k}_F)$ と二層 $d_{x^2-y^2} \to s_\pm$ 対称性転移、オンサイト金属核での反強磁性 $(T_1 T)^{-1}$ 増強・Korringa 比増大と架橋酸素サイトでの $\mathbf{Q} = (\pi,\pi)$ 形状因子フィルタリング、および単サイト `ED-DMFT` Brinkman–Rice モット転移と二層ラング `CDMFT` 一重項形成の 3タブ比較。*
 
+*インタラクティブ有限温度ソルバー横断監査（`cTPQ` / `mTPQ` / `FTLM`）・自動対称性縮約・量子古典クロスオーバービューア: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/finite_t_symmetry_crossover_explorer.html)（[ソース `./docs/finite_t_symmetry_crossover_explorer.html`](./docs/finite_t_symmetry_crossover_explorer.html)）— 非可換磁場 $[H, M_z] \neq 0$ 下での前方接線カノニカル Kubo 帯磁率 $\chi^{\mathrm{Kubo}}(T)$ と素朴な Curie 分散の乖離を含む 5 手法有限温度クロス検証（`Exact Full` / `FTLM` / `cTPQ` / `Purification` / `METTS`）および $N = 18$（$2^{18}$）カゴメ `cTPQ`/`mTPQ` 等価性、一般交換テンソルからの $SU(2)$・隠れた傾斜 $U(1)$・結合スピン空間群の自動既約表現ブロック縮約、量子 $S = 1/2$ 対 古典 $O(3)$ モンテカルロ（三角格子 $1/3$ プラトーとカゴメ $11/12$ ウェザーベーン比熱）の 3タブ比較。*
+
 ## ソルバーおよび有限温度・セクター計算の選択表
 
 Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`SectorDecomposition` で独立計算・分配関数合算）と**交換相互作用で混合する非保存 CEF 励起準位**（$[H_{\mathrm{CEF}} + H_{\mathrm{exchange}}, P_n] \neq 0$、`LocalMultipletExpansion` で多準位格子として保持）を明確に区別します。
