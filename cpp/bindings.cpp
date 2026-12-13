@@ -3842,7 +3842,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             int diis_history,
             bool return_full_x0,
             const py::object& initial_sigma_py,
-            double initial_mu) -> py::dict {
+            double initial_mu,
+            const std::string& hf_mode,
+            bool dynamic,
+            double hf_mixing,
+            double hf_tol,
+            int hf_max_iter,
+            const py::object& initial_sigma_static_py) -> py::dict {
             auto mod = parse_flex_model_py(
                 nk_tup, num_orb, n_freq, kT, density, pair_first, pair_second,
                 h_k_py, u_spin_local_py, u_charge_local_py, u_bare_local_py, u_spin_q_py, u_charge_q_py
@@ -3853,6 +3859,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             const std::size_t sig_elems = static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * mm;
 
             std::vector<std::complex<double>> init_sig_vec;
+            std::vector<std::complex<double>> init_hf_vec;
             equipoise::FlexRunOptionsCpp opts;
             opts.mixing = mixing;
             opts.tol = tol;
@@ -3861,11 +3868,22 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             opts.max_ramp_splits = max_ramp_splits;
             opts.diis_history = diis_history;
             opts.return_full_x0 = return_full_x0;
+            opts.hf_mode = hf_mode;
+            opts.dynamic = dynamic;
+            opts.hf_mixing = hf_mixing;
+            opts.hf_tol = hf_tol;
+            opts.hf_max_iter = hf_max_iter;
             if (!initial_sigma_py.is_none()) {
                 init_sig_vec = copy_py_c128_flat(initial_sigma_py, sig_elems, "initial_sigma");
                 opts.has_initial_sigma = true;
                 opts.initial_mu = initial_mu;
                 opts.initial_sigma_ptr = init_sig_vec.data();
+            }
+            if (!initial_sigma_static_py.is_none()) {
+                init_hf_vec = copy_py_c128_flat(initial_sigma_static_py, mm, "initial_sigma_static");
+                opts.has_initial_sigma_static = true;
+                opts.initial_mu = initial_mu;
+                opts.initial_sigma_static_ptr = init_hf_vec.data();
             }
 
             equipoise::FlexRunResultCpp res;
@@ -3930,7 +3948,32 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 hd["alpha_spin"] = h.alpha_spin;
                 hd["alpha_charge"] = h.alpha_charge;
                 hd["mu"] = h.mu;
+                if (hf_mode != "none") {
+                    hd["hf_change"] = h.hf_change;
+                }
                 hist_py.append(std::move(hd));
+            }
+
+            if (hf_mode != "none" && res.sigma_static.size() == mm) {
+                auto make_mm_arr = [&](const equipoise::flex_detail::KameComplexBuf& buf) {
+                    py::array_t<std::complex<double>> a({
+                        static_cast<py::ssize_t>(mod.num_orb),
+                        static_cast<py::ssize_t>(mod.num_orb),
+                    });
+                    std::memcpy(a.mutable_data(), buf.data(), mm * sizeof(std::complex<double>));
+                    return a;
+                };
+                py::array_t<std::complex<double>> hke_arr({
+                    static_cast<py::ssize_t>(nk_tot),
+                    static_cast<py::ssize_t>(mod.num_orb),
+                    static_cast<py::ssize_t>(mod.num_orb),
+                });
+                std::memcpy(hke_arr.mutable_data(), res.h_k_effective.data(), nk_tot * mm * sizeof(std::complex<double>));
+                out["sigma_static"] = make_mm_arr(res.sigma_static);
+                out["density_matrix"] = make_mm_arr(res.density_matrix);
+                out["reference_density_matrix"] = make_mm_arr(res.reference_density_matrix);
+                out["noninteracting_density_matrix"] = make_mm_arr(res.noninteracting_density_matrix);
+                out["h_k_effective"] = std::move(hke_arr);
             }
 
             out["mu"] = res.mu;
@@ -3971,7 +4014,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("diis_history") = 0,
         py::arg("return_full_x0") = true,
         py::arg("initial_sigma") = py::none(),
-        py::arg("initial_mu") = 0.0
+        py::arg("initial_mu") = 0.0,
+        py::arg("hf_mode") = "none",
+        py::arg("dynamic") = true,
+        py::arg("hf_mixing") = 0.5,
+        py::arg("hf_tol") = 1.0e-5,
+        py::arg("hf_max_iter") = 60,
+        py::arg("initial_sigma_static") = py::none()
     );
 
     m.def(
@@ -4125,7 +4174,12 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             int gap_max_iter,
             double gap_tol,
             const py::sequence& gap_starts_seq,
-            int max_concurrent_points) -> py::dict {
+            int max_concurrent_points,
+            const std::string& hf_mode,
+            bool dynamic,
+            double hf_mixing,
+            double hf_tol,
+            int hf_max_iter) -> py::dict {
             const std::size_t n_pts = py::len(point_dicts);
             std::vector<equipoise::FlexModelInputCpp> models;
             models.reserve(n_pts);
@@ -4168,6 +4222,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             opts.max_ramp_splits = max_ramp_splits;
             opts.diis_history = diis_history;
             opts.return_full_x0 = false;
+            opts.hf_mode = hf_mode;
+            opts.dynamic = dynamic;
+            opts.hf_mixing = hf_mixing;
+            opts.hf_tol = hf_tol;
+            opts.hf_max_iter = hf_max_iter;
 
             equipoise::FlexScanStmResultCpp res;
             {
@@ -4205,6 +4264,16 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 pd["alpha_spin_bare"] = pt.alpha_spin_bare;
                 pd["residual"] = pt.residual;
                 pd["orbital_occupations_per_spin"] = pt.orbital_occupations_per_spin;
+                if (hf_mode != "none") {
+                    pd["hf_change"] = pt.hf_change;
+                    if (pt.sigma_static.size() > 0) {
+                        pd["sigma_static"] = pt.sigma_static;
+                        pd["density_matrix"] = pt.density_matrix;
+                    } else {
+                        pd["sigma_static"] = py::none();
+                        pd["density_matrix"] = py::none();
+                    }
+                }
                 if (solve_gap && pt.gap_eigenvalues.size() > 0) {
                     pd["gap_eigenvalues"] = pt.gap_eigenvalues;
                     pd["gap_residuals"] = pt.gap_residuals;
@@ -4246,7 +4315,12 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("gap_max_iter") = 60,
         py::arg("gap_tol") = 1.0e-6,
         py::arg("gap_starts") = py::list(),
-        py::arg("max_concurrent_points") = 24
+        py::arg("max_concurrent_points") = 24,
+        py::arg("hf_mode") = "none",
+        py::arg("dynamic") = true,
+        py::arg("hf_mixing") = 0.5,
+        py::arg("hf_tol") = 1.0e-5,
+        py::arg("hf_max_iter") = 60
     );
 
     m.def("set_max_threads", &equipoise::set_max_worker_threads, py::arg("n"),

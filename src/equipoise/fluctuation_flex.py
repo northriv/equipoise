@@ -775,19 +775,32 @@ def scan_flex_parameter_stm(
     gap_max_iter: int = 60,
     gap_tol: float = 1.0e-6,
     gap_seed: int = 0,
+    hf_mode: str = "none",
+    dynamic: bool = True,
+    hf_mixing: float = 0.5,
+    hf_tol: float = 1.0e-5,
+    hf_max_iter: int = 60,
     shift_fermi: bool = True,
     max_bytes: float = 2.0e9,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
-    Multi-point cooperative FLEX (+ optional linearized dynamic gap) scan across `values`.
+    Multi-point cooperative FLEX (+ optional static Hartree-Fock self-energy and linearized dynamic gap)
+    scan across `values`.
 
     Supports built-in `param_name` in `("kT", "temperature", "density", "filling", "interaction_scale", "scale")`
-    or a custom `point_builder(val) -> (wtb_i, kernel_i, kT_i, density_i)` callback.
+    or a custom `point_builder(val) -> (wtb_i, kernel_i, kT_i, density_i)` callback. Pass
+    `hf_mode="relative"` or `"full"` to include the self-consistent static Hartree-Fock self-energy
+    (and `dynamic=False` for pure Hartree-Fock scans).
     When `equipoise_cpp` is built and `use_cpp=True`, executes lock-free `kamestm` work-stealing
-    continuation with `PooledFlexSigmaSlab` O(1) wait-free neighbor warm-starting and live `Root()["active"]`
-    STM telemetry.
+    continuation with `PooledFlexSigmaSlab` O(1) wait-free neighbor warm-starting (carrying both
+    `Sigma(k, i w_n)` and `Sigma^HF`) and live `Root()["active"]` STM telemetry.
     """
+    hf_md = str(hf_mode).strip().lower()
+    if hf_md not in ("none", "relative", "full"):
+        raise ValueError("hf_mode must be 'none', 'relative', or 'full'.")
+    if not bool(dynamic) and hf_md == "none":
+        raise ValueError("dynamic=False requires hf_mode='relative' or 'full'.")
     nk_tup = _normalize_nk(nk)
     vals = [float(v) for v in values]
     pname = str(param_name).strip()
@@ -875,6 +888,11 @@ def scan_flex_parameter_stm(
                 gap_tol=float(gap_tol),
                 gap_starts=gap_starts,
                 max_concurrent_points=int(max_conc),
+                hf_mode=hf_md,
+                dynamic=bool(dynamic),
+                hf_mixing=float(hf_mixing),
+                hf_tol=float(hf_tol),
+                hf_max_iter=int(hf_max_iter),
             )
             out = dict(raw)
             out["nk"] = list(nk_tup)
@@ -885,32 +903,62 @@ def scan_flex_parameter_stm(
 
     # Pure-Python sequential neighbor-warm-started fallback
     from .fluctuation_flex_gap import solve_flex_gap
+    from .fluctuation_flex_hf import run_flex_hartree_fock
 
     pts_out: List[Dict[str, Any]] = []
     prev_sig: np.ndarray | None = None
+    prev_hf: np.ndarray | None = None
     prev_mu: float | None = None
     for idx, (val, (w_i, k_i, kt_i, dens_i)) in enumerate(zip(vals, specs)):
+        hf_res = None
         try:
-            r = run_flex(
-                w_i,
-                k_i,
-                kT=kt_i,
-                density=dens_i,
-                nk=nk_tup,
-                n_freq=n_freq,
-                mixing=mixing,
-                tol=tol,
-                max_iter=max_iter,
-                ramp=ramp,
-                max_ramp_splits=max_ramp_splits,
-                diis_history=diis_history,
-                initial_sigma=prev_sig,
-                initial_mu=prev_mu,
-                shift_fermi=shift_fermi,
-                use_cpp=False,
-            )
+            if hf_md == "none":
+                r = run_flex(
+                    w_i,
+                    k_i,
+                    kT=kt_i,
+                    density=dens_i,
+                    nk=nk_tup,
+                    n_freq=n_freq,
+                    mixing=mixing,
+                    tol=tol,
+                    max_iter=max_iter,
+                    ramp=ramp,
+                    max_ramp_splits=max_ramp_splits,
+                    diis_history=diis_history,
+                    initial_sigma=prev_sig,
+                    initial_mu=prev_mu,
+                    shift_fermi=shift_fermi,
+                    use_cpp=False,
+                )
+            else:
+                hf_res = run_flex_hartree_fock(
+                    w_i,
+                    k_i,
+                    kT=kt_i,
+                    density=dens_i,
+                    mode=hf_md,
+                    dynamic=bool(dynamic),
+                    hf_mixing=hf_mixing,
+                    hf_tol=hf_tol,
+                    hf_max_iter=hf_max_iter,
+                    initial_sigma_static=prev_hf,
+                    nk=nk_tup,
+                    n_freq=n_freq,
+                    mixing=mixing,
+                    tol=tol,
+                    max_iter=max_iter,
+                    ramp=ramp,
+                    max_ramp_splits=max_ramp_splits,
+                    diis_history=diis_history,
+                    initial_sigma=prev_sig,
+                    initial_mu=prev_mu,
+                    shift_fermi=shift_fermi,
+                    use_cpp=False,
+                )
+                r = hf_res.flex
         except FluctuationPairingRefusal as exc:
-            pts_out.append({
+            pt_fail: Dict[str, Any] = {
                 "value": val,
                 "stable": False,
                 "refusal_reason": str(exc.structured.get("reason", "flex_stoner_unstable")),
@@ -928,15 +976,22 @@ def scan_flex_parameter_stm(
                 "gap_residuals": None,
                 "gap_frequency_parity": None,
                 "gap_converged": False,
-            })
+            }
+            if hf_md != "none":
+                pt_fail["hf_change"] = 1.0e9
+                pt_fail["sigma_static"] = None
+                pt_fail["density_matrix"] = None
+            pts_out.append(pt_fail)
             continue
 
-        if r.converged:
-            prev_sig = r.sigma
+        pt_conv = r.converged if hf_res is None else hf_res.converged
+        if pt_conv:
+            prev_sig = r.sigma if bool(dynamic) else None
+            prev_hf = None if hf_res is None else hf_res.sigma_static
             prev_mu = r.mu
         g_eigs = g_res = g_par = None
         g_conv = False
-        if solve_gap and r.converged and r.alpha_spin < 1.0 and r.alpha_charge < 1.0:
+        if solve_gap and pt_conv and r.alpha_spin < 1.0 and r.alpha_charge < 1.0:
             gsol = solve_flex_gap(
                 r,
                 channel=gap_channel,
@@ -952,25 +1007,32 @@ def scan_flex_parameter_stm(
             g_par = gsol.frequency_parity
             g_conv = gsol.converged
 
-        pts_out.append({
+        last_dyn_res = float(r.history[-1]["residual"]) if r.history else 0.0
+        last_hf_chg = float(hf_res.history[-1]["change"]) if (hf_res is not None and hf_res.history) else 0.0
+        pt_ok: Dict[str, Any] = {
             "value": val,
             "stable": True,
             "refusal_reason": "",
-            "converged": r.converged,
-            "warm_started": r.warm_started,
-            "iterations": r.iterations,
+            "converged": bool(pt_conv),
+            "warm_started": bool(r.warm_started if hf_res is None else hf_res.warm_started),
+            "iterations": int(r.iterations if hf_res is None else hf_res.iterations),
             "mu": r.mu,
             "mu_noninteracting": r.mu_noninteracting,
             "alpha_spin": r.alpha_spin,
             "alpha_charge": r.alpha_charge,
             "alpha_spin_bare": r.alpha_spin_bare,
-            "residual": float(r.history[-1]["residual"]) if r.history else 0.0,
+            "residual": last_dyn_res if hf_res is None else (max(last_dyn_res, last_hf_chg) if bool(dynamic) else last_hf_chg),
             "orbital_occupations_per_spin": r.orbital_occupations_per_spin,
             "gap_eigenvalues": g_eigs,
             "gap_residuals": g_res,
             "gap_frequency_parity": g_par,
             "gap_converged": g_conv,
-        })
+        }
+        if hf_res is not None:
+            pt_ok["hf_change"] = last_hf_chg
+            pt_ok["sigma_static"] = hf_res.sigma_static
+            pt_ok["density_matrix"] = hf_res.density_matrix
+        pts_out.append(pt_ok)
 
     return {
         "param_name": pname,

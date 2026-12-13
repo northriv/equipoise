@@ -134,6 +134,10 @@ from .fluctuation_flex_gap import (
     run_flex_gap,
     solve_flex_gap,
 )
+from .fluctuation_flex_hf import (
+    FlexHartreeFockResult,
+    run_flex_hartree_fock,
+)
 from .fluctuation_nmr import (
     NuclearSite,
     korringa_constant_s_K,
@@ -782,6 +786,8 @@ __all__ = [
     "noninteracting_reference",
     "run_flex_gap",
     "solve_flex_gap",
+    "FlexHartreeFockResult",
+    "run_flex_hartree_fock",
     "EliashbergSolution",
     "dynamic_vertices",
     "projected_normal_vertex",

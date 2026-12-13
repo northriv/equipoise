@@ -1439,6 +1439,41 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             self.assertAlmostEqual(float(p_c["alpha_spin"]), float(p_p["alpha_spin"]), places=6)
             self.assertTrue(np.allclose(p_c["gap_eigenvalues"], p_p["gap_eigenvalues"], atol=1.0e-5))
 
+        # 4. Integrated C++20 single-loop Hartree-Fock + FLEX & kamestm HF continuation scan
+        from equipoise import fluctuation_flex_hf as fh
+
+        hf_cpp = fh.run_flex_hartree_fock(
+            wtb_2d, kern_2d, kT=0.25, density=1.6, nk=6, n_freq=24,
+            mode="relative", dynamic=True, tol=1.0e-9, hf_tol=1.0e-9, diis_history=5, use_cpp=True,
+        )
+        hf_py = fh.run_flex_hartree_fock(
+            wtb_2d, kern_2d, kT=0.25, density=1.6, nk=6, n_freq=24,
+            mode="relative", dynamic=True, tol=1.0e-9, hf_tol=1.0e-9, use_cpp=False,
+        )
+        self.assertEqual(hf_cpp.backend_used, "cpp20_kamestm")
+        self.assertTrue(hf_cpp.converged and hf_py.converged)
+        self.assertTrue(ff.audit_flex(hf_cpp.flex)["passed"])
+        self.assertTrue(np.allclose(hf_cpp.sigma_static, hf_py.sigma_static, atol=5.0e-8))
+        self.assertTrue(np.allclose(hf_cpp.density_matrix, hf_py.density_matrix, atol=5.0e-8))
+        self.assertTrue(np.allclose(hf_cpp.flex.sigma, hf_py.flex.sigma, atol=5.0e-8))
+
+        sc_hf_cpp = ff.scan_flex_parameter_stm(
+            wtb_3d, kern_3d, "kT", [0.32, 0.25, 0.20],
+            density=1.75, nk=(4, 4, 3), n_freq=18, tol=1.0e-7, hf_tol=1.0e-7,
+            hf_mode="relative", dynamic=True, diis_history=5, coop_rounds=1,
+            solve_gap=True, gap_n_eig=2, gap_tol=1.0e-7, use_cpp=True,
+        )
+        sc_hf_py = ff.scan_flex_parameter_stm(
+            wtb_3d, kern_3d, "kT", [0.32, 0.25, 0.20],
+            density=1.75, nk=(4, 4, 3), n_freq=18, tol=1.0e-7, hf_tol=1.0e-7,
+            hf_mode="relative", dynamic=True, diis_history=5, coop_rounds=1,
+            solve_gap=True, gap_n_eig=2, gap_tol=1.0e-7, use_cpp=False,
+        )
+        for p_c, p_p in zip(sc_hf_cpp["points"], sc_hf_py["points"]):
+            self.assertTrue(p_c["converged"] and p_p["converged"])
+            self.assertTrue(np.allclose(p_c["sigma_static"], p_p["sigma_static"], atol=1.0e-5))
+            self.assertTrue(np.allclose(p_c["gap_eigenvalues"], p_p["gap_eigenvalues"], atol=2.0e-5))
+
     def test_cpp20_lattice_graph_camps_ed_wannier_cluster_and_kamestm_parity(self):
         import equipoise as eq
         from equipoise import fluctuation_pairing as fp

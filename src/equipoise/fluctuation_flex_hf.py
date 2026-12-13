@@ -1,0 +1,421 @@
+"""
+Static (Hartree-Fock) self-energy around the FLEX normal state.
+
+`fluctuation_flex` drops the frequency-independent part of the self-energy, so the interaction
+redistributes electrons between orbitals / layers only through the dynamical self-energy. This
+module adds the static part self-consistently:
+
+    Sigma^HF_{Q2 Q1} = sum_P U^c_{QP}(q = 0) [ n_P - n^ref_P ],   n_P = <c^dag_{P1} c_{P2}> per spin,
+
+in the same-site pair basis of the kernel. `U^c(q = 0)` is the charge vertex of the RPA
+(`chi_c = (1 + chi0 U^c)^{-1} chi0`); with this choice the uniform static charge response of the
+Hartree-Fock state is that RPA susceptibility. For a Kanamori interaction the orbital-diagonal part is
+`Sigma_aa = U n_a + (2 U' - J) sum_{b != a} n_b`. Intersite density terms of the kernel enter through
+their `q = 0` value (Hartree term; the kernel does not contain their exchange).
+
+Double counting. A Wannier Hamiltonian from a band calculation already contains a mean field at its
+own occupations. `mode="relative"` therefore subtracts the static self-energy of the reference
+density matrix `n^ref` (the non-interacting state of the same Hamiltonian at the same density and
+temperature); only the change of the occupations acts back. `mode="full"` uses `n^ref = 0` (a bare
+model Hamiltonian). The result depends on this convention, and both are offered for that reason.
+
+The static self-energy is momentum independent and is folded into the one-body Hamiltonian
+(`wtb_effective`); the dynamical part is solved by `run_flex` for that Hamiltonian, warm-started from
+the previous outer iteration. `dynamic=False` gives the Hartree-Fock state alone.
+
+Scope: paramagnetic state, no spin-orbit coupling, same-site pairs only. A charge instability of the
+mean field shows up as a failure to converge; no ordered state is constructed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Sequence
+
+import numpy as np
+
+from .abinitio import WannierTightBinding
+from .fluctuation_flex import (
+    FlexResult,
+    FlexState,
+    _bloch_on_mesh,
+    _get_flex_cpp,
+    _Grid,
+    _kernel_matrices_on_mesh,
+    _normalize_nk,
+    _pack_cpp_model_dict,
+    _PyDiis,
+    _solve_mu,
+    run_flex,
+)
+from .fluctuation_pairing import FluctuationPairingRefusal, InteractionKernel
+from .stm import JobStoppedError, _is_cpp_stopped_exc
+
+__all__ = ["FlexHartreeFockResult", "density_matrix", "static_self_energy", "run_flex_hartree_fock"]
+
+
+def _density_matrix_from_green(state: FlexState, green: np.ndarray, mu: float) -> np.ndarray:
+    grid = state.grid
+    m = state.num_orb
+    d_sp = len(state.nk)
+    iw = 1j * grid.omegas.reshape((-1,) + (1,) * (d_sp + 2))
+    eye = np.eye(m).reshape((1,) * d_sp + (m, m))
+    c2 = state.h_k - float(mu) * eye
+    delta0 = grid.kT * np.sum(green - eye[None] / iw - c2[None] / iw**2, axis=0)
+    d_k = 0.5 * (delta0 + np.conj(np.swapaxes(delta0, -1, -2))) + 0.5 * eye - c2 * grid.beta / 4.0
+    return np.mean(d_k.reshape(-1, m, m), axis=0)
+
+
+def density_matrix(res: FlexResult) -> np.ndarray:
+    """
+    Local one-body density matrix per spin, `D_ab = <c^dag_b c_a> = -(1/N) sum_k G_ab(k, tau = beta^-)`,
+    with the `1 / (i w)` and `1 / (i w)^2` tails summed analytically. Its diagonal is
+    `res.orbital_occupations_per_spin`.
+    """
+    return _density_matrix_from_green(res.state, res.green, res.mu)
+
+
+def static_self_energy(kernel: InteractionKernel, dmat: np.ndarray) -> np.ndarray:
+    """`Sigma^HF` (an `M x M` Hermitian matrix) of the density matrix `dmat` (`D_ab = <c^dag_b c_a>` per spin)."""
+    pb = kernel.pairs
+    first, second = np.asarray(pb.first), np.asarray(pb.second)
+    _us, u_c = _kernel_matrices_on_mesh(kernel, (1, 1, 1))
+    u_c = np.asarray(u_c).reshape(pb.size, pb.size)
+    n_p = np.asarray(dmat)[second, first]  # n_P = <c^dag_{P1} c_{P2}> = D[P2, P1]
+    h_q = u_c @ n_p
+    m = int(np.asarray(dmat).shape[0])
+    out = np.zeros((m, m), dtype=np.complex128)
+    np.add.at(out, (second, first), h_q)
+    return 0.5 * (out + np.conj(out.T))
+
+
+@dataclass
+class FlexHartreeFockResult:
+    flex: FlexResult  # solution for `wtb_effective` (its `state.h_k` contains the static self-energy)
+    wtb_effective: WannierTightBinding
+    sigma_static: np.ndarray  # (M, M), same energy unit as the Hamiltonian
+    density_matrix: np.ndarray  # (M, M) per spin
+    reference_density_matrix: np.ndarray
+    mode: str
+    dynamic: bool
+    converged: bool
+    iterations: int
+    history: List[Dict[str, float]] = field(default_factory=list)
+    backend_used: str = "python"
+    warm_started: bool = False
+
+    def occupation_change_per_spin(self) -> np.ndarray:
+        """Orbital occupations per spin minus those of the non-interacting reference state."""
+        return np.real(np.diagonal(self.density_matrix) - np.diagonal(self._noninteracting))
+
+    _noninteracting: np.ndarray = field(default_factory=lambda: np.zeros((0, 0)), repr=False)
+
+
+def _with_onsite(wtb: WannierTightBinding, shift: np.ndarray) -> WannierTightBinding:
+    r_vec = np.asarray(wtb.r_vectors)
+    h_r = np.array(wtb.h_r_meV, dtype=np.complex128, copy=True)
+    ndeg = np.asarray(wtb.ndegen)
+    hit = np.nonzero(np.all(r_vec == 0, axis=1))[0]
+    if hit.size == 0:
+        r_vec = np.concatenate([r_vec, np.zeros((1, 3), dtype=r_vec.dtype)], axis=0)
+        h_r = np.concatenate([h_r, np.zeros((1,) + h_r.shape[1:], dtype=np.complex128)], axis=0)
+        ndeg = np.concatenate([ndeg, np.ones(1, dtype=ndeg.dtype)])
+        idx = r_vec.shape[0] - 1
+    else:
+        idx = int(hit[0])
+    h_r[idx] += shift * float(ndeg[idx])
+    return replace(wtb, r_vectors=r_vec, ndegen=ndeg, h_r_meV=h_r)
+
+
+def run_flex_hartree_fock(
+    wtb: WannierTightBinding,
+    kernel: InteractionKernel,
+    *,
+    kT: float,
+    density: float,
+    mode: str = "relative",
+    dynamic: bool = True,
+    hf_mixing: float = 0.5,
+    hf_tol: float = 1.0e-5,
+    hf_max_iter: int = 60,
+    initial_sigma_static: np.ndarray | None = None,
+    use_cpp: bool = False,
+    **flex_kwargs: Any,
+) -> FlexHartreeFockResult:
+    """
+    FLEX normal state with a self-consistent static self-energy (see the module docstring).
+
+    `mode`: `"relative"` (static self-energy of the change of the density matrix from the
+    non-interacting state) or `"full"`. `hf_tol` is the largest change of `Sigma^HF` between
+    iterations, in the energy unit of the Hamiltonian. `dynamic=False` solves the Hartree-Fock
+    equations alone. When `use_cpp=True` and `equipoise_cpp` is available, executes a single
+    integrated C++20 + `kamepoolalloc` SCF loop (simultaneously updating `Sigma(k, i w_n)` and
+    `Sigma^HF` with optional joint Pulay/DIIS acceleration, or skipping intermediate bubble FFTs
+    when `dynamic=False`). Remaining keyword arguments (`nk`, `n_freq`, `tol`, `diis_history`, ...)
+    go to `run_flex`.
+    """
+    from .fluctuation_flex_gap import noninteracting_reference
+
+    md = str(mode).strip().lower()
+    if md not in ("relative", "full"):
+        raise ValueError("mode must be 'relative' or 'full'.")
+    if not 0.0 < float(hf_mixing) <= 1.0:
+        raise ValueError("hf_mixing must be in (0, 1].")
+    if int(hf_max_iter) < 1:
+        raise ValueError("hf_max_iter must be >= 1.")
+
+    nk: int | Sequence[int] = flex_kwargs.get("nk", 16)
+    n_freq = int(flex_kwargs.get("n_freq", 128))
+    shift_fermi = bool(flex_kwargs.get("shift_fermi", True))
+    max_bytes = float(flex_kwargs.get("max_bytes", 2.0e9))
+    nk_tup = _normalize_nk(nk)
+    nk_tot = int(np.prod(nk_tup))
+    m_orb = int(wtb.num_wann)
+    pb = kernel.pairs
+
+    cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        pair_factor = 1.5
+        orb_factor = 3.0
+        size = 16.0 * 2 * n_freq * nk_tot * (pair_factor * pb.size * pb.size + orb_factor * m_orb * m_orb)
+        if size > max_bytes:
+            raise FluctuationPairingRefusal(
+                f"FLEX arrays would need about {size / 1e9:.1f} GB (> max_bytes); reduce nk, n_freq or the pair basis.",
+                {"reason": "flex_too_large", "bytes": size},
+            )
+        h_k0 = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+        state0 = FlexState(
+            h_k=h_k0,
+            nk=nk_tup,
+            grid=_Grid(kT=float(kT), n_freq=n_freq),
+            pairs=pb,
+            density=float(density),
+            orbital_labels=[str(s) for s in wtb.orbital_labels],
+        )
+        cpp_dict = _pack_cpp_model_dict(state0, kernel)
+        initial_sigma = flex_kwargs.get("initial_sigma", None)
+        initial_mu = flex_kwargs.get("initial_mu", None)
+        init_sig = None if initial_sigma is None else np.ascontiguousarray(initial_sigma, dtype=np.complex128)
+        init_hf = None if initial_sigma_static is None else np.ascontiguousarray(initial_sigma_static, dtype=np.complex128)
+        init_mu_val = float(np.mean(np.linalg.eigvalsh(h_k0))) if initial_mu is None else float(initial_mu)
+        mixing = float(flex_kwargs.get("mixing", 0.5))
+        tol = float(flex_kwargs.get("tol", 1.0e-6))
+        max_iter = int(flex_kwargs.get("max_iter", 200))
+        ramp = [float(f) for f in flex_kwargs.get("ramp", (0.5, 1.0))]
+        max_ramp_splits = int(flex_kwargs.get("max_ramp_splits", 40))
+        diis_history = int(flex_kwargs.get("diis_history", 0))
+        try:
+            raw = cpp_mod.run_flex_cpp(
+                nk=cpp_dict["nk"],
+                num_orb=cpp_dict["num_orb"],
+                n_freq=cpp_dict["n_freq"],
+                kT=cpp_dict["kT"],
+                density=cpp_dict["density"],
+                pair_first=cpp_dict["pair_first"],
+                pair_second=cpp_dict["pair_second"],
+                h_k=cpp_dict["h_k"],
+                u_spin_local=cpp_dict["u_spin_local"],
+                u_charge_local=cpp_dict["u_charge_local"],
+                u_bare_local=cpp_dict["u_bare_local"],
+                u_spin_q=cpp_dict["u_spin_q"],
+                u_charge_q=cpp_dict["u_charge_q"],
+                mixing=mixing,
+                tol=tol,
+                max_iter=max_iter,
+                ramp=ramp,
+                max_ramp_splits=max_ramp_splits,
+                diis_history=diis_history,
+                return_full_x0=True,
+                initial_sigma=init_sig,
+                initial_mu=init_mu_val,
+                hf_mode=md,
+                dynamic=bool(dynamic),
+                hf_mixing=float(hf_mixing),
+                hf_tol=float(hf_tol),
+                hf_max_iter=int(hf_max_iter),
+                initial_sigma_static=init_hf,
+            )
+        except BaseException as exc:
+            if _is_cpp_stopped_exc(exc):
+                raise JobStoppedError("FLEX+HF run stopped cooperatively") from exc
+            raise
+        if raw["refusal_reason"]:
+            frac = float(raw["failed_fraction"])
+            done_frac = float(raw["last_converged_fraction"])
+            a_s = float(raw["alpha_spin"])
+            a_c = float(raw["alpha_charge"])
+            n_split_err = int(raw["n_splits"])
+            raise FluctuationPairingRefusal(
+                f"The dressed Stoner factor reached 1 at interaction fraction {frac:g} (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}) "
+                f"after {n_split_err} refinements of the ramp; the self-consistent paramagnetic state was not reached.",
+                {"reason": "flex_stoner_unstable", "fraction": frac, "last_converged_fraction": done_frac, "alpha_spin": a_s, "alpha_charge": a_c},
+            )
+
+        nt = 2 * n_freq
+        sig_stat = np.asarray(raw["sigma_static"], dtype=np.complex128).reshape(m_orb, m_orb)
+        dm_out = np.asarray(raw["density_matrix"], dtype=np.complex128).reshape(m_orb, m_orb)
+        d_ref_out = np.asarray(raw["reference_density_matrix"], dtype=np.complex128).reshape(m_orb, m_orb)
+        d_free_out = np.asarray(raw["noninteracting_density_matrix"], dtype=np.complex128).reshape(m_orb, m_orb)
+        hk_eff = np.asarray(raw["h_k_effective"], dtype=np.complex128).reshape(nk_tup + (m_orb, m_orb))
+
+        eff_state = FlexState(
+            h_k=hk_eff,
+            nk=nk_tup,
+            grid=state0.grid,
+            pairs=pb,
+            density=float(density),
+            orbital_labels=state0.orbital_labels,
+        )
+        flex_hist = list(raw["history"])
+        flex_res = FlexResult(
+            state=eff_state,
+            kernel=kernel,
+            mu=float(raw["mu"]),
+            mu_noninteracting=float(raw["mu_noninteracting"]),
+            sigma=np.asarray(raw["sigma"]).reshape((nt,) + nk_tup + (m_orb, m_orb)),
+            green=np.asarray(raw["green"]).reshape((nt,) + nk_tup + (m_orb, m_orb)),
+            x0=np.asarray(raw["x0"]).reshape((nt,) + nk_tup + (pb.size, pb.size)),
+            alpha_spin=float(raw["alpha_spin"]),
+            alpha_charge=float(raw["alpha_charge"]),
+            alpha_spin_bare=float(raw["alpha_spin_bare"]),
+            orbital_occupations_per_spin=np.asarray(raw["orbital_occupations_per_spin"], dtype=np.float64),
+            converged=bool(raw["converged"]),
+            iterations=int(raw["iterations"]) if bool(dynamic) else 0,
+            history=flex_hist if bool(dynamic) else [],
+            x0_jump=np.asarray(raw["x0_jump"]).reshape(nk_tup + (pb.size, pb.size)),
+            backend_used="cpp20_kamestm",
+            warm_started=bool(raw["warm_started"]),
+        )
+        hf_hist = [
+            {
+                "iteration": float(idx_h + 1),
+                "fraction": float(h.get("fraction", 1.0)),
+                "change": float(h.get("hf_change", 0.0)),
+                "residual": float(h.get("residual", 0.0)),
+                "alpha_spin": float(h.get("alpha_spin", 0.0)),
+                "alpha_charge": float(h.get("alpha_charge", 0.0)),
+            }
+            for idx_h, h in enumerate(flex_hist)
+        ]
+        return FlexHartreeFockResult(
+            flex=flex_res,
+            wtb_effective=_with_onsite(wtb, sig_stat),
+            sigma_static=sig_stat,
+            density_matrix=dm_out,
+            reference_density_matrix=d_ref_out,
+            mode=md,
+            dynamic=bool(dynamic),
+            converged=bool(raw["converged"]),
+            iterations=int(raw["iterations"]),
+            history=hf_hist,
+            backend_used="cpp20_kamestm",
+            warm_started=bool(raw["warm_started"]),
+            _noninteracting=d_free_out,
+        )
+
+    ref_kw = {k: v for k, v in flex_kwargs.items() if k in ("nk", "n_freq", "shift_fermi")}
+    h_k0 = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+    grid = _Grid(kT=float(kT), n_freq=n_freq)
+    state0 = FlexState(
+        h_k=h_k0,
+        nk=nk_tup,
+        grid=grid,
+        pairs=pb,
+        density=float(density),
+        orbital_labels=[str(s) for s in wtb.orbital_labels],
+    )
+    mu_free, g_free = _solve_mu(state0, None, float(np.mean(np.linalg.eigvalsh(h_k0))))
+    d_free = _density_matrix_from_green(state0, g_free, mu_free)
+    d_ref = d_free if md == "relative" else np.zeros_like(d_free)
+    m = d_free.shape[0]
+    warm_hf = initial_sigma_static is not None
+    if warm_hf:
+        hf = np.array(initial_sigma_static, dtype=np.complex128, copy=True).reshape(m, m)
+        hf = 0.5 * (hf + np.conj(hf.T))
+    else:
+        hf = np.zeros((m, m), dtype=np.complex128)
+    history: List[Dict[str, float]] = []
+    res: FlexResult | None = None
+    converged = False
+    it = 0
+
+    if not dynamic:
+        diis_hist = int(flex_kwargs.get("diis_history", 0))
+        hf_diis = _PyDiis(diis_hist)
+        mu_cur = mu_free if flex_kwargs.get("initial_mu") is None else float(flex_kwargs["initial_mu"])
+        have_g = not warm_hf
+        dm = d_free
+        for it in range(1, int(hf_max_iter) + 1):
+            if not have_g:
+                st_eff = FlexState(
+                    h_k=h_k0 + hf,
+                    nk=nk_tup,
+                    grid=grid,
+                    pairs=pb,
+                    density=float(density),
+                    orbital_labels=state0.orbital_labels,
+                )
+                mu_cur, g_cur = _solve_mu(st_eff, None, mu_cur)
+                dm = _density_matrix_from_green(st_eff, g_cur, mu_cur)
+                have_g = True
+            new = static_self_energy(kernel, dm - d_ref)
+            diff = float(np.max(np.abs(new - hf)))
+            history.append({"iteration": float(it), "change": diff, "alpha_spin": 0.0, "alpha_charge": 0.0})
+            if diff <= float(hf_tol):
+                converged = True
+                break
+            hf = hf_diis.step(hf, new, float(hf_mixing))
+            hf = 0.5 * (hf + np.conj(hf.T))
+            have_g = False
+        w_eff = _with_onsite(wtb, hf)
+        res = noninteracting_reference(w_eff, kernel, kT=kT, density=density, **ref_kw)
+        if history:
+            history[-1]["alpha_spin"] = float(res.alpha_spin)
+            history[-1]["alpha_charge"] = float(res.alpha_charge)
+        return FlexHartreeFockResult(
+            flex=res,
+            wtb_effective=w_eff,
+            sigma_static=hf,
+            density_matrix=density_matrix(res),
+            reference_density_matrix=d_ref,
+            mode=md,
+            dynamic=False,
+            converged=bool(converged),
+            iterations=int(it),
+            history=history,
+            backend_used="python",
+            warm_started=bool(warm_hf),
+            _noninteracting=d_free,
+        )
+
+    py_flex_kwargs = dict(flex_kwargs)
+    for it in range(1, int(hf_max_iter) + 1):
+        w_eff = _with_onsite(wtb, hf)
+        if res is not None and res.converged:
+            py_flex_kwargs["initial_sigma"] = res.sigma
+            py_flex_kwargs["initial_mu"] = res.mu
+        res = run_flex(w_eff, kernel, kT=kT, density=density, use_cpp=False, **py_flex_kwargs)
+        dm = density_matrix(res)
+        new = static_self_energy(kernel, dm - d_ref)
+        diff = float(np.max(np.abs(new - hf)))
+        history.append({"iteration": float(it), "change": diff, "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)})
+        if diff <= float(hf_tol):
+            converged = True
+            break
+        hf = (1.0 - float(hf_mixing)) * hf + float(hf_mixing) * new
+    assert res is not None
+    return FlexHartreeFockResult(
+        flex=res,
+        wtb_effective=_with_onsite(wtb, hf),
+        sigma_static=hf,
+        density_matrix=density_matrix(res),
+        reference_density_matrix=d_ref,
+        mode=md,
+        dynamic=True,
+        converged=bool(converged and res.converged),
+        iterations=int(it),
+        history=history,
+        backend_used="python",
+        warm_started=bool(warm_hf or flex_kwargs.get("initial_sigma") is not None),
+        _noninteracting=d_free,
+    )

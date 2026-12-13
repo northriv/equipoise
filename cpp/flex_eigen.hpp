@@ -698,6 +698,15 @@ struct FlexRunOptionsCpp {
     bool has_initial_sigma = false;
     double initial_mu = 0.0;
     const std::complex<double>* initial_sigma_ptr = nullptr;
+
+    // Optional integrated static Hartree-Fock self-energy (`"none"`, `"relative"`, `"full"`).
+    std::string hf_mode = "none";
+    bool dynamic = true;
+    double hf_mixing = 0.5;
+    double hf_tol = 1.0e-5;
+    int hf_max_iter = 60;
+    bool has_initial_sigma_static = false;
+    const std::complex<double>* initial_sigma_static_ptr = nullptr;
 };
 
 struct FlexHistoryEntryCpp {
@@ -707,6 +716,7 @@ struct FlexHistoryEntryCpp {
     double alpha_spin = 0.0;
     double alpha_charge = 0.0;
     double mu = 0.0;
+    double hf_change = 0.0;
 };
 
 struct FlexRunResultCpp {
@@ -725,6 +735,15 @@ struct FlexRunResultCpp {
     flex_detail::KameComplexBuf green;    // [2N * Nk * M * M]
     flex_detail::KameComplexBuf x0;       // [2N * Nk * P * P] if return_full_x0
     flex_detail::KameComplexBuf x0_jump;  // [Nk * P * P]
+
+    // Populated when `opts.hf_mode != "none"`:
+    std::string hf_mode = "none";
+    bool dynamic = true;
+    flex_detail::KameComplexBuf sigma_static;                   // [M * M]
+    flex_detail::KameComplexBuf density_matrix;                 // [M * M]
+    flex_detail::KameComplexBuf reference_density_matrix;       // [M * M]
+    flex_detail::KameComplexBuf noninteracting_density_matrix;  // [M * M]
+    flex_detail::KameComplexBuf h_k_effective;                  // [Nk * M * M]
 
     // Non-empty when refused due to Stoner instability along the ramp
     std::string refusal_reason;
@@ -762,7 +781,10 @@ struct FlexScanPointResultCpp {
     double alpha_charge = 0.0;
     double alpha_spin_bare = 0.0;
     double residual = 0.0;
+    double hf_change = 0.0;
     Eigen::VectorXd orbital_occupations_per_spin;
+    Eigen::MatrixXcd sigma_static;
+    Eigen::MatrixXcd density_matrix;
     Eigen::VectorXd gap_eigenvalues;
     Eigen::VectorXd gap_residuals;
     Eigen::VectorXd gap_frequency_parity;
@@ -785,13 +807,15 @@ inline void compute_green_(
     const FlexTimeGridCpp& grid,
     double mu,
     const cd* sigma_ptr,
-    cd* g_out
+    cd* g_out,
+    const cd* hk_override = nullptr
 ) {
     const int nt = grid.n_tau;
     const int nk = model.nk_total();
     const int m = model.num_orb;
     const std::size_t mm = static_cast<std::size_t>(m * m);
     const std::size_t total = static_cast<std::size_t>(nt) * static_cast<std::size_t>(nk);
+    const cd* hk_base = hk_override ? hk_override : model.h_k.data();
 
     struct WorkerTls {
         Eigen::PartialPivLU<RowMatXcd> lu;
@@ -808,7 +832,7 @@ inline void compute_green_(
             const int l = static_cast<int>(idx / static_cast<std::size_t>(nk));
             const int ik = static_cast<int>(idx % static_cast<std::size_t>(nk));
             const cd z(mu, grid.omegas[static_cast<std::size_t>(l)]);
-            const cd* hk = model.h_k.data() + static_cast<std::size_t>(ik) * mm;
+            const cd* hk = hk_base + static_cast<std::size_t>(ik) * mm;
             const cd* sig = sigma_ptr ? (sigma_ptr + idx * mm) : nullptr;
             cd* dst = g_out + idx * mm;
 
@@ -847,16 +871,18 @@ inline std::pair<double, Eigen::VectorXd> compute_density_(
     const FlexModelInputCpp& model,
     const FlexTimeGridCpp& grid,
     const cd* g_w,
-    double mu
+    double mu,
+    const cd* hk_override = nullptr
 ) {
     const int nt = grid.n_tau;
     const int nk = model.nk_total();
     const int m = model.num_orb;
     const std::size_t mm = static_cast<std::size_t>(m * m);
+    const cd* hk_base = hk_override ? hk_override : model.h_k.data();
     Eigen::VectorXd occ = Eigen::VectorXd::Zero(m);
 
     for (int ik = 0; ik < nk; ++ik) {
-        const cd* hk = model.h_k.data() + static_cast<std::size_t>(ik) * mm;
+        const cd* hk = hk_base + static_cast<std::size_t>(ik) * mm;
         for (int a = 0; a < m; ++a) {
             const double c2 = std::real(hk[static_cast<std::size_t>(a * m + a)]) - mu;
             double sum_re = 0.0;
@@ -871,6 +897,75 @@ inline std::pair<double, Eigen::VectorXd> compute_density_(
     }
     occ /= static_cast<double>(nk);
     return {2.0 * occ.sum(), occ};
+}
+
+// Local one-body density matrix per spin `D_ab = <c^dag_b c_a> = -(1/Nk) sum_k G_ab(k, tau = beta^-)`
+// with analytic `1/(i w) + c2/(i w)^2` tail summation, matching `fluctuation_flex_hf.density_matrix`.
+inline RowMatXcd compute_density_matrix_(
+    const FlexModelInputCpp& model,
+    const FlexTimeGridCpp& grid,
+    const cd* g_w,
+    double mu,
+    const cd* hk_override = nullptr
+) {
+    const int nt = grid.n_tau;
+    const int nk = model.nk_total();
+    const int m = model.num_orb;
+    const std::size_t mm = static_cast<std::size_t>(m * m);
+    const cd* hk_base = hk_override ? hk_override : model.h_k.data();
+
+    double inv_om2_sum = 0.0;
+    for (int l = 0; l < nt; ++l) {
+        const double om = grid.omegas[static_cast<std::size_t>(l)];
+        inv_om2_sum += 1.0 / (om * om);
+    }
+
+    RowMatXcd c2_sum = RowMatXcd::Zero(m, m);
+    for (int ik = 0; ik < nk; ++ik) {
+        Eigen::Map<const RowMatXcd> hk_map(hk_base + static_cast<std::size_t>(ik) * mm, m, m);
+        c2_sum.noalias() += hk_map;
+    }
+    c2_sum.diagonal().array() -= cd(mu * static_cast<double>(nk), 0.0);
+
+    RowMatXcd g_sum = RowMatXcd::Zero(m, m);
+    const std::size_t lk_tot = static_cast<std::size_t>(nt) * static_cast<std::size_t>(nk);
+    for (std::size_t lk = 0; lk < lk_tot; ++lk) {
+        Eigen::Map<const RowMatXcd> g_map(g_w + lk * mm, m, m);
+        g_sum.noalias() += g_map;
+    }
+
+    const double inv_nk = 1.0 / static_cast<double>(nk);
+    const RowMatXcd c2_mean = c2_sum * inv_nk;
+    const RowMatXcd delta0_mean = grid.kT * (g_sum * inv_nk + c2_mean * inv_om2_sum);
+    return 0.5 * (delta0_mean + delta0_mean.adjoint()) +
+           0.5 * RowMatXcd::Identity(m, m) -
+           (0.25 * grid.beta) * (0.5 * (c2_mean + c2_mean.adjoint()));
+}
+
+// Static (Hartree-Fock) self-energy `Sigma^HF_{Q2 Q1} = sum_P (scale * U^c_{QP}(q=0)) dmat_diff[P2, P1]`.
+inline RowMatXcd compute_static_self_energy_(
+    const FlexModelInputCpp& model,
+    const RowMatXcd& dmat_diff,
+    double interaction_scale
+) {
+    const int m = model.num_orb;
+    const int p_dim = model.num_pairs;
+    const cd* uc_q0_ptr = model.u_is_q_dependent ? model.u_charge_q.data() : model.u_charge_local.data();
+    Eigen::Map<const RowMatXcd> uc_q0(uc_q0_ptr, p_dim, p_dim);
+    Eigen::VectorXcd n_p(p_dim);
+    for (int p = 0; p < p_dim; ++p) {
+        const int f_p = model.pair_first[static_cast<std::size_t>(p)];
+        const int s_p = model.pair_second[static_cast<std::size_t>(p)];
+        n_p(p) = dmat_diff(s_p, f_p);
+    }
+    const Eigen::VectorXcd h_q = (interaction_scale * uc_q0) * n_p;
+    RowMatXcd out = RowMatXcd::Zero(m, m);
+    for (int q = 0; q < p_dim; ++q) {
+        const int f_q = model.pair_first[static_cast<std::size_t>(q)];
+        const int s_q = model.pair_second[static_cast<std::size_t>(q)];
+        out(s_q, f_q) += h_q(q);
+    }
+    return 0.5 * (out + out.adjoint());
 }
 
 inline double compute_density_slope_(
@@ -912,12 +1007,13 @@ inline double solve_mu_(
     const cd* sigma_ptr,
     double mu_start,
     cd* g_out,
-    double tol = 1.0e-10
+    double tol = 1.0e-10,
+    const cd* hk_override = nullptr
 ) {
     double mu = mu_start;
     for (int step = 0; step < 12; ++step) {
-        compute_green_(model, grid, mu, sigma_ptr, g_out);
-        const double f = compute_density_(model, grid, g_out, mu).first - model.density;
+        compute_green_(model, grid, mu, sigma_ptr, g_out, hk_override);
+        const double f = compute_density_(model, grid, g_out, mu, hk_override).first - model.density;
         if (std::abs(f) <= tol) return mu;
         const double slope = compute_density_slope_(model, grid, g_out);
         if (!(slope > 0.0) || std::abs(f / slope) > 50.0 * std::max(grid.kT, 1.0e-3) + 1.0) {
@@ -927,8 +1023,8 @@ inline double solve_mu_(
     }
 
     auto dens_err = [&](double mu_val) -> double {
-        compute_green_(model, grid, mu_val, sigma_ptr, g_out);
-        return compute_density_(model, grid, g_out, mu_val).first - model.density;
+        compute_green_(model, grid, mu_val, sigma_ptr, g_out, hk_override);
+        return compute_density_(model, grid, g_out, mu_val, hk_override).first - model.density;
     };
 
     double step_w = 0.25 * std::max(grid.kT, 1.0e-3) * 8.0;
@@ -961,7 +1057,7 @@ inline double solve_mu_(
         if (!(lo < mid && mid < hi)) mid = 0.5 * (lo + hi);
         const double fm = dens_err(mid);
         if (std::abs(fm) <= tol || (hi - lo) <= 1.0e-14 * std::max(1.0, std::abs(mid))) {
-            compute_green_(model, grid, mid, sigma_ptr, g_out);
+            compute_green_(model, grid, mid, sigma_ptr, g_out, hk_override);
             return mid;
         }
         if (fm > 0.0) {
@@ -972,7 +1068,7 @@ inline double solve_mu_(
             flo = fm;
         }
     }
-    compute_green_(model, grid, mid, sigma_ptr, g_out);
+    compute_green_(model, grid, mid, sigma_ptr, g_out, hk_override);
     return mid;
 }
 
@@ -984,7 +1080,8 @@ inline void compute_g_r_tau_(
     const FlexFft3DPlan& fft3,
     const cd* g_w,
     double mu,
-    cd* g_r_out
+    cd* g_r_out,
+    const cd* hk_override = nullptr
 ) {
     const int nt = grid.n_tau;
     const int nk = model.nk_total();
@@ -992,6 +1089,7 @@ inline void compute_g_r_tau_(
     const std::size_t mm = static_cast<std::size_t>(m * m);
     const std::size_t stride_w = static_cast<std::size_t>(nk) * mm;
     const std::size_t stride_tau = static_cast<std::size_t>(nk) * mm;
+    const cd* hk_base = hk_override ? hk_override : model.h_k.data();
 
     // 1. Fermionic i w_n -> tau_j at each (ik, a, b)
     const std::size_t kab_tot = static_cast<std::size_t>(nk) * mm;
@@ -1004,7 +1102,7 @@ inline void compute_g_r_tau_(
             const std::size_t a = ab / static_cast<std::size_t>(m);
             const std::size_t b = ab % static_cast<std::size_t>(m);
             const cd c1 = (a == b) ? cd(1.0, 0.0) : cd(0.0, 0.0);
-            const cd c2 = model.h_k[ik * mm + ab] - ((a == b) ? cd(mu, 0.0) : cd(0.0, 0.0));
+            const cd c2 = hk_base[ik * mm + ab] - ((a == b) ? cd(mu, 0.0) : cd(0.0, 0.0));
             grid.fermion_to_tau_1d(g_w + kab, stride_w, c1, c2, g_r_out + kab, stride_tau, scratch.data());
         }
     );
@@ -1416,10 +1514,28 @@ public:
     }
 
     bool step(const cd* sig_cur, const cd* sig_new, double mix, cd* sig_next_out) {
-        if (max_hist_ < 2) {
-            for (std::size_t i = 0; i < dim_; ++i) {
-                sig_next_out[i] = (1.0 - mix) * sig_cur[i] + mix * sig_new[i];
+        return step_split(sig_cur, sig_new, dim_, mix, mix, sig_next_out);
+    }
+
+    bool step_split(
+        const cd* sig_cur,
+        const cd* sig_new,
+        std::size_t split_idx,
+        double mix_first,
+        double mix_second,
+        cd* sig_next_out
+    ) {
+        const std::size_t split = std::min(split_idx, dim_);
+        auto linear_fallback = [&]() {
+            for (std::size_t i = 0; i < split; ++i) {
+                sig_next_out[i] = (1.0 - mix_first) * sig_cur[i] + mix_first * sig_new[i];
             }
+            for (std::size_t i = split; i < dim_; ++i) {
+                sig_next_out[i] = (1.0 - mix_second) * sig_cur[i] + mix_second * sig_new[i];
+            }
+        };
+        if (max_hist_ < 2) {
+            linear_fallback();
             return false;
         }
         if (static_cast<int>(sigs_.size()) >= max_hist_) {
@@ -1436,9 +1552,7 @@ public:
 
         const int m = static_cast<int>(sigs_.size());
         if (m < 2) {
-            for (std::size_t i = 0; i < dim_; ++i) {
-                sig_next_out[i] = (1.0 - mix) * sig_cur[i] + mix * sig_new[i];
-            }
+            linear_fallback();
             return false;
         }
 
@@ -1459,9 +1573,7 @@ public:
             kkt(m, i) = 1.0;
         }
         if (!(max_diag > 0.0)) {
-            for (std::size_t i = 0; i < dim_; ++i) {
-                sig_next_out[i] = (1.0 - mix) * sig_cur[i] + mix * sig_new[i];
-            }
+            linear_fallback();
             return false;
         }
         const double reg = 1.0e-13 * max_diag;
@@ -1471,9 +1583,7 @@ public:
         rhs(m) = 1.0;
         Eigen::VectorXd sol = kkt.colPivHouseholderQr().solve(rhs);
         if (!sol.allFinite() || sol.head(m).cwiseAbs().maxCoeff() > 8.0) {
-            for (std::size_t i = 0; i < dim_; ++i) {
-                sig_next_out[i] = (1.0 - mix) * sig_cur[i] + mix * sig_new[i];
-            }
+            linear_fallback();
             return false;
         }
 
@@ -1482,8 +1592,11 @@ public:
             const double cj = sol(j);
             const cd* sj = sigs_[static_cast<std::size_t>(j)].data();
             const cd* rj = resids_[static_cast<std::size_t>(j)].data();
-            for (std::size_t i = 0; i < dim_; ++i) {
-                sig_next_out[i] += cj * (sj[i] + mix * rj[i]);
+            for (std::size_t i = 0; i < split; ++i) {
+                sig_next_out[i] += cj * (sj[i] + mix_first * rj[i]);
+            }
+            for (std::size_t i = split; i < dim_; ++i) {
+                sig_next_out[i] += cj * (sj[i] + mix_second * rj[i]);
             }
         }
         return true;
@@ -1498,10 +1611,26 @@ private:
 
 }  // namespace flex_detail
 
-// Runs self-consistent FLEX normal state in C++20 + Eigen + kamepoolalloc.
+// Runs self-consistent FLEX normal state (with optional integrated static Hartree-Fock self-energy)
+// in C++20 + Eigen + kamepoolalloc.
 inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexRunOptionsCpp& opts) {
     using namespace flex_detail;
     const auto t_start = std::chrono::steady_clock::now();
+
+    if (opts.hf_mode != "none" && opts.hf_mode != "relative" && opts.hf_mode != "full") {
+        throw std::invalid_argument("FlexRunOptionsCpp: hf_mode must be 'none', 'relative', or 'full'");
+    }
+    if (!opts.dynamic && opts.hf_mode == "none") {
+        throw std::invalid_argument("FlexRunOptionsCpp: dynamic=false requires hf_mode='relative' or 'full'");
+    }
+    if (opts.hf_mode != "none") {
+        if (!(opts.hf_mixing > 0.0 && opts.hf_mixing <= 1.0)) {
+            throw std::invalid_argument("FlexRunOptionsCpp: hf_mixing must be in (0, 1]");
+        }
+        if (opts.hf_max_iter < 1) {
+            throw std::invalid_argument("FlexRunOptionsCpp: hf_max_iter must be >= 1");
+        }
+    }
 
     FlexTimeGridCpp grid(model.kT, model.n_freq);
     FlexFft3DPlan fft3(model.n1, model.n2, model.n3);
@@ -1513,6 +1642,7 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     const int p_dim = model.num_pairs;
     const std::size_t mm = static_cast<std::size_t>(m * m);
     const std::size_t pp = static_cast<std::size_t>(p_dim * p_dim);
+    const std::size_t hk_elems = static_cast<std::size_t>(nk) * mm;
     const std::size_t sig_elems = static_cast<std::size_t>(nt) * static_cast<std::size_t>(nk) * mm;
     const std::size_t gr_elems = static_cast<std::size_t>(nt + 1) * static_cast<std::size_t>(nk) * mm;
     const std::size_t x0_pos_elems = static_cast<std::size_t>(n_pos) * static_cast<std::size_t>(nk) * pp;
@@ -1527,6 +1657,8 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     const double mu_guess = tr_sum / static_cast<double>(std::max(1, nk * m));
 
     FlexRunResultCpp res;
+    res.hf_mode = opts.hf_mode;
+    res.dynamic = opts.dynamic;
     res.sigma.resize(sig_elems, true);
     res.green.resize(sig_elems, false);
     res.x0_jump.resize(static_cast<std::size_t>(nk) * pp, true);
@@ -1534,6 +1666,331 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     KameComplexBuf g_r(gr_elems);
     KameComplexBuf x0_pos(x0_pos_elems);
 
+    auto run_h = current_thread_run_handle();
+    if (run_h && !run_h->in_worker_pool()) {
+        run_h->check_or_throw_stopped();
+    }
+
+    // -------------------------------------------------------------------------
+    // Integrated Static Hartree-Fock (`hf_mode == "relative" | "full"`)
+    // -------------------------------------------------------------------------
+    if (opts.hf_mode != "none") {
+        const double mu_free = solve_mu_(model, grid, nullptr, mu_guess, res.green.data());
+        const RowMatXcd d_free = compute_density_matrix_(model, grid, res.green.data(), mu_free);
+        const RowMatXcd d_ref = (opts.hf_mode == "relative") ? d_free : RowMatXcd::Zero(m, m);
+
+        KameComplexBuf hk_eff(hk_elems);
+        auto fill_hk_eff = [&](const RowMatXcd& hf_mat) {
+            for (int ik = 0; ik < nk; ++ik) {
+                const cd* src = model.h_k.data() + static_cast<std::size_t>(ik) * mm;
+                cd* dst = hk_eff.data() + static_cast<std::size_t>(ik) * mm;
+                for (std::size_t ab = 0; ab < mm; ++ab) {
+                    dst[ab] = src[ab] + hf_mat.data()[ab];
+                }
+            }
+        };
+
+        auto store_hf_outputs = [&](const RowMatXcd& hf_mat, const RowMatXcd& dm_mat) {
+            res.sigma_static.resize(mm);
+            res.density_matrix.resize(mm);
+            res.reference_density_matrix.resize(mm);
+            res.noninteracting_density_matrix.resize(mm);
+            res.h_k_effective.resize(hk_elems);
+            std::memcpy(res.sigma_static.data(), hf_mat.data(), mm * sizeof(cd));
+            std::memcpy(res.density_matrix.data(), dm_mat.data(), mm * sizeof(cd));
+            std::memcpy(res.reference_density_matrix.data(), d_ref.data(), mm * sizeof(cd));
+            std::memcpy(res.noninteracting_density_matrix.data(), d_free.data(), mm * sizeof(cd));
+            std::memcpy(res.h_k_effective.data(), hk_eff.data(), hk_elems * sizeof(cd));
+        };
+
+        // Case A: Pure static Hartree-Fock (`dynamic == false`, zero intermediate bubble FFTs!)
+        if (!opts.dynamic) {
+            RowMatXcd hf = RowMatXcd::Zero(m, m);
+            double mu = mu_free;
+            bool have_green_for_hf = true;
+            if (opts.has_initial_sigma_static && opts.initial_sigma_static_ptr != nullptr) {
+                hf = Eigen::Map<const RowMatXcd>(opts.initial_sigma_static_ptr, m, m);
+                hf = (0.5 * (hf + hf.adjoint())).eval();
+                mu = opts.initial_mu;
+                have_green_for_hf = false;
+                res.warm_started = true;
+            }
+            fill_hk_eff(hf);
+            RowMatXcd dm_cur = d_free;
+            FlexDiisAccelerator hf_diis(opts.diis_history, mm);
+            bool hf_converged = false;
+            int it_done = 0;
+
+            for (int it = 1; it <= opts.hf_max_iter; ++it) {
+                if (tls_stop_requested()) {
+                    if (run_h && !run_h->in_worker_pool()) run_h->check_or_throw_stopped();
+                    break;
+                }
+                it_done = it;
+                if (!have_green_for_hf) {
+                    mu = solve_mu_(model, grid, nullptr, mu, res.green.data(), 1.0e-10, hk_eff.data());
+                    dm_cur = compute_density_matrix_(model, grid, res.green.data(), mu, hk_eff.data());
+                    have_green_for_hf = true;
+                }
+                const RowMatXcd hf_new = compute_static_self_energy_(model, dm_cur - d_ref, 1.0);
+                const double hf_diff = (hf_new - hf).cwiseAbs().maxCoeff();
+                res.history.push_back({1.0, static_cast<double>(it), 0.0, 0.0, 0.0, mu, hf_diff});
+                if (run_h && !run_h->in_worker_pool()) {
+                    run_h->publish_krylov_iter("flex_hf_scf", static_cast<int64_t>(mm), it, opts.hf_max_iter, 0.0, 1.0, hf_diff);
+                }
+                if (hf_diff <= opts.hf_tol) {
+                    hf_converged = true;
+                    break;
+                }
+                hf_diis.step(hf.data(), hf_new.data(), opts.hf_mixing, hf.data());
+                hf = (0.5 * (hf + hf.adjoint())).eval();
+                fill_hk_eff(hf);
+                have_green_for_hf = false;
+            }
+
+            if (!have_green_for_hf) {
+                mu = solve_mu_(model, grid, nullptr, mu, res.green.data(), 1.0e-10, hk_eff.data());
+                dm_cur = compute_density_matrix_(model, grid, res.green.data(), mu, hk_eff.data());
+            }
+
+            // Build dressed (= bare of H_eff) bubble and Stoner factors once at the final HF state.
+            compute_g_r_tau_(model, grid, fft3, res.green.data(), mu, g_r.data(), hk_eff.data());
+            if (opts.return_full_x0) {
+                res.x0.resize(x0_full_elems, false);
+                compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), res.x0.data());
+            } else {
+                compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
+            }
+            const auto [a_s, a_c] = compute_stoner_factors_(model, x0_pos.data(), 1.0);
+            if (!res.history.empty()) {
+                res.history.back().alpha_spin = a_s;
+                res.history.back().alpha_charge = a_c;
+            }
+
+            res.mu = mu;
+            res.mu_noninteracting = mu;
+            res.alpha_spin = a_s;
+            res.alpha_charge = a_c;
+            res.alpha_spin_bare = a_s;
+            res.orbital_occupations_per_spin = dm_cur.diagonal().real();
+            res.converged = hf_converged;
+            res.iterations = it_done;
+            store_hf_outputs(hf, dm_cur);
+            res.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            return res;
+        }
+
+        // Case B: Joint Self-Consistent Static HF + Dynamical FLEX (`dynamic == true`)
+        RowMatXcd hf_committed = RowMatXcd::Zero(m, m);
+        double mu = mu_free;
+        std::vector<double> targets;
+        const bool has_sig_seed = (opts.has_initial_sigma && opts.initial_sigma_ptr != nullptr);
+        const bool has_hf_seed = (opts.has_initial_sigma_static && opts.initial_sigma_static_ptr != nullptr);
+        if (has_sig_seed || has_hf_seed) {
+            if (has_sig_seed) {
+                std::memcpy(res.sigma.data(), opts.initial_sigma_ptr, sig_elems * sizeof(cd));
+            }
+            if (has_hf_seed) {
+                hf_committed = Eigen::Map<const RowMatXcd>(opts.initial_sigma_static_ptr, m, m);
+                hf_committed = (0.5 * (hf_committed + hf_committed.adjoint())).eval();
+            }
+            fill_hk_eff(hf_committed);
+            mu = solve_mu_(model, grid, res.sigma.data(), opts.initial_mu, res.green.data(), 1.0e-10, hk_eff.data());
+            targets = {1.0};
+            res.warm_started = true;
+        } else {
+            fill_hk_eff(hf_committed);
+            for (double f : opts.ramp) {
+                if (f > 0.0 && f <= 1.0) targets.push_back(f);
+            }
+            targets.push_back(1.0);
+            std::sort(targets.begin(), targets.end());
+            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+            std::reverse(targets.begin(), targets.end());
+        }
+
+        KameComplexBuf sig_try(sig_elems);
+        KameComplexBuf sig_new(sig_elems);
+        KameComplexBuf g_try(sig_elems);
+
+        const double w_hf = std::sqrt(static_cast<double>(nt) * static_cast<double>(nk));
+        const double inv_w_hf = 1.0 / w_hf;
+        const std::size_t joint_dim = sig_elems + mm;
+        KameComplexBuf joint_cur(joint_dim);
+        KameComplexBuf joint_new(joint_dim);
+
+        double done_frac = 0.0;
+        double mix_dyn = opts.mixing;
+        double mix_hf = opts.hf_mixing;
+        int n_split = 0;
+        int total_it = 0;
+        bool converged = true;
+        double a_s = 0.0;
+        double a_c = 0.0;
+        const int step_max_iter =
+            std::max(opts.max_iter, opts.hf_max_iter) + ((opts.diis_history < 2) ? opts.hf_max_iter : 0);
+
+        while (!targets.empty()) {
+            if (tls_stop_requested()) {
+                if (run_h && !run_h->in_worker_pool()) run_h->check_or_throw_stopped();
+                break;
+            }
+            const double frac = targets.back();
+            std::memcpy(sig_try.data(), res.sigma.data(), sig_elems * sizeof(cd));
+            RowMatXcd hf_try = hf_committed;
+            fill_hk_eff(hf_try);
+            std::memcpy(g_try.data(), res.green.data(), sig_elems * sizeof(cd));
+            double mu_try = mu;
+            FlexDiisAccelerator diis(opts.diis_history, joint_dim);
+            std::string status = "max_iter";
+
+            for (int it = 0; it < step_max_iter; ++it) {
+                if (tls_stop_requested()) {
+                    if (run_h && !run_h->in_worker_pool()) run_h->check_or_throw_stopped();
+                    break;
+                }
+                compute_g_r_tau_(model, grid, fft3, g_try.data(), mu_try, g_r.data(), hk_eff.data());
+                compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
+                std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), frac);
+                if (a_s >= 1.0 || a_c >= 1.0) {
+                    status = "unstable";
+                    break;
+                }
+                compute_flex_self_energy_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), frac, sig_new.data());
+
+                double max_diff = 0.0;
+                double max_new = 0.0;
+                for (std::size_t i = 0; i < sig_elems; ++i) {
+                    max_diff = std::max(max_diff, std::abs(sig_new[i] - sig_try[i]));
+                    max_new = std::max(max_new, std::abs(sig_new[i]));
+                }
+                const double dyn_diff = max_diff / std::max(max_new, 1.0e-300);
+
+                const RowMatXcd dm_try = compute_density_matrix_(model, grid, g_try.data(), mu_try, hk_eff.data());
+                const RowMatXcd hf_new = compute_static_self_energy_(model, dm_try - d_ref, frac);
+                const double hf_diff = (hf_new - hf_try).cwiseAbs().maxCoeff();
+
+                ++total_it;
+                res.history.push_back({frac, static_cast<double>(it), dyn_diff, a_s, a_c, mu_try, hf_diff});
+                if (run_h && !run_h->in_worker_pool()) {
+                    run_h->publish_krylov_iter(
+                        "flex_hf_scf",
+                        static_cast<int64_t>(joint_dim),
+                        total_it,
+                        step_max_iter,
+                        a_s,
+                        1.0,
+                        std::max(dyn_diff, hf_diff)
+                    );
+                }
+                if (dyn_diff <= opts.tol && hf_diff <= opts.hf_tol) {
+                    status = "ok";
+                    break;
+                }
+
+                std::memcpy(joint_cur.data(), sig_try.data(), sig_elems * sizeof(cd));
+                std::memcpy(joint_new.data(), sig_new.data(), sig_elems * sizeof(cd));
+                for (std::size_t ab = 0; ab < mm; ++ab) {
+                    joint_cur[sig_elems + ab] = w_hf * hf_try.data()[ab];
+                    joint_new[sig_elems + ab] = w_hf * hf_new.data()[ab];
+                }
+                diis.step_split(joint_cur.data(), joint_new.data(), sig_elems, mix_dyn, mix_hf, joint_cur.data());
+                std::memcpy(sig_try.data(), joint_cur.data(), sig_elems * sizeof(cd));
+                for (std::size_t ab = 0; ab < mm; ++ab) {
+                    hf_try.data()[ab] = inv_w_hf * joint_cur[sig_elems + ab];
+                }
+                hf_try = (0.5 * (hf_try + hf_try.adjoint())).eval();
+                fill_hk_eff(hf_try);
+                mu_try = solve_mu_(model, grid, sig_try.data(), mu_try, g_try.data(), 1.0e-10, hk_eff.data());
+            }
+
+            if (status == "ok") {
+                std::memcpy(res.sigma.data(), sig_try.data(), sig_elems * sizeof(cd));
+                std::memcpy(res.green.data(), g_try.data(), sig_elems * sizeof(cd));
+                hf_committed = hf_try;
+                mu = mu_try;
+                done_frac = frac;
+                targets.pop_back();
+                continue;
+            }
+            if (status == "unstable") {
+                if (res.warm_started && done_frac == 0.0 && n_split == 0) {
+                    res.warm_started = false;
+                    res.sigma.set_zero();
+                    hf_committed.setZero();
+                    fill_hk_eff(hf_committed);
+                    mu = solve_mu_(model, grid, nullptr, mu_free, res.green.data());
+                    targets.clear();
+                    for (double f : opts.ramp) {
+                        if (f > 0.0 && f <= 1.0) targets.push_back(f);
+                    }
+                    targets.push_back(1.0);
+                    std::sort(targets.begin(), targets.end());
+                    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+                    std::reverse(targets.begin(), targets.end());
+                    continue;
+                }
+                ++n_split;
+                if (n_split > opts.max_ramp_splits || (frac - done_frac) < 1.0e-4) {
+                    res.refusal_reason = "flex_stoner_unstable";
+                    res.failed_fraction = frac;
+                    res.last_converged_fraction = done_frac;
+                    res.n_splits = n_split - 1;
+                    res.alpha_spin = a_s;
+                    res.alpha_charge = a_c;
+                    res.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                    return res;
+                }
+                targets.push_back(0.5 * (done_frac + frac));
+                if ((frac - done_frac) < 0.02) {
+                    mix_dyn = std::max(0.5 * mix_dyn, 0.05);
+                    mix_hf = std::max(0.5 * mix_hf, 0.05);
+                }
+                continue;
+            }
+            std::memcpy(res.sigma.data(), sig_try.data(), sig_elems * sizeof(cd));
+            std::memcpy(res.green.data(), g_try.data(), sig_elems * sizeof(cd));
+            hf_committed = hf_try;
+            mu = mu_try;
+            converged = false;
+            break;
+        }
+
+        fill_hk_eff(hf_committed);
+
+        // Non-interacting reference of the converged effective Hamiltonian `H_0 + Sigma^HF` (using `g_try` as scratch)
+        const double mu_eff0 = solve_mu_(model, grid, nullptr, mu, g_try.data(), 1.0e-10, hk_eff.data());
+        compute_g_r_tau_(model, grid, fft3, g_try.data(), mu_eff0, g_r.data(), hk_eff.data());
+        compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
+        const auto [a_bare_eff, _ac_bare_eff] = compute_stoner_factors_(model, x0_pos.data(), 1.0);
+        res.mu_noninteracting = mu_eff0;
+        res.alpha_spin_bare = a_bare_eff;
+
+        // Final consistent dressed bubble, Stoner factors, and density matrix of `res.green`
+        compute_g_r_tau_(model, grid, fft3, res.green.data(), mu, g_r.data(), hk_eff.data());
+        if (opts.return_full_x0) {
+            res.x0.resize(x0_full_elems, false);
+            compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), res.x0.data());
+        } else {
+            compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
+        }
+        std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), 1.0);
+        const RowMatXcd dm_final = compute_density_matrix_(model, grid, res.green.data(), mu, hk_eff.data());
+
+        res.mu = mu;
+        res.alpha_spin = a_s;
+        res.alpha_charge = a_c;
+        res.orbital_occupations_per_spin = dm_final.diagonal().real();
+        res.converged = converged;
+        res.iterations = total_it;
+        store_hf_outputs(hf_committed, dm_final);
+        res.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        return res;
+    }
+
+    // -------------------------------------------------------------------------
+    // Standard Pure Dynamical FLEX (`hf_mode == "none"`)
+    // -------------------------------------------------------------------------
     // Non-interacting reference mu0 and bare Stoner factor
     const double mu0 = solve_mu_(model, grid, nullptr, mu_guess, res.green.data());
     compute_g_r_tau_(model, grid, fft3, res.green.data(), mu0, g_r.data());
@@ -1558,11 +2015,6 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         std::sort(targets.begin(), targets.end());
         targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
         std::reverse(targets.begin(), targets.end());  // stack, smallest on top
-    }
-
-    auto run_h = current_thread_run_handle();
-    if (run_h && !run_h->in_worker_pool()) {
-        run_h->check_or_throw_stopped();
     }
 
     KameComplexBuf sig_try(sig_elems);
@@ -2343,6 +2795,7 @@ inline FlexGapResultCpp solve_flex_gap_cpp(
 // Intrusive kamestm incumbent storing a converged FLEX self-energy slab & metadata per scan point.
 struct FlexStmIncumbentState : public CampsStmIncumbentBase {
     local_shared_ptr<flex_detail::PooledFlexSigmaSlab> sigma_slab;
+    std::vector<std::complex<double>> sigma_static_vec;
     FlexScanPointResultCpp summary;
 };
 
@@ -2389,18 +2842,27 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
 
     auto eval_point = [&](int idx, const FlexStmIncumbentState* warm_nb) -> local_shared_ptr<FlexStmIncumbentState> {
         const auto& mod = point_models[static_cast<std::size_t>(idx)];
-        const std::size_t sig_sz =
-            static_cast<std::size_t>(2 * mod.n_freq) * static_cast<std::size_t>(mod.nk_total() * mod.num_orb * mod.num_orb);
+        const std::size_t mm_orb = static_cast<std::size_t>(mod.num_orb * mod.num_orb);
+        const std::size_t hk_sz = static_cast<std::size_t>(mod.nk_total()) * mm_orb;
+        const std::size_t sig_sz = static_cast<std::size_t>(2 * mod.n_freq) * hk_sz;
 
         FlexRunOptionsCpp opts = base_opts;
         opts.return_full_x0 = false;
-        if (warm_nb && warm_nb->sigma_slab && warm_nb->sigma_slab->size == sig_sz && warm_nb->summary.converged) {
-            opts.has_initial_sigma = true;
-            opts.initial_mu = warm_nb->summary.mu;
-            opts.initial_sigma_ptr = warm_nb->sigma_slab->data_ptr;
-        } else {
-            opts.has_initial_sigma = false;
-            opts.initial_sigma_ptr = nullptr;
+        opts.has_initial_sigma = false;
+        opts.initial_sigma_ptr = nullptr;
+        opts.has_initial_sigma_static = false;
+        opts.initial_sigma_static_ptr = nullptr;
+        if (warm_nb && warm_nb->summary.converged) {
+            if (opts.dynamic && warm_nb->sigma_slab && warm_nb->sigma_slab->size == sig_sz) {
+                opts.has_initial_sigma = true;
+                opts.initial_mu = warm_nb->summary.mu;
+                opts.initial_sigma_ptr = warm_nb->sigma_slab->data_ptr;
+            }
+            if (opts.hf_mode != "none" && warm_nb->sigma_static_vec.size() == mm_orb) {
+                opts.has_initial_sigma_static = true;
+                opts.initial_mu = warm_nb->summary.mu;
+                opts.initial_sigma_static_ptr = warm_nb->sigma_static_vec.data();
+            }
         }
 
         FlexRunResultCpp r = run_flex_cpp(mod, opts);
@@ -2420,8 +2882,17 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
             return inc;
         }
 
-        const double last_res = r.history.empty() ? 0.0 : r.history.back().residual;
-        inc->sigma_slab = local_shared_ptr<PooledFlexSigmaSlab>(new PooledFlexSigmaSlab(sig_sz, r.sigma.data()));
+        const double last_dyn_res = r.history.empty() ? 0.0 : r.history.back().residual;
+        const double last_hf_chg = r.history.empty() ? 0.0 : r.history.back().hf_change;
+        const double last_res = opts.dynamic ? ((opts.hf_mode != "none") ? std::max(last_dyn_res, last_hf_chg) : last_dyn_res) : last_hf_chg;
+        if (opts.dynamic) {
+            inc->sigma_slab = local_shared_ptr<PooledFlexSigmaSlab>(new PooledFlexSigmaSlab(sig_sz, r.sigma.data()));
+        }
+        if (opts.hf_mode != "none" && r.sigma_static.size() == mm_orb) {
+            inc->sigma_static_vec.assign(r.sigma_static.data(), r.sigma_static.data() + mm_orb);
+            inc->summary.sigma_static = Eigen::Map<const RowMatXcd>(r.sigma_static.data(), mod.num_orb, mod.num_orb);
+            inc->summary.density_matrix = Eigen::Map<const RowMatXcd>(r.density_matrix.data(), mod.num_orb, mod.num_orb);
+        }
         inc->summary.stable = true;
         inc->summary.converged = r.converged;
         inc->summary.warm_started = r.warm_started;
@@ -2432,6 +2903,7 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
         inc->summary.alpha_charge = r.alpha_charge;
         inc->summary.alpha_spin_bare = r.alpha_spin_bare;
         inc->summary.residual = last_res;
+        inc->summary.hf_change = last_hf_chg;
         inc->summary.orbital_occupations_per_spin = r.orbital_occupations_per_spin;
 
         // Lower `energy` in CampsStmIncumbentBase represents a better converged fixed-point residual.
@@ -2443,13 +2915,13 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
             idx < static_cast<int>(gap_starts.size()) && !gap_starts[static_cast<std::size_t>(idx)].empty()) {
             FlexTimeGridCpp grid(mod.kT, mod.n_freq);
             FlexFft3DPlan fft3(mod.n1, mod.n2, mod.n3);
-            const std::size_t gr_elems =
-                static_cast<std::size_t>(grid.n_tau + 1) * static_cast<std::size_t>(mod.nk_total() * mod.num_orb * mod.num_orb);
+            const std::size_t gr_elems = static_cast<std::size_t>(grid.n_tau + 1) * hk_sz;
             const std::size_t x0_pos_elems =
                 static_cast<std::size_t>(mod.n_freq + 1) * static_cast<std::size_t>(mod.nk_total() * mod.num_pairs * mod.num_pairs);
             KameComplexBuf g_r(gr_elems);
             KameComplexBuf x0_pos(x0_pos_elems);
-            compute_g_r_tau_(mod, grid, fft3, r.green.data(), r.mu, g_r.data());
+            const cd* hk_gap = (r.h_k_effective.size() == hk_sz) ? r.h_k_effective.data() : nullptr;
+            compute_g_r_tau_(mod, grid, fft3, r.green.data(), r.mu, g_r.data(), hk_gap);
             compute_dressed_bubble_pos_(mod, grid, fft3, g_r.data(), x0_pos.data(), r.x0_jump.data(), nullptr);
 
             FlexGapResultCpp gsol = solve_flex_gap_cpp(
