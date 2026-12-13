@@ -19,9 +19,9 @@ representations and algorithms on the **identical physical problem**:
      comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
      ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
 
-2. **Built-in 15-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+2. **Built-in 18-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
    Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
-   (completing all 15 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+   (completing all 18 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
 """
 
 from __future__ import annotations
@@ -1412,6 +1412,218 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
+    from .mps_dynamics import compare_zero_t_dynamics_solvers
+    from .tpq import run_tpq_dynamical_correlations
+
+    t0 = time.perf_counter()
+    sp_ring = SpinModelSpec(
+        family="heisenberg_xyz_chain",
+        n_sites=6,
+        boundary="periodic",
+        Jx=1.2,
+        Jy=0.85,
+        Jz=1.45,
+        Dm=(0.0, 0.0, 0.25),
+        B_cubic=(0.18, 0.0, 0.30),
+    )
+    # 1) cTPQ + mTPQ + forward-mode tangent Kubo chi_ab(T) vs exact_full + cTPQ real-time KMS
+    ex_th = run_ftlm_thermodynamics(sp_ring, (4.0, 15.0, 45.0), method="exact_full")
+    tpq_th = run_tpq_thermodynamics(
+        sp_ring,
+        (4.0, 15.0, 45.0),
+        ensemble="both",
+        compute_susceptibility=True,
+        n_samples=20,
+        n_deflate=3,
+        mtpq_max_steps=140,
+        seed=seed,
+    )
+    tpq_u_err = float(np.max(np.abs(tpq_th.internal_energy_per_site_meV - ex_th.internal_energy_per_site_meV)))
+    tpq_chi_rel = float(
+        np.max(
+            np.abs(tpq_th.chi_iso_emu_per_mol - ex_th.chi_iso_emu_per_mol)
+            / np.maximum(np.abs(ex_th.chi_iso_emu_per_mol), 1.0e-6)
+        )
+    )
+    ens_ok = bool(tpq_th.ensemble_equivalence_audit["ctpq_vs_mtpq_legendre_consistent"])
+
+    dyn_tpq = run_tpq_dynamical_correlations(
+        sp_ring,
+        temperatures_K=(12.0,),
+        t_max_meV_inv=4.0,
+        dt_meV_inv=0.10,
+        n_samples=12,
+        seed=seed,
+    )
+    kms_err = float(dyn_tpq.detailed_balance_max_rel_error)
+
+    # 2) Zero-T 3-way dynamical structure factor: Exact Lanczos ED vs CAMPS Chebyshev-MPS vs 2-site TDVP
+    cmp_z0 = compare_zero_t_dynamics_solvers(
+        sp_ring,
+        q_vectors=np.array([[0.0], [math.pi]]),
+        omegas_meV=np.linspace(-0.5, 5.5, 151, dtype=np.float64),
+        methods=("exact_lanczos_ed", "chebyshev_mps", "tdvp2"),
+        chi_gs=18,
+        chi_dyn=22,
+        n_cheb=72,
+        t_max_meV_inv=6.0,
+        dt_meV_inv=0.08,
+        eta_broadening_meV=0.28,
+        seed=seed,
+    )
+    z0_m0_err = float(cmp_z0["max_static_sq_diff"])
+
+    disc = max(tpq_u_err, 0.25 * tpq_chi_rel, kms_err, z0_m0_err)
+    tol = 2.5e-2
+    return CrossCheckItem(
+        suite="tpq_and_zero_t_mps_dynamics",
+        title="cTPQ/mTPQ Tangent Kubo & KMS vs Exact Gibbs, plus T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2",
+        methods_compared=("cTPQ_mTPQ_TangentKubo", "Exact_Full_Gibbs", "CAMPS_Chebyshev_MPS", "TwoSite_TDVP"),
+        metric_name="max(|Δu_TPQ|, 0.25·rel_Δχ, KMS, |ΔM0_T0|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(ens_ok and kms_err < 1.0e-11 and cmp_z0["all_consistent"] and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"tpq_u_err_meV": tpq_u_err, "tpq_chi_rel": tpq_chi_rel, "kms_err": kms_err, "z0_m0_err": z0_m0_err},
+    )
+
+
+def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
+    from .abinitio import WannierTightBinding
+    from .analytic_continuation import benchmark_analytic_continuation_on_impurity
+    from .fluctuation_flex import run_flex
+    from .fluctuation_pairing import hubbard_kernel
+
+    _ = seed
+    t0 = time.perf_counter()
+    # 1) 4-way Matsubara analytic continuation vs Exact Multi-Sector Lehmann on Anderson impurity
+    imp_bench = benchmark_analytic_continuation_on_impurity(
+        temperature_K=15.0,
+        U_f_meV=3.2,
+        eps_f_meV=-1.6,
+        n_bath=3,
+        n_matsubara=48,
+        eta_broadening_meV=0.25,
+        w_max_meV=6.0,
+        num_omega=201,
+    )
+    sr_err = abs(float(imp_bench["exact_zero_moment"]) - 1.0)
+    min_cos = float(min(imp_bench["cosine_similarity_vs_exact_lehmann"].values()))
+
+    # 2) Real-frequency FLEX ARPES A(k, w) & Wannier Kubo optical conductivity C_4 isotropy / Drude roll-off
+    r_vecs = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int64)
+    h_r = np.zeros((5, 1, 1), dtype=np.complex128)
+    h_r[1:, 0, 0] = -180.0
+    wtb = WannierTightBinding(
+        num_wann=1,
+        r_vectors=r_vecs,
+        ndegen=np.ones(5, dtype=np.int64),
+        h_r_meV=h_r,
+        orbital_site_indices=[0],
+        orbital_labels=["d_x2-y2"],
+        fermi_energy_meV=0.0,
+    )
+    flx = run_flex(wtb, hubbard_kernel([0], 380.0), kT=15.0, density=0.85, nk=6, n_freq=32, max_iter=20, tol=1.0e-4)
+    arpes = flx.real_frequency_arpes(
+        omegas_meV=np.linspace(-900.0, 900.0, 141, dtype=np.float64),
+        method="pade",
+        eta_broadening_meV=30.0,
+        compute_optical_conductivity=True,
+        optical_omegas_meV=np.linspace(0.0, 400.0, 17, dtype=np.float64),
+        wtb=wtb,
+        lattice_vectors_A=np.diag([3.85, 3.85, 12.5]),
+    )
+    opt_mat = np.asarray(arpes.optical_conductivity, dtype=np.float64)
+    dc_vec = np.asarray(arpes.dc_conductivity, dtype=np.float64)
+    c4_opt_rel = float(np.max(np.abs(opt_mat[0] - opt_mat[1]))) / max(1.0, float(dc_vec[0]))
+    drude_ok = bool(dc_vec[0] > 50.0 and opt_mat[0, 0] > 2.0 * opt_mat[0, -1] and arpes.audit["strictly_nonnegative"])
+
+    disc = max(sr_err, c4_opt_rel, max(0.0, 0.90 - min_cos))
+    tol = 4.5e-2
+    return CrossCheckItem(
+        suite="analytic_continuation_spectroscopy",
+        title="Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES / Optical Drude",
+        methods_compared=("Nevanlinna_Pick_80Digit", "Bryan_SVD_MaxEnt", "Thiele_Pade_80Digit", "Exact_Lehmann_SIAM_and_FLEX"),
+        metric_name="max(|∫A-1|, rel|σ_xx-σ_yy|, max(0,0.9-cos))",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(imp_bench["pick_is_causal"] and imp_bench["all_causal"] and min_cos >= 0.90 and drude_ok and c4_opt_rel < 1.0e-9 and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"sum_rule_err": sr_err, "min_cosine_vs_exact": min_cos, "optical_c4_rel": c4_opt_rel},
+    )
+
+
+def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
+    from .rixs_raman import (
+        compare_rixs_kramers_heisenberg_and_ucl,
+        compute_magnetic_raman,
+        compute_rixs_spectrum,
+    )
+
+    _ = seed
+    t0 = time.perf_counter()
+    w_ram = np.linspace(0.0, 14.0, 201, dtype=np.float64)
+    # 1) 2D Kitaev honeycomb Loudon-Fleury Raman: co-tree parity-projected Majorana BdG vs Full-2^8 Spin ED & Knolle isotropy
+    sp_kit_aniso = SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, boundary="torus", Kx=-2.8, Ky=-3.2, Kz=-6.4)
+    r_maj = compute_magnetic_raman(sp_kit_aniso, omegas_meV=w_ram, polarization="Eg_1", method="free_majorana", eta_broadening_meV=0.24)
+    r_ed = compute_magnetic_raman(sp_kit_aniso, omegas_meV=w_ram, polarization="Eg_1", method="exact_lanczos_ed", eta_broadening_meV=0.24)
+    maj_ed_diff = float(np.max(np.abs(r_maj.intensity_per_site - r_ed.intensity_per_site)))
+
+    sp_kit_iso = SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, boundary="torus", K=-4.0)
+    r_xx = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="xx", method="free_majorana", eta_broadening_meV=0.25)
+    r_xy = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="xy", method="free_majorana", eta_broadening_meV=0.25)
+    r_a1g = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="A1g", method="exact_lanczos_ed", eta_broadening_meV=0.25)
+    knolle_iso_diff = max(float(np.max(np.abs(r_xx.intensity_per_site - r_xy.intensity_per_site))), float(r_a1g.inelastic_total_weight))
+
+    # 2) Kramers-Heisenberg core-hole resolvent RIXS -> UCL asymptotic convergence & SU(2) q=0 bimagnon selection rule
+    sp_ring = SpinModelSpec(
+        family="heisenberg_xyz_chain",
+        n_sites=6,
+        boundary="periodic",
+        Jx=1.2,
+        Jy=0.8,
+        Jz=1.5,
+        Dm=(0.0, 0.0, 0.25),
+        B_cubic=(0.15, 0.0, 0.35),
+    )
+    cmp_rixs = compare_rixs_kramers_heisenberg_and_ucl(
+        sp_ring,
+        q_vectors=np.array([[0.0], [math.pi]]),
+        omega_loss_meV=np.linspace(0.0, 6.0, 121, dtype=np.float64),
+        gamma_core_meV=60.0,
+        core_hole_potential_meV=1.2,
+        eta_broadening_meV=0.22,
+    )
+    kh_ucl_diff = max(float(cmp_rixs["spin_conserving_rel_l2_diff"]), float(cmp_rixs["spin_flip_rel_l2_diff"]))
+
+    sp_heis = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0)
+    ucl_q0 = compute_rixs_spectrum(
+        sp_heis,
+        q_vectors=np.array([[0.0], [math.pi]]),
+        omega_loss_meV=np.linspace(0.0, 5.0, 101, dtype=np.float64),
+        eps_in=(1.0, 0.0, 0.0),
+        eps_out=(1.0, 0.0, 0.0),
+        method="ucl_ed",
+        core_hole_potential_meV=1.5,
+    )
+    q0_sc_leak = float(np.max(np.abs(ucl_q0.rixs_spin_conserving[0])))
+
+    disc = max(maj_ed_diff, knolle_iso_diff, kh_ucl_diff, q0_sc_leak)
+    tol = 1.8e-2
+    return CrossCheckItem(
+        suite="rixs_and_magnetic_raman",
+        title="2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS",
+        methods_compared=("Kitaev_Majorana_BdG_Raman", "Full_2^P_Spin_ED_Raman", "Kramers_Heisenberg_BiCGSTAB", "UCL_RIXS"),
+        metric_name="max(|ΔI_Raman|, |I_xx-I_xy|, rel_L2(KH-UCL), |SC(q=0)|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(maj_ed_diff < 1.0e-11 and knolle_iso_diff < 1.0e-11 and q0_sc_leak < 1.0e-11 and cmp_rixs["all_consistent"] and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={"raman_maj_vs_ed": maj_ed_diff, "knolle_isotropy_err": knolle_iso_diff, "kh_vs_ucl_rel_l2": kh_ucl_diff},
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1428,6 +1640,9 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "abinitio_wannier_gipaw_covariance": ("Wannier90 -> 3x3 J_ij vs RLK, Local SO(3)^N Spin-Frame Covariance & GIPAW EFG PAS Identity", _suite_abinitio_wannier_gipaw_covariance),
     "automatic_symmetry_reduction": ("SU(2) Wigner-Eckart, Tilted U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED", _suite_automatic_symmetry_reduction),
     "fluctuation_pairing_rpa": ("Multi-orbital RPA k-space vs real-space torus vs scalar formula & FS gap-equation d-wave benchmark", _suite_fluctuation_pairing_rpa),
+    "tpq_and_zero_t_mps_dynamics": ("cTPQ/mTPQ tangent Kubo & KMS vs Exact Gibbs + T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2", _suite_tpq_and_zero_t_mps_dynamics),
+    "analytic_continuation_spectroscopy": ("Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES/Optical", _suite_analytic_continuation_spectroscopy),
+    "rixs_and_magnetic_raman": ("2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS", _suite_rixs_and_magnetic_raman),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1463,11 +1678,22 @@ _SUITE_ALIASES: Dict[str, str] = {
     "su2": "automatic_symmetry_reduction",
     "rpa": "fluctuation_pairing_rpa",
     "pairing": "fluctuation_pairing_rpa",
+    "tpq": "tpq_and_zero_t_mps_dynamics",
+    "ctpq": "tpq_and_zero_t_mps_dynamics",
+    "mtpq": "tpq_and_zero_t_mps_dynamics",
+    "mps_dynamics": "tpq_and_zero_t_mps_dynamics",
+    "continuation": "analytic_continuation_spectroscopy",
+    "arpes": "analytic_continuation_spectroscopy",
+    "maxent": "analytic_continuation_spectroscopy",
+    "nevanlinna": "analytic_continuation_spectroscopy",
+    "pade": "analytic_continuation_spectroscopy",
+    "rixs": "rixs_and_magnetic_raman",
+    "raman": "rixs_and_magnetic_raman",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 15 built-in multi-method verification suites and their descriptions."""
+    """Lists all 18 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1481,8 +1707,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 15
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 18
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

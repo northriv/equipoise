@@ -2340,6 +2340,68 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(r24.num_sites, 24)
         self.assertGreater(r24.gs_num_clifford_gates, 0)
 
+    def test_cpp20_rixs_and_magnetic_raman(self):
+        from equipoise.lab import SpinModelSpec
+        from equipoise.rixs_raman import (
+            compare_raman_solvers,
+            compare_rixs_kramers_heisenberg_and_ucl,
+            compute_magnetic_raman,
+            compute_rixs_spectrum,
+        )
+
+        # 1. 2D Kitaev torus Raman: Free-Majorana BdG vs C++20 Lanczos ED vs C++20 CAMPS-Chebyshev
+        sp_kit = SpinModelSpec(
+            family="kitaev_honeycomb", l1=2, l2=2, boundary="torus", Kx=-2.8, Ky=-3.2, Kz=-6.4
+        )
+        w_ram = np.linspace(0.0, 14.0, 201, dtype=np.float64)
+        cmp_ram = compare_raman_solvers(
+            sp_kit, omegas_meV=w_ram, polarization="Eg_1",
+            methods=("free_majorana", "exact_lanczos_ed", "camps_chebyshev"),
+            chi_gs=20, chi_dyn=24, n_cheb=80, eta_broadening_meV=0.30, use_cpp=True,
+        )
+        self.assertEqual(cmp_ram["results"]["exact_lanczos_ed"].backend_used, "cpp20_kamestm")
+        self.assertEqual(cmp_ram["results"]["camps_chebyshev"].backend_used, "cpp20_kamestm")
+        self.assertTrue(bool(cmp_ram["all_consistent"]))
+        self.assertLess(
+            float(np.max(np.abs(
+                cmp_ram["results"]["free_majorana"].intensity_per_site
+                - cmp_ram["results"]["exact_lanczos_ed"].intensity_per_site
+            ))),
+            1.0e-12,
+        )
+
+        # 24-spin beyond-ED CAMPS Raman
+        sp_kit24 = SpinModelSpec(family="kitaev_honeycomb", l1=4, l2=3, boundary="cylinder", K=-2.0, h111=0.10)
+        ram24 = compute_magnetic_raman(
+            sp_kit24, omegas_meV=np.linspace(0.0, 6.0, 101), polarization="Eg_1",
+            method="camps_chebyshev", chi_gs=12, chi_dyn=14, n_cheb=40, gs_sweeps=4, gs_trials=1, use_cpp=True,
+        )
+        self.assertEqual(ram24.backend_used, "cpp20_kamestm")
+        self.assertEqual(ram24.num_sites, 24)
+
+        # 2. C++20 Kramers-Heisenberg BiCGSTAB vs C++20 UCL ED asymptotic convergence
+        sp_ring = SpinModelSpec(
+            family="heisenberg_xyz_chain", n_sites=6, boundary="periodic",
+            Jx=1.2, Jy=0.8, Jz=1.5, Dm=(0.0, 0.0, 0.25), B_cubic=(0.15, 0.0, 0.35),
+        )
+        cmp_rixs = compare_rixs_kramers_heisenberg_and_ucl(
+            sp_ring, q_vectors=np.array([[0.0], [np.pi]]), omega_loss_meV=np.linspace(0.0, 6.0, 121),
+            gamma_core_meV=60.0, core_hole_potential_meV=1.2, eta_broadening_meV=0.22, use_cpp=True,
+        )
+        self.assertEqual(cmp_rixs["kramers_heisenberg"].backend_used, "cpp20_kamestm")
+        self.assertEqual(cmp_rixs["ucl_ed"].backend_used, "cpp20_kamestm")
+        self.assertTrue(bool(cmp_rixs["all_consistent"]))
+
+        # 24-spin beyond-ED UCL CAMPS-Chebyshev RIXS
+        sp24 = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=24, boundary="open", J=1.0, Jz=1.2)
+        ucl24 = compute_rixs_spectrum(
+            sp24, q_vectors=np.array([[np.pi]]), omega_loss_meV=np.linspace(0.0, 5.0, 81),
+            eps_in=(1.0, 0.0, 0.0), eps_out=(0.6, 0.8, 0.0), method="ucl_camps_chebyshev",
+            chi_gs=12, chi_dyn=14, n_cheb=44, gs_sweeps=4, gs_trials=1, use_cpp=True,
+        )
+        self.assertEqual(ucl24.backend_used, "cpp20_kamestm")
+        self.assertEqual(ucl24.num_sites, 24)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

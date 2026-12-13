@@ -77,7 +77,9 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 | Pure 2D/3D Kitaev ($\lVert [H, W_p] \rVert = 0$, `P <= 864`) | `thermodynamics_majorana_qmc` / `free_majorana` | Refuses $[H, W_p] \neq 0$ (`SolverRefusalError`); 10-bin Jackknife MC errors. |
 | Conserved spin $U(1)_{S^z}$, Kitaev flux, fermion $(N_\uparrow, N_\downarrow), U(1)_N$, Kondo $(N_c, 2 S^z)$ | `SectorResolvedThermalSolver` (`.solve`, `.solve_fermionic_greens`) | Refuses $\lVert [H, P_q] \rVert > 0$ (`SectorConservationError`); separates `exact_sector_lehmann` (`is_exact=True`) from stochastic `sector_ftlm` (`is_exact=False`). |
 | Automatic Hamiltonian symmetry discovery & irrep block reduction (`SU(2)`, tilted `U(1)_n`, translations, coupled spin-space point groups) | `SymmetryReducedSolver` (`discover_symmetries`, `build_irrep_decomposition`, `verify_symmetry_reduction_against_unreduced`) | Audits `[P_q, U_g] = 0` fixed-$M$ stabilizers, projective ray factors (deterministic cyclic fallback), & $\sum g_b \dim H_b = D_{\mathrm{Hilbert}}$; single-channel Wigner–Eckart $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$, INS & Moriya $1/T_1$ with separate $R_{\mathrm{dim}}$ and $R_{\mathrm{time}}$ reporting. |
-| Frustrated small clusters (`P <= 18`, Spin-1 `L <= 9`, $d_{\mathrm{keep}}^N \le 65{,}536$) | `run_ftlm_thermodynamics` / `exact_lehmann_dynamical_spin_correlations` | Imaginary-time Kubo $\chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$ avoids false $1/T$ equal-time variance divergence when $[H, \mathcal{M}_\alpha] \neq 0$. |
+| Frustrated small clusters (`P <= 20`, Spin-1 `L <= 11`, $d_{\mathrm{keep}}^N \le 65{,}536$) & $O(D)$-memory larger clusters (`P <= 24`, $U(1)_{S^z}$ `N <= 26`) | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics` (`cTPQ`/`mTPQ`), `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | Multi-core two-Krylov Kubo `FTLM` and $O(D)$-memory forward-mode tangent-Chebyshev `cTPQ` avoid false $1/T$ equal-time variance divergence when $[H, \mathcal{M}_\alpha] \neq 0$, audited against 2-vector `mTPQ` Legendre transformation & KMS-exact real-time `cTPQ`. |
+| Beyond-ED $T = 0$ $3\times 3$ dynamical structure factor (`P = 24..64`), `RIXS` (`P <= 14` KH, `P <= 64` UCL) & Loudon–Fleury Magnetic Raman (`P <= 2,048` Kitaev, `P <= 64` general) | `run_zero_t_mps_dynamical_structure_factor` (`chebyshev_mps` / `tdvp2`), `compute_magnetic_raman`, `compute_rixs_spectrum` | Two-sided 2-qubit Weyl bounds ($\|\widetilde{H}\|_\infty \le 0.97$) + Chebyshev doubling audit inside `CAMPS` frame $C_0$; preconditioned complex BiCGSTAB core-hole Kramers–Heisenberg RIXS (`SC` $\Delta S = 0$ & `NSC` $\Delta S = 1$ + XAS) cross-checked against `UCL` & Majorana BdG Raman. |
+| Causal Matsubara analytic continuation & real-frequency `FLEX` ARPES / optical conductivity / `ED-DMFT` / `RPA` spectroscopy | `continue_nevanlinna`, `continue_maxent`, `continue_pade`, `flex_real_frequency_arpes`, `dmft_real_frequency_spectrum`, `continue_dynamic_susceptibility` | 80-digit Nevanlinna–Schur + Pick PSD causality audit + simplex NNLS causal-cone denoising, Bryan SVD MaxEnt (fermionic & bosonic kernels with posterior $1\sigma$ bars), matrix-Dyson `FLEX` ARPES $A(\mathbf{k},\omega)$ & Wannier-velocity Kubo optical $\sigma_{\alpha\alpha}(\Omega)$. |
 | 1D chains, width-2/3 2D cylinders (`P = 20..32+`), & multi-level CEF ($d_{\mathrm{keep}}^N > 65{,}536$) | `run_purification_thermodynamics` (intermediate/high $T$) or `run_metts_thermodynamics` (low $T$) | Purification has zero MC sampling noise (with deterministic SVD/Trotter/TDVP errors); METTS uses runtime-verified MUB / orthonormal collapse + CRN Kubo $\chi_{\alpha\beta}$ with block-Jackknife errors. |
 | Real-time $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ & tensorial Moriya NMR $1/T_1(T)$ | `run_finite_t_spin_dynamics` / `LocalMultipletExpansion.solve` | Barthel ancilla-backwards TFD $\mathcal{L} = H \otimes I - I \otimes H^*$ (3 trajectories/source, strict `chi_dyn` cap; finite-$(t_{\max}, \eta)$ windowing). |
 | Frustrated 2D magnetization plateaus ($1/3, 5/9, 7/9$, SS triplons) & high-field NMR | `solve_magnetization_plateaus` / `simulate_plateau_nmr_spectrum` / `scan_field_magnetization` | Single-pass $U(1)_{S^z}$ lower convex hull (`SectorConservationError` if $[H_0, S^z] \neq 0$), OYA + Bragg-peak finite-size filtering (`unscaled_finite_cluster_candidate`, `hc1_within_scanned_window`), & `NMRProbe` superlattice splitting (`1:2` `uud`, ${}^{11}\mathrm{B}$ / ${}^{63}\mathrm{Cu}$). |
@@ -93,10 +95,10 @@ Equipoise strictly separates **conserved symmetry sectors** ($\lVert [H, P_q] \r
 
 ## Multi-Method Cross-Verification Matrix & One-Command Reproducibility
 
-Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **15 canonical domain suites** in one command (~10 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
+Every regime in Equipoise that admits **two or more mathematically independent representations or algorithms** can be cross-checked directly on the identical Hamiltonian—either across all **18 canonical domain suites** in one command (~12 s on a laptop) or ad hoc on any user-defined `SpinModelSpec`:
 
 ```bash
-# 1. Run all 15 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry)
+# 1. Run all 18 built-in multi-method verification suites (or pass --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs)
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. Ad-hoc multi-solver cross-checks on any model at T = 0, finite-T thermodynamics, or real-time dynamics & NMR 1/T1
@@ -121,6 +123,10 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `disorder` (`disorder_sdrg_stretched_nmr`) | Inhomogeneous 4-spin XXZ gap, quenched-disorder NMR $\langle K \rangle$, & $\beta = 1/2$ recovery | Log-Variable Dasgupta–Ma SDRG $\leftrightarrow$ 4-Spin ED; Site-Resolved vs Bulk $\chi_{zz}$ & First-Moment Knight-Shift Sum Rule; Pollak–Johnston Laplace Identity $\langle T_1 \rangle = 2 T_1^*$ | $3.4 \times 10^{-7}$ |
 | `abinitio` (`abinitio_wannier_gipaw_covariance`) | Wannier90 `_hr.dat` $t_{mn}(\mathbf{R}) \to J_{ij}$, local $SO(3)^N$ frames, & GIPAW EFG NMR | 2-Site Löwdin $3\times 3$ $J_{ij}$ $\leftrightarrow$ Rau–Lee–Kee; Global vs Random Site-Rotated $SO(3)^N$ $E_0(\mathbf{B}), \chi_{\alpha\beta}(T)$; Wannier $U(N_{\mathrm{orb}})$ Gauge; Cartesian `nu_Q_tensor` $\leftrightarrow$ PAS $H_Q$ | $3.2 \times 10^{-5}$ ($< 10^{-14}$ exact covariances) |
 | `symmetry` (`automatic_symmetry_reduction`) | $SU(2)$ ring, tilted-axis $U(1)_{\hat{\mathbf{n}}}$+DM, & `[111]`-field $J$-$K$-$\Gamma$ $3\times 3$ $S(\mathbf{q}, \omega; T)$ & $1/T_1$ | Wigner–Eckart Highest-Weight $(S, \mathbf{k}, G_{\mathbf{k}})$ Irreps & Tilted $U(1)_{\hat{\mathbf{n}}}$ / Coupled $C_{3v}$ Spin-Space Irreps $\leftrightarrow$ Unreduced Full-$2^N$ Spectrum, Kubo $\chi_{\alpha\beta}(T)$ & Lehmann $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ | $1.4 \times 10^{-13}$ |
+| `rpa` (`fluctuation_pairing_rpa`) | Bilayer & square Hubbard spin/charge susceptibilities & Fermi-surface pairing gap | $\mathbf{k}$-Space Multi-Orbital RPA $\leftrightarrow$ Real-Space Cluster RPA $\leftrightarrow$ Scalar Hubbard Formula & Linearized FS $d_{x^2-y^2}$ ($B_{1g}$) Gap Audit | $< 10^{-12}$ |
+| `tpq` (`tpq_and_zero_t_mps_dynamics`) | Non-commuting XYZ+DM+field ring $u(T), \chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$, KMS, & $T=0$ $S_{\alpha\beta}(\mathbf{q}, \omega)$ | Forward-Mode Tangent `cTPQ` $\leftrightarrow$ `mTPQ` Legendre $\leftrightarrow$ Full Gibbs (`KMS < 10^{-13}`); $T=0$ Lanczos ED $\leftrightarrow$ `CAMPS` Chebyshev-MPS $\leftrightarrow$ 2-Site TDVP | $< 1.5 \times 10^{-2}$ |
+| `continuation` (`analytic_continuation_spectroscopy`) | Correlated Anderson impurity $A_f(\omega)$, Pick causality, & `FLEX` ARPES / optical $\sigma_{\alpha\alpha}(\Omega)$ | 80-Digit Nevanlinna + Pick PSD $\leftrightarrow$ Bryan SVD MaxEnt $\leftrightarrow$ 80-Digit Thiele Padé $\leftrightarrow$ Exact Multi-Sector Lehmann & $C_4$ Wannier Kubo Drude Audit | $< 1.5 \times 10^{-2}$ ($C_4 < 10^{-14}$) |
+| `rixs` (`rixs_and_magnetic_raman`) | 2D Kitaev Loudon–Fleury Raman, Knolle $E_g$ isotropy, & core-hole RIXS `SC`/`NSC` channels | Co-Tree Parity-Projected 2-Majorana BdG $\leftrightarrow$ Full-$2^P$ Quantum Spin ED ($< 10^{-13}$, $I_{xx}=I_{xy}$); Complex BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ Asymptotic `UCL` RIXS & $q=0,\pi$ Selection Rules | $< 1.5 \times 10^{-2}$ (Raman $< 10^{-13}$) |
 
 ## Representative Benchmarks
 
@@ -155,8 +161,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. One-call 15-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 15/15 multi-representation checks
+# 1. One-call 18-domain cross-method verification suite + ad-hoc ground-state & finite-T multi-solver checks
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 18/18 multi-representation checks
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)
@@ -194,6 +200,13 @@ res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 # 6. Automatic Hamiltonian symmetry discovery & Wigner-Eckart / spin-space irrep solver (157x dim compression on Bernu-12)
 sym = eq.SymmetryReducedSolver(sp_tri)
 th_sym = sym.solve_thermodynamics([5.0, 20.0], method="exact_irrep_lehmann")
+
+# 7. Loudon-Fleury Magnetic Raman (exact Majorana BdG vs Spin ED / CAMPS) & Kramers-Heisenberg core-hole RIXS
+sp_kit = eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, boundary="torus", Kx=-2.8, Ky=-3.2, Kz=-6.4)
+ram_maj = eq.compute_magnetic_raman(sp_kit, polarization="Eg_1", method="free_majorana")
+ram_ed = eq.compute_magnetic_raman(sp_kit, polarization="Eg_1", method="exact_lanczos_ed")
+assert np.max(np.abs(ram_maj.intensity_per_site - ram_ed.intensity_per_site)) < 1e-12
+rixs = eq.compute_rixs_spectrum(sp_kit, q_vectors=[[0.0, 0.0], [np.pi, 0.0]], method="kramers_heisenberg", gamma_core_meV=2.0)
 ```
 
 ## CLI & Agentic MCP Server (`Snapshot` CoW Telemetry)

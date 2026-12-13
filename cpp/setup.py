@@ -131,6 +131,7 @@ setup(
                 "mps_dynamics_eigen.hpp",
                 "multilayer_hubbard_eigen.hpp",
                 "plateaus_eigen.hpp",
+                "rixs_raman_eigen.hpp",
                 "spin1_eigen.hpp",
                 "spin_ice_eigen.hpp",
                 "statevector_eigen.hpp",

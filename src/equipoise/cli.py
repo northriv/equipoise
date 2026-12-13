@@ -294,16 +294,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_scn.add_argument("--json-out", type=str, default=None)
     p_scn.add_argument("--html-out", type=str, default=None)
 
-    # 7. verify (12-domain built-in cross-method verification suite)
+    # 7. verify (18-domain built-in cross-method verification suite)
     p_ver = sub.add_parser(
         "verify",
-        help="Run built-in 12-domain multi-method cross-verification suites (exact vs variational / QMC / TFD / LSWT / CMC)",
+        help="Run built-in 18-domain multi-method cross-verification suites (ED / CAMPS / Majorana / QMC / TFD / TPQ / MaxEnt / Nevanlinna / RIXS / Raman)",
     )
     p_ver.add_argument(
         "--suite",
         type=str,
         default="all",
-        help="Comma-separated suite names or aliases (default 'all'; e.g. 'kitaev,thermo,dynamics,spin_ice')",
+        help="Comma-separated suite names or aliases (default 'all'; e.g. 'kitaev,thermo,dynamics,spin_ice,tpq,continuation,rixs')",
     )
     p_ver.add_argument("--list", action="store_true", help="List available cross-verification suites and exit")
     p_ver.add_argument("--seed", type=int, default=42)
@@ -313,7 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # 8. compare-thermo (ad-hoc multi-method finite-T thermodynamics cross-check)
     p_cth = sub.add_parser(
         "compare-thermo",
-        help="Compare finite-T solvers (exact_full, sector_exact, free_xx_exact, purification, ftlm, metts, majorana_qmc) on one model",
+        help="Compare finite-T solvers (exact_full, sector_exact, free_xx_exact, purification, ftlm, tpq, metts, majorana_qmc) on one model",
     )
     _add_model_args(p_cth)
     p_cth.add_argument(

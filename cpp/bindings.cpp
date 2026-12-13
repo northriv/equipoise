@@ -32,6 +32,7 @@
 #include "mps_dynamics_eigen.hpp"
 #include "multilayer_hubbard_eigen.hpp"
 #include "plateaus_eigen.hpp"
+#include "rixs_raman_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "spin_ice_eigen.hpp"
 #include "statevector_eigen.hpp"
@@ -6710,6 +6711,277 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("gs_polish_sweeps") = 2,
         py::arg("gs_trials") = 2,
         py::arg("gs_mode") = 2,
+        py::arg("seed") = 42ULL
+    );
+
+    // ========================================================================
+    // Loudon-Fleury Magnetic Raman & Kramers-Heisenberg / UCL Core-Hole RIXS
+    // ========================================================================
+    m.def(
+        "run_pauli_operator_lanczos_spectrum_cpp",
+        [](
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> h_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> op_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> opi_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> opi_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> opi_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> opi_w,
+            int n_krylov,
+            uint64_t seed
+        ) {
+            if (h_x.ndim() != 2) throw std::invalid_argument("h_x must be a 2D uint8 array (M, P).");
+            const int m_h = static_cast<int>(h_x.shape(0));
+            const int p = static_cast<int>(h_x.shape(1));
+            const int m_o = (op_x.ndim() == 2) ? static_cast<int>(op_x.shape(0)) : 0;
+            const int m_oi = (opi_x.ndim() == 2) ? static_cast<int>(opi_x.shape(0)) : 0;
+
+            equipoise::BitPackedPauliSumCpp h_phys = equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                p, h_x.data(), h_z.data(), h_s.data(), h_w.data(), m_h
+            );
+            equipoise::BitPackedPauliSumCpp op_phys =
+                (m_o > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, op_x.data(), op_z.data(), op_s.data(), op_w.data(), m_o
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+            equipoise::BitPackedPauliSumCpp op_im_phys =
+                (m_oi > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, opi_x.data(), opi_z.data(), opi_s.data(), opi_w.data(), m_oi
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+
+            equipoise::rixs_raman_detail::PauliOperatorLanczosOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::rixs_raman_detail::run_pauli_operator_lanczos_spectrum_impl(
+                    h_phys, op_phys, op_im_phys, n_krylov, seed
+                );
+            }
+            py::dict d;
+            d["e0"] = res.e0;
+            d["gs_degeneracy"] = res.gs_degeneracy;
+            d["elastic_weight"] = res.elastic_weight;
+            d["inelastic_total_weight"] = res.inelastic_total_weight;
+            d["poles_meV"] = res.poles_meV;
+            d["weights"] = res.weights;
+            return d;
+        },
+        py::arg("h_x"),
+        py::arg("h_z"),
+        py::arg("h_s"),
+        py::arg("h_w"),
+        py::arg("op_x"),
+        py::arg("op_z"),
+        py::arg("op_s"),
+        py::arg("op_w"),
+        py::arg("opi_x"),
+        py::arg("opi_z"),
+        py::arg("opi_s"),
+        py::arg("opi_w"),
+        py::arg("n_krylov") = 140,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_camps_pauli_operator_chebyshev_cpp",
+        [](
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> h_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> p_s_arr,
+            py::array_t<double, py::array::c_style | py::array::forcecast> p_w,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> op_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> op_w,
+            int chi_gs,
+            int chi_dyn,
+            int n_cheb,
+            int gs_sweeps,
+            int gs_polish_sweeps,
+            int gs_trials,
+            int gs_mode,
+            int n_fit_sweeps,
+            uint64_t seed
+        ) {
+            if (h_x.ndim() != 2) throw std::invalid_argument("h_x must be a 2D uint8 array (M, P).");
+            const int m_h = static_cast<int>(h_x.shape(0));
+            const int p = static_cast<int>(h_x.shape(1));
+            const int m_p = (p_x.ndim() == 2) ? static_cast<int>(p_x.shape(0)) : 0;
+            const int m_o = (op_x.ndim() == 2) ? static_cast<int>(op_x.shape(0)) : 0;
+
+            equipoise::BitPackedPauliSumCpp h_phys = equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                p, h_x.data(), h_z.data(), h_s.data(), h_w.data(), m_h
+            );
+            equipoise::BitPackedPauliSumCpp stab_phys =
+                (m_p > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, p_x.data(), p_z.data(), p_s_arr.data(), p_w.data(), m_p
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+            equipoise::BitPackedPauliSumCpp op_phys =
+                (m_o > 0)
+                    ? equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                          p, op_x.data(), op_z.data(), op_s.data(), op_w.data(), m_o
+                      )
+                    : equipoise::BitPackedPauliSumCpp(p);
+
+            equipoise::rixs_raman_detail::CampsOperatorChebyshevOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::rixs_raman_detail::run_camps_pauli_operator_chebyshev_impl(
+                    h_phys, stab_phys, op_phys, chi_gs, chi_dyn, n_cheb,
+                    gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, n_fit_sweeps, seed
+                );
+            }
+            py::dict d;
+            d["e0"] = res.e0;
+            d["e_weyl_upper"] = res.e_weyl_upper;
+            d["a_scale"] = res.a_scale;
+            d["b_shift"] = res.b_shift;
+            d["gs_half_cut_entropy"] = res.gs_half_cut_entropy;
+            d["gs_disentangle_moves"] = res.gs_disentangle_moves;
+            d["gs_num_clifford_gates"] = res.gs_num_clifford_gates;
+            d["elastic_mean"] = res.elastic_mean;
+            d["inelastic_static_weight"] = res.inelastic_static_weight;
+            d["max_dyn_entropy"] = res.max_dyn_entropy;
+            d["max_trunc_weight"] = res.max_trunc_weight;
+            d["max_doubling_audit_error"] = res.max_doubling_audit_error;
+            d["moments"] = res.moments;
+            return d;
+        },
+        py::arg("h_x"),
+        py::arg("h_z"),
+        py::arg("h_s"),
+        py::arg("h_w"),
+        py::arg("p_x"),
+        py::arg("p_z"),
+        py::arg("p_s_arr"),
+        py::arg("p_w"),
+        py::arg("op_x"),
+        py::arg("op_z"),
+        py::arg("op_s"),
+        py::arg("op_w"),
+        py::arg("chi_gs") = 24,
+        py::arg("chi_dyn") = 32,
+        py::arg("n_cheb") = 120,
+        py::arg("gs_sweeps") = 10,
+        py::arg("gs_polish_sweeps") = 2,
+        py::arg("gs_trials") = 2,
+        py::arg("gs_mode") = 2,
+        py::arg("n_fit_sweeps") = 2,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_kramers_heisenberg_rixs_ed_cpp",
+        [](
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_x,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_z,
+            py::array_t<uint8_t, py::array::c_style | py::array::forcecast> h_s,
+            py::array_t<double, py::array::c_style | py::array::forcecast> h_w,
+            const std::vector<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>& vx_list,
+            const std::vector<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>& vz_list,
+            const std::vector<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>& vs_list,
+            const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& vw_list,
+            const Eigen::Ref<const equipoise::rixs_raman_detail::RowMajorMatcd>& q_exp_minus_iqr,
+            const Eigen::Ref<const Eigen::VectorXd>& omega_in_grid,
+            const Eigen::Ref<const Eigen::VectorXd>& omega_loss_grid,
+            double gamma_core_meV,
+            double eta_loss_meV,
+            std::complex<double> w_sc_pol,
+            const std::vector<std::complex<double>>& w_nsc_vec,
+            double xas_in_weight_sq,
+            int n_krylov,
+            uint64_t seed
+        ) {
+            if (h_x.ndim() != 2) throw std::invalid_argument("h_x must be a 2D uint8 array (M, P).");
+            const int m_h = static_cast<int>(h_x.shape(0));
+            const int p = static_cast<int>(h_x.shape(1));
+            if (static_cast<int>(vx_list.size()) != p || w_nsc_vec.size() != 3) {
+                throw std::invalid_argument("vx_list length must equal P and w_nsc_vec must have length 3.");
+            }
+
+            equipoise::BitPackedPauliSumCpp h_phys = equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                p, h_x.data(), h_z.data(), h_s.data(), h_w.data(), m_h
+            );
+            std::vector<equipoise::BitPackedPauliSumCpp> v_core_by_site;
+            v_core_by_site.reserve(static_cast<size_t>(p));
+            for (int j = 0; j < p; ++j) {
+                const auto& vx = vx_list[static_cast<size_t>(j)];
+                const int m_v = (vx.ndim() == 2) ? static_cast<int>(vx.shape(0)) : 0;
+                if (m_v > 0) {
+                    v_core_by_site.push_back(
+                        equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+                            p,
+                            vx.data(),
+                            vz_list[static_cast<size_t>(j)].data(),
+                            vs_list[static_cast<size_t>(j)].data(),
+                            vw_list[static_cast<size_t>(j)].data(),
+                            m_v
+                        )
+                    );
+                } else {
+                    v_core_by_site.emplace_back(p);
+                }
+            }
+            const std::array<std::complex<double>, 3> wnsc{{w_nsc_vec[0], w_nsc_vec[1], w_nsc_vec[2]}};
+
+            equipoise::rixs_raman_detail::KramersHeisenbergRixsCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::rixs_raman_detail::run_kramers_heisenberg_rixs_ed_impl(
+                    h_phys, v_core_by_site, q_exp_minus_iqr, omega_in_grid, omega_loss_grid,
+                    gamma_core_meV, eta_loss_meV, w_sc_pol, wnsc, xas_in_weight_sq, n_krylov, seed
+                );
+            }
+            const py::ssize_t nq_s = static_cast<py::ssize_t>(q_exp_minus_iqr.rows());
+            const py::ssize_t nwin_s = static_cast<py::ssize_t>(omega_in_grid.size());
+            const py::ssize_t nwl_s = static_cast<py::ssize_t>(omega_loss_grid.size());
+            auto make_arr = [&](const std::vector<double>& src) {
+                py::array_t<double> arr({nq_s, nwin_s, nwl_s});
+                if (!src.empty()) {
+                    std::memcpy(arr.mutable_data(), src.data(), src.size() * sizeof(double));
+                }
+                return arr;
+            };
+            py::dict d;
+            d["e0"] = res.e0;
+            d["gs_degeneracy"] = res.gs_degeneracy;
+            d["xas_intensity"] = res.xas_intensity;
+            d["elastic_q_win"] = res.elastic_q_win;
+            d["rixs_total"] = make_arr(res.rixs_total_q_win_w);
+            d["rixs_sc"] = make_arr(res.rixs_sc_q_win_w);
+            d["rixs_nsc"] = make_arr(res.rixs_nsc_q_win_w);
+            return d;
+        },
+        py::arg("h_x"),
+        py::arg("h_z"),
+        py::arg("h_s"),
+        py::arg("h_w"),
+        py::arg("vx_list"),
+        py::arg("vz_list"),
+        py::arg("vs_list"),
+        py::arg("vw_list"),
+        py::arg("q_exp_minus_iqr"),
+        py::arg("omega_in_grid"),
+        py::arg("omega_loss_grid"),
+        py::arg("gamma_core_meV") = 5.0,
+        py::arg("eta_loss_meV") = 0.18,
+        py::arg("w_sc_pol") = std::complex<double>(1.0, 0.0),
+        py::arg("w_nsc_vec") = std::vector<std::complex<double>>(3, std::complex<double>(0.0, 0.0)),
+        py::arg("xas_in_weight_sq") = 1.25,
+        py::arg("n_krylov") = 120,
         py::arg("seed") = 42ULL
     );
 }

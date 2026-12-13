@@ -182,22 +182,6 @@ inline Eigen::MatrixXcd step_overlap_left(
     return (bra_a[0].adjoint() * (ov_l * ket_a[0])) + (bra_a[1].adjoint() * (ov_l * ket_a[1]));
 }
 
-inline Eigen::MatrixXcd step_overlap_right(
-    const Eigen::MatrixXcd& ov_r,
-    const SiteTensor& bra_b,
-    const SiteTensor& ket_b
-) {
-    return (bra_b[0] * (ket_b[0].adjoint() * ov_r.transpose())).transpose()
-           + (bra_b[1] * (ket_b[1].adjoint() * ov_r.transpose())).transpose();
-    // Wait: let's write `<bra_b | ket_b | ov_r>` explicitly and transparently:
-    // `(ov_r_prev)_{a_bra, a_ket} = sum_{s, b_bra, b_ket} conj(bra_b[s]_{a_bra, b_bra}) * ket_b[s]_{a_ket, b_ket} * ov_r_{b_bra, b_ket}`
-    // `= sum_s conj(bra_b[s]) * ov_r * ket_b[s]^T`? NO!
-    // Check indices: `bra_b[s]` is `(dl_bra, dr_bra)`, `ov_r` is `(dr_bra, dr_ket)`, `ket_b[s]` is `(dl_ket, dr_ket)`:
-    // `(bra_b[s] * ov_r * ket_b[s]^H)_{a_bra, a_ket} = sum_{b_bra, b_ket} bra_b[s]_{a_bra, b_bra} ov_r_{b_bra, b_ket} conj(ket_b[s]_{a_ket, b_ket})` -> conjugates `ket`, NOT `bra`!
-    // We want `conj(bra)` and un-conjugated `ket`:
-    // `(bra_b[s].conjugate() * ov_r * ket_b[s].transpose())_{a_bra, a_ket} = sum_{b_bra, b_ket} conj(bra_b[s]_{a_bra, b_bra}) ov_r_{b_bra, b_ket} ket_b[s]_{a_ket, b_ket}`!
-}
-
 inline Eigen::MatrixXcd step_overlap_right_exact(
     const Eigen::MatrixXcd& ov_r,
     const SiteTensor& bra_b,
@@ -1236,8 +1220,11 @@ inline PreparedCampsGroundStateCpp prepare_camps_ground_state(
     parallel_for_std_threads(static_cast<size_t>(n_tr), [&](size_t ti) {
         ScopedParallelNestingGuard nest(n_tr > 1);
         TrialOut to;
-        to.h_eff = base_h;
-        to.gates = base_gates;
+        // When `gs_mode == 2` (`camps_flux`) and `n_tr >= 2`, diversify odd trials with unpinned `Cl_2` CAMPS
+        // so small periodic tori whose ground state lies in a non-zero-flux homology sector never trap!
+        const bool trial_use_flux = use_flux && !(gs_mode == 2 && n_tr >= 2 && (ti % 2 == 1));
+        to.h_eff = trial_use_flux ? base_h : h_phys;
+        to.gates = trial_use_flux ? base_gates : std::vector<CliffordGateOp>{};
         const uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(ti);
         to.tensors = make_random_right_canonical_mps(p, std::min(8, std::max(2, chi_gs)), t_seed);
         std::vector<double> hist;

@@ -741,6 +741,18 @@ from .mps_dynamics import (
     reconstruct_chebyshev_spectrum,
     run_zero_t_mps_dynamical_structure_factor,
 )
+from .rixs_raman import (
+    MagneticRamanResult,
+    RIXSSpectrumResult,
+    build_loudon_fleury_raman_operator,
+    compare_raman_solvers,
+    compare_rixs_kramers_heisenberg_and_ucl,
+    compute_magnetic_raman,
+    compute_rixs_spectrum,
+    exact_kitaev_majorana_raman,
+    resolve_raman_polarization_channel,
+    scan_raman_polarization_angle,
+)
 from .versor import (
     CIRCLE_ORDER,
     P_MERSENNE,
@@ -1370,4 +1382,14 @@ __all__ = [
     "reconstruct_chebyshev_spectrum",
     "run_zero_t_mps_dynamical_structure_factor",
     "compare_zero_t_dynamics_solvers",
+    "MagneticRamanResult",
+    "RIXSSpectrumResult",
+    "resolve_raman_polarization_channel",
+    "build_loudon_fleury_raman_operator",
+    "exact_kitaev_majorana_raman",
+    "compute_magnetic_raman",
+    "scan_raman_polarization_angle",
+    "compare_raman_solvers",
+    "compute_rixs_spectrum",
+    "compare_rixs_kramers_heisenberg_and_ucl",
 ]
