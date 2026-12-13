@@ -385,6 +385,9 @@ class SymmetryDiscoveryReport:
     moriya_centrosymmetric_dm_audit: List[Dict[str, Any]]
     generators: List[SymmetryGenerator]
     notes: List[str] = field(default_factory=list)
+    # Fermion graph models: groups of orbitals (indices in the order the model was defined in) that no
+    # hopping or pair hopping connects. With more than one group the electron number of each is conserved.
+    charge_components: List[List[int]] = field(default_factory=list)
 
     @property
     def summary_tags(self) -> List[str]:
@@ -412,6 +415,8 @@ class SymmetryDiscoveryReport:
             tags.append(f"{'SpinSpacePointGroup' if has_soc_rot else 'PointGroup'}(order={pt_factor})")
         if self.termwise_pauli_z2_generators:
             tags.append(f"TermwisePauliZ2(rank={len(self.termwise_pauli_z2_generators)})")
+        if len(self.charge_components) > 1:
+            tags.append(f"ComponentCharges(U(1)^{len(self.charge_components)})")
         if self.time_reversal_conserved:
             tags.append("TimeReversal(Kramers=-1)" if self.kramers_sign < 0 else "TimeReversal(+1)")
         return tags
@@ -442,6 +447,7 @@ class SymmetryDiscoveryReport:
             "moriya_centrosymmetric_dm_audit": self.moriya_centrosymmetric_dm_audit,
             "generators": [g.to_dict() for g in self.generators],
             "notes": list(self.notes),
+            "charge_components": [list(c) for c in self.charge_components],
         }
 
 
@@ -1381,7 +1387,37 @@ def discover_symmetries(
     particle-number, term-wise GF(2) Pauli `Z_2`, spatial translation, point-group, SOC-coupled
     spin-space-group (`J_{g(i)g(j)} = R_g J_{ij} R_g^T` with axial-vector `R_g = (det O_g) O_g`),
     and antiunitary time-reversal symmetries of `model_or_spec`.
+
+    For a `FermionGraphModel` whose orbitals fall into groups that no hopping connects, the report also
+    lists these groups (`charge_components`): the electron number of each is conserved separately. The
+    term-wise `Z_2` generators see only the parities of these numbers.
     """
+    report = _discover_symmetries_impl(model_or_spec, energy_unit=energy_unit, tol=tol, max_spatial_group_order=max_spatial_group_order)
+    if isinstance(model_or_spec, FermionGraphModel):
+        from .lattice_graph_components import charge_components, components_are_decoupled
+
+        comps = charge_components(model_or_spec)
+        if len(comps) > 1:
+            report.charge_components = comps
+            report.notes.append(
+                f"The orbitals form {len(comps)} groups that no hopping or pair hopping connects ({comps}); the electron number "
+                "of each group is conserved (one U(1) per group; the term-wise Z_2 generators are parities of these numbers). "
+                "Sector exact diagonalization minimizes over all distributions of the electrons; a matrix-product-state solver "
+                "keeps the distribution of its starting state. "
+                + ("No interaction couples the groups: `FermionGraphModel.solve_charge_components` solves them separately and selects the lowest distribution."
+                   if components_are_decoupled(model_or_spec)
+                   else "An interaction couples the groups, so they cannot be solved separately: compare the distributions explicitly.")
+            )
+    return report
+
+
+def _discover_symmetries_impl(
+    model_or_spec: Any,
+    *,
+    energy_unit: str | None = None,
+    tol: float = 1.0e-10,
+    max_spatial_group_order: int = 192,
+) -> SymmetryDiscoveryReport:
     # Normalize input into SpinModelSpec
     if hasattr(model_or_spec, "to_spin_spec"):
         sp = model_or_spec.to_spin_spec(optimize_1d_ordering=False)

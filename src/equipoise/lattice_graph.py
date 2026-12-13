@@ -1955,6 +1955,22 @@ class FermionGraphModel:
             orig_to_mps=[int(x) for x in self.orig_to_mps],
         )
 
+    def charge_components(self) -> List[List[int]]:
+        """Groups of orbitals connected by hoppings or pair hoppings; the electron number of each group is conserved."""
+        from .lattice_graph_components import charge_components
+
+        return charge_components(self)
+
+    def solve_charge_components(self, **kwargs: Any) -> Dict[str, Any]:
+        """
+        Ground state of a model whose charge components are decoupled: each component is solved in the
+        particle-number sectors near its share and the distribution of the lowest total energy is
+        selected (see `equipoise.lattice_graph_components.solve_charge_components`).
+        """
+        from .lattice_graph_components import solve_charge_components
+
+        return solve_charge_components(self, **kwargs)
+
     def exact_sector_ed(
         self,
         *,
@@ -1964,7 +1980,27 @@ class FermionGraphModel:
         seed: int = 42,
         use_cpp: bool = False,
     ) -> Dict[str, Any]:
-        """Executes canonical BLAS-Kronecker Lanczos ED on the arbitrary fermion graph."""
+        """
+        Executes canonical BLAS-Kronecker Lanczos ED on the arbitrary fermion graph. If hoppings do not
+        connect all orbitals, the result lists the `charge_components` and the electron number the
+        ground state puts on each (`component_electron_numbers`).
+        """
+        from .lattice_graph_components import annotate_result
+
+        res = self._exact_sector_ed_impl(
+            compute_gap=compute_gap, compute_charge_gap=compute_charge_gap, compute_pair_corr=compute_pair_corr, seed=seed, use_cpp=use_cpp
+        )
+        return annotate_result(self, res, fixed_distribution=False)
+
+    def _exact_sector_ed_impl(
+        self,
+        *,
+        compute_gap: bool = True,
+        compute_charge_gap: bool = False,
+        compute_pair_corr: bool = False,
+        seed: int = 42,
+        use_cpp: bool = False,
+    ) -> Dict[str, Any]:
         eng = self._to_cpp_fermion_graph_engine() if (bool(use_cpp) and self.n_orbitals <= 62) else None
         if eng is not None and self.sector_dimension <= self.MAX_SECTOR_ED_DIM:
             raw = dict(
@@ -2179,7 +2215,36 @@ class FermionGraphModel:
         seed: int = 42,
         use_cpp: bool = False,
     ) -> Dict[str, Any]:
-        """Runs 12-coset `Z_2^F` Fermionic CAMPS (`'camps'`), 4-coset `U(1)_N` (`'camps_u1'`), or `'mps'`."""
+        """
+        Runs 12-coset `Z_2^F` Fermionic CAMPS (`'camps'`), 4-coset `U(1)_N` (`'camps_u1'`), or `'mps'`.
+
+        If hoppings do not connect all orbitals, the electron number of each connected group is conserved
+        and the result is the lowest state of the distribution of the starting state only. The result
+        then carries `charge_components`, `component_electron_numbers` and `charge_component_warning`,
+        and a `ChargeComponentWarning` is issued; use `solve_charge_components` for decoupled groups.
+        """
+        from .lattice_graph_components import annotate_result
+
+        res = self._run_camps_impl(
+            method=method, chi_max=chi_max, n_sweeps=n_sweeps, n_trials=n_trials, penalty_weight=penalty_weight,
+            compute_variance=compute_variance, compute_magic=compute_magic, compute_pair_corr=compute_pair_corr, seed=seed, use_cpp=use_cpp,
+        )
+        return annotate_result(self, res, fixed_distribution=True)
+
+    def _run_camps_impl(
+        self,
+        *,
+        method: str = "camps",
+        chi_max: int = 24,
+        n_sweeps: int = 8,
+        n_trials: int = 2,
+        penalty_weight: float | None = None,
+        compute_variance: bool = True,
+        compute_magic: bool = False,
+        compute_pair_corr: bool = False,
+        seed: int = 42,
+        use_cpp: bool = False,
+    ) -> Dict[str, Any]:
         m_norm = method.strip().lower()
         if m_norm in ("mps", "fermionic_mps", "dmrg"):
             cpp_mode = 0
