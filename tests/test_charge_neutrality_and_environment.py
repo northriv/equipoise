@@ -142,6 +142,32 @@ class TestStarkAndPlacement(unittest.TestCase):
         self.assertAlmostEqual(env.acceptor_ppm, 30.0, delta=1.0e-3)
         self.assertEqual(env.model, "uncorrelated")
 
+    def test_uncorrelated_compensating_donor_respects_min_distance_and_lattice(self):
+        from equipoise.p1_bath import _nearest_diamond_site_nm
+
+        rng = np.random.default_rng(19)
+        env = eq.ChargeEnvironment(acceptor_ppm=0.0, model="uncorrelated")
+        for _ in range(80):
+            cfg = eq.sample_charge_configuration(0.0, env, rng, radius_nm=1.5, min_distance_nm=0.8)
+            self.assertEqual(cfg["ionized_donor_sites_nm"].shape, (1, 3))
+            d = cfg["nearest_ionized_donor_nm"]
+            self.assertGreaterEqual(d, 0.8 - 1.0e-9)
+            self.assertLessEqual(d, 1.5 + 1.0e-9)
+            site = cfg["ionized_donor_sites_nm"][0]
+            np.testing.assert_allclose(_nearest_diamond_site_nm(site[None, :])[0], site, atol=1.0e-12)
+        # Verify caller RNG stream consumption matches the 2-draw (normal(3), random()) contract
+        rng_a = np.random.default_rng(77)
+        _ = eq.sample_charge_configuration(0.0, env, rng_a, radius_nm=5.0, min_distance_nm=0.4)
+        tail_a = rng_a.random(4)
+        rng_b = np.random.default_rng(77)
+        from equipoise.p1_bath import sample_p1_sites_nm
+
+        _, _ = sample_p1_sites_nm(0.0, rng_b, radius_nm=5.0, min_distance_nm=0.4)
+        _ = rng_b.normal(size=3)
+        _ = rng_b.random()
+        tail_b = rng_b.random(4)
+        np.testing.assert_allclose(tail_a, tail_b, atol=0.0)
+
 
 class TestP1BathWithCharges(unittest.TestCase):
     def test_zero_field_spectrum_is_split_by_partner_fields(self):

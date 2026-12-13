@@ -260,7 +260,13 @@ def sample_charge_configuration(
     dipoles); beyond that radius the P1 bath is uniform at `p1_ppm`. `deformation` (`F`, crystal frame)
     maps the lattice positions to the stressed crystal before the field is computed.
     """
-    from .p1_bath import sample_p1_sites_nm  # local import: p1_bath imports this module
+    from .p1_bath import (  # local import: p1_bath imports this module
+        DIAMOND_LATTICE_CONSTANT_NM,
+        _NV_NITROGEN_SITE,
+        _NV_VACANCY_SITE,
+        _nearest_diamond_site_nm,
+        sample_p1_sites_nm,
+    )
 
     env = environment
     acc_ppm = float(env.acceptor_ppm)
@@ -273,9 +279,48 @@ def sample_charge_configuration(
         p1, n_exc = sample_p1_sites_nm(p1_ppm, rng, radius_nm=radius_nm, min_distance_nm=min_distance_nm)
         plus, _ = (sample_p1_sites_nm(acc_ppm, rng, radius_nm=radius_nm, min_distance_nm=min_distance_nm)
                    if acc_ppm > 0.0 else (np.zeros((0, 3)), 0))
-        # the NV's own donor: anywhere in the sphere (keeps the sphere neutral)
-        u = rng.normal(size=3)
-        extra = u / np.linalg.norm(u) * radius_nm * rng.random() ** (1.0 / 3.0)
+        # the NV's own donor: consume the exact same (rng.normal(3), rng.random()) stream, snapped to a valid diamond site
+        r_hi = float(radius_nm)
+        r_lo = min(max(0.0, float(min_distance_nm)), 0.9 * r_hi)
+        r_samp = r_hi + 0.5 * DIAMOND_LATTICE_CONSTANT_NM
+        taken = np.vstack([p1, plus]) if (p1.shape[0] + plus.shape[0]) > 0 else np.zeros((0, 3))
+        u0 = rng.normal(size=3)
+        w0 = float(rng.random())
+        u0_nrm = float(np.linalg.norm(u0))
+        extra = None
+        if u0_nrm > 1.0e-15:
+            pt0 = (u0 / u0_nrm) * ((r_lo**3 + (r_hi**3 - r_lo**3) * w0) ** (1.0 / 3.0))
+            cand0 = _nearest_diamond_site_nm(pt0[None, :])
+            d0 = float(np.linalg.norm(cand0[0]))
+            own0 = bool(
+                np.all(np.abs(cand0[0] - _NV_VACANCY_SITE) < 1e-6)
+                or np.all(np.abs(cand0[0] - _NV_NITROGEN_SITE) < 1e-6)
+            )
+            dup0 = bool(taken.shape[0] > 0 and np.any(np.all(np.abs(taken - cand0[0]) < 1e-6, axis=1)))
+            if (not own0) and (not dup0) and (d0 >= float(min_distance_nm)) and (d0 <= r_hi):
+                extra = cand0[0]
+        if extra is None:
+            seed_words = np.frombuffer(np.array([u0[0], u0[1], u0[2], w0], dtype=np.float64).tobytes(), dtype=np.uint32)
+            sub_rng = np.random.default_rng(seed_words)
+            for _ in range(8):
+                u = sub_rng.normal(size=(32, 3))
+                u /= np.linalg.norm(u, axis=1)[:, None]
+                rad = (r_lo**3 + (r_samp**3 - r_lo**3) * sub_rng.random(32)) ** (1.0 / 3.0)
+                cand = _nearest_diamond_site_nm(u * rad[:, None])
+                own = np.all(np.abs(cand - _NV_VACANCY_SITE) < 1e-6, axis=1) | np.all(
+                    np.abs(cand - _NV_NITROGEN_SITE) < 1e-6, axis=1
+                )
+                dist = np.linalg.norm(cand, axis=1)
+                ok = (~own) & (dist >= float(min_distance_nm)) & (dist <= r_hi)
+                if taken.shape[0] > 0 and np.any(ok):
+                    dup = np.any(np.all(np.abs(cand[:, None, :] - taken[None, :, :]) < 1e-6, axis=2), axis=1)
+                    ok &= ~dup
+                if np.any(ok):
+                    extra = cand[int(np.nonzero(ok)[0][0])]
+                    break
+            if extra is None:
+                u1 = sub_rng.normal(size=3)
+                extra = u1 / np.linalg.norm(u1) * ((r_lo**3 + (r_hi**3 - r_lo**3) * sub_rng.random()) ** (1.0 / 3.0))
         plus = np.vstack([plus, extra[None, :]])
         energy_change = 0.0
     else:

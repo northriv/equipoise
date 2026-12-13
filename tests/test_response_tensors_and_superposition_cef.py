@@ -144,6 +144,15 @@ class TestPropertyTensors(unittest.TestCase):
         with self.assertRaises(ValueError):
             eq.tensor_representation(np.eye(3), ("spinor",))
 
+    def test_overlapping_symmetric_index_pairs_form_full_permutation_closure(self) -> None:
+        basis_c1 = eq.invariant_tensor_basis("C1", ("polar", "polar", "polar"), symmetric_index_pairs=((0, 1), (1, 2)))
+        self.assertEqual(len(basis_c1), 10)
+        for b in basis_c1:
+            np.testing.assert_allclose(b, np.transpose(b, (1, 0, 2)), atol=1.0e-13)
+            np.testing.assert_allclose(b, np.transpose(b, (2, 1, 0)), atol=1.0e-13)
+        basis_c3v = eq.invariant_tensor_basis("C3v", ("polar", "polar", "polar"), symmetric_index_pairs=((0, 1), (1, 2)))
+        self.assertEqual(len(basis_c3v), 3)
+
 
 class TestStevensOperatorCompleteness(unittest.TestCase):
     def test_rotated_axial_operators_are_spanned(self) -> None:
@@ -222,6 +231,14 @@ class TestSuperpositionCEF(unittest.TestCase):
         pos[0] = [0.12, 0.0, 0.0]
         shell = eq.ligand_shell(pos, lat, 0, rcut_A=3.0, labels=labels, ligand_label="X")
         self.assertEqual(len(shell), 6)
+        pos_unwrapped = pos.copy()
+        pos_unwrapped[0] += np.array([3.0, -2.0, 4.0]) * a0
+        shell_unwrapped = eq.ligand_shell(pos_unwrapped, lat, 0, rcut_A=3.0, labels=labels, ligand_label="X")
+        self.assertEqual(len(shell_unwrapped), 6)
+        ra_sorted = sorted((r for _, r in shell), key=lambda v: tuple(np.round(v, 9)))
+        rb_sorted = sorted((r for _, r in shell_unwrapped), key=lambda v: tuple(np.round(v, 9)))
+        for ra, rb in zip(ra_sorted, rb_sorted):
+            np.testing.assert_allclose(ra, rb, atol=1.0e-12)
         ligs = [r for _, r in shell]
         tilt = [np.diag([1.0, 1.05, 0.97]) @ r for r in ligs]
         fit = eq.fit_superposition_cef(eq.superposition_cef_hamiltonian(self.J, tilt, {2: 1.0, 4: 0.01, 6: 1.0e-4}, r0_A=2.6),
@@ -236,7 +253,13 @@ class TestSuperpositionCEF(unittest.TestCase):
         polar[[0, 4], 0, 0] = 1.0e-3
         d1 = eq.stark_operators_from_displacements(fit, shell_t, polar, 0, step=1.0)
         d2 = eq.stark_operators_from_displacements(fit, shell_t, polar, 0, step=0.25)
+        d_def = eq.stark_operators_from_displacements(fit, shell_t, polar, 0)
+        d_auto = eq.stark_operators_from_displacements(fit, shell_t, polar, 0, step=None)
+        d_si = eq.stark_operators_from_displacements(fit, shell_t, polar * 1.0e6, 0, step=None)
+        np.testing.assert_allclose(d_def, d1, atol=0.0)
         np.testing.assert_allclose(d1, d2, atol=1.0e-5 * float(np.abs(d1).max()))  # central difference, O(step^2)
+        np.testing.assert_allclose(d_auto, d2, atol=1.0e-5 * float(np.abs(d2).max()))
+        np.testing.assert_allclose(d_si, d2 * 1.0e6, rtol=1.0e-4, atol=1.0e-6 * float(np.abs(d2).max()) * 1.0e6)
         self.assertGreater(float(np.abs(d1[0]).max()), 0.0)
         np.testing.assert_allclose(d1[1:], 0.0, atol=1.0e-14)
         np.testing.assert_allclose(np.trace(d1[0]), 0.0, atol=1.0e-12)

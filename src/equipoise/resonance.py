@@ -3403,7 +3403,7 @@ def simulate_nqr_internal_field_spectrum(
         else [(1.0, np.asarray(b_int_T, dtype=np.float64).reshape(3))]
     )
 
-    # Gaussian quadrature nodes z ~ N(0, 1) on [-3, +3]
+    # Uniform Gaussian quadrature nodes z ~ N(0, 1) on [-3, +3] (avoids Gauss-Hermite comb gaps when sigma >= FWHM)
     def _gauss_nodes_weights(sigma_val: float, n_pts: int) -> List[Tuple[float, float]]:
         if abs(float(sigma_val)) <= 1.0e-12 or int(n_pts) <= 1:
             return [(0.0, 1.0)]
@@ -3418,8 +3418,14 @@ def simulate_nqr_internal_field_spectrum(
 
     f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
     spec = np.zeros_like(f_grid, dtype=np.float64)
-    f_lo_stick = float(np.min(f_grid)) - 2.5
-    f_hi_stick = float(np.max(f_grid)) + 2.5
+    emp_pad = 0.0
+    if empirical_kernel is not None:
+        k_off_tmp = np.asarray(empirical_kernel["offset_freqs_MHz"], dtype=np.float64).reshape(-1)
+        if k_off_tmp.size > 0:
+            emp_pad = max(abs(float(k_off_tmp[0])), abs(float(k_off_tmp[-1])))
+    stick_margin = max(2.5, 20.0 * abs(float(fwhm_MHz)), emp_pad + 0.5)
+    f_lo_stick = float(np.min(f_grid)) - stick_margin
+    f_hi_stick = float(np.max(f_grid)) + stick_margin
 
     # Fast stick-binning + FFT/discrete convolution when an empirical kernel or dense ensemble is used
     sticks_f: List[float] = []

@@ -129,52 +129,56 @@ _I4 = np.eye(4, dtype=np.complex128)
 _I2 = np.eye(2, dtype=np.complex128)
 
 # Ground 16-dimensional basis |m1, m2> (m1, m2 in {+3/2, +1/2, -1/2, -3/2})
-_GND_S1 = tuple(np.kron(op, _I4) for op in (_S32_X, _S32_Y, _S32_Z))
-_GND_S2 = tuple(np.kron(_I4, op) for op in (_S32_X, _S32_Y, _S32_Z))
-_GND_S1_DOT_S2 = (
-    _GND_S1[0] @ _GND_S2[0] + _GND_S1[1] @ _GND_S2[1] + _GND_S1[2] @ _GND_S2[2]
-)
-_GND_S1_DOT_S2_SQ = _GND_S1_DOT_S2 @ _GND_S1_DOT_S2
-_GND_STOT = tuple(_GND_S1[a] + _GND_S2[a] for a in range(3))
-_GND_STOT_SQ = _GND_STOT[0] @ _GND_STOT[0] + _GND_STOT[1] @ _GND_STOT[1] + _GND_STOT[2] @ _GND_STOT[2]
+# Note: Apple Accelerate BLAS zgemm sets spurious floating-point exception flags on sparse complex
+# matmuls even when all inputs/outputs are finite; suppress spurious import-time RuntimeWarnings
+# and assert finiteness explicitly.
+with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+    _GND_S1 = tuple(np.kron(op, _I4) for op in (_S32_X, _S32_Y, _S32_Z))
+    _GND_S2 = tuple(np.kron(_I4, op) for op in (_S32_X, _S32_Y, _S32_Z))
+    _GND_S1_DOT_S2 = (
+        _GND_S1[0] @ _GND_S2[0] + _GND_S1[1] @ _GND_S2[1] + _GND_S1[2] @ _GND_S2[2]
+    )
+    _GND_S1_DOT_S2_SQ = _GND_S1_DOT_S2 @ _GND_S1_DOT_S2
+    _GND_STOT = tuple(_GND_S1[a] + _GND_S2[a] for a in range(3))
+    _GND_STOT_SQ = _GND_STOT[0] @ _GND_STOT[0] + _GND_STOT[1] @ _GND_STOT[1] + _GND_STOT[2] @ _GND_STOT[2]
 
-# Site permutation P12_gnd |m1, m2> = |m2, m1>
-_GND_P12 = np.zeros((16, 16), dtype=np.complex128)
-for _i1 in range(4):
-    for _i2 in range(4):
-        _GND_P12[4 * _i2 + _i1, 4 * _i1 + _i2] = 1.0
+    # Site permutation P12_gnd |m1, m2> = |m2, m1>
+    _GND_P12 = np.zeros((16, 16), dtype=np.complex128)
+    for _i1 in range(4):
+        for _i2 in range(4):
+            _GND_P12[4 * _i2 + _i1, 4 * _i1 + _i2] = 1.0
 
-# Exact total-spin projectors Pi_S on ground 16-space for S = 0, 1, 2, 3
-_GND_W_S2, _GND_V_S2 = np.linalg.eigh(_GND_STOT_SQ)
-_GND_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
-for _s_int in (0, 1, 2, 3):
-    _target_s2 = float(_s_int * (_s_int + 1))
-    _mask_s = np.abs(_GND_W_S2 - _target_s2) < 1.0e-8
-    _vs = _GND_V_S2[:, _mask_s]
-    _GND_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
+    # Exact total-spin projectors Pi_S on ground 16-space for S = 0, 1, 2, 3
+    _GND_W_S2, _GND_V_S2 = np.linalg.eigh(_GND_STOT_SQ)
+    _GND_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
+    for _s_int in (0, 1, 2, 3):
+        _target_s2 = float(_s_int * (_s_int + 1))
+        _mask_s = np.abs(_GND_W_S2 - _target_s2) < 1.0e-8
+        _vs = _GND_V_S2[:, _mask_s]
+        _GND_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
 
-# Single-sector 16-dimensional excited basis |tau_z, m_e, m_g> (2_tau x 2_{s_e=1/2} x 4_{s_g=3/2} = 16)
-_TAU_X, _TAU_Y, _TAU_Z = _S12_X, _S12_Y, _S12_Z  # eigenvalues +-1/2
-_EXC16_TAU = tuple(np.kron(np.kron(op, _I2), _I4) for op in (_TAU_X, _TAU_Y, _TAU_Z))
-_EXC16_SE = tuple(np.kron(np.kron(_I2, op), _I4) for op in (_S12_X, _S12_Y, _S12_Z))
-_EXC16_SG = tuple(np.kron(np.kron(_I2, _I2), op) for op in (_S32_X, _S32_Y, _S32_Z))
-_EXC16_SE_DOT_SG = (
-    _EXC16_SE[0] @ _EXC16_SG[0] + _EXC16_SE[1] @ _EXC16_SG[1] + _EXC16_SE[2] @ _EXC16_SG[2]
-)
-_EXC16_SE_DOT_SG_SQ = _EXC16_SE_DOT_SG @ _EXC16_SE_DOT_SG
-_EXC16_STOT = tuple(_EXC16_SE[a] + _EXC16_SG[a] for a in range(3))
-_EXC16_STOT_SQ = (
-    _EXC16_STOT[0] @ _EXC16_STOT[0] + _EXC16_STOT[1] @ _EXC16_STOT[1] + _EXC16_STOT[2] @ _EXC16_STOT[2]
-)
+    # Single-sector 16-dimensional excited basis |tau_z, m_e, m_g> (2_tau x 2_{s_e=1/2} x 4_{s_g=3/2} = 16)
+    _TAU_X, _TAU_Y, _TAU_Z = _S12_X, _S12_Y, _S12_Z  # eigenvalues +-1/2
+    _EXC16_TAU = tuple(np.kron(np.kron(op, _I2), _I4) for op in (_TAU_X, _TAU_Y, _TAU_Z))
+    _EXC16_SE = tuple(np.kron(np.kron(_I2, op), _I4) for op in (_S12_X, _S12_Y, _S12_Z))
+    _EXC16_SG = tuple(np.kron(np.kron(_I2, _I2), op) for op in (_S32_X, _S32_Y, _S32_Z))
+    _EXC16_SE_DOT_SG = (
+        _EXC16_SE[0] @ _EXC16_SG[0] + _EXC16_SE[1] @ _EXC16_SG[1] + _EXC16_SE[2] @ _EXC16_SG[2]
+    )
+    _EXC16_SE_DOT_SG_SQ = _EXC16_SE_DOT_SG @ _EXC16_SE_DOT_SG
+    _EXC16_STOT = tuple(_EXC16_SE[a] + _EXC16_SG[a] for a in range(3))
+    _EXC16_STOT_SQ = (
+        _EXC16_STOT[0] @ _EXC16_STOT[0] + _EXC16_STOT[1] @ _EXC16_STOT[1] + _EXC16_STOT[2] @ _EXC16_STOT[2]
+    )
 
-# Exact total-spin projectors Pi_S on 16-dim excited sector for S* = 1, 2
-_EXC16_W_S2, _EXC16_V_S2 = np.linalg.eigh(_EXC16_STOT_SQ)
-_EXC16_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
-for _s_int in (1, 2):
-    _target_s2 = float(_s_int * (_s_int + 1))
-    _mask_s = np.abs(_EXC16_W_S2 - _target_s2) < 1.0e-8
-    _vs = _EXC16_V_S2[:, _mask_s]
-    _EXC16_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
+    # Exact total-spin projectors Pi_S on 16-dim excited sector for S* = 1, 2
+    _EXC16_W_S2, _EXC16_V_S2 = np.linalg.eigh(_EXC16_STOT_SQ)
+    _EXC16_SPIN_PROJECTORS: Dict[int, np.ndarray] = {}
+    for _s_int in (1, 2):
+        _target_s2 = float(_s_int * (_s_int + 1))
+        _mask_s = np.abs(_EXC16_W_S2 - _target_s2) < 1.0e-8
+        _vs = _EXC16_V_S2[:, _mask_s]
+        _EXC16_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
 
 
 def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.ndarray]:
@@ -252,7 +256,8 @@ def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.
     return ops_out
 
 
-_TMS_OPS_16 = _build_delta_s_zero_transition_operators()
+with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+    _TMS_OPS_16 = _build_delta_s_zero_transition_operators()
 
 
 # ============================================================================

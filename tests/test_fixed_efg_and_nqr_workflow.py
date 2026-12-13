@@ -213,6 +213,18 @@ class TestFixedEFGAndNQRWorkflow(unittest.TestCase):
         self.assertAlmostEqual(proj["baseline_coeffs"][0], 0.42, places=8)
         self.assertLess(proj["rms_over_peak_height"], 1.0e-10)
 
+        # Broad Lorentzian wing > 2.5 MHz outside the evaluation grid is retained without stick truncation
+        f_wing = np.linspace(22.0, 23.0, 11)
+        sim_wing = eq.simulate_nqr_internal_field_spectrum(
+            f_wing,
+            isotope="139La",
+            nu_Q_MHz=6.0,
+            eta_fixed=0.0,
+            fwhm_MHz=2.0,
+        )
+        self.assertGreaterEqual(sim_wing["stick_freqs_MHz"].size, 3)
+        self.assertTrue(np.all(sim_wing["intensity"] > 0.0))
+
     def test_fit_nmr_t1_lognormal_distribution_and_t2_birge_stretched_decay(self) -> None:
         """
         Tests `fit_nmr_t1_recovery` (16-point Gauss-Hermite log-normal `1/T_1` rate distribution on
@@ -528,6 +540,34 @@ O    0.50000000   0.50000000   0.25000000
         self.assertTrue(pf["upf_reports"]["La"]["has_f_channel"])
         self.assertGreaterEqual(pf["recommended_nbnd"], 9 + 7 + 4)
         self.assertTrue(any("nbnd_cuts_empty_f_resonance_manifold" in w for w in pf["warnings"]))
+
+    def test_nqr_gaussian_spread_remains_smooth_without_comb_oscillation(self) -> None:
+        freqs = np.linspace(5.0, 9.0, 401)
+        ref = eq.simulate_nqr_internal_field_spectrum(
+            freqs,
+            nu_Q_MHz=6.25,
+            eta_fixed=0.22,
+            b_int_T=(0.0, 0.0, 0.12),
+            isotope="63Cu",
+            fwhm_MHz=0.12,
+            field_spread_sigma=0.18,
+            n_field_quadrature=201,
+            eta_sigma=0.08,
+            n_eta_quadrature=201,
+        )
+        default_q = eq.simulate_nqr_internal_field_spectrum(
+            freqs,
+            nu_Q_MHz=6.25,
+            eta_fixed=0.22,
+            b_int_T=(0.0, 0.0, 0.12),
+            isotope="63Cu",
+            fwhm_MHz=0.12,
+            field_spread_sigma=0.18,
+            eta_sigma=0.08,
+        )
+        self.assertGreater(float(np.linalg.norm(ref["intensity"])), 0.0)
+        rel_l2 = float(np.linalg.norm(default_q["intensity"] - ref["intensity"])) / float(np.linalg.norm(ref["intensity"]))
+        self.assertLess(rel_l2, 0.02)
 
 
 if __name__ == "__main__":

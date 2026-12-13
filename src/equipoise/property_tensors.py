@@ -83,18 +83,32 @@ def tensor_representation(rotation: np.ndarray, kinds: Sequence[str]) -> np.ndar
 
 def _symmetrizer(rank: int, pairs: Sequence[Tuple[int, int]], kinds: Tuple[str, ...]) -> np.ndarray:
     dim = 3 ** rank
-    s = np.eye(dim)
+    ident = tuple(range(rank))
+    gens: List[Tuple[int, ...]] = []
     for i, j in pairs:
         i, j = int(i), int(j)
         if not (0 <= i < rank and 0 <= j < rank) or i == j:
             raise ValueError(f"invalid symmetric index pair {(i, j)} for rank {rank}")
         if kinds[i] != kinds[j]:
             raise ValueError(f"symmetric indices {(i, j)} must be of the same kind")
-        perm = list(range(rank))
+        perm = list(ident)
         perm[i], perm[j] = perm[j], perm[i]
-        swap = np.transpose(np.eye(dim).reshape((3,) * rank + (dim,)), perm + [rank]).reshape(dim, dim)
-        s = 0.5 * (np.eye(dim) + swap) @ s
-    return s
+        gens.append(tuple(perm))
+    seen = {ident}
+    queue = [ident]
+    while queue:
+        cur = queue.pop()
+        for g in gens:
+            nxt = tuple(cur[g[k]] for k in range(rank))
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    grid = np.arange(dim, dtype=np.int64).reshape((3,) * rank)
+    rows = np.arange(dim, dtype=np.int64)
+    s = np.zeros((dim, dim), dtype=np.float64)
+    for pi in seen:
+        s[rows, np.transpose(grid, pi).reshape(-1)] += 1.0
+    return s / float(len(seen))
 
 
 def property_tensor_projector(
@@ -127,6 +141,8 @@ def property_tensor_projector(
         )
     if symmetric_index_pairs:
         proj = proj @ _symmetrizer(len(kk), symmetric_index_pairs, kk)
+        if not np.allclose(proj @ proj, proj, atol=1.0e-8):
+            raise ValueError("the symmetrized group average is not a projector")
     return proj
 
 

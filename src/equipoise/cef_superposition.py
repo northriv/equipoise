@@ -119,14 +119,17 @@ def ligand_shell(
         cand = [i for i, lab in enumerate(labels) if lab == ligand_label]
     else:
         cand = [i for i in range(pos.shape[0]) if i != c]
-    # Images needed to cover rcut: the number of lattice planes within rcut along each reciprocal direction
-    rec = np.linalg.inv(lat).T
+    # Images needed to cover rcut: wrap relative vectors into [-0.5, 0.5) fractional cell first
+    inv_lat = np.linalg.inv(lat)
+    rec = inv_lat.T
     reach = [int(math.ceil(float(rcut_A) * float(np.linalg.norm(rec[i])))) + 1 for i in range(3)]
     out = []
     for i in cand:
+        df0 = (pos[i] - pos[c]) @ inv_lat
+        base = (df0 - np.round(df0)) @ lat
         for n in np.ndindex(*(2 * r + 1 for r in reach)):
             shift = (np.array(n) - np.array(reach)) @ lat
-            r = pos[i] + shift - pos[c]
+            r = base + shift
             d = float(np.linalg.norm(r))
             if 1.0e-8 < d < float(rcut_A):
                 out.append((i, r))
@@ -248,23 +251,30 @@ def stark_operators_from_displacements(
     displacements_per_field: np.ndarray,
     center_index: int,
     *,
-    step: float = 1.0,
+    step: float | None = 1.0,
 ) -> np.ndarray:
     """
     `D_alpha = dH_CEF / dE_alpha` (shape `(3, dim, dim)`, traceless Hermitian), by central differences of the fitted
     superposition model with the bond vectors moved by `(u_L - u_center) E`. `ligands` are `(atom index, vector)`
     pairs (as from `ligand_shell`) and `displacements_per_field[k, :, alpha]` the displacement of atom `k` per unit
     field along `alpha` (as from `dfpt.field_induced_displacements`, Angstrom per MV/m). `step` is the finite field
-    (the model is smooth, so the result hardly depends on it).
+    step (`1.0` by default; pass `step=None` for an automatic small fraction `1e-4 * r0_A` of the bond length).
     """
     u = np.asarray(displacements_per_field, dtype=np.float64)
     if u.ndim != 3 or u.shape[1:] != (3, 3):
         raise ValueError(f"displacements_per_field must have shape (n_atoms, 3, 3), got {u.shape}")
     c = int(center_index)
+    if step is None:
+        du_max = max((float(np.max(np.abs(u[int(k)] - u[c]))) for k, _ in ligands), default=0.0)
+        h_step = min(1.0, 1.0e-4 * float(fit.r0_A) / du_max) if du_max > 0.0 else 1.0
+    else:
+        h_step = float(step)
+        if h_step <= 0.0:
+            raise ValueError("step must be positive")
     out = []
     for al in range(3):
-        plus = [np.asarray(r, dtype=np.float64) + (u[k, :, al] - u[c, :, al]) * step for k, r in ligands]
-        minus = [np.asarray(r, dtype=np.float64) - (u[k, :, al] - u[c, :, al]) * step for k, r in ligands]
-        dh = (fit.hamiltonian(plus) - fit.hamiltonian(minus)) / (2.0 * float(step))
+        plus = [np.asarray(r, dtype=np.float64) + (u[k, :, al] - u[c, :, al]) * h_step for k, r in ligands]
+        minus = [np.asarray(r, dtype=np.float64) - (u[k, :, al] - u[c, :, al]) * h_step for k, r in ligands]
+        dh = (fit.hamiltonian(plus) - fit.hamiltonian(minus)) / (2.0 * h_step)
         out.append(_traceless(0.5 * (dh + dh.conj().T)))
     return np.array(out)
