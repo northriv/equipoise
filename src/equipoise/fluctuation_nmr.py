@@ -45,11 +45,13 @@ from .fluctuation_pairing import (
     InteractionKernel,
     NormalState,
     PairBasis,
+    _build_q_orbit_tables,
     _fermi,
     _lindhard,
     _mesh_permutation,
     _q_grid,
     _stoner_spectra,
+    _try_load_rpa_cpp,
     detect_point_group,
     same_site_pairs,
 )
@@ -187,13 +189,37 @@ def default_broadening(ns: NormalState) -> float:
 
 
 def bare_spin_spectral_slope(
-    ns: NormalState, pairs: PairBasis | None = None, *, eta: float | None = None, reduce_symmetry: bool = True
+    ns: NormalState,
+    pairs: PairBasis | None = None,
+    *,
+    eta: float | None = None,
+    reduce_symmetry: bool = True,
+    use_cpp: bool = True,
 ) -> np.ndarray:
     """`Y0(q) = lim Im X0(q, w) / w` on the mesh, shape `(n1, n2, P, P)`, Hermitian positive semidefinite."""
     pb = same_site_pairs(ns.orbital_site_indices) if pairs is None else pairs
     e = default_broadening(ns) if eta is None else float(eta)
     if e <= 0.0:
         raise ValueError("eta must be positive.")
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        rep_q, orb_off, orb_tgt, orb_cj, _ = _build_q_orbit_tables(ns, reduce_symmetry)
+        d_cpp = cpp_mod.compute_particle_hole_mesh_cpp(
+            xi=np.ascontiguousarray(ns.xi, dtype=np.float64),
+            evecs=np.ascontiguousarray(ns.evecs, dtype=np.complex128),
+            pair_first=[int(x) for x in pb.first],
+            pair_second=[int(x) for x in pb.second],
+            kT=float(ns.kT),
+            eta=e,
+            compute_x0=False,
+            compute_y0=True,
+            compute_y0_wide=False,
+            rep_q_indices=rep_q,
+            orbit_offsets=orb_off,
+            orbit_targets=orb_tgt,
+            orbit_conj=orb_cj,
+        )
+        return np.asarray(d_cpp["y0"], dtype=np.complex128)
     return _particle_hole_mesh(ns, pb, lambda a, b: _slope_weight(a, b, ns.kT, e), reduce_symmetry)
 
 
@@ -204,18 +230,54 @@ def rpa_spin_spectral_slope(
     eta: float | None = None,
     bare: BareSusceptibility | np.ndarray | None = None,
     reduce_symmetry: bool = True,
+    also_compute_wide_eta: bool = False,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Static `chi_s`, bare slope `Y0` and RPA slope `Y = D Y0 D^dagger` with `D = (1 - X0 U^s)^{-1}`.
     Refused (`FluctuationPairingRefusal`) when the paramagnet is Stoner-unstable in the spin channel.
     """
     pb = kernel.pairs
-    if bare is None:
-        x0 = _particle_hole_mesh(ns, pb, lambda a, b: _lindhard(a, b, ns.kT), reduce_symmetry)
-    else:
-        x0 = bare.x0 if isinstance(bare, BareSusceptibility) else np.asarray(bare)
     e = default_broadening(ns) if eta is None else float(eta)
-    y0 = bare_spin_spectral_slope(ns, pb, eta=e, reduce_symmetry=reduce_symmetry)
+    if e <= 0.0:
+        raise ValueError("eta must be positive.")
+
+    y0_wide: np.ndarray | None = None
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        rep_q, orb_off, orb_tgt, orb_cj, _ = _build_q_orbit_tables(ns, reduce_symmetry)
+        need_x0 = bare is None
+        d_cpp = cpp_mod.compute_particle_hole_mesh_cpp(
+            xi=np.ascontiguousarray(ns.xi, dtype=np.float64),
+            evecs=np.ascontiguousarray(ns.evecs, dtype=np.complex128),
+            pair_first=[int(x) for x in pb.first],
+            pair_second=[int(x) for x in pb.second],
+            kT=float(ns.kT),
+            eta=e,
+            compute_x0=need_x0,
+            compute_y0=True,
+            compute_y0_wide=bool(also_compute_wide_eta),
+            rep_q_indices=rep_q,
+            orbit_offsets=orb_off,
+            orbit_targets=orb_tgt,
+            orbit_conj=orb_cj,
+        )
+        if need_x0:
+            x0 = np.asarray(d_cpp["x0"], dtype=np.complex128)
+        else:
+            x0 = bare.x0 if isinstance(bare, BareSusceptibility) else np.asarray(bare)
+        y0 = np.asarray(d_cpp["y0"], dtype=np.complex128)
+        if also_compute_wide_eta:
+            y0_wide = np.asarray(d_cpp["y0_wide"], dtype=np.complex128)
+    else:
+        if bare is None:
+            x0 = _particle_hole_mesh(ns, pb, lambda a, b: _lindhard(a, b, ns.kT), reduce_symmetry)
+        else:
+            x0 = bare.x0 if isinstance(bare, BareSusceptibility) else np.asarray(bare)
+        y0 = bare_spin_spectral_slope(ns, pb, eta=e, reduce_symmetry=reduce_symmetry, use_cpp=False)
+        if also_compute_wide_eta:
+            y0_wide = bare_spin_spectral_slope(ns, pb, eta=2.0 * e, reduce_symmetry=reduce_symmetry, use_cpp=False)
+
     root, h_s, _h_c, u_s, _u_c = _stoner_spectra(x0, kernel)
     alpha = float(np.max(np.linalg.eigvalsh(h_s)))
     if alpha >= 1.0:
@@ -227,9 +289,14 @@ def rpa_spin_spectral_slope(
     eye = np.eye(pb.size, dtype=np.complex128)
     d = np.linalg.inv(eye - x0 @ u_s)
     chi = root @ np.linalg.solve(eye - h_s, root)
-    y = d @ y0 @ np.conj(np.swapaxes(d, -1, -2))
+    d_adj = np.conj(np.swapaxes(d, -1, -2))
+    y = d @ y0 @ d_adj
     y = 0.5 * (y + np.conj(np.swapaxes(y, -1, -2)))
-    return {"x0": x0, "chi_spin": chi, "y0": y0, "y_spin": y, "eta": e, "alpha_spin": alpha, "pairs": pb}
+    out_d: Dict[str, Any] = {"x0": x0, "chi_spin": chi, "y0": y0, "y_spin": y, "eta": e, "alpha_spin": alpha, "pairs": pb}
+    if y0_wide is not None:
+        yw = d @ y0_wide @ d_adj
+        out_d["y_spin_wide"] = 0.5 * (yw + np.conj(np.swapaxes(yw, -1, -2)))
+    return out_d
 
 
 # =============================================================================
@@ -267,6 +334,7 @@ def nmr_observables(
     mirror_permutation: Sequence[int] | None = None,
     bare: BareSusceptibility | np.ndarray | None = None,
     check_broadening: bool = True,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Knight shift and `1 / (T_1 T)` of each nucleus in the paramagnetic RPA state.
@@ -284,7 +352,9 @@ def nmr_observables(
     n1, n2 = ns.nk
     nq = n1 * n2
     m = ns.num_orb
-    slope = rpa_spin_spectral_slope(ns, kernel, eta=eta, bare=bare)
+    slope = rpa_spin_spectral_slope(
+        ns, kernel, eta=eta, bare=bare, also_compute_wide_eta=bool(check_broadening), use_cpp=use_cpp
+    )
     pb: PairBasis = slope["pairs"]
     dens = np.asarray(pb.density_indices(), dtype=np.int64)
 
@@ -294,10 +364,7 @@ def nmr_observables(
     y_rpa, y_bare = dd(slope["y_spin"]), dd(slope["y0"])
     chi0_q0 = slope["x0"][0, 0][np.ix_(dens, dens)].real
     chi_q0 = slope["chi_spin"][0, 0][np.ix_(dens, dens)].real
-    y_wide = None
-    if check_broadening:
-        wide = rpa_spin_spectral_slope(ns, kernel, eta=2.0 * slope["eta"], bare=slope["x0"])
-        y_wide = dd(wide["y_spin"])
+    y_wide = dd(slope["y_spin_wide"]) if ("y_spin_wide" in slope) else None
 
     b = np.asarray(field_direction, dtype=np.float64).reshape(3)
     b = b / max(float(np.linalg.norm(b)), 1.0e-300)

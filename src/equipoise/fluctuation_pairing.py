@@ -65,6 +65,60 @@ import numpy as np
 
 from .abinitio import WannierTightBinding
 
+
+def _try_load_rpa_cpp() -> Any:
+    try:
+        import equipoise_cpp  # type: ignore
+
+        if hasattr(equipoise_cpp, "compute_particle_hole_mesh_cpp"):
+            return equipoise_cpp
+    except Exception:
+        pass
+    return None
+
+
+def _build_q_orbit_tables(
+    ns: "NormalState",
+    reduce_symmetry: bool,
+) -> Tuple[List[int], List[int], List[int], List[int], int]:
+    n1, n2 = ns.nk
+    nq = n1 * n2
+    done = np.zeros(nq, dtype=bool)
+    perms: List[Tuple[np.ndarray, bool]] = []
+    n_ops = 0
+    if reduce_symmetry:
+        ops = detect_point_group(ns, elementwise=True)
+        n_ops = len(ops)
+        minus = _mesh_permutation(-np.eye(2, dtype=np.int64), n1, n2)
+        assert minus is not None
+        real_gauge = ns.real_gauge_violation() <= 1.0e-10
+        for g in ops:
+            perm = _mesh_permutation(g, n1, n2)
+            if perm is None:
+                continue
+            perms.append((perm, False))
+            if real_gauge:
+                perms.append((minus[perm], True))
+    rep_q: List[int] = []
+    orbit_offsets: List[int] = [0]
+    orbit_targets: List[int] = []
+    orbit_conj: List[int] = []
+    for iq in range(nq):
+        if done[iq]:
+            continue
+        rep_q.append(iq)
+        done[iq] = True
+        orbit_targets.append(iq)
+        orbit_conj.append(0)
+        for perm, conj in perms:
+            jq = int(perm[iq])
+            if not done[jq]:
+                done[jq] = True
+                orbit_targets.append(jq)
+                orbit_conj.append(1 if conj else 0)
+        orbit_offsets.append(len(orbit_targets))
+    return rep_q, orbit_offsets, orbit_targets, orbit_conj, n_ops
+
 CONVENTION_REFERENCE = (
     "S. Graser, T. A. Maier, P. J. Hirschfeld, D. J. Scalapino, New J. Phys. 11, 025016 (2009); "
     "index convention as documented in equipoise.fluctuation_pairing"
@@ -710,7 +764,13 @@ def _x0_at_shift(a_conj: np.ndarray, ns: NormalState, pairs: PairBasis, s1: int,
     return (x @ np.conj(x).T) / float(n1 * n2)
 
 
-def bare_susceptibility(ns: NormalState, pairs: PairBasis | None = None, *, reduce_symmetry: bool = True) -> BareSusceptibility:
+def bare_susceptibility(
+    ns: NormalState,
+    pairs: PairBasis | None = None,
+    *,
+    reduce_symmetry: bool = True,
+    use_cpp: bool = True,
+) -> BareSusceptibility:
     """
     Static `X0(q)` on the full `q` mesh. With `reduce_symmetry` only one `q` per orbit of the
     element-wise point group and of `q -> -q` (`X0(-q) = conj(X0(q))`) is computed.
@@ -718,6 +778,33 @@ def bare_susceptibility(ns: NormalState, pairs: PairBasis | None = None, *, redu
     pb = same_site_pairs(ns.orbital_site_indices) if pairs is None else pairs
     n1, n2 = ns.nk
     nq = n1 * n2
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        rep_q, orb_off, orb_tgt, orb_cj, n_ops = _build_q_orbit_tables(ns, reduce_symmetry)
+        d_cpp = cpp_mod.compute_particle_hole_mesh_cpp(
+            xi=np.ascontiguousarray(ns.xi, dtype=np.float64),
+            evecs=np.ascontiguousarray(ns.evecs, dtype=np.complex128),
+            pair_first=[int(x) for x in pb.first],
+            pair_second=[int(x) for x in pb.second],
+            kT=float(ns.kT),
+            eta=1.0,
+            compute_x0=True,
+            compute_y0=False,
+            compute_y0_wide=False,
+            rep_q_indices=rep_q,
+            orbit_offsets=orb_off,
+            orbit_targets=orb_tgt,
+            orbit_conj=orb_cj,
+        )
+        return BareSusceptibility(
+            x0=np.asarray(d_cpp["x0"], dtype=np.complex128),
+            pairs=pb,
+            kT=ns.kT,
+            n_q_total=nq,
+            n_q_computed=len(rep_q),
+            point_ops_used=n_ops,
+        )
+
     a_conj = np.conj(ns.evecs[:, :, pb.first, :])
     out = np.zeros((nq, pb.size, pb.size), dtype=np.complex128)
     done = np.zeros(nq, dtype=bool)
@@ -1391,6 +1478,7 @@ def pairing_vertex(
     *,
     channel: str = "singlet",
     max_chunk_bytes: int = 256 * 1024 * 1024,
+    use_cpp: bool = True,
 ) -> PairingVertex:
     """
     Builds the singlet or triplet Fermi-surface vertex. `X0` is interpolated bilinearly to
@@ -1404,6 +1492,50 @@ def pairing_vertex(
     p = pairs.size
     n = fs.size
     u_s, u_c, u_b = kernel.u_spin, kernel.u_charge, kernel.u_bare
+
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and n > 0:
+        can_qdep = True
+        du_s_fs = None
+        du_c_fs = None
+        if kernel.q_dependent is not None:
+            if 16 * 2 * n * n * p * p <= int(max_chunk_bytes):
+                q_all = (fs.k[:, None, :] - fs.k[None, :, :]).reshape(-1, 2)
+                ds_raw, dc_raw = kernel.q_dependent(q_all)
+                du_s_fs = np.ascontiguousarray(ds_raw, dtype=np.complex128).reshape(n, n, p, p)
+                du_c_fs = np.ascontiguousarray(dc_raw, dtype=np.complex128).reshape(n, n, p, p)
+            else:
+                can_qdep = False
+        if can_qdep:
+            rc = cpp_mod.fermi_surface_vertices_cpp(
+                x0_dyn=np.ascontiguousarray(grid[None, ...], dtype=np.complex128),
+                k_fs=np.ascontiguousarray(fs.k, dtype=np.float64),
+                evec_fs=np.ascontiguousarray(fs.evec, dtype=np.complex128),
+                partner_fs=[int(x) for x in fs.partner],
+                pair_first=[int(x) for x in pairs.first],
+                pair_second=[int(x) for x in pairs.second],
+                pair_transpose=[int(x) for x in pairs.transpose],
+                u_spin=np.ascontiguousarray(u_s, dtype=np.complex128),
+                u_charge=np.ascontiguousarray(u_c, dtype=np.complex128),
+                u_bare=np.ascontiguousarray(u_b, dtype=np.complex128),
+                du_spin_fs=du_s_fs,
+                du_charge_fs=du_c_fs,
+                channel_is_singlet=(ch == "singlet"),
+                compute_pairing=True,
+                compute_normal=False,
+                return_complex_static=True,
+            )
+            return PairingVertex(
+                channel=ch,
+                total=np.asarray(rc["static_total"], dtype=np.complex128),
+                bare=np.asarray(rc["static_bare"], dtype=np.complex128),
+                spin=np.asarray(rc["static_spin"], dtype=np.complex128),
+                charge=np.asarray(rc["static_charge"], dtype=np.complex128),
+                intersite=np.asarray(rc["static_intersite"], dtype=np.complex128),
+                hermiticity_error=float(rc["max_hermiticity_error"]),
+                imaginary_part_max=float(rc["max_imaginary_part"]),
+            )
+
     c_spin, c_charge = (1.5, -0.5) if ch == "singlet" else (-0.5, -0.5)
     c_inter_spin = 1.5 if ch == "singlet" else -0.5
     eye = np.eye(p, dtype=np.complex128)

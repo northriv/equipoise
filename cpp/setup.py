@@ -114,11 +114,13 @@ setup(
             depends=[
                 "boson_eigen.hpp",
                 "camps_eigen.hpp",
+                "cce_eigen.hpp",
                 "classical_mc_eigen.hpp",
                 "clifford_eigen.hpp",
                 "dmft_eigen.hpp",
                 "fermion_camps_eigen.hpp",
                 "flex_eigen.hpp",
+                "fluctuation_rpa_eigen.hpp",
                 "impurity_eigen.hpp",
                 "jkgamma_eigen.hpp",
                 "kame_concurrency.hpp",

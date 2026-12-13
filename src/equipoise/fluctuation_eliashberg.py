@@ -49,6 +49,7 @@ from .fluctuation_pairing import (
     InteractionKernel,
     NormalState,
     _bilinear,
+    _try_load_rpa_cpp,
     classify_pairing_symmetry,
     fermi_surface,
     pairing_vertex,
@@ -154,6 +155,7 @@ def solve_linearized_eliashberg(
     max_iter: int = 300,
     tol: float = 1.0e-10,
     seed: int = 0,
+    use_cpp: bool = True,
 ) -> Tuple[EliashbergSolution, Dict[str, Any]]:
     """
     Solves the even-frequency linearized Eliashberg equation for kernels given on bosonic
@@ -198,8 +200,27 @@ def solve_linearized_eliashberg(
         return (pref * sa * out).reshape(-1)
 
     key = str(method).strip().lower()
+    if key not in ("lanczos", "dense"):
+        raise ValueError("method must be 'lanczos' or 'dense'.")
     dim = n * nf
-    if key == "dense":
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and dim > 0:
+        v0 = np.random.default_rng(int(seed)).standard_normal(dim)
+        rc = cpp_mod.solve_linearized_eliashberg_cpp(
+            k_ext=np.ascontiguousarray(k_ext, dtype=np.float64),
+            sa=np.ascontiguousarray(sa, dtype=np.float64),
+            pref=float(pref),
+            n_eig=min(int(n_eig), dim),
+            method=key,
+            max_iter=int(max_iter),
+            tol=float(tol),
+            v0=np.ascontiguousarray(v0, dtype=np.float64),
+        )
+        vals = np.asarray(rc["eigenvalues"], dtype=np.float64)
+        y = np.asarray(rc["y_vecs"], dtype=np.float64)
+        its = int(rc["iterations"])
+        res = np.asarray(rc["residuals"], dtype=np.float64)
+    elif key == "dense":
         mat = np.empty((n, nf, n, nf))
         for i in range(n):
             mat[i] = np.transpose(k_ext[idx_minus[i]] + k_ext[idx_plus[i]], (1, 0, 2))
@@ -211,10 +232,8 @@ def solve_linearized_eliashberg(
         vals, y = vals[order], vecs[:, order].T
         its = 0
         res = np.linalg.norm(mat @ y.T - y.T * vals[None, :], axis=0)
-    elif key == "lanczos":
-        vals, y, its, res = _lanczos_largest(matvec, dim, min(int(n_eig), dim), max_iter=max_iter, tol=tol, seed=seed)
     else:
-        raise ValueError("method must be 'lanczos' or 'dense'.")
+        vals, y, its, res = _lanczos_largest(matvec, dim, min(int(n_eig), dim), max_iter=max_iter, tol=tol, seed=seed)
     phi = y.reshape(-1, n, nf) / sa[None]
     for a_idx in range(phi.shape[0]):
         piv = phi[a_idx, 0, int(np.argmax(np.abs(phi[a_idx, 0])))]
@@ -237,7 +256,14 @@ def solve_linearized_eliashberg(
 # =============================================================================
 
 
-def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: InteractionKernel, *, max_chunk_bytes: int = 256 * 1024 * 1024) -> np.ndarray:
+def projected_normal_vertex(
+    fs: FermiSurface,
+    x0_grid: np.ndarray,
+    kernel: InteractionKernel,
+    *,
+    max_chunk_bytes: int = 256 * 1024 * 1024,
+    use_cpp: bool = True,
+) -> np.ndarray:
     """
     `V^Z_ij = sum_{PQ} x_P^* V^n_PQ(k_i - k_j) x_Q` at one bosonic frequency (`x0_grid` is `X0(q, i Omega)`
     on the mesh), with `V^n = (3/2) U^s [chi_s - (1/2) X0] U^s + (1/2) U^c [chi_c - (1/2) X0] U^c`.
@@ -247,6 +273,40 @@ def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: Inter
     pairs = kernel.pairs
     p = pairs.size
     n = fs.size
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and n > 0:
+        can_qdep = True
+        du_s_fs = None
+        du_c_fs = None
+        if kernel.q_dependent is not None:
+            if 16 * 2 * n * n * p * p <= int(max_chunk_bytes):
+                q_all = (fs.k[:, None, :] - fs.k[None, :, :]).reshape(-1, 2)
+                ds_raw, dc_raw = kernel.q_dependent(q_all)
+                du_s_fs = np.ascontiguousarray(ds_raw, dtype=np.complex128).reshape(n, n, p, p)
+                du_c_fs = np.ascontiguousarray(dc_raw, dtype=np.complex128).reshape(n, n, p, p)
+            else:
+                can_qdep = False
+        if can_qdep:
+            rc = cpp_mod.fermi_surface_vertices_cpp(
+                x0_dyn=np.ascontiguousarray(np.asarray(x0_grid)[None, ...], dtype=np.complex128),
+                k_fs=np.ascontiguousarray(fs.k, dtype=np.float64),
+                evec_fs=np.ascontiguousarray(fs.evec, dtype=np.complex128),
+                partner_fs=[],
+                pair_first=[int(x) for x in pairs.first],
+                pair_second=[int(x) for x in pairs.second],
+                pair_transpose=[int(x) for x in pairs.transpose],
+                u_spin=np.ascontiguousarray(kernel.u_spin, dtype=np.complex128),
+                u_charge=np.ascontiguousarray(kernel.u_charge, dtype=np.complex128),
+                u_bare=np.ascontiguousarray(kernel.u_bare, dtype=np.complex128),
+                du_spin_fs=du_s_fs,
+                du_charge_fs=du_c_fs,
+                channel_is_singlet=True,
+                compute_pairing=False,
+                compute_normal=True,
+                return_complex_static=True,
+            )
+            return np.asarray(rc["static_normal"], dtype=np.complex128)
+
     eye = np.eye(p, dtype=np.complex128)
     out = np.zeros((n, n), dtype=np.complex128)
     rows_per_chunk = max(1, int(max_chunk_bytes // max(1, 16 * 6 * n * p * p)))
@@ -269,29 +329,82 @@ def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: Inter
     return out
 
 
-def dynamic_vertices(fs: FermiSurface, dyn: DynamicSusceptibility, kernel: InteractionKernel, *, channel: str = "singlet", include_z: bool = True) -> Dict[str, Any]:
+def dynamic_vertices(
+    fs: FermiSurface,
+    dyn: DynamicSusceptibility,
+    kernel: InteractionKernel,
+    *,
+    channel: str = "singlet",
+    include_z: bool = True,
+    use_cpp: bool = True,
+) -> Dict[str, Any]:
     """
     Pairing vertex `Gamma[m, i, j]` (and normal vertex `V^Z[m, i, j]`) on the Fermi surface for every
     stored bosonic frequency. Returns the real parts used by the solver, the frequency-independent
     part of the pairing vertex (its `Omega -> infinity` limit) and the size of the discarded
     imaginary parts.
     """
+    ch = str(channel).strip().lower()
+    if ch not in ("singlet", "triplet"):
+        raise ValueError("channel must be 'singlet' or 'triplet'.")
     nm = dyn.n_matsubara
     n = fs.size
+    pairs = kernel.pairs
+    p = pairs.size
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and n > 0 and nm > 0:
+        can_qdep = True
+        du_s_fs = None
+        du_c_fs = None
+        if kernel.q_dependent is not None:
+            if 16 * 2 * n * n * p * p <= 256 * 1024 * 1024:
+                q_all = (fs.k[:, None, :] - fs.k[None, :, :]).reshape(-1, 2)
+                ds_raw, dc_raw = kernel.q_dependent(q_all)
+                du_s_fs = np.ascontiguousarray(ds_raw, dtype=np.complex128).reshape(n, n, p, p)
+                du_c_fs = np.ascontiguousarray(dc_raw, dtype=np.complex128).reshape(n, n, p, p)
+            else:
+                can_qdep = False
+        if can_qdep:
+            rc = cpp_mod.fermi_surface_vertices_cpp(
+                x0_dyn=np.ascontiguousarray(dyn.x0, dtype=np.complex128),
+                k_fs=np.ascontiguousarray(fs.k, dtype=np.float64),
+                evec_fs=np.ascontiguousarray(fs.evec, dtype=np.complex128),
+                partner_fs=[int(x) for x in fs.partner],
+                pair_first=[int(x) for x in pairs.first],
+                pair_second=[int(x) for x in pairs.second],
+                pair_transpose=[int(x) for x in pairs.transpose],
+                u_spin=np.ascontiguousarray(kernel.u_spin, dtype=np.complex128),
+                u_charge=np.ascontiguousarray(kernel.u_charge, dtype=np.complex128),
+                u_bare=np.ascontiguousarray(kernel.u_bare, dtype=np.complex128),
+                du_spin_fs=du_s_fs,
+                du_charge_fs=du_c_fs,
+                channel_is_singlet=(ch == "singlet"),
+                compute_pairing=True,
+                compute_normal=bool(include_z),
+                return_complex_static=False,
+            )
+            return {
+                "pairing": np.asarray(rc["pairing_real"], dtype=np.float64),
+                "normal": (np.asarray(rc["normal_real"], dtype=np.float64) if include_z else None),
+                "pairing_asymptote": np.asarray(rc["pairing_asymptote_real"], dtype=np.float64),
+                "max_imaginary_part": float(rc["max_imaginary_part"]),
+                "max_hermiticity_error": float(rc["max_hermiticity_error"]),
+            }
+
     gam = np.zeros((nm, n, n))
     vz = np.zeros((nm, n, n)) if include_z else None
     imag = 0.0
     herm = 0.0
     asym = None
     for m in range(nm):
-        v = pairing_vertex(fs, dyn.x0[m], kernel, channel=channel)
+        v = pairing_vertex(fs, dyn.x0[m], kernel, channel=channel, use_cpp=use_cpp)
         gam[m] = np.real(v.total)
         imag = max(imag, v.imaginary_part_max)
         herm = max(herm, v.hermiticity_error)
         if asym is None:
             asym = np.real(v.bare + v.intersite)
         if vz is not None:
-            z = projected_normal_vertex(fs, dyn.x0[m], kernel)
+            z = projected_normal_vertex(fs, dyn.x0[m], kernel, use_cpp=use_cpp)
             vz[m] = np.real(z)
     return {"pairing": gam, "normal": vz, "pairing_asymptote": asym, "max_imaginary_part": imag, "max_hermiticity_error": herm}
 
@@ -357,6 +470,7 @@ def run_linearized_eliashberg(
     method: str = "lanczos",
     dynamic_method: str = "fft",
     classify: bool = True,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Driver: `X0(q, i Omega)` -> dynamic vertices on the Fermi surface -> linearized Eliashberg.
@@ -370,7 +484,7 @@ def run_linearized_eliashberg(
     (default `2 * n_matsubara`, no extrapolation).
     """
     nb = 2 * int(n_matsubara) if n_boson is None else int(n_boson)
-    dyn = matsubara_bare_susceptibility(ns, kernel.pairs, n_matsubara=nb, method=dynamic_method)
+    dyn = matsubara_bare_susceptibility(ns, kernel.pairs, n_matsubara=nb, method=dynamic_method, use_cpp=use_cpp)
     a_s, a_c = stoner_factors(0.5 * (dyn.x0[0] + np.conj(np.swapaxes(dyn.x0[0], -1, -2))), kernel)
     if a_s >= 1.0 or a_c >= 1.0:
         raise FluctuationPairingRefusal(
@@ -378,13 +492,13 @@ def run_linearized_eliashberg(
             {"reason": "stoner_unstable", "alpha_spin": float(a_s), "alpha_charge": float(a_c)},
         )
     fs = fermi_surface(ns, nk_fs=nk_fs)
-    vert = dynamic_vertices(fs, dyn, kernel, channel=channel, include_z=True)
-    common = dict(kT=ns.kT, n_matsubara=n_matsubara, pairing_asymptote=vert["pairing_asymptote"], n_eig=n_eig, method=method)
+    vert = dynamic_vertices(fs, dyn, kernel, channel=channel, include_z=True, use_cpp=use_cpp)
+    common = dict(kT=ns.kT, n_matsubara=n_matsubara, pairing_asymptote=vert["pairing_asymptote"], n_eig=n_eig, method=method, use_cpp=use_cpp)
     full, info = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=vert["normal"] if include_z else None, **common)
     no_z, _ = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=None, **common)
     static_kernel = np.broadcast_to(vert["pairing"][0], (2 * int(n_matsubara),) + vert["pairing"][0].shape)
-    static, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method)
-    static_z, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=vert["normal"], kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method)
+    static, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp)
+    static_z, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=vert["normal"], kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp)
     ref = solve_linearized_gap(fs, vert["pairing"][0], channel=channel, n_eig=n_eig)
     log_l = static_log_factor(n_matsubara)
     k_cmp = min(len(static.eigenvalues), len(ref.eigenvalues))

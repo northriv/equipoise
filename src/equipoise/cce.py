@@ -39,7 +39,19 @@ import numpy as np
 from .abinitio import CrystalStructure
 from .fitting import levenberg_marquardt_least_squares
 from .single_ion import spin_matrices
+from .stm import scoped_solver_run
 from .substitutional_lattice import generate_nuclear_spin_bath
+
+
+def _try_load_cce_cpp() -> Any:
+    try:
+        import equipoise_cpp  # type: ignore
+
+        if hasattr(equipoise_cpp, "evaluate_cce_batch_cpp"):
+            return equipoise_cpp
+    except Exception:
+        pass
+    return None
 
 # Exact CODATA 2018 / SI physical constants
 _MU0_OVER_4PI: float = 1.0e-7  # T * m / A
@@ -75,9 +87,11 @@ class CCESpec:
     bath_radius_A: float = 22.0
     pair_cutoff_A: float = 8.0
     triple_cutoff_A: float = 5.2
-    order: int = 2  # 1 (CCE-1), 2 (CCE-2), or 3 (CCE-3)
+    quad_cutoff_A: float = 3.8
+    order: int = 2  # 1 (CCE-1), 2 (CCE-2), 3 (CCE-3), or 4 (CCE-4)
     max_pairs: int = 4000
     max_triples: int = 600
+    max_quads: int = 150
 
     # Qubit & external magnetic field
     qubit_ms: Tuple[float, float] = (0.0, -1.0)
@@ -387,16 +401,65 @@ def _stabilize_irreducible_factor(raw_tilde: np.ndarray, denom: np.ndarray) -> n
     return out
 
 
+def _resolve_cce_axes(spec: CCESpec) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    b_vec = np.asarray(spec.b_ext_T, dtype=np.float64).reshape(3)
+    b_norm = float(np.linalg.norm(b_vec))
+    if spec.quantization_axis is not None:
+        z_e = np.asarray(spec.quantization_axis, dtype=np.float64).reshape(3)
+    elif b_norm > 1.0e-12:
+        z_e = b_vec / b_norm
+    else:
+        z_e = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    z_e = z_e / max(1.0e-15, float(np.linalg.norm(z_e)))
+    q_ax = np.asarray(spec.quadrupole_axis, dtype=np.float64).reshape(3)
+    q_ax = q_ax / max(1.0e-15, float(np.linalg.norm(q_ax)))
+    return z_e, b_vec, q_ax
+
+
+def _pack_bath_for_cpp(
+    bath: Mapping[str, Any],
+    spec: CCESpec,
+    custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None,
+) -> Dict[str, Any]:
+    n_spins = int(bath["n_nuclear_spins"])
+    isotopes: List[str] = list(bath["isotopes"])
+    cq_arr = np.array(
+        [float(spec.quadrupole_cq_MHz_by_isotope.get(isotopes[n], 0.0)) for n in range(n_spins)],
+        dtype=np.float64,
+    )
+    d: Dict[str, Any] = {
+        "pos_A": np.ascontiguousarray(bath["positions_rel_A"], dtype=np.float64).reshape(n_spins, 3),
+        "two_spins": np.ascontiguousarray(np.round(2.0 * np.asarray(bath["spins"], dtype=np.float64)), dtype=np.int32),
+        "gammas": np.ascontiguousarray(bath["gamma_MHz_per_T"], dtype=np.float64).reshape(n_spins),
+        "cq_MHz": cq_arr,
+        "override_indices": None,
+        "override_a_Hz": None,
+    }
+    if custom_site_hyperfine_Hz:
+        ov_idx: List[int] = []
+        ov_mat: List[np.ndarray] = []
+        for idx_s, a_ov in custom_site_hyperfine_Hz.items():
+            ii = int(idx_s)
+            if 0 <= ii < n_spins:
+                ov_idx.append(ii)
+                ov_mat.append(np.asarray(a_ov, dtype=np.float64).reshape(3, 3))
+        if ov_idx:
+            d["override_indices"] = ov_idx
+            d["override_a_Hz"] = np.ascontiguousarray(np.stack(ov_mat, axis=0), dtype=np.float64)
+    return d
+
+
 def evaluate_cce_realization(
     spec: CCESpec,
     times_ms: np.ndarray,
     *,
     realization_seed: int,
     custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None = None,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     r"""
     Generates one random nuclear-spin-bath realization via `F11` and evaluates the CCE coherence
-    curve `\mathcal{L}(t)` up to `spec.order` (`1`, `2`, or `3`) at total echo times `times_ms` (`t = 2\tau`).
+    curve `\mathcal{L}(t)` up to `spec.order` (`1`, `2`, `3`, or `4`) at total echo times `times_ms` (`t = 2\tau`).
     """
     t_ms = np.asarray(times_ms, dtype=np.float64).reshape(-1)
     tau_s = 0.5 * (t_ms * 1.0e-3)  # Hahn echo t_total = 2 * tau
@@ -419,11 +482,36 @@ def evaluate_cce_realization(
             "n_nuclear_spins": 0,
             "n_pairs": 0,
             "n_triples": 0,
+            "n_quads": 0,
             "coherence_cce1": ones,
             "coherence_cce2": ones.copy(),
             "coherence_cce3": ones.copy(),
+            "coherence_cce4": ones.copy(),
             "coherence": ones.copy(),
         }
+
+    cpp_mod = _try_load_cce_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        z_e_c, b_vec_c, q_ax_c = _resolve_cce_axes(spec)
+        packed = _pack_bath_for_cpp(bath, spec, custom_site_hyperfine_Hz)
+        rc = cpp_mod.evaluate_cce_batch_cpp(
+            baths=[packed],
+            tau_s=np.ascontiguousarray(tau_s, dtype=np.float64),
+            order=int(spec.order),
+            pair_cutoff_A=float(spec.pair_cutoff_A),
+            triple_cutoff_A=float(spec.triple_cutoff_A),
+            quad_cutoff_A=float(spec.quad_cutoff_A),
+            max_pairs=int(spec.max_pairs),
+            max_triples=int(spec.max_triples),
+            max_quads=int(spec.max_quads),
+            m_alpha=float(spec.qubit_ms[0]),
+            m_beta=float(spec.qubit_ms[1]),
+            g_electron=float(spec.g_electron),
+            z_e=(float(z_e_c[0]), float(z_e_c[1]), float(z_e_c[2])),
+            b_ext_T=(float(b_vec_c[0]), float(b_vec_c[1]), float(b_vec_c[2])),
+            quad_axis=(float(q_ax_c[0]), float(q_ax_c[1]), float(q_ax_c[2])),
+        )[0]
+        return dict(rc)
 
     pos_A = bath["positions_rel_A"]  # (N, 3)
     spins = bath["spins"]  # (N,)
@@ -494,9 +582,11 @@ def evaluate_cce_realization(
             "n_nuclear_spins": n_spins,
             "n_pairs": 0,
             "n_triples": 0,
+            "n_quads": 0,
             "coherence_cce1": l_cce1,
             "coherence_cce2": l_cce1.copy(),
             "coherence_cce3": l_cce1.copy(),
+            "coherence_cce4": l_cce1.copy(),
             "coherence": l_cce1.copy(),
         }
 
@@ -517,9 +607,11 @@ def evaluate_cce_realization(
             "n_nuclear_spins": n_spins,
             "n_pairs": 0,
             "n_triples": 0,
+            "n_quads": 0,
             "coherence_cce1": l_cce1,
             "coherence_cce2": l_cce1.copy(),
             "coherence_cce3": l_cce1.copy(),
+            "coherence_cce4": l_cce1.copy(),
             "coherence": l_cce1.copy(),
         }
 
@@ -581,9 +673,11 @@ def evaluate_cce_realization(
             "n_nuclear_spins": n_spins,
             "n_pairs": n_pairs,
             "n_triples": 0,
+            "n_quads": 0,
             "coherence_cce1": l_cce1,
             "coherence_cce2": l_cce2,
             "coherence_cce3": l_cce2.copy(),
+            "coherence_cce4": l_cce2.copy(),
             "coherence": l_cce2.copy(),
         }
 
@@ -613,9 +707,10 @@ def evaluate_cce_realization(
         triples_list = triples_list[: int(spec.max_triples)]
 
     n_triples = len(triples_list)
+    tilde_l3 = np.ones((max(1, n_triples), n_t), dtype=np.complex128)
     l_cce3 = l_cce2.copy()
     if n_triples > 0:
-        for i, j, k in triples_list:
+        for tr_idx, (i, j, k) in enumerate(triples_list):
             ops_i = _get_spin_ops(float(spins[i]))
             ops_j = _get_spin_ops(float(spins[j]))
             ops_k = _get_spin_ops(float(spins[k]))
@@ -659,16 +754,130 @@ def evaluate_cce_realization(
                 l3_val / np.where(np.abs(denom3) > 1.0e-12, denom3, 1.0),
                 denom3,
             )
+            tilde_l3[tr_idx] = tilde3
             l_cce3 = l_cce3 * tilde3
+
+    if int(spec.order) <= 3 or n_spins < 4:
+        return {
+            "n_nuclear_spins": n_spins,
+            "n_pairs": n_pairs,
+            "n_triples": n_triples,
+            "n_quads": 0,
+            "coherence_cce1": l_cce1,
+            "coherence_cce2": l_cce2,
+            "coherence_cce3": l_cce3,
+            "coherence_cce4": l_cce3.copy(),
+            "coherence": l_cce3,
+        }
+
+    # ---- Optional CCE-4: connected 4-spin clusters within `quad_cutoff_A` ----
+    r4_cut = float(spec.quad_cutoff_A)
+    adj4: List[List[int]] = [[] for _ in range(n_spins)]
+    for p in range(n_pairs):
+        ia, ib = int(pi_arr[p]), int(pj_arr[p])
+        if dist_mat[ia, ib] <= r4_cut:
+            adj4[ia].append(ib)
+            adj4[ib].append(ia)
+    for nb_l in adj4:
+        nb_l.sort()
+
+    quads_set: set[Tuple[int, int, int, int]] = set()
+    for center in range(n_spins):
+        nbs = adj4[center]
+        for x in range(len(nbs)):
+            for y in range(x + 1, len(nbs)):
+                for z_i in range(y + 1, len(nbs)):
+                    q4 = tuple(sorted((center, nbs[x], nbs[y], nbs[z_i])))
+                    quads_set.add(q4)  # type: ignore[arg-type]
+        for b in nbs:
+            if b <= center:
+                continue
+            for u in nbs:
+                if u == b:
+                    continue
+                for v in adj4[b]:
+                    if v == center or v == u:
+                        continue
+                    q4 = tuple(sorted((u, center, b, v)))
+                    quads_set.add(q4)  # type: ignore[arg-type]
+
+    quads_list = sorted(quads_set)
+    if len(quads_list) > int(spec.max_quads):
+        quads_list.sort(
+            key=lambda q: sum(dist_mat[q[a], q[b]] for a in range(4) for b in range(a + 1, 4))
+        )
+        quads_list = quads_list[: int(spec.max_quads)]
+
+    n_quads = len(quads_list)
+    l_cce4 = l_cce3.copy()
+    if n_quads > 0:
+        triple_lookup = {tri: tr_idx for tr_idx, tri in enumerate(triples_list)}
+
+        def _kron4(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> np.ndarray:
+            return np.kron(np.kron(a, b), np.kron(c, d))
+
+        for q in quads_list:
+            ops4 = [_get_spin_ops(float(spins[q[a]])) for a in range(4)]
+            eyes = [ops4[a][3] for a in range(4)]
+            ha4 = (
+                _kron4(h1_alpha[q[0]], eyes[1], eyes[2], eyes[3])
+                + _kron4(eyes[0], h1_alpha[q[1]], eyes[2], eyes[3])
+                + _kron4(eyes[0], eyes[1], h1_alpha[q[2]], eyes[3])
+                + _kron4(eyes[0], eyes[1], eyes[2], h1_alpha[q[3]])
+            )
+            hb4 = (
+                _kron4(h1_beta[q[0]], eyes[1], eyes[2], eyes[3])
+                + _kron4(eyes[0], h1_beta[q[1]], eyes[2], eyes[3])
+                + _kron4(eyes[0], eyes[1], h1_beta[q[2]], eyes[3])
+                + _kron4(eyes[0], eyes[1], eyes[2], h1_beta[q[3]])
+            )
+            for a_pos in range(4):
+                for b_pos in range(a_pos + 1, 4):
+                    ua, ub = q[a_pos], q[b_pos]
+                    d_ab = compute_nuclear_dipole_tensors_Hz(
+                        (pos_A[ub] - pos_A[ua])[None, :],
+                        np.array([gammas[ua]]),
+                        np.array([gammas[ub]]),
+                    )[0]
+                    for ac in range(3):
+                        for bc in range(3):
+                            val_d = float(d_ab[ac, bc])
+                            if abs(val_d) <= 1.0e-12:
+                                continue
+                            mats = list(eyes)
+                            mats[a_pos] = ops4[a_pos][ac]
+                            mats[b_pos] = ops4[b_pos][bc]
+                            term = _kron4(mats[0], mats[1], mats[2], mats[3])
+                            ha4 = ha4 + val_d * term
+                            hb4 = hb4 + val_d * term
+
+            l4_val = _batched_hahn_echo_coherence(ha4[None, :, :], hb4[None, :, :], tau_s)[0]
+            denom4 = l1_each[q[0]] * l1_each[q[1]] * l1_each[q[2]] * l1_each[q[3]]
+            for a_pos in range(4):
+                for b_pos in range(a_pos + 1, 4):
+                    p_id = pair_lookup.get((q[a_pos], q[b_pos]))
+                    if p_id is not None:
+                        denom4 = denom4 * tilde_l2[p_id]
+            for s3 in ((q[0], q[1], q[2]), (q[0], q[1], q[3]), (q[0], q[2], q[3]), (q[1], q[2], q[3])):
+                t_id = triple_lookup.get(s3)
+                if t_id is not None:
+                    denom4 = denom4 * tilde_l3[t_id]
+            tilde4 = _stabilize_irreducible_factor(
+                l4_val / np.where(np.abs(denom4) > 1.0e-12, denom4, 1.0),
+                denom4,
+            )
+            l_cce4 = l_cce4 * tilde4
 
     return {
         "n_nuclear_spins": n_spins,
         "n_pairs": n_pairs,
         "n_triples": n_triples,
+        "n_quads": n_quads,
         "coherence_cce1": l_cce1,
         "coherence_cce2": l_cce2,
         "coherence_cce3": l_cce3,
-        "coherence": l_cce3,
+        "coherence_cce4": l_cce4,
+        "coherence": l_cce4,
     }
 
 
@@ -758,6 +967,7 @@ def compute_cce_hahn_echo_t2(
     times_ms: Sequence[float] | None = None,
     n_time_points: int = 49,
     custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None = None,
+    use_cpp: bool = True,
     **preset_overrides: Any,
 ) -> Dict[str, Any]:
     r"""
@@ -794,30 +1004,83 @@ def compute_cce_hahn_echo_t2(
     coh_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
     coh_cce1_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
     coh_cce2_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
+    coh_cce3_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
     spin_counts: List[int] = []
     pair_counts: List[int] = []
     triple_counts: List[int] = []
+    quad_counts: List[int] = []
 
-    for r_idx, ch_ss in enumerate(child_streams):
-        r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
-        realization_seeds.append(r_seed)
-        ev = evaluate_cce_realization(
-            sp,
-            t_arr,
-            realization_seed=r_seed,
-            custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
-        )
-        # Physical Hahn-echo <sigma_x> signal on unpolarized bath is Re L(t); envelope is |Re L(t)| or |L(t)|
-        coh_reals[r_idx] = np.real(ev["coherence"])
-        coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
-        coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
-        spin_counts.append(int(ev["n_nuclear_spins"]))
-        pair_counts.append(int(ev["n_pairs"]))
-        triple_counts.append(int(ev["n_triples"]))
+    cpp_mod = _try_load_cce_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        packed_baths: List[Dict[str, Any]] = []
+        for ch_ss in child_streams:
+            r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
+            realization_seeds.append(r_seed)
+            bath = generate_nuclear_spin_bath(
+                sp.structure_or_cif,
+                center_cart_A=sp.center_cart_A,
+                cutoff_radius_A=sp.bath_radius_A,
+                min_radius_A=sp.min_radius_A,
+                exclude_positions_A=sp.exclude_positions_A,
+                exclude_tol_A=sp.exclude_tol_A,
+                abundance_overrides=sp.abundance_overrides,
+                seed=r_seed,
+            )
+            packed_baths.append(_pack_bath_for_cpp(bath, sp, custom_site_hyperfine_Hz))
+        z_e_c, b_vec_c, q_ax_c = _resolve_cce_axes(sp)
+        tau_s = 0.5 * (t_arr * 1.0e-3)
+        with scoped_solver_run(action="compute_cce_hahn_echo_t2", family=sp.preset_name, solver="cce_cpp20"):
+            evs = cpp_mod.evaluate_cce_batch_cpp(
+                baths=packed_baths,
+                tau_s=np.ascontiguousarray(tau_s, dtype=np.float64),
+                order=int(sp.order),
+                pair_cutoff_A=float(sp.pair_cutoff_A),
+                triple_cutoff_A=float(sp.triple_cutoff_A),
+                quad_cutoff_A=float(sp.quad_cutoff_A),
+                max_pairs=int(sp.max_pairs),
+                max_triples=int(sp.max_triples),
+                max_quads=int(sp.max_quads),
+                m_alpha=float(sp.qubit_ms[0]),
+                m_beta=float(sp.qubit_ms[1]),
+                g_electron=float(sp.g_electron),
+                z_e=(float(z_e_c[0]), float(z_e_c[1]), float(z_e_c[2])),
+                b_ext_T=(float(b_vec_c[0]), float(b_vec_c[1]), float(b_vec_c[2])),
+                quad_axis=(float(q_ax_c[0]), float(q_ax_c[1]), float(q_ax_c[2])),
+            )
+        for r_idx, ev in enumerate(evs):
+            coh_reals[r_idx] = np.real(ev["coherence"])
+            coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
+            coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
+            coh_cce3_reals[r_idx] = np.real(ev["coherence_cce3"])
+            spin_counts.append(int(ev["n_nuclear_spins"]))
+            pair_counts.append(int(ev["n_pairs"]))
+            triple_counts.append(int(ev["n_triples"]))
+            quad_counts.append(int(ev.get("n_quads", 0)))
+    else:
+        for r_idx, ch_ss in enumerate(child_streams):
+            r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
+            realization_seeds.append(r_seed)
+            ev = evaluate_cce_realization(
+                sp,
+                t_arr,
+                realization_seed=r_seed,
+                custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
+                use_cpp=False,
+            )
+            # Physical Hahn-echo <sigma_x> signal on unpolarized bath is Re L(t); envelope is |Re L(t)| or |L(t)|
+            coh_reals[r_idx] = np.real(ev["coherence"])
+            coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
+            coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
+            coh_cce3_reals[r_idx] = np.real(ev["coherence_cce3"])
+            spin_counts.append(int(ev["n_nuclear_spins"]))
+            pair_counts.append(int(ev["n_pairs"]))
+            triple_counts.append(int(ev["n_triples"]))
+            quad_counts.append(int(ev.get("n_quads", 0)))
 
     coh_mean = np.mean(coh_reals, axis=0)
     coh_cce1_mean = np.mean(coh_cce1_reals, axis=0)
     coh_cce2_mean = np.mean(coh_cce2_reals, axis=0)
+    coh_cce3_mean = np.mean(coh_cce3_reals, axis=0)
     if n_r > 1:
         coh_se = np.sqrt(np.sum((coh_reals - coh_mean[None, :]) ** 2, axis=0) / float(n_r * (n_r - 1)))
     else:
@@ -854,6 +1117,7 @@ def compute_cce_hahn_echo_t2(
         "coherence_envelope": env_mean,
         "coherence_cce1_mean": coh_cce1_mean,
         "coherence_cce2_mean": coh_cce2_mean,
+        "coherence_cce3_mean": coh_cce3_mean,
         "coherence_realizations": coh_reals,
         "T2_ms": float(fit_main["T2_ms"]),
         "T2_se_ms": t2_se_ms,
@@ -863,10 +1127,12 @@ def compute_cce_hahn_echo_t2(
         "stretch_exponent_se": n_se,
         "fit_rmse": float(fit_main["fit_rmse"]),
         "eseem_modulated": bool(fit_main["eseem_modulated"]),
+        "backend_used": ("cpp20_eigen" if cpp_mod is not None else "python_numpy"),
         "bath_statistics": {
             "mean_nuclear_spins": float(np.mean(spin_counts)),
             "mean_pairs": float(np.mean(pair_counts)),
             "mean_triples": float(np.mean(triple_counts)),
+            "mean_quads": float(np.mean(quad_counts)),
         },
         "certificate": {
             "seed": int(sp.seed),
@@ -888,6 +1154,7 @@ def compare_host_coherence_kanai2022(
     n_realizations: int = 16,
     order: int = 2,
     seed: int = 2026,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Evaluates and ranks natural-abundance Hahn-echo `T_2` across multiple host crystals in the
@@ -904,6 +1171,7 @@ def compare_host_coherence_kanai2022(
             n_realizations=n_realizations,
             order=order,
             seed=int(seed) + 7919 * idx_h,
+            use_cpp=use_cpp,
         )
         results_by_host[h_name] = res_h
         summary_table.append(

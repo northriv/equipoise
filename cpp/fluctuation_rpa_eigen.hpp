@@ -1,0 +1,1309 @@
+// Copyright (c) 2026 Kentaro KITAGAWA
+// SPDX-License-Identifier: MIT AND (Apache-2.0 OR GPL-2.0-or-later)
+//
+// fluctuation_rpa_eigen.hpp — Multi-core C++20 + Eigen + kamepoolalloc engine for:
+//   1. Symmetry-reduced static bare Lindhard susceptibility `X0(q)` and paramagnetic NMR
+//      low-frequency spectral slope `Y0(q) = lim_{w -> 0} Im X0(q, w) / w` (with fused `2*eta`
+//      broadening audit) on 2D multi-orbital Wannier tight-binding meshes (`compute_particle_hole_mesh_cpp`).
+//   2. Matsubara-frequency bare particle-hole susceptibility `X0(q, i Omega_m)` via both exact
+//      reference band summation (`method = "direct"`) and multi-core 2D-FFT imaginary-time
+//      convolution with exact non-periodic endpoint jump weights (`method = "fft"`), sharing
+//      `flex_detail::FlexFft3DPlan` and 64-byte-aligned `KameComplexBuf` (`matsubara_bare_susceptibility_cpp`),
+//      plus multi-core Matsubara RPA linear solves (`matsubara_rpa_cpp`).
+//   3. Fused Fermi-surface dynamic RPA Cooper pairing vertex `Gamma(k_i, k_j; i Omega_m)` and
+//      conserving normal mass-renormalization vertex `V^Z(k_i, k_j; i Omega_m)` (`fermi_surface_vertices_cpp`),
+//      plus matrix-free / dense even-frequency linearized Eliashberg solver (`solve_linearized_eliashberg_cpp`).
+#pragma once
+
+#include "flex_eigen.hpp"
+
+namespace equipoise {
+
+namespace rpa_detail {
+
+using cd = flex_detail::cd;
+using RowMatXcd = flex_detail::RowMatXcd;
+using RowMatXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+inline double fermi_dirac(double x) noexcept {
+    return 0.5 * (1.0 - std::tanh(0.5 * x));
+}
+
+// Overflow-free `log(fermi_dirac(x)) = -log(1 + exp(x))`
+inline double log_fermi_dirac(double x) noexcept {
+    if (x > 0.0) {
+        return -x - std::log1p(std::exp(-x));
+    }
+    return -std::log1p(std::exp(x));
+}
+
+inline double lindhard_weight(double xi_a, double xi_b, double kT) noexcept {
+    const double d = xi_a - xi_b;
+    if (std::abs(d) < 1.0e-5 * kT) {
+        const double fm = fermi_dirac(0.5 * (xi_a + xi_b) / kT);
+        return fm * (1.0 - fm) / kT;
+    }
+    return -(fermi_dirac(xi_a / kT) - fermi_dirac(xi_b / kT)) / d;
+}
+
+inline double slope_weight(double xi_a, double xi_b, double kT, double eta) noexcept {
+    const double d = xi_a - xi_b;
+    const double df = fermi_dirac(xi_a / kT) - fermi_dirac(xi_b / kT);
+    const double den = d * d + eta * eta;
+    const double val = -df * 2.0 * d * eta / (den * den);
+    return val > 0.0 ? val : 0.0;
+}
+
+// Evaluates `out[q, a, b] = sum_n conj(u_a(k, n)) u_b(k, n) g(k, n)` (if `conj_first`)
+// or `sum_n u_a(k, n) conj(u_b(k, n)) g(k, n)` across `nk` k-points.
+inline void build_band_function_2d(
+    int nk,
+    int n_orb,
+    int n_band,
+    const cd* evecs,
+    const double* g_kn,
+    bool conj_first,
+    cd* out_kab
+) noexcept {
+    const std::size_t mm = static_cast<std::size_t>(n_orb * n_orb);
+    for (int ik = 0; ik < nk; ++ik) {
+        const cd* u_k = evecs + static_cast<std::size_t>(ik) * static_cast<std::size_t>(n_orb * n_band);
+        const double* g_k = g_kn + static_cast<std::size_t>(ik) * static_cast<std::size_t>(n_band);
+        cd* dst = out_kab + static_cast<std::size_t>(ik) * mm;
+        for (int a = 0; a < n_orb; ++a) {
+            const cd* ua = u_k + static_cast<std::size_t>(a * n_band);
+            for (int b = 0; b < n_orb; ++b) {
+                const cd* ub = u_k + static_cast<std::size_t>(b * n_band);
+                cd acc(0.0, 0.0);
+                if (conj_first) {
+                    for (int nb = 0; nb < n_band; ++nb) {
+                        acc += std::conj(ua[nb]) * ub[nb] * g_k[nb];
+                    }
+                } else {
+                    for (int nb = 0; nb < n_band; ++nb) {
+                        acc += ua[nb] * std::conj(ub[nb]) * g_k[nb];
+                    }
+                }
+                dst[a * n_orb + b] = acc;
+            }
+        }
+    }
+}
+
+// 2D FFT cross-correlation matching `fluctuation_dynamic._correlate`:
+//   `out[q, P, Q] = (1 / nk) sum_k a[k, f_P, f_Q] * b[k + q, s_P, s_Q]`
+//   `= (1 / nk) ifft2( fft2(a)[-r] * fft2(b)[r] )`
+// Note: `FlexFft3DPlan::exec(..., true)` already divides by `nk` (matching `np.fft.ifft2`),
+// and the discrete cross-correlation identity carries one additional `1 / nk` factor.
+inline void correlate_pair_space_fft(
+    const flex_detail::FlexFft3DPlan& plan,
+    int n_orb,
+    int n_pairs,
+    const int* pair_first,
+    const int* pair_second,
+    const cd* a_kab,
+    const cd* b_kab,
+    cd* out_q_pp,
+    flex_detail::KameComplexBuf& a_hat,
+    flex_detail::KameComplexBuf& b_hat,
+    flex_detail::KameComplexBuf& line_buf,
+    flex_detail::KameComplexBuf& fft_scratch
+) {
+    const int nk = plan.nk();
+    const std::size_t mm = static_cast<std::size_t>(n_orb * n_orb);
+    const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
+    a_hat.resize(mm * static_cast<std::size_t>(nk));
+    b_hat.resize(mm * static_cast<std::size_t>(nk));
+    line_buf.resize(static_cast<std::size_t>(nk));
+    fft_scratch.resize(plan.scratch_len());
+
+    // Forward 2D FFT of `a` and `b` for each orbital pair `(orb1, orb2)` (stored `[orb1*M + orb2][ir]`)
+    for (int oa = 0; oa < n_orb; ++oa) {
+        for (int ob = 0; ob < n_orb; ++ob) {
+            const std::size_t ab = static_cast<std::size_t>(oa * n_orb + ob);
+            cd* ah_ab = a_hat.data() + ab * static_cast<std::size_t>(nk);
+            cd* bh_ab = b_hat.data() + ab * static_cast<std::size_t>(nk);
+            for (int ik = 0; ik < nk; ++ik) {
+                ah_ab[ik] = a_kab[static_cast<std::size_t>(ik) * mm + ab];
+                bh_ab[ik] = b_kab[static_cast<std::size_t>(ik) * mm + ab];
+            }
+            plan.exec(ah_ab, false, fft_scratch.data());
+            plan.exec(bh_ab, false, fft_scratch.data());
+        }
+    }
+
+    const double inv_nk = 1.0 / static_cast<double>(nk);
+    for (int ip = 0; ip < n_pairs; ++ip) {
+        const int fp = pair_first[ip];
+        const int sp = pair_second[ip];
+        for (int iq_p = 0; iq_p < n_pairs; ++iq_p) {
+            const int fq = pair_first[iq_p];
+            const int sq = pair_second[iq_p];
+            const cd* ah = a_hat.data() + static_cast<std::size_t>(fp * n_orb + fq) * static_cast<std::size_t>(nk);
+            const cd* bh = b_hat.data() + static_cast<std::size_t>(sp * n_orb + sq) * static_cast<std::size_t>(nk);
+            cd* lb = line_buf.data();
+            for (int ir = 0; ir < nk; ++ir) {
+                lb[ir] = ah[plan.minus_index(ir)] * bh[ir];
+            }
+            plan.exec(lb, true, fft_scratch.data());
+            const std::size_t pq = static_cast<std::size_t>(ip * n_pairs + iq_p);
+            for (int iq = 0; iq < nk; ++iq) {
+                out_q_pp[static_cast<std::size_t>(iq) * pp + pq] = lb[iq] * inv_nk;
+            }
+        }
+    }
+}
+
+}  // namespace rpa_detail
+
+// ============================================================================
+// 1. Static Bare Susceptibility `X0(q)` & NMR Spectral Slope `Y0(q)`
+// ============================================================================
+
+struct ParticleHoleMeshCppResult {
+    std::vector<std::complex<double>> x0;
+    std::vector<std::complex<double>> y0;
+    std::vector<std::complex<double>> y0_wide;
+};
+
+inline ParticleHoleMeshCppResult compute_particle_hole_mesh_cpp(
+    int n1,
+    int n2,
+    int n_orb,
+    int n_band,
+    int n_pairs,
+    const double* xi_ptr,
+    const std::complex<double>* evecs_ptr,
+    const int* pair_first,
+    const int* pair_second,
+    double kT,
+    double eta,
+    bool compute_x0,
+    bool compute_y0,
+    bool compute_y0_wide,
+    const std::vector<int>& rep_q_indices,
+    const std::vector<int>& orbit_offsets,
+    const std::vector<int>& orbit_targets,
+    const std::vector<uint8_t>& orbit_conj
+) {
+    using cd = std::complex<double>;
+    using RowMatXcd = rpa_detail::RowMatXcd;
+    if (n1 < 1 || n2 < 1 || n_orb < 1 || n_band < 1 || n_pairs < 1) {
+        throw std::invalid_argument("compute_particle_hole_mesh_cpp: mesh and basis sizes must be >= 1");
+    }
+    const int nk = n1 * n2;
+    const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
+    const std::size_t mesh_pp = static_cast<std::size_t>(nk) * pp;
+
+    ParticleHoleMeshCppResult res;
+    if (compute_x0) res.x0.assign(mesh_pp, cd(0.0, 0.0));
+    if (compute_y0) res.y0.assign(mesh_pp, cd(0.0, 0.0));
+    if (compute_y0_wide) res.y0_wide.assign(mesh_pp, cd(0.0, 0.0));
+
+    // Pre-gather `a_conj[ik, ip, m] = conj(evecs[ik, first[ip], m])` and `b_raw[ik, ip, n] = evecs[ik, second[ip], n]`
+    const std::size_t p_nb = static_cast<std::size_t>(n_pairs * n_band);
+    std::vector<cd> a_conj(static_cast<std::size_t>(nk) * p_nb);
+    std::vector<cd> b_raw(static_cast<std::size_t>(nk) * p_nb);
+    for (int ik = 0; ik < nk; ++ik) {
+        const cd* uk = evecs_ptr + static_cast<std::size_t>(ik * n_orb * n_band);
+        cd* ac = a_conj.data() + static_cast<std::size_t>(ik) * p_nb;
+        cd* br = b_raw.data() + static_cast<std::size_t>(ik) * p_nb;
+        for (int ip = 0; ip < n_pairs; ++ip) {
+            const cd* uf = uk + static_cast<std::size_t>(pair_first[ip] * n_band);
+            const cd* us = uk + static_cast<std::size_t>(pair_second[ip] * n_band);
+            for (int m = 0; m < n_band; ++m) {
+                ac[ip * n_band + m] = std::conj(uf[m]);
+                br[ip * n_band + m] = us[m];
+            }
+        }
+    }
+
+    const int nb2 = n_band * n_band;
+    const int k_chunk = std::max(1, std::min(nk, 4096 / std::max(1, nb2)));
+    const double inv_nk = 1.0 / static_cast<double>(nk);
+    const double eta_wide = 2.0 * eta;
+
+    struct WorkerScratch {
+        RowMatXcd x_l;
+        RowMatXcd x_y;
+        RowMatXcd x_yw;
+        RowMatXcd mat_l;
+        RowMatXcd mat_y;
+        RowMatXcd mat_yw;
+    };
+
+    const std::size_t n_reps = rep_q_indices.size();
+    flex_detail::parallel_for_workers(
+        n_reps,
+        [&]() {
+            WorkerScratch ws;
+            const int cols_max = k_chunk * nb2;
+            if (compute_x0) {
+                ws.x_l.resize(n_pairs, cols_max);
+                ws.mat_l.resize(n_pairs, n_pairs);
+            }
+            if (compute_y0) {
+                ws.x_y.resize(n_pairs, cols_max);
+                ws.mat_y.resize(n_pairs, n_pairs);
+            }
+            if (compute_y0_wide) {
+                ws.x_yw.resize(n_pairs, cols_max);
+                ws.mat_yw.resize(n_pairs, n_pairs);
+            }
+            return ws;
+        },
+        [&](std::size_t r_idx, WorkerScratch& ws) {
+            const int iq = rep_q_indices[r_idx];
+            const int s1 = iq / n2;
+            const int s2 = iq % n2;
+            if (compute_x0) ws.mat_l.setZero();
+            if (compute_y0) ws.mat_y.setZero();
+            if (compute_y0_wide) ws.mat_yw.setZero();
+
+            for (int k0 = 0; k0 < nk; k0 += k_chunk) {
+                const int kc = std::min(k_chunk, nk - k0);
+                const int cols = kc * nb2;
+                for (int dk = 0; dk < kc; ++dk) {
+                    const int ik = k0 + dk;
+                    const int k1 = ik / n2;
+                    const int k2 = ik % n2;
+                    const int kq1 = (k1 + s1) % n1;
+                    const int kq2 = (k2 + s2) % n2;
+                    const int ikq = kq1 * n2 + kq2;
+
+                    const double* xi_k = xi_ptr + static_cast<std::size_t>(ik * n_band);
+                    const double* xi_kq = xi_ptr + static_cast<std::size_t>(ikq * n_band);
+                    const cd* ac = a_conj.data() + static_cast<std::size_t>(ik) * p_nb;
+                    const cd* bq = b_raw.data() + static_cast<std::size_t>(ikq) * p_nb;
+                    const int col_base = dk * nb2;
+
+                    for (int m = 0; m < n_band; ++m) {
+                        const double xim = xi_k[m];
+                        for (int n = 0; n < n_band; ++n) {
+                            const double xin = xi_kq[n];
+                            const int col = col_base + m * n_band + n;
+                            const double sw_l = compute_x0 ? std::sqrt(std::max(0.0, rpa_detail::lindhard_weight(xim, xin, kT))) : 0.0;
+                            const double sw_y = compute_y0 ? std::sqrt(rpa_detail::slope_weight(xim, xin, kT, eta)) : 0.0;
+                            const double sw_yw = compute_y0_wide ? std::sqrt(rpa_detail::slope_weight(xim, xin, kT, eta_wide)) : 0.0;
+                            for (int ip = 0; ip < n_pairs; ++ip) {
+                                const cd base = ac[ip * n_band + m] * bq[ip * n_band + n];
+                                if (compute_x0) ws.x_l(ip, col) = base * sw_l;
+                                if (compute_y0) ws.x_y(ip, col) = base * sw_y;
+                                if (compute_y0_wide) ws.x_yw(ip, col) = base * sw_yw;
+                            }
+                        }
+                    }
+                }
+                if (compute_x0) {
+                    auto blk = ws.x_l.leftCols(cols);
+                    ws.mat_l.noalias() += blk * blk.adjoint();
+                }
+                if (compute_y0) {
+                    auto blk = ws.x_y.leftCols(cols);
+                    ws.mat_y.noalias() += blk * blk.adjoint();
+                }
+                if (compute_y0_wide) {
+                    auto blk = ws.x_yw.leftCols(cols);
+                    ws.mat_yw.noalias() += blk * blk.adjoint();
+                }
+            }
+
+            if (compute_x0) ws.mat_l *= inv_nk;
+            if (compute_y0) ws.mat_y *= inv_nk;
+            if (compute_y0_wide) ws.mat_yw *= inv_nk;
+
+            const int o_beg = orbit_offsets[r_idx];
+            const int o_end = orbit_offsets[r_idx + 1];
+            for (int oi = o_beg; oi < o_end; ++oi) {
+                const int jq = orbit_targets[static_cast<std::size_t>(oi)];
+                const bool do_conj = (orbit_conj[static_cast<std::size_t>(oi)] != 0);
+                const std::size_t off = static_cast<std::size_t>(jq) * pp;
+                if (compute_x0) {
+                    for (int r = 0; r < n_pairs; ++r) {
+                        for (int c = 0; c < n_pairs; ++c) {
+                            const cd v = ws.mat_l(r, c);
+                            res.x0[off + static_cast<std::size_t>(r * n_pairs + c)] = do_conj ? std::conj(v) : v;
+                        }
+                    }
+                }
+                if (compute_y0) {
+                    for (int r = 0; r < n_pairs; ++r) {
+                        for (int c = 0; c < n_pairs; ++c) {
+                            const cd v = ws.mat_y(r, c);
+                            res.y0[off + static_cast<std::size_t>(r * n_pairs + c)] = do_conj ? std::conj(v) : v;
+                        }
+                    }
+                }
+                if (compute_y0_wide) {
+                    for (int r = 0; r < n_pairs; ++r) {
+                        for (int c = 0; c < n_pairs; ++c) {
+                            const cd v = ws.mat_yw(r, c);
+                            res.y0_wide[off + static_cast<std::size_t>(r * n_pairs + c)] = do_conj ? std::conj(v) : v;
+                        }
+                    }
+                }
+            }
+        }
+    );
+
+    return res;
+}
+
+// ============================================================================
+// 2. Matsubara Bare Susceptibility `X0(q, i Omega_m)` (`fft` & `direct`) + RPA
+// ============================================================================
+
+struct MatsubaraBareCppResult {
+    std::vector<std::complex<double>> x0;           // (nm * nk * P * P)
+    std::vector<double> omegas;                     // (nm)
+    std::vector<std::complex<double>> tail;         // (nk * P * P)
+    std::vector<std::complex<double>> chi_tau0;     // (nk * P * P)
+    std::vector<std::complex<double>> chi_tau_beta; // (nk * P * P)
+    std::vector<double> orbital_occupations_per_spin;
+    int n_tau = 0;
+    double dtau_times_bandwidth = 0.0;
+};
+
+inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
+    int n1,
+    int n2,
+    int n_orb,
+    int n_band,
+    int n_pairs,
+    const double* xi_ptr,
+    const std::complex<double>* evecs_ptr,
+    const int* pair_first,
+    const int* pair_second,
+    double kT,
+    int n_matsubara,
+    const std::string& method,
+    int n_tau_in
+) {
+    using cd = std::complex<double>;
+    using RowMatXcd = rpa_detail::RowMatXcd;
+    if (n_matsubara < 1) throw std::invalid_argument("n_matsubara must be >= 1.");
+    const int nk = n1 * n2;
+    const std::size_t knb = static_cast<std::size_t>(nk * n_band);
+    const std::size_t mm = static_cast<std::size_t>(n_orb * n_orb);
+    const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
+    const std::size_t mesh_pp = static_cast<std::size_t>(nk) * pp;
+    const std::size_t dyn_sz = static_cast<std::size_t>(n_matsubara) * mesh_pp;
+
+    MatsubaraBareCppResult out;
+    out.omegas.resize(static_cast<std::size_t>(n_matsubara));
+    for (int j = 0; j < n_matsubara; ++j) {
+        out.omegas[static_cast<std::size_t>(j)] = 2.0 * flex_detail::kPi * kT * static_cast<double>(j);
+    }
+
+    // Fermi occupations, bandwidth, and per-spin orbital occupations
+    std::vector<double> f_kn(knb);
+    std::vector<double> omf_kn(knb);
+    std::vector<double> xif_kn(knb);
+    std::vector<double> ones_kn(knb, 1.0);
+    double xi_min = xi_ptr[0];
+    double xi_max = xi_ptr[0];
+    for (std::size_t i = 0; i < knb; ++i) {
+        const double x = xi_ptr[i];
+        if (x < xi_min) xi_min = x;
+        if (x > xi_max) xi_max = x;
+        const double fv = rpa_detail::fermi_dirac(x / kT);
+        f_kn[i] = fv;
+        omf_kn[i] = 1.0 - fv;
+        xif_kn[i] = x * fv;
+    }
+
+    out.orbital_occupations_per_spin.assign(static_cast<std::size_t>(n_orb), 0.0);
+    for (int ik = 0; ik < nk; ++ik) {
+        const cd* uk = evecs_ptr + static_cast<std::size_t>(ik * n_orb * n_band);
+        const double* fk = f_kn.data() + static_cast<std::size_t>(ik * n_band);
+        for (int a = 0; a < n_orb; ++a) {
+            double s = 0.0;
+            const cd* ua = uk + static_cast<std::size_t>(a * n_band);
+            for (int nb = 0; nb < n_band; ++nb) {
+                s += std::norm(ua[nb]) * fk[nb];
+            }
+            out.orbital_occupations_per_spin[static_cast<std::size_t>(a)] += s;
+        }
+    }
+    for (int a = 0; a < n_orb; ++a) {
+        out.orbital_occupations_per_spin[static_cast<std::size_t>(a)] /= static_cast<double>(nk);
+    }
+
+    flex_detail::FlexFft3DPlan plan(n1, n2, 1);
+    out.chi_tau0.resize(mesh_pp);
+    out.chi_tau_beta.resize(mesh_pp);
+    out.tail.assign(mesh_pp, cd(0.0, 0.0));
+
+    {
+        flex_detail::KameComplexBuf a_kab(static_cast<std::size_t>(nk) * mm);
+        flex_detail::KameComplexBuf b_kab(static_cast<std::size_t>(nk) * mm);
+        flex_detail::KameComplexBuf tmp_pp(mesh_pp);
+        flex_detail::KameComplexBuf a_hat, b_hat, line_buf, fft_scratch;
+
+        // chi_tau0 = correlate(band(f, true), band(1 - f, false))
+        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, f_kn.data(), true, a_kab.data());
+        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, omf_kn.data(), false, b_kab.data());
+        rpa_detail::correlate_pair_space_fft(
+            plan, n_orb, n_pairs, pair_first, pair_second, a_kab.data(), b_kab.data(),
+            out.chi_tau0.data(), a_hat, b_hat, line_buf, fft_scratch
+        );
+
+        // chi_tau_beta = correlate(band(1 - f, true), band(f, false))
+        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, omf_kn.data(), true, a_kab.data());
+        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, f_kn.data(), false, b_kab.data());
+        rpa_detail::correlate_pair_space_fft(
+            plan, n_orb, n_pairs, pair_first, pair_second, a_kab.data(), b_kab.data(),
+            out.chi_tau_beta.data(), a_hat, b_hat, line_buf, fft_scratch
+        );
+
+        // High-frequency C2 tail: 4 correlation terms `(xi, f, +1)`, `(xi*f, 1, -1)`, `(1, xi*f, -1)`, `(f, xi, +1)`
+        const std::array<std::tuple<const double*, const double*, double>, 4> tail_terms = {{
+            {xi_ptr, f_kn.data(), +1.0},
+            {xif_kn.data(), ones_kn.data(), -1.0},
+            {ones_kn.data(), xif_kn.data(), -1.0},
+            {f_kn.data(), xi_ptr, +1.0},
+        }};
+        for (const auto& [gm, gn, sgn] : tail_terms) {
+            rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gm, true, a_kab.data());
+            rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gn, false, b_kab.data());
+            rpa_detail::correlate_pair_space_fft(
+                plan, n_orb, n_pairs, pair_first, pair_second, a_kab.data(), b_kab.data(),
+                tmp_pp.data(), a_hat, b_hat, line_buf, fft_scratch
+            );
+            for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
+                out.tail[idx] += sgn * tmp_pp[idx];
+            }
+        }
+    }
+
+    out.x0.assign(dyn_sz, cd(0.0, 0.0));
+    const double beta = 1.0 / kT;
+
+    if (method == "direct") {
+        out.n_tau = 0;
+        out.dtau_times_bandwidth = 0.0;
+
+        const std::size_t p_nb = static_cast<std::size_t>(n_pairs * n_band);
+        std::vector<cd> a_conj(static_cast<std::size_t>(nk) * p_nb);
+        std::vector<cd> b_raw(static_cast<std::size_t>(nk) * p_nb);
+        for (int ik = 0; ik < nk; ++ik) {
+            const cd* uk = evecs_ptr + static_cast<std::size_t>(ik * n_orb * n_band);
+            cd* ac = a_conj.data() + static_cast<std::size_t>(ik) * p_nb;
+            cd* br = b_raw.data() + static_cast<std::size_t>(ik) * p_nb;
+            for (int ip = 0; ip < n_pairs; ++ip) {
+                const cd* uf = uk + static_cast<std::size_t>(pair_first[ip] * n_band);
+                const cd* us = uk + static_cast<std::size_t>(pair_second[ip] * n_band);
+                for (int m = 0; m < n_band; ++m) {
+                    ac[ip * n_band + m] = std::conj(uf[m]);
+                    br[ip * n_band + m] = us[m];
+                }
+            }
+        }
+
+        const int nb2 = n_band * n_band;
+        const int total_cols = nk * nb2;
+        const double inv_nk = 1.0 / static_cast<double>(nk);
+
+        struct DirectScratch {
+            RowMatXcd x_mat;
+            RowMatXcd xw_mat;
+            RowMatXcd out_pp;
+            std::vector<double> d_vec;
+            std::vector<double> df_vec;
+            std::vector<double> deriv0_vec;
+        };
+
+        flex_detail::parallel_for_workers(
+            static_cast<std::size_t>(nk),
+            [&]() {
+                DirectScratch ds;
+                ds.x_mat.resize(n_pairs, total_cols);
+                ds.xw_mat.resize(n_pairs, total_cols);
+                ds.out_pp.resize(n_pairs, n_pairs);
+                ds.d_vec.resize(static_cast<std::size_t>(total_cols));
+                ds.df_vec.resize(static_cast<std::size_t>(total_cols));
+                ds.deriv0_vec.resize(static_cast<std::size_t>(total_cols));
+                return ds;
+            },
+            [&](std::size_t iq_sz, DirectScratch& ds) {
+                const int iq = static_cast<int>(iq_sz);
+                const int s1 = iq / n2;
+                const int s2 = iq % n2;
+                for (int ik = 0; ik < nk; ++ik) {
+                    const int k1 = ik / n2;
+                    const int k2 = ik % n2;
+                    const int ikq = ((k1 + s1) % n1) * n2 + ((k2 + s2) % n2);
+                    const double* xi_k = xi_ptr + static_cast<std::size_t>(ik * n_band);
+                    const double* xi_kq = xi_ptr + static_cast<std::size_t>(ikq * n_band);
+                    const double* fk = f_kn.data() + static_cast<std::size_t>(ik * n_band);
+                    const double* fkq = f_kn.data() + static_cast<std::size_t>(ikq * n_band);
+                    const cd* ac = a_conj.data() + static_cast<std::size_t>(ik) * p_nb;
+                    const cd* bq = b_raw.data() + static_cast<std::size_t>(ikq) * p_nb;
+                    const int base_col = ik * nb2;
+                    for (int m = 0; m < n_band; ++m) {
+                        for (int n = 0; n < n_band; ++n) {
+                            const int col = base_col + m * n_band + n;
+                            ds.d_vec[static_cast<std::size_t>(col)] = xi_k[m] - xi_kq[n];
+                            ds.df_vec[static_cast<std::size_t>(col)] = fk[m] - fkq[n];
+                            const double fm = rpa_detail::fermi_dirac(0.5 * (xi_k[m] + xi_kq[n]) / kT);
+                            ds.deriv0_vec[static_cast<std::size_t>(col)] = fm * (1.0 - fm) / kT;
+                            for (int ip = 0; ip < n_pairs; ++ip) {
+                                ds.x_mat(ip, col) = ac[ip * n_band + m] * bq[ip * n_band + n];
+                            }
+                        }
+                    }
+                }
+
+                for (int j = 0; j < n_matsubara; ++j) {
+                    const double om = out.omegas[static_cast<std::size_t>(j)];
+                    if (om == 0.0) {
+                        for (int col = 0; col < total_cols; ++col) {
+                            const double dv = ds.d_vec[static_cast<std::size_t>(col)];
+                            const double w = (std::abs(dv) < 1.0e-5 * kT)
+                                ? ds.deriv0_vec[static_cast<std::size_t>(col)]
+                                : (-ds.df_vec[static_cast<std::size_t>(col)] / dv);
+                            ds.xw_mat.col(col) = ds.x_mat.col(col) * w;
+                        }
+                    } else {
+                        for (int col = 0; col < total_cols; ++col) {
+                            const double dv = ds.d_vec[static_cast<std::size_t>(col)];
+                            const cd w = -ds.df_vec[static_cast<std::size_t>(col)] / cd(dv, om);
+                            ds.xw_mat.col(col) = ds.x_mat.col(col) * w;
+                        }
+                    }
+                    ds.out_pp.noalias() = (ds.xw_mat * ds.x_mat.adjoint()) * inv_nk;
+                    cd* dst = out.x0.data() + (static_cast<std::size_t>(j) * static_cast<std::size_t>(nk) + static_cast<std::size_t>(iq)) * pp;
+                    for (int r = 0; r < n_pairs; ++r) {
+                        for (int c = 0; c < n_pairs; ++c) {
+                            dst[r * n_pairs + c] = ds.out_pp(r, c);
+                        }
+                    }
+                }
+            }
+        );
+    } else if (method == "fft") {
+        const double width = xi_max - xi_min;
+        int nt = n_tau_in;
+        if (nt <= 0) {
+            const double need = std::max({width / (kT * 0.25), 8.0 * static_cast<double>(n_matsubara), 16.0});
+            nt = 1;
+            while (static_cast<double>(nt) < need) nt <<= 1;
+        }
+        if (nt < 4 * n_matsubara) {
+            throw std::invalid_argument("n_tau must be at least 4 * n_matsubara.");
+        }
+        out.n_tau = nt;
+        const double dtau = beta / static_cast<double>(nt);
+        out.dtau_times_bandwidth = dtau * width;
+
+        std::vector<double> atten(static_cast<std::size_t>(n_matsubara), 1.0);
+        std::vector<cd> edge(static_cast<std::size_t>(n_matsubara), cd(0.5, 0.0));
+        for (int m = 1; m < n_matsubara; ++m) {
+            const double th = out.omegas[static_cast<std::size_t>(m)] * dtau;
+            atten[static_cast<std::size_t>(m)] = 2.0 * (1.0 - std::cos(th)) / (th * th);
+            edge[static_cast<std::size_t>(m)] = (cd(1.0, th) - cd(std::cos(th), std::sin(th))) / (th * th);
+        }
+
+        // Endpoint contributions `j = 0` (`chi_tau0`) and `j = nt` (`chi_tau_beta`)
+        for (int m = 0; m < n_matsubara; ++m) {
+            const cd p0 = edge[static_cast<std::size_t>(m)] * dtau;
+            const cd p1 = std::conj(edge[static_cast<std::size_t>(m)]) * dtau;
+            cd* dst_m = out.x0.data() + static_cast<std::size_t>(m) * mesh_pp;
+            for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
+                dst_m[idx] = p0 * out.chi_tau0[idx] + p1 * out.chi_tau_beta[idx];
+            }
+        }
+
+        std::vector<double> log_f(knb);
+        std::vector<double> log_h(knb);
+        for (std::size_t i = 0; i < knb; ++i) {
+            log_f[i] = rpa_detail::log_fermi_dirac(xi_ptr[i] * beta);
+            log_h[i] = rpa_detail::log_fermi_dirac(-xi_ptr[i] * beta);
+        }
+
+        struct FftTauWorker {
+            std::vector<double> gm;
+            std::vector<double> gn;
+            flex_detail::KameComplexBuf a_kab;
+            flex_detail::KameComplexBuf b_kab;
+            flex_detail::KameComplexBuf chi_tau;
+            flex_detail::KameComplexBuf a_hat;
+            flex_detail::KameComplexBuf b_hat;
+            flex_detail::KameComplexBuf line_buf;
+            flex_detail::KameComplexBuf fft_scratch;
+            std::shared_ptr<flex_detail::KameComplexBuf> x0_accum;
+        };
+
+        std::mutex reg_mtx;
+        std::vector<std::shared_ptr<flex_detail::KameComplexBuf>> worker_accums;
+        if (nt > 1) {
+            flex_detail::parallel_for_workers(
+                static_cast<std::size_t>(nt - 1),
+                [&]() {
+                    FftTauWorker w;
+                    w.gm.resize(knb);
+                    w.gn.resize(knb);
+                    w.a_kab.resize(static_cast<std::size_t>(nk) * mm);
+                    w.b_kab.resize(static_cast<std::size_t>(nk) * mm);
+                    w.chi_tau.resize(mesh_pp);
+                    w.x0_accum = std::make_shared<flex_detail::KameComplexBuf>(dyn_sz, true);
+                    {
+                        std::lock_guard<std::mutex> lk(reg_mtx);
+                        worker_accums.push_back(w.x0_accum);
+                    }
+                    return w;
+                },
+                [&](std::size_t j_minus_1, FftTauWorker& w) {
+                    const int j = static_cast<int>(j_minus_1) + 1;
+                    const double tau = static_cast<double>(j) * dtau;
+                    for (std::size_t i = 0; i < knb; ++i) {
+                        w.gm[i] = std::exp(tau * xi_ptr[i] + log_f[i]);
+                        w.gn[i] = std::exp(-tau * xi_ptr[i] + log_h[i]);
+                    }
+                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gm.data(), true, w.a_kab.data());
+                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gn.data(), false, w.b_kab.data());
+                    rpa_detail::correlate_pair_space_fft(
+                        plan, n_orb, n_pairs, pair_first, pair_second, w.a_kab.data(), w.b_kab.data(),
+                        w.chi_tau.data(), w.a_hat, w.b_hat, w.line_buf, w.fft_scratch
+                    );
+                    cd* acc_base = w.x0_accum->data();
+                    const cd* src = w.chi_tau.data();
+                    for (int m = 0; m < n_matsubara; ++m) {
+                        const double ang = out.omegas[static_cast<std::size_t>(m)] * tau;
+                        const cd ph = (atten[static_cast<std::size_t>(m)] * dtau) * cd(std::cos(ang), std::sin(ang));
+                        cd* dst = acc_base + static_cast<std::size_t>(m) * mesh_pp;
+                        for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
+                            dst[idx] += ph * src[idx];
+                        }
+                    }
+                }
+            );
+            for (const auto& acc_ptr : worker_accums) {
+                const cd* src = acc_ptr->data();
+                for (std::size_t idx = 0; idx < dyn_sz; ++idx) {
+                    out.x0[idx] += src[idx];
+                }
+            }
+        }
+    } else {
+        throw std::invalid_argument("method must be 'fft' or 'direct'.");
+    }
+
+    return out;
+}
+
+struct MatsubaraRpaCppResult {
+    bool stable = true;
+    double alpha_spin = 0.0;
+    double alpha_charge = 0.0;
+    std::vector<std::complex<double>> chi_spin;
+    std::vector<std::complex<double>> chi_charge;
+};
+
+inline MatsubaraRpaCppResult matsubara_rpa_cpp(
+    int n_matsubara,
+    int nk,
+    int n_pairs,
+    const std::complex<double>* x0_ptr,
+    const std::complex<double>* u_spin_q_ptr,
+    const std::complex<double>* u_charge_q_ptr
+) {
+    using cd = std::complex<double>;
+    using RowMatXcd = rpa_detail::RowMatXcd;
+    const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
+    const std::size_t mesh_pp = static_cast<std::size_t>(nk) * pp;
+    const std::size_t dyn_sz = static_cast<std::size_t>(n_matsubara) * mesh_pp;
+
+    // 1. Static Stoner stability audit on `j = 0` (`X0(q, 0)`)
+    std::vector<double> max_as_q(static_cast<std::size_t>(nk), -1.0e300);
+    std::vector<double> max_ac_q(static_cast<std::size_t>(nk), -1.0e300);
+    flex_detail::parallel_for_workers(
+        static_cast<std::size_t>(nk),
+        []() {
+            return std::make_tuple(
+                Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd>(),
+                Eigen::MatrixXcd(),
+                Eigen::MatrixXcd(),
+                Eigen::MatrixXcd()
+            );
+        },
+        [&](std::size_t iq, auto& st) {
+            auto& [eig, xh, root, hs] = st;
+            Eigen::Map<const RowMatXcd> x_map(x0_ptr + iq * pp, n_pairs, n_pairs);
+            Eigen::Map<const RowMatXcd> us_map(u_spin_q_ptr + iq * pp, n_pairs, n_pairs);
+            Eigen::Map<const RowMatXcd> uc_map(u_charge_q_ptr + iq * pp, n_pairs, n_pairs);
+            xh = 0.5 * (Eigen::MatrixXcd(x_map) + Eigen::MatrixXcd(x_map).adjoint());
+            eig.compute(xh);
+            Eigen::VectorXd sq = eig.eigenvalues().cwiseMax(0.0).cwiseSqrt();
+            root.noalias() = (eig.eigenvectors() * sq.asDiagonal()) * eig.eigenvectors().adjoint();
+
+            hs.noalias() = root * Eigen::MatrixXcd(us_map) * root;
+            xh = 0.5 * (hs + hs.adjoint());
+            eig.compute(xh, Eigen::EigenvaluesOnly);
+            max_as_q[iq] = eig.eigenvalues().maxCoeff();
+
+            hs.noalias() = -(root * Eigen::MatrixXcd(uc_map) * root);
+            xh = 0.5 * (hs + hs.adjoint());
+            eig.compute(xh, Eigen::EigenvaluesOnly);
+            max_ac_q[iq] = eig.eigenvalues().maxCoeff();
+        }
+    );
+
+    MatsubaraRpaCppResult res;
+    res.alpha_spin = *std::max_element(max_as_q.begin(), max_as_q.end());
+    res.alpha_charge = *std::max_element(max_ac_q.begin(), max_ac_q.end());
+    if (res.alpha_spin >= 1.0 || res.alpha_charge >= 1.0) {
+        res.stable = false;
+        return res;
+    }
+
+    res.stable = true;
+    res.chi_spin.resize(dyn_sz);
+    res.chi_charge.resize(dyn_sz);
+    const std::size_t total_pts = static_cast<std::size_t>(n_matsubara) * static_cast<std::size_t>(nk);
+
+    if (n_pairs == 1) {
+        flex_detail::parallel_for_workers(
+            total_pts,
+            []() { return 0; },
+            [&](std::size_t idx, int&) {
+                const std::size_t iq = idx % static_cast<std::size_t>(nk);
+                const cd x = x0_ptr[idx];
+                const cd us = u_spin_q_ptr[iq];
+                const cd uc = u_charge_q_ptr[iq];
+                res.chi_spin[idx] = x / (cd(1.0, 0.0) - x * us);
+                res.chi_charge[idx] = x / (cd(1.0, 0.0) + x * uc);
+            }
+        );
+    } else {
+        flex_detail::parallel_for_workers(
+            total_pts,
+            [&]() {
+                return std::make_tuple(
+                    Eigen::PartialPivLU<Eigen::MatrixXcd>(n_pairs),
+                    Eigen::MatrixXcd(n_pairs, n_pairs),
+                    Eigen::MatrixXcd(n_pairs, n_pairs),
+                    Eigen::MatrixXcd(n_pairs, n_pairs)
+                );
+            },
+            [&](std::size_t idx, auto& st) {
+                auto& [lu, xm, lhs, sol] = st;
+                const std::size_t iq = idx % static_cast<std::size_t>(nk);
+                Eigen::Map<const RowMatXcd> x_map(x0_ptr + idx * pp, n_pairs, n_pairs);
+                Eigen::Map<const RowMatXcd> us_map(u_spin_q_ptr + iq * pp, n_pairs, n_pairs);
+                Eigen::Map<const RowMatXcd> uc_map(u_charge_q_ptr + iq * pp, n_pairs, n_pairs);
+                xm = Eigen::MatrixXcd(x_map);
+
+                lhs.setIdentity(n_pairs, n_pairs);
+                lhs.noalias() -= xm * Eigen::MatrixXcd(us_map);
+                lu.compute(lhs);
+                sol = lu.solve(xm);
+                Eigen::Map<RowMatXcd>(res.chi_spin.data() + idx * pp, n_pairs, n_pairs) = sol;
+
+                lhs.setIdentity(n_pairs, n_pairs);
+                lhs.noalias() += xm * Eigen::MatrixXcd(uc_map);
+                lu.compute(lhs);
+                sol = lu.solve(xm);
+                Eigen::Map<RowMatXcd>(res.chi_charge.data() + idx * pp, n_pairs, n_pairs) = sol;
+            }
+        );
+    }
+    return res;
+}
+
+// ============================================================================
+// 3. Fused Fermi-Surface Pairing & Normal Vertices + Linearized Eliashberg
+// ============================================================================
+
+struct FermiSurfaceVerticesCppResult {
+    // When `nm == 1` and `return_complex_static == true`, `bare/spin/charge/intersite/total` and `normal_c` are populated
+    std::vector<std::complex<double>> static_total;
+    std::vector<std::complex<double>> static_bare;
+    std::vector<std::complex<double>> static_spin;
+    std::vector<std::complex<double>> static_charge;
+    std::vector<std::complex<double>> static_intersite;
+    std::vector<std::complex<double>> static_normal;
+    // Dynamic real parts `(nm * n_fs * n_fs)` + frequency-independent `pairing_asymptote` `(n_fs * n_fs)`
+    std::vector<double> pairing_real;
+    std::vector<double> normal_real;
+    std::vector<double> pairing_asymptote_real;
+    double max_imaginary_part = 0.0;
+    double max_hermiticity_error = 0.0;
+};
+
+inline FermiSurfaceVerticesCppResult fermi_surface_vertices_cpp(
+    int n_matsubara,
+    int n1,
+    int n2,
+    int n_orb,
+    int n_pairs,
+    int n_fs,
+    const std::complex<double>* x0_dyn_ptr,
+    const double* k_fs_ptr,
+    const std::complex<double>* evec_fs_ptr,
+    const int* partner_fs_ptr,
+    const int* pair_first,
+    const int* pair_second,
+    const int* pair_transpose,
+    const std::complex<double>* u_spin_ptr,
+    const std::complex<double>* u_charge_ptr,
+    const std::complex<double>* u_bare_ptr,
+    const std::complex<double>* du_spin_fs_ptr,
+    const std::complex<double>* du_charge_fs_ptr,
+    bool channel_is_singlet,
+    bool compute_pairing,
+    bool compute_normal,
+    bool return_complex_static
+) {
+    using cd = std::complex<double>;
+    using RowMatXcd = rpa_detail::RowMatXcd;
+    const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
+    const std::size_t mesh_pp = static_cast<std::size_t>(n1 * n2) * pp;
+    const std::size_t nn = static_cast<std::size_t>(n_fs * n_fs);
+
+    // Precompute bilinear mesh weights for every `(i, j)` pair on the Fermi surface ONCE across all frequencies
+    struct BilinStencil {
+        std::size_t o00 = 0, o10 = 0, o01 = 0, o11 = 0;
+        double w00 = 0.0, w10 = 0.0, w01 = 0.0, w11 = 0.0;
+    };
+    std::vector<BilinStencil> stencils(nn);
+    for (int i = 0; i < n_fs; ++i) {
+        const double ki0 = k_fs_ptr[2 * i];
+        const double ki1 = k_fs_ptr[2 * i + 1];
+        for (int j = 0; j < n_fs; ++j) {
+            double qx = ki0 - k_fs_ptr[2 * j];
+            double qy = ki1 - k_fs_ptr[2 * j + 1];
+            qx = (qx - std::floor(qx)) * static_cast<double>(n1);
+            qy = (qy - std::floor(qy)) * static_cast<double>(n2);
+            int i0 = static_cast<int>(std::floor(qx));
+            int j0 = static_cast<int>(std::floor(qy));
+            const double fx = qx - static_cast<double>(i0);
+            const double fy = qy - static_cast<double>(j0);
+            i0 = ((i0 % n1) + n1) % n1;
+            j0 = ((j0 % n2) + n2) % n2;
+            const int i1 = (i0 + 1) % n1;
+            const int j1 = (j0 + 1) % n2;
+            BilinStencil st;
+            st.o00 = static_cast<std::size_t>(i0 * n2 + j0) * pp;
+            st.o10 = static_cast<std::size_t>(i1 * n2 + j0) * pp;
+            st.o01 = static_cast<std::size_t>(i0 * n2 + j1) * pp;
+            st.o11 = static_cast<std::size_t>(i1 * n2 + j1) * pp;
+            st.w00 = (1.0 - fx) * (1.0 - fy);
+            st.w10 = fx * (1.0 - fy);
+            st.w01 = (1.0 - fx) * fy;
+            st.w11 = fx * fy;
+            stencils[static_cast<std::size_t>(i * n_fs + j)] = st;
+        }
+    }
+
+    // Pre-gather orbital factors on the Fermi surface:
+    //   `u_out[i, p] = conj(evec_fs[i, second[p]])`, `u_in[j, p] = evec_fs[j, first[p]]`
+    //   Cooper `w[i,j,p] = u_out[i,p] * u_in[j,p]`, `w_t[i,j,p] = conj(w[i,j,transpose[p]])`
+    //   Normal `x_n[i,j,p] = conj(w[i,j,p]) = evec_fs[i, second[p]] * conj(evec_fs[j, first[p]])`
+    std::vector<cd> u_out(static_cast<std::size_t>(n_fs * n_pairs));
+    std::vector<cd> u_in(static_cast<std::size_t>(n_fs * n_pairs));
+    for (int i = 0; i < n_fs; ++i) {
+        const cd* ev = evec_fs_ptr + static_cast<std::size_t>(i * n_orb);
+        for (int p = 0; p < n_pairs; ++p) {
+            u_out[static_cast<std::size_t>(i * n_pairs + p)] = std::conj(ev[pair_second[p]]);
+            u_in[static_cast<std::size_t>(i * n_pairs + p)] = ev[pair_first[p]];
+        }
+    }
+
+    const double c_spin = channel_is_singlet ? 1.5 : -0.5;
+    const double c_charge = -0.5;
+    const double c_inter_spin = channel_is_singlet ? 1.5 : -0.5;
+    const double ch_sign = channel_is_singlet ? 1.0 : -1.0;
+    const bool has_qdep = (du_spin_fs_ptr != nullptr && du_charge_fs_ptr != nullptr);
+
+    const Eigen::MatrixXcd us_loc = Eigen::MatrixXcd(Eigen::Map<const RowMatXcd>(u_spin_ptr, n_pairs, n_pairs));
+    const Eigen::MatrixXcd uc_loc = Eigen::MatrixXcd(Eigen::Map<const RowMatXcd>(u_charge_ptr, n_pairs, n_pairs));
+    const Eigen::MatrixXcd ub_loc = Eigen::MatrixXcd(Eigen::Map<const RowMatXcd>(u_bare_ptr, n_pairs, n_pairs));
+
+    // Precompute frequency-independent unsymmetrized `g_bare_raw` and `g_inter_raw`, then channel-symmetrize ONCE!
+    std::vector<cd> bare_sym(nn, cd(0.0, 0.0));
+    std::vector<cd> inter_sym(nn, cd(0.0, 0.0));
+    if (compute_pairing) {
+        std::vector<cd> g_bare_raw(nn, cd(0.0, 0.0));
+        std::vector<cd> g_inter_raw(nn, cd(0.0, 0.0));
+        flex_detail::parallel_for_workers(
+            static_cast<std::size_t>(n_fs),
+            [&]() { return std::make_pair(Eigen::VectorXcd(n_pairs), Eigen::VectorXcd(n_pairs)); },
+            [&](std::size_t i_sz, auto& vecs) {
+                const int i = static_cast<int>(i_sz);
+                auto& [w_vec, wt_vec] = vecs;
+                const cd* uo = u_out.data() + static_cast<std::size_t>(i * n_pairs);
+                for (int j = 0; j < n_fs; ++j) {
+                    const cd* ui = u_in.data() + static_cast<std::size_t>(j * n_pairs);
+                    for (int p = 0; p < n_pairs; ++p) w_vec(p) = uo[p] * ui[p];
+                    for (int p = 0; p < n_pairs; ++p) wt_vec(p) = std::conj(w_vec(pair_transpose[p]));
+                    const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                    g_bare_raw[ij] = (w_vec.transpose() * (ub_loc * wt_vec))(0, 0);
+                    if (has_qdep) {
+                        Eigen::Map<const RowMatXcd> ds_map(du_spin_fs_ptr + ij * pp, n_pairs, n_pairs);
+                        Eigen::Map<const RowMatXcd> dc_map(du_charge_fs_ptr + ij * pp, n_pairs, n_pairs);
+                        const Eigen::MatrixXcd m_inter = c_inter_spin * Eigen::MatrixXcd(ds_map) + 0.5 * Eigen::MatrixXcd(dc_map);
+                        g_inter_raw[ij] = (w_vec.transpose() * (m_inter * wt_vec))(0, 0);
+                    }
+                }
+            }
+        );
+        for (int i = 0; i < n_fs; ++i) {
+            for (int j = 0; j < n_fs; ++j) {
+                const int pj = partner_fs_ptr[j];
+                const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                const std::size_t ipj = static_cast<std::size_t>(i * n_fs + pj);
+                bare_sym[ij] = 0.5 * (g_bare_raw[ij] + ch_sign * g_bare_raw[ipj]);
+                if (has_qdep) {
+                    inter_sym[ij] = 0.5 * (g_inter_raw[ij] + ch_sign * g_inter_raw[ipj]);
+                }
+            }
+        }
+    }
+
+    FermiSurfaceVerticesCppResult out;
+    if (compute_pairing) {
+        out.pairing_real.resize(static_cast<std::size_t>(n_matsubara) * nn);
+        out.pairing_asymptote_real.resize(nn);
+        for (std::size_t ij = 0; ij < nn; ++ij) {
+            out.pairing_asymptote_real[ij] = std::real(bare_sym[ij] + inter_sym[ij]);
+        }
+    }
+    if (compute_normal) {
+        out.normal_real.resize(static_cast<std::size_t>(n_matsubara) * nn);
+    }
+    if (return_complex_static && n_matsubara == 1) {
+        if (compute_pairing) {
+            out.static_bare = bare_sym;
+            out.static_intersite = inter_sym;
+            out.static_spin.resize(nn);
+            out.static_charge.resize(nn);
+            out.static_total.resize(nn);
+        }
+        if (compute_normal) {
+            out.static_normal.resize(nn);
+        }
+    }
+
+    std::vector<double> imag_per_m(static_cast<std::size_t>(n_matsubara), 0.0);
+    std::vector<double> herm_per_m(static_cast<std::size_t>(n_matsubara), 0.0);
+
+    // Parallelize `(m, i)` across worker threads, solving RPA `(chi_s, chi_c)` ONCE per `(m, i, j)`!
+    std::vector<cd> g_spin_all(compute_pairing ? (static_cast<std::size_t>(n_matsubara) * nn) : 0);
+    std::vector<cd> g_charge_all(compute_pairing ? (static_cast<std::size_t>(n_matsubara) * nn) : 0);
+    std::vector<cd> v_norm_all(compute_normal ? (static_cast<std::size_t>(n_matsubara) * nn) : 0);
+
+    struct FsRowWorker {
+        Eigen::MatrixXcd x0q;
+        Eigen::MatrixXcd us_q;
+        Eigen::MatrixXcd uc_q;
+        Eigen::MatrixXcd lhs;
+        Eigen::MatrixXcd chi_s;
+        Eigen::MatrixXcd chi_c;
+        Eigen::MatrixXcd phi_s;
+        Eigen::MatrixXcd phi_c;
+        Eigen::MatrixXcd vn;
+        Eigen::PartialPivLU<Eigen::MatrixXcd> lu;
+        Eigen::VectorXcd w_vec;
+        Eigen::VectorXcd wt_vec;
+        Eigen::VectorXcd xn_vec;
+    };
+
+    const std::size_t total_rows = static_cast<std::size_t>(n_matsubara) * static_cast<std::size_t>(n_fs);
+    flex_detail::parallel_for_workers(
+        total_rows,
+        [&]() {
+            FsRowWorker fw;
+            fw.x0q.resize(n_pairs, n_pairs);
+            fw.us_q = us_loc;
+            fw.uc_q = uc_loc;
+            fw.lhs.resize(n_pairs, n_pairs);
+            fw.chi_s.resize(n_pairs, n_pairs);
+            fw.chi_c.resize(n_pairs, n_pairs);
+            fw.phi_s.resize(n_pairs, n_pairs);
+            fw.phi_c.resize(n_pairs, n_pairs);
+            fw.vn.resize(n_pairs, n_pairs);
+            if (n_pairs > 1) fw.lu = Eigen::PartialPivLU<Eigen::MatrixXcd>(n_pairs);
+            fw.w_vec.resize(n_pairs);
+            fw.wt_vec.resize(n_pairs);
+            fw.xn_vec.resize(n_pairs);
+            return fw;
+        },
+        [&](std::size_t task_idx, FsRowWorker& fw) {
+            const int m = static_cast<int>(task_idx / static_cast<std::size_t>(n_fs));
+            const int i = static_cast<int>(task_idx % static_cast<std::size_t>(n_fs));
+            const cd* grid_m = x0_dyn_ptr + static_cast<std::size_t>(m) * mesh_pp;
+            const cd* uo = u_out.data() + static_cast<std::size_t>(i * n_pairs);
+            const std::size_t m_off = static_cast<std::size_t>(m) * nn;
+
+            for (int j = 0; j < n_fs; ++j) {
+                const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                const BilinStencil& st = stencils[ij];
+                const cd* g00 = grid_m + st.o00;
+                const cd* g10 = grid_m + st.o10;
+                const cd* g01 = grid_m + st.o01;
+                const cd* g11 = grid_m + st.o11;
+                for (int r = 0; r < n_pairs; ++r) {
+                    for (int c = 0; c < n_pairs; ++c) {
+                        const std::size_t rc = static_cast<std::size_t>(r * n_pairs + c);
+                        fw.x0q(r, c) = st.w00 * g00[rc] + st.w10 * g10[rc] + st.w01 * g01[rc] + st.w11 * g11[rc];
+                    }
+                }
+
+                if (has_qdep) {
+                    Eigen::Map<const RowMatXcd> ds_map(du_spin_fs_ptr + ij * pp, n_pairs, n_pairs);
+                    Eigen::Map<const RowMatXcd> dc_map(du_charge_fs_ptr + ij * pp, n_pairs, n_pairs);
+                    fw.us_q = us_loc + Eigen::MatrixXcd(ds_map);
+                    fw.uc_q = uc_loc + Eigen::MatrixXcd(dc_map);
+                }
+
+                if (n_pairs == 1) {
+                    const cd x = fw.x0q(0, 0);
+                    const cd us = fw.us_q(0, 0);
+                    const cd uc = fw.uc_q(0, 0);
+                    fw.chi_s(0, 0) = x / (cd(1.0, 0.0) - x * us);
+                    fw.chi_c(0, 0) = x / (cd(1.0, 0.0) + x * uc);
+                } else {
+                    fw.lhs.setIdentity(n_pairs, n_pairs);
+                    fw.lhs.noalias() -= fw.x0q * fw.us_q;
+                    fw.lu.compute(fw.lhs);
+                    fw.chi_s = fw.lu.solve(fw.x0q);
+
+                    fw.lhs.setIdentity(n_pairs, n_pairs);
+                    fw.lhs.noalias() += fw.x0q * fw.uc_q;
+                    fw.lu.compute(fw.lhs);
+                    fw.chi_c = fw.lu.solve(fw.x0q);
+                }
+
+                const cd* ui = u_in.data() + static_cast<std::size_t>(j * n_pairs);
+                for (int p = 0; p < n_pairs; ++p) {
+                    const cd wp = uo[p] * ui[p];
+                    fw.w_vec(p) = wp;
+                    fw.xn_vec(p) = std::conj(wp);
+                }
+                if (compute_pairing) {
+                    for (int p = 0; p < n_pairs; ++p) {
+                        fw.wt_vec(p) = std::conj(fw.w_vec(pair_transpose[p]));
+                    }
+                    fw.phi_s.noalias() = fw.us_q * fw.chi_s * fw.us_q;
+                    fw.phi_c.noalias() = fw.uc_q * fw.chi_c * fw.uc_q;
+                    g_spin_all[m_off + ij] = c_spin * (fw.w_vec.transpose() * (fw.phi_s * fw.wt_vec))(0, 0);
+                    g_charge_all[m_off + ij] = c_charge * (fw.w_vec.transpose() * (fw.phi_c * fw.wt_vec))(0, 0);
+                }
+                if (compute_normal) {
+                    fw.vn.noalias() =
+                        1.5 * (fw.us_q * (fw.chi_s - 0.5 * fw.x0q) * fw.us_q)
+                        + 0.5 * (fw.uc_q * (fw.chi_c - 0.5 * fw.x0q) * fw.uc_q);
+                    v_norm_all[m_off + ij] = (fw.xn_vec.adjoint() * (fw.vn * fw.xn_vec))(0, 0);
+                }
+            }
+        }
+    );
+
+    if (compute_pairing) {
+        flex_detail::parallel_for_workers(
+            static_cast<std::size_t>(n_matsubara),
+            [&]() { return std::vector<cd>(nn); },
+            [&](std::size_t m_sz, std::vector<cd>& tot_m) {
+                const std::size_t m_off = m_sz * nn;
+                double scale = 1.0e-300;
+                for (int i = 0; i < n_fs; ++i) {
+                    for (int j = 0; j < n_fs; ++j) {
+                        const int pj = partner_fs_ptr[j];
+                        const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                        const std::size_t ipj = static_cast<std::size_t>(i * n_fs + pj);
+                        const cd sp_s = 0.5 * (g_spin_all[m_off + ij] + ch_sign * g_spin_all[m_off + ipj]);
+                        const cd ch_s = 0.5 * (g_charge_all[m_off + ij] + ch_sign * g_charge_all[m_off + ipj]);
+                        const cd tv = bare_sym[ij] + sp_s + ch_s + inter_sym[ij];
+                        tot_m[ij] = tv;
+                        out.pairing_real[m_off + ij] = std::real(tv);
+                        scale = std::max(scale, std::abs(tv));
+                        if (return_complex_static && n_matsubara == 1) {
+                            out.static_spin[ij] = sp_s;
+                            out.static_charge[ij] = ch_s;
+                            out.static_total[ij] = tv;
+                        }
+                    }
+                }
+                double max_im = 0.0;
+                double max_hm = 0.0;
+                for (int i = 0; i < n_fs; ++i) {
+                    for (int j = 0; j < n_fs; ++j) {
+                        const cd tv = tot_m[static_cast<std::size_t>(i * n_fs + j)];
+                        const cd tji = tot_m[static_cast<std::size_t>(j * n_fs + i)];
+                        max_im = std::max(max_im, std::abs(std::imag(tv)));
+                        max_hm = std::max(max_hm, std::abs(tv - std::conj(tji)));
+                    }
+                }
+                imag_per_m[m_sz] = max_im / scale;
+                herm_per_m[m_sz] = max_hm / scale;
+            }
+        );
+        out.max_imaginary_part = *std::max_element(imag_per_m.begin(), imag_per_m.end());
+        out.max_hermiticity_error = *std::max_element(herm_per_m.begin(), herm_per_m.end());
+    }
+
+    if (compute_normal) {
+        for (std::size_t idx = 0; idx < v_norm_all.size(); ++idx) {
+            out.normal_real[idx] = std::real(v_norm_all[idx]);
+        }
+        if (return_complex_static && n_matsubara == 1) {
+            out.static_normal = std::move(v_norm_all);
+        }
+    }
+
+    return out;
+}
+
+struct EliashbergCppResult {
+    Eigen::VectorXd eigenvalues;
+    rpa_detail::RowMatXd y_vecs;  // (n_take, dim)
+    int iterations = 0;
+    Eigen::VectorXd residuals;
+};
+
+inline EliashbergCppResult solve_linearized_eliashberg_cpp(
+    int n_matsubara,
+    int n_fs,
+    const double* k_ext_ptr,  // (2 * n_matsubara, n_fs, n_fs), symmetric in (i, j)
+    const double* sa_ptr,     // (n_matsubara, n_fs)
+    double pref,              // -pi * kT
+    int n_eig,
+    const std::string& method,
+    int max_iter,
+    double tol,
+    const double* v0_init_ptr
+) {
+    using RowMatXd = rpa_detail::RowMatXd;
+    const int dim = n_matsubara * n_fs;
+    const int n_take_max = std::min(n_eig, dim);
+    const std::size_t nf2 = static_cast<std::size_t>(n_fs * n_fs);
+    Eigen::Map<const Eigen::VectorXd> sa_vec(sa_ptr, dim);
+
+    EliashbergCppResult res;
+    if (method == "dense") {
+        Eigen::MatrixXd mat(dim, dim);
+        flex_detail::parallel_for_workers(
+            static_cast<std::size_t>(n_matsubara),
+            []() { return 0; },
+            [&](std::size_t i_sz, int&) {
+                const int i = static_cast<int>(i_sz);
+                for (int p = 0; p < n_matsubara; ++p) {
+                    const int im = std::abs(i - p);
+                    const int ip = i + p + 1;
+                    Eigen::Map<const RowMatXd> km(k_ext_ptr + static_cast<std::size_t>(im) * nf2, n_fs, n_fs);
+                    Eigen::Map<const RowMatXd> kp(k_ext_ptr + static_cast<std::size_t>(ip) * nf2, n_fs, n_fs);
+                    for (int a = 0; a < n_fs; ++a) {
+                        const double sa_ia = sa_ptr[i * n_fs + a];
+                        for (int b = 0; b < n_fs; ++b) {
+                            mat(i * n_fs + a, p * n_fs + b) =
+                                pref * sa_ia * (km(a, b) + kp(a, b)) * sa_ptr[p * n_fs + b];
+                        }
+                    }
+                }
+            }
+        );
+        mat = 0.5 * (mat + mat.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(mat);
+        const Eigen::VectorXd& ev = eig.eigenvalues();
+        const Eigen::MatrixXd& ec = eig.eigenvectors();
+        res.eigenvalues.resize(n_take_max);
+        res.y_vecs.resize(n_take_max, dim);
+        res.residuals.resize(n_take_max);
+        for (int k = 0; k < n_take_max; ++k) {
+            const int col = dim - 1 - k;
+            res.eigenvalues(k) = ev(col);
+            res.y_vecs.row(k) = ec.col(col).transpose();
+            res.residuals(k) = (mat * ec.col(col) - ev(col) * ec.col(col)).norm();
+        }
+        res.iterations = 0;
+        return res;
+    }
+
+    if (method != "lanczos") {
+        throw std::invalid_argument("method must be 'lanczos' or 'dense'.");
+    }
+
+    auto apply_matvec = [&](const Eigen::VectorXd& y, Eigen::VectorXd& out_y, Eigen::VectorXd& x_scaled) {
+        x_scaled.array() = sa_vec.array() * y.array();
+        flex_detail::parallel_for_workers(
+            static_cast<std::size_t>(n_matsubara),
+            [&]() { return Eigen::VectorXd(n_fs); },
+            [&](std::size_t i_sz, Eigen::VectorXd& acc) {
+                const int i = static_cast<int>(i_sz);
+                acc.setZero();
+                for (int p = 0; p < n_matsubara; ++p) {
+                    const int im = std::abs(i - p);
+                    const int ip = i + p + 1;
+                    Eigen::Map<const RowMatXd> km(k_ext_ptr + static_cast<std::size_t>(im) * nf2, n_fs, n_fs);
+                    Eigen::Map<const RowMatXd> kp(k_ext_ptr + static_cast<std::size_t>(ip) * nf2, n_fs, n_fs);
+                    Eigen::Map<const Eigen::VectorXd> xp(x_scaled.data() + p * n_fs, n_fs);
+                    acc.noalias() += km * xp;
+                    acc.noalias() += kp * xp;
+                }
+                Eigen::Map<const Eigen::VectorXd> sai(sa_ptr + i * n_fs, n_fs);
+                Eigen::Map<Eigen::VectorXd>(out_y.data() + i * n_fs, n_fs).array() = pref * sai.array() * acc.array();
+            }
+        );
+    };
+
+    const int k_max = std::min(max_iter, dim);
+    Eigen::MatrixXd q_basis(dim, k_max);
+    Eigen::VectorXd v0 = Eigen::Map<const Eigen::VectorXd>(v0_init_ptr, dim);
+    v0 /= v0.norm();
+    q_basis.col(0) = v0;
+
+    std::vector<double> alphas;
+    std::vector<double> betas;
+    alphas.reserve(static_cast<std::size_t>(k_max));
+    betas.reserve(static_cast<std::size_t>(k_max));
+    Eigen::VectorXd w(dim);
+    Eigen::VectorXd x_scaled(dim);
+
+    for (int it = 1; it <= k_max; ++it) {
+        apply_matvec(q_basis.col(it - 1), w, x_scaled);
+        alphas.push_back(q_basis.col(it - 1).dot(w));
+        auto q_cur = q_basis.leftCols(it);
+        for (int pass = 0; pass < 2; ++pass) {
+            Eigen::VectorXd ov = q_cur.transpose() * w;
+            w.noalias() -= q_cur * ov;
+        }
+        const double beta = w.norm();
+
+        Eigen::MatrixXd tri = Eigen::MatrixXd::Zero(it, it);
+        for (int j = 0; j < it; ++j) {
+            tri(j, j) = alphas[static_cast<std::size_t>(j)];
+            if (j + 1 < it) {
+                tri(j, j + 1) = betas[static_cast<std::size_t>(j)];
+                tri(j + 1, j) = betas[static_cast<std::size_t>(j)];
+            }
+        }
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(tri);
+        const Eigen::VectorXd& vals = eig.eigenvalues();
+        const Eigen::MatrixXd& vecs = eig.eigenvectors();
+        const int take = std::min(n_take_max, it);
+        Eigen::VectorXd ritz_res(take);
+        for (int k = 0; k < take; ++k) {
+            ritz_res(k) = std::abs(beta * vecs(it - 1, it - 1 - k));
+        }
+        const double scale = std::max(vals.cwiseAbs().maxCoeff(), 1.0e-300);
+        if ((it >= n_take_max && ritz_res.maxCoeff() <= tol * scale) || beta <= 1.0e-14 * scale || it == k_max) {
+            res.eigenvalues.resize(take);
+            res.y_vecs.resize(take, dim);
+            for (int k = 0; k < take; ++k) {
+                const int col = it - 1 - k;
+                res.eigenvalues(k) = vals(col);
+                res.y_vecs.row(k) = (q_cur * vecs.col(col)).transpose();
+            }
+            res.iterations = it;
+            res.residuals = ritz_res;
+            return res;
+        }
+        betas.push_back(beta);
+        q_basis.col(it) = w / beta;
+    }
+    throw std::runtime_error("solve_linearized_eliashberg_cpp: unreachable");
+}
+
+}  // namespace equipoise
+

@@ -45,6 +45,7 @@ from .fluctuation_pairing import (
     PairBasis,
     _fermi,
     _q_grid,
+    _try_load_rpa_cpp,
     bare_susceptibility,
     same_site_pairs,
 )
@@ -172,6 +173,7 @@ def matsubara_bare_susceptibility(
     method: str = "fft",
     n_tau: int | None = None,
     max_bytes: float = 2.0e9,
+    use_cpp: bool = True,
 ) -> DynamicSusceptibility:
     """
     `X0(q, i Omega_j)` for `j = 0 .. n_matsubara - 1` on the full `q` mesh, with the tail coefficient
@@ -189,6 +191,39 @@ def matsubara_bare_susceptibility(
             f"X0(q, i Omega) would need {size / 1e9:.1f} GB (> max_bytes); reduce n_matsubara, the mesh or the pair basis.",
             {"reason": "dynamic_susceptibility_too_large", "bytes": size},
         )
+    key = str(method).strip().lower()
+    if key not in ("fft", "direct"):
+        raise ValueError("method must be 'fft' or 'direct'.")
+    if key == "fft" and n_tau is not None and int(n_tau) < 4 * nm:
+        raise ValueError("n_tau must be at least 4 * n_matsubara.")
+
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        nt_arg = 0 if (key == "direct" or n_tau is None) else int(n_tau)
+        rc = cpp_mod.matsubara_bare_susceptibility_cpp(
+            xi=np.ascontiguousarray(ns.xi, dtype=np.float64),
+            evecs=np.ascontiguousarray(ns.evecs, dtype=np.complex128),
+            pair_first=[int(x) for x in pb.first],
+            pair_second=[int(x) for x in pb.second],
+            kT=float(ns.kT),
+            n_matsubara=nm,
+            method=key,
+            n_tau=nt_arg,
+        )
+        return DynamicSusceptibility(
+            x0=np.asarray(rc["x0"], dtype=np.complex128),
+            omegas=np.asarray(rc["omegas"], dtype=np.float64),
+            tail=np.asarray(rc["tail"], dtype=np.complex128),
+            chi_tau0=np.asarray(rc["chi_tau0"], dtype=np.complex128),
+            pairs=pb,
+            kT=float(ns.kT),
+            method=key,
+            n_tau=(None if key == "direct" else int(rc["n_tau"])),
+            dtau_times_bandwidth=(None if key == "direct" else float(rc["dtau_times_bandwidth"])),
+            orbital_occupations_per_spin=np.asarray(rc["orbital_occupations_per_spin"], dtype=np.float64),
+            chi_tau_beta=np.asarray(rc["chi_tau_beta"], dtype=np.complex128),
+        )
+
     omegas = 2.0 * math.pi * ns.kT * np.arange(nm, dtype=np.float64)
     f = _fermi(ns.xi / ns.kT)
     beta = 1.0 / ns.kT
@@ -284,13 +319,40 @@ def audit_dynamic_susceptibility(dyn: DynamicSusceptibility, ns: NormalState, *,
     return out
 
 
-def matsubara_rpa(dyn: DynamicSusceptibility, kernel: InteractionKernel) -> Dict[str, Any]:
+def matsubara_rpa(
+    dyn: DynamicSusceptibility,
+    kernel: InteractionKernel,
+    *,
+    use_cpp: bool = True,
+) -> Dict[str, Any]:
     """
     `chi_s(q, i Omega_j) = [1 - X0 U^s]^{-1} X0` and `chi_c = [1 + X0 U^c]^{-1} X0` at every stored
     frequency. Refused when the paramagnet is unstable in the static limit.
     """
     n1, n2 = dyn.x0.shape[1:3]
     u_s, u_c = kernel.matrices_at(_q_grid(n1, n2))
+    cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        rc = cpp_mod.matsubara_rpa_cpp(
+            x0=np.ascontiguousarray(dyn.x0, dtype=np.complex128),
+            u_spin=np.ascontiguousarray(u_s, dtype=np.complex128),
+            u_charge=np.ascontiguousarray(u_c, dtype=np.complex128),
+        )
+        a_s = float(rc["alpha_spin"])
+        a_c = float(rc["alpha_charge"])
+        if not bool(rc["stable"]):
+            raise FluctuationPairingRefusal(
+                f"Paramagnetic state unstable (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}): dynamic RPA is not defined.",
+                {"reason": "stoner_unstable", "alpha_spin": a_s, "alpha_charge": a_c},
+            )
+        return {
+            "chi_spin": np.asarray(rc["chi_spin"], dtype=np.complex128),
+            "chi_charge": np.asarray(rc["chi_charge"], dtype=np.complex128),
+            "alpha_spin": a_s,
+            "alpha_charge": a_c,
+            "u_spin": u_s,
+            "u_charge": u_c,
+        }
     x_static = 0.5 * (dyn.x0[0] + np.conj(np.swapaxes(dyn.x0[0], -1, -2)))
     d, v = np.linalg.eigh(x_static)
     root = (v * np.sqrt(np.maximum(d, 0.0))[..., None, :]) @ np.conj(np.swapaxes(v, -1, -2))

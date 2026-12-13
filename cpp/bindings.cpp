@@ -15,11 +15,13 @@
 
 #include "boson_eigen.hpp"
 #include "camps_eigen.hpp"
+#include "cce_eigen.hpp"
 #include "classical_mc_eigen.hpp"
 #include "clifford_eigen.hpp"
 #include "dmft_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
 #include "flex_eigen.hpp"
+#include "fluctuation_rpa_eigen.hpp"
 #include "impurity_eigen.hpp"
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
@@ -5622,5 +5624,481 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("km_partner"),
         py::arg("ph_pos"),
         py::arg("g_al")
+    );
+
+    // =========================================================================
+    // Fluctuation RPA, Dynamic Vertices, Linearized Eliashberg & NMR Slope
+    // =========================================================================
+
+    m.def(
+        "compute_particle_hole_mesh_cpp",
+        [](
+            py::array_t<double, py::array::c_style | py::array::forcecast> xi_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> evecs_arr,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            double kT,
+            double eta,
+            bool compute_x0,
+            bool compute_y0,
+            bool compute_y0_wide,
+            const std::vector<int>& rep_q_indices,
+            const std::vector<int>& orbit_offsets,
+            const std::vector<int>& orbit_targets,
+            const std::vector<uint8_t>& orbit_conj
+        ) {
+            if (xi_arr.ndim() != 3 || evecs_arr.ndim() != 4) {
+                throw std::invalid_argument("compute_particle_hole_mesh_cpp expects xi (n1,n2,nb) and evecs (n1,n2,M,nb)");
+            }
+            const int n1 = static_cast<int>(xi_arr.shape(0));
+            const int n2 = static_cast<int>(xi_arr.shape(1));
+            const int n_band = static_cast<int>(xi_arr.shape(2));
+            const int n_orb = static_cast<int>(evecs_arr.shape(2));
+            const int n_pairs = static_cast<int>(pair_first.size());
+            const double* xi_ptr = xi_arr.data();
+            const std::complex<double>* ev_ptr = evecs_arr.data();
+
+            equipoise::ParticleHoleMeshCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::compute_particle_hole_mesh_cpp(
+                    n1, n2, n_orb, n_band, n_pairs,
+                    xi_ptr, ev_ptr,
+                    pair_first.data(), pair_second.data(),
+                    kT, eta,
+                    compute_x0, compute_y0, compute_y0_wide,
+                    rep_q_indices, orbit_offsets, orbit_targets, orbit_conj
+                );
+            }
+            py::dict out;
+            const py::ssize_t n1_s = static_cast<py::ssize_t>(n1);
+            const py::ssize_t n2_s = static_cast<py::ssize_t>(n2);
+            const py::ssize_t np_s = static_cast<py::ssize_t>(n_pairs);
+            auto to_arr4 = [&](const std::vector<std::complex<double>>& src) {
+                py::array_t<std::complex<double>> a({n1_s, n2_s, np_s, np_s});
+                if (!src.empty()) {
+                    std::memcpy(a.mutable_data(), src.data(), src.size() * sizeof(std::complex<double>));
+                }
+                return a;
+            };
+            if (compute_x0) out["x0"] = to_arr4(r.x0);
+            if (compute_y0) out["y0"] = to_arr4(r.y0);
+            if (compute_y0_wide) out["y0_wide"] = to_arr4(r.y0_wide);
+            return out;
+        },
+        py::arg("xi"),
+        py::arg("evecs"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("kT"),
+        py::arg("eta") = 0.05,
+        py::arg("compute_x0") = true,
+        py::arg("compute_y0") = false,
+        py::arg("compute_y0_wide") = false,
+        py::arg("rep_q_indices"),
+        py::arg("orbit_offsets"),
+        py::arg("orbit_targets"),
+        py::arg("orbit_conj")
+    );
+
+    m.def(
+        "matsubara_bare_susceptibility_cpp",
+        [](
+            py::array_t<double, py::array::c_style | py::array::forcecast> xi_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> evecs_arr,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            double kT,
+            int n_matsubara,
+            const std::string& method,
+            int n_tau
+        ) {
+            if (xi_arr.ndim() != 3 || evecs_arr.ndim() != 4) {
+                throw std::invalid_argument("matsubara_bare_susceptibility_cpp expects xi (n1,n2,nb) and evecs (n1,n2,M,nb)");
+            }
+            const int n1 = static_cast<int>(xi_arr.shape(0));
+            const int n2 = static_cast<int>(xi_arr.shape(1));
+            const int n_band = static_cast<int>(xi_arr.shape(2));
+            const int n_orb = static_cast<int>(evecs_arr.shape(2));
+            const int n_pairs = static_cast<int>(pair_first.size());
+            const double* xi_ptr = xi_arr.data();
+            const std::complex<double>* ev_ptr = evecs_arr.data();
+
+            equipoise::MatsubaraBareCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::matsubara_bare_susceptibility_cpp(
+                    n1, n2, n_orb, n_band, n_pairs,
+                    xi_ptr, ev_ptr,
+                    pair_first.data(), pair_second.data(),
+                    kT, n_matsubara, method, n_tau
+                );
+            }
+            const py::ssize_t nm_s = static_cast<py::ssize_t>(n_matsubara);
+            const py::ssize_t n1_s = static_cast<py::ssize_t>(n1);
+            const py::ssize_t n2_s = static_cast<py::ssize_t>(n2);
+            const py::ssize_t np_s = static_cast<py::ssize_t>(n_pairs);
+            py::array_t<std::complex<double>> x0_a({nm_s, n1_s, n2_s, np_s, np_s});
+            py::array_t<std::complex<double>> tail_a({n1_s, n2_s, np_s, np_s});
+            py::array_t<std::complex<double>> t0_a({n1_s, n2_s, np_s, np_s});
+            py::array_t<std::complex<double>> tb_a({n1_s, n2_s, np_s, np_s});
+            py::array_t<double> om_a(nm_s);
+            py::array_t<double> occ_a(static_cast<py::ssize_t>(n_orb));
+            if (!r.x0.empty()) std::memcpy(x0_a.mutable_data(), r.x0.data(), r.x0.size() * sizeof(std::complex<double>));
+            if (!r.tail.empty()) std::memcpy(tail_a.mutable_data(), r.tail.data(), r.tail.size() * sizeof(std::complex<double>));
+            if (!r.chi_tau0.empty()) std::memcpy(t0_a.mutable_data(), r.chi_tau0.data(), r.chi_tau0.size() * sizeof(std::complex<double>));
+            if (!r.chi_tau_beta.empty()) std::memcpy(tb_a.mutable_data(), r.chi_tau_beta.data(), r.chi_tau_beta.size() * sizeof(std::complex<double>));
+            if (!r.omegas.empty()) std::memcpy(om_a.mutable_data(), r.omegas.data(), r.omegas.size() * sizeof(double));
+            if (!r.orbital_occupations_per_spin.empty()) {
+                std::memcpy(occ_a.mutable_data(), r.orbital_occupations_per_spin.data(), r.orbital_occupations_per_spin.size() * sizeof(double));
+            }
+            py::dict out;
+            out["x0"] = std::move(x0_a);
+            out["omegas"] = std::move(om_a);
+            out["tail"] = std::move(tail_a);
+            out["chi_tau0"] = std::move(t0_a);
+            out["chi_tau_beta"] = std::move(tb_a);
+            out["orbital_occupations_per_spin"] = std::move(occ_a);
+            out["n_tau"] = r.n_tau;
+            out["dtau_times_bandwidth"] = r.dtau_times_bandwidth;
+            return out;
+        },
+        py::arg("xi"),
+        py::arg("evecs"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("kT"),
+        py::arg("n_matsubara") = 16,
+        py::arg("method") = "fft",
+        py::arg("n_tau") = 0
+    );
+
+    m.def(
+        "matsubara_rpa_cpp",
+        [](
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> x0_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> us_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> uc_arr
+        ) {
+            if (x0_arr.ndim() != 5 || us_arr.ndim() != 4 || uc_arr.ndim() != 4) {
+                throw std::invalid_argument("matsubara_rpa_cpp expects x0 (nm,n1,n2,P,P) and u_s/u_c (n1,n2,P,P)");
+            }
+            const int nm = static_cast<int>(x0_arr.shape(0));
+            const int n1 = static_cast<int>(x0_arr.shape(1));
+            const int n2 = static_cast<int>(x0_arr.shape(2));
+            const int np = static_cast<int>(x0_arr.shape(3));
+            const std::complex<double>* x0_p = x0_arr.data();
+            const std::complex<double>* us_p = us_arr.data();
+            const std::complex<double>* uc_p = uc_arr.data();
+
+            equipoise::MatsubaraRpaCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::matsubara_rpa_cpp(nm, n1 * n2, np, x0_p, us_p, uc_p);
+            }
+            py::dict out;
+            out["stable"] = r.stable;
+            out["alpha_spin"] = r.alpha_spin;
+            out["alpha_charge"] = r.alpha_charge;
+            if (r.stable) {
+                const py::ssize_t nm_s = static_cast<py::ssize_t>(nm);
+                const py::ssize_t n1_s = static_cast<py::ssize_t>(n1);
+                const py::ssize_t n2_s = static_cast<py::ssize_t>(n2);
+                const py::ssize_t np_s = static_cast<py::ssize_t>(np);
+                py::array_t<std::complex<double>> cs_a({nm_s, n1_s, n2_s, np_s, np_s});
+                py::array_t<std::complex<double>> cc_a({nm_s, n1_s, n2_s, np_s, np_s});
+                if (!r.chi_spin.empty()) std::memcpy(cs_a.mutable_data(), r.chi_spin.data(), r.chi_spin.size() * sizeof(std::complex<double>));
+                if (!r.chi_charge.empty()) std::memcpy(cc_a.mutable_data(), r.chi_charge.data(), r.chi_charge.size() * sizeof(std::complex<double>));
+                out["chi_spin"] = std::move(cs_a);
+                out["chi_charge"] = std::move(cc_a);
+            }
+            return out;
+        },
+        py::arg("x0"),
+        py::arg("u_spin"),
+        py::arg("u_charge")
+    );
+
+    m.def(
+        "fermi_surface_vertices_cpp",
+        [](
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> x0_dyn_arr,
+            py::array_t<double, py::array::c_style | py::array::forcecast> k_fs_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> evec_fs_arr,
+            const std::vector<int>& partner_fs,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            const std::vector<int>& pair_transpose,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> us_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> uc_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> ub_arr,
+            py::object du_spin_fs_obj,
+            py::object du_charge_fs_obj,
+            bool channel_is_singlet,
+            bool compute_pairing,
+            bool compute_normal,
+            bool return_complex_static
+        ) {
+            if (x0_dyn_arr.ndim() != 5 || k_fs_arr.ndim() != 2 || evec_fs_arr.ndim() != 2) {
+                throw std::invalid_argument("fermi_surface_vertices_cpp expects x0_dyn (nm,n1,n2,P,P), k_fs (n_fs,2), evec_fs (n_fs,M)");
+            }
+            const int nm = static_cast<int>(x0_dyn_arr.shape(0));
+            const int n1 = static_cast<int>(x0_dyn_arr.shape(1));
+            const int n2 = static_cast<int>(x0_dyn_arr.shape(2));
+            const int np = static_cast<int>(x0_dyn_arr.shape(3));
+            const int n_fs = static_cast<int>(k_fs_arr.shape(0));
+            const int n_orb = static_cast<int>(evec_fs_arr.shape(1));
+
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> dus_arr;
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> duc_arr;
+            const std::complex<double>* dus_ptr = nullptr;
+            const std::complex<double>* duc_ptr = nullptr;
+            if (!du_spin_fs_obj.is_none() && !du_charge_fs_obj.is_none()) {
+                dus_arr = py::cast<py::array>(du_spin_fs_obj);
+                duc_arr = py::cast<py::array>(du_charge_fs_obj);
+                dus_ptr = dus_arr.data();
+                duc_ptr = duc_arr.data();
+            }
+
+            const std::complex<double>* x0_p = x0_dyn_arr.data();
+            const double* k_p = k_fs_arr.data();
+            const std::complex<double>* ev_p = evec_fs_arr.data();
+            const int* part_p = partner_fs.empty() ? nullptr : partner_fs.data();
+            const std::complex<double>* us_p = us_arr.data();
+            const std::complex<double>* uc_p = uc_arr.data();
+            const std::complex<double>* ub_p = ub_arr.data();
+
+            equipoise::FermiSurfaceVerticesCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::fermi_surface_vertices_cpp(
+                    nm, n1, n2, n_orb, np, n_fs,
+                    x0_p, k_p, ev_p, part_p,
+                    pair_first.data(), pair_second.data(), pair_transpose.data(),
+                    us_p, uc_p, ub_p, dus_ptr, duc_ptr,
+                    channel_is_singlet, compute_pairing, compute_normal, return_complex_static
+                );
+            }
+            const py::ssize_t nm_s = static_cast<py::ssize_t>(nm);
+            const py::ssize_t nf_s = static_cast<py::ssize_t>(n_fs);
+            py::dict out;
+            out["max_imaginary_part"] = r.max_imaginary_part;
+            out["max_hermiticity_error"] = r.max_hermiticity_error;
+            if (compute_pairing) {
+                py::array_t<double> pr({nm_s, nf_s, nf_s});
+                py::array_t<double> pa({nf_s, nf_s});
+                if (!r.pairing_real.empty()) std::memcpy(pr.mutable_data(), r.pairing_real.data(), r.pairing_real.size() * sizeof(double));
+                if (!r.pairing_asymptote_real.empty()) std::memcpy(pa.mutable_data(), r.pairing_asymptote_real.data(), r.pairing_asymptote_real.size() * sizeof(double));
+                out["pairing_real"] = std::move(pr);
+                out["pairing_asymptote_real"] = std::move(pa);
+            }
+            if (compute_normal) {
+                py::array_t<double> nr({nm_s, nf_s, nf_s});
+                if (!r.normal_real.empty()) std::memcpy(nr.mutable_data(), r.normal_real.data(), r.normal_real.size() * sizeof(double));
+                out["normal_real"] = std::move(nr);
+            }
+            if (return_complex_static && nm == 1) {
+                auto to_c2 = [&](const std::vector<std::complex<double>>& v) {
+                    py::array_t<std::complex<double>> a({nf_s, nf_s});
+                    if (!v.empty()) std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(std::complex<double>));
+                    return a;
+                };
+                if (compute_pairing) {
+                    out["static_total"] = to_c2(r.static_total);
+                    out["static_bare"] = to_c2(r.static_bare);
+                    out["static_spin"] = to_c2(r.static_spin);
+                    out["static_charge"] = to_c2(r.static_charge);
+                    out["static_intersite"] = to_c2(r.static_intersite);
+                }
+                if (compute_normal) {
+                    out["static_normal"] = to_c2(r.static_normal);
+                }
+            }
+            return out;
+        },
+        py::arg("x0_dyn"),
+        py::arg("k_fs"),
+        py::arg("evec_fs"),
+        py::arg("partner_fs"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("pair_transpose"),
+        py::arg("u_spin"),
+        py::arg("u_charge"),
+        py::arg("u_bare"),
+        py::arg("du_spin_fs") = py::none(),
+        py::arg("du_charge_fs") = py::none(),
+        py::arg("channel_is_singlet") = true,
+        py::arg("compute_pairing") = true,
+        py::arg("compute_normal") = true,
+        py::arg("return_complex_static") = false
+    );
+
+    m.def(
+        "solve_linearized_eliashberg_cpp",
+        [](
+            py::array_t<double, py::array::c_style | py::array::forcecast> k_ext_arr,
+            py::array_t<double, py::array::c_style | py::array::forcecast> sa_arr,
+            double pref,
+            int n_eig,
+            const std::string& method,
+            int max_iter,
+            double tol,
+            py::array_t<double, py::array::c_style | py::array::forcecast> v0_arr
+        ) {
+            if (k_ext_arr.ndim() != 3 || sa_arr.ndim() != 2) {
+                throw std::invalid_argument("solve_linearized_eliashberg_cpp expects k_ext (2N,nf,nf) and sa (N,nf)");
+            }
+            const int n_mat = static_cast<int>(sa_arr.shape(0));
+            const int n_fs = static_cast<int>(sa_arr.shape(1));
+            const double* k_p = k_ext_arr.data();
+            const double* sa_p = sa_arr.data();
+            const double* v0_p = v0_arr.data();
+
+            equipoise::EliashbergCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::solve_linearized_eliashberg_cpp(
+                    n_mat, n_fs, k_p, sa_p, pref, n_eig, method, max_iter, tol, v0_p
+                );
+            }
+            py::dict out;
+            out["eigenvalues"] = r.eigenvalues;
+            out["y_vecs"] = r.y_vecs;
+            out["iterations"] = r.iterations;
+            out["residuals"] = r.residuals;
+            return out;
+        },
+        py::arg("k_ext"),
+        py::arg("sa"),
+        py::arg("pref"),
+        py::arg("n_eig") = 4,
+        py::arg("method") = "lanczos",
+        py::arg("max_iter") = 300,
+        py::arg("tol") = 1.0e-10,
+        py::arg("v0")
+    );
+
+    // =========================================================================
+    // Nuclear-Spin-Bath CCE-1..4 Hahn-Echo T2 Engine (`cce_eigen.hpp`)
+    // =========================================================================
+
+    m.def(
+        "evaluate_cce_batch_cpp",
+        [](
+            const py::sequence& baths_seq,
+            py::array_t<double, py::array::c_style | py::array::forcecast> tau_s_arr,
+            int order,
+            double pair_cutoff_A,
+            double triple_cutoff_A,
+            double quad_cutoff_A,
+            int max_pairs,
+            int max_triples,
+            int max_quads,
+            double m_alpha,
+            double m_beta,
+            double g_electron,
+            const std::array<double, 3>& z_e_arr,
+            const std::array<double, 3>& b_ext_arr,
+            const std::array<double, 3>& quad_ax_arr
+        ) {
+            const int n_t = static_cast<int>(tau_s_arr.size());
+            const double* tau_ptr = tau_s_arr.data();
+            std::vector<equipoise::CceBathInputCpp> baths;
+            baths.reserve(py::len(baths_seq));
+            for (auto item : baths_seq) {
+                py::dict bd = py::cast<py::dict>(item);
+                equipoise::CceBathInputCpp b;
+                py::array_t<double, py::array::c_style | py::array::forcecast> pos_a = py::cast<py::array>(bd["pos_A"]);
+                py::array_t<int, py::array::c_style | py::array::forcecast> ts_a = py::cast<py::array>(bd["two_spins"]);
+                py::array_t<double, py::array::c_style | py::array::forcecast> gam_a = py::cast<py::array>(bd["gammas"]);
+                py::array_t<double, py::array::c_style | py::array::forcecast> cq_a = py::cast<py::array>(bd["cq_MHz"]);
+                const int n_sp = static_cast<int>(ts_a.size());
+                b.n_spins = n_sp;
+                b.pos_A.resize(static_cast<size_t>(n_sp));
+                b.two_spins.resize(static_cast<size_t>(n_sp));
+                b.gammas_MHz_per_T.resize(static_cast<size_t>(n_sp));
+                b.cq_MHz.resize(static_cast<size_t>(n_sp));
+                const double* p_ptr = pos_a.data();
+                const int* t_ptr = ts_a.data();
+                const double* g_ptr = gam_a.data();
+                const double* c_ptr = cq_a.data();
+                for (int s = 0; s < n_sp; ++s) {
+                    b.pos_A[static_cast<size_t>(s)] = Eigen::Vector3d(p_ptr[3 * s], p_ptr[3 * s + 1], p_ptr[3 * s + 2]);
+                    b.two_spins[static_cast<size_t>(s)] = t_ptr[s];
+                    b.gammas_MHz_per_T[static_cast<size_t>(s)] = g_ptr[s];
+                    b.cq_MHz[static_cast<size_t>(s)] = c_ptr[s];
+                }
+                if (bd.contains("override_indices") && !bd["override_indices"].is_none()) {
+                    b.override_indices = py::cast<std::vector<int>>(bd["override_indices"]);
+                    py::array_t<double, py::array::c_style | py::array::forcecast> ov_a = py::cast<py::array>(bd["override_a_Hz"]);
+                    const int n_ov = static_cast<int>(b.override_indices.size());
+                    b.override_a_Hz.resize(static_cast<size_t>(n_ov));
+                    const double* ov_ptr = ov_a.data();
+                    for (int k = 0; k < n_ov; ++k) {
+                        Eigen::Matrix3d m3;
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) {
+                                m3(r, c) = ov_ptr[9 * k + 3 * r + c];
+                            }
+                        }
+                        b.override_a_Hz[static_cast<size_t>(k)] = m3;
+                    }
+                }
+                baths.push_back(std::move(b));
+            }
+
+            const Eigen::Vector3d z_e(z_e_arr[0], z_e_arr[1], z_e_arr[2]);
+            const Eigen::Vector3d b_ext(b_ext_arr[0], b_ext_arr[1], b_ext_arr[2]);
+            const Eigen::Vector3d q_ax(quad_ax_arr[0], quad_ax_arr[1], quad_ax_arr[2]);
+
+            std::vector<equipoise::CceRealizationResultCpp> vec;
+            {
+                py::gil_scoped_release release;
+                vec = equipoise::evaluate_cce_batch_cpp(
+                    baths, tau_ptr, n_t, order,
+                    pair_cutoff_A, triple_cutoff_A, quad_cutoff_A,
+                    max_pairs, max_triples, max_quads,
+                    m_alpha, m_beta, g_electron, z_e, b_ext, q_ax
+                );
+            }
+
+            const py::ssize_t nt_s = static_cast<py::ssize_t>(n_t);
+            py::list out;
+            for (const auto& rv : vec) {
+                auto to_c1 = [&](const std::vector<std::complex<double>>& v) {
+                    py::array_t<std::complex<double>> a(nt_s);
+                    if (!v.empty()) std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(std::complex<double>));
+                    return a;
+                };
+                py::dict d;
+                d["n_nuclear_spins"] = rv.n_nuclear_spins;
+                d["n_pairs"] = rv.n_pairs;
+                d["n_triples"] = rv.n_triples;
+                d["n_quads"] = rv.n_quads;
+                d["coherence_cce1"] = to_c1(rv.coherence_cce1);
+                d["coherence_cce2"] = to_c1(rv.coherence_cce2);
+                d["coherence_cce3"] = to_c1(rv.coherence_cce3);
+                d["coherence_cce4"] = to_c1(rv.coherence_cce4);
+                d["coherence"] = to_c1(rv.coherence);
+                out.append(std::move(d));
+            }
+            return out;
+        },
+        py::arg("baths"),
+        py::arg("tau_s"),
+        py::arg("order") = 2,
+        py::arg("pair_cutoff_A") = 8.0,
+        py::arg("triple_cutoff_A") = 5.2,
+        py::arg("quad_cutoff_A") = 3.8,
+        py::arg("max_pairs") = 4000,
+        py::arg("max_triples") = 600,
+        py::arg("max_quads") = 150,
+        py::arg("m_alpha") = 0.0,
+        py::arg("m_beta") = -1.0,
+        py::arg("g_electron") = 2.0028,
+        py::arg("z_e"),
+        py::arg("b_ext_T"),
+        py::arg("quad_axis")
     );
 }

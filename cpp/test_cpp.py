@@ -1964,6 +1964,143 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             assert dyn_cpp.nmr_inv_t1_s_inv is not None and dyn_py.nmr_inv_t1_s_inv is not None
             np.testing.assert_allclose(dyn_cpp.nmr_inv_t1_s_inv, dyn_py.nmr_inv_t1_s_inv, rtol=1.0e-11, atol=1.0e-12)
 
+    def test_cpp20_fluctuation_rpa_dynamic_eliashberg_and_nmr_parity(self) -> None:
+        import equipoise as eq
+        from equipoise import fluctuation_dynamic as fd
+        from equipoise import fluctuation_eliashberg as fe
+        from equipoise import fluctuation_nmr as fn
+        from equipoise import fluctuation_pairing as fp
+
+        # 1. Multi-orbital site (non-periodic chi0(tau) jump) + bilayer with intersite J_perp & V
+        blocks = {
+            (0, 0, 0): [[0.25, 0.14], [0.14, -0.35]],
+            (1, 0, 0): [[-1.0, 0.22], [0.22, -0.40]],
+            (-1, 0, 0): [[-1.0, 0.22], [0.22, -0.40]],
+            (0, 1, 0): [[-0.85, -0.18], [-0.18, -0.50]],
+            (0, -1, 0): [[-0.85, -0.18], [-0.18, -0.50]],
+        }
+        keys = sorted(blocks)
+        wtb_2orb = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys),
+            ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+        ns_2orb = fp.normal_state(wtb_2orb, nk=8, kT=0.22, density=1.65)
+        kern_2orb = fp.kanamori_kernel([0, 0], 0.9, 0.18)
+
+        b_cpp = fp.bare_susceptibility(ns_2orb, kern_2orb.pairs, use_cpp=True)
+        b_py = fp.bare_susceptibility(ns_2orb, kern_2orb.pairs, use_cpp=False)
+        self.assertEqual(b_cpp.n_q_computed, b_py.n_q_computed)
+        np.testing.assert_allclose(b_cpp.x0, b_py.x0, atol=1.0e-12)
+
+        for method in ("direct", "fft"):
+            dyn_cpp = fd.matsubara_bare_susceptibility(ns_2orb, kern_2orb.pairs, n_matsubara=6, method=method, use_cpp=True)
+            dyn_py = fd.matsubara_bare_susceptibility(ns_2orb, kern_2orb.pairs, n_matsubara=6, method=method, use_cpp=False)
+            np.testing.assert_allclose(dyn_cpp.x0, dyn_py.x0, atol=1.0e-12)
+            np.testing.assert_allclose(dyn_cpp.tail, dyn_py.tail, atol=1.0e-12)
+            np.testing.assert_allclose(dyn_cpp.chi_tau0, dyn_py.chi_tau0, atol=1.0e-12)
+            assert dyn_cpp.chi_tau_beta is not None and dyn_py.chi_tau_beta is not None
+            np.testing.assert_allclose(dyn_cpp.chi_tau_beta, dyn_py.chi_tau_beta, atol=1.0e-12)
+
+        rpa_cpp = fd.matsubara_rpa(dyn_cpp, kern_2orb, use_cpp=True)
+        rpa_py = fd.matsubara_rpa(dyn_cpp, kern_2orb, use_cpp=False)
+        self.assertAlmostEqual(rpa_cpp["alpha_spin"], rpa_py["alpha_spin"], places=12)
+        np.testing.assert_allclose(rpa_cpp["chi_spin"], rpa_py["chi_spin"], atol=1.0e-12)
+        np.testing.assert_allclose(rpa_cpp["chi_charge"], rpa_py["chi_charge"], atol=1.0e-12)
+
+        # 2. Bilayer with intersite J_perp + V: static/dynamic Fermi-surface vertices, Eliashberg, & NMR
+        ns_bi = fp.normal_state(fp.layered_stack_wannier(n_layers=2, t=1.0, t_prime=-0.18, t_perp=0.85), nk=12, kT=0.09, density=1.75)
+        k_base = fp.hubbard_kernel(ns_bi.orbital_site_indices, 1.4)
+        kern_bi = fp.with_intersite_terms(
+            k_base,
+            density_bonds=[(0, 1, (0, 0), 0.12)],
+            exchange_bonds=[(0, 1, (0, 0), 0.25)],
+            exchange_origin="independent_exchange",
+        )
+        fs_bi = fp.fermi_surface(ns_bi, nk_fs=10)
+        x0_bi = fp.bare_susceptibility(ns_bi, kern_bi.pairs, use_cpp=True)
+        pv_cpp = fp.pairing_vertex(fs_bi, x0_bi, kern_bi, channel="singlet", use_cpp=True)
+        pv_py = fp.pairing_vertex(fs_bi, x0_bi, kern_bi, channel="singlet", use_cpp=False)
+        np.testing.assert_allclose(pv_cpp.total, pv_py.total, atol=1.0e-12)
+        np.testing.assert_allclose(pv_cpp.intersite, pv_py.intersite, atol=1.0e-12)
+
+        el_cpp = fe.run_linearized_eliashberg(ns_bi, kern_bi, n_matsubara=6, nk_fs=10, method="lanczos", use_cpp=True)
+        el_py = fe.run_linearized_eliashberg(ns_bi, kern_bi, n_matsubara=6, nk_fs=10, method="lanczos", use_cpp=False)
+        np.testing.assert_allclose(el_cpp["eigenvalues"], el_py["eigenvalues"], atol=1.0e-10)
+        np.testing.assert_allclose(el_cpp["solution"].z, el_py["solution"].z, atol=1.0e-11)
+
+        static_k8 = np.broadcast_to(pv_cpp.total.real, (8,) + pv_cpp.total.real.shape)
+        el_d_cpp, _ = fe.solve_linearized_eliashberg(
+            fs_bi.weight, static_k8, kT=ns_bi.kT, n_matsubara=4, method="dense", use_cpp=True
+        )
+        el_d_py, _ = fe.solve_linearized_eliashberg(
+            fs_bi.weight, static_k8, kT=ns_bi.kT, n_matsubara=4, method="dense", use_cpp=False
+        )
+        np.testing.assert_allclose(el_d_cpp.eigenvalues, el_d_py.eigenvalues, atol=1.0e-11)
+
+        sites = [
+            fn.NuclearSite("apical_sym", 5.772, [(0, (0, 0), 2.4), (1, (0, 0), 2.4)]),
+            fn.NuclearSite("planar", 11.26, [(0, (0, 0), (1.2, 1.2, -3.5)), (0, (1, 0), 0.65)]),
+        ]
+        nmr_cpp = fn.nmr_observables(
+            ns_bi, kern_bi, sites, energy_unit_eV=0.4, mirror_permutation=[1, 0], check_broadening=True, use_cpp=True
+        )
+        nmr_py = fn.nmr_observables(
+            ns_bi, kern_bi, sites, energy_unit_eV=0.4, mirror_permutation=[1, 0], check_broadening=True, use_cpp=False
+        )
+        for nc, npy in zip(nmr_cpp["nuclei"], nmr_py["nuclei"]):
+            self.assertAlmostEqual(nc["K_spin"], npy["K_spin"], places=12)
+            self.assertAlmostEqual(nc["inv_T1T_s_inv_K_inv"], npy["inv_T1T_s_inv_K_inv"], places=11)
+            self.assertAlmostEqual(nc["broadening_sensitivity_rel"], npy["broadening_sensitivity_rel"], places=11)
+            self.assertAlmostEqual(nc["parity_contributions"]["even"], npy["parity_contributions"]["even"], places=11)
+
+    def test_cpp20_cce_orders_1_to_4_and_quadrupole_hbn_parity(self) -> None:
+        import equipoise as eq
+        from dataclasses import replace
+
+        # 1. Quadrupolar I >= 1 dense bath (`hbn_vb_minus`: 11B I=3/2, 10B I=3, 14N I=1) up to CCE-3
+        sp_hbn = replace(
+            eq.get_cce_host_preset("hbn_vb_minus", b_field_T=0.08, n_realizations=2, order=3, seed=77),
+            bath_radius_A=5.6,
+            pair_cutoff_A=3.4,
+            triple_cutoff_A=2.7,
+            max_pairs=180,
+            max_triples=36,
+        )
+        t_hbn = np.linspace(0.0, 0.06, 17)
+        r_hbn_cpp = eq.compute_cce_hahn_echo_t2(sp_hbn, times_ms=t_hbn, use_cpp=True)
+        r_hbn_py = eq.compute_cce_hahn_echo_t2(sp_hbn, times_ms=t_hbn, use_cpp=False)
+        self.assertEqual(r_hbn_cpp["backend_used"], "cpp20_eigen")
+        self.assertEqual(r_hbn_py["backend_used"], "python_numpy")
+        np.testing.assert_allclose(r_hbn_cpp["coherence_cce1_mean"], r_hbn_py["coherence_cce1_mean"], atol=1.0e-12)
+        np.testing.assert_allclose(r_hbn_cpp["coherence_cce2_mean"], r_hbn_py["coherence_cce2_mean"], atol=1.0e-12)
+        np.testing.assert_allclose(r_hbn_cpp["coherence_mean"], r_hbn_py["coherence_mean"], atol=1.0e-11)
+
+        # 2. CCE-4 connected 4-spin irreducible factorization + custom DFT hyperfine override parity
+        sp_cce4 = replace(
+            eq.get_cce_host_preset("diamond_nv_minus", b_field_T=0.03, n_realizations=2, order=4, seed=2026),
+            abundance_overrides={"13C": 0.12},
+            bath_radius_A=8.5,
+            pair_cutoff_A=5.5,
+            triple_cutoff_A=4.4,
+            quad_cutoff_A=3.8,
+            max_pairs=240,
+            max_triples=60,
+            max_quads=24,
+        )
+        t_nv = np.linspace(0.0, 0.4, 15)
+        ov_hf = {0: np.diag([1.2e5, 1.2e5, 2.5e5])}
+        ev_cpp = eq.evaluate_cce_realization(sp_cce4, t_nv, realization_seed=101, custom_site_hyperfine_Hz=ov_hf, use_cpp=True)
+        ev_py = eq.evaluate_cce_realization(sp_cce4, t_nv, realization_seed=101, custom_site_hyperfine_Hz=ov_hf, use_cpp=False)
+        self.assertGreater(ev_cpp["n_quads"], 0)
+        self.assertEqual(ev_cpp["n_quads"], ev_py["n_quads"])
+        np.testing.assert_allclose(ev_cpp["coherence_cce3"], ev_py["coherence_cce3"], atol=1.0e-12)
+        np.testing.assert_allclose(ev_cpp["coherence_cce4"], ev_py["coherence_cce4"], atol=1.0e-12)
+        np.testing.assert_allclose(ev_cpp["coherence"], ev_py["coherence"], atol=1.0e-12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
