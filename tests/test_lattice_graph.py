@@ -270,6 +270,72 @@ class TestLatticeGraphGeneralization(unittest.TestCase):
         r_k2_ca = eq.run_experiment(sp_kan2, solver="camps", chi_max=32, n_sweeps=8, seed=5)
         self.assertAlmostEqual(r_k2_ed["observables"]["energy"], r_k2_ca["observables"]["energy"], places=6)
 
+    def test_from_wannier_cluster_bridge_and_graph_parameter_scans(self) -> None:
+        from equipoise import fluctuation_pairing as fp
+
+        # Multilayer Hubbard + J_perp + V_perp compiled via WannierTightBinding + InteractionKernel must match MultilayerHubbardModel
+        mm = eq.MultilayerHubbardModel(lx=2, ly=2, n_layers=2, bc_x="open", bc_y="open", t=1.0, t_perp=1.2, U=5.0, J_perp=0.4, V_perp=0.25, n_up=3, n_down=3)
+        wtb_m = fp.multilayer_hubbard_wannier(mm)
+        kern_m = fp.with_intersite_terms(
+            fp.hubbard_kernel([0, 1], 5.0),
+            density_bonds=[(0, 1, (0, 0), 0.25)],
+            exchange_bonds=[(0, 1, (0, 0), 0.4)],
+            exchange_origin="independent_exchange",
+        )
+        fg_m = eq.FermionGraphModel.from_wannier_cluster(wtb_m, kern_m, shape=(2, 2), bc=("open", "open"), density=1.5)
+        ed_mm = mm.exact_sector_ed(compute_gap=False)
+        ed_fg = fg_m.exact_sector_ed(compute_gap=False)
+        self.assertAlmostEqual(ed_fg["energy"], ed_mm["energy"], places=10)
+
+        # Kanamori 2-orbital Wannier cluster must match two_orbital_chain_or_ladder(kanamori_J_H=...)
+        blocks = {
+            (0, 0, 0): [[0.0, 0.0], [0.0, 0.3]],
+            (1, 0, 0): [[-1.0, -0.15], [-0.15, -0.25]],
+            (-1, 0, 0): [[-1.0, -0.15], [-0.15, -0.25]],
+        }
+        r_keys = sorted(blocks)
+        wtb_k = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(r_keys, dtype=np.int64),
+            ndegen=np.ones(len(r_keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in r_keys], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+        kern_k = fp.kanamori_kernel([0, 0], 6.0, 0.5)
+        fg_wk = eq.FermionGraphModel.from_wannier_cluster(wtb_k, kern_k, shape=(2,), bc="open", density=2.0, optimize_1d_ordering=False)
+        fg_ref = eq.FermionGraphModel.two_orbital_chain_or_ladder(
+            n_cells=2, t_a=1.0, t_b=0.25, t_ab=0.15, U_a=6.0, U_b=6.0, U_interorb=None, kanamori_J_H=0.5, delta_cf=0.3, n_up=2, n_down=2, bc="open"
+        )
+        self.assertAlmostEqual(fg_wk.exact_sector_ed(compute_gap=False)["energy"], fg_ref.exact_sector_ed(compute_gap=False)["energy"], places=10)
+
+        sc = eq.FermionGraphModel.scan_parameter_stm(
+            lambda u_val: eq.FermionGraphModel.from_wannier_cluster(wtb_k, fp.kanamori_kernel([0, 0], u_val, 0.3), shape=(2,), bc="open", density=2.0),
+            "U",
+            [2.0, 4.0],
+            chi_max=24,
+            n_sweeps=6,
+            n_trials=2,
+        )
+        self.assertEqual(len(sc["results"]), 2)
+        self.assertTrue(np.all(np.isfinite(sc["energies"])))
+
+        # Passing a 1D shape to a 2D Wannier Hamiltonian must refuse rather than drop transverse R_y hoppings
+        with self.assertRaises(ValueError):
+            eq.FermionGraphModel.from_wannier_cluster(wtb_m, kern_m, shape=(2,), bc="open", density=1.5)
+
+        # Non-Kanamori correlated-hopping 4-index terms must refuse rather than silently drop
+        bad_u4 = eq.build_kanamori_four_index_tensor(2, 4.0, 0.5)
+        bad_u4[0, 0, 0, 1] = bad_u4[0, 0, 1, 0] = bad_u4[0, 1, 0, 0] = bad_u4[1, 0, 0, 0] = 0.3
+        bad_kern = fp.local_interaction_kernel([0, 0], {0: bad_u4})
+        with self.assertRaises(ValueError):
+            eq.FermionGraphModel.from_wannier_cluster(wtb_k, bad_kern, shape=(2,), bc="open", density=2.0)
+
+        # Site-dependent U_onsite must refuse scalar with_param("U", ...) override
+        fg_site_u = eq.FermionGraphModel(2, [(0, 1, 1.0)], U=[6.0, 1.5], n_up=1, n_down=1)
+        with self.assertRaises(ValueError):
+            fg_site_u.to_spec().with_param("U", 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

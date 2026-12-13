@@ -1738,6 +1738,18 @@ class SpinModelSpec:
                 d["layer_potentials"] = None
             if p == "U" and (self.is_impurity or self.is_periodic_anderson) and "eps_f" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
                 d["eps_f"] = None
+            if p == "U" and self.is_custom_fermion_lattice:
+                meta_u = dict(d.get("metadata") or {})
+                u_site = meta_u.get("U_onsite")
+                if u_site is not None:
+                    u_arr = np.asarray(u_site, dtype=np.float64).reshape(-1)
+                    if u_arr.size > 1 and not np.allclose(u_arr, u_arr[0]):
+                        raise ValueError(
+                            "Cannot override site-dependent metadata['U_onsite'] with scalar 'U'; "
+                            "rebuild FermionGraphModel with site-resolved U."
+                        )
+                meta_u["U_onsite"] = None
+                d["metadata"] = meta_u
             if p == "h111":
                 d["B_cubic"] = None
                 d["B_cryst"] = None
@@ -3855,8 +3867,9 @@ def _run_experiment_impl(
             if obs.get("noninteracting_gf_max_error") is not None:
                 cross_checks["noninteracting_gf_max_error"] = obs["noninteracting_gf_max_error"]
         elif spec.is_custom_fermion_lattice:
-            backend_used = "python_blas_kronecker_fermion_graph_lanczos"
-            obs = _clean_json_scalars(native.exact_sector_ed(compute_gap=compute_gap, seed=seed))
+            raw_fg_ed = native.exact_sector_ed(compute_gap=compute_gap, seed=seed, use_cpp=use_cpp)
+            backend_used = str(raw_fg_ed.get("backend", "python_blas_kronecker_fermion_graph_lanczos"))
+            obs = _clean_json_scalars(raw_fg_ed)
         elif isinstance(native, FermionicLatticeModel):
             if (
                 use_cpp
@@ -4156,21 +4169,25 @@ def _run_experiment_impl(
                 )
         elif spec.is_custom_fermion_lattice:
             fg_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
-            backend_used = (
-                "python_fermion_graph_dmrg"
-                if fg_m == "mps"
-                else ("python_4coset_u1_fermion_graph_camps" if fg_m == "camps_u1" else "python_12coset_fermion_graph_camps")
+            raw_fg_c = native.run_camps(
+                method=fg_m,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=True,
+                compute_magic=compute_magic,
+                seed=seed,
+                use_cpp=use_cpp,
             )
-            obs = _clean_json_scalars(
-                native.run_camps(
-                    method=fg_m,
-                    chi_max=chi_max,
-                    n_sweeps=n_sweeps,
-                    n_trials=n_trials,
-                    compute_variance=True,
-                    seed=seed,
+            backend_used = str(
+                raw_fg_c.get(
+                    "backend",
+                    "python_fermion_graph_dmrg"
+                    if fg_m == "mps"
+                    else ("python_4coset_u1_fermion_graph_camps" if fg_m == "camps_u1" else "python_12coset_fermion_graph_camps"),
                 )
             )
+            obs = _clean_json_scalars(raw_fg_c)
         elif isinstance(native, FermionicLatticeModel):
             if (
                 use_cpp
@@ -4302,54 +4319,87 @@ def _run_experiment_impl(
             t0 = time.perf_counter()
             gen_mod = native if isinstance(native, GenericPauliSpinModel) else GenericPauliSpinModel(p, h_tab, (), l1=p, l2=1)
             use_flx = (chosen == "camps") and (len(gen_mod.plaquettes) > 0)
-            base_m = "mps" if chosen == "mps" else "camps"
-            best_s: CliffordAugmentedMPS | None = None
-            best_r: Dict[str, Any] | None = None
-            for tr in range(max(1, int(n_trials))):
-                slv = CliffordAugmentedMPS(gen_mod, chi_max=chi_max, mode=base_m, use_flux_init=use_flx, seed=seed + 997 * tr)
-                rr = slv.run(n_sweeps=n_sweeps)
-                if best_r is None or float(rr["energy"]) < float(best_r["energy"]):
-                    best_r = rr
-                    best_s = slv
-            assert best_s is not None and best_r is not None
-            c0_sq, h2_tab = build_pauli_table_squared(h_tab)
-            h2_exp = c0_sq + float(np.sum(best_s.measure_pauli_table(h2_tab)))
-            e0 = float(best_r["energy"])
-            var_v = max(0.0, h2_exp - e0 * e0)
-            m2_v = (
-                stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), p)
-                if (compute_magic and p <= 10)
-                else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=seed + 3333) if compute_magic else float("nan"))
-            )
-            # Evaluate single-site spin expectations <S_q^alpha> = 0.5 * <sigma_q^alpha>
-            single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(p) for ax_c in ("x", "y", "z")]
-            single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(p, single_terms)).reshape(p, 3)
-            obs = _clean_json_scalars(
-                {
-                    "energy": e0,
-                    "energy_per_spin": e0 / p,
-                    "energy_variance": var_v,
-                    "mx": float(np.mean(single_vals[:, 0])),
-                    "my": float(np.mean(single_vals[:, 1])),
-                    "mz": float(np.mean(single_vals[:, 2])),
-                    "magnetization_m_over_msat": 2.0 * float(np.mean(single_vals[:, 2])),
-                    "local_sz": single_vals[:, 2].tolist(),
-                    "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
-                    "mps_max_entropy": float(best_r["mps_max_entropy"]),
-                    "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
-                    "num_clifford_gates": int(best_r["num_clifford_gates"]),
-                    "disentangle_moves": int(best_r["disentangle_moves"]),
-                    "max_bond_dim_used": int(best_r["max_bond_dim_used"]),
-                    "effective_pauli_terms": int(best_r["effective_pauli_terms"]),
-                    "effective_mean_pauli_weight": float(best_r["effective_mean_pauli_weight"]),
-                    "effective_max_pauli_weight": int(best_r["effective_max_pauli_weight"]),
-                    "effective_mean_pauli_span": float(best_r["effective_mean_pauli_span"]),
-                    "effective_max_pauli_span": int(best_r["effective_max_pauli_span"]),
-                    "magic_m2": m2_v,
-                    "chi_max": chi_max,
-                    "elapsed_s": time.perf_counter() - t0,
-                }
-            )
+            if use_cpp and HAS_CPP and hasattr(_cpp, "GenericSpinGraphCampsCpp") and p <= 256:
+                cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_id" else 2)
+                backend_used = "cpp20_eigen_spin_graph_dmrg" if cpp_mode == 0 else "cpp20_eigen_20coset_spin_graph_camps"
+                p_tab_cpp = gen_mod.plaquette_pauli_table() if len(gen_mod.plaquettes) > 0 else None
+                eng_g = _cpp.GenericSpinGraphCampsCpp(
+                    p,
+                    h_tab.x_bits,
+                    h_tab.z_bits,
+                    h_tab.signs,
+                    h_tab.weights,
+                    0.0,
+                    None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.x_bits,
+                    None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.z_bits,
+                    None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.signs,
+                    None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.weights,
+                )
+                raw_g = dict(
+                    eng_g.run_camps(
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        mode=cpp_mode,
+                        use_flux_init=use_flx,
+                        seed=seed,
+                        n_trials=n_trials,
+                        compute_variance=True,
+                        compute_magic=compute_magic,
+                    )
+                )
+                if len(gen_mod.plaquettes) == 0:
+                    raw_g["mean_flux"] = float("nan")
+                raw_g["elapsed_s"] = time.perf_counter() - t0
+                obs = _clean_json_scalars(raw_g)
+            else:
+                base_m = "mps" if chosen == "mps" else "camps"
+                best_s: CliffordAugmentedMPS | None = None
+                best_r: Dict[str, Any] | None = None
+                for tr in range(max(1, int(n_trials))):
+                    slv = CliffordAugmentedMPS(gen_mod, chi_max=chi_max, mode=base_m, use_flux_init=use_flx, seed=seed + 997 * tr)
+                    rr = slv.run(n_sweeps=n_sweeps)
+                    if best_r is None or float(rr["energy"]) < float(best_r["energy"]):
+                        best_r = rr
+                        best_s = slv
+                assert best_s is not None and best_r is not None
+                c0_sq, h2_tab = build_pauli_table_squared(h_tab)
+                h2_exp = c0_sq + float(np.sum(best_s.measure_pauli_table(h2_tab)))
+                e0 = float(best_r["energy"])
+                var_v = max(0.0, h2_exp - e0 * e0)
+                m2_v = (
+                    stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), p)
+                    if (compute_magic and p <= 10)
+                    else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=seed + 3333) if compute_magic else float("nan"))
+                )
+                # Evaluate single-site spin expectations <S_q^alpha> = 0.5 * <sigma_q^alpha>
+                single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(p) for ax_c in ("x", "y", "z")]
+                single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(p, single_terms)).reshape(p, 3)
+                obs = _clean_json_scalars(
+                    {
+                        "energy": e0,
+                        "energy_per_spin": e0 / p,
+                        "energy_variance": var_v,
+                        "mx": float(np.mean(single_vals[:, 0])),
+                        "my": float(np.mean(single_vals[:, 1])),
+                        "mz": float(np.mean(single_vals[:, 2])),
+                        "magnetization_m_over_msat": 2.0 * float(np.mean(single_vals[:, 2])),
+                        "local_sz": single_vals[:, 2].tolist(),
+                        "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+                        "mps_max_entropy": float(best_r["mps_max_entropy"]),
+                        "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
+                        "num_clifford_gates": int(best_r["num_clifford_gates"]),
+                        "disentangle_moves": int(best_r["disentangle_moves"]),
+                        "max_bond_dim_used": int(best_r["max_bond_dim_used"]),
+                        "effective_pauli_terms": int(best_r["effective_pauli_terms"]),
+                        "effective_mean_pauli_weight": float(best_r["effective_mean_pauli_weight"]),
+                        "effective_max_pauli_weight": int(best_r["effective_max_pauli_weight"]),
+                        "effective_mean_pauli_span": float(best_r["effective_mean_pauli_span"]),
+                        "effective_max_pauli_span": int(best_r["effective_max_pauli_span"]),
+                        "magic_m2": m2_v,
+                        "chi_max": chi_max,
+                        "elapsed_s": time.perf_counter() - t0,
+                    }
+                )
 
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
@@ -5115,6 +5165,78 @@ def _scan_parameter_impl(
                     compute_variance=True,
                     seed=seed,
                 )
+    elif (
+        base_spec.is_custom_fermion_lattice
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "FermionGraphCampsCpp")
+        and base_spec.P <= 256
+        and len(vals) >= 2
+    ):
+        pt_specs = [base_spec.with_param(param_name, v) for v in vals]
+        cpp_f_models = [sp_i.to_fermion_graph()._to_cpp_fermion_graph_engine() for sp_i in pt_specs]
+        if all(m_i is not None for m_i in cpp_f_models):
+            for s_name in solvers:
+                resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+                if resolved_s in ("camps", "camps_u1", "mps"):
+                    cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                    stm_batch_cache[s_name] = _cpp.FermionGraphCampsCpp.scan_models_stm(
+                        param_name=param_name,
+                        values=np.asarray(vals, dtype=np.float64),
+                        models=cpp_f_models,
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        mode=cpp_m,
+                        n_trials=n_trials,
+                        coop_rounds=1,
+                        compute_variance=True,
+                        compute_magic=compute_magic,
+                        seed=seed,
+                    )
+    elif (
+        (base_spec.is_custom_spin_lattice or base_spec.is_frustrated_2d_spin)
+        and use_cpp
+        and HAS_CPP
+        and hasattr(_cpp, "GenericSpinGraphCampsCpp")
+        and base_spec.P <= 256
+        and len(vals) >= 2
+    ):
+        pt_specs = [base_spec.with_param(param_name, v) for v in vals]
+        cpp_s_models = []
+        for sp_i in pt_specs:
+            h_i, p_i, _ = build_pauli_hamiltonian(sp_i)
+            cpp_s_models.append(
+                _cpp.GenericSpinGraphCampsCpp(
+                    sp_i.P,
+                    h_i.x_bits,
+                    h_i.z_bits,
+                    h_i.signs,
+                    h_i.weights,
+                    0.0,
+                    None if p_i.num_terms == 0 else p_i.x_bits,
+                    None if p_i.num_terms == 0 else p_i.z_bits,
+                    None if p_i.num_terms == 0 else p_i.signs,
+                    None if p_i.num_terms == 0 else p_i.weights,
+                )
+            )
+        for s_name in solvers:
+            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+            if resolved_s in ("camps", "camps_id", "mps"):
+                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_id" else 2)
+                stm_batch_cache[s_name] = _cpp.GenericSpinGraphCampsCpp.scan_models_stm(
+                    param_name=param_name,
+                    values=np.asarray(vals, dtype=np.float64),
+                    models=cpp_s_models,
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    mode=cpp_m,
+                    use_flux_init=(resolved_s == "camps"),
+                    n_trials=n_trials,
+                    coop_rounds=1,
+                    compute_variance=True,
+                    compute_magic=compute_magic,
+                    seed=seed,
+                )
 
     if _progress_node is not None and not stm_batch_cache:
         _progress_node.init_python_scan(param_name, vals, solver=str(solvers[0]) if solvers else "auto")
@@ -5146,7 +5268,19 @@ def _scan_parameter_impl(
                     "backend_used": (
                         "cpp20_kamestm_boson_fsa_dmrg"
                         if sp.is_bosonic
-                        else ("cpp20_kamestm_spin1_fsa_dmrg" if sp.is_spin1 else "cpp20_kamestm_fermionic_camps")
+                        else (
+                            "cpp20_kamestm_spin1_fsa_dmrg"
+                            if sp.is_spin1
+                            else (
+                                "cpp20_kamestm_spin_graph_camps"
+                                if (sp.is_custom_spin_lattice or sp.is_frustrated_2d_spin)
+                                else (
+                                    "cpp20_kamestm_fermion_graph_camps"
+                                    if sp.is_custom_fermion_lattice
+                                    else "cpp20_kamestm_fermionic_camps"
+                                )
+                            )
+                        )
                     ),
                     "energy_variance_per_spin2": var_ps2,
                     "stm_commits": int(stm_rec["stm_commits"]),

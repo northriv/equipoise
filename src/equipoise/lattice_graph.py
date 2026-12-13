@@ -40,6 +40,7 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import combinations
 import math
+import os
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
@@ -55,6 +56,20 @@ from .classical_mc import ClassicalSpinLattice
 from .fermion import fermion_monomial_hermitian_pauli_terms
 from .jkgamma import deduplicate_pauli_terms
 from .plateaus import FrustratedSpin2DModel, SpinBond2D
+from .stm import scoped_solver_run
+
+
+def _get_graph_camps_cpp() -> Any | None:
+    if os.environ.get("EQUIPOISE_PURE_PYTHON", "").strip() in ("1", "true", "TRUE", "yes"):
+        return None
+    try:
+        import equipoise_cpp as _mod  # type: ignore[import-not-found]
+
+        if hasattr(_mod, "GenericSpinGraphCampsCpp") and hasattr(_mod, "FermionGraphCampsCpp"):
+            return _mod
+    except Exception:
+        return None
+    return None
 
 
 # ============================================================================
@@ -457,6 +472,226 @@ class CrystalSpinGraph:
             and abs(float(ef[0])) <= 1.0e-13
             and abs(float(ef[1])) <= 1.0e-13
         )
+
+    def _site_total_fields(self) -> np.ndarray:
+        """Returns `(num_sites, 3)` total effective magnetic field on each site (zero on vacancies)."""
+        out = np.zeros((self.num_sites, 3), dtype=np.float64)
+        ef = self.eff_field_uniform
+        vac_set = set(self.vacancy_sites)
+        for i in range(self.num_sites):
+            if i in vac_set:
+                continue
+            hi = ef + self.local_fields[i]
+            if abs(self.pinning_field) > 1.0e-15 and int(self.three_color_labels[i]) == self.pinning_sublattice:
+                hi = hi.copy()
+                hi[2] += self.pinning_field
+            out[i] = hi
+        return out
+
+    def _to_cpp_spin_graph_engine(self) -> Any | None:
+        cpp_mod = _get_graph_camps_cpp()
+        if cpp_mod is None or self.num_sites > 256:
+            return None
+        bonds_cpp = [(int(u), int(v), np.asarray(jm, dtype=np.float64)) for u, v, jm, _ in self.bonds]
+        return cpp_mod.GenericSpinGraphCampsCpp.from_spin_bonds(
+            int(self.num_sites), bonds_cpp, self._site_total_fields()
+        )
+
+    def run_camps(
+        self,
+        *,
+        method: str = "camps",
+        chi_max: int = 24,
+        n_sweeps: int = 10,
+        n_trials: int = 2,
+        compute_variance: bool = True,
+        compute_magic: bool = False,
+        compute_spin_corr: bool = False,
+        seed: int = 42,
+        use_cpp: bool = False,
+    ) -> Dict[str, Any]:
+        """Runs 20-coset `Cl_2` CAMPS (`'camps'`) or 2-site DMRG (`'mps'`) on the arbitrary spin graph."""
+        m_norm = method.strip().lower()
+        cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
+        eng = self._to_cpp_spin_graph_engine() if bool(use_cpp) else None
+        if eng is not None:
+            raw = dict(
+                eng.run_camps(
+                    chi_max=int(chi_max),
+                    n_sweeps=int(n_sweeps),
+                    mode=cpp_mode,
+                    use_flux_init=False,
+                    seed=int(seed),
+                    n_trials=int(n_trials),
+                    compute_variance=bool(compute_variance),
+                    compute_magic=bool(compute_magic),
+                    compute_spin_corr=bool(compute_spin_corr),
+                )
+            )
+            inv_perm = self.orig_to_mps
+            if "local_spins" in raw:
+                ls = np.asarray(raw["local_spins"], dtype=np.float64)[inv_perm]
+                raw["local_spins"] = ls.tolist()
+                raw["local_sz"] = ls[:, 2].tolist()
+            if "spin_corr" in raw:
+                sc = np.asarray(raw["spin_corr"], dtype=np.float64)[np.ix_(inv_perm, inv_perm)]
+                raw["spin_corr"] = sc.tolist()
+            raw["mps_bandwidth_stats"] = self.bandwidth_stats
+            raw["backend"] = "cpp20_eigen_spin_graph_dmrg" if cpp_mode == 0 else "cpp20_eigen_20coset_spin_graph_camps"
+            return raw
+
+        from .jkgamma import (
+            build_pauli_table_squared,
+            stabilizer_renyi_entropy_exact_statevector,
+            stabilizer_renyi_entropy_mps_markov,
+        )
+        from .lab import GenericPauliSpinModel
+
+        t0 = time.perf_counter()
+        h_tab = self.to_pauli_hamiltonian()
+        gen_mod = GenericPauliSpinModel(self.P, h_tab, (), l1=self.P, l2=1)
+        base_m = "mps" if cpp_mode == 0 else "camps"
+        best_s: CliffordAugmentedMPS | None = None
+        best_r: Dict[str, Any] | None = None
+        for tr in range(max(1, int(n_trials))):
+            slv = CliffordAugmentedMPS(gen_mod, chi_max=int(chi_max), mode=base_m, use_flux_init=False, seed=int(seed) + 997 * tr)
+            rr = slv.run(n_sweeps=int(n_sweeps))
+            if best_r is None or float(rr["energy"]) < float(best_r["energy"]):
+                best_r = rr
+                best_s = slv
+        assert best_s is not None and best_r is not None
+        e0 = float(best_r["energy"])
+        var_v: float | None = None
+        if compute_variance:
+            c0_sq, h2_tab = build_pauli_table_squared(h_tab)
+            h2_exp = c0_sq + (float(np.sum(best_s.measure_pauli_table(h2_tab))) if h2_tab.num_terms > 0 else 0.0)
+            var_v = max(0.0, h2_exp - e0 * e0)
+        m2_v = (
+            stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), self.P)
+            if (compute_magic and self.P <= 10)
+            else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=int(seed) + 3333) if compute_magic else float("nan"))
+        )
+        inv_perm = self.orig_to_mps
+        single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(self.P) for ax_c in ("x", "y", "z")]
+        single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(self.P, single_terms)).reshape(self.P, 3)
+        ls_orig = single_vals[inv_perm]
+        out: Dict[str, Any] = {
+            "energy": e0,
+            "energy_per_spin": e0 / float(self.P),
+            "energy_variance": var_v,
+            "local_spins": ls_orig.tolist(),
+            "local_sz": ls_orig[:, 2].tolist(),
+            "mx": float(np.mean(ls_orig[:, 0])),
+            "my": float(np.mean(ls_orig[:, 1])),
+            "mz": float(np.mean(ls_orig[:, 2])),
+            "magnetization_m_over_msat": 2.0 * float(np.mean(ls_orig[:, 2])),
+            "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+            "mps_max_entropy": float(best_r["mps_max_entropy"]),
+            "num_clifford_gates": int(best_r["num_clifford_gates"]),
+            "disentangle_moves": int(best_r["disentangle_moves"]),
+            "max_bond_dim_used": int(best_r["max_bond_dim_used"]),
+            "effective_pauli_terms": int(best_r["effective_pauli_terms"]),
+            "effective_mean_pauli_weight": float(best_r["effective_mean_pauli_weight"]),
+            "effective_max_pauli_weight": int(best_r["effective_max_pauli_weight"]),
+            "effective_mean_pauli_span": float(best_r["effective_mean_pauli_span"]),
+            "effective_max_pauli_span": int(best_r["effective_max_pauli_span"]),
+            "magic_m2": m2_v,
+            "mps_bandwidth_stats": self.bandwidth_stats,
+            "backend": "python_spin_graph_dmrg" if cpp_mode == 0 else "python_20coset_spin_graph_camps",
+            "elapsed_s": time.perf_counter() - t0,
+        }
+        return out
+
+    @classmethod
+    def scan_parameter_stm(
+        cls,
+        point_builder: Callable[[float], "CrystalSpinGraph"],
+        param_name: str,
+        values: Sequence[float],
+        *,
+        method: str = "camps",
+        chi_max: int = 24,
+        n_sweeps: int = 10,
+        n_trials: int = 2,
+        coop_rounds: int = 1,
+        compute_variance: bool = True,
+        compute_magic: bool = False,
+        compute_spin_corr: bool = False,
+        seed: int = 42,
+        use_cpp: bool = False,
+    ) -> Dict[str, Any]:
+        """Lock-free `kamestm` cooperative multi-point CAMPS / DMRG scan across arbitrary `CrystalSpinGraph` trajectories."""
+        vals = [float(v) for v in values]
+        graphs = [point_builder(v) for v in vals]
+        m_norm = method.strip().lower()
+        cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
+        cpp_mod = _get_graph_camps_cpp() if bool(use_cpp) else None
+        if cpp_mod is not None and all(g.num_sites <= 256 for g in graphs):
+            cpp_models = [g._to_cpp_spin_graph_engine() for g in graphs]
+            with scoped_solver_run(action="scan_parameter", family="custom_spin_lattice", solver=f"spin_graph_{m_norm}_kamestm") as (run_node, _top):
+                raw = dict(
+                    cpp_mod.GenericSpinGraphCampsCpp.scan_models_stm(
+                        param_name=str(param_name),
+                        values=np.asarray(vals, dtype=np.float64),
+                        models=cpp_models,
+                        chi_max=int(chi_max),
+                        n_sweeps=int(n_sweeps),
+                        mode=cpp_mode,
+                        use_flux_init=False,
+                        n_trials=int(n_trials),
+                        coop_rounds=int(coop_rounds),
+                        compute_variance=bool(compute_variance),
+                        compute_magic=bool(compute_magic),
+                        compute_spin_corr=bool(compute_spin_corr),
+                        seed=int(seed),
+                    )
+                )
+                res_list: List[Dict[str, Any]] = []
+                for g_i, r_i in zip(graphs, raw["results"]):
+                    d_i = dict(r_i)
+                    inv_p = g_i.orig_to_mps
+                    if "local_spins" in d_i:
+                        ls = np.asarray(d_i["local_spins"], dtype=np.float64)[inv_p]
+                        d_i["local_spins"] = ls.tolist()
+                        d_i["local_sz"] = ls[:, 2].tolist()
+                    if "spin_corr" in d_i:
+                        sc = np.asarray(d_i["spin_corr"], dtype=np.float64)[np.ix_(inv_p, inv_p)]
+                        d_i["spin_corr"] = sc.tolist()
+                    d_i["mps_bandwidth_stats"] = g_i.bandwidth_stats
+                    res_list.append(d_i)
+                raw["results"] = res_list
+                raw["backend"] = "cpp20_kamestm_spin_graph_camps"
+                if _top:
+                    run_node.mark_completed({"param_name": str(param_name), "stm_commits": int(raw["stm_commits"])})
+                return raw
+
+        t0 = time.perf_counter()
+        res_py = [
+            g.run_camps(
+                method=method,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=compute_variance,
+                compute_magic=compute_magic,
+                compute_spin_corr=compute_spin_corr,
+                seed=int(seed) + 37 * idx,
+                use_cpp=False,
+            )
+            for idx, g in enumerate(graphs)
+        ]
+        return {
+            "param_name": str(param_name),
+            "values": np.asarray(vals, dtype=np.float64),
+            "results": res_py,
+            "energies": np.array([r["energy"] for r in res_py], dtype=np.float64),
+            "energies_per_spin": np.array([r["energy_per_spin"] for r in res_py], dtype=np.float64),
+            "half_cut_entropies": np.array([r["half_cut_entropy"] for r in res_py], dtype=np.float64),
+            "stm_commits": 0,
+            "coop_improvements": 0,
+            "backend": "python_spin_graph_camps",
+            "wall_time_s": time.perf_counter() - t0,
+        }
 
     def to_pauli_hamiltonian(self) -> PauliSumTable:
         """Compiles `H` into a deduplicated `PauliSumTable` (`S^a = sigma^a / 2`)."""
@@ -1146,26 +1381,39 @@ class FermionGraphModel:
             else [str(x) for x in orbital_labels]
         )
 
-        # Normalize hoppings `(u < v, t_up, t_dn)` where `H_hop = -t * (c_u^dag c_v + c_v^dag c_u)`
-        hop_acc: Dict[Tuple[int, int], Tuple[float, float]] = {}
+        # Normalize hoppings `(u < v, t_up, t_dn)` where `H_hop = -t * c_u^dag c_v - conj(t) * c_v^dag c_u`
+        def _parse_hop_amp(val: Any) -> float | complex:
+            if isinstance(val, (list, tuple)) and len(val) == 2:
+                z = complex(float(val[0]), float(val[1]))
+            else:
+                z = complex(val)
+            return float(z.real) if abs(z.imag) <= 1.0e-15 else z
+
+        hop_acc: Dict[Tuple[int, int], Tuple[float | complex, float | complex]] = {}
         for h_ent in hoppings:
             if isinstance(h_ent, Mapping):
                 u_r, v_r = int(h_ent["u"]), int(h_ent["v"])
-                tu = float(h_ent.get("t_up", h_ent.get("t", 0.0)))
-                td = float(h_ent.get("t_down", h_ent.get("t", tu)))
+                tu = _parse_hop_amp(h_ent.get("t_up", h_ent.get("t", 0.0)))
+                td = _parse_hop_amp(h_ent.get("t_down", h_ent.get("t", tu)))
             else:
                 seq = list(h_ent)
                 u_r, v_r = int(seq[0]), int(seq[1])
-                tu = float(seq[2])
-                td = float(seq[3]) if len(seq) >= 4 else tu
+                tu = _parse_hop_amp(seq[2])
+                td = _parse_hop_amp(seq[3]) if len(seq) >= 4 else tu
             if not (0 <= u_r < n_orb and 0 <= v_r < n_orb):
                 raise ValueError(f"Hopping ({u_r}, {v_r}) out of range [0, {n_orb})")
             if u_r == v_r:
-                eps_vec[u_r] -= tu
+                eps_vec[u_r] -= float(np.real(tu))
                 continue
-            key = (min(u_r, v_r), max(u_r, v_r))
+            if u_r < v_r:
+                key = (u_r, v_r)
+                tu_c, td_c = tu, td
+            else:
+                key = (v_r, u_r)
+                tu_c = float(tu) if isinstance(tu, float) else np.conj(tu)
+                td_c = float(td) if isinstance(td, float) else np.conj(td)
             otu, otd = hop_acc.get(key, (0.0, 0.0))
-            hop_acc[key] = (otu + tu, otd + td)
+            hop_acc[key] = (_parse_hop_amp(otu + tu_c), _parse_hop_amp(otd + td_c))
 
         v_acc: Dict[Tuple[int, int], float] = {}
         for v_ent in density_bonds:
@@ -1209,10 +1457,17 @@ class FermionGraphModel:
                 eps_vec = eps_vec[mps_to_orig]
                 pos = pos[mps_to_orig]
                 orb_lbl = [orb_lbl[int(i)] for i in mps_to_orig]
-                hop_acc = {
-                    (min(int(orig_to_mps[u]), int(orig_to_mps[v])), max(int(orig_to_mps[u]), int(orig_to_mps[v]))): val
-                    for (u, v), val in hop_acc.items()
-                }
+                new_hops: Dict[Tuple[int, int], Tuple[float | complex, float | complex]] = {}
+                for (u, v), (tu_v, td_v) in hop_acc.items():
+                    un, vn = int(orig_to_mps[u]), int(orig_to_mps[v])
+                    if un < vn:
+                        new_hops[(un, vn)] = (tu_v, td_v)
+                    else:
+                        new_hops[(vn, un)] = (
+                            float(tu_v) if isinstance(tu_v, float) else np.conj(tu_v),
+                            float(td_v) if isinstance(td_v, float) else np.conj(td_v),
+                        )
+                hop_acc = new_hops
                 v_acc = {
                     (min(int(orig_to_mps[u]), int(orig_to_mps[v])), max(int(orig_to_mps[u]), int(orig_to_mps[v]))): val
                     for (u, v), val in v_acc.items()
@@ -1245,11 +1500,14 @@ class FermionGraphModel:
         self.onsite_potentials = eps_vec
         self.site_positions = pos
         self.orbital_labels = orb_lbl
-        self.hop_bonds: List[Tuple[int, int, float, float]] = [
+        self.hop_bonds: List[Tuple[int, int, float | complex, float | complex]] = [
             (u, v, tu, td)
             for (u, v), (tu, td) in sorted(hop_acc.items())
             if max(abs(tu), abs(td)) > 1.0e-15
         ]
+        self.has_complex_hoppings: bool = any(
+            abs(np.imag(tu)) > 1.0e-15 or abs(np.imag(td)) > 1.0e-15 for _, _, tu, td in self.hop_bonds
+        )
         self.density_bonds: List[Tuple[int, int, float]] = [
             (u, v, vv) for (u, v), vv in sorted(v_acc.items()) if abs(vv) > 1.0e-15
         ]
@@ -1329,15 +1587,31 @@ class FermionGraphModel:
             terms.append((-0.25 * coeff, [(q2, "z")]))
             terms.append((+0.25 * coeff, [(min(q1, q2), "z"), (max(q1, q2), "z")]))
 
+        def _add_complex_hop_pauli(q_u: int, q_v: int, t_amp: float | complex) -> None:
+            nonlocal c0
+            tr = float(np.real(t_amp))
+            ti = float(np.imag(t_amp))
+            if abs(tr) > 1.0e-15:
+                dc, dt = fermion_monomial_hermitian_pauli_terms(
+                    self.P, [(q_u, True), (q_v, False)], coeff=-2.0 * tr
+                )
+                c0 += dc
+                terms.extend(dt)
+            if abs(ti) > 1.0e-15:
+                # -t_im * (i c_u^dag c_v - i c_v^dag c_u): in JW (q_u < q_v),
+                # i c_u^dag c_v - i c_v^dag c_u = 0.5 * Z_{q_u+1} ... Z_{q_v-1} * (Y_{q_u} X_{q_v} - X_{q_u} Y_{q_v})
+                lo, hi = (q_u, q_v) if q_u < q_v else (q_v, q_u)
+                sgn_dir = 1.0 if q_u < q_v else -1.0
+                mid_z = [(q_m, "z") for q_m in range(lo + 1, hi)]
+                w_im = -0.5 * ti * sgn_dir
+                terms.append((+w_im, [(lo, "y"), *mid_z, (hi, "x")]))
+                terms.append((-w_im, [(lo, "x"), *mid_z, (hi, "y")]))
+
         if self.spinful:
             for u, v, tu, td in self.hop_bonds:
                 for s_i, t_amp in ((0, tu), (1, td)):
                     if abs(t_amp) > 1.0e-15:
-                        dc, dt = fermion_monomial_hermitian_pauli_terms(
-                            self.P, [(2 * u + s_i, True), (2 * v + s_i, False)], coeff=-2.0 * t_amp
-                        )
-                        c0 += dc
-                        terms.extend(dt)
+                        _add_complex_hop_pauli(2 * u + s_i, 2 * v + s_i, t_amp)
             for i in range(self.n_orbitals):
                 eu = float(self.onsite_potentials[i]) - 0.5 * self.hz
                 ed = float(self.onsite_potentials[i]) + 0.5 * self.hz
@@ -1383,11 +1657,7 @@ class FermionGraphModel:
         else:
             for u, v, tu, _ in self.hop_bonds:
                 if abs(tu) > 1.0e-15:
-                    dc, dt = fermion_monomial_hermitian_pauli_terms(
-                        self.P, [(u, True), (v, False)], coeff=-2.0 * tu
-                    )
-                    c0 += dc
-                    terms.extend(dt)
+                    _add_complex_hop_pauli(u, v, tu)
             for i in range(self.n_orbitals):
                 ei = float(self.onsite_potentials[i])
                 if abs(ei) > 1.0e-15:
@@ -1661,14 +1931,64 @@ class FermionGraphModel:
 
         return found_e, found_v
 
+    def _to_cpp_fermion_graph_engine(self) -> Any | None:
+        cpp_mod = _get_graph_camps_cpp()
+        if cpp_mod is None or self.P > 256:
+            return None
+        hops_cpp = [(int(u), int(v), complex(tu), complex(td)) for u, v, tu, td in self.hop_bonds]
+        dens_cpp = [(int(u), int(v), float(vv)) for u, v, vv in self.density_bonds]
+        exch_cpp = [(int(u), int(v), float(jv)) for u, v, jv in self.exchange_bonds]
+        pair_cpp = [(int(u), int(v), float(pv)) for u, v, pv in self.pair_hopping_bonds]
+        return cpp_mod.FermionGraphCampsCpp(
+            n_orbitals=int(self.n_orbitals),
+            spinful=bool(self.spinful),
+            hop_bonds=hops_cpp,
+            u_onsite=[float(x) for x in self.U_onsite],
+            onsite_potentials=[float(x) for x in self.onsite_potentials],
+            density_bonds=dens_cpp,
+            exchange_bonds=exch_cpp,
+            pair_hopping_bonds=pair_cpp,
+            hz=float(self.hz),
+            n_up=int(self.n_up),
+            n_down=int(self.n_down),
+            n_elec=int(self.n_elec),
+            orig_to_mps=[int(x) for x in self.orig_to_mps],
+        )
+
     def exact_sector_ed(
         self,
         *,
         compute_gap: bool = True,
         compute_charge_gap: bool = False,
+        compute_pair_corr: bool = False,
         seed: int = 42,
+        use_cpp: bool = False,
     ) -> Dict[str, Any]:
         """Executes canonical BLAS-Kronecker Lanczos ED on the arbitrary fermion graph."""
+        eng = self._to_cpp_fermion_graph_engine() if (bool(use_cpp) and self.n_orbitals <= 62) else None
+        if eng is not None and self.sector_dimension <= self.MAX_SECTOR_ED_DIM:
+            raw = dict(
+                eng.exact_sector_ed(
+                    compute_gap=bool(compute_gap),
+                    compute_charge_gap=bool(compute_charge_gap),
+                    compute_pair_corr=bool(compute_pair_corr),
+                    seed=int(seed),
+                )
+            )
+            for k_arr in ("orbital_occupancies", "orbital_spin_z", "orbital_double_occupancies", "natural_orbital_occupancies"):
+                if k_arr in raw and isinstance(raw[k_arr], np.ndarray):
+                    raw[k_arr] = raw[k_arr].tolist()
+            for k_mat in ("spin_corr_matrix", "pair_onsite_swave_conn_matrix"):
+                if k_mat in raw and isinstance(raw[k_mat], np.ndarray):
+                    raw[k_mat] = raw[k_mat].tolist()
+            raw["mps_bandwidth_stats"] = self.bandwidth_stats
+            raw["backend"] = "cpp20_eigen_kronecker_fermion_graph_lanczos"
+            return raw
+
+        if self.has_complex_hoppings:
+            raise ValueError(
+                "Pure-Python FermionGraphModel.exact_sector_ed requires real hoppings; build equipoise_cpp for complex-gauge Wannier ED."
+            )
         t0 = time.perf_counter()
         k_req = 2 if (compute_gap and self.sector_dimension >= 2) else 1
         evals, evecs, matvec, tabs = self._solve_sector_lanczos(
@@ -1854,25 +2174,72 @@ class FermionGraphModel:
         n_trials: int = 2,
         penalty_weight: float | None = None,
         compute_variance: bool = True,
+        compute_magic: bool = False,
+        compute_pair_corr: bool = False,
         seed: int = 42,
+        use_cpp: bool = False,
     ) -> Dict[str, Any]:
         """Runs 12-coset `Z_2^F` Fermionic CAMPS (`'camps'`), 4-coset `U(1)_N` (`'camps_u1'`), or `'mps'`."""
-        t0 = time.perf_counter()
         m_norm = method.strip().lower()
         if m_norm in ("mps", "fermionic_mps", "dmrg"):
+            cpp_mode = 0
             base_mode = "mps"
             cosets = None
         elif m_norm in ("camps_u1", "fermionic_camps_u1"):
+            cpp_mode = 1
             base_mode = "camps"
             cosets = CL2_U1_NUMBER_CONSERVING_COSETS
         else:
+            cpp_mode = 2
             base_mode = "camps"
             cosets = CL2_PARITY_EVEN_FERMION_COSETS
 
+        eng = self._to_cpp_fermion_graph_engine() if bool(use_cpp) else None
+        if eng is not None:
+            raw = dict(
+                eng.run_camps(
+                    chi_max=int(chi_max),
+                    n_sweeps=int(n_sweeps),
+                    mode=cpp_mode,
+                    penalty_weight=(-1.0 if penalty_weight is None else float(penalty_weight)),
+                    seed=int(seed),
+                    n_trials=int(n_trials),
+                    compute_variance=bool(compute_variance),
+                    compute_magic=bool(compute_magic),
+                    compute_pair_corr=bool(compute_pair_corr),
+                )
+            )
+            for k_arr in ("orbital_occupancies", "orbital_spin_z", "orbital_double_occupancies", "natural_orbital_occupancies"):
+                if k_arr in raw and isinstance(raw[k_arr], np.ndarray):
+                    raw[k_arr] = raw[k_arr].tolist()
+            for k_mat in ("spin_corr_matrix", "pair_onsite_swave_conn_matrix"):
+                if k_mat in raw and isinstance(raw[k_mat], np.ndarray):
+                    raw[k_mat] = raw[k_mat].tolist()
+            raw["mps_bandwidth_stats"] = self.bandwidth_stats
+            raw["backend"] = (
+                "cpp20_eigen_fermion_graph_dmrg"
+                if cpp_mode == 0
+                else ("cpp20_eigen_4coset_u1_fermion_graph_camps" if cpp_mode == 1 else "cpp20_eigen_12coset_fermion_graph_camps")
+            )
+            return raw
+
+        t0 = time.perf_counter()
+
+        pot_span = (
+            float(np.max(self.onsite_potentials) - np.min(self.onsite_potentials))
+            if self.onsite_potentials.size > 0
+            else 0.0
+        )
         max_scale = max(
             1.0,
             float(np.max(np.abs(self.U_onsite))),
+            float(np.max(np.abs(self.onsite_potentials))) if self.onsite_potentials.size > 0 else 0.0,
+            pot_span,
+            abs(float(self.hz)),
             max((max(abs(tu), abs(td)) for _, _, tu, td in self.hop_bonds), default=1.0),
+            max((abs(vv) for _, _, vv in self.density_bonds), default=0.0),
+            max((abs(jv) for _, _, jv in self.exchange_bonds), default=0.0),
+            max((abs(pv) for _, _, pv in self.pair_hopping_bonds), default=0.0),
         )
         lam = float(6.0 * max_scale if penalty_weight is None else penalty_weight)
         adapter = _PenalizedFermionGraphAdapter(self, penalty_weight=lam)
@@ -1915,8 +2282,8 @@ class FermionGraphModel:
         z_tab = PauliSumTable.from_terms(self.P, [(-0.5, [(q, "z")]) for q in range(self.P)])
         n_exp = 0.5 * float(self.P) + _exp_tab(z_tab)
 
-        var_phys = 0.0
-        if compute_variance:
+        var_phys: float | None = None
+        if compute_variance and h_phys.num_terms <= 1600:
             from .jkgamma import build_pauli_table_squared
 
             c_sq, h_sq = build_pauli_table_squared(h_phys)
@@ -1929,16 +2296,417 @@ class FermionGraphModel:
             "energy_per_spin": e_phys / float(self.P),
             "penalized_energy": best_e_pen,
             "energy_variance": var_phys,
-            "half_cut_entropy": float(best_rr.get("half_cut_entropy", 0.0)),
-            "max_bond_entropy": float(best_rr.get("max_entropy", 0.0)),
+            "half_cut_entropy": float(best_rr.get("mps_half_cut_entropy", best_rr.get("half_cut_entropy", 0.0))),
+            "max_bond_entropy": float(best_rr.get("mps_max_entropy", best_rr.get("max_entropy", 0.0))),
             "max_bond_dim_used": int(best_rr.get("max_bond_dim_used", chi_max)),
             "disentangle_moves": int(best_rr.get("disentangle_moves", 0)),
             "fermion_parity": f_parity,
             "n_elec_expectation": n_exp,
             "particle_number_variance": max(0.0, (best_e_pen - e_phys) / max(1.0e-12, lam)),
             "mps_bandwidth_stats": self.bandwidth_stats,
+            "backend": (
+                "python_fermion_graph_dmrg"
+                if cpp_mode == 0
+                else ("python_4coset_u1_fermion_graph_camps" if cpp_mode == 1 else "python_12coset_fermion_graph_camps")
+            ),
             "elapsed_s": time.perf_counter() - t0,
         }
+
+    @classmethod
+    def scan_parameter_stm(
+        cls,
+        point_builder: Callable[[float], "FermionGraphModel"],
+        param_name: str,
+        values: Sequence[float],
+        *,
+        method: str = "camps",
+        chi_max: int = 24,
+        n_sweeps: int = 8,
+        n_trials: int = 2,
+        coop_rounds: int = 1,
+        penalty_weight: float | None = None,
+        compute_variance: bool = True,
+        compute_magic: bool = False,
+        compute_pair_corr: bool = False,
+        seed: int = 42,
+        use_cpp: bool = True,
+    ) -> Dict[str, Any]:
+        """Lock-free `kamestm` cooperative multi-point CAMPS / DMRG scan across arbitrary `FermionGraphModel` trajectories."""
+        vals = [float(v) for v in values]
+        graphs = [point_builder(v) for v in vals]
+        m_norm = method.strip().lower()
+        cpp_mode = 0 if m_norm in ("mps", "fermionic_mps", "dmrg") else (1 if m_norm in ("camps_u1", "fermionic_camps_u1") else 2)
+        cpp_mod = _get_graph_camps_cpp() if bool(use_cpp) else None
+        if cpp_mod is not None and all(g.P <= 256 for g in graphs):
+            cpp_models = [g._to_cpp_fermion_graph_engine() for g in graphs]
+            with scoped_solver_run(action="scan_parameter", family="custom_fermion_lattice", solver=f"fermion_graph_{m_norm}_kamestm") as (run_node, _top):
+                raw = dict(
+                    cpp_mod.FermionGraphCampsCpp.scan_models_stm(
+                        param_name=str(param_name),
+                        values=np.asarray(vals, dtype=np.float64),
+                        models=cpp_models,
+                        chi_max=int(chi_max),
+                        n_sweeps=int(n_sweeps),
+                        mode=cpp_mode,
+                        penalty_weight=(-1.0 if penalty_weight is None else float(penalty_weight)),
+                        n_trials=int(n_trials),
+                        coop_rounds=int(coop_rounds),
+                        compute_variance=bool(compute_variance),
+                        compute_magic=bool(compute_magic),
+                        compute_pair_corr=bool(compute_pair_corr),
+                        seed=int(seed),
+                    )
+                )
+                res_list: List[Dict[str, Any]] = []
+                for g_i, r_i in zip(graphs, raw["results"]):
+                    d_i = dict(r_i)
+                    for k_arr in ("orbital_occupancies", "orbital_spin_z", "orbital_double_occupancies", "natural_orbital_occupancies"):
+                        if k_arr in d_i and isinstance(d_i[k_arr], np.ndarray):
+                            d_i[k_arr] = d_i[k_arr].tolist()
+                    for k_mat in ("spin_corr_matrix", "pair_onsite_swave_conn_matrix"):
+                        if k_mat in d_i and isinstance(d_i[k_mat], np.ndarray):
+                            d_i[k_mat] = d_i[k_mat].tolist()
+                    d_i["mps_bandwidth_stats"] = g_i.bandwidth_stats
+                    res_list.append(d_i)
+                raw["results"] = res_list
+                raw["backend"] = "cpp20_kamestm_fermion_graph_camps"
+                if _top:
+                    run_node.mark_completed({"param_name": str(param_name), "stm_commits": int(raw["stm_commits"])})
+                return raw
+
+        t0 = time.perf_counter()
+        res_py = [
+            g.run_camps(
+                method=method,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                penalty_weight=penalty_weight,
+                compute_variance=compute_variance,
+                compute_magic=compute_magic,
+                compute_pair_corr=compute_pair_corr,
+                seed=int(seed) + 37 * idx,
+                use_cpp=False,
+            )
+            for idx, g in enumerate(graphs)
+        ]
+        return {
+            "param_name": str(param_name),
+            "values": np.asarray(vals, dtype=np.float64),
+            "results": res_py,
+            "energies": np.array([r["energy"] for r in res_py], dtype=np.float64),
+            "energies_per_spin": np.array([r["energy_per_spin"] for r in res_py], dtype=np.float64),
+            "half_cut_entropies": np.array([r["half_cut_entropy"] for r in res_py], dtype=np.float64),
+            "stm_commits": 0,
+            "coop_improvements": 0,
+            "backend": "python_fermion_graph_camps",
+            "wall_time_s": time.perf_counter() - t0,
+        }
+
+    @classmethod
+    def from_wannier_cluster(
+        cls,
+        wtb: Any,
+        kernel: Any | None = None,
+        *,
+        shape: Sequence[int] = (2, 2),
+        bc: Sequence[str] | str = "periodic",
+        hubbard_u: float | Sequence[float] | None = None,
+        density: float | None = None,
+        n_up: int | None = None,
+        n_down: int | None = None,
+        n_elec: int | None = None,
+        hz: float = 0.0,
+        shift_fermi: bool = True,
+        optimize_1d_ordering: bool = True,
+        label: str | None = None,
+    ) -> "FermionGraphModel":
+        """
+        Compiles a `(WannierTightBinding, InteractionKernel)` tight-binding and interaction model
+        onto a finite 1D/2D/3D cluster `shape` for C++20 CAMPS / DMRG / Kronecker Sector Lanczos ED.
+        """
+        if bool(getattr(wtb, "spinor", False)):
+            raise ValueError("Spinor Wannier Hamiltonians are not supported by spin-collinear FermionGraphModel.")
+
+        shp_raw = tuple(int(x) for x in shape)
+        if not (1 <= len(shp_raw) <= 3) or any(x < 1 for x in shp_raw):
+            raise ValueError(f"shape must have 1 to 3 positive dimensions, got {shape!r}")
+        dim_in = len(shp_raw)
+        shp3 = shp_raw + (1,) * (3 - dim_in)
+
+        if isinstance(bc, str):
+            p_flag = bc.strip().lower() in ("periodic", "torus", "pbc")
+            bc3 = tuple(("periodic" if p_flag else "open") if ax < dim_in else "open" for ax in range(3))
+        else:
+            bc_seq = [str(b).strip().lower() for b in bc]
+            if len(bc_seq) != dim_in:
+                raise ValueError(f"bc {bc!r} must match len(shape) == {dim_in}")
+            bc3 = tuple(
+                ("periodic" if bc_seq[ax] in ("periodic", "torus", "pbc") else "open") if ax < dim_in else "open"
+                for ax in range(3)
+            )
+
+        r_vecs = np.asarray(wtb.r_vectors, dtype=np.int64).reshape(-1, 3)
+        h_r = np.asarray(wtb.h_r_meV, dtype=np.complex128) / np.asarray(wtb.ndegen, dtype=np.float64)[:, None, None]
+        scale_h = max(float(np.max(np.abs(h_r))), 1.0e-300)
+        for ax in range(dim_in, 3):
+            out_ax = (r_vecs[:, ax] != 0) & (np.max(np.abs(h_r), axis=(1, 2)) > 1.0e-12 * scale_h)
+            if bool(np.any(out_ax)):
+                ax_name = ("x", "y", "z")[ax]
+                raise ValueError(
+                    f"wtb has nonzero R_{ax_name} != 0 hoppings outside {dim_in}D shape={shp_raw!r}; "
+                    f"pass at least a {ax + 1}D shape."
+                )
+
+        # Snake traversal across 3D cells for initial 1D MPS locality before optional RCM refinement
+        cells: List[Tuple[int, int, int]] = []
+        for r0 in range(shp3[0]):
+            r1_it = range(shp3[1]) if (r0 % 2 == 0) else range(shp3[1] - 1, -1, -1)
+            for r1 in r1_it:
+                r2_it = range(shp3[2]) if ((r0 + r1) % 2 == 0) else range(shp3[2] - 1, -1, -1)
+                for r2 in r2_it:
+                    cells.append((r0, r1, r2))
+        cell_map = {c: idx for idx, c in enumerate(cells)}
+        n_cells = len(cells)
+        m_orb = int(wtb.num_wann)
+        n_orb = n_cells * m_orb
+
+        def _shift_cell(c_tup: Tuple[int, int, int], dr: Sequence[int]) -> int | None:
+            tgt: List[int] = []
+            for ax in range(3):
+                d_ax = int(dr[ax]) if ax < len(dr) else 0
+                nr = c_tup[ax] + d_ax
+                if nr < 0 or nr >= shp3[ax]:
+                    if bc3[ax] != "periodic":
+                        return None
+                    nr %= shp3[ax]
+                tgt.append(nr)
+            return cell_map[(tgt[0], tgt[1], tgt[2])]
+
+        # Assemble exact Hermitian 1-body cluster matrix H_1 (accumulating periodic multi-edges cleanly)
+        e_shift = float(getattr(wtb, "fermi_energy_meV", 0.0)) if shift_fermi else 0.0
+        h1 = np.zeros((n_orb, n_orb), dtype=np.complex128)
+        for c_idx, c_tup in enumerate(cells):
+            for r_i in range(r_vecs.shape[0]):
+                rv = r_vecs[r_i]
+                t_cell = _shift_cell(c_tup, (int(rv[0]), int(rv[1]), int(rv[2])))
+                if t_cell is None:
+                    continue
+                blk = h_r[r_i]
+                u0, v0 = c_idx * m_orb, t_cell * m_orb
+                h1[u0 : u0 + m_orb, v0 : v0 + m_orb] += blk
+        h1 = 0.5 * (h1 + h1.conj().T)
+        if e_shift != 0.0:
+            h1 -= e_shift * np.eye(n_orb, dtype=np.complex128)
+
+        onsite_eps = np.real(np.diag(h1)).astype(np.float64)
+        hops_list: List[Tuple[int, int, float | complex]] = []
+        for u in range(n_orb):
+            for v in range(u + 1, n_orb):
+                t_uv = -h1[u, v]
+                if abs(t_uv) > 1.0e-14:
+                    hops_list.append((u, v, float(t_uv.real) if abs(t_uv.imag) <= 1.0e-14 else complex(t_uv)))
+
+        # Extract local Hubbard / Kanamori and inter-site V / J interactions from InteractionKernel
+        if kernel is None and hubbard_u is not None:
+            from .fluctuation_pairing import hubbard_kernel
+
+            kern = hubbard_kernel(wtb.orbital_site_indices, hubbard_u)
+        else:
+            kern = kernel
+
+        u_cell = np.zeros(m_orb, dtype=np.float64)
+        cell_dens_pairs: List[Tuple[int, int, float]] = []
+        cell_exch_pairs: List[Tuple[int, int, float]] = []
+        cell_pair_hops: List[Tuple[int, int, float]] = []
+        intersite_db: List[Tuple[int, int, Tuple[int, ...], float]] = []
+        intersite_eb: List[Tuple[int, int, Tuple[int, ...], float]] = []
+
+        if kern is not None:
+            pb = kern.pairs
+            us_loc = np.asarray(kern.u_spin, dtype=np.complex128)
+            uc_loc = np.asarray(kern.u_charge, dtype=np.complex128)
+            ub_loc = np.asarray(kern.u_bare, dtype=np.complex128)
+            pair_lookup = {(int(pb.first[p]), int(pb.second[p])): p for p in range(pb.size)}
+
+            for a in range(m_orb):
+                pa = pair_lookup.get((a, a))
+                if pa is not None:
+                    u_aa = us_loc[pa, pa]
+                    if abs(u_aa.imag) > 1.0e-10:
+                        raise ValueError(f"Non-Hermitian diagonal Hubbard U on orbital {a}: {u_aa!r}")
+                    u_cell[a] = float(u_aa.real)
+
+            # Audit & extract 2-orbital Kanamori terms (U'_ab, J_H, J_pair) and guard against 3/4-orbital terms
+            for ip in range(pb.size):
+                a1, b1 = int(pb.first[ip]), int(pb.second[ip])
+                for iq in range(pb.size):
+                    c1, d1 = int(pb.first[iq]), int(pb.second[iq])
+                    u_cbad = us_loc[ip, iq]
+                    u_cbda = 0.5 * (uc_loc[ip, iq] + us_loc[ip, iq])
+                    if max(abs(u_cbad), abs(u_cbda)) <= 1.0e-11:
+                        continue
+                    distinct = {a1, b1, c1, d1}
+                    if len(distinct) > 2 or max(abs(u_cbad.imag), abs(u_cbda.imag)) > 1.0e-10:
+                        raise ValueError(
+                            "InteractionKernel contains complex or >=3-orbital off-diagonal Coulomb terms outside "
+                            "the real Hubbard/Kanamori (density + spin-exchange + pair-hopping) Hamiltonian space; "
+                            "rotate to a real Kanamori gauge before building FermionGraphModel."
+                        )
+
+            for a in range(m_orb):
+                for b in range(a + 1, m_orb):
+                    paa = pair_lookup.get((a, a))
+                    pbb = pair_lookup.get((b, b))
+                    pab = pair_lookup.get((a, b))
+                    pba = pair_lookup.get((b, a))
+                    u_prime = 0.0
+                    j_hund = 0.0
+                    j_pair = 0.0
+                    if pbb is not None and paa is not None:
+                        u_prime = float(np.real(0.5 * (uc_loc[pbb, paa] + us_loc[pbb, paa])))
+                        j_hund = float(np.real(us_loc[pbb, paa]))
+                    elif pab is not None:
+                        u_prime = float(np.real(us_loc[pab, pab]))
+                        j_hund = float(np.real(0.5 * (uc_loc[pab, pab] + us_loc[pab, pab])))
+                    if pba is not None and pab is not None:
+                        j_pair = float(np.real(us_loc[pba, pab]))
+                    v_eff = u_prime - 0.5 * j_hund
+                    j_spin_eff = -2.0 * j_hund
+                    if abs(v_eff) > 1.0e-14:
+                        cell_dens_pairs.append((a, b, v_eff))
+                    if abs(j_spin_eff) > 1.0e-14:
+                        cell_exch_pairs.append((a, b, j_spin_eff))
+                    if abs(j_pair) > 1.0e-14:
+                        cell_pair_hops.append((a, b, j_pair))
+
+            # Verify that the extracted real Hubbard/Kanamori parameters reproduce (u_spin, u_charge, u_bare) identically
+            u4_rec = np.zeros((m_orb, m_orb, m_orb, m_orb), dtype=np.complex128)
+            for a in range(m_orb):
+                u4_rec[a, a, a, a] = u_cell[a]
+            v_map = {(a, b): vv for a, b, vv in cell_dens_pairs}
+            j_map = {(a, b): jv for a, b, jv in cell_exch_pairs}
+            p_map = {(a, b): pv for a, b, pv in cell_pair_hops}
+            for a in range(m_orb):
+                for b in range(a + 1, m_orb):
+                    jh_ab = -0.5 * j_map.get((a, b), 0.0)
+                    up_ab = v_map.get((a, b), 0.0) + 0.5 * jh_ab
+                    jp_ab = p_map.get((a, b), 0.0)
+                    u4_rec[a, b, a, b] = up_ab
+                    u4_rec[b, a, b, a] = up_ab
+                    u4_rec[a, b, b, a] = jh_ab
+                    u4_rec[b, a, a, b] = jh_ab
+                    u4_rec[a, a, b, b] = jp_ab
+                    u4_rec[b, b, a, a] = jp_ab
+            us_rec = np.zeros_like(us_loc)
+            uc_rec = np.zeros_like(uc_loc)
+            ub_rec = np.zeros_like(ub_loc)
+            for ip in range(pb.size):
+                a1, b1 = int(pb.first[ip]), int(pb.second[ip])
+                for iq in range(pb.size):
+                    c1, d1 = int(pb.first[iq]), int(pb.second[iq])
+                    us_rec[ip, iq] = u4_rec[c1, b1, a1, d1]
+                    uc_rec[ip, iq] = 2.0 * u4_rec[c1, b1, d1, a1] - u4_rec[c1, b1, a1, d1]
+                    ub_rec[ip, iq] = u4_rec[b1, c1, a1, d1]
+            kern_scale = max(
+                1.0,
+                float(np.max(np.abs(us_loc))) if us_loc.size else 0.0,
+                float(np.max(np.abs(uc_loc))) if uc_loc.size else 0.0,
+                float(np.max(np.abs(ub_loc))) if ub_loc.size else 0.0,
+            )
+            rec_err = max(
+                float(np.max(np.abs(us_rec - us_loc))) if us_loc.size else 0.0,
+                float(np.max(np.abs(uc_rec - uc_loc))) if uc_loc.size else 0.0,
+                float(np.max(np.abs(ub_rec - ub_loc))) if ub_loc.size else 0.0,
+            )
+            if rec_err > 1.0e-10 * kern_scale:
+                raise ValueError(
+                    "InteractionKernel contains local four-index terms (e.g. correlated hopping or non-Kanamori "
+                    f"asymmetry, max residual {rec_err:.3e}) that cannot be represented in FermionGraphModel without loss."
+                )
+
+            meta = getattr(kern, "metadata", {}) or {}
+            intersite_db = list(meta.get("intersite_density_bonds", ()))
+            intersite_eb = list(meta.get("intersite_exchange_bonds", ()))
+            for _a_b, _b_b, dr_b, val_b in [*intersite_db, *intersite_eb]:
+                if abs(float(val_b)) <= 1.0e-15:
+                    continue
+                for ax in range(dim_in, len(dr_b)):
+                    if int(dr_b[ax]) != 0:
+                        ax_name = ("x", "y", "z")[ax] if ax < 3 else str(ax)
+                        raise ValueError(
+                            f"InteractionKernel has nonzero intersite bond displacement along R_{ax_name} "
+                            f"outside {dim_in}D shape={shp_raw!r}; pass at least a {ax + 1}D shape."
+                        )
+            if getattr(kern, "q_dependent", None) is not None and not (intersite_db or intersite_eb):
+                raise ValueError(
+                    "kernel has a custom q_dependent callable without intersite bond metadata; build intersite terms "
+                    "with with_intersite_terms(...) so real-space cluster bonds are recorded."
+                )
+
+        u_vec = np.tile(u_cell, n_cells)
+        dens_bonds: List[Tuple[int, int, float]] = []
+        exch_bonds: List[Tuple[int, int, float]] = []
+        pair_bonds: List[Tuple[int, int, float]] = []
+        for c_idx in range(n_cells):
+            base = c_idx * m_orb
+            for a, b, vv in cell_dens_pairs:
+                dens_bonds.append((base + a, base + b, vv))
+            for a, b, jv in cell_exch_pairs:
+                exch_bonds.append((base + a, base + b, jv))
+            for a, b, pv in cell_pair_hops:
+                pair_bonds.append((base + a, base + b, pv))
+
+        for c_idx, c_tup in enumerate(cells):
+            for a, b, dr, vv in intersite_db:
+                t_cell = _shift_cell(c_tup, dr)
+                if t_cell is not None:
+                    u_g, v_g = c_idx * m_orb + int(a), t_cell * m_orb + int(b)
+                    if u_g != v_g:
+                        dens_bonds.append((u_g, v_g, float(vv)))
+            for a, b, dr, jv in intersite_eb:
+                t_cell = _shift_cell(c_tup, dr)
+                if t_cell is not None:
+                    u_g, v_g = c_idx * m_orb + int(a), t_cell * m_orb + int(b)
+                    if u_g != v_g:
+                        exch_bonds.append((u_g, v_g, float(jv)))
+
+        if n_up is None and n_down is None and n_elec is None and density is not None:
+            n_tot_f = float(density) * float(n_cells)
+            if abs(n_tot_f - round(n_tot_f)) > 1.0e-6:
+                raise ValueError(
+                    f"density={density:g} * n_cells={n_cells} = {n_tot_f:g} is not an integer electron count on shape={shp_raw}."
+                )
+            n_elec = int(round(n_tot_f))
+
+        pos_list: List[List[float]] = []
+        lbl_list: List[str] = []
+        base_lbls = [str(s) for s in wtb.orbital_labels]
+        for c_tup in cells:
+            c_tag = "x".join(str(c_tup[ax]) for ax in range(dim_in))
+            for a in range(m_orb):
+                coord = [float(c_tup[ax]) + 0.08 * float(a) for ax in range(max(2, dim_in))]
+                pos_list.append(coord)
+                lbl_list.append(f"c{c_tag}_{base_lbls[a]}")
+
+        return cls(
+            n_orb,
+            hops_list,
+            spinful=True,
+            U=u_vec,
+            onsite_potentials=onsite_eps,
+            density_bonds=dens_bonds,
+            exchange_bonds=exch_bonds,
+            pair_hopping_bonds=pair_bonds,
+            hz=hz,
+            n_up=n_up,
+            n_down=n_down,
+            n_elec=n_elec,
+            site_positions=np.asarray(pos_list, dtype=np.float64),
+            orbital_labels=lbl_list,
+            optimize_1d_ordering=optimize_1d_ordering,
+            label=(f"wannier_cluster_{'x'.join(str(x) for x in shp_raw)}" if label is None else str(label)),
+        )
 
     # ------------------------------------------------------------------
     # Serialization to SpinModelSpec & Crystal Presets
@@ -1959,7 +2727,12 @@ class FermionGraphModel:
             "site_positions": self.site_positions.tolist(),
             "cluster_preset": self.label,
             "custom_hoppings": [
-                {"u": int(u), "v": int(v), "t_up": float(tu), "t_down": float(td)}
+                {
+                    "u": int(u),
+                    "v": int(v),
+                    "t_up": float(tu) if isinstance(tu, float) else [float(np.real(tu)), float(np.imag(tu))],
+                    "t_down": float(td) if isinstance(td, float) else [float(np.real(td)), float(np.imag(td))],
+                }
                 for u, v, tu, td in self.hop_bonds
             ],
             "custom_bonds": [

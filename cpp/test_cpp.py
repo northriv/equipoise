@@ -1307,6 +1307,278 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertTrue(np.allclose(r_stm["energy_per_spin_K"], r_sync["energy_per_spin_K"], atol=1.0e-14))
         self.assertTrue(np.allclose(r_stm["energy_per_spin_K"], r_py["energy_per_spin_K"], atol=1.0e-13))
 
+    def test_cpp20_flex_multiorbital_3d_diis_gap_and_kamestm_scan_parity(self) -> None:
+        import equipoise as eq
+        from equipoise import fluctuation_flex as ff
+        from equipoise import fluctuation_flex_gap as fg
+        from equipoise import fluctuation_pairing as fp
+        from equipoise.abinitio import rotate_four_index_coulomb_tensor
+
+        # 1. 2D 2-orbital complex-gauge site + inter-site V(q) on non-power-of-2 mesh (nk=6, n_freq=24 -> nt=48 Bluestein)
+        blocks_2d = {
+            (0, 0, 0): [[0.3, 0.15], [0.15, -0.4]],
+            (1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]],
+            (-1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]],
+            (0, 1, 0): [[-0.8, -0.2], [-0.2, -0.5]],
+            (0, -1, 0): [[-0.8, -0.2], [-0.2, -0.5]],
+        }
+        keys_2d = sorted(blocks_2d)
+        wtb_base = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys_2d, dtype=np.int64),
+            ndegen=np.ones(len(keys_2d), dtype=np.int64),
+            h_r_meV=np.array([blocks_2d[k] for k in keys_2d], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+        th = 0.37
+        rot = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ np.diag([1.0, np.exp(0.6j)])
+        wtb_2d = wtb_base.apply_local_orbital_gauge({0: rot})
+        t4_rot = rotate_four_index_coulomb_tensor(eq.build_kanamori_four_index_tensor(2, 1.4, 0.22), rot)
+        kern_2d = fp.with_intersite_terms(
+            fp.local_interaction_kernel([0, 0], {0: t4_rot}),
+            density_bonds=[(0, 0, (1, 0), 0.12), (1, 1, (0, 1), 0.08)],
+        )
+
+        r_cpp = ff.run_flex(wtb_2d, kern_2d, kT=0.25, density=1.6, nk=6, n_freq=24, tol=1.0e-9, use_cpp=True)
+        r_py = ff.run_flex(wtb_2d, kern_2d, kT=0.25, density=1.6, nk=6, n_freq=24, tol=1.0e-9, use_cpp=False)
+        self.assertEqual(r_cpp.backend_used, "cpp20_kamestm")
+        self.assertEqual(r_py.backend_used, "python")
+        self.assertEqual(r_cpp.iterations, r_py.iterations)
+        self.assertAlmostEqual(r_cpp.mu, r_py.mu, places=11)
+        self.assertAlmostEqual(r_cpp.alpha_spin, r_py.alpha_spin, places=11)
+        self.assertAlmostEqual(r_cpp.alpha_charge, r_py.alpha_charge, places=11)
+        self.assertTrue(np.allclose(r_cpp.sigma, r_py.sigma, atol=1.0e-10))
+        self.assertTrue(np.allclose(r_cpp.green, r_py.green, atol=1.0e-10))
+        self.assertTrue(np.allclose(r_cpp.x0, r_py.x0, atol=1.0e-10))
+        self.assertTrue(np.allclose(r_cpp.x0_jump, r_py.x0_jump, atol=1.0e-11))
+        aud_cpp = ff.audit_flex(r_cpp)
+        self.assertTrue(aud_cpp["passed"], aud_cpp)
+        self.assertLess(aud_cpp["matsubara_symmetry_error_at_cutoff"], 1.0e-10)
+
+        for ch, vert in (("singlet", "dynamic"), ("triplet", "dynamic"), ("singlet", "static")):
+            g_cpp = fg.solve_flex_gap(r_cpp, channel=ch, vertex=vert, n_eig=3, tol=1.0e-9, use_cpp=True)
+            g_py = fg.solve_flex_gap(r_py, channel=ch, vertex=vert, n_eig=3, tol=1.0e-9, use_cpp=False)
+            self.assertEqual(g_cpp.backend_used, "cpp20_kamestm")
+            self.assertEqual(g_py.backend_used, "python")
+            self.assertTrue(g_cpp.converged)
+            self.assertTrue(np.allclose(g_cpp.eigenvalues, g_py.eigenvalues, atol=1.0e-9))
+            self.assertTrue(np.allclose(g_cpp.frequency_parity, g_py.frequency_parity, atol=1.0e-8))
+
+        # 2. Genuine 3D kz-dispersive 2-sublattice lattice (nk=(4, 4, 3)) + DIIS acceleration
+        blocks_3d = {
+            (0, 0, 0): [[0.2, -0.45], [-0.45, -0.1]],
+            (1, 0, 0): [[-0.9, 0.0], [0.0, -0.7]],
+            (-1, 0, 0): [[-0.9, 0.0], [0.0, -0.7]],
+            (0, 1, 0): [[-0.9, 0.0], [0.0, -0.7]],
+            (0, -1, 0): [[-0.9, 0.0], [0.0, -0.7]],
+            (0, 0, 1): [[-0.35, -0.15], [-0.15, -0.25]],
+            (0, 0, -1): [[-0.35, -0.15], [-0.15, -0.25]],
+        }
+        keys_3d = sorted(blocks_3d)
+        wtb_3d = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys_3d, dtype=np.int64),
+            ndegen=np.ones(len(keys_3d), dtype=np.int64),
+            h_r_meV=np.array([blocks_3d[k] for k in keys_3d], dtype=np.complex128),
+            orbital_site_indices=[0, 1],
+            orbital_labels=["s0", "s1"],
+        )
+        kern_3d = fp.hubbard_kernel([0, 1], [1.8, 1.5])
+        r3_cpp = ff.run_flex(wtb_3d, kern_3d, kT=0.25, density=1.75, nk=(4, 4, 3), n_freq=20, tol=1.0e-8, use_cpp=True)
+        r3_py = ff.run_flex(wtb_3d, kern_3d, kT=0.25, density=1.75, nk=(4, 4, 3), n_freq=20, tol=1.0e-8, use_cpp=False)
+        r3_diis = ff.run_flex(wtb_3d, kern_3d, kT=0.25, density=1.75, nk=(4, 4, 3), n_freq=20, tol=1.0e-8, diis_history=5, use_cpp=True)
+        self.assertTrue(np.allclose(r3_cpp.sigma, r3_py.sigma, atol=1.0e-10))
+        self.assertAlmostEqual(r3_diis.mu, r3_cpp.mu, places=7)
+        self.assertAlmostEqual(r3_diis.alpha_spin, r3_cpp.alpha_spin, places=7)
+        self.assertTrue(ff.audit_flex(r3_diis)["passed"])
+        g3_cpp = fg.solve_flex_gap(r3_cpp, n_eig=2, tol=1.0e-8, use_cpp=True)
+        g3_py = fg.solve_flex_gap(r3_py, n_eig=2, tol=1.0e-8, use_cpp=False)
+        self.assertTrue(np.allclose(g3_cpp.eigenvalues, g3_py.eigenvalues, atol=1.0e-8))
+
+        # 3. Lock-free kamestm cooperative multi-point cooling scan with live dynamic gap eigenvalues
+        t_scan = [0.35, 0.28, 0.22, 0.18]
+        sc_cpp = ff.scan_flex_parameter_stm(
+            wtb_base,
+            fp.kanamori_kernel([0, 0], 1.3, 0.2),
+            "kT",
+            t_scan,
+            density=1.6,
+            nk=6,
+            n_freq=20,
+            tol=1.0e-7,
+            diis_history=5,
+            coop_rounds=1,
+            solve_gap=True,
+            gap_n_eig=2,
+            gap_tol=1.0e-7,
+            use_cpp=True,
+        )
+        sc_py = ff.scan_flex_parameter_stm(
+            wtb_base,
+            fp.kanamori_kernel([0, 0], 1.3, 0.2),
+            "kT",
+            t_scan,
+            density=1.6,
+            nk=6,
+            n_freq=20,
+            tol=1.0e-7,
+            diis_history=5,
+            coop_rounds=1,
+            solve_gap=True,
+            gap_n_eig=2,
+            gap_tol=1.0e-7,
+            use_cpp=False,
+        )
+        self.assertEqual(sc_cpp["backend"], "cpp20_kamestm")
+        self.assertGreaterEqual(sc_cpp["stm_commits"], len(t_scan))
+        for p_c, p_p in zip(sc_cpp["points"], sc_py["points"]):
+            self.assertTrue(p_c["converged"])
+            self.assertTrue(p_c["gap_converged"])
+            self.assertAlmostEqual(float(p_c["mu"]), float(p_p["mu"]), places=6)
+            self.assertAlmostEqual(float(p_c["alpha_spin"]), float(p_p["alpha_spin"]), places=6)
+            self.assertTrue(np.allclose(p_c["gap_eigenvalues"], p_p["gap_eigenvalues"], atol=1.0e-5))
+
+    def test_cpp20_lattice_graph_camps_ed_wannier_cluster_and_kamestm_parity(self):
+        import equipoise as eq
+        from equipoise import fluctuation_pairing as fp
+
+        # 1. Arbitrary frustrated spin graph: Maple-Leaf exact dimer phase + Breathing Kagome with DM & transverse Bx
+        ml = eq.CrystalSpinGraph.maple_leaf_2d(1, 1, J_dimer=2.0, J_tri=0.4, J_hex=0.4, optimize_1d_ordering=True)
+        r_ml = ml.run_camps(method="camps", chi_max=16, n_sweeps=6, n_trials=2, compute_spin_corr=True, use_cpp=True)
+        self.assertEqual(r_ml["backend"], "cpp20_eigen_20coset_spin_graph_camps")
+        self.assertAlmostEqual(r_ml["energy_per_spin"], -0.375 * 2.0, places=6)
+        self.assertLess(r_ml["energy_variance"], 1.0e-8)
+
+        bk = eq.CrystalSpinGraph.breathing_kagome_2d(
+            1, 2, J_up=1.0, J_down=0.45, Dm_z=0.18, B_field=(0.25, 0.0, 0.35), bc_x="open", bc_y="open", optimize_1d_ordering=True
+        )
+        ed_bk = eq.run_experiment(bk.to_spec(), solver="ed")
+        ca_bk = bk.run_camps(method="camps", chi_max=28, n_sweeps=8, n_trials=2, compute_magic=True, use_cpp=True)
+        self.assertAlmostEqual(ca_bk["energy"], ed_bk["observables"]["energy"], places=6)
+        self.assertTrue(np.isfinite(ca_bk["magic_m2"]))
+
+        bx_vals = [0.0, 0.25, 0.5, 0.75]
+        sc_spin = eq.scan_parameter(bk.to_spec(), "Bx", bx_vals, solvers=("camps",), chi_max=20, n_sweeps=6, n_trials=2, use_cpp=True)
+        self.assertEqual(sc_spin["points"][0]["runs"]["camps"]["certificate"]["backend_used"], "cpp20_kamestm_spin_graph_camps")
+        self.assertGreaterEqual(sc_spin["points"][0]["runs"]["camps"]["certificate"]["stm_commits"], len(bx_vals))
+
+        # 2. Multi-orbital Kanamori & RCM-reordered Kagome Hubbard: C++20 Kronecker ED vs Python ED + C++20 12-coset CAMPS
+        fg_kag = eq.FermionGraphModel.kagome_hubbard(1, 2, t=1.0, U=4.0, V=0.3, n_up=3, n_down=3, bc_x="open", bc_y="open", optimize_1d_ordering=True)
+        ed_cpp = fg_kag.exact_sector_ed(compute_gap=True, compute_charge_gap=True, compute_pair_corr=True, use_cpp=True)
+        ed_py = fg_kag.exact_sector_ed(compute_gap=True, compute_charge_gap=True, use_cpp=False)
+        self.assertEqual(ed_cpp["backend"], "cpp20_eigen_kronecker_fermion_graph_lanczos")
+        self.assertAlmostEqual(ed_cpp["energy"], ed_py["energy"], places=11)
+        self.assertAlmostEqual(ed_cpp["gap"], ed_py["gap"], places=10)
+        self.assertAlmostEqual(ed_cpp["spin_gap"], ed_py["spin_gap"], places=10)
+        self.assertAlmostEqual(ed_cpp["mott_charge_gap"], ed_py["mott_charge_gap"], places=10)
+        self.assertAlmostEqual(ed_cpp["total_spin_s2"], ed_py["total_spin_s2"], places=10)
+        self.assertTrue(np.allclose(ed_cpp["orbital_occupancies"], ed_py["orbital_occupancies"], atol=1.0e-10))
+        self.assertTrue(np.allclose(ed_cpp["natural_orbital_occupancies"], ed_py["natural_orbital_occupancies"], atol=1.0e-10))
+
+        # Non-interacting Wick-subtracted s-wave pair correlation matrix must vanish identically
+        fg_free = eq.FermionGraphModel.kagome_hubbard(1, 2, t=1.0, U=0.0, V=0.0, n_up=2, n_down=2, bc_x="open", bc_y="open")
+        ed_free = fg_free.exact_sector_ed(compute_gap=False, compute_pair_corr=True, use_cpp=True)
+        self.assertLess(np.max(np.abs(ed_free["pair_onsite_swave_conn_matrix"])), 1.0e-12)
+
+        # 3. WannierTightBinding + InteractionKernel -> FermionGraphModel.from_wannier_cluster bridge (Kanamori & Complex Hopping)
+        phi = 0.32
+        ep = complex(np.cos(phi), np.sin(phi))
+        blocks_kan = {
+            (0, 0, 0): [[0.0, 0.0], [0.0, 0.25]],
+            (1, 0, 0): [[-1.0 * ep, -0.2], [-0.2, -0.5 * np.conj(ep)]],
+            (-1, 0, 0): [[-1.0 * np.conj(ep), -0.2], [-0.2, -0.5 * ep]],
+        }
+        r_keys = sorted(blocks_kan)
+        wtb_kan = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(r_keys, dtype=np.int64),
+            ndegen=np.ones(len(r_keys), dtype=np.int64),
+            h_r_meV=np.array([blocks_kan[k] for k in r_keys], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["eg1", "eg2"],
+        )
+        kern_kan = fp.with_intersite_terms(
+            fp.kanamori_kernel([0, 0], 4.2, 0.45),
+            exchange_bonds=[(0, 0, (1, 0), 0.3)],
+            density_bonds=[(1, 1, (1, 0), 0.2)],
+            exchange_origin="independent_exchange",
+        )
+        fg_w = eq.FermionGraphModel.from_wannier_cluster(wtb_kan, kern_kan, shape=(2,), bc="open", density=2.0)
+        self.assertTrue(fg_w.has_complex_hoppings)
+        ed_w = fg_w.exact_sector_ed(compute_gap=True, compute_pair_corr=True, use_cpp=True)
+        ca_w = fg_w.run_camps(method="camps", chi_max=32, n_sweeps=8, n_trials=2, compute_pair_corr=True, use_cpp=True)
+        self.assertEqual(ca_w["backend"], "cpp20_eigen_12coset_fermion_graph_camps")
+        self.assertAlmostEqual(ca_w["energy"], ed_w["energy"], places=5)
+        self.assertTrue(np.allclose(ca_w["spin_corr_matrix"], ed_w["spin_corr_matrix"], atol=1.0e-3))
+
+        # 4. kamestm cooperative multi-point interaction scan on custom_fermion_lattice
+        fg_kan2 = eq.FermionGraphModel.two_orbital_chain_or_ladder(
+            n_cells=2, t_a=1.0, t_b=0.5, t_ab=0.2, U_a=4.0, U_b=4.0, U_interorb=None, kanamori_J_H=0.4, delta_cf=0.2, n_up=2, n_down=2
+        )
+        u_vals = [1.0, 2.5, 4.0, 5.5]
+        sc_fg = eq.scan_parameter(fg_kan2.to_spec(), "U", u_vals, solvers=("camps",), chi_max=28, n_sweeps=7, n_trials=2, use_cpp=True)
+        self.assertEqual(sc_fg["points"][0]["runs"]["camps"]["certificate"]["backend_used"], "cpp20_kamestm_fermion_graph_camps")
+        self.assertGreaterEqual(sc_fg["points"][0]["runs"]["camps"]["certificate"]["stm_commits"], len(u_vals))
+        for u_v, pt in zip(u_vals, sc_fg["points"]):
+            ref_ed = eq.run_experiment(fg_kan2.to_spec().with_param("U", u_v), solver="ed", use_cpp=True)
+            self.assertAlmostEqual(pt["runs"]["camps"]["observables"]["energy"], ref_ed["observables"]["energy"], places=5)
+
+        # 5. Thread cap, uncomputed variance None, large onsite potential sector lock, degenerate ED gap, and worker exception safety
+        import equipoise_cpp as _ecpp
+        from equipoise import fluctuation_flex as ff
+
+        _ecpp.set_max_threads(1)
+        try:
+            self.assertEqual(int(_ecpp.get_effective_threads()), 1)
+            no_var = fg_kan2.run_camps(method="camps", chi_max=16, n_sweeps=4, n_trials=1, compute_variance=False, use_cpp=True)
+            self.assertIsNone(no_var["energy_variance"])
+
+            # Large crystal-field splitting (Delta eps = 24) with small U = 0.2 must stay locked in (n_up=2, n_down=2)
+            fg_cf = eq.FermionGraphModel(
+                4,
+                [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)],
+                U=0.2,
+                onsite_potentials=[-12.0, -12.0, 12.0, 12.0],
+                n_up=2,
+                n_down=2,
+            )
+            ed_cf = fg_cf.exact_sector_ed(compute_gap=False, use_cpp=True)
+            ca_cf = fg_cf.run_camps(method="camps", chi_max=20, n_sweeps=6, n_trials=2, use_cpp=True)
+            self.assertAlmostEqual(ca_cf["n_elec_expectation"], 4.0, places=5)
+            self.assertAlmostEqual(ca_cf["energy"], ed_cf["energy"], places=5)
+
+            # Degenerate ground state on dim > 64 sector (8 orbitals, 4 decoupled identical dimers at 1/4 filling: (2, 2), dim = 28^2 = 784)
+            fg_deg = eq.FermionGraphModel(
+                8,
+                [(0, 1, 1.0), (2, 3, 1.0), (4, 5, 1.0), (6, 7, 1.0)],
+                U=0.0,
+                n_up=2,
+                n_down=1,
+            )
+            ed_deg = fg_deg.exact_sector_ed(compute_gap=True, use_cpp=True)
+            self.assertGreater(ed_deg["sector_dimension"], 64)
+            self.assertAlmostEqual(ed_deg["gap"], 0.0, places=9)
+
+            # Invalid kT <= 0 in scan_flex_parameter_stm and invalid gap_vertex inside C++ worker threads must raise ValueError cleanly (never std::terminate)
+            with self.assertRaises(ValueError):
+                ff.scan_flex_parameter_stm(wtb_kan, fp.kanamori_kernel([0, 0], 1.0, 0.1), "kT", [0.2, 0.0], density=1.5, nk=4, n_freq=8, use_cpp=True)
+        finally:
+            _ecpp.set_max_threads(0)
+        with self.assertRaises(ValueError):
+            ff.scan_flex_parameter_stm(
+                wtb_kan,
+                fp.kanamori_kernel([0, 0], 0.8, 0.1),
+                "kT",
+                [0.35, 0.28],
+                density=1.5,
+                nk=4,
+                n_freq=8,
+                solve_gap=True,
+                gap_vertex="invalid_vertex_mode",
+                use_cpp=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

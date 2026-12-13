@@ -17,11 +17,13 @@
 #include "camps_eigen.hpp"
 #include "clifford_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
+#include "flex_eigen.hpp"
 #include "impurity_eigen.hpp"
 #include "jkgamma_eigen.hpp"
 #include "kame_concurrency.hpp"
 #include "kitaev_eigen.hpp"
 #include "kondo_eigen.hpp"
+#include "lattice_graph_camps_eigen.hpp"
 #include "multilayer_hubbard_eigen.hpp"
 #include "plateaus_eigen.hpp"
 #include "spin1_eigen.hpp"
@@ -3751,4 +3753,997 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("record_low_t_corr") = true,
         py::arg("master_seed") = 42ULL
     );
+
+    // -----------------------------------------------------------------------
+    // 15. Multi-Orbital 2D/3D Self-Consistent FLEX, Dynamic Gap & kamestm Scan
+    // -----------------------------------------------------------------------
+    auto copy_py_c128_flat = [](const py::handle& h, std::size_t expected, const char* label) {
+        py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(h);
+        if (static_cast<std::size_t>(arr.size()) != expected) {
+            throw std::invalid_argument(
+                std::string(label) + " size mismatch: got " + std::to_string(arr.size()) +
+                ", expected " + std::to_string(expected)
+            );
+        }
+        std::vector<std::complex<double>> out(expected);
+        if (expected > 0) {
+            std::memcpy(out.data(), arr.data(), expected * sizeof(std::complex<double>));
+        }
+        return out;
+    };
+
+    auto parse_flex_model_py = [&](std::tuple<int, int, int> nk_tup,
+                                   int num_orb,
+                                   int n_freq,
+                                   double kT,
+                                   double density,
+                                   const std::vector<int>& pair_first,
+                                   const std::vector<int>& pair_second,
+                                   const py::handle& h_k_py,
+                                   const py::handle& u_spin_local_py,
+                                   const py::handle& u_charge_local_py,
+                                   const py::handle& u_bare_local_py,
+                                   const py::object& u_spin_q_py,
+                                   const py::object& u_charge_q_py) {
+        equipoise::FlexModelInputCpp mod;
+        mod.n1 = std::get<0>(nk_tup);
+        mod.n2 = std::get<1>(nk_tup);
+        mod.n3 = std::get<2>(nk_tup);
+        if (mod.n1 < 1 || mod.n2 < 1 || mod.n3 < 1) {
+            throw std::invalid_argument("nk dimensions must be >= 1");
+        }
+        mod.num_orb = num_orb;
+        mod.num_pairs = static_cast<int>(pair_first.size());
+        if (mod.num_orb < 1 || mod.num_pairs < 1 || pair_second.size() != pair_first.size()) {
+            throw std::invalid_argument("invalid num_orb or pair_first/pair_second in FlexModelInputCpp");
+        }
+        mod.n_freq = n_freq;
+        mod.kT = kT;
+        mod.density = density;
+        mod.pair_first = pair_first;
+        mod.pair_second = pair_second;
+
+        const std::size_t nk_tot = static_cast<std::size_t>(mod.nk_total());
+        const std::size_t mm = static_cast<std::size_t>(mod.num_orb * mod.num_orb);
+        const std::size_t pp = static_cast<std::size_t>(mod.num_pairs * mod.num_pairs);
+
+        mod.h_k = copy_py_c128_flat(h_k_py, nk_tot * mm, "h_k");
+        mod.u_spin_local = copy_py_c128_flat(u_spin_local_py, pp, "u_spin_local");
+        mod.u_charge_local = copy_py_c128_flat(u_charge_local_py, pp, "u_charge_local");
+        mod.u_bare_local = copy_py_c128_flat(u_bare_local_py, pp, "u_bare_local");
+        if (!u_spin_q_py.is_none() && !u_charge_q_py.is_none()) {
+            mod.u_is_q_dependent = true;
+            mod.u_spin_q = copy_py_c128_flat(u_spin_q_py, nk_tot * pp, "u_spin_q");
+            mod.u_charge_q = copy_py_c128_flat(u_charge_q_py, nk_tot * pp, "u_charge_q");
+        }
+        return mod;
+    };
+
+    m.def(
+        "run_flex_cpp",
+        [=](std::tuple<int, int, int> nk_tup,
+            int num_orb,
+            int n_freq,
+            double kT,
+            double density,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            const py::handle& h_k_py,
+            const py::handle& u_spin_local_py,
+            const py::handle& u_charge_local_py,
+            const py::handle& u_bare_local_py,
+            const py::object& u_spin_q_py,
+            const py::object& u_charge_q_py,
+            double mixing,
+            double tol,
+            int max_iter,
+            const std::vector<double>& ramp,
+            int max_ramp_splits,
+            int diis_history,
+            bool return_full_x0,
+            const py::object& initial_sigma_py,
+            double initial_mu) -> py::dict {
+            auto mod = parse_flex_model_py(
+                nk_tup, num_orb, n_freq, kT, density, pair_first, pair_second,
+                h_k_py, u_spin_local_py, u_charge_local_py, u_bare_local_py, u_spin_q_py, u_charge_q_py
+            );
+            const std::size_t nk_tot = static_cast<std::size_t>(mod.nk_total());
+            const std::size_t mm = static_cast<std::size_t>(mod.num_orb * mod.num_orb);
+            const std::size_t pp = static_cast<std::size_t>(mod.num_pairs * mod.num_pairs);
+            const std::size_t sig_elems = static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * mm;
+
+            std::vector<std::complex<double>> init_sig_vec;
+            equipoise::FlexRunOptionsCpp opts;
+            opts.mixing = mixing;
+            opts.tol = tol;
+            opts.max_iter = max_iter;
+            opts.ramp = ramp;
+            opts.max_ramp_splits = max_ramp_splits;
+            opts.diis_history = diis_history;
+            opts.return_full_x0 = return_full_x0;
+            if (!initial_sigma_py.is_none()) {
+                init_sig_vec = copy_py_c128_flat(initial_sigma_py, sig_elems, "initial_sigma");
+                opts.has_initial_sigma = true;
+                opts.initial_mu = initial_mu;
+                opts.initial_sigma_ptr = init_sig_vec.data();
+            }
+
+            equipoise::FlexRunResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::run_flex_cpp(mod, opts);
+            }
+
+            py::dict out;
+            out["refusal_reason"] = res.refusal_reason;
+            if (!res.refusal_reason.empty()) {
+                out["failed_fraction"] = res.failed_fraction;
+                out["last_converged_fraction"] = res.last_converged_fraction;
+                out["n_splits"] = res.n_splits;
+                out["alpha_spin"] = res.alpha_spin;
+                out["alpha_charge"] = res.alpha_charge;
+                out["elapsed_s"] = res.elapsed_s;
+                return out;
+            }
+
+            py::array_t<std::complex<double>> sig_arr({
+                static_cast<py::ssize_t>(2 * mod.n_freq),
+                static_cast<py::ssize_t>(nk_tot),
+                static_cast<py::ssize_t>(mod.num_orb),
+                static_cast<py::ssize_t>(mod.num_orb),
+            });
+            py::array_t<std::complex<double>> grn_arr({
+                static_cast<py::ssize_t>(2 * mod.n_freq),
+                static_cast<py::ssize_t>(nk_tot),
+                static_cast<py::ssize_t>(mod.num_orb),
+                static_cast<py::ssize_t>(mod.num_orb),
+            });
+            py::array_t<std::complex<double>> jmp_arr({
+                static_cast<py::ssize_t>(nk_tot),
+                static_cast<py::ssize_t>(mod.num_pairs),
+                static_cast<py::ssize_t>(mod.num_pairs),
+            });
+            std::memcpy(sig_arr.mutable_data(), res.sigma.data(), sig_elems * sizeof(std::complex<double>));
+            std::memcpy(grn_arr.mutable_data(), res.green.data(), sig_elems * sizeof(std::complex<double>));
+            std::memcpy(jmp_arr.mutable_data(), res.x0_jump.data(), nk_tot * pp * sizeof(std::complex<double>));
+
+            if (return_full_x0) {
+                const std::size_t x0_elems = static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * pp;
+                py::array_t<std::complex<double>> x0_arr({
+                    static_cast<py::ssize_t>(2 * mod.n_freq),
+                    static_cast<py::ssize_t>(nk_tot),
+                    static_cast<py::ssize_t>(mod.num_pairs),
+                    static_cast<py::ssize_t>(mod.num_pairs),
+                });
+                std::memcpy(x0_arr.mutable_data(), res.x0.data(), x0_elems * sizeof(std::complex<double>));
+                out["x0"] = std::move(x0_arr);
+            } else {
+                out["x0"] = py::none();
+            }
+
+            py::list hist_py;
+            for (const auto& h : res.history) {
+                py::dict hd;
+                hd["fraction"] = h.fraction;
+                hd["iteration"] = h.iteration;
+                hd["residual"] = h.residual;
+                hd["alpha_spin"] = h.alpha_spin;
+                hd["alpha_charge"] = h.alpha_charge;
+                hd["mu"] = h.mu;
+                hist_py.append(std::move(hd));
+            }
+
+            out["mu"] = res.mu;
+            out["mu_noninteracting"] = res.mu_noninteracting;
+            out["alpha_spin"] = res.alpha_spin;
+            out["alpha_charge"] = res.alpha_charge;
+            out["alpha_spin_bare"] = res.alpha_spin_bare;
+            out["orbital_occupations_per_spin"] = res.orbital_occupations_per_spin;
+            out["converged"] = res.converged;
+            out["iterations"] = res.iterations;
+            out["warm_started"] = res.warm_started;
+            out["history"] = std::move(hist_py);
+            out["sigma"] = std::move(sig_arr);
+            out["green"] = std::move(grn_arr);
+            out["x0_jump"] = std::move(jmp_arr);
+            out["elapsed_s"] = res.elapsed_s;
+            out["backend"] = "cpp20_kamestm";
+            return out;
+        },
+        py::arg("nk"),
+        py::arg("num_orb"),
+        py::arg("n_freq"),
+        py::arg("kT"),
+        py::arg("density"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("h_k"),
+        py::arg("u_spin_local"),
+        py::arg("u_charge_local"),
+        py::arg("u_bare_local"),
+        py::arg("u_spin_q") = py::none(),
+        py::arg("u_charge_q") = py::none(),
+        py::arg("mixing") = 0.5,
+        py::arg("tol") = 1.0e-6,
+        py::arg("max_iter") = 200,
+        py::arg("ramp") = std::vector<double>{0.5, 1.0},
+        py::arg("max_ramp_splits") = 40,
+        py::arg("diis_history") = 0,
+        py::arg("return_full_x0") = true,
+        py::arg("initial_sigma") = py::none(),
+        py::arg("initial_mu") = 0.0
+    );
+
+    m.def(
+        "solve_flex_gap_cpp",
+        [=](std::tuple<int, int, int> nk_tup,
+            int num_orb,
+            int n_freq,
+            double kT,
+            double density,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            const py::handle& h_k_py,
+            const py::handle& u_spin_local_py,
+            const py::handle& u_charge_local_py,
+            const py::handle& u_bare_local_py,
+            const py::object& u_spin_q_py,
+            const py::object& u_charge_q_py,
+            const py::handle& green_py,
+            const py::handle& x0_py,
+            const py::handle& x0_jump_py,
+            const std::string& channel,
+            const std::string& vertex,
+            int n_eig,
+            int max_iter,
+            double tol,
+            const py::handle& x0_start_py) -> py::dict {
+            auto mod = parse_flex_model_py(
+                nk_tup, num_orb, n_freq, kT, density, pair_first, pair_second,
+                h_k_py, u_spin_local_py, u_charge_local_py, u_bare_local_py, u_spin_q_py, u_charge_q_py
+            );
+            const std::size_t nk_tot = static_cast<std::size_t>(mod.nk_total());
+            const std::size_t mm = static_cast<std::size_t>(mod.num_orb * mod.num_orb);
+            const std::size_t pp = static_cast<std::size_t>(mod.num_pairs * mod.num_pairs);
+            const std::size_t g_elems = static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * mm;
+            const bool is_dyn = (vertex == "dynamic");
+            const std::size_t packed_elems = nk_tot * mm + (is_dyn ? g_elems : 0);
+
+            auto green_vec = copy_py_c128_flat(green_py, g_elems, "green");
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> x0_arr = py::cast<py::array>(x0_py);
+            const std::size_t x0_sz = static_cast<std::size_t>(x0_arr.size());
+            const std::size_t x0_full_sz = static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * pp;
+            const std::size_t x0_pos_sz = static_cast<std::size_t>(mod.n_freq + 1) * nk_tot * pp;
+            if (x0_sz != x0_full_sz && x0_sz != x0_pos_sz) {
+                throw std::invalid_argument("x0 size must match either 2*n_freq or n_freq+1 frequencies");
+            }
+            std::vector<std::complex<double>> x0_vec(x0_arr.data(), x0_arr.data() + x0_sz);
+            auto jmp_vec = copy_py_c128_flat(x0_jump_py, nk_tot * pp, "x0_jump");
+            auto start_vec = copy_py_c128_flat(x0_start_py, packed_elems, "x0_start");
+
+            equipoise::FlexGapResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::solve_flex_gap_cpp(
+                    mod,
+                    green_vec.data(),
+                    x0_vec.data(),
+                    x0_sz == x0_pos_sz,
+                    jmp_vec.data(),
+                    channel,
+                    vertex,
+                    n_eig,
+                    max_iter,
+                    tol,
+                    start_vec.data()
+                );
+            }
+
+            py::array_t<std::complex<double>> dinf_arr({
+                static_cast<py::ssize_t>(res.n_found),
+                static_cast<py::ssize_t>(nk_tot),
+                static_cast<py::ssize_t>(mod.num_orb),
+                static_cast<py::ssize_t>(mod.num_orb),
+            });
+            std::memcpy(
+                dinf_arr.mutable_data(),
+                res.d_inf.data(),
+                static_cast<std::size_t>(res.n_found) * nk_tot * mm * sizeof(std::complex<double>)
+            );
+
+            py::dict out;
+            out["channel"] = res.channel;
+            out["vertex"] = res.vertex;
+            out["eigenvalues"] = res.eigenvalues;
+            out["eigenvalue_imaginary_parts"] = res.eigenvalue_imaginary_parts;
+            out["residuals"] = res.residuals;
+            out["frequency_parity"] = res.frequency_parity;
+            out["d_inf"] = std::move(dinf_arr);
+            if (is_dyn) {
+                py::array_t<std::complex<double>> ddyn_arr({
+                    static_cast<py::ssize_t>(res.n_found),
+                    static_cast<py::ssize_t>(2 * mod.n_freq),
+                    static_cast<py::ssize_t>(nk_tot),
+                    static_cast<py::ssize_t>(mod.num_orb),
+                    static_cast<py::ssize_t>(mod.num_orb),
+                });
+                std::memcpy(
+                    ddyn_arr.mutable_data(),
+                    res.d_dyn.data(),
+                    static_cast<std::size_t>(res.n_found) * g_elems * sizeof(std::complex<double>)
+                );
+                out["d_dyn"] = std::move(ddyn_arr);
+            } else {
+                out["d_dyn"] = py::none();
+            }
+            out["iterations"] = res.iterations;
+            out["converged"] = res.converged;
+            out["elapsed_s"] = res.elapsed_s;
+            out["backend"] = "cpp20_kamestm";
+            return out;
+        },
+        py::arg("nk"),
+        py::arg("num_orb"),
+        py::arg("n_freq"),
+        py::arg("kT"),
+        py::arg("density"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("h_k"),
+        py::arg("u_spin_local"),
+        py::arg("u_charge_local"),
+        py::arg("u_bare_local"),
+        py::arg("u_spin_q"),
+        py::arg("u_charge_q"),
+        py::arg("green"),
+        py::arg("x0"),
+        py::arg("x0_jump"),
+        py::arg("channel") = "singlet",
+        py::arg("vertex") = "dynamic",
+        py::arg("n_eig") = 4,
+        py::arg("max_iter") = 80,
+        py::arg("tol") = 1.0e-6,
+        py::arg("x0_start") = py::none()
+    );
+
+    m.def(
+        "scan_flex_parameter_stm_cpp",
+        [=](const std::string& param_name,
+            const std::vector<double>& param_values,
+            const py::sequence& point_dicts,
+            double mixing,
+            double tol,
+            int max_iter,
+            const std::vector<double>& ramp,
+            int max_ramp_splits,
+            int diis_history,
+            int coop_rounds,
+            bool solve_gap,
+            const std::string& gap_channel,
+            const std::string& gap_vertex,
+            int gap_n_eig,
+            int gap_max_iter,
+            double gap_tol,
+            const py::sequence& gap_starts_seq,
+            int max_concurrent_points) -> py::dict {
+            const std::size_t n_pts = py::len(point_dicts);
+            std::vector<equipoise::FlexModelInputCpp> models;
+            models.reserve(n_pts);
+            for (auto item : point_dicts) {
+                py::dict d = py::cast<py::dict>(item);
+                models.push_back(parse_flex_model_py(
+                    py::cast<std::tuple<int, int, int>>(d["nk"]),
+                    py::cast<int>(d["num_orb"]),
+                    py::cast<int>(d["n_freq"]),
+                    py::cast<double>(d["kT"]),
+                    py::cast<double>(d["density"]),
+                    py::cast<std::vector<int>>(d["pair_first"]),
+                    py::cast<std::vector<int>>(d["pair_second"]),
+                    d["h_k"],
+                    d["u_spin_local"],
+                    d["u_charge_local"],
+                    d["u_bare_local"],
+                    d.contains("u_spin_q") ? py::cast<py::object>(d["u_spin_q"]) : py::none(),
+                    d.contains("u_charge_q") ? py::cast<py::object>(d["u_charge_q"]) : py::none()
+                ));
+            }
+            std::vector<std::vector<std::complex<double>>> gap_starts;
+            if (solve_gap) {
+                gap_starts.reserve(py::len(gap_starts_seq));
+                for (std::size_t i = 0; i < py::len(gap_starts_seq); ++i) {
+                    const auto& mod = models[i];
+                    const std::size_t nk_tot = static_cast<std::size_t>(mod.nk_total());
+                    const std::size_t mm = static_cast<std::size_t>(mod.num_orb * mod.num_orb);
+                    const std::size_t packed =
+                        nk_tot * mm + ((gap_vertex == "dynamic") ? (static_cast<std::size_t>(2 * mod.n_freq) * nk_tot * mm) : 0);
+                    gap_starts.push_back(copy_py_c128_flat(gap_starts_seq[i], packed, "gap_start"));
+                }
+            }
+
+            equipoise::FlexRunOptionsCpp opts;
+            opts.mixing = mixing;
+            opts.tol = tol;
+            opts.max_iter = max_iter;
+            opts.ramp = ramp;
+            opts.max_ramp_splits = max_ramp_splits;
+            opts.diis_history = diis_history;
+            opts.return_full_x0 = false;
+
+            equipoise::FlexScanStmResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::scan_flex_parameter_stm_cpp(
+                    param_name,
+                    param_values,
+                    models,
+                    opts,
+                    coop_rounds,
+                    solve_gap,
+                    gap_channel,
+                    gap_vertex,
+                    gap_n_eig,
+                    gap_max_iter,
+                    gap_tol,
+                    gap_starts,
+                    max_concurrent_points
+                );
+            }
+
+            py::list pts_py;
+            for (const auto& pt : res.points) {
+                py::dict pd;
+                pd["value"] = pt.param_value;
+                pd["stable"] = pt.stable;
+                pd["refusal_reason"] = pt.refusal_reason;
+                pd["converged"] = pt.converged;
+                pd["warm_started"] = pt.warm_started;
+                pd["iterations"] = pt.iterations;
+                pd["mu"] = pt.mu;
+                pd["mu_noninteracting"] = pt.mu_noninteracting;
+                pd["alpha_spin"] = pt.alpha_spin;
+                pd["alpha_charge"] = pt.alpha_charge;
+                pd["alpha_spin_bare"] = pt.alpha_spin_bare;
+                pd["residual"] = pt.residual;
+                pd["orbital_occupations_per_spin"] = pt.orbital_occupations_per_spin;
+                if (solve_gap && pt.gap_eigenvalues.size() > 0) {
+                    pd["gap_eigenvalues"] = pt.gap_eigenvalues;
+                    pd["gap_residuals"] = pt.gap_residuals;
+                    pd["gap_frequency_parity"] = pt.gap_frequency_parity;
+                    pd["gap_converged"] = pt.gap_converged;
+                } else {
+                    pd["gap_eigenvalues"] = py::none();
+                    pd["gap_residuals"] = py::none();
+                    pd["gap_frequency_parity"] = py::none();
+                    pd["gap_converged"] = false;
+                }
+                pts_py.append(std::move(pd));
+            }
+
+            py::dict out;
+            out["param_name"] = res.param_name;
+            out["n_points"] = res.n_points;
+            out["stm_commits"] = res.stm_commits;
+            out["coop_improvements"] = res.coop_improvements;
+            out["elapsed_s"] = res.elapsed_s;
+            out["backend"] = "cpp20_kamestm";
+            out["points"] = std::move(pts_py);
+            return out;
+        },
+        py::arg("param_name"),
+        py::arg("param_values"),
+        py::arg("point_dicts"),
+        py::arg("mixing") = 0.5,
+        py::arg("tol") = 1.0e-6,
+        py::arg("max_iter") = 200,
+        py::arg("ramp") = std::vector<double>{0.5, 1.0},
+        py::arg("max_ramp_splits") = 40,
+        py::arg("diis_history") = 5,
+        py::arg("coop_rounds") = 2,
+        py::arg("solve_gap") = false,
+        py::arg("gap_channel") = "singlet",
+        py::arg("gap_vertex") = "dynamic",
+        py::arg("gap_n_eig") = 4,
+        py::arg("gap_max_iter") = 60,
+        py::arg("gap_tol") = 1.0e-6,
+        py::arg("gap_starts") = py::list(),
+        py::arg("max_concurrent_points") = 24
+    );
+
+    m.def("set_max_threads", &equipoise::set_max_worker_threads, py::arg("n"),
+          "Sets maximum C++ worker threads (0 restores EQUIPOISE_NUM_THREADS / OMP_NUM_THREADS / hardware_concurrency).");
+    m.def("get_effective_threads", &equipoise::effective_worker_threads,
+          "Returns active C++ worker thread cap.");
+
+    // 18. General Spin Graph (`GenericSpinGraphCampsCpp`) & Fermion Graph (`FermionGraphCampsCpp`)
+    auto parse_bitpacked_pauli_py = [](int num_qubits, const py::object& x_obj, const py::object& z_obj,
+                                       const py::object& s_obj, const py::object& w_obj) -> equipoise::BitPackedPauliSumCpp {
+        if (x_obj.is_none() || w_obj.is_none()) {
+            return equipoise::BitPackedPauliSumCpp(num_qubits);
+        }
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> x_arr = py::cast<py::array>(x_obj);
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> z_arr = py::cast<py::array>(z_obj);
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> s_arr = py::cast<py::array>(s_obj);
+        py::array_t<double, py::array::c_style | py::array::forcecast> w_arr = py::cast<py::array>(w_obj);
+        const int m_terms = static_cast<int>(w_arr.size());
+        if (m_terms == 0) {
+            return equipoise::BitPackedPauliSumCpp(num_qubits);
+        }
+        if (x_arr.ndim() != 2 || z_arr.ndim() != 2 || x_arr.shape(0) != m_terms || x_arr.shape(1) != num_qubits
+            || z_arr.shape(0) != m_terms || z_arr.shape(1) != num_qubits || s_arr.size() != m_terms) {
+            throw std::invalid_argument("Pauli table arrays (x_bits, z_bits, signs, weights) have mismatched shapes");
+        }
+        return equipoise::detail_graph_camps::build_bitpacked_from_dense_u8(
+            num_qubits, x_arr.data(), z_arr.data(), s_arr.data(), w_arr.data(), m_terms
+        );
+    };
+
+    auto generic_spin_obs_to_py_dict = [](const equipoise::GenericSpinGraphObservablesCpp& r, int chi_max_arg) -> py::dict {
+        py::dict d;
+        d["num_qubits"] = r.num_qubits;
+        d["energy"] = r.energy;
+        d["energy_per_spin"] = r.energy_per_spin;
+        d["energy_variance"] = std::isnan(r.energy_variance) ? py::object(py::none()) : py::cast(r.energy_variance);
+        d["magic_m2"] = r.magic_m2;
+        d["local_spins"] = r.local_spins;
+        d["mx"] = r.magnetization(0);
+        d["my"] = r.magnetization(1);
+        d["mz"] = r.magnetization(2);
+        d["magnetization_m_over_msat"] = r.magnetization_m_over_msat;
+        if (r.local_spins.rows() == r.num_qubits && r.local_spins.cols() == 3) {
+            Eigen::VectorXd lsz = r.local_spins.col(2);
+            d["local_sz"] = lsz;
+        }
+        if (r.has_spin_corr) {
+            d["spin_corr"] = r.spin_corr;
+        }
+        d["plaquette_fluxes"] = r.plaquette_fluxes;
+        d["mean_flux"] = r.mean_flux;
+        d["sweep_energies"] = r.sweep_energies;
+        d["bond_entropies"] = r.bond_entropies;
+        d["half_cut_entropy"] = r.half_cut_entropy;
+        d["mps_max_entropy"] = r.max_entropy;
+        d["num_clifford_gates"] = r.num_clifford_gates;
+        d["disentangle_moves"] = r.disentangle_moves;
+        d["max_bond_dim_used"] = r.max_bond_dim_used;
+        d["dual_frame_selected"] = r.dual_frame_selected;
+        d["effective_pauli_terms"] = r.effective_pauli_terms;
+        d["effective_mean_pauli_weight"] = r.effective_mean_pauli_weight;
+        d["effective_max_pauli_weight"] = r.effective_max_pauli_weight;
+        d["effective_mean_pauli_span"] = r.effective_mean_pauli_span;
+        d["effective_max_pauli_span"] = r.effective_max_pauli_span;
+        d["chi_max"] = chi_max_arg;
+        d["elapsed_s"] = r.elapsed_s;
+        return d;
+    };
+
+    py::class_<equipoise::GenericSpinGraphCampsCpp, std::shared_ptr<equipoise::GenericSpinGraphCampsCpp>>(
+        m, "GenericSpinGraphCampsCpp"
+    )
+        .def(
+            py::init([parse_bitpacked_pauli_py](
+                         int num_qubits,
+                         const py::object& h_x,
+                         const py::object& h_z,
+                         const py::object& h_s,
+                         const py::object& h_w,
+                         double const_shift,
+                         const py::object& p_x,
+                         const py::object& p_z,
+                         const py::object& p_s,
+                         const py::object& p_w) {
+                auto h_tab = parse_bitpacked_pauli_py(num_qubits, h_x, h_z, h_s, h_w);
+                auto p_tab = parse_bitpacked_pauli_py(num_qubits, p_x, p_z, p_s, p_w);
+                return equipoise::kame_make_shared<equipoise::GenericSpinGraphCampsCpp>(
+                    num_qubits, std::move(h_tab), const_shift, std::move(p_tab)
+                );
+            }),
+            py::arg("num_qubits"),
+            py::arg("h_x_bits"),
+            py::arg("h_z_bits"),
+            py::arg("h_signs"),
+            py::arg("h_weights"),
+            py::arg("const_shift") = 0.0,
+            py::arg("p_x_bits") = py::none(),
+            py::arg("p_z_bits") = py::none(),
+            py::arg("p_signs") = py::none(),
+            py::arg("p_weights") = py::none()
+        )
+        .def_static(
+            "from_spin_bonds",
+            [](int num_sites, const py::sequence& bonds_seq, const Eigen::Ref<const Eigen::MatrixXd>& site_fields) {
+                std::vector<equipoise::SpinGraphBondInputCpp> bonds;
+                bonds.reserve(py::len(bonds_seq));
+                for (auto item : bonds_seq) {
+                    py::sequence tup = py::cast<py::sequence>(item);
+                    equipoise::SpinGraphBondInputCpp b;
+                    b.u = py::cast<int>(tup[0]);
+                    b.v = py::cast<int>(tup[1]);
+                    b.j_mat = py::cast<Eigen::Matrix3d>(tup[2]);
+                    bonds.push_back(b);
+                }
+                return equipoise::GenericSpinGraphCampsCpp::from_spin_bonds(num_sites, bonds, site_fields);
+            },
+            py::arg("num_sites"),
+            py::arg("bonds"),
+            py::arg("site_fields")
+        )
+        .def_property_readonly("P", &equipoise::GenericSpinGraphCampsCpp::P)
+        .def_property_readonly("num_terms", &equipoise::GenericSpinGraphCampsCpp::num_terms)
+        .def_property_readonly("num_plaquettes", &equipoise::GenericSpinGraphCampsCpp::num_plaquettes)
+        .def(
+            "run_camps",
+            [generic_spin_obs_to_py_dict](
+                const equipoise::GenericSpinGraphCampsCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                bool use_flux_init,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples,
+                bool compute_spin_corr) {
+                equipoise::GenericSpinGraphObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, seed,
+                        n_trials, compute_variance, compute_magic, magic_samples, compute_spin_corr
+                    );
+                }
+                return generic_spin_obs_to_py_dict(r, chi_max);
+            },
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("use_flux_init") = true,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1.0e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
+            py::arg("compute_spin_corr") = false
+        )
+        .def_static(
+            "scan_models_stm",
+            [generic_spin_obs_to_py_dict](
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                const std::vector<std::shared_ptr<equipoise::GenericSpinGraphCampsCpp>>& models,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                bool use_flux_init,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples,
+                bool compute_spin_corr,
+                uint64_t seed) {
+                std::vector<equipoise::GenericSpinGraphObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) =
+                        equipoise::GenericSpinGraphCampsCpp::scan_models_stm(
+                            param_name, values, models, chi_max, n_sweeps, mode, use_flux_init,
+                            polish_sweeps, lanczos_iter, tol, n_trials, coop_rounds, compute_variance,
+                            compute_magic, magic_samples, compute_spin_corr, seed
+                        );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), s_half(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    s_half(i) = ri.half_cut_entropy;
+                    py_res.append(generic_spin_obs_to_py_dict(ri, chi_max));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["half_cut_entropies"] = s_half;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("param_name"),
+            py::arg("values"),
+            py::arg("models"),
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 10,
+            py::arg("mode") = 2,
+            py::arg("use_flux_init") = true,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1.0e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
+            py::arg("compute_spin_corr") = false,
+            py::arg("seed") = 42ULL
+        );
+
+    auto fermion_graph_obs_to_py_dict = [](const equipoise::FermionGraphObservablesCpp& r) -> py::dict {
+        py::dict d;
+        d["method"] = r.method;
+        d["energy"] = r.energy;
+        d["energy_per_site"] = r.energy_per_site;
+        d["energy_per_spin"] = r.energy_per_spin;
+        d["penalized_energy"] = r.penalized_energy;
+        d["energy_variance"] = std::isnan(r.energy_variance) ? py::object(py::none()) : py::cast(r.energy_variance);
+        d["gap"] = std::isnan(r.gap) ? py::object(py::none()) : py::cast(r.gap);
+        d["spin_gap"] = std::isnan(r.spin_gap) ? py::object(py::none()) : py::cast(r.spin_gap);
+        d["mott_charge_gap"] = std::isnan(r.mott_charge_gap) ? py::object(py::none()) : py::cast(r.mott_charge_gap);
+        if (!std::isnan(r.magic_m2)) {
+            d["magic_m2"] = r.magic_m2;
+        }
+        d["fermion_parity"] = r.fermion_parity;
+        d["particle_number_variance"] = r.particle_number_variance;
+        d["n_elec_expectation"] = r.n_elec_expectation;
+        if (r.spinful && !std::isnan(r.total_spin_s2)) {
+            d["total_spin_s2"] = r.total_spin_s2;
+        }
+        if (r.spinful) {
+            d["double_occupancy_mean"] = r.double_occupancy_mean;
+            d["orbital_spin_z"] = r.orbital_spin_z;
+            d["orbital_double_occupancies"] = r.orbital_double_occupancies;
+        }
+        d["orbital_occupancies"] = r.orbital_occupancies;
+        if (r.natural_orbital_occupancies.size() > 0) {
+            d["natural_orbital_occupancies"] = r.natural_orbital_occupancies;
+        }
+        if (r.has_pair_and_spin_corr) {
+            d["spin_corr_matrix"] = r.spin_corr_matrix;
+            d["pair_onsite_swave_conn_matrix"] = r.pair_onsite_swave_conn_matrix;
+            d["pair_onsite_swave_nonlocal_sum"] = r.pair_onsite_swave_nonlocal_sum;
+        }
+        if (r.method != "ed") {
+            d["half_cut_entropy"] = r.half_cut_entropy;
+            d["max_bond_entropy"] = r.max_bond_entropy;
+            d["bond_entropies"] = r.bond_entropies;
+            d["sweep_energies"] = r.sweep_energies;
+            d["max_bond_dim_used"] = r.max_bond_dim_used;
+            d["num_clifford_gates"] = r.num_clifford_gates;
+            d["disentangle_moves"] = r.disentangle_moves;
+            d["clifford_coset_space"] = r.clifford_coset_space;
+        } else {
+            d["lanczos_iterations"] = r.lanczos_iterations;
+        }
+        d["sector_dimension"] = r.sector_dimension;
+        d["elapsed_s"] = r.elapsed_s;
+        return d;
+    };
+
+    py::class_<equipoise::FermionGraphCampsCpp, std::shared_ptr<equipoise::FermionGraphCampsCpp>>(
+        m, "FermionGraphCampsCpp"
+    )
+        .def(
+            py::init([](int n_orbitals,
+                        bool spinful,
+                        const py::sequence& hop_seq,
+                        const std::vector<double>& u_onsite,
+                        const std::vector<double>& onsite_potentials,
+                        const py::sequence& dens_seq,
+                        const py::sequence& exch_seq,
+                        const py::sequence& pair_seq,
+                        double hz,
+                        int n_up,
+                        int n_down,
+                        int n_elec,
+                        const std::vector<int>& orig_to_mps) {
+                std::vector<equipoise::FermionGraphHopBondCpp> hops;
+                hops.reserve(py::len(hop_seq));
+                for (auto item : hop_seq) {
+                    py::sequence tup = py::cast<py::sequence>(item);
+                    equipoise::FermionGraphHopBondCpp hb;
+                    hb.u = py::cast<int>(tup[0]);
+                    hb.v = py::cast<int>(tup[1]);
+                    hb.t_up = py::cast<std::complex<double>>(tup[2]);
+                    hb.t_down = (py::len(tup) >= 4) ? py::cast<std::complex<double>>(tup[3]) : hb.t_up;
+                    hops.push_back(hb);
+                }
+                auto parse_scalar_bonds = [](const py::sequence& seq) {
+                    std::vector<equipoise::FermionGraphScalarBondCpp> out;
+                    out.reserve(py::len(seq));
+                    for (auto item : seq) {
+                        py::sequence tup = py::cast<py::sequence>(item);
+                        out.push_back({py::cast<int>(tup[0]), py::cast<int>(tup[1]), py::cast<double>(tup[2])});
+                    }
+                    return out;
+                };
+                return equipoise::kame_make_shared<equipoise::FermionGraphCampsCpp>(
+                    n_orbitals,
+                    spinful,
+                    std::move(hops),
+                    u_onsite,
+                    onsite_potentials,
+                    parse_scalar_bonds(dens_seq),
+                    parse_scalar_bonds(exch_seq),
+                    parse_scalar_bonds(pair_seq),
+                    hz,
+                    n_up,
+                    n_down,
+                    n_elec,
+                    orig_to_mps
+                );
+            }),
+            py::arg("n_orbitals"),
+            py::arg("spinful") = true,
+            py::arg("hop_bonds"),
+            py::arg("u_onsite"),
+            py::arg("onsite_potentials"),
+            py::arg("density_bonds") = py::list(),
+            py::arg("exchange_bonds") = py::list(),
+            py::arg("pair_hopping_bonds") = py::list(),
+            py::arg("hz") = 0.0,
+            py::arg("n_up") = 1,
+            py::arg("n_down") = 1,
+            py::arg("n_elec") = 2,
+            py::arg("orig_to_mps") = std::vector<int>{}
+        )
+        .def_property_readonly("n_orbitals", &equipoise::FermionGraphCampsCpp::n_orbitals)
+        .def_property_readonly("spinful", &equipoise::FermionGraphCampsCpp::spinful)
+        .def_property_readonly("P", &equipoise::FermionGraphCampsCpp::P)
+        .def_property_readonly("sector_dimension", &equipoise::FermionGraphCampsCpp::sector_dimension)
+        .def_property_readonly("is_real_hamiltonian", &equipoise::FermionGraphCampsCpp::is_real_hamiltonian)
+        .def(
+            "exact_sector_ed",
+            [fermion_graph_obs_to_py_dict](
+                const equipoise::FermionGraphCampsCpp& self,
+                bool compute_gap,
+                bool compute_charge_gap,
+                bool compute_pair_corr,
+                int max_iter,
+                double tol,
+                uint64_t seed) {
+                equipoise::FermionGraphObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.exact_sector_ed(compute_gap, compute_charge_gap, compute_pair_corr, max_iter, tol, seed);
+                }
+                return fermion_graph_obs_to_py_dict(r);
+            },
+            py::arg("compute_gap") = true,
+            py::arg("compute_charge_gap") = false,
+            py::arg("compute_pair_corr") = true,
+            py::arg("max_iter") = 200,
+            py::arg("tol") = 1.0e-12,
+            py::arg("seed") = 42ULL
+        )
+        .def(
+            "run_camps",
+            [fermion_graph_obs_to_py_dict](
+                const equipoise::FermionGraphCampsCpp& self,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                double penalty_weight,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                uint64_t seed,
+                int n_trials,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples,
+                bool compute_pair_corr) {
+                equipoise::FermionGraphObservablesCpp r;
+                {
+                    py::gil_scoped_release release;
+                    r = self.run_camps(
+                        chi_max, n_sweeps, mode, penalty_weight, polish_sweeps, lanczos_iter, tol, seed,
+                        n_trials, compute_variance, compute_magic, magic_samples, compute_pair_corr
+                    );
+                }
+                return fermion_graph_obs_to_py_dict(r);
+            },
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("mode") = 2,
+            py::arg("penalty_weight") = -1.0,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1.0e-9,
+            py::arg("seed") = 42ULL,
+            py::arg("n_trials") = 2,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
+            py::arg("compute_pair_corr") = false
+        )
+        .def_static(
+            "scan_models_stm",
+            [fermion_graph_obs_to_py_dict](
+                const std::string& param_name,
+                const Eigen::Ref<const Eigen::VectorXd>& values,
+                const std::vector<std::shared_ptr<equipoise::FermionGraphCampsCpp>>& models,
+                int chi_max,
+                int n_sweeps,
+                int mode,
+                double penalty_weight,
+                int polish_sweeps,
+                int lanczos_iter,
+                double tol,
+                int n_trials,
+                int coop_rounds,
+                bool compute_variance,
+                bool compute_magic,
+                int magic_samples,
+                bool compute_pair_corr,
+                uint64_t seed) {
+                std::vector<equipoise::FermionGraphObservablesCpp> vec;
+                int64_t stm_commits = 0;
+                int64_t coop_improvements = 0;
+                double wall_s = 0.0;
+                {
+                    py::gil_scoped_release release;
+                    std::tie(vec, stm_commits, coop_improvements, wall_s) =
+                        equipoise::FermionGraphCampsCpp::scan_models_stm(
+                            param_name, values, models, chi_max, n_sweeps, mode, penalty_weight,
+                            polish_sweeps, lanczos_iter, tol, n_trials, coop_rounds, compute_variance,
+                            compute_magic, magic_samples, compute_pair_corr, seed
+                        );
+                }
+                const int n_pts = static_cast<int>(vec.size());
+                Eigen::VectorXd energies(n_pts), energies_ps(n_pts), s_half(n_pts);
+                py::list py_res;
+                for (int i = 0; i < n_pts; ++i) {
+                    const auto& ri = vec[static_cast<size_t>(i)];
+                    energies(i) = ri.energy;
+                    energies_ps(i) = ri.energy_per_spin;
+                    s_half(i) = ri.half_cut_entropy;
+                    py_res.append(fermion_graph_obs_to_py_dict(ri));
+                }
+                py::dict out;
+                out["param_name"] = param_name;
+                out["values"] = Eigen::VectorXd(values);
+                out["results"] = py_res;
+                out["energies"] = energies;
+                out["energies_per_spin"] = energies_ps;
+                out["half_cut_entropies"] = s_half;
+                out["stm_commits"] = stm_commits;
+                out["coop_improvements"] = coop_improvements;
+                out["wall_time_s"] = wall_s;
+                return out;
+            },
+            py::arg("param_name"),
+            py::arg("values"),
+            py::arg("models"),
+            py::arg("chi_max") = 24,
+            py::arg("n_sweeps") = 8,
+            py::arg("mode") = 2,
+            py::arg("penalty_weight") = -1.0,
+            py::arg("polish_sweeps") = 2,
+            py::arg("lanczos_iter") = 24,
+            py::arg("tol") = 1.0e-9,
+            py::arg("n_trials") = 2,
+            py::arg("coop_rounds") = 1,
+            py::arg("compute_variance") = true,
+            py::arg("compute_magic") = false,
+            py::arg("magic_samples") = 2048,
+            py::arg("compute_pair_corr") = false,
+            py::arg("seed") = 42ULL
+        );
 }

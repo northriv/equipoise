@@ -14,6 +14,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -634,16 +635,42 @@ inline bool tls_stop_requested() noexcept {
     return h && h->stop_requested();
 }
 
+inline std::atomic<int>& global_max_worker_threads_override() noexcept {
+    static std::atomic<int> s_max{0};  // 0 = auto (env or hardware_concurrency)
+    return s_max;
+}
+
+inline void set_max_worker_threads(int n) noexcept {
+    global_max_worker_threads_override().store((n > 0) ? n : 0, std::memory_order_relaxed);
+}
+
+inline unsigned int effective_worker_threads() noexcept {
+    const int ov = global_max_worker_threads_override().load(std::memory_order_relaxed);
+    if (ov > 0) return static_cast<unsigned int>(ov);
+    for (const char* env_name : {"EQUIPOISE_NUM_THREADS", "OMP_NUM_THREADS"}) {
+        if (const char* val = std::getenv(env_name)) {
+            char* endp = nullptr;
+            const long parsed = std::strtol(val, &endp, 10);
+            if (endp != val && parsed >= 1 && parsed <= 1024) {
+                return static_cast<unsigned int>(parsed);
+            }
+        }
+    }
+    return std::max(1U, std::thread::hardware_concurrency());
+}
+
 template <typename Fn>
 inline void parallel_for_std_threads(size_t count, Fn&& fn) {
     if (count == 0) return;
-    if (count == 1) {
-        fn(size_t{0});
+    const size_t hw = static_cast<size_t>(effective_worker_threads());
+    if (count == 1 || hw <= 1) {
+        for (size_t idx = 0; idx < count; ++idx) {
+            fn(idx);
+        }
         return;
     }
     auto parent_run = current_thread_run_handle();
     StmRunHandleCpp* parent_ptr = parent_run.get();
-    const size_t hw = std::max<size_t>(2, static_cast<size_t>(std::thread::hardware_concurrency()));
     const size_t n_workers = std::min<size_t>(count, hw);
     std::atomic<size_t> next_idx{0};
     std::mutex exc_mtx;
@@ -751,7 +778,7 @@ int64_t run_causal_wavefront_stm_qmc(
     }
 
     std::atomic<int> completed_replicas{0};
-    const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+    const unsigned int hw = effective_worker_threads();
     const int n_workers = std::min(n_t, static_cast<int>(std::min(hw, 24U)));
 
     auto worker_loop = [&]() {

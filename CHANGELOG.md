@@ -4,6 +4,18 @@ All notable changes to Equipoise are listed here, newest first.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-orbital second-order subtraction in FLEX and linearized Eliashberg** (`fluctuation_flex.py`, `fluctuation_eliashberg.py`): the normal fluctuation vertex previously subtracted `(1/4)(U^s + U^c) chi0 (U^s + U^c)`, which agrees with the conserving second-order subtraction for a single orbital per site (`U^s = U^c = U`) but overcounts inter-orbital second-order terms (`3 U'^2` instead of `2 U'^2`). It now uses `(3/2) U^s (chi_s - (1/2) chi0) U^s + (1/2) U^c (chi_c - (1/2) chi0) U^c`, matching the exact second-order Kanamori diagram sum for arbitrary `(U, U', J)`. Single-orbital-per-site models are unchanged; multi-orbital-site results from 0.8.1 change at second order.
+- **Bosonic `1/(i Omega_m)` jump tail and Nyquist Hermiticity in Matsubara transforms** (`fluctuation_flex.py`, `fluctuation_flex_gap.py`, `fluctuation_dynamic.py`): inter-orbital pair components of `chi0(tau)` have a discontinuity `c1 = chi0(beta^-) - chi0(0^+)` that produces a `c1 / (i Omega_m)` high-frequency tail. `_boson_to_tau` now subtracts this tail analytically (`c1 * (tau / beta - 1/2)`) and projects the Nyquist slot onto its Hermitian part, reducing the Matsubara symmetry error `Sigma(-i omega_n) - Sigma(i omega_n)^dagger` at the frequency cutoff from `O(1/N)` to `< 1e-13`; `audit_dynamic_susceptibility` and `equal_time_correlations` account for the same `c1` tail.
+- **Two-dimensional `Eu` pairing-irrep purity** (`fluctuation_pairing.py`): `classify_pairing_symmetry` now normalizes the two-component `(p_x, p_y)` projection by the combined subspace weight rather than a single partner component.
+- **Point-group subgroup closure in property-tensor projection** (`property_tensors.py`): `_symmetrizer` closes caller-supplied operation lists under multiplication before averaging so generator sets produce exact group projections.
+- **Periodic ligand shells and NQR internal-field stick windows** (`cef_superposition.py`, `resonance.py`, `charge_environment.py`): `ligand_shell` wraps fractional relative coordinates before image enumeration so unwrapped atomic coordinates find all neighbors; `simulate_nqr_internal_field_spectrum` scales its stick-collection margin with `fwhm_MHz` and empirical kernel width while keeping uniform Gaussian quadrature; `sample_charge_configuration` snaps the uncorrelated compensating donor onto a valid diamond carbon site without altering the caller's RNG stream consumption.
+
+### Added
+
+- **Optional C++20 / `kamestm` FLEX and graph CAMPS/ED backends** (`cpp/flex_eigen.hpp`, `cpp/lattice_graph_camps_eigen.hpp`): opt-in `use_cpp=True` C++20 engines for 2D/3D multi-orbital `run_flex` (with optional DIIS acceleration), `solve_flex_gap`, `scan_flex_parameter_stm`, `CrystalSpinGraph` (`GenericSpinGraphCampsCpp`), and `FermionGraphModel` (`FermionGraphCampsCpp`, real/complex Kronecker sector Lanczos ED, 12-coset `Z_2^F` / 4-coset `U(1)_N` CAMPS, and `FermionGraphModel.from_wannier_cluster`), with worker thread count controlled via `EQUIPOISE_NUM_THREADS`, `OMP_NUM_THREADS`, or `equipoise_cpp.set_max_threads`.
+
 ## [0.8.1] - 2026-12-13
 
 Equipoise 0.8.1 fixes the Matsubara bubble for models with several orbitals on one site and adds a self-consistent fluctuation-exchange (FLEX) normal state with its gap equation, generic response and symmetry tools, and a superposition-model crystal field.
