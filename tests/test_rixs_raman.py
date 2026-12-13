@@ -85,6 +85,20 @@ class TestRixsAndMagneticRaman(unittest.TestCase):
         r_xy = eq.compute_magnetic_raman(sp_iso, omegas_meV=w_grid, polarization="xy", method="free_majorana", eta_broadening_meV=0.25)
         self.assertLess(float(np.max(np.abs(r_xx.intensity_per_site - r_xy.intensity_per_site))), 1.0e-12)
 
+        # Also verify bulk `12x12` (`P = 288`) periodic torus preserves exact C_3 E_g angle isotropy
+        # across the 3-fold degenerate antiperiodic homology ground-state manifold!
+        sp_iso_288 = eq.SpinModelSpec(family="kitaev_honeycomb", l1=12, l2=12, boundary="torus", K=-4.0)
+        ang_kit_288 = eq.scan_raman_polarization_angle(
+            sp_iso_288,
+            angles_deg=(0.0, 30.0, 45.0, 90.0),
+            omegas_meV=w_grid,
+            mode="crossed",
+            method="free_majorana",
+            eta_broadening_meV=0.25,
+        )
+        self.assertTrue(bool(ang_kit_288["is_angle_isotropic"]))
+        self.assertLess(float(ang_kit_288["anisotropy_ratio"]), 1.0e-12)
+
         # In pure isotropic Kitaev, R_{A1g} is proportional to H_K itself => [H_K, R_{A1g}] == 0 => zero inelastic Raman!
         r_a1g = eq.compute_magnetic_raman(sp_iso, omegas_meV=w_grid, polarization="A1g", method="exact_lanczos_ed", eta_broadening_meV=0.25)
         self.assertLess(r_a1g.inelastic_total_weight, 1.0e-12)

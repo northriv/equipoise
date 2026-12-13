@@ -697,7 +697,7 @@ def exact_kitaev_majorana_raman(
                 e_phys = -float(np.sum(eps))
                 par = 0
             else:
-                det_m = float(np.linalg.det(m_blk))
+                det_m = float(np.linalg.det(u_s) * np.linalg.det(vt_s))
                 s_sgn = s0 * float(np.prod(u)) * (1.0 if det_m > 0.0 else -1.0)
                 if s_sgn > 0.0:
                     e_phys = -float(np.sum(eps))
@@ -762,69 +762,83 @@ def exact_kitaev_majorana_raman(
         chi_im = i_spec.copy()
         chi_im[w_grid < 0.0] *= -1.0
     else:
-        # Vortex-free `W_p = +1` sector (picking lowest-energy homology twist `(wx, wy)`) at `T = 0` or `T > 0`!
-        best_u = kh.uniform_flux_bonds(twist=(1, 1))
+        # Vortex-free `W_p = +1` sector: average over all degenerate lowest-energy homology twists `(wx, wy)`
+        # so C_3 rotational symmetry on `L x L` tori (where `{(1,-1), (-1,1), (-1,-1)}` form a 3-fold
+        # degenerate ground-state manifold) is preserved to machine precision at both `T = 0` and `T > 0`!
+        seen_u: set[bytes] = set()
+        hom_secs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         best_e = float("inf")
         for wx in (1, -1):
             for wy in (1, -1):
                 u_cand = kh.uniform_flux_bonds(twist=(wx, wy))
-                ev_c = np.linalg.svd(kh.majorana_matrix(u_cand)[0::2, 1::2], compute_uv=False)
+                u_key = u_cand.tobytes()
+                if u_key in seen_u:
+                    continue
+                seen_u.add(u_key)
+                m_c = kh.majorana_matrix(u_cand)[0::2, 1::2]
+                u_sc, ev_c, vt_sc = np.linalg.svd(m_c)
                 ec_val = -float(np.sum(ev_c))
-                if ec_val < best_e - 1.0e-11:
+                if ec_val < best_e - 1.0e-9:
                     best_e = ec_val
-                    best_u = u_cand
-        m_blk = kh.majorana_matrix(best_u)[0::2, 1::2]
-        u_s, eps, vt_s = np.linalg.svd(m_blk)
-        e0_out = -float(np.sum(eps))
-        mr = _build_mr_tilde(best_u, u_s, vt_s)
+                    hom_secs = [(u_cand, u_sc, ev_c, vt_sc)]
+                elif abs(ec_val - best_e) <= 1.0e-9:
+                    hom_secs.append((u_cand, u_sc, ev_c, vt_sc))
 
-        if temp_K <= 1.0e-9:
-            f_occ = np.zeros(n_cell, dtype=np.float64)
-        else:
-            kt = KB_MEV_PER_K * temp_K
-            f_occ = 1.0 / (1.0 + np.exp(np.clip((2.0 * eps) / kt, -500.0, 500.0)))
-
-        r_mean = float(np.sum(mr.diagonal() * (2.0 * f_occ - 1.0)))
-        # Thermal diagonal variance + inelastic pair creation/annihilation & particle-hole scattering
-        el_w = r_mean * r_mean + float(np.sum(4.0 * (mr.diagonal() ** 2) * f_occ * (1.0 - f_occ)))
-
+        e0_out = best_e
+        i_spec = np.zeros_like(w_grid)
+        el_acc = 0.0
+        sr_acc = 0.0
         iu, iv = np.triu_indices(n_cell, k=1)
-        w_pair_base = (mr[iu, iv] - mr[iv, iu]) ** 2
-        w_ph_base = (mr[iu, iv] + mr[iv, iu]) ** 2
+        for u_h, u_s, eps, vt_s in hom_secs:
+            mr = _build_mr_tilde(u_h, u_s, vt_s)
+            if temp_K <= 1.0e-9:
+                f_occ = np.zeros(n_cell, dtype=np.float64)
+            else:
+                kt = KB_MEV_PER_K * temp_K
+                f_occ = 1.0 / (1.0 + np.exp(np.clip((2.0 * eps) / kt, -500.0, 500.0)))
 
-        poles_all: List[np.ndarray] = []
-        wts_all: List[np.ndarray] = []
+            r_mean = float(np.sum(mr.diagonal() * (2.0 * f_occ - 1.0)))
+            # Thermal diagonal variance + inelastic pair creation/annihilation & particle-hole scattering
+            el_acc += r_mean * r_mean + float(np.sum(4.0 * (mr.diagonal() ** 2) * f_occ * (1.0 - f_occ)))
 
-        # Pair creation `+2(eps_u + eps_v)`
-        de_create = 2.0 * (eps[iu] + eps[iv])
-        wt_create = w_pair_base * (1.0 - f_occ[iu]) * (1.0 - f_occ[iv])
-        poles_all.append(de_create)
-        wts_all.append(wt_create)
+            w_pair_base = (mr[iu, iv] - mr[iv, iu]) ** 2
+            w_ph_base = (mr[iu, iv] + mr[iv, iu]) ** 2
 
-        if temp_K > 1.0e-9:
-            # Pair annihilation `-2(eps_u + eps_v)`
-            poles_all.append(-de_create)
-            wts_all.append(w_pair_base * f_occ[iu] * f_occ[iv])
-            # Particle-hole `u <- v` (`+2(eps_u - eps_v)`) and `v <- u` (`-2(eps_u - eps_v)`)
-            de_ph = 2.0 * (eps[iu] - eps[iv])
-            poles_all.append(de_ph)
-            wts_all.append(w_ph_base * (1.0 - f_occ[iu]) * f_occ[iv])
-            poles_all.append(-de_ph)
-            wts_all.append(w_ph_base * f_occ[iu] * (1.0 - f_occ[iv]))
+            poles_all: List[np.ndarray] = []
+            wts_all: List[np.ndarray] = []
 
-        pm_v = np.concatenate(poles_all)
-        wm_v = np.concatenate(wts_all)
-        keep = wm_v > 1.0e-20
-        pm_v, wm_v = pm_v[keep], wm_v[keep]
-        sr_inel = float(np.sum(wm_v))
-        i_spec = (
-            np.sum(
-                wm_v[None, :] * (eta / math.pi) / (((w_grid[:, None] - pm_v[None, :]) ** 2) + eta * eta),
-                axis=1,
-            )
-            if pm_v.size > 0
-            else np.zeros_like(w_grid)
-        )
+            # Pair creation `+2(eps_u + eps_v)`
+            de_create = 2.0 * (eps[iu] + eps[iv])
+            wt_create = w_pair_base * (1.0 - f_occ[iu]) * (1.0 - f_occ[iv])
+            poles_all.append(de_create)
+            wts_all.append(wt_create)
+
+            if temp_K > 1.0e-9:
+                # Pair annihilation `-2(eps_u + eps_v)`
+                poles_all.append(-de_create)
+                wts_all.append(w_pair_base * f_occ[iu] * f_occ[iv])
+                # Particle-hole `u <- v` (`+2(eps_u - eps_v)`) and `v <- u` (`-2(eps_u - eps_v)`)
+                de_ph = 2.0 * (eps[iu] - eps[iv])
+                poles_all.append(de_ph)
+                wts_all.append(w_ph_base * (1.0 - f_occ[iu]) * f_occ[iv])
+                poles_all.append(-de_ph)
+                wts_all.append(w_ph_base * f_occ[iu] * (1.0 - f_occ[iv]))
+
+            pm_v = np.concatenate(poles_all)
+            wm_v = np.concatenate(wts_all)
+            keep = wm_v > 1.0e-20
+            pm_v, wm_v = pm_v[keep], wm_v[keep]
+            sr_acc += float(np.sum(wm_v))
+            if pm_v.size > 0:
+                i_spec += np.sum(
+                    wm_v[None, :] * (eta / math.pi) / (((w_grid[:, None] - pm_v[None, :]) ** 2) + eta * eta),
+                    axis=1,
+                )
+
+        inv_nh = 1.0 / float(max(1, len(hom_secs)))
+        i_spec *= inv_nh
+        el_w = el_acc * inv_nh
+        sr_inel = sr_acc * inv_nh
         if temp_K <= 1.0e-9:
             chi_im = np.where(w_grid >= 0.0, i_spec, -i_spec)
         else:

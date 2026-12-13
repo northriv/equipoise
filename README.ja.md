@@ -68,6 +68,8 @@
 
 *インタラクティブ・クエンチボンド乱れ・強乱れ繰り込み群ランダム一重項状態 & 不均一 NMR／拡張指数 $T_1$ 緩和比較: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/random_singlet_nmr_explorer.html)（[ソース `./docs/random_singlet_nmr_explorer.html`](./docs/random_singlet_nmr_explorer.html)）— 1D ランダムボンド XXZ 鎖の Dasgupta–Ma–Fisher 強乱れ繰り込み群（非交差ランダム一重項アーチ、Fisher 無限乱れ固定点 $\ln(\Omega_0/\Omega) \propto \sqrt{r}$ 活性化スケーリング、$P(r) \propto r^{-2}$、4 準位 RG ダイマー $\chi(T), C(T)/T$）と保存 $U(1)_{S^z}$ 2D カゴメ／ハニカムクエンチ乱れアンサンブルを統合し、ピークシフト $K_{\mathrm{peak}}(T)$ と厳密 1 次モーメント重心 $\langle K \rangle(T) \equiv K_{\mathrm{orb}} + A_{\mathrm{hf}} m_{\mathrm{bulk}}/B_0$ の乖離および拡張指数緩和 $R(t) \approx \exp[-(t/T_1^*)^\beta]$（Johnston の 1 次モーメント平均緩和時間 $\langle T_1 \rangle = (T_1^*/\beta)\Gamma(1/\beta)$ 付き）を可視化する 4タブ比較*
 
+*インタラクティブ分光ビューア（実周波数 ARPES・光学伝導度・内殻正孔 RIXS・磁気ラマン・ED 超え $S(\mathbf{q},\omega)$）: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/spectroscopy_arpes_rixs_explorer.html)（[ソース `./docs/spectroscopy_arpes_rixs_explorer.html`](./docs/spectroscopy_arpes_rixs_explorer.html)）— 単層／二層 Hubbard の実周波数 `FLEX` ARPES $A(\mathbf{k},\omega)$ と Wannier 速度 Kubo 光学伝導度 $\sigma(\Omega)$、相関 Anderson 不純物での 4 手法因果的松原解析接続（80 桁 Nevanlinna・事後 $1\sigma$ 付き Bryan MaxEnt・Thiele Padé 対 厳密 Lehmann）、Kramers–Heisenberg 内殻正孔 RIXS & XAS と `UCL` 漸近極限の比較、および偏光角分解 Loudon–Fleury ラマン（Kitaev Majorana $E_g$ 偏光角無依存連続体 対 $J_1$–$J_2$ 正方格子）と 24 スピン（$2^{24}$）`CAMPS` Chebyshev-MPS 動的構造因子 $S(\mathbf{q},\omega)$ の 3タブ比較。*
+
 ## ソルバーおよび有限温度・セクター計算の選択表
 
 Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`SectorDecomposition` で独立計算・分配関数合算）と**交換相互作用で混合する非保存 CEF 励起準位**（$[H_{\mathrm{CEF}} + H_{\mathrm{exchange}}, P_n] \neq 0$、`LocalMultipletExpansion` で多準位格子として保持）を明確に区別します。
