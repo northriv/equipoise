@@ -157,6 +157,15 @@ from .broken_symmetry_rpa import (
     run_sdw_hartree_fock,
     simulate_sdw_nqr_spectrum,
 )
+from .sse_qmc import (
+    SSECompiledLattice,
+    SSEDynamicalContinuationResult,
+    SSEQMCResult,
+    SSESignAudit,
+    audit_sse_sign_problem,
+    continue_sse_dynamical_structure_factor,
+    run_sse_thermodynamics,
+)
 from .fluctuation_nmr import (
     NuclearSite,
     korringa_constant_s_K,
@@ -1414,4 +1423,11 @@ __all__ = [
     "compute_sdw_generalized_rpa",
     "predict_sdw_nuclear_fields",
     "simulate_sdw_nqr_spectrum",
+    "SSESignAudit",
+    "SSECompiledLattice",
+    "SSEQMCResult",
+    "SSEDynamicalContinuationResult",
+    "audit_sse_sign_problem",
+    "run_sse_thermodynamics",
+    "continue_sse_dynamical_structure_factor",
 ]

@@ -36,6 +36,7 @@
 #include "rixs_raman_eigen.hpp"
 #include "spin1_eigen.hpp"
 #include "spin_ice_eigen.hpp"
+#include "sse_qmc_eigen.hpp"
 #include "statevector_eigen.hpp"
 #include "symmetry_eigen.hpp"
 #include "thermo_eigen.hpp"
@@ -7118,5 +7119,152 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("omegas"),
         py::arg("eta") = 0.05,
         py::arg("include_static") = true
+    );
+
+    m.def(
+        "run_sse_qmc_cpp",
+        [](
+            int num_sites,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& bond_u,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& bond_v,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& bond_dr,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& weights_6,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& p_exit,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& sublattice_signs,
+            double total_c_shift,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& betas_arr,
+            int n_therm,
+            int n_sweeps,
+            int n_bins,
+            const py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>& q_exp_minus_iqr,
+            int n_matsubara,
+            int tau_samples,
+            uint64_t seed
+        ) {
+            if (num_sites < 2) {
+                throw std::invalid_argument("run_sse_qmc_cpp requires num_sites >= 2.");
+            }
+            if (bond_u.ndim() != 1 || bond_v.ndim() != 1 || bond_u.shape(0) != bond_v.shape(0) || bond_u.shape(0) < 1) {
+                throw std::invalid_argument("bond_u and bond_v must be non-empty 1D arrays of equal length.");
+            }
+            const int n_bonds = static_cast<int>(bond_u.shape(0));
+            if (bond_dr.ndim() != 2 || bond_dr.shape(0) != n_bonds || bond_dr.shape(1) != 3) {
+                throw std::invalid_argument("bond_dr must have shape (N_b, 3).");
+            }
+            if (weights_6.ndim() != 2 || weights_6.shape(0) != n_bonds || weights_6.shape(1) != 6) {
+                throw std::invalid_argument("weights_6 must have shape (N_b, 6).");
+            }
+            if (p_exit.ndim() != 4 || p_exit.shape(0) != n_bonds || p_exit.shape(1) != 6 || p_exit.shape(2) != 4 || p_exit.shape(3) != 4) {
+                throw std::invalid_argument("p_exit must have shape (N_b, 6, 4, 4).");
+            }
+            if (sublattice_signs.ndim() != 1 || sublattice_signs.shape(0) != num_sites) {
+                throw std::invalid_argument("sublattice_signs must have length num_sites.");
+            }
+            for (int b = 0; b < n_bonds; ++b) {
+                if (bond_u.data()[b] < 0 || bond_u.data()[b] >= num_sites ||
+                    bond_v.data()[b] < 0 || bond_v.data()[b] >= num_sites) {
+                    throw std::invalid_argument("bond endpoint out of range [0, num_sites).");
+                }
+            }
+            if (q_exp_minus_iqr.ndim() != 2 || (q_exp_minus_iqr.shape(0) > 0 && q_exp_minus_iqr.shape(1) != num_sites)) {
+                throw std::invalid_argument("q_exp_minus_iqr must have shape (N_q, num_sites).");
+            }
+            const int n_q = static_cast<int>(q_exp_minus_iqr.shape(0));
+            const int n_wm = std::max(0, n_matsubara);
+            const int nb = std::max(2, n_bins);
+
+            std::vector<double> betas_vec(static_cast<std::size_t>(betas_arr.size()));
+            if (betas_vec.empty()) {
+                throw std::invalid_argument("betas must be non-empty.");
+            }
+            std::memcpy(betas_vec.data(), betas_arr.data(), betas_vec.size() * sizeof(double));
+
+            equipoise::sse_qmc_detail::SseQmcCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::sse_qmc_detail::run_sse_qmc_impl(
+                    num_sites,
+                    n_bonds,
+                    bond_u.data(),
+                    bond_v.data(),
+                    bond_dr.data(),
+                    weights_6.data(),
+                    p_exit.data(),
+                    sublattice_signs.data(),
+                    total_c_shift,
+                    betas_vec,
+                    std::max(10, n_therm),
+                    std::max(nb, n_sweeps),
+                    nb,
+                    n_q,
+                    (n_q > 0) ? q_exp_minus_iqr.data() : nullptr,
+                    n_wm,
+                    std::max(1, tau_samples),
+                    seed
+                );
+            }
+
+            const py::ssize_t nt_s = static_cast<py::ssize_t>(betas_vec.size());
+            const py::ssize_t nb_s = static_cast<py::ssize_t>(nb);
+            const py::ssize_t nq_s = static_cast<py::ssize_t>(n_q);
+            const py::ssize_t nwm_s = static_cast<py::ssize_t>(n_wm);
+            const py::ssize_t nbond_s = static_cast<py::ssize_t>(n_bonds);
+
+            auto make_2d_f = [&](const std::vector<double>& src) {
+                py::array_t<double> arr({nt_s, nb_s});
+                std::memcpy(arr.mutable_data(), src.data(), src.size() * sizeof(double));
+                return arr;
+            };
+
+            py::dict d;
+            d["bin_n"] = make_2d_f(res.bin_n);
+            d["bin_n2"] = make_2d_f(res.bin_n2);
+            d["bin_mz"] = make_2d_f(res.bin_mz);
+            d["bin_mz2"] = make_2d_f(res.bin_mz2);
+            d["bin_stag_eq"] = make_2d_f(res.bin_stag_eq);
+            d["bin_stag_chi"] = make_2d_f(res.bin_stag_chi);
+            {
+                py::array_t<double> arr_j2({nt_s, nb_s, py::ssize_t{3}});
+                std::memcpy(arr_j2.mutable_data(), res.bin_j2.data(), res.bin_j2.size() * sizeof(double));
+                d["bin_j2"] = arr_j2;
+            }
+            d["cutoff_L"] = res.cutoff_L;
+            d["bounce_rate"] = res.bounce_rate;
+            if (n_q > 0) {
+                py::array_t<double> arr_sq({nt_s, nb_s, nq_s});
+                std::memcpy(arr_sq.mutable_data(), res.bin_sq_eq.data(), res.bin_sq_eq.size() * sizeof(double));
+                d["bin_sq_eq"] = arr_sq;
+                if (n_wm > 0) {
+                    py::array_t<double> arr_chi({nt_s, nb_s, nq_s, nwm_s});
+                    std::memcpy(arr_chi.mutable_data(), res.bin_chi_iw.data(), res.bin_chi_iw.size() * sizeof(double));
+                    d["bin_chi_iw"] = arr_chi;
+
+                    py::array_t<std::complex<double>> arr_mq({nt_s, nb_s, nq_s});
+                    std::memcpy(arr_mq.mutable_data(), res.bin_mq_mean.data(), res.bin_mq_mean.size() * sizeof(std::complex<double>));
+                    d["bin_mq_mean"] = arr_mq;
+
+                    py::array_t<double> arr_noff({nt_s, nb_s, nbond_s});
+                    std::memcpy(arr_noff.mutable_data(), res.bin_noff_bond.data(), res.bin_noff_bond.size() * sizeof(double));
+                    d["bin_noff_bond"] = arr_noff;
+                }
+            }
+            return d;
+        },
+        py::arg("num_sites"),
+        py::arg("bond_u"),
+        py::arg("bond_v"),
+        py::arg("bond_dr"),
+        py::arg("weights_6"),
+        py::arg("p_exit"),
+        py::arg("sublattice_signs"),
+        py::arg("total_c_shift"),
+        py::arg("betas"),
+        py::arg("n_therm") = 800,
+        py::arg("n_sweeps") = 2400,
+        py::arg("n_bins") = 10,
+        py::arg("q_exp_minus_iqr"),
+        py::arg("n_matsubara") = 0,
+        py::arg("tau_samples") = 4,
+        py::arg("seed") = 42ULL
     );
 }

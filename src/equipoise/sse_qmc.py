@@ -1,0 +1,1853 @@
+# Copyright (c) 2026 Kentaro KITAGAWA
+# SPDX-License-Identifier: MIT
+r"""
+Sign-Problem-Free Directed-Loop Stochastic Series Expansion (`SSE`) Quantum Monte Carlo
+(`equipoise.sse_qmc`).
+
+Implements the Syljuåsen-Sandvik directed-loop `SSE` Quantum Monte Carlo algorithm
+[O. F. Syljuåsen and A. W. Sandvik, *Phys. Rev. E* **66**, 046701 (2002); A. W. Sandvik,
+*AIP Conf. Proc.* **1297**, 135 (2010)] for unfrustrated `S = 1/2` quantum spin systems in
+1D, 2D, and 3D (`N ~ 10^1 - 2,000+` spins across arbitrary temperatures and longitudinal fields):
+
+1. **Automatic Continuous `U(1)_n` Axis Alignment & Deterministic Sign-Problem Guardrail**:
+   - Automatically detects any conserved continuous spin-rotation symmetry axis `\hat{n}` (including
+     in-plane magnetic fields `H || a` on isotropic / uniaxial honeycomb magnets such as `YbCl_3`)
+     and rotates the spin quantization basis onto `\hat{n}`.
+   - Audits `\mathbb{Z}_2` bipartite sublattice gauge consistency across all XY exchange bonds
+     (`\tau_u \tau_v = -\mathrm{sgn}(J_{xy}^{(b)})`), rendering every off-diagonal matrix element of
+     `(-H)` strictly non-negative, and deterministically raises `SolverRefusalError` with an explicit
+     odd-frustrated-cycle witness whenever geometric XY frustration causes a QMC negative-sign problem.
+
+2. **Minimum-Bounce Syljuåsen-Sandvik Directed-Loop Linked-Vertex Updates**:
+   - Precomputes exact `6 x 4 x 4` closed-triad directed-loop exit probabilities per bond satisfying
+     machine-precision detailed balance `w(s) P(s, e -> s', x) == w(s') P(s', x -> s, e)` with zero
+     bounce inside the triangle-inequality regime and analytically minimal bounce outside it.
+
+3. **Exact Thermodynamics, Winding-Number Spin Stiffness `\rho_s(T, H)`, & Matsubara-MaxEnt Bridge**:
+   - Evaluates internal energy `u(T)`, specific heat `C_v(T)`, longitudinal magnetization `m(T, H)`,
+     exact conserved-axis Kubo susceptibility `\chi_\parallel(T)`, staggered longitudinal correlations,
+     and **topological winding-number spin stiffness** `\rho_s(T, H) = \langle \mathbf{J}^2 \rangle / (\beta V_{\mathrm{eff}})`
+     (enabling 2D BKT `\rho_s(T_{\mathrm{BKT}}^-) = \frac{2}{\pi} k_B T_{\mathrm{BKT}}` and `YbCl_3` BEC-QCP scaling).
+   - Evaluates the exact Dirichlet static `\chi^{zz}(\mathbf{q}, 0)`, continuous-time order-statistic
+     Matsubara susceptibility `\chi^{zz}(\mathbf{q}, i\Omega_m)`, and exact `f`-sum rule second spectral
+     moment `C_2^{zz}(\mathbf{q})`, feeding directly into `equipoise.analytic_continuation` (`MaxEnt`,
+     `Nevanlinna`, `Padé`) for real-frequency `S^{zz}(\mathbf{q}, \omega; T)` and Moriya NMR `1/T_1(T)`.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import time
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
+
+import numpy as np
+
+from .analytic_continuation import continue_matsubara, continue_maxent
+from .jkgamma import JKGammaJ3Honeycomb
+from .lab import SolverRefusalError, SpinModelSpec
+from .plateaus import FrustratedSpin2DModel
+from .resonance import get_nuclear_isotope, moriya_t1_form_factor_rate
+from .stm import (
+    scoped_solver_run,
+    stm_check_stopped,
+)
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    R_GAS_J_PER_MOL_K,
+    energy_to_mev,
+)
+
+__all__ = [
+    "SSESignAudit",
+    "SSECompiledLattice",
+    "SSEQMCResult",
+    "SSEDynamicalContinuationResult",
+    "audit_sse_sign_problem",
+    "run_sse_thermodynamics",
+    "continue_sse_dynamical_structure_factor",
+]
+
+# 6-vertex bitmask table: bit l in {0,1,2,3} is 0 for spin -1/2 and 1 for spin +1/2.
+# Leg ordering: 0 = bottom-u, 1 = bottom-v, 2 = top-u, 3 = top-v.
+# States 0..3 are diagonal (`--,--`, `-+,-+`, `+-,+-`, `++,++`); states 4..5 are off-diagonal (`-+ -> +-`, `+- -> -+`).
+_STATE_MASKS: Tuple[int, ...] = (0, 10, 5, 15, 6, 9)
+_MASK_TO_STATE: Tuple[int, ...] = (
+    0,   # 0:  0000 (-- -> --)
+    -1,  # 1
+    -1,  # 2
+    -1,  # 3
+    -1,  # 4
+    2,   # 5:  0101 (+- -> +-)
+    4,   # 6:  0110 (-+ -> +-)
+    -1,  # 7
+    -1,  # 8
+    5,   # 9:  1001 (+- -> -+)
+    1,   # 10: 1010 (-+ -> -+)
+    -1,  # 11
+    -1,  # 12
+    -1,  # 13
+    -1,  # 14
+    3,   # 15: 1111 (++ -> ++)
+)
+
+
+def _build_next_vstate_table() -> np.ndarray:
+    tab = np.full((6, 4, 4), -1, dtype=np.int32)
+    for s in range(6):
+        m0 = _STATE_MASKS[s]
+        for e in range(4):
+            for x in range(4):
+                m1 = m0 ^ (1 << e) ^ (1 << x)
+                tab[s, e, x] = _MASK_TO_STATE[m1]
+    return tab
+
+
+_NEXT_VSTATE_TABLE: np.ndarray = _build_next_vstate_table()
+
+
+def _try_load_sse_cpp() -> Any:
+    try:
+        import equipoise_cpp as _cpp  # type: ignore[import-not-found]
+
+        if hasattr(_cpp, "run_sse_qmc_cpp"):
+            return _cpp
+    except Exception:
+        pass
+    return None
+
+
+def _expm1c_neg_pos_arg(x: float) -> float:
+    """Overflow- and cancellation-free `(1 - exp(-x)) / x` for `x >= 0`."""
+    if x <= 1.0e-6:
+        return 1.0 - 0.5 * x + (x * x) / 6.0
+    if x >= 700.0:
+        return 1.0 / x
+    return -math.expm1(-x) / x
+def _dm_antisymmetric_matrix(dm_vec: Sequence[float]) -> np.ndarray:
+    dx, dy, dz = float(dm_vec[0]), float(dm_vec[1]), float(dm_vec[2])
+    return np.array(
+        [
+            [0.0, +dz, -dy],
+            [-dz, 0.0, +dx],
+            [+dy, -dx, 0.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _orthonormal_frame_from_axis(n_hat: np.ndarray) -> np.ndarray:
+    """Returns `R in SO(3)` whose 3rd row is `n_hat` (`S_rot = R @ S_lab`)."""
+    n = np.asarray(n_hat, dtype=np.float64).reshape(3)
+    n = n / float(np.linalg.norm(n))
+    if abs(n[0]) <= 0.6 and abs(n[1]) <= 0.6:
+        # Close to +z or -z
+        if abs(n[2] - 1.0) <= 1.0e-14:
+            return np.eye(3, dtype=np.float64)
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e1 = ref - float(np.dot(ref, n)) * n
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(n, e1)
+    return np.vstack([e1, e2, n])
+
+
+def _detect_u1_quantization_axis(
+    bonds_j: Sequence[Tuple[int, int, np.ndarray, np.ndarray]],
+    site_fields: np.ndarray,
+    tol: float = 1.0e-10,
+) -> Tuple[bool, np.ndarray, bool, str]:
+    """
+    Determines whether all `3 x 3` bond matrices `{J_{uv}}` and site Zeeman fields `{h_i}` share a
+    continuous `U(1)_n` symmetry axis `n_hat` such that in `R = [e1; e2; n_hat]`:
+      `R J_{uv} R^T == diag(J_xy, J_xy, J_z)` and `h_i || n_hat`.
+    Returns `(ok, n_hat, is_su2_isotropic, failure_reason)`.
+    """
+    max_j = max((float(np.max(np.abs(jm))) for _, _, jm, _ in bonds_j), default=0.0)
+    max_h = float(np.max(np.abs(site_fields))) if site_fields.size > 0 else 0.0
+    scale = max(1.0, max_j, max_h)
+    eps = tol * scale
+
+    # Check antisymmetric DM part first: even longitudinal DM introduces complex bond hopping phases
+    for u, v, jm, _ in bonds_j:
+        asym = 0.5 * (jm - jm.T)
+        if float(np.max(np.abs(asym))) > eps:
+            return (
+                False,
+                np.array([0.0, 0.0, 1.0]),
+                False,
+                f"Bond ({u}, {v}) has non-zero antisymmetric Dzyaloshinskii-Moriya exchange (max |A| = {float(np.max(np.abs(asym))):.3e} meV), which introduces complex hopping phases in the S^z worldline basis.",
+            )
+
+    candidates: List[np.ndarray] = []
+    f_norms = np.linalg.norm(site_fields, axis=1) if site_fields.size > 0 else np.zeros(0)
+    if f_norms.size > 0 and float(np.max(f_norms)) > eps:
+        i_max = int(np.argmax(f_norms))
+        n_f = site_fields[i_max] / float(f_norms[i_max])
+        # Verify all site fields are collinear with `n_f`
+        cross_norms = np.linalg.norm(np.cross(site_fields, n_f[None, :]), axis=1)
+        if float(np.max(cross_norms)) > eps:
+            return (
+                False,
+                np.array([0.0, 0.0, 1.0]),
+                False,
+                "Non-collinear site magnetic fields break continuous U(1) spin conservation required by worldline SSE.",
+            )
+        candidates.append(n_f)
+    else:
+        candidates.append(np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        candidates.append(np.array([1.0, 0.0, 0.0], dtype=np.float64))
+        candidates.append(np.array([0.0, 1.0, 0.0], dtype=np.float64))
+        # Also include eigenvectors of the first anisotropic bond matrix so tilted-axis XXZ is auto-detected!
+        for _, _, jm, _ in bonds_j:
+            sym = 0.5 * (jm + jm.T)
+            ev, evec = np.linalg.eigh(sym)
+            if abs(float(ev[2] - ev[0])) > eps:
+                for col in range(3):
+                    candidates.append(evec[:, col].copy())
+                break
+
+    for cand in candidates:
+        rot = _orthonormal_frame_from_axis(cand)
+        ok_axis = True
+        is_iso = bool(max_h <= eps)
+        for _, _, jm, _ in bonds_j:
+            jr = rot @ jm @ rot.T
+            off = max(
+                abs(float(jr[0, 1])),
+                abs(float(jr[0, 2])),
+                abs(float(jr[1, 0])),
+                abs(float(jr[1, 2])),
+                abs(float(jr[2, 0])),
+                abs(float(jr[2, 1])),
+            )
+            aniso_xy = abs(float(jr[0, 0] - jr[1, 1]))
+            if off > eps or aniso_xy > eps:
+                ok_axis = False
+                break
+            if abs(float(jr[0, 0] - jr[2, 2])) > eps:
+                is_iso = False
+        if ok_axis:
+            return True, rot[2].copy(), is_iso, ""
+
+    return (
+        False,
+        np.array([0.0, 0.0, 1.0]),
+        False,
+        "Hamiltonian lacks a conserved U(1) spin axis (anisotropic XYZ / Kitaev / Gamma or transverse magnetic field present).",
+    )
+
+
+def _solve_syljuasen_sandvik_triad(w0: float, w1: float, w2: float) -> np.ndarray:
+    """
+    Exact minimum-bounce symmetric 3x3 transition weight matrix `A` (`A_ij == A_ji >= 0`, `sum_j A_ij == w_i`)
+    of Syljuåsen & Sandvik, Phys. Rev. E 66, 046701 (2002).
+    """
+    w = np.array([max(0.0, float(w0)), max(0.0, float(w1)), max(0.0, float(w2))], dtype=np.float64)
+    a = np.zeros((3, 3), dtype=np.float64)
+    s_tot = float(w[0] + w[1] + w[2])
+    if s_tot <= 0.0:
+        return a
+    i_max = int(np.argmax(w))
+    w_max = float(w[i_max])
+    w_rest = s_tot - w_max
+    if w_max <= w_rest + 1.0e-15 * s_tot:
+        # Zero-bounce triangle-inequality regime!
+        a[0, 1] = a[1, 0] = max(0.0, 0.5 * (w[0] + w[1] - w[2]))
+        a[0, 2] = a[2, 0] = max(0.0, 0.5 * (w[0] + w[2] - w[1]))
+        a[1, 2] = a[2, 1] = max(0.0, 0.5 * (w[1] + w[2] - w[0]))
+    else:
+        # Minimal-bounce regime (`a[i_max, i_max] = w_max - w_rest > 0`, zero bounce on the other two states!)
+        a[i_max, i_max] = w_max - w_rest
+        for j in range(3):
+            if j != i_max:
+                a[i_max, j] = w[j]
+                a[j, i_max] = w[j]
+    return a
+
+
+def _build_bond_directed_loop_table(
+    j_xy_abs: float,
+    j_z: float,
+    h_b_u: float,
+    h_b_v: float,
+) -> Tuple[float, np.ndarray, np.ndarray, float]:
+    """
+    Builds `(c_b, weights_6, p_exit_6_4_4, bounce_diag_max)` for one bond `b = (u, v)`.
+    Asserts machine-precision detailed balance across all 24 directed vertex legs.
+    """
+    # Diagonal energies `E(sigma_u, sigma_v)` for `(--), (-+), (+-), (++)`
+    e_mm = +0.25 * j_z + 0.5 * (h_b_u + h_b_v)
+    e_mp = -0.25 * j_z + 0.5 * (h_b_u - h_b_v)
+    e_pm = -0.25 * j_z - 0.5 * (h_b_u - h_b_v)
+    e_pp = +0.25 * j_z - 0.5 * (h_b_u + h_b_v)
+    e_max = max(e_mm, e_mp, e_pm, e_pp)
+    eps_b = max(0.25 * abs(j_xy_abs), 0.10 * max(abs(j_z), abs(h_b_u) + abs(h_b_v), 0.10))
+    c_b = e_max + eps_b
+
+    w6 = np.array(
+        [
+            c_b - e_mm,           # 0: -- -> --
+            c_b - e_mp,           # 1: -+ -> -+
+            c_b - e_pm,           # 2: +- -> +-
+            c_b - e_pp,           # 3: ++ -> ++
+            0.5 * abs(j_xy_abs),  # 4: -+ -> +-
+            0.5 * abs(j_xy_abs),  # 5: +- -> -+
+        ],
+        dtype=np.float64,
+    )
+
+    p_exit = np.zeros((6, 4, 4), dtype=np.float64)
+    visited = np.zeros((6, 4), dtype=bool)
+    max_bounce = 0.0
+
+    for s in range(6):
+        for e in range(4):
+            if visited[s, e]:
+                continue
+            defect = _STATE_MASKS[s] ^ (1 << e)
+            triad: List[Tuple[int, int]] = []
+            for leg in range(4):
+                st_k = _MASK_TO_STATE[defect ^ (1 << leg)]
+                if st_k >= 0:
+                    triad.append((st_k, leg))
+            assert len(triad) == 3
+            for st_k, leg_k in triad:
+                visited[st_k, leg_k] = True
+            a_mat = _solve_syljuasen_sandvik_triad(w6[triad[0][0]], w6[triad[1][0]], w6[triad[2][0]])
+            for idx_i, (st_i, leg_i) in enumerate(triad):
+                wi = float(w6[st_i])
+                if wi > 0.0:
+                    for idx_j, (_st_j, leg_j) in enumerate(triad):
+                        p_ij = float(a_mat[idx_i, idx_j]) / wi
+                        p_exit[st_i, leg_i, leg_j] = p_ij
+                        if idx_i == idx_j and p_ij > max_bounce:
+                            max_bounce = p_ij
+                else:
+                    p_exit[st_i, leg_i, leg_i] = 1.0
+
+    # Machine-precision detailed-balance assertion on positive-weight states
+    w_scale = max(1.0, float(np.max(w6)))
+    for s in range(6):
+        if w6[s] <= 0.0:
+            continue
+        for e in range(4):
+            if abs(float(np.sum(p_exit[s, e])) - 1.0) > 1.0e-13:
+                raise RuntimeError("Directed-loop probability row sum violated.")
+            for x in range(4):
+                sp_nxt = int(_NEXT_VSTATE_TABLE[s, e, x])
+                if sp_nxt < 0:
+                    if p_exit[s, e, x] > 1.0e-15:
+                        raise RuntimeError("Directed-loop assigned weight to invalid 6-vertex exit.")
+                    continue
+                lhs = float(w6[s] * p_exit[s, e, x])
+                rhs = float(w6[sp_nxt] * p_exit[sp_nxt, x, e])
+                if abs(lhs - rhs) > 1.0e-13 * w_scale:
+                    raise RuntimeError("Directed-loop detailed balance violated.")
+
+    return c_b, w6, p_exit, max_bounce
+
+
+@dataclass
+class SSESignAudit:
+    """Pre-flight sign-problem and `U(1)` symmetry eligibility audit for Directed-Loop SSE QMC."""
+
+    eligible: bool
+    family: str
+    num_sites: int
+    num_bonds: int
+    quantization_axis: np.ndarray
+    is_su2_isotropic: bool
+    sublattice_signs: np.ndarray  # (+1, -1) per site for unitary gauge `U_sub = prod_{tau=-1} (2 S^z)`
+    frustrated_cycle_witness: List[int] | None
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "eligible": self.eligible,
+            "family": self.family,
+            "num_sites": self.num_sites,
+            "num_bonds": self.num_bonds,
+            "quantization_axis": self.quantization_axis.tolist(),
+            "is_su2_isotropic": self.is_su2_isotropic,
+            "sublattice_signs": self.sublattice_signs.tolist(),
+            "frustrated_cycle_witness": self.frustrated_cycle_witness,
+            "reason": self.reason,
+        }
+
+
+def _extract_raw_spin_half_bonds_and_geometry(
+    sp: SpinModelSpec,
+    *,
+    energy_unit: str | None = None,
+    field_tesla: Sequence[float] | None = None,
+    g_tensor_override: np.ndarray | None = None,
+) -> Tuple[
+    int,
+    List[Tuple[int, int, np.ndarray, np.ndarray]],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    Tuple[bool, bool, bool],
+    str,
+]:
+    """
+    Extracts `(num_sites, bonds[(u, v, J_3x3_meV, dr_3d)], site_fields_meV[(N, 3)], site_pos_3d[(N, 3)],
+    g_phys_3x3, area_or_volume_2d, periodic_axes_3, u_str)` without merging opposite-wrap multi-edges!
+    """
+    if (
+        sp.is_fermionic
+        or sp.is_multilayer_hubbard
+        or sp.is_impurity
+        or sp.is_kondo_lattice
+        or sp.is_periodic_anderson
+        or sp.is_bosonic
+        or sp.is_spin1
+        or sp.family == "toric_code_2d"
+    ):
+        msg = (
+            f"Directed-Loop SSE QMC currently targets S = 1/2 bilinear lattice spin Hamiltonians "
+            f"(got family={sp.family!r})."
+        )
+        raise SolverRefusalError(
+            msg,
+            {
+                "solver": "sse_qmc",
+                "eligible": False,
+                "family": sp.family,
+                "reason": msg,
+                "recommended_alternatives": ["ed", "mps", "camps", "purification", "tpq"],
+            },
+        )
+    if sp.family == "kitaev_honeycomb" and abs(float(sp.kappa or 0.0)) > 1.0e-15:
+        msg = f"Refusing SSE QMC on 3-spin chiral kitaev_honeycomb (kappa={sp.kappa})."
+        raise SolverRefusalError(
+            msg,
+            {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": msg},
+        )
+
+    u_str = (
+        str(energy_unit)
+        if energy_unit is not None
+        else str(sp.metadata.get("energy_unit", "meV") if isinstance(sp.metadata, Mapping) else "meV")
+    )
+    e_scale = float(energy_to_mev(1.0, u_str))
+
+    if g_tensor_override is not None:
+        g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+    elif (
+        isinstance(sp.metadata, Mapping)
+        and sp.metadata.get("g_tensor_override") is not None
+    ):
+        g_phys = np.asarray(sp.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
+    elif abs(sp.g_ab - 1.0) > 1.0e-15 or abs(sp.g_c - 1.0) > 1.0e-15:
+        g_raw = sp.resolved_g_tensor()
+        g_phys = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
+    else:
+        g_phys = 2.0 * np.eye(3, dtype=np.float64)
+
+    if field_tesla is not None:
+        b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
+        h_base = MUB_MEV_PER_T * (b_t @ g_phys)
+    else:
+        b_cub = np.asarray(sp.resolved_b_cubic(), dtype=np.float64)
+        h_base = e_scale * float(sp.mu_b) * (b_cub @ sp.resolved_g_tensor())
+
+    bonds_out: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+
+    if sp.family == "custom_spin_lattice":
+        g_sp = sp.to_spin_graph()
+        vac_set = set(g_sp.vacancy_sites)
+        act = [i for i in range(g_sp.num_sites) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        n_sites = len(act)
+        raw_pos = np.asarray(g_sp.site_positions[act], dtype=np.float64)
+        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
+        pos3[:, : min(3, raw_pos.shape[1])] = raw_pos[:, : min(3, raw_pos.shape[1])]
+
+        if field_tesla is not None:
+            h_u = MUB_MEV_PER_T * (np.asarray(field_tesla, dtype=np.float64).reshape(3) @ g_phys)
+        else:
+            h_u = e_scale * g_sp.eff_field_uniform
+        site_h = np.broadcast_to(h_u[None, :], (n_sites, 3)).copy()
+        for idx_a, orig_i in enumerate(act):
+            site_h[idx_a] += e_scale * g_sp.local_fields[orig_i]
+            if abs(g_sp.pinning_field) > 1.0e-15 and int(g_sp.three_color_labels[orig_i]) == g_sp.pinning_sublattice:
+                site_h[idx_a, 2] += e_scale * g_sp.pinning_field
+
+        uci = sp.metadata.get("unit_cell_info") if isinstance(sp.metadata, Mapping) else None
+        if isinstance(uci, Mapping) and "bravais_vectors" in uci and "cell_coords" in uci:
+            a_raw = np.asarray(uci["bravais_vectors"], dtype=np.float64)
+            dim_lat, dim_sp = a_raw.shape
+            a_3 = np.zeros((dim_lat, 3), dtype=np.float64)
+            a_3[:, : min(3, dim_sp)] = a_raw[:, : min(3, dim_sp)]
+            taus_raw = np.asarray(uci["sublattice_positions"], dtype=np.float64)
+            taus_3 = np.zeros((taus_raw.shape[0], 3), dtype=np.float64)
+            taus_3[:, : min(3, taus_raw.shape[1])] = taus_raw[:, : min(3, taus_raw.shape[1])]
+            shp = [int(x) for x in uci["shape"]]
+            bc_list = [str(x) for x in uci["bc"]]
+            cell_coords = uci["cell_coords"]
+            p_axes = (
+                dim_lat >= 1 and bc_list[0] == "periodic",
+                dim_lat >= 2 and bc_list[1] == "periodic",
+                dim_lat >= 3 and bc_list[2] == "periodic",
+            )
+            if dim_lat == 2:
+                area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
+            elif dim_lat == 1:
+                area_2d = float(shp[0]) * float(np.linalg.norm(a_3[0]))
+            else:
+                area_2d = float(n_sites)
+
+            for u_orig, v_orig, jm, _ in g_sp.bonds:
+                if u_orig not in s_map or v_orig not in s_map:
+                    continue
+                cu = np.asarray(cell_coords[u_orig], dtype=np.int64)
+                cv = np.asarray(cell_coords[v_orig], dtype=np.int64)
+                su = int(g_sp.sublattice_labels[u_orig])
+                sv = int(g_sp.sublattice_labels[v_orig])
+                # Handle L_k == 2 merged periodic wrap multi-edges by splitting into (+1, -1) halves!
+                dc_choices: List[List[int]] = []
+                for ax in range(dim_lat):
+                    raw_dc = int(cv[ax] - cu[ax])
+                    if bc_list[ax] == "periodic":
+                        Lk = shp[ax]
+                        if Lk == 2 and abs(raw_dc) == 1 and bool(g_sp.has_periodic_wrap_multiedges):
+                            dc_choices.append([+1, -1])
+                        else:
+                            dc_min = ((raw_dc + (Lk // 2)) % Lk) - (Lk // 2)
+                            dc_choices.append([int(dc_min)])
+                    else:
+                        dc_choices.append([raw_dc])
+                # Cartesian product over `dc_choices` (1, 2, or 4 images)
+                combos: List[List[int]] = [[]]
+                for ch_ax in dc_choices:
+                    combos = [prev + [val] for prev in combos for val in ch_ax]
+                w_split = 1.0 / float(len(combos))
+                for dc_vec in combos:
+                    dr_3 = np.asarray(dc_vec, dtype=np.float64) @ a_3 + (taus_3[sv] - taus_3[su])
+                    bonds_out.append((s_map[u_orig], s_map[v_orig], (e_scale * w_split) * jm, dr_3))
+        else:
+            area_2d = float(n_sites)
+            p_axes = (False, False, False)
+            for u_orig, v_orig, jm, _ in g_sp.bonds:
+                if u_orig in s_map and v_orig in s_map:
+                    dr_3 = pos3[s_map[v_orig]] - pos3[s_map[u_orig]]
+                    bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, dr_3))
+
+        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d), p_axes, u_str
+
+    if sp.is_frustrated_2d_spin:
+        fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
+        vac_set = set(fm2.vacancy_sites)
+        act = [i for i in range(fm2.n_sites) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        n_sites = len(act)
+        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
+        pos3[:, :2] = fm2.site_positions[act]
+        site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
+        if abs(fm2.pinning_field) > 1.0e-15:
+            for idx_a, s_orig in enumerate(act):
+                if int(fm2.three_color_labels[s_orig]) == int(fm2.pinning_sublattice):
+                    site_h[idx_a, 2] += e_scale * fm2.pinning_field
+        for b in fm2.bonds:
+            if b.u in s_map and b.v in s_map:
+                j_mat = e_scale * (np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec))
+                dr_3 = pos3[s_map[b.v]] - pos3[s_map[b.u]]
+                bonds_out.append((s_map[b.u], s_map[b.v], j_mat, dr_3))
+        return n_sites, bonds_out, site_h, pos3, g_phys, float(n_sites), (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str
+
+    if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
+        kx, ky, kz = sp.resolved_kitaev_couplings()
+        j_iso = 0.0 if sp.family == "kitaev_honeycomb" else float(sp.J)
+        gam = float(sp.Gamma) if sp.family == "jkgamma_j3" else 0.0
+        j3 = float(sp.J3) if sp.family == "jkgamma_j3" else 0.0
+        hc = JKGammaJ3Honeycomb(
+            sp.l1, sp.l2, J=j_iso, K=kx, Gamma=gam, J3=j3, bc_x=sp.bc_x, bc_y=sp.bc_y
+        )
+        n_sites = hc.P
+        a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
+        tau = np.array([0.0, 1.0 / math.sqrt(3.0), 0.0], dtype=np.float64)
+        # Exact nearest-neighbor vectors from sublattice A to sublattice B
+        delta_map = {
+            "z": tau,
+            "x": tau - a2,
+            "y": tau + a1 - a2,
+        }
+        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
+        for r1 in range(sp.l1):
+            for r2 in range(sp.l2):
+                i0 = hc.site_index(r1, r2, 0)
+                i1 = hc.site_index(r1, r2, 1)
+                pos3[i0] = r1 * a1 + r2 * a2
+                pos3[i1] = r1 * a1 + r2 * a2 + tau
+        k_map = {"x": kx, "y": ky, "z": kz}
+        off_map = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}
+        ax_idx = {"x": 0, "y": 1, "z": 2}
+        for u, v, ch in hc.nn_bonds:
+            jm = j_iso * np.eye(3, dtype=np.float64)
+            jm[ax_idx[ch], ax_idx[ch]] += k_map[ch]
+            ai, bi = off_map[ch]
+            jm[ai, bi] += gam
+            jm[bi, ai] += gam
+            # `hc.nn_bonds` always orders `u` on sublattice A (`u % 2 == 0`) -> `v` on sublattice B
+            dr_3 = delta_map[ch] if (int(u) % 2 == 0) else -delta_map[ch]
+            bonds_out.append((int(u), int(v), e_scale * jm, dr_3.copy()))
+        if abs(j3) > 1.0e-15:
+            j3_delta = [2.0 * delta_map["z"] - delta_map["x"] - delta_map["y"]]  # fallback minimum image
+            _ = j3_delta
+            b_box = np.vstack([sp.l1 * a1[:2], sp.l2 * a2[:2]])
+            b_inv = np.linalg.inv(b_box)
+            for u, v in hc.j3_bonds:
+                d2 = pos3[int(v), :2] - pos3[int(u), :2]
+                frac = d2 @ b_inv
+                for ax, is_p in enumerate((sp.bc_x == "periodic", sp.bc_y == "periodic")):
+                    if is_p:
+                        frac[ax] -= np.rint(frac[ax])
+                dr_2 = frac @ b_box
+                bonds_out.append((int(u), int(v), (e_scale * j3) * np.eye(3, dtype=np.float64), np.array([dr_2[0], dr_2[1], 0.0])))
+        site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
+        area_2d = float(sp.l1 * sp.l2) * (0.5 * math.sqrt(3.0))
+        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str
+
+    if sp.family == "heisenberg_xyz_chain":
+        vac_set = set(sp.vacancy_sites or ())
+        p_full = sp.P
+        act = [i for i in range(p_full) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        n_sites = len(act)
+        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
+        pos3[:, 0] = np.asarray(act, dtype=np.float64)
+        jx = float(sp.J if sp.Jx is None else sp.Jx)
+        jy = float(sp.J if sp.Jy is None else sp.Jy)
+        jz = float(sp.J if sp.Jz is None else sp.Jz)
+        j_mat = e_scale * (np.diag([jx, jy, jz]) + _dm_antisymmetric_matrix(sp.Dm))
+        is_p = bool(sp.bc_x == "periodic" and p_full > 2)
+        n_raw = p_full if is_p else (p_full - 1)
+        for i in range(n_raw):
+            j = (i + 1) % p_full
+            if i in s_map and j in s_map and s_map[i] != s_map[j]:
+                bonds_out.append((s_map[i], s_map[j], j_mat.copy(), np.array([1.0, 0.0, 0.0], dtype=np.float64)))
+        site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
+        return n_sites, bonds_out, site_h, pos3, g_phys, float(p_full), (is_p, False, False), u_str
+
+    msg = f"Family {sp.family!r} is not supported by Directed-Loop SSE QMC."
+    raise SolverRefusalError(msg, {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": msg})
+
+
+def audit_sse_sign_problem(
+    spec: SpinModelSpec | Mapping[str, Any],
+    *,
+    energy_unit: str | None = None,
+    field_tesla: Sequence[float] | None = None,
+    g_tensor_override: np.ndarray | None = None,
+) -> SSESignAudit:
+    """
+    Audits whether `spec` admits a sign-problem-free `U(1)_n` Directed-Loop SSE worldline representation.
+    Never raises on sign-problem or symmetry failure; returns `SSESignAudit(eligible=...)` (use
+    `SSECompiledLattice.from_spec` or `run_sse_thermodynamics` for deterministic `SolverRefusalError`).
+    """
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    try:
+        n_sites, bonds_raw, site_h, _pos, _g, _area, _p_ax, _u = _extract_raw_spin_half_bonds_and_geometry(
+            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        )
+    except SolverRefusalError as exc:
+        return SSESignAudit(
+            eligible=False,
+            family=sp.family,
+            num_sites=0,
+            num_bonds=0,
+            quantization_axis=np.array([0.0, 0.0, 1.0]),
+            is_su2_isotropic=False,
+            sublattice_signs=np.zeros(0, dtype=np.int64),
+            frustrated_cycle_witness=None,
+            reason=str(exc),
+        )
+
+    ok_u1, n_hat, is_iso, reason_u1 = _detect_u1_quantization_axis(bonds_raw, site_h)
+    if not ok_u1:
+        return SSESignAudit(
+            eligible=False,
+            family=sp.family,
+            num_sites=n_sites,
+            num_bonds=len(bonds_raw),
+            quantization_axis=n_hat,
+            is_su2_isotropic=False,
+            sublattice_signs=np.ones(n_sites, dtype=np.int64),
+            frustrated_cycle_witness=None,
+            reason=reason_u1,
+        )
+
+    rot = _orthonormal_frame_from_axis(n_hat)
+    # Build signed XY adjacency graph: `J_xy > 0` requires `tau_u * tau_v == -1`, `J_xy < 0` requires `tau_u * tau_v == +1`
+    adj: List[List[Tuple[int, int]]] = [[] for _ in range(n_sites)]
+    for u, v, jm, _ in bonds_raw:
+        jr = rot @ jm @ rot.T
+        j_xy = 0.5 * float(jr[0, 0] + jr[1, 1])
+        if abs(j_xy) > 1.0e-13:
+            req_prod = -1 if (j_xy > 0.0) else +1
+            adj[u].append((v, req_prod))
+            adj[v].append((u, req_prod))
+
+    tau = np.zeros(n_sites, dtype=np.int64)
+    parent = np.full(n_sites, -1, dtype=np.int64)
+    depth = np.zeros(n_sites, dtype=np.int64)
+
+    for root in range(n_sites):
+        if tau[root] != 0:
+            continue
+        tau[root] = 1
+        q: deque[int] = deque([root])
+        while q:
+            u = q.popleft()
+            for v, req_prod in adj[u]:
+                want_v = int(tau[u]) * int(req_prod)
+                if tau[v] == 0:
+                    tau[v] = want_v
+                    parent[v] = u
+                    depth[v] = depth[u] + 1
+                    q.append(v)
+                elif tau[v] != want_v:
+                    # Reconstruct explicit odd-frustrated XY cycle witness between `u` and `v`!
+                    path_u: List[int] = []
+                    path_v: List[int] = []
+                    cu, cv = u, v
+                    while depth[cu] > depth[cv]:
+                        path_u.append(int(cu))
+                        cu = int(parent[cu])
+                    while depth[cv] > depth[cu]:
+                        path_v.append(int(cv))
+                        cv = int(parent[cv])
+                    while cu != cv and cu >= 0 and cv >= 0:
+                        path_u.append(int(cu))
+                        path_v.append(int(cv))
+                        cu = int(parent[cu])
+                        cv = int(parent[cv])
+                    lca = [int(cu)] if cu >= 0 else []
+                    witness = path_u + lca + list(reversed(path_v)) + ([path_u[0]] if path_u else [int(u)])
+                    return SSESignAudit(
+                        eligible=False,
+                        family=sp.family,
+                        num_sites=n_sites,
+                        num_bonds=len(bonds_raw),
+                        quantization_axis=n_hat,
+                        is_su2_isotropic=is_iso,
+                        sublattice_signs=np.where(tau != 0, tau, 1),
+                        frustrated_cycle_witness=witness,
+                        reason=(
+                            f"Geometric XY frustration causes a QMC negative-sign problem on odd cycle {witness}; "
+                            "use 'tpq', 'ftlm', 'purification', 'metts', or 'classical_spin_mc'."
+                        ),
+                    )
+
+    return SSESignAudit(
+        eligible=True,
+        family=sp.family,
+        num_sites=n_sites,
+        num_bonds=len(bonds_raw),
+        quantization_axis=n_hat,
+        is_su2_isotropic=is_iso,
+        sublattice_signs=tau,
+        frustrated_cycle_witness=None,
+        reason="Sign-problem-free U(1) worldline representation certified.",
+    )
+
+
+@dataclass
+class SSECompiledLattice:
+    """Compiled sign-problem-free `S = 1/2` bond table and Syljuåsen-Sandvik transition tables."""
+
+    family: str
+    energy_unit: str
+    num_sites: int
+    num_bonds: int
+    bond_u: np.ndarray          # (N_b,) int32
+    bond_v: np.ndarray          # (N_b,) int32
+    bond_jxy_abs: np.ndarray    # (N_b,) float64
+    bond_jz: np.ndarray         # (N_b,) float64
+    bond_dr: np.ndarray         # (N_b, 3) float64
+    bond_c_shift: np.ndarray    # (N_b,) float64
+    total_c_shift_meV: float
+    weights_6: np.ndarray       # (N_b, 6) float64
+    p_exit: np.ndarray          # (N_b, 6, 4, 4) float64
+    site_positions: np.ndarray  # (N, 3) float64
+    site_fields_z_meV: np.ndarray  # (N,) float64 along `quantization_axis`
+    quantization_axis: np.ndarray  # (3,) float64
+    g_tensor: np.ndarray        # (3, 3) float64
+    g_parallel: float           # `||g @ quantization_axis||`
+    chi_vv_parallel_emu_per_mol: float
+    area_2d: float
+    periodic_axes: Tuple[bool, bool, bool]
+    sign_audit: SSESignAudit
+    max_table_bounce_prob: float
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        energy_unit: str | None = None,
+        field_tesla: Sequence[float] | None = None,
+        g_tensor_override: np.ndarray | None = None,
+    ) -> "SSECompiledLattice":
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        audit = audit_sse_sign_problem(
+            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        )
+        if not audit.eligible:
+            raise SolverRefusalError(
+                audit.reason,
+                {
+                    "solver": "sse_qmc",
+                    "eligible": False,
+                    "family": sp.family,
+                    "frustrated_cycle_witness": audit.frustrated_cycle_witness,
+                    "reason": audit.reason,
+                    "recommended_alternatives": ["tpq", "ftlm", "purification", "metts", "classical_spin_mc"],
+                },
+            )
+
+        n_sites, bonds_raw, site_h, pos3, g_phys, area_2d, p_axes, u_str = _extract_raw_spin_half_bonds_and_geometry(
+            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        )
+        n_hat = audit.quantization_axis
+        rot = _orthonormal_frame_from_axis(n_hat)
+        hz_sites = site_h @ n_hat
+
+        # Ensure every site has degree >= 1 when `n_sites >= 2` by pairing any isolated site with a zero-coupling bond
+        deg = np.zeros(n_sites, dtype=np.int64)
+        bond_list: List[Tuple[int, int, float, float, np.ndarray]] = []
+        for u, v, jm, dr_3 in bonds_raw:
+            jr = rot @ jm @ rot.T
+            j_xy_abs = abs(0.5 * float(jr[0, 0] + jr[1, 1]))
+            j_z = float(jr[2, 2])
+            bond_list.append((int(u), int(v), j_xy_abs, j_z, dr_3.copy()))
+            deg[int(u)] += 1
+            deg[int(v)] += 1
+
+        if n_sites >= 2:
+            for i in range(n_sites):
+                if deg[i] == 0:
+                    j_partner = (i + 1) % n_sites
+                    bond_list.append((i, j_partner, 0.0, 0.0, np.zeros(3, dtype=np.float64)))
+                    deg[i] += 1
+                    deg[j_partner] += 1
+
+        n_b = len(bond_list)
+        b_u = np.zeros(n_b, dtype=np.int32)
+        b_v = np.zeros(n_b, dtype=np.int32)
+        b_jxy = np.zeros(n_b, dtype=np.float64)
+        b_jz = np.zeros(n_b, dtype=np.float64)
+        b_dr = np.zeros((n_b, 3), dtype=np.float64)
+        b_c = np.zeros(n_b, dtype=np.float64)
+        w6_all = np.zeros((n_b, 6), dtype=np.float64)
+        p_all = np.zeros((n_b, 6, 4, 4), dtype=np.float64)
+        max_b_prob = 0.0
+
+        for ib, (u, v, jxy_a, jz_v, dr_3) in enumerate(bond_list):
+            b_u[ib] = u
+            b_v[ib] = v
+            b_jxy[ib] = jxy_a
+            b_jz[ib] = jz_v
+            b_dr[ib] = dr_3
+            hu_b = float(hz_sites[u]) / float(max(1, int(deg[u])))
+            hv_b = float(hz_sites[v]) / float(max(1, int(deg[v])))
+            cb, w6, pex, mb = _build_bond_directed_loop_table(jxy_a, jz_v, hu_b, hv_b)
+            b_c[ib] = cb
+            w6_all[ib] = w6
+            p_all[ib] = pex
+            if mb > max_b_prob:
+                max_b_prob = mb
+
+        g_par = float(np.linalg.norm(g_phys @ n_hat))
+        chi_vv = 0.0
+        if (
+            isinstance(sp.metadata, Mapping)
+            and isinstance(sp.metadata.get("operator_dictionary"), Mapping)
+            and sp.metadata["operator_dictionary"].get("chi_vv_emu_per_mol") is not None
+        ):
+            vv_mat = np.asarray(sp.metadata["operator_dictionary"]["chi_vv_emu_per_mol"], dtype=np.float64).reshape(3, 3)
+            chi_vv = float(n_hat @ vv_mat @ n_hat)
+
+        return cls(
+            family=sp.family,
+            energy_unit=u_str,
+            num_sites=n_sites,
+            num_bonds=n_b,
+            bond_u=b_u,
+            bond_v=b_v,
+            bond_jxy_abs=b_jxy,
+            bond_jz=b_jz,
+            bond_dr=b_dr,
+            bond_c_shift=b_c,
+            total_c_shift_meV=float(np.sum(b_c)),
+            weights_6=w6_all,
+            p_exit=p_all,
+            site_positions=pos3,
+            site_fields_z_meV=hz_sites,
+            quantization_axis=n_hat,
+            g_tensor=g_phys,
+            g_parallel=g_par,
+            chi_vv_parallel_emu_per_mol=chi_vv,
+            area_2d=area_2d,
+            periodic_axes=p_axes,
+            sign_audit=audit,
+            max_table_bounce_prob=max_b_prob,
+        )
+
+
+@dataclass
+class SSEQMCResult:
+    """Finite-temperature thermodynamics, spin stiffness, and Matsubara correlations from Directed-Loop SSE QMC."""
+
+    temperatures_K: np.ndarray
+    internal_energy_per_site_meV: np.ndarray
+    internal_energy_err_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_err_J_per_mol_K: np.ndarray
+    magnetization_per_site_muB: np.ndarray
+    magnetization_err_muB: np.ndarray
+    chi_parallel_emu_per_mol: np.ndarray
+    chi_parallel_err_emu_per_mol: np.ndarray
+    staggered_structure_factor_zz: np.ndarray
+    staggered_structure_factor_err: np.ndarray
+    staggered_susceptibility_zz_per_meV: np.ndarray
+    staggered_susceptibility_err_per_meV: np.ndarray
+    spin_stiffness_2d_meV: np.ndarray
+    spin_stiffness_2d_err_meV: np.ndarray
+    spin_stiffness_over_bkt_threshold: np.ndarray  # `rho_s^{2D} / ((2 / pi) k_B T)` (`>= 1` in 2D superfluid/quasi-LRO)
+    spin_stiffness_axes_per_site_meV: np.ndarray   # (N_T, 3) `<J_alpha^2> / (beta * N)`
+    spin_stiffness_axes_err_meV: np.ndarray        # (N_T, 3)
+    mean_expansion_order: np.ndarray
+    cutoff_L: np.ndarray
+    mean_bounce_rate: np.ndarray
+    q_vectors: np.ndarray | None
+    equal_time_sq_zz: np.ndarray | None
+    equal_time_sq_zz_err: np.ndarray | None
+    matsubara_omegas_meV: np.ndarray | None        # (N_T, N_Omega)
+    chi_zz_matsubara: np.ndarray | None            # (N_T, N_q, N_Omega)
+    chi_zz_matsubara_err: np.ndarray | None        # (N_T, N_q, N_Omega)
+    f_sum_c2_zz: np.ndarray | None                 # (N_T, N_q)
+    num_sites: int
+    num_bonds: int
+    quantization_axis: np.ndarray
+    sign_audit: Dict[str, Any]
+    backend_used: str
+    elapsed_s: float
+
+
+@dataclass
+class SSEDynamicalContinuationResult:
+    """Real-frequency `S^{zz}(q, omega; T)`, `chi''_{zz}(q, omega; T)` and NMR `1/T_1` continued from SSE Matsubara data."""
+
+    temperature_K: float
+    method_used: str
+    q_vectors: np.ndarray              # (N_q, 3)
+    omegas_meV: np.ndarray             # (N_w,)
+    sqw_zz_per_meV: np.ndarray         # (N_q, N_w) `S^{zz}(q, w; T) = 2 chi''(q, w) / (1 - exp(-beta w))`
+    chi_imag_zz_per_meV: np.ndarray    # (N_q, N_w) `chi''_{zz}(q, w) = pi * w * B(q, w)`
+    relaxation_density: np.ndarray     # (N_q, N_w) `B(q, w) >= 0`
+    static_chi_target: np.ndarray      # (N_q,)
+    static_chi_measured: np.ndarray    # (N_q,)
+    f_sum_c2_target: np.ndarray        # (N_q,)
+    f_sum_c2_measured: np.ndarray      # (N_q,)
+    nmr_isotope: str | None
+    nmr_inv_t1_s_inv: float | None
+    nmr_inv_t1_T_s_inv_K_inv: float | None
+    audit: Dict[str, Any]
+    elapsed_s: float
+
+
+def _jackknife_mean_and_err(bin_vals: np.ndarray) -> Tuple[float, float]:
+    n_b = int(bin_vals.size)
+    mean_v = float(np.mean(bin_vals))
+    if n_b <= 1:
+        return mean_v, 0.0
+    tot = float(np.sum(bin_vals))
+    loo = (tot - bin_vals) / float(n_b - 1)
+    loo_mean = float(np.mean(loo))
+    var_jk = float(n_b - 1) / float(n_b) * float(np.sum((loo - loo_mean) ** 2))
+    return mean_v, math.sqrt(max(0.0, var_jk))
+
+
+def _jackknife_nonlinear_1d(
+    bins_a: np.ndarray,
+    bins_b: np.ndarray,
+    bins_c: np.ndarray | None,
+    fn: Any,
+) -> Tuple[float, float]:
+    n_b = int(bins_a.size)
+    ma = float(np.mean(bins_a))
+    mb = float(np.mean(bins_b))
+    mc = 0.0 if bins_c is None else float(np.mean(bins_c))
+    full_v = float(fn(ma, mb, mc))
+    if n_b <= 1:
+        return full_v, 0.0
+    sa = float(np.sum(bins_a))
+    sb = float(np.sum(bins_b))
+    sc = 0.0 if bins_c is None else float(np.sum(bins_c))
+    inv = 1.0 / float(n_b - 1)
+    loo = np.empty(n_b, dtype=np.float64)
+    for k in range(n_b):
+        ak = (sa - float(bins_a[k])) * inv
+        bk = (sb - float(bins_b[k])) * inv
+        ck = 0.0 if bins_c is None else (sc - float(bins_c[k])) * inv
+        loo[k] = float(fn(ak, bk, ck))
+    lm = float(np.mean(loo))
+    var_jk = float(n_b - 1) / float(n_b) * float(np.sum((loo - lm) ** 2))
+    return full_v, math.sqrt(max(0.0, var_jk))
+
+
+def _run_single_temp_sse_py(
+    lat: SSECompiledLattice,
+    beta: float,
+    n_therm: int,
+    n_sweeps: int,
+    n_bins: int,
+    q_exp_minus_iqr: np.ndarray | None,  # (N_q, N) complex128
+    n_matsubara: int,
+    tau_samples: int,
+    seed: int,
+) -> Dict[str, Any]:
+    """Pure-Python reference Directed-Loop SSE QMC runner for one inverse temperature `beta`."""
+    rng = np.random.default_rng(int(seed))
+    n_s = lat.num_sites
+    n_b = lat.num_bonds
+    if n_s == 1:
+        # Exact single-spin analytical fallback
+        h0 = float(lat.site_fields_z_meV[0])
+        x = 0.5 * beta * h0
+        mz = 0.5 * math.tanh(x)
+        u_val = -h0 * mz
+        ch = 1.0 / math.cosh(x) if abs(x) < 300.0 else 0.0
+        cv_dimless = (x * ch) ** 2
+        chi_ion = 0.25 * beta * (ch * ch)
+        return {
+            "bin_n": np.zeros(n_bins),
+            "bin_n2": np.zeros(n_bins),
+            "bin_mz": np.full(n_bins, mz * n_s),
+            "bin_mz2": np.full(n_bins, 0.25),
+            "bin_stag_eq": np.full(n_bins, 0.25),
+            "bin_stag_chi": np.full(n_bins, chi_ion),
+            "bin_j2": np.zeros((n_bins, 3)),
+            "cutoff_L": 4,
+            "bounce_rate": 0.0,
+            "analytic_1site": (u_val, cv_dimless, mz, chi_ion),
+        }
+
+    # Spin state `sigma[i] in {0 (-1/2), 1 (+1/2)}`
+    sigma = rng.integers(0, 2, size=n_s, dtype=np.int32)
+    L_cut = max(16, int(2.0 * beta * max(1.0, lat.total_c_shift_meV) + 8))
+    # Operator string: `0` = identity, `(b << 1) | 2` = diagonal on bond `b`, `(b << 1) | 3` = off-diagonal on bond `b`
+    op_str = np.zeros(L_cut, dtype=np.int32)
+    n_ops = 0
+
+    bu = lat.bond_u
+    bv = lat.bond_v
+    b_dr = lat.bond_dr
+    w6 = lat.weights_6
+    p_exit = lat.p_exit
+    sub_sgn = lat.sign_audit.sublattice_signs.astype(np.float64)
+
+    sweeps_per_bin = max(1, int(n_sweeps) // int(n_bins))
+    total_meas = sweeps_per_bin * int(n_bins)
+
+    bin_n = np.zeros(n_bins, dtype=np.float64)
+    bin_n2 = np.zeros(n_bins, dtype=np.float64)
+    bin_mz = np.zeros(n_bins, dtype=np.float64)
+    bin_mz2 = np.zeros(n_bins, dtype=np.float64)
+    bin_stag_eq = np.zeros(n_bins, dtype=np.float64)
+    bin_stag_chi = np.zeros(n_bins, dtype=np.float64)
+    bin_j2 = np.zeros((n_bins, 3), dtype=np.float64)
+
+    has_q = q_exp_minus_iqr is not None and int(q_exp_minus_iqr.shape[0]) > 0
+    n_q = int(q_exp_minus_iqr.shape[0]) if has_q else 0
+    n_wm = max(0, int(n_matsubara))
+    bin_sq_eq = np.zeros((n_bins, n_q), dtype=np.float64) if has_q else None
+    bin_mq_mean = np.zeros((n_bins, n_q), dtype=np.complex128) if (has_q and n_wm > 0) else None
+    bin_chi_iw = np.zeros((n_bins, n_q, n_wm), dtype=np.float64) if (has_q and n_wm > 0) else None
+    bin_noff_bond = np.zeros((n_bins, n_b), dtype=np.float64) if (has_q and n_wm > 0) else None
+
+    wm_grid = (2.0 * math.pi / beta) * np.arange(n_wm, dtype=np.float64) if n_wm > 0 else np.zeros(0)
+
+    total_leg_steps = 0
+    total_bounces = 0
+    n_loops_fixed = 4
+    therm_worm_count = 0
+    therm_worm_steps = 0
+    therm_n_sum = 0
+    therm_n_cnt = 0
+
+    for sw in range(int(n_therm) + total_meas):
+        if (sw & 63) == 0:
+            stm_check_stopped()
+
+        # 1. Diagonal update across `p = 0 .. L_cut - 1`
+        for p in range(L_cut):
+            code = int(op_str[p])
+            if code == 0:
+                b = int(rng.integers(0, n_b))
+                su = int(sigma[bu[b]])
+                sv = int(sigma[bv[b]])
+                st_d = (su << 1) | sv  # 0=(--), 1=(-+), 2=(+-), 3=(++)
+                w_d = float(w6[b, st_d])
+                prob = (beta * float(n_b) * w_d) / float(L_cut - n_ops)
+                if prob >= 1.0 or float(rng.random()) < prob:
+                    op_str[p] = (b + 1) << 1
+                    n_ops += 1
+            elif (code & 1) == 0:
+                b = (code >> 1) - 1
+                su = int(sigma[bu[b]])
+                sv = int(sigma[bv[b]])
+                st_d = (su << 1) | sv
+                w_d = float(w6[b, st_d])
+                prob = float(L_cut - n_ops + 1) / (beta * float(n_b) * w_d)
+                if prob >= 1.0 or float(rng.random()) < prob:
+                    op_str[p] = 0
+                    n_ops -= 1
+            else:
+                b = (code >> 1) - 1
+                sigma[bu[b]] ^= 1
+                sigma[bv[b]] ^= 1
+
+        # 2. Build linked-vertex list for the `m = n_ops` non-identity vertices
+        m = n_ops
+        if m > 0:
+            v_slot = np.empty(m, dtype=np.int32)
+            v_bond = np.empty(m, dtype=np.int32)
+            v_state = np.empty(m, dtype=np.int32)
+            link = np.full(4 * m, -1, dtype=np.int32)
+            first_leg = np.full(n_s, -1, dtype=np.int32)
+            last_leg = np.full(n_s, -1, dtype=np.int32)
+
+            vi = 0
+            for p in range(L_cut):
+                code = int(op_str[p])
+                if code == 0:
+                    continue
+                b = (code >> 1) - 1
+                is_off = code & 1
+                u = int(bu[b])
+                v = int(bv[b])
+                su = int(sigma[u])
+                sv = int(sigma[v])
+                if is_off == 0:
+                    v_state[vi] = (su << 1) | sv
+                else:
+                    # `su == 0, sv == 1` -> state 4 (`-+ -> +-`); `su == 1, sv == 0` -> state 5 (`+- -> -+`)
+                    v_state[vi] = 4 if (su == 0) else 5
+                    sigma[u] ^= 1
+                    sigma[v] ^= 1
+                v_slot[vi] = p
+                v_bond[vi] = b
+
+                l0 = 4 * vi
+                l1 = l0 + 1
+                l2 = l0 + 2
+                l3 = l0 + 3
+                if first_leg[u] < 0:
+                    first_leg[u] = l0
+                else:
+                    lu = last_leg[u]
+                    link[lu] = l0
+                    link[l0] = lu
+                last_leg[u] = l2
+
+                if first_leg[v] < 0:
+                    first_leg[v] = l1
+                else:
+                    lv = last_leg[v]
+                    link[lv] = l1
+                    link[l1] = lv
+                last_leg[v] = l3
+                vi += 1
+
+            for i in range(n_s):
+                fl = int(first_leg[i])
+                if fl >= 0:
+                    ll = int(last_leg[i])
+                    link[ll] = fl
+                    link[fl] = ll
+
+            # 3. Directed-loop worm updates: MUST run a FIXED configuration-independent integer `n_loops_fixed`
+            # per sweep during measurements to preserve exact Markov-chain detailed balance
+            # [A. W. Sandvik, AIP Conf. Proc. 1297, 135 (2010), Sec. 4.2]!
+            max_single_worm = max(8192, 256 * 4 * m)
+
+            for _ in range(n_loops_fixed):
+                start_leg = int(rng.integers(0, 4 * m))
+                cur_leg = start_leg
+                saved_vstate = v_state.copy()
+                steps_this = 0
+                closed = False
+                while steps_this < max_single_worm:
+                    steps_this += 1
+                    v_idx = cur_leg >> 2
+                    e_leg = cur_leg & 3
+                    b_id = int(v_bond[v_idx])
+                    st_cur = int(v_state[v_idx])
+                    probs = p_exit[b_id, st_cur, e_leg]
+                    r_u = float(rng.random())
+                    c0 = float(probs[0])
+                    c1 = c0 + float(probs[1])
+                    c2 = c1 + float(probs[2])
+                    if r_u < c0:
+                        x_leg = 0
+                    elif r_u < c1:
+                        x_leg = 1
+                    elif r_u < c2:
+                        x_leg = 2
+                    else:
+                        x_leg = 3
+                    if x_leg == e_leg:
+                        total_bounces += 1
+                    v_state[v_idx] = int(_NEXT_VSTATE_TABLE[st_cur, e_leg, x_leg])
+                    out_global_leg = 4 * v_idx + x_leg
+                    if out_global_leg == start_leg:
+                        closed = True
+                        break
+                    nxt_leg = int(link[out_global_leg])
+                    if nxt_leg == start_leg:
+                        closed = True
+                        break
+                    cur_leg = nxt_leg
+                if not closed:
+                    v_state[:] = saved_vstate
+                else:
+                    total_leg_steps += steps_this
+                    if sw < int(n_therm):
+                        therm_worm_count += 1
+                        therm_worm_steps += steps_this
+
+            # Write updated vertex types back to `op_str` and update slice-0 `sigma`
+            for vi in range(m):
+                b_id = int(v_bond[vi])
+                is_off = 1 if int(v_state[vi]) >= 4 else 0
+                op_str[v_slot[vi]] = ((b_id + 1) << 1) | is_off
+            for i in range(n_s):
+                fl = int(first_leg[i])
+                if fl >= 0:
+                    st_f = int(v_state[fl >> 2])
+                    lg_f = fl & 3
+                    sigma[i] = (_STATE_MASKS[st_f] >> lg_f) & 1
+                else:
+                    if float(rng.random()) < 0.5:
+                        sigma[i] ^= 1
+        else:
+            # Zero operators in string: all spins are free!
+            flips = rng.integers(0, 2, size=n_s, dtype=np.int32)
+            sigma ^= flips
+
+        # Adaptive cutoff & fixed loop-count calibration during thermalization ONLY
+        if sw < int(n_therm):
+            needed = int((4 * n_ops) // 3) + 12
+            if needed > L_cut:
+                op_new = np.zeros(needed, dtype=np.int32)
+                op_new[:L_cut] = op_str
+                op_str = op_new
+                L_cut = needed
+            therm_n_sum += n_ops
+            therm_n_cnt += 1
+            if ((sw + 1) % 32 == 0 or sw == int(n_therm) - 1) and therm_worm_count > 0 and therm_n_cnt > 0:
+                avg_n = max(0.5, float(therm_n_sum) / float(therm_n_cnt))
+                avg_len = max(1.0, float(therm_worm_steps) / float(therm_worm_count))
+                n_loops_fixed = max(2, min(512, int(round((2.0 * avg_n) / avg_len))))
+                therm_worm_count = 0
+                therm_worm_steps = 0
+                therm_n_sum = 0
+                therm_n_cnt = 0
+            continue
+
+        # 4. Measurement sweep!
+        b_idx = (sw - int(n_therm)) // sweeps_per_bin
+        if b_idx >= n_bins:
+            break
+
+        sz_0 = sigma.astype(np.float64) - 0.5  # (-0.5, +0.5)
+        mz_tot = float(np.sum(sz_0))
+        bin_n[b_idx] += float(n_ops)
+        bin_n2[b_idx] += float(n_ops * n_ops)
+        bin_mz[b_idx] += mz_tot
+        bin_mz2[b_idx] += mz_tot * mz_tot
+
+        # Propagate through the `m = n_ops` non-identity vertices for winding current, staggered S^z, and Matsubara chi(q, i*Omega_m)
+        j_cur = np.zeros(3, dtype=np.float64)
+        stag_cur = float(np.dot(sub_sgn, sz_0))
+        stag_sum = 0.0
+        stag_sq_sum = 0.0
+
+        mq_cur: np.ndarray | None = None
+        mq_sum: np.ndarray | None = None
+        mq_sq_sum: np.ndarray | None = None
+        off_k_list: List[int] = []
+        off_dmq_list: List[np.ndarray] = []
+
+        if has_q:
+            assert q_exp_minus_iqr is not None
+            mq_cur = q_exp_minus_iqr @ sz_0  # (N_q,) complex128
+            mq_sum = np.zeros(n_q, dtype=np.complex128)
+            mq_sq_sum = np.zeros(n_q, dtype=np.float64)
+
+        if n_ops == 0:
+            bin_stag_eq[b_idx] += (stag_cur * stag_cur) / float(n_s)
+            bin_stag_chi[b_idx] += beta * (stag_cur * stag_cur) / float(n_s)
+            if has_q and mq_cur is not None and bin_sq_eq is not None:
+                mq2 = np.abs(mq_cur) ** 2
+                bin_sq_eq[b_idx] += mq2 / float(n_s)
+                if n_wm > 0 and bin_chi_iw is not None and bin_mq_mean is not None:
+                    bin_mq_mean[b_idx] += mq_cur
+                    bin_chi_iw[b_idx, :, 0] += beta * mq2 / float(n_s)
+        else:
+            sz_run = sz_0.copy()
+            k_nonid = 0
+            for p in range(L_cut):
+                code = int(op_str[p])
+                if code == 0:
+                    continue
+                stag_sum += stag_cur
+                stag_sq_sum += stag_cur * stag_cur
+                if has_q and mq_cur is not None and mq_sum is not None and mq_sq_sum is not None:
+                    mq_sum += mq_cur
+                    mq_sq_sum += np.abs(mq_cur) ** 2
+
+                if (code & 1) != 0:
+                    b_id = (code >> 1) - 1
+                    u = int(bu[b_id])
+                    v = int(bv[b_id])
+                    # Before flip: if `sz_run[u] > 0` (`+1/2` at u, `-1/2` at v), `+` hops `u -> v` (`+dr`)
+                    # and `Delta S_u = -1`, `Delta S_v = +1`!
+                    hop_sgn = 1.0 if (sz_run[u] > 0.0) else -1.0
+                    j_cur += hop_sgn * b_dr[b_id]
+                    sz_run[u] = -sz_run[u]
+                    sz_run[v] = -sz_run[v]
+                    stag_cur += hop_sgn * (sub_sgn[v] - sub_sgn[u])
+                    if has_q and mq_cur is not None and q_exp_minus_iqr is not None:
+                        dmq = hop_sgn * (q_exp_minus_iqr[:, v] - q_exp_minus_iqr[:, u])
+                        mq_cur = mq_cur + dmq
+                        if n_wm > 1:
+                            off_k_list.append(k_nonid)
+                            off_dmq_list.append(dmq)
+                        if n_wm > 0 and bin_noff_bond is not None:
+                            bin_noff_bond[b_idx, b_id] += 1.0
+                k_nonid += 1
+
+            inv_n = 1.0 / float(n_ops)
+            inv_nn1 = 1.0 / float(n_ops * (n_ops + 1))
+            bin_stag_eq[b_idx] += (stag_sq_sum * inv_n) / float(n_s)
+            bin_stag_chi[b_idx] += beta * ((stag_sum * stag_sum + stag_sq_sum) * inv_nn1) / float(n_s)
+            bin_j2[b_idx] += j_cur * j_cur
+
+            if has_q and mq_sum is not None and mq_sq_sum is not None and bin_sq_eq is not None:
+                bin_sq_eq[b_idx] += (mq_sq_sum * inv_n) / float(n_s)
+                if n_wm > 0 and bin_chi_iw is not None and bin_mq_mean is not None:
+                    bin_mq_mean[b_idx] += mq_sum * inv_n
+                    bin_chi_iw[b_idx, :, 0] += beta * ((np.abs(mq_sum) ** 2 + mq_sq_sum) * inv_nn1) / float(n_s)
+                    if n_wm > 1 and len(off_k_list) > 0:
+                        dmq_mat = np.asarray(off_dmq_list, dtype=np.complex128)  # (N_off, N_q)
+                        off_idx_arr = np.asarray(off_k_list, dtype=np.int64)
+                        n_ts = max(1, int(tau_samples))
+                        acc_m = np.zeros((n_q, n_wm - 1), dtype=np.float64)
+                        wm_pos = wm_grid[1:]  # (N_wm - 1,)
+                        inv_wm2 = 1.0 / (wm_pos * wm_pos)
+                        for _ in range(n_ts):
+                            taus_all = np.sort(rng.uniform(0.0, beta, size=n_ops))
+                            taus_off = taus_all[off_idx_arr]  # (N_off,)
+                            phases = np.exp(1j * np.outer(wm_pos, taus_off))  # (N_wm - 1, N_off)
+                            # `(N_wm - 1, N_off) @ (N_off, N_q) -> (N_wm - 1, N_q)`
+                            f_wq = phases @ dmq_mat
+                            acc_m += (np.abs(f_wq.T) ** 2) * inv_wm2[None, :]
+                        bin_chi_iw[b_idx, :, 1:] += (acc_m / float(n_ts)) / (beta * float(n_s))
+
+    inv_sw = 1.0 / float(sweeps_per_bin)
+    out: Dict[str, Any] = {
+        "bin_n": bin_n * inv_sw,
+        "bin_n2": bin_n2 * inv_sw,
+        "bin_mz": bin_mz * inv_sw,
+        "bin_mz2": bin_mz2 * inv_sw,
+        "bin_stag_eq": bin_stag_eq * inv_sw,
+        "bin_stag_chi": bin_stag_chi * inv_sw,
+        "bin_j2": bin_j2 * inv_sw,
+        "cutoff_L": int(L_cut),
+        "bounce_rate": float(total_bounces) / float(max(1, total_leg_steps)),
+    }
+    if has_q and bin_sq_eq is not None:
+        out["bin_sq_eq"] = bin_sq_eq * inv_sw
+    if has_q and n_wm > 0 and bin_chi_iw is not None and bin_mq_mean is not None and bin_noff_bond is not None:
+        out["bin_chi_iw"] = bin_chi_iw * inv_sw
+        out["bin_mq_mean"] = bin_mq_mean * inv_sw
+        out["bin_noff_bond"] = bin_noff_bond * inv_sw
+    return out
+
+
+def run_sse_thermodynamics(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    n_therm: int = 800,
+    n_sweeps: int = 2400,
+    n_bins: int = 10,
+    q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
+    n_matsubara: int = 0,
+    matsubara_tau_samples: int = 4,
+    field_tesla: Sequence[float] | None = None,
+    energy_unit: str | None = None,
+    g_tensor_override: np.ndarray | None = None,
+    seed: int = 42,
+    use_cpp: bool = True,
+) -> SSEQMCResult:
+    """
+    Runs sign-problem-free Syljuåsen-Sandvik Directed-Loop Stochastic Series Expansion (`SSE`) QMC
+    across `temperatures_K`, returning exact quantum thermodynamics, winding-number spin stiffness
+    `rho_s(T, H)`, and optional momentum-resolved Matsubara susceptibilities `chi^{zz}(q, i*Omega_m)`.
+    """
+    t0 = time.perf_counter()
+    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    lat = SSECompiledLattice.from_spec(
+        sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+    )
+
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of positive temperatures [K].")
+    n_t = int(temps.size)
+    nb = max(2, int(n_bins))
+    n_sw = max(nb, (int(n_sweeps) // nb) * nb)
+    n_th = max(10, int(n_therm))
+    n_wm = max(0, int(n_matsubara))
+
+    q_3d: np.ndarray | None = None
+    q_phases: np.ndarray | None = None
+    if q_vectors is not None:
+        q_raw = np.asarray(q_vectors, dtype=np.float64)
+        if q_raw.ndim == 1:
+            q_raw = q_raw[:, None]
+        q_3d = np.zeros((q_raw.shape[0], 3), dtype=np.float64)
+        q_3d[:, : min(3, q_raw.shape[1])] = q_raw[:, : min(3, q_raw.shape[1])]
+        q_phases = np.exp(-1j * (q_3d @ lat.site_positions.T))  # (N_q, N_sites)
+    elif n_wm > 0:
+        q_3d = np.zeros((1, 3), dtype=np.float64)
+        q_phases = np.ones((1, lat.num_sites), dtype=np.complex128)
+
+    n_q = 0 if q_3d is None else int(q_3d.shape[0])
+    betas = 1.0 / (KB_MEV_PER_K * temps)
+
+    with scoped_solver_run(
+        action="run_sse_thermodynamics",
+        family=sp.family,
+        solver="sse_qmc",
+    ) as (run_node, is_top):
+        cpp_mod = _try_load_sse_cpp() if (bool(use_cpp) and lat.num_sites >= 2) else None
+        backend = "cpp20_kamestm" if cpp_mod is not None else "python_numpy"
+        if is_top:
+            run_node.init_finite_temperature(
+                temps,
+                solver="sse_qmc",
+                total_units=n_t,
+                total_samples=nb,
+                phase="sse_directed_loop_sampling",
+                backend=backend,
+            )
+
+        per_t_raw: List[Dict[str, Any]] = []
+        if cpp_mod is not None:
+            d_cpp = cpp_mod.run_sse_qmc_cpp(
+                num_sites=int(lat.num_sites),
+                bond_u=np.ascontiguousarray(lat.bond_u, dtype=np.int32),
+                bond_v=np.ascontiguousarray(lat.bond_v, dtype=np.int32),
+                bond_dr=np.ascontiguousarray(lat.bond_dr, dtype=np.float64),
+                weights_6=np.ascontiguousarray(lat.weights_6, dtype=np.float64),
+                p_exit=np.ascontiguousarray(lat.p_exit, dtype=np.float64),
+                sublattice_signs=np.ascontiguousarray(lat.sign_audit.sublattice_signs, dtype=np.float64),
+                total_c_shift=float(lat.total_c_shift_meV),
+                betas=np.ascontiguousarray(betas, dtype=np.float64),
+                n_therm=n_th,
+                n_sweeps=n_sw,
+                n_bins=nb,
+                q_exp_minus_iqr=(
+                    np.zeros((0, lat.num_sites), dtype=np.complex128)
+                    if q_phases is None
+                    else np.ascontiguousarray(q_phases, dtype=np.complex128)
+                ),
+                n_matsubara=n_wm,
+                tau_samples=max(1, int(matsubara_tau_samples)),
+                seed=int(seed),
+            )
+            for ti in range(n_t):
+                item: Dict[str, Any] = {
+                    "bin_n": np.asarray(d_cpp["bin_n"][ti], dtype=np.float64),
+                    "bin_n2": np.asarray(d_cpp["bin_n2"][ti], dtype=np.float64),
+                    "bin_mz": np.asarray(d_cpp["bin_mz"][ti], dtype=np.float64),
+                    "bin_mz2": np.asarray(d_cpp["bin_mz2"][ti], dtype=np.float64),
+                    "bin_stag_eq": np.asarray(d_cpp["bin_stag_eq"][ti], dtype=np.float64),
+                    "bin_stag_chi": np.asarray(d_cpp["bin_stag_chi"][ti], dtype=np.float64),
+                    "bin_j2": np.asarray(d_cpp["bin_j2"][ti], dtype=np.float64),
+                    "cutoff_L": int(d_cpp["cutoff_L"][ti]),
+                    "bounce_rate": float(d_cpp["bounce_rate"][ti]),
+                }
+                if n_q > 0:
+                    item["bin_sq_eq"] = np.asarray(d_cpp["bin_sq_eq"][ti], dtype=np.float64)
+                    if n_wm > 0:
+                        item["bin_chi_iw"] = np.asarray(d_cpp["bin_chi_iw"][ti], dtype=np.float64)
+                        item["bin_mq_mean"] = np.asarray(d_cpp["bin_mq_mean"][ti], dtype=np.complex128)
+                        item["bin_noff_bond"] = np.asarray(d_cpp["bin_noff_bond"][ti], dtype=np.float64)
+                per_t_raw.append(item)
+        else:
+            for ti in range(n_t):
+                stm_check_stopped()
+                per_t_raw.append(
+                    _run_single_temp_sse_py(
+                        lat,
+                        float(betas[ti]),
+                        n_th,
+                        n_sw,
+                        nb,
+                        q_phases,
+                        n_wm,
+                        max(1, int(matsubara_tau_samples)),
+                        int(seed) + 10007 * ti,
+                    )
+                )
+
+        u_out = np.zeros(n_t, dtype=np.float64)
+        u_err = np.zeros(n_t, dtype=np.float64)
+        cv_out = np.zeros(n_t, dtype=np.float64)
+        cv_err = np.zeros(n_t, dtype=np.float64)
+        m_out = np.zeros(n_t, dtype=np.float64)
+        m_err = np.zeros(n_t, dtype=np.float64)
+        chi_out = np.zeros(n_t, dtype=np.float64)
+        chi_err = np.zeros(n_t, dtype=np.float64)
+        st_eq = np.zeros(n_t, dtype=np.float64)
+        st_eq_err = np.zeros(n_t, dtype=np.float64)
+        st_chi = np.zeros(n_t, dtype=np.float64)
+        st_chi_err = np.zeros(n_t, dtype=np.float64)
+        rho_2d = np.zeros(n_t, dtype=np.float64)
+        rho_2d_err = np.zeros(n_t, dtype=np.float64)
+        rho_axes = np.zeros((n_t, 3), dtype=np.float64)
+        rho_axes_err = np.zeros((n_t, 3), dtype=np.float64)
+        mean_n_out = np.zeros(n_t, dtype=np.float64)
+        cut_out = np.zeros(n_t, dtype=np.int64)
+        bounce_out = np.zeros(n_t, dtype=np.float64)
+
+        sq_eq_out = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
+        sq_eq_err = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
+        wm_out = np.zeros((n_t, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
+        chi_iw_out = np.zeros((n_t, n_q, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
+        chi_iw_err = np.zeros((n_t, n_q, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
+        c2_out = np.zeros((n_t, n_q), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
+
+        n_s_f = float(lat.num_sites)
+        c_tot = float(lat.total_c_shift_meV)
+        g_par = float(lat.g_parallel)
+        chi_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_par * g_par)
+        active_p_axes = [ax for ax in range(3) if lat.periodic_axes[ax]]
+
+        for ti in range(n_t):
+            raw = per_t_raw[ti]
+            beta_v = float(betas[ti])
+            cut_out[ti] = int(raw["cutoff_L"])
+            bounce_out[ti] = float(raw["bounce_rate"])
+            if "analytic_1site" in raw:
+                uv, cv_d, mzv, chi_i = raw["analytic_1site"]
+                u_out[ti] = uv
+                cv_out[ti] = R_GAS_J_PER_MOL_K * cv_d
+                m_out[ti] = g_par * mzv
+                chi_out[ti] = chi_pref * chi_i + lat.chi_vv_parallel_emu_per_mol
+                st_eq[ti] = 0.25
+                st_chi[ti] = chi_i
+                continue
+
+            bn = raw["bin_n"]
+            bn2 = raw["bin_n2"]
+            bmz = raw["bin_mz"]
+            bmz2 = raw["bin_mz2"]
+            mean_n_out[ti] = float(np.mean(bn))
+
+            u_bins = (c_tot - bn / beta_v) / n_s_f
+            u_out[ti], u_err[ti] = _jackknife_mean_and_err(u_bins)
+
+            cv_v, cv_e = _jackknife_nonlinear_1d(
+                bn, bn2, None, lambda mn, mn2, _: R_GAS_J_PER_MOL_K * max(0.0, mn2 - mn * mn - mn) / n_s_f
+            )
+            cv_out[ti], cv_err[ti] = cv_v, cv_e
+
+            m_bins = (g_par / n_s_f) * bmz
+            m_out[ti], m_err[ti] = _jackknife_mean_and_err(m_bins)
+
+            ch_v, ch_e = _jackknife_nonlinear_1d(
+                bmz,
+                bmz2,
+                None,
+                lambda mm, mm2, _: chi_pref * (beta_v / n_s_f) * max(0.0, mm2 - mm * mm) + lat.chi_vv_parallel_emu_per_mol,
+            )
+            chi_out[ti], chi_err[ti] = ch_v, ch_e
+
+            st_eq[ti], st_eq_err[ti] = _jackknife_mean_and_err(raw["bin_stag_eq"])
+            st_chi[ti], st_chi_err[ti] = _jackknife_mean_and_err(raw["bin_stag_chi"])
+
+            bj2 = raw["bin_j2"]  # (nb, 3)
+            for ax in range(3):
+                r_ax_bins = bj2[:, ax] / (beta_v * n_s_f)
+                rho_axes[ti, ax], rho_axes_err[ti, ax] = _jackknife_mean_and_err(r_ax_bins)
+            if active_p_axes:
+                j2_avg = np.mean(bj2[:, active_p_axes], axis=1)
+                r2d_bins = j2_avg / (beta_v * float(lat.area_2d))
+                rho_2d[ti], rho_2d_err[ti] = _jackknife_mean_and_err(r2d_bins)
+
+            if n_q > 0 and sq_eq_out is not None and sq_eq_err is not None:
+                bsq = raw["bin_sq_eq"]
+                for iq in range(n_q):
+                    sq_eq_out[ti, iq], sq_eq_err[ti, iq] = _jackknife_mean_and_err(bsq[:, iq])
+                if n_wm > 0 and wm_out is not None and chi_iw_out is not None and chi_iw_err is not None and c2_out is not None:
+                    assert q_3d is not None
+                    wm_out[ti] = (2.0 * math.pi / beta_v) * np.arange(n_wm, dtype=np.float64)
+                    b_chi = raw["bin_chi_iw"]      # (nb, n_q, n_wm)
+                    b_mq = raw["bin_mq_mean"]      # (nb, n_q) complex128
+                    b_noff = np.mean(raw["bin_noff_bond"], axis=0)  # (N_b,)
+                    cos_qdr = np.cos(q_3d @ lat.bond_dr.T)  # (N_q, N_b)
+                    c2_out[ti] = (2.0 * (1.0 - cos_qdr) @ b_noff) / (beta_v * n_s_f)
+
+                    for iq in range(n_q):
+                        # Connected `m = 0` static susceptibility subtracts `(beta / N) |<M_q>|^2` via bias-free Jackknife!
+                        mq_re = np.real(b_mq[:, iq])
+                        mq_im = np.imag(b_mq[:, iq])
+                        c0_v, c0_e = _jackknife_nonlinear_1d(
+                            b_chi[:, iq, 0],
+                            mq_re,
+                            mq_im,
+                            lambda raw0, mre, mim: max(0.0, raw0 - (beta_v / n_s_f) * (mre * mre + mim * mim)),
+                        )
+                        chi_iw_out[ti, iq, 0] = c0_v
+                        chi_iw_err[ti, iq, 0] = c0_e
+                        for iw in range(1, n_wm):
+                            chi_iw_out[ti, iq, iw], chi_iw_err[ti, iq, iw] = _jackknife_mean_and_err(b_chi[:, iq, iw])
+
+            if is_top:
+                run_node.publish_python_finite_temperature(
+                    phase="done" if (ti == n_t - 1) else "sse_directed_loop_sampling",
+                    completed_units=ti + 1,
+                    total_units=n_t,
+                    temp_index=ti,
+                    state_label="done",
+                    u_per_site_meV=float(u_out[ti]),
+                    c_J_mol_K=float(cv_out[ti]),
+                    chi_iso_emu_mol=float(chi_out[ti]),
+                    sample_count=nb,
+                    backend=backend,
+                )
+
+    bkt_thresh = (2.0 / math.pi) * (KB_MEV_PER_K * temps)
+    return SSEQMCResult(
+        temperatures_K=temps.copy(),
+        internal_energy_per_site_meV=u_out,
+        internal_energy_err_meV=u_err,
+        specific_heat_J_per_mol_K=cv_out,
+        specific_heat_err_J_per_mol_K=cv_err,
+        magnetization_per_site_muB=m_out,
+        magnetization_err_muB=m_err,
+        chi_parallel_emu_per_mol=chi_out,
+        chi_parallel_err_emu_per_mol=chi_err,
+        staggered_structure_factor_zz=st_eq,
+        staggered_structure_factor_err=st_eq_err,
+        staggered_susceptibility_zz_per_meV=st_chi,
+        staggered_susceptibility_err_per_meV=st_chi_err,
+        spin_stiffness_2d_meV=rho_2d,
+        spin_stiffness_2d_err_meV=rho_2d_err,
+        spin_stiffness_over_bkt_threshold=rho_2d / np.maximum(1.0e-15, bkt_thresh),
+        spin_stiffness_axes_per_site_meV=rho_axes,
+        spin_stiffness_axes_err_meV=rho_axes_err,
+        mean_expansion_order=mean_n_out,
+        cutoff_L=cut_out,
+        mean_bounce_rate=bounce_out,
+        q_vectors=q_3d,
+        equal_time_sq_zz=sq_eq_out,
+        equal_time_sq_zz_err=sq_eq_err,
+        matsubara_omegas_meV=wm_out,
+        chi_zz_matsubara=chi_iw_out,
+        chi_zz_matsubara_err=chi_iw_err,
+        f_sum_c2_zz=c2_out,
+        num_sites=lat.num_sites,
+        num_bonds=lat.num_bonds,
+        quantization_axis=lat.quantization_axis.copy(),
+        sign_audit=lat.sign_audit.to_dict(),
+        backend_used=backend,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def continue_sse_dynamical_structure_factor(
+    sse_result: SSEQMCResult,
+    *,
+    temp_index: int = 0,
+    omegas_meV: Sequence[float] | np.ndarray | None = None,
+    method: str = "maxent",
+    nmr_isotope: str | None = None,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], np.ndarray | float]] | None = None,
+    field_direction: Sequence[float] | None = None,
+    sample_g_factor: float = 2.0,
+) -> SSEDynamicalContinuationResult:
+    """
+    Analytically continues the SSE Matsubara susceptibility `chi^{zz}(q, i*Omega_m)` at `temp_index`
+    via Bryan SVD `MaxEnt` (`method="maxent"`), 80-digit `Nevanlinna` (`method="nevanlinna"`), or
+    80-digit Thiele `Padé` (`method="pade"`), reconstructing causal real-frequency `chi''_{zz}(q, w)`,
+    KMS-exact `S^{zz}(q, w; T)`, and optional `q`-filtered Moriya NMR `1 / T_1(T)`.
+    """
+    t0 = time.perf_counter()
+    if (
+        sse_result.chi_zz_matsubara is None
+        or sse_result.matsubara_omegas_meV is None
+        or sse_result.q_vectors is None
+        or sse_result.f_sum_c2_zz is None
+    ):
+        raise ValueError(
+            "sse_result has no Matsubara susceptibility data; run `run_sse_thermodynamics(..., q_vectors=..., n_matsubara=16)` first."
+        )
+
+    ti = int(temp_index)
+    t_K = float(sse_result.temperatures_K[ti])
+    beta = 1.0 / (KB_MEV_PER_K * t_K)
+    wm = np.asarray(sse_result.matsubara_omegas_meV[ti], dtype=np.float64)
+    chi_iw = np.asarray(sse_result.chi_zz_matsubara[ti], dtype=np.float64)
+    chi_err = (
+        None
+        if sse_result.chi_zz_matsubara_err is None
+        else np.asarray(sse_result.chi_zz_matsubara_err[ti], dtype=np.float64)
+    )
+    c2_tgt = np.asarray(sse_result.f_sum_c2_zz[ti], dtype=np.float64)
+    q_vecs = np.asarray(sse_result.q_vectors, dtype=np.float64)
+    n_q = int(q_vecs.shape[0])
+
+    if omegas_meV is None:
+        max_c2_scale = float(np.max(np.sqrt(np.maximum(0.0, c2_tgt) / np.maximum(1.0e-8, chi_iw[:, 0]))))
+        w_lim = max(4.0, 3.2 * max_c2_scale, 4.0 * KB_MEV_PER_K * t_K)
+        w_real = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+    else:
+        w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    n_w = int(w_real.size)
+
+    sqw_out = np.zeros((n_q, n_w), dtype=np.float64)
+    chi_im_out = np.zeros((n_q, n_w), dtype=np.float64)
+    b_rel_out = np.zeros((n_q, n_w), dtype=np.float64)
+    st_tgt = chi_iw[:, 0].copy()
+    st_meas = np.zeros(n_q, dtype=np.float64)
+    c2_meas = np.zeros(n_q, dtype=np.float64)
+
+    m_str = str(method).strip().lower()
+    for iq in range(n_q):
+        c0_q = float(chi_iw[iq, 0])
+        if c0_q <= 1.0e-12 or float(c2_tgt[iq]) <= 1.0e-13:
+            # Conserved q = 0 mode (`[H, S^z_{q=0}] == 0 => C_2(0) == 0`): purely elastic Curie delta peak `2*pi * (c0 / beta) * delta(w)`
+            st_meas[iq] = max(0.0, c0_q)
+            continue
+
+        def_w = max(0.25, math.sqrt(max(1.0e-12, float(c2_tgt[iq])) / c0_q))
+        sig_q: Any = None
+        if chi_err is not None:
+            sig_vec = np.maximum(1.0e-4 * c0_q, chi_err[iq])
+            sig_q = sig_vec if m_str == "maxent" else float(np.median(sig_vec))
+
+        if m_str == "maxent":
+            res_q = continue_maxent(
+                wm,
+                chi_iw[iq].astype(np.complex128),
+                w_real,
+                statistics="bosonic",
+                sigma_err=sig_q,
+                norm_m0=c0_q,
+                default_width_meV=def_w,
+            )
+        else:
+            res_q = continue_matsubara(
+                wm,
+                chi_iw[iq].astype(np.complex128),
+                w_real,
+                method=m_str,
+                statistics="bosonic",
+                sigma_err=None if isinstance(sig_q, np.ndarray) else sig_q,
+                norm_m0=c0_q,
+            )
+
+        assert res_q.bosonic_relaxation_density is not None
+        b_q = np.asarray(res_q.bosonic_relaxation_density, dtype=np.float64)
+        b_rel_out[iq] = b_q
+        chi_im_out[iq] = np.asarray(res_q.spectral_density, dtype=np.float64)
+        st_meas[iq] = float(res_q.zero_moment_measured)
+        c2_meas[iq] = float(res_q.second_moment_measured)
+
+        # Overflow-free KMS Fluctuation-Dissipation transform `S^{zz}(q, w; T) = 2 * pi * w * B(q, w) / (1 - exp(-beta * w))`:
+        for iw, wv in enumerate(w_real):
+            bw = max(0.0, float(b_q[iw]))
+            if wv >= 0.0:
+                denom = max(1.0e-30, beta * _expm1c_neg_pos_arg(beta * float(wv)))
+                sqw_out[iq, iw] = (2.0 * math.pi * bw) / denom
+            else:
+                aw = abs(float(wv))
+                denom = max(1.0e-30, beta * _expm1c_neg_pos_arg(beta * aw))
+                s_pos = (2.0 * math.pi * bw) / denom
+                sqw_out[iq, iw] = math.exp(-min(700.0, beta * aw)) * s_pos
+
+    inv_t1: float | None = None
+    inv_t1_T: float | None = None
+    if nmr_isotope is not None:
+        iso = get_nuclear_isotope(str(nmr_isotope))
+        hf_b = list(hyperfine_bonds) if hyperfine_bonds is not None else [((0.0, 0.0, 0.0), 1.0)]
+        i_zero = int(np.argmin(np.abs(w_real)))
+        s_w0 = sqw_out[:, i_zero]  # `(N_q,)` bare spin structure factor `<S^z S^z>(q, w -> 0)` [meV^-1]
+        is_iso = bool(sse_result.sign_audit.get("is_su2_isotropic", False))
+        n_hat = sse_result.quantization_axis
+        if is_iso:
+            # Exact SU(2) isotropy: `S_{ab}(q, 0) = S^{zz}(q, 0) * I_3`
+            s_ten = np.einsum("q,ab->qab", s_w0, np.eye(3, dtype=np.float64))
+            f_dir = (0.0, 0.0, 1.0) if field_direction is None else field_direction
+        else:
+            # Longitudinal fluctuations along `n_hat`: `S_{ab}(q, 0) = S^{zz}(q, 0) * n_hat (x) n_hat`
+            s_ten = np.einsum("q,a,b->qab", s_w0, n_hat, n_hat)
+            f_dir = tuple(float(x) for x in n_hat) if field_direction is None else field_direction
+        m_res = moriya_t1_form_factor_rate(
+            q_vecs,
+            s_ten,
+            hf_b,
+            gamma_MHz_per_T=float(iso.gamma_MHz_per_T),
+            field_direction=f_dir,
+            sqw_is_magnetic_moment_meV_inv=False,
+            sample_g_factor=float(sample_g_factor),
+        )
+        inv_t1 = float(m_res["nmr_inv_t1_s_inv"])
+        inv_t1_T = inv_t1 / t_K
+
+    active_mask = c2_tgt > 1.0e-12
+    sr_rel = (
+        float(np.max(np.abs(st_meas[active_mask] - st_tgt[active_mask]) / np.maximum(1.0e-12, st_tgt[active_mask])))
+        if np.any(active_mask)
+        else 0.0
+    )
+    audit_d: Dict[str, Any] = {
+        "num_q_points": n_q,
+        "inelastic_q_points": int(np.sum(active_mask)),
+        "max_static_sum_rule_rel_error": sr_rel,
+        "strictly_nonnegative_sqw": bool(np.min(sqw_out) >= -1.0e-14),
+    }
+    return SSEDynamicalContinuationResult(
+        temperature_K=t_K,
+        method_used=m_str,
+        q_vectors=q_vecs.copy(),
+        omegas_meV=w_real.copy(),
+        sqw_zz_per_meV=sqw_out,
+        chi_imag_zz_per_meV=chi_im_out,
+        relaxation_density=b_rel_out,
+        static_chi_target=st_tgt,
+        static_chi_measured=st_meas,
+        f_sum_c2_target=c2_tgt.copy(),
+        f_sum_c2_measured=c2_meas,
+        nmr_isotope=nmr_isotope,
+        nmr_inv_t1_s_inv=inv_t1,
+        nmr_inv_t1_T_s_inv_K_inv=inv_t1_T,
+        audit=audit_d,
+        elapsed_s=time.perf_counter() - t0,
+    )

@@ -4,7 +4,7 @@
 
 **Equipoise** は、研究者・学生・LLM エージェントが量子スピン（$S = 1/2$ および $S = 1$）、強相関フェルミオン・多層（2層／3層）2次元 Hubbard / Hubbard–Heisenberg 超伝導（層内 $d_{x^2-y^2}$ 波 vs 層間シングレット $s_\pm$ 波・加圧ニッケル酸化物 $\mathrm{La_3Ni_2O_7}$ / $\mathrm{La_4Ni_3O_{10}}$ 型 $J_\perp$ 機構・3層内外層自己ドーピング）・近藤格子／重い電子系（Doniach RKKY–近藤競合・周期 Anderson 混成ギャップ）・磁性／非磁性不純物（単一不純物 Anderson / Kondo 模型・格子空孔・ED-DMFT / 二層ラング CDMFT）・格子ボソン（超流動–Mott 転移・Bosonization）・結晶場（CEF+SOC から NMR / ESR / ODMR 実験量まで）模型のハミルトニアン構築から対称性診断、複数ソルバーによる基底状態／有限温度／動的応答計算・相互検算、可視化までを一貫実行できる軽量な Python + NumPy 実験環境（実行時の `scipy` / `sympy` 依存ゼロ、MIT License；[`cpp/`](./cpp/README.md) にオプション C++20 / NEON / `kamestm` 高速化カーネル同梱）です。大規模クラスター向けの最速専用ソルバーを目指すのではなく、**Agentic AI との親和性**と**一般的なノート PC で数ミリ秒〜数時間程度で完結する計算規模**の 2点を核に設計されています：
 
-- **Agent 親和性と代数的ガードレール（多体ソルバー本体を LLM にスクラッチ実装させない 2層設計）**: 宣言的模型仕様（`SpinModelSpec`）から Pauli 文字列ハミルトニアンを構築し、演算子規約・単位系・曖昧になりやすい条件の事前明示（`hamiltonian_preview` / `assumption_checklist`）、多項式時間の厳密交換関係・対称性診断（$\lVert [H, W_p] \rVert_{\mathrm{HS}}$、4副格子 Klein 双対性、クラマース縮退）、および登録済み適用条件に基づく不適切ソルバーの拒否（`SolverRefusalError`）を経て、**ED ↔ CAMPS ↔ 自由 Majorana / 符号問題なし Majorana QMC / パウリ安定器 / 有限温度 Kubo・保存セクターソルバー**を同一模型定義上で横断比較し、近似 MPS 上のエネルギー分散 $\sigma_H^2 / P^2$・統計誤差・有限サイズ制約・乱数シードを記録した検算証明書（`ValidationCertificate`）と CDN 不要のインタラクティブ HTML を出力します（`stdio` MCP サーバーとサーバー不要の通常 CLI に両対応。なお KAME 方式の MCP `execute_code`／`.ipynb` ノートブック層は、これら検証済みソルバーのオーケストレーション・実行中 CoW `Snapshot` の途中診断・後処理プロットのためにホスト Python を実行する層であり、物理的妥当性の保証は `provisional == False` かつ `ValidationCertificate` 発行済みのソルバー出力に対してのみ与えられます）。
+- **Agent 親和性と代数的ガードレール（多体ソルバー本体を LLM にスクラッチ実装させない 2層設計）**: 宣言的模型仕様（`SpinModelSpec`）から Pauli 文字列ハミルトニアンを構築し、演算子規約・単位系・曖昧になりやすい条件の事前明示（`hamiltonian_preview` / `assumption_checklist`）、多項式時間の厳密交換関係・対称性診断（$\lVert [H, W_p] \rVert_{\mathrm{HS}}$、4副格子 Klein 双対性、クラマース縮退）、および登録済み適用条件に基づく不適切ソルバーの拒否（`SolverRefusalError`）を経て、**ED ↔ CAMPS ↔ 自由 Majorana / 符号問題なし Majorana & Directed-Loop SSE QMC / パウリ安定器 / 有限温度 Kubo・保存セクターソルバー**を同一模型定義上で横断比較し、近似 MPS 上のエネルギー分散 $\sigma_H^2 / P^2$・統計誤差・有限サイズ制約・乱数シードを記録した検算証明書（`ValidationCertificate`）と CDN 不要のインタラクティブ HTML を出力します（`stdio` MCP サーバーとサーバー不要の通常 CLI に両対応。なお KAME 方式の MCP `execute_code`／`.ipynb` ノートブック層は、これら検証済みソルバーのオーケストレーション・実行中 CoW `Snapshot` の途中診断・後処理プロットのためにホスト Python を実行する層であり、物理的妥当性の保証は `provisional == False` かつ `ValidationCertificate` 発行済みのソルバー出力に対してのみ与えられます）。
 - **ノート PC 1台（数ミリ秒〜2時間程度）で完結する実用スケール**: 既知の可解なゲージ・安定器構造や `UnitaryFrame` エンタングルメント・軌道分離（[物理検算・詳細](./docs/physics_validation.ja.md)）を適材適所で切り替えることで、対話的な対称性確認・小クラスタ相互検算（`P <= 18`）は**数ミリ秒〜数秒**、`3,757` ボクセルの直交3次元相図（`99.3 min`）・`36` スピン（$\dim = 2^{36}$）磁場スキャン（`117.7 min`）・`864` スピン 56温度レプリカ 3D Majorana QMC（`103.9 min`）といった相図・有限サイズスケーリング計算も**一般的なノート PC 上の数十分〜2時間程度**で再現できます（一様離散 Clifford 群サンプリングや `1,000,000` スピン Toric Code 閉ループ計算基底 Born ピン留めも同一基盤に統合）。
 
 ## 5 つの中核技術
@@ -83,6 +83,7 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | 対象領域・計算課題 | 推奨ソルバー | ガードレールと誤差特性 |
 | :--- | :--- | :--- |
 | 純 2D/3D Kitaev（$\lVert [H, W_p] \rVert = 0$, `P <= 864`） | `thermodynamics_majorana_qmc` / `free_majorana` | $[H, W_p] \neq 0$ を `SolverRefusalError` で拒否；10 ビン Jackknife 統計誤差を出力。 |
+| 符号問題なし 1D/2D/3D 非フラストレート `XXZ + h`・二部格子磁性体（`N <= 1,000+`；2D 正方／ハニカム／3D Heisenberg・$\mathrm{YbCl_3}$ $\mathbf{H} \parallel a$ BEC-QCP・2D XY BKT） | `run_sse_thermodynamics`, `audit_sse_sign_problem`, `continue_sse_dynamical_structure_factor` | 傾斜保存軸 $U(1)_{\hat{\mathbf{n}}}$ 自動回転＋$\mathbb{Z}_2$ 二部ボンド符号 BFS を行い、横 XY 奇閉路フラストレーションを奇閉路証跡付き `SolverRefusalError` で拒否；閉 3 状態トライアド最小バウンス Syljuåsen–Sandvik 有向ループ（固定ループ数可逆更新、C++20 `0-ULP` スレッド不変）、Pollock–Ceperley 巻き数スピン剛性率 $\rho_s(T, H)$、Dirichlet／順序統計松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$＋$f$ 総和則 $\to$ `MaxEnt` $S^{zz}(\mathbf{q}, \omega; T)$ & NMR $1/T_1$。 |
 | 保存スピン $U(1)_{S^z}$・Kitaev フラックス・フェルミオン $(N_\uparrow, N_\downarrow), U(1)_N$・近藤 $(N_c, 2 S^z)$ | `SectorResolvedThermalSolver`（`.solve`, `.solve_fermionic_greens`） | $\lVert [H, P_q] \rVert > 0$ を `SectorConservationError` で拒否；完全対角化 `exact_sector_lehmann`（`is_exact=True`）と有限 Krylov 近似 `sector_ftlm`（`is_exact=False`）を分離。 |
 | ハミルトニアン対称性の自動検出と既約表現ブロック縮約（`SU(2)`, 傾斜軸 `U(1)_n`, 並進, 結合スピン空間点群） | `SymmetryReducedSolver`（`discover_symmetries`, `build_irrep_decomposition`, `verify_symmetry_reduction_against_unreduced`） | `[P_q, U_g] = 0` 軸保存監査・射影因子系監査（巡回部分群への安全フォールバック）・次元総和 $\sum g_b \dim H_b = D_{\mathrm{Hilbert}}$ を毎回検証；単一チャネル Wigner–Eckart 則による $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・INS・Moriya $1/T_1$ と $R_{\mathrm{dim}}, R_{\mathrm{time}}$ の分離記録。 |
 | 一般フラストレート小クラスタ（`P <= 20`、スピン 1 `L <= 11`）と $O(D)$ メモリ中規模クラスタ（`P <= 24`、$U(1)_{S^z}$ `N <= 26`） | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics`（`cTPQ`/`mTPQ`）, `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | マルチコア 2-Krylov Kubo `FTLM` と前進接線 Chebyshev `cTPQ` により $[H, \mathcal{M}_\alpha] \neq 0$ での偽の $1/T$ 発散を防止し、2 ベクトル `mTPQ` Legendre 変換および KMS 厳密遵守の実時間 `cTPQ` と自動照合。 |
@@ -104,10 +105,10 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 
 ## 複数手法の相互検算マトリクスとワンコマンド検証
 
-Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **19 領域の組み込み検証スイート**の一括実行［ノート PC で約 15 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
+Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **20 領域の組み込み検証スイート**の一括実行［ノート PC で約 15 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
 
 ```bash
-# 1. 全 19 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw 等）
+# 1. 全 20 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw,sse 等）
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
@@ -137,6 +138,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `continuation`（`analytic_continuation_spectroscopy`） | 相関 Anderson 不純物 $A_f(\omega)$・Pick 因果性と実周波数 `FLEX` ARPES／光学 $\sigma_{\alpha\alpha}(\Omega)$ | 80 桁 Nevanlinna＋Pick PSD $\leftrightarrow$ Bryan SVD MaxEnt $\leftrightarrow$ 80 桁 Thiele Padé $\leftrightarrow$ 多セクター厳密 Lehmann & $C_4$ Wannier Kubo Drude 監査 | $< 1.5 \times 10^{-2}$（$C_4 < 10^{-14}$） |
 | `rixs`（`rixs_and_magnetic_raman`） | 2D Kitaev Loudon–Fleury ラマン・Knolle $E_g$ 等方性と内殻正孔 RIXS `SC`/`NSC` チャネル | 補木パリティ射影 2-Majorana BdG $\leftrightarrow$ 全 $2^P$ 量子スピン ED（$< 10^{-13}$, $I_{xx}=I_{xy}$）；複素 BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ 漸近 `UCL` RIXS & $q=0,\pi$ 選択則 | $< 1.5 \times 10^{-2}$（ラマン $< 10^{-13}$） |
 | `sdw`（`broken_symmetry_sdw_rpa`） | 2 軌道 Kanamori 金属 SDW Goldstone モード・アンフォールディング ARPES/RPA・$2P\times 2P$ 縦応答 | Ward–Takahashi $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$；Ku–Berlijn–Lee $1\times 1 \leftrightarrow 2\times 2$ 超格子展開一致；自己無撞着 HF 有限差分 $\leftrightarrow$ 結合 $2P\times 2P$ 縦 RPA | $< 10^{-9}$（WT $< 10^{-11}$） |
+| `sse`（`sse_qmc`） | 傾斜磁場 $U(1)_{\hat{\mathbf{n}}}$ XXZ トーラス $u(T), C_v(T), \chi_\parallel(T), \rho_s(T)$・松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$ と XY 奇閉路拒否 | Syljuåsen–Sandvik Directed-Loop SSE QMC（傾斜軸自動回転＋巻き数剛性率＋順序統計松原 & $f$ 総和則）$\leftrightarrow$ 全 $2^N$ 空間 Lehmann 厳密 Gibbs & フラストレート XY 奇閉路拒否 | $< 3.5\sigma$（MC 誤差 $< 10^{-2}$） |
 
 ## 代表ベンチマーク
 

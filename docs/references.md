@@ -172,3 +172,9 @@
 - J. R. Schrieffer, X.-G. Wen, and S.-C. Zhang, "Dynamic spin fluctuations and the bag mechanism of high-$T_c$ superconductivity," *Phys. Rev. B* **39**, 11663–11679 (1989). [doi:10.1103/PhysRevB.39.11663](https://doi.org/10.1103/PhysRevB.39.11663)
 - J. Knolle, I. Eremin, A. V. Chubukov, and R. Moessner, "Theory of itinerant magnetic excitations in the spin-density-wave phase of iron-based superconductors," *Phys. Rev. B* **81**, 140506(R) (2010). [doi:10.1103/PhysRevB.81.140506](https://doi.org/10.1103/PhysRevB.81.140506), [arXiv:1002.1668](https://arxiv.org/abs/1002.1668)
 - W. Ku, T. Berlijn, and C.-C. Lee, "Unfolding First-Principles Band Structures," *Phys. Rev. Lett.* **104**, 216401 (2010). [doi:10.1103/PhysRevLett.104.216401](https://doi.org/10.1103/PhysRevLett.104.216401), [arXiv:1002.4218](https://arxiv.org/abs/1002.4218)
+
+## 15. Directed-Loop Stochastic Series Expansion (SSE) Quantum Monte Carlo & Winding-Number Spin Stiffness
+
+- E. L. Pollock and D. M. Ceperley, "Path-integral computation of superfluid densities," *Phys. Rev. B* **36**, 8343–8352 (1987). [doi:10.1103/PhysRevB.36.8343](https://doi.org/10.1103/PhysRevB.36.8343)
+- O. F. Syljuåsen and A. W. Sandvik, "Quantum Monte Carlo with directed loops," *Phys. Rev. E* **66**, 046701 (2002). [doi:10.1103/PhysRevE.66.046701](https://doi.org/10.1103/PhysRevE.66.046701), [arXiv:cond-mat/0202316](https://arxiv.org/abs/cond-mat/0202316)
+- A. W. Sandvik, "Computational Studies of Quantum Spin Systems," *AIP Conf. Proc.* **1297**, 135–338 (2010). [doi:10.1063/1.3518900](https://doi.org/10.1063/1.3518900), [arXiv:1101.3281](https://arxiv.org/abs/1101.3281)

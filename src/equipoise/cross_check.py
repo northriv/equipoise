@@ -291,6 +291,7 @@ def compare_finite_t_solvers(
             "tpq",
             "metts",
             "majorana_qmc",
+            "sse_qmc",
         ]
     else:
         cand_list = [str(s).strip().lower() for s in solvers]
@@ -485,6 +486,34 @@ def compare_finite_t_solvers(
                         if (compute_susceptibility and rm.chi_kubo_tensor_emu_per_mol is not None)
                         else None
                     ),
+                    "elapsed_s": time.perf_counter() - ts0,
+                }
+
+            elif s_name in ("sse", "sse_qmc"):
+                from .sse_qmc import run_sse_thermodynamics
+
+                rsse = run_sse_thermodynamics(
+                    sp,
+                    temps,
+                    n_therm=max(500, 2 * int(qmc_therm_sweeps)),
+                    n_sweeps=max(3000, 5 * int(qmc_meas_sweeps)),
+                    seed=int(seed),
+                )
+                aligned_z = bool(
+                    abs(abs(float(rsse.quantization_axis[2])) - 1.0) <= 1.0e-9
+                    or bool(rsse.sign_audit.get("is_su2_isotropic", False))
+                )
+                runs[s_name] = {
+                    "eligible": True,
+                    "is_exact": False,
+                    "backend_used": rsse.backend_used,
+                    "u_meV": rsse.internal_energy_per_site_meV.tolist(),
+                    "cv_J_mol_K": rsse.specific_heat_J_per_mol_K.tolist(),
+                    "s_J_mol_K": None,
+                    "chi_zz_emu_per_mol": (
+                        rsse.chi_parallel_emu_per_mol.tolist() if (compute_susceptibility and aligned_z) else None
+                    ),
+                    "spin_stiffness_2d_meV": rsse.spin_stiffness_2d_meV.tolist(),
                     "elapsed_s": time.perf_counter() - ts0,
                 }
 
@@ -1757,6 +1786,129 @@ def _suite_broken_symmetry_sdw_rpa(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
+    from .sse_qmc import (
+        audit_sse_sign_problem,
+        continue_sse_dynamical_structure_factor,
+        run_sse_thermodynamics,
+    )
+
+    t0 = time.perf_counter()
+    # 1) 2D Honeycomb Heisenberg + in-plane field H || a (YbCl3-type auto-rotated U(1)_a axis, P = 8 torus):
+    #    Directed-Loop SSE QMC vs Exact 2^8 Full Gibbs across u(T) & longitudinal chi_a(T)
+    sp_hc = SpinModelSpec(
+        family="kitaev_heisenberg",
+        l1=2,
+        l2=2,
+        boundary="torus",
+        J=1.0,
+        K=0.0,
+        B_cryst=(0.45, 0.0, 0.0),
+        g_ab=3.68,
+        g_c=2.44,
+    )
+    temps_hc = (6.0, 18.0)
+    ex_hc = run_ftlm_thermodynamics(sp_hc, temps_hc, method="exact_full")
+    sse_hc = run_sse_thermodynamics(sp_hc, temps_hc, n_therm=1500, n_sweeps=18000, n_bins=10, seed=seed)
+    n_hat = sse_hc.quantization_axis
+    chi_ex_par = np.einsum("a,tab,b->t", n_hat, ex_hc.chi_kubo_tensor_emu_per_mol, n_hat)
+    hc_u_err = float(np.max(np.abs(sse_hc.internal_energy_per_site_meV - ex_hc.internal_energy_per_site_meV)))
+    hc_chi_rel = float(np.max(np.abs(sse_hc.chi_parallel_emu_per_mol - chi_ex_par) / np.maximum(1.0e-6, chi_ex_par)))
+
+    # 2) Periodic 4-site XXZ+field ring: SSE winding-number spin stiffness vs Exact Twisted-BC d^2F/dtheta^2,
+    #    Exact Lehmann Matsubara chi^{zz}(pi, i*Omega_m), & MaxEnt real-frequency S^{zz}(pi, w; T) sum rule
+    sp_r4 = SpinModelSpec(
+        family="heisenberg_xyz_chain",
+        n_sites=4,
+        boundary="periodic",
+        Jx=1.4,
+        Jy=1.4,
+        Jz=0.9,
+        B_cubic=(0.0, 0.0, 0.35),
+    )
+    t_r4 = 4.0
+    beta_r4 = 1.0 / (KB_MEV_PER_K * t_r4)
+    sse_r4 = run_sse_thermodynamics(
+        sp_r4,
+        (t_r4,),
+        n_therm=2000,
+        n_sweeps=30000,
+        n_bins=10,
+        q_vectors=[[0.0], [math.pi]],
+        n_matsubara=6,
+        seed=seed,
+    )
+    id2 = np.eye(2, dtype=np.complex128)
+    sx = 0.5 * np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+    sy = 0.5 * np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+    sz = 0.5 * np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+    sp_p = sx + 1.0j * sy
+    sm_p = sx - 1.0j * sy
+
+    def _op4(m: np.ndarray, idx: int) -> np.ndarray:
+        return np.kron(np.kron(m if idx == 0 else id2, m if idx == 1 else id2), np.kron(m if idx == 2 else id2, m if idx == 3 else id2))
+
+    def _h_twist(th: float) -> np.ndarray:
+        h_mat = np.zeros((16, 16), dtype=np.complex128)
+        for i in range(4):
+            j = (i + 1) % 4
+            h_mat += 0.5 * 1.4 * (np.exp(1.0j * th) * (_op4(sp_p, i) @ _op4(sm_p, j)) + np.exp(-1.0j * th) * (_op4(sm_p, i) @ _op4(sp_p, j)))
+            h_mat += 0.9 * (_op4(sz, i) @ _op4(sz, j)) - 0.35 * _op4(sz, i)
+        return h_mat
+
+    def _f_twist(th: float) -> float:
+        ev = np.linalg.eigvalsh(_h_twist(th))
+        e0 = float(ev[0])
+        return e0 - (1.0 / beta_r4) * float(np.log(np.sum(np.exp(-beta_r4 * (ev - e0)))))
+
+    eps_th = 1.0e-4
+    rho_exact = (_f_twist(eps_th) - 2.0 * _f_twist(0.0) + _f_twist(-eps_th)) / (4.0 * eps_th * eps_th)
+    rho_err = abs(float(sse_r4.spin_stiffness_axes_per_site_meV[0, 0]) - rho_exact)
+
+    evals, evecs = np.linalg.eigh(_h_twist(0.0))
+    bw = np.exp(-beta_r4 * (evals - evals[0]))
+    p_n = bw / float(np.sum(bw))
+    sq_pi = sum(((-1.0) ** i) * _op4(sz, i) for i in range(4))
+    m2_mat = np.abs(evecs.conj().T @ sq_pi @ evecs) ** 2
+    de_mat = evals[:, None] - evals[None, :]
+    assert sse_r4.matsubara_omegas_meV is not None and sse_r4.chi_zz_matsubara is not None
+    wm = sse_r4.matsubara_omegas_meV[0]
+    chi_ex_pi = np.zeros(wm.size, dtype=np.float64)
+    for mi, wv in enumerate(wm):
+        if mi == 0:
+            w_m = np.where(np.abs(de_mat) < 1.0e-12, beta_r4 * p_n[:, None], (p_n[None, :] - p_n[:, None]) / np.where(np.abs(de_mat) < 1.0e-12, 1.0, de_mat))
+            chi_ex_pi[mi] = float(np.sum(w_m * m2_mat)) / 4.0
+        else:
+            chi_ex_pi[mi] = float(np.sum(m2_mat * (p_n[:, None] - p_n[None, :]) * (-de_mat) / (de_mat * de_mat + wv * wv))) / 4.0
+    mats_err = float(np.max(np.abs(sse_r4.chi_zz_matsubara[0, 1] - chi_ex_pi)))
+
+    cont = continue_sse_dynamical_structure_factor(sse_r4, temp_index=0, method="maxent")
+    cont_sr_err = float(cont.audit["max_static_sum_rule_rel_error"])
+
+    # 3) Frustrated triangular XY odd-cycle sign-problem refusal audit
+    aud_tri = audit_sse_sign_problem(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))
+    guardrail_ok = bool((not aud_tri.eligible) and aud_tri.frustrated_cycle_witness is not None)
+
+    disc = max(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, cont_sr_err)
+    tol = 2.5e-2
+    return CrossCheckItem(
+        suite="sse_qmc",
+        title="Directed-Loop SSE QMC vs Exact Gibbs (Honeycomb H||a), Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt",
+        methods_compared=("DirectedLoop_SSE_QMC", "Exact_Full_Gibbs", "Exact_TwistedBC_d2F", "Exact_Lehmann_Matsubara_MaxEnt"),
+        metric_name="max(|Δu|, 0.25·rel_Δχ, |Δρ_s|, |Δχ(π,iΩ_m)|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={
+            "honeycomb_u_err_meV": hc_u_err,
+            "honeycomb_chi_rel": hc_chi_rel,
+            "twist_rho_s_err_meV": rho_err,
+            "matsubara_pi_max_err": mats_err,
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1777,6 +1929,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "analytic_continuation_spectroscopy": ("Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES/Optical", _suite_analytic_continuation_spectroscopy),
     "rixs_and_magnetic_raman": ("2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS", _suite_rixs_and_magnetic_raman),
     "broken_symmetry_sdw_rpa": ("Broken-symmetry SDW HF + Generalized RPA Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & 2Px2P FD Response", _suite_broken_symmetry_sdw_rpa),
+    "sse_qmc": ("Sign-problem-free Directed-Loop SSE QMC vs Exact Gibbs, Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt", _suite_directed_loop_sse_qmc),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1826,11 +1979,13 @@ _SUITE_ALIASES: Dict[str, str] = {
     "sdw": "broken_symmetry_sdw_rpa",
     "goldstone": "broken_symmetry_sdw_rpa",
     "broken_symmetry": "broken_symmetry_sdw_rpa",
+    "sse": "sse_qmc",
+    "directed_loop": "sse_qmc",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 19 built-in multi-method verification suites and their descriptions."""
+    """Lists all 20 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1844,8 +1999,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 19
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 20
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

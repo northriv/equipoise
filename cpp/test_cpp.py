@@ -2439,6 +2439,44 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(r_cpp.chi_longitudinal_zz_imag - r_py.chi_longitudinal_zz_imag))), 1.0e-12)
         self.assertLess(float(np.max(np.abs(r_cpp.chi_charge_cc_imag - r_py.chi_charge_cc_imag))), 1.0e-12)
 
+    def test_directed_loop_sse_qmc_cpp_thread_invariance_and_large_lattice(self) -> None:
+        import os
+        import equipoise as eq
+
+        prev_thr = os.environ.get("EQUIPOISE_NUM_THREADS")
+        try:
+            g_sq = eq.CrystalSpinGraph.square_j1_j2(12, 12, J1=1.0, J2=0.0)
+            sp = g_sq.to_spec()
+            os.environ["EQUIPOISE_NUM_THREADS"] = "1"
+            r1 = eq.run_sse_thermodynamics(
+                sp, [6.0, 12.0], n_therm=400, n_sweeps=1200, n_bins=6, q_vectors=[[0.0, 0.0], [np.pi, np.pi]], n_matsubara=4, seed=77, use_cpp=True
+            )
+            os.environ["EQUIPOISE_NUM_THREADS"] = "4"
+            r4 = eq.run_sse_thermodynamics(
+                sp, [6.0, 12.0], n_therm=400, n_sweeps=1200, n_bins=6, q_vectors=[[0.0, 0.0], [np.pi, np.pi]], n_matsubara=4, seed=77, use_cpp=True
+            )
+            self.assertEqual(r1.backend_used, "cpp20_kamestm")
+            self.assertEqual(r1.num_sites, 144)
+            # Strict 0-ULP determinism across thread counts!
+            self.assertEqual(float(np.max(np.abs(r1.internal_energy_per_site_meV - r4.internal_energy_per_site_meV))), 0.0)
+            self.assertEqual(float(np.max(np.abs(r1.spin_stiffness_2d_meV - r4.spin_stiffness_2d_meV))), 0.0)
+            assert r1.chi_zz_matsubara is not None and r4.chi_zz_matsubara is not None
+            self.assertEqual(float(np.max(np.abs(r1.chi_zz_matsubara - r4.chi_zz_matsubara))), 0.0)
+
+            # N = 400 (`20 x 20` 2D square Heisenberg antiferromagnet, Hilbert space `2^400`) at T = 0.5 J / k_B (~ 5.8 K):
+            g_sq20 = eq.CrystalSpinGraph.square_j1_j2(20, 20, J1=1.0, J2=0.0)
+            r400 = eq.run_sse_thermodynamics(g_sq20.to_spec(), [5.8], n_therm=400, n_sweeps=1200, n_bins=6, seed=99, use_cpp=True)
+            self.assertEqual(r400.num_sites, 400)
+            # Known 2D square S=1/2 Heisenberg energy at T = 0.5 J is ~ -0.635 J (strictly between -0.675 and -0.580)
+            self.assertGreater(float(r400.internal_energy_per_site_meV[0]), -0.675)
+            self.assertLess(float(r400.internal_energy_per_site_meV[0]), -0.580)
+            self.assertGreater(float(r400.staggered_structure_factor_zz[0]), 2.5)
+        finally:
+            if prev_thr is None:
+                os.environ.pop("EQUIPOISE_NUM_THREADS", None)
+            else:
+                os.environ["EQUIPOISE_NUM_THREADS"] = prev_thr
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
