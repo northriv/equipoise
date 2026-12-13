@@ -2101,6 +2101,84 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         np.testing.assert_allclose(ev_cpp["coherence_cce4"], ev_py["coherence_cce4"], atol=1.0e-12)
         np.testing.assert_allclose(ev_cpp["coherence"], ev_py["coherence"], atol=1.0e-12)
 
+    def test_cpp20_camps_persistent_pool_intra_sweep_and_h2_thread_invariance(self) -> None:
+        from equipoise.lattice_graph import CrystalSpinGraph
+
+        try:
+            # 1. JKGammaJ3CampsCpp (3x2 cylinder, P = 12, chi_max = 28): 20-coset Cl_2, <H^2> variance & Magic M_2
+            jkg = cpp.JKGammaJ3CampsCpp(
+                3, 2, -0.18, 1.0, 0.32, 0.10, np.array([0.16, 0.22, -0.14]), np.eye(3), 1.0, False, True
+            )
+            cpp.set_max_threads(1)
+            r_jkg_1 = jkg.run_camps(
+                chi_max=28, n_sweeps=6, mode=2, polish_sweeps=1, seed=2026,
+                n_trials=1, compute_variance=True, compute_magic=True, magic_samples=256,
+            )
+            cpp.set_max_threads(4)
+            r_jkg_4 = jkg.run_camps(
+                chi_max=28, n_sweeps=6, mode=2, polish_sweeps=1, seed=2026,
+                n_trials=1, compute_variance=True, compute_magic=True, magic_samples=256,
+            )
+            self.assertEqual(int(r_jkg_1["disentangle_moves"]), int(r_jkg_4["disentangle_moves"]))
+            self.assertEqual(int(r_jkg_1["num_clifford_gates"]), int(r_jkg_4["num_clifford_gates"]))
+            self.assertAlmostEqual(float(r_jkg_1["energy"]), float(r_jkg_4["energy"]), places=11)
+            self.assertAlmostEqual(float(r_jkg_1["energy_variance"]), float(r_jkg_4["energy_variance"]), places=10)
+            self.assertAlmostEqual(float(r_jkg_1["magic_m2"]), float(r_jkg_4["magic_m2"]), places=12)
+
+            # 2. FermionicCampsCpp (4x2 Hubbard ladder, P = 16, chi_max = 28): 12-coset Z_2^F, <H^2> & pair correlations
+            f2d = cpp.FermionicCampsCpp(
+                "hubbard_2d", 8, False, 1.0, -0.15, 4.0, 0.20, 0.0, 0.0, 3, 3, -1,
+                l1=4, l2=2, periodic_x=False, periodic_y=False, t_perp=1.15,
+            )
+            cpp.set_max_threads(1)
+            r_f_1 = f2d.run_camps(
+                chi_max=28, n_sweeps=5, mode=2, polish_sweeps=1, seed=77,
+                n_trials=1, compute_variance=True, compute_magic=True, magic_samples=192,
+            )
+            cpp.set_max_threads(4)
+            r_f_4 = f2d.run_camps(
+                chi_max=28, n_sweeps=5, mode=2, polish_sweeps=1, seed=77,
+                n_trials=1, compute_variance=True, compute_magic=True, magic_samples=192,
+            )
+            self.assertEqual(int(r_f_1["disentangle_moves"]), int(r_f_4["disentangle_moves"]))
+            self.assertAlmostEqual(float(r_f_1["energy"]), float(r_f_4["energy"]), places=11)
+            self.assertAlmostEqual(float(r_f_1["energy_variance"]), float(r_f_4["energy_variance"]), places=10)
+            self.assertAlmostEqual(float(r_f_1["magic_m2"]), float(r_f_4["magic_m2"]), places=12)
+            np.testing.assert_allclose(r_f_1["pair_rung_singlet_conn"], r_f_4["pair_rung_singlet_conn"], atol=1.0e-11)
+
+            # 3. GenericSpinGraphCampsCpp (12-site 2x2 breathing Kagome with DM & Bx, P = 12, chi_max = 28) + nested scan_parameter
+            bk = CrystalSpinGraph.breathing_kagome_2d(
+                2, 2, J_up=1.0, J_down=0.55, Dm_z=0.18, B_field=(0.20, 0.0, 0.35),
+                bc_x="open", bc_y="open", optimize_1d_ordering=True,
+            )
+            cpp.set_max_threads(1)
+            r_bk_1 = bk.run_camps(chi_max=28, n_sweeps=5, n_trials=1, compute_variance=True, compute_magic=True, seed=99)
+            cpp.set_max_threads(4)
+            r_bk_4 = bk.run_camps(chi_max=28, n_sweeps=5, n_trials=1, compute_variance=True, compute_magic=True, seed=99)
+            self.assertEqual(int(r_bk_1["disentangle_moves"]), int(r_bk_4["disentangle_moves"]))
+            self.assertAlmostEqual(float(r_bk_1["energy"]), float(r_bk_4["energy"]), places=11)
+            self.assertAlmostEqual(float(r_bk_1["energy_variance"]), float(r_bk_4["energy_variance"]), places=10)
+            self.assertAlmostEqual(float(r_bk_1["magic_m2"]), float(r_bk_4["magic_m2"]), places=12)
+
+            from equipoise.lab import scan_parameter
+
+            sc_nest = scan_parameter(
+                bk.to_spec(), "Bx", [0.0, 0.25], solvers=("camps",), chi_max=16, n_sweeps=4, n_trials=2, use_cpp=True
+            )
+            self.assertEqual(len(sc_nest["points"]), 2)
+
+            # 4. Spin1HaldaneCpp FSA-MPO 2-site DMRG (`chi_max = 36`, `L = 12`): exact real matvec determinism
+            s1 = cpp.Spin1HaldaneCpp(12, False, 1.0, 0.12, 0.25, 0.0, 0.0, 0)
+            cpp.set_max_threads(1)
+            r_s1_1 = s1.run_mps(chi_max=36, n_sweeps=6, n_trials=1, compute_gap=False, compute_variance=True, seed=314)
+            cpp.set_max_threads(4)
+            r_s1_4 = s1.run_mps(chi_max=36, n_sweeps=6, n_trials=1, compute_gap=False, compute_variance=True, seed=314)
+            self.assertAlmostEqual(float(r_s1_1["energy"]), float(r_s1_4["energy"]), places=12)
+            self.assertAlmostEqual(float(r_s1_1["energy_variance"]), float(r_s1_4["energy_variance"]), places=11)
+            self.assertAlmostEqual(float(r_s1_1["string_order_bulk"]), float(r_s1_4["string_order_bulk"]), places=12)
+        finally:
+            cpp.set_max_threads(0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

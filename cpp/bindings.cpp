@@ -4332,6 +4332,12 @@ PYBIND11_MODULE(equipoise_cpp, m) {
           "Sets maximum C++ worker threads (0 restores EQUIPOISE_NUM_THREADS / OMP_NUM_THREADS / hardware_concurrency).");
     m.def("get_effective_threads", &equipoise::effective_worker_threads,
           "Returns active C++ worker thread cap.");
+    m.add_object(
+        "_persistent_pool_cleanup",
+        py::capsule(reinterpret_cast<void*>(0x1), [](void*) {
+            equipoise::shutdown_persistent_worker_pool();
+        })
+    );
 
     // 18. General Spin Graph (`GenericSpinGraphCampsCpp`) & Fermion Graph (`FermionGraphCampsCpp`)
     auto parse_bitpacked_pauli_py = [](int num_qubits, const py::object& x_obj, const py::object& z_obj,

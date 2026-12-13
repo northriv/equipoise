@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <complex>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -255,6 +257,7 @@ public:
 
 class StmRunHandleCpp;
 inline std::shared_ptr<StmRunHandleCpp>& tls_active_run_handle_slot() noexcept;
+inline int& tls_parallel_nesting_depth() noexcept;
 
 class StmRunHandleCpp : public std::enable_shared_from_this<StmRunHandleCpp> {
 public:
@@ -265,6 +268,7 @@ public:
         StmRunHandleCpp* handle = nullptr;
         std::shared_ptr<StmRunHandleCpp> prev_tls;
         explicit WorkerPoolGuard(StmRunHandleCpp* h) noexcept : handle(h) {
+            ++tls_parallel_nesting_depth();
             if (handle) {
                 handle->worker_pool_depth_.fetch_add(1, std::memory_order_acq_rel);
                 prev_tls = tls_active_run_handle_slot();
@@ -276,6 +280,7 @@ public:
                 tls_active_run_handle_slot() = std::move(prev_tls);
                 handle->worker_pool_depth_.fetch_sub(1, std::memory_order_acq_rel);
             }
+            --tls_parallel_nesting_depth();
         }
         WorkerPoolGuard(const WorkerPoolGuard&) = delete;
         WorkerPoolGuard& operator=(const WorkerPoolGuard&) = delete;
@@ -659,11 +664,28 @@ inline unsigned int effective_worker_threads() noexcept {
     return std::max(1U, std::thread::hardware_concurrency());
 }
 
+inline int& tls_parallel_nesting_depth() noexcept {
+    thread_local int s_depth = 0;
+    return s_depth;
+}
+
+struct ScopedParallelNestingGuard {
+    bool active = false;
+    explicit ScopedParallelNestingGuard(bool enable = true) noexcept : active(enable) {
+        if (active) ++tls_parallel_nesting_depth();
+    }
+    ~ScopedParallelNestingGuard() {
+        if (active) --tls_parallel_nesting_depth();
+    }
+    ScopedParallelNestingGuard(const ScopedParallelNestingGuard&) = delete;
+    ScopedParallelNestingGuard& operator=(const ScopedParallelNestingGuard&) = delete;
+};
+
 template <typename Fn>
 inline void parallel_for_std_threads(size_t count, Fn&& fn) {
     if (count == 0) return;
     const size_t hw = static_cast<size_t>(effective_worker_threads());
-    if (count == 1 || hw <= 1) {
+    if (count == 1 || hw <= 1 || tls_parallel_nesting_depth() > 0) {
         for (size_t idx = 0; idx < count; ++idx) {
             fn(idx);
         }
@@ -680,6 +702,7 @@ inline void parallel_for_std_threads(size_t count, Fn&& fn) {
     for (size_t w = 0; w < n_workers; ++w) {
         pool.emplace_back([&, parent_ptr]() {
             StmRunHandleCpp::WorkerPoolGuard w_guard(parent_ptr);
+            ScopedParallelNestingGuard nest_guard(true);
             try {
                 while (true) {
                     const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
@@ -694,6 +717,232 @@ inline void parallel_for_std_threads(size_t count, Fn&& fn) {
     }
     for (auto& th : pool) th.join();
     if (worker_exc) std::rethrow_exception(worker_exc);
+}
+
+// Persistent zero-spawn-overhead chunk worker pool for fine-grained intra-sweep CAMPS/DMRG
+// contractions (Pauli-slab environment steps, <H^2> variance, Magic M_2 trajectories, 20-coset
+// Cl_2 Gram eigensolves, and 2-site Lanczos H_eff matvec). Sleeps on a condition variable when
+// idle (0% idle CPU) and automatically falls back to inline single-thread execution whenever:
+//   - an outer parallel loop (`scan_*_stm`, `n_trials > 1`, `parallel_for_std_threads`) is active,
+//   - `effective_worker_threads() <= 1`, or
+//   - estimated work `total_work_units < min_work_to_parallelize`.
+class PersistentChunkWorkerPool {
+public:
+    using TaskCallback = void (*)(void* ctx, std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w);
+
+    static PersistentChunkWorkerPool& instance() {
+        static PersistentChunkWorkerPool s_pool;
+        return s_pool;
+    }
+
+    ~PersistentChunkWorkerPool() {
+        shutdown();
+    }
+
+    void shutdown() noexcept {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(dispatch_mtx_);
+            std::lock_guard<std::mutex> wlk(mtx_);
+            if (stopped_) return;
+            stopped_ = true;
+            ++gen_;
+            to_join.swap(workers_);
+        }
+        cv_start_.notify_all();
+        for (auto& th : to_join) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    template <typename ChunkFn>
+    std::size_t run_chunks(
+        std::size_t count,
+        std::size_t min_items_per_worker,
+        int64_t total_work_units,
+        int64_t min_work_to_parallelize,
+        ChunkFn&& chunk_fn
+    ) {
+        if (count == 0) return 0;
+        const std::size_t min_items = std::max<std::size_t>(1, min_items_per_worker);
+        const auto run_h = current_thread_run_handle();
+        if (tls_parallel_nesting_depth() > 0 || (run_h && run_h->in_worker_pool()) ||
+            total_work_units < min_work_to_parallelize || count < 2 * min_items) {
+            chunk_fn(0, count, 0, 1);
+            return 1;
+        }
+        const std::size_t hw = static_cast<std::size_t>(effective_worker_threads());
+        const std::size_t max_by_items = count / min_items;
+        const std::size_t target_w = std::min<std::size_t>({hw, max_by_items, std::size_t{32}});
+        if (target_w <= 1) {
+            chunk_fn(0, count, 0, 1);
+            return 1;
+        }
+
+        std::unique_lock<std::mutex> dlk(dispatch_mtx_, std::try_to_lock);
+        if (!dlk.owns_lock()) {
+            // Another top-level caller owns the persistent pool concurrently: run inline without blocking!
+            chunk_fn(0, count, 0, 1);
+            return 1;
+        }
+
+        auto trampoline = [](void* raw_ctx, std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w) {
+            auto* fn_ptr = static_cast<std::remove_reference_t<ChunkFn>*>(raw_ctx);
+            (*fn_ptr)(lo, hi, w_idx, n_w);
+        };
+
+        std::size_t n_w = target_w;
+        std::exception_ptr exc = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            if (stopped_) {
+                lk.unlock();
+                chunk_fn(0, count, 0, 1);
+                return 1;
+            }
+            ensure_workers_locked_(n_w - 1);
+            n_w = std::min<std::size_t>(n_w, workers_.size() + 1);
+            if (n_w <= 1) {
+                lk.unlock();
+                chunk_fn(0, count, 0, 1);
+                return 1;
+            }
+            task_cb_ = trampoline;
+            task_ctx_ = static_cast<void*>(std::addressof(chunk_fn));
+            task_count_ = count;
+            active_n_workers_ = n_w;
+            parent_run_ptr_ = run_h.get();
+            worker_exc_ = nullptr;
+            pending_helpers_ = n_w - 1;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+
+        // Calling thread executes chunk 0 while `n_w - 1` persistent helpers execute chunks `1 .. n_w - 1`
+        {
+            ScopedParallelNestingGuard nest_guard(true);
+            const std::size_t lo0 = 0;
+            const std::size_t hi0 = count / n_w + ((0 < (count % n_w)) ? 1 : 0);
+            try {
+                if (hi0 > lo0) chunk_fn(lo0, hi0, 0, n_w);
+            } catch (...) {
+                std::lock_guard<std::mutex> elk(exc_mtx_);
+                if (!worker_exc_) worker_exc_ = std::current_exception();
+            }
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [&]() { return pending_helpers_ == 0; });
+            exc = worker_exc_;
+            worker_exc_ = nullptr;
+            task_cb_ = nullptr;
+            task_ctx_ = nullptr;
+            parent_run_ptr_ = nullptr;
+        }
+        if (exc) std::rethrow_exception(exc);
+        return n_w;
+    }
+
+private:
+    PersistentChunkWorkerPool() = default;
+
+    static void chunk_bounds_(std::size_t count, std::size_t n_w, std::size_t w_idx, std::size_t& lo, std::size_t& hi) noexcept {
+        const std::size_t base = count / n_w;
+        const std::size_t rem = count % n_w;
+        lo = w_idx * base + std::min<std::size_t>(w_idx, rem);
+        hi = lo + base + ((w_idx < rem) ? 1 : 0);
+    }
+
+    void ensure_workers_locked_(std::size_t needed_helpers) {
+        while (workers_.size() < needed_helpers) {
+            const std::size_t helper_idx = workers_.size();  // executes w_idx = helper_idx + 1
+            const uint64_t init_gen = gen_;
+            workers_.emplace_back([this, helper_idx, init_gen]() {
+                uint64_t seen_gen = init_gen;
+                while (true) {
+                    TaskCallback cb = nullptr;
+                    void* ctx = nullptr;
+                    std::size_t cnt = 0;
+                    std::size_t nw = 1;
+                    StmRunHandleCpp* run_ptr = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx_);
+                        cv_start_.wait(lk, [&]() { return stopped_ || gen_ != seen_gen; });
+                        if (stopped_) return;
+                        seen_gen = gen_;
+                        if (helper_idx + 1 >= active_n_workers_) {
+                            continue;
+                        }
+                        cb = task_cb_;
+                        ctx = task_ctx_;
+                        cnt = task_count_;
+                        nw = active_n_workers_;
+                        run_ptr = parent_run_ptr_;
+                    }
+
+                    const std::size_t w_idx = helper_idx + 1;
+                    std::size_t lo = 0, hi = 0;
+                    chunk_bounds_(cnt, nw, w_idx, lo, hi);
+                    if (cb != nullptr && hi > lo) {
+                        StmRunHandleCpp::WorkerPoolGuard w_guard(run_ptr);
+                        ScopedParallelNestingGuard nest_guard(true);
+                        try {
+                            cb(ctx, lo, hi, w_idx, nw);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> elk(exc_mtx_);
+                            if (!worker_exc_) worker_exc_ = std::current_exception();
+                        }
+                    }
+
+                    bool notify_caller = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        if (pending_helpers_ > 0) {
+                            --pending_helpers_;
+                            notify_caller = (pending_helpers_ == 0);
+                        }
+                    }
+                    if (notify_caller) {
+                        cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    std::mutex dispatch_mtx_;
+    std::mutex mtx_;
+    std::mutex exc_mtx_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    uint64_t gen_ = 0;
+    bool stopped_ = false;
+    TaskCallback task_cb_ = nullptr;
+    void* task_ctx_ = nullptr;
+    std::size_t task_count_ = 0;
+    std::size_t active_n_workers_ = 1;
+    std::size_t pending_helpers_ = 0;
+    StmRunHandleCpp* parent_run_ptr_ = nullptr;
+    std::exception_ptr worker_exc_ = nullptr;
+};
+
+template <typename ChunkFn>
+inline std::size_t parallel_for_persistent_chunks(
+    std::size_t count,
+    std::size_t min_items_per_worker,
+    int64_t total_work_units,
+    int64_t min_work_to_parallelize,
+    ChunkFn&& chunk_fn
+) {
+    return PersistentChunkWorkerPool::instance().run_chunks(
+        count, min_items_per_worker, total_work_units, min_work_to_parallelize, std::forward<ChunkFn>(chunk_fn)
+    );
+}
+
+inline void shutdown_persistent_worker_pool() noexcept {
+    PersistentChunkWorkerPool::instance().shutdown();
 }
 
 // Generic 1D Causal-Wavefront Lock-Free STM Parallel-Tempering Runner (shared by 2D & 3D QMC).

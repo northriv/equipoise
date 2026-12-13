@@ -345,6 +345,516 @@ build_stabilizer_disentangler_cpp(const BitPackedPauliSumCpp& stabilizers) {
     return {std::move(gates), std::move(target_qubits), std::move(indep_rows)};
 }
 
+// ============================================================================
+// Shared Threshold-Guarded Multi-Core CAMPS Contraction & Disentangling Kernels
+// ============================================================================
+namespace camps_parallel {
+
+using cd = std::complex<double>;
+using SiteTensor2 = std::array<Eigen::MatrixXcd, 2>;
+using TwoSiteBlock4 = std::array<Eigen::MatrixXcd, 4>;
+
+struct FlatGenTerm {
+    int pc = 0;
+    double w = 0.0;
+    const cd* L_ptr = nullptr;
+    const cd* R_ptr = nullptr;
+};
+
+inline uint64_t splitmix64_draw(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline double splitmix64_uniform01(uint64_t& state) noexcept {
+    return static_cast<double>(splitmix64_draw(state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+inline local_shared_ptr<PooledComplexMatrixSlab> contract_left_step(
+    const BitPackedPauliSumCpp& tab,
+    const local_shared_ptr<PooledComplexMatrixSlab>& l_prev,
+    const SiteTensor2& a_ten,
+    int q
+) {
+    const int m = tab.num_terms;
+    const int dl = static_cast<int>(a_ten[0].rows());
+    const int dr = static_cast<int>(a_ten[0].cols());
+    local_shared_ptr<PooledComplexMatrixSlab> l_next(new PooledComplexMatrixSlab(m, dr, dr));
+    if (m <= 0) return l_next;
+
+    const Eigen::MatrixXcd a0_h = a_ten[0].adjoint();
+    const Eigen::MatrixXcd a1_h = a_ten[1].adjoint();
+    const int64_t flops = static_cast<int64_t>(m) * static_cast<int64_t>(dl) * static_cast<int64_t>(dr) *
+                          static_cast<int64_t>(dl + dr) * 4;
+
+    parallel_for_persistent_chunks(
+        static_cast<std::size_t>(m),
+        std::size_t{8},
+        flops,
+        int64_t{65536},
+        [&](std::size_t r0, std::size_t r1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd t0(dl, dr);
+            Eigen::MatrixXcd t1(dl, dr);
+            for (std::size_t r_sz = r0; r_sz < r1; ++r_sz) {
+                const int r = static_cast<int>(r_sz);
+                const int pc = tab.pauli_at(r, q);
+                auto lp = l_prev->mat(r);
+                t0.noalias() = lp * a_ten[0];
+                t1.noalias() = lp * a_ten[1];
+                auto dst = l_next->mat(r);
+                if (pc == 0) {
+                    dst.noalias() = a0_h * t0;
+                    dst.noalias() += a1_h * t1;
+                } else if (pc == 1) {
+                    dst.noalias() = a0_h * t1;
+                    dst.noalias() += a1_h * t0;
+                } else if (pc == 2) {
+                    dst.noalias() = a0_h * t0;
+                    dst.noalias() -= a1_h * t1;
+                } else {
+                    dst.noalias() = a1_h * t0;
+                    dst.noalias() -= a0_h * t1;
+                    dst *= cd(0.0, 1.0);
+                }
+            }
+        }
+    );
+    return l_next;
+}
+
+inline local_shared_ptr<PooledComplexMatrixSlab> contract_right_step(
+    const BitPackedPauliSumCpp& tab,
+    const local_shared_ptr<PooledComplexMatrixSlab>& r_next,
+    const SiteTensor2& b_ten,
+    int q
+) {
+    const int m = tab.num_terms;
+    const int dl = static_cast<int>(b_ten[0].rows());
+    const int dr = static_cast<int>(b_ten[0].cols());
+    local_shared_ptr<PooledComplexMatrixSlab> r_prev(new PooledComplexMatrixSlab(m, dl, dl));
+    if (m <= 0) return r_prev;
+
+    const Eigen::MatrixXcd b0_h = b_ten[0].adjoint();
+    const Eigen::MatrixXcd b1_h = b_ten[1].adjoint();
+    const int64_t flops = static_cast<int64_t>(m) * static_cast<int64_t>(dl) * static_cast<int64_t>(dr) *
+                          static_cast<int64_t>(dl + dr) * 4;
+
+    parallel_for_persistent_chunks(
+        static_cast<std::size_t>(m),
+        std::size_t{8},
+        flops,
+        int64_t{65536},
+        [&](std::size_t r0, std::size_t r1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd t0(dr, dl);
+            Eigen::MatrixXcd t1(dr, dl);
+            for (std::size_t r_sz = r0; r_sz < r1; ++r_sz) {
+                const int r = static_cast<int>(r_sz);
+                const int pc = tab.pauli_at(r, q);
+                auto rn = r_next->mat(r);
+                t0.noalias() = rn * b0_h;
+                t1.noalias() = rn * b1_h;
+                auto dst = r_prev->mat(r);
+                if (pc == 0) {
+                    dst.noalias() = b_ten[0] * t0;
+                    dst.noalias() += b_ten[1] * t1;
+                } else if (pc == 1) {
+                    dst.noalias() = b_ten[1] * t0;
+                    dst.noalias() += b_ten[0] * t1;
+                } else if (pc == 2) {
+                    dst.noalias() = b_ten[0] * t0;
+                    dst.noalias() -= b_ten[1] * t1;
+                } else {
+                    dst.noalias() = b_ten[0] * t1;
+                    dst.noalias() -= b_ten[1] * t0;
+                    dst *= cd(0.0, 1.0);
+                }
+            }
+        }
+    );
+    return r_prev;
+}
+
+// Zero-slab, support-bounded `[q_min(r), q_max(r)]` parallel Pauli-table expectation evaluator.
+// Precomputes identity boundary environments `L_id[0..P]` and `R_id[0..P]^T` once in `O(P chi^3)`
+// and contracts each Pauli string only across its active support span in L1/L2-resident buffers.
+inline Eigen::VectorXd eval_pauli_expectations(
+    const BitPackedPauliSumCpp& obs,
+    const std::vector<SiteTensor2>& tensors
+) {
+    const int m = obs.num_terms;
+    if (m <= 0) return Eigen::VectorXd();
+    const int p = obs.num_qubits;
+    if (static_cast<int>(tensors.size()) != p) {
+        throw std::invalid_argument("eval_pauli_expectations: MPS length must equal obs.num_qubits");
+    }
+
+    std::vector<SiteTensor2> a_adj(static_cast<std::size_t>(p));
+    int max_chi = 1;
+    for (int q = 0; q < p; ++q) {
+        a_adj[static_cast<std::size_t>(q)][0] = tensors[static_cast<std::size_t>(q)][0].adjoint();
+        a_adj[static_cast<std::size_t>(q)][1] = tensors[static_cast<std::size_t>(q)][1].adjoint();
+        max_chi = std::max({
+            max_chi,
+            static_cast<int>(tensors[static_cast<std::size_t>(q)][0].rows()),
+            static_cast<int>(tensors[static_cast<std::size_t>(q)][0].cols()),
+        });
+    }
+
+    std::vector<Eigen::MatrixXcd> l_id(static_cast<std::size_t>(p + 1));
+    std::vector<Eigen::MatrixXcd> r_id_t(static_cast<std::size_t>(p + 1));
+    l_id[0] = Eigen::MatrixXcd::Ones(1, 1);
+    for (int q = 0; q < p; ++q) {
+        const auto& aq = tensors[static_cast<std::size_t>(q)];
+        const auto& ah = a_adj[static_cast<std::size_t>(q)];
+        const Eigen::MatrixXcd t0 = l_id[static_cast<std::size_t>(q)] * aq[0];
+        const Eigen::MatrixXcd t1 = l_id[static_cast<std::size_t>(q)] * aq[1];
+        l_id[static_cast<std::size_t>(q + 1)].noalias() = ah[0] * t0 + ah[1] * t1;
+    }
+    Eigen::MatrixXcd r_cur = Eigen::MatrixXcd::Ones(1, 1);
+    r_id_t[static_cast<std::size_t>(p)] = r_cur;
+    for (int q = p - 1; q >= 0; --q) {
+        const auto& bq = tensors[static_cast<std::size_t>(q)];
+        const auto& bh = a_adj[static_cast<std::size_t>(q)];
+        const Eigen::MatrixXcd t0 = r_cur * bh[0];
+        const Eigen::MatrixXcd t1 = r_cur * bh[1];
+        Eigen::MatrixXcd r_prev = bq[0] * t0 + bq[1] * t1;
+        r_id_t[static_cast<std::size_t>(q)] = r_prev.transpose();
+        r_cur = std::move(r_prev);
+    }
+
+    const double norm_val = std::real(l_id[static_cast<std::size_t>(p)](0, 0));
+    Eigen::VectorXd out(m);
+    const int64_t flops = static_cast<int64_t>(m) * 4 * static_cast<int64_t>(max_chi) *
+                          static_cast<int64_t>(max_chi) * static_cast<int64_t>(max_chi);
+
+    parallel_for_persistent_chunks(
+        static_cast<std::size_t>(m),
+        std::size_t{16},
+        flops,
+        int64_t{32768},
+        [&](std::size_t r0, std::size_t r1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd cur;
+            Eigen::MatrixXcd nxt;
+            Eigen::MatrixXcd t0;
+            Eigen::MatrixXcd t1;
+            for (std::size_t r_sz = r0; r_sz < r1; ++r_sz) {
+                const int r = static_cast<int>(r_sz);
+                const double sw = obs.signed_weight(r);
+                if (sw == 0.0) {
+                    out(r) = 0.0;
+                    continue;
+                }
+                int q_min = -1;
+                int q_max = -1;
+                for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
+                    const uint64_t supp = obs.x_words[static_cast<std::size_t>(r)][static_cast<std::size_t>(w)] |
+                                          obs.z_words[static_cast<std::size_t>(r)][static_cast<std::size_t>(w)];
+                    if (supp != 0ULL) {
+                        q_min = w * 64 + std::countr_zero(supp);
+                        break;
+                    }
+                }
+                if (q_min < 0) {
+                    out(r) = norm_val * sw;
+                    continue;
+                }
+                for (int w = BitPackedPauliSumCpp::kWords - 1; w >= 0; --w) {
+                    const uint64_t supp = obs.x_words[static_cast<std::size_t>(r)][static_cast<std::size_t>(w)] |
+                                          obs.z_words[static_cast<std::size_t>(r)][static_cast<std::size_t>(w)];
+                    if (supp != 0ULL) {
+                        q_max = w * 64 + (63 - std::countl_zero(supp));
+                        break;
+                    }
+                }
+                q_max = std::min(q_max, p - 1);
+
+                cur = l_id[static_cast<std::size_t>(q_min)];
+                for (int q = q_min; q <= q_max; ++q) {
+                    const int pc = obs.pauli_at(r, q);
+                    const auto& aq = tensors[static_cast<std::size_t>(q)];
+                    const auto& ah = a_adj[static_cast<std::size_t>(q)];
+                    t0.noalias() = cur * aq[0];
+                    t1.noalias() = cur * aq[1];
+                    if (pc == 0) {
+                        nxt.noalias() = ah[0] * t0;
+                        nxt.noalias() += ah[1] * t1;
+                    } else if (pc == 1) {
+                        nxt.noalias() = ah[0] * t1;
+                        nxt.noalias() += ah[1] * t0;
+                    } else if (pc == 2) {
+                        nxt.noalias() = ah[0] * t0;
+                        nxt.noalias() -= ah[1] * t1;
+                    } else {
+                        nxt.noalias() = ah[1] * t0;
+                        nxt.noalias() -= ah[0] * t1;
+                        nxt *= cd(0.0, 1.0);
+                    }
+                    cur.swap(nxt);
+                }
+                const double ex = std::real(cur.cwiseProduct(r_id_t[static_cast<std::size_t>(q_max + 1)]).sum());
+                out(r) = ex * sw;
+            }
+        }
+    );
+    return out;
+}
+
+// Multi-core thread-count-invariant (`diff == 0.0`) Identity-Stratified Right-Canonical Perfect Pauli
+// Sampling for Stabilizer Renyi Entropy `M_2(|Phi_MPS>)` (Lami & Collura, PRL 131, 180401 (2023)).
+inline double estimate_magic_m2_mps(
+    const std::vector<SiteTensor2>& raw_tensors,
+    int n_samples,
+    uint64_t seed
+) {
+    const int p = static_cast<int>(raw_tensors.size());
+    if (p <= 0) return 0.0;
+
+    std::vector<SiteTensor2> rc = raw_tensors;
+    int max_chi = 1;
+    for (int q = p - 1; q > 0; --q) {
+        const int dl = static_cast<int>(rc[static_cast<std::size_t>(q)][0].rows());
+        const int dr = static_cast<int>(rc[static_cast<std::size_t>(q)][0].cols());
+        max_chi = std::max({max_chi, dl, dr});
+        Eigen::MatrixXcd mat(dl, 2 * dr);
+        mat.leftCols(dr) = rc[static_cast<std::size_t>(q)][0];
+        mat.rightCols(dr) = rc[static_cast<std::size_t>(q)][1];
+        Eigen::JacobiSVD<Eigen::MatrixXcd> svd(mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
+        const int rk = std::max(1, static_cast<int>(svd.singularValues().size()));
+        Eigen::MatrixXcd vh = svd.matrixV().adjoint().topRows(rk);
+        rc[static_cast<std::size_t>(q)][0] = vh.leftCols(dr);
+        rc[static_cast<std::size_t>(q)][1] = vh.rightCols(dr);
+        Eigen::MatrixXcd us = svd.matrixU().leftCols(rk) * svd.singularValues().head(rk).asDiagonal();
+        rc[static_cast<std::size_t>(q - 1)][0] = rc[static_cast<std::size_t>(q - 1)][0] * us;
+        rc[static_cast<std::size_t>(q - 1)][1] = rc[static_cast<std::size_t>(q - 1)][1] * us;
+    }
+    const double n0 = std::sqrt(rc[0][0].squaredNorm() + rc[0][1].squaredNorm());
+    if (n0 <= 1.0e-30) {
+        throw std::invalid_argument("MPS state must have non-zero norm");
+    }
+    rc[0][0] /= n0;
+    rc[0][1] /= n0;
+
+    std::vector<Eigen::MatrixXcd> b0_h(static_cast<std::size_t>(p));
+    std::vector<Eigen::MatrixXcd> b1_h(static_cast<std::size_t>(p));
+    for (int q = 0; q < p; ++q) {
+        b0_h[static_cast<std::size_t>(q)] = rc[static_cast<std::size_t>(q)][0].adjoint();
+        b1_h[static_cast<std::size_t>(q)] = rc[static_cast<std::size_t>(q)][1].adjoint();
+    }
+
+    const int total_samples = std::max(1, n_samples);
+    std::vector<double> sample_sq(static_cast<std::size_t>(total_samples), 0.0);
+    const int64_t flops = static_cast<int64_t>(total_samples) * static_cast<int64_t>(p) *
+                          static_cast<int64_t>(max_chi) * static_cast<int64_t>(max_chi) *
+                          static_cast<int64_t>(max_chi) * 6;
+
+    parallel_for_persistent_chunks(
+        static_cast<std::size_t>(total_samples),
+        std::size_t{16},
+        flops,
+        int64_t{65536},
+        [&](std::size_t s0, std::size_t s1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd l_cur, t0, t1, a00, a11, a01, a10;
+            std::array<Eigen::MatrixXcd, 4> cands;
+            for (std::size_t s_sz = s0; s_sz < s1; ++s_sz) {
+                uint64_t rng_state = seed ^ (0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(s_sz) + 1ULL));
+                l_cur = Eigen::MatrixXcd::Ones(1, 1);
+                bool still_id = true;
+                for (int q = 0; q < p; ++q) {
+                    const auto& b = rc[static_cast<std::size_t>(q)];
+                    const auto& bh0 = b0_h[static_cast<std::size_t>(q)];
+                    const auto& bh1 = b1_h[static_cast<std::size_t>(q)];
+                    t0.noalias() = l_cur * b[0];
+                    t1.noalias() = l_cur * b[1];
+                    a00.noalias() = bh0 * t0;
+                    a11.noalias() = bh1 * t1;
+                    a01.noalias() = bh0 * t1;
+                    a10.noalias() = bh1 * t0;
+
+                    cands[0] = a00 + a11;
+                    cands[1] = a01 + a10;
+                    cands[2] = a00 - a11;
+                    cands[3] = cd(0.0, 1.0) * (a10 - a01);
+
+                    std::array<double, 4> wts{};
+                    for (int c = 0; c < 4; ++c) {
+                        wts[static_cast<std::size_t>(c)] = 0.5 * cands[static_cast<std::size_t>(c)].squaredNorm();
+                    }
+                    if (still_id) {
+                        wts[0] = std::max(0.0, wts[0] - std::ldexp(1.0, -(p - q)));
+                    }
+                    const double w_tot = wts[0] + wts[1] + wts[2] + wts[3];
+                    int pick = 3;
+                    if (w_tot > 1.0e-300) {
+                        const double target = splitmix64_uniform01(rng_state) * w_tot;
+                        double acc = 0.0;
+                        for (int c = 0; c < 4; ++c) {
+                            acc += wts[static_cast<std::size_t>(c)];
+                            if (target <= acc) {
+                                pick = c;
+                                break;
+                            }
+                        }
+                    }
+                    l_cur = std::move(cands[static_cast<std::size_t>(pick)]);
+                    still_id = still_id && (pick == 0);
+                }
+                sample_sq[s_sz] = std::norm(l_cur(0, 0));
+            }
+        }
+    );
+
+    double sq_non_id_sum = 0.0;
+    for (int s = 0; s < total_samples; ++s) {
+        sq_non_id_sum += sample_sq[static_cast<std::size_t>(s)];
+    }
+    const double p_id = std::ldexp(1.0, -p);
+    const double xi_est = p_id + (1.0 - p_id) * (sq_non_id_sum / static_cast<double>(total_samples));
+    return std::max(0.0, -std::log(std::max(xi_est, 1.0e-300)));
+}
+
+// Parallel evaluation of 2-qubit Clifford coset entanglement scores (`1000 * trunc_err + S_vN`),
+// reduced deterministically in ascending `ci = 0 .. cosets.size() - 1` order.
+inline int select_best_coset(
+    const TwoSiteBlock4& th_opt,
+    const std::vector<Cl2CosetCpp>& cosets,
+    int chi_max,
+    TwoSiteBlock4& out_best_blk
+) {
+    const std::size_t n_c = cosets.size();
+    if (n_c <= 1) {
+        out_best_blk = th_opt;
+        return 0;
+    }
+    const int dl = static_cast<int>(th_opt[0].rows());
+    const int dr = static_cast<int>(th_opt[0].cols());
+    const int d_min = 2 * std::min(dl, dr);
+    const int64_t flops = static_cast<int64_t>(n_c) * static_cast<int64_t>(2 * dl) *
+                          static_cast<int64_t>(2 * dr) * static_cast<int64_t>(d_min) * 4;
+
+    std::vector<double> scores(n_c, std::numeric_limits<double>::infinity());
+    parallel_for_persistent_chunks(
+        n_c,
+        std::size_t{2},
+        flops,
+        int64_t{65536},
+        [&](std::size_t c0, std::size_t c1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd mat_cut(2 * dl, 2 * dr);
+            Eigen::MatrixXcd gram;
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs;
+            TwoSiteBlock4 cand;
+            for (std::size_t ci = c0; ci < c1; ++ci) {
+                if (ci == 0) {
+                    mat_cut.topLeftCorner(dl, dr) = th_opt[0];
+                    mat_cut.topRightCorner(dl, dr) = th_opt[1];
+                    mat_cut.bottomLeftCorner(dl, dr) = th_opt[2];
+                    mat_cut.bottomRightCorner(dl, dr) = th_opt[3];
+                } else {
+                    const Eigen::Matrix4cd& ud = cosets[ci].u_dag;
+                    for (int s = 0; s < 4; ++s) {
+                        cand[static_cast<std::size_t>(s)] =
+                            ud(s, 0) * th_opt[0] + ud(s, 1) * th_opt[1] + ud(s, 2) * th_opt[2] + ud(s, 3) * th_opt[3];
+                    }
+                    mat_cut.topLeftCorner(dl, dr) = cand[0];
+                    mat_cut.topRightCorner(dl, dr) = cand[1];
+                    mat_cut.bottomLeftCorner(dl, dr) = cand[2];
+                    mat_cut.bottomRightCorner(dl, dr) = cand[3];
+                }
+                if (2 * dl <= 2 * dr) {
+                    gram.noalias() = mat_cut * mat_cut.adjoint();
+                } else {
+                    gram.noalias() = mat_cut.adjoint() * mat_cut;
+                }
+                gs.compute(gram, Eigen::EigenvaluesOnly);
+                const auto& ev = gs.eigenvalues();
+                const int n_ev = static_cast<int>(ev.size());
+                double tot = 0.0;
+                for (int i = 0; i < n_ev; ++i) tot += std::max(0.0, ev(i));
+                if (tot <= 0.0) continue;
+                double s_vn = 0.0;
+                double trunc_err = 0.0;
+                for (int rk_i = 0; rk_i < n_ev; ++rk_i) {
+                    const double pv = std::max(0.0, ev(n_ev - 1 - rk_i)) / tot;
+                    if (pv > 1.0e-15) s_vn -= pv * std::log(pv);
+                    if (rk_i >= chi_max) trunc_err += pv;
+                }
+                scores[ci] = 1000.0 * trunc_err + s_vn;
+            }
+        }
+    );
+
+    int best_c = 0;
+    double best_score = scores[0];
+    for (std::size_t ci = 1; ci < n_c; ++ci) {
+        if (scores[ci] < best_score - 1.0e-9) {
+            best_score = scores[ci];
+            best_c = static_cast<int>(ci);
+        }
+    }
+    if (best_c == 0) {
+        out_best_blk = th_opt;
+    } else {
+        const Eigen::Matrix4cd& ud = cosets[static_cast<std::size_t>(best_c)].u_dag;
+        for (int s = 0; s < 4; ++s) {
+            out_best_blk[static_cast<std::size_t>(s)] =
+                ud(s, 0) * th_opt[0] + ud(s, 1) * th_opt[1] + ud(s, 2) * th_opt[2] + ud(s, 3) * th_opt[3];
+        }
+    }
+    return best_c;
+}
+
+// Parallel accumulation of non-identity 2-site Lanczos `L_r * (P_{pc} Theta) * R_r` terms
+// partitioned across fixed `(s, [c0, c0 + dc))` output column tiles (`kColTile = 8`), guaranteeing
+// zero partial-sum buffers, zero post-reduction overhead, and bit-exact (`0 ULP`) thread-count invariance.
+inline void accumulate_gen_terms_parallel(
+    const std::vector<FlatGenTerm>& flat_gen,
+    const std::array<TwoSiteBlock4, 16>& p_th_by_pc,
+    int dl,
+    int dr,
+    TwoSiteBlock4& th_out
+) {
+    const std::size_t n_terms = flat_gen.size();
+    if (n_terms == 0 || dl <= 0 || dr <= 0) return;
+
+    constexpr int kColTile = 8;
+    const int tiles_per_s = (dr + kColTile - 1) / kColTile;
+    const std::size_t n_tiles = static_cast<std::size_t>(4 * tiles_per_s);
+    const int64_t flops = static_cast<int64_t>(n_terms) * 4 * static_cast<int64_t>(dl) *
+                          static_cast<int64_t>(dr) * static_cast<int64_t>(dl + dr) * 4;
+
+    parallel_for_persistent_chunks(
+        n_tiles,
+        std::size_t{1},
+        flops,
+        int64_t{98304},
+        [&](std::size_t tile0, std::size_t tile1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+            Eigen::MatrixXcd tmp_pr;
+            Eigen::MatrixXcd tmp_lpr;
+            for (std::size_t tid = tile0; tid < tile1; ++tid) {
+                const int s = static_cast<int>(tid / static_cast<std::size_t>(tiles_per_s));
+                const int tb = static_cast<int>(tid % static_cast<std::size_t>(tiles_per_s));
+                const int c0 = tb * kColTile;
+                const int dc = std::min(kColTile, dr - c0);
+                tmp_pr.resize(dl, dc);
+                tmp_lpr.resize(dl, dc);
+                auto dst = th_out[static_cast<std::size_t>(s)].middleCols(c0, dc);
+                for (std::size_t idx = 0; idx < n_terms; ++idx) {
+                    const auto& gt = flat_gen[idx];
+                    const auto& p_th_s = p_th_by_pc[static_cast<std::size_t>(gt.pc)][static_cast<std::size_t>(s)];
+                    Eigen::Map<const Eigen::MatrixXcd> l_map(gt.L_ptr, dl, dl);
+                    Eigen::Map<const Eigen::MatrixXcd> r_sub(gt.R_ptr + c0 * dr, dr, dc);
+                    tmp_pr.noalias() = p_th_s * r_sub;
+                    tmp_lpr.noalias() = l_map * tmp_pr;
+                    dst.noalias() += gt.w * tmp_lpr;
+                }
+            }
+        }
+    );
+}
+
+}  // namespace camps_parallel
+
 struct CampsRunResultCpp {
     double energy = 0.0;
     double energy_per_spin = 0.0;
@@ -668,6 +1178,7 @@ public:
 #if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
         CampsRunResultCpp* res_ptr = results.data();
         dispatch_apply(static_cast<size_t>(trials), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+            ScopedParallelNestingGuard nest_guard(true);
             uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
             res_ptr[t] = this->run_single_trial_(
                 chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
@@ -989,36 +1500,7 @@ private:
         const SiteTensor& a_ten,
         int q
     ) {
-        using cd = std::complex<double>;
-        const int m = h_eff.num_terms;
-        const int dr = static_cast<int>(a_ten[0].cols());
-        local_shared_ptr<PooledComplexMatrixSlab> l_next(new PooledComplexMatrixSlab(m, dr, dr));
-        const Eigen::MatrixXcd a0_h = a_ten[0].adjoint();
-        const Eigen::MatrixXcd a1_h = a_ten[1].adjoint();
-        Eigen::MatrixXcd t0, t1;
-
-        for (int r = 0; r < m; ++r) {
-            int pc = h_eff.pauli_at(r, q);
-            auto lp = l_prev->mat(r);
-            t0.noalias() = lp * a_ten[0];
-            t1.noalias() = lp * a_ten[1];
-            auto dst = l_next->mat(r);
-            if (pc == 0) {
-                dst.noalias() = a0_h * t0;
-                dst.noalias() += a1_h * t1;
-            } else if (pc == 1) {  // X
-                dst.noalias() = a0_h * t1;
-                dst.noalias() += a1_h * t0;
-            } else if (pc == 2) {  // Z
-                dst.noalias() = a0_h * t0;
-                dst.noalias() -= a1_h * t1;
-            } else {  // Y: (OA)_0 = -i A_1, (OA)_1 = +i A_0 => i (A1^H T0 - A0^H T1)
-                dst.noalias() = a1_h * t0;
-                dst.noalias() -= a0_h * t1;
-                dst *= cd(0.0, 1.0);
-            }
-        }
-        return l_next;
+        return camps_parallel::contract_left_step(h_eff, l_prev, a_ten, q);
     }
 
     static local_shared_ptr<PooledComplexMatrixSlab> contract_right_step_(
@@ -1027,37 +1509,7 @@ private:
         const SiteTensor& b_ten,
         int q
     ) {
-        using cd = std::complex<double>;
-        const int m = h_eff.num_terms;
-        const int dl = static_cast<int>(b_ten[0].rows());
-        local_shared_ptr<PooledComplexMatrixSlab> r_prev(new PooledComplexMatrixSlab(m, dl, dl));
-        const Eigen::MatrixXcd b0_h = b_ten[0].adjoint();
-        const Eigen::MatrixXcd b1_h = b_ten[1].adjoint();
-        Eigen::MatrixXcd t0, t1;
-
-        // R_prev = sum_s (OB)_s * R_next * B_s^H
-        for (int r = 0; r < m; ++r) {
-            int pc = h_eff.pauli_at(r, q);
-            auto rn = r_next->mat(r);
-            t0.noalias() = rn * b0_h;
-            t1.noalias() = rn * b1_h;
-            auto dst = r_prev->mat(r);
-            if (pc == 0) {
-                dst.noalias() = b_ten[0] * t0;
-                dst.noalias() += b_ten[1] * t1;
-            } else if (pc == 1) {  // X: (OB)_0 = B_1, (OB)_1 = B_0
-                dst.noalias() = b_ten[1] * t0;
-                dst.noalias() += b_ten[0] * t1;
-            } else if (pc == 2) {  // Z: (OB)_0 = B_0, (OB)_1 = -B_1
-                dst.noalias() = b_ten[0] * t0;
-                dst.noalias() -= b_ten[1] * t1;
-            } else {  // Y: (OB)_0 = -i B_1, (OB)_1 = +i B_0 => i (B_0 * T1 - B_1 * T0)
-                dst.noalias() = b_ten[0] * t1;
-                dst.noalias() -= b_ten[1] * t0;
-                dst *= cd(0.0, 1.0);
-            }
-        }
-        return r_prev;
+        return camps_parallel::contract_right_step(h_eff, r_next, b_ten, q);
     }
 
     CampsRunResultCpp run_single_trial_(
@@ -1232,9 +1684,17 @@ private:
                     gen_groups[pc].push_back({sw, l_slab.mat(r).data(), r_slab.mat(r).data()});
                 }
             }
+            std::vector<camps_parallel::FlatGenTerm> flat_gen;
+            std::array<bool, 16> has_gen_pc{};
             for (int pc = 0; pc < 16; ++pc) {
                 if (has_l_acc[pc]) left_collapsed.push_back({pc, std::move(l_sum_acc[pc])});
                 if (has_r_acc[pc]) right_collapsed.push_back({pc, std::move(r_sum_acc[pc])});
+                if (!gen_groups[pc].empty()) {
+                    has_gen_pc[static_cast<std::size_t>(pc)] = true;
+                    for (const auto& gt : gen_groups[pc]) {
+                        flat_gen.push_back({pc, gt.w, gt.L_ptr, gt.R_ptr});
+                    }
+                }
             }
 
             const bool k0_pin = pin_flux_sw0 && is_flux_qubit[k];
@@ -1265,7 +1725,7 @@ private:
             };
 
             TwoSiteBlock p_th;
-            Eigen::MatrixXcd tmp_lr(dl, dr);
+            std::array<TwoSiteBlock, 16> p_th_by_pc;
             auto apply_matvec = [&](const Eigen::VectorXcd& vin, Eigen::VectorXcd& vout) {
                 TwoSiteBlock th_in;
                 unpack_block(vin, th_in);
@@ -1289,17 +1749,13 @@ private:
                     apply_2q_pauli_block_(th_in, pc, p_th);
                     for (int s = 0; s < 4; ++s) th_out[s].noalias() += l_sum * p_th[s];
                 }
-                for (int pc = 0; pc < 16; ++pc) {
-                    if (gen_groups[pc].empty()) continue;
-                    apply_2q_pauli_block_(th_in, pc, p_th);
-                    for (const auto& gt : gen_groups[pc]) {
-                        Eigen::Map<const Eigen::MatrixXcd> l_map(gt.L_ptr, dl, dl);
-                        Eigen::Map<const Eigen::MatrixXcd> r_map(gt.R_ptr, dr, dr);
-                        for (int s = 0; s < 4; ++s) {
-                            tmp_lr.noalias() = l_map * p_th[s];
-                            th_out[s].noalias() += gt.w * (tmp_lr * r_map);
+                if (!flat_gen.empty()) {
+                    for (int pc = 0; pc < 16; ++pc) {
+                        if (has_gen_pc[static_cast<std::size_t>(pc)]) {
+                            apply_2q_pauli_block_(th_in, pc, p_th_by_pc[static_cast<std::size_t>(pc)]);
                         }
                     }
+                    camps_parallel::accumulate_gen_terms_parallel(flat_gen, p_th_by_pc, dl, dr, th_out);
                 }
                 if (k0_pin || k1_pin) project_pin(th_out);
                 pack_block(th_out, vout);
@@ -1410,57 +1866,8 @@ private:
 
             // 20-coset Cl_2 / (Cl_1 x Cl_1) entanglement & truncation optimization
             if (allow_cl2) {
-                int best_c = 0;
-                double best_score = std::numeric_limits<double>::infinity();
-                TwoSiteBlock best_blk = th_opt;
-                Eigen::MatrixXcd mat_cut(2 * dl, 2 * dr);
-                Eigen::MatrixXcd gram;
-
-                for (size_t ci = 0; ci < cl2_cosets.size(); ++ci) {
-                    TwoSiteBlock cand;
-                    if (ci == 0) {
-                        cand = th_opt;
-                    } else {
-                        const Eigen::Matrix4cd& ud = cl2_cosets[ci].u_dag;
-                        for (int s = 0; s < 4; ++s) {
-                            cand[s] = ud(s, 0) * th_opt[0] + ud(s, 1) * th_opt[1] + ud(s, 2) * th_opt[2] +
-                                      ud(s, 3) * th_opt[3];
-                        }
-                    }
-                    // Reshape (alpha, s_k) x (s_{k+1}, beta)
-                    mat_cut.topLeftCorner(dl, dr) = cand[0];
-                    mat_cut.topRightCorner(dl, dr) = cand[1];
-                    mat_cut.bottomLeftCorner(dl, dr) = cand[2];
-                    mat_cut.bottomRightCorner(dl, dr) = cand[3];
-
-                    if (2 * dl <= 2 * dr) {
-                        gram.noalias() = mat_cut * mat_cut.adjoint();
-                    } else {
-                        gram.noalias() = mat_cut.adjoint() * mat_cut;
-                    }
-                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs(gram, Eigen::EigenvaluesOnly);
-                    const auto& ev = gs.eigenvalues();
-                    int n_ev = static_cast<int>(ev.size());
-                    double tot = 0.0;
-                    for (int i = 0; i < n_ev; ++i) tot += std::max(0.0, ev(i));
-                    if (tot <= 0.0) continue;
-                    double s_vn = 0.0;
-                    double trunc_err = 0.0;
-                    for (int rank_idx = 0; rank_idx < n_ev; ++rank_idx) {
-                        double pv = std::max(0.0, ev(n_ev - 1 - rank_idx)) / tot;
-                        if (pv > 1e-15) s_vn -= pv * std::log(pv);
-                        if (rank_idx >= chi_max) trunc_err += pv;
-                    }
-                    double score = 1000.0 * trunc_err + s_vn;
-                    if (ci == 0) {
-                        best_score = score;
-                    } else if (score < best_score - 1e-9) {
-                        best_score = score;
-                        best_c = static_cast<int>(ci);
-                        best_blk = std::move(cand);
-                    }
-                }
-
+                TwoSiteBlock best_blk;
+                const int best_c = camps_parallel::select_best_coset(th_opt, cl2_cosets, chi_max, best_blk);
                 if (best_c != 0) {
                     th_opt = std::move(best_blk);
                     const int q_map[2] = {k, k + 1};
@@ -1539,17 +1946,7 @@ private:
         auto measure_table = [&](BitPackedPauliSumCpp obs) -> Eigen::VectorXd {
             if (obs.num_terms == 0) return Eigen::VectorXd();
             obs.conjugate_gates_in_place(clifford_gates, true);
-            local_shared_ptr<PooledComplexMatrixSlab> cur(
-                new PooledComplexMatrixSlab(obs.num_terms, 1, 1, /*fill_ones=*/true)
-            );
-            for (int q = 0; q < P_; ++q) {
-                cur = contract_left_step_(obs, cur, tensors[q], q);
-            }
-            Eigen::VectorXd out(obs.num_terms);
-            for (int r = 0; r < obs.num_terms; ++r) {
-                out(r) = std::real(cur->mat(r)(0, 0)) * obs.signed_weight(r);
-            }
-            return out;
+            return camps_parallel::eval_pauli_expectations(obs, tensors);
         };
 
         CampsRunResultCpp res;

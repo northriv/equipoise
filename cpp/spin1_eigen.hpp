@@ -1301,27 +1301,60 @@ private:
         const int dm = w1.dim_r;
 
         // Pre-index active u_l at w1 and active u_r at w2
-        std::vector<uint8_t> act_ul(static_cast<size_t>(w1.dim_l), 0);
-        for (const auto& e : w1.entries) act_ul[static_cast<size_t>(e.u_l)] = 1;
-        std::vector<uint8_t> act_ur(static_cast<size_t>(w2.dim_r), 0);
-        for (const auto& e : w2.entries) act_ur[static_cast<size_t>(e.u_r)] = 1;
+        std::vector<int> active_uls;
+        for (const auto& e : w1.entries) {
+            if (std::find(active_uls.begin(), active_uls.end(), e.u_l) == active_uls.end()) {
+                active_uls.push_back(e.u_l);
+            }
+        }
+        std::sort(active_uls.begin(), active_uls.end());
+        std::vector<int> active_urs;
+        for (const auto& e : w2.entries) {
+            if (std::find(active_urs.begin(), active_urs.end(), e.u_r) == active_urs.end()) {
+                active_urs.push_back(e.u_r);
+            }
+        }
+        std::sort(active_urs.begin(), active_urs.end());
+
+        std::vector<Eigen::MatrixXd> r_env_t(static_cast<size_t>(w2.dim_r));
+        for (int ur : active_urs) {
+            r_env_t[static_cast<size_t>(ur)] = r_env[static_cast<size_t>(ur)].transpose();
+        }
 
         std::vector<std::array<Eigen::MatrixXd, 9>> l_th(static_cast<size_t>(w1.dim_l));
+        for (int ul : active_uls) {
+            for (int s12 = 0; s12 < 9; ++s12) {
+                l_th[static_cast<size_t>(ul)][static_cast<size_t>(s12)].resize(cl, cr);
+            }
+        }
         std::vector<std::array<Eigen::MatrixXd, 9>> g_mid(static_cast<size_t>(dm));
         std::vector<uint8_t> g_act(static_cast<size_t>(dm), 0);
         std::vector<std::array<Eigen::MatrixXd, 9>> q_ur(static_cast<size_t>(w2.dim_r));
         std::vector<uint8_t> q_act(static_cast<size_t>(w2.dim_r), 0);
 
+        const std::size_t n_l_tasks = active_uls.size() * 9;
+        const int64_t l_flops = static_cast<int64_t>(n_l_tasks) * static_cast<int64_t>(cl) *
+                                static_cast<int64_t>(cl) * static_cast<int64_t>(cr) * 2;
+        const int64_t r_flops = static_cast<int64_t>(active_urs.size()) * 9 * static_cast<int64_t>(cl) *
+                                static_cast<int64_t>(cr) * static_cast<int64_t>(cr) * 2;
+
         auto apply_heff = [&](const Eigen::VectorXd& v_in, Eigen::VectorXd& v_out) {
             // 1. Multiply L_env[u_l] * Theta_{s1, s2} once per active u_l
-            for (int ul = 0; ul < w1.dim_l; ++ul) {
-                if (!act_ul[static_cast<size_t>(ul)]) continue;
-                const Eigen::MatrixXd& le = l_env[static_cast<size_t>(ul)];
-                for (int s12 = 0; s12 < 9; ++s12) {
-                    Eigen::Map<const Eigen::MatrixXd> th_blk(v_in.data() + s12 * cl * cr, cl, cr);
-                    l_th[static_cast<size_t>(ul)][static_cast<size_t>(s12)].noalias() = le * th_blk;
+            parallel_for_persistent_chunks(
+                n_l_tasks,
+                std::size_t{3},
+                l_flops,
+                int64_t{65536},
+                [&](std::size_t t0, std::size_t t1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+                    for (std::size_t t = t0; t < t1; ++t) {
+                        const int ul = active_uls[t / 9];
+                        const int s12 = static_cast<int>(t % 9);
+                        Eigen::Map<const Eigen::MatrixXd> th_blk(v_in.data() + s12 * cl * cr, cl, cr);
+                        l_th[static_cast<size_t>(ul)][static_cast<size_t>(s12)].noalias() =
+                            l_env[static_cast<size_t>(ul)] * th_blk;
+                    }
                 }
-            }
+            );
             // 2. Accumulate into G_mid[u_m][3*s1_out + s2]
             std::fill(g_act.begin(), g_act.end(), 0);
             for (const auto& e1 : w1.entries) {
@@ -1365,16 +1398,26 @@ private:
                     }
                 }
             }
-            // 4. Multiply on right by R_env[u_r]^T once per active u_r
-            v_out.setZero(dim_th);
-            for (int ur = 0; ur < w2.dim_r; ++ur) {
-                if (!q_act[static_cast<size_t>(ur)]) continue;
-                const Eigen::MatrixXd rt = r_env[static_cast<size_t>(ur)].transpose();
-                for (int s12p = 0; s12p < 9; ++s12p) {
-                    Eigen::Map<Eigen::MatrixXd> out_blk(v_out.data() + s12p * cl * cr, cl, cr);
-                    out_blk.noalias() += q_ur[static_cast<size_t>(ur)][static_cast<size_t>(s12p)] * rt;
+            // 4. Multiply on right by R_env[u_r]^T across disjoint output blocks s12p = 0..8
+            v_out.resize(dim_th);
+            parallel_for_persistent_chunks(
+                std::size_t{9},
+                std::size_t{2},
+                r_flops,
+                int64_t{65536},
+                [&](std::size_t s0, std::size_t s1, std::size_t /*w_idx*/, std::size_t /*n_w*/) {
+                    for (std::size_t sp = s0; sp < s1; ++sp) {
+                        const int s12p = static_cast<int>(sp);
+                        Eigen::Map<Eigen::MatrixXd> out_blk(v_out.data() + s12p * cl * cr, cl, cr);
+                        out_blk.setZero();
+                        for (int ur : active_urs) {
+                            if (!q_act[static_cast<size_t>(ur)]) continue;
+                            out_blk.noalias() +=
+                                q_ur[static_cast<size_t>(ur)][static_cast<size_t>(s12p)] * r_env_t[static_cast<size_t>(ur)];
+                        }
+                    }
                 }
-            }
+            );
         };
 
         if (theta_vec.norm() < 1e-14) {
