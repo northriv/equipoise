@@ -4,6 +4,12 @@ All notable changes to Equipoise are listed here, newest first.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-13
+
+Equipoise 0.8.2 corrects the second-order term of the FLEX and linearized Eliashberg self-energy for models with several orbitals on one site, adds the static (Hartree–Fock) self-energy around the FLEX normal state, and adds C++ backends for FLEX, the fluctuation RPA, CAMPS on arbitrary graphs, DMFT and classical Monte Carlo. FLEX uses the C++ backend by default when the extension is built. Fermion models whose orbitals are not all connected by hopping are now detected, and each connected group can be solved separately.
+
+Results of version 0.8.1 for FLEX and for the mass renormalization of the linearized Eliashberg equation change for models with more than one orbital per site; models with one orbital per site are unaffected.
+
 ### Fixed
 
 - **Multi-orbital second-order subtraction in FLEX and linearized Eliashberg** (`fluctuation_flex.py`, `fluctuation_eliashberg.py`): the normal fluctuation vertex previously subtracted `(1/4)(U^s + U^c) chi0 (U^s + U^c)`, which agrees with the conserving second-order subtraction for a single orbital per site (`U^s = U^c = U`) but overcounts inter-orbital second-order terms (`3 U'^2` instead of `2 U'^2`). It now uses `(3/2) U^s (chi_s - (1/2) chi0) U^s + (1/2) U^c (chi_c - (1/2) chi0) U^c`, matching the exact second-order Kanamori diagram sum for arbitrary `(U, U', J)`. Single-orbital-per-site models are unchanged; multi-orbital-site results from 0.8.1 change at second order.
@@ -30,6 +36,8 @@ All notable changes to Equipoise are listed here, newest first.
 
 - **FLEX uses the C++ backend by default when `equipoise_cpp` is built** (`run_flex`, `solve_flex_gap`, `run_flex_gap`, `run_flex_hartree_fock`: `use_cpp=True`). Without the extension nothing changes: the NumPy implementation runs, and `use_cpp=False` selects it explicitly. The two agree to `1e-8` or better in the self-energy, the density matrix and the gap eigenvalues (tested for several orbitals per site, intersite terms, both double-counting modes, with and without the dynamical part). The result records the backend (`backend_used`). The C++ backend runs on all cores unless `EQUIPOISE_NUM_THREADS` or `OMP_NUM_THREADS` is set (or `equipoise_cpp.set_max_threads` is called); with one thread it is still several times faster than NumPy. For `run_flex_hartree_fock` the two backends iterate differently (one joint loop in C++, an outer loop around `run_flex` in NumPy): converged results agree, but `iterations` and the state returned when a limit is reached do not have the same meaning.
 - **Iteration limits of the C++ FLEX backend** (`cpp/flex_eigen.hpp`): the joint Hartree–Fock + FLEX loop is limited by `max_iter` per ramp stage (`hf_max_iter` applies to `dynamic=False` only). A run that ends before the interaction ramp is finished returns `converged=False` and the Stoner factors of the interaction fraction it reached.
+
+**Full changes**: https://github.com/northriv/equipoise/compare/v0.8.1...v0.8.2
 
 ## [0.8.1] - 2026-12-13
 
