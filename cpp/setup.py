@@ -100,7 +100,7 @@ else:
 
 setup(
     name="equipoise_cpp",
-    version="0.8.1",
+    version="0.8.2",
     ext_modules=[
         Pybind11Extension(
             "equipoise_cpp",
