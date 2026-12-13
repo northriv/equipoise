@@ -15,7 +15,9 @@
 
 #include "boson_eigen.hpp"
 #include "camps_eigen.hpp"
+#include "classical_mc_eigen.hpp"
 #include "clifford_eigen.hpp"
+#include "dmft_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
 #include "flex_eigen.hpp"
 #include "impurity_eigen.hpp"
@@ -29,6 +31,7 @@
 #include "spin1_eigen.hpp"
 #include "spin_ice_eigen.hpp"
 #include "statevector_eigen.hpp"
+#include "symmetry_eigen.hpp"
 #include "thermo_eigen.hpp"
 #include "versor_eigen.hpp"
 
@@ -4820,4 +4823,804 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             py::arg("compute_pair_corr") = false,
             py::arg("seed") = 42ULL
         );
+
+    // =========================================================================
+    // 1. Finite-Temperature Fermion Sector Green's Functions, Bath Fit & ED-DMFT
+    // =========================================================================
+    auto fermion_sector_greens_to_py_dict = [](const equipoise::FermionSectorGreensResultCpp& r, int n_sel) -> py::dict {
+        py::dict d;
+        const py::ssize_t n_t = static_cast<py::ssize_t>(r.temperatures_K.size());
+        const py::ssize_t n_iw = static_cast<py::ssize_t>(r.matsubara_omegas_meV.cols());
+        const py::ssize_t n_w = static_cast<py::ssize_t>(r.omegas_meV.size());
+        const py::ssize_t n_tau = static_cast<py::ssize_t>(r.tau_rel_grid.size());
+        const py::ssize_t ns = static_cast<py::ssize_t>(n_sel);
+
+        d["method_used"] = r.method_used;
+        d["is_exact"] = r.is_exact;
+        d["n_orb"] = r.n_orb;
+        d["active_transition_blocks"] = r.active_transition_blocks;
+        d["global_ground_energy_meV"] = r.global_ground_energy_meV;
+        d["bandwidth_meV"] = r.bandwidth_meV;
+        d["temperatures_K"] = r.temperatures_K;
+        d["matsubara_omegas_meV"] = r.matsubara_omegas_meV;
+        d["omegas_meV"] = r.omegas_meV;
+        d["eta_broadening_meV"] = r.eta_broadening_meV;
+        d["tau_rel_grid"] = r.tau_rel_grid;
+
+        py::array_t<std::complex<double>> g_iw({n_t, n_iw, ns, ns});
+        if (!r.greens_matsubara.empty()) {
+            std::memcpy(g_iw.mutable_data(), r.greens_matsubara.data(), r.greens_matsubara.size() * sizeof(std::complex<double>));
+        }
+        d["greens_matsubara"] = std::move(g_iw);
+
+        py::array_t<std::complex<double>> g_ret({n_t, n_w, ns, ns});
+        if (!r.greens_retarded.empty()) {
+            std::memcpy(g_ret.mutable_data(), r.greens_retarded.data(), r.greens_retarded.size() * sizeof(std::complex<double>));
+        }
+        d["greens_retarded"] = std::move(g_ret);
+
+        py::array_t<std::complex<double>> g_tau({n_t, n_tau, ns, ns});
+        if (!r.greens_tau.empty()) {
+            std::memcpy(g_tau.mutable_data(), r.greens_tau.data(), r.greens_tau.size() * sizeof(std::complex<double>));
+        }
+        d["greens_tau"] = std::move(g_tau);
+
+        py::array_t<double> g_iw_err({n_t, n_iw, ns, ns});
+        if (!r.greens_matsubara_err.empty()) {
+            std::memcpy(g_iw_err.mutable_data(), r.greens_matsubara_err.data(), r.greens_matsubara_err.size() * sizeof(double));
+        }
+        d["greens_matsubara_err"] = std::move(g_iw_err);
+
+        py::array_t<double> sp_err({n_t, n_w, ns});
+        if (!r.spectral_diag_err.empty()) {
+            std::memcpy(sp_err.mutable_data(), r.spectral_diag_err.data(), r.spectral_diag_err.size() * sizeof(double));
+        }
+        d["spectral_diag_err"] = std::move(sp_err);
+
+        d["occupancies"] = r.occupancies;
+        d["occupancies_opposite_spin"] = r.occupancies_opposite_spin;
+        d["double_occupancies"] = r.double_occupancies;
+        d["log_partition_function"] = r.log_partition_function;
+        d["internal_energy_per_site_meV"] = r.internal_energy_per_site_meV;
+        d["free_energy_per_site_meV"] = r.free_energy_per_site_meV;
+        d["entropy_J_per_mol_K"] = r.entropy_J_per_mol_K;
+        d["specific_heat_J_per_mol_K"] = r.specific_heat_J_per_mol_K;
+        d["chi_tot_zz_emu_per_mol"] = r.chi_tot_zz_emu_per_mol;
+        d["chi_orb0_local_kubo_emu_per_mol"] = r.chi_orb0_local_kubo_emu_per_mol;
+
+        if (r.rung_s0_dot_s1.size() > 0) {
+            d["rung_s0_dot_s1"] = r.rung_s0_dot_s1;
+            d["rung_n_bonding"] = r.rung_n_bonding;
+            d["rung_n_antibonding"] = r.rung_n_antibonding;
+            d["rung_pair_weight_eq"] = r.rung_pair_weight_eq;
+            d["rung_chi_pair_kubo_per_meV"] = r.rung_chi_pair_kubo_per_meV;
+        }
+
+        d["pole_sum_rule_max_abs_error"] = r.pole_sum_rule_max_abs_error;
+        d["quadrature_sum_rule_max_abs_error"] = r.quadrature_sum_rule_max_abs_error;
+        d["kms_tau_boundary_max_abs_error"] = r.kms_tau_boundary_max_abs_error;
+        d["matsubara_high_freq_tail_error"] = r.matsubara_high_freq_tail_error;
+        d["krylov_truncation_rel_audit"] = r.krylov_truncation_rel_audit;
+        d["elapsed_s"] = r.elapsed_s;
+        return d;
+    };
+
+    m.def(
+        "solve_fermion_sector_greens_cpp",
+        [fermion_sector_greens_to_py_dict](
+            int n_orb,
+            const std::vector<double>& onsite_up_meV,
+            const std::vector<double>& onsite_dn_meV,
+            const std::vector<double>& hubbard_u_meV,
+            const py::sequence& hop_up_seq,
+            const py::sequence& hop_dn_seq,
+            const py::sequence& heis_seq,
+            const Eigen::VectorXd& temperatures_K,
+            const std::vector<int>& orbitals_sel,
+            bool spin_is_up,
+            const std::string& method,
+            int n_matsubara,
+            const Eigen::VectorXd& omegas_meV,
+            double eta_broadening_meV,
+            const Eigen::VectorXd& tau_rel_grid,
+            bool compute_orb0_kubo_chi,
+            bool compute_bilayer_rung_obs,
+            int exact_max_total_dim,
+            int exact_sector_dim_cutoff,
+            int krylov_dim,
+            int n_samples_per_sector,
+            int n_deflate,
+            uint64_t seed) {
+            equipoise::dmft_detail::FermionClusterInputCpp cl;
+            cl.n_orb = n_orb;
+            cl.onsite_up_meV = onsite_up_meV;
+            cl.onsite_dn_meV = onsite_dn_meV;
+            cl.hubbard_u_meV = hubbard_u_meV;
+            cl.hop_up.reserve(py::len(hop_up_seq));
+            for (auto item : hop_up_seq) {
+                py::sequence t = py::cast<py::sequence>(item);
+                cl.hop_up.push_back({py::cast<int>(t[0]), py::cast<int>(t[1]), py::cast<double>(t[2])});
+            }
+            cl.hop_dn.reserve(py::len(hop_dn_seq));
+            for (auto item : hop_dn_seq) {
+                py::sequence t = py::cast<py::sequence>(item);
+                cl.hop_dn.push_back({py::cast<int>(t[0]), py::cast<int>(t[1]), py::cast<double>(t[2])});
+            }
+            cl.heis_bonds.reserve(py::len(heis_seq));
+            for (auto item : heis_seq) {
+                py::sequence t = py::cast<py::sequence>(item);
+                cl.heis_bonds.push_back({py::cast<int>(t[0]), py::cast<int>(t[1]), py::cast<double>(t[2])});
+            }
+            equipoise::FermionSectorGreensResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::solve_fermion_sector_greens_cpp(
+                    cl, temperatures_K, orbitals_sel, spin_is_up, method, n_matsubara, omegas_meV,
+                    eta_broadening_meV, tau_rel_grid, compute_orb0_kubo_chi, compute_bilayer_rung_obs,
+                    exact_max_total_dim, exact_sector_dim_cutoff, krylov_dim, n_samples_per_sector,
+                    n_deflate, seed
+                );
+            }
+            return fermion_sector_greens_to_py_dict(res, static_cast<int>(orbitals_sel.size()));
+        },
+        py::arg("n_orb"),
+        py::arg("onsite_up_meV"),
+        py::arg("onsite_dn_meV"),
+        py::arg("hubbard_u_meV"),
+        py::arg("hop_up") = py::list(),
+        py::arg("hop_dn") = py::list(),
+        py::arg("heis_bonds") = py::list(),
+        py::arg("temperatures_K"),
+        py::arg("orbitals_sel"),
+        py::arg("spin_is_up") = true,
+        py::arg("method") = "exact_sector_lehmann",
+        py::arg("n_matsubara") = 64,
+        py::arg("omegas_meV") = Eigen::VectorXd(),
+        py::arg("eta_broadening_meV") = 0.08,
+        py::arg("tau_rel_grid") = Eigen::VectorXd::LinSpaced(41, 0.0, 1.0),
+        py::arg("compute_orb0_kubo_chi") = false,
+        py::arg("compute_bilayer_rung_obs") = false,
+        py::arg("exact_max_total_dim") = 65536,
+        py::arg("exact_sector_dim_cutoff") = 256,
+        py::arg("krylov_dim") = 40,
+        py::arg("n_samples_per_sector") = 10,
+        py::arg("n_deflate") = 4,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "fit_star_bath_multistart_cpp",
+        [](const Eigen::VectorXd& omegas_n_meV,
+           const Eigen::VectorXcd& delta_target,
+           int n_bath,
+           double half_bandwidth_meV,
+           bool enforce_ph_symmetry,
+           double weight_power,
+           const std::string& fit_target,
+           double eps_imp_rel_meV,
+           const std::optional<Eigen::VectorXd>& prev_eps,
+           const std::optional<Eigen::VectorXd>& prev_v,
+           int n_fit_matsubara,
+           int n_multistart,
+           int max_lm_iter,
+           uint64_t seed) {
+            equipoise::dmft_detail::BathFitResultCpp bf;
+            {
+                py::gil_scoped_release release;
+                bf = equipoise::dmft_detail::fit_star_bath_multistart_cpp(
+                    omegas_n_meV, delta_target, n_bath, half_bandwidth_meV, enforce_ph_symmetry,
+                    weight_power, fit_target, eps_imp_rel_meV,
+                    prev_eps ? &(*prev_eps) : nullptr,
+                    prev_v ? &(*prev_v) : nullptr,
+                    n_fit_matsubara, n_multistart, max_lm_iter, seed
+                );
+            }
+            py::dict out;
+            out["eps_bath"] = bf.eps_bath;
+            out["v_bath"] = bf.v_bath;
+            out["best_cost"] = bf.best_cost;
+            out["multistart_spread"] = bf.multistart_spread;
+            return out;
+        },
+        py::arg("omegas_n_meV"),
+        py::arg("delta_target"),
+        py::arg("n_bath"),
+        py::arg("half_bandwidth_meV"),
+        py::arg("enforce_ph_symmetry") = true,
+        py::arg("weight_power") = 1.0,
+        py::arg("fit_target") = "hybridization",
+        py::arg("eps_imp_rel_meV") = 0.0,
+        py::arg("prev_eps") = std::nullopt,
+        py::arg("prev_v") = std::nullopt,
+        py::arg("n_fit_matsubara") = 64,
+        py::arg("n_multistart") = 8,
+        py::arg("max_lm_iter") = 90,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "run_ed_dmft_cpp",
+        [fermion_sector_greens_to_py_dict](
+            double U_meV,
+            double t_meV,
+            double t_prime_meV,
+            double mu_meV,
+            double temperature_K,
+            const std::string& lattice,
+            int n_bath,
+            int n_matsubara,
+            int n_fit_matsubara,
+            double weight_power,
+            const std::string& fit_target,
+            int enforce_ph_mode,
+            const std::string& initial_guess,
+            const std::optional<Eigen::VectorXd>& init_bath_eps,
+            const std::optional<Eigen::VectorXd>& init_bath_v,
+            double mixing,
+            int max_iter,
+            double tol_meV,
+            double eta_broadening_meV,
+            const Eigen::VectorXd& omegas_meV,
+            int n_multistart,
+            uint64_t seed) {
+            equipoise::EdDmftRunResultCpp r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::run_ed_dmft_cpp(
+                    U_meV, t_meV, t_prime_meV, mu_meV, temperature_K, lattice, n_bath,
+                    n_matsubara, n_fit_matsubara, weight_power, fit_target, enforce_ph_mode,
+                    initial_guess,
+                    init_bath_eps ? &(*init_bath_eps) : nullptr,
+                    init_bath_v ? &(*init_bath_v) : nullptr,
+                    mixing, max_iter, tol_meV, eta_broadening_meV, omegas_meV, n_multistart, seed
+                );
+            }
+            py::dict out;
+            out["converged"] = r.converged;
+            out["iterations_used"] = r.iterations_used;
+            out["warm_started"] = r.warm_started;
+            out["half_bandwidth_meV"] = r.half_bandwidth_meV;
+            out["dos_second_moment_meV2"] = r.dos_second_moment_meV2;
+            out["mu_meV"] = r.mu_meV;
+            out["enforce_ph_symmetry"] = r.enforce_ph_symmetry;
+            out["bath_energies_meV"] = r.bath_energies_meV;
+            out["bath_hybridizations_meV"] = r.bath_hybridizations_meV;
+            out["matsubara_omegas_meV"] = r.matsubara_omegas_meV;
+            out["g_loc_matsubara"] = r.g_loc_matsubara;
+            out["g_imp_matsubara"] = r.g_imp_matsubara;
+            out["self_energy_matsubara_meV"] = r.self_energy_matsubara_meV;
+            out["delta_target_matsubara_meV"] = r.delta_target_matsubara_meV;
+            out["delta_bath_matsubara_meV"] = r.delta_bath_matsubara_meV;
+            out["quasiparticle_weight_z"] = r.quasiparticle_weight_z;
+            out["occupancy"] = r.occupancy;
+            out["double_occupancy"] = r.double_occupancy;
+            out["local_moment_s2"] = r.local_moment_s2;
+            out["chi_local_kubo_emu_per_mol"] = r.chi_local_kubo_emu_per_mol;
+            out["self_consistency_delta_diff_meV"] = r.self_consistency_delta_diff_meV;
+            out["gloc_gimp_matsubara_max_diff"] = r.gloc_gimp_matsubara_max_diff;
+            out["bath_fit_cost"] = r.bath_fit_cost;
+            out["bath_fit_multistart_spread"] = r.bath_fit_multistart_spread;
+            py::list hist_py;
+            for (const auto& h : r.history) {
+                py::dict hd;
+                hd["iter"] = h.iter;
+                hd["delta_max_diff_meV"] = h.delta_max_diff_meV;
+                hd["bath_step_diff_meV"] = h.bath_step_diff_meV;
+                hd["z_est"] = h.z_est;
+                hd["double_occupancy"] = h.double_occupancy;
+                hd["bath_fit_cost"] = h.bath_fit_cost;
+                hist_py.append(std::move(hd));
+            }
+            out["history"] = std::move(hist_py);
+            out["final_impurity_greens"] = fermion_sector_greens_to_py_dict(r.final_impurity_greens, 1);
+            out["elapsed_s"] = r.elapsed_s;
+            return out;
+        },
+        py::arg("U_meV") = 3.0,
+        py::arg("t_meV") = 1.0,
+        py::arg("t_prime_meV") = 0.0,
+        py::arg("mu_meV") = 1.5,
+        py::arg("temperature_K") = 1.5,
+        py::arg("lattice") = "bethe",
+        py::arg("n_bath") = 4,
+        py::arg("n_matsubara") = 128,
+        py::arg("n_fit_matsubara") = 64,
+        py::arg("weight_power") = 1.0,
+        py::arg("fit_target") = "hybridization",
+        py::arg("enforce_ph_mode") = -1,
+        py::arg("initial_guess") = "metallic",
+        py::arg("init_bath_eps") = std::nullopt,
+        py::arg("init_bath_v") = std::nullopt,
+        py::arg("mixing") = 0.55,
+        py::arg("max_iter") = 40,
+        py::arg("tol_meV") = 1.0e-4,
+        py::arg("eta_broadening_meV") = 0.08,
+        py::arg("omegas_meV") = Eigen::VectorXd(),
+        py::arg("n_multistart") = 8,
+        py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "scan_ed_dmft_stm_cpp",
+        [](const std::string& param_name,
+           const std::vector<double>& values,
+           double base_U_meV,
+           double base_t_meV,
+           double base_t_prime_meV,
+           bool auto_half_filled_mu,
+           double base_mu_meV,
+           double base_temperature_K,
+           const std::string& lattice,
+           int n_bath,
+           int n_matsubara,
+           int n_fit_matsubara,
+           double weight_power,
+           const std::string& fit_target,
+           const std::string& initial_guess,
+           double mixing,
+           int max_iter,
+           double tol_meV,
+           int n_multistart,
+           int coop_rounds,
+           uint64_t seed) {
+            equipoise::EdDmftScanStmResultCpp r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::scan_ed_dmft_stm_cpp(
+                    param_name, values, base_U_meV, base_t_meV, base_t_prime_meV,
+                    auto_half_filled_mu, base_mu_meV, base_temperature_K, lattice, n_bath,
+                    n_matsubara, n_fit_matsubara, weight_power, fit_target, initial_guess,
+                    mixing, max_iter, tol_meV, n_multistart, coop_rounds, seed
+                );
+            }
+            py::dict out;
+            out["param_name"] = r.param_name;
+            out["n_points"] = r.n_points;
+            out["stm_commits"] = r.stm_commits;
+            out["coop_improvements"] = r.coop_improvements;
+            out["elapsed_s"] = r.elapsed_s;
+            py::list pts;
+            for (const auto& p : r.points) {
+                py::dict pd;
+                pd["param_value"] = p.param_value;
+                pd["converged"] = p.converged;
+                pd["warm_started"] = p.warm_started;
+                pd["iterations_used"] = p.iterations_used;
+                pd["quasiparticle_weight_z"] = p.quasiparticle_weight_z;
+                pd["occupancy"] = p.occupancy;
+                pd["double_occupancy"] = p.double_occupancy;
+                pd["local_moment_s2"] = p.local_moment_s2;
+                pd["chi_local_kubo_emu_per_mol"] = p.chi_local_kubo_emu_per_mol;
+                pd["self_consistency_delta_diff_meV"] = p.self_consistency_delta_diff_meV;
+                pd["gloc_gimp_matsubara_max_diff"] = p.gloc_gimp_matsubara_max_diff;
+                pd["bath_fit_cost"] = p.bath_fit_cost;
+                pd["bath_energies_meV"] = p.bath_energies_meV;
+                pd["bath_hybridizations_meV"] = p.bath_hybridizations_meV;
+                pts.append(std::move(pd));
+            }
+            out["points"] = std::move(pts);
+            return out;
+        },
+        py::arg("param_name"),
+        py::arg("values"),
+        py::arg("base_U_meV") = 3.0,
+        py::arg("base_t_meV") = 1.0,
+        py::arg("base_t_prime_meV") = 0.0,
+        py::arg("auto_half_filled_mu") = true,
+        py::arg("base_mu_meV") = 1.5,
+        py::arg("base_temperature_K") = 1.5,
+        py::arg("lattice") = "bethe",
+        py::arg("n_bath") = 4,
+        py::arg("n_matsubara") = 128,
+        py::arg("n_fit_matsubara") = 64,
+        py::arg("weight_power") = 1.0,
+        py::arg("fit_target") = "hybridization",
+        py::arg("initial_guess") = "metallic",
+        py::arg("mixing") = 0.55,
+        py::arg("max_iter") = 40,
+        py::arg("tol_meV") = 1.0e-4,
+        py::arg("n_multistart") = 8,
+        py::arg("coop_rounds") = 1,
+        py::arg("seed") = 42ULL
+    );
+
+    // =========================================================================
+    // 2. Classical O(3) Vector-Spin Wavefront Parallel-Tempering Monte Carlo
+    // =========================================================================
+    m.def(
+        "run_classical_spin_mc_cpp",
+        [](int num_sites,
+           double spin_length,
+           const Eigen::VectorXi& bond_u,
+           const Eigen::VectorXi& bond_v,
+           const equipoise::classical_mc_detail::RowMatXd& bond_J_flat,
+           const Eigen::VectorXi& adj_offsets,
+           const Eigen::VectorXi& adj_nbr,
+           const equipoise::classical_mc_detail::RowMatXd& adj_J_flat,
+           const Eigen::VectorXi& color_offsets,
+           const Eigen::VectorXi& color_sites,
+           const equipoise::classical_mc_detail::RowMatX3d& eff_field_meV,
+           bool has_onsite_anisotropy,
+           const equipoise::classical_mc_detail::RowMatXd& onsite_K_flat,
+           const Eigen::Matrix3d& g_tensor,
+           const Eigen::Vector3d& b_hat,
+           bool is_tri_3sub,
+           const Eigen::VectorXi& sublattice_labels,
+           bool has_q_grid,
+           const equipoise::classical_mc_detail::RowMatXd& q_cos,
+           const equipoise::classical_mc_detail::RowMatXd& q_sin,
+           const Eigen::VectorXd& temperatures_sorted_K,
+           int n_therm,
+           int n_sweeps,
+           int n_overrelaxation,
+           int swap_interval,
+           int n_jackknife_bins,
+           uint64_t master_seed,
+           bool use_stm_wavefront,
+           int n_threads) {
+            equipoise::ClassicalSpinMcResultCpp r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::run_classical_spin_mc_cpp(
+                    num_sites, spin_length, bond_u, bond_v, bond_J_flat,
+                    adj_offsets, adj_nbr, adj_J_flat, color_offsets, color_sites,
+                    eff_field_meV, has_onsite_anisotropy, onsite_K_flat, g_tensor, b_hat,
+                    is_tri_3sub, sublattice_labels, has_q_grid, q_cos, q_sin,
+                    temperatures_sorted_K, n_therm, n_sweeps, n_overrelaxation,
+                    swap_interval, n_jackknife_bins, master_seed, use_stm_wavefront, n_threads
+                );
+            }
+            const py::ssize_t n_t = static_cast<py::ssize_t>(r.internal_energy_per_site_meV.size());
+            py::dict out;
+            out["internal_energy_per_site_meV"] = r.internal_energy_per_site_meV;
+            out["internal_energy_per_site_err_meV"] = r.internal_energy_per_site_err_meV;
+            out["specific_heat_J_per_mol_K"] = r.specific_heat_J_per_mol_K;
+            out["specific_heat_err_J_per_mol_K"] = r.specific_heat_err_J_per_mol_K;
+            out["specific_heat_over_kB"] = r.specific_heat_over_kB;
+            out["magnetization_m_over_msat"] = r.magnetization_m_over_msat;
+            out["magnetization_rms_over_msat"] = r.magnetization_rms_over_msat;
+
+            py::array_t<double> chi3({n_t, py::ssize_t{3}, py::ssize_t{3}});
+            auto chi_mut = chi3.mutable_unchecked<3>();
+            for (py::ssize_t ti = 0; ti < n_t; ++ti) {
+                for (py::ssize_t a = 0; a < 3; ++a) {
+                    for (py::ssize_t b = 0; b < 3; ++b) {
+                        chi_mut(ti, a, b) = r.chi_spin_tensor_flat_emu_per_mol(ti, 3 * a + b);
+                    }
+                }
+            }
+            out["chi_spin_tensor_emu_per_mol"] = std::move(chi3);
+            out["chi_iso_emu_per_mol"] = r.chi_iso_emu_per_mol;
+            out["chi_iso_err_emu_per_mol"] = r.chi_iso_err_emu_per_mol;
+            out["swap_acceptance_rates"] = r.swap_acceptance_rates;
+            out["energy_tau_int_sweeps"] = r.energy_tau_int_sweeps;
+            out["collinearity_parameter"] = r.collinearity_parameter;
+            out["triangular_uud_order"] = r.has_uud ? py::cast(r.triangular_uud_order) : py::object(py::none());
+            out["static_structure_factor_sq"] =
+                r.has_sq ? py::cast(r.static_structure_factor_sq) : py::object(py::none());
+            out["stm_commits"] = r.stm_commits;
+            out["elapsed_s"] = r.elapsed_s;
+            return out;
+        },
+        py::arg("num_sites"),
+        py::arg("spin_length"),
+        py::arg("bond_u"),
+        py::arg("bond_v"),
+        py::arg("bond_J_flat"),
+        py::arg("adj_offsets"),
+        py::arg("adj_nbr"),
+        py::arg("adj_J_flat"),
+        py::arg("color_offsets"),
+        py::arg("color_sites"),
+        py::arg("eff_field_meV"),
+        py::arg("has_onsite_anisotropy"),
+        py::arg("onsite_K_flat"),
+        py::arg("g_tensor"),
+        py::arg("b_hat"),
+        py::arg("is_tri_3sub"),
+        py::arg("sublattice_labels"),
+        py::arg("has_q_grid"),
+        py::arg("q_cos"),
+        py::arg("q_sin"),
+        py::arg("temperatures_sorted_K"),
+        py::arg("n_therm") = 300,
+        py::arg("n_sweeps") = 600,
+        py::arg("n_overrelaxation") = 3,
+        py::arg("swap_interval") = 1,
+        py::arg("n_jackknife_bins") = 10,
+        py::arg("master_seed") = 42ULL,
+        py::arg("use_stm_wavefront") = true,
+        py::arg("n_threads") = 0
+    );
+
+    // =========================================================================
+    // 3. Automatic Symmetry Reduction & Selection-Rule Dynamical Correlations
+    // =========================================================================
+    auto rowmat_cd_to_py_arr = [](const equipoise::symmetry_detail::RowMatXcd& mat) -> py::array_t<std::complex<double>> {
+        py::array_t<std::complex<double>> arr({static_cast<py::ssize_t>(mat.rows()), static_cast<py::ssize_t>(mat.cols())});
+        if (mat.size() > 0) {
+            std::memcpy(arr.mutable_data(), mat.data(), static_cast<size_t>(mat.size()) * sizeof(std::complex<double>));
+        }
+        return arr;
+    };
+
+    m.def(
+        "permute_bitstates_u32_cpp",
+        [](const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states,
+           int num_sites,
+           const std::vector<int>& perm) {
+            const size_t n = static_cast<size_t>(states.size());
+            std::vector<uint32_t> vec;
+            {
+                py::gil_scoped_release release;
+                vec = equipoise::permute_bitstates_u32_cpp(states.data(), n, num_sites, perm);
+            }
+            py::array_t<uint32_t> out(static_cast<py::ssize_t>(n));
+            if (n > 0) std::memcpy(out.mutable_data(), vec.data(), n * sizeof(uint32_t));
+            return out;
+        },
+        py::arg("states"),
+        py::arg("num_sites"),
+        py::arg("perm")
+    );
+
+    m.def(
+        "build_spin_half_ambient_coo_cpp",
+        [](int num_qubits,
+           const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& x_masks,
+           const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& z_masks,
+           const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& y_counts,
+           const py::array_t<double, py::array::c_style | py::array::forcecast>& weights_meV,
+           const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states) {
+            const size_t n_terms = static_cast<size_t>(weights_meV.size());
+            const size_t dim = static_cast<size_t>(states.size());
+            equipoise::SymmetryAmbientCooCpp coo;
+            {
+                py::gil_scoped_release release;
+                coo = equipoise::build_spin_half_ambient_coo_cpp(
+                    num_qubits, x_masks.data(), z_masks.data(), y_counts.data(),
+                    weights_meV.data(), n_terms, states.data(), dim
+                );
+            }
+            const py::ssize_t nnz = static_cast<py::ssize_t>(coo.row_idx.size());
+            py::array_t<int64_t> rows_arr(nnz);
+            py::array_t<int64_t> cols_arr(nnz);
+            py::array_t<std::complex<double>> vals_arr(nnz);
+            if (nnz > 0) {
+                std::memcpy(rows_arr.mutable_data(), coo.row_idx.data(), static_cast<size_t>(nnz) * sizeof(int64_t));
+                std::memcpy(cols_arr.mutable_data(), coo.col_idx.data(), static_cast<size_t>(nnz) * sizeof(int64_t));
+                std::memcpy(vals_arr.mutable_data(), coo.off_vals.data(), static_cast<size_t>(nnz) * sizeof(std::complex<double>));
+            }
+            return py::make_tuple(coo.diag, std::move(rows_arr), std::move(cols_arr), std::move(vals_arr));
+        },
+        py::arg("num_qubits"),
+        py::arg("x_masks"),
+        py::arg("z_masks"),
+        py::arg("y_counts"),
+        py::arg("weights_meV"),
+        py::arg("states")
+    );
+
+    m.def(
+        "apply_sparse_coo_to_isometry_cpp",
+        [rowmat_cd_to_py_arr](
+            const Eigen::VectorXd& diag,
+            const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& row_idx,
+            const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& col_idx,
+            const py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>& off_vals,
+            const py::handle& v_iso_h) {
+            equipoise::RowMatXcd v_iso = equipoise::py_arr_to_rowmat_cd(v_iso_h);
+            const size_t nnz = static_cast<size_t>(row_idx.size());
+            equipoise::symmetry_detail::RowMatXcd hv;
+            {
+                py::gil_scoped_release release;
+                hv = equipoise::apply_sparse_coo_to_isometry_cpp(
+                    diag, row_idx.data(), col_idx.data(), off_vals.data(), nnz, v_iso
+                );
+            }
+            return rowmat_cd_to_py_arr(hv);
+        },
+        py::arg("diag"),
+        py::arg("row_idx"),
+        py::arg("col_idx"),
+        py::arg("off_vals"),
+        py::arg("v_iso")
+    );
+
+    m.def(
+        "build_translation_bloch_isometries_cpp",
+        [rowmat_cd_to_py_arr](
+            const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states,
+            int num_sites,
+            const std::vector<int>& periods,
+            const std::vector<std::vector<int>>& elem_perms,
+            bool fold_neg_k) {
+            const size_t dim = static_cast<size_t>(states.size());
+            std::vector<std::tuple<std::vector<int>, int, equipoise::symmetry_detail::RowMatXcd>> vec;
+            {
+                py::gil_scoped_release release;
+                vec = equipoise::build_translation_bloch_isometries_cpp(
+                    states.data(), dim, num_sites, periods, elem_perms, fold_neg_k
+                );
+            }
+            py::list out;
+            for (const auto& [m_vec, k_deg, v_k] : vec) {
+                py::tuple m_tup(m_vec.size());
+                for (size_t i = 0; i < m_vec.size(); ++i) m_tup[i] = m_vec[i];
+                out.append(py::make_tuple(std::move(m_tup), k_deg, rowmat_cd_to_py_arr(v_k)));
+            }
+            return out;
+        },
+        py::arg("states"),
+        py::arg("num_sites"),
+        py::arg("periods"),
+        py::arg("elem_perms"),
+        py::arg("fold_neg_k") = false
+    );
+
+    m.def(
+        "apply_s_plus_between_sz_sectors_cpp",
+        [rowmat_cd_to_py_arr](
+            const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states_src,
+            const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states_dst,
+            int num_sites,
+            const py::handle& v_src_h,
+            const py::object& site_weights_opt) {
+            equipoise::RowMatXcd v_src = equipoise::py_arr_to_rowmat_cd(v_src_h);
+            std::vector<std::complex<double>> sw_vec;
+            const std::complex<double>* sw_ptr = nullptr;
+            if (!site_weights_opt.is_none()) {
+                py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> sw_arr =
+                    py::cast<py::array>(site_weights_opt);
+                sw_vec.assign(sw_arr.data(), sw_arr.data() + sw_arr.size());
+                sw_ptr = sw_vec.data();
+            }
+            equipoise::symmetry_detail::RowMatXcd res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::apply_s_plus_between_sz_sectors_cpp(
+                    states_src.data(), static_cast<size_t>(states_src.size()),
+                    states_dst.data(), static_cast<size_t>(states_dst.size()),
+                    num_sites, v_src, sw_ptr
+                );
+            }
+            return rowmat_cd_to_py_arr(res);
+        },
+        py::arg("states_src"),
+        py::arg("states_dst"),
+        py::arg("num_sites"),
+        py::arg("v_src"),
+        py::arg("site_weights") = py::none()
+    );
+
+    m.def(
+        "eigh_hermitian_blocks_parallel_cpp",
+        [rowmat_cd_to_py_arr](const py::sequence& h_blocks_seq) {
+            std::vector<equipoise::symmetry_detail::RowMatXcd> h_blocks;
+            h_blocks.reserve(py::len(h_blocks_seq));
+            for (auto item : h_blocks_seq) {
+                h_blocks.push_back(equipoise::py_arr_to_rowmat_cd(item));
+            }
+            std::vector<std::pair<Eigen::VectorXd, equipoise::symmetry_detail::RowMatXcd>> eigs;
+            {
+                py::gil_scoped_release release;
+                eigs = equipoise::eigh_hermitian_blocks_parallel_cpp(h_blocks);
+            }
+            py::list out;
+            for (const auto& [w, v] : eigs) {
+                out.append(py::make_tuple(w, rowmat_cd_to_py_arr(v)));
+            }
+            return out;
+        },
+        py::arg("h_blocks")
+    );
+
+    m.def(
+        "apply_sq_axis_full_cpp",
+        [rowmat_cd_to_py_arr](
+            int num_sites,
+            int axis,
+            const py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>& phases_j,
+            const py::handle& vecs_h) {
+            equipoise::RowMatXcd vecs = equipoise::py_arr_to_rowmat_cd(vecs_h);
+            equipoise::symmetry_detail::RowMatXcd res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::apply_sq_axis_full_cpp(num_sites, axis, phases_j.data(), vecs);
+            }
+            return rowmat_cd_to_py_arr(res);
+        },
+        py::arg("num_sites"),
+        py::arg("axis"),
+        py::arg("phases_j"),
+        py::arg("vecs")
+    );
+
+    m.def(
+        "compute_symmetry_dynamical_gt_cpp",
+        [](int mode_id,
+           int num_sites,
+           int n_t,
+           int n_q,
+           int n_steps,
+           double dt_meV_inv,
+           int n_k_sectors,
+           const py::sequence& ambient_states_seq,
+           const std::vector<int>& nd_to_amb,
+           const std::vector<Eigen::VectorXd>& block_evals,
+           const py::sequence& block_veig_seq,
+           const py::sequence& block_p_by_temp_seq,
+           const std::vector<int>& block_amb_id,
+           const std::vector<int>& block_two_s,
+           const std::vector<int>& block_nd,
+           const std::vector<int>& block_k_id,
+           const Eigen::MatrixXi& km_partner,
+           const py::handle& ph_pos_h,
+           const Eigen::Matrix3d& g_al) {
+            std::vector<std::vector<uint32_t>> amb_states;
+            amb_states.reserve(py::len(ambient_states_seq));
+            for (auto item : ambient_states_seq) {
+                py::array_t<uint32_t, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(item);
+                amb_states.emplace_back(arr.data(), arr.data() + arr.size());
+            }
+            std::vector<equipoise::symmetry_detail::RowMatXcd> b_veig;
+            b_veig.reserve(py::len(block_veig_seq));
+            for (auto item : block_veig_seq) {
+                b_veig.push_back(equipoise::py_arr_to_rowmat_cd(item));
+            }
+            std::vector<equipoise::symmetry_detail::RowMatXd> b_pt;
+            b_pt.reserve(py::len(block_p_by_temp_seq));
+            for (auto item : block_p_by_temp_seq) {
+                py::array_t<double, py::array::c_style | py::array::forcecast> arr = py::cast<py::array>(item);
+                equipoise::symmetry_detail::RowMatXd m_pt(arr.shape(0), arr.shape(1));
+                if (m_pt.size() > 0) {
+                    std::memcpy(m_pt.data(), arr.data(), static_cast<size_t>(m_pt.size()) * sizeof(double));
+                }
+                b_pt.push_back(std::move(m_pt));
+            }
+            equipoise::RowMatXcd ph_pos = equipoise::py_arr_to_rowmat_cd(ph_pos_h);
+
+            equipoise::SymmetryDynamicalGtOutCpp r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::compute_symmetry_dynamical_gt_cpp(
+                    mode_id, num_sites, n_t, n_q, n_steps, dt_meV_inv, n_k_sectors,
+                    amb_states, nd_to_amb, block_evals, b_veig, b_pt,
+                    block_amb_id, block_two_s, block_nd, block_k_id,
+                    km_partner, ph_pos, g_al
+                );
+            }
+            const py::ssize_t nt_s = static_cast<py::ssize_t>(n_t);
+            const py::ssize_t nq_s = static_cast<py::ssize_t>(n_q);
+            const py::ssize_t nst_s = static_cast<py::ssize_t>(n_steps + 1);
+            py::array_t<std::complex<double>> gw5({nt_s, py::ssize_t{3}, py::ssize_t{3}, nq_s, nst_s});
+            if (r.gw_ten_flat.size() > 0) {
+                std::memcpy(
+                    gw5.mutable_data(),
+                    r.gw_ten_flat.data(),
+                    static_cast<size_t>(r.gw_ten_flat.size()) * sizeof(std::complex<double>)
+                );
+            }
+            return py::make_tuple(std::move(gw5), r.evaluated_block_pairs);
+        },
+        py::arg("mode_id"),
+        py::arg("num_sites"),
+        py::arg("n_t"),
+        py::arg("n_q"),
+        py::arg("n_steps"),
+        py::arg("dt_meV_inv"),
+        py::arg("n_k_sectors"),
+        py::arg("ambient_states"),
+        py::arg("nd_to_amb"),
+        py::arg("block_evals"),
+        py::arg("block_veig"),
+        py::arg("block_p_by_temp"),
+        py::arg("block_amb_id"),
+        py::arg("block_two_s"),
+        py::arg("block_nd"),
+        py::arg("block_k_id"),
+        py::arg("km_partner"),
+        py::arg("ph_pos"),
+        py::arg("g_al")
+    );
 }

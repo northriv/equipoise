@@ -2808,6 +2808,23 @@ class SectorResolvedThermalSolver:
                             sqw_fwd[ti] += wf_nz @ g_fwd
                             sqw_bwd[ti] += wb_nz @ g_bwd
 
+                # Sectors q where P_q B P_q == 0 (absent from b_eig_map) still carry the connected
+                # zero-frequency shift P_q (B - <B>_T I) P_q = -<B>_T P_q when <B>_T != 0:
+                g0_zero = pref_gauss * np.exp(-0.5 * ((omegas_out / eta) ** 2))
+                for q_zero in range(n_sec):
+                    if (q_zero, q_zero) in b_eig_map:
+                        continue
+                    for ti, beta in enumerate(betas):
+                        mod_mean_sq = float((b_mean[ti].real ** 2) + (b_mean[ti].imag ** 2))
+                        if mod_mean_sq <= 1.0e-30:
+                            continue
+                        w_z = mod_mean_sq * float(sec_weights[ti, q_zero])
+                        exact_m0_fwd[ti] += w_z
+                        chi_spec_kubo[ti] += w_z * beta
+                        if w_z > 1.0e-18:
+                            sqw_fwd[ti] += w_z * g0_zero
+                            sqw_bwd[ti] += w_z * g0_zero
+
                 kms_err = kms_pole_num / max(1.0e-15, kms_pole_den)
                 neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
                 chi_im_out = 0.5 * (sqw_fwd - sqw_bwd[:, neg_w_idx])
@@ -3382,6 +3399,34 @@ class SectorResolvedThermalSolver:
                             b_flat = bol_kj.reshape(-1)
                             g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
                             sqw_bwd_rep[s_i, ti] += b_flat @ g_mat_w
+
+                # Sectors q where P_q B P_q == 0 (absent from b_pair_blks) still carry P_q (-<B>_T) P_q:
+                g0_zero = pref_gauss * np.exp(-0.5 * ((omegas_out / eta) ** 2))
+                for q_zero in range(n_sec):
+                    if (q_zero, q_zero) in b_pair_blks:
+                        continue
+                    ew_dz = det_evals[q_zero]
+                    s_list_z = stoch_samples[q_zero]
+                    for ti, beta in enumerate(betas):
+                        mod_mean_sq = float((b_mean_t[ti].real ** 2) + (b_mean_t[ti].imag ** 2))
+                        if mod_mean_sq <= 1.0e-30:
+                            continue
+                        z_det_z = float(np.sum(np.exp(-beta * (ew_dz - e_min)))) if ew_dz.size > 0 else 0.0
+                        if not s_list_z:
+                            w_z = mod_mean_sq * z_det_z
+                            m0_fwd_rep[:, ti] += w_z
+                            kubo_b_rep[:, ti] += w_z * beta
+                            sqw_fwd_rep[:, ti] += w_z * g0_zero
+                            sqw_bwd_rep[:, ti] += w_z * g0_zero
+                        else:
+                            for s_i, (ew_kz, _, w_ampz, _, _, _) in enumerate(s_list_z):
+                                w_sqz = (w_ampz.real ** 2) + (w_ampz.imag ** 2)
+                                z_sz = z_det_z + float(np.sum(np.exp(-beta * (ew_kz - e_min)) * w_sqz))
+                                w_z = mod_mean_sq * z_sz
+                                m0_fwd_rep[s_i, ti] += w_z
+                                kubo_b_rep[s_i, ti] += w_z * beta
+                                sqw_fwd_rep[s_i, ti] += w_z * g0_zero
+                                sqw_bwd_rep[s_i, ti] += w_z * g0_zero
 
                 sqw_fwd = np.maximum(0.0, np.mean(sqw_fwd_rep, axis=0) / z_mean[:, None])
                 sqw_bwd = np.maximum(0.0, np.mean(sqw_bwd_rep, axis=0) / z_mean[:, None])

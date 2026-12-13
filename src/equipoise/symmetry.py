@@ -88,6 +88,23 @@ from .units import (
     energy_to_mev,
 )
 
+_SYMMETRY_CPP_MOD: Any = None
+_SYMMETRY_CPP_CHECKED: bool = False
+
+
+def _try_load_symmetry_cpp() -> Any:
+    global _SYMMETRY_CPP_MOD, _SYMMETRY_CPP_CHECKED
+    if not _SYMMETRY_CPP_CHECKED:
+        _SYMMETRY_CPP_CHECKED = True
+        try:
+            import equipoise_cpp as _m  # type: ignore[import-not-found]
+
+            if hasattr(_m, "compute_symmetry_dynamical_gt_cpp"):
+                _SYMMETRY_CPP_MOD = _m
+        except Exception:
+            _SYMMETRY_CPP_MOD = None
+    return _SYMMETRY_CPP_MOD
+
 
 # ============================================================================
 # 0. Fundamental SO(3) / SU(2) & Pauli Algebraic Primitives
@@ -1861,11 +1878,21 @@ def discover_symmetries(
 # ============================================================================
 
 
-def _permute_bitstates_spin_half(states: np.ndarray, num_sites: int, perm: Sequence[int]) -> np.ndarray:
+def _permute_bitstates_spin_half(
+    states: np.ndarray,
+    num_sites: int,
+    perm: Sequence[int],
+    *,
+    use_cpp: bool = True,
+) -> np.ndarray:
     """
     Vectorized action of site permutation `U_perm |s>` on big-endian computational basis integers
     `states` (`bit (N - 1 - j)` is site `j`): bit at site `j` moves to site `perm[j]`.
     """
+    cpp_mod = _try_load_symmetry_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and num_sites <= 31:
+        st_u32 = np.ascontiguousarray(states, dtype=np.uint32)
+        return cpp_mod.permute_bitstates_u32_cpp(st_u32, int(num_sites), [int(x) for x in perm])
     out = np.zeros_like(states)
     for j in range(num_sites):
         j_new = int(perm[j])
@@ -1880,6 +1907,8 @@ def _build_spin_half_ambient_sparse_coo(
     h_tab: PauliSumTable,
     states: np.ndarray,
     energy_scale_meV: float,
+    *,
+    use_cpp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Builds a fast vectorized sparse action `(diag_real, row_idx, col_idx, off_vals)` of a `PauliSumTable`
@@ -1889,7 +1918,25 @@ def _build_spin_half_ambient_sparse_coo(
     n_q = int(h_tab.num_qubits)
     dim = int(states.size)
     is_full = dim == (1 << n_q)
-    sw = float(energy_scale_meV) * h_tab.signed_weights()
+    sw = np.ascontiguousarray(float(energy_scale_meV) * h_tab.signed_weights(), dtype=np.float64)
+
+    cpp_mod = _try_load_symmetry_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and n_q <= 30:
+        if h_tab.num_terms == 0 or dim == 0:
+            return (
+                np.zeros(dim, dtype=np.float64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.complex128),
+            )
+        shifts = np.uint32(1) << np.arange(n_q - 1, -1, -1, dtype=np.uint32)
+        xb_u32 = h_tab.x_bits.astype(np.uint32, copy=False)
+        zb_u32 = h_tab.z_bits.astype(np.uint32, copy=False)
+        x_masks = np.ascontiguousarray(np.sum(xb_u32 * shifts[None, :], axis=1, dtype=np.uint32))
+        z_masks = np.ascontiguousarray(np.sum(zb_u32 * shifts[None, :], axis=1, dtype=np.uint32))
+        y_counts = np.ascontiguousarray(np.sum((xb_u32 & zb_u32), axis=1, dtype=np.int32))
+        st_u32 = np.ascontiguousarray(states, dtype=np.uint32)
+        return cpp_mod.build_spin_half_ambient_coo_cpp(n_q, x_masks, z_masks, y_counts, sw, st_u32)
 
     diag = np.zeros(dim, dtype=np.float64)
     rows_l: List[np.ndarray] = []
@@ -1964,8 +2011,13 @@ def _apply_sparse_coo_to_isometry(
     col_idx: np.ndarray,
     off_vals: np.ndarray,
     v_iso: np.ndarray,
+    *,
+    use_cpp: bool = True,
 ) -> np.ndarray:
     """Evaluates `H @ V` for `V` of shape `(D_ambient, r)` in `O((D_ambient + nnz) * r)`."""
+    cpp_mod = _try_load_symmetry_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        return cpp_mod.apply_sparse_coo_to_isometry_cpp(diag, row_idx, col_idx, off_vals, v_iso)
     hv = diag[:, None].astype(np.complex128) * v_iso.astype(np.complex128)
     n_nz = int(row_idx.size)
     if n_nz > 0:
@@ -2000,6 +2052,7 @@ def _build_translation_bloch_isometries(
     elem_perms: Tuple[Tuple[int, ...], ...],
     *,
     fold_neg_k: bool,
+    use_cpp: bool = True,
 ) -> List[Tuple[Tuple[int, ...], int, np.ndarray]]:
     """
     Constructs exact orthonormal Bloch basis matrices `V_k` (`shape (D_ambient, dim_k)`) across all
@@ -2011,6 +2064,19 @@ def _build_translation_bloch_isometries(
     dim = int(states.size)
     if not periods or dim == 0:
         return [((), 1, np.eye(dim, dtype=np.complex128))]
+
+    cpp_mod = _try_load_symmetry_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and num_sites <= 31:
+        st_u32 = np.ascontiguousarray(states, dtype=np.uint32)
+        return list(
+            cpp_mod.build_translation_bloch_isometries_cpp(
+                st_u32,
+                int(num_sites),
+                [int(L) for L in periods],
+                [[int(x) for x in p] for p in elem_perms],
+                bool(fold_neg_k),
+            )
+        )
 
     # Enumerate all group elements r_tuple in prod_mu range(L_mu) and their state index maps `img[g, idx]`
     from itertools import product
@@ -2425,6 +2491,7 @@ def _apply_s_plus_between_sz_sectors(
     v_src: np.ndarray,  # (dim_src, r)
     *,
     site_weights: np.ndarray | None = None,
+    use_cpp: bool = True,
 ) -> np.ndarray:
     """
     Applies `S_q^+ = sum_j site_weights[j] S_j^+` (`|down>=1 -> |up>=0`) to `v_src` (`n_down = k`),
@@ -2432,9 +2499,19 @@ def _apply_s_plus_between_sz_sectors(
     """
     dim_dst = int(states_dst.size)
     r_cols = int(v_src.shape[1])
-    out = np.zeros((dim_dst, r_cols), dtype=np.complex128)
     if states_src.size == 0 or dim_dst == 0 or r_cols == 0:
-        return out
+        return np.zeros((dim_dst, r_cols), dtype=np.complex128)
+    cpp_mod = _try_load_symmetry_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and num_sites <= 31:
+        sw_opt = None if site_weights is None else np.ascontiguousarray(site_weights, dtype=np.complex128)
+        return cpp_mod.apply_s_plus_between_sz_sectors_cpp(
+            np.ascontiguousarray(states_src, dtype=np.uint32),
+            np.ascontiguousarray(states_dst, dtype=np.uint32),
+            int(num_sites),
+            v_src,
+            sw_opt,
+        )
+    out = np.zeros((dim_dst, r_cols), dtype=np.complex128)
     for j in range(num_sites):
         w_j = 1.0 + 0.0j if site_weights is None else complex(site_weights[j])
         if abs(w_j) <= 1.0e-15:
@@ -2463,6 +2540,7 @@ def build_irrep_decomposition(
     g_tensor: np.ndarray | None = None,
     van_vleck_chi_emu_per_mol: np.ndarray | None = None,
     tol: float = 1.0e-10,
+    use_cpp: bool = True,
 ) -> IrrepDecomposition:
     """
     Constructs a runtime-verified unitary block decomposition `H = (+)_b degeneracy_b * H_b`
@@ -2754,9 +2832,9 @@ def build_irrep_decomposition(
             coo_by_nd: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
             for nd in range(max_nd + 1):
                 st_nd = sector_states[nd]
-                coo_by_nd[nd] = _build_spin_half_ambient_sparse_coo(h_tab, st_nd, e_scale)
+                coo_by_nd[nd] = _build_spin_half_ambient_sparse_coo(h_tab, st_nd, e_scale, use_cpp=use_cpp)
                 b_list = _build_translation_bloch_isometries(
-                    st_nd, n_sites, t_periods, t_perms, fold_neg_k=fold_neg_k
+                    st_nd, n_sites, t_periods, t_perms, fold_neg_k=fold_neg_k, use_cpp=use_cpp
                 )
                 bloch_by_nd[nd] = {m_tup: (k_deg, v_k) for m_tup, k_deg, v_k in b_list}
 
@@ -2779,7 +2857,9 @@ def build_irrep_decomposition(
                         dim_up = int(v_up_k.shape[1])
                         if dim_cur <= dim_up:
                             continue
-                        splus_vk = _apply_s_plus_between_sz_sectors(st_nd, sector_states[nd - 1], n_sites, v_k)
+                        splus_vk = _apply_s_plus_between_sz_sectors(
+                            st_nd, sector_states[nd - 1], n_sites, v_k, use_cpp=use_cpp
+                        )
                         b_plus = v_up_k.conj().T @ splus_vk  # (dim_up, dim_cur), surjective of rank == dim_up!
                         _, sv_b, vt_b = np.linalg.svd(b_plus, full_matrices=True)
                         rank_b = int(np.sum(sv_b > 1.0e-7))
@@ -2788,7 +2868,7 @@ def build_irrep_decomposition(
                             continue
                         v_hw_k = v_k @ k0
 
-                    hv_hw_k = _apply_sparse_coo_to_isometry(diag_nd, r_nd, c_nd, v_nd, v_hw_k)
+                    hv_hw_k = _apply_sparse_coo_to_isometry(diag_nd, r_nd, c_nd, v_nd, v_hw_k, use_cpp=use_cpp)
                     h_hw_k = v_hw_k.conj().T @ hv_hw_k
                     h_hw_k = 0.5 * (h_hw_k + h_hw_k.conj().T)
                     max_leak_mev = max(max_leak_mev, float(np.linalg.norm(hv_hw_k - (v_hw_k @ h_hw_k), ord="fro")))
@@ -2841,16 +2921,17 @@ def build_irrep_decomposition(
                     continue
                 sz_deg = 2 if (fold_sym and disc.has_u1_axis_reversing_symmetry and two_sz > 0) else 1
                 st_nd = sector_states[nd]
-                diag_nd, r_nd, c_nd, v_nd = _build_spin_half_ambient_sparse_coo(h_tab, st_nd, e_scale)
+                diag_nd, r_nd, c_nd, v_nd = _build_spin_half_ambient_sparse_coo(h_tab, st_nd, e_scale, use_cpp=use_cpp)
                 bloch_list = _build_translation_bloch_isometries(
                     st_nd,
                     n_sites,
                     t_periods,
                     t_perms,
                     fold_neg_k=(fold_neg_k_m0 if two_sz == 0 else fold_neg_k_fixed_m),
+                    use_cpp=use_cpp,
                 )
                 for m_tup, k_deg, v_k in bloch_list:
-                    hv_k = _apply_sparse_coo_to_isometry(diag_nd, r_nd, c_nd, v_nd, v_k)
+                    hv_k = _apply_sparse_coo_to_isometry(diag_nd, r_nd, c_nd, v_nd, v_k, use_cpp=use_cpp)
                     h_k = v_k.conj().T @ hv_k
                     h_k = 0.5 * (h_k + h_k.conj().T)
                     max_leak_mev = max(max_leak_mev, float(np.linalg.norm(hv_k - (v_k @ h_k), ord="fro")))
@@ -2922,12 +3003,12 @@ def build_irrep_decomposition(
 
         for amb_key, st_amb in ambient_groups:
             ambient_bases[amb_key] = st_amb
-            diag_a, r_a, c_a, v_a = _build_spin_half_ambient_sparse_coo(h_tab, st_amb, e_scale)
+            diag_a, r_a, c_a, v_a = _build_spin_half_ambient_sparse_coo(h_tab, st_amb, e_scale, use_cpp=use_cpp)
             bloch_list = _build_translation_bloch_isometries(
-                st_amb, n_sites, t_periods, t_perms, fold_neg_k=fold_neg_k
+                st_amb, n_sites, t_periods, t_perms, fold_neg_k=fold_neg_k, use_cpp=use_cpp
             )
             for m_tup, k_deg, v_k in bloch_list:
-                hv_k = _apply_sparse_coo_to_isometry(diag_a, r_a, c_a, v_a, v_k)
+                hv_k = _apply_sparse_coo_to_isometry(diag_a, r_a, c_a, v_a, v_k, use_cpp=use_cpp)
                 h_k = v_k.conj().T @ hv_k
                 h_k = 0.5 * (h_k + h_k.conj().T)
                 max_leak_mev = max(max_leak_mev, float(np.linalg.norm(hv_k - (v_k @ h_k), ord="fro")))
@@ -3078,8 +3159,10 @@ class SymmetryReducedSolver:
         g_tensor: np.ndarray | None = None,
         van_vleck_chi_emu_per_mol: np.ndarray | None = None,
         tol: float = 1.0e-10,
+        use_cpp: bool = True,
     ) -> None:
         self._model_input = model_or_spec
+        self._use_cpp = bool(use_cpp)
         self._kwargs = {
             "use_su2": use_su2,
             "use_translations": use_translations,
@@ -3090,6 +3173,7 @@ class SymmetryReducedSolver:
             "g_tensor": g_tensor,
             "van_vleck_chi_emu_per_mol": van_vleck_chi_emu_per_mol,
             "tol": tol,
+            "use_cpp": bool(use_cpp),
         }
         self.thermo_decomposition: IrrepDecomposition = build_irrep_decomposition(
             model_or_spec, mode="thermodynamics", **self._kwargs
@@ -3108,11 +3192,19 @@ class SymmetryReducedSolver:
     def _ensure_thermo_eigenstates(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         if self._thermo_eig_cache is None:
             t0 = time.perf_counter()
-            cache: List[Tuple[np.ndarray, np.ndarray]] = []
-            for blk in self.thermo_decomposition.blocks:
+            cpp_mod = _try_load_symmetry_cpp() if self._use_cpp else None
+            if cpp_mod is not None and len(self.thermo_decomposition.blocks) > 0:
                 stm_check_stopped()
-                w, v = np.linalg.eigh(blk.h_dense_meV)
-                cache.append((np.asarray(w, dtype=np.float64), v))
+                raw_eigs = cpp_mod.eigh_hermitian_blocks_parallel_cpp(
+                    [blk.h_dense_meV for blk in self.thermo_decomposition.blocks]
+                )
+                cache = [(np.asarray(w, dtype=np.float64), np.asarray(v, dtype=np.complex128)) for w, v in raw_eigs]
+            else:
+                cache = []
+                for blk in self.thermo_decomposition.blocks:
+                    stm_check_stopped()
+                    w, v = np.linalg.eigh(blk.h_dense_meV)
+                    cache.append((np.asarray(w, dtype=np.float64), v))
             self.thermo_decomposition.certificate.solver_seconds += time.perf_counter() - t0
             self._thermo_eig_cache = cache
         return self._thermo_eig_cache
@@ -3335,7 +3427,7 @@ class SymmetryReducedSolver:
                 st_dst = dyn_dec.ambient_bases[nd - 1]
                 for b_src in src_idxs:
                     v_src_eig = dyn_dec.blocks[b_src].isometry_in_ambient @ dyn_eigs[b_src][1]
-                    sp_v = _apply_s_plus_between_sz_sectors(st_src, st_dst, n_s, v_src_eig)
+                    sp_v = _apply_s_plus_between_sz_sectors(st_src, st_dst, n_s, v_src_eig, use_cpp=self._use_cpp)
                     for b_dst in dst_idxs:
                         v_dst_eig = dyn_dec.blocks[b_dst].isometry_in_ambient @ dyn_eigs[b_dst][1]
                         mat = v_dst_eig.conj().T @ sp_v  # (dim_dst, dim_src)
@@ -3403,9 +3495,15 @@ class SymmetryReducedSolver:
                     # Apply S_tot^{a_ax} on computational basis states of st_src into full 2^N or target ambient
                     sv_full = np.zeros((1 << n_s, v_src_eig.shape[1]), dtype=np.complex128)
                     sv_full[st_src, :] = v_src_eig
-                    out_full = np.column_stack(
-                        [s_tabs[a_ax].apply_to_statevector(sv_full[:, col]) for col in range(sv_full.shape[1])]
-                    )
+                    cpp_mod = _try_load_symmetry_cpp() if self._use_cpp else None
+                    if cpp_mod is not None and n_s <= 24:
+                        out_full = cpp_mod.apply_sq_axis_full_cpp(
+                            n_s, a_ax, np.ones(n_s, dtype=np.complex128), sv_full
+                        )
+                    else:
+                        out_full = np.column_stack(
+                            [s_tabs[a_ax].apply_to_statevector(sv_full[:, col]) for col in range(sv_full.shape[1])]
+                        )
                     for b_dst in b_idxs:
                         amb_dst = dyn_dec.blocks[b_dst].ambient_key
                         st_dst = dyn_dec.ambient_bases[amb_dst]
@@ -3575,12 +3673,22 @@ class SymmetryReducedSolver:
             self._dynamics_decomposition = build_irrep_decomposition(
                 self._model_input, mode="dynamics", **self._kwargs
             )
-            self._dyn_eigs: List[Tuple[np.ndarray, np.ndarray]] = []
             t0 = time.perf_counter()
-            for blk in self._dynamics_decomposition.blocks:
+            cpp_mod = _try_load_symmetry_cpp() if self._use_cpp else None
+            if cpp_mod is not None and len(self._dynamics_decomposition.blocks) > 0:
                 stm_check_stopped()
-                w, v = np.linalg.eigh(blk.h_dense_meV)
-                self._dyn_eigs.append((np.asarray(w, dtype=np.float64), v))
+                raw_eigs = cpp_mod.eigh_hermitian_blocks_parallel_cpp(
+                    [blk.h_dense_meV for blk in self._dynamics_decomposition.blocks]
+                )
+                self._dyn_eigs = [
+                    (np.asarray(w, dtype=np.float64), np.asarray(v, dtype=np.complex128)) for w, v in raw_eigs
+                ]
+            else:
+                self._dyn_eigs = []
+                for blk in self._dynamics_decomposition.blocks:
+                    stm_check_stopped()
+                    w, v = np.linalg.eigh(blk.h_dense_meV)
+                    self._dyn_eigs.append((np.asarray(w, dtype=np.float64), v))
             self._dynamics_decomposition.certificate.solver_seconds += time.perf_counter() - t0
         return self._dynamics_decomposition, self._dyn_eigs
 
@@ -3602,6 +3710,7 @@ class SymmetryReducedSolver:
         larmor_freq_MHz: float = 0.0,
         use_off_diagonal_correlations: bool = True,
         nv_standoff_angstrom: float | None = None,
+        use_cpp: bool | None = None,
     ) -> FiniteTDynamicsResult:
         r"""
         Evaluates exact finite-temperature dynamical spin/magnetic-moment structure factors
@@ -3734,7 +3843,81 @@ class SymmetryReducedSolver:
         evaluated_block_pairs = 0
         total_possible_pairs = n_q * len(dyn_dec.blocks) * len(dyn_dec.blocks)
 
-        if dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
+        use_cpp_dyn = self._use_cpp if use_cpp is None else bool(use_cpp)
+        cpp_mod = _try_load_symmetry_cpp() if use_cpp_dyn else None
+        used_cpp_dyn = False
+
+        if cpp_mod is not None and n_s <= 24:
+            if dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
+                mode_id = 0
+            elif dyn_dec.discovery.continuous_spin_symmetry in ("U(1)", "SU(2)") and all(
+                "n_down" in b.quantum_numbers for b in dyn_dec.blocks
+            ):
+                mode_id = 1
+            else:
+                mode_id = 2
+
+            all_ks_cpp = sorted({tuple(b.quantum_numbers.get("k_indices", ())) for b in dyn_dec.blocks})
+            if not all_ks_cpp:
+                all_ks_cpp = [()]
+            k_to_id = {kt: idx for idx, kt in enumerate(all_ks_cpp)}
+            n_k_sec = len(all_ks_cpp)
+
+            amb_keys = list(dyn_dec.ambient_bases.keys())
+            amb_key_to_id = {ak: idx for idx, ak in enumerate(amb_keys)}
+            amb_states_list = [np.ascontiguousarray(dyn_dec.ambient_bases[ak], dtype=np.uint32) for ak in amb_keys]
+            nd_to_amb = [amb_key_to_id.get(nd, -1) for nd in range(n_s + 1)]
+
+            n_b = len(dyn_dec.blocks)
+            b_evals = [np.ascontiguousarray(dyn_eigs[b_i][0], dtype=np.float64) for b_i in range(n_b)]
+            b_pt = [
+                np.ascontiguousarray(np.stack([p_by_temp[ti][b_i] for ti in range(n_t)], axis=0), dtype=np.float64)
+                for b_i in range(n_b)
+            ]
+            b_amb_id = [amb_key_to_id[blk.ambient_key] for blk in dyn_dec.blocks]
+            b_two_s = [int(blk.quantum_numbers.get("total_spin_two_s", 0)) for blk in dyn_dec.blocks]
+            b_nd = [int(blk.quantum_numbers.get("n_down", 0)) for blk in dyn_dec.blocks]
+            b_k_id = [k_to_id[tuple(blk.quantum_numbers.get("k_indices", ()))] for blk in dyn_dec.blocks]
+
+            ph_pos_mat = np.zeros((n_q, n_s), dtype=np.complex128)
+            km_partner = np.full((n_q, n_k_sec), -1, dtype=np.int32)
+            for iq in range(n_q):
+                qv = qs_use[iq]
+                ph_pos_mat[iq] = np.exp(-1.0j * (pos_use @ qv)) / math.sqrt(float(n_s))
+                dq_shift = _commensurate_q_shift(qv)
+                if dq_shift is not None:
+                    for kid, k_n in enumerate(all_ks_cpp):
+                        k_m_tup = tuple(
+                            (k_n[ax] - dq_shift[ax]) % dyn_dec.translation_periods[ax] for ax in range(len(k_n))
+                        )
+                        km_partner[iq, kid] = k_to_id.get(k_m_tup, -2)
+
+            stm_check_stopped()
+            gw_ten_qt, eval_pairs_i64 = cpp_mod.compute_symmetry_dynamical_gt_cpp(
+                mode_id=mode_id,
+                num_sites=n_s,
+                n_t=n_t,
+                n_q=n_q,
+                n_steps=n_steps,
+                dt_meV_inv=float(dt_meV_inv),
+                n_k_sectors=n_k_sec,
+                ambient_states=amb_states_list,
+                nd_to_amb=nd_to_amb,
+                block_evals=b_evals,
+                block_veig=v_eig_in_amb,
+                block_p_by_temp=b_pt,
+                block_amb_id=b_amb_id,
+                block_two_s=b_two_s,
+                block_nd=b_nd,
+                block_k_id=b_k_id,
+                km_partner=km_partner,
+                ph_pos=ph_pos_mat,
+                g_al=np.ascontiguousarray(g_al, dtype=np.float64),
+            )
+            evaluated_block_pairs = int(eval_pairs_i64)
+            used_cpp_dyn = True
+
+        if not used_cpp_dyn and dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
             # ---- Exact Wigner-Eckart SU(2) Highest-Weight Path (1 scalar channel -> full 3x3 tensor!) ----
             # Index blocks by (two_s, k_indices)
             by_sk: Dict[Tuple[int, Tuple[int, ...]], List[int]] = {}
@@ -3852,7 +4035,11 @@ class SymmetryReducedSolver:
                 # Under SU(2), C^{(mu)}_{ab}(q, t; T) = (g_al @ g_al^T)_{ab} * C_{zz}^{(S)}(q, t; T)!
                 gw_ten_qt[:, :, :, iq, :] = ggt[None, :, :, None] * czz_t[:, None, None, :]
 
-        elif dyn_dec.discovery.continuous_spin_symmetry in ("U(1)", "SU(2)") and all("n_down" in b.quantum_numbers for b in dyn_dec.blocks):
+        elif (
+            not used_cpp_dyn
+            and dyn_dec.discovery.continuous_spin_symmetry in ("U(1)", "SU(2)")
+            and all("n_down" in b.quantum_numbers for b in dyn_dec.blocks)
+        ):
             # ---- Aligned U(1)_{n_hat} Selection-Rule Path (Delta m_z in {0, +-2}, k' = k + q) ----
             by_ndk: Dict[Tuple[int, Tuple[int, ...]], List[int]] = {}
             all_nds = sorted({int(b.quantum_numbers["n_down"]) for b in dyn_dec.blocks})
@@ -3976,7 +4163,7 @@ class SymmetryReducedSolver:
                 c_sp[:, 1, 0, :] = -c_xy
                 gw_ten_qt[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
 
-        else:
+        elif not used_cpp_dyn:
             # ---- General Anisotropic / SOC Spin-1/2 Path with Momentum + Z2 Parity Selection Rules ----
             by_k: Dict[Tuple[int, ...], List[int]] = {}
             all_ks = sorted({tuple(b.quantum_numbers.get("k_indices", ())) for b in dyn_dec.blocks})
@@ -4137,7 +4324,7 @@ class SymmetryReducedSolver:
 
         res = FiniteTDynamicsResult(
             method_used="symmetry_irrep_lehmann",
-            backend_used="python_irrep_selection_rules",
+            backend_used="cpp20_irrep_selection_rules" if used_cpp_dyn else "python_irrep_selection_rules",
             observable=observable,
             num_sites=n_s,
             local_dim=2,
@@ -4218,6 +4405,7 @@ def verify_symmetry_reduction_against_unreduced(
     dt_meV_inv: float = 0.1,
     eta_broadening_meV: float = 0.45,
     max_dynamics_reference_GiB: float = 4.0,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Cross-validates `SymmetryReducedSolver` directly against unreduced full-Hilbert-space solvers
@@ -4238,7 +4426,7 @@ def verify_symmetry_reduction_against_unreduced(
 
     # 1. Symmetry-reduced run (timing includes basis build + block diagonalization + Kubo!)
     t_red0 = time.perf_counter()
-    solver = SymmetryReducedSolver(model_or_spec)
+    solver = SymmetryReducedSolver(model_or_spec, use_cpp=use_cpp)
     spec_red = solver.full_spectrum_meV()
     th_red = solver.solve_thermodynamics(temps, method="exact_irrep_lehmann")
     t_red_thermo = time.perf_counter() - t_red0

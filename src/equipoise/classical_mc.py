@@ -69,6 +69,23 @@ from .units import (
     energy_to_mev,
 )
 
+_CLASSICAL_MC_CPP_MOD: Any = None
+_CLASSICAL_MC_CPP_CHECKED: bool = False
+
+
+def _try_load_classical_mc_cpp() -> Any:
+    global _CLASSICAL_MC_CPP_MOD, _CLASSICAL_MC_CPP_CHECKED
+    if not _CLASSICAL_MC_CPP_CHECKED:
+        _CLASSICAL_MC_CPP_CHECKED = True
+        try:
+            import equipoise_cpp as _m  # type: ignore[import-not-found]
+
+            if hasattr(_m, "run_classical_spin_mc_cpp"):
+                _CLASSICAL_MC_CPP_MOD = _m
+        except Exception:
+            _CLASSICAL_MC_CPP_MOD = None
+    return _CLASSICAL_MC_CPP_MOD
+
 
 def _dm_antisymmetric_matrix(dm_vec: Sequence[float]) -> np.ndarray:
     """Returns `A` such that `S_u^T A S_v == D . (S_u x S_v)`."""
@@ -776,6 +793,9 @@ def run_classical_spin_mc(
     q_grid: np.ndarray | Sequence[Sequence[float]] | None = None,
     check_luttinger_tisza: bool = True,
     seed: int = 42,
+    use_cpp: bool = True,
+    use_stm_wavefront: bool = True,
+    n_threads: int = 0,
 ) -> ClassicalMCResult:
     """
     Executes color-sublattice-vectorized classical `O(3)` spin Parallel-Tempering Monte Carlo
@@ -812,16 +832,258 @@ def run_classical_spin_mc(
     n_or = max(0, int(n_overrelaxation))
     sw_int = max(1, int(swap_interval))
 
+    # Field projection unit vector (default +z when zero external field)
+    mean_h = np.mean(lat.eff_field_meV, axis=0)
+    h_nrm = float(np.linalg.norm(mean_h))
+    b_hat = (mean_h / h_nrm) if h_nrm > 1.0e-14 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    is_tri_3sub = (lat.family == "triangular_2d") and (int(np.max(lat.sublattice_labels)) == 2) and (n % 3 == 0)
+
+    if q_grid is not None:
+        qs = np.asarray(q_grid, dtype=np.float64)
+        if qs.ndim == 1:
+            qs = qs[:, None]
+    else:
+        qs = None
+
+    def _finalize_mc_result(
+        u_mean_v: np.ndarray,
+        u_err_v: np.ndarray,
+        cv_mol_v: np.ndarray,
+        cv_mol_err_v: np.ndarray,
+        cv_over_kb_v: np.ndarray,
+        m_par_v: np.ndarray,
+        m_rms_v: np.ndarray,
+        chi_ten_v: np.ndarray,
+        chi_iso_v: np.ndarray,
+        chi_iso_err_v: np.ndarray,
+        sw_rates_v: np.ndarray,
+        tau_e_v: np.ndarray,
+        collin_v: np.ndarray,
+        uud_v: np.ndarray | None,
+        sq_v: np.ndarray | None,
+    ) -> ClassicalMCResult:
+        lt_audit_loc: Dict[str, Any] | None = None
+        warnings_loc: List[str] = [
+            f"Classical O(3) spins use fixed length |S_i|^2 = S^2 = {s_len * s_len:.4g} (whereas quantum Spin-S has "
+            f"<S_i^2> = S(S+1) = {s_len * (s_len + 1.0):.4g}, ratio (S+1)/S = {(s_len + 1.0) / s_len:.4g}): "
+            "do not fit bare classical S = 1/2 high-T Curie susceptibility directly to experimental emu/mol data without accounting for S(S+1)/S^2."
+        ]
+        if check_luttinger_tisza and n <= 1024 and float(np.max(np.abs(lat.eff_field_meV))) <= 1.0e-14:
+            lt_audit_loc = luttinger_tisza_lower_bound(lat)
+            e_lb = float(lt_audit_loc["lower_bound_energy_per_site_meV"])
+            min_excess = float(np.min(u_mean_v) - e_lb)
+            lt_audit_loc["lowest_mc_energy_excess_above_lt_meV"] = min_excess
+            if min_excess < -1.0e-9:
+                warnings_loc.append(
+                    f"Unexpected Luttinger-Tisza lower-bound violation ({min_excess:.3e} meV < 0); inspect bond matrix symmetry."
+                )
+        if float(cv_over_kb_v[0]) > 0.70:
+            warnings_loc.append(
+                f"Low-temperature classical equipartition regime detected at T_min = {float(temps[0]):.3g} K "
+                f"(C / k_B = {float(cv_over_kb_v[0]):.3f} -> 1 as T -> 0, violating the quantum 3rd law C(T -> 0) -> 0); "
+                "use quantum FTLM / Purification / METTS for low-T specific heat."
+            )
+        max_tau = float(np.max(tau_e_v))
+        if float(n_ms) < 20.0 * max_tau:
+            warnings_loc.append(
+                f"Autocorrelation warning: max energy tau_int = {max_tau:.2f} sweeps with n_sweeps = {n_ms} "
+                f"(< 20 * tau_int); increase n_sweeps or n_overrelaxation for glassy / frustrated low-T regimes."
+            )
+        if sw_rates_v.size > 0 and float(np.min(sw_rates_v)) < 0.05:
+            warnings_loc.append(
+                f"Minimum parallel-tempering swap acceptance {float(np.min(sw_rates_v)):.3f} < 5%; "
+                "use a denser geometric temperature grid across phase transitions."
+            )
+        return ClassicalMCResult(
+            family=lat.family,
+            num_sites=n,
+            spin_length=s_len,
+            energy_unit=lat.energy_unit,
+            temperatures_K=temps[inv_ord],
+            internal_energy_per_site_meV=u_mean_v[inv_ord],
+            internal_energy_per_site_err_meV=u_err_v[inv_ord],
+            specific_heat_J_per_mol_K=cv_mol_v[inv_ord],
+            specific_heat_err_J_per_mol_K=cv_mol_err_v[inv_ord],
+            specific_heat_over_kB=cv_over_kb_v[inv_ord],
+            magnetization_m_over_msat=m_par_v[inv_ord],
+            magnetization_rms_over_msat=m_rms_v[inv_ord],
+            chi_spin_tensor_emu_per_mol=chi_ten_v[inv_ord],
+            chi_iso_emu_per_mol=chi_iso_v[inv_ord],
+            chi_iso_err_emu_per_mol=chi_iso_err_v[inv_ord],
+            swap_acceptance_rates=sw_rates_v,
+            energy_tau_int_sweeps=tau_e_v[inv_ord],
+            collinearity_parameter=collin_v[inv_ord],
+            triangular_uud_order=None if uud_v is None else uud_v[inv_ord],
+            q_grid=qs,
+            static_structure_factor_sq=None if sq_v is None else sq_v[inv_ord],
+            luttinger_tisza_audit=lt_audit_loc,
+            guardrail_warnings=warnings_loc,
+            n_therm_sweeps=n_th,
+            n_meas_sweeps=n_ms,
+            n_overrelaxation=n_or,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    cpp_mod = _try_load_classical_mc_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None:
+        cpp_tabs = getattr(lat, "_cpp_tables_cache", None)
+        if cpp_tabs is None:
+            m_bonds = len(lat.bonds)
+            bond_u = np.array([u for u, _, _ in lat.bonds], dtype=np.int32)
+            bond_v = np.array([v for _, v, _ in lat.bonds], dtype=np.int32)
+            bond_j_flat = (
+                np.stack([j_uv.reshape(9) for _, _, j_uv in lat.bonds], axis=0).astype(np.float64)
+                if m_bonds > 0
+                else np.zeros((0, 9), dtype=np.float64)
+            )
+            dir_adj: List[List[Tuple[int, np.ndarray]]] = [[] for _ in range(n)]
+            for u, v, j_uv in lat.bonds:
+                dir_adj[u].append((v, j_uv))
+                dir_adj[v].append((u, j_uv.T))
+            adj_offsets = np.zeros(n + 1, dtype=np.int32)
+            adj_nbr_l: List[int] = []
+            adj_j_l: List[np.ndarray] = []
+            for i in range(n):
+                adj_offsets[i] = len(adj_nbr_l)
+                for nb_j, mat_ij in dir_adj[i]:
+                    adj_nbr_l.append(nb_j)
+                    adj_j_l.append(mat_ij.reshape(9))
+            adj_offsets[n] = len(adj_nbr_l)
+            adj_nbr = np.asarray(adj_nbr_l, dtype=np.int32)
+            adj_j_flat = (
+                np.stack(adj_j_l, axis=0).astype(np.float64)
+                if adj_j_l
+                else np.zeros((0, 9), dtype=np.float64)
+            )
+            c_offs = [0]
+            c_sites_l: List[np.ndarray] = []
+            for c_arr in lat.color_classes:
+                if c_arr.size > 0:
+                    c_sites_l.append(c_arr.astype(np.int32))
+                    c_offs.append(c_offs[-1] + int(c_arr.size))
+            color_offsets = np.asarray(c_offs, dtype=np.int32)
+            color_sites = (
+                np.concatenate(c_sites_l) if c_sites_l else np.arange(n, dtype=np.int32)
+            )
+            if color_offsets.size <= 1:
+                color_offsets = np.array([0, n], dtype=np.int32)
+            onsite_k_flat = np.ascontiguousarray(lat.onsite_K_meV.reshape(n, 9), dtype=np.float64)
+            sub_lbl_i32 = np.ascontiguousarray(lat.sublattice_labels, dtype=np.int32)
+            cpp_tabs = (
+                bond_u,
+                bond_v,
+                bond_j_flat,
+                adj_offsets,
+                adj_nbr,
+                adj_j_flat,
+                color_offsets,
+                color_sites,
+                onsite_k_flat,
+                sub_lbl_i32,
+            )
+            lat._cpp_tables_cache = cpp_tabs  # type: ignore[attr-defined]
+
+        (
+            bond_u,
+            bond_v,
+            bond_j_flat,
+            adj_offsets,
+            adj_nbr,
+            adj_j_flat,
+            color_offsets,
+            color_sites,
+            onsite_k_flat,
+            sub_lbl_i32,
+        ) = cpp_tabs
+        if qs is not None:
+            qr = qs @ lat.site_positions.T
+            q_cos = np.ascontiguousarray(np.cos(qr), dtype=np.float64)
+            q_sin = np.ascontiguousarray(-np.sin(qr), dtype=np.float64)
+            has_q = True
+        else:
+            q_cos = np.zeros((0, n), dtype=np.float64)
+            q_sin = np.zeros((0, n), dtype=np.float64)
+            has_q = False
+
+        with scoped_solver_run(action="run_classical_spin_mc", family=lat.family, solver="classical_pt_mc_cpp20"):
+            rc = cpp_mod.run_classical_spin_mc_cpp(
+                num_sites=n,
+                spin_length=float(s_len),
+                bond_u=bond_u,
+                bond_v=bond_v,
+                bond_J_flat=bond_j_flat,
+                adj_offsets=adj_offsets,
+                adj_nbr=adj_nbr,
+                adj_J_flat=adj_j_flat,
+                color_offsets=color_offsets,
+                color_sites=color_sites,
+                eff_field_meV=np.ascontiguousarray(lat.eff_field_meV, dtype=np.float64),
+                has_onsite_anisotropy=bool(lat.has_onsite_anisotropy),
+                onsite_K_flat=onsite_k_flat,
+                g_tensor=np.ascontiguousarray(lat.g_tensor, dtype=np.float64),
+                b_hat=np.ascontiguousarray(b_hat, dtype=np.float64),
+                is_tri_3sub=bool(is_tri_3sub),
+                sublattice_labels=sub_lbl_i32,
+                has_q_grid=has_q,
+                q_cos=q_cos,
+                q_sin=q_sin,
+                temperatures_sorted_K=np.ascontiguousarray(temps, dtype=np.float64),
+                n_therm=n_th,
+                n_sweeps=n_ms,
+                n_overrelaxation=n_or,
+                swap_interval=sw_int,
+                n_jackknife_bins=int(n_jackknife_bins),
+                master_seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
+                use_stm_wavefront=bool(use_stm_wavefront),
+                n_threads=int(n_threads),
+            )
+
+        u_mean = np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64)
+        u_err = np.asarray(rc["internal_energy_per_site_err_meV"], dtype=np.float64)
+        cv_mol = np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64)
+        cv_mol_err = np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64)
+        cv_over_kb = np.asarray(rc["specific_heat_over_kB"], dtype=np.float64)
+        m_par_mean = np.asarray(rc["magnetization_m_over_msat"], dtype=np.float64)
+        m_rms_mean = np.asarray(rc["magnetization_rms_over_msat"], dtype=np.float64)
+        chi_ten = np.asarray(rc["chi_spin_tensor_emu_per_mol"], dtype=np.float64)
+        chi_iso = np.asarray(rc["chi_iso_emu_per_mol"], dtype=np.float64)
+        chi_iso_err = np.asarray(rc["chi_iso_err_emu_per_mol"], dtype=np.float64)
+        sw_rates_arr = np.asarray(rc["swap_acceptance_rates"], dtype=np.float64)
+        tau_e = np.asarray(rc["energy_tau_int_sweeps"], dtype=np.float64)
+        collin_mean = np.asarray(rc["collinearity_parameter"], dtype=np.float64)
+        uud_mean = (
+            None
+            if rc["triangular_uud_order"] is None
+            else np.asarray(rc["triangular_uud_order"], dtype=np.float64)
+        )
+        sq_mean = (
+            None
+            if rc["static_structure_factor_sq"] is None
+            else np.asarray(rc["static_structure_factor_sq"], dtype=np.float64)
+        )
+        return _finalize_mc_result(
+            u_mean,
+            u_err,
+            cv_mol,
+            cv_mol_err,
+            cv_over_kb,
+            m_par_mean,
+            m_rms_mean,
+            chi_ten,
+            chi_iso,
+            chi_iso_err,
+            sw_rates_arr,
+            tau_e,
+            collin_mean,
+            uud_mean,
+            sq_mean,
+        )
+
     rng = np.random.default_rng(int(seed))
     # Initialize R replicas uniformly on the sphere of radius S
     raw_g = rng.normal(size=(n_rep, n, 3))
     raw_g /= np.maximum(1.0e-15, np.linalg.norm(raw_g, axis=2, keepdims=True))
     spins = s_len * raw_g  # (R, N, 3)
-
-    # Field projection unit vector (default +z when zero external field)
-    mean_h = np.mean(lat.eff_field_meV, axis=0)
-    h_nrm = float(np.linalg.norm(mean_h))
-    b_hat = (mean_h / h_nrm) if h_nrm > 1.0e-14 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
     def _heatbath_step() -> None:
         for c_sites in lat.color_classes:
@@ -1096,71 +1358,22 @@ def run_classical_spin_mc(
         if n_rep >= 2
         else np.zeros(0, dtype=np.float64)
     )
-
-    # Luttinger-Tisza zero-field lower-bound audit
-    lt_audit: Dict[str, Any] | None = None
-    warnings_l: List[str] = [
-        f"Classical O(3) spins use fixed length |S_i|^2 = S^2 = {s_len * s_len:.4g} (whereas quantum Spin-S has "
-        f"<S_i^2> = S(S+1) = {s_len * (s_len + 1.0):.4g}, ratio (S+1)/S = {(s_len + 1.0) / s_len:.4g}): "
-        "do not fit bare classical S = 1/2 high-T Curie susceptibility directly to experimental emu/mol data without accounting for S(S+1)/S^2."
-    ]
-    if check_luttinger_tisza and n <= 1024 and float(np.max(np.abs(lat.eff_field_meV))) <= 1.0e-14:
-        lt_audit = luttinger_tisza_lower_bound(lat)
-        e_lb = float(lt_audit["lower_bound_energy_per_site_meV"])
-        min_excess = float(np.min(u_mean) - e_lb)
-        lt_audit["lowest_mc_energy_excess_above_lt_meV"] = min_excess
-        if min_excess < -1.0e-9:
-            warnings_l.append(
-                f"Unexpected Luttinger-Tisza lower-bound violation ({min_excess:.3e} meV < 0); inspect bond matrix symmetry."
-            )
-
-    if float(cv_over_kb[0]) > 0.70:
-        warnings_l.append(
-            f"Low-temperature classical equipartition regime detected at T_min = {float(temps[0]):.3g} K "
-            f"(C / k_B = {float(cv_over_kb[0]):.3f} -> 1 as T -> 0, violating the quantum 3rd law C(T -> 0) -> 0); "
-            "use quantum FTLM / Purification / METTS for low-T specific heat."
-        )
-    max_tau = float(np.max(tau_e))
-    if float(n_ms) < 20.0 * max_tau:
-        warnings_l.append(
-            f"Autocorrelation warning: max energy tau_int = {max_tau:.2f} sweeps with n_sweeps = {n_ms} "
-            f"(< 20 * tau_int); increase n_sweeps or n_overrelaxation for glassy / frustrated low-T regimes."
-        )
-    if sw_rates_arr.size > 0 and float(np.min(sw_rates_arr)) < 0.05:
-        warnings_l.append(
-            f"Minimum parallel-tempering swap acceptance {float(np.min(sw_rates_arr)):.3f} < 5%; "
-            "use a denser geometric temperature grid across phase transitions."
-        )
-
-    # Restore caller temperature ordering
-    return ClassicalMCResult(
-        family=lat.family,
-        num_sites=n,
-        spin_length=s_len,
-        energy_unit=lat.energy_unit,
-        temperatures_K=temps[inv_ord],
-        internal_energy_per_site_meV=u_mean[inv_ord],
-        internal_energy_per_site_err_meV=u_err[inv_ord],
-        specific_heat_J_per_mol_K=cv_mol[inv_ord],
-        specific_heat_err_J_per_mol_K=cv_mol_err[inv_ord],
-        specific_heat_over_kB=cv_over_kb[inv_ord],
-        magnetization_m_over_msat=m_par_mean[inv_ord],
-        magnetization_rms_over_msat=m_rms_mean[inv_ord],
-        chi_spin_tensor_emu_per_mol=chi_ten[inv_ord],
-        chi_iso_emu_per_mol=chi_iso[inv_ord],
-        chi_iso_err_emu_per_mol=chi_iso_err[inv_ord],
-        swap_acceptance_rates=sw_rates_arr,
-        energy_tau_int_sweeps=tau_e[inv_ord],
-        collinearity_parameter=collin_mean[inv_ord],
-        triangular_uud_order=None if uud_mean is None else uud_mean[inv_ord],
-        q_grid=qs,
-        static_structure_factor_sq=None if sq_mean is None else sq_mean[inv_ord],
-        luttinger_tisza_audit=lt_audit,
-        guardrail_warnings=warnings_l,
-        n_therm_sweeps=n_th,
-        n_meas_sweeps=n_ms,
-        n_overrelaxation=n_or,
-        elapsed_s=time.perf_counter() - t0,
+    return _finalize_mc_result(
+        u_mean,
+        u_err,
+        cv_mol,
+        cv_mol_err,
+        cv_over_kb,
+        m_par_mean,
+        m_rms_mean,
+        chi_ten,
+        chi_iso,
+        chi_iso_err,
+        sw_rates_arr,
+        tau_e,
+        collin_mean,
+        uud_mean,
+        sq_mean,
     )
 
 
@@ -1178,6 +1391,7 @@ def compare_quantum_and_classical_plateaus(
     n_therm: int = 300,
     n_sweeps: int = 500,
     seed: int = 42,
+    use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Head-to-head demonstration of **quantum zero-point plateau stabilization vs. classical `T = 0`
@@ -1248,6 +1462,7 @@ def compare_quantum_and_classical_plateaus(
             n_overrelaxation=3,
             check_luttinger_tisza=False,
             seed=int(seed) + 19 * hi,
+            use_cpp=bool(use_cpp),
         )
         m_cl_ft[:, hi] = mc_h.magnetization_m_over_msat
         collin_ft[:, hi] = mc_h.collinearity_parameter

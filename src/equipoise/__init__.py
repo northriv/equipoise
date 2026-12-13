@@ -325,6 +325,7 @@ from .dmft import (
     compare_finite_t_impurity_with_zero_t_lanczos,
     run_bilayer_rung_cdmft,
     run_ed_dmft,
+    scan_ed_dmft_stm,
     solve_finite_t_anderson_impurity,
 )
 from .multiplet_lattice import (
@@ -979,6 +980,7 @@ __all__ = [
     "solve_finite_t_anderson_impurity",
     "compare_finite_t_impurity_with_zero_t_lanczos",
     "run_ed_dmft",
+    "scan_ed_dmft_stm",
     "audit_ed_dmft_bath_sensitivity",
     "run_bilayer_rung_cdmft",
     "compare_bilayer_cdmft_and_clusters",

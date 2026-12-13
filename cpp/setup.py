@@ -114,7 +114,9 @@ setup(
             depends=[
                 "boson_eigen.hpp",
                 "camps_eigen.hpp",
+                "classical_mc_eigen.hpp",
                 "clifford_eigen.hpp",
+                "dmft_eigen.hpp",
                 "fermion_camps_eigen.hpp",
                 "flex_eigen.hpp",
                 "impurity_eigen.hpp",
@@ -128,6 +130,7 @@ setup(
                 "spin1_eigen.hpp",
                 "spin_ice_eigen.hpp",
                 "statevector_eigen.hpp",
+                "symmetry_eigen.hpp",
                 "thermo_eigen.hpp",
                 "versor_eigen.hpp",
             ],

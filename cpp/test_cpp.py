@@ -1677,6 +1677,293 @@ class TestEquipoiseCppExtras(unittest.TestCase):
                 use_cpp=True,
             )
 
+    def test_cpp20_dmft_impurity_cdmft_and_nb6_kamestm_parity(self) -> None:
+        import equipoise as eq
+
+        # 1. General asymmetric Anderson impurity (hz_imp != 0) exact Lehmann parity: C++20 vs pure Python
+        temps = [1.8, 9.0, 35.0]
+        eb = [-1.35, -0.32, 0.41, 1.28]
+        vb = [0.34, 0.48, 0.44, 0.31]
+        imp_cpp = eq.solve_finite_t_anderson_impurity(
+            temps,
+            U_f_meV=3.8,
+            eps_f_meV=-1.55,
+            mu_meV=0.15,
+            hz_imp_meV=0.25,
+            bath_geometry="star",
+            bath_energies_meV=eb,
+            bath_hybridizations_meV=vb,
+            n_matsubara=48,
+            use_cpp=True,
+        )
+        imp_py = eq.solve_finite_t_anderson_impurity(
+            temps,
+            U_f_meV=3.8,
+            eps_f_meV=-1.55,
+            mu_meV=0.15,
+            hz_imp_meV=0.25,
+            bath_geometry="star",
+            bath_energies_meV=eb,
+            bath_hybridizations_meV=vb,
+            n_matsubara=48,
+            use_cpp=False,
+        )
+        np.testing.assert_allclose(imp_cpp.greens_f_matsubara, imp_py.greens_f_matsubara, atol=1.0e-12)
+        np.testing.assert_allclose(imp_cpp.self_energy_matsubara_meV, imp_py.self_energy_matsubara_meV, atol=1.0e-10)
+        np.testing.assert_allclose(imp_cpp.greens_f_retarded, imp_py.greens_f_retarded, atol=1.0e-12)
+        np.testing.assert_allclose(imp_cpp.greens_f_tau, imp_py.greens_f_tau, atol=1.0e-12)
+        np.testing.assert_allclose(imp_cpp.impurity_occupancy, imp_py.impurity_occupancy, atol=1.0e-12)
+        np.testing.assert_allclose(imp_cpp.impurity_double_occupancy, imp_py.impurity_double_occupancy, atol=1.0e-12)
+        np.testing.assert_allclose(
+            imp_cpp.chi_f_local_kubo_emu_per_mol, imp_py.chi_f_local_kubo_emu_per_mol, rtol=1.0e-11, atol=1.0e-12
+        )
+        np.testing.assert_allclose(
+            imp_cpp.chi_imp_incremental_emu_per_mol, imp_py.chi_imp_incremental_emu_per_mol, rtol=1.0e-11, atol=1.0e-12
+        )
+
+        # Two-sector C++20 FTLM agrees with exact Lehmann within Jackknife uncertainty
+        imp_ftlm = eq.solve_finite_t_anderson_impurity(
+            [8.0],
+            U_f_meV=3.6,
+            bath_geometry="star",
+            bath_energies_meV=eb,
+            bath_hybridizations_meV=vb,
+            method="sector_ftlm",
+            compute_susceptibility=False,
+            exact_sector_dim_cutoff=4,
+            krylov_dim=28,
+            n_samples_per_sector=14,
+            n_deflate=3,
+            n_matsubara=24,
+            seed=23,
+            use_cpp=True,
+        )
+        imp_ex8 = eq.solve_finite_t_anderson_impurity(
+            [8.0],
+            U_f_meV=3.6,
+            bath_geometry="star",
+            bath_energies_meV=eb,
+            bath_hybridizations_meV=vb,
+            method="exact_sector_lehmann",
+            compute_susceptibility=False,
+            n_matsubara=24,
+            use_cpp=True,
+        )
+        self.assertFalse(imp_ftlm.is_exact)
+        diff_ft = np.abs(imp_ftlm.greens_f_matsubara[0] - imp_ex8.greens_f_matsubara[0])
+        tol_ft = np.maximum(3.0e-3, 4.5 * imp_ftlm.greens_matsubara_err[0])
+        self.assertTrue(np.all(diff_ft <= tol_ft))
+
+        # 2. Single-site ED-DMFT parity (Bethe & doped 2D square) + fast N_b = 6 (4^7 = 16,384 states/iter)
+        d_cpp = eq.run_ed_dmft(U_meV=2.4, t_meV=1.0, temperature_K=1.5, lattice="bethe", n_bath=4, tol_meV=1.0e-6, use_cpp=True)
+        d_py = eq.run_ed_dmft(U_meV=2.4, t_meV=1.0, temperature_K=1.5, lattice="bethe", n_bath=4, tol_meV=1.0e-6, use_cpp=False)
+        self.assertTrue(d_cpp.converged)
+        self.assertEqual(d_cpp.phase_diagnosis, d_py.phase_diagnosis)
+        self.assertAlmostEqual(d_cpp.quasiparticle_weight_z, d_py.quasiparticle_weight_z, delta=2.0e-3)
+        self.assertAlmostEqual(d_cpp.double_occupancy, d_py.double_occupancy, delta=1.0e-3)
+        self.assertAlmostEqual(d_cpp.chi_local_kubo_emu_per_mol, d_py.chi_local_kubo_emu_per_mol, delta=2.0e-3)
+
+        # N_b = 6 (4^7 = 16,384 states per iteration; > 10 min in pure Python, tens of seconds in C++20)
+        d_nb6 = eq.run_ed_dmft(
+            U_meV=2.4,
+            t_meV=1.0,
+            temperature_K=1.5,
+            lattice="bethe",
+            n_bath=6,
+            allow_large_bath=True,
+            max_iter=25,
+            tol_meV=2.0e-4,
+            use_cpp=True,
+        )
+        self.assertTrue(d_nb6.converged)
+        self.assertEqual(d_nb6.phase_diagnosis, "correlated_fermi_liquid")
+        self.assertLess(d_nb6.gloc_gimp_matsubara_max_diff, 1.0e-3)
+
+        # 3. Bilayer-rung CDMFT C++20 vs pure-Python parity
+        cd_cpp = eq.run_bilayer_rung_cdmft(
+            U_meV=5.5, t_meV=1.0, t_perp_meV=0.9, J_perp_meV=0.6, temperature_K=2.0, n_bath=4, tol_meV=1.0e-5, use_cpp=True
+        )
+        cd_py = eq.run_bilayer_rung_cdmft(
+            U_meV=5.5, t_meV=1.0, t_perp_meV=0.9, J_perp_meV=0.6, temperature_K=2.0, n_bath=4, tol_meV=1.0e-5, use_cpp=False
+        )
+        self.assertTrue(cd_cpp.converged)
+        self.assertEqual(cd_cpp.regime_diagnosis, cd_py.regime_diagnosis)
+        np.testing.assert_allclose(cd_cpp.g_bonding_matsubara, cd_py.g_bonding_matsubara, atol=2.0e-4)
+        self.assertAlmostEqual(cd_cpp.rung_spin_corr_s0_dot_s1, cd_py.rung_spin_corr_s0_dot_s1, delta=5.0e-4)
+        self.assertAlmostEqual(
+            cd_cpp.chi_interlayer_pair_kubo_per_meV, cd_py.chi_interlayer_pair_kubo_per_meV, delta=5.0e-4
+        )
+        self.assertAlmostEqual(
+            cd_cpp.chi_spin_per_site_emu_per_mol, cd_py.chi_spin_per_site_emu_per_mol, delta=5.0e-4
+        )
+
+        # 4. Lock-free kamestm multi-point DMFT scan across U_meV
+        sc = eq.scan_ed_dmft_stm(
+            "U_meV",
+            [0.0, 2.0, 4.5, 7.2],
+            t_meV=1.0,
+            temperature_K=1.4,
+            n_bath=4,
+            coop_rounds=1,
+            use_cpp=True,
+        )
+        self.assertEqual(sc["backend_used"], "cpp20_kamestm")
+        self.assertGreater(sc["stm_commits"], 0)
+        z_vals = [pt["quasiparticle_weight_z"] for pt in sc["points"]]
+        self.assertAlmostEqual(z_vals[0], 1.0, places=8)
+        self.assertGreater(z_vals[1], 0.60)
+        self.assertLess(z_vals[3], 0.08)
+
+    def test_cpp20_classical_spin_mc_wavefront_stm_invariance_and_fisher_parity(self) -> None:
+        import equipoise as eq
+
+        # 1. Bitwise schedule & thread-count invariance (`max |dE| == 0.0`) of 1D causal-wavefront kamestm PT
+        sp_aniso = eq.SpinModelSpec(
+            family="spin1_haldane_chain",
+            n_sites=12,
+            boundary="periodic",
+            J=0.8,
+            beta_bq=0.0,
+            D=-1.4,
+            hz=0.25,
+            metadata={"energy_unit": "meV"},
+        )
+        t_ladder = [1.2, 2.4, 4.8, 9.6, 18.0, 32.0]
+        q_pts = [[0.0], [np.pi / 2.0], [np.pi]]
+        r_wf4 = eq.run_classical_spin_mc(
+            sp_aniso,
+            t_ladder,
+            n_therm=180,
+            n_sweeps=360,
+            n_overrelaxation=3,
+            q_grid=q_pts,
+            seed=777,
+            use_cpp=True,
+            use_stm_wavefront=True,
+            n_threads=4,
+        )
+        r_wf1 = eq.run_classical_spin_mc(
+            sp_aniso,
+            t_ladder,
+            n_therm=180,
+            n_sweeps=360,
+            n_overrelaxation=3,
+            q_grid=q_pts,
+            seed=777,
+            use_cpp=True,
+            use_stm_wavefront=True,
+            n_threads=1,
+        )
+        r_sync = eq.run_classical_spin_mc(
+            sp_aniso,
+            t_ladder,
+            n_therm=180,
+            n_sweeps=360,
+            n_overrelaxation=3,
+            q_grid=q_pts,
+            seed=777,
+            use_cpp=True,
+            use_stm_wavefront=False,
+        )
+        np.testing.assert_array_equal(r_wf4.internal_energy_per_site_meV, r_wf1.internal_energy_per_site_meV)
+        np.testing.assert_array_equal(r_wf4.internal_energy_per_site_meV, r_sync.internal_energy_per_site_meV)
+        np.testing.assert_array_equal(r_wf4.chi_spin_tensor_emu_per_mol, r_wf1.chi_spin_tensor_emu_per_mol)
+        np.testing.assert_array_equal(r_wf4.swap_acceptance_rates, r_sync.swap_acceptance_rates)
+        np.testing.assert_array_equal(r_wf4.energy_tau_int_sweeps, r_sync.energy_tau_int_sweeps)
+        assert r_wf4.static_structure_factor_sq is not None and r_sync.static_structure_factor_sq is not None
+        np.testing.assert_array_equal(r_wf4.static_structure_factor_sq, r_sync.static_structure_factor_sq)
+
+        # 2. Exact analytical Fisher 1D open chain parity
+        sp_f = eq.SpinModelSpec(
+            family="heisenberg_xyz_chain", n_sites=12, boundary="open", J=1.1, metadata={"energy_unit": "meV"}
+        )
+        ts_f = [1.5, 4.5, 14.0]
+        fisher = eq.exact_fisher_1d_classical_chain(ts_f, num_sites=12, J_meV=1.1, spin_length=0.5, g_iso=2.0)
+        mc_f = eq.run_classical_spin_mc(
+            sp_f, ts_f, spin_length=0.5, n_therm=600, n_sweeps=2400, n_overrelaxation=3, seed=4242, use_cpp=True
+        )
+        for i in range(len(ts_f)):
+            self.assertLessEqual(
+                abs(float(mc_f.internal_energy_per_site_meV[i]) - float(fisher["internal_energy_per_site_meV"][i])),
+                max(4.5 * float(mc_f.internal_energy_per_site_err_meV[i]), 0.010),
+            )
+            self.assertLessEqual(
+                abs(float(mc_f.chi_iso_emu_per_mol[i]) - float(fisher["chi_iso_emu_per_mol"][i])),
+                max(4.5 * float(mc_f.chi_iso_err_emu_per_mol[i]), 0.07 * float(fisher["chi_iso_emu_per_mol"][i])),
+            )
+
+    def test_cpp20_automatic_symmetry_reduction_irrep_and_selection_rule_dynamics_parity(self) -> None:
+        import equipoise as eq
+
+        cases = [
+            # Mode 0: SU(2) Wigner-Eckart highest-weight + non-Abelian D_6 + 12 translations (Bernu-12, 4096 -> 26)
+            eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0),
+            # Mode 1: Aligned U(1) + uniform DM_z breaking E(M, k) == E(M, -k)
+            eq.SpinModelSpec(
+                family="heisenberg_xyz_chain",
+                n_sites=8,
+                boundary="periodic",
+                Jx=1.0,
+                Jy=1.0,
+                Jz=1.35,
+                Dm=(0.0, 0.0, 0.35),
+            ),
+            # Mode 2: Coupled C_{3v} Spin-Space Group without continuous U(1) (2x2 J-K-Gamma under [111] field)
+            eq.SpinModelSpec(
+                family="jkgamma_j3",
+                l1=2,
+                l2=2,
+                boundary="torus",
+                J=-0.6,
+                K=-4.5,
+                Gamma=2.2,
+                B_cryst=(0.0, 0.0, 2.5),
+            ),
+        ]
+        temps = (6.0, 24.0)
+        for sp in cases:
+            sol_cpp = eq.SymmetryReducedSolver(sp, use_cpp=True)
+            sol_py = eq.SymmetryReducedSolver(sp, use_cpp=False)
+
+            np.testing.assert_allclose(sol_cpp.full_spectrum_meV(), sol_py.full_spectrum_meV(), atol=1.0e-11)
+            th_cpp = sol_cpp.solve_thermodynamics(temps, method="exact_irrep_lehmann")
+            th_py = sol_py.solve_thermodynamics(temps, method="exact_irrep_lehmann")
+            np.testing.assert_allclose(
+                th_cpp["internal_energy_per_site_meV"], th_py["internal_energy_per_site_meV"], atol=1.0e-12
+            )
+            np.testing.assert_allclose(
+                th_cpp["chi_total_emu_per_mol"], th_py["chi_total_emu_per_mol"], atol=1.0e-11
+            )
+
+            dyn_cpp = sol_cpp.solve_dynamical_correlations(
+                temps,
+                t_max_meV_inv=4.0,
+                dt_meV_inv=0.2,
+                eta_broadening_meV=0.45,
+                nmr_isotope="63Cu",
+                hyperfine_T_per_muB=1.2,
+                use_cpp=True,
+            )
+            dyn_py = sol_py.solve_dynamical_correlations(
+                temps,
+                t_max_meV_inv=4.0,
+                dt_meV_inv=0.2,
+                eta_broadening_meV=0.45,
+                nmr_isotope="63Cu",
+                hyperfine_T_per_muB=1.2,
+                use_cpp=False,
+            )
+            self.assertEqual(dyn_cpp.backend_used, "cpp20_irrep_selection_rules")
+            self.assertEqual(dyn_py.backend_used, "python_irrep_selection_rules")
+            self.assertEqual(
+                dyn_cpp.selection_rule_stats["evaluated_block_pairs"],
+                dyn_py.selection_rule_stats["evaluated_block_pairs"],
+            )
+            assert dyn_cpp.sqw_tensor is not None and dyn_py.sqw_tensor is not None
+            np.testing.assert_allclose(dyn_cpp.sqw_tensor, dyn_py.sqw_tensor, atol=1.0e-11)
+            assert dyn_cpp.nmr_inv_t1_s_inv is not None and dyn_py.nmr_inv_t1_s_inv is not None
+            np.testing.assert_allclose(dyn_cpp.nmr_inv_t1_s_inv, dyn_py.nmr_inv_t1_s_inv, rtol=1.0e-11, atol=1.0e-12)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
