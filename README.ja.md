@@ -70,6 +70,10 @@
 
 *インタラクティブ分光ビューア（実周波数 ARPES・光学伝導度・内殻正孔 RIXS・磁気ラマン・ED 超え $S(\mathbf{q},\omega)$）: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/spectroscopy_arpes_rixs_explorer.html)（[ソース `./docs/spectroscopy_arpes_rixs_explorer.html`](./docs/spectroscopy_arpes_rixs_explorer.html)）— 単層／二層 Hubbard の実周波数 `FLEX` ARPES $A(\mathbf{k},\omega)$ と Wannier 速度 Kubo 光学伝導度 $\sigma(\Omega)$、相関 Anderson 不純物での 4 手法因果的松原解析接続（80 桁 Nevanlinna・事後 $1\sigma$ 付き Bryan MaxEnt・Thiele Padé 対 厳密 Lehmann）、Kramers–Heisenberg 内殻正孔 RIXS & XAS と `UCL` 漸近極限の比較、および偏光角分解 Loudon–Fleury ラマン（Kitaev Majorana $E_g$ 偏光角無依存連続体 対 $J_1$–$J_2$ 正方格子）と 24 スピン（$2^{24}$）`CAMPS` Chebyshev-MPS 動的構造因子 $S(\mathbf{q},\omega)$ の 3タブ比較。*
 
+*インタラクティブ四重極 NQR / NMR・単イオン CEF + SOC・超微細テンソルビューア: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/quadrupolar_nqr_cef_explorer.html)（[ソース `./docs/quadrupolar_nqr_cef_explorer.html`](./docs/quadrupolar_nqr_cef_explorer.html)）— 内部磁場下の四重極 NQR に対するリアルタイム $(2I+1)\times(2I+1)$ 核スピン厳密対角化（EFG 主軸 $V_{xx}$ vs $V_{yy}$ vs $V_{zz}$ 比較、$I = 3/2, 5/2, 7/2$）、$\mathrm{Co^{2+}}$（120 状態 $3d^7$）・$\mathrm{Ru^{3+}/Ir^{4+}}$（$t_{2g}^5$）・$\mathrm{Yb^{3+}}$（$J = 7/2$）全多重項 Kramers $g$ テンソル異方性と Van Vleck 磁化率 $\chi(T)$、および移行接触＋双極子超微細テンソルからの角度依存 Knight シフト $K(\theta)$ と 10 T 四重極サテライト NMR スペクトルの 3タブ比較。*
+
+*インタラクティブ・フェルミ面スピンゆらぎ超伝導（`RPA` / `Eliashberg` / `FLEX`）・スピンゆらぎ NMR & モット `DMFT` ビューア: [**Live Explorer (GitHub Pages)**](https://northriv.github.io/equipoise/fluctuation_sc_dmft_explorer.html)（[ソース `./docs/fluctuation_sc_dmft_explorer.html`](./docs/fluctuation_sc_dmft_explorer.html)）— 静的 `RPA`・質量繰り込み $Z(i\omega_n)$ 付き線形化 `Eliashberg`・自己無撞着 `FLEX` の 3 階層にわたる 2D ブリルアンゾーン上のフェルミ面ギャップ $\Delta(\mathbf{k}_F)$ と二層 $d_{x^2-y^2} \to s_\pm$ 対称性転移、オンサイト金属核での反強磁性 $(T_1 T)^{-1}$ 増強・Korringa 比増大と架橋酸素サイトでの $\mathbf{Q} = (\pi,\pi)$ 形状因子フィルタリング、および単サイト `ED-DMFT` Brinkman–Rice モット転移と二層ラング `CDMFT` 一重項形成の 3タブ比較。*
+
 ## ソルバーおよび有限温度・セクター計算の選択表
 
 Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`SectorDecomposition` で独立計算・分配関数合算）と**交換相互作用で混合する非保存 CEF 励起準位**（$[H_{\mathrm{CEF}} + H_{\mathrm{exchange}}, P_n] \neq 0$、`LocalMultipletExpansion` で多準位格子として保持）を明確に区別します。
