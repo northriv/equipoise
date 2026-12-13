@@ -154,6 +154,30 @@ class TestSymmetryAndSelfConsistency(unittest.TestCase):
         b1g = [c["eigenvalue"] for c in free["solutions"]["dynamic"]["classification"] if c["irrep"] == "B1g"][0]
         self.assertAlmostEqual(b1g, float(sol.eigenvalues[0]), places=5)
 
+    def test_single_vector_from_two_dimensional_irrep_and_odd_frequency_seed(self):
+        ns = fp.normal_state(_stack(1, 0.0), nk=12, kT=0.12, density=0.88)
+        fs = fp.fermi_surface(ns, nk_fs=12)
+        g_px = np.sin(2.0 * math.pi * fs.k[:, 0])
+        g_px = g_px / math.sqrt(float(np.sum(fs.weight * g_px ** 2)))
+        one = fp.GapSolution(channel="triplet", eigenvalues=np.array([0.2]), gaps=g_px[:, None], residuals=np.zeros(1), parity_errors=np.zeros(1))
+        lev = fp.classify_pairing_symmetry(ns, fs, one)[0]
+        self.assertEqual(lev["irrep"], "Eu")
+        self.assertAlmostEqual(lev["irrep_purity"], 1.0, places=6)
+        # Single-orbital nk = 1 triplet allows only odd-frequency states under Pauli projection
+        ref_odd = fg.noninteracting_reference(_stack(1, 0.0), fp.hubbard_kernel([0], 0.5), kT=0.5, density=0.9, nk=1, n_freq=16)
+        sol_odd = fg.solve_flex_gap(ref_odd, channel="triplet", vertex="dynamic", n_eig=1)
+        self.assertTrue(sol_odd.converged)
+        self.assertAlmostEqual(float(sol_odd.frequency_parity[0]), -1.0, places=12)
+        # Multi-orbital bare reference keeps exact Pauli symmetry on dynamic vertex application
+        ref_mo = fg.noninteracting_reference(_two_orbital_site(), fp.kanamori_kernel([0, 0], 1.2, 0.2), kT=0.25, density=1.6, nk=6, n_freq=32)
+        op_mo = fg.FlexGapOperator(ref_mo, channel="singlet", vertex="dynamic")
+        k6 = 2.0 * math.pi * np.arange(6) / 6.0
+        raw_d0 = (0.8 + 0.4 * np.cos(k6)[:, None] - 0.3 * np.cos(k6)[None, :])[:, :, None, None] * np.array([[1.0, 0.25], [0.25, -0.7]], dtype=complex)[None, None]
+        d0 = op_mo.pauli_project(raw_d0, None)[0]
+        out = op_mo.apply(d0, None)
+        proj = op_mo.pauli_project(*out)
+        self.assertLess(max(float(np.max(np.abs(out[0] - proj[0]))), float(np.max(np.abs(out[1] - proj[1])))) / float(np.max(np.abs(out[0]))), 1e-10)
+
 
 if __name__ == "__main__":
     unittest.main()

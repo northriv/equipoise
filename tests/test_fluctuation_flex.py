@@ -81,6 +81,60 @@ class TestSelfEnergy(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(sig - brute))) / float(np.max(np.abs(brute))), 1e-3)
         self.assertLess(float(np.max(np.imag(sig))), 0.0)
 
+    def test_multi_orbital_second_order_self_energy_has_no_double_counting(self):
+        """Pure inter-orbital `U' n_0 n_1` on unhybridized orbitals: exact 2nd-order `Sigma_00` has factor `2 U'^2` (both spins of orbital 1), not `3 U'^2`."""
+        kT, u_p, n, m_cut = 0.5, 1.0e-3, 4, 240
+        blocks = {
+            (0, 0, 0): [[0.2, 0.0], [0.0, -0.3]],
+            (1, 0, 0): [[-1.0, 0.0], [0.0, -0.6]],
+            (-1, 0, 0): [[-1.0, 0.0], [0.0, -0.6]],
+            (0, 1, 0): [[-0.8, 0.0], [0.0, -0.5]],
+            (0, -1, 0): [[-0.8, 0.0], [0.0, -0.5]],
+        }
+        keys = sorted(blocks)
+        wtb = eq.WannierTightBinding(
+            num_wann=2, r_vectors=np.array(keys), ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128), orbital_site_indices=[0, 0], orbital_labels=["a", "b"],
+        )
+        ns = fp.normal_state(wtb, nk=n, kT=kT, density=1.7)
+        kern = fp.kanamori_kernel([0, 0], 0.0, 0.0, U_prime=u_p)
+        dyn = fd.matsubara_bare_susceptibility(ns, kern.pairs, n_matsubara=m_cut + 1, method="direct")
+        dens = kern.pairs.density_indices()
+        x_b = dyn.x0[:, :, :, dens[1], dens[1]].real
+        h_k = ns.hamiltonian_on_mesh()
+        xi_a = h_k[:, :, 0, 0].real - ns.mu
+        brute = np.zeros((n, n), dtype=complex)
+        for m in range(-m_cut, m_cut + 1):
+            g0_a = 1.0 / (1j * (math.pi * kT - 2 * math.pi * kT * m) - xi_a)
+            brute += np.fft.ifft2(np.fft.fft2(2.0 * (u_p ** 2) * x_b[abs(m)]) * np.fft.fft2(g0_a))
+        brute *= kT / (n * n)
+        n_freq = 256
+        st = ff.FlexState(h_k=h_k, nk=(n, n), grid=ff._Grid(kT=kT, n_freq=n_freq), pairs=kern.pairs, density=1.7, orbital_labels=["a", "b"])
+        g0 = ff._green(st, ns.mu, None)
+        g_tau = ff._g_tau(st, g0, ns.mu)
+        chi_tau, x0 = ff.dressed_bubble(st, g_tau)
+        sig = ff.flex_self_energy(st, g_tau, x0, kern, x0_jump=chi_tau[-1] - chi_tau[0])[n_freq, :, :, 0, 0]
+        self.assertLess(float(np.max(np.abs(sig - brute))) / float(np.max(np.abs(brute))), 5e-3)
+
+        # Independent brute-force Wick check for full Kanamori (U, U', J) including spin-flip & pair-hopping J^2 terms
+        u_d, u_p2, j_h = 1.3e-3, 0.9e-3, 0.25e-3
+        kern_j = fp.kanamori_kernel([0, 0], u_d, j_h, U_prime=u_p2)
+        x_a = dyn.x0[:, :, :, dens[0], dens[0]].real
+        p_01 = next(idx for idx in range(kern_j.pairs.size) if int(kern_j.pairs.first[idx]) == 0 and int(kern_j.pairs.second[idx]) == 1)
+        x_01 = dyn.x0[:, :, :, p_01, p_01]
+        xi_b = h_k[:, :, 1, 1].real - ns.mu
+        w_ph = 2.0 * (u_p2 ** 2) - 2.0 * u_p2 * j_h + 2.0 * (j_h ** 2)
+        brute_j = np.zeros((n, n), dtype=complex)
+        for m in range(-m_cut, m_cut + 1):
+            g0_a = 1.0 / (1j * (math.pi * kT - 2 * math.pi * kT * m) - xi_a)
+            g0_b = 1.0 / (1j * (math.pi * kT - 2 * math.pi * kT * m) - xi_b)
+            x01_m = x_01[m] if m >= 0 else np.conj(np.roll(np.roll(x_01[-m][::-1, ::-1], 1, axis=0), 1, axis=1))
+            brute_j += np.fft.ifft2(np.fft.fft2((u_d ** 2) * x_a[abs(m)] + w_ph * x_b[abs(m)]) * np.fft.fft2(g0_a))
+            brute_j += np.fft.ifft2(np.fft.fft2((j_h ** 2) * x01_m) * np.fft.fft2(g0_b))
+        brute_j *= kT / (n * n)
+        sig_j = ff.flex_self_energy(st, g_tau, x0, kern_j, x0_jump=chi_tau[-1] - chi_tau[0])[n_freq, :, :, 0, 0]
+        self.assertLess(float(np.max(np.abs(sig_j - brute_j))) / float(np.max(np.abs(brute_j))), 5e-3)
+
 
 class TestSelfConsistency(unittest.TestCase):
     def test_converged_solution_passes_the_audit_and_reduces_the_stoner_factor(self):
@@ -119,6 +173,7 @@ class TestSelfConsistency(unittest.TestCase):
             audit = ff.audit_flex(res)
             self.assertTrue(audit["passed"], audit)  # several orbitals per site
             self.assertLess(audit["matsubara_symmetry_error"], audit["matsubara_symmetry_error_at_cutoff"] + 1e-15)
+            self.assertLess(audit["matsubara_symmetry_error_at_cutoff"], 1e-10)
         self.assertAlmostEqual(out[0][0], out[1][0], places=7)
         self.assertAlmostEqual(out[0][1], out[1][1], places=7)
         self.assertLess(float(np.max(np.abs(out[0][2] - out[1][2]))), 1e-6)
@@ -128,6 +183,39 @@ class TestSelfConsistency(unittest.TestCase):
         with self.assertRaises(fp.FluctuationPairingRefusal) as ctx:
             ff.run_flex(_single(), fp.hubbard_kernel([0], 1.0), kT=0.1, density=0.9, nk=64, n_freq=4096)
         self.assertEqual(ctx.exception.structured["reason"], "flex_too_large")
+
+    def test_three_dimensional_mesh_diis_and_parameter_scan(self):
+        blocks_3d = {
+            (0, 0, 0): [[0.15, -0.35], [-0.35, -0.1]],
+            (1, 0, 0): [[-0.8, 0.0], [0.0, -0.6]],
+            (-1, 0, 0): [[-0.8, 0.0], [0.0, -0.6]],
+            (0, 1, 0): [[-0.8, 0.0], [0.0, -0.6]],
+            (0, -1, 0): [[-0.8, 0.0], [0.0, -0.6]],
+            (0, 0, 1): [[-0.3, 0.0], [0.0, -0.2]],
+            (0, 0, -1): [[-0.3, 0.0], [0.0, -0.2]],
+        }
+        keys = sorted(blocks_3d)
+        wtb_3d = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys, dtype=np.int64),
+            ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks_3d[k] for k in keys], dtype=np.complex128),
+            orbital_site_indices=[0, 1],
+            orbital_labels=["s0", "s1"],
+        )
+        kern = fp.hubbard_kernel([0, 1], [1.6, 1.3])
+        r_lin = ff.run_flex(wtb_3d, kern, kT=0.25, density=1.7, nk=(4, 4, 2), n_freq=24, tol=1e-7, diis_history=0, use_cpp=False)
+        r_diis = ff.run_flex(wtb_3d, kern, kT=0.25, density=1.7, nk=(4, 4, 2), n_freq=24, tol=1e-7, diis_history=5, use_cpp=False)
+        self.assertEqual(r_lin.sigma.shape, (48, 4, 4, 2, 2, 2))
+        self.assertTrue(ff.audit_flex(r_lin)["passed"])
+        self.assertTrue(ff.audit_flex(r_diis)["passed"])
+        self.assertAlmostEqual(r_lin.mu, r_diis.mu, places=6)
+        self.assertAlmostEqual(r_lin.alpha_spin, r_diis.alpha_spin, places=6)
+        scan = ff.scan_flex_parameter_stm(
+            wtb_3d, kern, "kT", [0.35, 0.25], density=1.7, nk=(4, 4, 2), n_freq=16, tol=1e-6, use_cpp=False
+        )
+        self.assertEqual(len(scan["points"]), 2)
+        self.assertTrue(all(pt["converged"] for pt in scan["points"]))
 
 
 if __name__ == "__main__":

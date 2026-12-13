@@ -265,7 +265,9 @@ def audit_dynamic_susceptibility(dyn: DynamicSusceptibility, ns: NormalState, *,
     if nm > 1:
         om = float(dyn.omegas[-1])
         tscale = max(float(np.max(np.abs(dyn.tail))), 1.0e-300)
-        out["tail_rel"] = float(np.max(np.abs(om * om * dyn.x0[-1] - dyn.tail))) / tscale
+        c1 = np.zeros_like(dyn.tail) if dyn.chi_tau_beta is None else (dyn.chi_tau_beta - dyn.chi_tau0)
+        x0_sub = dyn.x0[-1] - c1 / (1j * om)
+        out["tail_rel"] = float(np.max(np.abs(om * om * x0_sub - dyn.tail))) / tscale
     herm = dyn.x0[1:] + np.conj(np.swapaxes(dyn.x0[1:], -1, -2))
     total = dyn.kT * (dyn.x0[0] + np.sum(herm, axis=0))
     total = total + dyn.kT * 2.0 * dyn.tail * _tail_sum(nm, 2) / (2.0 * math.pi * dyn.kT) ** 2
@@ -360,7 +362,9 @@ def equal_time_correlations(dyn: DynamicSusceptibility, kernel: InteractionKerne
     nm = dyn.n_matsubara
     n1, n2 = dyn.x0.shape[1:3]
     nq = n1 * n2
+    w2 = dyn.kT * 2.0 * _tail_sum(nm, 2) / (2.0 * math.pi * dyn.kT) ** 2
     w4 = dyn.kT * 2.0 * _tail_sum(nm, 4) / (2.0 * math.pi * dyn.kT) ** 4
+    c1 = None if dyn.chi_tau_beta is None else (dyn.chi_tau_beta - dyn.chi_tau0)
     res: Dict[str, Any] = {"alpha_spin": rpa["alpha_spin"], "alpha_charge": rpa["alpha_charge"], "n_matsubara": nm}
     dens = dyn.pairs.density_indices()
     sums: Dict[str, np.ndarray] = {}
@@ -368,6 +372,8 @@ def equal_time_correlations(dyn: DynamicSusceptibility, kernel: InteractionKerne
         delta = chi - dyn.x0
         part = delta[0] + np.sum(delta[1:] + np.conj(np.swapaxes(delta[1:], -1, -2)), axis=0)
         tail = sign * w4 * (dyn.tail @ u @ dyn.tail)
+        if c1 is not None:
+            tail = tail - sign * w2 * (c1 @ u @ c1)
         total = dyn.chi_tau0 + dyn.kT * part + tail
         sums[name] = 0.5 * (total + np.conj(np.swapaxes(total, -1, -2)))
         corr = float(np.max(np.abs(dyn.kT * part + tail)))

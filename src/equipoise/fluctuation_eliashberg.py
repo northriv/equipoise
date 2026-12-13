@@ -12,7 +12,7 @@ the Fermi surface. After the energy integration normal to the Fermi surface
 with `phi = Delta Z`, `w_j = dl / |grad xi|`, `Gamma` the singlet / triplet pairing vertex of
 `pairing_vertex` evaluated with `chi(q, i Omega)`, and the normal vertex
 
-    V^n(q, i Omega) = (3/2) U^s chi_s U^s + (1/2) U^c chi_c U^c - (1/4) (U^s + U^c) chi_0 (U^s + U^c),
+    V^n(q, i Omega) = (3/2) U^s [chi_s - (1/2) chi_0] U^s + (1/2) U^c [chi_c - (1/2) chi_0] U^c,
     V^Z_ij = sum_{PQ} x_P^* V^n_{PQ}(k_i - k_j) x_Q,   x_P = conj(u_{P1}(k_j)) u_{P2}(k_i)
 
 (single band: `(3/2) U^2 chi_s + (1/2) U^2 chi_c - U^2 chi_0`). Only even-frequency solutions are
@@ -240,7 +240,7 @@ def solve_linearized_eliashberg(
 def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: InteractionKernel, *, max_chunk_bytes: int = 256 * 1024 * 1024) -> np.ndarray:
     """
     `V^Z_ij = sum_{PQ} x_P^* V^n_PQ(k_i - k_j) x_Q` at one bosonic frequency (`x0_grid` is `X0(q, i Omega)`
-    on the mesh), with `V^n = (3/2) U^s chi_s U^s + (1/2) U^c chi_c U^c - (1/4)(U^s + U^c) X0 (U^s + U^c)`.
+    on the mesh), with `V^n = (3/2) U^s [chi_s - (1/2) X0] U^s + (1/2) U^c [chi_c - (1/2) X0] U^c`.
     `x` has the index structure of the bubble (`X0 = sum x x^dagger`), so this contraction is invariant
     under unitary orbital rotations. Complex in general; its real part enters `Z`.
     """
@@ -263,8 +263,7 @@ def projected_normal_vertex(fs: FermiSurface, x0_grid: np.ndarray, kernel: Inter
             uc_q = uc_q + np.asarray(d_c).reshape(q.shape[:2] + (p, p))
         chi_s = np.linalg.solve(eye - x0q @ us_q, x0q)
         chi_c = np.linalg.solve(eye + x0q @ uc_q, x0q)
-        u_sum = us_q + uc_q
-        vn = 1.5 * (us_q @ chi_s @ us_q) + 0.5 * (uc_q @ chi_c @ uc_q) - 0.25 * (u_sum @ x0q @ u_sum)
+        vn = 1.5 * (us_q @ (chi_s - 0.5 * x0q) @ us_q) + 0.5 * (uc_q @ (chi_c - 0.5 * x0q) @ uc_q)
         x = u_i[start:stop, None, :] * u_j[None, :, :]
         out[start:stop] = np.einsum("ijp,ijpq,ijq->ij", np.conj(x), vn, x)
     return out

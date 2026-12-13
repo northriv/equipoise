@@ -581,6 +581,17 @@ def with_intersite_terms(
         meta["exchange_treatment"] = "direct term in U^s plus bare Cooper vertex; exchange (ladder) terms neglected"
     if density_bonds:
         meta["intersite_density_treatment"] = "direct (Hartree) term in U^c plus bare Cooper vertex; exchange (Fock/ladder) terms neglected"
+        prev_db = list(meta.get("intersite_density_bonds", ()))
+        for a, b, r, v in density_bonds:
+            rv = tuple(int(x) for x in np.asarray(r, dtype=np.int64).reshape(-1))
+            prev_db.append((int(a), int(b), rv, float(v)))
+        meta["intersite_density_bonds"] = prev_db
+    if exchange_bonds:
+        prev_eb = list(meta.get("intersite_exchange_bonds", ()))
+        for a, b, r, j in exchange_bonds:
+            rv = tuple(int(x) for x in np.asarray(r, dtype=np.int64).reshape(-1))
+            prev_eb.append((int(a), int(b), rv, float(j)))
+        meta["intersite_exchange_bonds"] = prev_eb
     terms: List[Tuple[int, int, np.ndarray, float, int]] = []
     for a, b, r, v in density_bonds:
         terms.append((pb.index(int(a), int(a)), pb.index(int(b), int(b)), np.asarray(r, dtype=np.float64).reshape(2), 2.0 * float(v), 1))
@@ -1611,10 +1622,12 @@ def classify_pairing_symmetry(
             moved[perm] = y
             chars.append(float(np.real(np.sum(np.conj(y) * moved))))
         mult: Dict[str, float] = {}
+        sub_dim: Dict[str, float] = {}
         for irrep, row in table.items():
             mult[irrep] = float(sum(row[t] * c for t, c in zip(types, chars))) / float(len(ops))
-        label = "+".join(f"{k}" for k, v in mult.items() if v > 0.5) if mult else "unlabelled"
-        purity = max(mult.values()) / max(sum(abs(v) for v in mult.values()), 1.0e-300) if mult else 0.0
+            sub_dim[irrep] = float(row["E"]) * mult[irrep]
+        label = "+".join(f"{k}" for k, v in sub_dim.items() if v > 0.5) if sub_dim else "unlabelled"
+        purity = max(sub_dim.values()) / max(sum(abs(v) for v in sub_dim.values()), 1.0e-300) if sub_dim else 0.0
         entry: Dict[str, Any] = {
             "indices": list(members),
             "eigenvalues": [float(vals[a]) for a in members],

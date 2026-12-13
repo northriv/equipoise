@@ -126,6 +126,7 @@ from .fluctuation_flex import (
     FlexResult,
     audit_flex,
     run_flex,
+    scan_flex_parameter_stm,
 )
 from .fluctuation_flex_gap import (
     FlexGapSolution,
@@ -769,6 +770,7 @@ __all__ = [
     "FlexResult",
     "audit_flex",
     "run_flex",
+    "scan_flex_parameter_stm",
     "FlexGapSolution",
     "noninteracting_reference",
     "run_flex_gap",

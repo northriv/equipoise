@@ -6,7 +6,7 @@ charge fluctuations that it produces:
 
     G(k, i w)     = [ (i w + mu) 1 - H_0(k) - Sigma(k, i w) ]^{-1},
     chi0_{PQ}(q, tau) = (1/N) sum_k G_{Q1 P1}(k, beta - tau) G_{P2 Q2}(k + q, tau),
-    V^n(q, i W)   = (3/2) U^s chi_s U^s + (1/2) U^c chi_c U^c - (1/4) (U^s + U^c) chi0 (U^s + U^c),
+    V^n(q, i W)   = (3/2) U^s [chi_s - (1/2) chi0] U^s + (1/2) U^c [chi_c - (1/2) chi0] U^c,
     Sigma_{ab}(k, i w) = (kT / N) sum_{q, W} sum_{cd} V^n_{(c a),(d b)}(q, i W) G_{cd}(k - q, i w - i W),
 
 with `chi_s = (1 - chi0 U^s)^{-1} chi0`, `chi_c = (1 + chi0 U^c)^{-1} chi0` built from the dressed
@@ -20,8 +20,9 @@ tails analytically; `tau -> i w` transforms use the exact transform of the piece
 interpolant, which keeps the jump at `tau = 0` and the `1/w^2` decay. Convolutions in `k` are FFTs.
 The discretization error is `O(1/N)` to `O(1/N^2)` and is measured by changing `N`.
 
-Scope. Frequency-independent (Hartree-Fock) parts of the self-energy are dropped: the density is
-fixed by `mu`, but orbital / layer occupations are not redistributed by the interaction. No vertex
+Scope. Frequency-independent (Hartree-Fock) parts of the self-energy are dropped: the total density
+is fixed by `mu`, while relative orbital / layer occupations shift only through the dynamical
+self-energy (`Re Sigma(k, i w) != 0`). No vertex
 corrections, no anomalous (superconducting) self-energy, no spin-orbit coupling, no `k_z`. FLEX
 has no finite-temperature magnetic transition in two dimensions: the dressed Stoner factor stays
 below 1 where RPA with the bare bubble is unstable; that is a property of the approximation and
@@ -32,7 +33,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -46,8 +47,118 @@ from .fluctuation_pairing import (
     _TightBindingData,
     stoner_factors,
 )
+from .stm import JobStoppedError, _cpp as _stm_cpp, _is_cpp_stopped_exc, scoped_solver_run
 
-__all__ = ["FlexState", "FlexResult", "run_flex", "dressed_bubble", "flex_self_energy", "audit_flex"]
+__all__ = [
+    "FlexState",
+    "FlexResult",
+    "run_flex",
+    "scan_flex_parameter_stm",
+    "dressed_bubble",
+    "flex_self_energy",
+    "audit_flex",
+]
+
+
+def _get_flex_cpp() -> Any:
+    if _stm_cpp is not None and hasattr(_stm_cpp, "run_flex_cpp"):
+        return _stm_cpp
+    try:
+        import equipoise_cpp as mod  # type: ignore[import-not-found]
+
+        if hasattr(mod, "run_flex_cpp"):
+            return mod
+    except Exception:
+        pass
+    return None
+
+
+def _normalize_nk(nk: int | Sequence[int]) -> Tuple[int, ...]:
+    if isinstance(nk, (int, np.integer)):
+        n = int(nk)
+        if n < 1:
+            raise ValueError("nk must be >= 1.")
+        return (n, n)
+    tup = tuple(int(v) for v in nk)
+    if len(tup) not in (2, 3) or any(v < 1 for v in tup):
+        raise ValueError("nk must be an int, (n1, n2), or (n1, n2, n3) with positive sizes.")
+    return tup
+
+
+def _nk_3d(nk_tup: Tuple[int, ...]) -> Tuple[int, int, int]:
+    return (nk_tup[0], nk_tup[1], 1) if len(nk_tup) == 2 else (nk_tup[0], nk_tup[1], nk_tup[2])
+
+
+def _bloch_on_mesh(wtb: WannierTightBinding, nk_tup: Tuple[int, ...], *, shift_fermi: bool = True) -> np.ndarray:
+    m = int(wtb.num_wann)
+    if len(nk_tup) == 2:
+        tb = _TightBindingData.from_wannier(wtb, shift_fermi=shift_fermi)
+        return tb.bloch(_mesh_k(nk_tup[0], nk_tup[1])).reshape(nk_tup[0], nk_tup[1], m, m)
+    if bool(getattr(wtb, "spinor", False)):
+        raise FluctuationPairingRefusal(
+            "Spinor (spin-orbit coupled) Wannier Hamiltonians are outside the scope of fluctuation_flex.",
+            {"reason": "spinor_not_supported"},
+        )
+    n1, n2, n3 = nk_tup
+    g1, g2, g3 = np.meshgrid(
+        np.arange(n1, dtype=np.float64) / float(n1),
+        np.arange(n2, dtype=np.float64) / float(n2),
+        np.arange(n3, dtype=np.float64) / float(n3),
+        indexing="ij",
+    )
+    kf = np.stack([g1.reshape(-1), g2.reshape(-1), g3.reshape(-1)], axis=1)
+    r_vec = np.asarray(wtb.r_vectors, dtype=np.float64)
+    h_r = np.asarray(wtb.h_r_meV, dtype=np.complex128) / np.asarray(wtb.ndegen, dtype=np.float64)[:, None, None]
+    phases = np.exp(2.0j * math.pi * (kf @ r_vec.T))
+    hk = np.einsum("nr,rab->nab", phases, h_r)
+    hk = 0.5 * (hk + np.conj(np.swapaxes(hk, 1, 2)))
+    if shift_fermi and float(wtb.fermi_energy_meV) != 0.0:
+        hk = hk - float(wtb.fermi_energy_meV) * np.eye(m, dtype=np.complex128)
+    return hk.reshape(n1, n2, n3, m, m)
+
+
+def _kernel_matrices_on_mesh(kernel: InteractionKernel, nk_tup: Tuple[int, ...]) -> Tuple[np.ndarray, np.ndarray]:
+    p = kernel.pairs.size
+    if len(nk_tup) == 2:
+        return kernel.matrices_at(_q_grid(nk_tup[0], nk_tup[1]))
+    if kernel.q_dependent is None:
+        return (
+            np.broadcast_to(kernel.u_spin, nk_tup + (p, p)),
+            np.broadcast_to(kernel.u_charge, nk_tup + (p, p)),
+        )
+    n1, n2, n3 = nk_tup
+    g1, g2, g3 = np.meshgrid(
+        np.arange(n1, dtype=np.float64) / float(n1),
+        np.arange(n2, dtype=np.float64) / float(n2),
+        np.arange(n3, dtype=np.float64) / float(n3),
+        indexing="ij",
+    )
+    q3 = np.stack([g1, g2, g3], axis=-1)
+    try:
+        return kernel.matrices_at(q3)
+    except ValueError:
+        return kernel.matrices_at(q3[..., :2])
+
+
+def _stoner_factors_on_mesh(stat: np.ndarray, kernel: InteractionKernel, nk_tup: Tuple[int, ...]) -> Tuple[float, float]:
+    if len(nk_tup) == 2:
+        a_s, a_c = stoner_factors(stat, kernel)
+        return float(a_s), float(a_c)
+    u_s, u_c = _kernel_matrices_on_mesh(kernel, nk_tup)
+    d, v = np.linalg.eigh(0.5 * (stat + np.conj(np.swapaxes(stat, -1, -2))))
+    root = (v * np.sqrt(np.maximum(d, 0.0))[..., None, :]) @ np.conj(np.swapaxes(v, -1, -2))
+    hs = root @ u_s @ root
+    hc = -(root @ u_c @ root)
+    hs = 0.5 * (hs + np.conj(np.swapaxes(hs, -1, -2)))
+    hc = 0.5 * (hc + np.conj(np.swapaxes(hc, -1, -2)))
+    return float(np.max(np.linalg.eigvalsh(hs))), float(np.max(np.linalg.eigvalsh(hc)))
+
+
+def _minus_spatial(arr: np.ndarray, nk_tup: Tuple[int, ...], axis0: int) -> np.ndarray:
+    out = arr
+    for d, nd in enumerate(nk_tup):
+        out = np.take(out, (-np.arange(nd)) % nd, axis=axis0 + d)
+    return out
 
 
 # =============================================================================
@@ -132,10 +243,27 @@ def _tau_to_boson(f_tau: np.ndarray, grid: _Grid) -> np.ndarray:
     return (grid.beta / nt) * (w.reshape(shape) * s + a.reshape(shape) * f_tau[:1] + np.conj(a).reshape(shape) * f_tau[nt : nt + 1])
 
 
-def _boson_to_tau(f_m: np.ndarray, grid: _Grid) -> np.ndarray:
-    """`kT sum_m exp(-i W_m tau_j) F(i W_m)`, `j = 0 .. n_tau` (periodic)."""
-    part = grid.kT * np.fft.fft(f_m, axis=0)
-    return np.concatenate([part, part[:1]], axis=0)
+def _boson_to_tau(f_m: np.ndarray, grid: _Grid, c1: np.ndarray | float = 0.0) -> np.ndarray:
+    """
+    `kT sum_m exp(-i W_m tau_j) F(i W_m)`, `j = 0 .. n_tau`, with the `c1 / (i W_m)` tail (`m != 0`,
+    `c1 = F(beta^-) - F(0^+)`) summed analytically to `c1 * (tau / beta - 1/2)`.
+    """
+    nt = grid.n_tau
+    m = np.fft.fftfreq(nt, d=1.0 / nt)
+    iw = 1j * (2.0 * math.pi * grid.kT * m)
+    shape = (nt,) + (1,) * (f_m.ndim - 1)
+    inv_iw = np.where(m == 0.0, 0.0, 1.0 / np.where(m == 0.0, 1.0, iw)).reshape(shape)
+    delta = np.array(f_m - c1 * inv_iw, dtype=np.complex128, copy=True)
+    if nt % 2 == 0:
+        nyq = nt // 2
+        if delta.ndim >= 3:
+            delta[nyq] = 0.5 * (delta[nyq] + np.conj(np.swapaxes(delta[nyq], -1, -2)))
+        else:
+            delta[nyq] = np.real(delta[nyq])
+    part = grid.kT * np.fft.fft(delta, axis=0)
+    cont = np.concatenate([part, part[:1]], axis=0)
+    saw = (np.arange(nt + 1, dtype=np.float64) / float(nt) - 0.5).reshape((nt + 1,) + (1,) * (f_m.ndim - 1))
+    return cont + saw * c1
 
 
 # =============================================================================
@@ -145,10 +273,10 @@ def _boson_to_tau(f_m: np.ndarray, grid: _Grid) -> np.ndarray:
 
 @dataclass
 class FlexState:
-    """Mesh, frequencies, `H_0(k)` and the pair basis shared by all FLEX quantities."""
+    """Mesh (`(n1, n2)` or `(n1, n2, n3)`), frequencies, `H_0(k)` and the pair basis shared by all FLEX quantities."""
 
-    h_k: np.ndarray  # (n1, n2, M, M)
-    nk: Tuple[int, int]
+    h_k: np.ndarray  # nk + (M, M)
+    nk: Tuple[int, ...]
     grid: _Grid
     pairs: PairBasis
     density: float  # electrons per cell, both spins
@@ -161,8 +289,10 @@ class FlexState:
 
 def _green(state: FlexState, mu: float, sigma: np.ndarray | None) -> np.ndarray:
     m = state.num_orb
-    iw = 1j * state.grid.omegas
-    a = (iw[:, None, None, None, None] + mu) * np.eye(m)[None, None, None] - state.h_k[None]
+    d_sp = len(state.nk)
+    iw = 1j * state.grid.omegas.reshape((-1,) + (1,) * (d_sp + 2))
+    eye = np.eye(m).reshape((1,) * (d_sp + 1) + (m, m))
+    a = (iw + mu) * eye - state.h_k[None]
     if sigma is not None:
         a = a - sigma
     return np.linalg.inv(a)
@@ -172,9 +302,10 @@ def _density(state: FlexState, g_w: np.ndarray, mu: float) -> Tuple[float, np.nd
     """Electrons per cell (both spins) and per-orbital occupation per spin, `n_a = -G_aa(tau = beta^-)`."""
     grid = state.grid
     m = state.num_orb
-    iw = 1j * grid.omegas[:, None, None]
-    diag = np.einsum("wijaa->wija", g_w)
-    c2 = np.einsum("ijaa->ija", state.h_k).real - mu
+    d_sp = len(state.nk)
+    iw = 1j * grid.omegas.reshape((-1,) + (1,) * d_sp)
+    diag = np.diagonal(g_w, axis1=-2, axis2=-1)
+    c2 = np.diagonal(state.h_k, axis1=-2, axis2=-1).real - mu
     delta0 = grid.kT * np.sum(diag - 1.0 / iw[..., None] - c2[None] / (iw[..., None] ** 2), axis=0)
     occ_k = np.real(delta0) + 0.5 - c2 * grid.beta / 4.0  # -G(beta^-) = dG(0) + 1/2 - c2 beta / 4
     occ = np.mean(occ_k.reshape(-1, m), axis=0)
@@ -185,8 +316,9 @@ def _density_slope(state: FlexState, g_w: np.ndarray) -> float:
     """`d n / d mu` at fixed self-energy: `d tr G / d mu = -tr G^2`, with the `1 / (i w)^2` tail summed analytically."""
     grid = state.grid
     m = state.num_orb
-    iw = 1j * grid.omegas[:, None, None]
-    tr2 = np.einsum("wijab,wijba->wij", g_w, g_w)
+    d_sp = len(state.nk)
+    iw = 1j * grid.omegas.reshape((-1,) + (1,) * d_sp)
+    tr2 = np.einsum("...ab,...ba->...", g_w, g_w)
     per_k = grid.kT * np.sum(np.real(-tr2 + m / iw**2), axis=0) + m * grid.beta / 4.0
     return 2.0 * float(np.mean(per_k))
 
@@ -249,8 +381,9 @@ def _solve_mu_bracket(state: FlexState, sigma: np.ndarray | None, mu_start: floa
 
 def _g_tau(state: FlexState, g_w: np.ndarray, mu: float) -> np.ndarray:
     m = state.num_orb
-    c2 = state.h_k - mu * np.eye(m)[None, None]
-    return _fermion_to_tau(g_w, state.grid, np.eye(m)[None, None], c2)
+    eye = np.eye(m).reshape((1,) * len(state.nk) + (m, m))
+    c2 = state.h_k - mu * eye
+    return _fermion_to_tau(g_w, state.grid, eye, c2)
 
 
 def dressed_bubble(state: FlexState, g_tau: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -260,43 +393,57 @@ def dressed_bubble(state: FlexState, g_tau: np.ndarray) -> Tuple[np.ndarray, np.
     """
     pb = state.pairs
     f, s = np.asarray(pb.first), np.asarray(pb.second)
-    g_r = np.fft.ifft2(g_tau, axes=(1, 2))  # g~(r) = (1/N) sum_k g(k) exp(2 pi i k.r)
-    n1, n2 = state.nk
-    i1 = (-np.arange(n1)) % n1
-    i2 = (-np.arange(n2)) % n2
-    rev = g_r[::-1][:, i1][:, :, i2]  # G~(-r, beta - tau_j) for j = 0 .. n_tau
-    # (1/N) sum_k a(k) b(k + q) = fft2[ a~(-r) b~(r) ](q)
-    a = rev[:, :, :, f[None, :], f[:, None]]  # [.., P, Q] = G[Q1, P1]
-    b = g_r[:, :, :, s[:, None], s[None, :]]  # [.., P, Q] = G[P2, Q2]
-    chi_tau = np.fft.fft2(a * b, axes=(1, 2))
+    sp_axes = tuple(range(1, 1 + len(state.nk)))
+    g_r = np.fft.ifftn(g_tau, axes=sp_axes)  # g~(r) = (1/N) sum_k g(k) exp(2 pi i k.r)
+    rev = _minus_spatial(g_r[::-1], state.nk, 1)  # G~(-r, beta - tau_j) for j = 0 .. n_tau
+    # (1/N) sum_k a(k) b(k + q) = fftn[ a~(-r) b~(r) ](q)
+    a = rev[..., f[None, :], f[:, None]]  # [.., P, Q] = G[Q1, P1]
+    b = g_r[..., s[:, None], s[None, :]]  # [.., P, Q] = G[P2, Q2]
+    chi_tau = np.fft.fftn(a * b, axes=sp_axes)
     return chi_tau, _tau_to_boson(chi_tau, state.grid)
 
 
+def _bubble_jump(state: FlexState, g_tau: np.ndarray) -> np.ndarray:
+    """`chi0(q, beta^-) - chi0(q, 0^+)` from the two end-point slices of `G(k, tau)`."""
+    pb = state.pairs
+    f, s = np.asarray(pb.first), np.asarray(pb.second)
+    sp_axes = tuple(range(1, 1 + len(state.nk)))
+    g_end = np.fft.ifftn(np.stack([g_tau[0], g_tau[-1]], axis=0), axes=sp_axes)
+    rev = _minus_spatial(g_end[::-1], state.nk, 1)
+    a = rev[..., f[None, :], f[:, None]]
+    b = g_end[..., s[:, None], s[None, :]]
+    chi_end = np.fft.fftn(a * b, axes=sp_axes)
+    return chi_end[1] - chi_end[0]
+
+
 def _normal_vertex(x0_m: np.ndarray, kernel: InteractionKernel) -> np.ndarray:
-    n1, n2 = x0_m.shape[1:3]
-    u_s, u_c = kernel.matrices_at(_q_grid(n1, n2))
+    nk_tup = tuple(int(v) for v in x0_m.shape[1:-2])
+    u_s, u_c = _kernel_matrices_on_mesh(kernel, nk_tup)
     eye = np.eye(kernel.pairs.size, dtype=np.complex128)
     chi_s = np.linalg.solve(eye - x0_m @ u_s[None], x0_m)
     chi_c = np.linalg.solve(eye + x0_m @ u_c[None], x0_m)
-    u_sum = u_s + u_c
-    return 1.5 * (u_s[None] @ chi_s @ u_s[None]) + 0.5 * (u_c[None] @ chi_c @ u_c[None]) - 0.25 * (u_sum[None] @ x0_m @ u_sum[None])
+    return 1.5 * (u_s[None] @ (chi_s - 0.5 * x0_m) @ u_s[None]) + 0.5 * (u_c[None] @ (chi_c - 0.5 * x0_m) @ u_c[None])
 
 
-def flex_self_energy(state: FlexState, g_tau: np.ndarray, x0_m: np.ndarray, kernel: InteractionKernel) -> np.ndarray:
-    """`Sigma(k, i w_n)` from `G(k, tau)` and `chi0(q, i W)`; shape `(2N, n1, n2, M, M)`."""
+def flex_self_energy(state: FlexState, g_tau: np.ndarray, x0_m: np.ndarray, kernel: InteractionKernel, *, x0_jump: np.ndarray | None = None) -> np.ndarray:
+    """`Sigma(k, i w_n)` from `G(k, tau)` and `chi0(q, i W)`; shape `(2N,) + nk + (M, M)`."""
     pb = state.pairs
     m = state.num_orb
-    v_tau = _boson_to_tau(_normal_vertex(x0_m, kernel), state.grid)
-    v_r = np.fft.ifft2(v_tau, axes=(1, 2))
-    g_r = np.fft.ifft2(g_tau, axes=(1, 2))
-    sig_r = np.zeros(g_r.shape[:3] + (m, m), dtype=np.complex128)
+    sp_axes = tuple(range(1, 1 + len(state.nk)))
+    jump = _bubble_jump(state, g_tau) if x0_jump is None else x0_jump
+    u_s, u_c = _kernel_matrices_on_mesh(kernel, state.nk)
+    vn_jump = 0.75 * (u_s @ jump @ u_s) + 0.25 * (u_c @ jump @ u_c)
+    v_tau = _boson_to_tau(_normal_vertex(x0_m, kernel), state.grid, vn_jump)
+    v_r = np.fft.ifftn(v_tau, axes=sp_axes)
+    g_r = np.fft.ifftn(g_tau, axes=sp_axes)
+    sig_r = np.zeros(g_r.shape[:-2] + (m, m), dtype=np.complex128)
     first, second = np.asarray(pb.first), np.asarray(pb.second)
     for p in range(pb.size):
         c, a = int(first[p]), int(second[p])
         for q in range(pb.size):
             d, b = int(first[q]), int(second[q])
             sig_r[..., a, b] += v_r[..., p, q] * g_r[..., c, d]
-    return _tau_to_fermion(np.fft.fft2(sig_r, axes=(1, 2)), state.grid)
+    return _tau_to_fermion(np.fft.fftn(sig_r, axes=sp_axes), state.grid)
 
 
 @dataclass
@@ -315,13 +462,16 @@ class FlexResult:
     converged: bool
     iterations: int
     history: List[Dict[str, float]] = field(default_factory=list)
+    x0_jump: np.ndarray | None = None  # chi0(q, beta^-) - chi0(q, 0^+)
+    backend_used: str = "python"
+    warm_started: bool = False
 
     def quasiparticle_weight_inverse(self) -> np.ndarray:
-        """`Z_nu(k) = 1 - Im Sigma_nu nu(k, i w_0) / w_0` in the band basis of `H_0`, shape `(n1, n2, M)`."""
+        """`Z_nu(k) = 1 - Im Sigma_nu nu(k, i w_0) / w_0` in the band basis of `H_0`, shape `nk + (M,)`."""
         st = self.state
         _e, vec = np.linalg.eigh(st.h_k)
         n = st.grid.n_freq  # index of w_0 = pi kT
-        sig = np.einsum("ijan,ijab,ijbn->ijn", np.conj(vec), self.sigma[n], vec)
+        sig = np.einsum("...an,...ab,...bn->...n", np.conj(vec), self.sigma[n], vec)
         return 1.0 - np.imag(sig) / float(st.grid.omegas[n])
 
 
@@ -330,8 +480,74 @@ def _bare_alpha(state: FlexState, kernel: InteractionKernel, mu0: float) -> Tupl
     g0_tau = _g_tau(state, g0, mu0)
     _chi_tau, x0 = dressed_bubble(state, g0_tau)
     stat = 0.5 * (x0[0] + np.conj(np.swapaxes(x0[0], -1, -2)))
-    a_s, a_c = stoner_factors(stat, kernel)
+    a_s, a_c = _stoner_factors_on_mesh(stat, kernel, state.nk)
     return float(a_s), float(a_c), g0, x0
+
+
+class _PyDiis:
+    def __init__(self, max_hist: int) -> None:
+        self.max_hist = max(0, int(max_hist))
+        self.sigs: List[np.ndarray] = []
+        self.resids: List[np.ndarray] = []
+
+    def step(self, sig_cur: np.ndarray, sig_new: np.ndarray, mix: float) -> np.ndarray:
+        if self.max_hist < 2:
+            return (1.0 - mix) * sig_cur + mix * sig_new
+        if len(self.sigs) >= self.max_hist:
+            self.sigs.pop(0)
+            self.resids.pop(0)
+        self.sigs.append(sig_cur.copy())
+        self.resids.append((sig_new - sig_cur).copy())
+        m = len(self.sigs)
+        if m < 2:
+            return (1.0 - mix) * sig_cur + mix * sig_new
+        kkt = np.zeros((m + 1, m + 1), dtype=np.float64)
+        for i in range(m):
+            ri = self.resids[i].reshape(-1)
+            for j in range(i, m):
+                val = float(np.real(np.vdot(ri, self.resids[j].reshape(-1))))
+                kkt[i, j] = kkt[j, i] = val
+            kkt[i, m] = kkt[m, i] = 1.0
+        max_diag = float(np.max(np.diag(kkt)[:m]))
+        if not (max_diag > 0.0):
+            return (1.0 - mix) * sig_cur + mix * sig_new
+        kkt[np.arange(m), np.arange(m)] += 1.0e-13 * max_diag
+        rhs = np.zeros(m + 1, dtype=np.float64)
+        rhs[m] = 1.0
+        try:
+            sol, *_ = np.linalg.lstsq(kkt, rhs, rcond=None)
+        except np.linalg.LinAlgError:
+            return (1.0 - mix) * sig_cur + mix * sig_new
+        weights = sol[:m]
+        if not np.all(np.isfinite(weights)) or float(np.max(np.abs(weights))) > 8.0:
+            return (1.0 - mix) * sig_cur + mix * sig_new
+        out = np.zeros_like(sig_cur)
+        for j in range(m):
+            out += weights[j] * (self.sigs[j] + mix * self.resids[j])
+        return out
+
+
+def _pack_cpp_model_dict(state: FlexState, kernel: InteractionKernel) -> Dict[str, Any]:
+    pb = kernel.pairs
+    u_s_q = None
+    u_c_q = None
+    if kernel.q_dependent is not None:
+        u_s_q, u_c_q = (np.ascontiguousarray(arr, dtype=np.complex128) for arr in _kernel_matrices_on_mesh(kernel, state.nk))
+    return {
+        "nk": _nk_3d(state.nk),
+        "num_orb": state.num_orb,
+        "n_freq": int(state.grid.n_freq),
+        "kT": float(state.grid.kT),
+        "density": float(state.density),
+        "pair_first": [int(v) for v in pb.first],
+        "pair_second": [int(v) for v in pb.second],
+        "h_k": np.ascontiguousarray(state.h_k, dtype=np.complex128),
+        "u_spin_local": np.ascontiguousarray(kernel.u_spin, dtype=np.complex128),
+        "u_charge_local": np.ascontiguousarray(kernel.u_charge, dtype=np.complex128),
+        "u_bare_local": np.ascontiguousarray(kernel.u_bare, dtype=np.complex128),
+        "u_spin_q": u_s_q,
+        "u_charge_q": u_c_q,
+    }
 
 
 def run_flex(
@@ -340,46 +556,135 @@ def run_flex(
     *,
     kT: float,
     density: float,
-    nk: int | Tuple[int, int] = 16,
+    nk: int | Sequence[int] = 16,
     n_freq: int = 128,
     mixing: float = 0.5,
     tol: float = 1.0e-6,
     max_iter: int = 200,
     ramp: Sequence[float] = (0.5, 1.0),
     max_ramp_splits: int = 40,
+    diis_history: int = 0,
+    initial_sigma: np.ndarray | None = None,
+    initial_mu: float | None = None,
     shift_fermi: bool = True,
     max_bytes: float = 2.0e9,
+    use_cpp: bool = False,
 ) -> FlexResult:
     """
-    Self-consistent FLEX normal state at fixed electron `density` (per cell, both spins).
+    Self-consistent FLEX normal state at fixed electron `density` (per cell, both spins) on a 2D
+    `(n1, n2)` or 3D `(n1, n2, n3)` mesh.
 
     The interaction is switched on along `ramp` (fractions of `kernel`), each step converged from
     the previous one, because the first iteration from the non-interacting `G` is an RPA with the
     bare bubble and may be Stoner-unstable where the self-consistent state is not. If the dressed
     Stoner factor reaches 1 during a step, an intermediate interaction strength is inserted
-    (half way from the last converged one), up to `max_ramp_splits` times; then the run is refused. `n_freq` fermionic frequencies on each side (`2 n_freq` in all).
+    (half way from the last converged one), up to `max_ramp_splits` times; then the run is refused.
+    `n_freq` fermionic frequencies on each side (`2 n_freq` in all). Automatically dispatches to
+    the C++20 `Eigen` + `kamepoolalloc` streaming kernel when available and `use_cpp=True`.
     """
-    n1, n2 = (int(nk), int(nk)) if isinstance(nk, (int, np.integer)) else (int(nk[0]), int(nk[1]))
-    tb = _TightBindingData.from_wannier(wtb, shift_fermi=shift_fermi)
-    m = tb.num_orb
+    nk_tup = _normalize_nk(nk)
+    nk_tot = int(np.prod(nk_tup))
+    m = int(wtb.num_wann)
     pb = kernel.pairs
-    size = 16.0 * 2 * int(n_freq) * n1 * n2 * (3 * pb.size * pb.size + 4 * m * m)
+    cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
+    pair_factor = 1.5 if cpp_mod is not None else 3.0
+    orb_factor = 3.0 if cpp_mod is not None else 4.0
+    size = 16.0 * 2 * int(n_freq) * nk_tot * (pair_factor * pb.size * pb.size + orb_factor * m * m)
     if size > max_bytes:
         raise FluctuationPairingRefusal(
             f"FLEX arrays would need about {size / 1e9:.1f} GB (> max_bytes); reduce nk, n_freq or the pair basis.",
             {"reason": "flex_too_large", "bytes": size},
         )
-    h_k = tb.bloch(_mesh_k(n1, n2)).reshape(n1, n2, m, m)
-    state = FlexState(h_k=h_k, nk=(n1, n2), grid=_Grid(kT=float(kT), n_freq=int(n_freq)), pairs=pb, density=float(density), orbital_labels=[str(s) for s in wtb.orbital_labels])
+    h_k = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+    state = FlexState(
+        h_k=h_k,
+        nk=nk_tup,
+        grid=_Grid(kT=float(kT), n_freq=int(n_freq)),
+        pairs=pb,
+        density=float(density),
+        orbital_labels=[str(s) for s in wtb.orbital_labels],
+    )
+
+    if cpp_mod is not None:
+        md = _pack_cpp_model_dict(state, kernel)
+        init_sig = None if initial_sigma is None else np.ascontiguousarray(initial_sigma, dtype=np.complex128)
+        init_mu_val = float(np.mean(np.linalg.eigvalsh(h_k))) if initial_mu is None else float(initial_mu)
+        try:
+            raw = cpp_mod.run_flex_cpp(
+                nk=md["nk"],
+                num_orb=md["num_orb"],
+                n_freq=md["n_freq"],
+                kT=md["kT"],
+                density=md["density"],
+                pair_first=md["pair_first"],
+                pair_second=md["pair_second"],
+                h_k=md["h_k"],
+                u_spin_local=md["u_spin_local"],
+                u_charge_local=md["u_charge_local"],
+                u_bare_local=md["u_bare_local"],
+                u_spin_q=md["u_spin_q"],
+                u_charge_q=md["u_charge_q"],
+                mixing=float(mixing),
+                tol=float(tol),
+                max_iter=int(max_iter),
+                ramp=[float(f) for f in ramp],
+                max_ramp_splits=int(max_ramp_splits),
+                diis_history=int(diis_history),
+                return_full_x0=True,
+                initial_sigma=init_sig,
+                initial_mu=init_mu_val,
+            )
+        except BaseException as exc:
+            if _is_cpp_stopped_exc(exc):
+                raise JobStoppedError("FLEX run stopped cooperatively") from exc
+            raise
+        if raw["refusal_reason"]:
+            frac = float(raw["failed_fraction"])
+            done_frac = float(raw["last_converged_fraction"])
+            a_s = float(raw["alpha_spin"])
+            a_c = float(raw["alpha_charge"])
+            n_split_err = int(raw["n_splits"])
+            raise FluctuationPairingRefusal(
+                f"The dressed Stoner factor reached 1 at interaction fraction {frac:g} (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}) "
+                f"after {n_split_err} refinements of the ramp; the self-consistent paramagnetic state was not reached.",
+                {"reason": "flex_stoner_unstable", "fraction": frac, "last_converged_fraction": done_frac, "alpha_spin": a_s, "alpha_charge": a_c},
+            )
+        nt = 2 * int(n_freq)
+        return FlexResult(
+            state=state,
+            kernel=kernel,
+            mu=float(raw["mu"]),
+            mu_noninteracting=float(raw["mu_noninteracting"]),
+            sigma=np.asarray(raw["sigma"]).reshape((nt,) + nk_tup + (m, m)),
+            green=np.asarray(raw["green"]).reshape((nt,) + nk_tup + (m, m)),
+            x0=np.asarray(raw["x0"]).reshape((nt,) + nk_tup + (pb.size, pb.size)),
+            alpha_spin=float(raw["alpha_spin"]),
+            alpha_charge=float(raw["alpha_charge"]),
+            alpha_spin_bare=float(raw["alpha_spin_bare"]),
+            orbital_occupations_per_spin=np.asarray(raw["orbital_occupations_per_spin"], dtype=np.float64),
+            converged=bool(raw["converged"]),
+            iterations=int(raw["iterations"]),
+            history=list(raw["history"]),
+            x0_jump=np.asarray(raw["x0_jump"]).reshape(nk_tup + (pb.size, pb.size)),
+            backend_used="cpp20_kamestm",
+            warm_started=bool(raw["warm_started"]),
+        )
+
     mu0, _g = _solve_mu(state, None, float(np.mean(np.linalg.eigvalsh(h_k))))
     a_bare, _ac, g_w, x0 = _bare_alpha(state, kernel, mu0)
-    mu = mu0
-    sigma = np.zeros_like(g_w)
+    warm_started = initial_sigma is not None
+    if warm_started:
+        sigma = np.array(initial_sigma, dtype=np.complex128, copy=True).reshape(g_w.shape)
+        mu, g_w = _solve_mu(state, sigma, mu0 if initial_mu is None else float(initial_mu))
+        targets = [1.0]
+    else:
+        mu = mu0
+        sigma = np.zeros_like(g_w)
+        targets = sorted({float(f) for f in ramp if 0.0 < float(f) <= 1.0} | {1.0}, reverse=True)
     history: List[Dict[str, float]] = []
     total_it = 0
     converged = True
     a_s = a_c = 0.0
-    targets = sorted({float(f) for f in ramp if 0.0 < float(f) <= 1.0} | {1.0}, reverse=True)  # stack, smallest on top
     done_frac = 0.0
     mix = float(mixing)
     n_split = 0
@@ -387,18 +692,19 @@ def run_flex(
         frac = targets[-1]
         kern = kernel.scaled(frac)
         sig_try, g_try, mu_try = sigma.copy(), g_w, mu
+        diis = _PyDiis(diis_history)
         status = "max_iter"
         for it in range(int(max_iter)):
             g_tau = _g_tau(state, g_try, mu_try)
             _chi_tau, x0 = dressed_bubble(state, g_tau)
             stat = 0.5 * (x0[0] + np.conj(np.swapaxes(x0[0], -1, -2)))
-            a_s, a_c = (float(v) for v in stoner_factors(stat, kern))
+            a_s, a_c = _stoner_factors_on_mesh(stat, kern, nk_tup)
             if a_s >= 1.0 or a_c >= 1.0:
                 status = "unstable"
                 break
-            new = flex_self_energy(state, g_tau, x0, kern)
+            new = flex_self_energy(state, g_tau, x0, kern, x0_jump=_chi_tau[-1] - _chi_tau[0])
             diff = float(np.max(np.abs(new - sig_try))) / max(float(np.max(np.abs(new))), 1.0e-300)
-            sig_try = (1.0 - mix) * sig_try + mix * new
+            sig_try = diis.step(sig_try, new, mix)
             mu_try, g_try = _solve_mu(state, sig_try, mu_try)
             total_it += 1
             history.append({"fraction": frac, "iteration": float(it), "residual": diff, "alpha_spin": a_s, "alpha_charge": a_c, "mu": float(mu_try)})
@@ -411,6 +717,12 @@ def run_flex(
             targets.pop()
             continue
         if status == "unstable":
+            if warm_started and done_frac == 0.0 and n_split == 0:
+                warm_started = False
+                sigma = np.zeros_like(g_w)
+                mu, g_w = _solve_mu(state, None, mu0)
+                targets = sorted({float(f) for f in ramp if 0.0 < float(f) <= 1.0} | {1.0}, reverse=True)
+                continue
             # the step in interaction strength was too large for the current G: go half way first
             n_split += 1
             if n_split > max_ramp_splits or (frac - done_frac) < 1.0e-4:
@@ -427,14 +739,250 @@ def run_flex(
         break
     # quantities consistent with the final G
     g_tau = _g_tau(state, g_w, mu)
-    _chi_tau, x0 = dressed_bubble(state, g_tau)
+    chi_tau, x0 = dressed_bubble(state, g_tau)
     stat = 0.5 * (x0[0] + np.conj(np.swapaxes(x0[0], -1, -2)))
-    a_s, a_c = (float(v) for v in stoner_factors(stat, kernel))
+    a_s, a_c = _stoner_factors_on_mesh(stat, kernel, nk_tup)
     _n, occ = _density(state, g_w, mu)
     return FlexResult(
         state=state, kernel=kernel, mu=float(mu), mu_noninteracting=float(mu0), sigma=sigma, green=g_w, x0=x0, alpha_spin=a_s, alpha_charge=a_c,
         alpha_spin_bare=a_bare, orbital_occupations_per_spin=occ, converged=bool(converged), iterations=int(total_it), history=history,
+        x0_jump=chi_tau[-1] - chi_tau[0], backend_used="python", warm_started=bool(warm_started),
     )
+
+
+def scan_flex_parameter_stm(
+    wtb: WannierTightBinding | None,
+    kernel: InteractionKernel | None,
+    param_name: str,
+    values: Sequence[float],
+    *,
+    kT: float = 0.1,
+    density: float = 1.0,
+    nk: int | Sequence[int] = 16,
+    n_freq: int = 128,
+    point_builder: Callable[[float], Tuple[WannierTightBinding, InteractionKernel, float, float]] | None = None,
+    mixing: float = 0.5,
+    tol: float = 1.0e-6,
+    max_iter: int = 200,
+    ramp: Sequence[float] = (0.5, 1.0),
+    max_ramp_splits: int = 40,
+    diis_history: int = 5,
+    coop_rounds: int = 2,
+    solve_gap: bool = False,
+    gap_channel: str = "singlet",
+    gap_vertex: str = "dynamic",
+    gap_n_eig: int = 4,
+    gap_max_iter: int = 60,
+    gap_tol: float = 1.0e-6,
+    gap_seed: int = 0,
+    shift_fermi: bool = True,
+    max_bytes: float = 2.0e9,
+    use_cpp: bool = True,
+) -> Dict[str, Any]:
+    """
+    Multi-point cooperative FLEX (+ optional linearized dynamic gap) scan across `values`.
+
+    Supports built-in `param_name` in `("kT", "temperature", "density", "filling", "interaction_scale", "scale")`
+    or a custom `point_builder(val) -> (wtb_i, kernel_i, kT_i, density_i)` callback.
+    When `equipoise_cpp` is built and `use_cpp=True`, executes lock-free `kamestm` work-stealing
+    continuation with `PooledFlexSigmaSlab` O(1) wait-free neighbor warm-starting and live `Root()["active"]`
+    STM telemetry.
+    """
+    nk_tup = _normalize_nk(nk)
+    vals = [float(v) for v in values]
+    pname = str(param_name).strip()
+    specs: List[Tuple[WannierTightBinding, InteractionKernel, float, float]] = []
+    for val in vals:
+        if point_builder is not None:
+            w_i, k_i, kt_i, dens_i = point_builder(val)
+            specs.append((w_i, k_i, float(kt_i), float(dens_i)))
+        else:
+            if wtb is None or kernel is None:
+                raise ValueError("wtb and kernel are required when point_builder is None.")
+            key = pname.lower()
+            if key in ("kt", "temperature"):
+                specs.append((wtb, kernel, val, float(density)))
+            elif key in ("density", "filling"):
+                specs.append((wtb, kernel, float(kT), val))
+            elif key in ("interaction_scale", "scale"):
+                specs.append((wtb, kernel.scaled(val), float(kT), float(density)))
+            else:
+                raise ValueError(
+                    f"Unsupported param_name {param_name!r}; use 'kT', 'density', 'interaction_scale', or pass point_builder."
+                )
+
+    cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and hasattr(cpp_mod, "scan_flex_parameter_stm_cpp"):
+        from .fluctuation_flex_gap import _make_default_gap_start_packed
+
+        point_dicts: List[Dict[str, Any]] = []
+        gap_starts: List[np.ndarray] = []
+        max_pt_bytes = 0.0
+        for idx, (w_i, k_i, kt_i, dens_i) in enumerate(specs):
+            if not (float(kt_i) > 0.0):
+                raise ValueError(f"kT must be positive at scan index {idx}, got {kt_i!r}")
+            hk_i = _bloch_on_mesh(w_i, nk_tup, shift_fermi=shift_fermi)
+            st_i = FlexState(
+                h_k=hk_i,
+                nk=nk_tup,
+                grid=_Grid(kT=kt_i, n_freq=int(n_freq)),
+                pairs=k_i.pairs,
+                density=dens_i,
+                orbital_labels=[str(s) for s in w_i.orbital_labels],
+            )
+            nk_tot = int(np.prod(nk_tup))
+            m_orb = int(st_i.num_orb)
+            p_dim = int(k_i.pairs.size)
+            n_f = int(n_freq)
+            pt_bytes = 16.0 * (2 * n_f) * nk_tot * (4 * m_orb * m_orb) + 16.0 * (n_f + 1) * nk_tot * (2 * p_dim * p_dim)
+            if solve_gap:
+                n_dyn_el = (2 * n_f * nk_tot * m_orb * m_orb) if str(gap_vertex).strip().lower() == "dynamic" else 0
+                pt_bytes += 16.0 * (nk_tot * m_orb * m_orb + n_dyn_el) * (int(gap_max_iter) + 4)
+            max_pt_bytes = max(max_pt_bytes, pt_bytes)
+            if pt_bytes > float(max_bytes):
+                raise FluctuationPairingRefusal(
+                    f"A single FLEX scan point needs about {pt_bytes / 1e9:.1f} GB (> max_bytes); reduce nk, n_freq, or gap_max_iter.",
+                    {"reason": "flex_too_large", "bytes": pt_bytes},
+                )
+            point_dicts.append(_pack_cpp_model_dict(st_i, k_i))
+            if solve_gap:
+                gap_starts.append(
+                    _make_default_gap_start_packed(
+                        st_i,
+                        dynamic=(str(gap_vertex).strip().lower() == "dynamic"),
+                        seed=int(gap_seed) + idx,
+                    )
+                )
+        max_conc = max(1, min(24, int(float(max_bytes) // max(max_pt_bytes, 1.0))))
+
+        with scoped_solver_run(action="scan_parameter", family="flex_multiorbital", solver="flex_kamestm") as (run_node, _managed):
+            raw = cpp_mod.scan_flex_parameter_stm_cpp(
+                param_name=pname,
+                param_values=vals,
+                point_dicts=point_dicts,
+                mixing=float(mixing),
+                tol=float(tol),
+                max_iter=int(max_iter),
+                ramp=[float(f) for f in ramp],
+                max_ramp_splits=int(max_ramp_splits),
+                diis_history=int(diis_history),
+                coop_rounds=int(coop_rounds),
+                solve_gap=bool(solve_gap),
+                gap_channel=str(gap_channel),
+                gap_vertex=str(gap_vertex),
+                gap_n_eig=int(gap_n_eig),
+                gap_max_iter=int(gap_max_iter),
+                gap_tol=float(gap_tol),
+                gap_starts=gap_starts,
+                max_concurrent_points=int(max_conc),
+            )
+            out = dict(raw)
+            out["nk"] = list(nk_tup)
+            out["n_freq"] = int(n_freq)
+            if _managed:
+                run_node.mark_completed({"param_name": pname, "n_points": len(vals), "stm_commits": int(out["stm_commits"])})
+            return out
+
+    # Pure-Python sequential neighbor-warm-started fallback
+    from .fluctuation_flex_gap import solve_flex_gap
+
+    pts_out: List[Dict[str, Any]] = []
+    prev_sig: np.ndarray | None = None
+    prev_mu: float | None = None
+    for idx, (val, (w_i, k_i, kt_i, dens_i)) in enumerate(zip(vals, specs)):
+        try:
+            r = run_flex(
+                w_i,
+                k_i,
+                kT=kt_i,
+                density=dens_i,
+                nk=nk_tup,
+                n_freq=n_freq,
+                mixing=mixing,
+                tol=tol,
+                max_iter=max_iter,
+                ramp=ramp,
+                max_ramp_splits=max_ramp_splits,
+                diis_history=diis_history,
+                initial_sigma=prev_sig,
+                initial_mu=prev_mu,
+                shift_fermi=shift_fermi,
+                use_cpp=False,
+            )
+        except FluctuationPairingRefusal as exc:
+            pts_out.append({
+                "value": val,
+                "stable": False,
+                "refusal_reason": str(exc.structured.get("reason", "flex_stoner_unstable")),
+                "converged": False,
+                "warm_started": False,
+                "iterations": 0,
+                "mu": 0.0,
+                "mu_noninteracting": 0.0,
+                "alpha_spin": float(exc.structured.get("alpha_spin", 1.0)),
+                "alpha_charge": float(exc.structured.get("alpha_charge", 0.0)),
+                "alpha_spin_bare": 0.0,
+                "residual": 1.0e9,
+                "orbital_occupations_per_spin": np.zeros(int(w_i.num_wann)),
+                "gap_eigenvalues": None,
+                "gap_residuals": None,
+                "gap_frequency_parity": None,
+                "gap_converged": False,
+            })
+            continue
+
+        if r.converged:
+            prev_sig = r.sigma
+            prev_mu = r.mu
+        g_eigs = g_res = g_par = None
+        g_conv = False
+        if solve_gap and r.converged and r.alpha_spin < 1.0 and r.alpha_charge < 1.0:
+            gsol = solve_flex_gap(
+                r,
+                channel=gap_channel,
+                vertex=gap_vertex,
+                n_eig=gap_n_eig,
+                max_iter=gap_max_iter,
+                tol=gap_tol,
+                seed=int(gap_seed) + idx,
+                use_cpp=False,
+            )
+            g_eigs = gsol.eigenvalues
+            g_res = gsol.residuals
+            g_par = gsol.frequency_parity
+            g_conv = gsol.converged
+
+        pts_out.append({
+            "value": val,
+            "stable": True,
+            "refusal_reason": "",
+            "converged": r.converged,
+            "warm_started": r.warm_started,
+            "iterations": r.iterations,
+            "mu": r.mu,
+            "mu_noninteracting": r.mu_noninteracting,
+            "alpha_spin": r.alpha_spin,
+            "alpha_charge": r.alpha_charge,
+            "alpha_spin_bare": r.alpha_spin_bare,
+            "residual": float(r.history[-1]["residual"]) if r.history else 0.0,
+            "orbital_occupations_per_spin": r.orbital_occupations_per_spin,
+            "gap_eigenvalues": g_eigs,
+            "gap_residuals": g_res,
+            "gap_frequency_parity": g_par,
+            "gap_converged": g_conv,
+        })
+
+    return {
+        "param_name": pname,
+        "n_points": len(vals),
+        "nk": list(nk_tup),
+        "n_freq": int(n_freq),
+        "stm_commits": 0,
+        "coop_improvements": 0,
+        "elapsed_s": 0.0,
+        "backend": "python",
+        "points": pts_out,
+    }
 
 
 def audit_flex(res: FlexResult) -> Dict[str, Any]:
@@ -448,14 +996,15 @@ def audit_flex(res: FlexResult) -> Dict[str, Any]:
     st = res.state
     n_tot, _occ = _density(st, res.green, res.mu)
     g_tau = _g_tau(st, res.green, res.mu)
-    new = flex_self_energy(st, g_tau, res.x0, res.kernel)
+    new = flex_self_energy(st, g_tau, res.x0, res.kernel, x0_jump=res.x0_jump)
     scale = max(float(np.max(np.abs(new))), 1.0e-300)
-    dev = np.max(np.abs(res.sigma[::-1] - np.conj(np.swapaxes(res.sigma, -1, -2))), axis=(1, 2, 3, 4)) / scale
+    val_axes = tuple(range(1, res.sigma.ndim))
+    dev = np.max(np.abs(res.sigma[::-1] - np.conj(np.swapaxes(res.sigma, -1, -2))), axis=val_axes) / scale
     half = st.grid.n_freq // 2
     herm = float(np.max(dev[half : 2 * st.grid.n_freq - half]))  # |w| below half the cutoff
     _e, vec = np.linalg.eigh(st.h_k)
     n = st.grid.n_freq
-    band = np.einsum("ijan,wijab,ijbn->wijn", np.conj(vec), res.sigma[n:], vec)
+    band = np.einsum("...an,w...ab,...bn->w...n", np.conj(vec), res.sigma[n:], vec)
     out = {
         "density_error": abs(n_tot - st.density),
         "self_consistency_residual": float(np.max(np.abs(new - res.sigma))) / scale,

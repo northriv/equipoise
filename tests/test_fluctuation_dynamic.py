@@ -84,7 +84,16 @@ class TestMultiOrbitalSite(unittest.TestCase):
         self.assertLess(errs[1], 3e-3)
         self.assertAlmostEqual(errs[0] / errs[1], 4.0, delta=0.6)  # a periodic transform would give 2 (first order)
         big = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=64, method="direct")
-        self.assertLess(fd.audit_dynamic_susceptibility(big, ns)["sum_rule_rel"], 1e-3)
+        mid = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=16, method="direct")
+        audit_big = fd.audit_dynamic_susceptibility(big, ns)
+        audit_mid = fd.audit_dynamic_susceptibility(mid, ns)
+        self.assertLess(audit_big["sum_rule_rel"], 1e-3)
+        self.assertLess(audit_big["tail_rel"], 0.05)
+        self.assertLess(audit_big["tail_rel"], 0.35 * audit_mid["tail_rel"])
+        kern = fp.kanamori_kernel([0, 0], 0.8, 0.15)
+        e_mid = fd.equal_time_correlations(mid, kern)
+        e_big = fd.equal_time_correlations(big, kern)
+        self.assertLess(float(np.max(np.abs(e_mid["spin_zz"] - e_big["spin_zz"]))), 5e-4)
 
 
 class TestEqualTimeCorrelations(unittest.TestCase):

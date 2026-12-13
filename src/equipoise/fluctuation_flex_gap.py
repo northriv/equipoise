@@ -46,12 +46,21 @@ from .fluctuation_flex import (
     FlexResult,
     FlexState,
     _bare_alpha,
-    _fermion_to_tau,
-    _Grid,
+    _bloch_on_mesh,
     _boson_to_tau,
+    _bubble_jump,
+    _fermion_to_tau,
+    _g_tau,
+    _get_flex_cpp,
+    _Grid,
+    _kernel_matrices_on_mesh,
+    _minus_spatial,
+    _normalize_nk,
+    _pack_cpp_model_dict,
     _solve_mu,
     _tau_to_fermion,
 )
+from .stm import JobStoppedError, _is_cpp_stopped_exc
 from .fluctuation_pairing import (
     FermiSurface,
     FluctuationPairingRefusal,
@@ -75,7 +84,7 @@ def noninteracting_reference(
     *,
     kT: float,
     density: float,
-    nk: int | Tuple[int, int] = 16,
+    nk: int | Sequence[int] = 16,
     n_freq: int = 128,
     shift_fermi: bool = True,
 ) -> FlexResult:
@@ -84,17 +93,26 @@ def noninteracting_reference(
     With it the gap equation of this module is the non-self-consistent (RPA) one, the reference
     against which the effect of the self-energy is measured.
     """
-    n1, n2 = (int(nk), int(nk)) if isinstance(nk, (int, np.integer)) else (int(nk[0]), int(nk[1]))
-    tb = _TightBindingData.from_wannier(wtb, shift_fermi=shift_fermi)
-    m = tb.num_orb
-    h_k = tb.bloch(_mesh_k(n1, n2)).reshape(n1, n2, m, m)
-    state = FlexState(h_k=h_k, nk=(n1, n2), grid=_Grid(kT=float(kT), n_freq=int(n_freq)), pairs=kernel.pairs, density=float(density), orbital_labels=[str(s) for s in wtb.orbital_labels])
+    nk_tup = _normalize_nk(nk)
+    h_k = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+    m = int(h_k.shape[-1])
+    state = FlexState(
+        h_k=h_k,
+        nk=nk_tup,
+        grid=_Grid(kT=float(kT), n_freq=int(n_freq)),
+        pairs=kernel.pairs,
+        density=float(density),
+        orbital_labels=[str(s) for s in wtb.orbital_labels],
+    )
     mu0, _g = _solve_mu(state, None, float(np.mean(np.linalg.eigvalsh(h_k))))
     a_s, a_c, g0, x0 = _bare_alpha(state, kernel, mu0)
-    occ = -np.mean(np.einsum("ijaa->ija", _fermion_to_tau(g0, state.grid, np.eye(m)[None, None], h_k - mu0 * np.eye(m)[None, None])[-1]).real.reshape(-1, m), axis=0)
+    eye = np.eye(m).reshape((1,) * len(nk_tup) + (m, m))
+    g0_tau = _fermion_to_tau(g0, state.grid, eye, h_k - mu0 * eye)
+    occ = -np.mean(np.diagonal(g0_tau[-1], axis1=-2, axis2=-1).real.reshape(-1, m), axis=0)
     return FlexResult(
         state=state, kernel=kernel, mu=float(mu0), mu_noninteracting=float(mu0), sigma=np.zeros_like(g0), green=g0, x0=x0, alpha_spin=a_s, alpha_charge=a_c,
         alpha_spin_bare=a_s, orbital_occupations_per_spin=occ, converged=True, iterations=0, history=[],
+        x0_jump=_bubble_jump(state, g0_tau),
     )
 
 
@@ -131,15 +149,25 @@ class FlexGapOperator:
         self.state = res.state
         st = res.state
         kernel = res.kernel
-        n1, n2 = st.nk
+        nk_tup = st.nk
+        d_sp = len(nk_tup)
+        sp_axes_0 = tuple(range(d_sp))
+        sp_axes_1 = tuple(range(1, 1 + d_sp))
+        self._sp_axes_0 = sp_axes_0
+        self._sp_axes_1 = sp_axes_1
         self.grid = st.grid
         self.green = res.green
         # G(-k, -i w)^T, the second factor of F = G(k) Delta(k) G(-k)^T
-        self._g_rev_t = np.swapaxes(_minus_k(res.green[::-1], n1, n2, 1), -1, -2)
+        self._g_rev_t = np.swapaxes(_minus_spatial(res.green[::-1], nk_tup, 1), -1, -2)
         p = kernel.pairs.size
-        u_s, u_c = (np.asarray(u).reshape(n1, n2, p, p) for u in kernel.matrices_at(_q_grid(n1, n2)))
+        u_s, u_c = (np.asarray(u).reshape(nk_tup + (p, p)) for u in _kernel_matrices_on_mesh(kernel, nk_tup))
+        bcast = (1,) * d_sp + (p, p)
         c_spin, c_charge = (1.5, -0.5) if ch == "singlet" else (-0.5, -0.5)
-        m_inf = kernel.u_bare[None, None] + c_spin * (u_s - kernel.u_spin[None, None]) + 0.5 * (u_c - kernel.u_charge[None, None])
+        m_inf = (
+            kernel.u_bare.reshape(bcast)
+            + c_spin * (u_s - kernel.u_spin.reshape(bcast))
+            + 0.5 * (u_c - kernel.u_charge.reshape(bcast))
+        )
         m_inf = np.array(m_inf, dtype=np.complex128)
         self._dyn_r = None
         if mode != "bare":
@@ -151,8 +179,10 @@ class FlexGapOperator:
             if mode == "static":
                 m_inf = m_inf + dyn[0]
             else:
-                self._dyn_r = np.fft.ifft2(_boson_to_tau(dyn, st.grid), axes=(1, 2))  # (n_tau + 1, r1, r2, P, P)
-        self._inf_r = np.fft.ifft2(m_inf, axes=(0, 1))
+                jump = res.x0_jump if res.x0_jump is not None else _bubble_jump(st, _g_tau(st, res.green, res.mu))
+                dyn_jump = c_spin * (u_s @ jump @ u_s) + c_charge * (u_c @ jump @ u_c)
+                self._dyn_r = np.fft.ifftn(_boson_to_tau(dyn, st.grid, dyn_jump), axes=sp_axes_1)
+        self._inf_r = np.fft.ifftn(m_inf, axes=sp_axes_0)
         pb = kernel.pairs
         self._pair_terms = [(int(pb.second[i]), int(pb.first[j]), i, j, int(pb.first[i]), int(pb.second[j])) for i in range(p) for j in range(p)]
         self._pair_terms = [t for t in self._pair_terms if float(np.max(np.abs(self._inf_r[..., t[2], t[3]]))) > 0.0 or (self._dyn_r is not None and float(np.max(np.abs(self._dyn_r[..., t[2], t[3]]))) > 0.0)]
@@ -172,25 +202,25 @@ class FlexGapOperator:
 
     def pauli_project(self, d_inf: np.ndarray, d_dyn: np.ndarray | None) -> Tuple[np.ndarray, np.ndarray | None]:
         """Projection on `Delta_ab(k, i w) = s Delta_ba(-k, -i w)`."""
-        n1, n2 = self.state.nk
-        a = 0.5 * (d_inf + self.sign * np.swapaxes(_minus_k(d_inf, n1, n2, 0), -1, -2))
+        nk_tup = self.state.nk
+        a = 0.5 * (d_inf + self.sign * np.swapaxes(_minus_spatial(d_inf, nk_tup, 0), -1, -2))
         if d_dyn is None:
             return a, None
-        b = 0.5 * (d_dyn + self.sign * np.swapaxes(_minus_k(d_dyn[::-1], n1, n2, 1), -1, -2))
+        b = 0.5 * (d_dyn + self.sign * np.swapaxes(_minus_spatial(d_dyn[::-1], nk_tup, 1), -1, -2))
         return a, b
 
     def apply(self, d_inf: np.ndarray, d_dyn: np.ndarray | None) -> Tuple[np.ndarray, np.ndarray | None]:
         f_w = self.anomalous(d_inf, d_dyn)
         # F -> Delta_inf / w^2 = -Delta_inf / (i w)^2 at high frequency
-        f_r = np.fft.ifft2(_fermion_to_tau(f_w, self.grid, 0.0, -d_inf), axes=(1, 2))
+        f_r = np.fft.ifftn(_fermion_to_tau(f_w, self.grid, 0.0, -d_inf), axes=self._sp_axes_1)
         new_inf = np.zeros(self.shape_inf, dtype=np.complex128)
         new_dyn = None if self._dyn_r is None else np.zeros(f_r.shape, dtype=np.complex128)
         for a, b, i, j, c, d in self._pair_terms:
             new_inf[..., a, b] -= self._inf_r[..., i, j] * f_r[0, ..., c, d]
             if new_dyn is not None:
                 new_dyn[..., a, b] -= self._dyn_r[..., i, j] * f_r[..., c, d]
-        out_inf = np.fft.fft2(new_inf, axes=(0, 1))
-        out_dyn = None if new_dyn is None else _tau_to_fermion(np.fft.fft2(new_dyn, axes=(1, 2)), self.grid)
+        out_inf = np.fft.fftn(new_inf, axes=self._sp_axes_0)
+        out_dyn = None if new_dyn is None else _tau_to_fermion(np.fft.fftn(new_dyn, axes=self._sp_axes_1), self.grid)
         return out_inf, out_dyn
 
 
@@ -236,10 +266,47 @@ class FlexGapSolution:
     frequency_parity: np.ndarray  # +1 even, -1 odd (overlap of Delta(i w_0) with Delta(-i w_0))
     iterations: int
     converged: bool
+    backend_used: str = "python"
 
     def gap(self, index: int = 0) -> np.ndarray:
-        """`Delta(k, i w_n)` of solution `index`, shape `(2N, n1, n2, M, M)` (or `(n1, n2, M, M)` if static)."""
+        """`Delta(k, i w_n)` of solution `index`, shape `(2N,) + nk + (M, M)` (or `nk + (M, M)` if static)."""
         return self.d_inf[index] if self.d_dyn is None else self.d_dyn[index] + self.d_inf[index][None]
+
+
+def _make_default_gap_start_packed(
+    state: FlexState,
+    *,
+    dynamic: bool,
+    seed: int,
+    include_odd_frequency_seed: bool = False,
+) -> np.ndarray:
+    rng = np.random.default_rng(int(seed))
+    m = state.num_orb
+    nk_tup = state.nk
+    d_sp = len(nk_tup)
+    sp_axes = tuple(range(d_sp))
+    shape_inf = nk_tup + (m, m)
+    amp_r = np.zeros(shape_inf, dtype=np.complex128)
+    ranges = [(-2, -1, 0, 1, 2) if d < 2 else (-1, 0, 1) for d in range(d_sp)]
+    for coords in np.ndindex(*(len(r) for r in ranges)):
+        idx = tuple(ranges[d][coords[d]] % nk_tup[d] for d in range(d_sp))
+        amp_r[idx] = rng.standard_normal((m, m))
+    a0 = np.fft.fftn(amp_r, axes=sp_axes)
+    if not dynamic:
+        return a0.reshape(-1).copy()
+    if not include_odd_frequency_seed:
+        d_dyn0 = np.zeros((2 * state.grid.n_freq,) + shape_inf, dtype=np.complex128)
+        return np.concatenate([a0.reshape(-1), d_dyn0.reshape(-1)])
+    odd_r = np.zeros(shape_inf, dtype=np.complex128)
+    for coords in np.ndindex(*(len(r) for r in ranges)):
+        idx = tuple(ranges[d][coords[d]] % nk_tup[d] for d in range(d_sp))
+        odd_r[idx] = rng.standard_normal((m, m))
+    odd_k = np.fft.fftn(odd_r, axes=sp_axes)
+    w = state.grid.omegas
+    prof = w / (w * w + (math.pi * state.grid.kT) ** 2)
+    prof = prof / max(float(np.linalg.norm(prof)), 1.0e-300)
+    d_dyn0 = 0.25 * prof.reshape((-1,) + (1,) * (d_sp + 2)) * odd_k[None]
+    return np.concatenate([a0.reshape(-1), d_dyn0.reshape(-1)])
 
 
 def solve_flex_gap(
@@ -252,7 +319,9 @@ def solve_flex_gap(
     tol: float = 1.0e-6,
     seed: int = 0,
     start: Tuple[np.ndarray, np.ndarray | None] | None = None,
+    include_odd_frequency_seed: bool = False,
     max_bytes: float = 4.0e9,
+    use_cpp: bool = False,
 ) -> FlexGapSolution:
     """
     Leading eigenvalues of the gap equation for the Green's function and bubble of `res`.
@@ -260,23 +329,112 @@ def solve_flex_gap(
     `start` (a pair `(d_inf, d_dyn)`) replaces the random starting vector. The operator does not mix
     point-group symmetries, so a start vector of one symmetry favours it, but only up to rounding: a
     larger eigenvalue of another symmetry re-enters after enough iterations. A degenerate eigenvalue
-    (two-dimensional representation) is found once.
+    (two-dimensional representation) is found once. Dispatches to the C++20 `Eigen` + `kamepoolalloc`
+    Arnoldi kernel when available and `use_cpp=True`.
     """
     if res.alpha_spin >= 1.0 or res.alpha_charge >= 1.0:
         raise FluctuationPairingRefusal(
             f"Paramagnetic state unstable (alpha_S = {res.alpha_spin:.4f}, alpha_C = {res.alpha_charge:.4f}); no gap equation is solved.",
             {"reason": "stoner_unstable", "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)},
         )
-    op = FlexGapOperator(res, channel=channel, vertex=vertex)
-    dynamic = op.vertex == "dynamic"
-    n_inf = int(np.prod(op.shape_inf))
-    n_dyn = int(np.prod(op.shape_dyn)) if dynamic else 0
-    need = 16.0 * (n_inf + n_dyn) * (int(max_iter) + 4) + 16.0 * 6 * int(np.prod(op.shape_dyn))
+    ch = str(channel).strip().lower()
+    if ch not in ("singlet", "triplet"):
+        raise ValueError("channel must be 'singlet' or 'triplet'.")
+    mode = str(vertex).strip().lower()
+    if mode not in ("dynamic", "static", "bare"):
+        raise ValueError("vertex must be 'dynamic', 'static' or 'bare'.")
+    dynamic = mode == "dynamic"
+    shape_inf = res.state.h_k.shape
+    shape_dyn = res.green.shape
+    n_inf = int(np.prod(shape_inf))
+    n_dyn = int(np.prod(shape_dyn)) if dynamic else 0
+    need = 16.0 * (n_inf + n_dyn) * (int(max_iter) + 4) + 16.0 * 6 * int(np.prod(shape_dyn))
     if need > max_bytes:
         raise FluctuationPairingRefusal(
             f"The Arnoldi basis would need about {need / 1e9:.1f} GB (> max_bytes); reduce max_iter, nk or n_freq.",
             {"reason": "flex_gap_too_large", "bytes": need},
         )
+
+    if start is None:
+        x0_raw = _make_default_gap_start_packed(
+            res.state,
+            dynamic=dynamic,
+            seed=int(seed),
+            include_odd_frequency_seed=bool(include_odd_frequency_seed),
+        )
+        if dynamic and not include_odd_frequency_seed:
+            sgn = 1.0 if ch == "singlet" else -1.0
+            a_chk = x0_raw[:n_inf].reshape(shape_inf)
+            a_proj = 0.5 * (a_chk + sgn * np.swapaxes(_minus_spatial(a_chk, res.state.nk, 0), -1, -2))
+            if float(np.linalg.norm(a_proj)) == 0.0:
+                x0_raw = _make_default_gap_start_packed(
+                    res.state,
+                    dynamic=True,
+                    seed=int(seed),
+                    include_odd_frequency_seed=True,
+                )
+    else:
+        a0 = np.asarray(start[0], dtype=np.complex128)
+        b0 = None if not dynamic else (np.zeros(shape_dyn, dtype=np.complex128) if start[1] is None else np.asarray(start[1], dtype=np.complex128))
+        x0_raw = np.concatenate([a0.reshape(-1), b0.reshape(-1)]) if dynamic else a0.reshape(-1).copy()
+
+    cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and hasattr(cpp_mod, "solve_flex_gap_cpp"):
+        st = res.state
+        jump = res.x0_jump if res.x0_jump is not None else _bubble_jump(st, _g_tau(st, res.green, res.mu))
+        md = _pack_cpp_model_dict(st, res.kernel)
+        try:
+            raw = cpp_mod.solve_flex_gap_cpp(
+                nk=md["nk"],
+                num_orb=md["num_orb"],
+                n_freq=md["n_freq"],
+                kT=md["kT"],
+                density=md["density"],
+                pair_first=md["pair_first"],
+                pair_second=md["pair_second"],
+                h_k=md["h_k"],
+                u_spin_local=md["u_spin_local"],
+                u_charge_local=md["u_charge_local"],
+                u_bare_local=md["u_bare_local"],
+                u_spin_q=md["u_spin_q"],
+                u_charge_q=md["u_charge_q"],
+                green=np.ascontiguousarray(res.green, dtype=np.complex128),
+                x0=np.ascontiguousarray(res.x0, dtype=np.complex128),
+                x0_jump=np.ascontiguousarray(jump, dtype=np.complex128),
+                channel=ch,
+                vertex=mode,
+                n_eig=int(n_eig),
+                max_iter=int(max_iter),
+                tol=float(tol),
+                x0_start=np.ascontiguousarray(x0_raw, dtype=np.complex128),
+            )
+        except BaseException as exc:
+            if _is_cpp_stopped_exc(exc):
+                raise JobStoppedError("FLEX gap run stopped cooperatively") from exc
+            raise
+        n_found = int(np.asarray(raw["eigenvalues"]).shape[0])
+        m_orb = st.num_orb
+        d_inf_arr = np.asarray(raw["d_inf"]).reshape((n_found,) + st.nk + (m_orb, m_orb))
+        d_dyn_arr = (
+            np.asarray(raw["d_dyn"]).reshape((n_found, 2 * st.grid.n_freq) + st.nk + (m_orb, m_orb))
+            if dynamic
+            else None
+        )
+        return FlexGapSolution(
+            channel=ch,
+            vertex=mode,
+            eigenvalues=np.asarray(raw["eigenvalues"], dtype=np.float64),
+            eigenvalue_imaginary_parts=np.asarray(raw["eigenvalue_imaginary_parts"], dtype=np.float64),
+            residuals=np.asarray(raw["residuals"], dtype=np.float64),
+            d_inf=d_inf_arr,
+            d_dyn=d_dyn_arr,
+            frequency_parity=np.asarray(raw["frequency_parity"], dtype=np.float64),
+            iterations=int(raw["iterations"]),
+            converged=bool(raw["converged"]),
+            backend_used="cpp20_kamestm",
+        )
+
+    op = FlexGapOperator(res, channel=ch, vertex=mode)
 
     def unpack(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray | None]:
         return x[:n_inf].reshape(op.shape_inf), (x[n_inf:].reshape(op.shape_dyn) if dynamic else None)
@@ -287,21 +445,7 @@ def solve_flex_gap(
     def matvec(x: np.ndarray) -> np.ndarray:
         return pack(*op.pauli_project(*op.apply(*unpack(x))))
 
-    if start is None:
-        rng = np.random.default_rng(int(seed))
-        # smooth in k: short-range pair amplitudes; frequency-independent
-        m = op.shape_inf[-1]
-        n1, n2 = op.state.nk
-        amp_r = np.zeros(op.shape_inf, dtype=np.complex128)
-        for r1 in (-2, -1, 0, 1, 2):
-            for r2 in (-2, -1, 0, 1, 2):
-                amp_r[r1 % n1, r2 % n2] = rng.standard_normal((m, m))
-        x0 = pack(np.fft.fft2(amp_r, axes=(0, 1)), np.zeros(op.shape_dyn, dtype=np.complex128) if dynamic else None)
-    else:
-        a0 = np.asarray(start[0], dtype=np.complex128)
-        b0 = None if not dynamic else (np.zeros(op.shape_dyn, dtype=np.complex128) if start[1] is None else np.asarray(start[1], dtype=np.complex128))
-        x0 = pack(a0, b0)
-    x0 = pack(*op.pauli_project(*unpack(x0)))
+    x0 = pack(*op.pauli_project(*unpack(x0_raw)))
     if float(np.linalg.norm(x0)) == 0.0:
         raise ValueError("The starting vector vanishes after the Pauli projection.")
     vals, vecs, resid, iters = _arnoldi_largest(matvec, x0, int(n_eig), max_iter=int(max_iter), tol=float(tol))
@@ -322,7 +466,7 @@ def solve_flex_gap(
     return FlexGapSolution(
         channel=op.channel, vertex=op.vertex, eigenvalues=np.real(vals), eigenvalue_imaginary_parts=np.imag(vals), residuals=resid,
         d_inf=np.array(d_inf), d_dyn=np.array(d_dyn) if dynamic else None, frequency_parity=np.array(parity), iterations=int(iters),
-        converged=bool(float(np.max(resid)) <= float(tol)),
+        converged=bool(float(np.max(resid)) <= float(tol)), backend_used="python",
     )
 
 
@@ -374,6 +518,7 @@ def run_flex_gap(
     nk_fs: int = 16,
     seed: int = 0,
     fs_weight_min: float = 1.0e-3,
+    use_cpp: bool = False,
 ) -> Dict[str, Any]:
     """
     Driver: solves the gap equation for each entry of `vertices` and, if the non-interacting
@@ -407,7 +552,7 @@ def run_flex_gap(
     if not res.converged:
         out["warnings"].append("The FLEX normal state is not converged.")
     for mode in vertices:
-        sol = solve_flex_gap(res, channel=channel, vertex=mode, n_eig=n_eig, max_iter=max_iter, tol=tol, seed=seed)
+        sol = solve_flex_gap(res, channel=channel, vertex=mode, n_eig=n_eig, max_iter=max_iter, tol=tol, seed=seed, use_cpp=use_cpp)
         entry: Dict[str, Any] = {
             "eigenvalues": [float(v) for v in sol.eigenvalues],
             "eigenvalue_imaginary_parts": [float(v) for v in sol.eigenvalue_imaginary_parts],

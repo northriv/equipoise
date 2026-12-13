@@ -102,6 +102,42 @@ class TestVerticesFromRPA(unittest.TestCase):
             self.assertLess(float(np.max(np.abs(out[0][m] - out[1][m]))), 1e-10)
             self.assertGreater(float(np.max(np.abs(out[0][m]))), 1e-3)
 
+    def test_multi_orbital_interorbital_normal_vertex_matches_conserving_subtraction(self):
+        blocks = {
+            (0, 0, 0): [[0.2, 0.0], [0.0, -0.3]],
+            (1, 0, 0): [[-1.0, 0.0], [0.0, -0.6]],
+            (-1, 0, 0): [[-1.0, 0.0], [0.0, -0.6]],
+            (0, 1, 0): [[-0.8, 0.0], [0.0, -0.5]],
+            (0, -1, 0): [[-0.8, 0.0], [0.0, -0.5]],
+        }
+        keys = sorted(blocks)
+        wtb = eq.WannierTightBinding(
+            num_wann=2, r_vectors=np.array(keys), ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128), orbital_site_indices=[0, 0], orbital_labels=["a", "b"],
+        )
+        ns = fp.normal_state(wtb, nk=6, kT=0.25, density=1.7)
+        u_p = 0.25
+        kern = fp.kanamori_kernel([0, 0], 0.0, 0.0, U_prime=u_p)
+        dyn = fd.matsubara_bare_susceptibility(ns, kern.pairs, n_matsubara=2, method="direct")
+        fake = types.SimpleNamespace(
+            size=2,
+            k=np.array([[1 / 6, 2 / 6], [4 / 6, 1 / 6]]),
+            evec=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.complex128),
+        )
+        p_10 = next(idx for idx in range(kern.pairs.size) if int(kern.pairs.first[idx]) == 1 and int(kern.pairs.second[idx]) == 0)
+        us_10 = kern.u_spin[p_10, p_10]
+        uc_10 = kern.u_charge[p_10, p_10]
+        self.assertAlmostEqual(complex(us_10), complex(u_p), places=12)
+        self.assertAlmostEqual(complex(uc_10), complex(-u_p), places=12)
+        for m in range(2):
+            vz = fe.projected_normal_vertex(fake, dyn.x0[m], kern)
+            x10 = fp._bilinear(dyn.x0[m], fake.k[:1, None, :] - fake.k[None, 1:, :])[0, 0, p_10, p_10]
+            expect = (
+                1.5 * (us_10 ** 2) * (x10 / (1.0 - us_10 * x10) - 0.5 * x10)
+                + 0.5 * (uc_10 ** 2) * (x10 / (1.0 + uc_10 * x10) - 0.5 * x10)
+            )
+            self.assertAlmostEqual(complex(vz[0, 1]), complex(expect), places=12)
+
 
 class TestDriver(unittest.TestCase):
     @classmethod
