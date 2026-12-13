@@ -1827,12 +1827,16 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         bool converged = true;
         double a_s = 0.0;
         double a_c = 0.0;
-        const int step_max_iter =
-            std::max(opts.max_iter, opts.hf_max_iter) + ((opts.diis_history < 2) ? opts.hf_max_iter : 0);
+        // One joint iteration updates Sigma(k, i w) and Sigma^HF together, so `max_iter` is the limit per ramp
+        // stage, as in the pure FLEX path; `hf_max_iter` limits the static-only loop (`dynamic == false`).
+        const int step_max_iter = opts.max_iter;
+        double final_frac = 1.0;  // interaction fraction of the state that is returned
 
         while (!targets.empty()) {
             if (tls_stop_requested()) {
                 if (run_h && !run_h->in_worker_pool()) run_h->check_or_throw_stopped();
+                converged = false;  // stopped inside a worker pool with ramp stages left
+                if (done_frac > 0.0) final_frac = done_frac;
                 break;
             }
             const double frac = targets.back();
@@ -1953,6 +1957,9 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
             hf_committed = hf_try;
             mu = mu_try;
             converged = false;
+            final_frac = frac;
+            res.failed_fraction = frac;
+            res.last_converged_fraction = done_frac;
             break;
         }
 
@@ -1974,7 +1981,8 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         } else {
             compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
         }
-        std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), 1.0);
+        // Stoner factors for the interaction strength the returned state was computed with (1 unless not converged)
+        std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), final_frac);
         const RowMatXcd dm_final = compute_density_matrix_(model, grid, res.green.data(), mu, hk_eff.data());
 
         res.mu = mu;
@@ -2028,10 +2036,13 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     bool converged = true;
     double a_s = 0.0;
     double a_c = 0.0;
+    double final_frac = 1.0;  // interaction fraction of the state that is returned
 
     while (!targets.empty()) {
         if (tls_stop_requested()) {
             if (run_h && !run_h->in_worker_pool()) run_h->check_or_throw_stopped();
+            converged = false;  // stopped inside a worker pool with ramp stages left
+            if (done_frac > 0.0) final_frac = done_frac;
             break;
         }
         const double frac = targets.back();
@@ -2122,6 +2133,9 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         std::memcpy(res.green.data(), g_try.data(), sig_elems * sizeof(cd));
         mu = mu_try;
         converged = false;
+        final_frac = frac;
+        res.failed_fraction = frac;
+        res.last_converged_fraction = done_frac;
         break;
     }
 
@@ -2133,7 +2147,8 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     } else {
         compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
     }
-    std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), 1.0);
+    // Stoner factors for the interaction strength the returned state was computed with (1 unless not converged)
+    std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), final_frac);
     res.mu = mu;
     res.alpha_spin = a_s;
     res.alpha_charge = a_c;

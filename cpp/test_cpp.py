@@ -1474,6 +1474,69 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             self.assertTrue(np.allclose(p_c["sigma_static"], p_p["sigma_static"], atol=1.0e-5))
             self.assertTrue(np.allclose(p_c["gap_eigenvalues"], p_p["gap_eigenvalues"], atol=2.0e-5))
 
+    def test_cpp20_flex_hartree_fock_modes_iteration_limits_and_warm_start(self):
+        import equipoise as eq
+        from equipoise import fluctuation_flex as ff
+        from equipoise import fluctuation_flex_hf as fh
+        from equipoise import fluctuation_pairing as fp
+
+        # two orbitals on one site with an on-site hybridization: the static self-energy has an off-diagonal part
+        hop_x = np.array([[-1.0, 0.1], [0.1, -0.6]])
+        hop_y = np.array([[-0.8, -0.1], [-0.1, -0.5]])
+        blocks = {(0, 0, 0): np.array([[0.2, 0.15], [0.15, -0.3]]), (1, 0, 0): hop_x, (-1, 0, 0): hop_x.T, (0, 1, 0): hop_y, (0, -1, 0): hop_y.T}
+        keys = sorted(blocks)
+        wtb = eq.WannierTightBinding(
+            num_wann=2, r_vectors=np.array(keys, dtype=np.int64), ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128), orbital_site_indices=[0, 0], orbital_labels=["a", "b"],
+        )
+        # J != U / 5, so that the orbital-diagonal Hartree-Fock shift is not uniform; plus an in-plane V
+        kern = fp.with_intersite_terms(fp.kanamori_kernel([0, 0], 1.0, 0.1), density_bonds=[(0, 0, (1, 0), 0.1), (1, 1, (0, 1), 0.07), (0, 1, (1, 0), 0.05)])
+        kw = dict(kT=0.25, density=1.6, nk=6, n_freq=24, tol=1.0e-9, hf_tol=1.0e-9, hf_max_iter=300)
+
+        for mode in ("full", "relative"):
+            for dynamic in (True, False):
+                for diis in (0, 5):
+                    r_py = fh.run_flex_hartree_fock(wtb, kern, mode=mode, dynamic=dynamic, use_cpp=False, **kw)
+                    r_cpp = fh.run_flex_hartree_fock(wtb, kern, mode=mode, dynamic=dynamic, diis_history=diis, use_cpp=True, **kw)
+                    tag = (mode, dynamic, diis)
+                    self.assertEqual(r_cpp.backend_used, "cpp20_kamestm", tag)
+                    self.assertTrue(r_py.converged and r_cpp.converged, tag)
+                    self.assertLess(float(np.max(np.abs(r_cpp.sigma_static - r_py.sigma_static))), 5.0e-8, tag)
+                    self.assertLess(float(np.max(np.abs(r_cpp.density_matrix - r_py.density_matrix))), 5.0e-8, tag)
+                    self.assertLess(float(np.max(np.abs(r_cpp.flex.sigma - r_py.flex.sigma))), 5.0e-8, tag)
+                    self.assertAlmostEqual(r_cpp.flex.alpha_charge, r_py.flex.alpha_charge, places=7)
+                    if mode == "full":  # the comparison is not vacuous: a large, orbital-dependent, off-diagonal shift
+                        hf = r_cpp.sigma_static
+                        self.assertGreater(abs(hf[0, 0].real - hf[1, 1].real), 1.0e-2, tag)
+                        self.assertGreater(abs(hf[0, 1]), 1.0e-3, tag)
+                    elif dynamic:
+                        self.assertGreater(float(np.max(np.abs(r_cpp.sigma_static))), 1.0e-4, tag)
+
+        # `max_iter` limits the joint loop per ramp stage; the unconverged state is flagged and self-consistent in its labels
+        ref = fh.run_flex_hartree_fock(wtb, kern, mode="full", use_cpp=True, **kw)
+        cut = fh.run_flex_hartree_fock(wtb, kern, mode="full", use_cpp=True, max_iter=3, ramp=(0.5, 1.0), **kw)
+        self.assertFalse(cut.converged)
+        self.assertLessEqual(cut.iterations, 3)
+        self.assertAlmostEqual(cut.history[-1]["fraction"], 0.5, places=12)
+        # Stoner factor of the returned bubble with the interaction fraction that was reached, not the full one
+        stat = 0.5 * (cut.flex.x0[0] + np.conj(np.swapaxes(cut.flex.x0[0], -1, -2)))
+        a_half = fp.stoner_factors(stat, kern.scaled(0.5))[0]
+        a_full = fp.stoner_factors(stat, kern)[0]
+        self.assertAlmostEqual(cut.flex.alpha_spin, float(a_half), places=8)
+        self.assertGreater(abs(float(a_full) - float(a_half)), 1.0e-2)
+        plain_cut = ff.run_flex(wtb, kern, kT=0.25, density=1.6, nk=6, n_freq=24, tol=1.0e-9, max_iter=3, ramp=(0.5, 1.0), use_cpp=True)
+        self.assertFalse(plain_cut.converged)
+        self.assertLessEqual(plain_cut.iterations, 3)
+
+        # warm start from the converged solution: converges at once and to the same state
+        warm = fh.run_flex_hartree_fock(
+            wtb, kern, mode="full", use_cpp=True, initial_sigma=ref.flex.sigma, initial_mu=ref.flex.mu, initial_sigma_static=ref.sigma_static, **kw
+        )
+        self.assertTrue(warm.converged and warm.warm_started)
+        self.assertLessEqual(warm.iterations, 3)
+        self.assertLess(float(np.max(np.abs(warm.sigma_static - ref.sigma_static))), 1.0e-8)
+        self.assertLess(float(np.max(np.abs(warm.flex.sigma - ref.flex.sigma))), 1.0e-8)
+
     def test_cpp20_lattice_graph_camps_ed_wannier_cluster_and_kamestm_parity(self):
         import equipoise as eq
         from equipoise import fluctuation_pairing as fp

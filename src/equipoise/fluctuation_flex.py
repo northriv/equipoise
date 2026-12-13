@@ -133,11 +133,8 @@ def _kernel_matrices_on_mesh(kernel: InteractionKernel, nk_tup: Tuple[int, ...])
         np.arange(n3, dtype=np.float64) / float(n3),
         indexing="ij",
     )
-    q3 = np.stack([g1, g2, g3], axis=-1)
-    try:
-        return kernel.matrices_at(q3)
-    except ValueError:
-        return kernel.matrices_at(q3[..., :2])
+    # intersite terms of the kernel are in-plane bonds `(R1, R2)`: they depend on `(q1, q2)` only
+    return kernel.matrices_at(np.stack([g1, g2], axis=-1))
 
 
 def _stoner_factors_on_mesh(stat: np.ndarray, kernel: InteractionKernel, nk_tup: Tuple[int, ...]) -> Tuple[float, float]:

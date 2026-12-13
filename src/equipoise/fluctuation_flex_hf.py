@@ -99,7 +99,7 @@ class FlexHartreeFockResult:
     mode: str
     dynamic: bool
     converged: bool
-    iterations: int
+    iterations: int  # outer Sigma^HF updates (NumPy) or joint iterations (C++); see `run_flex_hartree_fock`
     history: List[Dict[str, float]] = field(default_factory=list)
     backend_used: str = "python"
     warm_started: bool = False
@@ -153,6 +153,14 @@ def run_flex_hartree_fock(
     `Sigma^HF` with optional joint Pulay/DIIS acceleration, or skipping intermediate bubble FFTs
     when `dynamic=False`). Remaining keyword arguments (`nk`, `n_freq`, `tol`, `diis_history`, ...)
     go to `run_flex`.
+
+    Iteration limits and counts differ between the two backends. NumPy: `hf_max_iter` outer updates
+    of `Sigma^HF`, each a FLEX run of at most `max_iter` iterations; `iterations` counts the outer
+    updates. C++ with `dynamic=True`: one joint loop of at most `max_iter` iterations per ramp stage
+    (`hf_max_iter` is not used); `iterations` counts joint iterations over all stages. With
+    `dynamic=False` both use `hf_max_iter`. If a limit is reached, `converged` is `False` and the
+    state of the last iteration is returned; in the C++ backend its Stoner factors are those of the
+    interaction fraction that was reached (`history[-1]["fraction"]`).
     """
     from .fluctuation_flex_gap import noninteracting_reference
 
