@@ -45,6 +45,7 @@ class TestReadmeGolden15Families(unittest.TestCase):
             "kondo_lattice_1d",
             "periodic_anderson_1d",
             "multilayer_hubbard_2d",
+            "tj_lattice",
             "triangular_2d",
             "kagome_2d",
             "shastry_sutherland_2d",

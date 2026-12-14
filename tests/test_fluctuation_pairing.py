@@ -728,7 +728,8 @@ class TestDensityOfStatesCheck(unittest.TestCase):
 class TestCrossCheckRegistration(unittest.TestCase):
     def test_suite_is_registered_and_passes(self) -> None:
         names = [s["suite"] for s in eq.list_cross_check_suites()]
-        self.assertEqual(len(names), 18)
+        # The total suite count is pinned in tests/test_cross_check.py; here only check this suite is registered once.
+        self.assertEqual(len(names), len(set(names)))
         self.assertIn("fluctuation_pairing_rpa", names)
         report = eq.verify_cross_methods("rpa")
         self.assertTrue(report.all_passed, report.format_table())
