@@ -517,6 +517,230 @@ class EffectiveModel:
         )
 
     # ------------------------------------------------------------------------
+    # Canonical Reduction 1b: Doped Hubbard / Bilayer Hubbard -> No-Double-Occupancy t-J (+ 3-site)
+    # ------------------------------------------------------------------------
+
+    @classmethod
+    def hubbard_to_tj(
+        cls,
+        lx: int = 2,
+        ly: int = 2,
+        n_layers: int = 2,
+        *,
+        bc_x: str = "open",
+        bc_y: str = "open",
+        t: float = 1.0,
+        t_prime: float = 0.0,
+        t_perp: float = 0.8,
+        J_perp_bare: float = 0.4,
+        V_intra: float = 0.0,
+        V_perp: float = 0.0,
+        alpha_nn: float = 1.0,
+        include_three_site: bool = True,
+        n_holes: int = 2,
+        U_operating: float = 48.0,
+        U_sequence: Sequence[float] = (12.0, 24.0, 48.0, 96.0),
+    ) -> "EffectiveModel":
+        """
+        Schrieffer-Wolff Gutzwiller projection of a doped 1D, 2D, or multilayer (`L_x x L_y x L_z`)
+        Hubbard(-Heisenberg) model onto `TJLatticeModel` (`d = 3`, `n_i <= 1`) as `U -> inf`
+        (`epsilon = max(|t|, |t'|, |t_perp|) / U -> 0`):
+
+          - With `include_three_site = True`: includes the complete `O(t^2 / U)` 2nd-order
+            Schrieffer-Wolff Hamiltonian (`J_ij = 4 t_ij^2 / U` plus 3-site correlated hopping
+            `H_{3-site}`), certifying `O((t / U)^2)` (`theoretical_error_order = 2`) convergence
+            of the ground-state energy per site, spin correlations, and superconducting pairing.
+          - With `include_three_site = False`: omits `H_{3-site}` at finite doping (`n_holes > 0`),
+            reducing the asymptotic accuracy to `O((t / U)^1)` (`theoretical_error_order = 1`).
+        """
+        from .fermion import FermionicLatticeModel
+        from .multilayer_hubbard import MultilayerHubbardModel
+        from .tj_model import TJLatticeModel
+
+        nx, ny, nl = int(lx), int(ly), int(n_layers)
+        n_sites = nx * ny * nl
+        nh = int(n_holes)
+        if not (0 <= nh <= n_sites):
+            raise ValueError(f"n_holes={nh} must satisfy 0 <= n_holes <= {n_sites}")
+        ne = n_sites - nh
+        nu = (ne + (ne & 1)) // 2
+        nd = ne - nu
+        t_scale = max(
+            1.0e-9,
+            abs(float(t)),
+            abs(float(t_prime)),
+            abs(float(t_perp)) if nl >= 2 else 0.0,
+        )
+        err_order = 2 if (bool(include_three_site) or nh == 0) else 1
+
+        def _make_tj(u_val: float) -> TJLatticeModel:
+            uv = float(u_val)
+            j_in = 4.0 * (float(t) ** 2) / uv
+            jp_in = 4.0 * (float(t_prime) ** 2) / uv
+            j_perp_tot = float(J_perp_bare) + (4.0 * (float(t_perp) ** 2) / uv if nl >= 2 else 0.0)
+            # Bare J_perp_bare * S_i.S_j in MultilayerHubbardModel has no -(1/4) n_i n_j density shift;
+            # add +0.25 * alpha_nn * J_perp_bare to V_perp so the bare rung exchange matches identically.
+            v_perp_eff = float(V_perp) + (0.25 * float(alpha_nn) * float(J_perp_bare) if nl >= 2 else 0.0)
+            return TJLatticeModel(
+                lx=nx,
+                ly=ny,
+                n_layers=nl,
+                bc_x=bc_x,
+                bc_y=bc_y,
+                t=float(t),
+                t_prime=float(t_prime),
+                t_perp=(float(t_perp) if nl >= 2 else 0.0),
+                J=j_in,
+                J_prime=jp_in,
+                J_perp=j_perp_tot,
+                V_intra=float(V_intra),
+                V_perp=v_perp_eff,
+                alpha_nn=float(alpha_nn),
+                include_three_site=bool(include_three_site),
+                U_parent=uv,
+                n_up=nu,
+                n_down=nd,
+            )
+
+        def _eval_u(u_raw: float) -> LimitPointAudit:
+            uv = float(u_raw)
+            if uv <= 0.0:
+                raise ProjectionRefusalError(f"Hubbard U must be > 0 (got {uv}).")
+            eps = t_scale / uv
+            tj_m = _make_tj(uv)
+            rt = tj_m.exact_sector_ed(compute_gap=True, use_cpp=True)
+            e_tj = float(rt["energy_per_site"])
+            gap_tj = float(rt["spin_gap"] if rt.get("spin_gap") is not None else (rt.get("intra_sector_gap") or 0.0))
+
+            if nl >= 2:
+                mh = MultilayerHubbardModel(
+                    lx=nx,
+                    ly=ny,
+                    n_layers=nl,
+                    bc_x=bc_x,
+                    bc_y=bc_y,
+                    t=float(t),
+                    t_prime=float(t_prime),
+                    t_perp=float(t_perp),
+                    U=uv,
+                    J_perp=float(J_perp_bare),
+                    V_intra=float(V_intra),
+                    V_perp=float(V_perp),
+                    n_up=nu,
+                    n_down=nd,
+                )
+                rh = mh.exact_sector_ed(compute_gap=True, use_cpp=True)
+                e_hub = float(rh["energy"]) / float(n_sites)
+                gap_hub = float(rh["spin_gap"] if rh.get("spin_gap") is not None else (rh.get("intra_sector_gap") or 0.0))
+                docc_mean = float(np.mean(rh["site_double_occupancy"]))
+                obs_pairs: Dict[str, Tuple[float, float]] = {
+                    "mean_intralayer_nn_spin_corr": (
+                        float(rh["mean_intralayer_nn_spin_corr"]),
+                        float(rt["mean_intralayer_nn_spin_corr"]),
+                    ),
+                    "mean_interlayer_rung_spin_corr": (
+                        float(rh["mean_interlayer_rung_spin_corr"]),
+                        float(rt["mean_interlayer_rung_spin_corr"]),
+                    ),
+                }
+                if nh >= 2 and rh.get("pair_interband_BA_conn") is not None and rt.get("pair_interband_BA_conn") is not None:
+                    obs_pairs["pair_interband_BA_conn"] = (
+                        float(rh["pair_interband_BA_conn"]),
+                        float(rt["pair_interband_BA_conn"]),
+                    )
+            else:
+                if ny == 1:
+                    fh = FermionicLatticeModel(
+                        "hubbard_1d",
+                        n_sites=nx,
+                        bc=bc_x,
+                        t=float(t),
+                        t_prime=float(t_prime),
+                        U=uv,
+                        V=float(V_intra),
+                        n_up=nu,
+                        n_down=nd,
+                    )
+                else:
+                    fh = FermionicLatticeModel(
+                        "hubbard_2d",
+                        n_sites=nx * ny,
+                        l1=nx,
+                        l2=ny,
+                        bc_x=bc_x,
+                        bc_y=bc_y,
+                        t=float(t),
+                        t_perp=float(t),
+                        t_prime=float(t_prime),
+                        U=uv,
+                        V=float(V_intra),
+                        n_up=nu,
+                        n_down=nd,
+                    )
+                rh = fh.exact_sector_ed(compute_gap=True)
+                e_hub = float(rh["energy"]) / float(n_sites)
+                gap_hub = float(rh.get("gap") or 0.0)
+                docc_mean = float(rh.get("double_occupancy", 0.0))
+                obs_pairs = {
+                    "max_site_density": (
+                        float(np.max(rh["local_density"])) if "local_density" in rh else float(ne) / float(n_sites),
+                        float(np.max(rt["site_density"])),
+                    ),
+                }
+                if "spin_dot_corr" in rh and len(rh["spin_dot_corr"]) > 1:
+                    obs_pairs["mean_nn_spin_corr"] = (
+                        float(rh["spin_dot_corr"][1]),
+                        float(rt["mean_intralayer_nn_spin_corr"]),
+                    )
+
+            obs_map, max_oa, max_or = _build_observable_residual_map(obs_pairs, rel_floor=0.05)
+            e_abs = abs(e_hub - e_tj)
+            e_rel = e_abs / max(0.05, abs(e_tj))
+            return LimitPointAudit(
+                control_value=uv,
+                small_parameter_epsilon=eps,
+                parent_energy_shifted=e_hub,
+                effective_energy=e_tj,
+                energy_abs_error=e_abs,
+                energy_rel_error=e_rel,
+                parent_gap=gap_hub,
+                effective_gap=gap_tj,
+                gap_abs_error=abs(gap_hub - gap_tj),
+                observable_residuals=obs_map,
+                max_observable_abs_error=max_oa,
+                max_observable_rel_error=max_or,
+                subspace_leakage=min(1.0, max(0.0, float(n_sites) * docc_mean)),
+            )
+
+        tj_op = _make_tj(float(U_operating))
+        pullback_dict = {
+            "gutzwiller_fermion": "tilde{c}_{i,sigma} = (1 - n_{i,-sigma}) c_{i,sigma} on d = 3 {|0>, |up>, |dn>}",
+            "superexchange_J_ij": "4 * t_ij^2 / U",
+            "three_site_hopping_included": bool(include_three_site),
+            "three_site_coupling_g_ijk": ("t_ij * t_jk / U" if include_three_site else "0 (omitted -> O(t/U) error at x > 0)"),
+            "double_occupancy_constraint": "n_i <= 1 (exact zero double occupancy in P_0)",
+        }
+        return cls(
+            reduction_kind=("hubbard_to_tj_3site" if include_three_site else "hubbard_to_tj_2site_only"),
+            parent_description=(
+                f"Doped Hubbard(-Heisenberg) ({nx}x{ny}x{nl}, N_h={nh}, t={t:g}, "
+                f"t_perp={t_perp if nl >= 2 else 0.0:g}, J_perp_bare={J_perp_bare if nl >= 2 else 0.0:g})"
+            ),
+            effective_description=(
+                f"No-Double-Occupancy d=3 t-J ({nx}x{ny}x{nl}, N_h={nh}, "
+                f"include_three_site={bool(include_three_site)}, alpha_nn={alpha_nn:g})"
+            ),
+            control_parameter_name="U",
+            small_parameter_formula="max(|t|, |t'|, |t_perp|) / U",
+            theoretical_error_order=err_order,
+            operating_control_value=float(U_operating),
+            default_sequence=U_sequence,
+            operator_pullback_dictionary=pullback_dict,
+            point_evaluator=_eval_u,
+            effective_model_object=tj_op,
+        )
+
+    # ------------------------------------------------------------------------
     # Canonical Reduction 2: Multi-Level CEF + Exchange -> Ground Pseudospin + chi_VV
     # ------------------------------------------------------------------------
 

@@ -19,9 +19,9 @@ representations and algorithms on the **identical physical problem**:
      comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
      ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
 
-2. **Built-in 18-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+2. **Built-in 21-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
    Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
-   (completing all 18 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+   (completing all 21 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
 """
 
 from __future__ import annotations
@@ -233,8 +233,12 @@ def compare_finite_t_solvers(
         raise ValueError("temperatures_K must be non-empty and strictly positive.")
 
     is_xx, j_xx_mev, n_xx = _is_pure_open_xx_chain(sp)
-    local_d = 3 if sp.is_spin1 else ((int(sp.n_max) + 1) if sp.is_bosonic else 2)
-    n_dof = int(sp.resolved_n_sites()) if (sp.is_spin1 or sp.is_bosonic) else int(sp.P)
+    local_d = 3 if (sp.is_spin1 or getattr(sp, "is_tj_lattice", False)) else ((int(sp.n_max) + 1) if sp.is_bosonic else 2)
+    n_dof = (
+        int(sp.resolved_n_sites())
+        if (sp.is_spin1 or sp.is_bosonic or getattr(sp, "is_tj_lattice", False))
+        else int(sp.P)
+    )
     full_dim = (local_d ** n_dof) if n_dof <= 20 else (1 << 30)
 
     if solvers is None:
@@ -248,6 +252,7 @@ def compare_finite_t_solvers(
             and not sp.is_kondo_lattice
             and not sp.is_periodic_anderson
             and not sp.is_multilayer_hubbard
+            and not getattr(sp, "is_tj_lattice", False)
             and sp.family != "anderson_impurity_1d"
         ):
             cand_list.append("exact_full")
@@ -273,6 +278,7 @@ def compare_finite_t_solvers(
                 "kitaev_honeycomb",
                 "kitaev_heisenberg",
                 "custom_spin_lattice",
+                "tj_lattice",
             )
             and n_dof <= 24
         ):
@@ -337,6 +343,31 @@ def compare_finite_t_solvers(
                 }
 
             elif s_name == "sector_exact":
+                if getattr(sp, "is_tj_lattice", False):
+                    from .tj_model import run_tj_thermodynamics
+
+                    rtj = run_tj_thermodynamics(
+                        sp,
+                        temps,
+                        method="exact_gibbs",
+                        ensemble="grand_canonical",
+                        energy_scale_meV=e_scale,
+                        g_z=_resolve_g_zz(sp),
+                    )
+                    runs[s_name] = {
+                        "eligible": True,
+                        "is_exact": True,
+                        "symmetry_kind": "u1_n_and_u1_sz_gutzwiller_d3",
+                        "num_sectors": ((int(n_dof) + 1) * (int(n_dof) + 2)) // 2,
+                        "u_meV": rtj.internal_energy_per_site_meV.tolist(),
+                        "cv_J_mol_K": rtj.specific_heat_J_per_mol_K.tolist(),
+                        "s_J_mol_K": None,
+                        "chi_zz_emu_per_mol": (
+                            rtj.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility else None
+                        ),
+                        "elapsed_s": time.perf_counter() - ts0,
+                    }
+                    continue
                 decomp = SectorDecomposition.from_spec(sp, energy_unit=e_unit)
                 use_sec_chi = bool(compute_susceptibility and decomp.symmetry_kind == "u1_sz")
                 rs = SectorResolvedThermalSolver(decomp).solve(
@@ -440,6 +471,32 @@ def compare_finite_t_solvers(
                 }
 
             elif s_name in ("tpq", "ctpq", "mtpq"):
+                if getattr(sp, "is_tj_lattice", False):
+                    from .tj_model import run_tj_thermodynamics
+
+                    rtj_tpq = run_tj_thermodynamics(
+                        sp,
+                        temps,
+                        method="ctpq",
+                        ensemble="grand_canonical",
+                        energy_scale_meV=e_scale,
+                        g_z=_resolve_g_zz(sp),
+                        n_samples=int(tpq_samples),
+                        seed=int(seed),
+                    )
+                    runs[s_name] = {
+                        "eligible": True,
+                        "is_exact": False,
+                        "backend_used": rtj_tpq.backend_used,
+                        "u_meV": rtj_tpq.internal_energy_per_site_meV.tolist(),
+                        "cv_J_mol_K": rtj_tpq.specific_heat_J_per_mol_K.tolist(),
+                        "s_J_mol_K": None,
+                        "chi_zz_emu_per_mol": (
+                            rtj_tpq.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility else None
+                        ),
+                        "elapsed_s": time.perf_counter() - ts0,
+                    }
+                    continue
                 ens_mode = "both" if s_name == "tpq" else s_name
                 rtpq = run_tpq_thermodynamics(
                     sp,
@@ -1909,6 +1966,142 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
+    from .effective_models import EffectiveModel
+    from .tj_model import TJLatticeModel, compute_tj_dynamical_response, run_tj_thermodynamics
+
+    t0 = time.perf_counter()
+    # 1) Doped 2x2x2 bilayer t-J + 3-site correlated hopping: Combinadic ED vs Graded-JW d=3 FSA-MPO DMRG
+    bilayer = TJLatticeModel(
+        lx=2,
+        ly=2,
+        n_layers=2,
+        bc_x="open",
+        bc_y="open",
+        t=1.0,
+        t_perp=0.8,
+        J=0.4,
+        J_perp=0.5,
+        include_three_site=True,
+        U_parent=10.0,
+        n_up=3,
+        n_down=3,
+    )
+    r_ed = bilayer.exact_sector_ed(compute_gap=False, compute_spin_gap=False, compute_pairing=True, seed=seed)
+    r_dmrg = bilayer.run_dmrg(
+        chi_max=48,
+        n_sweeps=6,
+        n_trials=1,
+        compute_variance=True,
+        compute_pairing=True,
+        seed=seed,
+    )
+    ed_dmrg_e_err = abs(float(r_ed["energy_per_site"]) - float(r_dmrg["energy_per_site"]))
+    ed_dmrg_pair_err = abs(float(r_ed["pair_interband_BA_conn"]) - float(r_dmrg["pair_interband_BA_conn"]))
+    zero_docc_ok = (
+        abs(float(r_ed["double_occupancy_mean"])) <= 1.0e-15
+        and abs(float(r_dmrg["double_occupancy_mean"])) <= 1.0e-15
+    )
+
+    # 2) Schrieffer-Wolff Hubbard -> t-J limit: O((t/U)^2) with 3-site vs O(t/U) without 3-site
+    u_seq = (16.0, 32.0, 64.0)
+    cert_3s = EffectiveModel.hubbard_to_tj(
+        lx=2,
+        ly=2,
+        n_layers=2,
+        t=1.0,
+        t_perp=0.8,
+        J_perp_bare=0.4,
+        include_three_site=True,
+        n_holes=2,
+        U_operating=64.0,
+        U_sequence=u_seq,
+    ).certify_limit()
+    cert_2s = EffectiveModel.hubbard_to_tj(
+        lx=2,
+        ly=2,
+        n_layers=2,
+        t=1.0,
+        t_perp=0.8,
+        J_perp_bare=0.4,
+        include_three_site=False,
+        n_holes=2,
+        U_operating=64.0,
+        U_sequence=u_seq,
+    ).certify_limit()
+    sw_ratio = float(cert_3s.operating_point.energy_abs_error) / max(
+        1.0e-15, float(cert_2s.operating_point.energy_abs_error)
+    )
+    sw_ok = bool(
+        cert_3s.passed_asymptotic_convergence
+        and cert_3s.empirical_energy_exponent >= 1.75
+        and sw_ratio <= 0.20
+    )
+
+    # 3) Eskes-Meinders-Sawatzky doped Mott spectral-weight transfer: int A^- = 1 - x, int A^+ = 2x
+    m_ring = TJLatticeModel(
+        lx=4,
+        ly=1,
+        n_layers=1,
+        bc_x="periodic",
+        t=1.0,
+        J=0.4,
+        include_three_site=True,
+        n_up=1,
+        n_down=1,
+    )
+    q_grid = [[0.5 * math.pi * k] for k in range(4)]
+    w_grid = np.linspace(-6.0, 6.0, 61)
+    dyn = compute_tj_dynamical_response(m_ring, q_grid, w_grid, channel="single_particle", eta_broadening_meV=0.15)
+    mott_rem_err = abs(float(dyn["mean_removal_weight_per_site"]) - float(dyn["expected_mott_removal_weight_1_minus_x"]))
+    mott_add_err = abs(float(dyn["mean_addition_weight_per_site"]) - float(dyn["expected_mott_addition_weight_2x"]))
+
+    # 4) Finite-T grand-canonical parity: Exact Gibbs vs TFD MPS Purification on d = 3 t-J + 3-site chain
+    m_th = TJLatticeModel(
+        lx=4,
+        ly=1,
+        n_layers=1,
+        bc_x="open",
+        t=1.0,
+        J=0.5,
+        include_three_site=True,
+        mu=0.25,
+        n_up=1,
+        n_down=1,
+    )
+    t_grid = [12.0, 30.0]
+    g_ex = run_tj_thermodynamics(m_th, t_grid, method="exact_gibbs", ensemble="grand_canonical", energy_scale_meV=1.0)
+    g_pur = run_purification_thermodynamics(
+        m_th,
+        t_grid,
+        chi_max=24,
+        ancilla_gauge="hauschild_u4",
+        compute_susceptibility=True,
+    )
+    thermo_u_err = float(np.max(np.abs(g_ex.internal_energy_per_site_meV - g_pur.internal_energy_per_site_meV)))
+
+    disc = max(ed_dmrg_e_err, ed_dmrg_pair_err, mott_rem_err, mott_add_err, thermo_u_err)
+    tol = 1.5e-2
+    return CrossCheckItem(
+        suite="tj_lattice_and_sw_limit",
+        title="Doped d=3 t-J (+3-Site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Sum Rule & TFD Purification",
+        methods_compared=("Combinadic_tJ_ED", "GradedJW_d3_FSA_DMRG", "Parent_Hubbard_SW_Limit", "TFD_Purification_d3"),
+        metric_name="max(|ΔE_DMRG|, |ΔP_BA|, |ΔW_Mott|, |Δu_TFD|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(zero_docc_ok and sw_ok and ed_dmrg_e_err <= 2.5e-4 and max(mott_rem_err, mott_add_err) <= 1.0e-11 and disc <= tol),
+        elapsed_s=time.perf_counter() - t0,
+        details={
+            "bilayer_ed_dmrg_energy_err": ed_dmrg_e_err,
+            "bilayer_ed_dmrg_pair_BA_err": ed_dmrg_pair_err,
+            "sw_3site_energy_exponent": float(cert_3s.empirical_energy_exponent),
+            "sw_3site_over_2site_err_ratio_U64": sw_ratio,
+            "mott_2x_addition_sum_rule_err": mott_add_err,
+            "grand_canonical_tfd_u_err_meV": thermo_u_err,
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -1930,6 +2123,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "rixs_and_magnetic_raman": ("2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS", _suite_rixs_and_magnetic_raman),
     "broken_symmetry_sdw_rpa": ("Broken-symmetry SDW HF + Generalized RPA Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & 2Px2P FD Response", _suite_broken_symmetry_sdw_rpa),
     "sse_qmc": ("Sign-problem-free Directed-Loop SSE QMC vs Exact Gibbs, Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt", _suite_directed_loop_sse_qmc),
+    "tj_lattice_and_sw_limit": ("No-double-occupancy d=3 t-J (+3-site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Transfer & TFD", _suite_tj_lattice_and_sw_limit),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -1981,11 +2175,14 @@ _SUITE_ALIASES: Dict[str, str] = {
     "broken_symmetry": "broken_symmetry_sdw_rpa",
     "sse": "sse_qmc",
     "directed_loop": "sse_qmc",
+    "tj": "tj_lattice_and_sw_limit",
+    "t_j": "tj_lattice_and_sw_limit",
+    "tj_lattice": "tj_lattice_and_sw_limit",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 20 built-in multi-method verification suites and their descriptions."""
+    """Lists all 21 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -1999,8 +2196,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 20
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 21
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse,tj"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

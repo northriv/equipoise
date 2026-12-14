@@ -601,6 +601,15 @@ def _extract_purification_hamiltonian(
         u_frame_obj: UnitaryFrame | None = None
         mag_mpos: List[LocalOperatorMPO | None] = [None, None, None]
 
+    elif getattr(spec, "is_tj_lattice", False):
+        return spec.to_tj_model().to_extracted_purification_hamiltonian(
+            energy_scale_meV=energy_scale_meV,
+            g_tensor_override=g_tensor_override,
+            van_vleck_chi_override=van_vleck_chi_override,
+            include_metadata_van_vleck=include_metadata_van_vleck,
+            physical_frame=physical_frame,
+            extra_field_cubic_T=extra_field_cubic_T,
+        )
     elif (
         spec.is_bosonic
         or spec.is_fermionic
@@ -1876,12 +1885,13 @@ def _spec_is_time_reversal_symmetric(spec: Any) -> bool:
         val = getattr(spec, fld, None)
         if val is not None and abs(float(val)) > 1.0e-15:
             return False
-    for vec_fld in ("B_cubic", "B_cryst"):
+    for vec_fld in ("B_cubic", "B_cryst", "layer_fields"):
         vec = getattr(spec, vec_fld, None)
         if vec is not None and any(abs(float(x)) > 1.0e-15 for x in vec):
             return False
-    if isinstance(spec.metadata, Mapping) and "B_cubic_T" in spec.metadata:
-        if float(np.linalg.norm(np.asarray(spec.metadata["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
+    meta_sp = getattr(spec, "metadata", None)
+    if isinstance(meta_sp, Mapping) and "B_cubic_T" in meta_sp:
+        if float(np.linalg.norm(np.asarray(meta_sp["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
             return False
     return True
 

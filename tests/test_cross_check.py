@@ -26,18 +26,18 @@ from equipoise.cli import main as cli_main
 class TestMultiMethodCrossCheck(unittest.TestCase):
     def test_all_twelve_builtin_cross_verification_suites(self) -> None:
         suites = eq.list_cross_check_suites()
-        self.assertEqual(len(suites), 20)
+        self.assertEqual(len(suites), 21)
 
         rep = eq.verify_cross_methods("all", seed=42, raise_on_failure=True)
         self.assertTrue(rep.all_passed)
-        self.assertEqual(rep.num_passed, 20)
-        self.assertEqual(len(rep.items), 20)
+        self.assertEqual(rep.num_passed, 21)
+        self.assertEqual(len(rep.items), 21)
         tbl = rep.format_table()
-        self.assertIn("20/20 PASSED", tbl)
+        self.assertIn("21/21 PASSED", tbl)
 
         # Subset & alias resolution
-        sub = eq.verify_cross_methods("kitaev,toric,thermo,spin_ice,symmetry,tpq,continuation,rixs,sdw,sse", seed=42, raise_on_failure=True)
-        self.assertEqual(len(sub.items), 10)
+        sub = eq.verify_cross_methods("kitaev,toric,thermo,spin_ice,symmetry,tpq,continuation,rixs,sdw,sse,tj", seed=42, raise_on_failure=True)
+        self.assertEqual(len(sub.items), 11)
         self.assertTrue(sub.all_passed)
 
         with self.assertRaises(ValueError):
@@ -106,7 +106,7 @@ class TestMultiMethodCrossCheck(unittest.TestCase):
         with redirect_stdout(buf_list):
             rc_list = cli_main(["verify", "--list", "--json"])
         self.assertEqual(rc_list, 0)
-        self.assertEqual(len(json.loads(buf_list.getvalue())), 20)
+        self.assertEqual(len(json.loads(buf_list.getvalue())), 21)
 
         buf_ver = io.StringIO()
         with redirect_stdout(buf_ver):

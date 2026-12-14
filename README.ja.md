@@ -17,12 +17,12 @@
 | **`EffectiveModel` & 実測 `LimitCertificate`** | 有効模型への射影（`StageKind.SUBSPACE_PROJECTION`）に演算子引き戻し辞書と**小クラスタ ED に対する実測残差監査**を持たせ、イオンあたり規格化 CPT/RPA（`cluster_perturbation_susceptibility`）および 2 次 Schrieffer–Wolff 残余摂動と連携。 |
 | **Microscopic-to-Observable & 第一原理（`CIF`/`QE`/`Wannier90`/`GIPAW`）統合** | 結晶 `.cif`（`parse_cif_structure`、結晶直交軸を回転させない原始胞縮約、`export_qe_pw_input`）・Quantum ESPRESSO `pw.x`・Wannier90 `_hr.dat`（$t_{mn}(\mathbf{R})$ と 4 添字 $U_{mnpq}$ ゲージ変換）・QE-GIPAW（$V_n^{\mathrm{EFG}} \to C_Q, \nu_Q, \eta_Q$；遮蔽 $\boldsymbol{\sigma}_n \to K_{\mathrm{chem}}$；`include_core_relax` 対応 $3\times 3$ 超微細 $A_{ni}$）・`TB2J`・QE `ph.x` の $\Gamma$ 点 DFPT（`parse_qe_fildyn` → `analyze_gamma_dielectric`：$\varepsilon_\infty$、Born $Z^*$、因子群の既約表現と IR／Raman 活性つきの TO モード、$\Phi^+$ と照合したモード分解 $\varepsilon_0$、電場によるイオン変位。変位から重ね合わせモデルの結晶場 Stark 演算子を作り（`fit_superposition_cef` → `stark_operators_from_displacements`）、その静的分極率は `static_operator_susceptibility` で求める；$\varepsilon_0$ は異方的 eFNV 補正にそのまま渡せる；対称性で許される物性テンソルは `invariant_tensor_basis`）・$4f^n$ Stevens／$3d\text{–}5d$ Fock CEF+SOC ED・2 サイト Löwdin $J_{ij} \in \mathbb{R}^{3\times 3}$（$9 = 1 + 5 + 3$, 局所座標系 $R_i \in SO(3)$）を、Kubo 帯磁率 $\chi_{\alpha\beta}(T)$・完全 $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・118 核種 IUPAC $\Xi$ 基準 NMR/NQR（$K(T)$, テンソル Moriya $1/T_1$）・ESR・ODMR に直結（`AbInitioMaterialModel`）。 |
 
-## 対応する 20 量子格子模型族（＋多準位 CEF・不純物／DMFT）
+## 対応する 21 量子格子模型族（＋多準位 CEF・不純物／DMFT）
 
 | 分野 | 模型族（`SpinModelSpec.family`） | 主な表現と物理診断 |
 | :--- | :--- | :--- |
 | **トポロジカル・フラストレート $S = 1/2$** | `toric_code_2d`, `kitaev_honeycomb`, `hyperhoneycomb_3d`, `kitaev_heisenberg`, `jkgamma_j3`, `heisenberg_xyz_chain`, `triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`, `custom_spin_lattice`（`CrystalSpinGraph`：任意 1D/2D/3D Bravais 単位胞・$3\times 3$ ボンドグラフ＋RCM 1D 配列最適化；$J_1$–$J_2$ 正方・$z = 5$ Maple-Leaf・呼吸カゴメ／3D パイロクロア等） | Pauli 安定器（`P <= 4,096`；100 万スピン Toric 閉ループ）、自由 Majorana（`P <= 10^5`）、56 レプリカ Majorana QMC（`P <= 864`）、20 コセット Spin CAMPS（`P <= 36`；SS 直交ダイマーの $\chi = 1$ 分離）、$U(1)_{S^z}$ 下側凸包磁化プラトー（`P <= 36`）、OYA 整合監査、超格子 NMR 線分裂。 |
-| **強相関フェルミオン・多層 Hubbard** | `hubbard_1d`, `hubbard_2d`（2 本鎖ラダー）, `tv_chain_1d`（スピンレス）, `multilayer_hubbard_2d`（二層 $\mathrm{La_3Ni_2O_7}$・三層 $\mathrm{La_4Ni_3O_{10}}$ / 銅酸化物）, `custom_fermion_lattice`（`FermionGraphModel`：任意グラフ、Hund スピン交換 $J_{\mathrm{hund}} \mathbf{S}_a \cdot \mathbf{S}_b$ およびペアホッピング込み回転不変 Kanamori `kanamori_J_H`） | 正準 $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED（$\dim \le 860{,}000$）、12 コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`P <= 32`）、4 項 Wick 差し引きサイト非共有 $d_{x^2-y^2}$ 対 $s_\pm$ ペア診断、有限温度多セクター $G_{ab}(i\omega_n; T)$、2 サイト二層ラング CDMFT。 |
+| **強相関フェルミオン・多層 Hubbard & 二重占有禁止 `t-J`** | `hubbard_1d`, `hubbard_2d`（2 本鎖ラダー）, `tv_chain_1d`（スピンレス）, `multilayer_hubbard_2d`（二層 $\mathrm{La_3Ni_2O_7}$・三層 $\mathrm{La_4Ni_3O_{10}}$ / 銅酸化物）, `tj_lattice`（`TJLatticeModel`：$d = 3$ 二重占有禁止 1D/2D/二層/三層 `t-t_⊥-J-J_⊥`＋オプション $O(t^2/U)$ 3 サイト相関ホッピング）, `custom_fermion_lattice`（`FermionGraphModel`：任意グラフ、Hund スピン交換 $J_{\mathrm{hund}} \mathbf{S}_a \cdot \mathbf{S}_b$ およびペアホッピング込み回転不変 Kanamori `kanamori_J_H`） | 正準 $(N_\uparrow, N_\downarrow)$ / $U(1)_N$ BLAS-Kronecker Lanczos ED（$\dim \le 860{,}000$）および Combinadic `(D_occ, D_spin)` $d = 3$ `t-J` ED（`4×4` & `4×2×2` 2 正孔 $\dim = 411{,}840$ を `< 1 s`、C++20 `0-ULP`）、12 コセット $\mathbb{Z}_2^F$ Fermionic CAMPS（`P <= 32`）および実数値 Graded-JW $d = 3$ FSA-MPO DMRG（`N <= 64`）、4 項 Wick 差し引きサイト非共有 $d_{x^2-y^2}$ 対 $s_\pm$ ペア診断・2 正孔ペア束縛エネルギー、Mott `1 - x` / `2x` 重み移動、有限温度多セクター $G_{ab}(i\omega_n; T)$、2 サイト二層ラング CDMFT。 |
 | **量子不純物・近藤・重い電子系** | `anderson_impurity_1d`, `kondo_lattice_1d`, `periodic_anderson_1d` | $T = 0$ 連分数および有限温度 Lehmann/FTLM $G_f(i\omega_n; T), A_{c,f}(\omega)$、近藤遮蔽雲 $\langle \mathbf{S}_{\mathrm{cloud}}(R)^2 \rangle$、$(N_c, 2 S_{\mathrm{tot}}^z)$ ED、`(12, 4, 4)` Hybrid CAMPS、単一バンド ED-DMFT（`run_ed_dmft`）。 |
 | **$S = 1$ SPT 鎖・格子ボソン（$d \ge 3$）** | `spin1_haldane_chain` ($d = 3$), `bose_hubbard_1d` ($d = n_{\max} + 1$) | 解析的 `aklt_exact` MPS、二部 $U(1)$ セクター ED、疎 FSA-MPO DMRG（`L <= 64`）、ストリング秩序 $O_{\mathrm{str}}^z$、1-RDM 準凝縮率 $f_{\mathrm{cond}}$、Bethe 仮説 $K_{\mathrm{LL}}$、Fock 切断監査。 |
 
@@ -84,6 +84,7 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | :--- | :--- | :--- |
 | 純 2D/3D Kitaev（$\lVert [H, W_p] \rVert = 0$, `P <= 864`） | `thermodynamics_majorana_qmc` / `free_majorana` | $[H, W_p] \neq 0$ を `SolverRefusalError` で拒否；10 ビン Jackknife 統計誤差を出力。 |
 | 符号問題なし 1D/2D/3D 非フラストレート `XXZ + h`・二部格子磁性体（`N <= 1,000+`；2D 正方／ハニカム／3D Heisenberg・$\mathrm{YbCl_3}$ $\mathbf{H} \parallel a$ BEC-QCP・2D XY BKT） | `run_sse_thermodynamics`, `audit_sse_sign_problem`, `continue_sse_dynamical_structure_factor` | 傾斜保存軸 $U(1)_{\hat{\mathbf{n}}}$ 自動回転＋$\mathbb{Z}_2$ 二部ボンド符号 BFS を行い、横 XY 奇閉路フラストレーションを奇閉路証跡付き `SolverRefusalError` で拒否；閉 3 状態トライアド最小バウンス Syljuåsen–Sandvik 有向ループ（固定ループ数可逆更新、C++20 `0-ULP` スレッド不変）、Pollock–Ceperley 巻き数スピン剛性率 $\rho_s(T, H)$、Dirichlet／順序統計松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$＋$f$ 総和則 $\to$ `MaxEnt` $S^{zz}(\mathbf{q}, \omega; T)$ & NMR $1/T_1$。 |
+| ドープ Mott／強相関極限の 1D・2D・多層（二層／三層）`t-J` & `t-t_⊥-J-J_⊥` 超伝導模型（$n_i \le 1$, $d = 3$） | `TJLatticeModel`（`exact_sector_ed`, `run_dmrg`）, `compute_tj_pair_binding`, `run_tj_thermodynamics`, `compute_tj_dynamical_response`, `EffectiveModel.hubbard_to_tj` | $N_e > N_{\mathrm{sites}}$ を `SolverRefusalError` で拒否；`0-ULP` C++20 Combinadic `(D_occ, D_spin)` ED（`4×4` & `4×2×2` 2 正孔 $\dim = 411{,}840$ を `< 1 s`）と Graded-JW $d = 3$ FSA-MPO DMRG（`N <= 64`）、切替可能な $O(t^2/U)$ 3 サイト相関ホッピング（$O((t/U)^2)$ 対 $O(t/U)$ `LimitCertificate`）、4 点 Wick 差し引き $d_{x^2-y^2}$ / $s_\pm$ ペア相関、Eskes–Meinders–Sawatzky `1 - x` / `2x` Mott スペクトル重み総和則。 |
 | 保存スピン $U(1)_{S^z}$・Kitaev フラックス・フェルミオン $(N_\uparrow, N_\downarrow), U(1)_N$・近藤 $(N_c, 2 S^z)$ | `SectorResolvedThermalSolver`（`.solve`, `.solve_fermionic_greens`） | $\lVert [H, P_q] \rVert > 0$ を `SectorConservationError` で拒否；完全対角化 `exact_sector_lehmann`（`is_exact=True`）と有限 Krylov 近似 `sector_ftlm`（`is_exact=False`）を分離。 |
 | ハミルトニアン対称性の自動検出と既約表現ブロック縮約（`SU(2)`, 傾斜軸 `U(1)_n`, 並進, 結合スピン空間点群） | `SymmetryReducedSolver`（`discover_symmetries`, `build_irrep_decomposition`, `verify_symmetry_reduction_against_unreduced`） | `[P_q, U_g] = 0` 軸保存監査・射影因子系監査（巡回部分群への安全フォールバック）・次元総和 $\sum g_b \dim H_b = D_{\mathrm{Hilbert}}$ を毎回検証；単一チャネル Wigner–Eckart 則による $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・INS・Moriya $1/T_1$ と $R_{\mathrm{dim}}, R_{\mathrm{time}}$ の分離記録。 |
 | 一般フラストレート小クラスタ（`P <= 20`、スピン 1 `L <= 11`）と $O(D)$ メモリ中規模クラスタ（`P <= 24`、$U(1)_{S^z}$ `N <= 26`） | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics`（`cTPQ`/`mTPQ`）, `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | マルチコア 2-Krylov Kubo `FTLM` と前進接線 Chebyshev `cTPQ` により $[H, \mathcal{M}_\alpha] \neq 0$ での偽の $1/T$ 発散を防止し、2 ベクトル `mTPQ` Legendre 変換および KMS 厳密遵守の実時間 `cTPQ` と自動照合。 |
@@ -105,10 +106,10 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 
 ## 複数手法の相互検算マトリクスとワンコマンド検証
 
-Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **20 領域の組み込み検証スイート**の一括実行［ノート PC で約 15 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
+Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **21 領域の組み込み検証スイート**の一括実行［ノート PC で約 18 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
 
 ```bash
-# 1. 全 20 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw,sse 等）
+# 1. 全 21 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw,sse,tj 等）
 PYTHONPATH=src:cpp python3 -m equipoise verify
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
@@ -139,6 +140,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `rixs`（`rixs_and_magnetic_raman`） | 2D Kitaev Loudon–Fleury ラマン・Knolle $E_g$ 等方性と内殻正孔 RIXS `SC`/`NSC` チャネル | 補木パリティ射影 2-Majorana BdG $\leftrightarrow$ 全 $2^P$ 量子スピン ED（$< 10^{-13}$, $I_{xx}=I_{xy}$）；複素 BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ 漸近 `UCL` RIXS & $q=0,\pi$ 選択則 | $< 1.5 \times 10^{-2}$（ラマン $< 10^{-13}$） |
 | `sdw`（`broken_symmetry_sdw_rpa`） | 2 軌道 Kanamori 金属 SDW Goldstone モード・アンフォールディング ARPES/RPA・$2P\times 2P$ 縦応答 | Ward–Takahashi $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$；Ku–Berlijn–Lee $1\times 1 \leftrightarrow 2\times 2$ 超格子展開一致；自己無撞着 HF 有限差分 $\leftrightarrow$ 結合 $2P\times 2P$ 縦 RPA | $< 10^{-9}$（WT $< 10^{-11}$） |
 | `sse`（`sse_qmc`） | 傾斜磁場 $U(1)_{\hat{\mathbf{n}}}$ XXZ トーラス $u(T), C_v(T), \chi_\parallel(T), \rho_s(T)$・松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$ と XY 奇閉路拒否 | Syljuåsen–Sandvik Directed-Loop SSE QMC（傾斜軸自動回転＋巻き数剛性率＋順序統計松原 & $f$ 総和則）$\leftrightarrow$ 全 $2^N$ 空間 Lehmann 厳密 Gibbs & フラストレート XY 奇閉路拒否 | $< 3.5\sigma$（MC 誤差 $< 10^{-2}$） |
+| `tj`（`tj_lattice_and_sw_limit`） | ドープ `2×2×2` 二層 `t-J`（+3 サイト項）$E_0, P_{BA}^{\mathrm{conn}}$・Hubbard $U \to \infty$ 収束次数・Mott `2x` 付加重み・有限温度 $u(T)$ | Combinadic `(D_occ, D_spin)` ED $\leftrightarrow$ Graded-JW $d = 3$ FSA-MPO DMRG；親二層 Hubbard $O((t/U)^2)$ SW `LimitCertificate`；Eskes–Meinders–Sawatzky `1 - x` / `2x` 総和則；大カノニカル厳密 Gibbs $\leftrightarrow$ TFD Purification | $3.1 \times 10^{-5}$（`2x` 総和則 $< 10^{-15}$） |
 
 ## 代表ベンチマーク
 
@@ -173,8 +175,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. 全 19 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 19/19 領域の相互検算
+# 1. 全 21 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 21/21 領域の相互検算
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)

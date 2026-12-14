@@ -139,6 +139,7 @@ setup(
                 "statevector_eigen.hpp",
                 "symmetry_eigen.hpp",
                 "thermo_eigen.hpp",
+                "tj_eigen.hpp",
                 "versor_eigen.hpp",
             ],
             include_dirs=[

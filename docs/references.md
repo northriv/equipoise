@@ -178,3 +178,9 @@
 - E. L. Pollock and D. M. Ceperley, "Path-integral computation of superfluid densities," *Phys. Rev. B* **36**, 8343–8352 (1987). [doi:10.1103/PhysRevB.36.8343](https://doi.org/10.1103/PhysRevB.36.8343)
 - O. F. Syljuåsen and A. W. Sandvik, "Quantum Monte Carlo with directed loops," *Phys. Rev. E* **66**, 046701 (2002). [doi:10.1103/PhysRevE.66.046701](https://doi.org/10.1103/PhysRevE.66.046701), [arXiv:cond-mat/0202316](https://arxiv.org/abs/cond-mat/0202316)
 - A. W. Sandvik, "Computational Studies of Quantum Spin Systems," *AIP Conf. Proc.* **1297**, 135–338 (2010). [doi:10.1063/1.3518900](https://doi.org/10.1063/1.3518900), [arXiv:1101.3281](https://arxiv.org/abs/1101.3281)
+
+## 16. Gutzwiller-Projected `t-J` / Multilayer `t-J` Models, Mott Spectral-Weight Transfer & Subspace-Mixed DMRG
+
+- F. C. Zhang and T. M. Rice, "Effective Hamiltonian for the superconducting Cu oxides," *Phys. Rev. B* **37**, 3759–3761 (1988). [doi:10.1103/PhysRevB.37.3759](https://doi.org/10.1103/PhysRevB.37.3759)
+- H. Eskes, M. B. J. Meinders, and G. A. Sawatzky, "Anomalous transfer of spectral weight in doped strongly correlated systems," *Phys. Rev. Lett.* **67**, 1035–1038 (1991). [doi:10.1103/PhysRevLett.67.1035](https://doi.org/10.1103/PhysRevLett.67.1035)
+- S. R. White, "Density matrix renormalization group algorithms with a single center site," *Phys. Rev. B* **72**, 180403(R) (2005). [doi:10.1103/PhysRevB.72.180403](https://doi.org/10.1103/PhysRevB.72.180403), [arXiv:cond-mat/0508709](https://arxiv.org/abs/cond-mat/0508709)

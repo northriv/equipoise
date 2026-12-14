@@ -40,6 +40,7 @@
 #include "statevector_eigen.hpp"
 #include "symmetry_eigen.hpp"
 #include "thermo_eigen.hpp"
+#include "tj_eigen.hpp"
 #include "versor_eigen.hpp"
 
 // Instantiate kamestm lock-free Node templates in this single translation unit.
@@ -7266,5 +7267,239 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("n_matsubara") = 0,
         py::arg("tau_samples") = 4,
         py::arg("seed") = 42ULL
+    );
+
+    m.def(
+        "apply_tj_hamiltonian_cpp",
+        [](
+            int n_sites,
+            int n_up,
+            int n_down,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& hop_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& hop_amps,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& exch_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& exch_amps,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& dens_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& dens_amps,
+            double alpha_nn,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& three_triples,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& three_amps,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& site_potentials,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& site_hz,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& vec_in
+        ) {
+            if (hop_bonds.ndim() != 2 || hop_bonds.shape(1) != 2 || hop_bonds.shape(0) != hop_amps.size()) {
+                throw std::invalid_argument("hop_bonds/hop_amps shape mismatch.");
+            }
+            if (exch_bonds.ndim() != 2 || exch_bonds.shape(1) != 2 || exch_bonds.shape(0) != exch_amps.size()) {
+                throw std::invalid_argument("exch_bonds/exch_amps shape mismatch.");
+            }
+            if (dens_bonds.ndim() != 2 || dens_bonds.shape(1) != 2 || dens_bonds.shape(0) != dens_amps.size()) {
+                throw std::invalid_argument("dens_bonds/dens_amps shape mismatch.");
+            }
+            if (three_triples.ndim() != 2 || three_triples.shape(1) != 3 || three_triples.shape(0) != three_amps.size()) {
+                throw std::invalid_argument("three_triples/three_amps shape mismatch.");
+            }
+            if (site_potentials.size() != n_sites || site_hz.size() != n_sites) {
+                throw std::invalid_argument("site_potentials/site_hz must have length n_sites.");
+            }
+            equipoise::tj_detail::TJSectorOperatorCpp op(
+                n_sites, n_up, n_down,
+                static_cast<int>(hop_amps.size()), hop_bonds.data(), hop_amps.data(),
+                static_cast<int>(exch_amps.size()), exch_bonds.data(), exch_amps.data(),
+                static_cast<int>(dens_amps.size()), dens_bonds.data(), dens_amps.data(),
+                alpha_nn,
+                static_cast<int>(three_amps.size()), three_triples.data(), three_amps.data(),
+                site_potentials.data(), site_hz.data()
+            );
+            if (vec_in.size() != op.dim) {
+                throw std::invalid_argument("vec_in length does not match t-J sector dimension.");
+            }
+            py::array_t<double> out({static_cast<py::ssize_t>(op.dim)});
+            {
+                py::gil_scoped_release release;
+                op.apply(vec_in.data(), out.mutable_data());
+            }
+            return out;
+        }
+    );
+
+    m.def(
+        "solve_tj_lanczos_ed_cpp",
+        [](
+            int n_sites,
+            int n_up,
+            int n_down,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& hop_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& hop_amps,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& exch_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& exch_amps,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& dens_bonds,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& dens_amps,
+            double alpha_nn,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& three_triples,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& three_amps,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& site_potentials,
+            const py::array_t<double, py::array::c_style | py::array::forcecast>& site_hz,
+            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& pair_bonds,
+            bool compute_gap,
+            int max_iter,
+            double tol,
+            int seed
+        ) {
+            if (hop_bonds.ndim() != 2 || hop_bonds.shape(1) != 2 || hop_bonds.shape(0) != hop_amps.size()) {
+                throw std::invalid_argument("hop_bonds/hop_amps shape mismatch.");
+            }
+            if (exch_bonds.ndim() != 2 || exch_bonds.shape(1) != 2 || exch_bonds.shape(0) != exch_amps.size()) {
+                throw std::invalid_argument("exch_bonds/exch_amps shape mismatch.");
+            }
+            if (dens_bonds.ndim() != 2 || dens_bonds.shape(1) != 2 || dens_bonds.shape(0) != dens_amps.size()) {
+                throw std::invalid_argument("dens_bonds/dens_amps shape mismatch.");
+            }
+            if (three_triples.ndim() != 2 || three_triples.shape(1) != 3 || three_triples.shape(0) != three_amps.size()) {
+                throw std::invalid_argument("three_triples/three_amps shape mismatch.");
+            }
+            if (pair_bonds.ndim() != 2 || pair_bonds.shape(1) != 2) {
+                throw std::invalid_argument("pair_bonds must have shape (N_pair, 2).");
+            }
+            if (site_potentials.size() != n_sites || site_hz.size() != n_sites) {
+                throw std::invalid_argument("site_potentials/site_hz must have length n_sites.");
+            }
+            equipoise::tj_detail::TJLanczosCppOut res;
+            {
+                py::gil_scoped_release release;
+                equipoise::tj_detail::TJSectorOperatorCpp op(
+                    n_sites, n_up, n_down,
+                    static_cast<int>(hop_amps.size()), hop_bonds.data(), hop_amps.data(),
+                    static_cast<int>(exch_amps.size()), exch_bonds.data(), exch_amps.data(),
+                    static_cast<int>(dens_amps.size()), dens_bonds.data(), dens_amps.data(),
+                    alpha_nn,
+                    static_cast<int>(three_amps.size()), three_triples.data(), three_amps.data(),
+                    site_potentials.data(), site_hz.data()
+                );
+                res = equipoise::tj_detail::solve_tj_lanczos_ed_impl(
+                    op, static_cast<int>(pair_bonds.shape(0)), pair_bonds.data(), compute_gap, max_iter, tol, seed
+                );
+            }
+            py::dict d;
+            d["energy"] = res.energy;
+            d["energy_variance"] = res.energy_variance;
+            d["has_intra_gap"] = res.has_intra_gap;
+            d["intra_gap"] = res.intra_gap;
+            d["lanczos_iters"] = res.lanczos_iters;
+            d["site_density"] = res.site_density;
+            d["site_sz"] = res.site_sz;
+            d["spin_zz_matrix"] = res.spin_zz_matrix;
+            d["spin_corr_matrix"] = res.spin_corr_matrix;
+            d["hole_corr_matrix"] = res.hole_corr_matrix;
+            d["one_rdm_up"] = res.one_rdm_up;
+            d["one_rdm_dn"] = res.one_rdm_dn;
+            d["pair_gram_raw"] = res.pair_gram_raw;
+            d["half_cut_entropy"] = res.half_cut_entropy;
+            return d;
+        }
+    );
+
+    m.def(
+        "run_real_fsa_dmrg_cpp",
+        [](
+            const py::sequence& mpo_opt_seq,
+            const py::sequence& mpo_phys_seq,
+            const py::sequence& init_trials_seq,
+            int chi_max,
+            int n_sweeps,
+            double mixer_noise,
+            bool compute_variance,
+            int seed
+        ) {
+            (void)seed;
+            const int ns = static_cast<int>(py::len(mpo_opt_seq));
+            if (ns < 2 || static_cast<int>(py::len(mpo_phys_seq)) != ns) {
+                throw std::invalid_argument("mpo_opt_seq and mpo_phys_seq must have equal length >= 2.");
+            }
+            equipoise::tj_detail::RealFsaMpo mpo_opt;
+            equipoise::tj_detail::RealFsaMpo mpo_phys;
+            mpo_opt.sites.reserve(static_cast<std::size_t>(ns));
+            mpo_phys.sites.reserve(static_cast<std::size_t>(ns));
+            int d_loc = 0;
+            for (int k = 0; k < ns; ++k) {
+                py::array_t<double, py::array::c_style | py::array::forcecast> wo = py::cast<py::array>(mpo_opt_seq[k]);
+                py::array_t<double, py::array::c_style | py::array::forcecast> wp = py::cast<py::array>(mpo_phys_seq[k]);
+                if (wo.ndim() != 4 || wp.ndim() != 4 || wo.shape(1) != wo.shape(2) || wp.shape(1) != wp.shape(2)) {
+                    throw std::invalid_argument("Expected 4D (dim_l, d, d, dim_r) real MPO tensors.");
+                }
+                if (k == 0) d_loc = static_cast<int>(wo.shape(1));
+                mpo_opt.sites.push_back(
+                    equipoise::tj_detail::dense_4d_to_sparse_fsa(
+                        static_cast<int>(wo.shape(0)), d_loc, static_cast<int>(wo.shape(3)), wo.data()
+                    )
+                );
+                mpo_phys.sites.push_back(
+                    equipoise::tj_detail::dense_4d_to_sparse_fsa(
+                        static_cast<int>(wp.shape(0)), d_loc, static_cast<int>(wp.shape(3)), wp.data()
+                    )
+                );
+            }
+
+            std::vector<std::vector<equipoise::tj_detail::RealSiteMps>> init_trials;
+            for (auto tr_item : init_trials_seq) {
+                py::sequence mps_seq = py::cast<py::sequence>(tr_item);
+                if (static_cast<int>(py::len(mps_seq)) != ns) {
+                    throw std::invalid_argument("Initial MPS length must equal MPO num_sites.");
+                }
+                std::vector<equipoise::tj_detail::RealSiteMps> mps_cpp(static_cast<std::size_t>(ns));
+                for (int k = 0; k < ns; ++k) {
+                    py::array_t<double, py::array::c_style | py::array::forcecast> ak = py::cast<py::array>(mps_seq[k]);
+                    if (ak.ndim() != 3 || ak.shape(1) != d_loc) {
+                        throw std::invalid_argument("Initial MPS site tensor must have shape (chi_l, d, chi_r).");
+                    }
+                    const int cl = static_cast<int>(ak.shape(0));
+                    const int cr = static_cast<int>(ak.shape(2));
+                    mps_cpp[static_cast<std::size_t>(k)].assign(static_cast<std::size_t>(d_loc), Eigen::MatrixXd(cl, cr));
+                    for (int il = 0; il < cl; ++il) {
+                        for (int s = 0; s < d_loc; ++s) {
+                            const double* src = ak.data() + (static_cast<std::size_t>(il * d_loc + s) * static_cast<std::size_t>(cr));
+                            for (int ir = 0; ir < cr; ++ir) {
+                                mps_cpp[static_cast<std::size_t>(k)][static_cast<std::size_t>(s)](il, ir) = src[ir];
+                            }
+                        }
+                    }
+                }
+                init_trials.push_back(std::move(mps_cpp));
+            }
+
+            equipoise::tj_detail::RealFsaDmrgCppOut res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::tj_detail::run_real_fsa_dmrg_impl(
+                    mpo_opt, mpo_phys, init_trials, chi_max, n_sweeps, mixer_noise, compute_variance
+                );
+            }
+
+            py::list mps_py;
+            for (int k = 0; k < ns; ++k) {
+                const auto& site_m = res.best_mps[static_cast<std::size_t>(k)];
+                const int cl = static_cast<int>(site_m[0].rows());
+                const int cr = static_cast<int>(site_m[0].cols());
+                py::array_t<double> arr({static_cast<py::ssize_t>(cl), static_cast<py::ssize_t>(d_loc), static_cast<py::ssize_t>(cr)});
+                double* dst_base = arr.mutable_data();
+                for (int il = 0; il < cl; ++il) {
+                    for (int s = 0; s < d_loc; ++s) {
+                        double* dst = dst_base + (static_cast<std::size_t>(il * d_loc + s) * static_cast<std::size_t>(cr));
+                        for (int ir = 0; ir < cr; ++ir) {
+                            dst[ir] = site_m[static_cast<std::size_t>(s)](il, ir);
+                        }
+                    }
+                }
+                mps_py.append(std::move(arr));
+            }
+            py::dict out;
+            out["mps_tensors"] = mps_py;
+            out["energy"] = res.energy;
+            out["energy_variance"] = res.energy_variance;
+            out["sweep_energies"] = res.sweep_energies;
+            out["max_bond_dim_used"] = res.max_bond_dim_used;
+            return out;
+        }
     );
 }

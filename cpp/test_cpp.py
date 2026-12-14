@@ -2477,6 +2477,118 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             else:
                 os.environ["EQUIPOISE_NUM_THREADS"] = prev_thr
 
+    def test_tj_lattice_cpp_parity_thread_invariance_and_4x2x2_bilayer(self) -> None:
+        import os
+        import equipoise as eq
+
+        prev_thr = os.environ.get("EQUIPOISE_NUM_THREADS")
+        try:
+            # 1) Python vs C++20 ED & DMRG parity on doped 2x2x2 bilayer with 3-site correlated hopping
+            bl8 = eq.TJLatticeModel(
+                lx=2,
+                ly=2,
+                n_layers=2,
+                t=1.0,
+                t_perp=0.8,
+                J=0.4,
+                J_perp=0.6,
+                include_three_site=True,
+                U_parent=10.0,
+                n_up=3,
+                n_down=3,
+            )
+            ed_py = bl8.exact_sector_ed(compute_gap=True, compute_spin_gap=True, compute_pairing=True, use_cpp=False)
+            ed_cpp = bl8.exact_sector_ed(compute_gap=True, compute_spin_gap=True, compute_pairing=True, use_cpp=True)
+            self.assertIn("cpp20", ed_cpp["backend_used"])
+            self.assertLess(abs(float(ed_py["energy"]) - float(ed_cpp["energy"])), 1.0e-12)
+            self.assertLess(abs(float(ed_py["spin_gap"]) - float(ed_cpp["spin_gap"])), 1.0e-11)
+            self.assertLess(abs(float(ed_py["pair_interband_BA_conn"]) - float(ed_cpp["pair_interband_BA_conn"])), 1.0e-12)
+
+            dm_cpp = bl8.run_dmrg(chi_max=81, n_sweeps=6, n_trials=1, compute_variance=True, compute_pairing=True, use_cpp=True)
+            self.assertIn("cpp20", dm_cpp["backend_used"])
+            self.assertLess(abs(float(ed_cpp["energy"]) - float(dm_cpp["energy"])), 1.0e-9)
+
+            # 2) Strict 0-ULP thread-count invariance on 3x2x2 bilayer + 3-site term (dim = 16,632)
+            bl12 = eq.TJLatticeModel(
+                lx=3,
+                ly=2,
+                n_layers=2,
+                t=1.0,
+                t_perp=0.8,
+                J=0.4,
+                J_perp=0.6,
+                include_three_site=True,
+                U_parent=10.0,
+                n_up=5,
+                n_down=5,
+            )
+            cargs = bl12._pack_cpp_args()
+            v_in = np.random.default_rng(123).standard_normal(bl12.sector_dimension)
+            os.environ["EQUIPOISE_NUM_THREADS"] = "1"
+            y1 = cpp.apply_tj_hamiltonian_cpp(
+                cargs["n_sites"],
+                bl12.n_up,
+                bl12.n_down,
+                cargs["hop_bonds"],
+                cargs["hop_amps"],
+                cargs["exch_bonds"],
+                cargs["exch_amps"],
+                cargs["dens_bonds"],
+                cargs["dens_amps"],
+                cargs["alpha_nn"],
+                cargs["three_triples"],
+                cargs["three_amps"],
+                cargs["site_potentials"],
+                cargs["site_hz"],
+                v_in,
+            )
+            e1 = bl12.exact_sector_ed(compute_gap=False, compute_spin_gap=False, compute_pairing=True, use_cpp=True)
+            os.environ["EQUIPOISE_NUM_THREADS"] = "4"
+            y4 = cpp.apply_tj_hamiltonian_cpp(
+                cargs["n_sites"],
+                bl12.n_up,
+                bl12.n_down,
+                cargs["hop_bonds"],
+                cargs["hop_amps"],
+                cargs["exch_bonds"],
+                cargs["exch_amps"],
+                cargs["dens_bonds"],
+                cargs["dens_amps"],
+                cargs["alpha_nn"],
+                cargs["three_triples"],
+                cargs["three_amps"],
+                cargs["site_potentials"],
+                cargs["site_hz"],
+                v_in,
+            )
+            e4 = bl12.exact_sector_ed(compute_gap=False, compute_spin_gap=False, compute_pairing=True, use_cpp=True)
+            self.assertEqual(float(np.max(np.abs(y1 - y4))), 0.0)
+            self.assertEqual(float(e1["energy"]), float(e4["energy"]))
+            self.assertEqual(float(e1["pair_interband_BA_conn"]), float(e4["pair_interband_BA_conn"]))
+
+            # 3) Beyond-Hubbard-ED 4x2x2 doped bilayer (N = 16, 2 holes, dim = 411,840 vs Hubbard 1.31e8)
+            bl16 = eq.TJLatticeModel(
+                lx=4,
+                ly=2,
+                n_layers=2,
+                t=1.0,
+                t_perp=0.8,
+                J=0.4,
+                J_perp=0.8,
+                n_up=7,
+                n_down=7,
+            )
+            self.assertEqual(bl16.sector_dimension, 411_840)
+            r16 = bl16.exact_sector_ed(compute_gap=False, compute_spin_gap=False, compute_pairing=True, use_cpp=True)
+            self.assertLess(float(r16["energy_variance"]), 1.0e-18)
+            self.assertLess(float(r16["pair_interband_BA_conn"]), -0.05)
+            self.assertEqual(float(r16["double_occupancy_mean"]), 0.0)
+        finally:
+            if prev_thr is None:
+                os.environ.pop("EQUIPOISE_NUM_THREADS", None)
+            else:
+                os.environ["EQUIPOISE_NUM_THREADS"] = prev_thr
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

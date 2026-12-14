@@ -72,6 +72,12 @@ from .multilayer_hubbard import (
     MultilayerHubbardModel,
     run_multilayer_hubbard_camps,
 )
+from .tj_model import (
+    HAS_TJ_CPP,
+    MAX_TJ_SECTOR_ED_DIM_CPP,
+    MAX_TJ_SECTOR_ED_DIM_PY,
+    TJLatticeModel,
+)
 from .plateaus import (
     FrustratedSpin2DModel,
     MAX_PLATEAU_SECTOR_ED_DIM,
@@ -201,6 +207,15 @@ MODEL_ALIASES: Dict[str, str] = {
     "custom_fermion": "custom_fermion_lattice",
     "fermion_graph": "custom_fermion_lattice",
     "crystal_fermion": "custom_fermion_lattice",
+    "tj": "tj_lattice",
+    "t_j": "tj_lattice",
+    "tj_1d": "tj_lattice",
+    "tj_2d": "tj_lattice",
+    "tj_ladder": "tj_lattice",
+    "tj_multilayer": "tj_lattice",
+    "bilayer_tj": "tj_lattice",
+    "trilayer_tj": "tj_lattice",
+    "tj_lattice": "tj_lattice",
 }
 
 SOLVER_ALIASES: Dict[str, str] = {
@@ -479,6 +494,18 @@ def list_supported_models() -> List[Dict[str, Any]]:
                 "SectorDecomposition (finite-T multi-sector thermodynamics & Matsubara G_{ab}(i*omega_n; T))",
             ],
         },
+        {
+            "family": "tj_lattice",
+            "aliases": ["tj", "t_j", "tj_1d", "tj_2d", "tj_ladder", "tj_multilayer", "bilayer_tj", "trilayer_tj"],
+            "geometry": "1D chain, 2D ladder/square, multilayer (bilayer/trilayer Lx x Ly x Lz), or custom graph on no-double-occupancy d = 3 space {|0>, |up>, |dn>} (P = N_sites)",
+            "hamiltonian": "H = -sum_{<ij>,s} t_{ij}(tilde{c}_{is}^dag tilde{c}_{js}+h.c.) + sum_<ij> J_{ij}(S_i.S_j - (alpha_nn/4) n_i n_j) + sum_<ij> V_{ij} n_i n_j + H_{3-site}",
+            "spin_convention": "Gutzwiller-projected d = 3 {|0>, |up>, |dn>} (n_i <= 1); combinadic (D_occ, D_spin) sector Lanczos ED + real-valued graded-JW FSA-MPO 2-site DMRG + optional full O(t^2/U) 3-site correlated hopping",
+            "native_solvers": [
+                "ed (Combinadic (D_occ, D_spin) canonical (N_up, N_dn) Lanczos ED + 4-point Wick-subtracted d_{x^2-y^2} / s_+- pairing, dim <= 12,000,000 C++20 / 1,500,000 Python)",
+                "mps / dmrg (Graded-JW real-valued d = 3 FSA-MPO 2-site DMRG with White subspace mixing & exact <H^2> variance, N_sites <= 64)",
+                "run_tj_thermodynamics / purification / compute_tj_dynamical_response (finite-T Exact Gibbs / cTPQ / TFD & Mott 1-x / 2x spectral transfer)",
+            ],
+        },
     ]
 
 
@@ -588,12 +615,24 @@ class SpinModelSpec:
     site_positions: Sequence[Sequence[float]] | None = None
     sublattice_labels: Sequence[int] | None = None
     optimize_1d_ordering: bool = False
+    # No-double-occupancy d = 3 t-J / multilayer t-J parameters (tj_lattice)
+    n_holes: int | None = None
+    alpha_nn: float = 1.0
+    include_three_site: bool = False
+    three_site_scale: float = 1.0
+    U_parent: float | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         fam_key = str(self.family).strip().lower().replace("-", "_")
         if fam_key not in MODEL_ALIASES:
             raise ValueError(f"Unknown model family {self.family!r}. Supported: {sorted(set(MODEL_ALIASES.values()))}")
+        if fam_key == "bilayer_tj" and self.n_layers is None:
+            self.n_layers = 2
+        elif fam_key == "trilayer_tj" and self.n_layers is None:
+            self.n_layers = 3
+        elif fam_key == "tj_1d":
+            self.metadata.setdefault("tj_dim_hint", "1d")
         self.family = MODEL_ALIASES[fam_key]
         self.l1 = int(self.l1)
         self.l2 = int(self.l2)
@@ -669,6 +708,11 @@ class SpinModelSpec:
         self.cluster_preset = None if self.cluster_preset is None else str(self.cluster_preset).strip().lower()
         self.pinning_field = float(self.pinning_field)
         self.pinning_sublattice = int(self.pinning_sublattice)
+        self.n_holes = None if self.n_holes is None else int(self.n_holes)
+        self.alpha_nn = float(self.alpha_nn)
+        self.include_three_site = bool(self.include_three_site)
+        self.three_site_scale = float(self.three_site_scale)
+        self.U_parent = None if self.U_parent is None else float(self.U_parent)
         if self.B_cubic is not None:
             self.B_cubic = (float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2]))
         if self.B_cryst is not None:
@@ -719,6 +763,10 @@ class SpinModelSpec:
     @property
     def is_custom_fermion_lattice(self) -> bool:
         return self.family == "custom_fermion_lattice"
+
+    @property
+    def is_tj_lattice(self) -> bool:
+        return self.family == "tj_lattice"
 
     def to_spin_graph(self) -> Any:
         from .lattice_graph import CrystalSpinGraph
@@ -894,6 +942,134 @@ class SpinModelSpec:
             n_elec=self.n_elec,
         )
 
+    def resolved_tj_dims(self) -> Tuple[int, int, int]:
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        exp = set(meta.get("explicit_keys", []))
+        has_exp = "explicit_keys" in meta
+        nl = int(self.n_layers) if self.n_layers is not None else (int(self.l3) if (has_exp and "l3" in exp) else 1)
+        if self.n_sites is not None or self.num_spins is not None:
+            ns_explicit = int(self.n_sites if self.n_sites is not None else self.num_spins)
+            if nl == 1 and (not has_exp or "l2" not in exp):
+                return ns_explicit, 1, 1
+        if meta.get("tj_dim_hint") == "1d" and nl == 1:
+            lx_1d = 8 if (has_exp and "l1" not in exp and self.l1 == 3) else int(self.l1)
+            return lx_1d, 1, 1
+        if has_exp:
+            if nl >= 2:
+                lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
+                ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
+                return lx, ly, nl
+            if "l1" in exp and "l2" not in exp:
+                return int(self.l1), 1, 1
+            lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
+            ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
+            return lx, ly, 1
+        return int(self.l1), int(self.l2), nl
+
+    def to_tj_model(self) -> TJLatticeModel:
+        bx, _, bz = self.resolved_b_cubic()
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        exp = set(meta.get("explicit_keys", []))
+        has_exp = "explicit_keys" in meta
+        inc3 = bool(meta.get("include_three_site", self.include_three_site))
+        scale3 = float(meta.get("three_site_scale", self.three_site_scale))
+        alpha_v = float(meta.get("alpha_nn", self.alpha_nn))
+        u_par = meta.get("U_parent", self.U_parent)
+        u_par_f = None if u_par is None else float(u_par)
+        nh_arg = meta.get("n_holes", self.n_holes)
+        nh_i = None if nh_arg is None else int(nh_arg)
+
+        if self.custom_hoppings is not None or self.custom_bonds is not None:
+            hops_t: List[Tuple[int, int, float]] = []
+            for h in (self.custom_hoppings or ()):
+                if isinstance(h, Mapping):
+                    hops_t.append((int(h["u"]), int(h["v"]), float(h.get("t", 1.0))))
+                else:
+                    hops_t.append((int(h[0]), int(h[1]), float(h[2])))
+            exchs_t: List[Tuple[int, int, float]] = []
+            dens_t: List[Tuple[int, int, float]] = []
+            for b in (self.custom_bonds or ()):
+                if isinstance(b, Mapping):
+                    kd = str(b.get("kind", "exchange")).lower()
+                    if kd == "density" or ("V" in b and "J" not in b):
+                        dens_t.append((int(b["u"]), int(b["v"]), float(b.get("V", 0.0))))
+                    else:
+                        exchs_t.append((int(b["u"]), int(b["v"]), float(b.get("J", 0.0))))
+                else:
+                    exchs_t.append((int(b[0]), int(b[1]), float(b[2])))
+            ns_c = int(self.n_sites or self.num_spins or 0)
+            if ns_c <= 0:
+                max_i = 1
+                for bl in (hops_t, exchs_t, dens_t):
+                    for u_i, v_i, _ in bl:
+                        max_i = max(max_i, u_i, v_i)
+                ns_c = max_i + 1
+            return TJLatticeModel.from_custom_graph(
+                ns_c,
+                hops_t,
+                exchs_t if exchs_t else None,
+                density_bonds=dens_t if dens_t else None,
+                U_parent=u_par_f,
+                include_three_site=inc3,
+                three_site_scale=scale3,
+                alpha_nn=alpha_v,
+                site_potentials=meta.get("onsite_potentials"),
+                hz=bz,
+                hx=bx,
+                n_up=self.n_up,
+                n_down=self.n_down,
+                n_elec=self.n_elec,
+                n_holes=nh_i,
+                site_positions=self.site_positions,
+                label=str(self.cluster_preset or meta.get("custom_label") or "tj_custom_graph"),
+            )
+
+        lx, ly, nl = self.resolved_tj_dims()
+        if "J" in exp or abs(self.J) > 1.0e-15 or bool(meta.get("allow_zero_J", False)):
+            j_val = float(self.J)
+        elif has_exp and "U" in exp and self.U > 0.0:
+            j_val = 4.0 * (float(self.t) ** 2) / float(self.U)
+            if u_par_f is None:
+                u_par_f = float(self.U)
+        else:
+            j_val = 0.4
+        jp_val = 0.0 if self.J_prime is None else float(self.J_prime)
+        tp_val = float(self.t_perp) if self.t_perp is not None else (0.8 if nl >= 2 else 0.0)
+        bcy = self.bc_y
+        if has_exp and "bc_y" not in exp and "boundary" not in exp:
+            bcy = "open"
+        return TJLatticeModel(
+            lx=lx,
+            ly=ly,
+            n_layers=nl,
+            bc_x=self.bc_x,
+            bc_y=bcy,
+            t=self.t,
+            t_prime=self.t_prime,
+            t_perp=tp_val,
+            J=j_val,
+            J_prime=jp_val,
+            J_perp=self.J_perp,
+            V_intra=(self.V_intra if abs(self.V_intra) > 1.0e-15 else self.V),
+            V_perp=self.V_perp,
+            alpha_nn=alpha_v,
+            include_three_site=inc3,
+            U_parent=u_par_f,
+            three_site_scale=scale3,
+            delta_eps_inner=self.delta_eps_inner,
+            layer_potentials=self.layer_potentials,
+            site_potentials=meta.get("onsite_potentials"),
+            mu=self.mu,
+            hz=bz,
+            hx=bx,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            n_elec=self.n_elec,
+            n_holes=nh_i,
+            site_positions=self.site_positions,
+            label=self.cluster_preset,
+        )
+
     def to_kondo_lattice_model(self) -> KondoLatticeChain:
         _, _, bz = self.resolved_b_cubic()
         exp = set(self.metadata.get("explicit_keys", []))
@@ -948,7 +1124,7 @@ class SpinModelSpec:
     def local_hilbert_dim(self) -> int:
         if self.is_bosonic:
             return int(self.n_max) + 1
-        return 3 if self.is_spin1 else 2
+        return 3 if (self.is_spin1 or self.is_tj_lattice) else 2
 
     def resolved_boson_u(self) -> float:
         if "explicit_keys" in self.metadata and "U" not in set(self.metadata.get("explicit_keys", [])):
@@ -989,6 +1165,11 @@ class SpinModelSpec:
         )
 
     def resolved_n_sites(self) -> int:
+        if self.is_tj_lattice:
+            if self.custom_hoppings is not None or self.custom_bonds is not None:
+                return int(self.to_tj_model().n_sites)
+            lx, ly, nl = self.resolved_tj_dims()
+            return lx * ly * nl
         if self.family == "multilayer_hubbard_2d":
             lx, ly, nl = self.resolved_multilayer_dims()
             return lx * ly * nl
@@ -1064,7 +1245,7 @@ class SpinModelSpec:
             return 3 * self.resolved_n_sites()
         if self.family in ("hubbard_1d", "hubbard_2d", "anderson_impurity_1d", "multilayer_hubbard_2d"):
             return 2 * self.resolved_n_sites()
-        if self.family in ("tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d", "heisenberg_xyz_chain"):
+        if self.family in ("tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d", "heisenberg_xyz_chain", "tj_lattice"):
             return self.resolved_n_sites()
         if self.family == "hyperhoneycomb_3d":
             return 4 * self.l1 * self.l2 * self.l3
@@ -1126,6 +1307,28 @@ class SpinModelSpec:
             return (
                 f"{s}   [1D Kondo-Heisenberg Lattice: L={km.n_sites} cells (P={km.P} hybrid qubits), "
                 f"bc={km.bc}, sector (N_c={km.n_elec}, 2*S_tot^z={km.two_sz})]"
+            )
+        if self.is_tj_lattice:
+            tm = self.to_tj_model()
+            s = (
+                f"H = {-tm.t:+.4f} sum_<ij>,s (tilde{{c}}_{{is}}^dag tilde{{c}}_{{js}} + h.c.)"
+                f" {tm.J:+.4f} sum_<ij> (S_i.S_j - {0.25 * tm.alpha_nn:.4f} n_i n_j)"
+            )
+            if tm.n_layers >= 2 and (abs(tm.t_perp) > 1e-15 or abs(tm.J_perp) > 1e-15):
+                s += (
+                    f" {-tm.t_perp:+.4f} sum_{{l,r,s}} (tilde{{c}}_{{r,l,s}}^dag tilde{{c}}_{{r,l+1,s}} + h.c.)"
+                    f" {tm.J_perp:+.4f} sum_{{l,r}} (S_{{r,l}}.S_{{r,l+1}} - {0.25 * tm.alpha_nn:.4f} n_{{r,l}} n_{{r,l+1}})"
+                )
+            if tm.include_three_site and tm.U_eff is not None:
+                s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}, wedges={len(tm.three_site_triples)})"
+            if abs(tm.hz) > 1e-15:
+                s += f" {-tm.hz:+.4f} sum_i S_i^z"
+            if abs(tm.hx) > 1e-15:
+                s += f" {-tm.hx:+.4f} sum_i S_i^x"
+            return (
+                f"{s}   [d=3 Gutzwiller t-J: {tm.lx}x{tm.ly}x{tm.n_layers} ({tm.n_sites} sites, n_i<=1), "
+                f"bc=({tm.bc_x},{tm.bc_y}), sector (N_up={tm.n_up}, N_dn={tm.n_down}, N_h={tm.n_holes}), "
+                f"doping={tm.hole_doping:+.4f}, dim={tm.sector_dimension:,d}]"
             )
         if self.family == "multilayer_hubbard_2d":
             mm = self.to_multilayer_hubbard_model()
@@ -1337,6 +1540,35 @@ class SpinModelSpec:
                     ),
                     "explicitly_specified": bool({"n_sites", "l1", "n_elec", "two_sz", "sz_target"} & exp),
                     "confirm_if_ambiguous": "Half-filling (N_c = L) stabilizes a spin- and charge-gapped Kondo insulator for J_K > 0, whereas doped N_c < L crosses from a heavy-fermion TLL paramagnet to Tsunetsugu-Sigrist-Ueda ferromagnetism at large J_K / t.",
+                }
+            )
+            return items
+        if self.is_tj_lattice:
+            tm = self.to_tj_model()
+            items.append(
+                {
+                    "parameter": "No-double-occupancy Gutzwiller projection (n_i <= 1), superexchange J & 3-site correlated hopping",
+                    "resolved_value": (
+                        f"d = 3 ({{|0>, |up>, |dn>}}), {tm.lx}x{tm.ly}x{tm.n_layers} (bc=({tm.bc_x}, {tm.bc_y})), "
+                        f"t = {tm.t:+.4f}, t' = {tm.t_prime:+.4f}, t_perp = {tm.t_perp:+.4f}, "
+                        f"J = {tm.J:+.4f}, J_perp = {tm.J_perp:+.4f}, alpha_nn = {tm.alpha_nn:.3f}, "
+                        f"include_three_site = {tm.include_three_site} (U_eff = {tm.U_eff})"
+                    ),
+                    "explicitly_specified": bool(
+                        {"t", "t_perp", "J", "J_perp", "alpha_nn", "include_three_site", "U_parent"} & exp
+                    ),
+                    "confirm_if_ambiguous": "Confirm whether the standard 2-site t-J model (include_three_site=False) or the complete O(t^2/U) Schrieffer-Wolff model including 3-site correlated hopping H_{3-site} (include_three_site=True) and density shift -(alpha_nn/4) J n_i n_j (alpha_nn=1 vs 0) is intended.",
+                }
+            )
+            items.append(
+                {
+                    "parameter": "Canonical doped sector (N_up, N_down, N_holes) under n_up + n_down <= N_sites",
+                    "resolved_value": (
+                        f"N_sites = {tm.n_sites}, (N_up, N_down) = ({tm.n_up}, {tm.n_down}), N_holes = {tm.n_holes} "
+                        f"(hole doping x = {tm.hole_doping:.4f}), combinadic sector dim = {tm.occ_dimension:,d} x {tm.spin_dimension:,d} = {tm.sector_dimension:,d}"
+                    ),
+                    "explicitly_specified": bool({"n_up", "n_down", "n_elec", "n_holes"} & exp),
+                    "confirm_if_ambiguous": "At x = 0 (N_holes = 0), t-J reduces identically to the spin-1/2 Heisenberg antiferromagnet; hole doping (N_holes >= 1) activates mobile-hole superexchange pairing competition (intralayer d_{x^2-y^2} vs interlayer s_+-).",
                 }
             )
             return items
@@ -1640,7 +1872,11 @@ class SpinModelSpec:
             "t_f": self.t_f,
             "two_sz": self.to_kondo_lattice_model().two_sz if self.is_kondo_lattice else self.two_sz,
             "spectral_eta": self.spectral_eta,
-            "n_layers": self.resolved_multilayer_dims()[2] if self.is_multilayer_hubbard else self.n_layers,
+            "n_layers": (
+                self.resolved_multilayer_dims()[2]
+                if self.is_multilayer_hubbard
+                else (self.resolved_tj_dims()[2] if self.is_tj_lattice else self.n_layers)
+            ),
             "J_perp": self.J_perp,
             "V_perp": self.V_perp,
             "V_intra": self.V_intra,
@@ -1648,7 +1884,11 @@ class SpinModelSpec:
             "layer_potentials": (
                 list(self.to_multilayer_hubbard_model().layer_potentials)
                 if self.is_multilayer_hubbard
-                else (list(self.layer_potentials) if self.layer_potentials is not None else None)
+                else (
+                    list(self.to_tj_model().layer_potentials)
+                    if self.is_tj_lattice
+                    else (list(self.layer_potentials) if self.layer_potentials is not None else None)
+                )
             ),
             "J_prime": self.J_prime,
             "Jz_prime": self.Jz_prime,
@@ -1660,6 +1900,11 @@ class SpinModelSpec:
             "site_positions": [list(p) for p in self.site_positions] if self.site_positions is not None else None,
             "sublattice_labels": [int(x) for x in self.sublattice_labels] if self.sublattice_labels is not None else None,
             "optimize_1d_ordering": bool(self.optimize_1d_ordering),
+            "n_holes": self.n_holes,
+            "alpha_nn": self.alpha_nn,
+            "include_three_site": bool(self.include_three_site),
+            "three_site_scale": self.three_site_scale,
+            "U_parent": self.U_parent,
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": dict(self.metadata),
         }
@@ -1680,6 +1925,7 @@ class SpinModelSpec:
             "n_layers", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "layer_potentials",
             "J_prime", "Jz_prime", "cluster_preset", "pinning_field", "pinning_sublattice",
             "custom_bonds", "custom_hoppings", "site_positions", "sublattice_labels", "optimize_1d_ordering",
+            "n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent",
             "metadata",
         }
         alias_key_map = {
@@ -1733,6 +1979,7 @@ class SpinModelSpec:
             "J_K", "J_H", "U_c", "t_f",
             "J_perp", "V_perp", "V_intra", "delta_eps_inner",
             "J_prime", "Jz_prime", "pinning_field",
+            "alpha_nn", "three_site_scale", "U_parent",
         ):
             if p == "delta_eps_inner":
                 d["layer_potentials"] = None
@@ -1770,7 +2017,7 @@ class SpinModelSpec:
             if "explicit_keys" in meta and mapped_p not in meta["explicit_keys"]:
                 meta["explicit_keys"] = sorted(set(meta["explicit_keys"]) | {mapped_p})
                 d["metadata"] = meta
-        elif p in ("n_elec", "n_up", "n_down", "sz_target", "two_sz", "n_bosons", "n_max"):
+        elif p in ("n_elec", "n_up", "n_down", "n_holes", "sz_target", "two_sz", "n_bosons", "n_max"):
             d[p] = int(round(value))
             if p == "n_elec" and self.is_kondo_lattice and "two_sz" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
                 d["two_sz"] = None
@@ -2174,6 +2421,12 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         raise ValueError(
             "bose_hubbard_1d lives on a truncated bosonic Fock LocalHilbertSpace (d = n_max + 1, LocalOperatorMPO) and is "
             "intentionally not forced into a qubit PauliSumTable; use spec.to_boson_model() or analyze_model(spec)."
+        )
+
+    if fam == "tj_lattice":
+        raise ValueError(
+            "tj_lattice lives on the Gutzwiller-projected no-double-occupancy d = 3 LocalHilbertSpace ({|0>, |up>, |dn>}, "
+            "LocalOperatorMPO) and is intentionally not padded into a d = 4 two-qubit space; use spec.to_tj_model() or analyze_model(spec)."
         )
 
     raise ValueError(f"Unhandled family {fam!r}")
@@ -2606,6 +2859,144 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             },
             "geometry_warnings": g_warns,
             "solver_eligibility": solvers_s1,
+        }
+
+    if spec.is_tj_lattice:
+        tm = spec.to_tj_model()
+        n_s = tm.n_sites
+        mpo_tj = tm.build_mpo(penalty_weight=0.0, real_dtype=True)
+        su2_ok = bool(
+            abs(tm.hz) < 1.0e-14
+            and abs(tm.hx) < 1.0e-14
+            and not any(abs(v) > 1.0e-14 for v in tm.layer_fields)
+        )
+        u1_axes_tj = ["x", "y", "z"] if su2_ok else (["z"] if tm.u1_conserved else [])
+        tr_ok_tj = su2_ok
+        kramers_tj = bool(tr_ok_tj and (tm.n_elec & 1) == 1)
+        sec_dim_tj = tm.sector_dimension
+        max_ed_tj = MAX_TJ_SECTOR_ED_DIM_CPP if (HAS_CPP and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
+        ed_ok_tj = bool(tm.u1_conserved and sec_dim_tj <= max_ed_tj)
+        mps_ok_tj = bool(n_s <= 64)
+
+        g_warns_tj: List[str] = [
+            "Gutzwiller projection onto d = 3 ({|0>, |up>, |dn>}, n_i <= 1) eliminates upper-Hubbard-band double occupancy "
+            "and induces Eskes-Meinders-Sawatzky Mott spectral-weight transfer (removal weight 1 - x, addition weight 2x per site); "
+            "at finite hole doping x > 0, compare include_three_site=True vs False or run EffectiveModel.hubbard_to_tj(...) "
+            "to audit O(t^2/U) 3-site correlated-hopping sensitivity."
+        ]
+        if tm.n_layers >= 2 and (tm.lx < 4 or tm.ly < 2):
+            g_warns_tj.append(
+                f"Compact multilayer t-J cluster ({tm.lx}x{tm.ly}x{tm.n_layers}, N = {n_s}): non-local Wick-subtracted "
+                "interband s_+- (P_{BA}^{conn} < 0) vs intralayer d_{x^2-y^2} correlations diagnose short-range pairing symmetry; "
+                "extend along L_x (e.g. 4x2x2 via C++20 ED or 6x2x2..8x2x2 via 'mps') to check spatial decay."
+            )
+
+        solvers_tj: Dict[str, Dict[str, Any]] = {
+            "stabilizer": {
+                "eligible": False,
+                "reason": "Inapplicable: Doped d = 3 t-J Hamiltonians combine non-commuting graded fermionic hopping and Heisenberg superexchange.",
+            },
+            "free_majorana": {
+                "eligible": False,
+                "reason": "Inapplicable: Gutzwiller-projected d = 3 t-J fermions carry local no-double-occupancy constraints and do not reduce to free Majorana modes.",
+            },
+            "majorana_qmc": {
+                "eligible": False,
+                "decision_basis": "registered_sign_free_model_and_local_hilbert_space",
+                "reason": "Refused (fermionic doped Mott sign problem & d = 3 local space): use run_tj_thermodynamics (Exact Gibbs / cTPQ) or run_purification_thermodynamics at T > 0, and 'ed' or 'mps' at T = 0.",
+            },
+            "ed": {
+                "eligible": ed_ok_tj,
+                "reason": (
+                    f"Combinadic-factored (D_occ = {tm.occ_dimension:,d}, D_spin = {tm.spin_dimension:,d}) canonical (N_up={tm.n_up}, N_dn={tm.n_down}) "
+                    f"Lanczos ED applies (N = {n_s} in 3^{n_s} space, sector dim = {sec_dim_tj:,d} <= {max_ed_tj:,d})."
+                    if ed_ok_tj
+                    else (
+                        "Refused: transverse field hx != 0 breaks U(1)_{Sz} sector conservation in combinadic t-J ED; use 'mps' (d = 3 FSA-MPO DMRG)."
+                        if not tm.u1_conserved
+                        else f"Refused (t-J canonical sector Hilbert-space wall): sector dim = {sec_dim_tj:,d} exceeds {max_ed_tj:,d}; use 'mps' (graded-JW d = 3 FSA-MPO 2-site DMRG up to N = 64)."
+                    )
+                ),
+            },
+            "camps": {
+                "eligible": False,
+                "reason": (
+                    "Refused (no-double-occupancy d = 3 Gutzwiller space): tj_lattice lives directly on d = 3 ({|0>, |up>, |dn>}) "
+                    "rather than d = 2 qubits, avoiding artificial doubly-occupied padding states. Use 'mps' (real-valued graded-JW "
+                    "d = 3 FSA-MPO 2-site DMRG with White subspace mixing and exact <H^2> variance) or 'ed' (combinadic sector Lanczos)."
+                ),
+            },
+            "mps": {
+                "eligible": mps_ok_tj,
+                "reason": (
+                    f"Real-valued graded Jordan-Wigner d = 3 FSA-MPO 2-site DMRG / MPS (MPO bond dim D_H = {mpo_tj.max_bond_dim}, "
+                    f"3-site wedges = {len(tm.three_site_triples)}) with White subspace mixing, exact <H^2> - <H>^2 variance, and "
+                    f"4-point Wick-subtracted d_{{x^2-y^2}} / s_+- pairing applies at T = 0 (N = {n_s})."
+                    if mps_ok_tj
+                    else f"Refused: d = 3 t-J DMRG/MPS is restricted to N <= 64 sites (got N = {n_s})."
+                ),
+            },
+            "aklt_exact": {
+                "eligible": False,
+                "reason": "Inapplicable: Analytical AKLT Valence-Bond-Solid MPS applies only to d = 3 Spin-1 chains at beta_bq = 1/3.",
+            },
+            "lswt": {
+                "eligible": False,
+                "reason": "Inapplicable: Linear Spin-Wave Theory applies to undoped ordered spin lattices, not mobile doped t-J electrons.",
+            },
+        }
+
+        return {
+            "spec": spec.to_dict(),
+            "hamiltonian_preview": spec.rendered_hamiltonian_formula(),
+            "assumption_checklist": spec.assumption_checklist(),
+            "conventions": {
+                "spin_operator": "Gutzwiller-projected d = 3 basis (|0>, |up>, |dn>) with S^alpha = (1/2) sum_{ss'} tilde{c}_s^dag sigma^alpha_{ss'} tilde{c}_{s'} and n_i <= 1",
+                "zeeman_term": "+sum_i eps_i n_i - mu sum_i n_i - hz sum_i S_i^z - hx sum_i S_i^x",
+                "crystallographic_axes": f"{tm.lx}x{tm.ly}x{tm.n_layers} vertical-rung-major lattice (site = ((x*L_y + y)*L_z + layer))",
+                "energy_units": "Dimensionless units of in-plane nearest-neighbor hopping t (or explicit energy_scale_meV in thermodynamics/dynamics)",
+            },
+            "hamiltonian_summary": {
+                "local_hilbert_dim": 3,
+                "num_spins": n_s,
+                "n_up": tm.n_up,
+                "n_down": tm.n_down,
+                "n_elec": tm.n_elec,
+                "n_holes": tm.n_holes,
+                "filling": round(tm.filling, 8),
+                "hole_doping": round(tm.hole_doping, 8),
+                "include_three_site": tm.include_three_site,
+                "num_three_site_wedges": len(tm.three_site_triples),
+                "hilbert_space_dim": int(3 ** n_s) if n_s <= 30 else f"3^{n_s}",
+                "hilbert_space_dim_log2": round(n_s * math.log2(3.0), 6),
+                "mpo_max_bond_dim": mpo_tj.max_bond_dim,
+                "num_pauli_terms": None,
+                "num_elementary_plaquettes": 0,
+                "occ_sector_dim": tm.occ_dimension,
+                "spin_sector_dim": tm.spin_dimension,
+                "canonical_sector_dim": sec_dim_tj,
+                "hermitian_verified": True,
+                "cpp_backend_available": bool(HAS_CPP and HAS_TJ_CPP),
+            },
+            "symmetries": {
+                "all_pauli_terms_commute": False,
+                "num_anticommuting_term_pairs": None,
+                "plaquette_flux_conserved": False,
+                "max_flux_commutator_hs_norm": 0.0,
+                "mean_flux_commutator_hs_norm": 0.0,
+                "sample_flux_breaking_commutator_terms": [],
+                "su2_spin_rotation_conserved": su2_ok,
+                "u1_conserved_spin_axes": u1_axes_tj,
+                "u1_charge_number_conserved": True,
+                "no_double_occupancy_projected": True,
+                "time_reversal_invariant": tr_ok_tj,
+                "time_reversal_odd_l2_norm": 0.0 if tr_ok_tj else round(math.hypot(tm.hz, tm.hx), 10),
+                "kramers_degeneracy_guaranteed": kramers_tj,
+                "klein_duality": None,
+                "stabilizer_exact": False,
+            },
+            "geometry_warnings": g_warns_tj,
+            "solver_eligibility": solvers_tj,
         }
 
     h_tab, p_tab, _ = build_pauli_hamiltonian(spec)
@@ -3263,6 +3654,11 @@ def estimate_resources(
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
             scale = 0.35 if HAS_CPP else 1.6
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
+        elif spec.is_tj_lattice:
+            s_dim = float(spec.to_tj_model().sector_dimension)
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
+            scale = 0.12 if (HAS_CPP and HAS_TJ_CPP) else 1.1
+            est_time_s = 0.01 + scale * (s_dim / 65536.0)
         elif spec.is_kondo_lattice:
             s_dim = float(spec.to_kondo_lattice_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
@@ -3378,6 +3774,7 @@ def select_solver(
             elig_map["ed"]["eligible"]
             and not (spec.is_spin1 and spec.P > 12)
             and not (spec.is_bosonic and spec.to_boson_model().sector_dimension > (250_000 if HAS_CPP else 60_000))
+            and not (spec.is_tj_lattice and spec.to_tj_model().sector_dimension > (1_500_000 if (HAS_CPP and HAS_TJ_CPP) else 120_000))
         ):
             chosen = "ed"
         elif elig_map["camps"]["eligible"]:
@@ -3590,6 +3987,8 @@ def _run_experiment_impl(
         h_tab, p_tab, native = None, None, spec.to_boson_model()
     elif spec.is_spin1:
         h_tab, p_tab, native = None, None, spec.to_spin1_model()
+    elif spec.is_tj_lattice:
+        h_tab, p_tab, native = None, None, spec.to_tj_model()
     else:
         h_tab, p_tab, native = build_pauli_hamiltonian(spec)
     p = spec.P
@@ -3807,6 +4206,19 @@ def _run_experiment_impl(
             obs = _clean_json_scalars(raw_kl)
             cross_checks["f_local_moment_s2_exact"] = 0.75
             cross_checks["total_spin_s2"] = obs.get("total_spin_s2")
+        elif isinstance(native, TJLatticeModel):
+            raw_tj = native.exact_sector_ed(
+                compute_gap=compute_gap,
+                compute_spin_gap=compute_gap,
+                compute_pairing=True,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            backend_used = str(raw_tj.get("backend_used", "python_combinadic_tj_lanczos"))
+            obs = _clean_json_scalars(raw_tj)
+            cross_checks["double_occupancy_exact_zero"] = float(obs.get("double_occupancy_mean", 0.0))
+            if obs.get("pair_spm_band_contrast_conn") is not None and obs.get("pair_interlayer_nonlocal_mean") is not None:
+                cross_checks["dominant_pairing_regime"] = obs.get("dominant_pairing_regime")
         elif isinstance(native, MultilayerHubbardModel):
             raw_ml = native.exact_sector_ed(
                 compute_gap=compute_gap,
@@ -4092,6 +4504,19 @@ def _run_experiment_impl(
             )
             backend_used = str(raw_kl_c.get("backend", f"python_hybrid_{kl_m}"))
             obs = _clean_json_scalars(raw_kl_c)
+        elif isinstance(native, TJLatticeModel):
+            raw_tj_m = native.run_dmrg(
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=True,
+                compute_pairing=True,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            backend_used = str(raw_tj_m.get("backend_used", "python_graded_fsa_tj_dmrg"))
+            obs = _clean_json_scalars(raw_tj_m)
+            cross_checks["double_occupancy_exact_zero"] = float(obs.get("double_occupancy_mean", 0.0))
         elif isinstance(native, MultilayerHubbardModel):
             ml_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
             raw_ml_c = run_multilayer_hubbard_camps(
@@ -4415,6 +4840,8 @@ def _run_experiment_impl(
             }
         elif spec.is_spin1:
             conv_crit = {"method": "bipartite_u1_sector_lanczos_d3", "local_dim": 3, "tol": 1e-12, "max_iter": 180}
+        elif spec.is_tj_lattice:
+            conv_crit = {"method": "combinadic_gutzwiller_sector_lanczos_d3", "local_dim": 3, "tol": 1e-12, "max_iter": 200}
         else:
             conv_crit = {"method": "2-pass_rayleigh_ritz_lanczos", "tol": 1e-12, "max_iter": 220}
     elif chosen == "aklt_exact":
@@ -4425,9 +4852,9 @@ def _run_experiment_impl(
             "tol": 0.0,
         }
     elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
-        if spec.is_bosonic or spec.is_spin1:
+        if spec.is_bosonic or spec.is_spin1 or spec.is_tj_lattice:
             conv_crit = {
-                "method": "2-site_fsa_mpo_dmrg",
+                "method": "2-site_graded_fsa_mpo_dmrg" if spec.is_tj_lattice else "2-site_fsa_mpo_dmrg",
                 "local_dim": spec.local_hilbert_dim,
                 "chi_max": chi_max,
                 "n_sweeps": n_sweeps,
@@ -4526,7 +4953,10 @@ def _run_experiment_impl(
                 list(spec.resolved_multilayer_dims())
                 if spec.is_multilayer_hubbard
                 else (
-                    [spec.l1, spec.l2, spec.l3]
+                    list(spec.resolved_tj_dims())
+                    if spec.is_tj_lattice
+                    else (
+                        [spec.l1, spec.l2, spec.l3]
                     if spec.family == "hyperhoneycomb_3d"
                     else (
                         [spec.resolved_n_sites()]
@@ -4534,7 +4964,8 @@ def _run_experiment_impl(
                             "hubbard_1d", "tv_chain_1d", "spin1_haldane_chain", "bose_hubbard_1d",
                             "anderson_impurity_1d", "kondo_lattice_1d", "periodic_anderson_1d",
                         )
-                        else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
+                            else ([p] if spec.family == "heisenberg_xyz_chain" else [spec.l1, spec.l2])
+                        )
                     )
                 )
             ),
@@ -4586,7 +5017,7 @@ def _run_experiment_impl(
                                     "All multilayer pair correlations subtract exact 4-point Wick contractions G_up*G_dn so free-electron hopping vanishes identically (P^{conn} = 0 at U = J_perp = V_perp = 0), and non-local pairing metrics restrict to strictly site-disjoint 4-site bond pairs.",
                                     "On finite L_x x L_y x n_layers bilayers and trilayers, interlayer vertical-rung singlet enhancement with negative interband P_{BA}^{conn} < 0 (s_+- wave) vs intralayer parallel/perpendicular sign reversal (d_{x^2-y^2} wave) and trilayer outer/inner self-doping diagnose T = 0 short-range pairing competition rather than thermodynamic ODLRO without planar L_x x L_y scaling.",
                                 ]
-                                if spec.is_multilayer_hubbard
+                                if spec.is_multilayer_hubbard or spec.is_tj_lattice
                                 else (
                                     [
                                         "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",

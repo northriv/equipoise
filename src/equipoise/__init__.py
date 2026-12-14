@@ -111,6 +111,14 @@ from .multilayer_hubbard import (
     render_multilayer_hubbard_html,
     run_multilayer_hubbard_camps,
 )
+from .tj_model import (
+    TJLatticeModel,
+    TJThermodynamicsResult,
+    compute_tj_dynamical_response,
+    compute_tj_pair_binding,
+    local_tj_space,
+    run_tj_thermodynamics,
+)
 from .fluctuation_dynamic import (
     DynamicSusceptibility,
     audit_dynamic_susceptibility,
@@ -1430,4 +1438,10 @@ __all__ = [
     "audit_sse_sign_problem",
     "run_sse_thermodynamics",
     "continue_sse_dynamical_structure_factor",
+    "TJLatticeModel",
+    "TJThermodynamicsResult",
+    "local_tj_space",
+    "compute_tj_pair_binding",
+    "run_tj_thermodynamics",
+    "compute_tj_dynamical_response",
 ]
