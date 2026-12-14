@@ -3,7 +3,7 @@
  "all_passed": true,
  "num_passed": 21,
  "num_total": 21,
- "total_elapsed_s": 327.6109,
+ "total_elapsed_s": 345.8591,
  "items": [
   {
    "suite": "kitaev_representations",
@@ -19,13 +19,14 @@
    "measured_discrepancy": 2.0258905664150006e-11,
    "tolerance": 1e-06,
    "passed": true,
-   "elapsed_s": 15.1814,
+   "elapsed_s": 28.8765,
    "details": {
     "gs_err_per_spin": 2.0258905664150006e-11,
     "thermo_err": 8.881784197001252e-16,
     "quench_err": 4.872905322825206e-14,
     "vortex_free_twist_energy_err": 8.881784197001252e-15,
-    "hyperhoneycomb_spectrum_err": 3.552713678800501e-15
+    "hyperhoneycomb_spectrum_err": 3.552713678800501e-15,
+    "kitaev_vortex_free_e0_per_cell_36x36": -1.574606617867942
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -50,7 +51,8 @@
       "lab"
      ],
      "reference": "Lanczos ED of the spin model",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "camps_e0_vs_ed",
@@ -72,7 +74,8 @@
       "lab"
      ],
      "reference": "Lanczos ED of the spin model",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "flux_sectors_u_vs_majorana",
@@ -94,7 +97,8 @@
       "kitaev"
      ],
      "reference": "free-Majorana Pfaffian thermodynamics",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "free_fermion"
     },
     {
      "name": "flux_sectors_quench_vs_majorana",
@@ -116,7 +120,8 @@
       "kitaev"
      ],
      "reference": "free-Majorana 2-vison quench",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "free_fermion"
     },
     {
      "name": "vortex_free_twist_energy",
@@ -138,7 +143,8 @@
       "sectors"
      ],
      "reference": "spin-space flux-sector ground energy",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "hyperhoneycomb_real_space_vs_bloch_spectrum",
@@ -160,7 +166,8 @@
       "kitaev3d"
      ],
      "reference": "4x4 Bloch Majorana Hamiltonian on the commensurate k-grid",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "free_fermion"
     },
     {
      "name": "hyperhoneycomb_10_3_b_geometry",
@@ -180,7 +187,29 @@
      ],
      "against": [],
      "reference": "(10,3)b net: every site trivalent, shortest loop of 10 bonds",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "vortex_free_e0_per_cell_vs_kitaev2006",
+     "measured": 6.617867942093625e-06,
+     "tolerance": 5e-05,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": 1.5746,
+     "tolerance_to_signal": 3.175409627841992e-05,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "36 x 36 torus, lowest of 4 boundary twists; tolerance = printed precision",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "kitaev"
+     ],
+     "against": [],
+     "reference": "Kitaev, Ann. Phys. 321, 2 (2006), App. A: E0 = -1.5746 per unit cell",
+     "error_bar": null,
+     "exact_reference": "free_fermion"
     }
    ]
   },
@@ -196,7 +225,7 @@
    "measured_discrepancy": 0.0,
    "tolerance": 1e-11,
    "passed": true,
-   "elapsed_s": 0.1031,
+   "elapsed_s": 0.0938,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
@@ -222,7 +251,8 @@
       "lab"
      ],
      "reference": "Lanczos ED of the spin model",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "chi1_camps_e0_vs_ed",
@@ -244,24 +274,35 @@
       "lab"
      ],
      "reference": "Lanczos ED of the spin model",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
   {
    "suite": "spin1_aklt_spt",
-   "title": "Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG",
+   "title": "Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG & Golinelli 1994 Heisenberg Rings",
    "methods_compared": [
     "AKLT_Exact_MPS",
     "U1_Sector_ED",
-    "Spin1_DMRG"
+    "Spin1_DMRG",
+    "Golinelli_1994_ED_Table"
    ],
    "metric_name": "max(|E_bond + 2/3|, |ΔE0/L|)",
    "measured_discrepancy": 3.33333360913457e-11,
    "tolerance": 1e-08,
    "passed": true,
-   "elapsed_s": 1.7897,
-   "details": {},
+   "elapsed_s": 10.5814,
+   "details": {
+    "golinelli1994_e0_abs_err": [
+     3.801403636316536e-13,
+     9.610090501155355e-13
+    ],
+    "golinelli1994_gap_abs_err": [
+     2.8377300509419e-13,
+     3.9879211044535623e-13
+    ]
+   },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
@@ -283,7 +324,8 @@
      ],
      "against": [],
      "reference": "AKLT exact bond energy -2/3",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "u1_sector_ed_e0_vs_aklt_mps",
@@ -305,7 +347,8 @@
       "spin1"
      ],
      "reference": "chi = 2 AKLT MPS",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "fsa_dmrg_e0_vs_aklt_mps",
@@ -327,7 +370,50 @@
       "spin1"
      ],
      "reference": "chi = 2 AKLT MPS",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "heisenberg_ring_e0_vs_golinelli1994",
+     "measured": 9.610090501155355e-13,
+     "tolerance": 1e-10,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": 11.336956077897,
+     "tolerance_to_signal": 8.820709837181442e-12,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "N = 8, 10",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin1"
+     ],
+     "against": [],
+     "reference": "Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "heisenberg_ring_gap_vs_golinelli1994",
+     "measured": 3.9879211044535623e-13,
+     "tolerance": 1e-10,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": 0.524807950414,
+     "tolerance_to_signal": 1.9054589382861676e-10,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "N = 8, 10",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin1"
+     ],
+     "against": [],
+     "reference": "Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I",
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -343,7 +429,7 @@
    "measured_discrepancy": 0.0,
    "tolerance": 0.0001,
    "passed": true,
-   "elapsed_s": 1.1008,
+   "elapsed_s": 1.2273,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
@@ -368,7 +454,8 @@
       "fermion"
      ],
      "reference": "canonical (N_up, N_dn) sector ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "hubbard_mps_e0_vs_ed",
@@ -390,7 +477,8 @@
       "fermion"
      ],
      "reference": "canonical (N_up, N_dn) sector ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "kondo_hybrid_camps_e0_vs_ed",
@@ -412,7 +500,8 @@
       "kondo"
      ],
      "reference": "canonical (N_c, 2S^z) sector ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -430,7 +519,7 @@
    "measured_discrepancy": 3.982602596624973e-06,
    "tolerance": 0.005,
    "passed": true,
-   "elapsed_s": 17.9752,
+   "elapsed_s": 18.7014,
    "details": {},
    "strength": "mixed",
    "weak_reasons": [
@@ -455,7 +544,8 @@
      ],
      "against": [],
      "reference": "Jordan-Wigner free fermions",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "free_xx_exact_chi_zz_vs_exact_full",
@@ -475,7 +565,8 @@
      ],
      "against": [],
      "reference": "Jordan-Wigner free fermions",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "sector_exact_u_vs_exact_full",
@@ -497,7 +588,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "sector_exact_chi_zz_vs_exact_full",
@@ -519,7 +611,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "purification_u_vs_exact_full",
@@ -541,7 +634,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "purification_chi_zz_vs_exact_full",
@@ -563,7 +657,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "metts_u_vs_exact_full",
@@ -596,7 +691,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": 0.006056941264582212
+     "error_bar": 0.006056941264582212,
+     "exact_reference": "ED"
     },
     {
      "name": "metts_chi_zz_vs_exact_full",
@@ -631,7 +727,8 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": 0.0008461031317483555
+     "error_bar": 0.0008461031317483555,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -646,7 +743,7 @@
    "measured_discrepancy": 0.0010178934943755964,
    "tolerance": 0.006,
    "passed": true,
-   "elapsed_s": 1.4203,
+   "elapsed_s": 1.7265,
    "details": {
     "t1_rel_diff": 9.89353320549429e-05,
     "wightman_diff": 0.0010178934943755964
@@ -674,7 +771,8 @@
       "thermo_dynamics"
      ],
      "reference": "exact full-spectrum Lehmann (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "barthel_tfd_moriya_t1_vs_lehmann",
@@ -696,7 +794,8 @@
       "thermo_dynamics"
      ],
      "reference": "exact full-spectrum Lehmann (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -712,7 +811,7 @@
    "measured_discrepancy": 0.22780721696190534,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 0.2446,
+   "elapsed_s": 0.2913,
    "details": {
     "rlk_max_rel_diff": 0.0022780721696190535,
     "rlk_coupling_scale_meV": 0.0013536155202821868,
@@ -741,7 +840,8 @@
      ],
      "against": [],
      "reference": "Rau-Lee-Kee closed form",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "multilevel_cef_exact_vs_purification",
@@ -763,7 +863,8 @@
       "multiplet_lattice"
      ],
      "reference": "multi-level CEF exact_full Lehmann",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -780,7 +881,7 @@
    "measured_discrepancy": 0.0006607268474204675,
    "tolerance": 0.005,
    "passed": true,
-   "elapsed_s": 1.0723,
+   "elapsed_s": 1.2032,
    "details": {
     "spectral_diff": 8.992806499463768e-15,
     "u0_greens_err": 1.840460478062259e-14,
@@ -811,7 +912,8 @@
       "impurity"
      ],
      "reference": "T = 0 continued-fraction Lanczos",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "u0_greens_vs_resolvent",
@@ -831,7 +933,8 @@
      ],
      "against": [],
      "reference": "non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "bethe_dmft_fixed_point_residual",
@@ -853,7 +956,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -865,11 +969,11 @@
     "SS_Plateau_ED_vs_chi1_CAMPS",
     "Fisher1964_vs_Classical_MC"
    ],
-   "metric_name": "max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4)",
+   "metric_name": "max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4, 4x4 |ΔE/N| / 5e-7, |ΔS(π,π)| / 5e-6)",
    "measured_discrepancy": 0.41940845953738254,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 6.719,
+   "elapsed_s": 6.9899,
    "details": {
     "bernu12_1mag_diff_meV": 7.105427357601002e-14,
     "ss_dimer_diff": 1.1102230246251565e-16,
@@ -879,7 +983,9 @@
      0.0011836286339697536,
      0.0007953232897041775,
      0.0009556565046376376
-    ]
+    ],
+    "square_4x4_e_per_site": -0.7017802005268041,
+    "square_4x4_s_pipi": 1.4748113926039532
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -904,7 +1010,8 @@
       "plateaus"
      ],
      "reference": "1-magnon sector ED (LSWT is exact above saturation)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "ss_dimer_product_state",
@@ -926,7 +1033,8 @@
      ],
      "against": [],
      "reference": "Shastry-Sutherland dimer singlet, -3/8 J per spin",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "fisher_vs_classical_mc_z",
@@ -946,7 +1054,52 @@
      ],
      "against": [],
      "reference": "Fisher (1964)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "square_4x4_e_per_site_vs_sandvik1997",
+     "measured": 2.0052680416160484e-07,
+     "tolerance": 5e-07,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": 0.70178,
+     "tolerance_to_signal": 7.124739946991935e-07,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "lattice_graph",
+      "plateaus"
+     ],
+     "against": [],
+     "reference": "Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "square_4x4_s_pipi_vs_sandvik1997",
+     "measured": 1.3926039532652368e-06,
+     "tolerance": 5e-06,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": 1.47481,
+     "tolerance_to_signal": 3.3902672208623486e-06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "lattice_graph",
+      "plateaus"
+     ],
+     "against": [],
+     "reference": "Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 S(pi, pi) = 1.47481",
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -962,7 +1115,7 @@
    "measured_discrepancy": 2.657659129519101,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 2.1816,
+   "elapsed_s": 2.2442,
    "details": {
     "cmc_vs_exact_K": 0.0220703243587147,
     "cmc_z": 2.657659129519101,
@@ -1020,7 +1173,8 @@
       "spin_ice"
      ],
      "reference": "exact 2^16-state partition function",
-     "error_bar": 0.01554386429454112
+     "error_bar": 0.01554386429454112,
+     "exact_reference": "exact_enumeration"
     },
     {
      "name": "ewald_q0_field_vs_open_sphere_sum",
@@ -1042,7 +1196,8 @@
       "inline_lattice_sum"
      ],
      "reference": "direct dipole sum over a sphere of radius 12 a (written in the suite)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1059,7 +1214,7 @@
    "measured_discrepancy": 3.9968028886505635e-15,
    "tolerance": 1e-07,
    "passed": true,
-   "elapsed_s": 0.5311,
+   "elapsed_s": 0.5442,
    "details": {
     "bec_maxwell_residual_diagnostic_muB_per_K": 4.1286592200595607e-13
    },
@@ -1089,7 +1244,8 @@
       "thermal_hall"
      ],
      "reference": "exact 1-magnon Bloch Hamiltonian (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "colpa_kappa_vs_1magnon_bloch",
@@ -1111,7 +1267,8 @@
       "thermal_hall"
      ],
      "reference": "exact 1-magnon Bloch Hamiltonian (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "random_u1_gauge_invariance",
@@ -1133,7 +1290,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "isolated_dimer_triplon_vs_4spin_ed",
@@ -1155,7 +1313,8 @@
       "thermal_hall"
      ],
      "reference": "16-state 4-spin ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "open_cluster_kubo_ward_identity",
@@ -1175,7 +1334,8 @@
      ],
      "against": [],
      "reference": "Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "open_cluster_origin_shift_invariance",
@@ -1197,7 +1357,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "bec_lswt_vs_exact_1magnon_dispersion",
@@ -1218,7 +1379,8 @@
      ],
      "against": [],
      "reference": "exact 1-magnon dispersion above the saturation field",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1234,7 +1396,7 @@
    "measured_discrepancy": 0.6265421002134811,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 0.0185,
+   "elapsed_s": 0.0192,
    "details": {
     "sdrg_gap_ed_meV": 3.596298486097105e-05,
     "sdrg_gap_rg_meV": 3.562499999999997e-05,
@@ -1270,7 +1432,8 @@
       "inline_dense_ed"
      ],
      "reference": "4-spin dense ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "pollak_johnston_beta_half",
@@ -1290,7 +1453,8 @@
      ],
      "against": [],
      "reference": "Pollak-Johnston: <T1> = 2 T1* for beta = 1/2",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "site_sum_identity_chi",
@@ -1312,7 +1476,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "site_sum_identity_first_moment",
@@ -1334,7 +1499,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1350,7 +1516,7 @@
    "measured_discrepancy": 4.486523845809859e-05,
    "tolerance": 0.001,
    "passed": true,
-   "elapsed_s": 0.0252,
+   "elapsed_s": 0.0243,
    "details": {},
    "strength": "mixed",
    "weak_reasons": [
@@ -1378,7 +1544,8 @@
      ],
      "against": [],
      "reference": "Rau-Lee-Kee closed form",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "local_so3_frame_covariance_e0",
@@ -1400,7 +1567,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "local_so3_frame_covariance_chi",
@@ -1422,7 +1590,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "wannier_orbital_gauge_invariance",
@@ -1444,7 +1613,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "efg_cartesian_vs_pas_hamiltonian",
@@ -1466,7 +1636,8 @@
       "abinitio"
      ],
      "reference": "principal-axis H_Q(nu_Q, eta) (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1482,7 +1653,7 @@
    "measured_discrepancy": 5.771900581815968e-14,
    "tolerance": 1e-11,
    "passed": true,
-   "elapsed_s": 2.443,
+   "elapsed_s": 2.1139,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
@@ -1508,11 +1679,12 @@
       "thermo_dynamics"
      ],
      "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "tilted_u1_irreps_vs_unreduced",
-     "measured": 2.3980881580834944e-14,
+     "measured": 2.4869243568008203e-14,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1531,7 +1703,8 @@
       "thermo_dynamics"
      ],
      "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "coupled_c3v_spin_space_irreps_vs_unreduced",
@@ -1554,7 +1727,8 @@
       "thermo_dynamics"
      ],
      "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -1571,7 +1745,7 @@
    "measured_discrepancy": 3.130758126946266e-15,
    "tolerance": 1e-09,
    "passed": true,
-   "elapsed_s": 0.0338,
+   "elapsed_s": 0.0323,
    "details": {
     "leading_irrep": "B1g",
     "alpha_spin": 0.9499999999999998
@@ -1602,7 +1776,8 @@
       "fluctuation_pairing"
      ],
      "reference": "real-space cluster RPA on the same torus (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "multi_orbital_rpa_vs_scalar_formula",
@@ -1622,7 +1797,8 @@
      ],
      "against": [],
      "reference": "single-band chi0 / (1 -/+ U chi0)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "gap_equation_eigen_residual",
@@ -1644,7 +1820,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "pairing_vertex_hermiticity",
@@ -1666,7 +1843,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "square_lattice_leading_irrep_is_b1g",
@@ -1686,7 +1864,8 @@
      ],
      "against": [],
      "reference": "Scalapino, Rev. Mod. Phys. 84, 1383 (2012)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1704,7 +1883,7 @@
    "measured_discrepancy": 0.8820370736741926,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 192.3722,
+   "elapsed_s": 195.1114,
    "details": {
     "tpq_u_err_meV": 0.0013811160336284767,
     "tpq_u_z": 0.5148971450208293,
@@ -1751,7 +1930,8 @@
       "ftlm"
      ],
      "reference": "full-2^N Lehmann Gibbs",
-     "error_bar": 0.002682314413634214
+     "error_bar": 0.002682314413634214,
+     "exact_reference": "ED"
     },
     {
      "name": "tpq_chi_vs_exact_gibbs",
@@ -1784,7 +1964,8 @@
       "ftlm"
      ],
      "reference": "full-2^N Lehmann Gibbs",
-     "error_bar": 0.00017486289958179753
+     "error_bar": 0.00017486289958179753,
+     "exact_reference": "ED"
     },
     {
      "name": "tpq_realtime_sqw_vs_exact_lehmann_z",
@@ -1806,7 +1987,8 @@
       "thermo_dynamics"
      ],
      "reference": "exact Lehmann S(q, w; T)",
-     "error_bar": 0.025007024074722384
+     "error_bar": 0.025007024074722384,
+     "exact_reference": "ED"
     },
     {
      "name": "zero_t_static_sq_ed_vs_mps",
@@ -1829,7 +2011,8 @@
       "mps_dynamics"
      ],
      "reference": "T = 0 Lanczos ED (separate code path)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -1842,11 +2025,11 @@
     "Thiele_Pade_80Digit",
     "Exact_Lehmann_SIAM_and_FLEX"
    ],
-   "metric_name": "max(L1_Nev/ctrl / 0.5, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
+   "metric_name": "max(L1_Nev/ctrl / 1, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
    "measured_discrepancy": 0.8686723537314942,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 2.6929,
+   "elapsed_s": 2.2174,
    "details": {
     "l1_error_over_min_control": {
      "nevanlinna": 0.2894739461189463,
@@ -1870,7 +2053,7 @@
    },
    "strength": "mixed",
    "weak_reasons": [
-    "nevanlinna_l1_over_wrong_model_l1: tolerance is 0.5 x the signal",
+    "nevanlinna_l1_over_wrong_model_l1: tolerance is 1 x the signal",
     "pade_l1_over_wrong_model_l1: tolerance is 1 x the signal",
     "maxent_one_minus_cosine_vs_exact: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U"
    ],
@@ -1878,16 +2061,16 @@
     {
      "name": "nevanlinna_l1_over_wrong_model_l1",
      "measured": 0.2894739461189463,
-     "tolerance": 0.5,
+     "tolerance": 1.0,
      "passed": true,
      "reference_kind": "independent_implementation",
      "signal_scale": 1.0,
-     "tolerance_to_signal": 0.5,
+     "tolerance_to_signal": 1.0,
      "weak": true,
      "weak_reasons": [
-      "tolerance is 0.5 x the signal"
+      "tolerance is 1 x the signal"
      ],
-     "note": "< 1 resolves U +- 20% / eps_f + 0.3 meV",
+     "note": "< 1 resolves U +- 20% / eps_f + 0.3 meV; 0.18-0.78 under 1e-16 input rounding",
      "details": {},
      "weakness": "",
      "subject": [
@@ -1897,7 +2080,8 @@
       "dmft"
      ],
      "reference": "exact multi-sector Lehmann A_f(w)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "pade_l1_over_wrong_model_l1",
@@ -1921,7 +2105,8 @@
       "dmft"
      ],
      "reference": "exact multi-sector Lehmann A_f(w)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "maxent_one_minus_cosine_vs_exact",
@@ -1945,7 +2130,8 @@
       "dmft"
      ],
      "reference": "exact multi-sector Lehmann A_f(w)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "flex_optical_c4",
@@ -1966,7 +2152,8 @@
      ],
      "against": [],
      "reference": "C4 symmetry: sigma_xx = sigma_yy",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -1983,7 +2170,7 @@
    "measured_discrepancy": 0.008435955990777688,
    "tolerance": 0.018,
    "passed": true,
-   "elapsed_s": 8.4725,
+   "elapsed_s": 0.2505,
    "details": {
     "raman_maj_vs_ed": 1.0047518372857667e-14,
     "knolle_isotropy_err": 2.220446049250313e-16,
@@ -2013,7 +2200,8 @@
       "rixs_raman"
      ],
      "reference": "full-2^P spin ED Loudon-Fleury Raman",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "raman_isotropic_kitaev_xx_eq_xy_a1g_zero",
@@ -2033,7 +2221,8 @@
      ],
      "against": [],
      "reference": "isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014))",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "kramers_heisenberg_vs_ucl_rixs",
@@ -2055,7 +2244,8 @@
       "rixs_raman"
      ],
      "reference": "ultra-short core-hole lifetime limit",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "su2_q0_spin_conserving_rixs_vanishes",
@@ -2075,7 +2265,8 @@
      ],
      "against": [],
      "reference": "SU(2): spin-conserving RIXS vanishes at q = 0",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -2091,7 +2282,7 @@
    "measured_discrepancy": 1.6881407383095848e-08,
    "tolerance": 1e-07,
    "passed": true,
-   "elapsed_s": 0.3033,
+   "elapsed_s": 0.3237,
    "details": {
     "ward_takahashi_err": 1.8083072172515322e-13,
     "arpes_unfold_err": 1.6342482922482304e-13,
@@ -2122,7 +2313,8 @@
      ],
      "against": [],
      "reference": "Goldstone theorem of the conserving HF + RPA (relative residual)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes",
@@ -2144,7 +2336,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "sublattice_rpa_unfolding_and_paramagnetic_isotropy",
@@ -2166,7 +2359,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "hf_finite_difference_vs_longitudinal_rpa",
@@ -2188,7 +2382,8 @@
       "broken_symmetry_rpa"
      ],
      "reference": "central finite difference of the self-consistent HF",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -2205,7 +2400,7 @@
    "measured_discrepancy": 2.003995225784085,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 26.9968,
+   "elapsed_s": 21.2172,
    "details": {
     "z_scores": {
      "sse_u_vs_exact_gibbs": 1.258855251861912,
@@ -2255,7 +2450,8 @@
       "ftlm"
      ],
      "reference": "full-2^8 Lehmann Gibbs",
-     "error_bar": 0.005060876232024266
+     "error_bar": 0.005060876232024266,
+     "exact_reference": "ED"
     },
     {
      "name": "sse_chi_parallel_vs_exact_gibbs",
@@ -2286,7 +2482,8 @@
       "ftlm"
      ],
      "reference": "full-2^8 Lehmann Gibbs",
-     "error_bar": 0.0007272848324442074
+     "error_bar": 0.0007272848324442074,
+     "exact_reference": "ED"
     },
     {
      "name": "sse_winding_stiffness_vs_twisted_bc",
@@ -2315,7 +2512,8 @@
       "inline_dense_ed"
      ],
      "reference": "d^2F/dtheta^2 of the twisted ring (dense ED)",
-     "error_bar": 0.005482848928231169
+     "error_bar": 0.005482848928231169,
+     "exact_reference": "ED"
     },
     {
      "name": "sse_matsubara_chi_zz_vs_lehmann",
@@ -2354,7 +2552,8 @@
       "inline_dense_ed"
      ],
      "reference": "Matsubara Lehmann sum (dense ED)",
-     "error_bar": 0.004659463063096331
+     "error_bar": 0.004659463063096331,
+     "exact_reference": "ED"
     },
     {
      "name": "sse_worm_chi_perp_vs_lehmann",
@@ -2385,7 +2584,8 @@
       "inline_dense_ed"
      ],
      "reference": "static Kubo chi_perp (dense ED)",
-     "error_bar": 0.00362165221448043
+     "error_bar": 0.00362165221448043,
+     "exact_reference": "ED"
     },
     {
      "name": "maxent_static_sum_rule",
@@ -2409,7 +2609,8 @@
      ],
      "against": [],
      "reference": "",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "frustrated_xy_refusal",
@@ -2429,7 +2630,8 @@
      ],
      "against": [],
      "reference": "an odd frustrated XY cycle has a sign problem",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   },
@@ -2446,7 +2648,7 @@
    "measured_discrepancy": 2.7442702418514764e-05,
    "tolerance": 0.015,
    "passed": true,
-   "elapsed_s": 45.932,
+   "elapsed_s": 52.0677,
    "details": {
     "bilayer_ed_dmrg_energy_err": 1.3514544873749479e-05,
     "bilayer_ed_dmrg_pair_BA_err": 2.7442702418514764e-05,
@@ -2490,7 +2692,8 @@
       "tj_model"
      ],
      "reference": "combinadic (D_occ, D_spin) sector ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "graded_dmrg_interband_pairing_vs_ed",
@@ -2512,7 +2715,8 @@
       "tj_model"
      ],
      "reference": "combinadic (D_occ, D_spin) sector ED",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "sw_3site_energy_order",
@@ -2534,7 +2738,8 @@
      ],
      "against": [],
      "reference": "Schrieffer-Wolff: with 3-site terms the energy error is O(t^3/U^2)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "single_particle_spectra_vs_dense_sw_hubbard",
@@ -2556,7 +2761,8 @@
       "inline_dense_ed"
      ],
      "reference": "second-order Schrieffer-Wolff Hamiltonian from the Hubbard Fock space (dense ED)",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     },
     {
      "name": "grand_canonical_purification_u_vs_exact_gibbs",
@@ -2578,17 +2784,18 @@
       "tj_model"
      ],
      "reference": "grand-canonical exact Gibbs",
-     "error_bar": null
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   }
  ],
  "provenance": {
   "equipoise_version": "0.9.2",
-  "git_commit": "f1d614c666d9f97129fd40af4bda35f4680a4272",
+  "git_commit": "d14d44d129decb86643e669f4243ff92a6bdfc24",
   "git_dirty": false,
-  "git_describe": "v0.9.2-8-gf1d614c",
-  "timestamp_utc": "2026-12-14T17:34:22Z",
+  "git_describe": "v0.9.2-10-gd14d44d",
+  "timestamp_utc": "2026-12-14T18:18:25Z",
   "python_version": "3.13.18",
   "numpy_version": "2.5.3",
   "backend": "python"

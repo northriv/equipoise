@@ -123,31 +123,31 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*21 suites, 87 checks (21/21 suites passed, 17 weak checks). Of 71 modules, 36 are under a strong check, 0 under weak checks only, 2 serve only as a reference, and 33 are in no suite. Total run time 328 s (python backend, `v0.9.2-8-gf1d614c`, 2026-12-14).*
+*21 suites, 92 checks (21/21 suites passed, 17 weak checks). Of 71 modules, 37 are under a strong check, 0 under weak checks only, 2 serve only as a reference, and 32 are in no suite. Total run time 346 s (python backend, `v0.9.2-10-gd14d44d`, 2026-12-14).*
 
 | Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
 | :--- | :--- | :--- | :---: | :---: |
-| `kitaev` | `kitaev` ↔ `lab`; `camps` ↔ `lab`; `sectors` ↔ `kitaev`; `kitaev` ↔ `sectors`; `kitaev3d` ↔ `kitaev3d`; `kitaev3d` ↔ analytic | analytic 1 · independent 6 | 2.0e-05 (`free_majorana_e0_vs_ed`) | ✅ declared |
-| `toric` | `clifford`, `kitaev` ↔ `lab`; `camps` ↔ `lab` | independent 2 | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
-| `spin1` | `spin1` ↔ analytic; `spin1` ↔ `spin1` | analytic 1 · independent 2 | 3.3e-03 (`aklt_bond_energy`) | ✅ declared |
-| `fermion` | `fermion` ↔ `fermion`; `kondo` ↔ `kondo` | independent 3 | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
-| `thermo` | `ftlm` ↔ analytic; `sectors` ↔ `ftlm`; `purification` ↔ `ftlm`; `metts` ↔ `ftlm` | analytic 2 · independent 6 (1 weak) | 0.55 (`metts_chi_zz_vs_exact_full`) | ✅ mixed |
-| `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics` | independent 2 | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
-| `cef` | `downfolding`, `single_ion` ↔ analytic; `purification` ↔ `multiplet_lattice` | analytic 1 · independent 1 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
-| `impurity` | `dmft` ↔ `impurity`; `dmft` ↔ analytic; `dmft` ↔ self-consistency | analytic 1 · independent 1 · self-consistency 1 (1 weak) | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
-| `plateaus` | `lswt` ↔ `plateaus`; `lab`, `camps`, `plateaus` ↔ analytic; `classical_mc` ↔ analytic | analytic 2 · independent 1 | 0.42 (`fisher_vs_classical_mc_z`) | ✅ declared |
-| `spin_ice` | `spin_ice` ↔ `spin_ice`; `spin_ice` ↔ in-suite sum | independent 2 | 0.53 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
-| `thermal_hall` | `thermal_hall` ↔ `thermal_hall`; `thermal_hall` ↔ self-consistency; `thermal_hall` ↔ analytic; `lswt`, `bec_qcp` ↔ analytic | analytic 2 · independent 3 · self-consistency 2 (2 weak) | 4.0e-08 (`colpa_berry_omega_vs_1magnon_bloch`) | ✅ mixed |
-| `disorder` | `disorder` ↔ in-suite ED; `disorder` ↔ analytic; `disorder` ↔ self-consistency | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
+| `kitaev` | `kitaev` ↔ `lab` (ED); `camps` ↔ `lab` (ED); `sectors` ↔ `kitaev` (free-fermion exact); `kitaev` ↔ `sectors` (ED); `kitaev3d` ↔ `kitaev3d` (free-fermion exact); `kitaev3d` ↔ analytic; `kitaev` ↔ literature (free-fermion exact) | analytic 1 · independent 6 (6 exact) · literature 1 (1 exact) | 0.13 (`vortex_free_e0_per_cell_vs_kitaev2006`) | ✅ declared |
+| `toric` | `clifford`, `kitaev` ↔ `lab` (ED); `camps` ↔ `lab` (ED) | independent 2 (2 exact) | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
+| `spin1` | `spin1` ↔ analytic; `spin1` ↔ `spin1`; `spin1` ↔ literature (ED) | analytic 1 · independent 2 · literature 2 (2 exact) | 9.6e-03 (`heisenberg_ring_e0_vs_golinelli1994`) | ✅ declared |
+| `fermion` | `fermion` ↔ `fermion` (ED); `kondo` ↔ `kondo` (ED) | independent 3 (3 exact) | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
+| `thermo` | `ftlm` ↔ analytic; `sectors` ↔ `ftlm` (ED); `purification` ↔ `ftlm` (ED); `metts` ↔ `ftlm` (ED) | analytic 2 · independent 6 (6 exact, 1 weak) | 0.55 (`metts_chi_zz_vs_exact_full`) | ✅ mixed |
+| `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics` (ED) | independent 2 (2 exact) | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
+| `cef` | `downfolding`, `single_ion` ↔ analytic; `purification` ↔ `multiplet_lattice` (ED) | analytic 1 · independent 1 (1 exact) | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
+| `impurity` | `dmft` ↔ `impurity` (ED); `dmft` ↔ analytic; `dmft` ↔ self-consistency | analytic 1 · independent 1 (1 exact) · self-consistency 1 (1 weak) | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
+| `plateaus` | `lswt` ↔ `plateaus` (ED); `lab`, `camps`, `plateaus` ↔ analytic; `classical_mc` ↔ analytic; `lattice_graph`, `plateaus` ↔ literature (ED) | analytic 2 · independent 1 (1 exact) · literature 2 (2 exact) | 0.42 (`fisher_vs_classical_mc_z`) | ✅ declared |
+| `spin_ice` | `spin_ice` ↔ `spin_ice` (exact enumeration); `spin_ice` ↔ in-suite sum | independent 2 (1 exact) | 0.53 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
+| `thermal_hall` | `thermal_hall` ↔ `thermal_hall` (ED); `thermal_hall` ↔ self-consistency; `thermal_hall` ↔ analytic; `lswt`, `bec_qcp` ↔ analytic | analytic 2 · independent 3 (3 exact) · self-consistency 2 (2 weak) | 4.0e-08 (`colpa_berry_omega_vs_1magnon_bloch`) | ✅ mixed |
+| `disorder` | `disorder` ↔ in-suite ED; `disorder` ↔ analytic; `disorder` ↔ self-consistency | analytic 1 · independent 1 (1 exact) · self-consistency 2 (2 weak) | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
 | `abinitio` | `abinitio`, `downfolding` ↔ analytic; `abinitio` ↔ self-consistency; `abinitio` ↔ `abinitio` | analytic 1 · independent 1 · self-consistency 3 (3 weak) | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
-| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics` | independent 3 | 5.8e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
+| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics` (ED) | independent 3 (3 exact) | 5.8e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ analytic; `fluctuation_pairing` ↔ self-consistency; `fluctuation_pairing` ↔ literature | analytic 1 · independent 1 · literature 1 · self-consistency 2 (2 weak) | 3.1e-06 (`pairing_vertex_hermiticity`) | ✅ mixed |
-| `tpq` | `tpq` ↔ `ftlm`; `tpq` ↔ `thermo_dynamics`; `mps_dynamics`, `camps` ↔ `mps_dynamics` | independent 4 | 0.2 (`tpq_realtime_sqw_vs_exact_lehmann_z`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft`; `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 1 · independent 3 (3 weak) | 0.87 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
-| `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`; `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 · independent 2 | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
+| `tpq` | `tpq` ↔ `ftlm` (ED); `tpq` ↔ `thermo_dynamics` (ED); `mps_dynamics`, `camps` ↔ `mps_dynamics` (ED) | independent 4 (4 exact) | 0.2 (`tpq_realtime_sqw_vs_exact_lehmann_z`) | ✅ declared |
+| `continuation` | `analytic_continuation` ↔ `dmft` (ED); `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 1 · independent 3 (3 exact, 3 weak) | 0.87 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
+| `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman` (ED); `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 · independent 2 (1 exact) | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ analytic; `broken_symmetry_rpa` ↔ self-consistency; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
-| `sse` | `sse_qmc` ↔ `ftlm`; `sse_qmc` ↔ in-suite ED; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 · self-consistency 1 (1 weak) | 0.4 (`sse_matsubara_chi_zz_vs_lehmann`) | ✅ mixed |
-| `tj` | `tj_model` ↔ `tj_model`; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ analytic; `tj_model` ↔ in-suite ED; `purification` ↔ `tj_model` | analytic 1 · independent 4 | 0.17 (`sw_3site_energy_order`) | ✅ declared |
+| `sse` | `sse_qmc` ↔ `ftlm` (ED); `sse_qmc` ↔ in-suite ED; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 (5 exact) · self-consistency 1 (1 weak) | 0.4 (`sse_matsubara_chi_zz_vs_lehmann`) | ✅ mixed |
+| `tj` | `tj_model` ↔ `tj_model` (ED); `effective_models`, `tj_model`, `multilayer_hubbard` ↔ analytic; `tj_model` ↔ in-suite ED; `purification` ↔ `tj_model` (ED) | analytic 1 · independent 4 (4 exact) | 0.17 (`sw_3site_energy_order`) | ✅ declared |
 <!-- verification-matrix:end -->
 
 The table and the map are generated from [`docs/verification_map.json`](./docs/verification_map.json) by `python tools/update_verification_map.py`. "Worst measured / tolerance" is the largest ratio over the checks of a suite; a check passes below 1. A label such as (ED) after a module marks an exact reference: exact diagonalization (ED), a sum over all states (exact enumeration), or an exact free-fermion solution; such a check bounds the full error of the method under test (orange lines on the map). In the verdict column, `declared` means every check has a strong reference, `mixed` means some checks are weak, and `WEAK` means all of them are. The physical problem and the methods of each suite are described in [`docs/cross_verification_matrix.md`](./docs/cross_verification_matrix.md).
