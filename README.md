@@ -150,7 +150,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `tj` | `tj_model` ↔ `tj_model`; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ analytic; `tj_model` ↔ in-suite ED; `purification` ↔ `tj_model` | analytic 1 · independent 4 | 0.17 (`sw_3site_energy_order`) | ✅ declared |
 <!-- verification-matrix:end -->
 
-The table and the map are generated from [`docs/verification_map.json`](./docs/verification_map.json) by `python tools/update_verification_map.py`. "Worst measured / tolerance" is the largest ratio over the checks of a suite; a check passes below 1. In the verdict column, `declared` means every check has a strong reference, `mixed` means some checks are weak, and `WEAK` means all of them are. The physical problem and the methods of each suite are described in [`docs/cross_verification_matrix.md`](./docs/cross_verification_matrix.md).
+The table and the map are generated from [`docs/verification_map.json`](./docs/verification_map.json) by `python tools/update_verification_map.py`. "Worst measured / tolerance" is the largest ratio over the checks of a suite; a check passes below 1. A label such as (ED) after a module marks an exact reference: exact diagonalization (ED), a sum over all states (exact enumeration), or an exact free-fermion solution; such a check bounds the full error of the method under test (orange lines on the map). In the verdict column, `declared` means every check has a strong reference, `mixed` means some checks are weak, and `WEAK` means all of them are. The physical problem and the methods of each suite are described in [`docs/cross_verification_matrix.md`](./docs/cross_verification_matrix.md).
 
 ## Representative Benchmarks
 

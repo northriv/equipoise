@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from equipoise.cross_check import list_cross_check_suites
 from equipoise.verification import assert_falsifiable
 from equipoise.verification_map import (
+    EXACT_COLOR,
     _worst_ratio_check,
     build_verification_graph,
     check_module_families,
@@ -94,6 +95,23 @@ class TestVerificationGraph(unittest.TestCase):
         ))
         targets = {e["source"]: e["target"] for e in g["edges"]}
         self.assertEqual(targets, {"ftlm": "@analytic", "sse_qmc": "@inline", "dmft": "dmft"})
+
+    def test_exact_reference_is_drawn_apart_and_tags_the_reference_module(self):
+        exact = dict(_check("c", ["camps"], ["lab"]), exact_reference="ED")
+        g = build_verification_graph(_report(exact, _check("d", ["camps"], ["lab"])))
+        self.assertEqual(sorted(e["exact"] for e in g["edges"]), ["", "ED"])
+        nodes = {n["id"]: n for n in g["nodes"]}
+        self.assertEqual(nodes["lab"]["exact_reference_for"], ["ED"])
+        self.assertEqual(nodes["camps"]["exact_reference_for"], [])
+        self.assertEqual(g["summary"]["n_exact_independent"], 1)
+        # Negative control: without the field, nothing is drawn in the exact colour.
+        assert_falsifiable(
+            lambda rep: EXACT_COLOR in render_verification_map_svg(rep).split('<g id="vm-edges">')[1].split("</g>")[0],
+            _report(exact),
+            _report(_check("c", ["camps"], ["lab"])),
+            what="exact-reference edge colour",
+        )
+        self.assertIn("`camps` ↔ `lab` (ED)", verification_matrix_markdown(_report(exact)))
 
     def test_worst_check_treats_uncomputable_ratio_as_worst(self):
         checks = [_check("ok", ["camps"], ["lab"]), _check("nan", ["camps"], ["lab"], measured=math.nan)]

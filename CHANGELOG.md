@@ -36,6 +36,21 @@ All notable changes to Equipoise are listed here, newest first.
   - `tj`: the DMRG pairing correlation is held to 1 % of its value (was 20 %).
   - New checks for modules no suite covered. `metts` is compared with the exact Gibbs state in units of its error bar; its χ check is reported as weak, since it resolves only 16 % of the signal. For `kitaev3d`, the real-space Majorana spectrum is compared with the Bloch bands, and the (10,3)b geometry is checked. `multilayer_hubbard` is now named as a module under test of the Schrieffer–Wolff check.
   - Negative controls for all of the above are in `tests/test_cross_check_strength.py`.
+- **`continuation` failed on Linux C++ CI**: the noise-free Nevanlinna result is set by the rounding of its float64
+  Matsubara input (the Pick matrix is numerically singular from 8 nodes on). Under 1e-16 relative input noise
+  its L1 ratio to the wrong-model control spreads over 0.18–0.78, so the former tolerance 0.5, set on one rounding,
+  failed on one platform. It is now held to the physical criterion < 1 ("resolves a 20 % change of U"), like Padé.
+  A test perturbs the input by 1e-16 and requires the verdict to hold for every draw, and to reject U × 1.2.
+- **Exact references and published values in the verification map**:
+  - `CheckRecord.exact_reference` (`verification.EXACT_REFERENCE_METHODS`: `ED`, `exact_enumeration`, `free_fermion`)
+    marks checks whose reference is exact: 47 of the 54 independent-implementation checks. The map draws them in
+    orange and tags the modules that supply them (ED, Z, FF). The README tables write the method after the module,
+    e.g. `` `metts` ↔ `ftlm` (ED) ``.
+  - Three published-value checks join the one literature check there was. Each value is verified in the paper. The
+    tolerance is the printed precision. Negative controls are in `tests/test_cross_check_strength.py`:
+    - Kitaev (2006), App. A: E0 = −1.5746 per unit cell (`kitaev`, 36 × 36 torus).
+    - Golinelli, Jolicoeur & Lacaze (1994), Table I: periodic S = 1 Heisenberg rings, N = 8 and 10, E0 and gap to 1e-10 (`spin1`).
+    - Sandvik (1997), Table I: exact 4 × 4 square lattice, E/N and S(π, π) (`plateaus`, through `lattice_graph`).
 - **Free-Majorana Kitaev ground energy on the torus**:
   - `free_majorana` now keeps only BCS states with the physical fermion parity s = s0 · Π u · sgn Pf K(u). `jkgamma`, `camps` and `lab` use it too.
   - The unprojected minimum could fall below the true ground state.

@@ -104,6 +104,7 @@ def _z_check(
     reference_label: str,
     z_tol: float = Z_TOL_JACKKNIFE10,
     note: str = "",
+    exact_reference: str = "",
 ) -> CheckRecord:
     """
     Stochastic estimate vs an exact reference in units of the estimate's own standard error: `measured` is
@@ -129,7 +130,56 @@ def _z_check(
         error_bar=float(worst(err)),
         note=note or f"max |estimate - reference| / standard error over {est.size} point(s)",
         details={"z": z.tolist(), "standard_error": err.tolist()},
+        exact_reference=exact_reference,
     )
+
+
+# ----------------------------------------------------------------------------
+# Published values (reference_kind "literature"). A tolerance of half a unit in the last published digit
+# is the precision of the number as printed; our own finite-size or convergence error must fit inside it.
+# ----------------------------------------------------------------------------
+
+# ref: A. Kitaev, Ann. Phys. 321, 2 (2006), Appendix A (arXiv:cond-mat/0506438): the vortex-free phase of
+#      H = -sum J_a sigma^a sigma^a at Jx = Jy = Jz = 1 has "E0 ~ -1.5746 per unit cell (i.e., per two sites)",
+#      computed on tori with periodic or antiperiodic boundary conditions.
+KITAEV2006_VORTEX_FREE_E0_PER_CELL = -1.5746
+# ref: O. Golinelli, Th. Jolicoeur, R. Lacaze, Phys. Rev. B 50, 3037 (1994), Table I (arXiv:cond-mat/9402043):
+#      exact diagonalization of the periodic S = 1 Heisenberg chain (J = 1); N -> (E0, G(N) = E1 - E0).
+GOLINELLI1994_SPIN1_RING_E0_GAP = {8: (-11.336956077897, 0.593555254375), 10: (-14.094129954932, 0.524807950414)}
+# ref: A. W. Sandvik, Phys. Rev. B 56, 11678 (1997), Table I (arXiv:cond-mat/9707123): exact 4 x 4 periodic
+#      square lattice, H = J sum S_i.S_j: E/N = -0.701780 and S(pi, pi) = (1/N) sum_ij (-1)^(x_ij + y_ij) <S^z_i S^z_j> = 1.47481.
+SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI = (-0.701780, 1.47481)
+
+
+def _kitaev_vortex_free_e0_per_cell(l_torus: int, *, jz: float = 1.0) -> float:
+    """Vortex-free ground energy per unit cell on an `l x l` torus (Jx = Jy = 1), lowest of the four boundary twists."""
+    m = KitaevHoneycombModel(int(l_torus), int(l_torus), jx=1.0, jy=1.0, jz=float(jz))
+    twists = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+    energies = np.array([m.projected_sector_ground_energy(m.uniform_flux_bonds(tw)) for tw in twists], dtype=np.float64)
+    return float(np.min(energies)) / float(l_torus * l_torus)
+
+
+def _spin1_ring_e0_and_gap(n_sites: int, *, J: float = 1.0) -> Tuple[float, float]:
+    """E0 and the gap E0(S^z = 1) - E0(S^z = 0) of the periodic S = 1 Heisenberg chain by sector Lanczos ED."""
+    from .spin1 import Spin1HaldaneChain
+
+    r = Spin1HaldaneChain(int(n_sites), bc="periodic", J=float(J)).exact_sector_ed(compute_gap=True)
+    return float(r["energy"]), float(r["haldane_gap"])
+
+
+def _square_heisenberg_4x4_e_and_s_pipi(*, j2: float = 0.0) -> Tuple[float, float]:
+    """E/N and S(pi, pi) of the 4 x 4 periodic J1-J2 square lattice (J1 = 1) by U(1) sector ED (S^z = 0 sector)."""
+    from .lab import build_pauli_hamiltonian
+    from .lattice_graph import CrystalSpinGraph
+
+    g = CrystalSpinGraph.square_j1_j2(4, 4, J1=1.0, J2=float(j2), bc_x="periodic", bc_y="periodic")
+    _, _, native = build_pauli_hamiltonian(g.to_spec())
+    r = native.exact_u1_sector_ed(n_down=8, include_zeeman=True, compute_gap=False, compute_correlations=True, seed=42)
+    corr = np.asarray(r["szz_corr_matrix"], dtype=np.float64)
+    pos = np.asarray(native.site_positions, dtype=np.float64)
+    sign = (-1.0) ** (np.rint(pos[:, 0]) + np.rint(pos[:, 1]))
+    n_s = float(corr.shape[0])
+    return float(r["energy"]) / n_s, float(sign @ corr @ sign) / n_s
 
 
 # ============================================================================
@@ -947,6 +997,11 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
     hh_spec_err = float(worst(np.abs(ev_real - ev_bloch)))
     hh_degree = np.bincount(np.concatenate([hh._b_a, hh._b_b]), minlength=hh.P)
     hh_geom_err = float(worst(abs(hh.shortest_loop_girth() - 10), np.abs(hh_degree - 3)))
+    # 4) Literature: Kitaev's vortex-free energy per unit cell, on a 36 x 36 torus (lowest boundary twist; the
+    #    k-space limit is -1.5745972, so the finite-size error 9e-6 fits inside the 5e-5 printed precision).
+    kit_e_cell = _kitaev_vortex_free_e0_per_cell(36)
+    kit_lit_err = abs(kit_e_cell - KITAEV2006_VORTEX_FREE_E0_PER_CELL)
+    kit_lit_tol = 5.0e-5  # definition: half a unit in the last digit of the published -1.5746
     return CrossCheckItem(
         suite="kitaev_representations",
         title="Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench) & 3D Hyperhoneycomb Majorana Bands",
@@ -954,29 +1009,35 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(within(disc, tol) and within(hh_spec_err, 1.0e-10 * hh_scale) and within(hh_geom_err, 0.5)),
+        passed=(within(disc, tol) and within(hh_spec_err, 1.0e-10 * hh_scale) and within(hh_geom_err, 0.5)
+                and within(kit_lit_err, kit_lit_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("free_majorana_e0_vs_ed", maj_err, tol, "independent_implementation", e_ref,
-                        subject=("kitaev",), against=("lab",), reference="Lanczos ED of the spin model"),
+                        subject=("kitaev",), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
             CheckRecord("camps_e0_vs_ed", camps_err, tol, "independent_implementation", e_ref,
-                        subject=("camps",), against=("lab",), reference="Lanczos ED of the spin model"),
+                        subject=("camps",), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
             CheckRecord("flux_sectors_u_vs_majorana", float(fx["thermo_energy_max_abs_err"]), tol,
                         "independent_implementation", e_ref, subject=("sectors",), against=("kitaev",),
-                        reference="free-Majorana Pfaffian thermodynamics"),
+                        reference="free-Majorana Pfaffian thermodynamics", exact_reference="free_fermion"),
             CheckRecord("flux_sectors_quench_vs_majorana", float(fx["realtime_s_aa_max_abs_err"]), tol,
                         "independent_implementation", subject=("sectors",), against=("kitaev",),
-                        reference="free-Majorana 2-vison quench"),
+                        reference="free-Majorana 2-vison quench", exact_reference="free_fermion"),
             CheckRecord("vortex_free_twist_energy", float(fx["twist_energy_abs_err"]) / float(fx["num_spins"]), tol,
                         "independent_implementation", e_ref, subject=("kitaev",), against=("sectors",),
-                        reference="spin-space flux-sector ground energy"),
+                        reference="spin-space flux-sector ground energy", exact_reference="ED"),
             CheckRecord("hyperhoneycomb_real_space_vs_bloch_spectrum", hh_spec_err, 1.0e-10 * hh_scale,
                         "independent_implementation", hh_scale, subject=("kitaev3d",), against=("kitaev3d",),
                         reference="4x4 Bloch Majorana Hamiltonian on the commensurate k-grid",
-                        note="shares the unit-cell bond table with the real-space lattice; tolerance 1e-10 x bandwidth"),
+                        note="shares the unit-cell bond table with the real-space lattice; tolerance 1e-10 x bandwidth", exact_reference="free_fermion"),
             CheckRecord("hyperhoneycomb_10_3_b_geometry", hh_geom_err, 0.5, "analytic", 10.0, subject=("kitaev3d",),
                         reference="(10,3)b net: every site trivalent, shortest loop of 10 bonds",
                         note="max(|girth - 10|, |degree - 3|)"),
+            CheckRecord("vortex_free_e0_per_cell_vs_kitaev2006", kit_lit_err, kit_lit_tol, "literature",
+                        abs(KITAEV2006_VORTEX_FREE_E0_PER_CELL), subject=("kitaev",),
+                        reference="Kitaev, Ann. Phys. 321, 2 (2006), App. A: E0 = -1.5746 per unit cell",
+                        note="36 x 36 torus, lowest of 4 boundary twists; tolerance = printed precision",
+                        exact_reference="free_fermion"),
         ),
         details={
             "gs_err_per_spin": gs_err,
@@ -984,6 +1045,7 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
             "quench_err": fx["realtime_s_aa_max_abs_err"],
             "vortex_free_twist_energy_err": fx["twist_energy_abs_err"],
             "hyperhoneycomb_spectrum_err": hh_spec_err,
+            "kitaev_vortex_free_e0_per_cell_36x36": kit_e_cell,
         },
     )
 
@@ -1009,9 +1071,9 @@ def _suite_stabilizer_vs_statevector(seed: int) -> CrossCheckItem:
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("stabilizer_tableau_e0_vs_ed", stab_err, tol, "independent_implementation", e_ref,
-                        subject=("clifford", "kitaev"), against=("lab",), reference="Lanczos ED of the spin model"),
+                        subject=("clifford", "kitaev"), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
             CheckRecord("chi1_camps_e0_vs_ed", camps_err, tol, "independent_implementation", e_ref,
-                        subject=("camps",), against=("lab",), reference="Lanczos ED of the spin model"),
+                        subject=("camps",), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
         ),
     )
 
@@ -1028,14 +1090,22 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
     mps_err = float(per["mps"]["abs_energy_error_per_spin"])
     disc = worst(aklt_err, ed_err, mps_err)
     tol = 1.0e-8
+    # Literature: periodic Heisenberg (beta_bq = 0) rings N = 8, 10 against the exact-diagonalization table of
+    # Golinelli et al. (12 decimals; stated precision better than 1e-11). Our sector Lanczos agrees to ~1e-12.
+    lit_e_err, lit_gap_err = [], []
+    for n_ring, (e_lit, gap_lit) in GOLINELLI1994_SPIN1_RING_E0_GAP.items():
+        e_n, gap_n = _spin1_ring_e0_and_gap(n_ring)
+        lit_e_err.append(abs(e_n - e_lit))
+        lit_gap_err.append(abs(gap_n - gap_lit))
+    lit_tol = 1.0e-10  # definition: 10 x the precision stated with the published table
     return CrossCheckItem(
         suite="spin1_aklt_spt",
-        title="Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG",
-        methods_compared=("AKLT_Exact_MPS", "U1_Sector_ED", "Spin1_DMRG"),
+        title="Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG & Golinelli 1994 Heisenberg Rings",
+        methods_compared=("AKLT_Exact_MPS", "U1_Sector_ED", "Spin1_DMRG", "Golinelli_1994_ED_Table"),
         metric_name="max(|E_bond + 2/3|, |ΔE0/L|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(within(disc, tol)),
+        passed=(within(disc, tol) and within(worst(*lit_e_err, *lit_gap_err), lit_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("aklt_bond_energy", aklt_err, tol, "analytic", 2.0 / 3.0, subject=("spin1",),
@@ -1044,7 +1114,16 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
                         subject=("spin1",), against=("spin1",), reference="chi = 2 AKLT MPS"),
             CheckRecord("fsa_dmrg_e0_vs_aklt_mps", mps_err, tol, "independent_implementation", e_ref,
                         subject=("spin1",), against=("spin1",), reference="chi = 2 AKLT MPS"),
+            CheckRecord("heisenberg_ring_e0_vs_golinelli1994", float(worst(*lit_e_err)), lit_tol, "literature",
+                        abs(GOLINELLI1994_SPIN1_RING_E0_GAP[8][0]), subject=("spin1",),
+                        reference="Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I", note="N = 8, 10",
+                        exact_reference="ED"),
+            CheckRecord("heisenberg_ring_gap_vs_golinelli1994", float(worst(*lit_gap_err)), lit_tol, "literature",
+                        GOLINELLI1994_SPIN1_RING_E0_GAP[10][1], subject=("spin1",),
+                        reference="Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I", note="N = 8, 10",
+                        exact_reference="ED"),
         ),
+        details={"golinelli1994_e0_abs_err": lit_e_err, "golinelli1994_gap_abs_err": lit_gap_err},
     )
 
 
@@ -1076,11 +1155,11 @@ def _suite_fermion_and_kondo(seed: int) -> CrossCheckItem:
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("hubbard_fermionic_camps_e0_vs_ed", err_f_camps, tol, "independent_implementation", e_hub,
-                        subject=("fermion",), against=("fermion",), reference="canonical (N_up, N_dn) sector ED"),
+                        subject=("fermion",), against=("fermion",), reference="canonical (N_up, N_dn) sector ED", exact_reference="ED"),
             CheckRecord("hubbard_mps_e0_vs_ed", err_f_mps, tol, "independent_implementation", e_hub,
-                        subject=("fermion",), against=("fermion",), reference="canonical (N_up, N_dn) sector ED"),
+                        subject=("fermion",), against=("fermion",), reference="canonical (N_up, N_dn) sector ED", exact_reference="ED"),
             CheckRecord("kondo_hybrid_camps_e0_vs_ed", err_k, tol, "independent_implementation", e_kondo,
-                        subject=("kondo",), against=("kondo",), reference="canonical (N_c, 2S^z) sector ED"),
+                        subject=("kondo",), against=("kondo",), reference="canonical (N_c, 2S^z) sector ED", exact_reference="ED"),
         ),
     )
 
@@ -1111,13 +1190,14 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
     # - two exact evaluations (Jordan-Wigner, U(1) sectors vs full Lehmann) differ only by roundoff, so
     #   1e-10 of the signal leaves six orders of magnitude above double precision;
     # - TFD purification is a deterministic approximation (finite dbeta, chi_max) and is held to 0.1 % of the
-    #   signal. Negative control: a 1 % error in the coupling changes u by ~1 % (tests/test_verification_map.py).
+    #   signal. Negative control: a 1 % error in the coupling changes u by ~1 % (tests/test_cross_check_strength.py).
     rel_tol = {"free_xx_exact": 1.0e-10, "sector_exact": 1.0e-10, "purification": 1.0e-3}
     ft_meta = {
         "free_xx_exact": ("analytic", ("ftlm",), (), "Jordan-Wigner free fermions"),
         "sector_exact": ("independent_implementation", ("sectors",), ("ftlm",), "full-2^L Lehmann Gibbs"),
         "purification": ("independent_implementation", ("purification",), ("ftlm",), "full-2^L Lehmann Gibbs"),
     }
+    ft_exact = "ED" if rep.reference_solver == "exact_full" else ""
     ft_checks = []
     for s_name, (kind, subj, agn, ref_label) in ft_meta.items():
         run_s = rep.runs.get(s_name, {})
@@ -1126,18 +1206,20 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
         rt = rel_tol[s_name]
         ft_checks.append(CheckRecord(f"{s_name}_u_vs_{rep.reference_solver}", float(run_s.get("max_abs_energy_diff_meV", math.nan)),
                                      rt * float(u_scale if u_scale is not None else math.nan), kind, u_scale,
-                                     subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |u|"))
+                                     subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |u|",
+                                     exact_reference=ft_exact if kind == "independent_implementation" else ""))
         if run_s.get("max_abs_chi_zz_diff_emu_mol") is not None:
             ft_checks.append(CheckRecord(f"{s_name}_chi_zz_vs_{rep.reference_solver}", float(run_s["max_abs_chi_zz_diff_emu_mol"]),
                                          rt * float(x_scale if x_scale is not None else math.nan), kind, x_scale,
-                                         subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |chi_zz|"))
+                                         subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |chi_zz|",
+                                         exact_reference=ft_exact if kind == "independent_implementation" else ""))
     if ref_run.get("u_meV") is not None and ref_run.get("chi_zz_emu_per_mol") is not None:
         ft_checks.append(_z_check("metts_u_vs_exact_full", metts_r.internal_energy_per_site_meV, metts_r.internal_energy_err_meV,
                                   ref_run["u_meV"], subject=("metts",), against=("ftlm",),
-                                  reference_label="full-2^L Lehmann Gibbs"))
+                                  reference_label="full-2^L Lehmann Gibbs", exact_reference=ft_exact))
         ft_checks.append(_z_check("metts_chi_zz_vs_exact_full", metts_r.chi_kubo_tensor_emu_per_mol[:, 2, 2],
                                   metts_r.chi_kubo_tensor_err_emu_per_mol[:, 2, 2], ref_run["chi_zz_emu_per_mol"],
-                                  subject=("metts",), against=("ftlm",), reference_label="full-2^L Lehmann Gibbs"))
+                                  subject=("metts",), against=("ftlm",), reference_label="full-2^L Lehmann Gibbs", exact_reference=ft_exact))
     return CrossCheckItem(
         suite="finite_t_four_way",
         title="Finite-T Methods: Free-Fermion JW vs Full-2^L Gibbs vs U(1) Sectors vs TFD Purification vs METTS",
@@ -1188,10 +1270,10 @@ def _suite_dynamics_and_nmr_t1(seed: int) -> CrossCheckItem:
             CheckRecord("barthel_tfd_wightman_vs_lehmann", float(rep.wightman_tensor_max_abs_diff), tol,
                         "independent_implementation", subject=("thermo_dynamics",), against=("thermo_dynamics",),
                         reference="exact full-spectrum Lehmann (separate code path)",
-                        note="absolute, on spin-1/2 correlators |C_ab(t)| <= 1/4"),
+                        note="absolute, on spin-1/2 correlators |C_ab(t)| <= 1/4", exact_reference="ED"),
             CheckRecord("barthel_tfd_moriya_t1_vs_lehmann", float(rep.nmr_inv_t1_max_rel_diff), tol / 0.1,
                         "independent_implementation", 1.0, subject=("thermo_dynamics",), against=("thermo_dynamics",),
-                        reference="exact full-spectrum Lehmann (separate code path)", note="relative error of 1/T1"),
+                        reference="exact full-spectrum Lehmann (separate code path)", note="relative error of 1/T1", exact_reference="ED"),
         ),
         details={"t1_rel_diff": rep.nmr_inv_t1_max_rel_diff, "wightman_diff": rep.wightman_tensor_max_abs_diff},
     )
@@ -1249,7 +1331,7 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
                         reference="Rau-Lee-Kee closed form"),
             CheckRecord("multilevel_cef_exact_vs_purification", lme_diff, lme_tol, "independent_implementation", 1.0,
                         note="relative to max |chi|", subject=("purification",), against=("multiplet_lattice",),
-                        reference="multi-level CEF exact_full Lehmann"),
+                        reference="multi-level CEF exact_full Lehmann", exact_reference="ED"),
         ),
         details={
             "rlk_max_rel_diff": rlk_diff,
@@ -1285,7 +1367,7 @@ def _suite_impurity_and_dmft_limits(seed: int) -> CrossCheckItem:
     imp_checks = (
         CheckRecord("finite_t_sector_lehmann_vs_zero_t_lanczos_A", spec_diff, tol, "independent_implementation",
                     subject=("dmft",), against=("impurity",), reference="T = 0 continued-fraction Lanczos",
-                    note="absolute, A_f(w) in 1/meV"),
+                    note="absolute, A_f(w) in 1/meV", exact_reference="ED"),
         CheckRecord("u0_greens_vs_resolvent", u0_err, tol, "analytic", subject=("dmft",),
                     reference="non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta)"),
         CheckRecord("bethe_dmft_fixed_point_residual", dmft_err, tol, "self_consistency", subject=("dmft",),
@@ -1349,14 +1431,21 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     z_cl = worst(du_cl / np.maximum(np.asarray(mc_cl.internal_energy_per_site_err_meV, dtype=np.float64), 1.0e-300))
     z_cl_tol = 4.0
 
+    # Literature: 4 x 4 periodic square-lattice Heisenberg ground state (lattice_graph + plateaus U(1) ED) against
+    # the exact values Sandvik lists for his SSE benchmark; tolerance = half a unit in the last printed digit.
+    e_sq, s_sq = _square_heisenberg_4x4_e_and_s_pipi()
+    sq_e_err = abs(e_sq - SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI[0])
+    sq_s_err = abs(s_sq - SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI[1])
+    sq_e_tol, sq_s_tol = 5.0e-7, 5.0e-6  # definition: printed precision of -0.701780 and 1.47481
+
     # Exact components (ED vs LSWT in the saturated phase, dimer product state) in units of 1e-11 meV.
-    disc = worst(err_1mag / 1.0e-11, err_ss / 1.0e-11, float(z_cl) / z_cl_tol)
+    disc = worst(err_1mag / 1.0e-11, err_ss / 1.0e-11, float(z_cl) / z_cl_tol, sq_e_err / sq_e_tol, sq_s_err / sq_s_tol)
     tol = 1.0
     return CrossCheckItem(
         suite="plateaus_lswt_classical",
         title="Bernu-12 1-Magnon ED vs Colpa LSWT, SS Dimer ED vs chi=1 CAMPS & Fisher Analytic vs Classical O(3) MC",
         methods_compared=("1Magnon_ED_vs_Colpa_LSWT", "SS_Plateau_ED_vs_chi1_CAMPS", "Fisher1964_vs_Classical_MC"),
-        metric_name="max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4)",
+        metric_name="max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4, 4x4 |ΔE/N| / 5e-7, |ΔS(π,π)| / 5e-6)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=within(disc, tol),
@@ -1364,11 +1453,19 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
         checks=(
             CheckRecord("bernu12_1magnon_ed_vs_colpa_lswt", err_1mag, 1.0e-11, "independent_implementation",
                         float(np.max(np.abs(ed_gaps))), subject=("lswt",), against=("plateaus",),
-                        reference="1-magnon sector ED (LSWT is exact above saturation)"),
+                        reference="1-magnon sector ED (LSWT is exact above saturation)", exact_reference="ED"),
             CheckRecord("ss_dimer_product_state", err_ss, 1.0e-11, "analytic", 0.375, subject=("lab", "camps", "plateaus"),
                         reference="Shastry-Sutherland dimer singlet, -3/8 J per spin"),
             CheckRecord("fisher_vs_classical_mc_z", float(z_cl), z_cl_tol, "analytic",
                         note="z-score in units of the MC error bar", subject=("classical_mc",), reference="Fisher (1964)"),
+            CheckRecord("square_4x4_e_per_site_vs_sandvik1997", sq_e_err, sq_e_tol, "literature",
+                        abs(SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI[0]), subject=("lattice_graph", "plateaus"),
+                        reference="Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780",
+                        exact_reference="ED"),
+            CheckRecord("square_4x4_s_pipi_vs_sandvik1997", sq_s_err, sq_s_tol, "literature",
+                        SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI[1], subject=("lattice_graph", "plateaus"),
+                        reference="Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 S(pi, pi) = 1.47481",
+                        exact_reference="ED"),
         ),
         details={
             "bernu12_1mag_diff_meV": err_1mag,
@@ -1376,6 +1473,8 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
             "fisher_mc_diff_meV": err_cl,
             "fisher_mc_max_z": float(z_cl),
             "fisher_mc_err_meV": [float(x) for x in mc_cl.internal_energy_per_site_err_meV],
+            "square_4x4_e_per_site": e_sq,
+            "square_4x4_s_pipi": s_sq,
         },
     )
 
@@ -1416,7 +1515,7 @@ def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
         ex16["energy_per_spin_K"],
         subject=("spin_ice",),
         against=("spin_ice",),
-        reference_label="exact 2^16-state partition function",
+        reference_label="exact 2^16-state partition function", exact_reference="exact_enumeration",
     )
     ew_tol = 3.0e-3
     return CrossCheckItem(
@@ -1472,15 +1571,15 @@ def _suite_thermal_hall_and_bec_qcp(seed: int) -> CrossCheckItem:
     th_checks = (
         CheckRecord("colpa_berry_omega_vs_1magnon_bloch", float(th_lim["exact_1magnon_vs_colpa_max_omega_err_meV"]), tol,
                     "independent_implementation", subject=("thermal_hall",), against=("thermal_hall",),
-                    reference="exact 1-magnon Bloch Hamiltonian (separate code path)"),
+                    reference="exact 1-magnon Bloch Hamiltonian (separate code path)", exact_reference="ED"),
         CheckRecord("colpa_kappa_vs_1magnon_bloch", float(th_lim["exact_1magnon_vs_colpa_max_kappa_err"]), tol,
                     "independent_implementation", subject=("thermal_hall",), against=("thermal_hall",),
-                    reference="exact 1-magnon Bloch Hamiltonian (separate code path)"),
+                    reference="exact 1-magnon Bloch Hamiltonian (separate code path)", exact_reference="ED"),
         CheckRecord("random_u1_gauge_invariance", float(th_lim["random_u1_gauge_invariance_residual"]), tol,
                     "self_consistency", subject=("thermal_hall",), note="Berry curvature under a random U(1) gauge"),
         CheckRecord("isolated_dimer_triplon_vs_4spin_ed", float(th_lim["isolated_dimer_triplon_vs_ed16_max_err_meV"]), tol,
                     "independent_implementation", subject=("thermal_hall",), against=("thermal_hall",),
-                    reference="16-state 4-spin ED"),
+                    reference="16-state 4-spin ED", exact_reference="ED"),
         CheckRecord("open_cluster_kubo_ward_identity", float(ward.ward_identity_eta0_residual), tol, "analytic",
                     subject=("thermal_hall",), reference="Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent"),
         CheckRecord("open_cluster_origin_shift_invariance", float(ward.origin_shift_invariance_residual), tol,
@@ -1564,7 +1663,7 @@ def _suite_disorder_sdrg_and_stretched_nmr(seed: int) -> CrossCheckItem:
         checks=(
             CheckRecord("sdrg_gap_vs_4spin_ed", sdrg_rel_err, sdrg_tol, "independent_implementation", 1.0,
                         note="relative gap error; tolerance = 2 J_weak/J_strong (perturbative order)",
-                        subject=("disorder",), against=("inline_dense_ed",), reference="4-spin dense ED"),
+                        subject=("disorder",), against=("inline_dense_ed",), reference="4-spin dense ED", exact_reference="ED"),
             CheckRecord("pollak_johnston_beta_half", johnston_err, johnston_tol, "analytic", 0.5,
                         note="fitter on noise-free synthetic data with known answer", subject=("disorder",),
                         reference="Pollak-Johnston: <T1> = 2 T1* for beta = 1/2"),
@@ -1767,7 +1866,7 @@ def _suite_automatic_symmetry_reduction(seed: int) -> CrossCheckItem:
         if with_t1:
             parts.append(float(v["dynamics_comparison"]["nmr_inv_t1_max_rel_diff_same_broadening"]))
         return CheckRecord(name, worst(*parts), tol, "independent_implementation", subject=("symmetry",),
-                           against=("ftlm", "thermo_dynamics"), reference="unreduced full-2^N spectrum, Gibbs and Lehmann",
+                           against=("ftlm", "thermo_dynamics"), reference="unreduced full-2^N spectrum, Gibbs and Lehmann", exact_reference="ED",
                            note="spectrum, S_ab(q, w; T)" + (", chi_ab" if with_chi else "") + (", 1/T1" if with_t1 else ""))
 
     sym_checks = (
@@ -1980,10 +2079,10 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     # so the 10-bin bound is conservative here).
     u_check = _z_check("tpq_u_vs_exact_gibbs", tpq_th.internal_energy_per_site_meV, tpq_th.internal_energy_err_meV,
                        ex_th.internal_energy_per_site_meV, subject=("tpq",), against=("ftlm",),
-                       reference_label="full-2^N Lehmann Gibbs")
+                       reference_label="full-2^N Lehmann Gibbs", exact_reference="ED")
     chi_check = _z_check("tpq_chi_vs_exact_gibbs", tpq_th.chi_iso_emu_per_mol, tpq_th.chi_iso_err_emu_per_mol,
                          ex_th.chi_iso_emu_per_mol, subject=("tpq",), against=("ftlm",),
-                         reference_label="full-2^N Lehmann Gibbs")
+                         reference_label="full-2^N Lehmann Gibbs", exact_reference="ED")
     disc = worst(u_check.measured, chi_check.measured, tpq_z["z"])
     return CrossCheckItem(
         suite="tpq_and_zero_t_mps_dynamics",
@@ -2001,10 +2100,10 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
             CheckRecord("tpq_realtime_sqw_vs_exact_lehmann_z", float(tpq_z["z"]), tpq_z_tol, "independent_implementation",
                         1.0, error_bar=float(tpq_z["rel_l2_sem"]),
                         note=f"z-score from {n_batches} independent batches; 50% temperature error gives z >= 3.7",
-                        subject=("tpq",), against=("thermo_dynamics",), reference="exact Lehmann S(q, w; T)"),
+                        subject=("tpq",), against=("thermo_dynamics",), reference="exact Lehmann S(q, w; T)", exact_reference="ED"),
             CheckRecord("zero_t_static_sq_ed_vs_mps", z0_m0_err, tol, "independent_implementation",
                         subject=("mps_dynamics", "camps"), against=("mps_dynamics",),
-                        reference="T = 0 Lanczos ED (separate code path)"),
+                        reference="T = 0 Lanczos ED (separate code path)", exact_reference="ED"),
         ),
         details={
             "tpq_u_err_meV": tpq_u_err,
@@ -2043,8 +2142,14 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     # |int A_exact - 1| only measures how much of the EXACT spectrum falls outside the frequency window, so it
     # is reported but not part of the verdict. The continuation is judged by its L1 error relative to the L1
     # distance to exact spectra of slightly wrong models (U +- 20%, eps_f + 0.3 meV): ratio < 1 means the
-    # method resolves such a change. Measured: Nevanlinna 0.29, Pade 0.87, MaxEnt 1.6 (noise-free MaxEnt
-    # does NOT resolve it; its cosine similarity 0.92 is kept only as a qualitative check, flagged weak).
+    # method resolves such a change, and that is the tolerance for both Nevanlinna and Pade. Measured:
+    # Nevanlinna 0.29 (python) / 0.20 (C++), Pade 0.87, MaxEnt 1.6 (noise-free MaxEnt does NOT resolve it;
+    # its cosine similarity 0.92 is kept only as a qualitative check, flagged weak).
+    # The Nevanlinna value is set by the rounding of the float64 Matsubara input: the Pick matrix is
+    # numerically singular from 8 nodes on (min/max eigenvalue ~1e-16), and relative input noise of 1e-16
+    # moves the ratio over 0.18-0.78 (40 draws; 25% of them above the former tolerance 0.5, which had been
+    # set on one rounding and failed on Linux C++ CI). Pade stays at 0.84-0.87. The stability of the verdict
+    # under 1e-16 input noise is tested in tests/test_cross_check_strength.py.
     exact_window_loss = abs(float(imp_bench["exact_zero_moment"]) - 1.0)
     min_cos = float(np.min(np.array(list(imp_bench["cosine_similarity_vs_exact_lehmann"].values()), dtype=np.float64)))
     res_ratio = dict(imp_bench["l1_error_over_min_control"])
@@ -2078,7 +2183,7 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     drude_ok = bool(dc_vec[0] > 50.0 and opt_mat[0, 0] > 2.0 * opt_mat[0, -1] and arpes.audit["strictly_nonnegative"])
 
     disc = worst(
-        float(res_ratio["nevanlinna"]) / 0.5,
+        float(res_ratio["nevanlinna"]) / 1.0,
         float(res_ratio["pade"]) / 1.0,
         c4_opt_rel / 1.0e-9,
         (1.0 - min_cos) / (1.0 - 0.90),
@@ -2088,21 +2193,22 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
         suite="analytic_continuation_spectroscopy",
         title="Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES / Optical Drude",
         methods_compared=("Nevanlinna_Pick_80Digit", "Bryan_SVD_MaxEnt", "Thiele_Pade_80Digit", "Exact_Lehmann_SIAM_and_FLEX"),
-        metric_name="max(L1_Nev/ctrl / 0.5, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
+        metric_name="max(L1_Nev/ctrl / 1, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=bool(imp_bench["pick_is_causal"] and imp_bench["all_causal"] and drude_ok and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
-            CheckRecord("nevanlinna_l1_over_wrong_model_l1", float(res_ratio["nevanlinna"]), 0.5, "independent_implementation",
-                        1.0, note="< 1 resolves U +- 20% / eps_f + 0.3 meV", subject=("analytic_continuation",),
-                        against=("dmft",), reference="exact multi-sector Lehmann A_f(w)"),
+            CheckRecord("nevanlinna_l1_over_wrong_model_l1", float(res_ratio["nevanlinna"]), 1.0, "independent_implementation",
+                        1.0, note="< 1 resolves U +- 20% / eps_f + 0.3 meV; 0.18-0.78 under 1e-16 input rounding",
+                        subject=("analytic_continuation",),
+                        against=("dmft",), reference="exact multi-sector Lehmann A_f(w)", exact_reference="ED"),
             CheckRecord("pade_l1_over_wrong_model_l1", float(res_ratio["pade"]), 1.0, "independent_implementation", 1.0,
-                        subject=("analytic_continuation",), against=("dmft",), reference="exact multi-sector Lehmann A_f(w)"),
+                        subject=("analytic_continuation",), against=("dmft",), reference="exact multi-sector Lehmann A_f(w)", exact_reference="ED"),
             CheckRecord("maxent_one_minus_cosine_vs_exact", 1.0 - float(imp_bench["cosine_similarity_vs_exact_lehmann"]["maxent"]),
                         0.10, "independent_implementation", 1.0,
                         weakness="qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U",
-                        subject=("analytic_continuation",), against=("dmft",), reference="exact multi-sector Lehmann A_f(w)"),
+                        subject=("analytic_continuation",), against=("dmft",), reference="exact multi-sector Lehmann A_f(w)", exact_reference="ED"),
             CheckRecord("flex_optical_c4", c4_opt_rel, 1.0e-9, "analytic", 1.0, subject=("fluctuation_flex", "analytic_continuation"),
                         reference="C4 symmetry: sigma_xx = sigma_yy"),
         ),
@@ -2178,7 +2284,7 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
     rixs_checks = (
         CheckRecord("raman_free_majorana_vs_spin_ed", maj_ed_diff, 1.0e-11, "independent_implementation",
                     float(np.max(np.abs(r_ed.intensity_per_site))), subject=("rixs_raman", "kitaev"), against=("rixs_raman",),
-                    reference="full-2^P spin ED Loudon-Fleury Raman"),
+                    reference="full-2^P spin ED Loudon-Fleury Raman", exact_reference="ED"),
         CheckRecord("raman_isotropic_kitaev_xx_eq_xy_a1g_zero", knolle_iso_diff, 1.0e-11, "analytic",
                     float(np.max(np.abs(r_xx.intensity_per_site))), subject=("rixs_raman",),
                     reference="isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014))"),
@@ -2477,20 +2583,20 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     sse_stoch = (
         _z_check("sse_u_vs_exact_gibbs", sse_hc.internal_energy_per_site_meV, sse_hc.internal_energy_err_meV,
                  ex_hc.internal_energy_per_site_meV, subject=("sse_qmc",), against=("ftlm",),
-                 reference_label="full-2^8 Lehmann Gibbs"),
+                 reference_label="full-2^8 Lehmann Gibbs", exact_reference="ED"),
         _z_check("sse_chi_parallel_vs_exact_gibbs", sse_hc.chi_parallel_emu_per_mol, sse_hc.chi_parallel_err_emu_per_mol,
-                 chi_ex_par, subject=("sse_qmc",), against=("ftlm",), reference_label="full-2^8 Lehmann Gibbs"),
+                 chi_ex_par, subject=("sse_qmc",), against=("ftlm",), reference_label="full-2^8 Lehmann Gibbs", exact_reference="ED"),
         _z_check("sse_winding_stiffness_vs_twisted_bc", sse_r4.spin_stiffness_axes_per_site_meV[0, 0],
                  sse_r4.spin_stiffness_axes_err_meV[0, 0], rho_exact, subject=("sse_qmc",), against=("inline_dense_ed",),
-                 reference_label="d^2F/dtheta^2 of the twisted ring (dense ED)"),
+                 reference_label="d^2F/dtheta^2 of the twisted ring (dense ED)", exact_reference="ED"),
         _z_check("sse_matsubara_chi_zz_vs_lehmann", sse_r4.chi_zz_matsubara[0, 1], sse_r4.chi_zz_matsubara_err[0, 1],
                  chi_ex_pi, subject=("sse_qmc",), against=("inline_dense_ed",),
-                 reference_label="Matsubara Lehmann sum (dense ED)"),
+                 reference_label="Matsubara Lehmann sum (dense ED)", exact_reference="ED"),
         _z_check("sse_worm_chi_perp_vs_lehmann",
                  [float(sse_r4.transverse_staggered_susceptibility_per_meV[0]), float(sse_r4.chi_perp_static_q[0, 1])],
                  [float(sse_r4.transverse_staggered_susceptibility_err_per_meV[0]), float(sse_r4.chi_perp_static_q_err[0, 1])],
                  [chi_perp_pi_exact, chi_perp_pi_exact], subject=("sse_qmc",), against=("inline_dense_ed",),
-                 reference_label="static Kubo chi_perp (dense ED)", note="worm and q-resolved estimators of chi_perp(pi)"),
+                 reference_label="static Kubo chi_perp (dense ED)", note="worm and q-resolved estimators of chi_perp(pi)", exact_reference="ED"),
     )
     sse_z = {c.name: float(c.measured) for c in sse_stoch}
     disc = worst([c.measured for c in sse_stoch])
@@ -2736,11 +2842,11 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
     tj_checks = (
         CheckRecord("graded_dmrg_e0_vs_combinadic_ed", ed_dmrg_e_err, 2.5e-4, "independent_implementation",
                     abs(float(r_ed["energy_per_site"])), subject=("tj_model",), against=("tj_model",),
-                    reference="combinadic (D_occ, D_spin) sector ED"),
+                    reference="combinadic (D_occ, D_spin) sector ED", exact_reference="ED"),
         CheckRecord("graded_dmrg_interband_pairing_vs_ed", ed_dmrg_pair_err, 1.0e-2 * abs(float(r_ed["pair_interband_BA_conn"])),
                     "independent_implementation", abs(float(r_ed["pair_interband_BA_conn"])), subject=("tj_model",),
                     against=("tj_model",), reference="combinadic (D_occ, D_spin) sector ED",
-                    note="tolerance 1 % of the correlation: a converged DMRG observable"),
+                    note="tolerance 1 % of the correlation: a converged DMRG observable", exact_reference="ED"),
         CheckRecord("sw_3site_energy_order", abs(p_3s - 2.0), p_3s_err, "analytic", 2.0,
                     subject=("effective_models", "tj_model", "multilayer_hubbard"),
                     reference="Schrieffer-Wolff: with 3-site terms the energy error is O(t^3/U^2)",
@@ -2749,10 +2855,10 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         CheckRecord("single_particle_spectra_vs_dense_sw_hubbard", spec_err, 1.0e-9 * spec_scale, "independent_implementation",
                     spec_scale, subject=("tj_model",), against=("inline_dense_ed",),
                     reference="second-order Schrieffer-Wolff Hamiltonian from the Hubbard Fock space (dense ED)",
-                    note="max |A_tJ - A_ref| over k, w and both channels; tolerance 1e-9 x max A (roundoff)"),
+                    note="max |A_tJ - A_ref| over k, w and both channels; tolerance 1e-9 x max A (roundoff)", exact_reference="ED"),
         CheckRecord("grand_canonical_purification_u_vs_exact_gibbs", thermo_u_err, tol, "independent_implementation",
                     float(np.max(np.abs(g_ex.internal_energy_per_site_meV))), subject=("purification",),
-                    against=("tj_model",), reference="grand-canonical exact Gibbs"),
+                    against=("tj_model",), reference="grand-canonical exact Gibbs", exact_reference="ED"),
     )
     return CrossCheckItem(
         suite="tj_lattice_and_sw_limit",

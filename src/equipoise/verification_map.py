@@ -119,6 +119,17 @@ KIND_STYLE: Dict[str, Tuple[str, str, str]] = {
     "same_code_regression": ("#ca8a04", "same-code regression (weak)", "同一コード回帰（弱い）"),
 }
 
+#: Colour of a check whose reference is exact (`CheckRecord.exact_reference`: ED, exact enumeration, exact
+#: free-fermion solution); other independent implementations keep the colour of their kind.
+EXACT_COLOR = "#ea580c"
+
+#: Exact method -> (node tag, English name, Japanese name).
+EXACT_STYLE: Dict[str, Tuple[str, str, str]] = {
+    "ED": ("ED", "ED", "ED"),
+    "exact_enumeration": ("Z", "exact enumeration", "全状態和"),
+    "free_fermion": ("FF", "free-fermion exact", "自由フェルミオン厳密解"),
+}
+
 _FAMILY_OF: Dict[str, ModuleFamily] = {m: f for f in MODULE_FAMILIES for m in f.modules}
 
 _TEXT = {
@@ -135,6 +146,9 @@ _TEXT = {
         "n_ref": "used only as a reference",
         "n_none": "no cross-check suite (unit tests only)",
         "loop": "loop: compared within the same module",
+        "exact": "independent, exact reference",
+        "approx": "independent, other method",
+        "tags": "tag after a module name: it supplies an exact reference\nED = exact diagonalization\nZ = sum over all states\nFF = free-fermion exact solution",
         "summary": "{n_checks} checks in {n_suites} suites · {n_verified} of {n_modules} modules checked by a strong check",
     },
     "ja": {
@@ -150,6 +164,9 @@ _TEXT = {
         "n_ref": "参照としてのみ使用",
         "n_none": "相互検証スイートなし（単体テストのみ）",
         "loop": "輪：同じモジュール内で比較",
+        "exact": "独立実装：厳密計算",
+        "approx": "独立実装：その他の手法",
+        "tags": "名前の後の記号：厳密参照を与える\nED＝厳密対角化、Z＝全状態和\nFF＝自由フェルミオン厳密解",
         "summary": "{n_suites} スイート・{n_checks} チェック · {n_modules} モジュール中 {n_verified} が強いチェックで検証",
     },
 }
@@ -198,7 +215,9 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
     self-consistency) itself. Checks with the same endpoints, kind and weakness share one edge.
     """
     items = list(report.get("items", []))
-    edges: Dict[Tuple[str, str, str, bool], Dict[str, Any]] = {}
+    edges: Dict[Tuple[str, str, str, bool, str], Dict[str, Any]] = {}
+    exact_for: Dict[str, set] = {}
+    n_exact = 0
     as_subject_strong: Dict[str, int] = {}
     as_subject_weak: Dict[str, int] = {}
     as_reference: Dict[str, int] = {}
@@ -231,7 +250,14 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
                 "reference_kind": kind,
                 "reference": c.get("reference") or "",
                 "weak_reasons": list(c.get("weak_reasons") or []),
+                "exact_reference": str(c.get("exact_reference") or ""),
             }
+            exact = rec["exact_reference"] if kind == "independent_implementation" else ""
+            if rec["exact_reference"]:
+                n_exact += 1
+                for a in agn:
+                    if a in _FAMILY_OF:
+                        exact_for.setdefault(a, set()).add(rec["exact_reference"])
             targets: List[str] = []
             if kind in ("analytic", "literature"):
                 targets = [f"@{kind}"]
@@ -246,8 +272,8 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
                 (as_subject_weak if weak else as_subject_strong)[s] = (as_subject_weak if weak else as_subject_strong).get(s, 0) + 1
                 for tgt in targets:
                     t = s if tgt in ("@self",) or tgt == s else tgt
-                    key = (s, t, kind, weak)
-                    e = edges.setdefault(key, {"source": s, "target": t, "kind": kind, "weak": weak, "checks": []})
+                    key = (s, t, kind, weak, exact)
+                    e = edges.setdefault(key, {"source": s, "target": t, "kind": kind, "weak": weak, "exact": exact, "checks": []})
                     e["checks"].append(rec)
             for a in agn:
                 if a in _FAMILY_OF and a not in subj:
@@ -271,6 +297,7 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
                 "n_strong": as_subject_strong.get(m, 0),
                 "n_weak": as_subject_weak.get(m, 0),
                 "n_as_reference": as_reference.get(m, 0),
+                "exact_reference_for": sorted(exact_for.get(m, set()), key=lambda k: list(EXACT_STYLE).index(k)),
             })
     counts = {s: sum(1 for n in nodes if n["status"] == s) for s in ("verified", "weak_only", "reference_only", "none")}
     return {
@@ -282,6 +309,9 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
             "n_checks": n_checks,
             "n_weak_checks": sum(1 for it in items for c in (it.get("checks") or []) if c.get("weak")),
             "by_kind": by_kind,
+            "n_exact_reference": n_exact,
+            "n_exact_independent": sum(1 for it in items for c in (it.get("checks") or [])
+                                       if c.get("exact_reference") and c.get("reference_kind") == "independent_implementation"),
             "n_modules": len(nodes),
             "n_verified": counts["verified"],
             "n_weak_only": counts["weak_only"],
@@ -394,7 +424,7 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
         s, t = e["source"], e["target"]
         if s not in pos:
             continue
-        color = KIND_STYLE.get(e["kind"], ("#000", "", ""))[0]
+        color = EXACT_COLOR if e.get("exact") else KIND_STYLE.get(e["kind"], ("#000", "", ""))[0]
         if any(not c["passed"] for c in e["checks"]):
             color = "#dc2626"
         width = min(1.4 + 0.8 * (len(e["checks"]) - 1), 5.0)
@@ -451,13 +481,18 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
         lx, ly = _CX + lr * math.cos(ang), _CY + lr * math.sin(ang)
         rot = deg + 180.0 if left else deg
         tip = f"{m}: {n['n_strong']} strong, {n['n_weak']} weak checks; reference for {n['n_as_reference']}"
+        tags = [EXACT_STYLE[k][0] for k in n.get("exact_reference_for", [])]
+        tag_svg = (f'<tspan font-size="9.5" font-weight="700" fill="{EXACT_COLOR}" dx="4">{html.escape("·".join(tags))}</tspan>'
+                   if tags else "")
+        if tags:
+            tip += "; exact reference: " + ", ".join(EXACT_STYLE[k][1] for k in n["exact_reference_for"])
         data = f' data-node="{html.escape(m)}"' if interactive_ids else ""
         out.append(
             f'<g class="vm-node"{data}><title>{html.escape(tip)}</title>'
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.5" fill="{fill}" stroke="{stroke}" stroke-width="2"{sdash}/>'
             f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="11.5" fill="{tcol}" text-anchor="{"end" if left else "start"}" '
             f'dominant-baseline="middle" transform="rotate({rot:.1f} {lx:.1f} {ly:.1f})" '
-            f'font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">{html.escape(m)}</text></g>'
+            f'font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">{html.escape(m)}{tag_svg}</text></g>'
         )
     # Legend.
     x0, y = 975, 52
@@ -470,11 +505,22 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
     y += 14
     out.append(f'<text x="{x0}" y="{y}" font-size="13" font-weight="700" fill="#0f172a">{html.escape(tx["kinds"])}</text>')
     y += 8
+    legend_rows: List[Tuple[str, str, int, bool]] = []
     for kind, (color, en, ja) in KIND_STYLE.items():
-        y += 20
-        dash = ' stroke-dasharray="5 4"' if kind in ("self_consistency", "same_code_regression") else ""
-        out.append(f'<line x1="{x0}" y1="{y - 4}" x2="{x0 + 34}" y2="{y - 4}" stroke="{color}" stroke-width="3"{dash}/>')
-        out.append(f'<text x="{x0 + 42}" y="{y}" font-size="12.5" fill="#1e293b">{html.escape(ja if lang == "ja" else en)} ({s["by_kind"].get(kind, 0)})</text>')
+        dashed = kind in ("self_consistency", "same_code_regression")
+        if kind == "independent_implementation":
+            n_ex = int(s.get("n_exact_independent", 0))
+            legend_rows.append((EXACT_COLOR, tx["exact"], n_ex, False))
+            legend_rows.append((color, tx["approx"], s["by_kind"].get(kind, 0) - n_ex, False))
+        else:
+            legend_rows.append((color, ja if lang == "ja" else en, s["by_kind"].get(kind, 0), dashed))
+    for color, label, cnt, dashed in legend_rows:
+        dash = ' stroke-dasharray="5 4"' if dashed else ""
+        for line_i, line in enumerate(_wrap(f"{label} ({cnt})", 38 if lang != "ja" else 21)):
+            y += 18 if line_i else 20
+            if line_i == 0:
+                out.append(f'<line x1="{x0}" y1="{y - 4}" x2="{x0 + 34}" y2="{y - 4}" stroke="{color}" stroke-width="3"{dash}/>')
+            out.append(f'<text x="{x0 + 42}" y="{y}" font-size="12.5" fill="#1e293b">{html.escape(line)}</text>')
     y += 28
     out.append(f'<text x="{x0}" y="{y}" font-size="13" font-weight="700" fill="#0f172a">{html.escape(tx["lines"])}</text>')
     y += 22
@@ -488,6 +534,11 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
     y += 22
     out.append(f'<circle cx="{x0 + 17}" cy="{y - 5}" r="7" fill="none" stroke="#334155" stroke-width="2"/>')
     out.append(f'<text x="{x0 + 42}" y="{y}" font-size="12.5" fill="#1e293b">{html.escape(tx["loop"])}</text>')
+    for line_i, line in enumerate(_wrap(tx["tags"], 38 if lang != "ja" else 21)):
+        y += 18 if line_i else 22
+        if line_i == 0:
+            out.append(f'<text x="{x0 + 17}" y="{y}" font-size="10" font-weight="700" fill="{EXACT_COLOR}" text-anchor="middle">ED</text>')
+        out.append(f'<text x="{x0 + 42}" y="{y}" font-size="12.5" fill="#1e293b">{html.escape(line)}</text>')
     y += 30
     out.append(f'<text x="{x0}" y="{y}" font-size="13" font-weight="700" fill="#0f172a">{html.escape(tx["nodes"])}</text>')
     for st, fill, stroke, dash, key, cnt in (
@@ -509,6 +560,8 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
 
 
 def _wrap(text: str, width: int) -> List[str]:
+    if "\n" in text:
+        return [ln for part in text.split("\n") for ln in _wrap(part, width)]
     if " " not in text:
         return [text[i: i + width] for i in range(0, len(text), width)] or [""]
     lines, cur = [], ""
@@ -605,17 +658,28 @@ def verification_matrix_markdown(report: Mapping[str, Any], *, lang: str = "en")
                 )
             else:
                 tgt = ks.get(str(kind), str(kind))
+            ex = str(c.get("exact_reference") or "")
+            if ex in EXACT_STYLE and not (ex == "ED" and list(c.get("against") or []) == ["inline_dense_ed"]):
+                tgt += f"（{EXACT_STYLE[ex][2]}）" if lang == "ja" else f" ({EXACT_STYLE[ex][1]})"
             pair = f"{subj} ↔ {tgt}" if subj else tgt
             if pair not in pairs:
                 pairs.append(pair)
-        counts: Dict[str, Tuple[int, int]] = {}
+        counts: Dict[str, Tuple[int, int, int]] = {}
         for c in checks:
             k = str(c.get("reference_kind"))
-            n, nw = counts.get(k, (0, 0))
-            counts[k] = (n + 1, nw + (1 if c.get("weak") else 0))
+            n, nw, ne = counts.get(k, (0, 0, 0))
+            counts[k] = (n + 1, nw + (1 if c.get("weak") else 0), ne + (1 if c.get("exact_reference") else 0))
+
+        def _paren(nw: int, ne: int) -> str:
+            if lang == "ja":
+                parts = ([f"厳密 {ne}"] if ne else []) + ([f"弱 {nw}"] if nw else [])
+                return f"（{'、'.join(parts)}）" if parts else ""
+            parts = ([f"{ne} exact"] if ne else []) + ([f"{nw} weak"] if nw else [])
+            return f" ({', '.join(parts)})" if parts else ""
+
         kinds = " · ".join(
-            f"{ks.get(k, k)} {n}" + (f" ({nw} weak)" if nw and lang != "ja" else (f"（弱 {nw}）" if nw else ""))
-            for k, (n, nw) in sorted(counts.items(), key=lambda kv: list(KIND_STYLE).index(kv[0]) if kv[0] in KIND_STYLE else 9)
+            f"{ks.get(k, k)} {n}{_paren(nw, ne)}"
+            for k, (n, nw, ne) in sorted(counts.items(), key=lambda kv: list(KIND_STYLE).index(kv[0]) if kv[0] in KIND_STYLE else 9)
         )
         worst_c = _worst_ratio_check(checks)
         if worst_c is None:
@@ -653,9 +717,12 @@ def render_verification_map_html(report: Mapping[str, Any]) -> str:
             ref = html.escape(c.get("reference") or "")
             weak = "; ".join(c.get("weak_reasons") or [])
             kind = str(c.get("reference_kind"))
+            ex = str(c.get("exact_reference") or "")
+            ex = ex if ex in EXACT_STYLE else ""
             checks_html.append(
                 f'<tr class="{"weak" if c.get("weak") else ""}"><td><code>{html.escape(str(c.get("name")))}</code></td>'
-                f'<td><span class="kind" style="--k:{KIND_STYLE.get(kind, ("#000",))[0]}">{html.escape(KIND_STYLE.get(kind, ("", kind))[1])}</span></td>'
+                f'<td><span class="kind" style="--k:{EXACT_COLOR if ex else KIND_STYLE.get(kind, ("#000",))[0]}">'
+                f'{html.escape(KIND_STYLE.get(kind, ("", kind))[1])}{(" · " + html.escape(EXACT_STYLE[ex][1])) if ex else ""}</span></td>'
                 f"<td><code>{html.escape(mods)}</code>{' ↔ <code>' + html.escape(agn) + '</code>' if agn else ''}"
                 f"{'<br><small>' + ref + '</small>' if ref else ''}</td>"
                 f'<td class="num">{html.escape(_fmt(c.get("measured")))} / {html.escape(_fmt(c.get("tolerance")))}<br><small>{html.escape(_fmt(r))}</small></td>'

@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterable, Tuple
 import numpy as np
 
 __all__ = [
+    "EXACT_REFERENCE_METHODS",
     "REFERENCE_KINDS",
     "WEAK_TOLERANCE_RATIO",
     "CheckRecord",
@@ -57,6 +58,15 @@ REFERENCE_KINDS = (
     "self_consistency",  # an internal relation of one code path (weak: both sides share the same bugs)
     "same_code_regression",  # a pinned output of the code under test (detects change, not correctness)
 )
+
+#: Exact methods a reference can be computed with (`CheckRecord.exact_reference`). The reference is then
+#: exact up to rounding, not an approximation with its own error, so the check bounds the full error of the
+#: method under test. Shown separately on the verification map and in the README tables.
+EXACT_REFERENCE_METHODS = {
+    "ED": "exact diagonalization (full, symmetry-sector or converged Lanczos) and Lehmann sums over its spectrum",
+    "exact_enumeration": "explicit sum over every state of the configuration space (exact partition function)",
+    "free_fermion": "exact solution of a quadratic fermion / Majorana Hamiltonian (real space or Bloch)",
+}
 
 #: Tolerance-to-signal ratio above which a check is reported as weak.
 WEAK_TOLERANCE_RATIO = 0.1
@@ -138,10 +148,17 @@ class CheckRecord:
     #: then the smallest relative error the check can detect, and is judged like `tolerance / signal_scale`
     #: (a z-test with a large error bar passes almost anything).
     error_bar: float | None = None
+    #: The exact method (a key of `EXACT_REFERENCE_METHODS`, e.g. "ED") that computes the reference, if any.
+    exact_reference: str = ""
 
     def __post_init__(self) -> None:
         if self.reference_kind not in REFERENCE_KINDS:
             raise ValueError(f"reference_kind {self.reference_kind!r} not in {REFERENCE_KINDS}")
+        if self.exact_reference:
+            if self.exact_reference not in EXACT_REFERENCE_METHODS:
+                raise ValueError(f"exact_reference {self.exact_reference!r} not in {tuple(EXACT_REFERENCE_METHODS)}")
+            if self.reference_kind not in ("independent_implementation", "literature"):
+                raise ValueError(f"{self.name}: exact_reference applies to an independent or literature reference")
         for name in tuple(self.subject) + tuple(self.against):
             if not str(name).isidentifier():
                 raise ValueError(f"module name {name!r} in subject/against is not an identifier")
@@ -199,6 +216,7 @@ class CheckRecord:
             "against": list(self.against),
             "reference": self.reference,
             "error_bar": self.error_bar,
+            "exact_reference": self.exact_reference,
         }
 
 

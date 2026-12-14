@@ -47,6 +47,10 @@ Weak checks may stay as guards, but they are never presented as validation.
   `verification.batch_zscore` with independent seeds when the method has no error bar of its own.
   Give such a `CheckRecord` the `error_bar` of the compared quantity: a z-test only resolves errors larger
   than `tolerance x error_bar`, and the check is reported as weak when that exceeds 10 % of the signal.
+- When the reference is computed exactly (exact diagonalization and Lehmann sums over its spectrum, a sum
+  over every state, an exact free-fermion solution), set `exact_reference` (a key of
+  `verification.EXACT_REFERENCE_METHODS`). The map and the README tables show these references apart from
+  approximate ones, because only they bound the full error of the method under test.
 - Write down where the tolerance comes from: a perturbative order (`2 J_weak / J_strong`), a statistical
   z-limit, a discretization error, or a measured residual plus a reason.
 
