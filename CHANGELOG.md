@@ -27,6 +27,15 @@ All notable changes to Equipoise are listed here, newest first.
 
 ### Fixed
 
+- **Weak cross-checks made strong** (found with the verification map):
+  - `thermo`: the χ checks had an absolute tolerance of 5e-3 emu/mol, 19 % of the signal. Exact methods are now held to 1e-10 of the signal and TFD purification to 1e-3. A 1 % coupling error exceeds the purification tolerance (test).
+  - SSE (5 checks), TPQ (2) and spin-ice CMC (1) compared stochastic estimates with absolute tolerances. They are now z-tests in units of the estimates' own jackknife errors (`Z_TOL_JACKKNIFE10 = 5`). `CheckRecord.error_bar` reports a z-test as weak when `tolerance x error_bar` exceeds 10 % of the signal.
+  - TPQ now uses 60 random vectors (was 20) for thermodynamics and 12 × 16 samples (was 8 × 8) for real-time S(q, ω). A 25 % temperature error now fails the real-time check; before, it passed.
+  - `tj`, Schrieffer–Wolff limit: the ratio and fitted-exponent checks (tolerances 20 % and 12 %) are replaced by the Richardson-extrapolated order over U = 16–128. It gives 2.011 ± 0.064 with 3-site terms. The model without 3-site terms (1.03) is a built-in negative control.
+  - `tj`: the Eskes–Meinders–Sawatzky weights hold for any state, so they are now a guard. The new check compares A±(k, ω) with the Lehmann spectra of the second-order Schrieffer–Wolff Hamiltonian, formed densely from the Hubbard hopping. The two agree to 1.6e-13, and a 10 % error in the 3-site coefficient gives 5e-2.
+  - `tj`: the DMRG pairing correlation is held to 1 % of its value (was 20 %).
+  - New checks for modules no suite covered. `metts` is compared with the exact Gibbs state in units of its error bar; its χ check is reported as weak, since it resolves only 16 % of the signal. For `kitaev3d`, the real-space Majorana spectrum is compared with the Bloch bands, and the (10,3)b geometry is checked. `multilayer_hubbard` is now named as a module under test of the Schrieffer–Wolff check.
+  - Negative controls for all of the above are in `tests/test_cross_check_strength.py`.
 - **Free-Majorana Kitaev ground energy on the torus**:
   - `free_majorana` now keeps only BCS states with the physical fermion parity s = s0 · Π u · sgn Pf K(u). `jkgamma`, `camps` and `lab` use it too.
   - The unprojected minimum could fall below the true ground state.

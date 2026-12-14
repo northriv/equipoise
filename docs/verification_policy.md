@@ -45,6 +45,8 @@ Weak checks may stay as guards, but they are never presented as validation.
   number that happens to pass. If every compared quantity is smaller than the tolerance, the check is void.
 - Stochastic methods (TPQ, Monte Carlo, METTS) are compared in units of their standard error. Use
   `verification.batch_zscore` with independent seeds when the method has no error bar of its own.
+  Give such a `CheckRecord` the `error_bar` of the compared quantity: a z-test only resolves errors larger
+  than `tolerance x error_bar`, and the check is reported as weak when that exceeds 10 % of the signal.
 - Write down where the tolerance comes from: a perturbative order (`2 J_weak / J_strong`), a statistical
   z-limit, a discretization error, or a measured residual plus a reason.
 

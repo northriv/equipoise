@@ -50,6 +50,7 @@ from .dmft import (
 from .downfolding import downfold_two_site_exchange, rau_lee_kee_perturbative_jkgamma
 from .ftlm import run_ftlm_thermodynamics
 from .kitaev import KitaevHoneycombModel
+from .kitaev3d import KitaevHyperhoneycomb3D
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
@@ -87,7 +88,48 @@ from .tpq import run_tpq_thermodynamics
 from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, energy_to_mev
 
 
-STOCH_WEAKNESS = "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+#: z bound for jackknife error bars from 10 bins: Student t with 9 degrees of freedom, P(|t_9| > 5) = 7.4e-4
+#: per compared point, so a suite of ~15 points fails by chance about 1 % of the time for an unbiased estimator.
+Z_TOL_JACKKNIFE10 = 5.0
+
+
+def _z_check(
+    name: str,
+    estimate: Any,
+    error: Any,
+    reference: Any,
+    *,
+    subject: Tuple[str, ...],
+    against: Tuple[str, ...],
+    reference_label: str,
+    z_tol: float = Z_TOL_JACKKNIFE10,
+    note: str = "",
+) -> CheckRecord:
+    """
+    Stochastic estimate vs an exact reference in units of the estimate's own standard error: `measured` is
+    the largest `|estimate - reference| / error` over the compared points (a zero error bar with a nonzero
+    difference gives `inf`). `error_bar` and `signal_scale` record the largest error bar and reference, so the
+    report flags a z-test whose error bars are too large to resolve a 10 % error.
+    """
+    est = np.asarray(estimate, dtype=np.float64).reshape(-1)
+    err = np.asarray(error, dtype=np.float64).reshape(-1)
+    ref = np.asarray(reference, dtype=np.float64).reshape(-1)
+    diff = np.abs(est - ref)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(err > 0.0, diff / np.where(err > 0.0, err, 1.0), np.where(diff == 0.0, 0.0, np.inf))
+    return CheckRecord(
+        name,
+        float(worst(z)),
+        float(z_tol),
+        "independent_implementation",
+        float(worst(np.abs(ref))),
+        subject=subject,
+        against=against,
+        reference=reference_label,
+        error_bar=float(worst(err)),
+        note=note or f"max |estimate - reference| / standard error over {est.size} point(s)",
+        details={"z": z.tolist(), "standard_error": err.tolist()},
+    )
 
 
 # ============================================================================
@@ -892,14 +934,27 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
         float(fx["twist_energy_abs_err"]) / float(fx["num_spins"]),
     )
     tol = 1.0e-6
+    # 3) 3D hyperhoneycomb (10,3)b: real-space Majorana spectrum on a 2x3x4 torus vs the union of the 4x4 Bloch
+    #    spectra on the commensurate k-grid (different code paths that share the unit-cell bond table; flipping
+    #    one bond sign changes the spectrum by 0.31), and the lattice itself: trivalent with shortest loop 10.
+    hh = KitaevHyperhoneycomb3D(2, 3, 4, jx=1.0, jy=0.8, jz=1.3)
+    ev_real = np.sort(np.linalg.eigvalsh(1j * hh.majorana_matrix()))
+    ev_bloch = np.sort(np.concatenate([
+        np.linalg.eigvalsh(hh.bloch_matrix(2.0 * math.pi * a / 2, 2.0 * math.pi * b / 3, 2.0 * math.pi * c / 4))
+        for a in range(2) for b in range(3) for c in range(4)
+    ]))
+    hh_scale = float(np.max(np.abs(ev_real)))
+    hh_spec_err = float(worst(np.abs(ev_real - ev_bloch)))
+    hh_degree = np.bincount(np.concatenate([hh._b_a, hh._b_b]), minlength=hh.P)
+    hh_geom_err = float(worst(abs(hh.shortest_loop_girth() - 10), np.abs(hh_degree - 3)))
     return CrossCheckItem(
         suite="kitaev_representations",
-        title="2D Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench)",
-        methods_compared=("Lanczos_ED", "Free_Majorana", "Z2_Flux_Sectors", "Spin_CAMPS"),
+        title="Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench) & 3D Hyperhoneycomb Majorana Bands",
+        methods_compared=("Lanczos_ED", "Free_Majorana", "Z2_Flux_Sectors", "Spin_CAMPS", "Hyperhoneycomb_Real_vs_Bloch"),
         metric_name="max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(within(disc, tol)),
+        passed=(within(disc, tol) and within(hh_spec_err, 1.0e-10 * hh_scale) and within(hh_geom_err, 0.5)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("free_majorana_e0_vs_ed", maj_err, tol, "independent_implementation", e_ref,
@@ -915,12 +970,20 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
             CheckRecord("vortex_free_twist_energy", float(fx["twist_energy_abs_err"]) / float(fx["num_spins"]), tol,
                         "independent_implementation", e_ref, subject=("kitaev",), against=("sectors",),
                         reference="spin-space flux-sector ground energy"),
+            CheckRecord("hyperhoneycomb_real_space_vs_bloch_spectrum", hh_spec_err, 1.0e-10 * hh_scale,
+                        "independent_implementation", hh_scale, subject=("kitaev3d",), against=("kitaev3d",),
+                        reference="4x4 Bloch Majorana Hamiltonian on the commensurate k-grid",
+                        note="shares the unit-cell bond table with the real-space lattice; tolerance 1e-10 x bandwidth"),
+            CheckRecord("hyperhoneycomb_10_3_b_geometry", hh_geom_err, 0.5, "analytic", 10.0, subject=("kitaev3d",),
+                        reference="(10,3)b net: every site trivalent, shortest loop of 10 bonds",
+                        note="max(|girth - 10|, |degree - 3|)"),
         ),
         details={
             "gs_err_per_spin": gs_err,
             "thermo_err": fx["thermo_energy_max_abs_err"],
             "quench_err": fx["realtime_s_aa_max_abs_err"],
             "vortex_free_twist_energy_err": fx["twist_energy_abs_err"],
+            "hyperhoneycomb_spectrum_err": hh_spec_err,
         },
     )
 
@@ -1035,12 +1098,21 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
     )
     disc = worst(rep.max_energy_discrepancy_meV, float(rep.max_chi_zz_discrepancy_emu_mol or 0.0))
     tol = 5.0e-3
+    # METTS (Markov sampling of minimally entangled typical states) on the same chain, in units of its
+    # block-jackknife standard error (16 blocks of 12 samples).
+    metts_r = run_metts_thermodynamics(sp_xx, (6.0, 20.0, 60.0), chi_max=16, n_samples=192, n_jackknife_blocks=16, seed=seed)
     # Per-solver components against the reference solver (`exact_full`, full-2^L Lehmann Gibbs in `ftlm`).
     ref_run = rep.runs.get(str(rep.reference_solver), {})
     u_scale = float(np.max(np.abs(ref_run["u_meV"]))) if ref_run.get("u_meV") is not None else None
     x_scale = (
         float(np.max(np.abs(ref_run["chi_zz_emu_per_mol"]))) if ref_run.get("chi_zz_emu_per_mol") is not None else None
     )
+    # Tolerances relative to the signal, set by what each method is, not by this case:
+    # - two exact evaluations (Jordan-Wigner, U(1) sectors vs full Lehmann) differ only by roundoff, so
+    #   1e-10 of the signal leaves six orders of magnitude above double precision;
+    # - TFD purification is a deterministic approximation (finite dbeta, chi_max) and is held to 0.1 % of the
+    #   signal. Negative control: a 1 % error in the coupling changes u by ~1 % (tests/test_verification_map.py).
+    rel_tol = {"free_xx_exact": 1.0e-10, "sector_exact": 1.0e-10, "purification": 1.0e-3}
     ft_meta = {
         "free_xx_exact": ("analytic", ("ftlm",), (), "Jordan-Wigner free fermions"),
         "sector_exact": ("independent_implementation", ("sectors",), ("ftlm",), "full-2^L Lehmann Gibbs"),
@@ -1051,17 +1123,26 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
         run_s = rep.runs.get(s_name, {})
         if not run_s.get("eligible"):
             continue
+        rt = rel_tol[s_name]
         ft_checks.append(CheckRecord(f"{s_name}_u_vs_{rep.reference_solver}", float(run_s.get("max_abs_energy_diff_meV", math.nan)),
-                                     tol, kind, u_scale, subject=subj, against=agn, reference=ref_label))
+                                     rt * float(u_scale if u_scale is not None else math.nan), kind, u_scale,
+                                     subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |u|"))
         if run_s.get("max_abs_chi_zz_diff_emu_mol") is not None:
             ft_checks.append(CheckRecord(f"{s_name}_chi_zz_vs_{rep.reference_solver}", float(run_s["max_abs_chi_zz_diff_emu_mol"]),
-                                         tol, kind, x_scale, subject=subj, against=agn, reference=ref_label,
-                                         note="same absolute number as the energy tolerance, in emu/mol"))
+                                         rt * float(x_scale if x_scale is not None else math.nan), kind, x_scale,
+                                         subject=subj, against=agn, reference=ref_label, note=f"tolerance {rt:g} x max |chi_zz|"))
+    if ref_run.get("u_meV") is not None and ref_run.get("chi_zz_emu_per_mol") is not None:
+        ft_checks.append(_z_check("metts_u_vs_exact_full", metts_r.internal_energy_per_site_meV, metts_r.internal_energy_err_meV,
+                                  ref_run["u_meV"], subject=("metts",), against=("ftlm",),
+                                  reference_label="full-2^L Lehmann Gibbs"))
+        ft_checks.append(_z_check("metts_chi_zz_vs_exact_full", metts_r.chi_kubo_tensor_emu_per_mol[:, 2, 2],
+                                  metts_r.chi_kubo_tensor_err_emu_per_mol[:, 2, 2], ref_run["chi_zz_emu_per_mol"],
+                                  subject=("metts",), against=("ftlm",), reference_label="full-2^L Lehmann Gibbs"))
     return CrossCheckItem(
         suite="finite_t_four_way",
-        title="Finite-T 4-Method Equivalence: Free-Fermion JW vs Full-2^L Gibbs vs U(1) Sectors vs TFD Purification",
-        methods_compared=("Jordan_Wigner_Exact", "Full_Lehmann", "U1_Sector_Gibbs", "TFD_Purification"),
-        metric_name="max(|Δu| [meV], |Δχ_zz| [emu/mol])",
+        title="Finite-T Methods: Free-Fermion JW vs Full-2^L Gibbs vs U(1) Sectors vs TFD Purification vs METTS",
+        methods_compared=("Jordan_Wigner_Exact", "Full_Lehmann", "U1_Sector_Gibbs", "TFD_Purification", "METTS"),
+        metric_name="max(|Δu| [meV], |Δχ_zz| [emu/mol]) of the deterministic methods; METTS in units of its error bar",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=(rep.all_consistent and within(disc, tol)),
@@ -1328,26 +1409,32 @@ def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
     f_ew = build_ewald_dipolar_field_tensor_T(p0[None, :], dy1.positions, dy1.easy_axes, dy1.box_lengths, mu_eff_muB=dy1.mu_eff_muB, lattice_a_angstrom=dy1.lattice_a_angstrom, demag_factor=1.0 / 3.0)
     ew_sphere_diff = float(np.max(np.abs(f_ew[0] @ sigma_q0 - b_sph)))
 
-    disc = worst(cmc_err, ew_sphere_diff)
-    tol = 4.5e-2
+    cmc_check = _z_check(
+        "loop_bkl_cmc_u_vs_exact_partition_function",
+        cmc16["energy_per_spin_K"],
+        cmc16["energy_err_K"],
+        ex16["energy_per_spin_K"],
+        subject=("spin_ice",),
+        against=("spin_ice",),
+        reference_label="exact 2^16-state partition function",
+    )
+    ew_tol = 3.0e-3
     return CrossCheckItem(
         suite="spin_ice_cmc_and_ewald",
         title="2^16 Exact Partition Function vs Deterministic Loop+BKL CMC & 3D Ewald (N=1/3) vs Open-Sphere Dipole Sum",
         methods_compared=("Exact_2^16_Boltzmann", "Loop_BKL_Deterministic_CMC", "Ewald_vs_Spherical_Direct_Sum"),
-        metric_name="max(|ΔE_CMC| [K], |ΔB_Ewald| [T])",
-        measured_discrepancy=disc,
-        tolerance=tol,
-        passed=(within(ew_sphere_diff, 3.0e-3) and within(disc, tol)),
+        metric_name="z(E_CMC vs exact) and |ΔB_Ewald| [T]",
+        measured_discrepancy=float(cmc_check.measured),
+        tolerance=float(cmc_check.tolerance),
+        passed=bool(cmc_check.passed and within(ew_sphere_diff, ew_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
-            CheckRecord("loop_bkl_cmc_u_vs_exact_partition_function", cmc_err, tol, "independent_implementation",
-                        float(np.max(np.abs(np.asarray(ex16["energy_per_spin_K"])))), subject=("spin_ice",),
-                        against=("spin_ice",), reference="exact 2^16-state partition function", weakness=STOCH_WEAKNESS),
-            CheckRecord("ewald_q0_field_vs_open_sphere_sum", ew_sphere_diff, 3.0e-3, "independent_implementation",
+            cmc_check,
+            CheckRecord("ewald_q0_field_vs_open_sphere_sum", ew_sphere_diff, ew_tol, "independent_implementation",
                         float(np.max(np.abs(b_sph))), subject=("spin_ice",), against=("inline_lattice_sum",),
                         reference="direct dipole sum over a sphere of radius 12 a (written in the suite)"),
         ),
-        details={"cmc_vs_exact_K": cmc_err, "ewald_vs_sphere_T": ew_sphere_diff},
+        details={"cmc_vs_exact_K": cmc_err, "cmc_z": float(cmc_check.measured), "ewald_vs_sphere_T": ew_sphere_diff},
     )
 
 
@@ -1819,7 +1906,7 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
         (4.0, 15.0, 45.0),
         ensemble="both",
         compute_susceptibility=True,
-        n_samples=20,
+        n_samples=60,
         n_deflate=3,
         mtpq_max_steps=140,
         seed=seed,
@@ -1840,7 +1927,7 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     # cTPQ real-time S(q, w; T) vs exact Lehmann on the SAME time window and broadening, judged in units of
     # the TPQ standard error from independent batches (the TPQ KMS residual is a sampling error, ~0.1-0.3
     # at this size, so "KMS < 1e-11" was never true; the exact spectrum is the reference instead).
-    n_batches, n_per_batch = 8, 8
+    n_batches, n_per_batch = 12, 16
     tpq_batches = []
     dyn_tpq = None
     for k_b in range(n_batches):
@@ -1866,9 +1953,10 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
         components=dyn_tpq.components,
     )
     tpq_z = batch_zscore(tpq_batches, np.asarray(ex_dyn.sqw_total))
-    # z <= 3.5: an unbiased estimator gives z ~ 1 (measured 0.42-0.98 over six seeds, 8 x 8 samples).
-    # Negative control: the exact spectra at 15 / 18 / 24 K instead of 12 K give z = 2.2-3.4 / 3.7-5.4 /
-    # 5.6-8.2, so a 50% temperature error failed for every seed tried (a 25% one is not resolved).
+    # z <= 3.5: an unbiased estimator gives z ~ 1 (0.71 / 0.79 / 1.01 for seeds 42 / 7 / 2026 with 12 x 16 samples,
+    # relative standard error 0.025-0.026, so the check resolves a 9 % error in the spectrum). Negative control: the
+    # exact spectra at 13.2 / 15 / 18 K instead of 12 K give z = 1.8-2.4 / 4.4-4.9 / 7.7-8.1, so a 25 % temperature
+    # error fails (a 10 % one is not resolved). With 8 x 8 samples a 25 % error passed.
     tpq_z_tol = 3.5
 
     # 2) Zero-T 3-way dynamical structure factor: Exact Lanczos ED vs CAMPS Chebyshev-MPS vs 2-site TDVP
@@ -1887,25 +1975,32 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     )
     z0_m0_err = float(cmp_z0["max_static_sq_diff"])
 
-    disc = worst(tpq_u_err, 0.25 * tpq_chi_rel, z0_m0_err)
     tol = 2.5e-2
+    # Thermodynamics: jackknife standard errors over the 60 random vectors (Student t, 59 degrees of freedom,
+    # so the 10-bin bound is conservative here).
+    u_check = _z_check("tpq_u_vs_exact_gibbs", tpq_th.internal_energy_per_site_meV, tpq_th.internal_energy_err_meV,
+                       ex_th.internal_energy_per_site_meV, subject=("tpq",), against=("ftlm",),
+                       reference_label="full-2^N Lehmann Gibbs")
+    chi_check = _z_check("tpq_chi_vs_exact_gibbs", tpq_th.chi_iso_emu_per_mol, tpq_th.chi_iso_err_emu_per_mol,
+                         ex_th.chi_iso_emu_per_mol, subject=("tpq",), against=("ftlm",),
+                         reference_label="full-2^N Lehmann Gibbs")
+    disc = worst(u_check.measured, chi_check.measured, tpq_z["z"])
     return CrossCheckItem(
         suite="tpq_and_zero_t_mps_dynamics",
         title="cTPQ/mTPQ Tangent Kubo & Real-Time S(q,w) vs Exact Gibbs/Lehmann, plus T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2",
         methods_compared=("cTPQ_mTPQ_TangentKubo", "Exact_Full_Gibbs", "Exact_Lehmann_Dynamics", "CAMPS_Chebyshev_MPS", "TwoSite_TDVP"),
-        metric_name="max(|Δu_TPQ|, 0.25·rel_Δχ, |ΔM0_T0|) and z(S_TPQ vs S_Lehmann) <= 3.5",
+        metric_name="max z of u, χ and S(q,w) vs exact (TPQ standard errors); |ΔM0_T0| separately",
         measured_discrepancy=disc,
-        tolerance=tol,
-        passed=bool(ens_ok and within(tpq_z["z"], tpq_z_tol) and cmp_z0["all_consistent"] and within(disc, tol)),
+        tolerance=Z_TOL_JACKKNIFE10,
+        passed=bool(ens_ok and within(tpq_z["z"], tpq_z_tol) and cmp_z0["all_consistent"] and within(z0_m0_err, tol)
+                    and u_check.passed and chi_check.passed),
         elapsed_s=time.perf_counter() - t0,
         checks=(
-            CheckRecord("tpq_u_vs_exact_gibbs", tpq_u_err, tol, "independent_implementation",
-                        float(np.max(np.abs(ex_th.internal_energy_per_site_meV))), subject=("tpq",), against=("ftlm",),
-                        reference="full-2^N Lehmann Gibbs", weakness=STOCH_WEAKNESS),
-            CheckRecord("tpq_chi_vs_exact_gibbs", tpq_chi_rel, tol / 0.25, "independent_implementation", 1.0,
-                        subject=("tpq",), against=("ftlm",), reference="full-2^N Lehmann Gibbs", weakness=STOCH_WEAKNESS),
+            u_check,
+            chi_check,
             CheckRecord("tpq_realtime_sqw_vs_exact_lehmann_z", float(tpq_z["z"]), tpq_z_tol, "independent_implementation",
-                        note="z-score from 8 independent batches; 50% temperature error gives z >= 3.7",
+                        1.0, error_bar=float(tpq_z["rel_l2_sem"]),
+                        note=f"z-score from {n_batches} independent batches; 50% temperature error gives z >= 3.7",
                         subject=("tpq",), against=("thermo_dynamics",), reference="exact Lehmann S(q, w; T)"),
             CheckRecord("zero_t_static_sq_ed_vs_mps", z0_m0_err, tol, "independent_implementation",
                         subject=("mps_dynamics", "camps"), against=("mps_dynamics",),
@@ -2376,31 +2471,30 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     aud_tri = audit_sse_sign_problem(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))
     guardrail_ok = bool((not aud_tri.eligible) and aud_tri.frustrated_cycle_witness is not None)
 
-    disc = worst(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, 0.25 * worm_perp_rel, cont_sr_err)
     tol = 2.5e-2
-    # z-scores of the stochastic components (informational; the verdict uses the absolute tolerances below).
-    sse_z = {
-        "u": worst(np.abs(sse_hc.internal_energy_per_site_meV - ex_hc.internal_energy_per_site_meV)
-                   / np.maximum(np.asarray(sse_hc.internal_energy_err_meV, dtype=np.float64), 1.0e-300)),
-        "chi_parallel": worst(np.abs(sse_hc.chi_parallel_emu_per_mol - chi_ex_par)
-                              / np.maximum(np.asarray(sse_hc.chi_parallel_err_emu_per_mol, dtype=np.float64), 1.0e-300)),
-        "rho_s": rho_err / worst(float(sse_r4.spin_stiffness_axes_err_meV[0, 0]), 1.0e-300),
-    }
-    sse_checks = (
-        CheckRecord("sse_u_vs_exact_gibbs", hc_u_err, tol, "independent_implementation",
-                    float(np.max(np.abs(ex_hc.internal_energy_per_site_meV))), subject=("sse_qmc",), against=("ftlm",),
-                    reference="full-2^8 Lehmann Gibbs", weakness=STOCH_WEAKNESS),
-        CheckRecord("sse_chi_parallel_vs_exact_gibbs", hc_chi_rel, tol / 0.25, "independent_implementation", 1.0,
-                    subject=("sse_qmc",), against=("ftlm",), reference="full-2^8 Lehmann Gibbs", weakness=STOCH_WEAKNESS),
-        CheckRecord("sse_winding_stiffness_vs_twisted_bc", rho_err, tol, "independent_implementation", abs(float(rho_exact)),
-                    subject=("sse_qmc",), against=("inline_dense_ed",), reference="d^2F/dtheta^2 of the twisted ring (dense ED)",
-                    weakness=STOCH_WEAKNESS),
-        CheckRecord("sse_matsubara_chi_zz_vs_lehmann", mats_err, tol, "independent_implementation",
-                    float(np.max(np.abs(chi_ex_pi))), subject=("sse_qmc",), against=("inline_dense_ed",),
-                    reference="Matsubara Lehmann sum (dense ED)", weakness=STOCH_WEAKNESS),
-        CheckRecord("sse_worm_chi_perp_vs_lehmann", worm_perp_rel, tol / 0.25, "independent_implementation", 1.0,
-                    subject=("sse_qmc",), against=("inline_dense_ed",), reference="static Kubo chi_perp (dense ED)",
-                    weakness=STOCH_WEAKNESS),
+    # Every stochastic estimate is compared in units of its jackknife standard error (10 bins).
+    assert sse_r4.chi_zz_matsubara_err is not None and sse_r4.chi_perp_static_q_err is not None
+    sse_stoch = (
+        _z_check("sse_u_vs_exact_gibbs", sse_hc.internal_energy_per_site_meV, sse_hc.internal_energy_err_meV,
+                 ex_hc.internal_energy_per_site_meV, subject=("sse_qmc",), against=("ftlm",),
+                 reference_label="full-2^8 Lehmann Gibbs"),
+        _z_check("sse_chi_parallel_vs_exact_gibbs", sse_hc.chi_parallel_emu_per_mol, sse_hc.chi_parallel_err_emu_per_mol,
+                 chi_ex_par, subject=("sse_qmc",), against=("ftlm",), reference_label="full-2^8 Lehmann Gibbs"),
+        _z_check("sse_winding_stiffness_vs_twisted_bc", sse_r4.spin_stiffness_axes_per_site_meV[0, 0],
+                 sse_r4.spin_stiffness_axes_err_meV[0, 0], rho_exact, subject=("sse_qmc",), against=("inline_dense_ed",),
+                 reference_label="d^2F/dtheta^2 of the twisted ring (dense ED)"),
+        _z_check("sse_matsubara_chi_zz_vs_lehmann", sse_r4.chi_zz_matsubara[0, 1], sse_r4.chi_zz_matsubara_err[0, 1],
+                 chi_ex_pi, subject=("sse_qmc",), against=("inline_dense_ed",),
+                 reference_label="Matsubara Lehmann sum (dense ED)"),
+        _z_check("sse_worm_chi_perp_vs_lehmann",
+                 [float(sse_r4.transverse_staggered_susceptibility_per_meV[0]), float(sse_r4.chi_perp_static_q[0, 1])],
+                 [float(sse_r4.transverse_staggered_susceptibility_err_per_meV[0]), float(sse_r4.chi_perp_static_q_err[0, 1])],
+                 [chi_perp_pi_exact, chi_perp_pi_exact], subject=("sse_qmc",), against=("inline_dense_ed",),
+                 reference_label="static Kubo chi_perp (dense ED)", note="worm and q-resolved estimators of chi_perp(pi)"),
+    )
+    sse_z = {c.name: float(c.measured) for c in sse_stoch}
+    disc = worst([c.measured for c in sse_stoch])
+    sse_checks = sse_stoch + (
         CheckRecord("maxent_static_sum_rule", cont_sr_err, tol, "self_consistency", 1.0,
                     subject=("sse_qmc", "analytic_continuation"),
                     weakness="the static sum rule is imposed on the continuation as a constraint"),
@@ -2411,10 +2505,11 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
         suite="sse_qmc",
         title="Directed-Loop SSE QMC vs Exact Gibbs (Honeycomb H||a), Twisted-BC Stiffness, Worm χ_⊥ & Matsubara/MaxEnt",
         methods_compared=("DirectedLoop_SSE_QMC", "Exact_Full_Gibbs", "Exact_TwistedBC_d2F", "Exact_Lehmann_Worm_ChiPerp_MaxEnt"),
-        metric_name="max(|Δu|, 0.25·rel_Δχ_∥, |Δρ_s|, |Δχ_zz(π,iΩ_m)|, 0.25·rel_Δχ_⊥)",
+        metric_name="max z of u, χ_∥, ρ_s, χ_zz(π,iΩ_m), χ_⊥ vs exact (jackknife standard errors)",
         measured_discrepancy=disc,
-        tolerance=tol,
-        passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and within(disc, tol)),
+        tolerance=Z_TOL_JACKKNIFE10,
+        passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and all(c.passed for c in sse_stoch)
+                    and within(cont_sr_err, tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=sse_checks,
         details={
@@ -2426,6 +2521,95 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
             "worm_chi_perp_pi_rel": worm_perp_rel,
         },
     )
+
+
+def _richardson_order(points: Sequence[Any]) -> Tuple[float, float, List[float]]:
+    """
+    Convergence order of `energy_abs_error` over a control sequence that doubles (e.g. U = 16, 32, 64, 128):
+    the local exponents `p_i = ln(err_i / err_{i+1}) / ln(U_{i+1} / U_i)`, then one Richardson step
+    `p = 2 p_last - p_prev`, which removes a correction to the local exponent that halves per doubling (O(t/U)).
+    Returns `(p, |p_last - p_prev|, local exponents)`; the second value, the size of the correction removed,
+    serves as the error of `p`.
+    """
+    pts = sorted(points, key=lambda q: float(q.control_value))
+    u = np.array([float(q.control_value) for q in pts], dtype=np.float64)
+    e = np.array([float(q.energy_abs_error) for q in pts], dtype=np.float64)
+    p_loc = [float(math.log(e[i] / e[i + 1]) / math.log(u[i + 1] / u[i])) for i in range(len(pts) - 1)]
+    if len(p_loc) < 2:
+        return math.nan, math.nan, p_loc
+    return 2.0 * p_loc[-1] - p_loc[-2], abs(p_loc[-1] - p_loc[-2]), p_loc
+
+
+def _dense_sw_tj_ring_spectra(
+    n_sites: int,
+    t: float,
+    u: float,
+    n_up: int,
+    n_down: int,
+    k_values: Sequence[float],
+    omegas: np.ndarray,
+    eta: float,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Reference for `compute_tj_dynamical_response(channel="single_particle")` built from the Hubbard model,
+    not from `tj_model`: on a periodic ring, the second-order Schrieffer-Wolff Hamiltonian
+    `H_eff = P0 H_t P0 - P0 H_t (1 - P0) H_t P0 / U` (P0: no doubly occupied site) is formed as a dense matrix in
+    the full Fock space (Jordan-Wigner fermions), which contains the exchange `J = 4 t^2 / U` with its
+    `-n n / 4` term and the 3-site hopping. Returns the Lehmann spectra `A^+(k, w)` (electron addition) and
+    `A^-(k, w)` (removal) of the Gutzwiller-projected operators, summed over spin, with the Lorentzian
+    `2 eta / ((w - pole)^2 + eta^2)`, and the ground energy.
+    """
+    nm = 2 * int(n_sites)
+    dim = 2 ** nm
+    z2 = np.diag([1.0, -1.0])
+    a2 = np.array([[0.0, 1.0], [0.0, 0.0]])
+    i2 = np.eye(2)
+
+    def _mode(m: int) -> np.ndarray:
+        out = np.ones((1, 1))
+        for q in range(nm):
+            out = np.kron(out, z2 if q < m else (a2 if q == m else i2))
+        return out
+
+    c_op = [_mode(m) for m in range(nm)]  # mode m = 2 * site + spin
+    n_op = [c.T @ c for c in c_op]
+    h_t = np.zeros((dim, dim))
+    for i in range(n_sites):
+        j = (i + 1) % n_sites
+        for s in (0, 1):
+            hop = c_op[2 * i + s].T @ c_op[2 * j + s]
+            h_t -= float(t) * (hop + hop.T)
+    docc = np.rint(np.diag(sum(n_op[2 * i] @ n_op[2 * i + 1] for i in range(n_sites)))).astype(int)
+    p0 = np.diag((docc == 0).astype(np.float64))
+    h_eff = p0 @ h_t @ p0 - (p0 @ h_t @ (np.eye(dim) - p0) @ h_t @ p0) / float(u)
+    n_up_d = np.rint(np.diag(sum(n_op[2 * i] for i in range(n_sites)))).astype(int)
+    n_dn_d = np.rint(np.diag(sum(n_op[2 * i + 1] for i in range(n_sites)))).astype(int)
+
+    def _sector(nu: int, nd: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        idx = np.flatnonzero((n_up_d == nu) & (n_dn_d == nd) & (docc == 0))
+        ev, vec = np.linalg.eigh(h_eff[np.ix_(idx, idx)])
+        return idx, ev, vec
+
+    i0, e_gs, v_gs = _sector(n_up, n_down)
+    psi = np.zeros(dim)
+    psi[i0] = v_gs[:, 0]
+    w = np.asarray(omegas, dtype=np.float64)
+    spec = {+1: np.zeros((len(k_values), w.size)), -1: np.zeros((len(k_values), w.size))}
+    for s in (0, 1):
+        for sign in (+1, -1):
+            nu, nd = n_up + (sign if s == 0 else 0), n_down + (sign if s == 1 else 0)
+            if nu < 0 or nd < 0 or nu + nd > n_sites:
+                continue
+            idx, ev, vec = _sector(nu, nd)
+            for ik, k in enumerate(k_values):
+                if sign > 0:
+                    op = sum(np.exp(1j * k * r) * c_op[2 * r + s].T for r in range(n_sites)) / math.sqrt(n_sites)
+                else:
+                    op = sum(np.exp(-1j * k * r) * c_op[2 * r + s] for r in range(n_sites)) / math.sqrt(n_sites)
+                amp = np.abs(vec.conj().T @ (p0 @ op @ psi)[idx]) ** 2
+                poles = sign * (ev - e_gs[0])
+                spec[sign][ik] += np.sum(amp[None, :] * 2.0 * eta / ((w[:, None] - poles[None, :]) ** 2 + eta * eta), axis=1)
+    return spec[+1], spec[-1], float(e_gs[0])
 
 
 def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
@@ -2465,58 +2649,61 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         and abs(float(r_dmrg["double_occupancy_mean"])) <= 1.0e-15
     )
 
-    # 2) Schrieffer-Wolff Hubbard -> t-J limit: O((t/U)^2) with 3-site vs O(t/U) without 3-site
-    u_seq = (16.0, 32.0, 64.0)
-    cert_3s = EffectiveModel.hubbard_to_tj(
-        lx=2,
-        ly=2,
-        n_layers=2,
-        t=1.0,
-        t_perp=0.8,
-        J_perp_bare=0.4,
-        include_three_site=True,
-        n_holes=2,
-        U_operating=64.0,
-        U_sequence=u_seq,
-    ).certify_limit()
-    cert_2s = EffectiveModel.hubbard_to_tj(
-        lx=2,
-        ly=2,
-        n_layers=2,
-        t=1.0,
-        t_perp=0.8,
-        J_perp_bare=0.4,
-        include_three_site=False,
-        n_holes=2,
-        U_operating=64.0,
-        U_sequence=u_seq,
-    ).certify_limit()
-    sw_ratio = float(cert_3s.operating_point.energy_abs_error) / worst(
-        1.0e-15, float(cert_2s.operating_point.energy_abs_error)
-    )
-    sw_ok = bool(
-        cert_3s.passed_asymptotic_convergence
-        and cert_3s.empirical_energy_exponent >= 1.75
-        and sw_ratio <= 0.20
-    )
+    # 2) Schrieffer-Wolff Hubbard -> t-J limit: energy error O(t^3/U^2) with 3-site terms, O(t^2/U) without.
+    #    The order is read from the local exponents over U = 16..128 after one Richardson step; the model
+    #    without 3-site terms is the negative control and must miss order 2 by far more than that error.
+    u_seq = (16.0, 32.0, 64.0, 128.0)
+    certs = {}
+    for three in (True, False):
+        certs[three] = EffectiveModel.hubbard_to_tj(
+            lx=2,
+            ly=2,
+            n_layers=2,
+            t=1.0,
+            t_perp=0.8,
+            J_perp_bare=0.4,
+            include_three_site=three,
+            n_holes=2,
+            U_operating=64.0,
+            U_sequence=u_seq,
+        ).certify_limit()
+    cert_3s = certs[True]
+    p_3s, p_3s_err, p_3s_loc = _richardson_order(cert_3s.asymptotic_points)
+    p_2s, p_2s_err, p_2s_loc = _richardson_order(certs[False].asymptotic_points)
+    sw_negative_control_ok = not within(abs(p_2s - 2.0), p_3s_err)
+    sw_ok = bool(cert_3s.passed_asymptotic_convergence and sw_negative_control_ok)
 
-    # 3) Eskes-Meinders-Sawatzky doped Mott spectral-weight transfer: int A^- = 1 - x, int A^+ = 2x
+    # 3) Single-particle spectra A^+(k, w), A^-(k, w) (continued-fraction Lanczos on the projected operators)
+    #    vs the Lehmann spectra of the second-order Schrieffer-Wolff Hamiltonian built densely from the Hubbard
+    #    hopping (written in the suite). Both are exact, so the tolerance is roundoff; a 10 % error in the
+    #    3-site coefficient (`three_site_scale=0.9`) gives a relative difference of 5e-2.
+    #    The Eskes-Meinders-Sawatzky weights (removal 1 - x, addition 2x) hold for any state of the projected
+    #    space, so they stay a guard on the projected operators rather than a check.
+    u_ring = 10.0
     m_ring = TJLatticeModel(
         lx=4,
         ly=1,
         n_layers=1,
         bc_x="periodic",
         t=1.0,
-        J=0.4,
+        J=4.0 / u_ring,
         include_three_site=True,
+        U_parent=u_ring,
         n_up=1,
         n_down=1,
     )
-    q_grid = [[0.5 * math.pi * k] for k in range(4)]
-    w_grid = np.linspace(-6.0, 6.0, 61)
-    dyn = compute_tj_dynamical_response(m_ring, q_grid, w_grid, channel="single_particle", eta_broadening_meV=0.15)
+    k_ring = [0.5 * math.pi * k for k in range(4)]
+    w_grid = np.linspace(-6.0, 6.0, 241)
+    eta_ring = 0.15
+    dyn = compute_tj_dynamical_response(m_ring, [[k] for k in k_ring], w_grid, channel="single_particle",
+                                        eta_broadening_meV=eta_ring)
+    ref_add, ref_rem, _ = _dense_sw_tj_ring_spectra(4, 1.0, u_ring, 1, 1, k_ring, w_grid, eta_ring)
+    spec_scale = float(worst(np.abs(ref_add), np.abs(ref_rem)))
+    spec_err = float(worst(np.abs(np.asarray(dyn["spectral_addition"]) - ref_add),
+                           np.abs(np.asarray(dyn["spectral_removal"]) - ref_rem)))
     mott_rem_err = abs(float(dyn["mean_removal_weight_per_site"]) - float(dyn["expected_mott_removal_weight_1_minus_x"]))
     mott_add_err = abs(float(dyn["mean_addition_weight_per_site"]) - float(dyn["expected_mott_addition_weight_2x"]))
+    ems_guard_ok = within(worst(mott_rem_err, mott_add_err), 1.0e-11)
 
     # 4) Finite-T grand-canonical parity: Exact Gibbs vs TFD MPS Purification on d = 3 t-J + 3-site chain
     m_th = TJLatticeModel(
@@ -2542,24 +2729,27 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
     )
     thermo_u_err = float(np.max(np.abs(g_ex.internal_energy_per_site_meV - g_pur.internal_energy_per_site_meV)))
 
-    disc = worst(ed_dmrg_e_err, ed_dmrg_pair_err, mott_rem_err, mott_add_err, thermo_u_err)
+    disc = worst(ed_dmrg_e_err, ed_dmrg_pair_err, thermo_u_err)
     tol = 1.5e-2
-    # `zero_docc_ok` is a guard, not a check: the d = 3 local space has no doubly occupied state by construction.
+    # Guards, not checks: `zero_docc_ok` (the d = 3 local space has no doubly occupied state by construction)
+    # and `ems_guard_ok` (the projected-operator sum rules hold for any state).
     tj_checks = (
         CheckRecord("graded_dmrg_e0_vs_combinadic_ed", ed_dmrg_e_err, 2.5e-4, "independent_implementation",
                     abs(float(r_ed["energy_per_site"])), subject=("tj_model",), against=("tj_model",),
                     reference="combinadic (D_occ, D_spin) sector ED"),
-        CheckRecord("graded_dmrg_interband_pairing_vs_ed", ed_dmrg_pair_err, tol, "independent_implementation",
-                    abs(float(r_ed["pair_interband_BA_conn"])), subject=("tj_model",), against=("tj_model",),
-                    reference="combinadic (D_occ, D_spin) sector ED"),
-        CheckRecord("sw_3site_error_ratio_at_U64", sw_ratio, 0.20, "analytic", 1.0, subject=("effective_models", "tj_model"),
-                    reference="Schrieffer-Wolff: 3-site terms reduce the error from O(t/U) to O((t/U)^2)"),
-        CheckRecord("sw_3site_energy_exponent_deficit", worst(0.0, 2.0 - float(cert_3s.empirical_energy_exponent)), 0.25,
-                    "analytic", 2.0, subject=("effective_models", "tj_model"),
-                    reference="Schrieffer-Wolff: energy error ~ U^-2 with 3-site terms", note="2 - fitted exponent"),
-        CheckRecord("eskes_meinders_sawatzky_weights", worst(mott_rem_err, mott_add_err), 1.0e-11, "analytic", 1.0,
-                    subject=("tj_model",), reference="Eskes-Meinders-Sawatzky: removal 1 - x, addition 2x",
-                    weakness="holds for any state of the projected space: tests the projected operators, not the dynamics"),
+        CheckRecord("graded_dmrg_interband_pairing_vs_ed", ed_dmrg_pair_err, 1.0e-2 * abs(float(r_ed["pair_interband_BA_conn"])),
+                    "independent_implementation", abs(float(r_ed["pair_interband_BA_conn"])), subject=("tj_model",),
+                    against=("tj_model",), reference="combinadic (D_occ, D_spin) sector ED",
+                    note="tolerance 1 % of the correlation: a converged DMRG observable"),
+        CheckRecord("sw_3site_energy_order", abs(p_3s - 2.0), p_3s_err, "analytic", 2.0,
+                    subject=("effective_models", "tj_model", "multilayer_hubbard"),
+                    reference="Schrieffer-Wolff: with 3-site terms the energy error is O(t^3/U^2)",
+                    note="|p - 2| for the Richardson-extrapolated order p over U = 16..128; tolerance = size of the "
+                         "Richardson correction. Without 3-site terms p -> 1 (negative control)."),
+        CheckRecord("single_particle_spectra_vs_dense_sw_hubbard", spec_err, 1.0e-9 * spec_scale, "independent_implementation",
+                    spec_scale, subject=("tj_model",), against=("inline_dense_ed",),
+                    reference="second-order Schrieffer-Wolff Hamiltonian from the Hubbard Fock space (dense ED)",
+                    note="max |A_tJ - A_ref| over k, w and both channels; tolerance 1e-9 x max A (roundoff)"),
         CheckRecord("grand_canonical_purification_u_vs_exact_gibbs", thermo_u_err, tol, "independent_implementation",
                     float(np.max(np.abs(g_ex.internal_energy_per_site_meV))), subject=("purification",),
                     against=("tj_model",), reference="grand-canonical exact Gibbs"),
@@ -2568,14 +2758,14 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         suite="tj_lattice_and_sw_limit",
         title="Doped d=3 t-J (+3-Site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Sum Rule & TFD Purification",
         methods_compared=("Combinadic_tJ_ED", "GradedJW_d3_FSA_DMRG", "Parent_Hubbard_SW_Limit", "TFD_Purification_d3"),
-        metric_name="max(|ΔE_DMRG|, |ΔP_BA|, |ΔW_Mott|, |Δu_TFD|)",
+        metric_name="max(|ΔE_DMRG|, |ΔP_BA|, |Δu_TFD|)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=bool(
             zero_docc_ok
             and sw_ok
+            and ems_guard_ok
             and within(ed_dmrg_e_err, 2.5e-4)
-            and within(worst(mott_rem_err, mott_add_err), 1.0e-11)
             and within(disc, tol)
         ),
         elapsed_s=time.perf_counter() - t0,
@@ -2583,8 +2773,12 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         details={
             "bilayer_ed_dmrg_energy_err": ed_dmrg_e_err,
             "bilayer_ed_dmrg_pair_BA_err": ed_dmrg_pair_err,
-            "sw_3site_energy_exponent": float(cert_3s.empirical_energy_exponent),
-            "sw_3site_over_2site_err_ratio_U64": sw_ratio,
+            "sw_3site_local_exponents": p_3s_loc,
+            "sw_3site_richardson_order": p_3s,
+            "sw_2site_local_exponents": p_2s_loc,
+            "sw_2site_richardson_order_negative_control": p_2s,
+            "single_particle_spectra_max_abs_err": spec_err,
+            "mott_removal_sum_rule_err": mott_rem_err,
             "mott_2x_addition_sum_rule_err": mott_add_err,
             "grand_canonical_tfd_u_err_meV": thermo_u_err,
         },

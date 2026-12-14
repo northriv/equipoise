@@ -133,6 +133,11 @@ class CheckRecord:
     against: Tuple[str, ...] = ()
     #: Short name of the reference itself, e.g. "Fisher (1964)" or "Rau-Lee-Kee closed form".
     reference: str = ""
+    #: For a check in units of an error bar (`measured` and `tolerance` are z-scores): the standard error
+    #: of the compared quantity, in the units of `signal_scale`. `tolerance * error_bar / signal_scale` is
+    #: then the smallest relative error the check can detect, and is judged like `tolerance / signal_scale`
+    #: (a z-test with a large error bar passes almost anything).
+    error_bar: float | None = None
 
     def __post_init__(self) -> None:
         if self.reference_kind not in REFERENCE_KINDS:
@@ -149,8 +154,12 @@ class CheckRecord:
 
     @property
     def tolerance_to_signal(self) -> float | None:
+        """Smallest relative error the check can detect: `tolerance` (times `error_bar` for a z-test) over the signal."""
         if self.signal_scale is None or not math.isfinite(float(self.signal_scale)) or float(self.signal_scale) <= 0.0:
             return None
+        if self.error_bar is not None:
+            eb = float(self.error_bar)
+            return float(self.tolerance) * eb / float(self.signal_scale) if math.isfinite(eb) else math.inf
         return float(self.tolerance) / float(self.signal_scale)
 
     @property
@@ -158,7 +167,10 @@ class CheckRecord:
         out = []
         r = self.tolerance_to_signal
         if r is not None and r > WEAK_TOLERANCE_RATIO:
-            out.append(f"tolerance is {r:.2g} x the signal")
+            if self.error_bar is not None:
+                out.append(f"z tolerance x error bar is {r:.2g} x the signal")
+            else:
+                out.append(f"tolerance is {r:.2g} x the signal")
         if self.reference_kind in ("self_consistency", "same_code_regression"):
             out.append(f"reference is {self.reference_kind.replace('_', ' ')}")
         if self.weakness:
@@ -186,6 +198,7 @@ class CheckRecord:
             "subject": list(self.subject),
             "against": list(self.against),
             "reference": self.reference,
+            "error_bar": self.error_bar,
         }
 
 
