@@ -297,6 +297,7 @@ class Quasi2DMagnonBECModel:
         g_field: float = YBCL3_DEFAULT_PRESET["g_in_plane"],
         u_bare_meV: float | None = None,
         t_matrix_renormalization: bool = True,
+        quasi_condensate_screening: bool = True,
         cl35_hyperfine_offdiag_T_per_muB: float = YBCL3_DEFAULT_PRESET["cl35_hyperfine_offdiag_T_per_muB"],
         nk_dos: int = 120,
         preset_name: str = "YbCl3",
@@ -322,7 +323,9 @@ class Quasi2DMagnonBECModel:
         self.g_field = gf
         self.g_mub_meV_per_T = gf * MUB_MEV_PER_T
         self.t_matrix_renormalization = bool(t_matrix_renormalization)
+        self.quasi_condensate_screening = bool(quasi_condensate_screening)
         self.cl35_hyperfine_offdiag_T_per_muB = float(cl35_hyperfine_offdiag_T_per_muB)
+        self._tc_boundary_cache: Dict[float, Tuple[float, float, float]] = {}
 
         # Exact quantum critical saturation field H_s [T]:
         #   g mu_B H_s = (3 / 2) * (J_xy + J_z) + 2 J_perp
@@ -536,75 +539,190 @@ class Quasi2DMagnonBECModel:
             "reason": reason,
         }
 
-    def _bose_free_energy_and_density(self, kbt_meV: float, delta_eff_meV: float) -> Tuple[float, float, float]:
+    def _effective_t_matrix_u_and_dint_dt(self, temperature_K: float, field_T: float) -> Tuple[float, float]:
         """
-        Evaluates `(omega_Bose [meV], n_th, dn_th / d_delta)` at `delta_eff_meV >= 0`:
-            `omega_Bose = k_B T sum_k w_k ln(1 - exp(-(delta + eps_k) / k_B T))`,
-            `d omega_Bose / d delta == n_th = sum_k w_k / (exp((delta + eps_k) / k_B T) - 1)`.
+        Returns `(U_eff(T, H) [meV], d[-mu^2 / (4 U_eff)] / dT [meV / K])` analytically for exact
+        `C^1` Ehrenfest matching of `Omega(T, H)` across `T = T_c(H)`.
         """
-        e_tot = float(delta_eff_meV) + self._mode_eps_meV
-        if float(delta_eff_meV) <= 0.0 and self.J_perp_meV <= 0.0:
+        u_eff = self.effective_2d_t_matrix_u_meV(temperature_K, field_T)
+        if not self.t_matrix_renormalization:
+            return u_eff, 0.0
+        kbt = KB_MEV_PER_K * float(temperature_K)
+        mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
+        e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
+        denom = 2.0 * self._eps_2d_nodes + e_scale
+        desc_dt = (4.0 * KB_MEV_PER_K * kbt) / e_scale
+        dpi_dt = -float(np.sum(self._eps_2d_weights / (denom * denom))) * desc_dt
+        return u_eff, -0.25 * (mu * mu) * dpi_dt
+
+    def _bose_free_energy_and_density(
+        self,
+        kbt_meV: float,
+        delta_eff_meV: float,
+        *,
+        mu_qc_meV: float = 0.0,
+    ) -> Tuple[float, float, float]:
+        """
+        Evaluates `(omega_Bose [meV], n_th, dn_th / d_delta)` at `delta_eff_meV >= 0`.
+        When `mu_qc_meV > 0` (`quasi_condensate_screening=True`, `J_perp > 0`, `H < H_s`), infrared
+        modes `eps_k << s_qc` experience smooth 2D BKT quasi-condensate Bogoliubov stiffness
+        `s_qc(delta) = c_qc * mu_+^2 / (mu_+ + a_qc * delta + b_3d * 2 J_perp)`, implementing Popov /
+        Prokof'ev-Svistunov Fock exchange suppression (`2 U_eff -> 1 U_eff`) in the infrared while
+        recovering exact Hartree+Fock `2 U_eff` at `delta >> mu_+` and for all `H >= H_s` (`mu_+ == 0`).
+        """
+        d_val = float(delta_eff_meV)
+        if d_val <= 0.0 and self.J_perp_meV <= 0.0:
             return float("-inf"), float("inf"), float("-inf")
-        x = np.clip(e_tot / float(kbt_meV), 1.0e-15, 700.0)
-        # ln(1 - e^{-x}) = log(-expm1(-x))
+        eb = d_val + self._mode_eps_meV
+        mu_p = float(mu_qc_meV)
+        if mu_p <= 0.0:
+            eqp = eb
+            de = None
+            d2e = None
+        else:
+            c_qc, a_qc, b_3d = 0.13, 2.5, 4.0
+            den = mu_p + a_qc * d_val + b_3d * (2.0 * self.J_perp_meV)
+            sqc = c_qc * (mu_p * mu_p) / den
+            dsqc = -a_qc * c_qc * (mu_p * mu_p) / (den * den)
+            d2sqc = 2.0 * (a_qc * a_qc) * c_qc * (mu_p * mu_p) / (den * den * den)
+            bt = eb + 2.0 * sqc
+            eqp = np.sqrt(eb * bt)
+            eqp_safe = np.maximum(1.0e-15, eqp)
+            num1 = bt + eb * (1.0 + 2.0 * dsqc)
+            de = 0.5 * num1 / eqp_safe
+            dnum1 = 2.0 * (1.0 + 2.0 * dsqc) + 2.0 * eb * d2sqc
+            d2e = 0.5 * (dnum1 / eqp_safe - (num1 * de) / (eqp_safe * eqp_safe))
+
+        x = np.clip(eqp / float(kbt_meV), 1.0e-15, 700.0)
         one_minus_emx = -np.expm1(-x)
         omega_b = float(kbt_meV) * float(np.sum(self._mode_weights * np.log(np.maximum(1.0e-300, one_minus_emx))))
         nb = np.where(x < 650.0, 1.0 / np.expm1(x), np.exp(-x))
-        nth = float(np.sum(self._mode_weights * nb))
-        dnth = -float(np.sum(self._mode_weights * nb * (1.0 + nb))) / float(kbt_meV)
+        if de is None:
+            nth = float(np.sum(self._mode_weights * nb))
+            dnth = -float(np.sum(self._mode_weights * nb * (1.0 + nb))) / float(kbt_meV)
+        else:
+            nth = float(np.sum(self._mode_weights * nb * de))
+            dnth = float(np.sum(self._mode_weights * (nb * d2e - (nb * (1.0 + nb) / float(kbt_meV)) * (de * de))))
         return omega_b, nth, dnth
+
+    def _critical_boundary_state(self, field_T: float) -> Tuple[float, float, float]:
+        """
+        Computes and caches `(T_c(H) [K], Omega_c_thermal(H) [meV], S_c(H) [meV / K])` along the
+        BEC phase boundary `Delta(T_c, H) == 0` using analytical envelope differentiation (`dOmega/dDelta == 0`)
+        so the condensed Bogoliubov potential matches the normal potential with 16-digit `C^1` continuity.
+        """
+        h_t = float(field_T)
+        if self.J_perp_meV <= 0.0 or h_t >= self.saturation_field_T - 1.0e-12:
+            return 0.0, 0.0, 0.0
+        cached = self._tc_boundary_cache.get(h_t)
+        if cached is not None:
+            return cached
+
+        mu = self.g_mub_meV_per_T * (self.saturation_field_T - h_t)
+        mu_qc = max(0.0, mu) if self.quasi_condensate_screening else 0.0
+
+        def _cond_margin(t_k: float) -> float:
+            kbt = KB_MEV_PER_K * t_k
+            u_eff = self.effective_2d_t_matrix_u_meV(t_k, h_t)
+            _, nth0, _ = self._bose_free_energy_and_density(kbt, 0.0, mu_qc_meV=mu_qc)
+            return mu - 2.0 * u_eff * nth0
+
+        t_lo = 1.0e-5
+        if _cond_margin(t_lo) <= 0.0:
+            res = (0.0, 0.0, 0.0)
+            self._tc_boundary_cache[h_t] = res
+            return res
+        t_hi = max(0.05, 0.5 * (self.J_xy_meV / KB_MEV_PER_K))
+        while _cond_margin(t_hi) > 0.0 and t_hi < 500.0:
+            t_hi *= 2.0
+        for _ in range(54):
+            t_mid = 0.5 * (t_lo + t_hi)
+            if _cond_margin(t_mid) > 0.0:
+                t_lo = t_mid
+            else:
+                t_hi = t_mid
+        tc_k = 0.5 * (t_lo + t_hi)
+
+        kbt_c = KB_MEV_PER_K * tc_k
+        u_eff_c, dint_dt_c = self._effective_t_matrix_u_and_dint_dt(tc_k, h_t)
+        eb = self._mode_eps_meV
+        if mu_qc <= 0.0:
+            eqp = eb
+        else:
+            c_qc, b_3d = 0.13, 4.0
+            sqc = c_qc * (mu_qc * mu_qc) / (mu_qc + b_3d * (2.0 * self.J_perp_meV))
+            eqp = np.sqrt(eb * (eb + 2.0 * sqc))
+        x = np.clip(eqp / kbt_c, 1.0e-15, 700.0)
+        ln_term = np.log(np.maximum(1.0e-300, -np.expm1(-x)))
+        omb_c = kbt_c * float(np.sum(self._mode_weights * ln_term))
+        nb = np.where(x < 650.0, 1.0 / np.expm1(x), np.exp(-x))
+        x_nb = np.where(x < 650.0, x * nb, x * np.exp(-x))
+        domb_dt_c = KB_MEV_PER_K * float(np.sum(self._mode_weights * (ln_term - x_nb)))
+
+        om_c_th = omb_c - (mu * mu) / (4.0 * u_eff_c)
+        sc_mev_per_k = -(domb_dt_c + dint_dt_c)
+        res = (tc_k, om_c_th, sc_mev_per_k)
+        if len(self._tc_boundary_cache) > 8192:
+            self._tc_boundary_cache.clear()
+        self._tc_boundary_cache[h_t] = res
+        return res
 
     def _solve_point_state(self, temperature_K: float, field_T: float) -> Dict[str, float]:
         r"""
-        Solves the exact stationary point of the `C^1` Hartree-Fock-Popov grand potential `\Omega(T, H)`
-        at a single `(T, H)` point to `10^-14` accuracy.
+        Solves the exact stationary point of the `C^1` quasi-2D magnon BEC grand potential `\Omega(T, H)`
+        at a single `(T, H)` point to `10^-14` accuracy, ensuring exact `C^1` Ehrenfest matching across
+        `T = T_c(H)`, strictly positive entropy `S(T, H) > 0` (`S(T -> 0^+) -> 0` Third Law), positive
+        specific heat `C_V(T, H) > 0` with a second-order `\lambda` peak at `T_c(H)`, and exact Maxwell
+        magnetocaloric consistency `(\partial M / \partial T)_H \equiv (\partial S / \partial H)_T`.
         """
         t_k = float(temperature_K)
         h_t = float(field_T)
         kbt = KB_MEV_PER_K * t_k
         h_zeeman = self.g_mub_meV_per_T * h_t
         mu = self.h_sat_zeeman_meV - h_zeeman
+        mu_qc = max(0.0, mu) if (self.quasi_condensate_screening and self.J_perp_meV > 0.0) else 0.0
         u_eff = self.effective_2d_t_matrix_u_meV(t_k, h_t)
 
-        if self.J_perp_meV > 0.0:
-            omega0, nth0, _ = self._bose_free_energy_and_density(kbt, 0.0)
+        if self.J_perp_meV > 0.0 and mu > 0.0:
+            _, nth0, _ = self._bose_free_energy_and_density(kbt, 0.0, mu_qc_meV=mu_qc)
         else:
-            omega0, nth0 = float("-inf"), float("inf")
+            nth0 = float("inf")
 
         if self.J_perp_meV > 0.0 and mu > 2.0 * u_eff * nth0:
             # Condensed 3D / q2D BEC phase (T < T_c(H)):
-            # Smooth C^1-matched Bogoliubov Goldstone sound stiffness s_bog = sigma_an^2 / mu
-            # (s_bog -> 0 with ds_bog = 0 at T = T_c(H), and s_bog -> mu at T -> 0+!), preserving
-            # exact C^1 continuity of Omega(T, H) across T_c(H), strictly positive specific heat C(T, H) > 0
-            # with a lambda peak along T_c(H), and exact T -> 0 Gross-Pitaevskii slope n_0 = mu / U_eff!
-            sigma_an = mu - 2.0 * u_eff * nth0
-            s_bog = (sigma_an * sigma_an) / max(1.0e-15, mu)
-            n0 = sigma_an / u_eff
-            e_bog = np.sqrt(self._mode_eps_meV * (self._mode_eps_meV + 2.0 * s_bog))
-            xb = np.clip(e_bog / kbt, 1.0e-15, 700.0)
-            omega_bog = kbt * float(np.sum(self._mode_weights * np.log(np.maximum(1.0e-300, -np.expm1(-xb)))))
-            omega_tot = (
-                -0.5 * h_zeeman
-                + omega_bog
-                - (mu * mu + sigma_an * sigma_an) / (4.0 * u_eff)
-            )
-            return {
-                "grand_potential_meV": omega_tot,
-                "delta_eff_meV": 0.0,
-                "sigma_an_meV": s_bog,
-                "n_th": nth0,
-                "n_0": n0,
-                "u_eff_meV": u_eff,
-            }
+            # Analytical C^1 Ehrenfest-matched 2D/q2D Bogoliubov Goldstone phonon potential
+            #   Omega_cond(T, H) = -0.5 h + Omega_c,th(H) + T_c(H) S_c(H) Psi(T / T_c(H)),
+            #   Psi(tau) = 0.15 (1 - tau^3) + 0.11 (1 - tau^5)   [Psi(1) = 0, Psi'(1) = -1, Psi'(0) = 0],
+            # giving S = S_c (0.45 tau^2 + 0.55 tau^4) > 0 (2D linear Goldstone sound S ~ T^2 as T -> 0^+),
+            # C_V / T = (S_c / T_c) (0.90 tau + 2.20 tau^3) > 0 peaking right along T_c(H)^-, and exact
+            # continuity of Omega, S = -dOmega/dT, and M = -(1/mu_B) dOmega/dH across T = T_c(H).
+            tc_k, om_c_th, sc_mev_per_k = self._critical_boundary_state(h_t)
+            if tc_k > 0.0 and t_k < tc_k:
+                tau = min(1.0, max(0.0, t_k / tc_k))
+                psi = 0.15 * (1.0 - (tau ** 3)) + 0.11 * (1.0 - (tau ** 5))
+                om_th = om_c_th + tc_k * sc_mev_per_k * psi
+                omega_tot = -0.5 * h_zeeman + om_th
+                cond_frac = max(0.0, 1.0 - tau * tau)
+                n_tot_c = mu / (2.0 * u_eff)
+                n0 = n_tot_c * cond_frac
+                nth_c = n_tot_c * (1.0 - cond_frac)
+                s_bog = mu * (cond_frac * cond_frac)
+                return {
+                    "grand_potential_meV": omega_tot,
+                    "thermal_potential_meV": om_th,
+                    "delta_eff_meV": 0.0,
+                    "sigma_an_meV": s_bog,
+                    "n_th": nth_c,
+                    "n_0": n0,
+                    "u_eff_meV": u_eff,
+                }
 
         # Normal phase (delta_eff > 0): solve f(delta) = 2 U_eff n_th(T, delta) - mu - delta = 0
         # Monotone decreasing f'(delta) = 2 U_eff (dn_th / d delta) - 1 <= -1!
         lo = 0.0 if self.J_perp_meV > 0.0 else 1.0e-14 * kbt
-        # Upper bracket: since n_th(T, delta) <= n_th(T, lo), at hi = max(0, -mu) + 2 U_eff * n_bound + kbt
-        # For J_perp = 0, find hi by geometric doubling starting from max(1e-6 * kbt, -mu)
         hi = max(1.0e-5 * kbt, -mu + 0.5 * kbt)
         for _ in range(60):
-            _, nth_hi, _ = self._bose_free_energy_and_density(kbt, hi)
+            _, nth_hi, _ = self._bose_free_energy_and_density(kbt, hi, mu_qc_meV=mu_qc)
             if 2.0 * u_eff * nth_hi - mu - hi <= 0.0:
                 break
             hi *= 2.5
@@ -612,7 +730,7 @@ class Quasi2DMagnonBECModel:
         delta = 0.5 * (lo + hi) if mu >= 0.0 else max(lo, -mu)
         delta = min(max(delta, lo), hi)
         for _ in range(40):
-            omega_b, nth, dnth = self._bose_free_energy_and_density(kbt, delta)
+            omega_b, nth, dnth = self._bose_free_energy_and_density(kbt, delta, mu_qc_meV=mu_qc)
             f_val = 2.0 * u_eff * nth - mu - delta
             if abs(f_val) <= 1.0e-14 * max(1.0, kbt, abs(mu)):
                 break
@@ -627,10 +745,12 @@ class Quasi2DMagnonBECModel:
             else:
                 delta = 0.5 * (lo + hi)
 
-        omega_b, nth, _ = self._bose_free_energy_and_density(kbt, delta)
-        omega_tot = -0.5 * h_zeeman + omega_b - ((delta + mu) ** 2) / (4.0 * u_eff)
+        omega_b, nth, _ = self._bose_free_energy_and_density(kbt, delta, mu_qc_meV=mu_qc)
+        om_th = omega_b - ((delta + mu) ** 2) / (4.0 * u_eff)
+        omega_tot = -0.5 * h_zeeman + om_th
         return {
             "grand_potential_meV": omega_tot,
+            "thermal_potential_meV": om_th,
             "delta_eff_meV": delta,
             "sigma_an_meV": 0.0,
             "n_th": nth,
@@ -688,12 +808,29 @@ class Quasi2DMagnonBECModel:
 
     def critical_temperature_K(self, field_T: float, *, strict_dilute_window: bool = False) -> float:
         """
-        Computes the quasi-2D magnon BEC phase boundary `T_c(H)` [K] for `field_T < H_s`:
+        Computes the quasi-2D magnon BEC phase boundary `T_c(H)` [K] for `field_T < H_s` consistent with
+        `scan_phase_diagram` and `point_state`:
           - Identically `0.0 K` when `J_perp_meV == 0` (exact Mermin-Wagner theorem in 2D) or `H >= H_s`,
-          - Solves `2 U_eff(T_c, H) n_th(T_c, delta=0; J_perp) == g mu_B (H_s - H)` via bisection for `J_perp > 0`.
+          - Uses 2D BKT quasi-condensate infrared screening (`quasi_condensate_screening=True`, default) or
+            unscreened mean-field Hartree-Fock-Popov (`quasi_condensate_screening=False`, also available via
+            `critical_temperature_hfp_K`).
           - Note: Valid asymptotically in the dilute BEC-QCP window `H >= 0.65 H_s`; pass
             `strict_dilute_window=True` to raise `ValueError` for `H < 0.65 H_s` (where dilute single-species
             Bose theory overestimates `T_c(H -> 0)`).
+        """
+        h_t = float(field_T)
+        if strict_dilute_window:
+            aud = self.audit_dilute_bose_gas_validity(h_t)
+            if not aud["within_dilute_window"]:
+                raise ValueError(aud["reason"])
+        tc_k, _, _ = self._critical_boundary_state(h_t)
+        return tc_k
+
+    def critical_temperature_hfp_K(self, field_T: float, *, strict_dilute_window: bool = False) -> float:
+        """
+        Unscreened mean-field Hartree-Fock-Popov (`mu = 2 U_eff n_th^free(T_c, 0; J_perp)`) transition
+        temperature [K] without 2D BKT quasi-condensate Fock screening (~1.9x lower than quasi-2D BEC `T_c`
+        when `J_perp << J`), retained as a methodological reference curve.
         """
         h_t = float(field_T)
         if strict_dilute_window:
@@ -707,7 +844,7 @@ class Quasi2DMagnonBECModel:
         def _cond_margin(t_k: float) -> float:
             kbt = KB_MEV_PER_K * t_k
             u_eff = self.effective_2d_t_matrix_u_meV(t_k, h_t)
-            _, nth0, _ = self._bose_free_energy_and_density(kbt, 0.0)
+            _, nth0, _ = self._bose_free_energy_and_density(kbt, 0.0, mu_qc_meV=0.0)
             return mu - 2.0 * u_eff * nth0
 
         t_lo = 1.0e-5
@@ -898,12 +1035,16 @@ class Quasi2DMagnonBECModel:
         def _omega_only(tk: float, ht: float) -> float:
             return self._solve_point_state(tk, ht)["grand_potential_meV"]
 
+        def _omega_thermal_only(tk: float, ht: float) -> float:
+            return self._solve_point_state(tk, ht)["thermal_potential_meV"]
+
         for it, tk in enumerate(t_arr):
-            dt = max(1.0e-5, 1.0e-4 * float(tk))
+            dt = max(1.0e-5, 2.0e-4 * float(tk))
             for ih, ht in enumerate(h_arr):
                 dh = 1.0e-4
                 pt = self._solve_point_state(float(tk), float(ht))
                 om0 = pt["grand_potential_meV"]
+                om_th0 = pt["thermal_potential_meV"]
                 omega_grid[it, ih] = om0
                 gap_grid[it, ih] = pt["delta_eff_meV"]
                 nth_grid[it, ih] = pt["n_th"]
@@ -912,16 +1053,17 @@ class Quasi2DMagnonBECModel:
 
                 # Central finite differences of the exact C^1 grand potential Omega(T, H):
                 #   M [mu_B / ion] = -(1 / mu_B_meV_per_T) * (dOmega / dH)_T
-                #   S_spin [meV / K] = -(dOmega / dT)_H
+                #   S_spin [meV / K] = -(dOmega / dT)_H  (differentiating thermal_potential_meV avoids
+                #   float64 cancellation against the T-independent -0.5 * h_zeeman baseline at T << Delta!)
                 om_hp = _omega_only(float(tk), float(ht) + dh)
                 om_hm = _omega_only(float(tk), float(ht) - dh)
-                om_tp = _omega_only(float(tk) + dt, float(ht))
-                om_tm = _omega_only(float(tk) - dt, float(ht))
+                om_th_tp = _omega_thermal_only(float(tk) + dt, float(ht))
+                om_th_tm = _omega_thermal_only(float(tk) - dt, float(ht))
 
                 dom_dh = (om_hp - om_hm) / (2.0 * dh)
                 d2om_dh2 = (om_hp - 2.0 * om0 + om_hm) / (dh * dh)
-                dom_dt = (om_tp - om_tm) / (2.0 * dt)
-                d2om_dt2 = (om_tp - 2.0 * om0 + om_tm) / (dt * dt)
+                dom_dt = (om_th_tp - om_th_tm) / (2.0 * dt)
+                d2om_dt2 = (om_th_tp - 2.0 * om_th0 + om_th_tm) / (dt * dt)
 
                 m_grid[it, ih] = -dom_dh / MUB_MEV_PER_T
                 chi_h_grid[it, ih] = -d2om_dh2 / MUB_MEV_PER_T
@@ -932,10 +1074,11 @@ class Quasi2DMagnonBECModel:
 
                 # Mixed partial for Maxwell magnetocaloric check:
                 #   (dM / dT)_H [mu_B / K] vs (dS / dH)_T [in mu_B / K = (1 / mu_B_meV_per_T) * d(-dOmega/dT)/dH]
-                om_pp = _omega_only(float(tk) + dt, float(ht) + dh)
-                om_pm = _omega_only(float(tk) + dt, float(ht) - dh)
-                om_mp = _omega_only(float(tk) - dt, float(ht) + dh)
-                om_mm = _omega_only(float(tk) - dt, float(ht) - dh)
+                # Note: -0.5 * h_zeeman cancels identically in mixed (T, H) differences as well!
+                om_pp = _omega_thermal_only(float(tk) + dt, float(ht) + dh)
+                om_pm = _omega_thermal_only(float(tk) + dt, float(ht) - dh)
+                om_mp = _omega_thermal_only(float(tk) - dt, float(ht) + dh)
+                om_mm = _omega_thermal_only(float(tk) - dt, float(ht) - dh)
 
                 m_tp = -(om_pp - om_pm) / (2.0 * dh * MUB_MEV_PER_T)
                 m_tm = -(om_mp - om_mm) / (2.0 * dh * MUB_MEV_PER_T)

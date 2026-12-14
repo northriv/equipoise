@@ -259,12 +259,27 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         self.assertEqual(m_q2d.critical_temperature_K(6.2), 0.0)
         self.assertEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(6.2), 0.0)
 
-        # Quantitative agreement of Matsumoto et al. (Nat. Phys. 20, 1131 [2024]) Eq. (3) + Fig. 3d T_BEC(H)
-        # with the reproduced experimental C/T and dM/dT peaks near H_s = 5.93 T
+        # Quantitative agreement of quasi-2D BEC T_c(H) and Matsumoto et al. (Nat. Phys. 20, 1131 [2024]) Eq. (3)
+        # with the reproduced experimental C/T and dM/dT peaks near H_s = 5.93 T (vs ~1.9x lower unscreened HFP)
         exp_pb = eq.YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY
         self.assertEqual(len(exp_pb["c_over_t_lro_H_T"]), len(exp_pb["c_over_t_lro_T_K"]))
         self.assertAlmostEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(5.70), 0.195, delta=0.025)
         self.assertAlmostEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(5.60), 0.255, delta=0.030)
+        self.assertAlmostEqual(m_q2d.critical_temperature_K(5.70), 0.195, delta=0.020)
+        self.assertAlmostEqual(m_q2d.critical_temperature_K(5.60), 0.255, delta=0.025)
+        self.assertLess(m_q2d.critical_temperature_hfp_K(5.60), 0.16)
+
+        # Thermodynamic stability & C^1 continuity inside and across the BEC dome:
+        #   S(T, H) > 0 strictly increasing with T (Third Law), C_V / T > 0 with physical lambda peak (< 4.5 J/mol K^2)
+        tc_54 = m_q2d.critical_temperature_K(5.40)
+        res_dome = m_q2d.scan_phase_diagram([0.06, 0.18, 0.96 * tc_54, 1.04 * tc_54, 0.80], [5.40])
+        s_col = res_dome.entropy_J_per_mol_K[:, 0]
+        ct_col = res_dome.specific_heat_over_T_J_per_mol_K2[:, 0]
+        self.assertTrue(np.all(s_col > 1.0e-4))
+        self.assertTrue(np.all(np.diff(s_col) > 0.0))
+        self.assertTrue(np.all(ct_col > 0.05))
+        self.assertLess(float(np.max(ct_col)), 4.5)
+        self.assertGreater(float(ct_col[2]), float(ct_col[3]))  # Ehrenfest lambda jump C_V(T_c^-) > C_V(T_c^+)
 
         # Exact 1-magnon dispersion parity with Colpa LSWT for H >= H_s
         qs = np.array([[0.0, 0.0, 0.0], [0.9, 1.3, 0.0], [4.0 * math.pi / 3.0, 0.0, 0.0]])

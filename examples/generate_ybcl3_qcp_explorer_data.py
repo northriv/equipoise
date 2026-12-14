@@ -110,8 +110,8 @@ def main() -> None:
     emu_to_mub_per_T = float(MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
 
     # 2. Tab 1 & Tab 2 quasi-2D Bose-gas phase diagram on H in [3.6, 7.6] T, T in [0.06, 1.10] K
-    temps_map = np.linspace(0.06, 1.10, 22, dtype=np.float64)
-    fields_zoom = np.linspace(3.60, 7.60, 33, dtype=np.float64)
+    temps_map = np.linspace(0.06, 1.10, 32, dtype=np.float64)
+    fields_zoom = np.linspace(3.60, 7.60, 41, dtype=np.float64)
     traj_map = bec_model.scan_phase_diagram(temps_map, fields_zoom)
 
     # Exact H >= H_s 1-magnon dispersions along Gamma -> K -> M -> Gamma
@@ -398,10 +398,12 @@ def main() -> None:
     dome_h_dense = np.linspace(0.0, 6.40, 65, dtype=np.float64)
     dome_tc_q2d = [round(bec_model.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
     dome_tc_q2d_by_jperp: Dict[str, List[float]] = {}
+    dome_tc_hfp_by_jperp: Dict[str, List[float]] = {}
     dome_tc_matsumoto_by_jperp: Dict[str, List[float]] = {}
     for key_jp, ratio_jp, _ in jperp_presets:
         bm_jp = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=ratio_jp, g_field=g_a)
         dome_tc_q2d_by_jperp[key_jp] = [round(bm_jp.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
+        dome_tc_hfp_by_jperp[key_jp] = [round(bm_jp.critical_temperature_hfp_K(float(h)), 4) for h in dome_h_dense]
         dome_tc_matsumoto_by_jperp[key_jp] = [
             round(bm_jp.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in dome_h_dense
         ]
@@ -511,6 +513,9 @@ def main() -> None:
             "temperatures_K": _r(temps_map, 4),
             "fields_T": _r(fields_zoom, 4),
             "Tc_dome_K": _r(traj_map.bec_dome_Tc_K, 4),
+            "Tc_hfp_dome_K": [
+                round(bec_model.critical_temperature_hfp_K(float(h)), 4) for h in fields_zoom
+            ],
             "Tc_matsumoto_dome_K": [
                 round(bec_model.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in fields_zoom
             ],
@@ -570,6 +575,7 @@ def main() -> None:
             "dome_fields_dense_T": _r(dome_h_dense, 3),
             "dome_tc_q2d_K": dome_tc_q2d,
             "dome_tc_q2d_by_jperp": dome_tc_q2d_by_jperp,
+            "dome_tc_hfp_by_jperp": dome_tc_hfp_by_jperp,
             "dome_tc_matsumoto_by_jperp": dome_tc_matsumoto_by_jperp,
             "dome_tbkt_dilute_K": dome_tbkt_dilute,
             "nmr_fields_T": _r(nmr_fields, 2),
@@ -590,29 +596,94 @@ def main() -> None:
 
 
 def update_analytic_and_exp_only() -> None:
-    """Fast (< 0.2s) refresh of analytical dilute-Bose curves and reproduced experimental arrays on existing JSON."""
+    """Fast (< 0.5s) full recalculation of all analytical quasi-2D BEC maps, curves, 12-site ED zoom, and reproduced experimental arrays."""
     out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     j_mev = float(YBCL3_DEFAULT_PRESET["J_xy_meV"])
     j_perp_over_j = float(YBCL3_DEFAULT_PRESET["J_perp_over_J"])
     g_a = float(payload["bec"]["g_in_plane"])
     bec_model = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=j_perp_over_j, g_field=g_a)
-    fields_zoom = [float(x) for x in payload["bec"]["fields_T"]]
-    dome_h_dense = [float(x) for x in payload["sse"]["dome_fields_dense_T"]]
+
+    temps_map = np.linspace(0.06, 1.10, 32, dtype=np.float64)
+    fields_zoom = np.linspace(3.60, 7.60, 41, dtype=np.float64)
+    traj_map = bec_model.scan_phase_diagram(temps_map, fields_zoom)
+
+    cmp_temps = np.array([0.50, 1.10, 2.20], dtype=np.float64)
+    traj_cmp_zoom = bec_model.scan_phase_diagram(cmp_temps, fields_zoom)
+    ed12_zoom = exact_honeycomb_cluster_thermodynamics(
+        cmp_temps, fields_zoom, l1=3, l2=2, J_xy_meV=j_mev, J_z_meV=j_mev, g_field=g_a
+    )
+
+    fields_full_dense = np.asarray(payload["bec"]["fields_full_T"], dtype=np.float64)
+    q2d_full_M: List[List[float]] = []
+    q2d_full_dMdH: List[List[float]] = []
+    q2d_full_valid: List[List[bool]] = []
+    for tk in cmp_temps:
+        row_m, row_chi, row_v = [], [], []
+        for ht in fields_full_dense:
+            pt = bec_model.point_state(float(tk), float(ht))
+            row_m.append(round(float(pt.magnetization_muB), 4))
+            row_chi.append(round(float(pt.dM_dH_muB_per_T), 4))
+            row_v.append(bool(pt.within_dilute_window))
+        q2d_full_M.append(row_m)
+        q2d_full_dMdH.append(row_chi)
+        q2d_full_valid.append(row_v)
 
     payload["software"] = eq.software_provenance()
-    payload["bec"]["Tc_matsumoto_dome_K"] = [
-        round(bec_model.quasi2d_bec_temperature_matsumoto_K(h), 4) for h in fields_zoom
+    payload["bec"]["maxwell_residual"] = float(traj_map.maxwell_consistency_residual_muB_per_K)
+    payload["bec"]["temperatures_K"] = _r(temps_map, 4)
+    payload["bec"]["fields_T"] = _r(fields_zoom, 4)
+    payload["bec"]["Tc_dome_K"] = _r(traj_map.bec_dome_Tc_K, 4)
+    payload["bec"]["Tc_hfp_dome_K"] = [
+        round(bec_model.critical_temperature_hfp_K(float(h)), 4) for h in fields_zoom
     ]
-    dome_tc_mats: Dict[str, List[float]] = {}
+    payload["bec"]["Tc_matsumoto_dome_K"] = [
+        round(bec_model.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in fields_zoom
+    ]
+    payload["bec"]["entropy_ridge_T"] = _r(traj_map.entropy_ridge_field_T, 4)
+    payload["bec"]["C_over_T"] = _r(traj_map.specific_heat_over_T_J_per_mol_K2, 4)
+    payload["bec"]["S_mol"] = _r(traj_map.entropy_J_per_mol_K, 4)
+    payload["bec"]["dMdT"] = _r(traj_map.dMdT_muB_per_K, 5)
+    payload["bec"]["U_ratio"] = _r(traj_map.u_eff_over_u_bare, 4)
+    payload["bec"]["M_muB"] = _r(traj_map.magnetization_muB_per_ion, 4)
+    payload["bec"]["dMdH"] = _r(traj_map.susceptibility_dMdH_muB_per_T, 4)
+    payload["bec"]["inv_T1"] = _r(traj_map.cl35_nmr_inv_T1_s_inv, 4)
+    payload["bec"]["q2d_cmp_M_muB"] = _r(traj_cmp_zoom.magnetization_muB_per_ion, 4)
+    payload["bec"]["q2d_cmp_dMdH"] = _r(traj_cmp_zoom.susceptibility_dMdH_muB_per_T, 4)
+    payload["bec"]["ed12_M_muB"] = _r(ed12_zoom["magnetization_muB_per_ion"], 4)
+    payload["bec"]["ed12_dMdH"] = _r(ed12_zoom["susceptibility_dMdH_muB_per_T"], 4)
+    payload["bec"]["q2d_full_M_muB"] = q2d_full_M
+    payload["bec"]["q2d_full_dMdH"] = q2d_full_dMdH
+    payload["bec"]["q2d_full_valid"] = q2d_full_valid
+
+    dome_h_dense = [float(x) for x in payload["sse"]["dome_fields_dense_T"]]
+    payload["sse"]["dome_tc_q2d_K"] = [round(bec_model.critical_temperature_K(h), 4) for h in dome_h_dense]
+    dome_tc_q2d_jp: Dict[str, List[float]] = {}
+    dome_tc_hfp_jp: Dict[str, List[float]] = {}
+    dome_tc_mats_jp: Dict[str, List[float]] = {}
     for key_jp, rec_jp in payload["sse"]["tn_q2d_by_jperp"].items():
         ratio_jp = float(rec_jp["j_perp_over_j"])
         bm_jp = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=ratio_jp, g_field=g_a)
-        dome_tc_mats[key_jp] = [round(bm_jp.quasi2d_bec_temperature_matsumoto_K(h), 4) for h in dome_h_dense]
-    payload["sse"]["dome_tc_matsumoto_by_jperp"] = dome_tc_mats
+        dome_tc_q2d_jp[key_jp] = [round(bm_jp.critical_temperature_K(h), 4) for h in dome_h_dense]
+        dome_tc_hfp_jp[key_jp] = [round(bm_jp.critical_temperature_hfp_K(h), 4) for h in dome_h_dense]
+        dome_tc_mats_jp[key_jp] = [round(bm_jp.quasi2d_bec_temperature_matsumoto_K(h), 4) for h in dome_h_dense]
+    payload["sse"]["dome_tc_q2d_by_jperp"] = dome_tc_q2d_jp
+    payload["sse"]["dome_tc_hfp_by_jperp"] = dome_tc_hfp_jp
+    payload["sse"]["dome_tc_matsumoto_by_jperp"] = dome_tc_mats_jp
+    payload["sse"]["dome_tbkt_dilute_K"] = [round(bec_model.estimate_2d_bkt_temperature_K(h), 4) for h in dome_h_dense]
+
+    nmr_fields = [float(x) for x in payload["sse"]["nmr_fields_T"]]
+    bose_t1_05, bose_t1_11 = [], []
+    for ht in nmr_fields:
+        pt0 = bec_model._solve_point_state(0.50, ht)
+        pt1 = bec_model._solve_point_state(1.10, ht)
+        bose_t1_05.append(round(bec_model.cl35_nmr_t1_rate_s_inv(0.50, ht, pt0["delta_eff_meV"], pt0["sigma_an_meV"]), 5))
+        bose_t1_11.append(round(bec_model.cl35_nmr_t1_rate_s_inv(1.10, ht, pt1["delta_eff_meV"], pt1["sigma_an_meV"]), 5))
+    payload["sse"]["bose_inv_T1_0p5K"] = bose_t1_05
+    payload["sse"]["bose_inv_T1_1p1K"] = bose_t1_11
     payload["exp_matsumoto2024"] = dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY)
     out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
-    print(f"Updated analytic & reproduced experimental fields in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
+    print(f"Recalculated all analytic BEC maps, curves & experimental fields in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 
 if __name__ == "__main__":
