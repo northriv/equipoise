@@ -1,12 +1,12 @@
 {
   "software": {
-    "equipoise_version": "0.9.1",
-    "git_commit": "57f0f636f2bc70992fc2461a091de7ca5128f52e",
-    "git_dirty": true,
-    "git_describe": "v0.9.1-dirty",
-    "timestamp_utc": "2026-12-14T04:38:16Z",
-    "python_version": "3.13.15",
-    "numpy_version": "2.5.5"
+    "equipoise_version": "0.9.2",
+    "git_commit": "53339f87843e8267fb497ce2dd6e3cafd0ae2901",
+    "git_dirty": false,
+    "git_describe": "53339f8",
+    "timestamp_utc": "2026-12-14T12:56:06Z",
+    "python_version": "3.13.18",
+    "numpy_version": "2.5.3"
   },
   "symmetry_reduced_solver_note": "Only finite_t_symmetry_crossover_explorer.html (Tab 2) invokes equipoise.SymmetryReducedSolver (and compares it directly against an unreduced full-2^8 solver in the dataset itself). All other explorer pages use the conserved-quantum-number sectors of each page's own exact-diagonalization code.",
   "pages": [
@@ -213,9 +213,9 @@
       "reduction_checked": "U(1) S^z sectors (FrustratedSpin2DModel.exact_u1_sector_ed, pure-Python path)",
       "reference": "dense diagonalization of the full 2^12 space; S^z read from eigenvectors",
       "quantity": "E0(n_down), n_down = 0..12 [units of J]",
-      "max_abs_residual": 7.105427357601002e-15,
+      "max_abs_residual": 5.329070518200751e-15,
       "same_size_as_page": true,
-      "elapsed_s": 5.36
+      "elapsed_s": 6.75
     },
     {
       "page": "ybcl3_saturation_qcp_explorer.html",
@@ -240,12 +240,12 @@
       },
       "reduction_checked": "U(1) S^z sectors with S^z -> -S^z reuse of sector spectra (bec_qcp.exact_honeycomb_cluster_thermodynamics)",
       "reference": "dense diagonalization of the full 2^12 space; S^z read from eigenvectors; own constants",
-      "max_abs_residual_magnetization_muB_per_ion": 1.4338752407638822e-11,
-      "max_abs_residual_entropy_J_per_mol_K": 1.233528834632125e-10,
-      "max_abs_residual_specific_heat_J_per_mol_K": 7.531442136610167e-11,
+      "max_abs_residual_magnetization_muB_per_ion": 1.4335865827774796e-11,
+      "max_abs_residual_entropy_J_per_mol_K": 1.233519952847928e-10,
+      "max_abs_residual_specific_heat_J_per_mol_K": 7.530159829016725e-11,
       "same_size_as_page": true,
       "parameters_note": "parameters chosen here, not read from the page",
-      "elapsed_s": 4.78
+      "elapsed_s": 6.27
     },
     {
       "page": "haldane_tll_kondo_s2_explorer.html",
@@ -259,25 +259,25 @@
           "delta": 1.0,
           "two_sz": 0,
           "E0_sector": -5.387390917445205,
-          "E0_unreduced": -5.387390917445205
+          "E0_unreduced": -5.3873909174452095
         },
         {
           "delta": 0.0,
           "two_sz": 0,
-          "E0_sector": -3.863703305156276,
-          "E0_unreduced": -3.863703305156274
+          "E0_sector": -3.863703305156271,
+          "E0_unreduced": -3.8637033051562746
         },
         {
           "delta": 1.0,
           "two_sz": 2,
-          "E0_sector": -5.031543403742441,
-          "E0_unreduced": -5.031543403742434
+          "E0_sector": -5.03154340374244,
+          "E0_unreduced": -5.031543403742439
         }
       ],
-      "max_abs_residual": 7.105427357601002e-15,
+      "max_abs_residual": 4.440892098500626e-15,
       "same_size_as_page": false,
       "size_note": "the page shows L = 16 (sector dim 12870, full dim 65536); checked here at L = 12 with the same code",
-      "elapsed_s": 14.61
+      "elapsed_s": 15.17
     },
     {
       "page": "spectroscopy_arpes_rixs_explorer.html",
@@ -286,10 +286,10 @@
       "hilbert_dim": 256,
       "reduction_checked": "(N_up, N_down) canonical Fock sectors (dmft.solve_finite_t_anderson_impurity)",
       "reference": "unreduced 256x256 Jordan-Wigner dense diagonalization; own Boltzmann & Lehmann sum",
-      "max_abs_residual_matsubara_greens": 1.3891588940967772e-15,
-      "max_abs_residual_spectral_A_per_meV": 4.210520820890906e-13,
+      "max_abs_residual_matsubara_greens": 1.361631334970104e-15,
+      "max_abs_residual_spectral_A_per_meV": 4.189981694935341e-13,
       "same_size_as_page": true,
-      "elapsed_s": 0.02
+      "elapsed_s": 0.12
     }
   ]
 }
