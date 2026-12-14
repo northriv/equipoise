@@ -31,8 +31,11 @@ A reference is one of these kinds (`equipoise.verification.REFERENCE_KINDS`), fr
 | `same_code_regression` | a pinned output of the code under test; detects change, not correctness |
 
 Cross-check suites declare their component checks as `CheckRecord`s with this kind and the size of the
-compared signal (`signal_scale`). `equipoise verify` prints a `Checks` column (`declared`, `WEAK` or
-`undeclared`) and lists every weak component. A check is weak if its tolerance exceeds 0.1 × the signal,
+compared signal (`signal_scale`), and name the modules under test (`subject`) and the modules or
+reference they are compared against (`against`, `reference`). `equipoise verify` prints a `Checks` column
+(`declared`: no weak component; `mixed`: strong checks plus weak ones; `WEAK`: every component weak;
+`undeclared`) and lists every weak component. `equipoise verify --graph` draws the verification map
+(`docs/verification_map.html`) from these declarations. A check is weak if its tolerance exceeds 0.1 × the signal,
 if its reference is `self_consistency` or `same_code_regression`, or if it carries a stated `weakness`.
 Weak checks may stay as guards, but they are never presented as validation.
 

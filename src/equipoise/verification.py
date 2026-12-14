@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable
+from typing import Any, Callable, Dict, Iterable, Tuple
 
 import numpy as np
 
@@ -127,10 +127,21 @@ class CheckRecord:
     details: Dict[str, Any] = field(default_factory=dict)
     #: A known limitation that makes this check weak even if its numbers look fine (shown as WEAK).
     weakness: str = ""
+    #: `equipoise` modules whose output is being checked (for the verification map, `verification_map`).
+    subject: Tuple[str, ...] = ()
+    #: `equipoise` modules that compute the reference; empty for an analytic or literature reference.
+    against: Tuple[str, ...] = ()
+    #: Short name of the reference itself, e.g. "Fisher (1964)" or "Rau-Lee-Kee closed form".
+    reference: str = ""
 
     def __post_init__(self) -> None:
         if self.reference_kind not in REFERENCE_KINDS:
             raise ValueError(f"reference_kind {self.reference_kind!r} not in {REFERENCE_KINDS}")
+        for name in tuple(self.subject) + tuple(self.against):
+            if not str(name).isidentifier():
+                raise ValueError(f"module name {name!r} in subject/against is not an identifier")
+        if self.reference_kind == "independent_implementation" and self.subject and not self.against:
+            raise ValueError(f"{self.name}: an independent-implementation check must name the module it is compared against")
 
     @property
     def passed(self) -> bool:
@@ -171,6 +182,10 @@ class CheckRecord:
             "weak_reasons": self.weak_reasons,
             "note": self.note,
             "details": self.details,
+            "weakness": self.weakness,
+            "subject": list(self.subject),
+            "against": list(self.against),
+            "reference": self.reference,
         }
 
 

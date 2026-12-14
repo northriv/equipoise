@@ -294,10 +294,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_scn.add_argument("--json-out", type=str, default=None)
     p_scn.add_argument("--html-out", type=str, default=None)
 
-    # 7. verify (18-domain built-in cross-method verification suite)
+    # 7. verify (21-domain built-in cross-method verification suite)
     p_ver = sub.add_parser(
         "verify",
-        help="Run built-in 18-domain multi-method cross-verification suites (ED / CAMPS / Majorana / QMC / TFD / TPQ / MaxEnt / Nevanlinna / RIXS / Raman)",
+        help="Run built-in 21-domain multi-method cross-verification suites (ED / CAMPS / Majorana / QMC / TFD / TPQ / MaxEnt / Nevanlinna / RIXS / Raman)",
     )
     p_ver.add_argument(
         "--suite",
@@ -309,6 +309,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ver.add_argument("--seed", type=int, default=42)
     p_ver.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
     p_ver.add_argument("--json-out", type=str, default=None, help="Optional JSON output file path")
+    p_ver.add_argument(
+        "--graph",
+        type=str,
+        default=None,
+        help="Write the verification map (which module is checked against what): .svg, or .html for the explorer page",
+    )
+    p_ver.add_argument("--graph-lang", type=str, default="en", choices=("en", "ja"), help="Language of the SVG map")
+    p_ver.add_argument(
+        "--from-json",
+        type=str,
+        default=None,
+        help="Draw --graph from a saved `verify --json-out` report instead of running the suites",
+    )
 
     # 8. compare-thermo (ad-hoc multi-method finite-T thermodynamics cross-check)
     p_cth = sub.add_parser(
@@ -397,14 +410,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for sm in suites_meta:
                     print(f"- {sm['suite']:<30s}: {sm['description']}")
             return 0
-        rep = verify_cross_methods(args.suite, seed=args.seed, raise_on_failure=False)
-        payload = rep.to_dict()
-        _save_outputs(payload, args.json_out, None, quiet=args.json)
-        if args.json:
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        if args.from_json:
+            payload = json.loads(pathlib.Path(args.from_json).expanduser().read_text(encoding="utf-8"))
+            all_passed = bool(payload.get("all_passed"))
         else:
-            print(rep.format_table())
-        return 0 if rep.all_passed else 2
+            rep = verify_cross_methods(args.suite, seed=args.seed, raise_on_failure=False)
+            payload = rep.to_dict()
+            all_passed = rep.all_passed
+            _save_outputs(payload, args.json_out, None, quiet=args.json)
+            if args.json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(rep.format_table())
+        if args.graph:
+            from .verification_map import render_verification_map_html, render_verification_map_svg
+
+            gp = pathlib.Path(args.graph).expanduser().resolve()
+            gp.parent.mkdir(parents=True, exist_ok=True)
+            if gp.suffix.lower() == ".html":
+                gp.write_text(render_verification_map_html(payload), encoding="utf-8")
+            else:
+                gp.write_text(render_verification_map_svg(payload, lang=args.graph_lang), encoding="utf-8")
+            if not args.json:
+                print(f"Saved verification map: {gp}")
+        return 0 if all_passed else 2
 
     spec = _build_spec_from_args(args)
 

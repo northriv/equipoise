@@ -188,6 +188,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <a href="./fluctuation_sc_dmft_explorer.html" class="active">Spin-fluctuation pairing &amp; DMFT</a>
         <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
         <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
+        <a href="./verification_map.html">Methods: verification map</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>

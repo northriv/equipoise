@@ -9,12 +9,17 @@ All notable changes to Equipoise are listed here, newest first.
 - **Verification rules and their enforcement** (`docs/verification_policy.md`, `docs/verification_policy.ja.md`, `CLAUDE.md`):
   - `equipoise.verification`: `CheckRecord(name, measured, tolerance, reference_kind, signal_scale, weakness)` with reference kinds `analytic`, `independent_implementation`, `literature`, `self_consistency` and `same_code_regression`.
   - Also in `equipoise.verification`: NaN-safe `worst()` / `within()`, `batch_zscore()` (distance to a reference in units of the batch standard error) and `assert_falsifiable()` (negative controls).
-  - `CrossCheckItem.checks`: a failed component fails the item. `strength` is `declared`, `WEAK` or `undeclared`, and `equipoise verify` prints it in a `Checks` column with the reasons a check is weak.
-  - The TPQ, disorder, CEF, plateaus and continuation suites declare their component checks.
+  - `CrossCheckItem.checks`: a failed component fails the item. `strength` is `declared`, `mixed` (strong checks plus weak ones), `WEAK` (all weak) or `undeclared`, and `equipoise verify` prints it in a `Checks` column with the reasons a check is weak.
+  - All 21 suites declare their component checks. `CheckRecord` also names the modules under test (`subject`), the modules computing the reference (`against`, required for an independent implementation) and a short `reference` label.
   - `tools/check_verification_rules.py` and the CI job `verification-rules`:
     - Numeric expectations of four or more significant digits added to tests must carry `# ref:`, `# analytic:`, `# snapshot:`, `# calibrated:`, `# tuned:` or `# definition:`.
     - Builtin `max`/`min` and bare comparisons are rejected in cross-check verdicts.
     - Run it locally with `python tools/check_verification_rules.py --diff-base origin/main`.
+- **Verification map** (`equipoise.verification_map`, `docs/verification_map.html`, `tools/update_verification_map.py`):
+  - Draws every module on a circle, grouped by family, with one line per declared check to the module or anchor (analytic, literature, in-suite exact) it is compared against. Weak checks are dashed and modules in no suite are grey.
+  - `equipoise verify --graph map.svg|map.html` draws the map for a run; `--from-json` draws it from a saved report.
+  - `tools/update_verification_map.py --run` runs all suites and regenerates `docs/verification_map.json`, the English and Japanese SVGs, the explorer page and the README tables. `tests/test_verification_map.py` fails when they are out of step with each other or when a module has no family.
+  - The README cross-check section now shows the map and a generated table (reference kinds, worst measured/tolerance, strength). The hand-written table of physics and methods moved to `docs/cross_verification_matrix.md`. The unmeasured "~18 s" run-time claim was removed.
 - **Held-out validation of fitted parameters**:
   - `decompose_paw_fermi_contact_shells` reports `calibration_validation` (residual at every reference site other than the calibrated one) and `uncalibrated_total_MHz`. With a single reference it says the calibration is not validated.
   - `extract_effective_ji_rates_from_kmc(holdout_kmc_result=...)` reports z-scores on held-out temperatures, `residual_dof` and `unidentified_parameters`.

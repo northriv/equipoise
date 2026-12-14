@@ -37,6 +37,7 @@ EXPLORER_NAV: List[Tuple[str, str]] = [
     ("fluctuation_sc_dmft_explorer.html", "Spin-fluctuation pairing & DMFT"),
     ("spectroscopy_arpes_rixs_explorer.html", "ARPES, RIXS & Raman"),
     ("finite_t_symmetry_crossover_explorer.html", "Methods: finite-T solvers & symmetry"),
+    ("verification_map.html", "Methods: verification map"),
 ]
 
 

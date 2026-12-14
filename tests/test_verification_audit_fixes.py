@@ -147,7 +147,7 @@ class TestCrossCheckComponentChecks(unittest.TestCase):
         self.assertTrue(self._item(ok).passed)
         self.assertFalse(self._item(ok, bad).passed)
 
-    def test_strength_reports_undeclared_declared_and_weak(self) -> None:
+    def test_strength_reports_undeclared_declared_mixed_and_weak(self) -> None:
         from equipoise.verification import CheckRecord
 
         self.assertEqual(self._item().strength, "undeclared")
@@ -158,10 +158,12 @@ class TestCrossCheckComponentChecks(unittest.TestCase):
         flagged = CheckRecord("maxent", 0.1, 0.2, "independent_implementation", signal_scale=10.0, weakness="known bias")
         for weak in (loose, circular, flagged):
             it = self._item(strong, weak)
-            self.assertEqual(it.strength, "WEAK")
+            self.assertEqual(it.strength, "mixed")
             self.assertTrue(it.weak_reasons and all(r.startswith(weak.name + ":") for r in it.weak_reasons))
+            self.assertEqual(self._item(weak).strength, "WEAK")
+        self.assertEqual(self._item(loose, circular).strength, "WEAK")
         d = self._item(strong, circular).to_dict()
-        self.assertEqual(d["strength"], "WEAK")
+        self.assertEqual(d["strength"], "mixed")
         self.assertEqual([c["name"] for c in d["checks"]], ["energy", "kms"])
 
     def test_unknown_reference_kind_is_rejected(self) -> None:

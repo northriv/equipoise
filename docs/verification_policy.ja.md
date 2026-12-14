@@ -26,7 +26,7 @@ Equipoise は「ソルバー同士で相互検証している」と述べてい�
 | `self_consistency` | 1 つのコード経路の内部関係。両辺が同じバグを共有する |
 | `same_code_regression` | テスト対象コードの出力を固定したもの。変化は検出できるが正しさは示さない |
 
-相互検証スイートは、構成要素のチェックを `CheckRecord` として宣言します。宣言には上の種類と、比べる信号の大きさ（`signal_scale`）を含めます。`equipoise verify` は `Checks` 列（`declared`／`WEAK`／`undeclared`）を表示し、弱いチェックをすべて列挙します。次のいずれかに当たるチェックは「弱い」と判定されます。
+相互検証スイートは、構成要素のチェックを `CheckRecord` として宣言します。宣言には上の種類と、比べる信号の大きさ（`signal_scale`）、検証対象のモジュール（`subject`）、比較相手のモジュールまたは参照（`against`, `reference`）を含めます。`equipoise verify` は `Checks` 列（`declared`：弱いチェックなし、`mixed`：強いチェックと弱いチェックの混在、`WEAK`：すべて弱い、`undeclared`：宣言なし）を表示し、弱いチェックをすべて列挙します。`equipoise verify --graph` はこの宣言から検証マップ（`docs/verification_map.html`）を描きます。次のいずれかに当たるチェックは「弱い」と判定されます。
 
 - 許容値が信号の 0.1 倍を超える。
 - 参照先が `self_consistency` または `same_code_regression` である。

@@ -104,13 +104,17 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | 常磁性域の弱結合イオン／二量体集合（$H = H_0 + V_{\mathrm{inter}}$） | `cluster_perturbation_susceptibility` / `EffectiveModel.certify_limit` | クラスタ内イオン数で自動規格化した CPT/RPA（`bonds_normalization="per_cluster"`）；Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を拒否。 |
 | 第一原理 `QE` + `Wannier90` + `QE-GIPAW` / `TB2J` 材料モデル連携 | `AbInitioMaterialModel`（`derive_exchange_from_wannier`, `simulate_many_body_nmr`, `audit_abinitio_consistency`） | 第一級 $J_{ij} \in \mathbb{R}^{3\times 3}$（$9 = 1 + 5 + 3$）と局所座標系 $R_i \in SO(3)$ 共変性（$< 10^{-13}$）、符号付き $C_Q$ と $\nu_Q$ の分離（`234.965 MHz/(barn·a.u.)`）、$K_{\mathrm{chem}} \approx \sigma_{\mathrm{ref}} I - \boldsymbol{\sigma}$ 符号反転監査、および 1 配置 `site_summed` 超微細での $\mathbf{q}$ 依存 Moriya $1/T_1$ 拒否（`SolverRefusalError`）。 |
 
-## 複数手法の相互検算マトリクスとワンコマンド検証
+## 相互検算マップとワンコマンド検証
 
-Equipoise で**数学的に独立な 2 つ以上の表現・アルゴリズムで計算可能なすべての物理領域**は、同一のハミルトニアン上でワンコマンドで直接突き合わせることができます（全 **21 領域の組み込み検証スイート**の一括実行［ノート PC で約 18 秒］、および任意の `SpinModelSpec` に対する基底状態・有限温度熱力学・実時間動的応答の横断比較）：
+`equipoise verify` は 21 個の組み込みスイートを実行します。各スイートは、同じハミルトニアンを 2 つ以上の手法で解いて比べるか、1 つの手法を解析解や文献値と比べます。比較の 1 つ 1 つを検算として申告し、次の 5 つを記録します：検算対象のモジュール、比較相手、その参照の種類、実測の不一致、許容値。参照の種類は、解析解・独立実装・文献値・自己整合・同一コード回帰のいずれかです。下の図はこの申告から描いたものです。どのモジュールが何と比べて検算されているか、どのスイートにも含まれないモジュールはどれかが一目で分かります。
+
+[![検証マップ：系統別に円周上に並べたモジュールと、申告された検算 1 件ごとの線](./docs/verification_map.ja.svg)](https://northriv.github.io/equipoise/verification_map.html)
+
+*円周上の点が 1 つのモジュールで、系統ごとにまとめてあります。線は検算対象のモジュールと、その比較相手を結びます。比較相手は別のモジュールか、中央の 3 つのアンカー（解析解・文献値・スイート内厳密計算）のどれかです。小さなループは、1 つのモジュール内での比較を表します。線の色が参照の種類を表し、破線は弱い検算です。弱い検算とは、自己整合の検算、許容値が信号の 10 % を超える検算、確率的な結果を誤差棒なしで比べる検算のことです。灰色のモジュールには単体テストしかありません。[インタラクティブ版](https://northriv.github.io/equipoise/verification_map.html)では、モジュールやスイートにカーソルを置くとその検算が強調され、各検算の数値も一覧できます。*
 
 ```bash
-# 1. 全 21 領域の複数手法・相互検算スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,spin_ice,abinitio,symmetry,tpq,continuation,rixs,sdw,sse,tj 等）
-PYTHONPATH=src:cpp python3 -m equipoise verify
+# 1. 全 21 スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,... 等）。--graph でこの実行の検証マップも描画
+PYTHONPATH=src:cpp python3 -m equipoise verify --graph verification_map.html
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
 PYTHONPATH=src:cpp python3 -m equipoise compare --model kitaev_honeycomb --l1 3 --l2 2 --boundary torus --K -4.0 --solvers ed,free_majorana,camps
@@ -118,29 +122,10 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-thermo --model kitaev_honeycomb 
 PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_chain --sites 4 --boundary open --Jx 1.0 --Jy 0.7 --Jz 1.3 --Dm 0.0,0.0,0.35 --temperatures 8.0
 ```
 
-| スイート名（`--suite`） | 物理課題と観測量 | 同一ハミルトニアン上で突き合わせる独立手法 | 実測最大不一致 |
-| :--- | :--- | :--- | :---: |
-| `kitaev`（`kitaev_representations`） | 2D Kitaev トーラスの $E_0/P$・$u(T)$・2 ビソンクエンチ $S^{\alpha\alpha}(t)$ | 状態ベクトル Lanczos ED $\leftrightarrow$ 自由 Majorana BdG $\leftrightarrow$ 32 個のスピン $\mathbb{Z}_2$ フラックスセクター $\leftrightarrow$ 20 コセット Spin CAMPS | $2.0 \times 10^{-11}$ |
-| `toric`（`stabilizer_toric_code`） | 2D Toric Code 基底エネルギー $E_0/P$ | シンプレクティック Pauli 安定器タブロー $\leftrightarrow$ Lanczos ED $\leftrightarrow$ $\chi = 1$ Spin CAMPS | $< 10^{-14}$ |
-| `spin1`（`spin1_aklt_spt`） | $S = 1$ AKLT ボンドエネルギー（$-2/3$）と $E_0/L$ | 解析的 $\chi = 2$ `aklt_exact` MPS $\leftrightarrow$ $U(1)_{S^z}$ セクター ED $\leftrightarrow$ 疎 FSA-MPO DMRG | $3.3 \times 10^{-11}$ |
-| `fermion`（`fermion_kondo_camps`） | $2\times 2$ Hubbard ラダーおよび $L = 3$ 近藤格子の $E_0$ | 正準 $(N_\uparrow, N_\downarrow)$ / $(N_c, 2S^z)$ Kronecker ED $\leftrightarrow$ 12 コセット $\mathbb{Z}_2^F$ CAMPS $\leftrightarrow$ `(12,4,4)` Hybrid CAMPS & MPS | $< 10^{-12}$ |
-| `thermo`（`finite_t_four_way`） | 1D 開放 XX 鎖の $u(T), C(T), \chi_{zz}^{\mathrm{Kubo}}(T)$（および Kitaev トーラスでの `ftlm`・`majorana_qmc` 含む 5 手法比較） | 解析的 Jordan–Wigner 自由フェルミオン $\leftrightarrow$ 全 $2^L$ 空間 Lehmann Gibbs $\leftrightarrow$ $U(1)_{S^z}$ セクター Gibbs $\leftrightarrow$ Hauschild 補助ゲージ TFD Purification | $4.0 \times 10^{-6}$ |
-| `dynamics`（`dynamics_barthel_vs_lehmann`） | 非対角 XYZ+DM 鎖の $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ と SI 単位 Moriya ${}^{63}\mathrm{Cu}$ $1/T_1(T)$ | 全固有状態 Lehmann 厳密トレース $\leftrightarrow$ Barthel 補助逆時間 TFD 実時間 MPS 発展 | $1.0 \times 10^{-3}$（$1/T_1$ 差 $< 0.5\%$） |
-| `cef`（`cef_downfolding_multilevel`） | $t_{2g}^5$ 交換 $(J, K, \Gamma, \Gamma')$（$\zeta \ll U$）と $\mathrm{Yb^{3+}}$ $d_{\mathrm{keep}}=4$ 多準位 CEF 二量体 $\chi_{\alpha\beta}(T)$ | 36 次元 2 サイト Fock 厳密ダウンフォールディング $\leftrightarrow$ Rau–Lee–Kee 解析式；多準位 CEF `exact_full` $\leftrightarrow$ 一般 $d$ TFD Purification | 相対 $2.3 \times 10^{-3}$（RLK, $O(\zeta/U)$）／相対 $2.1 \times 10^{-6}$（$\chi$） |
-| `impurity`（`impurity_and_dmft`） | Anderson 不純物 $A_f(\omega)$・$U = 0$ 松原 $G_0(i\omega_n)$・Bethe 格子固定点 | 有限温度 $T \to 0$ 多セクター Lehmann $\leftrightarrow$ $T = 0$ 連分数 Lanczos；$U = 0$ 解析リゾルベント；Bethe 格子 $\lvert \Delta - t^2 G_{\mathrm{imp}}\rvert$（`N_b = 4`） | $6.6 \times 10^{-4}$（厳密極限 $2 \times 10^{-14}$） |
-| `plateaus`（`plateaus_lswt_classical`） | 飽和磁場 `bernu_12` 三角 XXZ+DM 分散・$2\times 2$ Shastry–Sutherland $E_0/P$・1D 古典 $O(3)$ 鎖 $u(T)$ | 12 モード 1 マグノン厳密量子 ED $\leftrightarrow$ $24\times 24$ Colpa LSWT（$< 10^{-13}$）；$U(1)_{S^z}$ プラトー ED $\leftrightarrow$ $\chi = 1$ CAMPS（$-3/8$）；Fisher (1964) 解析厳密解 $\leftrightarrow$ PT 古典 $O(3)$ MC | $< 10^{-13}$（ED/LSWT, CAMPS）；MC $z = 1.7 < 4$ |
-| `spin_ice`（`spin_ice_cmc_and_ewald`） | $1\times 1\times 1$（$N = 16$）双極子スピンアイス $u(T)$ と磁化 $\mathbf{q}=\mathbf{0}$ 状態の ${}^{17}\mathrm{O}$ 内部磁場 | $2^{16} = 65{,}536$ 状態 Boltzmann 厳密分配関数 $\leftrightarrow$ ループ＋BKL 決定論的 CMC；3D 周期 Ewald（$N_d = 1/3$）$\leftrightarrow$ 開放球状打ち切り直接格子和 | $2.4 \times 10^{-2}\text{ K}$ / $2.2 \times 10^{-3}\text{ T}$ |
-| `thermal_hall`（`thermal_hall_and_bec_qcp`） | カゴメ＋DM Berry 曲率・孤立 SS ダイマー・開放クラスタ $\kappa_{xy}$・$\mathrm{YbCl_3}$ BEC-QCP | Colpa シンプレクティック $c_2$ Wilson ループ $\leftrightarrow$ 1 マグノン Bloch；トリプロン BdG $\leftrightarrow$ 16 状態 4 スピン ED；Lehmann Kubo $+ 2M_E^z/T$ Ward 恒等式；BEC LSWT $\leftrightarrow$ 厳密 1 マグノン | $1.5 \times 10^{-12}$ |
-| `disorder`（`disorder_sdrg_stretched_nmr`） | 不均一 4 スピン XXZ ギャップ・クエンチ乱れ NMR $\langle K \rangle$・$\beta = 1/2$ 緩和回復 | 対数変数 Dasgupta–Ma SDRG $\leftrightarrow$ 4 スピン厳密 ED；Pollak–Johnston 逆 Laplace 恒等式 $\langle T_1 \rangle = 2 T_1^*$（サイト和 $\chi_{zz}$ と Knight シフト 1 次モーメントは恒等式ガードとして判定外） | 相対ギャップ誤差 $9.4 \times 10^{-3}$（許容 $2J_{\mathrm{weak}}/J_{\mathrm{strong}} = 1.5 \times 10^{-2}$） |
-| `abinitio`（`abinitio_wannier_gipaw_covariance`） | Wannier90 `_hr.dat` $t_{mn}(\mathbf{R}) \to J_{ij}$・局所 $SO(3)^N$ 座標系・GIPAW EFG NMR | 2 サイト Löwdin $3\times 3$ $J_{ij}$ $\leftrightarrow$ Rau–Lee–Kee 解析式；大域対サイト別ランダム $SO(3)^N$ 回転下の $E_0(\mathbf{B}), \chi_{\alpha\beta}(T)$；Wannier $U(N_{\mathrm{orb}})$ ゲージ不変性；直交 `nu_Q_tensor` $\leftrightarrow$ 主軸系 $H_Q$ | $3.2 \times 10^{-5}$（厳密共変性 $< 10^{-14}$） |
-| `symmetry`（`automatic_symmetry_reduction`） | $SU(2)$ 周期鎖・傾斜軸 $U(1)_{\hat{\mathbf{n}}}$+DM・`[111]` 磁場 $J$-$K$-$\Gamma$ の $3\times 3$ $S(\mathbf{q}, \omega; T)$ と $1/T_1$ | Wigner–Eckart 最高ウェイト $(S, \mathbf{k}, G_{\mathbf{k}})$ 既約表現・傾斜軸 $U(1)_{\hat{\mathbf{n}}}$・結合スピン空間 $C_{3v}$ 既約表現 $\leftrightarrow$ 非縮約全 $2^N$ 空間スペクトル・Kubo $\chi_{\alpha\beta}(T)$・Lehmann $S_{\alpha\beta}(\mathbf{q}, \omega; T)$ | $1.4 \times 10^{-13}$ |
-| `rpa`（`fluctuation_pairing_rpa`） | 二層・正方 Hubbard スピン／電荷感受率とフェルミ面線形化ギャップ方程式 | $\mathbf{k}$ 空間多軌道 RPA $\leftrightarrow$ 実空間トーラス RPA $\leftrightarrow$ 単一バンド解析式・正方格子 $d_{x^2-y^2}$（$B_{1g}$）ギャップ固有値監査 | $< 10^{-12}$ |
-| `tpq`（`tpq_and_zero_t_mps_dynamics`） | 非可換 XYZ+DM+磁場鎖の $u(T), \chi_{\alpha\beta}^{\mathrm{Kubo}}(T)$・KMS と $T=0$ $S_{\alpha\beta}(\mathbf{q}, \omega)$ | 前進接線 `cTPQ` $\leftrightarrow$ `mTPQ` Legendre（同一乱数ベクトル）$\leftrightarrow$ 全固有状態 Gibbs；8 バッチ実時間 `cTPQ` $S(\omega)$ $\leftrightarrow$ 厳密 Lehmann（$z = 0.96 < 3.5$）；$T=0$ Lanczos ED $\leftrightarrow$ `CAMPS` Chebyshev-MPS $\leftrightarrow$ 2 サイト TDVP | $< 1.5 \times 10^{-2}$ |
-| `continuation`（`analytic_continuation_spectroscopy`） | 相関 Anderson 不純物 $A_f(\omega)$・Pick 因果性と実周波数 `FLEX` ARPES／光学 $\sigma_{\alpha\alpha}(\Omega)$ | 80 桁 Nevanlinna＋Pick PSD $\leftrightarrow$ Bryan SVD MaxEnt $\leftrightarrow$ 80 桁 Thiele Padé $\leftrightarrow$ 多セクター厳密 Lehmann（最も近い誤模型対照に対する L1 誤差比：Nevanlinna $0.29$、Padé $0.87$；MaxEnt は分解能不足で $1.6$）& $C_4$ Wannier Kubo Drude 監査 | $L_1 / L_1^{\mathrm{ctrl}} < 1$（$C_4$ 相対 $3 \times 10^{-11}$） |
-| `rixs`（`rixs_and_magnetic_raman`） | 2D Kitaev Loudon–Fleury ラマン・Knolle $E_g$ 等方性と内殻正孔 RIXS `SC`/`NSC` チャネル | 補木パリティ射影 2-Majorana BdG $\leftrightarrow$ 全 $2^P$ 量子スピン ED（$< 10^{-13}$, $I_{xx}=I_{xy}$）；複素 BiCGSTAB Kramers–Heisenberg $\leftrightarrow$ 漸近 `UCL` RIXS & $q=0,\pi$ 選択則 | $< 1.5 \times 10^{-2}$（ラマン $< 10^{-13}$） |
-| `sdw`（`broken_symmetry_sdw_rpa`） | 2 軌道 Kanamori 金属 SDW Goldstone モード・アンフォールディング ARPES/RPA・$2P\times 2P$ 縦応答 | Ward–Takahashi $(I - \chi_0^{+-}(\mathbf{0},0)U^s)\mathbf{m}^z = \mathbf{0}$；Ku–Berlijn–Lee $1\times 1 \leftrightarrow 2\times 2$ 超格子展開一致；自己無撞着 HF 有限差分 $\leftrightarrow$ 結合 $2P\times 2P$ 縦 RPA | $< 10^{-9}$（WT $< 10^{-11}$） |
-| `sse`（`sse_qmc`） | 傾斜磁場 $U(1)_{\hat{\mathbf{n}}}$ XXZ トーラス $u(T), C_v(T), \chi_\parallel(T), \rho_s(T)$・ワーム $\chi_\perp(\mathbf{q}, T)$・松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$ と XY 奇閉路拒否 | Syljuåsen–Sandvik Directed-Loop SSE QMC（傾斜軸自動回転＋巻き数剛性率＋$(m+1)$ 区間ワーム $\chi_\perp$＋順序統計松原 & $f$ 総和則）$\leftrightarrow$ 全 $2^N$ 空間 Lehmann 厳密 Gibbs & フラストレート XY 奇閉路拒否 | $6.4 \times 10^{-3}$（許容 $2.5 \times 10^{-2}$、絶対／相対誤差。$\sigma$ 単位ではない） |
-| `tj`（`tj_lattice_and_sw_limit`） | ドープ `2×2×2` 二層 `t-J`（+3 サイト項）$E_0, P_{BA}^{\mathrm{conn}}$・Hubbard $U \to \infty$ 収束次数・Mott `2x` 付加重み・有限温度 $u(T)$ | Combinadic `(D_occ, D_spin)` ED $\leftrightarrow$ Graded-JW $d = 3$ FSA-MPO DMRG；親二層 Hubbard $O((t/U)^2)$ SW `LimitCertificate`；Eskes–Meinders–Sawatzky `1 - x` / `2x` 総和則；大カノニカル厳密 Gibbs $\leftrightarrow$ TFD Purification | $3.1 \times 10^{-5}$（`2x` 総和則 $< 10^{-15}$） |
+<!-- verification-matrix:begin -->
+<!-- verification-matrix:end -->
+
+表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
 
 ## 代表ベンチマーク
 
@@ -241,7 +226,7 @@ PYTHONPATH=src:cpp python3 -m equipoise mcp --notebook equipoise_lab.ipynb
 
 詳細な数式と物理検算は [`docs/physics_validation.ja.md`](./docs/physics_validation.ja.md) にまとめています。利用上とくに重要な適用条件は以下の通りです。
 
-- **検算の強さの明示**：テストと相互検算の規則は [`docs/verification_policy.ja.md`](./docs/verification_policy.ja.md) にまとめています。各検算は参照の種類（解析解・独立実装・文献・自己整合・同一コード回帰）を明示し、確率的な結果は標準誤差単位で比較し、総和則・正値性はクリップ前の生データで監査し、フィットしたパラメータは held-out データで検証します。`equipoise verify` の各項目は構成チェック（`verification.CheckRecord`）を列挙し、弱いものを `WEAK` と表示します。CI では `tools/check_verification_rules.py` が、タグのない新しい数値期待値と NaN で合格してしまう判定を拒否します。
+- **検算の強さの明示**：テストと相互検算の規則は [`docs/verification_policy.ja.md`](./docs/verification_policy.ja.md) にまとめています。各検算は参照の種類（解析解・独立実装・文献・自己整合・同一コード回帰）を明示し、確率的な結果は標準誤差単位で比較し、総和則・正値性はクリップ前の生データで監査し、フィットしたパラメータは held-out データで検証します。`equipoise verify` の各項目は構成チェック（`verification.CheckRecord`）を列挙し、弱いものを `WEAK` と表示します。それを図にしたものが[検証マップ](https://northriv.github.io/equipoise/verification_map.html)です。CI では `tools/check_verification_rules.py` が、タグのない新しい数値期待値と NaN で合格してしまう判定を拒否します。
 
 - **CEF 切断条件と残余 Van Vleck 補正の範囲**：基底多重項への射影が妥当なのは $k_B T_{\max} / \Delta_{\mathrm{CEF}} \ll 1$（すなわち $\Delta_{\mathrm{CEF}} / (k_B T_{\max}) \gg 1$）**かつ** $\lVert H_{\mathrm{exchange}} \rVert / \Delta_{\mathrm{CEF}} \ll 1$ の双方が満たされる場合のみです。`LocalMultipletExpansion` において保持・非保持空間の交差項 `chi_unkept_residual_vv`（$m < d_{\mathrm{keep}} \leftrightarrow n \ge d_{\mathrm{keep}}$）のみを加算する方式は、**非保持準位（$n \ge d_{\mathrm{keep}}$）の熱占有および交換混合が十分小さい領域での近似**です。またボンドごとの 1 イオン CEF 差し引きは 2 サイト加法模型内でのオンサイト項の代数的二重計数除去であり、多体環交換等の高次補正まで保証するものではありません。
 - **動的感受率テンソルの揺動散逸定理（FDT）**：$S_{\alpha\beta}(\mathbf{q}, \omega) = \int dt\,e^{i\omega t}\langle \delta\mathcal{M}_\alpha(\mathbf{q}, t)\delta\mathcal{M}_\beta(-\mathbf{q}, 0)\rangle_T$ の規約において KMS 条件は $S_{\beta\alpha}(-\mathbf{q}, -\omega) = e^{-\beta\hbar\omega} S_{\alpha\beta}(\mathbf{q}, +\omega)$ であり、SI／一般単位での散逸感受率行列は $\chi''_{\alpha\beta}(\mathbf{q}, \omega) = \frac{1}{2\hbar}[S_{\alpha\beta}(\mathbf{q}, +\omega) - S_{\beta\alpha}(-\mathbf{q}, -\omega)] = \frac{1 - e^{-\beta\hbar\omega}}{2\hbar} S_{\alpha\beta}(\mathbf{q}, \omega)$ です（コード内の `chi_imag_tensor` は $\hbar = 1$ のエネルギー単位 `meV^-1` で格納）。

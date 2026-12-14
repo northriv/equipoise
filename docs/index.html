@@ -260,6 +260,7 @@
         <a href="./fluctuation_sc_dmft_explorer.html">Spin-fluctuation pairing &amp; DMFT</a>
         <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
         <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
+        <a href="./verification_map.html">Methods: verification map</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -461,7 +462,7 @@
     <section class="eq-group-section">
       <div class="eq-group-head">
         <h2 class="eq-group-title">Numerical methods and cross-checks</h2>
-        <span class="eq-group-sub">Finite-temperature solvers compared · automatic symmetry reduction · quantum versus classical</span>
+        <span class="eq-group-sub">Finite-temperature solvers compared · automatic symmetry reduction · quantum versus classical · verification map</span>
       </div>
       <div class="eq-grid-cards">
         <a href="./finite_t_symmetry_crossover_explorer.html" class="eq-card-link">
@@ -469,6 +470,14 @@
             <span class="eq-badge">Methods: exact diagonalization, FTLM, TPQ, purification, METTS · automatic symmetry reduction · classical Monte Carlo</span>
             <h2 class="eq-card-title">Finite-Temperature Multi-Solver Audit (cTPQ / mTPQ / FTLM), Automatic Symmetry Reduction &amp; Quantum–Classical Crossover</h2>
             <p class="eq-card-desc">A methods page: five finite-temperature solvers compared when the magnetization does not commute with the Hamiltonian, symmetries found automatically from the exchange tensors, and the quantum spin-1/2 model compared with its classical counterpart.</p>
+          </div>
+        </a>
+        <a href="./verification_map.html" class="eq-card-link">
+          <img src="./verification_map.svg" alt="Verification map: every module of Equipoise on a circle, with one line per declared cross-check" class="eq-card-thumb" loading="lazy" />
+          <div class="eq-card-body">
+            <span class="eq-badge">Methods: the 21 built-in cross-check suites · kind of reference of every check · modules without a suite</span>
+            <h2 class="eq-card-title">Verification Map: Which Module Is Checked Against What</h2>
+            <p class="eq-card-desc">Every module on one circle, with a line for each declared check of <code>equipoise verify</code>: against another module, an analytic result, a literature value or an exact calculation in the suite. Weak checks are dashed, and modules that no suite touches stay grey.</p>
           </div>
         </a>
       </div>
