@@ -59,6 +59,12 @@ struct ImpurityObservablesCpp {
 
     double impurity_s2 = 0.0;
     double impurity_bath_singlet_sum = 0.0;
+    // Objective the CAMPS solver minimizes (physical energy + sector penalty); the cooperative
+    // `scan_parameter_stm` commits a candidate only if it lowers this value.
+    double penalized_energy = std::numeric_limits<double>::quiet_NaN();
+    // `scan_parameter_stm` only: incumbent penalized energy after the independent trials, before the
+    // cooperative warm-start rounds (final `penalized_energy <= scan_phase1_penalized_energy`).
+    double scan_phase1_penalized_energy = std::numeric_limits<double>::quiet_NaN();
     double total_spin_s2 = 0.0;
     double kondo_screening_half_radius = std::numeric_limits<double>::quiet_NaN();
 
@@ -738,6 +744,13 @@ public:
         }
         if (run_h) run_h->check_or_throw_stopped();
 
+        std::vector<double> phase1_pen_e(static_cast<size_t>(n_pts), std::numeric_limits<double>::quiet_NaN());
+        for (int i = 0; i < n_pts; ++i) {
+            Shot shot(*stm_nodes[static_cast<size_t>(i)]);
+            const auto& inc = shot[*stm_nodes[static_cast<size_t>(i)]].incumbent;
+            if (inc) phase1_pen_e[static_cast<size_t>(i)] = inc->energy;
+        }
+
         if (n_pts >= 2 && coop_rounds > 0) {
             const int warm_sweeps = std::max(3, n_sweeps / 2);
             const int warm_polish = std::min(polish_sweeps, std::max(1, warm_sweeps - 1));
@@ -859,6 +872,7 @@ public:
         const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         for (int i = 0; i < n_pts; ++i) {
             winners[static_cast<size_t>(i)]->obs.elapsed_s = wall_s / static_cast<double>(n_pts);
+            winners[static_cast<size_t>(i)]->obs.scan_phase1_penalized_energy = phase1_pen_e[static_cast<size_t>(i)];
             out[static_cast<size_t>(i)] = std::move(winners[static_cast<size_t>(i)]->obs);
         }
         return {std::move(out), total_commits, total_coop_imp, wall_s};
@@ -2086,6 +2100,7 @@ private:
 
         assemble_correlations_from_mps_(obs, clifford_gates, tensors);
 
+        obs.penalized_energy = pen_e;
         out_inc->energy = pen_e;
         out_inc->penalized_energy = pen_e;
         out_inc->obs = std::move(obs);

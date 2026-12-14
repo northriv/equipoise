@@ -1702,6 +1702,9 @@ def render_haldane_tll_kondo_s2_html(payload: Mapping[str, Any], *, title: str |
     """
     ttl = title or "One-Dimensional Quantum Chains: Haldane Gap, Luttinger Liquid, and a Magnetic Impurity"
     data_json = json.dumps(payload, separators=(",", ":"))
+    from .explorer_nav import explorer_nav_html
+
+    nav_block = explorer_nav_html("haldane_tll_kondo_s2_explorer.html", "    ")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1747,20 +1750,96 @@ def render_haldane_tll_kondo_s2_html(payload: Mapping[str, Any], *, title: str |
   .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }}
   .kpi-title {{ font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }}
   .kpi-val {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92rem; margin-top: 5px; line-height: 1.55; }}
+  .eq-topbar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border);
+  }}
+  .eq-nav {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }}
+  .eq-nav a, .eq-actions a {{
+    text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--card); font-weight: 500;
+  }}
+  .eq-nav a:hover, .eq-actions a:hover {{ color: var(--fg); border-color: var(--accent); }}
+  .eq-nav a.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
+  .eq-actions {{ display: flex; align-items: center; gap: 6px; font-size: 12px; }}
+  .eq-spec-box {{
+    margin-bottom: 14px; border: 1px solid var(--border); border-radius: 11px;
+    background: var(--card); overflow: hidden;
+  }}
+  .eq-spec-box > summary {{
+    cursor: pointer; padding: 9px 14px; font-size: 0.82rem; font-weight: 700;
+    color: var(--fg); display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 8px; list-style: none;
+  }}
+  .eq-spec-box > summary::-webkit-details-marker {{ display: none; }}
+  .eq-spec-box[open] > summary {{ border-bottom: 1px solid var(--border); }}
+  .eq-spec-badge {{
+    font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+  }}
+  .eq-spec-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px; padding: 11px 14px; font-size: 0.76rem; line-height: 1.5; color: var(--muted);
+  }}
+  .eq-spec-item {{
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    background: rgba(127, 127, 127, 0.04);
+  }}
+  .eq-spec-item strong {{ color: var(--fg); }}
+  .eq-spec-title {{
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+  }}
+  .eq-spec-box code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
+    padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--fg);
+  }}
   .cap {{ margin-top: 12px; font-size: 0.86rem; line-height: 1.55; }}
   .cap h3 {{ margin: 0 0 4px; font-size: 0.98rem; }}
   .cap p {{ margin: 0 0 6px; opacity: 0.85; }}
   .method {{ margin: 8px 0 0; padding: 7px 9px; font-size: 0.76rem; line-height: 1.5; opacity: 0.9; border-left: 3px solid #2563eb; background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; }}
   .method b {{ font-weight: 700; margin-right: 3px; }}
   .method b:not(:first-child) {{ margin-left: 8px; }}
+  .method {{ margin: 8px 0 0; padding: 7px 9px; font-size: 0.72rem; line-height: 1.5; color: var(--muted, #8b98a9); border-left: 3px solid var(--accent, #38bdf8); background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; text-align: left; }}
+  .method b {{ color: var(--text, inherit); font-weight: 600; margin-right: 3px; }}
+  .method b:not(:first-child) {{ margin-left: 8px; }}
+  .mtable {{ width: 100%; border-collapse: collapse; font-size: 0.76rem; }}
+  .mtable th, .mtable td {{ text-align: left !important; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,0.25); }}
+  .mtable td {{ color: var(--muted, #8b98a9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }}
 </style>
 </head>
 <body>
 <div class="wrap">
+  <div class="eq-topbar">
+    {nav_block}
+    <div class="eq-actions">
+      <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+    </div>
+  </div>
   <h1>{ttl}</h1>
   <div class="sub">
     How far do spin correlations reach? Views 1 to 3 contrast the gapped spin-1 Haldane chain, whose free ends carry spin-1/2, with gapless chains where fluctuations grow logarithmically. Views 4 and 5 show a single magnetic impurity in a metal: its screening cloud and its spectral function. Under each plot the model and the calculation are stated.
   </div>
+  <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Which calculation produced which view</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
+      </summary>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · block spin</td><td>Spin-1 AKLT and Heisenberg rings (10 sites), spin-1 ring with a vacancy (11), spin-1/2 Heisenberg ring (16), Hubbard ring (10)</td><td>Exact ground state in the block of fixed total <code>S^z</code> or fixed electron numbers</td><td>Exact for these sizes</td></tr>
+          <tr><td>2 · S^z fluctuations</td><td>Spin-1/2 XX and Heisenberg rings (16 sites), with and without a vacancy</td><td>Same; compared with the conformal-field-theory formula</td><td>Exact for 16 sites</td></tr>
+          <tr><td>3 · vacancy</td><td>Spin-1 Heisenberg ring with one non-magnetic site (11 sites)</td><td>Same</td><td>Exact for 11 sites</td></tr>
+          <tr><td>4 · screening cloud</td><td>Single-impurity Anderson model, 10-site chain</td><td>Same</td><td>Exact for the finite chain</td></tr>
+          <tr><td>5 · spectral function</td><td>Single-impurity Anderson model, 10-site chain</td><td>Exact ground state; Lanczos continued fraction with broadening</td><td>Exact for the finite chain; broadened</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">On the 10-site ring the AKLT block spin is close to its analytic infinite-chain value (difference in the third digit), and the impurity spectral function satisfies its sum rules; the numbers are in the cards below the plot. Blocks of fixed <code>S^z</code> or electron number are the only symmetry reduction. The spin-1/2 chain code was compared with an unreduced diagonalization at 12 sites (see <code>docs/explorer_reduction_audit.json</code>); the sizes shown here were not. Code: <code>equipoise.impurity, equipoise.spin1, equipoise.fermion</code>.</p>
+        </details>
+      </div>
+    </details>
   <div class="tabs" id="tabs"></div>
   <div class="card">
     <canvas id="plot"></canvas>
@@ -1773,11 +1852,11 @@ def render_haldane_tll_kondo_s2_html(payload: Mapping[str, Any], *, title: str |
 <script>
 const DATA = {data_json};
 const VIEWS = [
-  {{ id: "block_s2", label: "1. Block spin: gapped versus gapless chain", title: "Total spin of a block of R sites, ⟨S<sub>R</sub>²⟩", desc: "In a gapped Haldane chain correlations are short-ranged, so the fluctuating spin of a block comes only from its two ends and saturates (at 3/2 for the AKLT state: one effective spin-1/2 at each cut). In a gapless chain (Luttinger liquid) it keeps growing logarithmically with the block size, following the conformal-field-theory formula (dashed).", method: "<div class=\"method\"><b>Model</b> spin-1 AKLT and Heisenberg rings (10 sites), spin-1 ring with one site removed (11 sites), spin-1/2 Heisenberg ring (16 sites), Hubbard ring (10 sites, U/t = 4). <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for these sizes; the logarithmic growth can be followed over a few sites only. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
-  {{ id: "tll_sz2", label: "2. Gapless chain: fluctuations of S^z in a block", title: "Variance of the block magnetization, ⟨(S<sub>R</sub><sup>z</sup>)²⟩, against field theory", desc: "For a Luttinger liquid the variance grows as (K/π²) ln[(L/π) sin(πR/L)], so its slope measures the Luttinger parameter K: 1 for the XX chain, 1/2 for the Heisenberg chain. A vacancy turns the ring into an open chain, where a block has a single cut and half the slope.", method: "<div class=\"method\"><b>Model</b> spin-1/2 XX and Heisenberg rings (16 sites), Heisenberg ring with one vacancy. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 16 sites; compared with the asymptotic field-theory formula. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
-  {{ id: "vacancy_edge", label: "3. Haldane chain with a missing site: spin-1/2 at the ends", title: "Magnetization ⟨S<sub>i</sub><sup>z</sup>⟩ around a vacancy in the spin-1 chain", desc: "Removing a site cuts the ring. Each free end of a Haldane chain carries an effective spin-1/2; in the state with total S<sup>z</sup> = 1 the two end spins are aligned, and the magnetization summed outward from the vacancy approaches +1/2 on each side.", method: "<div class=\"method\"><b>Model</b> spin-1 Heisenberg ring of 11 sites with one non-magnetic site, total S<sup>z</sup> = 1. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 11 sites; the correlation length is comparable to the chain length. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
-  {{ id: "kondo_cloud", label: "4. Magnetic impurity: screening cloud", title: "Spin of the impurity together with the first R bath sites", desc: "A magnetic impurity (U<sub>f</sub> = 6) binds the conduction electrons into a singlet. Adding bath sites to the block lowers its total spin from the local moment toward zero, which shows over what distance the moment is screened. The non-interacting level (U<sub>f</sub> = 0) is shown for comparison. This is single-impurity physics; the lattice of moments is on the <a href=\"./kondo_doniach_pam_explorer.html\">Kondo lattice page</a>.", method: "<div class=\"method\"><b>Model</b> single-impurity Anderson model: one correlated level attached to a 10-site chain. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for the finite chain; the true Kondo cloud is much longer than 10 sites. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
-  {{ id: "spectral_aw", label: "5. Magnetic impurity: spectral function", title: "Impurity spectral function A<sub>f</sub>(ω)", desc: "With interaction the impurity level splits into two Hubbard bands and a narrow peak remains at the Fermi level, the Kondo resonance. Without interaction there is a single broadened level.", method: "<div class=\"method\"><b>Model</b> same single-impurity Anderson model (U<sub>f</sub> = 6, ε<sub>f</sub> = −3; and U<sub>f</sub> = 0). <b>Method</b> exact ground state; local Green's function by Lanczos continued fraction with Lorentzian broadening. <b>Status</b> exact for the finite chain; the width of the central peak is limited by the level spacing of the bath. <b>Code</b> <code>impurity.SingleImpurityAndersonChain.exact_sector_ed</code></div>" }}
+  {{ id: "block_s2", label: "1. Block spin: gapped versus gapless chain", title: "Total spin of a block of R sites, ⟨S<sub>R</sub>²⟩", desc: "In a gapped Haldane chain correlations are short-ranged, so the fluctuating spin of a block comes only from its two ends and saturates (at 3/2 for the AKLT state: one effective spin-1/2 at each cut). In a gapless chain (Luttinger liquid) it keeps growing logarithmically with the block size, following the conformal-field-theory formula (dashed).", method: "<div class=\\"method\\"><b>Model</b> spin-1 AKLT and Heisenberg rings (10 sites), spin-1 ring with one site removed (11 sites), spin-1/2 Heisenberg ring (16 sites), Hubbard ring (10 sites, U/t = 4). <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for these sizes; the logarithmic growth can be followed over a few sites only. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
+  {{ id: "tll_sz2", label: "2. Gapless chain: fluctuations of S^z in a block", title: "Variance of the block magnetization, ⟨(S<sub>R</sub><sup>z</sup>)²⟩, against field theory", desc: "For a Luttinger liquid the variance grows as (K/π²) ln[(L/π) sin(πR/L)], so its slope measures the Luttinger parameter K: 1 for the XX chain, 1/2 for the Heisenberg chain. A vacancy turns the ring into an open chain, where a block has a single cut and half the slope.", method: "<div class=\\"method\\"><b>Model</b> spin-1/2 XX and Heisenberg rings (16 sites), Heisenberg ring with one vacancy. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 16 sites; compared with the asymptotic field-theory formula. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
+  {{ id: "vacancy_edge", label: "3. Haldane chain with a missing site: spin-1/2 at the ends", title: "Magnetization ⟨S<sub>i</sub><sup>z</sup>⟩ around a vacancy in the spin-1 chain", desc: "Removing a site cuts the ring. Each free end of a Haldane chain carries an effective spin-1/2; in the state with total S<sup>z</sup> = 1 the two end spins are aligned, and the magnetization summed outward from the vacancy approaches +1/2 on each side.", method: "<div class=\\"method\\"><b>Model</b> spin-1 Heisenberg ring of 11 sites with one non-magnetic site, total S<sup>z</sup> = 1. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 11 sites; the correlation length is comparable to the chain length. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
+  {{ id: "kondo_cloud", label: "4. Magnetic impurity: screening cloud", title: "Spin of the impurity together with the first R bath sites", desc: "A magnetic impurity (U<sub>f</sub> = 6) binds the conduction electrons into a singlet. Adding bath sites to the block lowers its total spin from the local moment toward zero, which shows over what distance the moment is screened. The non-interacting level (U<sub>f</sub> = 0) is shown for comparison. This is single-impurity physics; the lattice of moments is on the <a href=\\"./kondo_doniach_pam_explorer.html\\">Kondo lattice page</a>.", method: "<div class=\\"method\\"><b>Model</b> single-impurity Anderson model: one correlated level attached to a 10-site chain. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for the finite chain; the true Kondo cloud is much longer than 10 sites. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
+  {{ id: "spectral_aw", label: "5. Magnetic impurity: spectral function", title: "Impurity spectral function A<sub>f</sub>(ω)", desc: "With interaction the impurity level splits into two Hubbard bands and a narrow peak remains at the Fermi level, the Kondo resonance. Without interaction there is a single broadened level.", method: "<div class=\\"method\\"><b>Model</b> same single-impurity Anderson model (U<sub>f</sub> = 6, ε<sub>f</sub> = −3; and U<sub>f</sub> = 0). <b>Method</b> exact ground state; local Green's function by Lanczos continued fraction with Lorentzian broadening. <b>Status</b> exact for the finite chain; the width of the central peak is limited by the level spacing of the bath. <b>Code</b> <code>impurity.SingleImpurityAndersonChain.exact_sector_ed</code></div>" }}
 ];
 let curView = 0;
 let hoverX = null;

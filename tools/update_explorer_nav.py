@@ -14,31 +14,13 @@ from __future__ import annotations
 import html
 import pathlib
 import re
+import sys
 
 DOCS = pathlib.Path(__file__).resolve().parents[1] / "docs"
 
-# (file, label) in display order: one entry per physics topic, grouped as on the portal page.
-NAV = [
-    ("index.html", "⌂ Portal"),
-    ("kitaev_explorer.html", "Kitaev: vortices & edge modes"),
-    ("kitaev_thermo_sqw.html", "Kitaev: thermodynamics & S(q, ω)"),
-    ("honeycomb_2d_qmc_explorer.html", "Kitaev 2D: finite-T crossover"),
-    ("hyperhoneycomb_3d_explorer.html", "Kitaev 3D: phase transition"),
-    ("kitaev_jkh_3d_explorer.html", "Kitaev–Heisenberg phase diagram"),
-    ("thermal_hall_explorer.html", "Thermal Hall effect"),
-    ("ybcl3_saturation_qcp_explorer.html", "YbCl₃ quantum critical point"),
-    ("frustrated_plateaus_nmr_explorer.html", "Magnetization plateaus"),
-    ("spin_wave_explorer.html", "Spin waves"),
-    ("spin_ice_explorer.html", "Spin ice"),
-    ("quadrupolar_nqr_cef_explorer.html", "NQR, crystal fields & hyperfine"),
-    ("random_singlet_nmr_explorer.html", "Disorder & random singlets"),
-    ("haldane_tll_kondo_s2_explorer.html", "1D chains & impurity"),
-    ("kondo_doniach_pam_explorer.html", "Kondo lattice"),
-    ("multilayer_hubbard_sc_explorer.html", "Multilayer Hubbard"),
-    ("fluctuation_sc_dmft_explorer.html", "Spin-fluctuation pairing & DMFT"),
-    ("spectroscopy_arpes_rixs_explorer.html", "ARPES, RIXS & Raman"),
-    ("finite_t_symmetry_crossover_explorer.html", "Methods: finite-T solvers & symmetry"),
-]
+sys.path.insert(0, str(DOCS.parent / "src"))
+from equipoise.explorer_nav import EXPLORER_NAV as NAV  # noqa: E402  (single list, shared with the renderers)
+from equipoise.explorer_nav import explorer_nav_html  # noqa: E402
 
 # Scripts that build a page from a template containing its own copy of the navigation bar. Their
 # template is rewritten too, so that rebuilding the page does not bring back an outdated bar.
@@ -64,11 +46,7 @@ SPLIT = {
 
 
 def nav_html(active: str, indent: str) -> str:
-    rows = []
-    for fname, label in NAV:
-        cls = ' class="active"' if fname == active else ""
-        rows.append(f'{indent}  <a href="./{fname}"{cls}>{html.escape(label)}</a>')
-    return f'<nav class="eq-nav">\n' + "\n".join(rows) + f"\n{indent}</nav>"
+    return explorer_nav_html(active, indent)
 
 
 def stub_html(title: str, targets) -> str:

@@ -415,6 +415,8 @@ py::dict boson_obs_to_py_dict(const BosonObservablesCpp& r) {
 py::dict impurity_obs_to_py_dict(const ImpurityObservablesCpp& r) {
     py::dict d;
     d["energy"] = r.energy;
+    d["penalized_energy"] = std::isnan(r.penalized_energy) ? py::none() : py::cast(r.penalized_energy);
+    if (!std::isnan(r.scan_phase1_penalized_energy)) d["scan_phase1_penalized_energy"] = r.scan_phase1_penalized_energy;
     d["energy_per_site"] = r.energy_per_site;
     d["energy_per_spin"] = r.energy_per_spin;
     d["energy_variance"] = r.energy_variance;
@@ -2545,6 +2547,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 }
                 const int n_pts = static_cast<int>(vec.size());
                 Eigen::VectorXd energies(n_pts), energies_ps(n_pts), variances(n_pts), imp_s2s(n_pts), sing_sums(n_pts);
+                Eigen::VectorXd pen_es(n_pts), phase1_pen_es(n_pts);
                 py::list py_res;
                 for (int i = 0; i < n_pts; ++i) {
                     const auto& ri = vec[static_cast<size_t>(i)];
@@ -2553,6 +2556,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     variances(i) = ri.energy_variance;
                     imp_s2s(i) = ri.impurity_s2;
                     sing_sums(i) = ri.impurity_bath_singlet_sum;
+                    pen_es(i) = ri.penalized_energy;
+                    phase1_pen_es(i) = ri.scan_phase1_penalized_energy;
                     py_res.append(impurity_obs_to_py_dict(ri));
                 }
                 py::dict out;
@@ -2564,6 +2569,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 out["energy_variances"] = variances;
                 out["impurity_s2s"] = imp_s2s;
                 out["impurity_bath_singlet_sums"] = sing_sums;
+                out["penalized_energies"] = pen_es;
+                out["phase1_penalized_energies"] = phase1_pen_es;
                 out["stm_commits"] = stm_commits;
                 out["coop_improvements"] = coop_improvements;
                 out["wall_time_s"] = wall_s;

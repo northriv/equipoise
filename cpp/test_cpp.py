@@ -878,7 +878,19 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             chi_max=22, n_sweeps=7, mode=2, n_trials=2, coop_rounds=1, seed=42,
         )
         self.assertGreaterEqual(int(stm1["stm_commits"]), 4)
-        self.assertTrue(np.all(stm1["energies"] <= stm0["energies"] + 1e-8))
+        # A cooperative round commits a candidate only if it lowers the penalized objective (energy plus
+        # sector penalty), so that objective can only go down. Check it within one run: comparing the
+        # physical energy of two separate multi-threaded runs assumes both reproduce the independent
+        # trials bit for bit and that the penalty part never trades against the physical energy.
+        self.assertTrue(np.all(np.asarray(stm1["penalized_energies"]) <= np.asarray(stm1["phase1_penalized_energies"]) + 1e-10))
+        self.assertTrue(np.all(np.asarray(stm0["penalized_energies"]) == np.asarray(stm0["phase1_penalized_energies"])))
+        for k_u, u_v in enumerate(u_vals):
+            e_ed = float(
+                cpp.AndersonImpurityCpp(8, False, 1.0, 0.5, float(u_v), -0.5 * float(u_v), 0.0, 0.0, 0.0, -1, -1)
+                .exact_sector_ed(compute_gap=False, compute_spectral=False)["energy"]
+            )
+            self.assertGreaterEqual(float(stm1["energies"][k_u]), e_ed - 1e-8)  # variational
+            self.assertLess((float(stm1["energies"][k_u]) - e_ed) / 16.0, 1.5e-3)
         self.assertAlmostEqual(float(stm1["impurity_s2s"][0]), 0.375, delta=0.02)
         self.assertGreater(float(stm1["impurity_s2s"][3]), 0.68)
         self.assertLess(float(stm1["impurity_bath_singlet_sums"][3]), -0.60)

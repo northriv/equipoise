@@ -2678,6 +2678,9 @@ def render_kondo_doniach_pam_html(
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+    from .explorer_nav import explorer_nav_html
+
+    nav_block = explorer_nav_html("kondo_doniach_pam_explorer.html", "    ")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2850,6 +2853,53 @@ def render_kondo_doniach_pam_html(
   }}
   th {{ color: var(--accent); background: rgba(25, 35, 61, 0.7); font-family: inherit; }}
   th:first-child, td:first-child {{ text-align: left; }}
+  .eq-topbar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }}
+  .eq-nav {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }}
+  .eq-nav a, .eq-actions a {{
+    text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel); font-weight: 500;
+  }}
+  .eq-nav a:hover, .eq-actions a:hover {{ color: var(--text); border-color: var(--accent2); }}
+  .eq-nav a.active {{
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.2), rgba(96, 165, 250, 0.2));
+    color: var(--accent); border-color: var(--accent);
+  }}
+  .eq-actions {{ display: flex; align-items: center; gap: 6px; font-size: 12px; }}
+  .eq-spec-box {{
+    margin-top: 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); overflow: hidden;
+  }}
+  .eq-spec-box > summary {{
+    cursor: pointer; padding: 8px 14px; font-size: 0.82rem; font-weight: 700;
+    color: var(--text); display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 8px; list-style: none;
+  }}
+  .eq-spec-box > summary::-webkit-details-marker {{ display: none; }}
+  .eq-spec-box[open] > summary {{ border-bottom: 1px solid var(--border); }}
+  .eq-spec-badge {{
+    font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+  }}
+  .eq-spec-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 10px; padding: 10px 14px; font-size: 0.76rem; line-height: 1.5; color: var(--muted);
+  }}
+  .eq-spec-item {{
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    background: var(--panel-2);
+  }}
+  .eq-spec-item strong {{ color: var(--text); }}
+  .eq-spec-title {{
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+  }}
+  .eq-spec-box code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
+    padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text);
+  }}
   .method {{ margin: 8px 0 0; padding: 7px 9px; font-size: 0.72rem; line-height: 1.5; color: var(--muted, #8b98a9); border-left: 3px solid var(--accent, #38bdf8); background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; text-align: left; }}
   .method b {{ color: var(--text, inherit); font-weight: 600; margin-right: 3px; }}
   .method b:not(:first-child) {{ margin-left: 8px; }}
@@ -2863,8 +2913,34 @@ def render_kondo_doniach_pam_html(
 </head>
 <body>
 <header>
+  <div class="eq-topbar">
+    {nav_block}
+    <div class="eq-actions">
+      <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+    </div>
+  </div>
   <h1>{safe_title}</h1>
   <p>Local moments coupled to conduction electrons: when do they form Kondo singlets, when do they order, and how does the periodic Anderson model reduce to the Kondo lattice? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
+  <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
+      </summary>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · both panels</td><td>Kondo–Heisenberg lattice at half filling, 6 unit cells, open ends</td><td>Exact ground state in the block of fixed electron number and total <code>S^z</code></td><td>Exact for the finite chain</td></tr>
+          <tr><td>2 · both panels</td><td>Kondo lattice, 4 electrons on 6 unit cells</td><td>Same</td><td>Exact for the finite chain</td></tr>
+          <tr><td>3 · spectra</td><td>Periodic Anderson model at half filling, 4 unit cells</td><td>Exact ground state; Lanczos continued fraction for the local Green's function</td><td>Exact for 4 unit cells; broadened levels</td></tr>
+          <tr><td>3 · Kondo limit</td><td>Periodic Anderson model and Kondo lattice, 4 unit cells</td><td>Exact ground states compared</td><td>Exact for the finite chain</td></tr>
+          <tr><td>4 · benchmark</td><td>Kondo lattice, 6 and 10 unit cells</td><td>Variational matrix-product states with and without Clifford transformations</td><td>Variational; method comparison, not physics</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">Blocks of fixed electron number and spin projection are the only symmetry reduction; no comparison with an unreduced diagonalization has been run for these fermionic chains (see <code>docs/explorer_reduction_audit.json</code>). Code: <code>equipoise.kondo</code>.</p>
+        </details>
+      </div>
+    </details>
 </header>
 
 <div class="tabs">

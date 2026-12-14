@@ -1013,6 +1013,7 @@ def _camps_operator_chebyshev_py(
     gs_polish_sweeps: int,
     gs_mode_str: str,
     seed: int,
+    gs_trials: int = 1,
 ) -> Dict[str, Any]:
     """Pure-Python fallback for `run_camps_pauli_operator_chebyshev_cpp`."""
     from .camps import _PAULI_2Q_MATS, _PAULI_MATS
@@ -1036,9 +1037,12 @@ def _camps_operator_chebyshev_py(
             if ops:
                 plaq_list.append(ops)
 
-    gen = GenericPauliSpinModel(p, h_tab_meV, plaq_list, l1=p, l2=1)
-    solver = CliffordAugmentedMPS(gen, chi_max=max(2, chi_gs), mode=camps_mode, use_flux_init=use_flux, seed=seed)
-    res_gs = solver.run(n_sweeps=max(2, gs_sweeps), polish_sweeps=max(1, gs_polish_sweeps), tol=1.0e-9)
+    from .mps_dynamics import _camps_ground_state_trials_py
+
+    solver = _camps_ground_state_trials_py(
+        h_tab_meV, plaq_list, chi_gs, gs_sweeps, gs_polish_sweeps, gs_mode_str, seed, gs_trials
+    )
+    res_gs = solver.last_run_result  # type: ignore[attr-defined]
     e0 = float(res_gs["energy"])
     phi0 = [t.copy() for t in solver.tensors]
     h_eff = solver.h_eff.copy()
@@ -1510,7 +1514,8 @@ def compute_magnetic_raman(
             else:
                 backend_str = "python"
                 rp_c = _camps_operator_chebyshev_py(
-                    h_tab_meV, plaq_tab_raw, r_tab_meV, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed
+                    h_tab_meV, plaq_tab_raw, r_tab_meV, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed,
+                    gs_trials=gs_trials,
                 )
                 e0 = float(rp_c["e0"])
                 a_sc = float(rp_c["a_scale"])
@@ -2122,7 +2127,8 @@ def compute_rixs_spectrum(
                                 )
                             else:
                                 rp_cp = _camps_operator_chebyshev_py(
-                                    h_tab_meV, plaq_tab_raw, op_q, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed
+                                    h_tab_meV, plaq_tab_raw, op_q, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed,
+                                    gs_trials=gs_trials,
                                 )
                                 sp_c, _ = _reconstruct_scalar_chebyshev(
                                     rp_cp["moments"], wl_grid, float(rp_cp["a_scale"]), float(rp_cp["b_shift"])

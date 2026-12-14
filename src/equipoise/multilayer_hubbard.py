@@ -2220,6 +2220,53 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
     font-size: 0.81rem;
     color: var(--muted);
   }
+  .eq-topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .eq-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-nav a, .eq-actions a {
+    text-decoration: none; color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--panel); font-weight: 500;
+  }
+  .eq-nav a:hover, .eq-actions a:hover { color: var(--text); border-color: var(--spm); }
+  .eq-nav a.active {
+    background: linear-gradient(135deg, rgba(94, 234, 212, 0.2), rgba(56, 189, 248, 0.2));
+    color: var(--accent); border-color: var(--accent);
+  }
+  .eq-actions { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .eq-spec-box {
+    margin-top: 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); overflow: hidden;
+  }
+  .eq-spec-box > summary {
+    cursor: pointer; padding: 8px 14px; font-size: 0.82rem; font-weight: 700;
+    color: var(--text); display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 8px; list-style: none;
+  }
+  .eq-spec-box > summary::-webkit-details-marker { display: none; }
+  .eq-spec-box[open] > summary { border-bottom: 1px solid var(--border); }
+  .eq-spec-badge {
+    font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent);
+  }
+  .eq-spec-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 10px; padding: 10px 14px; font-size: 0.76rem; line-height: 1.5; color: var(--muted);
+  }
+  .eq-spec-item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px;
+    background: var(--panel-2);
+  }
+  .eq-spec-item strong { color: var(--text); }
+  .eq-spec-title {
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px;
+  }
+  .eq-spec-box code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.73rem;
+    padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text);
+  }
   .method { margin: 8px 0 0; padding: 7px 9px; font-size: 0.72rem; line-height: 1.5; color: var(--muted, #8b98a9); border-left: 3px solid var(--accent, #38bdf8); background: rgba(127,127,127,0.08); border-radius: 0 6px 6px 0; text-align: left; }
   .method b { color: var(--text, inherit); font-weight: 600; margin-right: 3px; }
   .method b:not(:first-child) { margin-left: 8px; }
@@ -2233,8 +2280,33 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
 </head>
 <body>
 <header>
+  <div class="eq-topbar">
+    __EQ_NAV__
+    <div class="eq-actions">
+      <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
+    </div>
+  </div>
   <h1>Pairing in Bilayer and Trilayer Hubbard Models</h1>
   <p class="subtitle">How do interlayer hopping and interlayer exchange change the pairing symmetry of a doped bilayer, and how do carriers and pairing distribute between the planes of a trilayer? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
+  <details class="eq-spec-box" open>
+      <summary>
+        <span>▾ Which calculation produced which panel</span>
+        <span class="eq-spec-badge">physics in the panel text · method in this table</span>
+      </summary>
+      <div style="padding: 10px 14px 12px;">
+        <table class="mtable">
+          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · all panels</td><td>Doped bilayer Hubbard model, 3×2×2 cluster, 5↑ + 5↓</td><td>Exact ground state in the block of fixed N<sub>↑</sub>, N<sub>↓</sub> (627,264 states)</td><td>Exact for 12 sites</td></tr>
+          <tr><td>2 · all panels</td><td>Same with interlayer exchange J<sub>⊥</sub>, 4↑ + 4↓</td><td>Same (245,025 states)</td><td>Exact for 12 sites; minimal model</td></tr>
+          <tr><td>3 · all panels</td><td>Doped trilayer Hubbard model, 2×2×3 cluster, 5↑ + 5↓</td><td>Same (627,264 states)</td><td>Exact for 12 sites</td></tr>
+          <tr><td>4 · benchmark</td><td>Bilayer clusters up to 4×2×2 (16 sites)</td><td>Variational matrix-product states with and without Clifford transformations</td><td>Variational; method comparison, not physics</td></tr>
+        </table>
+        <details style="margin-top: 10px;">
+          <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">Numerical checks behind these panels</summary>
+          <p style="font-size: 11.8px; color: var(--muted); margin: 8px 0 0;">All pair correlations have the free-electron (Wick) part subtracted and vanish to <code>10⁻¹⁴</code> at <code>U = J_⊥ = 0</code>. Blocks of fixed N<sub>↑</sub>, N<sub>↓</sub> are the only symmetry reduction; no comparison with an unreduced diagonalization has been run for these clusters. Code: <code>equipoise.multilayer_hubbard</code>.</p>
+        </details>
+      </div>
+    </details>
 </header>
 
 <div class="tabs">
@@ -2858,4 +2930,7 @@ requestAnimationFrame(renderAll);
 </body>
 </html>
 """
+    from .explorer_nav import explorer_nav_html
+
+    template = template.replace("__EQ_NAV__", explorer_nav_html("multilayer_hubbard_sc_explorer.html", "    "))
     return template.replace("__PAYLOAD_JSON__", data_json)

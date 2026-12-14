@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+import re
 import unittest
 
 import numpy as np
@@ -432,8 +433,10 @@ class TestMultilayerHubbardSuperconductivity(unittest.TestCase):
             }
         )
         self.assertIn("Pairing in Bilayer and Trilayer Hubbard Models", demo_html)
-        self.assertNotIn("https://", demo_html)
-        self.assertNotIn("http://", demo_html)
+        # Zero-CDN: no external script, style sheet or image. The only external URL is the repository link
+        # in the shared navigation bar.
+        self.assertIsNone(re.search(r'(?:src|href)="https?://(?!github\.com/northriv/equipoise")', demo_html))
+        self.assertEqual(demo_html.count("https://"), demo_html.count('href="https://github.com/northriv/equipoise"'))
         demo_html_no_data = "\n".join(
             ln for ln in demo_html.splitlines() if not ln.startswith("const DATA = ")
         )

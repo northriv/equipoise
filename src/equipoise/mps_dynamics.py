@@ -703,6 +703,44 @@ def _fit_mps_lc_py(
     return psi, nu
 
 
+def _camps_ground_state_trials_py(
+    h_tab_meV: PauliSumTable,
+    plaq_list: List[List[Tuple[int, str]]],
+    chi_gs: int,
+    gs_sweeps: int,
+    gs_polish_sweeps: int,
+    gs_mode_str: str,
+    seed: int,
+    gs_trials: int,
+) -> "CliffordAugmentedMPS":
+    """
+    Pure-Python counterpart of `prepare_camps_ground_state` (C++): runs `gs_trials` independent
+    CAMPS / MPS ground-state optimizations and returns the solver with the lowest energy. As in the C++
+    code, with `gs_mode = "camps_flux"` and two or more trials every odd trial starts without the flux
+    disentangler, so that a small periodic cluster whose ground state lies in a non-zero flux sector
+    cannot trap all trials in the flux-pinned frame.
+    """
+    p = int(h_tab_meV.num_qubits)
+    use_flux = gs_mode_str in ("camps_flux", "flux_mps") and len(plaq_list) > 0
+    camps_mode = "camps" if gs_mode_str in ("camps_flux", "camps") else "mps"
+    n_tr = max(1, int(gs_trials))
+    best: CliffordAugmentedMPS | None = None
+    best_e = float("inf")
+    for ti in range(n_tr):
+        trial_flux = use_flux and not (gs_mode_str == "camps_flux" and n_tr >= 2 and ti % 2 == 1)
+        gen_mod = GenericPauliSpinModel(p, h_tab_meV, plaq_list if trial_flux else [], l1=p, l2=1)
+        solver = CliffordAugmentedMPS(
+            gen_mod, chi_max=max(2, chi_gs), mode=camps_mode, use_flux_init=trial_flux, seed=int(seed) + 7919 * ti
+        )
+        res = solver.run(n_sweeps=max(2, gs_sweeps), polish_sweeps=max(1, gs_polish_sweeps), tol=1.0e-9)
+        if float(res["energy"]) < best_e:
+            best_e = float(res["energy"])
+            best = solver
+            best.last_run_result = res  # type: ignore[attr-defined]
+    assert best is not None
+    return best
+
+
 def _run_py_chebyshev_or_tdvp(
     method_low: str,
     h_tab_meV: PauliSumTable,
@@ -720,6 +758,7 @@ def _run_py_chebyshev_or_tdvp(
     gs_mode_str: str,
     energy_ceiling_override: float,
     seed: int,
+    gs_trials: int = 1,
 ) -> Dict[str, Any]:
     """Pure-Python CAMPS + Chebyshev-MPS / TDVP2 fallback."""
     from .camps import _PAULI_2Q_MATS, _PAULI_MATS
@@ -742,11 +781,10 @@ def _run_py_chebyshev_or_tdvp(
             if row_ops:
                 plaq_list.append(row_ops)
 
-    gen_mod = GenericPauliSpinModel(p, h_tab_meV, plaq_list, l1=p, l2=1)
-    solver = CliffordAugmentedMPS(
-        gen_mod, chi_max=max(2, chi_gs), mode=camps_mode, use_flux_init=use_flux, seed=seed
+    solver = _camps_ground_state_trials_py(
+        h_tab_meV, plaq_list, chi_gs, gs_sweeps, gs_polish_sweeps, gs_mode_str, seed, gs_trials
     )
-    res_gs = solver.run(n_sweeps=max(2, gs_sweeps), polish_sweeps=max(1, gs_polish_sweeps), tol=1.0e-9)
+    res_gs = solver.last_run_result  # type: ignore[attr-defined]
     e0 = float(res_gs["energy"])
     phi0 = [t.copy() for t in solver.tensors]
     h_eff = solver.h_eff.copy()
@@ -1286,6 +1324,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                     gsm,
                     e_ceil_arg,
                     seed,
+                    gs_trials=gs_trials,
                 )
                 e0 = float(rp["e0"])
                 e_weyl = float(rp["e_weyl_upper"])
@@ -1409,6 +1448,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                 gsm,
                 e_ceil_arg,
                 seed,
+                gs_trials=gs_trials,
             )
             e0 = float(rp_t["e0"])
             gs_s = float(rp_t["gs_half_cut_entropy"])
