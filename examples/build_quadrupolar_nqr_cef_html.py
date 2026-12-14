@@ -18,7 +18,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Quadrupolar NQR / NMR, Single-Ion CEF + SOC &amp; Hyperfine Tensors</title>
+  <title>Equipoise — Local Probes: Quadrupolar NQR / NMR, Crystal Fields and Hyperfine Couplings</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -181,14 +181,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
         <a href="./spin_wave_explorer.html">Spin waves</a>
         <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./quadrupolar_nqr_cef_explorer.html" class="active">NQR, crystal fields &amp; hyperfine</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
         <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
         <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
-        <a href="./fluctuation_sc_dmft_explorer.html">Fluctuation SC &amp; DMFT</a>
-        <a href="./spectroscopy_arpes_rixs_explorer.html">Spectroscopy: ARPES, RIXS &amp; Raman</a>
-        <a href="./quadrupolar_nqr_cef_explorer.html" class="active">Quadrupolar NQR, CEF &amp; Hyperfine</a>
-        <a href="./finite_t_symmetry_crossover_explorer.html">Finite-T Solvers, Symmetry &amp; Crossover</a>
-        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+        <a href="./fluctuation_sc_dmft_explorer.html">Spin-fluctuation pairing &amp; DMFT</a>
+        <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
+        <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -197,7 +197,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="eq-header">
-      <h1>Quadrupolar NQR / NMR Spectra, Single-Ion CEF + SOC &amp; Hyperfine Tensor Mapping</h1>
+      <h1>Local Probes: Quadrupolar NQR / NMR, Crystal-Field Levels and Hyperfine Couplings</h1>
       <p>Microscopic local-probe forward pipeline: exact quadrupolar + internal-field nuclear-spin diagonalization across EFG principal axes, full-multiplet transition-metal and rare-earth crystal-field + spin-orbit Kramers doublets, and transferred + dipolar hyperfine tensor mapping from magnetic sublattices to NMR shifts and satellite spectra.</p>
     </div>
 
@@ -217,9 +217,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Exact Quadrupolar NQR &amp; EFG Principal-Axis Internal Field</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Single-Ion CEF + SOC: Kramers g-Tensor &amp; Van Vleck χ(T)</button>
-      <button class="tab-btn" onclick="setTab(2)">3. Hyperfine Coupling Tensor A_hf, Sublattice Fields &amp; 10 T NMR</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. NQR spectrum in an internal magnetic field</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Crystal-field levels, g-tensor and Van Vleck susceptibility</button>
+      <button class="tab-btn" onclick="setTab(2)">3. Hyperfine couplings, sublattice fields and the 10 T NMR spectrum</button>
     </div>
 
     <!-- TAB 0: LIVE QUADRUPOLAR NQR + CERTIFIED BENCHMARK -->

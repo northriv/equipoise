@@ -148,11 +148,19 @@ def tll_cft_block_s2_reference(
             xs_log = np.array([float(chords[i]) for i in fit_idx], dtype=np.float64)  # type: ignore[arg-type]
             rs_fit = np.array([float(block_lengths[i]) for i in fit_idx], dtype=np.float64)
             ys_fit = np.array([float(ys_all[i]) for i in fit_idx], dtype=np.float64)
-            # Song et al. PRB 85, 035409 (2012): include leading 2k_F parity oscillation (-1)^R / d(R)^{2K}
-            d_raw = np.exp(xs_log)
-            stag_term = ((-1.0) ** rs_fit) / (d_raw ** max(0.5, 2.0 * k_xxz) if periodic else (d_raw ** max(0.5, k_xxz)))
-            design = np.column_stack([xs_log, np.ones_like(xs_log), stag_term])
-            if np.linalg.matrix_rank(design) == 3:
+            parity = (-1.0) ** rs_fit
+            if periodic:
+                # Song et al. PRB 85, 035409 (2012): include leading 2k_F parity oscillation (-1)^R / d(R)^{2K}
+                d_raw = np.exp(xs_log)
+                design = np.column_stack([xs_log, np.ones_like(xs_log), parity / (d_raw ** max(0.5, 2.0 * k_xxz))])
+            else:
+                # Open boundary: the boundary-induced even/odd alternation does not decay over the chain and
+                # its amplitude grows with ln d (for the 16-site Heisenberg chain, even-R and odd-R blocks have
+                # slopes 0.045 and 0.003). A decaying staggered term leaves it in the slope and halves the fit;
+                # fitting even and odd R separately and averaging the slopes (the (-1)^R and (-1)^R ln d columns)
+                # recovers the smooth part (free fermions: 0.0512 vs exact 0.0507 for L = 16 ... 256).
+                design = np.column_stack([xs_log, np.ones_like(xs_log), parity, parity * xs_log])
+            if len(fit_idx) > design.shape[1] and np.linalg.matrix_rank(design) == design.shape[1]:
                 coef, _, _, _ = np.linalg.lstsq(design, ys_fit, rcond=None)
                 sl_fit = float(coef[0])
             elif float(np.std(xs_log)) > 1e-9:
@@ -1699,7 +1707,7 @@ def render_haldane_tll_kondo_s2_html(payload: Mapping[str, Any], *, title: str |
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{ttl}</title>
+<title>Equipoise — {ttl}</title>
 <style>
   :root {{
     --bg: #f8fafc; --card: #ffffff; --fg: #0f172a; --muted: #475569;

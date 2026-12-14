@@ -2028,7 +2028,7 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Equipoise — Multilayer 2D Hubbard Superconductivity Explorer (Bilayer s± vs d-Wave &amp; Trilayer Self-Doping)</title>
+<title>Equipoise — Pairing in Bilayer and Trilayer Hubbard Models</title>
 <style>
   :root {
     --bg: #0b1020;

@@ -211,7 +211,7 @@ assert abs(eq.run_experiment(g_maple.to_spec(), solver="ed")["observables"]["ene
 fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.5, U_b=4.5, U_interorb=None, kanamori_J_H=0.5)
 res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 
-# 6. ハミルトニアン対称性の自動検出と Wigner-Eckart / スピン空間既約表現縮約（Bernu-12 三角格子で次元 157 倍圧縮）
+# 6. ハミルトニアン対称性の自動検出と Wigner-Eckart / スピン空間既約表現縮約（この XXZ Bernu-12 三角格子で次元 55 倍圧縮、等方 Heisenberg 点では 157 倍）
 sym = eq.SymmetryReducedSolver(sp_tri)
 th_sym = sym.solve_thermodynamics([5.0, 20.0], method="exact_irrep_lehmann")
 

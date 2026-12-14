@@ -431,7 +431,7 @@ class TestMultilayerHubbardSuperconductivity(unittest.TestCase):
                 ],
             }
         )
-        self.assertIn("Multilayer 2D Hubbard", demo_html)
+        self.assertIn("Pairing in Bilayer and Trilayer Hubbard Models", demo_html)
         self.assertNotIn("https://", demo_html)
         self.assertNotIn("http://", demo_html)
         demo_html_no_data = "\n".join(

@@ -18,7 +18,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — YbCl₃ Saturation Quantum Critical Point &amp; Sign-Free Directed-Loop SSE QMC</title>
+  <title>Equipoise — YbCl₃: Quantum Critical Point at the Saturation Field</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -180,14 +180,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
         <a href="./spin_wave_explorer.html">Spin waves</a>
         <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./quadrupolar_nqr_cef_explorer.html">NQR, crystal fields &amp; hyperfine</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
         <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
         <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
-        <a href="./fluctuation_sc_dmft_explorer.html">Fluctuation SC &amp; DMFT</a>
-        <a href="./spectroscopy_arpes_rixs_explorer.html">Spectroscopy: ARPES, RIXS &amp; Raman</a>
-        <a href="./quadrupolar_nqr_cef_explorer.html">Quadrupolar NQR, CEF &amp; Hyperfine</a>
-        <a href="./finite_t_symmetry_crossover_explorer.html">Finite-T Solvers, Symmetry &amp; Crossover</a>
-        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+        <a href="./fluctuation_sc_dmft_explorer.html">Spin-fluctuation pairing &amp; DMFT</a>
+        <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
+        <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -196,7 +196,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="eq-header">
-      <h1>YbCl₃: Saturation Quantum Critical Point, Quasi-2D Néel / BEC Dome &amp; Sign-Free SSE QMC</h1>
+      <h1>YbCl₃: Quantum Critical Point at the Saturation Field, the Ordering Dome and the 2D Crossover</h1>
       <p>Field-induced magnon condensation at <code>H_s = 5.93 T</code> (<code>H ∥ a</code>) in the layered honeycomb Kramers-doublet antiferromagnet YbCl₃—cross-validating quasi-2D dilute T-matrix Bose-gas theory, 12-site exact diagonalization, 2D Directed-Loop SSE QMC (<code>N = 72</code> &amp; <code>288</code>: Pollock–Ceperley <code>T_BKT</code> + worm <code>χ_⊥</code> interlayer <code>T_N</code>), and direct 3D AA-stacked honeycomb SSE QMC (<code>N = 128</code> &amp; <code>432</code>, <code>2⁴³²</code> states) across <code>0–7.6 T</code>.</p>
     </div>
 
@@ -230,9 +230,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Full-field &amp; QCP colormaps: 2D SSE QMC vs Bose gas, q2D T_N(H) &amp; T_BKT(H)</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Magnetization M(H), dM/dH, magnon gap &amp; ³⁵Cl NMR 1/T₁ (SSE QMC vs ED vs Bose)</button>
-      <button class="tab-btn" onclick="setTab(2)">3. Sign-free 2D &amp; 3D SSE QMC (N ≤ 432): interlayer T_N(H) dome, worm χ_⊥ &amp; BKT ρ_s</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. Field–temperature maps: order, crossover and the quantum critical fan</button>
+      <button class="tab-btn" onclick="setTab(1)">2. Magnetization, magnon gap and ³⁵Cl NMR 1/T₁</button>
+      <button class="tab-btn" onclick="setTab(2)">3. Ordering by weak interlayer coupling and the 2D BKT crossover</button>
     </div>
 
     <!-- TAB 0: PHASE DIAGRAM & THERMODYNAMIC COLORMAPS -->

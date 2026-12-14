@@ -2,6 +2,14 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
+## [Unreleased]
+
+### Fixed
+
+- **Open-chain Luttinger-liquid slope fit** (`tll_cft_block_s2_reference`, used by the spin-1/2 chain, Hubbard and impurity solvers): with open boundaries (e.g. next to a vacancy) the even/odd alternation of the block fluctuations does not decay, and a decaying staggered term left it in the slope, halving the fitted value (16-site Heisenberg chain: `0.0127` instead of about `0.025` for `⟨(S_R^z)^2⟩`). Even and odd block lengths are now fitted together with `(-1)^R` and `(-1)^R ln d` columns; free fermions give `0.0512` against the exact `1/(2π²) = 0.0507` for `L = 16 … 256`. The 1D-chain explorer shows the corrected slopes (`0.0718` against `3/(4π²) = 0.0760`).
+- **Explorer navigation and portal**: every page and every `examples/build_*_html.py` template now carries the same navigation bar, generated from `tools/update_explorer_nav.py` (four pages added in 0.9.0 were missing from thirteen pages). Portal cards show each page's current heading, a method badge and a physics description; the multi-solver audit page has its own "Numerical methods and cross-checks" group. Stale browser titles fixed on three generated pages, and four upstream pages have physics-first headings and tab labels.
+- **README**: the symmetry-reduction example states the compression it actually reaches (55× for the XXZ Bernu-12 cluster used there; 157× at the Heisenberg point).
+
 ## [0.9.2] - 2026-12-14
 
 Equipoise 0.9.2 extends the sign-problem-free Directed-Loop `SSE` Quantum Monte Carlo engine (`equipoise.sse_qmc`) with `(m+1)`-gap Dirichlet worm transverse static susceptibilities $\chi_\perp(\mathbf{q}, T, H)$, parameter-free quasi-2D interlayer Néel phase-boundary estimation $T_N(H)$ cross-checked against direct 3D AA-stacked honeycomb `SSE` QMC ($N \le 432$), and sum-rule-pinned 2D `(T, H)` specific-heat / entropy / magnetocaloric phase-map reconstruction (`scan_sse_thermodynamic_map`), updates `Quasi2DMagnonBECModel` (`equipoise.bec_qcp`) with 2D BKT quasi-condensate infrared Fock screening, an Ehrenfest-matched $C^1$ Bogoliubov Goldstone phonon grand potential, and reproduced $\mathrm{YbCl_3}$ experimental phase-boundary benchmarks, and adds calibrated unit-labeled colorbars across all heatmap explorers.

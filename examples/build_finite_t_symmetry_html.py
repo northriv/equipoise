@@ -180,14 +180,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
         <a href="./spin_wave_explorer.html">Spin waves</a>
         <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./quadrupolar_nqr_cef_explorer.html">NQR, crystal fields &amp; hyperfine</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
         <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
         <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
-        <a href="./fluctuation_sc_dmft_explorer.html">Fluctuation SC &amp; DMFT</a>
-        <a href="./spectroscopy_arpes_rixs_explorer.html">Spectroscopy: ARPES, RIXS &amp; Raman</a>
-        <a href="./quadrupolar_nqr_cef_explorer.html">Quadrupolar NQR, CEF &amp; Hyperfine</a>
-        <a href="./finite_t_symmetry_crossover_explorer.html" class="active">Finite-T Solvers, Symmetry &amp; Crossover</a>
-        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+        <a href="./fluctuation_sc_dmft_explorer.html">Spin-fluctuation pairing &amp; DMFT</a>
+        <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
+        <a href="./finite_t_symmetry_crossover_explorer.html" class="active">Methods: finite-T solvers &amp; symmetry</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>

@@ -2683,7 +2683,7 @@ def render_kondo_doniach_pam_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{safe_title}</title>
+<title>Equipoise — {safe_title}</title>
 <style>
   :root {{
     --bg: #0b1020;

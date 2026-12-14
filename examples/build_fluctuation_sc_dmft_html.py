@@ -18,7 +18,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Spin-Fluctuation Pairing (RPA / Eliashberg / FLEX), Spin-Fluctuation NMR &amp; Mott DMFT</title>
+  <title>Equipoise — Spin-Fluctuation Pairing, Spin-Fluctuation NMR and the Mott Transition</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -180,14 +180,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
         <a href="./spin_wave_explorer.html">Spin waves</a>
         <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./quadrupolar_nqr_cef_explorer.html">NQR, crystal fields &amp; hyperfine</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
         <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
         <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
-        <a href="./fluctuation_sc_dmft_explorer.html" class="active">Fluctuation SC &amp; DMFT</a>
-        <a href="./spectroscopy_arpes_rixs_explorer.html">Spectroscopy: ARPES, RIXS &amp; Raman</a>
-        <a href="./quadrupolar_nqr_cef_explorer.html">Quadrupolar NQR, CEF &amp; Hyperfine</a>
-        <a href="./finite_t_symmetry_crossover_explorer.html">Finite-T Solvers, Symmetry &amp; Crossover</a>
-        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+        <a href="./fluctuation_sc_dmft_explorer.html" class="active">Spin-fluctuation pairing &amp; DMFT</a>
+        <a href="./spectroscopy_arpes_rixs_explorer.html">ARPES, RIXS &amp; Raman</a>
+        <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -196,7 +196,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="eq-header">
-      <h1>Fermi-Surface Spin-Fluctuation Pairing (RPA / Eliashberg / FLEX), Spin-Fluctuation NMR &amp; Mott DMFT</h1>
+      <h1>Spin-Fluctuation Pairing, Spin-Fluctuation NMR and the Mott Transition</h1>
       <p>Momentum-space and dynamical-mean-field correlated-electron engines: how retardation and self-energy feedback reshape Fermi-surface pairing between nodal d-wave and interlayer s±, how hyperfine form factors filter antiferromagnetic spin fluctuations in NMR, and how single-site Mott localization differs from bilayer-rung singlet formation.</p>
     </div>
 
@@ -216,9 +216,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Fermi-Surface Pairing Symmetry: RPA vs Eliashberg vs FLEX</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Spin-Fluctuation NMR: (T₁T)⁻¹, Knight Shift &amp; Form-Factor Filtering</button>
-      <button class="tab-btn" onclick="setTab(2)">3. Mott Metal–Insulator Crossover: ED-DMFT vs Bilayer-Rung CDMFT</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. Pairing symmetry on the Fermi surface: d-wave versus s±</button>
+      <button class="tab-btn" onclick="setTab(1)">2. NMR relaxation and Knight shift from spin fluctuations</button>
+      <button class="tab-btn" onclick="setTab(2)">3. Mott metal–insulator crossover: single site versus bilayer rung</button>
     </div>
 
     <!-- TAB 0: PAIRING SYMMETRY -->

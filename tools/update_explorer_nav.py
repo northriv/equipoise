@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-Rewrites the shared navigation bar (`<nav class="eq-nav">`) of every page in `docs/` from the single
-list below, and regenerates the redirect stubs for pages that were split. Run after adding, renaming
+Rewrites the shared navigation bar (`<nav class="eq-nav">`) of every page in `docs/`, and of the page
+templates in `examples/build_*_html.py`, from the single list below, and regenerates the redirect stubs
+for pages that were split. Run after adding, renaming
 or splitting an explorer page:
 
     python tools/update_explorer_nav.py
@@ -16,7 +17,7 @@ import re
 
 DOCS = pathlib.Path(__file__).resolve().parents[1] / "docs"
 
-# (file, label) in display order: one entry per physics topic.
+# (file, label) in display order: one entry per physics topic, grouped as on the portal page.
 NAV = [
     ("index.html", "⌂ Portal"),
     ("kitaev_explorer.html", "Kitaev: vortices & edge modes"),
@@ -29,11 +30,19 @@ NAV = [
     ("frustrated_plateaus_nmr_explorer.html", "Magnetization plateaus"),
     ("spin_wave_explorer.html", "Spin waves"),
     ("spin_ice_explorer.html", "Spin ice"),
+    ("quadrupolar_nqr_cef_explorer.html", "NQR, crystal fields & hyperfine"),
+    ("random_singlet_nmr_explorer.html", "Disorder & random singlets"),
     ("haldane_tll_kondo_s2_explorer.html", "1D chains & impurity"),
     ("kondo_doniach_pam_explorer.html", "Kondo lattice"),
     ("multilayer_hubbard_sc_explorer.html", "Multilayer Hubbard"),
-    ("random_singlet_nmr_explorer.html", "Disorder & random singlets"),
+    ("fluctuation_sc_dmft_explorer.html", "Spin-fluctuation pairing & DMFT"),
+    ("spectroscopy_arpes_rixs_explorer.html", "ARPES, RIXS & Raman"),
+    ("finite_t_symmetry_crossover_explorer.html", "Methods: finite-T solvers & symmetry"),
 ]
+
+# Scripts that build a page from a template containing its own copy of the navigation bar. Their
+# template is rewritten too, so that rebuilding the page does not bring back an outdated bar.
+TEMPLATE_SCRIPTS = sorted((DOCS.parent / "examples").glob("build_*_html.py"))
 
 # Old page -> (title, [(new file, what moved there)])
 SPLIT = {
@@ -92,6 +101,19 @@ def main() -> None:
         if new != text:
             path.write_text(new, encoding="utf-8")
             print(f"updated nav: {path.name}")
+    for script in TEMPLATE_SCRIPTS:
+        text = script.read_text(encoding="utf-8")
+        m = re.search(r'([ \t]*)<nav class="eq-nav">(.*?)</nav>', text, flags=re.S)
+        if m is None:
+            continue
+        act = re.search(r'<a href="\./([\w.-]+)" class="active">', m.group(2))
+        if act is None:
+            print(f"warning: no active link in the template of {script.name}")
+            continue
+        new = text[: m.start()] + m.group(1) + nav_html(act.group(1), m.group(1)) + text[m.end() :]
+        if new != text:
+            script.write_text(new, encoding="utf-8")
+            print(f"updated template nav: {script.relative_to(DOCS.parent)}")
     for old, (title, targets) in SPLIT.items():
         (DOCS / old).write_text(stub_html(title, targets), encoding="utf-8")
         print(f"wrote stub: {old}")

@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Real-Frequency ARPES, Optical Conductivity, RIXS &amp; Magnetic Raman</title>
+  <title>Equipoise — Spectroscopy: ARPES, Optical Conductivity, RIXS and Raman</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -166,14 +166,14 @@
         <a href="./frustrated_plateaus_nmr_explorer.html">Magnetization plateaus</a>
         <a href="./spin_wave_explorer.html">Spin waves</a>
         <a href="./spin_ice_explorer.html">Spin ice</a>
+        <a href="./quadrupolar_nqr_cef_explorer.html">NQR, crystal fields &amp; hyperfine</a>
+        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
         <a href="./haldane_tll_kondo_s2_explorer.html">1D chains &amp; impurity</a>
         <a href="./kondo_doniach_pam_explorer.html">Kondo lattice</a>
         <a href="./multilayer_hubbard_sc_explorer.html">Multilayer Hubbard</a>
-        <a href="./fluctuation_sc_dmft_explorer.html">Fluctuation SC &amp; DMFT</a>
-        <a href="./spectroscopy_arpes_rixs_explorer.html" class="active">Spectroscopy: ARPES, RIXS &amp; Raman</a>
-        <a href="./quadrupolar_nqr_cef_explorer.html">Quadrupolar NQR, CEF &amp; Hyperfine</a>
-        <a href="./finite_t_symmetry_crossover_explorer.html">Finite-T Solvers, Symmetry &amp; Crossover</a>
-        <a href="./random_singlet_nmr_explorer.html">Disorder &amp; random singlets</a>
+        <a href="./fluctuation_sc_dmft_explorer.html">Spin-fluctuation pairing &amp; DMFT</a>
+        <a href="./spectroscopy_arpes_rixs_explorer.html" class="active">ARPES, RIXS &amp; Raman</a>
+        <a href="./finite_t_symmetry_crossover_explorer.html">Methods: finite-T solvers &amp; symmetry</a>
       </nav>
       <div class="eq-actions">
         <a href="https://github.com/northriv/equipoise" target="_blank" rel="noopener">GitHub Repository ↗</a>
@@ -182,7 +182,7 @@
     </div>
 
     <div class="eq-header">
-      <h1>Real-Frequency ARPES, Optical Conductivity, Core-Hole RIXS &amp; Magnetic Raman</h1>
+      <h1>Spectroscopy of Correlated Metals and Quantum Magnets: ARPES, Optical Conductivity, RIXS and Raman</h1>
       <p>Forward spectroscopic probes across correlated metals and frustrated quantum magnets: how spin fluctuations renormalize ARPES dispersions and Drude optical conductivity, when core-hole RIXS approaches its ultra-short-lifetime limit, and why Kitaev Majorana Raman scattering is independent of in-plane polarization angle. Each panel states its model and solver below the figure.</p>
     </div>
 
@@ -204,9 +204,9 @@
     </details>
 
     <div class="tabs">
-      <button class="tab-btn active" onclick="setTab(0)">1. Real-Frequency FLEX ARPES, Optical σ(Ω) &amp; Causal Continuation</button>
-      <button class="tab-btn" onclick="setTab(1)">2. Core-Hole RIXS &amp; XAS: Kramers–Heisenberg vs UCL</button>
-      <button class="tab-btn" onclick="setTab(2)">3. Loudon–Fleury Magnetic Raman &amp; 24-Spin CAMPS S(q, ω)</button>
+      <button class="tab-btn active" onclick="setTab(0)">1. ARPES and optical conductivity of a spin-fluctuation metal</button>
+      <button class="tab-btn" onclick="setTab(1)">2. RIXS and XAS: role of the core-hole lifetime</button>
+      <button class="tab-btn" onclick="setTab(2)">3. Magnetic Raman scattering and the dynamical structure factor</button>
     </div>
 
     <!-- TAB 0: FLEX ARPES, OPTICAL & ANALYTIC CONTINUATION -->

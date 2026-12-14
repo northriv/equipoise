@@ -113,7 +113,7 @@ class TestReadmeGolden15Families(unittest.TestCase):
         self.assertAlmostEqual(r_tc["observables"]["mean_flux"], 1.0, places=12)
         self.assertAlmostEqual(r_tc["observables"]["mean_star"], 1.0, places=12)
 
-        # 5. heisenberg_xyz_chain: README L=16 PBC Heisenberg & XX CFT chord-length <S_R^2> slopes + vacancy halving
+        # 5. heisenberg_xyz_chain: README L=16 PBC Heisenberg & XX CFT chord-length <S_R^2> slopes + open-chain (vacancy) slope
         sp_heis16 = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=16, boundary="periodic", J=1.0)
         ob_h16 = run_experiment(sp_heis16, solver="ed", compute_gap=False, use_cpp=False)["observables"]
         self.assertAlmostEqual(ob_h16["energy"], -7.14229636, delta=1e-5)
@@ -129,7 +129,9 @@ class TestReadmeGolden15Families(unittest.TestCase):
             family="heisenberg_xyz_chain", n_sites=17, boundary="periodic", Jx=1.0, Jy=1.0, Jz=0.0, vacancy_sites=[0]
         )
         ob_xx_vac = run_experiment(sp_xx_vac, solver="ed", compute_gap=False, use_cpp=False)["observables"]
-        self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.04148, delta=3e-4)
+        # Open chain after the vacancy: even/odd-resolved fit of the smooth part, close to 1 / (2 pi^2) = 0.05066
+        # (the earlier fit with a decaying staggered term gave 0.04148, biased by the boundary alternation)
+        self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.05125, delta=3e-4)
 
         # 6. hyperhoneycomb_3d: 3D (10,3)b Weyl spin liquid zero-flux Majorana ground state (2x2x2, P = 32, S = sigma/2)
         sp_hh = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, K=1.0)

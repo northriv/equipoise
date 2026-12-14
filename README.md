@@ -211,7 +211,7 @@ assert abs(eq.run_experiment(g_maple.to_spec(), solver="ed")["observables"]["ene
 fg_2orb = eq.FermionGraphModel.two_orbital_chain_or_ladder(n_cells=2, U_a=4.5, U_b=4.5, U_interorb=None, kanamori_J_H=0.5)
 res_2orb = eq.run_experiment(fg_2orb.to_spec(), solver="ed", compute_gap=True)
 
-# 6. Automatic Hamiltonian symmetry discovery & Wigner-Eckart / spin-space irrep solver (157x dim compression on Bernu-12)
+# 6. Automatic Hamiltonian symmetry discovery & Wigner-Eckart / spin-space irrep solver (55x dim compression on this XXZ Bernu-12 cluster; 157x at the isotropic Heisenberg point)
 sym = eq.SymmetryReducedSolver(sp_tri)
 th_sym = sym.solve_thermodynamics([5.0, 20.0], method="exact_irrep_lehmann")
 
