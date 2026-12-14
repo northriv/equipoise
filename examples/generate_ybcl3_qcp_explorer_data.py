@@ -41,6 +41,7 @@ if str(ROOT / "cpp") not in sys.path:
 import equipoise as eq
 from equipoise.bec_qcp import (
     YBCL3_DEFAULT_PRESET,
+    YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY,
     Quasi2DMagnonBECModel,
     exact_honeycomb_cluster_thermodynamics,
     solve_ybcl3_single_ion_cef,
@@ -397,9 +398,13 @@ def main() -> None:
     dome_h_dense = np.linspace(0.0, 6.40, 65, dtype=np.float64)
     dome_tc_q2d = [round(bec_model.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
     dome_tc_q2d_by_jperp: Dict[str, List[float]] = {}
+    dome_tc_matsumoto_by_jperp: Dict[str, List[float]] = {}
     for key_jp, ratio_jp, _ in jperp_presets:
         bm_jp = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=ratio_jp, g_field=g_a)
         dome_tc_q2d_by_jperp[key_jp] = [round(bm_jp.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
+        dome_tc_matsumoto_by_jperp[key_jp] = [
+            round(bm_jp.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in dome_h_dense
+        ]
     dome_tbkt_dilute = [round(bec_model.estimate_2d_bkt_temperature_K(float(h)), 4) for h in dome_h_dense]
 
     # 6. SSE QMC Matsubara chi(q, i*Omega_m) -> Bryan SVD MaxEnt longitudinal 35Cl NMR 1/T_1(H) & chi''(q, w)
@@ -506,6 +511,9 @@ def main() -> None:
             "temperatures_K": _r(temps_map, 4),
             "fields_T": _r(fields_zoom, 4),
             "Tc_dome_K": _r(traj_map.bec_dome_Tc_K, 4),
+            "Tc_matsumoto_dome_K": [
+                round(bec_model.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in fields_zoom
+            ],
             "entropy_ridge_T": _r(traj_map.entropy_ridge_field_T, 4),
             "C_over_T": _r(traj_map.specific_heat_over_T_J_per_mol_K2, 4),
             "S_mol": _r(traj_map.entropy_J_per_mol_K, 4),
@@ -562,6 +570,7 @@ def main() -> None:
             "dome_fields_dense_T": _r(dome_h_dense, 3),
             "dome_tc_q2d_K": dome_tc_q2d,
             "dome_tc_q2d_by_jperp": dome_tc_q2d_by_jperp,
+            "dome_tc_matsumoto_by_jperp": dome_tc_matsumoto_by_jperp,
             "dome_tbkt_dilute_K": dome_tbkt_dilute,
             "nmr_fields_T": _r(nmr_fields, 2),
             "sse_inv_T1_0p5K": sse_inv_t1_0p5,
@@ -572,6 +581,7 @@ def main() -> None:
             "spec_omegas_meV": _r(w_spec_grid, 3),
             "chi_imag_0p5K_by_H": spectra_by_H,
         },
+        "exp_matsumoto2024": dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY),
     }
 
     out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
@@ -579,5 +589,34 @@ def main() -> None:
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB) in {time.perf_counter() - t_start:.1f}s")
 
 
+def update_analytic_and_exp_only() -> None:
+    """Fast (< 0.2s) refresh of analytical dilute-Bose curves and reproduced experimental arrays on existing JSON."""
+    out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    j_mev = float(YBCL3_DEFAULT_PRESET["J_xy_meV"])
+    j_perp_over_j = float(YBCL3_DEFAULT_PRESET["J_perp_over_J"])
+    g_a = float(payload["bec"]["g_in_plane"])
+    bec_model = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=j_perp_over_j, g_field=g_a)
+    fields_zoom = [float(x) for x in payload["bec"]["fields_T"]]
+    dome_h_dense = [float(x) for x in payload["sse"]["dome_fields_dense_T"]]
+
+    payload["software"] = eq.software_provenance()
+    payload["bec"]["Tc_matsumoto_dome_K"] = [
+        round(bec_model.quasi2d_bec_temperature_matsumoto_K(h), 4) for h in fields_zoom
+    ]
+    dome_tc_mats: Dict[str, List[float]] = {}
+    for key_jp, rec_jp in payload["sse"]["tn_q2d_by_jperp"].items():
+        ratio_jp = float(rec_jp["j_perp_over_j"])
+        bm_jp = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=ratio_jp, g_field=g_a)
+        dome_tc_mats[key_jp] = [round(bm_jp.quasi2d_bec_temperature_matsumoto_K(h), 4) for h in dome_h_dense]
+    payload["sse"]["dome_tc_matsumoto_by_jperp"] = dome_tc_mats
+    payload["exp_matsumoto2024"] = dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY)
+    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(f"Updated analytic & reproduced experimental fields in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
+
+
 if __name__ == "__main__":
-    main()
+    if "--update-analytic-only" in sys.argv:
+        update_analytic_and_exp_only()
+    else:
+        main()

@@ -252,10 +252,19 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
 
         # Mermin-Wagner theorem: T_c == 0 when J_perp == 0 (while 2D BKT quasi-condensate T_BKT > 0), and T_c > 0 for J_perp > 0
         self.assertEqual(m_2d.critical_temperature_K(4.5), 0.0)
+        self.assertEqual(m_2d.quasi2d_bec_temperature_matsumoto_K(4.5), 0.0)
         self.assertGreater(m_2d.estimate_2d_bkt_temperature_K(4.5), 0.20)
         self.assertEqual(m_2d.estimate_2d_bkt_temperature_K(6.2), 0.0)
         self.assertGreater(m_q2d.critical_temperature_K(4.5), 0.25)
         self.assertEqual(m_q2d.critical_temperature_K(6.2), 0.0)
+        self.assertEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(6.2), 0.0)
+
+        # Quantitative agreement of Matsumoto et al. (Nat. Phys. 20, 1131 [2024]) Eq. (3) + Fig. 3d T_BEC(H)
+        # with the reproduced experimental C/T and dM/dT peaks near H_s = 5.93 T
+        exp_pb = eq.YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY
+        self.assertEqual(len(exp_pb["c_over_t_lro_H_T"]), len(exp_pb["c_over_t_lro_T_K"]))
+        self.assertAlmostEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(5.70), 0.195, delta=0.025)
+        self.assertAlmostEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(5.60), 0.255, delta=0.030)
 
         # Exact 1-magnon dispersion parity with Colpa LSWT for H >= H_s
         qs = np.array([[0.0, 0.0, 0.0], [0.9, 1.3, 0.0], [4.0 * math.pi / 3.0, 0.0, 0.0]])

@@ -426,6 +426,7 @@ from .bec_qcp import (
     MagnonBECTrajectoryResult,
     Quasi2DMagnonBECModel,
     YBCL3_DEFAULT_PRESET,
+    YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY,
     exact_honeycomb_cluster_thermodynamics,
     solve_ybcl3_single_ion_cef,
 )

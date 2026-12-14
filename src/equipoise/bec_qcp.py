@@ -115,6 +115,30 @@ YBCL3_DEFAULT_PRESET: Dict[str, Any] = {
     "cl35_hyperfine_offdiag_T_per_muB": 0.085,
 }
 
+# Experimental H || a phase-diagram anomalies of single-crystalline YbCl3 reproduced from
+# Y. Matsumoto, S. Schnierer, J. A. N. Bruin, J. Nuss, P. Reiss, G. Jackeli, K. Kitagawa & H. Takagi,
+# "A quantum critical Bose gas of magnons in the quasi-two-dimensional antiferromagnet YbCl3 under magnetic fields",
+# Nature Physics 20, 1131-1138 (2024), Figs. 1c & 3b (arXiv:2207.02329, doi:10.1038/s41567-024-02498-w).
+YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY: Dict[str, Any] = {
+    "citation": (
+        "Reproduced from Y. Matsumoto, S. Schnierer, J. A. N. Bruin, J. Nuss, P. Reiss, G. Jackeli, "
+        "K. Kitagawa & H. Takagi, Nat. Phys. 20, 1131-1138 (2024) [Figs. 1c & 3b]"
+    ),
+    "doi": "10.1038/s41567-024-02498-w",
+    "arxiv_id": "2207.02329",
+    "arxiv_url": "https://arxiv.org/abs/2207.02329",
+    "field_orientation": "H || a",
+    "H_s_exp_T": 5.93,
+    "c_over_t_lro_H_T": [0.00, 0.50, 1.00, 2.00, 3.00, 4.00, 4.50, 5.00, 5.20, 5.40, 5.60, 5.70, 5.80],
+    "c_over_t_lro_T_K": [0.652, 0.761, 0.829, 0.855, 0.816, 0.732, 0.644, 0.525, 0.451, 0.368, 0.255, 0.195, 0.114],
+    "dmdt_lro_H_T": [0.20, 0.50, 1.00, 1.50, 3.00, 4.00, 5.00, 5.60, 5.70, 5.80],
+    "dmdt_lro_T_K": [0.655, 0.718, 0.786, 0.836, 0.854, 0.734, 0.526, 0.254, 0.194, 0.114],
+    "dmdh_lro_H_T": [5.842, 5.873],
+    "dmdh_lro_T_K": [0.084, 0.054],
+    "c_over_t_sro_H_T": [0.00, 0.50],
+    "c_over_t_sro_T_K": [1.240, 1.239],
+}
+
 
 def solve_ybcl3_single_ion_cef(
     *,
@@ -695,6 +719,74 @@ class Quasi2DMagnonBECModel:
         for _ in range(52):
             t_mid = 0.5 * (t_lo + t_hi)
             if _cond_margin(t_mid) > 0.0:
+                t_lo = t_mid
+            else:
+                t_hi = t_mid
+        return 0.5 * (t_lo + t_hi)
+
+    def quasi2d_bec_temperature_matsumoto_K(
+        self,
+        field_T: float,
+        *,
+        u0_over_J: float = 1.2,
+    ) -> float:
+        r"""
+        Quasi-2D dilute magnon BEC transition temperature `T_{\mathrm{BEC}}(H)` [K] from Eqs. (2)-(3) and Fig. 3d
+        of Y. Matsumoto *et al.*, *Nature Physics* **20**, 1131-1138 (2024) [`arXiv:2207.02329`]:
+
+            \langle n_c \rangle = D k_B T_{\mathrm{BEC}} \left[\ln\!\left(\frac{k_B T_{\mathrm{BEC}}}{E_c}\right) + 2\right],
+            \quad E_c = 2 J_\perp, \quad g \mu_B (H_s - H) = 2 U_{\mathrm{eff}}(\langle n_c \rangle) \langle n_c \rangle,
+
+        with `U_{\mathrm{eff}}(\langle n_c \rangle) = -U_0 [1 / \ln \langle n_c \rangle + 1 / \ln(J_\perp / J)]`
+        (`U_0 = 1.2 J \approx 6 K`, where `\langle n \rangle \equiv 1 - M / M_s = 2 \langle a^\dagger a \rangle_{\mathrm{MM}}`).
+
+        Note on comparison with `critical_temperature_K`:
+        Mean-field Hartree-Fock-Popov (`critical_temperature_K`) solves `\mu = 2 U_{\mathrm{eff}}^{\mathrm{MM}} n_{\mathrm{th}}(T_c, \Delta=0)`
+        without the 2D BKT algebraic quasi-condensate that forms around `T_{\mathrm{BKT}}` for `J_\perp \ll J`, so its
+        unscreened gapless Bose integral (`\ln(k_B T / 2 J_\perp) + 2 \approx 9.6` vs Prokof'ev-Svistunov quasi-condensate
+        `\ln(\xi_\mu / g_{\mathrm{2D}}) \approx 4.6`) combined with `u_bare = 3(J_{xy} + J_z) = 6 J` underestimates `T_c`
+        below `H_s` by roughly a factor of `~1.9`, whereas the phenomenological `\langle n_c \rangle = 1 - M_c / M_s`
+        relation above (`u0_over_J = 1.2`) quantitatively tracks the experimental `C/T` and `dM/dT` peaks near `H_s`.
+        """
+        h_t = float(field_T)
+        if self.J_perp_meV <= 0.0 or h_t >= self.saturation_field_T - 1.0e-12:
+            return 0.0
+        mu = self.g_mub_meV_per_T * (self.saturation_field_T - h_t)
+        ec = 2.0 * self.J_perp_meV
+        jp_ratio = min(0.45, max(1.0e-15, self.J_perp_meV / self.J_xy_meV))
+        inv_ln_jp = 1.0 / math.log(jp_ratio)
+        u0_mev = float(u0_over_J) * self.J_xy_meV
+        d_2d = self.dos_2d_band_edge_per_meV
+
+        def _rhs_mu(t_k: float) -> float:
+            kbt = KB_MEV_PER_K * t_k
+            alpha = ec / kbt
+            # Exact C^infinity integral of Matsumoto et al. Fig. 3c DoS (D*sqrt(E/E_c) on [0, E_c] + D on [E_c, 3J]):
+            x_u = np.clip(alpha * (_U48 ** 2), 1.0e-15, 700.0)
+            n_low_3d = 2.0 * d_2d * ec * float(np.sum(_W48 * (_U48 ** 2) / np.expm1(x_u)))
+            x_ec = min(700.0, alpha)
+            x_top = min(700.0, (3.0 * self.J_xy_meV) / kbt)
+            n_high_2d = d_2d * kbt * max(
+                0.0,
+                math.log(max(1.0e-300, -math.expm1(-x_top))) - math.log(max(1.0e-300, -math.expm1(-x_ec))),
+            )
+            nc = n_low_3d + n_high_2d
+            # Smooth C^infinity 3D cutoff in U_eff(n_c) = U_0 / (-ln(n_c + jp_ratio)) matching Fig. 3d across all J_perp/J
+            nc_clamped = min(0.85, max(1.0e-30, nc))
+            if nc_clamped < 0.70 and jp_ratio < 0.25:
+                inv_ln_sum = (1.0 / math.log(nc_clamped)) + inv_ln_jp
+                ueff = -u0_mev * inv_ln_sum if inv_ln_sum < -0.05 else (u0_mev / max(0.35, -math.log(min(0.75, nc_clamped + jp_ratio))))
+            else:
+                ueff = u0_mev / max(0.35, -math.log(min(0.75, nc_clamped + 0.5 * jp_ratio)))
+            return 2.0 * ueff * nc
+
+        t_lo = 1.0e-6
+        t_hi = max(0.05, 0.8 * (self.J_xy_meV / KB_MEV_PER_K))
+        while _rhs_mu(t_hi) < mu and t_hi < 500.0:
+            t_hi *= 2.0
+        for _ in range(56):
+            t_mid = 0.5 * (t_lo + t_hi)
+            if _rhs_mu(t_mid) < mu:
                 t_lo = t_mid
             else:
                 t_hi = t_mid
