@@ -479,6 +479,44 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return `rgb(${r},${g},${b})`;
     }
 
+    function drawHeatColorbar(ctx, w, h, pad, vmax, unitLabel) {
+      const fg = cssVar("--fg"), muted = cssVar("--muted"), grid = cssVar("--grid");
+      const xBar = w - pad.r + 14;
+      const yTop = pad.t;
+      const barW = 13;
+      const barH = h - pad.t - pad.b;
+      const nSlices = 100;
+      ctx.save();
+      for (let k = 0; k < nSlices; k++) {
+        const frac = 1.0 - (k + 0.5) / nSlices;
+        ctx.fillStyle = heatColor(frac);
+        ctx.fillRect(xBar, yTop + (k / nSlices) * barH, barW, Math.ceil(barH / nSlices) + 0.5);
+      }
+      ctx.strokeStyle = grid;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(xBar, yTop, barW, barH);
+      ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = muted;
+      ctx.strokeStyle = muted;
+      ctx.textAlign = "left";
+      for (let i = 0; i <= 4; i++) {
+        const y = yTop + (barH * i) / 4;
+        const val = vmax * (1.0 - i / 4);
+        ctx.beginPath(); ctx.moveTo(xBar + barW, y); ctx.lineTo(xBar + barW + 4, y); ctx.stroke();
+        let lbl;
+        if (val === 0) lbl = "0.00";
+        else if (vmax < 0.05) lbl = val.toExponential(1);
+        else if (vmax < 1.0) lbl = val.toFixed(3);
+        else lbl = val.toFixed(2);
+        ctx.fillText(lbl, xBar + barW + 6, y + 4.5);
+      }
+      ctx.fillStyle = fg;
+      ctx.font = "600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(unitLabel, w - 6, yTop - 8);
+      ctx.restore();
+    }
+
     function renderTab0() {
       const regKey = document.getElementById("sel-flex-regime").value;
       const rightMode = document.getElementById("sel-flex-right").value;
@@ -495,7 +533,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Left canvas: 2D ARPES heatmap A(k, w)
       const c1 = setupCanvas("cv-arpes");
-      const pad1 = { l: 76, r: 22, t: 20, b: 46 };
+      const pad1 = { l: 74, r: 96, t: 26, b: 46 };
       const ws = T1.omegas_arpes_meV;
       const akw = R.arpes_akw;
       const nk = akw.length, nw = ws.length;
@@ -514,6 +552,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       const xticks = T1.k_labels.map(o => ({ x: o.idx, label: o.text }));
       drawAxes(c1.ctx, c1.w, c1.h, pad1, 0, nk - 1, ws[0], ws[nw - 1], "Brillouin-Zone Cut k", "Binding Energy ħω − μ (meV)", xticks);
+      drawHeatColorbar(c1.ctx, c1.w, c1.h, pad1, amax, "A(k,ω) [meV⁻¹]");
       // Overlay bare band(s)
       const nBands = R.bare_bands_meV[0].length;
       const kIdxArr = Array.from({ length: nk }, (_, i) => i);
@@ -582,7 +621,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Left canvas: 2D (q, omega_loss) map OR resonant (omega_in, omega_loss) + XAS map
       const c1 = setupCanvas("cv-rixs-left");
-      const pad1 = { l: 76, r: 22, t: 20, b: 46 };
+      const pad1 = { l: 74, r: 96, t: 26, b: 46 };
       if (mapMode === "q_map") {
         document.getElementById("title-rixs-left").textContent = `Kramers–Heisenberg RIXS dispersion map Γ_c² · I_RIXS(q, ω_loss) [Γ_c = ${gamKey} meV]`;
         document.getElementById("desc-rixs-left").innerHTML = "In parallel polarization (<code>σ–σ'</code>) only spin-conserving two-magnon excitations appear, vanishing at both <code>q = 0</code> (total Hamiltonian conservation) and <code>q = π</code> (1D nearest-neighbor bond cancellation) in the UCL limit. Crossed polarization (<code>σ–π'</code>) isolates the <code>ΔS = 1</code> spin-flip continuum peaking at <code>q = π</code>.";
@@ -607,6 +646,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         const qt = T2.q_labels.map((lb, idx) => ({ x: idx / (nq - 1), label: lb }));
         drawAxes(c1.ctx, c1.w, c1.h, pad1, 0, 1, wl[0], wl[nw - 1], "Momentum Transfer q", "Energy Loss ħω_loss (meV)", qt);
+        drawHeatColorbar(c1.ctx, c1.w, c1.h, pad1, vmax, "Γ_c² I [meV]");
         const xSel = pad1.l + (iq / (nq - 1)) * (c1.w - pad1.l - pad1.r);
         c1.ctx.strokeStyle = "#38bdf8"; c1.ctx.lineWidth = 1.8; c1.ctx.setLineDash([4, 3]);
         c1.ctx.beginPath(); c1.ctx.moveTo(xSel, pad1.t); c1.ctx.lineTo(xSel, c1.h - pad1.b); c1.ctx.stroke();
@@ -629,6 +669,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
         }
         drawAxes(c1.ctx, c1.w, c1.h, pad1, win[0], win[nwin - 1], wl[0], wl[nw - 1], "Incident Photon Detuning ħω_in (meV)", "Energy Loss ħω_loss (meV)");
+        drawHeatColorbar(c1.ctx, c1.w, c1.h, pad1, vmax, "I_RIXS [meV⁻¹]");
         const xmaxXas = Math.max(...T2.xas_intensity, 1e-9);
         const xasScaled = T2.xas_intensity.map(v => (v / xmaxXas) * (0.85 * wl[nw - 1]));
         plotLine(c1.ctx, win, xasScaled, pad1, c1.w, c1.h, win[0], win[nwin - 1], wl[0], wl[nw - 1], "#38bdf8", 2.4);

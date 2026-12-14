@@ -993,7 +993,8 @@ class Quasi2DMagnonBECModel:
         sound_dos_factor = e_base / np.maximum(1.0e-15, e_qp) if float(sigma_an_meV) > 0.0 else np.ones_like(eps_pts)
         dos_approx = self.dos_2d_band_edge_per_meV * cutoff_3d * sound_dos_factor
         x = np.clip(e_qp / kbt, 1.0e-12, 700.0)
-        nb_1pnb = np.where(x < 350.0, np.exp(x) / (np.expm1(x) ** 2), np.exp(-x))
+        x_safe = np.minimum(x, 340.0)
+        nb_1pnb = np.where(x < 340.0, np.exp(x_safe) / (np.expm1(x_safe) ** 2), np.exp(-x))
         ram_int_inv_mev = float(np.sum(self._eps_2d_weights * dos_approx * nb_1pnb))
         return pref_s_inv_mev * ram_int_inv_mev
 

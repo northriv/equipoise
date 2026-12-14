@@ -428,6 +428,7 @@
       } else {
         const grid = (modeR === "kag_flux" ? H.kagome_flux_band0 : H.rucl3_flux_band0);
         const nk = grid.length;
+        const padMap = { l: 72, r: 98, t: 26, b: 46 };
         document.getElementById("title-hall-right").textContent = modeR === "kag_flux"
           ? "Kagome ferromagnet with DM: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "+1" : "−1") + ")"
           : "α-RuCl₃ at 14 T: Berry flux of the lowest magnon band (Chern number " + (sgn > 0 ? "−1" : "+1") + ")";
@@ -435,18 +436,51 @@
         document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> spin-wave Hamiltonian of the ordered / polarized state. <b>Method</b> Berry flux of the lowest magnon band on each plaquette of a discretized Brillouin zone; the sum over plaquettes is the Chern number. <b>Status</b> approximate (linear spin-wave theory). <b>Code</b> <code>thermal_hall.compute_magnon_thermal_hall</code>';
         let vmax = 1e-9;
         for (let i = 0; i < nk; i++) for (let j = 0; j < nk; j++) vmax = Math.max(vmax, Math.abs(grid[i][j]));
-        const pw = (c2.w - pad.l - pad.r) / nk, ph = (c2.h - pad.t - pad.b) / nk;
+        const fluxColor = (uVal) => {
+          const u = Math.max(-1, Math.min(1, uVal));
+          const r = u > 0 ? Math.round(40 + 210 * u) : Math.round(40 * (1 + u));
+          const b = u < 0 ? Math.round(40 + 210 * (-u)) : Math.round(40 * (1 - u));
+          const g = Math.round(45 + 110 * (1 - Math.abs(u)));
+          return `rgb(${r},${g},${b})`;
+        };
+        const pw = (c2.w - padMap.l - padMap.r) / nk, ph = (c2.h - padMap.t - padMap.b) / nk;
         for (let i = 0; i < nk; i++) {
           for (let j = 0; j < nk; j++) {
-            const u = (sgn * grid[i][j]) / vmax;
-            const r = u > 0 ? Math.round(40 + 210 * u) : Math.round(40 * (1 + u));
-            const b = u < 0 ? Math.round(40 + 210 * (-u)) : Math.round(40 * (1 - u));
-            const g = Math.round(45 + 110 * (1 - Math.abs(u)));
-            c2.ctx.fillStyle = `rgb(${r},${g},${b})`;
-            c2.ctx.fillRect(pad.l + i * pw, pad.t + (nk - 1 - j) * ph, Math.ceil(pw), Math.ceil(ph));
+            c2.ctx.fillStyle = fluxColor((sgn * grid[i][j]) / vmax);
+            c2.ctx.fillRect(padMap.l + i * pw, padMap.t + (nk - 1 - j) * ph, Math.ceil(pw), Math.ceil(ph));
           }
         }
-        drawAxes(c2.ctx, c2.w, c2.h, pad, 0, 1, 0, 1, "Reciprocal Fraction f₁ (b₁)", "Reciprocal Fraction f₂ (b₂)");
+        drawAxes(c2.ctx, c2.w, c2.h, padMap, 0, 1, 0, 1, "Reciprocal Fraction f₁ (b₁)", "Reciprocal Fraction f₂ (b₂)");
+        // Calibrated diverging colorbar for plaquette Berry flux Φ_B / 2π
+        {
+          const xBar = c2.w - padMap.r + 14, yTop = padMap.t, barW = 13, barH = c2.h - padMap.t - padMap.b;
+          const nSlices = 100;
+          c2.ctx.save();
+          for (let k = 0; k < nSlices; k++) {
+            const u = 1.0 - 2.0 * ((k + 0.5) / nSlices);
+            c2.ctx.fillStyle = fluxColor(u);
+            c2.ctx.fillRect(xBar, yTop + (k / nSlices) * barH, barW, Math.ceil(barH / nSlices) + 0.5);
+          }
+          c2.ctx.strokeStyle = cssVar("--grid");
+          c2.ctx.lineWidth = 1;
+          c2.ctx.strokeRect(xBar, yTop, barW, barH);
+          c2.ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          c2.ctx.fillStyle = cssVar("--muted");
+          c2.ctx.strokeStyle = cssVar("--muted");
+          c2.ctx.textAlign = "left";
+          for (let i = 0; i <= 4; i++) {
+            const y = yTop + (barH * i) / 4;
+            const val = vmax * (1.0 - (2.0 * i) / 4);
+            c2.ctx.beginPath(); c2.ctx.moveTo(xBar + barW, y); c2.ctx.lineTo(xBar + barW + 4, y); c2.ctx.stroke();
+            const lbl = Math.abs(val) < 1e-8 ? "0.000" : (val > 0 ? "+" : "−") + Math.abs(val).toFixed(3);
+            c2.ctx.fillText(lbl, xBar + barW + 6, y + 4.5);
+          }
+          c2.ctx.fillStyle = cssVar("--fg");
+          c2.ctx.font = "600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+          c2.ctx.textAlign = "right";
+          c2.ctx.fillText("Φ_B / 2π", c2.w - 6, yTop - 8);
+          c2.ctx.restore();
+        }
       }
     }
 

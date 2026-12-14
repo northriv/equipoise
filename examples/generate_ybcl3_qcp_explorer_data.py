@@ -109,10 +109,14 @@ def main() -> None:
     h_s = float(bec_model.saturation_field_T)
     emu_to_mub_per_T = float(MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
 
-    # 2. Tab 1 & Tab 2 quasi-2D Bose-gas phase diagram on H in [3.6, 7.6] T, T in [0.06, 1.10] K
+    # 2. Tab 1 & Tab 2 quasi-2D Bose-gas phase diagram on near-saturation [3.6, 7.6] T & full-field [0.0, 7.6] T
     temps_map = np.linspace(0.06, 1.10, 32, dtype=np.float64)
     fields_zoom = np.linspace(3.60, 7.60, 41, dtype=np.float64)
     traj_map = bec_model.scan_phase_diagram(temps_map, fields_zoom)
+
+    temps_map_full = np.linspace(0.06, 1.45, 32, dtype=np.float64)
+    fields_map_full = np.linspace(0.00, 7.60, 49, dtype=np.float64)
+    traj_map_full = bec_model.scan_phase_diagram(temps_map_full, fields_map_full)
 
     # Exact H >= H_s 1-magnon dispersions along Gamma -> K -> M -> Gamma
     q_path = _build_bz_path_gamma_k_m_gamma(24)
@@ -540,6 +544,24 @@ def main() -> None:
             "ed12_full_M_muB": _r(ed12_full["magnetization_muB_per_ion"], 4),
             "ed12_full_dMdH": _r(ed12_full["susceptibility_dMdH_muB_per_T"], 4),
             "disp_by_H": disp_by_h,
+            "full_map": {
+                "maxwell_residual": float(traj_map_full.maxwell_consistency_residual_muB_per_K),
+                "temperatures_K": _r(temps_map_full, 4),
+                "fields_T": _r(fields_map_full, 4),
+                "Tc_dome_K": _r(traj_map_full.bec_dome_Tc_K, 4),
+                "Tc_hfp_dome_K": [
+                    round(bec_model.critical_temperature_hfp_K(float(h)), 4) for h in fields_map_full
+                ],
+                "Tc_matsumoto_dome_K": [
+                    round(bec_model.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in fields_map_full
+                ],
+                "entropy_ridge_T": _r(traj_map_full.entropy_ridge_field_T, 4),
+                "C_over_T": _r(traj_map_full.specific_heat_over_T_J_per_mol_K2, 4),
+                "S_mol": _r(traj_map_full.entropy_J_per_mol_K, 4),
+                "dMdT": _r(traj_map_full.dMdT_muB_per_K, 5),
+                "U_ratio": _r(traj_map_full.u_eff_over_u_bare, 4),
+                "inv_T1": _r(traj_map_full.cl35_nmr_inv_T1_s_inv, 4),
+            },
         },
         "sse": {
             "backend": qmc12_chk.backend_used,
@@ -608,6 +630,10 @@ def update_analytic_and_exp_only() -> None:
     fields_zoom = np.linspace(3.60, 7.60, 41, dtype=np.float64)
     traj_map = bec_model.scan_phase_diagram(temps_map, fields_zoom)
 
+    temps_map_full = np.linspace(0.06, 1.45, 32, dtype=np.float64)
+    fields_map_full = np.linspace(0.00, 7.60, 49, dtype=np.float64)
+    traj_map_full = bec_model.scan_phase_diagram(temps_map_full, fields_map_full)
+
     cmp_temps = np.array([0.50, 1.10, 2.20], dtype=np.float64)
     traj_cmp_zoom = bec_model.scan_phase_diagram(cmp_temps, fields_zoom)
     ed12_zoom = exact_honeycomb_cluster_thermodynamics(
@@ -655,6 +681,24 @@ def update_analytic_and_exp_only() -> None:
     payload["bec"]["q2d_full_M_muB"] = q2d_full_M
     payload["bec"]["q2d_full_dMdH"] = q2d_full_dMdH
     payload["bec"]["q2d_full_valid"] = q2d_full_valid
+    payload["bec"]["full_map"] = {
+        "maxwell_residual": float(traj_map_full.maxwell_consistency_residual_muB_per_K),
+        "temperatures_K": _r(temps_map_full, 4),
+        "fields_T": _r(fields_map_full, 4),
+        "Tc_dome_K": _r(traj_map_full.bec_dome_Tc_K, 4),
+        "Tc_hfp_dome_K": [
+            round(bec_model.critical_temperature_hfp_K(float(h)), 4) for h in fields_map_full
+        ],
+        "Tc_matsumoto_dome_K": [
+            round(bec_model.quasi2d_bec_temperature_matsumoto_K(float(h)), 4) for h in fields_map_full
+        ],
+        "entropy_ridge_T": _r(traj_map_full.entropy_ridge_field_T, 4),
+        "C_over_T": _r(traj_map_full.specific_heat_over_T_J_per_mol_K2, 4),
+        "S_mol": _r(traj_map_full.entropy_J_per_mol_K, 4),
+        "dMdT": _r(traj_map_full.dMdT_muB_per_K, 5),
+        "U_ratio": _r(traj_map_full.u_eff_over_u_bare, 4),
+        "inv_T1": _r(traj_map_full.cl35_nmr_inv_T1_s_inv, 4),
+    }
 
     dome_h_dense = [float(x) for x in payload["sse"]["dome_fields_dense_T"]]
     payload["sse"]["dome_tc_q2d_K"] = [round(bec_model.critical_temperature_K(h), 4) for h in dome_h_dense]

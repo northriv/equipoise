@@ -237,6 +237,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- TAB 0: PHASE DIAGRAM NEAR SATURATION -->
     <div class="tab-pane active" id="pane-0">
       <div class="controls">
+        <label>Field Window:
+          <select id="sel-map-range" onchange="renderTab0()">
+            <option value="zoom" selected>Near-Saturation 3.6 – 7.6 T (BEC-QCP Window)</option>
+            <option value="full">Full Field Range 0.0 – 7.6 T (All-Field Dome vs Dilute Breakdown &lt; 3.85 T)</option>
+          </select>
+        </label>
         <label>2D Phase-Diagram Observable:
           <select id="sel-bec-map" onchange="renderTab0()">
             <option value="C_over_T">Specific Heat C_mag(T, H) / T [J / (mol·K²)] (Quantum Critical Fan &amp; BEC Jump)</option>
@@ -250,7 +256,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </label>
         <label style="cursor:pointer;">
           <input type="checkbox" id="chk-exp-tab0" checked onchange="renderTab0()" />
-          Overlay Exp. C/T (○), dM/dT (△), dM/dH (□) [reproduced: Matsumoto et al. 2024]
+          Overlay Exp. C/T (○), dM/dT (△), dM/dH (□), SRO (×) [reproduced: Matsumoto et al. 2024]
         </label>
       </div>
       <div class="kpi-row" id="kpi-bec"></div>
@@ -666,28 +672,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const B = DATA.bec;
       const S = DATA.sse;
       const E = DATA.exp_matsumoto2024;
+      const isFullMap = document.getElementById("sel-map-range").value === "full" && Boolean(B.full_map);
+      const M = isFullMap ? B.full_map : B;
       const obsKey = document.getElementById("sel-bec-map").value;
       const showBkt = document.getElementById("chk-bkt-overlay").checked;
       const showExp0 = document.getElementById("chk-exp-tab0").checked;
+      document.getElementById("title-bec-map").textContent = isFullMap
+        ? "YbCl₃ full-field temperature map (0.0 – 7.6 T): SSE QMC dome vs dilute Bose (< 3.85 T breakdown)"
+        : "YbCl₃ field–temperature map near saturation (3.6 – 7.6 T, H_s = 5.93 T)";
       document.getElementById("kpi-bec").innerHTML = `
         <div class="kpi"><div class="k">Saturation QCP H_s (H ∥ a)</div><div class="v">${B.H_s_T.toFixed(3)} T</div></div>
         <div class="kpi"><div class="k">q2D SSE T_N(0) [J_⊥/J=2×10⁻⁴]</div><div class="v">${S.tn_q2d_by_jperp["2e-4"].tn_K[0].toFixed(3)} K (T_BKT(0) = 0)</div></div>
         <div class="kpi"><div class="k">SSE QMC Max Clusters</div><div class="v">2D N = 288 · 3D N = 432</div></div>
-        <div class="kpi"><div class="k">Maxwell |(∂M/∂T)−(∂S/∂H)|</div><div class="v">${B.maxwell_residual.toExponential(2)}</div></div>
+        <div class="kpi"><div class="k">Maxwell |(∂M/∂T)−(∂S/∂H)|</div><div class="v">${M.maxwell_residual.toExponential(2)}</div></div>
       `;
       const padMap = { l: 72, r: 98, t: 28, b: 46 };
       const pad = { l: 76, r: 22, t: 20, b: 46 };
       const c1 = setupCanvas("cv-bec-heatmap");
-      const mat = B[obsKey];
+      const mat = M[obsKey];
       const isDiv = obsKey === "dMdT";
       const cbarUnits = {
         C_over_T: "C/T [J/mol·K²]",
         S_mol: "S [J/mol·K]",
         dMdT: "dM/dT [μ_B/K]",
       };
-      const nt = B.temperatures_K.length, nh = B.fields_T.length;
-      const hmin = B.fields_T[0], hmax = B.fields_T[nh - 1];
-      const tmin = B.temperatures_K[0], tmax = B.temperatures_K[nt - 1];
+      const nt = M.temperatures_K.length, nh = M.fields_T.length;
+      const hmin = M.fields_T[0], hmax = M.fields_T[nh - 1];
+      const tmin = M.temperatures_K[0], tmax = M.temperatures_K[nt - 1];
       let vmin = Infinity, vmax = -Infinity;
       for (let it = 0; it < nt; it++) for (let ih = 0; ih < nh; ih++) {
         const v = mat[it][ih];
@@ -704,22 +715,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       drawAxes(c1.ctx, c1.w, c1.h, padMap, hmin, hmax, tmin, tmax, "Magnetic Field H ∥ a (T)", "Temperature T (K)");
       drawColorbar(c1.ctx, c1.w, c1.h, padMap, vmin, vmax, isDiv, cbarUnits[obsKey] || obsKey);
 
-      // Overlay unscreened HFP reference (faint white dashed), Matsumoto et al. Eq.(3) T_BEC (coral dashed), & recalculated q2D BEC dome T_c(H) (white solid)
-      if (B.Tc_hfp_dome_K) {
-        plotLine(c1.ctx, B.fields_T, B.Tc_hfp_dome_K.map(t => Math.max(tmin, Math.min(tmax, t))), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "rgba(255, 255, 255, 0.50)", 1.6, [5, 4]);
+      if (isFullMap) {
+        drawVerticalGuide(c1.ctx, B.dilute_min_H_T, padMap, c1.w, c1.h, hmin, hmax, "rgba(255, 255, 255, 0.72)", "0.65 H_s");
       }
-      if (B.Tc_matsumoto_dome_K) {
-        plotLine(c1.ctx, B.fields_T, B.Tc_matsumoto_dome_K.map(t => Math.max(tmin, Math.min(tmax, t))), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "#fb7185", 2.2, [6, 3]);
+
+      // Overlay unscreened HFP reference (faint white dashed), Matsumoto et al. Eq.(3) T_BEC (coral dashed), & recalculated q2D BEC dome T_c(H) (white solid >= 0.65 H_s, dotted < 0.65 H_s)
+      const spMapIdx = Math.max(0, M.fields_T.findIndex(h => h >= B.dilute_min_H_T - 1e-6));
+      if (M.Tc_hfp_dome_K) {
+        const hfpC = M.Tc_hfp_dome_K.map(t => Math.max(tmin, Math.min(tmax, t)));
+        plotLine(c1.ctx, M.fields_T.slice(spMapIdx), hfpC.slice(spMapIdx), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "rgba(255, 255, 255, 0.50)", 1.6, [5, 4]);
       }
-      plotLine(c1.ctx, B.fields_T, B.Tc_dome_K.map(t => Math.max(tmin, Math.min(tmax, t))), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "#ffffff", 2.6);
+      if (M.Tc_matsumoto_dome_K) {
+        const matC = M.Tc_matsumoto_dome_K.map(t => Math.max(tmin, Math.min(tmax, t)));
+        if (isFullMap && spMapIdx > 0) {
+          plotLine(c1.ctx, M.fields_T.slice(0, spMapIdx + 1), matC.slice(0, spMapIdx + 1), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "#fb7185", 1.7, [2, 4]);
+        }
+        plotLine(c1.ctx, M.fields_T.slice(spMapIdx), matC.slice(spMapIdx), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "#fb7185", 2.2, [6, 3]);
+      }
+      const tcC = M.Tc_dome_K.map(t => Math.max(tmin, Math.min(tmax, t)));
+      if (isFullMap && spMapIdx > 0) {
+        plotLine(c1.ctx, M.fields_T.slice(0, spMapIdx + 1), tcC.slice(0, spMapIdx + 1), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "rgba(255, 255, 255, 0.78)", 1.9, [2, 4]);
+      }
+      plotLine(c1.ctx, M.fields_T.slice(spMapIdx), tcC.slice(spMapIdx), padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, "#ffffff", 2.6);
 
       // Overlay Maxwell entropy ridge H_ridge(T)
       c1.ctx.save();
       c1.ctx.strokeStyle = "#fbbf24"; c1.ctx.lineWidth = 2.1; c1.ctx.setLineDash([5, 4]);
       c1.ctx.beginPath();
       for (let it = 0; it < nt; it++) {
-        const px = xToPx(B.entropy_ridge_T[it], padMap, c1.w, hmin, hmax);
-        const py = yToPx(B.temperatures_K[it], padMap, c1.h, tmin, tmax);
+        const px = xToPx(M.entropy_ridge_T[it], padMap, c1.w, hmin, hmax);
+        const py = yToPx(M.temperatures_K[it], padMap, c1.h, tmin, tmax);
         if (it === 0) c1.ctx.moveTo(px, py); else c1.ctx.lineTo(px, py);
       }
       c1.ctx.stroke();
@@ -771,15 +796,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         c1.ctx.restore();
       }
       if (showExp0) {
-        plotExpMarkers(c1.ctx, E, padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, false);
+        plotExpMarkers(c1.ctx, E, padMap, c1.w, c1.h, hmin, hmax, tmin, tmax, isFullMap);
       }
 
       // Right canvas: 2D Log T-matrix U_eff / U_bare
       const c2 = setupCanvas("cv-bec-tmatrix");
-      drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, hmax, 0.10, 0.45, "Magnetic Field H ∥ a (T)", "U_eff(T, H) / U_bare");
-      const idxs = [0.06, 0.26, 0.56, 1.10].map(t => nearestIdx(B.temperatures_K, t));
+      drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, hmax, 0.10, 0.48, "Magnetic Field H ∥ a (T)", "U_eff(T, H) / U_bare");
+      if (isFullMap) {
+        drawVerticalGuide(c2.ctx, B.dilute_min_H_T, pad, c2.w, c2.h, hmin, hmax, "#94a3b8", "0.65 H_s");
+      }
+      drawVerticalGuide(c2.ctx, B.H_s_T, pad, c2.w, c2.h, hmin, hmax, "#2dd4bf", "H_s");
+      const idxs = [0.06, 0.26, 0.56, 1.10].map(t => nearestIdx(M.temperatures_K, t));
       const cols = ["#38bdf8", "#2dd4bf", "#fbbf24", "#fb7185"];
-      idxs.forEach((it, k) => plotLine(c2.ctx, B.fields_T, B.U_ratio[it], pad, c2.w, c2.h, hmin, hmax, 0.10, 0.45, cols[k], 2.4));
+      idxs.forEach((it, k) => plotLine(c2.ctx, M.fields_T, M.U_ratio[it], pad, c2.w, c2.h, hmin, hmax, 0.10, 0.48, cols[k], 2.4));
     }
 
     function renderTab1() {
@@ -866,25 +895,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         `;
         document.getElementById("meth-bec-probe").innerHTML = '<b>Model</b> YbCl₃ off-diagonal <code>³⁵Cl</code> hyperfine coupling (<code>0.085 T/μ_B</code>). <b>Method</b> continuous-time SSE Matsubara <code>χ(q, iΩ_m)</code> analytically continued via Bryan SVD MaxEnt vs quasi-2D Bose two-magnon Raman integral. <b>Status</b> MaxEnt solves the ill-posed inverse problem from QMC Matsubara data (static sum rule exact to <code>10⁻¹⁶</code>). <b>Code</b> <code>sse_qmc.continue_sse_dynamical_structure_factor, bec_qcp.Quasi2DMagnonBECModel</code>';
 
-        drawAxes(c2.ctx, c2.w, c2.h, pad, 3.6, 7.6, -3.5, 3.5, "Magnetic Field H ∥ a (T)", "log₁₀(1 / T₁ [s⁻¹])");
-        drawVerticalGuide(c2.ctx, B.H_s_T, pad, c2.w, c2.h, 3.6, 7.6, "#2dd4bf", "H_s");
+        const Mnmr = (isFull && B.full_map) ? B.full_map : B;
+        drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, 7.6, -3.5, 3.5, "Magnetic Field H ∥ a (T)", "log₁₀(1 / T₁ [s⁻¹])");
+        if (isFull) drawVerticalGuide(c2.ctx, B.dilute_min_H_T, pad, c2.w, c2.h, hmin, 7.6, "#94a3b8", "0.65 H_s");
+        drawVerticalGuide(c2.ctx, B.H_s_T, pad, c2.w, c2.h, hmin, 7.6, "#2dd4bf", "H_s");
         const clampLog = (arr) => arr.map(v => Math.max(-3.5, Math.min(3.5, Math.log10(Math.max(1e-4, v)))));
         // Reference Bose curves from 2D map (~0.16 K, ~0.50 K, ~0.65 K, 1.10 K)
-        const i016 = nearestIdx(B.temperatures_K, 0.16);
-        const i050 = nearestIdx(B.temperatures_K, 0.50);
-        const i065 = nearestIdx(B.temperatures_K, 0.65);
-        const i110 = nearestIdx(B.temperatures_K, 1.10);
-        plotLine(c2.ctx, B.fields_T, clampLog(B.inv_T1[i016]), pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "rgba(45, 212, 191, 0.55)", 1.6, [4, 4]);
-        plotLine(c2.ctx, B.fields_T, clampLog(B.inv_T1[i065]), pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "rgba(251, 191, 36, 0.55)", 1.6, [4, 4]);
-        plotLine(c2.ctx, B.fields_T, clampLog(B.inv_T1[i050]), pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#38bdf8", 2.3);
-        plotLine(c2.ctx, B.fields_T, clampLog(B.inv_T1[i110]), pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#fb7185", 2.3);
+        const i016 = nearestIdx(Mnmr.temperatures_K, 0.16);
+        const i050 = nearestIdx(Mnmr.temperatures_K, 0.50);
+        const i065 = nearestIdx(Mnmr.temperatures_K, 0.65);
+        const i110 = nearestIdx(Mnmr.temperatures_K, 1.10);
+        plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i016]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "rgba(45, 212, 191, 0.55)", 1.6, [4, 4]);
+        plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i065]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "rgba(251, 191, 36, 0.55)", 1.6, [4, 4]);
+        plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i050]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 2.3);
+        plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i110]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 2.3);
         // SSE + MaxEnt points at T = 0.50 K and T = 1.10 K
         const qmcLog05 = clampLog(S.sse_inv_T1_0p5K);
         const qmcLog11 = clampLog(S.sse_inv_T1_1p1K);
-        plotLine(c2.ctx, S.nmr_fields_T, qmcLog05, pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#38bdf8", 1.6, [2, 3]);
-        plotLine(c2.ctx, S.nmr_fields_T, qmcLog11, pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#fb7185", 1.6, [2, 3]);
-        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog05, null, pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#38bdf8", 3.8);
-        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog11, null, pad, c2.w, c2.h, 3.6, 7.6, -3.5, 3.5, "#fb7185", 3.8);
+        plotLine(c2.ctx, S.nmr_fields_T, qmcLog05, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 1.6, [2, 3]);
+        plotLine(c2.ctx, S.nmr_fields_T, qmcLog11, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 1.6, [2, 3]);
+        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog05, null, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 3.8);
+        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog11, null, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 3.8);
       } else {
         document.getElementById("title-bec-probe").textContent = "Exact magnon dispersion ω_±(q; H) [meV] above saturation along Γ → K → M → Γ";
         document.getElementById("desc-bec-probe").innerHTML = "Above <code>H_s</code> the polarized ground state <code>|↑↑…↑⟩</code> is an exact many-body eigenstate without quantum depletion; the 1-magnon gap at <code>Γ</code> is <code>Δ(H) = g_a μ_B (H − H_s)</code>, closing parabolically (<code>z = 2</code>) right at <code>H = H_s = 5.93 T</code>.";
