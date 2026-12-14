@@ -187,9 +187,9 @@
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 9px 12px;
     }
-    .kpi .k { font-size: 11.5px; color: var(--muted); }
+    .kpi .k { font-size: 12px; color: var(--muted); }
     .kpi .v {
-      font-size: 13.6px; font-weight: 700; margin-top: 2px;
+      font-size: 15px; font-weight: 700; margin-top: 2px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
@@ -201,9 +201,9 @@
       background: var(--card); border: 1px solid var(--border); border-radius: 11px;
       padding: 13px 15px;
     }
-    .panel h3 { margin: 0 0 4px; font-size: 14.2px; font-weight: 700; }
-    .panel .sub { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
-    canvas { width: 100%; height: 300px; display: block; border-radius: 8px; background: var(--card-2); }
+    .panel h3 { margin: 0 0 4px; font-size: 14.5px; font-weight: 700; }
+    .panel .sub { margin: 0 0 10px; font-size: 12.6px; color: var(--muted); }
+    canvas { width: 100%; height: 330px; display: block; border-radius: 8px; background: var(--card-2); }
 
     table {
       width: 100%; border-collapse: collapse; font-size: 12.1px;
@@ -231,7 +231,7 @@
       font-size: 12.2px; color: var(--muted);
     }
     .guardrail-box strong { color: var(--fg); }
-      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 12.4px; line-height: 1.52; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
     .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
     .method b:not(:first-child) { margin-left: 8px; }
     .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -719,7 +719,8 @@
       const dpr = window.devicePixelRatio || 1;
       const rect = cv.getBoundingClientRect();
       const w = Math.max(300, rect.width || 520);
-      const h = customH || Math.max(240, rect.height || 300);
+      const h = customH || Math.max(240, rect.height || 330);
+      cv.style.height = h + "px";
       cv.width = Math.round(w * dpr);
       cv.height = Math.round(h * dpr);
       const ctx = cv.getContext("2d");
@@ -809,10 +810,10 @@
         </tr>`;
       }).join("");
 
-      const s = setupCanvas("cv-tri-mh", 300);
+      const s = setupCanvas("cv-tri-mh", 330);
       if (s) {
         const { ctx, w, h } = s;
-        const pad = { l: 54, r: 18, t: 22, b: 40 };
+        const pad = { l: 64, r: 24, t: 24, b: 48 };
         const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
         const uMax = 5.6;
         const xMaxDisp = fieldFromU(uMax);
@@ -873,26 +874,32 @@
         ctx.beginPath(); ctx.arc(xOfU(uCur), yOf(mNow), 4.5, 0, 2 * Math.PI); ctx.fill();
 
         ctx.fillStyle = cssVar("--muted");
-        ctx.font = "11.5px ui-monospace, monospace";
-        ctx.fillText("1.0", 18, yOf(1.0) + 4);
-        ctx.fillText("2/3", 18, yOf(2/3) + 4);
-        ctx.fillText("1/3", 18, yOf(1/3) + 4);
-        ctx.fillText("0.0", 18, yOf(0.0) + 4);
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        ctx.fillText("1.0", pad.l - 8, yOf(1.0) + 4);
+        ctx.fillText("2/3", pad.l - 8, yOf(2/3) + 4);
+        ctx.fillText("1/3", pad.l - 8, yOf(1/3) + 4);
+        ctx.fillText("0.0", pad.l - 8, yOf(0.0) + 4);
+        ctx.textAlign = "center";
         for (let k = 0; k <= 5; k++) {
           const uv = (k / 5) * uMax;
           const xv = (k / 5) * xMaxDisp;
-          ctx.fillText(xv.toFixed(unitState.fieldUnit === "T" ? 1 : 1), xOfU(uv) - 10, h - 16);
+          ctx.fillText(xv.toFixed(unitState.fieldUnit === "T" ? 1 : 1), xOfU(uv), h - 24);
         }
         const xTitle = unitState.fieldUnit === "T"
           ? `Magnetic Field B [T]  (g = ${unitState.gFactor.toFixed(2)}, J = ${fmtJDisplay()})`
           : `Dimensionless Magnetic Field h / J = g μ_B B / J  [units of J]`;
-        ctx.fillText(xTitle, pad.l + pw * 0.14, h - 3);
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 13.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(xTitle, pad.l + pw * 0.5, h - 6);
         ctx.fillStyle = cssVar("--teal");
-        ctx.fillText("1/3 uud plateau", xOfU(1.46), pad.t + 16);
+        ctx.font = "600 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "left";
+        ctx.fillText("1/3 uud plateau", xOfU(1.42), pad.t + 18);
       }
 
       // 3-sublattice spin arrows
-      const sp = setupCanvas("cv-tri-spins", 300);
+      const sp = setupCanvas("cv-tri-spins", 330);
       if (sp) {
         const { ctx, w, h } = sp;
         let angA, angB, angC, caption;
@@ -943,8 +950,10 @@
           ctx.lineTo(x2 - 10 * Math.cos(hd + 0.38), y2 - 10 * Math.sin(hd + 0.38));
           ctx.closePath(); ctx.fill();
           ctx.fillStyle = cssVar("--fg");
-          ctx.font = "600 12px sans-serif";
-          ctx.fillText(p.lbl, p.x - 36, p.y + 32);
+          ctx.font = "600 13.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(p.lbl, p.x, p.y + 34);
+          ctx.textAlign = "left";
         });
       }
     }
@@ -1102,10 +1111,10 @@
         : `1/3: [${fmtField(p13_27.hc1, 2)}, ${fmtField(p13_27.hc2, 2)}] · 5/9: [${fmtField(p59_27.hc1, 2)}, ${fmtField(p59_27.hc2, 2)}] ${fu}`;
 
       // 1. Draw Kagome Magnetization Curve M(H) (zero multi-cluster stitching!)
-      const mh = setupCanvas("cv-kag-mh", 300);
+      const mh = setupCanvas("cv-kag-mh", 330);
       if (mh) {
         const { ctx, w, h } = mh;
-        const pad = { l: 54, r: 20, t: 22, b: 40 };
+        const pad = { l: 64, r: 24, t: 24, b: 48 };
         const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
         const uMax = Math.max(3.45, 1.12 * uSat);
         const xMaxDisp = fieldFromU(uMax);
@@ -1180,36 +1189,42 @@
 
         // Labels
         ctx.fillStyle = cssVar("--muted");
-        ctx.font = "10.8px ui-monospace, monospace";
-        ctx.fillText("1.0", 18, yOf(1.0) + 4);
-        ctx.fillText("7/9", 18, yOf(7/9) + 4);
-        ctx.fillText("5/9", 18, yOf(5/9) + 4);
-        ctx.fillText("1/3", 18, yOf(1/3) + 4);
-        ctx.fillText("1/9", 18, yOf(1/9) + 4);
-        ctx.fillText("0.0", 18, yOf(0.0) + 4);
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        ctx.fillText("1.0", pad.l - 8, yOf(1.0) + 4);
+        ctx.fillText("7/9", pad.l - 8, yOf(7/9) + 4);
+        ctx.fillText("5/9", pad.l - 8, yOf(5/9) + 4);
+        ctx.fillText("1/3", pad.l - 8, yOf(1/3) + 4);
+        ctx.fillText("1/9", pad.l - 8, yOf(1/9) + 4);
+        ctx.fillText("0.0", pad.l - 8, yOf(0.0) + 4);
 
+        ctx.textAlign = "center";
         for (let k = 0; k <= 5; k++) {
           const uv = (k / 5) * uMax;
           const xv = (k / 5) * xMaxDisp;
-          ctx.fillText(xv.toFixed(1), xOfU(uv) - 10, h - 16);
+          ctx.fillText(xv.toFixed(1), xOfU(uv), h - 24);
         }
         const xTitle = unitState.fieldUnit === "T"
           ? `Magnetic Field B [T]  (g = ${unitState.gFactor.toFixed(2)}, J = ${fmtJDisplay()})`
           : `Dimensionless Magnetic Field h / J = g μ_B B / J  [units of J]`;
-        ctx.fillText(xTitle, pad.l + pw * 0.12, h - 3);
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 13.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(xTitle, pad.l + pw * 0.5, h - 6);
 
+        ctx.font = "600 12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "left";
         if (clusterMode !== "n36") {
           ctx.fillStyle = cssVar("--violet");
           ctx.fillText("1/9", xOfU(p19_27.hc1) + 1, yOf(1/9) - 6);
           ctx.fillStyle = cssVar("--accent");
-          ctx.fillText("1/3 (N=27)", xOfU(0.5 * (p13_27.hc1 + p13_27.hc2)) - 26, yOf(1/3) - 6);
+          ctx.fillText("1/3 (N=27)", xOfU(0.5 * (p13_27.hc1 + p13_27.hc2)) - 30, yOf(1/3) - 6);
         }
         ctx.fillStyle = use36Primary ? cssVar("--amber") : cssVar("--teal");
-        ctx.fillText(use36Primary ? "5/9 (N=36)" : "5/9", xOfU(p59.hc1) - 6, yOf(5/9) - 7);
+        ctx.fillText(use36Primary ? "5/9 (N=36)" : "5/9", xOfU(p59.hc1) - 8, yOf(5/9) - 7);
         ctx.fillStyle = cssVar("--teal");
         ctx.fillText("7/9", xOfU(p79.hc1) - 4, yOf(7/9) - 7);
         ctx.fillStyle = cssVar("--rose");
-        ctx.fillText("Δm=2/9 jump", Math.min(w - 92, xOfU(uSat) + 5), yOf(0.89));
+        ctx.fillText("Δm=2/9 jump", Math.min(w - 110, xOfU(uSat) + 5), yOf(0.89));
       }
 
       // 2. Tilted Grand Potential near saturation (N = 36 4-magnon or N = 27 3-magnon collinear alignment)
@@ -1220,10 +1235,10 @@
         ? "Four independent localized magnons (<code>N_dn = 1..4</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 28, 30, 32, 34, 36</code> horizontally at <code>H = H_sat</code> so sectors <code>30, 32, 34</code> are skipped (<code>Δm = 8/36 = 2/9</code>)!"
         : "Three independent localized magnons (<code>N_dn = 1..3</code>) carry exact binding energy <code>−(2 J_z + J)</code> each, aligning <code>2Sᶻ = 21, 23, 25, 27</code> horizontally at <code>H = H_sat</code> so sectors <code>23, 25</code> are skipped (<code>Δm = 6/27 = 2/9</code>)!";
 
-      const s = setupCanvas("cv-kag-hull", 260);
+      const s = setupCanvas("cv-kag-hull", 285);
       if (s) {
         const { ctx, w, h } = s;
-        const pad = { l: 54, r: 22, t: 22, b: 36 };
+        const pad = { l: 60, r: 28, t: 28, b: 42 };
         const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
         const subSecs = use36Primary ? sec36.slice(4) : sec27.slice(9); // nd = 5..0 on N=36, or nd = 4..0 on N=27
         const pts = subSecs.map(sc => ({ ...sc, g: sc.e0 - uVal * sc.sz }));
@@ -1262,16 +1277,20 @@
         pts.forEach(p => {
           const isSkipped = (p.nd >= 1 && p.nd < kMagMax);
           ctx.fillStyle = isSkipped ? cssVar("--rose") : (Math.abs(p.g - best.g) < 1e-3 ? cssVar("--teal") : cssVar("--accent"));
-          ctx.beginPath(); ctx.arc(xOf(p.sz), yOf(p.g), isSkipped ? 4.8 : 6.0, 0, 2 * Math.PI); ctx.fill();
+          ctx.beginPath(); ctx.arc(xOf(p.sz), yOf(p.g), isSkipped ? 5.0 : 6.2, 0, 2 * Math.PI); ctx.fill();
           ctx.fillStyle = cssVar("--fg");
-          ctx.font = "10.3px ui-monospace, monospace";
-          ctx.fillText(`m=${p.mStr}`, xOf(p.sz) - 20, yOf(p.g) - 9);
+          ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText(`m=${p.mStr}`, xOf(p.sz), yOf(p.g) - 10);
         });
-        ctx.fillStyle = cssVar("--muted");
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.textAlign = "center";
         ctx.fillText(
           use36Primary ? "S_tot^z (2S^z = 26 .. 36) at current field H" : "S_tot^z (2S^z = 19 .. 27) at current field H",
-          pad.l, h - 7
+          pad.l + pw * 0.5, h - 8
         );
+        ctx.textAlign = "left";
       }
 
       // 3. Exact Sector & Convex-Hull Table (100% genuine exact ED at every Delta slider stop!)
@@ -1341,10 +1360,10 @@
       </tr>`).join("");
 
       // 4. Hexagon interference visualizer
-      const hx = setupCanvas("cv-kag-hex", 300);
+      const hx = setupCanvas("cv-kag-hex", 330);
       if (hx) {
         const { ctx, w, h } = hx;
-        const cx = w * 0.5, cy = h * 0.5, R = Math.min(w, h) * 0.25;
+        const cx = w * 0.5, cy = h * 0.49, R = Math.min(w, h) * 0.25;
         const hexPts = [];
         for (let m = 0; m < 6; m++) {
           const ang = (Math.PI / 3) * m - Math.PI / 6;
@@ -1352,15 +1371,16 @@
         }
         ctx.strokeStyle = cssVar("--grid");
         ctx.lineWidth = 1.6;
+        ctx.textAlign = "center";
         for (let m = 0; m < 6; m++) {
           const p1 = hexPts[m], p2 = hexPts[(m + 1) % 6];
           const mx = 0.5 * (p1.x + p2.x), my = 0.5 * (p1.y + p2.y);
           const ox = cx + (mx - cx) * 1.62, oy = cy + (my - cy) * 1.62;
           ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(ox, oy); ctx.lineTo(p2.x, p2.y); ctx.stroke();
           ctx.fillStyle = cssVar("--muted");
-          ctx.beginPath(); ctx.arc(ox, oy, 5, 0, 2 * Math.PI); ctx.fill();
-          ctx.font = "10.5px ui-monospace, monospace";
-          ctx.fillText("0", ox - 3, oy - 8);
+          ctx.beginPath(); ctx.arc(ox, oy, 5.5, 0, 2 * Math.PI); ctx.fill();
+          ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText("0", ox, oy - 9);
         }
         ctx.strokeStyle = cssVar("--teal");
         ctx.lineWidth = 3;
@@ -1370,14 +1390,15 @@
 
         hexPts.forEach((p) => {
           ctx.fillStyle = p.sgn > 0 ? cssVar("--accent") : cssVar("--rose");
-          ctx.beginPath(); ctx.arc(p.x, p.y, 13, 0, 2 * Math.PI); ctx.fill();
+          ctx.beginPath(); ctx.arc(p.x, p.y, 15, 0, 2 * Math.PI); ctx.fill();
           ctx.fillStyle = "#ffffff";
-          ctx.font = "700 11px ui-monospace, monospace";
-          ctx.fillText(p.sgn > 0 ? "+1" : "−1", p.x - 8, p.y + 4);
+          ctx.font = "700 12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText(p.sgn > 0 ? "+1" : "−1", p.x, p.y + 4.5);
         });
         ctx.fillStyle = cssVar("--teal");
-        ctx.font = "700 12px ui-monospace, monospace";
-        ctx.fillText("|Ψ_hex⟩ = (1/√6) Σ (−1)^m S_m^− |↑…↑⟩", cx - 108, h - 12);
+        ctx.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText("|Ψ_hex⟩ = (1/√6) Σ (−1)^m S_m^− |↑…↑⟩", cx, h - 12);
+        ctx.textAlign = "left";
       }
     }
 
@@ -1400,13 +1421,13 @@
       document.getElementById("ss-kpi-plat").textContent =
         `0: [0, ${fmtField(0.8505, 2)}] · 1/2: [${fmtField(1.0665, 2)}, ${fmtField(1.6799, 2)}] ${fu}`;
 
-      const s = setupCanvas("cv-ss-mh", 300);
+      const s = setupCanvas("cv-ss-mh", 336);
       if (s) {
         const { ctx, w, h } = s;
-        const padL = 54, padR = 18;
+        const padL = 64, padR = 22;
         const pw = w - padL - padR;
-        const topT = 18, topH = 120;
-        const botT = 182, botH = 84;
+        const topT = 20, topH = 124;
+        const botT = 206, botH = 88;
         const uMax = 2.05;
         const xMaxDisp = fieldFromU(uMax);
         const xOfU = uv => padL + (uv / uMax) * pw;
@@ -1444,21 +1465,31 @@
         ctx.beginPath(); ctx.arc(xOfU(uVal), yOf(mCur), 4.2, 0, 2 * Math.PI); ctx.fill();
 
         ctx.fillStyle = cssVar("--muted");
-        ctx.font = "10.8px ui-monospace, monospace";
-        ctx.fillText("m=1", 16, yOf(1) + 4);
-        ctx.fillText("1/2", 16, yOf(0.5) + 4);
-        ctx.fillText("m=0", 16, yOf(0) + 4);
+        ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        ctx.fillText("m=1", padL - 8, yOf(1) + 4);
+        ctx.fillText("1/2", padL - 8, yOf(0.5) + 4);
+        ctx.fillText("m=0", padL - 8, yOf(0) + 4);
+        ctx.textAlign = "center";
         for (let k = 0; k <= 4; k++) {
           const uv = (k / 4) * uMax;
-          ctx.fillText(((k / 4) * xMaxDisp).toFixed(unitState.fieldUnit === "T" ? 1 : 2), xOfU(uv) - 10, topT + topH + 14);
+          ctx.fillText(((k / 4) * xMaxDisp).toFixed(unitState.fieldUnit === "T" ? 1 : 2), xOfU(uv), topT + topH + 17);
         }
-        ctx.fillText(`H [${fu}]`, w - 48, topT + topH + 14);
-        ctx.fillStyle = cssVar("--teal");
-        ctx.fillText(`m=0 [0, ${fmtField(0.8505, 2)} ${fu}]`, xOfU(0.03), topT + 13);
-        ctx.fillText(`m=1/2 [${fmtField(1.0665, 2)}, ${fmtField(1.6799, 2)} ${fu}]`, xOfU(1.06), topT + 13);
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(`Magnetic Field H [${fu}]`, padL + pw * 0.5, topT + topH + 35);
 
-        ctx.fillStyle = cssVar("--muted");
-        ctx.fillText("Bond Entropy S_EE(b) at m=0: MPS (rose, ln 2 = 0.693 on dimers) vs 20-Coset CAMPS (teal, 0.000)", padL, botT - 7);
+        ctx.fillStyle = cssVar("--teal");
+        ctx.font = "600 12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "left";
+        ctx.fillText(`m=0 [0, ${fmtField(0.8505, 2)} ${fu}]`, xOfU(0.03), topT + 15);
+        ctx.fillText(`m=1/2 [${fmtField(1.0665, 2)}, ${fmtField(1.6799, 2)} ${fu}]`, xOfU(1.06), topT + 15);
+
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText("Bond Entropy S_EE(b) at m=0: MPS (rose, ln 2 = 0.693) vs CAMPS (teal, 0.000)", padL, botT - 8);
+        ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         const bw = pw / 16.0;
         for (let b = 1; b <= 15; b++) {
           const sMps = (b % 2 === 1) ? Math.LN2 : 0.0;
@@ -1469,12 +1500,13 @@
           ctx.fillStyle = cssVar("--teal");
           ctx.fillRect(xb + 1, botT + botH - 2, bw * 0.26, 2);
           ctx.fillStyle = cssVar("--muted");
-          ctx.fillText(String(b), xb - 4, botT + botH + 13);
+          ctx.fillText(String(b), xb, botT + botH + 16);
         }
+        ctx.textAlign = "left";
       }
 
       // 4x4 orthogonal dimer geometry
-      const lat = setupCanvas("cv-ss-lat", 300);
+      const lat = setupCanvas("cv-ss-lat", 336);
       if (lat) {
         const { ctx, w, h } = lat;
         const pad = 44;
@@ -1640,10 +1672,10 @@
       }
       const yPeak = Math.max(1e-9, ...ysTot);
 
-      const s = setupCanvas("cv-nmr-spec", 320);
+      const s = setupCanvas("cv-nmr-spec", 340);
       if (s) {
         const { ctx, w, h } = s;
-        const pad = { l: 54, r: 20, t: 22, b: 40 };
+        const pad = { l: 62, r: 26, t: 24, b: 48 };
         const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
         const xOf = fv => pad.l + ((fv - fMin) / (fMax - fMin)) * pw;
         const yOf = yv => pad.t + (1.0 - (yv / (1.10 * yPeak))) * ph;
@@ -1684,17 +1716,22 @@
           ctx.beginPath(); ctx.moveTo(xOf(nuBare), pad.t); ctx.lineTo(xOf(nuBare), pad.t + ph); ctx.stroke();
           ctx.setLineDash([]);
           ctx.fillStyle = cssVar("--amber");
-          ctx.font = "11px ui-monospace, monospace";
-          ctx.fillText(`ν₀(K=0) = ${nuBare.toFixed(2)} MHz`, Math.min(w - 155, xOf(nuBare) + 5), pad.t + 14);
+          ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.textAlign = "left";
+          ctx.fillText(`ν₀(K=0) = ${nuBare.toFixed(2)} MHz`, Math.min(w - 190, xOf(nuBare) + 6), pad.t + 16);
         }
 
         ctx.fillStyle = cssVar("--muted");
-        ctx.font = "11.5px ui-monospace, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (let k = 0; k <= 5; k++) {
           const fv = fMin + (k / 5) * (fMax - fMin);
-          ctx.fillText(fv.toFixed(2), xOf(fv) - 16, h - 16);
+          ctx.fillText(fv.toFixed(2), xOf(fv), h - 24);
         }
-        ctx.fillText("NMR Frequency ν (MHz)", pad.l + pw * 0.40, h - 3);
+        ctx.fillStyle = cssVar("--fg");
+        ctx.font = "600 13.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText("NMR Frequency ν (MHz)", pad.l + pw * 0.5, h - 6);
+        ctx.textAlign = "left";
       }
     }
 

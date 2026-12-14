@@ -123,26 +123,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 14px;
     }
     .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; }
-    .kpi .k { font-size: 11.2px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
-    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+    .kpi .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15.5px; font-weight: 700; margin-top: 2px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
     @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-    .card h3 { margin: 0 0 4px; font-size: 14.2px; color: var(--accent); }
-    .card p { margin: 0 0 10px; font-size: 12.2px; color: var(--muted); }
+    .card h3 { margin: 0 0 4px; font-size: 15px; color: var(--accent); }
+    .card p { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
     .method {
-      margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted);
+      margin: 8px 0 0; padding: 7px 9px; font-size: 12.4px; line-height: 1.5; color: var(--muted);
       border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0;
     }
     .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
     .method b:not(:first-child) { margin-left: 8px; }
-    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12.6px; }
     .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
     .mtable th { color: var(--fg); font-weight: 600; background: var(--card-2); }
-    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
-    canvas { width: 100%; height: 320px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
-    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
-    .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.6px; }
+    canvas { width: 100%; height: 340px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+    .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
   </style>
   <script>
     (function() {
@@ -385,28 +385,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.strokeStyle = grid;
       ctx.lineWidth = 1;
       ctx.fillStyle = muted;
-      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
       for (let i = 0; i <= 4; i++) {
         const y = pad.t + (h - pad.t - pad.b) * (i / 4);
         ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
         const val = ymax - (ymax - ymin) * (i / 4);
         ctx.textAlign = "right";
         const txt = (Math.abs(val) >= 10) ? val.toFixed(1) : ((Math.abs(val) < 1e-2 && val !== 0) ? val.toExponential(1) : val.toFixed(3));
-        ctx.fillText(txt, pad.l - 6, y + 3);
+        ctx.fillText(txt, pad.l - 8, y + 4.5);
       }
       for (let i = 0; i <= 4; i++) {
         const x = pad.l + (w - pad.l - pad.r) * (i / 4);
         ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
         const val = xmin + (xmax - xmin) * (i / 4);
         ctx.textAlign = "center";
-        ctx.fillText(Math.abs(xmax - xmin) >= 80 ? val.toFixed(0) : val.toFixed(2), x, h - pad.b + 15);
+        ctx.fillText(Math.abs(xmax - xmin) >= 80 ? val.toFixed(0) : val.toFixed(2), x, h - pad.b + 19);
       }
       ctx.fillStyle = fg;
-      ctx.font = "600 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(xlabel, pad.l + (w - pad.l - pad.r) / 2, h - 5);
+      ctx.fillText(xlabel, pad.l + (w - pad.l - pad.r) / 2, h - 7);
       ctx.save();
-      ctx.translate(13, pad.t + (h - pad.t - pad.b) / 2);
+      ctx.translate(16, pad.t + (h - pad.t - pad.b) / 2);
       ctx.rotate(-Math.PI / 2);
       ctx.fillText(ylabel, 0, 0);
       ctx.restore();
@@ -460,7 +460,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Left canvas: square 2D BZ [-1, 1] x [-1, 1]
       const c1 = setupCanvas("cv-sc-fs");
-      const pad1 = { l: 58, r: 20, t: 16, b: 34 };
+      const pad1 = { l: 76, r: 24, t: 20, b: 46 };
       drawAxes(c1.ctx, c1.w, c1.h, pad1, -1.0, 1.0, -1.0, 1.0, "k_x / π", "k_y / π");
       // Draw nodal diagonals |kx| = |ky|
       const xL = pad1.l, xR = c1.w - pad1.r, yT = pad1.t, yB = c1.h - pad1.b;
@@ -482,7 +482,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Right canvas: bilayer t_perp/t crossover scan
       const c2 = setupCanvas("cv-sc-cross");
-      const pad2 = { l: 58, r: 16, t: 16, b: 34 };
+      const pad2 = { l: 76, r: 22, t: 20, b: 46 };
       const tp = CS.t_perp_over_t;
       const ymax2 = Math.max(...CS.rpa_lambda_B1g, ...CS.rpa_lambda_A1g, ...CS.eliashberg_leading, ...CS.flex_leading) * 1.16;
       drawAxes(c2.ctx, c2.w, c2.h, pad2, tp[0], tp[tp.length - 1], 0, ymax2, "Interlayer Hopping Ratio t_⊥ / t", "Linearized Pairing Eigenvalue λ");
@@ -509,7 +509,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Left canvas: (T1T)^-1 vs T
       const c1 = setupCanvas("cv-nmr-t1t");
-      const pad1 = { l: 58, r: 16, t: 16, b: 34 };
+      const pad1 = { l: 76, r: 22, t: 20, b: 46 };
       const oScaled = R.O_inv_T1T.map((v) => 5.0 * v);
       const ymax1 = Math.max(...R.M_inv_T1T, ...oScaled, ...R0.M_inv_T1T) * 1.14;
       drawAxes(c1.ctx, c1.w, c1.h, pad1, ts[0], ts[ts.length - 1], 0, ymax1, "Temperature T (K)", "(T₁T)⁻¹ [s⁻¹K⁻¹]");
@@ -519,7 +519,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Right canvas: Korringa ratio OR Knight shift
       const c2 = setupCanvas("cv-nmr-right");
-      const pad2 = { l: 58, r: 16, t: 16, b: 34 };
+      const pad2 = { l: 76, r: 22, t: 20, b: 46 };
       if (rMode === "korringa") {
         document.getElementById("title-nmr-right").textContent = "Korringa enhancement ratio K(T) = (T₁T K_s²)⁻¹ S₀";
         document.getElementById("desc-nmr-right").innerHTML = "A Korringa ratio <code>K ≫ 1</code> signals antiferromagnetic fluctuations at finite wavevector <code>Q ≠ 0</code> (which boost <code>(T₁T)⁻¹</code> without boosting <code>K_spin</code>). Because the bridging oxygen filters out <code>Q = (π, π)</code>, its Korringa ratio stays near unity while the metal site rises sharply.";
@@ -564,7 +564,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Left canvas: A_loc(w)
       const c1 = setupCanvas("cv-dmft-spec");
-      const pad1 = { l: 58, r: 16, t: 16, b: 34 };
+      const pad1 = { l: 76, r: 22, t: 20, b: 46 };
       const ws = T3.omegas_meV;
       const sWeak = ED.spectra_by_u["0.4"].a_loc_per_meV;
       const sMott = ED.spectra_by_u["3.4"].a_loc_per_meV;
@@ -577,7 +577,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Right canvas: ED-DMFT vs Bilayer-Rung CDMFT across U/D
       const c2 = setupCanvas("cv-dmft-right");
-      const pad2 = { l: 58, r: 16, t: 16, b: 34 };
+      const pad2 = { l: 76, r: 22, t: 20, b: 46 };
       const uds = T3.u_over_d_grid;
       if (mMode === "z_docc") {
         document.getElementById("title-dmft-right").textContent = "Quasiparticle weight Z & scaled double occupancy 4·⟨n_↑n_↓⟩ vs U / D";

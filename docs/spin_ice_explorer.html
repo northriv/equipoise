@@ -121,24 +121,24 @@
       display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 14px;
     }
     .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; }
-    .kpi .k { font-size: 11.2px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
-    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+    .kpi .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15.5px; font-weight: 700; margin-top: 2px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
     @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-    .card h3 { margin: 0 0 4px; font-size: 14.2px; color: var(--accent); }
-    .card p { margin: 0 0 10px; font-size: 12.2px; color: var(--muted); }
-    canvas { width: 100%; height: 310px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+    .card h3 { margin: 0 0 4px; font-size: 14.5px; color: var(--accent); }
+    .card p { margin: 0 0 10px; font-size: 12.6px; color: var(--muted); }
+    canvas { width: 100%; height: 335px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 12.2px; margin-top: 6px; }
     th, td {
       padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     th:first-child, td:first-child { text-align: left; }
     th { color: var(--accent); font-family: inherit; background: var(--card-2); }
-    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 13px; color: var(--muted); }
     .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
-      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 12.4px; line-height: 1.52; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
     .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
     .method b:not(:first-child) { margin-left: 8px; }
     .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -476,7 +476,7 @@
         const { ctx, w, h } = prepCanvas("cv-lswt-ins");
         ctx.fillStyle = "#0b1022";
         ctx.fillRect(0, 0, w, h);
-        const padL = 46, padR = 16, padT = 16, padB = 32;
+        const padL = 58, padR = 20, padT = 18, padB = 38;
         const pw = w - padL - padR, ph = h - padT - padB;
         const nq = m.ins.length, nw = m.omega_grid.length;
         let maxI = 1e-9;
@@ -507,20 +507,23 @@
         }
         ctx.setLineDash([]);
         ctx.fillStyle = tc.fg;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const [idx, lbl] of m.ticks) {
           const x = padL + (idx / (nq - 1)) * pw;
           ctx.strokeStyle = "rgba(255,255,255,0.28)";
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.fg;
-          ctx.fillText(lbl, x - 4, padT + ph + 16);
+          ctx.fillText(lbl, x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (let s = 0; s <= 4; s++) {
           const wv = (wMax * s) / 4;
           const y = padT + ph - (s / 4) * ph;
           ctx.fillStyle = tc.muted;
-          ctx.fillText(wv.toFixed(1), 6, y + 4);
+          ctx.fillText(wv.toFixed(1), padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
       }
 
       // 2. Clean band dispersion plot
@@ -528,25 +531,28 @@
         const { ctx, w, h } = prepCanvas("cv-lswt-bands");
         ctx.fillStyle = tc.bg;
         ctx.fillRect(0, 0, w, h);
-        const padL = 46, padR = 16, padT = 16, padB = 32;
+        const padL = 62, padR = 20, padT = 18, padB = 38;
         const pw = w - padL - padR, ph = h - padT - padB;
         const nq = m.bands.length, nw = m.omega_grid.length;
         const wMax = m.omega_grid[nw - 1];
         ctx.strokeStyle = tc.grid;
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
         for (let s = 0; s <= 4; s++) {
           const y = padT + ph - (s / 4) * ph;
           ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.font = "11px ui-monospace, monospace";
-          ctx.fillText(((wMax * s) / 4).toFixed(2), 5, y + 4);
+          ctx.fillText(((wMax * s) / 4).toFixed(2), padL - 7, y + 4);
         }
+        ctx.textAlign = "center";
         for (const [idx, lbl] of m.ticks) {
           const x = padL + (idx / (nq - 1)) * pw;
           ctx.strokeStyle = tc.grid;
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.fg;
-          ctx.fillText(lbl, x - 4, padT + ph + 16);
+          ctx.fillText(lbl, x, padT + ph + 20);
         }
+        ctx.textAlign = "left";
         const colors = [tc.blue, tc.teal, tc.amber, tc.rose];
         const nb = m.bands[0].length;
         for (let b = 0; b < nb; b++) {
@@ -573,7 +579,7 @@
       const { ctx, w, h } = prepCanvas("cv-obd");
       ctx.fillStyle = tc.bg;
       ctx.fillRect(0, 0, w, h);
-      const padL = 58, padR = 18, padT = 18, padB = 34;
+      const padL = 68, padR = 22, padT = 20, padB = 40;
       const pw = w - padL - padR, ph = h - padT - padB;
       const pts = obd.scan;
       const eMin = -0.67, eMax = -0.48;
@@ -581,19 +587,22 @@
       const mapY = (ev) => padT + ph - ((ev - eMin) / (eMax - eMin)) * ph;
 
       ctx.strokeStyle = tc.grid;
-      ctx.font = "11px ui-monospace, monospace";
+      ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "right";
       for (let s = 0; s <= 4; s++) {
         const ev = eMin + ((eMax - eMin) * s) / 4;
         const y = mapY(ev);
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
         ctx.fillStyle = tc.muted;
-        ctx.fillText(ev.toFixed(3), 6, y + 4);
+        ctx.fillText(ev.toFixed(3), padL - 7, y + 4);
       }
+      ctx.textAlign = "center";
       for (const p of pts) {
         const x = mapX(p.tilt_psi_deg);
         ctx.fillStyle = tc.muted;
-        ctx.fillText(p.tilt_psi_deg.toFixed(0) + "°", x - 8, padT + ph + 16);
+        ctx.fillText(p.tilt_psi_deg.toFixed(0) + "°", x, padT + ph + 20);
       }
+      ctx.textAlign = "left";
 
       // Classical flat line
       ctx.strokeStyle = tc.muted;
@@ -674,19 +683,21 @@
         const { ctx, w, h } = prepCanvas("cv-ice-ent");
         ctx.fillStyle = tc.bg;
         ctx.fillRect(0, 0, w, h);
-        const padL = 48, padR = 16, padT = 16, padB = 32;
+        const padL = 64, padR = 20, padT = 18, padB = 38;
         const pw = w - padL - padR, ph = h - padT - padB;
         const mapX = (tv) => padL + ((Math.log10(tv) - logMin) / (logMax - logMin)) * pw;
         const mapY = (sv) => padT + ph - (sv / 0.75) * ph;
 
         ctx.strokeStyle = tc.grid;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const tv of [0.2, 0.5, 1, 2, 5, 10, 30, 60]) {
           const x = mapX(tv);
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(tv + "K", x - 10, padT + ph + 16);
+          ctx.fillText(tv + "K", x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (const sv of [0.0, 0.2027, 0.4, 0.6931]) {
           const y = mapY(sv);
           ctx.strokeStyle = Math.abs(sv - 0.2027) < 0.01 ? tc.amber : tc.grid;
@@ -694,8 +705,9 @@
           ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
           ctx.setLineDash([]);
           ctx.fillStyle = Math.abs(sv - 0.2027) < 0.01 ? tc.amber : tc.muted;
-          ctx.fillText(sv.toFixed(3), 4, y + 4);
+          ctx.fillText(sv.toFixed(3), padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
 
         if (refS) {
           ctx.strokeStyle = tc.rose;
@@ -725,27 +737,30 @@
         const { ctx, w, h } = prepCanvas("cv-ice-cv");
         ctx.fillStyle = tc.bg;
         ctx.fillRect(0, 0, w, h);
-        const padL = 48, padR = 16, padT = 16, padB = 32;
+        const padL = 62, padR = 20, padT = 18, padB = 38;
         const pw = w - padL - padR, ph = h - padT - padB;
         const mapX = (tv) => padL + ((Math.log10(tv) - logMin) / (logMax - logMin)) * pw;
         const cMax = Math.max(0.45, ...cur.Cv) * 1.08;
         const mapY = (cv) => padT + ph - (cv / cMax) * ph;
 
         ctx.strokeStyle = tc.grid;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const tv of [0.2, 0.5, 1, 2, 5, 10, 30, 60]) {
           const x = mapX(tv);
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(tv + "K", x - 10, padT + ph + 16);
+          ctx.fillText(tv + "K", x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (let s = 0; s <= 4; s++) {
           const cv = (cMax * s) / 4;
           const y = mapY(cv);
           ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(cv.toFixed(2), 6, y + 4);
+          ctx.fillText(cv.toFixed(2), padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
 
         if (refCv) {
           ctx.strokeStyle = tc.rose;
@@ -792,7 +807,7 @@
         const { ctx, w, h } = prepCanvas("cv-pinch");
         ctx.fillStyle = "#0b1022";
         ctx.fillRect(0, 0, w, h);
-        const padL = 46, padR = 16, padT = 16, padB = 34;
+        const padL = 56, padR = 32, padT = 18, padB = 40;
         const pw = w - padL - padR, ph = h - padT - padB;
         const nh = pk.h_rlu.length, nl = pk.l_rlu.length;
         let maxV = 1e-9;
@@ -805,16 +820,19 @@
           }
         }
         ctx.fillStyle = tc.fg;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const hv of [-2, -1, 0, 1, 2]) {
           const x = padL + ((hv - pk.h_rlu[0]) / (pk.h_rlu[nh - 1] - pk.h_rlu[0])) * pw;
-          ctx.fillText(`(${hv},${hv},l)`, x - 18, padT + ph + 18);
+          ctx.fillText(`(${hv},${hv},l)`, x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (const lv of [-2, -1, 0, 1, 2]) {
           const y = padT + ph - ((lv - pk.l_rlu[0]) / (pk.l_rlu[nl - 1] - pk.l_rlu[0])) * ph;
           ctx.fillStyle = tc.muted;
-          ctx.fillText("l=" + lv, 6, y + 4);
+          ctx.fillText("l=" + lv, padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
       }
 
       // 2. [111] Kagome-Ice Magnetization Plateau Curve
@@ -822,20 +840,22 @@
         const { ctx, w, h } = prepCanvas("cv-kagome-ice");
         ctx.fillStyle = tc.bg;
         ctx.fillRect(0, 0, w, h);
-        const padL = 48, padR = 16, padT = 16, padB = 34;
+        const padL = 62, padR = 24, padT = 18, padB = 40;
         const pw = w - padL - padR, ph = h - padT - padB;
         const bMax = 2.0, mMax = 5.4;
         const mapX = (bv) => padL + (bv / bMax) * pw;
         const mapY = (mv) => padT + ph - (mv / mMax) * ph;
 
         ctx.strokeStyle = tc.grid;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const bv of [0, 0.5, 1.0, 1.5, 2.0]) {
           const x = mapX(bv);
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(bv.toFixed(1) + " T", x - 12, padT + ph + 18);
+          ctx.fillText(bv.toFixed(1) + " T", x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (const mv of [0, 1.67, 3.3333, 5.0]) {
           const y = mapY(mv);
           const isPlat = Math.abs(mv - 3.3333) < 0.05 || Math.abs(mv - 5.0) < 0.05;
@@ -844,8 +864,9 @@
           ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
           ctx.setLineDash([]);
           ctx.fillStyle = isPlat ? tc.amber : tc.muted;
-          ctx.fillText(mv.toFixed(2), 6, y + 4);
+          ctx.fillText(mv.toFixed(2), padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
 
         const drawCurve = (pts, col) => {
           ctx.strokeStyle = col;
@@ -880,7 +901,7 @@
       const { ctx, w, h } = prepCanvas(canvasId);
       ctx.fillStyle = tc.bg;
       ctx.fillRect(0, 0, w, h);
-      const padL = 48, padR = 16, padT = 22, padB = 34;
+      const padL = 62, padR = 32, padT = 28, padB = 40;
       const pw = w - padL - padR, ph = h - padT - padB;
       const xMin = opts.xMin !== undefined ? opts.xMin : xGrid[0];
       const xMax = opts.xMax !== undefined ? opts.xMax : xGrid[xGrid.length - 1];
@@ -895,25 +916,28 @@
       const mapY = (yv) => padT + ph - (Math.max(0, yv) / yMax) * ph;
 
       ctx.strokeStyle = tc.grid;
-      ctx.font = "11px ui-monospace, monospace";
+      ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
       const nTicksX = 5;
+      ctx.textAlign = "center";
       for (let k = 0; k <= nTicksX; k++) {
         const xv = xMin + ((xMax - xMin) * k) / nTicksX;
         const x = mapX(xv);
         ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
         ctx.fillStyle = tc.muted;
-        ctx.fillText(xv.toFixed(1) + " MHz", x - 20, padT + ph + 18);
+        ctx.fillText(xv.toFixed(1) + " MHz", x, padT + ph + 20);
         if (opts.gamma) {
-          ctx.fillText((xv / opts.gamma).toFixed(2) + "T", x - 14, padT - 6);
+          ctx.fillText((xv / opts.gamma).toFixed(2) + "T", x, padT - 8);
         }
       }
+      ctx.textAlign = "right";
       for (let k = 0; k <= 4; k++) {
         const yv = (yMax * k) / 4;
         const y = mapY(yv);
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
         ctx.fillStyle = tc.muted;
-        ctx.fillText(yv.toFixed(2), 4, y + 4);
+        ctx.fillText(yv.toFixed(2), padL - 7, y + 4);
       }
+      ctx.textAlign = "left";
 
       if (opts.vLines) {
         for (const vl of opts.vLines) {
@@ -1054,7 +1078,7 @@
         const { ctx, w, h } = prepCanvas("cv-o17-relax");
         ctx.fillStyle = tc.bg;
         ctx.fillRect(0, 0, w, h);
-        const padL = 48, padR = 16, padT = 16, padB = 32;
+        const padL = 58, padR = 20, padT = 18, padB = 38;
         const pw = w - padL - padR, ph = h - padT - padB;
         const lMin = Math.log10(0.32), lMax = Math.log10(75.0);
         const yMax = 185.0;
@@ -1062,19 +1086,22 @@
         const mapY = (yv) => padT + ph - (Math.min(yMax, Math.max(0, yv)) / yMax) * ph;
 
         ctx.strokeStyle = tc.grid;
-        ctx.font = "11px ui-monospace, monospace";
+        ctx.font = "12.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
         for (const tv of [0.35, 0.7, 1.5, 3, 7, 15, 35, 70]) {
           const x = mapX(tv);
           ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(tv + "K", x - 12, padT + ph + 16);
+          ctx.fillText(tv + "K", x, padT + ph + 20);
         }
+        ctx.textAlign = "right";
         for (const yv of [0, 50, 100, 150]) {
           const y = mapY(yv);
           ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
           ctx.fillStyle = tc.muted;
-          ctx.fillText(yv.toString(), 8, y + 4);
+          ctx.fillText(yv.toString(), padL - 7, y + 4);
         }
+        ctx.textAlign = "left";
 
         // 1. 48f O(2) 20 * log10(1 + 1/T1 [s^-1]) across 0.35 -> 70 K
         const rel = d.relaxation;

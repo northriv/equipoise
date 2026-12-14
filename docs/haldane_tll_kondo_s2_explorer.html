@@ -250,14 +250,14 @@ function getSeries() {
 
 function draw() {
   const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(300, canvas.clientWidth), h = 360;
+  const w = Math.max(300, canvas.clientWidth), h = 380;
   canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   const p = pal();
   const cfg = getSeries();
-  const padL = 62, padR = 20, padT = 18, padB = 38;
+  const padL = 78, padR = 24, padT = 22, padB = 48;
   const pw = w - padL - padR, ph = h - padT - padB;
 
   const allX = cfg.series.flatMap(sr => sr.xs);
@@ -270,13 +270,13 @@ function draw() {
   const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
 
   ctx.strokeStyle = p.grid; ctx.lineWidth = 1;
-  ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.fillStyle = p.muted;
   for (let g = 0; g <= 5; g++) {
     const yv = y0 + (g / 5) * (y1 - y0);
     const yy = mapY(yv);
     ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
-    ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 7, yy + 3.5);
+    ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 8, yy + 4.5);
   }
   if (y0 < 0 && y1 > 0) {
     ctx.strokeStyle = p.muted; ctx.setLineDash([3, 3]);
@@ -287,9 +287,19 @@ function draw() {
   for (let k = 0; k <= nTicks; k++) {
     const xv = xMin + (k / nTicks) * (xMax - xMin);
     ctx.textAlign = "center";
-    ctx.fillText(curView === 4 ? xv.toFixed(2) : (Number.isInteger(xv) ? String(xv) : xv.toFixed(1)), mapX(xv), padT + ph + 16);
+    ctx.fillText(curView === 4 ? xv.toFixed(2) : (Number.isInteger(xv) ? String(xv) : xv.toFixed(1)), mapX(xv), padT + ph + 20);
   }
-  ctx.fillText(cfg.xLabel, padL + pw / 2, padT + ph + 33);
+  ctx.fillStyle = p.fg;
+  ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(cfg.xLabel, padL + pw / 2, padT + ph + 41);
+  if (cfg.yLabel) {
+    ctx.save();
+    ctx.translate(16, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(cfg.yLabel, 0, 0);
+    ctx.restore();
+  }
 
   cfg.series.forEach(sr => {
     ctx.strokeStyle = sr.col; ctx.lineWidth = 2.2; ctx.setLineDash(sr.dash || []);

@@ -121,23 +121,23 @@
       display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 14px;
     }
     .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; }
-    .kpi .k { font-size: 11.2px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
-    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14.5px; font-weight: 700; margin-top: 2px; }
+    .kpi .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15.5px; font-weight: 700; margin-top: 2px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
     @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-    .card h3 { margin: 0 0 4px; font-size: 14.2px; color: var(--accent); }
-    .card p { margin: 0 0 10px; font-size: 12.2px; color: var(--muted); }
-    canvas { width: 100%; height: 315px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
-    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 11.8px; color: var(--muted); }
-    .sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
-      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 11.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
+    .card h3 { margin: 0 0 4px; font-size: 15px; color: var(--accent); }
+    .card p { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+    canvas { width: 100%; height: 340px; display: block; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+    .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }
+      .method { margin: 8px 0 0; padding: 7px 9px; font-size: 12.4px; line-height: 1.5; color: var(--muted); border-left: 3px solid var(--accent); background: var(--card-2); border-radius: 0 6px 6px 0; }
     .method b { color: var(--fg); font-weight: 600; margin-right: 3px; }
     .method b:not(:first-child) { margin-left: 8px; }
-    .mtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mtable { width: 100%; border-collapse: collapse; font-size: 12.6px; }
     .mtable th, .mtable td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
     .mtable th { color: var(--fg); font-weight: 600; }
-    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.2px; }
+    .mtable td { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.6px; }
   </style>
   <script>
     (function() {
@@ -408,21 +408,21 @@
       const fg = cssVar("--fg"), muted = cssVar("--muted"), grid = cssVar("--grid");
       ctx.strokeStyle = grid; ctx.lineWidth = 1;
       const nx = 5, ny = 4;
-      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = muted;
       for (let i = 0; i <= nx; i++) {
         const x = pad.l + (i / nx) * (w - pad.l - pad.r);
         ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
         const val = xmin + (i / nx) * (xmax - xmin);
         ctx.textAlign = "center";
-        ctx.fillText(Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(2), x, h - pad.b + 14);
+        ctx.fillText(Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(2), x, h - pad.b + 19);
       }
       for (let j = 0; j <= ny; j++) {
         const y = h - pad.b - (j / ny) * (h - pad.t - pad.b);
         ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
         const val = ymin + (j / ny) * (ymax - ymin);
         ctx.textAlign = "right";
-        ctx.fillText(Math.abs(val) < 0.01 && val !== 0 ? val.toExponential(1) : val.toFixed(2), pad.l - 6, y + 4);
+        ctx.fillText(Math.abs(val) < 0.01 && val !== 0 ? val.toExponential(1) : val.toFixed(2), pad.l - 8, y + 4.5);
       }
       if (ymin < 0 && ymax > 0) {
         const y0 = pad.t + ((ymax - 0) / (ymax - ymin)) * (h - pad.t - pad.b);
@@ -431,11 +431,11 @@
         ctx.setLineDash([]);
       }
       ctx.fillStyle = fg;
-      ctx.font = "600 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(xlabel, pad.l + 0.5 * (w - pad.l - pad.r), h - 4);
+      ctx.fillText(xlabel, pad.l + 0.5 * (w - pad.l - pad.r), h - 7);
       ctx.save();
-      ctx.translate(13, pad.t + 0.5 * (h - pad.t - pad.b));
+      ctx.translate(16, pad.t + 0.5 * (h - pad.t - pad.b));
       ctx.rotate(-Math.PI / 2);
       ctx.fillText(ylabel, 0, 0);
       ctx.restore();
@@ -503,7 +503,7 @@
 
       // Left canvas: semi-circular random-singlet arch diagram on L = 64
       const c1 = setupCanvas("cv-sdrg-arches");
-      const pad1 = { l: 26, r: 22, t: 22, b: 36 };
+      const pad1 = { l: 26, r: 22, t: 22, b: 42 };
       const L = S.L_arch;
       const maxG = Math.max(1e-6, ...S.arches64.map(a => a.gamma));
       const yBase = c1.h - pad1.b;
@@ -536,13 +536,13 @@
         const xs = pad1.l + (s / (L - 1)) * usableW;
         c1.ctx.beginPath(); c1.ctx.arc(xs, yBase, 2.1, 0, 2 * Math.PI); c1.ctx.fill();
       }
-      c1.ctx.font = "600 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      c1.ctx.font = "600 13.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       c1.ctx.textAlign = "center";
-      c1.ctx.fillText("1D Chain Site Index i ∈ [0, 63] (32 Non-Crossing Nested Random-Singlet Arches)", pad1.l + 0.5 * usableW, c1.h - 6);
+      c1.ctx.fillText("1D Chain Site Index i ∈ [0, 63] (32 Non-Crossing Nested Random-Singlet Arches)", pad1.l + 0.5 * usableW, c1.h - 8);
 
       // Right canvas: IRFP tunneling or P(r)
       const c2 = setupCanvas("cv-sdrg-right");
-      const pad2 = { l: 56, r: 18, t: 16, b: 34 };
+      const pad2 = { l: 76, r: 22, t: 20, b: 46 };
       if (modeR === "tunneling") {
         document.getElementById("title-sdrg-right").textContent = "Energy scale of a singlet versus its length (400-site chain)";
         document.getElementById("desc-sdrg-right").innerHTML = "In a clean chain the energy of an excitation of length <code>r</code> falls as <code>1/r</code>. With random bonds it falls much faster, <code>ln(Ω₀/Ω) ∝ √r</code> (Fisher's infinite-randomness fixed point). Dots: the 200 singlets of one chain. Teal: binned mean, linear in <code>√r</code>.";
@@ -581,7 +581,7 @@
         <div class="kpi"><div class="k">High-T Entropy S(38 K)</div><div class="v">${Th.ed_dis_s[ts.length - 1].toFixed(3)} J/(mol·K)</div></div>
       `;
 
-      const pad = { l: 58, r: 16, t: 16, b: 34 };
+      const pad = { l: 76, r: 22, t: 20, b: 46 };
       const c1 = setupCanvas("cv-th-left");
       const yEd = modeL === "chi" ? Th.ed_dis_chi : Th.ed_dis_chi.map((v, i) => v * ts[i]);
       const ySd = modeL === "chi" ? Th.sdrg_chi : Th.sdrg_chi.map((v, i) => v * ts[i]);
@@ -624,7 +624,7 @@
         <div class="kpi"><div class="k">Sum-Rule Residual |⟨K⟩−K_bulk|</div><div class="v">${C.k_m1_sum_residual.toExponential(2)} %</div></div>
       `;
 
-      const pad = { l: 58, r: 16, t: 16, b: 34 };
+      const pad = { l: 76, r: 22, t: 20, b: 46 };
       const c1 = setupCanvas("cv-nmr-spec");
       const ks = C.shifts_pct;
       const sp = C.spectra[tIdx];
@@ -686,7 +686,7 @@
         <div class="kpi"><div class="k">Stretched Fit RMS Residual</div><div class="v">${Rec.rms_res.toExponential(2)}</div></div>
       `;
 
-      const pad = { l: 58, r: 16, t: 16, b: 34 };
+      const pad = { l: 76, r: 22, t: 20, b: 46 };
       const c1 = setupCanvas("cv-t1-rec");
       if (plotMode === "recovery") {
         document.getElementById("title-t1-left").textContent = "Recovery of the nuclear magnetization R(t)";

@@ -2780,7 +2780,7 @@ def render_kondo_doniach_pam_html(
   }}
   canvas {{
     width: 100%;
-    height: 310px;
+    height: 340px;
     display: block;
     background: #0d1326;
     border: 1px solid #202c4d;
@@ -3020,7 +3020,7 @@ function drawAxes(ctx, w, h, pad, xMin, xMax, yMin, yMax, xLabel, yLabel) {{
   const ph = h - pad.t - pad.b;
   ctx.strokeStyle = '#253358';
   ctx.lineWidth = 1;
-  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.fillStyle = '#93a5cf';
 
   for (let i = 0; i <= 4; i++) {{
@@ -3028,14 +3028,14 @@ function drawAxes(ctx, w, h, pad, xMin, xMax, yMin, yMax, xLabel, yLabel) {{
     const py = pad.t + ph * (1 - i / 4);
     ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(pad.l + pw, py); ctx.stroke();
     ctx.textAlign = 'right';
-    ctx.fillText(yv.toFixed(2), pad.l - 6, py + 4);
+    ctx.fillText(yv.toFixed(2), pad.l - 8, py + 4.5);
   }}
   for (let i = 0; i <= 4; i++) {{
     const xv = xMin + (xMax - xMin) * (i / 4);
     const px = pad.l + pw * (i / 4);
     ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
     ctx.textAlign = 'center';
-    ctx.fillText(xv.toFixed(2), px, pad.t + ph + 16);
+    ctx.fillText(xv.toFixed(2), px, pad.t + ph + 19);
   }}
   if (yMin < 0 && yMax > 0) {{
     const zy = pad.t + ph * (1 - (0 - yMin) / (yMax - yMin));
@@ -3045,10 +3045,11 @@ function drawAxes(ctx, w, h, pad, xMin, xMax, yMin, yMax, xLabel, yLabel) {{
     ctx.setLineDash([]);
   }}
   ctx.fillStyle = '#cbd5f5';
+  ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
   ctx.textAlign = 'center';
-  ctx.fillText(xLabel, pad.l + pw / 2, h - 5);
+  ctx.fillText(xLabel, pad.l + pw / 2, h - 7);
   ctx.save();
-  ctx.translate(13, pad.t + ph / 2);
+  ctx.translate(16, pad.t + ph / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.fillText(yLabel, 0, 0);
   ctx.restore();
@@ -3104,7 +3105,7 @@ function renderDoniach() {{
   const yMin = Math.min(-0.05, ...allVals);
 
   const c1 = setupCanvas('cv-doniach-corr');
-  const pad = {{ l: 52, r: 18, t: 16, b: 36 }};
+  const pad = {{ l: 74, r: 22, t: 20, b: 46 }};
   const m1 = drawAxes(c1.ctx, c1.w, c1.h, pad, Math.min(...xs), Math.max(...xs), yMin, yMax, xAxisName, 'Magnitude / Gap');
   plotLine(c1.ctx, m1, xs, kondoMag, '#5eead4');
   plotLine(c1.ctx, m1, xs, rkkyMag, '#fb7185');
@@ -3154,7 +3155,7 @@ function renderDoped() {{
   const yMax = Math.max(2.2, ...s2Vals, ...sq0Vals, ...s2Jh) * 1.1;
 
   const c1 = setupCanvas('cv-doped-s2');
-  const pad = {{ l: 52, r: 18, t: 16, b: 36 }};
+  const pad = {{ l: 74, r: 22, t: 20, b: 46 }};
   const m1 = drawAxes(c1.ctx, c1.w, c1.h, pad, Math.min(...xs), Math.max(...xs), -0.05, yMax, 'J_K / t', '<S_tot^2> & S_ff(0)');
   plotLine(c1.ctx, m1, xs, s2Vals, '#5eead4', 2.4, true);
   plotLine(c1.ctx, m1, xs, sq0Vals, '#60a5fa', 2.0, true);
@@ -3198,7 +3199,7 @@ function renderPAM() {{
   const af = cur.spectral_A_f;
   const yMax = Math.max(0.5, ...ac, ...af) * 1.08;
   const c1 = setupCanvas('cv-pam-spec');
-  const pad = {{ l: 52, r: 18, t: 16, b: 36 }};
+  const pad = {{ l: 74, r: 22, t: 20, b: 46 }};
   const m1 = drawAxes(c1.ctx, c1.w, c1.h, pad, om[0], om[om.length - 1], 0.0, yMax, 'Frequency omega / t', 'A_c(omega), A_f(omega)');
   plotLine(c1.ctx, m1, om, ac, '#60a5fa', 2.1, false);
   plotLine(c1.ctx, m1, om, af, '#fb7185', 2.1, false);
@@ -3250,7 +3251,7 @@ function renderCAMPS() {{
   const bonds = entC.map((_, i) => i + 1);
   const yMax = Math.max(0.75, ...entC, ...entM) * 1.12;
   const c1 = setupCanvas('cv-camps-ent');
-  const pad = {{ l: 52, r: 18, t: 16, b: 36 }};
+  const pad = {{ l: 74, r: 22, t: 20, b: 46 }};
   const m1 = drawAxes(c1.ctx, c1.w, c1.h, pad, 1, Math.max(2, bonds.length), 0.0, yMax, 'Hybrid bond index k (FF=3i+1, FS=3i+2, SF=3i+3)', 'Bond S_EE(k)');
   plotLine(c1.ctx, m1, bonds, entM, '#fb7185', 2.2, true);
   plotLine(c1.ctx, m1, bonds, entC, '#5eead4', 2.4, true);

@@ -2162,7 +2162,7 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
   .card p { margin: 0 0 10px; font-size: 0.83rem; color: var(--muted); }
   canvas {
     width: 100%;
-    height: 300px;
+    height: 335px;
     display: block;
     background: #0d1428;
     border: 1px solid #1e2a4a;
@@ -2432,7 +2432,7 @@ function drawLineChart(id, xs, series, xLabel, highlightIdx) {
   const s = setupCanvas(id);
   if (!s || !xs || xs.length === 0) return;
   const { ctx, w, h } = s;
-  const pad = { l: 60, r: 20, t: 30, b: 42 };
+  const pad = { l: 74, r: 22, t: 34, b: 48 };
   const pw = w - pad.l - pad.r;
   const ph = h - pad.t - pad.b;
 
@@ -2466,9 +2466,9 @@ function drawLineChart(id, xs, series, xLabel, highlightIdx) {
     ctx.lineTo(w - pad.r, py);
     ctx.stroke();
     ctx.fillStyle = '#8fa2d4';
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'right';
-    ctx.fillText(Math.abs(yv) < 0.05 ? yv.toFixed(4) : yv.toFixed(3), pad.l - 7, py + 4);
+    ctx.fillText(Math.abs(yv) < 0.05 ? yv.toFixed(4) : yv.toFixed(3), pad.l - 8, py + 4.5);
   }
   if (ymin <= 0 && ymax >= 0) {
     ctx.strokeStyle = '#3b4e7d';
@@ -2497,10 +2497,10 @@ function drawLineChart(id, xs, series, xLabel, highlightIdx) {
   xs.forEach((xv, idx) => {
     if (idx % step !== 0 && idx !== xs.length - 1) return;
     ctx.fillStyle = '#8fa2d4';
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
     const lbl = Number.isInteger(xv) ? String(xv) : Number(xv).toFixed(2);
-    ctx.fillText(lbl, xpx(xv), h - pad.b + 16);
+    ctx.fillText(lbl, xpx(xv), h - pad.b + 19);
   });
 
   series.forEach(sr => {
@@ -2537,23 +2537,23 @@ function drawLineChart(id, xs, series, xLabel, highlightIdx) {
     ctx.fillStyle = sr.color;
     ctx.fillRect(lx, 9, 12, 3);
     ctx.fillStyle = '#dbe5ff';
-    ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText(sr.label, lx + 16, 14);
+    ctx.fillText(sr.label, lx + 16, 16);
     lx += ctx.measureText(sr.label).width + 28;
   });
 
-  ctx.fillStyle = '#9fb0dc';
-  ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillStyle = '#cbd5f5';
+  ctx.font = '600 14px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(xLabel, pad.l + pw / 2, h - 6);
+  ctx.fillText(xLabel, pad.l + pw / 2, h - 7);
 }
 
 function drawGroupedBars(id, groups, series, xLabel) {
   const s = setupCanvas(id);
   if (!s || !groups.length) return;
   const { ctx, w, h } = s;
-  const pad = { l: 54, r: 18, t: 30, b: 50 };
+  const pad = { l: 70, r: 22, t: 34, b: 54 };
   const pw = w - pad.l - pad.r;
   const ph = h - pad.t - pad.b;
 
@@ -2574,9 +2574,9 @@ function drawGroupedBars(id, groups, series, xLabel) {
     ctx.lineTo(w - pad.r, py);
     ctx.stroke();
     ctx.fillStyle = '#8fa2d4';
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'right';
-    ctx.fillText(yv.toFixed(2), pad.l - 7, py + 4);
+    ctx.fillText(yv.toFixed(2), pad.l - 8, py + 4.5);
   }
 
   const gw = pw / groups.length;
@@ -2592,26 +2592,26 @@ function drawGroupedBars(id, groups, series, xLabel) {
       ctx.fillRect(bx, by, Math.max(4, bw - 2), h - pad.b - by);
     });
     ctx.fillStyle = '#9fb0dc';
-    ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(gName, cx, h - pad.b + 17);
+    ctx.fillText(gName, cx, h - pad.b + 20);
   });
 
   let lx = pad.l + 4;
   series.forEach(sr => {
     ctx.fillStyle = sr.color;
-    ctx.fillRect(lx, 8, 11, 11);
+    ctx.fillRect(lx, 8, 12, 12);
     ctx.fillStyle = '#dbe5ff';
-    ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText(sr.label, lx + 15, 17);
+    ctx.fillText(sr.label, lx + 16, 18);
     lx += ctx.measureText(sr.label).width + 26;
   });
 
-  ctx.fillStyle = '#9fb0dc';
-  ctx.font = '11.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillStyle = '#cbd5f5';
+  ctx.font = '600 14px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(xLabel, pad.l + pw / 2, h - 6);
+  ctx.fillText(xLabel, pad.l + pw / 2, h - 7);
 }
 
 function kpiHtml(items) {

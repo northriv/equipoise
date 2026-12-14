@@ -6082,14 +6082,14 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
     function draw() {{
       const dpr = window.devicePixelRatio || 1;
       const w = Math.max(260, canvas.clientWidth);
-      const h = 310;
+      const h = 340;
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
       const ctx = canvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
       const pal = palette();
-      const padL = 56, padR = 18, padT = 18, padB = 32;
+      const padL = 72, padR = 22, padT = 22, padB = 40;
       const pw = w - padL - padR, ph = h - padT - padB;
 
       if (PAYLOAD.kind === "scan") {{
@@ -6142,18 +6142,18 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
 
         ctx.strokeStyle = pal.border; ctx.lineWidth = 1;
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.fillStyle = pal.muted;
         for (let g = 0; g <= 4; g++) {{
           const yv = y0 + (g / 4) * (y1 - y0);
           const yy = mapY(yv);
           ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
-          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 6, yy + 3.5);
+          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 8, yy + 4.5);
         }}
         xs.forEach((xv, i) => {{
           if (xs.length <= 12 || i % Math.ceil(xs.length / 8) === 0) {{
             ctx.textAlign = "center";
-            ctx.fillText(xv.toFixed(2), mapX(xv), padT + ph + 18);
+            ctx.fillText(xv.toFixed(2), mapX(xv), padT + ph + 20);
           }}
         }});
 
@@ -6195,12 +6195,12 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         const yMin = Math.min(0, ...ys), yMax = Math.max(...ys) * 1.08 + 1e-6;
         const mapX = t => padL + ((Math.log10(t) - l0) / Math.max(1e-9, l1 - l0)) * pw;
         const mapY = y => padT + ph - ((y - yMin) / (yMax - yMin)) * ph;
-        ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
+        ctx.strokeStyle = pal.border; ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace"; ctx.fillStyle = pal.muted;
         for (let g = 0; g <= 4; g++) {{
           const yv = yMin + (g / 4) * (yMax - yMin);
           const yy = mapY(yv);
           ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
-          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 6, yy + 3.5);
+          ctx.textAlign = "right"; ctx.fillText(yv.toFixed(3), padL - 8, yy + 4.5);
         }}
         ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2.3; ctx.beginPath();
         ts.forEach((t, i) => {{ if (i === 0) ctx.moveTo(mapX(t), mapY(ys[i])); else ctx.lineTo(mapX(t), mapY(ys[i])); }});
@@ -6286,12 +6286,12 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
           const mapY = y => padT + ph - ((y - y0) / (y1 - y0)) * ph;
           const xPrefix = (isSpecTab || isOrbTab) ? "α=" : (isSiteTab ? "i=" : (isFreqTab ? "ω=" : ((isBlockTab || curMetricKey === "cumulative_screening_s2") ? "R=" : (isMomTab ? (curMetricKey === "momentum_distribution" ? "k/π=" : "q/π=") : "r="))));
           const xReadoutPrefix = isSpecTab ? "Schmidt index α" : (isOrbTab ? "Natural orbital α" : (isSiteTab ? "Site i" : (isFreqTab ? "Frequency ω" : ((isBlockTab || curMetricKey === "cumulative_screening_s2") ? "Radius / Block R" : (isMomTab ? (curMetricKey === "momentum_distribution" ? "Momentum k/π" : "Wavevector q/π") : "Distance r")))));
-          ctx.strokeStyle = pal.border; ctx.font = "11px ui-monospace, monospace"; ctx.fillStyle = pal.muted;
+          ctx.strokeStyle = pal.border; ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace"; ctx.fillStyle = pal.muted;
           for (let g = 0; g <= 4; g++) {{
             const yv = y0 + (g / 4) * (y1 - y0);
             const yy = mapY(yv);
             ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
-            ctx.textAlign = "right"; ctx.fillText(yv.toFixed(4), padL - 6, yy + 3.5);
+            ctx.textAlign = "right"; ctx.fillText(yv.toFixed(4), padL - 8, yy + 4.5);
           }}
           if (y0 < 0 && y1 > 0) {{
             ctx.strokeStyle = pal.muted; ctx.setLineDash([2, 3]);
@@ -6334,7 +6334,7 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         const ob = PAYLOAD.observables;
         entries.push({{ name: PAYLOAD.solver || "result", e: ob.energy_per_spin || 0, s: ob.half_cut_entropy || ob.mps_half_cut_entropy || 0, err: 0 }});
       }}
-      ctx.font = "12px ui-monospace, monospace";
+      ctx.font = "600 13.5px ui-monospace, SFMono-Regular, Menlo, monospace";
       const bw = Math.min(120, pw / Math.max(1, entries.length * 2));
       const maxS = Math.max(0.5, ...entries.map(x => x.s));
       entries.forEach((en, i) => {{

@@ -414,17 +414,28 @@
       draw();
     }
 
+    const LOGICAL_W = 530, LOGICAL_H = 290, X0 = 54, PLOT_W = 456;
     const canvas = document.getElementById('plot-canvas');
     canvas.addEventListener('mousemove', (e) => {
       const rect = canvas.getBoundingClientRect();
-      const px = ((e.clientX - rect.left) / rect.width) * canvas.width;
-      hoverFrac = Math.max(0, Math.min(1, (px - 46) / 464));
+      const px = ((e.clientX - rect.left) / Math.max(1, rect.width)) * LOGICAL_W;
+      hoverFrac = Math.max(0, Math.min(1, (px - X0) / PLOT_W));
       draw();
     });
     canvas.addEventListener('mouseleave', () => { hoverFrac = null; draw(); });
 
     function draw() {
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = canvas.clientWidth || LOGICAL_W;
+      const cssH = Math.round(LOGICAL_H * (cssW / LOGICAL_W));
+      canvas.style.height = cssH + 'px';
+      const scale = (cssW / LOGICAL_W) * dpr;
+      if (canvas.width !== Math.round(LOGICAL_W * scale) || canvas.height !== Math.round(LOGICAL_H * scale)) {
+        canvas.width = Math.round(LOGICAL_W * scale);
+        canvas.height = Math.round(LOGICAL_H * scale);
+      }
       const ctx = canvas.getContext('2d');
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       const fg = cssVar('--foreground', '#0f172a');
       const muted = cssVar('--muted-foreground', '#64748b');
       const border = cssVar('--card-border', '#cbd5e1');
@@ -433,8 +444,8 @@
       const c3 = cssVar('--chart-3', '#059669');
       const c4 = cssVar('--chart-4', '#e11d48');
 
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const x0 = 46, y0 = 20, w = 464, h = 216;
+      ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+      const x0 = X0, y0 = 20, w = PLOT_W, h = 218;
       const side = document.getElementById('side-panel');
       const readout = document.getElementById('readout');
 
@@ -449,8 +460,9 @@
         ctx.setLineDash([4, 3]); ctx.strokeStyle = border;
         ctx.beginPath(); ctx.moveTo(x0, ty(0.5)); ctx.lineTo(x0 + w, ty(0.5)); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = c3; ctx.font = '11px monospace';
-        ctx.fillText('½ ln 2 plateau (0.5)', x0 + 8, ty(0.5) - 5);
+        ctx.fillStyle = c3; ctx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText('½ ln 2 plateau (0.5)', x0 + 8, ty(0.5) - 6);
 
         const plotLine = (arr, scale, col, dash, fillAlpha) => {
           ctx.save();
@@ -475,9 +487,14 @@
         plotLine(D.Sf, 1.0, muted, [2, 2], 0);
         plotLine(D.S, 1.0, c3, null, 0);
 
-        ctx.fillStyle = muted; ctx.font = '10.5px monospace';
-        [0.02, 0.1, 1, 10].forEach(v => ctx.fillText(String(v), tx(v) - 8, y0 + h + 15));
-        ctx.fillText('T / J (log)', x0 + w / 2 - 28, y0 + h + 28);
+        ctx.fillStyle = muted; ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'right';
+        [0, 0.5, 1.0].forEach(yv => ctx.fillText(yv.toFixed(1), x0 - 7, ty(yv) + 4));
+        ctx.textAlign = 'center';
+        [0.02, 0.1, 1, 10].forEach(v => ctx.fillText(String(v), tx(v), y0 + h + 18));
+        ctx.fillStyle = fg; ctx.font = '600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillText('T / J (log)', x0 + w / 2, y0 + h + 38);
+        ctx.textAlign = 'left';
 
         if (hoverFrac !== null) {
           const tCur = Math.pow(10, lmin + hoverFrac * (lmax - lmin));
@@ -511,10 +528,11 @@
         const ty = (kv) => y0 + h / 2 - (kv / 0.58) * (h / 2 - 8);
 
         ctx.setLineDash([4, 3]); ctx.strokeStyle = border;
+        ctx.textAlign = 'right';
         [0.5, 0, -0.5].forEach(kv => {
           ctx.beginPath(); ctx.moveTo(x0, ty(kv)); ctx.lineTo(x0 + w, ty(kv)); ctx.stroke();
-          ctx.fillStyle = muted; ctx.font = '10.5px monospace';
-          ctx.fillText(kv === 0.5 ? '+1/2' : (kv === -0.5 ? '-1/2' : '  0'), 10, ty(kv) + 3);
+          ctx.fillStyle = muted; ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(kv === 0.5 ? '+1/2' : (kv === -0.5 ? '-1/2' : '0'), x0 - 7, ty(kv) + 4);
         });
         ctx.setLineDash([]);
 
@@ -526,9 +544,12 @@
           ctx.strokeStyle = col; ctx.lineWidth = 2.4; ctx.stroke();
         });
 
-        ctx.fillStyle = muted; ctx.font = '10.5px monospace';
-        [0.05, 0.5, 5].forEach(v => ctx.fillText(String(v), tx(v) - 8, y0 + h + 15));
-        ctx.fillText('T / J (log)', x0 + w / 2 - 28, y0 + h + 28);
+        ctx.fillStyle = muted; ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        [0.05, 0.5, 5].forEach(v => ctx.fillText(String(v), tx(v), y0 + h + 18));
+        ctx.fillStyle = fg; ctx.font = '600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillText('T / J (log)', x0 + w / 2, y0 + h + 38);
+        ctx.textAlign = 'left';
 
         if (hoverFrac !== null) {
           const tCur = Math.pow(10, lmin + hoverFrac * (lmax - lmin));
@@ -563,8 +584,9 @@
         ctx.setLineDash([4, 3]); ctx.strokeStyle = c4; ctx.lineWidth = 1.5;
         ctx.beginPath(); ctx.moveTo(xgap, y0); ctx.lineTo(xgap, y0 + h); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = c4; ctx.font = '10.5px monospace';
-        ctx.fillText(`Δ_2v = ${D.gap0}`, xgap + 4, y0 + 14);
+        ctx.fillStyle = c4; ctx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`Δ_2v = ${D.gap0}`, xgap + 6, y0 + 16);
 
         [[D.Sq0, c1], [D.Sqk, c2]].forEach(([arr, col]) => {
           ctx.beginPath(); ctx.moveTo(x0, y0 + h);
@@ -576,9 +598,14 @@
           ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.stroke();
         });
 
-        ctx.fillStyle = muted; ctx.font = '10.5px monospace';
-        [0, 1, 2, 3, 4, 5, 6].forEach(v => ctx.fillText(String(v), wx(v) - 3, y0 + h + 15));
-        ctx.fillText('Frequency ω / J', x0 + w / 2 - 42, y0 + h + 28);
+        ctx.fillStyle = muted; ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'right';
+        [0, 2.5, 5.0].forEach(yv => ctx.fillText(yv.toFixed(1), x0 - 7, wy(yv) + 4));
+        ctx.textAlign = 'center';
+        [0, 1, 2, 3, 4, 5, 6].forEach(v => ctx.fillText(String(v), wx(v), y0 + h + 18));
+        ctx.fillStyle = fg; ctx.font = '600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillText('Frequency ω / J', x0 + w / 2, y0 + h + 38);
+        ctx.textAlign = 'left';
 
         if (hoverFrac !== null) {
           const idx = Math.min(D.om.length - 1, Math.round(hoverFrac * (D.om.length - 1)));
@@ -602,6 +629,7 @@
       }
     }
 
+    window.addEventListener('resize', draw);
     window.addEventListener('themechange', draw);
     draw();
   </script>

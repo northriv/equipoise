@@ -450,9 +450,21 @@
       draw();
     }
 
+    const LOGICAL_W = 520, LOGICAL_H = 284;
+
     function draw() {
       const canvas = document.getElementById('vis-canvas');
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = canvas.clientWidth || LOGICAL_W;
+      const cssH = Math.round(LOGICAL_H * (cssW / LOGICAL_W));
+      canvas.style.height = cssH + 'px';
+      const scale = (cssW / LOGICAL_W) * dpr;
+      if (canvas.width !== Math.round(LOGICAL_W * scale) || canvas.height !== Math.round(LOGICAL_H * scale)) {
+        canvas.width = Math.round(LOGICAL_W * scale);
+        canvas.height = Math.round(LOGICAL_H * scale);
+      }
       const ctx = canvas.getContext('2d');
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       const fg = cssVar('--foreground', '#e2e8f0');
       const muted = cssVar('--muted-foreground', '#94a3b8');
       const border = cssVar('--card-border', '#334155');
@@ -461,7 +473,7 @@
       const c3 = cssVar('--chart-3', '#34d399');
       const c4 = cssVar('--chart-4', '#f43f5e');
 
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
       const metrics = document.getElementById('side-metrics');
       const pill = document.getElementById('status-pill');
 
@@ -506,8 +518,10 @@
         }
         ctx.globalAlpha = 1;
         ctx.fillStyle = fg;
-        ctx.font = 'bold 11px monospace';
-        vPos.forEach(([x, y], i) => ctx.fillText('v' + (i + 1), x - 6, y + 4));
+        ctx.font = '700 13.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        vPos.forEach(([x, y], i) => ctx.fillText('v' + (i + 1), x, y + 4.5));
+        ctx.textAlign = 'left';
 
         metrics.innerHTML = `
           <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
@@ -542,8 +556,9 @@
         ctx.setLineDash([4, 3]); ctx.strokeStyle = c4; ctx.lineWidth = 1.6;
         ctx.beginPath(); ctx.moveTo(vacX, y0 + 6); ctx.lineTo(vacX, y0 + h); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = c4; ctx.font = '11px monospace';
-        ctx.fillText('vacancy (r₁=8)', vacX - 42, y0 + 16);
+        ctx.fillStyle = c4; ctx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('vacancy (r₁=8)', vacX, y0 + 16);
 
         ctx.beginPath();
         ctx.moveTo(x0, y0 + h);
@@ -565,8 +580,12 @@
         });
         ctx.strokeStyle = plusChirality ? c1 : c3; ctx.lineWidth = 2.4; ctx.stroke();
 
-        ctx.fillStyle = muted; ctx.font = '11px monospace';
-        [0, 4, 8, 12, 16, 19].forEach(r1 => ctx.fillText(String(r1), x0 + (r1 / 19) * w - 4, y0 + h + 16));
+        ctx.fillStyle = muted; ctx.font = '13px ui-monospace, SFMono-Regular, Menlo, monospace';
+        [0, 4, 8, 12, 16, 19].forEach(r1 => ctx.fillText(String(r1), x0 + (r1 / 19) * w, y0 + h + 18));
+        ctx.fillStyle = fg;
+        ctx.font = '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.fillText('Boundary site index r₁', x0 + w * 0.5, y0 + h + 36);
+        ctx.textAlign = 'left';
 
         metrics.innerHTML = `
           <div class="p-2.5 rounded bg-[var(--card)] border border-[var(--card-border)] space-y-1.5">
@@ -614,6 +633,7 @@
       }
     }
 
+    window.addEventListener('resize', draw);
     window.addEventListener('themechange', draw);
     draw();
   </script>

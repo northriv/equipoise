@@ -843,7 +843,7 @@
         }
       }
 
-      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 13.5px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = tc.fg;
       const lblJ = P.proj(0.0, -1.16, -0.88);
       const lblK = P.proj(1.15, 0.0, -0.88);
@@ -868,7 +868,7 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      const padL = 38, padR = 10, padT = 20, padB = 28;
+      const padL = 52, padR = 16, padT = 26, padB = 42;
       const pw = w - padL - padR, ph = h - padT - padB;
 
       let uArr, vArr, uB, vB, uMin, uMax, vMin, vMax, uName, vName, titleStr;
@@ -1015,25 +1015,27 @@
       ctx.strokeRect(padL, padT, pw, ph);
 
       ctx.fillStyle = tc.fg;
-      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "600 13.5px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "left";
-      ctx.fillText(titleStr, padL, 13);
+      ctx.fillText(titleStr, padL, 17);
 
       ctx.fillStyle = tc.muted;
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
       const uTicks = state.ax === "J" ? [-1.5, -0.75, 0, 0.75, 1.5] : [-1.0, -0.5, 0, 0.5, 1.0];
       for (const ut of uTicks) {
-        ctx.fillText(ut.toFixed(ut === 0 ? 0 : (Math.abs(ut) % 0.5 === 0 ? 1 : 2)), mapX(ut), padT + ph + 13);
+        ctx.fillText(ut.toFixed(ut === 0 ? 0 : (Math.abs(ut) % 0.5 === 0 ? 1 : 2)), mapX(ut), padT + ph + 18);
       }
       ctx.fillStyle = tc.fg;
-      ctx.fillText(uName, padL + pw * 0.5, h - 3);
+      ctx.font = "600 13.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(uName, padL + pw * 0.5, h - 5);
 
       ctx.fillStyle = tc.muted;
+      ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "right";
       const vTicks = state.ax === "h" ? [-1.5, -0.75, 0, 0.75, 1.5] : [0.0, 0.35, 0.70, 1.10];
       for (const vt of vTicks) {
-        ctx.fillText(vt.toFixed(state.ax === "h" && vt === 0 ? 0 : 2), padL - 4, mapY(vt) + 3);
+        ctx.fillText(vt.toFixed(state.ax === "h" && vt === 0 ? 0 : 2), padL - 6, mapY(vt) + 4);
       }
 
       sliceGeom = { padL, padT, pw, ph, uMin, uMax, vMin, vMax, uB, vB, c32Screen, cellVoxel };
