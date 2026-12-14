@@ -123,31 +123,31 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*21 スイート・84 件の検算（合格 21/21 スイート、弱い検算 31 件）。71 モジュールのうち強い検算の対象 32、弱い検算のみ 1、参照としてのみ使用 2、どのスイートにも含まれないもの 36。実行時間の合計 206 秒（python バックエンド、`v0.9.2-6-g4cc9cbe`、2026-12-14）。*
+*21 スイート・87 件の検算（合格 21/21 スイート、弱い検算 17 件）。71 モジュールのうち強い検算の対象 36、弱い検算のみ 0、参照としてのみ使用 2、どのスイートにも含まれないもの 33。実行時間の合計 328 秒（python バックエンド、`v0.9.2-8-gf1d614c`、2026-12-14）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
-| `kitaev` | `kitaev` ↔ `lab`; `camps` ↔ `lab`; `sectors` ↔ `kitaev`; `kitaev` ↔ `sectors` | 独立実装 5 | 2.0e-05 (`free_majorana_e0_vs_ed`) | ✅ declared |
+| `kitaev` | `kitaev` ↔ `lab`; `camps` ↔ `lab`; `sectors` ↔ `kitaev`; `kitaev` ↔ `sectors`; `kitaev3d` ↔ `kitaev3d`; `kitaev3d` ↔ 解析解 | 解析解 1 · 独立実装 6 | 2.0e-05 (`free_majorana_e0_vs_ed`) | ✅ declared |
 | `toric` | `clifford`, `kitaev` ↔ `lab`; `camps` ↔ `lab` | 独立実装 2 | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
 | `spin1` | `spin1` ↔ 解析解; `spin1` ↔ `spin1` | 解析解 1 · 独立実装 2 | 3.3e-03 (`aklt_bond_energy`) | ✅ declared |
 | `fermion` | `fermion` ↔ `fermion`; `kondo` ↔ `kondo` | 独立実装 3 | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
-| `thermo` | `ftlm` ↔ 解析解; `sectors` ↔ `ftlm`; `purification` ↔ `ftlm` | 解析解 2（弱 1） · 独立実装 4（弱 2） | 8.0e-04 (`purification_u_vs_exact_full`) | ✅ mixed |
+| `thermo` | `ftlm` ↔ 解析解; `sectors` ↔ `ftlm`; `purification` ↔ `ftlm`; `metts` ↔ `ftlm` | 解析解 2 · 独立実装 6（弱 1） | 0.55 (`metts_chi_zz_vs_exact_full`) | ✅ mixed |
 | `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics` | 独立実装 2 | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
 | `cef` | `downfolding`, `single_ion` ↔ 解析解; `purification` ↔ `multiplet_lattice` | 解析解 1 · 独立実装 1 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
 | `impurity` | `dmft` ↔ `impurity`; `dmft` ↔ 解析解; `dmft` ↔ 自己整合 | 解析解 1 · 独立実装 1 · 自己整合 1（弱 1） | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
 | `plateaus` | `lswt` ↔ `plateaus`; `lab`, `camps`, `plateaus` ↔ 解析解; `classical_mc` ↔ 解析解 | 解析解 2 · 独立実装 1 | 0.42 (`fisher_vs_classical_mc_z`) | ✅ declared |
-| `spin_ice` | `spin_ice` ↔ `spin_ice`; `spin_ice` ↔ スイート内の和 | 独立実装 2（弱 1） | 0.49 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ mixed |
+| `spin_ice` | `spin_ice` ↔ `spin_ice`; `spin_ice` ↔ スイート内の和 | 独立実装 2 | 0.53 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
 | `thermal_hall` | `thermal_hall` ↔ `thermal_hall`; `thermal_hall` ↔ 自己整合; `thermal_hall` ↔ 解析解; `lswt`, `bec_qcp` ↔ 解析解 | 解析解 2 · 独立実装 3 · 自己整合 2（弱 2） | 4.0e-08 (`colpa_berry_omega_vs_1magnon_bloch`) | ✅ mixed |
 | `disorder` | `disorder` ↔ スイート内 ED; `disorder` ↔ 解析解; `disorder` ↔ 自己整合 | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
 | `abinitio` | `abinitio`, `downfolding` ↔ 解析解; `abinitio` ↔ 自己整合; `abinitio` ↔ `abinitio` | 解析解 1 · 独立実装 1 · 自己整合 3（弱 3） | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
 | `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics` | 独立実装 3 | 5.8e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値 | 解析解 1 · 独立実装 1 · 文献値 1 · 自己整合 2（弱 2） | 3.1e-06 (`pairing_vertex_hermiticity`) | ✅ mixed |
-| `tpq` | `tpq` ↔ `ftlm`; `tpq` ↔ `thermo_dynamics`; `mps_dynamics`, `camps` ↔ `mps_dynamics` | 独立実装 4（弱 2） | 0.29 (`tpq_chi_vs_exact_gibbs`) | ✅ mixed |
+| `tpq` | `tpq` ↔ `ftlm`; `tpq` ↔ `thermo_dynamics`; `mps_dynamics`, `camps` ↔ `mps_dynamics` | 独立実装 4 | 0.2 (`tpq_realtime_sqw_vs_exact_lehmann_z`) | ✅ declared |
 | `continuation` | `analytic_continuation` ↔ `dmft`; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 1 · 独立実装 3（弱 3） | 0.87 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2 | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
-| `sse` | `sse_qmc` ↔ `ftlm`; `sse_qmc` ↔ スイート内 ED; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（弱 5） · 自己整合 1（弱 1） | 0.25 (`sse_u_vs_exact_gibbs`) | ✅ mixed |
-| `tj` | `tj_model` ↔ `tj_model`; `effective_models`, `tj_model` ↔ 解析解; `tj_model` ↔ 解析解; `purification` ↔ `tj_model` | 解析解 3（弱 3） · 独立実装 3（弱 1） | 0.43 (`sw_3site_error_ratio_at_U64`) | ✅ mixed |
+| `sse` | `sse_qmc` ↔ `ftlm`; `sse_qmc` ↔ スイート内 ED; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5 · 自己整合 1（弱 1） | 0.4 (`sse_matsubara_chi_zz_vs_lehmann`) | ✅ mixed |
+| `tj` | `tj_model` ↔ `tj_model`; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ 解析解; `tj_model` ↔ スイート内 ED; `purification` ↔ `tj_model` | 解析解 1 · 独立実装 4 | 0.17 (`sw_3site_energy_order`) | ✅ declared |
 <!-- verification-matrix:end -->
 
 表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
