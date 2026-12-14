@@ -10,9 +10,12 @@ Generates certified numerical data (`docs/ybcl3_saturation_qcp_results.json`) fo
   3. Exact conserved-`U(1)_{S^z}` full-spectrum thermodynamics on a 12-site (`3x2`)
      periodic honeycomb cluster (`exact_honeycomb_cluster_thermodynamics`),
   4. Sign-problem-free C++20 Syljuåsen-Sandvik Directed-Loop `SSE` Quantum Monte Carlo
-     (`equipoise.sse_qmc.run_sse_thermodynamics` + `continue_sse_dynamical_structure_factor`)
-     on `3x2` (`N = 12` exact ED cross-check), `6x6` (`N = 72`, `2^72` states), and
-     `12x12` (`N = 288`, `2^288` states) periodic honeycomb clusters across `H in [0, 7.6] T`.
+     (`equipoise.sse_qmc.run_sse_thermodynamics`, `estimate_quasi2d_neel_temperature`,
+     `build_stacked_honeycomb_3d_graph`, `estimate_3d_sse_winding_crossing`, and
+     `continue_sse_dynamical_structure_factor`) on 2D `3x2` (`N = 12` exact ED cross-check),
+     `6x6` (`N = 72`, `2^72`), `12x12` (`N = 288`, `2^288`) periodic honeycomb tori and
+     direct 3D AA-stacked honeycomb tori (`4x4x4x2 = 128` vs `6x6x6x2 = 432`, `2^432`)
+     across `H in [0, 7.6] T`.
 
 Run from repository root:
     PYTHONPATH=src:cpp python examples/generate_ybcl3_qcp_explorer_data.py
@@ -45,7 +48,10 @@ from equipoise.bec_qcp import (
 from equipoise.lab import SpinModelSpec
 from equipoise.sse_qmc import (
     audit_sse_sign_problem,
+    build_stacked_honeycomb_3d_graph,
     continue_sse_dynamical_structure_factor,
+    estimate_3d_sse_winding_crossing,
+    estimate_quasi2d_neel_temperature,
     run_sse_thermodynamics,
 )
 from equipoise.units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, MUB_MEV_PER_T
@@ -217,14 +223,35 @@ def main() -> None:
     sse288_M[:, 0] = 0.0
     print(f"[sse-288] Full-field M(H) & dM/dH scan (20 fields x 4 temps) finished in {time.perf_counter() - t_mh:.2f}s")
 
-    # 5. Tab 3: Pollock-Ceperley winding-number spin stiffness rho_s(T, H) & 2D BKT dome on N = 72 vs N = 288
+    # 5. Tab 3: Pollock-Ceperley winding-number spin stiffness rho_s(T, H), worm chi_perp(T, H),
+    #    quasi-2D interlayer T_N(H) domes, and direct 3D stacked-honeycomb SSE QMC cross-verification
     bkt_fields = np.array([0.00, 0.90, 1.80, 2.70, 3.60, 4.20, 4.80, 5.40, 5.70, 5.93, 6.40], dtype=np.float64)
-    bkt_temps = np.array([0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.82, 0.95, 1.10, 1.30], dtype=np.float64)
+    bkt_temps = np.array([0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.82, 0.95, 1.10, 1.28, 1.46, 1.68], dtype=np.float64)
     bkt_line_meV = (2.0 / math.pi) * KB_MEV_PER_K * bkt_temps
 
+    jperp_presets = [
+        ("2e-5", 2.0e-5, "J_⊥/J = 2×10⁻⁵ (dilute BEC preset)"),
+        ("2e-4", 2.0e-4, "J_⊥/J = 2×10⁻⁴ (YbCl₃ exp. T_N(0) ≈ 0.60 K)"),
+        ("2e-3", 2.0e-3, "J_⊥/J = 2×10⁻³ (intermediate quasi-2D)"),
+        ("0.05", 0.05, "J_⊥/J = 0.05 (direct 3D SSE QMC benchmark)"),
+    ]
+    tn_q2d_by_jperp: Dict[str, Dict[str, Any]] = {
+        key: {
+            "j_perp_over_j": ratio,
+            "j_perp_meV": round(ratio * j_mev, 7),
+            "label": lbl,
+            "chi_crit_per_meV": 0.0,
+            "tn_K": [],
+            "tn_err_K": [],
+            "regimes": [],
+        }
+        for key, ratio, lbl in jperp_presets
+    }
+
     stiff_by_H: Dict[str, Any] = {}
-    tbkt_72_list: List[float] = []
-    tbkt_288_list: List[float] = []
+    tbkt_72_fsize_list: List[float] = []
+    tbkt_288_fsize_list: List[float] = []
+    tbkt_288_thermo_list: List[float] = []
     t_stiff = time.perf_counter()
 
     for ih, ht in enumerate(bkt_fields):
@@ -234,8 +261,8 @@ def main() -> None:
             energy_unit="meV",
             field_tesla=(float(ht), 0.0, 0.0),
             g_tensor_override=g_mat,
-            n_therm=1800,
-            n_sweeps=7200,
+            n_therm=2000,
+            n_sweeps=8000,
             n_bins=12,
             seed=6100 + 53 * ih,
         )
@@ -245,15 +272,30 @@ def main() -> None:
             energy_unit="meV",
             field_tesla=(float(ht), 0.0, 0.0),
             g_tensor_override=g_mat,
-            n_therm=1600,
-            n_sweeps=6400,
+            n_therm=1800,
+            n_sweeps=7200,
             n_bins=12,
             seed=7100 + 53 * ih,
         )
-        t72_cross = _estimate_bkt_crossing_K(bkt_temps, r72.spin_stiffness_over_bkt_threshold)
-        t288_cross = _estimate_bkt_crossing_K(bkt_temps, r288.spin_stiffness_over_bkt_threshold)
-        tbkt_72_list.append(round(t72_cross, 4))
-        tbkt_288_list.append(round(t288_cross, 4))
+        t72_fsize = _estimate_bkt_crossing_K(bkt_temps, r72.spin_stiffness_over_bkt_threshold)
+        t288_fsize = _estimate_bkt_crossing_K(bkt_temps, r288.spin_stiffness_over_bkt_threshold)
+        tbkt_72_fsize_list.append(round(t72_fsize, 4))
+        tbkt_288_fsize_list.append(round(t288_fsize, 4))
+
+        tbkt_thermo = 0.0
+        tn_at_h: Dict[str, float] = {}
+        for key_jp, ratio_jp, _ in jperp_presets:
+            q2d_res = estimate_quasi2d_neel_temperature(
+                r288, ratio_jp * j_mev, sse_2d_small=r72, z_perp=2, alpha_rpa=0.80
+            )
+            tbkt_thermo = float(q2d_res.bkt_temperature_2d_K)
+            tn_q2d_by_jperp[key_jp]["chi_crit_per_meV"] = round(float(q2d_res.chi_perp_critical_per_meV), 4)
+            tn_q2d_by_jperp[key_jp]["tn_K"].append(round(float(q2d_res.neel_temperature_K), 4))
+            tn_q2d_by_jperp[key_jp]["tn_err_K"].append(round(float(q2d_res.neel_temperature_err_K), 4))
+            tn_q2d_by_jperp[key_jp]["regimes"].append(str(q2d_res.regime))
+            tn_at_h[key_jp] = round(float(q2d_res.neel_temperature_K), 4)
+
+        tbkt_288_thermo_list.append(round(tbkt_thermo, 4))
 
         key_h = f"{ht:.2f}"
         stiff_by_H[key_h] = {
@@ -262,19 +304,102 @@ def main() -> None:
             "rho72_err_meV": _r(r72.spin_stiffness_2d_err_meV, 5),
             "rho288_meV": _r(r288.spin_stiffness_2d_meV, 5),
             "rho288_err_meV": _r(r288.spin_stiffness_2d_err_meV, 5),
+            "chi_perp72_per_meV": _r(r72.transverse_staggered_susceptibility_per_meV, 4),
+            "chi_perp72_err": _r(r72.transverse_staggered_susceptibility_err_per_meV, 4),
+            "chi_perp288_per_meV": _r(r288.transverse_staggered_susceptibility_per_meV, 4),
+            "chi_perp288_err": _r(r288.transverse_staggered_susceptibility_err_per_meV, 4),
             "u288_meV": _r(r288.internal_energy_per_site_meV, 5),
             "u288_err_meV": _r(r288.internal_energy_err_meV, 5),
             "dMdH288_muB_per_T": _r(r288.chi_parallel_emu_per_mol * emu_to_mub_per_T, 4),
             "dMdH288_err": _r(r288.chi_parallel_err_emu_per_mol * emu_to_mub_per_T, 4),
             "M288_muB": _r(r288.magnetization_per_site_muB, 4),
-            "tbkt_72_K": round(t72_cross, 4),
-            "tbkt_288_K": round(t288_cross, 4),
+            "tbkt_72_fsize_K": round(t72_fsize, 4),
+            "tbkt_288_fsize_K": round(t288_fsize, 4),
+            "tbkt_288_K": round(tbkt_thermo, 4),
+            "tn_q2d_K": tn_at_h,
         }
-    print(f"[sse-bkt] Spin stiffness & BKT dome (11 fields x 10 temps, L=6 & L=12) finished in {time.perf_counter() - t_stiff:.2f}s")
+    print(
+        f"[sse-bkt-tn] Spin stiffness, worm chi_perp & q2D T_N domes (11 fields x 12 temps, L=6 & L=12) "
+        f"finished in {time.perf_counter() - t_stiff:.2f}s"
+    )
 
-    # Smooth curves of dilute q2D T_c(H) and Prokof'ev-Svistunov dilute 2D T_BKT(H) over [0, 6.4] T for dome comparison
+    # 5b. Direct 3D AA-stacked honeycomb SSE QMC (`4x4x4x2 = 128` vs `6x6x6x2 = 432`) at `J_perp / J = 0.05`
+    t_3d = time.perf_counter()
+    jp_3d_ratio = 0.05
+    spec3d_128 = build_stacked_honeycomb_3d_graph(
+        4, 4, 4, J_xy=j_mev, J_perp_xy=jp_3d_ratio * j_mev, g_tensor=g_mat
+    ).to_spec()
+    spec3d_432 = build_stacked_honeycomb_3d_graph(
+        6, 6, 6, J_xy=j_mev, J_perp_xy=jp_3d_ratio * j_mev, g_tensor=g_mat
+    ).to_spec()
+    scans_3d = [
+        (0.00, np.array([1.10, 1.24, 1.36, 1.46, 1.56, 1.68], dtype=np.float64)),
+        (1.80, np.array([1.16, 1.30, 1.42, 1.52, 1.62, 1.74], dtype=np.float64)),
+        (3.60, np.array([1.05, 1.18, 1.30, 1.40, 1.52, 1.65], dtype=np.float64)),
+        (4.80, np.array([0.78, 0.92, 1.04, 1.14, 1.26, 1.40], dtype=np.float64)),
+        (5.93, np.array([0.16, 0.25, 0.35, 0.46, 0.60, 0.78], dtype=np.float64)),
+        (6.40, np.array([0.20, 0.35, 0.55, 0.80, 1.10, 1.40], dtype=np.float64)),
+    ]
+    fields_3d_list: List[float] = []
+    tn_3d_xy_list: List[float] = []
+    tn_3d_xy_err_list: List[float] = []
+    tn_3d_z_list: List[float] = []
+    winding_3d_by_H: Dict[str, Any] = {}
+    for ih3, (h3, t_grid3) in enumerate(scans_3d):
+        r3_s = run_sse_thermodynamics(
+            spec3d_128,
+            t_grid3,
+            energy_unit="meV",
+            field_tesla=(float(h3), 0.0, 0.0),
+            g_tensor_override=g_mat,
+            n_therm=1400,
+            n_sweeps=5600,
+            n_bins=10,
+            seed=8300 + 31 * ih3,
+        )
+        r3_l = run_sse_thermodynamics(
+            spec3d_432,
+            t_grid3,
+            energy_unit="meV",
+            field_tesla=(float(h3), 0.0, 0.0),
+            g_tensor_override=g_mat,
+            n_therm=1100,
+            n_sweeps=4400,
+            n_bins=10,
+            seed=8600 + 31 * ih3,
+        )
+        cr_xy = estimate_3d_sse_winding_crossing(r3_s, 4.0, r3_l, 6.0, channel="xy")
+        cr_z = estimate_3d_sse_winding_crossing(r3_s, 4.0, r3_l, 6.0, channel="z")
+        fields_3d_list.append(round(float(h3), 2))
+        tn_3d_xy_list.append(round(float(cr_xy["neel_temperature_K"]), 4))
+        tn_3d_xy_err_list.append(round(float(cr_xy["neel_temperature_err_K"]), 4))
+        tn_3d_z_list.append(round(float(cr_z["neel_temperature_K"]), 4))
+        winding_3d_by_H[f"{h3:.2f}"] = {
+            "field_T": round(float(h3), 2),
+            "temperatures_K": _r(t_grid3, 3),
+            "w2_xy_128": _r(cr_xy["w2_small"], 4),
+            "w2_xy_128_err": _r(cr_xy["w2_small_err"], 4),
+            "w2_xy_432": _r(cr_xy["w2_large"], 4),
+            "w2_xy_432_err": _r(cr_xy["w2_large_err"], 4),
+            "w2_z_128": _r(cr_z["w2_small"], 4),
+            "w2_z_432": _r(cr_z["w2_large"], 4),
+            "tn_xy_K": round(float(cr_xy["neel_temperature_K"]), 4),
+            "tn_xy_err_K": round(float(cr_xy["neel_temperature_err_K"]), 4),
+            "tn_z_K": round(float(cr_z["neel_temperature_K"]), 4),
+            "crossed": bool(cr_xy["crossed"]),
+        }
+    print(
+        f"[sse-3d] Direct 3D stacked-honeycomb SSE QMC (N=128 vs N=432, 6 fields) "
+        f"finished in {time.perf_counter() - t_3d:.2f}s"
+    )
+
+    # Smooth curves of dilute q2D T_c(H) across J_perp/J presets and Prokof'ev-Svistunov dilute 2D T_BKT(H) over [0, 6.4] T
     dome_h_dense = np.linspace(0.0, 6.40, 65, dtype=np.float64)
     dome_tc_q2d = [round(bec_model.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
+    dome_tc_q2d_by_jperp: Dict[str, List[float]] = {}
+    for key_jp, ratio_jp, _ in jperp_presets:
+        bm_jp = Quasi2DMagnonBECModel(J_xy_meV=j_mev, J_z_meV=j_mev, J_perp_over_J=ratio_jp, g_field=g_a)
+        dome_tc_q2d_by_jperp[key_jp] = [round(bm_jp.critical_temperature_K(float(h)), 4) for h in dome_h_dense]
     dome_tbkt_dilute = [round(bec_model.estimate_2d_bkt_temperature_K(float(h)), 4) for h in dome_h_dense]
 
     # 6. SSE QMC Matsubara chi(q, i*Omega_m) -> Bryan SVD MaxEnt longitudinal 35Cl NMR 1/T_1(H) & chi''(q, w)
@@ -419,11 +544,24 @@ def main() -> None:
             "bkt_fields_T": _r(bkt_fields, 2),
             "bkt_temperatures_K": _r(bkt_temps, 3),
             "bkt_universal_line_meV": _r(bkt_line_meV, 5),
-            "tbkt_72_K": tbkt_72_list,
-            "tbkt_288_K": tbkt_288_list,
+            "tbkt_72_fsize_K": tbkt_72_fsize_list,
+            "tbkt_288_fsize_K": tbkt_288_fsize_list,
+            "tbkt_288_K": tbkt_288_thermo_list,
+            "tn_q2d_by_jperp": tn_q2d_by_jperp,
+            "sse_3d_benchmark": {
+                "j_perp_over_j": jp_3d_ratio,
+                "cluster_small": "4×4×4×2 (N = 128)",
+                "cluster_large": "6×6×6×2 (N = 432)",
+                "fields_T": fields_3d_list,
+                "tn_3d_xy_K": tn_3d_xy_list,
+                "tn_3d_xy_err_K": tn_3d_xy_err_list,
+                "tn_3d_z_K": tn_3d_z_list,
+                "winding_by_H": winding_3d_by_H,
+            },
             "stiffness_by_H": stiff_by_H,
             "dome_fields_dense_T": _r(dome_h_dense, 3),
             "dome_tc_q2d_K": dome_tc_q2d,
+            "dome_tc_q2d_by_jperp": dome_tc_q2d_by_jperp,
             "dome_tbkt_dilute_K": dome_tbkt_dilute,
             "nmr_fields_T": _r(nmr_fields, 2),
             "sse_inv_T1_0p5K": sse_inv_t1_0p5,

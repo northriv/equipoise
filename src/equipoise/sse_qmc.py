@@ -66,9 +66,13 @@ __all__ = [
     "SSECompiledLattice",
     "SSEQMCResult",
     "SSEDynamicalContinuationResult",
+    "Quasi2DNeelTemperatureResult",
     "audit_sse_sign_problem",
     "run_sse_thermodynamics",
     "continue_sse_dynamical_structure_factor",
+    "build_stacked_honeycomb_3d_graph",
+    "estimate_3d_sse_winding_crossing",
+    "estimate_quasi2d_neel_temperature",
 ]
 
 # 6-vertex bitmask table: bit l in {0,1,2,3} is 0 for spin -1/2 and 1 for spin +1/2.
@@ -941,6 +945,12 @@ class SSEQMCResult:
     sign_audit: Dict[str, Any]
     backend_used: str
     elapsed_s: float
+    transverse_staggered_susceptibility_per_meV: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    transverse_staggered_susceptibility_err_per_meV: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    transverse_uniform_susceptibility_per_meV: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    transverse_uniform_susceptibility_err_per_meV: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    chi_perp_static_q: np.ndarray | None = None
+    chi_perp_static_q_err: np.ndarray | None = None
 
 
 @dataclass
@@ -1029,6 +1039,7 @@ def _run_single_temp_sse_py(
         ch = 1.0 / math.cosh(x) if abs(x) < 300.0 else 0.0
         cv_dimless = (x * ch) ** 2
         chi_ion = 0.25 * beta * (ch * ch)
+        chi_perp_1 = (0.25 * beta) if abs(h0) <= 1.0e-10 else (mz / h0)
         return {
             "bin_n": np.zeros(n_bins),
             "bin_n2": np.zeros(n_bins),
@@ -1036,10 +1047,12 @@ def _run_single_temp_sse_py(
             "bin_mz2": np.full(n_bins, 0.25),
             "bin_stag_eq": np.full(n_bins, 0.25),
             "bin_stag_chi": np.full(n_bins, chi_ion),
+            "bin_perp_stag_chi": np.full(n_bins, chi_perp_1),
+            "bin_perp_unif_chi": np.full(n_bins, chi_perp_1),
             "bin_j2": np.zeros((n_bins, 3)),
             "cutoff_L": 4,
             "bounce_rate": 0.0,
-            "analytic_1site": (u_val, cv_dimless, mz, chi_ion),
+            "analytic_1site": (u_val, cv_dimless, mz, chi_ion, chi_perp_1),
         }
 
     # Spin state `sigma[i] in {0 (-1/2), 1 (+1/2)}`
@@ -1065,12 +1078,16 @@ def _run_single_temp_sse_py(
     bin_mz2 = np.zeros(n_bins, dtype=np.float64)
     bin_stag_eq = np.zeros(n_bins, dtype=np.float64)
     bin_stag_chi = np.zeros(n_bins, dtype=np.float64)
+    bin_perp_stag_chi = np.zeros(n_bins, dtype=np.float64)
+    bin_perp_unif_chi = np.zeros(n_bins, dtype=np.float64)
     bin_j2 = np.zeros((n_bins, 3), dtype=np.float64)
 
     has_q = q_exp_minus_iqr is not None and int(q_exp_minus_iqr.shape[0]) > 0
     n_q = int(q_exp_minus_iqr.shape[0]) if has_q else 0
+    q_tilde = (q_exp_minus_iqr * sub_sgn[None, :]) if has_q else None
     n_wm = max(0, int(n_matsubara))
     bin_sq_eq = np.zeros((n_bins, n_q), dtype=np.float64) if has_q else None
+    bin_perp_chi_q = np.zeros((n_bins, n_q), dtype=np.float64) if has_q else None
     bin_mq_mean = np.zeros((n_bins, n_q), dtype=np.complex128) if (has_q and n_wm > 0) else None
     bin_chi_iw = np.zeros((n_bins, n_q, n_wm), dtype=np.float64) if (has_q and n_wm > 0) else None
     bin_noff_bond = np.zeros((n_bins, n_b), dtype=np.float64) if (has_q and n_wm > 0) else None
@@ -1119,6 +1136,11 @@ def _run_single_temp_sse_py(
 
         # 2. Build linked-vertex list for the `m = n_ops` non-identity vertices
         m = n_ops
+        is_meas = sw >= int(n_therm)
+        meas_perp_stag = 0.0
+        meas_perp_unif = 0.0
+        meas_perp_q = np.zeros(n_q, dtype=np.float64) if (is_meas and has_q) else None
+
         if m > 0:
             v_slot = np.empty(m, dtype=np.int32)
             v_bond = np.empty(m, dtype=np.int32)
@@ -1176,10 +1198,49 @@ def _run_single_temp_sse_py(
                     link[ll] = fl
                     link[fl] = ll
 
+            M_g = m + 1
+            dirichlet_pref = beta / float((m + 1) * (m + 2))
+            step_pref_xx = 0.5 * float(m) * dirichlet_pref
+
+            def _link_gap_arc(lg: int) -> Tuple[int, int]:
+                partner = int(link[lg])
+                l_top = lg if (lg & 2) else partner
+                l_bot = partner if (lg & 2) else lg
+                va = l_top >> 2
+                vb = l_bot >> 2
+                return va + 1, (vb - va) if (vb > va) else (M_g + vb - va)
+
+            if is_meas:
+                same_seg_sum_xx = 0.0
+                for i in range(n_s):
+                    fl = int(first_leg[i])
+                    if fl < 0:
+                        c_ii_same = 0.5 * beta
+                    else:
+                        c_ii_same = 0.0
+                        cur_bot = fl
+                        while True:
+                            l_top = cur_bot + 2
+                            _, gl_i = _link_gap_arc(l_top)
+                            c_ii_same += 0.5 * dirichlet_pref * float(gl_i * (gl_i + 1))
+                            nxt_bot = int(link[l_top])
+                            if nxt_bot == fl:
+                                break
+                            cur_bot = nxt_bot
+                    same_seg_sum_xx += 0.5 * c_ii_same
+                meas_perp_stag += same_seg_sum_xx
+                meas_perp_unif += same_seg_sum_xx
+                if meas_perp_q is not None:
+                    meas_perp_q += same_seg_sum_xx
+
             # 3. Directed-loop worm updates: MUST run a FIXED configuration-independent integer `n_loops_fixed`
             # per sweep during measurements to preserve exact Markov-chain detailed balance
             # [A. W. Sandvik, AIP Conf. Proc. 1297, 135 (2010), Sec. 4.2]!
             max_single_worm = max(8192, 256 * 4 * m)
+            worm_perp_stag = 0.0
+            worm_perp_unif = 0.0
+            worm_perp_q = np.zeros(n_q, dtype=np.float64) if (is_meas and has_q) else None
+            closed_worms = 0
 
             for _ in range(n_loops_fixed):
                 start_leg = int(rng.integers(0, 4 * m))
@@ -1187,6 +1248,20 @@ def _run_single_temp_sse_py(
                 saved_vstate = v_state.copy()
                 steps_this = 0
                 closed = False
+
+                site_tail = 0
+                sgn_tail = 1.0
+                gs_tail = 0
+                gl_tail = 0
+                tmp_stag = 0.0
+                tmp_unif = 0.0
+                tmp_q = np.zeros(n_q, dtype=np.float64) if (is_meas and has_q) else None
+                if is_meas:
+                    b_tail = int(v_bond[start_leg >> 2])
+                    site_tail = int(bv[b_tail] if (start_leg & 1) else bu[b_tail])
+                    sgn_tail = float(sub_sgn[site_tail])
+                    gs_tail, gl_tail = _link_gap_arc(start_leg)
+
                 while steps_this < max_single_worm:
                     steps_this += 1
                     v_idx = cur_leg >> 2
@@ -1217,6 +1292,18 @@ def _run_single_temp_sse_py(
                     if nxt_leg == start_leg:
                         closed = True
                         break
+                    if is_meas:
+                        site_head = int(bv[b_id] if (x_leg & 1) else bu[b_id])
+                        gs_head, gl_head = _link_gap_arc(out_global_leg)
+                        delta = gs_head - gs_tail
+                        if delta < 0:
+                            delta += M_g
+                        ov = max(0, min(gl_tail, delta + gl_head) - delta) + max(0, min(gl_tail, delta + gl_head - M_g))
+                        w_xx = step_pref_xx * float(gl_tail * gl_head + ov)
+                        tmp_stag += w_xx
+                        tmp_unif += w_xx * (sgn_tail * float(sub_sgn[site_head]))
+                        if tmp_q is not None and q_tilde is not None:
+                            tmp_q += w_xx * np.real(np.conj(q_tilde[:, site_tail]) * q_tilde[:, site_head])
                     cur_leg = nxt_leg
                 if not closed:
                     v_state[:] = saved_vstate
@@ -1225,6 +1312,19 @@ def _run_single_temp_sse_py(
                     if sw < int(n_therm):
                         therm_worm_count += 1
                         therm_worm_steps += steps_this
+                    else:
+                        closed_worms += 1
+                        worm_perp_stag += tmp_stag
+                        worm_perp_unif += tmp_unif
+                        if worm_perp_q is not None and tmp_q is not None:
+                            worm_perp_q += tmp_q
+
+            if is_meas and closed_worms > 0:
+                inv_cw = 1.0 / float(closed_worms)
+                meas_perp_stag += worm_perp_stag * inv_cw
+                meas_perp_unif += worm_perp_unif * inv_cw
+                if meas_perp_q is not None and worm_perp_q is not None:
+                    meas_perp_q += worm_perp_q * inv_cw
 
             # Write updated vertex types back to `op_str` and update slice-0 `sigma`
             for vi in range(m):
@@ -1244,6 +1344,12 @@ def _run_single_temp_sse_py(
             # Zero operators in string: all spins are free!
             flips = rng.integers(0, 2, size=n_s, dtype=np.int32)
             sigma ^= flips
+            if is_meas:
+                w0 = 0.25 * beta * float(n_s)
+                meas_perp_stag += w0
+                meas_perp_unif += w0
+                if meas_perp_q is not None:
+                    meas_perp_q += w0
 
         # Adaptive cutoff & fixed loop-count calibration during thermalization ONLY
         if sw < int(n_therm):
@@ -1276,6 +1382,10 @@ def _run_single_temp_sse_py(
         bin_n2[b_idx] += float(n_ops * n_ops)
         bin_mz[b_idx] += mz_tot
         bin_mz2[b_idx] += mz_tot * mz_tot
+        bin_perp_stag_chi[b_idx] += meas_perp_stag / float(n_s)
+        bin_perp_unif_chi[b_idx] += meas_perp_unif / float(n_s)
+        if bin_perp_chi_q is not None and meas_perp_q is not None:
+            bin_perp_chi_q[b_idx] += meas_perp_q / float(n_s)
 
         # Propagate through the `m = n_ops` non-identity vertices for winding current, staggered S^z, and Matsubara chi(q, i*Omega_m)
         j_cur = np.zeros(3, dtype=np.float64)
@@ -1373,12 +1483,15 @@ def _run_single_temp_sse_py(
         "bin_mz2": bin_mz2 * inv_sw,
         "bin_stag_eq": bin_stag_eq * inv_sw,
         "bin_stag_chi": bin_stag_chi * inv_sw,
+        "bin_perp_stag_chi": bin_perp_stag_chi * inv_sw,
+        "bin_perp_unif_chi": bin_perp_unif_chi * inv_sw,
         "bin_j2": bin_j2 * inv_sw,
         "cutoff_L": int(L_cut),
         "bounce_rate": float(total_bounces) / float(max(1, total_leg_steps)),
     }
-    if has_q and bin_sq_eq is not None:
+    if has_q and bin_sq_eq is not None and bin_perp_chi_q is not None:
         out["bin_sq_eq"] = bin_sq_eq * inv_sw
+        out["bin_perp_chi_q"] = bin_perp_chi_q * inv_sw
     if has_q and n_wm > 0 and bin_chi_iw is not None and bin_mq_mean is not None and bin_noff_bond is not None:
         out["bin_chi_iw"] = bin_chi_iw * inv_sw
         out["bin_mq_mean"] = bin_mq_mean * inv_sw
@@ -1487,12 +1600,15 @@ def run_sse_thermodynamics(
                     "bin_mz2": np.asarray(d_cpp["bin_mz2"][ti], dtype=np.float64),
                     "bin_stag_eq": np.asarray(d_cpp["bin_stag_eq"][ti], dtype=np.float64),
                     "bin_stag_chi": np.asarray(d_cpp["bin_stag_chi"][ti], dtype=np.float64),
+                    "bin_perp_stag_chi": np.asarray(d_cpp["bin_perp_stag_chi"][ti], dtype=np.float64),
+                    "bin_perp_unif_chi": np.asarray(d_cpp["bin_perp_unif_chi"][ti], dtype=np.float64),
                     "bin_j2": np.asarray(d_cpp["bin_j2"][ti], dtype=np.float64),
                     "cutoff_L": int(d_cpp["cutoff_L"][ti]),
                     "bounce_rate": float(d_cpp["bounce_rate"][ti]),
                 }
                 if n_q > 0:
                     item["bin_sq_eq"] = np.asarray(d_cpp["bin_sq_eq"][ti], dtype=np.float64)
+                    item["bin_perp_chi_q"] = np.asarray(d_cpp["bin_perp_chi_q"][ti], dtype=np.float64)
                     if n_wm > 0:
                         item["bin_chi_iw"] = np.asarray(d_cpp["bin_chi_iw"][ti], dtype=np.float64)
                         item["bin_mq_mean"] = np.asarray(d_cpp["bin_mq_mean"][ti], dtype=np.complex128)
@@ -1527,6 +1643,10 @@ def run_sse_thermodynamics(
         st_eq_err = np.zeros(n_t, dtype=np.float64)
         st_chi = np.zeros(n_t, dtype=np.float64)
         st_chi_err = np.zeros(n_t, dtype=np.float64)
+        p_st_chi = np.zeros(n_t, dtype=np.float64)
+        p_st_chi_err = np.zeros(n_t, dtype=np.float64)
+        p_un_chi = np.zeros(n_t, dtype=np.float64)
+        p_un_chi_err = np.zeros(n_t, dtype=np.float64)
         rho_2d = np.zeros(n_t, dtype=np.float64)
         rho_2d_err = np.zeros(n_t, dtype=np.float64)
         rho_axes = np.zeros((n_t, 3), dtype=np.float64)
@@ -1537,6 +1657,8 @@ def run_sse_thermodynamics(
 
         sq_eq_out = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
         sq_eq_err = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
+        chi_pq_out = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
+        chi_pq_err = np.zeros((n_t, n_q), dtype=np.float64) if n_q > 0 else None
         wm_out = np.zeros((n_t, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
         chi_iw_out = np.zeros((n_t, n_q, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
         chi_iw_err = np.zeros((n_t, n_q, n_wm), dtype=np.float64) if (n_q > 0 and n_wm > 0) else None
@@ -1554,13 +1676,17 @@ def run_sse_thermodynamics(
             cut_out[ti] = int(raw["cutoff_L"])
             bounce_out[ti] = float(raw["bounce_rate"])
             if "analytic_1site" in raw:
-                uv, cv_d, mzv, chi_i = raw["analytic_1site"]
+                uv, cv_d, mzv, chi_i, chi_p1 = raw["analytic_1site"]
                 u_out[ti] = uv
                 cv_out[ti] = R_GAS_J_PER_MOL_K * cv_d
                 m_out[ti] = g_par * mzv
                 chi_out[ti] = chi_pref * chi_i + lat.chi_vv_parallel_emu_per_mol
                 st_eq[ti] = 0.25
                 st_chi[ti] = chi_i
+                p_st_chi[ti] = chi_p1
+                p_un_chi[ti] = chi_p1
+                if chi_pq_out is not None:
+                    chi_pq_out[ti, :] = chi_p1
                 continue
 
             bn = raw["bin_n"]
@@ -1590,6 +1716,8 @@ def run_sse_thermodynamics(
 
             st_eq[ti], st_eq_err[ti] = _jackknife_mean_and_err(raw["bin_stag_eq"])
             st_chi[ti], st_chi_err[ti] = _jackknife_mean_and_err(raw["bin_stag_chi"])
+            p_st_chi[ti], p_st_chi_err[ti] = _jackknife_mean_and_err(raw["bin_perp_stag_chi"])
+            p_un_chi[ti], p_un_chi_err[ti] = _jackknife_mean_and_err(raw["bin_perp_unif_chi"])
 
             bj2 = raw["bin_j2"]  # (nb, 3)
             for ax in range(3):
@@ -1600,10 +1728,12 @@ def run_sse_thermodynamics(
                 r2d_bins = j2_avg / (beta_v * float(lat.area_2d))
                 rho_2d[ti], rho_2d_err[ti] = _jackknife_mean_and_err(r2d_bins)
 
-            if n_q > 0 and sq_eq_out is not None and sq_eq_err is not None:
+            if n_q > 0 and sq_eq_out is not None and sq_eq_err is not None and chi_pq_out is not None and chi_pq_err is not None:
                 bsq = raw["bin_sq_eq"]
+                bpq = raw["bin_perp_chi_q"]
                 for iq in range(n_q):
                     sq_eq_out[ti, iq], sq_eq_err[ti, iq] = _jackknife_mean_and_err(bsq[:, iq])
+                    chi_pq_out[ti, iq], chi_pq_err[ti, iq] = _jackknife_mean_and_err(bpq[:, iq])
                 if n_wm > 0 and wm_out is not None and chi_iw_out is not None and chi_iw_err is not None and c2_out is not None:
                     assert q_3d is not None
                     wm_out[ti] = (2.0 * math.pi / beta_v) * np.arange(n_wm, dtype=np.float64)
@@ -1678,6 +1808,12 @@ def run_sse_thermodynamics(
         sign_audit=lat.sign_audit.to_dict(),
         backend_used=backend,
         elapsed_s=time.perf_counter() - t0,
+        transverse_staggered_susceptibility_per_meV=p_st_chi,
+        transverse_staggered_susceptibility_err_per_meV=p_st_chi_err,
+        transverse_uniform_susceptibility_per_meV=p_un_chi,
+        transverse_uniform_susceptibility_err_per_meV=p_un_chi_err,
+        chi_perp_static_q=chi_pq_out,
+        chi_perp_static_q_err=chi_pq_err,
     )
 
 
@@ -1850,4 +1986,447 @@ def continue_sse_dynamical_structure_factor(
         nmr_inv_t1_T_s_inv_K_inv=inv_t1_T,
         audit=audit_d,
         elapsed_s=time.perf_counter() - t0,
+    )
+
+
+@dataclass
+class Quasi2DNeelTemperatureResult:
+    """3D Néel / magnon-BEC ordering temperature `T_N` from 2D SSE QMC worm `chi_perp^{2D}(T)` + interlayer RPA."""
+
+    neel_temperature_K: float
+    neel_temperature_err_K: float
+    bkt_temperature_2d_K: float
+    j_perp_meV: float
+    z_perp: int
+    alpha_rpa: float
+    chi_perp_critical_per_meV: float
+    regime: str
+    is_su2_isotropic: bool
+    anchor_temperature_K: float
+    max_measured_chi_perp_per_meV: float
+    audit: Dict[str, Any]
+
+
+def build_stacked_honeycomb_3d_graph(
+    l1: int,
+    l2: int,
+    lz: int,
+    *,
+    J_xy: float = 1.0,
+    J_z: float | None = None,
+    J_perp_xy: float = 0.05,
+    J_perp_z: float | None = None,
+    bc: Sequence[str] | str = "periodic",
+    B_field: Sequence[float] = (0.0, 0.0, 0.0),
+    g_tensor: np.ndarray | None = None,
+    label: str | None = None,
+) -> Any:
+    """
+    Constructs a 3D AA-stacked spin-1/2 honeycomb `CrystalSpinGraph` (`N = 2 * l1 * l2 * lz` sites)
+    with intralayer XXZ coupling `(J_xy, J_z)` and vertical interlayer coupling `(J_perp_xy, J_perp_z)`
+    (`z_perp = 2` vertical neighbors per spin). For antiferromagnetic `J_perp_xy > 0` with periodic
+    `c`-axis boundary conditions, pass an even `lz` (`2, 4, 6, ...`) so the 3D bipartite lattice
+    is unfrustrated and 100% sign-problem-free in Directed-Loop SSE QMC.
+    """
+    from .lattice_graph import CrystalSpinGraph
+
+    jxy = float(J_xy)
+    jz = float(jxy if J_z is None else J_z)
+    jpxy = float(J_perp_xy)
+    jpz = float(jpxy if J_perp_z is None else J_perp_z)
+    s3 = math.sqrt(3.0)
+    j_in = np.diag([jxy, jxy, jz])
+    j_out = np.diag([jpxy, jpxy, jpz])
+    return CrystalSpinGraph.from_unit_cell(
+        bravais_vectors=[[1.0, 0.0, 0.0], [0.5, 0.5 * s3, 0.0], [0.0, 0.0, 1.0]],
+        sublattice_positions=[[0.0, 0.0, 0.0], [0.0, 1.0 / s3, 0.0]],
+        unit_cell_bonds=[
+            (0, 1, (0, 0, 0), j_in),
+            (0, 1, (0, -1, 0), j_in),
+            (0, 1, (1, -1, 0), j_in),
+            (0, 0, (0, 0, 1), j_out),
+            (1, 1, (0, 0, 1), j_out),
+        ],
+        shape=(int(l1), int(l2), int(lz)),
+        bc=bc,
+        B_field=B_field,
+        g_tensor=g_tensor,
+        optimize_1d_ordering=False,
+        label=label or f"stacked_honeycomb_{int(l1)}x{int(l2)}x{int(lz)}",
+    )
+
+
+def estimate_3d_sse_winding_crossing(
+    sse_small: SSEQMCResult,
+    L_small: float,
+    sse_large: SSEQMCResult,
+    L_large: float,
+    *,
+    L_z_small: float | None = None,
+    L_z_large: float | None = None,
+    channel: str = "xy",
+) -> Dict[str, Any]:
+    """
+    Extracts the 3D continuous Néel / magnon-BEC transition temperature `T_N` directly from the
+    scale-invariant dimensionless Pollock-Ceperley winding-number variance `<W^2>(T, L)` crossing
+    between two aspect-ratio-matched 3D SSE QMC runs (`L_small < L_large`).
+    """
+    ord_s = np.argsort(sse_small.temperatures_K)
+    ord_l = np.argsort(sse_large.temperatures_K)
+    t_s = sse_small.temperatures_K[ord_s]
+    t_l = sse_large.temperatures_K[ord_l]
+    if t_s.size != t_l.size or float(np.max(np.abs(t_s - t_l))) > 1.0e-9:
+        raise ValueError("sse_small and sse_large must share the same temperature grid.")
+
+    betas = 1.0 / (KB_MEV_PER_K * t_s)
+    lzs = float(L_small if L_z_small is None else L_z_small)
+    lzl = float(L_large if L_z_large is None else L_z_large)
+    rs = sse_small.spin_stiffness_axes_per_site_meV[ord_s]
+    rl = sse_large.spin_stiffness_axes_per_site_meV[ord_l]
+    rs_e = sse_small.spin_stiffness_axes_err_meV[ord_s]
+    rl_e = sse_large.spin_stiffness_axes_err_meV[ord_l]
+
+    ch = str(channel).strip().lower()
+    if ch == "z":
+        w2_s = (betas * float(sse_small.num_sites) / (lzs * lzs)) * rs[:, 2]
+        w2_l = (betas * float(sse_large.num_sites) / (lzl * lzl)) * rl[:, 2]
+        w2_s_err = (betas * float(sse_small.num_sites) / (lzs * lzs)) * rs_e[:, 2]
+        w2_l_err = (betas * float(sse_large.num_sites) / (lzl * lzl)) * rl_e[:, 2]
+    else:
+        w2_s = (betas * float(sse_small.num_sites) / (float(L_small) ** 2)) * (rs[:, 0] + rs[:, 1])
+        w2_l = (betas * float(sse_large.num_sites) / (float(L_large) ** 2)) * (rl[:, 0] + rl[:, 1])
+        w2_s_err = (betas * float(sse_small.num_sites) / (float(L_small) ** 2)) * np.hypot(rs_e[:, 0], rs_e[:, 1])
+        w2_l_err = (betas * float(sse_large.num_sites) / (float(L_large) ** 2)) * np.hypot(rl_e[:, 0], rl_e[:, 1])
+
+    diff = w2_l - w2_s
+    tn_K = 0.0
+    tn_err_K = 0.0
+    crossed = False
+    for i in range(t_s.size - 1):
+        if diff[i] >= 0.0 and diff[i + 1] < 0.0:
+            denom = max(1.0e-12, float(diff[i] - diff[i + 1]))
+            frac = float(diff[i]) / denom
+            dt = float(t_s[i + 1] - t_s[i])
+            tn_K = float(t_s[i]) + frac * dt
+            d_err = math.sqrt(
+                float(w2_l_err[i] ** 2 + w2_s_err[i] ** 2) * ((1.0 - frac) ** 2)
+                + float(w2_l_err[i + 1] ** 2 + w2_s_err[i + 1] ** 2) * (frac ** 2)
+            )
+            tn_err_K = dt * (d_err / denom)
+            crossed = True
+            break
+
+    return {
+        "temperatures_K": t_s.copy(),
+        "w2_small": w2_s,
+        "w2_small_err": w2_s_err,
+        "w2_large": w2_l,
+        "w2_large_err": w2_l_err,
+        "neel_temperature_K": tn_K,
+        "neel_temperature_err_K": tn_err_K,
+        "crossed": crossed,
+        "channel": ch,
+    }
+
+
+def _extract_thermodynamic_2d_bkt_K(
+    temps: np.ndarray,
+    rho_over_bkt: np.ndarray,
+    chi_L: np.ndarray,
+    is_su2: bool,
+) -> float:
+    """
+    Extracts the 2D BKT vortex-binding temperature `T_BKT` [K]:
+      - Identically `0.0 K` when `is_su2 == True` (Mermin-Wagner theorem for 2D isotropic SU(2)),
+      - Linear interpolation of `rho_s / ((2/pi) k_B T) == 1.0` when crossed on `temps`,
+      - Sub-grid superfluid tail estimate `T_0 * rho_over_bkt[0]` near `H_s` when `0.15 <= rho_over_bkt[0] < 1.0`
+        and `chi_L` is still growing at `T_0` (`H < H_s`).
+    """
+    if is_su2:
+        return 0.0
+    for i in range(temps.size - 1):
+        r0, r1 = float(rho_over_bkt[i]), float(rho_over_bkt[i + 1])
+        if r0 >= 1.0 and r1 < 1.0:
+            frac = (r0 - 1.0) / max(1.0e-12, r0 - r1)
+            return float(temps[i] + frac * (temps[i + 1] - temps[i]))
+    r_low = float(rho_over_bkt[0])
+    if r_low >= 1.0:
+        return float(temps[-1])
+    if temps.size >= 2 and r_low >= 0.15 and float(chi_L[0]) > 1.08 * float(chi_L[1]):
+        return float(temps[0]) * r_low
+    return 0.0
+
+
+def estimate_quasi2d_neel_temperature(
+    sse_2d_large: SSEQMCResult,
+    J_perp_meV: float,
+    *,
+    sse_2d_small: SSEQMCResult | None = None,
+    z_perp: int = 2,
+    alpha_rpa: float = 0.80,
+    t_bkt_K: float | None = None,
+    max_fsize_ratio: float = 1.70,
+) -> Quasi2DNeelTemperatureResult:
+    r"""
+    Determines the 3D Néel / magnon-BEC ordering temperature `T_N(H)` of a weakly coupled layered
+    quantum antiferromagnet from 2D Directed-Loop SSE QMC transverse staggered Kubo susceptibility
+    `\chi_\perp^{\mathrm{2D}}(\mathbf{Q}_{\mathrm{AF}}, T, H)` via the Yasuda-Scalapino quasi-2D
+    instability condition [D. J. Scalapino, Y. Imry & P. Pincus, *Phys. Rev. B* **11**, 2042 (1975);
+    C. Yasuda *et al.*, *Phys. Rev. Lett.* **94**, 217201 (2005)]:
+
+        \alpha_{\mathrm{RPA}} \, z_\perp |J_\perp| \, \chi_\perp^{\mathrm{2D}}(\infty, T_N, H) = 1.
+
+    - When `\chi_{\mathrm{crit}} = 1 / (\alpha_{\mathrm{RPA}} z_\perp |J_\perp|)` is crossed within the
+      finite-size-converged 2D QMC window (`\chi_\perp(L_{\mathrm{large}}) / \chi_\perp(L_{\mathrm{small}}) <= max_fsize_ratio`),
+      `T_N` is obtained directly by log-linear interpolation of the measured QMC curve (`regime="direct_qmc_crossing"`).
+    - For ultra-weak quasi-2D couplings (`J_\perp / J \sim 10^{-5} - 10^{-3}`, as in `\mathrm{YbCl_3}` where
+      `\xi_{\mathrm{2D}}(T_N) \gg L`), seamlessly continues `\chi_\perp^{\mathrm{2D}}(\infty, T)` below the
+      converged anchor temperature `T_{\mathrm{anchor}}` using the exact 2D asymptotic RG laws:
+        * **2D `SU(2)` Heisenberg (`H = 0`)**: Chakravarty-Halperin-Nelson law
+          `\chi_\perp(\infty, T) = C T \exp(4\pi \rho_s^{\mathrm{eff}} / k_B T)` (`T_{\mathrm{BKT}}(0) = 0`, `T_N(0) > 0`),
+        * **2D `U(1)` XY / field-induced BKT (`0 < H < H_s`)**: Kosterlitz-Hikami-Tsuneto law
+          `\ln \chi_\perp(\infty, T) = A + \frac{7}{4} b / \sqrt{T / T_{\mathrm{BKT}} - 1}` (`T_N(H) > T_{\mathrm{BKT}}(H)`),
+        * **Gapped polarized paramagnet (`H \ge H_s`)**: `T_N = 0.0 K` (`regime="disordered_gapped_paramagnet"`).
+    """
+    if sse_2d_large.transverse_staggered_susceptibility_per_meV.size == 0:
+        raise ValueError("sse_2d_large lacks worm transverse susceptibility data.")
+
+    order = np.argsort(sse_2d_large.temperatures_K)
+    temps = np.asarray(sse_2d_large.temperatures_K[order], dtype=np.float64)
+    chi_L = np.maximum(1.0e-12, np.asarray(sse_2d_large.transverse_staggered_susceptibility_per_meV[order], dtype=np.float64))
+    chi_err = np.asarray(sse_2d_large.transverse_staggered_susceptibility_err_per_meV[order], dtype=np.float64)
+    rho_bkt = np.asarray(sse_2d_large.spin_stiffness_over_bkt_threshold[order], dtype=np.float64)
+    is_su2 = bool(sse_2d_large.sign_audit.get("is_su2_isotropic", False))
+
+    tbkt = (
+        max(0.0, float(t_bkt_K))
+        if t_bkt_K is not None
+        else _extract_thermodynamic_2d_bkt_K(temps, rho_bkt, chi_L, is_su2)
+    )
+
+    jp = abs(float(J_perp_meV))
+    zp = max(1, int(z_perp))
+    alpha = float(alpha_rpa)
+    if alpha <= 0.0:
+        raise ValueError("alpha_rpa must be positive.")
+
+    if jp <= 1.0e-18:
+        return Quasi2DNeelTemperatureResult(
+            neel_temperature_K=tbkt,
+            neel_temperature_err_K=0.0,
+            bkt_temperature_2d_K=tbkt,
+            j_perp_meV=0.0,
+            z_perp=zp,
+            alpha_rpa=alpha,
+            chi_perp_critical_per_meV=math.inf,
+            regime="strict_2d_limit",
+            is_su2_isotropic=is_su2,
+            anchor_temperature_K=float(temps[0]),
+            max_measured_chi_perp_per_meV=float(np.max(chi_L)),
+            audit={"note": "J_perp == 0 reduces to strict 2D BKT temperature (0 for SU(2))."},
+        )
+
+    chi_crit = 1.0 / (alpha * float(zp) * jp)
+
+    if sse_2d_small is not None and sse_2d_small.transverse_staggered_susceptibility_per_meV.size > 0:
+        ord_s = np.argsort(sse_2d_small.temperatures_K)
+        chi_S = np.interp(
+            temps,
+            sse_2d_small.temperatures_K[ord_s],
+            np.maximum(1.0e-12, sse_2d_small.transverse_staggered_susceptibility_per_meV[ord_s]),
+        )
+        r_chi = chi_L / np.maximum(1.0e-12, chi_S)
+    else:
+        r_chi = np.ones_like(temps)
+
+    # Identify finite-size-converged indices `i >= idx_anchor` where `L_large` is free of box saturation
+    conv_mask = (r_chi <= float(max_fsize_ratio)) & (temps > (1.06 * tbkt if tbkt > 0.0 else 0.0))
+    conv_indices = np.nonzero(conv_mask)[0]
+    if conv_indices.size == 0:
+        idx_anchor = max(0, temps.size - 2)
+    else:
+        idx_anchor = int(conv_indices[0])
+    t_anchor = float(temps[idx_anchor])
+    chi_anchor = float(chi_L[idx_anchor])
+
+    # Case 0: Even highest T on grid already exceeds chi_crit
+    if chi_crit <= float(chi_L[-1]):
+        if temps.size >= 2 and chi_L[-2] > chi_L[-1]:
+            sl = math.log(float(chi_L[-2] / chi_L[-1])) / max(1.0e-9, math.log(float(temps[-1] / temps[-2])))
+            tn_hi = float(temps[-1]) * ((float(chi_L[-1]) / chi_crit) ** (1.0 / max(0.5, sl)))
+        else:
+            tn_hi = float(temps[-1])
+        return Quasi2DNeelTemperatureResult(
+            neel_temperature_K=tn_hi,
+            neel_temperature_err_K=0.0,
+            bkt_temperature_2d_K=tbkt,
+            j_perp_meV=jp,
+            z_perp=zp,
+            alpha_rpa=alpha,
+            chi_perp_critical_per_meV=chi_crit,
+            regime="above_grid_extrapolation",
+            is_su2_isotropic=is_su2,
+            anchor_temperature_K=t_anchor,
+            max_measured_chi_perp_per_meV=float(np.max(chi_L)),
+            audit={"max_r_chi_at_anchor": float(r_chi[idx_anchor])},
+        )
+
+    # Case 1: Direct crossing inside the converged QMC window `[idx_anchor .. n_T - 1]`!
+    for i in range(idx_anchor, temps.size - 1):
+        c0, c1 = float(chi_L[i]), float(chi_L[i + 1])
+        if c0 >= chi_crit >= c1 and c0 > c1:
+            lc0, lc1, lcc = math.log(c0), math.log(c1), math.log(chi_crit)
+            lt0, lt1 = math.log(float(temps[i])), math.log(float(temps[i + 1]))
+            frac = (lc0 - lcc) / max(1.0e-12, lc0 - lc1)
+            tn = math.exp(lt0 + frac * (lt1 - lt0))
+            rel_c_err = math.hypot((1.0 - frac) * float(chi_err[i]) / c0, frac * float(chi_err[i + 1]) / c1)
+            dlt_dlc = abs(lt1 - lt0) / max(1.0e-12, lc0 - lc1)
+            tn_err = tn * dlt_dlc * rel_c_err
+            return Quasi2DNeelTemperatureResult(
+                neel_temperature_K=tn,
+                neel_temperature_err_K=tn_err,
+                bkt_temperature_2d_K=tbkt,
+                j_perp_meV=jp,
+                z_perp=zp,
+                alpha_rpa=alpha,
+                chi_perp_critical_per_meV=chi_crit,
+                regime="direct_qmc_crossing",
+                is_su2_isotropic=is_su2,
+                anchor_temperature_K=t_anchor,
+                max_measured_chi_perp_per_meV=float(np.max(chi_L)),
+                audit={"fsize_ratio_at_crossing": float(0.5 * (r_chi[i] + r_chi[i + 1]))},
+            )
+
+    # Case 2: Gapped quantum paramagnet (`H >= H_s`, `not is_su2`, `tbkt == 0`, finite correlation length)
+    if (not is_su2) and tbkt <= 0.0:
+        # Check if even the lowest-T susceptibility fails to reach chi_crit without BKT divergence
+        max_chi = float(np.max(chi_L))
+        if max_chi < chi_crit and float(r_chi[0]) <= float(max_fsize_ratio):
+            return Quasi2DNeelTemperatureResult(
+                neel_temperature_K=0.0,
+                neel_temperature_err_K=0.0,
+                bkt_temperature_2d_K=0.0,
+                j_perp_meV=jp,
+                z_perp=zp,
+                alpha_rpa=alpha,
+                chi_perp_critical_per_meV=chi_crit,
+                regime="disordered_gapped_paramagnet",
+                is_su2_isotropic=False,
+                anchor_temperature_K=t_anchor,
+                max_measured_chi_perp_per_meV=max_chi,
+                audit={"low_T_fsize_ratio": float(r_chi[0])},
+            )
+        # Borderline H ~ H_s where chi_L crossed below idx_anchor without BKT stiffness
+        for i in range(0, idx_anchor):
+            c0, c1 = float(chi_L[i]), float(chi_L[i + 1])
+            if c0 >= chi_crit >= c1 and c0 > c1:
+                frac = (c0 - chi_crit) / max(1.0e-12, c0 - c1)
+                tn = float(temps[i] + frac * (temps[i + 1] - temps[i]))
+                return Quasi2DNeelTemperatureResult(
+                    neel_temperature_K=tn,
+                    neel_temperature_err_K=abs(float(temps[i + 1] - temps[i])) * 0.25,
+                    bkt_temperature_2d_K=0.0,
+                    j_perp_meV=jp,
+                    z_perp=zp,
+                    alpha_rpa=alpha,
+                    chi_perp_critical_per_meV=chi_crit,
+                    regime="direct_qmc_crossing_near_qcp",
+                    is_su2_isotropic=False,
+                    anchor_temperature_K=t_anchor,
+                    max_measured_chi_perp_per_meV=max_chi,
+                    audit={"low_T_fsize_ratio": float(r_chi[i])},
+                )
+        return Quasi2DNeelTemperatureResult(
+            neel_temperature_K=0.0,
+            neel_temperature_err_K=0.0,
+            bkt_temperature_2d_K=0.0,
+            j_perp_meV=jp,
+            z_perp=zp,
+            alpha_rpa=alpha,
+            chi_perp_critical_per_meV=chi_crit,
+            regime="disordered_gapped_paramagnet",
+            is_su2_isotropic=False,
+            anchor_temperature_K=t_anchor,
+            max_measured_chi_perp_per_meV=max_chi,
+            audit={"low_T_fsize_ratio": float(r_chi[0])},
+        )
+
+    # Case 3: 2D SU(2) Isotropic Heisenberg (`H = 0`, `tbkt == 0`) -> Chakravarty-Halperin-Nelson RG continuation
+    #   `chi_perp(inf, T) = chi_anchor * (T / T_anchor) * exp(B_CHN * (1/T - 1/T_anchor))`
+    if is_su2:
+        fit_end = min(temps.size, idx_anchor + 4)
+        if fit_end - idx_anchor >= 2:
+            inv_t = 1.0 / temps[idx_anchor:fit_end]
+            y_chn = np.log(chi_L[idx_anchor:fit_end] / temps[idx_anchor:fit_end])
+            dx = inv_t - inv_t[0]
+            dy = y_chn - y_chn[0]
+            denom_b = float(np.dot(dx, dx))
+            b_chn = float(np.dot(dx, dy) / denom_b) if denom_b > 1.0e-12 else (4.0 * math.pi * 0.043 / KB_MEV_PER_K)
+        else:
+            b_chn = 6.5 * t_anchor
+        b_chn = max(0.5 * t_anchor, b_chn)
+
+        # Solve `f(T) = ln(chi_anchor) + ln(T / T_anchor) + b_chn * (1/T - 1/T_anchor) == ln(chi_crit)` on `(0, T_anchor]`
+        target_ln = math.log(chi_crit)
+        lo, hi = 1.0e-5 * t_anchor, t_anchor
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            val = math.log(chi_anchor) + math.log(mid / t_anchor) + b_chn * (1.0 / mid - 1.0 / t_anchor)
+            if val > target_ln:
+                lo = mid
+            else:
+                hi = mid
+        tn = 0.5 * (lo + hi)
+        rel_anchor_err = float(chi_err[idx_anchor]) / max(1.0e-12, chi_anchor)
+        tn_err = (tn * tn / max(1.0e-6, b_chn)) * max(rel_anchor_err, 0.04 * math.log(max(1.0, chi_crit / chi_anchor)))
+        return Quasi2DNeelTemperatureResult(
+            neel_temperature_K=tn,
+            neel_temperature_err_K=tn_err,
+            bkt_temperature_2d_K=0.0,
+            j_perp_meV=jp,
+            z_perp=zp,
+            alpha_rpa=alpha,
+            chi_perp_critical_per_meV=chi_crit,
+            regime="chn_su2_rg_continuation",
+            is_su2_isotropic=True,
+            anchor_temperature_K=t_anchor,
+            max_measured_chi_perp_per_meV=float(np.max(chi_L)),
+            audit={"b_chn_K": b_chn, "anchor_chi_perp_per_meV": chi_anchor},
+        )
+
+    # Case 4: 2D U(1) XY / Field-Induced BKT (`0 < H < H_s`, `tbkt > 0`) -> Kosterlitz-Hikami-Tsuneto RG continuation
+    #   `ln chi_perp(inf, T) = ln(chi_anchor) + (7/4) * b * (1 / sqrt(T/T_BKT - 1) - 1 / sqrt(T_anchor/T_BKT - 1))`
+    t_eff_anchor = max(t_anchor, 1.06 * tbkt)
+    chi_eff_anchor = float(np.interp(t_eff_anchor, temps, chi_L))
+    x_anc = 1.0 / math.sqrt(max(1.0e-6, t_eff_anchor / tbkt - 1.0))
+
+    # Fit Kosterlitz non-universal scale `b` across converged points in `(T_eff_anchor, max(2.6 * T_BKT, T_{anchor+2})]`
+    t_fit_max = max(2.6 * tbkt, float(temps[min(temps.size - 1, idx_anchor + 2)]))
+    fit_idx = [i for i in range(idx_anchor, temps.size) if tbkt * 1.06 <= float(temps[i]) <= t_fit_max]
+    if len(fit_idx) >= 2:
+        xs_k = np.array([1.0 / math.sqrt(float(temps[i]) / tbkt - 1.0) - x_anc for i in fit_idx], dtype=np.float64)
+        ys_k = np.log(chi_L[fit_idx]) - math.log(chi_eff_anchor)
+        den_k = float(np.dot(xs_k, xs_k))
+        slope_k = float(np.dot(xs_k, ys_k) / den_k) if den_k > 1.0e-12 else (1.75 * 1.15)
+        b_kt = float(np.clip(slope_k / 1.75, 0.35, 2.20))
+    else:
+        b_kt = 1.15
+
+    rhs = math.log(max(1.0, chi_crit / chi_eff_anchor)) + 1.75 * b_kt * x_anc
+    x_tn = rhs / max(1.0e-12, 1.75 * b_kt)
+    tn = tbkt * (1.0 + 1.0 / max(1.0e-12, x_tn * x_tn))
+    tn_err = abs(tn - tbkt) * 0.12 + 0.008 * tbkt
+    return Quasi2DNeelTemperatureResult(
+        neel_temperature_K=tn,
+        neel_temperature_err_K=tn_err,
+        bkt_temperature_2d_K=tbkt,
+        j_perp_meV=jp,
+        z_perp=zp,
+        alpha_rpa=alpha,
+        chi_perp_critical_per_meV=chi_crit,
+        regime="kosterlitz_bkt_rg_continuation",
+        is_su2_isotropic=False,
+        anchor_temperature_K=t_eff_anchor,
+        max_measured_chi_perp_per_meV=float(np.max(chi_L)),
+        audit={"b_kosterlitz": b_kt, "anchor_chi_perp_per_meV": chi_eff_anchor},
     )

@@ -181,6 +181,124 @@ class TestDirectedLoopSSEQMC(unittest.TestCase):
         self.assertGreater(float(res_bkt.spin_stiffness_over_bkt_threshold[0]), 1.20)
         self.assertLess(float(res_bkt.spin_stiffness_over_bkt_threshold[1]), 0.15)
 
+    def test_worm_transverse_susceptibility_exact_ed_and_cpp_vs_python(self) -> None:
+        # 1) 4-site anisotropic XXZ ring in finite B_z: exact dense Lehmann chi_perp(q) vs C++20 and pure-Python worm estimator
+        sp_r4 = eq.SpinModelSpec(
+            family="heisenberg_xyz_chain",
+            n_sites=4,
+            boundary="periodic",
+            Jx=1.0,
+            Jy=1.0,
+            Jz=1.35,
+            B_cubic=(0.0, 0.0, 0.42),
+        )
+        temps = [5.0, 16.0]
+        q_vecs = [[0.0], [0.5 * math.pi], [math.pi]]
+
+        id2 = np.eye(2, dtype=np.complex128)
+        sx = 0.5 * np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+        sy = 0.5 * np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+        sz = 0.5 * np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+
+        def _op4(m: np.ndarray, idx: int) -> np.ndarray:
+            return np.kron(
+                np.kron(m if idx == 0 else id2, m if idx == 1 else id2),
+                np.kron(m if idx == 2 else id2, m if idx == 3 else id2),
+            )
+
+        h4 = np.zeros((16, 16), dtype=np.complex128)
+        for i in range(4):
+            j = (i + 1) % 4
+            h4 += _op4(sx, i) @ _op4(sx, j) + _op4(sy, i) @ _op4(sy, j) + 1.35 * (_op4(sz, i) @ _op4(sz, j)) - 0.42 * _op4(sz, i)
+        evals, evecs = np.linalg.eigh(h4)
+        chi_q_ed = np.zeros((len(temps), len(q_vecs)), dtype=np.float64)
+        for ti, tk in enumerate(temps):
+            beta = 1.0 / (KB_MEV_PER_K * tk)
+            bw = np.exp(-beta * (evals - evals[0]))
+            p_n = bw / float(np.sum(bw))
+            de = evals[:, None] - evals[None, :]
+            wm = np.where(np.abs(de) < 1.0e-12, beta * p_n[:, None], (p_n[None, :] - p_n[:, None]) / np.where(np.abs(de) < 1.0e-12, 1.0, de))
+            for qi, qv in enumerate(q_vecs):
+                op_q = sum(np.exp(-1.0j * qv[0] * i) * _op4(sx, i) for i in range(4))
+                m2 = np.abs(evecs.conj().T @ op_q @ evecs) ** 2
+                chi_q_ed[ti, qi] = float(np.sum(wm * m2)) / 4.0
+
+        mc_py = eq.run_sse_thermodynamics(
+            sp_r4, temps, n_therm=1500, n_sweeps=14000, n_bins=8, q_vectors=q_vecs, use_cpp=False, seed=314
+        )
+        mc_cpp = eq.run_sse_thermodynamics(
+            sp_r4, temps, n_therm=2000, n_sweeps=24000, n_bins=10, q_vectors=q_vecs, use_cpp=True, seed=314
+        )
+        assert mc_py.chi_perp_static_q is not None and mc_cpp.chi_perp_static_q is not None
+        self.assertLess(float(np.max(np.abs(mc_py.chi_perp_static_q - chi_q_ed) / chi_q_ed)), 0.045)
+        self.assertLess(float(np.max(np.abs(mc_cpp.chi_perp_static_q - chi_q_ed) / chi_q_ed)), 0.030)
+        self.assertLess(
+            float(np.max(np.abs(mc_cpp.transverse_staggered_susceptibility_per_meV - chi_q_ed[:, 2]) / chi_q_ed[:, 2])),
+            0.030,
+        )
+        self.assertLess(
+            float(np.max(np.abs(mc_cpp.transverse_uniform_susceptibility_per_meV - chi_q_ed[:, 0]) / chi_q_ed[:, 0])),
+            0.030,
+        )
+
+    def test_quasi2d_neel_temperature_and_3d_stacked_honeycomb_sse_qmc(self) -> None:
+        # 1) 3D AA-stacked honeycomb with AFM J_perp > 0: odd L_z = 3 periodic c-axis is frustrated (refused), even L_z = 4 is sign-free!
+        g3_odd = eq.build_stacked_honeycomb_3d_graph(2, 2, 3, J_xy=0.421, J_perp_xy=0.05 * 0.421)
+        aud_odd = eq.audit_sse_sign_problem(g3_odd.to_spec())
+        self.assertFalse(aud_odd.eligible)
+        self.assertIsNotNone(aud_odd.frustrated_cycle_witness)
+
+        g3_4 = eq.build_stacked_honeycomb_3d_graph(4, 4, 4, J_xy=0.421, J_perp_xy=0.05 * 0.421)
+        self.assertTrue(eq.audit_sse_sign_problem(g3_4.to_spec()).eligible)
+
+        if sse._try_load_sse_cpp() is None:
+            self.skipTest("2D/3D quasi-2D T_N cross-verification requires C++20 SSE extension.")
+
+        # 2) Quasi-2D worm-RPA T_N(H) vs direct 3D stacked-honeycomb winding crossing T_N^{3D}
+        j_mev = 0.421
+        g_mat = np.diag([3.68, 3.68, 2.44])
+        sp6 = eq.SpinModelSpec(family="kitaev_heisenberg", l1=6, l2=6, boundary="torus", J=j_mev, K=0.0)
+        sp12 = eq.SpinModelSpec(family="kitaev_heisenberg", l1=12, l2=12, boundary="torus", J=j_mev, K=0.0)
+        temps_2d = np.array([0.30, 0.55, 0.82, 1.10, 1.32, 1.55], dtype=np.float64)
+
+        # At H = 0 (SU(2)): strict 2D has T_BKT == 0, while J_perp > 0 yields finite T_N(0) > 0!
+        r6_h0 = eq.run_sse_thermodynamics(sp6, temps_2d, field_tesla=(0.0, 0.0, 0.0), g_tensor_override=g_mat, n_therm=900, n_sweeps=3600, n_bins=6, seed=501)
+        r12_h0 = eq.run_sse_thermodynamics(sp12, temps_2d, field_tesla=(0.0, 0.0, 0.0), g_tensor_override=g_mat, n_therm=800, n_sweeps=3200, n_bins=6, seed=502)
+        tn_zero_jp = eq.estimate_quasi2d_neel_temperature(r12_h0, 0.0, sse_2d_small=r6_h0)
+        self.assertEqual(tn_zero_jp.bkt_temperature_2d_K, 0.0)
+        self.assertEqual(tn_zero_jp.neel_temperature_K, 0.0)
+
+        tn_weak_h0 = eq.estimate_quasi2d_neel_temperature(r12_h0, 2.0e-4 * j_mev, sse_2d_small=r6_h0)
+        self.assertEqual(tn_weak_h0.bkt_temperature_2d_K, 0.0)
+        self.assertGreater(tn_weak_h0.neel_temperature_K, 0.45)
+        self.assertLess(tn_weak_h0.neel_temperature_K, 0.85)
+
+        # At H = 3.6 T (0 < H < H_s): T_N(J_perp > 0) > T_BKT(H) > 0, and J_perp/J = 0.05 matches direct 3D SSE QMC!
+        r6_hf = eq.run_sse_thermodynamics(sp6, temps_2d, field_tesla=(3.6, 0.0, 0.0), g_tensor_override=g_mat, n_therm=900, n_sweeps=3600, n_bins=6, seed=503)
+        r12_hf = eq.run_sse_thermodynamics(sp12, temps_2d, field_tesla=(3.6, 0.0, 0.0), g_tensor_override=g_mat, n_therm=800, n_sweeps=3200, n_bins=6, seed=504)
+        tn_weak_hf = eq.estimate_quasi2d_neel_temperature(r12_hf, 2.0e-4 * j_mev, sse_2d_small=r6_hf)
+        self.assertGreater(tn_weak_hf.bkt_temperature_2d_K, 0.65)
+        self.assertGreater(tn_weak_hf.neel_temperature_K, tn_weak_hf.bkt_temperature_2d_K)
+
+        tn_rpa_05 = eq.estimate_quasi2d_neel_temperature(r12_hf, 0.05 * j_mev, sse_2d_small=r6_hf)
+        self.assertEqual(tn_rpa_05.regime, "direct_qmc_crossing")
+
+        sp3_4 = eq.build_stacked_honeycomb_3d_graph(4, 4, 4, J_xy=j_mev, J_perp_xy=0.05 * j_mev, g_tensor=g_mat).to_spec()
+        sp3_6 = eq.build_stacked_honeycomb_3d_graph(6, 6, 6, J_xy=j_mev, J_perp_xy=0.05 * j_mev, g_tensor=g_mat).to_spec()
+        temps_3d = np.array([1.15, 1.30, 1.42, 1.55], dtype=np.float64)
+        r3_4 = eq.run_sse_thermodynamics(sp3_4, temps_3d, field_tesla=(3.6, 0.0, 0.0), g_tensor_override=g_mat, n_therm=700, n_sweeps=2800, n_bins=6, seed=505)
+        r3_6 = eq.run_sse_thermodynamics(sp3_6, temps_3d, field_tesla=(3.6, 0.0, 0.0), g_tensor_override=g_mat, n_therm=600, n_sweeps=2400, n_bins=6, seed=506)
+        cr_3d = eq.estimate_3d_sse_winding_crossing(r3_4, 4.0, r3_6, 6.0, channel="xy")
+        self.assertTrue(cr_3d["crossed"])
+        self.assertLess(abs(float(cr_3d["neel_temperature_K"]) - tn_rpa_05.neel_temperature_K), 0.12)
+
+        # Above saturation (H = 6.8 T > H_s): gapped quantum paramagnet has T_N == 0!
+        r12_hi = eq.run_sse_thermodynamics(sp12, [0.30, 0.70, 1.20], field_tesla=(6.8, 0.0, 0.0), g_tensor_override=g_mat, n_therm=600, n_sweeps=2000, n_bins=5, seed=507)
+        r6_hi = eq.run_sse_thermodynamics(sp6, [0.30, 0.70, 1.20], field_tesla=(6.8, 0.0, 0.0), g_tensor_override=g_mat, n_therm=600, n_sweeps=2000, n_bins=5, seed=508)
+        tn_hi = eq.estimate_quasi2d_neel_temperature(r12_hi, 2.0e-4 * j_mev, sse_2d_small=r6_hi)
+        self.assertEqual(tn_hi.neel_temperature_K, 0.0)
+        self.assertEqual(tn_hi.regime, "disordered_gapped_paramagnet")
+
 
 if __name__ == "__main__":
     unittest.main()

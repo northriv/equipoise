@@ -166,12 +166,16 @@ from .broken_symmetry_rpa import (
     simulate_sdw_nqr_spectrum,
 )
 from .sse_qmc import (
+    Quasi2DNeelTemperatureResult,
     SSECompiledLattice,
     SSEDynamicalContinuationResult,
     SSEQMCResult,
     SSESignAudit,
     audit_sse_sign_problem,
+    build_stacked_honeycomb_3d_graph,
     continue_sse_dynamical_structure_factor,
+    estimate_3d_sse_winding_crossing,
+    estimate_quasi2d_neel_temperature,
     run_sse_thermodynamics,
 )
 from .fluctuation_nmr import (
@@ -1435,9 +1439,13 @@ __all__ = [
     "SSECompiledLattice",
     "SSEQMCResult",
     "SSEDynamicalContinuationResult",
+    "Quasi2DNeelTemperatureResult",
     "audit_sse_sign_problem",
     "run_sse_thermodynamics",
     "continue_sse_dynamical_structure_factor",
+    "build_stacked_honeycomb_3d_graph",
+    "estimate_3d_sse_winding_crossing",
+    "estimate_quasi2d_neel_temperature",
     "TJLatticeModel",
     "TJThermodynamicsResult",
     "local_tj_space",

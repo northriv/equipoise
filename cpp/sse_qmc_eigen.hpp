@@ -117,10 +117,13 @@ struct SseQmcCppOut {
     std::vector<double> bin_mz2;        // (N_T * n_bins)
     std::vector<double> bin_stag_eq;    // (N_T * n_bins)
     std::vector<double> bin_stag_chi;   // (N_T * n_bins)
+    std::vector<double> bin_perp_stag_chi;  // (N_T * n_bins) exact worm Kubo transverse staggered chi_perp
+    std::vector<double> bin_perp_unif_chi;  // (N_T * n_bins) exact worm Kubo transverse uniform chi_perp
     std::vector<double> bin_j2;         // (N_T * n_bins * 3)
     std::vector<int> cutoff_L;          // (N_T)
     std::vector<double> bounce_rate;    // (N_T)
     std::vector<double> bin_sq_eq;      // (N_T * n_bins * N_q)
+    std::vector<double> bin_perp_chi_q; // (N_T * n_bins * N_q) exact worm Kubo transverse chi_perp(q, 0)
     std::vector<double> bin_chi_iw;     // (N_T * n_bins * N_q * N_wm)
     std::vector<cd> bin_mq_mean;        // (N_T * n_bins * N_q)
     std::vector<double> bin_noff_bond;  // (N_T * n_bins * N_b)
@@ -173,11 +176,23 @@ inline SseQmcCppOut run_sse_qmc_impl(
     out.bin_mz2.assign(n_t * nb_sz, 0.0);
     out.bin_stag_eq.assign(n_t * nb_sz, 0.0);
     out.bin_stag_chi.assign(n_t * nb_sz, 0.0);
+    out.bin_perp_stag_chi.assign(n_t * nb_sz, 0.0);
+    out.bin_perp_unif_chi.assign(n_t * nb_sz, 0.0);
     out.bin_j2.assign(n_t * nb_sz * 3, 0.0);
     out.cutoff_L.assign(n_t, 0);
     out.bounce_rate.assign(n_t, 0.0);
+    std::vector<cd> q_tilde;
     if (n_q > 0) {
         out.bin_sq_eq.assign(n_t * nb_sz * nq_sz, 0.0);
+        out.bin_perp_chi_q.assign(n_t * nb_sz * nq_sz, 0.0);
+        q_tilde.resize(nq_sz * static_cast<std::size_t>(n_sites));
+        for (int iq = 0; iq < n_q; ++iq) {
+            const cd* qp = q_phases + static_cast<std::size_t>(iq * n_sites);
+            cd* qt = q_tilde.data() + static_cast<std::size_t>(iq * n_sites);
+            for (int i = 0; i < n_sites; ++i) {
+                qt[i] = sub_sgn[i] * qp[i];
+            }
+        }
         if (n_wm > 0) {
             out.bin_chi_iw.assign(n_t * nb_sz * nq_sz * nwm_sz, 0.0);
             out.bin_mq_mean.assign(n_t * nb_sz * nq_sz, cd(0.0, 0.0));
@@ -206,6 +221,9 @@ inline SseQmcCppOut run_sse_qmc_impl(
         std::vector<cd> off_dmq_flat;  // (N_off * N_q)
         std::vector<double> taus_all;
         std::vector<cd> f_wq(nq_sz, cd(0.0, 0.0));
+        std::vector<double> meas_perp_q(nq_sz, 0.0);
+        std::vector<double> worm_perp_q(nq_sz, 0.0);
+        std::vector<double> tmp_perp_q(nq_sz, 0.0);
 
         for (std::size_t task = t0; task < t1; ++task) {
             if (outer_run_h && outer_run_h->stop_requested()) {
@@ -284,6 +302,13 @@ inline SseQmcCppOut run_sse_qmc_impl(
 
                 // 2. Linked-vertex list & fixed-count directed-loop updates
                 const int m = n_ops;
+                const bool is_meas = (sw >= n_therm);
+                double meas_perp_stag = 0.0;
+                double meas_perp_unif = 0.0;
+                if (is_meas && n_q > 0) {
+                    std::fill(meas_perp_q.begin(), meas_perp_q.end(), 0.0);
+                }
+
                 if (m > 0) {
                     v_slot.resize(static_cast<std::size_t>(m));
                     v_bond.resize(static_cast<std::size_t>(m));
@@ -345,8 +370,63 @@ inline SseQmcCppOut run_sse_qmc_impl(
                         }
                     }
 
+                    // Exact (m + 1)-gap Dirichlet arc helper for zero-variance same-link + worm transverse Kubo chi_perp
+                    const int M_g = m + 1;
+                    const double dirichlet_pref = beta / (static_cast<double>(m + 1) * static_cast<double>(m + 2));
+                    auto leg_site_of = [&](int lg) noexcept -> int {
+                        const int b_l = v_bond[static_cast<std::size_t>(lg >> 2)];
+                        return (lg & 1) ? bond_v[b_l] : bond_u[b_l];
+                    };
+                    auto link_gap_arc = [&](int lg, int& gs_out, int& gl_out) noexcept {
+                        const int partner = link[static_cast<std::size_t>(lg)];
+                        const int l_top = (lg & 2) ? lg : partner;
+                        const int l_bot = (lg & 2) ? partner : lg;
+                        const int va = l_top >> 2;
+                        const int vb = l_bot >> 2;
+                        gs_out = va + 1;
+                        gl_out = (vb > va) ? (vb - va) : (M_g + vb - va);
+                    };
+
+                    if (is_meas) {
+                        double same_seg_sum_xx = 0.0;
+                        for (int i = 0; i < n_sites; ++i) {
+                            const int fl = first_leg[static_cast<std::size_t>(i)];
+                            double c_ii_same = 0.0;
+                            if (fl < 0) {
+                                c_ii_same = 0.5 * beta;
+                            } else {
+                                int cur_bot = fl;
+                                for (;;) {
+                                    const int l_top = cur_bot + 2;
+                                    int gs_i = 0, gl_i = 0;
+                                    link_gap_arc(l_top, gs_i, gl_i);
+                                    c_ii_same += 0.5 * dirichlet_pref * static_cast<double>(gl_i) * static_cast<double>(gl_i + 1);
+                                    const int nxt_bot = link[static_cast<std::size_t>(l_top)];
+                                    if (nxt_bot == fl) break;
+                                    cur_bot = nxt_bot;
+                                }
+                            }
+                            same_seg_sum_xx += 0.5 * c_ii_same;
+                        }
+                        meas_perp_stag += same_seg_sum_xx;
+                        meas_perp_unif += same_seg_sum_xx;
+                        if (n_q > 0) {
+                            for (int iq = 0; iq < n_q; ++iq) {
+                                meas_perp_q[static_cast<std::size_t>(iq)] += same_seg_sum_xx;
+                            }
+                        }
+                    }
+
                     const int64_t max_single_worm = std::max<int64_t>(8192, static_cast<int64_t>(256) * 4 * m);
                     saved_vstate.resize(static_cast<std::size_t>(m));
+                    const double step_pref_xx = 0.5 * static_cast<double>(m) * dirichlet_pref;
+
+                    double worm_perp_stag = 0.0;
+                    double worm_perp_unif = 0.0;
+                    if (is_meas && n_q > 0) {
+                        std::fill(worm_perp_q.begin(), worm_perp_q.end(), 0.0);
+                    }
+                    int closed_worms = 0;
 
                     for (int lp = 0; lp < n_loops_fixed; ++lp) {
                         const int start_leg = static_cast<int>(rng.bounded_u32(static_cast<uint32_t>(4 * m)));
@@ -354,6 +434,19 @@ inline SseQmcCppOut run_sse_qmc_impl(
                         std::copy(v_state.begin(), v_state.end(), saved_vstate.begin());
                         int64_t steps_this = 0;
                         bool closed = false;
+
+                        int site_tail = 0, gs_tail = 0, gl_tail = 0;
+                        double sgn_tail = 1.0;
+                        double tmp_stag = 0.0, tmp_unif = 0.0;
+                        if (is_meas) {
+                            site_tail = leg_site_of(start_leg);
+                            sgn_tail = sub_sgn[site_tail];
+                            link_gap_arc(start_leg, gs_tail, gl_tail);
+                            if (n_q > 0) {
+                                std::fill(tmp_perp_q.begin(), tmp_perp_q.end(), 0.0);
+                            }
+                        }
+
                         while (steps_this < max_single_worm) {
                             ++steps_this;
                             const int v_idx = cur_leg >> 2;
@@ -380,6 +473,25 @@ inline SseQmcCppOut run_sse_qmc_impl(
                                 closed = true;
                                 break;
                             }
+                            if (is_meas) {
+                                const int site_head = (x_leg & 1) ? bond_v[b_id] : bond_u[b_id];
+                                int gs_head = 0, gl_head = 0;
+                                link_gap_arc(out_global_leg, gs_head, gl_head);
+                                int delta = gs_head - gs_tail;
+                                if (delta < 0) delta += M_g;
+                                const int ov1 = std::max(0, std::min(gl_tail, delta + gl_head) - delta);
+                                const int ov2 = std::max(0, std::min(gl_tail, delta + gl_head - M_g));
+                                const double w_xx = step_pref_xx * (static_cast<double>(gl_tail) * static_cast<double>(gl_head) + static_cast<double>(ov1 + ov2));
+                                tmp_stag += w_xx;
+                                tmp_unif += w_xx * (sgn_tail * sub_sgn[site_head]);
+                                if (n_q > 0) {
+                                    for (int iq = 0; iq < n_q; ++iq) {
+                                        const cd* qt_row = q_tilde.data() + static_cast<std::size_t>(iq * n_sites);
+                                        const cd prod = std::conj(qt_row[site_tail]) * qt_row[site_head];
+                                        tmp_perp_q[static_cast<std::size_t>(iq)] += w_xx * prod.real();
+                                    }
+                                }
+                            }
                             cur_leg = nxt_leg;
                         }
                         if (!closed) {
@@ -389,6 +501,26 @@ inline SseQmcCppOut run_sse_qmc_impl(
                             if (sw < n_therm) {
                                 ++therm_worm_count;
                                 therm_worm_steps += steps_this;
+                            } else {
+                                ++closed_worms;
+                                worm_perp_stag += tmp_stag;
+                                worm_perp_unif += tmp_unif;
+                                if (n_q > 0) {
+                                    for (int iq = 0; iq < n_q; ++iq) {
+                                        worm_perp_q[static_cast<std::size_t>(iq)] += tmp_perp_q[static_cast<std::size_t>(iq)];
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (is_meas && closed_worms > 0) {
+                        const double inv_cw = 1.0 / static_cast<double>(closed_worms);
+                        meas_perp_stag += worm_perp_stag * inv_cw;
+                        meas_perp_unif += worm_perp_unif * inv_cw;
+                        if (n_q > 0) {
+                            for (int iq = 0; iq < n_q; ++iq) {
+                                meas_perp_q[static_cast<std::size_t>(iq)] += worm_perp_q[static_cast<std::size_t>(iq)] * inv_cw;
                             }
                         }
                     }
@@ -411,6 +543,16 @@ inline SseQmcCppOut run_sse_qmc_impl(
                 } else {
                     for (int i = 0; i < n_sites; ++i) {
                         sigma[static_cast<std::size_t>(i)] ^= static_cast<uint8_t>(rng.next_u64() & 1ULL);
+                    }
+                    if (is_meas) {
+                        const double w0 = 0.25 * beta * static_cast<double>(n_sites);
+                        meas_perp_stag += w0;
+                        meas_perp_unif += w0;
+                        if (n_q > 0) {
+                            for (int iq = 0; iq < n_q; ++iq) {
+                                meas_perp_q[static_cast<std::size_t>(iq)] += w0;
+                            }
+                        }
                     }
                 }
 
@@ -469,6 +611,13 @@ inline SseQmcCppOut run_sse_qmc_impl(
                 }
 
                 const double inv_ns = 1.0 / static_cast<double>(n_sites);
+                out.bin_perp_stag_chi[g_bin] += meas_perp_stag * inv_ns;
+                out.bin_perp_unif_chi[g_bin] += meas_perp_unif * inv_ns;
+                if (n_q > 0) {
+                    for (int iq = 0; iq < n_q; ++iq) {
+                        out.bin_perp_chi_q[g_bin * nq_sz + static_cast<std::size_t>(iq)] += meas_perp_q[static_cast<std::size_t>(iq)] * inv_ns;
+                    }
+                }
                 if (n_ops == 0) {
                     const double st2 = (stag_cur * stag_cur) * inv_ns;
                     out.bin_stag_eq[g_bin] += st2;
@@ -600,12 +749,15 @@ inline SseQmcCppOut run_sse_qmc_impl(
                 out.bin_mz2[g_bin] *= inv_sw;
                 out.bin_stag_eq[g_bin] *= inv_sw;
                 out.bin_stag_chi[g_bin] *= inv_sw;
+                out.bin_perp_stag_chi[g_bin] *= inv_sw;
+                out.bin_perp_unif_chi[g_bin] *= inv_sw;
                 out.bin_j2[g_bin * 3 + 0] *= inv_sw;
                 out.bin_j2[g_bin * 3 + 1] *= inv_sw;
                 out.bin_j2[g_bin * 3 + 2] *= inv_sw;
                 if (n_q > 0) {
                     for (std::size_t iq = 0; iq < nq_sz; ++iq) {
                         out.bin_sq_eq[g_bin * nq_sz + iq] *= inv_sw;
+                        out.bin_perp_chi_q[g_bin * nq_sz + iq] *= inv_sw;
                         if (n_wm > 0) {
                             out.bin_mq_mean[g_bin * nq_sz + iq] *= inv_sw;
                             for (std::size_t m_i = 0; m_i < nwm_sz; ++m_i) {

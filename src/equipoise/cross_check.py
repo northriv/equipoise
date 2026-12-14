@@ -1939,6 +1939,20 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
             chi_ex_pi[mi] = float(np.sum(m2_mat * (p_n[:, None] - p_n[None, :]) * (-de_mat) / (de_mat * de_mat + wv * wv))) / 4.0
     mats_err = float(np.max(np.abs(sse_r4.chi_zz_matsubara[0, 1] - chi_ex_pi)))
 
+    sx_pi = sum(((-1.0) ** i) * _op4(sx, i) for i in range(4))
+    mx2_mat = np.abs(evecs.conj().T @ sx_pi @ evecs) ** 2
+    w_m0 = np.where(
+        np.abs(de_mat) < 1.0e-12,
+        beta_r4 * p_n[:, None],
+        (p_n[None, :] - p_n[:, None]) / np.where(np.abs(de_mat) < 1.0e-12, 1.0, de_mat),
+    )
+    chi_perp_pi_exact = float(np.sum(w_m0 * mx2_mat)) / 4.0
+    assert sse_r4.chi_perp_static_q is not None
+    worm_perp_rel = max(
+        abs(float(sse_r4.transverse_staggered_susceptibility_per_meV[0]) - chi_perp_pi_exact),
+        abs(float(sse_r4.chi_perp_static_q[0, 1]) - chi_perp_pi_exact),
+    ) / max(1.0e-6, chi_perp_pi_exact)
+
     cont = continue_sse_dynamical_structure_factor(sse_r4, temp_index=0, method="maxent")
     cont_sr_err = float(cont.audit["max_static_sum_rule_rel_error"])
 
@@ -1946,13 +1960,13 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     aud_tri = audit_sse_sign_problem(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))
     guardrail_ok = bool((not aud_tri.eligible) and aud_tri.frustrated_cycle_witness is not None)
 
-    disc = max(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, cont_sr_err)
+    disc = max(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, 0.25 * worm_perp_rel, cont_sr_err)
     tol = 2.5e-2
     return CrossCheckItem(
         suite="sse_qmc",
-        title="Directed-Loop SSE QMC vs Exact Gibbs (Honeycomb H||a), Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt",
-        methods_compared=("DirectedLoop_SSE_QMC", "Exact_Full_Gibbs", "Exact_TwistedBC_d2F", "Exact_Lehmann_Matsubara_MaxEnt"),
-        metric_name="max(|Δu|, 0.25·rel_Δχ, |Δρ_s|, |Δχ(π,iΩ_m)|)",
+        title="Directed-Loop SSE QMC vs Exact Gibbs (Honeycomb H||a), Twisted-BC Stiffness, Worm χ_⊥ & Matsubara/MaxEnt",
+        methods_compared=("DirectedLoop_SSE_QMC", "Exact_Full_Gibbs", "Exact_TwistedBC_d2F", "Exact_Lehmann_Worm_ChiPerp_MaxEnt"),
+        metric_name="max(|Δu|, 0.25·rel_Δχ_∥, |Δρ_s|, |Δχ_zz(π,iΩ_m)|, 0.25·rel_Δχ_⊥)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and disc <= tol),
@@ -1962,6 +1976,7 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
             "honeycomb_chi_rel": hc_chi_rel,
             "twist_rho_s_err_meV": rho_err,
             "matsubara_pi_max_err": mats_err,
+            "worm_chi_perp_pi_rel": worm_perp_rel,
         },
     )
 

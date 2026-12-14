@@ -7224,6 +7224,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             d["bin_mz2"] = make_2d_f(res.bin_mz2);
             d["bin_stag_eq"] = make_2d_f(res.bin_stag_eq);
             d["bin_stag_chi"] = make_2d_f(res.bin_stag_chi);
+            d["bin_perp_stag_chi"] = make_2d_f(res.bin_perp_stag_chi);
+            d["bin_perp_unif_chi"] = make_2d_f(res.bin_perp_unif_chi);
             {
                 py::array_t<double> arr_j2({nt_s, nb_s, py::ssize_t{3}});
                 std::memcpy(arr_j2.mutable_data(), res.bin_j2.data(), res.bin_j2.size() * sizeof(double));
@@ -7235,6 +7237,10 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 py::array_t<double> arr_sq({nt_s, nb_s, nq_s});
                 std::memcpy(arr_sq.mutable_data(), res.bin_sq_eq.data(), res.bin_sq_eq.size() * sizeof(double));
                 d["bin_sq_eq"] = arr_sq;
+
+                py::array_t<double> arr_pq({nt_s, nb_s, nq_s});
+                std::memcpy(arr_pq.mutable_data(), res.bin_perp_chi_q.data(), res.bin_perp_chi_q.size() * sizeof(double));
+                d["bin_perp_chi_q"] = arr_pq;
                 if (n_wm > 0) {
                     py::array_t<double> arr_chi({nt_s, nb_s, nq_s, nwm_s});
                     std::memcpy(arr_chi.mutable_data(), res.bin_chi_iw.data(), res.bin_chi_iw.size() * sizeof(double));
