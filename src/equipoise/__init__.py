@@ -171,12 +171,16 @@ from .sse_qmc import (
     SSEDynamicalContinuationResult,
     SSEQMCResult,
     SSESignAudit,
+    SSEThermodynamicCurveResult,
+    SSEThermodynamicMapResult,
     audit_sse_sign_problem,
     build_stacked_honeycomb_3d_graph,
     continue_sse_dynamical_structure_factor,
     estimate_3d_sse_winding_crossing,
     estimate_quasi2d_neel_temperature,
+    reconstruct_sse_thermodynamic_curves,
     run_sse_thermodynamics,
+    scan_sse_thermodynamic_map,
 )
 from .fluctuation_nmr import (
     NuclearSite,
@@ -797,7 +801,7 @@ from .versor import (
     VersorGroupM13,
 )
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 __all__ = [
     "__version__",
@@ -1441,8 +1445,12 @@ __all__ = [
     "SSEQMCResult",
     "SSEDynamicalContinuationResult",
     "Quasi2DNeelTemperatureResult",
+    "SSEThermodynamicCurveResult",
+    "SSEThermodynamicMapResult",
     "audit_sse_sign_problem",
     "run_sse_thermodynamics",
+    "reconstruct_sse_thermodynamic_curves",
+    "scan_sse_thermodynamic_map",
     "continue_sse_dynamical_structure_factor",
     "build_stacked_honeycomb_3d_graph",
     "estimate_3d_sse_winding_crossing",

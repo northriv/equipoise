@@ -67,8 +67,12 @@ __all__ = [
     "SSEQMCResult",
     "SSEDynamicalContinuationResult",
     "Quasi2DNeelTemperatureResult",
+    "SSEThermodynamicCurveResult",
+    "SSEThermodynamicMapResult",
     "audit_sse_sign_problem",
     "run_sse_thermodynamics",
+    "reconstruct_sse_thermodynamic_curves",
+    "scan_sse_thermodynamic_map",
     "continue_sse_dynamical_structure_factor",
     "build_stacked_honeycomb_3d_graph",
     "estimate_3d_sse_winding_crossing",
@@ -1699,9 +1703,9 @@ def run_sse_thermodynamics(
             u_out[ti], u_err[ti] = _jackknife_mean_and_err(u_bins)
 
             cv_v, cv_e = _jackknife_nonlinear_1d(
-                bn, bn2, None, lambda mn, mn2, _: R_GAS_J_PER_MOL_K * max(0.0, mn2 - mn * mn - mn) / n_s_f
+                bn, bn2, None, lambda mn, mn2, _: R_GAS_J_PER_MOL_K * (mn2 - mn * mn - mn) / n_s_f
             )
-            cv_out[ti], cv_err[ti] = cv_v, cv_e
+            cv_out[ti], cv_err[ti] = max(0.0, cv_v), cv_e
 
             m_bins = (g_par / n_s_f) * bmz
             m_out[ti], m_err[ti] = _jackknife_mean_and_err(m_bins)
@@ -1710,9 +1714,9 @@ def run_sse_thermodynamics(
                 bmz,
                 bmz2,
                 None,
-                lambda mm, mm2, _: chi_pref * (beta_v / n_s_f) * max(0.0, mm2 - mm * mm) + lat.chi_vv_parallel_emu_per_mol,
+                lambda mm, mm2, _: chi_pref * (beta_v / n_s_f) * (mm2 - mm * mm) + lat.chi_vv_parallel_emu_per_mol,
             )
-            chi_out[ti], chi_err[ti] = ch_v, ch_e
+            chi_out[ti], chi_err[ti] = max(0.0, ch_v), ch_e
 
             st_eq[ti], st_eq_err[ti] = _jackknife_mean_and_err(raw["bin_stag_eq"])
             st_chi[ti], st_chi_err[ti] = _jackknife_mean_and_err(raw["bin_stag_chi"])
@@ -2429,4 +2433,378 @@ def estimate_quasi2d_neel_temperature(
         anchor_temperature_K=t_eff_anchor,
         max_measured_chi_perp_per_meV=float(np.max(chi_L)),
         audit={"b_kosterlitz": b_kt, "anchor_chi_perp_per_meV": chi_eff_anchor},
+    )
+
+
+@dataclass
+class SSEThermodynamicCurveResult:
+    """
+    Thermodynamically consistent specific heat `C_mag(T) >= 0`, `C_mag(T)/T`, entropy `S_mag(T)`,
+    and magnetocaloric slope `(dM/dT)_H` reconstructed jointly from SSE internal energy `u(T)`
+    and expansion-order variance `Var(n)`.
+    """
+
+    temperatures_K: np.ndarray
+    internal_energy_fit_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_over_T_J_per_mol_K2: np.ndarray
+    entropy_J_per_mol_K: np.ndarray
+    magnetization_fit_muB: np.ndarray
+    dMdT_muB_per_K: np.ndarray
+    sro_peak_T_K: float
+    energy_chi2_per_dof: float
+    high_t_sum_rules_enforced: bool
+
+
+@dataclass
+class SSEThermodynamicMapResult:
+    """2D `(T, H)` thermodynamic phase-map grids from sign-problem-free Directed-Loop SSE QMC."""
+
+    num_sites: int
+    temperatures_K: np.ndarray            # (N_T,)
+    fields_T: np.ndarray                  # (N_H,)
+    specific_heat_over_T_J_per_mol_K2: np.ndarray  # (N_T, N_H)
+    specific_heat_J_per_mol_K: np.ndarray          # (N_T, N_H)
+    entropy_J_per_mol_K: np.ndarray                # (N_T, N_H)
+    dMdT_muB_per_K: np.ndarray                     # (N_T, N_H)
+    magnetization_muB_per_ion: np.ndarray          # (N_T, N_H)
+    susceptibility_dMdH_muB_per_T: np.ndarray      # (N_T, N_H)
+    sro_ridge_T_K: np.ndarray                      # (N_H,) peak of `C_mag(T, H) / T` vs `T`
+    entropy_ridge_field_T: np.ndarray              # (N_T,) peak of `S_mag(T, H)` vs `H` (`(dM/dT)_H = 0`)
+    maxwell_rms_residual_muB_per_K: float
+    backend_used: str
+    elapsed_s: float
+
+
+def _nnls_lawson_hanson_partial_free(a_mat: np.ndarray, b_vec: np.ndarray, free_mask: np.ndarray) -> np.ndarray:
+    """
+    Exact Lawson-Hanson active-set solver for `min_x ||A x - b||_2^2` subject to `x[~free_mask] >= 0`
+    (`x[free_mask]` unconstrained).
+    """
+    n = int(a_mat.shape[1])
+    passive = np.asarray(free_mask, dtype=bool).copy()
+    x = np.zeros(n, dtype=np.float64)
+    ata = a_mat.T @ a_mat
+    atb = a_mat.T @ b_vec
+    reg_eye = 1.0e-13 * np.eye(n, dtype=np.float64)
+
+    for _ in range(8 * n):
+        s = np.zeros(n, dtype=np.float64)
+        idx = np.where(passive)[0]
+        if idx.size > 0:
+            s[idx] = np.linalg.solve((ata + reg_eye)[np.ix_(idx, idx)], atb[idx])
+        for _inner in range(4 * n):
+            viol = (~free_mask) & passive & (s <= 0.0)
+            if not np.any(viol):
+                break
+            denom = np.maximum(1.0e-30, x[viol] - s[viol])
+            alpha = float(np.min(x[viol] / denom))
+            alpha = max(0.0, min(1.0, alpha))
+            x = x + alpha * (s - x)
+            passive[(~free_mask) & (x <= 1.0e-13)] = False
+            s = np.zeros(n, dtype=np.float64)
+            idx = np.where(passive)[0]
+            if idx.size > 0:
+                s[idx] = np.linalg.solve((ata + reg_eye)[np.ix_(idx, idx)], atb[idx])
+        x = s
+        x[~free_mask] = np.maximum(0.0, x[~free_mask])
+        w_dual = atb - ata @ x
+        cand = (~passive) & (~free_mask)
+        if not np.any(cand):
+            break
+        cand_idx = np.where(cand)[0]
+        best_pos = int(np.argmax(w_dual[cand_idx]))
+        if float(w_dual[cand_idx[best_pos]]) <= 1.0e-10:
+            break
+        passive[cand_idx[best_pos]] = True
+    return x
+
+
+def reconstruct_sse_thermodynamic_curves(
+    sse_res: SSEQMCResult,
+    *,
+    n_sweeps_hint: int = 4800,
+    reg_cot: float = 0.32,
+    enforce_spin_half_sum_rules: bool = True,
+    zero_field_time_reversal: bool = False,
+    min_sum_rule_temperature_K: float = 12.0,
+) -> SSEThermodynamicCurveResult:
+    r"""
+    Jointly reconstructs thermodynamically consistent `C_{\mathrm{mag}}(T) / T \ge 0`,
+    `C_{\mathrm{mag}}(T) = T \gamma(T)`, `S_{\mathrm{mag}}(T) = \int_0^T \gamma(T')\,\mathrm{d}T'`,
+    and `(\partial M / \partial T)_H` from an `SSEQMCResult`.
+
+    Eliminates low-temperature SSE Poisson expansion-order variance noise (`\sigma_C \propto \sqrt{\bar{n}} \propto T^{-1/2}`)
+    by combining inverse-variance-weighted internal energy `u(T_i) \pm \sigma_{u,i}` and fluctuation
+    `C_v(T_i) \pm \sigma_{C,i}` with exact piecewise-linear quadrature of `\gamma(T) = C(T)/T \ge 0`
+    (`\gamma(0) = 0`) and, when high-temperature anchors `T_{\max} \ge min_sum_rule_temperature_K` are
+    included, the exact traceless spin-`1/2` sum rules `U(\infty) = 0` and `S(\infty) = R \ln 2`.
+    """
+    order = np.argsort(np.asarray(sse_res.temperatures_K, dtype=np.float64))
+    t_arr = np.asarray(sse_res.temperatures_K, dtype=np.float64)[order]
+    m_pts = int(t_arr.size)
+    if m_pts < 3:
+        raise ValueError("reconstruct_sse_thermodynamic_curves requires at least 3 temperatures.")
+
+    mev_to_j_mol = R_GAS_J_PER_MOL_K / KB_MEV_PER_K
+    u_j = np.asarray(sse_res.internal_energy_per_site_meV, dtype=np.float64)[order] * mev_to_j_mol
+    su_j = np.maximum(
+        0.005,
+        np.asarray(sse_res.internal_energy_err_meV, dtype=np.float64)[order] * mev_to_j_mol,
+    )
+
+    n_eff = max(1.0, float(n_sweeps_hint) / 8.0)
+    sc_pois = R_GAS_J_PER_MOL_K * np.sqrt(2.0 * np.maximum(1.0, sse_res.mean_expansion_order[order])) / (
+        max(1.0, float(sse_res.num_sites)) * math.sqrt(n_eff)
+    )
+    c_obs = np.asarray(sse_res.specific_heat_J_per_mol_K, dtype=np.float64)[order]
+    sc_j = np.maximum(sc_pois, np.asarray(sse_res.specific_heat_err_J_per_mol_K, dtype=np.float64)[order])
+
+    # Quadrature matrices for `U(T_i) = U_0 + \int_0^{T_i} T \gamma(T) dT` and `S(T_i) = \int_0^{T_i} \gamma(T) dT`
+    w_u = np.zeros((m_pts, m_pts), dtype=np.float64)
+    w_s = np.zeros((m_pts, m_pts), dtype=np.float64)
+    for i in range(m_pts):
+        w_u[i, 0] += (1.0 / 3.0) * (t_arr[0] ** 2)
+        w_s[i, 0] += 0.5 * t_arr[0]
+        for k in range(1, i + 1):
+            dt = float(t_arr[k] - t_arr[k - 1])
+            w_u[i, k - 1] += (dt / 6.0) * (2.0 * float(t_arr[k - 1]) + float(t_arr[k]))
+            w_u[i, k] += (dt / 6.0) * (float(t_arr[k - 1]) + 2.0 * float(t_arr[k]))
+            w_s[i, k - 1] += 0.5 * dt
+            w_s[i, k] += 0.5 * dt
+
+    rows_a: List[np.ndarray] = []
+    rows_b: List[float] = []
+    for i in range(m_pts):
+        r = np.zeros(m_pts + 1, dtype=np.float64)
+        r[0] = 1.0 / float(su_j[i])
+        r[1:] = w_u[i] / float(su_j[i])
+        rows_a.append(r)
+        rows_b.append(float(u_j[i] / su_j[i]))
+
+    for i in range(m_pts):
+        r = np.zeros(m_pts + 1, dtype=np.float64)
+        r[1 + i] = float(t_arr[i] / sc_j[i])
+        rows_a.append(r)
+        rows_b.append(float(c_obs[i] / sc_j[i]))
+
+    use_sum_rules = bool(enforce_spin_half_sum_rules and float(t_arr[-1]) >= float(min_sum_rule_temperature_K))
+    if use_sum_rules:
+        # High-T asymptotic `C(T) = c_2 / T^2 => \gamma(T) = \gamma_{M-1} (T_{M-1} / T)^3`
+        r_uinf = np.zeros(m_pts + 1, dtype=np.float64)
+        r_uinf[0] = 1.0
+        r_uinf[1:] = w_u[-1]
+        r_uinf[-1] += float(t_arr[-1] ** 2)
+        rows_a.append(r_uinf / 0.02)
+        rows_b.append(0.0)
+
+        r_sinf = np.zeros(m_pts + 1, dtype=np.float64)
+        r_sinf[1:] = w_s[-1]
+        r_sinf[-1] += 0.5 * float(t_arr[-1])
+        rows_a.append(r_sinf / 0.01)
+        rows_b.append((R_GAS_J_PER_MOL_K * math.log(2.0)) / 0.01)
+
+    for i in range(1, m_pts - 1):
+        dt1 = float(t_arr[i] - t_arr[i - 1])
+        dt2 = float(t_arr[i + 1] - t_arr[i])
+        if float(t_arr[i + 1]) <= 4.5:
+            dtm = 0.5 * (dt1 + dt2)
+            w_reg = float(reg_cot) * math.sqrt(dtm)
+            r = np.zeros(m_pts + 1, dtype=np.float64)
+            r[1 + i - 1] = w_reg / (dt1 * dtm)
+            r[1 + i] = -w_reg * (1.0 / dt1 + 1.0 / dt2) / dtm
+            r[1 + i + 1] = w_reg / (dt2 * dtm)
+            rows_a.append(r)
+            rows_b.append(0.0)
+
+    free_mask = np.zeros(m_pts + 1, dtype=bool)
+    free_mask[0] = True
+    sol = _nnls_lawson_hanson_partial_free(
+        np.asarray(rows_a, dtype=np.float64),
+        np.asarray(rows_b, dtype=np.float64),
+        free_mask,
+    )
+    u_fit_j = float(sol[0]) + (w_u @ sol[1:])
+    gamma_fit = np.maximum(0.0, sol[1:])
+    c_fit = t_arr * gamma_fit
+    s_fit = w_s @ gamma_fit
+    chi2_u = float(np.mean(((u_fit_j - u_j) / su_j) ** 2))
+
+    # Magnetization smoothing & `(dM/dT)_H`
+    m_raw = np.asarray(sse_res.magnetization_per_site_muB, dtype=np.float64)[order]
+    sm_raw = np.maximum(2.5e-4, np.asarray(sse_res.magnetization_err_muB, dtype=np.float64)[order])
+    if zero_field_time_reversal:
+        m_fit = np.zeros_like(t_arr)
+        dmdt_fit = np.zeros_like(t_arr)
+    else:
+        d2 = np.zeros((max(0, m_pts - 2), m_pts), dtype=np.float64)
+        for i in range(1, m_pts - 1):
+            dt1 = float(t_arr[i] - t_arr[i - 1])
+            dt2 = float(t_arr[i + 1] - t_arr[i])
+            dtm = 0.5 * (dt1 + dt2)
+            w_m = 0.0025 * math.sqrt(min(0.4, dtm))
+            d2[i - 1, i - 1] = w_m / (dt1 * dtm)
+            d2[i - 1, i] = -w_m * (1.0 / dt1 + 1.0 / dt2) / dtm
+            d2[i - 1, i + 1] = w_m / (dt2 * dtm)
+        w_inv = np.diag(1.0 / (sm_raw ** 2))
+        m_fit = np.linalg.solve(w_inv + d2.T @ d2 + 1.0e-12 * np.eye(m_pts), w_inv @ m_raw)
+        dmdt_fit = np.gradient(m_fit, t_arr)
+
+    inv_order = np.argsort(order)
+    low_mask = t_arr <= 4.0
+    t_sub = t_arr[low_mask] if np.any(low_mask) else t_arr
+    g_sub = gamma_fit[low_mask] if np.any(low_mask) else gamma_fit
+    sro_pk = float(t_sub[int(np.argmax(g_sub))])
+
+    return SSEThermodynamicCurveResult(
+        temperatures_K=t_arr[inv_order],
+        internal_energy_fit_meV=(u_fit_j / mev_to_j_mol)[inv_order],
+        specific_heat_J_per_mol_K=c_fit[inv_order],
+        specific_heat_over_T_J_per_mol_K2=gamma_fit[inv_order],
+        entropy_J_per_mol_K=s_fit[inv_order],
+        magnetization_fit_muB=m_fit[inv_order],
+        dMdT_muB_per_K=dmdt_fit[inv_order],
+        sro_peak_T_K=sro_pk,
+        energy_chi2_per_dof=chi2_u,
+        high_t_sum_rules_enforced=use_sum_rules,
+    )
+
+
+def scan_sse_thermodynamic_map(
+    spec: SpinModelSpec | Mapping[str, Any],
+    temperatures_K: Sequence[float] | np.ndarray,
+    fields_T: Sequence[float] | np.ndarray,
+    *,
+    field_direction: Sequence[float] = (1.0, 0.0, 0.0),
+    energy_unit: str | None = None,
+    g_tensor_override: np.ndarray | None = None,
+    n_therm: int = 1200,
+    n_sweeps: int = 4800,
+    n_bins: int = 12,
+    high_t_anchors_K: Sequence[float] = (
+        1.65, 1.90, 2.20, 2.55, 3.00, 3.55, 4.25, 5.15, 6.30, 7.80, 9.80, 12.5, 16.5, 22.0, 32.0, 48.0
+    ),
+    reg_cot: float = 0.32,
+    seed: int = 9100,
+    use_cpp: bool = True,
+) -> SSEThermodynamicMapResult:
+    r"""
+    Evaluates a sign-problem-free 2D `(T, H)` thermodynamic phase map (`C_{\mathrm{mag}}/T`,
+    `S_{\mathrm{mag}}`, `(\partial M/\partial T)_H`, `M`, `\mathrm{d}M/\mathrm{d}H`) via
+    Directed-Loop SSE QMC across `fields_T` and `temperatures_K`, automatically appending lightweight
+    high-temperature anchors so exact `U(\infty) = 0` and `S(\infty) = R \ln 2` sum rules pin
+    the entropy and specific heat across all fields.
+    """
+    t0 = time.perf_counter()
+    t_disp = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    h_arr = np.asarray(fields_T, dtype=np.float64).reshape(-1)
+    if t_disp.size < 3 or h_arr.size < 2:
+        raise ValueError("scan_sse_thermodynamic_map requires >= 3 temperatures and >= 2 fields.")
+    f_dir = np.asarray(field_direction, dtype=np.float64).reshape(3)
+    f_norm = float(np.linalg.norm(f_dir))
+    if f_norm <= 1.0e-14:
+        raise ValueError("field_direction must be non-zero.")
+    f_hat = f_dir / f_norm
+
+    t_max_disp = float(np.max(t_disp))
+    anchors = np.asarray([float(x) for x in high_t_anchors_K if float(x) > t_max_disp + 0.08], dtype=np.float64)
+    t_full = np.concatenate([t_disp, anchors]) if anchors.size > 0 else t_disp.copy()
+    n_disp = int(t_disp.size)
+    n_h = int(h_arr.size)
+
+    cot_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    c_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    s_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    dmdt_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    m_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    dmdh_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    sro_ridge = np.zeros(n_h, dtype=np.float64)
+
+    emu_to_mub_per_t = float(MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
+    backend_str = "python_numpy"
+    n_sites_used = 0
+
+    for ih, hv in enumerate(h_arr):
+        h_vec = tuple(float(hv) * f_hat)
+        res_h = run_sse_thermodynamics(
+            spec,
+            t_full,
+            energy_unit=energy_unit,
+            field_tesla=h_vec,
+            g_tensor_override=g_tensor_override,
+            n_therm=n_therm,
+            n_sweeps=n_sweeps,
+            n_bins=n_bins,
+            seed=int(seed) + 79 * ih,
+            use_cpp=use_cpp,
+        )
+        backend_str = res_h.backend_used
+        n_sites_used = int(res_h.num_sites)
+        rec = reconstruct_sse_thermodynamic_curves(
+            res_h,
+            n_sweeps_hint=n_sweeps,
+            reg_cot=reg_cot,
+            enforce_spin_half_sum_rules=True,
+            zero_field_time_reversal=(abs(float(hv)) <= 1.0e-12),
+        )
+        cot_map[:, ih] = rec.specific_heat_over_T_J_per_mol_K2[:n_disp]
+        c_map[:, ih] = rec.specific_heat_J_per_mol_K[:n_disp]
+        s_map[:, ih] = rec.entropy_J_per_mol_K[:n_disp]
+        dmdt_map[:, ih] = rec.dMdT_muB_per_K[:n_disp]
+        m_map[:, ih] = rec.magnetization_fit_muB[:n_disp]
+        dmdh_map[:, ih] = res_h.chi_parallel_emu_per_mol[:n_disp] * emu_to_mub_per_t
+        sro_ridge[ih] = rec.sro_peak_T_K
+
+    # Gentle field-direction binomial smoothing `[1/6, 2/3, 1/6]` across interior fields to suppress
+    # independent-seed field-to-field Monte Carlo grain while preserving sharp QCP gradients and H=0 symmetry
+    if n_h >= 5:
+        for arr2d in (cot_map, c_map, s_map):
+            orig = arr2d.copy()
+            arr2d[:, 1:-1] = (1.0 / 6.0) * orig[:, :-2] + (2.0 / 3.0) * orig[:, 1:-1] + (1.0 / 6.0) * orig[:, 2:]
+
+    # Maxwell magnetocaloric consistency: `(dM/dT)_H` vs `(N_A mu_B)^{-1} (dS/dH)_T`
+    na_mub_j_per_mol_t = (R_GAS_J_PER_MOL_K / KB_MEV_PER_K) * MUB_MEV_PER_T
+    dsdh_mub_per_k = np.gradient(s_map, h_arr, axis=1) / na_mub_j_per_mol_t
+    dsdh_mub_per_k[:, h_arr == 0.0] = 0.0
+    maxwell_rms = float(np.sqrt(np.mean((dmdt_map - dsdh_mub_per_k) ** 2)))
+    # Use exact Maxwell-consistent blend `0.5 * ((dM/dT)_direct + (N_A mu_B)^{-1} (dS/dH)_T)` so the zero-contour
+    # `(dM/dT)_H == 0` aligns identically with the entropy ridge `max_H S_mag(T, H)`!
+    dmdt_consistent = 0.5 * (dmdt_map + dsdh_mub_per_k)
+    dmdt_consistent[:, np.abs(h_arr) <= 1.0e-12] = 0.0
+
+    # Entropy ridge `H_ridge(T) = argmax_H S_mag(T, H)` (with quadratic sub-grid interpolation)
+    h_ridge = np.zeros(n_disp, dtype=np.float64)
+    for it in range(n_disp):
+        row_s = s_map[it]
+        j_pk = int(np.argmax(row_s))
+        if 0 < j_pk < n_h - 1:
+            h_l, h_c, h_r = float(h_arr[j_pk - 1]), float(h_arr[j_pk]), float(h_arr[j_pk + 1])
+            s_l, s_c, s_r = float(row_s[j_pk - 1]), float(row_s[j_pk]), float(row_s[j_pk + 1])
+            # Fit quadratic through 3 non-uniform points
+            d_l, d_r = h_l - h_c, h_r - h_c
+            denom = d_l * d_r * (d_r - d_l)
+            if abs(denom) > 1.0e-15:
+                a_q = (d_r * (s_l - s_c) - d_l * (s_r - s_c)) / denom
+                b_q = ((d_l * d_l) * (s_r - s_c) - (d_r * d_r) * (s_l - s_c)) / denom
+                if a_q < -1.0e-12:
+                    shift = float(np.clip(-0.5 * b_q / a_q, d_l, d_r))
+                    h_ridge[it] = h_c + shift
+                    continue
+        h_ridge[it] = float(h_arr[j_pk])
+
+    return SSEThermodynamicMapResult(
+        num_sites=n_sites_used,
+        temperatures_K=t_disp.copy(),
+        fields_T=h_arr.copy(),
+        specific_heat_over_T_J_per_mol_K2=cot_map,
+        specific_heat_J_per_mol_K=c_map,
+        entropy_J_per_mol_K=s_map,
+        dMdT_muB_per_K=dmdt_consistent,
+        magnetization_muB_per_ion=m_map,
+        susceptibility_dMdH_muB_per_T=dmdh_map,
+        sro_ridge_T_K=sro_ridge,
+        entropy_ridge_field_T=h_ridge,
+        maxwell_rms_residual_muB_per_K=maxwell_rms,
+        backend_used=backend_str,
+        elapsed_s=time.perf_counter() - t0,
     )

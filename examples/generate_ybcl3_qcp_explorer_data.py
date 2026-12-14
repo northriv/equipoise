@@ -54,6 +54,7 @@ from equipoise.sse_qmc import (
     estimate_3d_sse_winding_crossing,
     estimate_quasi2d_neel_temperature,
     run_sse_thermodynamics,
+    scan_sse_thermodynamic_map,
 )
 from equipoise.units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, MUB_MEV_PER_T
 
@@ -61,6 +62,95 @@ from equipoise.units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, MUB_MEV_PE
 def _r(arr: Any, digits: int = 5) -> Any:
     a = np.asarray(arr, dtype=np.float64)
     return np.round(a, digits).tolist()
+
+
+def _bilinear_resample_2d(
+    t_src: np.ndarray,
+    h_src: np.ndarray,
+    z_src: np.ndarray,
+    t_dst: np.ndarray,
+    h_dst: np.ndarray,
+) -> np.ndarray:
+    """Positivity- and monotonicity-preserving 2D bilinear resampling `(t_src, h_src) -> (t_dst, h_dst)`."""
+    z_mid = np.vstack([np.interp(h_dst, h_src, z_src[it, :]) for it in range(len(t_src))])
+    return np.column_stack([np.interp(t_dst, t_src, z_mid[:, ih]) for ih in range(len(h_dst))])
+
+
+def _compute_ybcl3_sse_thermo_map_payload(
+    *,
+    j_mev: float,
+    g_mat: np.ndarray,
+    temps_zoom_dst: np.ndarray,
+    fields_zoom_dst: np.ndarray,
+    temps_full_dst: np.ndarray,
+    fields_full_dst: np.ndarray,
+) -> Dict[str, Any]:
+    """
+    Computes the sign-problem-free 2D `12x12x2` (`N = 288`, `2^288` states) Directed-Loop SSE QMC
+    thermodynamic phase map (`C_mag/T`, `S_mag`, `dM/dT`) across `0.00 - 7.60 T` and `0.06 - 1.45 K`
+    (pinned by exact high-T `U(inf) = 0` and `S(inf) = R ln 2` sum-rule anchors up to `22 K`).
+    """
+    spec288 = SpinModelSpec(
+        family="kitaev_heisenberg", l1=12, l2=12, bc_x="periodic", bc_y="periodic", J=j_mev, K=0.0
+    )
+    qmc_t_nodes = np.linspace(0.06, 1.45, 22, dtype=np.float64)
+    qmc_h_nodes = np.array(
+        [
+            0.00, 0.45, 0.90, 1.35, 1.80, 2.25, 2.70, 3.15, 3.60, 3.85,
+            4.15, 4.45, 4.75, 5.00, 5.25, 5.45, 5.62, 5.78, 5.93, 6.08,
+            6.28, 6.55, 6.85, 7.20, 7.60,
+        ],
+        dtype=np.float64,
+    )
+    n_th_map, n_sw_map, n_bin_map = 1100, 4400, 11
+    t_m0 = time.perf_counter()
+    res_map = scan_sse_thermodynamic_map(
+        spec288,
+        qmc_t_nodes,
+        qmc_h_nodes,
+        field_direction=(1.0, 0.0, 0.0),
+        energy_unit="meV",
+        g_tensor_override=g_mat,
+        n_therm=n_th_map,
+        n_sweeps=n_sw_map,
+        n_bins=n_bin_map,
+        seed=11400,
+    )
+    print(
+        f"[sse-map-288] Full-field 2D SSE QMC thermodynamic map ({len(qmc_t_nodes)}x{len(qmc_h_nodes)} + high-T anchors, "
+        f"N={res_map.num_sites}, Maxwell RMS={res_map.maxwell_rms_residual_muB_per_K:.4f} mu_B/K) "
+        f"finished in {time.perf_counter() - t_m0:.2f}s"
+    )
+
+    def _pack_view(t_dst: np.ndarray, h_dst: np.ndarray) -> Dict[str, Any]:
+        cot_v = _bilinear_resample_2d(qmc_t_nodes, qmc_h_nodes, res_map.specific_heat_over_T_J_per_mol_K2, t_dst, h_dst)
+        s_v = _bilinear_resample_2d(qmc_t_nodes, qmc_h_nodes, res_map.entropy_J_per_mol_K, t_dst, h_dst)
+        dmdt_v = _bilinear_resample_2d(qmc_t_nodes, qmc_h_nodes, res_map.dMdT_muB_per_K, t_dst, h_dst)
+        ridge_v = np.interp(t_dst, qmc_t_nodes, res_map.entropy_ridge_field_T)
+        sro_v = np.interp(h_dst, qmc_h_nodes, res_map.sro_ridge_T_K)
+        return {
+            "temperatures_K": _r(t_dst, 4),
+            "fields_T": _r(h_dst, 4),
+            "C_over_T": _r(cot_v, 4),
+            "S_mol": _r(s_v, 4),
+            "dMdT": _r(dmdt_v, 5),
+            "entropy_ridge_T": _r(ridge_v, 4),
+            "sro_ridge_T_K": _r(sro_v, 4),
+        }
+
+    return {
+        "cluster": "12×12×2 (N = 288, 2²⁸⁸ states)",
+        "num_sites": int(res_map.num_sites),
+        "sweeps_per_point": n_sw_map,
+        "bins": n_bin_map,
+        "backend": res_map.backend_used,
+        "maxwell_rms_residual": round(float(res_map.maxwell_rms_residual_muB_per_K), 5),
+        "raw_temperatures_K": _r(qmc_t_nodes, 4),
+        "raw_fields_T": _r(qmc_h_nodes, 3),
+        "raw_sro_ridge_T_K": _r(res_map.sro_ridge_T_K, 4),
+        "zoom": _pack_view(temps_zoom_dst, fields_zoom_dst),
+        "full": _pack_view(temps_full_dst, fields_full_dst),
+    }
 
 
 def _estimate_bkt_crossing_K(temps_K: np.ndarray, rho_over_bkt: np.ndarray) -> float:
@@ -503,6 +593,15 @@ def main() -> None:
         f"finished in {time.perf_counter() - t_dyn:.2f}s"
     )
 
+    sse_thermo_map = _compute_ybcl3_sse_thermo_map_payload(
+        j_mev=j_mev,
+        g_mat=g_mat,
+        temps_zoom_dst=temps_map,
+        fields_zoom_dst=fields_zoom,
+        temps_full_dst=temps_map_full,
+        fields_full_dst=fields_map_full,
+    )
+
     payload: Dict[str, Any] = {
         "software": eq.software_provenance(),
         "bec": {
@@ -608,6 +707,7 @@ def main() -> None:
             "maxent_sum_rule_rel_err": float(max_sr_err),
             "spec_omegas_meV": _r(w_spec_grid, 3),
             "chi_imag_0p5K_by_H": spectra_by_H,
+            "thermo_map": sse_thermo_map,
         },
         "exp_matsumoto2024": dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY),
     }
@@ -730,8 +830,37 @@ def update_analytic_and_exp_only() -> None:
     print(f"Recalculated all analytic BEC maps, curves & experimental fields in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 
+def update_sse_map_and_analytic_only() -> None:
+    """Computes the full-field N=288 2D SSE QMC thermodynamic map (`sse.thermo_map`) and refreshes analytic metadata."""
+    update_analytic_and_exp_only()
+    out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    j_mev = float(YBCL3_DEFAULT_PRESET["J_xy_meV"])
+    g_a = float(payload["bec"]["g_in_plane"])
+    g_c = float(payload["bec"]["g_out_of_plane"])
+    g_mat = np.diag([g_a, g_a, g_c])
+    temps_zoom = np.asarray(payload["bec"]["temperatures_K"], dtype=np.float64)
+    fields_zoom = np.asarray(payload["bec"]["fields_T"], dtype=np.float64)
+    temps_full = np.asarray(payload["bec"]["full_map"]["temperatures_K"], dtype=np.float64)
+    fields_full = np.asarray(payload["bec"]["full_map"]["fields_T"], dtype=np.float64)
+
+    payload["sse"]["thermo_map"] = _compute_ybcl3_sse_thermo_map_payload(
+        j_mev=j_mev,
+        g_mat=g_mat,
+        temps_zoom_dst=temps_zoom,
+        fields_zoom_dst=fields_zoom,
+        temps_full_dst=temps_full,
+        fields_full_dst=fields_full,
+    )
+    payload["software"] = eq.software_provenance()
+    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(f"Updated sse.thermo_map + software provenance in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
+
+
 if __name__ == "__main__":
     if "--update-analytic-only" in sys.argv:
         update_analytic_and_exp_only()
+    elif "--update-sse-map-only" in sys.argv:
+        update_sse_map_and_analytic_only()
     else:
         main()

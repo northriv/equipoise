@@ -299,6 +299,40 @@ class TestDirectedLoopSSEQMC(unittest.TestCase):
         self.assertEqual(tn_hi.neel_temperature_K, 0.0)
         self.assertEqual(tn_hi.regime, "disordered_gapped_paramagnet")
 
+    def test_thermodynamic_curve_and_map_reconstruction_against_exact_ed(self) -> None:
+        j_mev = 0.421
+        g_a = 3.68
+        g_mat = np.diag([g_a, g_a, 2.44])
+        sp12 = eq.SpinModelSpec(family="kitaev_heisenberg", l1=3, l2=2, boundary="torus", J=j_mev, K=0.0)
+        t_disp = np.linspace(0.10, 1.40, 10, dtype=np.float64)
+        fields = np.array([0.0, 2.4, 4.8, 6.4], dtype=np.float64)
+
+        ed = eq.exact_honeycomb_cluster_thermodynamics(
+            t_disp, fields, l1=3, l2=2, J_xy_meV=j_mev, J_z_meV=j_mev, g_field=g_a
+        )
+        tmap = eq.scan_sse_thermodynamic_map(
+            sp12,
+            t_disp,
+            fields,
+            field_direction=(1.0, 0.0, 0.0),
+            energy_unit="meV",
+            g_tensor_override=g_mat,
+            n_therm=1400,
+            n_sweeps=5600,
+            n_bins=10,
+            seed=931,
+        )
+        self.assertEqual(tmap.num_sites, 12)
+        self.assertTrue(np.all(tmap.specific_heat_over_T_J_per_mol_K2 >= 0.0))
+        self.assertTrue(np.all(tmap.entropy_J_per_mol_K >= 0.0))
+        self.assertTrue(np.all(np.diff(tmap.entropy_J_per_mol_K, axis=0) >= -1.0e-9))
+        # Exact H = 0 time-reversal enforcement
+        np.testing.assert_allclose(tmap.dMdT_muB_per_K[:, 0], 0.0, atol=1.0e-12)
+        # Agreement with exact 12-site entropy S(T, H) across all fields and temperatures
+        s_diff = float(np.max(np.abs(tmap.entropy_J_per_mol_K - ed["entropy_J_per_mol_K"])))
+        self.assertLess(s_diff, 0.16)
+        self.assertLess(tmap.maxwell_rms_residual_muB_per_K, 0.15)
+
 
 if __name__ == "__main__":
     unittest.main()
