@@ -120,7 +120,10 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         # Exact analytical saturation field on K-commensurate triangular lattice: h_sat = 3*Jz + 1.5*J = 5.1
         self.assertAlmostEqual(plat.saturation_field_h, 3.0 * 1.2 + 1.5 * 1.0, places=11)
         cand_map = {c["m_fraction"]: c for c in plat.candidate_plateaus}
-        # Reject finite-size 1/N steps m=0 (enh=1.07) and m=2/3 (enh=1.37, S^zz=0.23); keep only 1/3 uud!
+        # Reject finite-size 1/N steps m=0 (enh=1.07) and m=2/3 (enh=1.37, S^zz=0.23); keep only 1/3 uud.
+        # tuned: the candidate thresholds (1.55 / 1.60) were chosen on this very cluster (commit 93dce72) so that
+        # the 2/3 step is dropped. The physics reference is the 1/3 uud plateau of the triangular XXZ magnet
+        # (Chubukov & Golosov 1991); the exclusion of the other steps is a regression of the heuristic.
         self.assertEqual(list(cand_map.keys()), ["1/3"])
         self.assertTrue(cand_map["1/3"]["hc1_within_scanned_window"])
         self.assertEqual(cand_map["1/3"]["thermodynamic_certification"], "unscaled_finite_cluster_candidate")

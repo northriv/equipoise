@@ -31,7 +31,9 @@ class TestSolverOnKnownKernels(unittest.TestCase):
         self.assertAlmostEqual(_einstein(800.0, 0.1827 * math.sqrt(800.0), 256).eigenvalues[0], _einstein(800.0, 0.1827 * math.sqrt(800.0), 64).eigenvalues[0], places=6)
 
     def test_einstein_phonon_weak_coupling_tc(self):
-        # lambda = 1, mu* = 0: the eigenvalue crosses 1 at T_c / Omega_E = 0.1147 (McMillan's fit gives 0.104)
+        # lambda = 1, mu* = 0: the eigenvalue crosses 1 at T_c / Omega_E = 0.1147 (McMillan's fit gives 0.104).
+        # snapshot: 0.1147 is this solver's own crossing, not an independent reference; the bracket [0.110, 0.120]
+        # is a regression check. The independent checks are the strong-coupling limit and telescoping Z above.
         self.assertGreater(_einstein(1.0, 0.110, 128).eigenvalues[0], 1.0)
         self.assertLess(_einstein(1.0, 0.120, 128).eigenvalues[0], 1.0)
 

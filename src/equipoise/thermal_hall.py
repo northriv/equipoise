@@ -1401,7 +1401,10 @@ def compare_thermal_hall_mechanisms(
         nk=nk,
     )
 
-    maj_sign = -1 if kit.kappa > 0.0 else (1 if kit.kappa < 0.0 else 0)
+    # Chern number from the Fukui-Hatsugai-Suzuki Berry flux of the Majorana band (independent of the
+    # kappa_xy integral), so `kappa_xy/T -> (C/2) kappa_0/T` at low T is a genuine cross-check rather than
+    # a restatement of sign(kappa).
+    maj_chern = int(kit.chern_number(nk=max(31, int(nk) | 1)))
     ru_summary = res_ru.to_summary_dict()
     ru_summary["physical_regime_note"] = (
         "Evaluates topological magnons of the high-field polarized/tilted magnetic state via harmonic 1/S LSWT; "
@@ -1414,9 +1417,10 @@ def compare_thermal_hall_mechanisms(
             "kitaev_chiral_majorana": {
                 "carrier": "free_majorana_bdg",
                 "approximation_tier": "exact_solvable_free_majorana_vortex_free_sector",
-                "low_T_quantized": maj_sign != 0,
-                "low_T_limit_over_kappa0": 0.5 * float(maj_sign),
-                "chern_number": maj_sign,
+                "low_T_quantized": maj_chern != 0,
+                "low_T_limit_over_kappa0": 0.5 * float(maj_chern),
+                "chern_number": maj_chern,
+                "chern_number_method": "fukui_hatsugai_suzuki_berry_flux",
                 "kappa_xy_over_T_over_kappa0": kxy_majorana.tolist(),
             },
             "jkgamma_high_field_magnon": ru_summary,

@@ -4,7 +4,65 @@ All notable changes to Equipoise are listed here, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- **Verification rules and their enforcement** (`docs/verification_policy.md`, `docs/verification_policy.ja.md`, `CLAUDE.md`):
+  - `equipoise.verification`: `CheckRecord(name, measured, tolerance, reference_kind, signal_scale, weakness)` with reference kinds `analytic`, `independent_implementation`, `literature`, `self_consistency` and `same_code_regression`.
+  - Also in `equipoise.verification`: NaN-safe `worst()` / `within()`, `batch_zscore()` (distance to a reference in units of the batch standard error) and `assert_falsifiable()` (negative controls).
+  - `CrossCheckItem.checks`: a failed component fails the item. `strength` is `declared`, `WEAK` or `undeclared`, and `equipoise verify` prints it in a `Checks` column with the reasons a check is weak.
+  - The TPQ, disorder, CEF, plateaus and continuation suites declare their component checks.
+  - `tools/check_verification_rules.py` and the CI job `verification-rules`:
+    - Numeric expectations of four or more significant digits added to tests must carry `# ref:`, `# analytic:`, `# snapshot:`, `# calibrated:`, `# tuned:` or `# definition:`.
+    - Builtin `max`/`min` and bare comparisons are rejected in cross-check verdicts.
+    - Run it locally with `python tools/check_verification_rules.py --diff-base origin/main`.
+- **Held-out validation of fitted parameters**:
+  - `decompose_paw_fermi_contact_shells` reports `calibration_validation` (residual at every reference site other than the calibrated one) and `uncalibrated_total_MHz`. With a single reference it says the calibration is not validated.
+  - `extract_effective_ji_rates_from_kmc(holdout_kmc_result=...)` reports z-scores on held-out temperatures, `residual_dof` and `unidentified_parameters`.
+- **Wrong-model controls for analytic continuation** (`benchmark_analytic_continuation_on_impurity`): each method's L1 error is compared with the distance between the exact spectra of the model and of perturbed models (U ×0.8, ×1.2, ε_f + 0.3 meV), reported as `l1_error_over_min_control` and `resolves_model_change`.
+
 ### Fixed
+
+- **Free-Majorana Kitaev ground energy on the torus**:
+  - `free_majorana` now keeps only BCS states with the physical fermion parity s = s0 · Π u · sgn Pf K(u). `jkgamma`, `camps` and `lab` use it too.
+  - The unprojected minimum could fall below the true ground state.
+  - The homology twist is chosen from the Majorana side alone, no longer from the spin-sector energy it is compared with.
+- **Point-group labels**: D3d and D3h odd irreps built from C3v A1/A2 had their A labels swapped (A2u/A2" is z). The E pair is counted once.
+- **METTS and purification entropy**:
+  - The infinite-temperature energy u_∞ is now computed correctly.
+  - The β-integral uses Hermite quadrature with a quadrature error estimate.
+  - The entropy is no longer clipped at zero.
+- **MaxEnt default model and sum-rule stiffness**:
+  - The default-model centre comes from a weighted tail fit instead of a one-point estimate that amplified noise by ω_N².
+  - The sum-rule penalty no longer makes the Newton system so stiff that noisy inputs stalled silently.
+- **SSE NMR 1/T1** returns `None` without SU(2) symmetry. The former fallback gave 1/T1 = 0 for every XXZ model.
+- **Thermal Hall Chern number** (`compare_thermal_hall_mechanisms`): computed with Fukui–Hatsugai–Suzuki (`chern_number_method`), no longer from the sign of κ_xy.
+- **Raman solver comparison**: line shapes are compared at equal broadening (exact poles re-broadened with each method's kernel).
+- **Audits on raw output**:
+  - Padé and Nevanlinna sum rules, FLEX ARPES positivity and Σ causality, DMFT Dyson and SSE relaxation density are now reported before clipping or projection, with the after-clip values alongside.
+  - `EDDMFTResult.ph_raw_re_sigma_max_dev_meV` records the particle-hole deviation before it is overwritten.
+- **Tautological checks removed from verdicts**:
+  - Detailed balance is now measured on raw spectra; the former χ'' antisymmetry is an identity.
+  - The BEC Maxwell residual is a diagnostic only (finite differences of the same Ω).
+  - Disorder site-sum and first-moment identities are now guards, not verdicts.
+  - Pole-level KMS identities are labelled self-consistency.
+  - A NaN discrepancy no longer passes a suite.
+- **TPQ real-time dynamics**:
+  - KMS holds only up to sampling error (~1/√(N_samples d_eff)), not exactly.
+  - The suite and the C++ parity test now compare 8 independent batches with exact Lehmann in standard-error units (z ≤ 3.5; measured 0.42–0.98 over six seeds, 2.2–8.2 for a wrong temperature).
+  - The cTPQ/mTPQ audit says it reuses the same random vectors.
+- **Cross-check tolerances relative to the signal**:
+  - disorder: SDRG gap vs ED, relative, tol 2 J_weak/J_strong.
+  - CEF: RLK 1e-2 relative, multilevel χ 1e-4 relative.
+  - plateaus: Fisher vs MC as a z-score ≤ 4.
+  - continuation: L1 error relative to the wrong-model controls.
+- **Tests that matched the code's own output**:
+  - Pr³⁺ γ_J is now Hutchings' 272/4459455 (the special case is removed).
+  - The README golden test checks the CFT values 3/(2π²), 1/π² and 1/(2π²) instead of snapshots alone.
+  - The KMC rate test validates on held-out temperatures with a negative control.
+  - Calibrated, tuned and snapshot expectations are tagged as such.
+- **README and physics_validation claims** that no longer held:
+  - "KMS-exact" real-time cTPQ, "KMS < 10⁻¹³", "Maxwell residual < 10⁻¹¹" and the SSE "< 3.5σ" (the SSE suite tolerance is absolute/relative).
+  - The cross-check table now lists the measured values of the changed suites.
 
 - **Open-chain Luttinger-liquid slope fit** (`tll_cft_block_s2_reference`, used by the spin-1/2 chain, Hubbard and impurity solvers): with open boundaries (e.g. next to a vacancy) the even/odd alternation of the block fluctuations does not decay, and a decaying staggered term left it in the slope, halving the fitted value (16-site Heisenberg chain: `0.0127` instead of about `0.025` for `⟨(S_R^z)^2⟩`). Even and odd block lengths are now fitted together with `(-1)^R` and `(-1)^R ln d` columns; free fermions give `0.0512` against the exact `1/(2π²) = 0.0507` for `L = 16 … 256`. The 1D-chain explorer shows the corrected slopes (`0.0718` against `3/(4π²) = 0.0760`).
 - **Explorer navigation and portal**: every page and every `examples/build_*_html.py` template now carries the same navigation bar, generated from `tools/update_explorer_nav.py` (four pages added in 0.9.0 were missing from thirteen pages). Portal cards show each page's current heading, a method badge and a physics description; the multi-solver audit page has its own "Numerical methods and cross-checks" group. Stale browser titles fixed on three generated pages, and four upstream pages have physics-first headings and tab labels.

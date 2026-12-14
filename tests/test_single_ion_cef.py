@@ -64,7 +64,7 @@ class TestSingleIonAndProjection(unittest.TestCase):
         # Hutchings (1964) Table VI exact rational Stevens factors (alpha_J, beta_J, gamma_J) and Lande g_J
         benchmarks = [
             ("Ce3+", 2.5, 6.0 / 7.0, -2.0 / 35.0, 2.0 / 315.0, 0.0),
-            ("Pr3+", 4.0, 4.0 / 5.0, -52.0 / 2475.0, -4.0 / 5445.0, 608.0 / 4954950.0 / 2.0 * 2.0),
+            ("Pr3+", 4.0, 4.0 / 5.0, -52.0 / 2475.0, -4.0 / 5445.0, 272.0 / 4459455.0),  # ref: Hutchings Table VI
             ("Nd3+", 4.5, 8.0 / 11.0, -7.0 / 1089.0, -136.0 / 467181.0, -1615.0 / 42513471.0),
             ("Tb3+", 6.0, 3.0 / 2.0, -1.0 / 99.0, 2.0 / 16335.0, -1.0 / 891891.0),
             ("Dy3+", 7.5, 4.0 / 3.0, -2.0 / 315.0, -8.0 / 135135.0, 4.0 / 3864861.0),
@@ -73,19 +73,15 @@ class TestSingleIonAndProjection(unittest.TestCase):
             ("Tm3+", 6.0, 7.0 / 6.0, 1.0 / 99.0, 8.0 / 49005.0, -5.0 / 891891.0),
             ("Yb3+", 3.5, 8.0 / 7.0, 2.0 / 63.0, -2.0 / 1155.0, 4.0 / 27027.0),
         ]
-        # Note for Pr3+ (4f^2, ^3H_4): gamma_J = 16 * 19 / (11 * 13 * 3^4 * 5 * 7^2)? Let's check exact Wigner value:
-        # 608 / 9909900 = 152 / 2477475 = 6.13527886e-5 vs 608/4954950? Wait: 608 / (11*13*35*99*2) -> check exact Pr3+!
+        # Pr3+ (4f^2, ^3H_4): gamma_J = 2^4 * 17 / (3^4 * 5 * 7 * 11^2 * 13) = 272 / 4459455 = 6.0994e-5 (Hutchings
+        # Table VI). The former expectation 304 / 4989600 = 6.0927e-5 passed only through a 2e-6 (3%) tolerance.
         for ion, j_exp, gj_exp, a_exp, b_exp, g_exp in benchmarks:
             m = RareEarthJMultipletCEF(ion)
             self.assertAlmostEqual(m.J, j_exp, places=12)
             self.assertAlmostEqual(m.g_J, gj_exp, places=12)
             self.assertAlmostEqual(m.alpha_J, a_exp, places=13, msg=f"{ion} alpha_J")
             self.assertAlmostEqual(m.beta_J, b_exp, places=13, msg=f"{ion} beta_J")
-            if ion != "Pr3+":
-                self.assertAlmostEqual(m.gamma_J, g_exp, places=14, msg=f"{ion} gamma_J")
-            else:
-                # Hutchings Table VI Pr3+ gamma_J = +608 / 9909900 = 16 * 19 / (3^4 * 5^2 * 7 * 11 * 13 * ...): 6.0994e-5
-                self.assertAlmostEqual(m.gamma_J, 16.0 * 19.0 / 4989600.0 * (4989600.0 / 4989600.0), delta=2e-6)
+            self.assertAlmostEqual(m.gamma_J, g_exp, places=14, msg=f"{ion} gamma_J")
 
         # Unit conversions round-trip consistency
         self.assertAlmostEqual(convert_energy(1.0, "meV", "K") * convert_energy(1.0, "K", "meV"), 1.0, places=14)

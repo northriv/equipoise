@@ -6082,6 +6082,11 @@ def decompose_paw_fermi_contact_shells(
     reference_gipaw_MHz :
         Optional `{0-based_atom_index: gipaw_column_MHz}` from `gipaw.x` (`----- Fermi contact in MHz -----`
         `GIPAW` column) to calibrate the radial prefactor identically to `gipaw.x`'s `<PP_GIPAW_ORBITAL>` set.
+        The single scale factor is fitted on the reference site with the largest `|MHz|`; that site then
+        reproduces its own reference *by construction* (`sites[i]["calibrated_on"] = True`) and is not a
+        test of the decomposition.  Every other reference site is a held-out check, reported in
+        `calibration_validation` (predicted vs reference MHz); with a single reference site
+        `calibration_validated` is `False` and a note says so.
     """
     if int(nspin) != 2:
         raise ValueError("decompose_paw_fermi_contact_shells requires spin-polarized `nspin = 2` `paw.txt`.")
@@ -6212,14 +6217,48 @@ def decompose_paw_fermi_contact_shells(
 
     # Base SI MHz prefactor: A_FC [MHz] = gamma_n [MHz/T] * HFI_FC_SPIN_COUPLING_T_PER_AU * delta_rho(0)
     mhz_per_au = gamma_val * HFI_FC_SPIN_COUPLING_T_PER_AU
+    def _raw_site_mhz(at_idx: int) -> float:
+        d_bec_at = becsum[0, int(at_idx)] - becsum[1, int(at_idx)]
+        return float(mhz_per_au * sum(float(d_bec_at[off]) * kij for _, off, kij in pair_specs))
+
     cal_factor = 1.0
+    cal_site: int | None = None
+    cal_note = "no reference_gipaw_MHz given: uncalibrated first-principles prefactor"
+    validation: Dict[int, Dict[str, float]] = {}
     if reference_gipaw_MHz:
+        for at_ref in reference_gipaw_MHz:
+            if not 0 <= int(at_ref) < nat:
+                raise ValueError(f"reference_gipaw_MHz site {at_ref} is outside [0, {nat}).")
         # Calibrate exact radial factor on the reference site with largest |MHz|
         best_at, best_mhz = max(reference_gipaw_MHz.items(), key=lambda kv: abs(float(kv[1])))
-        d_bec_ref = becsum[0, int(best_at)] - becsum[1, int(best_at)]
-        raw_mhz_ref = mhz_per_au * sum(float(d_bec_ref[off]) * kij for _, off, kij in pair_specs)
+        raw_mhz_ref = _raw_site_mhz(int(best_at))
         if abs(raw_mhz_ref) > 1.0e-12:
             cal_factor = float(best_mhz) / raw_mhz_ref
+            cal_site = int(best_at)
+        # Held-out validation: every *other* reference site is predicted with the fitted factor.
+        for at_ref, ref_mhz in reference_gipaw_MHz.items():
+            if cal_site is not None and int(at_ref) == cal_site:
+                continue
+            pred = cal_factor * _raw_site_mhz(int(at_ref))
+            resid = pred - float(ref_mhz)
+            validation[int(at_ref)] = {
+                "reference_MHz": float(ref_mhz),
+                "predicted_MHz": float(pred),
+                "residual_MHz": float(resid),
+                "rel_residual": float(abs(resid) / max(abs(float(ref_mhz)), 1.0e-12)),
+            }
+        if cal_site is None:
+            cal_note = "reference site has zero uncalibrated contact density: calibration skipped"
+        elif validation:
+            cal_note = (
+                f"calibrated on site {cal_site} (reproduces its reference by construction); "
+                f"{len(validation)} held-out reference site(s) in calibration_validation"
+            )
+        else:
+            cal_note = (
+                f"calibrated on site {cal_site}, which reproduces its reference by construction; "
+                "no held-out reference site, so the calibration is not validated"
+            )
 
     eff_mhz_per_au = mhz_per_au * cal_factor
     sites_out: Dict[int, Dict[str, Any]] = {}
@@ -6242,6 +6281,8 @@ def decompose_paw_fermi_contact_shells(
             "total_one_center_field_T": tot_T,
             "pair_contributions_MHz": terms_mhz,
             "pair_contributions_field_T": terms_T,
+            "uncalibrated_total_MHz": float(mhz_per_au * drho_tot),
+            "calibrated_on": bool(cal_site is not None and at_i == cal_site),
         }
 
     return {
@@ -6252,6 +6293,10 @@ def decompose_paw_fermi_contact_shells(
         "s_wave_channels": [sc["unique_label"] for sc in s_channels],
         "contact_kernel": kernel_norm,
         "calibration_factor": float(cal_factor),
+        "calibration_site": cal_site,
+        "calibration_validation": validation,
+        "calibration_validated": bool(validation),
+        "calibration_note": cal_note,
         "sites": sites_out,
     }
 

@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 import numpy as np
 
 from .bec_qcp import Quasi2DMagnonBECModel
-from .verification import within, worst
+from .verification import CheckRecord, batch_zscore, within, worst
 from .classical_mc import exact_fisher_1d_classical_chain, run_classical_spin_mc
 from .disorder import (
     fit_stretched_exponential_recovery,
@@ -557,8 +557,8 @@ def compare_finite_t_solvers(
                 rsse = run_sse_thermodynamics(
                     sp,
                     temps,
-                    n_therm=max(500, 2 * int(qmc_therm_sweeps)),
-                    n_sweeps=max(3000, 5 * int(qmc_meas_sweeps)),
+                    n_therm=max(500, 2 * int(qmc_therm_sweeps)),  # verification: ok (integer sweep count)
+                    n_sweeps=max(3000, 5 * int(qmc_meas_sweeps)),  # verification: ok (integer sweep count)
                     seed=int(seed),
                 )
                 aligned_z = bool(
@@ -776,11 +776,27 @@ class CrossCheckItem:
     passed: bool
     elapsed_s: float
     details: Dict[str, Any] = field(default_factory=dict)
+    # Per-component verdicts with their reference kind and signal scale (`verification.CheckRecord`), so the
+    # report can show what each comparison is against and flag checks that are weak by construction.
+    checks: Tuple[CheckRecord, ...] = ()
 
     def __post_init__(self) -> None:
-        # A NaN / inf discrepancy is a failed computation, never a pass.
+        # A NaN / inf discrepancy is a failed computation, never a pass; so is any failed component check.
         if not within(self.measured_discrepancy, self.tolerance):
             self.passed = False
+        if any(not c.passed for c in self.checks):
+            self.passed = False
+
+    @property
+    def weak_reasons(self) -> List[str]:
+        return [f"{c.name}: {r}" for c in self.checks for r in c.weak_reasons]
+
+    @property
+    def strength(self) -> str:
+        """`"declared"` (every component check states its reference, none weak), `"WEAK"`, or `"undeclared"`."""
+        if not self.checks:
+            return "undeclared"
+        return "WEAK" if self.weak_reasons else "declared"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -793,6 +809,9 @@ class CrossCheckItem:
             "passed": self.passed,
             "elapsed_s": round(self.elapsed_s, 4),
             "details": self.details,
+            "strength": self.strength,
+            "weak_reasons": self.weak_reasons,
+            "checks": [c.to_dict() for c in self.checks],
         }
 
 
@@ -824,17 +843,22 @@ class CrossCheckSuiteReport:
     def format_table(self) -> str:
         lines: List[str] = [
             f"=== Equipoise Multi-Method Cross-Verification Suite ({self.num_passed}/{len(self.items)} PASSED in {self.total_elapsed_s:.2f}s) ===",
-            f"{'Suite':<26s} {'Methods Compared':<38s} {'Discrepancy':>13s} {'Tol':>10s} {'Status':>7s}",
-            "-" * 98,
+            f"{'Suite':<26s} {'Methods Compared':<38s} {'Discrepancy':>13s} {'Tol':>10s} {'Status':>7s} {'Checks':>11s}",
+            "-" * 110,
         ]
+        weak_lines: List[str] = []
         for it in self.items:
             m_str = " <-> ".join(it.methods_compared)
             if len(m_str) > 37:
                 m_str = m_str[:34] + "..."
             st = "PASS" if it.passed else "FAIL"
             lines.append(
-                f"{it.suite:<26s} {m_str:<38s} {it.measured_discrepancy:>13.3e} {it.tolerance:>10.1e} {st:>7s}"
+                f"{it.suite:<26s} {m_str:<38s} {it.measured_discrepancy:>13.3e} {it.tolerance:>10.1e} {st:>7s} {it.strength:>11s}"
             )
+            weak_lines.extend(f"  WEAK {it.suite}: {r}" for r in it.weak_reasons)
+        if weak_lines:
+            lines.append("Weak component checks (passing them says little):")
+            lines.extend(weak_lines)
         return "\n".join(lines)
 
 
@@ -865,7 +889,7 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=(within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         details={
             "gs_err_per_spin": gs_err,
@@ -893,7 +917,7 @@ def _suite_stabilizer_vs_statevector(seed: int) -> CrossCheckItem:
         metric_name="max |ΔE0/P|",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=(within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -917,7 +941,7 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
         metric_name="max(|E_bond + 2/3|, |ΔE0/L|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=(within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -945,7 +969,7 @@ def _suite_fermion_and_kondo(seed: int) -> CrossCheckItem:
         metric_name="max |ΔE0/mode|",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=(within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -970,7 +994,7 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
         metric_name="max(|Δu| [meV], |Δχ_zz| [emu/mol])",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(rep.all_consistent and disc <= tol),
+        passed=(rep.all_consistent and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -1006,7 +1030,7 @@ def _suite_dynamics_and_nmr_t1(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔC_ab(t)|, 0.1·rel_err(1/T1))",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(rep.passed and disc <= tol),
+        passed=(rep.passed and within(disc, tol)),
         elapsed_s=rep.elapsed_s,
         details={"t1_rel_diff": rep.nmr_inv_t1_max_rel_diff, "wightman_diff": rep.wightman_tensor_max_abs_diff},
     )
@@ -1023,12 +1047,13 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
         proj, {"angle": 90, "axis": "z", "t1": t1, "t2": t2, "t3": t3, "t4": t4}, method="second_order_sw"
     )
     rlk = rau_lee_kee_perturbative_jkgamma(t1=t1, t2=t2, t3=t3, t4=t4, U=8000.0, J_hund=800.0)
-    rlk_diff = worst(
-        abs(b_sw.J_meV - rlk["J_meV"]),
-        abs(b_sw.K_meV - rlk["K_meV"]),
-        abs(b_sw.Gamma_meV - rlk["Gamma_meV"]),
-        abs(b_sw.Gamma_prime_meV - rlk["Gamma_prime_meV"]),
-    )
+    # Every coupling here is O(t^2/U) ~ 1e-3 meV, so an absolute meV tolerance would accept all-zero output:
+    # compare relative to the largest coupling. Measured 2.3e-3 - 3.7e-3 (higher-order zeta / J_H, t / U).
+    sw_vec = np.array([b_sw.J_meV, b_sw.K_meV, b_sw.Gamma_meV, b_sw.Gamma_prime_meV], dtype=np.float64)
+    rlk_vec = np.array([rlk["J_meV"], rlk["K_meV"], rlk["Gamma_meV"], rlk["Gamma_prime_meV"]], dtype=np.float64)
+    rlk_scale = float(np.max(np.abs(rlk_vec)))
+    rlk_diff = float(np.max(np.abs(sw_vec - rlk_vec))) / worst(rlk_scale, 1.0e-300)
+    rlk_tol = 1.0e-2
     # 2) Multi-level CEF dimer: LocalMultipletExpansion exact_full vs TFD Purification on d=4 kept CEF quartet
     ion_yb = solve_single_ion({"shell": "Yb3+", "crystal_field": {"B20": -0.04, "B40": 0.002, "B44": 0.01}})
     lme = LocalMultipletExpansion.from_angular_momentum_exchange(
@@ -1040,19 +1065,35 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
     )
     r_lme_ex = lme.solve((5.0, 20.0), method="exact_full")
     r_lme_pu = lme.solve((5.0, 20.0), method="purification", chi_max=16)
-    lme_diff = float(np.max(np.abs(r_lme_ex.chi_kubo_tensor_emu_per_mol - r_lme_pu.chi_kubo_tensor_emu_per_mol)))
-    disc = worst(rlk_diff, lme_diff)
-    tol = 2.5e-3
+    chi_scale = float(np.max(np.abs(r_lme_ex.chi_kubo_tensor_emu_per_mol)))
+    lme_diff = float(np.max(np.abs(r_lme_ex.chi_kubo_tensor_emu_per_mol - r_lme_pu.chi_kubo_tensor_emu_per_mol))) / worst(
+        chi_scale, 1.0e-300
+    )
+    lme_tol = 1.0e-4  # chi_max = 16 keeps the full d^2 = 16 space; only the imaginary-time step remains (2e-6)
+    # Components in units of their own tolerance.
+    disc = worst(rlk_diff / rlk_tol, lme_diff / lme_tol)
+    tol = 1.0
     return CrossCheckItem(
         suite="cef_downfolding_multilevel",
         title="2-Site Fock Exchange Downfolding vs Rau-Lee-Kee Formula & Multi-Level CEF Exact vs Purification",
         methods_compared=("Fock_2Site_Downfolding", "Rau_Lee_Kee_Analytic", "MultiLevel_CEF_Exact_vs_TFD"),
-        metric_name="max(|Δ(J,K,Γ,Γ')| [meV], |Δχ_CEF| [emu/mol])",
+        metric_name="max(rel_Δ(J,K,Γ,Γ') / 1e-2, rel_Δχ_CEF / 1e-4)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=within(disc, tol),
         elapsed_s=time.perf_counter() - t0,
-        details={"rlk_max_diff_meV": rlk_diff, "multilevel_chi_diff": lme_diff},
+        checks=(
+            CheckRecord("fock_sw_vs_rau_lee_kee", rlk_diff, rlk_tol, "analytic", 1.0,
+                        note="relative to the largest coupling (~1e-3 meV)"),
+            CheckRecord("multilevel_cef_exact_vs_purification", lme_diff, lme_tol, "independent_implementation", 1.0,
+                        note="relative to max |chi|"),
+        ),
+        details={
+            "rlk_max_rel_diff": rlk_diff,
+            "rlk_coupling_scale_meV": rlk_scale,
+            "multilevel_chi_rel_diff": lme_diff,
+            "multilevel_chi_scale_emu_per_mol": chi_scale,
+        },
     )
 
 
@@ -1085,7 +1126,7 @@ def _suite_impurity_and_dmft_limits(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔA(w)|, |ΔG_U0|, |Δ-t^2 G_imp|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=(within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         details={"spectral_diff": spec_diff, "u0_greens_err": u0_err, "dmft_self_consistency_err": dmft_err},
     )
@@ -1120,7 +1161,7 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     plat_ss = solve_magnetization_plateaus(sp_ss)
     e_ss_ed = float(cmp_ss["comparison"]["per_solver"]["ed"]["energy_per_spin"])
     e_ss_camps = float(cmp_ss["comparison"]["per_solver"]["camps"]["energy_per_spin"])
-    e_ss_plat = float(min(s["energy_per_spin_zero_field"] for s in plat_ss.sectors))
+    e_ss_plat = float(np.min(np.array([s["energy_per_spin_zero_field"] for s in plat_ss.sectors], dtype=np.float64)))
     err_ss = worst(abs(e_ss_ed - (-0.375)), abs(e_ss_camps - (-0.375)), abs(e_ss_plat - (-0.375)))
 
     # 3) Open 1D Classical O(3) Heisenberg Chain: Fisher (1964) analytical exact vs PT Heatbath+Overrelaxation MC
@@ -1128,20 +1169,39 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     temps_cl = [4.0, 12.0, 30.0]
     mc_cl = run_classical_spin_mc(sp_cl, temps_cl, spin_length=0.5, n_therm=400, n_sweeps=1400, seed=seed)
     ex_cl = exact_fisher_1d_classical_chain(temps_cl, num_sites=10, J_meV=1.0, spin_length=0.5)
-    err_cl = float(np.max(np.abs(mc_cl.internal_energy_per_site_meV - ex_cl["internal_energy_per_site_meV"])))
+    # |u| = 0.052, 0.018, 0.007 meV at 4, 12, 30 K, so the former absolute 1.5e-2 meV accepted u = 0 at 30 K.
+    # Judge the MC against Fisher's exact result in units of the MC's own error bar instead.
+    du_cl = np.abs(mc_cl.internal_energy_per_site_meV - ex_cl["internal_energy_per_site_meV"])
+    err_cl = float(np.max(du_cl))
+    z_cl = worst(du_cl / np.maximum(np.asarray(mc_cl.internal_energy_per_site_err_meV, dtype=np.float64), 1.0e-300))
+    z_cl_tol = 4.0
 
-    disc = worst(err_1mag, err_ss, err_cl)
-    tol = 1.5e-2
+    # Exact components (ED vs LSWT in the saturated phase, dimer product state) in units of 1e-11 meV.
+    disc = worst(err_1mag / 1.0e-11, err_ss / 1.0e-11, float(z_cl) / z_cl_tol)
+    tol = 1.0
     return CrossCheckItem(
         suite="plateaus_lswt_classical",
         title="Bernu-12 1-Magnon ED vs Colpa LSWT, SS Dimer ED vs chi=1 CAMPS & Fisher Analytic vs Classical O(3) MC",
         methods_compared=("1Magnon_ED_vs_Colpa_LSWT", "SS_Plateau_ED_vs_chi1_CAMPS", "Fisher1964_vs_Classical_MC"),
-        metric_name="max(|Δω_1mag|, |ΔE_SS|, |Δu_classical|)",
+        metric_name="max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(err_1mag < 1.0e-11 and err_ss < 1.0e-11 and disc <= tol),
+        passed=within(disc, tol),
         elapsed_s=time.perf_counter() - t0,
-        details={"bernu12_1mag_diff_meV": err_1mag, "ss_dimer_diff": err_ss, "fisher_mc_diff_meV": err_cl},
+        checks=(
+            CheckRecord("bernu12_1magnon_ed_vs_colpa_lswt", err_1mag, 1.0e-11, "independent_implementation",
+                        float(np.max(np.abs(ed_gaps)))),
+            CheckRecord("ss_dimer_product_state", err_ss, 1.0e-11, "analytic", 0.375),
+            CheckRecord("fisher_vs_classical_mc_z", float(z_cl), z_cl_tol, "analytic",
+                        note="z-score in units of the MC error bar"),
+        ),
+        details={
+            "bernu12_1mag_diff_meV": err_1mag,
+            "ss_dimer_diff": err_ss,
+            "fisher_mc_diff_meV": err_cl,
+            "fisher_mc_max_z": float(z_cl),
+            "fisher_mc_err_meV": [float(x) for x in mc_cl.internal_energy_per_site_err_meV],
+        },
     )
 
 
@@ -1183,7 +1243,7 @@ def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔE_CMC| [K], |ΔB_Ewald| [T])",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(ew_sphere_diff < 3.0e-3 and disc <= tol),
+        passed=(within(ew_sphere_diff, 3.0e-3) and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         details={"cmc_vs_exact_K": cmc_err, "ewald_vs_sphere_T": ew_sphere_diff},
     )
@@ -1227,7 +1287,7 @@ def _suite_thermal_hall_and_bec_qcp(seed: int) -> CrossCheckItem:
         metric_name="max(Berry/dimer/Ward/LSWT residual)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(bool(th_lim["passed_all_audits"]) and disc <= tol),
+        passed=(bool(th_lim["passed_all_audits"]) and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -1256,30 +1316,60 @@ def _suite_disorder_sdrg_and_stretched_nmr(seed: int) -> CrossCheckItem:
     ev4 = np.linalg.eigvalsh(h4)
     gap_ed = float(ev4[1] - ev4[0])
     gap_rg = float(rg4.singlet_bonds[-1].singlet_triplet_gap_meV)
-    sdrg_err = abs(gap_ed - gap_rg)
+    # The low-energy gap is ~3.6e-5 meV, so an absolute tolerance would be vacuous: compare relatively.
+    # Second-order Dasgupta-Ma decimation has a relative error O(J_weak / J_strong) (= 7.5e-3 here; measured
+    # 9.4e-3, and 8.7e-2 at ten times the ratio), so the tolerance is 2 J_weak / J_strong.
+    sdrg_rel_err = abs(gap_ed - gap_rg) / worst(abs(gap_ed), 1.0e-300)
+    sdrg_tol = 2.0 * worst(j_4[0], j_4[2]) / j_4[1]
 
     # 2) Quenched-disorder U(1)_Sz ensemble local-vs-bulk susceptibility & NMR 1st-moment Knight-shift sum rule
     ens = run_disordered_spin_ensemble("1d_chain", n_sites=6, temperatures_K=(0.5, 2.0), b_ext_T=2.0, n_samples=4, disorder_delta=0.6, seed=seed)
     nmr_d = simulate_disordered_nmr_and_stretched_t1(ens)
-    sum_rule_err = worst(float(ens.site_vs_bulk_chi_sum_rule_residual), float(nmr_d.first_moment_vs_bulk_sum_rule_residual_percent))
+    # Identity guards (self_consistency): sum_i <S_i^z S_tot^z> == <S_tot^z S_tot^z> and the on-site NMR first
+    # moment == bulk Knight shift hold algebraically; they only catch site-indexing / vacancy-mapping bugs and
+    # are kept out of the cross-validation discrepancy (machine-precision tolerance instead).
+    chi_sum_identity = float(ens.site_vs_bulk_chi_sum_rule_residual)
+    m1_identity_percent = float(nmr_d.first_moment_vs_bulk_sum_rule_residual_percent)
+    identities_ok = within(chi_sum_identity, 1.0e-10) and within(m1_identity_percent, 1.0e-8)
 
     # 3) Analytical beta = 1/2 Pollak-Johnston inverse-Laplace pair vs stretched-exponential fitter
     t_delays = np.geomspace(1.0e-3, 25.0, 60)
     r_exact_half = np.exp(-np.sqrt(t_delays / 1.0))
     fit_half = fit_stretched_exponential_recovery(t_delays, r_exact_half)
     johnston_err = worst(abs(fit_half.stretched_exponent_beta - 0.5), abs(fit_half.johnston_mean_t1_s - 2.0) / 2.0)
+    johnston_tol = 2.5e-3
 
-    disc = worst(sdrg_err, sum_rule_err, johnston_err)
-    tol = 2.5e-3
+    # Each component is normalised by its own tolerance, so the suite discrepancy is in units of tolerance.
+    disc = worst(sdrg_rel_err / sdrg_tol, johnston_err / johnston_tol)
+    tol = 1.0
     return CrossCheckItem(
         suite="disorder_sdrg_stretched_nmr",
-        title="Log-SDRG vs 4-Spin ED, Quenched-Disorder NMR First-Moment Sum Rule & Pollak-Johnston beta=1/2 Identity",
-        methods_compared=("Log_SDRG_vs_4Spin_ED", "Local_vs_Bulk_NMR_SumRule", "Pollak_Johnston_Laplace"),
-        metric_name="max(|Δ_SDRG|, |ΔK_1st_moment|, |Δβ_Johnston|)",
+        title="Log-SDRG vs 4-Spin ED (relative gap), Pollak-Johnston beta=1/2 & Local-vs-Bulk Identity Guards",
+        methods_compared=("Log_SDRG_vs_4Spin_ED", "Pollak_Johnston_Laplace", "Local_vs_Bulk_Identity_Guard"),
+        metric_name="max(rel_Δgap_SDRG / (2 J_weak/J_strong), |Δβ_Johnston| / 2.5e-3)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(disc <= tol),
+        passed=bool(identities_ok and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
+        checks=(
+            CheckRecord("sdrg_gap_vs_4spin_ed", sdrg_rel_err, sdrg_tol, "independent_implementation", 1.0,
+                        note="relative gap error; tolerance = 2 J_weak/J_strong (perturbative order)"),
+            CheckRecord("pollak_johnston_beta_half", johnston_err, johnston_tol, "analytic", 0.5,
+                        note="fitter on noise-free synthetic data with known answer"),
+            CheckRecord("site_sum_identity_chi", chi_sum_identity, 1.0e-10, "self_consistency",
+                        note="algebraic identity; guards site indexing only"),
+            CheckRecord("site_sum_identity_first_moment", m1_identity_percent, 1.0e-8, "self_consistency",
+                        note="algebraic identity; guards site indexing only"),
+        ),
+        details={
+            "sdrg_gap_ed_meV": gap_ed,
+            "sdrg_gap_rg_meV": gap_rg,
+            "sdrg_rel_err": sdrg_rel_err,
+            "sdrg_tol": sdrg_tol,
+            "johnston_err": johnston_err,
+            "identity_chi_sum_residual": chi_sum_identity,
+            "identity_first_moment_residual_percent": m1_identity_percent,
+        },
     )
 
 
@@ -1352,7 +1442,7 @@ Atom: 3 Cl   total EFG tensor (a.u.):
         metric_name="max(|ΔJ_RLK|, |ΔE_SO3|, |Δχ_SO3|, |ΔH_Q|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(aud["all_passed"] and disc <= tol),
+        passed=(aud["all_passed"] and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -1523,7 +1613,7 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
         metric_name="max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(disc <= tol and aud["passed"] and d_wave and res.certificate.passed),
+        passed=bool(within(disc, tol) and aud["passed"] and d_wave and res.certificate.passed),
         elapsed_s=time.perf_counter() - t0,
         details={"leading_irrep": None if res.leading is None else res.leading["irrep"], "alpha_spin": res.rpa.alpha_spin},
     )
@@ -1531,6 +1621,7 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
 
 def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     from .mps_dynamics import compare_zero_t_dynamics_solvers
+    from .thermo_dynamics import exact_lehmann_dynamical_spin_correlations
     from .tpq import run_tpq_dynamical_correlations
 
     t0 = time.perf_counter()
@@ -1565,15 +1656,39 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     )
     ens_ok = bool(tpq_th.ensemble_equivalence_audit["ctpq_vs_mtpq_legendre_consistent"])
 
-    dyn_tpq = run_tpq_dynamical_correlations(
+    # cTPQ real-time S(q, w; T) vs exact Lehmann on the SAME time window and broadening, judged in units of
+    # the TPQ standard error from independent batches (the TPQ KMS residual is a sampling error, ~0.1-0.3
+    # at this size, so "KMS < 1e-11" was never true; the exact spectrum is the reference instead).
+    n_batches, n_per_batch = 8, 8
+    tpq_batches = []
+    dyn_tpq = None
+    for k_b in range(n_batches):
+        dyn_tpq = run_tpq_dynamical_correlations(
+            sp_ring,
+            temperatures_K=(12.0,),
+            t_max_meV_inv=4.0,
+            dt_meV_inv=0.10,
+            n_samples=n_per_batch,
+            seed=int(seed) * 1009 + k_b,
+        )
+        tpq_batches.append(np.asarray(dyn_tpq.sqw_total))
+    assert dyn_tpq is not None
+    ex_dyn = exact_lehmann_dynamical_spin_correlations(
         sp_ring,
-        temperatures_K=(12.0,),
+        (12.0,),
+        omegas_meV=dyn_tpq.omegas_meV,
+        q_vectors=dyn_tpq.q_vectors,
         t_max_meV_inv=4.0,
         dt_meV_inv=0.10,
-        n_samples=12,
-        seed=seed,
+        eta_broadening_meV=dyn_tpq.eta_broadening_meV,
+        source_sites=dyn_tpq.source_sites,
+        components=dyn_tpq.components,
     )
-    kms_err = float(dyn_tpq.detailed_balance_max_rel_error)
+    tpq_z = batch_zscore(tpq_batches, np.asarray(ex_dyn.sqw_total))
+    # z <= 3.5: an unbiased estimator gives z ~ 1 (measured 0.42-0.98 over six seeds, 8 x 8 samples).
+    # Negative control: the exact spectra at 15 / 18 / 24 K instead of 12 K give z = 2.2-3.4 / 3.7-5.4 /
+    # 5.6-8.2, so a 50% temperature error failed for every seed tried (a 25% one is not resolved).
+    tpq_z_tol = 3.5
 
     # 2) Zero-T 3-way dynamical structure factor: Exact Lanczos ED vs CAMPS Chebyshev-MPS vs 2-site TDVP
     cmp_z0 = compare_zero_t_dynamics_solvers(
@@ -1591,18 +1706,35 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     )
     z0_m0_err = float(cmp_z0["max_static_sq_diff"])
 
-    disc = worst(tpq_u_err, 0.25 * tpq_chi_rel, kms_err, z0_m0_err)
+    disc = worst(tpq_u_err, 0.25 * tpq_chi_rel, z0_m0_err)
     tol = 2.5e-2
     return CrossCheckItem(
         suite="tpq_and_zero_t_mps_dynamics",
-        title="cTPQ/mTPQ Tangent Kubo & KMS vs Exact Gibbs, plus T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2",
-        methods_compared=("cTPQ_mTPQ_TangentKubo", "Exact_Full_Gibbs", "CAMPS_Chebyshev_MPS", "TwoSite_TDVP"),
-        metric_name="max(|Δu_TPQ|, 0.25·rel_Δχ, KMS, |ΔM0_T0|)",
+        title="cTPQ/mTPQ Tangent Kubo & Real-Time S(q,w) vs Exact Gibbs/Lehmann, plus T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2",
+        methods_compared=("cTPQ_mTPQ_TangentKubo", "Exact_Full_Gibbs", "Exact_Lehmann_Dynamics", "CAMPS_Chebyshev_MPS", "TwoSite_TDVP"),
+        metric_name="max(|Δu_TPQ|, 0.25·rel_Δχ, |ΔM0_T0|) and z(S_TPQ vs S_Lehmann) <= 3.5",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(ens_ok and kms_err < 1.0e-11 and cmp_z0["all_consistent"] and disc <= tol),
+        passed=bool(ens_ok and within(tpq_z["z"], tpq_z_tol) and cmp_z0["all_consistent"] and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
-        details={"tpq_u_err_meV": tpq_u_err, "tpq_chi_rel": tpq_chi_rel, "kms_err": kms_err, "z0_m0_err": z0_m0_err},
+        checks=(
+            CheckRecord("tpq_u_vs_exact_gibbs", tpq_u_err, tol, "independent_implementation",
+                        float(np.max(np.abs(ex_th.internal_energy_per_site_meV)))),
+            CheckRecord("tpq_realtime_sqw_vs_exact_lehmann_z", float(tpq_z["z"]), tpq_z_tol, "independent_implementation",
+                        note="z-score from 8 independent batches; 50% temperature error gives z >= 3.7"),
+            CheckRecord("zero_t_static_sq_ed_vs_mps", z0_m0_err, tol, "independent_implementation"),
+        ),
+        details={
+            "tpq_u_err_meV": tpq_u_err,
+            "tpq_chi_rel": tpq_chi_rel,
+            "tpq_dynamics_rel_l2_err": tpq_z["rel_l2_err"],
+            "tpq_dynamics_rel_l2_sem": tpq_z["rel_l2_sem"],
+            "tpq_dynamics_z": tpq_z["z"],
+            "tpq_dynamics_z_tol": tpq_z_tol,
+            "tpq_kms_residual": float(dyn_tpq.detailed_balance_max_rel_error),
+            "exact_kms_residual_same_window": float(ex_dyn.detailed_balance_max_rel_error),
+            "z0_m0_err": z0_m0_err,
+        },
     )
 
 
@@ -1625,8 +1757,14 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
         w_max_meV=6.0,
         num_omega=201,
     )
-    sr_err = abs(float(imp_bench["exact_zero_moment"]) - 1.0)
-    min_cos = float(min(imp_bench["cosine_similarity_vs_exact_lehmann"].values()))
+    # |int A_exact - 1| only measures how much of the EXACT spectrum falls outside the frequency window, so it
+    # is reported but not part of the verdict. The continuation is judged by its L1 error relative to the L1
+    # distance to exact spectra of slightly wrong models (U +- 20%, eps_f + 0.3 meV): ratio < 1 means the
+    # method resolves such a change. Measured: Nevanlinna 0.29, Pade 0.87, MaxEnt 1.6 (noise-free MaxEnt
+    # does NOT resolve it; its cosine similarity 0.92 is kept only as a qualitative check, flagged weak).
+    exact_window_loss = abs(float(imp_bench["exact_zero_moment"]) - 1.0)
+    min_cos = float(np.min(np.array(list(imp_bench["cosine_similarity_vs_exact_lehmann"].values()), dtype=np.float64)))
+    res_ratio = dict(imp_bench["l1_error_over_min_control"])
 
     # 2) Real-frequency FLEX ARPES A(k, w) & Wannier Kubo optical conductivity C_4 isotropy / Drude roll-off
     r_vecs = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int64)
@@ -1656,18 +1794,40 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     c4_opt_rel = float(np.max(np.abs(opt_mat[0] - opt_mat[1]))) / worst(1.0, float(dc_vec[0]))
     drude_ok = bool(dc_vec[0] > 50.0 and opt_mat[0, 0] > 2.0 * opt_mat[0, -1] and arpes.audit["strictly_nonnegative"])
 
-    disc = worst(sr_err, c4_opt_rel, worst(0.0, 0.90 - min_cos))
-    tol = 4.5e-2
+    disc = worst(
+        float(res_ratio["nevanlinna"]) / 0.5,
+        float(res_ratio["pade"]) / 1.0,
+        c4_opt_rel / 1.0e-9,
+        (1.0 - min_cos) / (1.0 - 0.90),
+    )
+    tol = 1.0
     return CrossCheckItem(
         suite="analytic_continuation_spectroscopy",
         title="Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES / Optical Drude",
         methods_compared=("Nevanlinna_Pick_80Digit", "Bryan_SVD_MaxEnt", "Thiele_Pade_80Digit", "Exact_Lehmann_SIAM_and_FLEX"),
-        metric_name="max(|∫A-1|, rel|σ_xx-σ_yy|, max(0,0.9-cos))",
+        metric_name="max(L1_Nev/ctrl / 0.5, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(imp_bench["pick_is_causal"] and imp_bench["all_causal"] and min_cos >= 0.90 and drude_ok and c4_opt_rel < 1.0e-9 and disc <= tol),
+        passed=bool(imp_bench["pick_is_causal"] and imp_bench["all_causal"] and drude_ok and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
-        details={"sum_rule_err": sr_err, "min_cosine_vs_exact": min_cos, "optical_c4_rel": c4_opt_rel},
+        checks=(
+            CheckRecord("nevanlinna_l1_over_wrong_model_l1", float(res_ratio["nevanlinna"]), 0.5, "independent_implementation",
+                        1.0, note="< 1 resolves U +- 20% / eps_f + 0.3 meV"),
+            CheckRecord("pade_l1_over_wrong_model_l1", float(res_ratio["pade"]), 1.0, "independent_implementation", 1.0),
+            CheckRecord("maxent_one_minus_cosine_vs_exact", 1.0 - float(imp_bench["cosine_similarity_vs_exact_lehmann"]["maxent"]),
+                        0.10, "independent_implementation", 1.0,
+                        weakness="qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U"),
+            CheckRecord("flex_optical_c4", c4_opt_rel, 1.0e-9, "analytic", 1.0),
+        ),
+        details={
+            "l1_error_over_min_control": res_ratio,
+            "l1_rel_errors": dict(imp_bench["l1_rel_errors_vs_exact_lehmann"]),
+            "control_l1_rel_distances": dict(imp_bench["control_l1_rel_distances"]),
+            "maxent_resolution_limited": not bool(imp_bench["resolves_model_change"]["maxent"]),
+            "min_cosine_vs_exact": min_cos,
+            "exact_window_loss": exact_window_loss,
+            "optical_c4_rel": c4_opt_rel,
+        },
     )
 
 
@@ -1735,7 +1895,13 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔI_Raman|, |I_xx-I_xy|, rel_L2(KH-UCL), |SC(q=0)|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(maj_ed_diff < 1.0e-11 and knolle_iso_diff < 1.0e-11 and q0_sc_leak < 1.0e-11 and cmp_rixs["all_consistent"] and disc <= tol),
+        passed=bool(
+            within(maj_ed_diff, 1.0e-11)
+            and within(knolle_iso_diff, 1.0e-11)
+            and within(q0_sc_leak, 1.0e-11)
+            and cmp_rixs["all_consistent"]
+            and within(disc, tol)
+        ),
         elapsed_s=time.perf_counter() - t0,
         details={"raman_maj_vs_ed": maj_ed_diff, "knolle_isotropy_err": knolle_iso_diff, "kh_vs_ucl_rel_l2": kh_ucl_diff},
     )
@@ -2000,7 +2166,7 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
         metric_name="max(|Δu|, 0.25·rel_Δχ_∥, |Δρ_s|, |Δχ_zz(π,iΩ_m)|, 0.25·rel_Δχ_⊥)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and disc <= tol),
+        passed=bool(guardrail_ok and cont.audit["strictly_nonnegative_sqw"] and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         details={
             "honeycomb_u_err_meV": hc_u_err,
@@ -2135,7 +2301,13 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔE_DMRG|, |ΔP_BA|, |ΔW_Mott|, |Δu_TFD|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(zero_docc_ok and sw_ok and ed_dmrg_e_err <= 2.5e-4 and worst(mott_rem_err, mott_add_err) <= 1.0e-11 and disc <= tol),
+        passed=bool(
+            zero_docc_ok
+            and sw_ok
+            and within(ed_dmrg_e_err, 2.5e-4)
+            and within(worst(mott_rem_err, mott_add_err), 1.0e-11)
+            and within(disc, tol)
+        ),
         elapsed_s=time.perf_counter() - t0,
         details={
             "bilayer_ed_dmrg_energy_err": ed_dmrg_e_err,
@@ -2159,12 +2331,12 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "impurity_and_dmft": ("Finite-T->0 Sector SIAM vs T=0 Lanczos, U=0 G(iw_n) & Bethe ED-DMFT", _suite_impurity_and_dmft_limits),
     "plateaus_lswt_classical": ("Bernu-12 1-magnon ED vs Colpa LSWT, SS dimer CAMPS & Fisher vs Classical MC", _suite_plateaus_lswt_and_classical),
     "spin_ice_cmc_and_ewald": ("1x1x1 2^16 Exact vs Loop/BKL Spin-Ice CMC & 3D Ewald (N=1/3) vs Sphere Cutoff", _suite_spin_ice_cmc_and_ewald),
-    "thermal_hall_and_bec_qcp": ("Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs ED, Ward & BEC Maxwell", _suite_thermal_hall_and_bec_qcp),
+    "thermal_hall_and_bec_qcp": ("Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs ED, Ward & BEC LSWT", _suite_thermal_hall_and_bec_qcp),
     "disorder_sdrg_stretched_nmr": ("1D Log-SDRG vs 4-Spin ED, Quenched NMR Sum Rule & Johnston beta=1/2", _suite_disorder_sdrg_and_stretched_nmr),
     "abinitio_wannier_gipaw_covariance": ("Wannier90 -> 3x3 J_ij vs RLK, Local SO(3)^N Spin-Frame Covariance & GIPAW EFG PAS Identity", _suite_abinitio_wannier_gipaw_covariance),
     "automatic_symmetry_reduction": ("SU(2) Wigner-Eckart, Tilted U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED", _suite_automatic_symmetry_reduction),
     "fluctuation_pairing_rpa": ("Multi-orbital RPA k-space vs real-space torus vs scalar formula & FS gap-equation d-wave benchmark", _suite_fluctuation_pairing_rpa),
-    "tpq_and_zero_t_mps_dynamics": ("cTPQ/mTPQ tangent Kubo & KMS vs Exact Gibbs + T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2", _suite_tpq_and_zero_t_mps_dynamics),
+    "tpq_and_zero_t_mps_dynamics": ("cTPQ/mTPQ tangent Kubo & real-time S(q,w) vs Exact Gibbs/Lehmann + T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2", _suite_tpq_and_zero_t_mps_dynamics),
     "analytic_continuation_spectroscopy": ("Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES/Optical", _suite_analytic_continuation_spectroscopy),
     "rixs_and_magnetic_raman": ("2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS", _suite_rixs_and_magnetic_raman),
     "broken_symmetry_sdw_rpa": ("Broken-symmetry SDW HF + Generalized RPA Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & 2Px2P FD Response", _suite_broken_symmetry_sdw_rpa),

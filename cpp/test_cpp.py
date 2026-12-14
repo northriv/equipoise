@@ -2286,21 +2286,41 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(tpq_free.pair_singlet_conn))), 1.0e-12)
         self.assertLess(float(np.max(np.abs(tpq_free.pair_onsite_swave_nonlocal_sum))), 1.0e-12)
 
-        # 4. Two-vector Bessel-Chebyshev real-time cTPQ dynamics + KMS + Moriya NMR 1/T_1
-        dyn = run_tpq_dynamical_correlations(
-            SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, J=1.0, Jz=1.0, bc_x="periodic"),
-            temperatures_K=[8.0, 25.0],
+        # 4. Two-vector Bessel-Chebyshev real-time cTPQ dynamics vs exact Lehmann + Moriya NMR 1/T_1.
+        # TPQ satisfies KMS only up to its sampling error, so the spectra are compared with the exact Lehmann
+        # spectra on the same time window, in units of the TPQ standard error from independent seeds.
+        from equipoise.thermo_dynamics import exact_lehmann_dynamical_spin_correlations
+        from equipoise.verification import batch_zscore
+
+        spec_dyn = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, J=1.0, Jz=1.0, bc_x="periodic")
+        dyn_batches = []
+        for k_seed in range(6):
+            dyn = run_tpq_dynamical_correlations(
+                spec_dyn,
+                temperatures_K=[8.0, 25.0],
+                t_max_meV_inv=5.0,
+                dt_meV_inv=0.10,
+                n_samples=16,
+                nmr_isotope="63Cu",
+                hyperfine_T_per_muB=5.0,
+                seed=23 + k_seed,
+                use_cpp=True,
+            )
+            self.assertEqual(dyn.backend_used, "cpp20_kamestm")
+            self.assertTrue(np.all(dyn.nmr_inv_t1_s_inv > 0.0))
+            dyn_batches.append(np.asarray(dyn.sqw_total))
+        ex_dyn = exact_lehmann_dynamical_spin_correlations(
+            spec_dyn,
+            [8.0, 25.0],
+            omegas_meV=dyn.omegas_meV,
+            q_vectors=dyn.q_vectors,
             t_max_meV_inv=5.0,
             dt_meV_inv=0.10,
-            n_samples=16,
-            nmr_isotope="63Cu",
-            hyperfine_T_per_muB=5.0,
-            seed=23,
-            use_cpp=True,
+            eta_broadening_meV=dyn.eta_broadening_meV,
+            source_sites=dyn.source_sites,
+            components=dyn.components,
         )
-        self.assertEqual(dyn.backend_used, "cpp20_kamestm")
-        self.assertLess(float(dyn.detailed_balance_max_rel_error), 1.0e-12)
-        self.assertTrue(np.all(dyn.nmr_inv_t1_s_inv > 0.0))
+        self.assertLess(batch_zscore(dyn_batches, np.asarray(ex_dyn.sqw_total))["z"], 3.5)
 
     def test_cpp20_zero_t_camps_chebyshev_and_tdvp2_dynamics(self):
         from equipoise.lab import SpinModelSpec

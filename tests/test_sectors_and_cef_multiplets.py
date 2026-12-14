@@ -113,6 +113,8 @@ class TestSectorsAndCEFMultiplets(unittest.TestCase):
             res_ex.chi_kubo_tensor_emu_per_mol, ref_ft.chi_kubo_tensor_emu_per_mol, atol=1.0e-13
         )
         self.assertLess(res_ex.zeroth_moment_sum_rule_rel_error, 1.0e-12)
+        # Pole-level KMS is an identity of Hermitian dB + Boltzmann weights (self-consistency guard, not a test
+        # of the spectrum); the independent checks above are the comparisons against the dense reference.
         self.assertLess(res_ex.kms_detailed_balance_rel_error, 1.0e-12)
 
         # Stochastic two-sector FTLM on L = 8 XXZ: must report is_exact == False + Jackknife & Krylov audits
@@ -217,6 +219,7 @@ class TestSectorsAndCEFMultiplets(unittest.TestCase):
         )
         self.assertGreaterEqual(len(leh.cef_transitions), 3)
         self.assertLess(leh.zeroth_moment_sum_rule_rel_error, 1.0e-12)
+        # Self-consistency guard only (pole-level KMS is an identity of Hermitian dM + Boltzmann weights).
         self.assertLess(leh.kms_detailed_balance_rel_error, 1.0e-12)
         self.assertLess(leh.kubo_spectral_sum_rule_rel_error, 1.0e-12)
 

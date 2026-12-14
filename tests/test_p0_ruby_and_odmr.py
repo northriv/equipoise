@@ -288,6 +288,8 @@ class TestP0RubyAndODMR(unittest.TestCase):
         zfs_ruby = eq.ZeroFieldSplittingData.from_single_ion_ground_quartet_c3(r_ruby)
         self.assertEqual(zfs_ruby.source, "cef_soc")
         self.assertLess(zfs_ruby.D_cm_inv, 0.0)
+        # calibrated: v' = 880 cm^-1 was chosen so that 2|D| reaches the measured 0.38 cm^-1, so this magnitude is
+        # an input check; the sign of D and the level ordering asserted around it are the predictions.
         self.assertAlmostEqual(abs(2.0 * zfs_ruby.D_cm_inv), 0.38, delta=0.05)
 
         # First excited manifold ^2E: Ebar (R_1) is below 2Abar (R_2) by ~25-32 cm^-1!

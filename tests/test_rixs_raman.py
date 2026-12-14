@@ -125,6 +125,8 @@ class TestRixsAndMagneticRaman(unittest.TestCase):
             eta_broadening_meV=0.25,
         )
         self.assertIsNotNone(r_ft.detailed_balance_max_rel_error)
+        # Self-consistency guard only: pole-level KMS is an identity of a Hermitian Raman operator + Boltzmann
+        # weights. The broadened lineshape is cross-checked against independent solvers below.
         self.assertLess(float(r_ft.detailed_balance_max_rel_error), 1.0e-12)
 
         cmp_ram = eq.compare_raman_solvers(

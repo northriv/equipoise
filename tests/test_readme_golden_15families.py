@@ -116,22 +116,30 @@ class TestReadmeGolden15Families(unittest.TestCase):
         # 5. heisenberg_xyz_chain: README L=16 PBC Heisenberg & XX CFT chord-length <S_R^2> slopes + open-chain (vacancy) slope
         sp_heis16 = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=16, boundary="periodic", J=1.0)
         ob_h16 = run_experiment(sp_heis16, solver="ed", compute_gap=False, use_cpp=False)["observables"]
-        self.assertAlmostEqual(ob_h16["energy"], -7.14229636, delta=1e-5)
-        self.assertAlmostEqual(ob_h16["tll_cft_s2_slope_fitted"], 0.15631, delta=3e-4)
+        self.assertAlmostEqual(ob_h16["energy"], -7.14229636, delta=1e-5)  # ref: N=16 PBC Heisenberg ED (Bethe ansatz)
+        # CFT: <S_R^2> = 3 Var(S^z_R) grows as (3 K / (2 pi^2)) ln(chord), K = 1/2 -> 3/(2 pi^2) = 0.15198;
+        # at L = 16 the marginal log corrections shift the fit by +2.8%, so allow 5%.
+        self.assertAlmostEqual(ob_h16["tll_cft_s2_slope_fitted"], 3.0 / (2.0 * math.pi ** 2), delta=0.05 * 3.0 / (2.0 * math.pi ** 2))
+        self.assertAlmostEqual(ob_h16["tll_cft_s2_slope_fitted"], 0.15631, delta=3e-4)  # snapshot: L=16 fit
+        # snapshot: block <S^2> profile of this code at L=16 (regression; R=1 is exactly 3/4)
         for got, exp in zip(ob_h16["block_s2_profile"][:4], [0.7500, 0.6072, 0.8349, 0.7448]):
             self.assertAlmostEqual(got, exp, delta=3e-4)
 
         sp_xx16 = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=16, boundary="periodic", Jx=1.0, Jy=1.0, Jz=0.0)
         ob_xx16 = run_experiment(sp_xx16, solver="ed", compute_gap=False, use_cpp=False)["observables"]
-        self.assertAlmostEqual(ob_xx16["tll_cft_sz2_slope_fitted"], 0.09929, delta=3e-4)
+        # CFT (free fermions, K = 1): Var(S^z_R) slope 1/pi^2 = 0.10132; L = 16 fit is 2.0% below.
+        self.assertAlmostEqual(ob_xx16["tll_cft_sz2_slope_fitted"], 1.0 / math.pi ** 2, delta=0.05 / math.pi ** 2)
+        self.assertAlmostEqual(ob_xx16["tll_cft_sz2_slope_fitted"], 0.09929, delta=3e-4)  # snapshot: L=16 fit
 
         sp_xx_vac = SpinModelSpec(
             family="heisenberg_xyz_chain", n_sites=17, boundary="periodic", Jx=1.0, Jy=1.0, Jz=0.0, vacancy_sites=[0]
         )
         ob_xx_vac = run_experiment(sp_xx_vac, solver="ed", compute_gap=False, use_cpp=False)["observables"]
-        # Open chain after the vacancy: even/odd-resolved fit of the smooth part, close to 1 / (2 pi^2) = 0.05066
-        # (the earlier fit with a decaying staggered term gave 0.04148, biased by the boundary alternation)
-        self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.05125, delta=3e-4)
+        # Open chain after the vacancy: even/odd-resolved fit of the smooth part. Boundary CFT halves the slope,
+        # 1 / (2 pi^2) = 0.05066 (the earlier fit with a decaying staggered term gave 0.04148, 18% low, which
+        # this 5% bound rejects); the L = 16 fit is 1.2% above.
+        self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 1.0 / (2.0 * math.pi ** 2), delta=0.05 / (2.0 * math.pi ** 2))
+        self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.05125, delta=3e-4)  # snapshot: L=16 fit
 
         # 6. hyperhoneycomb_3d: 3D (10,3)b Weyl spin liquid zero-flux Majorana ground state (2x2x2, P = 32, S = sigma/2)
         sp_hh = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, K=1.0)

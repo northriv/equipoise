@@ -508,7 +508,9 @@ def single_ion_cef_lehmann_response(
             exact_m0[ti, a] = float(np.sum(w_poles))
             chi_spec_diag[ti, a] = CHI_ION_MEV_TO_EMU_PER_MOL * float(np.sum(mod_sq * kern))
 
-            # Pole-level KMS detailed balance: w_poles.T (pole at -(E_n - E_m)) == exp(-beta*(E_n - E_m)) * w_poles!
+            # Pole-level KMS detailed balance: w_poles.T (pole at -(E_n - E_m)) == exp(-beta*(E_n - E_m)) * w_poles.
+            # NOTE: an algebraic identity given Hermitian dM (|M_nm|^2 == |M_mn|^2) and Boltzmann p_m; it only
+            # guards those two invariants (kind: self_consistency) and does not validate the spectrum.
             safe = np.abs(beta * de_mat) <= 40.0
             if np.any(safe):
                 lhs = w_poles.T[safe]
@@ -1902,6 +1904,7 @@ class LocalMultipletExpansion:
                             exact_m0_q[ti, a, iq] = float(np.sum(w_poles))
 
                             if iq == 0:
+                                # Identity check (Hermitian dM + Boltzmann p): self-consistency guard only.
                                 safe = np.abs(beta * de_mat) <= 40.0
                                 if np.any(safe):
                                     lhs = w_poles.T[safe]

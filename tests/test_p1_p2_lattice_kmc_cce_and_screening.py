@@ -12,6 +12,7 @@ import unittest
 import numpy as np
 
 import equipoise as eq
+from equipoise.verification import assert_falsifiable
 
 
 # ============================================================================
@@ -202,8 +203,32 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
         tol_n1 = np.maximum(3.5 * res_dis1["ratios_se"]["N1/R"], 0.05 * np.maximum(0.1, res_dis1["master_equation_comparison"]["ratios_mean"]["N1/R"]))
         assert np.all(diff_n1 <= tol_n1)
 
-        eff = eq.extract_effective_ji_rates_from_kmc(res_dis1)
-        assert eff["effective_parameters"]["f12"] > 0.0
+        # Effective JI rates: 6 free parameters on 6 ratios interpolate the KMC data exactly (no residual
+        # dof), so the fit itself validates nothing. Validate on held-out temperatures instead, with a
+        # negative control (a KMC run with 2.5x the C6 transfer rate must NOT be predicted).
+        ho_temps = [50.0, 120.0]
+        res_ho = eq.run_excitation_migration_kmc(sp_dis, ho_temps, pulsed_time_grid_s=t_grid)
+        eff = eq.extract_effective_ji_rates_from_kmc(res_dis1, holdout_kmc_result=res_ho)
+        assert eff["residual_dof"] == 0 and "not validated" in eff["validation_note"]
+        sp_wrong = eq.ExcitationKMCSpec(
+            supercell=(8, 8, 3),
+            concentration=0.025,
+            strain_sigma_K=22.0,
+            strain_corr_length_A=3.5,
+            C6_A6_per_s=3.0e8,
+            cutoff_radius_A=12.0,
+            f7_acceptor_models={"N1": "3nn", "N2": "4nn"},
+            n_realizations=3,
+            n_walkers_per_realization=2000,
+            max_steps_per_walker=15000,
+            seed=777,
+        )
+        res_wrong = eq.run_excitation_migration_kmc(sp_wrong, ho_temps, pulsed_time_grid_s=t_grid)
+        eff_wrong = eq.extract_effective_ji_rates_from_kmc(res_dis1, holdout_kmc_result=res_wrong)
+        # measured max z: 1.98 (same spec) vs 3.32 (C6 x 2.5)
+        assert_falsifiable(
+            lambda e: e["holdout_validation"]["max_z"] <= 3.0, eff, eff_wrong, what="KMC effective-rate hold-out"
+        )
 
         # (3) Closed system relaxes to site-energy Boltzmann distribution
         sp_closed = eq.ExcitationKMCSpec(

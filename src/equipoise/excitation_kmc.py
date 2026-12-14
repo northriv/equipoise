@@ -1506,12 +1506,19 @@ def extract_effective_ji_rates_from_kmc(
     kmc_result: Mapping[str, Any],
     *,
     strict_s_partition_function: bool = True,
+    holdout_kmc_result: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     r"""
     Coarse-grains KMC luminescence ratios `(N1/R)(T)` and `(N2/R)(T)` onto `F9`'s 4-level
     Jamison-Imbusch rate model via `F6` (`run_declarative_fit`), extracting effective zero-T
     transfer rates `f_{1j, \mathrm{eff}}(0)`, effective activation energies `\Delta_{j, \mathrm{eff}}`
     [`K`], and microscopic flux-divided transfer curves `f_{1j}^{\mathrm{flux}}(T)` (§4 F10).
+
+    The fit has six free parameters; with three temperatures (six ratios) it has no residual degrees of
+    freedom and interpolates the KMC data exactly, so the effective rates are then a reparameterisation
+    of the data, not a validated model (`residual_dof`, `validation_note`). Pass `holdout_kmc_result`
+    (a KMC run of the same spec at other temperatures) to test the fitted model on data not used in the
+    fit: `holdout_validation` reports the predicted vs KMC ratios and their z-scores.
     """
     t_arr = np.asarray(kmc_result["temperatures_K"], dtype=np.float64)
     sp_dict = kmc_result["spec"]
@@ -1555,13 +1562,44 @@ def extract_effective_ji_rates_from_kmc(
         ],
     }
     cert = run_declarative_fit(fit_spec)
-    return {
+    residual_dof = int(cert.n_data) - int(cert.n_free)
+    unidentified = sorted(
+        k for k, v in cert.relative_standard_errors.items() if not (math.isfinite(float(v)) and float(v) <= 1.0)
+    )
+    if residual_dof <= 0:
+        note = (
+            f"n_data = {cert.n_data} <= n_free = {cert.n_free}: the fit interpolates the KMC ratios exactly, so "
+            "the effective rates are not validated by this fit; supply holdout_kmc_result."
+        )
+    else:
+        note = f"{residual_dof} residual degree(s) of freedom; chi2_red = {cert.chi2_red:.3g}."
+    out: Dict[str, Any] = {
         "fit_certificate": cert,
         "effective_parameters": dict(cert.parameters),
         "effective_parameter_uncertainties": dict(cert.standard_errors),
+        "unidentified_parameters": unidentified,
+        "residual_dof": residual_dof,
+        "validation_note": note,
         "microscopic_flux_rates_per_s": dict(kmc_result["flux_transfer_rates_per_s_mean"]),
         "temperatures_K": t_arr,
     }
+    if holdout_kmc_result is not None:
+        t_ho = np.asarray(holdout_kmc_result["temperatures_K"], dtype=np.float64)
+        pred = eng.solve_steady_state(t_ho, dict(cert.parameters), audit_sensitivity=False, audit_conventions=False)[
+            "observables"
+        ]
+        ho: Dict[str, Any] = {"temperatures_K": t_ho}
+        z_all: List[float] = []
+        for obs in ("N1/R", "N2/R"):
+            y = np.asarray(holdout_kmc_result["ratios_mean"][obs], dtype=np.float64)
+            se = np.asarray(holdout_kmc_result["ratios_se"][obs], dtype=np.float64)
+            yp = np.asarray(pred[obs], dtype=np.float64)
+            z = np.abs(yp - y) / np.maximum(se, 1.0e-12 * np.maximum(1.0, np.abs(y)))
+            ho[obs] = {"kmc": y, "kmc_se": se, "predicted": yp, "rel_err": np.abs(yp - y) / np.maximum(np.abs(y), 1.0e-300), "z": z}
+            z_all.extend(float(v) for v in z)
+        ho["max_z"] = float(max(z_all)) if z_all else math.nan
+        out["holdout_validation"] = ho
+    return out
 
 
 def scan_concentration_universality(

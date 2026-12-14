@@ -1357,6 +1357,10 @@ class EDDMFTResult:
     impurity_result: FiniteTAndersonImpurityResult
     elapsed_s: float
     warnings: List[str] = field(default_factory=list)
+    # With `enforce_ph_symmetry`, `self_energy_matsubara_meV` has Re Sigma overwritten by U/2, so particle-hole
+    # symmetry of the returned Sigma holds by construction. This is the deviation of the RAW final impurity
+    # Sigma before that overwrite (the genuine PH-symmetry audit); `None` when no symmetry was enforced.
+    ph_raw_re_sigma_max_dev_meV: float | None = None
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -1384,6 +1388,7 @@ class EDDMFTResult:
             "bath_fit_cost": self.bath_fit_cost,
             "bath_fit_multistart_spread": self.bath_fit_multistart_spread,
             "hybridization_sum_rule_abs_mismatch_meV2": self.hybridization_sum_rule_abs_mismatch_meV2,
+            "ph_raw_re_sigma_max_dev_meV": self.ph_raw_re_sigma_max_dev_meV,
             "bath_discretization_caveat": (
                 f"ED-DMFT with N_b={self.n_bath} discrete star-bath orbitals approximates continuous "
                 "Delta(i*omega_n); always inspect audit_ed_dmft_bath_sensitivity across N_b and weight_power."
@@ -1797,7 +1802,9 @@ def run_ed_dmft(
         seed=int(seed) + 999,
     )
     sig_fin = imp_final.self_energy_matsubara_meV[0]
+    ph_raw_dev: float | None = None
     if ph_sym:
+        ph_raw_dev = float(np.max(np.abs(np.real(sig_fin) - 0.5 * u_val)))
         sig_fin = (0.5 * u_val) + 1j * np.imag(sig_fin)
     g_loc_fin, delta_tgt_fin = eval_lattice_gloc_and_delta(sig_fin)
     g_imp_fin = imp_final.greens_f_matsubara[0]
@@ -1883,6 +1890,7 @@ def run_ed_dmft(
         impurity_result=imp_final,
         elapsed_s=time.perf_counter() - t0,
         warnings=dmft_warnings,
+        ph_raw_re_sigma_max_dev_meV=ph_raw_dev,
     )
 
 

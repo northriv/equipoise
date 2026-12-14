@@ -2783,7 +2783,9 @@ class SectorResolvedThermalSolver:
                         # Backward S_{B B^dag}(+w; T): B^dag maps |n, dq> -> |m, sq>, pole at -d_omega[n, m]!
                         w_bwd_at_neg = mod_sq * p_d[:, None]  # pole at omega = -(E_{n,dq} - E_{m,sq})
 
-                        # Pole-level KMS detailed balance check: w_bwd_at_neg == exp(-beta * d_omega) * w_fwd!
+                        # Pole-level KMS detailed balance check: w_bwd_at_neg == exp(-beta * d_omega) * w_fwd.
+                        # NOTE: both sides share mod_sq, so this is p_d / p_s == exp(-beta d_omega), an identity of
+                        # the Boltzmann weights (kind: self_consistency); it does not validate the spectrum.
                         mask_safe = np.abs(beta * d_omega) <= 40.0
                         if np.any(mask_safe):
                             kms_lhs = w_bwd_at_neg[mask_safe]

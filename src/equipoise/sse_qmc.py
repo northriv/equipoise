@@ -1877,6 +1877,8 @@ def continue_sse_dynamical_structure_factor(
     st_tgt = chi_iw[:, 0].copy()
     st_meas = np.zeros(n_q, dtype=np.float64)
     c2_meas = np.zeros(n_q, dtype=np.float64)
+    # Positivity is audited on the RAW continuation output, before the `max(0, B)` used in the FDT below.
+    raw_min_rel = 0.0
 
     m_str = str(method).strip().lower()
     for iq in range(n_q):
@@ -1916,6 +1918,8 @@ def continue_sse_dynamical_structure_factor(
         assert res_q.bosonic_relaxation_density is not None
         b_q = np.asarray(res_q.bosonic_relaxation_density, dtype=np.float64)
         b_rel_out[iq] = b_q
+        raw_min_q = float(res_q.causality_audit.get("spectral_min_value", float(np.min(b_q))))
+        raw_min_rel = min(raw_min_rel, raw_min_q / max(1.0e-300, float(np.max(np.abs(b_q)))))
         chi_im_out[iq] = np.asarray(res_q.spectral_density, dtype=np.float64)
         st_meas[iq] = float(res_q.zero_moment_measured)
         c2_meas[iq] = float(res_q.second_moment_measured)
@@ -1970,11 +1974,21 @@ def continue_sse_dynamical_structure_factor(
         if np.any(active_mask)
         else 0.0
     )
+    c2_rel = (
+        float(np.max(np.abs(c2_meas[active_mask] - c2_tgt[active_mask]) / np.maximum(1.0e-12, c2_tgt[active_mask])))
+        if np.any(active_mask)
+        else 0.0
+    )
     audit_d: Dict[str, Any] = {
         "num_q_points": n_q,
         "inelastic_q_points": int(np.sum(active_mask)),
+        # The static chi(q, 0) is passed to the continuation as its normalisation, so this residual only
+        # says the constraint was honoured; the f-sum second moment below is NOT imposed and is the check.
         "max_static_sum_rule_rel_error": sr_rel,
-        "strictly_nonnegative_sqw": bool(np.min(sqw_out) >= -1.0e-14),
+        "static_sum_rule_imposed_as_constraint": True,
+        "max_f_sum_c2_rel_error": c2_rel,
+        "raw_min_relaxation_density_rel": raw_min_rel,
+        "strictly_nonnegative_sqw": bool(raw_min_rel >= -1.0e-12),
     }
     if inv_t1_note is not None:
         audit_d["nmr_inv_t1_note"] = inv_t1_note
@@ -2196,6 +2210,12 @@ def estimate_quasi2d_neel_temperature(
         * **2D `U(1)` XY / field-induced BKT (`0 < H < H_s`)**: Kosterlitz-Hikami-Tsuneto law
           `\ln \chi_\perp(\infty, T) = A + \frac{7}{4} b / \sqrt{T / T_{\mathrm{BKT}} - 1}` (`T_N(H) > T_{\mathrm{BKT}}(H)`),
         * **Gapped polarized paramagnet (`H \ge H_s`)**: `T_N = 0.0 K` (`regime="disordered_gapped_paramagnet"`).
+
+    Caveats (empirical, not derived): the RG continuations use fallback constants without a cited source
+    (CHN slope `4 pi * 0.043 / k_B` or `6.5 T_anchor`, Kosterlitz `b` clipped to `[0.35, 2.20]` with fallback
+    `1.15`, anchor offset `1.06 T_BKT`, and the caller's `alpha_rpa`). In the BKT regime
+    `neel_temperature_err_K = 0.12 |T_N - T_BKT| + 0.008 T_BKT` is a heuristic width, not a statistical
+    error bar; only the `direct_qmc_crossing` regime propagates the QMC errors.
     """
     if sse_2d_large.transverse_staggered_susceptibility_per_meV.size == 0:
         raise ValueError("sse_2d_large lacks worm transverse susceptibility data.")
@@ -2424,7 +2444,7 @@ def estimate_quasi2d_neel_temperature(
     rhs = math.log(max(1.0, chi_crit / chi_eff_anchor)) + 1.75 * b_kt * x_anc
     x_tn = rhs / max(1.0e-12, 1.75 * b_kt)
     tn = tbkt * (1.0 + 1.0 / max(1.0e-12, x_tn * x_tn))
-    tn_err = abs(tn - tbkt) * 0.12 + 0.008 * tbkt
+    tn_err = abs(tn - tbkt) * 0.12 + 0.008 * tbkt  # heuristic width (see docstring), not a statistical error
     return Quasi2DNeelTemperatureResult(
         neel_temperature_K=tn,
         neel_temperature_err_K=tn_err,
@@ -2437,7 +2457,11 @@ def estimate_quasi2d_neel_temperature(
         is_su2_isotropic=False,
         anchor_temperature_K=t_eff_anchor,
         max_measured_chi_perp_per_meV=float(np.max(chi_L)),
-        audit={"b_kosterlitz": b_kt, "anchor_chi_perp_per_meV": chi_eff_anchor},
+        audit={
+            "b_kosterlitz": b_kt,
+            "anchor_chi_perp_per_meV": chi_eff_anchor,
+            "neel_temperature_err_is_heuristic": True,
+        },
     )
 
 

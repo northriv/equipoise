@@ -97,6 +97,10 @@ _V20: np.ndarray = 0.5 * (_GL20_X + 1.0)
 _WV20: np.ndarray = 0.5 * _GL20_W
 
 
+# Calibration note: J_xy = 0.421 meV and g_in_plane = 3.68 are chosen so that the classical saturation field
+# reproduces the measured H_s = 5.93 T (Matsumoto et al. 2024), J_perp / J = 2e-5 has no independent source,
+# and the default vertex u_bare = 3 (J_xy + J_z) is empirical. Agreement of H_s, and of T_c(H) near H_s, with
+# experiment is therefore a calibration of these inputs, not an independent prediction.
 YBCL3_DEFAULT_PRESET: Dict[str, Any] = {
     "name": "YbCl3",
     "ion": "Yb3+",

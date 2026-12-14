@@ -131,5 +131,45 @@ class TestNanSafeVerdicts(unittest.TestCase):
         self.assertFalse(it.passed)
 
 
+class TestCrossCheckComponentChecks(unittest.TestCase):
+    """A suite item states what each component compares against; failing or weak components are visible."""
+
+    def _item(self, *checks):
+        from equipoise.cross_check import CrossCheckItem
+
+        return CrossCheckItem("s", "t", ("a", "b"), "m", 0.5, 1.0, True, 0.0, checks=tuple(checks))
+
+    def test_failed_component_fails_the_item_even_if_the_aggregate_passes(self) -> None:
+        from equipoise.verification import CheckRecord
+
+        ok = CheckRecord("energy", 1e-12, 1e-10, "analytic", signal_scale=1.0)
+        bad = CheckRecord("chi", 2e-3, 1e-3, "independent_implementation", signal_scale=1.0)
+        self.assertTrue(self._item(ok).passed)
+        self.assertFalse(self._item(ok, bad).passed)
+
+    def test_strength_reports_undeclared_declared_and_weak(self) -> None:
+        from equipoise.verification import CheckRecord
+
+        self.assertEqual(self._item().strength, "undeclared")
+        strong = CheckRecord("energy", 1e-12, 1e-10, "analytic", signal_scale=1.0)
+        self.assertEqual(self._item(strong).strength, "declared")
+        loose = CheckRecord("chi", 0.01, 0.5, "independent_implementation", signal_scale=1.0)
+        circular = CheckRecord("kms", 1e-14, 1e-12, "self_consistency", signal_scale=1.0)
+        flagged = CheckRecord("maxent", 0.1, 0.2, "independent_implementation", signal_scale=10.0, weakness="known bias")
+        for weak in (loose, circular, flagged):
+            it = self._item(strong, weak)
+            self.assertEqual(it.strength, "WEAK")
+            self.assertTrue(it.weak_reasons and all(r.startswith(weak.name + ":") for r in it.weak_reasons))
+        d = self._item(strong, circular).to_dict()
+        self.assertEqual(d["strength"], "WEAK")
+        self.assertEqual([c["name"] for c in d["checks"]], ["energy", "kms"])
+
+    def test_unknown_reference_kind_is_rejected(self) -> None:
+        from equipoise.verification import CheckRecord
+
+        with self.assertRaises(ValueError):
+            CheckRecord("x", 0.0, 1.0, "trust_me")
+
+
 if __name__ == "__main__":
     unittest.main()

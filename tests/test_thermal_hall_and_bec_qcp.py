@@ -146,11 +146,13 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         with self.assertRaises(eq.SolverRefusalError):
             eq.compute_magnon_thermal_hall(mod_low, [10.0], spin_dirs=n_low, nk=24)
 
-        # Unified 4-mechanism comparison (verify Majorana summary sign matches computed plateau -0.5)
+        # Unified 4-mechanism comparison: the Majorana Chern number comes from the Berry flux (FHS), and the
+        # independently integrated kappa_xy/T at 0.4 K must sit on the C/2 plateau.
         cmp = eq.compare_thermal_hall_mechanisms(temperatures_K=[0.4, 2.0, 12.0, 30.0], nk=20)
         maj_summary = cmp["mechanisms"]["kitaev_chiral_majorana"]
-        self.assertEqual(maj_summary["low_T_limit_over_kappa0"], -0.5)
+        self.assertEqual(maj_summary["chern_number_method"], "fukui_hatsugai_suzuki_berry_flux")
         self.assertEqual(maj_summary["chern_number"], -1)
+        self.assertEqual(maj_summary["low_T_limit_over_kappa0"], -0.5)
         self.assertAlmostEqual(
             maj_summary["kappa_xy_over_T_over_kappa0"][0],
             maj_summary["low_T_limit_over_kappa0"],
@@ -248,6 +250,7 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
 
         m_q2d = eq.Quasi2DMagnonBECModel()
         m_2d = eq.Quasi2DMagnonBECModel(J_perp_meV=0.0)
+        # calibrated: J_xy and g_in_plane of the preset are chosen to reproduce H_s = 5.93 T (input check, not a test)
         self.assertAlmostEqual(m_q2d.saturation_field_T, 5.93, delta=0.01)
 
         # Mermin-Wagner theorem: T_c == 0 when J_perp == 0 (while 2D BKT quasi-condensate T_BKT > 0), and T_c > 0 for J_perp > 0
@@ -260,7 +263,9 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         self.assertEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(6.2), 0.0)
 
         # Quantitative agreement of quasi-2D BEC T_c(H) and Matsumoto et al. (Nat. Phys. 20, 1131 [2024]) Eq. (3)
-        # with the reproduced experimental C/T and dM/dT peaks near H_s = 5.93 T (vs ~1.9x lower unscreened HFP)
+        # with the reproduced experimental C/T and dM/dT peaks near H_s = 5.93 T (vs ~1.9x lower unscreened HFP).
+        # calibrated: depends on the empirical J_perp / J = 2e-5 and u_bare of the preset (with u_bare = inf,
+        # T_c(5.70 T) = 0.162 K and this check fails), so it tests the model given those inputs.
         exp_pb = eq.YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY
         self.assertEqual(len(exp_pb["c_over_t_lro_H_T"]), len(exp_pb["c_over_t_lro_T_K"]))
         self.assertAlmostEqual(m_q2d.quasi2d_bec_temperature_matsumoto_K(5.70), 0.195, delta=0.025)

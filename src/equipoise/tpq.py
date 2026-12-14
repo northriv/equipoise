@@ -41,9 +41,10 @@ acceleration (`use_cpp=True`):
 4. **Two-Vector Real-Time Symmetric Wightman `cTPQ` Dynamical Structure Factor & Moriya NMR `1/T_1(T)`**:
    - Prepares `|\psi_L(0)> = exp(-\beta H / 4) |0>` and `|\psi_R(0)> = exp(-\beta H / 2) O_{r_0, b} |\psi_L(0)>`,
      evolves both in real time via Bessel-Chebyshev polynomials `exp(-i H \Delta t)`, and evaluates
-     the exact KMS-compliant symmetric Wightman spacetime tensor
+     a stochastic (cTPQ trace) estimate of the symmetric Wightman spacetime tensor
      `G^W_{j a, r_0 b}(t; T) = Z^{-1} \mathrm{Tr}[e^{-\beta H / 2} \delta O_{j, a}(t) e^{-\beta H / 2} \delta O_{r_0, b}(0)]`
-     without single-state thermal energy-variance broadening artifacts.
+     without single-state thermal energy-variance broadening artifacts.  KMS detailed balance of the
+     resulting spectra holds only up to the sampling error `~ 1 / sqrt(n_samples * d_eff)`.
 """
 
 from __future__ import annotations
@@ -272,6 +273,12 @@ def _build_ensemble_audit(
         tol_u = np.maximum(5.0e-3, 4.0 * sigma_u)
         consistent = bool(np.all(du <= tol_u))
         audit["audited"] = True
+        # NOTE: cTPQ and mTPQ are run on the *same* random vectors |psi_0>, so their sampling errors are
+        # fully correlated and `du` measures only the algorithmic difference (Chebyshev cooling vs mTPQ
+        # moment series + Legendre transform).  This is a same-sample implementation cross-check, not two
+        # statistically independent estimates; validate the sampling error against `exact_full` instead.
+        audit["shared_random_vectors"] = True
+        audit["audit_kind"] = "same_sample_algorithm_cross_check"
         audit["ctpq_vs_mtpq_legendre_max_du_meV"] = float(np.max(du))
         audit["ctpq_vs_mtpq_legendre_max_dcv_J_mol_K"] = float(np.max(dcv))
         audit["ctpq_vs_mtpq_legendre_consistent"] = consistent
@@ -2085,9 +2092,13 @@ def run_tpq_dynamical_correlations(
     via two-vector real-time symmetric Wightman `cTPQ` propagation (`method_used = "tpq_realtime"`).
 
     Unlike Barthel TFD MPS evolution, `run_tpq_dynamical_correlations` is completely insensitive to
-    2D periodic torus entanglement and frustration (`P <= 22` in C++20), while preserving exact
-    KMS detailed balance `S(q, -omega) = exp(-beta omega) S(-q, +omega)` without single-state
-    thermal energy-variance broadening.
+    2D periodic torus entanglement and frustration (`P <= 22` in C++20) and avoids single-state
+    thermal energy-variance broadening.  KMS detailed balance `S(q, -omega) = exp(-beta omega) S(-q, +omega)`
+    is *not* exact here: it holds only up to the cTPQ sampling error (which falls off as
+    `1 / sqrt(n_samples * d_eff)`, with `d_eff` the thermally accessible dimension, so it is largest at
+    low `T`) plus the finite-window broadening.  `detailed_balance_max_rel_error` reports the measured
+    residual of the broadened raw spectra; compare against `exact_lehmann_dynamical_spin_correlations`
+    on the same time window to separate the two.
     """
     t0 = time.perf_counter()
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))

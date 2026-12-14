@@ -7,6 +7,25 @@ on:
     branches: [main]
 
 jobs:
+  verification-rules:
+    name: Verification policy lint (added lines)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check added test expectations and cross-check verdicts (docs/verification_policy.md)
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="HEAD~1"
+          fi
+          python tools/check_verification_rules.py --diff-base "$BASE_SHA"
+
   linux-pure-python:
     name: Linux Pure Python (${{ matrix.python-version }})
     runs-on: ubuntu-latest

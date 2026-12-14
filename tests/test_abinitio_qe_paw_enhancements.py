@@ -289,32 +289,101 @@ class TestAbInitioQePawEnhancements(unittest.TestCase):
             rtol=1e-12,
         )
 
-        # Synthetic 1-atom `paw.txt` for `_SYNTHETIC_PAW_UPF_EMPTY_4F` (nh = 1 + 1 + 3 = 5 -> n_tri = 15)
+        # Synthetic 2-atom `paw.txt` for `_SYNTHETIC_PAW_UPF_EMPTY_4F` (nh = 1 + 1 + 3 = 5 -> n_tri = 15)
         n_tri = 15
-        bec = np.zeros((2, 1, n_tri), dtype=np.float64)
+        bec = np.zeros((2, 2, n_tri), dtype=np.float64)
         # Spin difference on (0,0)=5S-5S -> idx 0, (0,1)=2*(5S-6S) -> idx 1, (1,1)=6S-6S -> idx 5 (since nh=5!)
         bec[0, 0, 0] = 0.02
         bec[0, 0, 1] = -0.01
         bec[0, 0, 5] = 0.25
+        # Site 1: different shell mixture, so it is not a rescaled copy of site 0
+        bec[0, 1, 0] = -0.03
+        bec[0, 1, 1] = 0.04
+        bec[0, 1, 5] = 0.05
         paw_str = " ".join(f"{x:.12e}" for x in bec.ravel())
-        dec = decompose_paw_fermi_contact_shells(
+
+        # Independent hand evaluation of the origin contact kernel from the UPF arrays at r_0 = 1e-4 bohr:
+        # K_ij = [phi_i(r0) phi_j(r0) - tilde_phi_i(r0) tilde_phi_j(r0)] / (4 pi r0^2)
+        r0 = 1.0e-4
+        ae = {"5S": 5.0e-3, "6S": 2.0e-3}
+        ps = {"5S": 1.0e-4, "6S": 0.5e-4}
+
+        def k_ij(a: str, b: str) -> float:
+            return (ae[a] * ae[b] - ps[a] * ps[b]) / (4.0 * math.pi * r0 ** 2)
+
+        gamma_17o = -5.7718497  # ref: 17O gamma/2pi in MHz/T (NIST CODATA nuclear data)
+
+        def hand_mhz(site: int) -> float:
+            d = bec[0, site] - bec[1, site]
+            drho = d[0] * k_ij("5S", "5S") + d[1] * k_ij("5S", "6S") + d[5] * k_ij("6S", "6S")
+            return gamma_17o * HFI_FC_SPIN_COUPLING_T_PER_AU * drho
+
+        raw0, raw1 = hand_mhz(0), hand_mhz(1)
+        dec_raw = decompose_paw_fermi_contact_shells(
             paw_str,
             _SYNTHETIC_PAW_UPF_EMPTY_4F,
-            total_atoms=1,
-            atom_indices=[0],
+            total_atoms=2,
+            atom_indices=[0, 1],
+            isotope_or_element="17O",
+            contact_kernel="origin",
+        )
+        self.assertEqual(dec_raw["nh_projectors"], 5)
+        self.assertEqual(dec_raw["s_wave_channels"], ["5S", "6S"])
+        self.assertAlmostEqual(dec_raw["gamma_MHz_per_T"], gamma_17o, places=6)
+        self.assertIsNone(dec_raw["calibration_site"])
+        self.assertFalse(dec_raw["calibration_validated"])
+        # Uncalibrated totals vs the independent hand evaluation (kernel + becsum indexing are tested here)
+        self.assertAlmostEqual(dec_raw["sites"][0]["total_one_center_MHz"] / raw0, 1.0, places=12)
+        self.assertAlmostEqual(dec_raw["sites"][1]["total_one_center_MHz"] / raw1, 1.0, places=12)
+        self.assertAlmostEqual(
+            dec_raw["sites"][0]["pair_contributions_MHz"]["2*(5S-6S)"] / (gamma_17o * HFI_FC_SPIN_COUPLING_T_PER_AU),
+            -0.01 * k_ij("5S", "6S"),
+            places=9,
+        )
+
+        # Calibration on site 0 only: the calibrated site matches its reference by construction (definition
+        # check, flagged `calibrated_on`), and there is no held-out site, so the calibration is not validated.
+        dec_one = decompose_paw_fermi_contact_shells(
+            paw_str,
+            _SYNTHETIC_PAW_UPF_EMPTY_4F,
+            total_atoms=2,
+            atom_indices=[0, 1],
             isotope_or_element="17O",
             contact_kernel="origin",
             reference_gipaw_MHz={0: -48.0},
         )
-        self.assertEqual(dec["nh_projectors"], 5)
-        self.assertEqual(dec["s_wave_channels"], ["5S", "6S"])
-        s0 = dec["sites"][0]
-        self.assertAlmostEqual(s0["total_one_center_MHz"], -48.0, places=9)
-        self.assertAlmostEqual(
-            sum(s0["pair_contributions_MHz"].values()),
-            s0["total_one_center_MHz"],
-            places=9,
+        self.assertEqual(dec_one["calibration_site"], 0)
+        self.assertTrue(dec_one["sites"][0]["calibrated_on"])
+        self.assertFalse(dec_one["sites"][1]["calibrated_on"])
+        self.assertFalse(dec_one["calibration_validated"])
+        self.assertIn("not validated", dec_one["calibration_note"])
+        self.assertAlmostEqual(dec_one["calibration_factor"], -48.0 / raw0, places=9)
+        self.assertAlmostEqual(dec_one["sites"][1]["total_one_center_MHz"] / (-48.0 * raw1 / raw0), 1.0, places=12)
+
+        # Held-out validation: site 1 consistent with the same radial scale -> residual ~ 0; an inconsistent
+        # site-1 reference (negative control) must show up as a large held-out residual.
+        ref1_consistent = -48.0 * raw1 / raw0
+        dec_ok = decompose_paw_fermi_contact_shells(
+            paw_str,
+            _SYNTHETIC_PAW_UPF_EMPTY_4F,
+            total_atoms=2,
+            atom_indices=[0, 1],
+            isotope_or_element="17O",
+            contact_kernel="origin",
+            reference_gipaw_MHz={0: -48.0, 1: ref1_consistent},
         )
+        self.assertTrue(dec_ok["calibration_validated"])
+        self.assertLess(dec_ok["calibration_validation"][1]["rel_residual"], 1.0e-12)
+        dec_bad = decompose_paw_fermi_contact_shells(
+            paw_str,
+            _SYNTHETIC_PAW_UPF_EMPTY_4F,
+            total_atoms=2,
+            atom_indices=[0, 1],
+            isotope_or_element="17O",
+            contact_kernel="origin",
+            reference_gipaw_MHz={0: -48.0, 1: 0.5 * ref1_consistent},
+        )
+        self.assertAlmostEqual(dec_bad["calibration_validation"][1]["rel_residual"], 1.0, places=9)
 
     def test_stage_qe_scf_seed_guard_and_mpi_pool_planner(self) -> None:
         st_a = CrystalStructure(

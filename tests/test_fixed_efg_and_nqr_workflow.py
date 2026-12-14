@@ -101,7 +101,11 @@ class TestFixedEFGAndNQRWorkflow(unittest.TestCase):
         on both `35Cl` (`I = 3/2`, matching the published `YbCl3` 4-line Zeeman-split NQR benchmark)
         and `139La` (`I = 7/2`) 3D internal-field vector recovery.
         """
-        # 1. 35Cl (I = 3/2) YbCl3 Cl2 benchmark from previousNMR/sim_nqr.py
+        # 1. 35Cl (I = 3/2) YbCl3 Cl2 benchmark from previousNMR/sim_nqr.py (not in this repository).
+        # The tensor is in arbitrary units (name `_arb`; its unaltered nu_Q would be 28.4 MHz vs the observed
+        # 4.85 MHz), so only its shape (eta, axes) matters: the line position below is the rescaling itself
+        # (definition check), and the fitted field / RMS values are snapshots of this code's output. The
+        # independent content is the 4-line pattern and the > 5.5x discrimination of the wrong phi.
         v_cl2_arb = np.array([[16.1144, 0.0, -15.0341], [0.0, -22.2109, 0.0], [-15.0341, 0.0, 6.0965]])
         probe_cl2 = eq.NMRProbe.from_efg(
             v_cl2_arb,
@@ -110,7 +114,7 @@ class TestFixedEFGAndNQRWorkflow(unittest.TestCase):
             rescale_to_obs_freq_MHz=4.8455,
         )
         zf_cl2 = probe_cl2.transitions(min_freq_MHz=0.5)
-        self.assertAlmostEqual(zf_cl2[0]["freq_MHz"], 4.8455, places=6)
+        self.assertAlmostEqual(zf_cl2[0]["freq_MHz"], 4.8455, places=6)  # definition: rescaled to 4.8455 MHz
 
         lines_obs_cl2 = [4.70042, 4.74608, 4.95652, 4.99771]
         fit_1d = eq.fit_nqr_internal_field(
@@ -131,9 +135,9 @@ class TestFixedEFGAndNQRWorkflow(unittest.TestCase):
         )
         # Experimental 0.44 K centroid (4.8502 MHz) is +4.7 kHz above the higher-T 4.8455 MHz reference,
         # giving exact minimum RMS = 0.00619 MHz at phi = 90 deg vs 0.03837 MHz (> 6x worse) at phi = 0 deg
-        self.assertLess(fit_1d["rms_freq_error_MHz"], 0.007)
+        self.assertLess(fit_1d["rms_freq_error_MHz"], 0.007)  # snapshot: 0.00619 MHz
         self.assertGreater(fit_wrong_phi["rms_freq_error_MHz"], 5.5 * fit_1d["rms_freq_error_MHz"])
-        self.assertAlmostEqual(fit_1d["field_T"], 0.02374, delta=1.5e-3)
+        self.assertAlmostEqual(fit_1d["field_T"], 0.02374, delta=1.5e-3)  # snapshot: this code's fit, 0.023736 T
 
         # 2. Exact synthetic 3D (B, theta, phi) inversion on I = 3/2 with finite asymmetry eta = 0.42
         probe_syn = eq.NMRProbe("35Cl", nu_Q_MHz=5.20, eta=0.42)

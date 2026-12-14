@@ -2051,6 +2051,12 @@ def solve_magnetization_plateaus(
     Supports both full `[0, 1]` magnetization curves (`N <= 20..22`) and high-field partial windows
     (`min_m_over_msat > 0` or `max_n_down` on `N = 24..36` clusters, e.g. `N = 27` or `N = 36`
     Kagome `m >= 5/9` / `7/9` plateaus!).
+
+    `candidate_plateaus` is a finite-cluster heuristic: a step is kept if its width exceeds the mean
+    finite-size step by `plateau_enhancement_threshold` (and `>= 1.60` once OYA-commensurate) and it shows
+    Bragg order `>= min_ordering_peak`. These thresholds are empirical, set on the `bernu_12` triangular
+    cluster (where they keep the 1/3 uud step, enhancement > 1.5, and drop the m = 2/3 step at 1.37); they
+    are not derived, so a candidate is not a thermodynamic proof of a plateau.
     """
     t0 = time.perf_counter()
     if isinstance(spec_or_model, FrustratedSpin2DModel):

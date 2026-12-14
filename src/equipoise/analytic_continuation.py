@@ -605,7 +605,9 @@ def continue_nevanlinna(
             g_ev = _DecComplex(-d_m0 * h_ev.re, -d_m0 * h_ev.im)
             g_ret[iw] = g_ev.to_complex()
 
-    a_spec = np.maximum(0.0, (-1.0 / math.pi) * np.imag(g_ret))
+    a_raw = (-1.0 / math.pi) * np.imag(g_ret)
+    a_spec = np.maximum(0.0, a_raw)
+    m0_raw = float(np.sum(dw_quad * a_raw))
     m0_meas = float(np.sum(dw_quad * a_spec))
     # Analytic Lorentzian finite-window tail estimate for diagnostic transparency
     w_lim = max(1.0e-6, min(abs(float(w_real[0])), abs(float(w_real[-1]))))
@@ -626,7 +628,9 @@ def continue_nevanlinna(
         "strictly_causal_spectrum": bool(np.min((-1.0 / math.pi) * np.imag(g_ret)) >= -1.0e-14),
         "matsubara_max_abs_residual": float(np.max(res_abs)),
         "matsubara_rms_residual": float(math.sqrt(float(np.mean(res_abs ** 2)))),
-        "sum_rule_rel_error": abs(m0_meas - m0 * lorentz_capture) / m0,
+        # Audited on the RAW interpolant (before the max(0, A) used for the returned spectrum).
+        "sum_rule_rel_error": abs(m0_raw - m0 * lorentz_capture) / m0,
+        "sum_rule_rel_error_after_clip": abs(m0_meas - m0 * lorentz_capture) / m0,
         "warnings": warnings_list,
     }
 
@@ -1212,6 +1216,8 @@ def continue_pade(
             )
         ret_out = ret_raw
         bos_rel: np.ndarray | None = None
+        m0_raw = float(np.sum(dw * raw_a))
+        neg_frac = float(np.sum(dw * np.maximum(0.0, -raw_a)) / max(1.0e-300, float(np.sum(dw * np.abs(raw_a)))))
         m0_meas = float(np.sum(dw * spec_clean))
         m2_meas = float(np.sum(dw * (w_real ** 2) * spec_clean))
         g_rec = _reconstruct_matsubara_from_density(wn_full, w_real, spec_clean, "fermionic")
@@ -1235,6 +1241,8 @@ def continue_pade(
             )
         spec_clean = math.pi * w_real * bos_rel
         ret_out = np.real(ret_raw) + 1j * spec_clean
+        m0_raw = float(np.sum(dw * b_raw))
+        neg_frac = float(np.sum(dw * np.maximum(0.0, -b_raw)) / max(1.0e-300, float(np.sum(dw * np.abs(b_raw)))))
         m0_meas = float(np.sum(dw * bos_rel))
         m2_meas = float(np.sum(dw * (w_real ** 2) * bos_rel))
         g_rec = _reconstruct_matsubara_from_density(wn_full, w_real, bos_rel, "bosonic")
@@ -1248,9 +1256,12 @@ def continue_pade(
         "eta_broadening_meV": eta_val,
         "spectral_min_value": min_raw,
         "strictly_causal_spectrum": bool(min_raw >= -1.0e-5 * float(np.max(np.abs(spec_clean)) + 1.0)),
+        "negative_weight_fraction": neg_frac,
         "matsubara_max_abs_residual": float(np.max(res_abs)),
         "matsubara_rms_residual": float(math.sqrt(float(np.mean(res_abs ** 2)))),
-        "sum_rule_rel_error": abs(m0_meas - m0) / m0,
+        # Audited on the RAW continued fraction; the clipped spectrum is reported separately.
+        "sum_rule_rel_error": abs(m0_raw - m0) / m0,
+        "sum_rule_rel_error_after_clip": abs(m0_meas - m0) / m0,
         "warnings": warnings_list,
     }
 
@@ -1419,6 +1430,11 @@ def benchmark_analytic_continuation_on_impurity(
     Validates `nevanlinna`, `maxent`, and `pade` directly against the **exact real-frequency
     multi-sector Lehmann spectral density** `A_f^{exact}(omega; T)` of the finite-temperature
     Anderson impurity model (:func:`solve_finite_t_anderson_impurity`).
+
+    The quantitative measure is the relative L1 error, compared with the L1 distance between the exact
+    spectrum and exact spectra of slightly wrong models (`control_l1_rel_distances`, `U +- 20%`,
+    `eps_f + 0.3 meV`): `l1_error_over_min_control < 1` means the continuation resolves such a change.
+    (At the defaults, noise-free MaxEnt does not: its L1 error exceeds that of a 20% error in U.)
     """
     w_grid = np.linspace(-abs(float(w_max_meV)), +abs(float(w_max_meV)), int(num_omega), dtype=np.float64)
     dw = _trapezoid_weights(w_grid)
@@ -1458,6 +1474,35 @@ def benchmark_analytic_continuation_on_impurity(
         den_c = max(1.0e-30, float(np.linalg.norm(res.spectral_density) * np.linalg.norm(a_exact)))
         corr_scores[m_name] = num_c / den_c
 
+    # Negative controls: how far the EXACT spectrum moves under a modest change of the model (U +- 20%,
+    # eps_f + 0.3 meV). A continuation whose L1 error is not below this cannot tell those models apart, and
+    # a high cosine similarity alone (which ignores weight shifts) would hide that.
+    a_norm = max(1.0e-300, float(np.sum(dw * np.abs(a_exact))))
+    control_l1: Dict[str, float] = {}
+    for c_name, u_c, e_c in (
+        ("U_x0.8", 0.8 * float(U_f_meV), float(eps_f_meV)),
+        ("U_x1.2", 1.2 * float(U_f_meV), float(eps_f_meV)),
+        ("eps_f_+0.3meV", float(U_f_meV), float(eps_f_meV) + 0.3),
+    ):
+        imp_c = solve_finite_t_anderson_impurity(
+            [float(temperature_K)],
+            U_f_meV=u_c,
+            eps_f_meV=e_c,
+            bath_geometry="chain",
+            n_bath=int(n_bath),
+            t_bath_meV=1.0,
+            V_hyb_meV=0.55,
+            n_matsubara=int(n_matsubara),
+            omegas_meV=w_grid,
+            eta_broadening_meV=float(eta_broadening_meV),
+            method="exact_sector_lehmann",
+            compute_susceptibility=False,
+        )
+        control_l1[c_name] = float(np.sum(dw * np.abs(imp_c.spectral_A_f_per_meV[0] - a_exact))) / a_norm
+    min_control = float(min(control_l1.values()))
+    l1_rel = {k: v / a_norm for k, v in l1_errors.items()}
+    resolution_ratio = {k: v / max(1.0e-300, min_control) for k, v in l1_rel.items()}
+
     return {
         "temperature_K": float(temperature_K),
         "U_f_meV": float(U_f_meV),
@@ -1465,6 +1510,11 @@ def benchmark_analytic_continuation_on_impurity(
         "exact_zero_moment": float(np.sum(dw * a_exact)),
         "pick_is_causal": bool(comp.results["nevanlinna"].causality_audit["pick_causal"]),
         "l1_errors_vs_exact_lehmann": l1_errors,
+        "l1_rel_errors_vs_exact_lehmann": l1_rel,
+        "control_l1_rel_distances": control_l1,
+        # < 1: the continuation is closer to the truth than the exact spectrum of a slightly wrong model.
+        "l1_error_over_min_control": resolution_ratio,
+        "resolves_model_change": {k: bool(v < 1.0) for k, v in resolution_ratio.items()},
         "cosine_similarity_vs_exact_lehmann": corr_scores,
         "max_pairwise_method_l1": float(comp.max_pairwise_l1_distance),
         "all_causal": bool(comp.all_causal),
@@ -1637,6 +1687,11 @@ def flex_real_frequency_arpes(
 
     eye_m = np.eye(m, dtype=np.complex128)
     z_vec = (w_real + 1j * eta + float(flex_result.mu))[:, None, None] * eye_m[None, :, :]
+    # Causality / positivity are audited on the RAW continued quantities, before the projections below.
+    raw_ah_min_eig = 0.0
+    raw_ah_scale = 0.0
+    raw_arpes_min = 0.0
+    raw_opt_min = 0.0
 
     for ik, pt in enumerate(idx_list):
         hk_eff = np.asarray(st.h_k[pt], dtype=np.complex128) + hf_add
@@ -1675,6 +1730,8 @@ def flex_real_frequency_arpes(
             # Enforce causal anti-Hermitian part `(Sigma^R - Sigma^{R,dag}) / (2i) <= 0` at every `omega`
             ah = (-1.0 / (2.0j)) * (sig_band_ret - np.conj(np.swapaxes(sig_band_ret, -1, -2)))  # should be >= 0!
             ev_ah, ec_ah = np.linalg.eigh(0.5 * (ah + np.conj(np.swapaxes(ah, -1, -2))))
+            raw_ah_min_eig = min(raw_ah_min_eig, float(np.min(ev_ah)))
+            raw_ah_scale = max(raw_ah_scale, float(np.max(np.abs(ev_ah))))
             if float(np.min(ev_ah)) < 0.0:
                 ah_psd = np.einsum("wab,wb,wcb->wac", ec_ah, np.maximum(0.0, ev_ah), np.conj(ec_ah))
                 hm = 0.5 * (sig_band_ret + np.conj(np.swapaxes(sig_band_ret, -1, -2)))
@@ -1700,7 +1757,9 @@ def flex_real_frequency_arpes(
 
         g_ret_out[ik] = gk_ret
         spec_mat_k = (-1.0 / (2.0 * math.pi * 1j)) * (gk_ret - np.conj(np.swapaxes(gk_ret, -1, -2)))
-        arpes_orb[ik] = np.maximum(0.0, np.real(np.diagonal(spec_mat_k, axis1=-2, axis2=-1)))
+        raw_diag_k = np.real(np.diagonal(spec_mat_k, axis1=-2, axis2=-1))
+        raw_arpes_min = min(raw_arpes_min, float(np.min(raw_diag_k)))
+        arpes_orb[ik] = np.maximum(0.0, raw_diag_k)
         spec_band_k = np.einsum("am,wab,bp->wmp", np.conj(u_band), spec_mat_k, u_band)
         arpes_band[ik] = np.maximum(0.0, np.real(np.diagonal(spec_band_k, axis1=-2, axis2=-1)))
 
@@ -1791,6 +1850,7 @@ def flex_real_frequency_arpes(
                     tr_w = np.real(np.einsum("kwab,kwba->w", vs_base, vs_shift)) / float(n_k)
                     f_diff = (f_nu[in_win] - _fermi_nu(w_shift[in_win])) / om_f
                     opt_sig[ax, io] = prefactor * float(np.sum(dw[in_win] * f_diff * tr_w))
+            raw_opt_min = min(raw_opt_min, float(np.min(opt_sig[ax])) / max(1.0e-300, float(np.max(np.abs(opt_sig[ax])))))
             opt_sig[ax] = np.maximum(0.0, opt_sig[ax])
 
         dc_sig = opt_sig[:, 0].copy() if (opt_w.size > 0 and float(opt_w[0]) <= 1.0e-9) else np.array(
@@ -1814,8 +1874,14 @@ def flex_real_frequency_arpes(
         "dos_integral_per_spin": dos_int,
         "expected_integral_per_spin": float(m),
         "window_capture_ratio": dos_int / float(max(1, m)),
-        "arpes_min_value": float(np.min(arpes_tot)),
-        "strictly_nonnegative": bool(np.min(arpes_tot) >= -1.0e-14),
+        # `arpes_*` arrays are clipped at 0; these entries report the RAW values before clipping.
+        "arpes_min_value": raw_arpes_min,
+        "arpes_raw_min_rel": raw_arpes_min / max(1.0e-300, float(np.max(arpes_tot))),
+        "strictly_nonnegative": bool(raw_arpes_min >= -1.0e-14),
+        "sigma_raw_antihermitian_min_eig_meV": raw_ah_min_eig,
+        "sigma_causal_projection_applied": bool(raw_ah_min_eig < 0.0),
+        "sigma_causal_projection_rel_size": abs(min(0.0, raw_ah_min_eig)) / max(1.0e-300, raw_ah_scale),
+        "optical_conductivity_raw_min_rel": raw_opt_min,
     }
 
     return FlexRealFrequencyResult(
@@ -1907,7 +1973,8 @@ def dmft_real_frequency_spectrum(
         )
         g_dyson = np.mean(1.0 / (zeta[:, None] - eps_grid[None, :]), axis=1)
 
-    a_dyson = np.maximum(0.0, (-1.0 / math.pi) * np.imag(g_dyson))
+    a_dyson_raw = (-1.0 / math.pi) * np.imag(g_dyson)
+    a_dyson = np.maximum(0.0, a_dyson_raw)
     res_gloc = continue_matsubara(
         wn,
         gloc_iw,
@@ -1925,7 +1992,9 @@ def dmft_real_frequency_spectrum(
     d_re_sig = float(np.gradient(np.real(sig_ret), w_real)[i0])
     z_rf = 1.0 / max(1.0, 1.0 - d_re_sig) if (1.0 - d_re_sig) > 0.05 else float(dmft_result.quasiparticle_weight_z)
 
-    sr_dyson = float(np.sum(dw * a_dyson))
+    # Sum rule and positivity audited on the RAW Dyson spectrum (the returned array is clipped at 0).
+    sr_dyson = float(np.sum(dw * a_dyson_raw))
+    dyson_raw_min = float(np.min(a_dyson_raw))
     sr_direct = float(np.sum(dw * a_direct))
     l1_diff = float(np.sum(dw * np.abs(a_dyson - a_direct)))
 
@@ -1947,7 +2016,13 @@ def dmft_real_frequency_spectrum(
         sum_rule_dyson=sr_dyson,
         sum_rule_direct=sr_direct,
         dyson_vs_direct_l1_diff=l1_diff,
-        audit={"self_energy_audit": sig_audit, "direct_gloc_audit": dict(res_gloc.causality_audit)},
+        audit={
+            "self_energy_audit": sig_audit,
+            "direct_gloc_audit": dict(res_gloc.causality_audit),
+            "dyson_raw_min_value": dyson_raw_min,
+            "dyson_strictly_nonnegative": bool(dyson_raw_min >= -1.0e-12),
+            "dyson_sum_rule_after_clip": float(np.sum(dw * a_dyson)),
+        },
         elapsed_s=time.perf_counter() - t0,
     )
 

@@ -15,6 +15,9 @@ gives the cross-check suites and the tests a small vocabulary that rules these o
   to the signal and flag checks that are weak by construction.
 - `assert_falsifiable(...)`: a negative control. A check is only meaningful if it rejects an input that
   is known to be wrong; tests call this with a deliberately perturbed input.
+- `batch_zscore(...)`: compares a stochastic estimate (independent batches) with a reference in units of
+  its own standard error, so the tolerance of a sampling method follows from its error bar instead of
+  being a number chosen to pass.
 
 Rules the repository follows (see `docs/verification_policy.md`; `tools/check_verification_rules.py`
 enforces the mechanical ones in CI):
@@ -41,6 +44,7 @@ __all__ = [
     "WEAK_TOLERANCE_RATIO",
     "CheckRecord",
     "assert_falsifiable",
+    "batch_zscore",
     "worst",
     "within",
 ]
@@ -121,6 +125,8 @@ class CheckRecord:
     signal_scale: float | None = None
     note: str = ""
     details: Dict[str, Any] = field(default_factory=dict)
+    #: A known limitation that makes this check weak even if its numbers look fine (shown as WEAK).
+    weakness: str = ""
 
     def __post_init__(self) -> None:
         if self.reference_kind not in REFERENCE_KINDS:
@@ -144,6 +150,8 @@ class CheckRecord:
             out.append(f"tolerance is {r:.2g} x the signal")
         if self.reference_kind in ("self_consistency", "same_code_regression"):
             out.append(f"reference is {self.reference_kind.replace('_', ' ')}")
+        if self.weakness:
+            out.append(self.weakness)
         return out
 
     @property
@@ -182,3 +190,36 @@ def assert_falsifiable(
         raise AssertionError(f"{what}: rejects the correct input")
     if passes(bad_input):
         raise AssertionError(f"{what}: accepts a known-wrong input, so it cannot detect this error")
+
+
+def batch_zscore(batches: Any, reference: Any) -> Dict[str, float]:
+    """
+    Compares the mean of `B >= 2` statistically independent batch estimates (array `(B, ...)`, e.g. spectra
+    from TPQ / Monte Carlo runs with different seeds) with a `reference` of the same shape, in units of the
+    standard error of that mean.
+
+    Returns `rel_l2_err = ||mean - ref|| / ||ref||`, `rel_l2_sem = sqrt(sum var / B) / ||ref||` (the L2 norm
+    of the per-point standard error of the mean, with the unbiased batch variance), and `z = rel_l2_err /
+    rel_l2_sem`. For an unbiased estimator `z` is O(1); a systematic error grows `z` like `sqrt(B)`.
+    `z` is NaN if the batches have zero spread or anything is non-finite, so it can never pass silently.
+    """
+    arr = np.asarray(batches)
+    ref = np.asarray(reference)
+    if arr.ndim < 1 or arr.shape[0] < 2:
+        raise ValueError("batch_zscore needs at least two independent batches")
+    if arr.shape[1:] != ref.shape:
+        raise ValueError(f"batch shape {arr.shape[1:]} does not match reference shape {ref.shape}")
+    n_b = int(arr.shape[0])
+    mean = np.mean(arr, axis=0)
+    ref_norm = float(np.linalg.norm(ref))
+    err = float(np.linalg.norm(mean - ref))
+    var = np.sum(np.abs(arr - mean[None, ...]) ** 2, axis=0) / float(n_b - 1)
+    sem = math.sqrt(float(np.sum(var)) / float(n_b))
+    if not (math.isfinite(err) and math.isfinite(sem) and ref_norm > 0.0) or sem <= 0.0:
+        return {"rel_l2_err": math.nan, "rel_l2_sem": math.nan, "z": math.nan, "n_batches": float(n_b)}
+    return {
+        "rel_l2_err": err / ref_norm,
+        "rel_l2_sem": sem / ref_norm,
+        "z": err / sem,
+        "n_batches": float(n_b),
+    }

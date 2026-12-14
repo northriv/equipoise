@@ -1380,7 +1380,9 @@ def compute_magnetic_raman(
                 # Note: exact unbroadened poles satisfy `I(-w) == exp(-beta w) I(+w)`; audit pole-level KMS directly!
                 z_check = float(np.sum(wm * np.exp(-np.clip(pm / (2.0 * kt), -300.0, 300.0)) * np.sinh(np.clip(pm / (2.0 * kt), -300.0, 300.0))))
                 _ = (ip, im_n, z_check)
-                # Direct pole symmetry check: `wt_{n, m} == exp(-beta (E_m - E_n)) wt_{m, n}`
+                # Direct pole symmetry check: `wt_{n, m} == exp(-beta (E_m - E_n)) wt_{m, n}`.
+                # NOTE: an identity given a Hermitian Raman operator and Boltzmann weights (kind:
+                # self_consistency); the lineshape itself is cross-checked in `compare_raman_solvers`.
                 kms_err = float(
                     np.max(np.abs(wt_mat.T - np.exp(np.clip(-de_mat / kt, -300.0, 300.0)) * wt_mat))
                     / max(1.0e-30, float(np.max(wt_mat)))
