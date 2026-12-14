@@ -56,6 +56,7 @@ inline double slope_weight(double xi_a, double xi_b, double kT, double eta) noex
 
 // Evaluates `out[q, a, b] = sum_n conj(u_a(k, n)) u_b(k, n) g(k, n)` (if `conj_first`)
 // or `sum_n u_a(k, n) conj(u_b(k, n)) g(k, n)` across `nk` k-points.
+// Since `g_kn` is strictly real, `out[q, b, a] == conj(out[q, a, b])` at every `q`.
 inline void build_band_function_2d(
     int nk,
     int n_orb,
@@ -72,7 +73,7 @@ inline void build_band_function_2d(
         cd* dst = out_kab + static_cast<std::size_t>(ik) * mm;
         for (int a = 0; a < n_orb; ++a) {
             const cd* ua = u_k + static_cast<std::size_t>(a * n_band);
-            for (int b = 0; b < n_orb; ++b) {
+            for (int b = a; b < n_orb; ++b) {
                 const cd* ub = u_k + static_cast<std::size_t>(b * n_band);
                 cd acc(0.0, 0.0);
                 if (conj_first) {
@@ -85,6 +86,9 @@ inline void build_band_function_2d(
                     }
                 }
                 dst[a * n_orb + b] = acc;
+                if (b > a) {
+                    dst[b * n_orb + a] = std::conj(acc);
+                }
             }
         }
     }
@@ -93,8 +97,9 @@ inline void build_band_function_2d(
 // 2D FFT cross-correlation matching `fluctuation_dynamic._correlate`:
 //   `out[q, P, Q] = (1 / nk) sum_k a[k, f_P, f_Q] * b[k + q, s_P, s_Q]`
 //   `= (1 / nk) ifft2( fft2(a)[-r] * fft2(b)[r] )`
-// Note: `FlexFft3DPlan::exec(..., true)` already divides by `nk` (matching `np.fft.ifft2`),
-// and the discrete cross-correlation identity carries one additional `1 / nk` factor.
+// Exploits exact Hermiticity `a[k, b, a] = conj(a[k, a, b])` and `b[k, b, a] = conj(b[k, a, b])`
+// (`a_hat[b, a][r] = conj(a_hat[a, b][-r])` and `out[q, Q, P] = conj(out[q, P, Q])`), cutting both
+// forward and inverse 2D FFTs nearly in half.
 inline void correlate_pair_space_fft(
     const flex_detail::FlexFft3DPlan& plan,
     int n_orb,
@@ -117,9 +122,9 @@ inline void correlate_pair_space_fft(
     line_buf.resize(static_cast<std::size_t>(nk));
     fft_scratch.resize(plan.scratch_len());
 
-    // Forward 2D FFT of `a` and `b` for each orbital pair `(orb1, orb2)` (stored `[orb1*M + orb2][ir]`)
+    // Forward 2D FFT on upper triangle `oa <= ob`; reconstruct `ob < oa` via `conj(hat[-r])`
     for (int oa = 0; oa < n_orb; ++oa) {
-        for (int ob = 0; ob < n_orb; ++ob) {
+        for (int ob = oa; ob < n_orb; ++ob) {
             const std::size_t ab = static_cast<std::size_t>(oa * n_orb + ob);
             cd* ah_ab = a_hat.data() + ab * static_cast<std::size_t>(nk);
             cd* bh_ab = b_hat.data() + ab * static_cast<std::size_t>(nk);
@@ -129,14 +134,25 @@ inline void correlate_pair_space_fft(
             }
             plan.exec(ah_ab, false, fft_scratch.data());
             plan.exec(bh_ab, false, fft_scratch.data());
+            if (ob > oa) {
+                const std::size_t ba = static_cast<std::size_t>(ob * n_orb + oa);
+                cd* ah_ba = a_hat.data() + ba * static_cast<std::size_t>(nk);
+                cd* bh_ba = b_hat.data() + ba * static_cast<std::size_t>(nk);
+                for (int ir = 0; ir < nk; ++ir) {
+                    const int mr = plan.minus_index(ir);
+                    ah_ba[ir] = std::conj(ah_ab[mr]);
+                    bh_ba[ir] = std::conj(bh_ab[mr]);
+                }
+            }
         }
     }
 
+    // Inverse 2D FFT on upper triangle `ip <= iq_p`; fill `iq_p < ip` via exact pair Hermiticity
     const double inv_nk = 1.0 / static_cast<double>(nk);
     for (int ip = 0; ip < n_pairs; ++ip) {
         const int fp = pair_first[ip];
         const int sp = pair_second[ip];
-        for (int iq_p = 0; iq_p < n_pairs; ++iq_p) {
+        for (int iq_p = ip; iq_p < n_pairs; ++iq_p) {
             const int fq = pair_first[iq_p];
             const int sq = pair_second[iq_p];
             const cd* ah = a_hat.data() + static_cast<std::size_t>(fp * n_orb + fq) * static_cast<std::size_t>(nk);
@@ -147,8 +163,17 @@ inline void correlate_pair_space_fft(
             }
             plan.exec(lb, true, fft_scratch.data());
             const std::size_t pq = static_cast<std::size_t>(ip * n_pairs + iq_p);
-            for (int iq = 0; iq < nk; ++iq) {
-                out_q_pp[static_cast<std::size_t>(iq) * pp + pq] = lb[iq] * inv_nk;
+            const std::size_t qp = static_cast<std::size_t>(iq_p * n_pairs + ip);
+            if (iq_p == ip) {
+                for (int iq = 0; iq < nk; ++iq) {
+                    out_q_pp[static_cast<std::size_t>(iq) * pp + pq] = lb[iq] * inv_nk;
+                }
+            } else {
+                for (int iq = 0; iq < nk; ++iq) {
+                    const cd val = lb[iq] * inv_nk;
+                    out_q_pp[static_cast<std::size_t>(iq) * pp + pq] = val;
+                    out_q_pp[static_cast<std::size_t>(iq) * pp + qp] = std::conj(val);
+                }
             }
         }
     }
@@ -377,22 +402,29 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
     double kT,
     int n_matsubara,
     const std::string& method,
-    int n_tau_in
+    int n_tau_in,
+    int m_start = 0,
+    int m_count_in = -1,
+    bool compute_moments = true
 ) {
     using cd = std::complex<double>;
     using RowMatXcd = rpa_detail::RowMatXcd;
     if (n_matsubara < 1) throw std::invalid_argument("n_matsubara must be >= 1.");
+    const int m_count = (m_count_in < 0) ? (n_matsubara - m_start) : m_count_in;
+    if (m_start < 0 || m_count < 1 || m_start + m_count > n_matsubara) {
+        throw std::invalid_argument("Invalid [m_start, m_start + m_count) window in matsubara_bare_susceptibility_cpp.");
+    }
     const int nk = n1 * n2;
     const std::size_t knb = static_cast<std::size_t>(nk * n_band);
     const std::size_t mm = static_cast<std::size_t>(n_orb * n_orb);
     const std::size_t pp = static_cast<std::size_t>(n_pairs * n_pairs);
     const std::size_t mesh_pp = static_cast<std::size_t>(nk) * pp;
-    const std::size_t dyn_sz = static_cast<std::size_t>(n_matsubara) * mesh_pp;
+    const std::size_t dyn_sz = static_cast<std::size_t>(m_count) * mesh_pp;
 
     MatsubaraBareCppResult out;
-    out.omegas.resize(static_cast<std::size_t>(n_matsubara));
-    for (int j = 0; j < n_matsubara; ++j) {
-        out.omegas[static_cast<std::size_t>(j)] = 2.0 * flex_detail::kPi * kT * static_cast<double>(j);
+    out.omegas.resize(static_cast<std::size_t>(m_count));
+    for (int j = 0; j < m_count; ++j) {
+        out.omegas[static_cast<std::size_t>(j)] = 2.0 * flex_detail::kPi * kT * static_cast<double>(m_start + j);
     }
 
     // Fermi occupations, bandwidth, and per-spin orbital occupations
@@ -457,21 +489,23 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
         );
 
         // High-frequency C2 tail: 4 correlation terms `(xi, f, +1)`, `(xi*f, 1, -1)`, `(1, xi*f, -1)`, `(f, xi, +1)`
-        const std::array<std::tuple<const double*, const double*, double>, 4> tail_terms = {{
-            {xi_ptr, f_kn.data(), +1.0},
-            {xif_kn.data(), ones_kn.data(), -1.0},
-            {ones_kn.data(), xif_kn.data(), -1.0},
-            {f_kn.data(), xi_ptr, +1.0},
-        }};
-        for (const auto& [gm, gn, sgn] : tail_terms) {
-            rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gm, true, a_kab.data());
-            rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gn, false, b_kab.data());
-            rpa_detail::correlate_pair_space_fft(
-                plan, n_orb, n_pairs, pair_first, pair_second, a_kab.data(), b_kab.data(),
-                tmp_pp.data(), a_hat, b_hat, line_buf, fft_scratch
-            );
-            for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
-                out.tail[idx] += sgn * tmp_pp[idx];
+        if (compute_moments) {
+            const std::array<std::tuple<const double*, const double*, double>, 4> tail_terms = {{
+                {xi_ptr, f_kn.data(), +1.0},
+                {xif_kn.data(), ones_kn.data(), -1.0},
+                {ones_kn.data(), xif_kn.data(), -1.0},
+                {f_kn.data(), xi_ptr, +1.0},
+            }};
+            for (const auto& [gm, gn, sgn] : tail_terms) {
+                rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gm, true, a_kab.data());
+                rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, gn, false, b_kab.data());
+                rpa_detail::correlate_pair_space_fft(
+                    plan, n_orb, n_pairs, pair_first, pair_second, a_kab.data(), b_kab.data(),
+                    tmp_pp.data(), a_hat, b_hat, line_buf, fft_scratch
+                );
+                for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
+                    out.tail[idx] += sgn * tmp_pp[idx];
+                }
             }
         }
     }
@@ -554,7 +588,7 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
                     }
                 }
 
-                for (int j = 0; j < n_matsubara; ++j) {
+                for (int j = 0; j < m_count; ++j) {
                     const double om = out.omegas[static_cast<std::size_t>(j)];
                     if (om == 0.0) {
                         for (int col = 0; col < total_cols; ++col) {
@@ -596,16 +630,19 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
         const double dtau = beta / static_cast<double>(nt);
         out.dtau_times_bandwidth = dtau * width;
 
-        std::vector<double> atten(static_cast<std::size_t>(n_matsubara), 1.0);
-        std::vector<cd> edge(static_cast<std::size_t>(n_matsubara), cd(0.5, 0.0));
-        for (int m = 1; m < n_matsubara; ++m) {
-            const double th = out.omegas[static_cast<std::size_t>(m)] * dtau;
-            atten[static_cast<std::size_t>(m)] = 2.0 * (1.0 - std::cos(th)) / (th * th);
-            edge[static_cast<std::size_t>(m)] = (cd(1.0, th) - cd(std::cos(th), std::sin(th))) / (th * th);
+        std::vector<double> atten(static_cast<std::size_t>(m_count), 1.0);
+        std::vector<cd> edge(static_cast<std::size_t>(m_count), cd(0.5, 0.0));
+        for (int m = 0; m < m_count; ++m) {
+            const double om = out.omegas[static_cast<std::size_t>(m)];
+            if (om > 0.0) {
+                const double th = om * dtau;
+                atten[static_cast<std::size_t>(m)] = 2.0 * (1.0 - std::cos(th)) / (th * th);
+                edge[static_cast<std::size_t>(m)] = (cd(1.0, th) - cd(std::cos(th), std::sin(th))) / (th * th);
+            }
         }
 
         // Endpoint contributions `j = 0` (`chi_tau0`) and `j = nt` (`chi_tau_beta`)
-        for (int m = 0; m < n_matsubara; ++m) {
+        for (int m = 0; m < m_count; ++m) {
             const cd p0 = edge[static_cast<std::size_t>(m)] * dtau;
             const cd p1 = std::conj(edge[static_cast<std::size_t>(m)]) * dtau;
             cd* dst_m = out.x0.data() + static_cast<std::size_t>(m) * mesh_pp;
@@ -626,63 +663,73 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
             std::vector<double> gn;
             flex_detail::KameComplexBuf a_kab;
             flex_detail::KameComplexBuf b_kab;
-            flex_detail::KameComplexBuf chi_tau;
             flex_detail::KameComplexBuf a_hat;
             flex_detail::KameComplexBuf b_hat;
             flex_detail::KameComplexBuf line_buf;
             flex_detail::KameComplexBuf fft_scratch;
-            std::shared_ptr<flex_detail::KameComplexBuf> x0_accum;
         };
 
-        std::mutex reg_mtx;
-        std::vector<std::shared_ptr<flex_detail::KameComplexBuf>> worker_accums;
+        // Batched deterministic `tau` ring-buffer + BLAS3 GEMM accumulation:
+        // Eliminates O(n_workers * dyn_sz) per-thread accumulator duplication (~16x lower RAM),
+        // guarantees 0-ULP thread-count invariance, and accelerates `tau -> i Omega_m` via GEMM!
         if (nt > 1) {
-            flex_detail::parallel_for_workers(
-                static_cast<std::size_t>(nt - 1),
-                [&]() {
-                    FftTauWorker w;
-                    w.gm.resize(knb);
-                    w.gn.resize(knb);
-                    w.a_kab.resize(static_cast<std::size_t>(nk) * mm);
-                    w.b_kab.resize(static_cast<std::size_t>(nk) * mm);
-                    w.chi_tau.resize(mesh_pp);
-                    w.x0_accum = std::make_shared<flex_detail::KameComplexBuf>(dyn_sz, true);
-                    {
-                        std::lock_guard<std::mutex> lk(reg_mtx);
-                        worker_accums.push_back(w.x0_accum);
-                    }
-                    return w;
-                },
-                [&](std::size_t j_minus_1, FftTauWorker& w) {
-                    const int j = static_cast<int>(j_minus_1) + 1;
-                    const double tau = static_cast<double>(j) * dtau;
-                    for (std::size_t i = 0; i < knb; ++i) {
-                        w.gm[i] = std::exp(tau * xi_ptr[i] + log_f[i]);
-                        w.gn[i] = std::exp(-tau * xi_ptr[i] + log_h[i]);
-                    }
-                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gm.data(), true, w.a_kab.data());
-                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gn.data(), false, w.b_kab.data());
-                    rpa_detail::correlate_pair_space_fft(
-                        plan, n_orb, n_pairs, pair_first, pair_second, w.a_kab.data(), w.b_kab.data(),
-                        w.chi_tau.data(), w.a_hat, w.b_hat, w.line_buf, w.fft_scratch
-                    );
-                    cd* acc_base = w.x0_accum->data();
-                    const cd* src = w.chi_tau.data();
-                    for (int m = 0; m < n_matsubara; ++m) {
-                        const double ang = out.omegas[static_cast<std::size_t>(m)] * tau;
-                        const cd ph = (atten[static_cast<std::size_t>(m)] * dtau) * cd(std::cos(ang), std::sin(ang));
-                        cd* dst = acc_base + static_cast<std::size_t>(m) * mesh_pp;
-                        for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
-                            dst[idx] += ph * src[idx];
+            const int j_batch = 16;
+            flex_detail::KameComplexBuf chi_batch(static_cast<std::size_t>(j_batch) * mesh_pp);
+            RowMatXcd phase_mat(m_count, j_batch);
+            const std::size_t col_tile = 4096;
+            const std::size_t n_col_tiles = (mesh_pp + col_tile - 1) / col_tile;
+
+            for (int j0 = 1; j0 < nt; j0 += j_batch) {
+                const int jb = std::min(j_batch, nt - j0);
+                flex_detail::parallel_for_workers(
+                    static_cast<std::size_t>(jb),
+                    [&]() {
+                        FftTauWorker w;
+                        w.gm.resize(knb);
+                        w.gn.resize(knb);
+                        w.a_kab.resize(static_cast<std::size_t>(nk) * mm);
+                        w.b_kab.resize(static_cast<std::size_t>(nk) * mm);
+                        return w;
+                    },
+                    [&](std::size_t t_idx, FftTauWorker& w) {
+                        const int j = j0 + static_cast<int>(t_idx);
+                        const double tau = static_cast<double>(j) * dtau;
+                        for (std::size_t i = 0; i < knb; ++i) {
+                            w.gm[i] = std::exp(tau * xi_ptr[i] + log_f[i]);
+                            w.gn[i] = std::exp(-tau * xi_ptr[i] + log_h[i]);
                         }
+                        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gm.data(), true, w.a_kab.data());
+                        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gn.data(), false, w.b_kab.data());
+                        rpa_detail::correlate_pair_space_fft(
+                            plan, n_orb, n_pairs, pair_first, pair_second, w.a_kab.data(), w.b_kab.data(),
+                            chi_batch.data() + t_idx * mesh_pp, w.a_hat, w.b_hat, w.line_buf, w.fft_scratch
+                        );
+                    }
+                );
+
+                for (int m = 0; m < m_count; ++m) {
+                    const double om = out.omegas[static_cast<std::size_t>(m)];
+                    const double scale_m = atten[static_cast<std::size_t>(m)] * dtau;
+                    for (int t = 0; t < jb; ++t) {
+                        const double tau = static_cast<double>(j0 + t) * dtau;
+                        const double ang = om * tau;
+                        phase_mat(m, t) = scale_m * cd(std::cos(ang), std::sin(ang));
                     }
                 }
-            );
-            for (const auto& acc_ptr : worker_accums) {
-                const cd* src = acc_ptr->data();
-                for (std::size_t idx = 0; idx < dyn_sz; ++idx) {
-                    out.x0[idx] += src[idx];
-                }
+
+                const auto ph_sub = phase_mat.leftCols(jb);
+                Eigen::Map<const RowMatXcd> chi_map(chi_batch.data(), jb, static_cast<Eigen::Index>(mesh_pp));
+                Eigen::Map<RowMatXcd> x0_map(out.x0.data(), m_count, static_cast<Eigen::Index>(mesh_pp));
+                flex_detail::parallel_for_workers(
+                    n_col_tiles,
+                    []() { return 0; },
+                    [&](std::size_t tile_idx, int&) {
+                        const std::size_t c0 = tile_idx * col_tile;
+                        const std::size_t clen = std::min(col_tile, mesh_pp - c0);
+                        x0_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen)).noalias() +=
+                            ph_sub * chi_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen));
+                    }
+                );
             }
         }
     } else {

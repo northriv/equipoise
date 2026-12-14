@@ -4297,11 +4297,15 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     pd["gap_residuals"] = pt.gap_residuals;
                     pd["gap_frequency_parity"] = pt.gap_frequency_parity;
                     pd["gap_converged"] = pt.gap_converged;
+                    pd["gap_iterations"] = pt.gap_iterations;
+                    pd["gap_warm_started"] = pt.gap_warm_started;
                 } else {
                     pd["gap_eigenvalues"] = py::none();
                     pd["gap_residuals"] = py::none();
                     pd["gap_frequency_parity"] = py::none();
                     pd["gap_converged"] = false;
+                    pd["gap_iterations"] = 0;
+                    pd["gap_warm_started"] = false;
                 }
                 pts_py.append(std::move(pd));
             }
@@ -5730,7 +5734,10 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             double kT,
             int n_matsubara,
             const std::string& method,
-            int n_tau
+            int n_tau,
+            int m_start,
+            int m_count,
+            bool compute_moments
         ) {
             if (xi_arr.ndim() != 3 || evecs_arr.ndim() != 4) {
                 throw std::invalid_argument("matsubara_bare_susceptibility_cpp expects xi (n1,n2,nb) and evecs (n1,n2,M,nb)");
@@ -5750,10 +5757,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     n1, n2, n_orb, n_band, n_pairs,
                     xi_ptr, ev_ptr,
                     pair_first.data(), pair_second.data(),
-                    kT, n_matsubara, method, n_tau
+                    kT, n_matsubara, method, n_tau,
+                    m_start, m_count, compute_moments
                 );
             }
-            const py::ssize_t nm_s = static_cast<py::ssize_t>(n_matsubara);
+            const py::ssize_t nm_s = static_cast<py::ssize_t>(r.omegas.size());
             const py::ssize_t n1_s = static_cast<py::ssize_t>(n1);
             const py::ssize_t n2_s = static_cast<py::ssize_t>(n2);
             const py::ssize_t np_s = static_cast<py::ssize_t>(n_pairs);
@@ -5789,7 +5797,10 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("kT"),
         py::arg("n_matsubara") = 16,
         py::arg("method") = "fft",
-        py::arg("n_tau") = 0
+        py::arg("n_tau") = 0,
+        py::arg("m_start") = 0,
+        py::arg("m_count") = -1,
+        py::arg("compute_moments") = true
     );
 
     m.def(

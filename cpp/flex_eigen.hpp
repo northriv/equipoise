@@ -789,6 +789,8 @@ struct FlexScanPointResultCpp {
     Eigen::VectorXd gap_residuals;
     Eigen::VectorXd gap_frequency_parity;
     bool gap_converged = false;
+    int gap_iterations = 0;
+    bool gap_warm_started = false;
 };
 
 struct FlexScanStmResultCpp {
@@ -2810,6 +2812,7 @@ inline FlexGapResultCpp solve_flex_gap_cpp(
 // Intrusive kamestm incumbent storing a converged FLEX self-energy slab & metadata per scan point.
 struct FlexStmIncumbentState : public CampsStmIncumbentBase {
     local_shared_ptr<flex_detail::PooledFlexSigmaSlab> sigma_slab;
+    local_shared_ptr<flex_detail::PooledFlexSigmaSlab> gap_start_slab;
     std::vector<std::complex<double>> sigma_static_vec;
     FlexScanPointResultCpp summary;
 };
@@ -2939,6 +2942,24 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
             compute_g_r_tau_(mod, grid, fft3, r.green.data(), r.mu, g_r.data(), hk_gap);
             compute_dressed_bubble_pos_(mod, grid, fft3, g_r.data(), x0_pos.data(), r.x0_jump.data(), nullptr);
 
+            const auto& base_gstart = gap_starts[static_cast<std::size_t>(idx)];
+            const cd* gstart_ptr = base_gstart.data();
+            std::vector<cd> blended_gstart;
+            bool used_gap_warm = false;
+            if (warm_nb && warm_nb->summary.gap_converged && warm_nb->gap_start_slab &&
+                warm_nb->gap_start_slab->size == base_gstart.size()) {
+                double base_sq = 0.0;
+                for (const cd& v : base_gstart) base_sq += std::norm(v);
+                const double base_inv = (base_sq > 1.0e-300) ? (1.0 / std::sqrt(base_sq)) : 0.0;
+                blended_gstart.resize(base_gstart.size());
+                const cd* warm_p = warm_nb->gap_start_slab->data_ptr;
+                for (std::size_t k = 0; k < base_gstart.size(); ++k) {
+                    blended_gstart[k] = warm_p[k] + (0.03 * base_inv) * base_gstart[k];
+                }
+                gstart_ptr = blended_gstart.data();
+                used_gap_warm = true;
+            }
+
             FlexGapResultCpp gsol = solve_flex_gap_cpp(
                 mod,
                 r.green.data(),
@@ -2950,12 +2971,41 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
                 gap_n_eig,
                 gap_max_iter,
                 gap_tol,
-                gap_starts[static_cast<std::size_t>(idx)].data()
+                gstart_ptr
             );
             inc->summary.gap_eigenvalues = gsol.eigenvalues;
             inc->summary.gap_residuals = gsol.residuals;
             inc->summary.gap_frequency_parity = gsol.frequency_parity;
             inc->summary.gap_converged = gsol.converged;
+            inc->summary.gap_iterations = gsol.iterations;
+            inc->summary.gap_warm_started = used_gap_warm;
+
+            if (gsol.converged && gsol.n_found > 0) {
+                const bool is_dyn_gap = (gap_vertex == "dynamic") && (base_gstart.size() == hk_sz + sig_sz);
+                std::vector<cd> packed_warm(base_gstart.size(), cd(0.0, 0.0));
+                for (int a = 0; a < gsol.n_found; ++a) {
+                    const double wt = std::pow(0.45, static_cast<double>(a));
+                    const cd* inf_a = gsol.d_inf.data() + static_cast<std::size_t>(a) * hk_sz;
+                    for (std::size_t k = 0; k < hk_sz; ++k) {
+                        packed_warm[k] += wt * inf_a[k];
+                    }
+                    if (is_dyn_gap && gsol.d_dyn.size() >= static_cast<std::size_t>(a + 1) * sig_sz) {
+                        const cd* dyn_a = gsol.d_dyn.data() + static_cast<std::size_t>(a) * sig_sz;
+                        for (std::size_t k = 0; k < sig_sz; ++k) {
+                            packed_warm[hk_sz + k] += wt * dyn_a[k];
+                        }
+                    }
+                }
+                double w_sq = 0.0;
+                for (const cd& v : packed_warm) w_sq += std::norm(v);
+                if (w_sq > 1.0e-300) {
+                    const double w_inv = 1.0 / std::sqrt(w_sq);
+                    for (cd& v : packed_warm) v *= w_inv;
+                    inc->gap_start_slab = local_shared_ptr<PooledFlexSigmaSlab>(
+                        new PooledFlexSigmaSlab(packed_warm.size(), packed_warm.data())
+                    );
+                }
+            }
         }
         return inc;
     };

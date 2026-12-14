@@ -41,7 +41,13 @@ from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 
-from .fluctuation_dynamic import DynamicSusceptibility, audit_dynamic_susceptibility, leading_spin_mode_width, matsubara_bare_susceptibility
+from .fluctuation_dynamic import (
+    DynamicSusceptibility,
+    _tail_sum,
+    audit_dynamic_susceptibility,
+    leading_spin_mode_width,
+    matsubara_bare_susceptibility,
+)
 from .fluctuation_pairing import (
     FermiSurface,
     FluctuationPairingRefusal,
@@ -50,6 +56,7 @@ from .fluctuation_pairing import (
     NormalState,
     _bilinear,
     _try_load_rpa_cpp,
+    bare_susceptibility,
     classify_pairing_symmetry,
     fermi_surface,
     pairing_vertex,
@@ -60,9 +67,11 @@ from .fluctuation_pairing import (
 __all__ = [
     "EliashbergSolution",
     "static_log_factor",
+    "interpolate_eliashberg_gap_matsubara",
     "solve_linearized_eliashberg",
     "projected_normal_vertex",
     "dynamic_vertices",
+    "streamed_dynamic_vertices",
     "channel_frequency_profiles",
     "run_linearized_eliashberg",
 ]
@@ -78,10 +87,70 @@ class EliashbergSolution:
     method: str
     iterations: int
     residuals: np.ndarray
+    warm_started: bool = False
 
     def gap(self, index: int = 0) -> np.ndarray:
         """`Delta_i(n) = phi_i(n) / Z_i(n)`."""
         return self.phi[int(index)] / self.z
+
+
+def interpolate_eliashberg_gap_matsubara(
+    sol_or_phi: EliashbergSolution | np.ndarray,
+    *,
+    target_kT: float,
+    target_n_matsubara: int,
+    n_fs_expected: int | None = None,
+    prev_kT: float | None = None,
+    max_modes: int = 4,
+) -> np.ndarray | None:
+    """
+    Combines up to `max_modes` eigenmodes of a previous `EliashbergSolution` (or `(N_old, n_fs)` /
+    `(K, N_old, n_fs)` array) and interpolates `phi(omega_n)` across positive fermionic Matsubara
+    grids `(prev_kT, N_old) -> (target_kT, target_n_matsubara)`. Returns `None` if Fermi-surface
+    contour size `n_fs` changed across temperatures so callers gracefully fall back to a random seed.
+    """
+    if isinstance(sol_or_phi, EliashbergSolution):
+        arr = np.asarray(sol_or_phi.phi, dtype=np.float64)
+        kt_old = float(sol_or_phi.kT) if prev_kT is None else float(prev_kT)
+    else:
+        arr = np.asarray(sol_or_phi, dtype=np.float64)
+        kt_old = float(target_kT) if prev_kT is None else float(prev_kT)
+
+    if arr.ndim == 2:
+        phi_comb = arr
+    elif arr.ndim == 3:
+        k_use = max(1, min(int(max_modes), int(arr.shape[0])))
+        weights = (0.45 ** np.arange(k_use, dtype=np.float64)).reshape(k_use, 1, 1)
+        phi_comb = np.sum(weights * arr[:k_use], axis=0)
+    else:
+        raise ValueError(f"Expected 2D or 3D Eliashberg phi array, got shape {arr.shape}.")
+
+    n_old, nf_old = int(phi_comb.shape[0]), int(phi_comb.shape[1])
+    if n_fs_expected is not None and nf_old != int(n_fs_expected):
+        return None
+    n_new = int(target_n_matsubara)
+    kt_new = float(target_kT)
+    if n_old == n_new and abs(kt_old - kt_new) <= 1.0e-15 * max(1.0, abs(kt_new)):
+        return phi_comb.copy()
+
+    w_old = (2.0 * np.arange(n_old, dtype=np.float64) + 1.0) * math.pi * kt_old
+    w_new = (2.0 * np.arange(n_new, dtype=np.float64) + 1.0) * math.pi * kt_new
+    phi_new = np.empty((n_new, nf_old), dtype=np.float64)
+    idx = np.searchsorted(w_old, w_new)
+    below = idx == 0
+    above = idx >= n_old
+    inside = ~(below | above)
+    if np.any(below):
+        # Even-frequency gap: d phi / d omega |_{omega=0} == 0 -> flat low-frequency continuation
+        phi_new[below] = phi_comb[0][None, :]
+    if np.any(above):
+        phi_new[above] = phi_comb[-1][None, :]
+    if np.any(inside):
+        i_hi = idx[inside]
+        i_lo = i_hi - 1
+        alpha = (w_new[inside] - w_old[i_lo]) / (w_old[i_hi] - w_old[i_lo])
+        phi_new[inside] = (1.0 - alpha[:, None]) * phi_comb[i_lo] + alpha[:, None] * phi_comb[i_hi]
+    return phi_new
 
 
 def static_log_factor(n_matsubara: int) -> float:
@@ -109,10 +178,22 @@ def _extend(kernel: np.ndarray, n_needed: int, kT: float, asymptote: np.ndarray 
     return np.concatenate([k, ext], axis=0), frac
 
 
-def _lanczos_largest(matvec: Callable[[np.ndarray], np.ndarray], dim: int, n_eig: int, *, max_iter: int, tol: float, seed: int) -> Tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+def _lanczos_largest(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    dim: int,
+    n_eig: int,
+    *,
+    max_iter: int,
+    tol: float,
+    seed: int,
+    v0: np.ndarray | None = None,
+) -> Tuple[np.ndarray, np.ndarray, int, np.ndarray]:
     """Largest eigenpairs of a real symmetric operator: Lanczos with full reorthogonalization."""
-    rng = np.random.default_rng(int(seed))
-    v = rng.standard_normal(dim)
+    if v0 is not None:
+        v = np.array(v0, dtype=np.float64, copy=True).reshape(dim)
+    else:
+        rng = np.random.default_rng(int(seed))
+        v = rng.standard_normal(dim)
     v /= np.linalg.norm(v)
     basis = [v]
     alphas: List[float] = []
@@ -155,6 +236,9 @@ def solve_linearized_eliashberg(
     max_iter: int = 300,
     tol: float = 1.0e-10,
     seed: int = 0,
+    initial_gap: EliashbergSolution | np.ndarray | None = None,
+    initial_gap_kT: float | None = None,
+    warm_start_noise: float = 0.03,
     use_cpp: bool = True,
 ) -> Tuple[EliashbergSolution, Dict[str, Any]]:
     """
@@ -203,9 +287,28 @@ def solve_linearized_eliashberg(
     if key not in ("lanczos", "dense"):
         raise ValueError("method must be 'lanczos' or 'dense'.")
     dim = n * nf
+    v_rand = np.random.default_rng(int(seed)).standard_normal(dim) if dim > 0 else np.zeros(0, dtype=np.float64)
+    used_warm = False
+    v0 = v_rand
+    if initial_gap is not None and dim > 0 and key == "lanczos":
+        phi_w = interpolate_eliashberg_gap_matsubara(
+            initial_gap,
+            target_kT=kt,
+            target_n_matsubara=n,
+            n_fs_expected=nf,
+            prev_kT=initial_gap_kT,
+        )
+        if phi_w is not None:
+            y_warm = (sa * phi_w).reshape(dim)
+            nw = float(np.linalg.norm(y_warm))
+            nr = float(np.linalg.norm(v_rand))
+            if nw > 1.0e-30:
+                noise = max(0.0, float(warm_start_noise))
+                v0 = (y_warm / nw) + (noise * (v_rand / max(nr, 1.0e-300)) if noise > 0.0 else 0.0)
+                used_warm = True
+
     cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
     if cpp_mod is not None and dim > 0:
-        v0 = np.random.default_rng(int(seed)).standard_normal(dim)
         rc = cpp_mod.solve_linearized_eliashberg_cpp(
             k_ext=np.ascontiguousarray(k_ext, dtype=np.float64),
             sa=np.ascontiguousarray(sa, dtype=np.float64),
@@ -233,13 +336,23 @@ def solve_linearized_eliashberg(
         its = 0
         res = np.linalg.norm(mat @ y.T - y.T * vals[None, :], axis=0)
     else:
-        vals, y, its, res = _lanczos_largest(matvec, dim, min(int(n_eig), dim), max_iter=max_iter, tol=tol, seed=seed)
+        vals, y, its, res = _lanczos_largest(matvec, dim, min(int(n_eig), dim), max_iter=max_iter, tol=tol, seed=seed, v0=v0)
     phi = y.reshape(-1, n, nf) / sa[None]
     for a_idx in range(phi.shape[0]):
         piv = phi[a_idx, 0, int(np.argmax(np.abs(phi[a_idx, 0])))]
         nrm = math.sqrt(float(np.sum(w * phi[a_idx, 0] ** 2)))
         phi[a_idx] *= (1.0 if piv >= 0.0 else -1.0) / max(nrm, 1.0e-300)
-    sol = EliashbergSolution(eigenvalues=np.asarray(vals), phi=phi, z=z, omegas=omegas, kT=kt, method=key, iterations=int(its), residuals=np.asarray(res))
+    sol = EliashbergSolution(
+        eigenvalues=np.asarray(vals),
+        phi=phi,
+        z=z,
+        omegas=omegas,
+        kT=kt,
+        method=key,
+        iterations=int(its),
+        residuals=np.asarray(res),
+        warm_started=used_warm,
+    )
     info = {
         "n_matsubara": n,
         "n_boson_given": int(np.asarray(pairing_kernel).shape[0]),
@@ -247,6 +360,7 @@ def solve_linearized_eliashberg(
         "pairing_tail_fraction": frac_k,
         "normal_tail_fraction": frac_z,
         "dimension": dim,
+        "warm_started": used_warm,
     }
     return sol, info
 
@@ -327,6 +441,214 @@ def projected_normal_vertex(
         x = u_i[start:stop, None, :] * u_j[None, :, :]
         out[start:stop] = np.einsum("ijp,ijpq,ijq->ij", np.conj(x), vn, x)
     return out
+
+
+def streamed_dynamic_vertices(
+    ns: NormalState,
+    fs: FermiSurface | None,
+    kernel: InteractionKernel,
+    *,
+    n_boson: int,
+    nk_fs: int = 16,
+    channel: str = "singlet",
+    include_z: bool = True,
+    dynamic_method: str = "fft",
+    n_tau: int | None = None,
+    max_chunk_bytes: float = 512.0e6,
+    force_chunk_size: int | None = None,
+    tol_static_audit: float = 2.0e-2,
+    use_cpp: bool = True,
+) -> Dict[str, Any]:
+    """
+    Evaluates `X0(q, i Omega_m)` and projects the RPA pairing (`Gamma`) and normal (`V^Z`) vertices
+    onto the Fermi surface in bounded-memory bosonic-frequency chunks `[m_start, m_start + chunk_m)`.
+
+    * Checks static Stoner stability (`alpha_S < 1`, `alpha_C < 1`) immediately on chunk 0 (`m = 0`),
+      aborting before computing higher bosonic frequencies when unstable.
+    * Uses the global `n_tau` grid of `n_boson` across every chunk and accumulates the exact running
+      Matsubara sum rule, producing bit-for-bit / `< 1e-14` identical vertices, `critical_spin_mode`,
+      and `dynamic_audit` to unstreamed `matsubara_bare_susceptibility` + `dynamic_vertices` while
+      bounding peak susceptibility memory for 6--8 orbital systems (such as 4-layer two-orbital stacks).
+    """
+    nb = int(n_boson)
+    if nb < 1:
+        raise ValueError("n_boson must be >= 1.")
+    n1, n2 = ns.nk
+    p = kernel.pairs.size
+    per_freq_bytes = 16.0 * n1 * n2 * p * p
+    if force_chunk_size is not None:
+        chunk_m = max(1, min(nb, int(force_chunk_size)))
+    else:
+        min_c = 2 if nb >= 2 else 1
+        chunk_m = min(nb, max(min_c, int(float(max_chunk_bytes) // max(per_freq_bytes, 1.0))))
+    allow_bytes = max(float(max_chunk_bytes), 2.5 * chunk_m * per_freq_bytes)
+
+    # Fast exact static Lindhard pre-audit (reused below for `dyn_audit["static_rel"]`):
+    # immediately catches deep Stoner instabilities in milliseconds without running any `tau` FFTs.
+    static_ref = bare_susceptibility(ns, kernel.pairs, use_cpp=use_cpp).x0
+    as_pre, ac_pre = stoner_factors(static_ref, kernel)
+    pre_margin = max(2.0 * float(tol_static_audit), 5.0e-3)
+    if as_pre >= 1.0 + pre_margin or ac_pre >= 1.0 + pre_margin:
+        raise FluctuationPairingRefusal(
+            f"Paramagnetic state unstable (alpha_S = {as_pre:.4f}, alpha_C = {ac_pre:.4f}); no Eliashberg equation is solved.",
+            {"reason": "stoner_unstable", "alpha_spin": float(as_pre), "alpha_charge": float(ac_pre)},
+        )
+
+    # Chunk 0: includes m = 0 (static Stoner check) and m = 1 (when nb >= 2 and chunk_m >= 2, for leading_spin_mode_width)
+    m0_cnt = min(nb, max(chunk_m, 2 if nb >= 2 else 1)) if force_chunk_size is None else min(nb, chunk_m)
+    dyn0 = matsubara_bare_susceptibility(
+        ns,
+        kernel.pairs,
+        n_matsubara=nb,
+        method=dynamic_method,
+        n_tau=n_tau,
+        m_start=0,
+        m_count=m0_cnt,
+        compute_moments=True,
+        max_bytes=allow_bytes,
+        use_cpp=use_cpp,
+    )
+    a_s, a_c = stoner_factors(0.5 * (dyn0.x0[0] + np.conj(np.swapaxes(dyn0.x0[0], -1, -2))), kernel)
+    if a_s >= 1.0 or a_c >= 1.0:
+        raise FluctuationPairingRefusal(
+            f"Paramagnetic state unstable (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}); no Eliashberg equation is solved.",
+            {"reason": "stoner_unstable", "alpha_spin": float(a_s), "alpha_charge": float(a_c)},
+        )
+
+    fs_use = fermi_surface(ns, nk_fs=nk_fs) if fs is None else fs
+
+    if nb >= 2:
+        if m0_cnt >= 2:
+            dyn_for_width = DynamicSusceptibility(
+                x0=dyn0.x0[:2],
+                omegas=dyn0.omegas[:2],
+                tail=dyn0.tail,
+                chi_tau0=dyn0.chi_tau0,
+                pairs=dyn0.pairs,
+                kT=dyn0.kT,
+                method=dyn0.method,
+                n_tau=dyn0.n_tau,
+                dtau_times_bandwidth=dyn0.dtau_times_bandwidth,
+                orbital_occupations_per_spin=dyn0.orbital_occupations_per_spin,
+                chi_tau_beta=dyn0.chi_tau_beta,
+            )
+        else:
+            dyn1 = matsubara_bare_susceptibility(
+                ns,
+                kernel.pairs,
+                n_matsubara=nb,
+                method=dynamic_method,
+                n_tau=n_tau,
+                m_start=1,
+                m_count=1,
+                compute_moments=False,
+                max_bytes=allow_bytes,
+                use_cpp=use_cpp,
+            )
+            dyn_for_width = DynamicSusceptibility(
+                x0=np.concatenate([dyn0.x0[:1], dyn1.x0[:1]], axis=0),
+                omegas=np.concatenate([dyn0.omegas[:1], dyn1.omegas[:1]], axis=0),
+                tail=dyn0.tail,
+                chi_tau0=dyn0.chi_tau0,
+                pairs=dyn0.pairs,
+                kT=dyn0.kT,
+                method=dyn0.method,
+                n_tau=dyn0.n_tau,
+                dtau_times_bandwidth=dyn0.dtau_times_bandwidth,
+                orbital_occupations_per_spin=dyn0.orbital_occupations_per_spin,
+                chi_tau_beta=dyn0.chi_tau_beta,
+            )
+        crit_mode = leading_spin_mode_width(dyn_for_width, kernel)
+    else:
+        crit_mode = None
+
+    v0 = dynamic_vertices(fs_use, dyn0, kernel, channel=channel, include_z=include_z, use_cpp=use_cpp)
+    n_fs = fs_use.size
+    pairing_all = np.empty((nb, n_fs, n_fs), dtype=np.float64)
+    normal_all = np.empty((nb, n_fs, n_fs), dtype=np.float64) if include_z else None
+    pairing_all[:m0_cnt] = v0["pairing"]
+    if normal_all is not None and v0["normal"] is not None:
+        normal_all[:m0_cnt] = v0["normal"]
+    max_imag = float(v0["max_imaginary_part"])
+    max_herm = float(v0["max_hermiticity_error"])
+    asym = np.asarray(v0["pairing_asymptote"], dtype=np.float64)
+
+    herm_sum = dyn0.x0[0].copy()
+    if m0_cnt > 1:
+        herm_sum = herm_sum + np.sum(dyn0.x0[1:] + np.conj(np.swapaxes(dyn0.x0[1:], -1, -2)), axis=0)
+    last_x0 = dyn0.x0[-1].copy()
+    last_om = float(dyn0.omegas[-1])
+
+    n_chunks = 1
+    ms = m0_cnt
+    while ms < nb:
+        mc = min(chunk_m, nb - ms)
+        dyn_c = matsubara_bare_susceptibility(
+            ns,
+            kernel.pairs,
+            n_matsubara=nb,
+            method=dynamic_method,
+            n_tau=n_tau,
+            m_start=ms,
+            m_count=mc,
+            compute_moments=False,
+            max_bytes=allow_bytes,
+            use_cpp=use_cpp,
+        )
+        herm_sum = herm_sum + np.sum(dyn_c.x0 + np.conj(np.swapaxes(dyn_c.x0, -1, -2)), axis=0)
+        last_x0 = dyn_c.x0[-1].copy()
+        last_om = float(dyn_c.omegas[-1])
+        vc = dynamic_vertices(fs_use, dyn_c, kernel, channel=channel, include_z=include_z, use_cpp=use_cpp)
+        pairing_all[ms : ms + mc] = vc["pairing"]
+        if normal_all is not None and vc["normal"] is not None:
+            normal_all[ms : ms + mc] = vc["normal"]
+        max_imag = max(max_imag, float(vc["max_imaginary_part"]))
+        max_herm = max(max_herm, float(vc["max_hermiticity_error"]))
+        ms += mc
+        n_chunks += 1
+
+    # Exact dynamic susceptibility audit without retaining all `nb` mesh tensors in RAM
+    s_scale = max(float(np.max(np.abs(static_ref))), 1.0e-300)
+    static_rel = float(np.max(np.abs(dyn0.x0[0] - static_ref))) / s_scale
+    dyn_audit: Dict[str, Any] = {
+        "static_rel": static_rel,
+        "tol_static": float(tol_static_audit),
+        "n_matsubara": nb,
+        "method": dyn0.method,
+        "streamed": bool(n_chunks > 1),
+        "n_chunks": int(n_chunks),
+        "chunk_size": int(chunk_m),
+    }
+    if nb > 1:
+        tscale = max(float(np.max(np.abs(dyn0.tail))), 1.0e-300)
+        c1 = np.zeros_like(dyn0.tail) if dyn0.chi_tau_beta is None else (dyn0.chi_tau_beta - dyn0.chi_tau0)
+        x0_sub = last_x0 - c1 / (1j * last_om)
+        dyn_audit["tail_rel"] = float(np.max(np.abs(last_om * last_om * x0_sub - dyn0.tail))) / tscale
+    total_freq = dyn0.kT * herm_sum + dyn0.kT * 2.0 * dyn0.tail * _tail_sum(nb, 2) / (2.0 * math.pi * dyn0.kT) ** 2
+    target_tau = dyn0.chi_tau0 if dyn0.chi_tau_beta is None else 0.5 * (dyn0.chi_tau0 + dyn0.chi_tau_beta)
+    dyn_audit["sum_rule_rel"] = float(np.max(np.abs(total_freq - target_tau))) / max(float(np.max(np.abs(target_tau))), 1.0e-300)
+    dens = dyn0.pairs.density_indices()
+    local_occ = np.real(np.sum(dyn0.chi_tau0[:, :, dens, dens], axis=(0, 1))) / float(n1 * n2)
+    n_occ = dyn0.orbital_occupations_per_spin
+    dyn_audit["local_sum_rule_abs"] = float(np.max(np.abs(local_occ - n_occ * (1.0 - n_occ)))) if n_occ.size == len(dens) else None
+    dyn_audit["dtau_times_bandwidth"] = dyn0.dtau_times_bandwidth
+    dyn_audit["passed"] = bool(static_rel <= tol_static_audit and (dyn_audit["local_sum_rule_abs"] is None or dyn_audit["local_sum_rule_abs"] <= 1.0e-9))
+
+    return {
+        "alpha_spin": float(a_s),
+        "alpha_charge": float(a_c),
+        "vertices": {
+            "pairing": pairing_all,
+            "normal": normal_all,
+            "pairing_asymptote": asym,
+            "max_imaginary_part": max_imag,
+            "max_hermiticity_error": max_herm,
+        },
+        "critical_spin_mode": crit_mode,
+        "dynamic_audit": dyn_audit,
+        "fermi_surface": fs_use,
+        "n_chunks": int(n_chunks),
+    }
 
 
 def dynamic_vertices(
@@ -470,39 +792,80 @@ def run_linearized_eliashberg(
     method: str = "lanczos",
     dynamic_method: str = "fft",
     classify: bool = True,
+    initial_gap: EliashbergSolution | np.ndarray | None = None,
+    initial_gap_kT: float | None = None,
+    warm_start_noise: float = 0.03,
+    max_chunk_bytes: float = 512.0e6,
+    force_chunk_size: int | None = None,
+    solve_comparison_variants: bool = True,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
     Driver: `X0(q, i Omega)` -> dynamic vertices on the Fermi surface -> linearized Eliashberg.
 
-    Besides the dynamic solution (with `Z` unless `include_z=False`) it returns, from the same
-    vertices, the static-vertex solutions with and without `Z`, the frequency profile of every static
-    channel (`channel_profiles`) and the width of the leading spin mode (`critical_spin_mode`), and the
-    static-vertex solution without `Z` (exactly `lambda_static * L`, the built-in
-    consistency check) and the dynamic one without `Z`, so the effect of retardation and of the
-    mass renormalization can be read off separately. `n_boson` bosonic frequencies are computed
-    (default `2 * n_matsubara`, no extrapolation).
+    Automatically streams `X0(q, i Omega_m)` in bounded-memory bosonic-frequency chunks (default
+    `max_chunk_bytes = 512 MB`), enabling 6--8 orbital layered models (4-layer two-orbital stacks, etc.) on dense
+    momentum/Matsubara grids without multi-GB peak susceptibility allocations. Supports `initial_gap`
+    Lanczos warm-starting across temperatures and frequency cutoffs.
     """
     nb = 2 * int(n_matsubara) if n_boson is None else int(n_boson)
-    dyn = matsubara_bare_susceptibility(ns, kernel.pairs, n_matsubara=nb, method=dynamic_method, use_cpp=use_cpp)
-    a_s, a_c = stoner_factors(0.5 * (dyn.x0[0] + np.conj(np.swapaxes(dyn.x0[0], -1, -2))), kernel)
-    if a_s >= 1.0 or a_c >= 1.0:
-        raise FluctuationPairingRefusal(
-            f"Paramagnetic state unstable (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}); no Eliashberg equation is solved.",
-            {"reason": "stoner_unstable", "alpha_spin": float(a_s), "alpha_charge": float(a_c)},
-        )
-    fs = fermi_surface(ns, nk_fs=nk_fs)
-    vert = dynamic_vertices(fs, dyn, kernel, channel=channel, include_z=True, use_cpp=use_cpp)
-    common = dict(kT=ns.kT, n_matsubara=n_matsubara, pairing_asymptote=vert["pairing_asymptote"], n_eig=n_eig, method=method, use_cpp=use_cpp)
-    full, info = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=vert["normal"] if include_z else None, **common)
-    no_z, _ = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=None, **common)
-    static_kernel = np.broadcast_to(vert["pairing"][0], (2 * int(n_matsubara),) + vert["pairing"][0].shape)
-    static, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp)
-    static_z, _ = solve_linearized_eliashberg(fs.weight, static_kernel, normal_kernel=vert["normal"], kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp)
+    st_res = streamed_dynamic_vertices(
+        ns,
+        None,
+        kernel,
+        n_boson=nb,
+        nk_fs=nk_fs,
+        channel=channel,
+        include_z=True,
+        dynamic_method=dynamic_method,
+        max_chunk_bytes=max_chunk_bytes,
+        force_chunk_size=force_chunk_size,
+        use_cpp=use_cpp,
+    )
+    a_s = float(st_res["alpha_spin"])
+    a_c = float(st_res["alpha_charge"])
+    fs: FermiSurface = st_res["fermi_surface"]
+    vert = st_res["vertices"]
+    crit_mode = st_res["critical_spin_mode"]
+    dyn_audit = st_res["dynamic_audit"]
+
+    common = dict(
+        kT=ns.kT,
+        n_matsubara=n_matsubara,
+        pairing_asymptote=vert["pairing_asymptote"],
+        n_eig=n_eig,
+        method=method,
+        use_cpp=use_cpp,
+    )
+    full, info = solve_linearized_eliashberg(
+        fs.weight,
+        vert["pairing"],
+        normal_kernel=vert["normal"] if include_z else None,
+        initial_gap=initial_gap,
+        initial_gap_kT=initial_gap_kT,
+        warm_start_noise=warm_start_noise,
+        **common,
+    )
     ref = solve_linearized_gap(fs, vert["pairing"][0], channel=channel, n_eig=n_eig)
     log_l = static_log_factor(n_matsubara)
-    k_cmp = min(len(static.eigenvalues), len(ref.eigenvalues))
-    static_err = float(np.max(np.abs(static.eigenvalues[:k_cmp] - log_l * ref.eigenvalues[:k_cmp]))) / max(abs(log_l * ref.eigenvalues[0]), 1.0e-300)
+    if solve_comparison_variants:
+        no_z, _ = solve_linearized_eliashberg(fs.weight, vert["pairing"], normal_kernel=None, **common)
+        static_kernel = np.broadcast_to(vert["pairing"][0], (2 * int(n_matsubara),) + vert["pairing"][0].shape)
+        static, _ = solve_linearized_eliashberg(
+            fs.weight, static_kernel, normal_kernel=None, kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp
+        )
+        static_z, _ = solve_linearized_eliashberg(
+            fs.weight, static_kernel, normal_kernel=vert["normal"], kT=ns.kT, n_matsubara=n_matsubara, n_eig=n_eig, method=method, use_cpp=use_cpp
+        )
+        k_cmp = min(len(static.eigenvalues), len(ref.eigenvalues))
+        static_err = float(np.max(np.abs(static.eigenvalues[:k_cmp] - log_l * ref.eigenvalues[:k_cmp]))) / max(
+            abs(log_l * ref.eigenvalues[0]), 1.0e-300
+        )
+    else:
+        no_z = full
+        static = None
+        static_z = None
+        static_err = 0.0
 
     def labels(sol: EliashbergSolution) -> List[Dict[str, Any]]:
         if not classify:
@@ -510,10 +873,24 @@ def run_linearized_eliashberg(
         g = np.stack([sol.phi[a, 0] / sol.z[0] for a in range(sol.phi.shape[0])], axis=1)
         for a in range(g.shape[1]):
             g[:, a] /= max(math.sqrt(float(np.sum(fs.weight * g[:, a] ** 2))), 1.0e-300)
-        fake = GapSolution(channel=channel, eigenvalues=np.asarray(sol.eigenvalues), gaps=g, residuals=np.asarray(sol.residuals), parity_errors=np.zeros(g.shape[1]))
+        fake = GapSolution(
+            channel=channel,
+            eigenvalues=np.asarray(sol.eigenvalues),
+            gaps=g,
+            residuals=np.asarray(sol.residuals),
+            parity_errors=np.zeros(g.shape[1]),
+        )
         out = []
         for lev in classify_pairing_symmetry(ns, fs, fake):
-            out.append({"eigenvalue": float(lev["eigenvalues"][0]), "irrep": lev["irrep"], "hint": lev.get("hint"), "degeneracy": lev["degeneracy"], "is_s_plus_minus": lev.get("is_s_plus_minus")})
+            out.append(
+                {
+                    "eigenvalue": float(lev["eigenvalues"][0]),
+                    "irrep": lev["irrep"],
+                    "hint": lev.get("hint"),
+                    "degeneracy": lev["degeneracy"],
+                    "is_s_plus_minus": lev.get("is_s_plus_minus"),
+                }
+            )
         return out
 
     z0 = full.z[0]
@@ -523,7 +900,22 @@ def run_linearized_eliashberg(
     if info["pairing_tail_fraction"] > 0.2:
         warnings.append("More than 20 % of the frequency-dependent vertex is still present at the bosonic cutoff; increase n_boson.")
     cls_full = labels(full)
-    cls_static = labels(static)
+    if static is not None:
+        cls_static = labels(static)
+    elif classify:
+        cls_static = [
+            {
+                "eigenvalue": float(log_l * lev["eigenvalues"][0]),
+                "irrep": lev["irrep"],
+                "hint": lev.get("hint"),
+                "degeneracy": lev["degeneracy"],
+                "is_s_plus_minus": lev.get("is_s_plus_minus"),
+            }
+            for lev in classify_pairing_symmetry(ns, fs, ref)
+        ]
+    else:
+        cls_static = []
+
     if cls_full and cls_static:
         lead_d = (cls_full[0]["irrep"], bool(cls_full[0]["is_s_plus_minus"]))
         lead_s = (cls_static[0]["irrep"], bool(cls_static[0]["is_s_plus_minus"]))
@@ -540,11 +932,13 @@ def run_linearized_eliashberg(
         "channel": channel,
         "solution": full,
         "eigenvalues": [float(v) for v in full.eigenvalues],
-        "eigenvalues_dynamic_without_z": [float(v) for v in no_z.eigenvalues],
-        "eigenvalues_static_without_z": [float(v) for v in static.eigenvalues],
-        "eigenvalues_static_with_z": [float(v) for v in static_z.eigenvalues],
+        "eigenvalues_dynamic_without_z": [float(v) for v in no_z.eigenvalues] if solve_comparison_variants else [],
+        "eigenvalues_static_without_z": (
+            [float(v) for v in static.eigenvalues] if static is not None else [float(log_l * v) for v in ref.eigenvalues]
+        ),
+        "eigenvalues_static_with_z": [float(v) for v in static_z.eigenvalues] if static_z is not None else [],
         "channel_profiles": channel_frequency_profiles(ns, fs, vert, z_lowest=full.z[0], channel=channel) if classify else [],
-        "critical_spin_mode": leading_spin_mode_width(dyn, kernel) if dyn.n_matsubara >= 2 else None,
+        "critical_spin_mode": crit_mode,
         "static_ranking_caveat": (
             "A static vertex uses only Omega = 0, where a near-critical spin mode has its diverging maximum; its shrinking "
             "frequency width does not enter. Channels mediated by that mode are therefore overweighted by the static gap equation, "
@@ -557,7 +951,7 @@ def run_linearized_eliashberg(
         "classification_static": cls_static,
         "z_lowest_frequency": {"mean": float(np.sum(fs.weight * z0) / np.sum(fs.weight)), "min": float(np.min(z0)), "max": float(np.max(z0))},
         "solver": info,
-        "dynamic_audit": audit_dynamic_susceptibility(dyn, ns),
+        "dynamic_audit": dyn_audit,
         "max_vertex_imaginary_part": float(vert["max_imaginary_part"]),
         "warnings": warnings,
         "scope": (

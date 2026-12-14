@@ -132,10 +132,12 @@ from .fluctuation_eliashberg import (
     EliashbergSolution,
     channel_frequency_profiles,
     dynamic_vertices,
+    interpolate_eliashberg_gap_matsubara,
     projected_normal_vertex,
     run_linearized_eliashberg,
     solve_linearized_eliashberg,
     static_log_factor,
+    streamed_dynamic_vertices,
 )
 from .fluctuation_flex import (
     FlexResult,
@@ -145,6 +147,7 @@ from .fluctuation_flex import (
 )
 from .fluctuation_flex_gap import (
     FlexGapSolution,
+    interpolate_flex_gap_matsubara,
     noninteracting_reference,
     run_flex_gap,
     solve_flex_gap,
@@ -152,6 +155,13 @@ from .fluctuation_flex_gap import (
 from .fluctuation_flex_hf import (
     FlexHartreeFockResult,
     run_flex_hartree_fock,
+)
+from .fluctuation_instability import (
+    PairingInstabilityPoint,
+    PairingInstabilitySearchResult,
+    find_pairing_instability_temperature,
+    interpolate_flex_sigma_matsubara,
+    matsubara_count_for_cutoff,
 )
 from .broken_symmetry_rpa import (
     MagneticSupercellModel,
@@ -877,13 +887,21 @@ __all__ = [
     "run_flex",
     "scan_flex_parameter_stm",
     "FlexGapSolution",
+    "interpolate_flex_gap_matsubara",
     "noninteracting_reference",
     "run_flex_gap",
     "solve_flex_gap",
     "FlexHartreeFockResult",
     "run_flex_hartree_fock",
+    "PairingInstabilityPoint",
+    "PairingInstabilitySearchResult",
+    "find_pairing_instability_temperature",
+    "interpolate_flex_sigma_matsubara",
+    "matsubara_count_for_cutoff",
     "EliashbergSolution",
     "dynamic_vertices",
+    "interpolate_eliashberg_gap_matsubara",
+    "streamed_dynamic_vertices",
     "projected_normal_vertex",
     "run_linearized_eliashberg",
     "solve_linearized_eliashberg",

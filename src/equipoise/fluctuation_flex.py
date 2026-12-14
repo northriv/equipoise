@@ -914,6 +914,8 @@ def scan_flex_parameter_stm(
     prev_sig: np.ndarray | None = None
     prev_hf: np.ndarray | None = None
     prev_mu: float | None = None
+    prev_gap: Any = None
+    prev_kt: float | None = None
     for idx, (val, (w_i, k_i, kt_i, dens_i)) in enumerate(zip(vals, specs)):
         hf_res = None
         try:
@@ -981,6 +983,8 @@ def scan_flex_parameter_stm(
                 "gap_residuals": None,
                 "gap_frequency_parity": None,
                 "gap_converged": False,
+                "gap_iterations": 0,
+                "gap_warm_started": False,
             }
             if hf_md != "none":
                 pt_fail["hf_change"] = 1.0e9
@@ -996,6 +1000,8 @@ def scan_flex_parameter_stm(
             prev_mu = r.mu
         g_eigs = g_res = g_par = None
         g_conv = False
+        g_iters = 0
+        g_warm = False
         if solve_gap and pt_conv and r.alpha_spin < 1.0 and r.alpha_charge < 1.0:
             gsol = solve_flex_gap(
                 r,
@@ -1005,12 +1011,19 @@ def scan_flex_parameter_stm(
                 max_iter=gap_max_iter,
                 tol=gap_tol,
                 seed=int(gap_seed) + idx,
+                initial_gap=prev_gap,
+                initial_gap_kT=prev_kt,
                 use_cpp=False,
             )
             g_eigs = gsol.eigenvalues
             g_res = gsol.residuals
             g_par = gsol.frequency_parity
             g_conv = gsol.converged
+            g_iters = gsol.iterations
+            g_warm = gsol.warm_started
+            if g_conv:
+                prev_gap = gsol
+                prev_kt = kt_i
 
         last_dyn_res = float(r.history[-1]["residual"]) if r.history else 0.0
         last_hf_chg = float(hf_res.history[-1]["change"]) if (hf_res is not None and hf_res.history) else 0.0
@@ -1032,6 +1045,8 @@ def scan_flex_parameter_stm(
             "gap_residuals": g_res,
             "gap_frequency_parity": g_par,
             "gap_converged": g_conv,
+            "gap_iterations": g_iters,
+            "gap_warm_started": g_warm,
         }
         if hf_res is not None:
             pt_ok["hf_change"] = last_hf_chg

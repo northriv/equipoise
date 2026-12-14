@@ -172,20 +172,28 @@ def matsubara_bare_susceptibility(
     n_matsubara: int = 16,
     method: str = "fft",
     n_tau: int | None = None,
+    m_start: int = 0,
+    m_count: int | None = None,
+    compute_moments: bool = True,
     max_bytes: float = 2.0e9,
     use_cpp: bool = True,
 ) -> DynamicSusceptibility:
     """
-    `X0(q, i Omega_j)` for `j = 0 .. n_matsubara - 1` on the full `q` mesh, with the tail coefficient
-    and `chi0(q, tau = 0)`. `method="fft"` needs `n_tau >= 4 n_matsubara` (the attenuation-corrected
-    transform is used only up to a quarter of the `tau`-grid Nyquist range).
+    `X0(q, i Omega_j)` for `j = m_start .. m_start + m_count - 1` (default `0 .. n_matsubara - 1`)
+    on the full `q` mesh, with the tail coefficient and `chi0(q, tau = 0)`. `method="fft"` uses
+    the global `n_tau >= 4 * n_matsubara` grid determined by the total `n_matsubara` so frequency-chunked
+    streaming matches full evaluation identically.
     """
     pb = _pair_basis(ns, pairs)
     n1, n2 = ns.nk
     nm = int(n_matsubara)
     if nm < 1:
         raise ValueError("n_matsubara must be >= 1.")
-    size = 16.0 * nm * n1 * n2 * pb.size * pb.size
+    ms = int(m_start)
+    mc = (nm - ms) if m_count is None else int(m_count)
+    if ms < 0 or mc < 1 or ms + mc > nm:
+        raise ValueError(f"Invalid frequency window [m_start={ms}, m_start+m_count={ms + mc}) for n_matsubara={nm}.")
+    size = 16.0 * mc * n1 * n2 * pb.size * pb.size
     if size > max_bytes:
         raise FluctuationPairingRefusal(
             f"X0(q, i Omega) would need {size / 1e9:.1f} GB (> max_bytes); reduce n_matsubara, the mesh or the pair basis.",
@@ -209,6 +217,9 @@ def matsubara_bare_susceptibility(
             n_matsubara=nm,
             method=key,
             n_tau=nt_arg,
+            m_start=ms,
+            m_count=mc,
+            compute_moments=bool(compute_moments),
         )
         return DynamicSusceptibility(
             x0=np.asarray(rc["x0"], dtype=np.complex128),
@@ -224,12 +235,16 @@ def matsubara_bare_susceptibility(
             chi_tau_beta=np.asarray(rc["chi_tau_beta"], dtype=np.complex128),
         )
 
-    omegas = 2.0 * math.pi * ns.kT * np.arange(nm, dtype=np.float64)
+    omegas = 2.0 * math.pi * ns.kT * np.arange(ms, ms + mc, dtype=np.float64)
     f = _fermi(ns.xi / ns.kT)
     beta = 1.0 / ns.kT
     chi_tau0 = _correlate(_band_function(ns, f, True), _band_function(ns, 1.0 - f, False), pb)
     chi_tau_beta = _correlate(_band_function(ns, 1.0 - f, True), _band_function(ns, f, False), pb)
-    tail = high_frequency_tail_coefficient(ns, pb)
+    tail = (
+        high_frequency_tail_coefficient(ns, pb)
+        if compute_moments
+        else np.zeros((n1, n2, pb.size, pb.size), dtype=np.complex128)
+    )
     occ = np.einsum("ijan,ijn->a", np.abs(ns.evecs) ** 2, f) / float(n1 * n2)
     key = str(method).strip().lower()
     if key == "direct":
@@ -248,7 +263,7 @@ def matsubara_bare_susceptibility(
         # end-point weight of the piecewise-linear interpolant; chi0(tau) of pairs of different orbitals is
         # not periodic (chi0(0+) - chi0(beta-) is a commutator), so tau = 0 and tau = beta are kept separately
         edge = np.where(theta == 0.0, 0.5, (1.0 + 1j * safe - np.exp(1j * safe)) / safe**2)
-        x0 = np.zeros((nm, n1, n2, pb.size, pb.size), dtype=np.complex128)
+        x0 = np.zeros((mc, n1, n2, pb.size, pb.size), dtype=np.complex128)
         log_f = -np.logaddexp(0.0, ns.xi * beta)  # log f
         log_h = -np.logaddexp(0.0, -ns.xi * beta)  # log (1 - f)
         for j in range(nt + 1):

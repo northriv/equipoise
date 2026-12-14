@@ -75,7 +75,14 @@ from .fluctuation_pairing import (
     fermi_surface,
 )
 
-__all__ = ["FlexGapOperator", "FlexGapSolution", "noninteracting_reference", "solve_flex_gap", "run_flex_gap"]
+__all__ = [
+    "FlexGapOperator",
+    "FlexGapSolution",
+    "noninteracting_reference",
+    "interpolate_flex_gap_matsubara",
+    "solve_flex_gap",
+    "run_flex_gap",
+]
 
 
 def noninteracting_reference(
@@ -267,10 +274,74 @@ class FlexGapSolution:
     iterations: int
     converged: bool
     backend_used: str = "python"
+    warm_started: bool = False
 
     def gap(self, index: int = 0) -> np.ndarray:
         """`Delta(k, i w_n)` of solution `index`, shape `(2N,) + nk + (M, M)` (or `nk + (M, M)` if static)."""
         return self.d_inf[index] if self.d_dyn is None else self.d_dyn[index] + self.d_inf[index][None]
+
+
+def interpolate_flex_gap_matsubara(
+    sol_or_start: FlexGapSolution | Tuple[np.ndarray, np.ndarray | None],
+    *,
+    target_kT: float,
+    target_n_freq: int,
+    prev_kT: float | None = None,
+    max_modes: int = 4,
+) -> Tuple[np.ndarray, np.ndarray | None]:
+    """
+    Combines up to `max_modes` eigenmodes of a previous `FlexGapSolution` (or `(d_inf, d_dyn)` tuple)
+    and interpolates `d_dyn(k, i w_n)` across Matsubara grids `(prev_kT, N_old) -> (target_kT, target_n_freq)`
+    using antisymmetric linear interpolation inside the old grid and `1 / w^2` decay outside,
+    preserving exact Cooper Pauli symmetry and frequency parity.
+    """
+    if isinstance(sol_or_start, FlexGapSolution):
+        k_use = max(1, min(int(max_modes), int(sol_or_start.d_inf.shape[0])))
+        weights = 0.45 ** np.arange(k_use, dtype=np.float64)
+        w_bcast_inf = weights.reshape((k_use,) + (1,) * (sol_or_start.d_inf.ndim - 1))
+        d_inf_c = np.sum(w_bcast_inf * sol_or_start.d_inf[:k_use], axis=0).astype(np.complex128, copy=False)
+        if sol_or_start.d_dyn is None:
+            d_dyn_c = None
+        else:
+            w_bcast_dyn = weights.reshape((k_use,) + (1,) * (sol_or_start.d_dyn.ndim - 1))
+            d_dyn_c = np.sum(w_bcast_dyn * sol_or_start.d_dyn[:k_use], axis=0).astype(np.complex128, copy=False)
+    else:
+        d_inf_c = np.asarray(sol_or_start[0], dtype=np.complex128)
+        d_dyn_c = None if sol_or_start[1] is None else np.asarray(sol_or_start[1], dtype=np.complex128)
+
+    if d_dyn_c is None or int(target_n_freq) <= 0:
+        return d_inf_c.copy(), None
+
+    n_old = int(d_dyn_c.shape[0]) // 2
+    n_new = int(target_n_freq)
+    kt_new = float(target_kT)
+    kt_old = kt_new if prev_kT is None else float(prev_kT)
+    if n_old == n_new and abs(kt_old - kt_new) <= 1.0e-15 * max(1.0, abs(kt_new)):
+        return d_inf_c.copy(), d_dyn_c.copy()
+
+    w_old = (2.0 * np.arange(2 * n_old, dtype=np.float64) - 2.0 * n_old + 1.0) * math.pi * kt_old
+    w_new = (2.0 * np.arange(2 * n_new, dtype=np.float64) - 2.0 * n_new + 1.0) * math.pi * kt_new
+    flat_old = d_dyn_c.reshape(2 * n_old, -1)
+    flat_new = np.empty((2 * n_new, flat_old.shape[1]), dtype=np.complex128)
+
+    idx = np.searchsorted(w_old, w_new)
+    below = idx == 0
+    above = idx >= (2 * n_old)
+    inside = ~(below | above)
+
+    if np.any(below):
+        scale_lo = (w_old[0] / w_new[below]) ** 2
+        flat_new[below] = scale_lo[:, None] * flat_old[0][None, :]
+    if np.any(above):
+        scale_hi = (w_old[-1] / w_new[above]) ** 2
+        flat_new[above] = scale_hi[:, None] * flat_old[-1][None, :]
+    if np.any(inside):
+        i_hi = idx[inside]
+        i_lo = i_hi - 1
+        alpha = (w_new[inside] - w_old[i_lo]) / (w_old[i_hi] - w_old[i_lo])
+        flat_new[inside] = (1.0 - alpha[:, None]) * flat_old[i_lo] + alpha[:, None] * flat_old[i_hi]
+
+    return d_inf_c.copy(), flat_new.reshape((2 * n_new,) + d_dyn_c.shape[1:])
 
 
 def _make_default_gap_start_packed(
@@ -319,6 +390,9 @@ def solve_flex_gap(
     tol: float = 1.0e-6,
     seed: int = 0,
     start: Tuple[np.ndarray, np.ndarray | None] | None = None,
+    initial_gap: FlexGapSolution | Tuple[np.ndarray, np.ndarray | None] | None = None,
+    initial_gap_kT: float | None = None,
+    warm_start_noise: float = 0.03,
     include_odd_frequency_seed: bool = False,
     max_bytes: float = 4.0e9,
     use_cpp: bool = True,
@@ -355,7 +429,38 @@ def solve_flex_gap(
             {"reason": "flex_gap_too_large", "bytes": need},
         )
 
-    if start is None:
+    used_warm = False
+    if start is not None:
+        a0 = np.asarray(start[0], dtype=np.complex128)
+        b0 = None if not dynamic else (np.zeros(shape_dyn, dtype=np.complex128) if start[1] is None else np.asarray(start[1], dtype=np.complex128))
+        x0_raw = np.concatenate([a0.reshape(-1), b0.reshape(-1)]) if dynamic else a0.reshape(-1).copy()
+        used_warm = True
+    elif initial_gap is not None:
+        a_w, b_w = interpolate_flex_gap_matsubara(
+            initial_gap,
+            target_kT=float(res.state.grid.kT),
+            target_n_freq=int(res.state.grid.n_freq) if dynamic else 0,
+            prev_kT=initial_gap_kT,
+        )
+        if a_w.shape != shape_inf:
+            raise ValueError(f"initial_gap d_inf shape {a_w.shape} does not match expected {shape_inf}.")
+        b_arr = None if not dynamic else (np.zeros(shape_dyn, dtype=np.complex128) if b_w is None else b_w)
+        x_warm = np.concatenate([a_w.reshape(-1), b_arr.reshape(-1)]) if dynamic else a_w.reshape(-1).copy()
+        x_rand = _make_default_gap_start_packed(
+            res.state,
+            dynamic=dynamic,
+            seed=int(seed),
+            include_odd_frequency_seed=bool(include_odd_frequency_seed),
+        )
+        nrm_w = float(np.linalg.norm(x_warm))
+        nrm_r = float(np.linalg.norm(x_rand))
+        if nrm_w > 1.0e-30:
+            noise = max(0.0, float(warm_start_noise))
+            x0_raw = (x_warm / nrm_w) + (noise * (x_rand / max(nrm_r, 1.0e-300)) if noise > 0.0 else 0.0)
+            used_warm = True
+        else:
+            x0_raw = x_rand
+    else:
         x0_raw = _make_default_gap_start_packed(
             res.state,
             dynamic=dynamic,
@@ -373,10 +478,6 @@ def solve_flex_gap(
                     seed=int(seed),
                     include_odd_frequency_seed=True,
                 )
-    else:
-        a0 = np.asarray(start[0], dtype=np.complex128)
-        b0 = None if not dynamic else (np.zeros(shape_dyn, dtype=np.complex128) if start[1] is None else np.asarray(start[1], dtype=np.complex128))
-        x0_raw = np.concatenate([a0.reshape(-1), b0.reshape(-1)]) if dynamic else a0.reshape(-1).copy()
 
     cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
     if cpp_mod is not None and hasattr(cpp_mod, "solve_flex_gap_cpp"):
@@ -432,6 +533,7 @@ def solve_flex_gap(
             iterations=int(raw["iterations"]),
             converged=bool(raw["converged"]),
             backend_used="cpp20_kamestm",
+            warm_started=used_warm,
         )
 
     op = FlexGapOperator(res, channel=ch, vertex=mode)
@@ -466,7 +568,7 @@ def solve_flex_gap(
     return FlexGapSolution(
         channel=op.channel, vertex=op.vertex, eigenvalues=np.real(vals), eigenvalue_imaginary_parts=np.imag(vals), residuals=resid,
         d_inf=np.array(d_inf), d_dyn=np.array(d_dyn) if dynamic else None, frequency_parity=np.array(parity), iterations=int(iters),
-        converged=bool(float(np.max(resid)) <= float(tol)), backend_used="python",
+        converged=bool(float(np.max(resid)) <= float(tol)), backend_used="python", warm_started=used_warm,
     )
 
 
@@ -517,6 +619,9 @@ def run_flex_gap(
     tol: float = 1.0e-6,
     nk_fs: int = 16,
     seed: int = 0,
+    initial_gap: FlexGapSolution | Tuple[np.ndarray, np.ndarray | None] | None = None,
+    initial_gap_kT: float | None = None,
+    warm_start_noise: float = 0.03,
     fs_weight_min: float = 1.0e-3,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
@@ -552,7 +657,19 @@ def run_flex_gap(
     if not res.converged:
         out["warnings"].append("The FLEX normal state is not converged.")
     for mode in vertices:
-        sol = solve_flex_gap(res, channel=channel, vertex=mode, n_eig=n_eig, max_iter=max_iter, tol=tol, seed=seed, use_cpp=use_cpp)
+        sol = solve_flex_gap(
+            res,
+            channel=channel,
+            vertex=mode,
+            n_eig=n_eig,
+            max_iter=max_iter,
+            tol=tol,
+            seed=seed,
+            initial_gap=initial_gap,
+            initial_gap_kT=initial_gap_kT,
+            warm_start_noise=warm_start_noise,
+            use_cpp=use_cpp,
+        )
         entry: Dict[str, Any] = {
             "eigenvalues": [float(v) for v in sol.eigenvalues],
             "eigenvalue_imaginary_parts": [float(v) for v in sol.eigenvalue_imaginary_parts],
@@ -560,6 +677,7 @@ def run_flex_gap(
             "frequency_parity": [float(v) for v in sol.frequency_parity],
             "iterations": sol.iterations,
             "converged": sol.converged,
+            "warm_started": sol.warm_started,
             "solution": sol,
         }
         if not sol.converged:
