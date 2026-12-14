@@ -106,6 +106,37 @@ All notable changes to Equipoise are listed here, newest first.
 
 - `docs/design_bec_state_matsumoto_tc.md`: design note (not implemented) for a `Quasi2DMagnonBECModel` state whose condensate onset is the Matsumoto *et al.* (2024) transition, instead of downstream temperature rescaling.
 
+### Tests
+
+- **Quantitative cross-verification of the Directed-Loop `SSE` QMC estimators** (`tests/test_sse_qmc.py::TestSSEQuantitativeValidation`). Each comparison passes within 4 combined statistical error bars, plus a stated systematic allowance where one applies. The six long runs are skipped unless `EQUIPOISE_SLOW_TESTS=1` is set.
+  - *Same cluster as exact solvers, `YbCl_3` setting* (`J = 0.421` meV, `H || a`, `g = diag(3.68, 3.68, 2.44)`, plus an XXZ `J_z = J_xy/2`, `H || c` case):
+    - 12-site honeycomb: `C`, `<S^z>` and `chi` against conserved-sector ED at 2.4, 4.8 and 6.4 T (and the XXZ case), from 1 to 4 K; `u` against dense full-spectrum ED at 4.8 T and for the XXZ case.
+    - 18-site honeycomb: `u`, `C` and `<S^z>` from 0 to 6.6 T (across `H_s = 5.93` T), and `chi` at `H = 0`, against a stored equipoise U(1)-sector cTPQ reference (40 samples) on the identical cluster. The reference is regenerated with an independent seed in the slow set.
+  - *Exact limits:*
+    - Above `H_s` (7.5 T, 72 sites, 0.6-0.8 K): `u`, `<S^z>` and `chi` against the exactly diagonalized 0-, 1- and 2-magnon sectors, with a guard that the neglected ≥ 3-magnon weight is below 0.3σ. `u` and `<S^z>` are also compared with the free one-magnon Bose gas.
+    - Decoupled XXZ dimers in a field: `u`, `C`, `<S^z>` and `chi`.
+    - Heisenberg chain:
+      - The `T = 0` Bethe-ansatz `M(h)` and `e(h)` (solved in the test, which also checks `e(0) = 1/4 - ln 2` and `h_s = 2J`), allowing `0.1/L` in `m` and `5e-4 J` in `e`.
+      - Saturation at `h = 2.2J`.
+      - The Bethe-ansatz extrema `C/Nk_B = 0.3497121` at `T = 0.48028 J` and `chi = 0.1469263` at `T = 0.64085 J` (Johnston *et al.*, PRB **61**, 9558 (2000)).
+  - *Literature values (each checked in the paper):*
+    - Honeycomb Heisenberg `E_0/N = -0.54455(20) J`, from `beta J = 2L` runs extrapolated in `N^{-3/2}` (Löw 2009). Slow set: `m_s = 0.2681(8)` from `m_s^2 = 3 S_zz(Q)/N` fitted in `1/L` and `1/L^2` for `L = 8..20`.
+    - Slow set: square-lattice S = 1/2 XY model `T_KT = 0.3427(2) J`, from a Weber-Minnhagen fit with log correction and free amplitude `A(T) = 1` for `L = 8..32` (Harada & Kawashima, JPSJ **67**, 2768 (1998)).
+    - Slow set: cubic Heisenberg `T_N = 0.946(1) J` from the `<W^2>` crossings of `L = 6, 8, 10` (Sandvik, PRL **80**, 5196 (1998)).
+    - Layered square lattice: `estimate_quasi2d_neel_temperature` with `alpha_rpa = k_2 = 0.65` reproduces the Yasuda *et al.* direct-QMC `T_N` (PRL **94**, 217201 (2005)) within 1.5 %, at `J'/J = 0.1` and `0.05` in the fast set and down to `0.01` in the slow set.
+  - *Identities between independent estimators* (72-site `YbCl_3` honeycomb, 3.0 → 5.4 T, 1.5 → 4 K, Gauss-Legendre integral forms on independent Markov chains). No high-temperature sum rule enters any of them:
+    - `Delta u = ∫ C dT`;
+    - `Delta <S^z> = ∫ chi dh`;
+    - the Maxwell relation `(dM/dT)_H = (dS/dH)_T` on a `(T, H)` rectangle, with `S` from `∫ C/T dT` on one side and `beta (Delta u + ∫ <S^z> dh)` on the other;
+    - `d(beta <S^z>)/d beta = -du/dh`.
+  - *Interlayer RPA against direct 3D* (slow set): AA-stacked honeycomb at 3.6 T. With the default `alpha_rpa = 0.80`, the RPA `T_N` differs from the `4^3`/`6^3` winding crossing by -1.3 %, +3.4 % and +4.8 % at `J_perp/J = 0.05`, `0.1` and `0.2`. The tolerance is `4 sigma + 6 %`. The values of `alpha` that would reproduce the 3D `T_N` are 0.85, 0.71 and 0.70.
+    - At `J_perp/J = 1e-5` the RPA `T_N` changes by less than 1 % for `alpha = 0.65` to `1.0`, against 9-15 % at `J_perp/J = 0.05-0.2`. There it is pinned close to `T_BKT` by the Kosterlitz continuation.
+    - The error at that coupling is therefore set by `T_BKT` and the Kosterlitz-continuation scale, not by `alpha`. The single-size jump-crossing `T_BKT` runs +3 % (`L = 32`) to +6 % (`L = 16`) high on the XY benchmark.
+  - Known limitations found while building these checks, documented in the tests and not fixed here:
+    - `run_ftlm_thermodynamics` / `run_tpq_thermodynamics` return `chi_kubo_tensor[:, 2, 2]` biased low along a finite conserved field. On 12 sites at 5.4 T and 1.5 K they give 0.321 (U(1)-sector cTPQ) and 0.360 (FTLM) against the exact 0.433 /meV. They agree at `H = 0`.
+    - The default `alpha_rpa = 0.80` puts the layered square-lattice `T_N` 2.5-5.3 % above Yasuda's QMC values for `J'/J = 0.01-0.1`.
+    - The `SSE` fluctuation estimator of `C` is not informative at low `T` in high field (`sigma_C >> C` in the polarized phase).
+
 ## [0.9.2] - 2026-12-14
 
 Equipoise 0.9.2 extends the sign-problem-free Directed-Loop `SSE` Quantum Monte Carlo engine (`equipoise.sse_qmc`) with `(m+1)`-gap Dirichlet worm transverse static susceptibilities $\chi_\perp(\mathbf{q}, T, H)$, parameter-free quasi-2D interlayer Néel phase-boundary estimation $T_N(H)$ cross-checked against direct 3D AA-stacked honeycomb `SSE` QMC ($N \le 432$), and sum-rule-pinned 2D `(T, H)` specific-heat / entropy / magnetocaloric phase-map reconstruction (`scan_sse_thermodynamic_map`), updates `Quasi2DMagnonBECModel` (`equipoise.bec_qcp`) with 2D BKT quasi-condensate infrared Fock screening, an Ehrenfest-matched $C^1$ Bogoliubov Goldstone phonon grand potential, and reproduced $\mathrm{YbCl_3}$ experimental phase-boundary benchmarks, and adds calibrated unit-labeled colorbars across all heatmap explorers.
