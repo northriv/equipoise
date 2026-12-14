@@ -193,12 +193,12 @@
       </summary>
       <div style="padding: 10px 14px 12px;">
         <table class="mtable">
-          <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
-          <tr><td>1 · heatmap &amp; T-matrix; 2 · solid/dotted Bose curves; 3 · dilute Bose lines</td><td>YbCl₃ Kramers-doublet spin-1/2 honeycomb antiferromagnet (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, weak interlayer <code>J_⊥/J = 2×10⁻⁵–2×10⁻⁴</code>)</td><td>Quasi-2D dilute magnon Bose gas: <code>C¹</code> Ehrenfest-matched Bogoliubov grand potential with 2D BKT quasi-condensate infrared Fock screening (<code>Quasi2DMagnonBECModel</code>, white solid), Matsumoto <i>et al.</i> (2024) Eq. (3) + Fig. 3d relation (<code>U₀ = 1.2 J</code>, coral dot-dashed), and unscreened mean-field HFP reference (white dashed)</td><td>Approximate: quantitative in the dilute window <code>H ≥ 0.65 H_s ≈ 3.85 T</code> (dotted below <code>3.85 T</code>); unscreened HFP lacks 2D quasi-condensate screening so its <code>T_c</code> is ~1.9× lower</td></tr>
+          <tr><th>Tab / panel</th><th>Model</th><th>Method &amp; observables</th><th>Exact or approximate</th></tr>
+          <tr><td>1 · 2D colormap (<code>C_mag/T</code>, <code>S_mag</code>, <code>dM/dT</code>), white <code>T_c</code> &amp; amber ridge; 1 · right <code>U_eff/U_bare</code>; 2 · Bose curves; 3 · dilute Bose lines</td><td>YbCl₃ Kramers-doublet spin-1/2 honeycomb antiferromagnet (<code>J = 0.421 meV</code>, <code>g_a = 3.68</code>, weak interlayer <code>J_⊥/J = 2×10⁻⁵</code>) above polarized vacuum <code>|↑↑…↑⟩</code></td><td><b>Analytical quasi-2D dilute T-matrix Bose gas</b> (<code>Quasi2DMagnonBECModel.scan_phase_diagram</code>): 2D ladder T-matrix <code>U_eff(T, H)</code> + 2D BKT quasi-condensate Fock-screened normal gap + <code>C¹</code> Ehrenfest-matched Bogoliubov Goldstone phonon potential <code>Ω(T, H)</code>; <b><code>S_mag = −(∂Ω/∂T)_H</code>, <code>C_mag/T = −(∂²Ω/∂T²)_H</code>, <code>(∂M/∂T)_H = −(1/μ_B) ∂²Ω/∂T∂H</code></b> (plus Matsumoto <i>et al.</i> Eq. (3) <code>quasi2d_bec_temperature_matsumoto_K</code> and unscreened HFP <code>critical_temperature_hfp_K</code>)</td><td><b>Approximate (not QMC)</b>: quantitative in the dilute window <code>H ≥ 0.65 H_s ≈ 3.85 T</code>; in the <code>0–7.6 T</code> full-field view, the colormap below <code>3.85 T</code> shows single-species dilute-Bose breakdown rising above the true AFM dome</td></tr>
           <tr><td>1 &amp; 3 · open symbols <code>○ △ □ ×</code> (experimental)</td><td>Single-crystalline YbCl₃ (<code>H ∥ a, H_s = 5.93 ± 0.01 T</code>)</td><td>Experimental transition anomalies in specific heat <code>C(T)/T</code> (<code>○</code> LRO, <code>×</code> 2D SRO), magnetocaloric derivative <code>dM/dT</code> (<code>△</code>), and isothermal susceptibility <code>dM/dH</code> (<code>□</code>)</td><td><b>Experimental data reproduced from</b> Y. Matsumoto, S. Schnierer, J. A. N. Bruin, J. Nuss, P. Reiss, G. Jackeli, K. Kitagawa &amp; H. Takagi, <i>Nat. Phys.</i> <b>20</b>, 1131–1138 (2024) [Figs. 1c &amp; 3b, <a href="https://arxiv.org/abs/2207.02329" target="_blank" rel="noopener" style="color:var(--accent)">arXiv:2207.02329</a>]</td></tr>
           <tr><td>2 · open circles in <code>M(H)</code> &amp; <code>dM/dH</code></td><td>Same 2D spin-1/2 honeycomb model on a <code>3×2</code> periodic cluster (<code>P = 12, 2¹² = 4,096</code> states)</td><td>Full-spectrum exact diagonalization across all conserved <code>S_tot^z</code> sectors (<code>exact_honeycomb_cluster_thermodynamics</code>)</td><td>Exact for the 12-site cluster; exhibits discrete finite-size magnetization steps at low <code>T</code></td></tr>
           <tr><td>1 · BKT &amp; T_N overlays; 2 · squares &amp; QMC NMR; 3 · 2D stiffness &amp; worm χ_⊥</td><td>2D spin-1/2 honeycomb Heisenberg model in in-plane field <code>H ∥ a</code> on <code>6×6</code> (<code>N = 72, 2⁷²</code>) and <code>12×12</code> (<code>N = 288, 2²⁸⁸</code>) periodic tori + interlayer coupling <code>J_⊥</code></td><td>Sign-problem-free C++20 Syljuåsen–Sandvik Directed-Loop <code>SSE QMC</code> (<code>run_sse_thermodynamics</code>: winding spin stiffness <code>ρ_s → T_BKT</code>, exact <code>(m+1)</code>-gap Dirichlet worm transverse Kubo <code>χ_⊥²ᴰ(Q_AF, T, H)</code>, Yasuda–Scalapino interlayer RPA <code>α z_⊥ J_⊥ χ_⊥²ᴰ(T_N) = 1</code> via <code>estimate_quasi2d_neel_temperature</code>, and Matsubara + Bryan <code>MaxEnt</code> <code>³⁵Cl 1/T₁</code>)</td><td>2D SSE observables (<code>u, M, dM/dH, ρ_s, χ_⊥</code>) are statistically exact across all <code>(T, H)</code>; 3D <code>T_N(H)</code> uses interlayer QMC-RPA (exact direct crossing for <code>J_⊥/J = 0.05</code>; CHN / Kosterlitz RG continuation from converged <code>L = 12</code> anchor for ultra-weak <code>J_⊥/J ≤ 2×10⁻³</code>)</td></tr>
-          <tr><td>3 · direct 3D QMC crossing &amp; stars</td><td>3D AA-stacked spin-1/2 honeycomb antiferromagnet (<code>J = 0.421 meV, J_⊥/J = 0.05, H ∥ a</code>) on <code>4³×2</code> (<code>N = 128, 2¹²⁸</code>) and <code>6³×2</code> (<code>N = 432, 2⁴³²</code>) periodic tori</td><td>Direct 3D Directed-Loop <code>SSE QMC</code> scale-invariant Pollock–Ceperley winding-variance crossing <code>⟨W_xy²⟩(T, L)</code> (<code>build_stacked_honeycomb_3d_graph</code> + <code>estimate_3d_sse_winding_crossing</code>)</td><td>Statistically exact 3D QMC benchmark; validates 2D-worm-RPA <code>T_N(H)</code> (with <code>α_RPA = 0.80</code>) within <code>~1–2%</code> across <code>0 ≤ H ≤ 6.4 T</code></td></tr>
+          <tr><td>3 · synthetic 3D QMC ↔ RPA benchmark (<code>J_⊥/J = 0.05</code>)</td><td><b>Synthetic</b> 3D AA-stacked spin-1/2 honeycomb model (<code>J = 0.421 meV, J_⊥/J = 0.05</code>, <b>not YbCl₃</b>—chosen so <code>ξ_xy/ξ_z ≈ 4.5</code> fits <code>4³×2 = 128</code> &amp; <code>6³×2 = 432</code> periodic tori)</td><td>Direct 3D Directed-Loop <code>SSE QMC</code> scale-invariant Pollock–Ceperley winding-variance crossing <code>⟨W_xy²⟩(T, L)</code> (<code>build_stacked_honeycomb_3d_graph</code> + <code>estimate_3d_sse_winding_crossing</code>)</td><td>Statistically exact 3D QMC cross-check; validates that 2D-worm-RPA <code>T_N(H)</code> (<code>α_RPA = 0.80</code>) matches direct 3D QMC within <code>~1–2%</code> across <code>0 ≤ H ≤ 6.4 T</code></td></tr>
           <tr><td>2 · magnon dispersion</td><td>Same spin model above saturation (<code>H ≥ H_s</code>)</td><td>Exact 1-magnon eigenstates above the exact polarized vacuum <code>|↑↑…↑⟩</code></td><td>Exact for <code>H ≥ H_s</code></td></tr>
         </table>
         <details style="margin-top: 10px;">
@@ -229,11 +229,11 @@
             <option value="full">Full Field Range 0.0 – 7.6 T (All-Field Dome vs Dilute Breakdown &lt; 3.85 T)</option>
           </select>
         </label>
-        <label>2D Phase-Diagram Observable:
+        <label>2D Colormap (Dilute Bose Ω):
           <select id="sel-bec-map" onchange="renderTab0()">
-            <option value="C_over_T">Specific Heat C_mag(T, H) / T [J / (mol·K²)] (Quantum Critical Fan &amp; BEC Jump)</option>
-            <option value="S_mol">Magnetic Entropy S_mag(T, H) [J / (mol·K)] (Ridge at (∂S/∂H)_T = 0)</option>
-            <option value="dMdT">Magnetocaloric Derivative (∂M/∂T)_H ≡ (∂S/∂H)_T [μ_B / K]</option>
+            <option value="C_over_T">C_mag(T, H) / T = −(∂²Ω/∂T²)_H [J / (mol·K²)] (Dilute Bose EOS)</option>
+            <option value="S_mol">S_mag(T, H) = −(∂Ω/∂T)_H [J / (mol·K)] (Dilute Bose EOS)</option>
+            <option value="dMdT">(∂M/∂T)_H ≡ (∂S/∂H)_T = −μ_B⁻¹ ∂²Ω/∂T∂H [μ_B / K] (Dilute Bose EOS)</option>
           </select>
         </label>
         <label style="cursor:pointer;">
@@ -248,18 +248,19 @@
       <div class="kpi-row" id="kpi-bec"></div>
       <div class="grid-2">
         <div class="card">
-          <h3 id="title-bec-map">YbCl₃ field–temperature map near saturation (H_s = 5.93 T)</h3>
-          <p>Below <code>H_s = 5.93 T</code> (<code>H ∥ a</code>) magnons condense into a quasi-2D BEC with a second-order <code>C/T</code> λ-ridge and <code>S ∝ T²</code> Goldstone freeze-out; above <code>H_s</code> the polarized vacuum is gapped. White solid: quasi-2D Bose BEC dome <code>T_c(H)</code> (matching the colormap); coral dashed: Matsumoto <i>et al.</i> Eq. (3) <code>T_BEC(H)</code>; faint white dashed: unscreened mean-field HFP (~1.9× lower). Open symbols (<code>○ C/T, △ dM/dT, □ dM/dH</code>): experimental peaks reproduced from Matsumoto <i>et al.</i>, <i>Nat. Phys.</i> <b>20</b>, 1131 (2024).</p>
+          <h3 id="title-bec-map">YbCl₃ dilute-Bose colormap near saturation (3.6 – 7.6 T, H_s = 5.93 T)</h3>
+          <p id="desc-bec-map"><b>Colormap</b>: analytical quasi-2D dilute T-matrix Bose-gas grand potential <code>Ω(T, H)</code> (<code>Quasi2DMagnonBECModel.scan_phase_diagram</code>), not QMC—valid in the dilute window <code>H ≥ 0.65 H_s = 3.85 T</code>. White solid: Bose BEC dome <code>T_c(H)</code> of <code>Ω(T, H)</code>; coral dashed: Matsumoto <i>et al.</i> Eq. (3) <code>T_BEC(H)</code>; faint white dashed: unscreened mean-field HFP (~1.9× lower). Overlaid symbols/curves compare independent <code>N = 288</code> SSE QMC (<code>T_N, T_BKT</code>) and experiment (<code>○ △ □ ×</code>).</p>
           <canvas id="cv-bec-heatmap" width="580" height="340"></canvas>
           <div class="legend">
-            <span><i class="sw" style="background:#ffffff;border:1px solid #64748b"></i>q2D Bose T_c (solid) · HFP (faint dashed)</span>
+            <span><i class="sw" style="background:linear-gradient(90deg,#121c41,#8c9e64,#fdba38)"></i>Colormap: q2D Dilute Bose Ω(T,H)</span>
+            <span><i class="sw" style="background:#ffffff;border:1px solid #64748b"></i>Bose T_c (solid) · HFP (faint --)</span>
             <span><i class="sw" style="background:#fb7185"></i>Eq.(3) T_BEC</span>
-            <span><b>○ △ □</b> Exp. C/T, dM/dT, dM/dH (reproduced: Matsumoto et al. 2024)</span>
-            <span><i class="sw" style="background:#a78bfa"></i>q2D SSE T_N</span>
-            <span><i class="sw" style="background:#2dd4bf"></i>2D SSE T_BKT</span>
-            <span><i class="sw" style="background:#fbbf24"></i>(∂M/∂T)_H = 0</span>
+            <span><i class="sw" style="background:#fbbf24"></i>Bose (∂M/∂T)_H = 0</span>
+            <span><i class="sw" style="background:#a78bfa"></i>q2D SSE QMC T_N</span>
+            <span><i class="sw" style="background:#2dd4bf"></i>2D SSE QMC T_BKT</span>
+            <span><b>○ △ □ ×</b> Exp. (reproduced: Matsumoto et al. 2024)</span>
           </div>
-          <div class="method"><b>Model</b> YbCl₃ spin-1/2 honeycomb antiferromagnet (<code>J = 0.421 meV, g_a = 3.68</code>). <b>Method</b> dilute T-matrix Bose gas (Eq. 3 vs mean-field HFP) &amp; <code>N = 288</code> Directed-Loop SSE QMC; experimental <code>○ C/T, △ dM/dT, □ dM/dH</code> reproduced from Y. Matsumoto <i>et al.</i>, <i>Nat. Phys.</i> <b>20</b>, 1131–1138 (2024) [<code>arXiv:2207.02329</code>]. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel, sse_qmc.estimate_quasi2d_neel_temperature</code></div>
+          <div class="method" id="meth-bec-map"><b>Colormap (<code>C_mag/T, S_mag, dM/dT</code>), white <code>T_c(H)</code> &amp; amber ridge</b>: analytical quasi-2D dilute T-matrix Bose-gas <code>C¹</code> grand potential <code>Ω(T, H)</code> (2D BKT quasi-condensate Fock screening + Ehrenfest-matched Bogoliubov Goldstone phonon potential; central derivatives <code>S_mag = −∂Ω/∂T</code>, <code>C_mag/T = −∂²Ω/∂T²</code>, <code>dM/dT = −μ_B⁻¹ ∂²Ω/∂T∂H</code>; <b>approximate</b>, quantitative for <code>H ≥ 3.85 T</code>). <b>Coral / faint-white dashed</b>: Matsumoto <i>et al.</i> Eq. (3) / unscreened HFP. <b>Violet / teal overlays</b>: unbiased <code>N = 288</code> Directed-Loop SSE QMC (valid across all <code>0–7.6 T</code>). <b>Open symbols</b>: reproduced from Y. Matsumoto <i>et al.</i>, <i>Nat. Phys.</i> <b>20</b>, 1131 (2024) [<code>arXiv:2207.02329</code>]. <b>Code</b> <code>bec_qcp.Quasi2DMagnonBECModel.scan_phase_diagram, sse_qmc.estimate_quasi2d_neel_temperature</code></div>
         </div>
         <div class="card">
           <h3>Logarithmic T-matrix suppression of magnon repulsion U_eff / U_bare near H_s</h3>
@@ -318,15 +319,15 @@
           <select id="sel-sse-left" onchange="renderTab2()">
             <option value="dome" selected>Full (H, T) Dome: q2D SSE QMC T_N(H) vs Strict 2D T_BKT(H) vs Dilute Bose T_c(H)</option>
             <option value="stiffness">2D Winding Spin Stiffness ρ_s(T) vs Universal BKT Line (2/π) k_B T (L = 6 vs 12)</option>
-            <option value="winding3d">Direct 3D Stacked-Honeycomb SSE QMC Crossing ⟨W_xy²⟩(T) (N = 128 vs 432, J_⊥/J = 0.05)</option>
+            <option value="winding3d">Synthetic 3D QMC ↔ RPA Benchmark: ⟨W_xy²⟩(T) Crossing (N = 128 vs 432, J_⊥/J = 0.05, not YbCl₃)</option>
           </select>
         </label>
         <label>Interlayer J_⊥ / J:
           <select id="sel-sse-jperp" onchange="renderTab2()">
             <option value="2e-4" selected>2×10⁻⁴ (YbCl₃ exp. T_N(0) ≈ 0.60 K)</option>
-            <option value="2e-5">2×10⁻⁵ (dilute BEC preset)</option>
+            <option value="2e-5">2×10⁻⁵ (YbCl₃ dilute BEC preset)</option>
             <option value="2e-3">2×10⁻³ (intermediate q2D)</option>
-            <option value="0.05">0.05 (+ Direct 3D SSE QMC N = 432)</option>
+            <option value="0.05">0.05 [Synthetic 3D QMC ↔ RPA Benchmark, not YbCl₃]</option>
           </select>
         </label>
         <label>Field H:
@@ -663,9 +664,17 @@
       const obsKey = document.getElementById("sel-bec-map").value;
       const showBkt = document.getElementById("chk-bkt-overlay").checked;
       const showExp0 = document.getElementById("chk-exp-tab0").checked;
+      const obsNames = {
+        C_over_T: "C_mag/T = −∂²Ω/∂T²",
+        S_mol: "S_mag = −∂Ω/∂T",
+        dMdT: "(∂M/∂T)_H = −μ_B⁻¹∂²Ω/∂T∂H",
+      };
       document.getElementById("title-bec-map").textContent = isFullMap
-        ? "YbCl₃ full-field temperature map (0.0 – 7.6 T): SSE QMC dome vs dilute Bose (< 3.85 T breakdown)"
-        : "YbCl₃ field–temperature map near saturation (3.6 – 7.6 T, H_s = 5.93 T)";
+        ? `Dilute-Bose colormap [${obsNames[obsKey]}] (0.0 – 7.6 T) vs SSE QMC & experiment`
+        : `Dilute-Bose colormap [${obsNames[obsKey]}] near saturation (3.6 – 7.6 T, H_s = 5.93 T)`;
+      document.getElementById("desc-bec-map").innerHTML = isFullMap
+        ? "<b>Background colormap</b>: analytical quasi-2D dilute T-matrix Bose-gas potential <code>Ω(T, H)</code> (<code>Quasi2DMagnonBECModel.scan_phase_diagram</code>, <b>not QMC</b>). Right of <code>0.65 H_s = 3.85 T</code> (vertical guide) it captures the BEC λ-ridge and quantum critical fan; left of <code>3.85 T</code> (dotted white <code>T_c</code>) the <code>H_s</code>-centered single-species dilute expansion leaves its validity window and climbs above the unbiased <code>N = 288</code> SSE QMC <code>T_N(H)</code> dome (violet) and experimental boundary (<code>○ △ □</code>; <code>×</code> = 2D SRO)."
+        : "<b>Background colormap</b>: analytical quasi-2D dilute T-matrix Bose-gas potential <code>Ω(T, H)</code> (<code>Quasi2DMagnonBECModel.scan_phase_diagram</code>: 2D BKT quasi-condensate Fock screening + <code>C¹</code> Ehrenfest-matched Bogoliubov Goldstone phonon potential). Its BEC dome <code>T_c(H)</code> (white solid) aligns with Matsumoto <i>et al.</i> Eq. (3) (coral dashed), <code>N = 288</code> SSE QMC (<code>T_N, T_BKT</code>), and experimental peaks (<code>○ C/T, △ dM/dT, □ dM/dH</code>), whereas unscreened HFP (faint white dashed) is ~1.9× lower.";
       document.getElementById("kpi-bec").innerHTML = `
         <div class="kpi"><div class="k">Saturation QCP H_s (H ∥ a)</div><div class="v">${B.H_s_T.toFixed(3)} T</div></div>
         <div class="kpi"><div class="k">q2D SSE T_N(0) [J_⊥/J=2×10⁻⁴]</div><div class="v">${S.tn_q2d_by_jperp["2e-4"].tn_K[0].toFixed(3)} K (T_BKT(0) = 0)</div></div>
@@ -678,9 +687,9 @@
       const mat = M[obsKey];
       const isDiv = obsKey === "dMdT";
       const cbarUnits = {
-        C_over_T: "C/T [J/mol·K²]",
-        S_mol: "S [J/mol·K]",
-        dMdT: "dM/dT [μ_B/K]",
+        C_over_T: "Bose C/T [J/mol·K²]",
+        S_mol: "Bose S [J/mol·K]",
+        dMdT: "Bose dM/dT [μ_B/K]",
       };
       const nt = M.temperatures_K.length, nh = M.fields_T.length;
       const hmin = M.fields_T[0], hmax = M.fields_T[nh - 1];
@@ -937,20 +946,26 @@
       document.getElementById("kpi-sse").innerHTML = `
         <div class="kpi"><div class="k">q2D T_N @ H = ${hKey} T (J_⊥/J=${jpKey})</div><div class="v">${tnHere.toFixed(3)} K (T_N(0) = ${JP.tn_K[0].toFixed(3)} K)</div></div>
         <div class="kpi"><div class="k">Strict 2D T_BKT @ H = ${hKey} T</div><div class="v">${ST.tbkt_288_K.toFixed(3)} K (J_⊥ = 0, L = 12)</div></div>
-        <div class="kpi"><div class="k">3D SSE QMC (N = 432, J_⊥/J = 0.05)</div><div class="v">T_N(0) = ${B3.tn_3d_xy_K[0].toFixed(2)} K · T_N(3.6T) = ${B3.tn_3d_xy_K[2].toFixed(2)} K</div></div>
+        <div class="kpi"><div class="k">Synthetic 3D QMC ↔ RPA Check (J_⊥/J=0.05)</div><div class="v">3D T_N(0) = ${B3.tn_3d_xy_K[0].toFixed(2)} K · RPA ${S.tn_q2d_by_jperp["0.05"].tn_K[0].toFixed(2)} K</div></div>
         <div class="kpi"><div class="k">N = 12 ED ↔ SSE &amp; MaxEnt</div><div class="v">|ΔM| = ${S.ed12_vs_sse12_max_M_diff_muB.toFixed(4)} μ_B · SR ${S.maxent_sum_rule_rel_err.toExponential(1)}</div></div>
       `;
 
-      const showExp2 = document.getElementById("chk-exp-tab2").checked;
+      const expChk = document.getElementById("chk-exp-tab2");
+      const isSynth3d = jpKey === "0.05";
+      expChk.disabled = isSynth3d;
+      expChk.parentElement.style.opacity = isSynth3d ? "0.45" : "1.0";
+      const showExp2 = expChk.checked && !isSynth3d;
       const E = DATA.exp_matsumoto2024;
 
       // Left canvas: full (H, T) T_N vs T_BKT dome OR 2D rho_s(T) OR direct 3D winding crossing
       const c1 = setupCanvas("cv-sse-left");
       if (leftMode === "dome") {
-        const show3d = jpKey === "0.05";
-        document.getElementById("title-sse-left").textContent = `Full (H, T) phase diagram: q2D SSE QMC T_N(H) (${JP.label}), 2D T_BKT & YbCl₃ experiment`;
+        const show3d = isSynth3d;
+        document.getElementById("title-sse-left").textContent = show3d
+          ? "Synthetic 3D QMC ↔ 2D-worm-RPA benchmark (J_⊥/J = 0.05, not YbCl₃; YbCl₃ exp. hidden)"
+          : `Full (H, T) phase diagram: q2D SSE QMC T_N(H) (${JP.label}), 2D T_BKT & YbCl₃ experiment`;
         document.getElementById("desc-sse-left").innerHTML = show3d
-          ? "At <code>J_⊥/J = 0.05</code>, the 2D Directed-Loop worm susceptibility + interlayer RPA curve <code>α_RPA z_⊥ J_⊥ χ_⊥²ᴰ(T_N) = 1</code> (amber squares, <code>α_RPA = 0.80</code>) is tested directly against full 3D AA-stacked honeycomb SSE QMC winding crossings on <code>4³×2 = 128</code> vs <code>6³×2 = 432</code> spins (violet circles): both capture the field-induced <code>T_N</code> enhancement around <code>1.8 T</code> and the upward 3D shift <code>g_a μ_B ΔH_s = 2 J_⊥ ≈ +0.20 T</code>."
+          ? "<b>Methodological cross-check (not YbCl₃ parameters)</b>: in real YbCl₃ (<code>J_⊥/J ~ 10⁻⁵–10⁻⁴</code>), <code>ξ_xy(T_N) ~ 100</code> lattice spacings exceeds tractable 3D QMC boxes. At synthetic <code>J_⊥/J = 0.05</code> (YbCl₃ experimental points hidden), direct 3D AA-stacked honeycomb SSE QMC winding crossings on <code>4³×2 = 128</code> vs <code>6³×2 = 432</code> spins (violet circles) validate 2D-worm-RPA <code>α_RPA z_⊥ J_⊥ χ_⊥²ᴰ(T_N) = 1</code> (amber squares, <code>α_RPA = 0.80</code>) within <code>1–2%</code> across <code>0–6.4 T</code>."
           : "Parameter-free Directed-Loop SSE QMC (amber <code>T_N(H)</code> with finite <code>T_N(0) ≈ 0.63 K</code> vs strict-2D teal <code>T_BKT(0) = 0</code>) quantitatively reproduces the experimental YbCl₃ <code>C/T</code> (<code>○</code>), <code>dM/dT</code> (<code>△</code>), and <code>dM/dH</code> (<code>□</code>) phase boundary across <code>0–5.93 T</code> [reproduced from Matsumoto <i>et al.</i>, <i>Nat. Phys.</i> <b>20</b>, 1131 (2024)]. Near <code>H_s</code>, Matsumoto <i>et al.</i> Eq. (3) dilute Bose <code>T_BEC</code> (coral solid) fits the QCP slope, whereas mean-field HFP (coral dashed) is ~1.9× lower due to lacking 2D quasi-condensate screening.";
         document.getElementById("leg-sse-left").innerHTML = `
           <span><i class="sw" style="background:#fbbf24"></i>q2D SSE QMC T_N(H)</span>
