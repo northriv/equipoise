@@ -1035,6 +1035,69 @@ class FiniteTDynamicsResult:
 # ============================================================================
 
 
+def _broadened_kms_residual(
+    wightman_qt: np.ndarray,  # (n_T, n_c, n_q, n_st) greater correlator C(q, t >= 0; T)
+    temperatures_K: np.ndarray,
+    times_meV_inv: np.ndarray,
+    omegas_meV: np.ndarray,
+    q_vectors: np.ndarray,
+    eta_meV: float,
+) -> float:
+    """
+    Detailed balance tested on the RAW (unclipped) spectra, not on a quantity built to satisfy it.
+
+    With the Gaussian time window `exp(-(eta t)^2 / 2)` the spectrum is the exact one convolved with a
+    Gaussian of width `eta`, and KMS `S(-q, -w) = exp(-beta w) S(q, w)` becomes, exactly,
+        `S_eta(-q, -(v + d)) = exp(-beta v) S_eta(q, v - d)`,   `d = beta eta^2 / 2`.
+    Both sides are evaluated directly from `C(q, t)` at the shifted frequencies (no interpolation) for
+    `v >= 0`, so the factor never amplifies. Returns `max |lhs - rhs| / max_w |S(q, w)|` over all `T` and
+    components and every `q` whose `-q` is on the list. The residual is zero for an exact thermal correlator
+    with a window that has decayed by `t_max`; it grows with the window truncation `exp(-(eta t_max)^2 / 2)`
+    and with any error of the real-time evolution or of the thermal state.
+    """
+    n_t, n_c, n_q, n_st = wightman_qt.shape
+    partner = np.full(n_q, -1, dtype=np.int64)
+    for iq in range(n_q):
+        d_q = np.linalg.norm(q_vectors + q_vectors[iq][None, :], axis=1)
+        j = int(np.argmin(d_q))
+        if d_q[j] <= 1.0e-7:
+            partner[iq] = j
+        elif q_vectors.shape[1] == 1:
+            d_w = np.abs(((q_vectors[:, 0] + q_vectors[iq, 0] + math.pi) % (2.0 * math.pi)) - math.pi)
+            j = int(np.argmin(d_w))
+            if d_w[j] <= 1.0e-7:
+                partner[iq] = j
+    if not np.any(partner >= 0) or n_st < 2:
+        return float("nan")
+    dt = float(times_meV_inv[1] - times_meV_inv[0])
+    trap_w = np.full(n_st, 2.0 * dt, dtype=np.float64)
+    trap_w[0] = dt
+    trap_w[-1] = dt
+    w_win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2)) * trap_w
+    v = np.asarray(omegas_meV, dtype=np.float64)
+    v = v[v >= 0.0]
+    exp_grid = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))
+    worst_rel = 0.0
+    for ti, t_k in enumerate(np.asarray(temperatures_K, dtype=np.float64)):
+        beta = 1.0 / (KB_MEV_PER_K * float(t_k))
+        d_sh = 0.5 * beta * eta_meV * eta_meV
+        c_w = wightman_qt[ti] * w_win[None, None, :]
+        s_grid = np.real(np.einsum("cqs,sw->cqw", c_w, exp_grid))
+        s_lhs = np.real(np.einsum("cqs,sw->cqw", c_w, np.exp(-1j * np.outer(times_meV_inv, v + d_sh))))
+        s_rhs = np.real(np.einsum("cqs,sw->cqw", c_w, np.exp(+1j * np.outer(times_meV_inv, v - d_sh))))
+        damp = np.exp(-beta * v)
+        for iq in range(n_q):
+            jq = int(partner[iq])
+            if jq < 0:
+                continue
+            scale = float(np.max(np.abs(s_grid[:, iq, :])))
+            if scale <= 1.0e-300:
+                continue
+            diff = float(np.max(np.abs(s_lhs[:, jq, :] - damp[None, :] * s_rhs[:, iq, :])))
+            worst_rel = max(worst_rel, diff / scale)
+    return float(worst_rel)
+
+
 def _wightman_time_to_frequency_spectra(
     *,
     wightman_qt: np.ndarray,  # (n_T, n_comp, n_q, n_steps + 1): physical greater correlator C(q, t; T) = <dO_q(t) dO_q^dag(0)>_T
@@ -1132,21 +1195,11 @@ def _wightman_time_to_frequency_spectra(
                 chi_ion_c = (c_core + c_wing) / math.pi
                 chi_sum_emu[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * max(0.0, chi_ion_c) + float(vv_diag_emu_per_mol[ci])
 
-    # Detailed-balance audit accounting for instrumental Gaussian resolution sigma = eta_meV:
-    # For Gaussian-convolved physical S_eta(q, w; T), exact KMS detailed balance on the underlying spectrum
-    # implies |S_eta(q, -w) - exp(-beta*w) S_eta(-q, +w)| / max(S_eta) = O(beta * eta) at finite eta -> 0 as beta*eta -> 0!
-    # Also verify exact KMS imaginary-time / FDT anti-symmetry chi''(q, -w; T) == -chi''(-q, +w; T) (exact to 10^-15!).
-    fdt_antisym_err = 0.0
-    for iw in range(n_w):
-        jw = int(neg_w_idx[iw])
-        if abs(float(omegas_meV[jw]) + float(omegas_meV[iw])) > 1.0e-7:
-            continue
-        lhs = chi_im[:, :, :, jw]
-        rhs = -chi_im[:, :, neg_q_idx, iw]
-        denom = max(1.0e-12, float(np.max(np.abs(chi_im))))
-        fdt_antisym_err = max(fdt_antisym_err, float(np.max(np.abs(lhs - rhs))) / denom)
+    # Detailed balance on the raw spectra (the antisymmetry of chi'' = (S(q, w) - S(-q, -w)) / 2 that was
+    # reported here before holds by construction and could not fail).
+    kms_err = _broadened_kms_residual(wightman_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
 
-    return gw_sym, sqw_comp, chi_im, chi_sum_emu, fdt_antisym_err
+    return gw_sym, sqw_comp, chi_im, chi_sum_emu, kms_err
 
 
 def _wightman_tensor_time_to_frequency_spectra(
@@ -1232,16 +1285,9 @@ def _wightman_tensor_time_to_frequency_spectra(
             chi_ion_psd = np.real(_project_hermitian_3x3_psd(chi_ion_33.astype(np.complex128)))
             chi_ten_emu[ti] += CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_psd
 
-    # Exact KMS / FDT tensor antisymmetry check: chi''_{ba}(-q, -w; T) == -chi''_{ab}(q, +w; T)
-    fdt_ten_err = 0.0
-    denom = max(1.0e-12, float(np.max(np.abs(chi_im_ten))))
-    for iw in range(n_w):
-        jw = int(neg_w_idx[iw])
-        if abs(float(omegas_meV[jw]) + float(omegas_meV[iw])) > 1.0e-7:
-            continue
-        lhs = np.swapaxes(chi_im_ten[:, :, :, neg_q_idx, jw], 1, 2)
-        rhs = -chi_im_ten[:, :, :, :, iw]
-        fdt_ten_err = max(fdt_ten_err, float(np.max(np.abs(lhs - rhs))) / denom)
+    # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
+    diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
+    fdt_ten_err = _broadened_kms_residual(diag_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
 
     return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err
 

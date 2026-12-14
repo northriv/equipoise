@@ -739,10 +739,18 @@ class KitaevMagneticHoneycomb:
 
     def zero_field_majorana_ground_energy(self) -> float:
         """
-        Computes the exact zero-field (`h = 0`) ground-state energy in the vortex-free `W_p = +1`
-        sector via Kitaev's free-Majorana reduction (minimizing over non-contractible `Z_2` loop
-        holonomies when `bc_x` or `bc_y` is periodic).
+        Computes the exact zero-field (`h = 0`) ground-state energy via Kitaev's free-Majorana reduction.
+
+        - Torus: delegated to `KitaevHoneycombModel.physical_ground_state_energy` (fermion-parity
+          projection in every gauge sector; the unprojected flux-free minimum is wrong on, e.g., 2 x 2).
+        - Open or cylinder boundaries: unpaired boundary gauge Majoranas make both parities physical, so the
+          flux-free sector minimized over the holonomy of each periodic direction is used without projection.
         """
+        if self.bc_x == "periodic" and self.bc_y == "periodic":
+            from .kitaev import KitaevHoneycombModel
+
+            kh = KitaevHoneycombModel(self.l1, self.l2, jx=float(self.jx), jy=float(self.jy), jz=float(self.jz))
+            return float(kh.physical_ground_state_energy()["energy"])
         twists_x = (1, -1) if self.bc_x == "periodic" else (1,)
         twists_y = (1, -1) if self.bc_y == "periodic" else (1,)
         sgn_j = -1.0  # Flipping all link signs if J < 0 preserves W_p = (-1)^6 = +1

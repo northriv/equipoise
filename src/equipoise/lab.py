@@ -4055,6 +4055,12 @@ def _run_experiment_impl(
                 "energy_variance": 0.0,
                 "min_positive_majorana_energy": float(np.min(pos)),
                 "mean_flux": 1.0,
+                "sectors_searched": "flux_free_single_gauge",
+                "parity_projected": False,
+                "free_majorana_caveat": (
+                    "Flux-free gauge without fermion-parity projection; the physical ground state can lie higher by up to "
+                    "2 * min_positive_majorana_energy (and has not been checked against ED on this lattice)."
+                ),
                 "elapsed_s": time.perf_counter() - t0,
             }
         elif isinstance(native, FrustratedSpin2DModel) and native.u1_sz_conserved:
@@ -4069,32 +4075,59 @@ def _run_experiment_impl(
                     "numerical_eigenstate_residual_norm"
                 )
         elif isinstance(native, JKGammaJ3Honeycomb):
-            e0 = native.zero_field_majorana_ground_energy()
+            gs_m = native.zero_field_majorana_ground_state()
+            e0 = float(gs_m["energy"])
             obs = {
                 "energy": e0,
                 "energy_per_spin": e0 / p,
                 "energy_variance": 0.0,
-                "mean_flux": 1.0,
+                "mean_flux": float(gs_m["mean_flux"]),
+                "flux_sector": str(gs_m["sector"]),
+                "sectors_searched": str(gs_m["sectors_searched"]),
+                "parity_projected": bool(gs_m["parity_projected"]),
                 "elapsed_s": time.perf_counter() - t0,
             }
             if spec.bc_x == "periodic" and spec.bc_y == "periodic":
                 kh_m = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
                 obs["chern_number"] = int(kh_m.chern_number(nk=25))
+                if gs_m["sectors_searched"] != "all_flux_and_homology":
+                    obs["free_majorana_caveat"] = (
+                        "Torus with l1 * l2 > 12: only the flux-free sector (four homology twists) was searched. "
+                        "Lieb's theorem makes this the ground state in the thermodynamic limit, not on every finite torus."
+                    )
         else:
             kh_m = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
-            best_e = min(
-                -float(np.sum(kh_m.majorana_spectrum(kh_m.uniform_flux_bonds(twist=(wx, wy)))[p // 2 :]))
-                for wx in (1, -1)
-                for wy in (1, -1)
-            )
+            torus_bc = spec.bc_x == "periodic" and spec.bc_y == "periodic"
+            if torus_bc:
+                # All flux + homology sectors (l1 * l2 <= 12) with the fermion-parity projection
+                # (sgn Pf K(u), which reduces to sgn det M(u) at kappa = 0).
+                gs_m = kh_m.physical_ground_state_energy()
+            else:
+                if abs(spec.kappa) > 1e-15:
+                    raise ValueError(
+                        "free_majorana with kappa != 0 is implemented only on the torus (bc_x = bc_y = periodic); use 'ed' or 'camps'."
+                    )
+                base_m = JKGammaJ3Honeycomb(
+                    spec.l1, spec.l2, J=0.0, K=kx, Gamma=0.0, J3=0.0, bc_x=spec.bc_x, bc_y=spec.bc_y
+                )
+                gs_m = base_m.zero_field_majorana_ground_state({"x": kx, "y": ky, "z": kz})
+            best_e = float(gs_m["energy"])
             obs = {
                 "energy": best_e,
                 "energy_per_spin": best_e / p,
                 "energy_variance": 0.0,
-                "mean_flux": 1.0,
+                "mean_flux": float(gs_m["mean_flux"]),
+                "flux_sector": str(gs_m["sector"]),
+                "sectors_searched": str(gs_m["sectors_searched"]),
+                "parity_projected": bool(gs_m["parity_projected"]),
                 "chern_number": int(kh_m.chern_number(nk=25)),
                 "elapsed_s": time.perf_counter() - t0,
             }
+            if gs_m["sectors_searched"] != "all_flux_and_homology" and torus_bc:
+                obs["free_majorana_caveat"] = (
+                    "Torus with l1 * l2 > 12: only the flux-free sector (four homology twists) was searched. "
+                    "Lieb's theorem makes this the ground state in the thermodynamic limit, not on every finite torus."
+                )
 
     elif chosen == "majorana_qmc":
         t0 = time.perf_counter()

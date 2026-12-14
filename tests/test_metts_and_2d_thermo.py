@@ -92,9 +92,15 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
             abs(float(mt.specific_heat_J_per_mol_K[1] - ex.specific_heat_J_per_mol_K[1])),
             3.5 * float(mt.specific_heat_err_J_per_mol_K[1]) + 0.15,
         )
-        self.assertFalse(math.isnan(float(mt.entropy_J_per_mol_K[0])))
-        self.assertGreater(float(mt.entropy_J_per_mol_K[1]), float(mt.entropy_J_per_mol_K[0]))
-        self.assertGreater(float(mt.entropy_J_per_mol_K[2]), float(mt.entropy_J_per_mol_K[1]))
+        # Entropy from int u dbeta: with only 15 K and 100 K above 0.6 K the quadrature error at 0.6 K exceeds
+        # R ln(3) / 4, so S(0.6 K) is NaN with a note; S(15 K), S(100 K) must agree with exact_full.
+        self.assertTrue(math.isnan(float(mt.entropy_J_per_mol_K[0])))
+        self.assertIn("too coarse", str(mt.entropy_note))
+        for i_t in (1, 2):
+            self.assertLessEqual(
+                abs(float(mt.entropy_J_per_mol_K[i_t] - ex.entropy_J_per_mol_K[i_t])),
+                3.5 * float(mt.entropy_err_J_per_mol_K[i_t]),
+            )
         self.assertLessEqual(
             abs(float(mt.chi_kubo_tensor_emu_per_mol[1, 0, 0] - ex.chi_kubo_tensor_emu_per_mol[1, 0, 0])),
             3.5 * float(mt.chi_kubo_tensor_err_emu_per_mol[1, 0, 0]) + 1.0e-3,

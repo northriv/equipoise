@@ -1095,6 +1095,8 @@ class Quasi2DMagnonBECModel:
                     float(tk), float(ht), pt["delta_eff_meV"], pt["sigma_an_meV"]
                 )
 
+        # Floating-point consistency only: both mixed derivatives use the same four Omega values, so they agree
+        # algebraically for ANY Omega(T, H). This is not a test of the physics and is not used as one.
         maxwell_res = float(np.max(np.abs(dmdt_grid - dsdh_mub_k_grid)))
         tc_dome = np.array([self.critical_temperature_K(float(ht)) for ht in h_arr], dtype=np.float64)
 

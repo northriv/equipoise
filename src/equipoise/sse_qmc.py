@@ -1934,21 +1934,24 @@ def continue_sse_dynamical_structure_factor(
 
     inv_t1: float | None = None
     inv_t1_T: float | None = None
-    if nmr_isotope is not None:
+    inv_t1_note: str | None = None
+    if nmr_isotope is not None and not bool(sse_result.sign_audit.get("is_su2_isotropic", False)):
+        # SSE in the S^z basis measures only S^{nn}(q, w) along the quantization axis. 1/T1 needs the
+        # fluctuations TRANSVERSE to the field, i.e. S^{xx} and S^{yy} as well; without SU(2) symmetry these
+        # are not determined by S^{nn}. The former fallback S_ab = S^{nn} n_a n_b with the field along n gave
+        # exactly 1/T1 = 0 for every XXZ / anisotropic model.
+        inv_t1_note = (
+            "1/T1 not computed: the model is not SU(2) isotropic, and the SSE estimator gives only the "
+            "longitudinal S^{nn}(q, w); the transverse correlations that 1/T1 requires are not measured."
+        )
+    elif nmr_isotope is not None:
         iso = get_nuclear_isotope(str(nmr_isotope))
         hf_b = list(hyperfine_bonds) if hyperfine_bonds is not None else [((0.0, 0.0, 0.0), 1.0)]
         i_zero = int(np.argmin(np.abs(w_real)))
         s_w0 = sqw_out[:, i_zero]  # `(N_q,)` bare spin structure factor `<S^z S^z>(q, w -> 0)` [meV^-1]
-        is_iso = bool(sse_result.sign_audit.get("is_su2_isotropic", False))
-        n_hat = sse_result.quantization_axis
-        if is_iso:
-            # Exact SU(2) isotropy: `S_{ab}(q, 0) = S^{zz}(q, 0) * I_3`
-            s_ten = np.einsum("q,ab->qab", s_w0, np.eye(3, dtype=np.float64))
-            f_dir = (0.0, 0.0, 1.0) if field_direction is None else field_direction
-        else:
-            # Longitudinal fluctuations along `n_hat`: `S_{ab}(q, 0) = S^{zz}(q, 0) * n_hat (x) n_hat`
-            s_ten = np.einsum("q,a,b->qab", s_w0, n_hat, n_hat)
-            f_dir = tuple(float(x) for x in n_hat) if field_direction is None else field_direction
+        # Exact SU(2) isotropy: `S_{ab}(q, 0) = S^{zz}(q, 0) * I_3`
+        s_ten = np.einsum("q,ab->qab", s_w0, np.eye(3, dtype=np.float64))
+        f_dir = (0.0, 0.0, 1.0) if field_direction is None else field_direction
         m_res = moriya_t1_form_factor_rate(
             q_vecs,
             s_ten,
@@ -1973,6 +1976,8 @@ def continue_sse_dynamical_structure_factor(
         "max_static_sum_rule_rel_error": sr_rel,
         "strictly_nonnegative_sqw": bool(np.min(sqw_out) >= -1.0e-14),
     }
+    if inv_t1_note is not None:
+        audit_d["nmr_inv_t1_note"] = inv_t1_note
     return SSEDynamicalContinuationResult(
         temperature_K=t_K,
         method_used=m_str,

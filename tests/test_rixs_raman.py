@@ -138,6 +138,11 @@ class TestRixsAndMagneticRaman(unittest.TestCase):
             eta_broadening_meV=0.30,
         )
         self.assertTrue(bool(cmp_ram["all_consistent"]))
+        # Line shapes at EQUAL resolution (exact poles re-broadened with each method's own kernel); with the
+        # raw spectra the Lorentzian (eta = 0.30) and Jackson KPM (~0.5 meV) curves differ by 31 % in L2.
+        self.assertTrue(bool(cmp_ram["lineshape_compared"]))
+        self.assertEqual(cmp_ram["lineshape_reference"], "exact_lanczos_ed")
+        self.assertLess(float(cmp_ram["max_lineshape_rel_l2_diff"]), 1.0e-8)
 
         sp_24 = eq.SpinModelSpec(
             family="kitaev_honeycomb",

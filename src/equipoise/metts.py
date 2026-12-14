@@ -57,6 +57,7 @@ from .purification import (
     _exp_hermitian_gate,
     _ext_to_cpp_ham_dict,
     _extract_purification_hamiltonian,
+    _infinite_temperature_energy_meV,
     _krylov_exp_hermitian,
     _spec_is_time_reversal_symmetric,
     run_purification_thermodynamics,
@@ -636,6 +637,9 @@ class METTSResult:
     kubo_axes_methods: Tuple[str, str, str]
     wall_time_s: float
     backend_used: str = "python"
+    # Part of `entropy_err_J_per_mol_K` from the beta-quadrature (trapezoid minus Hermite estimate)
+    entropy_quadrature_err_J_per_mol_K: np.ndarray | None = None
+    entropy_note: str | None = None
 
     @property
     def method_used(self) -> str:
@@ -662,6 +666,7 @@ class METTSResult:
             "entropy_err_J_per_mol_K": [
                 None if math.isnan(float(x)) else float(x) for x in self.entropy_err_J_per_mol_K
             ],
+            "entropy_note": self.entropy_note,
             "chi_iso_emu_per_mol": self.chi_iso_emu_per_mol.tolist(),
             "chi_iso_err_emu_per_mol": self.chi_iso_err_emu_per_mol.tolist(),
             "chi_xx_emu_per_mol": self.chi_kubo_tensor_emu_per_mol[:, 0, 0].tolist(),
@@ -1038,34 +1043,58 @@ def run_metts_thermodynamics(
             max_s_mean[t_idx] = float(np.mean(ms_list))
             max_chi_used[t_idx] = mchi_val
 
-        # Entropy integration when temperatures span up to high T (`beta_min * E_typ <= 0.45`)
+        # Entropy `S / (N k_B) = ln d + beta u(beta) - int_0^beta u(b') db'` when the grid reaches high T
+        # (`beta_min * E_typ <= 0.45`). The integral uses cubic Hermite quadrature with the measured slope
+        # `du/dbeta = -(C / N k_B) / beta^2`; the trapezoid-minus-Hermite difference is kept as a quadrature
+        # error estimate and added to the error bar. The result is NOT clipped at zero: a negative entropy
+        # is a visible sign that the temperature grid is too coarse.
         s_mol = np.full(n_t, np.nan, dtype=np.float64)
         s_err = np.full(n_t, np.nan, dtype=np.float64)
+        s_quad = np.full(n_t, np.nan, dtype=np.float64)
+        entropy_note: str | None = None
         if n_t >= 2:
             betas_all = 1.0 / (KB_MEV_PER_K * temps)
             ord_b = np.argsort(betas_all)
             b_sorted = betas_all[ord_b]
             u_sorted = u_site[ord_b]
             u_se_sorted = u_err[ord_b]
+            du_sorted = -(c_mol[ord_b] / R_GAS_J_PER_MOL_K) / b_sorted**2  # du/dbeta per site
             if b_sorted[0] * ext0.energy_scale_typical_meV <= 0.45:
-                u_inf = float(ext0.const_shift_meV) / float(n_sites)
+                u_inf = _infinite_temperature_energy_meV(ext0) / float(n_sites)
                 int_u = np.zeros(n_t, dtype=np.float64)
                 int_var = np.zeros(n_t, dtype=np.float64)
-                int_u[0] = 0.5 * b_sorted[0] * (u_inf + u_sorted[0])
-                int_var[0] = (0.5 * b_sorted[0] * u_se_sorted[0]) ** 2
+                quad_err = np.zeros(n_t, dtype=np.float64)
+                # [0, beta_0]: quadratic through u(0) = u_inf, u(beta_0) and u'(beta_0) (exact for quadratics)
+                b0 = float(b_sorted[0])
+                c2 = (du_sorted[0] * b0 - (u_sorted[0] - u_inf)) / b0**2
+                c1 = du_sorted[0] - 2.0 * c2 * b0
+                int_u[0] = u_inf * b0 + 0.5 * c1 * b0**2 + c2 * b0**3 / 3.0
+                quad_err[0] = abs(int_u[0] - 0.5 * b0 * (u_inf + u_sorted[0]))
+                int_var[0] = (0.5 * b0 * u_se_sorted[0]) ** 2
                 for k_i in range(1, n_t):
                     db_k = b_sorted[k_i] - b_sorted[k_i - 1]
-                    int_u[k_i] = int_u[k_i - 1] + 0.5 * db_k * (u_sorted[k_i - 1] + u_sorted[k_i])
+                    seg_trap = 0.5 * db_k * (u_sorted[k_i - 1] + u_sorted[k_i])
+                    seg_herm = seg_trap + (db_k**2 / 12.0) * (du_sorted[k_i - 1] - du_sorted[k_i])
+                    int_u[k_i] = int_u[k_i - 1] + seg_herm
+                    quad_err[k_i] = quad_err[k_i - 1] + abs(seg_herm - seg_trap)
                     int_var[k_i] = int_var[k_i - 1] + (0.5 * db_k) ** 2 * (
                         u_se_sorted[k_i - 1] ** 2 + u_se_sorted[k_i] ** 2
                     )
-                s_sorted = R_GAS_J_PER_MOL_K * np.maximum(
-                    0.0, math.log(float(d)) - int_u + b_sorted * u_sorted
-                )
-                se_sorted = R_GAS_J_PER_MOL_K * np.sqrt(int_var + (b_sorted * u_se_sorted) ** 2)
+                s_sorted = R_GAS_J_PER_MOL_K * (math.log(float(d)) - int_u + b_sorted * u_sorted)
+                se_sorted = R_GAS_J_PER_MOL_K * np.sqrt(int_var + (b_sorted * u_se_sorted) ** 2 + quad_err**2)
+                # A quadrature error above a quarter of the full range R ln d leaves the entropy undetermined.
+                too_coarse = quad_err > 0.25 * math.log(float(d))
+                if np.any(too_coarse):
+                    s_sorted = np.where(too_coarse, np.nan, s_sorted)
+                    t_bad = sorted(float(1.0 / (KB_MEV_PER_K * b)) for b in b_sorted[too_coarse])
+                    entropy_note = (
+                        f"entropy set to NaN at T = {', '.join(f'{t:.4g}' for t in t_bad)} K: the beta grid is too coarse "
+                        "(quadrature error > R ln(d) / 4); add temperatures between these and the next higher one."
+                    )
                 inv_b = np.argsort(ord_b)
                 s_mol = s_sorted[inv_b]
                 s_err = se_sorted[inv_b]
+                s_quad = (R_GAS_J_PER_MOL_K * quad_err)[inv_b]
 
         elapsed = time.perf_counter() - t0
         res = METTSResult(
@@ -1095,6 +1124,8 @@ def run_metts_thermodynamics(
             kubo_axes_methods=(axes_methods[0], axes_methods[1], axes_methods[2]),
             wall_time_s=elapsed,
             backend_used=backend_str,
+            entropy_quadrature_err_J_per_mol_K=s_quad,
+            entropy_note=entropy_note,
         )
         if is_top:
             run_node.publish_python_finite_temperature(

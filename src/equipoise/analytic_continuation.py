@@ -677,6 +677,51 @@ def _build_default_model(
     return (float(target_m0) / z) * raw
 
 
+def _matsubara_sigma_vector(gv: np.ndarray, sigma_err: Any, n_iw: int) -> np.ndarray:
+    """`(2 n_iw,)` error vector `[sigma(Re G_n); sigma(Im G_n)]` used by MaxEnt."""
+    if sigma_err is None:
+        # Default precision floor for deterministic Matsubara inputs (ED, DMFT, FLEX)
+        s_val = max(1.0e-9, 1.5e-6 * float(np.max(np.abs(gv))))
+        return np.full(2 * n_iw, s_val, dtype=np.float64)
+    if isinstance(sigma_err, (float, int, np.floating, np.integer)):
+        return np.full(2 * n_iw, max(1.0e-10, float(sigma_err)), dtype=np.float64)
+    se_arr = np.asarray(sigma_err, dtype=np.float64).reshape(-1)
+    if se_arr.size == n_iw:
+        return np.maximum(1.0e-10, np.concatenate([se_arr, se_arr]))
+    if se_arr.size == 2 * n_iw:
+        return np.maximum(1.0e-10, se_arr)
+    raise ValueError(f"sigma_err length must be 1, {n_iw}, or {2 * n_iw} (got {se_arr.size}).")
+
+
+def _first_moment_from_matsubara_tail(
+    wn: np.ndarray, re_g: np.ndarray, se_re: np.ndarray, m0: float, w_abs_max: float
+) -> float:
+    """
+    `<w> = m1 / m0` from a `1 / sigma^2`-weighted least-squares fit of `Re G(i w_n) = -m1 / w_n^2 + m3 / w_n^4`
+    over the asymptotic tail (`w_n >= 2 max|w|`, at least 4 points). Returns 0.0 when `|m1|` is not
+    resolved above twice its fit error, so noise cannot shift the default model.
+    """
+    mask = wn >= 2.0 * w_abs_max
+    if int(np.sum(mask)) < 4:
+        mask = np.zeros(wn.size, dtype=bool)
+        mask[-max(4, wn.size // 3) :] = True
+    if int(np.sum(mask)) < 3:
+        return 0.0
+    w_t = wn[mask]
+    sig = np.maximum(1.0e-30, se_re[mask])
+    design = np.column_stack([-1.0 / w_t**2, 1.0 / w_t**4]) / sig[:, None]
+    rhs = re_g[mask] / sig
+    coef, *_ = np.linalg.lstsq(design, rhs, rcond=None)
+    try:
+        cov = np.linalg.inv(design.T @ design)
+    except np.linalg.LinAlgError:
+        return 0.0
+    m1, s_m1 = float(coef[0]), float(math.sqrt(max(0.0, cov[0, 0])))
+    if not math.isfinite(m1) or abs(m1) < 2.0 * s_m1:
+        return 0.0
+    return m1 / max(1.0e-12, m0)
+
+
 def continue_maxent(
     matsubara_omegas_meV: Sequence[float] | np.ndarray,
     matsubara_data: Sequence[complex] | np.ndarray,
@@ -718,8 +763,11 @@ def continue_maxent(
         if np.any(wn <= 0.0):
             raise ValueError("Fermionic MaxEnt requires positive Matsubara frequencies omega_n > 0.")
         m0 = 1.0 if norm_m0 is None else float(norm_m0)
-        # First moment estimate `<w> ~ -wn_max^2 Re G(i*wn_max) / m0`
-        c_est = float(-((wn[-1] ** 2) * np.real(gv[-1])) / max(1.0e-12, m0))
+        # Default-model centre = first moment `<w> = m1 / m0`, from a weighted fit of the tail
+        # `Re G(i w_n) = -m1 / w_n^2 + m3 / w_n^4`. The former one-point estimate `-w_N^2 Re G(i w_N)` multiplied
+        # the noise by `w_N^2` (x 2.7e5 for 32 frequencies at 25 K) and pinned the centre to the window edge.
+        se_re = _matsubara_sigma_vector(gv, sigma_err, n_iw)[:n_iw]
+        c_est = _first_moment_from_matsubara_tail(wn, np.real(gv), se_re, m0, float(np.max(np.abs(w_real))))
         c_est = max(float(w_real[0]) * 0.5, min(float(w_real[-1]) * 0.5, c_est))
     else:
         if np.any(wn < -1.0e-15):
@@ -733,21 +781,7 @@ def continue_maxent(
         c_est = 0.0
     m0 = max(1.0e-14, m0)
 
-    if sigma_err is None:
-        # Default precision floor for deterministic Matsubara inputs (ED, DMFT, FLEX)
-        s_val = max(1.0e-9, 1.5e-6 * float(np.max(np.abs(gv))))
-        se_vec = np.full(2 * n_iw, s_val, dtype=np.float64)
-    elif isinstance(sigma_err, (float, int, np.floating, np.integer)):
-        s_val = max(1.0e-10, float(sigma_err))
-        se_vec = np.full(2 * n_iw, s_val, dtype=np.float64)
-    else:
-        se_arr = np.asarray(sigma_err, dtype=np.float64).reshape(-1)
-        if se_arr.size == n_iw:
-            se_vec = np.maximum(1.0e-10, np.concatenate([se_arr, se_arr]))
-        elif se_arr.size == 2 * n_iw:
-            se_vec = np.maximum(1.0e-10, se_arr)
-        else:
-            raise ValueError(f"sigma_err length must be 1, {n_iw}, or {2 * n_iw} (got {se_arr.size}).")
+    se_vec = _matsubara_sigma_vector(gv, sigma_err, n_iw)
 
     if isinstance(default_model, np.ndarray):
         d_mod = np.maximum(1.0e-16, np.asarray(default_model, dtype=np.float64).reshape(n_w))
@@ -795,7 +829,10 @@ def continue_maxent(
     b_vt_y = b_mat @ (v_k.T @ y_white)  # `U_basis^T @ K_white^T @ y_white`
 
     # Also enforce sum-rule penalty `(sum dw * a - m0)^2 / sigma_m0^2` inside whitened data when requested
-    w_sum_sigma = max(1.0e-7 * m0, 1.0e-4 * float(np.min(se_vec)))
+    # Sum-rule penalty width: 10x tighter than the most precise data point. A width of 1e-4 x sigma made the
+    # Newton system so stiff (ratio 1e8) that noisy inputs stalled at chi^2/dof ~ 150 with no warning; the
+    # exact normalization is restored by rescaling `a_sol` below.
+    w_sum_sigma = max(1.0e-7 * m0, 1.0e-1 * float(np.min(se_vec)))
     u_one = np.sum(u_basis * dw[:, None], axis=0)  # `U_basis^T @ dw` ( unused directly; we evaluate `sum(dw * a)` )
     _ = u_one
 
@@ -998,6 +1035,11 @@ def continue_maxent(
         "sum_rule_rel_error": abs(m0_meas - m0) / m0,
         "warnings": [],
     }
+    chi2_dof_sel = chi2_sel / float(max(1, 2 * n_iw))
+    if sigma_err is not None and not (chi2_dof_sel <= 3.0):
+        audit["warnings"].append(
+            f"MaxEnt solution does not fit the data within the stated errors (chi^2/dof = {chi2_dof_sel:.3g} > 3)."
+        )
 
     return AnalyticContinuationResult(
         method_used="maxent",

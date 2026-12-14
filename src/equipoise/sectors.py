@@ -4324,17 +4324,24 @@ def compare_kitaev_flux_sectors_with_majorana_reference(
     sec1 = decomp.sectors[q1_idx]
     ew1, ev1 = np.linalg.eigh(sec1.build_dense_h_meV())
 
-    # Match the exact lowest-energy homology twist `(wx, wy)` inside the vortex-free `W_p = +1` sector
-    psi0_sec = ev0[:, 0]
-    best_tw = (1, 1)
-    best_diff = float("inf")
+    # Pick the homology twist `(wx, wy)` from the Majorana side alone: the lowest BCS energy among the
+    # vortex-free twists whose BCS vacuum has the physical fermion parity. The spin-space sector ground
+    # energy `e0_val` is NOT used for the choice; it is compared afterwards (`twist_energy_abs_err`).
+    best_tw: Tuple[int, int] | None = None
+    best_e_tw = float("inf")
     for wx in (1, -1):
         for wy in (1, -1):
-            ev_m = maj.majorana_spectrum(maj.uniform_flux_bonds(twist=(wx, wy)))
+            u_tw = maj.uniform_flux_bonds(twist=(wx, wy))
+            if maj._sector_parity_sign(u_tw) < 0.0:
+                continue  # the BCS vacuum of this twist is projected out
+            ev_m = maj.majorana_spectrum(u_tw)
             e_tw = -float(np.sum(ev_m[maj.P // 2 :]))
-            if abs(e_tw - e0_val) < best_diff:
-                best_diff = abs(e_tw - e0_val)
+            if e_tw < best_e_tw - 1e-12:
+                best_e_tw = e_tw
                 best_tw = (wx, wy)
+    if best_tw is None:
+        raise ValueError("no vortex-free homology twist has a physical BCS vacuum on this torus")
+    twist_energy_abs_err = abs(best_e_tw - e0_val)
     s_aa_maj, s_ab_maj, _ = maj.dynamical_spin_correlations(t_grid, bond_type=bond_type, twist=best_tw)
 
     # Average over any exact degenerate ground states inside `sec0` (or single non-degenerate twist eigenstate)
@@ -4364,5 +4371,7 @@ def compare_kitaev_flux_sectors_with_majorana_reference(
         "thermo_entropy_max_abs_err": thermo_entropy_err,
         "realtime_s_aa_max_abs_err": float(np.max(np.abs(s_aa_sec - s_aa_maj))),
         "realtime_s_ab_max_abs_err": float(np.max(np.abs(s_ab_sec - s_ab_maj))),
+        "majorana_twist": best_tw,
+        "twist_energy_abs_err": float(twist_energy_abs_err),
         "two_vison_gap_sector_meV": float(ew1[0] - e0_val),
     }

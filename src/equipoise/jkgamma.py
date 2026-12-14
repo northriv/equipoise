@@ -722,16 +722,29 @@ class JKGammaJ3Honeycomb:
             return [], [], []
         return build_stabilizer_disentangler(self.plaquette_pauli_table())
 
-    def zero_field_majorana_ground_energy(self) -> float:
+    def zero_field_majorana_ground_state(self, k_by_channel: Dict[str, float] | None = None) -> Dict[str, object]:
         """
-        Exact free-Majorana ground-state energy at `J = Gamma = J3 = B = 0`:
-            `H_K = (K / 4) sum_{<ij>_gamma} sigma_i^gamma sigma_j^gamma`.
+        Exact free-Majorana ground state of `H_K = sum_{<ij>_gamma} (K_gamma / 4) sigma_i^gamma sigma_j^gamma`
+        (`J = Gamma = J3 = B = 0`; `k_by_channel` defaults to `K` on every bond).
+
+        - Torus (`bc_x = bc_y = periodic`): delegated to `KitaevHoneycombModel.physical_ground_state_energy`,
+          which applies the fermion-parity projection in every gauge sector. Without it the 2 x 2 torus
+          comes out 0.0143 |K| per spin too high and the 3 x 3 anisotropic torus falls below the exact
+          ground state.
+        - Open or cylinder boundaries: the boundary sites carry unpaired gauge Majoranas, so both fermion
+          parities are physical and no projection is needed; minimum over the flux-free sector and the
+          holonomy of each periodic direction.
         """
         if abs(self.J) > 1e-15 or abs(self.Gamma) > 1e-15 or abs(self.J3) > 1e-15 or np.linalg.norm(self.B_field) > 1e-15:
             raise ValueError("Exact free-Majorana solution holds only at J = Gamma = J3 = B = 0")
+        k_ch = {"x": self.K, "y": self.K, "z": self.K} if k_by_channel is None else {c: float(k_by_channel[c]) for c in "xyz"}
+        if self.bc_x == "periodic" and self.bc_y == "periodic":
+            from .kitaev import KitaevHoneycombModel
+
+            kh = KitaevHoneycombModel(self.l1, self.l2, jx=-0.25 * k_ch["x"], jy=-0.25 * k_ch["y"], jz=-0.25 * k_ch["z"])
+            return dict(kh.physical_ground_state_energy())
         twists_x = (1, -1) if self.bc_x == "periodic" else (1,)
         twists_y = (1, -1) if self.bc_y == "periodic" else (1,)
-        j_pauli = -0.25 * self.K
         best_e = float("inf")
         for wx in twists_x:
             for wy in twists_y:
@@ -745,13 +758,29 @@ class JKGammaJ3Honeycomb:
                             u_e *= float(wx)
                         if self.bc_y == "periodic" and ch == "y" and r2_a == self.l2 - 1:
                             u_e *= float(wy)
-                        val = j_pauli * u_e
+                        val = -0.25 * k_ch[ch] * u_e
                         k_mat[a, b] += val
                         k_mat[b, a] -= val
                     ev = np.linalg.eigvalsh(1j * k_mat)
                     e0 = -float(np.sum(ev[self.P // 2 :]))
                     best_e = min(best_e, e0)
-        return best_e
+        return {
+            "energy": best_e,
+            "energy_per_spin": best_e / float(self.P),
+            "mean_flux": 1.0,
+            "sector": "flux_free_open_boundary",
+            "sectors_searched": "flux_free_homology_only",
+            "parity_projected": False,
+            "parity_projection_needed": False,
+        }
+
+    def zero_field_majorana_ground_energy(self) -> float:
+        """
+        Exact free-Majorana ground-state energy at `J = Gamma = J3 = B = 0`:
+            `H_K = (K / 4) sum_{<ij>_gamma} sigma_i^gamma sigma_j^gamma`,
+        parity-projected on the torus (see `zero_field_majorana_ground_state`).
+        """
+        return float(self.zero_field_majorana_ground_state()["energy"])
 
     def _lanczos_lowest_state(
         self,

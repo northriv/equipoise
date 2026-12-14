@@ -185,6 +185,8 @@ class TestSectorsAndCEFMultiplets(unittest.TestCase):
             self.assertLess(cmp_res["thermo_entropy_max_abs_err"], 1.0e-13)
             self.assertLess(cmp_res["realtime_s_aa_max_abs_err"], 1.0e-12)
             self.assertLess(cmp_res["realtime_s_ab_max_abs_err"], 1.0e-12)
+            # The twist is chosen from the Majorana side only; its energy must then agree with sector ED.
+            self.assertLess(cmp_res["twist_energy_abs_err"], 1.0e-10)
 
     def test_single_ion_multilevel_cef_lehmann_and_zero_chi_vv_double_counting(self) -> None:
         ion_yb = eq.solve_single_ion(

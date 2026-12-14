@@ -120,6 +120,10 @@ class MagneticRamanResult:
     eta_broadening_meV: float
     audit: Dict[str, Any] = field(default_factory=dict)
     elapsed_s: float = 0.0
+    # Unbroadened data kept so `compare_raman_solvers` can compare line shapes at EQUAL resolution:
+    lehmann_poles_meV: np.ndarray | None = None  # exact_lanczos_ed: excitation energies E_n - E_0
+    lehmann_weights: np.ndarray | None = None  # |<n|R|0>|^2 for those poles
+    chebyshev_moments: np.ndarray | None = None  # camps_chebyshev: KPM moments in x = (w - b) / a
 
     @property
     def intensity_per_site(self) -> np.ndarray:
@@ -1470,6 +1474,8 @@ def compute_magnetic_raman(
                 eta_broadening_meV=eta,
                 audit={"gs_degeneracy": gs_deg, "positivity_min_value": float(np.min(i_spec))},
                 elapsed_s=time.perf_counter() - t0,
+                lehmann_poles_meV=pm.copy(),
+                lehmann_weights=wm.copy(),
             )
 
         if meth == "camps_chebyshev":
@@ -1553,6 +1559,7 @@ def compute_magnetic_raman(
                     "gs_num_clifford_gates": ng,
                 },
                 elapsed_s=time.perf_counter() - t0,
+                chebyshev_moments=moms.copy(),
             )
 
     raise ValueError(
@@ -1660,12 +1667,49 @@ def compare_raman_solvers(
     srs = [results[k].inelastic_static_sum_rule for k in keys]
     max_de0 = float(max(e0s) - min(e0s)) if len(keys) >= 2 else 0.0
     max_dsr = float(max(srs) - min(srs)) / max(1.0e-12, float(np.mean(srs))) if len(keys) >= 2 else 0.0
+
+    # Line shapes: the exact Lehmann poles are re-broadened with EACH other method's own kernel (Jackson
+    # KPM kernel for camps_chebyshev, Lorentzian of its eta otherwise), so the comparison measures solver
+    # error, not the difference between broadening choices.
+    lineshape: Dict[str, float] = {}
+    ref_key = next((k for k in keys if results[k].lehmann_poles_meV is not None), None)
+    if ref_key is not None:
+        ref = results[ref_key]
+        pm_ref = np.asarray(ref.lehmann_poles_meV, dtype=np.float64)
+        wm_ref = np.asarray(ref.lehmann_weights, dtype=np.float64)
+        w_grid_c = np.asarray(ref.omegas_meV, dtype=np.float64)
+        for k in keys:
+            if k == ref_key:
+                continue
+            r_k = results[k]
+            if r_k.chebyshev_moments is not None:
+                a_k = float(r_k.audit["chebyshev_a_scale_meV"])
+                b_k = float(r_k.audit["chebyshev_b_shift_meV"])
+                n_m = int(np.asarray(r_k.chebyshev_moments).size)
+                x_p = np.clip((pm_ref - b_k) / a_k, -1.0, 1.0)
+                mu_ref = np.array([np.sum(wm_ref * np.cos(n * np.arccos(x_p))) for n in range(n_m)])
+                i_ref, _ = _reconstruct_scalar_chebyshev(mu_ref, w_grid_c, a_k, b_k)
+            else:
+                eta_k = float(r_k.eta_broadening_meV)
+                i_ref = np.sum(
+                    wm_ref[None, :] * (eta_k / math.pi) / (((w_grid_c[:, None] - pm_ref[None, :]) ** 2) + eta_k * eta_k),
+                    axis=1,
+                ) if pm_ref.size else np.zeros_like(w_grid_c)
+            den = float(np.linalg.norm(i_ref))
+            num = float(np.linalg.norm(np.asarray(r_k.raman_intensity_per_meV) - i_ref))
+            lineshape[k] = num / den if den > 1.0e-14 else (0.0 if num <= 1.0e-14 else float("inf"))
+    max_dls = max(lineshape.values()) if lineshape else float("nan")
+    ls_ok = (not lineshape) or bool(max_dls <= 5.0e-2)
     return {
         "methods": keys,
         "results": results,
         "max_ground_energy_per_site_diff_meV": max_de0,
         "max_inelastic_sum_rule_rel_diff": max_dsr,
-        "all_consistent": bool(max_de0 <= 5.0e-3 and max_dsr <= 5.0e-2),
+        "lineshape_reference": ref_key,
+        "lineshape_rel_l2_diff_vs_reference": lineshape,
+        "max_lineshape_rel_l2_diff": max_dls,
+        "lineshape_compared": bool(lineshape),
+        "all_consistent": bool(max_de0 <= 5.0e-3 and max_dsr <= 5.0e-2 and ls_ok),
     }
 
 

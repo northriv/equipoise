@@ -335,6 +335,25 @@ class _ExtractedPhysicalHamiltonian:
     physical_frame: UnitaryFrame | None
 
 
+def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:
+    """
+    `Tr(H) / d^N` [meV] of the extracted Hamiltonian, summed term by term (the `beta -> 0` limit of `<H>`).
+    `const_shift_meV` alone is not this: traceful one-site terms such as `D (S^z)^2` contribute too.
+    """
+    d = float(ext.local_space.dim)
+    tot = float(ext.const_shift_meV)
+    for op in ext.onsite_ops_meV.values():
+        tot += float(np.real(np.trace(op))) / d
+    for op in ext.two_site_ops_meV.values():
+        tot += float(np.real(np.trace(op))) / (d * d)
+    for _supp, ops in ext.multi_site_flights_meV:
+        prod = 1.0 + 0.0j
+        for op in ops:
+            prod *= np.trace(op) / d
+        tot += float(np.real(prod))
+    return tot
+
+
 def _build_general_fsa_mpo(
     space: LocalHilbertSpace,
     num_sites: int,

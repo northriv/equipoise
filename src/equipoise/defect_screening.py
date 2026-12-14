@@ -130,8 +130,8 @@ def _build_point_group_table(name: str) -> PointGroupTable:
 
     elif k_low == "c3":
         elems = [np.eye(3), c3_z, c3_z @ c3_z]
-        # Real-pair E = E_+ + E_- (2D real representation) + 1D complex E+, E-
-        w = cmath.exp(2.0j * math.pi / 3.0) if False else complex(-0.5, 0.5 * math.sqrt(3.0))
+        # "E" is the real pair E_+ (+) E_- of complex-conjugate 1D irreps (character norm 2, not 1);
+        # `_decompose_character` divides by each entry's norm, so a real pair is counted once.
         chars = {
             "A": [1.0, 1.0, 1.0],
             "E": [2.0, -1.0, -1.0],
@@ -142,20 +142,26 @@ def _build_point_group_table(name: str) -> PointGroupTable:
         # D3d = C3v x C_i (|G| = 12)
         c3v_t = _build_point_group_table("C3v")
         elems = list(c3v_t.elements_o3) + [inv3 @ g for g in c3v_t.elements_o3]
+        # The C3v sigma_v become sigma_d, and i * sigma_d = C2'. An odd irrep built from C3v A1 has
+        # chi(sigma_d) = +1, chi(C2') = -1: that is Mulliken A2u (z), so the A labels swap on the odd side.
+        odd_name = {"A1": "A2", "A2": "A1", "E": "E"}
         chars = {}
         for base_ir, c_vec in c3v_t.irreps.items():
             chars[f"{base_ir}g"] = list(c_vec) + list(c_vec)
-            chars[f"{base_ir}u"] = list(c_vec) + [-x for x in c_vec]
+            chars[f"{odd_name[base_ir]}u"] = list(c_vec) + [-x for x in c_vec]
         canon = "D3d"
 
     elif k_low == "d3h":
         # D3h = C3v x C_s(sigma_h) (|G| = 12): V_B^- in hBN!
         c3v_t = _build_point_group_table("C3v")
         elems = list(c3v_t.elements_o3) + [sig_xy @ g for g in c3v_t.elements_o3]
+        # sigma_h * sigma_v = C2'. An odd irrep built from C3v A1 has chi(sigma_v) = +1, chi(C2') = -1:
+        # that is Mulliken A2" (z), so the A labels swap on the double-primed side.
+        odd_name = {"A1": "A2", "A2": "A1", "E": "E"}
         chars = {}
         for base_ir, c_vec in c3v_t.irreps.items():
             chars[f"{base_ir}'"] = list(c_vec) + list(c_vec)
-            chars[f'{base_ir}"'] = list(c_vec) + [-x for x in c_vec]
+            chars[f'{odd_name[base_ir]}"'] = list(c_vec) + [-x for x in c_vec]
         canon = "D3h"
 
     elif k_low == "c2v":
@@ -380,14 +386,26 @@ def _match_irrep_key(pg: PointGroupTable, irrep: str) -> str:
 
 
 def _decompose_character(pg: PointGroupTable, chi: np.ndarray) -> Dict[str, int]:
-    """Decomposes a character vector `chi` into irreps of `pg` via exact group-orthogonality inner products."""
+    """
+    Decomposes a character vector `chi` into the entries of `pg.irreps` by group orthogonality,
+    `m_i = <chi_i, chi> / <chi_i, chi_i>`. The norm `<chi_i, chi_i>` is 1 for an irrep and 2 for a real pair
+    of complex-conjugate 1D irreps (the `E` of `C3`). The result is checked by reconstruction:
+    `sum_i m_i chi_i` must equal `chi`, otherwise `ValueError` (e.g. a double-group character).
+    """
     n_g = float(len(pg.elements_o3))
+    chi_arr = np.asarray(chi, dtype=np.complex128)
     out: Dict[str, int] = {}
+    recon = np.zeros_like(chi_arr)
     for ir_name, ir_chi in pg.irreps.items():
-        mult_c = np.sum(np.conj(ir_chi) * chi) / n_g
+        ir_arr = np.asarray(ir_chi, dtype=np.complex128)
+        norm = float(np.real(np.sum(np.conj(ir_arr) * ir_arr))) / n_g
+        mult_c = np.sum(np.conj(ir_arr) * chi_arr) / n_g / norm
         mult = int(round(float(np.real(mult_c))))
         if mult > 0:
             out[ir_name] = mult
+            recon += mult * ir_arr
+    if not np.allclose(recon, chi_arr, atol=1e-8):
+        raise ValueError(f"character {np.round(chi_arr, 6)} is not a sum of the {pg.name} table entries")
     return out
 
 

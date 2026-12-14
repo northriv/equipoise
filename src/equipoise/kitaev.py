@@ -18,7 +18,7 @@ Provides:
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -1352,6 +1352,121 @@ class KitaevHoneycombModel:
             "s_aa_t": s_aa,
             "s_ab_t": s_ab,
             "loschmidt_2vison": losch,
+        }
+
+    @staticmethod
+    def _pfaffian_sign(a_mat: np.ndarray) -> float:
+        """Sign of the Pfaffian of a real skew-symmetric matrix (Parlett-Reid with pivoting); 0.0 if singular."""
+        a = np.array(a_mat, dtype=np.float64, copy=True)
+        n = a.shape[0]
+        if n % 2:
+            return 0.0
+        scale = float(np.max(np.abs(a))) if a.size else 0.0
+        sgn = 1.0
+        for k in range(0, n - 1, 2):
+            kp = k + 1 + int(np.argmax(np.abs(a[k + 1 :, k])))
+            if kp != k + 1:
+                a[[k + 1, kp], :] = a[[kp, k + 1], :]
+                a[:, [k + 1, kp]] = a[:, [kp, k + 1]]
+                sgn = -sgn
+            piv = float(a[k, k + 1])
+            if abs(piv) <= 1e-13 * max(scale, 1e-300):
+                return 0.0
+            sgn *= 1.0 if piv > 0.0 else -1.0
+            if k + 2 < n:
+                tau = a[k, k + 2 :] / piv
+                a[k + 2 :, k + 2 :] += np.outer(tau, a[k + 2 :, k + 1]) - np.outer(a[k + 2 :, k + 1], tau)
+        return sgn
+
+    def _sector_parity_sign(self, u_vec: np.ndarray, m_blk: np.ndarray | None = None) -> float:
+        """
+        Fermion parity `(-1)^F` that physical states must have in gauge sector `u`:
+        `s = s_0 * prod(u) * sgn Pf K(u)` (the projector `D_j = +1`). With the sites interleaved A, B, A, B, ...
+        `Pf K(u) = det M(u)` at `kappa = 0` (`M = K[0::2, 1::2]`), which is the form used by
+        `thermodynamics_exact_sectors`; for `kappa != 0` the Pfaffian of the full `K(u)` is used.
+        Returns 0.0 when `K(u)` is singular (a zero mode: both parities have the same energy).
+        """
+        u = np.asarray(u_vec, dtype=np.float64)
+        if self.kappa != 0.0:
+            sign_pf = self._pfaffian_sign(self.majorana_matrix(u))
+        else:
+            if m_blk is None:
+                m_blk = self.majorana_matrix(u, kappa=0.0)[0::2, 1::2]
+            sign_det, logabs = np.linalg.slogdet(m_blk)
+            sign_pf = 0.0 if (sign_det == 0.0 or not np.isfinite(logabs)) else float(sign_det)
+        if sign_pf == 0.0:
+            return 0.0
+        return self._parity_projection_base_sign() * float(np.prod(u)) * float(sign_pf)
+
+    def projected_sector_ground_energy(self, u_vec: np.ndarray) -> float:
+        """
+        Lowest PHYSICAL energy in gauge sector `u`: the Majorana BCS energy `-sum eps` if its fermion
+        parity is allowed, otherwise `-sum eps + 2 min(eps)` (one Bogoliubov quasiparticle).
+        """
+        u = np.asarray(u_vec, dtype=np.float64)
+        if self.kappa != 0.0:
+            eps = np.linalg.eigvalsh(1j * self.majorana_matrix(u))[self.P // 2 :]
+            m_blk = None
+        else:
+            m_blk = self.majorana_matrix(u, kappa=0.0)[0::2, 1::2]
+            eps = np.linalg.svd(m_blk, compute_uv=False)
+        e_bcs = -float(np.sum(eps))
+        s_par = self._sector_parity_sign(u, m_blk)
+        if s_par >= 0.0:  # BCS vacuum has (-1)^F = +1; s = 0 means a zero mode, both parities degenerate
+            return e_bcs
+        return e_bcs + 2.0 * float(np.min(eps))
+
+    def physical_ground_state_energy(self, *, all_flux_sectors: bool | None = None) -> Dict[str, Any]:
+        """
+        Exact physical ground-state energy of the Kitaev model on the `l1 x l2` torus (any `kappa`),
+        with the fermion-parity projection applied in every gauge sector.
+
+        - `all_flux_sectors=True` (default when `l1 * l2 <= 12`): minimum over all `2^{N_cell + 1}`
+          flux + homology sectors. This is exact for the model.
+        - `all_flux_sectors=False` (default for larger tori): flux-free sector with its four homology
+          twists only. Lieb's theorem makes this exact in the thermodynamic limit, but NOT on every
+          small torus: on the 3 x 3 torus with `jx = jy = 0.5, jz = 2` the ground state carries flux
+          (mean `W_p = 1/9`), so the result then reports `sectors_searched = "flux_free_homology_only"`.
+
+        Taking the minimum of the UNPROJECTED BCS energies instead can fall below the true ground state
+        (same 3 x 3 torus: -1.03496 per site against the exact -1.03385).
+        """
+        n_cell = self.l1 * self.l2
+        full = (n_cell <= 12) if all_flux_sectors is None else bool(all_flux_sectors)
+        if full and n_cell > 16:
+            raise ValueError("all_flux_sectors=True requires l1 * l2 <= 16 (2^(N_cell + 1) sectors)")
+        best_e = math.inf
+        best_u: np.ndarray | None = None
+        best_label = ""
+        n_sectors = 0
+        if full:
+            cotree = self.co_tree_bond_indices()
+            for mask in range(1 << len(cotree)):
+                u = np.ones(len(self.bonds), dtype=np.float64)
+                for k, b_idx in enumerate(cotree):
+                    if (mask >> k) & 1:
+                        u[int(b_idx)] = -1.0
+                e_s = self.projected_sector_ground_energy(u)
+                n_sectors += 1
+                if e_s < best_e - 1e-12:
+                    best_e, best_u, best_label = e_s, u, f"cotree_mask={mask}"
+        else:
+            for wx in (1, -1):
+                for wy in (1, -1):
+                    u = self.uniform_flux_bonds(twist=(wx, wy))
+                    e_s = self.projected_sector_ground_energy(u)
+                    n_sectors += 1
+                    if e_s < best_e - 1e-12:
+                        best_e, best_u, best_label = e_s, u, f"flux_free_twist=({wx:+d},{wy:+d})"
+        assert best_u is not None
+        return {
+            "energy": float(best_e),
+            "energy_per_spin": float(best_e) / float(self.P),
+            "mean_flux": float(np.mean(self.plaquette_fluxes(best_u))),
+            "sector": best_label,
+            "n_sectors_searched": int(n_sectors),
+            "sectors_searched": "all_flux_and_homology" if full else "flux_free_homology_only",
+            "parity_projected": True,
         }
 
     def thermodynamics_exact_sectors(

@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 import numpy as np
 
 from .bec_qcp import Quasi2DMagnonBECModel
+from .verification import within, worst
 from .classical_mc import exact_fisher_1d_classical_chain, run_classical_spin_mc
 from .disorder import (
     fit_stretched_exponential_recovery,
@@ -105,10 +106,12 @@ class FiniteTComparisonReport:
     energy_tolerance_meV: float
     all_consistent: bool
     elapsed_s: float
+    checked_quantities: Tuple[str, ...] = ("u",)  # quantities that entered `all_consistent`
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "kind": "finite_t_comparison",
+            "checked_quantities": list(self.checked_quantities),
             "spec": self.spec_dict,
             "temperatures_K": list(self.temperatures_K),
             "reference_solver": self.reference_solver,
@@ -208,6 +211,8 @@ def compare_finite_t_solvers(
     qmc_meas_sweeps: int = 360,
     compute_susceptibility: bool = True,
     energy_tol_meV: float = 2.5e-2,
+    cv_tol_J_mol_K: float | None = None,
+    chi_tol_emu_mol: float | None = None,
     seed: int = 42,
 ) -> FiniteTComparisonReport:
     """
@@ -607,15 +612,24 @@ def compare_finite_t_solvers(
             dc = float(np.max(np.abs(np.asarray(rec["cv_J_mol_K"], dtype=np.float64) - c_ref)))
             rec["max_abs_energy_diff_meV"] = du
             rec["max_abs_cv_diff_J_mol_K"] = dc
-            max_du = max(max_du, du)
-            max_dc = max(max_dc, dc)
+            max_du = worst(max_du, du)
+            max_dc = worst(max_dc, dc)
             if x_ref is not None and rec.get("chi_zz_emu_per_mol") is not None:
                 dx = float(np.max(np.abs(np.asarray(rec["chi_zz_emu_per_mol"], dtype=np.float64) - x_ref)))
                 rec["max_abs_chi_zz_diff_emu_mol"] = dx
-                max_dx = dx if max_dx is None else max(max_dx, dx)
+                max_dx = dx if max_dx is None else worst(max_dx, dx)
 
     eligible_cnt = sum(1 for r in runs.values() if r.get("eligible"))
-    all_ok = bool(eligible_cnt >= 2 and max_du <= float(energy_tol_meV))
+    # `u(T)` is always part of the verdict; `C(T)` and `chi_zz(T)` only when a tolerance is given
+    # (`checked_quantities` in the report says which were compared).
+    all_ok = bool(eligible_cnt >= 2 and within(max_du, float(energy_tol_meV)))
+    checked = ["u"]
+    if cv_tol_J_mol_K is not None:
+        all_ok = all_ok and within(max_dc, float(cv_tol_J_mol_K))
+        checked.append("C")
+    if chi_tol_emu_mol is not None and max_dx is not None:
+        all_ok = all_ok and within(max_dx, float(chi_tol_emu_mol))
+        checked.append("chi_zz")
     return FiniteTComparisonReport(
         spec_dict=sp.to_dict(),
         temperatures_K=temps.tolist(),
@@ -627,6 +641,7 @@ def compare_finite_t_solvers(
         energy_tolerance_meV=float(energy_tol_meV),
         all_consistent=all_ok,
         elapsed_s=time.perf_counter() - t0,
+        checked_quantities=tuple(checked),
     )
 
 
@@ -720,7 +735,7 @@ def compare_dynamical_solvers(
     else:
         w_diff = float(np.max(np.abs(res_bt.wightman_qt - res_ex.wightman_qt)))
 
-    denom_sqw = max(1.0e-15, float(np.linalg.norm(res_ex.sqw_total)))
+    denom_sqw = worst(1.0e-15, float(np.linalg.norm(res_ex.sqw_total)))
     sqw_rel = float(np.linalg.norm(res_bt.sqw_total - res_ex.sqw_total)) / denom_sqw
 
     t1_ex = np.asarray(res_ex.nmr_inv_t1_s_inv, dtype=np.float64)
@@ -761,6 +776,11 @@ class CrossCheckItem:
     passed: bool
     elapsed_s: float
     details: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # A NaN / inf discrepancy is a failed computation, never a pass.
+        if not within(self.measured_discrepancy, self.tolerance):
+            self.passed = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -825,13 +845,18 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
     sp = SpinModelSpec(family="kitaev_honeycomb", l1=3, l2=2, boundary="torus", K=-4.0)
     cmp_gs = compare_solvers(sp, solvers=["ed", "free_majorana", "camps"], chi_max=20, n_sweeps=8, seed=seed)
     per = cmp_gs["comparison"]["per_solver"]
-    gs_err = max(
+    gs_err = worst(
         float(per["free_majorana"]["abs_energy_error_per_spin"]),
         float(per["camps"]["abs_energy_error_per_spin"]),
     )
     # 2) Finite-T & real-time 2-vison quench across all 32 Z_2 flux sectors <-> Free Majorana BdG Pfaffian
     fx = compare_kitaev_flux_sectors_with_majorana_reference(l1=3, l2=2, temperatures_T=(0.4, 1.2))
-    disc = max(gs_err, float(fx["thermo_energy_max_abs_err"]), float(fx["realtime_s_aa_max_abs_err"]))
+    disc = worst(
+        gs_err,
+        float(fx["thermo_energy_max_abs_err"]),
+        float(fx["realtime_s_aa_max_abs_err"]),
+        float(fx["twist_energy_abs_err"]) / float(fx["num_spins"]),
+    )
     tol = 1.0e-6
     return CrossCheckItem(
         suite="kitaev_representations",
@@ -842,7 +867,12 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
         tolerance=tol,
         passed=(disc <= tol),
         elapsed_s=time.perf_counter() - t0,
-        details={"gs_err_per_spin": gs_err, "thermo_err": fx["thermo_energy_max_abs_err"], "quench_err": fx["realtime_s_aa_max_abs_err"]},
+        details={
+            "gs_err_per_spin": gs_err,
+            "thermo_err": fx["thermo_energy_max_abs_err"],
+            "quench_err": fx["realtime_s_aa_max_abs_err"],
+            "vortex_free_twist_energy_err": fx["twist_energy_abs_err"],
+        },
     )
 
 
@@ -851,7 +881,7 @@ def _suite_stabilizer_vs_statevector(seed: int) -> CrossCheckItem:
     sp = SpinModelSpec(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=1.0)
     cmp_tc = compare_solvers(sp, solvers=["ed", "stabilizer", "camps"], chi_max=8, n_sweeps=4, seed=seed)
     per = cmp_tc["comparison"]["per_solver"]
-    disc = max(
+    disc = worst(
         float(per["stabilizer"]["abs_energy_error_per_spin"]),
         float(per["camps"]["abs_energy_error_per_spin"]),
     )
@@ -874,7 +904,7 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
     cmp_s1 = compare_solvers(sp, solvers=["aklt_exact", "ed", "mps"], chi_max=16, n_sweeps=8, seed=seed)
     per = cmp_s1["comparison"]["per_solver"]
     e_aklt = float(per["aklt_exact"]["energy_per_bond"])
-    disc = max(
+    disc = worst(
         abs(e_aklt - (-2.0 / 3.0)),
         float(per["ed"]["abs_energy_error_per_spin"]),
         float(per["mps"]["abs_energy_error_per_spin"]),
@@ -898,7 +928,7 @@ def _suite_fermion_and_kondo(seed: int) -> CrossCheckItem:
     sp_hub = SpinModelSpec(family="hubbard_2d", l1=2, l2=2, boundary="open", t=1.0, t_perp=1.2, U=4.0, n_up=2, n_down=2)
     cmp_f = compare_solvers(sp_hub, solvers=["ed", "camps", "mps"], chi_max=28, n_sweeps=8, seed=seed)
     per_f = cmp_f["comparison"]["per_solver"]
-    err_f = max(
+    err_f = worst(
         float(per_f["camps"]["abs_energy_error_per_spin"]),
         float(per_f["mps"]["abs_energy_error_per_spin"]),
     )
@@ -906,7 +936,7 @@ def _suite_fermion_and_kondo(seed: int) -> CrossCheckItem:
     sp_kl = SpinModelSpec(family="kondo_lattice_1d", n_sites=3, boundary="open", t=1.0, J_K=2.5, J_H=0.3)
     cmp_k = compare_solvers(sp_kl, solvers=["ed", "camps"], chi_max=28, n_sweeps=8, seed=seed)
     err_k = float(cmp_k["comparison"]["per_solver"]["camps"]["abs_energy_error_per_spin"])
-    disc = max(err_f, err_k)
+    disc = worst(err_f, err_k)
     tol = 1.0e-4
     return CrossCheckItem(
         suite="fermion_kondo_camps",
@@ -931,7 +961,7 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
         energy_tol_meV=5.0e-3,
         seed=seed,
     )
-    disc = max(rep.max_energy_discrepancy_meV, float(rep.max_chi_zz_discrepancy_emu_mol or 0.0))
+    disc = worst(rep.max_energy_discrepancy_meV, float(rep.max_chi_zz_discrepancy_emu_mol or 0.0))
     tol = 5.0e-3
     return CrossCheckItem(
         suite="finite_t_four_way",
@@ -967,7 +997,7 @@ def _suite_dynamics_and_nmr_t1(seed: int) -> CrossCheckItem:
         nmr_isotope="63Cu",
         hyperfine_T_per_muB=1.0,
     )
-    disc = max(rep.wightman_tensor_max_abs_diff, 0.1 * rep.nmr_inv_t1_max_rel_diff)
+    disc = worst(rep.wightman_tensor_max_abs_diff, 0.1 * rep.nmr_inv_t1_max_rel_diff)
     tol = 6.0e-3
     return CrossCheckItem(
         suite="dynamics_barthel_vs_lehmann",
@@ -993,7 +1023,7 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
         proj, {"angle": 90, "axis": "z", "t1": t1, "t2": t2, "t3": t3, "t4": t4}, method="second_order_sw"
     )
     rlk = rau_lee_kee_perturbative_jkgamma(t1=t1, t2=t2, t3=t3, t4=t4, U=8000.0, J_hund=800.0)
-    rlk_diff = max(
+    rlk_diff = worst(
         abs(b_sw.J_meV - rlk["J_meV"]),
         abs(b_sw.K_meV - rlk["K_meV"]),
         abs(b_sw.Gamma_meV - rlk["Gamma_meV"]),
@@ -1011,7 +1041,7 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
     r_lme_ex = lme.solve((5.0, 20.0), method="exact_full")
     r_lme_pu = lme.solve((5.0, 20.0), method="purification", chi_max=16)
     lme_diff = float(np.max(np.abs(r_lme_ex.chi_kubo_tensor_emu_per_mol - r_lme_pu.chi_kubo_tensor_emu_per_mol)))
-    disc = max(rlk_diff, lme_diff)
+    disc = worst(rlk_diff, lme_diff)
     tol = 2.5e-3
     return CrossCheckItem(
         suite="cef_downfolding_multilevel",
@@ -1045,8 +1075,8 @@ def _suite_impurity_and_dmft_limits(seed: int) -> CrossCheckItem:
     u0_err = float(imp_u0.noninteracting_resolvent_max_abs_error)
     # 3) Bethe-lattice ED-DMFT self-consistency residual |Delta - t^2 G_imp| & |G_loc - G_imp|
     dmft = run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.5, lattice="bethe", n_bath=4, max_iter=35)
-    dmft_err = max(float(dmft.self_consistency_delta_diff_meV), float(dmft.gloc_gimp_matsubara_max_diff))
-    disc = max(spec_diff, u0_err, dmft_err)
+    dmft_err = worst(float(dmft.self_consistency_delta_diff_meV), float(dmft.gloc_gimp_matsubara_max_diff))
+    disc = worst(spec_diff, u0_err, dmft_err)
     tol = 5.0e-3
     return CrossCheckItem(
         suite="impurity_and_dmft",
@@ -1079,7 +1109,7 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     lswt_mod = LinearSpinWaveModel.from_spec(sp_b12)
     out_lswt = lswt_mod.solve_spectrum([[0.0, 0.0, 0.0]], spin_dirs=np.tile([0.0, 0.0, 1.0], (12, 1)))
     w12 = np.sort(np.asarray(out_lswt["omegas_meV"][0], dtype=np.float64))
-    err_1mag = max(
+    err_1mag = worst(
         abs(e0_sat - float(out_lswt["lswt_ground_energy_per_cell_meV"])),
         float(np.max(np.abs(w12 - ed_gaps))),
     )
@@ -1091,7 +1121,7 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     e_ss_ed = float(cmp_ss["comparison"]["per_solver"]["ed"]["energy_per_spin"])
     e_ss_camps = float(cmp_ss["comparison"]["per_solver"]["camps"]["energy_per_spin"])
     e_ss_plat = float(min(s["energy_per_spin_zero_field"] for s in plat_ss.sectors))
-    err_ss = max(abs(e_ss_ed - (-0.375)), abs(e_ss_camps - (-0.375)), abs(e_ss_plat - (-0.375)))
+    err_ss = worst(abs(e_ss_ed - (-0.375)), abs(e_ss_camps - (-0.375)), abs(e_ss_plat - (-0.375)))
 
     # 3) Open 1D Classical O(3) Heisenberg Chain: Fisher (1964) analytical exact vs PT Heatbath+Overrelaxation MC
     sp_cl = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=10, boundary="open", J=1.0)
@@ -1100,7 +1130,7 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     ex_cl = exact_fisher_1d_classical_chain(temps_cl, num_sites=10, J_meV=1.0, spin_length=0.5)
     err_cl = float(np.max(np.abs(mc_cl.internal_energy_per_site_meV - ex_cl["internal_energy_per_site_meV"])))
 
-    disc = max(err_1mag, err_ss, err_cl)
+    disc = worst(err_1mag, err_ss, err_cl)
     tol = 1.5e-2
     return CrossCheckItem(
         suite="plateaus_lswt_classical",
@@ -1144,7 +1174,7 @@ def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
     f_ew = build_ewald_dipolar_field_tensor_T(p0[None, :], dy1.positions, dy1.easy_axes, dy1.box_lengths, mu_eff_muB=dy1.mu_eff_muB, lattice_a_angstrom=dy1.lattice_a_angstrom, demag_factor=1.0 / 3.0)
     ew_sphere_diff = float(np.max(np.abs(f_ew[0] @ sigma_q0 - b_sph)))
 
-    disc = max(cmc_err, ew_sphere_diff)
+    disc = worst(cmc_err, ew_sphere_diff)
     tol = 4.5e-2
     return CrossCheckItem(
         suite="spin_ice_cmc_and_ewald",
@@ -1168,7 +1198,7 @@ def _suite_thermal_hall_and_bec_qcp(seed: int) -> CrossCheckItem:
     j_dm = -1.0 * np.eye(3, dtype=np.float64) + np.array([[0.0, 0.3, 0.0], [-0.3, 0.0, 0.0], [0.0, 0.0, 0.0]])
     bonds_4 = [(0, 1, j_dm), (1, 2, j_dm), (2, 3, j_dm), (3, 0, j_dm)]
     ward = compute_open_cluster_kubo_thermal_hall(pos_4, bonds_4, (10.0,), eff_field_meV=(0.0, 0.0, 0.4))
-    ward_res = max(float(ward.ward_identity_eta0_residual), float(ward.origin_shift_invariance_residual))
+    ward_res = worst(float(ward.ward_identity_eta0_residual), float(ward.origin_shift_invariance_residual))
     # 3) YbCl3 BEC-QCP Maxwell magnetocaloric relation |(dM/dT)_H - (dS/dH)_T| & H >= H_s LSWT vs exact 1-magnon
     bec = Quasi2DMagnonBECModel()
     sc = bec.scan_phase_diagram((0.25, 0.60), (5.0, 6.2))
@@ -1179,21 +1209,22 @@ def _suite_thermal_hall_and_bec_qcp(seed: int) -> CrossCheckItem:
     w_ex = np.sort(bec_2d.exact_high_field_magnon_dispersion_meV(q_chk[:, :2], 6.5), axis=1)
     bec_lswt_diff = float(np.max(np.abs(w_lswt - w_ex)))
 
-    disc = max(
+    disc = worst(
         float(th_lim["exact_1magnon_vs_colpa_max_omega_err_meV"]),
         float(th_lim["exact_1magnon_vs_colpa_max_kappa_err"]),
         float(th_lim["random_u1_gauge_invariance_residual"]),
         float(th_lim["isolated_dimer_triplon_vs_ed16_max_err_meV"]),
         ward_res,
-        float(sc.maxwell_consistency_residual_muB_per_K),
         bec_lswt_diff,
     )
+    # The BEC Maxwell residual is not part of the verdict: (dM/dT)_H and (dS/dH)_T are finite differences
+    # of the same four Omega(T +- dT, H +- dH) values and agree algebraically, so it cannot fail.
     tol = 1.0e-7
     return CrossCheckItem(
         suite="thermal_hall_and_bec_qcp",
-        title="Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs 4-Spin ED, Kubo+2M_E/T Ward & BEC Maxwell Identity",
-        methods_compared=("Colpa_c2_vs_1Magnon_Bloch", "Triplon_vs_4Spin_ED", "Kubo_QinNiuShi_Ward", "BEC_Maxwell_LSWT"),
-        metric_name="max(Berry/dimer/Ward/Maxwell/LSWT residual)",
+        title="Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs 4-Spin ED, Kubo+2M_E/T Ward & BEC LSWT",
+        methods_compared=("Colpa_c2_vs_1Magnon_Bloch", "Triplon_vs_4Spin_ED", "Kubo_QinNiuShi_Ward", "BEC_LSWT"),
+        metric_name="max(Berry/dimer/Ward/LSWT residual)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=(bool(th_lim["passed_all_audits"]) and disc <= tol),
@@ -1230,15 +1261,15 @@ def _suite_disorder_sdrg_and_stretched_nmr(seed: int) -> CrossCheckItem:
     # 2) Quenched-disorder U(1)_Sz ensemble local-vs-bulk susceptibility & NMR 1st-moment Knight-shift sum rule
     ens = run_disordered_spin_ensemble("1d_chain", n_sites=6, temperatures_K=(0.5, 2.0), b_ext_T=2.0, n_samples=4, disorder_delta=0.6, seed=seed)
     nmr_d = simulate_disordered_nmr_and_stretched_t1(ens)
-    sum_rule_err = max(float(ens.site_vs_bulk_chi_sum_rule_residual), float(nmr_d.first_moment_vs_bulk_sum_rule_residual_percent))
+    sum_rule_err = worst(float(ens.site_vs_bulk_chi_sum_rule_residual), float(nmr_d.first_moment_vs_bulk_sum_rule_residual_percent))
 
     # 3) Analytical beta = 1/2 Pollak-Johnston inverse-Laplace pair vs stretched-exponential fitter
     t_delays = np.geomspace(1.0e-3, 25.0, 60)
     r_exact_half = np.exp(-np.sqrt(t_delays / 1.0))
     fit_half = fit_stretched_exponential_recovery(t_delays, r_exact_half)
-    johnston_err = max(abs(fit_half.stretched_exponent_beta - 0.5), abs(fit_half.johnston_mean_t1_s - 2.0) / 2.0)
+    johnston_err = worst(abs(fit_half.stretched_exponent_beta - 0.5), abs(fit_half.johnston_mean_t1_s - 2.0) / 2.0)
 
-    disc = max(sdrg_err, sum_rule_err, johnston_err)
+    disc = worst(sdrg_err, sum_rule_err, johnston_err)
     tol = 2.5e-3
     return CrossCheckItem(
         suite="disorder_sdrg_stretched_nmr",
@@ -1305,14 +1336,14 @@ Atom: 3 Cl   total EFG tensor (a.u.):
     aud = audit_abinitio_consistency(mat, supercell=(1, 1, 1), bc=("open", "open", "open"), seed=seed)
     dec_z = mat.decompose_exchange((0, 1, (0, 0, 0)), convention="kitaev", bond_axis="z")["kitaev_projection"]
     rlk = rau_lee_kee_perturbative_jkgamma(t1=5.0, t2=15.0, t3=-4.0, U=8000.0, J_hund=800.0)
-    rlk_err = max(abs(dec_z["J_meV"] - rlk["J_meV"]), abs(dec_z["K_meV"] - rlk["K_meV"]), abs(dec_z["Gamma_meV"] - rlk["Gamma_meV"]))
-    cov_err = max(
+    rlk_err = worst(abs(dec_z["J_meV"] - rlk["J_meV"]), abs(dec_z["K_meV"] - rlk["K_meV"]), abs(dec_z["Gamma_meV"] - rlk["Gamma_meV"]))
+    cov_err = worst(
         aud["checks"]["local_so3_frame_covariance"]["ground_energy_infield_diff_meV"],
         aud["checks"]["local_so3_frame_covariance"]["kubo_chi_tensor_max_diff_emu_per_mol"],
         aud["checks"]["wannier_orbital_gauge_invariance"]["max_band_dispersion_diff_meV"],
         aud["checks"]["efg_pas_hamiltonian_equivalence"]["max_pas_vs_cartesian_spectrum_diff_MHz"],
     )
-    disc = max(cov_err, rlk_err)
+    disc = worst(cov_err, rlk_err)
     tol = 1.0e-3
     return CrossCheckItem(
         suite="abinitio_wannier_gipaw_covariance",
@@ -1395,7 +1426,7 @@ def _suite_automatic_symmetry_reduction(seed: int) -> CrossCheckItem:
         eta_broadening_meV=0.45,
     )
 
-    disc = max(
+    disc = worst(
         float(v_su2["spectral_residual_meV"]),
         float(v_su2["dynamics_comparison"]["sqw_tensor_max_abs_diff"]),
         float(v_su2["dynamics_comparison"]["nmr_inv_t1_max_rel_diff_same_broadening"]),
@@ -1466,13 +1497,13 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
                         for a in range(2):
                             for b in range(2):
                                 ft[a, b] += rs[name][idx(0, 0, a), idx(x, y, b)] * ph
-                err_rs = max(err_rs, float(np.max(np.abs(ft - grid[i, j]))))
+                err_rs = worst(err_rs, float(np.max(np.abs(ft - grid[i, j]))))
     # (b) multi-orbital code vs scalar single-band formula chi0 / (1 -/+ U chi0)
     ns1 = normal_state(layered_stack_wannier(t=1.0, t_prime=-0.2, n_layers=1), nk=12, kT=0.1, density=0.9)
     b1 = bare_susceptibility(ns1)
     r1 = rpa_susceptibility(b1, hubbard_kernel(ns1.orbital_site_indices, u))
     x0 = np.real(b1.x0[:, :, 0, 0])
-    err_scalar = max(
+    err_scalar = worst(
         float(np.max(np.abs(r1.chi_spin[:, :, 0, 0] - x0 / (1.0 - u * x0)))),
         float(np.max(np.abs(r1.chi_charge[:, :, 0, 0] - x0 / (1.0 + u * x0)))),
     )
@@ -1483,7 +1514,7 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
     )
     aud = audit_pairing_vertex(res.fermi_surface, res.vertex, res.solution)
     d_wave = bool(res.leading is not None and res.leading["irrep"] == "B1g")
-    disc = max(err_rs, err_scalar, float(aud["checks"]["max_eigen_residual"]), float(aud["checks"]["hermiticity_rel"]))
+    disc = worst(err_rs, err_scalar, float(aud["checks"]["max_eigen_residual"]), float(aud["checks"]["hermiticity_rel"]))
     tol = 1.0e-9
     return CrossCheckItem(
         suite="fluctuation_pairing_rpa",
@@ -1560,7 +1591,7 @@ def _suite_tpq_and_zero_t_mps_dynamics(seed: int) -> CrossCheckItem:
     )
     z0_m0_err = float(cmp_z0["max_static_sq_diff"])
 
-    disc = max(tpq_u_err, 0.25 * tpq_chi_rel, kms_err, z0_m0_err)
+    disc = worst(tpq_u_err, 0.25 * tpq_chi_rel, kms_err, z0_m0_err)
     tol = 2.5e-2
     return CrossCheckItem(
         suite="tpq_and_zero_t_mps_dynamics",
@@ -1622,10 +1653,10 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     )
     opt_mat = np.asarray(arpes.optical_conductivity, dtype=np.float64)
     dc_vec = np.asarray(arpes.dc_conductivity, dtype=np.float64)
-    c4_opt_rel = float(np.max(np.abs(opt_mat[0] - opt_mat[1]))) / max(1.0, float(dc_vec[0]))
+    c4_opt_rel = float(np.max(np.abs(opt_mat[0] - opt_mat[1]))) / worst(1.0, float(dc_vec[0]))
     drude_ok = bool(dc_vec[0] > 50.0 and opt_mat[0, 0] > 2.0 * opt_mat[0, -1] and arpes.audit["strictly_nonnegative"])
 
-    disc = max(sr_err, c4_opt_rel, max(0.0, 0.90 - min_cos))
+    disc = worst(sr_err, c4_opt_rel, worst(0.0, 0.90 - min_cos))
     tol = 4.5e-2
     return CrossCheckItem(
         suite="analytic_continuation_spectroscopy",
@@ -1660,7 +1691,7 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
     r_xx = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="xx", method="free_majorana", eta_broadening_meV=0.25)
     r_xy = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="xy", method="free_majorana", eta_broadening_meV=0.25)
     r_a1g = compute_magnetic_raman(sp_kit_iso, omegas_meV=w_ram, polarization="A1g", method="exact_lanczos_ed", eta_broadening_meV=0.25)
-    knolle_iso_diff = max(float(np.max(np.abs(r_xx.intensity_per_site - r_xy.intensity_per_site))), float(r_a1g.inelastic_total_weight))
+    knolle_iso_diff = worst(float(np.max(np.abs(r_xx.intensity_per_site - r_xy.intensity_per_site))), float(r_a1g.inelastic_total_weight))
 
     # 2) Kramers-Heisenberg core-hole resolvent RIXS -> UCL asymptotic convergence & SU(2) q=0 bimagnon selection rule
     sp_ring = SpinModelSpec(
@@ -1681,7 +1712,7 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
         core_hole_potential_meV=1.2,
         eta_broadening_meV=0.22,
     )
-    kh_ucl_diff = max(float(cmp_rixs["spin_conserving_rel_l2_diff"]), float(cmp_rixs["spin_flip_rel_l2_diff"]))
+    kh_ucl_diff = worst(float(cmp_rixs["spin_conserving_rel_l2_diff"]), float(cmp_rixs["spin_flip_rel_l2_diff"]))
 
     sp_heis = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0)
     ucl_q0 = compute_rixs_spectrum(
@@ -1695,7 +1726,7 @@ def _suite_rixs_and_magnetic_raman(seed: int) -> CrossCheckItem:
     )
     q0_sc_leak = float(np.max(np.abs(ucl_q0.rixs_spin_conserving[0])))
 
-    disc = max(maj_ed_diff, knolle_iso_diff, kh_ucl_diff, q0_sc_leak)
+    disc = worst(maj_ed_diff, knolle_iso_diff, kh_ucl_diff, q0_sc_leak)
     tol = 1.8e-2
     return CrossCheckItem(
         suite="rixs_and_magnetic_raman",
@@ -1747,7 +1778,7 @@ def _suite_broken_symmetry_sdw_rpa(seed: int) -> CrossCheckItem:
         tol=1.0e-12,
     )
     ga = audit_sdw_goldstone_mode(hf)
-    wt_err = max(float(ga["ward_takahashi_rel_residual"]), float(ga["goldstone_eigenvalue_error"]))
+    wt_err = worst(float(ga["ward_takahashi_rel_residual"]), float(ga["goldstone_eigenvalue_error"]))
 
     # 2) Ku-Berlijn-Lee Bloch ARPES unfolding & sublattice RPA unfolding invariance (1x1 vs 2x2 supercell)
     kern_pm = kanamori_kernel([0, 0], 0.5, 0.08)
@@ -1757,13 +1788,13 @@ def _suite_broken_symmetry_sdw_rpa(seed: int) -> CrossCheckItem:
     w_arpes = np.linspace(-2.0, 2.0, 33, dtype=np.float64)
     a1 = hf_pm1.unfolded_arpes(k_pts, w_arpes)
     a2 = hf_pm2.unfolded_arpes(k_pts, w_arpes)
-    arpes_unfold_err = max(float(np.max(np.abs(a1.arpes_total - a2.arpes_total))), float(a2.weight_sum_rule_max_error))
+    arpes_unfold_err = worst(float(np.max(np.abs(a1.arpes_total - a2.arpes_total))), float(a2.weight_sum_rule_max_error))
 
     q_pts = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.5], [1.0 / 6.0, 1.0 / 3.0]]
     w_rpa = np.linspace(0.05, 1.25, 13, dtype=np.float64)
     r1 = compute_sdw_generalized_rpa(hf_pm1, q_pts, w_rpa, eta_broadening=0.08)
     r2 = compute_sdw_generalized_rpa(hf_pm2, q_pts, w_rpa, eta_broadening=0.08)
-    rpa_unfold_err = max(
+    rpa_unfold_err = worst(
         float(np.max(np.abs(r1.chi_transverse_xx_imag - r2.chi_transverse_xx_imag))),
         float(np.max(np.abs(r1.chi_longitudinal_zz_imag - r2.chi_longitudinal_zz_imag))),
         float(np.max(np.abs(r2.chi_transverse_xx_imag - r2.chi_longitudinal_zz_imag))),
@@ -1815,7 +1846,7 @@ def _suite_broken_symmetry_sdw_rpa(seed: int) -> CrossCheckItem:
     dn_rpa = -np.linalg.solve(np.eye(2 * p_sz, dtype=np.complex128) + x0_2p @ v_long, x0_2p @ dh_vec)
     fd_rpa_err = float(np.max(np.abs(dn_fd - dn_rpa)))
 
-    disc = max(wt_err, arpes_unfold_err, rpa_unfold_err, fd_rpa_err)
+    disc = worst(wt_err, arpes_unfold_err, rpa_unfold_err, fd_rpa_err)
     tol = 1.0e-7
     ok = bool(
         hf.converged
@@ -1948,10 +1979,10 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     )
     chi_perp_pi_exact = float(np.sum(w_m0 * mx2_mat)) / 4.0
     assert sse_r4.chi_perp_static_q is not None
-    worm_perp_rel = max(
+    worm_perp_rel = worst(
         abs(float(sse_r4.transverse_staggered_susceptibility_per_meV[0]) - chi_perp_pi_exact),
         abs(float(sse_r4.chi_perp_static_q[0, 1]) - chi_perp_pi_exact),
-    ) / max(1.0e-6, chi_perp_pi_exact)
+    ) / worst(1.0e-6, chi_perp_pi_exact)
 
     cont = continue_sse_dynamical_structure_factor(sse_r4, temp_index=0, method="maxent")
     cont_sr_err = float(cont.audit["max_static_sum_rule_rel_error"])
@@ -1960,7 +1991,7 @@ def _suite_directed_loop_sse_qmc(seed: int) -> CrossCheckItem:
     aud_tri = audit_sse_sign_problem(SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1.0))
     guardrail_ok = bool((not aud_tri.eligible) and aud_tri.frustrated_cycle_witness is not None)
 
-    disc = max(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, 0.25 * worm_perp_rel, cont_sr_err)
+    disc = worst(hc_u_err, 0.25 * hc_chi_rel, rho_err, mats_err, 0.25 * worm_perp_rel, cont_sr_err)
     tol = 2.5e-2
     return CrossCheckItem(
         suite="sse_qmc",
@@ -2044,7 +2075,7 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         U_operating=64.0,
         U_sequence=u_seq,
     ).certify_limit()
-    sw_ratio = float(cert_3s.operating_point.energy_abs_error) / max(
+    sw_ratio = float(cert_3s.operating_point.energy_abs_error) / worst(
         1.0e-15, float(cert_2s.operating_point.energy_abs_error)
     )
     sw_ok = bool(
@@ -2095,7 +2126,7 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
     )
     thermo_u_err = float(np.max(np.abs(g_ex.internal_energy_per_site_meV - g_pur.internal_energy_per_site_meV)))
 
-    disc = max(ed_dmrg_e_err, ed_dmrg_pair_err, mott_rem_err, mott_add_err, thermo_u_err)
+    disc = worst(ed_dmrg_e_err, ed_dmrg_pair_err, mott_rem_err, mott_add_err, thermo_u_err)
     tol = 1.5e-2
     return CrossCheckItem(
         suite="tj_lattice_and_sw_limit",
@@ -2104,7 +2135,7 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         metric_name="max(|ΔE_DMRG|, |ΔP_BA|, |ΔW_Mott|, |Δu_TFD|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(zero_docc_ok and sw_ok and ed_dmrg_e_err <= 2.5e-4 and max(mott_rem_err, mott_add_err) <= 1.0e-11 and disc <= tol),
+        passed=bool(zero_docc_ok and sw_ok and ed_dmrg_e_err <= 2.5e-4 and worst(mott_rem_err, mott_add_err) <= 1.0e-11 and disc <= tol),
         elapsed_s=time.perf_counter() - t0,
         details={
             "bilayer_ed_dmrg_energy_err": ed_dmrg_e_err,

@@ -94,6 +94,27 @@ class TestAnalyticContinuationAndMpsDynamics(unittest.TestCase):
             rn = eq.continue_maxent(wn, g_noisy, w_grid, sigma_err=sigma_n, alpha_criterion=crit)
             self.assertGreaterEqual(float(np.min(rn.spectral_density)), 0.0)
             self.assertAlmostEqual(rn.zero_moment_measured, 1.0, delta=2.0e-3)
+            self.assertLessEqual(rn.causality_audit["maxent_chi2_per_dof"], 3.0)
+            # At 25 K the noise hides the first moment (2.5 sigma at w_0), so MaxEnt may not split the peaks,
+            # but it must not invert the weights (the former one-point first-moment estimate amplified the noise
+            # by w_N^2 and gave w_neg ~ 0.2 with a single peak at +2.85 meV).
+            w_neg_n = float(np.sum(dw[w_grid < 0.0] * rn.spectral_density[w_grid < 0.0]))
+            self.assertGreater(w_neg_n, 0.45)
+
+        # 4. Same noise at 3 K (64 frequencies) carries enough information: every criterion must resolve
+        #    both poles and the 0.65 : 0.35 weights, with chi^2/dof <= 3 (no warnings).
+        wn3 = (2.0 * np.arange(64, dtype=np.float64) + 1.0) * math.pi * eq.units.KB_MEV_PER_K * 3.0
+        g3 = weights[0] / (1j * wn3 - poles[0]) + weights[1] / (1j * wn3 - poles[1])
+        g3_noisy = g3 + sigma_n * (rng.standard_normal(wn3.size) + 1j * rng.standard_normal(wn3.size))
+        for crit in ("bryan", "classic", "chi2kink"):
+            r3 = eq.continue_maxent(wn3, g3_noisy, w_grid, sigma_err=sigma_n, alpha_criterion=crit)
+            a3 = r3.spectral_density
+            self.assertEqual(r3.causality_audit["warnings"], [], msg=crit)
+            self.assertAlmostEqual(float(np.sum(dw[w_grid < 0.0] * a3[w_grid < 0.0])), 0.65, delta=0.03, msg=crit)
+            i_neg = int(np.argmax(np.where(w_grid < 0.0, a3, -1.0)))
+            i_pos = int(np.argmax(np.where(w_grid > 0.0, a3, -1.0)))
+            self.assertAlmostEqual(float(w_grid[i_neg]), poles[0], delta=0.25, msg=crit)
+            self.assertAlmostEqual(float(w_grid[i_pos]), poles[1], delta=0.3, msg=crit)
 
     def test_anderson_impurity_exact_lehmann_benchmark(self) -> None:
         bench = eq.benchmark_analytic_continuation_on_impurity(
