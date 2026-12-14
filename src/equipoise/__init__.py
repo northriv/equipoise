@@ -749,10 +749,21 @@ from .cef_superposition import (
     superposition_cef_hamiltonian,
 )
 from .property_tensors import (
+    AllowedCouplings,
+    CoupledQuantity,
+    SymmetryOperation,
+    allowed_couplings,
     invariant_tensor_basis,
     project_property_tensor,
     property_tensor_projector,
     tensor_representation,
+)
+from .distribution_average import (
+    DistributionAverage,
+    SweepConvolution,
+    average_over_distributions,
+    convolve_sweep,
+    quadrature_rule,
 )
 from .analytic_continuation import (
     AnalyticContinuationResult,
@@ -1331,6 +1342,15 @@ __all__ = [
     "capacitance_relative_change",
     "dielectric_principal_axes",
     "invariant_tensor_basis",
+    "AllowedCouplings",
+    "CoupledQuantity",
+    "SymmetryOperation",
+    "allowed_couplings",
+    "DistributionAverage",
+    "SweepConvolution",
+    "average_over_distributions",
+    "convolve_sweep",
+    "quadrature_rule",
     "project_property_tensor",
     "property_tensor_projector",
     "tensor_representation",
