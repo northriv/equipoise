@@ -143,7 +143,7 @@ _TEXT = {
         "kinds": "参照の種類",
         "lines": "線",
         "strong": "強いチェック",
-        "weak": "弱いチェック（許容値が緩い・自己整合・既知の限界）",
+        "weak": "弱いチェック（許容値が緩い・自己整合・ 既知の限界）",
         "nodes": "モジュール",
         "n_verified": "強いチェックで検証",
         "n_weak": "弱いチェックのみ",
@@ -677,7 +677,7 @@ def render_verification_map_html(report: Mapping[str, Any]) -> str:
             f"at {html.escape(str(prov.get('timestamp_utc', '')))} (Python {html.escape(str(prov.get('python_version', '')))}"
             f", backend {html.escape(str(prov.get('backend', 'python')))})."
         )
-    nav = explorer_nav_html("verification_map.html", "      ")
+    nav = explorer_nav_html("verification_map.html", "")
     return _HTML_TEMPLATE.format(
         nav=nav,
         svg=svg,

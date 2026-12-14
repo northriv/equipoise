@@ -1,0 +1,2347 @@
+{
+ "kind": "cross_method_verification_suite",
+ "all_passed": true,
+ "num_passed": 21,
+ "num_total": 21,
+ "total_elapsed_s": 205.574,
+ "items": [
+  {
+   "suite": "kitaev_representations",
+   "title": "2D Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench)",
+   "methods_compared": [
+    "Lanczos_ED",
+    "Free_Majorana",
+    "Z2_Flux_Sectors",
+    "Spin_CAMPS"
+   ],
+   "metric_name": "max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
+   "measured_discrepancy": 2.0258905664150006e-11,
+   "tolerance": 1e-06,
+   "passed": true,
+   "elapsed_s": 19.3469,
+   "details": {
+    "gs_err_per_spin": 2.0258905664150006e-11,
+    "thermo_err": 8.881784197001252e-16,
+    "quench_err": 4.872905322825206e-14,
+    "vortex_free_twist_energy_err": 8.881784197001252e-15
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "free_majorana_e0_vs_ed",
+     "measured": 2.0258905664150006e-11,
+     "tolerance": 1e-06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.816690225,
+     "tolerance_to_signal": 1.224454474155118e-06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "kitaev"
+     ],
+     "against": [
+      "lab"
+     ],
+     "reference": "Lanczos ED of the spin model"
+    },
+    {
+     "name": "camps_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 1e-06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.816690225,
+     "tolerance_to_signal": 1.224454474155118e-06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "camps"
+     ],
+     "against": [
+      "lab"
+     ],
+     "reference": "Lanczos ED of the spin model"
+    },
+    {
+     "name": "flux_sectors_u_vs_majorana",
+     "measured": 8.881784197001252e-16,
+     "tolerance": 1e-06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.816690225,
+     "tolerance_to_signal": 1.224454474155118e-06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "sectors"
+     ],
+     "against": [
+      "kitaev"
+     ],
+     "reference": "free-Majorana Pfaffian thermodynamics"
+    },
+    {
+     "name": "flux_sectors_quench_vs_majorana",
+     "measured": 4.872905322825206e-14,
+     "tolerance": 1e-06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "sectors"
+     ],
+     "against": [
+      "kitaev"
+     ],
+     "reference": "free-Majorana 2-vison quench"
+    },
+    {
+     "name": "vortex_free_twist_energy",
+     "measured": 7.401486830834377e-16,
+     "tolerance": 1e-06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.816690225,
+     "tolerance_to_signal": 1.224454474155118e-06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "kitaev"
+     ],
+     "against": [
+      "sectors"
+     ],
+     "reference": "spin-space flux-sector ground energy"
+    }
+   ]
+  },
+  {
+   "suite": "stabilizer_toric_code",
+   "title": "2D Toric Code Stabilizer Tableau vs Exact Statevector ED vs chi=1 Spin CAMPS",
+   "methods_compared": [
+    "Pauli_Stabilizer",
+    "Lanczos_ED",
+    "Spin_CAMPS"
+   ],
+   "metric_name": "max |ΔE0/P|",
+   "measured_discrepancy": 0.0,
+   "tolerance": 1e-11,
+   "passed": true,
+   "elapsed_s": 0.1002,
+   "details": {},
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "stabilizer_tableau_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "clifford",
+      "kitaev"
+     ],
+     "against": [
+      "lab"
+     ],
+     "reference": "Lanczos ED of the spin model"
+    },
+    {
+     "name": "chi1_camps_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "camps"
+     ],
+     "against": [
+      "lab"
+     ],
+     "reference": "Lanczos ED of the spin model"
+    }
+   ]
+  },
+  {
+   "suite": "spin1_aklt_spt",
+   "title": "Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG",
+   "methods_compared": [
+    "AKLT_Exact_MPS",
+    "U1_Sector_ED",
+    "Spin1_DMRG"
+   ],
+   "metric_name": "max(|E_bond + 2/3|, |ΔE0/L|)",
+   "measured_discrepancy": 3.33333360913457e-11,
+   "tolerance": 1e-08,
+   "passed": true,
+   "elapsed_s": 2.1342,
+   "details": {},
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "aklt_bond_energy",
+     "measured": 3.33333360913457e-11,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.6666666666666666,
+     "tolerance_to_signal": 1.5000000000000002e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin1"
+     ],
+     "against": [],
+     "reference": "AKLT exact bond energy -2/3"
+    },
+    {
+     "name": "u1_sector_ed_e0_vs_aklt_mps",
+     "measured": 0.0,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.5555555556,
+     "tolerance_to_signal": 1.799999999856e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin1"
+     ],
+     "against": [
+      "spin1"
+     ],
+     "reference": "chi = 2 AKLT MPS"
+    },
+    {
+     "name": "fsa_dmrg_e0_vs_aklt_mps",
+     "measured": 0.0,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.5555555556,
+     "tolerance_to_signal": 1.799999999856e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin1"
+     ],
+     "against": [
+      "spin1"
+     ],
+     "reference": "chi = 2 AKLT MPS"
+    }
+   ]
+  },
+  {
+   "suite": "fermion_kondo_camps",
+   "title": "Canonical Fermion/Kondo Sector Kronecker ED vs 12-Coset Z2^F & (12,4,4) Hybrid CAMPS",
+   "methods_compared": [
+    "Canonical_Sector_ED",
+    "12Coset_Fermion_CAMPS",
+    "Hybrid_Kondo_CAMPS"
+   ],
+   "metric_name": "max |ΔE0/mode|",
+   "measured_discrepancy": 0.0,
+   "tolerance": 0.0001,
+   "passed": true,
+   "elapsed_s": 1.3454,
+   "details": {},
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "hubbard_fermionic_camps_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 0.0001,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.3138312355,
+     "tolerance_to_signal": 0.00031864259732043146,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fermion"
+     ],
+     "against": [
+      "fermion"
+     ],
+     "reference": "canonical (N_up, N_dn) sector ED"
+    },
+    {
+     "name": "hubbard_mps_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 0.0001,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.3138312355,
+     "tolerance_to_signal": 0.00031864259732043146,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fermion"
+     ],
+     "against": [
+      "fermion"
+     ],
+     "reference": "canonical (N_up, N_dn) sector ED"
+    },
+    {
+     "name": "kondo_hybrid_camps_e0_vs_ed",
+     "measured": 0.0,
+     "tolerance": 0.0001,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.6978182331,
+     "tolerance_to_signal": 0.0001433037935333937,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "kondo"
+     ],
+     "against": [
+      "kondo"
+     ],
+     "reference": "canonical (N_c, 2S^z) sector ED"
+    }
+   ]
+  },
+  {
+   "suite": "finite_t_four_way",
+   "title": "Finite-T 4-Method Equivalence: Free-Fermion JW vs Full-2^L Gibbs vs U(1) Sectors vs TFD Purification",
+   "methods_compared": [
+    "Jordan_Wigner_Exact",
+    "Full_Lehmann",
+    "U1_Sector_Gibbs",
+    "TFD_Purification"
+   ],
+   "metric_name": "max(|Δu| [meV], |Δχ_zz| [emu/mol])",
+   "measured_discrepancy": 3.982602596624973e-06,
+   "tolerance": 0.005,
+   "passed": true,
+   "elapsed_s": 0.933,
+   "details": {},
+   "strength": "mixed",
+   "weak_reasons": [
+    "free_xx_exact_chi_zz_vs_exact_full: tolerance is 0.19 x the signal",
+    "sector_exact_chi_zz_vs_exact_full: tolerance is 0.19 x the signal",
+    "purification_chi_zz_vs_exact_full: tolerance is 0.19 x the signal"
+   ],
+   "checks": [
+    {
+     "name": "free_xx_exact_u_vs_exact_full",
+     "measured": 1.6653345369377348e-16,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.4861771859540777,
+     "tolerance_to_signal": 0.010284316385985827,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "ftlm"
+     ],
+     "against": [],
+     "reference": "Jordan-Wigner free fermions"
+    },
+    {
+     "name": "free_xx_exact_chi_zz_vs_exact_full",
+     "measured": 3.469446951953614e-17,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.026112785349821897,
+     "tolerance_to_signal": 0.19147708423353246,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.19 x the signal"
+     ],
+     "note": "same absolute number as the energy tolerance, in emu/mol",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "ftlm"
+     ],
+     "against": [],
+     "reference": "Jordan-Wigner free fermions"
+    },
+    {
+     "name": "sector_exact_u_vs_exact_full",
+     "measured": 3.3306690738754696e-16,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.4861771859540777,
+     "tolerance_to_signal": 0.010284316385985827,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "sectors"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^L Lehmann Gibbs"
+    },
+    {
+     "name": "sector_exact_chi_zz_vs_exact_full",
+     "measured": 1.0755285551056204e-16,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.026112785349821897,
+     "tolerance_to_signal": 0.19147708423353246,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.19 x the signal"
+     ],
+     "note": "same absolute number as the energy tolerance, in emu/mol",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "sectors"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^L Lehmann Gibbs"
+    },
+    {
+     "name": "purification_u_vs_exact_full",
+     "measured": 3.982602596624973e-06,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.4861771859540777,
+     "tolerance_to_signal": 0.010284316385985827,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^L Lehmann Gibbs"
+    },
+    {
+     "name": "purification_chi_zz_vs_exact_full",
+     "measured": 2.2182953646407433e-06,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.026112785349821897,
+     "tolerance_to_signal": 0.19147708423353246,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.19 x the signal"
+     ],
+     "note": "same absolute number as the energy tolerance, in emu/mol",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^L Lehmann Gibbs"
+    }
+   ]
+  },
+  {
+   "suite": "dynamics_barthel_vs_lehmann",
+   "title": "Off-Diagonal 3x3 S_ab(q,w;T) & SI Moriya 63Cu 1/T1: Exact Lehmann vs Barthel Ancilla-Backwards TFD",
+   "methods_compared": [
+    "Exact_Lehmann_3x3",
+    "Barthel_TFD_MPS"
+   ],
+   "metric_name": "max(|ΔC_ab(t)|, 0.1·rel_err(1/T1))",
+   "measured_discrepancy": 0.0010178934943755964,
+   "tolerance": 0.006,
+   "passed": true,
+   "elapsed_s": 1.4442,
+   "details": {
+    "t1_rel_diff": 9.89353320549429e-05,
+    "wightman_diff": 0.0010178934943755964
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "barthel_tfd_wightman_vs_lehmann",
+     "measured": 0.0010178934943755964,
+     "tolerance": 0.006,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "absolute, on spin-1/2 correlators |C_ab(t)| <= 1/4",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermo_dynamics"
+     ],
+     "against": [
+      "thermo_dynamics"
+     ],
+     "reference": "exact full-spectrum Lehmann (separate code path)"
+    },
+    {
+     "name": "barthel_tfd_moriya_t1_vs_lehmann",
+     "measured": 9.89353320549429e-05,
+     "tolerance": 0.06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "relative error of 1/T1",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermo_dynamics"
+     ],
+     "against": [
+      "thermo_dynamics"
+     ],
+     "reference": "exact full-spectrum Lehmann (separate code path)"
+    }
+   ]
+  },
+  {
+   "suite": "cef_downfolding_multilevel",
+   "title": "2-Site Fock Exchange Downfolding vs Rau-Lee-Kee Formula & Multi-Level CEF Exact vs Purification",
+   "methods_compared": [
+    "Fock_2Site_Downfolding",
+    "Rau_Lee_Kee_Analytic",
+    "MultiLevel_CEF_Exact_vs_TFD"
+   ],
+   "metric_name": "max(rel_Δ(J,K,Γ,Γ') / 1e-2, rel_Δχ_CEF / 1e-4)",
+   "measured_discrepancy": 0.22780721696190534,
+   "tolerance": 1.0,
+   "passed": true,
+   "elapsed_s": 0.2492,
+   "details": {
+    "rlk_max_rel_diff": 0.0022780721696190535,
+    "rlk_coupling_scale_meV": 0.0013536155202821868,
+    "multilevel_chi_rel_diff": 2.1074073141929016e-06,
+    "multilevel_chi_scale_emu_per_mol": 0.2715010923789631
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "fock_sw_vs_rau_lee_kee",
+     "measured": 0.0022780721696190535,
+     "tolerance": 0.01,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.01,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "relative to the largest coupling (~1e-3 meV)",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "downfolding",
+      "single_ion"
+     ],
+     "against": [],
+     "reference": "Rau-Lee-Kee closed form"
+    },
+    {
+     "name": "multilevel_cef_exact_vs_purification",
+     "measured": 2.1074073141929016e-06,
+     "tolerance": 0.0001,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.0001,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "relative to max |chi|",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "multiplet_lattice"
+     ],
+     "reference": "multi-level CEF exact_full Lehmann"
+    }
+   ]
+  },
+  {
+   "suite": "impurity_and_dmft",
+   "title": "Finite-T->0 Sector Lehmann vs T=0 Lanczos A_f(w), U=0 Analytic G(iw_n) & Bethe ED-DMFT Fixed Point",
+   "methods_compared": [
+    "Sector_Lehmann_SIAM",
+    "ZeroT_CF_Lanczos",
+    "Analytic_U0_Greens",
+    "Bethe_ED_DMFT"
+   ],
+   "metric_name": "max(|ΔA(w)|, |ΔG_U0|, |Δ-t^2 G_imp|)",
+   "measured_discrepancy": 0.0006607268474204675,
+   "tolerance": 0.005,
+   "passed": true,
+   "elapsed_s": 1.1975,
+   "details": {
+    "spectral_diff": 8.992806499463768e-15,
+    "u0_greens_err": 1.840460478062259e-14,
+    "dmft_self_consistency_err": 0.0006607268474204675
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "bethe_dmft_fixed_point_residual: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "finite_t_sector_lehmann_vs_zero_t_lanczos_A",
+     "measured": 8.992806499463768e-15,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "absolute, A_f(w) in 1/meV",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "dmft"
+     ],
+     "against": [
+      "impurity"
+     ],
+     "reference": "T = 0 continued-fraction Lanczos"
+    },
+    {
+     "name": "u0_greens_vs_resolvent",
+     "measured": 1.840460478062259e-14,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "dmft"
+     ],
+     "against": [],
+     "reference": "non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta)"
+    },
+    {
+     "name": "bethe_dmft_fixed_point_residual",
+     "measured": 0.0006607268474204675,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "convergence of the DMFT loop, not a test of its correctness",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "dmft"
+     ],
+     "against": [],
+     "reference": ""
+    }
+   ]
+  },
+  {
+   "suite": "plateaus_lswt_classical",
+   "title": "Bernu-12 1-Magnon ED vs Colpa LSWT, SS Dimer ED vs chi=1 CAMPS & Fisher Analytic vs Classical O(3) MC",
+   "methods_compared": [
+    "1Magnon_ED_vs_Colpa_LSWT",
+    "SS_Plateau_ED_vs_chi1_CAMPS",
+    "Fisher1964_vs_Classical_MC"
+   ],
+   "metric_name": "max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, z_MC(Δu_classical) / 4)",
+   "measured_discrepancy": 0.41940845953738254,
+   "tolerance": 1.0,
+   "passed": true,
+   "elapsed_s": 6.9999,
+   "details": {
+    "bernu12_1mag_diff_meV": 7.105427357601002e-14,
+    "ss_dimer_diff": 1.1102230246251565e-16,
+    "fisher_mc_diff_meV": 0.0016657923648246559,
+    "fisher_mc_max_z": 1.6776338381495302,
+    "fisher_mc_err_meV": [
+     0.0011836286339697536,
+     0.0007953232897041775,
+     0.0009556565046376376
+    ]
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "bernu12_1magnon_ed_vs_colpa_lswt",
+     "measured": 7.105427357601002e-14,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 7.4223249831889575,
+     "tolerance_to_signal": 1.3472867359822285e-12,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "lswt"
+     ],
+     "against": [
+      "plateaus"
+     ],
+     "reference": "1-magnon sector ED (LSWT is exact above saturation)"
+    },
+    {
+     "name": "ss_dimer_product_state",
+     "measured": 1.1102230246251565e-16,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.375,
+     "tolerance_to_signal": 2.6666666666666665e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "lab",
+      "camps",
+      "plateaus"
+     ],
+     "against": [],
+     "reference": "Shastry-Sutherland dimer singlet, -3/8 J per spin"
+    },
+    {
+     "name": "fisher_vs_classical_mc_z",
+     "measured": 1.6776338381495302,
+     "tolerance": 4.0,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "z-score in units of the MC error bar",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "classical_mc"
+     ],
+     "against": [],
+     "reference": "Fisher (1964)"
+    }
+   ]
+  },
+  {
+   "suite": "spin_ice_cmc_and_ewald",
+   "title": "2^16 Exact Partition Function vs Deterministic Loop+BKL CMC & 3D Ewald (N=1/3) vs Open-Sphere Dipole Sum",
+   "methods_compared": [
+    "Exact_2^16_Boltzmann",
+    "Loop_BKL_Deterministic_CMC",
+    "Ewald_vs_Spherical_Direct_Sum"
+   ],
+   "metric_name": "max(|ΔE_CMC| [K], |ΔB_Ewald| [T])",
+   "measured_discrepancy": 0.0220703243587147,
+   "tolerance": 0.045,
+   "passed": true,
+   "elapsed_s": 2.1614,
+   "details": {
+    "cmc_vs_exact_K": 0.0220703243587147,
+    "ewald_vs_sphere_T": 0.0003901276263889031
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "loop_bkl_cmc_u_vs_exact_partition_function: stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+   ],
+   "checks": [
+    {
+     "name": "loop_bkl_cmc_u_vs_exact_partition_function",
+     "measured": 0.0220703243587147,
+     "tolerance": 0.045,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.3553265824413647,
+     "tolerance_to_signal": 0.03320232966945945,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "spin_ice"
+     ],
+     "against": [
+      "spin_ice"
+     ],
+     "reference": "exact 2^16-state partition function"
+    },
+    {
+     "name": "ewald_q0_field_vs_open_sphere_sum",
+     "measured": 0.0003901276263889031,
+     "tolerance": 0.003,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 4.064755229468818,
+     "tolerance_to_signal": 0.0007380518212389482,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "spin_ice"
+     ],
+     "against": [
+      "inline_lattice_sum"
+     ],
+     "reference": "direct dipole sum over a sphere of radius 12 a (written in the suite)"
+    }
+   ]
+  },
+  {
+   "suite": "thermal_hall_and_bec_qcp",
+   "title": "Colpa c2 Berry vs 1-Magnon Bloch, Triplon vs 4-Spin ED, Kubo+2M_E/T Ward & BEC LSWT",
+   "methods_compared": [
+    "Colpa_c2_vs_1Magnon_Bloch",
+    "Triplon_vs_4Spin_ED",
+    "Kubo_QinNiuShi_Ward",
+    "BEC_LSWT"
+   ],
+   "metric_name": "max(Berry/dimer/Ward/LSWT residual)",
+   "measured_discrepancy": 3.9968028886505635e-15,
+   "tolerance": 1e-07,
+   "passed": true,
+   "elapsed_s": 0.5645,
+   "details": {
+    "bec_maxwell_residual_diagnostic_muB_per_K": 4.1286592200595607e-13
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "random_u1_gauge_invariance: reference is self consistency",
+    "open_cluster_origin_shift_invariance: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "colpa_berry_omega_vs_1magnon_bloch",
+     "measured": 3.9968028886505635e-15,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [
+      "thermal_hall"
+     ],
+     "reference": "exact 1-magnon Bloch Hamiltonian (separate code path)"
+    },
+    {
+     "name": "colpa_kappa_vs_1magnon_bloch",
+     "measured": 1.6653345369377348e-16,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [
+      "thermal_hall"
+     ],
+     "reference": "exact 1-magnon Bloch Hamiltonian (separate code path)"
+    },
+    {
+     "name": "random_u1_gauge_invariance",
+     "measured": 6.938893903907228e-17,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "Berry curvature under a random U(1) gauge",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "isolated_dimer_triplon_vs_4spin_ed",
+     "measured": 1.7763568394002505e-15,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [
+      "thermal_hall"
+     ],
+     "reference": "16-state 4-spin ED"
+    },
+    {
+     "name": "open_cluster_kubo_ward_identity",
+     "measured": 1.3010426069826053e-18,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [],
+     "reference": "Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent"
+    },
+    {
+     "name": "open_cluster_origin_shift_invariance",
+     "measured": 4.336808689942018e-19,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "thermal_hall"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "bec_lswt_vs_exact_1magnon_dispersion",
+     "measured": 4.440892098500626e-16,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.3508353867785647,
+     "tolerance_to_signal": 7.402826501197697e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "lswt",
+      "bec_qcp"
+     ],
+     "against": [],
+     "reference": "exact 1-magnon dispersion above the saturation field"
+    }
+   ]
+  },
+  {
+   "suite": "disorder_sdrg_stretched_nmr",
+   "title": "Log-SDRG vs 4-Spin ED (relative gap), Pollak-Johnston beta=1/2 & Local-vs-Bulk Identity Guards",
+   "methods_compared": [
+    "Log_SDRG_vs_4Spin_ED",
+    "Pollak_Johnston_Laplace",
+    "Local_vs_Bulk_Identity_Guard"
+   ],
+   "metric_name": "max(rel_Δgap_SDRG / (2 J_weak/J_strong), |Δβ_Johnston| / 2.5e-3)",
+   "measured_discrepancy": 0.6265421002134811,
+   "tolerance": 1.0,
+   "passed": true,
+   "elapsed_s": 0.0191,
+   "details": {
+    "sdrg_gap_ed_meV": 3.596298486097105e-05,
+    "sdrg_gap_rg_meV": 3.562499999999997e-05,
+    "sdrg_rel_err": 0.009398131503202217,
+    "sdrg_tol": 0.015,
+    "johnston_err": 0.0,
+    "identity_chi_sum_residual": 4.336808689942018e-18,
+    "identity_first_moment_residual_percent": 2.7755575615628914e-16
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "site_sum_identity_chi: reference is self consistency",
+    "site_sum_identity_first_moment: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "sdrg_gap_vs_4spin_ed",
+     "measured": 0.009398131503202217,
+     "tolerance": 0.015,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.015,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "relative gap error; tolerance = 2 J_weak/J_strong (perturbative order)",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "disorder"
+     ],
+     "against": [
+      "inline_dense_ed"
+     ],
+     "reference": "4-spin dense ED"
+    },
+    {
+     "name": "pollak_johnston_beta_half",
+     "measured": 0.0,
+     "tolerance": 0.0025,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.5,
+     "tolerance_to_signal": 0.005,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "fitter on noise-free synthetic data with known answer",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "disorder"
+     ],
+     "against": [],
+     "reference": "Pollak-Johnston: <T1> = 2 T1* for beta = 1/2"
+    },
+    {
+     "name": "site_sum_identity_chi",
+     "measured": 4.336808689942018e-18,
+     "tolerance": 1e-10,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "algebraic identity; guards site indexing only",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "disorder"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "site_sum_identity_first_moment",
+     "measured": 2.7755575615628914e-16,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "algebraic identity; guards site indexing only",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "disorder"
+     ],
+     "against": [],
+     "reference": ""
+    }
+   ]
+  },
+  {
+   "suite": "abinitio_wannier_gipaw_covariance",
+   "title": "Wannier90 -> 2-Site Lowdin 3x3 J_ij vs RLK, Local SO(3)^N Frame Covariance & GIPAW EFG PAS Identity",
+   "methods_compared": [
+    "Wannier_Lowdin_vs_RLK",
+    "Global_vs_Local_SO3_Frames",
+    "EFG_Cartesian_vs_PAS_NMR"
+   ],
+   "metric_name": "max(|ΔJ_RLK|, |ΔE_SO3|, |Δχ_SO3|, |ΔH_Q|)",
+   "measured_discrepancy": 4.486523845809859e-05,
+   "tolerance": 0.001,
+   "passed": true,
+   "elapsed_s": 0.0264,
+   "details": {},
+   "strength": "mixed",
+   "weak_reasons": [
+    "local_so3_frame_covariance_e0: reference is self consistency",
+    "local_so3_frame_covariance_chi: reference is self consistency",
+    "wannier_orbital_gauge_invariance: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "wannier_lowdin_j_vs_rau_lee_kee",
+     "measured": 4.486523845809859e-05,
+     "tolerance": 0.001,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.010476190476190476,
+     "tolerance_to_signal": 0.09545454545454546,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "abinitio",
+      "downfolding"
+     ],
+     "against": [],
+     "reference": "Rau-Lee-Kee closed form"
+    },
+    {
+     "name": "local_so3_frame_covariance_e0",
+     "measured": 0.0,
+     "tolerance": 0.001,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "same solver on a site-rotated model",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "abinitio"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "local_so3_frame_covariance_chi",
+     "measured": 2.7755575615628914e-17,
+     "tolerance": 0.001,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "same solver on a site-rotated model",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "abinitio"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "wannier_orbital_gauge_invariance",
+     "measured": 8.881784197001252e-15,
+     "tolerance": 0.001,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "abinitio"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "efg_cartesian_vs_pas_hamiltonian",
+     "measured": 0.0,
+     "tolerance": 0.001,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "abinitio"
+     ],
+     "against": [
+      "abinitio"
+     ],
+     "reference": "principal-axis H_Q(nu_Q, eta) (separate code path)"
+    }
+   ]
+  },
+  {
+   "suite": "automatic_symmetry_reduction",
+   "title": "SU(2) Wigner-Eckart, Tilted-Axis U(1)_n & Coupled Spin-Space Irreps vs Unreduced Full-Space ED",
+   "methods_compared": [
+    "SU2_Wigner_Eckart_Irreps",
+    "Tilted_U1_n_Irreps",
+    "SpinSpace_C3v_JKGamma_vs_Full_ED"
+   ],
+   "metric_name": "max(|ΔE_spec|, |Δχ_3x3|, |ΔS_3x3(q,ω)|, |Δ(1/T1)|/|1/T1|)",
+   "measured_discrepancy": 5.771900581815968e-14,
+   "tolerance": 1e-11,
+   "passed": true,
+   "elapsed_s": 2.9483,
+   "details": {},
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "su2_wigner_eckart_irreps_vs_unreduced",
+     "measured": 3.8191672047105385e-14,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "spectrum, S_ab(q, w; T), 1/T1",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "symmetry"
+     ],
+     "against": [
+      "ftlm",
+      "thermo_dynamics"
+     ],
+     "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann"
+    },
+    {
+     "name": "tilted_u1_irreps_vs_unreduced",
+     "measured": 2.842192627001133e-14,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "spectrum, S_ab(q, w; T), chi_ab, 1/T1",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "symmetry"
+     ],
+     "against": [
+      "ftlm",
+      "thermo_dynamics"
+     ],
+     "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann"
+    },
+    {
+     "name": "coupled_c3v_spin_space_irreps_vs_unreduced",
+     "measured": 5.771900581815968e-14,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "spectrum, S_ab(q, w; T)",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "symmetry"
+     ],
+     "against": [
+      "ftlm",
+      "thermo_dynamics"
+     ],
+     "reference": "unreduced full-2^N spectrum, Gibbs and Lehmann"
+    }
+   ]
+  },
+  {
+   "suite": "fluctuation_pairing_rpa",
+   "title": "Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Hubbard Formula & FS Gap-Equation d-Wave Benchmark",
+   "methods_compared": [
+    "k_space_RPA",
+    "real_space_cluster_RPA",
+    "scalar_Hubbard_RPA_formula",
+    "FS_linearized_gap_equation"
+   ],
+   "metric_name": "max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
+   "measured_discrepancy": 3.130758126946266e-15,
+   "tolerance": 1e-09,
+   "passed": true,
+   "elapsed_s": 0.0405,
+   "details": {
+    "leading_irrep": "B1g",
+    "alpha_spin": 0.9499999999999998
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "gap_equation_eigen_residual: reference is self consistency",
+    "pairing_vertex_hermiticity: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "k_space_rpa_vs_real_space_rpa",
+     "measured": 7.216653975236964e-16,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.42716515028582086,
+     "tolerance_to_signal": 2.341014943121856e-09,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing"
+     ],
+     "against": [
+      "fluctuation_pairing"
+     ],
+     "reference": "real-space cluster RPA on the same torus (separate code path)"
+    },
+    {
+     "name": "multi_orbital_rpa_vs_scalar_formula",
+     "measured": 4.440892098500626e-16,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.1225687099613069,
+     "tolerance_to_signal": 8.908140687748801e-10,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing"
+     ],
+     "against": [],
+     "reference": "single-band chi0 / (1 -/+ U chi0)"
+    },
+    {
+     "name": "gap_equation_eigen_residual",
+     "measured": 1.9119020192537622e-15,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "pairing_vertex_hermiticity",
+     "measured": 3.130758126946266e-15,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "square_lattice_leading_irrep_is_b1g",
+     "measured": 0.0,
+     "tolerance": 0.5,
+     "passed": true,
+     "reference_kind": "literature",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "qualitative: 0 if the leading irrep is B1g (d_x2-y2), 1 otherwise",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing"
+     ],
+     "against": [],
+     "reference": "Scalapino, Rev. Mod. Phys. 84, 1383 (2012)"
+    }
+   ]
+  },
+  {
+   "suite": "tpq_and_zero_t_mps_dynamics",
+   "title": "cTPQ/mTPQ Tangent Kubo & Real-Time S(q,w) vs Exact Gibbs/Lehmann, plus T=0 Lanczos ED vs CAMPS Chebyshev-MPS vs TDVP2",
+   "methods_compared": [
+    "cTPQ_mTPQ_TangentKubo",
+    "Exact_Full_Gibbs",
+    "Exact_Lehmann_Dynamics",
+    "CAMPS_Chebyshev_MPS",
+    "TwoSite_TDVP"
+   ],
+   "metric_name": "max(|Δu_TPQ|, 0.25·rel_Δχ, |ΔM0_T0|) and z(S_TPQ vs S_Lehmann) <= 3.5",
+   "measured_discrepancy": 0.007374742260103984,
+   "tolerance": 0.025,
+   "passed": true,
+   "elapsed_s": 104.4158,
+   "details": {
+    "tpq_u_err_meV": 0.0034325248499913474,
+    "tpq_u_z": 0.7275226830623044,
+    "tpq_chi_rel": 0.029498969040415934,
+    "tpq_dynamics_rel_l2_err": 0.03972670913156959,
+    "tpq_dynamics_rel_l2_sem": 0.04134741566132612,
+    "tpq_dynamics_z": 0.9608027127249832,
+    "tpq_dynamics_z_tol": 3.5,
+    "tpq_kms_residual": 0.29436444914776927,
+    "exact_kms_residual_same_window": 0.007269341671717247,
+    "z0_m0_err": 3.1086244689504383e-15
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "tpq_u_vs_exact_gibbs: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "tpq_chi_vs_exact_gibbs: stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+   ],
+   "checks": [
+    {
+     "name": "tpq_u_vs_exact_gibbs",
+     "measured": 0.0034325248499913474,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.5076536947294316,
+     "tolerance_to_signal": 0.04924616970102909,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "tpq"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^N Lehmann Gibbs"
+    },
+    {
+     "name": "tpq_chi_vs_exact_gibbs",
+     "measured": 0.029498969040415934,
+     "tolerance": 0.1,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.1,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "tpq"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^N Lehmann Gibbs"
+    },
+    {
+     "name": "tpq_realtime_sqw_vs_exact_lehmann_z",
+     "measured": 0.9608027127249832,
+     "tolerance": 3.5,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "z-score from 8 independent batches; 50% temperature error gives z >= 3.7",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "tpq"
+     ],
+     "against": [
+      "thermo_dynamics"
+     ],
+     "reference": "exact Lehmann S(q, w; T)"
+    },
+    {
+     "name": "zero_t_static_sq_ed_vs_mps",
+     "measured": 3.1086244689504383e-15,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "mps_dynamics",
+      "camps"
+     ],
+     "against": [
+      "mps_dynamics"
+     ],
+     "reference": "T = 0 Lanczos ED (separate code path)"
+    }
+   ]
+  },
+  {
+   "suite": "analytic_continuation_spectroscopy",
+   "title": "Nevanlinna/Pick vs Bryan-MaxEnt vs Pade vs Exact Lehmann SIAM & Real-Frequency FLEX ARPES / Optical Drude",
+   "methods_compared": [
+    "Nevanlinna_Pick_80Digit",
+    "Bryan_SVD_MaxEnt",
+    "Thiele_Pade_80Digit",
+    "Exact_Lehmann_SIAM_and_FLEX"
+   ],
+   "metric_name": "max(L1_Nev/ctrl / 0.5, L1_Pade/ctrl / 1, rel|σ_xx-σ_yy| / 1e-9, (1-cos_min) / 0.1)",
+   "measured_discrepancy": 0.8686723537314942,
+   "tolerance": 1.0,
+   "passed": true,
+   "elapsed_s": 2.082,
+   "details": {
+    "l1_error_over_min_control": {
+     "nevanlinna": 0.2894739461189463,
+     "maxent": 1.5955184523043362,
+     "pade": 0.8686723537314942
+    },
+    "l1_rel_errors": {
+     "nevanlinna": 0.09869083386151198,
+     "maxent": 0.543962759379532,
+     "pade": 0.2961579102078381
+    },
+    "control_l1_rel_distances": {
+     "U_x0.8": 0.3701499632796109,
+     "U_x1.2": 0.4148195944769284,
+     "eps_f_+0.3meV": 0.34093166305529765
+    },
+    "maxent_resolution_limited": true,
+    "min_cosine_vs_exact": 0.9233656651750436,
+    "exact_window_loss": 0.028868523249203748,
+    "optical_c4_rel": 2.975228608106536e-11
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "nevanlinna_l1_over_wrong_model_l1: tolerance is 0.5 x the signal",
+    "pade_l1_over_wrong_model_l1: tolerance is 1 x the signal",
+    "maxent_one_minus_cosine_vs_exact: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U"
+   ],
+   "checks": [
+    {
+     "name": "nevanlinna_l1_over_wrong_model_l1",
+     "measured": 0.2894739461189463,
+     "tolerance": 0.5,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.5,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.5 x the signal"
+     ],
+     "note": "< 1 resolves U +- 20% / eps_f + 0.3 meV",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "analytic_continuation"
+     ],
+     "against": [
+      "dmft"
+     ],
+     "reference": "exact multi-sector Lehmann A_f(w)"
+    },
+    {
+     "name": "pade_l1_over_wrong_model_l1",
+     "measured": 0.8686723537314942,
+     "tolerance": 1.0,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1.0,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 1 x the signal"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "analytic_continuation"
+     ],
+     "against": [
+      "dmft"
+     ],
+     "reference": "exact multi-sector Lehmann A_f(w)"
+    },
+    {
+     "name": "maxent_one_minus_cosine_vs_exact",
+     "measured": 0.07663433482495641,
+     "tolerance": 0.1,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.1,
+     "weak": true,
+     "weak_reasons": [
+      "qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U",
+     "subject": [
+      "analytic_continuation"
+     ],
+     "against": [
+      "dmft"
+     ],
+     "reference": "exact multi-sector Lehmann A_f(w)"
+    },
+    {
+     "name": "flex_optical_c4",
+     "measured": 2.975228608106536e-11,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-09,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_flex",
+      "analytic_continuation"
+     ],
+     "against": [],
+     "reference": "C4 symmetry: sigma_xx = sigma_yy"
+    }
+   ]
+  },
+  {
+   "suite": "rixs_and_magnetic_raman",
+   "title": "2D Kitaev Majorana BdG vs Spin ED Loudon-Fleury Raman, Knolle Isotropy & Kramers-Heisenberg vs UCL RIXS",
+   "methods_compared": [
+    "Kitaev_Majorana_BdG_Raman",
+    "Full_2^P_Spin_ED_Raman",
+    "Kramers_Heisenberg_BiCGSTAB",
+    "UCL_RIXS"
+   ],
+   "metric_name": "max(|ΔI_Raman|, |I_xx-I_xy|, rel_L2(KH-UCL), |SC(q=0)|)",
+   "measured_discrepancy": 0.008435955990777688,
+   "tolerance": 0.018,
+   "passed": true,
+   "elapsed_s": 0.2474,
+   "details": {
+    "raman_maj_vs_ed": 1.0047518372857667e-14,
+    "knolle_isotropy_err": 2.220446049250313e-16,
+    "kh_vs_ucl_rel_l2": 0.008435955990777688
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "raman_free_majorana_vs_spin_ed",
+     "measured": 1.0047518372857667e-14,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.5821927515258857,
+     "tolerance_to_signal": 1.7176441949493037e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "rixs_raman",
+      "kitaev"
+     ],
+     "against": [
+      "rixs_raman"
+     ],
+     "reference": "full-2^P spin ED Loudon-Fleury Raman"
+    },
+    {
+     "name": "raman_isotropic_kitaev_xx_eq_xy_a1g_zero",
+     "measured": 2.220446049250313e-16,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.4774401675320552,
+     "tolerance_to_signal": 2.094503286493716e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "rixs_raman"
+     ],
+     "against": [],
+     "reference": "isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014))"
+    },
+    {
+     "name": "kramers_heisenberg_vs_ucl_rixs",
+     "measured": 0.008435955990777688,
+     "tolerance": 0.018,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.018,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "relative L2; UCL is the Gamma_core -> infinity limit, so agreement is approximate",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "rixs_raman"
+     ],
+     "against": [
+      "rixs_raman"
+     ],
+     "reference": "ultra-short core-hole lifetime limit"
+    },
+    {
+     "name": "su2_q0_spin_conserving_rixs_vanishes",
+     "measured": 0.0,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.0,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "rixs_raman"
+     ],
+     "against": [],
+     "reference": "SU(2): spin-conserving RIXS vanishes at q = 0"
+    }
+   ]
+  },
+  {
+   "suite": "broken_symmetry_sdw_rpa",
+   "title": "Broken-Symmetry SDW HF + Generalized RPA: Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & FD Response",
+   "methods_compared": [
+    "SDW_Ward_Takahashi_Goldstone",
+    "Ku_Berlijn_Lee_1x1_vs_2x2_Unfolding",
+    "SDW_FiniteDiff_vs_2Px2P_RPA"
+   ],
+   "metric_name": "max(WT_Goldstone, |ΔA_unfold|, |Δχ_unfold|, |Δ(dn/dh)_RPA|)",
+   "measured_discrepancy": 1.6881407383095848e-08,
+   "tolerance": 1e-07,
+   "passed": true,
+   "elapsed_s": 0.3422,
+   "details": {
+    "ward_takahashi_err": 1.8083072172515322e-13,
+    "arpes_unfold_err": 1.6342482922482304e-13,
+    "rpa_unfold_err": 1.27675647831893e-15,
+    "fd_vs_longitudinal_rpa_err": 1.6881407383095848e-08
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes: reference is self consistency",
+    "sublattice_rpa_unfolding_and_paramagnetic_isotropy: reference is self consistency"
+   ],
+   "checks": [
+    {
+     "name": "ward_takahashi_goldstone_mode",
+     "measured": 1.8083072172515322e-13,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-07,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "broken_symmetry_rpa"
+     ],
+     "against": [],
+     "reference": "Goldstone theorem of the conserving HF + RPA (relative residual)"
+    },
+    {
+     "name": "ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes",
+     "measured": 1.6342482922482304e-13,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "same solver on a 1x1 and a 2x2 cell",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "broken_symmetry_rpa"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "sublattice_rpa_unfolding_and_paramagnetic_isotropy",
+     "measured": 1.27675647831893e-15,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency"
+     ],
+     "note": "1x1 vs 2x2 cell; chi_xx = chi_zz in the paramagnet",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "broken_symmetry_rpa"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "hf_finite_difference_vs_longitudinal_rpa",
+     "measured": 1.6881407383095848e-08,
+     "tolerance": 1e-07,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "broken_symmetry_rpa"
+     ],
+     "against": [
+      "broken_symmetry_rpa"
+     ],
+     "reference": "central finite difference of the self-consistent HF"
+    }
+   ]
+  },
+  {
+   "suite": "sse_qmc",
+   "title": "Directed-Loop SSE QMC vs Exact Gibbs (Honeycomb H||a), Twisted-BC Stiffness, Worm χ_⊥ & Matsubara/MaxEnt",
+   "methods_compared": [
+    "DirectedLoop_SSE_QMC",
+    "Exact_Full_Gibbs",
+    "Exact_TwistedBC_d2F",
+    "Exact_Lehmann_Worm_ChiPerp_MaxEnt"
+   ],
+   "metric_name": "max(|Δu|, 0.25·rel_Δχ_∥, |Δρ_s|, |Δχ_zz(π,iΩ_m)|, 0.25·rel_Δχ_⊥)",
+   "measured_discrepancy": 0.006370910623706871,
+   "tolerance": 0.025,
+   "passed": true,
+   "elapsed_s": 21.2793,
+   "details": {
+    "z_scores": {
+     "u": 1.258855251861912,
+     "chi_parallel": 1.128174383480068,
+     "rho_s": 0.9360142489540635
+    },
+    "honeycomb_u_err_meV": 0.006370910623706871,
+    "honeycomb_chi_rel": 0.017128480229450637,
+    "twist_rho_s_err_meV": 0.00513202472168689,
+    "matsubara_pi_max_err": 0.004089672462265659,
+    "worm_chi_perp_pi_rel": 0.001880167503375962
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "sse_u_vs_exact_gibbs: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "sse_chi_parallel_vs_exact_gibbs: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "sse_winding_stiffness_vs_twisted_bc: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "sse_matsubara_chi_zz_vs_lehmann: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "sse_worm_chi_perp_vs_lehmann: stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+    "maxent_static_sum_rule: reference is self consistency",
+    "maxent_static_sum_rule: the static sum rule is imposed on the continuation as a constraint"
+   ],
+   "checks": [
+    {
+     "name": "sse_u_vs_exact_gibbs",
+     "measured": 0.006370910623706871,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.6303644537430093,
+     "tolerance_to_signal": 0.03965959668498717,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^8 Lehmann Gibbs"
+    },
+    {
+     "name": "sse_chi_parallel_vs_exact_gibbs",
+     "measured": 0.017128480229450637,
+     "tolerance": 0.1,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.1,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^8 Lehmann Gibbs"
+    },
+    {
+     "name": "sse_winding_stiffness_vs_twisted_bc",
+     "measured": 0.00513202472168689,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.4360294791894148,
+     "tolerance_to_signal": 0.0573355729215267,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [
+      "inline_dense_ed"
+     ],
+     "reference": "d^2F/dtheta^2 of the twisted ring (dense ED)"
+    },
+    {
+     "name": "sse_matsubara_chi_zz_vs_lehmann",
+     "measured": 0.004089672462265659,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.6900225689849103,
+     "tolerance_to_signal": 0.036230698999856495,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [
+      "inline_dense_ed"
+     ],
+     "reference": "Matsubara Lehmann sum (dense ED)"
+    },
+    {
+     "name": "sse_worm_chi_perp_vs_lehmann",
+     "measured": 0.001880167503375962,
+     "tolerance": 0.1,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.1,
+     "weak": true,
+     "weak_reasons": [
+      "stochastic estimate compared with an absolute tolerance, not in units of its error bar"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "stochastic estimate compared with an absolute tolerance, not in units of its error bar",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [
+      "inline_dense_ed"
+     ],
+     "reference": "static Kubo chi_perp (dense ED)"
+    },
+    {
+     "name": "maxent_static_sum_rule",
+     "measured": 1.6185592355366862e-16,
+     "tolerance": 0.025,
+     "passed": true,
+     "reference_kind": "self_consistency",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.025,
+     "weak": true,
+     "weak_reasons": [
+      "reference is self consistency",
+      "the static sum rule is imposed on the continuation as a constraint"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "the static sum rule is imposed on the continuation as a constraint",
+     "subject": [
+      "sse_qmc",
+      "analytic_continuation"
+     ],
+     "against": [],
+     "reference": ""
+    },
+    {
+     "name": "frustrated_xy_refusal",
+     "measured": 0.0,
+     "tolerance": 0.5,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": null,
+     "tolerance_to_signal": null,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "0 if refused with a cycle witness",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "sse_qmc"
+     ],
+     "against": [],
+     "reference": "an odd frustrated XY cycle has a sign problem"
+    }
+   ]
+  },
+  {
+   "suite": "tj_lattice_and_sw_limit",
+   "title": "Doped d=3 t-J (+3-Site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Sum Rule & TFD Purification",
+   "methods_compared": [
+    "Combinadic_tJ_ED",
+    "GradedJW_d3_FSA_DMRG",
+    "Parent_Hubbard_SW_Limit",
+    "TFD_Purification_d3"
+   ],
+   "metric_name": "max(|ΔE_DMRG|, |ΔP_BA|, |ΔW_Mott|, |Δu_TFD|)",
+   "measured_discrepancy": 2.7442702418514764e-05,
+   "tolerance": 0.015,
+   "passed": true,
+   "elapsed_s": 37.6948,
+   "details": {
+    "bilayer_ed_dmrg_energy_err": 1.3514544873749479e-05,
+    "bilayer_ed_dmrg_pair_BA_err": 2.7442702418514764e-05,
+    "sw_3site_energy_exponent": 2.1793339600680697,
+    "sw_3site_over_2site_err_ratio_U64": 0.0868722098172786,
+    "mott_2x_addition_sum_rule_err": 2.220446049250313e-16,
+    "grand_canonical_tfd_u_err_meV": 1.1595543125464403e-05
+   },
+   "strength": "mixed",
+   "weak_reasons": [
+    "graded_dmrg_interband_pairing_vs_ed: tolerance is 0.2 x the signal",
+    "sw_3site_error_ratio_at_U64: tolerance is 0.2 x the signal",
+    "sw_3site_energy_exponent_deficit: tolerance is 0.12 x the signal",
+    "eskes_meinders_sawatzky_weights: holds for any state of the projected space: tests the projected operators, not the dynamics"
+   ],
+   "checks": [
+    {
+     "name": "graded_dmrg_e0_vs_combinadic_ed",
+     "measured": 1.3514544873749479e-05,
+     "tolerance": 0.00025,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.7718525683943636,
+     "tolerance_to_signal": 0.00032389605248066907,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "tj_model"
+     ],
+     "against": [
+      "tj_model"
+     ],
+     "reference": "combinadic (D_occ, D_spin) sector ED"
+    },
+    {
+     "name": "graded_dmrg_interband_pairing_vs_ed",
+     "measured": 2.7442702418514764e-05,
+     "tolerance": 0.015,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.07543716618699536,
+     "tolerance_to_signal": 0.19884097929683173,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.2 x the signal"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "tj_model"
+     ],
+     "against": [
+      "tj_model"
+     ],
+     "reference": "combinadic (D_occ, D_spin) sector ED"
+    },
+    {
+     "name": "sw_3site_error_ratio_at_U64",
+     "measured": 0.0868722098172786,
+     "tolerance": 0.2,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.2,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.2 x the signal"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "effective_models",
+      "tj_model"
+     ],
+     "against": [],
+     "reference": "Schrieffer-Wolff: 3-site terms reduce the error from O(t/U) to O((t/U)^2)"
+    },
+    {
+     "name": "sw_3site_energy_exponent_deficit",
+     "measured": 0.0,
+     "tolerance": 0.25,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 2.0,
+     "tolerance_to_signal": 0.125,
+     "weak": true,
+     "weak_reasons": [
+      "tolerance is 0.12 x the signal"
+     ],
+     "note": "2 - fitted exponent",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "effective_models",
+      "tj_model"
+     ],
+     "against": [],
+     "reference": "Schrieffer-Wolff: energy error ~ U^-2 with 3-site terms"
+    },
+    {
+     "name": "eskes_meinders_sawatzky_weights",
+     "measured": 2.220446049250313e-16,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-11,
+     "weak": true,
+     "weak_reasons": [
+      "holds for any state of the projected space: tests the projected operators, not the dynamics"
+     ],
+     "note": "",
+     "details": {},
+     "weakness": "holds for any state of the projected space: tests the projected operators, not the dynamics",
+     "subject": [
+      "tj_model"
+     ],
+     "against": [],
+     "reference": "Eskes-Meinders-Sawatzky: removal 1 - x, addition 2x"
+    },
+    {
+     "name": "grand_canonical_purification_u_vs_exact_gibbs",
+     "measured": 1.1595543125464403e-05,
+     "tolerance": 0.015,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.49678394334112136,
+     "tolerance_to_signal": 0.030194212596964125,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "tj_model"
+     ],
+     "reference": "grand-canonical exact Gibbs"
+    }
+   ]
+  }
+ ],
+ "provenance": {
+  "equipoise_version": "0.9.2",
+  "git_commit": "4cc9cbe41260ae473c306e2bafb8a0b0667f5b8e",
+  "git_dirty": false,
+  "git_describe": "v0.9.2-6-g4cc9cbe",
+  "timestamp_utc": "2026-12-14T16:57:36Z",
+  "python_version": "3.13.18",
+  "numpy_version": "2.5.3",
+  "backend": "python"
+ }
+}

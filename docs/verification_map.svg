@@ -1,0 +1,306 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 970" width="1300" height="970" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif">
+<style>.vm-edge{fill:none;stroke-linecap:round}.vm-dim .vm-edge{opacity:.08}.vm-dim .vm-edge.hl{opacity:.95}.vm-dim .vm-node{opacity:.35}.vm-dim .vm-node.hl{opacity:1}</style>
+<rect x="0" y="0" width="1300" height="970" fill="#ffffff"/>
+<path d="M 485.5 48.0 A 434.0 434.0 0 0 1 897.9 357.9" stroke="#2563eb" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-0" d="M 485.6 39.0 A 443.0 443.0 0 0 1 906.5 355.3" fill="none"/>
+<text font-size="15" font-weight="700" fill="#2563eb"><textPath href="#vm-fam-0" startOffset="50%" text-anchor="middle" dominant-baseline="auto">Ground states &amp; tensor networks</textPath></text>
+<path d="M 899.8 364.6 A 434.0 434.0 0 0 1 797.4 780.1" stroke="#0d9488" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-1" d="M 807.6 789.7 A 448.0 448.0 0 0 0 913.3 360.8" fill="none"/>
+<text font-size="15" font-weight="700" fill="#0d9488"><textPath href="#vm-fam-1" startOffset="50%" text-anchor="middle" dominant-baseline="hanging">Finite temperature &amp; Monte Carlo</textPath></text>
+<path d="M 792.6 785.2 A 434.0 434.0 0 0 1 555.1 909.8" stroke="#7c3aed" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-2" d="M 557.4 923.6 A 448.0 448.0 0 0 0 802.6 794.9" fill="none"/>
+<text font-size="15" font-weight="700" fill="#7c3aed"><textPath href="#vm-fam-2" startOffset="50%" text-anchor="middle" dominant-baseline="hanging">Dynamics &amp; spectroscopy</textPath></text>
+<path d="M 548.2 910.9 A 434.0 434.0 0 0 1 196.8 809.2" stroke="#db2777" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-3" d="M 187.6 819.7 A 448.0 448.0 0 0 0 550.3 924.8" fill="none"/>
+<text font-size="15" font-weight="700" fill="#db2777"><textPath href="#vm-fam-3" startOffset="50%" text-anchor="middle" dominant-baseline="hanging">Correlated electrons &amp; impurities</textPath></text>
+<path d="M 191.6 804.5 A 434.0 434.0 0 0 1 48.5 503.0" stroke="#d97706" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-4" d="M 34.5 503.6 A 448.0 448.0 0 0 0 182.2 814.9" fill="none"/>
+<text font-size="15" font-weight="700" fill="#d97706"><textPath href="#vm-fam-4" startOffset="50%" text-anchor="middle" dominant-baseline="hanging">Materials, crystal fields &amp; NMR</textPath></text>
+<path d="M 48.2 496.0 A 434.0 434.0 0 0 1 308.7 84.1" stroke="#65a30d" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-5" d="M 39.2 496.3 A 443.0 443.0 0 0 1 305.1 75.9" fill="none"/>
+<text font-size="15" font-weight="700" fill="#65a30d"><textPath href="#vm-fam-5" startOffset="50%" text-anchor="middle" dominant-baseline="auto">Defects &amp; quantum sensing</textPath></text>
+<path d="M 315.1 81.4 A 434.0 434.0 0 0 1 478.5 48.0" stroke="#475569" stroke-width="7" fill="none" opacity="0.85"/>
+<path id="vm-fam-6" d="M 311.6 73.1 A 443.0 443.0 0 0 1 478.4 39.0" fill="none"/>
+<text font-size="15" font-weight="700" fill="#475569"><textPath href="#vm-fam-6" startOffset="50%" text-anchor="middle" dominant-baseline="auto">Exact group sampling</textPath></text>
+<g id="vm-edges">
+<circle cx="486.1" cy="709.0" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>dmft → dmft
+[impurity_and_dmft] bethe_dmft_fixed_point_residual: 6.6e-04 / 5.0e-03 — WEAK: reference is self consistency</title></circle>
+<circle cx="574.8" cy="689.2" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>thermal_hall → thermal_hall
+[thermal_hall_and_bec_qcp] random_u1_gauge_invariance: 6.9e-17 / 1.0e-07 — WEAK: reference is self consistency
+[thermal_hall_and_bec_qcp] open_cluster_origin_shift_invariance: 4.3e-19 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
+<circle cx="671.1" cy="607.5" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>disorder → disorder
+[disorder_sdrg_stretched_nmr] site_sum_identity_chi: 4.3e-18 / 1.0e-10 — WEAK: reference is self consistency
+[disorder_sdrg_stretched_nmr] site_sum_identity_first_moment: 2.8e-16 / 1.0e-08 — WEAK: reference is self consistency</title></circle>
+<circle cx="278.7" cy="583.0" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>abinitio → abinitio
+[abinitio_wannier_gipaw_covariance] local_so3_frame_covariance_e0: 0 / 1.0e-03 — WEAK: reference is self consistency
+[abinitio_wannier_gipaw_covariance] local_so3_frame_covariance_chi: 2.8e-17 / 1.0e-03 — WEAK: reference is self consistency
+[abinitio_wannier_gipaw_covariance] wannier_orbital_gauge_invariance: 8.9e-15 / 1.0e-03 — WEAK: reference is self consistency</title></circle>
+<circle cx="467.9" cy="708.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>fluctuation_pairing → fluctuation_pairing
+[fluctuation_pairing_rpa] gap_equation_eigen_residual: 1.9e-15 / 1.0e-09 — WEAK: reference is self consistency
+[fluctuation_pairing_rpa] pairing_vertex_hermiticity: 3.1e-15 / 1.0e-09 — WEAK: reference is self consistency</title></circle>
+<circle cx="349.0" cy="665.9" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>broken_symmetry_rpa → broken_symmetry_rpa
+[broken_symmetry_sdw_rpa] ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes: 1.6e-13 / 1.0e-07 — WEAK: reference is self consistency
+[broken_symmetry_sdw_rpa] sublattice_rpa_unfolding_and_paramagnetic_isotropy: 1.3e-15 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
+<circle cx="701.2" cy="541.2" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>sse_qmc → sse_qmc
+[sse_qmc] maxent_static_sum_rule: 1.6e-16 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
+<circle cx="606.8" cy="671.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → analytic_continuation
+[sse_qmc] maxent_static_sum_rule: 1.6e-16 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
+<path d="M 713.1 425.0 Q 551.3 451.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>ftlm → analytic
+[finite_t_four_way] free_xx_exact_chi_zz_vs_exact_full vs Jordan-Wigner free fermions: 3.5e-17 / 5.0e-03 — WEAK: tolerance is 0.19 x the signal</title></path>
+<path d="M 716.9 443.8 Q 540.3 470.1 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>sectors → ftlm
+[finite_t_four_way] sector_exact_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 1.1e-16 / 5.0e-03 — WEAK: tolerance is 0.19 x the signal</title></path>
+<path d="M 719.2 501.2 Q 540.5 477.3 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>purification → ftlm
+[finite_t_four_way] purification_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 2.2e-06 / 5.0e-03 — WEAK: tolerance is 0.19 x the signal</title></path>
+<circle cx="692.7" cy="566.4" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>spin_ice → spin_ice
+[spin_ice_cmc_and_ewald] loop_bkl_cmc_u_vs_exact_partition_function vs exact 2^16-state partition function: 0.022 / 0.045 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar</title></circle>
+<path d="M 720.0 482.0 Q 540.6 474.9 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>tpq → ftlm
+[tpq_and_zero_t_mps_dynamics] tpq_u_vs_exact_gibbs vs full-2^N Lehmann Gibbs: 3.4e-03 / 0.025 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar
+[tpq_and_zero_t_mps_dynamics] tpq_chi_vs_exact_gibbs vs full-2^N Lehmann Gibbs: 0.029 / 0.1 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar</title></path>
+<path d="M 617.2 677.9 Q 500.1 536.2 491.6 719.8" class="vm-edge" stroke="#2563eb" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.29 / 0.5 — WEAK: tolerance is 0.5 x the signal
+[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.87 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] maxent_one_minus_cosine_vs_exact vs exact multi-sector Lehmann A_f(w): 0.077 / 0.1 — WEAK: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U</title></path>
+<path d="M 713.1 539.0 Q 539.8 482.0 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>sse_qmc → ftlm
+[sse_qmc] sse_u_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 6.4e-03 / 0.025 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar
+[sse_qmc] sse_chi_parallel_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 0.017 / 0.1 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar</title></path>
+<path d="M 713.1 539.0 Q 564.5 508.7 526.0 514.0" class="vm-edge" stroke="#2563eb" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>sse_qmc → inline
+[sse_qmc] sse_winding_stiffness_vs_twisted_bc vs d^2F/dtheta^2 of the twisted ring (dense ED): 5.1e-03 / 0.025 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar
+[sse_qmc] sse_matsubara_chi_zz_vs_lehmann vs Matsubara Lehmann sum (dense ED): 4.1e-03 / 0.025 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar
+[sse_qmc] sse_worm_chi_perp_vs_lehmann vs static Kubo chi_perp (dense ED): 1.9e-03 / 0.1 — WEAK: stochastic estimate compared with an absolute tolerance, not in units of its error bar</title></path>
+<circle cx="660.4" cy="341.7" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>tj_model → tj_model
+[tj_lattice_and_sw_limit] graded_dmrg_interband_pairing_vs_ed vs combinadic (D_occ, D_spin) sector ED: 2.7e-05 / 0.015 — WEAK: tolerance is 0.2 x the signal</title></circle>
+<path d="M 683.2 354.8 Q 542.3 430.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>effective_models → analytic
+[tj_lattice_and_sw_limit] sw_3site_error_ratio_at_U64 vs Schrieffer-Wolff: 3-site terms reduce the error from O(t/U) to O((t/U)^2): 0.087 / 0.2 — WEAK: tolerance is 0.2 x the signal
+[tj_lattice_and_sw_limit] sw_3site_energy_exponent_deficit vs Schrieffer-Wolff: energy error ~ U^-2 with 3-site terms: 0 / 0.25 — WEAK: tolerance is 0.12 x the signal</title></path>
+<path d="M 672.3 339.0 Q 539.1 425.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>tj_model → analytic
+[tj_lattice_and_sw_limit] sw_3site_error_ratio_at_U64 vs Schrieffer-Wolff: 3-site terms reduce the error from O(t/U) to O((t/U)^2): 0.087 / 0.2 — WEAK: tolerance is 0.2 x the signal
+[tj_lattice_and_sw_limit] sw_3site_energy_exponent_deficit vs Schrieffer-Wolff: energy error ~ U^-2 with 3-site terms: 0 / 0.25 — WEAK: tolerance is 0.12 x the signal
+[tj_lattice_and_sw_limit] eskes_meinders_sawatzky_weights vs Eskes-Meinders-Sawatzky: removal 1 - x, addition 2x: 2.2e-16 / 1.0e-11 — WEAK: holds for any state of the projected space: tests the projected operators, not the dynamics</title></path>
+<path d="M 529.6 248.8 Q 489.1 423.1 491.6 244.2" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
+[kitaev_representations] free_majorana_e0_vs_ed vs Lanczos ED of the spin model: 2.0e-11 / 1.0e-06
+[stabilizer_toric_code] stabilizer_tableau_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
+<path d="M 584.0 267.0 Q 496.0 425.4 491.6 244.2" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>camps → lab
+[kitaev_representations] camps_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-06
+[stabilizer_toric_code] chi1_camps_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
+<path d="M 716.9 443.8 Q 517.3 448.1 529.6 248.8" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>sectors → kitaev
+[kitaev_representations] flux_sectors_u_vs_majorana vs free-Majorana Pfaffian thermodynamics: 8.9e-16 / 1.0e-06
+[kitaev_representations] flux_sectors_quench_vs_majorana vs free-Majorana 2-vison quench: 4.9e-14 / 1.0e-06</title></path>
+<path d="M 529.6 248.8 Q 517.3 448.1 716.9 443.8" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>kitaev → sectors
+[kitaev_representations] vortex_free_twist_energy vs spin-space flux-sector ground energy: 7.4e-16 / 1.0e-06</title></path>
+<path d="M 397.6 259.5 Q 472.6 424.5 491.6 244.2" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>clifford → lab
+[stabilizer_toric_code] stabilizer_tableau_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
+<path d="M 601.0 275.9 Q 517.7 407.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>spin1 → analytic
+[spin1_aklt_spt] aklt_bond_energy vs AKLT exact bond energy -2/3: 3.3e-11 / 1.0e-08</title></path>
+<circle cx="591.1" cy="283.0" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>spin1 → spin1
+[spin1_aklt_spt] u1_sector_ed_e0_vs_aklt_mps vs chi = 2 AKLT MPS: 0 / 1.0e-08
+[spin1_aklt_spt] fsa_dmrg_e0_vs_aklt_mps vs chi = 2 AKLT MPS: 0 / 1.0e-08</title></circle>
+<circle cx="621.7" cy="303.0" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>fermion → fermion
+[fermion_kondo_camps] hubbard_fermionic_camps_e0_vs_ed vs canonical (N_up, N_dn) sector ED: 0 / 1.0e-04
+[fermion_kondo_camps] hubbard_mps_e0_vs_ed vs canonical (N_up, N_dn) sector ED: 0 / 1.0e-04</title></circle>
+<circle cx="635.6" cy="314.9" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>kondo → kondo
+[fermion_kondo_camps] kondo_hybrid_camps_e0_vs_ed vs canonical (N_c, 2S^z) sector ED: 0 / 1.0e-04</title></circle>
+<path d="M 713.1 425.0 Q 551.3 451.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>ftlm → analytic
+[finite_t_four_way] free_xx_exact_u_vs_exact_full vs Jordan-Wigner free fermions: 1.7e-16 / 5.0e-03</title></path>
+<path d="M 716.9 443.8 Q 540.3 470.1 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>sectors → ftlm
+[finite_t_four_way] sector_exact_u_vs_exact_full vs full-2^L Lehmann Gibbs: 3.3e-16 / 5.0e-03</title></path>
+<path d="M 719.2 501.2 Q 540.5 477.3 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>purification → ftlm
+[finite_t_four_way] purification_u_vs_exact_full vs full-2^L Lehmann Gibbs: 4.0e-06 / 5.0e-03</title></path>
+<circle cx="642.8" cy="642.2" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>thermo_dynamics → thermo_dynamics
+[dynamics_barthel_vs_lehmann] barthel_tfd_wightman_vs_lehmann vs exact full-spectrum Lehmann (separate code path): 1.0e-03 / 6.0e-03
+[dynamics_barthel_vs_lehmann] barthel_tfd_moriya_t1_vs_lehmann vs exact full-spectrum Lehmann (separate code path): 9.9e-05 / 0.06</title></circle>
+<path d="M 303.9 639.8 Q 428.6 516.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>downfolding → analytic
+[cef_downfolding_multilevel] fock_sw_vs_rau_lee_kee vs Rau-Lee-Kee closed form: 2.3e-03 / 0.01
+[abinitio_wannier_gipaw_covariance] wannier_lowdin_j_vs_rau_lee_kee vs Rau-Lee-Kee closed form: 4.5e-05 / 1.0e-03</title></path>
+<path d="M 317.1 653.6 Q 432.5 520.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>single_ion → analytic
+[cef_downfolding_multilevel] fock_sw_vs_rau_lee_kee vs Rau-Lee-Kee closed form: 2.3e-03 / 0.01</title></path>
+<path d="M 719.2 501.2 Q 487.9 502.3 291.7 625.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>purification → multiplet_lattice
+[cef_downfolding_multilevel] multilevel_cef_exact_vs_purification vs multi-level CEF exact_full Lehmann: 2.1e-06 / 1.0e-04</title></path>
+<path d="M 491.6 719.8 Q 486.8 541.3 510.7 718.3" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>dmft → impurity
+[impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 9.0e-15 / 5.0e-03</title></path>
+<path d="M 491.6 719.8 Q 484.9 540.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>dmft → analytic
+[impurity_and_dmft] u0_greens_vs_resolvent vs non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta): 1.8e-14 / 5.0e-03</title></path>
+<path d="M 566.4 704.5 Q 518.9 523.6 692.7 592.6" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>lswt → plateaus
+[plateaus_lswt_classical] bernu12_1magnon_ed_vs_colpa_lswt vs 1-magnon sector ED (LSWT is exact above saturation): 7.1e-14 / 1.0e-11</title></path>
+<path d="M 491.6 244.2 Q 484.9 397.5 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lab → analytic
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.1e-16 / 1.0e-11</title></path>
+<path d="M 584.0 267.0 Q 512.6 404.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>camps → analytic
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.1e-16 / 1.0e-11</title></path>
+<path d="M 692.7 592.6 Q 545.2 502.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>plateaus → analytic
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.1e-16 / 1.0e-11</title></path>
+<path d="M 707.8 557.4 Q 549.7 491.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>classical_mc → analytic
+[plateaus_lswt_classical] fisher_vs_classical_mc_z vs Fisher (1964): 1.7 / 4</title></path>
+<path d="M 701.0 575.3 Q 560.9 519.6 526.0 514.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_ice → inline
+[spin_ice_cmc_and_ewald] ewald_q0_field_vs_open_sphere_sum vs direct dipole sum over a sphere of radius 12 a (written in the suite): 3.9e-04 / 3.0e-03</title></path>
+<circle cx="583.8" cy="684.9" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="3.0" opacity="0.75"><title>thermal_hall → thermal_hall
+[thermal_hall_and_bec_qcp] colpa_berry_omega_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 4.0e-15 / 1.0e-07
+[thermal_hall_and_bec_qcp] colpa_kappa_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 1.7e-16 / 1.0e-07
+[thermal_hall_and_bec_qcp] isolated_dimer_triplon_vs_4spin_ed vs 16-state 4-spin ED: 1.8e-15 / 1.0e-07</title></circle>
+<path d="M 584.0 697.0 Q 512.6 533.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>thermal_hall → analytic
+[thermal_hall_and_bec_qcp] open_cluster_kubo_ward_identity vs Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent: 1.3e-18 / 1.0e-07</title></path>
+<path d="M 566.4 704.5 Q 507.3 535.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lswt → analytic
+[thermal_hall_and_bec_qcp] bec_lswt_vs_exact_1magnon_dispersion vs exact 1-magnon dispersion above the saturation field: 4.4e-16 / 1.0e-07</title></path>
+<path d="M 672.3 625.0 Q 539.1 511.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>bec_qcp → analytic
+[thermal_hall_and_bec_qcp] bec_lswt_vs_exact_1magnon_dispersion vs exact 1-magnon dispersion above the saturation field: 4.4e-16 / 1.0e-07</title></path>
+<path d="M 683.2 609.2 Q 555.5 529.8 526.0 514.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>disorder → inline
+[disorder_sdrg_stretched_nmr] sdrg_gap_vs_4spin_ed vs 4-spin dense ED: 9.4e-03 / 0.015</title></path>
+<path d="M 683.2 609.2 Q 542.3 507.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>disorder → analytic
+[disorder_sdrg_stretched_nmr] pollak_johnston_beta_half vs Pollak-Johnston: &lt;T1&gt; = 2 T1* for beta = 1/2: 0 / 2.5e-03</title></path>
+<path d="M 271.3 592.6 Q 418.8 502.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>abinitio → analytic
+[abinitio_wannier_gipaw_covariance] wannier_lowdin_j_vs_rau_lee_kee vs Rau-Lee-Kee closed form: 4.5e-05 / 1.0e-03</title></path>
+<circle cx="283.4" cy="591.9" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>abinitio → abinitio
+[abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
+<path d="M 719.2 462.8 Q 540.5 472.5 713.1 425.0" class="vm-edge" stroke="#2563eb" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 5.8e-14 / 1.0e-11</title></path>
+<path d="M 719.2 462.8 Q 532.3 501.1 646.9 653.6" class="vm-edge" stroke="#2563eb" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 5.8e-14 / 1.0e-11</title></path>
+<circle cx="477.9" cy="709.0" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
+[fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 7.2e-16 / 1.0e-09</title></circle>
+<path d="M 472.4 719.8 Q 479.1 540.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → analytic
+[fluctuation_pairing_rpa] multi_orbital_rpa_vs_scalar_formula vs single-band chi0 / (1 -/+ U chi0): 4.4e-16 / 1.0e-09</title></path>
+<path d="M 472.4 719.8 Q 465.9 562.9 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → literature
+[fluctuation_pairing_rpa] square_lattice_leading_irrep_is_b1g vs Scalapino, Rev. Mod. Phys. 84, 1383 (2012): 0 / 0.5</title></path>
+<path d="M 720.0 482.0 Q 532.4 503.5 646.9 653.6" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>tpq → thermo_dynamics
+[tpq_and_zero_t_mps_dynamics] tpq_realtime_sqw_vs_exact_lehmann_z vs exact Lehmann S(q, w; T): 0.96 / 3.5</title></path>
+<circle cx="629.4" cy="654.6" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → mps_dynamics
+[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 3.1e-15 / 0.025</title></circle>
+<path d="M 584.0 267.0 Q 513.6 478.2 632.5 666.4" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>camps → mps_dynamics
+[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 3.1e-15 / 0.025</title></path>
+<path d="M 415.8 710.6 Q 462.1 537.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → analytic
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 3.0e-11 / 1.0e-09</title></path>
+<path d="M 617.2 677.9 Q 522.6 527.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>analytic_continuation → analytic
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 3.0e-11 / 1.0e-09</title></path>
+<circle cx="599.8" cy="676.0" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="2.2" opacity="0.75"><title>rixs_raman → rixs_raman
+[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.0e-14 / 1.0e-11
+[rixs_and_magnetic_raman] kramers_heisenberg_vs_ucl_rixs vs ultra-short core-hole lifetime limit: 8.4e-03 / 0.018</title></circle>
+<path d="M 529.6 248.8 Q 502.8 478.6 601.0 688.1" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>kitaev → rixs_raman
+[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.0e-14 / 1.0e-11</title></path>
+<path d="M 601.0 688.1 Q 517.7 530.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>rixs_raman → analytic
+[rixs_and_magnetic_raman] raman_isotropic_kitaev_xx_eq_xy_a1g_zero vs isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014)): 2.2e-16 / 1.0e-11
+[rixs_and_magnetic_raman] su2_q0_spin_conserving_rixs_vanishes vs SU(2): spin-conserving RIXS vanishes at q = 0: 0 / 1.0e-11</title></path>
+<path d="M 346.8 677.9 Q 441.4 527.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>broken_symmetry_rpa → analytic
+[broken_symmetry_sdw_rpa] ward_takahashi_goldstone_mode vs Goldstone theorem of the conserving HF + RPA (relative residual): 1.8e-13 / 1.0e-07</title></path>
+<circle cx="357.2" cy="671.6" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>broken_symmetry_rpa → broken_symmetry_rpa
+[broken_symmetry_sdw_rpa] hf_finite_difference_vs_longitudinal_rpa vs central finite difference of the self-consistent HF: 1.7e-08 / 1.0e-07</title></circle>
+<path d="M 713.1 539.0 Q 551.3 485.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>sse_qmc → analytic
+[sse_qmc] frustrated_xy_refusal vs an odd frustrated XY cycle has a sign problem: 0 / 0.5</title></path>
+<circle cx="660.4" cy="341.7" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>tj_model → tj_model
+[tj_lattice_and_sw_limit] graded_dmrg_e0_vs_combinadic_ed vs combinadic (D_occ, D_spin) sector ED: 1.4e-05 / 2.5e-04</title></circle>
+<path d="M 719.2 501.2 Q 535.4 466.5 672.3 339.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>purification → tj_model
+[tj_lattice_and_sw_limit] grand_canonical_purification_u_vs_exact_gibbs vs grand-canonical exact Gibbs: 1.2e-05 / 0.015</title></path>
+</g>
+<circle cx="482.0" cy="438.0" r="30" fill="#ffffff" stroke="#059669" stroke-width="2.5"/>
+<text x="482.0" y="441.5" font-size="10.5" font-weight="700" text-anchor="middle" fill="#059669">Analytic</text>
+<circle cx="438.0" cy="514.0" r="30" fill="#ffffff" stroke="#9333ea" stroke-width="2.5"/>
+<text x="438.0" y="517.5" font-size="10.5" font-weight="700" text-anchor="middle" fill="#9333ea">Literature</text>
+<circle cx="526.0" cy="514.0" r="30" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+<text x="526.0" y="511.5" font-size="10.5" font-weight="700" text-anchor="middle" fill="#334155">In-suite</text>
+<text x="526.0" y="523.5" font-size="10.5" font-weight="700" text-anchor="middle" fill="#334155">exact</text>
+<g class="vm-node"><title>lab: 1 strong, 0 weak checks; reference for 4</title><circle cx="491.6" cy="244.2" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="492.4" y="224.2" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-87.7 492.4 224.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lab</text></g>
+<g class="vm-node"><title>statevector: 0 strong, 0 weak checks; reference for 0</title><circle cx="510.7" cy="245.7" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="513.1" y="225.9" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-83.1 513.1 225.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">statevector</text></g>
+<g class="vm-node"><title>kitaev: 4 strong, 0 weak checks; reference for 2</title><circle cx="529.6" cy="248.8" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="533.6" y="229.2" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-78.5 533.6 229.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">kitaev</text></g>
+<g class="vm-node"><title>kitaev3d: 0 strong, 0 weak checks; reference for 0</title><circle cx="548.2" cy="253.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="553.8" y="234.2" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-73.8 553.8 234.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">kitaev3d</text></g>
+<g class="vm-node"><title>jkgamma: 0 strong, 0 weak checks; reference for 0</title><circle cx="566.4" cy="259.5" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="573.5" y="240.8" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-69.2 573.5 240.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">jkgamma</text></g>
+<g class="vm-node"><title>camps: 4 strong, 0 weak checks; reference for 0</title><circle cx="584.0" cy="267.0" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="592.6" y="248.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-64.6 592.6 248.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">camps</text></g>
+<g class="vm-node"><title>spin1: 3 strong, 0 weak checks; reference for 0</title><circle cx="601.0" cy="275.9" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="611.0" y="258.6" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-60.0 611.0 258.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin1</text></g>
+<g class="vm-node"><title>boson: 0 strong, 0 weak checks; reference for 0</title><circle cx="617.2" cy="286.1" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="628.6" y="269.7" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-55.4 628.6 269.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">boson</text></g>
+<g class="vm-node"><title>fermion: 2 strong, 0 weak checks; reference for 0</title><circle cx="632.5" cy="297.6" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="645.2" y="282.2" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-50.8 645.2 282.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fermion</text></g>
+<g class="vm-node"><title>kondo: 1 strong, 0 weak checks; reference for 0</title><circle cx="646.9" cy="310.4" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="660.7" y="295.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-46.2 660.7 295.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">kondo</text></g>
+<g class="vm-node"><title>multilayer_hubbard: 0 strong, 0 weak checks; reference for 0</title><circle cx="660.1" cy="324.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="675.1" y="310.9" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-41.5 675.1 310.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">multilayer_hubbard</text></g>
+<g class="vm-node"><title>tj_model: 1 strong, 4 weak checks; reference for 1</title><circle cx="672.3" cy="339.0" r="5.5" fill="#2563eb" stroke="#2563eb" stroke-width="2"/><text x="688.3" y="327.0" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-36.9 688.3 327.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">tj_model</text></g>
+<g class="vm-node"><title>effective_models: 0 strong, 2 weak checks; reference for 0</title><circle cx="683.2" cy="354.8" r="5.5" fill="#ffffff" stroke="#2563eb" stroke-width="2" stroke-dasharray="2 2"/><text x="700.1" y="344.1" font-size="11.5" fill="#334155" text-anchor="start" dominant-baseline="middle" transform="rotate(-32.3 700.1 344.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">effective_models</text></g>
+<g class="vm-node"><title>lattice_graph: 0 strong, 0 weak checks; reference for 0</title><circle cx="692.7" cy="371.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="710.4" y="362.1" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-27.7 710.4 362.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lattice_graph</text></g>
+<g class="vm-node"><title>lattice_graph_components: 0 strong, 0 weak checks; reference for 0</title><circle cx="701.0" cy="388.7" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="719.4" y="380.9" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(-23.1 719.4 380.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lattice_graph_components</text></g>
+<g class="vm-node"><title>ftlm: 1 strong, 1 weak checks; reference for 11</title><circle cx="713.1" cy="425.0" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="732.5" y="420.3" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-13.8 732.5 420.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ftlm</text></g>
+<g class="vm-node"><title>sectors: 3 strong, 1 weak checks; reference for 1</title><circle cx="716.9" cy="443.8" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="736.7" y="440.6" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-9.2 736.7 440.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">sectors</text></g>
+<g class="vm-node"><title>symmetry: 3 strong, 0 weak checks; reference for 0</title><circle cx="719.2" cy="462.8" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="739.2" y="461.2" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-4.6 739.2 461.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">symmetry</text></g>
+<g class="vm-node"><title>tpq: 1 strong, 2 weak checks; reference for 0</title><circle cx="720.0" cy="482.0" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="740.0" y="482.0" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(0.0 740.0 482.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">tpq</text></g>
+<g class="vm-node"><title>purification: 3 strong, 1 weak checks; reference for 0</title><circle cx="719.2" cy="501.2" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="739.2" y="502.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(4.6 739.2 502.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">purification</text></g>
+<g class="vm-node"><title>metts: 0 strong, 0 weak checks; reference for 0</title><circle cx="716.9" cy="520.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="736.7" y="523.4" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(9.2 736.7 523.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">metts</text></g>
+<g class="vm-node"><title>sse_qmc: 1 strong, 6 weak checks; reference for 0</title><circle cx="713.1" cy="539.0" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="732.5" y="543.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(13.8 732.5 543.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">sse_qmc</text></g>
+<g class="vm-node"><title>classical_mc: 1 strong, 0 weak checks; reference for 0</title><circle cx="707.8" cy="557.4" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="726.7" y="563.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(18.5 726.7 563.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">classical_mc</text></g>
+<g class="vm-node"><title>spin_ice: 1 strong, 1 weak checks; reference for 0</title><circle cx="701.0" cy="575.3" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="719.4" y="583.1" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(23.1 719.4 583.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_ice</text></g>
+<g class="vm-node"><title>plateaus: 1 strong, 0 weak checks; reference for 1</title><circle cx="692.7" cy="592.6" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="710.4" y="601.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(27.7 710.4 601.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">plateaus</text></g>
+<g class="vm-node"><title>disorder: 2 strong, 2 weak checks; reference for 0</title><circle cx="683.2" cy="609.2" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="700.1" y="619.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(32.3 700.1 619.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">disorder</text></g>
+<g class="vm-node"><title>bec_qcp: 1 strong, 0 weak checks; reference for 0</title><circle cx="672.3" cy="625.0" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="688.3" y="637.0" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(36.9 688.3 637.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">bec_qcp</text></g>
+<g class="vm-node"><title>thermo_dynamics: 2 strong, 0 weak checks; reference for 4</title><circle cx="646.9" cy="653.6" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="660.7" y="668.1" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(46.2 660.7 668.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">thermo_dynamics</text></g>
+<g class="vm-node"><title>mps_dynamics: 1 strong, 0 weak checks; reference for 0</title><circle cx="632.5" cy="666.4" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="645.2" y="681.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(50.8 645.2 681.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">mps_dynamics</text></g>
+<g class="vm-node"><title>analytic_continuation: 1 strong, 4 weak checks; reference for 0</title><circle cx="617.2" cy="677.9" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="628.6" y="694.3" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(55.4 628.6 694.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">analytic_continuation</text></g>
+<g class="vm-node"><title>rixs_raman: 4 strong, 0 weak checks; reference for 0</title><circle cx="601.0" cy="688.1" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="611.0" y="705.4" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(60.0 611.0 705.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">rixs_raman</text></g>
+<g class="vm-node"><title>thermal_hall: 4 strong, 2 weak checks; reference for 0</title><circle cx="584.0" cy="697.0" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="592.6" y="715.1" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(64.6 592.6 715.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">thermal_hall</text></g>
+<g class="vm-node"><title>lswt: 2 strong, 0 weak checks; reference for 0</title><circle cx="566.4" cy="704.5" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="573.5" y="723.2" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(69.2 573.5 723.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lswt</text></g>
+<g class="vm-node"><title>resonance: 0 strong, 0 weak checks; reference for 0</title><circle cx="548.2" cy="710.6" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="553.8" y="729.8" font-size="11.5" fill="#94a3b8" text-anchor="start" dominant-baseline="middle" transform="rotate(73.8 553.8 729.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">resonance</text></g>
+<g class="vm-node"><title>impurity: 0 strong, 0 weak checks; reference for 1</title><circle cx="510.7" cy="718.3" r="5.5" fill="#ffffff" stroke="#db2777" stroke-width="2"/><text x="513.1" y="738.1" font-size="11.5" fill="#334155" text-anchor="start" dominant-baseline="middle" transform="rotate(83.1 513.1 738.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">impurity</text></g>
+<g class="vm-node"><title>dmft: 2 strong, 1 weak checks; reference for 3</title><circle cx="491.6" cy="719.8" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="492.4" y="739.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(87.7 492.4 739.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">dmft</text></g>
+<g class="vm-node"><title>fluctuation_pairing: 3 strong, 2 weak checks; reference for 0</title><circle cx="472.4" cy="719.8" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="471.6" y="739.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(272.3 471.6 739.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_pairing</text></g>
+<g class="vm-node"><title>fluctuation_dynamic: 0 strong, 0 weak checks; reference for 0</title><circle cx="453.3" cy="718.3" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="450.9" y="738.1" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(276.9 450.9 738.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_dynamic</text></g>
+<g class="vm-node"><title>fluctuation_eliashberg: 0 strong, 0 weak checks; reference for 0</title><circle cx="434.4" cy="715.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="430.4" y="734.8" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(281.5 430.4 734.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_eliashberg</text></g>
+<g class="vm-node"><title>fluctuation_flex: 1 strong, 0 weak checks; reference for 0</title><circle cx="415.8" cy="710.6" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="410.2" y="729.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(286.2 410.2 729.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_flex</text></g>
+<g class="vm-node"><title>fluctuation_flex_gap: 0 strong, 0 weak checks; reference for 0</title><circle cx="397.6" cy="704.5" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="390.5" y="723.2" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(290.8 390.5 723.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_flex_gap</text></g>
+<g class="vm-node"><title>fluctuation_flex_hf: 0 strong, 0 weak checks; reference for 0</title><circle cx="380.0" cy="697.0" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="371.4" y="715.1" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(295.4 371.4 715.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_flex_hf</text></g>
+<g class="vm-node"><title>fluctuation_nmr: 0 strong, 0 weak checks; reference for 0</title><circle cx="363.0" cy="688.1" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="353.0" y="705.4" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(300.0 353.0 705.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_nmr</text></g>
+<g class="vm-node"><title>broken_symmetry_rpa: 2 strong, 2 weak checks; reference for 0</title><circle cx="346.8" cy="677.9" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="335.4" y="694.3" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(304.6 335.4 694.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">broken_symmetry_rpa</text></g>
+<g class="vm-node"><title>single_ion: 1 strong, 0 weak checks; reference for 0</title><circle cx="317.1" cy="653.6" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="303.3" y="668.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(313.8 303.3 668.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">single_ion</text></g>
+<g class="vm-node"><title>downfolding: 2 strong, 0 weak checks; reference for 0</title><circle cx="303.9" cy="639.8" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="288.9" y="653.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(318.5 288.9 653.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">downfolding</text></g>
+<g class="vm-node"><title>multiplet_lattice: 0 strong, 0 weak checks; reference for 1</title><circle cx="291.7" cy="625.0" r="5.5" fill="#ffffff" stroke="#d97706" stroke-width="2"/><text x="275.7" y="637.0" font-size="11.5" fill="#334155" text-anchor="end" dominant-baseline="middle" transform="rotate(323.1 275.7 637.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">multiplet_lattice</text></g>
+<g class="vm-node"><title>cef_superposition: 0 strong, 0 weak checks; reference for 0</title><circle cx="280.8" cy="609.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="263.9" y="619.9" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(327.7 263.9 619.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">cef_superposition</text></g>
+<g class="vm-node"><title>abinitio: 2 strong, 3 weak checks; reference for 0</title><circle cx="271.3" cy="592.6" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="253.6" y="601.9" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(332.3 253.6 601.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">abinitio</text></g>
+<g class="vm-node"><title>dfpt: 0 strong, 0 weak checks; reference for 0</title><circle cx="263.0" cy="575.3" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="244.6" y="583.1" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(336.9 244.6 583.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">dfpt</text></g>
+<g class="vm-node"><title>property_tensors: 0 strong, 0 weak checks; reference for 0</title><circle cx="256.2" cy="557.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="237.3" y="563.7" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(341.5 237.3 563.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">property_tensors</text></g>
+<g class="vm-node"><title>elasticity: 0 strong, 0 weak checks; reference for 0</title><circle cx="250.9" cy="539.0" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="231.5" y="543.7" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(346.2 231.5 543.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">elasticity</text></g>
+<g class="vm-node"><title>fitting: 0 strong, 0 weak checks; reference for 0</title><circle cx="247.1" cy="520.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="227.3" y="523.4" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(350.8 227.3 523.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fitting</text></g>
+<g class="vm-node"><title>defect_screening: 0 strong, 0 weak checks; reference for 0</title><circle cx="244.0" cy="482.0" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="224.0" y="482.0" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(360.0 224.0 482.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">defect_screening</text></g>
+<g class="vm-node"><title>defect_candidates: 0 strong, 0 weak checks; reference for 0</title><circle cx="244.8" cy="462.8" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="224.8" y="461.2" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(364.6 224.8 461.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">defect_candidates</text></g>
+<g class="vm-node"><title>charge_environment: 0 strong, 0 weak checks; reference for 0</title><circle cx="247.1" cy="443.8" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="227.3" y="440.6" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(369.2 227.3 440.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">charge_environment</text></g>
+<g class="vm-node"><title>charge_neutrality: 0 strong, 0 weak checks; reference for 0</title><circle cx="250.9" cy="425.0" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="231.5" y="420.3" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(373.8 231.5 420.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">charge_neutrality</text></g>
+<g class="vm-node"><title>substitutional_lattice: 0 strong, 0 weak checks; reference for 0</title><circle cx="256.2" cy="406.6" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="237.3" y="400.3" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(378.5 237.3 400.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">substitutional_lattice</text></g>
+<g class="vm-node"><title>excitation_kmc: 0 strong, 0 weak checks; reference for 0</title><circle cx="263.0" cy="388.7" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="244.6" y="380.9" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(383.1 244.6 380.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">excitation_kmc</text></g>
+<g class="vm-node"><title>open_system: 0 strong, 0 weak checks; reference for 0</title><circle cx="271.3" cy="371.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="253.6" y="362.1" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(387.7 253.6 362.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">open_system</text></g>
+<g class="vm-node"><title>pulsed_odmr: 0 strong, 0 weak checks; reference for 0</title><circle cx="280.8" cy="354.8" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="263.9" y="344.1" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(392.3 263.9 344.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">pulsed_odmr</text></g>
+<g class="vm-node"><title>odmr_uncertainty: 0 strong, 0 weak checks; reference for 0</title><circle cx="291.7" cy="339.0" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="275.7" y="327.0" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(396.9 275.7 327.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">odmr_uncertainty</text></g>
+<g class="vm-node"><title>nv_stress: 0 strong, 0 weak checks; reference for 0</title><circle cx="303.9" cy="324.2" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="288.9" y="310.9" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(401.5 288.9 310.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">nv_stress</text></g>
+<g class="vm-node"><title>spin_stress: 0 strong, 0 weak checks; reference for 0</title><circle cx="317.1" cy="310.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="303.3" y="295.9" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(406.2 303.3 295.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_stress</text></g>
+<g class="vm-node"><title>p1_bath: 0 strong, 0 weak checks; reference for 0</title><circle cx="331.5" cy="297.6" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="318.8" y="282.2" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(410.8 318.8 282.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">p1_bath</text></g>
+<g class="vm-node"><title>cce: 0 strong, 0 weak checks; reference for 0</title><circle cx="346.8" cy="286.1" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="335.4" y="269.7" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(415.4 335.4 269.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">cce</text></g>
+<g class="vm-node"><title>ruby_pair: 0 strong, 0 weak checks; reference for 0</title><circle cx="363.0" cy="275.9" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="353.0" y="258.6" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(420.0 353.0 258.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ruby_pair</text></g>
+<g class="vm-node"><title>clifford: 1 strong, 0 weak checks; reference for 0</title><circle cx="397.6" cy="259.5" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="390.5" y="240.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(429.2 390.5 240.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">clifford</text></g>
+<g class="vm-node"><title>frames: 0 strong, 0 weak checks; reference for 0</title><circle cx="415.8" cy="253.4" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="410.2" y="234.2" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(433.8 410.2 234.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frames</text></g>
+<g class="vm-node"><title>versor: 0 strong, 0 weak checks; reference for 0</title><circle cx="434.4" cy="248.8" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="430.4" y="229.2" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(438.5 430.4 229.2)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">versor</text></g>
+<g class="vm-node"><title>frame_benchmark: 0 strong, 0 weak checks; reference for 0</title><circle cx="453.3" cy="245.7" r="5.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/><text x="450.9" y="225.9" font-size="11.5" fill="#94a3b8" text-anchor="end" dominant-baseline="middle" transform="rotate(443.1 450.9 225.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frame_benchmark</text></g>
+<text x="975" y="52" font-size="20" font-weight="700" fill="#0f172a">Verification map of Equipoise</text>
+<text x="975" y="76" font-size="12.5" fill="#475569">84 checks in 21 suites · 32 of 71</text>
+<text x="975" y="93" font-size="12.5" fill="#475569">modules checked by a strong check</text>
+<text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">Reference</text>
+<line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
+<text x="1017" y="152" font-size="12.5" fill="#1e293b">analytic result (20)</text>
+<line x1="975" y1="168" x2="1009" y2="168" stroke="#2563eb" stroke-width="3"/>
+<text x="1017" y="172" font-size="12.5" fill="#1e293b">independent implementation (50)</text>
+<line x1="975" y1="188" x2="1009" y2="188" stroke="#9333ea" stroke-width="3"/>
+<text x="1017" y="192" font-size="12.5" fill="#1e293b">literature value (1)</text>
+<line x1="975" y1="208" x2="1009" y2="208" stroke="#94a3b8" stroke-width="3" stroke-dasharray="5 4"/>
+<text x="1017" y="212" font-size="12.5" fill="#1e293b">self-consistency (weak) (13)</text>
+<line x1="975" y1="228" x2="1009" y2="228" stroke="#ca8a04" stroke-width="3" stroke-dasharray="5 4"/>
+<text x="1017" y="232" font-size="12.5" fill="#1e293b">same-code regression (weak) (0)</text>
+<text x="975" y="260" font-size="13" font-weight="700" fill="#0f172a">Line</text>
+<line x1="975" y1="278" x2="1009" y2="278" stroke="#334155" stroke-width="3"/>
+<text x="1017" y="282" font-size="12.5" fill="#1e293b">strong check</text>
+<line x1="975" y1="298" x2="1009" y2="298" stroke="#334155" stroke-width="3" stroke-dasharray="5 4"/>
+<text x="1017" y="302" font-size="12.5" fill="#1e293b">weak check (loose tolerance,</text>
+<text x="1017" y="320" font-size="12.5" fill="#1e293b">self-consistency or known</text>
+<text x="1017" y="338" font-size="12.5" fill="#1e293b">limitation)</text>
+<circle cx="992" cy="355" r="7" fill="none" stroke="#334155" stroke-width="2"/>
+<text x="1017" y="360" font-size="12.5" fill="#1e293b">loop: compared within the same module</text>
+<text x="975" y="390" font-size="13" font-weight="700" fill="#0f172a">Module</text>
+<circle cx="992" cy="407" r="6.5" fill="#334155" stroke="#334155" stroke-width="2"/>
+<text x="1017" y="412" font-size="12.5" fill="#1e293b">checked by a strong check (32)</text>
+<circle cx="992" cy="429" r="6.5" fill="#ffffff" stroke="#334155" stroke-width="2" stroke-dasharray="2 2"/>
+<text x="1017" y="434" font-size="12.5" fill="#1e293b">checked only by weak checks (1)</text>
+<circle cx="992" cy="451" r="6.5" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="1017" y="456" font-size="12.5" fill="#1e293b">used only as a reference (2)</text>
+<circle cx="992" cy="473" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
+<text x="1017" y="478" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (36)</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.9.2-6-g4cc9cbe · 2026-12-14T16:57:36Z</text>
+</svg>

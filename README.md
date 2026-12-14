@@ -123,6 +123,31 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
+*21 suites, 84 checks (21/21 suites passed, 31 weak checks). Of 71 modules, 32 are under a strong check, 1 under weak checks only, 2 serve only as a reference, and 36 are in no suite. Total run time 206 s (python backend, `v0.9.2-6-g4cc9cbe`, 2026-12-14).*
+
+| Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
+| :--- | :--- | :--- | :---: | :---: |
+| `kitaev` | `kitaev` ↔ `lab`; `camps` ↔ `lab`; `sectors` ↔ `kitaev`; `kitaev` ↔ `sectors` | independent 5 | 2.0e-05 (`free_majorana_e0_vs_ed`) | ✅ declared |
+| `toric` | `clifford`, `kitaev` ↔ `lab`; `camps` ↔ `lab` | independent 2 | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
+| `spin1` | `spin1` ↔ analytic; `spin1` ↔ `spin1` | analytic 1 · independent 2 | 3.3e-03 (`aklt_bond_energy`) | ✅ declared |
+| `fermion` | `fermion` ↔ `fermion`; `kondo` ↔ `kondo` | independent 3 | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
+| `thermo` | `ftlm` ↔ analytic; `sectors` ↔ `ftlm`; `purification` ↔ `ftlm` | analytic 2 (1 weak) · independent 4 (2 weak) | 8.0e-04 (`purification_u_vs_exact_full`) | ✅ mixed |
+| `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics` | independent 2 | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
+| `cef` | `downfolding`, `single_ion` ↔ analytic; `purification` ↔ `multiplet_lattice` | analytic 1 · independent 1 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
+| `impurity` | `dmft` ↔ `impurity`; `dmft` ↔ analytic; `dmft` ↔ self-consistency | analytic 1 · independent 1 · self-consistency 1 (1 weak) | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
+| `plateaus` | `lswt` ↔ `plateaus`; `lab`, `camps`, `plateaus` ↔ analytic; `classical_mc` ↔ analytic | analytic 2 · independent 1 | 0.42 (`fisher_vs_classical_mc_z`) | ✅ declared |
+| `spin_ice` | `spin_ice` ↔ `spin_ice`; `spin_ice` ↔ in-suite sum | independent 2 (1 weak) | 0.49 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ mixed |
+| `thermal_hall` | `thermal_hall` ↔ `thermal_hall`; `thermal_hall` ↔ self-consistency; `thermal_hall` ↔ analytic; `lswt`, `bec_qcp` ↔ analytic | analytic 2 · independent 3 · self-consistency 2 (2 weak) | 4.0e-08 (`colpa_berry_omega_vs_1magnon_bloch`) | ✅ mixed |
+| `disorder` | `disorder` ↔ in-suite ED; `disorder` ↔ analytic; `disorder` ↔ self-consistency | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
+| `abinitio` | `abinitio`, `downfolding` ↔ analytic; `abinitio` ↔ self-consistency; `abinitio` ↔ `abinitio` | analytic 1 · independent 1 · self-consistency 3 (3 weak) | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
+| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics` | independent 3 | 5.8e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
+| `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ analytic; `fluctuation_pairing` ↔ self-consistency; `fluctuation_pairing` ↔ literature | analytic 1 · independent 1 · literature 1 · self-consistency 2 (2 weak) | 3.1e-06 (`pairing_vertex_hermiticity`) | ✅ mixed |
+| `tpq` | `tpq` ↔ `ftlm`; `tpq` ↔ `thermo_dynamics`; `mps_dynamics`, `camps` ↔ `mps_dynamics` | independent 4 (2 weak) | 0.29 (`tpq_chi_vs_exact_gibbs`) | ✅ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft`; `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 1 · independent 3 (3 weak) | 0.87 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
+| `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`; `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 · independent 2 | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
+| `sdw` | `broken_symmetry_rpa` ↔ analytic; `broken_symmetry_rpa` ↔ self-consistency; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
+| `sse` | `sse_qmc` ↔ `ftlm`; `sse_qmc` ↔ in-suite ED; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 (5 weak) · self-consistency 1 (1 weak) | 0.25 (`sse_u_vs_exact_gibbs`) | ✅ mixed |
+| `tj` | `tj_model` ↔ `tj_model`; `effective_models`, `tj_model` ↔ analytic; `tj_model` ↔ analytic; `purification` ↔ `tj_model` | analytic 3 (3 weak) · independent 3 (1 weak) | 0.43 (`sw_3site_error_ratio_at_U64`) | ✅ mixed |
 <!-- verification-matrix:end -->
 
 The table and the map are generated from [`docs/verification_map.json`](./docs/verification_map.json) by `python tools/update_verification_map.py`. "Worst measured / tolerance" is the largest ratio over the checks of a suite; a check passes below 1. In the verdict column, `declared` means every check has a strong reference, `mixed` means some checks are weak, and `WEAK` means all of them are. The physical problem and the methods of each suite are described in [`docs/cross_verification_matrix.md`](./docs/cross_verification_matrix.md).
