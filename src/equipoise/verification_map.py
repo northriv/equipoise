@@ -71,13 +71,14 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
     ),
     ModuleFamily(
         "electrons", "Correlated electrons & impurities", "相関電子・不純物", "#db2777",
-        ("impurity", "dmft", "fluctuation_pairing", "fluctuation_dynamic", "fluctuation_eliashberg",
-         "fluctuation_flex", "fluctuation_flex_gap", "fluctuation_flex_hf", "fluctuation_nmr", "broken_symmetry_rpa"),
+        ("impurity", "dmft", "fluctuation_pairing", "fluctuation_dynamic", "fluctuation_filon",
+         "fluctuation_eliashberg", "fluctuation_instability", "fluctuation_flex", "fluctuation_flex_gap",
+         "fluctuation_flex_hf", "fluctuation_nmr", "broken_symmetry_rpa", "superconducting_nambu"),
     ),
     ModuleFamily(
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",
         ("single_ion", "downfolding", "multiplet_lattice", "cef_superposition", "abinitio", "dfpt",
-         "property_tensors", "elasticity", "fitting"),
+         "property_tensors", "distribution_average", "elasticity", "fitting"),
     ),
     ModuleFamily(
         "defects", "Defects & quantum sensing", "欠陥・量子センシング", "#65a30d",

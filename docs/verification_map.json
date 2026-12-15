@@ -1,8 +1,8 @@
 {
  "kind": "cross_method_verification_suite",
  "all_passed": true,
- "num_passed": 21,
- "num_total": 21,
+ "num_passed": 23,
+ "num_total": 23,
  "total_elapsed_s": 345.8591,
  "items": [
   {
@@ -2786,6 +2786,298 @@
      "reference": "grand-canonical exact Gibbs",
      "error_bar": null,
      "exact_reference": "ED"
+    }
+   ]
+  },
+  {
+   "suite": "purification_2d_rcm_and_tj",
+   "title": "2D RCM + FSA-Compressed Hybrid-TDVP Purification (Frustrated Spin Kubo 3x3 & Canonical-N_e Doped t-J 4-Point Pairing vs Exact Gibbs)",
+   "methods_compared": [
+    "2D_RCM_Hybrid_TDVP_Purification",
+    "Full_2^P_Lehmann_Gibbs",
+    "Canonical_Ne_tJ_Purification",
+    "Exact_Canonical_tJ_Gibbs"
+   ],
+   "metric_name": "max(|ΔMPO|, |Δu_2D|, |Δu_tJ|, |ΔP_4pt|, |Δn_e|)",
+   "measured_discrepancy": 0.010720953149561785,
+   "tolerance": 0.015,
+   "passed": true,
+   "elapsed_s": 25.8029,
+   "details": {
+    "mpo_compression_exact_err": 1.6263032587282567e-19,
+    "spin_2d_mpo_dim_before_after": [
+     23,
+     8
+    ],
+    "spin_2d_u_err_meV": 3.478611811272292e-05,
+    "spin_2d_chi_rel_err": 0.00016066800527546072,
+    "tj_mpo_dim_before_after": [
+     90,
+     26
+    ],
+    "tj_u_err_meV": 0.010720953149561785,
+    "tj_4pt_pairing_err": 0.0008406601429830245,
+    "tj_canonical_density_err": 3.3306690738754696e-16
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "spin_2d_rcm_purification_u_vs_exact_full",
+     "measured": 3.478611811272292e-05,
+     "tolerance": 0.015,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.24469941628168432,
+     "tolerance_to_signal": 0.06129969669699921,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^8 Lehmann Gibbs",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "spin_2d_rcm_purification_chi_vs_exact_full",
+     "measured": 0.00016066800527546072,
+     "tolerance": 0.06,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.06,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "ftlm"
+     ],
+     "reference": "full-2^8 Kubo 3x3 susceptibility",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "canonical_tj_purification_u_vs_exact_sector",
+     "measured": 0.010720953149561785,
+     "tolerance": 0.015,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.5726767094658075,
+     "tolerance_to_signal": 0.026192788622383455,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "tj_model"
+     ],
+     "reference": "canonical-N_e exact Gibbs",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "canonical_tj_purification_pairing_vs_exact_sector",
+     "measured": 0.0008406601429830245,
+     "tolerance": 0.0025000000000000005,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.05,
+     "tolerance_to_signal": 0.05000000000000001,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [
+      "tj_model"
+     ],
+     "reference": "canonical-N_e 4-point pairing Gibbs",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "canonical_tj_density_conservation",
+     "measured": 3.3306690738754696e-16,
+     "tolerance": 1e-09,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.6666666666666666,
+     "tolerance_to_signal": 1.5000000000000002e-09,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "purification"
+     ],
+     "against": [],
+     "reference": "exact canonical particle number <n> = N_e / N",
+     "error_bar": null,
+     "exact_reference": ""
+    }
+   ]
+  },
+  {
+   "suite": "superconducting_nambu",
+   "title": "Superconducting Nambu-BdG & Nonlinear Eliashberg (BCS Ratio, Delta=0 Parity, Peierls Stiffness, Screened Raman & Hebel-Slichter)",
+   "methods_compared": [
+    "C++20_Nambu_BdG_Gorkov",
+    "Pure_Python_Nambu",
+    "Paramagnetic_RPA_NMR",
+    "Nonlinear_Eliashberg_BCS"
+   ],
+   "metric_name": "max(|Δ_0|, |Δ_cpp-py|, |Δ_BCS|/3.528, Yosida_lowT, |ΔJ_s|, |χ''_const|)",
+   "measured_discrepancy": 0.021077693155811518,
+   "tolerance": 0.04,
+   "passed": true,
+   "elapsed_s": 1.5036,
+   "details": {
+    "delta0_parity_err": 1.3877787807814457e-16,
+    "cpp_py_err": 1.0824674490095276e-15,
+    "eliashberg_2Delta0_over_kBTc": 3.602110893595753,
+    "bcs_rel_err": 0.021077693155811518,
+    "yosida_low_T": 0.0007806366662503749,
+    "peierls_js_xx": 0.29055894582053615,
+    "peierls_js_fd_err": 2.95719559950669e-10,
+    "raman_const_screened_err": 2.220446049250313e-16,
+    "hebel_slichter_s_pp": 1.5865135247893984,
+    "hebel_slichter_d_x2y2": 0.9664131432372515,
+    "hebel_slichter_bilayer_s_pm": 1.0240809362435663
+   },
+   "strength": "declared",
+   "weak_reasons": [],
+   "checks": [
+    {
+     "name": "nambu_delta0_vs_paramagnetic_rpa_nmr",
+     "measured": 1.3877787807814457e-16,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.27996565765660736,
+     "tolerance_to_signal": 3.57186666525561e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "superconducting_nambu"
+     ],
+     "against": [
+      "fluctuation_pairing",
+      "fluctuation_nmr"
+     ],
+     "reference": "paramagnetic bare X0 and spin spectral slope Y0 at Delta=0",
+     "error_bar": null,
+     "exact_reference": "free_fermion"
+    },
+    {
+     "name": "nambu_cpp_vs_python_bilayer_spm",
+     "measured": 1.0824674490095276e-15,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.2517181858686742,
+     "tolerance_to_signal": 3.9726966748509676e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "superconducting_nambu"
+     ],
+     "against": [
+      "superconducting_nambu"
+     ],
+     "reference": "pure-Python Nambu-Gor'kov susceptibility",
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "nonlinear_eliashberg_universal_bcs_ratio",
+     "measured": 0.021077693155811518,
+     "tolerance": 0.04,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.04,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "superconducting_nambu"
+     ],
+     "against": [],
+     "reference": "weak-coupling BCS 2 Delta_0 / k_B T_c = 2 pi / e^gamma",
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "peierls_superfluid_stiffness_vs_twisted_fd",
+     "measured": 2.95719559950669e-10,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.2905589461162557,
+     "tolerance_to_signal": 3.441642439052245e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "superconducting_nambu"
+     ],
+     "against": [
+      "inline_lattice_sum"
+     ],
+     "reference": "5-point twisted-phase grand-potential 2nd derivative d^2 Omega / dq^2",
+     "error_bar": null,
+     "exact_reference": "free_fermion"
+    },
+    {
+     "name": "raman_constant_vertex_backflow_screening",
+     "measured": 2.220446049250313e-16,
+     "tolerance": 1e-11,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 0.527065000543075,
+     "tolerance_to_signal": 1.8972991926415604e-11,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "superconducting_nambu"
+     ],
+     "against": [],
+     "reference": "particle-number conservation: constant Raman vertex screens identically to zero",
+     "error_bar": null,
+     "exact_reference": ""
     }
    ]
   }

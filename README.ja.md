@@ -123,7 +123,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*21 スイート・92 件の検算（合格 21/21 スイート、弱い検算 17 件）。71 モジュールのうち強い検算の対象 37、弱い検算のみ 0、参照としてのみ使用 2、どのスイートにも含まれないもの 32。実行時間の合計 346 秒（python バックエンド、`v0.9.2-10-gd14d44d`、2026-12-14）。*
+*23 スイート・102 件の検算（合格 23/23 スイート、弱い検算 17 件）。75 モジュールのうち強い検算の対象 38、弱い検算のみ 0、参照としてのみ使用 3、どのスイートにも含まれないもの 34。実行時間の合計 373 秒（python バックエンド、`v0.9.2-10-gd14d44d`、2026-12-14）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -148,6 +148,8 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 自己整合 1（弱 1） | 0.4 (`sse_matsubara_chi_zz_vs_lehmann`) | ✅ mixed |
 | `tj` | `tj_model` ↔ `tj_model`（ED）; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ 解析解; `tj_model` ↔ スイート内 ED; `purification` ↔ `tj_model`（ED） | 解析解 1 · 独立実装 4（厳密 4） | 0.17 (`sw_3site_energy_order`) | ✅ declared |
+| `purification_2d` | `purification` ↔ `ftlm`（ED）; `purification` ↔ `tj_model`（ED）; `purification` ↔ 解析解 | 解析解 1 · 独立実装 4（厳密 4） | 0.71 (`canonical_tj_purification_u_vs_exact_sector`) | ✅ declared |
+| `nambu` | `superconducting_nambu` ↔ `fluctuation_pairing`, `fluctuation_nmr`（自由フェルミオン厳密解）; `superconducting_nambu` ↔ `superconducting_nambu`; `superconducting_nambu` ↔ 解析解; `superconducting_nambu` ↔ スイート内の和（自由フェルミオン厳密解） | 解析解 2 · 独立実装 3（厳密 2） | 0.53 (`nonlinear_eliashberg_universal_bcs_ratio`) | ✅ declared |
 <!-- verification-matrix:end -->
 
 表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、検証対象の手法の誤差全体を押さえます（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。

@@ -19,9 +19,9 @@ representations and algorithms on the **identical physical problem**:
      comparing exact full-spectrum Lehmann `3x3` `S_{\alpha\beta}(q, \omega; T)` against Barthel
      ancilla-backwards TFD real-time MPS evolution and SI-calibrated Moriya `1/T_1(T)`.
 
-2. **Built-in 21-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
+2. **Built-in 22-Domain Cross-Method Verification Suite (`verify_cross_methods`)**:
    Executes fast, self-contained multi-representation cross-checks spanning every domain in Equipoise
-   (completing all 21 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
+   (completing all 22 suites in a few seconds on a laptop; accessible from CLI via `equipoise verify`).
 """
 
 from __future__ import annotations
@@ -2891,6 +2891,359 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
+    from .ftlm import run_ftlm_thermodynamics
+    from .lattice_graph import CrystalSpinGraph
+    from .purification import _extract_purification_hamiltonian, run_purification_thermodynamics
+    from .tj_model import TJLatticeModel, run_tj_thermodynamics
+
+    _ = seed
+    t0 = time.perf_counter()
+
+    # 1) 2D Frustrated Spin Graph with non-optimal indexing + tilted [111]/Gamma field ([H, M_a] != 0):
+    #    RCM reordering + FSA MPO compression + hybrid_tdvp Purification vs Exact Full-Space Lehmann Gibbs
+    bonds_2d = []
+    perm_scramble = [0, 4, 1, 5, 2, 6, 3, 7]
+    j_kit_x = np.array([[1.1, 0.0, 0.0], [0.0, 0.5, 0.22], [0.0, 0.22, 0.5]], dtype=np.float64)
+    j_heis_dm = np.array([[0.8, 0.18, 0.0], [-0.18, 0.8, 0.0], [0.0, 0.0, 1.05]], dtype=np.float64)
+    for x in range(3):
+        for y in range(2):
+            u = perm_scramble[2 * x + y]
+            v = perm_scramble[2 * (x + 1) + y]
+            bonds_2d.append((u, v, j_heis_dm))
+            if y == 0:
+                d_v = perm_scramble[2 * (x + 1) + 1]
+                bonds_2d.append((u, d_v, j_kit_x))
+    for x in range(4):
+        bonds_2d.append((perm_scramble[2 * x], perm_scramble[2 * x + 1], j_kit_x))
+    g_2d = CrystalSpinGraph(
+        8,
+        bonds_2d,
+        B_field=(0.25, 0.15, 0.35),
+        optimize_1d_ordering=False,  # keep scrambled raw site indices to test Purification's automatic RCM!
+    )
+    sp_2d = g_2d.to_spec()
+
+    ext_uncomp = _extract_purification_hamiltonian(sp_2d, energy_scale_meV=1.0, optimize_1d_ordering=False, compress_mpo=False)
+    ext_rcm = _extract_purification_hamiltonian(sp_2d, energy_scale_meV=1.0, optimize_1d_ordering="auto", compress_mpo=True)
+    rng_loc = np.random.default_rng(2026)
+    rand_mps = []
+    for k in range(8):
+        cl_r = 1 if k == 0 else 4
+        cr_r = 1 if k == 7 else 4
+        tk = rng_loc.standard_normal((cl_r, 2, cr_r)) + 1.0j * rng_loc.standard_normal((cl_r, 2, cr_r))
+        rand_mps.append(tk / np.linalg.norm(tk))
+    ext_same_comp = _extract_purification_hamiltonian(sp_2d, energy_scale_meV=1.0, optimize_1d_ordering=False, compress_mpo=True)
+    mpo_comp_err = worst(
+        abs(ext_uncomp.mpo_meV.expectation(rand_mps) - ext_same_comp.mpo_meV.expectation(rand_mps)),
+        abs(ext_uncomp.mpo_meV.expectation_squared(rand_mps) - ext_same_comp.mpo_meV.expectation_squared(rand_mps)),
+    )
+
+    temps_spin = [8.0, 22.0]
+    ex_spin = run_ftlm_thermodynamics(sp_2d, temps_spin, method="exact_full", compute_susceptibility=True)
+    pur_spin = run_purification_thermodynamics(
+        sp_2d,
+        temps_spin,
+        chi_max=32,
+        evolver="hybrid_tdvp",
+        ancilla_gauge="hauschild_u4",
+        optimize_1d_ordering="auto",
+        compress_mpo=True,
+        compute_susceptibility=True,
+    )
+    spin_u_err = float(worst(np.abs(ex_spin.internal_energy_per_site_meV - pur_spin.internal_energy_per_site_meV)))
+    spin_s_err = float(worst(np.abs(ex_spin.entropy_J_per_mol_K - pur_spin.entropy_J_per_mol_K))) / 10.0
+    spin_chi_scale = float(worst(1.0e-3, np.abs(ex_spin.chi_kubo_tensor_emu_per_mol)))
+    spin_chi_rel = float(worst(np.abs(ex_spin.chi_kubo_tensor_emu_per_mol - pur_spin.chi_kubo_tensor_emu_per_mol))) / spin_chi_scale
+
+    # 2) Canonical-N_e doped 2x3 t-J (+ 3-site SW) ladder (triggers RCM 2x3 -> 3x2 + FSA compression):
+    #    hybrid_tdvp TFD Purification vs Exact Canonical Gibbs across U, S, chi_zz, <n> == N_e/N, and 4-pt pairing!
+    m_tj = TJLatticeModel(
+        lx=2,
+        ly=3,
+        n_layers=1,
+        bc_x="open",
+        bc_y="open",
+        t=1.0,
+        J=0.45,
+        include_three_site=True,
+        U_parent=9.0,
+        n_holes=2,  # N = 6, N_e = 4
+    )
+    temps_tj = [10.0, 22.0]
+    tj_ex = run_tj_thermodynamics(m_tj, temps_tj, method="exact_gibbs", ensemble="canonical_n")
+    tj_pur = run_tj_thermodynamics(
+        m_tj,
+        temps_tj,
+        method="purification",
+        ensemble="canonical_n",
+        chi_max=56,
+        evolver="hybrid_tdvp",
+        optimize_1d_ordering="auto",
+        compress_mpo=True,
+    )
+    assert tj_pur.electron_density_per_site is not None and tj_pur.entropy_J_per_mol_K is not None and tj_ex.entropy_J_per_mol_K is not None
+    tj_u_err = float(worst(np.abs(tj_ex.internal_energy_per_site_meV - tj_pur.internal_energy_per_site_meV)))
+    tj_pair_err = worst(
+        float(worst(np.abs(tj_ex.pair_intralayer_parallel_conn - tj_pur.pair_intralayer_parallel_conn))),
+        float(worst(np.abs(tj_ex.pair_intralayer_perp_conn - tj_pur.pair_intralayer_perp_conn))),
+    )
+    tj_chi_scale = float(worst(1.0e-3, np.abs(tj_ex.chi_spin_zz_emu_per_mol)))
+    tj_chi_rel = float(worst(np.abs(tj_ex.chi_spin_zz_emu_per_mol - tj_pur.chi_spin_zz_emu_per_mol))) / tj_chi_scale
+    tj_dens_err = float(worst(np.abs(tj_pur.electron_density_per_site - (4.0 / 6.0))))
+
+    disc = worst(mpo_comp_err, spin_u_err, spin_s_err, 0.25 * spin_chi_rel, tj_u_err, tj_pair_err, 0.25 * tj_chi_rel, tj_dens_err)
+    tol = 1.5e-2
+    spin_u_scale = float(worst(1.0e-3, np.abs(ex_spin.internal_energy_per_site_meV)))
+    tj_u_scale = float(worst(1.0e-3, np.abs(tj_ex.internal_energy_per_site_meV)))
+    tj_pair_scale = float(worst(0.05, np.abs(tj_ex.pair_intralayer_parallel_conn), np.abs(tj_ex.pair_intralayer_perp_conn)))
+    pur_checks = (
+        CheckRecord("spin_2d_rcm_purification_u_vs_exact_full", spin_u_err, tol, "independent_implementation",
+                    spin_u_scale, subject=("purification",), against=("ftlm",),
+                    reference="full-2^8 Lehmann Gibbs", exact_reference="ED"),
+        CheckRecord("spin_2d_rcm_purification_chi_vs_exact_full", spin_chi_rel, 4.0 * tol, "independent_implementation",
+                    1.0, subject=("purification",), against=("ftlm",),
+                    reference="full-2^8 Kubo 3x3 susceptibility", exact_reference="ED"),
+        CheckRecord("canonical_tj_purification_u_vs_exact_sector", tj_u_err, tol, "independent_implementation",
+                    tj_u_scale, subject=("purification",), against=("tj_model",),
+                    reference="canonical-N_e exact Gibbs", exact_reference="ED"),
+        CheckRecord("canonical_tj_purification_pairing_vs_exact_sector", tj_pair_err, 0.05 * tj_pair_scale,
+                    "independent_implementation", tj_pair_scale, subject=("purification",), against=("tj_model",),
+                    reference="canonical-N_e 4-point pairing Gibbs", exact_reference="ED"),
+        CheckRecord("canonical_tj_density_conservation", tj_dens_err, 1.0e-9, "analytic", 4.0 / 6.0,
+                    subject=("purification",), reference="exact canonical particle number <n> = N_e / N"),
+    )
+    ok = bool(
+        pur_spin.used_rcm_ordering
+        and pur_spin.mpo_bond_dim_compressed < ext_uncomp.mpo_bond_dim_raw
+        and tj_pur.used_rcm_ordering
+        and (tj_pur.mpo_bond_dim_compressed or 99) < (tj_pur.mpo_bond_dim_raw or 0)
+        and within(mpo_comp_err, 1.0e-11)
+        and within(tj_dens_err, 1.0e-9)
+        and within(disc, tol)
+        and all(c.passed for c in pur_checks)
+    )
+    return CrossCheckItem(
+        suite="purification_2d_rcm_and_tj",
+        title="2D RCM + FSA-Compressed Hybrid-TDVP Purification (Frustrated Spin Kubo 3x3 & Canonical-N_e Doped t-J 4-Point Pairing vs Exact Gibbs)",
+        methods_compared=("2D_RCM_Hybrid_TDVP_Purification", "Full_2^P_Lehmann_Gibbs", "Canonical_Ne_tJ_Purification", "Exact_Canonical_tJ_Gibbs"),
+        metric_name="max(|ΔMPO|, |Δu_2D|, |Δu_tJ|, |ΔP_4pt|, |Δn_e|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=ok,
+        elapsed_s=time.perf_counter() - t0,
+        checks=pur_checks,
+        details={
+            "mpo_compression_exact_err": mpo_comp_err,
+            "spin_2d_mpo_dim_before_after": (int(ext_uncomp.mpo_bond_dim_raw), int(ext_rcm.mpo_bond_dim_compressed)),
+            "spin_2d_u_err_meV": spin_u_err,
+            "spin_2d_chi_rel_err": spin_chi_rel,
+            "tj_mpo_dim_before_after": (tj_pur.mpo_bond_dim_raw, tj_pur.mpo_bond_dim_compressed),
+            "tj_u_err_meV": tj_u_err,
+            "tj_4pt_pairing_err": tj_pair_err,
+            "tj_canonical_density_err": tj_dens_err,
+        },
+    )
+
+
+def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
+    """
+    23rd canonical cross-verification suite:
+      1. Exact Delta=0 parity of Nambu Gor'kov spin response (X0^SC, Y0^SC) vs `fluctuation_pairing`
+         & `fluctuation_nmr` (< 1e-12) and C++20 vs pure-Python parity at finite bilayer s+- gap;
+      2. Nonlinear Matsubara Nambu-Eliashberg universal BCS gap ratio `2 Delta_0 / k_B T_c -> 3.5278`;
+      3. Yosida spin Knight shift suppression K_s(T -> 0) -> 0 and 3-way experimental distinction:
+         s++ (Hebel-Slichter peak > 1.25 + U-gap) vs d_{x^2-y^2} (suppressed peak + V-gap) vs
+         bilayer s+- (suppressed peak + U-gap).
+    """
+    from . import fluctuation_instability as fi
+    from . import fluctuation_nmr as fn
+    from . import fluctuation_pairing as fp
+    from . import superconducting_nambu as sn
+
+    t0 = time.perf_counter()
+
+    # 1. Exact Delta = 0 parity with paramagnetic RPA/NMR + finite-gap C++ vs Python parity
+    wtb2 = fp.layered_stack_wannier(n_layers=2, t=1.0, t_prime=-0.2, t_perp=0.80)
+    ns2 = fp.normal_state(wtb2, nk=10, kT=0.08, density=1.7)
+    pb2 = fp.same_site_pairs(ns2.orbital_site_indices)
+    bdg_z = sn.run_nambu_bdg(
+        wtb2, None, kT=0.08, nk=10, mu=ns2.mu, channel="singlet", pairing_source="fixed_gap",
+        fixed_delta_k=np.zeros((10, 10, 2, 2), dtype=np.complex128),
+    )
+    x0_ref = fp.bare_susceptibility(ns2, pb2).x0
+    y0_ref = fn.bare_spin_spectral_slope(ns2, pb2, eta=0.12)
+    r_lor = sn.nambu_spin_susceptibility_and_slope(bdg_z, pairs=pb2, eta=0.12, kernel_type="lorentzian", use_cpp=True)
+    delta0_err = worst(
+        float(worst(np.abs(r_lor["x0"] - x0_ref))),
+        float(worst(np.abs(r_lor["y0"] - y0_ref))),
+    )
+    delta0_scale = worst(float(worst(np.abs(x0_ref))), float(worst(np.abs(y0_ref))))
+
+    d_spm = np.zeros((10, 10, 2, 2), dtype=np.complex128)
+    d_spm[..., 0, 1] = 0.25
+    d_spm[..., 1, 0] = 0.25
+    bdg_c = sn.run_nambu_bdg(
+        wtb2, None, kT=0.07, nk=10, mu=ns2.mu, channel="singlet", pairing_source="fixed_gap", fixed_delta_k=d_spm, use_cpp=True
+    )
+    bdg_p = sn.run_nambu_bdg(
+        wtb2, None, kT=0.07, nk=10, mu=ns2.mu, channel="singlet", pairing_source="fixed_gap", fixed_delta_k=d_spm, use_cpp=False
+    )
+    rc = sn.nambu_spin_susceptibility_and_slope(bdg_c, pairs=pb2, eta=0.10, use_cpp=True)
+    rp = sn.nambu_spin_susceptibility_and_slope(bdg_p, pairs=pb2, eta=0.10, use_cpp=False)
+    cpp_py_err = worst(float(worst(np.abs(rc["x0"] - rp["x0"]))), float(worst(np.abs(rc["y0"] - rp["y0"]))))
+    cpp_py_scale = worst(float(worst(np.abs(rp["x0"]))), float(worst(np.abs(rp["y0"]))))
+
+    # 2. Nonlinear Matsubara Eliashberg BCS gap ratio
+    nf = 6
+    w_fs = np.full(nf, 1.0 / nf, dtype=np.float64)
+    lam_0 = 0.22
+    om_cut = 24.0
+    gamma_e = 0.5772156649015329
+    kt_c = (2.0 * math.exp(gamma_e) / math.pi) * om_cut * math.exp(-1.0 / lam_0)
+    kt_dp = 0.15 * kt_c
+    n_dp = fi.matsubara_count_for_cutoff(kt_dp, om_cut, n_min=4)
+    el_dp = sn.solve_nonlinear_eliashberg(
+        w_fs, np.full((2 * n_dp, nf, nf), -lam_0), kT=kt_dp, n_matsubara=n_dp, pairing_asymptote=-lam_0, seed=seed
+    )
+    bcs_ratio = 2.0 * el_dp.max_gap_omega0 / kt_c
+    bcs_exact = 2.0 * math.pi / math.exp(gamma_e)
+    bcs_rel_err = abs(bcs_ratio - bcs_exact) / bcs_exact
+
+    # 3. Three-way Hebel-Slichter & STM DOS smoking gun (s++ vs d_{x^2-y^2} vs bilayer s+-)
+    nuc1 = fn.NuclearSite("Cu", gamma_MHz_per_T=11.285, couplings=[(0, (0, 0), 10.0)])
+    nuc2 = fn.NuclearSite("Ni0", gamma_MHz_per_T=10.0, couplings=[(0, (0, 0), 10.0)])
+    wtb1 = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2)
+
+    kern_s = fp.hubbard_kernel([0], U=-2.6)
+    scan_s = sn.scan_superconducting_temperature_evolution(
+        wtb1, kern_s, [0.18, 0.15, 0.04], nuclei=[nuc1], nk=28, density=0.85,
+        pairing_source="bare", calibrate_to_kT_inst=0.20, eta_nmr=0.08, seed=seed,
+    )
+    kern_d = fp.with_intersite_terms(
+        fp.hubbard_kernel([0], U=0.0),
+        exchange_bonds=[(0, 0, (1, 0), 1.0), (0, 0, (0, 1), 1.0)],
+        exchange_origin="independent_exchange",
+    )
+    scan_d = sn.scan_superconducting_temperature_evolution(
+        wtb1, kern_d, [0.18, 0.15], nuclei=[nuc1], nk=28, density=0.85,
+        pairing_source="bare", calibrate_to_kT_inst=0.20, eta_nmr=0.08, seed=seed,
+    )
+    wtb_bi = fp.layered_stack_wannier(n_layers=2, t=1.0, t_prime=-0.2, t_perp=1.2)
+    kern_spm = fp.with_intersite_terms(
+        fp.hubbard_kernel([0, 1], U=0.0),
+        exchange_bonds=[(0, 1, (0, 0), 1.0)],
+        exchange_origin="independent_exchange",
+    )
+    scan_spm = sn.scan_superconducting_temperature_evolution(
+        wtb_bi, kern_spm, [0.18, 0.15], nuclei=[nuc2], nk=28, density=1.7,
+        pairing_source="bare", calibrate_to_kT_inst=0.20, eta_nmr=0.08, seed=seed,
+    )
+    hs_s = float(scan_s["hebel_slichter_peak_ratio"])
+    hs_d = float(scan_d["hebel_slichter_peak_ratio"])
+    hs_spm = float(scan_spm["hebel_slichter_peak_ratio"])
+    yosida_lo = float(scan_s["points"][0]["nmr"][0]["yosida_knight_ratio"])
+
+    # 4. Peierls superfluid stiffness J_s^{xx} vs 5-point twisted-phase grand-potential 2nd derivative
+    #    and Coulomb-backflow electronic Raman constant-vertex gauge-invariance check
+    stiff_res = sn.compute_superfluid_stiffness(bdg_c)
+    js_xx = float(stiff_res.phase_stiffness_tensor[0, 0])
+    dq_tw = 2.0e-3
+    tb_tw = fp._TightBindingData.from_wannier(wtb2, shift_fermi=True)
+    kf_tw = fp._mesh_k(10, 10)
+    eye_tw = np.eye(2, dtype=np.complex128)[None, :, :]
+    dk_tw = bdg_c.delta_k.reshape(-1, 2, 2)
+
+    def _twisted_grand_pot(q_shift: float) -> float:
+        dq_frac = np.array([q_shift / (2.0 * math.pi), 0.0], dtype=np.float64)
+        hp = tb_tw.bloch(kf_tw + 0.5 * dq_frac) - bdg_c.mu * eye_tw
+        hm = tb_tw.bloch(-kf_tw + 0.5 * dq_frac) - bdg_c.mu * eye_tw
+        hb = np.empty((kf_tw.shape[0], 4, 4), dtype=np.complex128)
+        hb[:, :2, :2] = hp
+        hb[:, 2:, 2:] = -np.swapaxes(hm, -1, -2)
+        hb[:, :2, 2:] = dk_tw
+        hb[:, 2:, :2] = np.conj(np.swapaxes(dk_tw, -1, -2))
+        hb = 0.5 * (hb + np.conj(np.swapaxes(hb, -1, -2)))
+        ev = np.linalg.eigvalsh(hb)
+        return float(-bdg_c.kT * np.sum(np.logaddexp(0.0, -ev / bdg_c.kT)) / kf_tw.shape[0])
+
+    om_m2, om_m1, om_0, om_p1, om_p2 = (
+        _twisted_grand_pot(-2.0 * dq_tw),
+        _twisted_grand_pot(-dq_tw),
+        _twisted_grand_pot(0.0),
+        _twisted_grand_pot(dq_tw),
+        _twisted_grand_pot(2.0 * dq_tw),
+    )
+    js_fd = (-om_p2 + 16.0 * om_p1 - 30.0 * om_0 + 16.0 * om_m1 - om_m2) / (12.0 * dq_tw * dq_tw)
+    stiff_err = abs(js_xx - js_fd)
+
+    raman_res = sn.compute_superconducting_electronic_raman(
+        bdg_c,
+        channels=("A1g", "const"),
+        omega_max=1.0,
+        n_omega=41,
+        eta=0.06,
+        custom_vertices={"const": np.broadcast_to(np.eye(2, dtype=np.complex128), (10, 10, 2, 2)).copy()},
+    )
+    raman_const_err = float(worst(np.abs(raman_res.chi_imag_screened["const"])))
+    raman_scale = float(worst(1.0e-3, np.abs(raman_res.chi_imag_unscreened["A1g"])))
+
+    disc = worst(delta0_err, cpp_py_err, bcs_rel_err, yosida_lo, stiff_err, raman_const_err)
+    tol = 4.0e-2
+    nambu_checks = (
+        CheckRecord("nambu_delta0_vs_paramagnetic_rpa_nmr", delta0_err, 1.0e-11, "independent_implementation",
+                    delta0_scale, subject=("superconducting_nambu",), against=("fluctuation_pairing", "fluctuation_nmr"),
+                    reference="paramagnetic bare X0 and spin spectral slope Y0 at Delta=0", exact_reference="free_fermion"),
+        CheckRecord("nambu_cpp_vs_python_bilayer_spm", cpp_py_err, 1.0e-11, "independent_implementation",
+                    cpp_py_scale, subject=("superconducting_nambu",), against=("superconducting_nambu",),
+                    reference="pure-Python Nambu-Gor'kov susceptibility"),
+        CheckRecord("nonlinear_eliashberg_universal_bcs_ratio", bcs_rel_err, tol, "analytic", 1.0,
+                    subject=("superconducting_nambu",), reference="weak-coupling BCS 2 Delta_0 / k_B T_c = 2 pi / e^gamma"),
+        CheckRecord("peierls_superfluid_stiffness_vs_twisted_fd", stiff_err, 1.0e-8, "independent_implementation",
+                    abs(js_fd), subject=("superconducting_nambu",), against=("inline_lattice_sum",),
+                    reference="5-point twisted-phase grand-potential 2nd derivative d^2 Omega / dq^2", exact_reference="free_fermion"),
+        CheckRecord("raman_constant_vertex_backflow_screening", raman_const_err, 1.0e-11, "analytic",
+                    raman_scale, subject=("superconducting_nambu",),
+                    reference="particle-number conservation: constant Raman vertex screens identically to zero"),
+    )
+    ok = bool(
+        within(delta0_err, 1.0e-11)
+        and within(cpp_py_err, 1.0e-11)
+        and within(bcs_rel_err, tol)
+        and within(yosida_lo, 5.0e-3)
+        and within(stiff_err, 1.0e-8)
+        and within(raman_const_err, 1.0e-11)
+        and hs_s > 1.20
+        and hs_d < 1.05
+        and hs_spm < 1.08
+        and all(c.passed for c in nambu_checks)
+    )
+    return CrossCheckItem(
+        suite="superconducting_nambu",
+        title="Superconducting Nambu-BdG & Nonlinear Eliashberg (BCS Ratio, Delta=0 Parity, Peierls Stiffness, Screened Raman & Hebel-Slichter)",
+        methods_compared=("C++20_Nambu_BdG_Gorkov", "Pure_Python_Nambu", "Paramagnetic_RPA_NMR", "Nonlinear_Eliashberg_BCS"),
+        metric_name="max(|Δ_0|, |Δ_cpp-py|, |Δ_BCS|/3.528, Yosida_lowT, |ΔJ_s|, |χ''_const|)",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=ok,
+        elapsed_s=time.perf_counter() - t0,
+        checks=nambu_checks,
+        details={
+            "delta0_parity_err": delta0_err,
+            "cpp_py_err": cpp_py_err,
+            "eliashberg_2Delta0_over_kBTc": bcs_ratio,
+            "bcs_rel_err": bcs_rel_err,
+            "yosida_low_T": yosida_lo,
+            "peierls_js_xx": js_xx,
+            "peierls_js_fd_err": stiff_err,
+            "raman_const_screened_err": raman_const_err,
+            "hebel_slichter_s_pp": hs_s,
+            "hebel_slichter_d_x2y2": hs_d,
+            "hebel_slichter_bilayer_s_pm": hs_spm,
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -2913,6 +3266,8 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "broken_symmetry_sdw_rpa": ("Broken-symmetry SDW HF + Generalized RPA Ward-Takahashi Goldstone, Ku-Berlijn-Lee Unfolding & 2Px2P FD Response", _suite_broken_symmetry_sdw_rpa),
     "sse_qmc": ("Sign-problem-free Directed-Loop SSE QMC vs Exact Gibbs, Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt", _suite_directed_loop_sse_qmc),
     "tj_lattice_and_sw_limit": ("No-double-occupancy d=3 t-J (+3-site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Transfer & TFD", _suite_tj_lattice_and_sw_limit),
+    "purification_2d_rcm_and_tj": ("2D RCM + FSA-Compressed Hybrid-TDVP Purification (Frustrated Spin 3x3 Kubo & Canonical-N_e Doped t-J 4-Point Pairing vs Exact Gibbs)", _suite_purification_2d_rcm_and_tj),
+    "superconducting_nambu": ("Superconducting Nambu-BdG & Nonlinear Eliashberg (BCS Ratio, Delta=0 Parity, Yosida & s++/d/s+- Hebel-Slichter)", _suite_superconducting_nambu),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -2967,11 +3322,17 @@ _SUITE_ALIASES: Dict[str, str] = {
     "tj": "tj_lattice_and_sw_limit",
     "t_j": "tj_lattice_and_sw_limit",
     "tj_lattice": "tj_lattice_and_sw_limit",
+    "purification_2d": "purification_2d_rcm_and_tj",
+    "tdvp_2d": "purification_2d_rcm_and_tj",
+    "tj_purification": "purification_2d_rcm_and_tj",
+    "nambu": "superconducting_nambu",
+    "sc_nambu": "superconducting_nambu",
+    "hebel_slichter": "superconducting_nambu",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 21 built-in multi-method verification suites and their descriptions."""
+    """Lists all 23 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -2985,8 +3346,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 21
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse,tj"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 23
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse,tj,purification_2d,nambu"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

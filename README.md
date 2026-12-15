@@ -123,7 +123,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*21 suites, 92 checks (21/21 suites passed, 17 weak checks). Of 71 modules, 37 are under a strong check, 0 under weak checks only, 2 serve only as a reference, and 32 are in no suite. Total run time 346 s (python backend, `v0.9.2-10-gd14d44d`, 2026-12-14).*
+*23 suites, 102 checks (23/23 suites passed, 17 weak checks). Of 75 modules, 38 are under a strong check, 0 under weak checks only, 3 serve only as a reference, and 34 are in no suite. Total run time 373 s (python backend, `v0.9.2-10-gd14d44d`, 2026-12-14).*
 
 | Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
 | :--- | :--- | :--- | :---: | :---: |
@@ -148,6 +148,8 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `sdw` | `broken_symmetry_rpa` ↔ analytic; `broken_symmetry_rpa` ↔ self-consistency; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm` (ED); `sse_qmc` ↔ in-suite ED; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 (5 exact) · self-consistency 1 (1 weak) | 0.4 (`sse_matsubara_chi_zz_vs_lehmann`) | ✅ mixed |
 | `tj` | `tj_model` ↔ `tj_model` (ED); `effective_models`, `tj_model`, `multilayer_hubbard` ↔ analytic; `tj_model` ↔ in-suite ED; `purification` ↔ `tj_model` (ED) | analytic 1 · independent 4 (4 exact) | 0.17 (`sw_3site_energy_order`) | ✅ declared |
+| `purification_2d` | `purification` ↔ `ftlm` (ED); `purification` ↔ `tj_model` (ED); `purification` ↔ analytic | analytic 1 · independent 4 (4 exact) | 0.71 (`canonical_tj_purification_u_vs_exact_sector`) | ✅ declared |
+| `nambu` | `superconducting_nambu` ↔ `fluctuation_pairing`, `fluctuation_nmr` (free-fermion exact); `superconducting_nambu` ↔ `superconducting_nambu`; `superconducting_nambu` ↔ analytic; `superconducting_nambu` ↔ in-suite sum (free-fermion exact) | analytic 2 · independent 3 (2 exact) | 0.53 (`nonlinear_eliashberg_universal_bcs_ratio`) | ✅ declared |
 <!-- verification-matrix:end -->
 
 The table and the map are generated from [`docs/verification_map.json`](./docs/verification_map.json) by `python tools/update_verification_map.py`. "Worst measured / tolerance" is the largest ratio over the checks of a suite; a check passes below 1. A label such as (ED) after a module marks an exact reference: exact diagonalization (ED), a sum over all states (exact enumeration), or an exact free-fermion solution; such a check bounds the full error of the method under test (orange lines on the map). In the verdict column, `declared` means every check has a strong reference, `mixed` means some checks are weak, and `WEAK` means all of them are. The physical problem and the methods of each suite are described in [`docs/cross_verification_matrix.md`](./docs/cross_verification_matrix.md).

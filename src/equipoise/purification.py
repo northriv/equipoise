@@ -333,6 +333,13 @@ class _ExtractedPhysicalHamiltonian:
     van_vleck_chi_emu_per_mol: np.ndarray
     mu_vv_per_site_muB: np.ndarray
     physical_frame: UnitaryFrame | None
+    used_rcm_ordering: bool = False
+    mps_to_orig: Tuple[int, ...] | None = None
+    orig_to_mps: Tuple[int, ...] | None = None
+    mpo_bond_dim_raw: int = 1
+    mpo_bond_dim_compressed: int = 1
+    init_tensors: List[np.ndarray] | None = None
+    init_ln_z0: float | None = None
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:
@@ -537,6 +544,38 @@ def _resolve_g_and_vv(
     return g_mat, vv_molar, mu_vv_per_site
 
 
+def _permute_two_site_dict(
+    d: int,
+    two_site_ops: Mapping[Tuple[int, int], np.ndarray],
+    orig_to_mps: Sequence[int],
+) -> Dict[Tuple[int, int], np.ndarray]:
+    out: Dict[Tuple[int, int], np.ndarray] = {}
+    for (q0, q1), mat2 in two_site_ops.items():
+        n0, n1 = int(orig_to_mps[int(q0)]), int(orig_to_mps[int(q1)])
+        if n0 < n1:
+            pair = (n0, n1)
+            m_use = mat2
+        else:
+            pair = (n1, n0)
+            m_use = mat2.reshape(d, d, d, d).transpose(1, 0, 3, 2).reshape(d * d, d * d)
+        out[pair] = out.get(pair, np.zeros((d * d, d * d), dtype=np.complex128)) + m_use
+    return out
+
+
+def _permute_multi_flights_commuting(
+    multi_flights: Sequence[Tuple[Tuple[int, ...], Tuple[np.ndarray, ...]]],
+    orig_to_mps: Sequence[int],
+) -> List[Tuple[Tuple[int, ...], Tuple[np.ndarray, ...]]]:
+    out: List[Tuple[Tuple[int, ...], Tuple[np.ndarray, ...]]] = []
+    for sites_tup, ops_tup in multi_flights:
+        paired = sorted(
+            [(int(orig_to_mps[int(q)]), op) for q, op in zip(sites_tup, ops_tup)],
+            key=lambda x: x[0],
+        )
+        out.append((tuple(x[0] for x in paired), tuple(x[1] for x in paired)))
+    return out
+
+
 def _extract_purification_hamiltonian(
     spec: Any,
     *,
@@ -546,16 +585,36 @@ def _extract_purification_hamiltonian(
     include_metadata_van_vleck: bool = True,
     physical_frame: UnitaryFrame | str | None = None,
     extra_field_cubic_T: Sequence[float] | None = None,
+    optimize_1d_ordering: bool | str = False,
+    compress_mpo: bool = True,
+    fixed_mps_to_orig: Sequence[int] | None = None,
 ) -> _ExtractedPhysicalHamiltonian:
     if hasattr(spec, "to_extracted_purification_hamiltonian"):
-        return spec.to_extracted_purification_hamiltonian(
-            energy_scale_meV=energy_scale_meV,
-            g_tensor_override=g_tensor_override,
-            van_vleck_chi_override=van_vleck_chi_override,
-            include_metadata_van_vleck=include_metadata_van_vleck,
-            physical_frame=physical_frame,
-            extra_field_cubic_T=extra_field_cubic_T,
-        )
+        import inspect
+
+        fn = spec.to_extracted_purification_hamiltonian
+        sig = inspect.signature(fn)
+        kw: Dict[str, Any] = {
+            "energy_scale_meV": energy_scale_meV,
+            "g_tensor_override": g_tensor_override,
+            "van_vleck_chi_override": van_vleck_chi_override,
+            "include_metadata_van_vleck": include_metadata_van_vleck,
+            "physical_frame": physical_frame,
+            "extra_field_cubic_T": extra_field_cubic_T,
+        }
+        if "optimize_1d_ordering" in sig.parameters:
+            kw["optimize_1d_ordering"] = optimize_1d_ordering
+        if "compress_mpo" in sig.parameters:
+            kw["compress_mpo"] = compress_mpo
+        if "fixed_mps_to_orig" in sig.parameters:
+            kw["fixed_mps_to_orig"] = fixed_mps_to_orig
+        ext_custom = fn(**kw)
+        if compress_mpo and ext_custom.mpo_bond_dim_raw <= 1 and ext_custom.mpo_meV.max_bond_dim > 2:
+            d_raw = ext_custom.mpo_meV.max_bond_dim
+            ext_custom.mpo_meV = ext_custom.mpo_meV.compress_fsa_internal()
+            ext_custom.mpo_bond_dim_raw = d_raw
+            ext_custom.mpo_bond_dim_compressed = ext_custom.mpo_meV.max_bond_dim
+        return ext_custom
     g_mat, vv_molar, mu_vv_site = _resolve_g_and_vv(
         spec,
         g_tensor_override=g_tensor_override,
@@ -628,6 +687,9 @@ def _extract_purification_hamiltonian(
             include_metadata_van_vleck=include_metadata_van_vleck,
             physical_frame=physical_frame,
             extra_field_cubic_T=extra_field_cubic_T,
+            optimize_1d_ordering=optimize_1d_ordering,
+            compress_mpo=compress_mpo,
+            fixed_mps_to_orig=fixed_mps_to_orig,
         )
     elif (
         spec.is_bosonic
@@ -798,9 +860,116 @@ def _extract_purification_hamiltonian(
     if spec.is_spin1:
         const_shift_val = 0.0
 
-    mpo_mev = _build_general_fsa_mpo(
+    # Optional Reverse Cuthill-McKee (RCM) 1D bandwidth optimization for 2D/3D spin graphs
+    used_rcm = False
+    mps_to_orig_tup = tuple(range(n_act))
+    orig_to_mps_tup = tuple(range(n_act))
+    ord_mode = (
+        optimize_1d_ordering.strip().lower()
+        if isinstance(optimize_1d_ordering, str)
+        else ("rcm" if bool(optimize_1d_ordering) else "none")
+    )
+    if fixed_mps_to_orig is not None:
+        m2o = [int(x) for x in fixed_mps_to_orig]
+        o2m = [0] * n_act
+        for new_i, old_i in enumerate(m2o):
+            o2m[old_i] = new_i
+        mps_to_orig_tup = tuple(m2o)
+        orig_to_mps_tup = tuple(o2m)
+        used_rcm = any(m2o[i] != i for i in range(n_act))
+    elif ord_mode in ("auto", "rcm", "true"):
+        from .lattice_graph import reverse_cuthill_mckee_order
+
+        graph_edges: List[Tuple[int, int]] = list(two_site_ops.keys())
+        for sites_tup, _ in multi_flights:
+            for idx_a in range(len(sites_tup)):
+                for idx_b in range(idx_a + 1, len(sites_tup)):
+                    graph_edges.append((int(sites_tup[idx_a]), int(sites_tup[idx_b])))
+        m2o_arr, o2m_arr, rcm_stats = reverse_cuthill_mckee_order(
+            n_act,
+            graph_edges,
+            only_if_improved=(ord_mode == "auto"),
+        )
+        mps_to_orig_tup = tuple(int(x) for x in m2o_arr.tolist())
+        orig_to_mps_tup = tuple(int(x) for x in o2m_arr.tolist())
+        used_rcm = bool(rcm_stats.get("reordered", 0.0) > 0.5) or any(
+            mps_to_orig_tup[i] != i for i in range(n_act)
+        )
+    elif ord_mode not in ("none", "false", "identity", "lex"):
+        raise ValueError(
+            f"Unknown optimize_1d_ordering {optimize_1d_ordering!r}; expected 'auto', 'rcm', True, or False."
+        )
+
+    if any(mps_to_orig_tup[i] != i for i in range(n_act)):
+        d_loc = sp_loc.dim
+        onsite_ops = {int(orig_to_mps_tup[int(q)]): mat for q, mat in onsite_ops.items()}
+        two_site_ops = _permute_two_site_dict(d_loc, two_site_ops, orig_to_mps_tup)
+        multi_flights = _permute_multi_flights_commuting(multi_flights, orig_to_mps_tup)
+        mag_ops = tuple(
+            [mag_ops[a][int(mps_to_orig_tup[new_q])] for new_q in range(n_act)]
+            if len(mag_ops[a]) == n_act
+            else []
+            for a in range(3)
+        )
+        # Rebuild any pulled-back multi-site magnetization MPOs in the new site ordering
+        if any(m is not None for m in mag_mpos) and not spec.is_spin1:
+            for alpha in range(3):
+                if mag_mpos[alpha] is None:
+                    continue
+                cm_0, mt_eff = u_frame_obj.pullback_observable_table(m_tabs_raw[alpha])  # type: ignore[union-attr]
+                m_on_p: Dict[int, np.ndarray] = {}
+                m_two_p: Dict[Tuple[int, int], np.ndarray] = {}
+                m_fl_p: List[Tuple[Tuple[int, ...], Tuple[np.ndarray, ...]]] = []
+                sw_m = mt_eff.signed_weights()
+                c_m = float(cm_0)
+                for r in range(mt_eff.num_terms):
+                    wr = float(sw_m[r])
+                    if abs(wr) <= 1.0e-14:
+                        continue
+                    supp = [
+                        q
+                        for q in range(n_act)
+                        if (int(mt_eff.x_bits[r, q]) != 0 or int(mt_eff.z_bits[r, q]) != 0)
+                    ]
+                    if len(supp) == 0:
+                        c_m += wr
+                    elif len(supp) == 1:
+                        q0 = supp[0]
+                        nq0 = int(orig_to_mps_tup[q0])
+                        m_on_p[nq0] = m_on_p.get(nq0, np.zeros((2, 2), dtype=np.complex128)) + wr * paulis_2x2[
+                            (int(mt_eff.x_bits[r, q0]), int(mt_eff.z_bits[r, q0]))
+                        ]
+                    elif len(supp) == 2:
+                        q0, q1 = supp[0], supp[1]
+                        op0 = paulis_2x2[(int(mt_eff.x_bits[r, q0]), int(mt_eff.z_bits[r, q0]))]
+                        op1 = paulis_2x2[(int(mt_eff.x_bits[r, q1]), int(mt_eff.z_bits[r, q1]))]
+                        m_two_p[(q0, q1)] = (
+                            m_two_p.get((q0, q1), np.zeros((4, 4), dtype=np.complex128))
+                            + wr * np.kron(op0, op1)
+                        )
+                    else:
+                        ops_l = [
+                            (wr * paulis_2x2[(int(mt_eff.x_bits[r, qs]), int(mt_eff.z_bits[r, qs]))])
+                            if idx_s == 0
+                            else paulis_2x2[(int(mt_eff.x_bits[r, qs]), int(mt_eff.z_bits[r, qs]))]
+                            for idx_s, qs in enumerate(supp)
+                        ]
+                        m_fl_p.append((tuple(supp), tuple(ops_l)))
+                m_two_p = _permute_two_site_dict(2, m_two_p, orig_to_mps_tup)
+                m_fl_p = _permute_multi_flights_commuting(m_fl_p, orig_to_mps_tup)
+                mm_raw = _build_general_fsa_mpo(sp_loc, n_act, c_m, m_on_p, m_two_p, m_fl_p)
+                mag_mpos[alpha] = mm_raw.compress_fsa_internal() if compress_mpo else mm_raw
+    elif compress_mpo:
+        for alpha in range(3):
+            if mag_mpos[alpha] is not None:
+                mag_mpos[alpha] = mag_mpos[alpha].compress_fsa_internal()  # type: ignore[union-attr]
+
+    mpo_raw = _build_general_fsa_mpo(
         sp_loc, n_act, const_shift_val, onsite_ops, two_site_ops, multi_flights
     )
+    d_mpo_raw = mpo_raw.max_bond_dim
+    mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
+    d_mpo_comp = mpo_mev.max_bond_dim
 
     is_nn_1d = (not multi_flights) and all((j - i) == 1 for (i, j) in two_site_ops.keys())
     q_diag = np.diag(np.asarray(sp_loc.u1_charges, dtype=np.complex128))
@@ -839,6 +1008,11 @@ def _extract_purification_hamiltonian(
         van_vleck_chi_emu_per_mol=vv_molar,
         mu_vv_per_site_muB=mu_vv_site,
         physical_frame=u_frame_obj,
+        used_rcm_ordering=used_rcm,
+        mps_to_orig=mps_to_orig_tup,
+        orig_to_mps=orig_to_mps_tup,
+        mpo_bond_dim_raw=d_mpo_raw,
+        mpo_bond_dim_compressed=d_mpo_comp,
     )
 
 
@@ -901,6 +1075,13 @@ def _svd_split_super_two_site(
         u_m, sv, vh_m = safe_svd(mat)
         keep = min(int(chi_max), int(np.sum(sv > svd_cutoff * float(sv[0]))))
         keep = max(1, keep)
+        if keep < int(sv.size):
+            k_trim = keep
+            min_trim = max(1, int(chi_max) // 2)
+            while k_trim > min_trim and float(sv[k_trim]) > (1.0 - 1.0e-7) * float(sv[k_trim - 1]):
+                k_trim -= 1
+            if float(sv[k_trim]) <= (1.0 - 1.0e-7) * float(sv[k_trim - 1]):
+                keep = k_trim
         u_k = u_m[:, :keep]
         s_k = sv[:keep]
         vh_k = vh_m[:keep, :]
@@ -1290,6 +1471,16 @@ def _apply_one_site_heff(
     return t3.transpose(0, 2, 1, 3)
 
 
+def _apply_zero_site_heff(
+    l_env: np.ndarray,
+    r_env: np.ndarray,
+    c_2: np.ndarray,
+) -> np.ndarray:
+    """Applies 0-site bond effective Hamiltonian to center matrix `c_2` `(cl, cr)`."""
+    t1 = np.tensordot(l_env, c_2, axes=([2], [0]))  # (bl, w, kr)
+    return np.tensordot(t1, r_env, axes=([1, 2], [1, 2]))  # (bl, br)
+
+
 def _build_zaletel_w1_propagator_mpo(
     mpo: LocalOperatorMPO,
     alpha: complex,
@@ -1338,6 +1529,7 @@ def _apply_mpo_zipup_and_compress(
     ancilla_gauge: str,
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
+    chi_zip_override: int | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Applies a physical propagator MPO `w_prop` `(wl, p_out, p_in, wr)` to `tensors` `(cl, p_in, anc, cr)`
@@ -1346,7 +1538,7 @@ def _apply_mpo_zipup_and_compress(
     """
     n = len(tensors)
     log_norm = 0.0
-    chi_zip = max(8, 2 * int(chi_max))
+    chi_zip = int(chi_zip_override) if (chi_zip_override is not None and int(chi_zip_override) > 0) else max(8, 2 * int(chi_max))
 
     # 1. Stoudenmire-White Left-to-Right Zip-Up (`carry` contracted BEFORE `wk`, 20x smaller!)
     cur_list: List[np.ndarray] = []
@@ -1425,6 +1617,8 @@ def _w1_complex_2nd_order_sweep(
     ancilla_gauge: str,
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
+    chi_inter_override: int | None = None,
+    chi_zip_override: int | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     2nd-order complex-step Zaletel `W^I` step `W^I(((1+i)/2) dtau) * W^I(((1-i)/2) dtau) = exp(-dtau H) + O(dtau^3)`.
@@ -1433,13 +1627,15 @@ def _w1_complex_2nd_order_sweep(
     a2 = 0.5 * (1.0 - 1.0j) * float(dtau_total)
     w_p1 = _build_zaletel_w1_propagator_mpo(mpo, a1)
     w_p2 = _build_zaletel_w1_propagator_mpo(mpo, a2)
+    c1_inter = int(chi_inter_override) if chi_inter_override is not None else max(chi_max, min(2 * chi_max, chi_max + 8))
     dl1, _, mv1 = _apply_mpo_zipup_and_compress(
         tensors,
         w_p1,
-        chi_max=max(chi_max, min(2 * chi_max, chi_max + 8)),
+        chi_max=c1_inter,
         ancilla_gauge="none",
         u1_anc_sectors=u1_anc_sectors,
         n_disentangle_iters=n_disentangle_iters,
+        chi_zip_override=chi_zip_override,
     )
     dl2, ents2, mv2 = _apply_mpo_zipup_and_compress(
         tensors,
@@ -1448,6 +1644,7 @@ def _w1_complex_2nd_order_sweep(
         ancilla_gauge=ancilla_gauge,
         u1_anc_sectors=u1_anc_sectors,
         n_disentangle_iters=n_disentangle_iters,
+        chi_zip_override=chi_zip_override,
     )
     return dl1 + dl2, ents2, mv1 + mv2
 
@@ -1550,6 +1747,169 @@ def _tdvp2_symmetric_sweep(
     return log_norm, entropies, moves
 
 
+def _tdvp1_symmetric_sweep(
+    tensors: List[np.ndarray],
+    mpo: LocalOperatorMPO,
+    *,
+    dtau_total: float,
+) -> Tuple[float, np.ndarray]:
+    """
+    Subspace-stabilized symmetric 1-site Dirac-Frenkel TDVP sweep (`L -> R` + `R -> L` half-steps
+    with untruncated thin-SVD isometric split and backwards 0-site bond evolution).
+    """
+    n = len(tensors)
+    dt_half = 0.5 * float(dtau_total)
+    log_norm = 0.0
+    entropies = np.zeros(max(0, n - 1), dtype=np.float64)
+
+    r_envs: List[np.ndarray] = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+    for k in range(n - 1, 0, -1):
+        r_envs[k] = _update_right_mpo_env(r_envs[k + 1], tensors[k], mpo.tensors[k])
+    l_envs: List[np.ndarray] = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+
+    # 1. Left-to-right half-sweep
+    for i in range(n):
+        le, wc, re = l_envs[i], mpo.tensors[i], r_envs[i + 1]
+        a_ev, dl_1 = _krylov_exp_hermitian(
+            lambda x, le=le, wc=wc, re=re: _apply_one_site_heff(le, wc, re, x),
+            tensors[i],
+            dt_half,
+        )
+        log_norm += dl_1
+        if i < n - 1:
+            cl, d, _, cr = a_ev.shape
+            u_m, sv, vh_m = safe_svd(a_ev.reshape(cl * d * d, cr))
+            kp = int(sv.size)
+            sn = float(np.linalg.norm(sv))
+            if sn <= 1.0e-30:
+                raise RuntimeError("Zero norm in Python TDVP1 L->R split.")
+            log_norm += math.log(sn)
+            s_k = sv / sn
+            p_arr = s_k * s_k
+            entropies[i] = float(-np.sum(p_arr[p_arr > 1.0e-16] * np.log(p_arr[p_arr > 1.0e-16])))
+            a_l = u_m.reshape(cl, d, d, kp)
+            tensors[i] = a_l
+            l_envs[i + 1] = _update_left_mpo_env(l_envs[i], a_l, mpo.tensors[i])
+            c_mat = s_k[:, None] * vh_m
+            le0, re0 = l_envs[i + 1], r_envs[i + 1]
+            c_back, dl_0 = _krylov_exp_hermitian(
+                lambda x, le0=le0, re0=re0: _apply_zero_site_heff(le0, re0, x),
+                c_mat,
+                -dt_half,
+            )
+            log_norm += dl_0
+            tensors[i + 1] = np.tensordot(c_back, tensors[i + 1], axes=([1], [0]))
+        else:
+            tensors[i] = a_ev
+
+    # 2. Right-to-left half-sweep
+    for i in range(n - 1, -1, -1):
+        le, wc, re = l_envs[i], mpo.tensors[i], r_envs[i + 1]
+        a_ev, dl_1 = _krylov_exp_hermitian(
+            lambda x, le=le, wc=wc, re=re: _apply_one_site_heff(le, wc, re, x),
+            tensors[i],
+            dt_half,
+        )
+        log_norm += dl_1
+        if i > 0:
+            cl, d, _, cr = a_ev.shape
+            u_m, sv, vh_m = safe_svd(a_ev.reshape(cl, d * d * cr))
+            kp = int(sv.size)
+            sn = float(np.linalg.norm(sv))
+            if sn <= 1.0e-30:
+                raise RuntimeError("Zero norm in Python TDVP1 R->L split.")
+            log_norm += math.log(sn)
+            s_k = sv / sn
+            p_arr = s_k * s_k
+            entropies[i - 1] = float(-np.sum(p_arr[p_arr > 1.0e-16] * np.log(p_arr[p_arr > 1.0e-16])))
+            a_r = vh_m.reshape(kp, d, d, cr)
+            tensors[i] = a_r
+            r_envs[i] = _update_right_mpo_env(r_envs[i + 1], a_r, mpo.tensors[i])
+            c_mat = u_m * s_k[None, :]
+            le0, re0 = l_envs[i], r_envs[i]
+            c_back, dl_0 = _krylov_exp_hermitian(
+                lambda x, le0=le0, re0=re0: _apply_zero_site_heff(le0, re0, x),
+                c_mat,
+                -dt_half,
+            )
+            log_norm += dl_0
+            tensors[i - 1] = np.tensordot(tensors[i - 1], c_back, axes=([3], [0]))
+        else:
+            tensors[0] = a_ev
+
+    return log_norm, entropies
+
+
+def evaluate_super_product_strings_batch(
+    states: Sequence[Sequence[np.ndarray]],
+    start_sites: Sequence[int],
+    interval_ops: Sequence[Sequence[np.ndarray]],
+    *,
+    use_cpp: bool = True,
+) -> np.ndarray:
+    """
+    Evaluates a batch of `K` physical operator interval strings
+      `O_q = (bigotimes_{r = start_q}^{start_q + L_q - 1} M_r^{(q)}) (x) I_anc`
+    across `M` saved super-site TFD states (`states[m][0 .. N-1]`), returning an
+    `(M, K)` complex128 array `<Psi_m | O_q | Psi_m> / <Psi_m | Psi_m>`.
+    """
+    n_states = len(states)
+    n_queries = len(start_sites)
+    if len(interval_ops) != n_queries:
+        raise ValueError("start_sites and interval_ops must have identical length.")
+    if n_states == 0 or n_queries == 0:
+        return np.zeros((n_states, n_queries), dtype=np.complex128)
+
+    if use_cpp and _cpp is not None and hasattr(_cpp, "evaluate_super_product_strings_batch"):
+        c_states = [
+            [np.ascontiguousarray(t, dtype=np.complex128) for t in st]
+            for st in states
+        ]
+        c_ops = [
+            [np.ascontiguousarray(op, dtype=np.complex128) for op in ops_q]
+            for ops_q in interval_ops
+        ]
+        return np.asarray(
+            _cpp.evaluate_super_product_strings_batch(
+                c_states, [int(s) for s in start_sites], c_ops
+            ),
+            dtype=np.complex128,
+        )
+
+    out = np.zeros((n_states, n_queries), dtype=np.complex128)
+    for st_idx, psi in enumerate(states):
+        n = len(psi)
+        if n == 0:
+            continue
+        l_id: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128)]
+        for r in range(n):
+            ar = psi[r]  # (cl, d, d, cr)
+            t1 = np.tensordot(l_id[r], ar.conj(), axes=([0], [0]))  # (kl, p, a, br)
+            l_id.append(np.tensordot(t1, ar, axes=([0, 1, 2], [0, 1, 2])))  # (br, kr)
+        r_id: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(n + 1)]
+        for r in range(n - 1, -1, -1):
+            ar = psi[r]
+            t1 = np.tensordot(ar.conj(), r_id[r + 1], axes=([3], [0]))  # (bl, p, a, kr)
+            r_id[r] = np.tensordot(t1, ar, axes=([1, 2, 3], [1, 2, 3]))  # (bl, kl)
+        norm_sq = float(np.real(l_id[n][0, 0]))
+        inv_norm_sq = (1.0 / norm_sq) if norm_sq > 1.0e-30 else 1.0
+
+        for q in range(n_queries):
+            s0 = int(start_sites[q])
+            ops_q = interval_ops[q]
+            len_q = len(ops_q)
+            if s0 < 0 or s0 + len_q > n:
+                raise IndexError("Interval string out of range in evaluate_super_product_strings_batch.")
+            env = l_id[s0]
+            for off, op_m in enumerate(ops_q):
+                ar = psi[s0 + off]
+                t1 = np.tensordot(env, ar.conj(), axes=([0], [0]))  # (kl, pb, a, br)
+                t2 = np.tensordot(t1, op_m, axes=([1], [0]))  # (kl, a, br, pk)
+                env = np.tensordot(t2, ar, axes=([0, 3, 1], [0, 1, 2]))  # (br, kr)
+            out[st_idx, q] = complex(np.sum(env * r_id[s0 + len_q])) * inv_norm_sq
+    return out
+
+
 # ============================================================================
 # 5. Public `PurificationResult`, `run_purification_thermodynamics` & Analytical XX
 # ============================================================================
@@ -1586,6 +1946,10 @@ class PurificationResult:
     kubo_linearity_max_rel_diff: float | None
     wall_time_s: float
     backend_used: str = "python"
+    used_rcm_ordering: bool = False
+    site_permutation: Tuple[int, ...] | None = None
+    mpo_bond_dim_raw: int = 1
+    mpo_bond_dim_compressed: int = 1
 
     @property
     def method_used(self) -> str:
@@ -1599,6 +1963,10 @@ class PurificationResult:
             "ancilla_gauge": self.ancilla_gauge,
             "physical_frame_name": self.physical_frame_name,
             "used_u1_symmetry": self.used_u1_symmetry,
+            "used_rcm_ordering": bool(self.used_rcm_ordering),
+            "site_permutation": list(self.site_permutation) if self.site_permutation is not None else None,
+            "mpo_bond_dim_raw": int(self.mpo_bond_dim_raw),
+            "mpo_bond_dim_compressed": int(self.mpo_bond_dim_compressed),
             "num_sites": int(self.num_sites),
             "local_dim": int(self.local_dim),
             "chi_max": int(self.chi_max),
@@ -1631,7 +1999,7 @@ def _ext_to_cpp_ham_dict(
     include_bond_hs: bool,
 ) -> Dict[str, Any]:
     """Serializes `_ExtractedPhysicalHamiltonian` into C-contiguous arrays for `equipoise_cpp`."""
-    return {
+    d_out: Dict[str, Any] = {
         "num_sites": int(ext.num_sites),
         "d": int(ext.local_space.dim),
         "const_shift_meV": float(ext.const_shift_meV),
@@ -1652,6 +2020,11 @@ def _ext_to_cpp_ham_dict(
         ],
         "mag_commutes": [bool(x) for x in ext.mag_commutes_with_h],
     }
+    if ext.init_tensors is not None:
+        d_out["init_tensors"] = [np.ascontiguousarray(t, dtype=np.complex128) for t in ext.init_tensors]
+    if ext.init_ln_z0 is not None:
+        d_out["init_ln_z0"] = float(ext.init_ln_z0)
+    return d_out
 
 
 def _cool_single_trajectory(
@@ -1678,7 +2051,14 @@ def _cool_single_trajectory(
     """
     n = ext.num_sites
     d = ext.local_space.dim
-    tensors, bond_charges = _init_tfd_super_mps(n, ext.local_space)
+    if ext.init_tensors is not None:
+        tensors = [np.array(t, dtype=np.complex128, copy=True) for t in ext.init_tensors]
+        bond_charges = [np.zeros(t.shape[0], dtype=np.int64) for t in tensors] + [np.zeros(1, dtype=np.int64)]
+        has_custom_init = True
+    else:
+        tensors, bond_charges = _init_tfd_super_mps(n, ext.local_space)
+        has_custom_init = False
+    ln_z_0 = float(ext.init_ln_z0) if ext.init_ln_z0 is not None else (float(n) * math.log(float(d)))
     u1_charges = ext.local_space.u1_charges
     u1_anc_sec = _u1_block_sectors(u1_charges) if u1_charges is not None else None
 
@@ -1689,7 +2069,9 @@ def _cool_single_trajectory(
 
     use_tebd = evolver in ("tebd", "tebd2", "tebd4")
     use_w1_mpo = evolver == "w1_mpo"
-    use_hybrid_tdvp = evolver == "hybrid_w1_tdvp2"
+    use_tdvp1_only = evolver == "tdvp1"
+    use_hybrid_w1_tdvp2 = evolver == "hybrid_w1_tdvp2"
+    use_hybrid_tdvp = evolver in ("hybrid_tdvp", "hybrid_w1_tdvp2_tdvp1")
     use_yoshida4 = evolver == "tebd4"
     bond_hs = _build_nn_bond_hamiltonians(ext) if use_tebd else []
     # Yoshida 4th-order composition weights: w1 = 1 / (2 - 2^{1/3}), w0 = 1 - 2*w1
@@ -1699,8 +2081,13 @@ def _cool_single_trajectory(
     beta_cur = 0.0
     log_psi_norm = 0.0
     int_u_dbeta = 0.0
-    u_prev_step = float(ext.const_shift_meV)
+    u_prev_step = (
+        _expectation_physical_mpo(tensors, ext.mpo_meV)
+        if (has_custom_init and measure_energy_and_c and not use_tebd)
+        else float(ext.const_shift_meV)
+    )
     total_moves = 0
+    tdvp_saturated_steps = 0
     m_pts = betas_asc.size
 
     ln_z_arr = np.zeros(m_pts, dtype=np.float64)
@@ -1741,6 +2128,7 @@ def _cool_single_trajectory(
             # Note: rho(beta) = e^{-beta H}, so |Psi(beta)> = e^{-(beta / 2) H} |TFD(0)> -> dtau = 0.5 * db_step!
             dtau = 0.5 * db_step
             active_gauge = ancilla_gauge if (beta_cur + db_step) * ext.energy_scale_typical_meV >= 0.08 else "none"
+            cur_max_chi = max((int(t.shape[3]) for t in tensors[:-1]), default=1)
             if use_tebd:
                 if use_yoshida4:
                     for wy in (w1_y, w0_y, w1_y):
@@ -1773,15 +2161,25 @@ def _cool_single_trajectory(
                     )
                     log_psi_norm += dl
                     total_moves += mv
-            elif use_w1_mpo or (
-                use_hybrid_tdvp
-                and (
-                    beta_cur * ext.energy_scale_typical_meV < 0.16
-                    or max(int(t.shape[3]) for t in tensors[:-1]) <= min(int(chi_max) - 1, 2)
+            elif (
+                use_w1_mpo
+                or (use_tdvp1_only and cur_max_chi == 1 and int(chi_max) > 1)
+                or (
+                    (use_hybrid_w1_tdvp2 or use_hybrid_tdvp)
+                    and (
+                        (beta_cur <= 1.0e-15 or cur_max_chi == 1)
+                        if has_custom_init
+                        else (
+                            beta_cur * ext.energy_scale_typical_meV < 0.16
+                            or cur_max_chi <= min(int(chi_max) - 1, 2)
+                        )
+                    )
                 )
             ):
                 # Cap step size for Taylor-type W^I MPO stability (`dtau * E_typ <= 0.025`)
-                w1_sub = max(1, int(math.ceil(dtau * ext.energy_scale_typical_meV / 0.025)))
+                w1_sub = 1 if has_custom_init else max(1, int(math.ceil(dtau * ext.energy_scale_typical_meV / 0.025)))
+                cz_ov = max(512, 8 * int(chi_max)) if has_custom_init else None
+                c1_ov = max(int(chi_max), min(128, 3 * int(chi_max))) if has_custom_init else None
                 for _ in range(w1_sub):
                     dl, last_ents, mv = _w1_complex_2nd_order_sweep(
                         tensors,
@@ -1791,9 +2189,23 @@ def _cool_single_trajectory(
                         ancilla_gauge=active_gauge,
                         u1_anc_sectors=u1_anc_sec,
                         n_disentangle_iters=n_disentangle_iters,
+                        chi_inter_override=c1_ov,
+                        chi_zip_override=cz_ov,
                     )
                     log_psi_norm += dl
                     total_moves += mv
+            elif use_tdvp1_only or (
+                use_hybrid_tdvp
+                and cur_max_chi >= int(chi_max)
+                and (tdvp_saturated_steps % 4 != 3)
+            ):
+                dl, last_ents = _tdvp1_symmetric_sweep(
+                    tensors,
+                    ext.mpo_meV,
+                    dtau_total=dtau,
+                )
+                log_psi_norm += dl
+                tdvp_saturated_steps += 1
             else:
                 dl, last_ents, mv = _tdvp2_symmetric_sweep(
                     tensors,
@@ -1806,6 +2218,8 @@ def _cool_single_trajectory(
                 )
                 log_psi_norm += dl
                 total_moves += mv
+                if cur_max_chi >= int(chi_max):
+                    tdvp_saturated_steps += 1
             beta_cur += db_step
             if measure_energy_and_c and not use_tebd:
                 u_now_step = _expectation_physical_mpo(tensors, ext.mpo_meV)
@@ -1813,11 +2227,11 @@ def _cool_single_trajectory(
                 u_prev_step = u_now_step
 
         if measure_energy_and_c and not use_tebd:
-            # Thermodynamic beta-integration ln Z(beta) = N ln d - int_0^beta U(b') db'
+            # Thermodynamic beta-integration ln Z(beta) = ln Z_0 - int_0^beta U(b') db'
             # eliminates cumulative 2-site/1-site TDVP subspace mismatch and SVD norm drift at finite chi!
-            ln_z_arr[idx] = float(n) * math.log(float(d)) - int_u_dbeta
+            ln_z_arr[idx] = ln_z_0 - int_u_dbeta
         else:
-            ln_z_arr[idx] = float(n) * math.log(float(d)) + 2.0 * log_psi_norm
+            ln_z_arr[idx] = ln_z_0 + 2.0 * log_psi_norm
         half_s_arr[idx] = float(last_ents[(n - 1) // 2])
         max_s_arr[idx] = float(np.max(last_ents))
         max_chi_arr[idx] = max(int(t.shape[3]) for t in tensors[:-1])
@@ -1934,6 +2348,8 @@ def run_purification_thermodynamics(
     kubo_mode: str = "auto",
     finite_field_delta_T: float | None = None,
     verify_kubo_linearity: bool = False,
+    optimize_1d_ordering: bool | str = "auto",
+    compress_mpo: bool = True,
     use_cpp: bool = True,
 ) -> PurificationResult:
     """
@@ -1974,21 +2390,34 @@ def run_purification_thermodynamics(
         van_vleck_chi_override=van_vleck_chi_emu_per_mol,
         include_metadata_van_vleck=include_metadata_van_vleck,
         physical_frame=physical_frame,
+        optimize_1d_ordering=optimize_1d_ordering,
+        compress_mpo=compress_mpo,
     )
 
     ev_low = str(evolver).strip().lower()
     if ev_low == "auto":
         ev_used = "tebd" if ext0.is_nearest_neighbor_1d else "hybrid_w1_tdvp2"
-    elif ev_low in ("tebd", "tebd2", "tebd4", "w1_mpo", "tdvp2", "hybrid_w1_tdvp2"):
+    elif ev_low in (
+        "tebd",
+        "tebd2",
+        "tebd4",
+        "w1_mpo",
+        "tdvp2",
+        "tdvp1",
+        "hybrid_w1_tdvp2",
+        "hybrid_tdvp",
+        "hybrid_w1_tdvp2_tdvp1",
+    ):
         if ev_low.startswith("tebd") and not ext0.is_nearest_neighbor_1d:
             raise ValueError(
-                f"TEBD requires nearest-neighbor 1D interactions; use evolver='hybrid_w1_tdvp2', "
-                f"'w1_mpo', 'tdvp2', or 'auto' for {fam_label!r} / periodic / framed models."
+                f"TEBD requires nearest-neighbor 1D interactions; use evolver='hybrid_tdvp', "
+                f"'hybrid_w1_tdvp2', 'w1_mpo', 'tdvp2', 'tdvp1', or 'auto' for {fam_label!r} / periodic / framed models."
             )
         ev_used = ev_low
     else:
         raise ValueError(
-            f"Unknown evolver {evolver!r}; expected 'auto', 'tebd', 'tebd4', 'w1_mpo', 'tdvp2', or 'hybrid_w1_tdvp2'."
+            f"Unknown evolver {evolver!r}; expected 'auto', 'tebd', 'tebd4', 'w1_mpo', "
+            f"'tdvp2', 'tdvp1', 'hybrid_w1_tdvp2', or 'hybrid_tdvp'."
         )
 
     gauge_preserves_u1 = gauge_norm in ("none", "standard", "identity", "hauschild_u1", "ancilla_u1_clifford")
@@ -2048,11 +2477,18 @@ def run_purification_thermodynamics(
                     include_metadata_van_vleck=include_metadata_van_vleck,
                     physical_frame=physical_frame,
                     extra_field_cubic_T=b_plus,
+                    optimize_1d_ordering=optimize_1d_ordering,
+                    compress_mpo=compress_mpo,
+                    fixed_mps_to_orig=ext0.mps_to_orig,
                 )
                 ev_pert = (
                     ("tebd4" if ev_used == "tebd4" else "tebd")
                     if (ev_used.startswith("tebd") and ext_p.is_nearest_neighbor_1d)
-                    else (ev_used if ev_used in ("tdvp2", "w1_mpo", "hybrid_w1_tdvp2") else "hybrid_w1_tdvp2")
+                    else (
+                        ev_used
+                        if ev_used in ("tdvp2", "tdvp1", "w1_mpo", "hybrid_w1_tdvp2", "hybrid_tdvp", "hybrid_w1_tdvp2_tdvp1")
+                        else "hybrid_w1_tdvp2"
+                    )
                 )
                 u1_pert = bool(u1_active and ext_p.conserves_u1_sz and ev_pert.startswith("tebd"))
                 g_pert = (
@@ -2076,6 +2512,9 @@ def run_purification_thermodynamics(
                         include_metadata_van_vleck=include_metadata_van_vleck,
                         physical_frame=physical_frame,
                         extra_field_cubic_T=b_minus,
+                        optimize_1d_ordering=optimize_1d_ordering,
+                        compress_mpo=compress_mpo,
+                        fixed_mps_to_orig=ext0.mps_to_orig,
                     )
                     traj_plan.append(("minus1", b_ax, ext_m, ev_pert, g_pert, u1_pert))
 
@@ -2089,6 +2528,9 @@ def run_purification_thermodynamics(
                         g_tensor_override=g_tensor,
                         physical_frame=physical_frame,
                         extra_field_cubic_T=b_p2,
+                        optimize_1d_ordering=optimize_1d_ordering,
+                        compress_mpo=compress_mpo,
+                        fixed_mps_to_orig=ext0.mps_to_orig,
                     )
                     traj_plan.append(("plus2", b_ax, ext_p2, ev_pert, g_pert, u1_pert))
                     if not tr_sym:
@@ -2100,6 +2542,9 @@ def run_purification_thermodynamics(
                             g_tensor_override=g_tensor,
                             physical_frame=physical_frame,
                             extra_field_cubic_T=b_m2,
+                            optimize_1d_ordering=optimize_1d_ordering,
+                            compress_mpo=compress_mpo,
+                            fixed_mps_to_orig=ext0.mps_to_orig,
                         )
                         traj_plan.append(("minus2", b_ax, ext_m2, ev_pert, g_pert, u1_pert))
 
@@ -2266,6 +2711,10 @@ def run_purification_thermodynamics(
             kubo_linearity_max_rel_diff=linearity_rel_diff,
             wall_time_s=elapsed,
             backend_used=backend_str,
+            used_rcm_ordering=bool(ext0.used_rcm_ordering),
+            site_permutation=ext0.mps_to_orig,
+            mpo_bond_dim_raw=int(ext0.mpo_bond_dim_raw),
+            mpo_bond_dim_compressed=int(ext0.mpo_bond_dim_compressed),
         )
         if is_top:
             run_node.publish_python_finite_temperature(

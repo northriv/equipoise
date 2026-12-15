@@ -152,6 +152,113 @@ def local_tj_space() -> LocalHilbertSpace:
     )
 
 
+def build_canonical_tj_tfd_super_mps(
+    n_sites: int,
+    n_elec: int,
+) -> Tuple[List[np.ndarray], float]:
+    """
+    Constructs the exact, analytically right-orthonormal (`A_k A_k^H == I`) and unit-norm
+    canonical-`N_e` thermofield-double super-MPS `|TFD_{N_e}(0)>` on `d = 3` (`|0>, |up>, |dn>`),
+    with exact bond dimension `max_k chi_k = min(N_e, N - N_e) + 1` and exact infinite-temperature
+    log partition function `ln Z_0 = ln[comb(N, N_e) * 2^{N_e}]`.
+    """
+    n = int(n_sites)
+    ne = int(n_elec)
+    if n < 1:
+        raise ValueError(f"n_sites must be >= 1, got {n}")
+    if not (0 <= ne <= n):
+        raise ValueError(f"n_elec={ne} out of no-double-occupancy range [0, {n}]")
+
+    ln_z0 = (
+        math.lgamma(n + 1)
+        - math.lgamma(ne + 1)
+        - math.lgamma(n - ne + 1)
+        + float(ne) * math.log(2.0)
+    )
+
+    def _q_bounds(k_idx: int) -> Tuple[int, int]:
+        return max(0, ne - (n - k_idx)), min(k_idx, ne)
+
+    tensors: List[np.ndarray] = []
+    for k in range(n):
+        q_lo, q_hi = _q_bounds(k)
+        qn_lo, qn_hi = _q_bounds(k + 1)
+        cl = q_hi - q_lo + 1
+        cr = qn_hi - qn_lo + 1
+        ak = np.zeros((cl, 3, 3, cr), dtype=np.complex128)
+        m_rem = n - k
+        for q in range(q_lo, q_hi + 1):
+            r_rem = ne - q
+            row = q - q_lo
+            if r_rem < m_rem:
+                # Hole (s = 0): conditional probability (m_rem - r_rem) / m_rem
+                p0 = float(m_rem - r_rem) / float(m_rem)
+                ak[row, 0, 0, q - qn_lo] = math.sqrt(p0)
+            if r_rem > 0:
+                # Spin up (s = 1) or spin down (s = 2): conditional probability r_rem / (2 * m_rem) each
+                p_spin = float(r_rem) / float(2 * m_rem)
+                amp_s = math.sqrt(p_spin)
+                col1 = (q + 1) - qn_lo
+                ak[row, 1, 1, col1] = amp_s
+                ak[row, 2, 2, col1] = amp_s
+        tensors.append(ak)
+    return tensors, float(ln_z0)
+
+
+def build_fixed_sector_tj_tfd_super_mps(
+    n_sites: int,
+    n_up: int,
+    n_down: int,
+) -> Tuple[List[np.ndarray], float]:
+    """
+    Constructs the exact, analytically right-orthonormal unit-norm `(n_up, n_down)` canonical
+    TFD super-MPS `|TFD_{n_up, n_down}(0)>` with `ln Z_0 = ln[comb(N, N_e) * comb(N_e, n_up)]`.
+    """
+    n = int(n_sites)
+    nu = int(n_up)
+    nd = int(n_down)
+    ne = nu + nd
+    if n < 1 or nu < 0 or nd < 0 or ne > n:
+        raise ValueError(f"Invalid fixed sector (n_up={nu}, n_down={nd}) on n_sites={n}")
+
+    ln_z0 = (
+        math.lgamma(n + 1)
+        - math.lgamma(nu + 1)
+        - math.lgamma(nd + 1)
+        - math.lgamma(n - ne + 1)
+    )
+
+    def _valid_states(k_idx: int) -> List[Tuple[int, int]]:
+        m_rem = n - k_idx
+        out: List[Tuple[int, int]] = []
+        for qu in range(max(0, nu - m_rem), min(k_idx, nu) + 1):
+            for qd in range(max(0, nd - m_rem), min(k_idx - qu, nd) + 1):
+                if (nu - qu) + (nd - qd) <= m_rem:
+                    out.append((qu, qd))
+        return out
+
+    states_by_k = [_valid_states(k) for k in range(n + 1)]
+    maps_by_k = [{st: idx for idx, st in enumerate(sts)} for sts in states_by_k]
+    tensors: List[np.ndarray] = []
+    for k in range(n):
+        sts_l = states_by_k[k]
+        mp_r = maps_by_k[k + 1]
+        ak = np.zeros((len(sts_l), 3, 3, len(mp_r)), dtype=np.complex128)
+        m_rem = n - k
+        for row, (qu, qd) in enumerate(sts_l):
+            ru = nu - qu
+            rd = nd - qd
+            rh = m_rem - ru - rd
+            if rh > 0:
+                ak[row, 0, 0, mp_r[(qu, qd)]] = math.sqrt(float(rh) / float(m_rem))
+            if ru > 0:
+                ak[row, 1, 1, mp_r[(qu + 1, qd)]] = math.sqrt(float(ru) / float(m_rem))
+            if rd > 0:
+                ak[row, 2, 2, mp_r[(qu, qd + 1)]] = math.sqrt(float(rd) / float(m_rem))
+        tensors.append(ak)
+    return tensors, float(ln_z0)
+
+
 def _gosper_bitmasks(n_bits: int, k_set: int) -> Tuple[np.ndarray, Dict[int, int]]:
     """Enumerates all `comb(n_bits, k_set)` ascending integer bitmasks and an `O(1)` dict index."""
     if k_set < 0 or k_set > n_bits:
@@ -955,6 +1062,53 @@ class TJLatticeModel:
 
         return LocalOperatorMPO(spaces=tuple(sp for _ in range(n)), tensors=tensors)
 
+    def permuted_sites(self, mps_to_orig: Sequence[int]) -> "TJLatticeModel":
+        """
+        Returns an isomorphic `custom_mode` `TJLatticeModel` whose 1D site indices `0 .. N - 1`
+        correspond to `[mps_to_orig[0], ..., mps_to_orig[N - 1]]` of `self` (e.g. from RCM ordering),
+        preserving all 2-site hoppings, exchanges, densities, 3-site correlated-hopping wedges,
+        site potentials (with `mu` already included), and site-dependent `hz` fields.
+        """
+        n = self.n_sites
+        m2o = [int(x) for x in mps_to_orig]
+        if len(m2o) != n or sorted(m2o) != list(range(n)):
+            raise ValueError("mps_to_orig must be a valid permutation of range(n_sites).")
+        o2m = [0] * n
+        for new_i, old_i in enumerate(m2o):
+            o2m[old_i] = new_i
+
+        p_hops = [(o2m[u], o2m[v], val) for u, v, val in self.hop_bonds]
+        p_exch = [(o2m[u], o2m[v], val) for u, v, val in self.exchange_bonds]
+        p_dens = [(o2m[u], o2m[v], val) for u, v, val in self.density_bonds]
+        p_pots = [float(self.site_potentials[m2o[new_i]]) for new_i in range(n)]
+        perm_mod = TJLatticeModel(
+            t=self.t,
+            t_prime=self.t_prime,
+            t_perp=self.t_perp,
+            J=self.J,
+            J_prime=self.J_prime,
+            J_perp=self.J_perp,
+            V_intra=self.V_intra,
+            V_perp=self.V_perp,
+            alpha_nn=self.alpha_nn,
+            include_three_site=self.include_three_site,
+            U_parent=self.U_eff,
+            three_site_scale=self.three_site_scale,
+            site_potentials=p_pots,
+            mu=0.0,
+            hz=0.0,
+            hx=self.hx,
+            n_up=self.n_up,
+            n_down=self.n_down,
+            custom_hop_bonds=p_hops,
+            custom_exchange_bonds=p_exch,
+            custom_density_bonds=p_dens,
+            n_sites_override=n,
+            label=f"{self.label}_rcm",
+        )
+        perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
+        return perm_mod
+
     def to_extracted_purification_hamiltonian(
         self,
         *,
@@ -964,10 +1118,14 @@ class TJLatticeModel:
         include_metadata_van_vleck: bool = True,
         physical_frame: Any = None,
         extra_field_cubic_T: Sequence[float] | None = None,
+        optimize_1d_ordering: bool | str = False,
+        compress_mpo: bool = True,
+        fixed_mps_to_orig: Sequence[int] | None = None,
     ) -> Any:
         """
         Hooks `TJLatticeModel` directly into `run_purification_thermodynamics`,
-        `run_metts_thermodynamics`, and `run_finite_t_spin_dynamics` (grand-canonical `mu` ensemble).
+        `run_metts_thermodynamics`, and `run_finite_t_spin_dynamics` (grand-canonical `mu` ensemble),
+        with optional Reverse Cuthill-McKee (`optimize_1d_ordering`) and FSA internal MPO compression.
         """
         from .frames import IdentityFrame
         from .purification import _ExtractedPhysicalHamiltonian
@@ -979,6 +1137,50 @@ class TJLatticeModel:
 
         sp = local_tj_space()
         n = self.n_sites
+        used_rcm = False
+        mps_to_orig_tup = tuple(range(n))
+        orig_to_mps_tup = tuple(range(n))
+        ord_mode = (
+            optimize_1d_ordering.strip().lower()
+            if isinstance(optimize_1d_ordering, str)
+            else ("rcm" if bool(optimize_1d_ordering) else "none")
+        )
+        if fixed_mps_to_orig is not None:
+            m2o_l = [int(x) for x in fixed_mps_to_orig]
+            o2m_l = [0] * n
+            for new_i, old_i in enumerate(m2o_l):
+                o2m_l[old_i] = new_i
+            mps_to_orig_tup = tuple(m2o_l)
+            orig_to_mps_tup = tuple(o2m_l)
+            used_rcm = any(m2o_l[i] != i for i in range(n))
+        elif ord_mode in ("auto", "rcm", "true"):
+            from .lattice_graph import reverse_cuthill_mckee_order
+
+            edges: List[Tuple[int, int]] = []
+            for u, v, _ in self.hop_bonds:
+                edges.append((int(u), int(v)))
+            for u, v, _ in self.exchange_bonds:
+                edges.append((int(u), int(v)))
+            for u, v, _ in self.density_bonds:
+                edges.append((int(u), int(v)))
+            for a_s, j_s, c_s, _ in self.three_site_triples:
+                edges.append((int(a_s), int(j_s)))
+                edges.append((int(j_s), int(c_s)))
+            m2o_arr, o2m_arr, rcm_stats = reverse_cuthill_mckee_order(
+                n, edges, only_if_improved=(ord_mode == "auto")
+            )
+            mps_to_orig_tup = tuple(int(x) for x in m2o_arr.tolist())
+            orig_to_mps_tup = tuple(int(x) for x in o2m_arr.tolist())
+            used_rcm = bool(rcm_stats.get("reordered", 0.0) > 0.5) or any(
+                mps_to_orig_tup[i] != i for i in range(n)
+            )
+        elif ord_mode not in ("none", "false", "identity", "lex"):
+            raise ValueError(
+                f"Unknown optimize_1d_ordering {optimize_1d_ordering!r}; expected 'auto', 'rcm', True, or False."
+            )
+
+        work_mod = self.permuted_sites(mps_to_orig_tup) if any(mps_to_orig_tup[i] != i for i in range(n)) else self
+
         escale = float(energy_scale_meV)
         g_mat = (
             np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
@@ -1001,7 +1203,7 @@ class TJLatticeModel:
             if extra_field_cubic_T is not None
             else np.zeros(3, dtype=np.float64)
         )
-        mpo_base = self.build_mpo(penalty_weight=0.0, real_dtype=False)
+        mpo_base = work_mod.build_mpo(penalty_weight=0.0, real_dtype=False)
         scaled_tensors = [w.copy() for w in mpo_base.tensors]
         if float(np.linalg.norm(db_vec)) > 0.0 and abs(escale) > 1.0e-30:
             # Add extra Zeeman `-(mu_B / escale) * sum_alpha db_alpha * M_{k, alpha}` onto `(start_l, 0)` before scaling site 0
@@ -1017,17 +1219,20 @@ class TJLatticeModel:
 
         # Exact beta = 0 infinite-temperature trace mean Tr(H_meV) / 3^N for trapezoidal ln Z integration:
         # Tr(n_i)/3 = 2/3, Tr(S_i^alpha)/3 = 0, Tr(n_i n_j)/9 = 4/9, and hopping / 3-site terms are traceless.
-        u_beta0 = (2.0 / 3.0) * float(np.sum(self.site_potentials))
-        for _, _, j_ab in self.exchange_bonds:
-            u_beta0 -= (4.0 / 9.0) * 0.25 * self.alpha_nn * float(j_ab)
-        for _, _, v_ab in self.density_bonds:
+        u_beta0 = (2.0 / 3.0) * float(np.sum(work_mod.site_potentials))
+        for _, _, j_ab in work_mod.exchange_bonds:
+            u_beta0 -= (4.0 / 9.0) * 0.25 * work_mod.alpha_nn * float(j_ab)
+        for _, _, v_ab in work_mod.density_bonds:
             u_beta0 += (4.0 / 9.0) * float(v_ab)
         u_beta0_mev = escale * u_beta0
 
-        mpo_mev = LocalOperatorMPO(spaces=mpo_base.spaces, tensors=scaled_tensors)
+        mpo_raw = LocalOperatorMPO(spaces=mpo_base.spaces, tensors=scaled_tensors)
+        d_mpo_raw = mpo_raw.max_bond_dim
+        mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
+        d_mpo_comp = mpo_mev.max_bond_dim
         e_typ = max(0.25, escale * max(abs(self.t), abs(self.t_perp), abs(self.J), abs(self.J_perp), 0.5))
         has_hx = abs(self.hx) > 1.0e-15 or abs(db_vec[0]) > 1.0e-15 or abs(db_vec[1]) > 1.0e-15
-        iso_exch = abs(self.hz) <= 1.0e-15 and not any(abs(x) > 1.0e-15 for x in self.layer_fields) and not has_hx
+        iso_exch = abs(self.hz) <= 1.0e-15 and not any(abs(x) > 1.0e-15 for x in self.layer_fields) and not has_hx and abs(db_vec[2]) <= 1.0e-15
         mag_comm = (bool(iso_exch), bool(iso_exch), bool(not has_hx))
         return _ExtractedPhysicalHamiltonian(
             num_sites=n,
@@ -1046,6 +1251,11 @@ class TJLatticeModel:
             van_vleck_chi_emu_per_mol=vv_molar,
             mu_vv_per_site_muB=np.zeros(3, dtype=np.float64),
             physical_frame=None,
+            used_rcm_ordering=used_rcm,
+            mps_to_orig=mps_to_orig_tup,
+            orig_to_mps=orig_to_mps_tup,
+            mpo_bond_dim_raw=d_mpo_raw,
+            mpo_bond_dim_compressed=d_mpo_comp,
         )
 
     # ------------------------------------------------------------------
@@ -2808,7 +3018,7 @@ def compute_tj_pair_binding(
 
 @dataclass(frozen=True)
 class TJThermodynamicsResult:
-    """Finite-temperature canonical or grand-canonical `TJLatticeModel` thermodynamics (`Exact Gibbs` or `cTPQ`)."""
+    """Finite-temperature canonical or grand-canonical `TJLatticeModel` thermodynamics (`Exact Gibbs`, `cTPQ`, or `Purification`)."""
 
     method: str
     ensemble: str
@@ -2826,9 +3036,17 @@ class TJThermodynamicsResult:
     pair_intralayer_perp_conn: np.ndarray
     pair_interlayer_rung_conn: np.ndarray
     wall_time_s: float
+    entropy_J_per_mol_K: np.ndarray | None = None
+    free_energy_per_site_meV: np.ndarray | None = None
+    electron_density_per_site: np.ndarray | None = None
+    half_cut_entropies: np.ndarray | None = None
+    max_bond_dims_used: np.ndarray | None = None
+    mpo_bond_dim_raw: int | None = None
+    mpo_bond_dim_compressed: int | None = None
+    used_rcm_ordering: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "method": self.method,
             "ensemble": self.ensemble,
             "backend_used": self.backend_used,
@@ -2845,7 +3063,418 @@ class TJThermodynamicsResult:
             "pair_intralayer_perp_conn": self.pair_intralayer_perp_conn.tolist(),
             "pair_interlayer_rung_conn": self.pair_interlayer_rung_conn.tolist(),
             "wall_time_s": float(self.wall_time_s),
+            "used_rcm_ordering": bool(self.used_rcm_ordering),
         }
+        if self.entropy_J_per_mol_K is not None:
+            d["entropy_J_per_mol_K"] = self.entropy_J_per_mol_K.tolist()
+        if self.free_energy_per_site_meV is not None:
+            d["free_energy_per_site_meV"] = self.free_energy_per_site_meV.tolist()
+        if self.electron_density_per_site is not None:
+            d["electron_density_per_site"] = self.electron_density_per_site.tolist()
+        if self.half_cut_entropies is not None:
+            d["half_cut_entropies"] = self.half_cut_entropies.tolist()
+        if self.max_bond_dims_used is not None:
+            d["max_bond_dims_used"] = self.max_bond_dims_used.tolist()
+        if self.mpo_bond_dim_raw is not None:
+            d["mpo_bond_dim_raw"] = int(self.mpo_bond_dim_raw)
+        if self.mpo_bond_dim_compressed is not None:
+            d["mpo_bond_dim_compressed"] = int(self.mpo_bond_dim_compressed)
+        return d
+
+
+def _compile_jw_product_interval(
+    ops_seq: Sequence[Tuple[int, np.ndarray]],
+    f3: np.ndarray,
+    id3: np.ndarray,
+) -> Tuple[int, List[np.ndarray]]:
+    """
+    Compiles an ordered product of single-site Jordan-Wigner fermion mode actions
+    `[(s_1, gamma_1), ..., (s_m, gamma_m)]` (with even `m in {2, 4}`) on 1D MPS indices
+    into an exact contiguous tensor-product interval `(s_lo, [M_{s_lo}, ..., M_{s_hi}])`,
+    where every site outside `[s_lo, s_hi]` is identically `I_3` (`F^m == I_3`).
+    """
+    s_lo = min(int(s) for s, _ in ops_seq)
+    s_hi = max(int(s) for s, _ in ops_seq)
+    mats: List[np.ndarray] = []
+    for r in range(s_lo, s_hi + 1):
+        cur = id3
+        for s_k, g_k in ops_seq:
+            sk = int(s_k)
+            a_rk = f3 if r < sk else (g_k if r == sk else id3)
+            cur = cur @ a_rk
+        mats.append(cur)
+    return s_lo, mats
+
+
+def _run_tj_purification_thermodynamics_impl(
+    base: TJLatticeModel,
+    temps: np.ndarray,
+    *,
+    ens_norm: str,
+    energy_scale_meV: float,
+    g_z: float,
+    chi_max: int,
+    ancilla_gauge: str,
+    evolver: str,
+    dbeta_max: float | None,
+    n_disentangle_iters: int,
+    optimize_1d_ordering: bool | str,
+    compress_mpo: bool,
+    compute_pairing: bool,
+    finite_field_delta_T: float | None,
+    use_cpp: bool,
+    t0: float,
+) -> TJThermodynamicsResult:
+    from .lab import SolverRefusalError
+    from .purification import (
+        _cool_single_trajectory,
+        _cpp as _purif_cpp,
+        _ext_to_cpp_ham_dict,
+        evaluate_super_product_strings_batch,
+    )
+
+    ns = base.n_sites
+    nt = len(temps)
+    escale = float(energy_scale_meV)
+    betas_in = 1.0 / (KB_MEV_PER_K * temps)
+    order_asc = np.argsort(betas_in, kind="stable")
+    inv_order = np.argsort(order_asc)
+    betas_asc = betas_in[order_asc]
+    asc_to_orig = [int(x) for x in order_asc]
+
+    if ens_norm == "fixed_sector" and not base.u1_conserved:
+        raise SolverRefusalError(
+            "ensemble='fixed_sector' requires U(1)_Sz conservation (hx == 0); use ensemble='canonical_n' "
+            "or 'grand_canonical' with method='purification' when hx != 0.",
+            {"reason": "broken_u1_sz_fixed_sector", "hx": base.hx},
+        )
+
+    g_mat = float(g_z) * np.eye(3, dtype=np.float64)
+    ext0 = base.to_extracted_purification_hamiltonian(
+        energy_scale_meV=escale,
+        g_tensor_override=g_mat,
+        optimize_1d_ordering=optimize_1d_ordering,
+        compress_mpo=compress_mpo,
+    )
+
+    gauge_in = str(ancilla_gauge).strip().lower()
+    if ens_norm == "canonical_n":
+        init_tensors, init_ln_z0 = build_canonical_tj_tfd_super_mps(ns, base.n_elec)
+        u1_ch_anc = (0, 1, 1)  # Conserves ancilla electron number n(a_L) + n(a_R) even when hx != 0!
+        gauge_used = "hauschild_u1" if gauge_in == "auto" else gauge_in
+        if gauge_used in ("hauschild", "hauschild_u4"):
+            # Upgrade automatically to electron-number-conserving U(1)xU(4)xU(4) Hauschild gauge
+            gauge_used = "hauschild_u1"
+    elif ens_norm == "fixed_sector":
+        init_tensors, init_ln_z0 = build_fixed_sector_tj_tfd_super_mps(ns, base.n_up, base.n_down)
+        u1_ch_anc = (0, 1001, 999)  # Conserves both ancilla (N_up, N_down) simultaneously!
+        gauge_used = "hauschild_u1" if gauge_in in ("auto", "hauschild", "hauschild_u4") else gauge_in
+    else:
+        init_tensors, init_ln_z0 = None, None
+        u1_ch_anc = (0, 1, -1)
+        gauge_used = "hauschild_u4" if gauge_in in ("auto", "hauschild") else gauge_in
+
+    sp_anc = LocalHilbertSpace(
+        kind=ext0.local_space.kind,
+        dim=3,
+        basis_labels=ext0.local_space.basis_labels,
+        u1_charges=u1_ch_anc,
+        u1_scale=ext0.local_space.u1_scale,
+        operators=ext0.local_space.operators,
+    )
+    ext0.local_space = sp_anc
+    ext0.init_tensors = init_tensors
+    ext0.init_ln_z0 = init_ln_z0
+
+    ev_in = str(evolver).strip().lower()
+    if ev_in == "auto":
+        ev_used = "hybrid_tdvp"
+    elif ev_in in ("w1_mpo", "tdvp2", "tdvp1", "hybrid_w1_tdvp2", "hybrid_tdvp", "hybrid_w1_tdvp2_tdvp1"):
+        ev_used = ev_in
+    else:
+        raise ValueError(
+            f"Unknown t-J purification evolver {evolver!r}; expected 'auto', 'hybrid_tdvp', "
+            f"'hybrid_w1_tdvp2', 'tdvp2', 'tdvp1', or 'w1_mpo'."
+        )
+
+    # Check if S_tot^z commutes with H; if hx != 0, evaluate Kubo chi_zz via centered finite-field +-dB_z
+    need_ff_kubo = not bool(ext0.mag_commutes_with_h[2])
+    has_z_bias = abs(base.hz) > 1.0e-15 or any(abs(x) > 1.0e-15 for x in base.layer_fields)
+    kt_min = 1.0 / float(betas_asc[-1])
+    db_T = (
+        float(finite_field_delta_T)
+        if finite_field_delta_T is not None
+        else max(0.015, min(0.04, 0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (max(1.0, abs(float(g_z))) * MUB_MEV_PER_T)))
+    )
+
+    traj_exts: List[Tuple[str, Any]] = [("base", ext0)]
+    if need_ff_kubo:
+        ext_pz = base.to_extracted_purification_hamiltonian(
+            energy_scale_meV=escale,
+            g_tensor_override=g_mat,
+            extra_field_cubic_T=(0.0, 0.0, +db_T),
+            compress_mpo=compress_mpo,
+            fixed_mps_to_orig=ext0.mps_to_orig,
+        )
+        ext_pz.local_space = sp_anc
+        ext_pz.init_tensors = init_tensors
+        ext_pz.init_ln_z0 = init_ln_z0
+        traj_exts.append(("plus_z", ext_pz))
+        if has_z_bias:
+            ext_mz = base.to_extracted_purification_hamiltonian(
+                energy_scale_meV=escale,
+                g_tensor_override=g_mat,
+                extra_field_cubic_T=(0.0, 0.0, -db_T),
+                compress_mpo=compress_mpo,
+                fixed_mps_to_orig=ext0.mps_to_orig,
+            )
+            ext_mz.local_space = sp_anc
+            ext_mz.init_tensors = init_tensors
+            ext_mz.init_ln_z0 = init_ln_z0
+            traj_exts.append(("minus_z", ext_mz))
+
+    cpp_gauges = ("none", "standard", "identity", "hauschild_u4", "hauschild_u1")
+    can_cpp = bool(
+        use_cpp
+        and _purif_cpp is not None
+        and hasattr(_purif_cpp, "run_purification_trajectories_parallel")
+        and gauge_used in cpp_gauges
+    )
+    backend_str = "cpp20_kamestm" if can_cpp else "python_numpy"
+
+    traj_out: Dict[str, Dict[str, Any]] = {}
+    if can_cpp:
+        ham_dicts = [_ext_to_cpp_ham_dict(ex, include_bond_hs=False) for _, ex in traj_exts]
+        n_tr = len(traj_exts)
+        raw_list = _purif_cpp.run_purification_trajectories_parallel(
+            ham_dicts,
+            betas_asc.tolist(),
+            int(chi_max),
+            [ev_used] * n_tr,
+            [gauge_used] * n_tr,
+            [False] * n_tr,
+            [int(q) for q in u1_ch_anc],
+            float(dbeta_max) if dbeta_max is not None else -1.0,
+            int(n_disentangle_iters),
+            asc_to_orig,
+            True,  # save_base_states
+        )
+        for (tag, _), rd in zip(traj_exts, raw_list):
+            traj_out[tag] = rd
+    else:
+        for tag, ex in traj_exts:
+            traj_out[tag] = _cool_single_trajectory(
+                ex,
+                betas_asc,
+                chi_max=int(chi_max),
+                evolver=ev_used,
+                ancilla_gauge=gauge_used,
+                use_u1_symmetry=False,
+                dbeta_max=dbeta_max,
+                n_disentangle_iters=int(n_disentangle_iters),
+                measure_energy_and_c=(tag == "base"),
+                save_states=(tag == "base"),
+            )
+
+    base_tr = traj_out["base"]
+    ln_z_asc = np.asarray(base_tr["ln_z"], dtype=np.float64)
+    u_tot_asc = np.asarray(base_tr["u_tot"], dtype=np.float64)
+    var_h_asc = np.asarray(base_tr["var_h"], dtype=np.float64)
+    mag_tot_asc = np.asarray(base_tr["mag_tot"], dtype=np.float64)
+    cov_comm_asc = np.asarray(base_tr["cov_comm"], dtype=np.float64)
+    half_s_asc = np.asarray(base_tr["half_s"], dtype=np.float64)
+    max_chi_asc = np.asarray(base_tr["max_chi"], dtype=np.int64)
+    saved_states_asc = base_tr["saved_states"]
+
+    if not need_ff_kubo:
+        chi_zz_asc = CHI_ION_MEV_TO_EMU_PER_MOL * (betas_asc * cov_comm_asc[:, 2, 2] / float(ns))
+    else:
+        mp_z = np.asarray(traj_out["plus_z"]["mag_tot"], dtype=np.float64)[:, 2]
+        if has_z_bias:
+            mm_z = np.asarray(traj_out["minus_z"]["mag_tot"], dtype=np.float64)[:, 2]
+            chi_zz_asc = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_z - mm_z) / (2.0 * MUB_MEV_PER_T * db_T * float(ns)))
+        else:
+            m0_z = mag_tot_asc[:, 2]
+            chi_zz_asc = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_z - m0_z) / (MUB_MEV_PER_T * db_T * float(ns)))
+
+    # Measure thermal site occupations + 1-RDM + 4-point Wick-subtracted site-disjoint pairing
+    id3 = sp_anc.op("I")
+    f3 = sp_anc.op("F")
+    nu3 = sp_anc.op("n_up")
+    nd3 = sp_anc.op("n_dn")
+    cu = sp_anc.op("c_up")
+    cdu = sp_anc.op("cdag_up")
+    cd = sp_anc.op("c_dn")
+    cdd = sp_anc.op("cdag_dn")
+    o2m = ext0.orig_to_mps if ext0.orig_to_mps is not None else tuple(range(ns))
+
+    in_bonds = base.intralayer_nn_bonds() if compute_pairing else []
+    v_rungs = base.interlayer_vertical_rungs() if compute_pairing else []
+    par_pairs = [
+        (i, j)
+        for i in range(len(in_bonds))
+        for j in range(i + 1, len(in_bonds))
+        if in_bonds[i][2] == in_bonds[j][2]
+        and len({in_bonds[i][0], in_bonds[i][1], in_bonds[j][0], in_bonds[j][1]}) == 4
+        and in_bonds[i][3] == in_bonds[j][3]
+    ]
+    perp_pairs = [
+        (i, j)
+        for i in range(len(in_bonds))
+        for j in range(i + 1, len(in_bonds))
+        if in_bonds[i][2] == in_bonds[j][2]
+        and len({in_bonds[i][0], in_bonds[i][1], in_bonds[j][0], in_bonds[j][1]}) == 4
+        and {in_bonds[i][3], in_bonds[j][3]} == {"x", "y"}
+    ]
+    rung_pairs = [
+        (i, j)
+        for i in range(len(v_rungs))
+        for j in range(i + 1, len(v_rungs))
+        if v_rungs[i][4] == v_rungs[j][4]
+        and len({v_rungs[i][0], v_rungs[i][1], v_rungs[j][0], v_rungs[j][1]}) == 4
+    ]
+
+    q_starts: List[int] = []
+    q_ops: List[List[np.ndarray]] = []
+
+    # 1. On-site n_{s_orig, up} and n_{s_orig, dn} (`2 * ns` single-site queries)
+    idx_nu = [0] * ns
+    idx_nd = [0] * ns
+    for s_orig in range(ns):
+        s_mps = int(o2m[s_orig])
+        idx_nu[s_orig] = len(q_starts)
+        q_starts.append(s_mps)
+        q_ops.append([nu3])
+        idx_nd[s_orig] = len(q_starts)
+        q_starts.append(s_mps)
+        q_ops.append([nd3])
+
+    # 2. Needed off-diagonal 1-RDM elements `(p < q)` and unique 4-point bond pairs `((a, b), (c, d))`
+    rdm_pair_idx: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    quad_idx: Dict[Tuple[int, int, int, int], Tuple[int, int, int, int]] = {}
+
+    def _register_quad(a_o: int, b_o: int, c_o: int, d_o: int) -> Tuple[int, int, int, int]:
+        ab = (a_o, b_o) if a_o < b_o else (b_o, a_o)
+        cd_p = (c_o, d_o) if c_o < d_o else (d_o, c_o)
+        q_key = (ab[0], ab[1], cd_p[0], cd_p[1]) if ab <= cd_p else (cd_p[0], cd_p[1], ab[0], ab[1])
+        for p_s in (q_key[0], q_key[1]):
+            for q_s in (q_key[2], q_key[3]):
+                if p_s != q_s:
+                    pk = (p_s, q_s) if p_s < q_s else (q_s, p_s)
+                    if pk not in rdm_pair_idx:
+                        np_m, nq_m = int(o2m[pk[0]]), int(o2m[pk[1]])
+                        s0_u, ops_u = _compile_jw_product_interval([(np_m, cdu), (nq_m, cu)], f3, id3)
+                        iu = len(q_starts)
+                        q_starts.append(s0_u)
+                        q_ops.append(ops_u)
+                        s0_d, ops_d = _compile_jw_product_interval([(np_m, cdd), (nq_m, cd)], f3, id3)
+                        id_q = len(q_starts)
+                        q_starts.append(s0_d)
+                        q_ops.append(ops_d)
+                        rdm_pair_idx[pk] = (iu, id_q)
+        if q_key not in quad_idx:
+            na, nb, nc, nd_m = int(o2m[q_key[0]]), int(o2m[q_key[1]]), int(o2m[q_key[2]]), int(o2m[q_key[3]])
+            branches = (
+                [(nb, cdd), (na, cdu), (nc, cu), (nd_m, cd)],
+                [(nb, cdd), (na, cdu), (nc, cd), (nd_m, cu)],
+                [(nb, cdu), (na, cdd), (nc, cu), (nd_m, cd)],
+                [(nb, cdu), (na, cdd), (nc, cd), (nd_m, cu)],
+            )
+            b_ids: List[int] = []
+            for br_seq in branches:
+                s0_b, ops_b = _compile_jw_product_interval(br_seq, f3, id3)
+                b_ids.append(len(q_starts))
+                q_starts.append(s0_b)
+                q_ops.append(ops_b)
+            quad_idx[q_key] = (b_ids[0], b_ids[1], b_ids[2], b_ids[3])
+        return q_key
+
+    par_quad_keys = [_register_quad(in_bonds[i][0], in_bonds[i][1], in_bonds[j][0], in_bonds[j][1]) for i, j in par_pairs]
+    perp_quad_keys = [_register_quad(in_bonds[i][0], in_bonds[i][1], in_bonds[j][0], in_bonds[j][1]) for i, j in perp_pairs]
+    rung_quad_keys = [_register_quad(v_rungs[i][0], v_rungs[i][1], v_rungs[j][0], v_rungs[j][1]) for i, j in rung_pairs]
+
+    batch_vals_asc = np.real(
+        evaluate_super_product_strings_batch(saved_states_asc, q_starts, q_ops, use_cpp=use_cpp)
+    )
+
+    dens_asc = np.zeros(nt, dtype=np.float64)
+    p_par_asc = np.zeros(nt, dtype=np.float64)
+    p_perp_asc = np.zeros(nt, dtype=np.float64)
+    p_rung_asc = np.zeros(nt, dtype=np.float64)
+
+    for m_idx in range(nt):
+        row_v = batch_vals_asc[m_idx]
+        occ_u_m = np.array([row_v[idx_nu[s]] for s in range(ns)], dtype=np.float64)
+        occ_d_m = np.array([row_v[idx_nd[s]] for s in range(ns)], dtype=np.float64)
+        dens_asc[m_idx] = float(np.mean(occ_u_m + occ_d_m))
+
+        if par_quad_keys or perp_quad_keys or rung_quad_keys:
+            def _gu(p_s: int, q_s: int) -> float:
+                if p_s == q_s:
+                    return float(occ_u_m[p_s])
+                pk = (p_s, q_s) if p_s < q_s else (q_s, p_s)
+                return float(row_v[rdm_pair_idx[pk][0]])
+
+            def _gd(p_s: int, q_s: int) -> float:
+                if p_s == q_s:
+                    return float(occ_d_m[p_s])
+                pk = (p_s, q_s) if p_s < q_s else (q_s, p_s)
+                return float(row_v[rdm_pair_idx[pk][1]])
+
+            def _eval_conn_quad(qk: Tuple[int, int, int, int]) -> float:
+                b0, b1, b2, b3 = quad_idx[qk]
+                raw4 = 0.5 * float(row_v[b0] - row_v[b1] - row_v[b2] + row_v[b3])
+                a_o, b_o, c_o, d_o = qk
+                wick4 = 0.5 * (
+                    _gu(a_o, c_o) * _gd(b_o, d_o)
+                    + _gu(a_o, d_o) * _gd(b_o, c_o)
+                    + _gu(b_o, c_o) * _gd(a_o, d_o)
+                    + _gu(b_o, d_o) * _gd(a_o, c_o)
+                )
+                return raw4 - wick4
+
+            if par_quad_keys:
+                p_par_asc[m_idx] = float(np.mean([_eval_conn_quad(qk) for qk in par_quad_keys]))
+            if perp_quad_keys:
+                p_perp_asc[m_idx] = float(np.mean([_eval_conn_quad(qk) for qk in perp_quad_keys]))
+            if rung_quad_keys:
+                p_rung_asc[m_idx] = float(np.mean([_eval_conn_quad(qk) for qk in rung_quad_keys]))
+
+    ln_z = ln_z_asc[inv_order]
+    u_tot = u_tot_asc[inv_order]
+    var_h = var_h_asc[inv_order]
+    u_site = u_tot / float(ns)
+    f_site = (-ln_z / betas_in) / float(ns)
+    cv_mol = (R_GAS_J_PER_MOL_K / float(ns)) * (betas_in * betas_in * var_h)
+    s_mol = (R_GAS_J_PER_MOL_K / float(ns)) * np.maximum(0.0, ln_z + betas_in * u_tot)
+    z_err = np.zeros(nt, dtype=np.float64)
+
+    return TJThermodynamicsResult(
+        method="purification",
+        ensemble=ens_norm,
+        backend_used=backend_str,
+        num_sites=ns,
+        temperatures_K=temps,
+        betas_meV_inv=betas_in,
+        internal_energy_per_site_meV=u_site,
+        internal_energy_per_site_err_meV=z_err,
+        specific_heat_J_per_mol_K=cv_mol,
+        specific_heat_err_J_per_mol_K=z_err.copy(),
+        chi_spin_zz_emu_per_mol=chi_zz_asc[inv_order],
+        chi_spin_zz_err_emu_per_mol=z_err.copy(),
+        pair_intralayer_parallel_conn=p_par_asc[inv_order],
+        pair_intralayer_perp_conn=p_perp_asc[inv_order],
+        pair_interlayer_rung_conn=p_rung_asc[inv_order],
+        wall_time_s=time.perf_counter() - t0,
+        entropy_J_per_mol_K=s_mol,
+        free_energy_per_site_meV=f_site,
+        electron_density_per_site=dens_asc[inv_order],
+        half_cut_entropies=half_s_asc[inv_order],
+        max_bond_dims_used=max_chi_asc[inv_order],
+        mpo_bond_dim_raw=int(ext0.mpo_bond_dim_raw),
+        mpo_bond_dim_compressed=int(ext0.mpo_bond_dim_compressed),
+        used_rcm_ordering=bool(ext0.used_rcm_ordering),
+    )
 
 
 def run_tj_thermodynamics(
@@ -2858,6 +3487,15 @@ def run_tj_thermodynamics(
     g_z: float = 2.0,
     n_samples: int = 8,
     seed: int = 42,
+    chi_max: int = 32,
+    ancilla_gauge: str = "auto",
+    evolver: str = "auto",
+    dbeta_max: float | None = None,
+    n_disentangle_iters: int = 5,
+    optimize_1d_ordering: bool | str = "auto",
+    compress_mpo: bool = True,
+    compute_pairing: bool = True,
+    finite_field_delta_T: float | None = None,
     use_cpp: bool = True,
 ) -> TJThermodynamicsResult:
     """
@@ -2867,8 +3505,10 @@ def run_tj_thermodynamics(
         (so magnetic susceptibility `chi_spin_zz` includes thermal singlet-triplet spin excitations!),
       - `ensemble="fixed_sector"`: restricts strictly to `(model.n_up, model.n_down)`,
       - `ensemble="grand_canonical"`: sums over all `0 <= n_up + n_dn <= n_sites` weighted by `model.mu`.
-      - `method="exact_gibbs"` (exact full diagonalization per sector, default when `max_sector_dim <= 1,600`)
-        or `method="ctpq"` ($O(D)$-memory Bessel-Chebyshev canonical TPQ with Jackknife 1-sigma errors!).
+      - `method="exact_gibbs"` (exact full diagonalization per sector, default when `max_sector_dim <= 1,600`),
+        `method="ctpq"` ($O(D)$-memory Bessel-Chebyshev canonical TPQ with Jackknife 1-sigma errors),
+        or `method="purification"` (sign-problem-free C++20 RCM + FSA-compressed imaginary-time TDVP
+        thermofield-double MPS purification up to `N = 24--48` sites, also supporting `hx != 0`!).
     """
     from .lab import SolverRefusalError
     from .tpq import _estimate_spectral_bounds_3term_py, _scaled_bessel_i_series_py
@@ -2876,12 +3516,6 @@ def run_tj_thermodynamics(
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
-    if not base.u1_conserved:
-        raise SolverRefusalError(
-            "run_tj_thermodynamics requires U(1) conservation (hx == 0); use run_purification_thermodynamics "
-            "or run_metts_thermodynamics when hx != 0.",
-            {"reason": "broken_u1_sz", "hx": base.hx},
-        )
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -2898,6 +3532,7 @@ def run_tj_thermodynamics(
     sectors: List[Tuple[int, int]] = []
     if ens_norm in ("fixed_sector", "fixed_sz"):
         sectors = [(base.n_up, base.n_down)]
+        ens_norm = "fixed_sector"
     elif ens_norm in ("canonical", "canonical_n", "fixed_n"):
         ne = base.n_elec
         sectors = [(nu, ne - nu) for nu in range(ne + 1)]
@@ -2910,10 +3545,46 @@ def run_tj_thermodynamics(
     else:
         raise ValueError(f"Unknown ensemble {ensemble!r}; expected 'canonical_n', 'fixed_sector', or 'grand_canonical'.")
 
-    max_dim = max(math.comb(ns, nu + nd) * math.comb(nu + nd, nu) for nu, nd in sectors)
     m_norm = str(method).strip().lower()
     if m_norm == "auto":
-        m_norm = "exact_gibbs" if max_dim <= 1600 else "ctpq"
+        if not base.u1_conserved:
+            m_norm = "purification"
+        else:
+            max_dim = max(math.comb(ns, nu + nd) * math.comb(nu + nd, nu) for nu, nd in sectors)
+            max_ed_lim = MAX_TJ_SECTOR_ED_DIM_CPP if (use_cpp and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
+            if max_dim <= 1600:
+                m_norm = "exact_gibbs"
+            elif max_dim <= max_ed_lim:
+                m_norm = "ctpq"
+            else:
+                m_norm = "purification"
+
+    if m_norm == "purification":
+        return _run_tj_purification_thermodynamics_impl(
+            base,
+            temps,
+            ens_norm=ens_norm,
+            energy_scale_meV=escale,
+            g_z=g_z,
+            chi_max=chi_max,
+            ancilla_gauge=ancilla_gauge,
+            evolver=evolver,
+            dbeta_max=dbeta_max,
+            n_disentangle_iters=n_disentangle_iters,
+            optimize_1d_ordering=optimize_1d_ordering,
+            compress_mpo=compress_mpo,
+            compute_pairing=compute_pairing,
+            finite_field_delta_T=finite_field_delta_T,
+            use_cpp=use_cpp,
+            t0=t0,
+        )
+
+    if not base.u1_conserved:
+        raise SolverRefusalError(
+            "run_tj_thermodynamics with 'exact_gibbs' or 'ctpq' requires U(1) conservation (hx == 0); "
+            "use method='purification' when hx != 0.",
+            {"reason": "broken_u1_sz", "hx": base.hx, "method": m_norm},
+        )
 
     if m_norm == "exact_gibbs":
         # Exact full spectrum across sectors + ensemble-averaged 1-RDM Wick-subtracted pairing
@@ -2989,6 +3660,9 @@ def run_tj_thermodynamics(
 
         e_min = min(float(ew[0]) for ew in sec_evals)
         u_out = np.zeros(nt, dtype=np.float64)
+        f_out = np.zeros(nt, dtype=np.float64)
+        s_out = np.zeros(nt, dtype=np.float64)
+        dens_out = np.zeros(nt, dtype=np.float64)
         cv_out = np.zeros(nt, dtype=np.float64)
         chi_out = np.zeros(nt, dtype=np.float64)
         p_par_out = np.zeros(nt, dtype=np.float64)
@@ -3022,10 +3696,13 @@ def run_tj_thermodynamics(
                 pe_th += float(np.dot(w, sec_perp_raw[si]))
                 ru_th += float(np.dot(w, sec_rung_raw[si]))
 
+            ln_z_ti = math.log(z_sum) - bt * e_min
             e_avg = e_sum / z_sum
             e2_avg = e2_sum / z_sum
             var_e = max(0.0, e2_avg - e_avg * e_avg)
             u_out[ti] = e_avg / float(ns)
+            f_out[ti] = (-ln_z_ti / bt) / float(ns)
+            s_out[ti] = (R_GAS_J_PER_MOL_K / float(ns)) * max(0.0, ln_z_ti + bt * e_avg)
             cv_out[ti] = (KB_MEV_PER_K * bt * bt * var_e / float(ns)) * (R_GAS_J_PER_MOL_K / KB_MEV_PER_K)
             sz_avg = sz_sum / z_sum
             var_sz = max(0.0, sz2_sum / z_sum - sz_avg * sz_avg)
@@ -3034,6 +3711,7 @@ def run_tj_thermodynamics(
 
             gu_th /= z_sum
             gd_th /= z_sum
+            dens_out[ti] = float(np.trace(gu_th + gd_th)) / float(ns)
 
             def _w_th(a: int, b: int, c: int, d: int) -> float:
                 return 0.5 * (
@@ -3071,10 +3749,13 @@ def run_tj_thermodynamics(
             pair_intralayer_perp_conn=p_perp_out,
             pair_interlayer_rung_conn=p_rung_out,
             wall_time_s=time.perf_counter() - t0,
+            entropy_J_per_mol_K=s_out,
+            free_energy_per_site_meV=f_out,
+            electron_density_per_site=dens_out,
         )
 
     if m_norm != "ctpq":
-        raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_gibbs', or 'ctpq'.")
+        raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_gibbs', 'ctpq', or 'purification'.")
 
     # Bessel-Chebyshev multi-sector `cTPQ` (`O(D)` memory, with Leave-One-Out Jackknife 1-sigma errors)
     nr = max(2, int(n_samples))

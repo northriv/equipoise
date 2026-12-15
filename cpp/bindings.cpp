@@ -32,6 +32,7 @@
 #include "lattice_graph_camps_eigen.hpp"
 #include "mps_dynamics_eigen.hpp"
 #include "multilayer_hubbard_eigen.hpp"
+#include "nambu_sc_eigen.hpp"
 #include "plateaus_eigen.hpp"
 #include "rixs_raman_eigen.hpp"
 #include "spin1_eigen.hpp"
@@ -138,6 +139,15 @@ PurificationHamiltonianInputCpp parse_purif_ham_from_py(const py::dict& d_in) {
         for (int a = 0; a < 3 && a < static_cast<int>(py::len(mc)); ++a) {
             h.mag_commutes[static_cast<size_t>(a)] = py::cast<bool>(mc[a]);
         }
+    }
+    if (d_in.contains("init_tensors") && !d_in["init_tensors"].is_none()) {
+        py::sequence seq_init = py::cast<py::sequence>(d_in["init_tensors"]);
+        h.init_tensors.reserve(py::len(seq_init));
+        for (auto t_it : seq_init) h.init_tensors.push_back(py_arr_to_super_site_cpp(t_it));
+    }
+    if (d_in.contains("init_ln_z0") && !d_in["init_ln_z0"].is_none()) {
+        h.has_init_ln_z0 = true;
+        h.init_ln_z0 = py::cast<double>(d_in["init_ln_z0"]);
     }
     return h;
 }
@@ -3365,7 +3375,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
            const std::vector<int>& u1_charges,
            double dbeta_max_in,
            int n_disentangle_iters,
-           const std::vector<int>& asc_to_orig_idx) -> py::list {
+           const std::vector<int>& asc_to_orig_idx,
+           bool save_base_states) -> py::list {
             std::vector<equipoise::PurificationHamiltonianInputCpp> hams;
             hams.reserve(py::len(ham_dicts));
             for (auto item : ham_dicts) {
@@ -3376,11 +3387,13 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                 py::gil_scoped_release release;
                 res = equipoise::run_purification_trajectories_parallel_cpp(
                     hams, betas_asc, chi_max, evolvers, gauges, u1_flags, u1_charges,
-                    dbeta_max_in, n_disentangle_iters, asc_to_orig_idx
+                    dbeta_max_in, n_disentangle_iters, asc_to_orig_idx, save_base_states
                 );
             }
             py::list out;
-            for (const auto& tr : res) out.append(equipoise::purif_traj_to_py_dict(tr, false));
+            for (size_t i = 0; i < res.size(); ++i) {
+                out.append(equipoise::purif_traj_to_py_dict(res[i], (i == 0 && save_base_states)));
+            }
             return out;
         },
         py::arg("ham_dicts"),
@@ -3392,7 +3405,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("u1_charges"),
         py::arg("dbeta_max_in") = -1.0,
         py::arg("n_disentangle_iters") = 5,
-        py::arg("asc_to_orig_idx") = std::vector<int>{}
+        py::arg("asc_to_orig_idx") = std::vector<int>{},
+        py::arg("save_base_states") = false
     );
 
     m.def(
@@ -3403,13 +3417,15 @@ PYBIND11_MODULE(equipoise_cpp, m) {
            const std::string& evolver,
            const std::string& ancilla_gauge,
            double dbeta_max_in,
-           int n_disentangle_iters) -> py::dict {
+           int n_disentangle_iters,
+           bool use_u1_symmetry,
+           const std::vector<int>& u1_charges) -> py::dict {
             auto ham = equipoise::parse_purif_ham_from_py(ham_dict);
             equipoise::PurificationTrajectoryOutCpp tr;
             {
                 py::gil_scoped_release release;
                 tr = equipoise::cool_purification_trajectory_cpp(
-                    ham, betas_asc, chi_max, evolver, ancilla_gauge, false, {},
+                    ham, betas_asc, chi_max, evolver, ancilla_gauge, use_u1_symmetry, u1_charges,
                     dbeta_max_in, n_disentangle_iters, true, true, false
                 );
             }
@@ -3421,7 +3437,52 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("evolver"),
         py::arg("ancilla_gauge") = "none",
         py::arg("dbeta_max_in") = -1.0,
-        py::arg("n_disentangle_iters") = 0
+        py::arg("n_disentangle_iters") = 0,
+        py::arg("use_u1_symmetry") = false,
+        py::arg("u1_charges") = std::vector<int>{}
+    );
+
+    m.def(
+        "evaluate_super_product_strings_batch",
+        [](const py::sequence& states_seq,
+           const std::vector<int>& start_sites,
+           const py::sequence& interval_ops_seq) -> py::array_t<equipoise::cd_t> {
+            std::vector<std::vector<equipoise::SuperSiteTensorCpp>> states;
+            states.reserve(py::len(states_seq));
+            for (auto st_handle : states_seq) {
+                py::sequence site_seq = py::cast<py::sequence>(st_handle);
+                std::vector<equipoise::SuperSiteTensorCpp> one_st;
+                one_st.reserve(py::len(site_seq));
+                for (auto site_h : site_seq) {
+                    one_st.push_back(equipoise::py_arr_to_super_site_cpp(site_h));
+                }
+                states.push_back(std::move(one_st));
+            }
+            std::vector<std::vector<equipoise::RowMatXcd>> interval_ops;
+            interval_ops.reserve(py::len(interval_ops_seq));
+            for (auto q_handle : interval_ops_seq) {
+                py::sequence ops_q_seq = py::cast<py::sequence>(q_handle);
+                std::vector<equipoise::RowMatXcd> ops_q;
+                ops_q.reserve(py::len(ops_q_seq));
+                for (auto m_h : ops_q_seq) {
+                    ops_q.push_back(equipoise::py_arr_to_rowmat_cd(m_h));
+                }
+                interval_ops.push_back(std::move(ops_q));
+            }
+            equipoise::RowMatXcd res_mat;
+            {
+                py::gil_scoped_release release;
+                res_mat = equipoise::evaluate_super_product_strings_batch_cpp(states, start_sites, interval_ops);
+            }
+            py::array_t<equipoise::cd_t> out({res_mat.rows(), res_mat.cols()});
+            if (res_mat.size() > 0) {
+                std::memcpy(out.mutable_data(), res_mat.data(), static_cast<size_t>(res_mat.size()) * sizeof(equipoise::cd_t));
+            }
+            return out;
+        },
+        py::arg("states"),
+        py::arg("start_sites"),
+        py::arg("interval_ops")
     );
 
     m.def(
@@ -7546,5 +7607,145 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             out["max_bond_dim_used"] = res.max_bond_dim_used;
             return out;
         }
+    );
+
+    // Superconducting ordered-state (T < T_inst) Nambu-BdG & Gor'kov spin response
+    m.def(
+        "evaluate_nambu_bdg_mesh_cpp",
+        [](
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> h_k_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> delta_k_arr,
+            double mu,
+            double kT
+        ) {
+            if (h_k_arr.ndim() != 4 || delta_k_arr.ndim() != 4) {
+                throw std::invalid_argument("h_k and delta_k must be 4D (n1, n2, n_orb, n_orb).");
+            }
+            const int n1 = static_cast<int>(h_k_arr.shape(0));
+            const int n2 = static_cast<int>(h_k_arr.shape(1));
+            const int n_orb = static_cast<int>(h_k_arr.shape(2));
+            if (h_k_arr.shape(3) != n_orb || delta_k_arr.shape(0) != n1 || delta_k_arr.shape(1) != n2
+                || delta_k_arr.shape(2) != n_orb || delta_k_arr.shape(3) != n_orb) {
+                throw std::invalid_argument("h_k and delta_k shapes must match (n1, n2, n_orb, n_orb).");
+            }
+            const auto* h_ptr = h_k_arr.data();
+            const auto* d_ptr = delta_k_arr.data();
+            equipoise::NambuBdgMeshCppResult res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::evaluate_nambu_bdg_mesh_cpp(n1, n2, n_orb, h_ptr, d_ptr, mu, kT);
+            }
+            const py::ssize_t s1 = static_cast<py::ssize_t>(n1);
+            const py::ssize_t s2 = static_cast<py::ssize_t>(n2);
+            const py::ssize_t sm = static_cast<py::ssize_t>(n_orb);
+            const py::ssize_t snb = static_cast<py::ssize_t>(2 * n_orb);
+
+            py::array_t<double> ev_py({s1, s2, snb});
+            std::memcpy(ev_py.mutable_data(), res.evals.data(), res.evals.size() * sizeof(double));
+            py::array_t<std::complex<double>> u_py({s1, s2, sm, snb});
+            std::memcpy(u_py.mutable_data(), res.u_mat.data(), res.u_mat.size() * sizeof(std::complex<double>));
+            py::array_t<std::complex<double>> v_py({s1, s2, sm, snb});
+            std::memcpy(v_py.mutable_data(), res.v_mat.data(), res.v_mat.size() * sizeof(std::complex<double>));
+            py::array_t<std::complex<double>> phi_py({s1, s2, sm, sm});
+            std::memcpy(phi_py.mutable_data(), res.phi_k.data(), res.phi_k.size() * sizeof(std::complex<double>));
+            py::array_t<double> occ_py({sm});
+            std::memcpy(occ_py.mutable_data(), res.orbital_occupations.data(), res.orbital_occupations.size() * sizeof(double));
+
+            py::dict out;
+            out["evals"] = ev_py;
+            out["u_mat"] = u_py;
+            out["v_mat"] = v_py;
+            out["phi_k"] = phi_py;
+            out["orbital_occupations"] = occ_py;
+            out["density"] = res.density;
+            out["omega_kin_pair"] = res.omega_kin_pair;
+            return out;
+        },
+        py::arg("h_k"),
+        py::arg("delta_k"),
+        py::arg("mu"),
+        py::arg("kT")
+    );
+
+    m.def(
+        "compute_nambu_spin_response_mesh_cpp",
+        [](
+            py::array_t<double, py::array::c_style | py::array::forcecast> evals_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> u_arr,
+            py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast> v_arr,
+            const std::vector<int>& pair_first,
+            const std::vector<int>& pair_second,
+            double kT,
+            double eta,
+            bool kernel_is_gaussian,
+            bool compute_x0,
+            bool compute_y0,
+            bool compute_y0_wide,
+            const std::vector<int>& rep_q_indices,
+            const std::vector<int>& orbit_offsets,
+            const std::vector<int>& orbit_targets,
+            const std::vector<uint8_t>& orbit_conj
+        ) {
+            if (evals_arr.ndim() != 3 || u_arr.ndim() != 4 || v_arr.ndim() != 4) {
+                throw std::invalid_argument("Expected evals (n1,n2,2M) and u_mat/v_mat (n1,n2,M,2M).");
+            }
+            const int n1 = static_cast<int>(evals_arr.shape(0));
+            const int n2 = static_cast<int>(evals_arr.shape(1));
+            const int n_orb = static_cast<int>(u_arr.shape(2));
+            const int nb = 2 * n_orb;
+            if (evals_arr.shape(2) != nb || u_arr.shape(0) != n1 || u_arr.shape(1) != n2 || u_arr.shape(3) != nb
+                || v_arr.shape(0) != n1 || v_arr.shape(1) != n2 || v_arr.shape(2) != n_orb || v_arr.shape(3) != nb) {
+                throw std::invalid_argument("Shape mismatch in compute_nambu_spin_response_mesh_cpp.");
+            }
+            const int n_pairs = static_cast<int>(pair_first.size());
+            if (static_cast<int>(pair_second.size()) != n_pairs || n_pairs < 1) {
+                throw std::invalid_argument("pair_first and pair_second must have equal length >= 1.");
+            }
+            const double* ev_ptr = evals_arr.data();
+            const auto* u_ptr = u_arr.data();
+            const auto* v_ptr = v_arr.data();
+
+            equipoise::ParticleHoleMeshCppResult res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::compute_nambu_spin_response_mesh_cpp(
+                    n1, n2, n_orb, n_pairs,
+                    ev_ptr, u_ptr, v_ptr,
+                    pair_first.data(), pair_second.data(),
+                    kT, eta, kernel_is_gaussian,
+                    compute_x0, compute_y0, compute_y0_wide,
+                    rep_q_indices, orbit_offsets, orbit_targets, orbit_conj
+                );
+            }
+            const py::ssize_t s1 = static_cast<py::ssize_t>(n1);
+            const py::ssize_t s2 = static_cast<py::ssize_t>(n2);
+            const py::ssize_t sp = static_cast<py::ssize_t>(n_pairs);
+
+            auto wrap4 = [&](const std::vector<std::complex<double>>& vec) {
+                py::array_t<std::complex<double>> a({s1, s2, sp, sp});
+                if (!vec.empty()) std::memcpy(a.mutable_data(), vec.data(), vec.size() * sizeof(std::complex<double>));
+                return a;
+            };
+            py::dict out;
+            if (compute_x0) out["x0"] = wrap4(res.x0);
+            if (compute_y0) out["y0"] = wrap4(res.y0);
+            if (compute_y0_wide) out["y0_wide"] = wrap4(res.y0_wide);
+            return out;
+        },
+        py::arg("evals"),
+        py::arg("u_mat"),
+        py::arg("v_mat"),
+        py::arg("pair_first"),
+        py::arg("pair_second"),
+        py::arg("kT"),
+        py::arg("eta"),
+        py::arg("kernel_is_gaussian") = true,
+        py::arg("compute_x0") = true,
+        py::arg("compute_y0") = true,
+        py::arg("compute_y0_wide") = false,
+        py::arg("rep_q_indices"),
+        py::arg("orbit_offsets"),
+        py::arg("orbit_targets"),
+        py::arg("orbit_conj")
     );
 }

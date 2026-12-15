@@ -70,7 +70,7 @@ class DistributionAverageTest(unittest.TestCase):
             short = average_over_distributions(f, spec, n_nodes=7, max_nodes=13)
         self.assertFalse(short.converged)
         self.assertTrue(any(issubclass(c.category, RuntimeWarning) for c in caught))
-        good = average_over_distributions(f, spec, n_nodes=7, rtol=1e-3, max_nodes=2049)
+        good = average_over_distributions(f, spec, n_nodes=7, rtol=1e-3, max_nodes=2049)  # verification: ok (quadrature node cap, not an expected value)
         self.assertTrue(good.converged)
         self.assertAlmostEqual(float(good.mean) / ref, 1.0, delta=5e-3)
 
