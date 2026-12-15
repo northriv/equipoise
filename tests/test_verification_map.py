@@ -20,6 +20,8 @@ from equipoise.verification_map import (
     _worst_ratio_check,
     build_verification_graph,
     check_module_families,
+    citation_index,
+    find_citations,
     render_verification_map_html,
     render_verification_map_svg,
     verification_matrix_markdown,
@@ -144,7 +146,8 @@ class TestCommittedVerificationMap(unittest.TestCase):
                     self.assertTrue(c["against"], c["name"])
 
     def test_committed_drawings_match_the_json(self):
-        # Fails if docs/verification_map.json changed without `python tools/update_verification_map.py`.
+        # Fails if docs/verification_map.json (or docs/references.md, which the page links) changed without
+        # `python tools/update_verification_map.py`.
         for lang, fname in (("en", "verification_map.svg"), ("ja", "verification_map.ja.svg")):
             expected = render_verification_map_svg(self.report, lang=lang) + "\n"
             self.assertEqual((DOCS / fname).read_text(encoding="utf-8"), expected, fname)
@@ -164,6 +167,78 @@ class TestCommittedVerificationMap(unittest.TestCase):
             self.assertEqual(m.group(1), table, f"{readme}: run python tools/update_verification_map.py")
             n_rows = sum(1 for line in table.splitlines() if line.startswith("| `"))
             self.assertEqual(n_rows, len(self.report["items"]))
+
+
+_BIB = (
+    "## Section\n"
+    '- A. W. Sandvik, "Finite-size scaling of the ground-state parameters of the two-dimensional Heisenberg model," '
+    "*Phys. Rev. B* **56**, 11678 (1997). [doi:10.1103/PhysRevB.56.11678](https://doi.org/10.1103/PhysRevB.56.11678), "
+    "[arXiv:cond-mat/9707123](https://arxiv.org/abs/cond-mat/9707123) — a note after the links.\n"
+)
+_SANDVIK_DOI = "https://doi.org/10.1103/PhysRevB.56.11678"
+
+
+def _page_data(page):
+    m = re.search(r'<script id="vm-data" type="application/json">(.*?)</script>', page, flags=re.S)
+    return m.group(1), json.loads(m.group(1))
+
+
+class TestHoverCards(unittest.TestCase):
+    """The explorer page: a card per module, line and anchor, with the publications behind the checks."""
+
+    def test_citation_is_found_by_volume_page_and_year(self):
+        idx = citation_index(_BIB)
+        cites = find_citations("Sandvik, PRB 56, 11678 (1997), Table I", idx)
+        self.assertEqual([c["doi"] for c in cites], [_SANDVIK_DOI])
+        self.assertEqual(cites[0]["arxiv"], "https://arxiv.org/abs/cond-mat/9707123")
+        self.assertTrue(cites[0]["entry"].startswith("A. W. Sandvik, "), cites[0]["entry"])
+        self.assertNotIn("*", cites[0]["entry"])
+        self.assertNotIn("note after the links", cites[0]["entry"])
+        # Negative controls: a citation with another year or another page links nothing.
+        for wrong in ("PRB 56, 11678 (1998)", "PRB 56, 11679 (1997)", "PRB 57, 11678 (1997)"):
+            assert_falsifiable(lambda t: bool(find_citations(t, idx)), "PRB 56, 11678 (1997)", wrong, what="citation lookup")
+
+    def test_repository_bibliography_resolves_published_references(self):
+        idx = citation_index()
+        for text, doi in (
+            ("Kitaev, Ann. Phys. 321, 2 (2006), App. A", "https://doi.org/10.1016/j.aop.2005.10.005"),
+            ("Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I", "https://doi.org/10.1103/PhysRevB.50.3037"),
+            ("Sandvik, PRB 56, 11678 (1997), Table I", _SANDVIK_DOI),
+        ):
+            self.assertEqual([c["doi"] for c in find_citations(text, idx)], [doi], text)
+
+    def test_suite_table_and_card_link_the_publication(self):
+        lit = dict(_check("e_vs_sandvik", ["plateaus"], kind="literature"), reference="Sandvik, PRB 56, 11678 (1997), Table I")
+        rep = _report(lit)
+        page = render_verification_map_html(rep, citations=citation_index(_BIB))
+        raw, data = _page_data(page)
+        self.assertEqual(data["checks"][0]["cites"][0]["doi"], _SANDVIK_DOI)
+        self.assertEqual(data["anchors"]["@literature"]["cids"], [0])
+        # Negative control: without the bibliography entry the page links nothing.
+        assert_falsifiable(
+            lambda bib: f'href="{_SANDVIK_DOI}"' in render_verification_map_html(rep, citations=citation_index(bib)),
+            _BIB,
+            "",
+            what="DOI link in the suite table",
+        )
+
+    def test_page_data_covers_every_check_and_line(self):
+        rep = _committed_report()
+        page = render_verification_map_html(rep)
+        raw, data = _page_data(page)
+        self.assertNotIn("</", raw)
+        names = [c["name"] for it in rep["items"] for c in it["checks"]]
+        self.assertEqual([c["name"] for c in data["checks"]], names)
+        hit_ids = [int(x) for x in re.findall(r'class="vm-hit" data-edge="(\d+)"', page)]
+        self.assertEqual(sorted(hit_ids), list(range(len(data["edges"]))))
+        on_card = {k for e in data["edges"] for k in e["cids"]} | {k for a in data["anchors"].values() for k in a["cids"]}
+        self.assertEqual(on_card, set(range(len(names))), "a check that no card shows")
+        self.assertEqual(set(data["nodes"]), {n["id"] for n in build_verification_graph(rep)["nodes"]})
+        # The card replaces the browser tooltip inside the page; the standalone SVG keeps its tooltips.
+        self.assertNotIn("<title>", page.split('<div class="map">')[1].split("</svg>")[0])
+        self.assertIn("<title>", render_verification_map_svg(rep))
+        lit = [c for c in data["checks"] if c["kind"] == "literature value"]
+        self.assertTrue(any(c["cites"] for c in lit))
 
 
 class TestVerifyCliGraph(unittest.TestCase):

@@ -11,8 +11,9 @@ module draws
 - `render_verification_map_svg`: every module of the package on a circle, grouped by family, the analytic,
   literature and in-suite references in the centre, and one line per check, coloured by the kind of
   reference and dashed when the check is weak. Modules that no suite touches stay grey.
-- `render_verification_map_html`: the same map as an explorer page, with the checks of each suite listed and
-  highlighted on hover.
+- `render_verification_map_html`: the same map as an explorer page. Hovering a module, a line or a centre anchor
+  opens a card with the checks behind it (what is compared, the numbers, the reference and the publication it
+  comes from, linked through `docs/references.md`); the checks of each suite are listed below the map.
 - `verification_matrix_markdown`: the compact README table (suite, modules compared, kinds of reference,
   worst measured / tolerance, strength).
 
@@ -23,8 +24,10 @@ module draws
 from __future__ import annotations
 
 import html
+import json
 import math
 import pathlib
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -37,6 +40,8 @@ __all__ = [
     "ModuleFamily",
     "build_verification_graph",
     "check_module_families",
+    "citation_index",
+    "find_citations",
     "render_verification_map_html",
     "render_verification_map_svg",
     "verification_matrix_markdown",
@@ -242,6 +247,7 @@ def build_verification_graph(report: Mapping[str, Any]) -> Dict[str, Any]:
             subj = [s for s in (c.get("subject") or []) if _known(s)]
             agn = [a for a in (c.get("against") or []) if _known(a)]
             rec = {
+                "cid": n_checks - 1,
                 "suite": suite,
                 "name": c.get("name"),
                 "measured": c.get("measured"),
@@ -421,7 +427,8 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
         )
     # Edges.
     out.append('<g id="vm-edges">')
-    for e in sorted(g["edges"], key=lambda e: (not e["weak"], e["kind"] != "self_consistency")):
+    hits: List[str] = []
+    for ei, e in sorted(enumerate(g["edges"]), key=lambda p: (not p[1]["weak"], p[1]["kind"] != "self_consistency")):
         s, t = e["source"], e["target"]
         if s not in pos:
             continue
@@ -444,17 +451,29 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
             cx, cy = _CX + k * (mx - _CX), _CY + k * (my - _CY)
             tag, geom = "path", f'<path d="M {x0:.1f} {y0:.1f} Q {cx:.1f} {cy:.1f} {x1:.1f} {y1:.1f}"'
         suites = " ".join(sorted({c["suite"] for c in e["checks"]}))
-        attrs = f' data-suites="{html.escape(suites)}" data-nodes="{html.escape(s)} {html.escape(t)}"' if interactive_ids else ""
-        out.append(
-            f'{geom} class="vm-edge" stroke="{color}" stroke-width="{width:.1f}"{dash} opacity="{0.5 if e["weak"] else 0.75}"'
-            f'{attrs}><title>{html.escape(_edge_title(e))}</title></{tag}>'
-        )
+        if interactive_ids:
+            # The explorer page shows a card instead of the <title> tooltip; a wide transparent copy of each line,
+            # drawn above all lines, makes the thin lines easy to hover.
+            out.append(
+                f'{geom} class="vm-edge" stroke="{color}" stroke-width="{width:.1f}"{dash} opacity="{0.5 if e["weak"] else 0.75}"'
+                f' data-edge="{ei}" data-suites="{html.escape(suites)}" data-nodes="{html.escape(s)} {html.escape(t)}"></{tag}>'
+            )
+            hits.append(f'{geom} class="vm-hit" data-edge="{ei}" fill="none" stroke="transparent" stroke-width="9"></{tag}>')
+        else:
+            out.append(
+                f'{geom} class="vm-edge" stroke="{color}" stroke-width="{width:.1f}"{dash} opacity="{0.5 if e["weak"] else 0.75}"'
+                f'><title>{html.escape(_edge_title(e))}</title></{tag}>'
+            )
     out.append("</g>")
+    if hits:
+        out.append('<g id="vm-hits">' + "".join(hits) + "</g>")
     # Anchors.
     for key, (x, y) in _ANCHOR_POS.items():
         kind = key[1:]
         color = KIND_STYLE["analytic"][0] if kind == "analytic" else (KIND_STYLE["literature"][0] if kind == "literature" else "#334155")
         label = ANCHORS[kind][li - 1]
+        if interactive_ids:
+            out.append(f'<g class="vm-anchor" data-anchor="{html.escape(key)}">')
         out.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="30" fill="#ffffff" stroke="{color}" stroke-width="2.5"/>')
         words = label.split(" ") if lang != "ja" else [label]
         size = 10.5 if lang != "ja" else 10.0
@@ -463,6 +482,8 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
         for j, wd in enumerate(words):
             yy = y + (j - 0.5 * (len(words) - 1)) * 12.0 + 3.5
             out.append(f'<text x="{x:.1f}" y="{yy:.1f}" font-size="{size}" font-weight="700" text-anchor="middle" fill="{color}">{html.escape(wd)}</text>')
+        if interactive_ids:
+            out.append("</g>")
     # Nodes and labels.
     for m, (x, y, ang) in pos.items():
         n = node_by_id[m]
@@ -488,8 +509,9 @@ def render_verification_map_svg(report: Mapping[str, Any], *, lang: str = "en", 
         if tags:
             tip += "; exact reference: " + ", ".join(EXACT_STYLE[k][1] for k in n["exact_reference_for"])
         data = f' data-node="{html.escape(m)}"' if interactive_ids else ""
+        title = "" if interactive_ids else f"<title>{html.escape(tip)}</title>"
         out.append(
-            f'<g class="vm-node"{data}><title>{html.escape(tip)}</title>'
+            f'<g class="vm-node"{data}>{title}'
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.5" fill="{fill}" stroke="{stroke}" stroke-width="2"{sdash}/>'
             f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="11.5" fill="{tcol}" text-anchor="{"end" if left else "start"}" '
             f'dominant-baseline="middle" transform="rotate({rot:.1f} {lx:.1f} {ly:.1f})" '
@@ -699,13 +721,183 @@ def verification_matrix_markdown(report: Mapping[str, Any], *, lang: str = "en")
 # ----------------------------------------------------------------------------------------------------------------
 
 
-def render_verification_map_html(report: Mapping[str, Any]) -> str:
-    """Explorer page: the map (hover a module or a suite to highlight its checks) and the list of checks."""
+# ----------------------------------------------------------------------------------------------------------------
+# Citations: the publications behind a check, linked through docs/references.md
+# ----------------------------------------------------------------------------------------------------------------
+
+#: The bibliography of the repository (absent from an installed package: the cards then show no links).
+REFERENCES_MD = pathlib.Path(__file__).resolve().parents[2] / "docs" / "references.md"
+
+# "PRB 56, 11678 (1997)", "Ann. Phys. 321, 2 (2006)", "PRB 55, R11949 (1997)": volume, first page, year.
+_CITE_IN_TEXT = re.compile(r"(\d+),\s*R?(\d+)(?:[-–]\w+)?(?:\s*\(R\))?\s*\((\d{4})\)")
+# "*Phys. Rev. B* **56**, 11678 (1997)", "**321**, 2–111 (2006)", "**97**, 241110(R) (2018)".
+_CITE_IN_BIB = re.compile(r"\*\*(\d+)\*\*,\s*R?(\d+)[^()]*?(?:\(R\))?\s*\((\d{4})\)")
+_SUBSCRIPT = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+_BIB_LINK = re.compile(r"\[(doi|arXiv):[^\]]+\]\((https?://[^)\s]+)\)")
+
+
+def _plain_bib_entry(line: str) -> str:
+    """Authors, title and journal of a bibliography line, without its links and markup."""
+    text = line.strip()[2:]
+    cut = re.search(r"\s\[(?:doi|arXiv|eprint)[^\]]*\]\(", text)
+    if cut:
+        text = text[: cut.start()]
+    text = re.sub(r"\$\\mathrm\{([^}]*)\}\$", r"\1", text)
+    text = re.sub(r"_\{?(\d+)\}?", lambda m: m.group(1).translate(_SUBSCRIPT), text)
+    text = text.replace("**", "").replace("*", "").replace("$", "")
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    return text.strip().rstrip(".,").strip()
+
+
+def citation_index(text: Optional[str] = None) -> Dict[Tuple[int, int, int], Dict[str, str]]:
+    """
+    `(volume, first page, year) -> {"entry", "doi", "arxiv"}` for every journal entry of the bibliography
+    (`text`, default the repository's `docs/references.md`; empty when it is not there).
+    """
+    if text is None:
+        text = REFERENCES_MD.read_text(encoding="utf-8") if REFERENCES_MD.exists() else ""
+    index: Dict[Tuple[int, int, int], Dict[str, str]] = {}
+    for line in text.splitlines():
+        if not line.startswith("- "):
+            continue
+        m = _CITE_IN_BIB.search(line)
+        if not m:
+            continue
+        links = {kind.lower(): url for kind, url in _BIB_LINK.findall(line)}
+        key = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        index.setdefault(key, {"entry": _plain_bib_entry(line), "doi": links.get("doi", ""), "arxiv": links.get("arxiv", "")})
+    return index
+
+
+def find_citations(text: str, index: Mapping[Tuple[int, int, int], Mapping[str, str]]) -> List[Dict[str, str]]:
+    """Bibliography entries cited in `text` as `volume, page (year)`, in order of appearance, without repeats."""
+    found: List[Dict[str, str]] = []
+    seen: set = set()
+    for vol, page, year in _CITE_IN_TEXT.findall(text or ""):
+        key = (int(vol), int(page), int(year))
+        if key in index and key not in seen:
+            seen.add(key)
+            found.append(dict(index[key]))
+    return found
+
+
+def _cite_links_html(cites: Sequence[Mapping[str, str]]) -> str:
+    parts = []
+    for ct in cites:
+        links = " ".join(
+            f'<a href="{html.escape(url)}" target="_blank" rel="noopener">{label}</a>'
+            for label, url in (("DOI", ct.get("doi", "")), ("arXiv", ct.get("arxiv", ""))) if url
+        )
+        parts.append(f"<br><small>{html.escape(ct.get('entry', ''))} {links}</small>")
+    return "".join(parts)
+
+
+def _details_text(details: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not isinstance(details, Mapping):
+        return out
+    for k, v in details.items():
+        if isinstance(v, (list, tuple)):
+            vals = [_fmt(x) for x in list(v)[:12]]
+            out[str(k)] = ", ".join(vals) + (f", … ({len(v)} values)" if len(v) > 12 else "")
+        else:
+            out[str(k)] = _fmt(v)
+    return out
+
+
+def _map_page_data(report: Mapping[str, Any], g: Mapping[str, Any], cindex: Mapping[Tuple[int, int, int], Mapping[str, str]]) -> Dict[str, Any]:
+    """What the hover cards of the explorer page show, indexed like the graph (check ids are `rec["cid"]`)."""
+    tx = _TEXT["en"]
+    checks: List[Dict[str, Any]] = []
+    subj_of: Dict[str, List[int]] = {}
+    ref_of: Dict[str, List[int]] = {}
+    anchors: Dict[str, List[int]] = {"@analytic": [], "@literature": [], "@inline": []}
+    for it in report.get("items", []):
+        suite = str(it.get("suite"))
+        for c in it.get("checks") or []:
+            cid = len(checks)
+            kind = str(c.get("reference_kind"))
+            ex = str(c.get("exact_reference") or "")
+            ex = ex if ex in EXACT_STYLE else ""
+            color = EXACT_COLOR if (ex and kind == "independent_implementation") else KIND_STYLE.get(kind, ("#000000",))[0]
+            subject = [str(x) for x in (c.get("subject") or [])]
+            against = [str(x) for x in (c.get("against") or [])]
+            checks.append({
+                "suite": _short_suite_key(suite),
+                "suite_title": str(it.get("title") or ""),
+                "name": str(c.get("name")),
+                "kind": KIND_STYLE.get(kind, ("", kind))[1],
+                "exact": EXACT_STYLE[ex][1] if ex else "",
+                "color": color if c.get("passed") else "#dc2626",
+                "passed": bool(c.get("passed")),
+                "weak": bool(c.get("weak")),
+                "weak_reasons": [str(w) for w in (c.get("weak_reasons") or [])],
+                "subject": subject,
+                "against": [INLINE_REFERENCES.get(a, a) for a in against],
+                "reference": str(c.get("reference") or ""),
+                "note": str(c.get("note") or ""),
+                "measured": _fmt(c.get("measured")),
+                "tolerance": _fmt(c.get("tolerance")),
+                "ratio": _fmt(_ratio(c.get("measured"), c.get("tolerance"))),
+                "signal_scale": "" if c.get("signal_scale") is None else _fmt(c.get("signal_scale")),
+                "tolerance_to_signal": "" if c.get("tolerance_to_signal") is None else _fmt(c.get("tolerance_to_signal")),
+                "error_bar": "" if c.get("error_bar") is None else _fmt(c.get("error_bar")),
+                "details": _details_text(c.get("details")),
+                "cites": find_citations(f"{c.get('reference') or ''} {c.get('note') or ''}", cindex),
+            })
+            for m in subject:
+                subj_of.setdefault(m, []).append(cid)
+            for a in against:
+                if a in INLINE_REFERENCES:
+                    if cid not in anchors["@inline"]:
+                        anchors["@inline"].append(cid)
+                elif a not in subject:
+                    ref_of.setdefault(a, []).append(cid)
+            if kind in ("analytic", "literature"):
+                anchors["@" + kind].append(cid)
+    status_text = {"verified": tx["n_verified"], "weak_only": tx["n_weak"], "reference_only": tx["n_ref"], "none": tx["n_none"]}
+    nodes = {
+        n["id"]: {
+            "family": _FAMILY_OF[n["id"]].label_en,
+            "color": _FAMILY_OF[n["id"]].color,
+            "status": status_text[n["status"]],
+            "exact": [EXACT_STYLE[k][1] for k in n.get("exact_reference_for", [])],
+            "subject_of": subj_of.get(n["id"], []),
+            "reference_for": ref_of.get(n["id"], []),
+        }
+        for n in g["nodes"]
+    }
+    edges = [
+        {
+            "source": e["source"],
+            "target": ANCHORS[e["target"][1:]][0] if str(e["target"]).startswith("@") else e["target"],
+            "kind": KIND_STYLE.get(e["kind"], ("", e["kind"]))[1],
+            "cids": [c["cid"] for c in e["checks"]],
+        }
+        for e in g["edges"]
+    ]
+    anchor_data = {
+        key: {"label": ANCHORS[key[1:]][0], "cids": cids} for key, cids in anchors.items()
+    }
+    return {"checks": checks, "nodes": nodes, "edges": edges, "anchors": anchor_data}
+
+
+def render_verification_map_html(
+    report: Mapping[str, Any], *, citations: Optional[Mapping[Tuple[int, int, int], Mapping[str, str]]] = None
+) -> str:
+    """
+    Explorer page: the map, where hovering a module, a line or a centre anchor opens a card with the checks
+    behind it (click pins the card so that its links can be followed), and the list of checks by suite.
+    `citations` is a `citation_index`, by default the repository's `docs/references.md`.
+    """
     from .explorer_nav import explorer_nav_html
 
+    cindex = citation_index() if citations is None else citations
     svg = render_verification_map_svg(report, lang="en", interactive_ids=True)
     g = build_verification_graph(report)
     s = g["summary"]
+    data = json.dumps(_map_page_data(report, g, cindex), ensure_ascii=False, separators=(",", ":"))
+    data = data.replace("</", "<\\/")
     rows: List[str] = []
     for it in report.get("items", []):
         suite = str(it.get("suite"))
@@ -716,6 +908,7 @@ def render_verification_map_html(report: Mapping[str, Any]) -> str:
             mods = ", ".join(c.get("subject") or [])
             agn = ", ".join(c.get("against") or [])
             ref = html.escape(c.get("reference") or "")
+            ref += _cite_links_html(find_citations(f"{c.get('reference') or ''} {c.get('note') or ''}", cindex))
             weak = "; ".join(c.get("weak_reasons") or [])
             kind = str(c.get("reference_kind"))
             ex = str(c.get("exact_reference") or "")
@@ -757,6 +950,9 @@ def render_verification_map_html(report: Mapping[str, Any]) -> str:
         n_none=s["n_none"],
         n_weak=s["n_weak_checks"],
         prov=prov_txt,
+        data=data,
+        card_css=_CARD_CSS,
+        card_js=_CARD_JS,
     )
 
 
@@ -812,6 +1008,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     .badge {{ font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); }}
     .badge.ok {{ color: #10b981; }} .badge.mixed {{ color: #f59e0b; }} .badge.weak {{ color: #f43f5e; }} .badge.none {{ color: var(--muted); }}
     .foot {{ font-size: 12px; color: var(--muted); margin-top: 14px; }}
+    .suite a {{ color: var(--accent); }}
+{card_css}
   </style>
   <script>
     (function() {{
@@ -826,40 +1024,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     window.addEventListener("DOMContentLoaded", function() {{
       var btn = document.getElementById("eq-theme-toggle");
       if (btn) btn.textContent = document.documentElement.classList.contains("light") ? "☾ Dark" : "☀ Light";
-      var svg = document.querySelector(".map svg");
-      var edges = Array.prototype.slice.call(svg.querySelectorAll(".vm-edge"));
-      var nodes = Array.prototype.slice.call(svg.querySelectorAll(".vm-node"));
-      function clear() {{
-        svg.classList.remove("vm-dim");
-        edges.concat(nodes).forEach(function(el) {{ el.classList.remove("hl"); }});
-      }}
-      function highlight(test) {{
-        clear(); svg.classList.add("vm-dim");
-        var touched = {{}};
-        edges.forEach(function(el) {{
-          if (test(el)) {{
-            el.classList.add("hl");
-            (el.getAttribute("data-nodes") || "").split(" ").forEach(function(n) {{ touched[n] = true; }});
-          }}
-        }});
-        nodes.forEach(function(el) {{ if (touched[el.getAttribute("data-node")]) el.classList.add("hl"); }});
-      }}
-      nodes.forEach(function(nd) {{
-        var id = nd.getAttribute("data-node");
-        nd.addEventListener("mouseenter", function() {{
-          highlight(function(el) {{ return (el.getAttribute("data-nodes") || "").split(" ").indexOf(id) >= 0; }});
-          nd.classList.add("hl");
-        }});
-        nd.addEventListener("mouseleave", clear);
-      }});
-      document.querySelectorAll(".suite").forEach(function(d) {{
-        var id = d.getAttribute("data-suite");
-        d.addEventListener("mouseenter", function() {{
-          highlight(function(el) {{ return (el.getAttribute("data-suites") || "").split(" ").indexOf(id) >= 0; }});
-        }});
-        d.addEventListener("mouseleave", clear);
-      }});
     }});
+  </script>
+  <script id="vm-data" type="application/json">{data}</script>
+  <script>
+{card_js}
   </script>
 </head>
 <body>
@@ -878,8 +1047,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       computes the reference, or to an analytic result, a literature value or an exact calculation written in the
       suite (centre). The colour gives the kind of reference; dashed lines are weak checks — a tolerance above 10% of
       the signal, a self-consistency relation, or a stated limitation. Grey modules have no cross-check suite and are
-      covered by unit tests only. Hover a module or a suite to highlight its checks; hover a line for the numbers.
-      The rules behind the classification are in <a href="https://github.com/northriv/equipoise/blob/main/docs/verification_policy.md">docs/verification_policy.md</a>.</p>
+      covered by unit tests only. Hover a module, a line or a centre anchor for a card with the checks behind it:
+      what is compared, the numbers, the reference and the publication it comes from (linked to DOI and arXiv
+      through <a href="https://github.com/northriv/equipoise/blob/main/docs/references.md">docs/references.md</a>).
+      Click to pin the card and follow its links; Esc or a click elsewhere closes it. Hover a suite below to
+      highlight its checks. The rules behind the classification are in <a href="https://github.com/northriv/equipoise/blob/main/docs/verification_policy.md">docs/verification_policy.md</a>.</p>
     </div>
     <div class="chips">
       <span class="chip">{n_suites} suites · {n_checks} checks</span>
@@ -890,6 +1062,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="map">
 {svg}
     </div>
+    <div id="vm-card" class="vm-card" hidden></div>
     <h2 style="font-size:16px;margin:20px 0 6px">Checks by suite</h2>
 {suites}
     <p class="foot">{prov} Regenerate with <code>python tools/update_verification_map.py --run</code>.</p>
@@ -897,3 +1070,221 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+_CARD_CSS = """
+    .map svg .vm-edge { pointer-events: none; }
+    .map svg .vm-hit { pointer-events: stroke; cursor: pointer; }
+    .map svg .vm-node, .map svg .vm-anchor { cursor: pointer; }
+    .vm-card { position: fixed; z-index: 20; max-width: 480px; max-height: 70vh; overflow-y: auto;
+      background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.35); padding: 10px 12px; font-size: 12.3px; line-height: 1.42;
+      pointer-events: none; }
+    .vm-card.pinned { pointer-events: auto; border-color: var(--accent); }
+    .vm-card h3 { margin: 0 0 2px; font-size: 13.5px; }
+    .vm-card .sub { color: var(--muted); margin-bottom: 6px; }
+    .vm-card .hint { color: var(--muted); font-size: 11px; margin-top: 6px; }
+    .vm-card .chk { border-left: 4px solid var(--k); padding: 4px 0 4px 8px; margin: 6px 0; }
+    .vm-card .chk .nm { font-weight: 600; }
+    .vm-card .chk .fail { color: #dc2626; font-weight: 700; }
+    .vm-card .row { color: var(--fg); }
+    .vm-card .mut { color: var(--muted); }
+    .vm-card .weak { color: #f59e0b; }
+    .vm-card .cite { margin-top: 2px; }
+    .vm-card a { color: var(--accent); }
+    .vm-card code { font-size: 0.95em; }
+    .vm-card .sec { margin: 9px 0 2px; font-weight: 700; font-size: 12px; color: var(--muted); }
+    .vm-card .close { float: right; cursor: pointer; color: var(--muted); border: none; background: none;
+      font-size: 15px; line-height: 1; padding: 0 0 0 8px; }"""
+
+_CARD_JS = """
+    window.addEventListener("DOMContentLoaded", function() {
+      var D = JSON.parse(document.getElementById("vm-data").textContent);
+      var svg = document.querySelector(".map svg");
+      var card = document.getElementById("vm-card");
+      var edges = Array.prototype.slice.call(svg.querySelectorAll(".vm-edge"));
+      var nodes = Array.prototype.slice.call(svg.querySelectorAll(".vm-node"));
+      var pinned = false;
+      function esc(s) {
+        return String(s == null ? "" : s).replace(/[&<>"']/g, function(ch) {
+          return {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\\"": "&quot;", "'": "&#39;"}[ch];
+        });
+      }
+      function code(list) { return list.map(function(m) { return "<code>" + esc(m) + "</code>"; }).join(", "); }
+      function cites(c) {
+        return c.cites.map(function(ct) {
+          var links = [];
+          if (ct.doi) links.push('<a href="' + esc(ct.doi) + '" target="_blank" rel="noopener">DOI</a>');
+          if (ct.arxiv) links.push('<a href="' + esc(ct.arxiv) + '" target="_blank" rel="noopener">arXiv</a>');
+          return '<div class="cite">&#128214; ' + esc(ct.entry) + " " + links.join(" ") + "</div>";
+        }).join("");
+      }
+      function status(c) { return c.passed ? "&#10003;" : '<span class="fail">FAILED</span>'; }
+      function kindText(c) { return esc(c.kind) + (c.exact ? " · " + esc(c.exact) : ""); }
+      function full(c) {
+        var h = '<div class="chk" style="--k:' + esc(c.color) + '">';
+        h += '<div>' + status(c) + ' <span class="nm"><code>' + esc(c.name) + "</code></span>";
+        h += ' <span class="mut">[' + esc(c.suite) + "]</span></div>";
+        h += '<div class="mut">' + esc(c.suite_title) + "</div>";
+        h += '<div class="row">' + kindText(c) + ": " + code(c.subject) + (c.against.length && !same(c.against, c.subject) ? " ↔ " + code(c.against) : "") + "</div>";
+        if (c.reference) h += '<div class="row">Reference: ' + esc(c.reference) + "</div>";
+        h += cites(c);
+        var num = "measured " + esc(c.measured) + " / tolerance " + esc(c.tolerance) + " = " + esc(c.ratio);
+        if (c.error_bar) num += " (in units of the error bar " + esc(c.error_bar) + ")";
+        if (c.signal_scale) num += "; signal " + esc(c.signal_scale);
+        if (c.tolerance_to_signal) num += ", tolerance / signal " + esc(c.tolerance_to_signal);
+        h += '<div class="mut">' + num + "</div>";
+        if (c.note) h += '<div class="row">Note: ' + esc(c.note) + "</div>";
+        Object.keys(c.details).forEach(function(k) {
+          h += '<div class="mut">' + esc(k) + ": " + esc(c.details[k]) + "</div>";
+        });
+        if (c.weak) h += '<div class="weak">Weak: ' + esc(c.weak_reasons.join("; ")) + "</div>";
+        return h + "</div>";
+      }
+      function same(a, b) { return a.length === b.length && a.every(function(x, i) { return x === b[i]; }); }
+      function brief(c, mode) {
+        // mode: "own" (a check of the module on the card), "ref" (the module is its reference), "any".
+        var h = '<div class="chk" style="--k:' + esc(c.color) + '">' + status(c) + ' <code>' + esc(c.name) + "</code>";
+        h += ' <span class="mut">[' + esc(c.suite) + "] " + kindText(c) + ", ratio " + esc(c.ratio) + "</span>";
+        if (mode === "own") {
+          if (c.against.length && !same(c.against, c.subject)) h += '<div class="row">against ' + code(c.against) + "</div>";
+        } else if (mode === "ref") {
+          h += '<div class="row">checks ' + code(c.subject) + "</div>";
+        } else if (mode === "any") {
+          h += '<div class="row">' + code(c.subject) + (c.against.length && !same(c.against, c.subject) ? " ↔ " + code(c.against) : "") + "</div>";
+        }
+        if (c.reference) h += '<div class="mut">' + esc(c.reference) + "</div>";
+        h += cites(c);
+        if (c.weak) h += '<div class="weak">Weak: ' + esc(c.weak_reasons.join("; ")) + "</div>";
+        return h + "</div>";
+      }
+      function hint() { return pinned ? "" : '<div class="hint">Click to pin this card and follow its links.</div>'; }
+      function ends(e) {
+        return "<code>" + esc(e.source) + "</code> → " + (D.nodes[e.target] ? "<code>" + esc(e.target) + "</code>" : esc(e.target));
+      }
+      function count(n) { return n + (n === 1 ? " check" : " checks"); }
+      function edgesCard(list) {
+        if (list.length === 1) {
+          var e = D.edges[list[0]];
+          return "<h3>" + ends(e) + '</h3><div class="sub">' + esc(e.kind) + " · " + count(e.cids.length) + "</div>"
+            + e.cids.map(function(k) { return full(D.checks[k]); }).join("") + hint();
+        }
+        // Lines that cross under the cursor are all listed, so a line hidden under others can still be read.
+        var h = "<h3>" + list.length + ' lines here</h3><div class="sub">Every line within a few pixels of the cursor</div>';
+        list.forEach(function(i) {
+          var e = D.edges[i];
+          h += '<div class="sec">' + ends(e) + " · " + esc(e.kind) + " · " + count(e.cids.length) + "</div>";
+          h += e.cids.map(function(k) { return list.length <= 2 ? full(D.checks[k]) : brief(D.checks[k], ""); }).join("");
+        });
+        return h + hint();
+      }
+      function nodeCard(id) {
+        var n = D.nodes[id];
+        var h = '<h3><code>' + esc(id) + '</code></h3><div class="sub"><span style="color:' + esc(n.color) + '">' + esc(n.family) + "</span> · " + esc(n.status);
+        if (n.exact.length) h += " · exact reference: " + esc(n.exact.join(", "));
+        h += "</div>";
+        if (n.subject_of.length) {
+          h += '<div class="sec">Checks of this module (' + n.subject_of.length + ")</div>";
+          h += n.subject_of.map(function(k) { return brief(D.checks[k], "own"); }).join("");
+        }
+        if (n.reference_for.length) {
+          h += '<div class="sec">Used as the reference in (' + n.reference_for.length + ")</div>";
+          h += n.reference_for.map(function(k) { return brief(D.checks[k], "ref"); }).join("");
+        }
+        if (!n.subject_of.length && !n.reference_for.length) h += '<div class="mut">No cross-check suite touches this module; it is covered by unit tests only.</div>';
+        return h + hint();
+      }
+      function anchorCard(key) {
+        var a = D.anchors[key];
+        var h = "<h3>" + esc(a.label) + '</h3><div class="sub">' + a.cids.length + " checks</div>";
+        return h + a.cids.map(function(k) { return brief(D.checks[k], "any"); }).join("") + hint();
+      }
+      function clear() {
+        svg.classList.remove("vm-dim");
+        edges.concat(nodes).forEach(function(el) { el.classList.remove("hl"); });
+      }
+      function highlight(test) {
+        clear(); svg.classList.add("vm-dim");
+        var touched = {};
+        edges.forEach(function(el) {
+          if (test(el)) {
+            el.classList.add("hl");
+            (el.getAttribute("data-nodes") || "").split(" ").forEach(function(n) { touched[n] = true; });
+          }
+        });
+        nodes.forEach(function(el) { if (touched[el.getAttribute("data-node")]) el.classList.add("hl"); });
+      }
+      function place(ev) {
+        var pad = 16, w = card.offsetWidth, h = card.offsetHeight;
+        var x = ev.clientX + pad, y = ev.clientY + pad;
+        if (x + w > window.innerWidth - 8) x = Math.max(8, ev.clientX - pad - w);
+        if (y + h > window.innerHeight - 8) y = Math.max(8, window.innerHeight - 8 - h);
+        card.style.left = x + "px"; card.style.top = y + "px";
+      }
+      function show(html, ev) { card.innerHTML = html; card.hidden = false; card.scrollTop = 0; place(ev); }
+      function unpin() { pinned = false; shown = ""; card.classList.remove("pinned"); card.hidden = true; clear(); }
+      function pin() {
+        pinned = true; card.classList.add("pinned");
+        var h = card.querySelector(".hint"); if (h) h.remove();
+        card.insertAdjacentHTML("afterbegin", '<button class="close" title="Close (Esc)">&#215;</button>');
+        card.querySelector(".close").addEventListener("click", function(ev) { ev.stopPropagation(); unpin(); });
+      }
+      function bind(el, open) {
+        el.addEventListener("mouseenter", function(ev) { if (!pinned) open(ev); });
+        el.addEventListener("mousemove", function(ev) { if (!pinned) place(ev); });
+        el.addEventListener("mouseleave", function() { if (!pinned) { card.hidden = true; clear(); } });
+        el.addEventListener("click", function(ev) { ev.stopPropagation(); pinned = false; open(ev); pin(); });
+      }
+      var hits = svg.querySelector("#vm-hits"), shown = "";
+      function edgesAt(ev) {
+        var seen = {}, list = [];
+        document.elementsFromPoint(ev.clientX, ev.clientY).forEach(function(el) {
+          if (el.classList && el.classList.contains("vm-hit")) {
+            var i = +el.getAttribute("data-edge");
+            if (!seen[i]) { seen[i] = true; list.push(i); }
+          }
+        });
+        return list;
+      }
+      function openEdges(ev) {
+        var list = edgesAt(ev);
+        if (!list.length) return;
+        if (list.join(",") !== shown) {
+          shown = list.join(",");
+          highlight(function(el) { return list.indexOf(+el.getAttribute("data-edge")) >= 0; });
+          show(edgesCard(list), ev);
+        } else {
+          place(ev);
+        }
+      }
+      if (hits) {
+        hits.addEventListener("mousemove", function(ev) { if (!pinned) openEdges(ev); });
+        hits.addEventListener("mouseleave", function() { if (!pinned) { shown = ""; card.hidden = true; clear(); } });
+        hits.addEventListener("click", function(ev) { ev.stopPropagation(); pinned = false; shown = ""; openEdges(ev); pin(); });
+      }
+      nodes.forEach(function(nd) {
+        var id = nd.getAttribute("data-node");
+        bind(nd, function(ev) {
+          highlight(function(el) { return (el.getAttribute("data-nodes") || "").split(" ").indexOf(id) >= 0; });
+          nd.classList.add("hl");
+          show(nodeCard(id), ev);
+        });
+      });
+      svg.querySelectorAll(".vm-anchor").forEach(function(an) {
+        var key = an.getAttribute("data-anchor");
+        bind(an, function(ev) {
+          highlight(function(el) { return (el.getAttribute("data-nodes") || "").split(" ").indexOf(key) >= 0; });
+          show(anchorCard(key), ev);
+        });
+      });
+      card.addEventListener("click", function(ev) { ev.stopPropagation(); });
+      document.addEventListener("click", function() { if (pinned) unpin(); });
+      document.addEventListener("keydown", function(ev) { if (ev.key === "Escape" && pinned) unpin(); });
+      document.querySelectorAll(".suite").forEach(function(d) {
+        var id = d.getAttribute("data-suite");
+        d.addEventListener("mouseenter", function() {
+          if (!pinned) highlight(function(el) { return (el.getAttribute("data-suites") || "").split(" ").indexOf(id) >= 0; });
+        });
+        d.addEventListener("mouseleave", function() { if (!pinned) clear(); });
+      });
+    });"""

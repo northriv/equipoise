@@ -11,6 +11,7 @@ Writes `docs/verification_map.json` (report plus provenance), `docs/verification
 `docs/verification_map.ja.svg`, `docs/verification_map.html`, and the table between the
 `<!-- verification-matrix:begin -->` / `<!-- verification-matrix:end -->` markers of README.md and README.ja.md.
 Run `--run` at a clean commit, so that the provenance names the code that produced the numbers.
+The page links the publications behind the checks through `docs/references.md`; redraw after editing it.
 """
 
 from __future__ import annotations
