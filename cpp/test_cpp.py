@@ -2076,6 +2076,87 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             self.assertAlmostEqual(nc["broadening_sensitivity_rel"], npy["broadening_sensitivity_rel"], places=11)
             self.assertAlmostEqual(nc["parity_contributions"]["even"], npy["parity_contributions"]["even"], places=11)
 
+    def test_cpp20_fermi_surface_vertices_premultiplied_route(self) -> None:
+        """
+        q-independent interaction with `P > 1` pair channels: the C++ kernel uses `A = X0 U` on the mesh and
+        two-right-hand-side solves. Reference: the NumPy route (`use_cpp=False`), which forms
+        `chi = (1 -/+ X0 U)^{-1} X0` and the products `U chi U` explicitly (independent implementation).
+        """
+        import equipoise as eq
+        from equipoise import fluctuation_dynamic as fd
+        from equipoise import fluctuation_eliashberg as fe
+        from equipoise import fluctuation_pairing as fp
+        from equipoise import verification
+
+        blocks = {
+            (0, 0, 0): [[0.25, 0.14], [0.14, -0.35]],
+            (1, 0, 0): [[-1.0, 0.22], [0.22, -0.40]],
+            (-1, 0, 0): [[-1.0, 0.22], [0.22, -0.40]],
+            (0, 1, 0): [[-0.85, -0.18], [-0.18, -0.50]],
+            (0, -1, 0): [[-0.85, -0.18], [-0.18, -0.50]],
+        }
+        keys = sorted(blocks)
+        wtb = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys),
+            ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+        ns = fp.normal_state(wtb, nk=12, kT=0.12, density=1.65)
+        kern = fp.kanamori_kernel([0, 0], 1.1, 0.22)
+        self.assertGreater(kern.pairs.size, 1)
+        self.assertIsNone(kern.q_dependent)
+        fs = fp.fermi_surface(ns, nk_fs=8)
+        dyn = fd.matsubara_bare_susceptibility(ns, kern.pairs, n_matsubara=5, method="direct", use_cpp=True)
+
+        def rel(a, b, scale=None):
+            s = float(np.max(np.abs(np.asarray(b)))) if scale is None else float(scale)
+            self.assertGreater(s, 0.0)
+            return float(np.max(np.abs(np.asarray(a) - np.asarray(b)))) / s
+
+        # rounding-level agreement: both routes evaluate the same algebra in double precision (measured <= 1.7e-15)
+        for channel in ("singlet", "triplet"):
+            v_cpp = fe.dynamic_vertices(fs, dyn, kern, channel=channel, include_z=True, use_cpp=True)
+            v_py = fe.dynamic_vertices(fs, dyn, kern, channel=channel, include_z=True, use_cpp=False)
+            self.assertLess(rel(v_cpp["pairing"], v_py["pairing"]), 1.0e-12, msg=channel)
+            self.assertLess(rel(v_cpp["normal"], v_py["normal"]), 1.0e-12, msg=channel)
+            # the local triplet asymptote vanishes, so it is measured on the scale of the pairing vertex
+            scale = float(np.max(np.abs(v_py["pairing"])))
+            self.assertLess(rel(v_cpp["pairing_asymptote"], v_py["pairing_asymptote"], scale), 1.0e-12, msg=channel)
+        static_cpp = fp.pairing_vertex(fs, dyn.x0[0], kern, channel="singlet", use_cpp=True)
+        static_py = fp.pairing_vertex(fs, dyn.x0[0], kern, channel="singlet", use_cpp=False)
+        for part in ("total", "spin", "charge"):
+            self.assertLess(rel(getattr(static_cpp, part), getattr(static_py, part)), 1.0e-12, msg=part)
+        self.assertLess(rel(fe.projected_normal_vertex(fs, dyn.x0[0], kern, use_cpp=True),
+                            fe.projected_normal_vertex(fs, dyn.x0[0], kern, use_cpp=False)), 1.0e-12)
+
+        # negative control: a 1e-6 change of U must fail the same comparison
+        v_py = fe.dynamic_vertices(fs, dyn, kern, channel="singlet", include_z=True, use_cpp=False)
+        kern_off = fp.kanamori_kernel([0, 0], 1.1 * (1.0 + 1.0e-6), 0.22)
+        verification.assert_falsifiable(
+            lambda k: rel(fe.dynamic_vertices(fs, dyn, k, channel="singlet", include_z=True, use_cpp=True)["pairing"],
+                          v_py["pairing"]) < 1.0e-12,
+            kern,
+            kern_off,
+            what="premultiplied C++ pairing vertex against the NumPy route",
+        )
+
+        # bitwise thread-count invariance
+        mod = fp._try_load_rpa_cpp()
+        if mod is not None and hasattr(mod, "set_max_threads"):
+            prev = int(mod.get_max_threads()) if hasattr(mod, "get_max_threads") else 0
+            try:
+                mod.set_max_threads(1)
+                v1 = fe.dynamic_vertices(fs, dyn, kern, channel="singlet", include_z=True, use_cpp=True)
+                mod.set_max_threads(4)
+                v4 = fe.dynamic_vertices(fs, dyn, kern, channel="singlet", include_z=True, use_cpp=True)
+            finally:
+                mod.set_max_threads(prev)
+            np.testing.assert_array_equal(v1["pairing"], v4["pairing"])
+            np.testing.assert_array_equal(v1["normal"], v4["normal"])
+
     def test_cpp20_cce_orders_1_to_4_and_quadrupole_hbn_parity(self) -> None:
         import equipoise as eq
         from dataclasses import replace

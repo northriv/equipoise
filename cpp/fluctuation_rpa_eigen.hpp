@@ -12,8 +12,10 @@
 //      `flex_detail::FlexFft3DPlan` and 64-byte-aligned `KameComplexBuf` (`matsubara_bare_susceptibility_cpp`),
 //      plus multi-core Matsubara RPA linear solves (`matsubara_rpa_cpp`).
 //   3. Fused Fermi-surface dynamic RPA Cooper pairing vertex `Gamma(k_i, k_j; i Omega_m)` and
-//      conserving normal mass-renormalization vertex `V^Z(k_i, k_j; i Omega_m)` (`fermi_surface_vertices_cpp`),
-//      plus matrix-free / dense even-frequency linearized Eliashberg solver (`solve_linearized_eliashberg_cpp`).
+//      conserving normal mass-renormalization vertex `V^Z(k_i, k_j; i Omega_m)` (`fermi_surface_vertices_cpp`;
+//      for a q-independent interaction it interpolates `X0 U` premultiplied on the mesh and solves two
+//      right-hand sides per channel instead of forming `U chi U`), plus matrix-free / dense even-frequency
+//      linearized Eliashberg solver (`solve_linearized_eliashberg_cpp`).
 #pragma once
 
 #include "flex_eigen.hpp"
@@ -177,6 +179,57 @@ inline void correlate_pair_space_fft(
                 }
             }
         }
+    }
+}
+
+// Complex product without the C99 Annex G inf/NaN recovery of `operator*`.
+inline cd cmul(cd a, cd b) noexcept {
+    return cd(a.real() * b.real() - a.imag() * b.imag(), a.real() * b.imag() + a.imag() * b.real());
+}
+
+// Solves `M x = B` for a small dense complex `M` (row-major `n x n`) and two right-hand sides (`B` is `n x 2`,
+// interleaved row by row), by Gaussian elimination with partial pivoting on `|.|^2` and one reciprocal per
+// pivot. `M` is destroyed, `B` is overwritten by `x`, `inv_diag` is `n` entries of workspace. A zero pivot
+// gives inf/NaN, as an LU solve would.
+inline void small_solve_two_rhs(cd* M, cd* B, cd* inv_diag, int n) noexcept {
+    for (int k = 0; k < n; ++k) {
+        int piv = k;
+        double best = std::norm(M[k * n + k]);
+        for (int r = k + 1; r < n; ++r) {
+            const double v = std::norm(M[r * n + k]);
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+        }
+        if (piv != k) {
+            for (int c = k; c < n; ++c) std::swap(M[k * n + c], M[piv * n + c]);
+            std::swap(B[2 * k], B[2 * piv]);
+            std::swap(B[2 * k + 1], B[2 * piv + 1]);
+        }
+        const cd d = M[k * n + k];
+        const double dn = std::norm(d);
+        const cd inv(d.real() / dn, -d.imag() / dn);
+        inv_diag[k] = inv;
+        const cd* row_k = M + k * n;
+        for (int r = k + 1; r < n; ++r) {
+            cd* row_r = M + r * n;
+            const cd f = cmul(row_r[k], inv);
+            for (int c = k + 1; c < n; ++c) row_r[c] -= cmul(f, row_k[c]);
+            B[2 * r] -= cmul(f, B[2 * k]);
+            B[2 * r + 1] -= cmul(f, B[2 * k + 1]);
+        }
+    }
+    for (int k = n - 1; k >= 0; --k) {
+        cd s0 = B[2 * k];
+        cd s1 = B[2 * k + 1];
+        const cd* row_k = M + k * n;
+        for (int c = k + 1; c < n; ++c) {
+            s0 -= cmul(row_k[c], B[2 * c]);
+            s1 -= cmul(row_k[c], B[2 * c + 1]);
+        }
+        B[2 * k] = cmul(s0, inv_diag[k]);
+        B[2 * k + 1] = cmul(s1, inv_diag[k]);
     }
 }
 
@@ -1093,112 +1146,257 @@ inline FermiSurfaceVerticesCppResult fermi_surface_vertices_cpp(
     std::vector<cd> g_charge_all(compute_pairing ? (static_cast<std::size_t>(n_matsubara) * nn) : 0);
     std::vector<cd> v_norm_all(compute_normal ? (static_cast<std::size_t>(n_matsubara) * nn) : 0);
 
-    struct FsRowWorker {
-        Eigen::MatrixXcd x0q;
-        Eigen::MatrixXcd us_q;
-        Eigen::MatrixXcd uc_q;
-        Eigen::MatrixXcd lhs;
-        Eigen::MatrixXcd chi_s;
-        Eigen::MatrixXcd chi_c;
-        Eigen::MatrixXcd phi_s;
-        Eigen::MatrixXcd phi_c;
-        Eigen::MatrixXcd vn;
-        Eigen::PartialPivLU<Eigen::MatrixXcd> lu;
-        Eigen::VectorXcd w_vec;
-        Eigen::VectorXcd wt_vec;
-        Eigen::VectorXcd xn_vec;
-    };
-
-    const std::size_t total_rows = static_cast<std::size_t>(n_matsubara) * static_cast<std::size_t>(n_fs);
-    flex_detail::parallel_for_workers(
-        total_rows,
-        [&]() {
-            FsRowWorker fw;
-            fw.x0q.resize(n_pairs, n_pairs);
-            fw.us_q = us_loc;
-            fw.uc_q = uc_loc;
-            fw.lhs.resize(n_pairs, n_pairs);
-            fw.chi_s.resize(n_pairs, n_pairs);
-            fw.chi_c.resize(n_pairs, n_pairs);
-            fw.phi_s.resize(n_pairs, n_pairs);
-            fw.phi_c.resize(n_pairs, n_pairs);
-            fw.vn.resize(n_pairs, n_pairs);
-            if (n_pairs > 1) fw.lu = Eigen::PartialPivLU<Eigen::MatrixXcd>(n_pairs);
-            fw.w_vec.resize(n_pairs);
-            fw.wt_vec.resize(n_pairs);
-            fw.xn_vec.resize(n_pairs);
-            return fw;
-        },
-        [&](std::size_t task_idx, FsRowWorker& fw) {
-            const int m = static_cast<int>(task_idx / static_cast<std::size_t>(n_fs));
-            const int i = static_cast<int>(task_idx % static_cast<std::size_t>(n_fs));
-            const cd* grid_m = x0_dyn_ptr + static_cast<std::size_t>(m) * mesh_pp;
-            const cd* uo = u_out.data() + static_cast<std::size_t>(i * n_pairs);
-            const std::size_t m_off = static_cast<std::size_t>(m) * nn;
-
-            for (int j = 0; j < n_fs; ++j) {
-                const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
-                const BilinStencil& st = stencils[ij];
-                const cd* g00 = grid_m + st.o00;
-                const cd* g10 = grid_m + st.o10;
-                const cd* g01 = grid_m + st.o01;
-                const cd* g11 = grid_m + st.o11;
-                for (int r = 0; r < n_pairs; ++r) {
-                    for (int c = 0; c < n_pairs; ++c) {
-                        const std::size_t rc = static_cast<std::size_t>(r * n_pairs + c);
-                        fw.x0q(r, c) = st.w00 * g00[rc] + st.w10 * g10[rc] + st.w01 * g01[rc] + st.w11 * g11[rc];
-                    }
-                }
-
-                if (has_qdep) {
-                    Eigen::Map<const RowMatXcd> ds_map(du_spin_fs_ptr + ij * pp, n_pairs, n_pairs);
-                    Eigen::Map<const RowMatXcd> dc_map(du_charge_fs_ptr + ij * pp, n_pairs, n_pairs);
-                    fw.us_q = us_loc + Eigen::MatrixXcd(ds_map);
-                    fw.uc_q = uc_loc + Eigen::MatrixXcd(dc_map);
-                }
-
-                if (n_pairs == 1) {
-                    const cd x = fw.x0q(0, 0);
-                    const cd us = fw.us_q(0, 0);
-                    const cd uc = fw.uc_q(0, 0);
-                    fw.chi_s(0, 0) = x / (cd(1.0, 0.0) - x * us);
-                    fw.chi_c(0, 0) = x / (cd(1.0, 0.0) + x * uc);
-                } else {
-                    fw.lhs.setIdentity(n_pairs, n_pairs);
-                    fw.lhs.noalias() -= fw.x0q * fw.us_q;
-                    fw.lu.compute(fw.lhs);
-                    fw.chi_s = fw.lu.solve(fw.x0q);
-
-                    fw.lhs.setIdentity(n_pairs, n_pairs);
-                    fw.lhs.noalias() += fw.x0q * fw.uc_q;
-                    fw.lu.compute(fw.lhs);
-                    fw.chi_c = fw.lu.solve(fw.x0q);
-                }
-
-                const cd* ui = u_in.data() + static_cast<std::size_t>(j * n_pairs);
-                for (int p = 0; p < n_pairs; ++p) {
-                    const cd wp = uo[p] * ui[p];
-                    fw.w_vec(p) = wp;
-                    fw.xn_vec(p) = std::conj(wp);
-                }
-                if (compute_pairing) {
-                    for (int p = 0; p < n_pairs; ++p) {
-                        fw.wt_vec(p) = std::conj(fw.w_vec(pair_transpose[p]));
-                    }
-                    fw.phi_s.noalias() = fw.us_q * fw.chi_s * fw.us_q;
-                    fw.phi_c.noalias() = fw.uc_q * fw.chi_c * fw.uc_q;
-                    g_spin_all[m_off + ij] = c_spin * (fw.w_vec.transpose() * (fw.phi_s * fw.wt_vec))(0, 0);
-                    g_charge_all[m_off + ij] = c_charge * (fw.w_vec.transpose() * (fw.phi_c * fw.wt_vec))(0, 0);
-                }
-                if (compute_normal) {
-                    fw.vn.noalias() =
-                        1.5 * (fw.us_q * (fw.chi_s - 0.5 * fw.x0q) * fw.us_q)
-                        + 0.5 * (fw.uc_q * (fw.chi_c - 0.5 * fw.x0q) * fw.uc_q);
-                    v_norm_all[m_off + ij] = (fw.xn_vec.adjoint() * (fw.vn * fw.xn_vec))(0, 0);
-                }
+    // q-independent interaction (no `du_*_fs`), `n_pairs > 1`: exact rearrangement of the RPA vertex algebra.
+    //   chi_s = (1 - X U_s)^{-1} X, so U_s chi_s U_s = U_s (1 - A_s)^{-1} A_s with A_s = X U_s, and likewise
+    //   U_c chi_c U_c = U_c (1 + A_c)^{-1} A_c with A_c = X U_c. The bilinear interpolation of X commutes with
+    //   the constant right factor, so A_s and A_c are formed once per mesh point and interpolated directly.
+    //   With a = U^T w, b = A [w_t, conj(w)] and x = (1 -/+ A)^{-1} b, per `(m, i, j)`:
+    //     pairing  w^T (U chi U) w_t                     = a^T x_0,
+    //     normal   w^T U (chi - X / 2) U conj(w)         = a^T (x_1 - b_1 / 2)   (x_n = conj(w), x_n^H = w^T).
+    //   One partially pivoted elimination per channel with two right-hand sides replaces the matrix-RHS solve
+    //   and the four `P x P` products. Every `(m, i, j)` entry is computed by the same sequence of
+    //   operations, whatever the thread count.
+    const bool use_premultiplied = !has_qdep && n_pairs > 1;
+    if (use_premultiplied) {
+        const std::size_t n_mesh = static_cast<std::size_t>(n1) * static_cast<std::size_t>(n2);
+        const std::size_t np = static_cast<std::size_t>(n_pairs);
+        std::vector<cd> a_spin_mesh(n_mesh * pp);
+        std::vector<cd> a_charge_mesh(n_mesh * pp);
+        // `U^T` row-major: `ut[c * P + p] = U[p, c]`, so `a[c] = sum_p ut[c * P + p] w[p]`
+        std::vector<cd> us_t(pp), uc_t(pp);
+        for (int p = 0; p < n_pairs; ++p) {
+            for (int c = 0; c < n_pairs; ++c) {
+                us_t[static_cast<std::size_t>(c * n_pairs + p)] = us_loc(p, c);
+                uc_t[static_cast<std::size_t>(c * n_pairs + p)] = uc_loc(p, c);
             }
         }
-    );
+
+        struct FsPremultipliedWorker {
+            std::vector<cd> a_s, a_c;  // interpolated A (P x P, row-major)
+            std::vector<cd> lhs;       // 1 -/+ A, overwritten by the elimination
+            std::vector<cd> rhs;       // (P x 2) interleaved: [w_t, conj(w)]
+            std::vector<cd> b, x;      // A rhs and its solution, (P x 2) interleaved
+            std::vector<cd> w_vec, a_vec, inv_diag;
+        };
+
+        for (int m = 0; m < n_matsubara; ++m) {
+            const cd* grid_m = x0_dyn_ptr + static_cast<std::size_t>(m) * mesh_pp;
+            flex_detail::parallel_for_workers(
+                n_mesh,
+                [&]() { return Eigen::MatrixXcd(n_pairs, n_pairs); },
+                [&](std::size_t iq, Eigen::MatrixXcd& prod) {
+                    Eigen::Map<const RowMatXcd> x_map(grid_m + iq * pp, n_pairs, n_pairs);
+                    prod.noalias() = x_map * us_loc;
+                    Eigen::Map<RowMatXcd>(a_spin_mesh.data() + iq * pp, n_pairs, n_pairs) = prod;
+                    prod.noalias() = x_map * uc_loc;
+                    Eigen::Map<RowMatXcd>(a_charge_mesh.data() + iq * pp, n_pairs, n_pairs) = prod;
+                }
+            );
+
+            const std::size_t m_off = static_cast<std::size_t>(m) * nn;
+            flex_detail::parallel_for_workers(
+                static_cast<std::size_t>(n_fs),
+                [&]() {
+                    FsPremultipliedWorker fw;
+                    fw.a_s.resize(pp);
+                    fw.a_c.resize(pp);
+                    fw.lhs.resize(pp);
+                    fw.rhs.assign(2 * np, cd(0.0, 0.0));
+                    fw.b.resize(2 * np);
+                    fw.x.resize(2 * np);
+                    fw.w_vec.resize(np);
+                    fw.a_vec.resize(np);
+                    fw.inv_diag.resize(np);
+                    return fw;
+                },
+                [&](std::size_t i_sz, FsPremultipliedWorker& fw) {
+                    using rpa_detail::cmul;
+                    const int i = static_cast<int>(i_sz);
+                    const cd* uo = u_out.data() + static_cast<std::size_t>(i * n_pairs);
+
+                    // One channel: b = A rhs, x = (1 + sign A)^{-1} b, a = U^T w; returns (a^T x_0, a^T (x_1 - b_1 / 2)).
+                    auto channel = [&](const std::vector<cd>& a_mat, double sign, const std::vector<cd>& ut) {
+                        for (int r = 0; r < n_pairs; ++r) {
+                            const cd* row = a_mat.data() + static_cast<std::size_t>(r * n_pairs);
+                            cd s0(0.0, 0.0), s1(0.0, 0.0);
+                            for (int c = 0; c < n_pairs; ++c) {
+                                s0 += cmul(row[c], fw.rhs[2 * c]);
+                                s1 += cmul(row[c], fw.rhs[2 * c + 1]);
+                            }
+                            fw.b[2 * r] = s0;
+                            fw.b[2 * r + 1] = s1;
+                            cd* lrow = fw.lhs.data() + static_cast<std::size_t>(r * n_pairs);
+                            for (int c = 0; c < n_pairs; ++c) lrow[c] = sign * row[c];
+                            lrow[r] += 1.0;
+                        }
+                        fw.x = fw.b;
+                        rpa_detail::small_solve_two_rhs(fw.lhs.data(), fw.x.data(), fw.inv_diag.data(), n_pairs);
+                        for (int c = 0; c < n_pairs; ++c) {
+                            const cd* urow = ut.data() + static_cast<std::size_t>(c * n_pairs);
+                            cd s(0.0, 0.0);
+                            for (int p = 0; p < n_pairs; ++p) s += cmul(urow[p], fw.w_vec[p]);
+                            fw.a_vec[c] = s;
+                        }
+                        cd pair(0.0, 0.0), norm(0.0, 0.0);
+                        for (int p = 0; p < n_pairs; ++p) {
+                            pair += cmul(fw.a_vec[p], fw.x[2 * p]);
+                            norm += cmul(fw.a_vec[p], fw.x[2 * p + 1] - 0.5 * fw.b[2 * p + 1]);
+                        }
+                        return std::make_pair(pair, norm);
+                    };
+
+                    for (int j = 0; j < n_fs; ++j) {
+                        const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                        const BilinStencil& st = stencils[ij];
+                        const cd* s00 = a_spin_mesh.data() + st.o00;
+                        const cd* s10 = a_spin_mesh.data() + st.o10;
+                        const cd* s01 = a_spin_mesh.data() + st.o01;
+                        const cd* s11 = a_spin_mesh.data() + st.o11;
+                        const cd* c00 = a_charge_mesh.data() + st.o00;
+                        const cd* c10 = a_charge_mesh.data() + st.o10;
+                        const cd* c01 = a_charge_mesh.data() + st.o01;
+                        const cd* c11 = a_charge_mesh.data() + st.o11;
+                        for (std::size_t rc = 0; rc < pp; ++rc) {
+                            fw.a_s[rc] = st.w00 * s00[rc] + st.w10 * s10[rc] + st.w01 * s01[rc] + st.w11 * s11[rc];
+                            fw.a_c[rc] = st.w00 * c00[rc] + st.w10 * c10[rc] + st.w01 * c01[rc] + st.w11 * c11[rc];
+                        }
+
+                        const cd* ui = u_in.data() + static_cast<std::size_t>(j * n_pairs);
+                        for (int p = 0; p < n_pairs; ++p) {
+                            const cd wp = cmul(uo[p], ui[p]);
+                            fw.w_vec[p] = wp;
+                            fw.rhs[2 * p + 1] = std::conj(wp);
+                        }
+                        if (compute_pairing) {
+                            for (int p = 0; p < n_pairs; ++p) {
+                                const int pt = pair_transpose[p];
+                                fw.rhs[2 * p] = std::conj(cmul(uo[pt], ui[pt]));
+                            }
+                        }
+
+                        const auto [pair_s, norm_s] = channel(fw.a_s, -1.0, us_t);  // 1 - A_s
+                        const auto [pair_c, norm_c] = channel(fw.a_c, 1.0, uc_t);   // 1 + A_c
+                        if (compute_pairing) {
+                            g_spin_all[m_off + ij] = c_spin * pair_s;
+                            g_charge_all[m_off + ij] = c_charge * pair_c;
+                        }
+                        if (compute_normal) {
+                            v_norm_all[m_off + ij] = 1.5 * norm_s + 0.5 * norm_c;
+                        }
+                    }
+                }
+            );
+        }
+    }
+
+    if (!use_premultiplied) {
+        struct FsRowWorker {
+            Eigen::MatrixXcd x0q;
+            Eigen::MatrixXcd us_q;
+            Eigen::MatrixXcd uc_q;
+            Eigen::MatrixXcd lhs;
+            Eigen::MatrixXcd chi_s;
+            Eigen::MatrixXcd chi_c;
+            Eigen::MatrixXcd phi_s;
+            Eigen::MatrixXcd phi_c;
+            Eigen::MatrixXcd vn;
+            Eigen::PartialPivLU<Eigen::MatrixXcd> lu;
+            Eigen::VectorXcd w_vec;
+            Eigen::VectorXcd wt_vec;
+            Eigen::VectorXcd xn_vec;
+        };
+
+        const std::size_t total_rows = static_cast<std::size_t>(n_matsubara) * static_cast<std::size_t>(n_fs);
+        flex_detail::parallel_for_workers(
+            total_rows,
+            [&]() {
+                FsRowWorker fw;
+                fw.x0q.resize(n_pairs, n_pairs);
+                fw.us_q = us_loc;
+                fw.uc_q = uc_loc;
+                fw.lhs.resize(n_pairs, n_pairs);
+                fw.chi_s.resize(n_pairs, n_pairs);
+                fw.chi_c.resize(n_pairs, n_pairs);
+                fw.phi_s.resize(n_pairs, n_pairs);
+                fw.phi_c.resize(n_pairs, n_pairs);
+                fw.vn.resize(n_pairs, n_pairs);
+                if (n_pairs > 1) fw.lu = Eigen::PartialPivLU<Eigen::MatrixXcd>(n_pairs);
+                fw.w_vec.resize(n_pairs);
+                fw.wt_vec.resize(n_pairs);
+                fw.xn_vec.resize(n_pairs);
+                return fw;
+            },
+            [&](std::size_t task_idx, FsRowWorker& fw) {
+                const int m = static_cast<int>(task_idx / static_cast<std::size_t>(n_fs));
+                const int i = static_cast<int>(task_idx % static_cast<std::size_t>(n_fs));
+                const cd* grid_m = x0_dyn_ptr + static_cast<std::size_t>(m) * mesh_pp;
+                const cd* uo = u_out.data() + static_cast<std::size_t>(i * n_pairs);
+                const std::size_t m_off = static_cast<std::size_t>(m) * nn;
+
+                for (int j = 0; j < n_fs; ++j) {
+                    const std::size_t ij = static_cast<std::size_t>(i * n_fs + j);
+                    const BilinStencil& st = stencils[ij];
+                    const cd* g00 = grid_m + st.o00;
+                    const cd* g10 = grid_m + st.o10;
+                    const cd* g01 = grid_m + st.o01;
+                    const cd* g11 = grid_m + st.o11;
+                    for (int r = 0; r < n_pairs; ++r) {
+                        for (int c = 0; c < n_pairs; ++c) {
+                            const std::size_t rc = static_cast<std::size_t>(r * n_pairs + c);
+                            fw.x0q(r, c) = st.w00 * g00[rc] + st.w10 * g10[rc] + st.w01 * g01[rc] + st.w11 * g11[rc];
+                        }
+                    }
+
+                    if (has_qdep) {
+                        Eigen::Map<const RowMatXcd> ds_map(du_spin_fs_ptr + ij * pp, n_pairs, n_pairs);
+                        Eigen::Map<const RowMatXcd> dc_map(du_charge_fs_ptr + ij * pp, n_pairs, n_pairs);
+                        fw.us_q = us_loc + Eigen::MatrixXcd(ds_map);
+                        fw.uc_q = uc_loc + Eigen::MatrixXcd(dc_map);
+                    }
+
+                    if (n_pairs == 1) {
+                        const cd x = fw.x0q(0, 0);
+                        const cd us = fw.us_q(0, 0);
+                        const cd uc = fw.uc_q(0, 0);
+                        fw.chi_s(0, 0) = x / (cd(1.0, 0.0) - x * us);
+                        fw.chi_c(0, 0) = x / (cd(1.0, 0.0) + x * uc);
+                    } else {
+                        fw.lhs.setIdentity(n_pairs, n_pairs);
+                        fw.lhs.noalias() -= fw.x0q * fw.us_q;
+                        fw.lu.compute(fw.lhs);
+                        fw.chi_s = fw.lu.solve(fw.x0q);
+
+                        fw.lhs.setIdentity(n_pairs, n_pairs);
+                        fw.lhs.noalias() += fw.x0q * fw.uc_q;
+                        fw.lu.compute(fw.lhs);
+                        fw.chi_c = fw.lu.solve(fw.x0q);
+                    }
+
+                    const cd* ui = u_in.data() + static_cast<std::size_t>(j * n_pairs);
+                    for (int p = 0; p < n_pairs; ++p) {
+                        const cd wp = uo[p] * ui[p];
+                        fw.w_vec(p) = wp;
+                        fw.xn_vec(p) = std::conj(wp);
+                    }
+                    if (compute_pairing) {
+                        for (int p = 0; p < n_pairs; ++p) {
+                            fw.wt_vec(p) = std::conj(fw.w_vec(pair_transpose[p]));
+                        }
+                        fw.phi_s.noalias() = fw.us_q * fw.chi_s * fw.us_q;
+                        fw.phi_c.noalias() = fw.uc_q * fw.chi_c * fw.uc_q;
+                        g_spin_all[m_off + ij] = c_spin * (fw.w_vec.transpose() * (fw.phi_s * fw.wt_vec))(0, 0);
+                        g_charge_all[m_off + ij] = c_charge * (fw.w_vec.transpose() * (fw.phi_c * fw.wt_vec))(0, 0);
+                    }
+                    if (compute_normal) {
+                        fw.vn.noalias() =
+                            1.5 * (fw.us_q * (fw.chi_s - 0.5 * fw.x0q) * fw.us_q)
+                            + 0.5 * (fw.uc_q * (fw.chi_c - 0.5 * fw.x0q) * fw.uc_q);
+                        v_norm_all[m_off + ij] = (fw.xn_vec.adjoint() * (fw.vn * fw.xn_vec))(0, 0);
+                    }
+                }
+            }
+        );
+    }
 
     if (compute_pairing) {
         flex_detail::parallel_for_workers(
