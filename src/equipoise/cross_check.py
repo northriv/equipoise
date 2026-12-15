@@ -1178,8 +1178,8 @@ def _suite_finite_t_four_way(seed: int) -> CrossCheckItem:
     disc = worst(rep.max_energy_discrepancy_meV, float(rep.max_chi_zz_discrepancy_emu_mol or 0.0))
     tol = 5.0e-3
     # METTS (Markov sampling of minimally entangled typical states) on the same chain, in units of its
-    # block-jackknife standard error (16 blocks of 12 samples).
-    metts_r = run_metts_thermodynamics(sp_xx, (6.0, 20.0, 60.0), chi_max=16, n_samples=192, n_jackknife_blocks=16, seed=seed)
+    # block-jackknife standard error (16 blocks of 48 samples so 5 * se < 0.10 * signal on chi_zz).
+    metts_r = run_metts_thermodynamics(sp_xx, (6.0, 20.0, 60.0), chi_max=16, n_samples=768, n_jackknife_blocks=16, seed=seed)
     # Per-solver components against the reference solver (`exact_full`, full-2^L Lehmann Gibbs in `ftlm`).
     ref_run = rep.runs.get(str(rep.reference_solver), {})
     u_scale = float(np.max(np.abs(ref_run["u_meV"]))) if ref_run.get("u_meV") is not None else None
@@ -3244,6 +3244,1044 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
+    """
+    24th canonical cross-verification suite covering all remaining correlated-electron modules:
+      - `fluctuation_filon` & `fluctuation_dynamic`: graded-panel LGL-Filon quadrature vs exact band sum
+        on a non-periodic 2-orbital model;
+      - `fluctuation_eliashberg` & `fluctuation_instability`: static-vertex log identity, Allen-Dynes (1975)
+        strong-coupling Einstein asymptote, and instability-root verification against direct band-sum Eliashberg;
+      - `fluctuation_flex_gap` & `fluctuation_flex_hf`: attractive-Hubbard bare pair bubble & HF dn/dh vs RPA;
+      - `fluctuation_nmr`: free-electron U=0 Korringa relation & Moriya form-factor rate parity;
+      - `impurity`: SingleImpurityAndersonChain U=0 exact quadratic free-fermion & interacting FermionGraphModel ED.
+    """
+    from . import abinitio as ab
+    from . import fluctuation_dynamic as fd
+    from . import fluctuation_eliashberg as fe
+    from . import fluctuation_flex_gap as fg
+    from . import fluctuation_flex_hf as fh
+    from . import fluctuation_instability as fi
+    from . import fluctuation_nmr as fn
+    from . import fluctuation_pairing as fp
+    from . import impurity as imp_mod
+    from . import lattice_graph as lg
+    from . import resonance as res_mod
+
+    t0 = time.perf_counter()
+
+    def _two_orb_wtb(field: np.ndarray | None = None) -> ab.WannierTightBinding:
+        on = np.array([[0.2, 0.15], [0.15, -0.3]], dtype=np.complex128)
+        if field is not None:
+            on = on + field
+        hx = np.array([[-1.0, 0.1], [0.1, -0.6]], dtype=np.complex128)
+        hy = np.array([[-0.8, -0.1], [-0.1, -0.5]], dtype=np.complex128)
+        blocks = {(0, 0, 0): on, (1, 0, 0): hx, (-1, 0, 0): hx.T, (0, 1, 0): hy, (0, -1, 0): hy.T}
+        keys = sorted(blocks)
+        return ab.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array(keys, dtype=np.int64),
+            ndegen=np.ones(len(keys), dtype=np.int64),
+            h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128),
+            orbital_site_indices=[0, 0],
+            orbital_labels=["a", "b"],
+        )
+
+    # 1. Graded-panel Filon vs exact direct band sum on non-periodic 2-orbital site
+    wtb2o = _two_orb_wtb()
+    ns2o = fp.normal_state(wtb2o, nk=6, kT=0.04, density=1.55)
+    pb2o = fp.same_site_pairs(ns2o.orbital_site_indices)
+    d_fil = fd.matsubara_bare_susceptibility(ns2o, pb2o, n_matsubara=12, method="filon", filon_tol=1.0e-10)
+    d_dir = fd.matsubara_bare_susceptibility(ns2o, pb2o, n_matsubara=12, method="direct")
+    filon_scale = float(worst(1.0e-12, np.abs(d_dir.x0)))
+    filon_err = float(worst(np.abs(d_fil.x0 - d_dir.x0)))
+
+    # 2. Eliashberg static-vertex log identity & Allen-Dynes (1975) strong-coupling Einstein asymptote
+    rng_el = np.random.default_rng(int(seed) + 1)
+    n_fs_el, n_mat_el = 8, 12
+    w_el = rng_el.uniform(0.5, 1.5, n_fs_el)
+    g_el = rng_el.standard_normal((n_fs_el, n_fs_el))
+    g_el = 0.5 * (g_el + g_el.T)
+    ref_stat = float(np.sort(np.linalg.eigvalsh(-np.sqrt(w_el)[:, None] * g_el * np.sqrt(w_el)[None, :]))[-1])
+    stat_expect = fe.static_log_factor(n_mat_el) * ref_stat
+    sol_stat, _ = fe.solve_linearized_eliashberg(
+        w_el, np.broadcast_to(g_el, (2 * n_mat_el, n_fs_el, n_fs_el)), kT=0.05, n_matsubara=n_mat_el, n_eig=1, method="dense"
+    )
+    stat_log_err = abs(float(sol_stat.eigenvalues[0]) - stat_expect)
+
+    # Allen & Dynes, PRB 12, 905 (1975): T_c / Omega_E -> 0.1827 sqrt(lambda) as lambda -> infinity
+    lam_ad = 800.0
+    kt_ad = 0.1827 * math.sqrt(lam_ad)
+    n_ad = 64
+    om_ad = 2.0 * math.pi * kt_ad * np.arange(2 * n_ad, dtype=np.float64)
+    k_ad = lam_ad / (1.0 + om_ad * om_ad)
+    sol_ad, _ = fe.solve_linearized_eliashberg(
+        [1.0], -k_ad[:, None, None], normal_kernel=k_ad[:, None, None], kT=kt_ad, n_matsubara=n_ad, n_eig=1, method="dense"
+    )
+    ad_err = abs(float(sol_ad.eigenvalues[0]) - 1.0)
+
+    # 3. Fixed-cutoff pairing-instability root verified against direct band-sum Eliashberg
+    wtb1 = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2)
+    kern_inst = fp.hubbard_kernel([0], 1.65)
+    om_cut_inst = 12.0
+    lam_hi_i = float(fe.run_linearized_eliashberg(
+        fp.normal_state(wtb1, nk=12, kT=0.18, density=0.86), kern_inst,
+        n_matsubara=fi.matsubara_count_for_cutoff(0.18, om_cut_inst, n_min=12), nk_fs=12,
+        dynamic_method="filon", solve_comparison_variants=False,
+    )["eigenvalues"][0])
+    lam_lo_i = float(fe.run_linearized_eliashberg(
+        fp.normal_state(wtb1, nk=12, kT=0.06, density=0.86), kern_inst,
+        n_matsubara=fi.matsubara_count_for_cutoff(0.06, om_cut_inst, n_min=12), nk_fs=12,
+        dynamic_method="filon", solve_comparison_variants=False,
+    )["eigenvalues"][0])
+    target_lam = 0.5 * (lam_hi_i + lam_lo_i)
+    inst = fi.find_pairing_instability_temperature(
+        wtb1,
+        kern_inst,
+        kT_min=0.06,
+        kT_max=0.18,
+        density=0.86,
+        solver="eliashberg",
+        nk=12,
+        nk_fs=12,
+        target_eigenvalue=target_lam,
+        omega_cutoff=om_cut_inst,
+        n_freq_min=12,
+        n_coarse_steps=4,
+        kt_rel_tol=5.0e-3,
+        lambda_abs_tol=1.0e-3,
+        dynamic_method="filon",
+        seed=seed,
+    )
+    kt_star = float(inst.approximation_instability_kT)
+    ns_inst = fp.normal_state(wtb1, nk=12, kT=kt_star, density=0.86)
+    n_f_inst = fi.matsubara_count_for_cutoff(kt_star, float(inst.omega_cutoff_target), n_min=12, n_max=512)
+    el_dir = fe.run_linearized_eliashberg(
+        ns_inst, kern_inst, n_matsubara=n_f_inst, nk_fs=12, dynamic_method="direct", solve_comparison_variants=False
+    )
+    inst_dir_err = abs(float(el_dir["eigenvalues"][0]) - target_lam)
+
+    # 4. FLEX gap equation bare attractive-Hubbard limit vs exact band particle-particle pair bubble
+    wtb_bi = fp.layered_stack_wannier(n_layers=2, t=1.0, t_prime=-0.2, t_perp=0.8)
+    kt_pp = 0.30
+    ns_pp = fp.normal_state(wtb_bi, nk=8, kT=kt_pp, density=1.7)
+    n1_pp, n2_pp = ns_pp.nk
+    i1_pp, i2_pp = (-np.arange(n1_pp)) % n1_pp, (-np.arange(n2_pp)) % n2_pp
+    v_pp, e_pp = ns_pp.evecs, ns_pp.xi
+    vm_pp, em_pp = v_pp[i1_pp][:, i2_pp], e_pp[i1_pp][:, i2_pp]
+    x_pp, y_pp = e_pp[..., :, None], em_pp[..., None, :]
+    lind_pp = (1.0 - fp._fermi(x_pp / kt_pp) - fp._fermi(y_pp / kt_pp)) / (x_pp + y_pp)
+    pi_pp = np.einsum("ijan,ijcn,ijam,ijcm,ijnm->ac", v_pp, np.conj(v_pp), vm_pp, np.conj(vm_pp), lind_pp) / (n1_pp * n2_pp)
+    exact_pp = float(np.sort(np.linalg.eigvals(pi_pp).real)[-1])
+    kern_pp = fp.hubbard_kernel(ns_pp.orbital_site_indices, -1.0)
+    ref_pp = fg.noninteracting_reference(wtb_bi, kern_pp, kT=kt_pp, density=1.7, nk=8, n_freq=64)
+    sol_pp = fg.solve_flex_gap(ref_pp, vertex="bare", n_eig=1, max_iter=20, use_cpp=False)
+    pp_err = abs(float(sol_pp.eigenvalues[0]) - exact_pp)
+
+    # 5. FLEX+HF finite-difference dn/dh vs constrained static charge RPA
+    kern_hf = fp.kanamori_kernel([0, 0], 0.9, 0.2)
+    pb_hf = kern_hf.pairs
+    f_hf, s_hf = np.asarray(pb_hf.first), np.asarray(pb_hf.second)
+    kw_hf = dict(kT=0.25, density=1.6, nk=6, n_freq=32, mode="full", dynamic=False, hf_tol=1.0e-11, hf_max_iter=300, use_cpp=False)
+    base_hf = fh.run_flex_hartree_fock(wtb2o, kern_hf, **kw_hf)
+    x0_hf = base_hf.flex.x0[0][0, 0]
+    chi_c_hf = np.linalg.solve(np.eye(pb_hf.size) + x0_hf @ kern_hf.u_charge, x0_hf)
+    one_hf = np.array([1.0 if f_hf[p] == s_hf[p] else 0.0 for p in range(pb_hf.size)])
+    fld_hf = np.array([[0.3, 0.2], [0.2, -0.7]], dtype=np.complex128)
+    step_hf = 1.0e-4
+    dm_p = fh.run_flex_hartree_fock(_two_orb_wtb(step_hf * fld_hf), kern_hf, **kw_hf).density_matrix
+    dm_m = fh.run_flex_hartree_fock(_two_orb_wtb(-step_hf * fld_hf), kern_hf, **kw_hf).density_matrix
+    dn_hf = ((dm_p - dm_m) / (2.0 * step_hf))[s_hf, f_hf]
+    h_hf = fld_hf[s_hf, f_hf]
+    lam_hf = -(one_hf @ chi_c_hf @ h_hf) / (one_hf @ chi_c_hf @ one_hf)
+    exp_hf = -chi_c_hf @ (h_hf + lam_hf * one_hf)
+    hf_scale = float(worst(1.0e-6, np.abs(exp_hf)))
+    hf_err = float(worst(np.abs(dn_hf - exp_hf)))
+
+    # 6. Fluctuation NMR U=0 Korringa relation & Moriya form-factor rate parity
+    ns_nmr = fp.normal_state(
+        fp.layered_stack_wannier(n_layers=1, t=1.0, t_perp=0.0),
+        nk=64,
+        kT=0.05,
+        density=0.6,
+        energy_unit="t",
+    )
+    site_nmr = fn.NuclearSite("X", 10.0, [(0, (0, 0), 5.0)])
+    out_kor = fn.nmr_observables(ns_nmr, fp.hubbard_kernel([0], 0.0), [site_nmr], energy_unit_eV=0.4)
+    kor_err = abs(float(out_kor["nuclei"][0]["korringa_ratio"]) - 1.0)
+
+    ns_mor = fp.normal_state(wtb1, nk=16, kT=0.08, density=0.80)
+    kern_mor = fp.hubbard_kernel([0], 1.2)
+    unit_mev = 250.0
+    y_mor = fn.rpa_spin_spectral_slope(ns_mor, kern_mor)["y_spin"][:, :, 0, 0].real.reshape(-1) / (unit_mev ** 2)
+    i_m, j_m = np.meshgrid(np.arange(16), np.arange(16), indexing="ij")
+    q_m = 2.0 * math.pi * np.stack([i_m.reshape(-1), j_m.reshape(-1)], axis=1) / 16.0
+    s_tot_m = 3.0 * 4.0 * (ns_mor.kT * unit_mev) * y_mor
+    bonds_m = [((0.0, 0.0), 2.0), ((1.0, 0.0), 2.0)]
+    ref_mor = float(res_mod.moriya_t1_form_factor_rate(q_m, s_tot_m, bonds_m, gamma_MHz_per_T=10.0)["nmr_inv_t1_s_inv"])
+    site_mor = fn.NuclearSite("X", 10.0, [(0, (0, 0), 2.0), (0, (1, 0), 2.0)])
+    out_mor = fn.nmr_observables(ns_mor, kern_mor, [site_mor], energy_unit_eV=0.25, check_broadening=False)
+    mor_err = abs(float(out_mor["nuclei"][0]["inv_T1_s_inv"]) - ref_mor)
+
+    # 7. SingleImpurityAndersonChain: U=0 exact 1-body free-fermion & interacting FermionGraphModel ED
+    siam_0 = imp_mod.SingleImpurityAndersonChain(
+        n_sites=6, bc="open", t=1.0, V_hyb=0.65, U=0.0, eps_f=-0.35, n_up=3, n_down=3
+    )
+    ed_s0 = siam_0.exact_sector_ed(compute_gap=False)
+    h1_s0 = np.zeros((6, 6), dtype=np.float64)
+    h1_s0[0, 0] = -0.35
+    h1_s0[0, 1] = h1_s0[1, 0] = -0.65
+    for idx_b in range(1, 5):
+        h1_s0[idx_b, idx_b + 1] = h1_s0[idx_b + 1, idx_b] = -1.0
+    ev_s0, vec_s0 = np.linalg.eigh(h1_s0)
+    e0_ff = 2.0 * float(np.sum(ev_s0[:3]))
+    nf_up = float(np.sum(vec_s0[0, :3] ** 2))
+    s2_ff = 1.5 * nf_up * (1.0 - nf_up)
+    imp_u0_err = worst(abs(float(ed_s0["energy"]) - e0_ff), abs(float(ed_s0["impurity_s2"]) - s2_ff))
+
+    siam_int = imp_mod.SingleImpurityAndersonChain(
+        n_sites=4, bc="open", t=1.0, V_hyb=0.55, U=4.2, eps_f=-2.1, n_up=2, n_down=2
+    )
+    ed_si = siam_int.exact_sector_ed(compute_gap=False)
+    fg_si = lg.FermionGraphModel(
+        4,
+        [(0, 1, 0.55), (1, 2, 1.0), (2, 3, 1.0)],
+        U=[4.2, 0.0, 0.0, 0.0],
+        onsite_potentials=[-2.1, 0.0, 0.0, 0.0],
+        n_up=2,
+        n_down=2,
+    ).exact_sector_ed(compute_gap=False)
+    imp_int_err = abs(float(ed_si["energy"]) - float(fg_si["energy"]))
+
+    checks = (
+        CheckRecord("filon_vs_direct_band_sum_nonperiodic", filon_err, 1.0e-8 * filon_scale, "independent_implementation",
+                    filon_scale, subject=("fluctuation_filon", "fluctuation_dynamic"), against=("fluctuation_dynamic",),
+                    reference="exact band-pair Matsubara Lindhard sum (method='direct')", exact_reference="free_fermion"),
+        CheckRecord("eliashberg_static_vertex_log_identity", stat_log_err, 1.0e-10 * abs(stat_expect), "analytic",
+                    abs(stat_expect), subject=("fluctuation_eliashberg",),
+                    reference="lambda_dyn(Gamma_0, Z=1) = lambda_static * sum_{n<N} 2/(2n+1)"),
+        CheckRecord("eliashberg_allen_dynes_1975_einstein", ad_err, 5.0e-3, "literature", 1.0,
+                    subject=("fluctuation_eliashberg",),
+                    reference="Allen & Dynes, PRB 12, 905 (1975): strong-coupling Einstein T_c = 0.1827 Omega_E sqrt(lambda)"),
+        CheckRecord("instability_root_vs_direct_eliashberg", inst_dir_err, 5.0e-3 * target_lam, "independent_implementation",
+                    target_lam, subject=("fluctuation_instability", "fluctuation_eliashberg"), against=("fluctuation_dynamic",),
+                    reference="direct band-sum linearized Eliashberg at kT_inst", exact_reference="free_fermion"),
+        CheckRecord("flex_gap_bare_vs_exact_pair_bubble", pp_err, 1.0e-5 * abs(exact_pp), "analytic", abs(exact_pp),
+                    subject=("fluctuation_flex_gap",), reference="exact band particle-particle pair bubble Pi_pp(q=0)"),
+        CheckRecord("flex_hf_dn_dh_vs_constrained_rpa", hf_err, 1.0e-3 * hf_scale, "independent_implementation", hf_scale,
+                    subject=("fluctuation_flex_hf",), against=("fluctuation_pairing",),
+                    reference="particle-conserving static charge RPA -(1 + X0 U^c)^{-1} X0"),
+        CheckRecord("fluctuation_nmr_u0_korringa_relation", kor_err, 3.0e-2, "analytic", 1.0,
+                    subject=("fluctuation_nmr",), reference="free-electron Korringa product T1 T K_s^2 = S_K"),
+        CheckRecord("fluctuation_nmr_vs_moriya_form_factor", mor_err, 1.0e-4 * abs(ref_mor), "independent_implementation",
+                    abs(ref_mor), subject=("fluctuation_nmr",), against=("resonance",),
+                    reference="moriya_t1_form_factor_rate q-space sum"),
+        CheckRecord("impurity_siam_u0_vs_free_fermion", imp_u0_err, 1.0e-10 * abs(e0_ff), "analytic", abs(e0_ff),
+                    subject=("impurity",), reference="exact 6-site quadratic Slater determinant E0 and Wick <S_f^2>"),
+        CheckRecord("impurity_siam_interacting_vs_fermion_graph_ed", imp_int_err, 1.0e-8 * abs(float(fg_si["energy"])),
+                    "independent_implementation", abs(float(fg_si["energy"])), subject=("impurity",),
+                    against=("lattice_graph",), reference="FermionGraphModel canonical sector ED", exact_reference="ED"),
+    )
+    disc = worst(filon_err / filon_scale, ad_err, inst_dir_err / target_lam, pp_err / abs(exact_pp), hf_err / hf_scale, kor_err, imp_int_err)
+    tol = 3.0e-2
+    return CrossCheckItem(
+        suite="dynamic_fluctuations_flex_and_nmr",
+        title="Filon Quadrature, Eliashberg/Allen-Dynes, Instability Root, FLEX Gap/HF, Korringa NMR & SIAM",
+        methods_compared=("LGL_Filon", "Direct_Band_Sum", "Eliashberg_Instability", "FLEX_Gap_HF", "Korringa_Moriya_NMR", "SIAM_ED"),
+        metric_name="max relative discrepancy across Filon, Allen-Dynes, instability, FLEX gap/HF, Korringa NMR & SIAM",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "filon_rel_err": filon_err / filon_scale,
+            "eliashberg_static_log_err": stat_log_err,
+            "allen_dynes_err": ad_err,
+            "instability_direct_err": inst_dir_err,
+            "flex_gap_pp_err": pp_err,
+            "flex_hf_rpa_rel_err": hf_err / hf_scale,
+            "korringa_err": kor_err,
+            "moriya_rel_err": mor_err / abs(ref_mor),
+            "impurity_u0_err": imp_u0_err,
+            "impurity_int_err": imp_int_err,
+        },
+    )
+
+
+def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
+    """
+    25th canonical cross-verification suite covering solid-state defect spin decoherence, ODMR,
+    stress couplings, ruby Cr3+ pairs, and Tanabe-Sugano (1954) d^3 literature secular matrices:
+      `cce`, `p1_bath`, `open_system`, `pulsed_odmr`, `odmr_uncertainty`, `nv_stress`, `spin_stress`, `ruby_pair`, `single_ion`.
+    """
+    from . import abinitio as ab
+    from . import cce as cce_mod
+    from . import nv_stress as nvs
+    from . import odmr_uncertainty as odmr_u
+    from . import open_system as osys
+    from . import p1_bath as pb_mod
+    from . import pulsed_odmr as podmr
+    from . import resonance as res_mod
+    from . import ruby_pair as rpair
+    from . import single_ion as sion
+    from . import spin_stress as sstress
+
+    _ = seed
+    t0 = time.perf_counter()
+
+    # 1. CCE-2 on 2 interacting 13C spins vs independent 8x8 coupled central-qubit + nuclear-bath Hahn echo
+    lat_c = np.diag([40.0, 40.0, 40.0])
+    pts_c = [(0.0, 0.0, 2.0), (0.0, 0.0, 3.35)]
+    sites_c = [ab.CrystalSite(i, f"C{i}", "C", tuple(np.array(p) / 40.0), p) for i, p in enumerate(pts_c)]
+    b_z_c = 0.50
+    sp_cce = cce_mod.CCESpec(
+        structure_or_cif=ab.CrystalStructure(lat_c, sites_c),
+        center_cart_A=(0.0, 0.0, 0.0),
+        bath_radius_A=8.0,
+        pair_cutoff_A=8.0,
+        order=2,
+        qubit_ms=(0.0, -1.0),
+        g_electron=2.0028,
+        quantization_axis=(0.0, 0.0, 1.0),
+        b_ext_T=(0.0, 0.0, b_z_c),
+        abundance_overrides={"13C": 1.0, "C": 1.0},
+    )
+    t_cce = np.linspace(0.0, 3.0, 9)
+    r_cce = cce_mod.evaluate_cce_realization(sp_cce, t_cce, realization_seed=1, use_cpp=True)
+    gam_13c = res_mod.NUCLEAR_ISOTOPES["13C"].gamma_MHz_per_T
+    sx2 = 0.5 * np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+    sy2 = 0.5 * np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+    sz2 = 0.5 * np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+    id2 = np.eye(2, dtype=np.complex128)
+
+    def _op3(mats: Sequence[np.ndarray]) -> np.ndarray:
+        return np.kron(np.kron(mats[0], mats[1]), mats[2])
+
+    ms_full = _op3([np.diag([0.0, -1.0]).astype(np.complex128), id2, id2])
+    i_ops3 = [[_op3([id2] + [s if k == n else id2 for k in range(2)]) for s in (sx2, sy2, sz2)] for n in range(2)]
+    mu0_4pi, mu_b_si, h_si = 1.0e-7, 9.2740100783e-24, 6.62607015e-34
+    h_8d = np.zeros((8, 8), dtype=np.complex128)
+    for n_c in range(2):
+        r_m = pts_c[n_c][2] * 1.0e-10
+        a_zz = (mu0_4pi * 2.0028 * mu_b_si * (gam_13c * 1.0e6) / (r_m ** 3)) * 2.0
+        h_8d += a_zz * (ms_full @ i_ops3[n_c][2]) - (gam_13c * 1.0e6 * b_z_c) * i_ops3[n_c][2]
+    r12_m = abs(pts_c[1][2] - pts_c[0][2]) * 1.0e-10
+    d12_hz = mu0_4pi * h_si * ((gam_13c * 1.0e6) ** 2) / (r12_m ** 3)
+    h_8d += d12_hz * (i_ops3[0][0] @ i_ops3[1][0] + i_ops3[0][1] @ i_ops3[1][1] - 2.0 * (i_ops3[0][2] @ i_ops3[1][2]))
+    rho_coh = np.kron(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.complex128), np.eye(4, dtype=np.complex128) / 4.0)
+    pi_x3 = _op3([np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), id2, id2])
+    sig_rd3 = _op3([np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128), id2, id2])
+    ev_8, vec_8 = np.linalg.eigh(h_8d)
+    l_8d = np.empty(t_cce.size, dtype=np.complex128)
+    for it_c, tm_c in enumerate(t_cce):
+        u_t = (vec_8 * np.exp(-1.0j * math.pi * ev_8 * (tm_c * 1.0e-3))) @ vec_8.conj().T
+        u_ec = pi_x3 @ u_t @ pi_x3 @ u_t
+        l_8d[it_c] = np.conj(np.trace(sig_rd3 @ (u_ec @ rho_coh @ u_ec.conj().T)))
+    cce_err = float(worst(np.abs(r_cce["coherence_cce2"] - l_8d)))
+    cce1_neg_ctrl = float(worst(np.abs(r_cce["coherence_cce1"] - l_8d)))
+
+    # 2. P1 electron spin bath: quartile half-width vs analytical Kittel-Abrahams HWHM
+    p1_res = pb_mod.simulate_nv_p1_static_spectrum(
+        1.0, (0.0, 0.0, 0.3), exact_pair_radius_nm=0.0, min_distance_nm=0.0, intrinsic_fwhm_MHz=0.01
+    )
+    i_pk = int(np.argmax(p1_res["bare_transitions"]["weight"]))
+    x_k, k_k = p1_res["shift_kernels"][i_pk]
+    cdf_k = np.cumsum(k_k) / np.sum(k_k)
+    hwhm_meas = 0.5 * float(np.interp(0.75, cdf_k, x_k) - np.interp(0.25, cdf_k, x_k))
+    ka_exact = float(pb_mod.kittel_abrahams_hwhm_MHz(1.0))
+    p1_err = abs(hwhm_meas - ka_exact)
+
+    # 3. Open-system GKSL Lindblad dark Gibbs equilibrium & Jamison-Imbusch RateEquationEngine closed form
+    cyc_nv = osys.OpticalCycleModel.nv_minus_preset(host_nitrogen="14N", temperature_K=0.30)
+    b_dk = (0.010, -0.007, 0.030)
+    st_dk = cyc_nv.solve_cw_steady_state(b_ext_T=b_dk, laser_rate_per_us=0.0, mw_rabi_MHz=0.0, temperature_K=0.30)
+    w_dk = np.linalg.eigvalsh(res_mod.ODMRProbe.from_optical_cycle(cyc_nv).system.hamiltonian_MHz(b_ext_T=b_dk))
+    boltz_dk = np.exp(-osys.MHZ_TO_K * (w_dk - w_dk[0]) / 0.30)
+    boltz_dk /= np.sum(boltz_dk)
+    osys_gibbs_err = float(worst(np.abs(np.asarray(st_dk["ground_eigen_populations"]) - boltz_dk)))
+
+    eng_ji = osys.RateEquationEngine(
+        osys.build_jamison_imbusch_ruby_spec(include_2Abar_channel=False, detailed_balance_convention="ji_single_level")
+    )
+    prm_ji = {"f12": 110.0, "f13": 240.0, "D2": 82.0, "D3": 48.0, "g2": 95.0, "g3": 65.0, "f14": 500.0, "D4": 150.0, "g4": 300.0}
+    t_ji = 40.0
+    res_ji = eng_ji.solve_steady_state([t_ji], prm_ji, audit_sensitivity=False, audit_conventions=False)
+    f12_r = 110.0 / (1.0 - math.exp(-82.0 / t_ji))
+    f13_r = 240.0 / (1.0 - math.exp(-48.0 / t_ji))
+    f14_r = 500.0 / (1.0 - math.exp(-150.0 / t_ji))
+    a_ji = np.array([
+        [-(300.0 + f12_r + f13_r + f14_r), f12_r * 95.0 * math.exp(-82.0 / t_ji), f13_r * 65.0 * math.exp(-48.0 / t_ji), f14_r * 300.0 * math.exp(-150.0 / t_ji)],
+        [f12_r, -(770.0 + f12_r * 95.0 * math.exp(-82.0 / t_ji)), 0.0, 0.0],
+        [f13_r, 0.0, -(900.0 + f13_r * 65.0 * math.exp(-48.0 / t_ji)), 0.0],
+        [f14_r, 0.0, 0.0, -(2.0e4 + f14_r * 300.0 * math.exp(-150.0 / t_ji))],
+    ], dtype=np.float64)
+    n_ji = np.linalg.solve(a_ji, np.array([-1.0, 0.0, 0.0, 0.0]))
+    ref_n1r = float((n_ji[1] * 770.0) / (n_ji[0] * 300.0))
+    osys_ji_err = abs(float(res_ji["observables"]["N1/R"][0]) - ref_n1r)
+
+    # 4. Pulsed ODMR detuned Rabi oscillation vs exact analytical formula
+    cyc_rabi, b_rabi = podmr.build_isolated_spin_cycle(spin=0.5, larmor_MHz=2000.0, g_factor=2.0)
+    t_rabi = np.linspace(0.0, 0.50, 17)
+    om_r, det_r = 5.0, 3.0
+    pr_rabi = podmr.build_rabi_protocol(t_rabi, mw_freq_MHz=2000.0 - det_r, mw_rabi_MHz=om_r, optical_readout=False)
+    rho_dn = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)
+    out_rabi = podmr.run_pulsed_protocol(cyc_rabi, pr_rabi, b_ext_T=b_rabi, initial_rho=rho_dn)
+    om_eff = math.hypot(om_r, det_r)
+    rabi_exact = ((om_r / om_eff) ** 2) * (np.sin(math.pi * om_eff * t_rabi) ** 2)
+    rabi_err = float(worst(np.abs(out_rabi["ground_spin_populations"][:, 0] - rabi_exact)))
+
+    # 5. ODMR parameter uncertainty Jacobian vs independent CW ODMR central finite difference
+    base_nv = osys.OpticalCycleModel.nv_minus_preset(host_nitrogen=None)
+    f_odmr = np.linspace(2815.0, 2925.0, 41)
+    u_odmr = odmr_u.evaluate_odmr_parameter_uncertainty(
+        base_nv,
+        distributions={"isc_upper_ms1_per_us": {"kind": "gaussian", "mean": 80.0, "sigma": 0.0}},
+        freqs_MHz=f_odmr,
+        laser_rate_per_us=1.5,
+        mw_rabi_MHz=2.0,
+    )
+    h_fd = 1.0e-3
+    cp_od = float(np.max(np.abs(res_mod.ODMRProbe.from_optical_cycle(
+        odmr_u.apply_optical_cycle_parameter_overrides(base_nv, {"isc_upper_ms1_per_us": 80.0 + h_fd})
+    ).cw_spectrum(f_odmr, laser_rate_per_us=1.5, mw_rabi_MHz=2.0)["contrast"])))
+    cm_od = float(np.max(np.abs(res_mod.ODMRProbe.from_optical_cycle(
+        odmr_u.apply_optical_cycle_parameter_overrides(base_nv, {"isc_upper_ms1_per_us": 80.0 - h_fd})
+    ).cw_spectrum(f_odmr, laser_rate_per_us=1.5, mw_rabi_MHz=2.0)["contrast"])))
+    fd_od = (cp_od - cm_od) / (2.0 * h_fd)
+    rep_fd_od = float(u_odmr["sensitivity_analysis"]["parameters"]["isc_upper_ms1_per_us"]["d_contrast_d_param"])
+    odmr_u_err = abs(rep_fd_od - fd_od)
+
+    # 6. NV stress & general spin_stress vs direct 3x3 stress Hamiltonian ED + hydrostatic shift
+    sig_uni = nvs.uniaxial_stress_GPa(4.0, (0.0, 0.0, 1.0))
+    zfs_nv = nvs.stressed_nv_zfs(sig_uni, nv_orientation=0)
+    zfs_gen = sstress.stressed_ground_zfs(
+        spin=1.0, zfs_D_GHz=2.87, zfs_E_GHz=0.0, stress_GPa=sig_uni, spin_stress=sstress.nv_defect_in_diamond(), orientation=0
+    )
+    assert zfs_gen is not None
+    sm1 = sion.spin_matrices(1.0)
+    s1_ops = [sm1["Sx"], sm1["Sy"], sm1["Sz"]]
+    h_str = 2870.0 * (s1_ops[2] @ s1_ops[2] - (2.0 / 3.0) * np.eye(3)) + nvs.nv_stress_hamiltonian_MHz(sig_uni, s1_ops, nv_orientation=0)
+    ev_str = np.linalg.eigvalsh(h_str)
+    lines_ed = np.sort(np.array([ev_str[1] - ev_str[0], ev_str[2] - ev_str[0]], dtype=np.float64))
+    lines_nv = np.sort(np.array([1000.0 * (zfs_nv.D_GHz - zfs_nv.E_GHz), 1000.0 * (zfs_nv.D_GHz + zfs_nv.E_GHz)], dtype=np.float64))
+    lines_gen = np.sort(np.array([1000.0 * (zfs_gen.D_GHz - zfs_gen.E_GHz), 1000.0 * (zfs_gen.D_GHz + zfs_gen.E_GHz)], dtype=np.float64))
+    stress_err = worst(float(worst(np.abs(lines_nv - lines_ed))), float(worst(np.abs(lines_gen - lines_ed))))
+    stress_scale = float(worst(np.abs(lines_ed)))
+
+    # 7. RubyPairModel isotropic Lande interval rule E(S) = (J/2)[S(S+1) - 15/2]
+    j_rp = 44.6
+    pm_rp = rpair.RubyPairModel({"pair_type": "lande", "J": j_rp, "j": 0.0, "D": 0.0, "Dg_exc": 0.0})
+    rp_errs = [abs(float(row["energy_cm_inv"]) - 0.5 * j_rp * (int(row["S_nearest"]) * (int(row["S_nearest"]) + 1) - 7.5)) for row in pm_rp.ground_levels()]
+    rp_err = float(worst(rp_errs))
+    rp_scale = 0.5 * j_rp * (12.0 - 7.5)
+
+    # 8. Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III d^3 octahedral secular matrices
+    b_ts, c_ts, dq_ts = 650.0, 3120.0, 1800.0
+    rt2, rt3 = math.sqrt(2.0), math.sqrt(3.0)
+    e_4t1_ts = np.linalg.eigvalsh(np.array([[10.0 * dq_ts + 12.0 * b_ts, 6.0 * b_ts], [6.0 * b_ts, 20.0 * dq_ts + 3.0 * b_ts]]))
+    e_2e_ts = np.linalg.eigvalsh(np.array([
+        [9.0 * b_ts + 3.0 * c_ts, -6.0 * rt2 * b_ts, -3.0 * rt2 * b_ts, 0.0],
+        [-6.0 * rt2 * b_ts, 10.0 * dq_ts + 23.0 * b_ts + 6.0 * c_ts, 10.0 * b_ts, -rt3 * (2.0 * b_ts + c_ts)],
+        [-3.0 * rt2 * b_ts, 10.0 * b_ts, 10.0 * dq_ts + 14.0 * b_ts + 3.0 * c_ts, -2.0 * rt3 * b_ts],
+        [0.0, -rt3 * (2.0 * b_ts + c_ts), -2.0 * rt3 * b_ts, 30.0 * dq_ts + 7.0 * b_ts + 4.0 * c_ts],
+    ]))
+    r_d3 = sion.solve_single_ion({"shell": "d3", "energy_unit": "cm-1", "crystal_field": {"ten_Dq": 10.0 * dq_ts, "racah_B": b_ts, "racah_C": c_ts}, "soc": 0.0})
+    e_d3_cm = np.asarray(r_d3.energies_meV, dtype=np.float64) * 8.06554393734921  # meV -> cm^-1
+    e_d3_cm = e_d3_cm - e_d3_cm[0]
+    ts_targets = [10.0 * dq_ts, float(e_4t1_ts[0]), float(e_2e_ts[0])]
+    ts_err = float(worst([float(np.min(np.abs(e_d3_cm - tgt))) for tgt in ts_targets]))
+    ts_scale = 10.0 * dq_ts
+
+    checks = (
+        CheckRecord("cce2_two_spin_vs_exact_8d_coupled_echo", cce_err, 1.0e-9, "independent_implementation", 1.0,
+                    subject=("cce",), against=("inline_dense_ed",), reference="exact 8D coupled qubit+2-spin density-matrix Hahn echo",
+                    note="CCE-1 negative control misses by > 0.5", exact_reference="ED"),
+        CheckRecord("p1_bath_quartile_vs_kittel_abrahams", p1_err, 0.035 * ka_exact, "analytic", ka_exact,
+                    subject=("p1_bath",), reference="Kittel-Abrahams dilute dipolar Lorentzian HWHM"),
+        CheckRecord("open_system_dark_lindblad_vs_gibbs", osys_gibbs_err, 1.0e-7, "analytic", 1.0,
+                    subject=("open_system",), reference="exact thermal Boltzmann populations exp(-E_n / k_B T) / Z"),
+        CheckRecord("open_system_rate_engine_vs_closed_form_ji", osys_ji_err, 1.0e-9 * abs(ref_n1r), "analytic", abs(ref_n1r),
+                    subject=("open_system",), reference="closed-form 4x4 Jamison-Imbusch steady-state rate solution"),
+        CheckRecord("pulsed_odmr_detuned_rabi_formula", rabi_err, 1.0e-8, "analytic", 1.0,
+                    subject=("pulsed_odmr",), reference="exact detuned Rabi formula (Omega/Omega_eff)^2 sin^2(pi Omega_eff t)"),
+        CheckRecord("odmr_uncertainty_jacobian_vs_cw_fd", odmr_u_err, 1.0e-3 * abs(fd_od), "independent_implementation", abs(fd_od),
+                    subject=("odmr_uncertainty",), against=("resonance",), reference="central finite difference of ODMRProbe.cw_spectrum"),
+        CheckRecord("nv_and_spin_stress_vs_hamiltonian_ed", stress_err, 1.0e-6 * stress_scale, "independent_implementation", stress_scale,
+                    subject=("nv_stress", "spin_stress"), against=("inline_dense_ed",),
+                    reference="exact 3x3 diagonalization of D0 S_z^2 + H_stress", exact_reference="ED"),
+        CheckRecord("ruby_pair_lande_interval_rule", rp_err, 1.0e-10 * rp_scale, "analytic", rp_scale,
+                    subject=("ruby_pair",), reference="isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]"),
+        CheckRecord("tanabe_sugano_1954_d3_secular_table", ts_err, 1.0e-4 * ts_scale, "literature", ts_scale,
+                    subject=("single_ion",), reference="Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III"),
+    )
+    disc = worst(cce_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
+    tol = 3.5e-2
+    return CrossCheckItem(
+        suite="defect_spin_decoherence_and_odmr",
+        title="Defect Spin Decoherence & ODMR: CCE-2 vs 8D Echo, P1 Kittel-Abrahams, Lindblad/Rabi, Stress, Ruby Pair & Tanabe-Sugano",
+        methods_compared=("CCE2_vs_8D_Echo", "P1_Kittel_Abrahams", "Lindblad_Gibbs_Rabi", "NV_Spin_Stress_ED", "Ruby_Lande_TS1954"),
+        metric_name="max relative discrepancy across CCE-2, P1 bath, Lindblad/Rabi, ODMR Jacobian, stress & Lande/TS1954",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(cce1_neg_ctrl > 0.5 and all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "cce2_vs_8d_err": cce_err,
+            "cce1_negative_control_err": cce1_neg_ctrl,
+            "p1_ka_rel_err": p1_err / ka_exact,
+            "lindblad_dark_gibbs_err": osys_gibbs_err,
+            "ji_rate_err": osys_ji_err,
+            "rabi_err": rabi_err,
+            "odmr_u_fd_rel_err": odmr_u_err / abs(fd_od),
+            "stress_ed_err_MHz": stress_err,
+            "ruby_pair_lande_err_cm1": rp_err,
+            "tanabe_sugano_err_cm1": ts_err,
+        },
+    )
+
+
+def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem:
+    """
+    26th canonical cross-verification suite covering charged-defect electrostatics, self-consistent
+    Fermi-level neutrality, symmetry screening, crystallographic substitutional shells, and excitation kMC:
+      `defect_candidates`, `charge_neutrality`, `charge_environment`, `defect_screening`,
+      `substitutional_lattice`, `excitation_kmc`.
+    """
+    from . import charge_environment as cenv
+    from . import charge_neutrality as cneu
+    from . import defect_candidates as dcand
+    from . import defect_screening as dscr
+    from . import excitation_kmc as ekmc
+    from . import single_ion as sion
+    from . import substitutional_lattice as slat
+
+    t0 = time.perf_counter()
+
+    # 1. Makov & Payne (PRB 51, 4014, 1995) simple-cubic Madelung constant alpha_SC = 2.837297479
+    l_sc, eps_dia = 10.0, 5.7
+    fnv_r = dcand.compute_fnv_charge_correction(np.diag([l_sc, l_sc, l_sc]), -1, eps_dia, gaussian_width_A=0.8)
+    e_mad_exact = 2.837297479 * 14.39964547842567 / (2.0 * eps_dia * l_sc)
+    fnv_err = abs(float(fnv_r["total_correction_eV"]) - e_mad_exact)
+
+    # 2. Single compensated donor self-consistent charge neutrality vs closed-form mass-action law
+    nd_c, na_c, e_d_c = cneu.ppm_to_cm3(100.0), cneu.ppm_to_cm3(1.0), 3.77
+    donor_c = cneu.ChargeStateDefect.from_transition_levels("D", nd_c, {(1, 0): e_d_c}, degeneracy={0: 2.0, 1: 1.0})
+    acc_c = cneu.ChargeStateDefect("A", na_c, {-1: 0.0})
+    sol_cn = cneu.solve_charge_neutrality([donor_c, acc_c], band_gap_eV=5.47, temperature_K=300.0)
+    ef_exact = e_d_c + (8.617333262e-5 * 300.0) * math.log(0.5 * (nd_c - na_c) / na_c)
+    cn_err = abs(float(sol_cn["fermi_level_eV"]) - ef_exact)
+
+    # 3. NV^- perpendicular Stark splitting 2 d_perp |E_perp| & point-charge Coulomb field
+    sm1_e = sion.spin_matrices(1.0)
+    s_ops_e = [sm1_e["Sx"], sm1_e["Sy"], sm1_e["Sz"]]
+    h0_nv = 2870.0 * (s_ops_e[2] @ s_ops_e[2] - (2.0 / 3.0) * np.eye(3))
+    e_perp = 1.0e5
+    w_st = np.linalg.eigvalsh(h0_nv + cenv.nv_stark_hamiltonian_MHz((e_perp, 0.0, 0.0), s_ops_e))
+    split_exact = 2.0 * 17.0e-6 * e_perp
+    stark_err = abs(float(w_st[2] - w_st[1]) - split_exact)
+    f_coul = cenv.electric_field_V_per_cm(np.array([[10.0, 0.0, 0.0]]), np.array([1.0]))
+    f_coul_exact = np.array([-1.439964547 / (5.7 * 100.0) * 1.0e7, 0.0, 0.0])
+    coul_err = float(worst(np.abs(f_coul - f_coul_exact))) / float(worst(np.abs(f_coul_exact)))
+    cenv_err = worst(stark_err / split_exact, coul_err)
+
+    # 4. Defect symmetry screening: C3v NV^- selection rules vs Td unstrained triplet exclusion
+    nv_scr = dscr.screen_known_defect_preset("nv_minus")
+    opt_nv = next(t for t in nv_scr["optical_transitions"] if {t["initial"], t["final"]} == {"3A2", "3E"})
+    isc_nv = next(p for p in nv_scr["isc_pathways"] if p["from"] == "3E" and p["to"] == "1A1")
+    td_scr = dscr.screen_known_defect_preset("td_unstrained_triplet")
+    scr_ok = bool(
+        nv_scr["verdict"] == "candidate_possible"
+        and opt_nv["E1_allowed"] is True
+        and opt_nv["allowed_polarizations"] == ["sigma_xy"]
+        and isc_nv["spin_selective_first_order_soc"] is True
+        and isc_nv["high_spin_sublevel_allowability"] == {"ms=0": False, "ms=+-1": True}
+        and td_scr["verdict"] == "excluded"
+    )
+
+    # 5. Corundum neighbor-shell multiplicities (1, 3, 3, 6) & binomial isolated-single fraction
+    sh_cor = slat.enumerate_neighbor_shells("corundum", "Al", anion_element="O", max_distance_A=3.8, max_shells=4)["shells"]
+    shells_ok = bool([int(s.coordination_number) for s in sh_cor] == [1, 3, 3, 6] and sh_cor[0].sharing_topology == "face_sharing")
+    lat_cor = slat.generate_substitutional_lattice("corundum", supercell=(26, 26, 8), concentration=0.015, max_cluster_shell=4, seed=int(seed) + 2000)
+    f_meas = float(lat_cor["fractions"]["single_measured"])
+    f_anal = float(lat_cor["fractions"]["single_analytical"])
+    f_se = float(lat_cor["fractions"]["single_1sigma"])
+    z_lat = abs(f_meas - f_anal) / f_se if (f_se > 0.0 and math.isfinite(f_se)) else math.inf
+
+    # 6. Excitation migration kMC vs exact linear master equation on the identical disordered networks
+    sp_kmc = ekmc.ExcitationKMCSpec(
+        supercell=(7, 7, 3),
+        concentration=0.025,
+        strain_sigma_K=20.0,
+        strain_corr_length_A=3.5,
+        C6_A6_per_s=1.2e8,
+        cutoff_radius_A=12.0,
+        n_realizations=4,
+        n_walkers_per_realization=4000,
+        max_steps_per_walker=15000,
+        normalize_at_K=None,
+        seed=int(seed) + 700,
+    )
+    res_kmc = ekmc.run_excitation_migration_kmc(sp_kmc, [30.0, 90.0], include_master_equation_check=True)
+    me_cmp = res_kmc["master_equation_comparison"]
+    kmc_err = worst(
+        float(worst(np.abs(np.asarray(res_kmc["ratios_mean"]["N1/R"]) - np.asarray(me_cmp["ratios_mean"]["N1/R"])))),
+        *[
+            float(worst(np.abs(np.asarray(res_kmc["emission_fractions_mean"][sp_k]) - np.asarray(me_cmp["emission_fractions_mean"][sp_k]))))
+            for sp_k in ("R", "N1", "N2", "cluster")
+        ],
+    )
+
+    checks = (
+        CheckRecord("fnv_cubic_makov_payne_1995_madelung", fnv_err, 1.0e-5 * e_mad_exact, "literature", e_mad_exact,
+                    subject=("defect_candidates",),
+                    reference="Makov & Payne, PRB 51, 4014 (1995): simple-cubic Madelung alpha_SC = 2.837297479"),
+        CheckRecord("charge_neutrality_compensated_donor_analytic", cn_err, 1.0e-6 * ef_exact, "analytic", ef_exact,
+                    subject=("charge_neutrality",), reference="compensated single-donor mass-action E_F"),
+        CheckRecord("charge_environment_nv_stark_and_coulomb", cenv_err, 1.0e-8, "analytic", 1.0,
+                    subject=("charge_environment",), reference="NV^- Stark splitting 2 d_perp |E_perp| & Coulomb's law"),
+        CheckRecord("defect_screening_c3v_vs_td_selection_rules", 0.0 if scr_ok else 1.0, 1.0e-12, "analytic", 1.0,
+                    subject=("defect_screening",), reference="C3v E1/SOC Wigner-Eckart rules vs Td exclusion"),
+        CheckRecord("substitutional_lattice_binomial_single_fraction", z_lat if shells_ok else math.inf, Z_TOL_JACKKNIFE10,
+                    "analytic", f_anal, subject=("substitutional_lattice",),
+                    reference="corundum (1,3,3,6) shells & binomial isolated-dopant fraction (1 - x)^Z", error_bar=f_se),
+        CheckRecord("excitation_kmc_n1_r_vs_exact_master_equation", kmc_err, 3.0e-2, "independent_implementation", 1.0,
+                    subject=("excitation_kmc",), against=("open_system",),
+                    reference="exact disordered-network linear master equation (paired on identical realizations)",
+                    exact_reference="exact_enumeration"),
+    )
+    disc = worst(fnv_err / e_mad_exact, cn_err / ef_exact, cenv_err, kmc_err)
+    tol = 3.0e-2
+    return CrossCheckItem(
+        suite="defect_electrostatics_neutrality_and_kmc",
+        title="Defect Electrostatics, Charge Neutrality, Symmetry Screening, Substitutional Shells & Excitation kMC",
+        methods_compared=("Anisotropic_eFNV_MakovPayne", "Charge_Neutrality_MassAction", "NV_Stark_Coulomb", "C3v_Screening", "Corundum_Binomial_kMC"),
+        metric_name="max discrepancy across Makov-Payne FNV, neutrality, Stark & paired kMC vs master equation",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(scr_ok and shells_ok and all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "fnv_makov_payne_err_eV": fnv_err,
+            "charge_neutrality_err_eV": cn_err,
+            "charge_environment_rel_err": cenv_err,
+            "substitutional_z": z_lat,
+            "kmc_vs_master_eq_err": kmc_err,
+        },
+    )
+
+
+def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckItem:
+    """
+    27th canonical cross-verification suite covering first-principles DFPT dielectric tensors,
+    point-group property tensors, anisotropic elasticity, quadrature distribution averages,
+    superposition CEF, NMR rotation tensor inversion + Edlen (1966), and multi-level CEF lattices:
+      `dfpt`, `property_tensors`, `elasticity`, `distribution_average`, `cef_superposition`,
+      `fitting`, `multiplet_lattice`.
+    """
+    from . import cef_superposition as csup
+    from . import dfpt as dfpt_mod
+    from . import distribution_average as davg
+    from . import elasticity as elast
+    from . import fitting as fit_mod
+    from . import multiplet_lattice as mlat
+    from . import property_tensors as ptens
+    from . import resonance as res_mod
+    from . import single_ion as sion
+
+    _ = seed
+    t0 = time.perf_counter()
+
+    # 1. DFPT 2-atom cubic polar rocksalt: oscillator sum == pinv == displacement dielectric == exact LST formula
+    alat_bohr = 10.0
+    lat_a = np.eye(3, dtype=np.float64) * (alat_bohr * dfpt_mod.BOHR_A)
+    pos_a = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], dtype=np.float64) * (alat_bohr * dfpt_mod.BOHR_A)
+    k_ry = 0.08  # Ry / Bohr^2
+    z_born = 1.15
+    eps_inf_val = 2.40
+    phi_rs = np.zeros((6, 6), dtype=np.float64)
+    phi_rs[:3, :3] = k_ry * np.eye(3)
+    phi_rs[3:, 3:] = k_ry * np.eye(3)
+    phi_rs[:3, 3:] = -k_ry * np.eye(3)
+    phi_rs[3:, :3] = -k_ry * np.eye(3)
+    zstar_rs = np.array([z_born * np.eye(3), -z_born * np.eye(3)], dtype=np.float64)
+    dyn_rs = dfpt_mod.QEGammaDynamicalMatrix(
+        alat_bohr=alat_bohr,
+        lattice_alat=np.eye(3, dtype=np.float64),
+        species=["Na", "Cl"],
+        species_masses_ry=np.array([22.99, 35.45], dtype=np.float64) * dfpt_mod.AMU_RY,
+        type_index=np.array([0, 1], dtype=np.int64),
+        positions_alat=pos_a / (alat_bohr * dfpt_mod.BOHR_A),
+        force_constants=phi_rs,
+        force_constants_max_imag=0.0,
+        q_2pi_over_alat=np.zeros(3, dtype=np.float64),
+        eps_inf=eps_inf_val * np.eye(3, dtype=np.float64),
+        zstar=zstar_rs,
+    )
+    an_rs = dfpt_mod.analyze_gamma_dielectric(dyn_rs)
+    eps_disp = eps_inf_val * np.eye(3) + dfpt_mod.lattice_dielectric_from_displacements(dyn_rs)
+    # In Rydberg a.u. (e^2 = 2), Phi has optical eigenvalue 2 K and polarity 2 Z*, so Delta eps = 4 pi e^2 (Z*)^2 / (Omega * K) * 1/2 * 2 = 8 pi (Z*)^2 / (Omega * K)
+    vol_bohr3 = alat_bohr ** 3
+    eps0_lst = eps_inf_val + (4.0 * math.pi * 2.0 * (z_born ** 2)) / (vol_bohr3 * k_ry)
+    eps0_exact = eps0_lst * np.eye(3)
+    dfpt_err = worst(
+        float(worst(np.abs(an_rs.eps0 - eps0_exact))),
+        float(worst(np.abs(an_rs.eps0_pinv - eps0_exact))),
+        float(worst(np.abs(eps_disp - eps0_exact))),
+    )
+
+    # 2. Property tensors: textbook Nye independent-component counts across point groups & magnetoelectric coupling
+    ops_d3d = elast.point_group_operations("D3d")
+    chars_me = [-1.0 if np.linalg.det(r) < 0 else 1.0 for r in ops_d3d]
+    pt_ok = bool(
+        len(ptens.invariant_tensor_basis("Oh", ("polar", "polar"), symmetric_index_pairs=((0, 1),))) == 1
+        and len(ptens.invariant_tensor_basis("C2h", ("polar", "polar"), symmetric_index_pairs=((0, 1),))) == 4
+        and len(ptens.invariant_tensor_basis("Oh", ("polar",) * 4, symmetric_index_pairs=((0, 1), (2, 3)))) == 3
+        and len(ptens.invariant_tensor_basis("C3v", ("polar", "polar", "polar"), symmetric_index_pairs=((1, 2),))) == 4
+        and len(ptens.invariant_tensor_basis("D3d", ("polar", "polar", "polar"))) == 0
+        and len(ptens.invariant_tensor_basis(ops_d3d, ("polar", "axial"), characters=chars_me)) == 2
+    )
+
+    # 3. Anisotropic elasticity compliance round-trip & cubic diamond bulk modulus identity
+    dia_hc = elast.HOST_CRYSTALS["diamond"]
+    eps_test = np.array([[1.2e-3, -0.4e-3, 0.2e-3], [-0.4e-3, -0.7e-3, 0.5e-3], [0.2e-3, 0.5e-3, 0.9e-3]])
+    eps_back = dia_hc.stiffness.strain_from_stress(dia_hc.stiffness.stress_from_strain(eps_test))
+    p_gpa = 5.0
+    eps_hyd = dia_hc.stiffness.strain_from_stress(-p_gpa * np.eye(3))
+    c11_d = float(dia_hc.stiffness.voigt_GPa[0, 0])
+    c12_d = float(dia_hc.stiffness.voigt_GPa[0, 1])
+    k_bulk_d = (c11_d + 2.0 * c12_d) / 3.0
+    elast_err = worst(
+        float(worst(np.abs(eps_back - eps_test))) / float(worst(np.abs(eps_test))),
+        abs(float(np.trace(eps_hyd)) + p_gpa / k_bulk_d) / (p_gpa / k_bulk_d),
+        float(dia_hc.stiffness.symmetry_residual(dia_hc.operations)),
+    )
+
+    # 4. Distribution average vs closed-form Gaussian * uniform * sphere integral
+    alp_g, mu_g, sig_g = 0.45, 0.7, 0.6
+    exact_avg = (
+        (1.0 / math.sqrt(1.0 + 2.0 * alp_g * sig_g * sig_g)) * math.exp(-alp_g * mu_g * mu_g / (1.0 + 2.0 * alp_g * sig_g * sig_g))
+        + 0.25 * (mu_g ** 4 + 6.0 * (mu_g ** 2) * (sig_g ** 2) + 3.0 * (sig_g ** 4))
+        + 1.5
+        + (1.0 / 3.0)
+    )
+    avg_res = davg.average_over_distributions(
+        lambda p: math.exp(-alp_g * p["x"] ** 2) + 0.25 * (p["x"] ** 4) + p["y"] + float(p["n"][2] ** 2),
+        {"x": {"kind": "gaussian", "mean": mu_g, "sigma": sig_g}, "y": {"kind": "uniform", "min": 0.5, "max": 2.5}, "n": {"kind": "sphere"}},
+        n_nodes=7,
+        rtol=1.0e-7,
+    )
+    davg_err = abs(float(avg_res.mean) - exact_avg)
+
+    # 5. Superposition-model CEF: regular octahedron exact cubic ratios B44/B40 = +5, B64/B60 = -21, B2m = 0
+    ligs_oct = [[2.3, 0.0, 0.0], [-2.3, 0.0, 0.0], [0.0, 2.3, 0.0], [0.0, -2.3, 0.0], [0.0, 0.0, 2.3], [0.0, 0.0, -2.3]]
+    b_oct = csup.stevens_coefficients(csup.superposition_cef_hamiltonian(3.5, ligs_oct, {2: 10.0, 4: 5.0, 6: 2.0}, r0_A=2.3), 3.5)
+    b2_zero = float(worst([abs(v) for k, v in b_oct.items() if k.startswith("B2")]))
+    csup_err = worst(abs(b_oct["B44"] / b_oct["B40"] - 5.0), abs(b_oct["B64"] / b_oct["B60"] + 21.0), b2_zero)
+
+    # 6. NMR 3-axis rotation tensor inversion (`fitting` vs `resonance`) & Edlen (1966) standard-air refractive index
+    k_tr = np.array([[0.012, 0.003, -0.002], [0.003, -0.004, 0.001], [-0.002, 0.001, 0.021]], dtype=np.float64)
+    q_tr = np.array([[-0.18, 0.04, 0.02], [0.04, -0.12, -0.03], [0.02, -0.03, 0.30]], dtype=np.float64)
+    pr_tr = res_mod.NMRProbe("27Al", knight_shift_tensor=k_tr, nu_Q_tensor_MHz=q_tr)
+    angs_f = np.linspace(0.0, 150.0, 7)
+    sweeps_f = []
+    for rot_ax, init_d in (((0.0, 0.0, 1.0), (1.0, 0.0, 0.0)), ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0))):
+        rp_f = pr_tr.rotation_pattern(angs_f, rotation_axis=rot_ax, initial_direction=init_d, b_ext_T=9.0)
+        f_mat = np.array([sorted(float(t["freq_MHz"]) for t in sorted(trs, key=lambda d: -d["intensity"])[:5]) for trs in rp_f["transitions_per_angle"]], dtype=np.float64)
+        sweeps_f.append({"angles_deg": angs_f, "rotation_axis": rot_ax, "initial_direction": init_d, "b_ext_T": 9.0, "frequencies_MHz": f_mat})
+    inv_f = fit_mod.fit_rotation_pattern_tensors("27Al", sweeps_f)
+    fit_k_err = float(worst(np.abs(inv_f["K_tensor"] - k_tr))) / float(worst(np.abs(k_tr)))
+    fit_q_err = float(worst(np.abs(inv_f["nu_Q_tensor_MHz"] - q_tr))) / float(worst(np.abs(q_tr)))
+    fit_err = worst(fit_k_err, fit_q_err)
+
+    # Birch & Downs, Metrologia 30, 155 (1993) / Edlen (1966) revised standard dry air at He-Ne 632.991 nm -> (n - 1) = 2.76531e-4
+    edlen_n_m1 = float(fit_mod.edlen_air_refractive_index(632.991)) - 1.0
+    edlen_lit = 2.76531e-4
+    edlen_err = abs(edlen_n_m1 - edlen_lit)
+
+    # 7. LocalMultipletExpansion (full d_keep = 6 on Ce3+ J = 5/2 CEF dimer) vs independent 36x36 dense Kronecker ED
+    ion_ce = sion.solve_single_ion({"shell": "Ce3+", "crystal_field": {"B20": -0.45, "B40": 0.015, "B22": 0.12}})
+    j_ex_m = 0.25
+    lme_2 = mlat.LocalMultipletExpansion.from_angular_momentum_exchange(
+        ion_ce, keep=6, num_sites=2, bonds=[(0, 1, "b")], bond_j_tensors_meV={"b": j_ex_m}
+    )
+    t_m = 15.0
+    res_lme = lme_2.solve([t_m], method="exact_lehmann")
+    # Independent 36x36 dense Kronecker Hamiltonian in the J=5/2 basis directly from ion_ce eigenpairs & spin_matrices
+    v_ce = np.asarray(ion_ce.eigenvectors, dtype=np.complex128)
+    h1_m = v_ce @ np.diag(np.asarray(ion_ce.energies_meV, dtype=np.float64)) @ v_ce.conj().T
+    sm_52 = sion.spin_matrices(2.5)
+    j_ops_m = [np.asarray(sm_52[k], dtype=np.complex128) for k in ("Sx", "Sy", "Sz")]
+    mu_ops_m = [-(6.0 / 7.0) * jo for jo in j_ops_m]
+    id6 = np.eye(6, dtype=np.complex128)
+    h2_m = np.kron(h1_m, id6) + np.kron(id6, h1_m) + j_ex_m * sum(np.kron(jo, jo) for jo in j_ops_m)
+    ev_m, vec_m = np.linalg.eigh(h2_m)
+    beta_m = 1.0 / (sion.KB_MEV_PER_K * t_m)
+    p_m = np.exp(-beta_m * (ev_m - ev_m[0]))
+    p_m /= np.sum(p_m)
+    u_ed_m = float(np.sum(p_m * ev_m)) / 2.0
+    mu_tot_m = [np.kron(mo, id6) + np.kron(id6, mo) for mo in mu_ops_m]
+    de_m = ev_m[:, None] - ev_m[None, :]
+    w_kubo = np.where(np.abs(de_m) < 1.0e-12, beta_m * p_m[:, None], (p_m[None, :] - p_m[:, None]) / np.where(np.abs(de_m) < 1.0e-12, 1.0, de_m))
+    chi_ed_m = np.zeros((3, 3), dtype=np.float64)
+    for a_i in range(3):
+        ma = vec_m.conj().T @ mu_tot_m[a_i] @ vec_m
+        for b_i in range(3):
+            mb = vec_m.conj().T @ mu_tot_m[b_i] @ vec_m
+            chi_ed_m[a_i, b_i] = float(np.real(np.sum(w_kubo * ma * mb.T))) * (mlat.CHI_ION_MEV_TO_EMU_PER_MOL / 2.0)
+    lme_u_err = abs(float(res_lme.internal_energy_per_site_meV[0]) - u_ed_m)
+    lme_chi_err = float(worst(np.abs(res_lme.chi_kubo_tensor_emu_per_mol[0] - chi_ed_m)))
+    lme_chi_scale = float(worst(1.0e-6, np.abs(chi_ed_m)))
+
+    checks = (
+        CheckRecord("dfpt_rocksalt_dielectric_three_way_and_lst", dfpt_err, 1.0e-10 * eps0_lst, "analytic", eps0_lst,
+                    subject=("dfpt",), reference="Lyddane-Sachs-Teller eps0 = eps_inf + 8 pi (Z*)^2 / (Omega K)"),
+        CheckRecord("property_tensors_nye_independent_counts", 0.0 if pt_ok else 1.0, 1.0e-12, "analytic", 1.0,
+                    subject=("property_tensors",), reference="Nye crystal point-group tensor ranks & Cr2O3 magnetoelectric"),
+        CheckRecord("elasticity_compliance_and_diamond_bulk_modulus", elast_err, 1.0e-11, "analytic", 1.0,
+                    subject=("elasticity",), reference="Hooke compliance inverse & cubic K_bulk = (C11 + 2 C12) / 3"),
+        CheckRecord("distribution_average_vs_closed_form_gaussian_sphere", davg_err, 1.0e-5 * abs(exact_avg), "analytic", abs(exact_avg),
+                    subject=("distribution_average",), reference="closed-form Gaussian x uniform x sphere integral"),
+        CheckRecord("cef_superposition_octahedral_cubic_ratios", csup_err, 1.0e-10 * 21.0, "analytic", 21.0,
+                    subject=("cef_superposition",), reference="Hutchings octahedral ratios B44/B40 = 5, B64/B60 = -21, B2m = 0"),
+        CheckRecord("fitting_nmr_3axis_rotation_tensor_inversion", fit_err, 1.0e-3, "independent_implementation", 1.0,
+                    subject=("fitting",), against=("resonance",), reference="synthetic 3-axis NMRProbe rotation patterns"),
+        CheckRecord("edlen_1966_standard_air_refractive_index", edlen_err, 5.0e-9, "literature", edlen_lit,
+                    subject=("fitting",), reference="Birch & Downs, Metrologia 30, 155 (1993) / Edlen (1966): dry air (n - 1) at 632.991 nm"),
+        CheckRecord("multiplet_lattice_vs_dense_kronecker_ed", worst(lme_u_err / worst(1.0e-6, abs(u_ed_m)), lme_chi_err / lme_chi_scale),
+                    1.0e-10, "independent_implementation", 1.0, subject=("multiplet_lattice",), against=("inline_dense_ed",),
+                    reference="16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum", exact_reference="ED"),
+    )
+    disc = worst(dfpt_err / eps0_lst, elast_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
+    tol = 1.0e-3
+    return CrossCheckItem(
+        suite="dfpt_tensors_elasticity_and_distributions",
+        title="DFPT Dielectric LST, Nye Property Tensors, Elasticity, Distribution Quadrature, Superposition CEF, Fitting & Multiplet ED",
+        methods_compared=("DFPT_LST", "Nye_PointGroup_Tensors", "Voigt_Elasticity", "Gaussian_Sphere_Quadrature", "Superposition_CEF", "NMR_Inversion_Edlen1966", "Multiplet_Kronecker_ED"),
+        metric_name="max relative discrepancy across DFPT, elasticity, quadrature, CEF superposition, NMR fit, Edlen & multiplet ED",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(pt_ok and all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "dfpt_lst_err": dfpt_err,
+            "elasticity_rel_err": elast_err,
+            "distribution_avg_err": davg_err,
+            "cef_superposition_err": csup_err,
+            "nmr_fit_rel_err": fit_err,
+            "edlen_1966_err": edlen_err,
+            "multiplet_lme_u_err_meV": lme_u_err,
+            "multiplet_lme_chi_rel_err": lme_chi_err / lme_chi_scale,
+        },
+    )
+
+
+def _suite_boson_jkgamma_resonance_and_frames(seed: int) -> CrossCheckItem:
+    """
+    28th canonical cross-verification suite covering all remaining ground-state, dynamics, and
+    exact-group-sampling modules:
+      `boson`, `jkgamma`, `statevector`, `lattice_graph_components`, `resonance`,
+      `frames`, `frame_benchmark`, `versor`.
+    """
+    from . import boson as b_mod
+    from . import frame_benchmark as fb_mod
+    from . import frames as fr_mod
+    from . import ftlm as ftlm_mod
+    from . import impurity as imp_mod
+    from . import jkgamma as jkg_mod
+    from . import lattice_graph as lg
+    from . import lattice_graph_components as lgc
+    from . import resonance as res_mod
+    from . import statevector as sv_mod
+    from . import versor as ver_mod
+    from .lab import build_pauli_hamiltonian
+
+    t0 = time.perf_counter()
+
+    # 1. 1D Bose-Hubbard: hard-core Tonks-Girardeau JW free fermions (ED & DMRG) + interacting XXZ ring ED & Bethe K_LL
+    tg_bh = b_mod.BoseHubbardChain(n_sites=8, bc="open", n_max=1, n_bosons=4, t=1.0, U=0.0, V=0.0)
+    ed_tg = tg_bh.exact_sector_ed(compute_gap=False)
+    dmrg_tg = b_mod.run_bose_hubbard_mps(tg_bh, chi_max=32, n_sweeps=10, n_trials=2, compute_variance=False, seed=seed)
+    e_jw_tg = -2.0 * sum(math.cos(math.pi * m / 9.0) for m in range(1, 5))
+    bh_jw_err = worst(abs(float(ed_tg["energy"]) - e_jw_tg), abs(float(dmrg_tg["energy"]) - e_jw_tg))
+
+    v_bh = 1.1
+    bh_xxz = b_mod.BoseHubbardChain(n_sites=8, bc="periodic", n_max=1, n_bosons=4, t=1.0, U=0.0, V=v_bh)
+    ed_bh_xxz = bh_xxz.exact_sector_ed(compute_gap=False)
+    # Exact hard-core boson <-> spin-1/2 XXZ mapping: H_BH = sum (-2t)(S^x S^x + S^y S^y) + V S^z S^z + V(N - L/4)
+    # On a bipartite ring with even L, sublattice rotation S^{x,y}_i -> (-1)^i S^{x,y}_i maps -2t to +2t (SpinHalfXXZChain J=2t, delta=V/(2t)).
+    xxz_ref = imp_mod.SpinHalfXXZChain(n_sites=8, bc="periodic", J=2.0, delta=v_bh / 2.0)
+    e_xxz_ref = float(xxz_ref.exact_sector_ed(compute_gap=False)["energy"]) + v_bh * (4.0 - 8.0 / 4.0)
+    k_ll_bethe = math.pi / (2.0 * (math.pi - math.acos(v_bh / 2.0)))
+    bh_xxz_err = worst(abs(float(ed_bh_xxz["energy"]) - e_xxz_ref), abs(float(ed_bh_xxz["luttinger_K_analytic"]) - k_ll_bethe))
+
+    # 2. JKGammaJ3Honeycomb: 4-sublattice Klein duality (J, K) <-> (-J, K + 2J) & full-ED parity via FTLM exact_full
+    m_st = jkg_mod.JKGammaJ3Honeycomb(2, 2, J=0.5, K=-1.0, bc_x="periodic", bc_y="periodic")
+    m_fm = jkg_mod.JKGammaJ3Honeycomb(2, 2, J=-0.5, K=0.0, bc_x="periodic", bc_y="periodic")
+    ed_st = m_st.exact_lanczos_ed()
+    ed_fm = m_fm.exact_lanczos_ed()
+    klein_err = abs(float(ed_st["energy"]) - float(ed_fm["energy"]))
+    # Independent full-diagonalization ED via FTLM exact_full at T -> 0 on the identical 2x2 periodic J-K-Gamma honeycomb
+    m_jkg = jkg_mod.JKGammaJ3Honeycomb(2, 2, J=0.35, K=-1.0, Gamma=0.20, bc_x="periodic", bc_y="periodic")
+    ed_jkg = m_jkg.exact_lanczos_ed()
+    camps_jkg = jkg_mod.run_jkgamma_camps(m_jkg, chi_max=32, n_sweeps=8, n_trials=2, compute_variance=False, seed=seed)
+    sp_jkg = SpinModelSpec(family="jkgamma_j3", l1=2, l2=2, bc_x="periodic", bc_y="periodic", J=0.35, K=-1.0, Gamma=0.20)
+    e_jkg_ref = float(
+        ftlm_mod.run_ftlm_thermodynamics(sp_jkg, [1.0e-3], method="exact_full", compute_susceptibility=False).internal_energy_per_site_meV[0]
+    ) * 8.0
+    jkg_graph_err = worst(abs(float(ed_jkg["energy"]) - e_jkg_ref), abs(float(camps_jkg["energy"]) - e_jkg_ref))
+
+    # 3. ExchangeSpinSimulator (`statevector`): Floquet matrix vs gate-by-gate evolution & palindromic Theta U_F Theta^-1 = U_F^-1
+    sim_sv = sv_mod.ExchangeSpinSimulator(num_data=2, num_ancillas=2, depth=3, interaction="heisenberg", palindromic=True)
+    rng_sv = np.random.default_rng(int(seed) + 19)
+    circ_sv = sim_sv.sample_circuit(rng_sv)
+    u_fl = sim_sv.floquet_operator(circ_sv)
+    psi_sv = rng_sv.standard_normal(16) + 1.0j * rng_sv.standard_normal(16)
+    psi_sv /= np.linalg.norm(psi_sv)
+    sv_mat_err = float(np.linalg.norm(sim_sv.evolve_state(psi_sv, circ_sv) - u_fl @ psi_sv))
+    sv_tr_err = float(sim_sv.floquet_time_reversal_error(circ_sv))
+
+    # 4. lattice_graph_components: disconnected 2-component interacting FermionGraphModel vs full sector ED
+    fg_disc = lg.FermionGraphModel(
+        5,
+        [(0, 1, 1.0), (2, 3, 0.7), (3, 4, 0.7)],
+        U=[4.0, 4.0, 2.0, 2.0, 2.0],
+        onsite_potentials=[-0.8, -0.8, 0.3, 0.1, 0.3],
+        n_up=3,
+        n_down=2,
+    )
+    ed_fg_disc = fg_disc.exact_sector_ed(compute_gap=False)
+    sp_fg_disc = lgc.solve_charge_components(fg_disc, window=None)
+    lgc_err = worst(
+        abs(float(sp_fg_disc["energy"]) - float(ed_fg_disc["energy"])),
+        float(worst(np.abs(np.asarray(sp_fg_disc["orbital_occupancies"]) - np.asarray(ed_fg_disc["orbital_occupancies"])))),
+    )
+
+    # 5. Resonance: 139La (I=7/2) zero-field pure NQR exact harmonic ladder & 27Al Abragam 2nd-order central shift
+    pr_la = res_mod.NMRProbe("139La", nu_Q_MHz=6.0, eta=0.0)
+    f_nqr = np.sort(np.unique(np.round([float(t["freq_MHz"]) for t in pr_la.transitions(b_ext_T=(0.0, 0.0, 0.0)) if float(t["freq_MHz"]) > 0.1], 8)))
+    nqr_err = float(worst(np.abs(f_nqr - np.array([6.0, 12.0, 18.0]))))
+    pr_al = res_mod.NMRProbe("27Al", nu_Q_MHz=2.4, eta=0.0)
+    b0_al = 16.0
+    nu_l_al = float(pr_al.system.gamma_MHz_per_T) * b0_al
+    trs_al = pr_al.transitions(b_ext_T=(b0_al, 0.0, 0.0))
+    freqs_al = np.array([float(t["freq_MHz"]) for t in trs_al], dtype=np.float64)
+    f_cent_al = float(freqs_al[int(np.argmin(np.abs(freqs_al - nu_l_al)))])
+    shift_al_meas = f_cent_al - nu_l_al
+    shift_al_abr = (2.4 ** 2 / (16.0 * nu_l_al)) * (2.5 * 3.5 - 0.75)
+    abr_err = abs(shift_al_meas - shift_al_abr)
+
+    # 6. Unitary frames (`frames`) & `frame_benchmark`: CompositeFrame spectrum invariance & framed MPS vs ED
+    sp_fr = SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, boundary="torus", Kx=1.0, Ky=1.1, Kz=0.9, h111=0.12)
+    h_fr, _, m_fr = build_pauli_hamiltonian(sp_fr)
+    c_fl = fr_mod.CliffordFrame.from_kitaev_flux_disentangler(sp_fr)
+    c_loc = fr_mod.CliffordFrame(sp_fr.P, [("H", 0, -1), ("CZ", 0, 3), ("S", 2, -1)], name="local_cliff")
+    comp_fr = fr_mod.CompositeFrame([c_fl, c_loc])
+    cert_fr = comp_fr.verify_spectrum_invariance(h_fr, extra_observables=[m_fr.plaquette_pauli_table()], tol=1.0e-11)
+    fr_err = worst(
+        float(cert_fr.max_eigenvalue_diff),
+        float(cert_fr.inverse_roundtrip_frobenius_err),
+        float(cert_fr.max_observable_trace_diff),
+    )
+
+    sp_fb = SpinModelSpec(family="kondo_lattice_1d", n_sites=4, boundary="open", t=0.4, J_K=3.0, J_H=0.1)
+    rep_fb = fb_mod.benchmark_frames(
+        sp_fb,
+        candidates=[fb_mod.FrameCandidateSpec("identity_mps", "mps")],
+        chi_max=16,
+        n_sweeps=6,
+        n_trials=1,
+        include_ed_reference=True,
+        include_equal_time_mps=False,
+        use_cpp=False,
+        seed=seed,
+    )
+    fb_cand = rep_fb["candidates"][0]
+    fb_err = float(fb_cand["ed_abs_energy_error_per_unit"])
+    fb_scale = abs(float(rep_fb["ed_reference"]["energy_per_unit"]))
+
+    # 7. VersorGroupM13 exact cardinality, SL(2)/SU(2) multiplication homomorphism, & FiniteUnitaryMeshM13 inverse
+    ord_ok = bool(ver_mod.VERSOR_ORDER == 8191 * (8191 ** 2 - 1) and ver_mod.VERSOR_ORDER == 2 * (2 ** 13) + 8189 * (2 ** 26))
+    rng_v = np.random.default_rng(int(seed) + 8191)
+    idx_a = np.array([0, 1, 8191, 8192, 16384, int(rng_v.integers(0, ver_mod.VERSOR_ORDER))], dtype=np.int64)
+    idx_b = np.array([1, 8192, 16384, 3, int(rng_v.integers(0, ver_mod.VERSOR_ORDER)), 0], dtype=np.int64)
+    hom_err = 0.0
+    for ia, ib in zip(idx_a, idx_b):
+        prod_idx = int(ver_mod.VersorGroupM13.multiply_indices(int(ia), int(ib)))
+        m_prod = ver_mod.VersorGroupM13.index_to_sl2(prod_idx)
+        m_ref = (ver_mod.VersorGroupM13.index_to_sl2(int(ia)) @ ver_mod.VersorGroupM13.index_to_sl2(int(ib))) % ver_mod.P_MERSENNE
+        hom_err = worst(hom_err, float(worst(np.abs(m_prod - m_ref))))
+        inv_i = int(ver_mod.VersorGroupM13.inverse_index(int(ia)))
+        if int(ver_mod.VersorGroupM13.multiply_indices(int(ia), inv_i)) != 0:
+            hom_err = worst(hom_err, 1.0)
+    mesh_v = ver_mod.FiniteUnitaryMeshM13(num_modes=4, dim_n=16, depth=3, compact_row0=False)
+    ph_v = [rng_v.integers(0, ver_mod.CIRCLE_ORDER, size=mesh_v.N - 1, dtype=np.int64) for _ in range(mesh_v.P)]
+    lay_v = mesh_v.sample_mesh(rng_v)
+    vre, vim = mesh_v.forward_mesh(ph_v, lay_v)
+    rec_v = mesh_v.inverse_mesh(vre, vim, lay_v)
+    mesh_err = float(worst([float(worst(np.abs(x - y))) for x, y in zip(ph_v, rec_v)]))
+    ver_err = worst(0.0 if ord_ok else 1.0, hom_err, mesh_err)
+
+    checks = (
+        CheckRecord("boson_tonks_girardeau_ed_dmrg_vs_jw", bh_jw_err, 1.0e-5 * abs(e_jw_tg), "analytic", abs(e_jw_tg),
+                    subject=("boson",), reference="exact Jordan-Wigner free-fermion sum -2t sum cos(pi m/(L+1))"),
+        CheckRecord("boson_hardcore_xxz_vs_spin_ed_and_bethe", bh_xxz_err, 1.0e-10 * abs(e_xxz_ref), "independent_implementation",
+                    abs(e_xxz_ref), subject=("boson",), against=("impurity",),
+                    reference="SpinHalfXXZChain exact sector ED & Bethe-ansatz K_LL", exact_reference="ED"),
+        CheckRecord("jkgamma_4sublattice_klein_duality", klein_err, 1.0e-11 * abs(float(ed_fm["energy"])), "analytic",
+                    abs(float(ed_fm["energy"])), subject=("jkgamma",), reference="4-sublattice Klein duality (J, K) <-> (-J, K + 2J)"),
+        CheckRecord("jkgamma_camps_and_ed_vs_ftlm_full_ed", jkg_graph_err, 1.0e-4 * abs(e_jkg_ref), "independent_implementation",
+                    abs(e_jkg_ref), subject=("jkgamma",), against=("ftlm",),
+                    reference="FTLM exact_full T->0 diagonalization", exact_reference="ED"),
+        CheckRecord("statevector_floquet_vs_gate_evolution", sv_mat_err, 1.0e-12, "independent_implementation", 1.0,
+                    subject=("statevector",), against=("inline_dense_ed",), reference="dense Floquet operator matrix U_F |psi>",
+                    exact_reference="ED"),
+        CheckRecord("statevector_palindromic_time_reversal", sv_tr_err, 1.0e-12, "analytic", 1.0,
+                    subject=("statevector",), reference="palindromic circuit transpose symmetry U_F^T = U_F"),
+        CheckRecord("lattice_graph_components_vs_full_sector_ed", lgc_err, 1.0e-9 * abs(float(ed_fg_disc["energy"])),
+                    "independent_implementation", abs(float(ed_fg_disc["energy"])), subject=("lattice_graph_components",),
+                    against=("lattice_graph",), reference="full 5-orbital FermionGraphModel sector ED", exact_reference="ED"),
+        CheckRecord("resonance_la139_pure_nqr_and_al27_abragam", worst(nqr_err / 18.0, abr_err / abs(shift_al_abr)), 5.0e-4,
+                    "analytic", 1.0, subject=("resonance",),
+                    reference="139La pure NQR m*nu_Q ladder & 27Al Abragam 2nd-order central shift"),
+        CheckRecord("frames_composite_spectrum_invariance", fr_err, 1.0e-11, "analytic", 1.0,
+                    subject=("frames",), reference="exact unitary spectrum invariance of CompositeFrame(Clifford)"),
+        CheckRecord("frame_benchmark_mps_vs_ed_reference", fb_err, 1.0e-4 * fb_scale, "independent_implementation", fb_scale,
+                    subject=("frame_benchmark",), against=("lab",), reference="exact Kondo-lattice ED reference", exact_reference="ED"),
+        CheckRecord("versor_m13_homomorphism_and_mesh_inverse", ver_err, 1.0e-11, "analytic", 1.0,
+                    subject=("versor",), reference="SL(2, F_8191) group order 8191(8191^2-1), homomorphism & mesh inverse"),
+    )
+    disc = worst(bh_jw_err / abs(e_jw_tg), jkg_graph_err / abs(e_jkg_ref), sv_mat_err, sv_tr_err, lgc_err / abs(float(ed_fg_disc["energy"])), abr_err / abs(shift_al_abr), fr_err, fb_err / fb_scale, ver_err)
+    tol = 5.0e-4
+    return CrossCheckItem(
+        suite="boson_jkgamma_resonance_and_frames",
+        title="1D Bose-Hubbard JW/XXZ, J-K-Gamma Klein Duality, Statevector Floquet, Charge Components, NQR/Abragam, Frames & Versor M13",
+        methods_compared=("BoseHubbard_JW_XXZ", "JKGamma_Klein_GraphED", "Statevector_Floquet", "ChargeComponents_ED", "NQR_Abragam", "UnitaryFrames_VersorM13"),
+        metric_name="max relative discrepancy across Boson, JKGamma, Statevector, Components, NQR, Frames & Versor",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(cert_fr.passed and ord_ok and all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "boson_jw_err": bh_jw_err,
+            "boson_xxz_err": bh_xxz_err,
+            "jkgamma_klein_err": klein_err,
+            "jkgamma_graph_err": jkg_graph_err,
+            "statevector_mat_err": sv_mat_err,
+            "statevector_tr_err": sv_tr_err,
+            "charge_components_err": lgc_err,
+            "nqr_err_MHz": nqr_err,
+            "abragam_rel_err": abr_err / abs(shift_al_abr),
+            "frames_spec_err": fr_err,
+            "frame_benchmark_err": fb_err,
+            "versor_err": ver_err,
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -3267,7 +4305,12 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "sse_qmc": ("Sign-problem-free Directed-Loop SSE QMC vs Exact Gibbs, Twisted-BC Spin Stiffness & Lehmann Matsubara/MaxEnt", _suite_directed_loop_sse_qmc),
     "tj_lattice_and_sw_limit": ("No-double-occupancy d=3 t-J (+3-site) Combinadic ED vs Graded FSA-DMRG, Hubbard O((t/U)^2) SW Limit, Mott 2x Transfer & TFD", _suite_tj_lattice_and_sw_limit),
     "purification_2d_rcm_and_tj": ("2D RCM + FSA-Compressed Hybrid-TDVP Purification (Frustrated Spin 3x3 Kubo & Canonical-N_e Doped t-J 4-Point Pairing vs Exact Gibbs)", _suite_purification_2d_rcm_and_tj),
-    "superconducting_nambu": ("Superconducting Nambu-BdG & Nonlinear Eliashberg (BCS Ratio, Delta=0 Parity, Yosida & s++/d/s+- Hebel-Slichter)", _suite_superconducting_nambu),
+    "superconducting_nambu": ("Superconducting Nambu-BdG & Nonlinear Eliashberg (BCS Ratio, Delta=0 Parity, Peierls Stiffness, Screened Raman & Hebel-Slichter)", _suite_superconducting_nambu),
+    "dynamic_fluctuations_flex_and_nmr": ("Filon Quadrature, Eliashberg/Allen-Dynes, Instability Root, FLEX Gap/HF, Korringa NMR & SIAM", _suite_dynamic_fluctuations_flex_and_nmr),
+    "defect_spin_decoherence_and_odmr": ("Defect Spin Decoherence & ODMR: CCE-2 vs 8D Echo, P1 Kittel-Abrahams, Lindblad/Rabi, Stress, Ruby Pair & Tanabe-Sugano", _suite_defect_spin_decoherence_and_odmr),
+    "defect_electrostatics_neutrality_and_kmc": ("Defect Electrostatics, Charge Neutrality, Symmetry Screening, Substitutional Shells & Excitation kMC", _suite_defect_electrostatics_neutrality_and_kmc),
+    "dfpt_tensors_elasticity_and_distributions": ("DFPT Dielectric LST, Nye Property Tensors, Elasticity, Distribution Quadrature, Superposition CEF, Fitting & Multiplet ED", _suite_dfpt_tensors_elasticity_and_distributions),
+    "boson_jkgamma_resonance_and_frames": ("1D Bose-Hubbard JW/XXZ, J-K-Gamma Klein Duality, Statevector Floquet, Charge Components, NQR/Abragam, Frames & Versor M13", _suite_boson_jkgamma_resonance_and_frames),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -3328,11 +4371,41 @@ _SUITE_ALIASES: Dict[str, str] = {
     "nambu": "superconducting_nambu",
     "sc_nambu": "superconducting_nambu",
     "hebel_slichter": "superconducting_nambu",
+    "filon": "dynamic_fluctuations_flex_and_nmr",
+    "eliashberg": "dynamic_fluctuations_flex_and_nmr",
+    "instability": "dynamic_fluctuations_flex_and_nmr",
+    "flex_gap": "dynamic_fluctuations_flex_and_nmr",
+    "flex_hf": "dynamic_fluctuations_flex_and_nmr",
+    "fluctuation_nmr": "dynamic_fluctuations_flex_and_nmr",
+    "cce": "defect_spin_decoherence_and_odmr",
+    "p1_bath": "defect_spin_decoherence_and_odmr",
+    "open_system": "defect_spin_decoherence_and_odmr",
+    "pulsed_odmr": "defect_spin_decoherence_and_odmr",
+    "nv_stress": "defect_spin_decoherence_and_odmr",
+    "ruby_pair": "defect_spin_decoherence_and_odmr",
+    "fnv": "defect_electrostatics_neutrality_and_kmc",
+    "charge_neutrality": "defect_electrostatics_neutrality_and_kmc",
+    "charge_environment": "defect_electrostatics_neutrality_and_kmc",
+    "defect_screening": "defect_electrostatics_neutrality_and_kmc",
+    "defect_kmc": "defect_electrostatics_neutrality_and_kmc",
+    "dfpt": "dfpt_tensors_elasticity_and_distributions",
+    "property_tensors": "dfpt_tensors_elasticity_and_distributions",
+    "elasticity": "dfpt_tensors_elasticity_and_distributions",
+    "distributions": "dfpt_tensors_elasticity_and_distributions",
+    "cef_superposition": "dfpt_tensors_elasticity_and_distributions",
+    "fitting": "dfpt_tensors_elasticity_and_distributions",
+    "boson": "boson_jkgamma_resonance_and_frames",
+    "jkgamma": "boson_jkgamma_resonance_and_frames",
+    "statevector": "boson_jkgamma_resonance_and_frames",
+    "components": "boson_jkgamma_resonance_and_frames",
+    "resonance": "boson_jkgamma_resonance_and_frames",
+    "frames": "boson_jkgamma_resonance_and_frames",
+    "versor": "boson_jkgamma_resonance_and_frames",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 23 built-in multi-method verification suites and their descriptions."""
+    """Lists all 28 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -3346,8 +4419,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 23
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,symmetry,rixs,sdw,sse,tj,purification_2d,nambu"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 28
+    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson"` for a subset).
     """
     t0 = time.perf_counter()
     if isinstance(suites, str):

@@ -185,6 +185,139 @@ class TestLiteratureValues(unittest.TestCase):
 
         assert_falsifiable(passes, 0.0, 0.01, what="Sandvik (1997) exact 4x4 values")
 
+    def test_makov_payne_1995_fnv_rejects_a_one_percent_dielectric_constant(self):
+        from equipoise.defect_candidates import compute_fnv_charge_correction
+
+        l_sc = 10.0
+        # ref: Makov & Payne, PRB 51, 4014 (1995): simple-cubic Madelung constant alpha_SC = 2.837297479; e^2/(4 pi eps_0) = 14.39964547842567 eV A.
+        e_mad = 2.837297479 * 14.39964547842567 / (2.0 * 5.7 * l_sc)
+
+        def passes(eps):
+            res = compute_fnv_charge_correction(np.diag([l_sc, l_sc, l_sc]), -1, eps, gaussian_width_A=0.8)
+            # definition: 1e-5 relative tolerance on the isolated-charge Makov-Payne Madelung energy.
+            return abs(float(res["total_correction_eV"]) - e_mad) <= 1.0e-5 * e_mad
+
+        assert_falsifiable(passes, 5.7, 5.7 * 1.01, what="Makov & Payne (1995) FNV Madelung energy")
+
+    def test_edlen_birch_downs_air_index_rejects_shifted_wavelength(self):
+        from equipoise.fitting import edlen_air_refractive_index
+
+        # ref: Birch & Downs, Metrologia 30, 155 (1993) / Edlen (1966): dry air (n - 1) = 2.76531e-4 at He-Ne 632.991 nm.
+        lit_n_m1 = 2.76531e-4
+
+        def passes(lam_nm):
+            # definition: 5e-9 tolerance in (n - 1) (~1.8e-5 relative).
+            return abs(float(edlen_air_refractive_index(lam_nm)) - 1.0 - lit_n_m1) <= 5.0e-9
+
+        # ref: He-Ne vacuum wavelength 632.991 nm vs 2 nm shifted wavelength 635.0 nm.
+        assert_falsifiable(passes, 632.991, 635.0, what="Birch & Downs (1993) / Edlen (1966) standard dry air index")
+
+    def test_tanabe_sugano_1954_ruby_2e_rejects_shifted_racah_b(self):
+        from equipoise.single_ion import solve_single_ion
+
+        def passes(b_cm1):
+            # ref: Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 766 (1954) Table III: Cr3+ ruby 10Dq=18000, B=650, C=3210 cm^-1 -> 2E ~ 14418 cm^-1.
+            ion = solve_single_ion(
+                {
+                    "shell": "d3",
+                    "energy_unit": "cm-1",
+                    "crystal_field": {"ten_Dq": 18000.0, "racah_B": b_cm1, "racah_C": 3210.0},
+                    "soc": 0.0,
+                }
+            )
+            # ref: CODATA 2018 1 meV = 8.06554393734921 cm^-1.
+            e_cm1 = np.asarray(ion.energies_meV, dtype=np.float64) * 8.06554393734921
+            e_cm1 = e_cm1 - e_cm1[0]
+            de_2e = float(e_cm1[e_cm1 > 100.0][0])
+            # definition: within 250 cm^-1 of the ruby R-line 2E energy 14418 cm^-1.
+            return abs(de_2e - 14418.0) <= 250.0
+
+        assert_falsifiable(passes, 650.0, 800.0, what="Tanabe & Sugano (1954) ruby 2E doublet")
+
+
+class TestNewSuiteNegativeControls(unittest.TestCase):
+    """Negative controls for the new defect, materials, and dynamical cross-check suites."""
+
+    def test_cce2_coupled_echo_rejects_cce1_approximation(self):
+        from equipoise import abinitio as ab
+        from equipoise import cce as cce_mod
+        from equipoise import resonance as res_mod
+
+        lat = np.diag([40.0, 40.0, 40.0])
+        pts = [(0.0, 0.0, 2.0), (0.0, 0.0, 3.35)]
+        sites = [ab.CrystalSite(i, f"C{i}", "C", tuple(np.array(p) / 40.0), p) for i, p in enumerate(pts)]
+        b_z = 0.50
+        t_grid = np.linspace(0.0, 3.0, 9)
+        gam_13c = res_mod.NUCLEAR_ISOTOPES["13C"].gamma_MHz_per_T
+        sx2 = 0.5 * np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+        sy2 = 0.5 * np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
+        sz2 = 0.5 * np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
+        id2 = np.eye(2, dtype=np.complex128)
+        ms_full = np.kron(np.kron(np.diag([0.0, -1.0]).astype(np.complex128), id2), id2)
+        i_ops = [[np.kron(np.kron(id2, s if k == 0 else id2), s if k == 1 else id2) for s in (sx2, sy2, sz2)] for k in range(2)]
+        # ref: CODATA 2018 exact SI constants mu_0/(4 pi), mu_B, h, and NV g_e = 2.0028.
+        mu0_4pi, mu_b_si, h_si = 1.0e-7, 9.2740100783e-24, 6.62607015e-34
+        h_8d = np.zeros((8, 8), dtype=np.complex128)
+        for n_c in range(2):
+            r_m = pts[n_c][2] * 1.0e-10
+            a_zz = (mu0_4pi * 2.0028 * mu_b_si * (gam_13c * 1.0e6) / (r_m ** 3)) * 2.0
+            h_8d += a_zz * (ms_full @ i_ops[n_c][2]) - (gam_13c * 1.0e6 * b_z) * i_ops[n_c][2]
+        r12_m = abs(pts[1][2] - pts[0][2]) * 1.0e-10
+        d12_hz = mu0_4pi * h_si * ((gam_13c * 1.0e6) ** 2) / (r12_m ** 3)
+        h_8d += d12_hz * (i_ops[0][0] @ i_ops[1][0] + i_ops[0][1] @ i_ops[1][1] - 2.0 * (i_ops[0][2] @ i_ops[1][2]))
+        rho_coh = np.kron(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.complex128), np.eye(4, dtype=np.complex128) / 4.0)
+        pi_x = np.kron(np.kron(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), id2), id2)
+        sig_rd = np.kron(np.kron(np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128), id2), id2)
+        ev, vec = np.linalg.eigh(h_8d)
+        l_ref = np.empty(t_grid.size, dtype=np.complex128)
+        for it, tm in enumerate(t_grid):
+            u_h = (vec * np.exp(-1.0j * np.pi * ev * (tm * 1.0e-3))) @ vec.conj().T
+            u_e = pi_x @ u_h @ pi_x @ u_h
+            l_ref[it] = np.conj(np.trace(sig_rd @ (u_e @ rho_coh @ u_e.conj().T)))
+
+        def passes(order):
+            sp = cce_mod.CCESpec(
+                structure_or_cif=ab.CrystalStructure(lat, sites),
+                center_cart_A=(0.0, 0.0, 0.0),
+                bath_radius_A=8.0,
+                pair_cutoff_A=8.0,
+                order=order,
+                qubit_ms=(0.0, -1.0),
+                g_electron=2.0028,
+                quantization_axis=(0.0, 0.0, 1.0),
+                b_ext_T=(0.0, 0.0, b_z),
+                abundance_overrides={"13C": 1.0, "C": 1.0},
+            )
+            res = cce_mod.evaluate_cce_realization(sp, t_grid, realization_seed=1, use_cpp=True)
+            coh = np.asarray(res["coherence_cce2"] if order == 2 else res["coherence_cce1"])
+            # definition: exact 2-spin CCE-2 matches 8D coupled echo within 1e-9; CCE-1 omits pair flip-flop.
+            return float(np.max(np.abs(np.abs(coh) - np.abs(l_ref)))) <= 1.0e-9
+
+        assert_falsifiable(passes, 2, 1, what="CCE-2 vs 8D coupled Hahn echo")
+
+    def test_palindromic_floquet_time_reversal_rejects_chiral_schedule(self):
+        from equipoise.statevector import ExchangeSpinSimulator
+
+        def passes(palindromic):
+            sim = ExchangeSpinSimulator(num_data=2, num_ancillas=2, depth=3, interaction="heisenberg", palindromic=palindromic)
+            circ = sim.sample_circuit(np.random.default_rng(61))
+            # definition: exact time-reversal invariance Theta U_F Theta^-1 = U_F^-1 for palindromic cycles.
+            return float(sim.floquet_time_reversal_error(circ)) <= 1.0e-12
+
+        assert_falsifiable(passes, True, False, what="palindromic Floquet time-reversal invariance")
+
+    def test_jkgamma_klein_duality_rejects_untransformed_kitaev_coupling(self):
+        from equipoise.jkgamma import JKGammaJ3Honeycomb
+
+        e_ref = float(JKGammaJ3Honeycomb(2, 2, J=0.5, K=-1.0, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()["energy"])
+
+        def passes(k_dual):
+            e_d = float(JKGammaJ3Honeycomb(2, 2, J=-0.5, K=k_dual, bc_x="periodic", bc_y="periodic").exact_lanczos_ed()["energy"])
+            # definition: exact 4-sublattice Klein duality (J, K) <-> (-J, K + 2J).
+            return abs(e_d - e_ref) <= 1.0e-11 * abs(e_ref)
+
+        assert_falsifiable(passes, 0.0, -1.0, what="4-sublattice J-K-Gamma Klein duality")
+
 
 class TestExactReferenceField(unittest.TestCase):
     def test_unknown_method_and_wrong_kind_are_refused(self):

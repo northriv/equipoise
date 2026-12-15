@@ -6,6 +6,10 @@ All notable changes to Equipoise are listed here, newest first.
 
 ### Added
 
+- **Full 75/75 module strong verification coverage (28 cross-check suites, 146 checks)** (`src/equipoise/cross_check.py`, `docs/verification_map.{json,svg,ja.svg,html}`, `tests/test_cross_check_strength.py`):
+  - Added 5 canonical cross-check suites covering all 37 previously unmapped modules across `electrons`, `defects`, `materials`, `ground`, `dynamics`, and `sampling`: `dynamic_fluctuations_flex_and_nmr`, `defect_spin_decoherence_and_odmr`, `defect_electrostatics_neutrality_and_kmc`, `dfpt_tensors_elasticity_and_distributions`, and `boson_jkgamma_resonance_and_frames` (`75/75` modules strongly verified, `0` unmapped, `0` weak-only).
+  - Added 4 published-literature benchmarks (`Allen & Dynes 1975`, `Tanabe & Sugano 1954`, `Makov & Payne 1995`, `Birch & Downs 1993 / Edlén 1966`) plus `assert_falsifiable` negative controls in `tests/test_cross_check_strength.py`.
+  - Tightened `metts_chi_zz_vs_exact_full` in `finite_t_four_way` (`n_samples = 768`, 16 blocks × 48 samples), eliminating its weak flag (`16` weak checks overall, down from `17`).
 - **Verification rules and their enforcement** (`docs/verification_policy.md`, `docs/verification_policy.ja.md`, `CLAUDE.md`):
   - `equipoise.verification`: `CheckRecord(name, measured, tolerance, reference_kind, signal_scale, weakness)` with reference kinds `analytic`, `independent_implementation`, `literature`, `self_consistency` and `same_code_regression`.
   - Also in `equipoise.verification`: NaN-safe `worst()` / `within()`, `batch_zscore()` (distance to a reference in units of the batch standard error) and `assert_falsifiable()` (negative controls).
