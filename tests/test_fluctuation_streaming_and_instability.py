@@ -162,7 +162,8 @@ class TestFluctuationStreamingWarmStartAndInstability(unittest.TestCase):
         # 1. Exact parity between 1-chunk (unstreamed) and 5-chunk streamed dynamic Eliashberg (C++ & Py)
         wtb4, kern4 = _make_toy_multiorbital_stack(2, U=1.15, J_hund=0.184)
         ns4 = fp.normal_state(wtb4, nk=16, kT=0.05, density=3.0)
-        for use_cpp in (True, False):
+        # Without the C++ kernels use_cpp=True falls back to the same Python path, so run that once.
+        for use_cpp in (True, False) if fp._try_load_rpa_cpp() is not None else (False,):
             ref_1 = fe.run_linearized_eliashberg(
                 ns4, kern4, n_matsubara=10, nk_fs=12, force_chunk_size=20, solve_comparison_variants=False, use_cpp=use_cpp
             )
@@ -197,15 +198,23 @@ class TestFluctuationStreamingWarmStartAndInstability(unittest.TestCase):
                 _cpp.set_max_threads(prev_th)
 
         # 3. 8-orbital 4-layer two-orbital stack (`P = 16`, `32x32`, `M = 48` -> `n_boson = 96`, unstreamed X0 = 402.7 MB):
-        #    (a) Stoner-unstable U=1.30 aborts immediately (`stoner_unstable`) without OOM or higher-frequency chunks;
-        #    (b) Paramagnetic U=0.80 streams cleanly across `>= 6` bounded-memory chunks (`max_chunk_bytes = 64 MB`)!
+        #    Stoner-unstable U=1.30 aborts immediately (`stoner_unstable`) without OOM or higher-frequency chunks.
+        #    The paramagnetic stream of the same stack is the next test.
         wtb8_u, kern8_u = _make_toy_multiorbital_stack(4, U=1.30, J_hund=0.208)
         ns8 = fp.normal_state(wtb8_u, nk=32, kT=0.05, density=6.0)
         with self.assertRaises(fp.FluctuationPairingRefusal) as ctx8:
             fe.run_linearized_eliashberg(ns8, kern8_u, n_matsubara=48, nk_fs=20, max_chunk_bytes=64.0e6, solve_comparison_variants=False)
         self.assertEqual(ctx8.exception.structured["reason"], "stoner_unstable")
 
-        _, kern8_p = _make_toy_multiorbital_stack(4, U=0.80, J_hund=0.128)
+    # The paramagnetic stream of the 8-orbital stack takes 48-83 min in the pure-Python CI jobs and about
+    # 30 s in the Linux C++ one. Streaming parity against the unstreamed path is checked in pure Python by
+    # part 1 of the test above, on the 4-orbital stack.
+    @unittest.skipUnless(fp._try_load_rpa_cpp() is not None, "needs the C++ RPA kernels: about an hour in pure Python")
+    def test_8orb_paramagnetic_stack_streams_in_bounded_memory_chunks(self) -> None:
+        # 8-orbital 4-layer two-orbital stack at U=0.80 (paramagnetic) streams cleanly across `>= 6`
+        # bounded-memory chunks (`max_chunk_bytes = 64 MB`, unstreamed X0 = 402.7 MB).
+        wtb8, kern8_p = _make_toy_multiorbital_stack(4, U=0.80, J_hund=0.128)
+        ns8 = fp.normal_state(wtb8, nk=32, kT=0.05, density=6.0)
         el8 = fe.run_linearized_eliashberg(
             ns8,
             kern8_p,

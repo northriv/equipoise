@@ -5081,6 +5081,32 @@ def list_cross_check_suites() -> List[Dict[str, str]]:
     ]
 
 
+def resolve_cross_check_suites(suites: str | Sequence[str] = "all") -> List[str]:
+    """
+    Resolves a suite selection (`"all"`, a comma-separated string or a list of suite names and
+    aliases) to the registry names `verify_cross_methods` would run, in run order and without
+    duplicates, without running any suite. Raises `ValueError` on an unknown name.
+    """
+    if isinstance(suites, str):
+        raw_tokens = [tok.strip().lower() for tok in suites.split(",") if tok.strip()]
+    else:
+        raw_tokens = [str(tok).strip().lower() for tok in suites if str(tok).strip()]
+
+    if not raw_tokens or raw_tokens == ["all"]:
+        return list(_SUITE_REGISTRY.keys())
+    selected_keys: List[str] = []
+    for tok in raw_tokens:
+        if tok == "all":
+            return list(_SUITE_REGISTRY.keys())
+        resolved = _SUITE_ALIASES.get(tok, tok)
+        if resolved not in _SUITE_REGISTRY:
+            valid = ", ".join(list(_SUITE_REGISTRY.keys()) + sorted(_SUITE_ALIASES.keys()))
+            raise ValueError(f"Unknown cross-check suite {tok!r}. Valid suites/aliases: {valid}")
+        if resolved not in selected_keys:
+            selected_keys.append(resolved)
+    return selected_keys
+
+
 def verify_cross_methods(
     suites: str | Sequence[str] = "all",
     *,
@@ -5092,26 +5118,7 @@ def verify_cross_methods(
     domains; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson"` for a subset).
     """
     t0 = time.perf_counter()
-    if isinstance(suites, str):
-        raw_tokens = [tok.strip().lower() for tok in suites.split(",") if tok.strip()]
-    else:
-        raw_tokens = [str(tok).strip().lower() for tok in suites if str(tok).strip()]
-
-    if not raw_tokens or raw_tokens == ["all"]:
-        selected_keys = list(_SUITE_REGISTRY.keys())
-    else:
-        selected_keys = []
-        for tok in raw_tokens:
-            if tok == "all":
-                selected_keys = list(_SUITE_REGISTRY.keys())
-                break
-            resolved = _SUITE_ALIASES.get(tok, tok)
-            if resolved not in _SUITE_REGISTRY:
-                valid = ", ".join(list(_SUITE_REGISTRY.keys()) + sorted(_SUITE_ALIASES.keys()))
-                raise ValueError(f"Unknown cross-check suite {tok!r}. Valid suites/aliases: {valid}")
-            if resolved not in selected_keys:
-                selected_keys.append(resolved)
-
+    selected_keys = resolve_cross_check_suites(suites)
     items: List[CrossCheckItem] = []
     for sk in selected_keys:
         _, fn = _SUITE_REGISTRY[sk]

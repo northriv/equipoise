@@ -509,6 +509,7 @@ from .cross_check import (
     compare_dynamical_solvers,
     compare_finite_t_solvers,
     list_cross_check_suites,
+    resolve_cross_check_suites,
     verify_cross_methods,
 )
 from .lattice_graph import (
@@ -1222,6 +1223,7 @@ __all__ = [
     "compare_finite_t_solvers",
     "compare_dynamical_solvers",
     "list_cross_check_suites",
+    "resolve_cross_check_suites",
     "verify_cross_methods",
     "CrystalSpinGraph",
     "FermionGraphModel",

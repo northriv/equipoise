@@ -35,17 +35,34 @@ class TestMultiMethodCrossCheck(unittest.TestCase):
         tbl = rep.format_table()
         self.assertIn("29/29 PASSED", tbl)
 
-        # Subset & alias resolution
-        sub = eq.verify_cross_methods(
-            "kitaev,toric,thermo,spin_ice,symmetry,tpq,continuation,rixs,sdw,sse,tj,purification_2d,nambu,filon,cce,fnv,dfpt,boson,cpp",
-            seed=42,
-            raise_on_failure=True,
+        # Subset & alias resolution, checked without running the suites again: the "all" run above
+        # already ran every one of them, and running 19 of them a second time took ~45 % of this test.
+        keys = eq.resolve_cross_check_suites(
+            "kitaev,toric,thermo,spin_ice,symmetry,tpq,continuation,rixs,sdw,sse,tj,purification_2d,nambu,filon,cce,fnv,dfpt,boson,cpp"
         )
-        self.assertEqual(len(sub.items), 19)
+        # definition: the alias table `_SUITE_ALIASES` of equipoise/cross_check.py, in the order given
+        expected_keys = [
+            "kitaev_representations", "stabilizer_toric_code", "finite_t_four_way", "spin_ice_cmc_and_ewald",
+            "automatic_symmetry_reduction", "tpq_and_zero_t_mps_dynamics", "analytic_continuation_spectroscopy",
+            "rixs_and_magnetic_raman", "broken_symmetry_sdw_rpa", "sse_qmc", "tj_lattice_and_sw_limit",
+            "purification_2d_rcm_and_tj", "superconducting_nambu", "dynamic_fluctuations_flex_and_nmr",
+            "defect_spin_decoherence_and_odmr", "defect_electrostatics_neutrality_and_kmc",
+            "dfpt_tensors_elasticity_and_distributions", "boson_jkgamma_resonance_and_frames",
+            "cpp_python_parity_and_thread_invariance",
+        ]
+        self.assertEqual(keys, expected_keys)
+        self.assertEqual(eq.resolve_cross_check_suites("all"), [it.suite for it in rep.items])
+        self.assertEqual(eq.resolve_cross_check_suites(["toric", "stabilizer", " TORIC "]), ["stabilizer_toric_code"])
+
+        # A subset still runs end to end, on three of the fastest suites (under 0.5 s each with the C++ build).
+        sub = eq.verify_cross_methods("spin_ice,rixs,sdw", seed=42, raise_on_failure=True)
+        self.assertEqual([it.suite for it in sub.items], ["spin_ice_cmc_and_ewald", "rixs_and_magnetic_raman", "broken_symmetry_sdw_rpa"])
         self.assertTrue(sub.all_passed)
 
         with self.assertRaises(ValueError):
             eq.verify_cross_methods("nonexistent_suite_name")
+        with self.assertRaises(ValueError):
+            eq.resolve_cross_check_suites("kitaev,nonexistent_suite_name")
 
     def test_compare_finite_t_solvers_xx_kitaev_and_guardrail_refusal(self) -> None:
         # 1. Open 1D XX chain: 5-way finite-T comparison (JW, exact_full, U(1) sectors, purification, FTLM)
