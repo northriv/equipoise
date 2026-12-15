@@ -71,8 +71,10 @@ Requires a C++20 compiler (`g++ >= 11` / `clang++ >= 14` / MSVC), `Eigen3` heade
 
 On Linux the extension is built with `-DKAMEPOOLALLOC_DLOPEN_SAFE_TLS=1` (set automatically by `setup.py`): `kamepoolalloc` normally declares its ~27 KiB of per-thread state as initial-exec TLS, which only fits when the library is loaded at process start (`LD_PRELOAD` or a normal `-l` link) and makes a `dlopen()`ed CPython extension fail with `ImportError: cannot allocate memory in static TLS block`. The flag switches those variables to the default dynamic TLS model; it is valid only because this build defines `KAMEPOOLALLOC_NO_LIBC_INTERPOSE` and not `KAMEPOOLALLOC_FULL_INTERCEPT` (the pool never replaces libc `malloc`, so glibc's DTV growth cannot recurse into it), and the header refuses the flag otherwise (upstream KAME `8686b091b`, `§tls-dlopen` / INV-22).
 
+On Linux, `setup.py` also links OpenBLAS when it finds one (`pkg-config openblas`, or `libopenblas.so` in the usual library directories; `EQUIPOISE_LAPACK_LIBS="-L/path -lopenblas"` names one, `EQUIPOISE_LAPACK=0` turns it off) and prints which it used. The thin SVDs of the purification and MPS code then call LAPACK `zgesdd`, as they do through Accelerate on macOS; without it they use Eigen's `BDCSVD`, which made the C++ purification of a 24-site t-J ladder (chi = 16) about three times slower than the pure-Python path. The extension sets OpenBLAS to one thread (`openblas_set_num_threads(1)`) and parallelises over its own loops, so results do not depend on how many of those run at once.
+
 ```bash
-# Ubuntu / Debian: sudo apt-get install -y build-essential libeigen3-dev
+# Ubuntu / Debian: sudo apt-get install -y build-essential libeigen3-dev libopenblas-dev
 python3 cpp/setup.py build_ext --inplace
 python3 cpp/test_cpp.py
 python3 cpp/benchmark.py

@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import platform
+import shlex
 import subprocess
+import sysconfig
+import tempfile
 from pathlib import Path
 from pybind11.setup_helpers import Pybind11Extension, build_ext
 from setuptools import setup
@@ -46,6 +50,52 @@ def _find_eigen_include() -> str:
     raise RuntimeError("Eigen3 headers not found. Set EIGEN3_INCLUDE_DIR=/path/to/eigen3.")
 
 
+def _links_zgesdd(link_args: list[str]) -> bool:
+    """True if a C program calling `zgesdd_` links with `link_args`."""
+    cc = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "cc")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "probe.c"
+        src.write_text("void zgesdd_(void);\nint main(void) { void (*volatile f)(void) = zgesdd_; return f == 0; }\n")
+        try:
+            res = subprocess.run([*cc, str(src), "-o", str(Path(tmp) / "probe"), *link_args], capture_output=True)
+        except OSError:
+            return False
+        return res.returncode == 0
+
+
+def _find_linux_openblas() -> tuple[list[str], str] | None:
+    """
+    Link arguments for an OpenBLAS that carries LAPACK, or None. Order: `EQUIPOISE_LAPACK=0` turns
+    LAPACK off; `EQUIPOISE_LAPACK_LIBS` gives the link arguments (an OpenBLAS is assumed); else
+    `pkg-config openblas`; else a `libopenblas.so` in a usual library directory.
+    """
+    if os.environ.get("EQUIPOISE_LAPACK", "").strip().lower() in ("0", "off", "no", "false"):
+        return None
+    user = os.environ.get("EQUIPOISE_LAPACK_LIBS")
+    if user:
+        return shlex.split(user), "EQUIPOISE_LAPACK_LIBS"
+    candidates: list[tuple[list[str], str]] = []
+    try:
+        out = subprocess.check_output(["pkg-config", "--libs", "openblas"], text=True, stderr=subprocess.DEVNULL)
+        args = shlex.split(out)
+        rpaths = [f"-Wl,-rpath,{a[2:]}" for a in args if a.startswith("-L")]
+        candidates.append((args + rpaths, "pkg-config openblas"))
+    except Exception:
+        pass
+    dirs = sorted(glob.glob("/usr/lib/*-linux-gnu")) + ["/usr/lib64", "/usr/lib", "/usr/local/lib", "/opt/OpenBLAS/lib"]
+    conda = os.environ.get("CONDA_PREFIX")
+    if conda:
+        dirs.insert(0, str(Path(conda) / "lib"))
+    for d in dirs:
+        if (Path(d) / "libopenblas.so").exists():
+            candidates.append(([f"-L{d}", "-lopenblas", f"-Wl,-rpath,{d}"], f"{d}/libopenblas.so"))
+    for args, origin in candidates:
+        if _links_zgesdd(args):
+            return args, origin
+    return None
+
+
+eigen_inc = _find_eigen_include()
 eigen_inc = _find_eigen_include()
 extra_compile_args = ["-O3"]
 extra_link_args: list[str] = []
@@ -97,6 +147,17 @@ else:
     if arch in ("x86_64", "amd64"):
         extra_compile_args.append("-mcx16")
     extra_link_args = ["-pthread"]
+    # The thin SVDs of the C++ purification / MPS code call LAPACK zgesdd when a LAPACK is linked (always
+    # on macOS through Accelerate). Without it they fall back to Eigen's BDCSVD, ~2-3x slower on the
+    # zip-up matrices (288 x 288 complex: 52 ms + checks vs 31 ms). Install e.g. libopenblas-dev.
+    openblas = None if os.environ.get("EQUIPOISE_PORTABLE_CPP") == "1" else _find_linux_openblas()
+    if openblas is not None:
+        lapack_args, lapack_origin = openblas
+        define_macros += [("EQUIPOISE_HAVE_LAPACK", "1"), ("EQUIPOISE_LAPACK_OPENBLAS", "1")]
+        extra_link_args += lapack_args
+        print(f"equipoise_cpp: LAPACK SVD via OpenBLAS ({lapack_origin}): {' '.join(lapack_args)}")
+    else:
+        print("equipoise_cpp: no OpenBLAS found; thin SVDs use Eigen BDCSVD (install libopenblas-dev for LAPACK zgesdd)")
 
 setup(
     name="equipoise_cpp",

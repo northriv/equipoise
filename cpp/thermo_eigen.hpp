@@ -36,7 +36,15 @@
 
 #include "kame_concurrency.hpp"
 
-#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
+// LAPACK thin SVDs: Accelerate on macOS, or the OpenBLAS that cpp/setup.py found and linked on Linux
+// (EQUIPOISE_HAVE_LAPACK). Without either, thin_svd_rowmat uses Eigen's BDCSVD.
+#if (defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)) || defined(EQUIPOISE_HAVE_LAPACK)
+#define EQUIPOISE_LAPACK_SVD 1
+#endif
+
+#if defined(EQUIPOISE_LAPACK_SVD) && defined(__APPLE__)
+#define EQUIPOISE_LAPACK_CHARLEN_1
+#define EQUIPOISE_LAPACK_CHARLEN_2
 extern "C" void zgesdd_(
     const char* jobz,
     const int* m,
@@ -71,6 +79,23 @@ extern "C" void zgesvd_(
     double* rwork,
     int* info
 );
+#elif defined(EQUIPOISE_LAPACK_SVD)
+// gfortran calling convention: a hidden length follows the other arguments for each CHARACTER argument.
+#define EQUIPOISE_LAPACK_CHARLEN_1 , std::size_t{1}
+#define EQUIPOISE_LAPACK_CHARLEN_2 , std::size_t{1}, std::size_t{1}
+extern "C" void zgesdd_(
+    const char* jobz, const int* m, const int* n, std::complex<double>* a, const int* lda, double* s,
+    std::complex<double>* u, const int* ldu, std::complex<double>* vt, const int* ldvt,
+    std::complex<double>* work, const int* lwork, double* rwork, int* iwork, int* info, std::size_t jobz_len
+);
+extern "C" void zgesvd_(
+    const char* jobu, const char* jobvt, const int* m, const int* n, std::complex<double>* a, const int* lda,
+    double* s, std::complex<double>* u, const int* ldu, std::complex<double>* vt, const int* ldvt,
+    std::complex<double>* work, const int* lwork, double* rwork, int* info, std::size_t jobu_len, std::size_t jobvt_len
+);
+#endif
+#if defined(EQUIPOISE_LAPACK_OPENBLAS)
+extern "C" void openblas_set_num_threads(int num_threads);
 #endif
 
 namespace equipoise {
@@ -308,6 +333,44 @@ inline void apply_mpo_site_phys_dense_transposed(
     );
 }
 
+// Deterministic probe with unit-modulus entries x_j = exp(2 pi i frac(j g)).
+inline Eigen::VectorXcd svd_probe_vector(Eigen::Index n, double g) {
+    Eigen::VectorXcd x(n);
+    for (Eigen::Index j = 0; j < n; ++j) {
+        const double ph = 2.0 * 3.14159265358979323846 * std::fmod(static_cast<double>(j) * g, 1.0);
+        x(j) = cd_t(std::cos(ph), std::sin(ph));
+    }
+    return x;
+}
+
+inline constexpr double kSvdProbeG[2] = {0.6180339887498949, 0.7548776662466927};
+
+// max over two probes of ||(A - U diag(s) V^H) x||^2. For unit-modulus x with independent phases,
+// E ||E x||^2 = ||E||_F^2, so this checks ||A - U S V^H||_F^2 at O(mn) cost instead of an O(mnk) GEMM.
+inline double svd_reconstruction_probe_sq(
+    const Eigen::MatrixXcd& a, const Eigen::MatrixXcd& u, const Eigen::VectorXd& s, const Eigen::MatrixXcd& vh
+) {
+    double worst_sq = 0.0;
+    for (double g : kSvdProbeG) {
+        const Eigen::VectorXcd x = svd_probe_vector(a.cols(), g);
+        const Eigen::VectorXcd vx = vh * x;
+        const Eigen::VectorXcd r = a * x - u * (s.cast<cd_t>().cwiseProduct(vx));
+        worst_sq = std::max(worst_sq, r.squaredNorm());
+    }
+    return worst_sq;
+}
+
+// max over two probes of ||(Q^H Q - I) y||^2, the same estimate of ||Q^H Q - I||_F^2 for the k columns of Q.
+inline double svd_isometry_probe_sq(const Eigen::MatrixXcd& q) {
+    double worst_sq = 0.0;
+    for (double g : kSvdProbeG) {
+        const Eigen::VectorXcd y = svd_probe_vector(q.cols(), g);
+        const Eigen::VectorXcd qy = q * y;
+        worst_sq = std::max(worst_sq, (q.adjoint() * qy - y).squaredNorm());
+    }
+    return worst_sq;
+}
+
 inline void thin_svd_rowmat(
     const RowMatXcd& mat,
     RowMatXcd& u_out,
@@ -326,8 +389,14 @@ inline void thin_svd_rowmat(
         return;
     }
 
-#if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
+#if defined(EQUIPOISE_LAPACK_SVD)
     {
+#if defined(EQUIPOISE_LAPACK_OPENBLAS)
+        // Run OpenBLAS on the calling thread: the extension parallelises over its own loops, and these
+        // SVDs (a few hundred rows) gain nothing from BLAS threads (numpy, 288 x 288: 31 ms on 1, 33 ms on 4).
+        static const bool openblas_single_thread = [] { openblas_set_num_threads(1); return true; }();
+        (void)openblas_single_thread;
+#endif
         const char jobz = 'S';
         const int mi = static_cast<int>(m);
         const int ni = static_cast<int>(n);
@@ -350,16 +419,16 @@ inline void thin_svd_rowmat(
         int lwork = -1;
         int info = 0;
         zgesdd_(&jobz, &mi, &ni, a_work.data(), &lda, s_vec.data(), u_col.data(), &ldu,
-                vt_col.data(), &ldvt, &wk_opt, &lwork, rwork.data(), iwork.data(), &info);
+                vt_col.data(), &ldvt, &wk_opt, &lwork, rwork.data(), iwork.data(), &info EQUIPOISE_LAPACK_CHARLEN_1);
         if (info == 0) {
             lwork = std::max(1, static_cast<int>(std::real(wk_opt)));
             std::vector<cd_t> work(static_cast<size_t>(lwork));
             zgesdd_(&jobz, &mi, &ni, a_work.data(), &lda, s_vec.data(), u_col.data(), &ldu,
-                    vt_col.data(), &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info);
+                    vt_col.data(), &ldvt, work.data(), &lwork, rwork.data(), iwork.data(), &info EQUIPOISE_LAPACK_CHARLEN_1);
             bool sdd_ok = (info == 0) && s_vec.allFinite() && u_col.allFinite() && vt_col.allFinite();
             if (sdd_ok && ref_sq > 0.0) {
-                const double recon_sq = (u_col * s_vec.asDiagonal() * vt_col - col_mat).squaredNorm();
-                if (!(recon_sq <= 1.0e-18 * ref_sq)) sdd_ok = false;
+                // Probe check instead of forming the full U S V^H product (O(mnk)).
+                if (!(svd_reconstruction_probe_sq(col_mat, u_col, s_vec, vt_col) <= 1.0e-18 * ref_sq)) sdd_ok = false;
             }
             if (sdd_ok) {
                 u_out = u_col;
@@ -376,12 +445,12 @@ inline void thin_svd_rowmat(
         lwork = -1;
         info = 0;
         zgesvd_(&jobz, &jobz, &mi, &ni, a_work.data(), &lda, s_vec.data(), u_col.data(), &ldu,
-                vt_col.data(), &ldvt, &wk_opt, &lwork, rwork_svd.data(), &info);
+                vt_col.data(), &ldvt, &wk_opt, &lwork, rwork_svd.data(), &info EQUIPOISE_LAPACK_CHARLEN_2);
         if (info == 0) {
             lwork = std::max(1, static_cast<int>(std::real(wk_opt)));
             std::vector<cd_t> work(static_cast<size_t>(lwork));
             zgesvd_(&jobz, &jobz, &mi, &ni, a_work.data(), &lda, s_vec.data(), u_col.data(), &ldu,
-                    vt_col.data(), &ldvt, work.data(), &lwork, rwork_svd.data(), &info);
+                    vt_col.data(), &ldvt, work.data(), &lwork, rwork_svd.data(), &info EQUIPOISE_LAPACK_CHARLEN_2);
             if (info == 0 && s_vec.allFinite() && u_col.allFinite() && vt_col.allFinite()) {
                 u_out = u_col;
                 s_out = std::move(s_vec);
@@ -399,16 +468,15 @@ inline void thin_svd_rowmat(
     // Guard against Eigen 3.4 BDCSVD<MatrixXcd> complex divide-and-conquer bugs on block-sparse /
     // degenerate TFD tensors: BDCSVD can either emit NaNs OR silently corrupt degenerate singular
     // subspaces (breaking ||U S V^H - M||_F or isometry U^H U = I without NaNs).
+    // The checks use two probe vectors (O(mn)) instead of the full products (O(mnk), ~25 % of the SVD).
     const double ref_sq = col_mat.squaredNorm();
     bool bdc_ok = s_out.allFinite() && u_bdc.allFinite() && vh_bdc.allFinite();
     if (bdc_ok && ref_sq > 0.0) {
-        const double recon_err_sq = (u_bdc * s_out.asDiagonal() * vh_bdc - col_mat).squaredNorm();
-        if (!(recon_err_sq <= 1.0e-20 * ref_sq)) {
+        if (!(svd_reconstruction_probe_sq(col_mat, u_bdc, s_out, vh_bdc) <= 1.0e-20 * ref_sq)) {
             bdc_ok = false;
         } else {
-            const Eigen::MatrixXcd id_k = Eigen::MatrixXcd::Identity(k, k);
-            const double u_iso_sq = (u_bdc.adjoint() * u_bdc - id_k).squaredNorm();
-            const double v_iso_sq = (vh_bdc * vh_bdc.adjoint() - id_k).squaredNorm();
+            const double u_iso_sq = svd_isometry_probe_sq(u_bdc);
+            const double v_iso_sq = svd_isometry_probe_sq(vh_bdc.adjoint());
             if (!(u_iso_sq <= 1.0e-20 * static_cast<double>(k) && v_iso_sq <= 1.0e-20 * static_cast<double>(k))) {
                 bdc_ok = false;
             }
