@@ -4410,6 +4410,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
           "Sets maximum C++ worker threads (0 restores EQUIPOISE_NUM_THREADS / OMP_NUM_THREADS / hardware_concurrency).");
     m.def("get_effective_threads", &equipoise::effective_worker_threads,
           "Returns active C++ worker thread cap.");
+    m.def("set_mpo_dense_fill_threshold", &equipoise::set_mpo_dense_fill_threshold, py::arg("threshold"),
+          "Sets the MPO fill fraction (nonzeros / (wl*d*d*wr)) from which purification contracts a site with "
+          "GEMMs instead of per-entry loops; read when the MPO is set up (default 0.2, > 1 never, 0 always).");
+    m.def("get_mpo_dense_fill_threshold", &equipoise::mpo_dense_fill_threshold,
+          "Returns the MPO fill fraction from which purification uses GEMMs instead of per-entry loops.");
     m.add_object(
         "_persistent_pool_cleanup",
         py::capsule(reinterpret_cast<void*>(0x1), [](void*) {

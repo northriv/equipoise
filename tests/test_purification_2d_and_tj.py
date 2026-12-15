@@ -30,6 +30,7 @@ from equipoise.purification import (
     _init_tfd_super_mps,
     _w1_complex_2nd_order_sweep,
 )
+from equipoise.verification import assert_falsifiable, within, worst
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -232,6 +233,58 @@ class TestPurification2DRcmAndTJ(unittest.TestCase):
         assert res_hx.electron_density_per_site is not None
         np.testing.assert_allclose(res_hx.electron_density_per_site, 0.5, atol=1.0e-10)
         self.assertTrue(np.all(res_hx.chi_spin_zz_emu_per_mol > 0.0))
+
+    @unittest.skipUnless(_cpp is not None and hasattr(_cpp, "set_mpo_dense_fill_threshold"), "needs the C++ extension")
+    def test_dense_gemm_and_entry_loop_mpo_contractions_agree(self) -> None:
+        # The C++ cooling contracts an MPO site with GEMMs once its fill fraction reaches
+        # get_mpo_dense_fill_threshold() and with per-entry row updates below it: two separate codings of
+        # the same contractions (H_eff, environments, W^I zip-up, <H^2>). The 2x2 t-J plaquette with
+        # three-site terms has a compressed MPO of D = 26 whose inner sites are 45 % and 61 % filled; it is
+        # run on each path with the threshold forced to 0 and to 2.
+        m_tj = eq.TJLatticeModel(
+            lx=2, ly=2, n_layers=1, bc_x="open", bc_y="open", t=1.0, J=0.45, include_three_site=True, U_parent=9.0, n_holes=1
+        )
+        temps = [10.0, 22.0]
+
+        def run(threshold: float, model: eq.TJLatticeModel = m_tj, threads: int = 0) -> eq.TJThermodynamicsResult:
+            prev = float(_cpp.get_mpo_dense_fill_threshold())
+            prev_th = int(_cpp.get_max_threads()) if hasattr(_cpp, "get_max_threads") else 0
+            try:
+                _cpp.set_mpo_dense_fill_threshold(threshold)
+                _cpp.set_max_threads(threads)
+                return eq.run_tj_thermodynamics(
+                    model, temps, method="purification", ensemble="canonical_n", chi_max=24, evolver="hybrid_tdvp",
+                    optimize_1d_ordering="auto", use_cpp=True,
+                )
+            finally:
+                _cpp.set_mpo_dense_fill_threshold(prev)
+                _cpp.set_max_threads(prev_th)
+
+        loops, gemm = run(2.0), run(0.0)
+
+        def rel_gap(res: eq.TJThermodynamicsResult) -> float:
+            gaps = []
+            for name in ("internal_energy_per_site_meV", "specific_heat_J_per_mol_K", "entropy_J_per_mol_K", "chi_spin_zz_emu_per_mol"):
+                a, b = np.asarray(getattr(res, name), dtype=float), np.asarray(getattr(loops, name), dtype=float)
+                gaps.append(float(np.max(np.abs(a - b))) / float(np.max(np.abs(b))))
+            return float(worst(gaps))
+
+        # Round-off only: the codings agree to ~1e-15 per contraction on random tensors and the cooling
+        # chains ~10^4 of them; 1e-9 is the bound of the C++/Python parity check in the 2D spin test above.
+        tol = 1.0e-9
+        self.assertTrue(within(rel_gap(gemm), tol), rel_gap(gemm))
+        # Negative control: a 1e-6 relative change of J must show up as a gap far above the tolerance.
+        perturbed = eq.TJLatticeModel(
+            lx=2, ly=2, n_layers=1, bc_x="open", bc_y="open", t=1.0, J=0.45 * (1.0 + 1.0e-6), include_three_site=True,
+            U_parent=9.0, n_holes=1,
+        )
+        assert_falsifiable(lambda r: within(rel_gap(r), tol), gemm, run(0.0, model=perturbed), what="GEMM vs entry-loop MPO kernels")
+        # The GEMM path splits work over fixed bond blocks, so it is bit-identical for 1 and 4 worker threads.
+        one_thread = run(0.0, threads=1)
+        four_threads = run(0.0, threads=4)
+        np.testing.assert_array_equal(one_thread.internal_energy_per_site_meV, four_threads.internal_energy_per_site_meV)
+        np.testing.assert_array_equal(one_thread.specific_heat_J_per_mol_K, four_threads.specific_heat_J_per_mol_K)
+        np.testing.assert_array_equal(one_thread.chi_spin_zz_emu_per_mol, four_threads.chi_spin_zz_emu_per_mol)
 
     def test_large_scale_n24_to_n27_frustrated_2d_and_doped_tj_ladder_scaling(self) -> None:
         # 1. N = 27 frustrated 2D Kagome cluster (2^27 Hilbert space) with RCM + FSA compression + hybrid_tdvp

@@ -18,6 +18,7 @@
 #include <Eigen/SVD>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -169,11 +170,36 @@ struct SparseMpoEntryCpp {
     cd_t val{0.0, 0.0};
 };
 
+// Fill fraction (nonzero entries / (wl * d * d * wr)) from which an MPO site is also stored densely and
+// contracted with GEMMs instead of one row update per entry.  The entry loops pay off for the very
+// sparse finite-state-automaton MPOs (0.3 % at the centre of the uncompressed 2 x 3 t-J MPO); an
+// SVD-compressed MPO is mostly dense (59 % there, ~51 % for the 8-site spin graph of the purification
+// suite).  On random tensors the crossover lies between fill 0.05 and 0.3, depending on the kernel and
+// the bond dimensions (D = 26, d = 3, chi = 56 and D = 8, d = 2, chi = 32); above 0.3 the GEMMs are never
+// slower, and at fill 0.6, D = 26, chi = 56 they are two to five times faster.  0.2 sits in the crossover
+// band.  A value above 1 keeps every site on the entry loops; 0 moves every non-empty site to the GEMMs.
+inline std::atomic<double>& mpo_dense_fill_threshold_ref() noexcept {
+    static std::atomic<double> threshold{0.2};
+    return threshold;
+}
+inline double mpo_dense_fill_threshold() noexcept {
+    return mpo_dense_fill_threshold_ref().load(std::memory_order_relaxed);
+}
+inline void set_mpo_dense_fill_threshold(double threshold) {
+    if (!(threshold >= 0.0)) throw std::invalid_argument("mpo dense fill threshold must be >= 0");
+    mpo_dense_fill_threshold_ref().store(threshold, std::memory_order_relaxed);
+}
+
 struct SparseMpoSiteCpp {
     int wl = 1;
     int d = 2;
     int wr = 1;
     std::vector<SparseMpoEntryCpp> entries;
+    // Dense copy wd(po * wr + v, u * d + pi) = W(u, po, pi, v) of the same entries, filled only when the
+    // fill fraction reaches mpo_dense_fill_threshold(); the kernels then use GEMMs on the physical leg.
+    RowMatXcd wd;
+
+    bool use_dense() const noexcept { return wd.size() > 0; }
 
     static SparseMpoSiteCpp from_dense(const MpoSiteTensorCpp& w, double norm_sq_tol = 1.0e-32) {
         SparseMpoSiteCpp out;
@@ -190,6 +216,14 @@ struct SparseMpoSiteCpp {
                         }
                     }
                 }
+            }
+        }
+        const double n_dense = static_cast<double>(w.wl) * w.d * w.d * w.wr;
+        if (!out.entries.empty() &&
+            static_cast<double>(out.entries.size()) >= mpo_dense_fill_threshold() * n_dense) {
+            out.wd = RowMatXcd::Zero(w.d * w.wr, w.wl * w.d);
+            for (const auto& e : out.entries) {
+                out.wd(e.po * w.wr + e.v, e.u * w.d + e.pi) = e.val;
             }
         }
         return out;
@@ -209,6 +243,70 @@ inline std::vector<SparseMpoSiteCpp> build_sparse_mpo_sites_cpp(
 }
 
 namespace detail_thermo {
+
+// GEMM form of the physical-leg entry loops of the kernels below:
+//   out(b, po, a; v, k) = sum_{u, pi} W(u, po, pi, v) * in(b, u; pi, a, k)
+// with `in` row-major (nb * wl) x (d * d * nk) and `out` row-major (nb * d * d) x (wr * nk), every element
+// of `out` overwritten.  Per b this is one GEMM wd (d*wr x wl*d) * in_b (wl*d x d*nk) and a scatter of
+// nk-long segments.  Each b is computed the same way whatever the chunking, so the result does not
+// depend on the thread count.
+inline void apply_mpo_site_phys_dense(
+    const SparseMpoSiteCpp& sp, const cd_t* in, int nb, int nk, cd_t* out
+) {
+    const int wl = sp.wl, d = sp.d, wr = sp.wr;
+    const int64_t work = static_cast<int64_t>(nb) * sp.wd.rows() * sp.wd.cols() * d * nk;
+    parallel_for_persistent_chunks(
+        static_cast<size_t>(nb), 2, work, 2097152,
+        [&](size_t b_lo, size_t b_hi, size_t, size_t) {
+            RowMatXcd y(d * wr, d * nk);
+            for (size_t b = b_lo; b < b_hi; ++b) {
+                Eigen::Map<const RowMatXcd> in_b(in + b * static_cast<size_t>(wl) * d * d * nk, wl * d, d * nk);
+                y.noalias() = sp.wd * in_b;
+                cd_t* out_b = out + b * static_cast<size_t>(d) * d * wr * nk;
+                for (int po = 0; po < d; ++po) {
+                    for (int a = 0; a < d; ++a) {
+                        cd_t* dst = out_b + static_cast<size_t>(po * d + a) * wr * nk;
+                        for (int v = 0; v < wr; ++v) {
+                            std::memcpy(dst + static_cast<size_t>(v) * nk, &y(po * wr + v, a * nk),
+                                        static_cast<size_t>(nk) * sizeof(cd_t));
+                        }
+                    }
+                }
+            }
+        }
+    );
+}
+
+// GEMM form of the right-environment entry loop (physical leg):
+//   out(b, u; pi, a, k) = sum_{po, v} W(u, po, pi, v) * in(b, po, a; v, k)
+// with `in` row-major (nb * d * d) x (wr * nk) and `out` row-major (nb * wl) x (d * d * nk), every element
+// overwritten: per b a gather into p (d*wr x d*nk) and one GEMM wd^T * p written in place.
+inline void apply_mpo_site_phys_dense_transposed(
+    const SparseMpoSiteCpp& sp, const cd_t* in, int nb, int nk, cd_t* out
+) {
+    const int wl = sp.wl, d = sp.d, wr = sp.wr;
+    const int64_t work = static_cast<int64_t>(nb) * sp.wd.rows() * sp.wd.cols() * d * nk;
+    parallel_for_persistent_chunks(
+        static_cast<size_t>(nb), 2, work, 2097152,
+        [&](size_t b_lo, size_t b_hi, size_t, size_t) {
+            RowMatXcd p(d * wr, d * nk);
+            for (size_t b = b_lo; b < b_hi; ++b) {
+                const cd_t* in_b = in + b * static_cast<size_t>(d) * d * wr * nk;
+                for (int po = 0; po < d; ++po) {
+                    for (int a = 0; a < d; ++a) {
+                        const cd_t* src = in_b + static_cast<size_t>(po * d + a) * wr * nk;
+                        for (int v = 0; v < wr; ++v) {
+                            std::memcpy(&p(po * wr + v, a * nk), src + static_cast<size_t>(v) * nk,
+                                        static_cast<size_t>(nk) * sizeof(cd_t));
+                        }
+                    }
+                }
+                Eigen::Map<RowMatXcd> out_b(out + b * static_cast<size_t>(wl) * d * d * nk, wl * d, d * nk);
+                out_b.noalias() = sp.wd.transpose() * p;
+            }
+        }
+    );
+}
 
 inline void thin_svd_rowmat(
     const RowMatXcd& mat,
@@ -933,6 +1031,20 @@ inline Env3TensorCpp update_left_super_env_sparse(
     const int bl = a_site.cl, d = a_site.d, br = a_site.cr;
     const int wl = sp_mpo.wl, wr = sp_mpo.wr;
     const int kl = l_env.d2;
+    if (!on_ancilla && sp_mpo.use_dense()) {
+        // Ket side first: t1(b, u; pi, a, k_r) = sum_k L(b, u, k) A(k, pi, a, k_r); then the MPO by GEMM,
+        // t2(b, po, a; v, k_r); then the bra: out(b_r, v, k_r) = sum_{b, po, a} conj(A(b, po, a, b_r)) t2.
+        Eigen::Map<const RowMatXcd> l_bk(l_env.data.data(), bl * wl, kl);
+        Eigen::Map<const RowMatXcd> a_ket(a_site.data.data(), kl, d * d * br);
+        RowMatXcd t1_ket = l_bk * a_ket;  // (bl * wl) x (d * d * br)
+        RowMatXcd t2_ket(bl * d * d, wr * br);
+        apply_mpo_site_phys_dense(sp_mpo, t1_ket.data(), bl, br, t2_ket.data());
+        Env3TensorCpp out(br, wr, br);
+        Eigen::Map<const RowMatXcd> a_bra(a_site.data.data(), bl * d * d, br);
+        Eigen::Map<RowMatXcd> out_mat(out.data.data(), br, wr * br);
+        out_mat.noalias() = a_bra.adjoint() * t2_ket;
+        return out;
+    }
     Eigen::Map<const RowMatXcd> l_mat(l_env.data.data(), bl, wl * kl);
     Eigen::Map<const RowMatXcd> a_mat(a_site.data.data(), bl, d * d * br);
     RowMatXcd t1_mat = l_mat.transpose() * a_mat.conjugate();  // (wl * kl) x (d * d * br)
@@ -1000,34 +1112,39 @@ inline Env3TensorCpp update_right_super_env_sparse(
     Eigen::Map<const RowMatXcd> r_mat(r_env.data.data(), br, wr * kr);
     RowMatXcd t1_mat = a_mat.conjugate() * r_mat;  // (bl * d * d) x (wr * kr)
 
-    RowMatXcd t2_mat = RowMatXcd::Zero(bl * wl, d * d * kr);
-    const int64_t work = static_cast<int64_t>(sp_mpo.entries.size()) * bl * d * kr;
-    parallel_for_persistent_chunks(
-        static_cast<size_t>(bl), 8, work, 2097152,
-        [&](size_t b_lo, size_t b_hi, size_t, size_t) {
-            if (!on_ancilla) {
-                for (const auto& e : sp_mpo.entries) {
-                    for (int b_l = static_cast<int>(b_lo); b_l < static_cast<int>(b_hi); ++b_l) {
-                        const int r_out = b_l * wl + e.u;
-                        for (int a = 0; a < d; ++a) {
-                            t2_mat.block(r_out, (e.pi * d + a) * kr, 1, kr).noalias() +=
-                                e.val * t1_mat.block((b_l * d + e.po) * d + a, e.v * kr, 1, kr);
+    RowMatXcd t2_mat(bl * wl, d * d * kr);
+    if (!on_ancilla && sp_mpo.use_dense()) {
+        apply_mpo_site_phys_dense_transposed(sp_mpo, t1_mat.data(), bl, kr, t2_mat.data());
+    } else {
+        t2_mat.setZero();
+        const int64_t work = static_cast<int64_t>(sp_mpo.entries.size()) * bl * d * kr;
+        parallel_for_persistent_chunks(
+            static_cast<size_t>(bl), 8, work, 2097152,
+            [&](size_t b_lo, size_t b_hi, size_t, size_t) {
+                if (!on_ancilla) {
+                    for (const auto& e : sp_mpo.entries) {
+                        for (int b_l = static_cast<int>(b_lo); b_l < static_cast<int>(b_hi); ++b_l) {
+                            const int r_out = b_l * wl + e.u;
+                            for (int a = 0; a < d; ++a) {
+                                t2_mat.block(r_out, (e.pi * d + a) * kr, 1, kr).noalias() +=
+                                    e.val * t1_mat.block((b_l * d + e.po) * d + a, e.v * kr, 1, kr);
+                            }
                         }
                     }
-                }
-            } else {
-                for (const auto& e : sp_mpo.entries) {
-                    for (int b_l = static_cast<int>(b_lo); b_l < static_cast<int>(b_hi); ++b_l) {
-                        const int r_out = b_l * wl + e.u;
-                        for (int p = 0; p < d; ++p) {
-                            t2_mat.block(r_out, (p * d + e.pi) * kr, 1, kr).noalias() +=
-                                e.val * t1_mat.block((b_l * d + p) * d + e.po, e.v * kr, 1, kr);
+                } else {
+                    for (const auto& e : sp_mpo.entries) {
+                        for (int b_l = static_cast<int>(b_lo); b_l < static_cast<int>(b_hi); ++b_l) {
+                            const int r_out = b_l * wl + e.u;
+                            for (int p = 0; p < d; ++p) {
+                                t2_mat.block(r_out, (p * d + e.pi) * kr, 1, kr).noalias() +=
+                                    e.val * t1_mat.block((b_l * d + p) * d + e.po, e.v * kr, 1, kr);
+                            }
                         }
                     }
                 }
             }
-        }
-    );
+        );
+    }
     Env3TensorCpp out(bl, wl, bl, cd_t(0.0, 0.0));
     Eigen::Map<const RowMatXcd> ak_mat(a_site.data.data(), bl, d * d * kr);
     Eigen::Map<RowMatXcd> out_mat(out.data.data(), bl * wl, bl);
@@ -1042,6 +1159,125 @@ inline Env3TensorCpp update_right_super_env(
     bool on_ancilla = false
 ) {
     return update_right_super_env_sparse(r_env, a_site, SparseMpoSiteCpp::from_dense(w_mpo), on_ancilla);
+}
+
+// Left bond indices per block in the dense H_eff kernels.  The blocks are fixed, so each output row goes
+// through the same GEMM shapes whatever the thread count; 4 keeps the last GEMM (4 d^2 or 4 d^4 rows) from
+// becoming a tiny one at small d and still leaves enough blocks to spread over the workers.
+constexpr int kDenseHeffBondBlock = 4;
+
+// Dense-MPO two-site H_eff (physical leg), computed independently for each block of left bond indices:
+//   t1 = L(block, :, :) theta, the W_L GEMM per bl, the W_R GEMM per (bl, pL, aL), out(block) += scale t3 R^T.
+// Nothing of size cl * ... is materialised and all four products run in the worker chunks.
+inline void accumulate_two_site_super_heff_dense(
+    const Env3TensorCpp& l_env,
+    const SparseMpoSiteCpp& sp_l,
+    const SparseMpoSiteCpp& sp_r,
+    const Env3TensorCpp& r_env,
+    const std::vector<cd_t>& theta_in,
+    int cl,
+    int d,
+    int cr,
+    double scale,
+    std::vector<cd_t>& out_vec
+) {
+    const int d2 = d * d, d4 = d2 * d2;
+    const int wl = sp_l.wl, wm = sp_l.wr, wr = sp_r.wr;
+    const int nblk = (cl + kDenseHeffBondBlock - 1) / kDenseHeffBondBlock;
+    Eigen::Map<const RowMatXcd> th_mat(theta_in.data(), cl, d4 * cr);
+    Eigen::Map<const RowMatXcd> r_mat(r_env.data.data(), cr, wr * cr);
+    const int64_t work = static_cast<int64_t>(cl) *
+        (static_cast<int64_t>(wl) * cl * d4 * cr + sp_l.wd.rows() * sp_l.wd.cols() * d * d2 * cr +
+         static_cast<int64_t>(d2) * sp_r.wd.rows() * sp_r.wd.cols() * d * cr + static_cast<int64_t>(d4) * wr * cr * cr);
+    parallel_for_persistent_chunks(
+        static_cast<size_t>(nblk), 1, work, 2097152,
+        [&](size_t k_lo, size_t k_hi, size_t, size_t) {
+            const int nb_max = kDenseHeffBondBlock;
+            RowMatXcd t1(nb_max * wl, d4 * cr), y1(d * wm, d * d2 * cr), t2(d2 * wm, d2 * cr);
+            RowMatXcd y2(d * wr, d * cr), t3(nb_max * d4, wr * cr);
+            for (size_t kb = k_lo; kb < k_hi; ++kb) {
+                const int b0 = static_cast<int>(kb) * kDenseHeffBondBlock;
+                const int nb = std::min(kDenseHeffBondBlock, cl - b0);
+                Eigen::Map<const RowMatXcd> l_blk(l_env.data.data() + static_cast<size_t>(b0) * wl * cl, nb * wl, cl);
+                t1.topRows(nb * wl).noalias() = l_blk * th_mat;  // (bl, u; pL', aL, pR', aR, kr)
+                for (int i = 0; i < nb; ++i) {
+                    Eigen::Map<const RowMatXcd> t1v(t1.data() + static_cast<size_t>(i) * wl * d4 * cr, wl * d, d * d2 * cr);
+                    y1.noalias() = sp_l.wd * t1v;  // (pL, v; aL, pR', aR, kr)
+                    for (int po = 0; po < d; ++po) {
+                        for (int a = 0; a < d; ++a) {
+                            for (int v = 0; v < wm; ++v) {
+                                std::memcpy(&t2((po * d + a) * wm + v, 0), &y1(po * wm + v, a * d2 * cr),
+                                            static_cast<size_t>(d2) * cr * sizeof(cd_t));
+                            }
+                        }
+                    }
+                    for (int q = 0; q < d2; ++q) {  // q = (pL, aL)
+                        Eigen::Map<const RowMatXcd> b(t2.data() + static_cast<size_t>(q) * wm * d2 * cr, wm * d, d * cr);
+                        y2.noalias() = sp_r.wd * b;  // (pR, w; aR, kr)
+                        for (int po = 0; po < d; ++po) {
+                            for (int a = 0; a < d; ++a) {
+                                for (int v = 0; v < wr; ++v) {
+                                    std::memcpy(&t3((i * d2 + q) * d2 + po * d + a, v * cr), &y2(po * wr + v, a * cr),
+                                                static_cast<size_t>(cr) * sizeof(cd_t));
+                                }
+                            }
+                        }
+                    }
+                }
+                Eigen::Map<RowMatXcd> out_blk(out_vec.data() + static_cast<size_t>(b0) * d4 * cr, nb * d4, cr);
+                out_blk.noalias() += scale * (t3.topRows(nb * d4) * r_mat.transpose());
+            }
+        }
+    );
+}
+
+// Dense-MPO one-site H_eff (physical leg), per block of left bond indices as in the two-site version.
+inline void accumulate_one_site_super_heff_dense(
+    const Env3TensorCpp& l_env,
+    const SparseMpoSiteCpp& sp_c,
+    const Env3TensorCpp& r_env,
+    const std::vector<cd_t>& c_in,
+    int cl,
+    int d,
+    int cr,
+    double scale,
+    std::vector<cd_t>& out_vec
+) {
+    const int d2 = d * d;
+    const int wl = sp_c.wl, wr = sp_c.wr;
+    const int nblk = (cl + kDenseHeffBondBlock - 1) / kDenseHeffBondBlock;
+    Eigen::Map<const RowMatXcd> c_mat(c_in.data(), cl, d2 * cr);
+    Eigen::Map<const RowMatXcd> r_mat(r_env.data.data(), cr, wr * cr);
+    const int64_t work = static_cast<int64_t>(cl) *
+        (static_cast<int64_t>(wl) * cl * d2 * cr + sp_c.wd.rows() * sp_c.wd.cols() * d * cr +
+         static_cast<int64_t>(d2) * wr * cr * cr);
+    parallel_for_persistent_chunks(
+        static_cast<size_t>(nblk), 1, work, 2097152,
+        [&](size_t k_lo, size_t k_hi, size_t, size_t) {
+            const int nb_max = kDenseHeffBondBlock;
+            RowMatXcd t1(nb_max * wl, d2 * cr), y(d * wr, d * cr), t2(nb_max * d2, wr * cr);
+            for (size_t kb = k_lo; kb < k_hi; ++kb) {
+                const int b0 = static_cast<int>(kb) * kDenseHeffBondBlock;
+                const int nb = std::min(kDenseHeffBondBlock, cl - b0);
+                Eigen::Map<const RowMatXcd> l_blk(l_env.data.data() + static_cast<size_t>(b0) * wl * cl, nb * wl, cl);
+                t1.topRows(nb * wl).noalias() = l_blk * c_mat;  // (bl, u; p', a, kr)
+                for (int i = 0; i < nb; ++i) {
+                    Eigen::Map<const RowMatXcd> t1v(t1.data() + static_cast<size_t>(i) * wl * d2 * cr, wl * d, d * cr);
+                    y.noalias() = sp_c.wd * t1v;  // (p, v; a, kr)
+                    for (int po = 0; po < d; ++po) {
+                        for (int a = 0; a < d; ++a) {
+                            for (int v = 0; v < wr; ++v) {
+                                std::memcpy(&t2(i * d2 + po * d + a, v * cr), &y(po * wr + v, a * cr),
+                                            static_cast<size_t>(cr) * sizeof(cd_t));
+                            }
+                        }
+                    }
+                }
+                Eigen::Map<RowMatXcd> out_blk(out_vec.data() + static_cast<size_t>(b0) * d2 * cr, nb * d2, cr);
+                out_blk.noalias() += scale * (t2.topRows(nb * d2) * r_mat.transpose());
+            }
+        }
+    );
 }
 
 // Accumulates `scale * H_eff_2site(theta)` into `out_vec` using pre-indexed sparse MPOs
@@ -1059,6 +1295,10 @@ inline void accumulate_two_site_super_heff_sparse(
     double scale,
     std::vector<cd_t>& out_vec
 ) {
+    if (!on_ancilla && sp_l.use_dense() && sp_r.use_dense()) {
+        accumulate_two_site_super_heff_dense(l_env, sp_l, sp_r, r_env, theta_in, cl, d, cr, scale, out_vec);
+        return;
+    }
     const int d2 = d * d;
     const int wl = sp_l.wl, wm = sp_l.wr, wr = sp_r.wr;
     Eigen::Map<const RowMatXcd> l_mat(l_env.data.data(), cl * wl, cl);
@@ -1146,6 +1386,10 @@ inline void accumulate_one_site_super_heff_sparse(
     double scale,
     std::vector<cd_t>& out_vec
 ) {
+    if (!on_ancilla && sp_c.use_dense()) {
+        accumulate_one_site_super_heff_dense(l_env, sp_c, r_env, c_in, cl, d, cr, scale, out_vec);
+        return;
+    }
     const int d2 = d * d;
     const int wl = sp_c.wl, wr = sp_c.wr;
     Eigen::Map<const RowMatXcd> l_mat(l_env.data.data(), cl * wl, cl);
@@ -1333,23 +1577,28 @@ inline void w1_zipup_super_sweep_cpp(
         RowMatXcd t1 = c_mat * a_mat;
 
         // fused(cz * d2, wr * cr) where rows are (cz, p_out, anc) and cols are (wr, cr)
-        RowMatXcd fused = RowMatXcd::Zero(cz * d2, wr * cr);
-        const int64_t work_z = static_cast<int64_t>(wk_sp.entries.size()) * cz * d * cr;
-        parallel_for_persistent_chunks(
-            static_cast<size_t>(cz), 8, work_z, 2097152,
-            [&](size_t z_lo, size_t z_hi, size_t, size_t) {
-                for (const auto& e : wk_sp.entries) {
-                    for (int z = static_cast<int>(z_lo); z < static_cast<int>(z_hi); ++z) {
-                        const int r1 = z * wl + e.u;
-                        for (int a = 0; a < d; ++a) {
-                            const int rf = (z * d + e.po) * d + a;
-                            fused.block(rf, e.v * cr, 1, cr).noalias() +=
-                                e.val * t1.block(r1, (e.pi * d + a) * cr, 1, cr);
+        RowMatXcd fused(cz * d2, wr * cr);
+        if (wk_sp.use_dense()) {
+            apply_mpo_site_phys_dense(wk_sp, t1.data(), cz, cr, fused.data());
+        } else {
+            fused.setZero();
+            const int64_t work_z = static_cast<int64_t>(wk_sp.entries.size()) * cz * d * cr;
+            parallel_for_persistent_chunks(
+                static_cast<size_t>(cz), 8, work_z, 2097152,
+                [&](size_t z_lo, size_t z_hi, size_t, size_t) {
+                    for (const auto& e : wk_sp.entries) {
+                        for (int z = static_cast<int>(z_lo); z < static_cast<int>(z_hi); ++z) {
+                            const int r1 = z * wl + e.u;
+                            for (int a = 0; a < d; ++a) {
+                                const int rf = (z * d + e.po) * d + a;
+                                fused.block(rf, e.v * cr, 1, cr).noalias() +=
+                                    e.val * t1.block(r1, (e.pi * d + a) * cr, 1, cr);
+                            }
                         }
                     }
                 }
-            }
-        );
+            );
+        }
 
         if (k < n - 1) {
             const double nrm = fused.norm();
@@ -1854,46 +2103,115 @@ inline double expectation_super_physical_mpo_sq_sparse_cpp(
         const int wr2 = wr * wr;
         const int n_u2k = wl * cl;
 
-        // Step A: t1(u1 * wl * cl + u2 * cl + kl, (pb * d + a) * cr + br) = E_L^T * conj(A)
-        Eigen::Map<const RowMatXcd> e_mat(env.data(), cl, wl2 * cl);
-        Eigen::Map<const RowMatXcd> a_mat(ak.data.data(), cl, d * d * cr);
-        RowMatXcd t1 = e_mat.transpose() * a_mat.conjugate();  // (wl * n_u2k) x (d * d * cr)
-
-        // Step B: apply top MPO W(u1, pb, pm, v1) sparsely -> t2(v1 * n_u2k + idx, pm * d * cr + a * cr + br)
-        RowMatXcd t2 = RowMatXcd::Zero(wr * n_u2k, d * d * cr);
-        const int64_t work_b = static_cast<int64_t>(sp.entries.size()) * n_u2k * d * cr;
-        parallel_for_persistent_chunks(
-            static_cast<size_t>(n_u2k), 8, work_b, 2097152,
-            [&](size_t idx_lo, size_t idx_hi, size_t, size_t) {
-                for (const auto& e1 : sp.entries) {
-                    for (int idx = static_cast<int>(idx_lo); idx < static_cast<int>(idx_hi); ++idx) {
-                        t2.block(e1.v * n_u2k + idx, e1.pi * d * cr, 1, d * cr).noalias() +=
-                            e1.val * t1.block(e1.u * n_u2k + idx, e1.po * d * cr, 1, d * cr);
-                    }
-                }
-            }
-        );
-
-        // Step C: apply bottom MPO W(u2, pm, pk, v2) sparsely -> t3((kl * d + pk) * d + a, (v1 * wr + v2) * cr + br)
-        RowMatXcd t3 = RowMatXcd::Zero(cl * d * d, wr2 * cr);
-        const int64_t work_c = static_cast<int64_t>(sp.entries.size()) * wr * cl * d * cr;
-        parallel_for_persistent_chunks(
-            static_cast<size_t>(cl), 8, work_c, 2097152,
-            [&](size_t kl_lo, size_t kl_hi, size_t, size_t) {
-                for (const auto& e2 : sp.entries) {
-                    for (int v1 = 0; v1 < wr; ++v1) {
-                        const int base_t2 = v1 * n_u2k + e2.u * cl;
-                        const int col_t3 = (v1 * wr + e2.v) * cr;
-                        for (int kl = static_cast<int>(kl_lo); kl < static_cast<int>(kl_hi); ++kl) {
-                            for (int a = 0; a < d; ++a) {
-                                t3.block((kl * d + e2.pi) * d + a, col_t3, 1, cr).noalias() +=
-                                    e2.val * t2.block(base_t2 + kl, (e2.po * d + a) * cr, 1, cr);
-                            }
+        RowMatXcd t3(cl * d * d, wr2 * cr);
+        if (sp.use_dense()) {
+            // Same Steps A-C with GEMMs.  wb(pi * wr + v, u * d + po) = W(u, po, pi, v): both MPO layers
+            // contract their bra-side leg po with the layer above and pass pi down.
+            RowMatXcd wb = RowMatXcd::Zero(d * wr, wl * d);
+            for (const auto& e : sp.entries) wb(e.pi * wr + e.v, e.u * d + e.po) = e.val;
+            const int nx = d * cr;  // (a, br)
+            // Step A with E_L reordered to (bl; kl, u2, u1): t1((kl * wl + u2) * wl + u1, (pb * d + a) * cr + br)
+            std::vector<cd_t> env_p(env.size());
+            for (int b = 0; b < cl; ++b) {
+                for (int u1 = 0; u1 < wl; ++u1) {
+                    for (int u2 = 0; u2 < wl; ++u2) {
+                        for (int kl = 0; kl < cl; ++kl) {
+                            env_p[((static_cast<size_t>(b) * cl + kl) * wl + u2) * wl + u1] =
+                                env[((static_cast<size_t>(b) * wl + u1) * wl + u2) * cl + kl];
                         }
                     }
                 }
             }
-        );
+            Eigen::Map<const RowMatXcd> ep_mat(env_p.data(), cl, cl * wl2);
+            Eigen::Map<const RowMatXcd> a_mat(ak.data.data(), cl, d * d * cr);
+            RowMatXcd t1 = ep_mat.transpose() * a_mat.conjugate();  // (cl * wl * wl) x (d * nx)
+
+            // Step B, one GEMM per (kl, u2): t2((kl * wl + u2) * d * wr + pm * wr + v1, nx)
+            //   = sum_{u1, pb} wb(pm * wr + v1, u1 * d + pb) * t1((kl * wl + u2) * wl + u1, pb * nx + x)
+            RowMatXcd t2(static_cast<Eigen::Index>(cl) * wl * d * wr, nx);
+            const int64_t work_gemm = static_cast<int64_t>(cl) * wl * wb.rows() * wb.cols() * nx;
+            parallel_for_persistent_chunks(
+                static_cast<size_t>(cl) * wl, 2, work_gemm, 2097152,
+                [&](size_t i_lo, size_t i_hi, size_t, size_t) {
+                    for (size_t i = i_lo; i < i_hi; ++i) {
+                        Eigen::Map<const RowMatXcd> b_in(t1.data() + i * static_cast<size_t>(wl) * d * nx, wl * d, nx);
+                        Eigen::Map<RowMatXcd> b_out(t2.data() + i * static_cast<size_t>(d) * wr * nx, d * wr, nx);
+                        b_out.noalias() = wb * b_in;
+                    }
+                }
+            );
+
+            // Step C, one GEMM per (kl, v1) over the strided rows (u2, pm) of t2, scattered into
+            //   t3((kl * d + pk) * d + a, (v1 * wr + v2) * cr + br)
+            using StridedConstMap = Eigen::Map<const RowMatXcd, 0, Eigen::OuterStride<>>;
+            parallel_for_persistent_chunks(
+                static_cast<size_t>(cl), 1, work_gemm, 2097152,
+                [&](size_t kl_lo, size_t kl_hi, size_t, size_t) {
+                    RowMatXcd y(d * wr, nx);
+                    for (size_t kl = kl_lo; kl < kl_hi; ++kl) {
+                        for (int v1 = 0; v1 < wr; ++v1) {
+                            StridedConstMap c_in(
+                                t2.data() + (kl * static_cast<size_t>(wl) * d * wr + v1) * nx,
+                                wl * d, nx, Eigen::OuterStride<>(static_cast<Eigen::Index>(wr) * nx)
+                            );
+                            y.noalias() = wb * c_in;
+                            for (int pk = 0; pk < d; ++pk) {
+                                for (int a = 0; a < d; ++a) {
+                                    for (int v2 = 0; v2 < wr; ++v2) {
+                                        std::memcpy(
+                                            &t3((static_cast<Eigen::Index>(kl) * d + pk) * d + a, (v1 * wr + v2) * cr),
+                                            &y(pk * wr + v2, a * cr),
+                                            static_cast<size_t>(cr) * sizeof(cd_t)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            );
+        } else {
+            // Step A: t1(u1 * wl * cl + u2 * cl + kl, (pb * d + a) * cr + br) = E_L^T * conj(A)
+            Eigen::Map<const RowMatXcd> e_mat(env.data(), cl, wl2 * cl);
+            Eigen::Map<const RowMatXcd> a_mat(ak.data.data(), cl, d * d * cr);
+            RowMatXcd t1 = e_mat.transpose() * a_mat.conjugate();  // (wl * n_u2k) x (d * d * cr)
+
+            // Step B: apply top MPO W(u1, pb, pm, v1) sparsely -> t2(v1 * n_u2k + idx, pm * d * cr + a * cr + br)
+            RowMatXcd t2 = RowMatXcd::Zero(wr * n_u2k, d * d * cr);
+            const int64_t work_b = static_cast<int64_t>(sp.entries.size()) * n_u2k * d * cr;
+            parallel_for_persistent_chunks(
+                static_cast<size_t>(n_u2k), 8, work_b, 2097152,
+                [&](size_t idx_lo, size_t idx_hi, size_t, size_t) {
+                    for (const auto& e1 : sp.entries) {
+                        for (int idx = static_cast<int>(idx_lo); idx < static_cast<int>(idx_hi); ++idx) {
+                            t2.block(e1.v * n_u2k + idx, e1.pi * d * cr, 1, d * cr).noalias() +=
+                                e1.val * t1.block(e1.u * n_u2k + idx, e1.po * d * cr, 1, d * cr);
+                        }
+                    }
+                }
+            );
+
+            // Step C: apply bottom MPO W(u2, pm, pk, v2) sparsely -> t3((kl * d + pk) * d + a, (v1 * wr + v2) * cr + br)
+            t3.setZero();
+            const int64_t work_c = static_cast<int64_t>(sp.entries.size()) * wr * cl * d * cr;
+            parallel_for_persistent_chunks(
+                static_cast<size_t>(cl), 8, work_c, 2097152,
+                [&](size_t kl_lo, size_t kl_hi, size_t, size_t) {
+                    for (const auto& e2 : sp.entries) {
+                        for (int v1 = 0; v1 < wr; ++v1) {
+                            const int base_t2 = v1 * n_u2k + e2.u * cl;
+                            const int col_t3 = (v1 * wr + e2.v) * cr;
+                            for (int kl = static_cast<int>(kl_lo); kl < static_cast<int>(kl_hi); ++kl) {
+                                for (int a = 0; a < d; ++a) {
+                                    t3.block((kl * d + e2.pi) * d + a, col_t3, 1, cr).noalias() +=
+                                        e2.val * t2.block(base_t2 + kl, (e2.po * d + a) * cr, 1, cr);
+                                }
+                            }
+                        }
+                    }
+                }
+            );
+        }
 
         // Step D: contract ket A(kl * d * d, kr=cr) -> m_next(v12 * cr + br, kr) -> permute to E_next(br, v12, kr)
         Eigen::Map<const RowMatXcd> ak_ket(ak.data.data(), cl * d * d, cr);
