@@ -159,11 +159,14 @@ from .fluctuation_flex_hf import (
     run_flex_hartree_fock,
 )
 from .fluctuation_instability import (
+    FlexTemperatureSweepPoint,
+    FlexTemperatureSweepResult,
     PairingInstabilityPoint,
     PairingInstabilitySearchResult,
     find_pairing_instability_temperature,
     interpolate_flex_sigma_matsubara,
     matsubara_count_for_cutoff,
+    run_flex_temperature_sweep,
 )
 from .superconducting_nambu import (
     ElectronicRamanResult,
@@ -918,11 +921,14 @@ __all__ = [
     "solve_flex_gap",
     "FlexHartreeFockResult",
     "run_flex_hartree_fock",
+    "FlexTemperatureSweepPoint",
+    "FlexTemperatureSweepResult",
     "PairingInstabilityPoint",
     "PairingInstabilitySearchResult",
     "find_pairing_instability_temperature",
     "interpolate_flex_sigma_matsubara",
     "matsubara_count_for_cutoff",
+    "run_flex_temperature_sweep",
     "ElectronicRamanResult",
     "NambuBdGResult",
     "NonlinearEliashbergResult",

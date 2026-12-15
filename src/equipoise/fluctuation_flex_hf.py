@@ -139,6 +139,7 @@ def run_flex_hartree_fock(
     hf_tol: float = 1.0e-5,
     hf_max_iter: int = 60,
     initial_sigma_static: np.ndarray | None = None,
+    warm_from: FlexHartreeFockResult | FlexResult | None = None,
     use_cpp: bool = True,
     **flex_kwargs: Any,
 ) -> FlexHartreeFockResult:
@@ -180,6 +181,50 @@ def run_flex_hartree_fock(
     nk_tot = int(np.prod(nk_tup))
     m_orb = int(wtb.num_wann)
     pb = kernel.pairs
+    flex_kwargs = dict(flex_kwargs)
+
+    if warm_from is not None:
+        if isinstance(warm_from, FlexHartreeFockResult):
+            if warm_from.flex.state.nk != nk_tup or warm_from.flex.state.num_orb != m_orb:
+                raise ValueError(
+                    f"warm_from FlexHartreeFockResult mismatch: expected nk={nk_tup}, num_orb={m_orb}, "
+                    f"got nk={warm_from.flex.state.nk}, num_orb={warm_from.flex.state.num_orb}."
+                )
+            if initial_sigma_static is None:
+                initial_sigma_static = warm_from.sigma_static
+            if bool(dynamic) and flex_kwargs.get("initial_sigma") is None:
+                flex_kwargs["initial_sigma"] = warm_from.flex
+            if flex_kwargs.get("initial_mu") is None:
+                flex_kwargs["initial_mu"] = float(warm_from.flex.mu)
+        elif isinstance(warm_from, FlexResult):
+            if warm_from.state.nk != nk_tup or warm_from.state.num_orb != m_orb:
+                raise ValueError(
+                    f"warm_from FlexResult mismatch: expected nk={nk_tup}, num_orb={m_orb}, "
+                    f"got nk={warm_from.state.nk}, num_orb={warm_from.state.num_orb}."
+                )
+            if bool(dynamic) and flex_kwargs.get("initial_sigma") is None:
+                flex_kwargs["initial_sigma"] = warm_from
+            if flex_kwargs.get("initial_mu") is None:
+                flex_kwargs["initial_mu"] = float(warm_from.mu)
+        else:
+            raise TypeError("warm_from must be a FlexHartreeFockResult, FlexResult, or None.")
+
+    if isinstance(flex_kwargs.get("initial_sigma"), FlexResult):
+        prev_fr: FlexResult = flex_kwargs["initial_sigma"]
+        if prev_fr.state.nk != nk_tup or prev_fr.state.num_orb != m_orb:
+            raise ValueError(
+                f"initial_sigma FlexResult mismatch: expected nk={nk_tup}, num_orb={m_orb}, "
+                f"got nk={prev_fr.state.nk}, num_orb={prev_fr.state.num_orb}."
+            )
+        from .fluctuation_instability import interpolate_flex_sigma_matsubara
+
+        flex_kwargs["initial_sigma"] = interpolate_flex_sigma_matsubara(
+            prev_fr,
+            target_kT=float(kT),
+            target_n_freq=n_freq,
+        )
+        if flex_kwargs.get("initial_mu") is None:
+            flex_kwargs["initial_mu"] = float(prev_fr.mu)
 
     cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
     if cpp_mod is not None:

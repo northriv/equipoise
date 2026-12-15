@@ -567,7 +567,7 @@ def run_flex(
     ramp: Sequence[float] = (0.5, 1.0),
     max_ramp_splits: int = 40,
     diis_history: int = 0,
-    initial_sigma: np.ndarray | None = None,
+    initial_sigma: np.ndarray | FlexResult | None = None,
     initial_mu: float | None = None,
     shift_fermi: bool = True,
     max_bytes: float = 2.0e9,
@@ -609,6 +609,23 @@ def run_flex(
         density=float(density),
         orbital_labels=[str(s) for s in wtb.orbital_labels],
     )
+
+    if isinstance(initial_sigma, FlexResult):
+        prev_res = initial_sigma
+        if prev_res.state.nk != nk_tup or prev_res.state.num_orb != m:
+            raise ValueError(
+                f"initial_sigma FlexResult shape mismatch: expected nk={nk_tup}, num_orb={m}, "
+                f"got nk={prev_res.state.nk}, num_orb={prev_res.state.num_orb}."
+            )
+        from .fluctuation_instability import interpolate_flex_sigma_matsubara
+
+        initial_sigma = interpolate_flex_sigma_matsubara(
+            prev_res,
+            target_kT=float(kT),
+            target_n_freq=int(n_freq),
+        )
+        if initial_mu is None:
+            initial_mu = float(prev_res.mu)
 
     if cpp_mod is not None:
         md = _pack_cpp_model_dict(state, kernel)

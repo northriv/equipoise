@@ -39,6 +39,7 @@ from .abinitio import WannierTightBinding
 from .fluctuation_eliashberg import EliashbergSolution, run_linearized_eliashberg
 from .fluctuation_flex import FlexResult, _normalize_nk, run_flex
 from .fluctuation_flex_gap import FlexGapSolution, run_flex_gap
+from .fluctuation_flex_hf import FlexHartreeFockResult, run_flex_hartree_fock
 from .fluctuation_pairing import (
     FluctuationPairingRefusal,
     InteractionKernel,
@@ -50,9 +51,12 @@ _KB_MEV_PER_K = 0.08617333262145
 __all__ = [
     "PairingInstabilityPoint",
     "PairingInstabilitySearchResult",
+    "FlexTemperatureSweepPoint",
+    "FlexTemperatureSweepResult",
     "matsubara_count_for_cutoff",
     "interpolate_flex_sigma_matsubara",
     "find_pairing_instability_temperature",
+    "run_flex_temperature_sweep",
 ]
 
 
@@ -307,6 +311,10 @@ def find_pairing_instability_temperature(
     flex_tol: float = 1.0e-4,
     flex_max_iter: int = 60,
     flex_diis_history: int = 5,
+    hf_mode: str = "none",
+    hf_mixing: float = 0.5,
+    hf_tol: float = 1.0e-5,
+    hf_max_iter: int = 60,
     gap_n_eig: int = 4,
     gap_max_iter: int = 40,
     gap_tol: float = 1.0e-5,
@@ -342,6 +350,9 @@ def find_pairing_instability_temperature(
     ch = str(channel).strip().lower()
     if ch not in ("singlet", "triplet"):
         raise ValueError("channel must be 'singlet' or 'triplet'.")
+    hf_md = str(hf_mode).strip().lower()
+    if hf_md not in ("none", "relative", "full"):
+        raise ValueError("hf_mode must be 'none', 'relative', or 'full'.")
     if slv == "flex" and density is None:
         raise ValueError("solver='flex' requires `density` (total electrons per unit cell).")
     if slv == "eliashberg" and (density is None) == (mu is None):
@@ -371,11 +382,11 @@ def find_pairing_instability_temperature(
 
     warnings_list: List[str] = []
     eval_cache: Dict[float, PairingInstabilityPoint] = {}
-    # Warm-start state bank: list of `(ln_kT, kT, flex_res_opt, gap_sol_opt)`
-    warm_bank: List[Tuple[float, float, FlexResult | None, EliashbergSolution | FlexGapSolution | None]] = []
+    # Warm-start state bank: list of `(ln_kT, kT, flex_or_hf_res_opt, gap_sol_opt)`
+    warm_bank: List[Tuple[float, float, FlexResult | FlexHartreeFockResult | None, EliashbergSolution | FlexGapSolution | None]] = []
     eval_counter = 0
 
-    def _nearest_warm(kt_q: float) -> Tuple[float | None, FlexResult | None, Any]:
+    def _nearest_warm(kt_q: float) -> Tuple[float | None, FlexResult | FlexHartreeFockResult | None, Any]:
         if not warm_start or not warm_bank:
             return None, None, None
         ln_q = math.log(kt_q)
@@ -518,40 +529,102 @@ def find_pairing_instability_temperature(
             return pt_ok
 
         # solver == "flex"
-        init_sig = None
-        init_mu = None
-        if warm_start and prev_flex is not None and prev_flex.converged:
-            init_sig = interpolate_flex_sigma_matsubara(
-                prev_flex,
-                target_kT=kt_val,
-                target_n_freq=nf_cur,
-            )
-            init_mu = float(prev_flex.mu)
+        prev_state = prev_flex if (warm_start and prev_flex is not None and prev_flex.converged) else None
+        had_warm_seed = prev_state is not None
+        hf_res: FlexHartreeFockResult | None = None
 
         try:
-            fr = run_flex(
-                wtb,
-                kernel,
-                kT=kt_val,
-                density=float(density),  # type: ignore[arg-type]
-                nk=nk_tup,
-                n_freq=nf_cur,
-                mixing=flex_mixing,
-                tol=flex_tol,
-                max_iter=flex_max_iter,
-                diis_history=flex_diis_history,
-                initial_sigma=init_sig,
-                initial_mu=init_mu,
-                shift_fermi=shift_fermi,
-                use_cpp=use_cpp,
-            )
+            if hf_md == "none":
+                init_sig = None
+                init_mu = None
+                if isinstance(prev_state, FlexResult):
+                    init_sig = interpolate_flex_sigma_matsubara(
+                        prev_state,
+                        target_kT=kt_val,
+                        target_n_freq=nf_cur,
+                    )
+                    init_mu = float(prev_state.mu)
+                fr = run_flex(
+                    wtb,
+                    kernel,
+                    kT=kt_val,
+                    density=float(density),  # type: ignore[arg-type]
+                    nk=nk_tup,
+                    n_freq=nf_cur,
+                    mixing=flex_mixing,
+                    tol=flex_tol,
+                    max_iter=flex_max_iter,
+                    diis_history=flex_diis_history,
+                    initial_sigma=init_sig,
+                    initial_mu=init_mu,
+                    shift_fermi=shift_fermi,
+                    use_cpp=use_cpp,
+                )
+                wtb_for_fs = wtb
+                state_conv = bool(fr.converged)
+                state_iters = int(fr.iterations)
+                state_warm = bool(fr.warm_started)
+            else:
+                hf_res = None
+                if prev_state is not None:
+                    try:
+                        hf_try = run_flex_hartree_fock(
+                            wtb,
+                            kernel,
+                            kT=kt_val,
+                            density=float(density),  # type: ignore[arg-type]
+                            mode=hf_md,
+                            dynamic=True,
+                            hf_mixing=hf_mixing,
+                            hf_tol=hf_tol,
+                            hf_max_iter=hf_max_iter,
+                            warm_from=prev_state,
+                            nk=nk_tup,
+                            n_freq=nf_cur,
+                            mixing=flex_mixing,
+                            tol=flex_tol,
+                            max_iter=flex_max_iter,
+                            diis_history=flex_diis_history,
+                            shift_fermi=shift_fermi,
+                            use_cpp=use_cpp,
+                        )
+                        if hf_try.converged:
+                            hf_res = hf_try
+                    except FluctuationPairingRefusal:
+                        hf_res = None
+                if hf_res is None:
+                    hf_res = run_flex_hartree_fock(
+                        wtb,
+                        kernel,
+                        kT=kt_val,
+                        density=float(density),  # type: ignore[arg-type]
+                        mode=hf_md,
+                        dynamic=True,
+                        hf_mixing=hf_mixing,
+                        hf_tol=hf_tol,
+                        hf_max_iter=hf_max_iter,
+                        nk=nk_tup,
+                        n_freq=nf_cur,
+                        mixing=flex_mixing,
+                        tol=flex_tol,
+                        max_iter=flex_max_iter,
+                        diis_history=flex_diis_history,
+                        shift_fermi=shift_fermi,
+                        use_cpp=use_cpp,
+                    )
+                fr = hf_res.flex
+                wtb_for_fs = hf_res.wtb_effective
+                state_conv = bool(hf_res.converged and fr.converged)
+                state_iters = int(hf_res.iterations)
+                state_warm = bool(hf_res.warm_started)
+
             if fr.alpha_spin >= 1.0 or fr.alpha_charge >= 1.0:
                 raise FluctuationPairingRefusal(
                     "Dressed FLEX state reached Stoner boundary.",
                     {"reason": "stoner_unstable", "alpha_spin": fr.alpha_spin, "alpha_charge": fr.alpha_charge},
                 )
             ns_2d = (
-                normal_state(wtb, nk=nk_2d, kT=kt_val, density=density, shift_fermi=shift_fermi)
+                normal_state(wtb_for_fs, nk=nk_2d, kT=kt_val, density=density, shift_fermi=shift_fermi)
                 if len(nk_tup) == 2
                 else None
             )
@@ -588,7 +661,7 @@ def find_pairing_instability_temperature(
                     is_s_plus_minus=None,
                     flex_iterations=0,
                     gap_iterations=0,
-                    warm_started_sigma=bool(init_sig is not None),
+                    warm_started_sigma=had_warm_seed,
                     warm_started_gap=False,
                     n_stream_chunks=1,
                     elapsed_s=time.perf_counter() - t_pt,
@@ -604,9 +677,9 @@ def find_pairing_instability_temperature(
             dyn_entry.get("eigenvalues", []),
             lead_fs_even=dyn_entry.get("leading_fermi_surface_even"),
         )
-        if fr.converged:
-            warm_bank.append((math.log(kt_val), kt_val, fr, gsol if gsol.converged else prev_gap))
-        if not fr.converged:
+        if state_conv:
+            warm_bank.append((math.log(kt_val), kt_val, hf_res if hf_res is not None else fr, gsol if gsol.converged else prev_gap))
+        if not state_conv:
             warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}.")
 
         pt_ok = PairingInstabilityPoint(
@@ -622,9 +695,9 @@ def find_pairing_instability_temperature(
             leading_eigenvalue=lam_val,
             leading_irrep=irrep_lbl,
             is_s_plus_minus=spm_flag,
-            flex_iterations=int(fr.iterations),
+            flex_iterations=state_iters,
             gap_iterations=int(gsol.iterations),
-            warm_started_sigma=bool(fr.warm_started),
+            warm_started_sigma=state_warm,
             warm_started_gap=bool(gsol.warm_started),
             n_stream_chunks=1,
             elapsed_s=time.perf_counter() - t_pt,
@@ -836,4 +909,446 @@ def find_pairing_instability_temperature(
         bracket=(pt_lo.kT, pt_up.kT),
         irrep_sol=closer.leading_irrep,
         spm_sol=closer.is_s_plus_minus,
+    )
+
+
+@dataclass(frozen=True)
+class FlexTemperatureSweepPoint:
+    """Single temperature point from `run_flex_temperature_sweep`."""
+
+    kT: float
+    temperature_K: float | None
+    n_freq: int
+    omega_cutoff: float
+    stable: bool
+    converged: bool
+    refusal_reason: str
+    mu: float
+    alpha_spin: float
+    alpha_charge: float
+    alpha_spin_bare: float
+    orbital_occupations: Tuple[float, ...]
+    leading_eigenvalue: float | None
+    leading_irrep: str | None
+    is_s_plus_minus: bool | None
+    gap_converged: bool
+    flex_iterations: int
+    gap_iterations: int
+    warm_started_sigma: bool
+    warm_started_gap: bool
+    elapsed_s: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kT": float(self.kT),
+            "temperature_K": None if self.temperature_K is None else float(self.temperature_K),
+            "n_freq": int(self.n_freq),
+            "omega_cutoff": float(self.omega_cutoff),
+            "stable": bool(self.stable),
+            "converged": bool(self.converged),
+            "refusal_reason": str(self.refusal_reason),
+            "mu": float(self.mu),
+            "alpha_spin": float(self.alpha_spin),
+            "alpha_charge": float(self.alpha_charge),
+            "alpha_spin_bare": float(self.alpha_spin_bare),
+            "orbital_occupations": [float(x) for x in self.orbital_occupations],
+            "leading_eigenvalue": None if self.leading_eigenvalue is None else float(self.leading_eigenvalue),
+            "leading_irrep": self.leading_irrep,
+            "is_s_plus_minus": self.is_s_plus_minus,
+            "gap_converged": bool(self.gap_converged),
+            "flex_iterations": int(self.flex_iterations),
+            "gap_iterations": int(self.gap_iterations),
+            "warm_started_sigma": bool(self.warm_started_sigma),
+            "warm_started_gap": bool(self.warm_started_gap),
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+@dataclass(frozen=True)
+class FlexTemperatureSweepResult:
+    """Result of fixed-cutoff warm-started FLEX / FLEX+HF temperature continuation."""
+
+    hf_mode: str
+    channel: str
+    vertex: str
+    nk: Tuple[int, ...]
+    omega_cutoff_target: float | None
+    points: Tuple[FlexTemperatureSweepPoint, ...]
+    neg_dlambda_dln_kT: float | None
+    total_flex_iterations: int
+    total_gap_iterations: int
+    elapsed_s: float
+    warnings: Tuple[str, ...] = field(default_factory=tuple)
+    tc_claim_refused: bool = True
+    scope: str = (
+        "Fixed-cutoff warm-started FLEX / FLEX+HF temperature continuation and linearized pairing "
+        "eigenvalue sweep; omits vertex corrections and 2D/quasi-2D phase fluctuations and is NOT a material T_c prediction."
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "hf_mode": self.hf_mode,
+            "channel": self.channel,
+            "vertex": self.vertex,
+            "nk": [int(x) for x in self.nk],
+            "omega_cutoff_target": None if self.omega_cutoff_target is None else float(self.omega_cutoff_target),
+            "points": [p.to_dict() for p in self.points],
+            "neg_dlambda_dln_kT": None if self.neg_dlambda_dln_kT is None else float(self.neg_dlambda_dln_kT),
+            "total_flex_iterations": int(self.total_flex_iterations),
+            "total_gap_iterations": int(self.total_gap_iterations),
+            "elapsed_s": float(self.elapsed_s),
+            "warnings": list(self.warnings),
+            "tc_claim_refused": bool(self.tc_claim_refused),
+            "scope": self.scope,
+        }
+
+
+def run_flex_temperature_sweep(
+    wtb: WannierTightBinding,
+    kernel: InteractionKernel,
+    temperatures_kT: Sequence[float],
+    *,
+    density: float,
+    nk: int | Sequence[int] = 24,
+    n_freqs: Sequence[int] | None = None,
+    omega_cutoff: float | None = None,
+    n_freq_ref: int = 64,
+    n_freq_min: int = 24,
+    n_freq_max: int = 512,
+    hf_mode: str = "none",
+    hf_mixing: float = 0.5,
+    hf_tol: float = 1.0e-5,
+    hf_max_iter: int = 60,
+    solve_gap: bool = True,
+    channel: str = "singlet",
+    vertex: str = "dynamic",
+    gap_n_eig: int = 4,
+    gap_max_iter: int = 60,
+    gap_tol: float = 1.0e-6,
+    nk_fs: int = 20,
+    target_irrep: str | None = None,
+    warm_start: bool = True,
+    warm_start_noise: float = 0.03,
+    sort_descending: bool = True,
+    stop_on_instability: bool = False,
+    flex_mixing: float = 0.5,
+    flex_tol: float = 1.0e-5,
+    flex_max_iter: int = 180,
+    flex_diis_history: int = 5,
+    energy_unit: str | None = None,
+    shift_fermi: bool = True,
+    max_bytes: float = 4.0e9,
+    seed: int = 0,
+    use_cpp: bool = True,
+) -> FlexTemperatureSweepResult:
+    """
+    Evaluates self-consistent FLEX (or FLEX+HF when `hf_mode` is `'relative'` or `'full'`) and
+    optionally the linearized pairing eigenvalue across an explicit temperature grid `temperatures_kT`.
+
+    Scales `n_freq(kT)` automatically to keep a constant physical Matsubara energy cutoff `omega_cutoff`
+    (unless explicit `n_freqs` are passed), warm-starting `(Sigma(k, i w_n), Sigma^HF, mu, Delta(k, i w_n))`
+    across changing `(kT, n_freq)` grids with automatic cold-start fallback if a warm step hits a
+    transient Stoner refusal or fails to converge.
+    """
+    t0_all = time.perf_counter()
+    kts = [float(t) for t in temperatures_kT]
+    if not kts or any(t <= 0.0 for t in kts):
+        raise ValueError("temperatures_kT must be a non-empty sequence of strictly positive values.")
+    hf_md = str(hf_mode).strip().lower()
+    if hf_md not in ("none", "relative", "full"):
+        raise ValueError("hf_mode must be 'none', 'relative', or 'full'.")
+    ch = str(channel).strip().lower()
+    if ch not in ("singlet", "triplet"):
+        raise ValueError("channel must be 'singlet' or 'triplet'.")
+    vtx = str(vertex).strip().lower()
+    if vtx not in ("dynamic", "static", "bare"):
+        raise ValueError("vertex must be 'dynamic', 'static', or 'bare'.")
+    _ = _kt_to_kelvin(kts[0], energy_unit)  # validate energy_unit upfront
+
+    nf_list: List[int] | None = None
+    if n_freqs is not None:
+        nf_list = [int(n) for n in n_freqs]
+        if len(nf_list) != len(kts) or any(n < 2 for n in nf_list):
+            raise ValueError("n_freqs must match the length of temperatures_kT with all entries >= 2.")
+
+    nk_tup = _normalize_nk(nk)
+    nk_2d: Tuple[int, int] = (nk_tup[0], nk_tup[1])
+
+    if nf_list is not None:
+        schedule = list(zip(kts, nf_list))
+        if sort_descending:
+            schedule.sort(key=lambda pair: pair[0], reverse=True)
+        omega_cut_target: float | None = None
+    else:
+        kt_order = sorted(kts, reverse=True) if sort_descending else list(kts)
+        kt_hi = max(kt_order)
+        ns_ref = normal_state(wtb, nk=nk_2d, kT=kt_hi, density=float(density), shift_fermi=shift_fermi)
+        bandwidth = float(np.max(ns_ref.xi) - np.min(ns_ref.xi))
+        omega_cut_target = (
+            float(omega_cutoff)
+            if omega_cutoff is not None
+            else max(2.5 * bandwidth, (2.0 * float(n_freq_ref) - 1.0) * math.pi * kt_hi)
+        )
+        schedule = [
+            (
+                kt_val,
+                matsubara_count_for_cutoff(
+                    kt_val,
+                    omega_cut_target,
+                    n_min=n_freq_min,
+                    n_max=n_freq_max,
+                    even_only=True,
+                ),
+            )
+            for kt_val in kt_order
+        ]
+
+    def _pick_gap_label(
+        cls_list: Sequence[Dict[str, Any]],
+        fallback_eigs: Sequence[float],
+        lead_fs_even: Dict[str, Any] | None = None,
+    ) -> Tuple[float | None, str | None, bool | None]:
+        if target_irrep is not None:
+            want = str(target_irrep).strip()
+            for item in cls_list:
+                if item.get("irrep") == want and float(item.get("frequency_parity", 1.0)) > 0.0:
+                    return float(item["eigenvalue"]), str(item["irrep"]), item.get("is_s_plus_minus")
+            return None, None, None
+        if lead_fs_even is not None:
+            return (
+                float(lead_fs_even["eigenvalue"]),
+                str(lead_fs_even["irrep"]),
+                lead_fs_even.get("is_s_plus_minus"),
+            )
+        if cls_list and cls_list[0].get("irrep") != "no_fermi_surface_gap":
+            c0 = cls_list[0]
+            return float(c0["eigenvalue"]), str(c0["irrep"]), c0.get("is_s_plus_minus")
+        if fallback_eigs:
+            return float(fallback_eigs[0]), None, None
+        return None, None, None
+
+    warnings_list: List[str] = []
+    pts_out: List[FlexTemperatureSweepPoint] = []
+    prev_state: FlexResult | FlexHartreeFockResult | None = None
+    prev_gap: FlexGapSolution | None = None
+    prev_kt: float | None = None
+    tot_flex_it = 0
+    tot_gap_it = 0
+
+    for idx, (kt_val, nf_cur) in enumerate(schedule):
+        t_pt = time.perf_counter()
+        om_actual = (2.0 * float(nf_cur) - 1.0) * math.pi * kt_val
+        if (
+            omega_cut_target is not None
+            and nf_cur >= int(n_freq_max)
+            and om_actual < 0.9 * omega_cut_target
+            and not any("n_freq_max" in w for w in warnings_list)
+        ):
+            warnings_list.append(
+                f"Matsubara count hit n_freq_max={n_freq_max} at kT={kt_val:.4g} "
+                f"(actual cutoff {om_actual:.3g} < target {omega_cut_target:.3g})."
+            )
+
+        use_warm = bool(warm_start and prev_state is not None)
+        hf_res: FlexHartreeFockResult | None = None
+        fr: FlexResult | None = None
+        refusal_reason = ""
+        refusal_as = 1.0
+        refusal_ac = 0.0
+
+        def _solve_normal(warm_seed: FlexResult | FlexHartreeFockResult | None) -> Tuple[FlexResult, FlexHartreeFockResult | None]:
+            if hf_md == "none":
+                r_f = run_flex(
+                    wtb,
+                    kernel,
+                    kT=kt_val,
+                    density=float(density),
+                    nk=nk_tup,
+                    n_freq=nf_cur,
+                    mixing=flex_mixing,
+                    tol=flex_tol,
+                    max_iter=flex_max_iter,
+                    diis_history=flex_diis_history,
+                    initial_sigma=warm_seed if isinstance(warm_seed, FlexResult) else None,
+                    shift_fermi=shift_fermi,
+                    max_bytes=max_bytes,
+                    use_cpp=use_cpp,
+                )
+                return r_f, None
+            r_hf = run_flex_hartree_fock(
+                wtb,
+                kernel,
+                kT=kt_val,
+                density=float(density),
+                mode=hf_md,
+                dynamic=True,
+                hf_mixing=hf_mixing,
+                hf_tol=hf_tol,
+                hf_max_iter=hf_max_iter,
+                warm_from=warm_seed,
+                nk=nk_tup,
+                n_freq=nf_cur,
+                mixing=flex_mixing,
+                tol=flex_tol,
+                max_iter=flex_max_iter,
+                diis_history=flex_diis_history,
+                shift_fermi=shift_fermi,
+                max_bytes=max_bytes,
+                use_cpp=use_cpp,
+            )
+            return r_hf.flex, r_hf
+
+        if use_warm:
+            try:
+                fr_try, hf_try = _solve_normal(prev_state)
+                ok_try = fr_try.converged if hf_try is None else (hf_try.converged and fr_try.converged)
+                if ok_try:
+                    fr, hf_res = fr_try, hf_try
+            except FluctuationPairingRefusal:
+                fr, hf_res = None, None
+
+        if fr is None:
+            try:
+                fr, hf_res = _solve_normal(None)
+            except FluctuationPairingRefusal as exc:
+                reason = str(exc.structured.get("reason", "refused"))
+                if reason in ("stoner_unstable", "flex_stoner_unstable"):
+                    refusal_reason = reason
+                    refusal_as = float(exc.structured.get("alpha_spin", 1.0))
+                    refusal_ac = float(exc.structured.get("alpha_charge", 0.0))
+                else:
+                    raise
+
+        if fr is None:
+            pts_out.append(
+                FlexTemperatureSweepPoint(
+                    kT=kt_val,
+                    temperature_K=_kt_to_kelvin(kt_val, energy_unit),
+                    n_freq=nf_cur,
+                    omega_cutoff=om_actual,
+                    stable=False,
+                    converged=False,
+                    refusal_reason=refusal_reason,
+                    mu=float("nan"),
+                    alpha_spin=refusal_as,
+                    alpha_charge=refusal_ac,
+                    alpha_spin_bare=refusal_as,
+                    orbital_occupations=(),
+                    leading_eigenvalue=None,
+                    leading_irrep=None,
+                    is_s_plus_minus=None,
+                    gap_converged=False,
+                    flex_iterations=0,
+                    gap_iterations=0,
+                    warm_started_sigma=use_warm,
+                    warm_started_gap=False,
+                    elapsed_s=time.perf_counter() - t_pt,
+                )
+            )
+            if stop_on_instability:
+                break
+            continue
+
+        state_conv = bool(fr.converged) if hf_res is None else bool(hf_res.converged and fr.converged)
+        state_iters = int(fr.iterations) if hf_res is None else int(hf_res.iterations)
+        state_warm = bool(fr.warm_started) if hf_res is None else bool(hf_res.warm_started)
+        tot_flex_it += state_iters
+        occ_tot = tuple(float(2.0 * x) for x in fr.orbital_occupations_per_spin)
+        stable_pt = bool(fr.alpha_spin < 1.0 and fr.alpha_charge < 1.0)
+        if state_conv and fr.alpha_spin < 0.98 and fr.alpha_charge < 0.98:
+            prev_state = hf_res if hf_res is not None else fr
+
+        lam_val: float | None = None
+        irrep_lbl: str | None = None
+        spm_flag: bool | None = None
+        g_conv = False
+        g_iters = 0
+        g_warm = False
+
+        if solve_gap and stable_pt:
+            wtb_fs = wtb if hf_res is None else hf_res.wtb_effective
+            ns_2d = (
+                normal_state(wtb_fs, nk=nk_2d, kT=kt_val, density=float(density), shift_fermi=shift_fermi)
+                if len(nk_tup) == 2
+                else None
+            )
+            g_out = run_flex_gap(
+                fr,
+                ns=ns_2d,
+                channel=ch,
+                vertices=(vtx,),
+                n_eig=gap_n_eig,
+                max_iter=gap_max_iter,
+                tol=gap_tol,
+                nk_fs=nk_fs,
+                seed=int(seed) + idx,
+                initial_gap=prev_gap if warm_start else None,
+                initial_gap_kT=prev_kt if warm_start else None,
+                warm_start_noise=warm_start_noise,
+                use_cpp=use_cpp,
+            )
+            ent = g_out["solutions"][vtx]
+            gsol: FlexGapSolution = ent["solution"]
+            lam_val, irrep_lbl, spm_flag = _pick_gap_label(
+                ent.get("classification", []),
+                ent.get("eigenvalues", []),
+                lead_fs_even=ent.get("leading_fermi_surface_even"),
+            )
+            g_conv = bool(gsol.converged)
+            g_iters = int(gsol.iterations)
+            g_warm = bool(gsol.warm_started)
+            tot_gap_it += g_iters
+            if g_conv:
+                prev_gap = gsol
+                prev_kt = kt_val
+
+        pts_out.append(
+            FlexTemperatureSweepPoint(
+                kT=kt_val,
+                temperature_K=_kt_to_kelvin(kt_val, energy_unit),
+                n_freq=nf_cur,
+                omega_cutoff=om_actual,
+                stable=stable_pt,
+                converged=state_conv,
+                refusal_reason="" if stable_pt else "stoner_unstable",
+                mu=float(fr.mu),
+                alpha_spin=float(fr.alpha_spin),
+                alpha_charge=float(fr.alpha_charge),
+                alpha_spin_bare=float(fr.alpha_spin_bare),
+                orbital_occupations=occ_tot,
+                leading_eigenvalue=lam_val,
+                leading_irrep=irrep_lbl,
+                is_s_plus_minus=spm_flag,
+                gap_converged=g_conv,
+                flex_iterations=state_iters,
+                gap_iterations=g_iters,
+                warm_started_sigma=state_warm,
+                warm_started_gap=g_warm,
+                elapsed_s=time.perf_counter() - t_pt,
+            )
+        )
+        if not stable_pt and stop_on_instability:
+            break
+
+    valid = [p for p in pts_out if p.stable and p.converged and p.leading_eigenvalue is not None]
+    slope: float | None = None
+    if len(valid) >= 2:
+        xs = np.array([-math.log(p.kT) for p in valid], dtype=np.float64)
+        ys = np.array([float(p.leading_eigenvalue) for p in valid], dtype=np.float64)
+        if float(np.ptp(xs)) > 1.0e-12:
+            slope = float(np.polyfit(xs, ys, 1)[0])
+
+    return FlexTemperatureSweepResult(
+        hf_mode=hf_md,
+        channel=ch,
+        vertex=vtx,
+        nk=nk_tup,
+        omega_cutoff_target=omega_cut_target,
+        points=tuple(pts_out),
+        neg_dlambda_dln_kT=slope,
+        total_flex_iterations=tot_flex_it,
+        total_gap_iterations=tot_gap_it,
+        elapsed_s=time.perf_counter() - t0_all,
+        warnings=tuple(warnings_list),
+        tc_claim_refused=True,
     )

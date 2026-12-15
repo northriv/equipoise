@@ -33,6 +33,7 @@ from equipoise import (
     fluctuation_eliashberg as fe,
     fluctuation_flex as ff,
     fluctuation_flex_gap as fg,
+    fluctuation_flex_hf as fh,
     fluctuation_instability as fi,
     fluctuation_pairing as fp,
     verification,
@@ -395,6 +396,138 @@ class TestFluctuationStreamingWarmStartAndInstability(unittest.TestCase):
         assert res_fl.approximation_instability_kT is not None
         self.assertGreater(res_fl.approximation_instability_kT, 0.05)
         self.assertLess(res_fl.approximation_instability_kT, 0.14)
+
+    def test_flex_hf_cross_grid_warm_from_and_temperature_sweep(self) -> None:
+        # Generic asymmetric 2-layer 4-orbital stack so Sigma^HF is non-zero in mode="relative"
+        wtb_base, kern = _make_toy_multiorbital_stack(2, U=1.05, J_hund=0.16)
+        h_r = np.array(wtb_base.h_r_meV, dtype=np.complex128, copy=True)
+        idx0 = int(np.nonzero(np.all(np.asarray(wtb_base.r_vectors) == 0, axis=1))[0][0])
+        h_r[idx0, 2, 2] += 0.12
+        h_r[idx0, 3, 3] += 0.08
+        wtb = eq.WannierTightBinding(
+            num_wann=wtb_base.num_wann,
+            r_vectors=wtb_base.r_vectors,
+            ndegen=wtb_base.ndegen,
+            h_r_meV=h_r,
+            orbital_site_indices=wtb_base.orbital_site_indices,
+            orbital_labels=wtb_base.orbital_labels,
+        )
+        dens = 3.0
+
+        # 1. Cross-grid warm_from on run_flex_hartree_fock: (kT=0.10, n_freq=20) -> (kT=0.065, n_freq=32)
+        backends = (True, False) if _cpp is not None else (False,)
+        for use_cpp in backends:
+            hf_hi = fh.run_flex_hartree_fock(
+                wtb, kern, kT=0.10, density=dens, mode="relative", nk=8, n_freq=20,
+                tol=1.0e-5, hf_tol=1.0e-5, diis_history=5, use_cpp=use_cpp,
+            )
+            self.assertTrue(hf_hi.converged)
+            self.assertGreater(float(np.max(np.abs(hf_hi.sigma_static))), 1.0e-4)
+            hf_cold = fh.run_flex_hartree_fock(
+                wtb, kern, kT=0.065, density=dens, mode="relative", nk=8, n_freq=32,
+                tol=1.0e-5, hf_tol=1.0e-5, diis_history=5, use_cpp=use_cpp,
+            )
+            hf_warm = fh.run_flex_hartree_fock(
+                wtb, kern, kT=0.065, density=dens, mode="relative", nk=8, n_freq=32,
+                tol=1.0e-5, hf_tol=1.0e-5, diis_history=5, warm_from=hf_hi, use_cpp=use_cpp,
+            )
+            self.assertTrue(hf_cold.converged)
+            self.assertTrue(hf_warm.converged)
+            self.assertTrue(hf_warm.warm_started)
+            self.assertLess(hf_warm.iterations, hf_cold.iterations)
+            self.assertLess(abs(hf_warm.flex.alpha_spin - hf_cold.flex.alpha_spin), 5.0e-5)
+            self.assertLess(float(np.max(np.abs(hf_warm.sigma_static - hf_cold.sigma_static))), 1.0e-4)
+
+        # 2. Fixed-cutoff warm-started FLEX+HF temperature sweep (`run_flex_temperature_sweep`)
+        sweep_warm = eq.run_flex_temperature_sweep(
+            wtb,
+            kern,
+            [0.06, 0.12, 0.085],
+            density=dens,
+            nk=8,
+            n_freq_ref=20,
+            hf_mode="relative",
+            solve_gap=True,
+            gap_n_eig=2,
+            gap_max_iter=40,
+            gap_tol=1.0e-5,
+            nk_fs=12,
+            warm_start=True,
+            sort_descending=True,
+            flex_tol=1.0e-5,
+            hf_tol=1.0e-5,
+            energy_unit="eV",
+            use_cpp=(_cpp is not None),
+        )
+        self.assertTrue(sweep_warm.tc_claim_refused)
+        self.assertEqual(len(sweep_warm.points), 3)
+        self.assertEqual([p.kT for p in sweep_warm.points], [0.12, 0.085, 0.06])
+        self.assertLess(sweep_warm.points[0].n_freq, sweep_warm.points[-1].n_freq)
+        self.assertTrue(all(p.stable and p.converged and p.gap_converged for p in sweep_warm.points))
+        self.assertTrue(sweep_warm.points[1].warm_started_sigma and sweep_warm.points[2].warm_started_sigma)
+        self.assertTrue(sweep_warm.points[1].warm_started_gap and sweep_warm.points[2].warm_started_gap)
+        self.assertIsNotNone(sweep_warm.neg_dlambda_dln_kT)
+        assert sweep_warm.neg_dlambda_dln_kT is not None
+        self.assertGreater(sweep_warm.neg_dlambda_dln_kT, 0.0)
+
+        sweep_cold = eq.run_flex_temperature_sweep(
+            wtb,
+            kern,
+            [0.12, 0.085, 0.06],
+            density=dens,
+            nk=8,
+            n_freq_ref=20,
+            hf_mode="relative",
+            solve_gap=True,
+            gap_n_eig=2,
+            gap_max_iter=40,
+            gap_tol=1.0e-5,
+            nk_fs=12,
+            warm_start=False,
+            sort_descending=True,
+            flex_tol=1.0e-5,
+            hf_tol=1.0e-5,
+            energy_unit="eV",
+            use_cpp=(_cpp is not None),
+        )
+        self.assertLess(
+            sweep_warm.total_flex_iterations + sweep_warm.total_gap_iterations,
+            sweep_cold.total_flex_iterations + sweep_cold.total_gap_iterations,
+        )
+        lam_warm_lo = sweep_warm.points[-1].leading_eigenvalue
+        lam_cold_lo = sweep_cold.points[-1].leading_eigenvalue
+        assert lam_warm_lo is not None and lam_cold_lo is not None
+        self.assertLess(abs(lam_warm_lo - lam_cold_lo), 5.0e-4)
+
+        # 3. `find_pairing_instability_temperature` with `solver="flex"` and `hf_mode="relative"`
+        lam_hi = sweep_warm.points[0].leading_eigenvalue
+        assert lam_hi is not None
+        res_hf_root = eq.find_pairing_instability_temperature(
+            wtb,
+            kern,
+            kT_min=0.06,
+            kT_max=0.12,
+            density=dens,
+            solver="flex",
+            hf_mode="relative",
+            nk=8,
+            nk_fs=12,
+            target_eigenvalue=0.5 * (lam_hi + lam_warm_lo),
+            n_freq_ref=20,
+            n_coarse_steps=3,
+            kt_rel_tol=2.0e-2,
+            lambda_abs_tol=3.0e-3,
+            flex_tol=1.0e-5,
+            hf_tol=1.0e-5,
+            energy_unit="eV",
+            use_cpp=(_cpp is not None),
+        )
+        self.assertEqual(res_hf_root.status, "instability_found")
+        self.assertTrue(res_hf_root.tc_claim_refused)
+        self.assertTrue(any(p.warm_started_sigma for p in res_hf_root.points))
+        assert res_hf_root.approximation_instability_kT is not None
+        self.assertGreater(res_hf_root.approximation_instability_kT, 0.06)
+        self.assertLess(res_hf_root.approximation_instability_kT, 0.12)
 
 
 if __name__ == "__main__":
