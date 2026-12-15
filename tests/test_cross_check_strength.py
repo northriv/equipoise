@@ -234,6 +234,62 @@ class TestLiteratureValues(unittest.TestCase):
 
         assert_falsifiable(passes, 650.0, 800.0, what="Tanabe & Sugano (1954) ruby 2E doublet")
 
+    def test_miyahara_ueda_1999_ss_triplon_gap_rejects_shifted_interdimer_jprime(self):
+        from equipoise.lab import SpinModelSpec
+        from equipoise.plateaus import solve_magnetization_plateaus
+
+        # ref: Miyahara & Ueda, PRL 82, 3701 (1999), Eq. (4): Delta_1/J = 1 - (J'/J)^2 - 1/2 (J'/J)^3 - 1/8 (J'/J)^4 = 0.9558 at J'/J = 0.20.
+        gap_lit = 0.9558
+
+        def passes(j_prime):
+            sp = SpinModelSpec(family="shastry_sutherland_2d", l1=2, l2=2, boundary="torus", J=1.0, J_prime=j_prime)
+            pl = solve_magnetization_plateaus(sp)
+            by_sz = {int(s["two_sz"]): s for s in pl.sectors}
+            gap = float(by_sz[2]["energy_zero_field"] - by_sz[0]["energy_zero_field"])
+            # definition: 2e-4 J tolerance around Miyahara & Ueda Eq. (4) at J'/J = 0.20.
+            return abs(gap - gap_lit) <= 2.0e-4
+
+        assert_falsifiable(passes, 0.20, 0.21, what="Miyahara & Ueda (1999) Shastry-Sutherland 1-triplon gap")
+
+    def test_eggert_affleck_takahashi_1994_chain_chi_max_rejects_one_percent_j(self):
+        from equipoise.cross_check import compare_finite_t_solvers
+        from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.lab import SpinModelSpec
+
+        # ref: CODATA 2018 k_B = 0.08617333262145 meV/K; Eggert, Affleck & Takahashi, PRL 73, 332 (1994) / Johnston et al., PRB 61, 9558 (2000): chi_max = 0.1469263 at T/J = 0.6408510.
+        kb_mev = 0.08617333262145
+        t_chi = 0.6408510 / kb_mev
+        curie_1mev = float(
+            run_ftlm_thermodynamics(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=2, boundary="open", J=0.0), [1.0 / kb_mev], method="exact_full").chi_iso_emu_per_mol[0]
+        )
+
+        def passes(j_val):
+            sp = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=12, boundary="periodic", J=j_val)
+            rep = compare_finite_t_solvers(sp, temperatures_K=(t_chi,), solvers=("sector_exact",), seed=42)
+            chi_dim = float(rep.runs["sector_exact"]["chi_zz_emu_per_mol"][0]) / (4.0 * curie_1mev)
+            # definition: 5e-5 tolerance on dimensionless chi_max J/(N g^2 mu_B^2) = 0.1469263.
+            return abs(chi_dim - 0.1469263) <= 5.0e-5
+
+        assert_falsifiable(passes, 1.0, 1.01, what="Eggert-Affleck-Takahashi (1994) 1D Heisenberg chi_max")
+
+    def test_jackeli_khaliullin_2009_kitaev_rejects_zero_hund_coupling(self):
+        from equipoise.downfolding import downfold_two_site_exchange
+        from equipoise.single_ion import project_low_energy_multiplet, solve_single_ion
+
+        # ref: Jackeli & Khaliullin, PRL 102, 017205 (2009): K_JK = -(4 t_2^2 / 3) (1/(U - 3 J_H) - 1/(U - J_H)) at U=8000, J_H=400, t_2=4.
+        k_jk_lit = -(4.0 * 16.0 / 3.0) * (1.0 / (8000.0 - 1200.0) - 1.0 / (8000.0 - 400.0))
+
+        def passes(hund_val):
+            proj = project_low_energy_multiplet(
+                solve_single_ion({"shell": "t2g5", "U": 8000.0, "hund": hund_val, "soc": 15.0}),
+                keep="lowest_kramers_doublet",
+            )
+            bz = downfold_two_site_exchange(proj, {"angle": 90, "axis": "z", "t2": 4.0}, bond_label="z")
+            # definition: 2.5 % tolerance around Jackeli-Khaliullin K_JK at U=8000, J_H=400.
+            return abs(float(bz.K_meV) - k_jk_lit) <= 2.5e-2 * abs(k_jk_lit)
+
+        assert_falsifiable(passes, 400.0, 0.0, what="Jackeli & Khaliullin (2009) 90-deg ferromagnetic Kitaev exchange")
+
 
 class TestNewSuiteNegativeControls(unittest.TestCase):
     """Negative controls for the new defect, materials, and dynamical cross-check suites."""
@@ -317,6 +373,64 @@ class TestNewSuiteNegativeControls(unittest.TestCase):
             return abs(e_d - e_ref) <= 1.0e-11 * abs(e_ref)
 
         assert_falsifiable(passes, 0.0, -1.0, what="4-sublattice J-K-Gamma Klein duality")
+
+    def test_3pole_nevanlinna_and_pade_reject_shifted_pole(self):
+        import math
+        from equipoise.analytic_continuation import continue_nevanlinna, continue_pade
+
+        weights = np.array([0.28, 0.42, 0.30], dtype=np.float64)
+        wn = (2.0 * np.arange(24, dtype=np.float64) + 1.0) * math.pi * 0.08
+        w = np.linspace(-4.0, 4.0, 321, dtype=np.float64)
+        eta = 0.20
+        dw = float(w[1] - w[0])
+        ref_poles = np.array([-1.8, -0.35, 1.45], dtype=np.float64)
+        a_ref = np.sum(weights[:, None] * (eta / math.pi) / ((w[None, :] - ref_poles[:, None]) ** 2 + eta ** 2), axis=0)
+
+        def passes(mid_pole):
+            poles = np.array([-1.8, mid_pole, 1.45], dtype=np.float64)
+            g_iw = np.sum(weights[:, None] / (1.0j * wn[None, :] - poles[:, None]), axis=0)
+            nev = continue_nevanlinna(wn, g_iw, w, eta_meV=eta, norm_m0=1.0, project_noisy=False)
+            pad = continue_pade(wn, g_iw, w, eta_meV=eta, norm_m0=1.0)
+            # definition: 1e-8 L1 tolerance for exact 3-pole rational continuation.
+            return (
+                float(np.sum(np.abs(nev.spectral_density - a_ref)) * dw) <= 1.0e-8
+                and float(np.sum(np.abs(pad.spectral_density - a_ref)) * dw) <= 1.0e-8
+            )
+
+        assert_falsifiable(passes, -0.35, -0.34, what="80-digit Nevanlinna & Pade 3-pole Lehmann reconstruction")
+
+    def test_flex_weak_coupling_sigma_rejects_wrong_u_prefactor(self):
+        from equipoise import fluctuation_dynamic as fd_mod
+        from equipoise import fluctuation_flex as ff_mod
+        from equipoise import fluctuation_pairing as fp_mod
+
+        wtb = fp_mod.layered_stack_wannier(n_layers=1, t=1.0, t_perp=0.0)
+        u_s, kt_s, den_s, n_f = 0.06, 0.25, 0.70, 48
+        flx = ff_mod.run_flex(wtb, fp_mod.hubbard_kernel([0], u_s), kT=kt_s, density=den_s, nk=6, n_freq=n_f, tol=1.0e-11, max_iter=80)
+        ns = fp_mod.normal_state(wtb, nk=6, kT=kt_s, mu=float(flx.mu))
+        x0_d = fd_mod.matsubara_bare_susceptibility(ns, n_matsubara=n_f, method="direct").x0[..., 0, 0]
+        g_full = flx.green[:, :, :, 0, 0]
+        sig_flex = flx.sigma[:, :, :, 0, 0]
+        sig2 = np.zeros_like(sig_flex)
+        for m_i in range(-(n_f - 1), n_f):
+            x0_m = x0_d[m_i] if m_i >= 0 else np.conj(x0_d[-m_i])
+            for n_idx in range(2 * n_f):
+                src_idx = n_idx - m_i
+                if 0 <= src_idx < 2 * n_f:
+                    g_sl = g_full[src_idx]
+                    acc = np.zeros((6, 6), dtype=np.complex128)
+                    for qx in range(6):
+                        for qy in range(6):
+                            acc += x0_m[qx, qy] * np.roll(g_sl, shift=(qx, qy), axis=(0, 1))
+                    sig2[n_idx] += (kt_s / 36.0) * (u_s ** 2) * acc
+        mid = slice(n_f - 8, n_f + 8)
+        scale = float(np.max(np.abs(sig2[mid])))
+
+        def passes(prefactor):
+            # definition: 2.5 % tolerance for O(U^3) remainder at U = 0.06 t.
+            return float(np.max(np.abs(sig_flex[mid] - prefactor * sig2[mid]))) <= 2.5e-2 * scale
+
+        assert_falsifiable(passes, 1.0, 1.05, what="FLEX weak-coupling 2nd-order self-energy prefactor")
 
 
 class TestExactReferenceField(unittest.TestCase):
