@@ -314,6 +314,7 @@ def find_pairing_instability_temperature(
     shift_fermi: bool = True,
     seed: int = 0,
     use_cpp: bool = True,
+    filon_tol: float = 1.0e-10,
 ) -> PairingInstabilitySearchResult:
     """
     Locates the pairing instability temperature scale `kT_inst` in `[kT_min, kT_max]` solving
@@ -458,6 +459,7 @@ def find_pairing_instability_temperature(
                     max_chunk_bytes=max_chunk_bytes,
                     solve_comparison_variants=False,
                     use_cpp=use_cpp,
+                    filon_tol=filon_tol,
                 )
             except FluctuationPairingRefusal as exc:
                 reason = str(exc.structured.get("reason", "refused"))

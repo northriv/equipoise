@@ -10,7 +10,7 @@ Conventions (same pair basis, normalization and `q` convention as the static `X0
 with `x_P = conj(u_{P1}(k, m)) u_{P2}(k + q, n)`, `xi_m` at `k`, `xi_n` at `k + q`, bosonic
 `Omega_j = 2 pi j kT`. At `Omega = 0` this is the static `X0`; `X0(-i Omega) = X0(i Omega)^dagger`.
 
-Two evaluations are provided:
+Three evaluations are provided:
 
   * `method="direct"`: the band sum above, exact at each frequency (reference; cost of one static
     `X0` per frequency, no symmetry reduction);
@@ -19,6 +19,12 @@ Two evaluations are provided:
     transform of the periodic piecewise-linear interpolant (attenuation factor
     `[sin(theta/2) / (theta/2)]^2`, `theta = Omega dtau`), which has the correct `1 / Omega^2` decay.
     The only error is the `tau` discretization, `O((dtau * bandwidth)^2)`; it is measured, not assumed.
+  * `method="filon"`: the same `chi0(q, tau)`, evaluated only on the nodes of a few Legendre-Gauss-Lobatto
+    panels graded towards `tau = 0` and `tau = beta` (`fluctuation_filon`), and transformed with weights
+    that integrate the piecewise polynomial interpolant against `exp(i Omega tau)` exactly. The node count
+    depends only on `beta * bandwidth` and `filon_tol` (about 50-125 nodes for `beta * bandwidth = 80-1000`
+    at the default `1e-10`, against thousands of uniform points), and the relative error is below
+    `filon_tol`, measured against `method="direct"`.
 
 The high-frequency tail `X0 -> C2 / Omega^2`, `C2 = (1/N) sum x x^* (xi_m - xi_n)[f(xi_n) - f(xi_m)]`
 (the first-moment / f-sum-rule coefficient), is computed analytically and used to audit the cutoff
@@ -38,6 +44,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 
+from .fluctuation_filon import filon_default_params, filon_nodes, filon_weights
 from .fluctuation_pairing import (
     FluctuationPairingRefusal,
     InteractionKernel,
@@ -77,6 +84,8 @@ class DynamicSusceptibility:
     orbital_occupations_per_spin: np.ndarray = field(default_factory=lambda: np.zeros(0))
     # chi0(q, tau = beta^-); equals chi_tau0 for density pairs, differs for pairs of different orbitals
     chi_tau_beta: np.ndarray | None = None
+    # method="filon": {"kind", "tol", "breaks" (units of beta), "degrees", "p_mid", "n_nodes", "backend"}
+    tau_quadrature: Dict[str, Any] | None = None
 
     @property
     def n_matsubara(self) -> int:
@@ -177,12 +186,20 @@ def matsubara_bare_susceptibility(
     compute_moments: bool = True,
     max_bytes: float = 2.0e9,
     use_cpp: bool = True,
+    filon_tol: float = 1.0e-10,
 ) -> DynamicSusceptibility:
     """
     `X0(q, i Omega_j)` for `j = m_start .. m_start + m_count - 1` (default `0 .. n_matsubara - 1`)
     on the full `q` mesh, with the tail coefficient and `chi0(q, tau = 0)`. `method="fft"` uses
     the global `n_tau >= 4 * n_matsubara` grid determined by the total `n_matsubara` so frequency-chunked
     streaming matches full evaluation identically.
+
+    `method="filon"` uses graded Legendre-Gauss-Lobatto `tau` panels whose nodes depend only on
+    `beta`, the band width and `filon_tol` (relative accuracy, `0 < filon_tol < 1`; ignored by the other
+    methods), never on the frequency window, so chunked streaming also uses one global rule. `n_tau` must
+    be left at `None`; the result reports the number of nodes (endpoints included) as `n_tau`, whereas
+    for `fft` `n_tau` counts intervals (`n_tau + 1` nodes). `dtau_times_bandwidth` is then the largest node
+    gap times the band width, for information only.
     """
     pb = _pair_basis(ns, pairs)
     n1, n2 = ns.nk
@@ -200,14 +217,34 @@ def matsubara_bare_susceptibility(
             {"reason": "dynamic_susceptibility_too_large", "bytes": size},
         )
     key = str(method).strip().lower()
-    if key not in ("fft", "direct"):
-        raise ValueError("method must be 'fft' or 'direct'.")
+    if key not in ("fft", "direct", "filon"):
+        raise ValueError("method must be 'fft', 'filon' or 'direct'.")
     if key == "fft" and n_tau is not None and int(n_tau) < 4 * nm:
         raise ValueError("n_tau must be at least 4 * n_matsubara.")
+    tau_f = wts = None
+    quad: Dict[str, Any] | None = None
+    if key == "filon":
+        if n_tau is not None:
+            raise ValueError("n_tau is not used by method='filon' (the nodes follow from filon_tol).")
+        ftol = float(filon_tol)
+        if not (0.0 < ftol < 1.0):
+            raise ValueError("filon_tol must satisfy 0 < filon_tol < 1.")
+        beta_f = 1.0 / float(ns.kT)
+        # global rule: band width over the whole mesh, never the frequency window
+        prm = filon_default_params(beta_f, float(np.max(ns.xi) - np.min(ns.xi)), ftol)
+        tau_f = filon_nodes(beta_f, prm)
+        wts = filon_weights(beta_f, prm, np.arange(ms, ms + mc))
+        quad = {
+            "kind": "filon-lgl", "tol": ftol, "breaks": [b / float(1 << 32) for b in prm["breaks"]],
+            "degrees": list(prm["degrees"]), "p_mid": int(prm["p_mid"]), "n_nodes": int(prm["n_nodes"]),
+        }
 
     cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
+    if cpp_mod is not None and key == "filon" and "filon" not in getattr(cpp_mod, "MATSUBARA_BARE_METHODS", ()):
+        cpp_mod = None  # extension built before the filon route: NumPy path
     if cpp_mod is not None:
-        nt_arg = 0 if (key == "direct" or n_tau is None) else int(n_tau)
+        nt_arg = 0 if (key != "fft" or n_tau is None) else int(n_tau)
+        filon_args: Dict[str, Any] = {} if key != "filon" else {"tau_nodes": tau_f.tolist(), "tau_weights": wts}
         rc = cpp_mod.matsubara_bare_susceptibility_cpp(
             xi=np.ascontiguousarray(ns.xi, dtype=np.float64),
             evecs=np.ascontiguousarray(ns.evecs, dtype=np.complex128),
@@ -220,6 +257,7 @@ def matsubara_bare_susceptibility(
             m_start=ms,
             m_count=mc,
             compute_moments=bool(compute_moments),
+            **filon_args,
         )
         return DynamicSusceptibility(
             x0=np.asarray(rc["x0"], dtype=np.complex128),
@@ -233,6 +271,7 @@ def matsubara_bare_susceptibility(
             dtau_times_bandwidth=(None if key == "direct" else float(rc["dtau_times_bandwidth"])),
             orbital_occupations_per_spin=np.asarray(rc["orbital_occupations_per_spin"], dtype=np.float64),
             chi_tau_beta=np.asarray(rc["chi_tau_beta"], dtype=np.complex128),
+            tau_quadrature=(None if quad is None else {**quad, "backend": "cpp"}),
         )
 
     omegas = 2.0 * math.pi * ns.kT * np.arange(ms, ms + mc, dtype=np.float64)
@@ -280,11 +319,37 @@ def matsubara_bare_susceptibility(
             else:
                 phase = atten * dtau * np.exp(1j * omegas * tau)
             x0 += phase[:, None, None, None, None] * chi[None]
+    elif key == "filon":
+        n_f = int(tau_f.size)
+        # end nodes reuse chi0(0+) and chi0(beta-); no periodicity is assumed
+        x0 = np.empty((mc, n1, n2, pb.size, pb.size), dtype=np.complex128)  # C order, so the reshape below is a view
+        x0[...] = wts[:, 0, None, None, None, None] * chi_tau0[None] + wts[:, -1, None, None, None, None] * chi_tau_beta[None]
+        x0f = x0.reshape(mc, -1)
+        log_f = -np.logaddexp(0.0, ns.xi * beta)
+        log_h = -np.logaddexp(0.0, -ns.xi * beta)
+        col = 65536  # bounded temporaries
+        for j0 in range(1, n_f - 1, 16):  # same batch size as the C++ kernel
+            jb = min(16, n_f - 1 - j0)
+            chib = np.stack(
+                [
+                    _correlate(
+                        _band_function(ns, np.exp(tau_f[j] * ns.xi + log_f), True),
+                        _band_function(ns, np.exp(-tau_f[j] * ns.xi + log_h), False),
+                        pb,
+                    ).reshape(-1)
+                    for j in range(j0, j0 + jb)
+                ]
+            )
+            for c0 in range(0, chib.shape[1], col):
+                x0f[:, c0 : c0 + col] += wts[:, j0 : j0 + jb] @ chib[:, c0 : c0 + col]
+        nt = n_f
+        dtw = float(np.max(np.diff(tau_f)) * float(np.max(ns.xi) - np.min(ns.xi)))
     else:
-        raise ValueError("method must be 'fft' or 'direct'.")
+        raise ValueError("method must be 'fft', 'filon' or 'direct'.")
     return DynamicSusceptibility(
         x0=x0, omegas=omegas, tail=tail, chi_tau0=chi_tau0, pairs=pb, kT=float(ns.kT), method=key, n_tau=nt, dtau_times_bandwidth=dtw,
         orbital_occupations_per_spin=np.real(occ), chi_tau_beta=chi_tau_beta,
+        tau_quadrature=(None if quad is None else {**quad, "backend": "numpy"}),
     )
 
 

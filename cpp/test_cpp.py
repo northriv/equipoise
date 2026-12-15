@@ -2008,9 +2008,16 @@ class TestEquipoiseCppExtras(unittest.TestCase):
         self.assertEqual(b_cpp.n_q_computed, b_py.n_q_computed)
         np.testing.assert_allclose(b_cpp.x0, b_py.x0, atol=1.0e-12)
 
-        for method in ("direct", "fft"):
+        has_filon = "filon" in getattr(fp._try_load_rpa_cpp(), "MATSUBARA_BARE_METHODS", ())
+        for method in ("filon", "direct", "fft"):  # fft last: `dyn_cpp` feeds the RPA checks below
+            if method == "filon" and not has_filon:
+                continue
             dyn_cpp = fd.matsubara_bare_susceptibility(ns_2orb, kern_2orb.pairs, n_matsubara=6, method=method, use_cpp=True)
             dyn_py = fd.matsubara_bare_susceptibility(ns_2orb, kern_2orb.pairs, n_matsubara=6, method=method, use_cpp=False)
+            if method == "filon":
+                self.assertEqual(dyn_cpp.tau_quadrature["backend"], "cpp")
+                self.assertEqual(dyn_cpp.n_tau, dyn_py.n_tau)
+                self.assertEqual(dyn_cpp.dtau_times_bandwidth, dyn_py.dtau_times_bandwidth)
             np.testing.assert_allclose(dyn_cpp.x0, dyn_py.x0, atol=1.0e-12)
             np.testing.assert_allclose(dyn_cpp.tail, dyn_py.tail, atol=1.0e-12)
             np.testing.assert_allclose(dyn_cpp.chi_tau0, dyn_py.chi_tau0, atol=1.0e-12)

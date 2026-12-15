@@ -35,6 +35,7 @@ from equipoise import (
     fluctuation_flex_gap as fg,
     fluctuation_instability as fi,
     fluctuation_pairing as fp,
+    verification,
 )
 
 try:
@@ -217,6 +218,53 @@ class TestFluctuationStreamingWarmStartAndInstability(unittest.TestCase):
         self.assertTrue(el8["dynamic_audit"]["passed"])
         self.assertGreater(el8["eigenvalues"][0], 0.0)
         self.assertTrue(el8["tc_claim_refused"])
+
+    def test_filon_route_chunk_parity_thread_invariance_and_eliashberg_agreement(self) -> None:
+        wtb4, kern4 = _make_toy_multiorbital_stack(2, U=1.15, J_hund=0.184)
+        ns4 = fp.normal_state(wtb4, nk=16, kT=0.05, density=3.0)
+        cpp_filon = _cpp is not None and "filon" in getattr(_cpp, "MATSUBARA_BARE_METHODS", ())
+        common = dict(n_matsubara=10, nk_fs=12, solve_comparison_variants=False)
+
+        # 1. 1-chunk vs 5-chunk streaming with the global filon nodes (C++ & Py)
+        for use_cpp in (True, False) if cpp_filon else (False,):
+            ref_1 = fe.run_linearized_eliashberg(ns4, kern4, dynamic_method="filon", force_chunk_size=20, use_cpp=use_cpp, **common)
+            chk_5 = fe.run_linearized_eliashberg(ns4, kern4, dynamic_method="filon", force_chunk_size=4, use_cpp=use_cpp, **common)
+            self.assertEqual(ref_1["dynamic_audit"]["n_chunks"], 1)
+            self.assertEqual(chk_5["dynamic_audit"]["n_chunks"], 5)
+            np.testing.assert_allclose(chk_5["eigenvalues"], ref_1["eigenvalues"], atol=1.0e-12, rtol=1.0e-12)
+            np.testing.assert_allclose(chk_5["solution"].z, ref_1["solution"].z, atol=1.0e-12, rtol=1.0e-12)
+            self.assertAlmostEqual(chk_5["dynamic_audit"]["sum_rule_rel"], ref_1["dynamic_audit"]["sum_rule_rel"], places=12)
+            self.assertAlmostEqual(chk_5["dynamic_audit"]["tail_rel"], ref_1["dynamic_audit"]["tail_rel"], places=12)
+            self.assertAlmostEqual(chk_5["critical_spin_mode"]["gamma"], ref_1["critical_spin_mode"]["gamma"], places=12)
+
+        # 2. 0-ULP thread-count invariance of the C++20 filon contraction
+        if cpp_filon and hasattr(_cpp, "set_max_threads"):
+            prev_th = int(_cpp.get_max_threads()) if hasattr(_cpp, "get_max_threads") else 0
+            try:
+                _cpp.set_max_threads(1)
+                d1 = fd.matsubara_bare_susceptibility(ns4, kern4.pairs, n_matsubara=12, method="filon", use_cpp=True)
+                _cpp.set_max_threads(4)
+                d4 = fd.matsubara_bare_susceptibility(ns4, kern4.pairs, n_matsubara=12, method="filon", use_cpp=True)
+                self.assertEqual(d1.tau_quadrature["backend"], "cpp")
+                np.testing.assert_array_equal(d1.x0, d4.x0)
+            finally:
+                _cpp.set_max_threads(prev_th)
+
+        # 3. Eliashberg eigenvalues: filon reproduces the exact band sum; fft differs by its own tau error
+        el = {m: fe.run_linearized_eliashberg(ns4, kern4, dynamic_method=m, **common) for m in ("direct", "filon", "fft")}
+        lam_d, lam_f, lam_t = (np.asarray(el[m]["eigenvalues"][:2]) for m in ("direct", "filon", "fft"))
+        # independent implementation (band sum); rtol 1e-9 leaves 10x for the 1e-10 X0 error carried
+        # through the RPA vertices and the eigen-solve
+        np.testing.assert_allclose(lam_f, lam_d, rtol=1.0e-9)
+        self.assertLess(float(np.max(np.abs(lam_t - lam_f) / np.abs(lam_f))), 1.0e-2)
+        self.assertLess(float(np.max(np.abs(lam_f - lam_d))), float(np.max(np.abs(lam_t - lam_d))))
+        # negative control: the fft eigenvalues (second-order tau error) must fail the same comparison
+        verification.assert_falsifiable(
+            lambda lam: bool(np.all(np.abs(lam - lam_d) <= 1.0e-9 * np.abs(lam_d))),
+            lam_f,
+            lam_t,
+            what="filon Eliashberg eigenvalues against the band sum at rtol 1e-9",
+        )
 
     def test_fixed_cutoff_sigma_interpolation_and_pairing_instability_root_finder(self) -> None:
         # 1. Causality & exact Matsubara conjugate symmetry of `interpolate_flex_sigma_matsubara`

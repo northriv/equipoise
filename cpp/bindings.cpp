@@ -5737,7 +5737,9 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             int n_tau,
             int m_start,
             int m_count,
-            bool compute_moments
+            bool compute_moments,
+            const std::vector<double>& tau_nodes,
+            std::optional<py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>> tau_weights
         ) {
             if (xi_arr.ndim() != 3 || evecs_arr.ndim() != 4) {
                 throw std::invalid_argument("matsubara_bare_susceptibility_cpp expects xi (n1,n2,nb) and evecs (n1,n2,M,nb)");
@@ -5750,6 +5752,21 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             const double* xi_ptr = xi_arr.data();
             const std::complex<double>* ev_ptr = evecs_arr.data();
 
+            // `method = "filon"`: caller-supplied nodes and `(m_count, n_nodes)` weights for this window
+            const double* tau_ptr = nullptr;
+            const std::complex<double>* w_ptr = nullptr;
+            const int n_nodes = static_cast<int>(tau_nodes.size());
+            if (method == "filon") {
+                const int mc = (m_count < 0) ? (n_matsubara - m_start) : m_count;
+                if (!tau_weights.has_value() || tau_weights->ndim() != 2 ||
+                    tau_weights->shape(0) != static_cast<py::ssize_t>(mc) ||
+                    tau_weights->shape(1) != static_cast<py::ssize_t>(n_nodes)) {
+                    throw std::invalid_argument("method 'filon' needs tau_weights of shape (m_count, len(tau_nodes)).");
+                }
+                tau_ptr = tau_nodes.data();
+                w_ptr = tau_weights->data();
+            }
+
             equipoise::MatsubaraBareCppResult r;
             {
                 py::gil_scoped_release release;
@@ -5758,7 +5775,8 @@ PYBIND11_MODULE(equipoise_cpp, m) {
                     xi_ptr, ev_ptr,
                     pair_first.data(), pair_second.data(),
                     kT, n_matsubara, method, n_tau,
-                    m_start, m_count, compute_moments
+                    m_start, m_count, compute_moments,
+                    tau_ptr, n_nodes, w_ptr
                 );
             }
             const py::ssize_t nm_s = static_cast<py::ssize_t>(r.omegas.size());
@@ -5800,8 +5818,11 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("n_tau") = 0,
         py::arg("m_start") = 0,
         py::arg("m_count") = -1,
-        py::arg("compute_moments") = true
+        py::arg("compute_moments") = true,
+        py::arg("tau_nodes") = std::vector<double>{},
+        py::arg("tau_weights") = py::none()
     );
+    m.attr("MATSUBARA_BARE_METHODS") = py::make_tuple("direct", "fft", "filon");
 
     m.def(
         "matsubara_rpa_cpp",

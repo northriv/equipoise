@@ -458,6 +458,7 @@ def streamed_dynamic_vertices(
     force_chunk_size: int | None = None,
     tol_static_audit: float = 2.0e-2,
     use_cpp: bool = True,
+    filon_tol: float = 1.0e-10,
 ) -> Dict[str, Any]:
     """
     Evaluates `X0(q, i Omega_m)` and projects the RPA pairing (`Gamma`) and normal (`V^Z`) vertices
@@ -469,6 +470,8 @@ def streamed_dynamic_vertices(
       Matsubara sum rule, producing bit-for-bit / `< 1e-14` identical vertices, `critical_spin_mode`,
       and `dynamic_audit` to unstreamed `matsubara_bare_susceptibility` + `dynamic_vertices` while
       bounding peak susceptibility memory for 6--8 orbital systems (such as 4-layer two-orbital stacks).
+    * `dynamic_method="filon"` uses graded-panel `tau` nodes fixed by `beta`, the band width and
+      `filon_tol` (not by `n_boson`), the same in every chunk; `n_tau` must then be `None`.
     """
     nb = int(n_boson)
     if nb < 1:
@@ -502,6 +505,7 @@ def streamed_dynamic_vertices(
         n_matsubara=nb,
         method=dynamic_method,
         n_tau=n_tau,
+        filon_tol=filon_tol,
         m_start=0,
         m_count=m0_cnt,
         compute_moments=True,
@@ -531,6 +535,7 @@ def streamed_dynamic_vertices(
                 dtau_times_bandwidth=dyn0.dtau_times_bandwidth,
                 orbital_occupations_per_spin=dyn0.orbital_occupations_per_spin,
                 chi_tau_beta=dyn0.chi_tau_beta,
+                tau_quadrature=dyn0.tau_quadrature,
             )
         else:
             dyn1 = matsubara_bare_susceptibility(
@@ -539,6 +544,7 @@ def streamed_dynamic_vertices(
                 n_matsubara=nb,
                 method=dynamic_method,
                 n_tau=n_tau,
+                filon_tol=filon_tol,
                 m_start=1,
                 m_count=1,
                 compute_moments=False,
@@ -557,6 +563,7 @@ def streamed_dynamic_vertices(
                 dtau_times_bandwidth=dyn0.dtau_times_bandwidth,
                 orbital_occupations_per_spin=dyn0.orbital_occupations_per_spin,
                 chi_tau_beta=dyn0.chi_tau_beta,
+                tau_quadrature=dyn0.tau_quadrature,
             )
         crit_mode = leading_spin_mode_width(dyn_for_width, kernel)
     else:
@@ -589,6 +596,7 @@ def streamed_dynamic_vertices(
             n_matsubara=nb,
             method=dynamic_method,
             n_tau=n_tau,
+            filon_tol=filon_tol,
             m_start=ms,
             m_count=mc,
             compute_moments=False,
@@ -799,6 +807,7 @@ def run_linearized_eliashberg(
     force_chunk_size: int | None = None,
     solve_comparison_variants: bool = True,
     use_cpp: bool = True,
+    filon_tol: float = 1.0e-10,
 ) -> Dict[str, Any]:
     """
     Driver: `X0(q, i Omega)` -> dynamic vertices on the Fermi surface -> linearized Eliashberg.
@@ -806,7 +815,8 @@ def run_linearized_eliashberg(
     Automatically streams `X0(q, i Omega_m)` in bounded-memory bosonic-frequency chunks (default
     `max_chunk_bytes = 512 MB`), enabling 6--8 orbital layered models (4-layer two-orbital stacks, etc.) on dense
     momentum/Matsubara grids without multi-GB peak susceptibility allocations. Supports `initial_gap`
-    Lanczos warm-starting across temperatures and frequency cutoffs.
+    Lanczos warm-starting across temperatures and frequency cutoffs. `dynamic_method="filon"` evaluates
+    `chi0(q, tau)` on graded-panel nodes (relative accuracy `filon_tol`) instead of the uniform `fft` grid.
     """
     nb = 2 * int(n_matsubara) if n_boson is None else int(n_boson)
     st_res = streamed_dynamic_vertices(
@@ -821,6 +831,7 @@ def run_linearized_eliashberg(
         max_chunk_bytes=max_chunk_bytes,
         force_chunk_size=force_chunk_size,
         use_cpp=use_cpp,
+        filon_tol=filon_tol,
     )
     a_s = float(st_res["alpha_spin"])
     a_c = float(st_res["alpha_charge"])

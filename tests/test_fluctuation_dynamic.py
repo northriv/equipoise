@@ -7,6 +7,7 @@ import numpy as np
 
 from equipoise import fluctuation_dynamic as fd
 from equipoise import fluctuation_pairing as fp
+from equipoise import verification
 from equipoise.multilayer_hubbard import MultilayerHubbardModel
 
 
@@ -94,6 +95,101 @@ class TestMultiOrbitalSite(unittest.TestCase):
         e_mid = fd.equal_time_correlations(mid, kern)
         e_big = fd.equal_time_correlations(big, kern)
         self.assertLess(float(np.max(np.abs(e_mid["spin_zz"] - e_big["spin_zz"]))), 5e-4)
+
+
+def _two_orbital_site_state(kT, nk=6):
+    import equipoise as eq
+
+    blocks = {(0, 0, 0): [[0.3, 0.15], [0.15, -0.4]], (1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]], (-1, 0, 0): [[-1.0, 0.25], [0.25, -0.35]],
+              (0, 1, 0): [[-0.8, -0.2], [-0.2, -0.5]], (0, -1, 0): [[-0.8, -0.2], [-0.2, -0.5]]}
+    keys = sorted(blocks)
+    wtb = eq.WannierTightBinding(num_wann=2, r_vectors=np.array(keys), ndegen=np.ones(len(keys), dtype=np.int64),
+                                 h_r_meV=np.array([blocks[k] for k in keys], dtype=np.complex128), orbital_site_indices=[0, 0], orbital_labels=["a", "b"])
+    ns = fp.normal_state(wtb, nk=nk, kT=kT, density=1.6)
+    return ns, fp.same_site_pairs(ns.orbital_site_indices)
+
+
+def _filon_backends():
+    mod = fp._try_load_rpa_cpp()
+    has = mod is not None and "filon" in getattr(mod, "MATSUBARA_BARE_METHODS", ())
+    return (False, True) if has else (False,)
+
+
+def _max_rel_err(d, ref):
+    return max(float(np.max(np.abs(d.x0[m] - ref.x0[m])) / np.max(np.abs(ref.x0[m]))) for m in range(ref.x0.shape[0]))
+
+
+class TestFilonRoute(unittest.TestCase):
+    """`method="filon"`: graded-panel `tau` nodes, exact transform of the interpolant, against the band sum."""
+
+    def test_bilayer_matches_the_direct_sum(self):
+        # independent implementation: the band sum (`direct`); the bound 1e-10 is the default `filon_tol`
+        ns = _bilayer_state()
+        for nb in (8, 64):
+            ref = fd.matsubara_bare_susceptibility(ns, n_matsubara=nb, method="direct")
+            for use_cpp in _filon_backends():
+                d = fd.matsubara_bare_susceptibility(ns, n_matsubara=nb, method="filon", use_cpp=use_cpp)
+                self.assertEqual(d.method, "filon")
+                self.assertEqual(d.tau_quadrature["backend"], "cpp" if use_cpp else "numpy")
+                self.assertLess(_max_rel_err(d, ref), 1e-10, msg=f"nb={nb}, use_cpp={use_cpp}")
+        # negative control: the uniform-grid `fft` route (second-order tau error ~1e-3) must fail the bound
+        verification.assert_falsifiable(
+            lambda d: _max_rel_err(d, ref) < 1e-10,
+            fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="filon"),
+            fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="fft"),
+            what="filon X0 against the band sum at 1e-10",
+        )
+
+    def test_orbital_off_diagonal_pairs_without_periodicity(self):
+        # same reference and bound as above, for pairs whose chi0(tau) is not beta-periodic
+        for kT, nbs in ((0.25, (4, 64)), (0.02, (64,))):
+            ns, pairs = _two_orbital_site_state(kT)
+            for nb in nbs:
+                ref = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=nb, method="direct")
+                for use_cpp in _filon_backends():
+                    d = fd.matsubara_bare_susceptibility(ns, pairs, n_matsubara=nb, method="filon", use_cpp=use_cpp)
+                    self.assertLess(_max_rel_err(d, ref), 1e-10, msg=f"kT={kT}, nb={nb}, use_cpp={use_cpp}")
+
+    def test_node_count_is_global_and_arguments_are_checked(self):
+        ns = _bilayer_state()
+        d8 = fd.matsubara_bare_susceptibility(ns, n_matsubara=8, method="filon")
+        d64 = fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="filon")
+        self.assertEqual(d8.n_tau, d64.n_tau)  # independent of the frequency window
+        self.assertEqual(d8.n_tau, d8.tau_quadrature["n_nodes"])
+        cold = fd.matsubara_bare_susceptibility(_bilayer_state(kT=0.02), n_matsubara=8, method="filon")
+        self.assertGreater(cold.n_tau, d8.n_tau)
+        tight = fd.matsubara_bare_susceptibility(ns, n_matsubara=8, method="filon", filon_tol=1e-12)
+        self.assertGreater(tight.n_tau, d8.n_tau)
+        self.assertIsInstance(d8.dtau_times_bandwidth, float)
+        self.assertGreater(d8.dtau_times_bandwidth, 0.0)
+        for use_cpp in _filon_backends():
+            win = fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="filon", m_start=10, m_count=7, use_cpp=use_cpp)
+            np.testing.assert_allclose(win.x0, d64.x0[10:17], rtol=0.0, atol=1e-12 * float(np.max(np.abs(d64.x0))))
+            self.assertEqual(win.n_tau, d64.n_tau)
+            self.assertEqual(win.dtau_times_bandwidth, d64.dtau_times_bandwidth)
+        with self.assertRaises(ValueError):
+            fd.matsubara_bare_susceptibility(ns, n_matsubara=8, method="filon", n_tau=64)
+        with self.assertRaises(ValueError):
+            fd.matsubara_bare_susceptibility(ns, n_matsubara=8, method="filon", filon_tol=0.0)
+
+    def test_static_limit_audits_and_comparison_with_fft(self):
+        ns = _bilayer_state()
+        ref = fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="direct")
+        fft = fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="fft")
+        a_ref = fd.audit_dynamic_susceptibility(ref, ns)
+        for use_cpp in _filon_backends():
+            d = fd.matsubara_bare_susceptibility(ns, n_matsubara=64, method="filon", use_cpp=use_cpp)
+            a = fd.audit_dynamic_susceptibility(d, ns)
+            self.assertTrue(a["passed"])
+            self.assertLess(a["static_rel"], 1e-12)
+            self.assertAlmostEqual(a["tail_rel"], a_ref["tail_rel"], delta=1e-9)
+            self.assertAlmostEqual(a["sum_rule_rel"], a_ref["sum_rule_rel"], delta=1e-9)
+            err_filon = _max_rel_err(d, ref)
+            err_fft = _max_rel_err(fft, ref)
+            # fft's own second-order tau error, ~(dtau W)^2 / 12 = 3.2e-3 with dtau W = 0.195 at the
+            # default n_tau (measured 1.1e-3)
+            self.assertLess(_max_rel_err(fft, d), 5e-3)
+            self.assertGreater(err_fft, 1e3 * err_filon)
 
 
 class TestEqualTimeCorrelations(unittest.TestCase):

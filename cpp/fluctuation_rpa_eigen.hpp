@@ -7,7 +7,8 @@
 //      broadening audit) on 2D multi-orbital Wannier tight-binding meshes (`compute_particle_hole_mesh_cpp`).
 //   2. Matsubara-frequency bare particle-hole susceptibility `X0(q, i Omega_m)` via both exact
 //      reference band summation (`method = "direct"`) and multi-core 2D-FFT imaginary-time
-//      convolution with exact non-periodic endpoint jump weights (`method = "fft"`), sharing
+//      convolution with exact non-periodic endpoint jump weights (`method = "fft"`) or on caller-supplied
+//      graded-panel Filon nodes and weights (`method = "filon"`, weights from `equipoise.fluctuation_filon`), sharing
 //      `flex_detail::FlexFft3DPlan` and 64-byte-aligned `KameComplexBuf` (`matsubara_bare_susceptibility_cpp`),
 //      plus multi-core Matsubara RPA linear solves (`matsubara_rpa_cpp`).
 //   3. Fused Fermi-surface dynamic RPA Cooper pairing vertex `Gamma(k_i, k_j; i Omega_m)` and
@@ -375,7 +376,7 @@ inline ParticleHoleMeshCppResult compute_particle_hole_mesh_cpp(
 }
 
 // ============================================================================
-// 2. Matsubara Bare Susceptibility `X0(q, i Omega_m)` (`fft` & `direct`) + RPA
+// 2. Matsubara Bare Susceptibility `X0(q, i Omega_m)` (`fft`, `filon` & `direct`) + RPA
 // ============================================================================
 
 struct MatsubaraBareCppResult {
@@ -405,7 +406,12 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
     int n_tau_in,
     int m_start = 0,
     int m_count_in = -1,
-    bool compute_moments = true
+    bool compute_moments = true,
+    // `method = "filon"`: ascending nodes `tau_nodes[0 .. n_nodes)` with `tau_nodes[0] = 0`,
+    // `tau_nodes[n_nodes - 1] = 1 / kT`, and row-major weights `(m_count, n_nodes)` for this window
+    const double* tau_nodes = nullptr,
+    int n_nodes = 0,
+    const std::complex<double>* tau_weights = nullptr
 ) {
     using cd = std::complex<double>;
     using RowMatXcd = rpa_detail::RowMatXcd;
@@ -512,6 +518,85 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
 
     out.x0.assign(dyn_sz, cd(0.0, 0.0));
     const double beta = 1.0 / kT;
+
+    // Interior `tau` nodes `j = j_first .. j_last - 1` of the `fft` / `filon` transforms:
+    // `chi0(q, tau_of(j))` from band functions + 2D-FFT correlation, then `x0 += phase * chi` with
+    // `fill_phase(j0, jb, phase_mat)` filling the `(m_count, jb)` block of the current batch.
+    // Batched deterministic `tau` ring-buffer + BLAS3 GEMM accumulation:
+    // Eliminates O(n_workers * dyn_sz) per-thread accumulator duplication (~16x lower RAM),
+    // guarantees 0-ULP thread-count invariance (batch and tile sizes are constants), and
+    // accelerates `tau -> i Omega_m` via GEMM.
+    auto accumulate_tau_batches = [&](int j_first, int j_last, auto&& tau_of, auto&& fill_phase) {
+        if (j_last <= j_first) return;
+        std::vector<double> log_f(knb);
+        std::vector<double> log_h(knb);
+        for (std::size_t i = 0; i < knb; ++i) {
+            log_f[i] = rpa_detail::log_fermi_dirac(xi_ptr[i] * beta);
+            log_h[i] = rpa_detail::log_fermi_dirac(-xi_ptr[i] * beta);
+        }
+
+        struct FftTauWorker {
+            std::vector<double> gm;
+            std::vector<double> gn;
+            flex_detail::KameComplexBuf a_kab;
+            flex_detail::KameComplexBuf b_kab;
+            flex_detail::KameComplexBuf a_hat;
+            flex_detail::KameComplexBuf b_hat;
+            flex_detail::KameComplexBuf line_buf;
+            flex_detail::KameComplexBuf fft_scratch;
+        };
+
+        const int j_batch = 16;
+        flex_detail::KameComplexBuf chi_batch(static_cast<std::size_t>(j_batch) * mesh_pp);
+        RowMatXcd phase_mat(m_count, j_batch);
+        const std::size_t col_tile = 4096;
+        const std::size_t n_col_tiles = (mesh_pp + col_tile - 1) / col_tile;
+
+        for (int j0 = j_first; j0 < j_last; j0 += j_batch) {
+            const int jb = std::min(j_batch, j_last - j0);
+            flex_detail::parallel_for_workers(
+                static_cast<std::size_t>(jb),
+                [&]() {
+                    FftTauWorker w;
+                    w.gm.resize(knb);
+                    w.gn.resize(knb);
+                    w.a_kab.resize(static_cast<std::size_t>(nk) * mm);
+                    w.b_kab.resize(static_cast<std::size_t>(nk) * mm);
+                    return w;
+                },
+                [&](std::size_t t_idx, FftTauWorker& w) {
+                    const int j = j0 + static_cast<int>(t_idx);
+                    const double tau = tau_of(j);
+                    for (std::size_t i = 0; i < knb; ++i) {
+                        w.gm[i] = std::exp(tau * xi_ptr[i] + log_f[i]);
+                        w.gn[i] = std::exp(-tau * xi_ptr[i] + log_h[i]);
+                    }
+                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gm.data(), true, w.a_kab.data());
+                    rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gn.data(), false, w.b_kab.data());
+                    rpa_detail::correlate_pair_space_fft(
+                        plan, n_orb, n_pairs, pair_first, pair_second, w.a_kab.data(), w.b_kab.data(),
+                        chi_batch.data() + t_idx * mesh_pp, w.a_hat, w.b_hat, w.line_buf, w.fft_scratch
+                    );
+                }
+            );
+
+            fill_phase(j0, jb, phase_mat);
+
+            const auto ph_sub = phase_mat.leftCols(jb);
+            Eigen::Map<const RowMatXcd> chi_map(chi_batch.data(), jb, static_cast<Eigen::Index>(mesh_pp));
+            Eigen::Map<RowMatXcd> x0_map(out.x0.data(), m_count, static_cast<Eigen::Index>(mesh_pp));
+            flex_detail::parallel_for_workers(
+                n_col_tiles,
+                []() { return 0; },
+                [&](std::size_t tile_idx, int&) {
+                    const std::size_t c0 = tile_idx * col_tile;
+                    const std::size_t clen = std::min(col_tile, mesh_pp - c0);
+                    x0_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen)).noalias() +=
+                        ph_sub * chi_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen));
+                }
+            );
+        }
+    };
 
     if (method == "direct") {
         out.n_tau = 0;
@@ -651,62 +736,10 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
             }
         }
 
-        std::vector<double> log_f(knb);
-        std::vector<double> log_h(knb);
-        for (std::size_t i = 0; i < knb; ++i) {
-            log_f[i] = rpa_detail::log_fermi_dirac(xi_ptr[i] * beta);
-            log_h[i] = rpa_detail::log_fermi_dirac(-xi_ptr[i] * beta);
-        }
-
-        struct FftTauWorker {
-            std::vector<double> gm;
-            std::vector<double> gn;
-            flex_detail::KameComplexBuf a_kab;
-            flex_detail::KameComplexBuf b_kab;
-            flex_detail::KameComplexBuf a_hat;
-            flex_detail::KameComplexBuf b_hat;
-            flex_detail::KameComplexBuf line_buf;
-            flex_detail::KameComplexBuf fft_scratch;
-        };
-
-        // Batched deterministic `tau` ring-buffer + BLAS3 GEMM accumulation:
-        // Eliminates O(n_workers * dyn_sz) per-thread accumulator duplication (~16x lower RAM),
-        // guarantees 0-ULP thread-count invariance, and accelerates `tau -> i Omega_m` via GEMM!
-        if (nt > 1) {
-            const int j_batch = 16;
-            flex_detail::KameComplexBuf chi_batch(static_cast<std::size_t>(j_batch) * mesh_pp);
-            RowMatXcd phase_mat(m_count, j_batch);
-            const std::size_t col_tile = 4096;
-            const std::size_t n_col_tiles = (mesh_pp + col_tile - 1) / col_tile;
-
-            for (int j0 = 1; j0 < nt; j0 += j_batch) {
-                const int jb = std::min(j_batch, nt - j0);
-                flex_detail::parallel_for_workers(
-                    static_cast<std::size_t>(jb),
-                    [&]() {
-                        FftTauWorker w;
-                        w.gm.resize(knb);
-                        w.gn.resize(knb);
-                        w.a_kab.resize(static_cast<std::size_t>(nk) * mm);
-                        w.b_kab.resize(static_cast<std::size_t>(nk) * mm);
-                        return w;
-                    },
-                    [&](std::size_t t_idx, FftTauWorker& w) {
-                        const int j = j0 + static_cast<int>(t_idx);
-                        const double tau = static_cast<double>(j) * dtau;
-                        for (std::size_t i = 0; i < knb; ++i) {
-                            w.gm[i] = std::exp(tau * xi_ptr[i] + log_f[i]);
-                            w.gn[i] = std::exp(-tau * xi_ptr[i] + log_h[i]);
-                        }
-                        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gm.data(), true, w.a_kab.data());
-                        rpa_detail::build_band_function_2d(nk, n_orb, n_band, evecs_ptr, w.gn.data(), false, w.b_kab.data());
-                        rpa_detail::correlate_pair_space_fft(
-                            plan, n_orb, n_pairs, pair_first, pair_second, w.a_kab.data(), w.b_kab.data(),
-                            chi_batch.data() + t_idx * mesh_pp, w.a_hat, w.b_hat, w.line_buf, w.fft_scratch
-                        );
-                    }
-                );
-
+        accumulate_tau_batches(
+            1, nt,
+            [&](int j) { return static_cast<double>(j) * dtau; },
+            [&](int j0, int jb, RowMatXcd& phase_mat) {
                 for (int m = 0; m < m_count; ++m) {
                     const double om = out.omegas[static_cast<std::size_t>(m)];
                     const double scale_m = atten[static_cast<std::size_t>(m)] * dtau;
@@ -716,24 +749,44 @@ inline MatsubaraBareCppResult matsubara_bare_susceptibility_cpp(
                         phase_mat(m, t) = scale_m * cd(std::cos(ang), std::sin(ang));
                     }
                 }
+            }
+        );
+    } else if (method == "filon") {
+        // Graded-panel higher-order Filon rule: the weights integrate the piecewise LGL interpolant of
+        // chi0(q, tau) against exp(i Omega_m tau) exactly; they come from `equipoise.fluctuation_filon`
+        // (one source of truth for the Python and C++ paths). The end nodes reuse `chi_tau0` (tau = 0+)
+        // and `chi_tau_beta` (tau = beta-), so no periodicity is assumed.
+        if (tau_nodes == nullptr || tau_weights == nullptr || n_nodes < 2) {
+            throw std::invalid_argument("method 'filon' needs tau_nodes (n_nodes >= 2) and tau_weights (m_count x n_nodes).");
+        }
+        if (tau_nodes[0] != 0.0 || tau_nodes[n_nodes - 1] != beta) {
+            throw std::invalid_argument("filon tau_nodes must start at 0 and end at beta = 1 / kT.");
+        }
+        double max_gap = 0.0;
+        for (int j = 1; j < n_nodes; ++j) {
+            const double gap = tau_nodes[j] - tau_nodes[j - 1];
+            if (!(gap > 0.0)) throw std::invalid_argument("filon tau_nodes must be strictly increasing.");
+            if (gap > max_gap) max_gap = gap;
+        }
+        out.n_tau = n_nodes;
+        out.dtau_times_bandwidth = max_gap * (xi_max - xi_min);
 
-                const auto ph_sub = phase_mat.leftCols(jb);
-                Eigen::Map<const RowMatXcd> chi_map(chi_batch.data(), jb, static_cast<Eigen::Index>(mesh_pp));
-                Eigen::Map<RowMatXcd> x0_map(out.x0.data(), m_count, static_cast<Eigen::Index>(mesh_pp));
-                flex_detail::parallel_for_workers(
-                    n_col_tiles,
-                    []() { return 0; },
-                    [&](std::size_t tile_idx, int&) {
-                        const std::size_t c0 = tile_idx * col_tile;
-                        const std::size_t clen = std::min(col_tile, mesh_pp - c0);
-                        x0_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen)).noalias() +=
-                            ph_sub * chi_map.middleCols(static_cast<Eigen::Index>(c0), static_cast<Eigen::Index>(clen));
-                    }
-                );
+        Eigen::Map<const RowMatXcd> w_map(tau_weights, m_count, n_nodes);
+        for (int m = 0; m < m_count; ++m) {
+            const cd p0 = w_map(m, 0);
+            const cd p1 = w_map(m, n_nodes - 1);
+            cd* dst_m = out.x0.data() + static_cast<std::size_t>(m) * mesh_pp;
+            for (std::size_t idx = 0; idx < mesh_pp; ++idx) {
+                dst_m[idx] = p0 * out.chi_tau0[idx] + p1 * out.chi_tau_beta[idx];
             }
         }
+        accumulate_tau_batches(
+            1, n_nodes - 1,
+            [&](int j) { return tau_nodes[j]; },
+            [&](int j0, int jb, RowMatXcd& phase_mat) { phase_mat.leftCols(jb) = w_map.middleCols(j0, jb); }
+        );
     } else {
-        throw std::invalid_argument("method must be 'fft' or 'direct'.");
+        throw std::invalid_argument("method must be 'fft', 'filon' or 'direct'.");
     }
 
     return out;
