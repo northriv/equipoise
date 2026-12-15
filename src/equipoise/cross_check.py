@@ -149,6 +149,25 @@ GOLINELLI1994_SPIN1_RING_E0_GAP = {8: (-11.336956077897, 0.593555254375), 10: (-
 # ref: A. W. Sandvik, Phys. Rev. B 56, 11678 (1997), Table I (arXiv:cond-mat/9707123): exact 4 x 4 periodic
 #      square lattice, H = J sum S_i.S_j: E/N = -0.701780 and S(pi, pi) = (1/N) sum_ij (-1)^(x_ij + y_ij) <S^z_i S^z_j> = 1.47481.
 SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI = (-0.701780, 1.47481)
+# ref: S. R. White & D. A. Huse, Phys. Rev. B 48, 3844 (1993), as quoted by U. Schollwoeck, Rev. Mod. Phys. 77, 259
+#      (2005), Sec. I and Table I (arXiv:cond-mat/0409292): S = 1 Heisenberg chain, ground energy per site
+#      E0 = -1.401484038971(4) J (Haldane gap 0.41050(2) J, correlation length 6.03(2)).
+WHITE_HUSE1993_SPIN1_E0_PER_SITE = -1.401484038971
+# ref: T. Miyake & H. Akai, J. Phys. Soc. Jpn. 87, 041009 (2018), Table I (arXiv:1801.03455): the first Stevens
+#      factor alpha_J of the trivalent rare-earth Hund ground multiplets, in the printed factorized form.
+MIYAKE_AKAI2018_STEVENS_ALPHA_J = {
+    "Ce3+": -2 / (5 * 7), "Pr3+": -(2**2) * 13 / (3**2 * 5**2 * 11), "Nd3+": -7 / (3**2 * 11**2),
+    "Pm3+": 2 * 7 / (3 * 5 * 11**2), "Sm3+": 13 / (3**2 * 5 * 7), "Tb3+": -1 / (3**2 * 11),
+    "Dy3+": -2 / (3**2 * 5 * 7), "Ho3+": -1 / (2 * 3**2 * 5**2), "Er3+": 2**2 / (3**2 * 5**2 * 7),
+    "Tm3+": 1 / (3**2 * 11), "Yb3+": 2 / (3**2 * 7),
+}
+# ref: P. Stasiak & M. J. P. Gingras, Phys. Rev. B 78, 224412 (2008), Table III (arXiv:0809.0059):
+#      (alpha_J, beta_J, gamma_J) of Tb3+, Dy3+ and Ho3+, in the printed factorized form.
+STASIAK_GINGRAS2008_STEVENS_TB_DY_HO = {
+    "Tb3+": (-1 / (3**2 * 11), 2 / (3**3 * 5 * 11**2), -1 / (3**4 * 7 * 11**2 * 13)),
+    "Dy3+": (-2 / (3**2 * 5 * 7), -(2**3) / (3**3 * 5 * 7 * 11 * 13), 2**2 / (3**3 * 7 * 11**2 * 13**2)),
+    "Ho3+": (-1 / (2 * 3**2 * 5**2), -1 / (2 * 3 * 5 * 7 * 11 * 13), -5 / (3**3 * 7 * 11**2 * 13**2)),
+}
 
 
 def _kitaev_vortex_free_e0_per_cell(l_torus: int, *, jz: float = 1.0) -> float:
@@ -157,6 +176,162 @@ def _kitaev_vortex_free_e0_per_cell(l_torus: int, *, jz: float = 1.0) -> float:
     twists = ((1, 1), (1, -1), (-1, 1), (-1, -1))
     energies = np.array([m.projected_sector_ground_energy(m.uniform_flux_bonds(tw)) for tw in twists], dtype=np.float64)
     return float(np.min(energies)) / float(l_torus * l_torus)
+
+
+def _kitaev_bott_index(model: KitaevHoneycombModel, u_vec: np.ndarray) -> float:
+    """
+    Real-space Bott index of the occupied (negative-energy) Majorana modes of `i K(u)` on the `l1 x l2` torus
+    (Loring-Hastings): `(1/2pi) Im Tr log(V U V^dag U^dag)` with `U, V = exp(2 pi i r_{1,2} / l_{1,2})` projected on
+    the occupied modes. No Bloch transform and no Berry curvature; returned unrounded.
+    """
+    ev, vs = np.linalg.eigh(1j * model.majorana_matrix(u_vec))
+    occ = vs[:, ev < 0.0]
+    cell = np.arange(model.P) // 2
+    u_diag = np.exp(2j * math.pi * (cell // model.l2) / model.l1)
+    v_diag = np.exp(2j * math.pi * (cell % model.l2) / model.l2)
+    up = occ.conj().T @ (u_diag[:, None] * occ)
+    vp = occ.conj().T @ (v_diag[:, None] * occ)
+    lam = np.linalg.eigvals(vp @ up @ vp.conj().T @ up.conj().T)
+    return float(np.sum(np.angle(lam)) / (2.0 * math.pi))
+
+
+def _stevens_factor_literature_errors() -> Tuple[float, float]:
+    """
+    Largest relative error of the Wigner-Eckart Stevens factors of `RareEarthJMultipletCEF` against the published
+    tables: `alpha_J` of the eleven trivalent ions Ce..Yb with L > 0 and J > 0, and `(alpha_J, beta_J, gamma_J)` of
+    Tb, Dy and Ho.
+    """
+    from .single_ion import RareEarthJMultipletCEF
+
+    alpha_err = [abs(RareEarthJMultipletCEF(ion).alpha_J - a) / abs(a) for ion, a in MIYAKE_AKAI2018_STEVENS_ALPHA_J.items()]
+    abc_err = []
+    for ion, ref in STASIAK_GINGRAS2008_STEVENS_TB_DY_HO.items():
+        m = RareEarthJMultipletCEF(ion)
+        abc_err.extend(abs(v - r) / abs(r) for v, r in zip((m.alpha_J, m.beta_J, m.gamma_J), ref))
+    return float(worst(*alpha_err)), float(worst(*abc_err))
+
+
+class _EnumeratingRng:
+    """
+    Stand-in for `np.random.Generator.integers` that replays one branch of the sampler's random draws: call
+    `c` returns the `script[c]`-th of its `(high - low) ** size` possible outcomes (mixed radix, first entry
+    fastest). `radices` records the number of outcomes of every call, so all branches can be walked in turn.
+    `distort(low, high, values)` lets a negative control bend the draws.
+    """
+
+    def __init__(self, script: Sequence[int], distort: Callable[[int, int, np.ndarray], np.ndarray] | None = None):
+        self.script = list(script)
+        self.radices: List[int] = []
+        self.distort = distort
+
+    def integers(self, low: int, high: int, size: int | None = None, dtype: Any = np.int64) -> Any:
+        n_draw = 1 if size is None else int(size)
+        base = int(high) - int(low)
+        c = len(self.radices)
+        idx = self.script[c] if c < len(self.script) else 0
+        self.radices.append(base**n_draw)
+        vals = np.array([(idx // base**i) % base + int(low) for i in range(n_draw)], dtype=np.int64)
+        if self.distort is not None:
+            vals = np.asarray(self.distort(int(low), int(high), vals), dtype=np.int64)
+        out = vals.astype(dtype)
+        return out if size is not None else out[0]
+
+
+def _clifford_sampler_exhaustive(
+    num_qubits: int = 2, *, distort: Callable[[int, int, np.ndarray], np.ndarray] | None = None
+) -> Dict[str, float]:
+    """
+    Walks every branch of the random draws of `SymplecticCliffordSimulator.sample_clifford_circuit` on
+    `num_qubits` (= 1 data + ancillas) qubits and tabulates (i) the symplectic matrix each branch builds, from the
+    definition of a transvection `v -> v + <v, h> h`, and (ii) the state `C |0...0>` that `encode_with_ancillas`
+    prepares. For an exact uniform sampler the symplectic part is a bijection onto `Sp(2n, F_2)` and the states are
+    uniform over all `2^n prod_{k=1}^{n} (2^k + 1)` stabilizer states (the Clifford group acts transitively on them).
+    """
+    from .clifford import SymplecticCliffordSimulator
+
+    n = int(num_qubits)
+    sim = SymplecticCliffordSimulator(num_data=1, num_syndrome=n - 1)
+    data = sim.computational_basis_tableau([0])
+    omega = np.zeros((2 * n, 2 * n), dtype=np.int64)
+    omega[:n, n:] = np.eye(n, dtype=np.int64)
+    omega[n:, :n] = np.eye(n, dtype=np.int64)
+
+    states: Dict[bytes, int] = {}
+    sympl: Dict[bytes, int] = {}
+    n_not_symplectic = 0
+    n_branches = 0
+    script: List[int] = []
+    while True:
+        rng = _EnumeratingRng(script, distort)
+        circuit = sim.sample_clifford_circuit(rng)
+        radices = rng.radices
+        if len(script) != len(radices):
+            script = script + [0] * (len(radices) - len(script))
+        out = sim.encode_with_ancillas(data, circuit)
+        states[out.tobytes()] = states.get(out.tobytes(), 0) + 1
+        if script[0] == 0:  # the symplectic part does not depend on the first draw (the Pauli layer)
+            m_rows = np.eye(2 * n, dtype=np.uint8)
+            for h in circuit[1]:
+                ips = ((m_rows[:, :n].astype(np.int64) @ h[n:]) + (m_rows[:, n:].astype(np.int64) @ h[:n])) & 1
+                m_rows[ips == 1] ^= h[None, :]
+            n_not_symplectic += int(np.any(((m_rows.astype(np.int64) @ omega @ m_rows.T.astype(np.int64)) & 1) != omega))
+            sympl[m_rows.tobytes()] = sympl.get(m_rows.tobytes(), 0) + 1
+        n_branches += 1
+        pos = len(script) - 1  # odometer over the mixed-radix branch index, last call fastest
+        while pos >= 0 and script[pos] + 1 >= radices[pos]:
+            script[pos] = 0
+            pos -= 1
+        if pos < 0:
+            break
+        script[pos] += 1
+        script = script[: pos + 1]
+
+    n_states_exact = 2**n * math.prod(2**k + 1 for k in range(1, n + 1))
+    # analytic: |Sp(2n, F_2)| = 2^{n^2} prod_{k=1}^{n} (4^k - 1).
+    sp_order = 2 ** (n * n) * math.prod(4**k - 1 for k in range(1, n + 1))
+    counts = np.array(list(states.values()), dtype=np.float64)
+    p_uniform = 1.0 / float(n_states_exact)
+    n_missing = n_states_exact - len(states) if len(states) < n_states_exact else 0
+    tv = 0.5 * (float(np.sum(np.abs(counts / n_branches - p_uniform))) + p_uniform * n_missing)
+    return {
+        "num_branches": float(n_branches),
+        "num_states": float(len(states)),
+        "num_states_exact": float(n_states_exact),
+        "state_tv_distance": tv,
+        "num_symplectic_distinct": float(len(sympl)),
+        "sp_order": float(sp_order),
+        "num_not_symplectic": float(n_not_symplectic),
+        "symplectic_coverage_err": abs(len(sympl) - sp_order) / float(sp_order) + n_not_symplectic / float(sp_order),
+    }
+
+
+def _spin1_kennedy_chain_energy(n_bulk: int, *, jz: float = 1.0, chi_max: int = 32, n_sweeps: int = 4) -> float:
+    """
+    DMRG ground energy of an open S = 1 Heisenberg chain of `n_bulk` sites with an S = 1/2 spin coupled (J = 1) at
+    each end (Kennedy's construction, which screens the S = 1/2 edge states). `jz` scales the S^z S^z term.
+    """
+    from .spin1 import LocalHilbertSpace, LocalOperatorMPO, run_local_dmrg_mps
+
+    spaces = [LocalHilbertSpace.spin_s(1)] + [LocalHilbertSpace.spin_s(2)] * int(n_bulk) + [LocalHilbertSpace.spin_s(1)]
+
+    def bond(a: Any, b: Any) -> np.ndarray:
+        return (np.kron(a.op("Sx"), b.op("Sx")) + np.kron(a.op("Sy"), b.op("Sy"))
+                + float(jz) * np.kron(a.op("Sz"), b.op("Sz")))
+
+    mpo = LocalOperatorMPO.build(spaces, {}, [(i, i + 1, bond(spaces[i], spaces[i + 1])) for i in range(len(spaces) - 1)])
+    r = run_local_dmrg_mps(mpo, chi_max=chi_max, n_sweeps=n_sweeps, n_random_trials=1, compute_variance=False)
+    return float(r["energy"])
+
+
+def _spin1_bulk_e0_from_kennedy_chains(*, jz: float = 1.0) -> Tuple[float, float]:
+    """
+    Bulk energy per site from the energy differences of Kennedy chains: `e(12, 16) = (E_16 - E_12) / 4`. The
+    end corrections decay exponentially with length, so the last step `|e(12, 16) - e(8, 12)|` bounds the remaining
+    error of `e(12, 16)` (returned as its error bar).
+    """
+    e8, e12, e16 = (_spin1_kennedy_chain_energy(n, jz=jz) for n in (8, 12, 16))
+    e_8_12, e_12_16 = (e12 - e8) / 4.0, (e16 - e12) / 4.0
+    return e_12_16, abs(e_12_16 - e_8_12)
 
 
 def _spin1_ring_e0_and_gap(n_sites: int, *, J: float = 1.0) -> Tuple[float, float]:
@@ -1002,15 +1177,28 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
     kit_e_cell = _kitaev_vortex_free_e0_per_cell(36)
     kit_lit_err = abs(kit_e_cell - KITAEV2006_VORTEX_FREE_E0_PER_CELL)
     kit_lit_tol = 5.0e-5  # definition: half a unit in the last digit of the published -1.5746
+    # 5) Half-quantized thermal Hall conductance of the non-Abelian phase (Kitaev 2006, Sec. 8; Nasu, Yoshitake &
+    #    Motome 2017): kappa_xy / T -> (nu / 2) kappa_0 / T as T -> 0. The k-space Berry-curvature value at T = 0.02
+    #    (Majorana gap 0.5) against 1/2, and nu = 2 kappa_xy / kappa_0 against the real-space Bott index of the
+    #    occupied Majorana modes on a 12 x 12 torus (no Bloch transform, no Berry curvature; signs compared too).
+    kh = KitaevHoneycombModel(12, 12, jx=1.0, jy=0.8, jz=1.3, kappa=0.15)
+    kxy_low_t = float(kh.thermal_hall_conductance([0.02], nk=61)[0])
+    half_err = abs(abs(kxy_low_t) - 0.5)
+    # definition: the thermal correction ~ e^{-2 Delta / T} (2 Delta / T)^2 is below 1e-18 at Delta / T = 25; 1e-8 x 1/2
+    # leaves room for round-off in the Berry-curvature sum.
+    half_tol = 5.0e-9
+    bott = _kitaev_bott_index(kh, kh.uniform_flux_bonds())
+    bott_err = abs(bott - 2.0 * kxy_low_t)
+    bott_tol = 1.0e-8  # definition: round-off scale for an integer-valued index
     return CrossCheckItem(
         suite="kitaev_representations",
-        title="Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench) & 3D Hyperhoneycomb Majorana Bands",
+        title="Kitaev Honeycomb 4-Representation Equivalence (T=0, Finite-T & 2-Vison Quench), Half-Quantized Thermal Hall & 3D Hyperhoneycomb Majorana Bands",
         methods_compared=("Lanczos_ED", "Free_Majorana", "Z2_Flux_Sectors", "Spin_CAMPS", "Hyperhoneycomb_Real_vs_Bloch"),
         metric_name="max(|ΔE0/P|, |Δu_T|, |ΔS_aa(t)|)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=(within(disc, tol) and within(hh_spec_err, 1.0e-10 * hh_scale) and within(hh_geom_err, 0.5)
-                and within(kit_lit_err, kit_lit_tol)),
+                and within(kit_lit_err, kit_lit_tol) and within(half_err, half_tol) and within(bott_err, bott_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("free_majorana_e0_vs_ed", maj_err, tol, "independent_implementation", e_ref,
@@ -1038,6 +1226,14 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
                         reference="Kitaev, Ann. Phys. 321, 2 (2006), App. A: E0 = -1.5746 per unit cell",
                         note="36 x 36 torus, lowest of 4 boundary twists; tolerance = printed precision",
                         exact_reference="free_fermion"),
+            CheckRecord("thermal_hall_low_t_vs_half_quantum", half_err, half_tol, "analytic", 0.5, subject=("kitaev",),
+                        reference="Kitaev, Ann. Phys. 321, 2 (2006): kappa_xy / T -> (nu / 2) pi k_B^2 / (6 hbar)",
+                        note="|kappa_xy / kappa_0| at T = 0.02 (gap 0.5), Jx, Jy, Jz = 1, 0.8, 1.3, kappa = 0.15, 61 x 61 k-grid"),
+            CheckRecord("thermal_hall_chern_vs_real_space_bott_index", bott_err, bott_tol, "independent_implementation",
+                        1.0, subject=("kitaev",), against=("kitaev",),
+                        reference="real-space Bott index of the occupied Majorana modes, 12 x 12 torus",
+                        note="2 kappa_xy / kappa_0 (k-space Berry curvature) vs the Bott index, sign included",
+                        exact_reference="free_fermion"),
         ),
         details={
             "gs_err_per_spin": gs_err,
@@ -1046,6 +1242,8 @@ def _suite_kitaev_representations(seed: int) -> CrossCheckItem:
             "vortex_free_twist_energy_err": fx["twist_energy_abs_err"],
             "hyperhoneycomb_spectrum_err": hh_spec_err,
             "kitaev_vortex_free_e0_per_cell_36x36": kit_e_cell,
+            "thermal_hall_kappa_xy_over_kappa0_T0p02": kxy_low_t,
+            "bott_index_12x12": bott,
         },
     )
 
@@ -1060,21 +1258,41 @@ def _suite_stabilizer_vs_statevector(seed: int) -> CrossCheckItem:
     camps_err = float(per["camps"]["abs_energy_error_per_spin"])
     disc = worst(stab_err, camps_err)
     tol = 1.0e-11
+    # Koenig-Smolin sampler, every branch of its random draws on 2 qubits (11520 = 16 Pauli layers x 720): the
+    # symplectic parts must be the 720 distinct elements of Sp(4, F_2) and C|00> must be exactly uniform over the
+    # 60 two-qubit stabilizer states (total-variation distance 0, not a statistical bound).
+    cl = _clifford_sampler_exhaustive(2)
+    sp_missing = abs(cl["num_symplectic_distinct"] - cl["sp_order"]) + cl["num_not_symplectic"]
+    sp_tol = 0.5  # definition: one missing or non-symplectic element counts 1
+    tv_tol = 1.0e-12  # definition: exact counts; any non-uniform branch count moves the distance by >= 1/(2 x 11520)
     return CrossCheckItem(
         suite="stabilizer_toric_code",
-        title="2D Toric Code Stabilizer Tableau vs Exact Statevector ED vs chi=1 Spin CAMPS",
-        methods_compared=("Pauli_Stabilizer", "Lanczos_ED", "Spin_CAMPS"),
+        title="2D Toric Code Stabilizer Tableau vs Exact Statevector ED vs chi=1 Spin CAMPS & Exhaustive Clifford Sampler Uniformity",
+        methods_compared=("Pauli_Stabilizer", "Lanczos_ED", "Spin_CAMPS", "Clifford_Sampler_Enumeration"),
         metric_name="max |ΔE0/P|",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(within(disc, tol)),
+        passed=(within(disc, tol) and within(sp_missing, sp_tol) and within(cl["state_tv_distance"], tv_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("stabilizer_tableau_e0_vs_ed", stab_err, tol, "independent_implementation", e_ref,
                         subject=("clifford", "kitaev"), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
             CheckRecord("chi1_camps_e0_vs_ed", camps_err, tol, "independent_implementation", e_ref,
                         subject=("camps",), against=("lab",), reference="Lanczos ED of the spin model", exact_reference="ED"),
+            CheckRecord("clifford_sampler_covers_sp4_f2", sp_missing, sp_tol, "analytic", cl["sp_order"],
+                        subject=("clifford",),
+                        reference="Koenig & Smolin, J. Math. Phys. 55, 122202 (2014): |Sp(4, F_2)| = 720",
+                        note="distinct symplectic matrices over all 720 branches of the draws, each checked M Omega M^T = Omega"),
+            CheckRecord("clifford_sampler_state_tv_vs_uniform", cl["state_tv_distance"], tv_tol, "analytic", 1.0,
+                        subject=("clifford",),
+                        reference="Aaronson & Gottesman, PRA 70, 052328 (2004), Prop. 2: uniform over N = 60 two-qubit stabilizer states",
+                        note="total-variation distance of C|00> over all 11520 branches; exact enumeration, no sampling error"),
         ),
+        details={
+            "clifford_branches": cl["num_branches"],
+            "clifford_distinct_states": cl["num_states"],
+            "clifford_distinct_symplectic": cl["num_symplectic_distinct"],
+        },
     )
 
 
@@ -1098,14 +1316,19 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
         lit_e_err.append(abs(e_n - e_lit))
         lit_gap_err.append(abs(gap_n - gap_lit))
     lit_tol = 1.0e-10  # definition: 10 x the precision stated with the published table
+    # Thermodynamic limit: bulk energy per site of the S = 1 Heisenberg chain from DMRG on Kennedy chains (S = 1/2
+    # end spins), in units of its own finite-size error bar, against White & Huse (1993).
+    wh_e0, wh_err = _spin1_bulk_e0_from_kennedy_chains()
+    wh_z = abs(wh_e0 - WHITE_HUSE1993_SPIN1_E0_PER_SITE) / wh_err
+    wh_z_tol = 1.0  # definition: for an exponentially converging sequence the last step bounds what remains
     return CrossCheckItem(
         suite="spin1_aklt_spt",
-        title="Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG & Golinelli 1994 Heisenberg Rings",
-        methods_compared=("AKLT_Exact_MPS", "U1_Sector_ED", "Spin1_DMRG", "Golinelli_1994_ED_Table"),
+        title="Spin-1 AKLT Analytical chi=2 MPS (-2/3 per bond) vs U(1) Sector ED vs FSA-MPO DMRG, Golinelli 1994 Heisenberg Rings & White-Huse 1993 Bulk Energy",
+        methods_compared=("AKLT_Exact_MPS", "U1_Sector_ED", "Spin1_DMRG", "Golinelli_1994_ED_Table", "White_Huse_1993_DMRG"),
         metric_name="max(|E_bond + 2/3|, |ΔE0/L|)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=(within(disc, tol) and within(worst(*lit_e_err, *lit_gap_err), lit_tol)),
+        passed=(within(disc, tol) and within(worst(*lit_e_err, *lit_gap_err), lit_tol) and within(wh_z, wh_z_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             CheckRecord("aklt_bond_energy", aklt_err, tol, "analytic", 2.0 / 3.0, subject=("spin1",),
@@ -1122,8 +1345,14 @@ def _suite_spin1_haldane_aklt(seed: int) -> CrossCheckItem:
                         GOLINELLI1994_SPIN1_RING_E0_GAP[10][1], subject=("spin1",),
                         reference="Golinelli, Jolicoeur & Lacaze, PRB 50, 3037 (1994), Table I", note="N = 8, 10",
                         exact_reference="ED"),
+            CheckRecord("heisenberg_bulk_e0_vs_white_huse1993", wh_z, wh_z_tol, "literature",
+                        abs(WHITE_HUSE1993_SPIN1_E0_PER_SITE), subject=("spin1",), error_bar=wh_err,
+                        reference="White & Huse, PRB 48, 3844 (1993): E0 = -1.401484038971(4) J per site",
+                        note="(E_16 - E_12) / 4 of DMRG Kennedy chains (S = 1/2 end spins), chi = 32; "
+                             "error bar = last step from (E_12 - E_8) / 4; z = |e - E0| / error bar"),
         ),
-        details={"golinelli1994_e0_abs_err": lit_e_err, "golinelli1994_gap_abs_err": lit_gap_err},
+        details={"golinelli1994_e0_abs_err": lit_e_err, "golinelli1994_gap_abs_err": lit_gap_err,
+                 "white_huse1993_e0_estimate": wh_e0, "white_huse1993_e0_error_bar": wh_err},
     )
 
 
@@ -1368,6 +1597,9 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
     bz_jk = downfold_two_site_exchange(proj_jk, {"angle": 90, "axis": "z", "t2": 4.0}, bond_label="z")
     k_jk_lit = -(4.0 * 16.0 / 3.0) * (1.0 / (8000.0 - 1200.0) - 1.0 / (8000.0 - 400.0))
     jk_err = worst(abs(float(b90_0.J_meV)), abs(float(b90_0.K_meV)), abs(float(bz_jk.K_meV) - k_jk_lit), abs(float(bz_jk.J_meV)))
+    # 4) Stevens factors from Wigner 3j / 6j against the published rational tables.
+    stevens_alpha_err, stevens_abc_err = _stevens_factor_literature_errors()
+    stevens_tol = 1.0e-12  # definition: exact rationals; float 3j / 6j round-off is ~1e-15 relative
 
     cef_checks = (
         CheckRecord("fock_sw_vs_rau_lee_kee", rlk_diff, rlk_tol, "analytic", 1.0,
@@ -1382,15 +1614,25 @@ def _suite_cef_downfolding_and_multilevel(seed: int) -> CrossCheckItem:
         CheckRecord("jackeli_khaliullin_2009_90deg_ferromagnetic_kitaev", jk_err, 2.5e-2 * abs(k_jk_lit), "literature",
                     abs(k_jk_lit), subject=("downfolding", "single_ion"),
                     reference="Jackeli & Khaliullin, PRL 102, 017205 (2009): 90-deg t2g^5 K_JK < 0 & J_H=0 cancellation"),
+        CheckRecord("stevens_alpha_j_vs_miyake_akai2018", stevens_alpha_err, stevens_tol, "literature", 1.0,
+                    subject=("single_ion",),
+                    reference="Miyake & Akai, J. Phys. Soc. Jpn. 87, 041009 (2018), Table I",
+                    note="max relative error of alpha_J over Ce, Pr, Nd, Pm, Sm, Tb, Dy, Ho, Er, Tm, Yb (3+)"),
+        CheckRecord("stevens_alpha_beta_gamma_vs_stasiak_gingras2008", stevens_abc_err, stevens_tol, "literature", 1.0,
+                    subject=("single_ion",),
+                    reference="Stasiak & Gingras, PRB 78, 224412 (2008), Table III",
+                    note="max relative error of alpha_J, beta_J, gamma_J over Tb, Dy, Ho (3+)"),
     )
     # Components in units of their own tolerance.
-    disc = worst(rlk_diff / rlk_tol, lme_diff / lme_tol, fock_exp_err / 5.0e-2, jk_err / (2.5e-2 * abs(k_jk_lit)))
+    disc = worst(rlk_diff / rlk_tol, lme_diff / lme_tol, fock_exp_err / 5.0e-2, jk_err / (2.5e-2 * abs(k_jk_lit)),
+                 stevens_alpha_err / stevens_tol, stevens_abc_err / stevens_tol)
     tol = 1.0
     return CrossCheckItem(
         suite="cef_downfolding_multilevel",
-        title="2-Site Fock Exchange Downfolding vs Rau-Lee-Kee & Jackeli-Khaliullin, t2g^5 EffectiveModel & Multi-Level CEF",
-        methods_compared=("Fock_2Site_Downfolding", "Rau_Lee_Kee_and_Jackeli_Khaliullin", "MultiLevel_CEF_Exact_vs_TFD"),
-        metric_name="max(rel_Δ(J,K,Γ,Γ') / 1e-2, rel_Δχ_CEF / 1e-4, |p-2| / 0.05, rel_ΔK_JK / 0.025)",
+        title="2-Site Fock Exchange Downfolding vs Rau-Lee-Kee & Jackeli-Khaliullin, t2g^5 EffectiveModel, Multi-Level CEF & 4f Stevens Factors",
+        methods_compared=("Fock_2Site_Downfolding", "Rau_Lee_Kee_and_Jackeli_Khaliullin", "MultiLevel_CEF_Exact_vs_TFD",
+                          "Stevens_Factor_Tables"),
+        metric_name="max(rel_Δ(J,K,Γ,Γ') / 1e-2, rel_Δχ_CEF / 1e-4, |p-2| / 0.05, rel_ΔK_JK / 0.025, rel_Δ(α,β,γ)_J / 1e-12)",
         measured_discrepancy=disc,
         tolerance=tol,
         passed=bool(all(c.passed for c in cef_checks) and within(disc, tol)),

@@ -12,6 +12,7 @@ import numpy as np
 from equipoise import SpinModelSpec
 from equipoise.cross_check import _dense_sw_tj_ring_spectra, _richardson_order, _z_check
 from equipoise.ftlm import run_ftlm_thermodynamics
+from equipoise.kitaev import KitaevHoneycombModel
 from equipoise.kitaev3d import KitaevHyperhoneycomb3D
 from equipoise.tj_model import TJLatticeModel, compute_tj_dynamical_response
 from equipoise.verification import CheckRecord, assert_falsifiable
@@ -107,6 +108,63 @@ class TestHyperhoneycombBands(unittest.TestCase):
         flipped[0] = -1.0
         assert_falsifiable(passes, np.ones(len(hh.bonds)), flipped, what="hyperhoneycomb real-space vs Bloch")
 
+
+class TestKitaevThermalHall(unittest.TestCase):
+    @staticmethod
+    def _model(jz: float = 1.3, kappa: float = 0.15) -> KitaevHoneycombModel:
+        return KitaevHoneycombModel(12, 12, jx=1.0, jy=0.8, jz=jz, kappa=kappa)
+
+    def test_half_quantum_rejects_the_abelian_phase_and_a_warmer_temperature(self):
+        def passes(model_and_t):
+            m, t = model_and_t
+            # definition: the suite's tolerance 5e-9 on | |kappa_xy / kappa_0| - 1/2 |.
+            return abs(abs(float(m.thermal_hall_conductance([t], nk=61)[0])) - 0.5) <= 5.0e-9
+
+        good = (self._model(), 0.02)
+        assert_falsifiable(passes, good, (self._model(jz=2.8), 0.02), what="half-quantized plateau in the Abelian phase")
+        # T = 0.1 is a fifth of the gap: the plateau is off by ~1.6e-4, which the tolerance must resolve.
+        assert_falsifiable(passes, good, (good[0], 0.1), what="half-quantized plateau before it is reached")
+
+    def test_bott_index_rejects_the_opposite_chirality(self):
+        from equipoise.cross_check import _kitaev_bott_index
+
+        kxy = float(self._model().thermal_hall_conductance([0.02], nk=61)[0])
+
+        def passes(kappa_real_space):
+            m = self._model(kappa=kappa_real_space)
+            # definition: the suite's round-off tolerance 1e-8 on an integer index.
+            return abs(_kitaev_bott_index(m, m.uniform_flux_bonds()) - 2.0 * kxy) <= 1.0e-8
+
+        assert_falsifiable(passes, 0.15, -0.15, what="Bott index vs k-space Chern number, sign included")
+        assert_falsifiable(passes, 0.15, 0.0, what="Bott index vs k-space Chern number without the chiral term")
+
+
+
+class TestCliffordSamplerEnumeration(unittest.TestCase):
+    """The exhaustive uniformity checks must reject a sampler whose draws are slightly off."""
+
+    @staticmethod
+    def _passes(distort):
+        from equipoise.cross_check import _clifford_sampler_exhaustive
+
+        r = _clifford_sampler_exhaustive(2, distort=distort)
+        # definition: the suite's tolerances, one missing symplectic element and an exact-count distance of 1e-12.
+        return (abs(r["num_symplectic_distinct"] - r["sp_order"]) + r["num_not_symplectic"] <= 0.5
+                and r["state_tv_distance"] <= 1.0e-12)
+
+    def test_one_skewed_transvection_draw_is_rejected(self):
+        # The last of the 15 nonzero 4-bit vectors is never drawn; its slot goes to the 14th.
+        def clamp(low, high, vals):
+            return np.minimum(vals, 14) if high - low == 15 else vals
+
+        assert_falsifiable(self._passes, None, clamp, what="Clifford sampler with one skewed transvection draw")
+
+    def test_a_dropped_pauli_layer_is_rejected(self):
+        # The symplectic part stays a bijection, so only the state distribution can catch this one.
+        def no_pauli(low, high, vals):
+            return np.zeros_like(vals) if (high - low == 2 and vals.size == 4) else vals
+
+        assert_falsifiable(self._passes, None, no_pauli, what="Clifford sampler without its Pauli layer")
 
 class TestNevanlinnaVerdictUnderInputRounding(unittest.TestCase):
     """The noise-free Nevanlinna continuation is set by the rounding of its float64 input (the Pick matrix is
@@ -290,6 +348,36 @@ class TestLiteratureValues(unittest.TestCase):
 
         assert_falsifiable(passes, 400.0, 0.0, what="Jackeli & Khaliullin (2009) 90-deg ferromagnetic Kitaev exchange")
 
+
+    def test_white_huse_1993_bulk_energy_rejects_a_1e_3_exchange_anisotropy(self):
+        from equipoise.cross_check import WHITE_HUSE1993_SPIN1_E0_PER_SITE, _spin1_bulk_e0_from_kennedy_chains
+
+        def passes(jz):
+            e0, err = _spin1_bulk_e0_from_kennedy_chains(jz=jz)
+            # definition: the suite's bound, one finite-size error bar.
+            return abs(e0 - WHITE_HUSE1993_SPIN1_E0_PER_SITE) <= err
+
+        # definition: isotropic J_z = 1 against a 1e-3 exchange anisotropy, which shifts E0/L by ~5e-4.
+        assert_falsifiable(passes, 1.0, 1.001, what="White & Huse (1993) S = 1 bulk energy")
+
+    def test_stevens_factor_tables_reject_a_6j_sign_error(self):
+        from unittest import mock
+
+        import equipoise.single_ion as si
+        from equipoise.cross_check import _stevens_factor_literature_errors
+
+        orig = si.wigner_6j
+
+        def passes(six_j):
+            with mock.patch.object(si, "wigner_6j", six_j):
+                alpha_err, abc_err = _stevens_factor_literature_errors()
+            # definition: the suite's 1e-12 relative tolerance on exact rationals.
+            return alpha_err <= 1.0e-12 and abc_err <= 1.0e-12
+
+        assert_falsifiable(passes, orig, lambda *a: -orig(*a), what="Stevens factors with a 6j sign error")
+        # A sign error in the rank-6 term alone leaves alpha_J intact; only the gamma_J column can catch it.
+        assert_falsifiable(passes, orig, lambda j1, k, *a: -orig(j1, k, *a) if k == 6 else orig(j1, k, *a),
+                           what="Stevens gamma_J with a rank-6 sign error")
 
 class TestNewSuiteNegativeControls(unittest.TestCase):
     """Negative controls for the new defect, materials, and dynamical cross-check suites."""
