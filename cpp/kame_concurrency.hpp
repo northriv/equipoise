@@ -37,6 +37,36 @@
 
 namespace equipoise {
 
+// One compiled copy of a parallel loop body.  The loop helpers below run the same body inline on the
+// calling thread (one thread, nested call, too little work) and on their worker threads.  If the body
+// were inlined at each of those call sites, GCC, whose default -ffp-contract=fast fuses a * b + c into
+// an FMA after inlining, could contract the copies differently, so that the result depended on the
+// thread count in the last bit (seen with GCC 15 and -march=x86-64-v3 in matsubara_bare_susceptibility:
+// 2, 3 and 4 threads agreed, 1 thread did not).  Every path therefore calls the body through one
+// non-inlined, non-cloned function per body type.
+#if defined(_MSC_VER)
+#define EQUIPOISE_SINGLE_COPY __declspec(noinline)
+#elif defined(__clang__)
+#define EQUIPOISE_SINGLE_COPY __attribute__((noinline))
+#else
+#define EQUIPOISE_SINGLE_COPY __attribute__((noinline, noclone))
+#endif
+
+template <typename Fn>
+EQUIPOISE_SINGLE_COPY void invoke_index_body(Fn& fn, std::size_t idx) {
+    fn(idx);
+}
+
+template <typename Fn, typename State>
+EQUIPOISE_SINGLE_COPY void invoke_worker_body(Fn& fn, std::size_t idx, State& state) {
+    fn(idx, state);
+}
+
+template <typename Fn>
+EQUIPOISE_SINGLE_COPY void invoke_chunk_body(Fn& fn, std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w) {
+    fn(lo, hi, w_idx, n_w);
+}
+
 // Mixin routing class allocations directly to kamepoolalloc's lock-free buckets/slabs
 // while keeping host CPython / libc++ global ::operator new untouched across MH_BUNDLE.
 struct KamePooledObject {
@@ -687,7 +717,7 @@ inline void parallel_for_std_threads(size_t count, Fn&& fn) {
     const size_t hw = static_cast<size_t>(effective_worker_threads());
     if (count == 1 || hw <= 1 || tls_parallel_nesting_depth() > 0) {
         for (size_t idx = 0; idx < count; ++idx) {
-            fn(idx);
+            invoke_index_body(fn, idx);
         }
         return;
     }
@@ -707,7 +737,7 @@ inline void parallel_for_std_threads(size_t count, Fn&& fn) {
                 while (true) {
                     const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= count) break;
-                    fn(idx);
+                    invoke_index_body(fn, idx);
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lk(exc_mtx);
@@ -768,27 +798,27 @@ public:
         const auto run_h = current_thread_run_handle();
         if (tls_parallel_nesting_depth() > 0 || (run_h && run_h->in_worker_pool()) ||
             total_work_units < min_work_to_parallelize || count < 2 * min_items) {
-            chunk_fn(0, count, 0, 1);
+            invoke_chunk_body(chunk_fn, 0, count, 0, 1);
             return 1;
         }
         const std::size_t hw = static_cast<std::size_t>(effective_worker_threads());
         const std::size_t max_by_items = count / min_items;
         const std::size_t target_w = std::min<std::size_t>({hw, max_by_items, std::size_t{32}});
         if (target_w <= 1) {
-            chunk_fn(0, count, 0, 1);
+            invoke_chunk_body(chunk_fn, 0, count, 0, 1);
             return 1;
         }
 
         std::unique_lock<std::mutex> dlk(dispatch_mtx_, std::try_to_lock);
         if (!dlk.owns_lock()) {
             // Another top-level caller owns the persistent pool concurrently: run inline without blocking!
-            chunk_fn(0, count, 0, 1);
+            invoke_chunk_body(chunk_fn, 0, count, 0, 1);
             return 1;
         }
 
         auto trampoline = [](void* raw_ctx, std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w) {
             auto* fn_ptr = static_cast<std::remove_reference_t<ChunkFn>*>(raw_ctx);
-            (*fn_ptr)(lo, hi, w_idx, n_w);
+            invoke_chunk_body(*fn_ptr, lo, hi, w_idx, n_w);
         };
 
         std::size_t n_w = target_w;
@@ -797,14 +827,14 @@ public:
             std::unique_lock<std::mutex> lk(mtx_);
             if (stopped_) {
                 lk.unlock();
-                chunk_fn(0, count, 0, 1);
+                invoke_chunk_body(chunk_fn, 0, count, 0, 1);
                 return 1;
             }
             ensure_workers_locked_(n_w - 1);
             n_w = std::min<std::size_t>(n_w, workers_.size() + 1);
             if (n_w <= 1) {
                 lk.unlock();
-                chunk_fn(0, count, 0, 1);
+                invoke_chunk_body(chunk_fn, 0, count, 0, 1);
                 return 1;
             }
             task_cb_ = trampoline;
@@ -824,7 +854,7 @@ public:
             const std::size_t lo0 = 0;
             const std::size_t hi0 = count / n_w + ((0 < (count % n_w)) ? 1 : 0);
             try {
-                if (hi0 > lo0) chunk_fn(lo0, hi0, 0, n_w);
+                if (hi0 > lo0) invoke_chunk_body(chunk_fn, lo0, hi0, 0, n_w);
             } catch (...) {
                 std::lock_guard<std::mutex> elk(exc_mtx_);
                 if (!worker_exc_) worker_exc_ = std::current_exception();

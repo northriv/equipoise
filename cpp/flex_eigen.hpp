@@ -186,7 +186,7 @@ inline void parallel_for_workers(std::size_t count, InitFn&& init_worker, StepFn
         auto state = init_worker();
         for (std::size_t idx = 0; idx < count; ++idx) {
             if (tls_stop_requested()) break;
-            step_fn(idx, state);
+            invoke_worker_body(step_fn, idx, state);
         }
         return;
     }
@@ -208,7 +208,7 @@ inline void parallel_for_workers(std::size_t count, InitFn&& init_worker, StepFn
                 if (parent_ptr && parent_ptr->stop_requested()) break;
                 const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= count) break;
-                step_fn(idx, tls);
+                invoke_worker_body(step_fn, idx, tls);
             }
         } catch (...) {
             std::lock_guard<std::mutex> lk(exc_mtx);
