@@ -123,27 +123,27 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 スイート・165 件の検算（合格 29/29 スイート、弱い検算 16 件）。75 モジュールのうち強い検算の対象 75、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 64 秒（cpp バックエンド、`v0.9.2-20-g24c4ab2`、2026-12-15）。*
+*29 スイート・172 件の検算（合格 29/29 スイート、弱い検算 16 件）。75 モジュールのうち強い検算の対象 75、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 436 秒（cpp バックエンド、`v0.9.2-24-g1e2d6dd`、2026-12-15）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
-| `kitaev` | `kitaev` ↔ `lab`（ED）; `camps` ↔ `lab`（ED）; `sectors` ↔ `kitaev`（自由フェルミオン厳密解）; `kitaev` ↔ `sectors`（ED）; `kitaev3d` ↔ `kitaev3d`（自由フェルミオン厳密解）; `kitaev3d` ↔ 解析解; `kitaev` ↔ 文献値（自由フェルミオン厳密解） | 解析解 1 · 独立実装 6（厳密 6） · 文献値 1（厳密 1） | 0.13 (`vortex_free_e0_per_cell_vs_kitaev2006`) | ✅ declared |
-| `toric` | `clifford`, `kitaev` ↔ `lab`（ED）; `camps` ↔ `lab`（ED） | 独立実装 2（厳密 2） | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
-| `spin1` | `spin1` ↔ 解析解; `spin1` ↔ `spin1`; `spin1` ↔ 文献値（ED） | 解析解 1 · 独立実装 2 · 文献値 2（厳密 2） | 9.6e-03 (`heisenberg_ring_e0_vs_golinelli1994`) | ✅ declared |
+| `kitaev` | `kitaev` ↔ `lab`（ED）; `camps` ↔ `lab`（ED）; `sectors` ↔ `kitaev`（自由フェルミオン厳密解）; `kitaev` ↔ `sectors`（ED）; `kitaev3d` ↔ `kitaev3d`（自由フェルミオン厳密解）; `kitaev3d` ↔ 解析解; `kitaev` ↔ 文献値（自由フェルミオン厳密解）; `kitaev` ↔ 解析解; `kitaev` ↔ `kitaev`（自由フェルミオン厳密解） | 解析解 2 · 独立実装 7（厳密 7） · 文献値 1（厳密 1） | 0.13 (`vortex_free_e0_per_cell_vs_kitaev2006`) | ✅ declared |
+| `toric` | `clifford`, `kitaev` ↔ `lab`（ED）; `camps` ↔ `lab`（ED）; `clifford` ↔ 解析解 | 解析解 2 · 独立実装 2（厳密 2） | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
+| `spin1` | `spin1` ↔ 解析解; `spin1` ↔ `spin1`; `spin1` ↔ 文献値（ED）; `spin1` ↔ 文献値 | 解析解 1 · 独立実装 2 · 文献値 3（厳密 2） | 0.21 (`heisenberg_bulk_e0_vs_white_huse1993`) | ✅ declared |
 | `fermion` | `fermion` ↔ `fermion`（ED）; `kondo` ↔ `kondo`（ED） | 独立実装 3（厳密 3） | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
 | `thermo` | `ftlm` ↔ 解析解; `sectors` ↔ `ftlm`（ED）; `purification` ↔ `ftlm`（ED）; `metts` ↔ `ftlm`（ED）; `ftlm` ↔ `sectors`（ED）; `sectors` ↔ 文献値（ED） | 解析解 2 · 独立実装 8（厳密 8） · 文献値 2（厳密 2） | 0.53 (`heisenberg_chain_c_max_klumper_johnston_2000`) | ✅ declared |
 | `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics`（ED） | 独立実装 2（厳密 2） | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
-| `cef` | `downfolding`, `single_ion` ↔ 解析解; `purification` ↔ `multiplet_lattice`（ED）; `effective_models`, `downfolding` ↔ 解析解; `downfolding`, `single_ion` ↔ 文献値 | 解析解 2 · 独立実装 1（厳密 1） · 文献値 1 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
+| `cef` | `downfolding`, `single_ion` ↔ 解析解; `purification` ↔ `multiplet_lattice`（ED）; `effective_models`, `downfolding` ↔ 解析解; `downfolding`, `single_ion` ↔ 文献値; `single_ion` ↔ 文献値 | 解析解 2 · 独立実装 1（厳密 1） · 文献値 3 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
 | `impurity` | `dmft` ↔ `impurity`（ED）; `dmft` ↔ 解析解; `dmft` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 1（弱 1） | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
-| `plateaus` | `lswt` ↔ `plateaus`（ED）; `lab`, `camps`, `plateaus` ↔ 解析解; `plateaus`, `lab` ↔ 文献値（ED）; `classical_mc` ↔ 解析解; `lattice_graph`, `plateaus` ↔ 文献値（ED） | 解析解 2 · 独立実装 1（厳密 1） · 文献値 3（厳密 3） | 0.52 (`fisher_vs_classical_mc_z`) | ✅ declared |
-| `spin_ice` | `spin_ice` ↔ `spin_ice`（全状態和）; `spin_ice` ↔ スイート内の和 | 独立実装 2（厳密 1） | 0.66 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
+| `plateaus` | `lswt` ↔ `plateaus`（ED）; `lab`, `camps`, `plateaus` ↔ 解析解; `plateaus`, `lab` ↔ 文献値（ED）; `classical_mc` ↔ 解析解; `lattice_graph`, `plateaus` ↔ 文献値（ED） | 解析解 2 · 独立実装 1（厳密 1） · 文献値 3（厳密 3） | 0.76 (`fisher_vs_classical_mc_z`) | ✅ declared |
+| `spin_ice` | `spin_ice` ↔ `spin_ice`（全状態和）; `spin_ice` ↔ スイート内の和 | 独立実装 2（厳密 1） | 0.93 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
 | `thermal_hall` | `thermal_hall` ↔ `thermal_hall`（ED）; `thermal_hall` ↔ 自己整合; `thermal_hall` ↔ 解析解; `lswt`, `bec_qcp` ↔ 解析解; `bec_qcp` ↔ `plateaus`（ED）; `bec_qcp` ↔ 解析解 | 解析解 3 · 独立実装 4（厳密 4） · 自己整合 2（弱 2） | 0.59 (`bec_dilute_bose_two_thirds_critical_scaling`) | ✅ mixed |
 | `disorder` | `disorder` ↔ スイート内 ED; `disorder` ↔ 解析解; `disorder` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 2（弱 2） | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
 | `abinitio` | `abinitio`, `downfolding` ↔ 解析解; `abinitio` ↔ 自己整合; `abinitio` ↔ `abinitio` | 解析解 1 · 独立実装 1 · 自己整合 3（弱 3） | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
-| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 0.023 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
-| `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値 | 解析解 1 · 独立実装 1 · 文献値 1 · 自己整合 2（弱 2） | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
+| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 8.9e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
+| `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値 | 解析解 1 · 独立実装 1 · 文献値 1 · 自己整合 2（弱 2） | 4.5e-06 (`pairing_vertex_hermiticity`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm`（ED）; `tpq` ↔ `thermo_dynamics`（ED）; `mps_dynamics`, `camps` ↔ `mps_dynamics`（ED）; `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 4） | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.93 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.85 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`（ED）; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2（厳密 1） | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.76 (`square_xy_bkt_stiffness_harada_kawashima_1998`) | ✅ mixed |
