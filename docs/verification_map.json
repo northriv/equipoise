@@ -3,7 +3,7 @@
  "all_passed": true,
  "num_passed": 29,
  "num_total": 29,
- "total_elapsed_s": 435.7594,
+ "total_elapsed_s": 424.0464,
  "items": [
   {
    "suite": "kitaev_representations",
@@ -2111,21 +2111,23 @@
   },
   {
    "suite": "fluctuation_pairing_rpa",
-   "title": "Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Hubbard Formula & FS Gap-Equation d-Wave Benchmark",
+   "title": "Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Formula, d-Wave & 5-Solver Weak-vs-Strong Bilayer Crossover",
    "methods_compared": [
     "k_space_RPA",
     "real_space_cluster_RPA",
-    "scalar_Hubbard_RPA_formula",
-    "FS_linearized_gap_equation"
+    "Linearized_Eliashberg",
+    "FLEX_Gap",
+    "Hubbard_and_tJ_ED"
    ],
    "metric_name": "max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
-   "measured_discrepancy": 4.522206183366833e-15,
+   "measured_discrepancy": 3.2594092629594906e-15,
    "tolerance": 1e-09,
    "passed": true,
-   "elapsed_s": 0.0273,
+   "elapsed_s": 2.1098,
    "details": {
     "leading_irrep": "B1g",
-    "alpha_spin": 0.9499999999999998
+    "alpha_spin": 0.9500000000000001,
+    "bilayer_crossover_5solver_agree": true
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -2135,12 +2137,12 @@
    "checks": [
     {
      "name": "k_space_rpa_vs_real_space_rpa",
-     "measured": 7.216653975236964e-16,
+     "measured": 6.678415536542715e-16,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.42716515028582086,
-     "tolerance_to_signal": 2.341014943121856e-09,
+     "signal_scale": 0.4271651502858209,
+     "tolerance_to_signal": 2.3410149431218558e-09,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2179,7 +2181,7 @@
     },
     {
      "name": "gap_equation_eigen_residual",
-     "measured": 3.1108703520508363e-15,
+     "measured": 3.2594092629594906e-15,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2202,7 +2204,7 @@
     },
     {
      "name": "pairing_vertex_hermiticity",
-     "measured": 4.522206183366833e-15,
+     "measured": 3.043792623419966e-15,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2243,6 +2245,32 @@
      "reference": "Scalapino, Rev. Mod. Phys. 84, 1383 (2012)",
      "error_bar": null,
      "exact_reference": ""
+    },
+    {
+     "name": "weak_rpa_eliashberg_flex_vs_strong_hubbard_tj_crossover",
+     "measured": 0.0,
+     "tolerance": 0.05,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.05,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "0 if RPA, Eliashberg, FLEX, Hubbard ED, and t-J ED all agree on B1g/d-wave at t_perp=0.12t and s+- at t_perp=0.95t",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "fluctuation_pairing",
+      "fluctuation_eliashberg",
+      "fluctuation_flex_gap"
+     ],
+     "against": [
+      "multilayer_hubbard",
+      "tj_model"
+     ],
+     "reference": "5-solver bilayer d_{x^2-y^2} -> s+- crossover across t_perp/t = 0.12 -> 0.95",
+     "error_bar": null,
+     "exact_reference": "ED"
     }
    ]
   },
@@ -3132,41 +3160,41 @@
     "TFD_Purification_d3"
    ],
    "metric_name": "max(|ΔE_DMRG|, |ΔP_BA|, |Δu_TFD|, |ΔE_bilayer|)",
-   "measured_discrepancy": 2.9962963395677167e-05,
+   "measured_discrepancy": 3.0498181550833725e-05,
    "tolerance": 0.015,
    "passed": true,
-   "elapsed_s": 16.9784,
+   "elapsed_s": 4.8664,
    "details": {
-    "bilayer_ed_dmrg_energy_err": 1.3395901275470301e-05,
-    "bilayer_ed_dmrg_pair_BA_err": 2.9962963395677167e-05,
+    "bilayer_ed_dmrg_energy_err": 1.335843638605727e-05,
+    "bilayer_ed_dmrg_pair_BA_err": 3.0498181550833725e-05,
     "sw_3site_local_exponents": [
-     2.2190670909989025,
-     2.1396008290897948,
-     2.075226703381012
+     2.2190670909946983,
+     2.1396008291538795,
+     2.0752267033320098
     ],
-    "sw_3site_richardson_order": 2.010852577672229,
+    "sw_3site_richardson_order": 2.01085257751014,
     "sw_2site_local_exponents": [
-     0.8091414835218624,
-     0.9642081555876144,
-     0.9946653798534234
+     0.809141483522689,
+     0.9642081555826513,
+     0.994665379858536
     ],
-    "sw_2site_richardson_order_negative_control": 1.0251226041192325,
-    "single_particle_spectra_max_abs_err": 1.580957587066223e-13,
-    "mott_removal_sum_rule_err": 5.551115123125783e-17,
-    "mott_2x_addition_sum_rule_err": 2.220446049250313e-16,
-    "grand_canonical_tfd_u_err_meV": 1.0790140123895231e-05
+    "sw_2site_richardson_order_negative_control": 1.0251226041344208,
+    "single_particle_spectra_max_abs_err": 1.2079226507921703e-13,
+    "mott_removal_sum_rule_err": 2.220446049250313e-16,
+    "mott_2x_addition_sum_rule_err": 4.440892098500626e-16,
+    "grand_canonical_tfd_u_err_meV": 1.0790140125227499e-05
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "graded_dmrg_e0_vs_combinadic_ed",
-     "measured": 1.3395901275470301e-05,
+     "measured": 1.335843638605727e-05,
      "tolerance": 0.00025,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.7718525683943588,
-     "tolerance_to_signal": 0.00032389605248067107,
+     "signal_scale": 0.7718525683943639,
+     "tolerance_to_signal": 0.00032389605248066896,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3184,11 +3212,11 @@
     },
     {
      "name": "graded_dmrg_interband_pairing_vs_ed",
-     "measured": 2.9962963395677167e-05,
-     "tolerance": 0.0007543716618699678,
+     "measured": 3.0498181550833725e-05,
+     "tolerance": 0.0007543716618698053,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.07543716618699678,
+     "signal_scale": 0.07543716618698053,
      "tolerance_to_signal": 0.01,
      "weak": false,
      "weak_reasons": [],
@@ -3207,12 +3235,12 @@
     },
     {
      "name": "sw_3site_energy_order",
-     "measured": 0.010852577672229025,
-     "tolerance": 0.06437412570878287,
+     "measured": 0.010852577510140016,
+     "tolerance": 0.06437412582186974,
      "passed": true,
      "reference_kind": "analytic",
      "signal_scale": 2.0,
-     "tolerance_to_signal": 0.032187062854391435,
+     "tolerance_to_signal": 0.03218706291093487,
      "weak": false,
      "weak_reasons": [],
      "note": "|p - 2| for the Richardson-extrapolated order p over U = 16..128; tolerance = size of the Richardson correction. Without 3-site terms p -> 1 (negative control).",
@@ -3230,11 +3258,11 @@
     },
     {
      "name": "multilayer_hubbard_bilayer_ed_and_camps_vs_fermion_graph",
-     "measured": 1.0880185641326534e-14,
-     "tolerance": 1.634826576415662e-06,
+     "measured": 1.3766765505351941e-14,
+     "tolerance": 1.634826576415668e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.634826576415662,
+     "signal_scale": 1.634826576415668,
      "tolerance_to_signal": 1e-06,
      "weak": false,
      "weak_reasons": [],
@@ -3253,11 +3281,11 @@
     },
     {
      "name": "single_particle_spectra_vs_dense_sw_hubbard",
-     "measured": 1.580957587066223e-13,
-     "tolerance": 1.976402865425158e-08,
+     "measured": 1.2079226507921703e-13,
+     "tolerance": 1.976402865425155e-08,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 19.76402865425158,
+     "signal_scale": 19.76402865425155,
      "tolerance_to_signal": 1e-09,
      "weak": false,
      "weak_reasons": [],
@@ -3276,12 +3304,12 @@
     },
     {
      "name": "grand_canonical_purification_u_vs_exact_gibbs",
-     "measured": 1.0790140123895231e-05,
+     "measured": 1.0790140125227499e-05,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.49678394334112136,
-     "tolerance_to_signal": 0.030194212596964125,
+     "signal_scale": 0.49678394334112147,
+     "tolerance_to_signal": 0.03019421259696412,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3294,6 +3322,53 @@
       "tj_model"
      ],
      "reference": "grand-canonical exact Gibbs",
+     "error_bar": null,
+     "exact_reference": "ED"
+    },
+    {
+     "name": "sw_3site_pair_binding_order",
+     "measured": 0.01533469644213925,
+     "tolerance": 0.13694365951488185,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 2.0,
+     "tolerance_to_signal": 0.06847182975744093,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "|p - 2| for Richardson-extrapolated pair-binding order over U = 32..256; without 3-site terms p -> 1 (negative control).",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "effective_models",
+      "tj_model",
+      "multilayer_hubbard"
+     ],
+     "against": [],
+     "reference": "Schrieffer-Wolff: 2-hole pair-binding Delta_pair error is O(t^3/U^2) with 3-site terms",
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
+     "name": "hubbard_to_tj_interlayer_pairing_convergence",
+     "measured": 4.781442961460103e-05,
+     "tolerance": 0.0003350645399603076,
+     "passed": true,
+     "reference_kind": "independent_implementation",
+     "signal_scale": 0.06701290799206151,
+     "tolerance_to_signal": 0.005,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "tj_model",
+      "effective_models"
+     ],
+     "against": [
+      "multilayer_hubbard"
+     ],
+     "reference": "parent bilayer Hubbard exact sector ED at U/t = 256 (O(t/U) undressed-operator SW residual)",
      "error_bar": null,
      "exact_reference": "ED"
     }
@@ -4245,16 +4320,16 @@
    "measured_discrepancy": 3.567600717837686e-07,
    "tolerance": 0.001,
    "passed": true,
-   "elapsed_s": 3.5243,
+   "elapsed_s": 1.8447,
    "details": {
     "dfpt_lst_err": 8.713030297258229e-13,
     "elasticity_rel_err": 2.4615400662861815e-14,
-    "distribution_avg_err": 4.867217739956686e-13,
-    "cef_superposition_err": 4.677935975211219e-13,
-    "nmr_fit_rel_err": 1.2062457514320595e-12,
+    "distribution_avg_err": 4.920508445138694e-13,
+    "cef_superposition_err": 5.926370505449086e-13,
+    "nmr_fit_rel_err": 1.274940801080741e-12,
     "edlen_1966_err": 9.865521941043731e-11,
-    "multiplet_lme_u_err_meV": 3.885780586188048e-16,
-    "multiplet_lme_chi_rel_err": 8.489322500991082e-13
+    "multiplet_lme_u_err_meV": 2.275957200481571e-15,
+    "multiplet_lme_chi_rel_err": 9.04053787565354e-13
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -4323,8 +4398,29 @@
      "exact_reference": ""
     },
     {
+     "name": "phase_stability_birch_murnaghan_and_pdv_hull",
+     "measured": 6.908054375445418e-15,
+     "tolerance": 1e-08,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 1e-08,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "phase_stability"
+     ],
+     "against": [],
+     "reference": "3rd-order Birch-Murnaghan EOS & exact P*DeltaV Legendre enthalpy hull",
+     "error_bar": null,
+     "exact_reference": ""
+    },
+    {
      "name": "distribution_average_vs_closed_form_gaussian_sphere",
-     "measured": 4.867217739956686e-13,
+     "measured": 4.920508445138694e-13,
      "tolerance": 2.9909049324197065e-05,
      "passed": true,
      "reference_kind": "analytic",
@@ -4345,7 +4441,7 @@
     },
     {
      "name": "cef_superposition_octahedral_cubic_ratios",
-     "measured": 4.677935975211219e-13,
+     "measured": 5.926370505449086e-13,
      "tolerance": 2.1e-09,
      "passed": true,
      "reference_kind": "analytic",
@@ -4366,7 +4462,7 @@
     },
     {
      "name": "fitting_nmr_3axis_rotation_tensor_inversion",
-     "measured": 1.2062457514320595e-12,
+     "measured": 1.274940801080741e-12,
      "tolerance": 0.001,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4410,7 +4506,7 @@
     },
     {
      "name": "multiplet_lattice_vs_dense_kronecker_ed",
-     "measured": 8.489322500991082e-13,
+     "measured": 9.04053787565354e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4837,12 +4933,12 @@
  ],
  "provenance": {
   "equipoise_version": "0.9.2",
-  "git_commit": "1e2d6dd9d63488aad06b8871d906072d2b627055",
-  "git_dirty": false,
-  "git_describe": "v0.9.2-24-g1e2d6dd",
-  "timestamp_utc": "2026-12-15T06:09:35Z",
-  "python_version": "3.13.18",
-  "numpy_version": "2.5.3",
+  "git_commit": "59514196b85759e80b658c559857e7077f7e34f2",
+  "git_dirty": true,
+  "git_describe": "v0.9.2-31-g5951419-dirty",
+  "timestamp_utc": "2026-12-16T17:02:55Z",
+  "python_version": "3.13.15",
+  "numpy_version": "2.5.5",
   "backend": "cpp"
  }
 }

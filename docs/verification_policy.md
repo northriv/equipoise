@@ -50,7 +50,8 @@ Weak checks may stay as guards, but they are never presented as validation.
 - When the reference is computed exactly (exact diagonalization and Lehmann sums over its spectrum, a sum
   over every state, an exact free-fermion solution), set `exact_reference` (a key of
   `verification.EXACT_REFERENCE_METHODS`). The map and the README tables show these references apart from
-  approximate ones, because only they bound the full error of the method under test.
+  approximate ones, because they introduce no approximation error on the reference side when evaluating the
+  method under test at the specified model, system size, parameters, and observable.
 - Write down where the tolerance comes from: a perturbative order (`2 J_weak / J_strong`), a statistical
   z-limit, a discretization error, or a measured residual plus a reason.
 

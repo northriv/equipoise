@@ -83,7 +83,7 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
     ModuleFamily(
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",
         ("single_ion", "downfolding", "multiplet_lattice", "cef_superposition", "abinitio", "dfpt",
-         "property_tensors", "distribution_average", "elasticity", "fitting"),
+         "property_tensors", "distribution_average", "elasticity", "phase_stability", "fitting"),
     ),
     ModuleFamily(
         "defects", "Defects & quantum sensing", "欠陥・量子センシング", "#65a30d",

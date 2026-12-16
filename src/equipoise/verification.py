@@ -60,8 +60,9 @@ REFERENCE_KINDS = (
 )
 
 #: Exact methods a reference can be computed with (`CheckRecord.exact_reference`). The reference is then
-#: exact up to rounding, not an approximation with its own error, so the check bounds the full error of the
-#: method under test. Shown separately on the verification map and in the README tables.
+#: exact up to rounding, not an approximation with its own error, so the check evaluates the discrepancy at the
+#: tested model, system size, parameters, and observable without reference-side approximation error.
+#: Shown separately on the verification map and in the README tables.
 EXACT_REFERENCE_METHODS = {
     "ED": "exact diagonalization (full, symmetry-sector or converged Lanczos) and Lehmann sums over its spectrum",
     "exact_enumeration": "explicit sum over every state of the configuration space (exact partition function)",

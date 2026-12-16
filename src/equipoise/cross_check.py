@@ -2294,6 +2294,62 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
     )
     aud = audit_pairing_vertex(res.fermi_surface, res.vertex, res.solution)
     d_wave = bool(res.leading is not None and res.leading["irrep"] == "B1g")
+    # (d) Weak-coupling (RPA / Eliashberg / FLEX) vs strong-coupling (Hubbard / t-J ED) bilayer d_{x^2-y^2} -> s+- crossover
+    from .fluctuation_pairing import compare_weak_and_strong_pairing
+    from .multilayer_hubbard import MultilayerHubbardModel
+
+    m_weak = MultilayerHubbardModel(2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=8.0, n_up=3, n_down=3)
+    m_strong = MultilayerHubbardModel(2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.95, U=8.0, n_up=3, n_down=3)
+    cmp_w = compare_weak_and_strong_pairing(
+        m_weak,
+        kT_rpa=8.0,
+        alpha_stoner_target=0.90,
+        nk_rpa=16,
+        nk_fs=12,
+        include_eliashberg=True,
+        nk_eliashberg=12,
+        n_matsubara=12,
+        include_flex=True,
+        flex_kernel=hubbard_kernel([0, 1], 360.0),
+        nk_flex=(12, 12),
+        n_freq_flex=24,
+        include_tj=True,
+        exact_dim_threshold=16,
+        n_samples_ftlm=4,
+        seed=seed,
+    )
+    cmp_s = compare_weak_and_strong_pairing(
+        m_strong,
+        kT_rpa=8.0,
+        alpha_stoner_target=0.90,
+        nk_rpa=16,
+        nk_fs=12,
+        include_eliashberg=True,
+        nk_eliashberg=12,
+        n_matsubara=12,
+        include_flex=True,
+        flex_kernel=hubbard_kernel([0, 1], 360.0),
+        nk_flex=(12, 12),
+        n_freq_flex=24,
+        include_tj=True,
+        exact_dim_threshold=16,
+        n_samples_ftlm=4,
+        seed=seed + 1,
+    )
+    tj_w = cmp_w["strong_coupling"]["tj_ed"]
+    tj_s = cmp_s["strong_coupling"]["tj_ed"]
+    crossover_ok = bool(
+        cmp_w["weak_methods_agree"]
+        and cmp_s["weak_methods_agree"]
+        and cmp_w["weak_dominant_regime"] == "d_wave_intralayer"
+        and cmp_s["weak_dominant_regime"] == "s_pm_interlayer"
+        and cmp_w["regimes_consistent"]
+        and cmp_s["regimes_consistent"]
+        and tj_w["pair_intralayer_parallel_disjoint_mean"] > tj_w["pair_interlayer_nonlocal_nn_mean"]
+        and tj_s["pair_interlayer_nonlocal_nn_mean"] > tj_s["pair_intralayer_parallel_disjoint_mean"]
+        and tj_s["pair_interband_BA_conn"] < tj_w["pair_interband_BA_conn"]
+    )
+
     disc = worst(err_rs, err_scalar, float(aud["checks"]["max_eigen_residual"]), float(aud["checks"]["hermiticity_rel"]))
     tol = 1.0e-9
     rpa_checks = (
@@ -2310,18 +2366,29 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
         CheckRecord("square_lattice_leading_irrep_is_b1g", 0.0 if d_wave else 1.0, 0.5, "literature",
                     subject=("fluctuation_pairing",), reference="Scalapino, Rev. Mod. Phys. 84, 1383 (2012)",
                     note="qualitative: 0 if the leading irrep is B1g (d_x2-y2), 1 otherwise"),
+        CheckRecord("weak_rpa_eliashberg_flex_vs_strong_hubbard_tj_crossover", 0.0 if crossover_ok else 1.0, 0.05,
+                    "independent_implementation", 1.0,
+                    subject=("fluctuation_pairing", "fluctuation_eliashberg", "fluctuation_flex_gap"),
+                    against=("multilayer_hubbard", "tj_model"),
+                    reference="5-solver bilayer d_{x^2-y^2} -> s+- crossover across t_perp/t = 0.12 -> 0.95",
+                    exact_reference="ED",
+                    note="0 if RPA, Eliashberg, FLEX, Hubbard ED, and t-J ED all agree on B1g/d-wave at t_perp=0.12t and s+- at t_perp=0.95t"),
     )
     return CrossCheckItem(
         suite="fluctuation_pairing_rpa",
-        title="Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Hubbard Formula & FS Gap-Equation d-Wave Benchmark",
-        methods_compared=("k_space_RPA", "real_space_cluster_RPA", "scalar_Hubbard_RPA_formula", "FS_linearized_gap_equation"),
+        title="Multi-orbital RPA: k-Space vs Real-Space Torus, Scalar Formula, d-Wave & 5-Solver Weak-vs-Strong Bilayer Crossover",
+        methods_compared=("k_space_RPA", "real_space_cluster_RPA", "Linearized_Eliashberg", "FLEX_Gap", "Hubbard_and_tJ_ED"),
         metric_name="max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(within(disc, tol) and aud["passed"] and d_wave and res.certificate.passed),
+        passed=bool(within(disc, tol) and aud["passed"] and d_wave and crossover_ok and res.certificate.passed),
         elapsed_s=time.perf_counter() - t0,
         checks=rpa_checks,
-        details={"leading_irrep": None if res.leading is None else res.leading["irrep"], "alpha_spin": res.rpa.alpha_spin},
+        details={
+            "leading_irrep": None if res.leading is None else res.leading["irrep"],
+            "alpha_spin": res.rpa.alpha_spin,
+            "bilayer_crossover_5solver_agree": crossover_ok,
+        },
     )
 
 
@@ -3229,7 +3296,26 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
     p_3s, p_3s_err, p_3s_loc = _richardson_order(cert_3s.asymptotic_points)
     p_2s, p_2s_err, p_2s_loc = _richardson_order(certs[False].asymptotic_points)
     sw_negative_control_ok = not within(abs(p_2s - 2.0), p_3s_err)
-    sw_ok = bool(cert_3s.passed_asymptotic_convergence and sw_negative_control_ok)
+    # 2b) Hubbard <-> t-J 2-hole pair-binding order O(t^3/U^2) with 3-site terms vs O(t^2/U) without,
+    #     plus finite-U convergence of connected interlayer s+- pair correlation P_BA^{conn}.
+    from .effective_models import compare_hubbard_and_tj_strong_coupling
+
+    hj_3s = compare_hubbard_and_tj_strong_coupling(
+        lx=2, ly=2, n_layers=2, t=1.0, t_perp=0.8, J_perp_bare=0.4,
+        n_holes=2, U_sequence=(32.0, 64.0, 128.0, 256.0), include_three_site=True, compute_pair_binding=True,
+    )
+    hj_2s = compare_hubbard_and_tj_strong_coupling(
+        lx=2, ly=2, n_layers=2, t=1.0, t_perp=0.8, J_perp_bare=0.4,
+        n_holes=2, U_sequence=(32.0, 64.0, 128.0, 256.0), include_three_site=False, compute_pair_binding=True,
+    )
+    p_pb_3s = float(hj_3s["pair_binding_order"])
+    p_pb_3s_err = float(hj_3s["pair_binding_order_err"])
+    p_pb_2s = float(hj_2s["pair_binding_order"])
+    pb_neg_ok = not within(abs(p_pb_2s - 2.0), p_pb_3s_err)
+    pt_hi = hj_3s["points"][-1]
+    pair_ba_hub_hi = float(pt_hi["pair_interband_BA_conn_hubbard"])
+    pair_ba_err_hi = float(pt_hi["pair_interband_BA_conn_abs_err"])
+    sw_ok = bool(cert_3s.passed_asymptotic_convergence and sw_negative_control_ok and pb_neg_ok)
 
     # 3) Single-particle spectra A^+(k, w), A^-(k, w) (continued-fraction Lanczos on the projected operators)
     #    vs the Lehmann spectra of the second-order Schrieffer-Wolff Hamiltonian built densely from the Hubbard
@@ -3329,6 +3415,15 @@ def _suite_tj_lattice_and_sw_limit(seed: int) -> CrossCheckItem:
         CheckRecord("grand_canonical_purification_u_vs_exact_gibbs", thermo_u_err, tol, "independent_implementation",
                     float(np.max(np.abs(g_ex.internal_energy_per_site_meV))), subject=("purification",),
                     against=("tj_model",), reference="grand-canonical exact Gibbs", exact_reference="ED"),
+        CheckRecord("sw_3site_pair_binding_order", abs(p_pb_3s - 2.0), p_pb_3s_err, "analytic", 2.0,
+                    subject=("effective_models", "tj_model", "multilayer_hubbard"),
+                    reference="Schrieffer-Wolff: 2-hole pair-binding Delta_pair error is O(t^3/U^2) with 3-site terms",
+                    note="|p - 2| for Richardson-extrapolated pair-binding order over U = 32..256; without 3-site terms p -> 1 (negative control)."),
+        CheckRecord("hubbard_to_tj_interlayer_pairing_convergence", pair_ba_err_hi, 5.0e-3 * abs(pair_ba_hub_hi),
+                    "independent_implementation", abs(pair_ba_hub_hi),
+                    subject=("tj_model", "effective_models"), against=("multilayer_hubbard",),
+                    reference="parent bilayer Hubbard exact sector ED at U/t = 256 (O(t/U) undressed-operator SW residual)",
+                    exact_reference="ED"),
     )
     return CrossCheckItem(
         suite="tj_lattice_and_sw_limit",
@@ -4505,6 +4600,38 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     lme_chi_err = float(worst(np.abs(res_lme.chi_kubo_tensor_emu_per_mol[0] - chi_ed_m)))
     lme_chi_scale = float(worst(1.0e-6, np.abs(chi_ed_m)))
 
+    # 8) Phase stability: 3rd-order Birch-Murnaghan EOS fit recovery & exact P*DeltaV Legendre convex hull
+    from . import phase_stability as ps_mod
+
+    v0_ref, k0_ref, kp_ref, e0_ref = 40.0, 120.0, 4.5, -10.0
+    v_grid_ps = np.linspace(34.0, 45.0, 6)
+    e_grid_ps = np.array(
+        [ps_mod.birch_murnaghan_energy_and_pressure(float(v), e0_ref, v0_ref, k0_ref, kp_ref)[0] for v in v_grid_ps],
+        dtype=np.float64,
+    )
+    eos_fit = ps_mod.fit_birch_murnaghan_eos(v_grid_ps, e_grid_ps)
+    p_test_gpa = 15.0
+    v_p_exact = ps_mod.solve_birch_murnaghan_volume(p_test_gpa, v0_ref, k0_ref, kp_ref)
+    e_p_exact, _ = ps_mod.birch_murnaghan_energy_and_pressure(v_p_exact, e0_ref, v0_ref, k0_ref, kp_ref)
+    h_p_exact = float(e_p_exact) + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * v_p_exact
+    ent_a = ps_mod.PhaseThermodynamicEntry("A", {"A": 1.0}, energy_eV_per_fu=-4.0, volume_angstrom3_per_fu=20.0)
+    ent_b = ps_mod.PhaseThermodynamicEntry("B", {"B": 1.0}, energy_eV_per_fu=-6.0, volume_angstrom3_per_fu=22.0)
+    ent_ab = ps_mod.PhaseThermodynamicEntry(
+        "AB", {"A": 1.0, "B": 1.0}, energy_eV_per_fu=e0_ref, volume_angstrom3_per_fu=v0_ref,
+        bulk_modulus_GPa=k0_ref, bulk_modulus_prime=kp_ref,
+    )
+    hull_rep = ps_mod.compute_convex_hull_stability([ent_a, ent_b, ent_ab], pressure_GPa=p_test_gpa)
+    h_ref_ab = (-4.0 + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * 20.0) + (-6.0 + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * 22.0)
+    dh_exact = (h_p_exact - h_ref_ab) / 2.0  # per atom (2 atoms per formula unit AB)
+    pt_ab = next(p for p in hull_rep.points if p.name == "AB")
+    ps_err = worst(
+        abs(eos_fit["v0_angstrom3"] - v0_ref) / v0_ref,
+        abs(eos_fit["b0_GPa"] - k0_ref) / k0_ref,
+        abs(eos_fit["b0_prime"] - kp_ref) / kp_ref,
+        abs(pt_ab.enthalpy_eV_per_fu - h_p_exact) / abs(h_p_exact),
+        abs(pt_ab.energy_above_hull_eV_per_atom - worst(0.0, dh_exact)),
+    )
+
     checks = (
         CheckRecord("dfpt_rocksalt_dielectric_three_way_and_lst", dfpt_err, 1.0e-10 * eps0_lst, "analytic", eps0_lst,
                     subject=("dfpt",), reference="Lyddane-Sachs-Teller eps0 = eps_inf + 8 pi (Z*)^2 / (Omega K)"),
@@ -4512,6 +4639,8 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     subject=("property_tensors",), reference="Nye crystal point-group tensor ranks & Cr2O3 magnetoelectric"),
         CheckRecord("elasticity_compliance_and_diamond_bulk_modulus", elast_err, 1.0e-11, "analytic", 1.0,
                     subject=("elasticity",), reference="Hooke compliance inverse & cubic K_bulk = (C11 + 2 C12) / 3"),
+        CheckRecord("phase_stability_birch_murnaghan_and_pdv_hull", ps_err, 1.0e-8, "analytic", 1.0,
+                    subject=("phase_stability",), reference="3rd-order Birch-Murnaghan EOS & exact P*DeltaV Legendre enthalpy hull"),
         CheckRecord("distribution_average_vs_closed_form_gaussian_sphere", davg_err, 1.0e-5 * abs(exact_avg), "analytic", abs(exact_avg),
                     subject=("distribution_average",), reference="closed-form Gaussian x uniform x sphere integral"),
         CheckRecord("cef_superposition_octahedral_cubic_ratios", csup_err, 1.0e-10 * 21.0, "analytic", 21.0,
@@ -4524,7 +4653,7 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     1.0e-10, "independent_implementation", 1.0, subject=("multiplet_lattice",), against=("inline_dense_ed",),
                     reference="16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum", exact_reference="ED"),
     )
-    disc = worst(dfpt_err / eps0_lst, elast_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
+    disc = worst(dfpt_err / eps0_lst, elast_err, ps_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
     tol = 1.0e-3
     return CrossCheckItem(
         suite="dfpt_tensors_elasticity_and_distributions",
@@ -5057,6 +5186,7 @@ _SUITE_ALIASES: Dict[str, str] = {
     "dfpt": "dfpt_tensors_elasticity_and_distributions",
     "property_tensors": "dfpt_tensors_elasticity_and_distributions",
     "elasticity": "dfpt_tensors_elasticity_and_distributions",
+    "phase_stability": "dfpt_tensors_elasticity_and_distributions",
     "distributions": "dfpt_tensors_elasticity_and_distributions",
     "cef_superposition": "dfpt_tensors_elasticity_and_distributions",
     "fitting": "dfpt_tensors_elasticity_and_distributions",
@@ -5114,8 +5244,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 28
-    domains; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 29
+    suites; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson"` for a subset).
     """
     t0 = time.perf_counter()
     selected_keys = resolve_cross_check_suites(suites)

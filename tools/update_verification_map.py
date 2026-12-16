@@ -3,7 +3,7 @@
 """
 Regenerates the verification map and the README cross-check tables from `docs/verification_map.json`.
 
-    python tools/update_verification_map.py --run          # run all 21 suites, then write everything
+    python tools/update_verification_map.py --run          # run all 29 suites, then write everything
     python tools/update_verification_map.py --report R.json  # use a saved `equipoise verify --json-out` report
     python tools/update_verification_map.py                # redraw from the committed docs/verification_map.json
 

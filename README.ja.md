@@ -84,7 +84,7 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 | :--- | :--- | :--- |
 | 純 2D/3D Kitaev（$\lVert [H, W_p] \rVert = 0$, `P <= 864`） | `thermodynamics_majorana_qmc` / `free_majorana` | $[H, W_p] \neq 0$ を `SolverRefusalError` で拒否；10 ビン Jackknife 統計誤差を出力。 |
 | 符号問題なし 1D/2D/3D 非フラストレート `XXZ + h`・二部格子磁性体（`N <= 1,000+`；2D 正方／ハニカム／3D Heisenberg・$\mathrm{YbCl_3}$ $\mathbf{H} \parallel a$ BEC-QCP・2D XY BKT・準 2D $T_N(H)$） | `run_sse_thermodynamics`, `estimate_quasi2d_neel_temperature`, `estimate_3d_sse_winding_crossing`, `audit_sse_sign_problem`, `continue_sse_dynamical_structure_factor` | 傾斜保存軸 $U(1)_{\hat{\mathbf{n}}}$ 自動回転＋$\mathbb{Z}_2$ 二部ボンド符号 BFS を行い、横 XY 奇閉路フラストレーションを奇閉路証跡付き `SolverRefusalError` で拒否；閉 3 状態トライアド最小バウンス Syljuåsen–Sandvik 有向ループ（固定ループ数可逆更新、C++20 `0-ULP` スレッド不変）、Pollock–Ceperley 2D/3D 巻き数スピン剛性率 $\rho_s(T, H)$、厳密 $(m+1)$ 区間 Dirichlet ワーム横 Kubo $\chi_\perp(\mathbf{q}, T, H) \to$ Yasuda–Scalapino 層間結合 $T_N(H)$、順序統計松原 $\chi^{zz}(\mathbf{q}, i\Omega_m)$＋$f$ 総和則 $\to$ `MaxEnt` $S^{zz}(\mathbf{q}, \omega; T)$ & NMR $1/T_1$。 |
-| ドープ Mott／強相関極限の 1D・2D・多層（二層／三層）`t-J` & `t-t_⊥-J-J_⊥` 超伝導模型（$n_i \le 1$, $d = 3$） | `TJLatticeModel`（`exact_sector_ed`, `run_dmrg`）, `compute_tj_pair_binding`, `run_tj_thermodynamics`, `compute_tj_dynamical_response`, `EffectiveModel.hubbard_to_tj` | $N_e > N_{\mathrm{sites}}$ を `SolverRefusalError` で拒否；`0-ULP` C++20 Combinadic `(D_occ, D_spin)` ED（`4×4` & `4×2×2` 2 正孔 $\dim = 411{,}840$ を `< 1 s`）と Graded-JW $d = 3$ FSA-MPO DMRG（`N <= 64`）、切替可能な $O(t^2/U)$ 3 サイト相関ホッピング（$O((t/U)^2)$ 対 $O(t/U)$ `LimitCertificate`）、4 点 Wick 差し引き $d_{x^2-y^2}$ / $s_\pm$ ペア相関、Eskes–Meinders–Sawatzky `1 - x` / `2x` Mott スペクトル重み総和則。 |
+| ドープ Mott／強相関極限の 1D・2D・多層（二層／三層）`t-J` & `t-t_⊥-J-J_⊥` 超伝導模型（$n_i \le 1$, $d = 3$）・弱結合↔強結合ペアリング比較 | `TJLatticeModel`（`exact_sector_ed`, `run_dmrg`）, `compute_tj_pair_binding`, `run_tj_thermodynamics`, `compute_tj_dynamical_response`, `EffectiveModel.hubbard_to_tj`, `compare_hubbard_and_tj_strong_coupling`, `compare_rpa_with_cluster_ed`, `compare_weak_and_strong_pairing` | $N_e > N_{\mathrm{sites}}$ を `SolverRefusalError` で拒否；`0-ULP` C++20 Combinadic `(D_occ, D_spin)` ED（`4×4` & `4×2×2` 2 正孔 $\dim = 411{,}840$ を `< 1 s`）と Graded-JW $d = 3$ FSA-MPO DMRG（`N <= 64`）、切替可能な $O(t^2/U)$ 3 サイト相関ホッピング（$E_0$・$\Delta_{\mathrm{pair}}$ の $O((t/U)^2)$ 対 $O(t/U)$ `LimitCertificate` と有限 $U$ ペア相関収束）、4 点 Wick 差し引き $d_{x^2-y^2}$ / $s_\pm$ ペア相関、弱結合（`RPA`/`Eliashberg`/`FLEX`）↔ 強結合（`Hubbard`/`t-J`/多軌道 `FTLM`）対称性・応答比較、Eskes–Meinders–Sawatzky `1 - x` / `2x` Mott スペクトル重み総和則。 |
 | 保存スピン $U(1)_{S^z}$・Kitaev フラックス・フェルミオン $(N_\uparrow, N_\downarrow), U(1)_N$・近藤 $(N_c, 2 S^z)$ | `SectorResolvedThermalSolver`（`.solve`, `.solve_fermionic_greens`） | $\lVert [H, P_q] \rVert > 0$ を `SectorConservationError` で拒否；完全対角化 `exact_sector_lehmann`（`is_exact=True`）と有限 Krylov 近似 `sector_ftlm`（`is_exact=False`）を分離。 |
 | ハミルトニアン対称性の自動検出と既約表現ブロック縮約（`SU(2)`, 傾斜軸 `U(1)_n`, 並進, 結合スピン空間点群） | `SymmetryReducedSolver`（`discover_symmetries`, `build_irrep_decomposition`, `verify_symmetry_reduction_against_unreduced`） | `[P_q, U_g] = 0` 軸保存監査・射影因子系監査（巡回部分群への安全フォールバック）・次元総和 $\sum g_b \dim H_b = D_{\mathrm{Hilbert}}$ を毎回検証；単一チャネル Wigner–Eckart 則による $3\times 3$ $S_{\alpha\beta}(\mathbf{q}, \omega; T)$・INS・Moriya $1/T_1$ と $R_{\mathrm{dim}}, R_{\mathrm{time}}$ の分離記録。 |
 | 一般フラストレート小クラスタ（`P <= 20`、スピン 1 `L <= 11`）と $O(D)$ メモリ中規模クラスタ（`P <= 24`、$U(1)_{S^z}$ `N <= 26`） | `run_ftlm_thermodynamics`, `run_tpq_thermodynamics`（`cTPQ`/`mTPQ`）, `run_fermion_tpq_thermodynamics`, `run_tpq_dynamical_correlations` | マルチコア 2-Krylov Kubo `FTLM` と前進接線 Chebyshev `cTPQ` により $[H, \mathcal{M}_\alpha] \neq 0$ での偽の $1/T$ 発散を防止し、同じ乱数ベクトルを使う `mTPQ` Legendre 変換（統計的に独立ではなく、アルゴリズム間の照合）と、実時間 `cTPQ` $S(\omega)$ 対厳密 Lehmann をバッチ標準誤差単位で照合（KMS はサンプリング誤差の範囲でのみ成立）。 |
@@ -106,14 +106,14 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 
 ## 相互検算マップとワンコマンド検証
 
-`equipoise verify` は 21 個の組み込みスイートを実行します。各スイートは、同じハミルトニアンを 2 つ以上の手法で解いて比べるか、1 つの手法を解析解や文献値と比べます。比較の 1 つ 1 つを検算として申告し、次の 5 つを記録します：検算対象のモジュール、比較相手、その参照の種類、実測の不一致、許容値。参照の種類は、解析解・独立実装・文献値・自己整合・同一コード回帰のいずれかです。下の図はこの申告から描いたものです。どのモジュールが何と比べて検算されているか、どのスイートにも含まれないモジュールはどれかが一目で分かります。
+`equipoise verify` は 29 個の組み込みスイートを実行します。各スイートは、同じハミルトニアンを 2 つ以上の手法で解いて比べるか、1 つの手法を解析解や文献値と比べます。比較の 1 つ 1 つを検算として申告し、次の 5 つを記録します：検算対象のモジュール、比較相手、その参照の種類、実測の不一致、許容値。参照の種類は、解析解・独立実装・文献値・自己整合・同一コード回帰のいずれかです。下の図はこの申告から描いたものです。どのモジュールが何と比べて検算されているか、どのスイートにも含まれないモジュールはどれかが一目で分かります。
 
 [![検証マップ：系統別に円周上に並べたモジュールと、申告された検算 1 件ごとの線](./docs/verification_map.ja.svg)](https://northriv.github.io/equipoise/verification_map.html)
 
 *円周上の点が 1 つのモジュールで、系統ごとにまとめてあります。線は検算対象のモジュールと、その比較相手を結びます。比較相手は別のモジュールか、中央の 3 つのアンカー（解析解・文献値・スイート内厳密計算）のどれかです。小さなループは、1 つのモジュール内での比較を表します。線の色が参照の種類を表し、破線は弱い検算です。弱い検算とは、自己整合の検算、許容値が信号の 10 % を超える検算、確率的な結果を誤差棒なしで比べる検算のことです。灰色のモジュールには単体テストしかありません。[インタラクティブ版](https://northriv.github.io/equipoise/verification_map.html)では、モジュール・線・中央のアンカーにカーソルを置くと、その検算の中身（何と何を比べたか、数値、参照、出典の文献と DOI・arXiv へのリンク）がカードに表示されます。クリックするとカードが固定され、リンクをたどれます。*
 
 ```bash
-# 1. 全 21 スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,... 等）。--graph でこの実行の検証マップも描画
+# 1. 全 29 スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,... 等）。--graph でこの実行の検証マップも描画
 PYTHONPATH=src:cpp python3 -m equipoise verify --graph verification_map.html
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
@@ -123,7 +123,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 スイート・172 件の検算（合格 29/29 スイート、弱い検算 16 件）。75 モジュールのうち強い検算の対象 75、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 436 秒（cpp バックエンド、`v0.9.2-24-g1e2d6dd`、2026-12-15）。*
+*29 スイート・176 件の検算（合格 29/29 スイート、弱い検算 16 件）。76 モジュールのうち強い検算の対象 76、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 424 秒（cpp バックエンド、`v0.9.2-31-g5951419-dirty`、2026-12-16）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -141,24 +141,24 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `disorder` | `disorder` ↔ スイート内 ED; `disorder` ↔ 解析解; `disorder` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 2（弱 2） | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
 | `abinitio` | `abinitio`, `downfolding` ↔ 解析解; `abinitio` ↔ 自己整合; `abinitio` ↔ `abinitio` | 解析解 1 · 独立実装 1 · 自己整合 3（弱 3） | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
 | `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 8.9e-03 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
-| `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値 | 解析解 1 · 独立実装 1 · 文献値 1 · 自己整合 2（弱 2） | 4.5e-06 (`pairing_vertex_hermiticity`) | ✅ mixed |
+| `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model`（ED） | 解析解 1 · 独立実装 2（厳密 1） · 文献値 1 · 自己整合 2（弱 2） | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm`（ED）; `tpq` ↔ `thermo_dynamics`（ED）; `mps_dynamics`, `camps` ↔ `mps_dynamics`（ED）; `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 4） | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
 | `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.85 (`pade_l1_over_wrong_model_l1`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`（ED）; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2（厳密 1） | 0.47 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.76 (`square_xy_bkt_stiffness_harada_kawashima_1998`) | ✅ mixed |
-| `tj` | `tj_model` ↔ `tj_model`（ED）; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ 解析解; `multilayer_hubbard` ↔ `lattice_graph`（ED）; `tj_model` ↔ スイート内 ED; `purification` ↔ `tj_model`（ED） | 解析解 1 · 独立実装 5（厳密 5） | 0.17 (`sw_3site_energy_order`) | ✅ declared |
+| `tj` | `tj_model` ↔ `tj_model`（ED）; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ 解析解; `multilayer_hubbard` ↔ `lattice_graph`（ED）; `tj_model` ↔ スイート内 ED; `purification` ↔ `tj_model`（ED）; `tj_model`, `effective_models` ↔ `multilayer_hubbard`（ED） | 解析解 2 · 独立実装 6（厳密 6） | 0.17 (`sw_3site_energy_order`) | ✅ declared |
 | `purification_2d` | `purification` ↔ `ftlm`（ED）; `purification` ↔ `tj_model`（ED）; `purification` ↔ 解析解 | 解析解 1 · 独立実装 4（厳密 4） | 0.71 (`canonical_tj_purification_u_vs_exact_sector`) | ✅ declared |
 | `nambu` | `superconducting_nambu` ↔ `fluctuation_pairing`, `fluctuation_nmr`（自由フェルミオン厳密解）; `superconducting_nambu` ↔ `superconducting_nambu`; `superconducting_nambu` ↔ 解析解; `superconducting_nambu` ↔ スイート内の和（自由フェルミオン厳密解） | 解析解 2 · 独立実装 3（厳密 2） | 0.53 (`nonlinear_eliashberg_universal_bcs_ratio`) | ✅ declared |
 | `filon` | `fluctuation_filon`, `fluctuation_dynamic` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_eliashberg` ↔ 解析解; `fluctuation_eliashberg` ↔ 文献値; `fluctuation_instability`, `fluctuation_eliashberg` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex_gap` ↔ 解析解; `fluctuation_flex_hf` ↔ `fluctuation_pairing`; `fluctuation_nmr` ↔ 解析解; `fluctuation_nmr` ↔ `resonance`; `impurity` ↔ 解析解; `impurity` ↔ `lattice_graph`（ED） | 解析解 4 · 独立実装 5（厳密 3） · 文献値 1 | 0.34 (`fluctuation_nmr_u0_korringa_relation`) | ✅ declared |
 | `cce` | `cce` ↔ スイート内 ED; `p1_bath` ↔ 解析解; `open_system` ↔ 解析解; `pulsed_odmr` ↔ 解析解; `odmr_uncertainty` ↔ `resonance`; `nv_stress`, `spin_stress` ↔ スイート内 ED; `ruby_pair` ↔ 解析解; `single_ion` ↔ 文献値 | 解析解 5 · 独立実装 3（厳密 2） · 文献値 1 | 0.062 (`p1_bath_quartile_vs_kittel_abrahams`) | ✅ declared |
 | `fnv` | `defect_candidates` ↔ 文献値; `charge_neutrality` ↔ 解析解; `charge_environment` ↔ 解析解; `defect_screening` ↔ 解析解; `substitutional_lattice` ↔ 解析解; `excitation_kmc` ↔ `open_system`（全状態和） | 解析解 4 · 独立実装 1（厳密 1） · 文献値 1 | 0.59 (`substitutional_lattice_binomial_single_fraction`) | ✅ declared |
-| `dfpt` | `dfpt` ↔ 解析解; `property_tensors` ↔ 解析解; `elasticity` ↔ 解析解; `distribution_average` ↔ 解析解; `cef_superposition` ↔ 解析解; `fitting` ↔ `resonance`; `fitting` ↔ 文献値; `multiplet_lattice` ↔ スイート内 ED | 解析解 5 · 独立実装 2（厳密 1） · 文献値 1 | 0.02 (`edlen_1966_standard_air_refractive_index`) | ✅ declared |
+| `dfpt` | `dfpt` ↔ 解析解; `property_tensors` ↔ 解析解; `elasticity` ↔ 解析解; `phase_stability` ↔ 解析解; `distribution_average` ↔ 解析解; `cef_superposition` ↔ 解析解; `fitting` ↔ `resonance`; `fitting` ↔ 文献値; `multiplet_lattice` ↔ スイート内 ED | 解析解 6 · 独立実装 2（厳密 1） · 文献値 1 | 0.02 (`edlen_1966_standard_air_refractive_index`) | ✅ declared |
 | `boson` | `boson` ↔ 解析解; `boson` ↔ `impurity`（ED）; `jkgamma` ↔ 解析解; `jkgamma` ↔ `ftlm`（ED）; `statevector` ↔ スイート内 ED; `statevector` ↔ 解析解; `lattice_graph_components` ↔ `lattice_graph`（ED）; `resonance` ↔ 解析解; `frames` ↔ 解析解; `frame_benchmark` ↔ `lab`（ED）; `versor` ↔ 解析解 | 解析解 6 · 独立実装 5（厳密 5） | 0.37 (`resonance_la139_pure_nqr_and_al27_abragam`) | ✅ declared |
 | `cpp` | `fluctuation_dynamic`, `fluctuation_filon` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `tj_model` ↔ `tj_model`（ED）; `sse_qmc` ↔ `ftlm`（ED）; `mps_dynamics`, `cce` ↔ `mps_dynamics` | 独立実装 4（厳密 3） | 0.13 (`sse_qmc_thread_0ulp_and_python_vs_ed`) | ✅ declared |
 <!-- verification-matrix:end -->
 
-表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、検証対象の手法の誤差全体を押さえます（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
+表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、指定した模型・サイズ・パラメータ・観測量について、参照側の近似誤差を含まずに検証対象の手法の差を評価します（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
 
 ## 代表ベンチマーク
 
@@ -193,8 +193,8 @@ python3 cpp/setup.py build_ext --inplace
 import numpy as np
 import equipoise as eq
 
-# 1. 全 21 領域の複数手法・相互検算スイート一括実行と基底状態／有限温度の横断比較
-report = eq.verify_cross_methods("all", raise_on_failure=True)  # 21/21 領域の相互検算
+# 1. 全 29 スイートの複数手法・相互検算一括実行と基底状態／有限温度の横断比較
+report = eq.verify_cross_methods("all", raise_on_failure=True)  # 29/29 スイートの相互検算
 spec = eq.SpinModelSpec(family="jkgamma_j3", l1=3, l2=2, boundary="cylinder", J=0.35, K=1.0, Gamma=0.15, h111=0.20)
 audit = eq.analyze_model(spec)
 cmp_gs = eq.compare_solvers(spec, solvers=["ed", "camps", "mps"], chi_max=20, n_sweeps=6)

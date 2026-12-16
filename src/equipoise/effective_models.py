@@ -1640,3 +1640,237 @@ def project_residual_perturbation(
         observable_ground_errors_2nd=obs_err_2,
         warnings=tuple(warnings),
     )
+
+
+def _richardson_asymptotic_order_from_errors(
+    u_values: Sequence[float],
+    errors: Sequence[float],
+) -> Tuple[float | None, float | None, List[float]]:
+    """
+    Estimates the asymptotic scaling exponent `p` in `err(U) ~ C / U^p` from local log-log slopes
+    with one Richardson extrapolation step.
+    """
+    u_arr = [float(u) for u in u_values]
+    e_arr = [float(e) for e in errors]
+    if len(u_arr) < 2 or any(u <= 0.0 for u in u_arr) or any(e <= 0.0 for e in e_arr):
+        return None, None, []
+    loc: List[float] = []
+    for i in range(len(u_arr) - 1):
+        du = math.log(u_arr[i + 1] / u_arr[i])
+        if abs(du) <= 1.0e-15:
+            continue
+        loc.append(-math.log(e_arr[i + 1] / e_arr[i]) / du)
+    if not loc:
+        return None, None, []
+    if len(loc) == 1:
+        return float(loc[0]), None, loc
+    p_ext = 2.0 * loc[-1] - loc[-2]
+    p_err = abs(loc[-1] - loc[-2])
+    return float(p_ext), float(p_err), loc
+
+
+def compare_hubbard_and_tj_strong_coupling(
+    *,
+    lx: int = 2,
+    ly: int = 2,
+    n_layers: int = 2,
+    bc_x: str = "open",
+    bc_y: str = "open",
+    t: float = 1.0,
+    t_prime: float = 0.0,
+    t_perp: float = 0.8,
+    J_perp_bare: float = 0.4,
+    V_intra: float = 0.0,
+    V_perp: float = 0.0,
+    alpha_nn: float = 1.0,
+    n_holes: int = 2,
+    U_sequence: Sequence[float] = (32.0, 64.0, 128.0, 256.0),
+    include_three_site: bool = True,
+    compute_pair_binding: bool = True,
+) -> Dict[str, Any]:
+    """
+    Quantitative head-to-head comparison of a parent doped Hubbard(-Heisenberg) model against its
+    2nd-order Schrieffer-Wolff `t-J` (+ optional 3-site correlated hopping) model across a finite-`U`
+    sequence `U_sequence`.
+
+    Tracks:
+      1. Ground-state energy per site `E_0 / N` (`O(t^3/U^2)` with 3-site terms vs `O(t^2/U)` without),
+      2. 2-hole pair-binding energy `Delta_pair = E_0(N-2) + E_0(N) - 2 E_0(N-1)` (unitarily invariant
+         eigenvalue combination -> `O(t^3/U^2)` with 3-site terms vs `O(t^2/U)` without),
+      3. Connected superconducting pair correlations (`pair_interband_BA_conn`,
+         `pair_interlayer_nonlocal_nn_mean`, `pair_intralayer_parallel_disjoint_mean`) and spin
+         correlations, documenting the `O(t/U)` bare-operator Schrieffer-Wolff rotation residual
+         `P_0 [i S, O] P_0` alongside monotonic `1/U -> 0` convergence.
+    """
+    from .fermion import FermionicLatticeModel
+    from .multilayer_hubbard import MultilayerHubbardModel
+    from .tj_model import TJLatticeModel, compute_tj_pair_binding
+
+    nx, ny, nl = int(lx), int(ly), int(n_layers)
+    n_sites = nx * ny * nl
+    nh = int(n_holes)
+    if not (0 <= nh <= n_sites):
+        raise ValueError(f"n_holes={nh} must satisfy 0 <= n_holes <= {n_sites}")
+    u_seq = [float(u) for u in U_sequence]
+    if not u_seq or any(u <= 0.0 for u in u_seq):
+        raise ValueError("U_sequence must be non-empty with strictly positive values.")
+
+    def _run_hubbard_ed(uv: float, holes: int) -> Dict[str, Any]:
+        ne = n_sites - holes
+        nu = (ne + (ne & 1)) // 2
+        nd = ne - nu
+        if nl >= 2:
+            mh = MultilayerHubbardModel(
+                lx=nx,
+                ly=ny,
+                n_layers=nl,
+                bc_x=bc_x,
+                bc_y=bc_y,
+                t=float(t),
+                t_prime=float(t_prime),
+                t_perp=float(t_perp),
+                U=uv,
+                J_perp=float(J_perp_bare),
+                V_intra=float(V_intra),
+                V_perp=float(V_perp),
+                n_up=nu,
+                n_down=nd,
+            )
+            return dict(mh.exact_sector_ed(compute_gap=False, use_cpp=True))
+        if ny == 1:
+            fh = FermionicLatticeModel(
+                "hubbard_1d",
+                n_sites=nx,
+                bc=bc_x,
+                t=float(t),
+                t_prime=float(t_prime),
+                U=uv,
+                V=float(V_intra),
+                n_up=nu,
+                n_down=nd,
+            )
+        else:
+            fh = FermionicLatticeModel(
+                "hubbard_2d",
+                n_sites=n_sites,
+                l1=nx,
+                l2=ny,
+                bc_x=bc_x,
+                bc_y=bc_y,
+                t=float(t),
+                t_perp=float(t),
+                t_prime=float(t_prime),
+                U=uv,
+                V=float(V_intra),
+                n_up=nu,
+                n_down=nd,
+            )
+        return dict(fh.exact_sector_ed(compute_gap=False))
+
+    def _make_tj(uv: float, holes: int) -> TJLatticeModel:
+        ne = n_sites - holes
+        nu = (ne + (ne & 1)) // 2
+        nd = ne - nu
+        j_in = 4.0 * (float(t) ** 2) / uv
+        jp_in = 4.0 * (float(t_prime) ** 2) / uv
+        j_perp_tot = float(J_perp_bare) + (4.0 * (float(t_perp) ** 2) / uv if nl >= 2 else 0.0)
+        v_perp_eff = float(V_perp) + (0.25 * float(alpha_nn) * float(J_perp_bare) if nl >= 2 else 0.0)
+        return TJLatticeModel(
+            lx=nx,
+            ly=ny,
+            n_layers=nl,
+            bc_x=bc_x,
+            bc_y=bc_y,
+            t=float(t),
+            t_prime=float(t_prime),
+            t_perp=(float(t_perp) if nl >= 2 else 0.0),
+            J=j_in,
+            J_prime=jp_in,
+            J_perp=j_perp_tot,
+            V_intra=float(V_intra),
+            V_perp=v_perp_eff,
+            alpha_nn=float(alpha_nn),
+            include_three_site=bool(include_three_site),
+            U_parent=uv,
+            n_up=nu,
+            n_down=nd,
+        )
+
+    records: List[Dict[str, Any]] = []
+    for uv in u_seq:
+        rh = _run_hubbard_ed(uv, nh)
+        tj_m = _make_tj(uv, nh)
+        rt = dict(tj_m.exact_sector_ed(compute_gap=False, compute_pairing=(nh >= 2), use_cpp=True))
+        e_hub = float(rh["energy"]) / float(n_sites)
+        e_tj = float(rt["energy_per_site"])
+        rec: Dict[str, Any] = {
+            "U": uv,
+            "energy_per_site_hubbard": e_hub,
+            "energy_per_site_tj": e_tj,
+            "energy_per_site_abs_err": abs(e_hub - e_tj),
+        }
+
+        if compute_pair_binding and nh == 2:
+            e0_h = float(_run_hubbard_ed(uv, 0)["energy"])
+            e1_h = float(_run_hubbard_ed(uv, 1)["energy"])
+            e2_h = float(rh["energy"])
+            pb_hub = e2_h + e0_h - 2.0 * e1_h
+            pb_tj = float(compute_tj_pair_binding(tj_m)["pair_binding_energy"])
+            rec["pair_binding_hubbard"] = pb_hub
+            rec["pair_binding_tj"] = pb_tj
+            rec["pair_binding_abs_err"] = abs(pb_hub - pb_tj)
+
+        if nl >= 2:
+            rec["spin_rung_hubbard"] = float(rh["mean_interlayer_rung_spin_corr"])
+            rec["spin_rung_tj"] = float(rt["mean_interlayer_rung_spin_corr"])
+            rec["spin_rung_abs_err"] = abs(rec["spin_rung_hubbard"] - rec["spin_rung_tj"])
+            rec["spin_inplane_hubbard"] = float(rh["mean_intralayer_nn_spin_corr"])
+            rec["spin_inplane_tj"] = float(rt["mean_intralayer_nn_spin_corr"])
+            rec["spin_inplane_abs_err"] = abs(rec["spin_inplane_hubbard"] - rec["spin_inplane_tj"])
+            if nh >= 2:
+                for key in (
+                    "pair_interband_BA_conn",
+                    "pair_interlayer_nonlocal_nn_mean",
+                    "pair_intralayer_parallel_disjoint_mean",
+                ):
+                    if rh.get(key) is not None and rt.get(key) is not None:
+                        vh, vt = float(rh[key]), float(rt[key])
+                        rec[f"{key}_hubbard"] = vh
+                        rec[f"{key}_tj"] = vt
+                        rec[f"{key}_abs_err"] = abs(vh - vt)
+        records.append(rec)
+
+    e_ord, e_ord_err, e_loc = _richardson_asymptotic_order_from_errors(
+        u_seq, [r["energy_per_site_abs_err"] for r in records]
+    )
+    out: Dict[str, Any] = {
+        "cluster": [nx, ny, nl],
+        "n_holes": nh,
+        "include_three_site": bool(include_three_site),
+        "U_sequence": u_seq,
+        "points": records,
+        "energy_order": e_ord,
+        "energy_order_err": e_ord_err,
+        "energy_local_orders": e_loc,
+        "theoretical_energy_order": 2 if (include_three_site or nh == 0) else 1,
+    }
+    if compute_pair_binding and nh == 2:
+        pb_ord, pb_ord_err, pb_loc = _richardson_asymptotic_order_from_errors(
+            u_seq, [r["pair_binding_abs_err"] for r in records]
+        )
+        out["pair_binding_order"] = pb_ord
+        out["pair_binding_order_err"] = pb_ord_err
+        out["pair_binding_local_orders"] = pb_loc
+        out["theoretical_pair_binding_order"] = 2 if include_three_site else 1
+    if nl >= 2 and nh >= 2 and all("pair_interband_BA_conn_abs_err" in r for r in records):
+        pc_ord, pc_ord_err, pc_loc = _richardson_asymptotic_order_from_errors(
+            u_seq, [r["pair_interband_BA_conn_abs_err"] for r in records]
+        )
+        out["pair_correlation_order"] = pc_ord
+        out["pair_correlation_order_err"] = pc_ord_err
+        out["pair_correlation_local_orders"] = pc_loc
+        out["operator_dressing_note"] = (
+            "Undressed bare pair operators evaluated in the Schrieffer-Wolff basis carry an O(t/U) "
+            "unitary-rotation correction P_0[iS, O]P_0 even when the 3-site Hamiltonian is O((t/U)^2) exact."
+        )
+    return out

@@ -241,6 +241,7 @@ from .fluctuation_pairing import (
     bare_susceptibility,
     classify_pairing_symmetry,
     compare_rpa_with_cluster_ed,
+    compare_weak_and_strong_pairing,
     decompose_gap_sublattice_weights,
     fermi_surface,
     hubbard_kernel,
@@ -510,6 +511,7 @@ from .effective_models import (
     LimitPointAudit,
     PerturbativeResidualResult,
     cluster_perturbation_susceptibility,
+    compare_hubbard_and_tj_strong_coupling,
     project_residual_perturbation,
 )
 from .cross_check import (
@@ -1597,4 +1599,6 @@ __all__ = [
     "decompose_gap_sublattice_weights",
     "decompose_flex_gap_sublattice_weights",
     "select_bulk_gap_eigenmode",
+    "compare_hubbard_and_tj_strong_coupling",
+    "compare_weak_and_strong_pairing",
 ]
