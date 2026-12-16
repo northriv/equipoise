@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -608,6 +608,98 @@ def fermi_surface_gap(sol: FlexGapSolution, fs: FermiSurface, n_freq: int) -> Tu
     return out, lost, fsw
 
 
+def decompose_flex_gap_sublattice_weights(
+    sol: FlexGapSolution,
+    sublattice_groups: Mapping[str, Sequence[int]],
+    n_freq: int | None = None,
+) -> List[Dict[str, Any]]:
+    """
+    Decomposes each orbital-space FLEX gap eigenmode `Delta_{mn}(k, i w_0)` into intra-sublattice,
+    marginal orbital-participation, and inter-sublattice Frobenius-norm weights across named
+    sublattice/block orbital groups.
+    """
+    n_eig = int(sol.eigenvalues.shape[0])
+    n_orb = int(sol.d_inf.shape[-1])
+    nf = (sol.d_dyn.shape[1] // 2) if (n_freq is None and sol.d_dyn is not None) else (0 if n_freq is None else int(n_freq))
+
+    grp_idx: Dict[str, List[int]] = {}
+    for name, orbs in sublattice_groups.items():
+        idx = [int(o) for o in orbs]
+        if any(o < 0 or o >= n_orb for o in idx):
+            raise ValueError(f"sublattice group {name!r} has orbital index out of range [0, {n_orb}).")
+        grp_idx[str(name)] = idx
+    if not grp_idx:
+        raise ValueError("sublattice_groups must be non-empty.")
+
+    out: List[Dict[str, Any]] = []
+    for a in range(n_eig):
+        d = sol.d_inf[a] if sol.d_dyn is None else sol.d_inf[a] + sol.d_dyn[a][nf]
+        d2 = np.abs(d) ** 2
+        tot = float(np.sum(d2))
+        if tot <= 1.0e-300:
+            intra = {name: 0.0 for name in grp_idx}
+            marg = {name: 0.0 for name in grp_idx}
+            inter = 0.0
+            dom = next(iter(grp_idx))
+        else:
+            intra = {}
+            marg = {}
+            for name, idx in grp_idx.items():
+                if not idx:
+                    intra[name] = 0.0
+                    marg[name] = 0.0
+                    continue
+                sub_intra = float(np.sum(d2[..., idx, :][..., :, idx]))
+                sub_row = float(np.sum(d2[..., idx, :]))
+                sub_col = float(np.sum(d2[..., :, idx]))
+                intra[name] = sub_intra / tot
+                marg[name] = 0.5 * (sub_row + sub_col) / tot
+            inter = max(0.0, 1.0 - float(sum(intra.values())))
+            dom = max(marg.items(), key=lambda kv: kv[1])[0]
+        out.append({
+            "mode_index": int(a),
+            "eigenvalue": float(sol.eigenvalues[a]),
+            "frequency_parity": float(sol.frequency_parity[a]),
+            "intra_weights": intra,
+            "marginal_weights": marg,
+            "inter_sublattice_weight": float(inter),
+            "dominant_sublattice": dom,
+        })
+    return out
+
+
+def select_bulk_gap_eigenmode(
+    sol: FlexGapSolution,
+    sublattice_groups: Mapping[str, Sequence[int]],
+    bulk_group: str,
+    *,
+    min_bulk_weight: float = 0.5,
+    min_frequency_parity: float = 0.5,
+    n_freq: int | None = None,
+) -> Dict[str, Any] | None:
+    """
+    Selects the highest-eigenvalue even-frequency FLEX gap eigenmode whose marginal weight on
+    `bulk_group` is at least `min_bulk_weight`, separating bulk superconducting modes from
+    localized spacer/edge/impurity sublattice modes in multi-block heterostructures.
+    """
+    if str(bulk_group) not in {str(k) for k in sublattice_groups}:
+        raise ValueError(f"bulk_group={bulk_group!r} not found in sublattice_groups={list(sublattice_groups)!r}.")
+    decomp = decompose_flex_gap_sublattice_weights(sol, sublattice_groups, n_freq=n_freq)
+    candidates = [
+        d for d in decomp
+        if d["frequency_parity"] >= float(min_frequency_parity)
+        and d["marginal_weights"][str(bulk_group)] >= float(min_bulk_weight)
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda d: d["eigenvalue"])
+    return {
+        **best,
+        "bulk_group": str(bulk_group),
+        "bulk_weight": float(best["marginal_weights"][str(bulk_group)]),
+    }
+
+
 def run_flex_gap(
     res: FlexResult,
     *,
@@ -623,6 +715,8 @@ def run_flex_gap(
     initial_gap_kT: float | None = None,
     warm_start_noise: float = 0.03,
     fs_weight_min: float = 1.0e-3,
+    sublattice_groups: Mapping[str, Sequence[int]] | None = None,
+    bulk_group: str | None = None,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -699,5 +793,13 @@ def run_flex_gap(
                 })
             entry["classification"] = labels
             entry["leading_fermi_surface_even"] = next((c for c in labels if c["irrep"] != "no_fermi_surface_gap" and c["frequency_parity"] > 0.5), None)
+        if sublattice_groups is not None:
+            entry["sublattice_weights"] = decompose_flex_gap_sublattice_weights(
+                sol, sublattice_groups, n_freq=res.state.grid.n_freq
+            )
+            if bulk_group is not None:
+                entry["leading_bulk_even"] = select_bulk_gap_eigenmode(
+                    sol, sublattice_groups, bulk_group, n_freq=res.state.grid.n_freq
+                )
         out["solutions"][mode] = entry
     return out

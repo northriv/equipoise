@@ -61,11 +61,15 @@ from .thermo_dynamics import (
     run_finite_t_spin_dynamics,
 )
 from .tpq import (
+    FermionFTLMResult,
     FermionTPQResult,
     TPQResult,
+    TwistAveragedThermodynamicsResult,
+    run_fermion_ftlm_thermodynamics,
     run_fermion_tpq_thermodynamics,
     run_tpq_dynamical_correlations,
     run_tpq_thermodynamics,
+    run_twist_averaged_fermion_thermodynamics,
 )
 from .frame_benchmark import (
     FrameBenchmark,
@@ -149,9 +153,11 @@ from .fluctuation_flex import (
 )
 from .fluctuation_flex_gap import (
     FlexGapSolution,
+    decompose_flex_gap_sublattice_weights,
     interpolate_flex_gap_matsubara,
     noninteracting_reference,
     run_flex_gap,
+    select_bulk_gap_eigenmode,
     solve_flex_gap,
 )
 from .fluctuation_flex_hf import (
@@ -235,6 +241,7 @@ from .fluctuation_pairing import (
     bare_susceptibility,
     classify_pairing_symmetry,
     compare_rpa_with_cluster_ed,
+    decompose_gap_sublattice_weights,
     fermi_surface,
     hubbard_kernel,
     kanamori_kernel,
@@ -253,6 +260,7 @@ from .fluctuation_pairing import (
     solve_linearized_gap,
     stoner_temperature_scan,
     with_intersite_terms,
+    with_site_density_terms,
 )
 from .jkgamma import (
     CRYST_TO_CUBIC_MATRIX,
@@ -848,6 +856,21 @@ from .versor import (
     FiniteUnitaryMeshM13,
     Versor,
     VersorGroupM13,
+)
+from .phase_stability import (
+    EV_PER_GPA_ANGSTROM3,
+    ConvexHullStabilityReport,
+    PhaseHullPoint,
+    PhaseThermodynamicEntry,
+    PressureHullScanResult,
+    PressureTransitionPoint,
+    birch_murnaghan_energy_and_pressure,
+    compute_convex_hull_stability,
+    fit_birch_murnaghan_eos,
+    fit_birch_murnaghan_from_pressure_points,
+    phase_entry_from_qe_pw_output,
+    scan_convex_hull_pressure,
+    solve_birch_murnaghan_volume,
 )
 
 __version__ = "0.9.2"
@@ -1553,4 +1576,25 @@ __all__ = [
     "compute_tj_pair_binding",
     "run_tj_thermodynamics",
     "compute_tj_dynamical_response",
+    "EV_PER_GPA_ANGSTROM3",
+    "PhaseThermodynamicEntry",
+    "PhaseHullPoint",
+    "ConvexHullStabilityReport",
+    "PressureTransitionPoint",
+    "PressureHullScanResult",
+    "birch_murnaghan_energy_and_pressure",
+    "solve_birch_murnaghan_volume",
+    "fit_birch_murnaghan_from_pressure_points",
+    "fit_birch_murnaghan_eos",
+    "compute_convex_hull_stability",
+    "scan_convex_hull_pressure",
+    "phase_entry_from_qe_pw_output",
+    "FermionFTLMResult",
+    "TwistAveragedThermodynamicsResult",
+    "run_fermion_ftlm_thermodynamics",
+    "run_twist_averaged_fermion_thermodynamics",
+    "with_site_density_terms",
+    "decompose_gap_sublattice_weights",
+    "decompose_flex_gap_sublattice_weights",
+    "select_bulk_gap_eigenmode",
 ]

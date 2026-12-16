@@ -3486,6 +3486,7 @@ def run_tj_thermodynamics(
     energy_scale_meV: float = 1.0,
     g_z: float = 2.0,
     n_samples: int = 8,
+    n_deflate: int = 4,
     seed: int = 42,
     chi_max: int = 32,
     ancilla_gauge: str = "auto",
@@ -3757,13 +3758,16 @@ def run_tj_thermodynamics(
     if m_norm != "ctpq":
         raise ValueError(f"Unknown method {method!r}; expected 'auto', 'exact_gibbs', 'ctpq', or 'purification'.")
 
-    # Bessel-Chebyshev multi-sector `cTPQ` (`O(D)` memory, with Leave-One-Out Jackknife 1-sigma errors)
+    # Bessel-Chebyshev multi-sector `cTPQ` (`O(D)` memory, with optional low-eigenstate deflation
+    # and Leave-One-Out Jackknife 1-sigma errors)
     nr = max(2, int(n_samples))
+    n_def_req = max(0, int(n_deflate))
     rng = np.random.default_rng(int(seed))
-    # Accumulate unnormalized log-shifted weights per sample `r in 0..nr-1` and temperature `ti in 0..nt-1`
+    # Track per-(sample, temp) and per-temp exact-deflated maximum log-weights for log-sum-exp stabilization
     log_z_samp = np.full((nr, nt), -np.inf, dtype=np.float64)
-    # Store per-(sample, temp) weighted moments using log-sum-exp stabilization across sectors
+    log_z_exact = np.full(nt, -np.inf, dtype=np.float64)
     sec_records: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    exact_records: List[Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     in_bonds = base.intralayer_nn_bonds()
     v_rungs = base.interlayer_vertical_rungs()
@@ -3831,6 +3835,101 @@ def run_tj_thermodynamics(
         c_mid = 0.5 * (l_lo + l_hi)
         hw = max(0.5, 0.5 * (l_hi - l_lo))
 
+        # Optional low-eigenstate deflation per sector (exact low-T Boltzmann weights + orthogonal-complement cTPQ)
+        v_def: np.ndarray | None = None
+        e_def = np.zeros(0, dtype=np.float64)
+        k_def = min(n_def_req, ds)
+        if k_def > 0:
+            if ds <= max(32, 2 * k_def):
+                eye_s = np.eye(ds, dtype=np.float64)
+                h_s = np.column_stack([_mv_mev(eye_s[:, j]) for j in range(ds)])
+                h_s = 0.5 * (h_s + h_s.T)
+                ew_s, ev_s = np.linalg.eigh(h_s)
+                e_def = ew_s
+                v_def = ev_s
+            else:
+                m_lan = min(ds, max(36, 6 * k_def))
+                q_mat = np.zeros((ds, m_lan), dtype=np.float64)
+                alpha_l = np.zeros(m_lan, dtype=np.float64)
+                beta_l = np.zeros(max(0, m_lan - 1), dtype=np.float64)
+                v0 = rng.standard_normal(ds)
+                v0 /= max(1.0e-30, float(np.linalg.norm(v0)))
+                q_mat[:, 0] = v0
+                m_eff = 0
+                for j_l in range(m_lan):
+                    w_l = _mv_mev(q_mat[:, j_l])
+                    if j_l > 0:
+                        w_l = w_l - beta_l[j_l - 1] * q_mat[:, j_l - 1]
+                    al_j = float(np.dot(q_mat[:, j_l], w_l))
+                    alpha_l[j_l] = al_j
+                    w_l = w_l - al_j * q_mat[:, j_l]
+                    # Full reorthogonalization (two passes for numerical stability)
+                    if j_l > 0:
+                        proj = q_mat[:, : j_l + 1].T @ w_l
+                        w_l = w_l - q_mat[:, : j_l + 1] @ proj
+                        proj2 = q_mat[:, : j_l + 1].T @ w_l
+                        w_l = w_l - q_mat[:, : j_l + 1] @ proj2
+                    m_eff = j_l + 1
+                    if j_l + 1 < m_lan:
+                        bn = float(np.linalg.norm(w_l))
+                        if bn <= 1.0e-12 * max(1.0, hw):
+                            break
+                        beta_l[j_l] = bn
+                        q_mat[:, j_l + 1] = w_l / bn
+                if m_eff > 0:
+                    t_mat = np.diag(alpha_l[:m_eff])
+                    if m_eff > 1:
+                        off = beta_l[: m_eff - 1]
+                        t_mat += np.diag(off, 1) + np.diag(off, -1)
+                    ew_t, ev_t = np.linalg.eigh(t_mat)
+                    kept_v: List[np.ndarray] = []
+                    for j_k in range(min(k_def, m_eff)):
+                        vj = q_mat[:, :m_eff] @ ev_t[:, j_k]
+                        nrm_v = float(np.linalg.norm(vj))
+                        if nrm_v <= 1.0e-15:
+                            continue
+                        vj /= nrm_v
+                        res = float(np.linalg.norm(_mv_mev(vj) - ew_t[j_k] * vj))
+                        if res <= 1.0e-5 * max(1.0, hw):
+                            kept_v.append(vj)
+                    if kept_v:
+                        v_raw = np.column_stack(kept_v)
+                        v_def, _ = np.linalg.qr(v_raw, mode="reduced")
+                        hv_def = np.column_stack([_mv_mev(v_def[:, j]) for j in range(v_def.shape[1])])
+                        h_sub = 0.5 * (v_def.T @ hv_def + (v_def.T @ hv_def).T)
+                        e_def, u_sub = np.linalg.eigh(h_sub)
+                        v_def = v_def @ u_sub
+
+        k_keep = int(e_def.size)
+        if k_keep > 0 and v_def is not None:
+            gu_d = np.zeros((k_keep, ns, ns), dtype=np.float64)
+            gd_d = np.zeros((k_keep, ns, ns), dtype=np.float64)
+            pr_d = np.zeros(k_keep, dtype=np.float64)
+            pe_d = np.zeros(k_keep, dtype=np.float64)
+            ru_d = np.zeros(k_keep, dtype=np.float64)
+            for m_i in range(k_keep):
+                ob_m = base._evaluate_wavefunction_observables_py(
+                    ops_s, v_def[:, m_i], compute_pairing=bool(par_pairs or perp_pairs or rung_pairs)
+                )
+                gu_d[m_i] = np.asarray(ob_m["one_rdm_up"], dtype=np.float64)
+                gd_d[m_i] = np.asarray(ob_m["one_rdm_dn"], dtype=np.float64)
+                if par_pairs or perp_pairs:
+                    ibr = np.asarray(ob_m["pair_intralayer_bond_matrix_raw"], dtype=np.float64)
+                    if par_pairs:
+                        pr_d[m_i] = float(np.mean([ibr[a, b] for a, b in par_pairs]))
+                    if perp_pairs:
+                        pe_d[m_i] = float(np.mean([ibr[a, b] for a, b in perp_pairs]))
+                if rung_pairs:
+                    vrr = np.asarray(ob_m["pair_interlayer_rung_matrix_raw"], dtype=np.float64)
+                    ru_d[m_i] = float(np.mean([vrr[a, b] for a, b in rung_pairs]))
+            exact_records.append((szt, e_def, gu_d, gd_d, pr_d, pe_d, ru_d))
+            e_min_d = float(np.min(e_def))
+            log_z_exact = np.maximum(log_z_exact, -betas * e_min_d)
+
+        dim_rem = ds - k_keep
+        if dim_rem <= 0:
+            continue
+
         logw_rt = np.zeros((nr, nt), dtype=np.float64)
         e1_rt = np.zeros((nr, nt), dtype=np.float64)
         e2_rt = np.zeros((nr, nt), dtype=np.float64)
@@ -3842,31 +3941,39 @@ def run_tj_thermodynamics(
 
         for r_i in range(nr):
             psi = rng.standard_normal(ds)
+            if v_def is not None:
+                psi = psi - v_def @ (v_def.T @ psi)
             psi /= max(1.0e-30, float(np.linalg.norm(psi)))
-            # Recall <0|0> = 1 implies Tr(e^{-beta H}) ~ D * <0|e^{-beta H}|0>!
-            log_norm_acc = 0.5 * math.log(float(ds))
+            # Recall <0|0> = 1 in the orthogonal complement implies Tr_rem(e^{-beta H}) ~ dim_rem * <0|e^{-beta H}|0>
+            log_norm_acc = 0.5 * math.log(float(dim_rem))
             b_prev = 0.0
             for step_i, idx_orig in enumerate(order_asc):
                 bt_cur = float(betas_asc[step_i])
                 d_bt = bt_cur - b_prev
                 b_prev = bt_cur
                 if d_bt > 1.0e-15:
-                    alpha = 0.5 * d_bt * hw
-                    coeffs = _scaled_bessel_i_series_py(alpha)
-                    # Propagate exp(-0.5 * d_bt * H) = exp(-0.5*d_bt*(c_mid - hw)) * sum_k (-1)^k (2 - delta_{k0}) tilde_I_k(alpha) T_k((H - c_mid)/hw)
-                    t_km2 = psi
-                    out_p = coeffs[0] * t_km2
-                    if len(coeffs) > 1:
-                        t_km1 = (_mv_mev(t_km2) - c_mid * t_km2) / hw
-                        out_p = out_p - (2.0 * coeffs[1]) * t_km1
-                        for k_c in range(2, len(coeffs)):
-                            t_k = (2.0 / hw) * (_mv_mev(t_km1) - c_mid * t_km1) - t_km2
-                            sgn_k = -1.0 if (k_c & 1) else 1.0
-                            out_p = out_p + (2.0 * sgn_k * coeffs[k_c]) * t_k
-                            t_km2, t_km1 = t_km1, t_k
-                    nrm_p = max(1.0e-300, float(np.linalg.norm(out_p)))
-                    psi = out_p / nrm_p
-                    log_norm_acc += -0.5 * d_bt * (c_mid - hw) + math.log(nrm_p)
+                    # Substep Chebyshev propagation so alpha_sub = 0.5 * d_sub * hw <= 2.5 (prevents low-T overflow)
+                    alpha_tot = 0.5 * d_bt * hw
+                    n_sub = max(1, int(math.ceil(alpha_tot / 2.5)))
+                    d_sub = d_bt / float(n_sub)
+                    alpha_sub = 0.5 * d_sub * hw
+                    coeffs = _scaled_bessel_i_series_py(alpha_sub)
+                    for _ in range(n_sub):
+                        t_km2 = psi
+                        out_p = coeffs[0] * t_km2
+                        if len(coeffs) > 1:
+                            t_km1 = (_mv_mev(t_km2) - c_mid * t_km2) / hw
+                            out_p = out_p - (2.0 * coeffs[1]) * t_km1
+                            for k_c in range(2, len(coeffs)):
+                                t_k = (2.0 / hw) * (_mv_mev(t_km1) - c_mid * t_km1) - t_km2
+                                sgn_k = -1.0 if (k_c & 1) else 1.0
+                                out_p = out_p + (2.0 * sgn_k * coeffs[k_c]) * t_k
+                                t_km2, t_km1 = t_km1, t_k
+                        if v_def is not None:
+                            out_p = out_p - v_def @ (v_def.T @ out_p)
+                        nrm_p = max(1.0e-300, float(np.linalg.norm(out_p)))
+                        psi = out_p / nrm_p
+                        log_norm_acc += -0.5 * d_sub * (c_mid - hw) + math.log(nrm_p)
 
                 h_psi = _mv_mev(psi)
                 logw_rt[r_i, idx_orig] = 2.0 * log_norm_acc
@@ -3890,7 +3997,7 @@ def run_tj_thermodynamics(
         log_z_samp = np.maximum(log_z_samp, logw_rt)
         sec_records.append((szt, logw_rt, e1_rt, e2_rt, gu_rt, gd_rt, pr_rt, pe_rt, ru_rt))
 
-    # Leave-One-Out Jackknife across `nr` cTPQ realizations
+    # Leave-One-Out Jackknife across `nr` cTPQ realizations (combining exact deflated eigenstates + stochastic complement)
     def _eval_subset(mask_r: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         u_v = np.zeros(nt, dtype=np.float64)
         cv_v = np.zeros(nt, dtype=np.float64)
@@ -3898,9 +4005,12 @@ def run_tj_thermodynamics(
         pp_v = np.zeros(nt, dtype=np.float64)
         pe_v = np.zeros(nt, dtype=np.float64)
         pr_v = np.zeros(nt, dtype=np.float64)
+        nr_sub = max(1, int(np.sum(mask_r)))
         for ti in range(nt):
             bt = float(betas[ti])
-            lmax = float(np.max(log_z_samp[mask_r, ti]))
+            lmax_s = float(np.max(log_z_samp[mask_r, ti])) if sec_records else -np.inf
+            lmax_e = float(log_z_exact[ti]) if exact_records else -np.inf
+            lmax = max(lmax_s, lmax_e)
             z_s = 0.0
             e1_s = 0.0
             e2_s = 0.0
@@ -3911,8 +4021,21 @@ def run_tj_thermodynamics(
             par_s = 0.0
             perp_s = 0.0
             rung_s = 0.0
+            for szt, e_d, gu_d, gd_d, pr_d, pe_d, ru_d in exact_records:
+                w_d = np.exp(-bt * e_d - lmax)
+                ws = float(np.sum(w_d))
+                z_s += ws
+                e1_s += float(np.dot(w_d, e_d))
+                e2_s += float(np.dot(w_d, e_d * e_d))
+                sz1_s += ws * szt
+                sz2_s += ws * (szt * szt)
+                gu_s += np.tensordot(w_d, gu_d, axes=([0], [0]))
+                gd_s += np.tensordot(w_d, gd_d, axes=([0], [0]))
+                par_s += float(np.dot(w_d, pr_d))
+                perp_s += float(np.dot(w_d, pe_d))
+                rung_s += float(np.dot(w_d, ru_d))
             for szt, lw, e1, e2, gu, gd, pr, pe, ru in sec_records:
-                w_r = np.exp(lw[mask_r, ti] - lmax)
+                w_r = np.exp(lw[mask_r, ti] - lmax) / float(nr_sub)
                 ws = float(np.sum(w_r))
                 z_s += ws
                 e1_s += float(np.dot(w_r, e1[mask_r, ti]))

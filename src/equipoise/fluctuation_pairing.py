@@ -680,6 +680,44 @@ def with_intersite_terms(
     )
 
 
+def with_site_density_terms(
+    kernel: InteractionKernel,
+    orbital_site_indices: Sequence[int],
+    site_density_bonds: Sequence[Tuple[int, int, Tuple[int, int], float]],
+) -> InteractionKernel:
+    """
+    Expands site-level inter-site density-density repulsion `V_ij n_site_i(r) n_site_j(r + R)`
+    (with `n_site_i = sum_{a in site i} n_a`) into orbital-pair density bonds and delegates to
+    `with_intersite_terms(...)`, keeping RPA/FLEX `U^c(q)` and real-space `FermionGraphModel`
+    cluster bonds identically synchronized.
+    """
+    site_ids = [int(s) for s in orbital_site_indices]
+    site_to_orbs: Dict[int, List[int]] = {}
+    for orb_idx, s_id in enumerate(site_ids):
+        site_to_orbs.setdefault(s_id, []).append(orb_idx)
+
+    orb_density_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
+    for su, sv, r_vec, v_val in site_density_bonds:
+        su_i, sv_i = int(su), int(sv)
+        r_tup = (int(r_vec[0]), int(r_vec[1]))
+        if su_i not in site_to_orbs:
+            raise ValueError(f"site_u={su_i} not present in orbital_site_indices={site_ids!r}.")
+        if sv_i not in site_to_orbs:
+            raise ValueError(f"site_v={sv_i} not present in orbital_site_indices={site_ids!r}.")
+        if su_i == sv_i and r_tup == (0, 0):
+            raise ValueError(
+                "site_density_bonds with site_u == site_v requires nonzero displacement R != (0, 0)."
+            )
+        vv = float(v_val)
+        if abs(vv) <= 1.0e-15:
+            continue
+        for oa in site_to_orbs[su_i]:
+            for ob in site_to_orbs[sv_i]:
+                orb_density_bonds.append((oa, ob, r_tup, vv))
+
+    return with_intersite_terms(kernel, density_bonds=orb_density_bonds)
+
+
 # =============================================================================
 # 3. Static bare susceptibility X0(q) (S2)
 # =============================================================================
@@ -1713,6 +1751,43 @@ def real_space_pair_amplitudes(
     for r in r_list:
         ph = np.exp(2.0j * math.pi * (fs.k @ np.asarray(r, dtype=np.float64)))
         out[(int(r[0]), int(r[1]))] = np.einsum("i,iab->ab", ph, base)
+    return out
+
+
+def decompose_gap_sublattice_weights(
+    fs: FermiSurface,
+    gaps: np.ndarray,
+    sublattice_groups: Mapping[str, Sequence[int]],
+) -> List[Dict[str, float]]:
+    """
+    Projects Fermi-surface gap eigenmodes onto named orbital sublattices/blocks
+    (e.g. `{"spacer": [0, 1], "bulk": [2, 3, 4, 5]}`).
+
+    For each eigenmode `a`, returns `{group_name: W_g(a)}` where
+        `W_g(a) = (sum_i w_i |g_i(a)|^2 sum_{m in g} |u_m(k_i)|^2) / (sum_i w_i |g_i(a)|^2)`.
+    When `sublattice_groups` partitions all orbitals `0 .. n_orb - 1`, `sum_g W_g(a) == 1`.
+    """
+    g_arr = np.asarray(gaps, dtype=np.complex128)
+    if g_arr.ndim == 1:
+        g_arr = g_arr[:, None]
+    if g_arr.shape[0] != fs.size:
+        raise ValueError(f"gaps first dimension {g_arr.shape[0]} must match fs.size={fs.size}.")
+    n_orb = int(fs.evec.shape[1])
+    group_proj: Dict[str, np.ndarray] = {}
+    for name, orbs in sublattice_groups.items():
+        idx = [int(o) for o in orbs]
+        if any(o < 0 or o >= n_orb for o in idx):
+            raise ValueError(f"sublattice group {name!r} has orbital index out of range [0, {n_orb}).")
+        group_proj[str(name)] = np.sum(np.abs(fs.evec[:, idx]) ** 2, axis=1) if idx else np.zeros(fs.size, dtype=np.float64)
+
+    out: List[Dict[str, float]] = []
+    for a in range(g_arr.shape[1]):
+        wg2 = fs.weight * (np.abs(g_arr[:, a]) ** 2)
+        denom = float(np.sum(wg2))
+        if denom <= 1.0e-300:
+            out.append({name: 0.0 for name in group_proj})
+        else:
+            out.append({name: float(np.sum(wg2 * proj) / denom) for name, proj in group_proj.items()})
     return out
 
 

@@ -1341,6 +1341,8 @@ class FermionGraphModel:
         n_elec: int | None = None,
         site_positions: np.ndarray | Sequence[Sequence[float]] | None = None,
         orbital_labels: Sequence[str] | None = None,
+        orbital_site_indices: Sequence[int] | None = None,
+        orbitals_per_site: int | None = None,
         optimize_1d_ordering: bool = False,
         label: str = "custom_fermion_lattice",
     ) -> None:
@@ -1380,6 +1382,28 @@ class FermionGraphModel:
             if orbital_labels is None
             else [str(x) for x in orbital_labels]
         )
+
+        if orbital_site_indices is not None:
+            orb_site_idx = np.asarray(orbital_site_indices, dtype=np.int64).reshape(n_orb).copy()
+            n_phys_sites = int(len(np.unique(orb_site_idx)))
+            if orbitals_per_site is not None:
+                ops_val = int(orbitals_per_site)
+                if ops_val < 1:
+                    raise ValueError(f"orbitals_per_site must be >= 1, got {ops_val}")
+            else:
+                ops_val = max(1, int(round(float(n_orb) / float(max(1, n_phys_sites)))))
+        elif orbitals_per_site is not None:
+            ops_val = int(orbitals_per_site)
+            if ops_val < 1 or (n_orb % ops_val) != 0:
+                raise ValueError(
+                    f"orbitals_per_site={ops_val} must be >= 1 and divide n_orbitals={n_orb}."
+                )
+            orb_site_idx = np.arange(n_orb, dtype=np.int64) // ops_val
+            n_phys_sites = n_orb // ops_val
+        else:
+            orb_site_idx = np.arange(n_orb, dtype=np.int64)
+            n_phys_sites = n_orb
+            ops_val = 1
 
         # Normalize hoppings `(u < v, t_up, t_dn)` where `H_hop = -t * c_u^dag c_v - conj(t) * c_v^dag c_u`
         def _parse_hop_amp(val: Any) -> float | complex:
@@ -1457,6 +1481,7 @@ class FermionGraphModel:
                 eps_vec = eps_vec[mps_to_orig]
                 pos = pos[mps_to_orig]
                 orb_lbl = [orb_lbl[int(i)] for i in mps_to_orig]
+                orb_site_idx = orb_site_idx[mps_to_orig]
                 new_hops: Dict[Tuple[int, int], Tuple[float | complex, float | complex]] = {}
                 for (u, v), (tu_v, td_v) in hop_acc.items():
                     un, vn = int(orig_to_mps[u]), int(orig_to_mps[v])
@@ -1500,6 +1525,10 @@ class FermionGraphModel:
         self.onsite_potentials = eps_vec
         self.site_positions = pos
         self.orbital_labels = orb_lbl
+        self.orbital_site_indices: np.ndarray = orb_site_idx
+        self.n_physical_sites: int = int(n_phys_sites)
+        self.orbitals_per_site: int = int(ops_val)
+        self.twist_phases: Tuple[float, ...] = ()
         self.hop_bonds: List[Tuple[int, int, float | complex, float | complex]] = [
             (u, v, tu, td)
             for (u, v), (tu, td) in sorted(hop_acc.items())
@@ -2476,6 +2505,7 @@ class FermionGraphModel:
         *,
         shape: Sequence[int] = (2, 2),
         bc: Sequence[str] | str = "periodic",
+        twist_phases: Sequence[float] | None = None,
         hubbard_u: float | Sequence[float] | None = None,
         density: float | None = None,
         n_up: int | None = None,
@@ -2511,6 +2541,19 @@ class FermionGraphModel:
                 for ax in range(3)
             )
 
+        if twist_phases is None:
+            phi3 = (0.0, 0.0, 0.0)
+        else:
+            tp_seq = [float(x) for x in twist_phases]
+            if len(tp_seq) != dim_in:
+                raise ValueError(f"twist_phases {twist_phases!r} must match len(shape) == {dim_in}")
+            phi3 = tuple(tp_seq[ax] if ax < dim_in else 0.0 for ax in range(3))
+            for ax in range(dim_in):
+                if abs(phi3[ax]) > 1.0e-15 and bc3[ax] != "periodic":
+                    raise ValueError(
+                        f"twist_phases[{ax}]={phi3[ax]:g} requires periodic boundary conditions along axis {ax}."
+                    )
+
         r_vecs = np.asarray(wtb.r_vectors, dtype=np.int64).reshape(-1, 3)
         h_r = np.asarray(wtb.h_r_meV, dtype=np.complex128) / np.asarray(wtb.ndegen, dtype=np.float64)[:, None, None]
         scale_h = max(float(np.max(np.abs(h_r))), 1.0e-300)
@@ -2536,28 +2579,41 @@ class FermionGraphModel:
         m_orb = int(wtb.num_wann)
         n_orb = n_cells * m_orb
 
-        def _shift_cell(c_tup: Tuple[int, int, int], dr: Sequence[int]) -> int | None:
+        def _shift_cell_with_wrap(
+            c_tup: Tuple[int, int, int], dr: Sequence[int]
+        ) -> Tuple[int, Tuple[int, int, int]] | None:
             tgt: List[int] = []
+            wraps: List[int] = []
             for ax in range(3):
                 d_ax = int(dr[ax]) if ax < len(dr) else 0
                 nr = c_tup[ax] + d_ax
                 if nr < 0 or nr >= shp3[ax]:
                     if bc3[ax] != "periodic":
                         return None
-                    nr %= shp3[ax]
+                    w_ax = nr // shp3[ax]
+                    nr = nr - w_ax * shp3[ax]
+                else:
+                    w_ax = 0
                 tgt.append(nr)
-            return cell_map[(tgt[0], tgt[1], tgt[2])]
+                wraps.append(w_ax)
+            return cell_map[(tgt[0], tgt[1], tgt[2])], (wraps[0], wraps[1], wraps[2])
 
-        # Assemble exact Hermitian 1-body cluster matrix H_1 (accumulating periodic multi-edges cleanly)
+        def _shift_cell(c_tup: Tuple[int, int, int], dr: Sequence[int]) -> int | None:
+            res = _shift_cell_with_wrap(c_tup, dr)
+            return None if res is None else res[0]
+
+        # Assemble exact Hermitian 1-body cluster matrix H_1 (accumulating periodic multi-edges and Bloch twist phases)
         e_shift = float(getattr(wtb, "fermi_energy_meV", 0.0)) if shift_fermi else 0.0
         h1 = np.zeros((n_orb, n_orb), dtype=np.complex128)
         for c_idx, c_tup in enumerate(cells):
             for r_i in range(r_vecs.shape[0]):
                 rv = r_vecs[r_i]
-                t_cell = _shift_cell(c_tup, (int(rv[0]), int(rv[1]), int(rv[2])))
-                if t_cell is None:
+                shifted = _shift_cell_with_wrap(c_tup, (int(rv[0]), int(rv[1]), int(rv[2])))
+                if shifted is None:
                     continue
-                blk = h_r[r_i]
+                t_cell, (w0, w1, w2) = shifted
+                phase_arg = w0 * phi3[0] + w1 * phi3[1] + w2 * phi3[2]
+                blk = h_r[r_i] if abs(phase_arg) <= 1.0e-15 else (h_r[r_i] * np.exp(1j * phase_arg))
                 u0, v0 = c_idx * m_orb, t_cell * m_orb
                 h1[u0 : u0 + m_orb, v0 : v0 + m_orb] += blk
         h1 = 0.5 * (h1 + h1.conj().T)
@@ -2747,14 +2803,20 @@ class FermionGraphModel:
         pos_list: List[List[float]] = []
         lbl_list: List[str] = []
         base_lbls = [str(s) for s in wtb.orbital_labels]
-        for c_tup in cells:
+        base_site_ids = [int(s) for s in getattr(wtb, "orbital_site_indices", range(m_orb))]
+        uniq_base_sites = sorted(set(base_site_ids))
+        base_site_remap = {s: i for i, s in enumerate(uniq_base_sites)}
+        n_phys_per_cell = len(uniq_base_sites)
+        cluster_site_indices: List[int] = []
+        for c_idx, c_tup in enumerate(cells):
             c_tag = "x".join(str(c_tup[ax]) for ax in range(dim_in))
             for a in range(m_orb):
                 coord = [float(c_tup[ax]) + 0.08 * float(a) for ax in range(max(2, dim_in))]
                 pos_list.append(coord)
                 lbl_list.append(f"c{c_tag}_{base_lbls[a]}")
+                cluster_site_indices.append(c_idx * n_phys_per_cell + base_site_remap[base_site_ids[a]])
 
-        return cls(
+        out_model = cls(
             n_orb,
             hops_list,
             spinful=True,
@@ -2769,9 +2831,12 @@ class FermionGraphModel:
             n_elec=n_elec,
             site_positions=np.asarray(pos_list, dtype=np.float64),
             orbital_labels=lbl_list,
+            orbital_site_indices=cluster_site_indices,
             optimize_1d_ordering=optimize_1d_ordering,
             label=(f"wannier_cluster_{'x'.join(str(x) for x in shp_raw)}" if label is None else str(label)),
         )
+        out_model.twist_phases = tuple(phi3[:dim_in])
+        return out_model
 
     # ------------------------------------------------------------------
     # Serialization to SpinModelSpec & Crystal Presets

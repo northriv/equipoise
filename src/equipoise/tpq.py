@@ -1253,6 +1253,11 @@ class FermionTPQResult:
     mtpq_canonical_u_per_orbital_meV: np.ndarray | None = None
     mtpq_canonical_cv_J_mol_K: np.ndarray | None = None
     mtpq_canonical_s_J_mol_K: np.ndarray | None = None
+    orbitals_per_site: int = 1
+    n_physical_sites: int = 0
+    specific_heat_J_per_mol_site_K: np.ndarray | None = None
+    specific_heat_over_T_mJ_per_mol_site_K2: np.ndarray | None = None
+    canonical_entropy_J_per_mol_site_K: np.ndarray | None = None
     elapsed_s: float = 0.0
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -1843,6 +1848,7 @@ def run_fermion_tpq_thermodynamics(
     method: str = "auto",
     exact_dim_threshold: int = 256,
     energy_unit: str = "meV",
+    orbitals_per_site: int | None = None,
     spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
     pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
     pair_probe_labels: Sequence[str] | None = None,
@@ -1886,6 +1892,19 @@ def run_fermion_tpq_thermodynamics(
     ) = _extract_fermion_sector_inputs(model, e_scale)
 
     sp_bonds = [(int(u), int(v)) for u, v in (spin_probe_bonds if spin_probe_bonds is not None else def_sp)]
+    if orbitals_per_site is not None:
+        ops_eff = int(orbitals_per_site)
+        if ops_eff < 1 or (n_orb % ops_eff) != 0:
+            raise ValueError(
+                f"orbitals_per_site={ops_eff} must be >= 1 and divide n_orbitals={n_orb}."
+            )
+        n_phys_sites = n_orb // ops_eff
+    else:
+        ops_eff = max(1, int(getattr(model, "orbitals_per_site", 1)))
+        n_phys_sites = int(getattr(model, "n_physical_sites", max(1, n_orb // ops_eff)))
+        if n_phys_sites < 1:
+            n_phys_sites = n_orb
+    site_scale = float(n_orb) / float(n_phys_sites)
     if pair_probe_quads is not None:
         p_quads = [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
         p_lbls = (
@@ -1977,6 +1996,11 @@ def run_fermion_tpq_thermodynamics(
                 if "mtpq_canonical_s_J_mol_K" in rc
                 else None
             ),
+            orbitals_per_site=ops_eff,
+            n_physical_sites=n_phys_sites,
+            specific_heat_J_per_mol_site_K=site_scale * np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64),
+            specific_heat_over_T_mJ_per_mol_site_K2=1000.0 * site_scale * np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64) / temps,
+            canonical_entropy_J_per_mol_site_K=site_scale * np.asarray(rc["canonical_entropy_J_per_mol_K"], dtype=np.float64),
             elapsed_s=time.perf_counter() - t0,
         )
 
@@ -2017,6 +2041,11 @@ def run_fermion_tpq_thermodynamics(
         pair_singlet_conn_err=err[:, 5 + n_orb + n_sp + n_pp : 5 + n_orb + n_sp + 2 * n_pp],
         pair_onsite_swave_nonlocal_sum=est[:, 4],
         pair_onsite_swave_nonlocal_err=err[:, 4],
+        orbitals_per_site=ops_eff,
+        n_physical_sites=n_phys_sites,
+        specific_heat_J_per_mol_site_K=site_scale * est[:, 1],
+        specific_heat_over_T_mJ_per_mol_site_K2=1000.0 * site_scale * est[:, 1] / temps,
+        canonical_entropy_J_per_mol_site_K=site_scale * est[:, 2],
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -2378,6 +2407,1273 @@ def run_tpq_dynamical_correlations(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+    )
+
+
+# ============================================================================
+# 5. Kronecker-BLAS Deflated Fermion FTLM & Grand-Canonical Twist Averaging (GCTA)
+# ============================================================================
+
+
+@dataclass
+class FermionFTLMResult:
+    """Finite-temperature multi-sector Kronecker-BLAS Deflated FTLM result for correlated fermions."""
+
+    method_used: str
+    ensemble: str
+    n_orbitals: int
+    n_physical_sites: int
+    orbitals_per_site: int
+    n_elec_target: float
+    sectors_used: List[Tuple[int, int]]
+    total_hilbert_dim: int
+    n_samples: int
+    krylov_dim: int
+    n_deflate: int
+    temperatures_K: np.ndarray
+    chemical_potential_meV: np.ndarray
+    mean_electron_count: np.ndarray
+    internal_energy_per_orbital_meV: np.ndarray
+    internal_energy_err_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_err_J_per_mol_K: np.ndarray
+    specific_heat_J_per_mol_site_K: np.ndarray
+    specific_heat_over_T_mJ_per_mol_site_K2: np.ndarray
+    canonical_entropy_J_per_mol_K: np.ndarray
+    canonical_entropy_J_per_mol_site_K: np.ndarray
+    chi_spin_zz_emu_per_mol_orb: np.ndarray
+    chi_spin_zz_emu_per_mol_site: np.ndarray
+    chi_spin_zz_err_emu_per_mol_site: np.ndarray
+    double_occupancy: np.ndarray
+    double_occupancy_err: np.ndarray
+    orbital_density: np.ndarray
+    spin_probe_bonds: List[Tuple[int, int]]
+    spin_bond_corr: np.ndarray
+    pair_probe_labels: List[str]
+    pair_probe_quads: List[Tuple[int, int, int, int]]
+    pair_singlet_raw: np.ndarray
+    pair_singlet_conn: np.ndarray
+    pair_singlet_conn_err: np.ndarray
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "method_used": self.method_used,
+            "ensemble": self.ensemble,
+            "n_orbitals": int(self.n_orbitals),
+            "n_physical_sites": int(self.n_physical_sites),
+            "orbitals_per_site": int(self.orbitals_per_site),
+            "n_elec_target": float(self.n_elec_target),
+            "n_sectors": len(self.sectors_used),
+            "total_hilbert_dim": int(self.total_hilbert_dim),
+            "temperatures_K": self.temperatures_K.tolist(),
+            "chemical_potential_meV": self.chemical_potential_meV.tolist(),
+            "mean_electron_count": self.mean_electron_count.tolist(),
+            "specific_heat_J_per_mol_K": self.specific_heat_J_per_mol_K.tolist(),
+            "specific_heat_J_per_mol_site_K": self.specific_heat_J_per_mol_site_K.tolist(),
+            "specific_heat_over_T_mJ_per_mol_site_K2": self.specific_heat_over_T_mJ_per_mol_site_K2.tolist(),
+            "canonical_entropy_J_per_mol_site_K": self.canonical_entropy_J_per_mol_site_K.tolist(),
+            "chi_spin_zz_emu_per_mol_site": self.chi_spin_zz_emu_per_mol_site.tolist(),
+            "double_occupancy": self.double_occupancy.tolist(),
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+@dataclass
+class TwistAveragedThermodynamicsResult:
+    """Grand-Canonical Twist-Averaged (GCTA) metallic thermodynamics result for a Wannier cluster."""
+
+    shape: Tuple[int, ...]
+    n_cells: int
+    n_orbitals_per_cell: int
+    n_physical_sites_per_cell: int
+    orbitals_per_site: int
+    n_twist_grid: Tuple[int, ...]
+    twist_phases: List[Tuple[float, ...]]
+    twist_weights: np.ndarray
+    target_density: float
+    temperatures_K: np.ndarray
+    chemical_potential_meV: np.ndarray
+    mean_density_per_cell: np.ndarray
+    internal_energy_per_orbital_meV: np.ndarray
+    specific_heat_J_per_mol_K: np.ndarray
+    specific_heat_J_per_mol_site_K: np.ndarray
+    specific_heat_over_T_mJ_per_mol_site_K2: np.ndarray
+    canonical_entropy_J_per_mol_K: np.ndarray
+    canonical_entropy_J_per_mol_site_K: np.ndarray
+    chi_spin_zz_emu_per_mol_orb: np.ndarray
+    chi_spin_zz_emu_per_mol_site: np.ndarray
+    elapsed_s: float = 0.0
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "shape": list(self.shape),
+            "n_cells": int(self.n_cells),
+            "n_orbitals_per_cell": int(self.n_orbitals_per_cell),
+            "n_physical_sites_per_cell": int(self.n_physical_sites_per_cell),
+            "orbitals_per_site": int(self.orbitals_per_site),
+            "n_twist_grid": list(self.n_twist_grid),
+            "n_unique_twists": len(self.twist_phases),
+            "target_density": float(self.target_density),
+            "temperatures_K": self.temperatures_K.tolist(),
+            "chemical_potential_meV": self.chemical_potential_meV.tolist(),
+            "mean_density_per_cell": self.mean_density_per_cell.tolist(),
+            "specific_heat_J_per_mol_site_K": self.specific_heat_J_per_mol_site_K.tolist(),
+            "specific_heat_over_T_mJ_per_mol_site_K2": self.specific_heat_over_T_mJ_per_mol_site_K2.tolist(),
+            "canonical_entropy_J_per_mol_site_K": self.canonical_entropy_J_per_mol_site_K.tolist(),
+            "chi_spin_zz_emu_per_mol_site": self.chi_spin_zz_emu_per_mol_site.tolist(),
+            "elapsed_s": float(self.elapsed_s),
+        }
+
+
+def _lanczos_reorth_hermitian(
+    h_mv: Callable[[np.ndarray], np.ndarray],
+    dim: int,
+    v0: np.ndarray,
+    m_steps: int,
+    *,
+    v_def: np.ndarray | None = None,
+    is_complex: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Full-reorthogonalization Hermitian Lanczos supporting both real (`float64`) and complex (`complex128`)."""
+    dtype = np.complex128 if is_complex else np.float64
+    m_cap = max(1, min(int(m_steps), int(dim)))
+    q_mat = np.zeros((dim, m_cap), dtype=dtype)
+    alpha = np.zeros(m_cap, dtype=np.float64)
+    beta = np.zeros(max(0, m_cap - 1), dtype=np.float64)
+
+    q0 = np.asarray(v0, dtype=dtype).copy()
+    if v_def is not None and v_def.shape[1] > 0:
+        q0 = q0 - v_def @ (v_def.conj().T @ q0)
+        q0 = q0 - v_def @ (v_def.conj().T @ q0)
+    nrm0 = float(np.linalg.norm(q0))
+    if nrm0 <= 1.0e-30:
+        return q_mat[:, :0], np.zeros(0, dtype=np.float64), np.zeros((0, 0), dtype=np.float64)
+    q_mat[:, 0] = q0 / nrm0
+
+    m_eff = 0
+    for j in range(m_cap):
+        w = np.asarray(h_mv(q_mat[:, j]), dtype=dtype)
+        if v_def is not None and v_def.shape[1] > 0:
+            w = w - v_def @ (v_def.conj().T @ w)
+        if j > 0:
+            w = w - beta[j - 1] * q_mat[:, j - 1]
+        al_j = float(np.real(np.vdot(q_mat[:, j], w)))
+        alpha[j] = al_j
+        w = w - al_j * q_mat[:, j]
+        # Two-pass full Gram-Schmidt reorthogonalization
+        if j > 0:
+            q_prev = q_mat[:, : j + 1]
+            w = w - q_prev @ (q_prev.conj().T @ w)
+            w = w - q_prev @ (q_prev.conj().T @ w)
+        if v_def is not None and v_def.shape[1] > 0:
+            w = w - v_def @ (v_def.conj().T @ w)
+        m_eff = j + 1
+        if j + 1 < m_cap:
+            bn = float(np.linalg.norm(w))
+            if bn <= 1.0e-12 * max(1.0, abs(al_j)):
+                break
+            beta[j] = bn
+            q_mat[:, j + 1] = w / bn
+
+    t_mat = np.diag(alpha[:m_eff])
+    if m_eff > 1:
+        off = beta[: m_eff - 1]
+        t_mat += np.diag(off, 1) + np.diag(off, -1)
+    ew, ev = np.linalg.eigh(t_mat)
+    return q_mat[:, :m_eff], ew, ev
+
+
+def _solve_fermion_sector_ftlm(
+    n_orb: int,
+    n_up: int,
+    n_dn: int,
+    hops: Sequence[Tuple[int, int, complex, complex]],
+    u_vec: Sequence[float],
+    eps_vec: Sequence[float],
+    v_bonds: Sequence[Tuple[int, int, float]],
+    j_bonds: Sequence[Tuple[int, int, float]],
+    p_bonds: Sequence[Tuple[int, int, float]],
+    hz: float,
+    spin_probes: Sequence[Tuple[int, int]],
+    pair_quads: Sequence[Tuple[int, int, int, int]],
+    *,
+    exact_dim_threshold: int,
+    n_samples: int,
+    krylov_dim: int,
+    n_deflate: int,
+    seed: int,
+    multiplicity: int = 1,
+    compute_observables: bool = True,
+) -> Dict[str, Any]:
+    """Kronecker-BLAS exact or Deflated Jaklic-Prelovsek FTLM spectral decomposition for one `(n_up, n_dn)` sector."""
+    from itertools import combinations
+
+    is_complex = any(
+        abs(np.imag(tu)) > 1.0e-15 or abs(np.imag(td)) > 1.0e-15 for _, _, tu, td in hops
+    )
+    dtype = np.complex128 if is_complex else np.float64
+
+    def _build_basis(k_p: int) -> Tuple[List[int], Dict[int, int], np.ndarray]:
+        if k_p == 0:
+            return [0], {0: 0}, np.zeros((1, n_orb), dtype=np.float64)
+        masks = [sum(1 << idx for idx in comb) for comb in combinations(range(n_orb), k_p)]
+        lut = {m: i for i, m in enumerate(masks)}
+        occ = np.array([[(m >> o) & 1 for o in range(n_orb)] for m in masks], dtype=np.float64)
+        return masks, lut, occ
+
+    def _f_sgn(mask: int, dst: int, src: int) -> float:
+        lo, hi = (dst, src) if dst < src else (src, dst)
+        if hi - lo <= 1:
+            return 1.0
+        btw = ((1 << hi) - 1) ^ ((1 << (lo + 1)) - 1)
+        return -1.0 if ((mask & btw).bit_count() & 1) else 1.0
+
+    m_up, lut_up, occ_up = _build_basis(n_up)
+    m_dn, lut_dn, occ_dn = _build_basis(n_dn)
+    du, dd = len(m_up), len(m_dn)
+    dim = du * dd
+
+    def _hop_1p(
+        masks: List[int], lut: Dict[int, int], dst_o: int, src_o: int
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        srcs, dsts, sgns = [], [], []
+        for c, m in enumerate(masks):
+            if ((m >> src_o) & 1) and not ((m >> dst_o) & 1):
+                srcs.append(c)
+                dsts.append(lut[m ^ (1 << src_o) ^ (1 << dst_o)])
+                sgns.append(_f_sgn(m, dst_o, src_o))
+        return (
+            np.asarray(srcs, dtype=np.int32),
+            np.asarray(dsts, dtype=np.int32),
+            np.asarray(sgns, dtype=np.float64),
+        )
+
+    # Build 1-particle hop tables lazily for only required orbital pairs (or all pairs if measuring observables)
+    hop_pairs_needed: set[Tuple[int, int]] = set()
+    for u, v, _, _ in hops:
+        if u != v:
+            hop_pairs_needed.add((u, v))
+    for u, v, jc in j_bonds:
+        if abs(jc) > 1.0e-15 and u != v:
+            hop_pairs_needed.add((u, v))
+            hop_pairs_needed.add((v, u))
+    for u, v, pc in p_bonds:
+        if abs(pc) > 1.0e-15 and u != v:
+            hop_pairs_needed.add((u, v))
+    if compute_observables:
+        for i in range(n_orb):
+            for j in range(n_orb):
+                if i != j:
+                    hop_pairs_needed.add((i, j))
+
+    hops_1p_u = {pair: _hop_1p(m_up, lut_up, pair[0], pair[1]) for pair in hop_pairs_needed}
+    hops_1p_d = {pair: _hop_1p(m_dn, lut_dn, pair[0], pair[1]) for pair in hop_pairs_needed}
+
+    eps_arr = np.asarray(eps_vec, dtype=np.float64)
+    u_arr = np.asarray(u_vec, dtype=np.float64)
+    d1_u = occ_up @ (eps_arr - 0.5 * hz)
+    d1_d = occ_dn @ (eps_arr + 0.5 * hz)
+    diag_2p = d1_u[:, None] + d1_d[None, :] + (occ_up * u_arr[None, :]) @ occ_dn.T
+    for u, v, vc in v_bonds:
+        if abs(vc) <= 1.0e-15 or u == v:
+            continue
+        nu_m = occ_up[:, u][:, None] + occ_dn[:, u][None, :]
+        nv_m = occ_up[:, v][:, None] + occ_dn[:, v][None, :]
+        diag_2p = diag_2p + vc * nu_m * nv_m
+    for u, v, jc in j_bonds:
+        if abs(jc) <= 1.0e-15 or u == v:
+            continue
+        szu = 0.5 * (occ_up[:, u][:, None] - occ_dn[:, u][None, :])
+        szv = 0.5 * (occ_up[:, v][:, None] - occ_dn[:, v][None, :])
+        diag_2p = diag_2p + jc * szu * szv
+
+    h1_up = np.zeros((du, du), dtype=dtype)
+    h1_dn = np.zeros((dd, dd), dtype=dtype)
+    for u, v, tu, td in hops:
+        if u == v:
+            continue
+        su, du_i, sgn_u = hops_1p_u[(u, v)]
+        if su.size > 0 and abs(tu) > 1.0e-15:
+            tu_v = complex(tu) if is_complex else float(np.real(tu))
+            h1_up[du_i, su] -= tu_v * sgn_u
+            h1_up[su, du_i] -= (np.conj(tu_v) if is_complex else tu_v) * sgn_u
+        sd, dd_i, sgn_d = hops_1p_d[(u, v)]
+        if sd.size > 0 and abs(td) > 1.0e-15:
+            td_v = complex(td) if is_complex else float(np.real(td))
+            h1_dn[dd_i, sd] -= td_v * sgn_d
+            h1_dn[sd, dd_i] -= (np.conj(td_v) if is_complex else td_v) * sgn_d
+    h1_dn_t = h1_dn.T.copy()
+
+    j_terms = [
+        (hops_1p_u[(u, v)], hops_1p_d[(v, u)], -0.5 * float(jc))
+        for u, v, jc in j_bonds
+        if abs(jc) > 1.0e-15 and u != v
+    ]
+    p_terms = [
+        (hops_1p_u[(u, v)], hops_1p_d[(u, v)], float(pc))
+        for u, v, pc in p_bonds
+        if abs(pc) > 1.0e-15 and u != v
+    ]
+
+    def h_mv(psi: np.ndarray) -> np.ndarray:
+        x = np.asarray(psi, dtype=dtype).reshape(du, dd)
+        y = diag_2p * x + h1_up @ x + x @ h1_dn_t
+        for (su, r_d, sgu), (sd, c_d, sgd), coef in j_terms:
+            if su.size > 0 and sd.size > 0:
+                w = coef * np.outer(sgu, sgd)
+                y[np.ix_(r_d, c_d)] += w * x[np.ix_(su, sd)]
+                y[np.ix_(su, sd)] += w * x[np.ix_(r_d, c_d)]
+        for (su, r_d, sgu), (sd, c_d, sgd), coef in p_terms:
+            if su.size > 0 and sd.size > 0:
+                w = coef * np.outer(sgu, sgd)
+                y[np.ix_(r_d, c_d)] += w * x[np.ix_(su, sd)]
+                y[np.ix_(su, sd)] += w * x[np.ix_(r_d, c_d)]
+        return y.reshape(dim)
+
+    n_sp = len(spin_probes)
+    n_pp = len(pair_quads)
+
+    def _measure_state(psi_vec: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = psi_vec.reshape(du, dd)
+        x2 = np.abs(x) ** 2
+        pu = np.sum(x2, axis=1)
+        pd = np.sum(x2, axis=0)
+        nu = occ_up.T @ pu
+        nd = occ_dn.T @ pd
+        up_x2 = occ_up.T @ x2
+        dbl_mean = float(np.mean([float(up_x2[i] @ occ_dn[:, i]) for i in range(n_orb)]))
+        orb_n = nu + nd
+
+        gu = np.diag(nu.astype(np.complex128))
+        gd = np.diag(nd.astype(np.complex128))
+        for i in range(n_orb):
+            for j in range(i + 1, n_orb):
+                su, du_i, sgu = hops_1p_u[(i, j)]
+                if su.size > 0:
+                    val_u = complex(np.sum(sgu[:, None] * np.conj(x[du_i, :]) * x[su, :]))
+                    gu[i, j] = val_u
+                    gu[j, i] = np.conj(val_u)
+                sd, dd_i, sgd = hops_1p_d[(i, j)]
+                if sd.size > 0:
+                    val_d = complex(np.sum(sgd[None, :] * np.conj(x[:, dd_i]) * x[:, sd]))
+                    gd[i, j] = val_d
+                    gd[j, i] = np.conj(val_d)
+
+        def _bilin(p: int, q: int, r: int, s: int) -> float:
+            if p == q and r == s:
+                return float(up_x2[p] @ occ_dn[:, r])
+            if p == q:
+                sd, dd_i, sgd = hops_1p_d[(r, s)]
+                if sd.size == 0:
+                    return 0.0
+                mask_u = occ_up[:, p] > 0.5
+                return float(np.real(np.sum(sgd[None, :] * np.conj(x[mask_u][:, dd_i]) * x[mask_u][:, sd])))
+            if r == s:
+                su, du_i, sgu = hops_1p_u[(p, q)]
+                if su.size == 0:
+                    return 0.0
+                mask_d = occ_dn[:, r] > 0.5
+                return float(np.real(np.sum(sgu[:, None] * np.conj(x[du_i][:, mask_d]) * x[su][:, mask_d])))
+            su, du_i, sgu = hops_1p_u[(p, q)]
+            sd, dd_i, sgd = hops_1p_d[(r, s)]
+            if su.size == 0 or sd.size == 0:
+                return 0.0
+            return float(np.real(np.sum(np.outer(sgu, sgd) * np.conj(x[np.ix_(du_i, dd_i)]) * x[np.ix_(su, sd)])))
+
+        sp_vals = np.zeros(n_sp, dtype=np.float64)
+        for idx_b, (u, v) in enumerate(spin_probes):
+            if u == v:
+                sp_vals[idx_b] = 0.75 * float(nu[u] + nd[u] - 2.0 * (up_x2[u] @ occ_dn[:, u]))
+            else:
+                szu = 0.5 * (occ_up[:, u][:, None] - occ_dn[:, u][None, :])
+                szv = 0.5 * (occ_up[:, v][:, None] - occ_dn[:, v][None, :])
+                szsz = float(np.sum(x2 * szu * szv))
+                s_flip = -_bilin(u, v, v, u)
+                sp_vals[idx_b] = szsz + s_flip
+
+        pr_vals = np.zeros(n_pp, dtype=np.float64)
+        for idx_q, (a, b, c, d) in enumerate(pair_quads):
+            pr_vals[idx_q] = 0.5 * (
+                _bilin(a, c, b, d) + _bilin(a, d, b, c) + _bilin(b, c, a, d) + _bilin(b, d, a, c)
+            )
+
+        if multiplicity == 2:
+            g_sym = 0.5 * (gu + gd)
+            gu, gd = g_sym, g_sym.copy()
+
+        return dbl_mean, orb_n, sp_vals, pr_vals, gu, gd
+
+    def _pack_obs(states: np.ndarray) -> Dict[str, np.ndarray] | None:
+        if not compute_observables:
+            return None
+        k_st = states.shape[1]
+        dbl = np.zeros(k_st, dtype=np.float64)
+        orb_n = np.zeros((k_st, n_orb), dtype=np.float64)
+        sp = np.zeros((k_st, n_sp), dtype=np.float64)
+        pr = np.zeros((k_st, n_pp), dtype=np.float64)
+        gu = np.zeros((k_st, n_orb, n_orb), dtype=np.complex128)
+        gd = np.zeros((k_st, n_orb, n_orb), dtype=np.complex128)
+        for m_i in range(k_st):
+            dbl[m_i], orb_n[m_i], sp[m_i], pr[m_i], gu[m_i], gd[m_i] = _measure_state(states[:, m_i])
+        return {"dbl": dbl, "orb_n": orb_n, "sp": sp, "pr": pr, "gu": gu, "gd": gd}
+
+    # Exact diagonalization for small sectors
+    if dim <= int(exact_dim_threshold):
+        if dim == 1:
+            ew = np.array([float(diag_2p[0, 0])], dtype=np.float64)
+            ev = np.ones((1, 1), dtype=dtype)
+        else:
+            eye = np.eye(dim, dtype=dtype)
+            h_dense = np.column_stack([h_mv(eye[:, j]) for j in range(dim)])
+            h_dense = 0.5 * (h_dense + h_dense.conj().T)
+            ew, ev = np.linalg.eigh(h_dense)
+        return {
+            "n_up": n_up,
+            "n_dn": n_dn,
+            "n_tot": n_up + n_dn,
+            "sz": 0.5 * float(n_up - n_dn),
+            "dim": dim,
+            "dim_rem": 0,
+            "multiplicity": int(multiplicity),
+            "is_exact": True,
+            "exact_evals": ew,
+            "exact_obs": _pack_obs(ev),
+            "stoch_samples": [],
+        }
+
+    # Deflated Jaklic-Prelovsek FTLM for larger sectors
+    rng = np.random.default_rng(int(seed))
+    v_def: np.ndarray | None = None
+    e_def = np.zeros(0, dtype=np.float64)
+    k_def_req = min(max(0, int(n_deflate)), dim - 1)
+    if k_def_req > 0:
+        v_init = (
+            rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+            if is_complex
+            else rng.standard_normal(dim)
+        )
+        m_def = min(dim, max(40, 6 * k_def_req, int(krylov_dim)))
+        q_d, ew_d, ev_d = _lanczos_reorth_hermitian(h_mv, dim, v_init, m_def, is_complex=is_complex)
+        span_d = max(1.0, float(ew_d[-1] - ew_d[0])) if ew_d.size >= 2 else 1.0
+        kept: List[np.ndarray] = []
+        for j_k in range(min(k_def_req, ew_d.size)):
+            vj = q_d @ ev_d[:, j_k]
+            nrm_v = float(np.linalg.norm(vj))
+            if nrm_v <= 1.0e-15:
+                continue
+            vj /= nrm_v
+            res = float(np.linalg.norm(h_mv(vj) - ew_d[j_k] * vj))
+            if res <= 1.0e-5 * span_d:
+                kept.append(vj)
+        if kept:
+            v_raw = np.column_stack(kept)
+            v_def, _ = np.linalg.qr(v_raw, mode="reduced")
+            hv_d = np.column_stack([h_mv(v_def[:, j]) for j in range(v_def.shape[1])])
+            h_sub = v_def.conj().T @ hv_d
+            h_sub = 0.5 * (h_sub + h_sub.conj().T)
+            e_def, u_sub = np.linalg.eigh(h_sub)
+            v_def = v_def @ u_sub
+
+    k_keep = int(e_def.size)
+    exact_obs = _pack_obs(v_def) if (k_keep > 0 and v_def is not None) else None
+    dim_rem = dim - k_keep
+    nr = max(2, int(n_samples))
+    m_k = min(max(4, int(krylov_dim)), max(1, dim_rem))
+
+    stoch_samples: List[Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray] | None]] = []
+    if dim_rem > 0:
+        for _ in range(nr):
+            v0 = (
+                rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+                if is_complex
+                else rng.standard_normal(dim)
+            )
+            q_r, ew_r, ev_r = _lanczos_reorth_hermitian(
+                h_mv, dim, v0, m_k, v_def=v_def, is_complex=is_complex
+            )
+            w_r = np.abs(ev_r[0, :]) ** 2
+            w_sum = float(np.sum(w_r))
+            if w_sum > 0.0:
+                w_r = w_r / w_sum
+            obs_r = _pack_obs(q_r @ ev_r) if compute_observables else None
+            stoch_samples.append((ew_r, w_r, obs_r))
+
+    return {
+        "n_up": n_up,
+        "n_dn": n_dn,
+        "n_tot": n_up + n_dn,
+        "sz": 0.5 * float(n_up - n_dn),
+        "dim": dim,
+        "dim_rem": dim_rem,
+        "multiplicity": int(multiplicity),
+        "is_exact": False,
+        "exact_evals": e_def,
+        "exact_obs": exact_obs,
+        "stoch_samples": stoch_samples,
+    }
+
+
+def _evaluate_ftlm_sectors_at_beta_mu(
+    sector_records: Sequence[Dict[str, Any]],
+    beta: float,
+    mu: float,
+    *,
+    mask_r: np.ndarray | None = None,
+    compute_observables: bool = False,
+    n_orb: int = 0,
+    n_sp: int = 0,
+    n_pp: int = 0,
+) -> Dict[str, Any]:
+    """Log-sum-exp stabilized evaluation of grand/canonical thermal moments from sector FTLM records."""
+    # First pass: global maximum exponent `lmax = max(-beta * (E - mu * N))`
+    lmax = -np.inf
+    for rec in sector_records:
+        shift_n = mu * float(rec["n_tot"])
+        e_ex = rec["exact_evals"]
+        if e_ex.size > 0:
+            lmax = max(lmax, float(np.max(-beta * (e_ex - shift_n))))
+        samples = rec["stoch_samples"]
+        if samples:
+            for r_i, (ew_r, _w_r, _obs_r) in enumerate(samples):
+                if mask_r is not None and not bool(mask_r[r_i]):
+                    continue
+                if ew_r.size > 0:
+                    lmax = max(lmax, float(np.max(-beta * (ew_r - shift_n))))
+
+    z_s = 0.0
+    e1_s = 0.0
+    e2_s = 0.0
+    n1_s = 0.0
+    n2_s = 0.0
+    en_s = 0.0
+    sz1_s = 0.0
+    sz2_s = 0.0
+    dbl_s = 0.0
+    orb_n_s = np.zeros(n_orb, dtype=np.float64) if compute_observables else None
+    sp_s = np.zeros(n_sp, dtype=np.float64) if compute_observables else None
+    pr_s = np.zeros(n_pp, dtype=np.float64) if compute_observables else None
+    gu_s = np.zeros((n_orb, n_orb), dtype=np.complex128) if compute_observables else None
+    gd_s = np.zeros((n_orb, n_orb), dtype=np.complex128) if compute_observables else None
+
+    for rec in sector_records:
+        ntot = float(rec["n_tot"])
+        sz = float(rec["sz"])
+        mult = float(rec["multiplicity"])
+        sz_eff = 0.0 if mult > 1.5 else sz
+        shift_n = mu * ntot
+
+        e_ex = rec["exact_evals"]
+        if e_ex.size > 0:
+            w = mult * np.exp(-beta * (e_ex - shift_n) - lmax)
+            ws = float(np.sum(w))
+            we = float(np.dot(w, e_ex))
+            z_s += ws
+            e1_s += we
+            e2_s += float(np.dot(w, e_ex * e_ex))
+            n1_s += ws * ntot
+            n2_s += ws * (ntot * ntot)
+            en_s += we * ntot
+            sz1_s += ws * sz_eff
+            sz2_s += ws * (sz * sz)
+            if compute_observables and rec["exact_obs"] is not None:
+                ob = rec["exact_obs"]
+                dbl_s += float(np.dot(w, ob["dbl"]))
+                orb_n_s += w @ ob["orb_n"]
+                if n_sp > 0:
+                    sp_s += w @ ob["sp"]
+                if n_pp > 0:
+                    pr_s += w @ ob["pr"]
+                gu_s += np.tensordot(w, ob["gu"], axes=([0], [0]))
+                gd_s += np.tensordot(w, ob["gd"], axes=([0], [0]))
+
+        samples = rec["stoch_samples"]
+        if samples and rec["dim_rem"] > 0:
+            idx_list = [
+                r_i for r_i in range(len(samples)) if (mask_r is None or bool(mask_r[r_i]))
+            ]
+            if not idx_list:
+                continue
+            scale_r = mult * float(rec["dim_rem"]) / float(len(idx_list))
+            for r_i in idx_list:
+                ew_r, wr_r, obs_r = samples[r_i]
+                w = scale_r * wr_r * np.exp(-beta * (ew_r - shift_n) - lmax)
+                ws = float(np.sum(w))
+                we = float(np.dot(w, ew_r))
+                z_s += ws
+                e1_s += we
+                e2_s += float(np.dot(w, ew_r * ew_r))
+                n1_s += ws * ntot
+                n2_s += ws * (ntot * ntot)
+                en_s += we * ntot
+                sz1_s += ws * sz_eff
+                sz2_s += ws * (sz * sz)
+                if compute_observables and obs_r is not None:
+                    dbl_s += float(np.dot(w, obs_r["dbl"]))
+                    orb_n_s += w @ obs_r["orb_n"]
+                    if n_sp > 0:
+                        sp_s += w @ obs_r["sp"]
+                    if n_pp > 0:
+                        pr_s += w @ obs_r["pr"]
+                    gu_s += np.tensordot(w, obs_r["gu"], axes=([0], [0]))
+                    gd_s += np.tensordot(w, obs_r["gd"], axes=([0], [0]))
+
+    z_safe = max(1.0e-300, z_s)
+    e_avg = e1_s / z_safe
+    n_avg = n1_s / z_safe
+    sz_avg = sz1_s / z_safe
+    var_e = max(0.0, e2_s / z_safe - e_avg * e_avg)
+    var_n = max(0.0, n2_s / z_safe - n_avg * n_avg)
+    cov_en = en_s / z_safe - e_avg * n_avg
+    var_sz = max(0.0, sz2_s / z_safe - sz_avg * sz_avg)
+    log_z = lmax + math.log(z_safe)
+    out: Dict[str, Any] = {
+        "log_z": log_z,
+        "e_avg": e_avg,
+        "n_avg": n_avg,
+        "var_e": var_e,
+        "var_n": var_n,
+        "cov_en": cov_en,
+        "var_sz": var_sz,
+    }
+    if compute_observables:
+        out["dbl"] = dbl_s / z_safe
+        out["orb_n"] = orb_n_s / z_safe
+        out["sp"] = sp_s / z_safe
+        out["pr"] = pr_s / z_safe
+        out["gu"] = gu_s / z_safe
+        out["gd"] = gd_s / z_safe
+    return out
+
+
+def _bisect_chemical_potential(
+    n_eval_fn: Callable[[float], float],
+    n_target: float,
+    mu_hint: float = 0.0,
+    span_init: float = 2000.0,
+) -> float:
+    """Finds `mu` such that `n_eval_fn(mu) == n_target` using bracket expansion + 60-step bisection."""
+    lo = float(mu_hint) - float(span_init)
+    hi = float(mu_hint) + float(span_init)
+    n_lo = float(n_eval_fn(lo))
+    n_hi = float(n_eval_fn(hi))
+    step = float(span_init)
+    for _ in range(12):
+        if n_lo <= n_target <= n_hi:
+            break
+        step *= 2.5
+        if n_lo > n_target:
+            hi, n_hi = lo, n_lo
+            lo -= step
+            n_lo = float(n_eval_fn(lo))
+        elif n_hi < n_target:
+            lo, n_lo = hi, n_hi
+            hi += step
+            n_hi = float(n_eval_fn(hi))
+    if n_lo >= n_target:
+        return lo
+    if n_hi <= n_target:
+        return hi
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        n_mid = float(n_eval_fn(mid))
+        if abs(n_mid - n_target) <= 1.0e-11:
+            return mid
+        if n_mid < n_target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def run_fermion_ftlm_thermodynamics(
+    model: Any,
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    ensemble: str = "canonical_n",
+    target_n_elec: float | None = None,
+    n_elec_window: int | None = None,
+    energy_unit: str = "meV",
+    g_z: float = 2.0,
+    orbitals_per_site: int | None = None,
+    exact_dim_threshold: int = 512,
+    n_samples: int = 16,
+    krylov_dim: int = 45,
+    n_deflate: int = 4,
+    spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
+    pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
+    pair_probe_labels: Sequence[str] | None = None,
+    compute_observables: bool = True,
+    seed: int = 42,
+) -> FermionFTLMResult:
+    """
+    Kronecker-BLAS Deflated Finite-Temperature Lanczos Method (FTLM) for correlated multi-orbital fermions
+    supporting real and complex (twisted-boundary) hoppings, full 2-orbital Kanamori + intersite `V`/`J`,
+    and three thermodynamic ensembles:
+      - `ensemble="fixed_sector"`: single `(n_up, n_down)` sector (`chi_spin_zz == 0`),
+      - `ensemble="canonical_n"`: all `(n_up, n_down)` sectors at fixed `n_up + n_down == N_e`
+        (unlocking full singlet-triplet spin susceptibility `chi_spin_zz(T)`),
+      - `ensemble="grand_canonical"`: multi-`N` grand-canonical ensemble solving `mu(T)` to match
+        `target_n_elec` with exact fixed-mean-`N` specific heat variance correction
+        `C_{V,<N>} = k_B beta^2 [Var(E) - Cov(E, N)^2 / Var(N)]`.
+    """
+    t0 = time.perf_counter()
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    nt = int(temps.size)
+    betas = 1.0 / (KB_MEV_PER_K * temps)
+    e_scale = float(energy_to_mev(1.0, energy_unit))
+
+    ens = str(ensemble).strip().lower()
+    if ens not in ("fixed_sector", "canonical_n", "grand_canonical"):
+        raise ValueError(
+            f"Unsupported ensemble {ensemble!r}; expected 'fixed_sector', 'canonical_n', or 'grand_canonical'."
+        )
+
+    (
+        n_orb,
+        n_up_0,
+        n_dn_0,
+        hops,
+        u_vec,
+        eps_vec,
+        v_bonds,
+        j_bonds,
+        p_bonds,
+        hz_meV,
+        def_sp,
+        def_plbl,
+        def_pquad,
+    ) = _extract_fermion_sector_inputs(model, e_scale)
+
+    if orbitals_per_site is not None:
+        ops_eff = int(orbitals_per_site)
+        if ops_eff < 1 or (n_orb % ops_eff) != 0:
+            raise ValueError(f"orbitals_per_site={ops_eff} must be >= 1 and divide n_orbitals={n_orb}.")
+        n_phys_sites = n_orb // ops_eff
+    else:
+        ops_eff = max(1, int(getattr(model, "orbitals_per_site", 1)))
+        n_phys_sites = int(getattr(model, "n_physical_sites", max(1, n_orb // ops_eff)))
+        if n_phys_sites < 1:
+            n_phys_sites = n_orb
+
+    sp_bonds = [(int(u), int(v)) for u, v in (spin_probe_bonds if spin_probe_bonds is not None else def_sp)]
+    if pair_probe_quads is not None:
+        p_quads = [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
+        p_lbls = (
+            [str(x) for x in pair_probe_labels]
+            if pair_probe_labels is not None
+            else [f"pair({a},{b})_({c},{d})" for a, b, c, d in p_quads]
+        )
+    else:
+        p_quads = def_pquad
+        p_lbls = def_plbl
+    n_sp = len(sp_bonds)
+    n_pp = len(p_quads)
+
+    n_target = float(n_up_0 + n_dn_0) if target_n_elec is None else float(target_n_elec)
+    spin_sym = abs(hz_meV) <= 1.0e-15 and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops)
+
+    # Assemble sector list `(nu, nd, multiplicity)`
+    sector_specs: List[Tuple[int, int, int]] = []
+    sectors_all: List[Tuple[int, int]] = []
+    if ens == "fixed_sector":
+        sector_specs.append((n_up_0, n_dn_0, 1))
+        sectors_all.append((n_up_0, n_dn_0))
+    elif ens == "canonical_n":
+        n_int = int(round(n_target))
+        if not (0 <= n_int <= 2 * n_orb):
+            raise ValueError(f"target_n_elec={n_target:g} out of range [0, {2 * n_orb}].")
+        for nu in range(max(0, n_int - n_orb), min(n_orb, n_int) + 1):
+            nd = n_int - nu
+            sectors_all.append((nu, nd))
+            if spin_sym:
+                if nu > nd:
+                    sector_specs.append((nu, nd, 2))
+                elif nu == nd:
+                    sector_specs.append((nu, nd, 1))
+            else:
+                sector_specs.append((nu, nd, 1))
+    else:
+        if not (0.0 <= n_target <= float(2 * n_orb)):
+            raise ValueError(f"target_n_elec={n_target:g} out of range [0, {2 * n_orb}].")
+        if n_elec_window is None:
+            n_lo_w, n_hi_w = 0, 2 * n_orb
+        else:
+            w_int = max(1, int(n_elec_window))
+            n_lo_w = max(0, int(math.floor(n_target)) - w_int)
+            n_hi_w = min(2 * n_orb, int(math.ceil(n_target)) + w_int)
+        for n_int in range(n_lo_w, n_hi_w + 1):
+            for nu in range(max(0, n_int - n_orb), min(n_orb, n_int) + 1):
+                nd = n_int - nu
+                sectors_all.append((nu, nd))
+                if spin_sym:
+                    if nu > nd:
+                        sector_specs.append((nu, nd, 2))
+                    elif nu == nd:
+                        sector_specs.append((nu, nd, 1))
+                else:
+                    sector_specs.append((nu, nd, 1))
+
+    nr = max(2, int(n_samples))
+    sector_records: List[Dict[str, Any]] = []
+    tot_dim = 0
+    for idx_s, (nu, nd, mult) in enumerate(sector_specs):
+        rec = _solve_fermion_sector_ftlm(
+            n_orb,
+            nu,
+            nd,
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            p_bonds,
+            hz_meV,
+            sp_bonds,
+            p_quads,
+            exact_dim_threshold=int(exact_dim_threshold),
+            n_samples=nr,
+            krylov_dim=int(krylov_dim),
+            n_deflate=int(n_deflate),
+            seed=int(seed) + 1009 * idx_s,
+            multiplicity=mult,
+            compute_observables=bool(compute_observables),
+        )
+        sector_records.append(rec)
+        tot_dim += int(rec["dim"]) * int(mult)
+
+    any_exact = any(r["is_exact"] for r in sector_records)
+    any_stoch = any(not r["is_exact"] for r in sector_records)
+    if any_exact and not any_stoch:
+        method_used = "exact_sector"
+    elif any_stoch and not any_exact:
+        method_used = "ftlm_deflated"
+    else:
+        method_used = "ftlm_mixed"
+
+    def _eval_subset(
+        mask_r: np.ndarray | None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        mu_v = np.zeros(nt, dtype=np.float64)
+        n_v = np.zeros(nt, dtype=np.float64)
+        u_v = np.zeros(nt, dtype=np.float64)
+        cv_orb_v = np.zeros(nt, dtype=np.float64)
+        s_orb_v = np.zeros(nt, dtype=np.float64)
+        chi_orb_v = np.zeros(nt, dtype=np.float64)
+        dbl_v = np.zeros(nt, dtype=np.float64)
+        orbn_v = np.zeros((nt, n_orb), dtype=np.float64)
+        sp_v = np.zeros((nt, n_sp), dtype=np.float64)
+        pr_raw_v = np.zeros((nt, n_pp), dtype=np.float64)
+        pr_conn_v = np.zeros((nt, n_pp), dtype=np.float64)
+
+        mu_hint = 0.0
+        for ti in range(nt):
+            bt = float(betas[ti])
+            if ens == "grand_canonical":
+                mu_ti = _bisect_chemical_potential(
+                    lambda m_val: _evaluate_ftlm_sectors_at_beta_mu(
+                        sector_records, bt, m_val, mask_r=mask_r, compute_observables=False
+                    )["n_avg"],
+                    n_target,
+                    mu_hint=mu_hint,
+                )
+                mu_hint = mu_ti
+            else:
+                mu_ti = 0.0
+
+            st = _evaluate_ftlm_sectors_at_beta_mu(
+                sector_records,
+                bt,
+                mu_ti,
+                mask_r=mask_r,
+                compute_observables=bool(compute_observables),
+                n_orb=n_orb,
+                n_sp=n_sp,
+                n_pp=n_pp,
+            )
+            mu_v[ti] = mu_ti
+            n_v[ti] = st["n_avg"]
+            u_v[ti] = st["e_avg"] / float(n_orb)
+            if ens == "grand_canonical" and st["var_n"] > 1.0e-14:
+                var_e_eff = max(0.0, st["var_e"] - (st["cov_en"] ** 2) / st["var_n"])
+            else:
+                var_e_eff = st["var_e"]
+            cv_orb_v[ti] = R_GAS_J_PER_MOL_K * (bt * bt * var_e_eff / float(n_orb))
+            s_tot = st["log_z"] + bt * (st["e_avg"] - mu_ti * st["n_avg"])
+            s_orb_v[ti] = R_GAS_J_PER_MOL_K * (s_tot / float(n_orb))
+            chi_orb_v[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (bt * (float(g_z) ** 2) * st["var_sz"] / float(n_orb))
+
+            if compute_observables:
+                dbl_v[ti] = st["dbl"]
+                orbn_v[ti] = st["orb_n"]
+                if n_sp > 0:
+                    sp_v[ti] = st["sp"]
+                if n_pp > 0:
+                    pr_raw_v[ti] = st["pr"]
+                    gu = st["gu"]
+                    gd = st["gd"]
+                    for iq, (a, b, c, d) in enumerate(p_quads):
+                        wick = 0.5 * float(
+                            np.real(
+                                gu[a, c] * gd[b, d]
+                                + gu[a, d] * gd[b, c]
+                                + gu[b, c] * gd[a, d]
+                                + gu[b, d] * gd[a, c]
+                            )
+                        )
+                        pr_conn_v[ti, iq] = pr_raw_v[ti, iq] - wick
+
+        return mu_v, n_v, u_v, cv_orb_v, s_orb_v, chi_orb_v, dbl_v, orbn_v, sp_v, pr_raw_v, pr_conn_v, np.zeros(1)
+
+    full_mask = np.ones(nr, dtype=bool)
+    mu_f, n_f, u_f, cv_orb_f, s_orb_f, chi_orb_f, dbl_f, orbn_f, sp_f, pr_raw_f, pr_conn_f, _ = _eval_subset(full_mask)
+    site_scale = float(n_orb) / float(n_phys_sites)
+
+    if any_stoch:
+        jk_u = np.zeros((nr, nt), dtype=np.float64)
+        jk_cv = np.zeros((nr, nt), dtype=np.float64)
+        jk_chi = np.zeros((nr, nt), dtype=np.float64)
+        jk_dbl = np.zeros((nr, nt), dtype=np.float64)
+        jk_pr = np.zeros((nr, nt, n_pp), dtype=np.float64)
+        for r_i in range(nr):
+            m_sub = full_mask.copy()
+            m_sub[r_i] = False
+            _, _, u_s, cv_s, _, ch_s, db_s, _, _, _, pr_s, _ = _eval_subset(m_sub)
+            jk_u[r_i] = u_s
+            jk_cv[r_i] = cv_s
+            jk_chi[r_i] = ch_s
+            jk_dbl[r_i] = db_s
+            if n_pp > 0:
+                jk_pr[r_i] = pr_s
+        fac = float(nr - 1) / float(nr)
+        u_err = np.sqrt(fac * np.sum((jk_u - np.mean(jk_u, axis=0, keepdims=True)) ** 2, axis=0))
+        cv_err = np.sqrt(fac * np.sum((jk_cv - np.mean(jk_cv, axis=0, keepdims=True)) ** 2, axis=0))
+        chi_site_err = site_scale * np.sqrt(fac * np.sum((jk_chi - np.mean(jk_chi, axis=0, keepdims=True)) ** 2, axis=0))
+        dbl_err = np.sqrt(fac * np.sum((jk_dbl - np.mean(jk_dbl, axis=0, keepdims=True)) ** 2, axis=0))
+        pr_err = (
+            np.sqrt(fac * np.sum((jk_pr - np.mean(jk_pr, axis=0, keepdims=True)) ** 2, axis=0))
+            if n_pp > 0
+            else np.zeros((nt, 0), dtype=np.float64)
+        )
+    else:
+        u_err = np.zeros(nt, dtype=np.float64)
+        cv_err = np.zeros(nt, dtype=np.float64)
+        chi_site_err = np.zeros(nt, dtype=np.float64)
+        dbl_err = np.zeros(nt, dtype=np.float64)
+        pr_err = np.zeros((nt, n_pp), dtype=np.float64)
+
+    cv_site = site_scale * cv_orb_f
+    s_site = site_scale * s_orb_f
+    chi_site = site_scale * chi_orb_f
+
+    return FermionFTLMResult(
+        method_used=method_used,
+        ensemble=ens,
+        n_orbitals=n_orb,
+        n_physical_sites=n_phys_sites,
+        orbitals_per_site=ops_eff,
+        n_elec_target=n_target,
+        sectors_used=sectors_all,
+        total_hilbert_dim=tot_dim,
+        n_samples=nr if any_stoch else 0,
+        krylov_dim=int(krylov_dim),
+        n_deflate=int(n_deflate),
+        temperatures_K=temps,
+        chemical_potential_meV=mu_f,
+        mean_electron_count=n_f,
+        internal_energy_per_orbital_meV=u_f,
+        internal_energy_err_meV=u_err,
+        specific_heat_J_per_mol_K=cv_orb_f,
+        specific_heat_err_J_per_mol_K=cv_err,
+        specific_heat_J_per_mol_site_K=cv_site,
+        specific_heat_over_T_mJ_per_mol_site_K2=1000.0 * cv_site / temps,
+        canonical_entropy_J_per_mol_K=s_orb_f,
+        canonical_entropy_J_per_mol_site_K=s_site,
+        chi_spin_zz_emu_per_mol_orb=chi_orb_f,
+        chi_spin_zz_emu_per_mol_site=chi_site,
+        chi_spin_zz_err_emu_per_mol_site=chi_site_err,
+        double_occupancy=dbl_f,
+        double_occupancy_err=dbl_err,
+        orbital_density=orbn_f,
+        spin_probe_bonds=sp_bonds,
+        spin_bond_corr=sp_f,
+        pair_probe_labels=p_lbls,
+        pair_probe_quads=p_quads,
+        pair_singlet_raw=pr_raw_f,
+        pair_singlet_conn=pr_conn_f,
+        pair_singlet_conn_err=pr_err,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def run_twist_averaged_fermion_thermodynamics(
+    wtb: Any,
+    kernel: Any | None = None,
+    *,
+    temperatures_K: Sequence[float] | np.ndarray,
+    shape: Sequence[int] = (2, 2),
+    n_twist_grid: Sequence[int] | int = 4,
+    target_density: float | None = None,
+    bc: Sequence[str] | str = "periodic",
+    hubbard_u: float | Sequence[float] | None = None,
+    hz: float = 0.0,
+    g_z: float = 2.0,
+    shift_fermi: bool = True,
+    exact_dim_threshold: int = 512,
+    n_samples: int = 12,
+    krylov_dim: int = 40,
+    n_deflate: int = 4,
+    n_elec_window: int | None = None,
+    seed: int = 42,
+) -> TwistAveragedThermodynamicsResult:
+    """
+    Grand-Canonical Twist-Averaged (GCTA) metallic thermodynamics for a `(WannierTightBinding, InteractionKernel)`
+    cluster over a midpoint Brillouin-zone twist grid `n_twist_grid`.
+
+    At each temperature `T`, a global chemical potential `mu(T)` is solved across all twist clusters so that
+    the twist-averaged electron density per unit cell equals `target_density`, and the specific heat is evaluated
+    with the exact fixed-mean-`N` variance correction:
+        `C_{V,<N>}(T) = k_B beta^2 [mean_alpha Var_alpha(E) - (mean_alpha Cov_alpha(E, N))^2 / (mean_alpha Var_alpha(N))]`.
+    At `U = 0`, this recovers the exact Bloch Fermi-Dirac `C_V(T)/T` and Pauli `chi_s(T)` on the expanded
+    `(L_x * N_tw_x) x (L_y * N_tw_y) x ...` momentum mesh to machine precision.
+    """
+    from itertools import product
+    from .lattice_graph import FermionGraphModel
+
+    t0 = time.perf_counter()
+    temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if temps.size == 0 or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    nt = int(temps.size)
+    betas = 1.0 / (KB_MEV_PER_K * temps)
+
+    shp_raw = tuple(int(x) for x in shape)
+    dim_in = len(shp_raw)
+    if isinstance(n_twist_grid, int):
+        tw_grid = tuple(max(1, int(n_twist_grid)) for _ in range(dim_in))
+    else:
+        tw_grid = tuple(max(1, int(x)) for x in n_twist_grid)
+        if len(tw_grid) != dim_in:
+            raise ValueError(f"n_twist_grid {n_twist_grid!r} must match len(shape) == {dim_in}.")
+
+    if isinstance(bc, str):
+        p_flag = bc.strip().lower() in ("periodic", "torus", "pbc")
+        bc_flags = tuple(p_flag for _ in range(dim_in))
+    else:
+        bc_flags = tuple(str(b).strip().lower() in ("periodic", "torus", "pbc") for b in bc)
+        if len(bc_flags) != dim_in:
+            raise ValueError(f"bc {bc!r} must match len(shape) == {dim_in}.")
+
+    axes_twists = [
+        [2.0 * math.pi * (m + 0.5) / float(tw_grid[ax]) for m in range(tw_grid[ax])]
+        if bc_flags[ax]
+        else [0.0]
+        for ax in range(dim_in)
+    ]
+    all_twists = list(product(*axes_twists))
+    n_tw_total = len(all_twists)
+
+    # Fold time-reversal pairs Phi <-> -Phi (mod 2pi) when H(R) is real and hz == 0
+    is_tr_sym = (
+        abs(float(hz)) <= 1.0e-15
+        and float(np.max(np.abs(np.imag(np.asarray(wtb.h_r_meV, dtype=np.complex128))))) <= 1.0e-12
+    )
+    unique_twists: List[Tuple[float, ...]] = []
+    twist_counts: List[int] = []
+    if is_tr_sym:
+        seen: Dict[Tuple[int, ...], int] = {}
+        two_pi = 2.0 * math.pi
+        for phi in all_twists:
+            key = tuple(int(round(((x % two_pi) / two_pi) * 1_000_000)) % 1_000_000 for x in phi)
+            neg_key = tuple((-k) % 1_000_000 for k in key)
+            canon = min(key, neg_key)
+            if canon in seen:
+                twist_counts[seen[canon]] += 1
+            else:
+                seen[canon] = len(unique_twists)
+                unique_twists.append(tuple(float(x) for x in phi))
+                twist_counts.append(1)
+    else:
+        unique_twists = [tuple(float(x) for x in phi) for phi in all_twists]
+        twist_counts = [1] * n_tw_total
+
+    twist_weights = np.asarray(twist_counts, dtype=np.float64) / float(n_tw_total)
+
+    n_cells = int(math.prod(shp_raw))
+    m_orb = int(wtb.num_wann)
+    n_orb_tot = n_cells * m_orb
+    dens_tgt = float(m_orb) if target_density is None else float(target_density)
+    n_elec_cluster_tgt = dens_tgt * float(n_cells)
+    if not (0.0 <= n_elec_cluster_tgt <= float(2 * n_orb_tot)):
+        raise ValueError(f"target_density={dens_tgt:g} out of range [0, {2 * m_orb}].")
+
+    if n_elec_window is None:
+        n_lo_w, n_hi_w = 0, 2 * n_orb_tot
+    else:
+        w_int = max(1, int(n_elec_window))
+        n_lo_w = max(0, int(math.floor(n_elec_cluster_tgt)) - w_int)
+        n_hi_w = min(2 * n_orb_tot, int(math.ceil(n_elec_cluster_tgt)) + w_int)
+
+    # Pre-solve sector spectra for each unique twist
+    twist_records: List[List[Dict[str, Any]]] = []
+    n_phys_sites_cluster = n_orb_tot
+    ops_eff = 1
+    for t_idx, phi in enumerate(unique_twists):
+        m_tw = FermionGraphModel.from_wannier_cluster(
+            wtb,
+            kernel,
+            shape=shp_raw,
+            bc=bc,
+            twist_phases=phi,
+            hubbard_u=hubbard_u,
+            hz=hz,
+            shift_fermi=shift_fermi,
+            optimize_1d_ordering=False,
+        )
+        if t_idx == 0:
+            n_phys_sites_cluster = int(m_tw.n_physical_sites)
+            ops_eff = int(m_tw.orbitals_per_site)
+        (
+            n_orb_m,
+            _nu0,
+            _nd0,
+            hops_m,
+            u_vec_m,
+            eps_vec_m,
+            v_bonds_m,
+            j_bonds_m,
+            p_bonds_m,
+            hz_m,
+            _sp_m,
+            _pl_m,
+            _pq_m,
+        ) = _extract_fermion_sector_inputs(m_tw, 1.0)
+        spin_sym_m = abs(hz_m) <= 1.0e-15 and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops_m)
+        sec_recs_tw: List[Dict[str, Any]] = []
+        s_counter = 0
+        for n_int in range(n_lo_w, n_hi_w + 1):
+            for nu in range(max(0, n_int - n_orb_m), min(n_orb_m, n_int) + 1):
+                nd = n_int - nu
+                if spin_sym_m:
+                    if nu < nd:
+                        continue
+                    mult = 2 if nu > nd else 1
+                else:
+                    mult = 1
+                rec = _solve_fermion_sector_ftlm(
+                    n_orb_m,
+                    nu,
+                    nd,
+                    hops_m,
+                    u_vec_m,
+                    eps_vec_m,
+                    v_bonds_m,
+                    j_bonds_m,
+                    p_bonds_m,
+                    hz_m,
+                    [],
+                    [],
+                    exact_dim_threshold=int(exact_dim_threshold),
+                    n_samples=max(2, int(n_samples)),
+                    krylov_dim=int(krylov_dim),
+                    n_deflate=int(n_deflate),
+                    seed=int(seed) + 10007 * t_idx + 131 * s_counter,
+                    multiplicity=mult,
+                    compute_observables=False,
+                )
+                sec_recs_tw.append(rec)
+                s_counter += 1
+        twist_records.append(sec_recs_tw)
+
+    mu_out = np.zeros(nt, dtype=np.float64)
+    dens_out = np.zeros(nt, dtype=np.float64)
+    u_orb_out = np.zeros(nt, dtype=np.float64)
+    cv_orb_out = np.zeros(nt, dtype=np.float64)
+    s_orb_out = np.zeros(nt, dtype=np.float64)
+    chi_orb_out = np.zeros(nt, dtype=np.float64)
+
+    mu_hint = 0.0
+    for ti in range(nt):
+        bt = float(betas[ti])
+
+        def _global_n_cluster(m_val: float) -> float:
+            return float(
+                sum(
+                    twist_weights[a]
+                    * _evaluate_ftlm_sectors_at_beta_mu(
+                        twist_records[a], bt, m_val, compute_observables=False
+                    )["n_avg"]
+                    for a in range(len(unique_twists))
+                )
+            )
+
+        mu_ti = _bisect_chemical_potential(_global_n_cluster, n_elec_cluster_tgt, mu_hint=mu_hint)
+        mu_hint = mu_ti
+        mu_out[ti] = mu_ti
+
+        e_bar = 0.0
+        n_bar = 0.0
+        var_e_bar = 0.0
+        var_n_bar = 0.0
+        cov_en_bar = 0.0
+        var_sz_bar = 0.0
+        s_bar = 0.0
+        for a in range(len(unique_twists)):
+            wa = float(twist_weights[a])
+            st = _evaluate_ftlm_sectors_at_beta_mu(
+                twist_records[a], bt, mu_ti, compute_observables=False
+            )
+            e_bar += wa * st["e_avg"]
+            n_bar += wa * st["n_avg"]
+            var_e_bar += wa * st["var_e"]
+            var_n_bar += wa * st["var_n"]
+            cov_en_bar += wa * st["cov_en"]
+            var_sz_bar += wa * st["var_sz"]
+            s_bar += wa * (st["log_z"] + bt * (st["e_avg"] - mu_ti * st["n_avg"]))
+
+        dens_out[ti] = n_bar / float(n_cells)
+        u_orb_out[ti] = e_bar / float(n_orb_tot)
+        var_e_eff = (
+            max(0.0, var_e_bar - (cov_en_bar * cov_en_bar) / var_n_bar)
+            if var_n_bar > 1.0e-14
+            else var_e_bar
+        )
+        cv_orb_out[ti] = R_GAS_J_PER_MOL_K * (bt * bt * var_e_eff / float(n_orb_tot))
+        s_orb_out[ti] = R_GAS_J_PER_MOL_K * (s_bar / float(n_orb_tot))
+        chi_orb_out[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (
+            bt * (float(g_z) ** 2) * var_sz_bar / float(n_orb_tot)
+        )
+
+    site_scale = float(n_orb_tot) / float(n_phys_sites_cluster)
+    cv_site_out = site_scale * cv_orb_out
+    s_site_out = site_scale * s_orb_out
+    chi_site_out = site_scale * chi_orb_out
+    n_phys_per_cell = max(1, n_phys_sites_cluster // n_cells)
+
+    return TwistAveragedThermodynamicsResult(
+        shape=shp_raw,
+        n_cells=n_cells,
+        n_orbitals_per_cell=m_orb,
+        n_physical_sites_per_cell=n_phys_per_cell,
+        orbitals_per_site=ops_eff,
+        n_twist_grid=tw_grid,
+        twist_phases=unique_twists,
+        twist_weights=twist_weights,
+        target_density=dens_tgt,
+        temperatures_K=temps,
+        chemical_potential_meV=mu_out,
+        mean_density_per_cell=dens_out,
+        internal_energy_per_orbital_meV=u_orb_out,
+        specific_heat_J_per_mol_K=cv_orb_out,
+        specific_heat_J_per_mol_site_K=cv_site_out,
+        specific_heat_over_T_mJ_per_mol_site_K2=1000.0 * cv_site_out / temps,
+        canonical_entropy_J_per_mol_K=s_orb_out,
+        canonical_entropy_J_per_mol_site_K=s_site_out,
+        chi_spin_zz_emu_per_mol_orb=chi_orb_out,
+        chi_spin_zz_emu_per_mol_site=chi_site_out,
+        elapsed_s=time.perf_counter() - t0,
     )
 
 
