@@ -176,13 +176,13 @@ struct FlexParallelDepthGuard {
     FlexParallelDepthGuard& operator=(const FlexParallelDepthGuard&) = delete;
 };
 
-// Worker-pool parallel loop with once-per-worker thread-local state initialization
-// and automatic StmRunHandleCpp::WorkerPoolGuard propagation.
+// Zero-spawn persistent-pool parallel loop with once-per-worker thread-local state initialization
+// and automatic StmRunHandleCpp::WorkerPoolGuard / nesting-guard propagation.
 template <typename InitFn, typename StepFn>
 inline void parallel_for_workers(std::size_t count, InitFn&& init_worker, StepFn&& step_fn) {
     if (count == 0) return;
     const std::size_t hw = static_cast<std::size_t>(effective_worker_threads());
-    if (count == 1 || hw <= 1 || flex_parallel_depth_slot() > 0) {
+    if (count == 1 || hw <= 1 || flex_parallel_depth_slot() > 0 || tls_parallel_nesting_depth() > 0) {
         auto state = init_worker();
         for (std::size_t idx = 0; idx < count; ++idx) {
             if (tls_stop_requested()) break;
@@ -194,15 +194,13 @@ inline void parallel_for_workers(std::size_t count, InitFn&& init_worker, StepFn
     StmRunHandleCpp* parent_ptr = parent_run.get();
     const std::size_t n_workers = std::min<std::size_t>(count, hw);
     std::atomic<std::size_t> next_idx{0};
-    std::mutex exc_mtx;
-    std::exception_ptr worker_exc = nullptr;
-    std::vector<std::thread> pool;
-    pool.reserve(n_workers - 1);
-
-    auto run_body = [&]() {
-        StmRunHandleCpp::WorkerPoolGuard w_guard(parent_ptr);
-        FlexParallelDepthGuard d_guard(true);
-        try {
+    PersistentChunkWorkerPool::instance().run_chunks(
+        n_workers,
+        1,
+        static_cast<int64_t>(n_workers),
+        2,
+        [&](std::size_t, std::size_t, std::size_t, std::size_t) {
+            FlexParallelDepthGuard d_guard(true);
             auto tls = init_worker();
             while (true) {
                 if (parent_ptr && parent_ptr->stop_requested()) break;
@@ -210,18 +208,64 @@ inline void parallel_for_workers(std::size_t count, InitFn&& init_worker, StepFn
                 if (idx >= count) break;
                 invoke_worker_body(step_fn, idx, tls);
             }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(exc_mtx);
-            if (!worker_exc) worker_exc = std::current_exception();
         }
-    };
+    );
+}
 
-    for (std::size_t w = 1; w < n_workers; ++w) {
-        pool.emplace_back(run_body);
+// Persistent chunked parallel loop respecting both FLEX and global concurrency nesting guards.
+template <typename ChunkFn>
+inline std::size_t parallel_for_chunks_flex(
+    std::size_t count,
+    std::size_t min_items_per_worker,
+    int64_t total_work_units,
+    int64_t min_work_to_parallelize,
+    ChunkFn&& chunk_fn
+) {
+    if (count == 0) return 0;
+    if (flex_parallel_depth_slot() > 0 || tls_parallel_nesting_depth() > 0 ||
+        effective_worker_threads() <= 1 || total_work_units < min_work_to_parallelize) {
+        chunk_fn(0, count, 0, 1);
+        return 1;
     }
-    run_body();
-    for (auto& th : pool) th.join();
-    if (worker_exc) std::rethrow_exception(worker_exc);
+    return PersistentChunkWorkerPool::instance().run_chunks(
+        count,
+        min_items_per_worker,
+        total_work_units,
+        min_work_to_parallelize,
+        [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w) {
+            FlexParallelDepthGuard d_guard(true);
+            chunk_fn(lo, hi, w_idx, n_w);
+        }
+    );
+}
+
+// Bit-identical parallel max-norm residual `(max_i |a[i] - b[i]|, max_i |a[i]|)`.
+inline std::pair<double, double> max_diff_norm_parallel_(const cd* a, const cd* b, std::size_t n) {
+    std::array<double, 32> loc_diff{};
+    std::array<double, 32> loc_new{};
+    const std::size_t nw = parallel_for_chunks_flex(
+        n,
+        4096,
+        static_cast<int64_t>(n),
+        16384,
+        [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t) {
+            double md = 0.0;
+            double mn = 0.0;
+            for (std::size_t i = lo; i < hi; ++i) {
+                md = std::max(md, std::abs(a[i] - b[i]));
+                mn = std::max(mn, std::abs(a[i]));
+            }
+            loc_diff[w_idx] = md;
+            loc_new[w_idx] = mn;
+        }
+    );
+    double max_diff = 0.0;
+    double max_new = 0.0;
+    for (std::size_t w = 0; w < nw; ++w) {
+        max_diff = std::max(max_diff, loc_diff[w]);
+        max_new = std::max(max_new, loc_new[w]);
+    }
+    return {max_diff, max_new};
 }
 
 // Precomputed 1D DFT/FFT plan supporting arbitrary N >= 1 in O(N log N) via
@@ -883,18 +927,50 @@ inline std::pair<double, Eigen::VectorXd> compute_density_(
     const cd* hk_base = hk_override ? hk_override : model.h_k.data();
     Eigen::VectorXd occ = Eigen::VectorXd::Zero(m);
 
-    for (int ik = 0; ik < nk; ++ik) {
-        const cd* hk = hk_base + static_cast<std::size_t>(ik) * mm;
-        for (int a = 0; a < m; ++a) {
-            const double c2 = std::real(hk[static_cast<std::size_t>(a * m + a)]) - mu;
-            double sum_re = 0.0;
-            for (int l = 0; l < nt; ++l) {
-                const double om = grid.omegas[static_cast<std::size_t>(l)];
-                const cd g_aa = g_w[(static_cast<std::size_t>(l * nk + ik)) * mm + static_cast<std::size_t>(a * m + a)];
-                // Re[g_aa - 1/(i w) - c2/(i w)^2] = Re[g_aa] + c2 / w^2
-                sum_re += std::real(g_aa) + c2 / (om * om);
+    const int64_t work = static_cast<int64_t>(nt) * static_cast<int64_t>(nk) * static_cast<int64_t>(m);
+    if (work >= 8192 && nk >= 16) {
+        std::vector<double> occ_k(static_cast<std::size_t>(nk) * static_cast<std::size_t>(m), 0.0);
+        parallel_for_chunks_flex(
+            static_cast<std::size_t>(nk),
+            4,
+            work,
+            8192,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                for (std::size_t ik = lo; ik < hi; ++ik) {
+                    const cd* hk = hk_base + ik * mm;
+                    double* dst = occ_k.data() + ik * static_cast<std::size_t>(m);
+                    for (int a = 0; a < m; ++a) {
+                        const double c2 = std::real(hk[static_cast<std::size_t>(a * m + a)]) - mu;
+                        double sum_re = 0.0;
+                        for (int l = 0; l < nt; ++l) {
+                            const double om = grid.omegas[static_cast<std::size_t>(l)];
+                            const cd g_aa = g_w[(static_cast<std::size_t>(l) * static_cast<std::size_t>(nk) + ik) * mm +
+                                                static_cast<std::size_t>(a * m + a)];
+                            sum_re += std::real(g_aa) + c2 / (om * om);
+                        }
+                        dst[a] = grid.kT * sum_re + 0.5 - c2 * grid.beta * 0.25;
+                    }
+                }
             }
-            occ(a) += grid.kT * sum_re + 0.5 - c2 * grid.beta * 0.25;
+        );
+        for (int ik = 0; ik < nk; ++ik) {
+            const double* src = occ_k.data() + static_cast<std::size_t>(ik) * static_cast<std::size_t>(m);
+            for (int a = 0; a < m; ++a) occ(a) += src[a];
+        }
+    } else {
+        for (int ik = 0; ik < nk; ++ik) {
+            const cd* hk = hk_base + static_cast<std::size_t>(ik) * mm;
+            for (int a = 0; a < m; ++a) {
+                const double c2 = std::real(hk[static_cast<std::size_t>(a * m + a)]) - mu;
+                double sum_re = 0.0;
+                for (int l = 0; l < nt; ++l) {
+                    const double om = grid.omegas[static_cast<std::size_t>(l)];
+                    const cd g_aa = g_w[(static_cast<std::size_t>(l * nk + ik)) * mm + static_cast<std::size_t>(a * m + a)];
+                    // Re[g_aa - 1/(i w) - c2/(i w)^2] = Re[g_aa] + c2 / w^2
+                    sum_re += std::real(g_aa) + c2 / (om * om);
+                }
+                occ(a) += grid.kT * sum_re + 0.5 - c2 * grid.beta * 0.25;
+            }
         }
     }
     occ /= static_cast<double>(nk);
@@ -931,9 +1007,34 @@ inline RowMatXcd compute_density_matrix_(
 
     RowMatXcd g_sum = RowMatXcd::Zero(m, m);
     const std::size_t lk_tot = static_cast<std::size_t>(nt) * static_cast<std::size_t>(nk);
-    for (std::size_t lk = 0; lk < lk_tot; ++lk) {
-        Eigen::Map<const RowMatXcd> g_map(g_w + lk * mm, m, m);
-        g_sum.noalias() += g_map;
+    const int64_t work = static_cast<int64_t>(lk_tot * mm);
+    if (work >= 16384 && nk >= 16) {
+        std::vector<cd> g_k_sum(static_cast<std::size_t>(nk) * mm, cd(0.0, 0.0));
+        parallel_for_chunks_flex(
+            static_cast<std::size_t>(nk),
+            4,
+            work,
+            16384,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                for (std::size_t ik = lo; ik < hi; ++ik) {
+                    Eigen::Map<RowMatXcd> dst(g_k_sum.data() + ik * mm, m, m);
+                    for (int l = 0; l < nt; ++l) {
+                        Eigen::Map<const RowMatXcd> g_map(
+                            g_w + (static_cast<std::size_t>(l) * static_cast<std::size_t>(nk) + ik) * mm, m, m
+                        );
+                        dst.noalias() += g_map;
+                    }
+                }
+            }
+        );
+        for (int ik = 0; ik < nk; ++ik) {
+            g_sum.noalias() += Eigen::Map<const RowMatXcd>(g_k_sum.data() + static_cast<std::size_t>(ik) * mm, m, m);
+        }
+    } else {
+        for (std::size_t lk = 0; lk < lk_tot; ++lk) {
+            Eigen::Map<const RowMatXcd> g_map(g_w + lk * mm, m, m);
+            g_sum.noalias() += g_map;
+        }
     }
 
     const double inv_nk = 1.0 / static_cast<double>(nk);
@@ -982,23 +1083,54 @@ inline double compute_density_slope_(
     const double m_d = static_cast<double>(m);
     double total_k = 0.0;
 
-    for (int ik = 0; ik < nk; ++ik) {
-        double sum_l = 0.0;
-        for (int l = 0; l < nt; ++l) {
-            const double om = grid.omegas[static_cast<std::size_t>(l)];
-            const cd* g_mat = g_w + (static_cast<std::size_t>(l * nk + ik)) * mm;
-            double tr2_re = 0.0;
-            for (int a = 0; a < m; ++a) {
-                for (int b = 0; b < m; ++b) {
-                    const cd gab = g_mat[a * m + b];
-                    const cd gba = g_mat[b * m + a];
-                    tr2_re += std::real(gab) * std::real(gba) - std::imag(gab) * std::imag(gba);
+    const int64_t work = static_cast<int64_t>(nt) * static_cast<int64_t>(nk) * static_cast<int64_t>(mm);
+    if (work >= 8192 && nk >= 16) {
+        std::vector<double> slope_k(static_cast<std::size_t>(nk), 0.0);
+        parallel_for_chunks_flex(
+            static_cast<std::size_t>(nk),
+            4,
+            work,
+            8192,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                for (std::size_t ik = lo; ik < hi; ++ik) {
+                    double sum_l = 0.0;
+                    for (int l = 0; l < nt; ++l) {
+                        const double om = grid.omegas[static_cast<std::size_t>(l)];
+                        const cd* g_mat = g_w + (static_cast<std::size_t>(l) * static_cast<std::size_t>(nk) + ik) * mm;
+                        double tr2_re = 0.0;
+                        for (int a = 0; a < m; ++a) {
+                            for (int b = 0; b < m; ++b) {
+                                const cd gab = g_mat[a * m + b];
+                                const cd gba = g_mat[b * m + a];
+                                tr2_re += std::real(gab) * std::real(gba) - std::imag(gab) * std::imag(gba);
+                            }
+                        }
+                        sum_l += -tr2_re - m_d / (om * om);
+                    }
+                    slope_k[ik] = grid.kT * sum_l + m_d * grid.beta * 0.25;
                 }
             }
-            // Re[-tr(G^2) + m / (i w)^2] = -Re[tr(G^2)] - m / w^2
-            sum_l += -tr2_re - m_d / (om * om);
+        );
+        for (int ik = 0; ik < nk; ++ik) total_k += slope_k[static_cast<std::size_t>(ik)];
+    } else {
+        for (int ik = 0; ik < nk; ++ik) {
+            double sum_l = 0.0;
+            for (int l = 0; l < nt; ++l) {
+                const double om = grid.omegas[static_cast<std::size_t>(l)];
+                const cd* g_mat = g_w + (static_cast<std::size_t>(l * nk + ik)) * mm;
+                double tr2_re = 0.0;
+                for (int a = 0; a < m; ++a) {
+                    for (int b = 0; b < m; ++b) {
+                        const cd gab = g_mat[a * m + b];
+                        const cd gba = g_mat[b * m + a];
+                        tr2_re += std::real(gab) * std::real(gba) - std::imag(gab) * std::imag(gba);
+                    }
+                }
+                // Re[-tr(G^2) + m / (i w)^2] = -Re[tr(G^2)] - m / w^2
+                sum_l += -tr2_re - m_d / (om * om);
+            }
+            total_k += grid.kT * sum_l + m_d * grid.beta * 0.25;
         }
-        total_k += grid.kT * sum_l + m_d * grid.beta * 0.25;
     }
     return 2.0 * (total_k / static_cast<double>(nk));
 }
@@ -1239,38 +1371,58 @@ inline std::pair<double, double> compute_stoner_factors_(
     const int p = model.num_pairs;
     const std::size_t pp = static_cast<std::size_t>(p * p);
 
+    std::array<double, 32> loc_as;
+    std::array<double, 32> loc_ac;
+    loc_as.fill(-std::numeric_limits<double>::infinity());
+    loc_ac.fill(-std::numeric_limits<double>::infinity());
+
+    const int64_t work = static_cast<int64_t>(nk) * static_cast<int64_t>(p) * static_cast<int64_t>(p) * static_cast<int64_t>(p);
+    const std::size_t nw = parallel_for_chunks_flex(
+        static_cast<std::size_t>(nk),
+        4,
+        work,
+        1024,
+        [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t) {
+            Eigen::SelfAdjointEigenSolver<RowMatXcd> es(p);
+            Eigen::SelfAdjointEigenSolver<RowMatXcd> es_h(p);
+            RowMatXcd x_herm(p, p), root(p, p), tmp(p, p), h_mat(p, p);
+            double best_as = -std::numeric_limits<double>::infinity();
+            double best_ac = -std::numeric_limits<double>::infinity();
+            for (std::size_t iq = lo; iq < hi; ++iq) {
+                Eigen::Map<const RowMatXcd> x0_q(x0_static + iq * pp, p, p);
+                const cd* us_ptr = model.u_is_q_dependent
+                                       ? (model.u_spin_q.data() + iq * pp)
+                                       : model.u_spin_local.data();
+                const cd* uc_ptr = model.u_is_q_dependent
+                                       ? (model.u_charge_q.data() + iq * pp)
+                                       : model.u_charge_local.data();
+                Eigen::Map<const RowMatXcd> us_q(us_ptr, p, p);
+                Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p, p);
+
+                x_herm = 0.5 * (x0_q + x0_q.adjoint());
+                es.compute(x_herm);
+                Eigen::VectorXd s_eigs = es.eigenvalues().cwiseMax(0.0).cwiseSqrt();
+                root.noalias() = es.eigenvectors() * s_eigs.asDiagonal() * es.eigenvectors().adjoint();
+
+                tmp.noalias() = (interaction_scale * root) * us_q * root;
+                h_mat = 0.5 * (tmp + tmp.adjoint());
+                es_h.compute(h_mat, Eigen::EigenvaluesOnly);
+                best_as = std::max(best_as, es_h.eigenvalues().maxCoeff());
+
+                tmp.noalias() = (-interaction_scale * root) * uc_q * root;
+                h_mat = 0.5 * (tmp + tmp.adjoint());
+                es_h.compute(h_mat, Eigen::EigenvaluesOnly);
+                best_ac = std::max(best_ac, es_h.eigenvalues().maxCoeff());
+            }
+            loc_as[w_idx] = best_as;
+            loc_ac[w_idx] = best_ac;
+        }
+    );
     double max_as = -std::numeric_limits<double>::infinity();
     double max_ac = -std::numeric_limits<double>::infinity();
-
-    Eigen::SelfAdjointEigenSolver<RowMatXcd> es(p);
-    Eigen::SelfAdjointEigenSolver<RowMatXcd> es_h(p);
-    RowMatXcd x_herm(p, p), root(p, p), tmp(p, p), h_mat(p, p);
-
-    for (int iq = 0; iq < nk; ++iq) {
-        Eigen::Map<const RowMatXcd> x0_q(x0_static + static_cast<std::size_t>(iq) * pp, p, p);
-        const cd* us_ptr = model.u_is_q_dependent
-                               ? (model.u_spin_q.data() + static_cast<std::size_t>(iq) * pp)
-                               : model.u_spin_local.data();
-        const cd* uc_ptr = model.u_is_q_dependent
-                               ? (model.u_charge_q.data() + static_cast<std::size_t>(iq) * pp)
-                               : model.u_charge_local.data();
-        Eigen::Map<const RowMatXcd> us_q(us_ptr, p, p);
-        Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p, p);
-
-        x_herm = 0.5 * (x0_q + x0_q.adjoint());
-        es.compute(x_herm);
-        Eigen::VectorXd s_eigs = es.eigenvalues().cwiseMax(0.0).cwiseSqrt();
-        root.noalias() = es.eigenvectors() * s_eigs.asDiagonal() * es.eigenvectors().adjoint();
-
-        tmp.noalias() = (interaction_scale * root) * us_q * root;
-        h_mat = 0.5 * (tmp + tmp.adjoint());
-        es_h.compute(h_mat, Eigen::EigenvaluesOnly);
-        max_as = std::max(max_as, es_h.eigenvalues().maxCoeff());
-
-        tmp.noalias() = (-interaction_scale * root) * uc_q * root;
-        h_mat = 0.5 * (tmp + tmp.adjoint());
-        es_h.compute(h_mat, Eigen::EigenvaluesOnly);
-        max_ac = std::max(max_ac, es_h.eigenvalues().maxCoeff());
+    for (std::size_t w = 0; w < nw; ++w) {
+        max_as = std::max(max_as, loc_as[w]);
+        max_ac = std::max(max_ac, loc_ac[w]);
     }
     return {max_as, max_ac};
 }
@@ -1404,24 +1556,16 @@ inline void compute_flex_self_energy_(
               fft3_sc(f3_sz) {}
     };
 
-    // Parallelize across output orbital entries `(a, b)` when M >= 2, or parallelize across `(iq)` / `(j)` when M == 1.
+    // Parallelize across output orbital entries `(a, b)` when `M*M >= hw`, or parallelize across `(iq)` & `(j)` when `M*M < hw`.
     const std::size_t ab_tot = mm;
-    parallel_for_workers(
-        ab_tot,
-        [&]() {
-            return SelfEnergyTls(
-                static_cast<std::size_t>(nt + 1) * static_cast<std::size_t>(nk),
-                nt,
-                grid.fft_tau.scratch_len(),
-                fft3.scratch_len()
-            );
-        },
-        [&](std::size_t ab_idx, SelfEnergyTls& tls) {
+    const std::size_t hw_se = static_cast<std::size_t>(effective_worker_threads());
+    if (ab_tot < hw_se && hw_se > 1 && flex_parallel_depth_slot() == 0 && tls_parallel_nesting_depth() == 0) {
+        KameComplexBuf v_tau_pq(static_cast<std::size_t>(nt + 1) * static_cast<std::size_t>(nk));
+        for (std::size_t ab_idx = 0; ab_idx < ab_tot; ++ab_idx) {
             const int a = static_cast<int>(ab_idx / static_cast<std::size_t>(m));
             const int b = static_cast<int>(ab_idx % static_cast<std::size_t>(m));
             const auto& plist = pairs_by_second[static_cast<std::size_t>(a)];
             const auto& qlist = pairs_by_second[static_cast<std::size_t>(b)];
-
             for (int p : plist) {
                 const int c = model.pair_first[static_cast<std::size_t>(p)];
                 for (int q : qlist) {
@@ -1430,69 +1574,182 @@ inline void compute_flex_self_energy_(
                     const std::size_t qp = static_cast<std::size_t>(q * p_dim + p);
                     const std::size_t cd_off = static_cast<std::size_t>(c * m + d);
 
-                    // _boson_to_tau for element (p, q) at every iq
-                    for (int iq = 0; iq < nk; ++iq) {
-                        const cd c1 = vn_jump[static_cast<std::size_t>(iq) * pp + pq];
-                        tls.delta_m[0] = vn_pos[static_cast<std::size_t>(iq) * pp + pq];
-                        for (int m_idx = 1; m_idx < grid.n_freq; ++m_idx) {
-                            const cd vm = vn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + pq];
-                            const cd vm_qp = vn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + qp];
-                            tls.delta_m[static_cast<std::size_t>(m_idx)] =
-                                vm - c1 * grid.inv_iw_bos[static_cast<std::size_t>(m_idx)];
-                            tls.delta_m[static_cast<std::size_t>(nt - m_idx)] =
-                                std::conj(vm_qp) - c1 * grid.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
+                    parallel_for_chunks_flex(
+                        static_cast<std::size_t>(nk),
+                        4,
+                        static_cast<int64_t>(nk) * static_cast<int64_t>(nt),
+                        4096,
+                        [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                            KameComplexBuf delta_m(static_cast<std::size_t>(nt));
+                            KameComplexBuf fft_tau_sub(grid.fft_tau.scratch_len());
+                            for (std::size_t iq = lo; iq < hi; ++iq) {
+                                const cd c1 = vn_jump[iq * pp + pq];
+                                delta_m[0] = vn_pos[iq * pp + pq];
+                                for (int m_idx = 1; m_idx < grid.n_freq; ++m_idx) {
+                                    const cd vm = vn_pos[(static_cast<std::size_t>(m_idx) * static_cast<std::size_t>(nk) + iq) * pp + pq];
+                                    const cd vm_qp = vn_pos[(static_cast<std::size_t>(m_idx) * static_cast<std::size_t>(nk) + iq) * pp + qp];
+                                    delta_m[static_cast<std::size_t>(m_idx)] =
+                                        vm - c1 * grid.inv_iw_bos[static_cast<std::size_t>(m_idx)];
+                                    delta_m[static_cast<std::size_t>(nt - m_idx)] =
+                                        std::conj(vm_qp) - c1 * grid.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
+                                }
+                                const cd v_nyq_pq =
+                                    vn_pos[(static_cast<std::size_t>(grid.n_freq) * static_cast<std::size_t>(nk) + iq) * pp + pq] -
+                                    c1 * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
+                                const cd c1_qp = vn_jump[iq * pp + qp];
+                                const cd v_nyq_qp =
+                                    vn_pos[(static_cast<std::size_t>(grid.n_freq) * static_cast<std::size_t>(nk) + iq) * pp + qp] -
+                                    c1_qp * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
+                                delta_m[static_cast<std::size_t>(grid.n_freq)] = 0.5 * (v_nyq_pq + std::conj(v_nyq_qp));
+                                grid.boson_delta_to_tau_1d(
+                                    delta_m.data(),
+                                    c1,
+                                    v_tau_pq.data() + iq,
+                                    static_cast<std::size_t>(nk),
+                                    fft_tau_sub.data()
+                                );
+                            }
                         }
-                        // Nyquist mode m_idx = N (m = -N): subtract jump tail & Hermitian-symmetrize (p <-> q, conj)
-                        const cd v_nyq_pq =
-                            vn_pos[(static_cast<std::size_t>(grid.n_freq * nk + iq)) * pp + pq] -
-                            c1 * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
-                        const cd c1_qp = vn_jump[static_cast<std::size_t>(iq) * pp + qp];
-                        const cd v_nyq_qp =
-                            vn_pos[(static_cast<std::size_t>(grid.n_freq * nk + iq)) * pp + qp] -
-                            c1_qp * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
-                        tls.delta_m[static_cast<std::size_t>(grid.n_freq)] = 0.5 * (v_nyq_pq + std::conj(v_nyq_qp));
+                    );
 
-                        grid.boson_delta_to_tau_1d(
-                            tls.delta_m.data(),
-                            c1,
-                            tls.v_tau_pq.data() + iq,
-                            static_cast<std::size_t>(nk),
-                            tls.fft_tau_sub.data()
-                        );
-                    }
-
-                    // Spatial ifft3 (q -> r) and accumulate into sig_tau[j, ir, a, b]
-                    for (int j = 0; j <= nt; ++j) {
-                        cd* vr_j = tls.v_tau_pq.data() + static_cast<std::size_t>(j * nk);
-                        if (nk > 1) {
-                            fft3.exec(vr_j, true, tls.fft3_sc.data());
+                    parallel_for_chunks_flex(
+                        static_cast<std::size_t>(nt + 1),
+                        4,
+                        static_cast<int64_t>(nt + 1) * static_cast<int64_t>(nk),
+                        4096,
+                        [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                            KameComplexBuf fft3_sc(fft3.scratch_len());
+                            for (std::size_t j = lo; j < hi; ++j) {
+                                cd* vr_j = v_tau_pq.data() + j * static_cast<std::size_t>(nk);
+                                if (nk > 1) {
+                                    fft3.exec(vr_j, true, fft3_sc.data());
+                                }
+                                const cd* gr_j = g_r + j * g_tau_stride;
+                                cd* sig_j = sig_tau.data() + j * g_tau_stride;
+                                for (int ir = 0; ir < nk; ++ir) {
+                                    sig_j[static_cast<std::size_t>(ir) * mm + ab_idx] +=
+                                        vr_j[ir] * gr_j[static_cast<std::size_t>(ir) * mm + cd_off];
+                                }
+                            }
                         }
-                        const cd* gr_j = g_r + static_cast<std::size_t>(j) * g_tau_stride;
-                        cd* sig_j = sig_tau.data() + static_cast<std::size_t>(j) * g_tau_stride;
-                        for (int ir = 0; ir < nk; ++ir) {
-                            sig_j[static_cast<std::size_t>(ir) * mm + ab_idx] +=
-                                vr_j[ir] * gr_j[static_cast<std::size_t>(ir) * mm + cd_off];
-                        }
-                    }
-                }
-            }
-
-            // Spatial fft3 (r -> k) on sig_tau[j, :, a, b]
-            if (nk > 1) {
-                KameComplexBuf k_line(static_cast<std::size_t>(nk));
-                for (int j = 0; j <= nt; ++j) {
-                    cd* sig_j = sig_tau.data() + static_cast<std::size_t>(j) * g_tau_stride + ab_idx;
-                    for (int ir = 0; ir < nk; ++ir) {
-                        k_line[static_cast<std::size_t>(ir)] = sig_j[static_cast<std::size_t>(ir) * mm];
-                    }
-                    fft3.exec(k_line.data(), false, tls.fft3_sc.data());
-                    for (int ik = 0; ik < nk; ++ik) {
-                        sig_j[static_cast<std::size_t>(ik) * mm] = k_line[static_cast<std::size_t>(ik)];
-                    }
+                    );
                 }
             }
         }
-    );
+        if (nk > 1) {
+            const std::size_t jab_tot = static_cast<std::size_t>(nt + 1) * ab_tot;
+            parallel_for_chunks_flex(
+                jab_tot,
+                4,
+                static_cast<int64_t>(jab_tot) * static_cast<int64_t>(nk),
+                4096,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    KameComplexBuf k_line(static_cast<std::size_t>(nk));
+                    KameComplexBuf fft3_sc(fft3.scratch_len());
+                    for (std::size_t jab = lo; jab < hi; ++jab) {
+                        const std::size_t j = jab / ab_tot;
+                        const std::size_t ab_idx = jab % ab_tot;
+                        cd* sig_j = sig_tau.data() + j * g_tau_stride + ab_idx;
+                        for (int ir = 0; ir < nk; ++ir) {
+                            k_line[static_cast<std::size_t>(ir)] = sig_j[static_cast<std::size_t>(ir) * mm];
+                        }
+                        fft3.exec(k_line.data(), false, fft3_sc.data());
+                        for (int ik = 0; ik < nk; ++ik) {
+                            sig_j[static_cast<std::size_t>(ik) * mm] = k_line[static_cast<std::size_t>(ik)];
+                        }
+                    }
+                }
+            );
+        }
+    } else {
+        parallel_for_workers(
+            ab_tot,
+            [&]() {
+                return SelfEnergyTls(
+                    static_cast<std::size_t>(nt + 1) * static_cast<std::size_t>(nk),
+                    nt,
+                    grid.fft_tau.scratch_len(),
+                    fft3.scratch_len()
+                );
+            },
+            [&](std::size_t ab_idx, SelfEnergyTls& tls) {
+                const int a = static_cast<int>(ab_idx / static_cast<std::size_t>(m));
+                const int b = static_cast<int>(ab_idx % static_cast<std::size_t>(m));
+                const auto& plist = pairs_by_second[static_cast<std::size_t>(a)];
+                const auto& qlist = pairs_by_second[static_cast<std::size_t>(b)];
+
+                for (int p : plist) {
+                    const int c = model.pair_first[static_cast<std::size_t>(p)];
+                    for (int q : qlist) {
+                        const int d = model.pair_first[static_cast<std::size_t>(q)];
+                        const std::size_t pq = static_cast<std::size_t>(p * p_dim + q);
+                        const std::size_t qp = static_cast<std::size_t>(q * p_dim + p);
+                        const std::size_t cd_off = static_cast<std::size_t>(c * m + d);
+
+                        // _boson_to_tau for element (p, q) at every iq
+                        for (int iq = 0; iq < nk; ++iq) {
+                            const cd c1 = vn_jump[static_cast<std::size_t>(iq) * pp + pq];
+                            tls.delta_m[0] = vn_pos[static_cast<std::size_t>(iq) * pp + pq];
+                            for (int m_idx = 1; m_idx < grid.n_freq; ++m_idx) {
+                                const cd vm = vn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + pq];
+                                const cd vm_qp = vn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + qp];
+                                tls.delta_m[static_cast<std::size_t>(m_idx)] =
+                                    vm - c1 * grid.inv_iw_bos[static_cast<std::size_t>(m_idx)];
+                                tls.delta_m[static_cast<std::size_t>(nt - m_idx)] =
+                                    std::conj(vm_qp) - c1 * grid.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
+                            }
+                            // Nyquist mode m_idx = N (m = -N): subtract jump tail & Hermitian-symmetrize (p <-> q, conj)
+                            const cd v_nyq_pq =
+                                vn_pos[(static_cast<std::size_t>(grid.n_freq * nk + iq)) * pp + pq] -
+                                c1 * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
+                            const cd c1_qp = vn_jump[static_cast<std::size_t>(iq) * pp + qp];
+                            const cd v_nyq_qp =
+                                vn_pos[(static_cast<std::size_t>(grid.n_freq * nk + iq)) * pp + qp] -
+                                c1_qp * grid.inv_iw_bos[static_cast<std::size_t>(grid.n_freq)];
+                            tls.delta_m[static_cast<std::size_t>(grid.n_freq)] = 0.5 * (v_nyq_pq + std::conj(v_nyq_qp));
+
+                            grid.boson_delta_to_tau_1d(
+                                tls.delta_m.data(),
+                                c1,
+                                tls.v_tau_pq.data() + iq,
+                                static_cast<std::size_t>(nk),
+                                tls.fft_tau_sub.data()
+                            );
+                        }
+
+                        // Spatial ifft3 (q -> r) and accumulate into sig_tau[j, ir, a, b]
+                        for (int j = 0; j <= nt; ++j) {
+                            cd* vr_j = tls.v_tau_pq.data() + static_cast<std::size_t>(j * nk);
+                            if (nk > 1) {
+                                fft3.exec(vr_j, true, tls.fft3_sc.data());
+                            }
+                            const cd* gr_j = g_r + static_cast<std::size_t>(j) * g_tau_stride;
+                            cd* sig_j = sig_tau.data() + static_cast<std::size_t>(j) * g_tau_stride;
+                            for (int ir = 0; ir < nk; ++ir) {
+                                sig_j[static_cast<std::size_t>(ir) * mm + ab_idx] +=
+                                    vr_j[ir] * gr_j[static_cast<std::size_t>(ir) * mm + cd_off];
+                            }
+                        }
+                    }
+                }
+
+                // Spatial fft3 (r -> k) on sig_tau[j, :, a, b]
+                if (nk > 1) {
+                    KameComplexBuf k_line(static_cast<std::size_t>(nk));
+                    for (int j = 0; j <= nt; ++j) {
+                        cd* sig_j = sig_tau.data() + static_cast<std::size_t>(j) * g_tau_stride + ab_idx;
+                        for (int ir = 0; ir < nk; ++ir) {
+                            k_line[static_cast<std::size_t>(ir)] = sig_j[static_cast<std::size_t>(ir) * mm];
+                        }
+                        fft3.exec(k_line.data(), false, tls.fft3_sc.data());
+                        for (int ik = 0; ik < nk; ++ik) {
+                            sig_j[static_cast<std::size_t>(ik) * mm] = k_line[static_cast<std::size_t>(ik)];
+                        }
+                    }
+                }
+            }
+        );
+    }
 
     // 3. Transform sig_tau(k, tau_j) -> Sigma(k, i w_l) across all (ik, a, b)
     const std::size_t kab_tot = static_cast<std::size_t>(nk) * mm;
@@ -1529,12 +1786,22 @@ public:
     ) {
         const std::size_t split = std::min(split_idx, dim_);
         auto linear_fallback = [&]() {
-            for (std::size_t i = 0; i < split; ++i) {
-                sig_next_out[i] = (1.0 - mix_first) * sig_cur[i] + mix_first * sig_new[i];
-            }
-            for (std::size_t i = split; i < dim_; ++i) {
-                sig_next_out[i] = (1.0 - mix_second) * sig_cur[i] + mix_second * sig_new[i];
-            }
+            parallel_for_chunks_flex(
+                dim_,
+                4096,
+                static_cast<int64_t>(dim_),
+                16384,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    const std::size_t hi1 = std::min(hi, split);
+                    for (std::size_t i = lo; i < hi1; ++i) {
+                        sig_next_out[i] = (1.0 - mix_first) * sig_cur[i] + mix_first * sig_new[i];
+                    }
+                    const std::size_t lo2 = std::max(lo, split);
+                    for (std::size_t i = lo2; i < hi; ++i) {
+                        sig_next_out[i] = (1.0 - mix_second) * sig_cur[i] + mix_second * sig_new[i];
+                    }
+                }
+            );
         };
         if (max_hist_ < 2) {
             linear_fallback();
@@ -1545,10 +1812,18 @@ public:
             resids_.erase(resids_.begin());
         }
         KameComplexBuf s_buf(dim_), r_buf(dim_);
-        std::memcpy(s_buf.data(), sig_cur, dim_ * sizeof(cd));
-        for (std::size_t i = 0; i < dim_; ++i) {
-            r_buf[i] = sig_new[i] - sig_cur[i];
-        }
+        parallel_for_chunks_flex(
+            dim_,
+            4096,
+            static_cast<int64_t>(dim_),
+            16384,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                std::memcpy(s_buf.data() + lo, sig_cur + lo, (hi - lo) * sizeof(cd));
+                for (std::size_t i = lo; i < hi; ++i) {
+                    r_buf[i] = sig_new[i] - sig_cur[i];
+                }
+            }
+        );
         sigs_.push_back(std::move(s_buf));
         resids_.push_back(std::move(r_buf));
 
@@ -1560,19 +1835,57 @@ public:
 
         Eigen::MatrixXd kkt = Eigen::MatrixXd::Zero(m + 1, m + 1);
         double max_diag = 0.0;
-        for (int i = 0; i < m; ++i) {
-            for (int j = i; j < m; ++j) {
-                double dot_re = 0.0;
-                const cd* ri = resids_[static_cast<std::size_t>(i)].data();
-                const cd* rj = resids_[static_cast<std::size_t>(j)].data();
-                for (std::size_t k = 0; k < dim_; ++k) {
-                    dot_re += std::real(ri[k]) * std::real(rj[k]) + std::imag(ri[k]) * std::imag(rj[k]);
+        const int n_pairs_kkt = (m * (m + 1)) / 2;
+        if (dim_ >= 32768) {
+            std::vector<double> partials(static_cast<std::size_t>(32 * n_pairs_kkt), 0.0);
+            const std::size_t nw = parallel_for_chunks_flex(
+                dim_,
+                4096,
+                static_cast<int64_t>(dim_) * static_cast<int64_t>(n_pairs_kkt),
+                32768,
+                [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t) {
+                    int p_idx = 0;
+                    for (int i = 0; i < m; ++i) {
+                        const cd* ri = resids_[static_cast<std::size_t>(i)].data();
+                        for (int j = i; j < m; ++j, ++p_idx) {
+                            const cd* rj = resids_[static_cast<std::size_t>(j)].data();
+                            double dot_re = 0.0;
+                            for (std::size_t k = lo; k < hi; ++k) {
+                                dot_re += std::real(ri[k]) * std::real(rj[k]) + std::imag(ri[k]) * std::imag(rj[k]);
+                            }
+                            partials[w_idx * static_cast<std::size_t>(n_pairs_kkt) + static_cast<std::size_t>(p_idx)] = dot_re;
+                        }
+                    }
                 }
-                kkt(i, j) = kkt(j, i) = dot_re;
-                if (i == j) max_diag = std::max(max_diag, dot_re);
+            );
+            int p_idx = 0;
+            for (int i = 0; i < m; ++i) {
+                for (int j = i; j < m; ++j, ++p_idx) {
+                    double dot_re = 0.0;
+                    for (std::size_t w = 0; w < nw; ++w) {
+                        dot_re += partials[w * static_cast<std::size_t>(n_pairs_kkt) + static_cast<std::size_t>(p_idx)];
+                    }
+                    kkt(i, j) = kkt(j, i) = dot_re;
+                    if (i == j) max_diag = std::max(max_diag, dot_re);
+                }
+                kkt(i, m) = 1.0;
+                kkt(m, i) = 1.0;
             }
-            kkt(i, m) = 1.0;
-            kkt(m, i) = 1.0;
+        } else {
+            for (int i = 0; i < m; ++i) {
+                for (int j = i; j < m; ++j) {
+                    double dot_re = 0.0;
+                    const cd* ri = resids_[static_cast<std::size_t>(i)].data();
+                    const cd* rj = resids_[static_cast<std::size_t>(j)].data();
+                    for (std::size_t k = 0; k < dim_; ++k) {
+                        dot_re += std::real(ri[k]) * std::real(rj[k]) + std::imag(ri[k]) * std::imag(rj[k]);
+                    }
+                    kkt(i, j) = kkt(j, i) = dot_re;
+                    if (i == j) max_diag = std::max(max_diag, dot_re);
+                }
+                kkt(i, m) = 1.0;
+                kkt(m, i) = 1.0;
+            }
         }
         if (!(max_diag > 0.0)) {
             linear_fallback();
@@ -1589,18 +1902,28 @@ public:
             return false;
         }
 
-        std::fill_n(sig_next_out, dim_, cd(0.0, 0.0));
-        for (int j = 0; j < m; ++j) {
-            const double cj = sol(j);
-            const cd* sj = sigs_[static_cast<std::size_t>(j)].data();
-            const cd* rj = resids_[static_cast<std::size_t>(j)].data();
-            for (std::size_t i = 0; i < split; ++i) {
-                sig_next_out[i] += cj * (sj[i] + mix_first * rj[i]);
+        parallel_for_chunks_flex(
+            dim_,
+            4096,
+            static_cast<int64_t>(dim_) * static_cast<int64_t>(m),
+            16384,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                std::fill_n(sig_next_out + lo, hi - lo, cd(0.0, 0.0));
+                const std::size_t hi1 = std::min(hi, split);
+                const std::size_t lo2 = std::max(lo, split);
+                for (int j = 0; j < m; ++j) {
+                    const double cj = sol(j);
+                    const cd* sj = sigs_[static_cast<std::size_t>(j)].data();
+                    const cd* rj = resids_[static_cast<std::size_t>(j)].data();
+                    for (std::size_t i = lo; i < hi1; ++i) {
+                        sig_next_out[i] += cj * (sj[i] + mix_first * rj[i]);
+                    }
+                    for (std::size_t i = lo2; i < hi; ++i) {
+                        sig_next_out[i] += cj * (sj[i] + mix_second * rj[i]);
+                    }
+                }
             }
-            for (std::size_t i = split; i < dim_; ++i) {
-                sig_next_out[i] += cj * (sj[i] + mix_second * rj[i]);
-            }
-        }
+        );
         return true;
     }
 
@@ -1864,12 +2187,7 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                 }
                 compute_flex_self_energy_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), frac, sig_new.data());
 
-                double max_diff = 0.0;
-                double max_new = 0.0;
-                for (std::size_t i = 0; i < sig_elems; ++i) {
-                    max_diff = std::max(max_diff, std::abs(sig_new[i] - sig_try[i]));
-                    max_new = std::max(max_new, std::abs(sig_new[i]));
-                }
+                auto [max_diff, max_new] = max_diff_norm_parallel_(sig_new.data(), sig_try.data(), sig_elems);
                 const double dyn_diff = max_diff / std::max(max_new, 1.0e-300);
 
                 const RowMatXcd dm_try = compute_density_matrix_(model, grid, g_try.data(), mu_try, hk_eff.data());
@@ -2068,12 +2386,7 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
             }
             compute_flex_self_energy_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), frac, sig_new.data());
 
-            double max_diff = 0.0;
-            double max_new = 0.0;
-            for (std::size_t i = 0; i < sig_elems; ++i) {
-                max_diff = std::max(max_diff, std::abs(sig_new[i] - sig_try[i]));
-                max_new = std::max(max_new, std::abs(sig_new[i]));
-            }
+            auto [max_diff, max_new] = max_diff_norm_parallel_(sig_new.data(), sig_try.data(), sig_elems);
             const double diff = max_diff / std::max(max_new, 1.0e-300);
 
             diis.step(sig_try.data(), sig_new.data(), mix, sig_try.data());
@@ -2210,19 +2523,27 @@ public:
         green_.resize(g_elems);
         std::memcpy(green_.data(), green_ptr, g_elems * sizeof(cd));
         g_rev_t_.resize(g_elems);
-        for (int l = 0; l < nt; ++l) {
-            const int l_rev = nt - 1 - l;
-            for (int ik = 0; ik < nk; ++ik) {
-                const int mk = fft3_.minus_index(ik);
-                const cd* src = green_.data() + (static_cast<std::size_t>(l_rev * nk + mk)) * mm;
-                cd* dst = g_rev_t_.data() + (static_cast<std::size_t>(l * nk + ik)) * mm;
-                for (int a = 0; a < m; ++a) {
-                    for (int b = 0; b < m; ++b) {
-                        dst[a * m + b] = src[b * m + a];
+        parallel_for_chunks_flex(
+            static_cast<std::size_t>(nt),
+            2,
+            static_cast<int64_t>(g_elems),
+            8192,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                for (std::size_t l = lo; l < hi; ++l) {
+                    const int l_rev = nt - 1 - static_cast<int>(l);
+                    for (int ik = 0; ik < nk; ++ik) {
+                        const int mk = fft3_.minus_index(ik);
+                        const cd* src = green_.data() + (static_cast<std::size_t>(l_rev * nk + mk)) * mm;
+                        cd* dst = g_rev_t_.data() + (l * static_cast<std::size_t>(nk) + static_cast<std::size_t>(ik)) * mm;
+                        for (int a = 0; a < m; ++a) {
+                            for (int b = 0; b < m; ++b) {
+                                dst[a * m + b] = src[b * m + a];
+                            }
+                        }
                     }
                 }
             }
-        }
+        );
 
         const double c_spin = (channel_ == "singlet") ? 1.5 : -0.5;
         const double c_charge = -0.5;
@@ -2246,45 +2567,61 @@ public:
         }
 
         if (vertex_ == "static") {
-            Eigen::PartialPivLU<RowMatXcd> lu(p_dim);
-            RowMatXcd eye = RowMatXcd::Identity(p_dim, p_dim);
-            RowMatXcd lhs(p_dim, p_dim), cs(p_dim, p_dim), cc(p_dim, p_dim);
-            for (int iq = 0; iq < nk; ++iq) {
-                const cd* us_ptr = model_.u_is_q_dependent
-                                       ? (model_.u_spin_q.data() + static_cast<std::size_t>(iq) * pp)
-                                       : model_.u_spin_local.data();
-                const cd* uc_ptr = model_.u_is_q_dependent
-                                       ? (model_.u_charge_q.data() + static_cast<std::size_t>(iq) * pp)
-                                       : model_.u_charge_local.data();
-                Eigen::Map<const RowMatXcd> us_q(us_ptr, p_dim, p_dim);
-                Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p_dim, p_dim);
-                Eigen::Map<const RowMatXcd> x0_q(x0_full_or_pos_ptr + static_cast<std::size_t>(iq) * pp, p_dim, p_dim);
-                lhs = eye - x0_q * us_q;
-                lu.compute(lhs);
-                cs.noalias() = lu.solve(x0_q);
-                lhs = eye + x0_q * uc_q;
-                lu.compute(lhs);
-                cc.noalias() = lu.solve(x0_q);
-                Eigen::Map<RowMatXcd> minf_q(inf_r_.data() + static_cast<std::size_t>(iq) * pp, p_dim, p_dim);
-                minf_q.noalias() += c_spin * (us_q * cs * us_q) + c_charge * (uc_q * cc * uc_q);
-            }
+            parallel_for_chunks_flex(
+                static_cast<std::size_t>(nk),
+                4,
+                static_cast<int64_t>(nk) * static_cast<int64_t>(p_dim * p_dim * p_dim),
+                1024,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    Eigen::PartialPivLU<RowMatXcd> lu(p_dim);
+                    RowMatXcd eye = RowMatXcd::Identity(p_dim, p_dim);
+                    RowMatXcd lhs(p_dim, p_dim), cs(p_dim, p_dim), cc(p_dim, p_dim);
+                    for (std::size_t iq = lo; iq < hi; ++iq) {
+                        const cd* us_ptr = model_.u_is_q_dependent
+                                               ? (model_.u_spin_q.data() + iq * pp)
+                                               : model_.u_spin_local.data();
+                        const cd* uc_ptr = model_.u_is_q_dependent
+                                               ? (model_.u_charge_q.data() + iq * pp)
+                                               : model_.u_charge_local.data();
+                        Eigen::Map<const RowMatXcd> us_q(us_ptr, p_dim, p_dim);
+                        Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p_dim, p_dim);
+                        Eigen::Map<const RowMatXcd> x0_q(x0_full_or_pos_ptr + iq * pp, p_dim, p_dim);
+                        lhs = eye - x0_q * us_q;
+                        lu.compute(lhs);
+                        cs.noalias() = lu.solve(x0_q);
+                        lhs = eye + x0_q * uc_q;
+                        lu.compute(lhs);
+                        cc.noalias() = lu.solve(x0_q);
+                        Eigen::Map<RowMatXcd> minf_q(inf_r_.data() + iq * pp, p_dim, p_dim);
+                        minf_q.noalias() += c_spin * (us_q * cs * us_q) + c_charge * (uc_q * cc * uc_q);
+                    }
+                }
+            );
         } else if (vertex_ == "dynamic") {
             // Solve dynamic pairing vertex at m = 0..N (positive + Nyquist)
             KameComplexBuf dyn_pos(static_cast<std::size_t>(n_pos) * static_cast<std::size_t>(nk) * pp);
             KameComplexBuf dyn_jump(static_cast<std::size_t>(nk) * pp);
-            for (int iq = 0; iq < nk; ++iq) {
-                const cd* us_ptr = model_.u_is_q_dependent
-                                       ? (model_.u_spin_q.data() + static_cast<std::size_t>(iq) * pp)
-                                       : model_.u_spin_local.data();
-                const cd* uc_ptr = model_.u_is_q_dependent
-                                       ? (model_.u_charge_q.data() + static_cast<std::size_t>(iq) * pp)
-                                       : model_.u_charge_local.data();
-                Eigen::Map<const RowMatXcd> us_q(us_ptr, p_dim, p_dim);
-                Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p_dim, p_dim);
-                Eigen::Map<const RowMatXcd> jmp_q(x0_jump_ptr + static_cast<std::size_t>(iq) * pp, p_dim, p_dim);
-                Eigen::Map<RowMatXcd> dj_q(dyn_jump.data() + static_cast<std::size_t>(iq) * pp, p_dim, p_dim);
-                dj_q.noalias() = c_spin * (us_q * jmp_q * us_q) + c_charge * (uc_q * jmp_q * uc_q);
-            }
+            parallel_for_chunks_flex(
+                static_cast<std::size_t>(nk),
+                4,
+                static_cast<int64_t>(nk) * static_cast<int64_t>(p_dim * p_dim * p_dim),
+                1024,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    for (std::size_t iq = lo; iq < hi; ++iq) {
+                        const cd* us_ptr = model_.u_is_q_dependent
+                                               ? (model_.u_spin_q.data() + iq * pp)
+                                               : model_.u_spin_local.data();
+                        const cd* uc_ptr = model_.u_is_q_dependent
+                                               ? (model_.u_charge_q.data() + iq * pp)
+                                               : model_.u_charge_local.data();
+                        Eigen::Map<const RowMatXcd> us_q(us_ptr, p_dim, p_dim);
+                        Eigen::Map<const RowMatXcd> uc_q(uc_ptr, p_dim, p_dim);
+                        Eigen::Map<const RowMatXcd> jmp_q(x0_jump_ptr + iq * pp, p_dim, p_dim);
+                        Eigen::Map<RowMatXcd> dj_q(dyn_jump.data() + iq * pp, p_dim, p_dim);
+                        dj_q.noalias() = c_spin * (us_q * jmp_q * us_q) + c_charge * (uc_q * jmp_q * uc_q);
+                    }
+                }
+            );
 
             struct DynTls {
                 Eigen::PartialPivLU<RowMatXcd> lu;
@@ -2331,70 +2668,146 @@ public:
                       k_line(static_cast<std::size_t>(nk_in)),
                       fft3_sc(f3_sz) {}
             };
-            parallel_for_workers(
-                pp,
-                [&]() { return BosTls(nt, grid_.fft_tau.scratch_len(), nk, fft3_.scratch_len()); },
-                [&](std::size_t pq_idx, BosTls& tls) {
+            const std::size_t hw_bos = static_cast<std::size_t>(effective_worker_threads());
+            if (pp < hw_bos && hw_bos > 1 && flex_parallel_depth_slot() == 0 && tls_parallel_nesting_depth() == 0) {
+                for (std::size_t pq_idx = 0; pq_idx < pp; ++pq_idx) {
                     const int i_p = static_cast<int>(pq_idx / static_cast<std::size_t>(p_dim));
                     const int j_p = static_cast<int>(pq_idx % static_cast<std::size_t>(p_dim));
                     const std::size_t qp_idx = static_cast<std::size_t>(j_p * p_dim + i_p);
-                    for (int iq = 0; iq < nk; ++iq) {
-                        const cd c1 = dyn_jump[static_cast<std::size_t>(iq) * pp + pq_idx];
-                        tls.delta_m[0] = dyn_pos[static_cast<std::size_t>(iq) * pp + pq_idx];
-                        for (int m_idx = 1; m_idx < grid_.n_freq; ++m_idx) {
-                            const cd dm = dyn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + pq_idx];
-                            const cd dm_qp = dyn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + qp_idx];
-                            tls.delta_m[static_cast<std::size_t>(m_idx)] =
-                                dm - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(m_idx)];
-                            tls.delta_m[static_cast<std::size_t>(nt - m_idx)] =
-                                std::conj(dm_qp) - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
+                    parallel_for_chunks_flex(
+                        static_cast<std::size_t>(nk),
+                        4,
+                        static_cast<int64_t>(nk) * static_cast<int64_t>(nt),
+                        4096,
+                        [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                            KameComplexBuf delta_m(static_cast<std::size_t>(nt));
+                            KameComplexBuf sub_sc(grid_.fft_tau.scratch_len());
+                            for (std::size_t iq = lo; iq < hi; ++iq) {
+                                const cd c1 = dyn_jump[iq * pp + pq_idx];
+                                delta_m[0] = dyn_pos[iq * pp + pq_idx];
+                                for (int m_idx = 1; m_idx < grid_.n_freq; ++m_idx) {
+                                    const cd dm = dyn_pos[(static_cast<std::size_t>(m_idx) * static_cast<std::size_t>(nk) + iq) * pp + pq_idx];
+                                    const cd dm_qp = dyn_pos[(static_cast<std::size_t>(m_idx) * static_cast<std::size_t>(nk) + iq) * pp + qp_idx];
+                                    delta_m[static_cast<std::size_t>(m_idx)] =
+                                        dm - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(m_idx)];
+                                    delta_m[static_cast<std::size_t>(nt - m_idx)] =
+                                        std::conj(dm_qp) - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
+                                }
+                                const cd c1_qp = dyn_jump[iq * pp + qp_idx];
+                                const cd nyq_pq =
+                                    dyn_pos[(static_cast<std::size_t>(grid_.n_freq) * static_cast<std::size_t>(nk) + iq) * pp + pq_idx] -
+                                    c1 * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
+                                const cd nyq_qp =
+                                    dyn_pos[(static_cast<std::size_t>(grid_.n_freq) * static_cast<std::size_t>(nk) + iq) * pp + qp_idx] -
+                                    c1_qp * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
+                                delta_m[static_cast<std::size_t>(grid_.n_freq)] = 0.5 * (nyq_pq + std::conj(nyq_qp));
+                                grid_.boson_delta_to_tau_1d(
+                                    delta_m.data(),
+                                    c1,
+                                    dyn_r_.data() + iq * pp + pq_idx,
+                                    static_cast<std::size_t>(nk) * pp,
+                                    sub_sc.data()
+                                );
+                            }
                         }
-                        const cd c1_qp = dyn_jump[static_cast<std::size_t>(iq) * pp + qp_idx];
-                        const cd nyq_pq =
-                            dyn_pos[(static_cast<std::size_t>(grid_.n_freq * nk + iq)) * pp + pq_idx] -
-                            c1 * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
-                        const cd nyq_qp =
-                            dyn_pos[(static_cast<std::size_t>(grid_.n_freq * nk + iq)) * pp + qp_idx] -
-                            c1_qp * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
-                        tls.delta_m[static_cast<std::size_t>(grid_.n_freq)] = 0.5 * (nyq_pq + std::conj(nyq_qp));
-
-                        grid_.boson_delta_to_tau_1d(
-                            tls.delta_m.data(),
-                            c1,
-                            dyn_r_.data() + static_cast<std::size_t>(iq) * pp + pq_idx,
-                            static_cast<std::size_t>(nk) * pp,
-                            tls.sub_sc.data()
+                    );
+                    if (nk > 1) {
+                        parallel_for_chunks_flex(
+                            static_cast<std::size_t>(nt + 1),
+                            4,
+                            static_cast<int64_t>(nt + 1) * static_cast<int64_t>(nk),
+                            4096,
+                            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                                KameComplexBuf k_line(static_cast<std::size_t>(nk));
+                                KameComplexBuf fft3_sc(fft3_.scratch_len());
+                                for (std::size_t j_t = lo; j_t < hi; ++j_t) {
+                                    cd* base = dyn_r_.data() + j_t * static_cast<std::size_t>(nk) * pp + pq_idx;
+                                    for (int iq = 0; iq < nk; ++iq) {
+                                        k_line[static_cast<std::size_t>(iq)] = base[static_cast<std::size_t>(iq) * pp];
+                                    }
+                                    fft3_.exec(k_line.data(), true, fft3_sc.data());
+                                    for (int ir = 0; ir < nk; ++ir) {
+                                        base[static_cast<std::size_t>(ir) * pp] = k_line[static_cast<std::size_t>(ir)];
+                                    }
+                                }
+                            }
                         );
                     }
-                    if (nk > 1) {
-                        for (int j_t = 0; j_t <= nt; ++j_t) {
-                            cd* base = dyn_r_.data() + static_cast<std::size_t>(j_t * nk) * pp + pq_idx;
-                            for (int iq = 0; iq < nk; ++iq) {
-                                tls.k_line[static_cast<std::size_t>(iq)] = base[static_cast<std::size_t>(iq) * pp];
+                }
+            } else {
+                parallel_for_workers(
+                    pp,
+                    [&]() { return BosTls(nt, grid_.fft_tau.scratch_len(), nk, fft3_.scratch_len()); },
+                    [&](std::size_t pq_idx, BosTls& tls) {
+                        const int i_p = static_cast<int>(pq_idx / static_cast<std::size_t>(p_dim));
+                        const int j_p = static_cast<int>(pq_idx % static_cast<std::size_t>(p_dim));
+                        const std::size_t qp_idx = static_cast<std::size_t>(j_p * p_dim + i_p);
+                        for (int iq = 0; iq < nk; ++iq) {
+                            const cd c1 = dyn_jump[static_cast<std::size_t>(iq) * pp + pq_idx];
+                            tls.delta_m[0] = dyn_pos[static_cast<std::size_t>(iq) * pp + pq_idx];
+                            for (int m_idx = 1; m_idx < grid_.n_freq; ++m_idx) {
+                                const cd dm = dyn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + pq_idx];
+                                const cd dm_qp = dyn_pos[(static_cast<std::size_t>(m_idx * nk + iq)) * pp + qp_idx];
+                                tls.delta_m[static_cast<std::size_t>(m_idx)] =
+                                    dm - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(m_idx)];
+                                tls.delta_m[static_cast<std::size_t>(nt - m_idx)] =
+                                    std::conj(dm_qp) - c1 * grid_.inv_iw_bos[static_cast<std::size_t>(nt - m_idx)];
                             }
-                            fft3_.exec(tls.k_line.data(), true, tls.fft3_sc.data());
-                            for (int ir = 0; ir < nk; ++ir) {
-                                base[static_cast<std::size_t>(ir) * pp] = tls.k_line[static_cast<std::size_t>(ir)];
+                            const cd c1_qp = dyn_jump[static_cast<std::size_t>(iq) * pp + qp_idx];
+                            const cd nyq_pq =
+                                dyn_pos[(static_cast<std::size_t>(grid_.n_freq * nk + iq)) * pp + pq_idx] -
+                                c1 * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
+                            const cd nyq_qp =
+                                dyn_pos[(static_cast<std::size_t>(grid_.n_freq * nk + iq)) * pp + qp_idx] -
+                                c1_qp * grid_.inv_iw_bos[static_cast<std::size_t>(grid_.n_freq)];
+                            tls.delta_m[static_cast<std::size_t>(grid_.n_freq)] = 0.5 * (nyq_pq + std::conj(nyq_qp));
+
+                            grid_.boson_delta_to_tau_1d(
+                                tls.delta_m.data(),
+                                c1,
+                                dyn_r_.data() + static_cast<std::size_t>(iq) * pp + pq_idx,
+                                static_cast<std::size_t>(nk) * pp,
+                                tls.sub_sc.data()
+                            );
+                        }
+                        if (nk > 1) {
+                            for (int j_t = 0; j_t <= nt; ++j_t) {
+                                cd* base = dyn_r_.data() + static_cast<std::size_t>(j_t * nk) * pp + pq_idx;
+                                for (int iq = 0; iq < nk; ++iq) {
+                                    tls.k_line[static_cast<std::size_t>(iq)] = base[static_cast<std::size_t>(iq) * pp];
+                                }
+                                fft3_.exec(tls.k_line.data(), true, tls.fft3_sc.data());
+                                for (int ir = 0; ir < nk; ++ir) {
+                                    base[static_cast<std::size_t>(ir) * pp] = tls.k_line[static_cast<std::size_t>(ir)];
+                                }
                             }
                         }
                     }
-                }
-            );
+                );
+            }
         }
 
         // Spatial ifft3 on inf_r_ (q -> r)
         if (nk > 1) {
-            KameComplexBuf k_line(static_cast<std::size_t>(nk));
-            KameComplexBuf fft3_sc(fft3_.scratch_len());
-            for (std::size_t pq_idx = 0; pq_idx < pp; ++pq_idx) {
-                for (int iq = 0; iq < nk; ++iq) {
-                    k_line[static_cast<std::size_t>(iq)] = inf_r_[static_cast<std::size_t>(iq) * pp + pq_idx];
+            parallel_for_chunks_flex(
+                pp,
+                1,
+                static_cast<int64_t>(pp) * static_cast<int64_t>(nk),
+                4096,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    KameComplexBuf k_line(static_cast<std::size_t>(nk));
+                    KameComplexBuf fft3_sc(fft3_.scratch_len());
+                    for (std::size_t pq_idx = lo; pq_idx < hi; ++pq_idx) {
+                        for (int iq = 0; iq < nk; ++iq) {
+                            k_line[static_cast<std::size_t>(iq)] = inf_r_[static_cast<std::size_t>(iq) * pp + pq_idx];
+                        }
+                        fft3_.exec(k_line.data(), true, fft3_sc.data());
+                        for (int ir = 0; ir < nk; ++ir) {
+                            inf_r_[static_cast<std::size_t>(ir) * pp + pq_idx] = k_line[static_cast<std::size_t>(ir)];
+                        }
+                    }
                 }
-                fft3_.exec(k_line.data(), true, fft3_sc.data());
-                for (int ir = 0; ir < nk; ++ir) {
-                    inf_r_[static_cast<std::size_t>(ir) * pp + pq_idx] = k_line[static_cast<std::size_t>(ir)];
-                }
-            }
+            );
         }
 
         // Active non-zero pair terms: (a = second[i], b = first[j], i, j, c = first[i], d = second[j])
@@ -2463,20 +2876,28 @@ public:
 
         if (dynamic_ && d_dyn != nullptr) {
             KameComplexBuf tmp_dyn(size_dyn());
-            for (int l = 0; l < nt; ++l) {
-                const int l_rev = nt - 1 - l;
-                for (int ik = 0; ik < nk; ++ik) {
-                    const int mk = fft3_.minus_index(ik);
-                    const cd* p_lw = d_dyn + (static_cast<std::size_t>(l * nk + ik)) * mm;
-                    const cd* p_rev = d_dyn + (static_cast<std::size_t>(l_rev * nk + mk)) * mm;
-                    cd* dst = tmp_dyn.data() + (static_cast<std::size_t>(l * nk + ik)) * mm;
-                    for (int a = 0; a < m; ++a) {
-                        for (int b = 0; b < m; ++b) {
-                            dst[a * m + b] = 0.5 * (p_lw[a * m + b] + sign_ * p_rev[b * m + a]);
+            parallel_for_chunks_flex(
+                static_cast<std::size_t>(nt),
+                2,
+                static_cast<int64_t>(size_dyn()),
+                8192,
+                [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                    for (std::size_t l = lo; l < hi; ++l) {
+                        const int l_rev = nt - 1 - static_cast<int>(l);
+                        for (int ik = 0; ik < nk; ++ik) {
+                            const int mk = fft3_.minus_index(ik);
+                            const cd* p_lw = d_dyn + (l * static_cast<std::size_t>(nk) + static_cast<std::size_t>(ik)) * mm;
+                            const cd* p_rev = d_dyn + (static_cast<std::size_t>(l_rev * nk + mk)) * mm;
+                            cd* dst = tmp_dyn.data() + (l * static_cast<std::size_t>(nk) + static_cast<std::size_t>(ik)) * mm;
+                            for (int a = 0; a < m; ++a) {
+                                for (int b = 0; b < m; ++b) {
+                                    dst[a * m + b] = 0.5 * (p_lw[a * m + b] + sign_ * p_rev[b * m + a]);
+                                }
+                            }
                         }
                     }
                 }
-            }
+            );
             std::memcpy(d_dyn, tmp_dyn.data(), size_dyn() * sizeof(cd));
         }
     }
@@ -2690,18 +3111,70 @@ inline FlexGapResultCpp solve_flex_gap_cpp(
         op.pauli_project_inplace(w_buf.data(), op.is_dynamic() ? (w_buf.data() + n_inf) : nullptr);
 
         Eigen::Map<Eigen::VectorXcd> w_vec(w_buf.data(), static_cast<Eigen::Index>(dim));
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int j = 0; j < it; ++j) {
-                Eigen::Map<const Eigen::VectorXcd> q_j(
-                    basis.data() + static_cast<std::size_t>(j) * dim,
-                    static_cast<Eigen::Index>(dim)
-                );
-                const cd c = q_j.dot(w_vec);  // conj(q_j) . w_vec
-                h_mat(j, it - 1) += c;
-                w_vec.noalias() -= c * q_j;
+        double beta = 0.0;
+        if (dim >= 32768) {
+            std::array<cd, 32> loc_dot{};
+            std::array<double, 32> loc_n2{};
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int j = 0; j < it; ++j) {
+                    const cd* q_j = basis.data() + static_cast<std::size_t>(j) * dim;
+                    const std::size_t nw = parallel_for_chunks_flex(
+                        dim,
+                        4096,
+                        static_cast<int64_t>(dim),
+                        32768,
+                        [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t) {
+                            cd acc(0.0, 0.0);
+                            for (std::size_t k = lo; k < hi; ++k) {
+                                acc += std::conj(q_j[k]) * w_buf[k];
+                            }
+                            loc_dot[w_idx] = acc;
+                        }
+                    );
+                    cd c(0.0, 0.0);
+                    for (std::size_t w = 0; w < nw; ++w) c += loc_dot[w];
+                    h_mat(j, it - 1) += c;
+                    parallel_for_chunks_flex(
+                        dim,
+                        4096,
+                        static_cast<int64_t>(dim),
+                        32768,
+                        [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                            for (std::size_t k = lo; k < hi; ++k) {
+                                w_buf[k] -= c * q_j[k];
+                            }
+                        }
+                    );
+                }
             }
+            const std::size_t nw = parallel_for_chunks_flex(
+                dim,
+                4096,
+                static_cast<int64_t>(dim),
+                32768,
+                [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t) {
+                    double n2 = 0.0;
+                    for (std::size_t k = lo; k < hi; ++k) n2 += std::norm(w_buf[k]);
+                    loc_n2[w_idx] = n2;
+                }
+            );
+            double n2_tot = 0.0;
+            for (std::size_t w = 0; w < nw; ++w) n2_tot += loc_n2[w];
+            beta = std::sqrt(n2_tot);
+        } else {
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int j = 0; j < it; ++j) {
+                    Eigen::Map<const Eigen::VectorXcd> q_j(
+                        basis.data() + static_cast<std::size_t>(j) * dim,
+                        static_cast<Eigen::Index>(dim)
+                    );
+                    const cd c = q_j.dot(w_vec);  // conj(q_j) . w_vec
+                    h_mat(j, it - 1) += c;
+                    w_vec.noalias() -= c * q_j;
+                }
+            }
+            beta = w_vec.norm();
         }
-        const double beta = w_vec.norm();
         h_mat(it, it - 1) = cd(beta, 0.0);
 
         Eigen::ComplexEigenSolver<Eigen::MatrixXcd> ces(h_mat.topLeftCorner(it, it));
@@ -2744,10 +3217,17 @@ inline FlexGapResultCpp solve_flex_gap_cpp(
             final_it = it;
             break;
         }
-        Eigen::Map<Eigen::VectorXcd>(
-            basis.data() + static_cast<std::size_t>(it) * dim,
-            static_cast<Eigen::Index>(dim)
-        ) = w_vec / beta;
+        cd* next_q = basis.data() + static_cast<std::size_t>(it) * dim;
+        const double inv_beta = 1.0 / beta;
+        parallel_for_chunks_flex(
+            dim,
+            4096,
+            static_cast<int64_t>(dim),
+            32768,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                for (std::size_t k = lo; k < hi; ++k) next_q[k] = w_buf[k] * inv_beta;
+            }
+        );
     }
 
     const int n_found = static_cast<int>(order.size());
@@ -2772,15 +3252,22 @@ inline FlexGapResultCpp solve_flex_gap_cpp(
         out.eigenvalues(a) = std::real(ritz_vals(col));
         out.eigenvalue_imaginary_parts(a) = std::imag(ritz_vals(col));
 
-        Eigen::Map<Eigen::VectorXcd> va(vec_a.data(), static_cast<Eigen::Index>(dim));
-        va.setZero();
-        for (int j = 0; j < final_it; ++j) {
-            Eigen::Map<const Eigen::VectorXcd> q_j(
-                basis.data() + static_cast<std::size_t>(j) * dim,
-                static_cast<Eigen::Index>(dim)
-            );
-            va.noalias() += ritz_vecs(j, col) * q_j;
-        }
+        parallel_for_chunks_flex(
+            dim,
+            4096,
+            static_cast<int64_t>(dim) * static_cast<int64_t>(final_it),
+            32768,
+            [&](std::size_t lo, std::size_t hi, std::size_t, std::size_t) {
+                std::fill_n(vec_a.data() + lo, hi - lo, cd(0.0, 0.0));
+                for (int j = 0; j < final_it; ++j) {
+                    const cd rv = ritz_vecs(j, col);
+                    const cd* q_j = basis.data() + static_cast<std::size_t>(j) * dim;
+                    for (std::size_t k = lo; k < hi; ++k) {
+                        vec_a[k] += rv * q_j[k];
+                    }
+                }
+            }
+        );
         std::memcpy(out.d_inf.data() + static_cast<std::size_t>(a) * n_inf, vec_a.data(), n_inf * sizeof(cd));
         if (op.is_dynamic()) {
             const cd* ad_ptr = vec_a.data() + n_inf;
@@ -3036,6 +3523,7 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
     const int nw1 = std::min(n_pts, static_cast<int>(max_w));
     auto phase1_worker = [&]() {
         StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
+        ScopedParallelNestingGuard nest_guard(nw1 > 1);
         FlexParallelDepthGuard depth_guard(nw1 > 1);
         Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
         try {
@@ -3111,6 +3599,7 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
             const int nwc = std::min(ccnt, static_cast<int>(max_w));
             auto coop_worker = [&]() {
                 StmRunHandleCpp::WorkerPoolGuard pool_guard(run_h.get());
+                ScopedParallelNestingGuard nest_guard(nwc > 1);
                 FlexParallelDepthGuard depth_guard(nwc > 1);
                 Transactional::setCurrentPriorityMode(Transactional::Priority::NORMAL);
                 try {

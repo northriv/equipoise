@@ -164,6 +164,173 @@ X             0.0000000000        0.5000000000        0.0000000000
         self.assertTrue(ent.metadata["bfgs_converged"])
         self.assertTrue(ent.metadata["job_done"])
 
+    def test_balance_and_evaluate_reaction_thermodynamics(self) -> None:
+        """
+        Verify automatic SVD stoichiometric balancing and exact Delta H(P), Delta E(P),
+        Delta V(P), and P * Delta V evaluation (without P*V double-counting).
+        """
+        entries = [
+            eq.PhaseThermodynamicEntry("A2X3", {"A": 2, "X": 3}, -30.0, volume_angstrom3_per_fu=84.0),
+            eq.PhaseThermodynamicEntry("AY3", {"A": 1, "Y": 3}, -21.0, volume_angstrom3_per_fu=57.0),
+            eq.PhaseThermodynamicEntry("AXY", {"A": 1, "X": 1, "Y": 1}, -17.36, volume_angstrom3_per_fu=49.0),
+        ]
+        # Automatic balance: (1/3) A2X3 + (1/3) AY3 -> 1 AXY
+        r_map, p_map = eq.balance_reaction_stoichiometry(
+            entries, ["A2X3", "AY3"], ["AXY"], anchor_phase="AXY", anchor_coeff=1.0
+        )
+        self.assertAlmostEqual(r_map["A2X3"], 1.0 / 3.0, places=10)
+        self.assertAlmostEqual(r_map["AY3"], 1.0 / 3.0, places=10)
+        self.assertAlmostEqual(p_map["AXY"], 1.0, places=10)
+
+        rep0 = eq.evaluate_reaction_thermodynamics(entries, ["A2X3", "AY3"], ["AXY"], pressure_GPa=0.0)
+        # analytic: -17.36 - (1/3)*(-30.0) - (1/3)*(-21.0) = -0.36 eV; -0.36 / 3 atoms = -120 meV/atom
+        self.assertAlmostEqual(rep0.delta_enthalpy_eV, -0.36, places=10)
+        self.assertAlmostEqual(rep0.delta_enthalpy_meV_per_atom, -120.0, places=9)
+        self.assertAlmostEqual(float(rep0.delta_volume_angstrom3), 49.0 - (84.0 + 57.0) / 3.0, places=10)
+
+        # At P = 15 GPa, Delta H = Delta E + P * Delta V
+        p_gpa = 15.0
+        dv_exact = 49.0 - (84.0 + 57.0) / 3.0
+        pv_exact = p_gpa * dv_exact * eq.EV_PER_GPA_ANGSTROM3
+        rep15 = eq.evaluate_reaction_thermodynamics(
+            entries, {"A2X3": 1.0 / 3.0, "AY3": 1.0 / 3.0}, {"AXY": 1.0}, pressure_GPa=p_gpa
+        )
+        self.assertAlmostEqual(rep15.delta_internal_energy_eV, -0.36, places=10)
+        self.assertAlmostEqual(float(rep15.pv_contribution_eV), pv_exact, places=10)
+        self.assertAlmostEqual(rep15.delta_enthalpy_eV, -0.36 + pv_exact, places=10)
+
+        # Birch-Murnaghan compressible entries must satisfy Delta H = Delta E(V(P)) + P * Delta V(P)
+        bm_entries = [
+            eq.PhaseThermodynamicEntry("A2X3", {"A": 2, "X": 3}, -30.0, volume_angstrom3_per_fu=84.0, bulk_modulus_GPa=110.0),
+            eq.PhaseThermodynamicEntry("AY3", {"A": 1, "Y": 3}, -21.0, volume_angstrom3_per_fu=57.0, bulk_modulus_GPa=95.0),
+            eq.PhaseThermodynamicEntry("AXY", {"A": 1, "X": 1, "Y": 1}, -17.36, volume_angstrom3_per_fu=49.0, bulk_modulus_GPa=120.0),
+        ]
+        rep_bm = eq.evaluate_reaction_thermodynamics(bm_entries, ["A2X3", "AY3"], ["AXY"], pressure_GPa=p_gpa)
+        self.assertAlmostEqual(
+            rep_bm.delta_enthalpy_eV,
+            rep_bm.delta_internal_energy_eV + float(rep_bm.pv_contribution_eV),
+            places=10,
+        )
+
+        # Atom-imbalanced explicit coefficients and reversed reaction must raise ValueError
+        with self.assertRaises(ValueError):
+            eq.evaluate_reaction_thermodynamics(entries, {"A2X3": 1.0, "AY3": 1.0}, {"AXY": 1.0})
+        with self.assertRaises(ValueError):
+            eq.balance_reaction_stoichiometry(entries, ["A2X3", "AXY"], ["AY3"])
+
+    def test_estimate_dilute_substitution_solubility(self) -> None:
+        """
+        Verify convex-hull marginal substitution enthalpy, supercell invariance, metastable-host
+        differential tangent, exothermic incorporation, and lattice-gas equilibrium solubility.
+        """
+        # Generic 4-element hull (A, B, X, Y):
+        # Reference sink reaction for 1 Y replacing 1 X in host A3B2X7 -> A3B2X6Y:
+        #   A3B2X6Y -> A2BX4 + BX + AXY  (exact: A=3, B=2, X=6, Y=1)
+        e_a2x3, v_a2x3 = -30.0, 80.0
+        e_bx, v_bx = -10.0, 18.0
+        e_ay3, v_ay3 = -21.0, 56.0
+        e_axy, v_axy = -17.5, 48.0  # stable sink below (1/3 A2X3 + 1/3 AY3 = -17.0)
+        e_a2bx4, v_a2bx4 = -40.5, 94.0  # stable below A2X3 + BX = -40.0
+        e_abx3, v_abx3 = -28.0, 56.0
+        # Stable host A3B2X7 (12 atoms) below A2BX4 + ABX3 = -68.5 by -0.20 eV/fu
+        e_host, v_host = -68.7, 148.0
+        # Sink combination enthalpy for A3B2X6Y: A2BX4 + BX + AXY = -40.5 - 10.0 - 17.5 = -68.0
+        # Set A3B2X6Y endothermic by exactly +0.45 eV/Y above A2BX4 + BX + AXY at P = 0 GPa,
+        # and denser by -2.0 A^3/fu relative to A2BX4 + BX + AXY (V_sinks = 94 + 18 + 48 = 160 A^3).
+        dh_sub_p0_exact = 0.45
+        e_sub = -68.0 + dh_sub_p0_exact
+        v_sub = 158.0
+
+        hull_entries = [
+            eq.PhaseThermodynamicEntry("A2X3", {"A": 2, "X": 3}, e_a2x3, volume_angstrom3_per_fu=v_a2x3),
+            eq.PhaseThermodynamicEntry("BX", {"B": 1, "X": 1}, e_bx, volume_angstrom3_per_fu=v_bx),
+            eq.PhaseThermodynamicEntry("AY3", {"A": 1, "Y": 3}, e_ay3, volume_angstrom3_per_fu=v_ay3),
+            eq.PhaseThermodynamicEntry("AXY", {"A": 1, "X": 1, "Y": 1}, e_axy, volume_angstrom3_per_fu=v_axy),
+            eq.PhaseThermodynamicEntry("A2BX4", {"A": 2, "B": 1, "X": 4}, e_a2bx4, volume_angstrom3_per_fu=v_a2bx4),
+            eq.PhaseThermodynamicEntry("ABX3", {"A": 1, "B": 1, "X": 3}, e_abx3, volume_angstrom3_per_fu=v_abx3),
+            eq.PhaseThermodynamicEntry("A3B2X7", {"A": 3, "B": 2, "X": 7}, e_host, volume_angstrom3_per_fu=v_host),
+        ]
+        sub_entry = eq.PhaseThermodynamicEntry("A3B2X6Y", {"A": 3, "B": 2, "X": 6, "Y": 1}, e_sub, volume_angstrom3_per_fu=v_sub)
+
+        temps = [800.0, 1400.0]
+        m_sites = 2.0
+        rep0 = eq.estimate_dilute_substitution_solubility(
+            hull_entries,
+            "A3B2X7",
+            sub_entry,
+            site_multiplicity_per_host_fu=m_sites,
+            temperatures_K=temps,
+            pressure_GPa=0.0,
+        )
+        self.assertTrue(rep0.host_is_on_hull)
+        self.assertFalse(rep0.is_exothermic_incorporation)
+        # analytic: A3B2X6Y lies exactly +0.45 eV/Y above A2BX4 + BX + AXY
+        self.assertAlmostEqual(rep0.marginal_enthalpy_eV_per_substituent, dh_sub_p0_exact, places=9)
+        self.assertAlmostEqual(rep0.competing_sink_phases["AXY"], 1.0, places=6)
+        for t_k in temps:
+            y_exact = m_sites / (1.0 + float(np.exp(dh_sub_p0_exact / (eq.KB_EV_PER_K * t_k))))
+            self.assertAlmostEqual(rep0.max_solubility_per_host_fu[t_k], y_exact, places=9)
+
+        # High-pressure P = 15 GPa check: denser (4/3 A2BX4 + 2/3 BX + 1/3 AY3, V=156 A^3)
+        # overtakes (A2BX4 + BX + AXY, V=160 A^3) on the convex hull at 15 GPa!
+        p_gpa = 15.0
+        h_sinks_p15 = (
+            (4.0 / 3.0) * (e_a2bx4 + p_gpa * v_a2bx4 * eq.EV_PER_GPA_ANGSTROM3)
+            + (2.0 / 3.0) * (e_bx + p_gpa * v_bx * eq.EV_PER_GPA_ANGSTROM3)
+            + (1.0 / 3.0) * (e_ay3 + p_gpa * v_ay3 * eq.EV_PER_GPA_ANGSTROM3)
+        )
+        dh_sub_p15_exact = (e_sub + p_gpa * v_sub * eq.EV_PER_GPA_ANGSTROM3) - h_sinks_p15
+        rep15 = eq.estimate_dilute_substitution_solubility(
+            hull_entries,
+            "A3B2X7",
+            sub_entry,
+            site_multiplicity_per_host_fu=m_sites,
+            temperatures_K=temps,
+            pressure_GPa=p_gpa,
+        )
+        self.assertAlmostEqual(rep15.marginal_enthalpy_eV_per_substituent, dh_sub_p15_exact, places=8)
+        self.assertAlmostEqual(rep15.competing_sink_phases["AY3"], 1.0 / 3.0, places=6)
+        self.assertGreater(rep15.max_solubility_per_host_fu[1400.0], rep0.max_solubility_per_host_fu[1400.0])
+
+        # 2x1x1 supercell (A6B4X13Y = A3B2X7 + A3B2X6Y) must give identical marginal dH & solubility
+        super_entry = eq.PhaseThermodynamicEntry(
+            "A6B4X13Y_2x1x1",
+            {"A": 6, "B": 4, "X": 13, "Y": 1},
+            e_host + e_sub,
+            volume_angstrom3_per_fu=v_host + v_sub,
+        )
+        rep_super = eq.estimate_dilute_substitution_solubility(
+            hull_entries,
+            "A3B2X7",
+            super_entry,
+            site_multiplicity_per_host_fu=m_sites,
+            temperatures_K=temps,
+            substitutions_per_entry=1.0,
+            host_formula_units_per_entry=2.0,
+            pressure_GPa=0.0,
+        )
+        self.assertAlmostEqual(rep_super.marginal_enthalpy_eV_per_substituent, dh_sub_p0_exact, places=9)
+        self.assertAlmostEqual(rep_super.max_solubility_per_host_fu[1400.0], rep0.max_solubility_per_host_fu[1400.0], places=9)
+
+        # Exothermic incorporation check (dH_sub = -0.25 eV/Y -> is_exothermic_incorporation=True, y_max > M/2)
+        sub_exo = eq.PhaseThermodynamicEntry(
+            "A3B2X6Y_exo",
+            {"A": 3, "B": 2, "X": 6, "Y": 1},
+            -68.0 - 0.25,
+            volume_angstrom3_per_fu=v_sub,
+        )
+        rep_exo = eq.estimate_dilute_substitution_solubility(
+            hull_entries,
+            "A3B2X7",
+            sub_exo,
+            site_multiplicity_per_host_fu=m_sites,
+            temperatures_K=[600.0],
+            pressure_GPa=0.0,
+        )
+        self.assertTrue(rep_exo.is_exothermic_incorporation)
+        self.assertAlmostEqual(rep_exo.marginal_enthalpy_eV_per_substituent, -0.25, places=8)
+        self.assertGreater(rep_exo.max_solubility_per_host_fu[600.0], 0.99 * m_sites)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1094,6 +1094,210 @@ class WannierTightBinding:
             spread_angstrom2=None if self.spread_angstrom2 is None else list(self.spread_angstrom2),
         )
 
+    def with_perturbation(
+        self,
+        *,
+        site_onsite_shifts_meV: Mapping[int, float | np.ndarray | Sequence[Sequence[complex]]] | None = None,
+        orbital_onsite_shifts_meV: Mapping[int, float] | Sequence[float] | None = None,
+        uniform_hopping_scale: float = 1.0,
+        intrasite_offdiag_scale: float = 1.0,
+        inplane_hopping_scale: float | None = None,
+        out_of_plane_hopping_scale: float | None = None,
+        site_pair_hopping_scales: Mapping[Tuple[int, int], float] | None = None,
+        fermi_energy_shift_meV: float = 0.0,
+        plane_axes: Tuple[int, int] = (0, 1),
+        site_positions_cart_angstrom: Mapping[int, Sequence[float]] | Sequence[Sequence[float]] | None = None,
+        lattice_vectors_angstrom: np.ndarray | Sequence[Sequence[float]] | None = None,
+        out_of_plane_tol_angstrom: float = 1.0e-3,
+    ) -> "WannierTightBinding":
+        r"""
+        Return a new `WannierTightBinding` with Hermitian on-site potential shifts and/or
+        isotropic, anisotropic (in-plane vs. out-of-plane), or site-pair hopping scaling
+        applied cleanly without mutating `self`.
+
+        Notes:
+          - On-site blocks (`R = (0, 0, 0)` and `site(m) == site(n)`) are not scaled by
+            `uniform_hopping_scale`; intra-site off-diagonal crystal-field / SOC couplings
+            are scaled only by `intrasite_offdiag_scale`.
+          - Physical on-site energy shifts [meV] are multiplied by `ndegen[idx0]` so that
+            `H(k)` shifts by the exact requested `meV` even if `ndegen[idx0] != 1`.
+          - When `site_positions_cart_angstrom` is provided (together with `lattice_vectors_angstrom`
+            if any `R != 0`), bonds are classified as out-of-plane by `|Delta r_oop| > out_of_plane_tol_angstrom`;
+            otherwise `R[oop_axis] != 0` is used.
+        """
+        if len(plane_axes) != 2 or int(plane_axes[0]) == int(plane_axes[1]) or not set(
+            (int(plane_axes[0]), int(plane_axes[1]))
+        ).issubset({0, 1, 2}):
+            raise ValueError(f"plane_axes must be two distinct axes from {{0, 1, 2}}, got {plane_axes!r}.")
+        oop_axis = ({0, 1, 2} - {int(plane_axes[0]), int(plane_axes[1])}).pop()
+
+        u_scale = float(uniform_hopping_scale)
+        intra_scale = float(intrasite_offdiag_scale)
+        if not math.isfinite(u_scale) or not math.isfinite(intra_scale):
+            raise ValueError("Hopping scale factors must be finite.")
+
+        pair_scales: Dict[Tuple[int, int], float] = {}
+        if site_pair_hopping_scales is not None:
+            for (su, sv), sval in site_pair_hopping_scales.items():
+                key = (min(int(su), int(sv)), max(int(su), int(sv)))
+                fv = float(sval)
+                if not math.isfinite(fv):
+                    raise ValueError(f"Non-finite site pair hopping scale for {(su, sv)!r}.")
+                if key in pair_scales and abs(pair_scales[key] - fv) > 1.0e-12:
+                    raise ValueError(
+                        f"Asymmetric site_pair_hopping_scales for {key}: {pair_scales[key]} vs {fv} "
+                        "(would break Hermiticity)."
+                    )
+                pair_scales[key] = fv
+
+        pos_map: Dict[int, np.ndarray] | None = None
+        if site_positions_cart_angstrom is not None:
+            if isinstance(site_positions_cart_angstrom, Mapping):
+                pos_map = {
+                    int(k): np.asarray(v, dtype=np.float64).reshape(3)
+                    for k, v in site_positions_cart_angstrom.items()
+                }
+            else:
+                pos_map = {
+                    i: np.asarray(v, dtype=np.float64).reshape(3)
+                    for i, v in enumerate(site_positions_cart_angstrom)
+                }
+        lat_mat: np.ndarray | None = None
+        if lattice_vectors_angstrom is not None:
+            lat_mat = np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+
+        r_vecs = self.r_vectors.copy()
+        ndeg = self.ndegen.copy()
+        h_new = self.h_r_meV.copy()
+
+        need_idx0 = (site_onsite_shifts_meV is not None) or (orbital_onsite_shifts_meV is not None)
+        idx0 = self._find_r_index((0, 0, 0))
+        if idx0 is None and need_idx0:
+            r_vecs = np.vstack([r_vecs, np.zeros((1, 3), dtype=np.int64)])
+            ndeg = np.concatenate([ndeg, np.ones(1, dtype=np.int64)])
+            h_new = np.concatenate([h_new, np.zeros((1, self.num_wann, self.num_wann), dtype=np.complex128)], axis=0)
+            idx0 = r_vecs.shape[0] - 1
+
+        use_aniso = (inplane_hopping_scale is not None) or (out_of_plane_hopping_scale is not None)
+        ip_scale = 1.0 if inplane_hopping_scale is None else float(inplane_hopping_scale)
+        oop_scale = 1.0 if out_of_plane_hopping_scale is None else float(out_of_plane_hopping_scale)
+        if not math.isfinite(ip_scale) or not math.isfinite(oop_scale):
+            raise ValueError("inplane_hopping_scale and out_of_plane_hopping_scale must be finite.")
+
+        for r_idx in range(r_vecs.shape[0]):
+            rv = r_vecs[r_idx]
+            is_r0 = (int(rv[0]) == 0 and int(rv[1]) == 0 and int(rv[2]) == 0)
+            r_cart: np.ndarray | None = None
+            if use_aniso and pos_map is not None:
+                if is_r0:
+                    r_cart = np.zeros(3, dtype=np.float64)
+                else:
+                    if lat_mat is None:
+                        raise ValueError(
+                            "lattice_vectors_angstrom is required when site_positions_cart_angstrom "
+                            "is used with non-zero R vectors."
+                        )
+                    r_cart = rv.astype(np.float64) @ lat_mat
+
+            for m in range(self.num_wann):
+                s_m = int(self.orbital_site_indices[m])
+                for n in range(self.num_wann):
+                    s_n = int(self.orbital_site_indices[n])
+                    if is_r0 and s_m == s_n:
+                        if m != n and intra_scale != 1.0:
+                            h_new[r_idx, m, n] *= intra_scale
+                        continue
+
+                    scale = u_scale
+                    if use_aniso:
+                        if pos_map is not None:
+                            if s_m not in pos_map or s_n not in pos_map:
+                                raise ValueError(
+                                    f"Missing Cartesian position for site {s_m} or {s_n} in site_positions_cart_angstrom."
+                                )
+                            assert r_cart is not None
+                            dr = pos_map[s_n] - pos_map[s_m] + r_cart
+                            is_oop = abs(float(dr[oop_axis])) > float(out_of_plane_tol_angstrom)
+                        else:
+                            is_oop = int(rv[oop_axis]) != 0
+                        scale *= oop_scale if is_oop else ip_scale
+
+                    pair_key = (min(s_m, s_n), max(s_m, s_n))
+                    if pair_key in pair_scales:
+                        scale *= pair_scales[pair_key]
+
+                    if scale != 1.0:
+                        h_new[r_idx, m, n] *= scale
+
+        if idx0 is not None:
+            deg0 = float(ndeg[idx0])
+            if site_onsite_shifts_meV is not None:
+                for s_idx, shift_val in site_onsite_shifts_meV.items():
+                    orbs = self.orbitals_on_site(int(s_idx))
+                    if not orbs:
+                        raise ValueError(f"No Wannier orbitals assigned to site {s_idx}.")
+                    if np.ndim(shift_val) == 0:
+                        d_val = float(shift_val) * deg0
+                        for m in orbs:
+                            h_new[idx0, m, m] += d_val
+                    else:
+                        mat = np.asarray(shift_val, dtype=np.complex128).reshape(len(orbs), len(orbs))
+                        if float(np.max(np.abs(mat - mat.conj().T))) > 1.0e-10:
+                            raise ValueError(f"site_onsite_shifts_meV matrix for site {s_idx} is not Hermitian.")
+                        mat_h = 0.5 * (mat + mat.conj().T) * deg0
+                        h_new[idx0][np.ix_(orbs, orbs)] += mat_h
+
+            if orbital_onsite_shifts_meV is not None:
+                if isinstance(orbital_onsite_shifts_meV, Mapping):
+                    for m_idx, dv in orbital_onsite_shifts_meV.items():
+                        mi = int(m_idx)
+                        if not (0 <= mi < self.num_wann):
+                            raise ValueError(f"Orbital index {mi} out of range [0, {self.num_wann}).")
+                        h_new[idx0, mi, mi] += float(dv) * deg0
+                else:
+                    vals = [float(x) for x in orbital_onsite_shifts_meV]
+                    if len(vals) != self.num_wann:
+                        raise ValueError(
+                            f"orbital_onsite_shifts_meV length {len(vals)} != num_wann {self.num_wann}."
+                        )
+                    for mi, dv in enumerate(vals):
+                        h_new[idx0, mi, mi] += dv * deg0
+
+        return WannierTightBinding(
+            num_wann=self.num_wann,
+            r_vectors=r_vecs,
+            ndegen=ndeg,
+            h_r_meV=h_new,
+            orbital_site_indices=list(self.orbital_site_indices),
+            orbital_labels=list(self.orbital_labels),
+            spinor=self.spinor,
+            fermi_energy_meV=float(self.fermi_energy_meV) + float(fermi_energy_shift_meV),
+            spread_angstrom2=None if self.spread_angstrom2 is None else list(self.spread_angstrom2),
+        )
+
+
+def harrison_distance_hopping_scale(
+    d_reference_angstrom: float,
+    d_perturbed_angstrom: float,
+    *,
+    exponent: float = 3.5,
+) -> float:
+    """
+    Harrison power-law hopping scale factor `(d_ref / d_new) ** exponent`
+    (typical values: `exponent = 3.5` for `d-p-d` super-transfer, `5.0` for direct `d-d`,
+    `2.0` for `s-p`).
+    """
+    d_ref = float(d_reference_angstrom)
+    d_new = float(d_perturbed_angstrom)
+    exp = float(exponent)
+    if not math.isfinite(d_ref) or d_ref <= 0.0:
+        raise ValueError(f"d_reference_angstrom must be positive finite, got {d_reference_angstrom!r}.")
+    if not math.isfinite(d_new) or d_new <= 0.0:
+        raise ValueError(f"d_perturbed_angstrom must be positive finite, got {d_perturbed_angstrom!r}.")
+    if not math.isfinite(exp):
+        raise ValueError(f"exponent must be finite, got {exponent!r}.")
+    return float((d_ref / d_new) ** exp)
+
 
 def build_kanamori_four_index_tensor(
     num_orb: int,
@@ -5469,6 +5673,341 @@ def parse_qe_pw_output(
         "max_force_component_ry_bohr": max_force_comp,
         "relaxed_structure": relaxed_struct,
         "max_displacement_angstrom": max_disp_ang,
+    }
+
+
+def _integrate_pdos_moments(
+    e_eV: np.ndarray,
+    dos: np.ndarray,
+    fermi_energy_eV: float,
+) -> Tuple[float, float, float | None, float, float | None]:
+    """
+    Compute `(dos_at_ef, occupied_weight, occupied_centroid_rel_ef_eV, full_weight, full_centroid_rel_ef_eV)`
+    on an ascending energy grid `e_eV` with exact linear clipping at `E = E_F`.
+    """
+    e_rel = np.asarray(e_eV, dtype=np.float64) - float(fermi_energy_eV)
+    y = np.asarray(dos, dtype=np.float64)
+    if e_rel.size == 0:
+        return 0.0, 0.0, None, 0.0, None
+    if e_rel.size > 1 and e_rel[0] > e_rel[-1]:
+        order = np.argsort(e_rel)
+        e_rel = e_rel[order]
+        y = y[order]
+
+    dos_ef = float(np.interp(0.0, e_rel, y)) if (e_rel[0] <= 0.0 <= e_rel[-1]) else 0.0
+
+    # Occupied grid clipped cleanly at e_rel == 0.0
+    mask_occ = e_rel <= 0.0
+    if np.any(mask_occ):
+        e_occ = e_rel[mask_occ]
+        y_occ = y[mask_occ]
+        if e_occ[-1] < 0.0 and e_rel[-1] > 0.0:
+            e_occ = np.append(e_occ, 0.0)
+            y_occ = np.append(y_occ, dos_ef)
+        occ_w = float(np.trapezoid(y_occ, e_occ)) if e_occ.size >= 2 else 0.0
+        occ_c = (
+            float(np.trapezoid(e_occ * y_occ, e_occ) / occ_w)
+            if occ_w > 1.0e-8
+            else None
+        )
+    else:
+        occ_w = 0.0
+        occ_c = None
+
+    full_w = float(np.trapezoid(y, e_rel)) if e_rel.size >= 2 else 0.0
+    full_c = float(np.trapezoid(e_rel * y, e_rel) / full_w) if full_w > 1.0e-8 else None
+    return dos_ef, occ_w, occ_c, full_w, full_c
+
+
+def parse_qe_projwfc_output(
+    projwfc_out_text_or_path: str | pathlib.Path,
+    *,
+    pdos_dir: str | pathlib.Path | None = None,
+    fermi_energy_eV: float | None = None,
+    pw_out_text_or_path: str | pathlib.Path | None = None,
+) -> Dict[str, Any]:
+    """
+    Deterministically parses a Quantum ESPRESSO `projwfc.x` output (and optionally its
+    accompanying `*.pdos_tot` and `*.pdos_atm#*` files in `pdos_dir`) for:
+      - `job_done`, `problem_sizes`, `spilling_parameter`,
+      - `atomic_states` and `atom_elements` (`{1-based_atom_index: element}`),
+      - `lowdin_charges` (`{1-based_atom_index: {"element", "total_charge", "shells", "orbitals", ...}}`,
+        supporting `s, p, d, f` sub-orbitals and both `nspin=1` and collinear `nspin=2`),
+      - When `pdos_dir` is given: `total_dos_at_ef`, `pdos_channels`, `pdos_by_element_shell`,
+        and `pdos_by_atom_shell` with exact linearly-interpolated `E_F` values and occupied/full
+        band centroids relative to `E_F`.
+    """
+    txt = _read_text_or_path(projwfc_out_text_or_path)
+    job_done = "JOB DONE." in txt
+
+    problem_sizes: Dict[str, int] = {}
+    for key in ("natomwfc", "nbnd", "nkstot", "npwx", "nkb"):
+        m_ps = re.search(rf"\b{key}\s*=\s*(\d+)", txt)
+        if m_ps:
+            problem_sizes[key] = int(m_ps.group(1))
+
+    spill_matches = re.findall(r"Spilling Parameter:\s*([+-]?[0-9.Ee+-]+)", txt)
+    spilling_param = float(spill_matches[-1]) if spill_matches else None
+
+    l_to_shell = {0: "s", 1: "p", 2: "d", 3: "f"}
+    atomic_states: List[Dict[str, Any]] = []
+    atom_elements: Dict[int, str] = {}
+    for m_st in re.finditer(
+        r"state #\s*(\d+):\s*atom\s+(\d+)\s*\(([A-Za-z0-9_]+)\s*\),\s*wfc\s+(\d+)\s*\(([^)]+)\)",
+        txt,
+    ):
+        st_id = int(m_st.group(1))
+        at_id = int(m_st.group(2))
+        el = _strip_element_symbol(m_st.group(3))
+        wfc_id = int(m_st.group(4))
+        qnums = m_st.group(5)
+        m_l = re.search(r"l\s*=\s*(\d+)", qnums)
+        l_val = int(m_l.group(1)) if m_l else -1
+        rec: Dict[str, Any] = {
+            "state_index": st_id,
+            "atom_index": at_id,
+            "element": el,
+            "wfc_index": wfc_id,
+            "l": l_val,
+            "shell": l_to_shell.get(l_val, f"l{l_val}"),
+        }
+        m_m = re.search(r"\bm\s*=\s*([+-]?\d+)", qnums)
+        if m_m:
+            rec["m"] = int(m_m.group(1))
+        m_j = re.search(r"\bj\s*=\s*([0-9.]+)", qnums)
+        if m_j:
+            rec["j"] = float(m_j.group(1))
+        m_mj = re.search(r"\bm_j\s*=\s*([+-]?[0-9.]+)", qnums)
+        if m_mj:
+            rec["m_j"] = float(m_mj.group(1))
+        atomic_states.append(rec)
+        atom_elements[at_id] = el
+
+    # Parse Lowdin Charges block (last occurrence)
+    lowdin_charges: Dict[int, Dict[str, Any]] = {}
+    lowdin_idx = txt.rfind("Lowdin Charges:")
+    if lowdin_idx >= 0:
+        lowdin_block = txt[lowdin_idx:]
+        cur_atom: int | None = None
+        shell_keys = {"s", "p", "d", "f"}
+        for raw_ln in lowdin_block.splitlines()[1:]:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln.startswith("Spilling Parameter:") or ln.startswith("PROJWFC") or ln.startswith("JOB DONE"):
+                break
+            m_at = re.match(r"Atom #\s*(\d+)\s*:\s*(.*)$", ln)
+            if m_at:
+                cur_atom = int(m_at.group(1))
+                rest = m_at.group(2).strip()
+            else:
+                rest = ln
+            if cur_atom is None:
+                continue
+
+            entry = lowdin_charges.setdefault(
+                cur_atom,
+                {
+                    "element": atom_elements.get(cur_atom),
+                    "total_charge": None,
+                    "shells": {},
+                    "orbitals": {},
+                },
+            )
+            mode = "total"
+            m_tot = re.match(r"total charge\s*=\s*([+-]?[0-9.]+)\s*,?\s*(.*)$", rest)
+            m_up = re.match(r"spin up\s*[:=]\s*([+-]?[0-9.]+)?\s*,?\s*(.*)$", rest)
+            m_dn = re.match(r"spin down\s*[:=]\s*([+-]?[0-9.]+)?\s*,?\s*(.*)$", rest)
+            m_pol = re.match(r"polarization\s*[:=]\s*([+-]?[0-9.]+)?\s*,?\s*(.*)$", rest)
+            if m_tot:
+                entry["total_charge"] = float(m_tot.group(1))
+                kv_str = m_tot.group(2)
+            elif m_up:
+                mode = "spin_up"
+                sub = entry.setdefault("spin_up", {"total": None, "shells": {}, "orbitals": {}})
+                if m_up.group(1) is not None:
+                    sub["total"] = float(m_up.group(1))
+                kv_str = m_up.group(2)
+            elif m_dn:
+                mode = "spin_down"
+                sub = entry.setdefault("spin_down", {"total": None, "shells": {}, "orbitals": {}})
+                if m_dn.group(1) is not None:
+                    sub["total"] = float(m_dn.group(1))
+                kv_str = m_dn.group(2)
+            elif m_pol:
+                mode = "polarization"
+                sub = entry.setdefault("polarization", {"total": None, "shells": {}, "orbitals": {}})
+                if m_pol.group(1) is not None:
+                    sub["total"] = float(m_pol.group(1))
+                kv_str = m_pol.group(2)
+            else:
+                continue
+
+            target_shells = entry["shells"] if mode == "total" else entry[mode]["shells"]
+            target_orbs = entry["orbitals"] if mode == "total" else entry[mode]["orbitals"]
+            for m_kv in re.finditer(r"([A-Za-z][A-Za-z0-9_+-]*)\s*=\s*([+-]?[0-9.]+)", kv_str):
+                k_name = m_kv.group(1).strip()
+                k_val = float(m_kv.group(2))
+                if k_name in shell_keys:
+                    target_shells[k_name] = k_val
+                else:
+                    target_orbs[k_name] = k_val
+
+    # Resolve Fermi energy
+    ef: float | None = float(fermi_energy_eV) if fermi_energy_eV is not None else None
+    if ef is None and pw_out_text_or_path is not None:
+        pw_info = parse_qe_pw_output(pw_out_text_or_path)
+        if pw_info["fermi_energy_eV"] is not None:
+            ef = float(pw_info["fermi_energy_eV"])
+        elif pw_info["two_fermi_energies_eV"] is not None:
+            ef = 0.5 * (float(pw_info["two_fermi_energies_eV"][0]) + float(pw_info["two_fermi_energies_eV"][1]))
+        else:
+            pw_txt = _read_text_or_path(pw_out_text_or_path)
+            m_homo = re.findall(r"highest occupied(?:,\s*lowest unoccupied)? level\s*\(ev\):\s*([+-]?[0-9.]+)", pw_txt, flags=re.IGNORECASE)
+            if m_homo:
+                ef = float(m_homo[-1])
+
+    total_dos_at_ef: float | None = None
+    pdos_channels: List[Dict[str, Any]] = []
+    pdos_by_element_shell: Dict[str, Dict[str, Any]] = {}
+    pdos_by_atom_shell: Dict[Tuple[int, str], Dict[str, Any]] = {}
+
+    if pdos_dir is not None:
+        pdir = pathlib.Path(pdos_dir)
+        tot_files = sorted(pdir.glob("*.pdos_tot"))
+        if tot_files:
+            tot_path = tot_files[0]
+            first_line = tot_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            if ef is None:
+                m_ef_hdr = re.search(r"EFermi\s*=\s*([+-]?[0-9.]+)\s*eV", first_line, flags=re.IGNORECASE)
+                if m_ef_hdr:
+                    ef = float(m_ef_hdr.group(1))
+            arr_tot = np.loadtxt(tot_path, comments="#", ndmin=2)
+            if arr_tot.size > 0 and ef is not None:
+                e_tot = arr_tot[:, 0]
+                if ("dosdw" in first_line.lower()) or (arr_tot.shape[1] >= 5):
+                    dos_tot = arr_tot[:, 1] + arr_tot[:, 2]
+                else:
+                    dos_tot = arr_tot[:, 1]
+                total_dos_at_ef, _, _, _, _ = _integrate_pdos_moments(e_tot, dos_tot, ef)
+
+        el_acc: Dict[str, Dict[str, float]] = {}
+        at_acc: Dict[Tuple[int, str], Dict[str, Any]] = {}
+
+        for fpath in sorted(pdir.glob("*.pdos_atm#*")):
+            m_fn = re.search(
+                r"pdos_atm#(\d+)\(([A-Za-z0-9_]+)\)_wfc#(\d+)\(([A-Za-z0-9_.+-]+)\)",
+                fpath.name,
+            )
+            if not m_fn:
+                continue
+            at_id = int(m_fn.group(1))
+            el = _strip_element_symbol(m_fn.group(2))
+            wfc_id = int(m_fn.group(3))
+            shell_tag = m_fn.group(4).strip()
+            shell = shell_tag.split("_")[0].lower()
+
+            lines_hdr = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            hdr = lines_hdr[0] if lines_hdr else ""
+            arr = np.loadtxt(fpath, comments="#", ndmin=2)
+            if arr.size == 0:
+                continue
+            e_grid = arr[:, 0]
+            is_spin_pol = ("ldosdw" in hdr.lower()) or ("dosdw" in hdr.lower())
+            ldos = (arr[:, 1] + arr[:, 2]) if (is_spin_pol and arr.shape[1] >= 3) else arr[:, 1]
+
+            if ef is not None:
+                ldos_ef, occ_w, occ_c, full_w, full_c = _integrate_pdos_moments(e_grid, ldos, ef)
+            else:
+                ldos_ef, occ_w, occ_c, full_w, full_c = 0.0, 0.0, None, 0.0, None
+
+            frac_ef = (
+                float(ldos_ef / total_dos_at_ef)
+                if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                else None
+            )
+            pdos_channels.append(
+                {
+                    "file": fpath.name,
+                    "atom_index": at_id,
+                    "element": el,
+                    "wfc_index": wfc_id,
+                    "shell": shell,
+                    "shell_tag": shell_tag,
+                    "spin_polarized": bool(is_spin_pol),
+                    "ldos_at_ef": float(ldos_ef),
+                    "fraction_at_ef": frac_ef,
+                    "occupied_weight": float(occ_w),
+                    "occupied_centroid_rel_ef_eV": occ_c,
+                    "full_weight": float(full_w),
+                    "full_centroid_rel_ef_eV": full_c,
+                }
+            )
+
+            el_key = f"{el}_{shell}"
+            ea = el_acc.setdefault(el_key, {"ldos_ef": 0.0, "occ_w": 0.0, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0})
+            ea["ldos_ef"] += float(ldos_ef)
+            ea["occ_w"] += float(occ_w)
+            if occ_c is not None:
+                ea["occ_m"] += float(occ_w * occ_c)
+            ea["full_w"] += float(full_w)
+            if full_c is not None:
+                ea["full_m"] += float(full_w * full_c)
+
+            at_key = (at_id, shell)
+            aa = at_acc.setdefault(
+                at_key,
+                {"element": el, "ldos_ef": 0.0, "occ_w": 0.0, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0},
+            )
+            aa["ldos_ef"] += float(ldos_ef)
+            aa["occ_w"] += float(occ_w)
+            if occ_c is not None:
+                aa["occ_m"] += float(occ_w * occ_c)
+            aa["full_w"] += float(full_w)
+            if full_c is not None:
+                aa["full_m"] += float(full_w * full_c)
+
+        for el_key, ea in sorted(el_acc.items()):
+            pdos_by_element_shell[el_key] = {
+                "ldos_at_ef": float(ea["ldos_ef"]),
+                "fraction_at_ef": (
+                    float(ea["ldos_ef"] / total_dos_at_ef)
+                    if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                    else None
+                ),
+                "occupied_weight": float(ea["occ_w"]),
+                "occupied_centroid_rel_ef_eV": (float(ea["occ_m"] / ea["occ_w"]) if ea["occ_w"] > 1.0e-8 else None),
+                "full_weight": float(ea["full_w"]),
+                "full_centroid_rel_ef_eV": (float(ea["full_m"] / ea["full_w"]) if ea["full_w"] > 1.0e-8 else None),
+            }
+
+        for at_key, aa in sorted(at_acc.items()):
+            pdos_by_atom_shell[at_key] = {
+                "element": aa["element"],
+                "ldos_at_ef": float(aa["ldos_ef"]),
+                "fraction_at_ef": (
+                    float(aa["ldos_ef"] / total_dos_at_ef)
+                    if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                    else None
+                ),
+                "occupied_weight": float(aa["occ_w"]),
+                "occupied_centroid_rel_ef_eV": (float(aa["occ_m"] / aa["occ_w"]) if aa["occ_w"] > 1.0e-8 else None),
+                "full_weight": float(aa["full_w"]),
+                "full_centroid_rel_ef_eV": (float(aa["full_m"] / aa["full_w"]) if aa["full_w"] > 1.0e-8 else None),
+            }
+
+    return {
+        "job_done": bool(job_done),
+        "problem_sizes": problem_sizes,
+        "spilling_parameter": spilling_param,
+        "fermi_energy_eV": ef,
+        "atom_elements": atom_elements,
+        "atomic_states": atomic_states,
+        "lowdin_charges": lowdin_charges,
+        "total_dos_at_ef": total_dos_at_ef,
+        "pdos_channels": pdos_channels,
+        "pdos_by_element_shell": pdos_by_element_shell,
+        "pdos_by_atom_shell": pdos_by_atom_shell,
     }
 
 

@@ -467,6 +467,201 @@ O1  O  0.260000 0.000000 0.350000
         du_exact = j_mat.T @ np.linalg.solve(j_mat @ j_mat.T, dy)
         np.testing.assert_allclose(sol["displacement_vector_angstrom"], du_exact, atol=1e-12)
 
+    def test_parse_qe_projwfc_output_unpolarized_and_spin_polarized(self) -> None:
+        """
+        Verify QE `projwfc.x` state-table, Lowdin charge (s/p/d sub-orbitals & spin-polarized),
+        spilling parameter, and exact PDOS E_F interpolation & occupied-centroid integrals.
+        """
+        import pathlib
+        import tempfile
+        from equipoise.abinitio import parse_qe_projwfc_output
+
+        synthetic_projwfc_out = """
+     Program PROJWFC v.7.4.1 starts
+
+  Problem Sizes
+  natomwfc =           10
+  nbnd     =           12
+  nkstot   =           16
+
+     Atomic states used for projection
+     (read from pseudopotential files):
+
+     state #   1: atom   1 (Ti ), wfc  1 (l=0 m= 1)
+     state #   2: atom   1 (Ti ), wfc  2 (l=2 m= 1)
+     state #   3: atom   1 (Ti ), wfc  2 (l=2 m= 2)
+     state #   4: atom   2 (O  ), wfc  1 (l=1 m= 1)
+
+Lowdin Charges:
+
+     Atom #   1: total charge =   3.8000, s =  0.4000,
+     Atom #   1: total charge =   3.8000, d =  3.4000, dz2=  0.8000, dxz=  0.6000, dyz=  0.6000, dx2-y2=  0.7000, dxy=  0.7000,
+     Atom #   2: total charge =   6.2000, s =  1.6000,
+     Atom #   2: total charge =   6.2000, p =  4.6000, pz=  1.5000, px=  1.5500, py=  1.5500,
+     Spilling Parameter:   0.0042
+
+   JOB DONE.
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = pathlib.Path(tmpdir)
+            # Energy grid E in [6.0, 14.0] eV with E_F = 10.0 eV -> e_rel in [-4.0, +4.0] eV
+            e_grid = np.linspace(6.0, 14.0, 81)
+            # Ti 3d: constant 2.0 states/eV on [-4, +4] -> at E_F = 2.0, occ weight = 8.0, occ centroid = -2.0 eV
+            ti_d = np.full_like(e_grid, 2.0)
+            # O 2p: constant 1.0 states/eV on [-4, -2], 0.5 on [-2, +4] -> at E_F = 0.5
+            # Analytic occupied weight on [-4, 0]: 1.0 * 2.0 + 0.5 * 2.0 = 3.0
+            # Analytic occupied moment on [-4, 0]: 1.0 * (2.0 * (-3.0)) + 0.5 * (2.0 * (-1.0)) = -7.0 -> centroid = -7/3 eV
+            o_p = np.where(e_grid <= 8.0, 1.0, 0.5)
+            # Construct exact sharp step via piecewise-grid-aligned values: use smooth linear ramp for exact trapezoid!
+            # Linear O 2p: ldos(e_rel) = 0.5 - 0.25 * e_rel on [-4, 0], 0.5 on (0, +4]
+            # Analytic on [-4, 0]:
+            #   weight = int_{-4}^{0} (0.5 - 0.25*x) dx = [0.5x - 0.125 x^2]_{-4}^{0} = 2.0 + 2.0 = 4.0
+            #   moment = int_{-4}^{0} (0.5x - 0.25*x^2) dx = [0.25 x^2 - (1/12) x^3]_{-4}^{0} = -4.0 - 64/12 = -28/3
+            #   centroid = (-28/3) / 4.0 = -7/3 eV
+            e_rel = e_grid - 10.0
+            o_p = np.where(e_rel <= 0.0, 0.5 - 0.25 * e_rel, 0.5)
+            tot_dos = ti_d + o_p
+
+            np.savetxt(
+                pdir / "srtio3.pdos_tot",
+                np.column_stack([e_grid, tot_dos, tot_dos]),
+                header="E (eV)  dos(E)  pdos(E)",
+            )
+            np.savetxt(
+                pdir / "srtio3.pdos_atm#1(Ti)_wfc#2(d)",
+                np.column_stack([e_grid, ti_d, ti_d]),
+                header="E (eV)  ldos(E)  pdos(E)",
+            )
+            np.savetxt(
+                pdir / "srtio3.pdos_atm#2(O)_wfc#1(p)",
+                np.column_stack([e_grid, o_p, o_p]),
+                header="E (eV)  ldos(E)  pdos(E)",
+            )
+
+            res = parse_qe_projwfc_output(synthetic_projwfc_out, pdos_dir=pdir, fermi_energy_eV=10.0)
+            self.assertTrue(res["job_done"])
+            self.assertEqual(res["problem_sizes"]["natomwfc"], 10)
+            # definition: synthetic fixture sets Spilling Parameter = 0.0042
+            self.assertAlmostEqual(res["spilling_parameter"], 0.0042, places=6)
+            self.assertEqual(res["atom_elements"][1], "Ti")
+            self.assertEqual(res["atom_elements"][2], "O")
+            self.assertAlmostEqual(res["lowdin_charges"][1]["shells"]["d"], 3.4, places=6)
+            self.assertAlmostEqual(res["lowdin_charges"][1]["orbitals"]["dx2-y2"], 0.7, places=6)
+            self.assertAlmostEqual(res["lowdin_charges"][2]["shells"]["p"], 4.6, places=6)
+
+            # analytic: total DOS at E_F = 2.0 + 0.5 = 2.5 states/eV
+            self.assertAlmostEqual(res["total_dos_at_ef"], 2.5, places=9)
+            ti_info = res["pdos_by_element_shell"]["Ti_d"]
+            o_info = res["pdos_by_element_shell"]["O_p"]
+            self.assertAlmostEqual(ti_info["ldos_at_ef"], 2.0, places=9)
+            self.assertAlmostEqual(ti_info["fraction_at_ef"], 0.8, places=9)
+            self.assertAlmostEqual(ti_info["occupied_weight"], 8.0, places=8)
+            self.assertAlmostEqual(ti_info["occupied_centroid_rel_ef_eV"], -2.0, places=8)
+            self.assertAlmostEqual(o_info["ldos_at_ef"], 0.5, places=9)
+            self.assertAlmostEqual(o_info["fraction_at_ef"], 0.2, places=9)
+            self.assertAlmostEqual(o_info["occupied_weight"], 4.0, places=8)
+            # analytic: int_{-4}^{0} x (0.5 - 0.25 x) dx / 4 = -7/3 eV (trapezoid O(h^2) on h=0.1 eV)
+            self.assertAlmostEqual(o_info["occupied_centroid_rel_ef_eV"], -7.0 / 3.0, places=3)
+            self.assertAlmostEqual(res["pdos_by_atom_shell"][(1, "d")]["occupied_centroid_rel_ef_eV"], -2.0, places=8)
+
+        # Spin-polarized Lowdin & 5-column pdos_tot/pdos_atm test
+        spin_projwfc_out = """
+     state #   1: atom   1 (Fe ), wfc  1 (l=2 m= 1)
+Lowdin Charges:
+     Atom #   1: total charge =   7.5000, d =  6.5000,
+                 spin up      =   4.8000, d =  4.3000,
+                 spin down    =   2.7000, d =  2.2000,
+                 polarization =   2.1000, d =  2.1000,
+   JOB DONE.
+"""
+        with tempfile.TemporaryDirectory() as tmpdir2:
+            pdir2 = pathlib.Path(tmpdir2)
+            e_grid = np.linspace(-2.0, 2.0, 41)
+            np.savetxt(
+                pdir2 / "fe.pdos_tot",
+                np.column_stack([e_grid, np.full_like(e_grid, 1.2), np.full_like(e_grid, 0.8), np.full_like(e_grid, 1.2), np.full_like(e_grid, 0.8)]),
+                header="E (eV)  dosup(E)  dosdw(E)  pdosup(E)  pdosdw(E)",
+            )
+            np.savetxt(
+                pdir2 / "fe.pdos_atm#1(Fe)_wfc#1(d)",
+                np.column_stack([e_grid, np.full_like(e_grid, 1.2), np.full_like(e_grid, 0.8)]),
+                header="E (eV)  ldosup(E)  ldosdw(E)",
+            )
+            res_sp = parse_qe_projwfc_output(spin_projwfc_out, pdos_dir=pdir2, fermi_energy_eV=0.0)
+            self.assertAlmostEqual(res_sp["lowdin_charges"][1]["polarization"]["total"], 2.1, places=6)
+            self.assertAlmostEqual(res_sp["lowdin_charges"][1]["spin_up"]["shells"]["d"], 4.3, places=6)
+            self.assertAlmostEqual(res_sp["total_dos_at_ef"], 2.0, places=9)
+            self.assertAlmostEqual(res_sp["pdos_by_element_shell"]["Fe_d"]["fraction_at_ef"], 1.0, places=9)
+
+    def test_wannier_tight_binding_with_perturbation_and_harrison_scale(self) -> None:
+        """
+        Verify `WannierTightBinding.with_perturbation` preserves Hermiticity, handles
+        `ndegen[idx0] > 1` on-site shifts cleanly, separates on-site crystal-field from
+        inter-site hopping scaling, and scales in-plane vs out-of-plane bonds via both
+        site-pair overrides and 3D Cartesian geometry.
+        """
+        from equipoise.abinitio import WannierTightBinding, harrison_distance_hopping_scale
+
+        # analytic: Harrison power-law (4.0 / 3.8)**3.5
+        self.assertAlmostEqual(
+            harrison_distance_hopping_scale(4.0, 3.8, exponent=3.5),
+            (4.0 / 3.8) ** 3.5,
+            places=12,
+        )
+
+        # Generic 2-site stacked bilayer (site 0 at z=0, site 1 at z=3.8 A), 1 orbital per site
+        # Include ndegen[idx0] = 2 to verify physical meV scaling of on-site shifts!
+        t_par = 250.0  # meV in-plane NN hopping
+        t_perp = 180.0  # meV intracell interlayer hopping (R=(0,0,0), site 0 <-> site 1)
+        eps0 = 50.0
+        r_vecs = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]], dtype=np.int64)
+        ndeg = np.array([2, 1, 1, 1, 1], dtype=np.int64)
+        h_r = np.zeros((5, 2, 2), dtype=np.complex128)
+        # Physical H(0) = [[eps0, -t_perp], [-t_perp, eps0]], stored multiplied by ndeg[0]=2
+        h_r[0] = ndeg[0] * np.array([[eps0, -t_perp], [-t_perp, eps0]], dtype=np.complex128)
+        for idx in (1, 2, 3, 4):
+            h_r[idx] = np.array([[-t_par, 0.0], [0.0, -t_par]], dtype=np.complex128)
+
+        wtb = WannierTightBinding(
+            num_wann=2,
+            r_vectors=r_vecs,
+            ndegen=ndeg,
+            h_r_meV=h_r,
+            orbital_site_indices=[0, 1],
+            orbital_labels=["s0_d", "s1_d"],
+            fermi_energy_meV=0.0,
+        )
+
+        # 1. On-site shift + site_pair_hopping_scales on (0, 1)
+        wtb_p1 = wtb.with_perturbation(
+            site_onsite_shifts_meV={0: 20.0, 1: 20.0},
+            site_pair_hopping_scales={(0, 1): 1.25},
+        )
+        # At Gamma k=(0,0,0): E_+/- = (eps0 + 20) - 4*t_par +/- 1.25*t_perp
+        e_gamma = wtb_p1.band_energies_meV([[0.0, 0.0, 0.0]])[0]
+        e_expected = np.sort([(eps0 + 20.0) - 4.0 * t_par - 1.25 * t_perp, (eps0 + 20.0) - 4.0 * t_par + 1.25 * t_perp])
+        np.testing.assert_allclose(e_gamma, e_expected, atol=1.0e-11)
+
+        # 2. 3D Cartesian geometry classification (in-plane vs intracell out-of-plane)
+        wtb_p2 = wtb.with_perturbation(
+            inplane_hopping_scale=1.10,
+            out_of_plane_hopping_scale=1.30,
+            site_positions_cart_angstrom={0: [0.0, 0.0, 0.0], 1: [0.0, 0.0, 3.8]},
+            lattice_vectors_angstrom=np.diag([3.9, 3.9, 12.0]),
+        )
+        e_gamma2 = wtb_p2.band_energies_meV([[0.0, 0.0, 0.0]])[0]
+        e_exp2 = np.sort([eps0 - 4.0 * 1.10 * t_par - 1.30 * t_perp, eps0 - 4.0 * 1.10 * t_par + 1.30 * t_perp])
+        np.testing.assert_allclose(e_gamma2, e_exp2, atol=1.0e-11)
+
+        # Verify exact Bloch Hermiticity across random k points
+        rng = np.random.default_rng(7)
+        for kv in rng.uniform(-0.5, 0.5, size=(12, 3)):
+            hk = wtb_p2.bloch_hamiltonian_meV(kv)
+            self.assertLess(float(np.max(np.abs(hk - hk.conj().T))), 1.0e-13)
+
+        # Verify original WannierTightBinding was not mutated
+        self.assertAlmostEqual(float(wtb.onsite_block_meV(0)[0, 0].real), eps0, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

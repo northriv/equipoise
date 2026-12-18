@@ -37,6 +37,7 @@ import numpy as np
 EV_PER_GPA_ANGSTROM3: float = 1.0 / 160.2176634
 RY_TO_EV: float = 13.605693122994
 BOHR_TO_ANGSTROM: float = 0.529177210903
+KB_EV_PER_K: float = 8.617333262145e-5
 
 
 def birch_murnaghan_energy_and_pressure(
@@ -937,20 +938,465 @@ def phase_entry_from_qe_pw_output(
     )
 
 
+def _normalize_entry_map(
+    entries: Sequence[PhaseThermodynamicEntry] | Mapping[str, PhaseThermodynamicEntry],
+) -> Dict[str, PhaseThermodynamicEntry]:
+    if isinstance(entries, Mapping):
+        return {str(k): v for k, v in entries.items()}
+    out: Dict[str, PhaseThermodynamicEntry] = {}
+    for ent in entries:
+        if ent.name in out:
+            raise ValueError(f"Duplicate phase entry name {ent.name!r}.")
+        out[ent.name] = ent
+    return out
+
+
+def balance_reaction_stoichiometry(
+    entries: Sequence[PhaseThermodynamicEntry] | Mapping[str, PhaseThermodynamicEntry],
+    reactant_names: Sequence[str],
+    product_names: Sequence[str],
+    *,
+    anchor_phase: Optional[str] = None,
+    anchor_coeff: float = 1.0,
+    tol: float = 1.0e-9,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Solve exact stoichiometric coefficients `(reactants, products)` for a chemical reaction
+    from the null space of the signed element-conservation matrix via SVD (zero `scipy`).
+
+    Raises `ValueError` if no non-trivial balance exists, if the reaction space is
+    underdetermined (nullity > 1), or if any specified reactant/product requires a
+    non-positive coefficient (indicating a zero or side-reversed phase).
+    """
+    entry_map = _normalize_entry_map(entries)
+    r_list = [str(x) for x in reactant_names]
+    p_list = [str(x) for x in product_names]
+    if not r_list or not p_list:
+        raise ValueError("reactant_names and product_names must both be non-empty.")
+    if len(set(r_list)) != len(r_list) or len(set(p_list)) != len(p_list):
+        raise ValueError("reactant_names and product_names must not contain duplicate names.")
+    overlap = set(r_list) & set(p_list)
+    if overlap:
+        raise ValueError(f"Phases cannot appear on both sides of the reaction: {sorted(overlap)}.")
+    if not math.isfinite(float(anchor_coeff)) or float(anchor_coeff) <= 0.0:
+        raise ValueError(f"anchor_coeff must be positive finite, got {anchor_coeff!r}.")
+
+    all_names = r_list + p_list
+    for nm in all_names:
+        if nm not in entry_map:
+            raise ValueError(f"Phase {nm!r} not found in entries.")
+
+    anchor = str(anchor_phase) if anchor_phase is not None else p_list[0]
+    if anchor not in all_names:
+        raise ValueError(f"anchor_phase {anchor!r} must be one of the reaction phases {all_names}.")
+
+    elements = sorted({el for nm in all_names for el in entry_map[nm].composition})
+    n_el = len(elements)
+    n_r = len(r_list)
+    n_tot = len(all_names)
+
+    s_mat = np.zeros((n_el, n_tot), dtype=np.float64)
+    for col, nm in enumerate(r_list):
+        comp = entry_map[nm].composition
+        for row, el in enumerate(elements):
+            s_mat[row, col] = -float(comp.get(el, 0.0))
+    for offset, nm in enumerate(p_list):
+        col = n_r + offset
+        comp = entry_map[nm].composition
+        for row, el in enumerate(elements):
+            s_mat[row, col] = float(comp.get(el, 0.0))
+
+    _u, s_vals, vt = np.linalg.svd(s_mat, full_matrices=True)
+    s_max = float(s_vals[0]) if s_vals.size else 1.0
+    rank = int(np.sum(s_vals > float(tol) * max(1.0, s_max)))
+    nullity = n_tot - rank
+    if nullity == 0:
+        raise ValueError(
+            f"No non-trivial atom-balanced reaction exists between reactants={r_list} and products={p_list}."
+        )
+    if nullity > 1:
+        raise ValueError(
+            f"Reaction stoichiometry is underdetermined (nullity={nullity} > 1) for "
+            f"reactants={r_list}, products={p_list}; supply explicit stoichiometric coefficients."
+        )
+
+    v = vt[-1].astype(np.float64, copy=True)
+    anchor_idx = all_names.index(anchor)
+    if abs(float(v[anchor_idx])) <= float(tol):
+        raise ValueError(
+            f"anchor_phase {anchor!r} has zero stoichiometric weight in the balanced reaction."
+        )
+    if v[anchor_idx] < 0.0:
+        v = -v
+
+    for idx, nm in enumerate(all_names):
+        if float(v[idx]) <= float(tol):
+            side = "reactant" if idx < n_r else "product"
+            raise ValueError(
+                f"Phase {nm!r} ({side}) requires non-positive coefficient {float(v[idx]):.6g}; "
+                "it is either spectator (0) or belongs on the opposite side of the reaction."
+            )
+
+    v = v * (float(anchor_coeff) / float(v[anchor_idx]))
+    residual = float(np.max(np.abs(s_mat @ v)))
+    if residual > 1.0e-7 * max(1.0, float(anchor_coeff)):
+        raise ValueError(f"Balanced reaction residual {residual:.3e} exceeds tolerance.")
+
+    r_dict = {r_list[i]: float(v[i]) for i in range(n_r)}
+    p_dict = {p_list[j]: float(v[n_r + j]) for j in range(len(p_list))}
+    return r_dict, p_dict
+
+
+@dataclass(frozen=True)
+class ReactionThermodynamicsReport:
+    """Thermodynamic summary for a balanced chemical reaction at pressure `pressure_GPa`."""
+
+    pressure_GPa: float
+    reactants: Dict[str, float]
+    products: Dict[str, float]
+    total_atoms: float
+    delta_enthalpy_eV: float
+    delta_enthalpy_meV_per_atom: float
+    delta_internal_energy_eV: float
+    delta_volume_angstrom3: Optional[float]
+    pv_contribution_eV: Optional[float]
+    pv_contribution_meV_per_atom: Optional[float]
+
+
+def evaluate_reaction_thermodynamics(
+    entries: Sequence[PhaseThermodynamicEntry] | Mapping[str, PhaseThermodynamicEntry],
+    reactants: Mapping[str, float] | Sequence[str],
+    products: Mapping[str, float] | Sequence[str],
+    *,
+    pressure_GPa: float = 0.0,
+    chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    anchor_phase: Optional[str] = None,
+    anchor_coeff: float = 1.0,
+    atom_balance_tol: float = 1.0e-7,
+) -> ReactionThermodynamicsReport:
+    """
+    Evaluate `Delta H(P)`, `Delta E(P)`, `Delta V(P)`, and `P * Delta V` for a balanced
+    solid-state or high-pressure reaction using `PhaseThermodynamicEntry` objects.
+
+    Note: `PhaseThermodynamicEntry.energy_eV_per_fu` stores internal energy `E(V_ref)`,
+    and `enthalpy_eV_per_fu(P)` adds `P * V` once without double-counting.
+    """
+    entry_map = _normalize_entry_map(entries)
+    p_gpa = float(pressure_GPa)
+
+    if isinstance(reactants, Mapping) and isinstance(products, Mapping):
+        r_dict = {str(k): float(v) for k, v in reactants.items()}
+        p_dict = {str(k): float(v) for k, v in products.items()}
+        if not r_dict or not p_dict:
+            raise ValueError("reactants and products must both be non-empty.")
+        for side_name, side in (("reactants", r_dict), ("products", p_dict)):
+            for nm, coeff in side.items():
+                if nm not in entry_map:
+                    raise ValueError(f"Phase {nm!r} in {side_name} not found in entries.")
+                if not math.isfinite(coeff) or coeff <= 0.0:
+                    raise ValueError(f"Non-positive coefficient {coeff!r} for {nm!r} in {side_name}.")
+        elements = sorted(
+            {el for nm in (*r_dict.keys(), *p_dict.keys()) for el in entry_map[nm].composition}
+        )
+        for el in elements:
+            lhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in r_dict.items())
+            rhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in p_dict.items())
+            if abs(rhs - lhs) > float(atom_balance_tol):
+                raise ValueError(
+                    f"Element {el!r} is not conserved: reactants={lhs:.8g} vs products={rhs:.8g}."
+                )
+    elif (
+        not isinstance(reactants, (Mapping, str, bytes))
+        and not isinstance(products, (Mapping, str, bytes))
+    ):
+        r_dict, p_dict = balance_reaction_stoichiometry(
+            entry_map,
+            reactants,
+            products,
+            anchor_phase=anchor_phase,
+            anchor_coeff=anchor_coeff,
+        )
+    else:
+        raise ValueError(
+            "reactants and products must either both be Mapping[str, float] or both be Sequence[str]."
+        )
+
+    total_atoms = float(sum(c * entry_map[nm].atoms_per_fu for nm, c in p_dict.items()))
+    dh_eV = float(
+        sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV) for nm, c in p_dict.items())
+        - sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV) for nm, c in r_dict.items())
+    )
+    dh_no_mu_eV = float(
+        sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, None) for nm, c in p_dict.items())
+        - sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, None) for nm, c in r_dict.items())
+    )
+
+    vols_r = [entry_map[nm].volume_at_pressure_angstrom3_per_fu(p_gpa) for nm in r_dict]
+    vols_p = [entry_map[nm].volume_at_pressure_angstrom3_per_fu(p_gpa) for nm in p_dict]
+    if all(v is not None for v in vols_r) and all(v is not None for v in vols_p):
+        dv_A3 = float(
+            sum(c * float(entry_map[nm].volume_at_pressure_angstrom3_per_fu(p_gpa)) for nm, c in p_dict.items())
+            - sum(c * float(entry_map[nm].volume_at_pressure_angstrom3_per_fu(p_gpa)) for nm, c in r_dict.items())
+        )
+        pv_eV = float(p_gpa * dv_A3 * EV_PER_GPA_ANGSTROM3)
+        pv_meV_at = float(1000.0 * pv_eV / total_atoms)
+        de_eV = float(dh_no_mu_eV - pv_eV)
+    else:
+        dv_A3 = None
+        pv_eV = None
+        pv_meV_at = None
+        de_eV = float(
+            sum(c * entry_map[nm].energy_eV_per_fu for nm, c in p_dict.items())
+            - sum(c * entry_map[nm].energy_eV_per_fu for nm, c in r_dict.items())
+        )
+
+    return ReactionThermodynamicsReport(
+        pressure_GPa=p_gpa,
+        reactants=r_dict,
+        products=p_dict,
+        total_atoms=total_atoms,
+        delta_enthalpy_eV=dh_eV,
+        delta_enthalpy_meV_per_atom=float(1000.0 * dh_eV / total_atoms),
+        delta_internal_energy_eV=de_eV,
+        delta_volume_angstrom3=dv_A3,
+        pv_contribution_eV=pv_eV,
+        pv_contribution_meV_per_atom=pv_meV_at,
+    )
+
+
+@dataclass(frozen=True)
+class DiluteSolubilityReport:
+    """Convex-hull marginal substitution enthalpy and lattice-gas equilibrium solubility limit."""
+
+    host_name: str
+    substituted_name: str
+    pressure_GPa: float
+    site_multiplicity_per_host_fu: float
+    reference_substitution_per_host_fu: float
+    host_energy_above_hull_meV_per_atom: float
+    host_is_on_hull: bool
+    marginal_enthalpy_eV_per_substituent: float
+    endmember_energy_above_hull_meV_per_atom: float
+    is_exothermic_incorporation: bool
+    probe_decomposition_coefficients: Dict[str, float]
+    competing_sink_phases: Dict[str, float]
+    temperatures_K: Tuple[float, ...]
+    max_solubility_per_host_fu: Dict[float, float]
+    dilute_boltzmann_solubility_per_host_fu: Dict[float, float]
+
+
+def estimate_dilute_substitution_solubility(
+    hull_entries: Sequence[PhaseThermodynamicEntry],
+    host_entry: PhaseThermodynamicEntry | str,
+    substituted_entry: PhaseThermodynamicEntry,
+    *,
+    site_multiplicity_per_host_fu: float,
+    temperatures_K: Sequence[float],
+    substitutions_per_entry: float = 1.0,
+    host_formula_units_per_entry: float = 1.0,
+    pressure_GPa: float = 0.0,
+    chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    probe_fraction: float = 1.0e-3,
+) -> DiluteSolubilityReport:
+    """
+    Estimate the marginal substitutional enthalpy `Delta H_sub(P)` [eV / substituent]
+    against competing convex-hull sink phases and the resulting non-interacting
+    lattice-gas equilibrium solubility limit:
+
+        y_max(T, P) = M / (1 + exp(Delta H_sub(P) / (k_B T))),
+
+    where `M = site_multiplicity_per_host_fu` is the number of symmetry-equivalent
+    crystallographic sites per host formula unit. Supports supercell `substituted_entry`
+    via `host_formula_units_per_entry` and `substitutions_per_entry`, high pressure `P`,
+    and open-reservoir `chemical_potential_shifts_eV`.
+    """
+    m_sites = float(site_multiplicity_per_host_fu)
+    n_sub = float(substitutions_per_entry)
+    z_host = float(host_formula_units_per_entry)
+    eps = float(probe_fraction)
+    p_gpa = float(pressure_GPa)
+
+    if not math.isfinite(m_sites) or m_sites <= 0.0:
+        raise ValueError(f"site_multiplicity_per_host_fu must be positive finite, got {m_sites!r}.")
+    if not math.isfinite(n_sub) or n_sub <= 0.0:
+        raise ValueError(f"substitutions_per_entry must be positive finite, got {n_sub!r}.")
+    if not math.isfinite(z_host) or z_host <= 0.0:
+        raise ValueError(f"host_formula_units_per_entry must be positive finite, got {z_host!r}.")
+    if not math.isfinite(eps) or not (0.0 < eps < 0.5):
+        raise ValueError(f"probe_fraction must lie in (0, 0.5), got {eps!r}.")
+    temps = tuple(float(t) for t in temperatures_K)
+    if not temps or any((not math.isfinite(t)) or t <= 0.0 for t in temps):
+        raise ValueError(f"temperatures_K must be non-empty positive finite values, got {temperatures_K!r}.")
+
+    entry_map = _normalize_entry_map(hull_entries)
+    if isinstance(host_entry, str):
+        if host_entry not in entry_map:
+            raise ValueError(f"host_entry {host_entry!r} not found in hull_entries.")
+        host_obj = entry_map[host_entry]
+    else:
+        host_obj = host_entry
+
+    if substituted_entry.name == host_obj.name:
+        raise ValueError("substituted_entry and host_entry must have distinct names.")
+
+    # Background hull includes host_obj and excludes substituted_entry
+    bg_entries: List[PhaseThermodynamicEntry] = [
+        ent for ent in hull_entries if ent.name != substituted_entry.name
+    ]
+    if all(ent.name != host_obj.name for ent in bg_entries):
+        bg_entries.append(host_obj)
+
+    bg_elements = {el for ent in bg_entries for el in ent.composition}
+    missing_els = sorted(set(substituted_entry.composition) - bg_elements)
+    if missing_els:
+        raise ValueError(
+            f"hull_entries must include at least one reference/sink phase containing every element "
+            f"in substituted_entry; missing {missing_els}."
+        )
+
+    y_ref = n_sub / z_host
+
+    # 1. Background host hull offset
+    rep_host = compute_convex_hull_stability(
+        bg_entries,
+        pressure_GPa=p_gpa,
+        chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+    )
+    host_pt = rep_host.point_by_name(host_obj.name)
+    dh_host_fu = float(host_pt.energy_above_hull_meV_per_atom) * 1.0e-3 * host_obj.atoms_per_fu
+
+    # 2. End-member hull distance against background hull
+    rep_end = compute_convex_hull_stability(
+        bg_entries + [substituted_entry],
+        pressure_GPa=p_gpa,
+        chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+    )
+    end_pt = rep_end.point_by_name(substituted_entry.name)
+    if end_pt.is_stable and end_pt.inverse_hull_distance_meV_per_atom is not None:
+        endmember_hull_meV_at = float(end_pt.inverse_hull_distance_meV_per_atom)
+    else:
+        endmember_hull_meV_at = float(end_pt.energy_above_hull_meV_per_atom)
+
+    # 3. Dilute probe along (1 - eps) * host + eps * (substituted / z_host)
+    all_els = sorted(set(host_obj.composition) | set(substituted_entry.composition))
+    probe_comp: Dict[str, float] = {}
+    for el in all_els:
+        c_val = (1.0 - eps) * host_obj.composition.get(el, 0.0) + eps * (
+            substituted_entry.composition.get(el, 0.0) / z_host
+        )
+        if c_val > 1.0e-14:
+            probe_comp[el] = float(c_val)
+
+    # Exact enthalpy matching at pressure P (without chemical_potential_shifts_eV, which
+    # enthalpy_eV_per_fu applies linearly on probe_comp automatically).
+    h_host_no_mu = host_obj.enthalpy_eV_per_fu(p_gpa, None)
+    h_sub_no_mu_per_host = substituted_entry.enthalpy_eV_per_fu(p_gpa, None) / z_host
+    h_probe_no_mu = (1.0 - eps) * h_host_no_mu + eps * h_sub_no_mu_per_host
+
+    v_host_p = host_obj.volume_at_pressure_angstrom3_per_fu(p_gpa)
+    v_sub_p = substituted_entry.volume_at_pressure_angstrom3_per_fu(p_gpa)
+    if v_host_p is not None and v_sub_p is not None:
+        v_probe: Optional[float] = float((1.0 - eps) * v_host_p + eps * (v_sub_p / z_host))
+        e_probe = float(h_probe_no_mu - p_gpa * v_probe * EV_PER_GPA_ANGSTROM3)
+    elif abs(p_gpa) <= 1.0e-15:
+        v_probe = None
+        e_probe = float(h_probe_no_mu)
+    else:
+        raise ValueError(
+            f"host_entry and substituted_entry require volumes at non-zero pressure P={p_gpa} GPa."
+        )
+
+    probe_name = f"__dilute_probe__{host_obj.name}__{substituted_entry.name}"
+    probe_entry = PhaseThermodynamicEntry(
+        name=probe_name,
+        composition=probe_comp,
+        energy_eV_per_fu=e_probe,
+        volume_angstrom3_per_fu=v_probe,
+        reference_pressure_GPa=p_gpa,
+        bulk_modulus_GPa=None,
+    )
+
+    rep_probe = compute_convex_hull_stability(
+        bg_entries + [probe_entry],
+        pressure_GPa=p_gpa,
+        chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+    )
+    probe_pt = rep_probe.point_by_name(probe_name)
+    if probe_pt.is_stable:
+        if probe_pt.inverse_hull_distance_meV_per_atom is None:
+            raise ValueError(
+                "hull_entries must include at least one reference/sink phase containing every "
+                "element in substituted_entry so the dilute probe is interior to the hull."
+            )
+        signed_probe_meV_at = float(probe_pt.inverse_hull_distance_meV_per_atom)
+    else:
+        signed_probe_meV_at = float(probe_pt.energy_above_hull_meV_per_atom)
+
+    dh_probe_fu = signed_probe_meV_at * 1.0e-3 * probe_entry.atoms_per_fu
+    marginal_dh = float((dh_probe_fu - (1.0 - eps) * dh_host_fu) / (eps * y_ref))
+
+    probe_decomp = {str(k): float(v) for k, v in probe_pt.decomposition_formula_coefficients.items()}
+    competing_sinks = {
+        k: float(v / (eps * y_ref))
+        for k, v in probe_decomp.items()
+        if k != host_obj.name and abs(v) > 1.0e-12
+    }
+
+    max_sol: Dict[float, float] = {}
+    boltz_sol: Dict[float, float] = {}
+    for t_k in temps:
+        x = marginal_dh / (KB_EV_PER_K * t_k)
+        if x > 700.0:
+            y_lg = 0.0
+            y_bz = 0.0
+        elif x < -700.0:
+            y_lg = m_sites
+            y_bz = m_sites
+        else:
+            y_lg = m_sites / (1.0 + math.exp(x))
+            y_bz = m_sites if x <= 0.0 else min(m_sites, m_sites * math.exp(-x))
+        max_sol[t_k] = float(y_lg)
+        boltz_sol[t_k] = float(y_bz)
+
+    return DiluteSolubilityReport(
+        host_name=host_obj.name,
+        substituted_name=substituted_entry.name,
+        pressure_GPa=p_gpa,
+        site_multiplicity_per_host_fu=m_sites,
+        reference_substitution_per_host_fu=float(y_ref),
+        host_energy_above_hull_meV_per_atom=float(host_pt.energy_above_hull_meV_per_atom),
+        host_is_on_hull=bool(host_pt.is_stable),
+        marginal_enthalpy_eV_per_substituent=marginal_dh,
+        endmember_energy_above_hull_meV_per_atom=endmember_hull_meV_at,
+        is_exothermic_incorporation=bool(marginal_dh <= 0.0),
+        probe_decomposition_coefficients=probe_decomp,
+        competing_sink_phases=competing_sinks,
+        temperatures_K=temps,
+        max_solubility_per_host_fu=max_sol,
+        dilute_boltzmann_solubility_per_host_fu=boltz_sol,
+    )
+
+
 __all__ = [
     "EV_PER_GPA_ANGSTROM3",
     "RY_TO_EV",
     "BOHR_TO_ANGSTROM",
+    "KB_EV_PER_K",
     "PhaseThermodynamicEntry",
     "PhaseHullPoint",
     "ConvexHullStabilityReport",
     "PressureTransitionPoint",
     "PressureHullScanResult",
+    "ReactionThermodynamicsReport",
+    "DiluteSolubilityReport",
     "birch_murnaghan_energy_and_pressure",
     "solve_birch_murnaghan_volume",
     "fit_birch_murnaghan_from_pressure_points",
     "fit_birch_murnaghan_eos",
     "compute_convex_hull_stability",
     "scan_convex_hull_pressure",
+    "balance_reaction_stoichiometry",
+    "evaluate_reaction_thermodynamics",
+    "estimate_dilute_substitution_solubility",
     "phase_entry_from_qe_pw_output",
 ]

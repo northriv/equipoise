@@ -57,6 +57,8 @@ from __future__ import annotations
 
 import itertools
 import math
+import pathlib
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
@@ -67,11 +69,29 @@ from .abinitio import WannierTightBinding
 
 
 def _try_load_rpa_cpp() -> Any:
+    if "equipoise_cpp" in sys.modules:
+        mod = sys.modules["equipoise_cpp"]
+        if mod is not None and hasattr(mod, "compute_particle_hole_mesh_cpp"):
+            return mod
+        return None
     try:
         import equipoise_cpp  # type: ignore
 
         if hasattr(equipoise_cpp, "compute_particle_hole_mesh_cpp"):
             return equipoise_cpp
+    except ModuleNotFoundError:
+        cpp_dir = pathlib.Path(__file__).resolve().parents[2] / "cpp"
+        if cpp_dir.is_dir() and (any(cpp_dir.glob("equipoise_cpp*.so")) or any(cpp_dir.glob("equipoise_cpp*.pyd"))):
+            cpp_str = str(cpp_dir)
+            if cpp_str not in sys.path:
+                sys.path.append(cpp_str)
+            try:
+                import equipoise_cpp  # type: ignore
+
+                if hasattr(equipoise_cpp, "compute_particle_hole_mesh_cpp"):
+                    return equipoise_cpp
+            except Exception:
+                pass
     except Exception:
         pass
     return None

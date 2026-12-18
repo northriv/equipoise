@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import contextlib
 import math
+import pathlib
+import sys
 import threading
 import time
 import types
@@ -22,10 +24,32 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
-try:
-    import equipoise_cpp as _cpp  # type: ignore[import-not-found]
-except Exception:  # pragma: no cover - pure-Python fallback
-    _cpp = None
+
+def _import_equipoise_cpp() -> Any:
+    if "equipoise_cpp" in sys.modules:
+        return sys.modules["equipoise_cpp"]
+    try:
+        import equipoise_cpp as mod  # type: ignore[import-not-found]
+
+        return mod
+    except ModuleNotFoundError:
+        cpp_dir = pathlib.Path(__file__).resolve().parents[2] / "cpp"
+        if cpp_dir.is_dir() and (any(cpp_dir.glob("equipoise_cpp*.so")) or any(cpp_dir.glob("equipoise_cpp*.pyd"))):
+            cpp_str = str(cpp_dir)
+            if cpp_str not in sys.path:
+                sys.path.append(cpp_str)
+            try:
+                import equipoise_cpp as mod  # type: ignore[import-not-found]
+
+                return mod
+            except Exception:
+                return None
+        return None
+    except Exception:  # pragma: no cover - pure-Python fallback
+        return None
+
+
+_cpp = _import_equipoise_cpp()
 
 
 class JobStoppedError(RuntimeError):

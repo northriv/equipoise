@@ -5,6 +5,29 @@ Equipoise: Exact Zero-Bias (TV = 0) Finite-Group Sampling & Quantum Simulation
 ==============================================================================
 """
 
+import pathlib as _pathlib
+import sys as _sys
+
+
+def _ensure_intree_cpp_on_path() -> None:
+    if "equipoise_cpp" in _sys.modules:
+        return
+    try:
+        import equipoise_cpp  # type: ignore[import-not-found]  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    except Exception:
+        return
+    cpp_dir = _pathlib.Path(__file__).resolve().parents[2] / "cpp"
+    if cpp_dir.is_dir() and (any(cpp_dir.glob("equipoise_cpp*.so")) or any(cpp_dir.glob("equipoise_cpp*.pyd"))):
+        cpp_str = str(cpp_dir)
+        if cpp_str not in _sys.path:
+            _sys.path.append(cpp_str)
+
+
+_ensure_intree_cpp_on_path()
+
 from .boson import (
     BoseHubbardChain,
     run_bose_hubbard_mps,
@@ -562,12 +585,14 @@ from .abinitio import (
     export_qe_pw_input,
     fit_transferred_hyperfine_from_configurations,
     generate_wyckoff_jacobian_structures,
+    harrison_distance_hopping_scale,
     inspect_upf_pseudopotential,
     lande_spin_projection_factor,
     parse_cif_structure,
     parse_magres,
     parse_mcif_magnetic_structure,
     parse_qe_gipaw_output,
+    parse_qe_projwfc_output,
     parse_qe_pw_output,
     parse_qe_pw_structure,
     parse_tb2j_exchange,
@@ -861,13 +886,19 @@ from .versor import (
 )
 from .phase_stability import (
     EV_PER_GPA_ANGSTROM3,
+    KB_EV_PER_K,
     ConvexHullStabilityReport,
+    DiluteSolubilityReport,
     PhaseHullPoint,
     PhaseThermodynamicEntry,
     PressureHullScanResult,
     PressureTransitionPoint,
+    ReactionThermodynamicsReport,
+    balance_reaction_stoichiometry,
     birch_murnaghan_energy_and_pressure,
     compute_convex_hull_stability,
+    estimate_dilute_substitution_solubility,
+    evaluate_reaction_thermodynamics,
     fit_birch_murnaghan_eos,
     fit_birch_murnaghan_from_pressure_points,
     phase_entry_from_qe_pw_output,
@@ -1415,6 +1446,8 @@ __all__ = [
     "analyze_efg_in_fixed_frame",
     "export_qe_gipaw_input",
     "parse_qe_pw_output",
+    "parse_qe_projwfc_output",
+    "harrison_distance_hopping_scale",
     "parse_mcif_magnetic_structure",
     "compute_lattice_point_dipole_field",
     "decompose_two_pathway_hyperfine_tensors",
@@ -1579,17 +1612,23 @@ __all__ = [
     "run_tj_thermodynamics",
     "compute_tj_dynamical_response",
     "EV_PER_GPA_ANGSTROM3",
+    "KB_EV_PER_K",
     "PhaseThermodynamicEntry",
     "PhaseHullPoint",
     "ConvexHullStabilityReport",
     "PressureTransitionPoint",
     "PressureHullScanResult",
+    "ReactionThermodynamicsReport",
+    "DiluteSolubilityReport",
     "birch_murnaghan_energy_and_pressure",
     "solve_birch_murnaghan_volume",
     "fit_birch_murnaghan_from_pressure_points",
     "fit_birch_murnaghan_eos",
     "compute_convex_hull_stability",
     "scan_convex_hull_pressure",
+    "balance_reaction_stoichiometry",
+    "evaluate_reaction_thermodynamics",
+    "estimate_dilute_substitution_solubility",
     "phase_entry_from_qe_pw_output",
     "FermionFTLMResult",
     "TwistAveragedThermodynamicsResult",
