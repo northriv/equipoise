@@ -1890,3 +1890,41 @@ def render_stm_tree(path: str = "", depth: int = 2) -> str:
     else:
         _walk(target, 0, 0, alias=(path.strip("/") == "active"))
     return "\n".join(lines)
+
+
+_MAX_THREADS_REQUESTED: int = 0
+
+
+def get_effective_threads() -> int:
+    """Returns the active C++20 worker-pool thread count (or `1` in pure-Python fallback builds)."""
+    if _cpp is not None and hasattr(_cpp, "get_effective_threads"):
+        return int(_cpp.get_effective_threads())
+    return 1
+
+
+def set_max_threads(num_threads: int = 0) -> int:
+    """
+    Sets the maximum thread count used by Equipoise's C++20 parallel backends.
+
+    Passing `0` restores automatic hardware concurrency. Returns the resulting
+    effective thread count (`get_effective_threads()`).
+    """
+    global _MAX_THREADS_REQUESTED
+    n = int(num_threads)
+    if n < 0:
+        raise ValueError("num_threads must be >= 0 (0 restores default hardware concurrency).")
+    _MAX_THREADS_REQUESTED = n
+    if _cpp is not None and hasattr(_cpp, "set_max_threads"):
+        _cpp.set_max_threads(n)
+    return get_effective_threads()
+
+
+@contextlib.contextmanager
+def max_threads_context(num_threads: int) -> Iterator[int]:
+    """Context manager temporarily overriding `set_max_threads(num_threads)` and restoring the prior limit."""
+    prev_req = _MAX_THREADS_REQUESTED
+    eff = set_max_threads(num_threads)
+    try:
+        yield eff
+    finally:
+        set_max_threads(prev_req)

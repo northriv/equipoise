@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .abinitio import CrystalSite, CrystalStructure
+
 # Exact SI definition: 1 GPa * 1 A^3 = 1e-21 J / (1.602176634e-19 J/eV)
 EV_PER_GPA_ANGSTROM3: float = 1.0 / 160.2176634
 RY_TO_EV: float = 13.605693122994
@@ -1377,6 +1379,295 @@ def estimate_dilute_substitution_solubility(
     )
 
 
+@dataclass(frozen=True)
+class LandauDistortionMode:
+    """
+    Symmetry-decomposed displacive order-parameter mode between a high-symmetry reference
+    structure (`Q = 0`) and a distorted low-symmetry structure (`Q = 1`).
+    """
+
+    reference_structure: CrystalStructure
+    df_primary_odd: np.ndarray  # shape (N, 3) primary symmetry-breaking fractional displacement O(Q)
+    df_secondary_even: np.ndarray  # shape (N, 3) secondary symmetry-preserving relaxation O(Q^2)
+    cell_strain_matrix: np.ndarray  # shape (3, 3) F_def = C_0^{-1} C_1 - I_3 scaling as O(Q^2)
+    rms_odd_angstrom: float
+    rms_even_angstrom: float
+
+
+@dataclass(frozen=True)
+class LandauPressurePoint:
+    """Fitted quartic Landau parameters `Delta H(P, Q) = 1/2 A(P) Q^2 + 1/4 B(P) Q^4` at one pressure."""
+
+    pressure_GPa: float
+    landau_A_meV_per_atom: float
+    landau_B_meV_per_atom: float
+    equilibrium_Q: float
+    delta_enthalpy_min_meV_per_atom: float
+    is_high_symmetry: bool
+    method: str
+
+
+@dataclass(frozen=True)
+class LandauSoftModeReport:
+    """Critical pressure `A(P_c) = 0` and pressure-resolved Landau curvature scan."""
+
+    critical_pressure_GPa: Optional[float]
+    extrapolated: bool
+    points: List[LandauPressurePoint]
+
+
+def extract_landau_distortion_mode(
+    high_sym_structure: CrystalStructure,
+    distorted_structure: CrystalStructure,
+    *,
+    parity_frac_rotation: Sequence[Sequence[float]] | np.ndarray | None = None,
+    parity_frac_translation: Sequence[float] | None = None,
+    match_tol_angstrom: float = 0.95,
+) -> LandauDistortionMode:
+    r"""
+    Extracts a clean Landau distortion mode `(df_primary_odd, df_secondary_even, cell_strain_matrix)`
+    from a high-symmetry (`Q = 0`) and distorted (`Q = 1`) crystal structure pair.
+
+    When a symmetry operation `(R, t)` of the high-symmetry phase under which the primary order
+    parameter is odd (`f' = f R + t`) is provided, the COM-removed fractional displacement is
+    decomposed exactly into `df_odd` (scaling as `Q`) and `df_even` (secondary symmetry-preserving
+    relaxation scaling as `Q^2`).
+    """
+    n_sites = len(high_sym_structure.sites)
+    if len(distorted_structure.sites) != n_sites:
+        raise ValueError(
+            f"Site count mismatch: high_sym_structure has {n_sites}, distorted_structure has {len(distorted_structure.sites)}."
+        )
+    c0 = np.asarray(high_sym_structure.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    c1 = np.asarray(distorted_structure.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+
+    used: set[int] = set()
+    df_list: List[np.ndarray] = []
+    for i, s0 in enumerate(high_sym_structure.sites):
+        f0 = np.asarray(s0.frac_coords, dtype=np.float64).reshape(3)
+        best_j, best_d, best_df = -1, 1.0e9, None
+        for j, s1 in enumerate(distorted_structure.sites):
+            if j in used or s1.element != s0.element:
+                continue
+            df = np.asarray(s1.frac_coords, dtype=np.float64).reshape(3) - f0
+            df -= np.round(df)
+            d = float(np.linalg.norm(df @ c0))
+            if d < best_d:
+                best_j, best_d, best_df = j, d, df
+        if best_j < 0 or best_df is None or best_d > float(match_tol_angstrom):
+            raise ValueError(f"Failed to match site {i} ({s0.element}) within {match_tol_angstrom} A (best={best_d:.4f} A).")
+        used.add(best_j)
+        df_list.append(best_df)
+
+    df_arr = np.array(df_list, dtype=np.float64)
+    df_arr -= np.mean(df_arr, axis=0, keepdims=True)
+
+    if parity_frac_rotation is not None or parity_frac_translation is not None:
+        rot = np.eye(3, dtype=np.float64) if parity_frac_rotation is None else np.asarray(parity_frac_rotation, dtype=np.float64).reshape(3, 3)
+        trans = np.zeros(3, dtype=np.float64) if parity_frac_translation is None else np.asarray(parity_frac_translation, dtype=np.float64).reshape(3)
+        inv_rot = np.linalg.inv(rot)
+        f_u = np.array([s.frac_coords for s in high_sym_structure.sites], dtype=np.float64)
+        partner = [-1] * n_sites
+        for i, s0 in enumerate(high_sym_structure.sites):
+            f_img = f_u[i] @ rot + trans
+            best_k, best_d = -1, 1.0e9
+            for k, sk in enumerate(high_sym_structure.sites):
+                if sk.element != s0.element:
+                    continue
+                dd = f_u[k] - f_img
+                dd -= np.round(dd)
+                dist = float(np.linalg.norm(dd @ c0))
+                if dist < best_d:
+                    best_k, best_d = k, dist
+            if best_k < 0 or best_d > 0.15:
+                raise ValueError(f"Parity symmetry partner not found for site {i} ({s0.element}); best_d={best_d:.4f} A.")
+            partner[i] = best_k
+        s_df = df_arr[partner] @ inv_rot
+        df_odd = 0.5 * (df_arr - s_df)
+        df_even = 0.5 * (df_arr + s_df)
+    else:
+        df_odd = df_arr.copy()
+        df_even = np.zeros_like(df_arr)
+
+    f_def = np.linalg.solve(c0, c1) - np.eye(3, dtype=np.float64)
+    rms_odd = float(math.sqrt(np.mean(np.sum((df_odd @ c0) ** 2, axis=1))))
+    rms_even = float(math.sqrt(np.mean(np.sum((df_even @ c0) ** 2, axis=1))))
+    return LandauDistortionMode(
+        reference_structure=high_sym_structure,
+        df_primary_odd=df_odd,
+        df_secondary_even=df_even,
+        cell_strain_matrix=f_def,
+        rms_odd_angstrom=rms_odd,
+        rms_even_angstrom=rms_even,
+    )
+
+
+def build_landau_probe_structure(
+    mode: LandauDistortionMode,
+    q_amplitude: float,
+    *,
+    base_structure_at_pressure: CrystalStructure | None = None,
+    wrap_fractional: bool = True,
+) -> CrystalStructure:
+    """
+    Constructs a fixed-geometry probe structure along `mode` at dimensionless amplitude `q_amplitude`:
+      `f(Q) = f_0 + Q * df_odd + Q^2 * df_even`,  `C(Q) = C_0 @ (I + Q^2 * F_def)`.
+    """
+    base = mode.reference_structure if base_structure_at_pressure is None else base_structure_at_pressure
+    q = float(q_amplitude)
+    c_base = np.asarray(base.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    c_q = c_base @ (np.eye(3, dtype=np.float64) + (q * q) * mode.cell_strain_matrix)
+
+    ref_sites = mode.reference_structure.sites
+    if len(base.sites) != len(ref_sites):
+        raise ValueError("base_structure_at_pressure site count does not match mode.reference_structure.")
+
+    used: set[int] = set()
+    new_sites: List[CrystalSite] = []
+    for m, sb in enumerate(base.sites):
+        fb = np.asarray(sb.frac_coords, dtype=np.float64).reshape(3)
+        best_i, best_d = -1, 1.0e9
+        for i, sr in enumerate(ref_sites):
+            if i in used or sr.element != sb.element:
+                continue
+            dd = fb - np.asarray(sr.frac_coords, dtype=np.float64).reshape(3)
+            dd -= np.round(dd)
+            dist = float(np.linalg.norm(dd @ c_base))
+            if dist < best_d:
+                best_i, best_d = i, dist
+        if best_i < 0 or best_d > 0.35:
+            raise ValueError(f"Failed to match base site {m} ({sb.element}) to mode reference (best={best_d:.4f} A).")
+        used.add(best_i)
+        fq = fb + q * mode.df_primary_odd[best_i] + (q * q) * mode.df_secondary_even[best_i]
+        if wrap_fractional:
+            fq = fq % 1.0
+        cart_q = fq @ c_q
+        new_sites.append(
+            CrystalSite(
+                index=sb.index,
+                label=sb.label,
+                element=sb.element,
+                frac_coords=(float(fq[0]), float(fq[1]), float(fq[2])),
+                cart_coords_angstrom=(float(cart_q[0]), float(cart_q[1]), float(cart_q[2])),
+                is_magnetic=sb.is_magnetic,
+                spin_s=sb.spin_s,
+                local_frame_so3=sb.local_frame_so3.copy(),
+            )
+        )
+    return CrystalStructure(c_q, new_sites, formula=base.formula)
+
+
+def fit_landau_soft_mode_pressure(
+    pressure_probes_meV_per_atom: Mapping[float, Mapping[float, float]],
+    *,
+    relaxed_minimum_pressures: Sequence[float] = (),
+    default_quartic_B_meV_per_atom: float | None = None,
+    min_quartic_B_meV_per_atom: float = 1.0e-3,
+) -> LandauSoftModeReport:
+    r"""
+    Fits quartic Landau soft-mode parameters `Delta H(P, Q) = 1/2 A(P) Q^2 + 1/4 B(P) Q^4`
+    from fixed-geometry 1-shot SCF probes `{P_GPa: {Q: Delta_H_meV_per_atom}}` and determines
+    the second-order critical pressure `P_c` where `A(P_c) = 0`.
+    """
+    if not pressure_probes_meV_per_atom:
+        raise ValueError("pressure_probes_meV_per_atom must be non-empty.")
+
+    relaxed_set = {round(float(p), 6) for p in relaxed_minimum_pressures}
+    pressures = sorted(float(p) for p in pressure_probes_meV_per_atom.keys())
+    ab_by_p: Dict[float, Tuple[float, float, str]] = {}
+    b_known: Dict[float, float] = {}
+
+    # Pass 1: pressures with >= 2 positive Q probes or known Q=1 relaxed minimum
+    for p in pressures:
+        qmap = {float(q): float(v) for q, v in pressure_probes_meV_per_atom[p].items() if float(q) > 0.0}
+        if not qmap:
+            raise ValueError(f"Pressure P={p} GPa has no positive probe amplitudes Q > 0.")
+        if round(p, 6) in relaxed_set and len(qmap) == 1:
+            q_ref, dh_ref = next(iter(qmap.items()))
+            if dh_ref < 0.0:
+                b_val = -4.0 * dh_ref / (q_ref ** 4)
+                a_val = -b_val * (q_ref ** 2)
+            else:
+                b_val = float(default_quartic_B_meV_per_atom) if default_quartic_B_meV_per_atom is not None else 4.0
+                a_val = 0.0
+            ab_by_p[p] = (a_val, b_val, "relaxed_minimum")
+            b_known[p] = b_val
+        elif len(qmap) >= 2:
+            qs = sorted(qmap.keys())
+            x_arr = np.array([q * q for q in qs], dtype=np.float64)
+            y_arr = np.array([2.0 * qmap[q] / (q * q) for q in qs], dtype=np.float64)
+            slope, intercept = np.polyfit(x_arr, y_arr, 1)
+            b_val = float(2.0 * slope)
+            a_val = float(intercept)
+            ab_by_p[p] = (a_val, b_val, "landau_multi_probe")
+            b_known[p] = b_val
+
+    # Pass 2: single-probe pressures (typically deep in the high-symmetry phase)
+    for p in pressures:
+        if p in ab_by_p:
+            continue
+        qmap = {float(q): float(v) for q, v in pressure_probes_meV_per_atom[p].items() if float(q) > 0.0}
+        q1, dh1 = next(iter(qmap.items()))
+        if default_quartic_B_meV_per_atom is not None:
+            b_val = float(default_quartic_B_meV_per_atom)
+        elif b_known:
+            p_near = min(b_known.keys(), key=lambda pk: abs(pk - p))
+            b_val = b_known[p_near]
+        else:
+            b_val = 4.0
+        a_val = float(2.0 * dh1 / (q1 * q1) - 0.5 * b_val * (q1 * q1))
+        ab_by_p[p] = (a_val, b_val, "landau_single_probe")
+
+    points: List[LandauPressurePoint] = []
+    for p in pressures:
+        a_val, b_val, meth = ab_by_p[p]
+        if a_val < 0.0:
+            b_eff = max(b_val, float(min_quartic_B_meV_per_atom))
+            q_eq = math.sqrt(-a_val / b_eff)
+            dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_eff * (q_eq ** 4)
+            is_hs = False
+        else:
+            q_eq = 0.0
+            dh_min = 0.0
+            is_hs = True
+        points.append(
+            LandauPressurePoint(
+                pressure_GPa=p,
+                landau_A_meV_per_atom=a_val,
+                landau_B_meV_per_atom=b_val,
+                equilibrium_Q=q_eq,
+                delta_enthalpy_min_meV_per_atom=dh_min,
+                is_high_symmetry=is_hs,
+                method=meth,
+            )
+        )
+
+    pc_est: Optional[float] = None
+    extrapolated = False
+    if points[0].landau_A_meV_per_atom >= 0.0:
+        pc_est = 0.0
+    else:
+        for r0, r1 in zip(points[:-1], points[1:]):
+            a0, a1 = r0.landau_A_meV_per_atom, r1.landau_A_meV_per_atom
+            if a0 < 0.0 <= a1:
+                frac = (-a0) / (a1 - a0) if abs(a1 - a0) > 1.0e-12 else 0.5
+                pc_est = float(r0.pressure_GPa + max(0.0, min(1.0, frac)) * (r1.pressure_GPa - r0.pressure_GPa))
+                break
+        if pc_est is None and len(points) >= 2:
+            r0, r1 = points[-2], points[-1]
+            dp = r1.pressure_GPa - r0.pressure_GPa
+            slope_a = (r1.landau_A_meV_per_atom - r0.landau_A_meV_per_atom) / max(1.0e-12, dp)
+            if slope_a > 1.0e-9:
+                pc_est = float(r1.pressure_GPa - r1.landau_A_meV_per_atom / slope_a)
+                extrapolated = True
+
+    return LandauSoftModeReport(
+        critical_pressure_GPa=pc_est,
+        extrapolated=extrapolated,
+        points=points,
+    )
+
+
 __all__ = [
     "EV_PER_GPA_ANGSTROM3",
     "RY_TO_EV",
@@ -1389,6 +1680,9 @@ __all__ = [
     "PressureHullScanResult",
     "ReactionThermodynamicsReport",
     "DiluteSolubilityReport",
+    "LandauDistortionMode",
+    "LandauPressurePoint",
+    "LandauSoftModeReport",
     "birch_murnaghan_energy_and_pressure",
     "solve_birch_murnaghan_volume",
     "fit_birch_murnaghan_from_pressure_points",
@@ -1399,4 +1693,7 @@ __all__ = [
     "evaluate_reaction_thermodynamics",
     "estimate_dilute_substitution_solubility",
     "phase_entry_from_qe_pw_output",
+    "extract_landau_distortion_mode",
+    "build_landau_probe_structure",
+    "fit_landau_soft_mode_pressure",
 ]

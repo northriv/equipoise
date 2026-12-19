@@ -1921,6 +1921,9 @@ def export_qe_pw_input(
         semicore node zero-crossings in bulk crystals for both `nspin = 1` and `nspin = 2`).
       - Defaults `verbosity="high"` and `mixing_beta=0.25` when `nspin = 2` so per-site atomic
         magnetic moments (`atom: i ... magn: ...`) are always printed for `qe-gipaw` normalization.
+      - When `hubbard_u_eV` is enabled under metallic smearing, monotonic `smearing='gaussian'` or
+        `'fd'` is recommended over cold/Methfessel-Paxton smearing (`'mv'`/`'mp'`) to avoid
+        occupation-matrix limit-cycle SCF oscillations (checked by `preflight_qe_gipaw_calculation`).
     """
     default_masses = {
         "H": 1.008, "Li": 6.94, "B": 10.81, "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998,
@@ -2819,6 +2822,7 @@ def preflight_qe_gipaw_calculation(
     tot_magnetization: float | None = None,
     hubbard_u_eV: Mapping[str, float] | None = None,
     occupations: str = "smearing",
+    smearing: str = "mv",
     mixing_mode: str = "plain",
     gipaw_jobs: Sequence[str] = ("efg",),
     core_relax_r_max_bohr: float = 5.0,
@@ -2856,6 +2860,19 @@ def preflight_qe_gipaw_calculation(
             "unsafe_local_tf_paw_mixing: `mixing_mode = 'local-TF'` weights charge mixing by total smooth "
             "density `|\\tilde{\\rho}(r)|^{-1/3}` (`QE` `mix_rho.f90`), risking negative-density spikes and "
             "SCF sloshing at PAW semicore nodes in bulk crystals; use `mixing_mode = 'plain'` (or `'TF'`)."
+        )
+
+    smear_low = str(smearing).strip().lower()
+    if (
+        hubbard_u_eV
+        and any(abs(float(v)) > 1.0e-12 for v in hubbard_u_eV.values())
+        and occ_low != "fixed"
+        and smear_low in ("mv", "m-v", "marzari-vanderbilt", "cold", "mp", "m-p", "methfessel-paxton")
+    ):
+        warnings.append(
+            "dftu_nonmonotonic_smearing_oscillation_risk: non-monotonic cold/Methfessel-Paxton smearing "
+            "with HUBBARD (DFT+U) can induce occupation-matrix limit-cycle SCF oscillations on partially "
+            "filled d/f shells; prefer monotonic smearing='gaussian' or 'fd'."
         )
 
     if nspin_i == 2 and (tot_magnetization is not None) and occ_low != "fixed" and jobs_norm:
@@ -7352,4 +7369,376 @@ def solve_constrained_wyckoff_distortion(
         "dominant_coordinate": c_names[imax] if n_modes > 0 else None,
         "achieved_shifts": achieved,
         "residual_norm": res_norm,
+    }
+
+
+def export_cif_structure(
+    structure: CrystalStructure,
+    output_path: str | pathlib.Path | None = None,
+    *,
+    data_block_name: str | None = None,
+    space_group_hm: str = "P 1",
+    space_group_it_number: int = 1,
+    wrap_fractional: bool = True,
+) -> str:
+    """
+    Pure-Python crystallographic `.cif` 1.1 exporter (exact counterpart to `parse_cif_structure`,
+    zero external dependencies). Writes `P 1` (or user-specified) cell lengths, angles, volume,
+    and fractional atomic coordinates, optionally saving to `output_path`.
+    """
+    lat = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    a_len = float(np.linalg.norm(lat[0]))
+    b_len = float(np.linalg.norm(lat[1]))
+    c_len = float(np.linalg.norm(lat[2]))
+    cos_al = float(np.clip(np.dot(lat[1], lat[2]) / max(1.0e-15, b_len * c_len), -1.0, 1.0))
+    cos_be = float(np.clip(np.dot(lat[0], lat[2]) / max(1.0e-15, a_len * c_len), -1.0, 1.0))
+    cos_ga = float(np.clip(np.dot(lat[0], lat[1]) / max(1.0e-15, a_len * b_len), -1.0, 1.0))
+    alpha_deg = math.degrees(math.acos(cos_al))
+    beta_deg = math.degrees(math.acos(cos_be))
+    gamma_deg = math.degrees(math.acos(cos_ga))
+
+    raw_block = (data_block_name or structure.formula or "equipoise_structure").strip()
+    block = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_block) or "equipoise_structure"
+    lines = [
+        f"data_{block}",
+        f"_cell_length_a                  {a_len:.10f}",
+        f"_cell_length_b                  {b_len:.10f}",
+        f"_cell_length_c                  {c_len:.10f}",
+        f"_cell_angle_alpha               {alpha_deg:.8f}",
+        f"_cell_angle_beta                {beta_deg:.8f}",
+        f"_cell_angle_gamma               {gamma_deg:.8f}",
+        f"_cell_volume                    {structure.volume_angstrom3:.8f}",
+        f"_space_group_name_H-M_alt       '{space_group_hm}'",
+        f"_space_group_IT_number          {int(space_group_it_number)}",
+        "",
+        "loop_",
+        "_space_group_symop_operation_xyz",
+        "  'x, y, z'",
+        "",
+        "loop_",
+        "_atom_site_label",
+        "_atom_site_type_symbol",
+        "_atom_site_fract_x",
+        "_atom_site_fract_y",
+        "_atom_site_fract_z",
+        "_atom_site_occupancy",
+    ]
+    seen_labels: set[str] = set()
+    for idx, site in enumerate(structure.sites):
+        base_lbl = re.sub(r"\s+", "_", str(site.label).strip()) or f"{site.element}{idx + 1}"
+        lbl = base_lbl
+        if lbl in seen_labels:
+            lbl = f"{base_lbl}_{idx + 1}"
+        seen_labels.add(lbl)
+        fx, fy, fz = (float(x) for x in site.frac_coords)
+        if wrap_fractional:
+            fx, fy, fz = fx % 1.0, fy % 1.0, fz % 1.0
+        lines.append(f"  {lbl:<12s} {site.element:<4s} {fx:16.10f} {fy:16.10f} {fz:16.10f}  1.0000")
+    cif_txt = "\n".join(lines) + "\n"
+    if output_path is not None:
+        p = pathlib.Path(output_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(cif_txt, encoding="utf-8")
+    return cif_txt
+
+
+def parse_qe_atomic_proj_wannier(
+    atomic_proj_xml_text_or_path: str | pathlib.Path,
+    *,
+    state_indices: Sequence[int],
+    kgrid: Tuple[int, int, int],
+    orbital_site_indices: Sequence[int] | None = None,
+    orbital_labels: Sequence[str] | None = None,
+    orbital_frac_coords: Sequence[Sequence[float]] | np.ndarray | None = None,
+    structure: CrystalStructure | None = None,
+    atom_indices_1based: Sequence[int] | None = None,
+    kpoints_crystal: Sequence[Sequence[float]] | np.ndarray | None = None,
+    spin_channel: int = 1,
+    energy_window_eV: Tuple[float, float] = (-3.5, 4.5),
+    fermi_energy_eV: float | None = None,
+    energy_unit: Literal["meV", "eV"] = "meV",
+    unwrap_sites_to_home_cell: bool = True,
+    sublattice_gauge: Literal["auto", "strip_plus", "strip_minus", "none"] = "auto",
+    project_2d_kz_average: bool = False,
+    min_svd_singular_value: float = 1.0e-3,
+    hopping_cutoff: float = 1.0e-6,
+) -> Dict[str, Any]:
+    r"""
+    One-shot SVD Lowdin projected-Wannier `H(R)` reconstruction directly from a Quantum ESPRESSO
+    `projwfc.x` `atomic_proj.xml` file (no external `wannier90.x` required).
+
+    Algorithm:
+      1. Reads Kohn-Sham eigenvalues `E_{n,k}` and atomic-orbital overlaps
+         `A_{n,m}(k) = <psi_{n,k} | Phi_m^k>` for the requested 1-based `state_indices` on a
+         uniform unsymmetrized `kgrid = (nkx, nky, nkz)` mesh.
+      2. Selects the `M = len(state_indices)` bands in `energy_window_eV` (relative to `E_F`)
+         with highest projection weight, computes the closest unitary `W(k) = U V^\dagger` via SVD
+         of `A_sub(k) = U \Sigma V^\dagger`, and forms `H_QE(k) = W(k)^\dagger diag(E_sel - E_F) W(k)`.
+      3. Strips QE's continuous-position sublattice Bloch phase
+         `exp(+- 2 pi i k_cryst . (f_a^home - f_b^home))` (unwrapping sites to the home unit cell
+         nearest the origin when `structure` is provided) so `H_cell(k)` is strictly periodic on
+         the Brillouin zone torus and intra-cell inter-sublattice hoppings land at `R = (0, 0, 0)`.
+      4. Inverse Fourier transforms onto Wigner-Seitz lattice vectors `R` with exact Nyquist-boundary
+         degeneracy weights (`ndegen = 2^{n_nyquist_axes}`), guaranteeing both exact Hermiticity at
+         all continuous `k` and machine-precision reproduction of the DFT grid eigenvalues.
+    """
+    import xml.etree.ElementTree as ET
+
+    if energy_unit not in ("meV", "eV"):
+        raise ValueError(f"energy_unit must be 'meV' or 'eV', got {energy_unit!r}.")
+    st_ids = [int(s) for s in state_indices]
+    n_orb = len(st_ids)
+    if n_orb == 0:
+        raise ValueError("state_indices must be non-empty.")
+
+    txt = _read_text_or_path(atomic_proj_xml_text_or_path)
+    root = ET.fromstring(txt)
+    hdr = root.find("HEADER")
+    if hdr is None:
+        raise ValueError("atomic_proj.xml is missing required <HEADER> element.")
+    nbnd = int(hdr.attrib["NUMBER_OF_BANDS"])
+    nk = int(hdr.attrib["NUMBER_OF_K-POINTS"])
+    nwfc_tot = int(hdr.attrib["NUMBER_OF_ATOMIC_WFC"])
+    nspin_xml = int(hdr.attrib.get("NUMBER_OF_SPIN_COMPONENTS", "1"))
+    if not (1 <= int(spin_channel) <= nspin_xml):
+        raise ValueError(f"spin_channel={spin_channel} out of range for NUMBER_OF_SPIN_COMPONENTS={nspin_xml}.")
+
+    nkx, nky, nkz = int(kgrid[0]), int(kgrid[1]), int(kgrid[2])
+    if nkx * nky * nkz != nk:
+        raise ValueError(f"kgrid={kgrid} product ({nkx * nky * nkz}) != NUMBER_OF_K-POINTS ({nk}).")
+
+    if fermi_energy_eV is not None:
+        ef_eV = float(fermi_energy_eV)
+    elif "FERMI_ENERGY" in hdr.attrib:
+        ef_eV = float(hdr.attrib["FERMI_ENERGY"]) * RYDBERG_TO_EV
+    else:
+        ef_eV = 0.0
+
+    eig_parent = root.find("EIGENSTATES")
+    if eig_parent is None:
+        raise ValueError("atomic_proj.xml is missing required <EIGENSTATES> element.")
+    e_nodes = eig_parent.findall("E")
+    if len(e_nodes) == nspin_xml * nk:
+        e_nodes = e_nodes[(spin_channel - 1) * nk : spin_channel * nk]
+    if len(e_nodes) != nk:
+        raise ValueError(f"Expected {nk} <E> nodes for spin_channel={spin_channel}, found {len(e_nodes)}.")
+
+    eigs_eV = np.zeros((nk, nbnd), dtype=np.float64)
+    for ik, en in enumerate(e_nodes):
+        vals = [float(x) for x in (en.text or "").split()]
+        eigs_eV[ik, :] = np.array(vals[:nbnd], dtype=np.float64) * RYDBERG_TO_EV - ef_eV
+
+    ovp = np.zeros((nk, nbnd, n_orb), dtype=np.complex128)
+    projs_nodes = eig_parent.findall("PROJS")
+    if projs_nodes:
+        if len(projs_nodes) == nspin_xml * nk:
+            projs_nodes = projs_nodes[(spin_channel - 1) * nk : spin_channel * nk]
+        if len(projs_nodes) != nk:
+            raise ValueError(f"Expected {nk} <PROJS> nodes inside <EIGENSTATES>, found {len(projs_nodes)}.")
+        for ik in range(nk):
+            wfcs_k = projs_nodes[ik].findall("ATOMIC_WFC")
+            by_idx: Dict[int, Any] = {}
+            for node in wfcs_k:
+                sp_attr = node.attrib.get("spin")
+                if sp_attr is not None and int(sp_attr) != int(spin_channel):
+                    continue
+                if "index" in node.attrib:
+                    by_idx[int(node.attrib["index"])] = node
+            for col, sid in enumerate(st_ids):
+                node = by_idx.get(sid) if by_idx else wfcs_k[sid - 1]
+                if node is None:
+                    raise ValueError(f"Missing ATOMIC_WFC state index={sid} at k-point {ik}.")
+                raw = [float(x) for x in (node.text or "").replace(",", " ").split()]
+                arr = np.array(raw, dtype=np.float64).reshape(-1, 2)
+                ovp[ik, : len(arr), col] = arr[:, 0] + 1j * arr[:, 1]
+    else:
+        projs_root = root.find("PROJS")
+        if projs_root is None:
+            raise ValueError("atomic_proj.xml contains neither per-k <EIGENSTATES>/<PROJS> nor root <PROJS>.")
+        all_wfcs = projs_root.findall("ATOMIC_WFC")
+        if len(all_wfcs) == nspin_xml * nk * nwfc_tot:
+            all_wfcs = all_wfcs[(spin_channel - 1) * nk * nwfc_tot : spin_channel * nk * nwfc_tot]
+        if len(all_wfcs) != nk * nwfc_tot:
+            raise ValueError(f"Expected {nk * nwfc_tot} ATOMIC_WFC nodes, found {len(all_wfcs)}.")
+        for ik in range(nk):
+            base = ik * nwfc_tot
+            for col, sid in enumerate(st_ids):
+                node = all_wfcs[base + (sid - 1)]
+                raw = [float(x) for x in (node.text or "").replace(",", " ").split()]
+                arr = np.array(raw, dtype=np.float64).reshape(-1, 2)
+                ovp[ik, : len(arr), col] = arr[:, 0] + 1j * arr[:, 1]
+
+    emin, emax = float(energy_window_eV[0]), float(energy_window_eV[1])
+    hk_all = np.zeros((nk, n_orb, n_orb), dtype=np.complex128)
+    min_svals: List[float] = []
+    mean_weights: List[float] = []
+    max_eig_err = 0.0
+    for ik in range(nk):
+        ek = eigs_eV[ik]
+        w_sub = np.sum(np.abs(ovp[ik]) ** 2, axis=1)
+        cand = np.where((ek >= emin) & (ek <= emax))[0]
+        if len(cand) < n_orb:
+            cand = np.arange(nbnd)
+        sel = cand[np.argsort(w_sub[cand])[-n_orb:]]
+        sel = sel[np.argsort(ek[sel])]
+        a_sub = ovp[ik, sel, :]
+        u_m, s_m, vh_m = np.linalg.svd(a_sub, full_matrices=False)
+        s_min = float(np.min(s_m))
+        if s_min < float(min_svd_singular_value):
+            raise SolverRefusalError(
+                f"singular_atomic_projection_subspace: min SVD singular value {s_min:.3e} < {min_svd_singular_value:.3e} at k={ik}.",
+                {
+                    "solver": "parse_qe_atomic_proj_wannier",
+                    "eligible": False,
+                    "reason": "singular_atomic_projection_subspace",
+                    "k_index": ik,
+                    "min_singular_value": s_min,
+                },
+            )
+        w_mat = u_m @ vh_m
+        hk = w_mat.conj().T @ np.diag(ek[sel]) @ w_mat
+        hk = 0.5 * (hk + hk.conj().T)
+        hk_all[ik] = hk
+        min_svals.append(s_min)
+        mean_weights.append(float(np.mean(w_sub[sel])))
+        max_eig_err = max(max_eig_err, float(np.max(np.abs(np.linalg.eigvalsh(hk) - np.sort(ek[sel])))))
+
+    # Resolve orbital fractional coordinates & unwrap to home cell
+    f_orb: np.ndarray | None = None
+    if orbital_frac_coords is not None:
+        f_orb = np.asarray(orbital_frac_coords, dtype=np.float64).reshape(n_orb, 3).copy()
+    elif structure is not None and atom_indices_1based is not None:
+        if len(atom_indices_1based) != n_orb:
+            raise ValueError(f"atom_indices_1based length {len(atom_indices_1based)} != len(state_indices) {n_orb}.")
+        f_orb = np.array([structure.sites[int(a) - 1].frac_coords for a in atom_indices_1based], dtype=np.float64)
+    elif structure is not None and orbital_site_indices is not None:
+        if len(orbital_site_indices) == n_orb and all(0 <= int(s) < len(structure.sites) for s in orbital_site_indices):
+            f_orb = np.array([structure.sites[int(s)].frac_coords for s in orbital_site_indices], dtype=np.float64)
+
+    if f_orb is not None and unwrap_sites_to_home_cell and structure is not None:
+        shifts = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=np.float64)
+        cell = structure.lattice_vectors_angstrom
+        for m in range(n_orb):
+            cand_f = f_orb[m][None, :] + shifts
+            kmin = int(np.argmin(np.linalg.norm(cand_f @ cell, axis=1)))
+            f_orb[m] = cand_f[kmin]
+
+    if kpoints_crystal is not None:
+        k_cryst = np.asarray(kpoints_crystal, dtype=np.float64).reshape(nk, 3)
+    else:
+        k_cryst = np.array(
+            [(ix / nkx, iy / nky, iz / nkz) for ix in range(nkx) for iy in range(nky) for iz in range(nkz)],
+            dtype=np.float64,
+        )
+
+    # Strip QE continuous-position sublattice Bloch phase
+    sgn_chosen = 0.0
+    hk_gauged = hk_all
+    if sublattice_gauge != "none" and f_orb is not None:
+        df = f_orb[:, None, :] - f_orb[None, :, :]
+        diff_mask = np.linalg.norm(df, axis=-1) > 1.0e-6
+
+        def _apply_sgn(sgn: float) -> np.ndarray:
+            ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst, df))
+            return hk_all * ph
+
+        if sublattice_gauge == "strip_plus":
+            sgn_chosen = 1.0
+            hk_gauged = _apply_sgn(1.0)
+        elif sublattice_gauge == "strip_minus":
+            sgn_chosen = -1.0
+            hk_gauged = _apply_sgn(-1.0)
+        elif sublattice_gauge == "auto":
+            if np.any(diff_mask):
+                best_score = -1.0
+                for sgn in (1.0, -1.0):
+                    cand = _apply_sgn(sgn)
+                    h0_cand = np.mean(cand, axis=0)
+                    score = float(np.sum(np.abs(h0_cand[diff_mask]) ** 2))
+                    if score > best_score:
+                        best_score = score
+                        sgn_chosen = sgn
+                        hk_gauged = cand
+        else:
+            raise ValueError(f"Unknown sublattice_gauge: {sublattice_gauge!r}.")
+
+    unit_scale = 1000.0 if energy_unit == "meV" else 1.0
+    hr_grid = (np.fft.fftn(hk_gauged.reshape(nkx, nky, nkz, n_orb, n_orb), axes=(0, 1, 2)) / float(nk)) * unit_scale
+
+    def _signed_axis(n_ax: int) -> List[Tuple[int, int, int]]:
+        """Returns list of (signed_R, fft_idx, deg_factor) with symmetric Nyquist splitting for even grids."""
+        out_ax: List[Tuple[int, int, int]] = []
+        if n_ax % 2 == 0:
+            half = n_ax // 2
+            for r_v in range(-half, half + 1):
+                deg = 2 if abs(r_v) == half else 1
+                out_ax.append((r_v, r_v % n_ax, deg))
+        else:
+            half = (n_ax - 1) // 2
+            for r_v in range(-half, half + 1):
+                out_ax.append((r_v, r_v % n_ax, 1))
+        return out_ax
+
+    ax_x = _signed_axis(nkx)
+    ax_y = _signed_axis(nky)
+    ax_z = [(0, 0, 1)] if project_2d_kz_average else _signed_axis(nkz)
+
+    raw_blocks: Dict[Tuple[int, int, int], Tuple[np.ndarray, int]] = {}
+    for rx, ix, dx in ax_x:
+        for ry, iy, dy in ax_y:
+            for rz, iz, dz in ax_z:
+                raw_blocks[(rx, ry, rz)] = (hr_grid[ix, iy, iz].copy(), dx * dy * dz)
+
+    # Enforce exact Hermiticity H(-R) = H(R)^dagger and filter negligible hoppings
+    cut_scaled = float(hopping_cutoff) * unit_scale
+    blocks: Dict[Tuple[int, int, int], Tuple[np.ndarray, int]] = {}
+    visited: set[Tuple[int, int, int]] = set()
+    for rv, (mat, deg) in raw_blocks.items():
+        if rv in visited:
+            continue
+        neg = (-rv[0], -rv[1], -rv[2])
+        if neg == rv:
+            h_sym = 0.5 * (mat + mat.conj().T)
+            if rv == (0, 0, 0) or float(np.max(np.abs(h_sym))) > cut_scaled:
+                blocks[rv] = (h_sym, deg)
+            visited.add(rv)
+        else:
+            mat_neg, deg_neg = raw_blocks[neg]
+            h_avg = 0.5 * (mat + mat_neg.conj().T)
+            if float(np.max(np.abs(h_avg))) > cut_scaled:
+                blocks[rv] = (h_avg, deg)
+                blocks[neg] = (h_avg.conj().T, deg_neg)
+            visited.add(rv)
+            visited.add(neg)
+
+    r_list = sorted(blocks.keys())
+    site_idx_list = [int(s) for s in orbital_site_indices] if orbital_site_indices is not None else list(range(n_orb))
+    orb_lbl_list = [str(l) for l in orbital_labels] if orbital_labels is not None else [f"wfc_{sid}" for sid in st_ids]
+    wtb = WannierTightBinding(
+        num_wann=n_orb,
+        r_vectors=np.array(r_list, dtype=np.int64),
+        ndegen=np.array([blocks[r][1] for r in r_list], dtype=np.int64),
+        h_r_meV=np.array([blocks[r][0] for r in r_list], dtype=np.complex128),
+        orbital_site_indices=site_idx_list,
+        orbital_labels=orb_lbl_list,
+        fermi_energy_meV=0.0,
+    )
+
+    max_fourier_err = 0.0
+    if not project_2d_kz_average:
+        for ik in range(nk):
+            h_rec = wtb.bloch_hamiltonian_meV(k_cryst[ik], shift_fermi=False) / unit_scale
+            err_k = float(np.max(np.abs(np.linalg.eigvalsh(h_rec) - np.linalg.eigvalsh(hk_gauged[ik]))))
+            if err_k > max_fourier_err:
+                max_fourier_err = err_k
+
+    return {
+        "wtb": wtb,
+        "fermi_energy_eV": ef_eV,
+        "energy_unit": energy_unit,
+        "mean_subspace_weight": float(np.mean(mean_weights)),
+        "min_svd_singular_value": float(np.min(min_svals)),
+        "max_band_projection_eigenvalue_error_eV": float(max_eig_err),
+        "max_grid_fourier_eigenvalue_error_eV": float(max_fourier_err),
+        "sublattice_gauge_sign": float(sgn_chosen),
     }
