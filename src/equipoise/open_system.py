@@ -884,7 +884,9 @@ class RateEquationEngine:
             "populations": pops_all,
             "intensities": intens_arrays,
             "observables": raw_obs,
+            "raw_observables": raw_obs,
             "normalized_observables": norm_obs,
+            "effective_observables": norm_obs if norm_obs is not None else raw_obs,
             "reference_at_normalize_K": ref_obs_at_norm_T,
             "max_flux_conservation_error": max_flux_err,
             "warnings": warnings_all,
@@ -1009,6 +1011,14 @@ class RateEquationEngine:
         Solves the steady-state populations, emission intensities, and raw/normalized observables
         across `temperatures_K`, automatically auditing `Z_S` detailed-balance convention differences
         and log-Jacobian parameter identifiability / inactive parameters.
+
+        Observable dictionary keys returned:
+          - `"observables"` (alias `"raw_observables"`): unnormalized raw observables at `temperatures_K`.
+          - `"normalized_observables"`: observables divided by their value at `self.normalize_at_K`
+            (`None` when `self.normalize_at_K is None`).
+          - `"effective_observables"`: `"normalized_observables"` when `self.normalize_at_K is not None`,
+            otherwise `"observables"` — matching the target fitted by `run_declarative_fit` and
+            audited by `audit_parameter_sensitivity`.
         """
         t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         prm = self._resolve_params(params)
@@ -1081,7 +1091,9 @@ class RateEquationEngine:
             },
             "intensities": main_ev["intensities"],
             "observables": main_ev["observables"],
+            "raw_observables": main_ev["raw_observables"],
             "normalized_observables": main_ev["normalized_observables"],
+            "effective_observables": main_ev["effective_observables"],
             "normalize_at_K": self.normalize_at_K,
             "reference_at_normalize_K": main_ev["reference_at_normalize_K"],
             "max_flux_conservation_error": main_ev["max_flux_conservation_error"],
@@ -1939,24 +1951,59 @@ def build_jamison_imbusch_ruby_spec(
     include_2Abar_channel: bool = True,
     normalize_at_K: float | None = 20.0,
     detailed_balance_convention: str = "strict_manifold",
+    f7_excited_models: Mapping[str, Any] | None = None,
+    zpl_window_cm_inv: float | None = None,
 ) -> Dict[str, Any]:
     """
     Constructs the declarative `RateEquationEngine` specification for the Jamison-Imbusch 4-level
     ruby (`Cr^3+:alpha-Al_2O_3`) energy-transfer model (`S` [`Ebar`, `2Abar` at `+42 K`], `pair2nn`
     [`N_1`], `pair4nn` [`N_2`], `cluster`), with literature radiative decay rates
     `f10 = 300`, `f20 = 770`, `f30 = 900`, `f40 = 2e4 s^-1`.
+
+    When `f7_excited_models` is provided (e.g. `{"N1": "3nn", "N2": "4nn"}` or keyed by
+    `"pair2nn"` / `"pair4nn"`), the corresponding pair level is expanded into its internal
+    excited-pair thermal manifold via `RubyPairModel.to_rate_engine_excited_manifold(...)`;
+    setting `zpl_window_cm_inv` additionally separates narrow ZPL emission (`"N1"` / `"N2"`)
+    from thermally populated upper pair sublevels (`"N1_hot"` / `"N2_hot"`).
     """
     ch_w2 = {"Ebar": 1.0, "2Abar": "1+a2"} if include_2Abar_channel else {"Ebar": 1.0, "2Abar": 1.0}
     ch_w3 = {"Ebar": 1.0, "2Abar": "1+a3"} if include_2Abar_channel else {"Ebar": 1.0, "2Abar": 1.0}
+    levels: Dict[str, Any] = {
+        "S": {"manifold": {"Ebar": 0.0, "2Abar": 42.0}, "A_rad": 300.0, "emits": "R"},
+        "pair2nn": {"E": "-D2", "A_rad": 770.0, "emits": "N1"},
+        "pair4nn": {"E": "-D3", "A_rad": 900.0, "emits": "N2"},
+        "cluster": {"E": "-D4", "A_rad": 2.0e4},
+    }
+    if f7_excited_models:
+        from .ruby_pair import RubyPairModel
+
+        key_cfg = {
+            "pair2nn": (("-D2", 770.0, "N1"), ("N1", "pair2nn", "3nn")),
+            "pair4nn": (("-D3", 900.0, "N2"), ("N2", "pair4nn", "4nn")),
+        }
+        win = float(zpl_window_cm_inv) if zpl_window_cm_inv is not None else 2.0
+        for node_nm, ((base_e, a_rad, em_ch), aliases) in key_cfg.items():
+            m_src = None
+            for ak in aliases:
+                if ak in f7_excited_models and f7_excited_models[ak] is not None:
+                    m_src = f7_excited_models[ak]
+                    break
+            if m_src is not None:
+                p_mod = m_src if isinstance(m_src, RubyPairModel) else RubyPairModel(m_src)
+                levels[node_nm] = {
+                    "manifold": p_mod.to_rate_engine_excited_manifold(
+                        base_energy_expr=base_e,
+                        A_rad_per_s=a_rad,
+                        zpl_channel=em_ch,
+                        hot_channel=(f"{em_ch}_hot" if zpl_window_cm_inv is not None else None),
+                        zpl_window_cm_inv=win,
+                        energy_unit="K",
+                    )
+                }
     return {
         "unit": "K",
         "detailed_balance_convention": detailed_balance_convention,
-        "levels": {
-            "S": {"manifold": {"Ebar": 0.0, "2Abar": 42.0}, "A_rad": 300.0, "emits": "R"},
-            "pair2nn": {"E": "-D2", "A_rad": 770.0, "emits": "N1"},
-            "pair4nn": {"E": "-D3", "A_rad": 900.0, "emits": "N2"},
-            "cluster": {"E": "-D4", "A_rad": 2.0e4},
-        },
+        "levels": levels,
         "pump": {"S": 1.0},
         "transfers": [
             {

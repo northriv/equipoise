@@ -92,6 +92,9 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
         # 3. Corundum non-ideal face-sharing (1nn) & edge-sharing (2nn) geometry + Wannier90 hr.dat input
         sk_1nn = eq.build_corundum_pair_hopping_matrix("corundum", shell_index=1)
         sk_2nn = eq.build_corundum_pair_hopping_matrix("corundum", shell_index=2)
+        assert sk_1nn["hopping_matrix_meV"].dtype == np.float64
+        assert sk_1nn["direct_dd_matrix_meV"].dtype == np.float64
+        assert sk_1nn["oxygen_dpd_matrix_meV"].dtype == np.float64
         assert sk_1nn["sharing_topology"] == "face_sharing"
         assert sk_1nn["shared_anion_count"] == 3
         assert 80.0 < sk_1nn["bridging_angles_deg"][0] < 89.0  # away from 90 deg
@@ -146,6 +149,8 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
         assert b_ex.certificate.target_dim == 16
         assert b_ex.certificate.passed_guardrail
         assert b_ex.J_meV > 20.0 and b_sw.J_meV > 20.0
+        # definition: in_unit("cm-1") matches convert_energy(..., "meV", "cm-1")
+        assert abs(b_sw.in_unit("cm-1")["J"] - eq.convert_energy(b_sw.J_meV, "meV", "cm-1")) < 1.0e-12
         rel_diff = abs(b_ex.J_meV - b_sw.J_meV) / abs(b_ex.J_meV)
         assert rel_diff < 0.06  # exact_lowdin and second_order_sw agree to ~3% O(t^4/U^3)
 
@@ -208,6 +213,8 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
         )
         assert exc_1nn.V_res_rms_meV > 1.0
         assert 2.0 < exc_1nn.delta_2E_meV < 5.0
+        # definition: ExcitedPairExchangeResult.in_unit("cm-1") matches convert_energy(..., "meV", "cm-1")
+        assert abs(exc_1nn.in_unit("cm-1")["delta_2E"] - eq.convert_energy(exc_1nn.delta_2E_meV, "meV", "cm-1")) < 1.0e-12
 
         # Bridge directly to F7 RubyPairSpec / RubyPairModel
         rp_spec = exc_1nn.to_ruby_pair_spec(gnd_1nn, pair_type="1nn")

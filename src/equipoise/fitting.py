@@ -1273,38 +1273,92 @@ def run_declarative_fit(
                     }
                 )
         else:
-            # Inline x / y arrays
+            # Inline x / y arrays (either top-level on dse or inside dse["data"] mapping,
+            # honoring explicit x_col / y_col / sigma_col / group_col as documented)
             src_map = dict(data_src) if isinstance(data_src, Mapping) else dse
-            y_a = np.asarray(src_map["y"], dtype=np.float64).reshape(-1)
+            y_key = (
+                str(dse["y_col"])
+                if dse.get("y_col") is not None
+                else ("y" if "y" in src_map else ("value" if "value" in src_map else "y"))
+            )
+            x_key = (
+                str(dse["x_col"])
+                if dse.get("x_col") is not None
+                else ("x" if "x" in src_map else ("T_K" if "T_K" in src_map else "x"))
+            )
+            sig_key = str(dse["sigma_col"]) if dse.get("sigma_col") is not None else "sigma"
+            if y_key not in src_map or src_map[y_key] is None:
+                raise KeyError(
+                    f"Inline dataset {base_name!r} missing y-array key {y_key!r} (available keys: {sorted(src_map.keys())})."
+                )
+            y_a = np.asarray(src_map[y_key], dtype=np.float64).reshape(-1)
             x_a = (
-                np.asarray(src_map["x"], dtype=np.float64).reshape(-1)
-                if src_map.get("x") is not None
+                np.asarray(src_map[x_key], dtype=np.float64).reshape(-1)
+                if src_map.get(x_key) is not None
                 else None
             )
-            labels_in = list(src_map["labels"]) if src_map.get("labels") is not None else None
+            labels_in = (
+                list(src_map["labels"])
+                if src_map.get("labels") is not None
+                else (list(dse["labels"]) if dse.get("labels") is not None else None)
+            )
             sig_a = (
-                np.asarray(src_map["sigma"], dtype=np.float64).reshape(-1)
-                if src_map.get("sigma") is not None
+                np.asarray(src_map[sig_key], dtype=np.float64).reshape(-1)
+                if src_map.get(sig_key) is not None
                 else None
             )
             if sig_a is not None:
                 any_explicit_sigma = True
-            sk = str(dse.get("scope_key", base_name))
-            expanded_ds.append(
-                {
-                    "name": base_name,
-                    "scope_key": sk,
-                    "is_level_list": labels_in is not None,
-                    "labels": labels_in,
-                    "x": x_a,
-                    "y": y_a,
-                    "sigma": sig_a,
-                    "weights": src_map.get("weights", dse.get("weights")),
-                    "model": dse["model"],
-                    "observable": dse.get("observable"),
-                    "residual": str(dse.get("residual", res_mode)).strip().lower(),
-                }
-            )
+            weights_raw = src_map.get("weights", dse.get("weights"))
+            if group_col and str(group_col) in src_map and labels_in is None:
+                g_col_arr = np.asarray([str(v) for v in src_map[str(group_col)]])
+                g_vals = list(dict.fromkeys(g_col_arr.tolist()))
+                w_arr = (
+                    np.asarray(weights_raw, dtype=np.float64).reshape(-1)
+                    if weights_raw is not None and np.ndim(weights_raw) > 0
+                    else None
+                )
+                for gv in g_vals:
+                    g_mask = g_col_arr == gv
+                    if not np.any(g_mask):
+                        continue
+                    w_sub = (
+                        w_arr[g_mask]
+                        if (w_arr is not None and w_arr.size == y_a.size)
+                        else weights_raw
+                    )
+                    expanded_ds.append(
+                        {
+                            "name": f"{base_name}:{gv}" if gv != base_name else base_name,
+                            "scope_key": gv,
+                            "is_level_list": False,
+                            "labels": None,
+                            "x": x_a[g_mask] if x_a is not None else None,
+                            "y": y_a[g_mask],
+                            "sigma": sig_a[g_mask] if sig_a is not None else None,
+                            "weights": w_sub,
+                            "model": dse["model"],
+                            "observable": dse.get("observable"),
+                            "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                        }
+                    )
+            else:
+                sk = str(dse.get("scope_key", base_name))
+                expanded_ds.append(
+                    {
+                        "name": base_name,
+                        "scope_key": sk,
+                        "is_level_list": labels_in is not None,
+                        "labels": labels_in,
+                        "x": x_a,
+                        "y": y_a,
+                        "sigma": sig_a,
+                        "weights": weights_raw,
+                        "model": dse["model"],
+                        "observable": dse.get("observable"),
+                        "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                    }
+                )
 
     if not expanded_ds:
         raise ValueError("No non-empty datasets remained after filtering in run_declarative_fit.")

@@ -107,18 +107,24 @@ class ExcitationKMCSpec:
     C6_A6_per_s: float = 2.0e8
     C8_A8_per_s: float = 0.0
     single_to_trap_prefactor: float = 1.0
+    trap_min_distance_A: float | None = None  # optional soft-core short-range saturation on trap couplings
+    max_trap_base_rate_per_s: float | None = None  # optional per-edge bare W_base cap on trap edges [s^-1]
     allow_trap_to_trap_hopping: bool = False
     custom_distance_fn: Callable[[np.ndarray], np.ndarray] | None = None
 
     # Phonon energy-mismatch factor F(Delta_K, T_K)
     phonon_exponent_p: float = 1.0
+    donor_phonon_exponent_p: float | None = None  # falls back to phonon_exponent_p when None
+    trap_phonon_exponent_p: float | None = None  # falls back to phonon_exponent_p when None
     phonon_ref_energy_K: float = 40.0
     homogeneous_width_K: float = 0.5  # regularizes p=0 at Delta -> 0 while preserving exact detailed balance
 
-    # Optional F7 RubyPairModel acceptor ground-spin thermal gating {channel_name: RubyPairSpec | str | dict}
+    # Optional F7 RubyPairModel acceptor ground-spin & excited-manifold hooks {channel_name: RubyPairSpec | str | dict}
     f7_acceptor_models: Mapping[str, Any] | None = None
     f7_allowed_spins: Tuple[int, ...] = (1, 2)
     f7_spin_floor: float = 0.05
+    f7_excited_models: Mapping[str, Any] | None = None
+    f7_zpl_window_cm_inv: float | None = None
 
     # Pumping & KMC controls
     pump_mode: str = "single_only"  # "single_only" or "all_ions"
@@ -137,6 +143,8 @@ class ExcitationKMCSpec:
         d["custom_distance_fn"] = self.custom_distance_fn.__name__ if self.custom_distance_fn is not None else None
         if self.f7_acceptor_models is not None:
             d["f7_acceptor_models"] = {str(k): str(v) for k, v in self.f7_acceptor_models.items()}
+        if self.f7_excited_models is not None:
+            d["f7_excited_models"] = {str(k): str(v) for k, v in self.f7_excited_models.items()}
         return d
 
 
@@ -487,6 +495,12 @@ def build_excitation_network(
 
     pair_couplings: Dict[Tuple[int, int], Tuple[float, np.ndarray, float]] = {}
     # Maps undirected `(u_node, v_node)` (`u < v`) -> `(sum_W_base, weighted_dr_uv, min_dist)`
+    trap_r_min = float(spec.trap_min_distance_A) if spec.trap_min_distance_A is not None else None
+    w_at_trap_r_min = (
+        float(_evaluate_distance_coupling(np.array([trap_r_min], dtype=np.float64), spec)[0])
+        if trap_r_min is not None
+        else None
+    )
 
     if nb1 * nb2 * nb3 <= 27 or m_dop <= 1800:
         # Block vectorized all-pairs minimum-image search
@@ -516,7 +530,10 @@ def build_excitation_network(
                     continue
                 if node_is_trap[nu] and node_is_trap[nv] and not spec.allow_trap_to_trap_hopping:
                     continue
+                d_val = float(d_keep[k_idx])
                 w_val = float(w_keep[k_idx])
+                if (node_is_trap[nu] or node_is_trap[nv]) and trap_r_min is not None and d_val < trap_r_min:
+                    w_val = float(w_at_trap_r_min)
                 if node_is_trap[nu] != node_is_trap[nv]:
                     w_val *= float(spec.single_to_trap_prefactor)
                 if w_val <= 0.0:
@@ -526,7 +543,6 @@ def build_excitation_network(
                     nu, nv = nv, nu
                     dr_vec = -dr_vec
                 key = (nu, nv)
-                d_val = float(d_keep[k_idx])
                 if key not in pair_couplings:
                     pair_couplings[key] = (w_val, w_val * dr_vec, d_val)
                 else:
@@ -576,7 +592,10 @@ def build_excitation_network(
                     continue
                 if node_is_trap[nu] and node_is_trap[nv] and not spec.allow_trap_to_trap_hopping:
                     continue
+                d_val = float(d_keep[k_idx])
                 w_val = float(w_keep[k_idx])
+                if (node_is_trap[nu] or node_is_trap[nv]) and trap_r_min is not None and d_val < trap_r_min:
+                    w_val = float(w_at_trap_r_min)
                 if node_is_trap[nu] != node_is_trap[nv]:
                     w_val *= float(spec.single_to_trap_prefactor)
                 if w_val <= 0.0:
@@ -586,7 +605,6 @@ def build_excitation_network(
                     nu, nv = nv, nu
                     dr_vec = -dr_vec
                 key = (nu, nv)
-                d_val = float(d_keep[k_idx])
                 if key not in pair_couplings:
                     pair_couplings[key] = (w_val, w_val * dr_vec, d_val)
                 else:
@@ -601,9 +619,11 @@ def build_excitation_network(
     raw_dist = np.zeros(2 * n_undir, dtype=np.float64)
     raw_dr = np.zeros((2 * n_undir, 3), dtype=np.float64)
     raw_w = np.zeros(2 * n_undir, dtype=np.float64)
+    max_trap_w = float(spec.max_trap_base_rate_per_s) if spec.max_trap_base_rate_per_s is not None else None
 
     for p_idx, ((nu, nv), (w_sum, wdr_sum, d_min)) in enumerate(sorted(pair_couplings.items())):
         dr_eff = wdr_sum / max(1.0e-30, w_sum)
+        w_use = min(w_sum, max_trap_w) if (max_trap_w is not None and (node_is_trap[nu] or node_is_trap[nv])) else w_sum
         e_fwd = 2 * p_idx
         e_bwd = 2 * p_idx + 1
         raw_src[e_fwd], raw_dst[e_fwd] = nu, nv
@@ -613,7 +633,7 @@ def build_excitation_network(
         raw_dist[e_fwd] = raw_dist[e_bwd] = d_min
         raw_dr[e_fwd] = dr_eff
         raw_dr[e_bwd] = -dr_eff
-        raw_w[e_fwd] = raw_w[e_bwd] = w_sum
+        raw_w[e_fwd] = raw_w[e_bwd] = w_use
 
     order = np.argsort(raw_src, kind="mergesort")
     inv_order = np.empty_like(order)
@@ -653,6 +673,7 @@ def compute_network_transition_rates(
     temperature_K: float,
     *,
     f7_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_excited_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
 ) -> Dict[str, Any]:
     r"""
     Evaluates all directed hopping rates `W_{u -> v}(T)` [`s^-1`] and effective node degeneracies
@@ -664,12 +685,17 @@ def compute_network_transition_rates(
         raise ValueError(f"Temperature must be strictly positive, got {t_k} K.")
     sp = net.spec
 
+    if f7_callables is None and sp.f7_acceptor_models:
+        f7_callables = _resolve_f7_callables(sp)
+    if f7_excited_callables is None and sp.f7_excited_models:
+        f7_excited_callables, _ = _resolve_f7_excited_callables(sp)
+
     # Effective thermal multiplicity g_u(T) of each node:
     # Single ions carry Z_S(T) = 1 + exp(-Delta_2E / T) when include_2Abar_sublevel=True;
-    # Traps carry g_base * f_acc(T) when F7 acceptor thermal gating is enabled!
+    # Traps carry g_base * f_acc(T) * z_exc(T) when F7 ground/excited hooks are enabled!
     z_s = (1.0 + math.exp(-float(sp.delta_2E_K) / t_k)) if sp.include_2Abar_sublevel else 1.0
-    g_eff = net.node_base_degeneracy.copy()
-    g_eff[~net.node_is_trap] *= z_s
+    g_acc = net.node_base_degeneracy.copy()
+    z_exc_node = np.ones(net.n_nodes, dtype=np.float64)
 
     acc_factors: Dict[str, float] = {"N1": 1.0, "N2": 1.0, "cluster": 1.0}
     if f7_callables:
@@ -678,7 +704,19 @@ def compute_network_transition_rates(
             acc_factors[ch_name] = val_acc
             cid = _CHANNEL_TO_ID.get(ch_name)
             if cid is not None:
-                g_eff[net.node_channel_ids == cid] *= val_acc
+                g_acc[net.node_channel_ids == cid] *= val_acc
+
+    exc_factors: Dict[str, float] = {"N1": 1.0, "N2": 1.0, "cluster": 1.0}
+    if f7_excited_callables:
+        for ch_name, fn_exc in f7_excited_callables.items():
+            val_exc = max(1.0e-12, float(fn_exc(t_k, {})))
+            exc_factors[ch_name] = val_exc
+            cid = _CHANNEL_TO_ID.get(ch_name)
+            if cid is not None:
+                z_exc_node[net.node_channel_ids == cid] *= val_exc
+
+    g_eff = g_acc * z_exc_node
+    g_eff[~net.node_is_trap] *= z_s
 
     if net.edge_src.size == 0:
         return {
@@ -686,6 +724,7 @@ def compute_network_transition_rates(
             "node_g_eff": g_eff,
             "z_single": z_s,
             "acceptor_factors": acc_factors,
+            "excited_partition_factors": exc_factors,
             "max_detailed_balance_rel_error": 0.0,
         }
 
@@ -694,61 +733,32 @@ def compute_network_transition_rates(
     # Energy drop Delta_{u->v} = eps_u - eps_v (> 0 is downhill phonon emission)
     delta_uv = net.node_energies_K[u] - net.node_energies_K[v]
     abs_delta = np.abs(delta_uv)
-    p_exp = float(sp.phonon_exponent_p)
+    p_donor = float(sp.phonon_exponent_p if sp.donor_phonon_exponent_p is None else sp.donor_phonon_exponent_p)
+    p_trap = float(sp.phonon_exponent_p if sp.trap_phonon_exponent_p is None else sp.trap_phonon_exponent_p)
     e_ref = max(1.0e-6, float(sp.phonon_ref_energy_K))
     eta_k = max(1.0e-6, float(sp.homogeneous_width_K))
 
-    # Symmetric spectral kernel S(|Delta|, T) = [|Delta|_reg / e_ref]^p / (1 - exp(-|Delta|_reg / T))
-    # so downhill rate = W_base * S(|Delta|) * sqrt(g_v / g_u)?
-    # Even better & physically standard:
-    #   For single -> trap (eps_v < eps_u, g_u = Z_S, g_v = g_trap * f_acc):
-    #     Forward capture rate into trap v is proportional to acceptor availability g_v (NOT 1/Z_S, or
-    #     with symmetric internal averaging 1/Z_S if only Ebar transfers; when channel weights are equal,
-    #     forward capture is independent of Z_S, so reverse escape picks up Z_S / g_v!).
-    #   Let's implement the exact asymmetrical-degeneracy factorized kernel:
-    #     Downhill / reference bare factor:
-    #       F_down(|Delta|, T) = ((|Delta|_reg / e_ref)^p) / (1 - exp(-|Delta|_reg / T))
-    #     To keep W_{u->v} / W_{v->u} == (g_v / g_u) * exp((eps_u - eps_v) / T) for ALL pairs (u, v)
-    #     while ensuring single -> trap forward rate = W_base * f_acc(T) * F_down(D_trap + eps_i, T)
-    #     (independent of Z_S when both Ebar and 2Abar transfer equally, matching F9 default!):
-    #     Define reference multiplicity weight w_mult(u -> v):
-    #       - Single -> Single: g_v / g_u = 1
-    #       - Single -> Trap:   f_acc(v) * g_base(v)   (forward proportional to acceptor availability!)
-    #       - Trap -> Single:   Z_S(T)                 (reverse proportional to Z_S, matching F9 strict DB!)
-    #       - Trap -> Trap:     g_eff(v) / sqrt(g_eff(u) * g_eff(v)) -> sqrt(g_eff(v) / g_eff(u))
-    #     Let's check the ratio w_mult(u -> v) / w_mult(v -> u) in EVERY case:
-    #       - Single -> Single: 1 / 1 = Z_S / Z_S = g_eff(v) / g_eff(u)
-    #       - Single -> Trap:   g_eff(trap) / Z_S = g_eff(v) / g_eff(u) !!
-    #       - Trap -> Trap:     sqrt(g_v / g_u) / sqrt(g_u / g_v) = g_eff(v) / g_eff(u) !!
-    #     EVERY CASE HAS EXACT RATIO w_mult(u -> v) / w_mult(v -> u) == g_eff(v) / g_eff(u)!!
-    delta_reg = np.hypot(abs_delta, eta_k) if abs(p_exp - 1.0) > 1.0e-9 else np.maximum(abs_delta, 1.0e-7)
-    x_ph = np.clip(delta_reg / t_k, 1.0e-11, 500.0)
-    # For x_ph << 1 and p = 1: (delta_reg / e_ref) / (1 - exp(-delta_reg / T)) -> T / e_ref smoothly
-    denom_bose = -np.expm1(-x_ph)
-    rho_ph = (delta_reg / e_ref) ** p_exp
-    f_emit = rho_ph / denom_bose
-
-    # Thermal asymmetry factor: 1 for downhill (delta_uv >= 0), exp(delta_uv / T) for uphill (delta_uv < 0)
-    # Wait: if delta_uv uses regularized delta_reg in denominator, we must use the EXACT unregularized
-    # delta_uv in the Boltzmann ratio! Specifically:
-    #   Let phi_sym(|Delta|) = f_emit(delta_reg) * exp(-0.5 * |Delta| / T)? No:
-    #   If downhill (delta_uv >= 0) uses f_emit(delta_reg) and uphill (delta_uv < 0) uses
-    #   f_emit(delta_reg) * exp(delta_uv / T), then:
-    #   For delta_uv > 0: W(u->v) / W(v->u) = f_emit / (f_emit * exp(-delta_uv / T)) = exp(+delta_uv / T) = exp(-(eps_v - eps_u)/T)
-    #   For delta_uv == 0: both use f_emit(eta_k) * 1.0 -> ratio = 1.0 = exp(0)!
-    #   AND it is continuous at delta_uv = 0 because exp(0 / T) = 1!!
-    boltz_uphill = np.where(delta_uv >= 0.0, 1.0, np.exp(np.clip(delta_uv / t_k, -500.0, 0.0)))
-
     u_trap = net.node_is_trap[u]
     v_trap = net.node_is_trap[v]
+    is_trap_edge = u_trap | v_trap
+    p_edge = np.where(is_trap_edge, p_trap, p_donor)
+
+    delta_reg = np.where(np.abs(p_edge - 1.0) > 1.0e-9, np.hypot(abs_delta, eta_k), np.maximum(abs_delta, 1.0e-7))
+    x_ph = np.clip(delta_reg / t_k, 1.0e-11, 500.0)
+    denom_bose = -np.expm1(-x_ph)
+    rho_ph = (delta_reg / e_ref) ** p_edge
+    f_emit = rho_ph / denom_bose
+
+    boltz_uphill = np.where(delta_uv >= 0.0, 1.0, np.exp(np.clip(delta_uv / t_k, -500.0, 0.0)))
+
     w_mult = np.ones(u.size, dtype=np.float64)
     st_mask = (~u_trap) & v_trap
     ts_mask = u_trap & (~v_trap)
     tt_mask = u_trap & v_trap
     if np.any(st_mask):
-        w_mult[st_mask] = g_eff[v[st_mask]]
+        w_mult[st_mask] = g_acc[v[st_mask]]
     if np.any(ts_mask):
-        w_mult[ts_mask] = g_eff[v[ts_mask]]  # which is Z_S(T)!
+        w_mult[ts_mask] = g_eff[v[ts_mask]] / np.maximum(1.0e-30, z_exc_node[u[ts_mask]])
     if np.any(tt_mask):
         w_mult[tt_mask] = np.sqrt(g_eff[v[tt_mask]] / np.maximum(1.0e-30, g_eff[u[tt_mask]]))
 
@@ -766,6 +776,7 @@ def compute_network_transition_rates(
         "node_g_eff": g_eff,
         "z_single": z_s,
         "acceptor_factors": acc_factors,
+        "excited_partition_factors": exc_factors,
         "max_detailed_balance_rel_error": max_db_err,
     }
 
@@ -781,6 +792,8 @@ def solve_excitation_network_master_equation(
     *,
     time_grid_s: Sequence[float] | None = None,
     f7_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_excited_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_zpl_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
 ) -> Dict[str, Any]:
     r"""
     Directly solves the continuous-time Master Equation `dP/dt = M P + pump` on `net` (`F10`
@@ -793,9 +806,20 @@ def solve_excitation_network_master_equation(
         raise ValueError(f"Direct dense Master Equation is capped at 4,500 nodes (got {n}); use KMC.")
 
     t_k = float(temperature_K)
-    rt = compute_network_transition_rates(net, t_k, f7_callables=f7_callables)
+    if f7_zpl_callables is None and net.spec.f7_excited_models and net.spec.f7_zpl_window_cm_inv is not None:
+        exc_c, zpl_c = _resolve_f7_excited_callables(net.spec)
+        if f7_excited_callables is None:
+            f7_excited_callables = exc_c
+        f7_zpl_callables = zpl_c
+    rt = compute_network_transition_rates(
+        net, t_k, f7_callables=f7_callables, f7_excited_callables=f7_excited_callables
+    )
     rates = rt["edge_rates_per_s"]
     g_eff = rt["node_g_eff"]
+    zpl_factors: Dict[str, float] = {
+        ch: (float(f7_zpl_callables[ch](t_k, {})) if (f7_zpl_callables and ch in f7_zpl_callables) else 1.0)
+        for ch in ("R", "N1", "N2", "cluster")
+    }
 
     m_mat = np.zeros((n, n), dtype=np.float64)
     if net.edge_src.size > 0:
@@ -832,12 +856,14 @@ def solve_excitation_network_master_equation(
             ch: float(np.sum(em_by_node[net.node_channel_ids == cid])) / tot_em
             for ch, cid in _CHANNEL_TO_ID.items()
         }
-        r_val = max(1.0e-30, em_fracs["R"])
-        n1_val = max(1.0e-30, em_fracs["N1"])
+        r_val = max(1.0e-30, em_fracs["R"] * zpl_factors["R"])
+        n1_eff = em_fracs["N1"] * zpl_factors["N1"]
+        n2_eff = em_fracs["N2"] * zpl_factors["N2"]
+        n1_val = max(1.0e-30, n1_eff)
         ratios = {
-            "N1/R": em_fracs["N1"] / r_val,
-            "N2/R": em_fracs["N2"] / r_val,
-            "N2/N1": em_fracs["N2"] / n1_val if em_fracs["N1"] > 1.0e-15 else 0.0,
+            "N1/R": n1_eff / r_val,
+            "N2/R": n2_eff / r_val,
+            "N2/N1": n2_eff / n1_val if n1_eff > 1.0e-15 else 0.0,
         }
         p_ss = tau_dwell / max(1.0e-30, float(np.sum(tau_dwell)))
 
@@ -884,6 +910,7 @@ def solve_excitation_network_master_equation(
         "boltzmann_tv_distance": 0.5 * float(np.sum(np.abs(p_ss - pi_boltz))),
         "emission_fractions": em_fracs,
         "ratios": ratios,
+        "zpl_branching_factors": zpl_factors,
         "flux_transfer_rates_per_s": flux_rates,
         "max_detailed_balance_rel_error": rt["max_detailed_balance_rel_error"],
         "pulsed": pulsed_out,
@@ -948,10 +975,18 @@ def _run_bkl_single_realization_one_temp(
     rng: np.random.Generator,
     time_grid_s: np.ndarray | None = None,
     f7_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_excited_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_zpl_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
 ) -> Dict[str, Any]:
     """Runs vectorized rejection-free BKL trajectories on `net` at one temperature `T`."""
     sp = net.spec
-    rt = compute_network_transition_rates(net, temperature_K, f7_callables=f7_callables)
+    rt = compute_network_transition_rates(
+        net, temperature_K, f7_callables=f7_callables, f7_excited_callables=f7_excited_callables
+    )
+    zpl_factors: Dict[str, float] = {
+        ch: (float(f7_zpl_callables[ch](float(temperature_K), {})) if (f7_zpl_callables and ch in f7_zpl_callables) else 1.0)
+        for ch in ("R", "N1", "N2", "cluster")
+    }
     edge_rates = rt["edge_rates_per_s"]
     g_eff = rt["node_g_eff"]
     total_exit, rad_prob, cum_prob, nbr_dst, nbr_dr = _build_padded_bkl_tables(net, edge_rates)
@@ -1130,12 +1165,13 @@ def _run_bkl_single_realization_one_temp(
         tv_boltz = float("nan")
         counts_ch = np.bincount(np.clip(emit_channel, 0, 3), minlength=4).astype(np.float64)
         em_fracs = {ch: float(counts_ch[cid]) / float(n_walk) for ch, cid in _CHANNEL_TO_ID.items()}
-        r_f = em_fracs["R"]
-        n1_f = em_fracs["N1"]
+        r_f = em_fracs["R"] * zpl_factors["R"]
+        n1_f = em_fracs["N1"] * zpl_factors["N1"]
+        n2_f = em_fracs["N2"] * zpl_factors["N2"]
         ratios = {
-            "N1/R": (em_fracs["N1"] / r_f) if r_f > 0.0 else 0.0,
-            "N2/R": (em_fracs["N2"] / r_f) if r_f > 0.0 else 0.0,
-            "N2/N1": (em_fracs["N2"] / n1_f) if n1_f > 0.0 else 0.0,
+            "N1/R": (n1_f / r_f) if r_f > 0.0 else 0.0,
+            "N2/R": (n2_f / r_f) if r_f > 0.0 else 0.0,
+            "N2/N1": (n2_f / n1_f) if n1_f > 0.0 else 0.0,
         }
 
     # Coarse-grained microscopic flux transfer rate from empirical KMC dwell times
@@ -1230,6 +1266,26 @@ def _resolve_f7_callables(
     return out
 
 
+def _resolve_f7_excited_callables(
+    spec: ExcitationKMCSpec,
+) -> Tuple[
+    Dict[str, Callable[[float, Mapping[str, float]], float]],
+    Dict[str, Callable[[float, Mapping[str, float]], float]],
+]:
+    if not spec.f7_excited_models:
+        return {}, {}
+    exc_out: Dict[str, Callable[[float, Mapping[str, float]], float]] = {}
+    zpl_out: Dict[str, Callable[[float, Mapping[str, float]], float]] = {}
+    for ch_key, m_val in spec.f7_excited_models.items():
+        pair_mod = m_val if isinstance(m_val, RubyPairModel) else RubyPairModel(m_val)
+        exc_out[str(ch_key)] = pair_mod.excited_partition_function_callable(normalize_at_zero_T=True)
+        if spec.f7_zpl_window_cm_inv is not None:
+            zpl_out[str(ch_key)] = pair_mod.excited_zpl_branching_callable(
+                window_cm_inv=float(spec.f7_zpl_window_cm_inv)
+            )
+    return exc_out, zpl_out
+
+
 def run_excitation_migration_kmc(
     spec: ExcitationKMCSpec | Mapping[str, Any],
     temperatures_K: Sequence[float],
@@ -1251,6 +1307,14 @@ def run_excitation_migration_kmc(
     t_grid = np.asarray(pulsed_time_grid_s, dtype=np.float64).reshape(-1) if pulsed_time_grid_s is not None else None
 
     f7_calls = _resolve_f7_callables(sp)
+    f7_exc_calls, f7_zpl_calls = _resolve_f7_excited_callables(sp)
+    zpl_arr_by_ch: Dict[str, np.ndarray] = {
+        ch: np.array(
+            [float(f7_zpl_calls[ch](float(tv), {})) if ch in f7_zpl_calls else 1.0 for tv in t_arr],
+            dtype=np.float64,
+        )
+        for ch in _ID_TO_CHANNEL
+    }
 
     # Deterministic hierarchical SeedSequence independent of thread count (acceptance criterion 4)
     root_ss = np.random.SeedSequence(int(sp.seed))
@@ -1290,6 +1354,8 @@ def run_excitation_migration_kmc(
                 rng=rng_rt,
                 time_grid_s=t_grid,
                 f7_callables=f7_calls,
+                f7_excited_callables=f7_exc_calls,
+                f7_zpl_callables=f7_zpl_calls,
             )
             for ch in _ID_TO_CHANNEL:
                 em_samples[ch][r_idx, t_idx] = res_rt["emission_fractions"][ch]
@@ -1323,9 +1389,12 @@ def run_excitation_migration_kmc(
         rm = np.zeros(n_t, dtype=np.float64)
         rs = np.zeros(n_t, dtype=np.float64)
         for t_idx in range(n_t):
-            rm[t_idx], rs[t_idx] = _jackknife_ratio_of_means(
+            z_scale = float(zpl_arr_by_ch[c_num][t_idx]) / max(1.0e-30, float(zpl_arr_by_ch[c_den][t_idx]))
+            rm_raw, rs_raw = _jackknife_ratio_of_means(
                 em_samples[c_num][:, t_idx], em_samples[c_den][:, t_idx]
             )
+            rm[t_idx] = rm_raw * z_scale
+            rs[t_idx] = rs_raw * z_scale
         ratios_mean[r_key] = rm
         ratios_se[r_key] = rs
 
@@ -1382,13 +1451,20 @@ def run_excitation_migration_kmc(
         for r_idx, net in enumerate(networks):
             for t_idx in range(n_t):
                 me_rt = solve_excitation_network_master_equation(
-                    net, float(t_arr[t_idx]), f7_callables=f7_calls
+                    net,
+                    float(t_arr[t_idx]),
+                    f7_callables=f7_calls,
+                    f7_excited_callables=f7_exc_calls,
+                    f7_zpl_callables=f7_zpl_calls,
                 )
                 for ch in _ID_TO_CHANNEL:
                     me_em[ch][r_idx, t_idx] = me_rt["emission_fractions"][ch]
         me_ratios: Dict[str, np.ndarray] = {}
         for r_key, (c_num, c_den) in (("N1/R", ("N1", "R")), ("N2/R", ("N2", "R")), ("N2/N1", ("N2", "N1"))):
-            me_ratios[r_key] = np.mean(me_em[c_num], axis=0) / np.maximum(1.0e-30, np.mean(me_em[c_den], axis=0))
+            z_ratio = zpl_arr_by_ch[c_num] / np.maximum(1.0e-30, zpl_arr_by_ch[c_den])
+            me_ratios[r_key] = (
+                np.mean(me_em[c_num], axis=0) / np.maximum(1.0e-30, np.mean(me_em[c_den], axis=0))
+            ) * z_ratio
         me_check = {
             "emission_fractions_mean": {ch: np.mean(me_em[ch], axis=0) for ch in _ID_TO_CHANNEL},
             "ratios_mean": me_ratios,
@@ -1402,6 +1478,7 @@ def run_excitation_migration_kmc(
         "ratios_mean": ratios_mean,
         "ratios_se": ratios_se,
         "normalized_ratios": normalized_ratios,
+        "zpl_branching_factors": zpl_arr_by_ch,
         "msd_A2_mean": msd_mean,
         "msd_A2_se": msd_se,
         "trapped_fraction_mean": trap_frac_mean,
@@ -1451,7 +1528,7 @@ def build_matched_mean_field_f9_engine(
     n_trap_by_ch: Dict[str, List[float]] = {"N1": [], "N2": [], "cluster": []}
     f0_by_ch: Dict[str, List[float]] = {"N1": [], "N2": [], "cluster": []}
 
-    p_exp = float(sp.phonon_exponent_p)
+    p_exp = float(sp.phonon_exponent_p if sp.trap_phonon_exponent_p is None else sp.trap_phonon_exponent_p)
     e_ref = max(1.0e-6, float(sp.phonon_ref_energy_K))
     eta_k = max(1.0e-6, float(sp.homogeneous_width_K))
     depths = {"N1": float(sp.trap_depth_N1_K), "N2": float(sp.trap_depth_N2_K), "cluster": float(sp.trap_depth_cluster_K)}
@@ -1905,6 +1982,14 @@ def run_interacting_excitation_kmc(
     n_p = int(p_arr.size)
     n_t = int(t_arr.size)
     f7_calls = _resolve_f7_callables(sp)
+    f7_exc_calls, f7_zpl_calls = _resolve_f7_excited_callables(sp)
+    zpl_arr_by_ch: Dict[str, np.ndarray] = {
+        ch: np.array(
+            [float(f7_zpl_calls[ch](float(tv), {})) if ch in f7_zpl_calls else 1.0 for tv in t_arr],
+            dtype=np.float64,
+        )
+        for ch in _ID_TO_CHANNEL
+    }
 
     root_ss = np.random.SeedSequence(int(sp.seed))
     real_streams = root_ss.spawn(n_r)

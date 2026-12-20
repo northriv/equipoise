@@ -435,6 +435,86 @@ class TestP1FitPairAndPulsedODMR(unittest.TestCase):
         self.assertLess(float(r_n2[0]), float(r_n2[2]))
         self.assertLess(float(r_n2[2]), float(r_n2[3]))
 
+    def test_f7_n1_n2_preset_spectroscopy_excited_manifold_and_inline_fit_cols(self) -> None:
+        """Verifies corrected 3nn/N1 and 4nn/N2 presets, excited manifold hooks, solve_steady_state keys, and inline x_col/y_col."""
+        # 1. 3nn / N1 preset ground levels & lowest Delta S=0 line (Powell et al., J. Appl. Phys. 37, 4973, 1966; Imbusch 1967; Kisliuk 1969)
+        m3 = eq.RubyPairRegistry.get_model("3nn")
+        g3 = m3.ground_levels()
+        by_s3 = {
+            s: float(np.mean([r["rel_energy_cm_inv"] for r in g3 if r["S_nearest"] == s]))
+            for s in (0, 1, 2, 3)
+        }
+        # ref: Imbusch, Phys. Rev. 153, 326 (1967) Fig. 2; Kisliuk et al., Phys. Rev. 184, 367 (1969)
+        self.assertAlmostEqual(by_s3[0], 0.0, delta=0.05)
+        self.assertAlmostEqual(by_s3[1], 10.8, delta=0.1)
+        self.assertAlmostEqual(by_s3[2], 33.2, delta=0.1)
+        self.assertAlmostEqual(by_s3[3], 68.5, delta=0.1)
+        self.assertEqual(m3.excited_levels()[0]["S_nearest"], 2)
+        t3_main = max(m3.n_transitions(temperature_K=4.2, medium="air"), key=lambda d: d["emission_intensity"])
+        self.assertEqual(t3_main["ground_S"], 2)
+        # ref: Kisliuk et al., Phys. Rev. 184, 367 (1969): N1 = 704.06 nm air
+        self.assertAlmostEqual(t3_main["wavelength_nm"], 704.06, delta=0.05)
+
+        # 2. 4nn / N2 preset lowest excited S*=1 -> S=1 transition
+        m4 = eq.RubyPairRegistry.get_model("4nn")
+        self.assertEqual(m4.excited_levels()[0]["S_nearest"], 1)
+        t4_main = max(m4.n_transitions(temperature_K=4.2, medium="air"), key=lambda d: d["emission_intensity"])
+        self.assertEqual(t4_main["ground_S"], 1)
+        # ref: Imbusch, Phys. Rev. 153, 326 (1967) Fig. 2: N2 = 700.89 nm air (S*=1 -> S=1)
+        self.assertAlmostEqual(t4_main["wavelength_nm"], 700.89, delta=0.05)
+
+        # 3. Excited-pair manifold hook in build_jamison_imbusch_ruby_spec & solve_steady_state observable aliases
+        ji_exc = eq.build_jamison_imbusch_ruby_spec(
+            normalize_at_K=20.0,
+            f7_excited_models={"N2": "4nn"},
+            zpl_window_cm_inv=2.0,
+        )
+        eng_exc = eq.RateEquationEngine(ji_exc)
+        self.assertIn("D3", eng_exc.referenced_parameter_names())
+        res_exc = eng_exc.solve_steady_state(
+            np.array([10.0, 20.0, 80.0]),
+            {
+                "D2": 260.0, "D3": 170.0, "D4": 400.0,
+                "f12": 1200.0, "f13": 800.0, "f14": 1.0e4,
+                "a2": 0.3, "a3": 0.2, "g2": 20.0, "g3": 15.0, "g4": 10.0,
+            },
+            audit_sensitivity=False,
+        )
+        self.assertIn("raw_observables", res_exc)
+        self.assertIn("effective_observables", res_exc)
+        np.testing.assert_allclose(res_exc["raw_observables"]["N2/R"], res_exc["observables"]["N2/R"], atol=1.0e-14)
+        np.testing.assert_allclose(
+            res_exc["effective_observables"]["N2/R"], res_exc["normalized_observables"]["N2/R"], atol=1.0e-14
+        )
+        # definition: normalized observable at normalize_at_K = 20.0 K equals 1.0
+        self.assertAlmostEqual(float(res_exc["effective_observables"]["N2/R"][1]), 1.0, places=12)
+
+        # 4. run_declarative_fit inline dict with explicit x_col / y_col / sigma_col
+        t_in = np.array([10.0, 20.0, 40.0, 80.0, 160.0])
+        a_true, b_true = 2.5, 0.04
+        y_in = a_true * np.exp(-b_true * t_in)
+        sig_in = np.full_like(y_in, 0.01)
+        cert_in = eq.run_declarative_fit(
+            {
+                "parameters": {
+                    "a": {"init": 1.0, "min": 0.1, "max": 20.0},
+                    "b": {"init": 0.01, "min": 0.001, "max": 1.0},
+                },
+                "datasets": [
+                    {
+                        "name": "inline_custom_cols",
+                        "data": {"T_K": t_in, "value": y_in, "err": sig_in},
+                        "x_col": "T_K",
+                        "y_col": "value",
+                        "sigma_col": "err",
+                        "model": lambda x, p: p["a"] * np.exp(-p["b"] * np.asarray(x, dtype=np.float64)),
+                    }
+                ],
+            }
+        )
+        self.assertAlmostEqual(cert_in.parameters["a"], a_true, delta=1.0e-5)
+        self.assertAlmostEqual(cert_in.parameters["b"], b_true, delta=1.0e-5)
+
     def test_f16_declarative_pulsed_odmr_analytical_rabi_hahn_dd_and_sensitivity(self) -> None:
         """Verifies F16: analytical Rabi & Hahn echo gates, Ramsey, CPMG/XY4/XY8, NV^- GSLAC, and eta_B."""
         rho_down = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.complex128)

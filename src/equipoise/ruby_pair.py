@@ -320,11 +320,16 @@ class RubyPairSpec:
         alias_map = {
             "J": "J_cm_inv",
             "j": "j_cm_inv",
+            "j_biquadratic": "j_cm_inv",
+            "j_biquadratic_cm_inv": "j_cm_inv",
             "Jz": "Jz_cm_inv",
             "D": "D1_cm_inv",
+            "D_cm_inv": "D1_cm_inv",
             "D1": "D1_cm_inv",
             "D2": "D2_cm_inv",
             "E0": "E0_cm_inv",
+            "E_excited_0": "E0_cm_inv",
+            "E_excited_0_cm_inv": "E0_cm_inv",
             "Delta_2E": "Delta_2E_cm_inv",
             "J_a": "J_a_cm_inv",
             "J_b": "J_b_cm_inv",
@@ -789,6 +794,131 @@ class RubyPairModel:
 
         return _fn
 
+    def excited_partition_function_callable(
+        self,
+        *,
+        normalize_at_zero_T: bool = True,
+        group_tol_cm_inv: float = 1.0e-3,
+        dynamic_params: bool = False,
+    ) -> Callable[[float, Mapping[str, float]], float]:
+        r"""
+        Returns a callable `z_exc(T_K, params) -> float` evaluating the excited-pair internal
+        partition function `Z_{P*}(T) = sum_f exp(-(E_f* - E_0*) / (k_B T))`.
+
+        When `normalize_at_zero_T=True` (default), divides by the lowest excited sublevel
+        degeneracy `g_0* = count(E_f* - E_0* <= group_tol_cm_inv)` so `z_exc(T -> 0+) = 1.0`
+        and `z_exc(T -> inf) = N_exc / g_0*`.
+        """
+        tol = float(group_tol_cm_inv)
+
+        def _eval_mod(mod: "RubyPairModel", t_k: float) -> float:
+            sol = mod.solve()
+            evals_cm = sol["excited_evals_cm_inv"]
+            rel_cm = evals_cm - float(evals_cm[0])
+            z_raw = float(mod.thermal_populations(float(t_k), side="excited")["partition_function"])
+            if not normalize_at_zero_T:
+                return z_raw
+            g0 = float(np.sum(rel_cm <= tol))
+            return z_raw / max(1.0, g0)
+
+        def _fn(t_k: float, prm: Mapping[str, float]) -> float:
+            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            return _eval_mod(mod, float(t_k))
+
+        return _fn
+
+    def excited_zpl_branching_callable(
+        self,
+        *,
+        window_cm_inv: float = 2.0,
+        weight_by_delta_s0: bool = True,
+        dynamic_params: bool = False,
+    ) -> Callable[[float, Mapping[str, float]], float]:
+        r"""
+        Returns a callable `b_zpl(T_K, params) -> float` in `(0, 1]` giving the thermal fraction
+        of excited-pair radiative emission originating within `window_cm_inv` above the lowest
+        bright (`Delta S = 0`) excited level.
+        """
+        win = max(0.0, float(window_cm_inv))
+
+        def _eval_mod(mod: "RubyPairModel", t_k: float) -> float:
+            sol = mod.solve()
+            ee = sol["excited_evals_cm_inv"]
+            w_f = (
+                np.sum(sol["delta_s0_weight_matrix"], axis=0)
+                if weight_by_delta_s0
+                else np.ones(ee.size, dtype=np.float64)
+            )
+            bright = np.where(w_f > 1.0e-8)[0]
+            e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else float(ee[0])
+            in_zpl = (ee - e_bright_0) <= win + 1.0e-12
+            p_exc = np.asarray(mod.thermal_populations(float(t_k), side="excited")["level_populations"], dtype=np.float64)
+            tot_w = float(np.sum(p_exc * w_f))
+            if tot_w <= 1.0e-30:
+                return 1.0
+            zpl_w = float(np.sum(p_exc[in_zpl] * w_f[in_zpl]))
+            return max(0.0, min(1.0, zpl_w / tot_w))
+
+        def _fn(t_k: float, prm: Mapping[str, float]) -> float:
+            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            return _eval_mod(mod, float(t_k))
+
+        return _fn
+
+    def to_rate_engine_excited_manifold(
+        self,
+        *,
+        base_energy_expr: str = "-D3",
+        A_rad_per_s: float = 900.0,
+        zpl_channel: str = "N2",
+        hot_channel: str | None = None,
+        zpl_window_cm_inv: float = 2.0,
+        group_tol_cm_inv: float = 1.0e-3,
+        energy_unit: str = "K",
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Exports the excited-pair manifold as a `RateEquationEngine` `levels[node]["manifold"]`
+        dictionary, grouping degenerate levels within `group_tol_cm_inv` and optionally splitting
+        narrow zero-phonon-line (`zpl_channel`) vs thermally excited (`hot_channel`) emission.
+        """
+        sol = self.solve()
+        ee = sol["excited_evals_cm_inv"]
+        e0 = float(ee[0])
+        rel_cm = ee - e0
+        w_f = np.sum(sol["delta_s0_weight_matrix"], axis=0)
+        bright = np.where(w_f > 1.0e-8)[0]
+        e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else e0
+
+        tol = max(0.0, float(group_tol_cm_inv))
+        win = max(0.0, float(zpl_window_cm_inv))
+        clusters: List[List[int]] = []
+        for idx in range(ee.size):
+            if not clusters or (float(rel_cm[idx]) - float(rel_cm[clusters[-1][0]])) > tol:
+                clusters.append([idx])
+            else:
+                clusters[-1].append(idx)
+
+        cm_to_unit = float(convert_energy(1.0, "cm-1", energy_unit))
+        manifold: Dict[str, Dict[str, Any]] = {}
+        base_s = str(base_energy_expr).strip()
+        for c_idx, idxs in enumerate(clusters):
+            mean_rel_cm = float(np.mean(rel_cm[idxs]))
+            mean_abs_cm = e0 + mean_rel_cm
+            de_unit = mean_rel_cm * cm_to_unit
+            e_expr: str = base_s if abs(de_unit) <= 1.0e-12 else f"({base_s}) + {de_unit:.8f}"
+            em_ch = (
+                str(zpl_channel)
+                if (hot_channel is None or (mean_abs_cm - e_bright_0) <= win + 1.0e-12)
+                else str(hot_channel)
+            )
+            manifold[f"exc_{c_idx}"] = {
+                "E": e_expr,
+                "degeneracy": float(len(idxs)),
+                "A_rad": float(A_rad_per_s),
+                "emits": em_ch,
+            }
+        return manifold
+
     def _match_line_or_level_label_cm_inv(self, label: str, *, temperature_K: float = 4.2) -> float:
         """
         Resolves a spectroscopic transition or ground-splitting label to vacuum wavenumber [`cm^-1`]
@@ -970,19 +1100,20 @@ class RubyPairRegistry:
         ),
         "3nn": RubyPairSpec(
             pair_type="3nn",
-            J_cm_inv=44.6,
-            j_cm_inv=-0.60,
+            J_cm_inv=11.60,
+            j_cm_inv=0.12,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14137.4,
+            E0_cm_inv=14228.48,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=24.0,
-            J_b_cm_inv=5.0,
+            J_a_cm_inv=-18.0,
+            J_b_cm_inv=4.0,
             V_res_cm_inv=-8.0,
             source="literature",
-            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969); Imbusch, Phys. Rev. 153, 326 (1967)",
+            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969)",
             notes=(
-                "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), assigned by Kisliuk (1969) to the N1 "
-                "(~704.0 nm air) antiferromagnetic pair (denoted 'pair2nn' in Jamison & Imbusch 1997)."
+                "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), N1 (~704.06 nm air, 14199.4 cm^-1 vac) "
+                "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; lowest excited S*=2 "
+                "at 14232.6 cm^-1 (~268 K below Ebar) transitioning via Delta S=0 to S=2."
             ),
         ),
         "4nn": RubyPairSpec(
@@ -990,14 +1121,18 @@ class RubyPairRegistry:
             J_cm_inv=-6.95,
             j_cm_inv=0.10,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14299.2,
+            E0_cm_inv=14316.95,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=-12.0,
+            J_a_cm_inv=12.0,
             J_b_cm_inv=3.0,
             V_res_cm_inv=-5.5,
             source="literature",
-            reference="Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al. (1969)",
-            notes="4th-nn corner-sharing pair (r ~ 3.50 A, z_4 = 6); ferromagnetic J < 0 (S=3 ground), N2 (~700.9 nm air) emission.",
+            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al. (1969)",
+            notes=(
+                "4th-nn corner-sharing pair (r ~ 3.50 A, z_4 = 6); ferromagnetic J < 0 (S=3 ground), "
+                "lowest excited S*=1 at 14299.2 cm^-1 (~172 K below Ebar) transitioning via Delta S=0 "
+                "to S=1 (~35.4 cm^-1) at N2 (~700.89 nm air, 14263.6 cm^-1 vac)."
+            ),
         ),
     }
 

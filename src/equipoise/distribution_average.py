@@ -75,7 +75,7 @@ def _frame(axis: np.ndarray) -> np.ndarray:
     return np.column_stack([u, np.cross(axis, u), axis])
 
 
-_GH_MAX = 100   # numpy's Gauss-Hermite weights lose accuracy beyond ~150 nodes; above this, Gauss-Legendre on +-8 sigma
+_GH_MAX = 45   # above 45 nodes, switch to Gauss-Legendre on +-8 sigma so high-order refinements concentrate nodes in physical support
 
 
 def _std_normal_rule(n: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -239,7 +239,7 @@ def average_over_distributions(
     check_convergence: bool = True,
     rtol: float = 1.0e-3,
     atol: float = 0.0,
-    max_nodes: int = 129,
+    max_nodes: int | None = None,
     warn: bool = True,
 ) -> DistributionAverage:
     r"""
@@ -257,6 +257,11 @@ def average_over_distributions(
     items = list(distributions.items())
     base = dict(base_params or {})
     n = max(1, int(n_nodes))
+    eff_max_nodes = (
+        int(max_nodes)
+        if max_nodes is not None
+        else (257 if (len(items) == 1 and _kind(items[0][1]) not in _DIRECTION_KINDS) else 129)
+    )
     mean, is_map, total = _average_once(fn, base, items, n)
     history: List[Tuple[int, float]] = []
     change = float("nan")
@@ -267,7 +272,7 @@ def average_over_distributions(
             history.append((n, 0.0))
         while not converged:
             n_next = 2 * n - 1 if n > 1 else 3
-            if n_next > int(max_nodes):
+            if n_next > eff_max_nodes:
                 break
             fine, _, cnt = _average_once(fn, base, items, n_next)
             total += cnt
@@ -279,7 +284,7 @@ def average_over_distributions(
         if not converged and warn:
             warnings.warn(
                 f"distribution average not converged: relative change {change:.3g} at {n} nodes per distribution "
-                f"(rtol {rtol:g}, max_nodes {max_nodes}); the result may follow the quadrature points",
+                f"(rtol {rtol:g}, max_nodes {eff_max_nodes}); the result may follow the quadrature points",
                 RuntimeWarning,
                 stacklevel=2,
             )

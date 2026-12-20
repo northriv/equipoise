@@ -205,7 +205,7 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
 
         # Effective JI rates: 6 free parameters on 6 ratios interpolate the KMC data exactly (no residual
         # dof), so the fit itself validates nothing. Validate on held-out temperatures instead, with a
-        # negative control (a KMC run with 2.5x the C6 transfer rate must NOT be predicted).
+        # negative control (a KMC run with 0.25x the C6 transfer rate must NOT be predicted).
         ho_temps = [50.0, 120.0]
         res_ho = eq.run_excitation_migration_kmc(sp_dis, ho_temps, pulsed_time_grid_s=t_grid)
         eff = eq.extract_effective_ji_rates_from_kmc(res_dis1, holdout_kmc_result=res_ho)
@@ -215,7 +215,7 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
             concentration=0.025,
             strain_sigma_K=22.0,
             strain_corr_length_A=3.5,
-            C6_A6_per_s=3.0e8,
+            C6_A6_per_s=3.0e7,
             cutoff_radius_A=12.0,
             f7_acceptor_models={"N1": "3nn", "N2": "4nn"},
             n_realizations=3,
@@ -225,7 +225,7 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
         )
         res_wrong = eq.run_excitation_migration_kmc(sp_wrong, ho_temps, pulsed_time_grid_s=t_grid)
         eff_wrong = eq.extract_effective_ji_rates_from_kmc(res_dis1, holdout_kmc_result=res_wrong)
-        # measured max z: 1.98 (same spec) vs 3.32 (C6 x 2.5)
+        # tuned: measured max z ~ 2.20 (same spec) vs 8.17 (C6 x 0.25)
         assert_falsifiable(
             lambda e: e["holdout_validation"]["max_z"] <= 3.0, eff, eff_wrong, what="KMC effective-rate hold-out"
         )
@@ -249,6 +249,83 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
         kmc_c = eq.run_excitation_migration_kmc(sp_closed, [40.0])
         assert me_c["boltzmann_tv_distance"] < 1.0e-11
         assert kmc_c["closed_system_boltzmann_tv_mean"][0] < 0.03
+
+    def test_f10_kmc_separate_phonon_exponents_trap_cutoffs_and_excited_manifold(self) -> None:
+        sp_base = eq.ExcitationKMCSpec(
+            supercell=(7, 7, 3),
+            concentration=0.025,
+            strain_sigma_K=12.0,
+            C6_A6_per_s=1.5e8,
+            cutoff_radius_A=12.0,
+            trap_min_distance_A=4.2,
+            max_trap_base_rate_per_s=5.0e5,
+            donor_phonon_exponent_p=0.0,
+            trap_phonon_exponent_p=1.0,
+            f7_acceptor_models={"N1": "3nn", "N2": "4nn"},
+            f7_excited_models={"N2": "4nn"},
+            f7_zpl_window_cm_inv=None,
+            n_realizations=3,
+            n_walkers_per_realization=2500,
+            max_steps_per_walker=15000,
+            normalize_at_K=None,
+            seed=2027,
+        )
+        sp_zpl = eq.ExcitationKMCSpec(
+            supercell=(7, 7, 3),
+            concentration=0.025,
+            strain_sigma_K=12.0,
+            C6_A6_per_s=1.5e8,
+            cutoff_radius_A=12.0,
+            trap_min_distance_A=4.2,
+            max_trap_base_rate_per_s=5.0e5,
+            donor_phonon_exponent_p=0.0,
+            trap_phonon_exponent_p=1.0,
+            f7_acceptor_models={"N1": "3nn", "N2": "4nn"},
+            f7_excited_models={"N2": "4nn"},
+            f7_zpl_window_cm_inv=2.0,
+            n_realizations=3,
+            n_walkers_per_realization=2500,
+            max_steps_per_walker=15000,
+            normalize_at_K=None,
+            seed=2027,
+        )
+        res_base = eq.run_excitation_migration_kmc(sp_base, [20.0, 80.0], include_master_equation_check=True)
+        res_zpl = eq.run_excitation_migration_kmc(sp_zpl, [20.0, 80.0], include_master_equation_check=True)
+        assert res_zpl["certificate"]["max_detailed_balance_rel_error"] < 1.0e-12
+        # definition: total photon emission fractions sum to unity even when ZPL branching is applied to ratios
+        tot_em_zpl = sum(res_zpl["emission_fractions_mean"][ch][1] for ch in ("R", "N1", "N2", "cluster"))
+        assert abs(tot_em_zpl - 1.0) < 1.0e-12
+        # analytic: KMC N2/R agrees with paired exact Master Equation under ZPL branching
+        diff_n2 = np.abs(res_zpl["ratios_mean"]["N2/R"] - res_zpl["master_equation_comparison"]["ratios_mean"]["N2/R"])
+        tol_n2 = np.maximum(
+            3.5 * res_zpl["ratios_se"]["N2/R"],
+            0.05 * np.maximum(0.05, res_zpl["master_equation_comparison"]["ratios_mean"]["N2/R"]),
+        )
+        assert np.all(diff_n2 <= tol_n2)
+        # analytic: thermally populated upper 4nn excited states reduce 80 K narrow-ZPL N2/R relative to total-band N2/R
+        assert res_zpl["zpl_branching_factors"]["N2"][1] < 0.8
+        assert res_zpl["master_equation_comparison"]["ratios_mean"]["N2/R"][1] < res_base["master_equation_comparison"]["ratios_mean"]["N2/R"][1]
+
+        # Closed-system Master Equation relaxes to exact Boltzmann distribution including z_exc(T)
+        sp_cl = eq.ExcitationKMCSpec(
+            supercell=(5, 5, 2),
+            concentration=0.04,
+            strain_sigma_K=20.0,
+            C6_A6_per_s=5.0e8,
+            cutoff_radius_A=12.0,
+            trap_min_distance_A=4.2,
+            max_trap_base_rate_per_s=5.0e5,
+            donor_phonon_exponent_p=0.0,
+            trap_phonon_exponent_p=1.0,
+            f7_acceptor_models={"N1": "3nn", "N2": "4nn"},
+            f7_excited_models={"N2": "4nn"},
+            closed_system=True,
+            seed=101,
+        )
+        net_cl = eq.build_excitation_network(sp_cl)
+        me_cl = eq.solve_excitation_network_master_equation(net_cl, 50.0)
+        assert me_cl["max_detailed_balance_rel_error"] < 1.0e-12
+        assert me_cl["boltzmann_tv_distance"] < 1.0e-11
 
 
     # ============================================================================

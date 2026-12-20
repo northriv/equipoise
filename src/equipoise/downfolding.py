@@ -171,6 +171,11 @@ def build_octahedral_hopping_matrix(
     [in `meV`, for `H_hop = -sum_{a,b,s} (T_{ab} c^+_{1,a,s} c_{2,b,s} + h.c.)`] and canonical
     bond axis `axis in {'x', 'y', 'z'}` from a declarative bond dictionary.
 
+    `energy_unit` specifies the **input** unit of hopping amplitudes in `bond_spec`
+    (`"matrix"`, `"t"`, `"t1".."t4"`, `"t_pi"`, `"t_sigma"`, `"t_eg"`), and is ignored for
+    `"corundum_sk"` and `"wannier_tb"` (which construct hopping directly in `meV`).
+    The returned matrix `T` is always in `meV`.
+
     Supported formats in `bond_spec`:
       1. Explicit matrix: `{"matrix": [[...]], "axis": "z"}`
       2. Corundum / CIF Slater-Koster `d-p-d` + direct `d-d` pair geometry (`F8`):
@@ -924,8 +929,44 @@ class BondExchangeResult:
     dressed_bond_moment_renormalization: float
     certificate: ProjectionCertificate
 
-    def to_summary_dict(self) -> Dict[str, Any]:
+    def in_unit(self, energy_unit: str = "cm-1") -> Dict[str, Any]:
+        """Returns all energetic bond-exchange quantities converted from `meV` to `energy_unit`."""
+        from .units import convert_energy
+
+        scale = float(convert_energy(1.0, "meV", energy_unit))
         return {
+            "energy_unit": str(energy_unit),
+            "bond_label": self.bond_label,
+            "bond_axis": self.bond_axis,
+            "method_used": self.method_used,
+            "hopping_matrix": self.hopping_matrix_meV * scale,
+            "effective_hamiltonian": self.effective_hamiltonian_meV * scale,
+            "cluster_low_energies": self.cluster_low_energies_meV * scale,
+            "exchange_tensor": self.exchange_tensor_meV * scale,
+            "J": float(self.J_meV) * scale,
+            "K": float(self.K_meV) * scale,
+            "Gamma": float(self.Gamma_meV) * scale,
+            "Gamma_prime": float(self.Gamma_prime_meV) * scale,
+            "delta_J_perp": float(self.delta_J_perp_meV) * scale,
+            "dm_vector": tuple(float(x) * scale for x in self.dm_vector_meV),
+            "J_biquadratic": float(self.J_biquadratic_meV) * scale,
+            "J_spin1_haldane": float(self.J_spin1_haldane_meV) * scale,
+            "beta_bq": float(self.beta_bq),
+            "higher_multipolar_residual": float(self.higher_multipolar_residual_meV) * scale,
+            "second_order_sw_tensor": (
+                self.second_order_sw_tensor_meV * scale
+                if self.second_order_sw_tensor_meV is not None
+                else None
+            ),
+            "higher_order_t4_correction": (
+                float(self.higher_order_t4_correction_meV) * scale
+                if self.higher_order_t4_correction_meV is not None
+                else None
+            ),
+        }
+
+    def to_summary_dict(self, *, energy_unit: str = "meV") -> Dict[str, Any]:
+        out = {
             "bond_label": self.bond_label,
             "bond_axis": self.bond_axis,
             "method_used": self.method_used,
@@ -949,6 +990,21 @@ class BondExchangeResult:
             "dressed_bond_moment_renormalization": float(self.dressed_bond_moment_renormalization),
             "certificate": self.certificate.to_dict(),
         }
+        if str(energy_unit).strip().lower() != "mev":
+            conv = self.in_unit(energy_unit)
+            out["energy_unit"] = conv["energy_unit"]
+            out["J"] = conv["J"]
+            out["K"] = conv["K"]
+            out["Gamma"] = conv["Gamma"]
+            out["Gamma_prime"] = conv["Gamma_prime"]
+            out["delta_J_perp"] = conv["delta_J_perp"]
+            out["dm_vector"] = list(conv["dm_vector"])
+            out["J_biquadratic"] = conv["J_biquadratic"]
+            out["J_spin1_haldane"] = conv["J_spin1_haldane"]
+            out["exchange_tensor"] = np.round(conv["exchange_tensor"], 10).tolist()
+            out["higher_multipolar_residual"] = conv["higher_multipolar_residual"]
+            out["higher_order_t4_correction"] = conv["higher_order_t4_correction"]
+        return out
 
 
 def _block_krylov_two_site_sector_factored(
@@ -1227,6 +1283,12 @@ def downfold_two_site_exchange(
     Slater-Koster `{"geometry": "corundum_sk", "shell_index": 1, ...}` dict, or Wannier90 block).
     Also accepts raw `SingleIonResult` objects together with `F4` multiplet selectors `keep` /
     `keep1` / `keep2` (e.g. `keep={"label": "4A2"}` or `keep={"label": "2E"}`).
+
+    `energy_unit` specifies the **input** unit of hopping amplitudes in `bond_spec`
+    (an explicit `np.ndarray` or `"matrix"`, `"t"`, `"t1".."t4"`, `"t_pi"`, `"t_sigma"`, `"t_eg"`),
+    and is ignored for `"corundum_sk"` and `"wannier_tb"` (which construct hopping directly in `meV`).
+    All `*_meV` attributes on the returned `BondExchangeResult` are always stored in `meV`;
+    use `result.in_unit("cm-1")` or `result.to_summary_dict(energy_unit="cm-1")` for converted outputs.
     """
     if isinstance(proj1, SingleIonResult):
         sel1 = keep1 if keep1 is not None else (keep if keep is not None else "lowest_multiplet")
@@ -3106,10 +3168,10 @@ def build_corundum_pair_hopping_matrix(
         )
 
     t_dpd_local = d_rot1.T @ t_dpd_glob @ d_rot2
-    t_tot_5 = (t_direct_local + t_dpd_local).astype(np.complex128)
-    t_out = t_tot_5[:3, :3].copy() if n_orb == 3 else t_tot_5
-    t_dir_out = t_direct_local[:3, :3].copy() if n_orb == 3 else t_direct_local
-    t_dpd_out = t_dpd_local[:3, :3].copy() if n_orb == 3 else t_dpd_local
+    t_tot_5 = np.asarray(t_direct_local + t_dpd_local, dtype=np.float64)
+    t_out = np.asarray(t_tot_5[:3, :3] if n_orb == 3 else t_tot_5, dtype=np.float64).copy()
+    t_dir_out = np.asarray(t_direct_local[:3, :3] if n_orb == 3 else t_direct_local, dtype=np.float64).copy()
+    t_dpd_out = np.asarray(t_dpd_local[:3, :3] if n_orb == 3 else t_dpd_local, dtype=np.float64).copy()
 
     return {
         "shell_index": int(shell_index),
@@ -3120,8 +3182,8 @@ def build_corundum_pair_hopping_matrix(
         "bridging_angles_deg": list(sh_info.bridging_angles_deg),
         "bridging_bonds": bridging_details,
         "hopping_matrix_meV": t_out,
-        "direct_dd_matrix_meV": np.asarray(t_dir_out, dtype=np.complex128),
-        "oxygen_dpd_matrix_meV": np.asarray(t_dpd_out, dtype=np.complex128),
+        "direct_dd_matrix_meV": t_dir_out,
+        "oxygen_dpd_matrix_meV": t_dpd_out,
         "site1_local_cubic_frame": r_frame1,
         "site2_local_cubic_frame": r_frame2,
     }
@@ -3337,6 +3399,55 @@ class ExcitedPairExchangeResult:
     V_res_rms_meV: float  # total RMS exciton-transfer coupling ||H_AB||_F / sqrt(16) [meV]
     certificate: ProjectionCertificate
 
+    def in_unit(self, energy_unit: str = "cm-1") -> Dict[str, Any]:
+        """Returns all energetic excited-pair quantities converted from `meV` to `energy_unit`."""
+        from .units import convert_energy
+
+        scale = float(convert_energy(1.0, "meV", energy_unit))
+        return {
+            "energy_unit": str(energy_unit),
+            "bond_label": self.bond_label,
+            "method_used": self.method_used,
+            "hopping_matrix": self.hopping_matrix_meV * scale,
+            "effective_hamiltonian": self.effective_hamiltonian_meV * scale,
+            "eigenvalues_rel": self.eigenvalues_rel_meV * scale,
+            "excitation_origin": float(self.excitation_origin_meV) * scale,
+            "delta_2E": float(self.delta_2E_meV) * scale,
+            "J_exc_isotropic": float(self.J_exc_isotropic_meV) * scale,
+            "J_exc_orbital_diff": float(self.J_exc_orbital_diff_meV) * scale,
+            "V_res_scalar": float(self.V_res_scalar_meV) * scale,
+            "V_res_rms": float(self.V_res_rms_meV) * scale,
+            "excited_span": float(np.ptp(self.eigenvalues_rel_meV)) * scale,
+        }
+
+    def to_summary_dict(self, *, energy_unit: str = "meV") -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "bond_label": self.bond_label,
+            "method_used": self.method_used,
+            "cluster_hilbert_dim": int(self.cluster_hilbert_dim),
+            "sector_dim": int(self.sector_dim),
+            "total_target_dim": int(self.total_target_dim),
+            "excitation_origin_meV": float(self.excitation_origin_meV),
+            "delta_2E_meV": float(self.delta_2E_meV),
+            "J_exc_isotropic_meV": float(self.J_exc_isotropic_meV),
+            "J_exc_orbital_diff_meV": float(self.J_exc_orbital_diff_meV),
+            "V_res_scalar_meV": float(self.V_res_scalar_meV),
+            "V_res_rms_meV": float(self.V_res_rms_meV),
+            "excited_span_meV": float(np.ptp(self.eigenvalues_rel_meV)),
+            "certificate": self.certificate.to_dict(),
+        }
+        if str(energy_unit).strip().lower() != "mev":
+            conv = self.in_unit(energy_unit)
+            out["energy_unit"] = conv["energy_unit"]
+            out["excitation_origin"] = conv["excitation_origin"]
+            out["delta_2E"] = conv["delta_2E"]
+            out["J_exc_isotropic"] = conv["J_exc_isotropic"]
+            out["J_exc_orbital_diff"] = conv["J_exc_orbital_diff"]
+            out["V_res_scalar"] = conv["V_res_scalar"]
+            out["V_res_rms"] = conv["V_res_rms"]
+            out["excited_span"] = conv["excited_span"]
+        return out
+
     def to_ruby_pair_spec(
         self,
         ground_exchange: BondExchangeResult,
@@ -3388,6 +3499,12 @@ def downfold_excited_pair_exchange(
     Supports `method="second_order_sw"` (`< 25 ms` on 5-orbital `d^3 - d^3`, `dim = 38,760`) and
     `method="exact_lowdin"` (exact target-subspace Löwdin projection for `d_cluster <= 1,500`,
     such as `t2g^3 - t2g^3` `dim = 924`, for non-perturbative cross-verification).
+
+    `energy_unit` specifies the **input** unit of hopping amplitudes in `bond_spec`
+    (an explicit `np.ndarray` or `"matrix"`, `"t"`, `"t1".."t4"`, `"t_pi"`, `"t_sigma"`, `"t_eg"`),
+    and is ignored for `"corundum_sk"` and `"wannier_tb"` (which construct hopping directly in `meV`).
+    All `*_meV` attributes on the returned `ExcitedPairExchangeResult` are always stored in `meV`;
+    use `result.in_unit("cm-1")` or `result.to_summary_dict(energy_unit="cm-1")` for converted outputs.
     """
     if isinstance(ion_or_excited_proj, SingleIonResult):
         ion_res = ion_or_excited_proj

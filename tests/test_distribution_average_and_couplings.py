@@ -90,6 +90,23 @@ class DistributionAverageTest(unittest.TestCase):
         self.assertEqual(res.n_evaluations, 2)
         self.assertAlmostEqual(float(res.mean), 2.0)
 
+    def test_kinked_gaussian_converges_without_warning_at_default_max_nodes(self):
+        # analytic: E[exp(-a * max(0, X))] for X ~ N(mu, sigma^2) via exact normal CDF
+        mu, sig, a = 3.2, 1.0, 0.35
+        norm_cdf = lambda z: 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+        exact = norm_cdf(-mu / sig) + math.exp(-a * mu + 0.5 * a * a * sig * sig) * norm_cdf(
+            (mu - a * sig * sig) / sig
+        )
+        f = lambda p: math.exp(-a * max(0.0, p["x"]))
+        spec = {"x": {"kind": "gaussian", "mean": mu, "sigma": sig}}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = average_over_distributions(f, spec, n_nodes=11, rtol=1.0e-5)
+        self.assertTrue(res.converged)
+        self.assertEqual(res.n_nodes, 161)
+        self.assertFalse(any(issubclass(c.category, RuntimeWarning) for c in caught))
+        self.assertAlmostEqual(float(res.mean), exact, delta=5.0e-6)
+
 
 class ConvolveSweepTest(unittest.TestCase):
     def test_linear_is_kept_and_edges_reported(self):
