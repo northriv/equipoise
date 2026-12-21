@@ -12,6 +12,8 @@ Tests for:
 
 from __future__ import annotations
 
+import unittest
+
 import numpy as np
 
 from equipoise.abinitio import WannierTightBinding
@@ -61,7 +63,7 @@ def _two_orbital_bilayer_wtb(t_xy: float = 140.0, t_z_perp: float = 220.0, t_hyb
     )
 
 
-def test_hubbard_to_tj_pair_binding_and_pairing_convergence() -> None:
+def _run_hubbard_to_tj_pair_binding_and_pairing_convergence() -> None:
     """2nd-order SW with 3-site terms gives O((t/U)^2) pair-binding order vs O(t/U) without, and monotone P_BA decay."""
     u_seq = (32.0, 64.0, 128.0, 256.0)
     res_3s = compare_hubbard_and_tj_strong_coupling(
@@ -103,7 +105,7 @@ def test_hubbard_to_tj_pair_binding_and_pairing_convergence() -> None:
     assert ba_errs[-1] < 0.005 * ba_ref_hi
 
 
-def test_weak_vs_strong_bilayer_five_solver_crossover() -> None:
+def _run_weak_vs_strong_bilayer_five_solver_crossover() -> None:
     """RPA, Eliashberg, FLEX, Hubbard ED, and t-J ED all track the bilayer d_{x^2-y^2} -> s+- crossover."""
     m_weak = MultilayerHubbardModel(
         2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=8.0, n_up=3, n_down=3
@@ -162,7 +164,7 @@ def test_weak_vs_strong_bilayer_five_solver_crossover() -> None:
     assert tj_s["pair_interband_BA_conn"] < tj_w["pair_interband_BA_conn"]
 
 
-def test_weak_vs_strong_multiorbital_wannier_kanamori_path() -> None:
+def _run_weak_vs_strong_multiorbital_wannier_kanamori_path() -> None:
     """Multi-orbital 2-orbital-per-site bilayer Wannier + Kanamori runs RPA alongside FermionGraphModel FTLM."""
     wtb = _two_orbital_bilayer_wtb()
     kern = kanamori_kernel(wtb.orbital_site_indices, U=800.0, J_hund=120.0)
@@ -193,3 +195,18 @@ def test_weak_vs_strong_multiorbital_wannier_kanamori_path() -> None:
     assert cl["mean_interlayer_rung_spin_corr"] is not None
     assert np.isfinite(float(cl["mean_interlayer_rung_pair_conn"]))
     assert float(cl["mean_interlayer_rung_spin_corr"]) < 0.0
+
+
+class TestWeakStrongAndHubbardTjPairing(unittest.TestCase):
+    def test_hubbard_to_tj_pair_binding_and_pairing_convergence(self) -> None:
+        _run_hubbard_to_tj_pair_binding_and_pairing_convergence()
+
+    def test_weak_vs_strong_bilayer_five_solver_crossover(self) -> None:
+        _run_weak_vs_strong_bilayer_five_solver_crossover()
+
+    def test_weak_vs_strong_multiorbital_wannier_kanamori_path(self) -> None:
+        _run_weak_vs_strong_multiorbital_wannier_kanamori_path()
+
+
+if __name__ == "__main__":
+    unittest.main()

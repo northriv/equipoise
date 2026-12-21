@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import math
 
+import unittest
+
 import numpy as np
-import pytest
 
 from equipoise.abinitio import WannierTightBinding
 from equipoise.fluctuation_flex import run_flex
@@ -122,7 +123,7 @@ def _decoupled_heterostructure_wtb() -> WannierTightBinding:
     )
 
 
-def test_tj_ctpq_low_temperature_substepping_and_deflation() -> None:
+def _run_tj_ctpq_low_temperature_substepping_and_deflation() -> None:
     """Low-T cTPQ must remain finite and match exact_gibbs without Chebyshev overflow."""
     model = TJLatticeModel(
         lx=2,
@@ -176,7 +177,7 @@ def test_tj_ctpq_low_temperature_substepping_and_deflation() -> None:
     np.testing.assert_allclose(res_sub.internal_energy_per_site_meV, res_ex.internal_energy_per_site_meV, rtol=0.05, atol=5.0)
 
 
-def test_from_wannier_cluster_twist_phases_match_bloch_spectrum() -> None:
+def _run_from_wannier_cluster_twist_phases_match_bloch_spectrum() -> None:
     """Twisted-BC cluster 1-body spectrum must match Bloch H_0(k) at shifted momenta to machine precision."""
     wtb = _two_orbital_square_wtb()
     phi_x = 0.37 * math.pi
@@ -215,7 +216,7 @@ def test_from_wannier_cluster_twist_phases_match_bloch_spectrum() -> None:
     np.testing.assert_allclose(evals_cluster, evals_bloch_arr, rtol=1e-12, atol=1e-12)
 
 
-def test_with_site_density_terms_and_kanamori_ftlm_multi_solver_agreement() -> None:
+def _run_with_site_density_terms_and_kanamori_ftlm_multi_solver_agreement() -> None:
     """Site-level density terms, Kanamori cluster FTLM, TPQ exact agreement, Wick cancellation, and 2x site scaling."""
     wtb = _two_orbital_square_wtb(tx0=160.0, ty0=160.0, tx1=100.0, ty1=100.0, t_hyb=40.0, delta_cf=80.0)
     k_base = kanamori_kernel(wtb.orbital_site_indices, U=1200.0, J_hund=200.0)
@@ -324,7 +325,7 @@ def test_with_site_density_terms_and_kanamori_ftlm_multi_solver_agreement() -> N
     np.testing.assert_allclose(ftlm_free.mean_electron_count, 3.2, atol=1e-9)
 
 
-def test_gcta_reproduces_exact_noninteracting_bloch_fermi_dirac_thermodynamics() -> None:
+def _run_gcta_reproduces_exact_noninteracting_bloch_fermi_dirac_thermodynamics() -> None:
     """At U=0, GCTA over midpoint twists must match exact Bloch Fermi-Dirac C_V/T, S, and chi_s."""
     wtb = _square_1orb_wtb(t_meV=50.0, tp_meV=-12.0)
     temps = np.array([80.0, 200.0, 500.0], dtype=np.float64)
@@ -396,7 +397,7 @@ def test_gcta_reproduces_exact_noninteracting_bloch_fermi_dirac_thermodynamics()
     assert abs(res_single.specific_heat_over_T_mJ_per_mol_site_K2[0] - cv_over_t_ref[1]) / cv_over_t_ref[1] > 0.2
 
 
-def test_sublattice_gap_weight_decomposition_and_bulk_mode_selection() -> None:
+def _run_sublattice_gap_weight_decomposition_and_bulk_mode_selection() -> None:
     """Decoupled spacer+bilayer heterostructure cleanly separates spacer vs bulk pairing eigenmodes."""
     wtb = _decoupled_heterostructure_wtb()
     groups = {"spacer": [0], "bulk": [1, 2]}
@@ -410,7 +411,7 @@ def test_sublattice_gap_weight_decomposition_and_bulk_mode_selection() -> None:
     assert len(w_rpa) == rpa.solution.gaps.shape[1]
     for wd in w_rpa:
         # definition: partition of all orbitals sums identically to 1
-        assert wd["spacer"] + wd["bulk"] == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(wd["spacer"] + wd["bulk"], 1.0, atol=1e-12)
         # analytic: decoupled sublattices yield pure spacer or pure bulk modes
         assert max(wd["spacer"], wd["bulk"]) > 0.99
 
@@ -432,7 +433,7 @@ def test_sublattice_gap_weight_decomposition_and_bulk_mode_selection() -> None:
     assert len(w_flex) == len(entry["sublattice_weights"])
     for wd in w_flex:
         # definition: marginal weights across a partition of all orbitals sum to 1
-        assert wd["marginal_weights"]["spacer"] + wd["marginal_weights"]["bulk"] == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(wd["marginal_weights"]["spacer"] + wd["marginal_weights"]["bulk"], 1.0, atol=1e-12)
         assert wd["inter_sublattice_weight"] < 1e-4
 
     bulk_pick = select_bulk_gap_eigenmode(sol, groups, "bulk", n_freq=flex_res.state.grid.n_freq)
@@ -441,3 +442,24 @@ def test_sublattice_gap_weight_decomposition_and_bulk_mode_selection() -> None:
     assert bulk_pick["bulk_weight"] > 0.95
     assert entry["leading_bulk_even"] is not None
     assert entry["leading_bulk_even"]["mode_index"] == bulk_pick["mode_index"]
+
+
+class TestFermionFtlmGctaAndSublatticeGap(unittest.TestCase):
+    def test_tj_ctpq_low_temperature_substepping_and_deflation(self) -> None:
+        _run_tj_ctpq_low_temperature_substepping_and_deflation()
+
+    def test_from_wannier_cluster_twist_phases_match_bloch_spectrum(self) -> None:
+        _run_from_wannier_cluster_twist_phases_match_bloch_spectrum()
+
+    def test_with_site_density_terms_and_kanamori_ftlm_multi_solver_agreement(self) -> None:
+        _run_with_site_density_terms_and_kanamori_ftlm_multi_solver_agreement()
+
+    def test_gcta_reproduces_exact_noninteracting_bloch_fermi_dirac_thermodynamics(self) -> None:
+        _run_gcta_reproduces_exact_noninteracting_bloch_fermi_dirac_thermodynamics()
+
+    def test_sublattice_gap_weight_decomposition_and_bulk_mode_selection(self) -> None:
+        _run_sublattice_gap_weight_decomposition_and_bulk_mode_selection()
+
+
+if __name__ == "__main__":
+    unittest.main()

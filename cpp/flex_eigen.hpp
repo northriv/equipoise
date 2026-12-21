@@ -224,7 +224,7 @@ inline std::size_t parallel_for_chunks_flex(
     if (count == 0) return 0;
     if (flex_parallel_depth_slot() > 0 || tls_parallel_nesting_depth() > 0 ||
         effective_worker_threads() <= 1 || total_work_units < min_work_to_parallelize) {
-        chunk_fn(0, count, 0, 1);
+        invoke_chunk_body(chunk_fn, 0, count, 0, 1);
         return 1;
     }
     return PersistentChunkWorkerPool::instance().run_chunks(
@@ -234,7 +234,7 @@ inline std::size_t parallel_for_chunks_flex(
         min_work_to_parallelize,
         [&](std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w) {
             FlexParallelDepthGuard d_guard(true);
-            chunk_fn(lo, hi, w_idx, n_w);
+            invoke_chunk_body(chunk_fn, lo, hi, w_idx, n_w);
         }
     );
 }

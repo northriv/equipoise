@@ -192,6 +192,7 @@ setup(
                 "lattice_graph_camps_eigen.hpp",
                 "mps_dynamics_eigen.hpp",
                 "multilayer_hubbard_eigen.hpp",
+                "nambu_sc_eigen.hpp",
                 "plateaus_eigen.hpp",
                 "rixs_raman_eigen.hpp",
                 "spin1_eigen.hpp",
