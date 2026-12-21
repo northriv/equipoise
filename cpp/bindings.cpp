@@ -19,6 +19,7 @@
 #include "cce_eigen.hpp"
 #include "classical_mc_eigen.hpp"
 #include "clifford_eigen.hpp"
+#include "cluster_expansion_eigen.hpp"
 #include "dmft_eigen.hpp"
 #include "fermion_camps_eigen.hpp"
 #include "flex_eigen.hpp"
@@ -7752,5 +7753,156 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("orbit_offsets"),
         py::arg("orbit_targets"),
         py::arg("orbit_conj")
+    );
+
+    // =========================================================================
+    // Cluster Expansion Configurational Swap & Semi-Grand PT-MC (kamestm STM)
+    // =========================================================================
+    m.def(
+        "run_configurational_mc_cpp",
+        [](int n_sc,
+           int n_cells,
+           int m_max,
+           double const_energy_eV,
+           const Eigen::VectorXd& singlet_table_flat,
+           const Eigen::VectorXi& pair_sites_flat,
+           const Eigen::VectorXd& pair_tables_flat,
+           const Eigen::VectorXi& s2p_offsets,
+           const Eigen::VectorXi& s2p_pid,
+           const Eigen::VectorXi& s2p_partner,
+           const Eigen::VectorXi& s2p_side,
+           const Eigen::VectorXi& tri_sites_flat,
+           const Eigen::VectorXd& tri_tables_flat,
+           const Eigen::VectorXi& s2t_offsets,
+           const Eigen::VectorXi& s2t_tid,
+           const Eigen::VectorXi& s2t_pos,
+           const Eigen::VectorXi& s2t_other1,
+           const Eigen::VectorXi& s2t_other2,
+           const Eigen::VectorXi& active_sites,
+           const Eigen::VectorXi& site_num_species,
+           const Eigen::VectorXi& site_sublattice_id,
+           int n_sublattices,
+           const Eigen::VectorXi& sl_site_counts,
+           const Eigen::VectorXi& occ_init,
+           bool is_canonical,
+           int n_elems,
+           const Eigen::VectorXi& site_elem_to_code_flat,
+           const Eigen::VectorXi& chan_bkt_a,
+           const Eigen::VectorXi& chan_bkt_b,
+           const Eigen::VectorXi& chan_elem_a,
+           const Eigen::VectorXi& chan_elem_b,
+           const Eigen::VectorXi& bkt_offsets,
+           const Eigen::VectorXi& bkt_sites,
+           const Eigen::VectorXd& temperatures_K,
+           int n_equilibration_sweeps,
+           int n_production_sweeps,
+           int sample_interval_sweeps,
+           int swap_interval_sweeps,
+           bool enable_parallel_tempering,
+           int n_jackknife_blocks,
+           uint64_t master_seed,
+           bool use_stm_wavefront,
+           int n_threads) {
+            equipoise::ConfigurationalMcCppResult r;
+            {
+                py::gil_scoped_release release;
+                r = equipoise::run_configurational_mc_cpp(
+                    n_sc, n_cells, m_max, const_energy_eV,
+                    singlet_table_flat, pair_sites_flat, pair_tables_flat,
+                    s2p_offsets, s2p_pid, s2p_partner, s2p_side,
+                    tri_sites_flat, tri_tables_flat,
+                    s2t_offsets, s2t_tid, s2t_pos, s2t_other1, s2t_other2,
+                    active_sites, site_num_species, site_sublattice_id,
+                    n_sublattices, sl_site_counts, occ_init,
+                    is_canonical, n_elems, site_elem_to_code_flat,
+                    chan_bkt_a, chan_bkt_b, chan_elem_a, chan_elem_b,
+                    bkt_offsets, bkt_sites, temperatures_K,
+                    n_equilibration_sweeps, n_production_sweeps,
+                    sample_interval_sweeps, swap_interval_sweeps,
+                    enable_parallel_tempering, n_jackknife_blocks,
+                    master_seed, use_stm_wavefront, n_threads
+                );
+            }
+            const py::ssize_t n_t = static_cast<py::ssize_t>(temperatures_K.size());
+            const py::ssize_t n_sl = static_cast<py::ssize_t>(std::max(1, n_sublattices));
+            const py::ssize_t mm = static_cast<py::ssize_t>(m_max);
+
+            py::array_t<double> occ_mean({n_t, n_sl, mm});
+            if (!r.sublattice_occ_mean_flat.empty()) {
+                std::memcpy(occ_mean.mutable_data(), r.sublattice_occ_mean_flat.data(), r.sublattice_occ_mean_flat.size() * sizeof(double));
+            }
+            py::array_t<double> occ_sem({n_t, n_sl, mm});
+            if (!r.sublattice_occ_sem_flat.empty()) {
+                std::memcpy(occ_sem.mutable_data(), r.sublattice_occ_sem_flat.data(), r.sublattice_occ_sem_flat.size() * sizeof(double));
+            }
+            py::array_t<int32_t> final_occs({n_t, static_cast<py::ssize_t>(n_sc)});
+            if (!r.final_occs_flat.empty()) {
+                std::memcpy(final_occs.mutable_data(), r.final_occs_flat.data(), r.final_occs_flat.size() * sizeof(int32_t));
+            }
+            py::array_t<int32_t> lowest_occ({static_cast<py::ssize_t>(n_sc)});
+            if (!r.lowest_occ.empty()) {
+                std::memcpy(lowest_occ.mutable_data(), r.lowest_occ.data(), r.lowest_occ.size() * sizeof(int32_t));
+            }
+
+            py::dict out;
+            out["mean_energy_eV_per_prim"] = r.mean_energy_eV_per_prim;
+            out["energy_sem_eV_per_prim"] = r.energy_sem_eV_per_prim;
+            out["heat_capacity_kB_per_prim"] = r.heat_capacity_kB_per_prim;
+            out["acceptance_rate"] = r.acceptance_rate;
+            out["replica_swap_acceptance_rate"] = r.replica_swap_acceptance_rate;
+            out["energy_tau_int_sweeps"] = r.energy_tau_int_sweeps;
+            out["sublattice_occ_mean"] = std::move(occ_mean);
+            out["sublattice_occ_sem"] = std::move(occ_sem);
+            out["final_occs"] = std::move(final_occs);
+            out["lowest_occ"] = std::move(lowest_occ);
+            out["lowest_energy_eV"] = r.lowest_energy_eV;
+            out["max_energy_drift_eV"] = r.max_energy_drift_eV;
+            out["stm_commits"] = r.stm_commits;
+            out["elapsed_s"] = r.elapsed_s;
+            return out;
+        },
+        py::arg("n_sc"),
+        py::arg("n_cells"),
+        py::arg("m_max"),
+        py::arg("const_energy_eV"),
+        py::arg("singlet_table_flat"),
+        py::arg("pair_sites_flat"),
+        py::arg("pair_tables_flat"),
+        py::arg("s2p_offsets"),
+        py::arg("s2p_pid"),
+        py::arg("s2p_partner"),
+        py::arg("s2p_side"),
+        py::arg("tri_sites_flat"),
+        py::arg("tri_tables_flat"),
+        py::arg("s2t_offsets"),
+        py::arg("s2t_tid"),
+        py::arg("s2t_pos"),
+        py::arg("s2t_other1"),
+        py::arg("s2t_other2"),
+        py::arg("active_sites"),
+        py::arg("site_num_species"),
+        py::arg("site_sublattice_id"),
+        py::arg("n_sublattices"),
+        py::arg("sl_site_counts"),
+        py::arg("occ_init"),
+        py::arg("is_canonical"),
+        py::arg("n_elems"),
+        py::arg("site_elem_to_code_flat"),
+        py::arg("chan_bkt_a"),
+        py::arg("chan_bkt_b"),
+        py::arg("chan_elem_a"),
+        py::arg("chan_elem_b"),
+        py::arg("bkt_offsets"),
+        py::arg("bkt_sites"),
+        py::arg("temperatures_K"),
+        py::arg("n_equilibration_sweeps"),
+        py::arg("n_production_sweeps"),
+        py::arg("sample_interval_sweeps"),
+        py::arg("swap_interval_sweeps"),
+        py::arg("enable_parallel_tempering"),
+        py::arg("n_jackknife_blocks"),
+        py::arg("master_seed"),
+        py::arg("use_stm_wavefront") = true,
+        py::arg("n_threads") = 0
     );
 }

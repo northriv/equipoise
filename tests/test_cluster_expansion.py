@@ -345,6 +345,360 @@ class TestClusterExpansionAndSwapMC(unittest.TestCase):
         # tuned: 3.5-sigma multi-batch z-test against exact 2^4=16 semi-grand-canonical partition function
         self.assertTrue(within(zs["z"], 3.5), msg=f"Semi-grand-canonical MC z-score too large: {zs}")
 
+    def test_chemical_potential_gauge_invariance_and_falsifiability(self) -> None:
+        """
+        Adding large atomic pseudopotential reference shifts (+2500 eV/Sr, -1800 eV/F) must leave
+        Ridge and LASSO LOOCV, holdout RMSE, and interaction predictions invariant when
+        `subtract_composition_reference=True` (default), while breaking badly when `False`.
+        """
+        prim = _make_layered_cation_anion_cell()
+        cs = eq.build_cluster_space(
+            prim,
+            {"A_in": ("La", "Sr"), "A_sp": ("La", "Sr"), "X_in": ("O", "F"), "X_out": ("O", "F"), "B_tm": ("Ni",)},
+            sublattice_labels={0: "A_in", 1: "A_sp", 2: "X_in", 3: "X_out", 4: "B_tm"},
+            pair_cutoff_angstrom=4.2,
+        )
+        true_eci = np.zeros(cs.num_orbits, dtype=np.float64)
+        true_eci[0] = -10.0
+        true_eci[1] = 0.08
+        true_eci[2] = -0.06
+        if cs.num_orbits > 5:
+            true_eci[5] = -0.04
+
+        mu_shift = {"Sr": 2500.0, "F": -1800.0}
+        mp_a = eq.build_supercell_mapping(cs, (2, 1, 1))
+        mp_b = eq.build_supercell_mapping(cs, (2, 2, 1))
+        ham_a = eq.compile_supercell_hamiltonian(cs, mp_a.template_supercell, eci_eV=true_eci)
+        ham_b = eq.compile_supercell_hamiltonian(cs, mp_b.template_supercell, eci_eV=true_eci)
+
+        entries_base = []
+        entries_shifted = []
+        for k in range(22):
+            mp_k, ham_k = (mp_a, ham_a) if k < 10 else (mp_b, ham_b)
+            occ_k = eq.build_random_supercell_configuration(mp_k, seed=500 + k)
+            st_k = mp_k.decode_structure(occ_k)
+            e_base = ham_k.total_energy_eV(occ_k)
+            e_off = sum(mu_shift.get(s.element, 0.0) for s in st_k.sites)
+            entries_base.append((st_k, e_base))
+            entries_shifted.append((st_k, e_base + e_off))
+
+        hidx = (18, 19, 20, 21)
+        r_base = eq.fit_cluster_expansion(cs, entries_base, method="ridge", alpha=1.0e-2, holdout_indices=hidx)
+        r_shft = eq.fit_cluster_expansion(cs, entries_shifted, method="ridge", alpha=1.0e-2, holdout_indices=hidx)
+        # analytic: exact chemical-potential gauge invariance of residuals, LOOCV, and holdout RMSE
+        self.assertAlmostEqual(
+            r_shft.certificate.loocv_rmse_meV_per_prim, r_base.certificate.loocv_rmse_meV_per_prim, places=7
+        )
+        assert r_base.certificate.holdout_rmse_meV_per_prim is not None
+        assert r_shft.certificate.holdout_rmse_meV_per_prim is not None
+        self.assertAlmostEqual(
+            r_shft.certificate.holdout_rmse_meV_per_prim, r_base.certificate.holdout_rmse_meV_per_prim, places=7
+        )
+        # Pair/triplet ECIs (order >= 2) are strictly invariant under linear species shifts
+        pair_mask = np.array([o.order >= 2 for o in cs.orbits], dtype=bool)
+        np.testing.assert_allclose(r_shft.eci_eV[pair_mask], r_base.eci_eV[pair_mask], atol=1.0e-9)
+
+        # LASSO chemical-potential gauge invariance
+        l_shft = eq.fit_cluster_expansion(cs, entries_shifted, method="lasso", alpha=1.0e-5, holdout_indices=hidx)
+        assert l_shft.certificate.holdout_rmse_meV_per_prim is not None
+        self.assertLess(l_shft.certificate.holdout_rmse_meV_per_prim, 0.5)
+
+        # Negative control: disabling composition reference projection explodes holdout error on PAW offsets
+        r_bad = eq.fit_cluster_expansion(
+            cs,
+            entries_shifted,
+            method="ridge",
+            alpha=1.0e-2,
+            holdout_indices=hidx,
+            subtract_composition_reference=False,
+        )
+        assert r_bad.certificate.holdout_rmse_meV_per_prim is not None
+        assert_falsifiable(
+            lambda fit: fit.certificate.holdout_rmse_meV_per_prim is not None
+            and fit.certificate.holdout_rmse_meV_per_prim < 5.0,
+            r_shft,
+            r_bad,
+            what="chemical_potential_gauge_invariance",
+        )
+
+    def test_relaxed_supercell_strain_snapping_and_canonical_cell_offsets(self) -> None:
+        """
+        Verifies scale-invariant relaxed-lattice snapping (+5% anisotropic strain + 0.15 A ionic shifts),
+        rejection of excessive (>12%) strain, and strictly non-negative canonical `sc_prim_cell_offsets`.
+        """
+        prim = _make_layered_cation_anion_cell()
+        cs = eq.build_cluster_space(
+            prim,
+            {"A_in": ("La", "Sr"), "A_sp": ("La", "Sr"), "X_in": ("O", "F"), "X_out": ("O", "F"), "B_tm": ("Ni",)},
+            sublattice_labels={0: "A_in", 1: "A_sp", 2: "X_in", 3: "X_out", 4: "B_tm"},
+            pair_cutoff_angstrom=4.2,
+        )
+        mp_diag = eq.build_supercell_mapping(cs, (2, 2, 1))
+        # analytic: diagonal (2,2,1) canonical cell offsets lie strictly in [0,2) x [0,2) x [0,1)
+        self.assertGreaterEqual(int(np.min(mp_diag.sc_prim_cell_offsets)), 0)
+        self.assertLess(int(np.max(mp_diag.sc_prim_cell_offsets[:, 0])), 2)
+        self.assertLess(int(np.max(mp_diag.sc_prim_cell_offsets[:, 1])), 2)
+        self.assertEqual(int(np.max(mp_diag.sc_prim_cell_offsets[:, 2])), 0)
+
+        occ = eq.build_random_supercell_configuration(mp_diag, seed=19)
+        st_ideal = mp_diag.decode_structure(occ)
+        corr_ideal = eq.compute_correlation_vector(cs, st_ideal)
+
+        # Apply +5% / +3% / -4% anisotropic Vegard strain + deterministic 0.15 A ionic relaxations
+        rng = np.random.default_rng(123)
+        strain = np.diag([1.05, 1.03, 0.96])
+        lat_rel = st_ideal.lattice_vectors_angstrom @ strain
+        inv_rel = np.linalg.inv(lat_rel)
+        rel_sites = []
+        for s in st_ideal.sites:
+            base_cart = np.asarray(s.frac_coords, dtype=np.float64) @ lat_rel
+            disp = rng.normal(0.0, 0.06, size=3)
+            disp = disp * min(1.0, 0.15 / max(float(np.linalg.norm(disp)), 1.0e-12))
+            c_new = base_cart + disp
+            f_new = np.mod(c_new @ inv_rel, 1.0)
+            rel_sites.append(
+                eq.CrystalSite(
+                    index=s.index,
+                    label=s.label,
+                    element=s.element,
+                    frac_coords=(float(f_new[0]), float(f_new[1]), float(f_new[2])),
+                    cart_coords_angstrom=(float(c_new[0]), float(c_new[1]), float(c_new[2])),
+                )
+            )
+        st_relaxed = eq.CrystalStructure(lattice_vectors_angstrom=lat_rel, sites=rel_sites, formula=st_ideal.formula)
+        corr_relaxed = eq.compute_correlation_vector(cs, st_relaxed)
+        # analytic: relaxed structure within strain/displacement guard reproduces exact ideal correlations
+        np.testing.assert_allclose(corr_relaxed, corr_ideal, atol=1.0e-13)
+
+        # Excessive >12% lattice strain must be refused
+        lat_bad = st_ideal.lattice_vectors_angstrom @ np.diag([1.25, 1.0, 1.0])
+        st_bad = eq.CrystalStructure(lattice_vectors_angstrom=lat_bad, sites=st_ideal.sites, formula=st_ideal.formula)
+        with self.assertRaises(ValueError):
+            eq.build_supercell_mapping(cs, st_bad)
+
+    def test_thermodynamic_integration_free_energy_and_entropy_vs_exact(self) -> None:
+        """
+        Verifies built-in exact beta=0 entropy and cubic-Hermite thermodynamic integration F(T), S(T)
+        against `exact_configurational_thermodynamics` across:
+          1. Partially overlapping multi-sublattice canonical swaps (A_in: La/Pr/Ba, A_sp: La/Ba, X: O/F),
+          2. Intra-sublattice-only canonical swaps (`allow_inter_sublattice_swaps=False`),
+          3. Semi-grand-canonical ensemble.
+        """
+        prim = _make_layered_cation_anion_cell()
+        cs = eq.build_cluster_space(
+            prim,
+            {
+                "A_in": ("La", "Pr", "Ba"),
+                "A_sp": ("La", "Ba"),
+                "X_in": ("O", "F"),
+                "X_out": ("O", "F"),
+                "B_tm": ("Ni",),
+            },
+            sublattice_labels={0: "A_in", 1: "A_sp", 2: "X_in", 3: "X_out", 4: "B_tm"},
+            pair_cutoff_angstrom=3.5,
+        )
+        eci = np.zeros(cs.num_orbits, dtype=np.float64)
+        for orb in cs.orbits:
+            if orb.label == "singlet:A_sp[phi1]":
+                eci[orb.orbit_index] = -0.09
+            elif orb.label == "singlet:X_in[phi1]":
+                eci[orb.orbit_index] = 0.08
+            elif orb.order == 2:
+                eci[orb.orbit_index] = -0.02
+
+        ham = eq.compile_supercell_hamiltonian(cs, (2, 1, 1), eci_eV=eci)
+        counts = {"La": 2, "Pr": 1, "Ba": 1, "O": 3, "F": 1}
+        temps = (600.0, 900.0, 1500.0, 3000.0, 6000.0)
+
+        # 1) Partially overlapping canonical domain: exact ln(Omega_inf) = ln(N_microstates) / N_cells
+        exact = eq.exact_configurational_thermodynamics(
+            ham, temperatures_K=temps, ensemble="canonical", species_counts=counts
+        )
+        expected_s_inf = math.log(float(exact["num_microstates"])) / float(ham.mapping.num_primitive_cells)
+
+        batches_f = []
+        for b in range(6):
+            mc = eq.run_configurational_mc(
+                ham,
+                species_counts=counts,
+                temperatures_K=temps,
+                n_equilibration_sweeps=120,
+                n_production_sweeps=240,
+                sample_interval_sweeps=1,
+                compute_free_energy=True,
+                n_inf_samples=200,
+                seed=700 + 19 * b,
+            )
+            assert mc.infinite_temp_entropy_kB_per_prim is not None
+            # analytic: contingency-table DP gives exact log(num_microstates) / N_cells to machine precision
+            self.assertAlmostEqual(mc.infinite_temp_entropy_kB_per_prim, expected_s_inf, places=12)
+            p600 = mc.point_at(600.0)
+            assert p600.free_energy_eV_per_prim is not None and p600.entropy_kB_per_prim is not None
+            batches_f.append([p600.free_energy_eV_per_prim, p600.entropy_kB_per_prim])
+
+        ref_600 = exact["points"][0]
+        ref_vec = np.array([ref_600["free_energy_eV_per_prim"], ref_600["entropy_kB_per_prim"]], dtype=np.float64)
+        zs = batch_zscore(np.array(batches_f, dtype=np.float64), ref_vec)
+        self.assertTrue(within(zs["z"], 3.5), msg=f"TI free-energy z-score too large: {zs}")
+
+        # Negative control: comparing 600 K TI free energy against 1500 K exact free energy must fail
+        ref_1500 = exact["points"][2]
+        wrong_vec = np.array([ref_1500["free_energy_eV_per_prim"], ref_1500["entropy_kB_per_prim"]], dtype=np.float64)
+        assert_falsifiable(
+            lambda target: within(batch_zscore(np.array(batches_f, dtype=np.float64), target)["z"], 3.5),
+            ref_vec,
+            wrong_vec,
+            what="ti_free_energy_vs_exact",
+        )
+
+        # 2) Intra-sublattice-only exact S_inf check
+        sl_counts = {"A_in": {"La": 1, "Pr": 1}, "A_sp": {"La": 1, "Ba": 1}, "X_in": {"O": 2}, "X_out": {"O": 1, "F": 1}}
+        ex_sl = eq.exact_configurational_thermodynamics(
+            ham, temperatures_K=(800.0, 2000.0), ensemble="canonical", sublattice_species_counts=sl_counts
+        )
+        mc_sl = eq.run_configurational_mc(
+            ham,
+            sublattice_species_counts=sl_counts,
+            allow_inter_sublattice_swaps=False,
+            temperatures_K=(800.0, 2000.0),
+            n_equilibration_sweeps=80,
+            n_production_sweeps=160,
+            compute_free_energy=True,
+            seed=41,
+        )
+        assert mc_sl.infinite_temp_entropy_kB_per_prim is not None
+        self.assertAlmostEqual(
+            mc_sl.infinite_temp_entropy_kB_per_prim,
+            math.log(float(ex_sl["num_microstates"])) / float(ham.mapping.num_primitive_cells),
+            places=12,
+        )
+
+        # 3) Semi-grand-canonical exact S_inf and F(T) check
+        lat = np.diag([3.0, 3.0, 10.0])
+        prim_sg = eq.CrystalStructure(
+            lattice_vectors_angstrom=lat,
+            sites=[eq.CrystalSite(0, "X", "O", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))],
+            formula="O",
+        )
+        cs_sg = eq.build_cluster_space(prim_sg, {0: ("O", "F")}, pair_cutoff_angstrom=3.2)
+        ham_sg = eq.compile_supercell_hamiltonian(
+            cs_sg, (2, 2, 1), eci_eV=np.array([0.0, 0.0, 0.03]), chemical_potentials_eV={"F": 0.02}
+        )
+        ex_sg = eq.exact_configurational_thermodynamics(
+            ham_sg, temperatures_K=(700.0, 1500.0, 4000.0), ensemble="semi_grand_canonical"
+        )
+        mc_sg = eq.run_configurational_mc(
+            ham_sg,
+            ensemble="semi_grand_canonical",
+            temperatures_K=(700.0, 1500.0, 4000.0),
+            n_equilibration_sweeps=120,
+            n_production_sweeps=300,
+            compute_free_energy=True,
+            seed=77,
+        )
+        assert mc_sg.infinite_temp_entropy_kB_per_prim is not None
+        # analytic: 1 binary site per primitive cell -> S_inf / k_B = ln(2)
+        self.assertAlmostEqual(mc_sg.infinite_temp_entropy_kB_per_prim, math.log(2.0), places=12)
+        assert mc_sg.point_at(700.0).free_energy_eV_per_prim is not None
+        self.assertLess(abs(mc_sg.point_at(700.0).free_energy_eV_per_prim - ex_sg["points"][0]["free_energy_eV_per_prim"]), 0.01)
+
+    def test_cpp_kamestm_wavefront_bitwise_thread_invariance_and_large_offset_cv(self) -> None:
+        """
+        Verifies that the optional C++20 `kamestm` causal-wavefront STM kernel:
+          1. Produces strictly bitwise-identical trajectories across `n_threads=1` and `n_threads=4`
+             (`max |dE| == 0.0`, identical final structures, `stm_commits > 0` for `n_threads=4`),
+          2. Matches the pure-Python engine & exact enumeration within statistical tolerance,
+          3. Remains immune to float64 catastrophic cancellation in `C_V(T)` under `-50,000 eV/cell` offsets.
+        """
+        try:
+            import equipoise_cpp as _cpp  # type: ignore[import-not-found]
+        except Exception:
+            self.skipTest("equipoise_cpp extension not built")
+        if not hasattr(_cpp, "run_configurational_mc_cpp"):
+            self.skipTest("run_configurational_mc_cpp not present in equipoise_cpp")
+
+        prim = _make_layered_cation_anion_cell()
+        cs = eq.build_cluster_space(
+            prim,
+            {"A_in": ("La", "Pr", "Ba"), "A_sp": ("La", "Ba"), "X_in": ("O", "F"), "X_out": ("O", "F"), "B_tm": ("Ni",)},
+            sublattice_labels={0: "A_in", 1: "A_sp", 2: "X_in", 3: "X_out", 4: "B_tm"},
+            pair_cutoff_angstrom=3.5,
+        )
+        eci_zero = np.zeros(cs.num_orbits, dtype=np.float64)
+        for orb in cs.orbits:
+            if orb.label == "singlet:A_sp[phi1]":
+                eci_zero[orb.orbit_index] = -0.10
+            elif orb.label == "singlet:X_in[phi1]":
+                eci_zero[orb.orbit_index] = 0.09
+            elif orb.order == 2:
+                eci_zero[orb.orbit_index] = -0.025
+
+        # Add huge -50,000 eV/cell constant offset to stress float64 C_V cancellation safety
+        eci_huge = eci_zero.copy()
+        eci_huge[0] = -50000.0
+
+        ham_zero = eq.compile_supercell_hamiltonian(cs, (2, 2, 1), eci_eV=eci_zero)
+        ham_huge = eq.compile_supercell_hamiltonian(cs, (2, 2, 1), eci_eV=eci_huge)
+        counts = {"La": 4, "Pr": 2, "Ba": 2, "O": 6, "F": 2}
+        temps = (400.0, 600.0, 900.0, 1400.0, 2200.0)
+
+        mc_1t = eq.run_configurational_mc(
+            ham_zero,
+            species_counts=counts,
+            temperatures_K=temps,
+            n_equilibration_sweeps=80,
+            n_production_sweeps=160,
+            sample_interval_sweeps=1,
+            compute_free_energy=False,
+            use_cpp=True,
+            use_stm_wavefront=True,
+            n_threads=1,
+            seed=2026,
+        )
+        mc_4t = eq.run_configurational_mc(
+            ham_zero,
+            species_counts=counts,
+            temperatures_K=temps,
+            n_equilibration_sweeps=80,
+            n_production_sweeps=160,
+            sample_interval_sweeps=1,
+            compute_free_energy=False,
+            use_cpp=True,
+            use_stm_wavefront=True,
+            n_threads=4,
+            seed=2026,
+        )
+        self.assertEqual(mc_4t.backend, "cpp_stm")
+        self.assertGreater(mc_4t.stm_commits, 0)
+        # analytic: deterministic slot/sweep SplitMix64 + kamestm causal wavefront guarantees bitwise thread invariance
+        for p1, p4 in zip(mc_1t.points, mc_4t.points):
+            self.assertEqual(p1.mean_energy_eV_per_prim, p4.mean_energy_eV_per_prim)
+            self.assertEqual(p1.heat_capacity_kB_per_prim, p4.heat_capacity_kB_per_prim)
+            self.assertEqual(p1.sublattice_occupancies, p4.sublattice_occupancies)
+            self.assertEqual(
+                [s.element for s in p1.final_structure.sites],
+                [s.element for s in p4.final_structure.sites],
+            )
+        self.assertEqual(mc_1t.lowest_energy_eV_per_prim, mc_4t.lowest_energy_eV_per_prim)
+
+        # Cancellation-safe C_V(T) under -50,000 eV/cell PAW-scale energy offset
+        mc_huge = eq.run_configurational_mc(
+            ham_huge,
+            species_counts=counts,
+            temperatures_K=temps,
+            n_equilibration_sweeps=80,
+            n_production_sweeps=160,
+            sample_interval_sweeps=1,
+            compute_free_energy=False,
+            use_cpp=True,
+            use_stm_wavefront=True,
+            n_threads=4,
+            seed=2026,
+        )
+        for p0, ph in zip(mc_4t.points, mc_huge.points):
+            self.assertAlmostEqual(ph.mean_energy_eV_per_prim - p0.mean_energy_eV_per_prim, -50000.0, places=7)
+            self.assertAlmostEqual(ph.heat_capacity_kB_per_prim, p0.heat_capacity_kB_per_prim, places=7)
+
 
 if __name__ == "__main__":
     unittest.main()

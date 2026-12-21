@@ -57,9 +57,36 @@ import numpy as np
 
 from .abinitio import CrystalSite, CrystalStructure, _strip_element_symbol
 from .phase_stability import KB_EV_PER_K
+from .stm import scoped_solver_run
 from .substitutional_lattice import _lattice_search_bounds, resolve_crystal_structure
 
 _GRID_RES: int = 24000
+_CE_CPP_MOD: Any = None
+_CE_CPP_CHECKED: bool = False
+
+
+def _try_load_cluster_expansion_cpp() -> Any:
+    global _CE_CPP_MOD, _CE_CPP_CHECKED
+    if not _CE_CPP_CHECKED:
+        _CE_CPP_CHECKED = True
+        try:
+            import equipoise_cpp as _m  # type: ignore[import-not-found]
+
+            if hasattr(_m, "run_configurational_mc_cpp"):
+                _CE_CPP_MOD = _m
+        except Exception:
+            _CE_CPP_MOD = None
+    return _CE_CPP_MOD
+
+
+def _canonicalize_cell_offset(
+    r_int: np.ndarray,
+    p_mat: np.ndarray,
+    p_mat_inv: np.ndarray,
+) -> np.ndarray:
+    """Maps an integer primitive-cell offset into the canonical fundamental parallelepiped `[0, 1)^3 @ P`."""
+    fc = _wrap_frac_01(np.asarray(r_int, dtype=np.float64) @ p_mat_inv)
+    return np.rint(fc @ p_mat.astype(np.float64)).astype(np.int64)
 
 
 # ============================================================================
@@ -752,21 +779,32 @@ class SupercellMapping:
         self._lookup_grid[key] = best_idx
         return best_idx
 
-    def encode_structure(self, structure: CrystalStructure) -> np.ndarray:
+    def encode_structure(
+        self,
+        structure: CrystalStructure,
+        *,
+        lattice_strain_tol: float = 0.12,
+        max_site_disp_angstrom: float = 0.65,
+    ) -> np.ndarray:
         """
-        Encodes a decorated `CrystalStructure` with the same supercell lattice/sites into integer species
-        codes `occ[i] in 0 .. M_{u(i)} - 1` (`0` for spectator sites).
+        Encodes a decorated `CrystalStructure` (ideal or structurally relaxed within `lattice_strain_tol`
+        and `max_site_disp_angstrom`) into integer species codes `occ[i] in 0 .. M_{u(i)} - 1` (`0` for spectators).
         """
         if len(structure.sites) != len(self.template_supercell.sites):
             raise ValueError(
                 f"Structure site count {len(structure.sites)} does not match supercell {len(self.template_supercell.sites)}."
             )
         sc_lat = self.template_supercell.lattice_vectors_angstrom
-        if float(np.max(np.abs(structure.lattice_vectors_angstrom - sc_lat))) > 0.25:
-            raise ValueError("Structure lattice vectors deviate too strongly from template supercell.")
+        rel_strain = structure.lattice_vectors_angstrom @ np.linalg.inv(sc_lat) - np.eye(3)
+        if float(np.max(np.abs(rel_strain))) > float(lattice_strain_tol):
+            raise ValueError(
+                f"Structure lattice strain {float(np.max(np.abs(rel_strain))):.4f} exceeds "
+                f"lattice_strain_tol={lattice_strain_tol:.4f} relative to template supercell."
+            )
 
         occ = np.zeros(len(self.template_supercell.sites), dtype=np.int64)
         used = np.zeros(len(structure.sites), dtype=bool)
+        direct_tol = min(0.35, 0.5 * float(max_site_disp_angstrom))
         # Fast direct index match first when sites are already ordered identically
         direct_ok = True
         for i, ts in enumerate(self.template_supercell.sites):
@@ -775,7 +813,7 @@ class SupercellMapping:
                 np.asarray(ss.frac_coords, dtype=np.float64) - np.asarray(ts.frac_coords, dtype=np.float64),
                 sc_lat,
             )
-            if d > 0.35:
+            if d > direct_tol:
                 direct_ok = False
                 break
         if direct_ok:
@@ -791,7 +829,7 @@ class SupercellMapping:
                 occ[i] = spec.allowed_species.index(elem)
             return occ
 
-        # General coordinate matching
+        # General fractional-coordinate matching (supports relaxed ionic displacements)
         t_fracs = np.array([s.frac_coords for s in self.template_supercell.sites], dtype=np.float64)
         for ss in structure.sites:
             sf = np.asarray(ss.frac_coords, dtype=np.float64)
@@ -800,10 +838,10 @@ class SupercellMapping:
             dists = np.linalg.norm(df @ sc_lat, axis=1)
             dists[used] = 1.0e30
             best_i = int(np.argmin(dists))
-            if float(dists[best_i]) > 0.45:
+            if float(dists[best_i]) > float(max_site_disp_angstrom):
                 raise ValueError(
                     f"Site {ss.label} ({ss.element}) at frac {ss.frac_coords} has no matching template site "
-                    f"(min distance {float(dists[best_i]):.3f} A)."
+                    f"(min distance {float(dists[best_i]):.3f} A > {max_site_disp_angstrom:.3f} A)."
                 )
             used[best_i] = True
             u = int(self.sc_to_prim_site[best_i])
@@ -855,10 +893,14 @@ class SupercellMapping:
 def build_supercell_mapping(
     cluster_space: ClusterSpace,
     supercell_or_dims: CrystalStructure | Tuple[int, int, int] | Sequence[Sequence[int]],
+    *,
+    lattice_strain_tol: float = 0.12,
+    max_site_disp_angstrom: float = 0.65,
 ) -> SupercellMapping:
     """
     Constructs a `SupercellMapping` either from diagonal dimensions `(L_1, L_2, L_3)`, a `3 x 3` integer
-    supercell matrix `P` (`A_{sc} = P A_{prim}`), or an existing `CrystalStructure` supercell.
+    supercell matrix `P` (`A_{sc} = P A_{prim}`), or an existing (ideal or structurally relaxed)
+    `CrystalStructure` supercell.
     """
     prim = cluster_space.primitive_cell
     p_lat = prim.lattice_vectors_angstrom
@@ -868,37 +910,51 @@ def build_supercell_mapping(
         sc_raw = supercell_or_dims
         p_float = sc_raw.lattice_vectors_angstrom @ p_inv
         p_mat = np.round(p_float).astype(np.int64)
-        if float(np.max(np.abs(p_float - p_mat))) > 2.5e-2:
-            raise ValueError(
-                f"Supercell lattice is not an integer multiple of primitive_cell lattice: P={p_float.tolist()}."
-            )
         n_cells = abs(int(round(float(np.linalg.det(p_mat)))))
-        if n_cells < 1 or len(sc_raw.sites) != n_cells * len(prim.sites):
+        if n_cells < 1:
+            raise ValueError(
+                f"Supercell lattice is not a valid integer multiple of primitive_cell lattice: P={p_float.tolist()}."
+            )
+        rel_strain = np.linalg.solve(p_mat.astype(np.float64), p_float) - np.eye(3)
+        if float(np.max(np.abs(rel_strain))) > float(lattice_strain_tol):
+            raise ValueError(
+                f"Supercell lattice strain {float(np.max(np.abs(rel_strain))):.4f} exceeds "
+                f"lattice_strain_tol={lattice_strain_tol:.4f}: P={p_float.tolist()}."
+            )
+        if len(sc_raw.sites) != n_cells * len(prim.sites):
             raise ValueError(
                 f"Supercell site count {len(sc_raw.sites)} != |det(P)| * N_prim ({n_cells} * {len(prim.sites)})."
             )
-        # Map every site of sc_raw to (u_prim, R_prim) using exact idealized positions from sc_raw
+        # Map every site of sc_raw to canonical (u_prim, R_prim) in [0, 1)^3 @ P using fractional coords
         prim_fracs = np.array([s.frac_coords for s in cluster_space.site_specs], dtype=np.float64)
         sc_to_u = np.zeros(len(sc_raw.sites), dtype=np.int64)
         sc_offsets = np.zeros((len(sc_raw.sites), 3), dtype=np.int64)
         template_sites: List[CrystalSite] = []
         sc_lat = p_mat.astype(np.float64) @ p_lat
         sc_inv = np.linalg.inv(sc_lat)
+        p_mat_inv = np.linalg.inv(p_mat.astype(np.float64))
+        seen_slots: set[Tuple[int, int, int, int]] = set()
 
         for i, ss in enumerate(sc_raw.sites):
-            # Convert supercell fractional coords into primitive fractional coords via ideal P
             f_prim_tot = np.asarray(ss.frac_coords, dtype=np.float64) @ p_mat.astype(np.float64)
             df = f_prim_tot[None, :] - prim_fracs
             r_cand = np.round(df)
             rem = df - r_cand
             dists = np.linalg.norm(rem @ p_lat, axis=1)
             u_best = int(np.argmin(dists))
-            if float(dists[u_best]) > 0.45:
+            if float(dists[u_best]) > float(max_site_disp_angstrom):
                 raise ValueError(
                     f"Supercell site {i} ({ss.label}) could not be mapped to any primitive site "
-                    f"(min unrelaxed distance {float(dists[u_best]):.3f} A)."
+                    f"(min unrelaxed distance {float(dists[u_best]):.3f} A > {max_site_disp_angstrom:.3f} A)."
                 )
-            r_int = r_cand[u_best].astype(np.int64)
+            r_int = _canonicalize_cell_offset(r_cand[u_best].astype(np.int64), p_mat, p_mat_inv)
+            slot_key = (u_best, int(r_int[0]), int(r_int[1]), int(r_int[2]))
+            if slot_key in seen_slots:
+                raise ValueError(
+                    f"Supercell site {i} ({ss.label}) collides onto already-assigned ideal site {slot_key}; "
+                    "displacement exceeds unique sublattice basin."
+                )
+            seen_slots.add(slot_key)
             sc_to_u[i] = u_best
             sc_offsets[i] = r_int
             ideal_cart = (prim_fracs[u_best] + r_int.astype(np.float64)) @ p_lat
@@ -939,7 +995,7 @@ def build_supercell_mapping(
         sc_lat = p_mat.astype(np.float64) @ p_lat
         sc_inv = np.linalg.inv(sc_lat)
 
-        # Enumerate exact N_cells integer lattice points inside parallelepiped P
+        # Enumerate exact N_cells canonical integer lattice points in [0, 1)^3 @ P
         corners = np.array(list(itertools.product([0, 1], repeat=3)), dtype=np.float64) @ p_mat.astype(np.float64)
         lo = np.floor(np.min(corners, axis=0)).astype(np.int64) - 1
         hi = np.ceil(np.max(corners, axis=0)).astype(np.int64) + 1
@@ -954,10 +1010,13 @@ def build_supercell_mapping(
                 int(round(float(fc[2]) * _GRID_RES)) % _GRID_RES,
             )
             if ck not in seen_cell_keys:
-                seen_cell_keys[ck] = r_pt.astype(np.int64)
+                seen_cell_keys[ck] = _canonicalize_cell_offset(r_pt, p_mat, p_mat_inv)
         if len(seen_cell_keys) != n_cells:
             raise RuntimeError(f"Expected {n_cells} primitive cells in supercell P, found {len(seen_cell_keys)}.")
-        cell_trans = np.array(list(seen_cell_keys.values()), dtype=np.int64)
+        cell_trans = np.array(
+            sorted(seen_cell_keys.values(), key=lambda v: (int(v[0]), int(v[1]), int(v[2]))),
+            dtype=np.int64,
+        )
 
         template_sites = []
         sc_to_u_list: List[int] = []
@@ -1026,14 +1085,29 @@ def compute_correlation_vector(
     structure_or_occ: CrystalStructure | Sequence[int],
     *,
     mapping: Optional[SupercellMapping] = None,
+    lattice_strain_tol: float = 0.12,
+    max_site_disp_angstrom: float = 0.65,
 ) -> np.ndarray:
     r"""
     Evaluates the intensive orbit correlation vector `\bar{\Pi} \in [-1, +1]^{N_{\mathrm{orbits}}}`
     (`\bar{\Pi}_0 = 1.0`), such that `E_{\mathrm{prim}} = \sum_\nu m_\nu J_\nu \bar{\Pi}_\nu`.
     """
     if isinstance(structure_or_occ, CrystalStructure):
-        mp = mapping if mapping is not None else build_supercell_mapping(cluster_space, structure_or_occ)
-        occ = mp.encode_structure(structure_or_occ)
+        mp = (
+            mapping
+            if mapping is not None
+            else build_supercell_mapping(
+                cluster_space,
+                structure_or_occ,
+                lattice_strain_tol=lattice_strain_tol,
+                max_site_disp_angstrom=max_site_disp_angstrom,
+            )
+        )
+        occ = mp.encode_structure(
+            structure_or_occ,
+            lattice_strain_tol=lattice_strain_tol,
+            max_site_disp_angstrom=max_site_disp_angstrom,
+        )
     else:
         if mapping is None:
             raise ValueError("Passing raw occupancy codes requires an explicit SupercellMapping.")
@@ -1146,8 +1220,16 @@ class ClusterExpansionModel:
         structure_or_occ: CrystalStructure | Sequence[int],
         *,
         mapping: Optional[SupercellMapping] = None,
+        lattice_strain_tol: float = 0.12,
+        max_site_disp_angstrom: float = 0.65,
     ) -> float:
-        corr = compute_correlation_vector(self.cluster_space, structure_or_occ, mapping=mapping)
+        corr = compute_correlation_vector(
+            self.cluster_space,
+            structure_or_occ,
+            mapping=mapping,
+            lattice_strain_tol=lattice_strain_tol,
+            max_site_disp_angstrom=max_site_disp_angstrom,
+        )
         return float(np.dot(corr, self.multiplicity_weighted_eci_eV))
 
     def predict_total_energy_eV(
@@ -1155,9 +1237,25 @@ class ClusterExpansionModel:
         structure: CrystalStructure,
         *,
         mapping: Optional[SupercellMapping] = None,
+        lattice_strain_tol: float = 0.12,
+        max_site_disp_angstrom: float = 0.65,
     ) -> float:
-        mp = mapping if mapping is not None else build_supercell_mapping(self.cluster_space, structure)
-        return float(mp.num_primitive_cells) * self.predict_energy_per_prim_eV(structure, mapping=mp)
+        mp = (
+            mapping
+            if mapping is not None
+            else build_supercell_mapping(
+                self.cluster_space,
+                structure,
+                lattice_strain_tol=lattice_strain_tol,
+                max_site_disp_angstrom=max_site_disp_angstrom,
+            )
+        )
+        return float(mp.num_primitive_cells) * self.predict_energy_per_prim_eV(
+            structure,
+            mapping=mp,
+            lattice_strain_tol=lattice_strain_tol,
+            max_site_disp_angstrom=max_site_disp_angstrom,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1169,32 +1267,74 @@ class ClusterExpansionModel:
         }
 
 
+def _chemical_potential_orbit_basis(
+    cluster_space: ClusterSpace,
+) -> Tuple[Tuple[str, ...], np.ndarray, np.ndarray]:
+    """
+    Constructs the exact analytical Sanchez-basis vectors `G` (`n_orbits x n_active_elems`) such that
+    `(corr @ G[:, c])` equals the exact per-primitive-cell count of active element `c`, together with an
+    orthonormal basis `Q_chem` of the global chemical-potential subspace `range(G)` (which always spans
+    the empty cluster `orbit 0` and all linear species reference shifts `sum_s mu_s N_s`).
+    """
+    active_elems = tuple(
+        sorted({el for spec in cluster_space.site_specs if spec.is_active for el in spec.allowed_species})
+    )
+    n_orb = cluster_space.num_orbits
+    g_mat = np.zeros((n_orb, len(active_elems)), dtype=np.float64)
+    for c_idx, el in enumerate(active_elems):
+        g_mat[0, c_idx] = sum(
+            1.0 / float(spec.num_species)
+            for spec in cluster_space.site_specs
+            if spec.is_active and el in spec.allowed_species
+        )
+        for orb in cluster_space.orbits[1:]:
+            if orb.order != 1:
+                continue
+            u0, _, _, _, alpha = orb.representative[0]
+            spec = cluster_space.site_specs[u0]
+            if el in spec.allowed_species:
+                m_u = spec.num_species
+                code = spec.allowed_species.index(el)
+                g_mat[orb.orbit_index, c_idx] = (
+                    float(orb.multiplicity) * float(cluster_space.point_bases[m_u][code, alpha - 1]) / float(m_u)
+                )
+    if g_mat.shape[1] == 0:
+        q_chem = np.zeros((n_orb, 1), dtype=np.float64)
+        q_chem[0, 0] = 1.0
+        return active_elems, g_mat, q_chem
+    u_g, s_g, _ = np.linalg.svd(g_mat, full_matrices=False)
+    q_chem = u_g[:, s_g > 1.0e-12]
+    return active_elems, g_mat, q_chem
+
+
 def _solve_ridge_with_analytic_loocv(
     x_mat: np.ndarray,
     y_vec: np.ndarray,
     sample_weights: np.ndarray,
     penalty_diag: np.ndarray,
     alpha: float,
+    *,
+    penalty_matrix: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, float]:
     """
-    Weighted Ridge `min_w ||W^{1/2}(X w - y)||_2^2 + alpha ||Gamma w||_2^2` (`Gamma_{00} = 0`)
+    Weighted Ridge `min_w ||W^{1/2}(X w - y)||_2^2 + alpha * w^T P_reg w` (`P_reg = Gamma^T Gamma`)
     and exact analytic Hat-matrix LOOCV RMSE [eV/prim].
     """
-    n_s, n_p = x_mat.shape
     sw = np.sqrt(np.maximum(1.0e-12, sample_weights))
     xw = x_mat * sw[:, None]
     yw = y_vec * sw
-    reg = float(alpha) * np.diag(penalty_diag * penalty_diag)
-    a_mat = xw.T @ xw + reg
-    # Small numerical floor only on penalized axes if alpha == 0
     if alpha <= 0.0:
         w, _, _, _ = np.linalg.lstsq(xw, yw, rcond=1.0e-12)
         pinv_a = np.linalg.pinv(xw.T @ xw, rcond=1.0e-12)
     else:
-        w = np.linalg.solve(a_mat, xw.T @ yw)
-        pinv_a = np.linalg.inv(a_mat)
+        reg = float(alpha) * (
+            penalty_matrix if penalty_matrix is not None else np.diag(penalty_diag * penalty_diag)
+        )
+        a_mat = xw.T @ xw + reg
+        pinv_a = np.linalg.pinv(a_mat, rcond=1.0e-13)
+        w = pinv_a @ (xw.T @ yw)
 
-    # Hat diagonal H_ii = xw_i^T A^{-1} xw_i
+    # Hat diagonal H_ii = xw_i^T A^+ xw_i
     h_diag = np.einsum("ij,jk,ik->i", xw, pinv_a, xw)
     raw_res = y_vec - x_mat @ w
     denom = np.maximum(1.0e-6, 1.0 - h_diag)
@@ -1260,6 +1400,26 @@ def _solve_lasso_coordinate_descent(
     return w
 
 
+def _fit_lasso_with_chem_proj(
+    x_sub: np.ndarray,
+    y_sub: np.ndarray,
+    w_sub: np.ndarray,
+    penalty_diag: np.ndarray,
+    alpha: float,
+    q_chem: Optional[np.ndarray],
+) -> np.ndarray:
+    """Projects out unpenalized linear species chemical potentials before L1 LASSO fitting."""
+    if q_chem is None or q_chem.shape[1] == 0:
+        return _solve_lasso_coordinate_descent(x_sub, y_sub, w_sub, penalty_diag, alpha)
+    sw = np.sqrt(np.maximum(1.0e-12, w_sub))
+    x_chem = x_sub @ q_chem
+    c_hat, _, _, _ = np.linalg.lstsq(x_chem * sw[:, None], y_sub * sw, rcond=1.0e-12)
+    w_chem = q_chem @ c_hat
+    y_res = y_sub - x_sub @ w_chem
+    w_int = _solve_lasso_coordinate_descent(x_sub, y_res, w_sub, penalty_diag, alpha)
+    return w_chem + w_int
+
+
 def fit_cluster_expansion(
     cluster_space: ClusterSpace,
     entries: Sequence[TrainingStructureEntry | Tuple[CrystalStructure, float]],
@@ -1268,10 +1428,18 @@ def fit_cluster_expansion(
     alpha: float | Literal["auto"] = "auto",
     distance_hierarchy_decay: float = 0.15,
     holdout_indices: Optional[Sequence[int]] = None,
+    subtract_composition_reference: bool = True,
+    lattice_strain_tol: float = 0.12,
+    max_site_disp_angstrom: float = 0.65,
 ) -> ClusterExpansionModel:
     """
     Fits a `ClusterExpansionModel` from `(CrystalStructure, total_energy_eV)` training configurations,
     auditing design-matrix rank, `residual_dof`, `LOOCV`, and optional strictly held-out `holdout_indices`.
+
+    When `subtract_composition_reference=True` (default), the global species chemical-potential subspace
+    `sum_s mu_s N_s` is left strictly unpenalized so raw first-principles total energies (with large
+    atomic pseudopotential offsets) are invariant under arbitrary element reference shifts while
+    preserving exact Sherman-Morrison Hat-matrix LOOCV parity.
     """
     if len(entries) < 2:
         raise ValueError("fit_cluster_expansion requires at least 2 configurations.")
@@ -1291,8 +1459,19 @@ def fit_cluster_expansion(
     w_sample = np.zeros(n_tot, dtype=np.float64)
 
     for idx, ent in enumerate(parsed):
-        mp = build_supercell_mapping(cluster_space, ent.structure)
-        x_all[idx, :] = compute_correlation_vector(cluster_space, ent.structure, mapping=mp)
+        mp = build_supercell_mapping(
+            cluster_space,
+            ent.structure,
+            lattice_strain_tol=lattice_strain_tol,
+            max_site_disp_angstrom=max_site_disp_angstrom,
+        )
+        x_all[idx, :] = compute_correlation_vector(
+            cluster_space,
+            ent.structure,
+            mapping=mp,
+            lattice_strain_tol=lattice_strain_tol,
+            max_site_disp_angstrom=max_site_disp_angstrom,
+        )
         y_all[idx] = float(ent.total_energy_eV) / float(mp.num_primitive_cells)
         w_sample[idx] = float(ent.weight)
 
@@ -1332,6 +1511,14 @@ def fit_cluster_expansion(
             float(distance_hierarchy_decay) * float(orb.max_diameter_angstrom)
         )
 
+    q_chem: Optional[np.ndarray] = None
+    penalty_matrix: Optional[np.ndarray] = None
+    if subtract_composition_reference:
+        _, _, q_chem = _chemical_potential_orbit_basis(cluster_space)
+        pi_perp = np.eye(n_orb, dtype=np.float64) - q_chem @ q_chem.T
+        gamma_eff = penalty[:, None] * pi_perp
+        penalty_matrix = gamma_eff.T @ gamma_eff
+
     m_low = str(method).strip().lower()
     if m_low == "ols":
         if len(train_idx) < n_orb or rank < n_orb:
@@ -1340,7 +1527,9 @@ def fit_cluster_expansion(
                 f"rank={rank}); use method='ridge' or 'lasso', or add training structures."
             )
         chosen_alpha = 0.0
-        w_fit, loocv_eV = _solve_ridge_with_analytic_loocv(x_tr, y_tr, w_tr, penalty, 0.0)
+        w_fit, loocv_eV = _solve_ridge_with_analytic_loocv(
+            x_tr, y_tr, w_tr, penalty, 0.0, penalty_matrix=penalty_matrix
+        )
     elif m_low == "ridge":
         if alpha == "auto":
             grid_alphas = np.logspace(-8, 1, 28)
@@ -1348,7 +1537,9 @@ def fit_cluster_expansion(
             chosen_alpha = 1.0e-4
             w_fit = np.zeros(n_orb, dtype=np.float64)
             for cand_a in grid_alphas:
-                w_cand, loo_cand = _solve_ridge_with_analytic_loocv(x_tr, y_tr, w_tr, penalty, float(cand_a))
+                w_cand, loo_cand = _solve_ridge_with_analytic_loocv(
+                    x_tr, y_tr, w_tr, penalty, float(cand_a), penalty_matrix=penalty_matrix
+                )
                 if loo_cand < best_loo:
                     best_loo = loo_cand
                     chosen_alpha = float(cand_a)
@@ -1358,7 +1549,9 @@ def fit_cluster_expansion(
             chosen_alpha = float(alpha)
             if chosen_alpha < 0.0:
                 raise ValueError("Ridge alpha must be >= 0.")
-            w_fit, loocv_eV = _solve_ridge_with_analytic_loocv(x_tr, y_tr, w_tr, penalty, chosen_alpha)
+            w_fit, loocv_eV = _solve_ridge_with_analytic_loocv(
+                x_tr, y_tr, w_tr, penalty, chosen_alpha, penalty_matrix=penalty_matrix
+            )
     elif m_low == "lasso":
         def _lasso_cv_rmse(cand_a: float) -> float:
             k_folds = min(len(train_idx), 8)
@@ -1369,7 +1562,9 @@ def fit_cluster_expansion(
                 tr_mask = ~val_mask
                 if int(np.sum(tr_mask)) < 2:
                     continue
-                wf = _solve_lasso_coordinate_descent(x_tr[tr_mask], y_tr[tr_mask], w_tr[tr_mask], penalty, cand_a)
+                wf = _fit_lasso_with_chem_proj(
+                    x_tr[tr_mask], y_tr[tr_mask], w_tr[tr_mask], penalty, cand_a, q_chem
+                )
                 err_f = y_tr[val_mask] - x_tr[val_mask] @ wf
                 for e_v, wt_v in zip(err_f, w_tr[val_mask]):
                     sq_errs.append(float(e_v * e_v))
@@ -1391,7 +1586,7 @@ def fit_cluster_expansion(
             if chosen_alpha < 0.0:
                 raise ValueError("LASSO alpha must be >= 0.")
             loocv_eV = _lasso_cv_rmse(chosen_alpha)
-        w_fit = _solve_lasso_coordinate_descent(x_tr, y_tr, w_tr, penalty, chosen_alpha)
+        w_fit = _fit_lasso_with_chem_proj(x_tr, y_tr, w_tr, penalty, chosen_alpha, q_chem)
     else:
         raise ValueError(f"Unknown method {method!r}; expected 'ridge', 'lasso', or 'ols'.")
 
@@ -1678,7 +1873,7 @@ def compute_warren_cowley_sro(
     sc = mapping.template_supercell
     sc_lat = sc.lattice_vectors_angstrom
     act = mapping.active_sc_indices
-    if act.size == 0:
+    if act.size == 0 or float(cutoff_angstrom) <= 1.0e-7:
         return []
 
     elem_at_site = [
@@ -1691,58 +1886,83 @@ def compute_warren_cowley_sro(
         el: float(sum(1 for x in act_elems if x == el)) / float(len(act_elems)) for el in uniq_elems
     }
 
-    # Enumerate periodic active-active pairs within cutoff_angstrom
-    n1, n2, n3 = _lattice_search_bounds(sc_lat, cutoff_angstrom)
-    act_fracs = np.array([sc.sites[int(i)].frac_coords for i in act], dtype=np.float64)
-    shells: List[Tuple[float, List[Tuple[int, int]]]] = []
+    # Vectorized periodic active-active neighbor shell enumeration (cached per mapping + cutoff)
+    cache_key = (round(float(cutoff_angstrom), 6), round(float(shell_tol_angstrom), 6))
+    sro_cache: Dict[Tuple[float, float], List[Tuple[float, np.ndarray, np.ndarray]]] = getattr(
+        mapping, "_sro_shell_cache", {}
+    )
+    if cache_key not in sro_cache:
+        n1, n2, n3 = _lattice_search_bounds(sc_lat, cutoff_angstrom)
+        act_fracs = np.array([sc.sites[int(i)].frac_coords for i in act], dtype=np.float64)
+        base_df = act_fracs[None, :, :] - act_fracs[:, None, :]  # (N_act, N_act, 3)
+        all_d: List[np.ndarray] = []
+        all_src: List[np.ndarray] = []
+        all_dst: List[np.ndarray] = []
+        c_lim = float(cutoff_angstrom) + 1.0e-7
+        for dx in range(-n1, n1 + 1):
+            for dy in range(-n2, n2 + 1):
+                for dz in range(-n3, n3 + 1):
+                    shift = np.array([dx, dy, dz], dtype=np.float64)
+                    dists = np.linalg.norm((base_df + shift[None, None, :]) @ sc_lat, axis=2)
+                    mask = (dists > 1.0e-7) & (dists <= c_lim)
+                    if np.any(mask):
+                        a_idx, b_idx = np.nonzero(mask)
+                        all_d.append(dists[a_idx, b_idx])
+                        all_src.append(act[a_idx])
+                        all_dst.append(act[b_idx])
+        shells_cached: List[Tuple[float, np.ndarray, np.ndarray]] = []
+        if all_d:
+            d_cat = np.concatenate(all_d)
+            s_cat = np.concatenate(all_src)
+            t_cat = np.concatenate(all_dst)
+            order = np.argsort(d_cat)
+            d_s = d_cat[order]
+            s_s = s_cat[order]
+            t_s = t_cat[order]
+            start = 0
+            r_ref = float(d_s[0])
+            for k in range(1, d_s.size):
+                if float(d_s[k]) - r_ref > float(shell_tol_angstrom):
+                    shells_cached.append((r_ref, s_s[start:k], t_s[start:k]))
+                    start = k
+                    r_ref = float(d_s[k])
+            shells_cached.append((r_ref, s_s[start:], t_s[start:]))
+        sro_cache[cache_key] = shells_cached
+        try:
+            object.__setattr__(mapping, "_sro_shell_cache", sro_cache)
+        except Exception:
+            pass
+    shells_cached = sro_cache[cache_key]
 
-    for dx in range(-n1, n1 + 1):
-        for dy in range(-n2, n2 + 1):
-            for dz in range(-n3, n3 + 1):
-                shift = np.array([dx, dy, dz], dtype=np.float64)
-                for a_pos in range(act.size):
-                    f_a = act_fracs[a_pos]
-                    df = (act_fracs + shift[None, :]) - f_a[None, :]
-                    dists = np.linalg.norm(df @ sc_lat, axis=1)
-                    for b_pos in range(act.size):
-                        if dx == 0 and dy == 0 and dz == 0 and a_pos == b_pos:
-                            continue
-                        d = float(dists[b_pos])
-                        if d <= 1.0e-7 or d > cutoff_angstrom + 1.0e-7:
-                            continue
-                        placed = False
-                        for s_idx, (r_ref, pairs_list) in enumerate(shells):
-                            if abs(d - r_ref) <= shell_tol_angstrom:
-                                pairs_list.append((int(act[a_pos]), int(act[b_pos])))
-                                placed = True
-                                break
-                        if not placed:
-                            shells.append((d, [(int(act[a_pos]), int(act[b_pos]))]))
+    elem_to_code = {el: idx for idx, el in enumerate(uniq_elems)}
+    n_u = len(uniq_elems)
+    site_code = np.full(len(sc.sites), -1, dtype=np.int64)
+    for i in act:
+        ii = int(i)
+        site_code[ii] = elem_to_code[elem_at_site[ii]]
 
-    shells.sort(key=lambda item: item[0])
     out: List[Dict[str, Any]] = []
-    for sh_id, (r_ref, directed_pairs) in enumerate(shells, start=1):
-        by_src: Dict[str, int] = {el: 0 for el in uniq_elems}
-        by_pair: Dict[Tuple[str, str], int] = {(ea, eb): 0 for ea in uniq_elems for eb in uniq_elems}
-        for i, j in directed_pairs:
-            ea, eb = elem_at_site[i], elem_at_site[j]
-            by_src[ea] += 1
-            by_pair[(ea, eb)] += 1
+    for sh_id, (r_ref, src_arr, dst_arr) in enumerate(shells_cached, start=1):
+        sc_codes = site_code[src_arr]
+        ds_codes = site_code[dst_arr]
+        by_src_arr = np.bincount(sc_codes, minlength=n_u)
+        by_pair_arr = np.bincount(sc_codes * n_u + ds_codes, minlength=n_u * n_u).reshape(n_u, n_u)
         alpha_map: Dict[str, float] = {}
-        for ea in uniq_elems:
-            if by_src[ea] == 0:
+        for ia, ea in enumerate(uniq_elems):
+            cnt_a = int(by_src_arr[ia])
+            if cnt_a == 0:
                 continue
-            for eb in uniq_elems:
+            for ib, eb in enumerate(uniq_elems):
                 cb = conc[eb]
                 if cb <= 0.0 or cb >= 1.0:
                     continue
-                p_b_given_a = float(by_pair[(ea, eb)]) / float(by_src[ea])
+                p_b_given_a = float(by_pair_arr[ia, ib]) / float(cnt_a)
                 alpha_map[f"{ea}-{eb}"] = 1.0 - (p_b_given_a / cb)
         out.append(
             {
                 "shell_index": sh_id,
                 "distance_angstrom": float(r_ref),
-                "directed_pair_count": len(directed_pairs),
+                "directed_pair_count": int(src_arr.size),
                 "warren_cowley_alpha": alpha_map,
             }
         )
@@ -1763,9 +1983,12 @@ class ConfigurationalTemperaturePoint:
     sublattice_occupancy_sems: Dict[str, Dict[str, float]]
     warren_cowley_shells: List[Dict[str, Any]]
     final_structure: CrystalStructure
+    free_energy_eV_per_prim: Optional[float] = None
+    entropy_kB_per_prim: Optional[float] = None
+    energy_tau_int_sweeps: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "temperature_K": float(self.temperature_K),
             "mean_energy_eV_per_prim": float(self.mean_energy_eV_per_prim),
             "energy_sem_eV_per_prim": float(self.energy_sem_eV_per_prim),
@@ -1776,6 +1999,13 @@ class ConfigurationalTemperaturePoint:
             "sublattice_occupancy_sems": self.sublattice_occupancy_sems,
             "warren_cowley_shells": self.warren_cowley_shells,
         }
+        if self.free_energy_eV_per_prim is not None:
+            out["free_energy_eV_per_prim"] = float(self.free_energy_eV_per_prim)
+        if self.entropy_kB_per_prim is not None:
+            out["entropy_kB_per_prim"] = float(self.entropy_kB_per_prim)
+        if self.energy_tau_int_sweeps is not None:
+            out["energy_tau_int_sweeps"] = float(self.energy_tau_int_sweeps)
+        return out
 
 
 @dataclass
@@ -1790,20 +2020,31 @@ class ConfigurationalMCResult:
     max_energy_drift_eV: float
     num_primitive_cells: int
     num_active_sites: int
+    infinite_temp_entropy_kB_per_prim: Optional[float] = None
+    infinite_temp_mean_energy_eV_per_prim: Optional[float] = None
+    stm_commits: int = 0
+    backend: str = "python"
 
     def point_at(self, temperature_K: float) -> ConfigurationalTemperaturePoint:
         return min(self.points, key=lambda p: abs(p.temperature_K - float(temperature_K)))
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "ensemble": self.ensemble,
             "temperatures_K": [float(t) for t in self.temperatures_K],
             "lowest_energy_eV_per_prim": float(self.lowest_energy_eV_per_prim),
             "max_energy_drift_eV": float(self.max_energy_drift_eV),
             "num_primitive_cells": int(self.num_primitive_cells),
             "num_active_sites": int(self.num_active_sites),
+            "stm_commits": int(self.stm_commits),
+            "backend": str(self.backend),
             "points": [p.to_dict() for p in self.points],
         }
+        if self.infinite_temp_entropy_kB_per_prim is not None:
+            out["infinite_temp_entropy_kB_per_prim"] = float(self.infinite_temp_entropy_kB_per_prim)
+        if self.infinite_temp_mean_energy_eV_per_prim is not None:
+            out["infinite_temp_mean_energy_eV_per_prim"] = float(self.infinite_temp_mean_energy_eV_per_prim)
+        return out
 
 
 def build_random_supercell_configuration(
@@ -1938,6 +2179,592 @@ def _canonical_swap_channels(
     return channels
 
 
+def _logaddexp(a: float, b: float) -> float:
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    m = a if a >= b else b
+    return m + math.log1p(math.exp(-abs(a - b)))
+
+
+def _enum_compositions(total: int, allowed_indices: Sequence[int], caps: Sequence[int]) -> Iterable[Tuple[int, ...]]:
+    """Yields all tuples of counts on `allowed_indices` summing to `total` with `c_k <= caps[k]`."""
+    k_len = len(allowed_indices)
+    if k_len == 0:
+        if total == 0:
+            yield ()
+        return
+    if k_len == 1:
+        if 0 <= total <= caps[allowed_indices[0]]:
+            yield (total,)
+        return
+    idx0 = allowed_indices[0]
+    rem_cap = sum(caps[j] for j in allowed_indices[1:])
+    lo = max(0, total - rem_cap)
+    hi = min(total, caps[idx0])
+    for v in range(lo, hi + 1):
+        for tail in _enum_compositions(total - v, allowed_indices[1:], caps):
+            yield (v,) + tail
+
+
+def compute_infinite_temperature_reference(
+    ham: CompiledSupercellHamiltonian,
+    *,
+    ensemble: Literal["canonical", "semi_grand_canonical"] = "canonical",
+    occ_reference: Optional[Sequence[int]] = None,
+    allow_inter_sublattice_swaps: bool = True,
+    n_mc_samples: int = 256,
+    seed: int = 0,
+) -> Dict[str, float]:
+    r"""
+    Computes the exact finite-size infinite-temperature (`\beta = 0`) configurational entropy
+    `S_\infty / (k_B N_{\mathrm{prim}}) = \ln \Omega_\infty / N_{\mathrm{prim}}` and unbiased
+    `\beta = 0` internal energy mean & variance for thermodynamic integration:
+      - `semi_grand_canonical`: exact analytic `\ln\Omega_\infty = \sum_i \ln M_i` and exact analytic
+        `\langle E \rangle_{\beta=0}` from the compiled interaction tables;
+      - `canonical` (`allow_inter_sublattice_swaps=False`): exact product of per-sublattice multinomials;
+      - `canonical` (`allow_inter_sublattice_swaps=True`): exact multinomial on uniform domains and
+        exact log-space contingency-table DP (plus exact backward uniform sampling) on partially
+        overlapping multi-sublattice species domains.
+    """
+    mp = ham.mapping
+    cs = mp.cluster_space
+    specs = cs.site_specs
+    act = [int(i) for i in mp.active_sc_indices]
+    n_sc = len(mp.template_supercell.sites)
+    n_cells = int(mp.num_primitive_cells)
+    ens = str(ensemble).strip().lower()
+    rng = np.random.default_rng(int(seed))
+    n_samp = max(16, int(n_mc_samples))
+
+    if ens == "semi_grand_canonical":
+        log_omega = sum(math.log(float(specs[int(mp.sc_to_prim_site[i])].num_species)) for i in act)
+        # Exact analytical beta=0 energy average over independent uniform species on every site
+        e_mean_tot = float(ham.const_energy_eV)
+        m_of_site = [specs[int(mp.sc_to_prim_site[i])].num_species for i in range(n_sc)]
+        for i in range(n_sc):
+            m_i = m_of_site[i]
+            e_mean_tot += float(np.mean(ham.singlet_table_eV[i, :m_i]))
+        for pid in range(ham.pair_sites.shape[0]):
+            s0 = int(ham.pair_sites[pid, 0])
+            s1 = int(ham.pair_sites[pid, 1])
+            e_mean_tot += float(np.mean(ham.pair_tables_eV[pid, : m_of_site[s0], : m_of_site[s1]]))
+        for tid in range(ham.triplet_sites.shape[0]):
+            s0 = int(ham.triplet_sites[tid, 0])
+            s1 = int(ham.triplet_sites[tid, 1])
+            s2 = int(ham.triplet_sites[tid, 2])
+            e_mean_tot += float(
+                np.mean(ham.triplet_tables_eV[tid, : m_of_site[s0], : m_of_site[s1], : m_of_site[s2]])
+            )
+        e_mean_prim = e_mean_tot / float(n_cells)
+        e_draws = np.empty(n_samp, dtype=np.float64)
+        occ_buf = np.zeros(n_sc, dtype=np.int64)
+        for k in range(n_samp):
+            for i in act:
+                occ_buf[i] = int(rng.integers(0, m_of_site[i]))
+            e_draws[k] = ham.total_energy_eV(occ_buf) / float(n_cells)
+        e_var_prim = float(np.var(e_draws - e_draws[0], ddof=1)) if n_samp > 1 else 0.0
+        return {
+            "entropy_kB_per_prim": float(log_omega / float(n_cells)),
+            "mean_energy_eV_per_prim": float(e_mean_prim),
+            "energy_var_eV2_per_prim": float(e_var_prim),
+        }
+
+    if occ_reference is None:
+        raise ValueError("Canonical compute_infinite_temperature_reference requires occ_reference.")
+    occ_ref = np.asarray(occ_reference, dtype=np.int64).reshape(-1)
+
+    sl_names = cs.sublattice_names
+    sl_sites: Dict[str, List[int]] = {
+        sl: [i for i in act if specs[int(mp.sc_to_prim_site[i])].sublattice_label == sl] for sl in sl_names
+    }
+    sl_species: Dict[str, Tuple[str, ...]] = {
+        sl: specs[int(mp.sc_to_prim_site[sl_sites[sl][0]])].allowed_species for sl in sl_names
+    }
+
+    if not allow_inter_sublattice_swaps:
+        log_omega = 0.0
+        sl_pools: Dict[str, np.ndarray] = {}
+        for sl in sl_names:
+            sites_sl = sl_sites[sl]
+            codes = occ_ref[sites_sl]
+            sl_pools[sl] = codes.copy()
+            cnts = np.bincount(codes, minlength=len(sl_species[sl]))
+            log_omega += math.lgamma(len(sites_sl) + 1) - sum(math.lgamma(int(c) + 1) for c in cnts)
+        e_draws = np.empty(n_samp, dtype=np.float64)
+        occ_buf = occ_ref.copy()
+        for k in range(n_samp):
+            for sl in sl_names:
+                perm_codes = rng.permutation(sl_pools[sl])
+                for site_i, c_val in zip(sl_sites[sl], perm_codes):
+                    occ_buf[site_i] = int(c_val)
+            e_draws[k] = ham.total_energy_eV(occ_buf) / float(n_cells)
+        e_shift = e_draws - e_draws[0]
+        return {
+            "entropy_kB_per_prim": float(log_omega / float(n_cells)),
+            "mean_energy_eV_per_prim": float(e_draws[0] + np.mean(e_shift)),
+            "energy_var_eV2_per_prim": float(np.var(e_shift, ddof=1)) if n_samp > 1 else 0.0,
+        }
+
+    # Partition active sublattices into connected components of overlapping allowed_species
+    unvisited = set(sl_names)
+    components: List[List[str]] = []
+    while unvisited:
+        seed_sl = min(unvisited)
+        comp = [seed_sl]
+        unvisited.remove(seed_sl)
+        comp_elems = set(sl_species[seed_sl])
+        changed = True
+        while changed:
+            changed = False
+            for cand in sorted(list(unvisited)):
+                if set(sl_species[cand]) & comp_elems:
+                    comp.append(cand)
+                    unvisited.remove(cand)
+                    comp_elems |= set(sl_species[cand])
+                    changed = True
+        components.append(sorted(comp))
+
+    log_omega = 0.0
+    comp_samplers: List[Any] = []
+
+    for comp in components:
+        comp_elem_counts: Dict[str, int] = {}
+        for sl in comp:
+            sp_sl = sl_species[sl]
+            for site_i in sl_sites[sl]:
+                el = sp_sl[int(occ_ref[site_i])]
+                comp_elem_counts[el] = comp_elem_counts.get(el, 0) + 1
+        present_elems = sorted(el for el, cnt in comp_elem_counts.items() if cnt > 0)
+        uniform_domain = all(set(sl_species[sl]) == set(sl_species[comp[0]]) for sl in comp)
+
+        if uniform_domain:
+            pooled_sites = [site_i for sl in comp for site_i in sl_sites[sl]]
+            pooled_elems = [el for el in present_elems for _ in range(comp_elem_counts[el])]
+            log_omega += math.lgamma(len(pooled_sites) + 1) - sum(
+                math.lgamma(comp_elem_counts[el] + 1) for el in present_elems
+            )
+            elem_code_per_site = [
+                {el: specs[int(mp.sc_to_prim_site[i])].allowed_species.index(el) for el in present_elems}
+                for i in pooled_sites
+            ]
+
+            def _sample_uniform(
+                occ_arr: np.ndarray,
+                _rng: np.random.Generator,
+                _sites: List[int] = pooled_sites,
+                _elems: List[str] = pooled_elems,
+                _cmap: List[Dict[str, int]] = elem_code_per_site,
+            ) -> None:
+                perm = _rng.permutation(len(_elems))
+                for idx_pos, site_i in enumerate(_sites):
+                    occ_arr[site_i] = _cmap[idx_pos][_elems[int(perm[idx_pos])]]
+
+            comp_samplers.append(_sample_uniform)
+        else:
+            # Exact log-space contingency-table DP over partially overlapping sublattices
+            k_sp = len(present_elems)
+            caps = [comp_elem_counts[el] for el in present_elems]
+            m_sl = len(comp)
+            sl_sizes = [len(sl_sites[sl]) for sl in comp]
+            allowed_idx = [
+                [k for k, el in enumerate(present_elems) if el in sl_species[sl]] for sl in comp
+            ]
+            future_allowed: List[set[int]] = [set() for _ in range(m_sl + 1)]
+            for r in range(m_sl - 1, -1, -1):
+                future_allowed[r] = future_allowed[r + 1] | set(allowed_idx[r])
+
+            stages: List[Dict[Tuple[int, ...], float]] = [{tuple([0] * (k_sp - 1)): 0.0}]
+            stage_transitions: List[Dict[Tuple[int, ...], List[Tuple[Tuple[int, ...], Tuple[int, ...], float]]]] = []
+            cum_s = 0
+            for r in range(m_sl):
+                s_r = sl_sizes[r]
+                cum_s += s_r
+                rem_cap_after = sum(sl_sizes[r + 1 :])
+                fut_set = future_allowed[r + 1]
+                next_stage: Dict[Tuple[int, ...], float] = {}
+                trans_r: Dict[Tuple[int, ...], List[Tuple[Tuple[int, ...], Tuple[int, ...], float]]] = {}
+                lg_sr = math.lgamma(s_r + 1)
+
+                # Pre-enumerate legal sublattice count vectors for sublattice r
+                sub_vecs: List[Tuple[Tuple[int, ...], float]] = []
+                for sub_t in _enum_compositions(s_r, allowed_idx[r], caps):
+                    full_n = [0] * k_sp
+                    lw_r = lg_sr
+                    for pos_k, cnt_v in zip(allowed_idx[r], sub_t):
+                        full_n[pos_k] = cnt_v
+                        lw_r -= math.lgamma(cnt_v + 1)
+                    sub_vecs.append((tuple(full_n), lw_r))
+
+                for prev_state, prev_lw in stages[r].items():
+                    prev_last = (cum_s - s_r) - sum(prev_state)
+                    for full_n, lw_r in sub_vecs:
+                        ok = True
+                        nxt_list = []
+                        for k in range(k_sp - 1):
+                            nv = prev_state[k] + full_n[k]
+                            if nv > caps[k] or (caps[k] - nv) > rem_cap_after or (k not in fut_set and nv != caps[k]):
+                                ok = False
+                                break
+                            nxt_list.append(nv)
+                        if not ok:
+                            continue
+                        nv_last = prev_last + full_n[k_sp - 1]
+                        if (
+                            nv_last > caps[k_sp - 1]
+                            or (caps[k_sp - 1] - nv_last) > rem_cap_after
+                            or ((k_sp - 1) not in fut_set and nv_last != caps[k_sp - 1])
+                        ):
+                            continue
+                        nxt_key = tuple(nxt_list)
+                        cand_lw = prev_lw + lw_r
+                        next_stage[nxt_key] = _logaddexp(next_stage.get(nxt_key, -math.inf), cand_lw)
+                        trans_r.setdefault(nxt_key, []).append((prev_state, full_n, cand_lw))
+                stages.append(next_stage)
+                stage_transitions.append(trans_r)
+
+            target_key = tuple(caps[:-1])
+            if target_key not in stages[m_sl]:
+                raise ValueError("Infeasible canonical stoichiometry across partially overlapping sublattices.")
+            log_omega += stages[m_sl][target_key]
+
+            def _sample_dp(
+                occ_arr: np.ndarray,
+                _rng: np.random.Generator,
+                _comp: List[str] = comp,
+                _elems: List[str] = present_elems,
+                _trans: List[Dict[Tuple[int, ...], List[Tuple[Tuple[int, ...], Tuple[int, ...], float]]]] = stage_transitions,
+                _target: Tuple[int, ...] = target_key,
+            ) -> None:
+                cur = _target
+                chosen_counts: List[Tuple[int, ...]] = [()] * len(_comp)
+                for r in range(len(_comp) - 1, -1, -1):
+                    opts = _trans[r][cur]
+                    if len(opts) == 1:
+                        prev_st, n_vec, _ = opts[0]
+                    else:
+                        lws = np.array([o[2] for o in opts], dtype=np.float64)
+                        lws -= float(np.max(lws))
+                        probs = np.exp(lws)
+                        probs /= float(np.sum(probs))
+                        pick = int(_rng.choice(len(opts), p=probs))
+                        prev_st, n_vec, _ = opts[pick]
+                    chosen_counts[r] = n_vec
+                    cur = prev_st
+                for r, sl in enumerate(_comp):
+                    sites_sl = sl_sites[sl]
+                    sp_sl = sl_species[sl]
+                    pool_codes: List[int] = []
+                    for el, cnt_v in zip(_elems, chosen_counts[r]):
+                        if cnt_v > 0:
+                            pool_codes.extend([sp_sl.index(el)] * cnt_v)
+                    perm = _rng.permutation(len(pool_codes))
+                    for idx_p, site_i in enumerate(sites_sl):
+                        occ_arr[site_i] = pool_codes[int(perm[idx_p])]
+
+            comp_samplers.append(_sample_dp)
+
+    e_draws = np.empty(n_samp, dtype=np.float64)
+    occ_buf = occ_ref.copy()
+    for k in range(n_samp):
+        for fn in comp_samplers:
+            fn(occ_buf, rng)
+        e_draws[k] = ham.total_energy_eV(occ_buf) / float(n_cells)
+    e_shift = e_draws - e_draws[0]
+    return {
+        "entropy_kB_per_prim": float(log_omega / float(n_cells)),
+        "mean_energy_eV_per_prim": float(e_draws[0] + np.mean(e_shift)),
+        "energy_var_eV2_per_prim": float(np.var(e_shift, ddof=1)) if n_samp > 1 else 0.0,
+    }
+
+
+def compute_configurational_free_energy_ti(
+    ham: CompiledSupercellHamiltonian,
+    mc_result: ConfigurationalMCResult,
+    *,
+    allow_inter_sublattice_swaps: bool = True,
+    n_inf_samples: int = 256,
+    seed: int = 0,
+) -> ConfigurationalMCResult:
+    r"""
+    Computes finite-temperature Helmholtz free energy `F(T)` and configurational entropy `S(T) / k_B`
+    on every point of `mc_result` via monotonicity-guarded cubic-Hermite `\beta`-thermodynamic integration
+    anchored at the exact `\beta = 0` reference (`compute_infinite_temperature_reference`):
+
+        \beta F(\beta) = \int_0^\beta \langle E(\beta') \rangle \, d\beta' - S_\infty / k_B.
+    """
+    if not mc_result.points:
+        return mc_result
+    occ_ref = ham.mapping.encode_structure(mc_result.points[0].final_structure)
+    inf_ref = compute_infinite_temperature_reference(
+        ham,
+        ensemble=mc_result.ensemble,  # type: ignore[arg-type]
+        occ_reference=occ_ref,
+        allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+        n_mc_samples=n_inf_samples,
+        seed=seed,
+    )
+    s_inf = float(inf_ref["entropy_kB_per_prim"])
+    u_inf = float(inf_ref["mean_energy_eV_per_prim"])
+    du_dbeta_0 = -float(ham.mapping.num_primitive_cells) * float(inf_ref["energy_var_eV2_per_prim"])
+
+    # Sort unique temperature indices descending (ascending beta)
+    order_desc = sorted(range(len(mc_result.points)), key=lambda i: mc_result.points[i].temperature_K, reverse=True)
+    betas = [0.0]
+    u_vals = [u_inf]
+    u_primes = [du_dbeta_0]
+    for idx in order_desc:
+        pt = mc_result.points[idx]
+        beta_k = 1.0 / (KB_EV_PER_K * float(pt.temperature_K))
+        betas.append(beta_k)
+        u_vals.append(float(pt.mean_energy_eV_per_prim))
+        u_primes.append(-float(pt.heat_capacity_kB_per_prim) / (beta_k * beta_k))
+
+    cum_int = 0.0
+    for step in range(1, len(betas)):
+        db = betas[step] - betas[step - 1]
+        if db > 0.0:
+            ua, ub = u_vals[step - 1], u_vals[step]
+            pa, pb = u_primes[step - 1], u_primes[step]
+            di_trap = 0.5 * db * (ua + ub)
+            di_herm = di_trap + (db * db / 12.0) * (pa - pb)
+            lo_b = db * min(ua, ub)
+            hi_b = db * max(ua, ub)
+            di = min(max(di_herm, lo_b), hi_b)
+            cum_int += di
+        beta_k = betas[step]
+        f_k = (cum_int - s_inf) / beta_k
+        s_k = beta_k * (u_vals[step] - f_k)
+        pt = mc_result.points[order_desc[step - 1]]
+        pt.free_energy_eV_per_prim = float(f_k)
+        pt.entropy_kB_per_prim = float(s_k)
+
+    mc_result.infinite_temp_entropy_kB_per_prim = s_inf
+    mc_result.infinite_temp_mean_energy_eV_per_prim = u_inf
+    return mc_result
+
+
+def _run_configurational_mc_cpp_backend(
+    ham: CompiledSupercellHamiltonian,
+    occ0: np.ndarray,
+    temps: Tuple[float, ...],
+    *,
+    ens: str,
+    allow_inter_sublattice_swaps: bool,
+    channels: Sequence[Tuple[str, str, Optional[str]]],
+    sl_names: Tuple[str, ...],
+    sl_sites: Mapping[str, np.ndarray],
+    sl_species: Mapping[str, Tuple[str, ...]],
+    n_equilibration_sweeps: int,
+    n_production_sweeps: int,
+    sample_interval_sweeps: int,
+    swap_interval_sweeps: int,
+    enable_parallel_tempering: bool,
+    sro_cutoff_angstrom: float,
+    n_jackknife_blocks: int,
+    seed: int,
+    use_stm_wavefront: bool,
+    n_threads: int,
+) -> Optional[ConfigurationalMCResult]:
+    cpp_mod = _try_load_cluster_expansion_cpp()
+    if cpp_mod is None:
+        return None
+
+    mp = ham.mapping
+    cs = mp.cluster_space
+    specs = cs.site_specs
+    n_sc = int(occ0.size)
+    n_cells = int(mp.num_primitive_cells)
+    m_max = int(ham.max_species)
+    act = np.ascontiguousarray(mp.active_sc_indices, dtype=np.int32)
+    n_act = int(act.size)
+
+    # Flatten CSR pair & triplet adjacency for zero-allocation O(z) C++ inner loop
+    s2p_offsets = np.zeros(n_sc + 1, dtype=np.int32)
+    s2p_pid_l: List[int] = []
+    s2p_partner_l: List[int] = []
+    s2p_side_l: List[int] = []
+    for i in range(n_sc):
+        entries_i = ham.site_to_pairs[i]
+        s2p_offsets[i + 1] = s2p_offsets[i] + len(entries_i)
+        for pid, partner, side in entries_i:
+            s2p_pid_l.append(int(pid))
+            s2p_partner_l.append(int(partner))
+            s2p_side_l.append(int(side))
+
+    s2t_offsets = np.zeros(n_sc + 1, dtype=np.int32)
+    s2t_tid_l: List[int] = []
+    s2t_pos_l: List[int] = []
+    s2t_o1_l: List[int] = []
+    s2t_o2_l: List[int] = []
+    for i in range(n_sc):
+        entries_i = ham.site_to_triplets[i]
+        s2t_offsets[i + 1] = s2t_offsets[i] + len(entries_i)
+        for tid, pos, o1, o2 in entries_i:
+            s2t_tid_l.append(int(tid))
+            s2t_pos_l.append(int(pos))
+            s2t_o1_l.append(int(o1))
+            s2t_o2_l.append(int(o2))
+
+    site_num_sp = np.array([specs[int(mp.sc_to_prim_site[i])].num_species for i in range(n_sc)], dtype=np.int32)
+    sl_to_id = {sl: idx for idx, sl in enumerate(sl_names)}
+    site_sl_id = np.full(n_sc, -1, dtype=np.int32)
+    for sl, arr_s in sl_sites.items():
+        site_sl_id[arr_s] = sl_to_id[sl]
+    sl_site_counts = np.array([int(sl_sites[sl].size) for sl in sl_names], dtype=np.int32)
+
+    # Canonical swap buckets and element->site-code table
+    uniq_elems = sorted({el for spec in specs if spec.is_active for el in spec.allowed_species})
+    elem_to_id = {el: idx for idx, el in enumerate(uniq_elems)}
+    n_elems = len(uniq_elems)
+    site_elem_to_code = np.full((n_sc, max(1, n_elems)), -1, dtype=np.int32)
+    for i in range(n_sc):
+        for code, el in enumerate(specs[int(mp.sc_to_prim_site[i])].allowed_species):
+            if el in elem_to_id:
+                site_elem_to_code[i, elem_to_id[el]] = code
+
+    bkt_key_to_id: Dict[Tuple[str, Optional[str]], int] = {}
+    bkt_lists: List[List[int]] = []
+    chan_bkt_a: List[int] = []
+    chan_bkt_b: List[int] = []
+    chan_elem_a: List[int] = []
+    chan_elem_b: List[int] = []
+
+    if ens == "canonical" and channels:
+        # Build only the buckets referenced by active channels
+        raw_bkt: Dict[Tuple[str, Optional[str]], List[int]] = {}
+        for idx_s in act:
+            ii = int(idx_s)
+            spec_i = specs[int(mp.sc_to_prim_site[ii])]
+            el = spec_i.allowed_species[int(occ0[ii])]
+            key = (el, None) if allow_inter_sublattice_swaps else (el, spec_i.sublattice_label)
+            raw_bkt.setdefault(key, []).append(ii)
+        for ea, eb, sl_flt in channels:
+            ka = (ea, sl_flt)
+            kb = (eb, sl_flt)
+            if ka not in bkt_key_to_id:
+                bkt_key_to_id[ka] = len(bkt_lists)
+                bkt_lists.append(raw_bkt.get(ka, []))
+            if kb not in bkt_key_to_id:
+                bkt_key_to_id[kb] = len(bkt_lists)
+                bkt_lists.append(raw_bkt.get(kb, []))
+            chan_bkt_a.append(bkt_key_to_id[ka])
+            chan_bkt_b.append(bkt_key_to_id[kb])
+            chan_elem_a.append(elem_to_id[ea])
+            chan_elem_b.append(elem_to_id[eb])
+
+    bkt_offsets = np.zeros(len(bkt_lists) + 1, dtype=np.int32)
+    bkt_sites_l: List[int] = []
+    for bi, bl in enumerate(bkt_lists):
+        bkt_offsets[bi + 1] = bkt_offsets[bi] + len(bl)
+        bkt_sites_l.extend(bl)
+
+    eff_threads = int(n_threads)
+    if eff_threads <= 0 and hasattr(cpp_mod, "get_max_threads"):
+        eff_threads = int(cpp_mod.get_max_threads())
+
+    with scoped_solver_run(
+        action="run_configurational_mc",
+        family="cluster_expansion",
+        solver="config_pt_mc_cpp20_stm" if use_stm_wavefront else "config_pt_mc_cpp20_sync",
+    ):
+        rc = cpp_mod.run_configurational_mc_cpp(
+            n_sc=n_sc,
+            n_cells=n_cells,
+            m_max=m_max,
+            const_energy_eV=float(ham.const_energy_eV),
+            singlet_table_flat=np.ascontiguousarray(ham.singlet_table_eV, dtype=np.float64).ravel(),
+            pair_sites_flat=np.ascontiguousarray(ham.pair_sites, dtype=np.int32).ravel(),
+            pair_tables_flat=np.ascontiguousarray(ham.pair_tables_eV, dtype=np.float64).ravel(),
+            s2p_offsets=s2p_offsets,
+            s2p_pid=np.asarray(s2p_pid_l, dtype=np.int32),
+            s2p_partner=np.asarray(s2p_partner_l, dtype=np.int32),
+            s2p_side=np.asarray(s2p_side_l, dtype=np.int32),
+            tri_sites_flat=np.ascontiguousarray(ham.triplet_sites, dtype=np.int32).ravel(),
+            tri_tables_flat=np.ascontiguousarray(ham.triplet_tables_eV, dtype=np.float64).ravel(),
+            s2t_offsets=s2t_offsets,
+            s2t_tid=np.asarray(s2t_tid_l, dtype=np.int32),
+            s2t_pos=np.asarray(s2t_pos_l, dtype=np.int32),
+            s2t_other1=np.asarray(s2t_o1_l, dtype=np.int32),
+            s2t_other2=np.asarray(s2t_o2_l, dtype=np.int32),
+            active_sites=act,
+            site_num_species=site_num_sp,
+            site_sublattice_id=site_sl_id,
+            n_sublattices=len(sl_names),
+            sl_site_counts=sl_site_counts,
+            occ_init=np.ascontiguousarray(occ0, dtype=np.int32),
+            is_canonical=(ens == "canonical"),
+            n_elems=max(1, n_elems),
+            site_elem_to_code_flat=np.ascontiguousarray(site_elem_to_code, dtype=np.int32).ravel(),
+            chan_bkt_a=np.asarray(chan_bkt_a, dtype=np.int32),
+            chan_bkt_b=np.asarray(chan_bkt_b, dtype=np.int32),
+            chan_elem_a=np.asarray(chan_elem_a, dtype=np.int32),
+            chan_elem_b=np.asarray(chan_elem_b, dtype=np.int32),
+            bkt_offsets=bkt_offsets,
+            bkt_sites=np.asarray(bkt_sites_l, dtype=np.int32),
+            temperatures_K=np.ascontiguousarray(temps, dtype=np.float64),
+            n_equilibration_sweeps=int(n_equilibration_sweeps),
+            n_production_sweeps=int(n_production_sweeps),
+            sample_interval_sweeps=max(1, int(sample_interval_sweeps)),
+            swap_interval_sweeps=max(1, int(swap_interval_sweeps)),
+            enable_parallel_tempering=bool(enable_parallel_tempering),
+            n_jackknife_blocks=int(n_jackknife_blocks),
+            master_seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
+            use_stm_wavefront=bool(use_stm_wavefront),
+            n_threads=int(eff_threads),
+        )
+
+    mean_e = np.asarray(rc["mean_energy_eV_per_prim"], dtype=np.float64)
+    sem_e = np.asarray(rc["energy_sem_eV_per_prim"], dtype=np.float64)
+    cv_kb = np.asarray(rc["heat_capacity_kB_per_prim"], dtype=np.float64)
+    acc_r = np.asarray(rc["acceptance_rate"], dtype=np.float64)
+    pt_r = np.asarray(rc["replica_swap_acceptance_rate"], dtype=np.float64)
+    tau_e = np.asarray(rc["energy_tau_int_sweeps"], dtype=np.float64)
+    occ_mean = np.asarray(rc["sublattice_occ_mean"], dtype=np.float64)  # (n_t, n_sl, m_max)
+    occ_sem = np.asarray(rc["sublattice_occ_sem"], dtype=np.float64)
+    final_occs = np.asarray(rc["final_occs"], dtype=np.int64)  # (n_t, n_sc)
+    best_occ = np.asarray(rc["lowest_occ"], dtype=np.int64)
+
+    pts: List[ConfigurationalTemperaturePoint] = []
+    for r, t_k in enumerate(temps):
+        sl_occ_dict: Dict[str, Dict[str, float]] = {}
+        sl_sem_dict: Dict[str, Dict[str, float]] = {}
+        for s_idx, sl in enumerate(sl_names):
+            sp_tuple = sl_species[sl]
+            sl_occ_dict[sl] = {sp_tuple[c]: float(occ_mean[r, s_idx, c]) for c in range(len(sp_tuple))}
+            sl_sem_dict[sl] = {sp_tuple[c]: float(occ_sem[r, s_idx, c]) for c in range(len(sp_tuple))}
+        sro_shells = compute_warren_cowley_sro(mp, final_occs[r], cutoff_angstrom=sro_cutoff_angstrom)
+        pts.append(
+            ConfigurationalTemperaturePoint(
+                temperature_K=t_k,
+                mean_energy_eV_per_prim=float(mean_e[r]),
+                energy_sem_eV_per_prim=float(sem_e[r]),
+                heat_capacity_kB_per_prim=float(cv_kb[r]),
+                acceptance_rate=float(acc_r[r]),
+                replica_swap_acceptance_rate=float(pt_r[r]),
+                sublattice_occupancies=sl_occ_dict,
+                sublattice_occupancy_sems=sl_sem_dict,
+                warren_cowley_shells=sro_shells,
+                final_structure=mp.decode_structure(final_occs[r]),
+                energy_tau_int_sweeps=float(tau_e[r]),
+            )
+        )
+
+    return ConfigurationalMCResult(
+        ensemble=ens,
+        temperatures_K=temps,
+        points=tuple(pts),
+        lowest_energy_eV_per_prim=float(rc["lowest_energy_eV"]) / float(n_cells),
+        lowest_energy_structure=mp.decode_structure(best_occ),
+        max_energy_drift_eV=float(rc["max_energy_drift_eV"]),
+        num_primitive_cells=n_cells,
+        num_active_sites=n_act,
+        stm_commits=int(rc["stm_commits"]),
+        backend="cpp_stm" if (use_stm_wavefront and len(temps) > 1 and int(rc["stm_commits"]) > 0) else "cpp",
+    )
+
+
 def run_configurational_mc(
     model_or_hamiltonian: ClusterExpansionModel | CompiledSupercellHamiltonian,
     *,
@@ -1952,14 +2779,26 @@ def run_configurational_mc(
     n_equilibration_sweeps: int = 200,
     n_production_sweeps: int = 400,
     sample_interval_sweeps: int = 2,
+    swap_interval_sweeps: int = 1,
     enable_parallel_tempering: bool = True,
     sro_cutoff_angstrom: float = 4.5,
     n_jackknife_blocks: int = 8,
     seed: int = 42,
+    compute_free_energy: bool = True,
+    n_inf_samples: int = 256,
+    use_cpp: bool = True,
+    use_stm_wavefront: bool = True,
+    n_threads: int = 0,
 ) -> ConfigurationalMCResult:
     """
     Runs multi-temperature Parallel-Tempering Configurational Monte Carlo (`"canonical"` Kawasaki swaps
     or `"semi_grand_canonical"` single-site Glauber/Metropolis flips).
+
+    When `use_cpp=True` and the optional C++20 `equipoise_cpp` module is available, executes the
+    barrier-free 1D causal-wavefront `kamestm` STM Parallel-Tempering kernel with strict bitwise
+    thread-count invariance; otherwise runs the pure-Python/NumPy fallback. When `compute_free_energy=True`,
+    populates `free_energy_eV_per_prim` and `entropy_kB_per_prim` via exact `\beta = 0` anchored
+    cubic-Hermite thermodynamic integration.
     """
     temps = tuple(float(t) for t in temperatures_K)
     if not temps or any(not math.isfinite(t) or t <= 0.0 for t in temps):
@@ -2000,26 +2839,65 @@ def run_configurational_mc(
             seed=seed,
         )
 
-    rng = np.random.default_rng(int(seed))
-    n_rep = len(temps)
-    betas = np.array([1.0 / (KB_EV_PER_K * t) for t in temps], dtype=np.float64)
-
-    replicas = [occ0.copy() for _ in range(n_rep)]
-    energies = np.array([ham.total_energy_eV(rep) for rep in replicas], dtype=np.float64)
-
-    # Precompute per-site allowed species lookups for O(1) swap legality checks
+    # Precompute per-site allowed species lookups & sublattice groups
     site_u = mp.sc_to_prim_site
     site_sl = [specs[int(site_u[i])].sublattice_label for i in range(occ0.size)]
     site_allowed = [specs[int(site_u[i])].allowed_species for i in range(occ0.size)]
     site_elem_to_code = [
         {el: code for code, el in enumerate(specs[int(site_u[i])].allowed_species)} for i in range(occ0.size)
     ]
-
     channels = (
         _canonical_swap_channels(mp, occ0, allow_inter_sublattice_swaps=allow_inter_sublattice_swaps)
         if ens == "canonical"
         else []
     )
+    sl_names = cs.sublattice_names
+    sl_sites: Dict[str, np.ndarray] = {
+        sl: np.array([int(i) for i in act if site_sl[int(i)] == sl], dtype=np.int64) for sl in sl_names
+    }
+    sl_species: Dict[str, Tuple[str, ...]] = {
+        sl: specs[int(site_u[int(sl_sites[sl][0])])].allowed_species for sl in sl_names
+    }
+
+    if use_cpp:
+        cpp_res = _run_configurational_mc_cpp_backend(
+            ham,
+            occ0,
+            temps,
+            ens=ens,
+            allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+            channels=channels,
+            sl_names=sl_names,
+            sl_sites=sl_sites,
+            sl_species=sl_species,
+            n_equilibration_sweeps=n_equilibration_sweeps,
+            n_production_sweeps=n_production_sweeps,
+            sample_interval_sweeps=sample_interval_sweeps,
+            swap_interval_sweeps=swap_interval_sweeps,
+            enable_parallel_tempering=enable_parallel_tempering,
+            sro_cutoff_angstrom=sro_cutoff_angstrom,
+            n_jackknife_blocks=n_jackknife_blocks,
+            seed=seed,
+            use_stm_wavefront=use_stm_wavefront,
+            n_threads=n_threads,
+        )
+        if cpp_res is not None:
+            if compute_free_energy:
+                compute_configurational_free_energy_ti(
+                    ham,
+                    cpp_res,
+                    allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+                    n_inf_samples=n_inf_samples,
+                    seed=int(seed) + 7919,
+                )
+            return cpp_res
+
+    rng = np.random.default_rng(int(seed))
+    n_rep = len(temps)
+    betas = np.array([1.0 / (KB_EV_PER_K * t) for t in temps], dtype=np.float64)
+
+    replicas = [occ0.copy() for _ in range(n_rep)]
+    energies = np.array([ham.total_energy_eV(rep) for rep in replicas], dtype=np.float64)
     steps_per_sweep = max(1, n_act)
 
     # Maintain O(1) dynamic species -> site index lists per replica for canonical swaps
@@ -2042,15 +2920,6 @@ def run_configurational_mc(
     best_e = float(np.min(energies))
     best_occ = replicas[int(np.argmin(energies))].copy()
 
-    # Sublattice grouping for occupancy accumulation
-    sl_names = cs.sublattice_names
-    sl_sites: Dict[str, np.ndarray] = {
-        sl: np.array([int(i) for i in act if site_sl[int(i)] == sl], dtype=np.int64) for sl in sl_names
-    }
-    sl_species: Dict[str, Tuple[str, ...]] = {
-        sl: specs[int(site_u[int(sl_sites[sl][0])])].allowed_species for sl in sl_names
-    }
-
     e_samples: List[List[float]] = [[] for _ in range(n_rep)]
     occ_samples: List[Dict[str, List[np.ndarray]]] = [
         {sl: [] for sl in sl_names} for _ in range(n_rep)
@@ -2058,6 +2927,7 @@ def run_configurational_mc(
 
     total_sweeps = int(n_equilibration_sweeps) + int(n_production_sweeps)
     samp_int = max(1, int(sample_interval_sweeps))
+    sw_int = max(1, int(swap_interval_sweeps))
 
     for sw in range(total_sweeps):
         recording = sw >= int(n_equilibration_sweeps)
@@ -2082,15 +2952,12 @@ def run_configurational_mc(
                     code_b_on_i = site_elem_to_code[si].get(eb, -1)
                     code_a_on_j = site_elem_to_code[sj].get(ea, -1)
                     if code_b_on_i < 0 or code_a_on_j < 0:
-                        # Incompatible sublattice site pair -> self-loop preserves exact detailed balance
                         continue
                     de = ham.delta_energy_swap_eV(occ_r, si, code_b_on_i, sj, code_a_on_j)
                     if de <= 0.0 or float(rng.random()) < math.exp(-min(700.0, beta_r * de)):
                         occ_r[si] = code_b_on_i
                         occ_r[sj] = code_a_on_j
                         energies[r] += de
-                        # Update O(1) buckets (sl_flt is uniformly None when allow_inter_sublattice_swaps=True,
-                        # or uniformly equal to site_sl[si] == site_sl[sj] when False)
                         list_a[pos_a] = sj
                         list_b[pos_b] = si
                         if recording:
@@ -2118,8 +2985,8 @@ def run_configurational_mc(
                             best_occ = occ_r.copy()
 
         # Parallel Tempering replica exchange between adjacent temperatures
-        if enable_parallel_tempering and n_rep >= 2:
-            parity = sw & 1
+        if enable_parallel_tempering and n_rep >= 2 and ((sw + 1) % sw_int == 0):
+            parity = ((sw + 1) // sw_int) & 1
             for r in range(parity, n_rep - 1, 2):
                 if recording:
                     pt_tot[r] += 1
@@ -2160,16 +3027,18 @@ def run_configurational_mc(
     pts: List[ConfigurationalTemperaturePoint] = []
     for r, t_k in enumerate(temps):
         es = np.asarray(e_samples[r], dtype=np.float64)
-        mean_e = float(np.mean(es))
-        sem_e = _block_jackknife_sem(es, n_jackknife_blocks)
-        # Configurational heat capacity C_V / k_B per primitive cell = N_cells * beta^2 * Var(E_per_prim)
-        var_e = float(np.var(es, ddof=1)) if es.size > 1 else 0.0
+        e_ref0 = float(es[0]) if es.size > 0 else 0.0
+        es_shifted = es - e_ref0
+        mean_e = e_ref0 + float(np.mean(es_shifted)) if es.size > 0 else 0.0
+        sem_e = _block_jackknife_sem(es_shifted, n_jackknife_blocks)
+        # Cancellation-safe configurational heat capacity C_V / k_B per primitive cell
+        var_e = float(np.var(es_shifted, ddof=1)) if es.size > 1 else 0.0
         cv_kb = float(n_cells) * (float(betas[r]) ** 2) * var_e
 
         sl_occ_dict: Dict[str, Dict[str, float]] = {}
         sl_sem_dict: Dict[str, Dict[str, float]] = {}
         for sl in sl_names:
-            mat = np.stack(occ_samples[r][sl], axis=0)  # (N_samp, M_sl)
+            mat = np.stack(occ_samples[r][sl], axis=0)
             sp_tuple = sl_species[sl]
             sl_occ_dict[sl] = {sp_tuple[c]: float(np.mean(mat[:, c])) for c in range(len(sp_tuple))}
             sl_sem_dict[sl] = {
@@ -2194,7 +3063,7 @@ def run_configurational_mc(
             )
         )
 
-    return ConfigurationalMCResult(
+    res = ConfigurationalMCResult(
         ensemble=ens,
         temperatures_K=temps,
         points=tuple(pts),
@@ -2203,7 +3072,18 @@ def run_configurational_mc(
         max_energy_drift_eV=float(max_drift),
         num_primitive_cells=n_cells,
         num_active_sites=n_act,
+        stm_commits=0,
+        backend="python",
     )
+    if compute_free_energy:
+        compute_configurational_free_energy_ti(
+            ham,
+            res,
+            allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+            n_inf_samples=n_inf_samples,
+            seed=int(seed) + 7919,
+        )
+    return res
 
 
 # ============================================================================
@@ -2377,6 +3257,7 @@ def exact_configurational_thermodynamics(
                     }
                 )
 
+        free_e = (e_min_tot - math.log(z_part) / beta) / float(n_cells)
         results_by_T.append(
             {
                 "temperature_K": float(t_k),
@@ -2384,7 +3265,8 @@ def exact_configurational_thermodynamics(
                 "heat_capacity_kB_per_prim": cv_kb,
                 "sublattice_occupancies": sl_dict,
                 "warren_cowley_shells": sro_avg,
-                "free_energy_eV_per_prim": (e_min_tot - math.log(z_part) / beta) / float(n_cells),
+                "free_energy_eV_per_prim": free_e,
+                "entropy_kB_per_prim": beta * (mean_e - free_e),
             }
         )
 

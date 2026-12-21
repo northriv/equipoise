@@ -179,6 +179,7 @@ setup(
                 "cce_eigen.hpp",
                 "classical_mc_eigen.hpp",
                 "clifford_eigen.hpp",
+                "cluster_expansion_eigen.hpp",
                 "dmft_eigen.hpp",
                 "fermion_camps_eigen.hpp",
                 "flex_eigen.hpp",
