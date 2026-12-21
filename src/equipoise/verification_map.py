@@ -83,7 +83,7 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
     ModuleFamily(
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",
         ("single_ion", "downfolding", "multiplet_lattice", "cef_superposition", "abinitio", "dfpt",
-         "property_tensors", "distribution_average", "elasticity", "phase_stability", "fitting"),
+         "property_tensors", "distribution_average", "elasticity", "phase_stability", "cluster_expansion", "fitting"),
     ),
     ModuleFamily(
         "defects", "Defects & quantum sensing", "欠陥・量子センシング", "#65a30d",
@@ -107,6 +107,7 @@ INFRASTRUCTURE_MODULES: Tuple[str, ...] = (
 INLINE_REFERENCES: Dict[str, str] = {
     "inline_dense_ed": "dense exact diagonalization written in the suite",
     "inline_lattice_sum": "direct lattice sum written in the suite",
+    "inline_exact_enumeration": "direct configurational partition-function sum written in the suite",
 }
 
 #: Reference anchors in the centre of the map: key -> (English label, Japanese label).

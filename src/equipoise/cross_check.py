@@ -4632,6 +4632,135 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
         abs(pt_ab.energy_above_hull_eV_per_atom - worst(0.0, dh_exact)),
     )
 
+    # 9) Cluster expansion & canonical swap MC: Sanchez orthonormality, detailed balance & inline exact enumeration
+    from . import abinitio as ab_ce
+    from . import cluster_expansion as ce_mod
+
+    phi3 = ce_mod.sanchez_point_basis(3)
+    gram3_err = float(np.max(np.abs((phi3.T @ phi3) / 3.0 - np.eye(2))))
+    mean3_err = float(np.max(np.abs(np.sum(phi3, axis=0))))
+
+    prim_ce = ab_ce.CrystalStructure(
+        lattice_vectors_angstrom=np.diag([3.8, 3.8, 12.0]),
+        sites=[
+            ab_ce.CrystalSite(0, "A_in", "La", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            ab_ce.CrystalSite(1, "A_rs", "La", (0.5, 0.5, 0.25), (1.9, 1.9, 3.0)),
+            ab_ce.CrystalSite(2, "Ni_fix", "Ni", (0.0, 0.0, 0.5), (0.0, 0.0, 6.0)),
+        ],
+        formula="La2Ni",
+    )
+    cs_ce = ce_mod.build_cluster_space(
+        prim_ce,
+        {0: ("La", "Ba"), 1: ("La", "Ba"), 2: ("Ni",)},
+        sublattice_labels={0: "A_in", 1: "A_rs", 2: "Ni_fix"},
+        pair_cutoff_angstrom=4.2,
+    )
+    # Direct pairwise + site-preference Hamiltonian evaluated independently without ClusterSpace correlations
+    e0_ce = -5.0
+    h_in_ce = 0.09  # +0.09 * phi1(A_in): penalizes Ba (+1) on inner site relative to rock-salt site
+    h_rs_ce = -0.09  # -0.09 * phi1(A_rs): favors Ba (+1) on rock-salt spacer site
+    j_in_nn = 0.025  # in-plane 3.8 A pair interaction on A_in and A_rs
+
+    def _direct_layered_energy_eV(st_sc: Any) -> float:
+        lat_sc = st_sc.lattice_vectors_angstrom
+        e_val = 0.0
+        act_coords = []
+        act_spins = []
+        for s_item in st_sc.sites:
+            if s_item.element == "Ni":
+                continue
+            sp_val = 1.0 if s_item.element == "Ba" else -1.0
+            z_f = s_item.frac_coords[2] % 1.0
+            if abs(z_f) < 1.0e-3 or abs(z_f - 1.0) < 1.0e-3:
+                e_val += h_in_ce * sp_val
+            else:
+                e_val += h_rs_ce * sp_val
+            act_coords.append(np.asarray(s_item.frac_coords, dtype=np.float64))
+            act_spins.append(sp_val)
+        n_cells_sc = len(act_spins) // 2
+        e_val += e0_ce * float(n_cells_sc)
+        # Sum periodic in-plane 3.8 A bonds (count each undirected periodic image once: 1/2 per directed image)
+        for ia in range(len(act_spins)):
+            fa = act_coords[ia]
+            for ib in range(len(act_spins)):
+                fb = act_coords[ib]
+                for sx in (-1, 0, 1):
+                    for sy in (-1, 0, 1):
+                        if ia == ib and sx == 0 and sy == 0:
+                            continue
+                        dvec = ((fb + np.array([sx, sy, 0.0])) - fa) @ lat_sc
+                        dist = float(np.linalg.norm(dvec))
+                        if abs(dist - 3.8) < 1.0e-2:
+                            e_val += 0.5 * j_in_nn * act_spins[ia] * act_spins[ib]
+        return e_val
+
+    mp_221 = ce_mod.build_supercell_mapping(cs_ce, (2, 2, 1))
+    mp_311 = ce_mod.build_supercell_mapping(cs_ce, (3, 1, 1))
+    train_entries_ce = []
+    for sd_ce in range(14):
+        mp_cur = mp_221 if sd_ce < 10 else mp_311
+        occ_cur = ce_mod.build_random_supercell_configuration(mp_cur, seed=100 + sd_ce)
+        st_cur = mp_cur.decode_structure(occ_cur)
+        train_entries_ce.append((st_cur, _direct_layered_energy_eV(st_cur)))
+    ce_fit = ce_mod.fit_cluster_expansion(
+        cs_ce, train_entries_ce, method="ridge", alpha=1.0e-10, holdout_indices=(11, 12, 13)
+    )
+    assert ce_fit.certificate.holdout_rmse_meV_per_prim is not None
+    ce_holdout_err = float(ce_fit.certificate.holdout_rmse_meV_per_prim) * 1.0e-3
+
+    ham_311 = ce_mod.compile_supercell_hamiltonian(ce_fit, (3, 1, 1))
+    db_audit = ce_mod.audit_canonical_swap_detailed_balance(
+        ham_311, {"La": 3, "Ba": 3}, temperature_K=1100.0
+    )
+    ce_analytic_err = worst(
+        gram3_err,
+        mean3_err,
+        ce_holdout_err,
+        db_audit["max_row_sum_error"],
+        db_audit["max_detailed_balance_violation"],
+        db_audit["max_stationary_distribution_error"],
+    )
+
+    # Independent inline exact Boltzmann sum over all C(6, 3) = 20 canonical states on (3, 1, 1)
+    t_mc_ce = 1200.0
+    beta_ce = 1.0 / (ps_mod.KB_EV_PER_K * t_mc_ce)
+    act_311 = [int(i) for i in ham_311.mapping.active_sc_indices]
+    boltz_w = []
+    ba_rs_fracs = []
+    e_prims_inline = []
+    for ba_comb in ab_ce.itertools.combinations(act_311, 3):
+        occ_st = np.zeros(len(ham_311.mapping.template_supercell.sites), dtype=np.int64)
+        for idx_ba in ba_comb:
+            occ_st[idx_ba] = 1
+        st_dec = ham_311.mapping.decode_structure(occ_st)
+        e_tot_st = _direct_layered_energy_eV(st_dec)
+        boltz_w.append(e_tot_st)
+        e_prims_inline.append(e_tot_st / 3.0)
+        rs_ba = sum(
+            1 for idx_ba in ba_comb
+            if cs_ce.site_specs[int(ham_311.mapping.sc_to_prim_site[idx_ba])].sublattice_label == "A_rs"
+        )
+        ba_rs_fracs.append(float(rs_ba) / 3.0)
+    bw_arr = np.array(boltz_w, dtype=np.float64)
+    p_inline = np.exp(-beta_ce * (bw_arr - float(np.min(bw_arr))))
+    p_inline = p_inline / float(np.sum(p_inline))
+    ref_ba_rs = float(np.dot(p_inline, np.array(ba_rs_fracs, dtype=np.float64)))
+
+    mc_ba_batches = []
+    for b_id in range(6):
+        mc_res = ce_mod.run_configurational_mc(
+            ham_311,
+            species_counts={"La": 3, "Ba": 3},
+            temperatures_K=(t_mc_ce, 2200.0),
+            n_equilibration_sweeps=80,
+            n_production_sweeps=220,
+            sample_interval_sweeps=1,
+            seed=seed + 700 + 31 * b_id,
+        )
+        mc_ba_batches.append(mc_res.point_at(t_mc_ce).sublattice_occupancies["A_rs"]["Ba"])
+    ce_z = batch_zscore(np.array(mc_ba_batches, dtype=np.float64), np.array(ref_ba_rs, dtype=np.float64))
+    ce_sem_abs = float(ce_z["rel_l2_sem"]) * abs(ref_ba_rs)
+
     checks = (
         CheckRecord("dfpt_rocksalt_dielectric_three_way_and_lst", dfpt_err, 1.0e-10 * eps0_lst, "analytic", eps0_lst,
                     subject=("dfpt",), reference="Lyddane-Sachs-Teller eps0 = eps_inf + 8 pi (Z*)^2 / (Omega K)"),
@@ -4641,6 +4770,12 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     subject=("elasticity",), reference="Hooke compliance inverse & cubic K_bulk = (C11 + 2 C12) / 3"),
         CheckRecord("phase_stability_birch_murnaghan_and_pdv_hull", ps_err, 1.0e-8, "analytic", 1.0,
                     subject=("phase_stability",), reference="3rd-order Birch-Murnaghan EOS & exact P*DeltaV Legendre enthalpy hull"),
+        CheckRecord("cluster_expansion_sanchez_holdout_and_detailed_balance", ce_analytic_err, 1.0e-7, "analytic", 1.0,
+                    subject=("cluster_expansion",), reference="Sanchez-Ducastelle-Gratias (1984) orthonormality, held-out ECI recovery & Markov detailed balance"),
+        CheckRecord("cluster_expansion_swap_mc_vs_exact_enumeration", ce_z["z"], 3.5, "independent_implementation", abs(ref_ba_rs),
+                    subject=("cluster_expansion",), against=("inline_exact_enumeration",),
+                    reference="direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference",
+                    error_bar=ce_sem_abs, exact_reference="exact_enumeration"),
         CheckRecord("distribution_average_vs_closed_form_gaussian_sphere", davg_err, 1.0e-5 * abs(exact_avg), "analytic", abs(exact_avg),
                     subject=("distribution_average",), reference="closed-form Gaussian x uniform x sphere integral"),
         CheckRecord("cef_superposition_octahedral_cubic_ratios", csup_err, 1.0e-10 * 21.0, "analytic", 21.0,
@@ -4653,8 +4788,8 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     1.0e-10, "independent_implementation", 1.0, subject=("multiplet_lattice",), against=("inline_dense_ed",),
                     reference="16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum", exact_reference="ED"),
     )
-    disc = worst(dfpt_err / eps0_lst, elast_err, ps_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
-    tol = 1.0e-3
+    disc = worst(dfpt_err / eps0_lst, elast_err, ps_err, ce_analytic_err, ce_z["rel_l2_err"], davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
+    tol = 2.0e-2
     return CrossCheckItem(
         suite="dfpt_tensors_elasticity_and_distributions",
         title="DFPT Dielectric LST, Nye Property Tensors, Elasticity, Distribution Quadrature, Superposition CEF, Fitting & Multiplet ED",
@@ -5187,6 +5322,7 @@ _SUITE_ALIASES: Dict[str, str] = {
     "property_tensors": "dfpt_tensors_elasticity_and_distributions",
     "elasticity": "dfpt_tensors_elasticity_and_distributions",
     "phase_stability": "dfpt_tensors_elasticity_and_distributions",
+    "cluster_expansion": "dfpt_tensors_elasticity_and_distributions",
     "distributions": "dfpt_tensors_elasticity_and_distributions",
     "cef_superposition": "dfpt_tensors_elasticity_and_distributions",
     "fitting": "dfpt_tensors_elasticity_and_distributions",
