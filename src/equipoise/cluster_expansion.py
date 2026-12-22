@@ -47,6 +47,7 @@ configurational Monte Carlo (`MC`) sampling on arbitrary 3D crystal structures (
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import itertools
 import math
@@ -1265,6 +1266,254 @@ class ClusterExpansionModel:
             "multiplicities": [o.multiplicity for o in self.cluster_space.orbits],
             "certificate": self.certificate.to_dict(),
         }
+
+    @classmethod
+    def from_orbit_eci(
+        cls,
+        cluster_space: ClusterSpace,
+        eci_eV: Sequence[float] | Mapping[int | str, float],
+        *,
+        method: str = "direct_eci",
+    ) -> "ClusterExpansionModel":
+        """
+        Constructs a `ClusterExpansionModel` directly from analytical or externally determined
+        Effective Cluster Interactions `J_nu` [eV / cluster instance] without requiring a
+        regression fit.
+
+        `eci_eV` may be either:
+          - a 1D sequence of length `len(cluster_space.orbits)` ordered by `orbit_index`, or
+          - a mapping keyed by `orbit_index` (`int`) or `orbit.label` (`str`), with omitted
+            orbits set to `0.0`.
+        """
+        orbits = cluster_space.orbits
+        n_orb = len(orbits)
+        eci_arr = np.zeros(n_orb, dtype=np.float64)
+
+        if isinstance(eci_eV, Mapping):
+            label_to_idx = {o.label: o.orbit_index for o in orbits}
+            for key, val in eci_eV.items():
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError(f"ECI value for orbit {key!r} must be finite, got {val!r}.")
+                if isinstance(key, (int, np.integer)):
+                    idx = int(key)
+                    if not (0 <= idx < n_orb):
+                        raise ValueError(f"Orbit index {idx} out of range [0, {n_orb}).")
+                else:
+                    skey = str(key)
+                    if skey not in label_to_idx:
+                        raise ValueError(f"Unknown orbit label {skey!r}; available: {sorted(label_to_idx)}.")
+                    idx = label_to_idx[skey]
+                eci_arr[idx] = fval
+        else:
+            raw = np.asarray(eci_eV, dtype=np.float64).reshape(-1)
+            if raw.size != n_orb:
+                raise ValueError(f"eci_eV length {raw.size} does not match len(cluster_space.orbits)={n_orb}.")
+            if not bool(np.all(np.isfinite(raw))):
+                raise ValueError("eci_eV must contain only finite values.")
+            eci_arr[:] = raw
+
+        mults = np.array([float(o.multiplicity) for o in orbits], dtype=np.float64)
+        w_arr = mults * eci_arr
+        n_nonzero = int(np.sum(np.abs(w_arr) > 1.0e-12))
+        cert = ClusterExpansionCertificate(
+            method=str(method),
+            regularization_alpha=0.0,
+            num_total_structures=0,
+            num_train_structures=0,
+            num_holdout_structures=0,
+            num_orbits=n_orb,
+            num_nonzero_orbits=n_nonzero,
+            design_matrix_rank=0,
+            residual_dof=0,
+            condition_number=1.0,
+            unidentified_orbit_indices=(),
+            train_rmse_meV_per_prim=0.0,
+            loocv_rmse_meV_per_prim=0.0,
+            holdout_rmse_meV_per_prim=None,
+        )
+        return cls(
+            cluster_space=cluster_space,
+            eci_eV=eci_arr,
+            multiplicity_weighted_eci_eV=w_arr,
+            certificate=cert,
+            design_matrix=np.zeros((0, n_orb), dtype=np.float64),
+            target_energies_eV_per_prim=np.zeros(0, dtype=np.float64),
+            predicted_energies_eV_per_prim=np.zeros(0, dtype=np.float64),
+            train_indices=(),
+            holdout_indices=(),
+        )
+
+    @classmethod
+    def from_sublattice_defect_energies(
+        cls,
+        cluster_space: ClusterSpace,
+        defect_formation_energies_eV: Mapping[str, float],
+        *,
+        pair_interactions_eV: Optional[Mapping[int | str | Tuple[str, str, float] | Tuple[str, str, float, float], float]] = None,
+        reference_energy_eV_per_prim: float = 0.0,
+        host_species: Optional[str | Mapping[str, str]] = None,
+        defect_species: Optional[str | Mapping[str, str]] = None,
+    ) -> "ClusterExpansionModel":
+        """
+        Analytically constructs a binary point-defect / vacancy lattice-gas `ClusterExpansionModel`
+        from per-sublattice isolated defect formation energies `E_f^{(L)}` [eV / defect] and
+        optional pairwise defect-defect interaction energies `V_nu` [eV / pair] (`V_nu > 0`
+        repulsive, `V_nu < 0` attractive).
+
+        In the binary Sanchez basis (`phi = [-1, +1]` for `[host, defect]`, `Delta phi = +2`):
+            J_nu              = V_nu / (Delta s_{L1} * Delta s_{L2})   (= V_nu / 4 for standard order),
+            J_{1-body(L)}     = (E_f^{(L)} - sum_{nu in pairs} pair_shift(L, nu)) / Delta s_L,
+            J_0               = E_ref_prim - sum_{nu > 0} m_nu * J_nu * Pi_nu^{(pristine)},
+
+        so that:
+          - pristine host energy per primitive cell equals `reference_energy_eV_per_prim`,
+          - creating one isolated defect on sublattice `L` costs exactly `E_f^{(L)}`,
+          - creating two defects connected by pair orbit `nu` costs `E_f^{(L1)} + E_f^{(L2)} + V_nu`.
+        """
+        specs = cluster_space.site_specs
+        basis2 = sanchez_point_basis(2)  # shape (2, 1): [[-1.0], [+1.0]]
+        sl_names = cluster_space.sublattice_names
+        if not sl_names:
+            raise ValueError("cluster_space has no active sublattices.")
+
+        n_sites_per_sl: Dict[str, int] = {}
+        s_host: Dict[str, float] = {}
+        delta_s: Dict[str, float] = {}
+        for sl in sl_names:
+            sl_specs = [sp for sp in specs if sp.is_active and sp.sublattice_label == sl]
+            n_sites_per_sl[sl] = len(sl_specs)
+            allowed = sl_specs[0].allowed_species
+            if len(allowed) != 2:
+                raise ValueError(
+                    f"from_sublattice_defect_energies requires binary active sublattices; "
+                    f"sublattice {sl!r} has {len(allowed)} species {allowed!r}."
+                )
+            if sl not in defect_formation_energies_eV:
+                raise ValueError(
+                    f"Missing defect_formation_energies_eV entry for active sublattice {sl!r}."
+                )
+            ef_val = float(defect_formation_energies_eV[sl])
+            if not math.isfinite(ef_val):
+                raise ValueError(f"Non-finite defect formation energy for sublattice {sl!r}: {ef_val!r}.")
+
+            h_sp = (
+                host_species[sl]
+                if isinstance(host_species, Mapping) and sl in host_species
+                else (host_species if isinstance(host_species, str) else None)
+            )
+            d_sp = (
+                defect_species[sl]
+                if isinstance(defect_species, Mapping) and sl in defect_species
+                else (defect_species if isinstance(defect_species, str) else None)
+            )
+            if h_sp is not None:
+                h_norm = _strip_element_symbol(h_sp)
+                if h_norm not in allowed:
+                    raise ValueError(f"host_species {h_sp!r} not in sublattice {sl!r} species {allowed!r}.")
+                h_code = allowed.index(h_norm)
+                d_code = 1 - h_code
+            elif d_sp is not None:
+                d_norm = _strip_element_symbol(d_sp)
+                if d_norm not in allowed:
+                    raise ValueError(f"defect_species {d_sp!r} not in sublattice {sl!r} species {allowed!r}.")
+                d_code = allowed.index(d_norm)
+                h_code = 1 - d_code
+            else:
+                h_code, d_code = 0, 1
+            if d_sp is not None and allowed[d_code] != _strip_element_symbol(d_sp):
+                raise ValueError(
+                    f"host_species={h_sp!r} and defect_species={d_sp!r} are inconsistent on {sl!r} ({allowed!r})."
+                )
+            s_h = float(basis2[h_code, 0])
+            s_d = float(basis2[d_code, 0])
+            s_host[sl] = s_h
+            delta_s[sl] = s_d - s_h
+
+        orbits = cluster_space.orbits
+        n_orb = len(orbits)
+        eci = np.zeros(n_orb, dtype=np.float64)
+
+        # 1. Assign pair ECIs from physical defect-defect interaction energies V_nu
+        if pair_interactions_eV:
+            label_to_idx = {o.label: o.orbit_index for o in orbits}
+            for key, v_val in pair_interactions_eV.items():
+                v_f = float(v_val)
+                if not math.isfinite(v_f):
+                    raise ValueError(f"Non-finite pair interaction for {key!r}: {v_val!r}.")
+                if isinstance(key, (int, np.integer)):
+                    idx = int(key)
+                    if not (0 <= idx < n_orb) or orbits[idx].order != 2:
+                        raise ValueError(f"Pair orbit index {idx} is invalid or not a 2-body orbit.")
+                elif isinstance(key, str):
+                    if key not in label_to_idx or orbits[label_to_idx[key]].order != 2:
+                        raise ValueError(f"Pair orbit label {key!r} not found among 2-body orbits.")
+                    idx = label_to_idx[key]
+                elif isinstance(key, tuple) and len(key) in (3, 4):
+                    sl_a, sl_b = str(key[0]), str(key[1])
+                    d_target = float(key[2])
+                    d_tol = float(key[3]) if len(key) == 4 else 0.05
+                    target_pair = tuple(sorted((sl_a, sl_b)))
+                    matches = [
+                        o.orbit_index
+                        for o in orbits
+                        if o.order == 2
+                        and tuple(sorted(o.sublattice_labels)) == target_pair
+                        and abs(float(o.max_diameter_angstrom) - d_target) <= d_tol
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError(
+                            f"Pair selector {key!r} matched {len(matches)} pair orbits (expected 1): {matches}."
+                        )
+                    idx = matches[0]
+                else:
+                    raise ValueError(
+                        f"Unsupported pair_interactions_eV key {key!r}; use orbit index, orbit label, "
+                        "or (sublattice_a, sublattice_b, distance_angstrom[, tol_angstrom])."
+                    )
+                orb = orbits[idx]
+                l0, l1 = orb.sublattice_labels[0], orb.sublattice_labels[1]
+                eci[idx] = v_f / (delta_s[l0] * delta_s[l1])
+
+        # 2. Compute exact per-site pair-background shift for every active sublattice
+        pair_shift_per_site: Dict[str, float] = {sl: 0.0 for sl in sl_names}
+        for orb in orbits:
+            if orb.order != 2:
+                continue
+            j_nu = float(eci[orb.orbit_index])
+            if abs(j_nu) <= 1.0e-30:
+                continue
+            for cl in orb.canonical_clusters:
+                u0 = int(cl[0][0])
+                u1 = int(cl[1][0])
+                l0 = specs[u0].sublattice_label
+                l1 = specs[u1].sublattice_label
+                pair_shift_per_site[l0] += (delta_s[l0] * s_host[l1] * j_nu) / float(n_sites_per_sl[l0])
+                pair_shift_per_site[l1] += (delta_s[l1] * s_host[l0] * j_nu) / float(n_sites_per_sl[l1])
+
+        # 3. Solve exact 1-body ECIs for each sublattice
+        for orb in orbits:
+            if orb.order != 1:
+                continue
+            sl = orb.sublattice_labels[0]
+            ef_sl = float(defect_formation_energies_eV[sl])
+            eci[orb.orbit_index] = (ef_sl - pair_shift_per_site[sl]) / delta_s[sl]
+
+        # 4. Solve exact empty-cluster ECI so pristine host has energy reference_energy_eV_per_prim
+        e_pristine_nonempty = 0.0
+        for orb in orbits:
+            if orb.order == 0:
+                continue
+            j_nu = float(eci[orb.orbit_index])
+            if abs(j_nu) <= 1.0e-30:
+                continue
+            prod_host = 1.0
+            for sl_v in orb.sublattice_labels:
+                prod_host *= s_host[sl_v]
+            e_pristine_nonempty += float(orb.multiplicity) * j_nu * prod_host
+        eci[0] = float(reference_energy_eV_per_prim) - e_pristine_nonempty
+
+        return cls.from_orbit_eci(cluster_space, eci, method="analytic_defect_lattice_gas")
 
 
 def _chemical_potential_orbit_basis(
@@ -2892,6 +3141,69 @@ def run_configurational_mc(
                 )
             return cpp_res
 
+    with ExitStack() as _mc_stack:
+        _mc_stack.enter_context(
+            scoped_solver_run(
+                action="run_configurational_mc",
+                family="cluster_expansion",
+                solver="config_pt_mc_python",
+            )
+        )
+        return _run_configurational_mc_python_body(
+            ham=ham,
+            occ0=occ0,
+            temps=temps,
+            ens=ens,
+            allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+            channels=channels,
+            sl_names=sl_names,
+            sl_sites=sl_sites,
+            sl_species=sl_species,
+            site_sl=site_sl,
+            site_allowed=site_allowed,
+            site_elem_to_code=site_elem_to_code,
+            n_equilibration_sweeps=n_equilibration_sweeps,
+            n_production_sweeps=n_production_sweeps,
+            sample_interval_sweeps=sample_interval_sweeps,
+            swap_interval_sweeps=swap_interval_sweeps,
+            enable_parallel_tempering=enable_parallel_tempering,
+            sro_cutoff_angstrom=sro_cutoff_angstrom,
+            n_jackknife_blocks=n_jackknife_blocks,
+            seed=seed,
+            compute_free_energy=compute_free_energy,
+            n_inf_samples=n_inf_samples,
+        )
+
+
+def _run_configurational_mc_python_body(
+    *,
+    ham: CompiledSupercellHamiltonian,
+    occ0: np.ndarray,
+    temps: Tuple[float, ...],
+    ens: str,
+    allow_inter_sublattice_swaps: bool,
+    channels: Sequence[Tuple[str, str, Optional[str]]],
+    sl_names: Tuple[str, ...],
+    sl_sites: Mapping[str, np.ndarray],
+    sl_species: Mapping[str, Tuple[str, ...]],
+    site_sl: Sequence[str],
+    site_allowed: Sequence[Tuple[str, ...]],
+    site_elem_to_code: Sequence[Mapping[str, int]],
+    n_equilibration_sweeps: int,
+    n_production_sweeps: int,
+    sample_interval_sweeps: int,
+    swap_interval_sweeps: int,
+    enable_parallel_tempering: bool,
+    sro_cutoff_angstrom: float,
+    n_jackknife_blocks: int,
+    seed: int,
+    compute_free_energy: bool,
+    n_inf_samples: int,
+) -> ConfigurationalMCResult:
+    mp = ham.mapping
+    act = mp.active_sc_indices
+    n_act = int(act.size)
+    n_cells = mp.num_primitive_cells
     rng = np.random.default_rng(int(seed))
     n_rep = len(temps)
     betas = np.array([1.0 / (KB_EV_PER_K * t) for t in temps], dtype=np.float64)
@@ -3390,3 +3702,230 @@ def audit_canonical_swap_detailed_balance(
         "transition_matrix": w_mat,
         "equilibrium_probabilities": p_eq,
     }
+
+
+# ============================================================================
+# 7. Point-Defect Lattice-Gas CE Factory & Dilute Fermi-Dirac Equilibrium
+# ============================================================================
+
+
+def build_defect_lattice_gas_ce(
+    cluster_space: ClusterSpace,
+    defect_formation_energies_eV: Mapping[str, float],
+    *,
+    pair_interactions_eV: Optional[
+        Mapping[int | str | Tuple[str, str, float] | Tuple[str, str, float, float], float]
+    ] = None,
+    reference_energy_eV_per_prim: float = 0.0,
+    host_species: Optional[str | Mapping[str, str]] = None,
+    defect_species: Optional[str | Mapping[str, str]] = None,
+) -> ClusterExpansionModel:
+    """
+    Convenience wrapper around `ClusterExpansionModel.from_sublattice_defect_energies`
+    building an exact binary point-defect / vacancy lattice-gas `ClusterExpansionModel`.
+    """
+    return ClusterExpansionModel.from_sublattice_defect_energies(
+        cluster_space,
+        defect_formation_energies_eV,
+        pair_interactions_eV=pair_interactions_eV,
+        reference_energy_eV_per_prim=reference_energy_eV_per_prim,
+        host_species=host_species,
+        defect_species=defect_species,
+    )
+
+
+@dataclass(frozen=True)
+class DiluteDefectEquilibriumResult:
+    """Non-interacting multi-sublattice Fermi-Dirac point-defect equilibrium vs. temperature."""
+
+    temperatures_K: Tuple[float, ...]
+    defect_chemical_potentials_eV: Tuple[float, ...]
+    sublattice_names: Tuple[str, ...]
+    sublattice_multiplicities: Dict[str, float]
+    sublattice_formation_energies_eV: Dict[str, float]
+    sublattice_defect_fractions: Dict[str, np.ndarray]  # shape (n_T,)
+    total_defects_per_prim: np.ndarray  # shape (n_T,)
+    configurational_entropy_kB_per_prim: np.ndarray  # shape (n_T,)
+    grand_potential_eV_per_prim: np.ndarray  # shape (n_T,)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "temperatures_K": list(self.temperatures_K),
+            "defect_chemical_potentials_eV": list(self.defect_chemical_potentials_eV),
+            "sublattice_names": list(self.sublattice_names),
+            "sublattice_multiplicities": dict(self.sublattice_multiplicities),
+            "sublattice_formation_energies_eV": dict(self.sublattice_formation_energies_eV),
+            "sublattice_defect_fractions": {
+                k: v.tolist() for k, v in self.sublattice_defect_fractions.items()
+            },
+            "total_defects_per_prim": self.total_defects_per_prim.tolist(),
+            "configurational_entropy_kB_per_prim": self.configurational_entropy_kB_per_prim.tolist(),
+            "grand_potential_eV_per_prim": self.grand_potential_eV_per_prim.tolist(),
+        }
+
+
+def _extract_isolated_defect_energies_from_ce(
+    model: ClusterExpansionModel,
+    *,
+    host_species: Optional[str | Mapping[str, str]] = None,
+    defect_species: Optional[str | Mapping[str, str]] = None,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Invert the binary Sanchez ECI representation to recover exact isolated single-defect
+    formation energies `E_f^{(L)}` and site multiplicities `M_L` per primitive cell.
+    """
+    cs = model.cluster_space
+    specs = cs.site_specs
+    basis2 = sanchez_point_basis(2)
+    sl_names = cs.sublattice_names
+    mults: Dict[str, float] = {}
+    s_host: Dict[str, float] = {}
+    delta_s: Dict[str, float] = {}
+    for sl in sl_names:
+        sl_specs = [sp for sp in specs if sp.is_active and sp.sublattice_label == sl]
+        mults[sl] = float(len(sl_specs))
+        allowed = sl_specs[0].allowed_species
+        if len(allowed) != 2:
+            raise ValueError(
+                f"Dilute defect equilibrium extraction requires binary sublattices; {sl!r} has {allowed!r}."
+            )
+        h_sp = (
+            host_species[sl]
+            if isinstance(host_species, Mapping) and sl in host_species
+            else (host_species if isinstance(host_species, str) else None)
+        )
+        d_sp = (
+            defect_species[sl]
+            if isinstance(defect_species, Mapping) and sl in defect_species
+            else (defect_species if isinstance(defect_species, str) else None)
+        )
+        if h_sp is not None:
+            h_code = allowed.index(_strip_element_symbol(h_sp))
+            d_code = 1 - h_code
+        elif d_sp is not None:
+            d_code = allowed.index(_strip_element_symbol(d_sp))
+            h_code = 1 - d_code
+        else:
+            h_code, d_code = 0, 1
+        s_host[sl] = float(basis2[h_code, 0])
+        delta_s[sl] = float(basis2[d_code, 0]) - s_host[sl]
+
+    ef: Dict[str, float] = {sl: 0.0 for sl in sl_names}
+    for orb in cs.orbits:
+        j_nu = float(model.eci_eV[orb.orbit_index])
+        if abs(j_nu) <= 1.0e-30:
+            continue
+        if orb.order == 1:
+            sl = orb.sublattice_labels[0]
+            ef[sl] += j_nu * delta_s[sl]
+        elif orb.order == 2:
+            for cl in orb.canonical_clusters:
+                l0 = specs[int(cl[0][0])].sublattice_label
+                l1 = specs[int(cl[1][0])].sublattice_label
+                ef[l0] += (delta_s[l0] * s_host[l1] * j_nu) / mults[l0]
+                ef[l1] += (delta_s[l1] * s_host[l0] * j_nu) / mults[l1]
+    return ef, mults
+
+
+def evaluate_dilute_defect_equilibrium(
+    model_or_energies: ClusterExpansionModel | Mapping[str, float],
+    temperatures_K: Sequence[float],
+    *,
+    defect_chemical_potential_eV: float | Sequence[float] = 0.0,
+    sublattice_multiplicities: Optional[Mapping[str, float]] = None,
+    host_species: Optional[str | Mapping[str, str]] = None,
+    defect_species: Optional[str | Mapping[str, str]] = None,
+) -> DiluteDefectEquilibriumResult:
+    """
+    Evaluate exact non-interacting multi-sublattice Fermi-Dirac point-defect equilibrium:
+
+        f_L(T)            = 1 / (1 + exp((E_f^{(L)} - mu_def(T)) / (k_B T))),
+        delta(T)          = sum_L M_L * f_L(T),
+        S_conf(T) / k_B   = -sum_L M_L * [f_L ln f_L + (1 - f_L) ln(1 - f_L)],
+        Omega_dilute(T)   = -k_B T * sum_L M_L * ln(1 + exp(-(E_f^{(L)} - mu_def(T)) / (k_B T))).
+
+    Note on sign convention: `defect_chemical_potential_eV` equals `mu_defect - mu_host`
+    (matching `compile_supercell_hamiltonian(..., chemical_potentials_eV=...)`). For a
+    vacancy `V_X` in equilibrium with an open `X` gas reservoir at chemical potential
+    shift `Delta mu_X(T, p)`, pass `defect_chemical_potential_eV = -Delta mu_X(T, p)` so
+    `Delta Omega_L = E_f^{(L)} + Delta mu_X(T, p)`.
+    """
+    temps = tuple(float(t) for t in temperatures_K)
+    if not temps or any((not math.isfinite(t)) or t <= 0.0 for t in temps):
+        raise ValueError(f"temperatures_K must be non-empty positive finite values, got {temperatures_K!r}.")
+    n_t = len(temps)
+
+    if isinstance(defect_chemical_potential_eV, (int, float, np.floating)):
+        mu_seq = tuple(float(defect_chemical_potential_eV) for _ in range(n_t))
+    else:
+        mu_seq = tuple(float(x) for x in defect_chemical_potential_eV)
+        if len(mu_seq) != n_t:
+            raise ValueError(
+                f"defect_chemical_potential_eV length {len(mu_seq)} must match len(temperatures_K)={n_t}."
+            )
+    if any(not math.isfinite(m) for m in mu_seq):
+        raise ValueError("defect_chemical_potential_eV must contain only finite values.")
+
+    if isinstance(model_or_energies, ClusterExpansionModel):
+        ef_map, inferred_mults = _extract_isolated_defect_energies_from_ce(
+            model_or_energies,
+            host_species=host_species,
+            defect_species=defect_species,
+        )
+        sl_names = tuple(model_or_energies.cluster_space.sublattice_names)
+        if sublattice_multiplicities is not None:
+            mults = {sl: float(sublattice_multiplicities[sl]) for sl in sl_names}
+        else:
+            mults = inferred_mults
+    else:
+        ef_map = {str(k): float(v) for k, v in model_or_energies.items()}
+        if not ef_map:
+            raise ValueError("model_or_energies mapping must be non-empty.")
+        sl_names = tuple(ef_map.keys())
+        if sublattice_multiplicities is not None:
+            mults = {sl: float(sublattice_multiplicities[sl]) for sl in sl_names}
+        else:
+            mults = {sl: 1.0 for sl in sl_names}
+
+    for sl in sl_names:
+        if not math.isfinite(ef_map[sl]):
+            raise ValueError(f"Non-finite formation energy for sublattice {sl!r}: {ef_map[sl]!r}.")
+        if not math.isfinite(mults[sl]) or mults[sl] <= 0.0:
+            raise ValueError(f"sublattice_multiplicities[{sl!r}] must be positive finite, got {mults[sl]!r}.")
+
+    fracs: Dict[str, np.ndarray] = {sl: np.zeros(n_t, dtype=np.float64) for sl in sl_names}
+    tot_def = np.zeros(n_t, dtype=np.float64)
+    s_conf = np.zeros(n_t, dtype=np.float64)
+    omega_arr = np.zeros(n_t, dtype=np.float64)
+
+    for idx, (t_k, mu_d) in enumerate(zip(temps, mu_seq)):
+        kbt = KB_EV_PER_K * t_k
+        for sl in sl_names:
+            m_l = mults[sl]
+            d_omega = ef_map[sl] - mu_d
+            x = d_omega / kbt
+            if x >= 0.0:
+                ex = math.exp(-x) if x < 700.0 else 0.0
+                f_l = ex / (1.0 + ex)
+                log_z = math.log1p(ex)
+            else:
+                ex = math.exp(x) if x > -700.0 else 0.0
+                f_l = 1.0 / (1.0 + ex)
+                log_z = -x + math.log1p(ex)
+            fracs[sl][idx] = f_l
+            tot_def[idx] += m_l * f_l
+            if 1.0e-300 < f_l < 1.0 - 1.0e-16:
+                s_conf[idx] += -m_l * (f_l * math.log(f_l) + (1.0 - f_l) * math.log1p(-f_l))
+            omega_arr[idx] += -kbt * m_l * log_z
+
+    return DiluteDefectEquilibriumResult(
+        temperatures_K=temps,
+        defect_chemical_potentials_eV=mu_seq,
+        sublattice_names=sl_names,
+        sublattice_multiplicities=mults,
+        sublattice_formation_energies_eV=ef_map,
+        sublattice_defect_fractions=fracs,
+        total_defects_per_prim=tot_def,
+        configurational_entropy_kB_per_prim=s_conf,
+        grand_potential_eV_per_prim=omega_arr,
+    )

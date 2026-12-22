@@ -7833,3 +7833,478 @@ def parse_qe_atomic_proj_wannier(
         "max_imag_hr_eV": float(max_imag_hr),
         "band_selection": str(band_selection),
     }
+
+
+@dataclass(frozen=True)
+class WannierBondShellSummary:
+    """Distance- and sublattice-grouped summary of real-space Wannier hoppings `H_{mn}(R)/d_R`."""
+
+    sublattice_pair: Tuple[str, str]
+    orbital_pair: Tuple[str, str]
+    mean_distance_angstrom: float
+    min_distance_angstrom: float
+    max_distance_angstrom: float
+    count: int
+    mean_hr_meV: complex
+    mean_real_hr_meV: float
+    std_real_hr_meV: float
+    max_abs_imag_meV: float
+    max_abs_hr_meV: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sublattice_pair": list(self.sublattice_pair),
+            "orbital_pair": list(self.orbital_pair),
+            "mean_distance_angstrom": float(self.mean_distance_angstrom),
+            "min_distance_angstrom": float(self.min_distance_angstrom),
+            "max_distance_angstrom": float(self.max_distance_angstrom),
+            "count": int(self.count),
+            "mean_real_hr_meV": float(self.mean_real_hr_meV),
+            "mean_imag_hr_meV": float(self.mean_hr_meV.imag),
+            "std_real_hr_meV": float(self.std_real_hr_meV),
+            "max_abs_imag_meV": float(self.max_abs_imag_meV),
+            "max_abs_hr_meV": float(self.max_abs_hr_meV),
+        }
+
+
+@dataclass(frozen=True)
+class WannierSublatticeShellReport:
+    """Per-sublattice onsite crystal-field statistics and radial hopping shell summary."""
+
+    sublattice_names: Tuple[str, ...]
+    sublattice_site_indices: Dict[str, Tuple[int, ...]]
+    sublattice_orbital_labels: Dict[str, Tuple[str, ...]]
+    sublattice_onsite_mean_meV: Dict[str, np.ndarray]
+    sublattice_onsite_std_meV: Dict[str, np.ndarray]
+    sublattice_crystal_field_meV: Dict[str, Dict[str, float]]
+    bond_shells: Tuple[WannierBondShellSummary, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sublattice_names": list(self.sublattice_names),
+            "sublattice_site_indices": {k: list(v) for k, v in self.sublattice_site_indices.items()},
+            "sublattice_orbital_labels": {k: list(v) for k, v in self.sublattice_orbital_labels.items()},
+            "sublattice_onsite_mean_real_meV": {
+                k: np.real(v).tolist() for k, v in self.sublattice_onsite_mean_meV.items()
+            },
+            "sublattice_onsite_std_real_meV": {
+                k: v.tolist() for k, v in self.sublattice_onsite_std_meV.items()
+            },
+            "sublattice_crystal_field_meV": {
+                k: dict(v) for k, v in self.sublattice_crystal_field_meV.items()
+            },
+            "bond_shells": [b.to_dict() for b in self.bond_shells],
+        }
+
+
+def summarize_wannier_shells_and_sublattices(
+    wtb: WannierTightBinding,
+    structure: CrystalStructure,
+    *,
+    site_sublattices: Sequence[str] | Mapping[int, str] | None = None,
+    local_orbital_labels: Sequence[str] | None = None,
+    distance_tol_angstrom: float = 0.15,
+    max_distance_angstrom: float = 8.0,
+    min_abs_hr_meV: float = 1.0e-3,
+    shift_fermi: bool = True,
+) -> WannierSublatticeShellReport:
+    """
+    Group a `WannierTightBinding` Hamiltonian by site sublattice and radial bond shell,
+    reporting per-sublattice mean/std onsite blocks (`H_{ii}(0) - E_F I`) and shell-averaged
+    inter-site hoppings `H_{mn}(R) / ndegen(R)` [meV] (recall Hubbard `t = -H / ndegen`).
+    """
+    n_sites = len(structure.sites)
+    if local_orbital_labels is not None:
+        if len(local_orbital_labels) != wtb.num_wann:
+            raise ValueError(
+                f"local_orbital_labels length {len(local_orbital_labels)} != wtb.num_wann {wtb.num_wann}."
+            )
+        orb_loc_labels = [str(x) for x in local_orbital_labels]
+    else:
+        orb_loc_labels = [str(x) for x in wtb.orbital_labels]
+
+    def _site_sl(site_idx: int) -> str:
+        if site_sublattices is None:
+            return str(structure.sites[site_idx].label)
+        if isinstance(site_sublattices, Mapping):
+            return str(site_sublattices.get(site_idx, structure.sites[site_idx].label))
+        return str(site_sublattices[site_idx])
+
+    active_sites = sorted({int(s) for s in wtb.orbital_site_indices})
+    for s in active_sites:
+        if not (0 <= s < n_sites):
+            raise ValueError(f"Wannier orbital_site_indices contains out-of-range site {s} (n_sites={n_sites}).")
+
+    sl_to_sites: Dict[str, List[int]] = {}
+    for s in active_sites:
+        sl_to_sites.setdefault(_site_sl(s), []).append(s)
+    sl_names = tuple(sorted(sl_to_sites.keys()))
+
+    sl_orb_labels: Dict[str, Tuple[str, ...]] = {}
+    sl_onsite_mean: Dict[str, np.ndarray] = {}
+    sl_onsite_std: Dict[str, np.ndarray] = {}
+    sl_cf: Dict[str, Dict[str, float]] = {}
+
+    for sl in sl_names:
+        sites_sl = sl_to_sites[sl]
+        blocks: List[np.ndarray] = []
+        ref_labels: Tuple[str, ...] | None = None
+        for s in sites_sl:
+            orbs_s = wtb.orbitals_on_site(s)
+            lbls_s = tuple(orb_loc_labels[m] for m in orbs_s)
+            if ref_labels is None:
+                ref_labels = lbls_s
+            elif len(lbls_s) != len(ref_labels):
+                raise ValueError(
+                    f"Inconsistent orbital count on sublattice {sl!r}: site {s} has {len(lbls_s)} vs {len(ref_labels)}."
+                )
+            blocks.append(wtb.onsite_block_meV(s, shift_fermi=shift_fermi))
+        arr = np.stack(blocks, axis=0)  # (n_sl_sites, n_loc, n_loc)
+        mean_blk = np.mean(arr, axis=0)
+        std_blk = np.std(np.real(arr), axis=0)
+        sl_orb_labels[sl] = ref_labels if ref_labels is not None else ()
+        sl_onsite_mean[sl] = mean_blk
+        sl_onsite_std[sl] = std_blk
+        sl_cf[sl] = {
+            sl_orb_labels[sl][k]: float(np.real(mean_blk[k, k]))
+            for k in range(len(sl_orb_labels[sl]))
+        }
+
+    lat = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+    fracs = np.array([s.frac_coords for s in structure.sites], dtype=np.float64)
+    site_of_orb = [int(s) for s in wtb.orbital_site_indices]
+    sl_of_orb = [_site_sl(s) for s in site_of_orb]
+
+    # Collect non-onsite bonds grouped by (sl_i, sl_j, orb_i, orb_j)
+    raw_bonds: Dict[Tuple[str, str, str, str], List[Tuple[float, complex]]] = {}
+    n_r = wtb.r_vectors.shape[0]
+    d_max = float(max_distance_angstrom)
+    min_abs = float(min_abs_hr_meV)
+    d_tol = max(1.0e-6, float(distance_tol_angstrom))
+
+    for ir in range(n_r):
+        rv = wtb.r_vectors[ir].astype(np.float64)
+        inv_deg = 1.0 / float(wtb.ndegen[ir])
+        h_blk = wtb.h_r_meV[ir] * inv_deg
+        is_r0 = bool(int(wtb.r_vectors[ir, 0]) == 0 and int(wtb.r_vectors[ir, 1]) == 0 and int(wtb.r_vectors[ir, 2]) == 0)
+        for m in range(wtb.num_wann):
+            sm = site_of_orb[m]
+            for n in range(wtb.num_wann):
+                sn = site_of_orb[n]
+                if is_r0 and sm == sn:
+                    continue
+                val = complex(h_blk[m, n])
+                if abs(val) < min_abs:
+                    continue
+                d_vec = (fracs[sn] + rv - fracs[sm]) @ lat
+                dist = float(np.linalg.norm(d_vec))
+                if dist <= 1.0e-9 or dist > d_max:
+                    continue
+                key = (sl_of_orb[m], sl_of_orb[n], orb_loc_labels[m], orb_loc_labels[n])
+                raw_bonds.setdefault(key, []).append((dist, val))
+
+    shells: List[WannierBondShellSummary] = []
+    for (sl_i, sl_j, oi, oj), items in raw_bonds.items():
+        items.sort(key=lambda x: x[0])
+        clusters: List[List[Tuple[float, complex]]] = []
+        for dist, val in items:
+            if not clusters or (dist - clusters[-1][0][0]) > d_tol:
+                clusters.append([(dist, val)])
+            else:
+                clusters[-1].append((dist, val))
+        for cl in clusters:
+            dists = np.array([x[0] for x in cl], dtype=np.float64)
+            vals = np.array([x[1] for x in cl], dtype=np.complex128)
+            mean_val = complex(np.mean(vals))
+            shells.append(
+                WannierBondShellSummary(
+                    sublattice_pair=(sl_i, sl_j),
+                    orbital_pair=(oi, oj),
+                    mean_distance_angstrom=float(np.mean(dists)),
+                    min_distance_angstrom=float(np.min(dists)),
+                    max_distance_angstrom=float(np.max(dists)),
+                    count=int(len(cl)),
+                    mean_hr_meV=mean_val,
+                    mean_real_hr_meV=float(mean_val.real),
+                    std_real_hr_meV=float(np.std(np.real(vals))),
+                    max_abs_imag_meV=float(np.max(np.abs(np.imag(vals)))),
+                    max_abs_hr_meV=float(np.max(np.abs(vals))),
+                )
+            )
+
+    shells.sort(key=lambda b: (round(b.mean_distance_angstrom, 4), b.sublattice_pair, b.orbital_pair))
+    return WannierSublatticeShellReport(
+        sublattice_names=sl_names,
+        sublattice_site_indices={sl: tuple(sl_to_sites[sl]) for sl in sl_names},
+        sublattice_orbital_labels=sl_orb_labels,
+        sublattice_onsite_mean_meV=sl_onsite_mean,
+        sublattice_onsite_std_meV=sl_onsite_std,
+        sublattice_crystal_field_meV=sl_cf,
+        bond_shells=tuple(shells),
+    )
+
+
+@dataclass(frozen=True)
+class SupercellWannierUnfoldResult:
+    """Spatial-average unfolded primitive-cell `WannierTightBinding` from a supercell model."""
+
+    primitive_wtb: WannierTightBinding
+    supercell_dims: Tuple[int, int, int]
+    num_primitive_cells: int
+    sc_to_prim_orbital: Tuple[int, ...]
+    sc_to_prim_cell_offset: Tuple[Tuple[int, int, int], ...]
+    max_mapping_displacement_angstrom: float
+    max_spatial_std_meV: float
+    max_hermiticity_error_meV: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "supercell_dims": list(self.supercell_dims),
+            "num_primitive_cells": int(self.num_primitive_cells),
+            "sc_to_prim_orbital": list(self.sc_to_prim_orbital),
+            "max_mapping_displacement_angstrom": float(self.max_mapping_displacement_angstrom),
+            "max_spatial_std_meV": float(self.max_spatial_std_meV),
+            "max_hermiticity_error_meV": float(self.max_hermiticity_error_meV),
+            "primitive_num_wann": int(self.primitive_wtb.num_wann),
+            "primitive_num_r_vectors": int(self.primitive_wtb.r_vectors.shape[0]),
+        }
+
+
+def unfold_supercell_wannier_spatial_average(
+    sc_wtb: WannierTightBinding,
+    sc_structure: CrystalStructure,
+    prim_structure: CrystalStructure,
+    *,
+    supercell_dims: Tuple[int, int, int] | None = None,
+    sc_to_prim_orbital: Sequence[int] | None = None,
+    max_site_disp_angstrom: float = 0.65,
+    symmetrize_hermitian: bool = True,
+    hr_cutoff_meV: float = 1.0e-6,
+) -> SupercellWannierUnfoldResult:
+    """
+    Unfold a real-space supercell `WannierTightBinding` onto its primitive cell by exact
+    unwrapped cell-offset mapping and spatial averaging across all `N_cells = Lx * Ly * Lz`
+    primitive-cell copies:
+
+        R_prim = R_sc * (Lx, Ly, Lz) + r_unwrapped(v_sc) - r_unwrapped(u_sc),
+
+    where `r_unwrapped(u_sc) = round(f_sc(u_sc) * (Lx, Ly, Lz) - f_prim(u_prim))` eliminates
+    all periodic minimum-image ambiguity for both intra-supercell and cross-boundary bonds.
+    """
+    lat_sc = np.asarray(sc_structure.lattice_vectors_angstrom, dtype=np.float64)
+    lat_prim = np.asarray(prim_structure.lattice_vectors_angstrom, dtype=np.float64)
+
+    if supercell_dims is None:
+        m_mat = lat_sc @ np.linalg.inv(lat_prim)
+        m_int = np.rint(m_mat).astype(np.int64)
+        if float(np.max(np.abs(m_mat - m_int))) > 0.15:
+            raise ValueError(
+                f"Supercell lattice is not an integer multiple of primitive lattice:\n{m_mat}"
+            )
+        off_diag = m_int - np.diag(np.diag(m_int))
+        if int(np.max(np.abs(off_diag))) != 0 or any(int(m_int[k, k]) <= 0 for k in range(3)):
+            raise ValueError(
+                f"Only positive diagonal supercell_dims (Lx, Ly, Lz) are supported; got matrix:\n{m_int}"
+            )
+        dims = (int(m_int[0, 0]), int(m_int[1, 1]), int(m_int[2, 2]))
+    else:
+        dims = (int(supercell_dims[0]), int(supercell_dims[1]), int(supercell_dims[2]))
+        if any(d <= 0 for d in dims):
+            raise ValueError(f"supercell_dims must be positive integers, got {supercell_dims!r}.")
+
+    dims_arr = np.array(dims, dtype=np.float64)
+    dims_int = np.array(dims, dtype=np.int64)
+    n_cells = int(dims[0] * dims[1] * dims[2])
+
+    prim_fracs = np.array([s.frac_coords for s in prim_structure.sites], dtype=np.float64)
+    sc_fracs = np.array([s.frac_coords for s in sc_structure.sites], dtype=np.float64)
+
+    active_sc_sites = sorted({int(s) for s in sc_wtb.orbital_site_indices})
+    sc_site_to_prim_site: Dict[int, int] = {}
+    sc_site_to_r_unwrapped: Dict[int, Tuple[int, int, int]] = {}
+    max_disp = 0.0
+
+    for u_sc in active_sc_sites:
+        p_sc = sc_fracs[u_sc] * dims_arr
+        best_p = -1
+        best_disp = math.inf
+        best_r = (0, 0, 0)
+        for p_idx in range(len(prim_structure.sites)):
+            diff = p_sc - prim_fracs[p_idx]
+            r_int = np.rint(diff).astype(np.int64)
+            d_frac = diff - r_int
+            d_cart = float(np.linalg.norm(d_frac @ lat_prim))
+            if d_cart < best_disp:
+                best_disp = d_cart
+                best_p = p_idx
+                best_r = (int(r_int[0]), int(r_int[1]), int(r_int[2]))
+        if best_p < 0 or best_disp > float(max_site_disp_angstrom):
+            raise ValueError(
+                f"Supercell site {u_sc} ({sc_structure.sites[u_sc].label}) could not be mapped to "
+                f"primitive cell within {max_site_disp_angstrom} A (closest={best_disp:.4f} A)."
+            )
+        sc_site_to_prim_site[u_sc] = best_p
+        sc_site_to_r_unwrapped[u_sc] = best_r
+        max_disp = max(max_disp, best_disp)
+
+    # Map each supercell Wannier orbital to its primitive Wannier orbital index
+    if sc_to_prim_orbital is not None:
+        if len(sc_to_prim_orbital) != sc_wtb.num_wann:
+            raise ValueError(
+                f"sc_to_prim_orbital length {len(sc_to_prim_orbital)} != sc_wtb.num_wann {sc_wtb.num_wann}."
+            )
+        orb_map = tuple(int(x) for x in sc_to_prim_orbital)
+        n_prim_wann = int(max(orb_map)) + 1
+        prim_orb_site_indices = [-1] * n_prim_wann
+        prim_orb_labels = [""] * n_prim_wann
+        for m_sc, a_p in enumerate(orb_map):
+            ps = sc_site_to_prim_site[int(sc_wtb.orbital_site_indices[m_sc])]
+            if prim_orb_site_indices[a_p] < 0:
+                prim_orb_site_indices[a_p] = ps
+                prim_orb_labels[a_p] = str(sc_wtb.orbital_labels[m_sc])
+            elif prim_orb_site_indices[a_p] != ps:
+                raise ValueError(
+                    f"sc_to_prim_orbital maps supercell orbital {m_sc} to primitive orbital {a_p} "
+                    f"on inconsistent primitive site {ps} vs {prim_orb_site_indices[a_p]}."
+                )
+    else:
+        active_prim_sites = sorted(set(sc_site_to_prim_site.values()))
+        prim_site_orb_count: Dict[int, int] = {}
+        prim_site_orb_labels: Dict[int, List[str]] = {}
+        for u_sc in active_sc_sites:
+            ps = sc_site_to_prim_site[u_sc]
+            orbs_u = sc_wtb.orbitals_on_site(u_sc)
+            if ps not in prim_site_orb_count:
+                prim_site_orb_count[ps] = len(orbs_u)
+                prim_site_orb_labels[ps] = [str(sc_wtb.orbital_labels[m]) for m in orbs_u]
+            elif prim_site_orb_count[ps] != len(orbs_u):
+                raise ValueError(
+                    f"Supercell site {u_sc} has {len(orbs_u)} orbitals, expected {prim_site_orb_count[ps]} "
+                    f"for primitive site {ps}."
+                )
+        prim_site_offset: Dict[int, int] = {}
+        prim_orb_site_indices = []
+        prim_orb_labels = []
+        cursor = 0
+        for ps in active_prim_sites:
+            prim_site_offset[ps] = cursor
+            for loc_k in range(prim_site_orb_count[ps]):
+                prim_orb_site_indices.append(ps)
+                prim_orb_labels.append(prim_site_orb_labels[ps][loc_k])
+            cursor += prim_site_orb_count[ps]
+        n_prim_wann = cursor
+
+        orb_map_list = [-1] * sc_wtb.num_wann
+        for u_sc in active_sc_sites:
+            ps = sc_site_to_prim_site[u_sc]
+            base = prim_site_offset[ps]
+            for loc_k, m_sc in enumerate(sc_wtb.orbitals_on_site(u_sc)):
+                orb_map_list[m_sc] = base + loc_k
+        orb_map = tuple(orb_map_list)
+
+    # Assign each copy of primitive orbital a_p a dense copy index 0..n_copies[a_p]-1
+    prim_orb_copies: Dict[int, List[int]] = {}
+    for m_sc, a_p in enumerate(orb_map):
+        prim_orb_copies.setdefault(a_p, []).append(m_sc)
+    sc_orb_copy_idx: Dict[int, int] = {}
+    for a_p, m_list in prim_orb_copies.items():
+        if len(m_list) != n_cells:
+            raise ValueError(
+                f"Primitive orbital {a_p} has {len(m_list)} supercell copies; expected n_cells={n_cells}."
+            )
+        for c_idx, m_sc in enumerate(m_list):
+            sc_orb_copy_idx[m_sc] = c_idx
+
+    sc_orb_r_offset = tuple(
+        sc_site_to_r_unwrapped[int(sc_wtb.orbital_site_indices[m_sc])]
+        for m_sc in range(sc_wtb.num_wann)
+    )
+
+    # Accumulate per-copy unfolded values H^{(c)}_{ab}(R_prim)
+    per_copy: Dict[Tuple[int, int, int], np.ndarray] = {}
+    n_r_sc = sc_wtb.r_vectors.shape[0]
+    for ir in range(n_r_sc):
+        r_sc = sc_wtb.r_vectors[ir]
+        r_sc_scaled = r_sc * dims_int
+        inv_deg = 1.0 / float(sc_wtb.ndegen[ir])
+        h_blk = sc_wtb.h_r_meV[ir] * inv_deg
+        for m_sc in range(sc_wtb.num_wann):
+            a_p = orb_map[m_sc]
+            c_idx = sc_orb_copy_idx[m_sc]
+            ru = sc_orb_r_offset[m_sc]
+            for n_sc in range(sc_wtb.num_wann):
+                val = complex(h_blk[m_sc, n_sc])
+                if abs(val) <= 1.0e-15:
+                    continue
+                b_p = orb_map[n_sc]
+                rv = sc_orb_r_offset[n_sc]
+                r_prim = (
+                    int(r_sc_scaled[0] + rv[0] - ru[0]),
+                    int(r_sc_scaled[1] + rv[1] - ru[1]),
+                    int(r_sc_scaled[2] + rv[2] - ru[2]),
+                )
+                buf = per_copy.get(r_prim)
+                if buf is None:
+                    buf = np.zeros((n_cells, n_prim_wann, n_prim_wann), dtype=np.complex128)
+                    per_copy[r_prim] = buf
+                buf[c_idx, a_p, b_p] += val
+
+    # Spatial average and spatial std across all n_cells copies
+    mean_blocks: Dict[Tuple[int, int, int], np.ndarray] = {}
+    max_std = 0.0
+    cutoff = float(hr_cutoff_meV)
+    for r_prim, buf in per_copy.items():
+        m_blk = np.mean(buf, axis=0)
+        if r_prim == (0, 0, 0) or float(np.max(np.abs(m_blk))) >= cutoff:
+            mean_blocks[r_prim] = m_blk
+            diff = buf - m_blk[None, :, :]
+            std_val = float(np.sqrt(np.max(np.mean(np.abs(diff) ** 2, axis=0))))
+            if std_val > max_std:
+                max_std = std_val
+
+    if (0, 0, 0) not in mean_blocks:
+        mean_blocks[(0, 0, 0)] = np.zeros((n_prim_wann, n_prim_wann), dtype=np.complex128)
+
+    # Measure Hermiticity error H(R) - H(-R)^dagger before optional symmetrization
+    max_herm_err = 0.0
+    all_r_keys = set(mean_blocks.keys()) | {(-r[0], -r[1], -r[2]) for r in mean_blocks.keys()}
+    for r_p in all_r_keys:
+        neg_r = (-r_p[0], -r_p[1], -r_p[2])
+        h_pos = mean_blocks.get(r_p, np.zeros((n_prim_wann, n_prim_wann), dtype=np.complex128))
+        h_neg = mean_blocks.get(neg_r, np.zeros((n_prim_wann, n_prim_wann), dtype=np.complex128))
+        err = float(np.max(np.abs(h_pos - h_neg.conj().T)))
+        if err > max_herm_err:
+            max_herm_err = err
+
+    if symmetrize_hermitian:
+        sym_blocks: Dict[Tuple[int, int, int], np.ndarray] = {}
+        for r_p in all_r_keys:
+            neg_r = (-r_p[0], -r_p[1], -r_p[2])
+            h_pos = mean_blocks.get(r_p, np.zeros((n_prim_wann, n_prim_wann), dtype=np.complex128))
+            h_neg = mean_blocks.get(neg_r, np.zeros((n_prim_wann, n_prim_wann), dtype=np.complex128))
+            h_sym = 0.5 * (h_pos + h_neg.conj().T)
+            if r_p == (0, 0, 0) or float(np.max(np.abs(h_sym))) >= cutoff:
+                sym_blocks[r_p] = h_sym
+        mean_blocks = sym_blocks
+
+    r_sorted = sorted(mean_blocks.keys())
+    prim_wtb = WannierTightBinding(
+        num_wann=n_prim_wann,
+        r_vectors=np.array(r_sorted, dtype=np.int64),
+        ndegen=np.ones(len(r_sorted), dtype=np.int64),
+        h_r_meV=np.array([mean_blocks[r] for r in r_sorted], dtype=np.complex128),
+        orbital_site_indices=prim_orb_site_indices,
+        orbital_labels=prim_orb_labels,
+        spinor=bool(sc_wtb.spinor),
+        fermi_energy_meV=float(sc_wtb.fermi_energy_meV),
+    )
+    return SupercellWannierUnfoldResult(
+        primitive_wtb=prim_wtb,
+        supercell_dims=dims,
+        num_primitive_cells=n_cells,
+        sc_to_prim_orbital=orb_map,
+        sc_to_prim_cell_offset=sc_orb_r_offset,
+        max_mapping_displacement_angstrom=float(max_disp),
+        max_spatial_std_meV=float(max_std),
+        max_hermiticity_error_meV=float(max_herm_err),
+    )

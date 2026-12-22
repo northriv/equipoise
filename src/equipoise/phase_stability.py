@@ -34,12 +34,84 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from .abinitio import CrystalSite, CrystalStructure
+from .units import EV_TO_J, NA_PER_MOL, R_GAS_J_PER_MOL_K
 
 # Exact SI definition: 1 GPa * 1 A^3 = 1e-21 J / (1.602176634e-19 J/eV)
 EV_PER_GPA_ANGSTROM3: float = 1.0 / 160.2176634
 RY_TO_EV: float = 13.605693122994
 BOHR_TO_ANGSTROM: float = 0.529177210903
 KB_EV_PER_K: float = 8.617333262145e-5
+
+# Standard NIST-JANAF ideal diatomic gas reference data at T0 = 298.15 K, p0 = 1 bar:
+#   species -> (S0 [J/(mol K)], Cp [J/(mol K)], H(298.15 K) - H(0 K) [J/mol])
+_DIATOMIC_GAS_THERMO_REF: Dict[str, Tuple[float, float, float]] = {
+    "O2": (205.152, 29.378, 8683.0),
+    "F2": (202.791, 31.304, 8825.0),
+    "N2": (191.609, 29.124, 8670.0),
+    "Cl2": (223.081, 33.949, 9181.0),
+    "H2": (130.680, 28.836, 8468.0),
+}
+
+
+def ideal_diatomic_gas_delta_mu_eV(
+    temperature_K: float,
+    pressure_bar: float = 1.0,
+    *,
+    species: str = "O2",
+    reference_eV_per_atom: float = 0.0,
+    s0_J_per_mol_K: Optional[float] = None,
+    cp_J_per_mol_K: Optional[float] = None,
+    h_ref_minus_h0_J_per_mol: Optional[float] = None,
+    t_ref_K: float = 298.15,
+    p_ref_bar: float = 1.0,
+) -> float:
+    """
+    Compute the ideal-gas chemical potential shift `Delta mu_X(T, p)` [eV / atom]
+    (or absolute `mu_X(T, p) = reference_eV_per_atom + Delta mu_X(T, p)`) for a
+    homonuclear diatomic gas reservoir `X2` (default `"O2"`, also `"F2"`, `"N2"`,
+    `"Cl2"`, `"H2"`, or custom thermodynamic parameters):
+
+        Delta mu_X(T, p) = (1 / 2) * [H^0(T) - H^0(0) - T * S^0(T, p_ref) + R * T * ln(p / p_ref)]
+
+    with constant-Cp integration from `t_ref_K = 298.15 K`:
+        H^0(T) - H^0(0) = (H^0(T_ref) - H^0(0)) + Cp * (T - T_ref),
+        S^0(T, p_ref)   = S^0(T_ref, p_ref) + Cp * ln(T / T_ref).
+    """
+    t_k = float(temperature_K)
+    p_bar = float(pressure_bar)
+    t0 = float(t_ref_K)
+    p0 = float(p_ref_bar)
+    if not math.isfinite(t_k) or t_k <= 0.0:
+        raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
+    if not math.isfinite(p_bar) or p_bar <= 0.0:
+        raise ValueError(f"pressure_bar must be positive finite, got {pressure_bar!r}.")
+    if not math.isfinite(t0) or t0 <= 0.0:
+        raise ValueError(f"t_ref_K must be positive finite, got {t_ref_K!r}.")
+    if not math.isfinite(p0) or p0 <= 0.0:
+        raise ValueError(f"p_ref_bar must be positive finite, got {p_ref_bar!r}.")
+
+    sp_key = str(species).strip()
+    if s0_J_per_mol_K is None or cp_J_per_mol_K is None or h_ref_minus_h0_J_per_mol is None:
+        if sp_key not in _DIATOMIC_GAS_THERMO_REF:
+            raise ValueError(
+                f"Unknown diatomic gas species {species!r}; choose from "
+                f"{sorted(_DIATOMIC_GAS_THERMO_REF)} or provide s0_J_per_mol_K, "
+                "cp_J_per_mol_K, and h_ref_minus_h0_J_per_mol explicitly."
+            )
+        ref_s0, ref_cp, ref_dh0 = _DIATOMIC_GAS_THERMO_REF[sp_key]
+    else:
+        ref_s0, ref_cp, ref_dh0 = 0.0, 0.0, 0.0
+
+    s0 = float(ref_s0 if s0_J_per_mol_K is None else s0_J_per_mol_K)
+    cp = float(ref_cp if cp_J_per_mol_K is None else cp_J_per_mol_K)
+    dh0 = float(ref_dh0 if h_ref_minus_h0_J_per_mol is None else h_ref_minus_h0_J_per_mol)
+
+    dh_t = dh0 + cp * (t_k - t0)
+    s_t = s0 + cp * math.log(t_k / t0)
+    dg_mol_J = dh_t - t_k * s_t + R_GAS_J_PER_MOL_K * t_k * math.log(p_bar / p0)
+    # 1 eV/molecule = NA_PER_MOL * EV_TO_J [J/mol]; divide by 2 for per-atom chemical potential
+    dmu_atom_eV = 0.5 * dg_mol_J / (NA_PER_MOL * EV_TO_J)
+    return float(float(reference_eV_per_atom) + dmu_atom_eV)
 
 
 def birch_murnaghan_energy_and_pressure(
@@ -558,6 +630,8 @@ class PhaseHullPoint:
     reaction_delta_volume_angstrom3_per_fu: Optional[float]
     pv_contribution_meV_per_atom: Optional[float]
     duality_gap_eV_per_atom: float
+    open_elements: Tuple[str, ...] = ()
+    open_reservoir_delta_atoms_per_fu: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -569,6 +643,8 @@ class ConvexHullStabilityReport:
     points: Tuple[PhaseHullPoint, ...]
     stable_phases: Tuple[str, ...]
     max_duality_gap_eV_per_atom: float
+    open_chemical_potentials_eV: Dict[str, float] = field(default_factory=dict)
+    closed_elements: Tuple[str, ...] = ()
 
     def point_by_name(self, name: str) -> PhaseHullPoint:
         for pt in self.points:
@@ -577,17 +653,59 @@ class ConvexHullStabilityReport:
         raise KeyError(f"Phase {name!r} not found in ConvexHullStabilityReport.")
 
 
+def _merge_chemical_potentials(
+    chemical_potential_shifts_eV: Optional[Mapping[str, float]],
+    open_chemical_potentials_eV: Optional[Mapping[str, float]],
+    *,
+    project_shifted_elements_as_open: bool,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Validate and merge `chemical_potential_shifts_eV` and `open_chemical_potentials_eV`.
+    Returns `(all_mu_eV, open_mu_eV)` where `all_mu_eV` is applied to the Legendre transform
+    `Phi = H - sum_s mu_s N_s` and `open_mu_eV` lists the elements projected out as open reservoirs.
+    """
+    shifts = {str(k).strip(): float(v) for k, v in (chemical_potential_shifts_eV or {}).items()}
+    opens = {str(k).strip(): float(v) for k, v in (open_chemical_potentials_eV or {}).items()}
+    for el, val in shifts.items():
+        if not math.isfinite(val):
+            raise ValueError(f"chemical_potential_shifts_eV[{el!r}] must be finite, got {val!r}.")
+    for el, val in opens.items():
+        if not math.isfinite(val):
+            raise ValueError(f"open_chemical_potentials_eV[{el!r}] must be finite, got {val!r}.")
+    for el in set(shifts) & set(opens):
+        if abs(shifts[el] - opens[el]) > 1.0e-12:
+            raise ValueError(
+                f"Conflicting chemical potentials for open element {el!r}: "
+                f"chemical_potential_shifts_eV={shifts[el]} vs open_chemical_potentials_eV={opens[el]}."
+            )
+    all_mu = dict(shifts)
+    all_mu.update(opens)
+    if project_shifted_elements_as_open:
+        open_mu = dict(all_mu)
+    else:
+        open_mu = dict(opens)
+    return all_mu, open_mu
+
+
 def compute_convex_hull_stability(
     entries: Sequence[PhaseThermodynamicEntry],
     *,
     pressure_GPa: float = 0.0,
     chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    open_chemical_potentials_eV: Optional[Mapping[str, float]] = None,
+    project_shifted_elements_as_open: bool = True,
     stability_tol_meV_per_atom: float = 1.0e-4,
 ) -> ConvexHullStabilityReport:
     """
     Compute the exact N-component lower convex hull, energy above hull, signed inverse hull
     distance (disproportionation depth), stoichiometric decomposition reactions, and P*DeltaV
     contributions for `entries` at `pressure_GPa` using pure-NumPy two-phase simplex.
+
+    When `open_chemical_potentials_eV` is supplied (or `chemical_potential_shifts_eV` with
+    `project_shifted_elements_as_open=True`), computes the Ong-Wang-Kang-Ceder Legendre-
+    transformed grand-potential convex hull `Phi = H(P) - sum_{e in O} mu_e N_e` projected
+    onto the closed-element subspace `C = E \\ O`, and reports the open-reservoir exchange
+    `open_reservoir_delta_atoms_per_fu` (> 0: absorption from reservoir; < 0: release).
     """
     if not entries:
         raise ValueError("entries must be non-empty.")
@@ -596,45 +714,108 @@ def compute_convex_hull_stability(
         raise ValueError("PhaseThermodynamicEntry names must be unique.")
 
     elements = tuple(sorted({el for e in entries for el in e.composition}))
+    all_mu, open_mu = _merge_chemical_potentials(
+        chemical_potential_shifts_eV,
+        open_chemical_potentials_eV,
+        project_shifted_elements_as_open=bool(project_shifted_elements_as_open),
+    )
+    open_els = tuple(sorted(el for el in open_mu if el in elements))
+    open_el_set = set(open_els)
+    closed_els = tuple(el for el in elements if el not in open_el_set)
+
     n_el = len(elements)
     n_ph = len(entries)
     p = float(pressure_GPa)
 
-    X = np.zeros((n_el, n_ph), dtype=np.float64)
+    X_full = np.zeros((n_el, n_ph), dtype=np.float64)
     h_atom = np.zeros(n_ph, dtype=np.float64)
     h_fu = np.zeros(n_ph, dtype=np.float64)
     v_fu: List[Optional[float]] = []
     n_atoms = np.zeros(n_ph, dtype=np.float64)
+    n_closed = np.zeros(n_ph, dtype=np.float64)
 
     for j, ent in enumerate(entries):
-        X[:, j] = ent.atomic_fractions(elements)
-        h_fu[j] = ent.enthalpy_eV_per_fu(p, chemical_potential_shifts_eV)
+        X_full[:, j] = ent.atomic_fractions(elements)
+        h_fu[j] = ent.enthalpy_eV_per_fu(p, all_mu if all_mu else None)
         n_atoms[j] = ent.atoms_per_fu
         h_atom[j] = h_fu[j] / n_atoms[j]
         v_fu.append(ent.volume_at_pressure_angstrom3_per_fu(p))
+        n_closed[j] = float(sum(ent.composition.get(el, 0.0) for el in closed_els))
+
+    is_open_hull = len(open_els) > 0
+    if is_open_hull:
+        closed_pool_idx = [j for j in range(n_ph) if n_closed[j] > 1.0e-14]
+        n_c_el = len(closed_els)
+        X_c = np.zeros((n_c_el, n_ph), dtype=np.float64)
+        phi_c = np.zeros(n_ph, dtype=np.float64)
+        for j in closed_pool_idx:
+            ent = entries[j]
+            for row, el in enumerate(closed_els):
+                X_c[row, j] = float(ent.composition.get(el, 0.0)) / float(n_closed[j])
+            phi_c[j] = float(h_fu[j] / n_closed[j])
+    else:
+        closed_pool_idx = list(range(n_ph))
+        X_c = X_full
+        phi_c = h_atom
 
     points: List[PhaseHullPoint] = []
     max_gap = 0.0
 
     for i, ent in enumerate(entries):
-        xi = X[:, i]
-        # 1. Full-pool LP: exact lower convex hull at composition xi
-        res_full = _solve_nonnegative_lp_simplex(X, xi, h_atom)
+        # Pure open-element phase (contains no closed elements, e.g. O2 reservoir phase)
+        if is_open_hull and n_closed[i] <= 1.0e-14:
+            e_above_eV = max(0.0, float(h_atom[i]))
+            e_above_meV = 1000.0 * e_above_eV
+            is_stable = e_above_meV <= float(stability_tol_meV_per_atom)
+            points.append(
+                PhaseHullPoint(
+                    name=ent.name,
+                    composition=dict(ent.composition),
+                    atoms_per_fu=float(n_atoms[i]),
+                    pressure_GPa=p,
+                    enthalpy_eV_per_fu=float(h_fu[i]),
+                    enthalpy_eV_per_atom=float(h_atom[i]),
+                    volume_angstrom3_per_fu=v_fu[i],
+                    energy_above_hull_eV_per_atom=e_above_eV,
+                    energy_above_hull_meV_per_atom=e_above_meV,
+                    inverse_hull_distance_meV_per_atom=None,
+                    is_stable=is_stable,
+                    is_terminal_vertex=True,
+                    decomposition_weights_atom_frac={},
+                    decomposition_formula_coefficients={},
+                    reaction_delta_volume_angstrom3_per_fu=None,
+                    pv_contribution_meV_per_atom=None,
+                    duality_gap_eV_per_atom=0.0,
+                    open_elements=open_els,
+                    open_reservoir_delta_atoms_per_fu={
+                        el: float(-ent.composition.get(el, 0.0)) for el in open_els
+                    },
+                )
+            )
+            continue
+
+        xi_c = X_c[:, i]
+        norm_to_atom = float(n_closed[i] / n_atoms[i]) if is_open_hull else 1.0
+
+        # 1. Full-pool LP: exact lower convex hull at closed composition xi_c
+        X_pool = X_c[:, closed_pool_idx]
+        c_pool = phi_c[closed_pool_idx]
+        res_full = _solve_nonnegative_lp_simplex(X_pool, xi_c, c_pool)
         if not res_full["feasible"]:
             raise RuntimeError(f"Full-pool LP unexpectedly infeasible for phase {ent.name!r}.")
-        h_hull = float(res_full["objective"])
-        gap_i = float(res_full["duality_gap"])
-        e_above_eV = max(0.0, float(h_atom[i] - h_hull))
+        phi_hull = float(res_full["objective"])
+        gap_i = float(res_full["duality_gap"]) * norm_to_atom
+        e_above_eV = max(0.0, float(phi_c[i] - phi_hull) * norm_to_atom)
         e_above_meV = 1000.0 * e_above_eV
         is_stable = e_above_meV <= float(stability_tol_meV_per_atom)
 
-        # 2. Reduced-pool LP: exclude phase i (and any identical-composition polymorph with h >= h_i)
+        # 2. Reduced-pool LP: exclude phase i (and any identical-full-composition polymorph with phi >= phi_i)
         other_idx: List[int] = []
-        for j in range(n_ph):
+        for j in closed_pool_idx:
             if j == i:
                 continue
-            same_comp = float(np.max(np.abs(X[:, j] - xi))) <= 1.0e-10
-            if same_comp and h_atom[j] >= h_atom[i] - 1.0e-12:
+            same_full_comp = float(np.max(np.abs(X_full[:, j] - X_full[:, i]))) <= 1.0e-10
+            if same_full_comp and phi_c[j] >= phi_c[i] - 1.0e-12:
                 continue
             other_idx.append(j)
 
@@ -644,22 +825,23 @@ def compute_convex_hull_stability(
         decomp_fu: Dict[str, float] = {}
         delta_v_fu: Optional[float] = None
         pv_meV_atom: Optional[float] = None
+        open_delta_fu: Dict[str, float] = {}
 
         if other_idx:
-            res_other = _solve_nonnegative_lp_simplex(X[:, other_idx], xi, h_atom[other_idx])
+            res_other = _solve_nonnegative_lp_simplex(X_c[:, other_idx], xi_c, phi_c[other_idx])
             if res_other["feasible"]:
-                gap_i = max(gap_i, float(res_other["duality_gap"]))
-                h_other = float(res_other["objective"])
-                inv_dist_meV = 1000.0 * float(h_atom[i] - h_other)
+                gap_i = max(gap_i, float(res_other["duality_gap"]) * norm_to_atom)
+                phi_other = float(res_other["objective"])
+                inv_dist_meV = 1000.0 * float(phi_c[i] - phi_other) * norm_to_atom
                 w_other = res_other["weights"]
+                denom_i = float(n_closed[i]) if is_open_hull else float(n_atoms[i])
                 for loc_k, w_val in enumerate(w_other):
                     if float(w_val) > 1.0e-9:
                         orig_j = other_idx[loc_k]
                         p_name = entries[orig_j].name
                         decomp_atom[p_name] = float(w_val)
-                        # Convert atomic-fraction weight to formula-unit coefficient per 1 f.u. of phase i:
-                        # alpha_j = w_j * (N_atoms_i / N_atoms_j)
-                        decomp_fu[p_name] = float(w_val) * float(n_atoms[i] / n_atoms[orig_j])
+                        denom_j = float(n_closed[orig_j]) if is_open_hull else float(n_atoms[orig_j])
+                        decomp_fu[p_name] = float(w_val) * float(denom_i / denom_j)
             else:
                 is_terminal = True
         else:
@@ -670,11 +852,26 @@ def compute_convex_hull_stability(
             w_full = res_full["weights"]
             decomp_atom = {}
             decomp_fu = {}
-            for orig_j, w_val in enumerate(w_full):
+            denom_i = float(n_closed[i]) if is_open_hull else float(n_atoms[i])
+            for loc_k, w_val in enumerate(w_full):
                 if float(w_val) > 1.0e-9:
+                    orig_j = closed_pool_idx[loc_k]
                     p_name = entries[orig_j].name
                     decomp_atom[p_name] = float(w_val)
-                    decomp_fu[p_name] = float(w_val) * float(n_atoms[i] / n_atoms[orig_j])
+                    denom_j = float(n_closed[orig_j]) if is_open_hull else float(n_atoms[orig_j])
+                    decomp_fu[p_name] = float(w_val) * float(denom_i / denom_j)
+
+        # Open-reservoir atom balance per 1 f.u. of phase i:
+        #   phase_i + sum_{e in O} delta_e * e  ->  sum_j alpha_j * phase_j
+        #   delta_e > 0 => absorption (oxidation); delta_e < 0 => release (reduction)
+        if is_open_hull and decomp_fu:
+            name_to_entry = {entries[k].name: entries[k] for k in range(n_ph)}
+            for el in open_els:
+                n_prod_el = sum(
+                    alpha * float(name_to_entry[nm].composition.get(el, 0.0))
+                    for nm, alpha in decomp_fu.items()
+                )
+                open_delta_fu[el] = float(n_prod_el - float(ent.composition.get(el, 0.0)))
 
         # Compute Delta V_rxn = V_i - sum_j alpha_j V_j (negative => pressure stabilizes phase i)
         if decomp_fu and v_fu[i] is not None:
@@ -704,6 +901,8 @@ def compute_convex_hull_stability(
                 reaction_delta_volume_angstrom3_per_fu=delta_v_fu,
                 pv_contribution_meV_per_atom=pv_meV_atom,
                 duality_gap_eV_per_atom=gap_i,
+                open_elements=open_els,
+                open_reservoir_delta_atoms_per_fu=open_delta_fu,
             )
         )
 
@@ -714,6 +913,29 @@ def compute_convex_hull_stability(
         points=tuple(points),
         stable_phases=stable,
         max_duality_gap_eV_per_atom=max_gap,
+        open_chemical_potentials_eV=dict(open_mu),
+        closed_elements=closed_els,
+    )
+
+
+def compute_grand_potential_hull_stability(
+    entries: Sequence[PhaseThermodynamicEntry],
+    open_chemical_potentials_eV: Mapping[str, float],
+    *,
+    pressure_GPa: float = 0.0,
+    stability_tol_meV_per_atom: float = 1.0e-4,
+) -> ConvexHullStabilityReport:
+    """
+    Convenience wrapper for the Ong-Wang-Kang-Ceder open-element grand-potential convex hull
+    at fixed reservoir chemical potentials `open_chemical_potentials_eV`.
+    """
+    if not open_chemical_potentials_eV:
+        raise ValueError("open_chemical_potentials_eV must be non-empty.")
+    return compute_convex_hull_stability(
+        entries,
+        pressure_GPa=pressure_GPa,
+        open_chemical_potentials_eV=open_chemical_potentials_eV,
+        stability_tol_meV_per_atom=stability_tol_meV_per_atom,
     )
 
 
@@ -756,6 +978,7 @@ def scan_convex_hull_pressure(
     pressures_GPa: Sequence[float],
     *,
     chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    open_chemical_potentials_eV: Optional[Mapping[str, float]] = None,
     refine_transitions: bool = True,
 ) -> PressureHullScanResult:
     """
@@ -770,6 +993,7 @@ def scan_convex_hull_pressure(
             entries,
             pressure_GPa=p,
             chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+            open_chemical_potentials_eV=open_chemical_potentials_eV,
         )
         for p in ps
     )
@@ -792,6 +1016,7 @@ def scan_convex_hull_pressure(
                             entries,
                             pressure_GPa=p_mid,
                             chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+                            open_chemical_potentials_eV=open_chemical_potentials_eV,
                         ).point_by_name(nm).inverse_hull_distance_meV_per_atom
                         if f_mid is None or abs(f_mid) < 1.0e-7:
                             p_lo = p_hi = p_mid
@@ -960,11 +1185,15 @@ def balance_reaction_stoichiometry(
     *,
     anchor_phase: Optional[str] = None,
     anchor_coeff: float = 1.0,
+    open_elements: Optional[Sequence[str]] = None,
     tol: float = 1.0e-9,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """
     Solve exact stoichiometric coefficients `(reactants, products)` for a chemical reaction
     from the null space of the signed element-conservation matrix via SVD (zero `scipy`).
+
+    When `open_elements` is provided, those reservoir elements are excluded from conservation
+    so open-system redox reactions can be balanced on the remaining closed elements.
 
     Raises `ValueError` if no non-trivial balance exists, if the reaction space is
     underdetermined (nullity > 1), or if any specified reactant/product requires a
@@ -992,7 +1221,17 @@ def balance_reaction_stoichiometry(
     if anchor not in all_names:
         raise ValueError(f"anchor_phase {anchor!r} must be one of the reaction phases {all_names}.")
 
-    elements = sorted({el for nm in all_names for el in entry_map[nm].composition})
+    open_set = {str(el).strip() for el in (open_elements or ())}
+    elements = sorted(
+        {
+            el
+            for nm in all_names
+            for el in entry_map[nm].composition
+            if el not in open_set
+        }
+    )
+    if not elements:
+        raise ValueError("No closed elements remain to balance reaction stoichiometry.")
     n_el = len(elements)
     n_r = len(r_list)
     n_tot = len(all_names)
@@ -1063,6 +1302,7 @@ class ReactionThermodynamicsReport:
     delta_volume_angstrom3: Optional[float]
     pv_contribution_eV: Optional[float]
     pv_contribution_meV_per_atom: Optional[float]
+    open_reservoir_delta_atoms: Dict[str, float] = field(default_factory=dict)
 
 
 def evaluate_reaction_thermodynamics(
@@ -1072,19 +1312,27 @@ def evaluate_reaction_thermodynamics(
     *,
     pressure_GPa: float = 0.0,
     chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    open_chemical_potentials_eV: Optional[Mapping[str, float]] = None,
     anchor_phase: Optional[str] = None,
     anchor_coeff: float = 1.0,
     atom_balance_tol: float = 1.0e-7,
 ) -> ReactionThermodynamicsReport:
     """
-    Evaluate `Delta H(P)`, `Delta E(P)`, `Delta V(P)`, and `P * Delta V` for a balanced
-    solid-state or high-pressure reaction using `PhaseThermodynamicEntry` objects.
+    Evaluate `Delta H(P)` (or grand potential `Delta Phi(P, mu)` when open reservoirs are set),
+    `Delta E(P)`, `Delta V(P)`, and `P * Delta V` for a balanced solid-state or open-reservoir
+    reaction using `PhaseThermodynamicEntry` objects.
 
     Note: `PhaseThermodynamicEntry.energy_eV_per_fu` stores internal energy `E(V_ref)`,
     and `enthalpy_eV_per_fu(P)` adds `P * V` once without double-counting.
     """
     entry_map = _normalize_entry_map(entries)
     p_gpa = float(pressure_GPa)
+    all_mu, open_mu = _merge_chemical_potentials(
+        chemical_potential_shifts_eV,
+        open_chemical_potentials_eV,
+        project_shifted_elements_as_open=bool(open_chemical_potentials_eV is not None),
+    )
+    open_set = set(open_mu)
 
     if isinstance(reactants, Mapping) and isinstance(products, Mapping):
         r_dict = {str(k): float(v) for k, v in reactants.items()}
@@ -1101,6 +1349,8 @@ def evaluate_reaction_thermodynamics(
             {el for nm in (*r_dict.keys(), *p_dict.keys()) for el in entry_map[nm].composition}
         )
         for el in elements:
+            if el in open_set:
+                continue
             lhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in r_dict.items())
             rhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in p_dict.items())
             if abs(rhs - lhs) > float(atom_balance_tol):
@@ -1117,16 +1367,24 @@ def evaluate_reaction_thermodynamics(
             products,
             anchor_phase=anchor_phase,
             anchor_coeff=anchor_coeff,
+            open_elements=sorted(open_set) if open_set else None,
         )
     else:
         raise ValueError(
             "reactants and products must either both be Mapping[str, float] or both be Sequence[str]."
         )
 
+    open_delta: Dict[str, float] = {}
+    for el in sorted(open_set):
+        lhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in r_dict.items())
+        rhs = sum(c * entry_map[nm].composition.get(el, 0.0) for nm, c in p_dict.items())
+        open_delta[el] = float(rhs - lhs)
+
+    mu_arg = all_mu if all_mu else None
     total_atoms = float(sum(c * entry_map[nm].atoms_per_fu for nm, c in p_dict.items()))
     dh_eV = float(
-        sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV) for nm, c in p_dict.items())
-        - sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV) for nm, c in r_dict.items())
+        sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, mu_arg) for nm, c in p_dict.items())
+        - sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, mu_arg) for nm, c in r_dict.items())
     )
     dh_no_mu_eV = float(
         sum(c * entry_map[nm].enthalpy_eV_per_fu(p_gpa, None) for nm, c in p_dict.items())
@@ -1163,6 +1421,7 @@ def evaluate_reaction_thermodynamics(
         delta_volume_angstrom3=dv_A3,
         pv_contribution_eV=pv_eV,
         pv_contribution_meV_per_atom=pv_meV_at,
+        open_reservoir_delta_atoms=open_delta,
     )
 
 
@@ -1198,6 +1457,7 @@ def estimate_dilute_substitution_solubility(
     host_formula_units_per_entry: float = 1.0,
     pressure_GPa: float = 0.0,
     chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
+    open_chemical_potentials_eV: Optional[Mapping[str, float]] = None,
     probe_fraction: float = 1.0e-3,
 ) -> DiluteSolubilityReport:
     """
@@ -1263,6 +1523,7 @@ def estimate_dilute_substitution_solubility(
         bg_entries,
         pressure_GPa=p_gpa,
         chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+        open_chemical_potentials_eV=open_chemical_potentials_eV,
     )
     host_pt = rep_host.point_by_name(host_obj.name)
     dh_host_fu = float(host_pt.energy_above_hull_meV_per_atom) * 1.0e-3 * host_obj.atoms_per_fu
@@ -1272,6 +1533,7 @@ def estimate_dilute_substitution_solubility(
         bg_entries + [substituted_entry],
         pressure_GPa=p_gpa,
         chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+        open_chemical_potentials_eV=open_chemical_potentials_eV,
     )
     end_pt = rep_end.point_by_name(substituted_entry.name)
     if end_pt.is_stable and end_pt.inverse_hull_distance_meV_per_atom is not None:
@@ -1322,6 +1584,7 @@ def estimate_dilute_substitution_solubility(
         bg_entries + [probe_entry],
         pressure_GPa=p_gpa,
         chemical_potential_shifts_eV=chemical_potential_shifts_eV,
+        open_chemical_potentials_eV=open_chemical_potentials_eV,
     )
     probe_pt = rep_probe.point_by_name(probe_name)
     if probe_pt.is_stable:

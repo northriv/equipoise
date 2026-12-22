@@ -49,12 +49,15 @@ acceleration (`use_cpp=True`):
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 import math
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
+
+from .stm import scoped_solver_run
 
 from .camps import PauliSumTable
 from .fermion import FermionicLatticeModel
@@ -2454,6 +2457,8 @@ class FermionFTLMResult:
     pair_singlet_raw: np.ndarray
     pair_singlet_conn: np.ndarray
     pair_singlet_conn_err: np.ndarray
+    density_corr_raw: np.ndarray | None = None
+    density_corr_conn: np.ndarray | None = None
     elapsed_s: float = 0.0
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -2503,6 +2508,19 @@ class TwistAveragedThermodynamicsResult:
     canonical_entropy_J_per_mol_site_K: np.ndarray
     chi_spin_zz_emu_per_mol_orb: np.ndarray
     chi_spin_zz_emu_per_mol_site: np.ndarray
+    double_occupancy: np.ndarray | None = None
+    orbital_density: np.ndarray | None = None
+    spin_probe_bonds: List[Tuple[int, int]] = field(default_factory=list)
+    spin_bond_corr: np.ndarray | None = None
+    pair_probe_labels: List[str] = field(default_factory=list)
+    pair_probe_quads: List[Tuple[int, int, int, int]] = field(default_factory=list)
+    pair_singlet_raw: np.ndarray | None = None
+    pair_singlet_conn: np.ndarray | None = None
+    density_corr_raw: np.ndarray | None = None
+    density_corr_conn: np.ndarray | None = None
+    structure_factor_q_points: np.ndarray | None = None
+    charge_structure_factor: np.ndarray | None = None
+    spin_structure_factor: np.ndarray | None = None
     elapsed_s: float = 0.0
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -2734,7 +2752,9 @@ def _solve_fermion_sector_ftlm(
     n_sp = len(spin_probes)
     n_pp = len(pair_quads)
 
-    def _measure_state(psi_vec: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _measure_state(
+        psi_vec: np.ndarray,
+    ) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         x = psi_vec.reshape(du, dd)
         x2 = np.abs(x) ** 2
         pu = np.sum(x2, axis=1)
@@ -2742,7 +2762,12 @@ def _solve_fermion_sector_ftlm(
         nu = occ_up.T @ pu
         nd = occ_dn.T @ pd
         up_x2 = occ_up.T @ x2
-        dbl_mean = float(np.mean([float(up_x2[i] @ occ_dn[:, i]) for i in range(n_orb)]))
+        ud_mat = up_x2 @ occ_dn
+        uu_mat = (occ_up.T * pu[None, :]) @ occ_up
+        dd_mat = (occ_dn.T * pd[None, :]) @ occ_dn
+        nn_mat = uu_mat + dd_mat + ud_mat + ud_mat.T
+        szsz_mat = 0.25 * (uu_mat + dd_mat - ud_mat - ud_mat.T)
+        dbl_mean = float(np.mean(np.diag(ud_mat)))
         orb_n = nu + nd
 
         gu = np.diag(nu.astype(np.complex128))
@@ -2802,7 +2827,7 @@ def _solve_fermion_sector_ftlm(
             g_sym = 0.5 * (gu + gd)
             gu, gd = g_sym, g_sym.copy()
 
-        return dbl_mean, orb_n, sp_vals, pr_vals, gu, gd
+        return dbl_mean, orb_n, sp_vals, pr_vals, gu, gd, nn_mat, szsz_mat
 
     def _pack_obs(states: np.ndarray) -> Dict[str, np.ndarray] | None:
         if not compute_observables:
@@ -2814,9 +2839,13 @@ def _solve_fermion_sector_ftlm(
         pr = np.zeros((k_st, n_pp), dtype=np.float64)
         gu = np.zeros((k_st, n_orb, n_orb), dtype=np.complex128)
         gd = np.zeros((k_st, n_orb, n_orb), dtype=np.complex128)
+        nn = np.zeros((k_st, n_orb, n_orb), dtype=np.float64)
+        szsz = np.zeros((k_st, n_orb, n_orb), dtype=np.float64)
         for m_i in range(k_st):
-            dbl[m_i], orb_n[m_i], sp[m_i], pr[m_i], gu[m_i], gd[m_i] = _measure_state(states[:, m_i])
-        return {"dbl": dbl, "orb_n": orb_n, "sp": sp, "pr": pr, "gu": gu, "gd": gd}
+            dbl[m_i], orb_n[m_i], sp[m_i], pr[m_i], gu[m_i], gd[m_i], nn[m_i], szsz[m_i] = _measure_state(
+                states[:, m_i]
+            )
+        return {"dbl": dbl, "orb_n": orb_n, "sp": sp, "pr": pr, "gu": gu, "gd": gd, "nn": nn, "szsz": szsz}
 
     # Exact diagonalization for small sectors
     if dim <= int(exact_dim_threshold):
@@ -2955,6 +2984,8 @@ def _evaluate_ftlm_sectors_at_beta_mu(
     pr_s = np.zeros(n_pp, dtype=np.float64) if compute_observables else None
     gu_s = np.zeros((n_orb, n_orb), dtype=np.complex128) if compute_observables else None
     gd_s = np.zeros((n_orb, n_orb), dtype=np.complex128) if compute_observables else None
+    nn_s = np.zeros((n_orb, n_orb), dtype=np.float64) if compute_observables else None
+    szsz_s = np.zeros((n_orb, n_orb), dtype=np.float64) if compute_observables else None
 
     for rec in sector_records:
         ntot = float(rec["n_tot"])
@@ -2986,6 +3017,8 @@ def _evaluate_ftlm_sectors_at_beta_mu(
                     pr_s += w @ ob["pr"]
                 gu_s += np.tensordot(w, ob["gu"], axes=([0], [0]))
                 gd_s += np.tensordot(w, ob["gd"], axes=([0], [0]))
+                nn_s += np.tensordot(w, ob["nn"], axes=([0], [0]))
+                szsz_s += np.tensordot(w, ob["szsz"], axes=([0], [0]))
 
         samples = rec["stoch_samples"]
         if samples and rec["dim_rem"] > 0:
@@ -3017,6 +3050,8 @@ def _evaluate_ftlm_sectors_at_beta_mu(
                         pr_s += w @ obs_r["pr"]
                     gu_s += np.tensordot(w, obs_r["gu"], axes=([0], [0]))
                     gd_s += np.tensordot(w, obs_r["gd"], axes=([0], [0]))
+                    nn_s += np.tensordot(w, obs_r["nn"], axes=([0], [0]))
+                    szsz_s += np.tensordot(w, obs_r["szsz"], axes=([0], [0]))
 
     z_safe = max(1.0e-300, z_s)
     e_avg = e1_s / z_safe
@@ -3043,6 +3078,8 @@ def _evaluate_ftlm_sectors_at_beta_mu(
         out["pr"] = pr_s / z_safe
         out["gu"] = gu_s / z_safe
         out["gd"] = gd_s / z_safe
+        out["nn"] = nn_s / z_safe
+        out["szsz"] = szsz_s / z_safe
     return out
 
 
@@ -3118,6 +3155,54 @@ def run_fermion_ftlm_thermodynamics(
         `C_{V,<N>} = k_B beta^2 [Var(E) - Cov(E, N)^2 / Var(N)]`.
     """
     t0 = time.perf_counter()
+    with scoped_solver_run(
+        action="run_fermion_ftlm_thermodynamics",
+        family="fermion_ftlm",
+        solver="fermion_ftlm_python",
+    ):
+        return _run_fermion_ftlm_thermodynamics_impl(
+            model,
+            temperatures_K,
+            ensemble=ensemble,
+            target_n_elec=target_n_elec,
+            n_elec_window=n_elec_window,
+            energy_unit=energy_unit,
+            g_z=g_z,
+            orbitals_per_site=orbitals_per_site,
+            exact_dim_threshold=exact_dim_threshold,
+            n_samples=n_samples,
+            krylov_dim=krylov_dim,
+            n_deflate=n_deflate,
+            spin_probe_bonds=spin_probe_bonds,
+            pair_probe_quads=pair_probe_quads,
+            pair_probe_labels=pair_probe_labels,
+            compute_observables=compute_observables,
+            seed=seed,
+            t0=t0,
+        )
+
+
+def _run_fermion_ftlm_thermodynamics_impl(
+    model: Any,
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    ensemble: str,
+    target_n_elec: float | None,
+    n_elec_window: int | None,
+    energy_unit: str,
+    g_z: float,
+    orbitals_per_site: int | None,
+    exact_dim_threshold: int,
+    n_samples: int,
+    krylov_dim: int,
+    n_deflate: int,
+    spin_probe_bonds: Sequence[Tuple[int, int]] | None,
+    pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None,
+    pair_probe_labels: Sequence[str] | None,
+    compute_observables: bool,
+    seed: int,
+    t0: float,
+) -> FermionFTLMResult:
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be non-empty and strictly positive.")
@@ -3255,7 +3340,21 @@ def run_fermion_ftlm_thermodynamics(
 
     def _eval_subset(
         mask_r: np.ndarray | None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> Tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
         mu_v = np.zeros(nt, dtype=np.float64)
         n_v = np.zeros(nt, dtype=np.float64)
         u_v = np.zeros(nt, dtype=np.float64)
@@ -3267,6 +3366,8 @@ def run_fermion_ftlm_thermodynamics(
         sp_v = np.zeros((nt, n_sp), dtype=np.float64)
         pr_raw_v = np.zeros((nt, n_pp), dtype=np.float64)
         pr_conn_v = np.zeros((nt, n_pp), dtype=np.float64)
+        nn_raw_v = np.zeros((nt, n_orb, n_orb), dtype=np.float64)
+        nn_conn_v = np.zeros((nt, n_orb, n_orb), dtype=np.float64)
 
         mu_hint = 0.0
         for ti in range(nt):
@@ -3308,6 +3409,8 @@ def run_fermion_ftlm_thermodynamics(
             if compute_observables:
                 dbl_v[ti] = st["dbl"]
                 orbn_v[ti] = st["orb_n"]
+                nn_raw_v[ti] = st["nn"]
+                nn_conn_v[ti] = st["nn"] - np.outer(st["orb_n"], st["orb_n"])
                 if n_sp > 0:
                     sp_v[ti] = st["sp"]
                 if n_pp > 0:
@@ -3325,10 +3428,38 @@ def run_fermion_ftlm_thermodynamics(
                         )
                         pr_conn_v[ti, iq] = pr_raw_v[ti, iq] - wick
 
-        return mu_v, n_v, u_v, cv_orb_v, s_orb_v, chi_orb_v, dbl_v, orbn_v, sp_v, pr_raw_v, pr_conn_v, np.zeros(1)
+        return (
+            mu_v,
+            n_v,
+            u_v,
+            cv_orb_v,
+            s_orb_v,
+            chi_orb_v,
+            dbl_v,
+            orbn_v,
+            sp_v,
+            pr_raw_v,
+            pr_conn_v,
+            nn_raw_v,
+            nn_conn_v,
+        )
 
     full_mask = np.ones(nr, dtype=bool)
-    mu_f, n_f, u_f, cv_orb_f, s_orb_f, chi_orb_f, dbl_f, orbn_f, sp_f, pr_raw_f, pr_conn_f, _ = _eval_subset(full_mask)
+    (
+        mu_f,
+        n_f,
+        u_f,
+        cv_orb_f,
+        s_orb_f,
+        chi_orb_f,
+        dbl_f,
+        orbn_f,
+        sp_f,
+        pr_raw_f,
+        pr_conn_f,
+        nn_raw_f,
+        nn_conn_f,
+    ) = _eval_subset(full_mask)
     site_scale = float(n_orb) / float(n_phys_sites)
 
     if any_stoch:
@@ -3340,7 +3471,7 @@ def run_fermion_ftlm_thermodynamics(
         for r_i in range(nr):
             m_sub = full_mask.copy()
             m_sub[r_i] = False
-            _, _, u_s, cv_s, _, ch_s, db_s, _, _, _, pr_s, _ = _eval_subset(m_sub)
+            _, _, u_s, cv_s, _, ch_s, db_s, _, _, _, pr_s, _, _ = _eval_subset(m_sub)
             jk_u[r_i] = u_s
             jk_cv[r_i] = cv_s
             jk_chi[r_i] = ch_s
@@ -3404,6 +3535,8 @@ def run_fermion_ftlm_thermodynamics(
         pair_singlet_raw=pr_raw_f,
         pair_singlet_conn=pr_conn_f,
         pair_singlet_conn_err=pr_err,
+        density_corr_raw=(nn_raw_f if compute_observables else None),
+        density_corr_conn=(nn_conn_f if compute_observables else None),
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -3426,6 +3559,11 @@ def run_twist_averaged_fermion_thermodynamics(
     krylov_dim: int = 40,
     n_deflate: int = 4,
     n_elec_window: int | None = None,
+    compute_observables: bool = False,
+    spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
+    pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
+    pair_probe_labels: Sequence[str] | None = None,
+    structure_factor_q_points: Sequence[Sequence[float]] | np.ndarray | None = None,
     seed: int = 42,
 ) -> TwistAveragedThermodynamicsResult:
     """
@@ -3438,7 +3576,68 @@ def run_twist_averaged_fermion_thermodynamics(
         `C_{V,<N>}(T) = k_B beta^2 [mean_alpha Var_alpha(E) - (mean_alpha Cov_alpha(E, N))^2 / (mean_alpha Var_alpha(N))]`.
     At `U = 0`, this recovers the exact Bloch Fermi-Dirac `C_V(T)/T` and Pauli `chi_s(T)` on the expanded
     `(L_x * N_tw_x) x (L_y * N_tw_y) x ...` momentum mesh to machine precision.
+
+    When `compute_observables=True` (or probe bonds/quads or `structure_factor_q_points` are given),
+    evaluates per-twist Wick-subtracted connected pairing `P_conn(T)`, connected density-density
+    correlations `<n_i n_j> - <n_i><n_j>`, and optional cell-level charge/spin structure factors
+    `S_n(q, T)` and `S_s(q, T)` at momenta `q` [rad / primitive lattice vector].
     """
+    with scoped_solver_run(
+        action="run_twist_averaged_fermion_thermodynamics",
+        family="fermion_ftlm",
+        solver="fermion_gcta_python",
+    ):
+        return _run_twist_averaged_fermion_thermodynamics_impl(
+            wtb,
+            kernel,
+            temperatures_K=temperatures_K,
+            shape=shape,
+            n_twist_grid=n_twist_grid,
+            target_density=target_density,
+            bc=bc,
+            hubbard_u=hubbard_u,
+            hz=hz,
+            g_z=g_z,
+            shift_fermi=shift_fermi,
+            exact_dim_threshold=exact_dim_threshold,
+            n_samples=n_samples,
+            krylov_dim=krylov_dim,
+            n_deflate=n_deflate,
+            n_elec_window=n_elec_window,
+            compute_observables=compute_observables,
+            spin_probe_bonds=spin_probe_bonds,
+            pair_probe_quads=pair_probe_quads,
+            pair_probe_labels=pair_probe_labels,
+            structure_factor_q_points=structure_factor_q_points,
+            seed=seed,
+        )
+
+
+def _run_twist_averaged_fermion_thermodynamics_impl(
+    wtb: Any,
+    kernel: Any | None = None,
+    *,
+    temperatures_K: Sequence[float] | np.ndarray,
+    shape: Sequence[int] = (2, 2),
+    n_twist_grid: Sequence[int] | int = 4,
+    target_density: float | None = None,
+    bc: Sequence[str] | str = "periodic",
+    hubbard_u: float | Sequence[float] | None = None,
+    hz: float = 0.0,
+    g_z: float = 2.0,
+    shift_fermi: bool = True,
+    exact_dim_threshold: int = 512,
+    n_samples: int = 12,
+    krylov_dim: int = 40,
+    n_deflate: int = 4,
+    n_elec_window: int | None = None,
+    compute_observables: bool = False,
+    spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
+    pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
+    pair_probe_labels: Sequence[str] | None = None,
+    structure_factor_q_points: Sequence[Sequence[float]] | np.ndarray | None = None,
+    seed: int = 42,
+) -> TwistAveragedThermodynamicsResult:
     from itertools import product
     from .lattice_graph import FermionGraphModel
 
@@ -3465,6 +3664,22 @@ def run_twist_averaged_fermion_thermodynamics(
         bc_flags = tuple(str(b).strip().lower() in ("periodic", "torus", "pbc") for b in bc)
         if len(bc_flags) != dim_in:
             raise ValueError(f"bc {bc!r} must match len(shape) == {dim_in}.")
+
+    need_obs = bool(
+        compute_observables
+        or spin_probe_bonds is not None
+        or pair_probe_quads is not None
+        or structure_factor_q_points is not None
+    )
+    q_arr: np.ndarray | None = None
+    if structure_factor_q_points is not None:
+        q_arr = np.asarray(structure_factor_q_points, dtype=np.float64)
+        if q_arr.ndim == 1 and dim_in == 1:
+            q_arr = q_arr.reshape(-1, 1)
+        if q_arr.ndim != 2 or q_arr.shape[1] != dim_in:
+            raise ValueError(
+                f"structure_factor_q_points must have shape (n_q, {dim_in}), got {q_arr.shape}."
+            )
 
     axes_twists = [
         [2.0 * math.pi * (m + 0.5) / float(tw_grid[ax]) for m in range(tw_grid[ax])]
@@ -3520,6 +3735,9 @@ def run_twist_averaged_fermion_thermodynamics(
     twist_records: List[List[Dict[str, Any]]] = []
     n_phys_sites_cluster = n_orb_tot
     ops_eff = 1
+    sp_bonds: List[Tuple[int, int]] = []
+    p_quads: List[Tuple[int, int, int, int]] = []
+    p_lbls: List[str] = []
     for t_idx, phi in enumerate(unique_twists):
         m_tw = FermionGraphModel.from_wannier_cluster(
             wtb,
@@ -3532,9 +3750,6 @@ def run_twist_averaged_fermion_thermodynamics(
             shift_fermi=shift_fermi,
             optimize_1d_ordering=False,
         )
-        if t_idx == 0:
-            n_phys_sites_cluster = int(m_tw.n_physical_sites)
-            ops_eff = int(m_tw.orbitals_per_site)
         (
             n_orb_m,
             _nu0,
@@ -3546,10 +3761,30 @@ def run_twist_averaged_fermion_thermodynamics(
             j_bonds_m,
             p_bonds_m,
             hz_m,
-            _sp_m,
-            _pl_m,
-            _pq_m,
+            def_sp_m,
+            def_pl_m,
+            def_pq_m,
         ) = _extract_fermion_sector_inputs(m_tw, 1.0)
+        if t_idx == 0:
+            n_phys_sites_cluster = int(m_tw.n_physical_sites)
+            ops_eff = int(m_tw.orbitals_per_site)
+            if need_obs:
+                sp_bonds = (
+                    [(int(u), int(v)) for u, v in spin_probe_bonds]
+                    if spin_probe_bonds is not None
+                    else list(def_sp_m)
+                )
+                p_quads = (
+                    [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
+                    if pair_probe_quads is not None
+                    else list(def_pq_m)
+                )
+                if pair_probe_labels is not None:
+                    p_lbls = [str(x) for x in pair_probe_labels]
+                elif pair_probe_quads is not None:
+                    p_lbls = [f"pair_{i}" for i in range(len(p_quads))]
+                else:
+                    p_lbls = list(def_pl_m)
         spin_sym_m = abs(hz_m) <= 1.0e-15 and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops_m)
         sec_recs_tw: List[Dict[str, Any]] = []
         s_counter = 0
@@ -3573,19 +3808,35 @@ def run_twist_averaged_fermion_thermodynamics(
                     j_bonds_m,
                     p_bonds_m,
                     hz_m,
-                    [],
-                    [],
+                    sp_bonds if need_obs else [],
+                    p_quads if need_obs else [],
                     exact_dim_threshold=int(exact_dim_threshold),
                     n_samples=max(2, int(n_samples)),
                     krylov_dim=int(krylov_dim),
                     n_deflate=int(n_deflate),
                     seed=int(seed) + 10007 * t_idx + 131 * s_counter,
                     multiplicity=mult,
-                    compute_observables=False,
+                    compute_observables=need_obs,
                 )
                 sec_recs_tw.append(rec)
                 s_counter += 1
         twist_records.append(sec_recs_tw)
+
+    n_sp = len(sp_bonds)
+    n_pp = len(p_quads)
+
+    # Exact snake cell coordinates matching FermionGraphModel.from_wannier_cluster(..., optimize_1d_ordering=False)
+    cell_coords: np.ndarray | None = None
+    if q_arr is not None:
+        shp3 = shp_raw + (1,) * (3 - dim_in)
+        cells_3d: List[Tuple[int, int, int]] = []
+        for r0 in range(shp3[0]):
+            r1_it = range(shp3[1]) if (r0 % 2 == 0) else range(shp3[1] - 1, -1, -1)
+            for r1 in r1_it:
+                r2_it = range(shp3[2]) if ((r0 + r1) % 2 == 0) else range(shp3[2] - 1, -1, -1)
+                for r2 in r2_it:
+                    cells_3d.append((r0, r1, r2))
+        cell_coords = np.asarray(cells_3d, dtype=np.float64)[:, :dim_in]
 
     mu_out = np.zeros(nt, dtype=np.float64)
     dens_out = np.zeros(nt, dtype=np.float64)
@@ -3593,6 +3844,16 @@ def run_twist_averaged_fermion_thermodynamics(
     cv_orb_out = np.zeros(nt, dtype=np.float64)
     s_orb_out = np.zeros(nt, dtype=np.float64)
     chi_orb_out = np.zeros(nt, dtype=np.float64)
+
+    dbl_out = np.zeros(nt, dtype=np.float64) if need_obs else None
+    orbn_out = np.zeros((nt, n_orb_tot), dtype=np.float64) if need_obs else None
+    sp_out = np.zeros((nt, n_sp), dtype=np.float64) if need_obs else None
+    pr_raw_out = np.zeros((nt, n_pp), dtype=np.float64) if need_obs else None
+    pr_conn_out = np.zeros((nt, n_pp), dtype=np.float64) if need_obs else None
+    nn_raw_out = np.zeros((nt, n_orb_tot, n_orb_tot), dtype=np.float64) if need_obs else None
+    nn_conn_out = np.zeros((nt, n_orb_tot, n_orb_tot), dtype=np.float64) if need_obs else None
+    sn_q_out = np.zeros((nt, q_arr.shape[0]), dtype=np.float64) if q_arr is not None else None
+    ss_q_out = np.zeros((nt, q_arr.shape[0]), dtype=np.float64) if q_arr is not None else None
 
     mu_hint = 0.0
     for ti in range(nt):
@@ -3620,10 +3881,18 @@ def run_twist_averaged_fermion_thermodynamics(
         cov_en_bar = 0.0
         var_sz_bar = 0.0
         s_bar = 0.0
+        szsz_bar = np.zeros((n_orb_tot, n_orb_tot), dtype=np.float64) if q_arr is not None else None
+
         for a in range(len(unique_twists)):
             wa = float(twist_weights[a])
             st = _evaluate_ftlm_sectors_at_beta_mu(
-                twist_records[a], bt, mu_ti, compute_observables=False
+                twist_records[a],
+                bt,
+                mu_ti,
+                compute_observables=need_obs,
+                n_orb=n_orb_tot,
+                n_sp=n_sp,
+                n_pp=n_pp,
             )
             e_bar += wa * st["e_avg"]
             n_bar += wa * st["n_avg"]
@@ -3632,6 +3901,35 @@ def run_twist_averaged_fermion_thermodynamics(
             cov_en_bar += wa * st["cov_en"]
             var_sz_bar += wa * st["var_sz"]
             s_bar += wa * (st["log_z"] + bt * (st["e_avg"] - mu_ti * st["n_avg"]))
+
+            if need_obs:
+                dbl_out[ti] += wa * float(st["dbl"])
+                orbn_a = st["orb_n"]
+                orbn_out[ti] += wa * orbn_a
+                if n_sp > 0:
+                    sp_out[ti] += wa * st["sp"]
+                nn_a = st["nn"]
+                nn_raw_out[ti] += wa * nn_a
+                # Per-twist connected subtraction before twist-averaging
+                nn_conn_out[ti] += wa * (nn_a - np.outer(orbn_a, orbn_a))
+                if n_pp > 0:
+                    pr_a = st["pr"]
+                    pr_raw_out[ti] += wa * pr_a
+                    gu_a = st["gu"]
+                    gd_a = st["gd"]
+                    for iq, (oa, ob, oc, od) in enumerate(p_quads):
+                        wick_a = 0.5 * float(
+                            np.real(
+                                gu_a[oa, oc] * gd_a[ob, od]
+                                + gu_a[oa, od] * gd_a[ob, oc]
+                                + gu_a[ob, oc] * gd_a[oa, od]
+                                + gu_a[ob, od] * gd_a[oa, oc]
+                            )
+                        )
+                        pr_conn_out[ti, iq] += wa * (float(pr_a[iq]) - wick_a)
+                if q_arr is not None:
+                    sz_orb_a = 0.5 * np.real(np.diag(st["gu"]) - np.diag(st["gd"]))
+                    szsz_bar += wa * (st["szsz"] - np.outer(sz_orb_a, sz_orb_a))
 
         dens_out[ti] = n_bar / float(n_cells)
         u_orb_out[ti] = e_bar / float(n_orb_tot)
@@ -3645,6 +3943,14 @@ def run_twist_averaged_fermion_thermodynamics(
         chi_orb_out[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (
             bt * (float(g_z) ** 2) * var_sz_bar / float(n_orb_tot)
         )
+
+        if q_arr is not None and cell_coords is not None:
+            cell_nn_conn = nn_conn_out[ti].reshape(n_cells, m_orb, n_cells, m_orb).sum(axis=(1, 3))
+            cell_szsz = szsz_bar.reshape(n_cells, m_orb, n_cells, m_orb).sum(axis=(1, 3))
+            for iq in range(q_arr.shape[0]):
+                exp_iqr = np.exp(1j * (cell_coords @ q_arr[iq]))
+                sn_q_out[ti, iq] = float(np.real(np.vdot(exp_iqr, cell_nn_conn @ exp_iqr))) / float(n_cells)
+                ss_q_out[ti, iq] = float(np.real(np.vdot(exp_iqr, cell_szsz @ exp_iqr))) / float(n_cells)
 
     site_scale = float(n_orb_tot) / float(n_phys_sites_cluster)
     cv_site_out = site_scale * cv_orb_out
@@ -3673,6 +3979,19 @@ def run_twist_averaged_fermion_thermodynamics(
         canonical_entropy_J_per_mol_site_K=s_site_out,
         chi_spin_zz_emu_per_mol_orb=chi_orb_out,
         chi_spin_zz_emu_per_mol_site=chi_site_out,
+        double_occupancy=dbl_out,
+        orbital_density=orbn_out,
+        spin_probe_bonds=sp_bonds if need_obs else [],
+        spin_bond_corr=sp_out,
+        pair_probe_labels=p_lbls if need_obs else [],
+        pair_probe_quads=p_quads if need_obs else [],
+        pair_singlet_raw=pr_raw_out,
+        pair_singlet_conn=pr_conn_out,
+        density_corr_raw=nn_raw_out,
+        density_corr_conn=nn_conn_out,
+        structure_factor_q_points=q_arr,
+        charge_structure_factor=sn_q_out,
+        spin_structure_factor=ss_q_out,
         elapsed_s=time.perf_counter() - t0,
     )
 
