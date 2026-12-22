@@ -1302,21 +1302,26 @@ def _wrap_diff(d: np.ndarray) -> np.ndarray:
     return d - np.round(d)
 
 
-def fermi_surface(ns: NormalState, *, nk_fs: int | Tuple[int, int] = 24) -> FermiSurface:
+def fermi_surface(ns: NormalState, *, nk_fs: int | Tuple[int, int] = 24, real_gauge_tol: float = 1.0e-6) -> FermiSurface:
     """
     Fermi-surface points and weights by the linear-triangle method. Every mesh square is cut into
     four triangles around its centre, so the point set keeps the point-group symmetry of the mesh
     and is closed under `k -> -k`.
+
+    `real_gauge_tol` bounds `NormalState.real_gauge_violation()`, the size of
+    `H_0(-k) - conj(H_0(k))` relative to the largest element of `H_0`. A Hamiltonian from a band
+    calculation carries a residue of order `1e-9`; a complex orbital gauge gives a value of order one.
     """
     f1, f2 = (int(nk_fs), int(nk_fs)) if isinstance(nk_fs, (int, np.integer)) else (int(nk_fs[0]), int(nk_fs[1]))
     tb = ns.tb
     m = tb.num_orb
     violation = ns.real_gauge_violation()
-    if violation > 1.0e-10:
+    if violation > float(real_gauge_tol):
         raise FluctuationPairingRefusal(
-            "H_0(-k) != conj(H_0(k)): complex orbital gauges (or broken time reversal) are not supported by the "
+            f"H_0(-k) != conj(H_0(k)) (relative violation {violation:.2e} > real_gauge_tol = {float(real_gauge_tol):.1e}): "
+            "complex orbital gauges (or broken time reversal) are not supported by the "
             "time-reversed-pair projection; rotate the orbitals to a real gauge.",
-            {"reason": "complex_orbital_gauge", "violation": violation},
+            {"reason": "complex_orbital_gauge", "violation": violation, "real_gauge_tol": float(real_gauge_tol)},
         )
     corners = np.linalg.eigvalsh(tb.bloch(_mesh_k(f1, f2))).reshape(f1, f2, m) - ns.mu
     centres_k = _mesh_k(f1, f2) + np.array([0.5 / f1, 0.5 / f2])[None, :]

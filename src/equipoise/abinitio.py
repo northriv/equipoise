@@ -7458,8 +7458,11 @@ def parse_qe_atomic_proj_wannier(
     fermi_energy_eV: float | None = None,
     energy_unit: Literal["meV", "eV"] = "meV",
     unwrap_sites_to_home_cell: bool = True,
-    sublattice_gauge: Literal["auto", "strip_plus", "strip_minus", "none"] = "auto",
+    sublattice_gauge: Literal["none", "auto", "strip_plus", "strip_minus"] = "none",
     project_2d_kz_average: bool = False,
+    project_2d_method: Literal["kz0_slice", "kz_average"] = "kz0_slice",
+    band_selection: Literal["top_weight", "smooth_window"] = "top_weight",
+    window_smearing_eV: Tuple[float, float] = (0.2, 0.2),
     min_svd_singular_value: float = 1.0e-3,
     hopping_cutoff: float = 1.0e-6,
 ) -> Dict[str, Any]:
@@ -7467,20 +7470,60 @@ def parse_qe_atomic_proj_wannier(
     One-shot SVD Lowdin projected-Wannier `H(R)` reconstruction directly from a Quantum ESPRESSO
     `projwfc.x` `atomic_proj.xml` file (no external `wannier90.x` required).
 
+    Conventions of the QE output (QE 7.x; `PP/src/projwfc.f90`, `Modules/atomic_wfc_mod.f90`):
+      * The file stores `A_{n,m}(k) = <Phi_m^k | psi_{n,k}>` (`proj0 = <wfcatom|evc>`).
+      * The atomic Bloch sums carry the structure factor `exp(-i (k+G) . tau)`, i.e.
+        `Phi_m^k(r) = sum_R exp(i k . R) phi_m(r - R - tau_m)`. They are periodic in `k`, and the
+        Hamiltonian is already in the cell-periodic (lattice-vector) gauge. No sublattice phase has
+        to be removed.
+
     Algorithm:
-      1. Reads Kohn-Sham eigenvalues `E_{n,k}` and atomic-orbital overlaps
-         `A_{n,m}(k) = <psi_{n,k} | Phi_m^k>` for the requested 1-based `state_indices` on a
-         uniform unsymmetrized `kgrid = (nkx, nky, nkz)` mesh.
+      1. Reads Kohn-Sham eigenvalues `E_{n,k}` and the overlaps `A_{n,m}(k)` for the requested
+         1-based `state_indices` on a uniform unsymmetrized `kgrid = (nkx, nky, nkz)` mesh, ordered
+         with `kz` fastest and starting at `k = 0`.
       2. Selects the `M = len(state_indices)` bands in `energy_window_eV` (relative to `E_F`)
-         with highest projection weight, computes the closest unitary `W(k) = U V^\dagger` via SVD
-         of `A_sub(k) = U \Sigma V^\dagger`, and forms `H_QE(k) = W(k)^\dagger diag(E_sel - E_F) W(k)`.
-      3. Strips QE's continuous-position sublattice Bloch phase
-         `exp(+- 2 pi i k_cryst . (f_a^home - f_b^home))` (unwrapping sites to the home unit cell
-         nearest the origin when `structure` is provided) so `H_cell(k)` is strictly periodic on
-         the Brillouin zone torus and intra-cell inter-sublattice hoppings land at `R = (0, 0, 0)`.
-      4. Inverse Fourier transforms onto Wigner-Seitz lattice vectors `R` with exact Nyquist-boundary
+         with highest projection weight, computes the closest unitary `W(k)` to `A_sub(k)` by SVD,
+         and forms `H_{ij}(k) = sum_n W_{n,i} (E_n - E_F) conj(W_{n,j}) = <Phi_i^k|H|Phi_j^k>`.
+      3. Inverse Fourier transforms onto Wigner-Seitz lattice vectors `R` with exact Nyquist-boundary
          degeneracy weights (`ndegen = 2^{n_nyquist_axes}`), guaranteeing both exact Hermiticity at
          all continuous `k` and machine-precision reproduction of the DFT grid eigenvalues.
+         `H_{ij}(R) = <phi_i, cell 0 | H | phi_j, cell R>`: the hop displacement is
+         `R + tau_j - tau_i`, with `tau` the positions exactly as given to `pw.x` (not wrapped).
+
+    `sublattice_gauge`:
+      * `"none"` (default): use the QE gauge as it is. This is the correct choice for QE output.
+      * `"strip_plus"` / `"strip_minus"`: multiply `H_{ab}(k)` by
+        `exp(+- 2 pi i k . (f_a - f_b))`. Only for projections written by a code whose Bloch sums
+        carry `exp(i k . tau)`. Applied to QE output this makes inter-site `H(R)` complex and wrong.
+      * `"auto"`: tries the three and keeps the one with the smallest `max |Im H(R)|`
+        (ties go to `"none"`). This criterion assumes a real Hamiltonian in a real orbital basis
+        (no spin-orbit coupling, collinear); do not use it otherwise.
+    The result reports `sublattice_gauge_chosen` and `max_imag_hr_eV` for the gauge used.
+
+    `project_2d_kz_average=True` returns a two-dimensional model on `R = (Rx, Ry, 0)`:
+      * `project_2d_method="kz0_slice"` (default): `H_2D(Rx, Ry) = sum_Rz H(Rx, Ry, Rz)`, the
+        Fourier transform of `H(kx, ky, kz=0)`. Inter-layer hoppings whose lattice vector has
+        `Rz != 0` (for example a bilayer pair split across the cell boundary of a body-centred
+        primitive cell) are kept.
+      * `"kz_average"`: the `Rz = 0` slice alone (the average over `kz`). Hoppings with `Rz != 0`
+        are dropped.
+
+    `band_selection`:
+      * `"top_weight"` (default): at each `k` the `M` bands of the window with the largest projection
+        weight. Exact for an isolated group of `M` bands. If the target orbitals are entangled with
+        other bands inside the window, the chosen set changes abruptly with `k` and `H(R)` acquires
+        long-range tails (or the projection becomes singular).
+      * `"smooth_window"`: every band enters with the weight
+        `f(E) = erfc((E_min - E) / s_lo) erfc((E - E_max) / s_hi) / 4`, `(s_lo, s_hi) =
+        window_smearing_eV`, and `W(k)` is the closest isometry (`N_bands x M`) to `f A`. `H(k)` is
+        then smooth in `k`, but its eigenvalues are no longer DFT eigenvalues;
+        `max_band_projection_eigenvalue_error_eV` is in this mode the largest distance of a model
+        eigenvalue from the nearest DFT eigenvalue. The window edges and widths are choices: report
+        them and check the sensitivity of the result to them.
+
+    Orbital orientation: `projwfc.x` labels real harmonics in the Cartesian axes of the cell. In a
+    sqrt(2) x sqrt(2) cell the metal-ligand bonds are rotated by 45 degrees, and the sigma-bonding
+    `d_{x^2-y^2}` is then `m = 5` (`d_{xy}` in cell axes) unless the cell is rotated first.
     """
     import xml.etree.ElementTree as ET
 
@@ -7573,15 +7616,29 @@ def parse_qe_atomic_proj_wannier(
     min_svals: List[float] = []
     mean_weights: List[float] = []
     max_eig_err = 0.0
+    if band_selection not in ("top_weight", "smooth_window"):
+        raise ValueError(f"Unknown band_selection: {band_selection!r}.")
+    smooth = band_selection == "smooth_window"
+    s_lo, s_hi = float(window_smearing_eV[0]), float(window_smearing_eV[1])
+    if smooth and not (s_lo > 0.0 and s_hi > 0.0):
+        raise ValueError("window_smearing_eV must be two positive widths.")
+    _erfc = np.vectorize(math.erfc, otypes=[np.float64])
     for ik in range(nk):
         ek = eigs_eV[ik]
         w_sub = np.sum(np.abs(ovp[ik]) ** 2, axis=1)
-        cand = np.where((ek >= emin) & (ek <= emax))[0]
-        if len(cand) < n_orb:
-            cand = np.arange(nbnd)
-        sel = cand[np.argsort(w_sub[cand])[-n_orb:]]
-        sel = sel[np.argsort(ek[sel])]
-        a_sub = ovp[ik, sel, :]
+        if smooth:
+            f_w = 0.25 * _erfc((emin - ek) / s_lo) * _erfc((ek - emax) / s_hi)
+            sel = np.where(f_w > 1.0e-12)[0]
+            if len(sel) < n_orb:
+                sel = np.arange(nbnd)
+            a_sub = ovp[ik, sel, :] * f_w[sel, None]
+        else:
+            cand = np.where((ek >= emin) & (ek <= emax))[0]
+            if len(cand) < n_orb:
+                cand = np.arange(nbnd)
+            sel = cand[np.argsort(w_sub[cand])[-n_orb:]]
+            sel = sel[np.argsort(ek[sel])]
+            a_sub = ovp[ik, sel, :]
         u_m, s_m, vh_m = np.linalg.svd(a_sub, full_matrices=False)
         s_min = float(np.min(s_m))
         if s_min < float(min_svd_singular_value):
@@ -7595,13 +7652,19 @@ def parse_qe_atomic_proj_wannier(
                     "min_singular_value": s_min,
                 },
             )
-        w_mat = u_m @ vh_m
+        # A[n, m] = <Phi_m|psi_n>, so H_ij = sum_n A[n, i] E_n conj(A[n, j]).
+        w_mat = (u_m @ vh_m).conj()
         hk = w_mat.conj().T @ np.diag(ek[sel]) @ w_mat
         hk = 0.5 * (hk + hk.conj().T)
         hk_all[ik] = hk
         min_svals.append(s_min)
-        mean_weights.append(float(np.mean(w_sub[sel])))
-        max_eig_err = max(max_eig_err, float(np.max(np.abs(np.linalg.eigvalsh(hk) - np.sort(ek[sel])))))
+        if smooth:
+            mean_weights.append(float(np.sum(f_w[sel] ** 2 * w_sub[sel]) / max(float(np.sum(f_w[sel] ** 2)), 1.0e-300)))
+            e_mod = np.linalg.eigvalsh(hk)
+            max_eig_err = max(max_eig_err, float(np.max(np.min(np.abs(e_mod[:, None] - ek[None, :]), axis=1))))
+        else:
+            mean_weights.append(float(np.mean(w_sub[sel])))
+            max_eig_err = max(max_eig_err, float(np.max(np.abs(np.linalg.eigvalsh(hk) - np.sort(ek[sel])))))
 
     # Resolve orbital fractional coordinates & unwrap to home cell
     f_orb: np.ndarray | None = None
@@ -7631,39 +7694,55 @@ def parse_qe_atomic_proj_wannier(
             dtype=np.float64,
         )
 
-    # Strip QE continuous-position sublattice Bloch phase
-    sgn_chosen = 0.0
-    hk_gauged = hk_all
-    if sublattice_gauge != "none" and f_orb is not None:
-        df = f_orb[:, None, :] - f_orb[None, :, :]
-        diff_mask = np.linalg.norm(df, axis=-1) > 1.0e-6
-
-        def _apply_sgn(sgn: float) -> np.ndarray:
-            ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst, df))
-            return hk_all * ph
-
-        if sublattice_gauge == "strip_plus":
-            sgn_chosen = 1.0
-            hk_gauged = _apply_sgn(1.0)
-        elif sublattice_gauge == "strip_minus":
-            sgn_chosen = -1.0
-            hk_gauged = _apply_sgn(-1.0)
-        elif sublattice_gauge == "auto":
-            if np.any(diff_mask):
-                best_score = -1.0
-                for sgn in (1.0, -1.0):
-                    cand = _apply_sgn(sgn)
-                    h0_cand = np.mean(cand, axis=0)
-                    score = float(np.sum(np.abs(h0_cand[diff_mask]) ** 2))
-                    if score > best_score:
-                        best_score = score
-                        sgn_chosen = sgn
-                        hk_gauged = cand
-        else:
-            raise ValueError(f"Unknown sublattice_gauge: {sublattice_gauge!r}.")
+    if sublattice_gauge not in ("none", "auto", "strip_plus", "strip_minus"):
+        raise ValueError(f"Unknown sublattice_gauge: {sublattice_gauge!r}.")
+    if project_2d_method not in ("kz0_slice", "kz_average"):
+        raise ValueError(f"Unknown project_2d_method: {project_2d_method!r}.")
+    if sublattice_gauge != "none" and f_orb is None:
+        raise ValueError(
+            f"sublattice_gauge={sublattice_gauge!r} needs orbital positions: pass orbital_frac_coords, "
+            "or structure with atom_indices_1based."
+        )
 
     unit_scale = 1000.0 if energy_unit == "meV" else 1.0
-    hr_grid = (np.fft.fftn(hk_gauged.reshape(nkx, nky, nkz, n_orb, n_orb), axes=(0, 1, 2)) / float(nk)) * unit_scale
+
+    def _apply_sgn(sgn: float) -> np.ndarray:
+        if sgn == 0.0:
+            return hk_all
+        df = f_orb[:, None, :] - f_orb[None, :, :]
+        ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst, df))
+        return hk_all * ph
+
+    def _max_imag_hr_eV(hk_c: np.ndarray) -> float:
+        hr_c = np.fft.fftn(hk_c.reshape(nkx, nky, nkz, n_orb, n_orb), axes=(0, 1, 2)) / float(nk)
+        return float(np.max(np.abs(hr_c.imag)))
+
+    gauge_sign = {"none": 0.0, "strip_plus": 1.0, "strip_minus": -1.0}
+    gauge_scores: Dict[str, float] = {}
+    if sublattice_gauge == "auto":
+        for name in ("none", "strip_plus", "strip_minus"):
+            gauge_scores[name] = _max_imag_hr_eV(_apply_sgn(gauge_sign[name]))
+        gauge_chosen = "none"
+        for name in ("strip_plus", "strip_minus"):
+            # A strip gauge has to be better than "none" by more than rounding noise to be taken.
+            if gauge_scores[name] < gauge_scores[gauge_chosen] - 1.0e-9:
+                gauge_chosen = name
+    else:
+        gauge_chosen = str(sublattice_gauge)
+    sgn_chosen = gauge_sign[gauge_chosen]
+    hk_gauged = _apply_sgn(sgn_chosen)
+    max_imag_hr = gauge_scores[gauge_chosen] if gauge_scores else _max_imag_hr_eV(hk_gauged)
+
+    hk_grid = hk_gauged.reshape(nkx, nky, nkz, n_orb, n_orb)
+    kz0_slice = bool(project_2d_kz_average) and project_2d_method == "kz0_slice"
+    if kz0_slice:
+        if float(np.max(np.abs(k_cryst.reshape(nkx, nky, nkz, 3)[:, :, 0, 2]))) > 1.0e-9:
+            raise ValueError("project_2d_method='kz0_slice' needs a k grid whose first kz is 0.")
+        # sum_Rz H(Rx, Ry, Rz) = Fourier transform of H(kx, ky, kz = 0)
+        hr_2d = np.fft.fftn(hk_grid[:, :, 0], axes=(0, 1)) / float(nkx * nky)
+        hr_grid = hr_2d[:, :, None] * unit_scale
+    else:
+        hr_grid = (np.fft.fftn(hk_grid, axes=(0, 1, 2)) / float(nk)) * unit_scale
 
     def _signed_axis(n_ax: int) -> List[Tuple[int, int, int]]:
         """Returns list of (signed_R, fft_idx, deg_factor) with symmetric Nyquist splitting for even grids."""
@@ -7725,7 +7804,15 @@ def parse_qe_atomic_proj_wannier(
     )
 
     max_fourier_err = 0.0
-    if not project_2d_kz_average:
+    if kz0_slice:
+        k_flat = k_cryst.reshape(nkx, nky, nkz, 3)[:, :, 0].reshape(-1, 3)
+        h_flat = hk_grid[:, :, 0].reshape(-1, n_orb, n_orb)
+        for kv, h_ref in zip(k_flat, h_flat):
+            h_rec = wtb.bloch_hamiltonian_meV((kv[0], kv[1], 0.0), shift_fermi=False) / unit_scale
+            err_k = float(np.max(np.abs(np.linalg.eigvalsh(h_rec) - np.linalg.eigvalsh(h_ref))))
+            if err_k > max_fourier_err:
+                max_fourier_err = err_k
+    elif not project_2d_kz_average:
         for ik in range(nk):
             h_rec = wtb.bloch_hamiltonian_meV(k_cryst[ik], shift_fermi=False) / unit_scale
             err_k = float(np.max(np.abs(np.linalg.eigvalsh(h_rec) - np.linalg.eigvalsh(hk_gauged[ik]))))
@@ -7741,4 +7828,8 @@ def parse_qe_atomic_proj_wannier(
         "max_band_projection_eigenvalue_error_eV": float(max_eig_err),
         "max_grid_fourier_eigenvalue_error_eV": float(max_fourier_err),
         "sublattice_gauge_sign": float(sgn_chosen),
+        "sublattice_gauge_chosen": gauge_chosen,
+        "sublattice_gauge_max_imag_hr_eV": dict(gauge_scores),
+        "max_imag_hr_eV": float(max_imag_hr),
+        "band_selection": str(band_selection),
     }

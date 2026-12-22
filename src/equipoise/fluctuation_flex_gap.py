@@ -718,6 +718,7 @@ def run_flex_gap(
     sublattice_groups: Mapping[str, Sequence[int]] | None = None,
     bulk_group: str | None = None,
     use_cpp: bool = True,
+    allow_unconverged: bool = False,
 ) -> Dict[str, Any]:
     """
     Driver: solves the gap equation for each entry of `vertices` and, if the non-interacting
@@ -728,7 +729,17 @@ def run_flex_gap(
     (inter-band pairs, see `fermi_surface_gap`) and odd-frequency solutions. They are listed with the
     label `no_fermi_surface_gap` (Fermi-surface weight below `fs_weight_min` or an impure label) and
     with their `frequency_parity`; `leading_fermi_surface_even` is the first solution that is neither.
+
+    A normal state with `res.converged == False` is refused (`reason="normal_state_not_converged"`)
+    unless `allow_unconverged=True`; its eigenvalues can be far off close to an instability.
     """
+    if not res.converged and not allow_unconverged:
+        raise FluctuationPairingRefusal(
+            "The FLEX normal state is not converged, so its gap eigenvalues are not meaningful. Converge it "
+            "(more iterations, a finer ramp, or a state further from the instability), or pass "
+            "allow_unconverged=True to solve anyway; the result then carries a warning.",
+            {"reason": "normal_state_not_converged", "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)},
+        )
     fs = fermi_surface(ns, nk_fs=nk_fs) if ns is not None else None
     out: Dict[str, Any] = {
         "kT": float(res.state.grid.kT),

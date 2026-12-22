@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """
 Tests for:
-  1. One-shot SVD projected-Wannier H(R) reconstruction from QE `atomic_proj.xml`
-     with automatic sublattice Bloch-phase removal and Nyquist-weighted Hermiticity;
+  1. One-shot SVD projected-Wannier H(R) reconstruction from QE `atomic_proj.xml`: the phase and
+     bra-ket conventions against a real QE 7.6 output, gauge selection, the 2D projection, and
+     Nyquist-weighted Hermiticity;
   2. Public C++20 thread-control API (`set_max_threads`, `get_effective_threads`,
      `max_threads_context`) and multi-thread / multi-orbital FLEX+HF reproducibility;
   3. Crystallographic `.cif` round-trip export (`export_cif_structure`), symmetry-decomposed
@@ -23,6 +24,9 @@ import numpy as np
 
 import equipoise as eq
 from equipoise.abinitio import RYDBERG_TO_EV
+from equipoise.verification import assert_falsifiable, within
+
+_DATA_DIR = pathlib.Path(__file__).resolve().parent / "data"
 
 
 def _build_synthetic_atomic_proj_xml(
@@ -30,10 +34,18 @@ def _build_synthetic_atomic_proj_xml(
     h_cell_fn,
     f_home_orb: np.ndarray,
     *,
-    qe_phase_sign: float = -1.0,
+    position_phase_sign: float = 0.0,
+    overlap_scale: float = 0.85,
     fermi_eV: float = 10.0,
 ) -> str:
-    """Synthesizes a valid QE 7.x `atomic_proj.xml` from an analytic multi-sublattice Bloch H(k)."""
+    """
+    Synthesizes an `atomic_proj.xml` from an analytic cell-periodic Bloch `H(k)`, in the conventions
+    of QE (checked against a real QE output in `test_real_qe_output_phase_and_braket_convention`):
+    cell-periodic gauge, overlaps stored as `A[band, orb] = <Phi_orb|psi_band>`.
+
+    `position_phase_sign != 0` multiplies `H_ab(k)` by `exp(sign 2 pi i k . (f_a - f_b))` first. That
+    is NOT what QE writes; it imitates a code whose Bloch sums carry the atomic position.
+    """
     nkx, nky, nkz = kgrid
     nk = nkx * nky * nkz
     n_orb = f_home_orb.shape[0]
@@ -58,19 +70,18 @@ def _build_synthetic_atomic_proj_xml(
             for iz in range(nkz):
                 k_cryst = np.array([ix / nkx, iy / nky, iz / nkz], dtype=np.float64)
                 h_cell = h_cell_fn(k_cryst)
-                # Apply QE's continuous-position sublattice Bloch phase
-                phase = np.exp(qe_phase_sign * 2.0j * math.pi * np.einsum("c,abc->ab", k_cryst, df))
+                phase = np.exp(position_phase_sign * 2.0j * math.pi * np.einsum("c,abc->ab", k_cryst, df))
                 h_qe = h_cell * phase
                 h_qe = 0.5 * (h_qe + h_qe.conj().T)
                 evals, evecs = np.linalg.eigh(h_qe)
 
                 # Embed into a larger (n_orb + n_aux) band manifold with spectator bands outside window
                 e_all = np.concatenate([np.array([-6.0]), evals, np.array([7.5])])
-                # QE overlap A[band, orb] = <psi_band | Phi_orb> = evecs.conj().T
+                # QE overlap A[band, orb] = <Phi_orb|psi_band> = evecs[orb, band]
                 ovp = np.zeros((nbnd, nwfc), dtype=np.complex128)
                 ovp[0, 0] = 0.95
                 ovp[-1, 0] = 0.30
-                ovp[1 : 1 + n_orb, 1:] = 0.85 * evecs.conj().T
+                ovp[1 : 1 + n_orb, 1:] = overlap_scale * evecs.T
 
                 lines.append(f"    <K-POINT>{k_cryst[0]:.8f} {k_cryst[1]:.8f} {k_cryst[2]:.8f}</K-POINT>")
                 e_ry_str = " ".join(f"{(ev + fermi_eV) / RYDBERG_TO_EV:.15f}" for ev in e_all)
@@ -102,23 +113,88 @@ def _make_generic_bct_structure() -> eq.CrystalStructure:
     return eq.CrystalStructure(lat, sites, formula="SrTi2O")
 
 
+def _home_cell_coords(st: eq.CrystalStructure, site_of_orbital: list[int]) -> np.ndarray:
+    """Fractional coordinates of each orbital's site, moved to the periodic image nearest the origin."""
+    cell = st.lattice_vectors_angstrom
+    shifts = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=np.float64)
+    out = []
+    for s_i in site_of_orbital:
+        cand = np.asarray(st.sites[s_i].frac_coords, dtype=np.float64)[None, :] + shifts
+        out.append(cand[int(np.argmin(np.linalg.norm(cand @ cell, axis=1)))])
+    return np.array(out, dtype=np.float64)
+
+
 class TestProjectedWannierLandauAndThreads(unittest.TestCase):
-    def test_atomic_proj_wannier_sublattice_gauge_and_nyquist_hermiticity(self) -> None:
-        st = _make_generic_bct_structure()
-        # Home-cell unwrapped coordinates of Ti1 and Ti2: (-0.09,-0.09,+0.18) and (+0.09,+0.09,-0.18)
-        f_home_orb = np.array(
-            [
-                [-0.09, -0.09, 0.18],
-                [-0.09, -0.09, 0.18],
-                [0.09, 0.09, -0.18],
-                [0.09, 0.09, -0.18],
-            ],
-            dtype=np.float64,
+    def test_real_qe_output_phase_and_braket_convention(self) -> None:
+        """
+        Reference kind: independent implementation (a real QE 7.6 `projwfc.x` output) checked against
+        two analytic properties. Fixture: two O atoms at x = 0 and 0.35 a on a chain (a = 3.4 A),
+        8 x 1 x 1 k points, input in `tests/data/qe76_o2_chain_scf.in`. The four pi orbitals
+        (p_z, p_y on each atom; states 2, 4, 6, 8) are decoupled from the sigma bands by symmetry.
+        """
+        xml_path = _DATA_DIR / "qe76_o2_chain_atomic_proj.xml"
+        f_orb = np.array([[0.0, 0.0, 0.0]] * 2 + [[0.35, 0.0, 0.0]] * 2, dtype=np.float64)
+
+        def run(gauge: str) -> dict:
+            return eq.parse_qe_atomic_proj_wannier(
+                xml_path,
+                state_indices=[2, 4, 6, 8],
+                kgrid=(8, 1, 1),
+                orbital_site_indices=[0, 0, 1, 1],
+                orbital_frac_coords=f_orb,
+                energy_window_eV=(-9.0, 2.0),
+                energy_unit="eV",
+                sublattice_gauge=gauge,
+                hopping_cutoff=1.0e-12,
+            )
+
+        def h_ab(res: dict, r_x: int) -> complex:
+            wtb = res["wtb"]
+            idx = wtb._find_r_index((r_x, 0, 0))
+            return complex(wtb.h_r_meV[idx][0, 2] / wtb.ndegen[idx])
+
+        res = run("none")
+        self.assertLess(res["max_band_projection_eigenvalue_error_eV"], 1.0e-12)
+        self.assertLess(res["max_grid_fourier_eigenvalue_error_eV"], 1.0e-12)
+        signal = abs(h_ab(res, 0))  # intra-cell pi hopping, the scale of the inter-site H(R)
+        self.assertGreater(signal, 1.0)
+
+        # 1. Gauge. Analytic: without spin-orbit coupling H(R) is real in a real orbital basis.
+        #    The tolerance is 1e-6 of the signal; the two "strip" gauges are the negative controls.
+        imag_by_gauge = {g: run(g)["max_imag_hr_eV"] for g in ("none", "strip_plus", "strip_minus")}
+        assert_falsifiable(
+            lambda g: within(imag_by_gauge[g] / signal, 1.0e-6),
+            "none",
+            "strip_plus",
+            what="real H(R) in the QE gauge",
         )
-        t_par = -0.45
-        t_prime = 0.08
-        t_hyb = 0.18
-        t_perp = -0.55
+        self.assertGreater(imag_by_gauge["strip_minus"] / signal, 0.1)
+        res_auto = run("auto")
+        self.assertEqual(res_auto["sublattice_gauge_chosen"], "none")
+        self.assertEqual(res_auto["sublattice_gauge_sign"], 0.0)
+        self.assertEqual(eq.parse_qe_atomic_proj_wannier(
+            xml_path, state_indices=[2, 4, 6, 8], kgrid=(8, 1, 1), energy_window_eV=(-9.0, 2.0)
+        )["sublattice_gauge_chosen"], "none")  # the default
+
+        # 2. Bra-ket order (direction of R). Analytic: H_AB(R) = <A, 0|H|B, R> decays with the
+        #    distance |R + 0.35| a, so the hop to the B atom at -0.65 a (R = -1, 2.21 A) is larger
+        #    than the hop to the one at +1.35 a (R = +1, 4.59 A). Swapping bra and ket exchanges
+        #    the two. Negative control: the transposed model.
+        def near_hop_is_larger(hop) -> bool:
+            return abs(hop(-1)) > 3.0 * abs(hop(1))
+
+        assert_falsifiable(
+            near_hop_is_larger,
+            lambda r_x: h_ab(res, r_x),
+            lambda r_x: h_ab(res, -r_x),
+            what="direction of R in H_AB(R)",
+        )
+
+    def test_atomic_proj_wannier_reconstruction_and_nyquist_hermiticity(self) -> None:
+        """Reference kind: analytic H(k), written in the convention fixed by the real-QE test above."""
+        st = _make_generic_bct_structure()
+        f_orb = np.array([st.sites[0].frac_coords] * 2 + [st.sites[1].frac_coords] * 2, dtype=np.float64)
+        t_par, t_prime, t_hyb, t_perp, t_skew = -0.45, 0.08, 0.18, -0.55, 0.07
 
         def h_cell_true(k: np.ndarray) -> np.ndarray:
             cx, cy = math.cos(2.0 * math.pi * k[0]), math.cos(2.0 * math.pi * k[1])
@@ -130,14 +206,17 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
                 hyb = 2.0 * t_hyb * (cx - cy)
                 h[s, s + 1] = hyb
                 h[s + 1, s] = hyb
-            h[1, 3] = t_perp
-            h[3, 1] = t_perp
+            # The bilayer pair is split across the cell boundary: <1, 0|H|3, R = (0, 0, 1)> = t_perp.
+            h[1, 3] = t_perp * np.exp(2.0j * math.pi * k[2])
+            # A hop with no mirror partner: <0, 0|H|2, R = (1, 0, 0)> = t_skew, none at R = (-1, 0, 0).
+            h[0, 2] = t_skew * np.exp(2.0j * math.pi * k[0])
+            h[3, 1] = np.conj(h[1, 3])
+            h[2, 0] = np.conj(h[0, 2])
             return h
 
-        kgrid = (4, 4, 2)
-        xml_txt = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, f_home_orb, qe_phase_sign=-1.0)
-        res = eq.parse_qe_atomic_proj_wannier(
-            xml_txt,
+        kgrid = (4, 4, 3)
+        xml_txt = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, f_orb)
+        kwargs = dict(
             state_indices=[2, 3, 4, 5],
             kgrid=kgrid,
             orbital_site_indices=[0, 0, 1, 1],
@@ -145,28 +224,69 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
             structure=st,
             atom_indices_1based=[1, 1, 2, 2],
             energy_unit="eV",
-            sublattice_gauge="auto",
             hopping_cutoff=1.0e-12,
         )
+        res = eq.parse_qe_atomic_proj_wannier(xml_txt, **kwargs)
         wtb = res["wtb"]
         self.assertLess(res["max_band_projection_eigenvalue_error_eV"], 1.0e-12)
         self.assertLess(res["max_grid_fourier_eigenvalue_error_eV"], 1.0e-12)
-        self.assertAlmostEqual(res["sublattice_gauge_sign"], 1.0, places=12)
+        self.assertEqual(res["sublattice_gauge_chosen"], "none")
+        self.assertLess(res["max_imag_hr_eV"], 1.0e-12)
 
-        # Recover exact vertical inter-sublattice hopping t_perp = -H_{01}(0) = +0.55 eV at R=(0,0,0)
-        t_block = wtb.hopping_block_meV(0, 1, (0, 0, 0))
-        self.assertAlmostEqual(float(t_block[1, 1].real), 0.55, places=10)  # analytic: -t_perp = 0.55 eV
-        # Recover exact in-plane NN hopping t_par = -H_{00}(1,0,0) = +0.45 eV
-        t_nn = -float(wtb.h_r_meV[wtb._find_r_index((1, 0, 0))][0, 0].real / wtb.ndegen[wtb._find_r_index((1, 0, 0))])
-        self.assertAlmostEqual(t_nn, 0.45, places=10)  # analytic: -t_par = 0.45 eV
+        def h_r(wtb_x, r_vec, a: int, b: int) -> complex:
+            if not any(tuple(int(x) for x in rv) == tuple(r_vec) for rv in wtb_x.r_vectors):
+                return 0.0j
+            idx = wtb_x._find_r_index(r_vec)
+            return complex(wtb_x.h_r_meV[idx][a, b] / wtb_x.ndegen[idx])
 
-        # Off-grid continuous k Hermiticity (including Nyquist-split R vectors on even 4x4x2 grid)
-        hk_off = wtb.bloch_hamiltonian_meV((0.17, 0.31, 0.29), shift_fermi=False)
+        # analytic: t_perp sits at R = (0, 0, 1), t_skew at R = (1, 0, 0) and not at (-1, 0, 0)
+        self.assertAlmostEqual(h_r(wtb, (0, 0, 1), 1, 3).real, t_perp, places=10)
+        self.assertAlmostEqual(abs(h_r(wtb, (0, 0, 0), 1, 3)), 0.0, places=10)
+        self.assertAlmostEqual(h_r(wtb, (1, 0, 0), 0, 2).real, t_skew, places=10)
+        self.assertAlmostEqual(abs(h_r(wtb, (-1, 0, 0), 0, 2)), 0.0, places=10)
+        self.assertAlmostEqual(h_r(wtb, (1, 0, 0), 0, 0).real, t_par, places=10)
+
+        # Off-grid continuous k Hermiticity (including Nyquist-split R vectors on the even axes)
+        k_off = np.array([0.17, 0.31, 0.29])
+        hk_off = wtb.bloch_hamiltonian_meV(tuple(k_off), shift_fermi=False)
         self.assertLess(float(np.max(np.abs(hk_off - hk_off.conj().T))), 1.0e-13)
-        np.testing.assert_allclose(hk_off, h_cell_true(np.array([0.17, 0.31, 0.29])), atol=1.0e-10)
+        np.testing.assert_allclose(hk_off, h_cell_true(k_off), atol=1.0e-10)
+
+        # A file from a code whose Bloch sums carry the atomic position: "auto" has to find the
+        # strip gauge from max |Im H(R)| and recover the same model; "none" leaves it complex.
+        xml_pos = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, _home_cell_coords(st, [0, 0, 1, 1]),
+                                                   position_phase_sign=-1.0)
+        res_pos = eq.parse_qe_atomic_proj_wannier(xml_pos, sublattice_gauge="auto", **kwargs)
+        self.assertEqual(res_pos["sublattice_gauge_chosen"], "strip_plus")
+        self.assertAlmostEqual(h_r(res_pos["wtb"], (0, 0, 1), 1, 3).real, t_perp, places=10)
+        self.assertLess(res_pos["max_imag_hr_eV"], 1.0e-12)
+        self.assertGreater(eq.parse_qe_atomic_proj_wannier(xml_pos, **kwargs)["max_imag_hr_eV"], 0.05)
+        with self.assertRaises(ValueError):  # a strip gauge without orbital positions
+            eq.parse_qe_atomic_proj_wannier(xml_txt, state_indices=[2, 3, 4, 5], kgrid=kgrid, sublattice_gauge="auto")
+
+        # 2D projection. Analytic: H_2D(kx, ky) = H(kx, ky, kz = 0) = sum_Rz H(R), so the pair hop at
+        # R = (0, 0, 1) has to appear at R = (0, 0, 0). Negative control: the Rz = 0 slice alone
+        # ("kz_average") loses it.
+        def keeps_t_perp(method: str) -> bool:
+            res_2d = eq.parse_qe_atomic_proj_wannier(
+                xml_txt, project_2d_kz_average=True, project_2d_method=method, **kwargs
+            )
+            wtb_2d = res_2d["wtb"]
+            if any(int(rv[2]) != 0 for rv in wtb_2d.r_vectors):
+                return False
+            return within(h_r(wtb_2d, (0, 0, 0), 1, 3).real - t_perp, 1.0e-10)
+
+        assert_falsifiable(keeps_t_perp, "kz0_slice", "kz_average", what="2D projection keeps t_perp at Rz != 0")
+        res_2d = eq.parse_qe_atomic_proj_wannier(xml_txt, project_2d_kz_average=True, **kwargs)  # default method
+        self.assertLess(res_2d["max_grid_fourier_eigenvalue_error_eV"], 1.0e-12)
+        np.testing.assert_allclose(
+            res_2d["wtb"].bloch_hamiltonian_meV((0.17, 0.31, 0.0), shift_fermi=False),
+            h_cell_true(np.array([0.17, 0.31, 0.0])),
+            atol=1.0e-10,
+        )
 
         # Negative control: singular projection subspace must raise SolverRefusalError
-        bad_xml = xml_txt.replace("0.85", "0.00")
+        bad_xml = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, f_orb, overlap_scale=0.0)
         with self.assertRaises(eq.SolverRefusalError):
             eq.parse_qe_atomic_proj_wannier(
                 bad_xml,
@@ -174,6 +294,69 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
                 kgrid=kgrid,
                 energy_unit="eV",
             )
+
+    def test_smooth_window_band_selection_for_entangled_bands(self) -> None:
+        """
+        Reference kind: analytic. Two target orbitals hybridize with a third band that crosses them.
+        With all three bands at full weight the closest isometry to the 3 x 2 overlap block is that
+        block itself, so the projected Hamiltonian is exactly the target-target block of the 3 x 3
+        model. Picking the two bands of largest weight cannot give this (negative control).
+        """
+        kgrid = (6, 6, 1)
+
+        def h3(k: np.ndarray) -> np.ndarray:
+            cx, cy = math.cos(2.0 * math.pi * k[0]), math.cos(2.0 * math.pi * k[1])
+            h = np.zeros((3, 3), dtype=np.complex128)
+            h[0, 0] = 0.6 - 0.9 * (cx + cy)
+            h[1, 1] = -0.2 - 0.3 * (cx + cy)
+            h[2, 2] = -0.4 + 0.8 * (cx + cy)  # the crossing band
+            h[0, 1] = h[1, 0] = 0.25 * (cx - cy)
+            h[0, 2] = h[2, 0] = 0.5
+            h[1, 2] = h[2, 1] = 0.35 * (cx + cy)
+            return h
+
+        nk = kgrid[0] * kgrid[1]
+        lines = [
+            "<PROJECTIONS>",
+            f'  <HEADER NUMBER_OF_BANDS="3" NUMBER_OF_K-POINTS="{nk}" NUMBER_OF_SPIN_COMPONENTS="1" '
+            'NUMBER_OF_ATOMIC_WFC="2" FERMI_ENERGY="0.0"/>',
+            "  <EIGENSTATES>",
+        ]
+        for ix in range(kgrid[0]):
+            for iy in range(kgrid[1]):
+                k = np.array([ix / kgrid[0], iy / kgrid[1], 0.0])
+                evals, evecs = np.linalg.eigh(h3(k))
+                lines.append(f"    <K-POINT>{k[0]:.8f} {k[1]:.8f} 0.0</K-POINT>")
+                lines.append("    <E>" + " ".join(f"{e / RYDBERG_TO_EV:.15f}" for e in evals) + "</E>")
+                lines.append("    <PROJS>")
+                for orb in range(2):  # A[band, orb] = <Phi_orb|psi_band> = evecs[orb, band]
+                    pairs = " ".join(f"{evecs[orb, b].real:.15f} {evecs[orb, b].imag:.15f}" for b in range(3))
+                    lines.append(f'      <ATOMIC_WFC index="{orb + 1}" spin="1">{pairs}</ATOMIC_WFC>')
+                lines.append("    </PROJS>")
+        xml_txt = "\n".join(lines + ["  </EIGENSTATES>", "</PROJECTIONS>"]) + "\n"
+
+        def block_error(selection: str) -> float:
+            res = eq.parse_qe_atomic_proj_wannier(
+                xml_txt, state_indices=[1, 2], kgrid=kgrid, energy_window_eV=(-50.0, 50.0), energy_unit="eV",
+                band_selection=selection, hopping_cutoff=1.0e-14, min_svd_singular_value=1.0e-6,
+            )
+            err = 0.0
+            for ix in range(kgrid[0]):
+                for iy in range(kgrid[1]):
+                    k = (ix / kgrid[0], iy / kgrid[1], 0.0)
+                    err = max(err, float(np.max(np.abs(res["wtb"].bloch_hamiltonian_meV(k, shift_fermi=False) - h3(np.array(k))[:2, :2]))))
+            return err
+
+        signal = 0.9  # the largest hopping of the target block
+        assert_falsifiable(
+            lambda selection: within(block_error(selection) / signal, 1.0e-9),
+            "smooth_window",
+            "top_weight",
+            what="target block from the smooth window",
+        )
+        with self.assertRaises(ValueError):
+            eq.parse_qe_atomic_proj_wannier(xml_txt, state_indices=[1, 2], kgrid=kgrid, band_selection="smooth_window",
+                                            window_smearing_eV=(0.0, 0.2))
 
     def test_cpp_thread_control_api_and_multithread_flex_parity(self) -> None:
         with self.assertRaises(ValueError):

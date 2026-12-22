@@ -2,6 +2,32 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **`run_flex_hartree_fock(pin_orbital_occupations=True)`** (`equipoise.fluctuation_flex_hf`): an orbital-diagonal static shift, found self-consistently, holds the orbital occupations of the dressed Green's function at those of the non-interacting state (`pin_tol`, `pin_mixing`; result field `occupation_pin_shift`, included in `wtb_effective`). Without it the dynamical self-energy moves electrons between the orbitals of a band-structure Hamiltonian (in a five-orbital d model it emptied bands that are full in the band structure). This is a double-counting convention. Needs `dynamic=True`; the outer loop is NumPy and each FLEX solve inside it uses the C++ kernel when it is built.
+- **`parse_qe_atomic_proj_wannier(band_selection="smooth_window", window_smearing_eV=...)`**: every band enters with an `erfc` weight at the window edges and `W(k)` is the closest isometry to the weighted overlaps. For target orbitals entangled with other bands, where the default top-weight selection is discontinuous in `k` or singular.
+- **Wave vector of the instability in the Stoner refusal of `run_flex`** (NumPy backend): the message names the channel and `q`, and the structured data carries `q_spin` and `q_charge`. The C++ backend does not report them yet.
+
+### Changed
+
+- **`run_flex_gap` refuses a normal state with `converged == False`** (`reason="normal_state_not_converged"`); `allow_unconverged=True` restores the former behaviour (solve and add a warning). The NumPy path of `run_flex_hartree_fock` now sets `flex.converged = False` when the Hartree-Fock loop did not converge, so the refusal also covers `run_flex_gap(out.flex)`.
+- **`fermi_surface(real_gauge_tol=1e-6)`**: the bound on `H_0(-k) - conj(H_0(k))` (relative to the largest element of `H_0`) was a fixed `1e-10`, which rejected Hamiltonians from band calculations for a residue of order `1e-9`.
+
+### Fixed
+
+- **`parse_qe_atomic_proj_wannier` phase and bra-ket conventions** (`equipoise.abinitio`). Results for models with more than one site per cell change; single-site quantities (on-site energies, same-site hoppings) do not.
+  - QE's atomic Bloch sums are already periodic in `k` (`Modules/atomic_wfc_mod.f90`: structure factor `exp(-i (k+G) . tau)`). The former default `sublattice_gauge="auto"` multiplied `H_ab(k)` by `exp(+- 2 pi i k . (f_a - f_b))` anyway, which made inter-site `H(R)` complex and wrong. The default is now `"none"`. `"auto"` now compares `"none"`, `"strip_plus"` and `"strip_minus"` and keeps the gauge with the smallest `max |Im H(R)|`; a strip gauge without orbital positions raises `ValueError` instead of doing nothing.
+  - `atomic_proj.xml` stores `<Phi_m|psi_n>` (`PP/src/projwfc.f90`), so `H_ij(k) = sum_n A[n, i] E_n conj(A[n, j])`. The parser used the transpose, which exchanged `H(R)` and `H(-R)`. `H_ij(R)` is now `<i, cell 0|H|j, cell R>`. Callers that flipped `R` by hand must stop doing so.
+  - `project_2d_kz_average=True` took the `Rz = 0` slice and dropped inter-layer hoppings whose lattice vector has `Rz != 0` (a bilayer pair split across the boundary of a body-centred primitive cell). The new `project_2d_method="kz0_slice"` (default) returns `sum_Rz H(Rx, Ry, Rz)`; `"kz_average"` keeps the old behaviour.
+  - The result adds `sublattice_gauge_chosen`, `sublattice_gauge_max_imag_hr_eV` and `max_imag_hr_eV`.
+
+### Tests
+
+- `tests/test_projected_wannier_landau_and_threads.py`: the projected-Wannier test built its XML with the phase the parser assumed, so it could not detect the errors above. It now checks the conventions on a real QE 7.6 output (`tests/data/qe76_o2_chain_atomic_proj.xml`, two O atoms on a chain): `H(R)` is real only in the `"none"` gauge, and the pi hopping decays with the true inter-atomic distance only for the correct bra-ket order. Negative controls: both strip gauges, the transposed model, and the `Rz = 0` slice in the 2D projection.
+- `tests/test_flex_occupation_pin_and_guards.py` (new): pinned occupations against the unpinned run, the refusal of an unconverged normal state, the nesting vector `q = (1/2, 1/2)` of the half-filled square lattice in the Stoner refusal, and the real-gauge tolerance (residue `1e-9` accepted, complex gauge `2e-2` refused). The smooth-window projection is checked against the exact target block of a three-band model, with the top-weight selection as negative control.
+
 ## [0.10.0] - 2026-12-21
 
 Equipoise 0.10.0 adds a multi-sublattice cluster expansion and C++20 / `kamestm` canonical swap Monte Carlo engine (`equipoise.cluster_expansion`), equation-of-state, $P\Delta V$ enthalpy convex-hull, solid-state reaction / dilute-solubility, and Landau soft-mode thermodynamics (`equipoise.phase_stability`), graded-panel Filon `tau` quadrature (`equipoise.fluctuation_filon`), bounded-memory frequency-chunked linearized Eliashberg, cross-grid `FLEX` / `FLEX+HF` warm-starting and pairing-instability / temperature sweeps (`equipoise.fluctuation_instability`), fermion `FTLM` and grand-canonical twist-averaged (`GCTA`) thermodynamics (`equipoise.tpq`), Quantum ESPRESSO `projwfc.x` / `atomic_proj.xml` projected-Wannier construction (`equipoise.abinitio`), readable symmetry-allowed tensor couplings (`equipoise.property_tensors`), adaptive distribution averaging (`equipoise.distribution_average`), and enforceable verification rules with an interactive verification map (`equipoise.verification`, `equipoise.verification_map`) reaching `77/77` strongly verified modules across `29` cross-check suites (`178` checks).

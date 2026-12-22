@@ -268,6 +268,27 @@ def _boson_to_tau(f_m: np.ndarray, grid: _Grid, c1: np.ndarray | float = 0.0) ->
 # =============================================================================
 
 
+def _stoner_wave_vectors_on_mesh(stat: np.ndarray, kernel: InteractionKernel, nk_tup: Tuple[int, ...]) -> Dict[str, List[float]]:
+    """Fractional wave vectors at which `X0 U^s` and `-X0 U^c` have their largest eigenvalue."""
+    u_s, u_c = _kernel_matrices_on_mesh(kernel, nk_tup)
+    n_p = stat.shape[-1]
+    st = np.asarray(stat).reshape(tuple(nk_tup) + (n_p, n_p))
+
+    def _on_mesh(u: np.ndarray) -> np.ndarray:
+        u = np.asarray(u)
+        return u.reshape(st.shape) if u.size == st.size else np.broadcast_to(u, st.shape)
+
+    u_s, u_c = _on_mesh(u_s), _on_mesh(u_c)
+    d, v = np.linalg.eigh(0.5 * (st + np.conj(np.swapaxes(st, -1, -2))))
+    root = (v * np.sqrt(np.maximum(d, 0.0))[..., None, :]) @ np.conj(np.swapaxes(v, -1, -2))
+    out: Dict[str, List[float]] = {}
+    for name, h in (("q_spin", root @ u_s @ root), ("q_charge", -(root @ u_c @ root))):
+        top = np.linalg.eigvalsh(0.5 * (h + np.conj(np.swapaxes(h, -1, -2))))[..., -1]
+        idx = np.unravel_index(int(np.argmax(top)), top.shape)
+        out[name] = [float(i) / float(n) for i, n in zip(idx, nk_tup)]
+    return out
+
+
 @dataclass
 class FlexState:
     """Mesh (`(n1, n2)` or `(n1, n2, n3)`), frequencies, `H_0(k)` and the pair basis shared by all FLEX quantities."""
@@ -748,10 +769,13 @@ def run_flex(
             # the step in interaction strength was too large for the current G: go half way first
             n_split += 1
             if n_split > max_ramp_splits or (frac - done_frac) < 1.0e-4:
+                q_inst = _stoner_wave_vectors_on_mesh(stat, kern, nk_tup)
+                which = "q_spin" if a_s >= a_c else "q_charge"
                 raise FluctuationPairingRefusal(
-                    f"The dressed Stoner factor reached 1 at interaction fraction {frac:g} (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}) "
+                    f"The dressed Stoner factor reached 1 at interaction fraction {frac:g} (alpha_S = {a_s:.4f}, alpha_C = {a_c:.4f}; "
+                    f"{'spin' if which == 'q_spin' else 'charge'} channel at q = {tuple(round(x, 4) for x in q_inst[which])} in reciprocal-lattice units) "
                     f"after {n_split - 1} refinements of the ramp; the self-consistent paramagnetic state was not reached.",
-                    {"reason": "flex_stoner_unstable", "fraction": float(frac), "last_converged_fraction": float(done_frac), "alpha_spin": a_s, "alpha_charge": a_c},
+                    {"reason": "flex_stoner_unstable", "fraction": float(frac), "last_converged_fraction": float(done_frac), "alpha_spin": a_s, "alpha_charge": a_c, **q_inst},
                 )
             targets.append(0.5 * (done_frac + frac))
             mix = max(0.5 * mix, 0.05) if (frac - done_frac) < 0.02 else mix

@@ -23,6 +23,15 @@ The static self-energy is momentum independent and is folded into the one-body H
 (`wtb_effective`); the dynamical part is solved by `run_flex` for that Hamiltonian, warm-started from
 the previous outer iteration. `dynamic=False` gives the Hartree-Fock state alone.
 
+Orbital occupations. `fluctuation_flex` keeps the frequency-independent real part that the
+dynamical self-energy acquires at the Fermi level. In a multi-orbital Hamiltonian from a band
+calculation this moves electrons between orbitals although the band calculation already fixed their
+occupations (it can open pockets of bands that are full in the band structure).
+`pin_orbital_occupations=True` adds an orbital-diagonal static shift, determined self-consistently,
+that holds the orbital occupations of the dressed Green's function at those of the non-interacting
+reference state. This is a double-counting convention, not a derived result; use it for
+Hamiltonians whose orbital occupations are meant to be those of the band calculation.
+
 Scope: paramagnetic state, no spin-orbit coupling, same-site pairs only. A charge instability of the
 mean field shows up as a failure to converge; no ordered state is constructed.
 """
@@ -103,6 +112,7 @@ class FlexHartreeFockResult:
     history: List[Dict[str, float]] = field(default_factory=list)
     backend_used: str = "python"
     warm_started: bool = False
+    occupation_pin_shift: np.ndarray = field(default_factory=lambda: np.zeros(0))  # (M,), zero mean; empty if not pinned
 
     def occupation_change_per_spin(self) -> np.ndarray:
         """Orbital occupations per spin minus those of the non-interacting reference state."""
@@ -141,6 +151,9 @@ def run_flex_hartree_fock(
     initial_sigma_static: np.ndarray | None = None,
     warm_from: FlexHartreeFockResult | FlexResult | None = None,
     use_cpp: bool = True,
+    pin_orbital_occupations: bool = False,
+    pin_tol: float = 1.0e-4,
+    pin_mixing: float = 0.7,
     **flex_kwargs: Any,
 ) -> FlexHartreeFockResult:
     """
@@ -162,6 +175,13 @@ def run_flex_hartree_fock(
     `dynamic=False` both use `hf_max_iter`. If a limit is reached, `converged` is `False` and the
     state of the last iteration is returned; in the C++ backend its Stoner factors are those of the
     interaction fraction that was reached (`history[-1]["fraction"]`).
+
+    `pin_orbital_occupations=True` (see the module docstring) holds the orbital occupations per spin
+    at those of the non-interacting state to within `pin_tol`, by an orbital-diagonal shift
+    `occupation_pin_shift` that is part of `wtb_effective` but not of `sigma_static`. The shift is
+    updated by a Newton step with the non-interacting response `d n_a / d eps_b`, damped by
+    `pin_mixing`. It needs `dynamic=True`; the outer loop is NumPy and each FLEX solve inside it uses
+    the C++ kernel when `use_cpp=True` and `equipoise_cpp` is available.
     """
     from .fluctuation_flex_gap import noninteracting_reference
 
@@ -226,7 +246,13 @@ def run_flex_hartree_fock(
         if flex_kwargs.get("initial_mu") is None:
             flex_kwargs["initial_mu"] = float(prev_fr.mu)
 
-    cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
+    pin = bool(pin_orbital_occupations)
+    if pin and not bool(dynamic):
+        raise ValueError("pin_orbital_occupations needs dynamic=True (the static state alone does not move the occupations in mode='relative').")
+    if pin and not 0.0 < float(pin_mixing) <= 1.0:
+        raise ValueError("pin_mixing must be in (0, 1].")
+
+    cpp_mod = _get_flex_cpp() if bool(use_cpp) and not pin else None
     if cpp_mod is not None:
         pair_factor = 1.5
         orb_factor = 3.0
@@ -442,24 +468,52 @@ def run_flex_hartree_fock(
         )
 
     py_flex_kwargs = dict(flex_kwargs)
+    pin_shift = np.zeros(m, dtype=np.float64)
+    pin_newton: np.ndarray | None = None
+    if pin:
+        # non-interacting response d n_a / d eps_b at fixed total density (singular along a uniform shift)
+        step = 0.5 * float(kT)
+        jac = np.zeros((m, m), dtype=np.float64)
+        n_free = np.real(np.diagonal(d_free))
+        for b in range(m):
+            bump = np.zeros((m, m), dtype=np.complex128)
+            bump[b, b] = step
+            st_b = replace(state0, h_k=h_k0 + bump)
+            mu_b, g_b = _solve_mu(st_b, None, mu_free)
+            jac[:, b] = (np.real(np.diagonal(_density_matrix_from_green(st_b, g_b, mu_b))) - n_free) / step
+        pin_newton = np.linalg.pinv(jac, rcond=1.0e-8)
     for it in range(1, int(hf_max_iter) + 1):
-        w_eff = _with_onsite(wtb, hf)
+        w_eff = _with_onsite(wtb, hf + np.diag(pin_shift))
         if res is not None and res.converged:
             py_flex_kwargs["initial_sigma"] = res.sigma
             py_flex_kwargs["initial_mu"] = res.mu
-        res = run_flex(w_eff, kernel, kT=kT, density=density, use_cpp=False, **py_flex_kwargs)
+        # with pinning the outer loop stays here and only the FLEX solve at fixed one-body terms goes to C++
+        res = run_flex(w_eff, kernel, kT=kT, density=density, use_cpp=bool(use_cpp) and pin, **py_flex_kwargs)
         dm = density_matrix(res)
         new = static_self_energy(kernel, dm - d_ref)
         diff = float(np.max(np.abs(new - hf)))
-        history.append({"iteration": float(it), "change": diff, "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)})
-        if diff <= float(hf_tol):
+        row = {"iteration": float(it), "change": diff, "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)}
+        pin_err = 0.0
+        if pin:
+            dn = np.real(np.diagonal(dm) - np.diagonal(d_free))
+            pin_err = float(np.max(np.abs(dn)))
+            row["occupation_error"] = pin_err
+        history.append(row)
+        if diff <= float(hf_tol) and pin_err <= float(pin_tol):
             converged = True
             break
         hf = (1.0 - float(hf_mixing)) * hf + float(hf_mixing) * new
+        if pin:
+            assert pin_newton is not None
+            pin_shift = pin_shift - float(pin_mixing) * (pin_newton @ dn)
+            pin_shift = pin_shift - float(np.mean(pin_shift))
     assert res is not None
+    if not (converged and res.converged):
+        res = replace(res, converged=False)
     return FlexHartreeFockResult(
         flex=res,
-        wtb_effective=_with_onsite(wtb, hf),
+        occupation_pin_shift=pin_shift if pin else np.zeros(0),
+        wtb_effective=_with_onsite(wtb, hf + np.diag(pin_shift)),
         sigma_static=hf,
         density_matrix=density_matrix(res),
         reference_density_matrix=d_ref,
@@ -468,7 +522,7 @@ def run_flex_hartree_fock(
         converged=bool(converged and res.converged),
         iterations=int(it),
         history=history,
-        backend_used="python",
+        backend_used=str(getattr(res, "backend_used", "python")),
         warm_started=bool(warm_hf or flex_kwargs.get("initial_sigma") is not None),
         _noninteracting=d_free,
     )
