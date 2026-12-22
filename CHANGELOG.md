@@ -17,6 +17,7 @@ All notable changes to Equipoise are listed here, newest first.
 
 ### Fixed
 
+- **Divergence of the occupation pin for almost full orbitals** (`run_flex_hartree_fock(pin_orbital_occupations=True)`): the update uses the non-interacting response `d n_a / d eps_b`, which is nearly singular when an orbital is almost full or empty, and one step could be several eV (then hundreds). No component of an update now exceeds `pin_max_step` (default `10 kT`). The fixed point is unchanged.
 - **`parse_qe_atomic_proj_wannier` phase and bra-ket conventions** (`equipoise.abinitio`). Results for models with more than one site per cell change; single-site quantities (on-site energies, same-site hoppings) do not.
   - QE's atomic Bloch sums are already periodic in `k` (`Modules/atomic_wfc_mod.f90`: structure factor `exp(-i (k+G) . tau)`). The former default `sublattice_gauge="auto"` multiplied `H_ab(k)` by `exp(+- 2 pi i k . (f_a - f_b))` anyway, which made inter-site `H(R)` complex and wrong. The default is now `"none"`. `"auto"` now compares `"none"`, `"strip_plus"` and `"strip_minus"` and keeps the gauge with the smallest `max |Im H(R)|`; a strip gauge without orbital positions raises `ValueError` instead of doing nothing.
   - `atomic_proj.xml` stores `<Phi_m|psi_n>` (`PP/src/projwfc.f90`), so `H_ij(k) = sum_n A[n, i] E_n conj(A[n, j])`. The parser used the transpose, which exchanged `H(R)` and `H(-R)`. `H_ij(R)` is now `<i, cell 0|H|j, cell R>`. Callers that flipped `R` by hand must stop doing so.

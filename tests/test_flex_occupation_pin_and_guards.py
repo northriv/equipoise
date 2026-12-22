@@ -77,6 +77,31 @@ class TestOccupationPin(unittest.TestCase):
 
 
 class TestGuards(unittest.TestCase):
+    def test_pin_step_cap_does_not_move_the_fixed_point(self) -> None:
+        """Reference kind: self-consistency (the fixed point does not depend on the step cap), with a negative control."""
+        wtb = _crystal_field_model()
+        kern = fp.kanamori_kernel([0, 0], 1.6, 0.24)
+        common = dict(density=2.6, mode="relative", tol=1.0e-6, hf_tol=1.0e-5, pin_orbital_occupations=True, pin_tol=1.0e-5, **_FLEX)
+        ref = fh.run_flex_hartree_fock(wtb, kern, **common)  # default cap 10 kT = 0.5: never active here
+        runs = {
+            "capped": fh.run_flex_hartree_fock(wtb, kern, pin_max_step=0.03, hf_max_iter=60, **common),
+            "cut_short": fh.run_flex_hartree_fock(wtb, kern, pin_max_step=0.03, hf_max_iter=3, **common),
+        }
+        self.assertTrue(runs["capped"].converged)
+        signal = float(np.max(np.abs(ref.occupation_pin_shift)))  # about 0.22
+        self.assertGreater(signal, 5 * 0.03)  # the cap is active for several updates
+        self.assertGreater(runs["capped"].iterations, ref.iterations)
+        # tolerance: 1e-3 of the shift. Negative control: three capped updates cannot have moved it more than 0.09.
+        assert_falsifiable(
+            lambda key: within(float(np.max(np.abs(runs[key].occupation_pin_shift - ref.occupation_pin_shift))) / signal, 1.0e-3),
+            "capped",
+            "cut_short",
+            what="pin shift independent of the step cap",
+        )
+        self.assertLessEqual(float(np.max(np.abs(runs["cut_short"].occupation_pin_shift))), 3 * 0.03 + 1.0e-12)  # analytic: bound of three capped steps
+        with self.assertRaises(ValueError):
+            fh.run_flex_hartree_fock(wtb, kern, pin_max_step=0.0, **common)
+
     def test_gap_equation_refuses_unconverged_normal_state(self) -> None:
         wtb = _crystal_field_model()
         kern = fp.kanamori_kernel([0, 0], 1.2, 0.18)

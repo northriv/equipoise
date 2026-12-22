@@ -154,6 +154,7 @@ def run_flex_hartree_fock(
     pin_orbital_occupations: bool = False,
     pin_tol: float = 1.0e-4,
     pin_mixing: float = 0.7,
+    pin_max_step: float | None = None,
     **flex_kwargs: Any,
 ) -> FlexHartreeFockResult:
     """
@@ -180,7 +181,9 @@ def run_flex_hartree_fock(
     at those of the non-interacting state to within `pin_tol`, by an orbital-diagonal shift
     `occupation_pin_shift` that is part of `wtb_effective` but not of `sigma_static`. The shift is
     updated by a Newton step with the non-interacting response `d n_a / d eps_b`, damped by
-    `pin_mixing`. It needs `dynamic=True`; the outer loop is NumPy and each FLEX solve inside it uses
+    `pin_mixing`, and no component of one update exceeds `pin_max_step` (default `10 kT`): an orbital
+    that is almost full or empty responds so weakly that the linear step would otherwise be several eV
+    and the iteration diverges. It needs `dynamic=True`; the outer loop is NumPy and each FLEX solve inside it uses
     the C++ kernel when `use_cpp=True` and `equipoise_cpp` is available.
     """
     from .fluctuation_flex_gap import noninteracting_reference
@@ -251,6 +254,9 @@ def run_flex_hartree_fock(
         raise ValueError("pin_orbital_occupations needs dynamic=True (the static state alone does not move the occupations in mode='relative').")
     if pin and not 0.0 < float(pin_mixing) <= 1.0:
         raise ValueError("pin_mixing must be in (0, 1].")
+    pin_cap = 10.0 * float(kT) if pin_max_step is None else float(pin_max_step)
+    if pin and not pin_cap > 0.0:
+        raise ValueError("pin_max_step must be positive.")
 
     cpp_mod = _get_flex_cpp() if bool(use_cpp) and not pin else None
     if cpp_mod is not None:
@@ -505,7 +511,12 @@ def run_flex_hartree_fock(
         hf = (1.0 - float(hf_mixing)) * hf + float(hf_mixing) * new
         if pin:
             assert pin_newton is not None
-            pin_shift = pin_shift - float(pin_mixing) * (pin_newton @ dn)
+            step_pin = float(pin_mixing) * (pin_newton @ dn)
+            step_pin = step_pin - float(np.mean(step_pin))
+            biggest = float(np.max(np.abs(step_pin)))
+            if biggest > pin_cap:  # trust region: the Jacobian is the non-interacting one and nearly singular for full orbitals
+                step_pin = step_pin * (pin_cap / biggest)
+            pin_shift = pin_shift - step_pin
             pin_shift = pin_shift - float(np.mean(pin_shift))
     assert res is not None
     if not (converged and res.converged):
