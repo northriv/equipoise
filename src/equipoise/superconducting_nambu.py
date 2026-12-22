@@ -93,12 +93,17 @@ from .fluctuation_pairing import (
     stoner_factors,
 )
 from .resonance import MU_B_PER_ION_TO_EMU_PER_MOL, knight_shift_from_susceptibility
+from .units import EV_TO_J, MEV_TO_J, PLANCK_HBAR_J_S, energy_to_mev
+
+_MU0_SI: float = 4.0e-7 * math.pi
 
 __all__ = [
     "NambuBdGResult",
     "NonlinearEliashbergResult",
     "SuperconductingSpectroscopyResult",
     "SuperfluidStiffnessResult",
+    "PearlScreeningResult",
+    "DynamicNambuSpinSusceptibilityResult",
     "ElectronicRamanResult",
     "pauli_project_orbital_gap",
     "lift_fermi_surface_gap_to_mesh",
@@ -110,9 +115,11 @@ __all__ = [
     "build_2d_bz_arpes_path",
     "compute_bogoliubov_arpes_cut",
     "compute_superfluid_stiffness",
+    "compute_pearl_and_london_lengths",
     "estimate_bkt_temperature",
     "compute_superconducting_electronic_raman",
     "nambu_spin_susceptibility_and_slope",
+    "compute_nambu_dynamic_spin_susceptibility",
     "superconducting_nmr_observables",
     "scan_superconducting_temperature_evolution",
 ]
@@ -1870,6 +1877,258 @@ def nambu_spin_susceptibility_and_slope(
     return res_d
 
 
+@dataclass
+class DynamicNambuSpinSusceptibilityResult:
+    """Finite-frequency 2D Nambu-Gor'kov bare & RPA spin susceptibility."""
+
+    omegas: np.ndarray  # (n_w,) [bdg.energy_unit]
+    eta: float
+    nk: Tuple[int, int]
+    q_frac: np.ndarray  # (n1, n2, 2)
+    pairs: PairBasis
+    x0: np.ndarray  # (n_w, n1, n2, P, P) complex retarded chi_0(q, w + i eta) or Matsubara chi_0(q, i Omega)
+    chi_spin: np.ndarray  # (n_w, n1, n2, P, P) complex spin-RPA susceptibility
+    chi_spin_density: np.ndarray  # (n_w, n1, n2, M, M) density-channel block
+    imag_chi0_density: np.ndarray  # (n_w, n1, n2, M, M) Hermitian dissipative part of chi_0
+    imag_chi_spin_density: np.ndarray  # (n_w, n1, n2, M, M) Hermitian dissipative part of chi_s
+    max_static_alpha_spin: float
+    min_imag_eigenvalue_raw_x0: float
+    min_imag_eigenvalue_raw_chis: float
+    n_q_total: int
+    n_q_computed: int
+    energy_unit: str
+    is_imaginary_frequency: bool = False
+    tc_claim_refused: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "omegas": [float(x) for x in self.omegas],
+            "eta": float(self.eta),
+            "nk": list(self.nk),
+            "max_static_alpha_spin": float(self.max_static_alpha_spin),
+            "min_imag_eigenvalue_raw_x0": float(self.min_imag_eigenvalue_raw_x0),
+            "min_imag_eigenvalue_raw_chis": float(self.min_imag_eigenvalue_raw_chis),
+            "n_q_total": int(self.n_q_total),
+            "n_q_computed": int(self.n_q_computed),
+            "energy_unit": str(self.energy_unit),
+            "is_imaginary_frequency": bool(self.is_imaginary_frequency),
+            "tc_claim_refused": bool(self.tc_claim_refused),
+        }
+
+
+def _herm_sym_last2(mat: np.ndarray) -> np.ndarray:
+    return 0.5 * (mat + np.conj(np.swapaxes(mat, -1, -2)))
+
+
+def compute_nambu_dynamic_spin_susceptibility(
+    bdg: NambuBdGResult,
+    kernel: InteractionKernel | None = None,
+    *,
+    omegas: Sequence[float] | np.ndarray = (0.0,),
+    eta: float | None = None,
+    pairs: PairBasis | None = None,
+    reduce_symmetry: bool = True,
+    imaginary_frequency: bool = False,
+    q_indices: Sequence[Tuple[int, int]] | None = None,
+    refuse_stoner_instability: bool = True,
+) -> DynamicNambuSpinSusceptibilityResult:
+    r"""
+    Evaluates the spin-singlet multi-orbital Nambu-Gor'kov dynamic bare spin bubble
+    `chi_0^SC(q, z)` and dynamic spin-RPA susceptibility
+    `chi_s^SC(q, z) = [I - chi_0^SC(q, z) U^s(q)]^-1 chi_0^SC(q, z)` at retarded real frequencies
+    `z = omega + i eta` (or bosonic Matsubara frequencies `z = i Omega_m` when
+    `imaginary_frequency=True`).
+
+    Causality-preserving point-group / `-q` orbit reduction:
+      Decomposes `chi_0(q, z) = H_re(q, w) + i H_im(q, w)` into two Hermitian pair-space operators
+      so `-q` conjugation maps `(H_re, H_im) -> (conj(H_re), conj(H_im))` without flipping `+i eta`.
+    """
+    if bdg.channel != "singlet":
+        raise FluctuationPairingRefusal(
+            "Spin-triplet superconducting dynamic spin susceptibility requires specifying d-vector orientation; "
+            "spin-singlet channel required.",
+            {"reason": "triplet_d_vector_orientation_required", "channel": bdg.channel},
+        )
+
+    w_arr = np.atleast_1d(np.asarray(omegas, dtype=np.float64)).reshape(-1)
+    if w_arr.size == 0:
+        raise ValueError("omegas must be non-empty.")
+
+    ns: NormalState = normal_state(bdg.wtb, nk=bdg.nk, kT=bdg.kT, mu=bdg.mu_normal, energy_unit=bdg.energy_unit)
+    n1, n2 = ns.nk
+    nq = n1 * n2
+    pb = kernel.pairs if kernel is not None else (same_site_pairs(ns.orbital_site_indices) if pairs is None else pairs)
+    p = pb.size
+    dens = np.asarray(pb.density_indices(), dtype=np.int64)
+    kT = float(bdg.kT)
+
+    if imaginary_frequency:
+        eta_use = 0.0
+    else:
+        eta_use = default_superconducting_nmr_broadening(bdg) if eta is None else float(eta)
+        if eta_use <= 0.0:
+            raise ValueError(f"eta must be strictly positive for real-frequency response (got {eta_use}).")
+
+    # Audit static spin Stoner factor across the full BZ before RPA solves
+    max_alpha_s = 0.0
+    if kernel is not None:
+        st_resp = nambu_spin_susceptibility_and_slope(
+            bdg,
+            None,
+            pairs=pb,
+            compute_x0=True,
+            compute_y0=False,
+            reduce_symmetry=bool(reduce_symmetry),
+            use_cpp=False,
+        )
+        _, h_s_static, _, _, _ = _stoner_spectra(st_resp["x0"], kernel)
+        max_alpha_s = float(np.max(np.linalg.eigvalsh(h_s_static)))
+        if bool(refuse_stoner_instability) and max_alpha_s >= 1.0:
+            raise FluctuationPairingRefusal(
+                f"Superconducting-state static spin Stoner factor alpha_S = {max_alpha_s:.4f} >= 1; "
+                "dynamic spin-RPA response is unstable.",
+                {"reason": "stoner_unstable", "alpha_spin": max_alpha_s},
+            )
+
+    if q_indices is not None:
+        rep_q = [(int(q1) % n1) * n2 + (int(q2) % n2) for q1, q2 in q_indices]
+        orbit_offsets = list(range(len(rep_q) + 1))
+        orbit_targets = list(rep_q)
+        orbit_conj = [0] * len(rep_q)
+    else:
+        rep_q, orbit_offsets, orbit_targets, orbit_conj = _build_nambu_q_orbit_tables(
+            ns, bdg.delta_k, bool(reduce_symmetry)
+        )
+
+    evals = np.asarray(bdg.evals, dtype=np.float64)
+    u_mat = np.asarray(bdg.u_mat, dtype=np.complex128)
+    v_mat = np.asarray(bdg.v_mat, dtype=np.complex128)
+    uf_c = np.conj(u_mat[:, :, pb.first, :])  # (n1, n2, P, 2M)
+    vs_c = np.conj(v_mat[:, :, pb.second, :])
+
+    i1_rev = (-np.arange(n1)) % n1
+    i2_rev = (-np.arange(n2)) % n2
+    e_rev = evals[i1_rev][:, i2_rev]
+    uf_rev = uf_c[i1_rev][:, i2_rev]
+    vs_rev = vs_c[i1_rev][:, i2_rev]
+
+    n_w = int(w_arr.size)
+    x0_all = np.zeros((n_w, nq, p, p), dtype=np.complex128)
+    him_all = np.zeros((n_w, nq, p, p), dtype=np.complex128)
+
+    for r_idx, iq in enumerate(rep_q):
+        s1, s2 = iq // n2, iq % n2
+        e_kt = np.roll(e_rev, shift=(-s1, -s2), axis=(0, 1))
+        uf_kt = np.roll(uf_rev, shift=(-s1, -s2), axis=(0, 1))
+        vs_kt = np.roll(vs_rev, shift=(-s1, -s2), axis=(0, 1))
+
+        e1 = evals[:, :, :, None]
+        e2 = -e_kt[:, :, None, :]
+        d = (e1 - e2).reshape(-1)
+        df = (_fermi(e1 / kT) - _fermi(e2 / kT)).reshape(-1)
+        neg_df = -df
+
+        a_t = uf_c[:, :, :, :, None] * vs_kt[:, :, :, None, :]
+        cb_t = vs_c[:, :, :, :, None] * uf_kt[:, :, :, None, :]
+        r_t = a_t - cb_t
+        xl_full = np.transpose(a_t, (2, 0, 1, 3, 4)).reshape(p, -1)
+        xr_full = np.transpose(r_t, (2, 0, 1, 3, 4)).reshape(p, -1)
+
+        o0, o1 = orbit_offsets[r_idx], orbit_offsets[r_idx + 1]
+        for iw in range(n_w):
+            wv = float(w_arr[iw])
+            if imaginary_frequency:
+                if abs(wv) <= 1.0e-15:
+                    w_re = _lindhard(e1, e2, kT).reshape(-1)
+                    w_im = np.zeros_like(w_re)
+                else:
+                    denom = d * d + wv * wv
+                    w_re = (neg_df * d) / denom
+                    w_im = (df * wv) / denom
+            else:
+                dpw = d + wv
+                denom = dpw * dpw + eta_use * eta_use
+                w_re = (neg_df * dpw) / denom
+                w_im = (df * eta_use) / denom
+
+            m_re = _herm_sym_last2(((xl_full * w_re[None, :]) @ np.conj(xr_full).T) / float(nq))
+            m_im = _herm_sym_last2(((xl_full * w_im[None, :]) @ np.conj(xr_full).T) / float(nq))
+            for oi in range(o0, o1):
+                jq = orbit_targets[oi]
+                if orbit_conj[oi]:
+                    h_r_t = np.conj(m_re)
+                    h_i_t = np.conj(m_im)
+                else:
+                    h_r_t = m_re
+                    h_i_t = m_im
+                him_all[iw, jq] = h_i_t
+                x0_all[iw, jq] = h_r_t + 1.0j * h_i_t
+
+    q_grid = _q_grid(n1, n2)
+    x0_grid = x0_all.reshape(n_w, n1, n2, p, p)
+    him_x0_grid = him_all.reshape(n_w, n1, n2, p, p)
+
+    pos_w_mask = w_arr > 0.0
+    if np.any(pos_w_mask) and not imaginary_frequency:
+        if q_indices is not None:
+            q_sel_lin = [(int(q1) % n1) * n2 + (int(q2) % n2) for q1, q2 in q_indices]
+            raw_d_x0 = him_all[pos_w_mask][:, q_sel_lin][:, :, dens][:, :, :, dens]
+        else:
+            raw_d_x0 = him_x0_grid[pos_w_mask][..., dens, :][..., :, dens]
+        min_im_x0 = float(np.min(np.linalg.eigvalsh(_herm_sym_last2(raw_d_x0))))
+    else:
+        min_im_x0 = 0.0
+
+    if kernel is not None:
+        u_s, _u_c = kernel.matrices_at(q_grid)
+        eye_p = np.eye(p, dtype=np.complex128)
+        chi_s_grid = np.zeros_like(x0_grid)
+        him_chis_grid = np.zeros_like(x0_grid)
+        for iw in range(n_w):
+            a_mat = eye_p[None, None, :, :] - x0_grid[iw] @ u_s
+            cs = np.linalg.solve(a_mat, x0_grid[iw])
+            chi_s_grid[iw] = cs
+            him_chis_grid[iw] = _herm_sym_last2((cs - np.conj(np.swapaxes(cs, -1, -2))) / (2.0j))
+    else:
+        chi_s_grid = x0_grid.copy()
+        him_chis_grid = him_x0_grid.copy()
+
+    if np.any(pos_w_mask) and not imaginary_frequency:
+        if q_indices is not None:
+            q_sel_lin = [(int(q1) % n1) * n2 + (int(q2) % n2) for q1, q2 in q_indices]
+            raw_d_cs = him_chis_grid.reshape(n_w, nq, p, p)[pos_w_mask][:, q_sel_lin][:, :, dens][:, :, :, dens]
+        else:
+            raw_d_cs = him_chis_grid[pos_w_mask][..., dens, :][..., :, dens]
+        min_im_chis = float(np.min(np.linalg.eigvalsh(_herm_sym_last2(raw_d_cs))))
+    else:
+        min_im_chis = 0.0
+
+    chi_s_dens = chi_s_grid[..., dens, :][..., :, dens]
+    im_x0_dens = him_x0_grid[..., dens, :][..., :, dens]
+    im_cs_dens = him_chis_grid[..., dens, :][..., :, dens]
+
+    return DynamicNambuSpinSusceptibilityResult(
+        omegas=w_arr,
+        eta=eta_use,
+        nk=(n1, n2),
+        q_frac=q_grid,
+        pairs=pb,
+        x0=x0_grid,
+        chi_spin=chi_s_grid,
+        chi_spin_density=chi_s_dens,
+        imag_chi0_density=im_x0_dens,
+        imag_chi_spin_density=im_cs_dens,
+        max_static_alpha_spin=max_alpha_s,
+        min_imag_eigenvalue_raw_x0=min_im_x0,
+        min_imag_eigenvalue_raw_chis=min_im_chis,
+        n_q_total=nq,
+        n_q_computed=len(rep_q),
+        energy_unit=str(bdg.energy_unit),
+        is_imaginary_frequency=bool(imaginary_frequency),
+        tc_claim_refused=True,
+    )
+
+
 def superconducting_nmr_observables(
     bdg: NambuBdGResult,
     nuclei: Sequence[NuclearSite],
@@ -2353,6 +2612,114 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
         paramagnetic_tensor=para,
         phase_stiffness_isotropic=js_iso,
         bkt_upper_bound_kT=0.5 * math.pi * js_iso,
+        tc_claim_refused=True,
+    )
+
+
+@dataclass
+class PearlScreeningResult:
+    """2D Pearl screening length `Lambda_Pearl = 2 lambda_L^2 / d` and effective 3D London depth `lambda_L`."""
+
+    kT: float
+    nk: Tuple[int, int]
+    superconducting: bool
+    energy_unit: str
+    layer_thickness_angstrom: float
+    phase_stiffness_isotropic: float
+    superfluid_weight_ds_isotropic: float
+    pearl_lambda_angstrom: float
+    pearl_lambda_x_angstrom: float
+    pearl_lambda_y_angstrom: float
+    london_lambda_3d_nm: float
+    bkt_upper_bound_kT: float
+    warnings: List[str] = field(default_factory=list)
+    tc_claim_refused: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kT": float(self.kT),
+            "nk": list(self.nk),
+            "superconducting": bool(self.superconducting),
+            "energy_unit": str(self.energy_unit),
+            "layer_thickness_angstrom": float(self.layer_thickness_angstrom),
+            "phase_stiffness_isotropic": float(self.phase_stiffness_isotropic),
+            "superfluid_weight_ds_isotropic": float(self.superfluid_weight_ds_isotropic),
+            "pearl_lambda_angstrom": float(self.pearl_lambda_angstrom),
+            "pearl_lambda_x_angstrom": float(self.pearl_lambda_x_angstrom),
+            "pearl_lambda_y_angstrom": float(self.pearl_lambda_y_angstrom),
+            "london_lambda_3d_nm": float(self.london_lambda_3d_nm),
+            "bkt_upper_bound_kT": float(self.bkt_upper_bound_kT),
+            "warnings": list(self.warnings),
+            "tc_claim_refused": bool(self.tc_claim_refused),
+        }
+
+
+def compute_pearl_and_london_lengths(
+    bdg_or_stiffness: NambuBdGResult | SuperfluidStiffnessResult,
+    *,
+    energy_unit: str | None = None,
+    layer_thickness_angstrom: float = 6.5,
+) -> PearlScreeningResult:
+    r"""
+    Converts the 2D superfluid phase stiffness `J_s^{ab}(T)` from `compute_superfluid_stiffness`
+    into the 2D Pearl magnetic screening length
+        `\Lambda_{\mathrm{Pearl}} = \frac{2 \lambda_L^2}{d} = \frac{\hbar^2}{2 \mu_0 e^2 J_s}`
+    [in `Angstrom`] and effective 3D London penetration depth `\lambda_L = \sqrt{\Lambda_{\mathrm{Pearl}} d / 2}`
+    [in `nm`]. Returns `+inf` when `J_s <= 0`.
+    """
+    d_A = float(layer_thickness_angstrom)
+    if d_A <= 0.0:
+        raise ValueError(f"layer_thickness_angstrom must be positive, got {d_A}.")
+
+    if isinstance(bdg_or_stiffness, NambuBdGResult):
+        st = compute_superfluid_stiffness(bdg_or_stiffness)
+        e_unit = str(bdg_or_stiffness.energy_unit) if energy_unit is None else str(energy_unit)
+    elif isinstance(bdg_or_stiffness, SuperfluidStiffnessResult):
+        st = bdg_or_stiffness
+        e_unit = "eV" if energy_unit is None else str(energy_unit)
+    else:
+        raise TypeError(
+            "bdg_or_stiffness must be a NambuBdGResult or SuperfluidStiffnessResult."
+        )
+
+    unit_to_J = energy_to_mev(1.0, e_unit) * MEV_TO_J
+    d_m = d_A * 1.0e-10
+    elem_q = EV_TO_J  # exact CODATA elementary charge e [C] == 1 eV / 1 V
+    pref_m = (PLANCK_HBAR_J_S ** 2) / (2.0 * _MU0_SI * (elem_q ** 2))
+
+    def _js_to_pearl_A(js_val: float) -> float:
+        js_J = float(js_val) * unit_to_J
+        if js_J <= 1.0e-35:
+            return float("inf")
+        return (pref_m / js_J) * 1.0e10
+
+    js_iso = float(st.phase_stiffness_isotropic)
+    lp_iso_A = _js_to_pearl_A(js_iso)
+    lp_x_A = _js_to_pearl_A(float(st.phase_stiffness_tensor[0, 0]))
+    lp_y_A = _js_to_pearl_A(float(st.phase_stiffness_tensor[1, 1]))
+    lam_3d_nm = math.sqrt(0.5 * (lp_iso_A * 1.0e-10) * d_m) * 1.0e9 if math.isfinite(lp_iso_A) else float("inf")
+
+    warnings: List[str] = []
+    if st.superconducting and js_iso <= 0.0:
+        warnings.append(
+            "Superconducting state has non-positive discrete phase stiffness J_s <= 0: "
+            "the k-mesh nk may be under-resolved relative to the gap scale Delta / bandwidth."
+        )
+
+    return PearlScreeningResult(
+        kT=float(st.kT),
+        nk=st.nk,
+        superconducting=bool(st.superconducting),
+        energy_unit=e_unit,
+        layer_thickness_angstrom=d_A,
+        phase_stiffness_isotropic=js_iso,
+        superfluid_weight_ds_isotropic=4.0 * js_iso,
+        pearl_lambda_angstrom=lp_iso_A,
+        pearl_lambda_x_angstrom=lp_x_A,
+        pearl_lambda_y_angstrom=lp_y_A,
+        london_lambda_3d_nm=lam_3d_nm,
+        bkt_upper_bound_kT=float(st.bkt_upper_bound_kT),
+        warnings=warnings,
         tc_claim_refused=True,
     )
 

@@ -27,6 +27,7 @@ Usage:
   python tools/check_verification_rules.py --diff-base origin/main   # only lines added since that ref
   python tools/check_verification_rules.py --all                     # every line (reports, exit 0)
   python tools/check_verification_rules.py --all --strict            # every line, non-zero exit
+  python tools/check_verification_rules.py --paths a.py b.py         # explicit test/cross-check files (strict)
 """
 
 from __future__ import annotations
@@ -214,11 +215,44 @@ def all_files() -> Iterable[str]:
     yield "src/equipoise/cross_check.py"
 
 
+def check_explicit_path(raw_path: str) -> List[Violation]:
+    """Checks an explicit file path (inside or outside `ROOT`) using V1 or V2/V3 rules."""
+    p = Path(raw_path)
+    if not p.is_file():
+        alt = ROOT / raw_path
+        if alt.is_file():
+            p = alt
+        else:
+            raise FileNotFoundError(f"Path not found: {raw_path}")
+    resolved = p.resolve()
+    try:
+        label = str(resolved.relative_to(ROOT.resolve()))
+    except ValueError:
+        label = str(raw_path)
+    lines = p.read_text(encoding="utf-8").splitlines()
+    is_cc = resolved == (ROOT / "src/equipoise/cross_check.py").resolve() or p.name == "cross_check.py"
+    out: List[Violation] = []
+    for idx in range(len(lines)):
+        if is_cc:
+            out.extend(check_cross_check_line(label, lines, idx))
+        else:
+            v = check_test_line(label, lines, idx)
+            if v is not None:
+                out.append(v)
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--diff-base", help="git ref; check only lines added since it (CI mode, non-zero exit on violation)")
     g.add_argument("--all", action="store_true", help="check every line (report; exit 0 unless --strict)")
+    g.add_argument(
+        "--paths",
+        nargs="+",
+        metavar="PATH",
+        help="check explicit test or cross_check file path(s) (non-zero exit on missing path or violation)",
+    )
     ap.add_argument("--strict", action="store_true", help="with --all: exit non-zero on any violation")
     args = ap.parse_args(argv)
 
@@ -227,6 +261,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         for rel, nums in sorted(added_lines_since(args.diff_base).items()):
             if _is_test_file(rel) or _is_cross_check(rel):
                 violations.extend(check_file(rel, nums))
+    elif args.paths:
+        for raw_p in args.paths:
+            try:
+                violations.extend(check_explicit_path(raw_p))
+            except FileNotFoundError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
     else:
         for rel in all_files():
             violations.extend(check_file(rel))
@@ -235,7 +276,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(v.format())
     n = len(violations)
     print(f"verification rules: {n} violation(s)" + ("" if n else " - OK"))
-    if n and (args.diff_base or args.strict):
+    if n and (args.diff_base or args.strict or args.paths):
         print("See docs/verification_policy.md. Tag the provenance of expected values, use worst()/within() in verdicts.")
         return 1
     return 0

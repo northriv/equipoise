@@ -1909,6 +1909,54 @@ def _infer_2d_q_cell_area(qs_2d: np.ndarray, site_area_angstrom2: float) -> floa
     return (4.0 * math.pi * math.pi) / max(1.0e-12, float(n_q) * float(site_area_angstrom2))
 
 
+def _resolve_sqw_frequency_factor(sqw_frequency_convention: str) -> Tuple[str, float]:
+    """Resolves `S(q, omega)` frequency integration convention to its `fourier_2pi` multiplier."""
+    key = str(sqw_frequency_convention).strip().lower()
+    if key == "fourier_2pi":
+        return key, 1.0
+    if key == "unit_area":
+        return key, 2.0 * math.pi
+    raise ValueError(
+        f"Unsupported sqw_frequency_convention {sqw_frequency_convention!r}; "
+        "expected 'fourier_2pi' (int dw/(2 pi) S = M0) or 'unit_area' (int dw S = M0)."
+    )
+
+
+def _validate_surface_side(surface_side: int) -> int:
+    sz = int(surface_side)
+    if sz not in (-1, 1):
+        raise ValueError(f"surface_side must be +1 (upper +z) or -1 (lower -z), got {surface_side!r}.")
+    return sz
+
+
+def _reciprocal_basis_2d(a1_2d: np.ndarray, a2_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Computes 2D reciprocal vectors `(b1, b2)` (`a_i . b_j = 2 pi delta_{ij}`) and positive cell area."""
+    det = float(a1_2d[0] * a2_2d[1] - a1_2d[1] * a2_2d[0])
+    area = abs(det)
+    if area < 1.0e-12:
+        raise ValueError("Degenerate 2D lattice vectors with near-zero cell area.")
+    b1 = (2.0 * math.pi / det) * np.array([a2_2d[1], -a2_2d[0]], dtype=np.float64)
+    b2 = (2.0 * math.pi / det) * np.array([-a1_2d[1], a1_2d[0]], dtype=np.float64)
+    return b1, b2, area
+
+
+def _pearl_screening_transmission(q_mag_m: np.ndarray, pearl_lambda_angstrom: float | None) -> np.ndarray:
+    """
+    Thin-film static Maxwell-London Pearl screening transmission factor:
+        `f_Pearl(Q) = Q / (Q + 1 / Lambda_Pearl)`
+    where `Lambda_Pearl = 2 lambda_L^2 / d`. Returns ones when `pearl_lambda_angstrom` is `None` or `+inf`.
+    """
+    if pearl_lambda_angstrom is None:
+        return np.ones_like(q_mag_m, dtype=np.float64)
+    lp_A = float(pearl_lambda_angstrom)
+    if math.isnan(lp_A) or lp_A <= 0.0:
+        raise ValueError(f"pearl_lambda_angstrom must be positive, +inf, or None, got {pearl_lambda_angstrom!r}.")
+    if math.isinf(lp_A):
+        return np.ones_like(q_mag_m, dtype=np.float64)
+    lp_m = lp_A * 1.0e-10
+    return q_mag_m / (q_mag_m + 1.0 / lp_m)
+
+
 def nv_stray_field_t1_rate(
     q_vectors_inv_angstrom: np.ndarray,
     sqw_at_nv_freq: np.ndarray,
@@ -1919,25 +1967,34 @@ def nv_stray_field_t1_rate(
     sample_g_factor: float = 2.0,
     sqw_is_magnetic_moment_meV_inv: bool = True,
     scalar_sqw_is_trace: bool = True,
+    sqw_frequency_convention: str = "fourier_2pi",
     site_area_angstrom2: float = 10.0,
     dq_area_inv_angstrom2: float | None = None,
+    surface_side: int = +1,
 ) -> Dict[str, Any]:
     r"""
     Evaluates the quantitative orientation- and `q`-dependent magnetostatic stray-field spin-lattice
     relaxation rate `1 / T_1` [`s^-1` and `us^-1`] of a nanoscale `NV^-` / `V_B^-` spin sensor at
-    standoff height `d` [in `Angstrom`] above a 2D magnetic layer (`F17`):
+    standoff height `d` [in `Angstrom`] above (`surface_side=+1`) or below (`surface_side=-1`) a 2D
+    magnetic layer (`F17`):
 
     - **Exact `3 x 3` Evanescent Dipolar Kernel**:
         `D_{\alpha\beta}(q_\parallel, d) = (\mu_0 / 2) |q_\parallel| e^{-|q_\parallel| d} w_\alpha(\hat{q}_\parallel) w_\beta(\hat{q}_\parallel)`,
-        `w(\hat{q}_\parallel) = (-i \hat{q}_x, -i \hat{q}_y, 1)`  (`D_{ab}(0, d) = 0`),
+        `w(\hat{q}_\parallel) = (-i s_z \hat{q}_x, -i s_z \hat{q}_y, 1)`  (`D_{ab}(0, d) = 0`),
+    - **Frequency Normalization (`sqw_frequency_convention`)**:
+        * `"fourier_2pi"` (default): `\int (d\omega / 2\pi) S(\omega) = M_0` (matches `single_ion_cef_lehmann_response`, `thermo_dynamics`, `multiplet_lattice`).
+        * `"unit_area"`: `\int d\omega\, S(\omega) = M_0` (matches `LinearSpinWaveModel.solve_spectrum`; automatically multiplied by `2\pi`).
     - **Transverse Sensor Contraction**:
         `S_{B_\perp}(\omega_s, d) = \int \frac{d^2 q}{(2\pi)^2} \mathrm{Tr}[ P_\perp(\hat{n}_s) D(q, d) S_{\mathrm{2D}}(q, \omega_s) D(q, d)^\dagger ]`,
         `1 / T_1(d) = \frac{1}{2} \gamma_e^2 S_{B_\perp}(\omega_s, d)`  [in `s^-1`],
       where `P_\perp(\hat{n}_s) = I_3 - \hat{n}_s \hat{n}_s^T` projects onto fluctuations perpendicular
       to `nv_axis`. For an uncorrelated 2D spin sheet (`S_{ab}(q, \omega_s) = S_0 \delta_{ab}`), this
       integral evaluates analytically to
-        `1 / T_1(d) = \frac{\gamma_e^2 \mu_0^2 (3 - n_{s,z}^2)}{64 \pi d^4} S_{\mathrm{2D}, 0} \propto d^{-4}`.
+        `1 / T_1(d) = \frac{3 \gamma_e^2 \mu_0^2 (3 - n_{s,z}^2)}{128 \pi d^4} S_{\mathrm{2D}, 0} \propto d^{-4}`.
     """
+    conv_key, freq_conv_factor = _resolve_sqw_frequency_factor(sqw_frequency_convention)
+    sz = _validate_surface_side(surface_side)
+
     qs_raw = np.asarray(q_vectors_inv_angstrom, dtype=np.float64)
     if qs_raw.ndim == 1:
         qs_raw = qs_raw[:, None]
@@ -1961,10 +2018,10 @@ def nv_stray_field_t1_rate(
     nz_mask = q_mag_A > 1.0e-15
     q_hat_2d[nz_mask] = qs_2d[nz_mask] / q_mag_A[nz_mask, None]
 
-    # Build w(q_hat) = (-i q_hat_x, -i q_hat_y, 1) for q != 0, and 0 at q == 0
+    # Build w(q_hat) = (-i s_z q_hat_x, -i s_z q_hat_y, 1) for q != 0, and 0 at q == 0
     w_vec = np.zeros((n_q, 3), dtype=np.complex128)
-    w_vec[nz_mask, 0] = -1.0j * q_hat_2d[nz_mask, 0]
-    w_vec[nz_mask, 1] = -1.0j * q_hat_2d[nz_mask, 1]
+    w_vec[nz_mask, 0] = -1.0j * float(sz) * q_hat_2d[nz_mask, 0]
+    w_vec[nz_mask, 1] = -1.0j * float(sz) * q_hat_2d[nz_mask, 1]
     w_vec[nz_mask, 2] = 1.0 + 0.0j
 
     # Dimensionless shape kernel K_{ab}(q_hat) = w_a w_b (NOT w_b^*!), and physical SI D_{ab}(q, d) [T / A]
@@ -1980,12 +2037,14 @@ def nv_stray_field_t1_rate(
     # Per-q contraction: Re Tr[ P_perp @ D(q, d) @ S_code(q, w) @ D(q, d)^dag ]
     ds_q = np.einsum("qab,qbc->qac", d_kernel_SI, sqw_q33)
     dsd_q = np.einsum("qac,qdc->qad", ds_q, d_kernel_SI.conj())
-    trace_perp_q = np.maximum(0.0, np.real(np.einsum("ad,qda->q", p_perp, dsd_q)))
+    raw_trace_perp_q = np.real(np.einsum("ad,qda->q", p_perp, dsd_q))
+    min_q_integrand_raw = float(np.min(raw_trace_perp_q)) if raw_trace_perp_q.size > 0 else 0.0
+    trace_perp_q = np.maximum(0.0, raw_trace_perp_q)
 
-    # Convert S_code [mu_eff^2 / meV] -> S_{m2D} [A^2 m^2 s] via (mu_eff^2 * hbar_meV_s / A_site_m2)
+    # Convert S_code [mu_eff^2 / meV] -> S_{m2D} [A^2 m^2 s] via freq_conv_factor * (mu_eff^2 * hbar_meV_s / A_site_m2)
     mu_eff_SI = _MU_B_SI if sqw_is_magnetic_moment_meV_inv else (float(sample_g_factor) * _MU_B_SI)
     a_site_m2 = max(1.0e-30, float(site_area_angstrom2) * 1.0e-20)
-    s2d_scale_SI = (mu_eff_SI ** 2) * _HBAR_MEV_S_SI / a_site_m2
+    s2d_scale_SI = freq_conv_factor * (mu_eff_SI ** 2) * _HBAR_MEV_S_SI / a_site_m2
 
     dq_A2 = float(_infer_2d_q_cell_area(qs_2d, site_area_angstrom2) if dq_area_inv_angstrom2 is None else dq_area_inv_angstrom2)
     dq_m2_over_4pi2 = (dq_A2 * 1.0e20) / (4.0 * math.pi * math.pi)
@@ -2014,6 +2073,9 @@ def nv_stray_field_t1_rate(
         "dq_area_inv_angstrom2": dq_A2,
         "dipolar_kernel_T_per_A": d_kernel_SI,
         "q_integrand_T2_per_A2_meV": trace_perp_q,
+        "min_q_integrand_raw": min_q_integrand_raw,
+        "sqw_frequency_convention": conv_key,
+        "surface_side": sz,
     }
 
 
@@ -2084,6 +2146,350 @@ def evaluate_uncorrelated_2d_sheet_t1_rate(
         "analytical_rates_per_s": exact_rates,
         "max_relative_error": float(np.max(np.abs(num_rates - exact_rates) / np.maximum(1.0e-300, exact_rates))),
         "fitted_log_log_exponent": slope,
+    }
+
+
+def evaluate_lswt_stray_field_t1_rate(
+    lswt_model: Any,
+    spin_dirs: np.ndarray,
+    standoff_distance_angstrom: float,
+    *,
+    probe_omega_meV: float = 0.0,
+    lattice_scale_angstrom: float = 1.0,
+    temperature_K: float = 0.0,
+    sigma_magnon_meV: float = 0.50,
+    n_q_1bz: int = 16,
+    nv_axis: Sequence[float] = (0.0, 0.0, 1.0),
+    sensor_g_factor: float = 2.0028,
+    surface_side: int = +1,
+    q_cutoff_factor: float = 11.0,
+    max_umklapp_shell: int = 6,
+    torque_tol_meV: float = 1.0e-7,
+) -> Dict[str, Any]:
+    r"""
+    Bridges `LinearSpinWaveModel.solve_spectrum` directly to `nv_stray_field_t1_rate` across
+    Umklapp-tiled extended 2D Brillouin zones, handling:
+      1. `unit_area` (`\int d\omega\, S = M_0`) -> `fourier_2pi` (`2\pi`) frequency conversion;
+      2. Gaussian `sigma_magnon_meV` -> `broadening_fwhm_meV = 2 \sqrt{2 \ln 2}\,\sigma`;
+      3. Per-spin `1 / M_{\mathrm{sub}}` LSWT normalization (`site_area_angstrom2 = A_{\mathrm{cell}} / M_{\mathrm{sub}}`),
+         guaranteeing exact supercell invariance;
+      4. Both magnon creation (`+omegas_meV`, `moment_structure_weights_plus_muB2`) and
+         annihilation (`-omegas_minus_meV`, `moment_structure_weights_minus_muB2`) branches.
+    """
+    d_A = float(standoff_distance_angstrom)
+    if d_A <= 0.0:
+        raise ValueError(f"standoff_distance_angstrom must be positive, got {d_A}")
+    a_scale = float(lattice_scale_angstrom)
+    if a_scale <= 0.0:
+        raise ValueError(f"lattice_scale_angstrom must be positive, got {a_scale}")
+    lv = getattr(lswt_model, "lattice_vectors", None)
+    if lv is None or np.asarray(lv).shape[0] < 2:
+        raise ValueError("lswt_model must define 2D lattice_vectors of shape (>= 2, >= 2).")
+    lv_arr = np.asarray(lv, dtype=np.float64)
+    a1_A = a_scale * lv_arr[0, :2]
+    a2_A = a_scale * lv_arr[1, :2]
+    b1_A, b2_A, cell_area_A2 = _reciprocal_basis_2d(a1_A, a2_A)
+    m_sub = int(lswt_model.num_sublattices)
+
+    q_target_A = float(q_cutoff_factor) / max(0.5, d_A)
+    g_min_A = min(float(np.linalg.norm(b1_A)), float(np.linalg.norm(b2_A)))
+    m_shell = max(0, min(int(max_umklapp_shell), int(math.ceil(q_target_A / max(1.0e-12, g_min_A)))))
+
+    nq_side = max(1, int(n_q_1bz))
+    nq_1bz = nq_side * nq_side
+    u_vals = (np.arange(nq_side, dtype=np.float64) + 0.5) / float(nq_side)
+    f_grid = np.array([(u1, u2) for u1 in u_vals for u2 in u_vals], dtype=np.float64)
+    shifts = np.array(
+        [(m1, m2) for m1 in range(-m_shell, m_shell + 1) for m2 in range(-m_shell, m_shell + 1)],
+        dtype=np.float64,
+    )
+    f_tiled = (f_grid[None, :, :] + shifts[:, None, :]).reshape(shifts.shape[0] * nq_1bz, 2)
+    q_par_A = f_tiled[:, 0:1] * b1_A[None, :] + f_tiled[:, 1:2] * b2_A[None, :]
+    q_mag_A = np.linalg.norm(q_par_A, axis=1)
+
+    keep_mask = q_mag_A <= (q_target_A + 1.5 * g_min_A)
+    # Always retain the m = (0, 0) 1BZ shell
+    i_zero_shift = (m_shell * (2 * m_shell + 1) + m_shell) * nq_1bz
+    keep_mask[i_zero_shift : i_zero_shift + nq_1bz] = True
+    q_par_keep = q_par_A[keep_mask]
+    q_model_3d = np.zeros((q_par_keep.shape[0], 3), dtype=np.float64)
+    q_model_3d[:, :2] = q_par_keep * a_scale
+
+    sig_m = max(1.0e-5, float(sigma_magnon_meV))
+    fwhm_m = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sig_m
+    spec = lswt_model.solve_spectrum(
+        q_model_3d,
+        spin_dirs=spin_dirs,
+        temperature_K=float(temperature_K),
+        broadening_fwhm_meV=fwhm_m,
+        torque_tol_meV=torque_tol_meV,
+    )
+
+    omegas_p = np.asarray(spec["omegas_meV"], dtype=np.float64)
+    omegas_m = np.asarray(spec["omegas_minus_meV"], dtype=np.float64)
+    w_plus = np.asarray(spec["moment_structure_weights_plus_muB2"], dtype=np.complex128)
+    w_minus = np.asarray(spec["moment_structure_weights_minus_muB2"], dtype=np.complex128)
+
+    om = float(probe_omega_meV)
+    norm_g = 1.0 / (math.sqrt(2.0 * math.pi) * sig_m)
+    gauss_p = norm_g * np.exp(-0.5 * (((om - omegas_p) / sig_m) ** 2))
+    gauss_m = norm_g * np.exp(-0.5 * (((om + omegas_m) / sig_m) ** 2))
+    sqw_m_q33 = np.einsum("qmab,qm->qab", w_plus, gauss_p) + np.einsum("qmab,qm->qab", w_minus, gauss_m)
+
+    dq_area_A2 = (4.0 * math.pi * math.pi) / (float(nq_1bz) * cell_area_A2)
+    out = nv_stray_field_t1_rate(
+        q_par_keep,
+        sqw_m_q33,
+        d_A,
+        nv_axis=nv_axis,
+        sensor_g_factor=sensor_g_factor,
+        sqw_is_magnetic_moment_meV_inv=True,
+        sqw_frequency_convention="unit_area",
+        site_area_angstrom2=cell_area_A2 / float(m_sub),
+        dq_area_inv_angstrom2=dq_area_A2,
+        surface_side=surface_side,
+    )
+    out.update(
+        {
+            "num_sublattices": m_sub,
+            "cell_area_angstrom2": cell_area_A2,
+            "n_umklapp_shells": m_shell,
+            "n_q_evaluated": int(q_par_keep.shape[0]),
+            "max_paraunitary_residual": float(spec["max_paraunitary_residual"]),
+            "dynamically_stable": bool(spec["dynamically_stable"]),
+            "lswt_warnings": list(spec["warnings"]),
+        }
+    )
+    return out
+
+
+def stray_field_singlet_triplet_gradient_rate(
+    q_vectors_inv_angstrom: np.ndarray,
+    sqw_at_transition_freq: np.ndarray,
+    standoff_distance_angstrom: float,
+    transition_dipole_angstrom: Sequence[complex] | np.ndarray = (0.0, 0.0, 0.7414 / math.sqrt(3.0)),
+    *,
+    probe_gamma_rad_s_T: float = 2.6752218708e8,
+    sample_g_factor: float = 2.0,
+    sqw_is_magnetic_moment_meV_inv: bool = True,
+    scalar_sqw_is_trace: bool = True,
+    sqw_frequency_convention: str = "fourier_2pi",
+    site_area_angstrom2: float = 10.0,
+    dq_area_inv_angstrom2: float | None = None,
+    kernel_mode: str = "gradient",
+    bond_vector_angstrom: Sequence[float] | np.ndarray | None = None,
+    orientation_directions: np.ndarray | None = None,
+    orientation_pair_weights: np.ndarray | None = None,
+    bond_length_angstrom: float = 0.7414,
+    pearl_lambda_angstrom: float | None = None,
+    layer_depths_angstrom: Sequence[float] | None = None,
+    layer_offsets_angstrom: Sequence[Sequence[float]] | None = None,
+    surface_side: int = +1,
+) -> Dict[str, Any]:
+    r"""
+    Evaluates the quantitative two-point magnetic-gradient (nuclear singlet-triplet spin-pair,
+    e.g., ortho-para `H_2` or singlet-NMR pair) evanescent relaxation rate `Gamma_{T -> S}` [`s^-1`]
+    at standoff distance `d` [`Angstrom`] above (`surface_side=+1`) or below (`surface_side=-1`)
+    a 2D or multi-layer magnetic / superconducting surface:
+
+        `\Gamma = \frac{\gamma_p^2}{12} \int \frac{d^2 q}{(2\pi)^2} \mu_0^2 |q|^2 e^{-2|q| d} f_{\mathrm{Pearl}}(|q|)^2 |M_{0n}(q)|^2 S_{\mathrm{ev}}(q, \omega_0)`
+
+    where:
+      - `kernel_mode="gradient"`: `|M_{0n}(q)|^2 = |q|^2 |w_s(\hat{q}) \cdot d_{0n}|^2` (scaling as `d^{-6}`
+        for an uncorrelated 2D sheet, with exact `2x` out-of-plane vs in-plane anisotropy);
+      - `kernel_mode="finite_bond"`: exact finite-bond `2 \sinh[(i q_\parallel \cdot r_\parallel - s_z |q| r_z) / 2]`
+        evaluated either at a fixed bond vector or integrated over `(orientation_directions, orientation_pair_weights)`;
+      - `layer_depths_angstrom`: if provided, treats `sqw_at_transition_freq` as a multi-layer / multi-orbital
+        spin-isotropic `(N_q, M, M)` density block projected to the surface via
+        `v_a(q) = \exp(-i q_\parallel \cdot \tau_a - |q| \Delta z_a)`.
+      - `pearl_lambda_angstrom`: optional thin-sheet Pearl screening length `\Lambda_{\mathrm{Pearl}} = 2 \lambda_L^2 / d`.
+    """
+    conv_key, freq_conv_factor = _resolve_sqw_frequency_factor(sqw_frequency_convention)
+    sz = _validate_surface_side(surface_side)
+
+    qs_raw = np.asarray(q_vectors_inv_angstrom, dtype=np.float64)
+    if qs_raw.ndim == 1:
+        qs_raw = qs_raw[:, None]
+    n_q, q_dim = qs_raw.shape
+    if q_dim == 1:
+        qs_2d = np.column_stack([qs_raw[:, 0], np.zeros(n_q, dtype=np.float64)])
+    else:
+        qs_2d = qs_raw[:, :2]
+
+    d_A = float(standoff_distance_angstrom)
+    if d_A <= 0.0:
+        raise ValueError(f"standoff_distance_angstrom must be positive, got {d_A}")
+
+    q_mag_A = np.linalg.norm(qs_2d, axis=1)
+    q_hat_2d = np.zeros_like(qs_2d)
+    nz_mask = q_mag_A > 1.0e-15
+    q_hat_2d[nz_mask] = qs_2d[nz_mask] / q_mag_A[nz_mask, None]
+    q_mag_m = q_mag_A * 1.0e10
+
+    w_vec = np.zeros((n_q, 3), dtype=np.complex128)
+    w_vec[nz_mask, 0] = -1.0j * float(sz) * q_hat_2d[nz_mask, 0]
+    w_vec[nz_mask, 1] = -1.0j * float(sz) * q_hat_2d[nz_mask, 1]
+    w_vec[nz_mask, 2] = 1.0 + 0.0j
+
+    f_pearl = _pearl_screening_transmission(q_mag_m, pearl_lambda_angstrom)
+    base_pref_q = (_MU0_SI ** 2) * (q_mag_m ** 2) * np.exp(-2.0 * q_mag_A * d_A) * (f_pearl ** 2)
+
+    # Surface spin/moment spectral weight projection
+    if layer_depths_angstrom is not None:
+        depths = np.asarray(layer_depths_angstrom, dtype=np.float64).reshape(-1)
+        m_lay = int(depths.size)
+        if m_lay == 0 or np.any(depths < 0.0):
+            raise ValueError("layer_depths_angstrom must be a non-empty sequence of non-negative depths.")
+        if layer_offsets_angstrom is None:
+            offsets = np.zeros((m_lay, 2), dtype=np.float64)
+        else:
+            offsets = np.asarray(layer_offsets_angstrom, dtype=np.float64).reshape(m_lay, 2)
+        sqw_mm = np.asarray(sqw_at_transition_freq, dtype=np.complex128)
+        if sqw_mm.shape != (n_q, m_lay, m_lay):
+            raise ValueError(
+                f"Expected multi-layer sqw shape ({n_q}, {m_lay}, {m_lay}), got {sqw_mm.shape}."
+            )
+        v_layer = np.zeros((n_q, m_lay), dtype=np.complex128)
+        for a in range(m_lay):
+            v_layer[:, a] = np.exp(-1.0j * (qs_2d @ offsets[a]) - q_mag_A * depths[a])
+        ev_spin_raw_q = np.real(np.einsum("qa,qab,qb->q", v_layer, sqw_mm, np.conj(v_layer)))
+    else:
+        sqw_q33, was_scalar = _normalize_sqw_3x3_per_q(sqw_at_transition_freq, n_q)
+        if was_scalar and scalar_sqw_is_trace:
+            sqw_q33 = sqw_q33 / 3.0
+        # Exact Halbach anisotropic evanescent projection: equals S_0 for S = S_0 I_3 since |w|^2 == 2
+        ev_spin_raw_q = 0.5 * np.real(np.einsum("qa,qab,qb->q", w_vec, sqw_q33, np.conj(w_vec)))
+
+    # Dimensionless two-point difference factor |M_{0n}(q)|^2
+    km = str(kernel_mode).strip().lower()
+    if km == "gradient":
+        d_vec_m = np.asarray(transition_dipole_angstrom, dtype=np.complex128).reshape(3) * 1.0e-10
+        d_dot_w = w_vec @ d_vec_m
+        diff_factor_sq_q = (q_mag_m ** 2) * (np.abs(d_dot_w) ** 2)
+    elif km == "finite_bond":
+        if orientation_directions is not None and orientation_pair_weights is not None:
+            r_dirs = np.asarray(orientation_directions, dtype=np.float64).reshape(-1, 3)
+            pair_w = np.asarray(orientation_pair_weights, dtype=np.complex128).reshape(r_dirs.shape[0])
+            r_vec_A = float(bond_length_angstrom) * r_dirs
+            diff_factor_sq_q = np.zeros(n_q, dtype=np.float64)
+            chunk = 1024
+            for i0 in range(0, n_q, chunk):
+                i1 = min(n_q, i0 + chunk)
+                qq = qs_2d[i0:i1]
+                qm = q_mag_A[i0:i1]
+                arg = 0.5 * (1.0j * (qq @ r_vec_A[:, :2].T) - float(sz) * qm[:, None] * r_vec_A[None, :, 2])
+                mat_el = (2.0 * np.sinh(np.clip(np.real(arg), -50.0, 50.0) + 1.0j * np.imag(arg))) @ pair_w
+                diff_factor_sq_q[i0:i1] = np.abs(mat_el) ** 2
+        else:
+            r_src = bond_vector_angstrom if bond_vector_angstrom is not None else np.real(transition_dipole_angstrom)
+            r_vec_A = np.asarray(r_src, dtype=np.float64).reshape(3)
+            arg = 0.5 * (1.0j * (qs_2d @ r_vec_A[:2]) - float(sz) * q_mag_A * r_vec_A[2])
+            fac = 2.0 * np.sinh(np.clip(np.real(arg), -50.0, 50.0) + 1.0j * np.imag(arg))
+            diff_factor_sq_q = np.abs(fac) ** 2
+    else:
+        raise ValueError(f"Unknown kernel_mode {kernel_mode!r}; expected 'gradient' or 'finite_bond'.")
+
+    raw_q = base_pref_q * diff_factor_sq_q * ev_spin_raw_q
+    min_q_integrand_raw = float(np.min(raw_q)) if raw_q.size > 0 else 0.0
+    clipped_q = np.maximum(0.0, raw_q)
+
+    mu_eff_SI = _MU_B_SI if sqw_is_magnetic_moment_meV_inv else (float(sample_g_factor) * _MU_B_SI)
+    a_site_m2 = max(1.0e-30, float(site_area_angstrom2) * 1.0e-20)
+    s2d_scale_SI = freq_conv_factor * (mu_eff_SI ** 2) * _HBAR_MEV_S_SI / a_site_m2
+
+    dq_A2 = float(_infer_2d_q_cell_area(qs_2d, site_area_angstrom2) if dq_area_inv_angstrom2 is None else dq_area_inv_angstrom2)
+    dq_m2_over_4pi2 = (dq_A2 * 1.0e20) / (4.0 * math.pi * math.pi)
+
+    field_diff_noise = s2d_scale_SI * dq_m2_over_4pi2 * float(np.sum(clipped_q))
+    rate_per_s = (1.0 / 12.0) * (float(probe_gamma_rad_s_T) ** 2) * field_diff_noise
+
+    return {
+        "q_magnitudes_inv_angstrom": q_mag_A,
+        "rate_per_s": rate_per_s,
+        "T_S_s": (1.0 / rate_per_s) if rate_per_s > 1.0e-300 else float("inf"),
+        "field_difference_noise_T2_per_Hz": field_diff_noise,
+        "dq_area_inv_angstrom2": dq_A2,
+        "min_q_integrand_raw": min_q_integrand_raw,
+        "q_integrand_T2_per_A2_meV": clipped_q,
+        "kernel_mode": km,
+        "sqw_frequency_convention": conv_key,
+        "surface_side": sz,
+    }
+
+
+def evaluate_uncorrelated_2d_sheet_gradient_rate(
+    standoff_distance_angstrom: float | Sequence[float],
+    transition_dipole_angstrom: Sequence[complex] | np.ndarray = (0.0, 0.0, 0.7414 / math.sqrt(3.0)),
+    *,
+    s0_per_component_meV_inv: float = 0.25,
+    probe_gamma_rad_s_T: float = 2.6752218708e8,
+    sample_g_factor: float = 2.0,
+    site_area_angstrom2: float = 10.0,
+    n_q_axis: int = 121,
+    q_cutoff_factor: float = 14.0,
+    kernel_mode: str = "gradient",
+    pearl_lambda_angstrom: float | None = None,
+) -> Dict[str, Any]:
+    r"""
+    Evaluates `stray_field_singlet_triplet_gradient_rate` on a converged 2D Cartesian wavevector
+    mesh `[-q_{\max}, +q_{\max}]^2` (`q_{\max} = q_{\mathrm{cutoff}} / d`) for an uncorrelated 2D
+    spin sheet `S_{\alpha\beta}(q, \omega_0) = S_0 \delta_{\alpha\beta}` and compares against the
+    closed-form unscreened `d^{-6}` analytical law:
+        `\Gamma_{\mathrm{exact}}(d) = \frac{5 \gamma_p^2 \mu_0^2}{64 \pi d^6} \left(\frac{|d_x|^2 + |d_y|^2}{2} + |d_z|^2\right) \frac{(g_{\mathrm{sample}} \mu_B)^2 \hbar_{\mathrm{meV\cdot s}}}{A_{\mathrm{site}}} S_0`.
+    """
+    d_arr = np.atleast_1d(np.asarray(standoff_distance_angstrom, dtype=np.float64)).reshape(-1)
+    d_vec_A = np.asarray(transition_dipole_angstrom, dtype=np.complex128).reshape(3)
+    d_vec_m = d_vec_A * 1.0e-10
+    d_aniso = 0.5 * (abs(d_vec_m[0]) ** 2 + abs(d_vec_m[1]) ** 2) + abs(d_vec_m[2]) ** 2
+
+    s2d_0 = ((float(sample_g_factor) * _MU_B_SI) ** 2) * _HBAR_MEV_S_SI * float(s0_per_component_meV_inv) / (
+        float(site_area_angstrom2) * 1.0e-20
+    )
+
+    num_rates = np.zeros(d_arr.size, dtype=np.float64)
+    exact_rates = np.zeros(d_arr.size, dtype=np.float64)
+    nq = max(41, int(n_q_axis))
+
+    for idx_d, d_A in enumerate(d_arr):
+        q_lim = float(q_cutoff_factor) / float(d_A)
+        ax_1d = np.linspace(-q_lim, +q_lim, nq, dtype=np.float64)
+        dq = float(ax_1d[1] - ax_1d[0])
+        qx, qy = np.meshgrid(ax_1d, ax_1d, indexing="ij")
+        q_grid = np.column_stack([qx.reshape(-1), qy.reshape(-1)])
+        s_ten = np.broadcast_to(
+            float(s0_per_component_meV_inv) * np.eye(3, dtype=np.float64),
+            (q_grid.shape[0], 3, 3),
+        )
+        rt = stray_field_singlet_triplet_gradient_rate(
+            q_grid,
+            s_ten,
+            float(d_A),
+            d_vec_A,
+            probe_gamma_rad_s_T=probe_gamma_rad_s_T,
+            sample_g_factor=sample_g_factor,
+            sqw_is_magnetic_moment_meV_inv=False,
+            site_area_angstrom2=site_area_angstrom2,
+            dq_area_inv_angstrom2=dq * dq,
+            kernel_mode=kernel_mode,
+            pearl_lambda_angstrom=pearl_lambda_angstrom,
+        )
+        num_rates[idx_d] = rt["rate_per_s"]
+        d_m = float(d_A) * 1.0e-10
+        exact_rates[idx_d] = (
+            5.0 * (float(probe_gamma_rad_s_T) ** 2) * (_MU0_SI ** 2) * d_aniso * s2d_0
+            / (64.0 * math.pi * (d_m ** 6))
+        )
+
+    slope = float("nan")
+    if d_arr.size >= 2:
+        slope = float(np.polyfit(np.log(d_arr), np.log(np.maximum(1.0e-300, num_rates)), 1)[0])
+
+    return {
+        "standoff_distances_A": d_arr,
+        "rates_per_s": num_rates,
+        "analytical_rates_per_s": exact_rates,
+        "max_relative_error": float(np.max(np.abs(num_rates - exact_rates) / np.maximum(1.0e-300, exact_rates))),
+        "fitted_power_law_exponent": slope,
     }
 
 

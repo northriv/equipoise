@@ -796,8 +796,17 @@ class RateEquationEngine:
             flux_err = abs(flux_out - pump_sum) / max(1.0e-30, pump_sum)
         else:
             # Closed or unpumped equilibrium nullspace M n = 0 with sum_i n_i = 1
-            # Use augmented least-squares [M; 1^T] n = [0; 1]
-            aug_a = np.vstack([m_mat, np.ones((1, self.n_nodes), dtype=np.float64)])
+            # Scale M by its infinity norm before augmented least-squares so ultra-small
+            # physical rates (<= 1e-14 s^-1) are never truncated by lstsq's rcond relative to 1^T.
+            m_scale = float(np.max(np.abs(m_mat))) if m_mat.size > 0 else 0.0
+            if self.n_nodes > 1 and (not math.isfinite(m_scale) or m_scale <= 0.0):
+                raise SolverRefusalError(
+                    f"Identically zero or non-finite unpumped rate matrix at T={t_k:g} K "
+                    "(disconnected levels with no unique steady state).",
+                    {"solver": "RateEquationEngine.solve_steady_state", "eligible": False},
+                )
+            m_scaled = (m_mat / m_scale) if m_scale > 0.0 else m_mat
+            aug_a = np.vstack([m_scaled, np.ones((1, self.n_nodes), dtype=np.float64)])
             aug_b = np.zeros(self.n_nodes + 1, dtype=np.float64)
             aug_b[-1] = 1.0
             pops, _, _, _ = np.linalg.lstsq(aug_a, aug_b, rcond=None)
@@ -805,7 +814,7 @@ class RateEquationEngine:
             s_p = float(np.sum(pops))
             if s_p > 0.0:
                 pops /= s_p
-            flux_err = float(np.linalg.norm(m_mat @ pops))
+            flux_err = float(np.linalg.norm(m_scaled @ pops))
 
         # Compute emission channel intensities I(ch)
         node_props = rm["node_properties"]
@@ -2108,8 +2117,16 @@ def _solve_liouvillian_steady_state(
         c_vec = np.asarray(trace_bra, dtype=np.complex128).reshape(n)
     c_conj = c_vec.conj()
 
+    l_scale = float(np.max(np.abs(l_mat))) if l_mat.size > 0 else 0.0
+    if n > 1 and (not math.isfinite(l_scale) or l_scale <= 0.0):
+        raise SolverRefusalError(
+            "Identically zero or non-finite Liouvillian superoperator has no unique steady state.",
+            {"solver": "OpticalCycleModel", "eligible": False},
+        )
+    l_scaled = (l_mat / l_scale) if (math.isfinite(l_scale) and l_scale > 0.0) else l_mat
+
     bordered = np.zeros((n + 1, n + 1), dtype=np.complex128)
-    bordered[:n, :n] = l_mat
+    bordered[:n, :n] = l_scaled
     bordered[:n, n] = c_conj
     bordered[n, :n] = c_vec
     rhs = np.zeros(n + 1, dtype=np.complex128)
@@ -2123,7 +2140,7 @@ def _solve_liouvillian_steady_state(
     except np.linalg.LinAlgError:
         pass
 
-    aug_a = np.vstack([l_mat, c_vec[None, :]])
+    aug_a = np.vstack([l_scaled, c_vec[None, :]])
     aug_b = np.zeros(n + 1, dtype=np.complex128)
     aug_b[-1] = 1.0
     sol, _, _, _ = np.linalg.lstsq(aug_a, aug_b, rcond=None)

@@ -198,14 +198,18 @@ from .fluctuation_instability import (
     run_flex_temperature_sweep,
 )
 from .superconducting_nambu import (
+    DynamicNambuSpinSusceptibilityResult,
     ElectronicRamanResult,
     NambuBdGResult,
     NonlinearEliashbergResult,
+    PearlScreeningResult,
     SuperconductingSpectroscopyResult,
     SuperfluidStiffnessResult,
     build_2d_bz_arpes_path,
     calibrate_nambu_coupling_to_instability,
     compute_bogoliubov_arpes_cut,
+    compute_nambu_dynamic_spin_susceptibility,
+    compute_pearl_and_london_lengths,
     compute_superconducting_electronic_raman,
     compute_superconducting_spectroscopy,
     compute_superfluid_stiffness,
@@ -345,7 +349,9 @@ from .resonance import (
     ZeroFieldSplittingData,
     canonicalize_quadrupole_frame,
     evaluate_defect_relaxometry_and_nmr_bridge,
+    evaluate_lswt_stray_field_t1_rate,
     evaluate_t1_recovery_master_curve,
+    evaluate_uncorrelated_2d_sheet_gradient_rate,
     evaluate_uncorrelated_2d_sheet_t1_rate,
     extract_empirical_lineshape_kernel,
     fibonacci_sphere_directions,
@@ -360,6 +366,7 @@ from .resonance import (
     point_dipole_field_tensor_T_per_muB,
     second_order_quadrupolar_shift,
     simulate_nqr_internal_field_spectrum,
+    stray_field_singlet_triplet_gradient_rate,
 )
 from .single_ion import (
     D_ORBITAL_NAMES,
@@ -1712,4 +1719,11 @@ __all__ = [
     "run_configurational_mc",
     "exact_configurational_thermodynamics",
     "audit_canonical_swap_detailed_balance",
+    "DynamicNambuSpinSusceptibilityResult",
+    "PearlScreeningResult",
+    "compute_nambu_dynamic_spin_susceptibility",
+    "compute_pearl_and_london_lengths",
+    "evaluate_lswt_stray_field_t1_rate",
+    "stray_field_singlet_triplet_gradient_rate",
+    "evaluate_uncorrelated_2d_sheet_gradient_rate",
 ]

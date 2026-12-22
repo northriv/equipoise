@@ -847,6 +847,7 @@ class LinearSpinWaveModel:
         spin_weights_plus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
         spin_weights_minus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
         moment_weights_plus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
+        moment_weights_minus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
         ins_mode_weights = np.zeros((n_q, m_sub), dtype=np.float64)
 
         delta_s_t0 = np.zeros(m_sub, dtype=np.float64)
@@ -915,28 +916,33 @@ class LinearSpinWaveModel:
                 p_perp = np.eye(3, dtype=np.float64)
 
             for nu in range(m_sub):
-                # Spin amplitude W^{(+)}_{nu}(q) & magnetic-moment amplitude M^{(+)}_{nu}(q) [mu_B]
+                # Spin amplitude W^{(+/-)}_{nu}(q) & magnetic-moment amplitude M^{(+/-)}_{nu}(q) [mu_B]
                 amp_s_plus = np.zeros(3, dtype=np.complex128)
                 amp_s_minus = np.zeros(3, dtype=np.complex128)
                 amp_m_plus = np.zeros(3, dtype=np.complex128)
+                amp_m_minus = np.zeros(3, dtype=np.complex128)
                 for mu in range(m_sub):
                     c_plus_vec = sqrt_s[mu] * (u_c[mu] * u_blk[mu, nu] + u_conj[mu] * vt_blk[mu, nu])
                     c_minus_vec = sqrt_s[mu] * (u_c[mu] * v_blk[mu, nu] + u_conj[mu] * ut_blk[mu, nu])
                     amp_s_plus += c_plus_vec
                     amp_s_minus += c_minus_vec
                     amp_m_plus += self.g_tensors[mu] @ c_plus_vec
+                    amp_m_minus += self.g_tensors[mu] @ c_minus_vec
                 amp_s_plus *= pref_w
                 amp_s_minus *= pref_w
                 amp_m_plus *= pref_w
+                amp_m_minus *= pref_w
 
                 w_sp_p = np.outer(amp_s_plus, np.conj(amp_s_plus))
                 w_sp_m = np.outer(amp_s_minus, np.conj(amp_s_minus))
                 w_mm_p = np.outer(amp_m_plus, np.conj(amp_m_plus))
+                w_mm_m = np.outer(amp_m_minus, np.conj(amp_m_minus))
 
                 bose_create = 1.0 + nb_plus[nu]
                 spin_weights_plus[iq, nu] = bose_create * w_sp_p
                 spin_weights_minus[iq, nu] = nb_minus[nu] * w_sp_m
                 moment_weights_plus[iq, nu] = bose_create * w_mm_p
+                moment_weights_minus[iq, nu] = nb_minus[nu] * w_mm_m
                 ins_mode_weights[iq, nu] = float(np.real(np.sum(p_perp * (bose_create * w_mm_p))))
 
         delta_s_t0 /= float(n_q)
@@ -1016,6 +1022,7 @@ class LinearSpinWaveModel:
             "max_diagonalization_residual": max_diag_res,
             "q_points": q3_arr.tolist(),
             "omegas_meV": omegas.tolist(),
+            "omegas_minus_meV": omegas_minus.tolist(),
             "omegas_GHz": (omegas * MEV_TO_GHZ).tolist(),
             "classical_coherent_energy_per_cell_meV": e_coh_cell,
             "classical_coherent_energy_per_spin_meV": e_coh_cell / float(m_sub),
@@ -1029,7 +1036,9 @@ class LinearSpinWaveModel:
             "ordered_spin_length_T": ordered_moment_T.tolist(),
             "one_over_s_order_valid": one_over_s_valid,
             "spin_structure_weights_plus": spin_weights_plus,
+            "spin_structure_weights_minus": spin_weights_minus,
             "moment_structure_weights_plus_muB2": moment_weights_plus,
+            "moment_structure_weights_minus_muB2": moment_weights_minus,
             "ins_unpolarized_mode_weights_muB2": ins_mode_weights.tolist(),
             "omega_grid_meV": w_grid.tolist(),
             "sqw_spin_trace_meV_inv": sqw_trace_map.tolist(),

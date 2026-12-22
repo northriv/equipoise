@@ -847,6 +847,8 @@ class PyrochloreSpinIceModel:
         enable_bkl_low_t: bool = True,
         use_stm_wavefront: bool = True,
         record_low_t_corr: bool = True,
+        snapshot_stride: int = 0,
+        max_snapshots_per_T: int = 64,
         use_cpp: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -854,7 +856,18 @@ class PyrochloreSpinIceModel:
         Runs KAME-style schedule-invariant Deterministic Concurrent Monte Carlo (CMC) across
         `temperatures_K` (automatically sorted high-`T` -> low-`T` for thermodynamic entropy
         integration from `ln 2`).
+
+        When `snapshot_stride > 0` (and `max_snapshots_per_T > 0`), records up to
+        `max_snapshots_per_T` spin configurations (`np.int8` `+1/-1` arrays of shape `(n_spins,)`)
+        per temperature every `snapshot_stride` measurement sweeps, returned under
+        `"sampled_sigmas_per_T"` ordered matching the returned descending `"temperatures_K"` grid
+        (and `None` when `snapshot_stride == 0`).
         """
+        if int(snapshot_stride) < 0:
+            raise ValueError(f"snapshot_stride must be non-negative, got {snapshot_stride}.")
+        if int(max_snapshots_per_T) < 0:
+            raise ValueError(f"max_snapshots_per_T must be non-negative, got {max_snapshots_per_T}.")
+
         if temperatures_K is None:
             # 28-replica grid spanning 60 K down to 0.15 K for accurate Ramirez entropy integration
             t_grid = np.geomspace(60.0, 0.15, 28, dtype=np.float64)
@@ -864,8 +877,11 @@ class PyrochloreSpinIceModel:
                 raise ValueError("All temperatures_K must be strictly positive.")
             t_grid = np.sort(t_raw)[::-1].copy()
 
+        want_snaps = (int(snapshot_stride) > 0) and (int(max_snapshots_per_T) > 0)
         force_py = os.environ.get("EQUIPOISE_PURE_PYTHON", "0") == "1"
-        can_cpp = bool(use_cpp and (not force_py) and (_cpp is not None) and hasattr(_cpp, "run_spin_ice_cmc"))
+        can_cpp = bool(
+            (not want_snaps) and use_cpp and (not force_py) and (_cpp is not None) and hasattr(_cpp, "run_spin_ice_cmc")
+        )
 
         with scoped_solver_run(action="run_spin_ice_cmc", family="pyrochlore_spin_ice", solver="spin_ice_cmc"):
             if can_cpp:
@@ -898,6 +914,8 @@ class PyrochloreSpinIceModel:
                     enable_bkl_low_t=bool(enable_bkl_low_t),
                     record_low_t_corr=bool(record_low_t_corr),
                     master_seed=int(seed),
+                    snapshot_stride=int(snapshot_stride) if want_snaps else 0,
+                    max_snapshots_per_T=int(max_snapshots_per_T),
                 )
 
         cv = np.asarray(raw["specific_heat_per_spin_kB"], dtype=np.float64)
@@ -971,6 +989,7 @@ class PyrochloreSpinIceModel:
                 else np.asarray(raw["spin_corr_low_T"], dtype=np.float64)
             ),
             "final_low_T_sigma": list(raw["final_low_T_sigma"]),
+            "sampled_sigmas_per_T": raw.get("sampled_sigmas_per_T") if want_snaps else None,
             "stm_commits": int(raw["stm_commits"]),
             "total_single_flips": int(raw["total_single_flips"]),
             "total_bkl_jumps": int(raw["total_bkl_jumps"]),

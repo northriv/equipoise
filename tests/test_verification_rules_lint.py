@@ -69,6 +69,27 @@ class TestVerificationRulesLint(unittest.TestCase):
     def test_repository_cross_check_module_is_clean(self) -> None:
         self.assertEqual(lint.check_file("src/equipoise/cross_check.py"), [])
 
+    def test_paths_mode_checks_external_files_and_flags_violations(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            bad_file = tmp / "test_external_bad.py"
+            bad_file.write_text(
+                "def test_x():\n    assert abs(val - 0.05125) < 1e-4\n",
+                encoding="utf-8",
+            )
+            good_file = tmp / "test_external_good.py"
+            good_file.write_text(
+                "def test_x():\n    # analytic: 1/(2 pi^2)\n    assert abs(val - 0.05125) < 1e-4\n",
+                encoding="utf-8",
+            )
+            missing_file = tmp / "does_not_exist.py"
+
+            self.assertEqual(lint.main(["--paths", str(bad_file)]), 1)
+            self.assertEqual(lint.main(["--paths", str(good_file)]), 0)
+            self.assertEqual(lint.main(["--paths", str(missing_file)]), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
