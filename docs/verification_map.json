@@ -3,7 +3,7 @@
  "all_passed": true,
  "num_passed": 29,
  "num_total": 29,
- "total_elapsed_s": 424.0464,
+ "total_elapsed_s": 423.7994,
  "items": [
   {
    "suite": "kitaev_representations",
@@ -4317,10 +4317,10 @@
     "Multiplet_Kronecker_ED"
    ],
    "metric_name": "max relative discrepancy across DFPT, elasticity, quadrature, CEF superposition, NMR fit, Edlen & multiplet ED",
-   "measured_discrepancy": 0.004707429926253864,
+   "measured_discrepancy": 0.0034689000698914433,
    "tolerance": 0.02,
    "passed": true,
-   "elapsed_s": 6.766,
+   "elapsed_s": 1.5977,
    "details": {
     "dfpt_lst_err": 8.713030297258229e-13,
     "elasticity_rel_err": 2.4615400662861815e-14,
@@ -4420,7 +4420,7 @@
     },
     {
      "name": "cluster_expansion_sanchez_holdout_and_detailed_balance",
-     "measured": 6.916147988086594e-11,
+     "measured": 6.915700016970985e-11,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "analytic",
@@ -4441,12 +4441,12 @@
     },
     {
      "name": "cluster_expansion_swap_mc_vs_exact_enumeration",
-     "measured": 0.7211171037906641,
+     "measured": 0.4490907724004269,
      "tolerance": 3.5,
      "passed": true,
      "reference_kind": "independent_implementation",
      "signal_scale": 0.7721228614926405,
-     "tolerance_to_signal": 0.022847890661974107,
+     "tolerance_to_signal": 0.027034958166084356,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -4459,8 +4459,29 @@
       "inline_exact_enumeration"
      ],
      "reference": "direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference",
-     "error_bar": 0.0050403939191412655,
+     "error_bar": 0.005964088359865966,
      "exact_reference": "exact_enumeration"
+    },
+    {
+     "name": "melt_growth_calphad_scheil_and_markov_analytic",
+     "measured": 0.00015025529472582335,
+     "tolerance": 0.005,
+     "passed": true,
+     "reference_kind": "analytic",
+     "signal_scale": 1.0,
+     "tolerance_to_signal": 0.005,
+     "weak": false,
+     "weak_reasons": [],
+     "note": "",
+     "details": {},
+     "weakness": "",
+     "subject": [
+      "melt_growth"
+     ],
+     "against": [],
+     "reference": "Gibbs-Duhem identity, Schroeder-van Laar liquidus, Scheil power law & 1D Ising transfer matrix",
+     "error_bar": null,
+     "exact_reference": ""
     },
     {
      "name": "distribution_average_vs_closed_form_gaussian_sphere",
