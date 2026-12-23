@@ -155,6 +155,7 @@ def run_flex_hartree_fock(
     pin_tol: float = 1.0e-4,
     pin_mixing: float = 0.7,
     pin_max_step: float | None = None,
+    initial_pin_shift: np.ndarray | None = None,
     **flex_kwargs: Any,
 ) -> FlexHartreeFockResult:
     """
@@ -191,8 +192,10 @@ def run_flex_hartree_fock(
     md = str(mode).strip().lower()
     if md not in ("relative", "full"):
         raise ValueError("mode must be 'relative' or 'full'.")
-    if not 0.0 < float(hf_mixing) <= 1.0:
-        raise ValueError("hf_mixing must be in (0, 1].")
+    if not (bool(np.isfinite(float(hf_mixing))) and 0.0 < float(hf_mixing) <= 1.0):
+        raise ValueError("hf_mixing must be finite and in (0, 1].")
+    if not (bool(np.isfinite(float(hf_tol))) and float(hf_tol) > 0.0):
+        raise ValueError("hf_tol must be positive finite.")
     if int(hf_max_iter) < 1:
         raise ValueError("hf_max_iter must be >= 1.")
 
@@ -215,6 +218,8 @@ def run_flex_hartree_fock(
                 )
             if initial_sigma_static is None:
                 initial_sigma_static = warm_from.sigma_static
+            if initial_pin_shift is None and warm_from.occupation_pin_shift.size == m_orb:
+                initial_pin_shift = warm_from.occupation_pin_shift
             if bool(dynamic) and flex_kwargs.get("initial_sigma") is None:
                 flex_kwargs["initial_sigma"] = warm_from.flex
             if flex_kwargs.get("initial_mu") is None:
@@ -252,11 +257,13 @@ def run_flex_hartree_fock(
     pin = bool(pin_orbital_occupations)
     if pin and not bool(dynamic):
         raise ValueError("pin_orbital_occupations needs dynamic=True (the static state alone does not move the occupations in mode='relative').")
-    if pin and not 0.0 < float(pin_mixing) <= 1.0:
-        raise ValueError("pin_mixing must be in (0, 1].")
+    if pin and not (bool(np.isfinite(float(pin_tol))) and float(pin_tol) > 0.0):
+        raise ValueError("pin_tol must be positive finite.")
+    if pin and not (bool(np.isfinite(float(pin_mixing))) and 0.0 < float(pin_mixing) <= 1.0):
+        raise ValueError("pin_mixing must be finite and in (0, 1].")
     pin_cap = 10.0 * float(kT) if pin_max_step is None else float(pin_max_step)
-    if pin and not pin_cap > 0.0:
-        raise ValueError("pin_max_step must be positive.")
+    if pin and not (bool(np.isfinite(pin_cap)) and pin_cap > 0.0):
+        raise ValueError("pin_max_step must be positive finite.")
 
     cpp_mod = _get_flex_cpp() if bool(use_cpp) and not pin else None
     if cpp_mod is not None:
@@ -474,7 +481,12 @@ def run_flex_hartree_fock(
         )
 
     py_flex_kwargs = dict(flex_kwargs)
-    pin_shift = np.zeros(m, dtype=np.float64)
+    warm_pin = bool(pin and initial_pin_shift is not None)
+    if warm_pin:
+        pin_shift = np.array(initial_pin_shift, dtype=np.float64, copy=True).reshape(m)
+        pin_shift = pin_shift - float(np.mean(pin_shift))
+    else:
+        pin_shift = np.zeros(m, dtype=np.float64)
     pin_newton: np.ndarray | None = None
     if pin:
         # non-interacting response d n_a / d eps_b at fixed total density (singular along a uniform shift)
@@ -508,16 +520,17 @@ def run_flex_hartree_fock(
         if diff <= float(hf_tol) and pin_err <= float(pin_tol):
             converged = True
             break
-        hf = (1.0 - float(hf_mixing)) * hf + float(hf_mixing) * new
-        if pin:
-            assert pin_newton is not None
-            step_pin = float(pin_mixing) * (pin_newton @ dn)
-            step_pin = step_pin - float(np.mean(step_pin))
-            biggest = float(np.max(np.abs(step_pin)))
-            if biggest > pin_cap:  # trust region: the Jacobian is the non-interacting one and nearly singular for full orbitals
-                step_pin = step_pin * (pin_cap / biggest)
-            pin_shift = pin_shift - step_pin
-            pin_shift = pin_shift - float(np.mean(pin_shift))
+        if it < int(hf_max_iter):
+            hf = (1.0 - float(hf_mixing)) * hf + float(hf_mixing) * new
+            if pin:
+                assert pin_newton is not None
+                step_pin = float(pin_mixing) * (pin_newton @ dn)
+                step_pin = step_pin - float(np.mean(step_pin))
+                biggest = float(np.max(np.abs(step_pin)))
+                if biggest > pin_cap:  # trust region: the Jacobian is the non-interacting one and nearly singular for full orbitals
+                    step_pin = step_pin * (pin_cap / biggest)
+                pin_shift = pin_shift - step_pin
+                pin_shift = pin_shift - float(np.mean(pin_shift))
     assert res is not None
     if not (converged and res.converged):
         res = replace(res, converged=False)
@@ -534,6 +547,6 @@ def run_flex_hartree_fock(
         iterations=int(it),
         history=history,
         backend_used=str(getattr(res, "backend_used", "python")),
-        warm_started=bool(warm_hf or flex_kwargs.get("initial_sigma") is not None),
+        warm_started=bool(warm_hf or warm_pin or flex_kwargs.get("initial_sigma") is not None),
         _noninteracting=d_free,
     )

@@ -182,6 +182,7 @@ class PairingInstabilityPoint:
     warm_started_gap: bool
     n_stream_chunks: int
     elapsed_s: float
+    converged: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -190,6 +191,7 @@ class PairingInstabilityPoint:
             "n_freq": int(self.n_freq),
             "omega_cutoff": float(self.omega_cutoff),
             "stable": bool(self.stable),
+            "converged": bool(self.converged),
             "refusal_reason": str(self.refusal_reason),
             "alpha_spin": float(self.alpha_spin),
             "alpha_charge": float(self.alpha_charge),
@@ -623,6 +625,31 @@ def find_pairing_instability_temperature(
                     "Dressed FLEX state reached Stoner boundary.",
                     {"reason": "stoner_unstable", "alpha_spin": fr.alpha_spin, "alpha_charge": fr.alpha_charge},
                 )
+            if not state_conv:
+                warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}.")
+                pt_nc = PairingInstabilityPoint(
+                    kT=kt_val,
+                    temperature_K=_kt_to_kelvin(kt_val, energy_unit),
+                    n_freq=nf_cur,
+                    omega_cutoff=om_actual,
+                    stable=False,
+                    refusal_reason="normal_state_not_converged",
+                    alpha_spin=float(fr.alpha_spin),
+                    alpha_charge=float(fr.alpha_charge),
+                    alpha_spin_bare=float(fr.alpha_spin_bare),
+                    leading_eigenvalue=None,
+                    leading_irrep=None,
+                    is_s_plus_minus=None,
+                    flex_iterations=state_iters,
+                    gap_iterations=0,
+                    warm_started_sigma=state_warm,
+                    warm_started_gap=False,
+                    n_stream_chunks=1,
+                    elapsed_s=time.perf_counter() - t_pt,
+                    converged=False,
+                )
+                eval_cache[kt_val] = pt_nc
+                return pt_nc
             ns_2d = (
                 normal_state(wtb_for_fs, nk=nk_2d, kT=kt_val, density=density, shift_fermi=shift_fermi)
                 if len(nk_tup) == 2
@@ -645,7 +672,9 @@ def find_pairing_instability_temperature(
             )
         except FluctuationPairingRefusal as exc:
             reason = str(exc.structured.get("reason", "refused"))
-            if reason in ("stoner_unstable", "flex_stoner_unstable"):
+            if reason in ("stoner_unstable", "flex_stoner_unstable", "normal_state_not_converged"):
+                if reason == "normal_state_not_converged":
+                    warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}.")
                 pt_u = PairingInstabilityPoint(
                     kT=kt_val,
                     temperature_K=_kt_to_kelvin(kt_val, energy_unit),
@@ -665,6 +694,7 @@ def find_pairing_instability_temperature(
                     warm_started_gap=False,
                     n_stream_chunks=1,
                     elapsed_s=time.perf_counter() - t_pt,
+                    converged=(reason != "normal_state_not_converged"),
                 )
                 eval_cache[kt_val] = pt_u
                 return pt_u
@@ -756,9 +786,10 @@ def find_pairing_instability_temperature(
     coarse_kts = np.geomspace(kt_hi_bound, kt_lo_bound, max(2, int(n_coarse_steps)))
     pt_hi = _eval_point(float(coarse_kts[0]))
     if not pt_hi.stable or pt_hi.leading_eigenvalue is None:
+        fail_status = "normal_state_not_converged" if pt_hi.refusal_reason == "normal_state_not_converged" else "stoner_instability_first"
         return _finalize(
-            "stoner_instability_first",
-            stoner_bracket=(pt_hi.kT, pt_hi.kT),
+            fail_status,
+            stoner_bracket=(pt_hi.kT, pt_hi.kT) if fail_status == "stoner_instability_first" else None,
         )
     if pt_hi.leading_eigenvalue >= targ - float(lambda_abs_tol):
         if abs(pt_hi.leading_eigenvalue - targ) <= float(lambda_abs_tol):
@@ -801,9 +832,10 @@ def find_pairing_instability_temperature(
                     u_st = u_mid
             if found_paramag_crossing:
                 break
+            hit_stoner = pt_c.refusal_reason in ("stoner_unstable", "flex_stoner_unstable")
             return _finalize(
-                "stoner_instability_first",
-                stoner_bracket=(math.exp(u_un), math.exp(u_st)),
+                "stoner_instability_first" if hit_stoner else "normal_state_not_converged",
+                stoner_bracket=(math.exp(u_un), math.exp(u_st)) if hit_stoner else None,
             )
 
         if pt_c.leading_eigenvalue >= targ:
@@ -1264,43 +1296,52 @@ def run_flex_temperature_sweep(
         g_conv = False
         g_iters = 0
         g_warm = False
+        pt_refusal = "" if stable_pt else "stoner_unstable"
+        if stable_pt and not state_conv:
+            pt_refusal = "normal_state_not_converged"
+            warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}; gap solve skipped.")
 
-        if solve_gap and stable_pt:
+        if solve_gap and stable_pt and state_conv:
             wtb_fs = wtb if hf_res is None else hf_res.wtb_effective
             ns_2d = (
                 normal_state(wtb_fs, nk=nk_2d, kT=kt_val, density=float(density), shift_fermi=shift_fermi)
                 if len(nk_tup) == 2
                 else None
             )
-            g_out = run_flex_gap(
-                fr,
-                ns=ns_2d,
-                channel=ch,
-                vertices=(vtx,),
-                n_eig=gap_n_eig,
-                max_iter=gap_max_iter,
-                tol=gap_tol,
-                nk_fs=nk_fs,
-                seed=int(seed) + idx,
-                initial_gap=prev_gap if warm_start else None,
-                initial_gap_kT=prev_kt if warm_start else None,
-                warm_start_noise=warm_start_noise,
-                use_cpp=use_cpp,
-            )
-            ent = g_out["solutions"][vtx]
-            gsol: FlexGapSolution = ent["solution"]
-            lam_val, irrep_lbl, spm_flag = _pick_gap_label(
-                ent.get("classification", []),
-                ent.get("eigenvalues", []),
-                lead_fs_even=ent.get("leading_fermi_surface_even"),
-            )
-            g_conv = bool(gsol.converged)
-            g_iters = int(gsol.iterations)
-            g_warm = bool(gsol.warm_started)
-            tot_gap_it += g_iters
-            if g_conv:
-                prev_gap = gsol
-                prev_kt = kt_val
+            try:
+                g_out = run_flex_gap(
+                    fr,
+                    ns=ns_2d,
+                    channel=ch,
+                    vertices=(vtx,),
+                    n_eig=gap_n_eig,
+                    max_iter=gap_max_iter,
+                    tol=gap_tol,
+                    nk_fs=nk_fs,
+                    seed=int(seed) + idx,
+                    initial_gap=prev_gap if warm_start else None,
+                    initial_gap_kT=prev_kt if warm_start else None,
+                    warm_start_noise=warm_start_noise,
+                    use_cpp=use_cpp,
+                )
+            except FluctuationPairingRefusal as exc:
+                pt_refusal = str(exc.structured.get("reason", "refused"))
+                warnings_list.append(f"FLEX gap solve refused ({pt_refusal}) at kT={kt_val:.4g}.")
+            else:
+                ent = g_out["solutions"][vtx]
+                gsol: FlexGapSolution = ent["solution"]
+                lam_val, irrep_lbl, spm_flag = _pick_gap_label(
+                    ent.get("classification", []),
+                    ent.get("eigenvalues", []),
+                    lead_fs_even=ent.get("leading_fermi_surface_even"),
+                )
+                g_conv = bool(gsol.converged)
+                g_iters = int(gsol.iterations)
+                g_warm = bool(gsol.warm_started)
+                tot_gap_it += g_iters
+                if g_conv:
+                    prev_gap = gsol
+                    prev_kt = kt_val
 
         pts_out.append(
             FlexTemperatureSweepPoint(
@@ -1310,7 +1351,7 @@ def run_flex_temperature_sweep(
                 omega_cutoff=om_actual,
                 stable=stable_pt,
                 converged=state_conv,
-                refusal_reason="" if stable_pt else "stoner_unstable",
+                refusal_reason=pt_refusal,
                 mu=float(fr.mu),
                 alpha_spin=float(fr.alpha_spin),
                 alpha_charge=float(fr.alpha_charge),

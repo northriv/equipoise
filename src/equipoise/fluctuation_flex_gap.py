@@ -623,13 +623,27 @@ def decompose_flex_gap_sublattice_weights(
     nf = (sol.d_dyn.shape[1] // 2) if (n_freq is None and sol.d_dyn is not None) else (0 if n_freq is None else int(n_freq))
 
     grp_idx: Dict[str, List[int]] = {}
+    seen_orbs: set[int] = set()
     for name, orbs in sublattice_groups.items():
         idx = [int(o) for o in orbs]
         if any(o < 0 or o >= n_orb for o in idx):
             raise ValueError(f"sublattice group {name!r} has orbital index out of range [0, {n_orb}).")
+        if len(set(idx)) != len(idx):
+            raise ValueError(f"sublattice group {name!r} contains duplicate orbital indices: {idx!r}.")
+        overlap = seen_orbs.intersection(idx)
+        if overlap:
+            raise ValueError(
+                f"sublattice_groups must be pairwise disjoint; group {name!r} overlaps on orbitals {sorted(overlap)}."
+            )
+        seen_orbs.update(idx)
         grp_idx[str(name)] = idx
     if not grp_idx:
         raise ValueError("sublattice_groups must be non-empty.")
+    missing = set(range(n_orb)) - seen_orbs
+    if missing:
+        raise ValueError(
+            f"sublattice_groups must partition all orbitals [0, {n_orb}); missing orbitals {sorted(missing)}."
+        )
 
     out: List[Dict[str, Any]] = []
     for a in range(n_eig):
@@ -673,7 +687,7 @@ def select_bulk_gap_eigenmode(
     sublattice_groups: Mapping[str, Sequence[int]],
     bulk_group: str,
     *,
-    min_bulk_weight: float = 0.5,
+    min_bulk_weight: float = 0.55,
     min_frequency_parity: float = 0.5,
     n_freq: int | None = None,
 ) -> Dict[str, Any] | None:
@@ -681,14 +695,21 @@ def select_bulk_gap_eigenmode(
     Selects the highest-eigenvalue even-frequency FLEX gap eigenmode whose marginal weight on
     `bulk_group` is at least `min_bulk_weight`, separating bulk superconducting modes from
     localized spacer/edge/impurity sublattice modes in multi-block heterostructures.
+
+    The default `min_bulk_weight=0.55` sits strictly above `0.5` so that purely inter-sublattice
+    interface modes or mirror-symmetric two-layer splits (whose exact marginal weight is `0.5`)
+    do not flip across the threshold due to rounding noise or Arnoldi seed choice.
     """
     if str(bulk_group) not in {str(k) for k in sublattice_groups}:
         raise ValueError(f"bulk_group={bulk_group!r} not found in sublattice_groups={list(sublattice_groups)!r}.")
+    mbw = float(min_bulk_weight)
+    if not (bool(np.isfinite(mbw)) and 0.0 <= mbw <= 1.0):
+        raise ValueError(f"min_bulk_weight must be finite and in [0, 1], got {min_bulk_weight!r}.")
     decomp = decompose_flex_gap_sublattice_weights(sol, sublattice_groups, n_freq=n_freq)
     candidates = [
         d for d in decomp
         if d["frequency_parity"] >= float(min_frequency_parity)
-        and d["marginal_weights"][str(bulk_group)] >= float(min_bulk_weight)
+        and d["marginal_weights"][str(bulk_group)] >= mbw
     ]
     if not candidates:
         return None

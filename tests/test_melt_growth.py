@@ -1,13 +1,21 @@
 # Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
-Analytic verification suite for `equipoise.melt_growth`:
-  1. Subregular Redlich-Kister Gibbs-Duhem identity, Schroeder-van Laar ideal eutectic,
-     and open-reservoir decarbonation / redox peritectic crossover.
-  2. Multi-species crystal-melt partitioning, exact inverse flux-feed roundtrip, and
-     analytical binary Scheil-Gulliver power-law solidification curve.
-  3. Exact 1D Ising transfer-matrix layer-stacking alternating fidelity and Wulff / 2D
-     pillbox step-nucleation energetics.
+Rigorous analytic, finite-difference, and Monte Carlo verification suite for `equipoise.melt_growth`:
+  1. Ternary subregular Redlich-Kister partial molar chemical potentials vs central finite differences
+     of extensive Gibbs free energy `d(N * G) / dn_m`, with real parameter-perturbation negative controls.
+  2. Schroeder-van Laar ideal liquidus, retrograde endothermic decarbonation (`None`, no upper-bound
+     artifact), exact analytical open-reservoir crossover window, and true crystallization-path
+     single-phase cooling window `compute_crystallization_path_window`.
+  3. Ideal binary solid-solution Seltz lens liquidus/solidus (`SolidSolutionPhaseSpec`) and
+     melt-composition-dependent Lux-Flood open-reservoir basicity.
+  4. Strong-attraction (`omega < -6 kT`) and repulsive miscibility-gap sublattice partitioning vs
+     independent dense free-energy grid minimization, and non-circular analytical inverse-feed check.
+  5. Adaptive RK4 Scheil-Gulliver integration (non-dilute & terminal `f_s = 0.99`) and self-consistent
+     evaporative + polythermal flux crystallization vs closed-form Schroeder-van Laar mass balance.
+  6. Asymmetric 3-state 1D Markov transfer-matrix stationary probabilities and exact Renewal-Reward
+     mean fault-free domain length vs direct linear solve and seeded Monte Carlo simulation.
+  7. Wulff / 2D pillbox nucleation identities and strict `NaN` / unknown-key / redundant-basis guards.
 """
 
 from __future__ import annotations
@@ -25,76 +33,116 @@ from equipoise import (
     OpenReservoirSpec,
     RedlichKisterBinaryTerm,
     SolidPhaseSpec,
+    SolidSolutionPhaseSpec,
     SublatticePartitionSpec,
+    compute_crystallization_path_window,
     compute_liquidus_and_primary_phase,
     evaluate_stacking_intergrowth_markov,
     evaluate_wulff_plate_and_2d_nucleation,
     map_primary_crystallization_field,
     scan_peritectic_liquidus_by_control,
+    simulate_flux_evaporation_and_cooling,
     simulate_scheil_gulliver_crystallization,
     solve_equilibrium_crystal_partitioning,
     solve_inverse_melt_feed_for_target_crystal,
+    solve_phase_liquidus_temperature,
+    solve_solid_solution_liquidus_and_solidus,
 )
 from equipoise.verification import assert_falsifiable, within
 
 
-class TestCalphadLiquidAndPeritectic(unittest.TestCase):
-    """Exact Gibbs-Duhem, Schroeder-van Laar eutectic, and open-reservoir peritectic checks."""
+class TestCalphadLiquidAndPathWindows(unittest.TestCase):
+    """Finite-difference chemical potentials, liquidus brackets, open reservoirs, and path windows."""
 
-    def test_gibbs_duhem_and_schroeder_van_laar_liquidus(self) -> None:
-        tm_a, dh_a = 1200.0, 0.36
-        tm_b, dh_b = 1500.0, 0.45
-        em_a = LiquidEndmemberSpec("A", {"A": 1.0}, tm_a, dh_a, reference_solid_energy_eV_per_fu=-2.0)
-        em_b = LiquidEndmemberSpec("B", {"B": 1.0}, tm_b, dh_b, reference_solid_energy_eV_per_fu=-3.5)
-
-        # 1. Subregular ternary Gibbs-Duhem identity sum_m X_m mu_m == G_liq
+    def test_chemical_potentials_match_extensive_finite_differences(self) -> None:
+        em_a = LiquidEndmemberSpec("A", {"A": 1.0}, 1200.0, 0.36, reference_solid_energy_eV_per_fu=-2.0)
+        em_b = LiquidEndmemberSpec("B", {"B": 1.0}, 1500.0, 0.45, reference_solid_energy_eV_per_fu=-3.5)
         em_c = LiquidEndmemberSpec("C", {"C": 1.0}, 1000.0, 0.25, reference_solid_energy_eV_per_fu=-1.2)
-        rk_liq = CalphadLiquidModel(
+        terms = [
+            RedlichKisterBinaryTerm("A", "B", l0_eV=-0.32, l1_eV=0.14, dl0_dT_eV_per_K=1.0e-4),
+            RedlichKisterBinaryTerm("B", "C", l0_eV=0.18, l1_eV=-0.07, dl0_dT_eV_per_K=-0.5e-4),
+            RedlichKisterBinaryTerm("A", "C", l0_eV=-0.11, l1_eV=0.05),
+        ]
+        rk_liq = CalphadLiquidModel([em_a, em_b, em_c], binary_terms=terms)
+        # Negative-control model dropping l1 asymmetry (Euler x·mu==G would still hold, but d(NG)/dn_m differs!)
+        rk_bad = CalphadLiquidModel(
             [em_a, em_b, em_c],
-            binary_terms=[
-                RedlichKisterBinaryTerm("A", "B", l0_eV=-0.32, l1_eV=0.14, dl0_dT_eV_per_K=1.0e-4),
-                RedlichKisterBinaryTerm("B", "C", l0_eV=0.18, l1_eV=-0.07),
-                RedlichKisterBinaryTerm("A", "C", l0_eV=-0.11, l1_eV=0.05),
-            ],
+            binary_terms=[RedlichKisterBinaryTerm(t.component_a, t.component_b, l0_eV=t.l0_eV, l1_eV=0.0, dl0_dT_eV_per_K=t.dl0_dT_eV_per_K) for t in terms],
         )
-        x_test = {"A": 0.25, "B": 0.45, "C": 0.30}
+        n0 = {"A": 0.25, "B": 0.45, "C": 0.30}
         t_test = 1150.0
-        g_tot = rk_liq.gibbs_eV_per_mol(x_test, t_test)
-        mu_map = rk_liq.chemical_potentials_eV(x_test, t_test, min_clip=0.0)
-        gd_sum = sum(x_test[k] * mu_map[k] for k in x_test)
-        # analytic: Euler homogeneous Gibbs-Duhem identity sum_m X_m mu_m == G_liq
+        h = 1.0e-7
+
+        def _fd_mu(model: CalphadLiquidModel) -> Dict[str, float]:
+            out = {}
+            for k in ("A", "B", "C"):
+                np_m = dict(n0)
+                nm_m = dict(n0)
+                np_m[k] += h
+                nm_m[k] -= h
+                gp = sum(np_m.values()) * model.gibbs_eV_per_mol(np_m, t_test)
+                gm = sum(nm_m.values()) * model.gibbs_eV_per_mol(nm_m, t_test)
+                out[k] = (gp - gm) / (2.0 * h)
+            return out
+
+        mu_fd = _fd_mu(rk_liq)
+
+        def _max_err_against_true_fd(model: CalphadLiquidModel) -> float:
+            mu_an = model.chemical_potentials_eV(n0, t_test, min_clip=0.0)
+            return max(abs(mu_an[k] - mu_fd[k]) for k in ("A", "B", "C"))
+
+        # analytic: partial molar chemical potential mu_m = d(N * G_liq) / dn_m
         assert_falsifiable(
-            lambda val: within(abs(val - g_tot), 1.0e-13),
-            gd_sum,
-            gd_sum + 1.0e-3,
-            what="Ternary subregular Redlich-Kister Gibbs-Duhem identity",
+            lambda m: within(_max_err_against_true_fd(m), 1.0e-8),
+            rk_liq,
+            rk_bad,
+            what="Subregular Redlich-Kister partial molar chemical potential vs extensive finite difference",
         )
 
-        # 2. Ideal binary Schroeder-van Laar liquidus: ln(X_A) = -(dH_A / k_B) * (1/T_liq - 1/T_mA)
-        ideal_liq = CalphadLiquidModel([em_a, em_b])
+    def test_schroeder_van_laar_and_retrograde_decarbonation_returns_none(self) -> None:
+        tm_a, dh_a = 1200.0, 0.36
+        em_a = LiquidEndmemberSpec("A", {"A": 1.0}, tm_a, dh_a, reference_solid_energy_eV_per_fu=-2.0)
+        em_b = LiquidEndmemberSpec("B", {"B": 1.0}, 1500.0, 0.45, reference_solid_energy_eV_per_fu=-3.5)
         sol_a = SolidPhaseSpec("A_s", {"A": 1.0}, energy_eV_per_fu=-2.0)
         sol_b = SolidPhaseSpec("B_s", {"B": 1.0}, energy_eV_per_fu=-3.5)
         x_a = 0.85
         # analytic: 1 / T_liq = 1 / T_mA - (k_B / dH_A) * ln(X_A)
         t_liq_exact = 1.0 / ((1.0 / tm_a) - (KB_EV_PER_K / dh_a) * math.log(x_a))
-        res_pt = compute_liquidus_and_primary_phase(
-            ideal_liq,
-            [sol_a, sol_b],
-            {"A": x_a, "B": 1.0 - x_a},
-            t_min_K=600.0,
-            t_max_K=1800.0,
-        )
-        self.assertEqual(res_pt.primary_phase, "A_s")
-        # analytic: Schroeder-van Laar ideal liquidus formula
+
+        def _err_for_dh(dh_val: float) -> float:
+            liq_loc = CalphadLiquidModel(
+                [LiquidEndmemberSpec("A", {"A": 1.0}, tm_a, dh_val, -2.0), em_b]
+            )
+            pt = compute_liquidus_and_primary_phase(liq_loc, [sol_a, sol_b], {"A": x_a, "B": 1.0 - x_a}, t_min_K=600.0, t_max_K=1800.0)
+            return abs(float(pt.liquidus_temperature_K) - t_liq_exact) / t_liq_exact
+
+        # Real 1% enthalpy-of-fusion perturbation negative control
         assert_falsifiable(
-            lambda t_val: within(abs(t_val - t_liq_exact), 1.0e-6),
-            float(res_pt.liquidus_temperature_K),
-            float(res_pt.liquidus_temperature_K) + 5.0,
+            lambda dv: within(_err_for_dh(dv), 1.0e-6),
+            dh_a,
+            dh_a * 1.01,
             what="Schroeder-van Laar binary liquidus temperature",
         )
 
-    def test_open_reservoir_decarbonation_and_peritectic_scan(self) -> None:
-        # Carbonate flux K2CO3 + MO + O2(g) <-> M2O3_target + CO2(g)
+        # Retrograde endothermic decarbonation: MCO3(l) -> MO(s) + CO2(g) becomes MORE supersaturated on heating
+        # because mu(CO2, T) = -T * S_CO2 drops steeply with T; cooling liquidus MUST be None (not t_max * 1.5^8!)
+        liq_retro = CalphadLiquidModel(
+            endmembers=[
+                LiquidEndmemberSpec("K2CO3", {"K": 2.0, "C": 1.0, "O": 3.0}, 1164.0, 0.286, 0.0),
+                LiquidEndmemberSpec("MCO3", {"M": 1.0, "C": 1.0, "O": 3.0}, 1600.0, 0.40, 0.0),
+            ],
+            open_reservoirs=[
+                OpenReservoirSpec("CO2", {"C": 1.0, "O": 2.0}, chemical_potential_fn=lambda tk: -0.0022 * tk),
+            ],
+        )
+        sol_retro = SolidPhaseSpec("MO_retro", {"M": 1.0, "O": 1.0}, energy_eV_per_fu=0.8)
+        t_retro = solve_phase_liquidus_temperature(
+            liq_retro, sol_retro, {"K2CO3": 0.85, "MCO3": 0.15}, t_min_K=900.0, t_max_K=2500.0
+        )
+        self.assertIsNone(t_retro)
+
+    def test_exact_open_reservoir_window_and_crystallization_path_window(self) -> None:
+        # 1. Exact analytical open-reservoir window: MO(s) vs MO2(s) in ideal melt (K2CO3, MCO3) + open CO2, O
         liq = CalphadLiquidModel(
             endmembers=[
                 LiquidEndmemberSpec("K2CO3", {"K": 2.0, "C": 1.0, "O": 3.0}, 1164.0, 0.286, 0.0),
@@ -102,49 +150,173 @@ class TestCalphadLiquidAndPeritectic(unittest.TestCase):
             ],
             open_reservoirs=[
                 OpenReservoirSpec("CO2", {"C": 1.0, "O": 2.0}, chemical_potential_eV=0.0),
-                OpenReservoirSpec("O", {"O": 1.0}, chemical_potential_eV=-0.5),
+                OpenReservoirSpec("O", {"O": 1.0}, chemical_potential_eV=-0.10),
             ],
         )
         sol_low = SolidPhaseSpec("MO", {"M": 1.0, "O": 1.0}, energy_eV_per_fu=-0.12)
-        # Oxidized phase MO2 gains 1 extra O from the open reservoir
         sol_high = SolidPhaseSpec("MO2", {"M": 1.0, "O": 2.0}, energy_eV_per_fu=-0.52, is_target=True)
         sol_flux = SolidPhaseSpec("K2CO3_s", {"K": 2.0, "C": 1.0, "O": 3.0}, energy_eV_per_fu=0.0)
 
-        melts = [{"K2CO3": 0.85, "MCO3": 0.15}, {"K2CO3": 0.80, "MCO3": 0.20}]
-        # Scan mu_O from reducing (-0.80 eV) to oxidizing (-0.10 eV)
-        scan = scan_peritectic_liquidus_by_control(
-            liq,
-            [sol_low, sol_high, sol_flux],
-            target_phase="MO2",
-            melt_path_compositions=melts,
-            control_values=(-0.80, -0.10),
-            open_potential_for_control_fn=lambda mu_o, _tk: {"O": mu_o, "CO2": 0.0},
-            t_min_K=900.0,
-            t_max_K=1700.0,
+        x_m = 0.20
+        mu_o = -0.10
+        # analytic: G_solid = G_MCO3^0(T) + kBT ln(x_m) + eta_O * mu_O
+        #   => 0.40 * (1 - T/1600) + kBT ln(x_m) = E_solid - eta_O * mu_O
+        #   => T_liq = (0.40 - (E_solid - eta_O * mu_O)) / (0.40 / 1600 - kB ln(x_m))
+        denom = 0.40 / 1600.0 - KB_EV_PER_K * math.log(x_m)
+        t_high_exact = (0.40 - (-0.52 - 1.0 * mu_o)) / denom
+        t_low_exact = (0.40 - (-0.12 - 0.0 * mu_o)) / denom
+        win_exact = t_high_exact - t_low_exact
+
+        def _win_err_for_o_count(o_count: float) -> float:
+            s_test = SolidPhaseSpec("MO2", {"M": 1.0, "O": o_count}, energy_eV_per_fu=-0.52, is_target=True)
+            pt = compute_liquidus_and_primary_phase(
+                liq, [sol_low, s_test, sol_flux], {"K2CO3": 1.0 - x_m, "MCO3": x_m}, t_min_K=800.0, t_max_K=3500.0
+            )
+            return abs(pt.primary_window_K - win_exact)
+
+        # Negative control: changing O stoichiometry from 2.0 to 3.0 shifts the analytical window by > 250 K
+        assert_falsifiable(
+            lambda oc: within(_win_err_for_o_count(oc), 1.0e-5),
+            2.0,
+            3.0,
+            what="Exact analytical open-reservoir primary liquidus window",
         )
-        # Reducing condition blocks MO2 in favor of MO; oxidizing condition stabilizes MO2 as primary phase
-        self.assertFalse(scan[0].has_primary_liquidus_window)
-        self.assertEqual(scan[0].limiting_competitor, "MO")
-        self.assertTrue(scan[1].has_primary_liquidus_window)
-        self.assertGreater(float(scan[1].max_primary_window_K), 20.0)
 
-        fmap = map_primary_crystallization_field(
-            liq,
-            [sol_low, sol_high, sol_flux],
-            melts,
-            target_phase="MO2",
-            t_min_K=900.0,
-            t_max_K=1700.0,
-            open_potential_fn=lambda _tk: {"O": -0.10, "CO2": 0.0},
+        # 2. Ideal binary eutectic: compare fixed-X0 primary_window_K vs true evolving crystallization-path window
+        tm_a, dh_a = 1500.0, 0.40
+        tm_b, dh_b = 1200.0, 0.32
+        liq_bin = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("A", {"A": 1.0}, tm_a, dh_a, 0.0),
+                LiquidEndmemberSpec("B", {"B": 1.0}, tm_b, dh_b, 0.0),
+            ]
         )
-        # analytic: both melt compositions lie in the MO2 primary crystallization field at mu_O=-0.10 eV
-        self.assertTrue(within(abs(fmap.target_primary_fraction - 1.0), 1.0e-12))
+        sa = SolidPhaseSpec("A_s", {"A": 1.0}, 0.0)
+        sb = SolidPhaseSpec("B_s", {"B": 1.0}, 0.0)
+        # Solve exact binary eutectic T_e where X_A^eq(T_e) + X_B^eq(T_e) == 1
+        lo, hi = 500.0, min(tm_a, tm_b)
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            s_eq = math.exp(-(dh_a / KB_EV_PER_K) * (1.0 / mid - 1.0 / tm_a)) + math.exp(
+                -(dh_b / KB_EV_PER_K) * (1.0 / mid - 1.0 / tm_b)
+            )
+            if s_eq > 1.0:
+                hi = mid
+            else:
+                lo = mid
+        t_eut_exact = 0.5 * (lo + hi)
+        x_a0 = 0.75
+        t_onset_exact = 1.0 / (1.0 / tm_a - (KB_EV_PER_K / dh_a) * math.log(x_a0))
+        true_path_win_exact = t_onset_exact - t_eut_exact
+
+        pw = compute_crystallization_path_window(
+            liq_bin, [sa, sb], {"A": x_a0, "B": 1.0 - x_a0}, t_min_K=500.0, t_max_K=1800.0
+        )
+        self.assertEqual(pw.primary_phase, "A_s")
+        self.assertEqual(pw.coprecipitating_phase, "B_s")
+        # analytic: true cooling window from X_A0 along A liquidus down to binary eutectic T_e
+        assert_falsifiable(
+            lambda win_val: within(abs(win_val - true_path_win_exact), 1.0e-3),
+            pw.path_primary_window_K,
+            compute_liquidus_and_primary_phase(liq_bin, [sa, sb], {"A": x_a0, "B": 1.0 - x_a0}).primary_window_K,
+            what="True crystallization-path cooling window down to binary eutectic vs fixed-X0 vertical difference",
+        )
+
+    def test_solid_solution_seltz_lens_and_lux_flood_basicity(self) -> None:
+        # 1. Ideal binary solid-solution lens diagram: Seltz equation X_A exp(-dG_A/kT) + X_B exp(-dG_B/kT) = 1
+        tm_a, dh_a = 1400.0, 0.35
+        tm_b, dh_b = 1100.0, 0.28
+        liq = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("A", {"A": 1.0}, tm_a, dh_a, 0.0),
+                LiquidEndmemberSpec("B", {"B": 1.0}, tm_b, dh_b, 0.0),
+            ]
+        )
+        sub = SublatticePartitionSpec(
+            name="AB_ss",
+            site_multiplicity=1.0,
+            species=("A", "B"),
+            liquid_component_map={"A": "A", "B": "B"},
+            site_energies_eV={"A": 0.0, "B": 0.0},
+        )
+        ss = SolidSolutionPhaseSpec("AB_solid_solution", sublattice=sub)
+        x_a = 0.40
+        res = solve_solid_solution_liquidus_and_solidus(liq, ss, {"A": x_a, "B": 1.0 - x_a}, t_min_K=900.0, t_max_K=1600.0)
+        self.assertIsNotNone(res.liquidus_temperature_K)
+        assert res.liquidus_temperature_K is not None and res.equilibrium_site_fractions is not None
+        t_l = res.liquidus_temperature_K
+        kbt = KB_EV_PER_K * t_l
+        # analytic: Seltz ideal solid-solution liquidus & solidus identities y_i = X_i * exp(+dG_fus_i / kBT)
+        ya_exact = x_a * math.exp(dh_a * (1.0 - t_l / tm_a) / kbt)
+        yb_exact = (1.0 - x_a) * math.exp(dh_b * (1.0 - t_l / tm_b) / kbt)
+        self.assertTrue(within(abs((ya_exact + yb_exact) - 1.0), 1.0e-9))
+        self.assertTrue(within(abs(res.equilibrium_site_fractions["A"] - ya_exact), 1.0e-9))
+
+        # 2. Composition-dependent Lux-Flood open reservoir: basic solvent raises effective mu_O(X, T)
+        liq_lf = CalphadLiquidModel(
+            endmembers=[
+                LiquidEndmemberSpec("BasicFlux", {"F": 1.0}, 1100.0, 0.25, 0.0),
+                LiquidEndmemberSpec("MO_l", {"M": 1.0, "O": 1.0}, 1900.0, 0.45, 0.0),
+            ],
+            open_reservoirs=[
+                OpenReservoirSpec(
+                    "O",
+                    {"O": 1.0},
+                    composition_chemical_potential_fn=lambda x_map, _tk: -0.60 + 0.50 * float(x_map["BasicFlux"]),
+                )
+            ],
+        )
+        s_mo = SolidPhaseSpec("MO_s", {"M": 1.0, "O": 1.0}, -0.10)
+        s_mo2 = SolidPhaseSpec("MO2_s", {"M": 1.0, "O": 2.0}, -0.35)
+        pt_basic = compute_liquidus_and_primary_phase(liq_lf, [s_mo, s_mo2], {"BasicFlux": 0.85, "MO_l": 0.15})
+        pt_poor = compute_liquidus_and_primary_phase(liq_lf, [s_mo, s_mo2], {"BasicFlux": 0.10, "MO_l": 0.90})
+        self.assertEqual(pt_basic.primary_phase, "MO2_s")
+        self.assertEqual(pt_poor.primary_phase, "MO_s")
 
 
-class TestPartitioningInverseFeedAndScheil(unittest.TestCase):
-    """Exact inverse melt feed roundtrip and classic analytical Scheil power-law checks."""
+class TestPartitioningScheilAndEvaporation(unittest.TestCase):
+    """Strong-attraction partitioning, non-circular inverse feed, RK4 Scheil, and evaporative yield."""
 
-    def test_inverse_feed_roundtrip_on_multispecies_sublattice(self) -> None:
+    def test_strong_attraction_and_miscibility_gap_partitioning_vs_grid_minimum(self) -> None:
+        t_k = 1200.0
+        kbt = KB_EV_PER_K * t_k
+        liq = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("A_l", {"A": 1.0}, 1500.0, 0.35, 0.0),
+                LiquidEndmemberSpec("B_l", {"B": 1.0}, 1500.0, 0.35, 0.0),
+            ]
+        )
+        melt = {"A_l": 0.48, "B_l": 0.52}
+        mu_l = liq.chemical_potentials_eV(melt, t_k)
+
+        # Test both strong attraction (omega = -0.80 eV ~ -7.7 kT, where Picard oscillates!)
+        # and strong repulsion (omega = +0.35 eV > 2 kT, miscibility gap with 2 local minima!)
+        for omega in (-0.80, +0.35):
+            sub = SublatticePartitionSpec(
+                name="AB",
+                site_multiplicity=1.0,
+                species=("A", "B"),
+                liquid_component_map={"A": "A_l", "B": "B_l"},
+                site_energies_eV={"A": 0.0, "B": 0.01},
+                regular_interactions_eV={("A", "B"): omega},
+            )
+            res = solve_equilibrium_crystal_partitioning(liq, sub, melt, t_k)
+            self.assertLess(res["equilibrium_residual_eV"], 1.0e-10)
+
+            # Independent brute-force global minimum on dense 1D simplex grid
+            ys = np.linspace(1.0e-8, 1.0 - 1.0e-8, 20001)
+            f_grid = (
+                ys * (0.0 - mu_l["A_l"])
+                + (1.0 - ys) * (0.01 - mu_l["B_l"])
+                + kbt * (ys * np.log(ys) + (1.0 - ys) * np.log(1.0 - ys))
+                + omega * ys * (1.0 - ys)
+            )
+            ya_ref = float(ys[int(np.argmin(f_grid))])
+            self.assertLess(abs(res["site_fractions"]["A"] - ya_ref), 1.0e-4)
+
+    def test_inverse_feed_verified_against_independent_chemical_potential_balance(self) -> None:
+        t_k = 1273.0
+        kbt = KB_EV_PER_K * t_k
         liq = CalphadLiquidModel(
             endmembers=[
                 LiquidEndmemberSpec("Flux", {"F": 1.0}, 1100.0, 0.25, 0.0),
@@ -153,7 +325,6 @@ class TestPartitioningInverseFeedAndScheil(unittest.TestCase):
                 LiquidEndmemberSpec("C_liq", {"C": 1.0}, 2000.0, 0.60, 0.0),
             ],
             binary_terms=[
-                # A is strongly solvated in Flux (negative L0 => lower activity => needs buffer enrichment)
                 RedlichKisterBinaryTerm("Flux", "A_liq", l0_eV=-0.35),
                 RedlichKisterBinaryTerm("Flux", "B_liq", l0_eV=-0.10),
                 RedlichKisterBinaryTerm("Flux", "C_liq", l0_eV=0.05),
@@ -172,38 +343,29 @@ class TestPartitioningInverseFeedAndScheil(unittest.TestCase):
             liq,
             sub,
             y_target,
-            temperature_K=1273.0,
+            temperature_K=t_k,
             total_sublattice_solute_mole_fraction=0.12,
             fixed_other_melt_fractions={"Flux": 0.88},
         )
-        # analytic: roundtrip forward solve at solved melt feed must recover target_site_fractions
-        fwd = solve_equilibrium_crystal_partitioning(
-            liq,
-            sub,
-            inv["melt_mole_fractions_dict"],
-            temperature_K=1273.0,
-        )
-        for sp, y_exp in y_target.items():
-            assert_falsifiable(
-                lambda y_val, _ye=y_exp: within(abs(y_val - _ye), 1.0e-10),
-                fwd["site_fractions"][sp],
-                fwd["site_fractions"][sp] + 0.02,
-                what=f"Inverse flux feed roundtrip for species {sp}",
-            )
-        # Because A is strongly complexed in Flux (L0 = -0.35 eV), its partition coefficient k_A < k_C
-        self.assertLess(fwd["partition_coefficients"]["A"], fwd["partition_coefficients"]["C"])
+        # Non-circular check: directly verify equal exchange chemical potential mu_cryst(y_target) - mu_liq(X_solved) = const
+        y_vec = np.array([y_target[sp] for sp in sub.species], dtype=np.float64)
+        mu_ex_c = sub.excess_chemical_potentials_eV(y_vec)
+        mu_liq = liq.chemical_potentials_eV(inv["melt_mole_fractions_dict"], t_k)
+        lams = [
+            sub.site_energies_eV[sp] + kbt * math.log(y_target[sp]) + float(mu_ex_c[i]) - mu_liq[sub.liquid_component_map[sp]]
+            for i, sp in enumerate(sub.species)
+        ]
+        self.assertLess(max(lams) - min(lams), 1.0e-10)
+        self.assertLess(inv["partition_coefficients"]["A"], inv["partition_coefficients"]["C"])
 
-    def test_dilute_scheil_matches_analytic_power_law(self) -> None:
-        # Ideal binary A-B melt & ideal binary crystal at fixed T so k_B/k_A = exp(-Delta g / k_B T) is constant.
-        # In the dilute B limit (X_B0 << 1), dy_B / df_s follows the exact Scheil power law:
-        #   X_B(f_s) = X_B0 * (1 - f_s)^(k - 1),   y_B(f_s) = k * X_B0 * (1 - f_s)^(k - 1).
+    def test_rk4_scheil_nondilute_terminal_and_evaporative_flux_mass_balance(self) -> None:
+        # 1. Dilute Scheil power law + terminal f_s = 0.99 without Euler exhaustion failure
         t_iso = 1200.0
         kbt = KB_EV_PER_K * t_iso
-        k_ratio = 0.40  # partition coefficient k < 1 => solute B enriches in remaining melt
+        k_ratio = 0.40
         dg_b = -kbt * math.log(k_ratio)
-
         liq = CalphadLiquidModel(
-            endmembers=[
+            [
                 LiquidEndmemberSpec("A_l", {"A": 1.0}, t_iso, 0.30, 0.0),
                 LiquidEndmemberSpec("B_l", {"B": 1.0}, t_iso, 0.30, 0.0),
             ]
@@ -216,65 +378,114 @@ class TestPartitioningInverseFeedAndScheil(unittest.TestCase):
             site_energies_eV={"A": 0.0, "B": dg_b},
         )
         xb0 = 1.0e-4
-        n_steps = 40
-        f_grid = np.linspace(0.0, 0.50, n_steps)
-        t_grid = np.full(n_steps, t_iso, dtype=np.float64)
         res = simulate_scheil_gulliver_crystallization(
             liq,
             sub,
             initial_melt_moles={"A_l": 1.0 - xb0, "B_l": xb0},
-            temperatures_K=t_grid,
-            crystallized_formula_units_schedule=f_grid,
-            n_substeps=16,
+            temperatures_K=[t_iso, t_iso],
+            crystallized_formula_units_schedule=[0.0, 0.50],
+            n_substeps=8,
         )
-        f_end = res.steps[-1].solid_fraction_of_solute
-        yb_num = res.steps[-1].instantaneous_site_fractions["B"]
-        # analytic: classic Scheil equation y_B(f_s) = k * X_B0 * (1 - f_s)^(k - 1) + O(X_B0^2)
-        yb_exact = k_ratio * xb0 * ((1.0 - f_end) ** (k_ratio - 1.0))
-        rel_err = abs(yb_num - yb_exact) / yb_exact
-        assert_falsifiable(
-            lambda r_e: within(r_e, 1.0e-3),
-            rel_err,
-            0.25,
-            what="Dilute Scheil-Gulliver analytic power-law agreement",
+        yb_exact = k_ratio * xb0 * ((1.0 - 0.50) ** (k_ratio - 1.0))
+        self.assertLess(abs(res.steps[-1].instantaneous_site_fractions["B"] - yb_exact) / yb_exact, 5.0e-4)
+
+        # Non-dilute terminal solidification to f_s = 0.99 must succeed accurately without spurious exhaustion error
+        res_term = simulate_scheil_gulliver_crystallization(
+            liq,
+            sub,
+            initial_melt_moles={"A_l": 0.70, "B_l": 0.30},
+            temperatures_K=[t_iso, t_iso],
+            crystallized_formula_units_schedule=[0.0, 0.99],
+            n_substeps=8,
         )
+        self.assertAlmostEqual(res_term.steps[-1].solid_fraction_of_solute, 0.99, places=6)
+
+        # 2. Self-consistent isothermal evaporation + cooling vs exact Schroeder-van Laar mass balance
+        tm_a, dh_a = 1500.0, 0.40
+        liq_ev = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("Solv", {"S": 1.0}, 1000.0, 0.25, 0.0),
+                LiquidEndmemberSpec("A_l", {"A": 1.0}, tm_a, dh_a, 0.0),
+            ]
+        )
+        sol_a = SolidPhaseSpec("A_s", {"A": 1.0}, 0.0)
+        t_hold = 1300.0
+        t_end = 1150.0
+        # Start undersaturated: 10 mol Solv, 2 mol A (X_A = 0.1667 < X_eq(1300K) ~ 0.621)
+        # Evaporate Solv 10 -> 1.0 mol at 1300 K (crosses saturation!), then cool 1300 -> 1150 K
+        traj = simulate_flux_evaporation_and_cooling(
+            liq_ev,
+            sol_a,
+            initial_melt_moles={"Solv": 10.0, "A_l": 2.0},
+            temperatures_K=[t_hold, t_hold, t_end],
+            evaporated_solvent_moles_schedule={"Solv": [0.0, 9.0, 9.0]},
+            n_substeps=6,
+        )
+        # analytic: exact closed-form Schroeder-van Laar crystallized yield n_cryst = n_A0 - n_Solv * X_eq / (1 - X_eq)
+        x_eq_hold = math.exp(-(dh_a / KB_EV_PER_K) * (1.0 / t_hold - 1.0 / tm_a))
+        x_eq_end = math.exp(-(dh_a / KB_EV_PER_K) * (1.0 / t_end - 1.0 / tm_a))
+        cryst_hold_exact = 2.0 - 1.0 * x_eq_hold / (1.0 - x_eq_hold)
+        cryst_end_exact = 2.0 - 1.0 * x_eq_end / (1.0 - x_eq_end)
+        self.assertEqual(traj.nucleation_onset_step_index, 1)
+        self.assertLess(abs(traj.steps[1].cumulative_crystallized_fu - cryst_hold_exact), 1.0e-5)
+        self.assertLess(abs(traj.total_crystallized_fu - cryst_end_exact), 1.0e-5)
 
 
-class TestLayerStackingMarkovAndWulff(unittest.TestCase):
-    """Exact 1D Ising stacking transfer matrix and Wulff / 2D terrace nucleation checks."""
+class TestMarkovWulffAndValidation(unittest.TestCase):
+    """Asymmetric Markov renewal domain length, Wulff/2D nucleation, and strict input validation."""
 
-    def test_symmetric_binary_ising_stacking_exact_transition_probability(self) -> None:
-        # Symmetric 2-block model ("SL", "BL") with g_SL = g_BL = 0, J_same = 0, J_alt = -J0 (< 0 favors SL|BL)
-        j0 = -0.075  # -75 meV per cell interface
+    def test_asymmetric_3block_markov_vs_linear_solve_and_monte_carlo(self) -> None:
         model = LayerStackingMarkovModel(
-            block_names=("SL", "BL"),
-            block_thickness_angstrom={"SL": 6.3, "BL": 10.4},
-            block_free_energies_eV={"SL": 0.0, "BL": 0.0},
-            interface_energies_eV={("SL", "SL"): 0.0, ("BL", "BL"): 0.0, ("SL", "BL"): j0},
+            block_names=("A", "B", "C"),
+            block_thickness_angstrom={"A": 5.0, "B": 9.5, "C": 13.0},
+            block_free_energies_eV={"A": 0.0, "B": 0.06, "C": 0.14},
+            interface_energies_eV={
+                ("A", "A"): 0.02,
+                ("B", "B"): 0.0,
+                ("C", "C"): 0.04,
+                ("A", "B"): -0.055,
+                ("B", "A"): -0.075,  # non-symmetric transfer matrix!
+                ("A", "C"): -0.01,
+                ("B", "C"): -0.02,
+            },
         )
-        t_k = 1200.0
-        n_patch = 4.0
-        rep = evaluate_stacking_intergrowth_markov(model, t_k, coherent_patch_cells=n_patch)
-
-        # analytic: raw Perron-Frobenius transition matrix must be row-stochastic before any clipping
+        rep = evaluate_stacking_intergrowth_markov(model, 1200.0, coherent_patch_cells=2.0, target_alternating_pair=("A", "B"))
         self.assertTrue(within(rep.raw_row_sum_max_error, 1.0e-14))
-        # analytic: for symmetric 2x2 transfer matrix [[1, exp(-beta*N*J0)], [exp(-beta*N*J0), 1]],
-        #           P(BL | SL) = exp(-beta*N*J0) / (1 + exp(-beta*N*J0)) = 1 / (1 + exp(beta*N*J0))
-        beta = 1.0 / (KB_EV_PER_K * t_k)
-        p_alt_exact = 1.0 / (1.0 + math.exp(beta * n_patch * j0))
+
+        # Independent stationary check: pi @ P == pi
+        pi_vec = np.array([rep.stationary_block_fractions[b] for b in ("A", "B", "C")])
+        self.assertLess(float(np.max(np.abs(pi_vec @ rep.transition_probabilities - pi_vec))), 1.0e-13)
+
+        # Direct Monte Carlo check of maximal fault-free alternating (A, B) domain thickness
+        rng = np.random.default_rng(12345)
+        p_mat = rep.transition_probabilities
+        d_arr = np.array([5.0, 9.5, 13.0])
+        s = 0
+        cur_len = d_arr[0]
+        doms = []
+        for _ in range(120000):
+            nxt = int(rng.choice(3, p=p_mat[s]))
+            if (s == 0 and nxt == 1) or (s == 1 and nxt == 0):
+                cur_len += d_arr[nxt]
+            else:
+                if s in (0, 1):
+                    doms.append(cur_len)
+                cur_len = d_arr[nxt] if nxt in (0, 1) else 0.0
+            s = nxt
+        arr = np.array(doms)
+        mc_mean = float(arr.mean())
+        mc_sem = float(arr.std(ddof=1) / math.sqrt(arr.size))
+        # Old geometric-mean formula was biased on asymmetric chains; Renewal-Reward matches MC within 3.5 sigma
+        old_geom_domain = 0.5 * (5.0 + 9.5) / (1.0 - math.sqrt(float(p_mat[0, 1] * p_mat[1, 0])))
         assert_falsifiable(
-            lambda val: within(abs(val - p_alt_exact), 1.0e-13),
-            rep.alternating_order_fidelity,
-            rep.alternating_order_fidelity - 0.10,
-            what="1D Ising transfer-matrix alternating stacking fidelity",
+            lambda l_val: within(abs(l_val - mc_mean) / mc_sem, 3.5),
+            rep.mean_coherent_domain_angstrom,
+            old_geom_domain,
+            what="Asymmetric 3-state Markov Renewal-Reward mean domain length vs Monte Carlo",
         )
 
-    def test_wulff_aspect_ratio_and_2d_nucleation_identities(self) -> None:
-        gb = 0.025  # eV / A^2
-        gl = 0.075  # eV / A^2  => equilibrium aspect ratio = 3.0
-        h_s = 16.7
-        a_fu = 14.7
-        dmu = 0.12
+    def test_wulff_identities_and_strict_input_validation(self) -> None:
+        gb, gl, h_s, a_fu, dmu = 0.025, 0.075, 16.7, 14.7, 0.12
         rep = evaluate_wulff_plate_and_2d_nucleation(
             gamma_basal_eV_per_angstrom2=gb,
             gamma_lateral_eV_per_angstrom2=gl,
@@ -283,16 +494,27 @@ class TestLayerStackingMarkovAndWulff(unittest.TestCase):
             supersaturation_eV_per_fu=dmu,
             temperature_K=1250.0,
         )
-        # analytic: Wulff theorem L_inplane / L_c = gamma_lateral / gamma_basal = 3.0
         self.assertTrue(within(abs(rep.equilibrium_plate_aspect_ratio - 3.0), 1.0e-14))
-        # analytic: 2D stationary condition d(Delta G_2D)/dr|_{r_c} == 0 => Delta G_2D^* = pi * r_c * h * gamma_lat
         dg_identity = math.pi * rep.critical_2d_radius_angstrom * h_s * gl
-        assert_falsifiable(
-            lambda val: within(abs(val - dg_identity) / dg_identity, 1.0e-13),
-            rep.critical_2d_nucleation_barrier_eV,
-            rep.critical_2d_nucleation_barrier_eV * 1.1,
-            what="2D pillbox critical barrier identity pi * r_c * h * gamma_lateral",
+        self.assertTrue(within(abs(rep.critical_2d_nucleation_barrier_eV - dg_identity) / dg_identity, 1.0e-13))
+
+        # Input validation guards: NaN, unknown keys, redundant redox endmembers
+        with self.assertRaises(ValueError):
+            LiquidEndmemberSpec("A", {"A": 1.0}, 1200.0, 0.3, delta_cp_eV_per_fu_K=float("nan"))
+        with self.assertRaises(ValueError):
+            SolidPhaseSpec("A_s", {"A": 1.0}, energy_eV_per_fu=float("nan"))
+        liq = CalphadLiquidModel([LiquidEndmemberSpec("A", {"A": 1.0}, 1200.0, 0.3, 0.0)])
+        with self.assertRaises(ValueError):
+            liq.normalize_fractions({"A": 0.9, "Typo": 0.1})
+        liq_red = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("FeO", {"Fe": 1.0, "O": 1.0}, 1650.0, 0.32, 0.0),
+                LiquidEndmemberSpec("Fe2O3", {"Fe": 2.0, "O": 3.0}, 1838.0, 0.60, 0.0),
+            ],
+            open_reservoirs=[OpenReservoirSpec("O", {"O": 1.0}, 0.0)],
         )
+        with self.assertRaises(ValueError):
+            liq_red.project_phase_stoichiometry({"Fe": 3.0, "O": 4.0})
 
 
 if __name__ == "__main__":

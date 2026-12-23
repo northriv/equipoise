@@ -239,7 +239,7 @@ inline std::size_t parallel_for_chunks_flex(
     );
 }
 
-// Bit-identical parallel max-norm residual `(max_i |a[i] - b[i]|, max_i |a[i]|)`.
+// Bit-identical parallel max-norm residual `(max_i |a[i] - b[i]|, max_i |a[i]|)` with explicit NaN/Inf propagation.
 inline std::pair<double, double> max_diff_norm_parallel_(const cd* a, const cd* b, std::size_t n) {
     std::array<double, 32> loc_diff{};
     std::array<double, 32> loc_new{};
@@ -252,8 +252,15 @@ inline std::pair<double, double> max_diff_norm_parallel_(const cd* a, const cd* 
             double md = 0.0;
             double mn = 0.0;
             for (std::size_t i = lo; i < hi; ++i) {
-                md = std::max(md, std::abs(a[i] - b[i]));
-                mn = std::max(mn, std::abs(a[i]));
+                const double d = std::abs(a[i] - b[i]);
+                const double v = std::abs(a[i]);
+                if (!std::isfinite(d) || !std::isfinite(v)) {
+                    md = std::numeric_limits<double>::quiet_NaN();
+                    mn = std::numeric_limits<double>::quiet_NaN();
+                    break;
+                }
+                if (d > md) md = d;
+                if (v > mn) mn = v;
             }
             loc_diff[w_idx] = md;
             loc_new[w_idx] = mn;
@@ -262,8 +269,12 @@ inline std::pair<double, double> max_diff_norm_parallel_(const cd* a, const cd* 
     double max_diff = 0.0;
     double max_new = 0.0;
     for (std::size_t w = 0; w < nw; ++w) {
-        max_diff = std::max(max_diff, loc_diff[w]);
-        max_new = std::max(max_new, loc_new[w]);
+        if (!std::isfinite(loc_diff[w]) || !std::isfinite(loc_new[w])) {
+            const double qnan = std::numeric_limits<double>::quiet_NaN();
+            return {qnan, qnan};
+        }
+        if (loc_diff[w] > max_diff) max_diff = loc_diff[w];
+        if (loc_new[w] > max_new) max_new = loc_new[w];
     }
     return {max_diff, max_new};
 }
@@ -1556,10 +1567,9 @@ inline void compute_flex_self_energy_(
               fft3_sc(f3_sz) {}
     };
 
-    // Parallelize across output orbital entries `(a, b)` when `M*M >= hw`, or parallelize across `(iq)` & `(j)` when `M*M < hw`.
+    // Dispatch strictly by problem geometry (`M*M == 1` vs `M*M > 1`) so 1-thread and multi-thread runs execute the same path.
     const std::size_t ab_tot = mm;
-    const std::size_t hw_se = static_cast<std::size_t>(effective_worker_threads());
-    if (ab_tot < hw_se && hw_se > 1 && flex_parallel_depth_slot() == 0 && tls_parallel_nesting_depth() == 0) {
+    if (ab_tot == 1) {
         KameComplexBuf v_tau_pq(static_cast<std::size_t>(nt + 1) * static_cast<std::size_t>(nk));
         for (std::size_t ab_idx = 0; ab_idx < ab_tot; ++ab_idx) {
             const int a = static_cast<int>(ab_idx / static_cast<std::size_t>(m));
@@ -1942,6 +1952,15 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     using namespace flex_detail;
     const auto t_start = std::chrono::steady_clock::now();
 
+    if (!std::isfinite(opts.mixing) || !(opts.mixing > 0.0 && opts.mixing <= 1.0)) {
+        throw std::invalid_argument("FlexRunOptionsCpp: mixing must be finite and in (0, 1]");
+    }
+    if (!std::isfinite(opts.tol) || !(opts.tol > 0.0)) {
+        throw std::invalid_argument("FlexRunOptionsCpp: tol must be positive finite");
+    }
+    if (opts.max_iter < 1) {
+        throw std::invalid_argument("FlexRunOptionsCpp: max_iter must be >= 1");
+    }
     if (opts.hf_mode != "none" && opts.hf_mode != "relative" && opts.hf_mode != "full") {
         throw std::invalid_argument("FlexRunOptionsCpp: hf_mode must be 'none', 'relative', or 'full'");
     }
@@ -1949,8 +1968,11 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         throw std::invalid_argument("FlexRunOptionsCpp: dynamic=false requires hf_mode='relative' or 'full'");
     }
     if (opts.hf_mode != "none") {
-        if (!(opts.hf_mixing > 0.0 && opts.hf_mixing <= 1.0)) {
-            throw std::invalid_argument("FlexRunOptionsCpp: hf_mixing must be in (0, 1]");
+        if (!std::isfinite(opts.hf_mixing) || !(opts.hf_mixing > 0.0 && opts.hf_mixing <= 1.0)) {
+            throw std::invalid_argument("FlexRunOptionsCpp: hf_mixing must be finite and in (0, 1]");
+        }
+        if (!std::isfinite(opts.hf_tol) || !(opts.hf_tol > 0.0)) {
+            throw std::invalid_argument("FlexRunOptionsCpp: hf_tol must be positive finite");
         }
         if (opts.hf_max_iter < 1) {
             throw std::invalid_argument("FlexRunOptionsCpp: hf_max_iter must be >= 1");
@@ -2058,10 +2080,14 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                     have_green_for_hf = true;
                 }
                 const RowMatXcd hf_new = compute_static_self_energy_(model, dm_cur - d_ref, 1.0);
-                const double hf_diff = (hf_new - hf).cwiseAbs().maxCoeff();
+                const double hf_diff = hf_new.allFinite() ? (hf_new - hf).cwiseAbs().maxCoeff() : std::numeric_limits<double>::quiet_NaN();
                 res.history.push_back({1.0, static_cast<double>(it), 0.0, 0.0, 0.0, mu, hf_diff});
                 if (run_h && !run_h->in_worker_pool()) {
                     run_h->publish_krylov_iter("flex_hf_scf", static_cast<int64_t>(mm), it, opts.hf_max_iter, 0.0, 1.0, hf_diff);
+                }
+                if (!std::isfinite(hf_diff) || !std::isfinite(mu)) {
+                    hf_converged = false;
+                    break;
                 }
                 if (hf_diff <= opts.hf_tol) {
                     hf_converged = true;
@@ -2181,6 +2207,10 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                 compute_g_r_tau_(model, grid, fft3, g_try.data(), mu_try, g_r.data(), hk_eff.data());
                 compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
                 std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), frac);
+                if (!std::isfinite(a_s) || !std::isfinite(a_c)) {
+                    status = "diverged";
+                    break;
+                }
                 if (a_s >= 1.0 || a_c >= 1.0) {
                     status = "unstable";
                     break;
@@ -2188,11 +2218,13 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                 compute_flex_self_energy_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), frac, sig_new.data());
 
                 auto [max_diff, max_new] = max_diff_norm_parallel_(sig_new.data(), sig_try.data(), sig_elems);
-                const double dyn_diff = max_diff / std::max(max_new, 1.0e-300);
+                const double dyn_diff = (std::isfinite(max_diff) && std::isfinite(max_new))
+                    ? (max_diff / std::max(max_new, 1.0e-300))
+                    : std::numeric_limits<double>::quiet_NaN();
 
                 const RowMatXcd dm_try = compute_density_matrix_(model, grid, g_try.data(), mu_try, hk_eff.data());
                 const RowMatXcd hf_new = compute_static_self_energy_(model, dm_try - d_ref, frac);
-                const double hf_diff = (hf_new - hf_try).cwiseAbs().maxCoeff();
+                const double hf_diff = hf_new.allFinite() ? (hf_new - hf_try).cwiseAbs().maxCoeff() : std::numeric_limits<double>::quiet_NaN();
 
                 ++total_it;
                 res.history.push_back({frac, static_cast<double>(it), dyn_diff, a_s, a_c, mu_try, hf_diff});
@@ -2204,8 +2236,12 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                         step_max_iter,
                         a_s,
                         1.0,
-                        std::max(dyn_diff, hf_diff)
+                        (std::isfinite(dyn_diff) && std::isfinite(hf_diff)) ? std::max(dyn_diff, hf_diff) : std::numeric_limits<double>::quiet_NaN()
                     );
+                }
+                if (!std::isfinite(dyn_diff) || !std::isfinite(hf_diff) || !std::isfinite(mu_try)) {
+                    status = "diverged";
+                    break;
                 }
                 if (dyn_diff <= opts.tol && hf_diff <= opts.hf_tol) {
                     status = "ok";
@@ -2271,6 +2307,13 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                     mix_hf = std::max(0.5 * mix_hf, 0.05);
                 }
                 continue;
+            }
+            if (status == "diverged") {
+                converged = false;
+                final_frac = (done_frac > 0.0) ? done_frac : frac;
+                res.failed_fraction = frac;
+                res.last_converged_fraction = done_frac;
+                break;
             }
             std::memcpy(res.sigma.data(), sig_try.data(), sig_elems * sizeof(cd));
             std::memcpy(res.green.data(), g_try.data(), sig_elems * sizeof(cd));
@@ -2380,6 +2423,10 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
             compute_g_r_tau_(model, grid, fft3, g_try.data(), mu_try, g_r.data());
             compute_dressed_bubble_pos_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), nullptr);
             std::tie(a_s, a_c) = compute_stoner_factors_(model, x0_pos.data(), frac);
+            if (!std::isfinite(a_s) || !std::isfinite(a_c)) {
+                status = "diverged";
+                break;
+            }
             if (a_s >= 1.0 || a_c >= 1.0) {
                 status = "unstable";
                 break;
@@ -2387,7 +2434,16 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
             compute_flex_self_energy_(model, grid, fft3, g_r.data(), x0_pos.data(), res.x0_jump.data(), frac, sig_new.data());
 
             auto [max_diff, max_new] = max_diff_norm_parallel_(sig_new.data(), sig_try.data(), sig_elems);
-            const double diff = max_diff / std::max(max_new, 1.0e-300);
+            const double diff = (std::isfinite(max_diff) && std::isfinite(max_new))
+                ? (max_diff / std::max(max_new, 1.0e-300))
+                : std::numeric_limits<double>::quiet_NaN();
+
+            if (!std::isfinite(diff)) {
+                ++total_it;
+                res.history.push_back({frac, static_cast<double>(it), diff, a_s, a_c, mu_try});
+                status = "diverged";
+                break;
+            }
 
             diis.step(sig_try.data(), sig_new.data(), mix, sig_try.data());
             mu_try = solve_mu_(model, grid, sig_try.data(), mu_try, g_try.data());
@@ -2396,6 +2452,10 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
 
             if (run_h && !run_h->in_worker_pool()) {
                 run_h->publish_krylov_iter("flex_scf", static_cast<int64_t>(sig_elems), total_it, opts.max_iter, a_s, 1.0, diff);
+            }
+            if (!std::isfinite(mu_try)) {
+                status = "diverged";
+                break;
             }
             if (diff <= opts.tol) {
                 status = "ok";
@@ -2443,6 +2503,13 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
                 mix = std::max(0.5 * mix, 0.05);
             }
             continue;
+        }
+        if (status == "diverged") {
+            converged = false;
+            final_frac = (done_frac > 0.0) ? done_frac : frac;
+            res.failed_fraction = frac;
+            res.last_converged_fraction = done_frac;
+            break;
         }
         std::memcpy(res.sigma.data(), sig_try.data(), sig_elems * sizeof(cd));
         std::memcpy(res.green.data(), g_try.data(), sig_elems * sizeof(cd));
@@ -2668,8 +2735,7 @@ public:
                       k_line(static_cast<std::size_t>(nk_in)),
                       fft3_sc(f3_sz) {}
             };
-            const std::size_t hw_bos = static_cast<std::size_t>(effective_worker_threads());
-            if (pp < hw_bos && hw_bos > 1 && flex_parallel_depth_slot() == 0 && tls_parallel_nesting_depth() == 0) {
+            if (pp == 1) {
                 for (std::size_t pq_idx = 0; pq_idx < pp; ++pq_idx) {
                     const int i_p = static_cast<int>(pq_idx / static_cast<std::size_t>(p_dim));
                     const int j_p = static_cast<int>(pq_idx % static_cast<std::size_t>(p_dim));

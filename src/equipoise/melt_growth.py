@@ -2,39 +2,54 @@
 # SPDX-License-Identifier: MIT
 """
 General CALPHAD solid-liquid / flux equilibrium, primary crystallization field,
-peritectic decomposition, Scheil-Gulliver solidification path, 1D Markov layer-stacking
-intergrowth, and Wulff / 2D step-nucleation morphology engine in pure Python + NumPy
-(zero `scipy`, `pymatgen`, or `pycalphad` runtime dependencies).
+crystallization-path window, peritectic liquidus scan, Scheil-Gulliver and evaporative
+flux solidification, 1D Markov layer-stacking intergrowth, and Wulff / 2D step-nucleation
+morphology engine in pure Python + NumPy (zero `scipy`, `pymatgen`, or `pycalphad` runtime
+dependencies).
 
 Capabilities:
   1. `CalphadLiquidModel` (`LiquidEndmemberSpec`, `RedlichKisterBinaryTerm`,
      `OpenReservoirSpec`): evaluates exact subregular Redlich-Kister liquid free energies
      and analytical Euler partial molar chemical potentials satisfying the Gibbs-Duhem
-     identity to machine precision, coupled to arbitrary open gas reservoirs.
-  2. `compute_liquidus_and_primary_phase`, `map_primary_crystallization_field`, and
-     `scan_peritectic_decomposition`: solves multi-phase liquidus temperatures, primary
-     crystallization windows, pseudo-ternary primary phase fields, and gas-pressure-dependent
-     peritectic / incongruent melting boundaries.
-  3. `SublatticeSolidSolutionModel`, `solve_equilibrium_crystal_partitioning`,
-     `solve_inverse_melt_feed_for_target_crystal`, and
-     `simulate_scheil_gulliver_crystallization`: computes melt-crystal partition coefficients,
-     inverts the flux / buffer feed required to nucleate a target solid-solution stoichiometry,
-     and integrates Scheil-Gulliver composition drift along cooling.
+     identity and exact finite-difference derivatives to machine precision, coupled to
+     stoichiometrically independent open gas/redox reservoirs (including composition-dependent
+     Lux-Flood molten-salt basicity).
+  2. `SolidPhaseSpec`, `SolidSolutionPhaseSpec`, `solve_phase_liquidus_temperature`,
+     `solve_solid_solution_liquidus_and_solidus`, `compute_liquidus_and_primary_phase`,
+     `compute_crystallization_path_window`, `map_primary_crystallization_field`, and
+     `scan_peritectic_liquidus_by_control`: solves line-compound and continuous solid-solution
+     liquidus temperatures, initial and crystallization-path single-phase cooling windows,
+     pseudo-ternary primary phase fields, and gas-pressure-dependent liquidus boundaries.
+  3. `SublatticePartitionSpec`, `solve_equilibrium_crystal_partitioning`,
+     `solve_inverse_melt_feed_for_target_crystal`, `simulate_scheil_gulliver_crystallization`,
+     and `simulate_flux_evaporation_and_cooling`: solves globally minimized melt-crystal
+     partitioning (including strong-attraction and miscibility-gap regimes), inverts flux
+     feed ratios for target solid-solution stoichiometries, integrates adaptive RK4
+     Scheil-Gulliver composition drift (with optional solvent evaporation), and simulates
+     self-consistent evaporative + polythermal flux crystallization.
   4. `LayerStackingMarkovModel`, `evaluate_stacking_intergrowth_markov`, and
      `evaluate_wulff_plate_and_2d_nucleation`: computes exact 1D transfer-matrix layer-stacking
      conditional probabilities, alternating-order fidelity, parasitic intergrowth fractions,
-     Wulff crystal aspect ratios, and 2D terrace nucleation barriers.
+     exact Renewal-Reward fault-free domain lengths, Wulff crystal aspect ratios, and 2D
+     terrace nucleation barriers.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from .phase_stability import KB_EV_PER_K
+
+
+def _check_finite(val: float, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    return f
 
 
 @dataclass(frozen=True)
@@ -58,22 +73,31 @@ class LiquidEndmemberSpec:
     def __post_init__(self) -> None:
         if not self.name or not str(self.name).strip():
             raise ValueError("LiquidEndmemberSpec.name must be non-empty.")
-        if not self.composition or any(float(v) <= 0.0 for v in self.composition.values()):
-            raise ValueError(f"LiquidEndmemberSpec {self.name!r} requires positive composition counts.")
-        if not math.isfinite(float(self.melting_point_K)) or float(self.melting_point_K) <= 0.0:
+        if not self.composition or any(
+            (not math.isfinite(float(v))) or float(v) <= 0.0 for v in self.composition.values()
+        ):
+            raise ValueError(f"LiquidEndmemberSpec {self.name!r} requires positive finite composition counts.")
+        tm = _check_finite(self.melting_point_K, f"melting_point_K ({self.name})")
+        if tm <= 0.0:
             raise ValueError(f"melting_point_K must be positive finite for {self.name!r}.")
-        if not math.isfinite(float(self.enthalpy_of_fusion_eV_per_fu)) or float(self.enthalpy_of_fusion_eV_per_fu) < 0.0:
+        dh = _check_finite(self.enthalpy_of_fusion_eV_per_fu, f"enthalpy_of_fusion_eV_per_fu ({self.name})")
+        if dh < 0.0:
             raise ValueError(f"enthalpy_of_fusion_eV_per_fu must be non-negative finite for {self.name!r}.")
+        _check_finite(self.reference_solid_energy_eV_per_fu, f"reference_solid_energy_eV_per_fu ({self.name})")
+        _check_finite(self.reference_solid_entropy_eV_per_fu_K, f"reference_solid_entropy_eV_per_fu_K ({self.name})")
+        _check_finite(self.delta_cp_eV_per_fu_K, f"delta_cp_eV_per_fu_K ({self.name})")
 
     def reference_solid_gibbs_eV(self, temperature_K: float) -> float:
-        t_k = float(temperature_K)
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if t_k <= 0.0:
+            raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
         if self.reference_solid_gibbs_fn is not None:
-            return float(self.reference_solid_gibbs_fn(t_k))
+            return _check_finite(self.reference_solid_gibbs_fn(t_k), f"reference_solid_gibbs_fn({self.name})")
         return float(self.reference_solid_energy_eV_per_fu) - t_k * float(self.reference_solid_entropy_eV_per_fu_K)
 
     def pure_liquid_gibbs_eV(self, temperature_K: float) -> float:
-        t_k = float(temperature_K)
-        if not math.isfinite(t_k) or t_k <= 0.0:
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if t_k <= 0.0:
             raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
         tm = float(self.melting_point_K)
         dh = float(self.enthalpy_of_fusion_eV_per_fu)
@@ -101,32 +125,57 @@ class RedlichKisterBinaryTerm:
     def __post_init__(self) -> None:
         if self.component_a == self.component_b:
             raise ValueError(f"RedlichKisterBinaryTerm requires distinct components, got {self.component_a!r}.")
-        for val in (self.l0_eV, self.l1_eV, self.dl0_dT_eV_per_K):
-            if not math.isfinite(float(val)):
-                raise ValueError("RedlichKisterBinaryTerm parameters must be finite.")
+        _check_finite(self.l0_eV, "RedlichKisterBinaryTerm.l0_eV")
+        _check_finite(self.l1_eV, "RedlichKisterBinaryTerm.l1_eV")
+        _check_finite(self.dl0_dT_eV_per_K, "RedlichKisterBinaryTerm.dl0_dT_eV_per_K")
 
 
 @dataclass(frozen=True)
 class OpenReservoirSpec:
     """
-    Open gas or chemical reservoir species with fixed or temperature-dependent chemical potential
-    `mu_res(T)` [eV / reservoir formula unit], e.g. `O` (`{"O": 1.0}`) or `CO2` (`{"C": 1.0, "O": 2.0}`).
+    Open gas or chemical reservoir species with fixed, temperature-dependent, or
+    melt-composition-and-temperature-dependent chemical potential `mu_res(X, T)`
+    [eV / reservoir formula unit], e.g. `O` (`{"O": 1.0}`) or `CO2` (`{"C": 1.0, "O": 2.0}`).
+
+    When `composition_chemical_potential_fn` is provided, it receives `(mole_fractions_dict, T_K)`
+    so molten-salt Lux-Flood acid-base / internal redox basicity shifts can be represented in a
+    single `CalphadLiquidModel`.
     """
 
     name: str
     composition: Dict[str, float]
     chemical_potential_eV: float = 0.0
     chemical_potential_fn: Optional[Callable[[float], float]] = None
+    composition_chemical_potential_fn: Optional[Callable[[Mapping[str, float], float], float]] = None
+
+    def __post_init__(self) -> None:
+        if not self.name or not str(self.name).strip():
+            raise ValueError("OpenReservoirSpec.name must be non-empty.")
+        if not self.composition or any(
+            (not math.isfinite(float(v))) or float(v) <= 0.0 for v in self.composition.values()
+        ):
+            raise ValueError(f"OpenReservoirSpec {self.name!r} requires positive finite composition counts.")
+        _check_finite(self.chemical_potential_eV, f"OpenReservoirSpec.chemical_potential_eV ({self.name})")
 
     def mu_eV(self, temperature_K: float) -> float:
+        t_k = _check_finite(temperature_K, "temperature_K")
         if self.chemical_potential_fn is not None:
-            return float(self.chemical_potential_fn(float(temperature_K)))
+            return _check_finite(self.chemical_potential_fn(t_k), f"chemical_potential_fn({self.name})")
         return float(self.chemical_potential_eV)
+
+    def mu_at_composition_eV(self, mole_fractions: Mapping[str, float], temperature_K: float) -> float:
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if self.composition_chemical_potential_fn is not None:
+            return _check_finite(
+                self.composition_chemical_potential_fn(mole_fractions, t_k),
+                f"composition_chemical_potential_fn({self.name})",
+            )
+        return self.mu_eV(t_k)
 
 
 @dataclass(frozen=True)
 class SolidPhaseSpec:
-    """Competing crystalline solid phase for solid-liquid equilibrium and liquidus calculations."""
+    """Competing fixed-stoichiometry crystalline solid phase for solid-liquid equilibrium."""
 
     name: str
     composition: Dict[str, float]
@@ -138,25 +187,318 @@ class SolidPhaseSpec:
     def __post_init__(self) -> None:
         if not self.name or not str(self.name).strip():
             raise ValueError("SolidPhaseSpec.name must be non-empty.")
-        if not self.composition or any(float(v) <= 0.0 for v in self.composition.values()):
-            raise ValueError(f"SolidPhaseSpec {self.name!r} requires positive composition counts.")
+        if not self.composition or any(
+            (not math.isfinite(float(v))) or float(v) <= 0.0 for v in self.composition.values()
+        ):
+            raise ValueError(f"SolidPhaseSpec {self.name!r} requires positive finite composition counts.")
+        _check_finite(self.energy_eV_per_fu, f"SolidPhaseSpec.energy_eV_per_fu ({self.name})")
+        _check_finite(self.entropy_eV_per_fu_K, f"SolidPhaseSpec.entropy_eV_per_fu_K ({self.name})")
 
     @property
     def atoms_per_fu(self) -> float:
         return float(sum(float(v) for v in self.composition.values()))
 
     def gibbs_eV_per_fu(self, temperature_K: float) -> float:
-        t_k = float(temperature_K)
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if t_k <= 0.0:
+            raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
         if self.gibbs_fn is not None:
-            return float(self.gibbs_fn(t_k))
+            return _check_finite(self.gibbs_fn(t_k), f"SolidPhaseSpec.gibbs_fn({self.name})")
         return float(self.energy_eV_per_fu) - t_k * float(self.entropy_eV_per_fu_K)
+
+
+@dataclass(frozen=True)
+class SublatticePartitionSpec:
+    """
+    Thermodynamic exchange model for a multi-species crystal site / sublattice of total
+    stoichiometric capacity `site_multiplicity` per crystal formula unit:
+
+        G_sub(y, T) = M * [sum_i y_i g_i^0 + k_B T sum_i y_i ln y_i + sum_{i<j} omega_{ij} y_i y_j],
+
+    where each species `i` exchanges with `liquid_component_map[i]` in the melt (plus optional
+    open-reservoir offset `reservoir_offset_fn(i, T)` for decarbonation / redox).
+    """
+
+    name: str
+    site_multiplicity: float
+    species: Tuple[str, ...]
+    liquid_component_map: Dict[str, str]
+    site_energies_eV: Dict[str, float]
+    regular_interactions_eV: Dict[Tuple[str, str], float] = field(default_factory=dict)
+    reservoir_offset_fn: Optional[Callable[[str, float], float]] = None
+
+    def __post_init__(self) -> None:
+        m_val = _check_finite(self.site_multiplicity, f"site_multiplicity ({self.name})")
+        if m_val <= 0.0:
+            raise ValueError("site_multiplicity must be positive finite.")
+        if len(self.species) < 1 or len(set(self.species)) != len(self.species):
+            raise ValueError(f"Invalid species tuple on sublattice {self.name!r}: {self.species!r}.")
+        sp_set = set(self.species)
+        for sp in self.species:
+            if sp not in self.liquid_component_map:
+                raise ValueError(f"Missing liquid_component_map entry for species {sp!r}.")
+            if sp not in self.site_energies_eV:
+                raise ValueError(f"Missing site_energies_eV entry for species {sp!r}.")
+            _check_finite(self.site_energies_eV[sp], f"site_energies_eV[{sp!r}]")
+        for pair, w_val in self.regular_interactions_eV.items():
+            if len(pair) != 2 or pair[0] not in sp_set or pair[1] not in sp_set or pair[0] == pair[1]:
+                raise ValueError(f"Invalid regular_interactions_eV key {pair!r} for species {self.species!r}.")
+            _check_finite(w_val, f"regular_interactions_eV[{pair!r}]")
+
+    def interaction_omega_eV(self, sp_a: str, sp_b: str) -> float:
+        if sp_a == sp_b:
+            return 0.0
+        if (sp_a, sp_b) in self.regular_interactions_eV:
+            return float(self.regular_interactions_eV[(sp_a, sp_b)])
+        if (sp_b, sp_a) in self.regular_interactions_eV:
+            return float(self.regular_interactions_eV[(sp_b, sp_a)])
+        return 0.0
+
+    def interaction_matrix(self) -> np.ndarray:
+        n_s = len(self.species)
+        om = np.zeros((n_s, n_s), dtype=np.float64)
+        for i in range(n_s):
+            for j in range(i + 1, n_s):
+                w = self.interaction_omega_eV(self.species[i], self.species[j])
+                om[i, j] = w
+                om[j, i] = w
+        return om
+
+    def excess_chemical_potentials_eV(self, y_vec: np.ndarray) -> np.ndarray:
+        om = self.interaction_matrix()
+        om_y = om @ y_vec
+        g_ex = 0.5 * float(np.dot(y_vec, om_y))
+        return om_y - g_ex
+
+
+@dataclass(frozen=True)
+class SolidSolutionPhaseSpec:
+    """
+    Continuous solid-solution crystalline phase with a mixed `SublatticePartitionSpec`
+    coupled directly to `CalphadLiquidModel` via exact common-tangent driving force:
+
+        comp(y) = fixed_composition + sum_i (M * y_i) * element(i),
+        G_ss(y, T) = G_base(T) + M * [sum_i y_i g_i^0 + k_B T sum_i y_i ln y_i + sum_{i<j} omega_{ij} y_i y_j].
+
+    At any melt state `(X, T)`, minimizing `Delta G_precip(y, X, T)` over the simplex yields both
+    the equilibrium crystallizing solidus composition `y*(X, T)` and the exact driving force
+    `Delta G_precip*(X, T)` used for liquidus, primary-field, and evaporative-cooling calculations.
+    """
+
+    name: str
+    sublattice: SublatticePartitionSpec
+    fixed_composition: Dict[str, float] = field(default_factory=dict)
+    species_element_map: Optional[Dict[str, str]] = None
+    base_energy_eV_per_fu: float = 0.0
+    excess_vibrational_entropy_eV_per_fu_K: float = 0.0
+    base_gibbs_fn: Optional[Callable[[float], float]] = None
+    is_target: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name or not str(self.name).strip():
+            raise ValueError("SolidSolutionPhaseSpec.name must be non-empty.")
+        if any((not math.isfinite(float(v))) or float(v) <= 0.0 for v in self.fixed_composition.values()):
+            raise ValueError(f"SolidSolutionPhaseSpec {self.name!r} fixed_composition counts must be positive finite.")
+        _check_finite(self.base_energy_eV_per_fu, f"SolidSolutionPhaseSpec.base_energy_eV_per_fu ({self.name})")
+        _check_finite(
+            self.excess_vibrational_entropy_eV_per_fu_K,
+            f"SolidSolutionPhaseSpec.excess_vibrational_entropy_eV_per_fu_K ({self.name})",
+        )
+        if self.species_element_map is not None:
+            for sp in self.sublattice.species:
+                if sp not in self.species_element_map:
+                    raise ValueError(f"Missing species_element_map entry for {sp!r} in {self.name!r}.")
+
+    def element_for_species(self, species_name: str) -> str:
+        if self.species_element_map is not None:
+            return str(self.species_element_map[species_name])
+        return str(species_name)
+
+    def endmember_composition(self, species_name: str) -> Dict[str, float]:
+        comp = {str(k): float(v) for k, v in self.fixed_composition.items()}
+        el = self.element_for_species(species_name)
+        comp[el] = comp.get(el, 0.0) + float(self.sublattice.site_multiplicity)
+        return comp
+
+    def composition_for_site_fractions(self, site_fractions: Mapping[str, float]) -> Dict[str, float]:
+        comp = {str(k): float(v) for k, v in self.fixed_composition.items()}
+        m_mult = float(self.sublattice.site_multiplicity)
+        for sp in self.sublattice.species:
+            val = m_mult * float(site_fractions.get(sp, 0.0))
+            if val > 0.0:
+                el = self.element_for_species(sp)
+                comp[el] = comp.get(el, 0.0) + val
+        return comp
+
+    def base_gibbs_eV_per_fu(self, temperature_K: float) -> float:
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if t_k <= 0.0:
+            raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
+        if self.base_gibbs_fn is not None:
+            return _check_finite(self.base_gibbs_fn(t_k), f"SolidSolutionPhaseSpec.base_gibbs_fn({self.name})")
+        return float(self.base_energy_eV_per_fu) - t_k * float(self.excess_vibrational_entropy_eV_per_fu_K)
+
+
+SolidLike = Union[SolidPhaseSpec, SolidSolutionPhaseSpec]
+
+
+def _minimize_sublattice_free_energy(
+    eff_drive: np.ndarray,
+    omega_mat: np.ndarray,
+    kbt: float,
+    *,
+    max_iter: int = 120,
+    tol: float = 1.0e-12,
+) -> Tuple[np.ndarray, float, float]:
+    """
+    Globally minimize the per-site regular-solution free energy on the probability simplex:
+
+        f(y) = -sum_i y_i * eff_drive[i] + kbt * sum_i y_i ln y_i + 0.5 * y^T Omega y
+
+    using multi-start regularized softmax-logit Newton steps with Armijo backtracking line search.
+    Returns `(y_best, f_min, equilibrium_residual_eV)`.
+    """
+    n_s = int(eff_drive.size)
+    if n_s == 1:
+        y1 = np.array([1.0], dtype=np.float64)
+        return y1, float(-eff_drive[0]), 0.0
+
+    # Handle effectively forbidden species (eff_drive == -inf) by restricting to active support
+    finite_mask = np.isfinite(eff_drive)
+    if not np.any(finite_mask):
+        return np.full(n_s, 1.0 / n_s, dtype=np.float64), math.inf, math.inf
+    if not np.all(finite_mask):
+        idx_act = np.where(finite_mask)[0]
+        y_sub, f_sub, res_sub = _minimize_sublattice_free_energy(
+            eff_drive[idx_act],
+            omega_mat[np.ix_(idx_act, idx_act)],
+            kbt,
+            max_iter=max_iter,
+            tol=tol,
+        )
+        y_full = np.zeros(n_s, dtype=np.float64)
+        y_full[idx_act] = y_sub
+        return y_full, f_sub, res_sub
+
+    def _softmax_from_u(u: np.ndarray) -> np.ndarray:
+        z = np.empty(n_s, dtype=np.float64)
+        z[:-1] = np.clip(u, -350.0, 350.0)
+        z[-1] = 0.0
+        z -= float(np.max(z))
+        e = np.exp(np.clip(z, -650.0, 0.0))
+        return e / float(np.sum(e))
+
+    def _free_energy(y: np.ndarray) -> float:
+        y_safe = np.maximum(1.0e-300, y)
+        return float(
+            -np.dot(y, eff_drive)
+            + kbt * np.dot(y, np.log(y_safe))
+            + 0.5 * float(y @ (omega_mat @ y))
+        )
+
+    def _kkt_residual(y: np.ndarray) -> float:
+        om_y = omega_mat @ y
+        g_ex = 0.5 * float(np.dot(y, om_y))
+        mu_ex = om_y - g_ex
+        active = y > 1.0e-14
+        if int(np.sum(active)) <= 1:
+            return 0.0
+        lam = -eff_drive[active] + kbt * np.log(y[active]) + mu_ex[active]
+        return float(np.max(lam) - np.min(lam))
+
+    def _run_newton_from_y0(y_init: np.ndarray) -> Tuple[np.ndarray, float, float]:
+        y_c = np.maximum(1.0e-15, y_init)
+        y_c /= float(np.sum(y_c))
+        u = np.log(y_c[:-1]) - math.log(float(y_c[-1]))
+        y = _softmax_from_u(u)
+        f_cur = _free_energy(y)
+
+        for _ in range(max_iter):
+            y_safe = np.maximum(1.0e-300, y)
+            om_y = omega_mat @ y
+            g = -eff_drive + kbt * (np.log(y_safe) + 1.0) + om_y
+            g_bar = float(np.dot(y, g))
+            grad_u = y[:-1] * (g[:-1] - g_bar)
+            res_kkt = _kkt_residual(y)
+            if res_kkt <= tol and float(np.max(np.abs(grad_u))) <= tol:
+                break
+
+            # Exact Jacobian J_{ia} = dy_i / du_a = y_i * (delta_{ia} - y_a), M_{ij} = kbt/y_i delta_{ij} + omega_{ij}
+            # Note: (J^T M J)_{ab} = kbt * (y_a delta_{ab} - y_a y_b) + (J^T Omega J)_{ab}
+            j_mat = -np.outer(y, y[:-1])
+            for a in range(n_s - 1):
+                j_mat[a, a] += y[a]
+            h_ent = kbt * (np.diag(y[:-1]) - np.outer(y[:-1], y[:-1]))
+            h_int = j_mat.T @ omega_mat @ j_mat
+            # Exact second-derivative curvature from y_a*(g_a - g_bar)
+            h_curv = np.diag(grad_u) - (np.outer(grad_u, y[:-1]) + np.outer(y[:-1], grad_u))
+            h_mat = 0.5 * ((h_ent + h_int + h_curv) + (h_ent + h_int + h_curv).T)
+
+            evals, evecs = np.linalg.eigh(h_mat)
+            scale = max(1.0, float(np.max(np.abs(evals))))
+            min_ev = float(evals[0])
+            if min_ev <= 1.0e-10 * scale:
+                evals_reg = np.maximum(evals, max(1.0e-9 * scale, 1.0e-12) + max(0.0, -min_ev) * 0.1)
+                step = -(evecs @ ((evecs.T @ grad_u) / evals_reg))
+            else:
+                step = -(evecs @ ((evecs.T @ grad_u) / evals))
+
+            # Cap extreme logit step to preserve numerical stability
+            max_step = float(np.max(np.abs(step)))
+            if max_step > 25.0:
+                step = step * (25.0 / max_step)
+
+            slope = float(np.dot(grad_u, step))
+            if slope >= 0.0:
+                step = -grad_u
+                slope = float(np.dot(grad_u, step))
+
+            # Armijo backtracking line search guaranteeing strict descent
+            alpha = 1.0
+            accepted = False
+            for _ls in range(40):
+                u_try = np.clip(u + alpha * step, -350.0, 350.0)
+                y_try = _softmax_from_u(u_try)
+                f_try = _free_energy(y_try)
+                if f_try <= f_cur + 1.0e-4 * alpha * slope or (f_try < f_cur and alpha < 1.0e-6):
+                    u, y, f_cur = u_try, y_try, f_try
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+
+        return y, f_cur, _kkt_residual(y)
+
+    # Seed 0: Boltzmann initial guess
+    shift0 = float(np.max(eff_drive))
+    y_boltz = np.exp(np.clip((eff_drive - shift0) / kbt, -500.0, 0.0))
+    y_boltz /= float(np.sum(y_boltz))
+    seeds: List[np.ndarray] = [y_boltz]
+
+    # Multi-start when non-ideal interactions are appreciable (catches miscibility gaps & deep wells)
+    max_om = float(np.max(np.abs(omega_mat))) if omega_mat.size else 0.0
+    if max_om > 1.0 * kbt:
+        seeds.append(np.full(n_s, 1.0 / n_s, dtype=np.float64))
+        for k in range(n_s):
+            yk = np.full(n_s, 0.08 / max(1, n_s - 1), dtype=np.float64)
+            yk[k] = 0.92
+            seeds.append(yk)
+
+    best_y, best_f, best_res = _run_newton_from_y0(seeds[0])
+    for sd in seeds[1:]:
+        yc, fc, rc = _run_newton_from_y0(sd)
+        if fc < best_f - 1.0e-13 or (abs(fc - best_f) <= 1.0e-13 and rc < best_res):
+            best_y, best_f, best_res = yc, fc, rc
+
+    return best_y, float(best_f), float(best_res)
 
 
 class CalphadLiquidModel:
     """
     Multi-component subregular Redlich-Kister liquid solution model with exact Euler partial
-    molar chemical potentials and automated element-balanced reaction projection onto liquid
-    endmembers + open gas reservoirs.
+    molar chemical potentials and automated element-balanced reaction projection onto
+    stoichiometrically independent liquid endmembers + open gas reservoirs.
     """
 
     def __init__(
@@ -215,6 +557,11 @@ class CalphadLiquidModel:
     ) -> np.ndarray:
         n_m = len(self.endmembers)
         if isinstance(mole_fractions, Mapping):
+            unknown = sorted(set(mole_fractions.keys()) - set(self._comp_idx.keys()))
+            if unknown:
+                raise ValueError(
+                    f"Unknown liquid component keys {unknown}; valid components are {self.component_names}."
+                )
             x = np.array([float(mole_fractions.get(nm, 0.0)) for nm in self.component_names], dtype=np.float64)
         else:
             x = np.asarray(mole_fractions, dtype=np.float64).reshape(-1)
@@ -238,11 +585,11 @@ class CalphadLiquidModel:
         temperature_K: float,
     ) -> Tuple[float, np.ndarray]:
         """
-        Evaluate molar excess Gibbs free energy `G^ex(X, T)` and partial molar excess chemical
-        potentials `mu_m^ex(X, T)` satisfying `sum_m X_m mu_m^ex == G^ex` identically.
+        Evaluate molar excess Gibbs free energy `G^ex(X, T)` and exact partial molar excess
+        chemical potentials `mu_m^ex(X, T) = d(N * G^ex)/dN_m` satisfying Gibbs-Duhem identically.
         """
         n_m = len(self.endmembers)
-        t_k = float(temperature_K)
+        t_k = _check_finite(temperature_K, "temperature_K")
         g_ex = 0.0
         dg_dx = np.zeros(n_m, dtype=np.float64)
         for term in self.binary_terms:
@@ -264,7 +611,7 @@ class CalphadLiquidModel:
         mole_fractions: Mapping[str, float] | Sequence[float],
         temperature_K: float,
     ) -> float:
-        t_k = float(temperature_K)
+        t_k = _check_finite(temperature_K, "temperature_K")
         x = self.normalize_fractions(mole_fractions, min_clip=0.0)
         g0 = np.array([em.pure_liquid_gibbs_eV(t_k) for em in self.endmembers], dtype=np.float64)
         kbt = KB_EV_PER_K * t_k
@@ -282,7 +629,7 @@ class CalphadLiquidModel:
         *,
         min_clip: float = 1.0e-15,
     ) -> Dict[str, float]:
-        t_k = float(temperature_K)
+        t_k = _check_finite(temperature_K, "temperature_K")
         x = self.normalize_fractions(mole_fractions, min_clip=min_clip)
         g0 = np.array([em.pure_liquid_gibbs_eV(t_k) for em in self.endmembers], dtype=np.float64)
         kbt = KB_EV_PER_K * t_k
@@ -315,8 +662,7 @@ class CalphadLiquidModel:
         for el, cnt in composition.items():
             target[self._el_idx[el]] = float(cnt)
 
-        # Restrict to active columns whose elements are subset of (target elements | open reservoir elements)
-        coeff, _, rank, svals = np.linalg.lstsq(self._basis_matrix, target, rcond=1.0e-12)
+        coeff, _, rank, _svals = np.linalg.lstsq(self._basis_matrix, target, rcond=1.0e-12)
         res = float(np.max(np.abs(self._basis_matrix @ coeff - target)))
         if res > float(tol):
             raise ValueError(
@@ -325,14 +671,15 @@ class CalphadLiquidModel:
                 f"(residual={res:.3e})."
             )
         if rank < self._basis_matrix.shape[1]:
-            # Verify uniqueness of the solution by checking nullspace overlap with active support
-            _u, s_full, vt = np.linalg.svd(self._basis_matrix, full_matrices=True)
+            _u, s_full, _vt = np.linalg.svd(self._basis_matrix, full_matrices=True)
             s_max = float(s_full[0]) if s_full.size else 1.0
             r_svd = int(np.sum(s_full > 1.0e-11 * max(1.0, s_max)))
             if r_svd < self._basis_matrix.shape[1]:
                 raise ValueError(
                     "Liquid endmembers + open reservoirs are stoichiometrically redundant "
-                    f"(rank={r_svd} < columns={self._basis_matrix.shape[1]}); remove redundant species."
+                    f"(rank={r_svd} < columns={self._basis_matrix.shape[1]}); use a linearly "
+                    "independent liquid endmember basis (one oxidation-state endmember per cation "
+                    "when coupled to an open redox reservoir)."
                 )
 
         n_m = len(self.endmembers)
@@ -341,38 +688,101 @@ class CalphadLiquidModel:
         self._stoich_cache[key] = (nu_liq, eta_open)
         return nu_liq, eta_open
 
+    def _evaluate_open_potentials(
+        self,
+        x_map: Mapping[str, float],
+        temperature_K: float,
+        open_potential_overrides_eV: Optional[Mapping[str, float]] = None,
+    ) -> np.ndarray:
+        vals = []
+        for r in self.open_reservoirs:
+            if open_potential_overrides_eV is not None and r.name in open_potential_overrides_eV:
+                vals.append(_check_finite(open_potential_overrides_eV[r.name], f"open_potential_override[{r.name}]"))
+            else:
+                vals.append(r.mu_at_composition_eV(x_map, temperature_K))
+        return np.array(vals, dtype=np.float64)
+
+    def solid_solution_driving_force_and_composition(
+        self,
+        solid_solution: SolidSolutionPhaseSpec,
+        mole_fractions: Mapping[str, float] | Sequence[float],
+        temperature_K: float,
+        *,
+        open_potential_overrides_eV: Optional[Mapping[str, float]] = None,
+    ) -> Tuple[float, Dict[str, float]]:
+        """
+        Evaluate the exact common-tangent precipitation driving force `Delta G_precip*(X, T)`
+        [eV / f.u.] and equilibrium sublattice site fractions `y*(X, T)` for a continuous
+        `SolidSolutionPhaseSpec`.
+        """
+        t_k = _check_finite(temperature_K, "temperature_K")
+        if t_k <= 0.0:
+            raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
+        x_raw = self.normalize_fractions(mole_fractions, min_clip=0.0)
+        x_map = {nm: float(x_raw[i]) for i, nm in enumerate(self.component_names)}
+        mu_map = self.chemical_potentials_eV(x_raw, t_k, min_clip=1.0e-15)
+        mu_vec = np.array([mu_map[nm] for nm in self.component_names], dtype=np.float64)
+        mu_open = self._evaluate_open_potentials(x_map, t_k, open_potential_overrides_eV)
+
+        sub = solid_solution.sublattice
+        m_mult = float(sub.site_multiplicity)
+        n_s = len(sub.species)
+        eff_drive = np.full(n_s, -math.inf, dtype=np.float64)
+
+        for idx, sp in enumerate(sub.species):
+            end_comp = solid_solution.endmember_composition(sp)
+            nu_liq, eta_open = self.project_phase_stoichiometry(end_comp)
+            if any(nu_liq[m_i] > 1.0e-12 and x_raw[m_i] <= 1.0e-15 for m_i in range(len(self.endmembers))):
+                continue
+            mu_proj = float(np.dot(nu_liq, mu_vec)) + (float(np.dot(eta_open, mu_open)) if eta_open.size else 0.0)
+            res_off = (
+                _check_finite(sub.reservoir_offset_fn(sp, t_k), f"reservoir_offset_fn({sp})")
+                if sub.reservoir_offset_fn is not None
+                else 0.0
+            )
+            eff_drive[idx] = (mu_proj / m_mult) + res_off - float(sub.site_energies_eV[sp])
+
+        if not np.any(np.isfinite(eff_drive)):
+            return math.inf, {sp: 0.0 for sp in sub.species}
+
+        kbt = KB_EV_PER_K * t_k
+        y_opt, f_min, _res = _minimize_sublattice_free_energy(eff_drive, sub.interaction_matrix(), kbt)
+        dg = solid_solution.base_gibbs_eV_per_fu(t_k) + m_mult * f_min
+        return float(dg), {sp: float(y_opt[i]) for i, sp in enumerate(sub.species)}
+
     def precipitation_driving_force_eV_per_fu(
         self,
-        solid: SolidPhaseSpec,
+        solid: SolidLike,
         mole_fractions: Mapping[str, float] | Sequence[float],
         temperature_K: float,
         *,
         open_potential_overrides_eV: Optional[Mapping[str, float]] = None,
     ) -> float:
         """
-        Evaluate `Delta G_precip(solid) = G_solid(T) - sum_m nu_m mu_m^liq(X, T) - sum_r eta_r mu_r^open(T)`.
+        Evaluate `Delta G_precip(solid) = G_solid(T) - sum_m nu_m mu_m^liq(X, T) - sum_r eta_r mu_r^open(X, T)`.
         Negative `Delta G_precip` means the solid is supersaturated and precipitates from the melt.
+        Supports both fixed-stoichiometry `SolidPhaseSpec` and continuous `SolidSolutionPhaseSpec`.
         """
-        t_k = float(temperature_K)
+        if isinstance(solid, SolidSolutionPhaseSpec):
+            dg, _ = self.solid_solution_driving_force_and_composition(
+                solid,
+                mole_fractions,
+                temperature_K,
+                open_potential_overrides_eV=open_potential_overrides_eV,
+            )
+            return dg
+
+        t_k = _check_finite(temperature_K, "temperature_K")
         nu_liq, eta_open = self.project_phase_stoichiometry(solid.composition)
-        # If any required liquid component (nu_m > 0) has strictly zero concentration in the melt,
-        # mu_m -> -inf so solid cannot precipitate (`Delta G_precip = +inf`).
         x_raw = self.normalize_fractions(mole_fractions, min_clip=0.0)
         for m_idx, nu_m in enumerate(nu_liq):
             if nu_m > 1.0e-12 and x_raw[m_idx] <= 1.0e-15:
                 return math.inf
 
+        x_map = {nm: float(x_raw[i]) for i, nm in enumerate(self.component_names)}
         mu_map = self.chemical_potentials_eV(x_raw, t_k, min_clip=1.0e-15)
         mu_vec = np.array([mu_map[nm] for nm in self.component_names], dtype=np.float64)
-        mu_open = np.array(
-            [
-                float(open_potential_overrides_eV[r.name])
-                if (open_potential_overrides_eV is not None and r.name in open_potential_overrides_eV)
-                else r.mu_eV(t_k)
-                for r in self.open_reservoirs
-            ],
-            dtype=np.float64,
-        )
+        mu_open = self._evaluate_open_potentials(x_map, t_k, open_potential_overrides_eV)
         g_sol = solid.gibbs_eV_per_fu(t_k)
         dg = g_sol - float(np.dot(nu_liq, mu_vec)) - (float(np.dot(eta_open, mu_open)) if eta_open.size else 0.0)
         return float(dg)
@@ -380,7 +790,14 @@ class CalphadLiquidModel:
 
 @dataclass(frozen=True)
 class LiquidusPointResult:
-    """Liquidus and primary crystallization phase result for one melt composition."""
+    """
+    Liquidus and primary crystallization phase result for one fixed melt composition `X_0`.
+
+    Note: `primary_window_K` is the fixed-composition liquidus temperature separation
+    `T_liq(primary, X_0) - T_liq(secondary, X_0)` at the starting melt composition `X_0`.
+    For the true cooling temperature window along the evolving melt trajectory until secondary
+    co-precipitation, use `compute_crystallization_path_window`.
+    """
 
     liquid_mole_fractions: Dict[str, float]
     primary_phase: Optional[str]
@@ -391,9 +808,36 @@ class LiquidusPointResult:
     phase_liquidus_temperatures_K: Dict[str, Optional[float]]
 
 
+@dataclass(frozen=True)
+class SolidSolutionLiquidusResult:
+    """Equilibrium liquidus temperature and crystallizing solidus composition of a solid solution."""
+
+    phase_name: str
+    liquid_mole_fractions: Dict[str, float]
+    liquidus_temperature_K: Optional[float]
+    equilibrium_site_fractions: Optional[Dict[str, float]]
+
+
+@dataclass(frozen=True)
+class CrystallizationPathWindowResult:
+    """
+    Single-phase cooling crystallization window along the actual evolving melt path `X(xi)`
+    as the primary phase precipitates from `initial_mole_fractions` until a secondary competitor
+    reaches saturation (`Delta G_precip <= 0`).
+    """
+
+    primary_phase: Optional[str]
+    onset_liquidus_temperature_K: Optional[float]
+    coprecipitation_temperature_K: Optional[float]
+    path_primary_window_K: float
+    coprecipitating_phase: Optional[str]
+    crystallized_liquid_fraction_before_coprecipitation: float
+    terminal_melt_fractions: Dict[str, float]
+
+
 def solve_phase_liquidus_temperature(
     liquid_model: CalphadLiquidModel,
-    solid: SolidPhaseSpec,
+    solid: SolidLike,
     mole_fractions: Mapping[str, float] | Sequence[float],
     *,
     t_min_K: float = 500.0,
@@ -403,11 +847,15 @@ def solve_phase_liquidus_temperature(
     open_potential_fn: Optional[Callable[[float], Mapping[str, float]]] = None,
 ) -> Optional[float]:
     """
-    Find the highest temperature `T_liq >= t_min_K` where `Delta G_precip(solid) == 0`
-    (transitioning from undersaturated `> 0` at high T to supersaturated `<= 0` below `T_liq`).
+    Find the highest cooling liquidus temperature `T_liq` in `[t_min_K, t_max_K]` (expanded upward
+    if `auto_expand_t_max=True`) where `Delta G_precip(solid)` transitions from undersaturated
+    (`> 0`) at higher `T` to supersaturated (`<= 0`) at lower `T`.
+
+    Returns `None` if no cooling saturation root exists (including retrograde endothermic reactions
+    that remain supersaturated at arbitrarily high `T` without an undersaturated liquid above).
     """
-    t_lo = float(t_min_K)
-    t_hi = float(t_max_K)
+    t_lo = _check_finite(t_min_K, "t_min_K")
+    t_hi = _check_finite(t_max_K, "t_max_K")
     if t_hi <= t_lo or t_lo <= 0.0:
         raise ValueError(f"Invalid temperature bracket [{t_lo}, {t_hi}] K.")
 
@@ -431,36 +879,85 @@ def solve_phase_liquidus_temperature(
             if f_hi > 0.0:
                 break
 
-    grid = np.linspace(t_hi, t_lo, max(8, int(n_scan)))
-    f_prev = _f(float(grid[0]))
-    if not math.isfinite(f_prev):
+    if f_hi <= 0.0:
+        # Never became undersaturated at the upper temperature bound (retrograde or above ceiling)
         return None
-    if f_prev <= 0.0:
-        return float(grid[0])
 
+    grid = np.linspace(t_hi, t_lo, max(8, int(n_scan)))
+    f_prev = f_hi
     for k in range(1, grid.size):
         tk = float(grid[k])
         fk = _f(tk)
         if not math.isfinite(fk):
             return None
-        if fk <= 0.0:
+        if fk <= 0.0 < f_prev:
             a_t, b_t = tk, float(grid[k - 1])  # f(a_t) <= 0 < f(b_t)
-            for _ in range(48):
+            for _ in range(52):
                 mid = 0.5 * (a_t + b_t)
                 fm = _f(mid)
-                if abs(fm) <= 1.0e-11:
+                if abs(fm) <= 1.0e-12 or (b_t - a_t) <= 1.0e-10 * max(1.0, mid):
                     return float(mid)
                 if fm <= 0.0:
                     a_t = mid
                 else:
                     b_t = mid
             return float(0.5 * (a_t + b_t))
+        f_prev = fk
     return None
+
+
+def solve_solid_solution_liquidus_and_solidus(
+    liquid_model: CalphadLiquidModel,
+    solid_solution: SolidSolutionPhaseSpec,
+    mole_fractions: Mapping[str, float] | Sequence[float],
+    *,
+    t_min_K: float = 500.0,
+    t_max_K: float = 3000.0,
+    n_scan: int = 80,
+    auto_expand_t_max: bool = True,
+    open_potential_fn: Optional[Callable[[float], Mapping[str, float]]] = None,
+) -> SolidSolutionLiquidusResult:
+    """
+    Solve the equilibrium liquidus temperature `T_liq` and coexisting equilibrium solidus
+    site fractions `y*(X, T_liq)` of a `SolidSolutionPhaseSpec`.
+    """
+    x_norm = liquid_model.normalize_fractions(mole_fractions, min_clip=0.0)
+    x_dict = {nm: float(x_norm[i]) for i, nm in enumerate(liquid_model.component_names)}
+    t_liq = solve_phase_liquidus_temperature(
+        liquid_model,
+        solid_solution,
+        x_norm,
+        t_min_K=t_min_K,
+        t_max_K=t_max_K,
+        n_scan=n_scan,
+        auto_expand_t_max=auto_expand_t_max,
+        open_potential_fn=open_potential_fn,
+    )
+    if t_liq is None:
+        return SolidSolutionLiquidusResult(
+            phase_name=solid_solution.name,
+            liquid_mole_fractions=x_dict,
+            liquidus_temperature_K=None,
+            equilibrium_site_fractions=None,
+        )
+    ov = open_potential_fn(t_liq) if open_potential_fn is not None else None
+    _dg, y_eq = liquid_model.solid_solution_driving_force_and_composition(
+        solid_solution,
+        x_norm,
+        t_liq,
+        open_potential_overrides_eV=ov,
+    )
+    return SolidSolutionLiquidusResult(
+        phase_name=solid_solution.name,
+        liquid_mole_fractions=x_dict,
+        liquidus_temperature_K=float(t_liq),
+        equilibrium_site_fractions=y_eq,
+    )
 
 
 def compute_liquidus_and_primary_phase(
     liquid_model: CalphadLiquidModel,
-    solids: Sequence[SolidPhaseSpec],
+    solids: Sequence[SolidLike],
     mole_fractions: Mapping[str, float] | Sequence[float],
     *,
     t_min_K: float = 500.0,
@@ -470,7 +967,8 @@ def compute_liquidus_and_primary_phase(
 ) -> LiquidusPointResult:
     """
     Evaluate liquidus temperatures across all competing `solids` for a given melt composition,
-    identifying the primary crystallizing phase, secondary competitor, and single-phase window `Delta T`.
+    identifying the primary crystallizing phase, secondary competitor, and fixed-composition
+    initial liquidus separation `primary_window_K = T_liq(primary, X_0) - T_liq(secondary, X_0)`.
     """
     if not solids:
         raise ValueError("solids must be non-empty.")
@@ -524,6 +1022,248 @@ def compute_liquidus_and_primary_phase(
     )
 
 
+def compute_crystallization_path_window(
+    liquid_model: CalphadLiquidModel,
+    solids: Sequence[SolidLike],
+    initial_mole_fractions: Mapping[str, float] | Sequence[float],
+    *,
+    t_min_K: float = 500.0,
+    t_max_K: float = 3000.0,
+    n_scan: int = 80,
+    max_crystallized_fraction: float = 0.98,
+    n_path_steps: int = 64,
+    open_potential_fn: Optional[Callable[[float], Mapping[str, float]]] = None,
+) -> CrystallizationPathWindowResult:
+    """
+    Follow the actual liquid composition evolution as the primary phase crystallizes from
+    `initial_mole_fractions` until a secondary competing solid reaches saturation
+    (`Delta G_precip <= 0` at the evolving primary liquidus temperature), returning the true
+    single-phase crystallization cooling window `T_onset - T_coprecip` and limiting phase.
+    """
+    if not solids:
+        raise ValueError("solids must be non-empty.")
+    x0 = liquid_model.normalize_fractions(initial_mole_fractions, min_clip=0.0)
+    x0_dict = {nm: float(x0[i]) for i, nm in enumerate(liquid_model.component_names)}
+
+    pt0 = compute_liquidus_and_primary_phase(
+        liquid_model,
+        solids,
+        x0,
+        t_min_K=t_min_K,
+        t_max_K=t_max_K,
+        n_scan=n_scan,
+        open_potential_fn=open_potential_fn,
+    )
+    if pt0.primary_phase is None or pt0.liquidus_temperature_K is None:
+        return CrystallizationPathWindowResult(
+            primary_phase=None,
+            onset_liquidus_temperature_K=None,
+            coprecipitation_temperature_K=None,
+            path_primary_window_K=0.0,
+            coprecipitating_phase=None,
+            crystallized_liquid_fraction_before_coprecipitation=0.0,
+            terminal_melt_fractions=x0_dict,
+        )
+
+    sol_by_name = {s.name: s for s in solids}
+    prim = sol_by_name[pt0.primary_phase]
+    competitors = [s for s in solids if s.name != prim.name]
+    t_onset = float(pt0.liquidus_temperature_K)
+    if not competitors:
+        return CrystallizationPathWindowResult(
+            primary_phase=prim.name,
+            onset_liquidus_temperature_K=t_onset,
+            coprecipitation_temperature_K=float(t_min_K),
+            path_primary_window_K=max(0.0, t_onset - float(t_min_K)),
+            coprecipitating_phase=None,
+            crystallized_liquid_fraction_before_coprecipitation=float(max_crystallized_fraction),
+            terminal_melt_fractions=x0_dict,
+        )
+
+    def _stoich_vec_at(x_vec: np.ndarray, tk: float) -> np.ndarray:
+        if isinstance(prim, SolidSolutionPhaseSpec):
+            ov = open_potential_fn(tk) if open_potential_fn is not None else None
+            _dg, y_eq = liquid_model.solid_solution_driving_force_and_composition(
+                prim, x_vec, tk, open_potential_overrides_eV=ov
+            )
+            nu_l, _ = liquid_model.project_phase_stoichiometry(prim.composition_for_site_fractions(y_eq))
+            return nu_l
+        nu_l, _ = liquid_model.project_phase_stoichiometry(prim.composition)
+        return nu_l
+
+    def _competitor_min_dg(x_vec: np.ndarray, tk: float) -> Tuple[float, Optional[str]]:
+        ov = open_potential_fn(tk) if open_potential_fn is not None else None
+        best_dg = math.inf
+        best_nm: Optional[str] = None
+        for c_sol in competitors:
+            dg_c = liquid_model.precipitation_driving_force_eV_per_fu(
+                c_sol, x_vec, tk, open_potential_overrides_eV=ov
+            )
+            if math.isfinite(dg_c) and dg_c < best_dg:
+                best_dg = dg_c
+                best_nm = c_sol.name
+        return best_dg, best_nm
+
+    # Fixed-stoichiometry primary phase: exact closed-form linear liquid path n(xi) = x0 - xi * nu_prim
+    if isinstance(prim, SolidPhaseSpec):
+        nu_p, _ = liquid_model.project_phase_stoichiometry(prim.composition)
+        nu_sum = float(np.sum(nu_p))
+        xi_limits = [x0[i] / nu_p[i] for i in range(len(nu_p)) if nu_p[i] > 1.0e-12]
+        if nu_sum > 1.0e-12:
+            xi_limits.append(float(max_crystallized_fraction) / nu_sum)
+        if not xi_limits:
+            return CrystallizationPathWindowResult(
+                primary_phase=prim.name,
+                onset_liquidus_temperature_K=t_onset,
+                coprecipitation_temperature_K=t_onset,
+                path_primary_window_K=0.0,
+                coprecipitating_phase=pt0.secondary_phase,
+                crystallized_liquid_fraction_before_coprecipitation=0.0,
+                terminal_melt_fractions=x0_dict,
+            )
+        xi_max = 0.999 * min(xi_limits)
+
+        def _eval_xi(xi_val: float) -> Tuple[Optional[float], float, Optional[str], np.ndarray]:
+            n_rem = np.maximum(0.0, x0 - xi_val * nu_p)
+            tot_n = float(np.sum(n_rem))
+            if tot_n <= 1.0e-12:
+                return None, -math.inf, None, x0
+            x_cur = n_rem / tot_n
+            tl_cur = solve_phase_liquidus_temperature(
+                liquid_model,
+                prim,
+                x_cur,
+                t_min_K=t_min_K,
+                t_max_K=max(t_onset + 20.0, t_max_K),
+                n_scan=max(32, n_scan // 2),
+                auto_expand_t_max=False,
+                open_potential_fn=open_potential_fn,
+            )
+            if tl_cur is None:
+                return None, -math.inf, None, x_cur
+            dg_min, nm_min = _competitor_min_dg(x_cur, tl_cur)
+            return tl_cur, dg_min, nm_min, x_cur
+
+        # Scan xi from 0 -> xi_max (clustered near both ends via smooth grid)
+        xi_grid = xi_max * np.linspace(0.0, 1.0, max(16, int(n_path_steps) + 1))
+        prev_xi = 0.0
+        prev_tl = t_onset
+        prev_x = x0.copy()
+        for xi_k in xi_grid[1:]:
+            tl_k, dg_k, nm_k, x_k = _eval_xi(float(xi_k))
+            if tl_k is None:
+                # Primary liquidus dropped below t_min_K before any competitor saturated
+                return CrystallizationPathWindowResult(
+                    primary_phase=prim.name,
+                    onset_liquidus_temperature_K=t_onset,
+                    coprecipitation_temperature_K=float(t_min_K),
+                    path_primary_window_K=max(0.0, t_onset - float(t_min_K)),
+                    coprecipitating_phase=nm_k,
+                    crystallized_liquid_fraction_before_coprecipitation=float(max(0.0, 1.0 - np.sum(np.maximum(0.0, x0 - prev_xi * nu_p)))),
+                    terminal_melt_fractions={nm: float(prev_x[i]) for i, nm in enumerate(liquid_model.component_names)},
+                )
+            if dg_k <= 0.0:
+                # Bisect exact co-precipitation point in [prev_xi, xi_k]
+                a_xi, b_xi = prev_xi, float(xi_k)
+                t_cop, nm_cop, x_cop = tl_k, nm_k, x_k
+                for _ in range(36):
+                    m_xi = 0.5 * (a_xi + b_xi)
+                    tl_m, dg_m, nm_m, x_m = _eval_xi(m_xi)
+                    if tl_m is None or dg_m <= 0.0:
+                        b_xi = m_xi
+                        if tl_m is not None:
+                            t_cop, nm_cop, x_cop = tl_m, nm_m, x_m
+                    else:
+                        a_xi = m_xi
+                    if (b_xi - a_xi) <= 1.0e-8 * max(1.0, xi_max):
+                        break
+                f_cryst = float(max(0.0, 1.0 - np.sum(np.maximum(0.0, x0 - b_xi * nu_p))))
+                return CrystallizationPathWindowResult(
+                    primary_phase=prim.name,
+                    onset_liquidus_temperature_K=t_onset,
+                    coprecipitation_temperature_K=float(t_cop),
+                    path_primary_window_K=max(0.0, t_onset - float(t_cop)),
+                    coprecipitating_phase=nm_cop,
+                    crystallized_liquid_fraction_before_coprecipitation=f_cryst,
+                    terminal_melt_fractions={nm: float(x_cop[i]) for i, nm in enumerate(liquid_model.component_names)},
+                )
+            prev_xi, prev_tl, prev_x = float(xi_k), tl_k, x_k
+
+        f_cryst_end = float(max(0.0, 1.0 - np.sum(np.maximum(0.0, x0 - prev_xi * nu_p))))
+        return CrystallizationPathWindowResult(
+            primary_phase=prim.name,
+            onset_liquidus_temperature_K=t_onset,
+            coprecipitation_temperature_K=float(prev_tl),
+            path_primary_window_K=max(0.0, t_onset - float(prev_tl)),
+            coprecipitating_phase=None,
+            crystallized_liquid_fraction_before_coprecipitation=f_cryst_end,
+            terminal_melt_fractions={nm: float(prev_x[i]) for i, nm in enumerate(liquid_model.component_names)},
+        )
+
+    # SolidSolutionPhaseSpec: step along evolving composition with midpoint stoichiometry updates
+    n_cur = x0.copy()
+    t_cur = t_onset
+    n_steps = max(16, int(n_path_steps))
+    df_step = float(max_crystallized_fraction) / float(n_steps)
+    for _ in range(n_steps):
+        tot_n = float(np.sum(n_cur))
+        if tot_n <= 1.0 - float(max_crystallized_fraction) + 1.0e-9:
+            break
+        x_cur = n_cur / tot_n
+        nu_cur = _stoich_vec_at(x_cur, t_cur)
+        nu_sum = max(1.0e-12, float(np.sum(nu_cur)))
+        dxi = df_step / nu_sum
+        max_dxi = min([n_cur[i] / nu_cur[i] for i in range(len(nu_cur)) if nu_cur[i] > 1.0e-12], default=dxi)
+        dxi = min(dxi, 0.5 * max_dxi)
+        if dxi <= 1.0e-12:
+            break
+        n_next = np.maximum(0.0, n_cur - dxi * nu_cur)
+        x_next = n_next / float(np.sum(n_next))
+        tl_next = solve_phase_liquidus_temperature(
+            liquid_model,
+            prim,
+            x_next,
+            t_min_K=t_min_K,
+            t_max_K=max(t_cur + 20.0, t_max_K),
+            n_scan=max(24, n_scan // 2),
+            auto_expand_t_max=False,
+            open_potential_fn=open_potential_fn,
+        )
+        if tl_next is None:
+            return CrystallizationPathWindowResult(
+                primary_phase=prim.name,
+                onset_liquidus_temperature_K=t_onset,
+                coprecipitation_temperature_K=float(t_min_K),
+                path_primary_window_K=max(0.0, t_onset - float(t_min_K)),
+                coprecipitating_phase=None,
+                crystallized_liquid_fraction_before_coprecipitation=float(1.0 - np.sum(n_cur)),
+                terminal_melt_fractions={nm: float(x_cur[i]) for i, nm in enumerate(liquid_model.component_names)},
+            )
+        dg_c, nm_c = _competitor_min_dg(x_next, tl_next)
+        if dg_c <= 0.0:
+            return CrystallizationPathWindowResult(
+                primary_phase=prim.name,
+                onset_liquidus_temperature_K=t_onset,
+                coprecipitation_temperature_K=float(tl_next),
+                path_primary_window_K=max(0.0, t_onset - float(tl_next)),
+                coprecipitating_phase=nm_c,
+                crystallized_liquid_fraction_before_coprecipitation=float(1.0 - np.sum(n_next)),
+                terminal_melt_fractions={nm: float(x_next[i]) for i, nm in enumerate(liquid_model.component_names)},
+            )
+        n_cur, t_cur = n_next, tl_next
+
+    x_end = n_cur / max(1.0e-300, float(np.sum(n_cur)))
+    return CrystallizationPathWindowResult(
+        primary_phase=prim.name,
+        onset_liquidus_temperature_K=t_onset,
+        coprecipitation_temperature_K=float(t_cur),
+        path_primary_window_K=max(0.0, t_onset - float(t_cur)),
+        coprecipitating_phase=None,
+        crystallized_liquid_fraction_before_coprecipitation=float(1.0 - np.sum(n_cur)),
+        terminal_melt_fractions={nm: float(x_end[i]) for i, nm in enumerate(liquid_model.component_names)},
+    )
+
+
 @dataclass(frozen=True)
 class PrimaryCrystallizationMapResult:
     """Grid evaluation of primary crystallization fields across melt compositions."""
@@ -537,7 +1277,7 @@ class PrimaryCrystallizationMapResult:
 
 def map_primary_crystallization_field(
     liquid_model: CalphadLiquidModel,
-    solids: Sequence[SolidPhaseSpec],
+    solids: Sequence[SolidLike],
     melt_compositions: Sequence[Mapping[str, float] | Sequence[float]],
     *,
     target_phase: Optional[str] = None,
@@ -548,7 +1288,7 @@ def map_primary_crystallization_field(
 ) -> PrimaryCrystallizationMapResult:
     """
     Map primary crystallizing phases and liquidus temperatures across `melt_compositions`,
-    reporting the primary-field coverage and widest single-phase window for `target_phase`.
+    reporting the primary-field coverage and widest initial liquidus separation for `target_phase`.
     """
     if not melt_compositions:
         raise ValueError("melt_compositions must be non-empty.")
@@ -592,7 +1332,13 @@ def map_primary_crystallization_field(
 
 @dataclass(frozen=True)
 class PeritecticPointResult:
-    """Peritectic stability and self-flux primary growth window at one gas control parameter."""
+    """
+    Primary-field liquidus stability and self-flux window at one external control parameter.
+
+    Note: `peritectic_temperature_K` is the highest primary liquidus temperature attained by
+    `target_phase` along `melt_path_compositions` (an upper bound on primary crystallization along
+    the scanned path rather than an explicit subsolidus invariant decomposition solve).
+    """
 
     control_value: float
     peritectic_temperature_K: Optional[float]
@@ -605,7 +1351,7 @@ class PeritecticPointResult:
 
 def scan_peritectic_liquidus_by_control(
     liquid_model: CalphadLiquidModel,
-    solids: Sequence[SolidPhaseSpec],
+    solids: Sequence[SolidLike],
     target_phase: str,
     melt_path_compositions: Sequence[Mapping[str, float] | Sequence[float]],
     control_values: Sequence[float],
@@ -614,18 +1360,21 @@ def scan_peritectic_liquidus_by_control(
     t_min_K: float = 700.0,
     t_max_K: float = 2600.0,
     n_scan: int = 80,
+    follow_crystallization_path: bool = False,
 ) -> Tuple[PeritecticPointResult, ...]:
     """
     Scan an external control variable (such as `p_O2` [bar]) along a self-flux melt composition
-    path (e.g. varying excess solvent fraction) to find:
-      - whether `target_phase` opens a primary crystallization window on the liquidus,
-      - the peritectic upper temperature `T_peritectic` (maximum temperature at which `target_phase`
-        can crystallize as the primary solid before decomposing into a refractory competitor),
-      - and the optimal traveling-solvent composition maximizing the single-phase growth window.
+    path to find whether `target_phase` opens a primary crystallization window on the liquidus,
+    the maximum primary liquidus temperature along the path, and the optimal solvent composition.
+
+    When `follow_crystallization_path=True`, ranks candidate primary-field points by their true
+    path-integrated cooling window (`compute_crystallization_path_window`) rather than the
+    fixed-composition initial liquidus separation.
     """
     out: List[PeritecticPointResult] = []
     for c_val in control_values:
-        cf = float(c_val)
+        cf = _check_finite(c_val, "control_value")
+        op_fn = lambda tk, _c=cf: open_potential_for_control_fn(_c, tk)
         map_res = map_primary_crystallization_field(
             liquid_model,
             solids,
@@ -634,28 +1383,61 @@ def scan_peritectic_liquidus_by_control(
             t_min_K=t_min_K,
             t_max_K=t_max_K,
             n_scan=n_scan,
-            open_potential_fn=lambda tk, _c=cf: open_potential_for_control_fn(_c, tk),
+            open_potential_fn=op_fn,
         )
         t_peri: Optional[float] = None
+        target_pts: List[LiquidusPointResult] = []
         for pt in map_res.points:
             if pt.primary_phase == target_phase and pt.liquidus_temperature_K is not None:
+                target_pts.append(pt)
                 if t_peri is None or pt.liquidus_temperature_K > t_peri:
                     t_peri = pt.liquidus_temperature_K
-        opt = map_res.optimal_target_point
-        if opt is not None:
-            out.append(
-                PeritecticPointResult(
-                    control_value=cf,
-                    peritectic_temperature_K=t_peri,
-                    has_primary_liquidus_window=True,
-                    optimal_melt_fractions=dict(opt.liquid_mole_fractions),
-                    liquidus_temperature_K=opt.liquidus_temperature_K,
-                    max_primary_window_K=opt.primary_window_K,
-                    limiting_competitor=opt.secondary_phase,
+
+        if target_pts:
+            if follow_crystallization_path:
+                best_win = -1.0
+                best_pt = target_pts[0]
+                best_comp: Optional[str] = None
+                for pt in target_pts:
+                    pw = compute_crystallization_path_window(
+                        liquid_model,
+                        solids,
+                        pt.liquid_mole_fractions,
+                        t_min_K=t_min_K,
+                        t_max_K=t_max_K,
+                        n_scan=n_scan,
+                        open_potential_fn=op_fn,
+                    )
+                    if pw.path_primary_window_K > best_win:
+                        best_win = pw.path_primary_window_K
+                        best_pt = pt
+                        best_comp = pw.coprecipitating_phase
+                out.append(
+                    PeritecticPointResult(
+                        control_value=cf,
+                        peritectic_temperature_K=t_peri,
+                        has_primary_liquidus_window=True,
+                        optimal_melt_fractions=dict(best_pt.liquid_mole_fractions),
+                        liquidus_temperature_K=best_pt.liquidus_temperature_K,
+                        max_primary_window_K=float(best_win),
+                        limiting_competitor=best_comp,
+                    )
                 )
-            )
+            else:
+                opt = map_res.optimal_target_point
+                assert opt is not None
+                out.append(
+                    PeritecticPointResult(
+                        control_value=cf,
+                        peritectic_temperature_K=t_peri,
+                        has_primary_liquidus_window=True,
+                        optimal_melt_fractions=dict(opt.liquid_mole_fractions),
+                        liquidus_temperature_K=opt.liquidus_temperature_K,
+                        max_primary_window_K=opt.primary_window_K,
+                        limiting_competitor=opt.secondary_phase,
+                    )
+                )
         else:
-            # Identify dominant competitor blocking target_phase
             comp_counts: Dict[str, int] = {}
             for pt in map_res.points:
                 if pt.primary_phase is not None:
@@ -676,62 +1458,8 @@ def scan_peritectic_liquidus_by_control(
 
 
 # ============================================================================
-# 2. Sublattice Solid-Melt Partitioning, Inverse Feed & Scheil-Gulliver Path
+# 2. Sublattice Solid-Melt Partitioning, Inverse Feed & Scheil / Flux Growth
 # ============================================================================
-
-
-@dataclass(frozen=True)
-class SublatticePartitionSpec:
-    """
-    Thermodynamic exchange model for a multi-species crystal site / sublattice of total
-    stoichiometric capacity `site_multiplicity` per crystal formula unit:
-
-        G_sub(y, T) = M * [sum_i y_i g_i^0(T) + k_B T sum_i y_i ln y_i + sum_{i<j} omega_{ij} y_i y_j],
-
-    where each species `i` exchanges with `liquid_component_map[i]` in the melt (plus optional
-    open-reservoir offset `reservoir_offset_fn(i, T)` for decarbonation / redox).
-    """
-
-    name: str
-    site_multiplicity: float
-    species: Tuple[str, ...]
-    liquid_component_map: Dict[str, str]
-    site_energies_eV: Dict[str, float]
-    regular_interactions_eV: Dict[Tuple[str, str], float] = field(default_factory=dict)
-    reservoir_offset_fn: Optional[Callable[[str, float], float]] = None
-
-    def __post_init__(self) -> None:
-        if float(self.site_multiplicity) <= 0.0:
-            raise ValueError("site_multiplicity must be positive.")
-        if len(self.species) < 1 or len(set(self.species)) != len(self.species):
-            raise ValueError(f"Invalid species tuple on sublattice {self.name!r}: {self.species!r}.")
-        for sp in self.species:
-            if sp not in self.liquid_component_map:
-                raise ValueError(f"Missing liquid_component_map entry for species {sp!r}.")
-            if sp not in self.site_energies_eV:
-                raise ValueError(f"Missing site_energies_eV entry for species {sp!r}.")
-
-    def interaction_omega_eV(self, sp_a: str, sp_b: str) -> float:
-        if sp_a == sp_b:
-            return 0.0
-        if (sp_a, sp_b) in self.regular_interactions_eV:
-            return float(self.regular_interactions_eV[(sp_a, sp_b)])
-        if (sp_b, sp_a) in self.regular_interactions_eV:
-            return float(self.regular_interactions_eV[(sp_b, sp_a)])
-        return 0.0
-
-    def excess_chemical_potentials_eV(self, y_vec: np.ndarray) -> np.ndarray:
-        n_s = len(self.species)
-        g_ex = 0.0
-        dg = np.zeros(n_s, dtype=np.float64)
-        for i in range(n_s):
-            for j in range(i + 1, n_s):
-                w = self.interaction_omega_eV(self.species[i], self.species[j])
-                if w != 0.0:
-                    g_ex += w * float(y_vec[i] * y_vec[j])
-                    dg[i] += w * float(y_vec[j])
-                    dg[j] += w * float(y_vec[i])
-        return g_ex + dg - float(np.dot(y_vec, dg))
 
 
 def solve_equilibrium_crystal_partitioning(
@@ -745,14 +1473,16 @@ def solve_equilibrium_crystal_partitioning(
 ) -> Dict[str, Any]:
     """
     Solve equal-exchange chemical-potential equilibrium between `sublattice` and `liquid_model`
-    at `(melt_mole_fractions, temperature_K)`:
+    at `(melt_mole_fractions, temperature_K)` by globally minimizing the sublattice free energy
+    via multi-start regularized Newton + Armijo line search:
 
         g_i^0 + k_B T ln y_i + mu_i^{ex,crystal}(y) - (mu_{liq(i)}(X, T) + delta_res_i(T)) = lambda (const).
 
-    Returns site fractions `y_i` (`sum_i y_i == 1`), formula-unit amounts `M * y_i`, and
-    normalized solute partition coefficients `k_i = y_i / X_sub_melt_i`.
+    Raises `RuntimeError` if KKT stationarity cannot be satisfied within `max(100 * tol, 1e-8)` eV.
     """
-    t_k = float(temperature_K)
+    t_k = _check_finite(temperature_K, "temperature_K")
+    if t_k <= 0.0:
+        raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
     kbt = KB_EV_PER_K * t_k
     mu_liq = liquid_model.chemical_potentials_eV(melt_mole_fractions, t_k)
     x_norm = liquid_model.normalize_fractions(melt_mole_fractions, min_clip=1.0e-15)
@@ -763,42 +1493,29 @@ def solve_equilibrium_crystal_partitioning(
     x_sub_raw = np.zeros(n_s, dtype=np.float64)
     for idx, sp in enumerate(sublattice.species):
         lc = sublattice.liquid_component_map[sp]
-        res_off = sublattice.reservoir_offset_fn(sp, t_k) if sublattice.reservoir_offset_fn is not None else 0.0
-        # Higher (mu_liq + res_off - site_energy) favors species `sp` entering the crystal
+        if lc not in mu_liq:
+            raise ValueError(f"Sublattice liquid component {lc!r} not in liquid_model {liquid_model.component_names}.")
+        res_off = (
+            _check_finite(sublattice.reservoir_offset_fn(sp, t_k), f"reservoir_offset_fn({sp})")
+            if sublattice.reservoir_offset_fn is not None
+            else 0.0
+        )
         eff_drive[idx] = float(mu_liq[lc] + res_off - float(sublattice.site_energies_eV[sp]))
         x_sub_raw[idx] = x_map[lc]
 
-    # Self-consistent Boltzmann / mean-field fixed-point iteration with damping
-    shift0 = float(np.max(eff_drive))
-    y = np.exp(np.clip((eff_drive - shift0) / kbt, -500.0, 0.0))
-    y = y / float(np.sum(y))
-
-    for _ in range(max_iter):
-        mu_ex = sublattice.excess_chemical_potentials_eV(y)
-        arg = (eff_drive - mu_ex) / kbt
-        arg -= float(np.max(arg))
-        y_target = np.exp(np.clip(arg, -500.0, 0.0))
-        y_target /= float(np.sum(y_target))
-        diff = float(np.max(np.abs(y_target - y)))
-        y = 0.5 * y + 0.5 * y_target
-        y /= float(np.sum(y))
-        if diff <= float(tol):
-            break
-
-    # Verify equal exchange chemical potential residual
-    mu_ex_f = sublattice.excess_chemical_potentials_eV(y)
-    active_mask = y > 1.0e-14
-    lam_vals = float(sublattice.site_energies_eV[sublattice.species[0]]) + np.zeros(n_s)
-    for idx, sp in enumerate(sublattice.species):
-        lc = sublattice.liquid_component_map[sp]
-        res_off = sublattice.reservoir_offset_fn(sp, t_k) if sublattice.reservoir_offset_fn is not None else 0.0
-        lam_vals[idx] = (
-            float(sublattice.site_energies_eV[sp])
-            + kbt * math.log(max(1.0e-300, float(y[idx])))
-            + float(mu_ex_f[idx])
-            - float(mu_liq[lc] + res_off)
+    y, _f_min, eq_res = _minimize_sublattice_free_energy(
+        eff_drive,
+        sublattice.interaction_matrix(),
+        kbt,
+        max_iter=int(max_iter),
+        tol=float(tol),
+    )
+    res_limit = max(100.0 * float(tol), 1.0e-8)
+    if not math.isfinite(eq_res) or eq_res > res_limit:
+        raise RuntimeError(
+            f"Sublattice partitioning failed to converge for {sublattice.name!r} at T={t_k:.2f} K "
+            f"(residual={eq_res:.3e} eV > {res_limit:.3e} eV)."
         )
-    eq_res = float(np.max(lam_vals[active_mask]) - np.min(lam_vals[active_mask])) if np.any(active_mask) else 0.0
 
     x_sub_sum = max(1.0e-300, float(np.sum(x_sub_raw)))
     x_sub_norm = x_sub_raw / x_sub_sum
@@ -809,7 +1526,7 @@ def solve_equilibrium_crystal_partitioning(
         "partition_coefficients": {
             sp: float(y[i] / max(1.0e-300, float(x_sub_norm[i]))) for i, sp in enumerate(sublattice.species)
         },
-        "equilibrium_residual_eV": eq_res,
+        "equilibrium_residual_eV": float(eq_res),
     }
 
 
@@ -830,17 +1547,26 @@ def solve_inverse_melt_feed_for_target_crystal(
     while keeping `sum_{i in sublattice} X_{liq(i)} == total_sublattice_solute_mole_fraction`
     and `fixed_other_melt_fractions` fixed.
     """
-    s_tot = float(total_sublattice_solute_mole_fraction)
+    t_k = _check_finite(temperature_K, "temperature_K")
+    s_tot = _check_finite(total_sublattice_solute_mole_fraction, "total_sublattice_solute_mole_fraction")
     if not (0.0 < s_tot <= 1.0):
         raise ValueError("total_sublattice_solute_mole_fraction must lie in (0, 1].")
 
+    unknown_sp = sorted(set(target_site_fractions.keys()) - set(sublattice.species))
+    if unknown_sp:
+        raise ValueError(f"Unknown species {unknown_sp} in target_site_fractions; expected {sublattice.species}.")
     y_tgt = np.array([float(target_site_fractions.get(sp, 0.0)) for sp in sublattice.species], dtype=np.float64)
-    if np.any(y_tgt <= 0.0) or abs(float(np.sum(y_tgt)) - 1.0) > 1.0e-8:
+    if np.any(~np.isfinite(y_tgt)) or np.any(y_tgt <= 0.0) or abs(float(np.sum(y_tgt)) - 1.0) > 1.0e-8:
         raise ValueError(
-            f"target_site_fractions must be strictly positive on {sublattice.species} and sum to 1, got {target_site_fractions}."
+            f"target_site_fractions must be strictly positive finite on {sublattice.species} and sum to 1, got {target_site_fractions}."
         )
     y_tgt /= float(np.sum(y_tgt))
 
+    unknown_other = sorted(set(fixed_other_melt_fractions.keys()) - set(liquid_model.component_names))
+    if unknown_other:
+        raise ValueError(
+            f"Unknown liquid components {unknown_other} in fixed_other_melt_fractions; valid: {liquid_model.component_names}."
+        )
     sub_liq_names = [sublattice.liquid_component_map[sp] for sp in sublattice.species]
     other_sum = sum(float(v) for k, v in fixed_other_melt_fractions.items() if k not in sub_liq_names)
     if abs((s_tot + other_sum) - 1.0) > 1.0e-7:
@@ -848,30 +1574,52 @@ def solve_inverse_melt_feed_for_target_crystal(
             f"total_sublattice_solute_mole_fraction ({s_tot}) + fixed_other_melt_fractions ({other_sum}) must equal 1.0."
         )
 
-    # Multiplicative ratio update on melt solute fractions X_i <- X_i * (y_tgt_i / y_cur_i)
+    # Exact chemical-potential inversion: solve mu_liq(X_sub) = g_i^0 + kBT ln y_tgt_i + mu_i^ex(y_tgt) - res_off_i + const
+    kbt = KB_EV_PER_K * t_k
+    mu_ex_tgt = sublattice.excess_chemical_potentials_eV(y_tgt)
+    mu_cryst_tgt = np.zeros(len(sublattice.species), dtype=np.float64)
+    for idx, sp in enumerate(sublattice.species):
+        res_off = (
+            _check_finite(sublattice.reservoir_offset_fn(sp, t_k), f"reservoir_offset_fn({sp})")
+            if sublattice.reservoir_offset_fn is not None
+            else 0.0
+        )
+        mu_cryst_tgt[idx] = float(sublattice.site_energies_eV[sp]) + kbt * math.log(float(y_tgt[idx])) + float(mu_ex_tgt[idx]) - res_off
+
     x_sub = s_tot * y_tgt.copy()
     max_err = math.inf
     for _ in range(max_iter):
         melt_dict: Dict[str, float] = {k: float(v) for k, v in fixed_other_melt_fractions.items() if k not in sub_liq_names}
         for i, lc in enumerate(sub_liq_names):
             melt_dict[lc] = float(x_sub[i])
-        part = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, melt_dict, temperature_K)
-        y_cur = np.array([part["site_fractions"][sp] for sp in sublattice.species], dtype=np.float64)
-        max_err = float(np.max(np.abs(y_cur - y_tgt)))
-        if max_err <= float(tol):
-            return {
-                "melt_mole_fractions": liquid_model.normalize_fractions(melt_dict, min_clip=0.0),
-                "melt_mole_fractions_dict": {
-                    nm: float(liquid_model.normalize_fractions(melt_dict, min_clip=0.0)[idx])
-                    for idx, nm in enumerate(liquid_model.component_names)
-                },
-                "achieved_site_fractions": part["site_fractions"],
-                "partition_coefficients": part["partition_coefficients"],
-                "max_site_fraction_error": max_err,
-            }
-        ratio = np.clip(y_tgt / np.maximum(1.0e-300, y_cur), 0.2, 5.0)
-        x_sub = x_sub * (ratio ** 0.75)
+        mu_liq = liquid_model.chemical_potentials_eV(melt_dict, t_k)
+        mu_liq_sub = np.array([mu_liq[lc] for lc in sub_liq_names], dtype=np.float64)
+        # Excess non-ideal residual: mu_liq_i - kBT ln(x_i)
+        mu_base = mu_liq_sub - kbt * np.log(np.maximum(1.0e-300, x_sub))
+        log_x_new = (mu_cryst_tgt - mu_base) / kbt
+        log_x_new -= float(np.max(log_x_new))
+        x_target = np.exp(np.clip(log_x_new, -500.0, 0.0))
+        x_target = s_tot * (x_target / float(np.sum(x_target)))
+        step_err = float(np.max(np.abs(x_target - x_sub)))
+        x_sub = 0.25 * x_sub + 0.75 * x_target
         x_sub = s_tot * (x_sub / float(np.sum(x_sub)))
+        if step_err <= float(tol) * max(1.0e-3, s_tot):
+            for i, lc in enumerate(sub_liq_names):
+                melt_dict[lc] = float(x_sub[i])
+            part = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, melt_dict, t_k, tol=tol)
+            y_cur = np.array([part["site_fractions"][sp] for sp in sublattice.species], dtype=np.float64)
+            max_err = float(np.max(np.abs(y_cur - y_tgt)))
+            if max_err <= max(float(tol) * 10.0, 1.0e-10):
+                x_norm = liquid_model.normalize_fractions(melt_dict, min_clip=0.0)
+                return {
+                    "melt_mole_fractions": x_norm,
+                    "melt_mole_fractions_dict": {
+                        nm: float(x_norm[idx]) for idx, nm in enumerate(liquid_model.component_names)
+                    },
+                    "achieved_site_fractions": part["site_fractions"],
+                    "partition_coefficients": part["partition_coefficients"],
+                    "max_site_fraction_error": max_err,
+                }
 
     raise RuntimeError(f"Inverse melt feed solver did not converge within {max_iter} iterations (err={max_err:.3e}).")
 
@@ -908,26 +1656,32 @@ def simulate_scheil_gulliver_crystallization(
     crystallized_formula_units_schedule: Sequence[float],
     *,
     companion_liquid_consumption_per_fu: Optional[Mapping[str, float]] = None,
+    evaporated_solvent_moles_schedule: Optional[Mapping[str, Sequence[float]]] = None,
     drift_tolerance_site_frac: float = 0.02,
     n_substeps: int = 8,
 ) -> ScheilSolidificationResult:
     """
     Integrate Scheil-Gulliver solidification (no back-diffusion in already grown crystal layers,
-    instantaneous mixing in remaining melt) along a cooling temperature grid `temperatures_K` and
-    cumulative crystallized solid formula units `crystallized_formula_units_schedule`.
+    instantaneous mixing in remaining melt) along `temperatures_K` and cumulative crystallized
+    formula units `crystallized_formula_units_schedule` using adaptive 4th-order Runge-Kutta (RK4)
+    integration.
 
-    At each differential increment `dn_fu`, `M * y_i(T) * dn_fu` moles of `liquid_component_map[i]`
-    plus `companion_liquid_consumption_per_fu[c] * dn_fu` moles of non-sublattice stoichiometric
-    components are removed from the remaining liquid pool.
+    Optional `evaporated_solvent_moles_schedule` specifies cumulative evaporated moles of volatile
+    flux components at each schedule grid point.
     """
-    temps = [float(t) for t in temperatures_K]
-    n_sched = [float(v) for v in crystallized_formula_units_schedule]
+    temps = [_check_finite(t, "temperatures_K") for t in temperatures_K]
+    n_sched = [_check_finite(v, "crystallized_formula_units_schedule") for v in crystallized_formula_units_schedule]
     if len(temps) < 2 or len(temps) != len(n_sched):
         raise ValueError("temperatures_K and crystallized_formula_units_schedule must have matching length >= 2.")
+    if any(t <= 0.0 for t in temps):
+        raise ValueError("temperatures_K must be strictly positive.")
     if any(n_sched[k + 1] < n_sched[k] - 1.0e-15 for k in range(len(n_sched) - 1)) or n_sched[0] < 0.0:
         raise ValueError("crystallized_formula_units_schedule must be non-negative and monotonically non-decreasing.")
 
-    n_liq = {nm: float(initial_melt_moles.get(nm, 0.0)) for nm in liquid_model.component_names}
+    unknown_init = sorted(set(initial_melt_moles.keys()) - set(liquid_model.component_names))
+    if unknown_init:
+        raise ValueError(f"Unknown liquid components {unknown_init} in initial_melt_moles; valid: {liquid_model.component_names}.")
+    n_liq = {nm: _check_finite(initial_melt_moles.get(nm, 0.0), f"initial_melt_moles[{nm}]") for nm in liquid_model.component_names}
     if any(v < 0.0 for v in n_liq.values()) or sum(n_liq.values()) <= 0.0:
         raise ValueError("initial_melt_moles must be non-negative with positive total moles.")
 
@@ -936,8 +1690,42 @@ def simulate_scheil_gulliver_crystallization(
     if init_sub_moles <= 0.0:
         raise ValueError("Initial melt contains zero moles of sublattice solute components.")
 
-    comp_cons = {str(k): float(v) for k, v in (companion_liquid_consumption_per_fu or {}).items()}
+    comp_cons: Dict[str, float] = {}
+    if companion_liquid_consumption_per_fu is not None:
+        unknown_comp = sorted(set(companion_liquid_consumption_per_fu.keys()) - set(liquid_model.component_names))
+        if unknown_comp:
+            raise ValueError(f"Unknown companion components {unknown_comp}; valid: {liquid_model.component_names}.")
+        for k, v in companion_liquid_consumption_per_fu.items():
+            fv = _check_finite(v, f"companion_liquid_consumption_per_fu[{k}]")
+            if fv < 0.0:
+                raise ValueError("companion_liquid_consumption_per_fu values must be non-negative.")
+            comp_cons[str(k)] = fv
+
+    evap_sched: Dict[str, List[float]] = {}
+    if evaporated_solvent_moles_schedule is not None:
+        unknown_ev = sorted(set(evaporated_solvent_moles_schedule.keys()) - set(liquid_model.component_names))
+        if unknown_ev:
+            raise ValueError(f"Unknown components {unknown_ev} in evaporated_solvent_moles_schedule.")
+        for k, seq in evaporated_solvent_moles_schedule.items():
+            vals = [_check_finite(v, f"evaporated_solvent_moles_schedule[{k}]") for v in seq]
+            if len(vals) != len(temps):
+                raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
+            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 for i in range(len(vals) - 1)):
+                raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
+            if vals[-1] > n_liq[k] + 1.0e-12:
+                raise ValueError(f"Evaporation schedule exhausts solvent component {k!r}.")
+            evap_sched[str(k)] = vals
+
     m_mult = float(sublattice.site_multiplicity)
+    total_fu_req = n_sched[-1] - n_sched[0]
+    if m_mult * total_fu_req > init_sub_moles + 1.0e-12:
+        raise ValueError(
+            f"Scheil schedule requests {m_mult * total_fu_req:.4e} sublattice solute moles, "
+            f"exceeding available {init_sub_moles:.4e}."
+        )
+    for lc_c, nu_c in comp_cons.items():
+        if nu_c * total_fu_req > n_liq[lc_c] + 1.0e-12:
+            raise ValueError(f"Scheil schedule exhausts companion component {lc_c!r}.")
 
     part0 = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, temps[0])
     y0 = dict(part0["site_fractions"])
@@ -963,40 +1751,96 @@ def simulate_scheil_gulliver_crystallization(
     exceeded_drift = False
     sub_n = max(1, int(n_substeps))
 
+    def _y_vec_for_state(state_moles: Dict[str, float], tk: float) -> Dict[str, float]:
+        return solve_equilibrium_crystal_partitioning(liquid_model, sublattice, state_moles, tk)["site_fractions"]
+
+    def _advance_rk4(
+        state_moles: Dict[str, float],
+        t_start: float,
+        t_end: float,
+        dfu_step: float,
+        devap_step: Dict[str, float],
+        depth: int = 0,
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Adaptive 4th-order Runge-Kutta step for Scheil depletion + solvent evaporation."""
+        if dfu_step <= 0.0 and not any(v > 0.0 for v in devap_step.values()):
+            return dict(state_moles), {sp: 0.0 for sp in sublattice.species}
+
+        y1 = _y_vec_for_state(state_moles, t_start)
+        # Check whether any active liquid component would drop by > 20% in one step; if so, subdivide!
+        max_rel_drop = 0.0
+        for sp in sublattice.species:
+            lc = sublattice.liquid_component_map[sp]
+            avail = state_moles[lc]
+            if avail > 1.0e-18:
+                drop = (m_mult * y1[sp] * dfu_step) / avail
+                if drop > max_rel_drop:
+                    max_rel_drop = drop
+        if max_rel_drop > 0.20 and depth < 10:
+            t_mid_s = 0.5 * (t_start + t_end)
+            half_evap = {k: 0.5 * v for k, v in devap_step.items()}
+            st_mid, dm1 = _advance_rk4(state_moles, t_start, t_mid_s, 0.5 * dfu_step, half_evap, depth + 1)
+            st_end, dm2 = _advance_rk4(st_mid, t_mid_s, t_end, 0.5 * dfu_step, half_evap, depth + 1)
+            return st_end, {sp: dm1[sp] + dm2[sp] for sp in sublattice.species}
+
+        t_mid = 0.5 * (t_start + t_end)
+
+        def _shifted(base: Dict[str, float], y_rate: Dict[str, float], frac: float) -> Dict[str, float]:
+            st = dict(base)
+            for sp in sublattice.species:
+                lc = sublattice.liquid_component_map[sp]
+                st[lc] = max(1.0e-30, st[lc] - frac * m_mult * y_rate[sp] * dfu_step)
+            for lc_c, nu_c in comp_cons.items():
+                st[lc_c] = max(1.0e-30, st[lc_c] - frac * nu_c * dfu_step)
+            for lc_e, de_v in devap_step.items():
+                st[lc_e] = max(1.0e-30, st[lc_e] - frac * de_v)
+            return st
+
+        y2 = _y_vec_for_state(_shifted(state_moles, y1, 0.5), t_mid)
+        y3 = _y_vec_for_state(_shifted(state_moles, y2, 0.5), t_mid)
+        y4 = _y_vec_for_state(_shifted(state_moles, y3, 1.0), t_end)
+
+        y_rk4 = {sp: (y1[sp] + 2.0 * y2[sp] + 2.0 * y3[sp] + y4[sp]) / 6.0 for sp in sublattice.species}
+        y_rk2 = y2
+        # Adaptive error control comparing RK4 vs midpoint RK2
+        if max(abs(y_rk4[sp] - y_rk2[sp]) for sp in sublattice.species) > 1.0e-6 and depth < 8:
+            t_mid_s = 0.5 * (t_start + t_end)
+            half_evap = {k: 0.5 * v for k, v in devap_step.items()}
+            st_mid, dm1 = _advance_rk4(state_moles, t_start, t_mid_s, 0.5 * dfu_step, half_evap, depth + 1)
+            st_end, dm2 = _advance_rk4(st_mid, t_mid_s, t_end, 0.5 * dfu_step, half_evap, depth + 1)
+            return st_end, {sp: dm1[sp] + dm2[sp] for sp in sublattice.species}
+
+        st_out = dict(state_moles)
+        dm_sp: Dict[str, float] = {}
+        for sp in sublattice.species:
+            lc = sublattice.liquid_component_map[sp]
+            dm = m_mult * y_rk4[sp] * dfu_step
+            dm_clamped = min(dm, st_out[lc])
+            st_out[lc] = max(0.0, st_out[lc] - dm_clamped)
+            dm_sp[sp] = dm_clamped
+        for lc_c, nu_c in comp_cons.items():
+            st_out[lc_c] = max(0.0, st_out[lc_c] - nu_c * dfu_step)
+        for lc_e, de_v in devap_step.items():
+            st_out[lc_e] = max(0.0, st_out[lc_e] - de_v)
+        return st_out, dm_sp
+
     for k in range(1, len(temps)):
         t_a, t_b = temps[k - 1], temps[k]
-        fu_a, fu_b = n_sched[k - 1], n_sched[k]
-        dfu_tot = fu_b - fu_a
+        dfu_tot = n_sched[k] - n_sched[k - 1]
         dfu = dfu_tot / float(sub_n)
+        devap_sub = {nm: (vals[k] - vals[k - 1]) / float(sub_n) for nm, vals in evap_sched.items()}
 
-        y_inst = dict(y0)
         for s_idx in range(sub_n):
-            t_mid = t_a + (t_b - t_a) * (s_idx + 0.5) / float(sub_n)
-            part_m = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_mid)
-            y_mid = part_m["site_fractions"]
-            if dfu > 0.0:
-                for sp in sublattice.species:
-                    lc = sublattice.liquid_component_map[sp]
-                    dm = m_mult * float(y_mid[sp]) * dfu
-                    if dm > n_liq[lc] + 1.0e-12:
-                        raise ValueError(
-                            f"Scheil schedule exhausts liquid component {lc!r} at T={t_mid:.1f} K "
-                            f"(needed {dm:.4e}, available {n_liq[lc]:.4e})."
-                        )
-                    n_liq[lc] = max(0.0, n_liq[lc] - dm)
-                    cum_sp_moles[sp] += dm
-                for lc_c, nu_c in comp_cons.items():
-                    dm_c = nu_c * dfu
-                    if dm_c > n_liq[lc_c] + 1.0e-12:
-                        raise ValueError(
-                            f"Scheil schedule exhausts companion component {lc_c!r} at T={t_mid:.1f} K."
-                        )
-                    n_liq[lc_c] = max(0.0, n_liq[lc_c] - dm_c)
-                cum_fu += dfu
+            ts_0 = t_a + (t_b - t_a) * s_idx / float(sub_n)
+            ts_1 = t_a + (t_b - t_a) * (s_idx + 1) / float(sub_n)
+            n_liq, dm_sp = _advance_rk4(n_liq, ts_0, ts_1, dfu, devap_sub)
+            for sp in sublattice.species:
+                cum_sp_moles[sp] += dm_sp[sp]
+            cum_fu += dfu
 
         part_end = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)
         y_inst = dict(part_end["site_fractions"])
-        if cum_fu > 0.0:
+        if cum_fu > 0.0 and sum(cum_sp_moles.values()) > 0.0:
             tot_sp = sum(cum_sp_moles.values())
             y_cum = {sp: float(cum_sp_moles[sp] / tot_sp) for sp in sublattice.species}
         else:
@@ -1037,6 +1881,266 @@ def simulate_scheil_gulliver_crystallization(
     )
 
 
+@dataclass(frozen=True)
+class FluxGrowthTrajectoryStep:
+    """One state along a self-consistent evaporative + polythermal flux-growth trajectory."""
+
+    temperature_K: float
+    cumulative_crystallized_fu: float
+    remaining_liquid_moles: float
+    melt_mole_fractions: Dict[str, float]
+    driving_force_eV_per_fu: float
+    is_saturated: bool
+    instantaneous_site_fractions: Optional[Dict[str, float]]
+    cumulative_site_fractions: Optional[Dict[str, float]]
+    coprecipitating_competitor: Optional[str]
+
+
+@dataclass(frozen=True)
+class FluxGrowthTrajectoryResult:
+    """Self-consistent liquidus-coupled evaporative + cooling flux-growth trajectory."""
+
+    target_phase: str
+    steps: Tuple[FluxGrowthTrajectoryStep, ...]
+    total_crystallized_fu: float
+    nucleation_onset_step_index: Optional[int]
+    nucleation_onset_temperature_K: Optional[float]
+    coprecipitation_temperature_K: Optional[float]
+    coprecipitating_phase: Optional[str]
+    final_cumulative_site_fractions: Optional[Dict[str, float]]
+    max_site_fraction_drift: float
+
+
+def simulate_flux_evaporation_and_cooling(
+    liquid_model: CalphadLiquidModel,
+    target_solid: SolidLike,
+    initial_melt_moles: Mapping[str, float],
+    temperatures_K: Sequence[float],
+    *,
+    competing_solids: Sequence[SolidLike] = (),
+    evaporated_solvent_moles_schedule: Optional[Mapping[str, Sequence[float]]] = None,
+    sublattice: Optional[SublatticePartitionSpec] = None,
+    n_substeps: int = 4,
+    open_potential_fn: Optional[Callable[[float], Mapping[str, float]]] = None,
+) -> FluxGrowthTrajectoryResult:
+    """
+    Self-consistent flux crystallization trajectory driven simultaneously by solvent evaporation
+    (`evaporated_solvent_moles_schedule`) and temperature cooling (`temperatures_K`).
+
+    At every sub-step, evaporated solvent is removed and `Delta G_precip(target_solid, n_liq, T)`
+    is checked. While undersaturated (`>= 0`), no crystal forms (`dn_fu = 0`). Once supersaturated
+    (`< 0`), the exact crystallized increment `dn_fu > 0` restoring solid-liquid saturation
+    `Delta G_precip == 0` is solved by bisection, and `competing_solids` are checked for
+    secondary co-precipitation.
+    """
+    temps = [_check_finite(t, "temperatures_K") for t in temperatures_K]
+    if len(temps) < 2 or any(t <= 0.0 for t in temps):
+        raise ValueError("temperatures_K must contain >= 2 positive finite temperatures.")
+
+    unknown_init = sorted(set(initial_melt_moles.keys()) - set(liquid_model.component_names))
+    if unknown_init:
+        raise ValueError(f"Unknown liquid components {unknown_init} in initial_melt_moles.")
+    n_liq = {nm: _check_finite(initial_melt_moles.get(nm, 0.0), f"initial_melt_moles[{nm}]") for nm in liquid_model.component_names}
+    if any(v < 0.0 for v in n_liq.values()) or sum(n_liq.values()) <= 0.0:
+        raise ValueError("initial_melt_moles must be non-negative with positive total moles.")
+
+    evap_sched: Dict[str, List[float]] = {}
+    if evaporated_solvent_moles_schedule is not None:
+        unknown_ev = sorted(set(evaporated_solvent_moles_schedule.keys()) - set(liquid_model.component_names))
+        if unknown_ev:
+            raise ValueError(f"Unknown components {unknown_ev} in evaporated_solvent_moles_schedule.")
+        for k, seq in evaporated_solvent_moles_schedule.items():
+            vals = [_check_finite(v, f"evaporated_solvent_moles_schedule[{k}]") for v in seq]
+            if len(vals) != len(temps):
+                raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
+            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 for i in range(len(vals) - 1)):
+                raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
+            if vals[-1] >= n_liq[k] - 1.0e-12:
+                raise ValueError(f"Evaporation schedule would completely exhaust solvent {k!r}.")
+            evap_sched[str(k)] = vals
+
+    active_sub = target_solid.sublattice if isinstance(target_solid, SolidSolutionPhaseSpec) else sublattice
+    cum_sp_moles: Optional[Dict[str, float]] = ({sp: 0.0 for sp in active_sub.species} if active_sub is not None else None)
+    y_first: Optional[Dict[str, float]] = None
+
+    def _eval_dg_and_nu(state: Dict[str, float], tk: float) -> Tuple[float, np.ndarray, Optional[Dict[str, float]]]:
+        ov = open_potential_fn(tk) if open_potential_fn is not None else None
+        if isinstance(target_solid, SolidSolutionPhaseSpec):
+            dg, y_eq = liquid_model.solid_solution_driving_force_and_composition(
+                target_solid, state, tk, open_potential_overrides_eV=ov
+            )
+            nu_l, _ = liquid_model.project_phase_stoichiometry(target_solid.composition_for_site_fractions(y_eq))
+            return dg, nu_l, y_eq
+        dg = liquid_model.precipitation_driving_force_eV_per_fu(
+            target_solid, state, tk, open_potential_overrides_eV=ov
+        )
+        nu_l, _ = liquid_model.project_phase_stoichiometry(target_solid.composition)
+        y_eq_opt = (
+            solve_equilibrium_crystal_partitioning(liquid_model, active_sub, state, tk)["site_fractions"]
+            if active_sub is not None
+            else None
+        )
+        return dg, nu_l, y_eq_opt
+
+    def _check_competitor(state: Dict[str, float], tk: float) -> Optional[str]:
+        ov = open_potential_fn(tk) if open_potential_fn is not None else None
+        worst_dg = 0.0
+        worst_nm: Optional[str] = None
+        for comp in competing_solids:
+            if comp.name == target_solid.name:
+                continue
+            dg_c = liquid_model.precipitation_driving_force_eV_per_fu(
+                comp, state, tk, open_potential_overrides_eV=ov
+            )
+            if math.isfinite(dg_c) and dg_c <= worst_dg:
+                worst_dg = dg_c
+                worst_nm = comp.name
+        return worst_nm
+
+    def _equilibrate_step(state: Dict[str, float], tk: float) -> Tuple[Dict[str, float], float, float, Optional[Dict[str, float]]]:
+        dg0, nu0, y0_cur = _eval_dg_and_nu(state, tk)
+        if not math.isfinite(dg0) or dg0 >= 0.0:
+            return state, 0.0, dg0, y0_cur
+
+        # Max feasible dn_fu before exhausting any consumed liquid component
+        max_dn_list = [
+            state[nm] / float(nu0[i])
+            for i, nm in enumerate(liquid_model.component_names)
+            if float(nu0[i]) > 1.0e-12
+        ]
+        if not max_dn_list:
+            return state, 0.0, dg0, y0_cur
+        dn_hi = 0.9999 * min(max_dn_list)
+        if dn_hi <= 1.0e-15:
+            return state, 0.0, dg0, y0_cur
+
+        def _state_after(dn: float) -> Dict[str, float]:
+            st = dict(state)
+            for i, nm in enumerate(liquid_model.component_names):
+                nu_i = float(nu0[i])
+                if nu_i != 0.0:
+                    st[nm] = max(1.0e-18, st[nm] - dn * nu_i)
+            return st
+
+        dg_hi, _, _ = _eval_dg_and_nu(_state_after(dn_hi), tk)
+        if not math.isfinite(dg_hi) or dg_hi <= 0.0:
+            st_f = _state_after(dn_hi)
+            dg_f, _, y_f = _eval_dg_and_nu(st_f, tk)
+            return st_f, dn_hi, dg_f, y_f
+
+        lo, hi = 0.0, dn_hi
+        for _ in range(48):
+            mid = 0.5 * (lo + hi)
+            dg_m, _, _ = _eval_dg_and_nu(_state_after(mid), tk)
+            if abs(dg_m) <= 1.0e-12 or (hi - lo) <= 1.0e-11 * max(1.0, dn_hi):
+                lo = hi = mid
+                break
+            if dg_m < 0.0:
+                lo = mid
+            else:
+                hi = mid
+        dn_sol = 0.5 * (lo + hi)
+        st_f = _state_after(dn_sol)
+        dg_f, _, y_f = _eval_dg_and_nu(st_f, tk)
+        return st_f, dn_sol, dg_f, y_f
+
+    cum_fu = 0.0
+    onset_idx: Optional[int] = None
+    onset_t: Optional[float] = None
+    cop_t: Optional[float] = None
+    cop_phase: Optional[str] = None
+    max_drift = 0.0
+    steps_out: List[FluxGrowthTrajectoryStep] = []
+
+    # Initial state at k=0 (equilibrate if already supersaturated at t=0)
+    n_liq, dn0, dg0, y_cur = _equilibrate_step(n_liq, temps[0])
+    if dn0 > 0.0:
+        cum_fu += dn0
+        onset_idx = 0
+        onset_t = temps[0]
+        if active_sub is not None and y_cur is not None and cum_sp_moles is not None:
+            y_first = dict(y_cur)
+            for sp in active_sub.species:
+                cum_sp_moles[sp] += float(active_sub.site_multiplicity) * y_cur[sp] * dn0
+    comp0 = _check_competitor(n_liq, temps[0])
+    if comp0 is not None:
+        cop_t, cop_phase = temps[0], comp0
+    tot0 = max(1.0e-300, sum(n_liq.values()))
+    steps_out.append(
+        FluxGrowthTrajectoryStep(
+            temperature_K=temps[0],
+            cumulative_crystallized_fu=float(cum_fu),
+            remaining_liquid_moles=float(tot0),
+            melt_mole_fractions={nm: float(n_liq[nm] / tot0) for nm in liquid_model.component_names},
+            driving_force_eV_per_fu=float(dg0),
+            is_saturated=bool(dn0 > 0.0 or dg0 <= 1.0e-9),
+            instantaneous_site_fractions=y_cur,
+            cumulative_site_fractions=(dict(y_cur) if (y_cur is not None and cum_fu > 0.0) else None),
+            coprecipitating_competitor=comp0,
+        )
+    )
+
+    sub_n = max(1, int(n_substeps))
+    for k in range(1, len(temps)):
+        t_a, t_b = temps[k - 1], temps[k]
+        devap_sub = {nm: (vals[k] - vals[k - 1]) / float(sub_n) for nm, vals in evap_sched.items()}
+        dg_end = 0.0
+        for s_idx in range(sub_n):
+            tk_s = t_a + (t_b - t_a) * (s_idx + 1) / float(sub_n)
+            for nm_e, de_v in devap_sub.items():
+                n_liq[nm_e] = max(1.0e-18, n_liq[nm_e] - de_v)
+            n_liq, dn_s, dg_end, y_cur = _equilibrate_step(n_liq, tk_s)
+            if dn_s > 0.0:
+                cum_fu += dn_s
+                if onset_idx is None:
+                    onset_idx = k
+                    onset_t = tk_s
+                if active_sub is not None and y_cur is not None and cum_sp_moles is not None:
+                    if y_first is None:
+                        y_first = dict(y_cur)
+                    for sp in active_sub.species:
+                        cum_sp_moles[sp] += float(active_sub.site_multiplicity) * y_cur[sp] * dn_s
+                    dr = max(abs(y_cur[sp] - y_first[sp]) for sp in active_sub.species)
+                    if dr > max_drift:
+                        max_drift = dr
+
+        comp_k = _check_competitor(n_liq, t_b)
+        if comp_k is not None and cop_phase is None:
+            cop_t, cop_phase = t_b, comp_k
+
+        y_cum_k: Optional[Dict[str, float]] = None
+        if active_sub is not None and cum_sp_moles is not None and sum(cum_sp_moles.values()) > 0.0:
+            tot_sp = sum(cum_sp_moles.values())
+            y_cum_k = {sp: float(cum_sp_moles[sp] / tot_sp) for sp in active_sub.species}
+
+        tot_rem = max(1.0e-300, sum(n_liq.values()))
+        steps_out.append(
+            FluxGrowthTrajectoryStep(
+                temperature_K=t_b,
+                cumulative_crystallized_fu=float(cum_fu),
+                remaining_liquid_moles=float(tot_rem),
+                melt_mole_fractions={nm: float(n_liq[nm] / tot_rem) for nm in liquid_model.component_names},
+                driving_force_eV_per_fu=float(dg_end),
+                is_saturated=bool(cum_fu > 0.0 and dg_end <= 1.0e-6),
+                instantaneous_site_fractions=y_cur,
+                cumulative_site_fractions=y_cum_k,
+                coprecipitating_competitor=comp_k,
+            )
+        )
+
+    return FluxGrowthTrajectoryResult(
+        target_phase=target_solid.name,
+        steps=tuple(steps_out),
+        total_crystallized_fu=float(cum_fu),
+        nucleation_onset_step_index=onset_idx,
+        nucleation_onset_temperature_K=onset_t,
+        coprecipitation_temperature_K=cop_t,
+        coprecipitating_phase=cop_phase,
+        final_cumulative_site_fractions=steps_out[-1].cumulative_site_fractions,
+        max_site_fraction_drift=float(max_drift),
+    )
+
+
 # ============================================================================
 # 3. 1D Transfer-Matrix Layer-Stacking Intergrowth & Wulff / 2D Step Growth
 # ============================================================================
@@ -1063,11 +2167,20 @@ class LayerStackingMarkovModel:
     def __post_init__(self) -> None:
         if len(self.block_names) < 2 or len(set(self.block_names)) != len(self.block_names):
             raise ValueError(f"block_names must contain >= 2 distinct labels, got {self.block_names!r}.")
+        b_set = set(self.block_names)
         for b in self.block_names:
-            if b not in self.block_thickness_angstrom or float(self.block_thickness_angstrom[b]) <= 0.0:
-                raise ValueError(f"Missing or non-positive block_thickness_angstrom for {b!r}.")
+            if b not in self.block_thickness_angstrom:
+                raise ValueError(f"Missing block_thickness_angstrom for {b!r}.")
+            th = _check_finite(self.block_thickness_angstrom[b], f"block_thickness_angstrom[{b!r}]")
+            if th <= 0.0:
+                raise ValueError(f"Non-positive block_thickness_angstrom for {b!r}.")
             if b not in self.block_free_energies_eV:
                 raise ValueError(f"Missing block_free_energies_eV for {b!r}.")
+            _check_finite(self.block_free_energies_eV[b], f"block_free_energies_eV[{b!r}]")
+        for pair, j_val in self.interface_energies_eV.items():
+            if len(pair) != 2 or pair[0] not in b_set or pair[1] not in b_set:
+                raise ValueError(f"Invalid interface_energies_eV pair {pair!r} for blocks {self.block_names!r}.")
+            _check_finite(j_val, f"interface_energies_eV[{pair!r}]")
 
 
 @dataclass(frozen=True)
@@ -1098,21 +2211,18 @@ def evaluate_stacking_intergrowth_markov(
     """
     Solve the exact Perron-Frobenius 1D transfer matrix `W_{ij}` for `model` at `temperature_K`.
 
-    When `kinetic_undercooling_penalty_eV_per_cell > 0`, rapid supersaturated growth weakens
-    thermodynamic interface selectivity (`T_eff` enhancement / reduced relaxation barrier
-    `J_eff = J / (1 + kinetic_undercooling_penalty / |J_scale|)` or direct additive chemical
-    potential leveling). Here `kinetic_undercooling_penalty_eV_per_cell` adds an entropic
-    rough-attachment energy `k_B T_kin` (`beta_eff = 1 / (k_B T + E_kin)`), smoothly bridging
-    equilibrium selective growth (`E_kin = 0`) to random attachment (`E_kin -> inf`).
+    `mean_coherent_domain_angstrom` is the exact ergodic Renewal-Reward expected thickness of
+    maximal fault-free alternating `(A, B)` domains:
+        <L_c> = (pi_A * d_A + pi_B * d_B) / (pi_A * (1 - P(B|A)) + pi_B * (1 - P(A|B))).
     """
-    t_k = float(temperature_K)
-    n_p = float(coherent_patch_cells)
-    e_kin = float(kinetic_undercooling_penalty_eV_per_cell)
-    if t_k <= 0.0 or not math.isfinite(t_k):
+    t_k = _check_finite(temperature_K, "temperature_K")
+    n_p = _check_finite(coherent_patch_cells, "coherent_patch_cells")
+    e_kin = _check_finite(kinetic_undercooling_penalty_eV_per_cell, "kinetic_undercooling_penalty_eV_per_cell")
+    if t_k <= 0.0:
         raise ValueError(f"temperature_K must be positive finite, got {temperature_K!r}.")
-    if n_p <= 0.0 or not math.isfinite(n_p):
+    if n_p <= 0.0:
         raise ValueError(f"coherent_patch_cells must be positive finite, got {coherent_patch_cells!r}.")
-    if e_kin < 0.0 or not math.isfinite(e_kin):
+    if e_kin < 0.0:
         raise ValueError("kinetic_undercooling_penalty_eV_per_cell must be non-negative finite.")
 
     names = model.block_names
@@ -1135,8 +2245,6 @@ def evaluate_stacking_intergrowth_markov(
     e_shift = float(np.min(e_mat))
     w_mat = np.exp(np.clip(-beta_eff * (e_mat - e_shift), -650.0, 0.0))
 
-    # Symmetrized similarity or direct power / eigen-solve for positive Perron-Frobenius matrix
-    # Check if W is symmetric (holds whenever J_{ij} == J_{ji})
     if float(np.max(np.abs(w_mat - w_mat.T))) <= 1.0e-13 * max(1.0, float(np.max(w_mat))):
         evals, evecs = np.linalg.eigh(0.5 * (w_mat + w_mat.T))
         lam0 = float(evals[-1])
@@ -1154,7 +2262,6 @@ def evaluate_stacking_intergrowth_markov(
 
     norm_lr = float(np.dot(l0, r0))
     stat_vec = (l0 * r0) / norm_lr
-    # Exact Perron-Frobenius Markov transition kernel P_{ij} = W_{ij} r_j / (lam_0 r_i)
     p_trans = (w_mat * r0[None, :]) / np.maximum(1.0e-300, lam0 * r0[:, None])
     raw_row_err = float(np.max(np.abs(np.sum(p_trans, axis=1) - 1.0)))
 
@@ -1169,11 +2276,21 @@ def evaluate_stacking_intergrowth_markov(
     fidelity = float(pair_freq[(alt_pair[0], alt_pair[1])] + pair_freq[(alt_pair[1], alt_pair[0])])
     parasitic = float(max(0.0, 1.0 - fidelity))
 
+    # Exact ergodic Renewal-Reward mean thickness of maximal fault-free alternating (A, B) domains
+    pi_a = float(stat_vec[ia])
+    pi_b = float(stat_vec[ib])
     p_ab = float(p_trans[ia, ib])
     p_ba = float(p_trans[ib, ia])
-    p_cycle = math.sqrt(max(0.0, min(1.0, p_ab * p_ba)))
-    d_pair = float(model.block_thickness_angstrom[alt_pair[0]]) + float(model.block_thickness_angstrom[alt_pair[1]])
-    mean_domain = (0.5 * d_pair / max(1.0e-12, 1.0 - p_cycle)) if p_cycle < 1.0 - 1.0e-12 else 1.0e12
+    da = float(model.block_thickness_angstrom[alt_pair[0]])
+    db = float(model.block_thickness_angstrom[alt_pair[1]])
+    num_len = pi_a * da + pi_b * db
+    den_fault = pi_a * (1.0 - p_ab) + pi_b * (1.0 - p_ba)
+    if num_len <= 0.0:
+        mean_domain = 0.0
+    elif den_fault <= 1.0e-12 * max(1.0, pi_a + pi_b):
+        mean_domain = 1.0e12
+    else:
+        mean_domain = num_len / den_fault
 
     return StackingIntergrowthReport(
         temperature_K=t_k,
@@ -1223,15 +2340,15 @@ def evaluate_wulff_plate_and_2d_nucleation(
         => r_c        = h * gamma_lateral * A_fu / Delta mu,
         => Delta G_2D^* = pi * (h * gamma_lateral)^2 * A_fu / Delta mu.
     """
-    gb = float(gamma_basal_eV_per_angstrom2)
-    gl = float(gamma_lateral_eV_per_angstrom2)
-    h_s = float(step_height_angstrom)
-    a_fu = float(area_per_fu_angstrom2)
-    dmu = float(supersaturation_eV_per_fu)
-    t_k = float(temperature_K)
+    gb = _check_finite(gamma_basal_eV_per_angstrom2, "gamma_basal_eV_per_angstrom2")
+    gl = _check_finite(gamma_lateral_eV_per_angstrom2, "gamma_lateral_eV_per_angstrom2")
+    h_s = _check_finite(step_height_angstrom, "step_height_angstrom")
+    a_fu = _check_finite(area_per_fu_angstrom2, "area_per_fu_angstrom2")
+    dmu = _check_finite(supersaturation_eV_per_fu, "supersaturation_eV_per_fu")
+    t_k = _check_finite(temperature_K, "temperature_K")
 
     if gb <= 0.0 or gl <= 0.0 or h_s <= 0.0 or a_fu <= 0.0 or dmu <= 0.0 or t_k <= 0.0:
-        raise ValueError("All Wulff and 2D nucleation inputs must be strictly positive.")
+        raise ValueError("All Wulff and 2D nucleation inputs must be strictly positive finite.")
 
     aspect = gl / gb
     rc = h_s * gl * a_fu / dmu

@@ -4761,25 +4761,36 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     ce_z = batch_zscore(np.array(mc_ba_batches, dtype=np.float64), np.array(ref_ba_rs, dtype=np.float64))
     ce_sem_abs = float(ce_z["rel_l2_sem"]) * abs(ref_ba_rs)
 
-    # 10) Melt & flux crystal growth: Gibbs-Duhem, Schroeder-van Laar, Scheil power law & 1D Ising transfer matrix
+    # 10) Melt & flux crystal growth: 4 independent unit-consistent analytic checks
     from . import melt_growth as mg_mod
 
+    # 10a) Subregular ternary Redlich-Kister partial molar chemical potentials vs extensive finite differences
     mg_em_gd = [
         mg_mod.LiquidEndmemberSpec("Solv", {"Solv": 1.0}, 1150.0, 0.30, 0.0),
         mg_mod.LiquidEndmemberSpec("AO", {"A": 1.0}, 2000.0, 0.45, -1.2),
         mg_mod.LiquidEndmemberSpec("BO", {"B": 1.0}, 1800.0, 0.40, -0.8),
     ]
     mg_rk_gd = [
-        mg_mod.RedlichKisterBinaryTerm("Solv", "AO", l0_eV=-0.15, l1_eV=0.06),
+        mg_mod.RedlichKisterBinaryTerm("Solv", "AO", l0_eV=-0.15, l1_eV=0.06, dl0_dT_eV_per_K=1.0e-4),
         mg_mod.RedlichKisterBinaryTerm("Solv", "BO", l0_eV=0.11, l1_eV=-0.04),
         mg_mod.RedlichKisterBinaryTerm("AO", "BO", l0_eV=-0.22, l1_eV=0.05),
     ]
     mg_liq_gd = mg_mod.CalphadLiquidModel(mg_em_gd, binary_terms=mg_rk_gd)
     mg_x_gd = {"Solv": 0.72, "AO": 0.17, "BO": 0.11}
-    mg_gm = mg_liq_gd.gibbs_eV_per_mol(mg_x_gd, 1300.0)
     mg_mu = mg_liq_gd.chemical_potentials_eV(mg_x_gd, 1300.0, min_clip=0.0)
-    mg_gd_err = abs(mg_gm - sum(mg_x_gd[k] * mg_mu[k] for k in mg_x_gd))
+    mg_h_fd = 1.0e-7
+    mg_fd_errs = []
+    for mg_k in ("Solv", "AO", "BO"):
+        mg_np = dict(mg_x_gd)
+        mg_nm = dict(mg_x_gd)
+        mg_np[mg_k] += mg_h_fd
+        mg_nm[mg_k] -= mg_h_fd
+        mg_gp = sum(mg_np.values()) * mg_liq_gd.gibbs_eV_per_mol(mg_np, 1300.0)
+        mg_gm = sum(mg_nm.values()) * mg_liq_gd.gibbs_eV_per_mol(mg_nm, 1300.0)
+        mg_fd_errs.append(abs(mg_mu[mg_k] - (mg_gp - mg_gm) / (2.0 * mg_h_fd)))
+    mg_mu_fd_err = worst(*mg_fd_errs)
 
+    # 10b) Schroeder-van Laar ideal liquidus, Seltz binary solid-solution lens liquidus & evaporative yield
     mg_liq_svl = mg_mod.CalphadLiquidModel(
         [
             mg_mod.LiquidEndmemberSpec("Solv", {"Solv": 1.0}, 1000.0, 0.25, 0.0),
@@ -4793,6 +4804,33 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     mg_t_svl_exact = 0.45 / (0.45 / 2000.0 - ps_mod.KB_EV_PER_K * math.log(0.20))
     mg_svl_err = abs((mg_t_svl or 0.0) - mg_t_svl_exact) / mg_t_svl_exact
 
+    mg_liq_ss = mg_mod.CalphadLiquidModel(
+        [
+            mg_mod.LiquidEndmemberSpec("A", {"A": 1.0}, 1400.0, 0.35, 0.0),
+            mg_mod.LiquidEndmemberSpec("B", {"B": 1.0}, 1100.0, 0.28, 0.0),
+        ]
+    )
+    mg_ss_spec = mg_mod.SolidSolutionPhaseSpec(
+        "AB_ss",
+        sublattice=mg_mod.SublatticePartitionSpec("AB", 1.0, ("A", "B"), {"A": "A", "B": "B"}, {"A": 0.0, "B": 0.0}),
+    )
+    mg_ss_res = mg_mod.solve_solid_solution_liquidus_and_solidus(mg_liq_ss, mg_ss_spec, {"A": 0.40, "B": 0.60}, t_min_K=900.0, t_max_K=1600.0)
+    mg_tl_ss = float(mg_ss_res.liquidus_temperature_K or 0.0)
+    mg_kbt_ss = ps_mod.KB_EV_PER_K * mg_tl_ss
+    mg_ya_seltz = 0.40 * math.exp(0.35 * (1.0 - mg_tl_ss / 1400.0) / mg_kbt_ss)
+    mg_yb_seltz = 0.60 * math.exp(0.28 * (1.0 - mg_tl_ss / 1100.0) / mg_kbt_ss)
+    mg_seltz_err = worst(abs((mg_ya_seltz + mg_yb_seltz) - 1.0), abs(float((mg_ss_res.equilibrium_site_fractions or {})["A"]) - mg_ya_seltz))
+
+    mg_ev_traj = mg_mod.simulate_flux_evaporation_and_cooling(
+        mg_liq_svl, mg_sol_svl, {"Solv": 10.0, "AO": 2.0}, [1600.0, 1600.0],
+        evaporated_solvent_moles_schedule={"Solv": [0.0, 9.0]}, n_substeps=4,
+    )
+    mg_xeq_ev = math.exp(-(0.45 / ps_mod.KB_EV_PER_K) * (1.0 / 1600.0 - 1.0 / 2000.0))
+    mg_ev_exact = 2.0 - 1.0 * mg_xeq_ev / (1.0 - mg_xeq_ev)
+    mg_ev_err = abs(mg_ev_traj.total_crystallized_fu - mg_ev_exact) / abs(mg_ev_exact)
+    mg_liquidus_seltz_evap_err = worst(mg_svl_err, mg_seltz_err, mg_ev_err)
+
+    # 10c) Adaptive RK4 Scheil power law + strong-attraction (omega = -0.80 eV) sublattice partitioning
     mg_t_sch = 1200.0
     mg_k_b = 0.40
     mg_liq_sch = mg_mod.CalphadLiquidModel(
@@ -4809,33 +4847,59 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
         liquid_component_map={"A": "AO", "B": "BO"},
         site_energies_eV={"A": 0.0, "B": -ps_mod.KB_EV_PER_K * mg_t_sch * math.log(mg_k_b)},
     )
-    mg_fs_grid = np.linspace(0.0, 0.50, 26)
     mg_sch_res = mg_mod.simulate_scheil_gulliver_crystallization(
         mg_liq_sch,
         mg_sub_sch,
         {"Solv": 1.0e5, "AO": 1.0, "BO": 1.0e-4},
-        np.full_like(mg_fs_grid, mg_t_sch),
-        mg_fs_grid,
-        n_substeps=10,
+        [mg_t_sch, mg_t_sch],
+        [0.0, 0.50],
+        n_substeps=8,
     )
     mg_yb_num = mg_sch_res.steps[-1].instantaneous_site_fractions["B"]
     mg_yb_exact = mg_k_b * 1.0e-4 * ((1.0 - 0.50) ** (mg_k_b - 1.0))
     mg_scheil_err = abs(mg_yb_num - mg_yb_exact) / mg_yb_exact
 
-    mg_j_alt = -0.06
+    mg_sub_strong = mg_mod.SublatticePartitionSpec(
+        name="AB_strong",
+        site_multiplicity=1.0,
+        species=("A", "B"),
+        liquid_component_map={"A": "AO", "B": "BO"},
+        site_energies_eV={"A": 0.0, "B": 0.0},
+        regular_interactions_eV={("A", "B"): -0.80},
+    )
+    mg_part_strong = mg_mod.solve_equilibrium_crystal_partitioning(
+        mg_liq_sch, mg_sub_strong, {"Solv": 0.0, "AO": 0.5, "BO": 0.5}, mg_t_sch
+    )
+    mg_strong_err = worst(abs(mg_part_strong["site_fractions"]["A"] - 0.5), mg_part_strong["equilibrium_residual_eV"])
+    mg_scheil_part_err = worst(mg_scheil_err, mg_strong_err)
+
+    # 10d) Asymmetric 3-block 1D Markov transfer-matrix stationary distribution & Renewal-Reward domain length
     mg_mk = mg_mod.LayerStackingMarkovModel(
-        block_names=("L1", "L2"),
-        block_thickness_angstrom={"L1": 5.0, "L2": 9.0},
-        block_free_energies_eV={"L1": 0.0, "L2": 0.0},
-        interface_energies_eV={("L1", "L1"): 0.0, ("L2", "L2"): 0.0, ("L1", "L2"): mg_j_alt},
+        block_names=("L1", "L2", "L3"),
+        block_thickness_angstrom={"L1": 5.0, "L2": 9.5, "L3": 13.0},
+        block_free_energies_eV={"L1": 0.0, "L2": 0.05, "L3": 0.14},
+        interface_energies_eV={
+            ("L1", "L1"): 0.02, ("L2", "L2"): 0.0, ("L3", "L3"): 0.04,
+            ("L1", "L2"): -0.055, ("L2", "L1"): -0.075, ("L1", "L3"): -0.01, ("L2", "L3"): -0.02,
+        },
     )
     mg_mk_rep = mg_mod.evaluate_stacking_intergrowth_markov(
-        mg_mk, 1200.0, coherent_patch_cells=4.0, target_alternating_pair=("L1", "L2")
+        mg_mk, 1200.0, coherent_patch_cells=2.0, target_alternating_pair=("L1", "L2")
     )
-    mg_w_exact = math.exp(-4.0 * mg_j_alt / (ps_mod.KB_EV_PER_K * 1200.0))
-    mg_fid_exact = mg_w_exact / (1.0 + mg_w_exact)
-    mg_markov_err = abs(mg_mk_rep.alternating_order_fidelity - mg_fid_exact)
-    mg_err = worst(mg_gd_err, mg_svl_err, mg_scheil_err, mg_markov_err)
+    mg_p_mat = mg_mk_rep.transition_probabilities
+    mg_a_lin = np.eye(3) - mg_p_mat.T
+    mg_a_lin[-1, :] = 1.0
+    mg_pi_indep = np.linalg.solve(mg_a_lin, np.array([0.0, 0.0, 1.0]))
+    mg_pi_rep = np.array([mg_mk_rep.stationary_block_fractions[b] for b in ("L1", "L2", "L3")])
+    mg_dom_exact = (mg_pi_indep[0] * 5.0 + mg_pi_indep[1] * 9.5) / (
+        mg_pi_indep[0] * (1.0 - mg_p_mat[0, 1]) + mg_pi_indep[1] * (1.0 - mg_p_mat[1, 0])
+    )
+    mg_markov_err = worst(
+        float(np.max(np.abs(mg_pi_rep - mg_pi_indep))),
+        abs(mg_mk_rep.mean_coherent_domain_angstrom - mg_dom_exact) / mg_dom_exact,
+        mg_mk_rep.raw_row_sum_max_error,
+    )
+    mg_err = worst(mg_mu_fd_err, mg_liquidus_seltz_evap_err, mg_scheil_part_err, mg_markov_err)
 
     checks = (
         CheckRecord("dfpt_rocksalt_dielectric_three_way_and_lst", dfpt_err, 1.0e-10 * eps0_lst, "analytic", eps0_lst,
@@ -4852,9 +4916,18 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     subject=("cluster_expansion",), against=("inline_exact_enumeration",),
                     reference="direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference",
                     error_bar=ce_sem_abs, exact_reference="exact_enumeration"),
-        CheckRecord("melt_growth_calphad_scheil_and_markov_analytic", mg_err, 5.0e-3, "analytic", 1.0,
+        CheckRecord("melt_growth_rk_chemical_potential_vs_finite_difference", mg_mu_fd_err, 1.0e-8, "analytic", 1.0,
                     subject=("melt_growth",),
-                    reference="Gibbs-Duhem identity, Schroeder-van Laar liquidus, Scheil power law & 1D Ising transfer matrix"),
+                    reference="Subregular Redlich-Kister partial molar chemical potential mu_m = d(N*G)/dn_m"),
+        CheckRecord("melt_growth_schroeder_van_laar_seltz_and_evaporation", mg_liquidus_seltz_evap_err, 1.0e-5, "analytic", 1.0,
+                    subject=("melt_growth",),
+                    reference="Schroeder-van Laar liquidus, Seltz ideal solid-solution lens & evaporative mass balance"),
+        CheckRecord("melt_growth_rk4_scheil_power_law_and_strong_attraction", mg_scheil_part_err, 5.0e-4, "analytic", 1.0,
+                    subject=("melt_growth",),
+                    reference="Adaptive RK4 Scheil power law & strong-attraction (omega=-0.80 eV) sublattice equilibrium"),
+        CheckRecord("melt_growth_asymmetric_markov_stationary_and_renewal_domain", mg_markov_err, 1.0e-11, "analytic", 1.0,
+                    subject=("melt_growth",),
+                    reference="Asymmetric 3-block transfer-matrix stationary distribution & Renewal-Reward domain length"),
         CheckRecord("distribution_average_vs_closed_form_gaussian_sphere", davg_err, 1.0e-5 * abs(exact_avg), "analytic", abs(exact_avg),
                     subject=("distribution_average",), reference="closed-form Gaussian x uniform x sphere integral"),
         CheckRecord("cef_superposition_octahedral_cubic_ratios", csup_err, 1.0e-10 * 21.0, "analytic", 21.0,

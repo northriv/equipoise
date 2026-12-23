@@ -57,12 +57,15 @@ class TestOccupationPin(unittest.TestCase):
             self.assertTrue(out.flex.converged)
         free_shift = float(np.max(np.abs(runs[False].occupation_change_per_spin())))
         self.assertGreater(free_shift, 0.05)  # the effect is large in this model: about 0.12 electrons per spin
+        # Independently compute bare non-interacting orbital occupations via `noninteracting_reference`
+        bare_ref = fg.noninteracting_reference(wtb, kern, density=2.6, kT=0.05, nk=8, n_freq=32)
+        bare_occ = np.asarray(bare_ref.orbital_occupations_per_spin, dtype=np.float64)
         # tolerance: 1e-3 of the unpinned shift (the signal). Negative control: the unpinned run.
         assert_falsifiable(
-            lambda pin: within(float(np.max(np.abs(runs[pin].occupation_change_per_spin()))) / free_shift, 1.0e-3),
+            lambda pin: within(float(np.max(np.abs(np.real(np.diagonal(runs[pin].density_matrix)) - bare_occ))) / free_shift, 1.0e-3),
             True,
             False,
-            what="pinned orbital occupations",
+            what="pinned orbital occupations against independent non-interacting reference",
         )
         pinned = runs[True]
         self.assertEqual(pinned.occupation_pin_shift.shape, (2,))
@@ -72,6 +75,15 @@ class TestOccupationPin(unittest.TestCase):
         d_on = np.real(np.diagonal(pinned.wtb_effective.h_r_meV[pinned.wtb_effective._find_r_index((0, 0, 0))]))
         expected = np.real(np.diagonal(wtb.h_r_meV[0])) + np.real(np.diagonal(pinned.sigma_static)) + pinned.occupation_pin_shift
         np.testing.assert_allclose(d_on, expected, atol=1.0e-12)
+        # warm_from must inherit occupation_pin_shift and converge immediately
+        warm_pinned = fh.run_flex_hartree_fock(
+            wtb, kern, density=2.6, mode="relative", tol=1.0e-6, hf_tol=1.0e-5,
+            pin_orbital_occupations=True, pin_tol=1.0e-5, warm_from=pinned, **_FLEX,
+        )
+        self.assertTrue(warm_pinned.converged)
+        self.assertTrue(warm_pinned.warm_started)
+        self.assertLessEqual(warm_pinned.iterations, 2)
+        self.assertLess(warm_pinned.iterations, pinned.iterations)
         with self.assertRaises(ValueError):
             fh.run_flex_hartree_fock(wtb, kern, density=2.6, dynamic=False, pin_orbital_occupations=True, **_FLEX)
 
@@ -129,8 +141,62 @@ class TestGuards(unittest.TestCase):
         out = fh.run_flex_hartree_fock(wtb, kern, density=2.6, mode="relative", tol=1.0e-6, hf_tol=1.0e-12, hf_max_iter=2, **_FLEX)
         self.assertFalse(out.converged)
         self.assertFalse(out.flex.converged)  # so that run_flex_gap(out.flex) refuses it
+        # Even when unconverged, wtb_effective must match the exact Hamiltonian flex was solved for (no 1-step drift)
+        hk_eff = ff._bloch_on_mesh(out.wtb_effective, out.flex.state.nk, shift_fermi=True)
+        np.testing.assert_allclose(hk_eff, out.flex.state.h_k, atol=1.0e-12)
         with self.assertRaises(fp.FluctuationPairingRefusal):
             fg.run_flex_gap(out.flex, n_eig=1, max_iter=20, use_cpp=False)
+
+    def test_mixing_validation_and_sweep_handles_unconverged_point(self) -> None:
+        wtb = _crystal_field_model()
+        kern = fp.kanamori_kernel([0, 0], 1.2, 0.18)
+        for use_cpp in (False, True):
+            with self.assertRaises(ValueError):
+                ff.run_flex(wtb, kern, density=2.6, kT=0.05, nk=8, n_freq=32, mixing=5.0, use_cpp=use_cpp)
+            with self.assertRaises(ValueError):
+                ff.run_flex(wtb, kern, density=2.6, kT=0.05, nk=8, n_freq=32, mixing=float("nan"), use_cpp=use_cpp)
+
+        # Temperature sweep must record unconverged points instead of aborting with FluctuationPairingRefusal
+        sw = eq.run_flex_temperature_sweep(
+            wtb, kern, temperatures_kT=(0.12, 0.08), density=2.6, nk=6,
+            n_freqs=(16, 16), flex_tol=1.0e-12, flex_max_iter=1,
+            gap_n_eig=1, gap_max_iter=10, use_cpp=False,
+        )
+        self.assertEqual(len(sw.points), 2)
+        self.assertTrue(all(not p.converged for p in sw.points))
+        self.assertTrue(all(p.refusal_reason == "normal_state_not_converged" for p in sw.points))
+        self.assertTrue(all(p.leading_eigenvalue is None for p in sw.points))
+
+        # Tc search must also finish cleanly with warnings instead of crashing on unconverged normal state
+        tc_res = eq.find_pairing_instability_temperature(
+            wtb, kern, density=2.6, solver="flex", kT_max=0.12, kT_min=0.08, n_coarse_steps=2,
+            nk=6, n_freq_min=16, n_freq_max=16, flex_tol=1.0e-12, flex_max_iter=1,
+            gap_n_eig=1, gap_max_iter=10, use_cpp=False,
+        )
+        self.assertEqual(tc_res.status, "normal_state_not_converged")
+        self.assertTrue(any("did not reach tol" in w for w in tc_res.warnings))
+
+    def test_sublattice_partition_validation_and_symmetric_threshold(self) -> None:
+        # Mirror-symmetric 2-orbital dimer where both orbitals have exact marginal weight 0.5
+        r = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)]
+        h = np.zeros((5, 2, 2), dtype=np.complex128)
+        h[0] = np.array([[0.0, -0.35], [-0.35, 0.0]])
+        for i in range(1, 5):
+            h[i] = np.array([[-0.5, 0.0], [0.0, -0.5]])
+        wtb = eq.WannierTightBinding(
+            num_wann=2, r_vectors=np.array(r, dtype=np.int64), ndegen=np.ones(5, dtype=np.int64),
+            h_r_meV=h, orbital_site_indices=[0, 1], orbital_labels=["top", "bot"],
+        )
+        kern = fp.kanamori_kernel([0, 1], 1.2, 0.0)
+        fr = ff.run_flex(wtb, kern, density=1.8, kT=0.08, nk=6, n_freq=16, tol=1.0e-5, use_cpp=False)
+        for sd in (0, 1, 2):
+            sol = fg.solve_flex_gap(fr, n_eig=2, max_iter=30, tol=1.0e-5, seed=sd, use_cpp=False)
+            # Default threshold 0.55 rejects exact 50/50 mirror-symmetric modes deterministically for every seed
+            self.assertIsNone(fg.select_bulk_gap_eigenmode(sol, {"top": [0], "bot": [1]}, "top"))
+            with self.assertRaises(ValueError):
+                fg.decompose_flex_gap_sublattice_weights(sol, {"a": [0, 1], "b": [1]})
+            with self.assertRaises(ValueError):
+                fg.decompose_flex_gap_sublattice_weights(sol, {"a": [0]})
 
     def test_stoner_refusal_names_channel_and_wave_vector(self) -> None:
         """Reference kind: analytic. A half-filled nearest-neighbour square lattice nests at q = (1/2, 1/2)."""

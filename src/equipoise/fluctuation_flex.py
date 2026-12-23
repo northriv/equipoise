@@ -608,6 +608,12 @@ def run_flex(
     implementation otherwise; `FlexResult.backend_used` records which. The C++ kernel uses all cores
     unless `EQUIPOISE_NUM_THREADS` or `OMP_NUM_THREADS` is set.
     """
+    if not (bool(np.isfinite(float(mixing))) and 0.0 < float(mixing) <= 1.0):
+        raise ValueError("mixing must be finite and in (0, 1].")
+    if not (bool(np.isfinite(float(tol))) and float(tol) > 0.0):
+        raise ValueError("tol must be positive finite.")
+    if int(max_iter) < 1:
+        raise ValueError("max_iter must be >= 1.")
     nk_tup = _normalize_nk(nk)
     nk_tot = int(np.prod(nk_tup))
     m = int(wtb.num_wann)
@@ -742,15 +748,28 @@ def run_flex(
             _chi_tau, x0 = dressed_bubble(state, g_tau)
             stat = 0.5 * (x0[0] + np.conj(np.swapaxes(x0[0], -1, -2)))
             a_s, a_c = _stoner_factors_on_mesh(stat, kern, nk_tup)
+            if not (bool(np.isfinite(a_s)) and bool(np.isfinite(a_c))):
+                status = "diverged"
+                break
             if a_s >= 1.0 or a_c >= 1.0:
                 status = "unstable"
                 break
             new = flex_self_energy(state, g_tau, x0, kern, x0_jump=_chi_tau[-1] - _chi_tau[0])
-            diff = float(np.max(np.abs(new - sig_try))) / max(float(np.max(np.abs(new))), 1.0e-300)
+            max_diff_val = float(np.max(np.abs(new - sig_try)))
+            max_new_val = float(np.max(np.abs(new)))
+            diff = max_diff_val / max(max_new_val, 1.0e-300) if (bool(np.isfinite(max_diff_val)) and bool(np.isfinite(max_new_val))) else float("nan")
+            if not bool(np.isfinite(diff)):
+                total_it += 1
+                history.append({"fraction": frac, "iteration": float(it), "residual": diff, "alpha_spin": a_s, "alpha_charge": a_c, "mu": float(mu_try)})
+                status = "diverged"
+                break
             sig_try = diis.step(sig_try, new, mix)
             mu_try, g_try = _solve_mu(state, sig_try, mu_try)
             total_it += 1
             history.append({"fraction": frac, "iteration": float(it), "residual": diff, "alpha_spin": a_s, "alpha_charge": a_c, "mu": float(mu_try)})
+            if not bool(np.isfinite(float(mu_try))):
+                status = "diverged"
+                break
             if diff <= tol:
                 status = "ok"
                 break
@@ -780,6 +799,9 @@ def run_flex(
             targets.append(0.5 * (done_frac + frac))
             mix = max(0.5 * mix, 0.05) if (frac - done_frac) < 0.02 else mix
             continue
+        if status == "diverged":
+            converged = False
+            break
         sigma, g_w, mu = sig_try, g_try, mu_try
         converged = False
         break
@@ -847,6 +869,12 @@ def scan_flex_parameter_stm(
         raise ValueError("hf_mode must be 'none', 'relative', or 'full'.")
     if not bool(dynamic) and hf_md == "none":
         raise ValueError("dynamic=False requires hf_mode='relative' or 'full'.")
+    if not (bool(np.isfinite(float(mixing))) and 0.0 < float(mixing) <= 1.0):
+        raise ValueError("mixing must be finite and in (0, 1].")
+    if not (bool(np.isfinite(float(tol))) and float(tol) > 0.0):
+        raise ValueError("tol must be positive finite.")
+    if int(max_iter) < 1:
+        raise ValueError("max_iter must be >= 1.")
     nk_tup = _normalize_nk(nk)
     vals = [float(v) for v in values]
     pname = str(param_name).strip()

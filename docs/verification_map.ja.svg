@@ -26,29 +26,29 @@
 <circle cx="543.4" cy="700.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>dmft → dmft
 [impurity_and_dmft] bethe_dmft_fixed_point_residual: 6.6e-04 / 5.0e-03 — WEAK: reference is self consistency</title></circle>
 <circle cx="618.2" cy="663.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>thermal_hall → thermal_hall
-[thermal_hall_and_bec_qcp] random_u1_gauge_invariance: 6.9e-17 / 1.0e-07 — WEAK: reference is self consistency
-[thermal_hall_and_bec_qcp] open_cluster_origin_shift_invariance: 4.3e-19 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
+[thermal_hall_and_bec_qcp] random_u1_gauge_invariance: 4.2e-17 / 1.0e-07 — WEAK: reference is self consistency
+[thermal_hall_and_bec_qcp] open_cluster_origin_shift_invariance: 1.7e-17 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
 <circle cx="690.2" cy="572.5" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>disorder → disorder
-[disorder_sdrg_stretched_nmr] site_sum_identity_chi: 4.3e-18 / 1.0e-10 — WEAK: reference is self consistency
-[disorder_sdrg_stretched_nmr] site_sum_identity_first_moment: 2.8e-16 / 1.0e-08 — WEAK: reference is self consistency</title></circle>
+[disorder_sdrg_stretched_nmr] site_sum_identity_chi: 1.2e-17 / 1.0e-10 — WEAK: reference is self consistency
+[disorder_sdrg_stretched_nmr] site_sum_identity_first_moment: 8.3e-16 / 1.0e-08 — WEAK: reference is self consistency</title></circle>
 <circle cx="293.1" cy="607.9" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>abinitio → abinitio
 [abinitio_wannier_gipaw_covariance] local_so3_frame_covariance_e0: 0 / 1.0e-03 — WEAK: reference is self consistency
-[abinitio_wannier_gipaw_covariance] local_so3_frame_covariance_chi: 2.8e-17 / 1.0e-03 — WEAK: reference is self consistency
-[abinitio_wannier_gipaw_covariance] wannier_orbital_gauge_invariance: 8.9e-15 / 1.0e-03 — WEAK: reference is self consistency</title></circle>
+[abinitio_wannier_gipaw_covariance] local_so3_frame_covariance_chi: 1.4e-17 / 1.0e-03 — WEAK: reference is self consistency
+[abinitio_wannier_gipaw_covariance] wannier_orbital_gauge_invariance: 1.4e-14 / 1.0e-03 — WEAK: reference is self consistency</title></circle>
 <circle cx="527.0" cy="704.5" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] gap_equation_eigen_residual: 3.3e-15 / 1.0e-09 — WEAK: reference is self consistency
 [fluctuation_pairing_rpa] pairing_vertex_hermiticity: 3.0e-15 / 1.0e-09 — WEAK: reference is self consistency</title></circle>
 <circle cx="380.1" cy="684.8" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>broken_symmetry_rpa → broken_symmetry_rpa
-[broken_symmetry_sdw_rpa] ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes: 1.6e-13 / 1.0e-07 — WEAK: reference is self consistency
-[broken_symmetry_sdw_rpa] sublattice_rpa_unfolding_and_paramagnetic_isotropy: 1.1e-15 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
+[broken_symmetry_sdw_rpa] ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes: 1.5e-13 / 1.0e-07 — WEAK: reference is self consistency
+[broken_symmetry_sdw_rpa] sublattice_rpa_unfolding_and_paramagnetic_isotropy: 1.8e-15 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
 <circle cx="707.5" cy="507.9" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>sse_qmc → sse_qmc
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <circle cx="643.4" cy="641.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → analytic_continuation
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 654.9 645.6 Q 512.3 530.9 551.4 709.7" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.2 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.85 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] maxent_one_minus_cosine_vs_exact vs exact multi-sector Lehmann A_f(w): 0.078 / 0.1 — WEAK: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U</title></path>
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.65 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.72 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] maxent_one_minus_cosine_vs_exact vs exact multi-sector Lehmann A_f(w): 0.077 / 0.1 — WEAK: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U</title></path>
 <path d="M 525.7 248.1 Q 488.6 423.0 490.8 244.2" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
 [kitaev_representations] free_majorana_e0_vs_ed vs Lanczos ED of the spin model: 2.0e-11 / 1.0e-06
 [stabilizer_toric_code] stabilizer_tableau_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
@@ -56,12 +56,12 @@
 [kitaev_representations] camps_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-06
 [stabilizer_toric_code] chi1_camps_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
 <path d="M 710.9 416.9 Q 516.1 444.6 525.7 248.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>sectors → kitaev
-[kitaev_representations] flux_sectors_u_vs_majorana vs free-Majorana Pfaffian thermodynamics: 8.9e-16 / 1.0e-06
-[kitaev_representations] flux_sectors_quench_vs_majorana vs free-Majorana 2-vison quench: 4.9e-14 / 1.0e-06</title></path>
+[kitaev_representations] flux_sectors_u_vs_majorana vs free-Majorana Pfaffian thermodynamics: 1.1e-16 / 1.0e-06
+[kitaev_representations] flux_sectors_quench_vs_majorana vs free-Majorana 2-vison quench: 8.2e-15 / 1.0e-06</title></path>
 <path d="M 525.7 248.1 Q 516.1 444.6 710.9 416.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev → sectors
-[kitaev_representations] vortex_free_twist_energy vs spin-space flux-sector ground energy: 7.4e-16 / 1.0e-06</title></path>
+[kitaev_representations] vortex_free_twist_energy vs spin-space flux-sector ground energy: 4.4e-16 / 1.0e-06</title></path>
 <circle cx="535.2" cy="261.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev3d → kitaev3d
-[kitaev_representations] hyperhoneycomb_real_space_vs_bloch_spectrum vs 4x4 Bloch Majorana Hamiltonian on the commensurate k-grid: 3.6e-15 / 3.1e-10</title></circle>
+[kitaev_representations] hyperhoneycomb_real_space_vs_bloch_spectrum vs 4x4 Bloch Majorana Hamiltonian on the commensurate k-grid: 4.0e-15 / 3.1e-10</title></circle>
 <path d="M 542.9 251.9 Q 500.3 399.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>kitaev3d → analytic
 [kitaev_representations] hyperhoneycomb_10_3_b_geometry vs (10,3)b net: every site trivalent, shortest loop of 10 bonds: 0 / 0.5</title></path>
 <path d="M 525.7 248.1 Q 481.9 421.4 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>kitaev → literature
@@ -69,7 +69,7 @@
 <path d="M 525.7 248.1 Q 495.1 398.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>kitaev → analytic
 [kitaev_representations] thermal_hall_low_t_vs_half_quantum vs Kitaev, Ann. Phys. 321, 2 (2006): kappa_xy / T -&gt; (nu / 2) pi k_B^2 / (6 hbar): 1.1e-16 / 5.0e-09</title></path>
 <circle cx="518.8" cy="258.0" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev → kitaev
-[kitaev_representations] thermal_hall_chern_vs_real_space_bott_index vs real-space Bott index of the occupied Majorana modes, 12 x 12 torus: 1.9e-15 / 1.0e-08</title></circle>
+[kitaev_representations] thermal_hall_chern_vs_real_space_bott_index vs real-space Bott index of the occupied Majorana modes, 12 x 12 torus: 2.8e-15 / 1.0e-08</title></circle>
 <path d="M 404.3 257.0 Q 473.4 424.2 490.8 244.2" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>clifford → lab
 [stabilizer_toric_code] stabilizer_tableau_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
 <path d="M 404.3 257.0 Q 458.7 401.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>clifford → analytic
@@ -90,11 +90,11 @@
 <circle cx="624.8" cy="305.5" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kondo → kondo
 [fermion_kondo_camps] kondo_hybrid_camps_e0_vs_ed vs canonical (N_c, 2S^z) sector ED: 0 / 1.0e-04</title></circle>
 <path d="M 705.5 400.1 Q 549.0 444.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>ftlm → analytic
-[finite_t_four_way] free_xx_exact_u_vs_exact_full vs Jordan-Wigner free fermions: 2.4e-15 / 4.9e-11
-[finite_t_four_way] free_xx_exact_chi_zz_vs_exact_full vs Jordan-Wigner free fermions: 1.0e-16 / 2.6e-12</title></path>
+[finite_t_four_way] free_xx_exact_u_vs_exact_full vs Jordan-Wigner free fermions: 7.2e-16 / 4.9e-11
+[finite_t_four_way] free_xx_exact_chi_zz_vs_exact_full vs Jordan-Wigner free fermions: 1.3e-16 / 2.6e-12</title></path>
 <path d="M 710.9 416.9 Q 538.5 463.6 705.5 400.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>sectors → ftlm
-[finite_t_four_way] sector_exact_u_vs_exact_full vs full-2^L Lehmann Gibbs: 2.6e-15 / 4.9e-11
-[finite_t_four_way] sector_exact_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 1.7e-16 / 2.6e-12</title></path>
+[finite_t_four_way] sector_exact_u_vs_exact_full vs full-2^L Lehmann Gibbs: 6.7e-16 / 4.9e-11
+[finite_t_four_way] sector_exact_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 6.6e-17 / 2.6e-12</title></path>
 <path d="M 719.6 468.8 Q 539.6 470.1 705.5 400.1" class="vm-edge" stroke="#ea580c" stroke-width="3.8" opacity="0.75"><title>purification → ftlm
 [finite_t_four_way] purification_u_vs_exact_full vs full-2^L Lehmann Gibbs: 4.0e-06 / 4.9e-04
 [finite_t_four_way] purification_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 2.2e-06 / 2.6e-05
@@ -128,21 +128,21 @@
 [cef_downfolding_multilevel] jackeli_khaliullin_2009_90deg_ferromagnetic_kitaev vs Jackeli &amp; Khaliullin, PRL 102, 017205 (2009): 90-deg t2g^5 K_JK &lt; 0 &amp; J_H=0 cancellation: 1.9e-06 / 8.3e-06</title></path>
 <path d="M 335.1 669.2 Q 424.7 547.8 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="3.8" opacity="0.75"><title>single_ion → literature
 [cef_downfolding_multilevel] jackeli_khaliullin_2009_90deg_ferromagnetic_kitaev vs Jackeli &amp; Khaliullin, PRL 102, 017205 (2009): 90-deg t2g^5 K_JK &lt; 0 &amp; J_H=0 cancellation: 1.9e-06 / 8.3e-06
-[cef_downfolding_multilevel] stevens_alpha_j_vs_miyake_akai2018 vs Miyake &amp; Akai, J. Phys. Soc. Jpn. 87, 041009 (2018), Table I: 1.3e-14 / 1.0e-12
-[cef_downfolding_multilevel] stevens_alpha_beta_gamma_vs_stasiak_gingras2008 vs Stasiak &amp; Gingras, PRB 78, 224412 (2008), Table III: 1.2e-14 / 1.0e-12
-[defect_spin_decoherence_and_odmr] tanabe_sugano_1954_d3_secular_table vs Tanabe &amp; Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III: 2.2e-11 / 1.8</title></path>
+[cef_downfolding_multilevel] stevens_alpha_j_vs_miyake_akai2018 vs Miyake &amp; Akai, J. Phys. Soc. Jpn. 87, 041009 (2018), Table I: 1.7e-14 / 1.0e-12
+[cef_downfolding_multilevel] stevens_alpha_beta_gamma_vs_stasiak_gingras2008 vs Stasiak &amp; Gingras, PRB 78, 224412 (2008), Table III: 8.1e-15 / 1.0e-12
+[defect_spin_decoherence_and_odmr] tanabe_sugano_1954_d3_secular_table vs Tanabe &amp; Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III: 6.4e-11 / 1.8</title></path>
 <path d="M 551.4 709.7 Q 501.4 538.2 568.0 703.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>dmft → impurity
-[impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 3.0e-14 / 5.0e-03</title></path>
+[impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 1.3e-14 / 5.0e-03</title></path>
 <path d="M 551.4 709.7 Q 502.8 537.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>dmft → analytic
-[impurity_and_dmft] u0_greens_vs_resolvent vs non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta): 3.2e-14 / 5.0e-03</title></path>
+[impurity_and_dmft] u0_greens_vs_resolvent vs non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta): 2.7e-14 / 5.0e-03</title></path>
 <path d="M 614.7 679.6 Q 526.9 515.9 708.4 555.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>lswt → plateaus
 [plateaus_lswt_classical] bernu12_1magnon_ed_vs_colpa_lswt vs 1-magnon sector ED (LSWT is exact above saturation): 1.1e-13 / 1.0e-11</title></path>
 <path d="M 490.8 244.2 Q 484.6 397.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lab → analytic
-[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.9e-15 / 1.0e-11</title></path>
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.7e-15 / 1.0e-11</title></path>
 <path d="M 576.1 263.4 Q 510.2 403.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>camps → analytic
-[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.9e-15 / 1.0e-11</title></path>
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.7e-15 / 1.0e-11</title></path>
 <path d="M 708.4 555.5 Q 549.9 490.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>plateaus → analytic
-[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.9e-15 / 1.0e-11</title></path>
+[plateaus_lswt_classical] ss_dimer_product_state vs Shastry-Sutherland dimer singlet, -3/8 J per spin: 1.7e-15 / 1.0e-11</title></path>
 <path d="M 708.4 555.5 Q 536.7 513.7 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="3.0" opacity="0.75"><title>plateaus → literature
 [plateaus_lswt_classical] shastry_sutherland_triplon_gap_miyahara_ueda_1999 vs Miyahara &amp; Ueda, PRL 82, 3701 (1999), Eq. (4): localized 1-triplon gap 0.9558 J: 4.6e-05 / 2.0e-04
 [plateaus_lswt_classical] square_4x4_e_per_site_vs_sandvik1997 vs Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780: 2.0e-07 / 5.0e-07
@@ -150,27 +150,27 @@
 <path d="M 490.8 244.2 Q 471.4 420.2 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>lab → literature
 [plateaus_lswt_classical] shastry_sutherland_triplon_gap_miyahara_ueda_1999 vs Miyahara &amp; Ueda, PRL 82, 3701 (1999), Eq. (4): localized 1-triplon gap 0.9558 J: 4.6e-05 / 2.0e-04</title></path>
 <path d="M 716.7 521.4 Q 552.4 480.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>classical_mc → analytic
-[plateaus_lswt_classical] fisher_vs_classical_mc_z vs Fisher (1964): 3 / 4</title></path>
+[plateaus_lswt_classical] fisher_vs_classical_mc_z vs Fisher (1964): 2.1 / 4</title></path>
 <path d="M 682.0 353.0 Q 528.8 452.9 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="2.2" opacity="0.75"><title>lattice_graph → literature
 [plateaus_lswt_classical] square_4x4_e_per_site_vs_sandvik1997 vs Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780: 2.0e-07 / 5.0e-07
 [plateaus_lswt_classical] square_4x4_s_pipi_vs_sandvik1997 vs Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 S(pi, pi) = 1.47481: 1.4e-06 / 5.0e-06</title></path>
 <circle cx="703.6" cy="531.1" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>spin_ice → spin_ice
-[spin_ice_cmc_and_ewald] loop_bkl_cmc_u_vs_exact_partition_function vs exact 2^16-state partition function: 4.6 / 5</title></circle>
+[spin_ice_cmc_and_ewald] loop_bkl_cmc_u_vs_exact_partition_function vs exact 2^16-state partition function: 3.3 / 5</title></circle>
 <path d="M 713.2 538.6 Q 564.5 508.6 526.0 514.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_ice → inline
 [spin_ice_cmc_and_ewald] ewald_q0_field_vs_open_sphere_sum vs direct dipole sum over a sphere of radius 12 a (written in the suite): 3.9e-04 / 3.0e-03</title></path>
 <circle cx="626.0" cy="657.5" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>thermal_hall → thermal_hall
-[thermal_hall_and_bec_qcp] colpa_berry_omega_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 4.0e-15 / 1.0e-07
-[thermal_hall_and_bec_qcp] colpa_kappa_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 1.7e-16 / 1.0e-07
-[thermal_hall_and_bec_qcp] isolated_dimer_triplon_vs_4spin_ed vs 16-state 4-spin ED: 1.8e-15 / 1.0e-07</title></circle>
+[thermal_hall_and_bec_qcp] colpa_berry_omega_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 3.6e-15 / 1.0e-07
+[thermal_hall_and_bec_qcp] colpa_kappa_vs_1magnon_bloch vs exact 1-magnon Bloch Hamiltonian (separate code path): 1.1e-16 / 1.0e-07
+[thermal_hall_and_bec_qcp] isolated_dimer_triplon_vs_4spin_ed vs 16-state 4-spin ED: 3.1e-15 / 1.0e-07</title></circle>
 <path d="M 628.9 669.2 Q 526.1 525.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>thermal_hall → analytic
-[thermal_hall_and_bec_qcp] open_cluster_kubo_ward_identity vs Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent: 1.3e-18 / 1.0e-07</title></path>
+[thermal_hall_and_bec_qcp] open_cluster_kubo_ward_identity vs Qin-Niu-Shi: Kubo + 2 M_E^z / T is eta-independent: 0 / 1.0e-07</title></path>
 <path d="M 614.7 679.6 Q 521.8 528.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lswt → analytic
 [thermal_hall_and_bec_qcp] bec_lswt_vs_exact_1magnon_dispersion vs exact 1-magnon dispersion above the saturation field: 4.4e-16 / 1.0e-07</title></path>
 <path d="M 695.0 588.1 Q 545.9 500.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>bec_qcp → analytic
 [thermal_hall_and_bec_qcp] bec_lswt_vs_exact_1magnon_dispersion vs exact 1-magnon dispersion above the saturation field: 4.4e-16 / 1.0e-07
 [thermal_hall_and_bec_qcp] bec_dilute_bose_two_thirds_critical_scaling vs 3D dilute magnon BEC T_c ~ (H_s - H)^(2/3) &amp; T_c(H &gt; H_s) = 0: 0.03 / 0.05</title></path>
 <path d="M 695.0 588.1 Q 536.9 504.5 708.4 555.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>bec_qcp → plateaus
-[thermal_hall_and_bec_qcp] bec_saturation_field_vs_honeycomb_plateau_ed vs exact 2x2 honeycomb U(1)_Sz plateau saturation field H_s: 8.9e-16 / 5.9e-10</title></path>
+[thermal_hall_and_bec_qcp] bec_saturation_field_vs_honeycomb_plateau_ed vs exact 2x2 honeycomb U(1)_Sz plateau saturation field H_s: 0 / 5.9e-10</title></path>
 <path d="M 702.3 572.1 Q 561.3 518.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>disorder → inline
 [disorder_sdrg_stretched_nmr] sdrg_gap_vs_4spin_ed vs 4-spin dense ED: 9.4e-03 / 0.015</title></path>
 <path d="M 702.3 572.1 Q 548.1 495.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>disorder → analytic
@@ -180,13 +180,13 @@
 <circle cx="298.8" cy="616.1" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>abinitio → abinitio
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 715.1 434.0 Q 539.1 465.8 705.5 400.1" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
-[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 7.5e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.0e-14 / 1.0e-11
-[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 8.9e-14 / 1.0e-11</title></path>
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <path d="M 715.1 434.0 Q 535.5 493.0 677.1 618.3" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
-[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 7.5e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.0e-14 / 1.0e-11
-[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 8.9e-14 / 1.0e-11</title></path>
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <circle cx="536.8" cy="702.3" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
 <path d="M 534.3 714.2 Q 497.7 538.5 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → analytic
@@ -211,26 +211,26 @@
 <path d="M 718.0 451.3 Q 535.9 495.2 677.1 618.3" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>tpq → thermo_dynamics
 [tpq_and_zero_t_mps_dynamics] tpq_realtime_sqw_vs_exact_lehmann_z vs exact Lehmann S(q, w; T): 1.1 / 3.5</title></path>
 <circle cx="661.1" cy="621.5" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → mps_dynamics
-[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 4.4e-15 / 0.025</title></circle>
+[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 1.0e-14 / 0.025</title></circle>
 <path d="M 576.1 263.4 Q 516.8 473.5 666.5 632.3" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>camps → mps_dynamics
-[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 4.4e-15 / 0.025</title></path>
+[tpq_and_zero_t_mps_dynamics] zero_t_static_sq_ed_vs_mps vs T = 0 Lanczos ED (separate code path): 1.0e-14 / 0.025</title></path>
 <path d="M 666.5 632.3 Q 516.8 473.5 576.1 263.4" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → camps
 [tpq_and_zero_t_mps_dynamics] zero_t_first_moment_chebyshev_vs_tdvp2 vs 2-site Krylov TDVP real-time dynamical first moment &lt;omega&gt;_q: 0.029 / 0.077</title></path>
 <path d="M 666.5 632.3 Q 537.3 513.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → analytic
-[tpq_and_zero_t_mps_dynamics] zero_t_chebyshev_doubling_identity vs Chebyshev recurrence moment doubling mu_{2m} = 2 ||t_m||^2 - mu_0: 7.1e-14 / 0.025</title></path>
+[tpq_and_zero_t_mps_dynamics] zero_t_chebyshev_doubling_identity vs Chebyshev recurrence moment doubling mu_{2m} = 2 ||t_m||^2 - mu_0: 8.0e-14 / 0.025</title></path>
 <path d="M 654.9 645.6 Q 533.9 517.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>analytic_continuation → analytic
-[analytic_continuation_spectroscopy] nevanlinna_and_pade_exact_3pole_lehmann vs exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) &amp; Pick boundary: 4.2e-15 / 1.0e-08
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 7.6e-11 / 1.0e-09</title></path>
+[analytic_continuation_spectroscopy] nevanlinna_and_pade_exact_3pole_lehmann vs exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) &amp; Pick boundary: 2.4e-14 / 1.0e-08
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.3e-11 / 1.0e-09</title></path>
 <path d="M 446.9 717.4 Q 482.0 540.9 517.1 717.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → fluctuation_dynamic
 [analytic_continuation_spectroscopy] flex_weak_coupling_sigma_vs_direct_second_order vs direct band-sum 2nd-order perturbation U^2 (X0_direct * G): 1.4e-06 / 2.6e-06</title></path>
 <path d="M 446.9 717.4 Q 471.5 539.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → analytic
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 7.6e-11 / 1.0e-09</title></path>
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.3e-11 / 1.0e-09</title></path>
 <circle cx="638.6" cy="646.4" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>rixs_raman → rixs_raman
-[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 8.1e-14 / 1.0e-11</title></circle>
+[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.9e-13 / 1.0e-11</title></circle>
 <path d="M 525.7 248.1 Q 507.5 474.7 642.3 657.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev → rixs_raman
-[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 8.1e-14 / 1.0e-11</title></path>
+[rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.9e-13 / 1.0e-11</title></path>
 <path d="M 642.3 657.9 Q 530.1 521.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>rixs_raman → analytic
-[rixs_and_magnetic_raman] raman_isotropic_kitaev_xx_eq_xy_a1g_zero vs isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014)): 2.2e-16 / 1.0e-11
+[rixs_and_magnetic_raman] raman_isotropic_kitaev_xx_eq_xy_a1g_zero vs isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014)): 3.3e-16 / 1.0e-11
 [rixs_and_magnetic_raman] su2_q0_spin_conserving_rixs_vanishes vs SU(2): spin-conserving RIXS vanishes at q = 0: 0 / 1.0e-11</title></path>
 <circle cx="638.6" cy="646.4" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>rixs_raman → rixs_raman
 [rixs_and_magnetic_raman] kramers_heisenberg_vs_ucl_rixs vs ultra-short core-hole lifetime limit: 8.4e-03 / 0.018</title></circle>
@@ -253,7 +253,7 @@
 <circle cx="649.2" cy="328.5" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>tj_model → tj_model
 [tj_lattice_and_sw_limit] graded_dmrg_e0_vs_combinadic_ed vs combinadic (D_occ, D_spin) sector ED: 1.3e-05 / 2.5e-04
 [tj_lattice_and_sw_limit] graded_dmrg_interband_pairing_vs_ed vs combinadic (D_occ, D_spin) sector ED: 3.0e-05 / 7.5e-04
-[cpp_python_parity_and_thread_invariance] tj_bilayer_3site_cpp_vs_python_and_thread_0ulp vs pure-Python combinadic ED, FSA-DMRG, and C++20 1-vs-4 thread 0-ULP: 4.4e-14 / 6.4e-07</title></circle>
+[cpp_python_parity_and_thread_invariance] tj_bilayer_3site_cpp_vs_python_and_thread_0ulp vs pure-Python combinadic ED, FSA-DMRG, and C++20 1-vs-4 thread 0-ULP: 3.5e-14 / 6.4e-07</title></circle>
 <path d="M 660.8 324.9 Q 535.6 421.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>tj_model → analytic
 [tj_lattice_and_sw_limit] sw_3site_energy_order vs Schrieffer-Wolff: with 3-site terms the energy error is O(t^3/U^2): 0.011 / 0.064
 [tj_lattice_and_sw_limit] sw_3site_pair_binding_order vs Schrieffer-Wolff: 2-hole pair-binding Delta_pair error is O(t^3/U^2) with 3-site terms: 0.015 / 0.14</title></path>
@@ -275,11 +275,11 @@
 <path d="M 719.6 468.8 Q 553.3 464.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>purification → analytic
 [purification_2d_rcm_and_tj] canonical_tj_density_conservation vs exact canonical particle number &lt;n&gt; = N_e / N: 3.3e-16 / 1.0e-09</title></path>
 <path d="M 364.3 688.8 Q 473.8 536.9 534.3 714.2" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_pairing
-[superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 3.6e-16 / 1.0e-11</title></path>
+[superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 1.4e-16 / 1.0e-11</title></path>
 <path d="M 364.3 688.8 Q 456.5 535.6 396.0 703.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_nmr
-[superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 3.6e-16 / 1.0e-11</title></path>
+[superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 1.4e-16 / 1.0e-11</title></path>
 <circle cx="374.1" cy="681.7" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → superconducting_nambu
-[superconducting_nambu] nambu_cpp_vs_python_bilayer_spm vs pure-Python Nambu-Gor&#x27;kov susceptibility: 9.2e-16 / 1.0e-11</title></circle>
+[superconducting_nambu] nambu_cpp_vs_python_bilayer_spm vs pure-Python Nambu-Gor&#x27;kov susceptibility: 1.1e-15 / 1.0e-11</title></circle>
 <path d="M 364.3 688.8 Q 446.7 530.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>superconducting_nambu → analytic
 [superconducting_nambu] nonlinear_eliashberg_universal_bcs_ratio vs weak-coupling BCS 2 Delta_0 / k_B T_c = 2 pi / e^gamma: 0.021 / 0.04
 [superconducting_nambu] raman_constant_vertex_backflow_screening vs particle-number conservation: constant Raman vertex screens identically to zero: 2.2e-16 / 1.0e-11</title></path>
@@ -292,7 +292,7 @@
 [dynamic_fluctuations_flex_and_nmr] filon_vs_direct_band_sum_nonperiodic vs exact band-pair Matsubara Lindhard sum (method=&#x27;direct&#x27;): 1.4e-15 / 7.9e-09
 [cpp_python_parity_and_thread_invariance] filon_cpp_vs_python_and_thread_0ulp vs pure-Python Filon, direct band sum, and C++20 1-vs-4 thread 0-ULP: 2.1e-14 / 4.1e-10</title></circle>
 <path d="M 482.0 720.0 Q 482.0 540.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_eliashberg → analytic
-[dynamic_fluctuations_flex_and_nmr] eliashberg_static_vertex_log_identity vs lambda_dyn(Gamma_0, Z=1) = lambda_static * sum_{n&lt;N} 2/(2n+1): 1.1e-14 / 2.0e-09</title></path>
+[dynamic_fluctuations_flex_and_nmr] eliashberg_static_vertex_log_identity vs lambda_dyn(Gamma_0, Z=1) = lambda_static * sum_{n&lt;N} 2/(2n+1): 1.4e-14 / 2.0e-09</title></path>
 <path d="M 482.0 720.0 Q 468.8 563.0 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>fluctuation_eliashberg → literature
 [dynamic_fluctuations_flex_and_nmr] eliashberg_allen_dynes_1975_einstein vs Allen &amp; Dynes, PRB 12, 905 (1975): strong-coupling Einstein T_c = 0.1827 Omega_E sqrt(lambda): 5.4e-07 / 5.0e-03</title></path>
 <path d="M 464.4 719.4 Q 484.2 541.1 517.1 717.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>fluctuation_instability → fluctuation_dynamic
@@ -308,32 +308,32 @@
 <path d="M 396.0 703.9 Q 486.0 535.6 599.7 688.8" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_nmr → resonance
 [dynamic_fluctuations_flex_and_nmr] fluctuation_nmr_vs_moriya_form_factor vs moriya_t1_form_factor_rate q-space sum: 1.6e-09 / 6.7e-04</title></path>
 <path d="M 568.0 703.9 Q 507.8 535.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>impurity → analytic
-[dynamic_fluctuations_flex_and_nmr] impurity_siam_u0_vs_free_fermion vs exact 6-site quadratic Slater determinant E0 and Wick &lt;S_f^2&gt;: 3.6e-11 / 6.8e-10</title></path>
+[dynamic_fluctuations_flex_and_nmr] impurity_siam_u0_vs_free_fermion vs exact 6-site quadratic Slater determinant E0 and Wick &lt;S_f^2&gt;: 5.0e-11 / 6.8e-10</title></path>
 <path d="M 568.0 703.9 Q 517.7 493.6 682.0 353.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>impurity → lattice_graph
-[dynamic_fluctuations_flex_and_nmr] impurity_siam_interacting_vs_fermion_graph_ed vs FermionGraphModel canonical sector ED: 1.5e-14 / 5.2e-08</title></path>
+[dynamic_fluctuations_flex_and_nmr] impurity_siam_interacting_vs_fermion_graph_ed vs FermionGraphModel canonical sector ED: 6.2e-15 / 5.2e-08</title></path>
 <path d="M 356.7 279.6 Q 457.6 430.9 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>cce → inline
 [defect_spin_decoherence_and_odmr] cce2_two_spin_vs_exact_8d_coupled_echo vs exact 8D coupled qubit+2-spin density-matrix Hahn echo: 1.0e-12 / 1.0e-09</title></path>
 <path d="M 342.1 289.5 Q 440.0 411.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>p1_bath → analytic
 [defect_spin_decoherence_and_odmr] p1_bath_quartile_vs_kittel_abrahams vs Kittel-Abrahams dilute dipolar Lorentzian HWHM: 5.1e-05 / 8.1e-04</title></path>
 <path d="M 282.0 353.0 Q 422.0 430.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>open_system → analytic
-[defect_spin_decoherence_and_odmr] open_system_dark_lindblad_vs_gibbs vs exact thermal Boltzmann populations exp(-E_n / k_B T) / Z: 6.7e-10 / 1.0e-07
+[defect_spin_decoherence_and_odmr] open_system_dark_lindblad_vs_gibbs vs exact thermal Boltzmann populations exp(-E_n / k_B T) / Z: 7.9e-10 / 1.0e-07
 [defect_spin_decoherence_and_odmr] open_system_rate_engine_vs_closed_form_ji vs closed-form 4x4 Jamison-Imbusch steady-state rate solution: 2.8e-17 / 1.4e-10</title></path>
 <path d="M 292.1 338.6 Q 425.0 425.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>pulsed_odmr → analytic
 [defect_spin_decoherence_and_odmr] pulsed_odmr_detuned_rabi_formula vs exact detuned Rabi formula (Omega/Omega_eff)^2 sin^2(pi Omega_eff t): 1.1e-13 / 1.0e-08</title></path>
 <path d="M 303.2 324.9 Q 474.4 488.2 599.7 688.8" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>odmr_uncertainty → resonance
-[defect_spin_decoherence_and_odmr] odmr_uncertainty_jacobian_vs_cw_fd vs central finite difference of ODMRProbe.cw_spectrum: 5.4e-12 / 1.5e-06</title></path>
+[defect_spin_decoherence_and_odmr] odmr_uncertainty_jacobian_vs_cw_fd vs central finite difference of ODMRProbe.cw_spectrum: 5.7e-12 / 1.5e-06</title></path>
 <path d="M 315.3 312.2 Q 445.2 440.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>nv_stress → inline
-[defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 4.5e-13 / 2.9e-03</title></path>
+[defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 1.4e-12 / 2.9e-03</title></path>
 <path d="M 328.3 300.3 Q 449.1 437.1 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>spin_stress → inline
-[defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 4.5e-13 / 2.9e-03</title></path>
+[defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 1.4e-12 / 2.9e-03</title></path>
 <path d="M 372.0 270.9 Q 449.0 405.5 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>ruby_pair → analytic
-[defect_spin_decoherence_and_odmr] ruby_pair_lande_interval_rule vs isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]: 5.7e-14 / 1.0e-08</title></path>
+[defect_spin_decoherence_and_odmr] ruby_pair_lande_interval_rule vs isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]: 7.1e-14 / 1.0e-08</title></path>
 <path d="M 248.9 434.0 Q 398.9 477.2 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>defect_candidates → literature
 [defect_electrostatics_neutrality_and_kmc] fnv_cubic_makov_payne_1995_madelung vs Makov &amp; Payne, PRB 51, 4014 (1995): simple-cubic Madelung alpha_SC = 2.837297479: 6.1e-11 / 3.6e-06</title></path>
 <path d="M 258.5 400.1 Q 415.0 444.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>charge_neutrality → analytic
 [defect_electrostatics_neutrality_and_kmc] charge_neutrality_compensated_donor_analytic vs compensated single-donor mass-action E_F: 2.1e-10 / 3.9e-06</title></path>
 <path d="M 253.1 416.9 Q 413.3 449.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>charge_environment → analytic
-[defect_electrostatics_neutrality_and_kmc] charge_environment_nv_stark_and_coulomb vs NV^- Stark splitting 2 d_perp |E_perp| &amp; Coulomb&#x27;s law: 6.7e-15 / 1.0e-08</title></path>
+[defect_electrostatics_neutrality_and_kmc] charge_environment_nv_stark_and_coulomb vs NV^- Stark splitting 2 d_perp |E_perp| &amp; Coulomb&#x27;s law: 2.7e-14 / 1.0e-08</title></path>
 <path d="M 246.0 451.3 Q 411.2 459.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>defect_screening → analytic
 [defect_electrostatics_neutrality_and_kmc] defect_screening_c3v_vs_td_selection_rules vs C3v E1/SOC Wigner-Eckart rules vs Td exclusion: 0 / 1.0e-12</title></path>
 <path d="M 265.2 383.9 Q 417.0 439.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>substitutional_lattice → analytic
@@ -352,8 +352,11 @@
 [dfpt_tensors_elasticity_and_distributions] cluster_expansion_sanchez_holdout_and_detailed_balance vs Sanchez-Ducastelle-Gratias (1984) orthonormality, held-out ECI recovery &amp; Markov detailed balance: 6.9e-11 / 1.0e-07</title></path>
 <path d="M 247.3 521.4 Q 424.8 503.4 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>cluster_expansion → inline
 [dfpt_tensors_elasticity_and_distributions] cluster_expansion_swap_mc_vs_exact_enumeration vs direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference: 0.45 / 3.5</title></path>
-<path d="M 245.0 504.0 Q 410.9 475.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>melt_growth → analytic
-[dfpt_tensors_elasticity_and_distributions] melt_growth_calphad_scheil_and_markov_analytic vs Gibbs-Duhem identity, Schroeder-van Laar liquidus, Scheil power law &amp; 1D Ising transfer matrix: 1.5e-04 / 5.0e-03</title></path>
+<path d="M 245.0 504.0 Q 410.9 475.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.8" opacity="0.75"><title>melt_growth → analytic
+[dfpt_tensors_elasticity_and_distributions] melt_growth_rk_chemical_potential_vs_finite_difference vs Subregular Redlich-Kister partial molar chemical potential mu_m = d(N*G)/dn_m: 3.8e-10 / 1.0e-08
+[dfpt_tensors_elasticity_and_distributions] melt_growth_schroeder_van_laar_seltz_and_evaporation vs Schroeder-van Laar liquidus, Seltz ideal solid-solution lens &amp; evaporative mass balance: 2.5e-11 / 1.0e-05
+[dfpt_tensors_elasticity_and_distributions] melt_growth_rk4_scheil_power_law_and_strong_attraction vs Adaptive RK4 Scheil power law &amp; strong-attraction (omega=-0.80 eV) sublattice equilibrium: 9.0e-05 / 5.0e-04
+[dfpt_tensors_elasticity_and_distributions] melt_growth_asymmetric_markov_stationary_and_renewal_domain vs Asymmetric 3-block transfer-matrix stationary distribution &amp; Renewal-Reward domain length: 1.8e-15 / 1.0e-11</title></path>
 <path d="M 261.7 572.1 Q 415.9 495.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>distribution_average → analytic
 [dfpt_tensors_elasticity_and_distributions] distribution_average_vs_closed_form_gaussian_sphere vs closed-form Gaussian x uniform x sphere integral: 4.9e-13 / 3.0e-05</title></path>
 <path d="M 297.5 632.3 Q 426.7 513.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>cef_superposition → analytic
@@ -365,23 +368,23 @@
 <path d="M 309.1 645.6 Q 443.3 540.7 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>multiplet_lattice → inline
 [dfpt_tensors_elasticity_and_distributions] multiplet_lattice_vs_dense_kronecker_ed vs 16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum: 9.0e-13 / 1.0e-10</title></path>
 <path d="M 607.3 279.6 Q 519.6 408.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>boson → analytic
-[boson_jkgamma_resonance_and_frames] boson_tonks_girardeau_ed_dmrg_vs_jw vs exact Jordan-Wigner free-fermion sum -2t sum cos(pi m/(L+1)): 8.9e-16 / 4.8e-05</title></path>
+[boson_jkgamma_resonance_and_frames] boson_tonks_girardeau_ed_dmrg_vs_jw vs exact Jordan-Wigner free-fermion sum -2t sum cos(pi m/(L+1)): 3.6e-15 / 4.8e-05</title></path>
 <path d="M 607.3 279.6 Q 508.4 484.4 568.0 703.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>boson → impurity
 [boson_jkgamma_resonance_and_frames] boson_hardcore_xxz_vs_spin_ed_and_bethe vs SpinHalfXXZChain exact sector ED &amp; Bethe-ansatz K_LL: 2.8e-12 / 4.1e-10</title></path>
 <path d="M 559.7 257.0 Q 505.3 401.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>jkgamma → analytic
-[boson_jkgamma_resonance_and_frames] jkgamma_4sublattice_klein_duality vs 4-sublattice Klein duality (J, K) &lt;-&gt; (-J, K + 2J): 6.7e-16 / 1.5e-11</title></path>
+[boson_jkgamma_resonance_and_frames] jkgamma_4sublattice_klein_duality vs 4-sublattice Klein duality (J, K) &lt;-&gt; (-J, K + 2J): 0 / 1.5e-11</title></path>
 <path d="M 559.7 257.0 Q 519.6 443.6 705.5 400.1" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>jkgamma → ftlm
-[boson_jkgamma_resonance_and_frames] jkgamma_camps_and_ed_vs_ftlm_full_ed vs FTLM exact_full T-&gt;0 diagonalization: 3.2e-14 / 1.6e-04</title></path>
+[boson_jkgamma_resonance_and_frames] jkgamma_camps_and_ed_vs_ftlm_full_ed vs FTLM exact_full T-&gt;0 diagonalization: 1.8e-14 / 1.6e-04</title></path>
 <path d="M 508.3 245.5 Q 503.1 420.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>statevector → inline
-[boson_jkgamma_resonance_and_frames] statevector_floquet_vs_gate_evolution vs dense Floquet operator matrix U_F |psi&gt;: 2.8e-16 / 1.0e-12</title></path>
+[boson_jkgamma_resonance_and_frames] statevector_floquet_vs_gate_evolution vs dense Floquet operator matrix U_F |psi&gt;: 3.3e-16 / 1.0e-12</title></path>
 <path d="M 508.3 245.5 Q 489.9 397.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>statevector → analytic
-[boson_jkgamma_resonance_and_frames] statevector_palindromic_time_reversal vs palindromic circuit transpose symmetry U_F^T = U_F: 1.7e-16 / 1.0e-12</title></path>
+[boson_jkgamma_resonance_and_frames] statevector_palindromic_time_reversal vs palindromic circuit transpose symmetry U_F^T = U_F: 3.3e-16 / 1.0e-12</title></path>
 <path d="M 691.0 368.1 Q 533.1 451.6 682.0 353.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>lattice_graph_components → lattice_graph
-[boson_jkgamma_resonance_and_frames] lattice_graph_components_vs_full_sector_ed vs full 5-orbital FermionGraphModel sector ED: 4.9e-15 / 2.8e-09</title></path>
+[boson_jkgamma_resonance_and_frames] lattice_graph_components_vs_full_sector_ed vs full 5-orbital FermionGraphModel sector ED: 4.4e-15 / 2.8e-09</title></path>
 <path d="M 599.7 688.8 Q 517.3 530.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>resonance → analytic
 [boson_jkgamma_resonance_and_frames] resonance_la139_pure_nqr_and_al27_abragam vs 139La pure NQR m*nu_Q ladder &amp; 27Al Abragam 2nd-order central shift: 1.8e-04 / 5.0e-04</title></path>
 <path d="M 421.1 251.9 Q 463.7 399.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>frames → analytic
-[boson_jkgamma_resonance_and_frames] frames_composite_spectrum_invariance vs exact unitary spectrum invariance of CompositeFrame(Clifford): 2.0e-15 / 1.0e-11</title></path>
+[boson_jkgamma_resonance_and_frames] frames_composite_spectrum_invariance vs exact unitary spectrum invariance of CompositeFrame(Clifford): 1.6e-15 / 1.0e-11</title></path>
 <path d="M 455.7 245.5 Q 479.8 422.7 490.8 244.2" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>frame_benchmark → lab
 [boson_jkgamma_resonance_and_frames] frame_benchmark_mps_vs_ed_reference vs exact Kondo-lattice ED reference: 4.3e-08 / 2.3e-04</title></path>
 <path d="M 438.3 248.1 Q 468.9 398.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>versor → analytic
@@ -456,7 +459,7 @@
 <g class="vm-node"><title>elasticity: 1 strong, 0 weak checks; reference for 0</title><circle cx="255.6" cy="555.5" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="236.6" y="561.7" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(342.0 236.6 561.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">elasticity</text></g>
 <g class="vm-node"><title>phase_stability: 1 strong, 0 weak checks; reference for 0</title><circle cx="250.8" cy="538.6" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="231.4" y="543.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(346.2 231.4 543.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">phase_stability</text></g>
 <g class="vm-node"><title>cluster_expansion: 2 strong, 0 weak checks; reference for 0</title><circle cx="247.3" cy="521.4" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="227.6" y="524.7" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(350.5 227.6 524.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">cluster_expansion</text></g>
-<g class="vm-node"><title>melt_growth: 1 strong, 0 weak checks; reference for 0</title><circle cx="245.0" cy="504.0" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="225.1" y="505.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(354.7 225.1 505.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">melt_growth</text></g>
+<g class="vm-node"><title>melt_growth: 4 strong, 0 weak checks; reference for 0</title><circle cx="245.0" cy="504.0" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="225.1" y="505.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(354.7 225.1 505.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">melt_growth</text></g>
 <g class="vm-node"><title>fitting: 2 strong, 0 weak checks; reference for 0</title><circle cx="244.0" cy="486.4" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="224.0" y="486.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(358.9 224.0 486.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fitting</text></g>
 <g class="vm-node"><title>defect_screening: 1 strong, 0 weak checks; reference for 0</title><circle cx="246.0" cy="451.3" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="226.2" y="448.7" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(367.4 226.2 448.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">defect_screening</text></g>
 <g class="vm-node"><title>defect_candidates: 1 strong, 0 weak checks; reference for 0</title><circle cx="248.9" cy="434.0" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="229.3" y="429.9" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(371.6 229.3 429.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">defect_candidates</text></g>
@@ -477,11 +480,11 @@
 <g class="vm-node"><title>versor: 1 strong, 0 weak checks; reference for 0</title><circle cx="438.3" cy="248.1" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="434.6" y="228.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(439.4 434.6 228.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">versor</text></g>
 <g class="vm-node"><title>frame_benchmark: 1 strong, 0 weak checks; reference for 0</title><circle cx="455.7" cy="245.5" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="453.5" y="225.6" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(443.6 453.5 225.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frame_benchmark</text></g>
 <text x="975" y="52" font-size="20" font-weight="700" fill="#0f172a">Equipoise の検証マップ</text>
-<text x="975" y="76" font-size="12.5" fill="#475569">29 スイート・179 チェック · 78</text>
+<text x="975" y="76" font-size="12.5" fill="#475569">29 スイート・182 チェック · 78</text>
 <text x="975" y="93" font-size="12.5" fill="#475569">モジュール中 78 が強いチェックで検証</text>
 <text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">参照の種類</text>
 <line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
-<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (57)</text>
+<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (60)</text>
 <line x1="975" y1="168" x2="1009" y2="168" stroke="#ea580c" stroke-width="3"/>
 <text x="1017" y="172" font-size="12.5" fill="#1e293b">独立実装：厳密計算 (77)</text>
 <line x1="975" y1="188" x2="1009" y2="188" stroke="#2563eb" stroke-width="3"/>
@@ -513,5 +516,5 @@
 <text x="1017" y="516" font-size="12.5" fill="#1e293b">参照としてのみ使用 (0)</text>
 <circle cx="992" cy="533" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="538" font-size="12.5" fill="#1e293b">相互検証スイートなし（単体テストのみ） (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.9.2-31-g5951419-dirty · 2026-12-16T17:02:55Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-dirty · 2026-12-23T13:01:28Z</text>
 </svg>
