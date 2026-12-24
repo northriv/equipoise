@@ -263,6 +263,10 @@ class PrecursorPathwayAssessment:
     forms_target_at_first_interface: bool
     final_step_driving_force_meV_per_atom: float
     has_kinetic_trap_risk: bool
+    target_is_on_hull: bool = True
+    target_energy_above_hull_meV_per_atom: float = 0.0
+    is_thermodynamically_uphill: bool = False
+    warnings: Tuple[str, ...] = ()
 
 
 def rank_precursor_reaction_pathways(
@@ -301,7 +305,16 @@ def rank_precursor_reaction_pathways(
     else:
         rep_full = compute_convex_hull_stability(entries)
     tgt_pt = rep_full.point_by_name(target_phase)
-    inv_depth_mev = float(tgt_pt.inverse_hull_distance_meV_per_atom) if tgt_pt.inverse_hull_distance_meV_per_atom is not None else float(tgt_pt.energy_above_hull_meV_per_atom)
+    target_on_hull = bool(tgt_pt.is_stable)
+    # `compute_grand_potential_hull_stability` normalizes by total `atoms_per_fu`, while
+    # `g_tgt_at`/`g_prec_at` here are normalized per conserved (closed) atom `n_tgt`.
+    atom_norm_scale = float(tgt_ent.atoms_per_fu) / float(n_tgt)
+    e_above_mev = float(tgt_pt.energy_above_hull_meV_per_atom) * atom_norm_scale
+    inv_depth_mev = (
+        float(tgt_pt.inverse_hull_distance_meV_per_atom) * atom_norm_scale
+        if (target_on_hull and tgt_pt.inverse_hull_distance_meV_per_atom is not None)
+        else e_above_mev
+    )
 
     cl_els = sorted(tgt_cl.keys())
     assessments: List[PrecursorPathwayAssessment] = []
@@ -350,8 +363,28 @@ def rank_precursor_reaction_pathways(
             first_dg = dg_total_mev
             forms_tgt = target_phase in precs
 
-        final_dg = dg_total_mev if forms_tgt else inv_depth_mev
-        trap = bool((not forms_tgt) and first_dg < -float(trap_threshold_meV_per_atom) and abs(final_dg) < float(trap_threshold_meV_per_atom))
+        is_uphill = bool(dg_total_mev >= -1.0e-6 or not target_on_hull)
+        final_dg = dg_total_mev if (forms_tgt and target_on_hull) else inv_depth_mev
+        # Kinetic trap or thermodynamic block:
+        #   - target is metastable/uphill (e_above_hull > 0) or overall reaction is uphill (dg_total >= 0), OR
+        #   - intermediate interface does not form target and final-step drive is weaker than -trap_threshold
+        trap = bool(is_uphill or ((not forms_tgt) and final_dg > -float(trap_threshold_meV_per_atom)))
+        pw_warnings: List[str] = []
+        if dg_total_mev >= -1.0e-6:
+            pw_warnings.append(
+                f"Overall synthesis of {target_phase!r} from {precs} is thermodynamically uphill "
+                f"(+{dg_total_mev:.1f} meV/atom)."
+            )
+        if not target_on_hull:
+            pw_warnings.append(
+                f"Target phase {target_phase!r} is metastable above the convex hull by "
+                f"+{e_above_mev:.1f} meV/atom; competing hull intermediates trap equilibrium synthesis."
+            )
+        elif (not forms_tgt) and final_dg > -float(trap_threshold_meV_per_atom):
+            pw_warnings.append(
+                f"Intermediate kinetic trap risk: {best_pair} forms {first_prods} ({first_dg:.1f} meV/atom), "
+                f"leaving weak final-step drive ({final_dg:.1f} meV/atom)."
+            )
 
         assessments.append(
             PrecursorPathwayAssessment(
@@ -364,6 +397,10 @@ def rank_precursor_reaction_pathways(
                 forms_target_at_first_interface=forms_tgt,
                 final_step_driving_force_meV_per_atom=float(final_dg),
                 has_kinetic_trap_risk=trap,
+                target_is_on_hull=target_on_hull,
+                target_energy_above_hull_meV_per_atom=e_above_mev,
+                is_thermodynamically_uphill=is_uphill,
+                warnings=tuple(pw_warnings),
             )
         )
 
@@ -504,7 +541,16 @@ def simulate_calcination_conversion_schedule(
     if any(ts[k + 1] < ts[k] for k in range(len(ts) - 1)):
         raise ValueError("times_hours must be monotonically non-decreasing.")
 
-    regrind_set = set(int(idx) for idx in regrind_step_indices)
+    regrind_set: set[int] = set()
+    for idx in regrind_step_indices:
+        if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
+            raise ValueError(f"regrind_step_indices must contain integer step indices; got {idx!r}.")
+        idx_i = int(idx)
+        if idx_i < 1 or idx_i >= len(ts):
+            raise ValueError(
+                f"regrind_step_indices entry {idx_i} out of valid range [1, {len(ts) - 1}]."
+            )
+        regrind_set.add(idx_i)
     # 8-point Gauss-Legendre nodes/weights on [0, 1]
     gl_x, gl_w = np.polynomial.legendre.leggauss(8)
     u_nodes = 0.5 * (gl_x + 1.0)

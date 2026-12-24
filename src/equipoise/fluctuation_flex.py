@@ -733,6 +733,7 @@ def run_flex(
     history: List[Dict[str, float]] = []
     total_it = 0
     converged = True
+    final_frac = 1.0
     a_s = a_c = 0.0
     done_frac = 0.0
     mix = float(mixing)
@@ -801,15 +802,18 @@ def run_flex(
             continue
         if status == "diverged":
             converged = False
+            final_frac = float(done_frac) if done_frac > 0.0 else float(frac)
             break
         sigma, g_w, mu = sig_try, g_try, mu_try
         converged = False
+        final_frac = float(frac)
         break
-    # quantities consistent with the final G
+    # quantities consistent with the final G (evaluate Stoner factors at the interaction strength of G)
     g_tau = _g_tau(state, g_w, mu)
     chi_tau, x0 = dressed_bubble(state, g_tau)
     stat = 0.5 * (x0[0] + np.conj(np.swapaxes(x0[0], -1, -2)))
-    a_s, a_c = _stoner_factors_on_mesh(stat, kernel, nk_tup)
+    kern_final = kernel if final_frac == 1.0 else kernel.scaled(final_frac)
+    a_s, a_c = _stoner_factors_on_mesh(stat, kern_final, nk_tup)
     _n, occ = _density(state, g_w, mu)
     return FlexResult(
         state=state, kernel=kernel, mu=float(mu), mu_noninteracting=float(mu0), sigma=sigma, green=g_w, x0=x0, alpha_spin=a_s, alpha_charge=a_c,

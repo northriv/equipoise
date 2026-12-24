@@ -461,6 +461,8 @@ def run_flex_hartree_fock(
             have_g = False
         w_eff = _with_onsite(wtb, hf)
         res = noninteracting_reference(w_eff, kernel, kT=kT, density=density, **ref_kw)
+        if not converged:
+            res = replace(res, converged=False)
         if history:
             history[-1]["alpha_spin"] = float(res.alpha_spin)
             history[-1]["alpha_charge"] = float(res.alpha_charge)

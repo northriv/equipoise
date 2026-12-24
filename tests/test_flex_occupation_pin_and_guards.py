@@ -230,6 +230,31 @@ class TestGuards(unittest.TestCase):
         with self.assertRaises(fp.FluctuationPairingRefusal):  # the old absolute-style threshold is still available
             fp.fermi_surface(ns, nk_fs=8, real_gauge_tol=1.0e-12)
 
+    def test_target_irrep_not_found_distinct_from_unconverged_and_stoner(self) -> None:
+        """FX-1 / flexfix-4: a converged search for a nonexistent target_irrep must never report not_converged or stoner."""
+        r = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)]
+        wtb = eq.WannierTightBinding(
+            num_wann=1, r_vectors=np.array(r, dtype=np.int64), ndegen=np.ones(4, dtype=np.int64),
+            h_r_meV=-1.0 * np.ones((4, 1, 1), dtype=np.complex128), orbital_site_indices=[0], orbital_labels=["s"],
+        )
+        res = eq.find_pairing_instability_temperature(
+            wtb,
+            fp.hubbard_kernel([0], 2.5),
+            kT_min=0.10,
+            kT_max=0.20,
+            density=0.8,
+            solver="flex",
+            nk=6,
+            nk_fs=6,
+            target_irrep="NonexistentIrrep",
+            gap_n_eig=2,
+            n_coarse_steps=2,
+            use_cpp=False,
+        )
+        self.assertTrue(all(pt.converged for pt in res.points))
+        self.assertEqual(res.status, "target_irrep_not_found")
+        self.assertIsNone(res.stoner_boundary_bracket_kT)
+
 
 if __name__ == "__main__":
     unittest.main()

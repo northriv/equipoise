@@ -1043,6 +1043,7 @@ from .solid_state_synthesis import (
     spherical_diffusion_g_of_alpha,
 )
 from .post_growth_annealing import (
+    BUILTIN_SOLID_GETTERS,
     BrouwerDefectSpec,
     BrouwerPointResult,
     FickianAnnealingResult,
@@ -1061,6 +1062,7 @@ from .container_compatibility import (
     audit_container_compatibility,
     audit_sealed_ampoule_pressure_safety,
     evaluate_lame_cylinder_stresses_MPa,
+    evaluate_pt_volatile_oxide_pressure_bar,
     rank_containers_for_synthesis,
 )
 from .powder_xrd import (
@@ -1069,10 +1071,13 @@ from .powder_xrd import (
     PhaseUnmixingResult,
     PowderXRDPattern,
     WAVELENGTH_CO_KA1_A,
+    WAVELENGTH_CO_KA2_A,
     WAVELENGTH_CU_KA1_A,
     WAVELENGTH_CU_KA2_A,
     WAVELENGTH_MO_KA1_A,
+    WAVELENGTH_MO_KA2_A,
     XRDReflection,
+    anomalous_scattering_factor_fp_fpp,
     atomic_scattering_factor_f0,
     refine_lattice_parameters_from_peaks,
     simulate_hendricks_teller_stacking_diffraction,
@@ -1081,6 +1086,7 @@ from .powder_xrd import (
 )
 from .pourbaix_leaching import (
     BUILTIN_AQUEOUS_IONS,
+    EXTENDED_AQUEOUS_IONS,
     H2O_LIQUID_GIBBS_298_EV,
     PourbaixPointReport,
     PourbaixSpeciesSpec,
@@ -1100,7 +1106,7 @@ from .ttt_kinetics import (
     heterogeneous_wetting_factor,
 )
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "__version__",
@@ -1963,6 +1969,7 @@ __all__ = [
     "rank_precursor_reaction_pathways",
     "simulate_calcination_conversion_schedule",
     "spherical_diffusion_g_of_alpha",
+    "BUILTIN_SOLID_GETTERS",
     "BrouwerDefectSpec",
     "BrouwerPointResult",
     "FickianAnnealingResult",
@@ -1979,22 +1986,27 @@ __all__ = [
     "audit_container_compatibility",
     "audit_sealed_ampoule_pressure_safety",
     "evaluate_lame_cylinder_stresses_MPa",
+    "evaluate_pt_volatile_oxide_pressure_bar",
     "rank_containers_for_synthesis",
     "HendricksTellerDiffractionResult",
     "LatticeRefinementResult",
     "PhaseUnmixingResult",
     "PowderXRDPattern",
     "WAVELENGTH_CO_KA1_A",
+    "WAVELENGTH_CO_KA2_A",
     "WAVELENGTH_CU_KA1_A",
     "WAVELENGTH_CU_KA2_A",
     "WAVELENGTH_MO_KA1_A",
+    "WAVELENGTH_MO_KA2_A",
     "XRDReflection",
+    "anomalous_scattering_factor_fp_fpp",
     "atomic_scattering_factor_f0",
     "refine_lattice_parameters_from_peaks",
     "simulate_hendricks_teller_stacking_diffraction",
     "simulate_powder_xrd",
     "unmix_multiphase_xrd_weights",
     "BUILTIN_AQUEOUS_IONS",
+    "EXTENDED_AQUEOUS_IONS",
     "H2O_LIQUID_GIBBS_298_EV",
     "PourbaixPointReport",
     "PourbaixSpeciesSpec",

@@ -506,14 +506,50 @@ def find_pairing_instability_temperature(
                 el_out.get("classification", []),
                 el_out.get("eigenvalues", []),
             )
+            if target_irrep is not None and lam_val is None:
+                n_eig_retry = max(int(gap_n_eig) * 3, 12)
+                if n_eig_retry > int(gap_n_eig):
+                    try:
+                        el_retry = run_linearized_eliashberg(
+                            ns_cur,
+                            kernel,
+                            n_matsubara=nf_cur,
+                            nk_fs=nk_fs,
+                            channel=ch,
+                            include_z=include_z,
+                            n_eig=n_eig_retry,
+                            method="lanczos",
+                            dynamic_method=dynamic_method,
+                            classify=True,
+                            initial_gap=None,
+                            initial_gap_kT=None,
+                            warm_start_noise=warm_start_noise,
+                            max_chunk_bytes=max_chunk_bytes,
+                            solve_comparison_variants=False,
+                            use_cpp=use_cpp,
+                            filon_tol=filon_tol,
+                        )
+                        sol_e = el_retry["solution"]
+                        lam_val, irrep_lbl, spm_flag = _pick_eigenvalue_and_label(
+                            el_retry.get("classification", []),
+                            el_retry.get("eigenvalues", []),
+                        )
+                    except FluctuationPairingRefusal:
+                        pass
             warm_bank.append((math.log(kt_val), kt_val, None, sol_e))
+            refusal_irrep = ""
+            if target_irrep is not None and lam_val is None:
+                refusal_irrep = "target_irrep_not_found"
+                warnings_list.append(
+                    f"Target irrep {target_irrep!r} was not found among computed even-frequency gap modes at kT={kt_val:.4g}."
+                )
             pt_ok = PairingInstabilityPoint(
                 kT=kt_val,
                 temperature_K=_kt_to_kelvin(kt_val, energy_unit),
                 n_freq=nf_cur,
                 omega_cutoff=om_actual,
                 stable=True,
-                refusal_reason="",
+                refusal_reason=refusal_irrep,
                 alpha_spin=float(el_out["alpha_spin"]),
                 alpha_charge=float(el_out["alpha_charge"]),
                 alpha_spin_bare=float(el_out["alpha_spin"]),
@@ -620,11 +656,6 @@ def find_pairing_instability_temperature(
                 state_iters = int(hf_res.iterations)
                 state_warm = bool(hf_res.warm_started)
 
-            if fr.alpha_spin >= 1.0 or fr.alpha_charge >= 1.0:
-                raise FluctuationPairingRefusal(
-                    "Dressed FLEX state reached Stoner boundary.",
-                    {"reason": "stoner_unstable", "alpha_spin": fr.alpha_spin, "alpha_charge": fr.alpha_charge},
-                )
             if not state_conv:
                 warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}.")
                 pt_nc = PairingInstabilityPoint(
@@ -650,6 +681,11 @@ def find_pairing_instability_temperature(
                 )
                 eval_cache[kt_val] = pt_nc
                 return pt_nc
+            if fr.alpha_spin >= 1.0 or fr.alpha_charge >= 1.0:
+                raise FluctuationPairingRefusal(
+                    "Dressed FLEX state reached Stoner boundary.",
+                    {"reason": "stoner_unstable", "alpha_spin": fr.alpha_spin, "alpha_charge": fr.alpha_charge},
+                )
             ns_2d = (
                 normal_state(wtb_for_fs, nk=nk_2d, kT=kt_val, density=density, shift_fermi=shift_fermi)
                 if len(nk_tup) == 2
@@ -707,10 +743,44 @@ def find_pairing_instability_temperature(
             dyn_entry.get("eigenvalues", []),
             lead_fs_even=dyn_entry.get("leading_fermi_surface_even"),
         )
+        if target_irrep is not None and lam_val is None:
+            n_eig_retry = max(int(gap_n_eig) * 3, 12)
+            if n_eig_retry > int(gap_n_eig):
+                try:
+                    g_retry = run_flex_gap(
+                        fr,
+                        ns=ns_2d,
+                        channel=ch,
+                        vertices=("dynamic",),
+                        n_eig=n_eig_retry,
+                        max_iter=gap_max_iter,
+                        tol=gap_tol,
+                        nk_fs=nk_fs,
+                        seed=int(seed) + eval_counter + 1009,
+                        initial_gap=None,
+                        initial_gap_kT=None,
+                        warm_start_noise=warm_start_noise,
+                        use_cpp=use_cpp,
+                    )
+                    dyn_retry = g_retry["solutions"]["dynamic"]
+                    gsol = dyn_retry["solution"]
+                    lam_val, irrep_lbl, spm_flag = _pick_eigenvalue_and_label(
+                        dyn_retry.get("classification", []),
+                        dyn_retry.get("eigenvalues", []),
+                        lead_fs_even=dyn_retry.get("leading_fermi_surface_even"),
+                    )
+                except FluctuationPairingRefusal:
+                    pass
         if state_conv:
             warm_bank.append((math.log(kt_val), kt_val, hf_res if hf_res is not None else fr, gsol if gsol.converged else prev_gap))
         if not state_conv:
             warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}.")
+        refusal_irrep = ""
+        if target_irrep is not None and lam_val is None:
+            refusal_irrep = "target_irrep_not_found"
+            warnings_list.append(
+                f"Target irrep {target_irrep!r} was not found among computed even-frequency gap modes at kT={kt_val:.4g}."
+            )
 
         pt_ok = PairingInstabilityPoint(
             kT=kt_val,
@@ -718,7 +788,7 @@ def find_pairing_instability_temperature(
             n_freq=nf_cur,
             omega_cutoff=om_actual,
             stable=True,
-            refusal_reason="",
+            refusal_reason=refusal_irrep,
             alpha_spin=float(fr.alpha_spin),
             alpha_charge=float(fr.alpha_charge),
             alpha_spin_bare=float(fr.alpha_spin_bare),
@@ -731,6 +801,7 @@ def find_pairing_instability_temperature(
             warm_started_gap=bool(gsol.warm_started),
             n_stream_chunks=1,
             elapsed_s=time.perf_counter() - t_pt,
+            converged=bool(state_conv),
         )
         eval_cache[kt_val] = pt_ok
         return pt_ok
@@ -782,11 +853,20 @@ def find_pairing_instability_temperature(
             tc_claim_refused=True,
         )
 
+    _STONER_REASONS = ("stoner_unstable", "flex_stoner_unstable", "negative_mass_renormalization")
+
+    def _failure_status(reason: str) -> str:
+        if reason == "target_irrep_not_found":
+            return "target_irrep_not_found"
+        if reason == "normal_state_not_converged":
+            return "normal_state_not_converged"
+        return "stoner_instability_first"
+
     # Stage 1: Geometric downward coarse scan from kT_max -> kT_min (stops immediately upon bracketing!)
     coarse_kts = np.geomspace(kt_hi_bound, kt_lo_bound, max(2, int(n_coarse_steps)))
     pt_hi = _eval_point(float(coarse_kts[0]))
     if not pt_hi.stable or pt_hi.leading_eigenvalue is None:
-        fail_status = "normal_state_not_converged" if pt_hi.refusal_reason == "normal_state_not_converged" else "stoner_instability_first"
+        fail_status = _failure_status(pt_hi.refusal_reason)
         return _finalize(
             fail_status,
             stoner_bracket=(pt_hi.kT, pt_hi.kT) if fail_status == "stoner_instability_first" else None,
@@ -813,16 +893,22 @@ def find_pairing_instability_temperature(
     for kt_c in coarse_kts[1:]:
         pt_c = _eval_point(float(kt_c))
         if not pt_c.stable or pt_c.leading_eigenvalue is None:
-            # Probe between `(pt_c.kT [unstable], bracket_hi_pt.kT [stable, lam < targ])` in ln(kT)
-            # so a valid `lambda >= targ` crossing just above the Stoner pole is not missed!
+            # Probe between `(pt_c.kT, bracket_hi_pt.kT [stable, lam < targ])` in ln(kT)
+            # so a valid `lambda >= targ` crossing just above the boundary is not missed,
+            # while tracking genuine Stoner points separately from unconverged/missing-irrep points.
             u_un = math.log(pt_c.kT)
             u_st = math.log(bracket_hi_pt.kT)
+            last_stoner_u: float | None = u_un if pt_c.refusal_reason in _STONER_REASONS else None
+            last_fail_reason = pt_c.refusal_reason
             found_paramag_crossing = False
             for _ in range(max(0, int(stoner_probe_steps))):
                 u_mid = 0.5 * (u_un + u_st)
                 pt_m = _eval_point(math.exp(u_mid))
                 if not pt_m.stable or pt_m.leading_eigenvalue is None:
                     u_un = u_mid
+                    if pt_m.refusal_reason in _STONER_REASONS:
+                        last_stoner_u = u_mid
+                    last_fail_reason = pt_m.refusal_reason
                 else:
                     if pt_m.leading_eigenvalue >= targ:
                         bracket_lo_pt = pt_m
@@ -832,11 +918,12 @@ def find_pairing_instability_temperature(
                     u_st = u_mid
             if found_paramag_crossing:
                 break
-            hit_stoner = pt_c.refusal_reason in ("stoner_unstable", "flex_stoner_unstable")
-            return _finalize(
-                "stoner_instability_first" if hit_stoner else "normal_state_not_converged",
-                stoner_bracket=(math.exp(u_un), math.exp(u_st)) if hit_stoner else None,
-            )
+            if last_stoner_u is not None:
+                return _finalize(
+                    "stoner_instability_first",
+                    stoner_bracket=(math.exp(last_stoner_u), math.exp(u_st)),
+                )
+            return _finalize(_failure_status(last_fail_reason), stoner_bracket=None)
 
         if pt_c.leading_eigenvalue >= targ:
             bracket_lo_pt = pt_c
@@ -894,12 +981,24 @@ def find_pairing_instability_temperature(
         pt_try = _eval_point(math.exp(u_try))
 
         if not pt_try.stable or pt_try.leading_eigenvalue is None:
-            # Unexpected Stoner non-monotonicity inside bracket: retreat toward upper side
-            u_lo = u_try
-            pt_lo = PairingInstabilityPoint(
-                **{**pt_try.__dict__, "leading_eigenvalue": targ + max(abs(f_lo), 1.0e-3)}
-            )
-            continue
+            # Never overwrite a verified converged bracket endpoint with an unconverged/unstable
+            # trial or a fabricated eigenvalue; probe interior points toward u_up instead.
+            recovered = False
+            u_alt = u_try
+            for _ in range(3):
+                u_alt = 0.5 * (u_alt + u_up)
+                pt_alt = _eval_point(math.exp(u_alt))
+                if pt_alt.stable and pt_alt.leading_eigenvalue is not None:
+                    u_try = u_alt
+                    pt_try = pt_alt
+                    recovered = True
+                    break
+            if not recovered:
+                warnings_list.append(
+                    f"Stage 2 refinement at kT={math.exp(u_try):.4g} failed ({pt_try.refusal_reason or 'unstable'}); "
+                    f"returning verified converged bracket [{pt_lo.kT:.4g}, {pt_up.kT:.4g}]."
+                )
+                break
 
         f_try = float(pt_try.leading_eigenvalue) - targ
         if abs(f_try) <= float(lambda_abs_tol):
@@ -1286,20 +1385,21 @@ def run_flex_temperature_sweep(
         state_warm = bool(fr.warm_started) if hf_res is None else bool(hf_res.warm_started)
         tot_flex_it += state_iters
         occ_tot = tuple(float(2.0 * x) for x in fr.orbital_occupations_per_spin)
-        stable_pt = bool(fr.alpha_spin < 1.0 and fr.alpha_charge < 1.0)
-        if state_conv and fr.alpha_spin < 0.98 and fr.alpha_charge < 0.98:
-            prev_state = hf_res if hf_res is not None else fr
-
         lam_val: float | None = None
         irrep_lbl: str | None = None
         spm_flag: bool | None = None
         g_conv = False
         g_iters = 0
         g_warm = False
-        pt_refusal = "" if stable_pt else "stoner_unstable"
-        if stable_pt and not state_conv:
+        if not state_conv:
+            stable_pt = False
             pt_refusal = "normal_state_not_converged"
             warnings_list.append(f"FLEX normal state did not reach tol={flex_tol} at kT={kt_val:.4g}; gap solve skipped.")
+        else:
+            stable_pt = bool(fr.alpha_spin < 1.0 and fr.alpha_charge < 1.0)
+            pt_refusal = "" if stable_pt else "stoner_unstable"
+            if stable_pt and fr.alpha_spin < 0.98 and fr.alpha_charge < 0.98:
+                prev_state = hf_res if hf_res is not None else fr
 
         if solve_gap and stable_pt and state_conv:
             wtb_fs = wtb if hf_res is None else hf_res.wtb_effective

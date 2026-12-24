@@ -331,6 +331,66 @@ X             0.0000000000        0.5000000000        0.0000000000
         self.assertAlmostEqual(rep_exo.marginal_enthalpy_eV_per_substituent, -0.25, places=8)
         self.assertGreater(rep_exo.max_solubility_per_host_fu[600.0], 0.99 * m_sites)
 
+    def test_audit_regressions_unstable_host_polymorph_bm3_refp_and_landau(self) -> None:
+        # 1. Unstable host in dilute substitution solubility: supercell size invariance (PS-2)
+        e_a, e_b, e_c = -1.0, -2.0, -3.0
+        # Host AB is +0.20 eV/fu above A + B; substituting B->C into AB_meta costs (0.35 - 0.20) = +0.15 eV per C
+        entries_uh = [
+            eq.PhaseThermodynamicEntry("A", {"A": 1}, e_a),
+            eq.PhaseThermodynamicEntry("B", {"B": 1}, e_b),
+            eq.PhaseThermodynamicEntry("C", {"C": 1}, e_c),
+            eq.PhaseThermodynamicEntry("AB_meta", {"A": 1, "B": 1}, e_a + e_b + 0.20),
+        ]
+        sub1 = eq.PhaseThermodynamicEntry("AC_1", {"A": 1, "C": 1}, e_a + e_c + 0.35)
+        sub4 = eq.PhaseThermodynamicEntry("A4B3C", {"A": 4, "B": 3, "C": 1}, 3 * (e_a + e_b + 0.20) + (e_a + e_c + 0.35))
+        r1 = eq.estimate_dilute_substitution_solubility(
+            entries_uh, "AB_meta", sub1, site_multiplicity_per_host_fu=1.0, temperatures_K=[900.0]
+        )
+        r4 = eq.estimate_dilute_substitution_solubility(
+            entries_uh, "AB_meta", sub4, site_multiplicity_per_host_fu=1.0, temperatures_K=[900.0],
+            substitutions_per_entry=1.0, host_formula_units_per_entry=4.0,
+        )
+        self.assertAlmostEqual(r1.marginal_enthalpy_eV_per_substituent, 0.15, places=9)
+        self.assertAlmostEqual(r4.marginal_enthalpy_eV_per_substituent, 0.15, places=9)
+
+        # 2. Same-composition polymorph transition in scan_convex_hull_pressure (PS-4)
+        # dE = 0.20 eV, dV = -4.0 A^3 => Pc = 0.20 / (4.0 * EV_PER_GPA_ANGSTROM3)
+        pc_exact = 0.20 / (4.0 * eq.EV_PER_GPA_ANGSTROM3)
+        poly = [
+            eq.PhaseThermodynamicEntry("M_lp", {"M": 1}, -5.0, volume_angstrom3_per_fu=22.0),
+            eq.PhaseThermodynamicEntry("M_hp", {"M": 1}, -4.8, volume_angstrom3_per_fu=18.0),
+        ]
+        scan = eq.scan_convex_hull_pressure(poly, [0.0, 4.0, 12.0, 16.0])
+        self.assertEqual(len(scan.transitions), 2)
+        for tr in scan.transitions:
+            self.assertAlmostEqual(tr.transition_pressure_GPa, pc_exact, places=6)
+
+        # 3. Nonzero reference_pressure_GPa BM3 inversion (PS-5)
+        v0, b0, bp, e0 = 25.0, 110.0, 4.2, -12.0
+        v10 = eq.solve_birch_murnaghan_volume(10.0, v0, b0, bp)
+        e10, _ = eq.birch_murnaghan_energy_and_pressure(v10, e0, v0, b0, bp)
+        ent_ref10 = eq.PhaseThermodynamicEntry(
+            "X", {"X": 1}, energy_eV_per_fu=e10, volume_angstrom3_per_fu=v10,
+            bulk_modulus_GPa=b0, bulk_modulus_prime=bp, reference_pressure_GPa=10.0,
+        )
+        self.assertAlmostEqual(float(ent_ref10.volume_at_pressure_angstrom3_per_fu(0.0) or 0.0), v0, places=6)
+        self.assertAlmostEqual(ent_ref10.enthalpy_eV_per_fu(0.0), e0, places=6)
+
+        # 4. Landau soft-mode pressure fit: bidirectional A(P) sign change (+ -> - at P=30) & no crossing -> None (PS-6)
+        probes_hi = {
+            p_v: {q_v: 0.5 * (0.2 * (30.0 - p_v)) * (q_v ** 2) + 0.25 * 4.0 * (q_v ** 4) for q_v in (0.0, 0.2, 0.4)}
+            for p_v in (20.0, 35.0, 45.0)
+        }
+        fit_hi = eq.fit_landau_soft_mode_pressure(probes_hi)
+        self.assertIsNotNone(fit_hi.critical_pressure_GPa)
+        self.assertAlmostEqual(float(fit_hi.critical_pressure_GPa or 0.0), 30.0, places=6)
+        probes_const = {
+            p_v: {q_v: 0.5 * 1.0 * (q_v ** 2) + 0.25 * 4.0 * (q_v ** 4) for q_v in (0.0, 0.2, 0.4)}
+            for p_v in (0.0, 5.0, 10.0)
+        }
+        fit_none = eq.fit_landau_soft_mode_pressure(probes_const)
+        self.assertIsNone(fit_none.critical_pressure_GPa)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

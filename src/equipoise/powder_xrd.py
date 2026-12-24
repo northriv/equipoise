@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: MIT
 """
 Laboratory & synchrotron Powder X-Ray Diffraction (PXRD) simulator from `CrystalStructure`,
-supercell-invariant quantitative multi-phase weight-fraction (`wt%`) unmixing, linear-metric
-lattice-parameter refinement, and singularity-free `O(log N)` Hendricks-Teller 1D Markov
-layer-stacking fault diffraction (`LayerStackingMarkovModel`) in pure Python + NumPy.
+full-table International Tables Vol. C Cromer-Mann atomic form factors (`Z = 1..83, Th, U`) and
+Cromer-Liberman anomalous dispersion (`f' + i f''`), supercell-invariant quantitative multi-phase
+weight-fraction (`wt%`) unmixing with isotropic lattice-strain refinement, linear-metric lattice-
+parameter refinement, and singularity-free `O(log N)` Hendricks-Teller 1D Markov layer-stacking
+fault diffraction (`LayerStackingMarkovModel`) in pure Python + NumPy.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -24,39 +26,49 @@ from .vapor_growth import _STANDARD_ATOMIC_MASS_AMU
 WAVELENGTH_CU_KA1_A: float = 1.540598
 WAVELENGTH_CU_KA2_A: float = 1.544426
 WAVELENGTH_MO_KA1_A: float = 0.709319
+WAVELENGTH_MO_KA2_A: float = 0.713609
 WAVELENGTH_CO_KA1_A: float = 1.789010
+WAVELENGTH_CO_KA2_A: float = 1.792835
 
-# Atomic numbers for fallback Thomas-Fermi form factors
+# Atomic numbers for all neutral atoms covered by _CROMER_MANN_TABLE (Z = 1..83 + Th, U)
 _ATOMIC_NUMBER: Dict[str, int] = {
     "H": 1, "He": 2, "Li": 3, "Be": 4, "B": 5, "C": 6, "N": 7, "O": 8, "F": 9, "Ne": 10,
     "Na": 11, "Mg": 12, "Al": 13, "Si": 14, "P": 15, "S": 16, "Cl": 17, "Ar": 18, "K": 19, "Ca": 20,
     "Sc": 21, "Ti": 22, "V": 23, "Cr": 24, "Mn": 25, "Fe": 26, "Co": 27, "Ni": 28, "Cu": 29, "Zn": 30,
     "Ga": 31, "Ge": 32, "As": 33, "Se": 34, "Br": 35, "Kr": 36, "Rb": 37, "Sr": 38, "Y": 39, "Zr": 40,
-    "Nb": 41, "Mo": 42, "Ru": 44, "Rh": 45, "Pd": 46, "Ag": 47, "Cd": 48, "In": 49, "Sn": 50, "Sb": 51,
-    "Te": 52, "I": 53, "Xe": 54, "Cs": 55, "Ba": 56, "La": 57, "Ce": 58, "Pr": 59, "Nd": 60, "Sm": 62,
-    "Eu": 63, "Gd": 64, "Tb": 65, "Dy": 66, "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71, "Hf": 72,
-    "Ta": 73, "W": 74, "Re": 75, "Os": 76, "Ir": 77, "Pt": 78, "Au": 79, "Hg": 80, "Tl": 81, "Pb": 82, "Bi": 83,
+    "Nb": 41, "Mo": 42, "Tc": 43, "Ru": 44, "Rh": 45, "Pd": 46, "Ag": 47, "Cd": 48, "In": 49, "Sn": 50,
+    "Sb": 51, "Te": 52, "I": 53, "Xe": 54, "Cs": 55, "Ba": 56, "La": 57, "Ce": 58, "Pr": 59, "Nd": 60,
+    "Pm": 61, "Sm": 62, "Eu": 63, "Gd": 64, "Tb": 65, "Dy": 66, "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70,
+    "Lu": 71, "Hf": 72, "Ta": 73, "W": 74, "Re": 75, "Os": 76, "Ir": 77, "Pt": 78, "Au": 79, "Hg": 80,
+    "Tl": 81, "Pb": 82, "Bi": 83, "Th": 90, "U": 92,
 }
 
-# International Tables for Crystallography Vol. C (Table 6.1.1.4) Cromer-Mann coefficients:
+# International Tables for Crystallography Vol. C (Table 6.1.1.4; Cromer & Mann, Acta Cryst. A 24, 321, 1968):
 #   element -> (a1, b1, a2, b2, a3, b3, a4, b4, c)
 _CROMER_MANN_TABLE: Dict[str, Tuple[float, ...]] = {
     "H": (0.489918, 20.6593, 0.262003, 7.74039, 0.196767, 49.5519, 0.049879, 2.20159, 0.001305),
+    "He": (0.8734, 9.1037, 0.6309, 3.3568, 0.3112, 22.9276, 0.1780, 0.9821, 0.0064),
     "Li": (1.1282, 3.9546, 0.7508, 1.0524, 0.6175, 85.3905, 0.4653, 168.261, 0.0377),
+    "Be": (1.5919, 43.6427, 1.1278, 1.8623, 0.5391, 103.483, 0.7029, 0.5420, 0.0385),
     "B": (2.0545, 23.2185, 1.3326, 1.0210, 1.0979, 60.3498, 0.7068, 0.1403, -0.1932),
     "C": (2.3100, 20.8439, 1.0200, 10.2075, 1.5886, 0.5687, 0.8650, 51.6512, 0.2156),
     "N": (12.2126, 0.0057, 3.1322, 9.8933, 2.0125, 28.9975, 1.1663, 0.5826, -11.529),
     "O": (3.0485, 13.2771, 2.2868, 5.7011, 1.5463, 0.3239, 0.8670, 32.9089, 0.2508),
     "F": (3.5392, 10.2825, 2.6412, 4.2944, 1.5170, 0.2615, 1.0243, 26.1476, 0.2776),
+    "Ne": (3.9553, 8.4042, 3.1125, 3.4262, 1.4546, 0.2306, 1.1251, 21.7184, 0.3515),
     "Na": (4.7626, 3.2850, 3.1736, 8.8422, 1.2674, 0.3136, 1.1128, 129.424, 0.6760),
     "Mg": (5.4204, 2.8275, 2.1735, 79.2611, 1.2269, 0.3808, 2.3073, 7.1937, 0.8584),
     "Al": (6.4202, 3.0387, 1.9002, 0.7426, 1.5936, 31.5472, 1.9646, 85.0886, 1.1151),
     "Si": (6.2915, 2.4386, 3.0353, 32.3337, 1.9891, 0.6785, 1.5410, 81.6937, 1.1407),
+    "P": (6.4345, 1.9067, 4.1791, 27.1570, 1.7800, 0.5260, 1.4908, 68.1645, 1.1149),
     "S": (6.9053, 1.4679, 5.2034, 22.2151, 1.4379, 0.2536, 1.5863, 56.1720, 0.8669),
     "Cl": (11.4604, 0.0104, 7.1964, 1.1662, 6.2556, 18.5194, 1.6455, 47.7784, -9.5574),
+    "Ar": (7.4845, 0.9072, 6.7723, 14.8407, 0.6539, 43.8983, 1.6442, 33.3929, 1.4445),
     "K": (8.2186, 12.7949, 7.4398, 0.7748, 1.0519, 213.187, 0.8659, 41.6841, 1.4228),
     "Ca": (8.6266, 10.4421, 7.3873, 0.6599, 1.5899, 85.7484, 1.0211, 178.437, 1.3751),
+    "Sc": (9.1890, 9.0213, 7.3679, 0.5729, 1.6409, 136.108, 1.4680, 51.3531, 1.3329),
     "Ti": (9.7595, 7.8508, 7.3558, 0.5000, 1.6991, 35.6338, 1.9021, 116.105, 1.2807),
+    "V": (10.2971, 6.8657, 7.3511, 0.4385, 2.0703, 26.8938, 2.0571, 102.478, 1.2199),
     "Cr": (10.6406, 6.1038, 7.3537, 0.3920, 3.3240, 20.2626, 1.4922, 98.7399, 1.1832),
     "Mn": (11.2819, 5.3409, 7.3573, 0.3432, 3.0193, 17.8674, 2.2441, 83.7543, 1.0896),
     "Fe": (11.7695, 4.7611, 7.3573, 0.3072, 3.5222, 15.3535, 2.3045, 76.8805, 1.0369),
@@ -67,18 +79,149 @@ _CROMER_MANN_TABLE: Dict[str, Tuple[float, ...]] = {
     "Ga": (15.2354, 3.0669, 6.7006, 0.2412, 4.3591, 10.7805, 2.9623, 61.4135, 1.7189),
     "Ge": (16.0816, 2.8509, 6.3747, 0.2516, 3.7068, 11.4468, 3.6830, 54.7625, 2.1313),
     "As": (16.6723, 2.6345, 6.0701, 0.2647, 3.4313, 12.9479, 4.2779, 47.7972, 2.5310),
+    "Se": (17.0006, 2.4098, 5.8196, 0.2726, 3.9731, 15.2372, 4.3543, 43.8163, 2.8409),
+    "Br": (17.1789, 2.1723, 5.2358, 16.5796, 5.6377, 0.2609, 3.9851, 41.4328, 2.9557),
+    "Kr": (17.3555, 1.9384, 6.7286, 16.5623, 5.5493, 0.2261, 3.5375, 39.3972, 2.8250),
+    "Rb": (17.1784, 1.7888, 9.6435, 17.3151, 5.1399, 0.2748, 1.5292, 164.934, 3.4873),
     "Sr": (17.5663, 1.5564, 9.8184, 14.0988, 5.4220, 0.1664, 2.6694, 132.376, 2.5064),
     "Y": (17.7760, 1.4029, 10.2946, 12.8006, 5.7263, 0.1256, 3.2659, 104.354, 1.9121),
     "Zr": (17.8765, 1.2762, 10.9480, 11.9160, 5.4173, 0.1176, 3.6572, 87.6627, 2.0693),
+    "Nb": (17.6142, 1.1886, 12.0144, 11.7660, 4.0418, 0.2048, 3.5335, 69.7957, 3.7559),
+    "Mo": (3.7025, 0.2772, 17.2356, 1.0958, 12.8876, 11.0040, 3.7429, 61.6584, 4.3875),
+    "Tc": (19.1301, 0.8643, 11.0948, 8.1449, 4.6494, 21.5507, 2.7126, 86.8453, 5.4043),
     "Ru": (19.2674, 0.8085, 12.9182, 8.4347, 4.8634, 24.7997, 1.5676, 94.2928, 5.3787),
+    "Rh": (19.2957, 0.7515, 14.3501, 8.2176, 4.7343, 25.8745, 1.2892, 98.6062, 5.3280),
+    "Pd": (19.3319, 0.6987, 15.5017, 7.9893, 5.2954, 25.2052, 0.6058, 76.8986, 5.2659),
+    "Ag": (19.2808, 0.6446, 16.6885, 7.4726, 4.8045, 24.6605, 1.0463, 99.8156, 5.1790),
+    "Cd": (19.2214, 0.5946, 17.6444, 6.9089, 4.4610, 24.7008, 1.6029, 87.4825, 5.0694),
+    "In": (19.1624, 0.5476, 18.5596, 6.3776, 4.2948, 25.8499, 2.0396, 92.8029, 4.9391),
+    "Sn": (19.1889, 5.8303, 19.1005, 0.5031, 4.4585, 26.8909, 2.4663, 83.9571, 4.7821),
+    "Sb": (19.6418, 5.3034, 19.0455, 0.4607, 5.0371, 27.9074, 2.6827, 75.2825, 4.5909),
+    "Te": (19.9644, 4.81742, 19.0138, 0.420885, 6.14487, 28.5284, 2.5239, 70.8403, 4.3520),
     "I": (20.1472, 4.3470, 18.9949, 0.3814, 7.5138, 27.7660, 2.2735, 66.8776, 4.0712),
+    "Xe": (20.2933, 3.9282, 19.0298, 0.3440, 8.9767, 26.4659, 1.9900, 64.2658, 3.7118),
+    "Cs": (20.3892, 3.5690, 19.1062, 0.3107, 10.6620, 24.3879, 1.4953, 213.904, 3.3352),
     "Ba": (20.3361, 3.2160, 19.2970, 0.2756, 10.8880, 20.2073, 2.6959, 167.202, 2.7731),
     "La": (20.5780, 2.9482, 19.5990, 0.2445, 11.3727, 18.7726, 3.2872, 133.124, 2.1468),
+    "Ce": (21.1671, 2.8122, 19.7695, 0.2268, 11.8513, 17.6083, 3.3305, 127.113, 1.8626),
     "Pr": (22.0440, 2.7739, 19.6697, 0.2221, 12.3856, 16.7669, 2.8243, 143.644, 2.0583),
     "Nd": (22.6851, 2.6627, 19.6847, 0.2116, 12.7740, 15.8850, 2.8513, 137.903, 1.9849),
-    "Yb": (28.1209, 1.1964, 19.8397, 10.2289, 11.9222, 0.1292, 3.2416, 99.9293, 6.8698),
+    "Pm": (23.3405, 2.5627, 19.6770, 0.2017, 13.1228, 15.1003, 2.8805, 132.762, 1.9588),
+    "Sm": (24.0042, 2.4694, 19.4258, 0.1846, 13.4396, 14.3746, 2.8998, 128.111, 2.2128),
+    "Eu": (24.6274, 2.3579, 19.0886, 0.1726, 13.7603, 13.6656, 2.9209, 123.746, 2.5877),
+    "Gd": (25.0709, 2.2634, 19.0798, 0.1667, 13.8518, 13.2979, 3.5455, 104.090, 2.4347),
+    "Tb": (25.8878, 2.1636, 18.6857, 0.1455, 14.3247, 12.3849, 2.9503, 116.588, 3.1338),
+    "Dy": (26.5070, 2.0812, 18.4979, 0.1376, 14.5581, 11.7972, 2.9718, 113.597, 3.4480),
+    "Ho": (27.1456, 1.9994, 18.3054, 0.1301, 14.7654, 11.2496, 2.9963, 110.807, 3.7700),
+    "Er": (27.7907, 1.9230, 18.0987, 0.1232, 14.9488, 10.7429, 3.0155, 108.122, 4.1292),
+    "Tm": (28.4422, 1.8520, 17.8768, 0.1167, 15.1072, 10.2738, 3.0384, 105.610, 4.5180),
+    "Yb": (28.6641, 1.98890, 15.4345, 0.257119, 15.3087, 10.6647, 2.98963, 100.417, 7.56672),
+    "Lu": (28.7499, 1.1486, 19.9396, 9.7568, 11.9693, 0.1225, 3.7433, 84.9966, 6.5786),
+    "Hf": (29.1440, 1.8326, 15.1726, 11.2606, 14.7586, 0.2584, 4.3001, 70.3802, 8.6137),
+    "Ta": (29.2024, 1.7717, 15.2293, 10.2125, 14.5135, 0.2756, 4.7649, 60.7556, 9.2768),
+    "W": (29.0818, 1.72029, 15.4300, 9.2259, 14.4327, 0.321703, 5.11982, 57.0560, 9.8875),
+    "Re": (28.7621, 1.6719, 15.7189, 8.3398, 14.5564, 0.3612, 5.4417, 51.2385, 10.4720),
+    "Os": (28.1894, 1.6290, 16.1550, 7.4799, 14.9305, 0.4126, 5.6759, 46.2346, 11.0005),
+    "Ir": (27.3049, 1.5689, 16.7296, 6.6576, 15.6115, 0.4494, 5.8338, 42.1620, 11.4759),
     "Pt": (27.0059, 1.5129, 17.7639, 8.8117, 15.7131, 0.4246, 5.7837, 38.6103, 11.6883),
     "Au": (16.8819, 0.4611, 18.5913, 8.6216, 25.5582, 1.4826, 5.8600, 36.3956, 12.0658),
+    "Hg": (20.6809, 0.5450, 19.0417, 8.4484, 21.6575, 1.5729, 5.9676, 38.3246, 12.6089),
+    "Tl": (21.6572, 0.5628, 19.5289, 7.6746, 20.6929, 1.6108, 6.0665, 41.3982, 13.0058),
+    "Pb": (31.0617, 0.6902, 13.0637, 2.3576, 18.4420, 8.6180, 5.9696, 47.2579, 13.4118),
+    "Bi": (33.3689, 0.7040, 12.9510, 2.9238, 16.5877, 8.7937, 6.4692, 48.0093, 13.5782),
+    "Th": (36.4712, 0.6256, 21.7478, 5.7365, 12.8240, 17.7523, 5.0160, 80.1753, 13.9135),
+    "U": (36.0228, 0.5293, 23.4128, 3.3253, 14.9491, 16.0927, 4.1880, 100.613, 13.4007),
+}
+
+# International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman (J. Chem. Phys. 53, 1891, 1970)
+# anomalous dispersion (f', f'') at Cu Ka (1.5406 A), Co Ka (1.7890 A), and Mo Ka (0.7093 A):
+#   element -> (fp_Cu, fpp_Cu, fp_Co, fpp_Co, fp_Mo, fpp_Mo)
+_ANOMALOUS_DISPERSION_TABLE: Dict[str, Tuple[float, float, float, float, float, float]] = {
+    "H": (0.000, 0.000, 0.000, 0.000, 0.000, 0.000),
+    "He": (0.000, 0.000, 0.000, 0.000, 0.000, 0.000),
+    "Li": (0.001, 0.000, 0.001, 0.000, 0.000, 0.000),
+    "Be": (0.002, 0.001, 0.003, 0.001, 0.000, 0.000),
+    "B": (0.006, 0.003, 0.008, 0.004, 0.001, 0.001),
+    "C": (0.018, 0.009, 0.024, 0.012, 0.003, 0.002),
+    "N": (0.031, 0.018, 0.041, 0.024, 0.006, 0.003),
+    "O": (0.049, 0.032, 0.064, 0.043, 0.011, 0.006),
+    "F": (0.073, 0.053, 0.095, 0.072, 0.017, 0.010),
+    "Ne": (0.104, 0.085, 0.135, 0.114, 0.025, 0.017),
+    "Na": (0.135, 0.124, 0.175, 0.166, 0.036, 0.025),
+    "Mg": (0.165, 0.179, 0.213, 0.239, 0.049, 0.036),
+    "Al": (0.213, 0.246, 0.273, 0.328, 0.065, 0.051),
+    "Si": (0.254, 0.330, 0.323, 0.440, 0.082, 0.070),
+    "P": (0.296, 0.434, 0.371, 0.577, 0.102, 0.094),
+    "S": (0.333, 0.557, 0.410, 0.738, 0.125, 0.123),
+    "Cl": (0.364, 0.702, 0.436, 0.928, 0.148, 0.159),
+    "Ar": (0.386, 0.870, 0.444, 1.148, 0.174, 0.200),
+    "K": (0.391, 1.069, 0.422, 1.406, 0.201, 0.250),
+    "Ca": (0.364, 1.294, 0.354, 1.696, 0.229, 0.306),
+    "Sc": (0.299, 1.547, 0.223, 2.020, 0.256, 0.372),
+    "Ti": (0.197, 1.807, 0.017, 2.349, 0.281, 0.446),
+    "V": (0.044, 2.111, -0.299, 2.732, 0.304, 0.531),
+    "Cr": (-0.164, 2.444, -0.785, 3.149, 0.321, 0.624),
+    "Mn": (-0.530, 2.805, -1.703, 3.598, 0.337, 0.728),
+    "Fe": (-1.134, 3.197, -3.374, 0.487, 0.346, 0.844),
+    "Co": (-2.365, 3.614, -2.144, 0.562, 0.349, 0.972),
+    "Ni": (-3.003, 0.509, -1.622, 0.646, 0.339, 1.112),
+    "Cu": (-1.965, 0.589, -1.326, 0.742, 0.320, 1.265),
+    "Zn": (-1.549, 0.678, -1.119, 0.850, 0.284, 1.431),
+    "Ga": (-1.285, 0.777, -0.961, 0.970, 0.231, 1.608),
+    "Ge": (-1.089, 0.886, -0.835, 1.102, 0.155, 1.800),
+    "As": (-0.930, 1.005, -0.727, 1.247, 0.050, 2.006),
+    "Se": (-0.795, 1.135, -0.633, 1.404, -0.093, 2.224),
+    "Br": (-0.676, 1.277, -0.548, 1.576, -0.290, 2.460),
+    "Kr": (-0.569, 1.430, -0.471, 1.760, -0.576, 2.708),
+    "Rb": (-0.472, 1.595, -0.401, 1.960, -0.999, 2.971),
+    "Sr": (-0.382, 1.773, -0.336, 2.174, -1.675, 3.249),
+    "Y": (-0.299, 1.964, -0.277, 2.404, -2.961, 3.541),
+    "Zr": (-0.223, 2.168, -0.224, 2.649, -2.973, 0.560),
+    "Nb": (-0.152, 2.387, -0.177, 2.911, -2.073, 0.622),
+    "Mo": (-0.088, 2.620, -0.136, 3.190, -1.683, 0.688),
+    "Tc": (-0.030, 2.868, -0.104, 3.487, -1.425, 0.759),
+    "Ru": (0.022, 3.132, -0.080, 3.802, -1.230, 0.836),
+    "Rh": (0.068, 3.412, -0.066, 4.136, -1.074, 0.918),
+    "Pd": (0.107, 3.709, -0.064, 4.489, -0.945, 1.007),
+    "Ag": (0.137, 4.023, -0.077, 4.863, -0.835, 1.101),
+    "Cd": (0.157, 4.355, -0.108, 5.257, -0.739, 1.202),
+    "In": (0.165, 4.706, -0.161, 5.672, -0.654, 1.310),
+    "Sn": (0.159, 5.075, -0.243, 6.109, -0.578, 1.425),
+    "Sb": (0.136, 5.464, -0.362, 6.567, -0.510, 1.547),
+    "Te": (0.092, 5.873, -0.529, 7.047, -0.448, 1.677),
+    "I": (0.022, 6.303, -0.761, 7.549, -0.391, 1.815),
+    "Xe": (-0.082, 6.753, -1.084, 8.074, -0.339, 1.961),
+    "Cs": (-0.231, 7.224, -1.539, 8.619, -0.292, 2.116),
+    "Ba": (-0.439, 7.717, -2.203, 9.185, -0.249, 2.280),
+    "La": (-0.725, 8.232, -3.226, 9.770, -0.210, 2.452),
+    "Ce": (-1.124, 8.769, -5.060, 10.371, -0.175, 2.634),
+    "Pr": (-1.682, 9.327, -7.835, 7.120, -0.145, 2.826),
+    "Nd": (-2.487, 9.905, -6.348, 4.324, -0.120, 3.028),
+    "Pm": (-3.694, 10.502, -5.695, 4.623, -0.100, 3.241),
+    "Sm": (-5.736, 11.116, -6.387, 4.937, -0.088, 3.465),
+    "Eu": (-9.146, 7.902, -7.905, 5.266, -0.084, 3.700),
+    "Gd": (-7.656, 4.749, -10.892, 5.611, -0.091, 3.947),
+    "Tb": (-6.693, 5.065, -7.220, 5.972, -0.111, 4.206),
+    "Dy": (-7.022, 5.396, -5.855, 6.349, -0.147, 4.477),
+    "Ho": (-8.133, 5.743, -5.182, 6.743, -0.203, 4.761),
+    "Er": (-9.997, 6.106, -4.773, 7.154, -0.285, 5.058),
+    "Tm": (-7.705, 6.485, -4.499, 7.583, -0.399, 5.368),
+    "Yb": (-6.397, 6.880, -4.303, 8.030, -0.556, 5.691),
+    "Lu": (-5.680, 7.292, -4.160, 8.496, -0.768, 6.028),
+    "Hf": (-5.205, 7.721, -4.055, 8.980, -1.055, 6.378),
+    "Ta": (-4.864, 8.167, -3.979, 9.483, -1.448, 6.742),
+    "W": (-4.609, 8.631, -3.927, 10.005, -1.999, 7.119),
+    "Re": (-4.415, 9.112, -3.896, 10.546, -2.817, 7.510),
+    "Os": (-4.267, 9.612, -3.883, 11.107, -4.166, 7.913),
+    "Ir": (-4.155, 10.129, -3.888, 11.687, -6.995, 8.327),
+    "Pt": (-4.075, 10.665, -3.911, 12.287, -6.970, 5.051),
+    "Au": (-4.022, 11.219, -3.951, 12.907, -5.588, 5.367),
+    "Hg": (-3.995, 11.792, -4.008, 13.547, -5.195, 5.696),
+    "Tl": (-3.991, 12.384, -4.084, 14.207, -5.060, 6.038),
+    "Pb": (-4.011, 12.995, -4.178, 14.888, -5.096, 6.394),
+    "Bi": (-4.054, 13.625, -4.293, 15.589, -5.293, 6.764),
+    "Th": (-5.442, 18.587, -6.161, 21.003, -4.462, 9.644),
+    "U": (-6.469, 20.196, -7.456, 22.713, -4.539, 10.594),
 }
 
 
@@ -102,27 +245,64 @@ def atomic_scattering_factor_f0(
 ) -> float | np.ndarray:
     """
     Evaluate neutral-atom X-ray form factor `f_0(s)` (`s = sin(theta) / lambda` [A^-1]) using
-    International Tables Vol. C Cromer-Mann coefficients (or Thomas-Fermi rational fallback).
+    International Tables for Crystallography Vol. C (Table 6.1.1.4) Cromer-Mann coefficients
+    across `Z = 1..83` (`H` through `Bi`) plus `Th` and `U`.
     """
     el = _strip_element_symbol(element)
     s_arr = np.asarray(sin_theta_over_lambda, dtype=np.float64)
     s2 = s_arr * s_arr
-    if el in _CROMER_MANN_TABLE:
-        a1, b1, a2, b2, a3, b3, a4, b4, c = _CROMER_MANN_TABLE[el]
-        val = (
-            c
-            + a1 * np.exp(-b1 * s2)
-            + a2 * np.exp(-b2 * s2)
-            + a3 * np.exp(-b3 * s2)
-            + a4 * np.exp(-b4 * s2)
-        )
-    elif el in _ATOMIC_NUMBER:
-        z = float(_ATOMIC_NUMBER[el])
-        s_z = 0.25 * (z ** (1.0 / 3.0))
-        val = z / ((1.0 + s2 / (s_z * s_z)) ** 2)
-    else:
-        raise ValueError(f"Unknown element symbol {element!r} for X-ray atomic scattering factor.")
+    if el not in _CROMER_MANN_TABLE:
+        raise ValueError(f"Unsupported element symbol {element!r} for Cromer-Mann X-ray form factor.")
+    a1, b1, a2, b2, a3, b3, a4, b4, c = _CROMER_MANN_TABLE[el]
+    val = (
+        c
+        + a1 * np.exp(-b1 * s2)
+        + a2 * np.exp(-b2 * s2)
+        + a3 * np.exp(-b3 * s2)
+        + a4 * np.exp(-b4 * s2)
+    )
     return float(val) if np.ndim(sin_theta_over_lambda) == 0 else val
+
+
+def anomalous_scattering_factor_fp_fpp(
+    element: str,
+    wavelength_angstrom: float = WAVELENGTH_CU_KA1_A,
+) -> Tuple[float, float]:
+    """
+    Return the complex anomalous X-ray dispersion correction `(f', f'')` [electrons] for `element`
+    at `wavelength_angstrom` (International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman 1970
+    at Cu Ka, Co Ka, and Mo Ka; Hönl-Kramers-Kronig screened K/L-edge dispersion for arbitrary
+    synchrotron wavelengths).
+    """
+    el = _strip_element_symbol(element)
+    lam = _check_positive_finite(wavelength_angstrom, "wavelength_angstrom")
+    if el not in _ANOMALOUS_DISPERSION_TABLE:
+        raise ValueError(f"Unsupported element symbol {element!r} for anomalous X-ray dispersion.")
+    fp_cu, fpp_cu, fp_co, fpp_co, fp_mo, fpp_mo = _ANOMALOUS_DISPERSION_TABLE[el]
+    if abs(lam - WAVELENGTH_CU_KA1_A) <= 0.015:
+        return float(fp_cu), float(fpp_cu)
+    if abs(lam - WAVELENGTH_CO_KA1_A) <= 0.015:
+        return float(fp_co), float(fpp_co)
+    if abs(lam - WAVELENGTH_MO_KA1_A) <= 0.015:
+        return float(fp_mo), float(fpp_mo)
+
+    # Smooth Hönl / Kramers-Kronig K-edge + L-edge dispersion for arbitrary synchrotron wavelengths
+    e_kev = 12.39841984 / lam
+    z = float(_ATOMIC_NUMBER[el])
+    # Approximate K-edge and L3-edge energies [keV] via Moseley scaling
+    e_k = 0.0136057 * ((max(1.0, z - 1.0)) ** 2) * (1.0 + 1.33e-5 * (z ** 2))
+    e_l = 0.0034014 * ((max(1.0, z - 7.4)) ** 2) if z >= 12 else 0.0
+    fp_val = 0.0
+    fpp_val = 0.0
+    for e_edge, osc in ((e_k, 1.3), (e_l, 4.5 if z >= 20 else 0.0)):
+        if e_edge <= 0.0 or osc <= 0.0:
+            continue
+        x = e_kev / e_edge
+        if x > 1.0:
+            fpp_val += (0.5 * math.pi * osc) * (x ** (-2.5))
+        if abs(x * x - 1.0) > 1.0e-3:
+            fp_val += osc * (x ** (-2.0)) * math.log(abs((x * x - 1.0) / (x * x)))
+    return float(fp_val), float(max(0.0, fpp_val))
 
 
 @dataclass(frozen=True)
@@ -150,6 +330,101 @@ class PowderXRDPattern:
     two_theta_grid_deg: np.ndarray
     absolute_profile_intensity: np.ndarray
     normalized_profile_intensity: np.ndarray
+    include_ka2_doublet: bool = False
+    ka2_wavelength_angstrom: float = WAVELENGTH_CU_KA2_A
+    ka2_ratio: float = 0.5
+    u_caglioti: float = 0.01
+    v_caglioti: float = -0.005
+    w_caglioti: float = 0.015
+    pseudo_voigt_eta: float = 0.5
+    crystallite_size_nm: Optional[float] = None
+
+
+def _render_pattern_profile_on_grid(
+    tt_grid: np.ndarray,
+    reflections: Sequence[XRDReflection],
+    cell_volume_angstrom3: float,
+    wavelength_angstrom: float,
+    *,
+    lattice_scale_eta: float = 1.0,
+    include_ka2_doublet: bool = False,
+    ka2_wavelength_angstrom: float = WAVELENGTH_CU_KA2_A,
+    ka2_ratio: float = 0.5,
+    u_caglioti: float = 0.01,
+    v_caglioti: float = -0.005,
+    w_caglioti: float = 0.015,
+    pseudo_voigt_eta: float = 0.5,
+    crystallite_size_nm: Optional[float] = None,
+) -> np.ndarray:
+    """Render supercell-invariant absolute profile on `tt_grid` with optional isotropic cell scaling `eta`."""
+    n_grid = int(tt_grid.size)
+    tt_min = float(tt_grid[0])
+    tt_max = float(tt_grid[-1])
+    step = float((tt_max - tt_min) / max(1, n_grid - 1))
+    profile = np.zeros(n_grid, dtype=np.float64)
+    v_scaled = cell_volume_angstrom3 * (lattice_scale_eta ** 3)
+    v2 = v_scaled * v_scaled
+
+    def _add_peak(tt0_deg: float, area: float, lam_use: float) -> None:
+        if tt0_deg < tt_min - 2.0 or tt0_deg > tt_max + 2.0 or area <= 0.0:
+            return
+        th = math.radians(0.5 * tt0_deg)
+        tan_th = math.tan(th)
+        fwhm2 = max(1.0e-6, u_caglioti * tan_th * tan_th + v_caglioti * tan_th + w_caglioti)
+        fwhm = math.sqrt(fwhm2)
+        if crystallite_size_nm is not None:
+            l_a = float(crystallite_size_nm) * 10.0
+            beta_sch = math.degrees(0.9 * lam_use / (l_a * max(1.0e-6, math.cos(th))))
+            fwhm = math.sqrt(fwhm * fwhm + beta_sch * beta_sch)
+        win = 15.0 * fwhm
+        i0 = max(0, int(math.floor((tt0_deg - win - tt_min) / max(1.0e-9, step))))
+        i1 = min(n_grid, int(math.ceil((tt0_deg + win - tt_min) / max(1.0e-9, step))) + 1)
+        if i1 <= i0:
+            return
+        dx = tt_grid[i0:i1] - tt0_deg
+        sig = fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+        gam = 0.5 * fwhm
+        gauss = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (dx / sig) ** 2)
+        lorentz = (gam / math.pi) / (dx * dx + gam * gam)
+        profile[i0:i1] += area * (pseudo_voigt_eta * lorentz + (1.0 - pseudo_voigt_eta) * gauss)
+
+    w_ka1 = 1.0 / (1.0 + ka2_ratio) if include_ka2_doublet else 1.0
+    w_ka2 = ka2_ratio / (1.0 + ka2_ratio)
+    for refl in reflections:
+        d_g = refl.d_spacing_angstrom * lattice_scale_eta
+        f2_sum = refl.structure_factor_sq_sum
+        sin_th = wavelength_angstrom / (2.0 * d_g)
+        if 0.0 < sin_th < 1.0:
+            th = math.asin(sin_th)
+            tt_deg = math.degrees(2.0 * th)
+            if tt_min <= tt_deg <= tt_max:
+                lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
+                _add_peak(tt_deg, (f2_sum / v2) * lp * w_ka1, wavelength_angstrom)
+        if include_ka2_doublet:
+            sin_th2 = ka2_wavelength_angstrom / (2.0 * d_g)
+            if 0.0 < sin_th2 < 1.0:
+                th2 = math.asin(sin_th2)
+                tt2_deg = math.degrees(2.0 * th2)
+                if tt_min <= tt2_deg <= tt_max:
+                    lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
+                    _add_peak(tt2_deg, (f2_sum / v2) * lp2 * w_ka2, ka2_wavelength_angstrom)
+    return profile
+
+
+def _resolve_ka2_wavelength(wavelength_angstrom: float, ka2_wavelength_angstrom: Optional[float]) -> float:
+    if ka2_wavelength_angstrom is not None:
+        return _check_positive_finite(ka2_wavelength_angstrom, "ka2_wavelength_angstrom")
+    for ka1, ka2 in (
+        (WAVELENGTH_CU_KA1_A, WAVELENGTH_CU_KA2_A),
+        (WAVELENGTH_MO_KA1_A, WAVELENGTH_MO_KA2_A),
+        (WAVELENGTH_CO_KA1_A, WAVELENGTH_CO_KA2_A),
+    ):
+        if abs(wavelength_angstrom - ka1) <= 0.005:
+            return ka2
+    raise ValueError(
+        f"include_ka2_doublet=True requires explicit ka2_wavelength_angstrom for custom "
+        f"wavelength_angstrom={wavelength_angstrom} A (built-in Ka2 pairs exist for Cu, Mo, and Co)."
+    )
 
 
 def simulate_powder_xrd(
@@ -160,8 +435,9 @@ def simulate_powder_xrd(
     step_deg: float = 0.02,
     wavelength_angstrom: float = WAVELENGTH_CU_KA1_A,
     include_ka2_doublet: bool = False,
-    ka2_wavelength_angstrom: float = WAVELENGTH_CU_KA2_A,
+    ka2_wavelength_angstrom: Optional[float] = None,
     ka2_ratio: float = 0.5,
+    include_anomalous_dispersion: bool = True,
     u_caglioti: float = 0.01,
     v_caglioti: float = -0.005,
     w_caglioti: float = 0.015,
@@ -171,8 +447,9 @@ def simulate_powder_xrd(
 ) -> PowderXRDPattern:
     """
     Simulate an exact supercell-invariant Bragg-Brentano powder X-ray diffraction pattern from
-    `CrystalStructure`, with Cromer-Mann form factors, Debye-Waller `B_iso`, unpolarized Lorentz-
-    polarization `LP(theta)`, Caglioti + Scherrer Pseudo-Voigt peak profiles, and optional Ka1/Ka2.
+    `CrystalStructure`, with full Cromer-Mann form factors, Cromer-Liberman anomalous dispersion
+    `f'(lambda) + i f''(lambda)`, Debye-Waller `B_iso`, unpolarized Lorentz-polarization `LP(theta)`,
+    Caglioti + Scherrer Pseudo-Voigt peak profiles, and optional Ka1/Ka2 doublet.
     """
     tt_min = _check_positive_finite(two_theta_min_deg, "two_theta_min_deg")
     tt_max = _check_positive_finite(two_theta_max_deg, "two_theta_max_deg")
@@ -180,12 +457,19 @@ def simulate_powder_xrd(
         raise ValueError(f"Invalid two_theta range [{tt_min}, {tt_max}] deg.")
     step = _check_positive_finite(step_deg, "step_deg")
     lam = _check_positive_finite(wavelength_angstrom, "wavelength_angstrom")
+    ka2_lam = _resolve_ka2_wavelength(lam, ka2_wavelength_angstrom) if include_ka2_doublet else (
+        _check_positive_finite(ka2_wavelength_angstrom, "ka2_wavelength_angstrom")
+        if ka2_wavelength_angstrom is not None
+        else WAVELENGTH_CU_KA2_A
+    )
     eta = _check_finite(pseudo_voigt_eta, "pseudo_voigt_eta")
     if not (0.0 <= eta <= 1.0):
         raise ValueError("pseudo_voigt_eta must lie in [0, 1].")
     b_iso = _check_finite(b_iso_angstrom2, "b_iso_angstrom2")
     if b_iso < 0.0:
         raise ValueError("b_iso_angstrom2 must be non-negative.")
+    if crystallite_size_nm is not None:
+        _check_positive_finite(crystallite_size_nm, "crystallite_size_nm")
 
     c_mat = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
     v_cell = abs(float(np.linalg.det(c_mat)))
@@ -194,13 +478,12 @@ def simulate_powder_xrd(
 
     # Reciprocal lattice row matrix B = 2 pi (C^{-1})^T => G_hkl = h @ B
     b_mat = 2.0 * math.pi * np.linalg.inv(c_mat).T
-    lam_min = min(lam, ka2_wavelength_angstrom) if include_ka2_doublet else lam
+    lam_min = min(lam, ka2_lam) if include_ka2_doublet else lam
     g_max = (4.0 * math.pi / lam_min) * math.sin(math.radians(0.5 * tt_max))
-    g_min = (4.0 * math.pi / (max(lam, ka2_wavelength_angstrom) if include_ka2_doublet else lam)) * math.sin(
+    g_min = (4.0 * math.pi / (max(lam, ka2_lam) if include_ka2_doublet else lam)) * math.sin(
         math.radians(0.5 * tt_min)
     )
 
-    # Exact bounding box for integer hkl inside sphere ||h B|| <= g_max: |h_k| <= g_max * ||(B^{-1})_col_k||
     b_inv = np.linalg.inv(b_mat)
     h_bounds = [int(math.ceil(g_max * float(np.linalg.norm(b_inv[:, k])))) + 1 for k in range(3)]
     h_grid = np.arange(-h_bounds[0], h_bounds[0] + 1, dtype=np.int64)
@@ -220,18 +503,25 @@ def simulate_powder_xrd(
     mass_cell_amu = sum(_STANDARD_ATOMIC_MASS_AMU.get(el, 28.0) for el in elements)
     density_g_cm3 = float(mass_cell_amu / (NA_PER_MOL * v_cell * 1.0e-24))
 
-    s_sel = g_sel / (4.0 * math.pi)  # sin(theta)/lambda [A^-1]
+    s_sel = g_sel / (4.0 * math.pi)
     d_sel = (2.0 * math.pi) / g_sel
     dw_sel = np.exp(-b_iso * (s_sel * s_sel))
 
-    f0_by_el = {el: np.asarray(atomic_scattering_factor_f0(el, s_sel), dtype=np.float64) for el in unique_els}
+    f_by_el: Dict[str, np.ndarray] = {}
+    for el in unique_els:
+        f0 = np.asarray(atomic_scattering_factor_f0(el, s_sel), dtype=np.float64)
+        if include_anomalous_dispersion:
+            fp, fpp = anomalous_scattering_factor_fp_fpp(el, lam)
+            f_by_el[el] = (f0 + fp) + 1.0j * fpp
+        else:
+            f_by_el[el] = f0.astype(np.complex128)
+
     f_hkl = np.zeros(hkl_sel.shape[0], dtype=np.complex128)
     for j, el in enumerate(elements):
         phase = 2.0 * math.pi * (hkl_sel @ frac_coords[j])
-        f_hkl += (f0_by_el[el] * dw_sel) * np.exp(1.0j * phase)
+        f_hkl += (f_by_el[el] * dw_sel) * np.exp(1.0j * phase)
     f2_sel = np.real(f_hkl * np.conj(f_hkl))
 
-    # Group reflections by identical d-spacing (within 1e-5 A)
     order = np.argsort(-d_sel)
     groups: List[Tuple[Tuple[int, int, int], int, float, float]] = []
     for idx in order:
@@ -242,7 +532,6 @@ def simulate_powder_xrd(
         hkl_i = (int(hkl_sel[idx, 0]), int(hkl_sel[idx, 1]), int(hkl_sel[idx, 2]))
         if groups and abs(groups[-1][2] - d_i) <= 1.0e-5 * max(1.0, d_i):
             rep_hkl, mult, d_rep, f2_sum = groups[-1]
-            # Prefer canonical positive hkl label
             if (hkl_i[0] >= 0 and hkl_i[1] >= 0 and hkl_i[2] >= 0) and not (
                 rep_hkl[0] >= 0 and rep_hkl[1] >= 0 and rep_hkl[2] >= 0
             ):
@@ -251,34 +540,8 @@ def simulate_powder_xrd(
         else:
             groups.append((hkl_i, 1, d_i, f2))
 
-    # Build Bragg peak table for primary wavelength lam and render Pseudo-Voigt profile
     n_grid = int(round((tt_max - tt_min) / step)) + 1
     tt_grid = np.linspace(tt_min, tt_max, n_grid, dtype=np.float64)
-    profile_abs = np.zeros(n_grid, dtype=np.float64)
-
-    def _add_peak(tt0_deg: float, area: float) -> None:
-        if tt0_deg < tt_min - 2.0 or tt0_deg > tt_max + 2.0 or area <= 0.0:
-            return
-        th = math.radians(0.5 * tt0_deg)
-        tan_th = math.tan(th)
-        fwhm2 = max(1.0e-6, u_caglioti * tan_th * tan_th + v_caglioti * tan_th + w_caglioti)
-        fwhm = math.sqrt(fwhm2)
-        if crystallite_size_nm is not None:
-            l_a = _check_positive_finite(crystallite_size_nm, "crystallite_size_nm") * 10.0
-            beta_sch = math.degrees(0.9 * lam / (l_a * max(1.0e-6, math.cos(th))))
-            fwhm = math.sqrt(fwhm * fwhm + beta_sch * beta_sch)
-        # Window +- 15 FWHM for fast accurate rendering
-        win = 15.0 * fwhm
-        i0 = max(0, int(math.floor((tt0_deg - win - tt_min) / step)))
-        i1 = min(n_grid, int(math.ceil((tt0_deg + win - tt_min) / step)) + 1)
-        if i1 <= i0:
-            return
-        dx = tt_grid[i0:i1] - tt0_deg
-        sig = fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-        gam = 0.5 * fwhm
-        gauss = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (dx / sig) ** 2)
-        lorentz = (gam / math.pi) / (dx * dx + gam * gam)
-        profile_abs[i0:i1] += area * (eta * lorentz + (1.0 - eta) * gauss)
 
     refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float]] = []
     v2 = v_cell * v_cell
@@ -291,17 +554,6 @@ def simulate_powder_xrd(
                 lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
                 i_abs = (f2_sum / v2) * lp
                 refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
-                w_ka1 = 1.0 / (1.0 + ka2_ratio) if include_ka2_doublet else 1.0
-                _add_peak(tt_deg, i_abs * w_ka1)
-        if include_ka2_doublet:
-            sin_th2 = ka2_wavelength_angstrom / (2.0 * d_g)
-            if 0.0 < sin_th2 < 1.0:
-                th2 = math.asin(sin_th2)
-                tt2_deg = math.degrees(2.0 * th2)
-                if tt_min <= tt2_deg <= tt_max:
-                    lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
-                    i_abs2 = (f2_sum / v2) * lp2
-                    _add_peak(tt2_deg, i_abs2 * (ka2_ratio / (1.0 + ka2_ratio)))
 
     max_i = max((r[5] for r in refl_raw), default=1.0)
     reflections = tuple(
@@ -316,6 +568,22 @@ def simulate_powder_xrd(
         )
         for r in refl_raw
     )
+
+    profile_abs = _render_pattern_profile_on_grid(
+        tt_grid,
+        reflections,
+        v_cell,
+        lam,
+        lattice_scale_eta=1.0,
+        include_ka2_doublet=include_ka2_doublet,
+        ka2_wavelength_angstrom=ka2_lam,
+        ka2_ratio=ka2_ratio,
+        u_caglioti=u_caglioti,
+        v_caglioti=v_caglioti,
+        w_caglioti=w_caglioti,
+        pseudo_voigt_eta=eta,
+        crystallite_size_nm=crystallite_size_nm,
+    )
     prof_max = float(np.max(profile_abs)) if profile_abs.size else 1.0
     profile_norm = (100.0 * profile_abs / prof_max) if prof_max > 0.0 else profile_abs.copy()
 
@@ -328,6 +596,14 @@ def simulate_powder_xrd(
         two_theta_grid_deg=tt_grid,
         absolute_profile_intensity=profile_abs,
         normalized_profile_intensity=profile_norm,
+        include_ka2_doublet=include_ka2_doublet,
+        ka2_wavelength_angstrom=ka2_lam,
+        ka2_ratio=ka2_ratio,
+        u_caglioti=u_caglioti,
+        v_caglioti=v_caglioti,
+        w_caglioti=w_caglioti,
+        pseudo_voigt_eta=eta,
+        crystallite_size_nm=crystallite_size_nm,
     )
 
 
@@ -372,6 +648,7 @@ class PhaseUnmixingResult:
     scale_factors: Dict[str, float]
     r_wp: float
     fitted_intensity: np.ndarray
+    refined_lattice_scales: Dict[str, float] = field(default_factory=dict)
 
 
 def unmix_multiphase_xrd_weights(
@@ -381,11 +658,17 @@ def unmix_multiphase_xrd_weights(
     *,
     phase_names: Optional[Sequence[str]] = None,
     fit_linear_background: bool = True,
+    refine_lattice_strain: bool = True,
+    max_lattice_strain: float = 0.015,
 ) -> PhaseUnmixingResult:
     """
     Quantitatively unmix an observed multi-phase PXRD profile into phase volume fractions and
     weight fractions (`wt%`) using supercell-invariant absolute unit-volume reference profiles
     and theoretical densities (`w_a = s_a * rho_a / sum_b s_b * rho_b`).
+
+    When `refine_lattice_strain=True` (default), jointly optimizes per-phase isotropic unit-cell
+    scale factors `eta_p in [1 - max_lattice_strain, 1 + max_lattice_strain]` to prevent small
+    thermal/Vegard/DFT lattice mismatches (`0.1% - 1.5%`) from biasing quantitative `wt%`.
     """
     if not reference_patterns:
         raise ValueError("reference_patterns must be non-empty.")
@@ -401,29 +684,129 @@ def unmix_multiphase_xrd_weights(
     if len(names) != n_ph or len(set(names)) != n_ph:
         raise ValueError("phase_names must have unique names matching reference_patterns length.")
 
-    cols: List[np.ndarray] = []
-    for pat in reference_patterns:
-        interp_i = np.interp(tt, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0)
-        cols.append(interp_i)
-
-    a_ph = np.column_stack(cols)
     if fit_linear_background:
-        # Project out unconstrained linear background [1, t_norm] then solve NNLS on phase scales
         t_norm = (tt - float(np.mean(tt))) / max(1.0, float(np.max(tt) - np.min(tt)))
         bg_mat = np.column_stack([np.ones_like(tt), t_norm])
         q_bg, _ = np.linalg.qr(bg_mat)
-        a_proj = a_ph - q_bg @ (q_bg.T @ a_ph)
         y_proj = y_obs - q_bg @ (q_bg.T @ y_obs)
-        scales = _solve_nnls(a_proj, y_proj)
-        bg_coeff, _, _, _ = np.linalg.lstsq(bg_mat, y_obs - a_ph @ scales, rcond=1.0e-12)
-        y_fit = a_ph @ scales + bg_mat @ bg_coeff
     else:
-        scales = _solve_nnls(a_ph, y_obs)
-        y_fit = a_ph @ scales
+        bg_mat = None
+        q_bg = None
+        y_proj = y_obs
+
+    def _col_for(pat: PowderXRDPattern, eta_p: float) -> np.ndarray:
+        if abs(eta_p - 1.0) <= 1.0e-12:
+            return np.interp(tt, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0)
+        if pat.reflections:
+            return _render_pattern_profile_on_grid(
+                tt,
+                pat.reflections,
+                pat.cell_volume_angstrom3,
+                pat.wavelength_angstrom,
+                lattice_scale_eta=eta_p,
+                include_ka2_doublet=pat.include_ka2_doublet,
+                ka2_wavelength_angstrom=pat.ka2_wavelength_angstrom,
+                ka2_ratio=pat.ka2_ratio,
+                u_caglioti=pat.u_caglioti,
+                v_caglioti=pat.v_caglioti,
+                w_caglioti=pat.w_caglioti,
+                pseudo_voigt_eta=pat.pseudo_voigt_eta,
+                crystallite_size_nm=pat.crystallite_size_nm,
+            )
+        # Fallback Bragg warp if a custom pattern has no reflections list
+        tt_ref = np.degrees(2.0 * np.arcsin(np.clip(eta_p * np.sin(np.radians(0.5 * tt)), 0.0, 0.999999)))
+        return np.interp(tt_ref, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0) / (
+            eta_p ** 6
+        )
+
+    def _fit_from_cols(cols_list: Sequence[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, float]:
+        a_ph = np.column_stack(cols_list)
+        if fit_linear_background:
+            assert q_bg is not None and bg_mat is not None
+            a_proj = a_ph - q_bg @ (q_bg.T @ a_ph)
+            sc = _solve_nnls(a_proj, y_proj)
+            bg_c, _, _, _ = np.linalg.lstsq(bg_mat, y_obs - a_ph @ sc, rcond=1.0e-12)
+            yf = a_ph @ sc + bg_mat @ bg_c
+        else:
+            sc = _solve_nnls(a_ph, y_obs)
+            yf = a_ph @ sc
+        res_norm = float(np.linalg.norm(y_obs - yf))
+        return sc, yf, res_norm
+
+    etas = [1.0 for _ in range(n_ph)]
+    cols = [_col_for(reference_patterns[i], 1.0) for i in range(n_ph)]
+    scales, y_fit, best_res = _fit_from_cols(cols)
+
+    eps_max = float(max_lattice_strain)
+    if refine_lattice_strain and eps_max > 0.0 and best_res > 1.0e-10 * max(1.0, float(np.linalg.norm(y_obs))):
+        n_coarse = max(11, int(round(2.0 * eps_max / 0.0005)) + 1)
+        coarse_grid = np.linspace(1.0 - eps_max, 1.0 + eps_max, n_coarse)
+        inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+
+        for _sweep in range(2):
+            changed = False
+            for p_idx in range(n_ph):
+                pat = reference_patterns[p_idx]
+                best_e = etas[p_idx]
+                best_c = cols[p_idx]
+                # Coarse scan to capture global peak alignment basin across +-max_lattice_strain
+                for e_try in coarse_grid:
+                    c_try = _col_for(pat, float(e_try))
+                    cols_try = list(cols)
+                    cols_try[p_idx] = c_try
+                    _, _, r_try = _fit_from_cols(cols_try)
+                    if r_try < best_res - 1.0e-14:
+                        best_res = r_try
+                        best_e = float(e_try)
+                        best_c = c_try
+                        changed = True
+
+                # Golden-section local polish around coarse optimum
+                step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
+                lo = max(1.0 - eps_max, best_e - step_c)
+                hi = min(1.0 + eps_max, best_e + step_c)
+
+                def _obj_p(e_val: float) -> Tuple[float, np.ndarray]:
+                    c_v = _col_for(pat, e_val)
+                    cols_v = list(cols)
+                    cols_v[p_idx] = c_v
+                    _, _, r_v = _fit_from_cols(cols_v)
+                    return r_v, c_v
+
+                x1 = hi - inv_phi * (hi - lo)
+                x2 = lo + inv_phi * (hi - lo)
+                f1, c1 = _obj_p(x1)
+                f2, c2 = _obj_p(x2)
+                for _ in range(18):
+                    if f1 < f2:
+                        hi, x2, f2, c2 = x2, x1, f1, c1
+                        x1 = hi - inv_phi * (hi - lo)
+                        f1, c1 = _obj_p(x1)
+                    else:
+                        lo, x1, f1, c1 = x1, x2, f2, c2
+                        x2 = lo + inv_phi * (hi - lo)
+                        f2, c2 = _obj_p(x2)
+                if f1 < best_res:
+                    best_res, best_e, best_c = f1, x1, c1
+                    changed = True
+                if f2 < best_res:
+                    best_res, best_e, best_c = f2, x2, c2
+                    changed = True
+
+                etas[p_idx] = best_e
+                cols[p_idx] = best_c
+
+            scales, y_fit, best_res = _fit_from_cols(cols)
+            if not changed:
+                break
 
     s_sum = max(1.0e-300, float(np.sum(scales)))
     vol_fracs = {names[i]: float(scales[i] / s_sum) for i in range(n_ph)}
-    rhos = np.array([p.theoretical_density_g_per_cm3 for p in reference_patterns], dtype=np.float64)
+    # Scaled theoretical density rho(eta) = rho_ref / eta^3
+    rhos = np.array(
+        [reference_patterns[i].theoretical_density_g_per_cm3 / (etas[i] ** 3) for i in range(n_ph)],
+        dtype=np.float64,
+    )
     w_raw = scales * rhos
     w_sum = max(1.0e-300, float(np.sum(w_raw)))
     wt_fracs = {names[i]: float(w_raw[i] / w_sum) for i in range(n_ph)}
@@ -436,6 +819,7 @@ def unmix_multiphase_xrd_weights(
         scale_factors={names[i]: float(scales[i]) for i in range(n_ph)},
         r_wp=r_wp,
         fitted_intensity=y_fit,
+        refined_lattice_scales={names[i]: float(etas[i]) for i in range(n_ph)},
     )
 
 
@@ -498,12 +882,14 @@ def refine_lattice_parameters_from_peaks(
 
     q_fit = x_mat @ p_hat
     resid = q_obs - q_fit
-    dof = max(1, x_mat.shape[0] - n_p)
-    s2 = float(np.dot(resid, resid)) / float(dof)
-    cov = s2 * np.linalg.inv(x_mat.T @ x_mat)
-    sig_p = np.sqrt(np.maximum(0.0, np.diag(cov)))
+    dof_raw = x_mat.shape[0] - n_p
+    if dof_raw > 0:
+        s2 = float(np.dot(resid, resid)) / float(dof_raw)
+        cov = s2 * np.linalg.inv(x_mat.T @ x_mat)
+        sig_p = np.sqrt(np.maximum(0.0, np.diag(cov)))
+    else:
+        sig_p = np.full(n_p, float("nan"), dtype=np.float64)
 
-    # Propagate sigma(a) = 0.5 * A^(-3/2) * sigma(A)
     def _param_and_sig(idx: int) -> Tuple[float, float]:
         val = 1.0 / math.sqrt(float(p_hat[idx]))
         sig = 0.5 * (float(p_hat[idx]) ** (-1.5)) * float(sig_p[idx])
@@ -572,7 +958,6 @@ def _binary_doubling_q_sums(q_mat: np.ndarray, n_layers: int) -> Tuple[np.ndarra
     m_cur = 0
 
     for bit in bin(n_layers)[2:]:
-        # Double: m_cur -> 2 * m_cur
         if m_cur > 0:
             a_new = a_cur + a_cur @ p_cur
             b_new = b_cur + (b_cur + m_cur * a_cur) @ p_cur
@@ -580,7 +965,6 @@ def _binary_doubling_q_sums(q_mat: np.ndarray, n_layers: int) -> Tuple[np.ndarra
             a_cur, b_cur, p_cur = a_new, b_new, p_new
             m_cur *= 2
         if bit == "1":
-            # Increment: m_cur -> m_cur + 1
             a_cur = a_cur + p_cur
             b_cur = b_cur + m_cur * p_cur
             p_cur = p_cur @ q_mat
@@ -600,58 +984,71 @@ def simulate_hendricks_teller_stacking_diffraction(
     coherent_patch_cells: float = 1.0,
 ) -> HendricksTellerDiffractionResult:
     """
-    Compute exact disorder-averaged 1D Hendricks-Teller / Kakinoki-Komura `(00l)` stacking
-    diffraction intensity `I(q_z) / N` directly from `melt_growth.LayerStackingMarkovModel`:
+    Compute the exact 1D Hendricks-Teller (00l) X-ray diffraction intensity per layer `I(q_z) / N`
+    for a finite stack of `n_layers` generated by `LayerStackingMarkovModel` at `temperature_K`:
 
-        I(q_z) / N = f^H Pi f + 2 Re[ f^H Pi * sum_{k=1}^{N-1} (1 - k / N) Q(q_z)^k * f ],
-        Q_{ab}(q_z) = P_{ab} * exp(i * q_z * d_a).
+        I(q_z) / N = f^H Pi f + 2 Re[ f^H Pi * (sum_{k=1}^{N-1} (1 - k/N) Q(q_z)^k) * f ],
+
+    where `Q_{ab}(q_z) = P_{ab} exp(i q_z d_a)` is evaluated in `O(log N)` via binary doubling
+    with zero matrix-inversion singularity at Bragg reflections.
     """
     n_l = int(n_layers)
     if n_l < 1:
         raise ValueError(f"n_layers must be >= 1, got {n_layers}.")
     qz = np.asarray(qz_inv_angstrom, dtype=np.float64).reshape(-1)
     if qz.size == 0 or not np.all(np.isfinite(qz)):
-        raise ValueError("qz_inv_angstrom must be non-empty finite values.")
+        raise ValueError("qz_inv_angstrom must be a non-empty finite 1D array.")
 
-    rep = evaluate_stacking_intergrowth_markov(
+    mk_rep = evaluate_stacking_intergrowth_markov(
         markov_model, temperature_K, coherent_patch_cells=coherent_patch_cells
     )
-    names = markov_model.block_names
-    m = len(names)
-    pi_vec = np.array([rep.stationary_block_fractions[b] for b in names], dtype=np.float64)
-    p_mat = np.asarray(rep.transition_probabilities, dtype=np.float64)
-    d_vec = np.array([float(markov_model.block_thickness_angstrom[b]) for b in names], dtype=np.float64)
+    blocks = markov_model.block_names
+    m = len(blocks)
+    p_mat = np.asarray(mk_rep.transition_probabilities, dtype=np.float64).reshape(m, m)
+    pi_vec = np.array([float(mk_rep.stationary_block_fractions[b]) for b in blocks], dtype=np.float64)
+    d_vec = np.array([float(markov_model.block_thickness_angstrom[b]) for b in blocks], dtype=np.float64)
 
     f_grid = np.ones((qz.size, m), dtype=np.complex128)
     if block_form_factors is not None:
-        for j, b in enumerate(names):
-            if b in block_form_factors:
-                val = block_form_factors[b]
-                if callable(val):
-                    f_grid[:, j] = np.asarray(val(qz), dtype=np.complex128)
-                else:
-                    f_grid[:, j] = complex(val)
+        unknown_blocks = sorted(set(block_form_factors.keys()) - set(blocks))
+        if unknown_blocks:
+            raise ValueError(
+                f"Unknown block_form_factors key(s) {unknown_blocks}; valid blocks are {blocks}."
+            )
+        missing_blocks = [b for b in blocks if b not in block_form_factors]
+        if missing_blocks:
+            raise ValueError(
+                f"block_form_factors is missing form factor(s) for block(s) {missing_blocks}; "
+                f"expected keys {blocks}."
+            )
+        for idx, b in enumerate(blocks):
+            val = block_form_factors[b]
+            if callable(val):
+                f_grid[:, idx] = np.asarray(val(qz), dtype=np.complex128).reshape(qz.size)
+            else:
+                f_grid[:, idx] = complex(val)
 
+    pi_diag = np.diag(pi_vec.astype(np.complex128))
     eye = np.eye(m, dtype=np.complex128)
-    pi_mat = np.diag(pi_vec.astype(np.complex128))
-    inten = np.zeros(qz.size, dtype=np.float64)
+    intens = np.empty(qz.size, dtype=np.float64)
 
-    for iq, qv in enumerate(qz):
-        fv = f_grid[iq]
-        phases = np.exp(1.0j * float(qv) * d_vec)
+    for iq in range(qz.size):
+        q_val = float(qz[iq])
+        phases = np.exp(1.0j * q_val * d_vec)
         q_mat = p_mat * phases[:, None]
         a_n, b_n = _binary_doubling_q_sums(q_mat, n_l)
         s_mat = (a_n - eye) - (b_n / float(n_l))
-        diag_term = float(np.real(np.vdot(fv, pi_mat @ fv)))
-        cross_term = 2.0 * float(np.real(np.vdot(fv, (pi_mat @ s_mat) @ fv)))
-        inten[iq] = max(0.0, diag_term + cross_term)
+        f_v = f_grid[iq]
+        i0 = float(np.real(np.vdot(f_v, pi_diag @ f_v)))
+        ic = 2.0 * float(np.real(np.vdot(f_v, (pi_diag @ s_mat) @ f_v)))
+        intens[iq] = max(0.0, i0 + ic)
 
     return HendricksTellerDiffractionResult(
         qz_inv_angstrom=qz,
-        intensity_per_layer=inten,
+        intensity_per_layer=intens,
         n_layers=n_l,
-        alternating_order_fidelity=rep.alternating_order_fidelity,
-        mean_coherent_domain_angstrom=rep.mean_coherent_domain_angstrom,
+        alternating_order_fidelity=float(mk_rep.alternating_order_fidelity),
+        mean_coherent_domain_angstrom=float(mk_rep.mean_coherent_domain_angstrom),
     )
 
 
@@ -661,10 +1058,13 @@ __all__ = [
     "PhaseUnmixingResult",
     "PowderXRDPattern",
     "WAVELENGTH_CO_KA1_A",
+    "WAVELENGTH_CO_KA2_A",
     "WAVELENGTH_CU_KA1_A",
     "WAVELENGTH_CU_KA2_A",
     "WAVELENGTH_MO_KA1_A",
+    "WAVELENGTH_MO_KA2_A",
     "XRDReflection",
+    "anomalous_scattering_factor_fp_fpp",
     "atomic_scattering_factor_f0",
     "refine_lattice_parameters_from_peaks",
     "simulate_hendricks_teller_stacking_diffraction",
