@@ -5331,3 +5331,1013 @@ Checked and correct (reference: own dense Fock-space ED unless noted):
 - max_krylov=100 is sufficient on 12-site clusters (dim 16632): the largest change against 300 is 1e-4 of the maximum on the 12-site ring and 0.4 % on 4x3 (5 % locally). The Krylov length is not returned.
 - cTPQ energies are unbiased with correct error bars, also at energy scales of 1e-3 and 1e-4 meV.
 - Misspelled method, ensemble, gauge and evolver names all raise ValueError.
+
+## H. Verification of the WP1-WP10 fixes in v0.12.0
+
+Checked commit: `e4946f7` (fixes in `4374c79`). Line numbers in this section refer to `e4946f7`. Five agents tested every finding of sections A, B and C against the new code with their own references and looked for new defects; four other agents tried to refute the reports (the tests-docs report had no second check, but FT-1, 2, 3, 5 and 8 are the same defects as FS-2, 3, 7, 14 and 4, which were confirmed). Corrections by the second agent are already applied to the status lists. IDs of new findings: FH (phase_stability, FLEX), FM (melt_growth), FV (vapor_growth), FS (XRD, leaching, containers), FT (tests and documents).
+
+| Scope | Findings | Fixed | Partly fixed | Not fixed | Other |
+|---|---|---|---|---|---|
+| phase_stability and the FLEX Tc search (WP1, WP4, WP9) | 77 | 37 | 14 | 25 | 1 |
+| melt_growth (WP2, WP5) | 49 | 18 | 16 | 12 | 3 |
+| vapor_growth (WP6, SY-4) | 38 | 13 | 10 | 15 | 0 |
+| powder XRD, leaching, containers, solid-state synthesis, annealing (WP3, WP7, WP8) | 47 | 19 | 10 | 18 | 0 |
+| tests, cross-checks and documents (WP10) | 55 | 26 | 15 | 13 | 1 |
+
+Together 266 entries: 113 fixed, 65 partly fixed, 83 not fixed, 5 documented only or not tested. 30 findings about tests were judged in two scopes and are counted twice.
+
+### Status: phase_stability and the FLEX Tc search (WP1, WP4, WP9)
+
+Fixed: RL-1, RL-2, RL-3, RL-4, RL-5, eos-gas-1, eos-gas-2, eos-gas-3, eos-gas-4, eos-gas-6, hull-lp-1, hull-lp-2, hull-lp-3, hull-lp-4, hull-lp-5, PSV-2, PSV-3, PSV-4, PSV-5, PSV-6, PSV-10, PSV-11, RL-verifier-M1, eos-gas-verifier-1, eos-gas-verifier-2, eos-gas-verifier-3, hull-lp-verifier-M1, hull-lp-verifier-M2, hull-lp-verifier-M3, hull-lp-verifier-M4, PSV-verifier-M1, PSV-verifier-M2, PSV-verifier-M4, flexfix-1, flexfix-2, flexfix-3, flexfix-9.
+
+- **RL-6** not fixed. The estimate_dilute_substitution_solubility docstring and the max_solubility formula are unchanged in the diff 6c83ea9..e4946f7. No dilute-limit caveat was added. Remaining: State that the value is only meaningful for x<<1.
+- **RL-7** not fixed. Second cell given in a setting rotated by 30 degrees: probe volumes/V0 at five Q from 0 to 1 are 1, 0.971, 0.950, 0.933, 1. They should all be 1. Remaining: Use a polar decomposition, or reject a rotated setting.
+- **RL-8** partly fixed. The new test kills the host-term mutant, and the old solubility function now fails 1 test. Dropping all probe displacements (fq = fb) still passes all 17 phase_stability, hull and Landau tests and the cross-check. Remaining: No test of the displacements in build_landau_probe_structure.
+- **RL-9** not fixed. evaluate_reaction_thermodynamics docstring and total_atoms (product atoms only) are unchanged in the diff. Remaining: Document the per-product-atom normalisation.
+- **RL-10** not fixed. No text or check about aliovalent substitution or charge compensation was added; the docstring is unchanged in the diff. Remaining: State the isovalent assumption.
+- **RL-11** not fixed. Unbalanced MnO + Mn -> MnO2 with open O raises. Adding chemical_potential_shifts_eV={'Mn': -0.2} makes the same call accepted, returning 1.9 eV. Remaining: Conservation of a closed element is still switched off by giving it a shift.
+- **eos-gas-5** partly fixed. Real As.bfgs500 output cut after each step: steps 2-11 now pair E with its own cell. Step 1 is still wrong: V 31.368 against 36.360 A^3, H error -779 meV/atom at 50 GPa, same as before. Remaining: See FH-3.
+- **eos-gas-7** not fixed. Data E=0.1V (no minimum) still returns v0=17.80, b0=31.27, b0'=-3.10 without a flag. Four equal volumes return b0=8.01. Remaining: No uncertainty and no out-of-range flag.
+- **eos-gas-8** partly fixed. The record now compares with an inline formula: doubled E(V) gives 0.5 and B0' shifted by 0.1 in P(V) gives 5e-3 (tolerance 1e-8). The module's own unit constant is shared, so EV_PER_GPA_ANGSTROM3 times 2 still passes with 1.0e-14. Remaining: Use an independent GPa*A^3 constant (FH-9).
+- **eos-gas-9** not fixed. ideal_diatomic_gas_delta_mu_eV and its docstring are unchanged in the diff. No accuracy statement was added. Remaining: State the 4-20 meV/atom bias at 1000-1500 K.
+- **eos-gas-10** partly fixed. Pc=5 exactly on a node: found on [0,2.5,5,7.5,10], [0,5,10] and [4,5,6]. An unsorted or duplicated grid raises ValueError. Remaining: Pc on the first or last node gives []. A window inside one step is still unreported and undocumented. Correction by the second check: Two transitions on adjacent nodes are still missed. Linear phases a, b, c with b stable from 10 to 20 GPa, grid [0,10,20,30]: only a at 10 and c at 20 are reported, although b is listed as stable at both nodes. Grid [0,10,15,20,30] gives all four. Contrived. A transition on the first or last node also gives [].
+- **hull-lp-6** partly fixed. open_chemical_potentials_eV={'o':..} raises. chemical_potential_shifts_eV={'o':..} is still ignored (all 5 Mn-O phases stable). Delta-mu on total energies still gives ('O2','MnO2') instead of ('MnO',) with no warning. Remaining: Guard the shifts argument, and warn when a pure reservoir phase has a negative grand potential. The new guard causes FH-1.
+- **hull-lp-7** partly fixed. solid_state_synthesis.py now rescales with atom_norm_scale. phase_stability.py still has no statement that open-hull distances are per total atom. Remaining: Document the normalisation in the report class.
+- **PSV-1** partly fixed. The hull term now uses the signed distance: an objective shifted by 0.1 gives 0.67 (tolerance 1e-8). Unshifted reference-pressure e0 or v0 gives 1.6e-2. The unit constant is still shared with the module. Remaining: See FH-9.
+- **PSV-7** partly fixed. The cross-check now kills doubled E(V), wrong B0' in P and unshifted reference energy. EV_PER_GPA_ANGSTROM3=1/150.2 and Rydberg replaced by Hartree still pass the cross-check and all 17 tests. Remaining: Assert the constants against CODATA, and test absolute QE energies.
+- **PSV-8** partly fixed. Now killed: host term, iteration limit 4, reduced-cost tolerance 1e-3, Pc fallback, softening branch, polymorph margin. Still surviving: zero displacements, open reservoirs dropped in the scan, simplex cap returning 'optimal'. Remaining: Add tests for the survivors.
+- **PSV-9** not fixed. The three assertions are unchanged: bm_entries at tests/test_phase_stability.py:203-208 is still there, and neither the open-hull test file nor the gas-potential assertion changed. Remaining: All three parts.
+- **PSV-12** partly fixed. The new test covers polymorph margins and the softening branch. By mutation, the simplex numerical-failure exit, scf position list, unit-cell fallback, collapsed-point and unknown-open branches remain untested. Remaining: I did not repeat the line-coverage run.
+- **RL-verifier-M2** not fixed. Own sextic A=0.6(P-5), B=-10, C=16, five probes: fitted B=+3.91, Pc=7.284 (A=0 at 5, first-order pressure 6.95), is_first_order=False, no warning. Remaining: No residual or goodness-of-fit field.
+- **RL-verifier-M3** partly fixed. A host object with the same name but another energy now raises ValueError. The same name with only bulk_modulus_GPa different is accepted and returns -5485.19 eV at 20 GPa with host_is_on_hull=True. Remaining: See FH-6.
+- **RL-verifier-M4** not fixed. Docstrings of extract_landau_distortion_mode and build_landau_probe_structure are unchanged. No caveat about strain linear in Q. Remaining: State the restriction to modes without linear strain coupling.
+- **RL-verifier-M5** not fixed. evaluate_reaction_thermodynamics docstring is unchanged, so the no-op of a shift on a balanced reaction remains undocumented. Remaining: One sentence in the docstring.
+- **RL-verifier-M6** not fixed. 1 meV/atom offset on all probes including Q=0, true Pc 7.3: Pc=None, B=-33.06 and first-order warnings at all four pressures. The supplied value at Q=0 is still dropped silently. Remaining: Subtract or reject a nonzero dH at Q=0.
+- **RL-verifier-M7** not fixed. Two-dopant cell with default substitutions_per_entry=1 returns 0.2 eV, twice the per-dopant value, without a message. Remaining: Check against the composition.
+- **eos-gas-verifier-4** not fixed. solve_birch_murnaghan_volume(P=216, B0=100, B0'=3) still raises 'Could not bracket'. It raises, so no wrong number. Remaining: Contrived.
+- **eos-gas-verifier-5** not fixed. A nonexistent path still gives "No converged '! total energy'" rather than a file error. Remaining: Cosmetic.
+- **PSV-verifier-M3** partly fixed. The underlying record is no longer a self-comparison. docs/physics_validation.md:195 is unchanged and still says 172 checks in 29 suites. Remaining: Update the line.
+- **PSV-verifier-M5** not fixed. tests/test_projected_wannier_landau_and_threads.py is unchanged in the diff, so only a mirror (R equal to its inverse) is tested. Remaining: Add a test with a 3- or 4-fold operation.
+- **flexfix-4** partly fixed. U=2.7, n=0.75, nk=8: A1g, A2g, B1g, B2g with n_eig 2 or 4 all give below_threshold_at_kT_min. Nonexistent irreps give target_irrep_not_found and a warning. At nk=16 an existing B2g mode is still missed. Remaining: See FH-2.
+- **flexfix-5** not fixed. CHANGELOG.md:131 still states thread-count invariance 'to within relative 1e-12'. cpp/ is unchanged. I did not repeat the thread run. Remaining: Correct the sentence.
+- **flexfix-6** documented only. U=9, half filling: C++ refusal keys are alpha_charge, alpha_spin, fraction, last_converged_fraction, reason. NumPy adds q_spin and q_charge. CHANGELOG.md:48 states the limitation.
+- **flexfix-7** not fixed. By reading: the truncated Matsubara pin target in fluctuation_flex_hf.py is unchanged in the diff, and no resolution check was added. Remaining: I did not run a deep-level case.
+- **flexfix-8** not fixed. tests/test_flex_occupation_pin_and_guards.py still says 'Independently compute ... noninteracting_reference', which runs the same code as the tested target. Remaining: Use a separate diagonalisation; add a C++ NaN test.
+- **flexfix-10** not fixed. By reading: fluctuation_flex_gap.py has no change between the two commits. I did not repeat the seed test. Remaining: Seed dependence for degenerate blocks.
+- **flexfix-11** not fixed. One NaN in the seed: NumPy raises LinAlgError 'Eigenvalues did not converge'; C++ returns converged=False, alpha -inf. Inf: NumPy alpha 0.847 with non-finite sigma, converged=False. Remaining: Reject non-finite seeds with a clear message.
+- **flexfix-verifier-1** not fixed. U=8, n=0.88, target 0.495: stoner_instability_first, bracket (0.115, 0.1183), no warning. My slow continuation converges at kT=0.115 with alpha_S=0.97754. Remaining: A failed interaction ramp is still reported as magnetism.
+- **flexfix-verifier-2** not fixed. PairingInstabilityPoint has no gap-convergence flag and no warning is given. The new n_eig=12 retry returns converged=False for all 12 seeds tried at 40 iterations. Remaining: See FH-2.
+- **flexfix-verifier-3** not fixed. The final interpolation formula is unchanged. Injected runs return eigenvalue_at_solution exactly 0.39 (the target) although nothing was evaluated there. Remaining: See FH-5.
+- **flexfix-verifier-4** partly fixed. An unconverged sweep point now has stable=False, as in the search. A Stoner-refused point still has converged=False in the sweep and True in the search. Remaining: Unify the Stoner-refused case.
+- **flexfix-verifier-5** not fixed. A grep of CHANGELOG.md for min_bulk_weight, 0.55, sublattice_groups and initial_pin_shift finds nothing. Remaining: Three entries and the docstring.
+
+### Status: melt_growth (WP2, WP5)
+
+Fixed: MF1, MF3, MF4, MF7, MF8, MF9, MF11, MF13, MN3, MN7, MN9, CD-2, CD-5, CD-8, MF-verifier-N1, MF-verifier-N3, CD-verifier-1, CD-verifier-3.
+
+- **MF2** partly fixed. y down to exp(-150) is now right (3.5 eV at 300 K, 6 eV at 600 K, 12 eV at 1200 K match ln y = ln(x_B/x_A)-(g+w)/kT to 1e-6). Beyond about 155 kT the solver raises again, now also at omega=0 (4 eV at 300 K: residual 9.3e-02). Remaining: FM-8: about 60 polish steps of at most 2 in ln y.
+- **MF5** partly fixed. Own RK4 (ideal A-B from flux): errors at n=64 are -0.14, -0.30, +0.09 K (old code +28.7 K on the first case). But x=(0.02,0.4,0.58) gives -230 K (n=16), -185 (32), -36.5 (64), -24.2 (128), 0.000 (256), phase None. Old code at 64: +34 K, F_s. Remaining: The step budget runs out silently when a preferred minor species caps the step (FM-5). n_path_steps below 16 is raised to 16.
+- **MF6** partly fixed. Mg 1.1, Fe 0.7 with Fe2/Fe3 on Fe: F=1.0 reports solid fraction 0.59293, true 0.55556. Inverse feed with Fx=0.8 requested returns Fx=0.8406 with error 1.5e-13. F=2.2 of 1.8 mol supply now raises, but as 'failed to converge (residual=inf)'. Remaining: The Scheil and inverse code is unchanged in the diff. Double counting, wrong solid fraction and the ignored feed constraint remain; only the mass creation is stopped, by an unrelated error.
+- **MF10** partly fixed. Single solve at w=0.05 eV: 0.56 ms against 15.6 ms before; ternary at 0.3 eV 30 against 146 ms. A default Scheil run takes 0.4 s CPU. Across a gap at 2.5 kT, one interval takes 27.5 s and 6553 solves; its result 0.254178 agrees with my 0.25415. Remaining: Scheil across a miscibility gap completes but takes about 30 s CPU per crossed interval, because RK4 subdivides at the jump.
+- **MF12** documented only. Code and docstrings are unchanged in the diff. The PeritecticPointResult docstring still says the field is the highest primary liquidus on the scanned path, and the scan still ranks by fixed-composition separation by default. Remaining: The misleading field name and the default ranking stay.
+- **MF14** not fixed. omega=3 kT at equal melt fractions returns one branch (0.0707/0.9293). Result keys are site_fractions, formula_amounts, partition_coefficients, equilibrium_residual_eV. The inverse for y_B=0.2 inside the gap still ends 'did not converge within 300 iterations (err=7.598e-01)'. Remaining: No gap flag and no clear message.
+- **MN1** partly fixed. SiGe, x_Si=0.3, published fusion data: single holds at 1350-1410 K and below the solidus match the lever rule to 1e-5, and mass is conserved to 4e-11. At 1320 K the code gives fs 0.695, y 0.394; exact 0.741, 0.358. At 1300 K: 0.985 against 0.988. Remaining: Single steps that solidify more than about 70 % do not converge (FM-3). A zero-mole component stops crystallisation completely (FM-1).
+- **MN2** partly fixed. With one site per endmember formula, dopant and host balance to 1e-14 for k=0.2 to 60, and yields match my Rayleigh integration. With La2O3 and site_multiplicity 2, the melt loses 0.6513 mol La while the crystal holds 0.3257; the old code balanced this. Remaining: Host balance is newly broken when site_multiplicity differs from the endmember coefficient (FM-2). A k>1 dopant truncates the yield (FM-4).
+- **MN4** partly fixed. The last step is now bisected: errors at n=64 are at most 0.3 K where the budget suffices. Si-Ge from Sn (0.05/0.45/0.5): exact window 594.24 K, code 550.35 K, phase None. 3 of 19 random systems return None at the default, worst error -100 K. Remaining: FM-5. Accuracy is still not monotonic in n_path_steps.
+- **MN5** partly fixed. S .6 A .396 B .004, K about 6, 1500 to 900 K: two points give fu 0.31281, y_B 0.01276; own fractional limit 0.31266, 0.01279. In later steps is_saturated now tests |dG|<=1e-4. Remaining: At the first grid point is_saturated is True for any dG (FM-7). The same early stop now exists for line compounds with a sublattice (FM-4).
+- **MN6** not fixed. S 10, A 2: schedule [9,9] leaves 10.0 mol S and gives fu 0. [9,10.5] raises 'would completely exhaust solvent' although 1.5 mol would be removed. The Scheil schedule [0.5,...] leaves F=1.0. No docstring defines the convention. Remaining: Unchanged in both functions.
+- **MN8** partly fixed. Exact eutectic 879.9 K, cooling 1500 to 600 K: two points with the default 4 sub-steps give 825.0 K (the sub-step end), 40 sub-steps 870.0, 400 sub-steps 879.0. Previously the schedule-point end was returned. Remaining: Checked at every sub-step as documented, but without interpolation, so the value is always low by up to one sub-step.
+- **MN10** not fixed. Regular liquid W=0.32 eV, x_A=0.35: 1498.28 K returned. The monotectic from the earlier audit's binodal is 1441.05 K. The result has no field for liquid instability and no docstring mentions it. Remaining: Undocumented and unflagged.
+- **CD-1** partly fixed. Mutants: sign flipped, patch ignored and g doubled now fail the cross-check (9.6e-01, 4.6e-01, 2.1e-01 against 1e-11). Fidelity counting only the A-B order still passes the unit tests and the cross-check. Remaining: alternating_order_fidelity itself is not compared with anything.
+- **CD-3** not fixed. 16 of my mutants on the code added by this fix (flux branches A and B, path bisection, midpoint, supersaturation audit, zero-mole exclusion, exhaustion check and others): 15 pass both the test file and cross-check section 10. Only 'polish off' is caught. Remaining: See FM-9.
+- **CD-4** not fixed. Of the older-physics mutants I ran, these survive tests and cross-check: liquid delta_cp sign flipped, reservoir_offset_fn ignored, solid-solution base energy ignored, Scheil evaporation ignored. A doubled 2D critical radius is caught. Remaining: No tests were added for these terms. My list is a small sample.
+- **CD-6** partly fixed. CHANGELOG 0.12.0 lists the new solid-solution, path and flux functions and the melt_growth fixes, and the version is raised. Remaining: min_bulk_weight 0.5 to 0.55 and the changed partition, Scheil and domain-length results are not listed. Line 70 still describes the removed Gibbs-Duhem and 1D Ising tests.
+- **CD-7** not tested. FLEX tests, outside the melt_growth scope.
+- **CD-9** partly fixed. One negative control added: 6 uses of assert_falsifiable in tests/test_melt_growth.py against 5 before. The melt_growth section of cross_check.py still has none. Remaining: Seltz lens, inverse feed, Scheil/evaporation and Wulff tests still have no control, and the new map, scan and unknown-key assertions have none.
+- **MN-verifier-1** partly fixed. NaCl-KCl type (W 0.115 eV, 20 % KCl), 1030 to 1010 K: code fu 0.286, melt x_KCl 0.2480, total KCl 0.200000; own brute force 0.284, 0.2480. Old code: fu 1.0, total KCl 0.99. Ag-Cu type at 1024 K: 0.0569 against 0.0570. Remaining: Slow: 12.7 s CPU for a 5-point ramp (FM-10). Below a eutectic it returns one solid inside its own gap (FM-13). Correction by the second check: b10.py, NaCl-KCl type (W .105 eV, own minimum 959.92 K), x .2, default sub-steps. Ramp [1030,1000,964]: own fu .9136, melt x .4803; code .9971, .3306. Ramp [1030,1000,980,964]: both .87973. b9.py, Ag-Cu type, 7 K above eutectic: own .25802, code .43393 with 22 K sub-steps, correct with 11 K.
+- **MN-verifier-2** not fixed. Ag-Cu type, W 0.30 eV, own eutectic 810.99 K, window 223.9 K, crystallised at most about 0.57. Default n=64: 844.6 K, 190.3 K, 0.98, phase None, 47 s CPU. n=24: co-precipitation at 1163.5 K, above the onset 1034.9 K, window 0.0. Remaining: The jump between the two solid branches is not detected, and an end temperature above the onset is not rejected.
+- **MN-verifier-3** not fixed. SolidSolutionPhaseSpec still balances elements and ignores liquid_component_map. The partition and Scheil functions still exchange one endmember formula per site. The docstrings are unchanged. Remaining: The undocumented convention now also halves yields in the flux function (FM-2).
+- **MN-verifier-4** not fixed. 1400 to 1000 to 1400 K: 0.681955 fu stays crystallised at 1400 K with dG=+0.18 eV; is_saturated False is the only sign. The docstring does not mention reheating.
+- **MF-verifier-N2** partly fixed. Same defect as MN1. A and B are conserved to 4e-11 over 71 random flashes, and ordinary ramps from above the liquidus match an exact same-step flash to 5 digits. Remaining: FM-3 and FM-1.
+- **MF-verifier-N4** not fixed. L0=-0.6 eV, 1500 K, solute fraction 1.0, target taken from the known melt 0.6/0.4: 'Inverse melt feed solver did not converge within 300 iterations (err=inf)'. Remaining: Fails loudly. Unusual input.
+- **MF-verifier-N5** not fixed. Flux 1.0 mol, companion consumption 0.8 plus evaporation 0.8: 'F left 0.0', no error. Schedule [0.5,0.5,0.5]: F left 1.0. The Scheil function is unchanged.
+- **CD-verifier-2** partly fixed. The final step is bisected and second order, but the loop can still run out and return None: exact 475.6 K, code 245.5 K at n=16, 439.1 K at 64. Remaining: FM-5. A call now takes about 1-3 s CPU for an ideal solution.
+- **CD-verifier-4** partly fixed. Overrides ignored, map counting, J sign and patch-size mutants are killed again by a test or the cross-check. Remaining: Fidelity counting only A-B still survives.
+- **CD-verifier-5** not fixed. tests/test_melt_growth.py line 352 still calls sub.excess_chemical_potentials_eV inside the 'independent' balance test.
+- **CD-verifier-6** not fixed. docs/cross_verification_matrix.md still lists 'Gibbs-Duhem / Schroder-van Laar / Scheil / 1D Ising Markov'. docs/physics_validation.md has no change since 6c83ea9.
+- **CD-verifier-7** not tested. C++ FLEX guards, outside the melt_growth scope.
+
+### Status: vapor_growth (WP6, SY-4)
+
+Fixed: GAS-1, GAS-4, GAS-5, GAS-6, VK-1, VK-2, VK-3, VK-6, VK-13, VK verifier M1, VK verifier M3, GAS verifier M4, GAS verifier M6.
+
+- **SY-4** partly fixed. Compared with my own 60-digit total-Gibbs minimiser. Phase sets and amounts agree for GaAs MOVPE (12 points), SiC (12), AlN/Al2O3 from chlorides (14) and Ga-As-O (15). They fail for SiH4/O2/N and TMAl/O/N feeds and for all fully consumed alloys tested. Remaining: FV-1 (alloy composition), FV-2 (strongly bound solids), FV-3 (miscibility gap), FV-4 (cost).
+- **GAS-2** partly fixed. SiCl4/CH4/H2, 12 random points at 1200-1900 K: all phase sets match mine. But Si 1e-3, O 2.1e-3, N 1e-3, H 4e-3 at 1148 K is truly single-phase SiO2, and the code returns SiO2 6.14e-4 + Si3N4 1.29e-4 with single=False. Remaining: False co-deposition when the limiting elements are almost fully consumed (FV-2).
+- **GAS-3** partly fixed. HVPE GaCl/NH3 at 300 K: dG(GaN) -2.0691, mine -2.0692 (old -1.9213); exact at 1e-6 scale. Trace limit moved from about 1e-11 to 1e-17. SiCl4/Ar at 300 K still gives dG(Si) -0.83, true +2.18; AlCl3 at 400 K gives +0.35, true +2.02. Diagnostics read 1e-15. Remaining: Exactly stoichiometric halide feeds below about 600 K and traces below 1e-17 (x3 at 1e-18, x300-450 at 1e-20) are returned silently. No per-element error is reported.
+- **GAS-7** partly fixed. The self-comparing Cl2 check is gone from cross_check; a 1e-9 mol scale test and a Fuller H2-N2 literature value were added. Kp and KKT checks still hold by construction. No check uses an independent multi-reaction equilibrium or an energy shift. Remaining: No independent reference for a multi-reaction gas or for multiphase amounts.
+- **GAS-8** not fixed. from_diatomic_reference('O2') minus NIST Shomate: +8.2 meV at 1000 K, +29.9 at 1500 K, +64.1 at 2000 K, the same as before. The docstring still does not mention the constant 298 K heat capacity. Remaining: Document it or add Cp(T).
+- **GAS-9** not fixed. ZnSe at 1100 K: field +28312.9 K; true d lnP/d(1/T) from the code's own pressures at 1099/1101 K is -28312.9 K. The docstring is unchanged. Remaining: The sign is opposite to the name.
+- **GAS-10** not fixed. The diff has no change to the gibbs_free_energy_eV or helmholtz_free_energy_eV definitions or docstrings. The values are still mol times eV per molecule, labelled eV. Remaining: Unit label.
+- **GAS-11** partly fixed. Co-deposition now gives margin 0. A point with no possible competitor still gets 0.0 and loses to a point with C(s) at margin 0.296; the map picks the latter as optimum. Single-phase points can now show a negative margin (SiO2, -1.87). Remaining: No-competitor case, undocumented meaning, negative margins from FV-2.
+- **GAS-12** not fixed. Zn/Ar: range 300-600 K (always saturated) returns None; 1500-2000 K (never saturated) returns None. The docstring does not mention None. Remaining: The two cases cannot be told apart.
+- **GAS-13** not fixed. Table, 1966 attribution and the silent 18.0 fallback are unchanged. SO2 gives 35.12 and SF6 111.1 from atomic increments, against 41.8 and 71.3 in my recollection of the revised molecular table (not looked up). Remaining: Attribution and fallback are undocumented.
+- **VK-4** partly fixed. Schedules starting at 0 are exact, for example alpha 30: 0.005068, exact 0.005068. If the schedule starts later, the pre-integration still interpolates linearly: alpha 30 gives 0.005089, alpha 300 gives 0.000712 against 0.000498. Remaining: FV-10; only for extreme volatility ratios.
+- **VK-5** partly fixed. I ran 20 mutants on a private copy. 14 survive both the unit tests and the cross-check. Matthews-Blakeslee and Grove um/h or depletion errors are now caught. BCF rate x1000, r_c/2, lambda_s x10, Hertz-Knudsen um/h /60 and CVT mol/h /60 are not. Remaining: See FV-9.
+- **VK-7** not fixed. _estimate_cvt_effective_diffusivity is unchanged, and the public docstring still does not say which species pair sets D. Remaining: Documentation of the default D.
+- **VK-8** not fixed. The audit still uses z2.gas_equilibrium regardless of transport_direction (no change in the diff). Read only, not re-run. Remaining: Low impact.
+- **VK-9** not fixed. InAs/GaAs: h_c = 4.284 A = b, force_balance_residual_dimensionless = 0.0, sub-monolayer True, critical_monolayers 1.414. Unchanged. Remaining: The residual should be NaN or the true value.
+- **VK-10** not fixed. AlGaAs-like film at 0.04% misfit is still labelled Stranski_Krastanov (h_c 4412.75 A). The rule is still not in the docstring. Remaining: Documentation.
+- **VK-11** not fixed. omega 0.26 eV, 1000 K, target y_B = 0.3: no error or warning; achieved y_B 0.958, max_site_fraction_error 0.658. The docstring still promises the exact feed. Remaining: Raise or warn inside the binodal.
+- **VK-12** partly fixed. ZnSe+I2 with 7 species, 2 mg/cm3, 20 cm3: 3394 gas solves in 5.1 CPU s, against 3458 solves in 13.2 s in the old code. Same pressure and flux. Remaining: The nested bisection and its solve count are unchanged.
+- **VK verifier M2** not fixed. omega 0.30 eV, 1200 K, alpha (1,2), y0 0.5: vapour x_B drifts 0.6667, 0.6962, 0.7403. A two-phase source keeps 0.6667. No warning. Remaining: Low to moderate; only strongly immiscible sources.
+- **VK verifier M4** not fixed. h_ml still defaults to 0.5*a_film, and the docstring does not limit this to (001) zincblende or diamond. Remaining: Documentation.
+- **GAS verifier M1** partly fixed. Ga(l) from GaCl/NH3/H2 with a 1e-7 scaled feed: 1249.750 K, and my dG changes sign within 1 K. But Si(s) from SiCl4/Ar returns a false dew point at 398.6 K, where the true dG is +1.77 eV. Remaining: FV-5.
+- **GAS verifier M2** not fixed. Neither constructor changed. from_diatomic_reference still adds H(298)-H(0), while from_janaf puts H(298) at zero; no warning or option exists. Checked by reading. Remaining: Documentation or a 298 K anchor option.
+- **GAS verifier M3** not fixed. The solve_equilibrium_vapor_pressure code and docstring are unchanged; nothing hints at incongruent vaporisation. Checked by reading. Remaining: Documentation.
+- **GAS verifier M5** partly fixed. SiCl4/Ar with only Si(s) listed now returns None instead of raising. With Zn vapour and Zn(s) added, the same call still raises 'Solid composition {Si: 1.0} cannot be balanced from active gas species'. Remaining: FV-7.
+- **GAS verifier M7** not fixed. Mixed element and species keys still give 'Unknown feed keys []; valid elements=(Se, Zn), species=(Zn, Se2)'. Remaining: Cosmetic.
+
+### Status: powder XRD, leaching, containers, solid-state synthesis, annealing (WP3, WP7, WP8)
+
+Fixed: XRD-3, XRD-7, PBX-1, PBX-4, SAT-02, SAT-03, SAT-04, SAT-05, SAT-06, SAT-12, SAT-17, SAT-18, SAT-22, SAT-verifier-M2, SAT-verifier-M4, XRD-verifier-M1, XRD-verifier-M3, XRD-verifier-M4, XRD-verifier-M5.
+
+- **XRD-1** partly fixed. All 85 rows compared with gemmi it92 for s=0-2. The Thomas-Fermi fallback is gone, and most rows agree within 0.005 e. Sm, Eu, Gd, Tb, Dy, Ho, Er, Tm, Lu, Hf, Ta, Re, Os, Ir, Tl and Th do not (0.4-3.9 e). 50/50 wt% PbTe/Si with my own reference pattern gives 49.6 (old 41.9). Remaining: 16 rows are not ITC values (FS-4). Tc, Pm, Th and U have no atomic mass (FS-1).
+- **XRD-2** partly fixed. Cu Ka Fe f'=-1.134, f''=3.197. NiO/Si true 50 gives 50.0 (old 41.0). f'' sign flip changes the powder sum by <1e-15, so Friedel averaging is right. Heavy elements are wrong: Cu Ka Pb f'' 12.995 vs 8.501 (gemmi Cromer-Liberman). Mo Ka Pt/Si gives 55.0, while the old code gave 48.7. Remaining: Heavy elements and L edges are wrong, and Mo with Pt/Au is worse than before (FS-3). The formula diverges away from Cu/Co/Mo Ka1 (FS-2).
+- **XRD-4** not fixed. No occupancy handling was added: grep for 'occupanc' and 'mixed' in powder_xrd.py finds nothing, and the site model is unchanged between the two commits. By reading only; I did not rerun a mixed-site CIF. Remaining: Everything.
+- **XRD-5** partly fixed. One peak and one parameter now gives sigma = NaN instead of 0. 2000 noisy quartz fits: scatter of a 5.87e-4 against quoted sigma 5.44e-4. A 0.05 deg zero shift moves a by 9.9 sigma and c by 5.5 sigma. Remaining: Zero shift and sample displacement are neither fitted nor mentioned.
+- **XRD-6** not fixed. The formula itself is exact (6.9e-15 against enumeration of 3^8 stacks), but grep for 'origin' and 'boundary' in the docstring finds nothing about where block form factors must be referred. Remaining: One sentence on the origin convention.
+- **XRD-8** not fixed. Missing third phase, true 40/30/30, gives 57.2/42.8 with r_wp 0.601. No docstring text on normalisation to the listed phases, amorphous content or a missing phase. Flat data now returns 23/77 with r_wp 0.000 instead of zeros. Remaining: Documentation. Flat data should give NaN or a warning, not an arbitrary 23/77.
+- **PBX-2** not fixed. At the default 1e-6 M, BaSO4 and CaF2 as flux still give a selective window at every pH 0-14 (119 and 161 meV). The docstring does not state the activity convention. Remaining: Default activity or a warning for sparingly soluble salts, plus documentation.
+- **PBX-3** partly fixed. T different from 298.15 K without entropies and h2o_gibbs_eV now raises ValueError. With both supplied, Zn2+/ZnO at 353 K crosses at pH 3.59 or 4.52 depending on which undocumented entropy/water convention is used; the hand value is 4.52. Remaining: find_selective_leaching_window cannot be used above 298.15 K, and the entropy convention is undocumented (FS-13).
+- **PBX-5** not fixed. CaCO3, pH 10, 1e-2 M: is_thermodynamically_stable=True, energy 0.0, yet decomposition_products={'Ca2+': 1.0, 'HCO3-': 1.0} and dissolved_aqueous_products=('Ca2+','HCO3-'). Not explained in the report class. Remaining: Empty the lists for a stable phase or document them.
+- **SAT-01** partly fixed. K2CO3 on quartz and BaO on Al2O3 without product phases give status 'unknown', has_reaction_product_data=False and a warning. With product data the result is 'incompatible'. Remaining: There is no way to state that no products exist, so inert pairs such as Pt or Au never reach 'safe'. Correction by the second check: cont3.py. The guard is satisfied by any one phase that shares an element with both sides. K2CO3 on quartz at 1173 K without Si phases gives 'unknown'; adding only SiC gives 'safe', has_reaction_product_data=True and no warning. BaCuO2 in Al2O3 with only CuAlO2 in the pool gives 'safe', no warning; adding BaAl2O4 gives 'incompatible', -186.2 meV/atom.
+- **SAT-07** not fixed. Hoop stresses equal the closed form (6.000 and 4.891 MPa), but 1420 K/12 bar and 1470 K/10 bar in a 10/12 mm tube still return is_safe=True, and an evacuated 0.2 mm wall at 1472 K gives SF=inf, safe. Remaining: Design stress, creep and collapse are neither handled nor documented.
+- **SAT-08** not fixed. V0/V+/V2+ on 3 O sites: concentrations 3.000 + 3.000 + 1.155, delta = -7.15 on 3 sites. No warning. Remaining: Shared-site occupancy, or an error when the sum exceeds the site count.
+- **SAT-09** partly fixed. surface_concentration is now 1.000 for a Dirichlet surface. Uptake with the default 80 cells is unchanged against the exact series: -57.9% at Fo=1e-5, -31.4% at 3.5e-5, -12.0% at 1e-4, no warning. Remaining: Grid resolution or a warning at small Fo.
+- **SAT-10** not fixed. BaCO3 + TiO2 -> BaTiO3 with CO2 in the pool still raises "cannot balance target 'BaTiO3' non-negatively", closed or with O open. The message does not mention opening C. Remaining: By-products or a better message.
+- **SAT-11** not fixed. A-B-C-D test: three different non-direct precursor sets, two different first steps (-250 and -150 meV/atom), all report final_step -25.000. Docstring unchanged. Remaining: Documentation of the field as the inverse hull depth.
+- **SAT-13** not fixed. ttt_kinetics.py is byte-identical in the two commits, so the docstring still calls the rate exact. Not rerun. Remaining: A caveat on the isokinetic (additivity) assumption.
+- **SAT-14** not fixed. ttt_kinetics.py is byte-identical. evaluate_cct_and_critical_cooling_rate still has no site-density argument (signature printed). Not rerun. Remaining: Documentation or a site-density input.
+- **SAT-15** partly fixed. Formation-energy pool at T with auto-added container: -204.63 meV/atom, hand -204.632 (old: 'safe'). DFT total-energy pool: still a false -5724.06 'incompatible'. Pool with H298 only: -801.46 instead of -204.6. Remaining: The convention is guessed from 'any entropy non-zero', stated only in an inline comment, with no warning.
+- **SAT-16** not fixed. V_O 0.5 eV, 1200 K, 1e-15 bar: delta = -7.04e-5 with the default Nc=1 and -9.25e-7 with Nc=1.506e-3, a factor 76, as before. The 300 K reference is still undocumented. Remaining: Default value and documentation.
+- **SAT-19** not fixed. The module header still reads 'exact Carslaw-Jaeger series) across slab, cylinder, and sphere geometries'; the exact series accepts only slab and sphere. Remaining: One phrase in the header.
+- **SAT-20** not fixed. Pair reaction gives -136.400 meV/atom and lists leftover TiO2 0.0027; the exact stoichiometric optimum is -137.500. Same numbers in old and new code. Remaining: Solve for the kink instead of a 41-point grid.
+- **SAT-21** not fixed. ttt_kinetics.py is byte-identical between the two commits, so no edge flag exists. Not rerun. Remaining: A flag when the nose is at the grid edge.
+- **SAT-verifier-M1** partly fixed. BaTiO3 80 meV/atom above the hull in Au or MgO: attack 0, no longer blamed on the container, with a sample-instability warning. The pair-reaction function still reports ABO3 + inert C as reactive: x=0.02, -78.4 meV/atom, products AO+BO2. Remaining: evaluate_interfacial_pair_reaction still counts a precursor's own decomposition as an interface reaction.
+- **SAT-verifier-M3** not fixed. V_O(2+) and O_i(2-), approaching the stoichiometric point: code Darken factor 0.130, 0.048, 0.0050, then None; my defect-normalised factor stays at 1.013. Remaining: Definition of the factor, or documentation.
+- **SAT-verifier-M5** not fixed. Nc 1.5e-3, 1200 K: donor 0.05 per f.u. gives Ef-Ec = 0.148 eV, 0.2 gives 0.291 eV, identical to the original report (Fermi-Dirac 0.292 and 0.805). No text on Boltzmann statistics. Remaining: Documentation or a warning.
+- **SAT-verifier-M6** not fixed. invert_spherical_diffusion_alpha(1e-15) still returns 4.768e-7 for Carter, Ginstling-Brounshtein and Jander; the right value is 9.5e-8. Remaining: No practical effect.
+- **XRD-verifier-M2** partly fixed for cell mismatch, but regressed for phases that are listed and absent. MgO/Si true 50/50 with cell error +0.1 to +1.4% gives 49.9-50.2 (old 44.8 to 1.3). Lines 1.5, 2 and 4 times broader still give 44.1, 39.2 and 26.5. Remaining: Width mismatch is neither handled nor documented. Similar lattices can be swapped (FS-5), and non-uniform grids are not refined (FS-6). Correction by the second check: fs6.py, pure sample with counting noise, lines 1.2 times broader than simulated. Pure MgO, list MgO+NiO: NiO 4.8 wt% (old 0.2). Pure SrTiO3, list +LaFeO3: 6.6-7.9 (old 2.0). At 1.5 times: NiO 11.0-11.6 (old 0.5), LaFeO3 14.4-15.9 (old 5.2). See 'missed'.
+- **VER-1** partly fixed. New checks: Te f0, Fe f'/f'', MgO/Si absences, Fe E0. In-memory errors that still pass the record and all unit tests: LP factor = 1, Mg form factor replaced by Ca (record only), CO3^2- off by 20 kJ/mol, 51 extended ion energies off by 2 eV, all f'/f'' set to 0 or -3x except Fe. Remaining: No comparison with a published powder pattern or tabulated ion energies. See FS-14.
+
+### Status: tests, cross-checks and documents (WP10)
+
+Fixed: CT-2, SAT-12, CT-3, CT-4, CT-8, CT-10, CT-13, CD-2, MF8, CD-5, CD-8, CD verifier item 1, CD verifier item 2, CD verifier item 3, PSV-1, eos-gas-8, PSV-2, PSV-3, PSV-4, PSV-5, PSV-6, PSV-10, PSV-11, PSV verifier M1, PSV verifier M2, PSV verifier M4.
+
+- **VER-1** partly fixed. Real rocksalt MgO, unmixing and leaching-window calls are now in the record. But Lorentz factor 1/cos dropped (X05), Debye-Waller sign (X06), s x2 (X07), Cu Ka1 = 1.5450 A (X08) and dGf(CO3^2-) +20 kJ/mol (B05) still survive tests and record. Remaining: No published intensity, wavelength or ion energy is compared. Unmixing mixes patterns from the same simulator.
+- **CT-1** partly fixed. 63 own mutations in the seven synthesis modules: 16 killed, 47 survive tests and record. Killed now: Matthews-Blakeslee 8pi, BCF length, Grove um/h, CNT barrier, JMAK u^3. Survive: BCF growth rate x1e4 (V11), Hertz-Knudsen um/h (V14), annealing Arrhenius sign (A06), buffer entropies (A07), ampoule fill at 298 K (C08). Remaining: Absolute growth rates, buffers, Arrhenius law, XRD intensities and ion table are unprotected.
+- **CT-5** not fixed. tests/test_synthesis_suite.py still asserts |res - ht| <= 1e-12 with good = ht, the same object. Header line 9 and the inline comment still promise 'O(log N) vs direct O(N^2)'. Hendricks-Teller intensity x1.004 (X12) passes tests and record. Remaining: Move the direct sum into the unit test, or correct the comment. The record tolerance was loosened from 1e-8 to 5e-3.
+- **CT-6** partly fixed. Unmixing, find_selective_leaching_window, +1/4 slope and JMAK are now evaluated in cross_check.py. Remaining: New false claim: the container record and references.md say Pt oxide pressure is compared, but evaluate_pt_volatile_oxide_pressure_bar is never called there (FT-7).
+- **CT-7** partly fixed. Carter kinetics has its own ODE; Grove, MB and Ni/NiO have references. pKa and water window still compare the ion table with itself, declared analytic: CO3^2- +20 kJ/mol (B05), H2O -228.57 (B06) and wrong Bi3+/Eu3+/Ce4+ (B07) all survive. Remaining: Assert pKa2 = 10.33, E0 values and dGf(H2O) against numbers not taken from the table.
+- **CT-9** not fixed. tests/test_vapor_growth.py (about lines 147-171) still uses builtin max(max_err_g, abs(...)) starting at 0.0, so NaN is dropped there. A NaN Gibbs energy (V18) is now caught, but by a different test and by two records. Remaining: Replace the accumulator with worst(). Practical exposure is small because of the other catches.
+- **CT-11** partly fixed. CHANGELOG 0.12.0 lists the modules; all 92 names exist. The 12 references of section 18 match Crossref (authors, volume, pages, year, DOI). Suite title updated. Remaining: No prose documentation: physics_validation.md does not mention the new modules, README only in the generated matrix row.
+- **CT-12** not fixed. The records still give no tolerance origin and no negative control, and several tolerances were loosened by merging components (1e-8 to 5e-3; 1e-10 to 1e-4; 1e-8 to 1e-4). Remaining: See FT-6.
+- **CD-1** partly fixed. The record now builds the transfer matrix from Boltzmann energies. J sign (M18) gives 0.96 and patch size ignored (M19) gives 0.46 against 1e-11: killed by the record. Unit tests kill neither. Fidelity counting only AB (M20) survives both. Remaining: Fidelity is unprotected; the deleted 1602847 Ising test was not restored, although that file still passes unmodified.
+- **MF9** partly fixed. A flipped Boltzmann sign (M18) no longer passes: record error 0.96 against 1e-11. Remaining: Unit tests alone still pass; fidelity (M20) unprotected.
+- **CD-3** not fixed. The formulas that survived before still survive: solid-solution base energy sign (M13), mixing term x2 (M14), crystallized fraction 1-f for line compound and solid solution (M15, M16), least instead of most supersaturated competitor (M22). None is killed by tests or record. Remaining: Path window, solid-solution branch and evaporation need reference values. My own integrations agree with the present code.
+- **CD-4** not fixed. 2D nucleation supersaturation x0.5 (M17) and zero-mole component handling (M23) survive. Of 22 melt_growth mutations only M02, M18 and M19 are killed. Control k_BT x1.1 (MC1) is killed by test and record. Remaining: Nucleation and most older formulas have no absolute check.
+- **CD-6** partly fixed. Version is now 0.12.0 and the new functions are listed. Remaining: Behaviour changes are missing: XRD anomalous dispersion default on, lattice-strain unmixing default, CVD equilibrate default, AlO2- moved, max_iter 120 to 500, min_bulk_weight 0.5 to 0.55, changed partition/Scheil/domain numbers (FT-7).
+- **CD-7** not fixed. Nine FLEX mutations against the matching tests and the suite: 8 survive, including pin target zero in mode='full' (F08), coarse scan failure labelled Stoner (F06), Stoner factor at full interaction (F01), invented stage-2 eigenvalue (F05). Only the missing-irrep status (F03) is killed. Remaining: The FLEX fixes can still be undone without a failure. I ran narrow -k selections because the full files take 230 s.
+- **CD-9** partly fixed. Six assert_falsifiable calls in test_melt_growth.py; strong attraction now has one. Remaining: Inverse feed and Wulff have none. The FLEX test header still says 'Each check has a negative control', which is not true.
+- **CD verifier item 4** partly fixed. Override/map tests are back; J sign and patch size are caught by the record. Remaining: Fidelity AB-only (M20) still survives. Copying the old Ising test back would cost nothing, it passes.
+- **CD verifier item 5** not fixed. The inverse-feed 'independent chemical potential balance' still calls the module's own chemical_potentials_eV and excess_chemical_potentials_eV. Remaining: Write the potentials out in the test.
+- **CD verifier item 6** not fixed. docs/cross_verification_matrix.md:35 and the .ja file still list Gibbs-Duhem and 1D Ising Markov; physics_validation.md:194-195 still says 75/75, 172 checks, 18 literature. Actual: 85, 194, 20. Remaining: Update both documents in both languages.
+- **CD verifier item 7** not tested. C++ guards behind the Python guard; cpp/ is unchanged by the fix commit. Remaining: Not run.
+- **PSV-7** not fixed. Rydberg to Hartree (P20), GPa conversion 1/150.2 (P21) and O2/N2 entropies swapped (P22) still survive tests and records. Remaining: Pin these constants to external numbers.
+- **PSV-8** partly fixed. Metastable host (P11), transition filtering (P12) and upward crossing (P14) are now killed. All probe displacements dropped (P23) still survives. Remaining: LP limits (P01 to P06), displacements, open-element check (P18).
+- **PSV-9** not fixed. bm_entries still asserts dH - dE - PdV = 0 (tests/test_phase_stability.py:203-213), an identity. The '# analytic: identical NIST-JANAF' tag at tests/test_vapor_growth.py:97 is unchanged. Remaining: Assert dE against an outside number and correct the tag. The Fe/FeO case uses a synthetic hull.
+- **PSV-12** partly fixed. The host, transition and upward-crossing branches now have tests. Remaining: grep: no test or cross-check uses b0_prime_fixed=, refine_transitions=, .trajectory( or enthalpy_eV_per_atom(; pivot cap and tau-list branches also untested.
+- **PSV verifier M3** not fixed. docs/physics_validation.md:194-195 still reports 75/75 modules, 172 checks, 18 literature; actual 85, 194, 20. Remaining: Update .md and .ja.
+- **PSV verifier M5** not fixed. The Landau parity test still uses only a mirror, for which R equals its inverse. Remaining: Add an operation that is not its own inverse.
+- **RL-8** partly fixed. The metastable-host bug is now caught (P11 killed). A probe builder that ignores all displacements (P23) still passes everything. Remaining: Assert displaced coordinates of a probe structure.
+- **flexfix-8** not fixed. The pin test still calls noninteracting_reference, the same code as the tested target, and calls it independent. Zero pin target in mode='full' (F08) survives, also with the pin_holds selection. Remaining: Use a separate Fermi sum.
+- **VK-5** partly fixed. Independent BVP, MB root, Grove factors and Rayleigh now reject V08, V12, V15 and V16. Remaining: Survive: BCF growth rate x1e4 (V11), spiral spacing (V13), Hertz-Knudsen hour/minute (V14), nm/min field x60 (V17), parasitic margin sign (V05), drift limit (V09).
+- **GAS-7** partly fixed. A new scale test (1e-9 mol feed) fails on the old source, and feeds down to 1e-14 mol agree with 1 mol within 2.2e-16. NaN Gibbs energy is rejected. Remaining: Undoing the three feed-scale changes separately or together (V01, V02, V03, V19) passes all tests.
+
+### FH-1: New unknown-open-element guard makes container and interface audits crash for oxygen-free samples
+
+- Status: **partly confirmed**, crash; introduced by the fix: true
+- Location: src/equipoise/phase_stability.py:772-778; callers src/equipoise/container_compatibility.py:308, :352 and solid_state_synthesis.py:351
+- Claim: The container audit raises only when O2 gas is the only O-bearing entry in the pool. A pool with no O at all works, and so does one with any oxide. The report's text says any oxygen-free sample and container fails, which is too wide. The pair function and rank_precursor_reaction_pathways (a caller the report did not list) raise for every oxygen-free pool with an explicit open O potential.
+- Evidence: v1.py, my own pool: MoS2, Mo, S, Au2S, Au, Pt, PtS at 900 K with the default p_o2_bar.
+New code:
+'Pt no O in pool -> safe'
+'Pt pool+O2 -> ValueError open_chemical_potentials_eV specifies element(s) ['O'] absent from entries'
+'Pt pool+O2, pO2=0 -> safe'
+'Pt pool+O2+MoO3 -> incompatible' (no error)
+Au raises in the same single case.
+The old code returned a verdict in every case.
+evaluate_interfacial_pair_reaction(Ni, Al, open O) raises with and without O2 in the pool. Old: (-600.0, ('NiAl',)).
+rank_precursor_reaction_pathways(NiAl from Ni+Al, open O) also raises. Old: -600.0.
+By reading, O is coupled only when some pool entry contains O (any_has_o), so an oxygen-free pool never reaches the guard.
+- Impact: Low to moderate. It needs an oxygen-free system with O2 listed but no oxide, or an explicit open O on a metal pair. It fails loudly with a clear message. Workaround: p_o2_bar=0, or add an oxide. Callers should drop absent open elements.
+
+### FH-2: target_irrep retry runs an unconverged Arnoldi solve without a flag and can still report an existing mode as not found
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/fluctuation_instability.py:743-776 (FLEX), :508-540 (Eliashberg); warnings at :778-783
+- Claim: When the target irrep is missing, the gap is solved again with n_eig = max(3*gap_n_eig, 12) but the same gap_max_iter=40. That solve normally does not converge for 12 modes, and its converged flag is neither checked nor reported. The result can be a false target_irrep_not_found, which depends on the seed. The user is told that the mode was not found, not that the solver stopped early. Setting gap_n_eig=12 directly at 40 iterations can also give a wrong eigenvalue without a warning.
+- Second check adds: As stated, and stronger. For the B2g channel at nk=16 the default retry failed for every seed in both systems I searched. If the user raises gap_n_eig to 12, the search can silently return an eigenvalue with the wrong sign. The retry's converged flag is never read.
+- Evidence: f4.py, five FLEX cases of my own (nk 16 or 20) against a converged n_eig=24, max_iter=600 reference. Solves with the retry settings (n_eig=12, 40 iterations): 'retry-like solves 30 unconverged 30 with a wrong or missing irrep 13'. In one of them A1g=0.102 is missed.
+f11.py, search for B2g with default gap settings, nk=16, (t2, U, n) = (0.15, 3.2, 0.85) and (0.2, 3.0, 0.8), h_ij = -t2 on second neighbours: 8 of 8 seeds return target_irrep_not_found. The reference values at kT=0.05 are 0.05206 and 0.01841.
+gap_n_eig=12, max_iter=40: 6 of 8 runs report a wrong eigenvalue, e.g. -0.08115 instead of +0.05206 and -0.01895 instead of +0.01841, with 'nwarn 0'.
+In two other systems the unconverged retry gave the right values (12 of 12 solves).
+- Impact: Low to moderate. Only subleading channels with small eigenvalues are affected, so no false instability results. A user comparing channels gets 'not found' or a wrong value. Raising gap_max_iter for the retry and reporting gap convergence would solve most of it.
+
+### FH-3: QE vc-relax stopped after the first step still pairs the first energy with the second cell
+
+- Status: **confirmed**, robustness; introduced by the fix: false
+- Location: src/equipoise/phase_stability.py ~:1290 (if not cell_blocks: cell_blocks = list(cell_pat.finditer(txt)))
+- Claim: The fix takes the last CELL_PARAMETERS block before the final energy. After one completed step there is none before it, because the starting cell is printed only as 'crystal axes' and 'unit-cell volume'. The new fallback then takes the first block of the whole file, which is the cell of step 2. Energy and volume again belong to different cells, with no warning. The old code had the same error. The fallback should use the initial unit-cell volume instead.
+- Second check adds: As stated. I rate it robustness, as the earlier audit rated eos-gas-5. The module documents 'converged' outputs only, and metadata['bfgs_converged'] is False. The new docstring sentence 'volume consistent with that final converged energy step' is wrong for this one case.
+- Evidence: q1.py, my own synthetic vc-relax with cells of 60, 55, 52 and 51 A^3, written with CELL_PARAMETERS in angstrom, bohr and alat, cut after n energies.
+New code: 'n 1 V 55.0 expected 60.0', 'n 2 V 55.0 expected 55.0', 'n 3 V 52.0 expected 52.0', 'n 4 V 51.0 expected 51.0'. All three units behave the same.
+Old code: n=1, 2 and 3 are all wrong.
+The correct 'unit-cell volume = ... (a.u.)^3' is in the text, but the fallback takes the first CELL_PARAMETERS block of the whole file.
+- Impact: Narrow: a vc-relax that ended after exactly one energy. The error is then large and silent unless the metadata is checked. It is a one-line fix: use the initial unit-cell volume when no block precedes the energy.
+
+### FH-4: Landau fit silently stopped extrapolating P_c when the grid lies below the transition, and misses softening modes with relaxed points
+
+- Status: **partly confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/phase_stability.py:2180-2205 (fit_landau_soft_mode_pressure)
+- Claim: Returning None when the grid does not bracket the transition is what the handoff asked for, so it is a deliberate change and not a coding error. The defects are that it is undocumented and comes without a warning, and that the collapsed-point extrapolation covers only modes that stiffen with pressure.
+- Evidence: l1.py, exact quartic data.
+Stiffening mode, true Pc=12, grid (0,4,9): new 'Pc=None ext=False nwarn=0', old 'Pc=12.0 ext=True'.
+Softening mode, true Pc=30, grid (0,10,25): new None, old 0.0 (wrong).
+Mirror case: softening, relaxed points (0,8,20,30), true 14, two fitted points with A=-6.6 and -17.6: None.
+Stiffening relaxed (0,6,14,25), true 11: 11.0 with ext=True. Old: 14.
+AUDIT_HANDOFF.md:84 (PS-6) asks for this behaviour: look for a sign change in both directions and return None if there is none. The docstring and CHANGELOG do not mention that extrapolation was removed.
+- Impact: Low to moderate. No wrong number is returned, and the per-pressure A values allow extrapolation by hand. Users who relied on the flagged extrapolation lose it without notice.
+
+### FH-5: Tc search reports instability_found although refinement failed and the bracket is far wider than kt_rel_tol
+
+- Status: **partly confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/fluctuation_instability.py:983-1003 and the final interpolation
+- Claim: The status is justified, because a converged bracket does contain the crossing. The result does expose the failure: bracket_kT shows the width and a warning names the failed refinement. What is missing is a machine-readable 'not refined to tolerance' flag. eigenvalue_at_solution is not an evaluated number, which repeats flexfix-verifier-3 and predates the fix.
+- Evidence: f5.py, own case t2=0.12, U=3.4, n=0.86, target 0.45, reference kT 0.092839. Points within 3% of the root were forced unconverged.
+New: 'instability_found kT=0.092846 eig=0.45 br=(0.08870, 0.09563) nev=20', plus a 'Stage 2 refinement ... failed' warning. The error is 0.01% and the bracket is 7.5% wide against kt_rel_tol 1%.
+Old: kT=0.09565 (3.0% high), with a bracket that does not contain the root, 10 evaluations.
+Both new bracket ends are converged points on either side of the target. By reading, eigenvalue_at_solution equals the target by construction.
+- Impact: Low. The returned kT was accurate to 0.01% in my case. The cost is about twice as many FLEX solves. The failures were injected.
+
+### FH-6: Host-conflict check ignores bulk modulus and reference pressure, so a same-name host can still give thousands of eV
+
+- Status: **confirmed**, robustness; introduced by the fix: false
+- Location: src/equipoise/phase_stability.py:1724-1740 (estimate_dilute_substitution_solubility)
+- Claim: The new check raises if a host object has the same name as a hull entry but another energy or volume. It does not compare bulk_modulus_GPa, bulk_modulus_prime or reference_pressure_GPa. At nonzero pressure these change the enthalpy, so the hull and the probe use different host enthalpies, and the difference is divided by the small probe fraction. The result is absurd, but it is returned with host_is_on_hull=True.
+- Second check adds: As stated. The solubility becomes 1.0, full occupation of the site, with host_is_on_hull=True. The gap was there before the fix, and the new check closes only the energy and volume part of it.
+- Evidence: s1.py, LiCoO2-type host with 12 formula units per cell, equal name, composition, energy and volume. The hull entry has no bulk modulus and the host object has 150 GPa.
+'FH6 P 5.0 pool noB host B -194.1738 True y 1.0'
+'FH6 P 20.0 pool noB host B -2731.6327 True y 1.0'
+Reference with identical entries: 1.0072 eV at 5 GPa and 1.629 eV at 20 GPa.
+At P=0 all variants agree (0.8 eV). The old code gives the same wrong values. With consistent entries, 200 random cases agree with a HiGHS hull slope to 5.8e-11 eV.
+- Impact: Low. It needs two versions of the same phase and P > 0. The enthalpy is visibly absurd, but the solubility value alone looks plausible. Comparing the enthalpies at the working pressure would close it.
+
+### FH-7: Ordinary noise in probe energies makes stable hard modes 'first-order' with NaN equilibrium Q
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/phase_stability.py:2150-2180 (is_first_ord = b_val <= 0.0)
+- Claim: Any fitted B <= 0 is now declared a first-order transition, and equilibrium_Q and the minimum enthalpy become NaN. For small probe amplitudes the quartic term is far below the DFT noise, so the sign of B is random. A mode that is clearly stable (A > 0, energies rising with Q) is then flagged first-order in about 40% of the points. The old code returned Q=0 there, which was right. The uncertainty of B is not considered. The critical pressure itself is not affected.
+- Second check adds: As stated, but the rate depends strongly on Q and B. It is a few to 20% of the points for probes at Q of 0.3 to 1. The 40% in the report belongs mainly to small amplitudes (Q of 0.1 to 0.5). It appears when the noise-induced error of B is comparable to B.
+- Evidence: l1.py, stable mode A=2+0.3P, B=+3, 300 noisy data sets at 3 pressures. Listed: fraction of points flagged first-order, and fraction of reports with a warning.
+noise 0.02 meV/atom, Q (0.4,0.8): 0.002 and 0.007
+noise 0.05, Q (0.4,0.8): 0.129 and 0.35
+noise 0.02, Q (0.3,0.6): 0.198 and 0.483
+noise 0.1, Q (0.5,1.0): 0.087 and 0.243
+noise 0.1, Q (0.4,0.7,1.0,1.2): 0.041 and 0.123
+Old code: no NaN and no flag. Its Pc was wrong (0.0) in all of them.
+- Impact: Low to moderate. Energy differences within one cell are usually more precise than absolute DFT energies, so noise of 0.05 meV/atom is pessimistic but possible. The consequence is a false warning and NaN fields; P_c is not affected.
+
+### FH-8: The QE parser fix and most FLEX search fixes have no regression test: the old code passes
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: false
+- Location: tests/test_phase_stability.py; tests/test_flex_occupation_pin_and_guards.py; tests/test_fluctuation_streaming_and_instability.py
+- Claim: The commit adds one phase_stability test (host, polymorph, reference pressure, Landau) and one FLEX test (nonexistent irrep). Nothing tests the repaired QE parser, the alpha factor of unconverged NumPy runs, the order of the convergence and Stoner checks, the stage 2 bracket or the Stoner bracket. The guards for unknown open elements, host conflicts, grid nodes, collapsed Landau points and first-order flags can also be removed without any test failing.
+- Second check adds: As stated. For the NumPy Stoner bug it also holds when the two complete FLEX test files are run.
+- Evidence: mutrun.py on my own copy, running four test files (29 tests) and the phase_stability check record.
+'old QE parser ran [29] fails [] | CC 7.1e-15 PASS'
+'no open-el guard ran [29] fails []'
+'B<=0 flag off ran [29] fails []'
+Control: 'host term old' fails 1 test and 'E(V) x2' fails 1 test plus the record.
+fxmut.py, both complete FLEX test files with the NumPy bug restored (alpha at full U, Stoner check before convergence): "['15'] [] OK 721".
+I did not finish the stage 2 mutant on the complete files. The report ran it on selected tests only.
+- Impact: The present code is correct in these places. A later refactoring could bring back the false Stoner verdict or the doubled composition without CI noticing.
+
+### FH-9: The 'independent' Birch-Murnaghan and hull record uses the module's own GPa*A^3 constant
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: false
+- Location: src/equipoise/cross_check.py:4603-4672 (record at :5439)
+- Claim: The rewritten record evaluates its own strain formula and a signed hull distance, which is a real improvement. But the reference uses EV_PER_GPA_ANGSTROM3 from phase_stability, so an error in that constant cancels. The P*V term, all transition pressures and the pressure hull depend on it. The new unit test also builds its expected P_c from the same constant. The Rydberg constant of the QE parser is not checked either. Comparing with e*1e21 from CODATA would close it.
+- Second check adds: As stated. The record tests the E(V) and P(V) formulas, the inversion and the hull distance, but not the GPa*A^3 or Rydberg constants.
+- Evidence: mutrun.py, own mutants.
+'EV const x1.05 ran [29] fails [] | CC phase_stability_birch_murnaghan_and_pdv_hull 6.2e-14 PASS'
+'RY 27.2 ran [29] fails [] | CC 7.1e-15 PASS'
+Negative control: 'E(V) x2 ... CC 0.5000000000000008 FAIL'.
+By reading cross_check.py, k0_ev_ref, h_p_exact and h_ref_ab all use ps_mod.EV_PER_GPA_ANGSTROM3, so the constant cancels.
+The constant itself is right: 1/160.2176634. My scripts use 1e-21/1.602176634e-19 and agree with the module to 7e-13 eV.
+- Impact: Low today, because the constants are correct. One assertion against CODATA for each constant would close it.
+
+### FM-1: Any liquid component with 0 moles stops solid-solution crystallisation completely: 0 crystal, no error
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, simulate_flux_evaporation_and_cooling, _solve_y_at_dn (checks float(np.min(n_rem)) <= 0.0) and the below-solidus lstsq test
+- Claim: The new two-phase solver requires every component of the remaining melt to be strictly positive. If any endmember of the liquid model has zero moles (undoped member of a dopant series, or an unused second flux), every trial fails, the scan stops at its first point, and the function returns no crystal at every temperature. The below-solidus test also fails, because the missing component is treated as a possible liquid. The only signs are is_saturated=False and a negative driving force. The old code handled this correctly.
+- Second check adds: As stated. Only simulate_flux_evaporation_and_cooling with a SolidSolutionPhaseSpec is affected, and only for components that are exactly 0 at the start of a step.
+- Evidence: a1.py: (Ni,Mg)O from KF, 2000->1500 K. Own yield for pure NiO is 0.042915.
+NEW with MgO=0: 'fu 0.000000 onset None dg_end -0.0143 sat False'. With MgO=1e-10: 0.042915.
+NEW with an unused KCl=0 in the liquid model, NiO .28, MgO .02: 'fu 0.000000 onset None'. With KCl=1e-9: 0.079386, which equals my sequential flash (b1.py, 0.07939).
+OLD gives 0.042915 and 0.074102 for the same inputs.
+The liquidus and path-window functions handle the zero correctly (1542.37 K and 1105.57 K, both equal to my values). Only the flux function is affected.
+b14.py: 1e-20 mol of dopant works, and so does a strongly preferred dopant that is used up during the ramp. The failure needs an exact zero.
+- Impact: High. An undoped series member or an unused flux in a shared liquid model silently gives zero yield. Passing 1e-10 mol instead of 0 avoids it.
+
+### FM-2: Flux function with `sublattice` breaks element balance when site_multiplicity differs from the endmember coefficient: oxide yields are halved
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, simulate_flux_evaporation_and_cooling, sub_n_mat construction (nu_fixed[lc]=0, then col[lc] += site_multiplicity)
+- Claim: The host amount removed from the melt is wrong in two cases: (a) an endmember holds more than one site cation and M counts cations; (b) the substituted element also sits on another site. Per-cation endmembers on a fully substituted site are right. For (a), M=1 is an undocumented workaround.
+- Evidence: a2.py, Sm2O3 from PbO to 1400 K, own undoped yield 0.265976.
+NEW, Sm2O3 endmember, M=2: fu 0.132988; the melt loses 0.53195 Sm while the crystal holds 0.26598; sat True. M=1 gives 0.265976. OLD with M=2: 0.265976.
+Per-cation endmembers (SmO1.5, M=2): balanced, fu 0.053975, dopant removed.
+Per-cation endmembers with Cr on the octahedral site of Y3Al5O12 (M=2 of 5 Al): NEW removes 'Al 1.989, Cr 0.011' per formula unit where 4.989 Al is needed, fu 0.04988 against 0.04685. OLD removes 5.0 Al.
+The garnet case involves no convention question.
+- Impact: High for sesquioxide endmembers (yield halved) and for partial-site doping in garnets. No warning is given and is_saturated is True.
+
+### FM-3: Solid-solution step returns an unconverged composition and amount silently when one step solidifies most of the solute
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, _solve_y_at_dn (damp = 0.5, 45 iterations, then `return y_cur, dg`), and the 15-iteration droplet test
+- Claim: The fixed point fails when one step moves more than about 75 % of any single species into the solid, including a minor preferred one. 'Negligible for ramps' holds with flux present, but not near a melting minimum or eutectic. The old code was worse at these holds, so this is an incomplete repair.
+- Evidence: a3.py, own Rachford-Rice flash, published fusion data, one hold.
+Cu0.6Ni0.4 at 1500 K: exact fs 0.84151, y_Cu 0.58900; code 0.88347, 0.56266, dg 9.3e-3, sat True.
+Olivine Fo50 at 1700 K: exact 0.72357, y 0.64703; code 0.85831, 0.57593.
+Fo50 in 50 % flux at 1300 K: exact 0.41412, 0.59125; code 0.34000, 0.72368.
+b2.py shows the condition is per species, not total solute: MgO .003, NiO .297, KF .7 at 1400 K crystallises 42 % of the solute but 85 % of the Mg: y_Mg 0.01997 exact, 0.02273 code.
+Ramps from flux are accurate (b1.py, worst error 1.3e-4).
+Ramps near a melting minimum are not: see status_corrections, MN-verifier-1.
+- Impact: Moderate to high. Yield errors of 5-20 % and composition errors up to 0.13 for a start below the liquidus. Near a melting minimum almost the whole charge is booked as solid.
+
+### FM-4: Line compound with a k>1 dopant: a step from a supersaturated melt stops when the dopant runs out, yield up to 10 times too low
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, _equilibrate_step Branch B (dn_hi = 0.999999 * min(state/nu0), `if not bracketed: return ... dn_hi`)
+- Claim: The dopant is now taken from the melt with the composition frozen at the start of the step, so the step length is limited by dopant exhaustion. For partition ratio k one step can crystallise at most about n_A/k, however small the dopant amount is. The still supersaturated melt is returned. This is the MN5 defect moved to line compounds. The old code gave the right yield here, with a wrong dopant balance. The yield recovers after about three further sub-steps, when the dopant has become negligible.
+- Second check adds: As stated. The factor was 4 at a first grid point and 8 with n_substeps=1 in my runs. Default ramps that start above the liquidus end correctly.
+- Evidence: a4.py, A .35, B .002, flux .648, own Rayleigh integration.
+Hold at 1400 K, k=12.3: own fu 0.13054; NEW first point 0.03036 (dg -3.2e-2, sat True), second 0.05642, third 0.13055; OLD 0.12787 at once.
+Hold, k=3.56: own 0.13003; NEW first point 0.10032 with sat True.
+One-step ramp 1600->1300 K, n_substeps=1: own 0.21037; NEW 0.02542 (sat False); OLD 0.20794.
+The default 4 sub-steps give 0.21037 at the end for 2 to 12 points, and y_B 0.009507 against own 0.00951.
+The old code had the yield about right but the dopant content 10-18 times too high (0.098 to 0.174).
+- Impact: Moderate. It affects the first grid point of runs that start supersaturated, and runs with one sub-step.
+
+### FM-5: Solid-solution path window can still run out of steps and report no co-precipitating phase, also at the default 64 steps
+
+- Status: **confirmed**, wrong_result; introduced by the fix: false
+- Location: src/equipoise/melt_growth.py, compute_crystallization_path_window, solid-solution loop `for _ in range(n_steps)` with dxi capped at 0.90*max_dxi
+- Claim: The step is capped at 90 % of the scarcest consumed species. A minor species that the crystal strongly prefers keeps the steps small, the fixed number of steps is used up before co-precipitation, and the last liquidus is returned as the co-precipitation temperature with phase None. The error does not fall steadily with n_path_steps. This was reported earlier (CD verifier item 2) and is only partly repaired. On my main case the old code at 64 steps still named the right phase, 34 K off.
+- Second check adds: As stated, but the main Si-Ge-Sn case is a regression: the old code was within 0.3 K there and named F_s, the new code is 43.9 K too high with phase None. Other realistic systems are much better than before.
+- Evidence: a5.py and a5b.py, own RK4 path, default n=64.
+Si/Ge/Sn .05/.45/.5: own T_cop 503.35 K; NEW 547.26 K, phase None; OLD 503.09 K, F_s.
+.01/.3/.69: NEW 508.14 K, None. .1/.2/.7: NEW 507.02 K, None. OLD gives 500.00 K, None, for both.
+Six other systems at n=64 (NiO-MgO-KF three times, Cu-Ni-Bi twice, PbTe-SnTe-Te, ZnTe-CdTe-Te: seven runs in all) agree within 0.01 K with phase F_s; the old code was off by 0.4 to 13 K on the three I ran there.
+n=16: NiO .295, MgO .005, KF .7 gives +20.5 K, None.
+n=256 gives 503.35 K and F_s in all three Si-Ge-Sn cases.
+- Impact: Moderate. Three of my ten cases at the default returned 'no competitor'. The window is too short, which is the safe side. n_path_steps=256 cured each of them.
+
+### FM-6: Line-compound path stops at 99.9 % of the solute: refractory crystals from low-melting flux get an end temperature up to 334 K too high and 'no competitor'
+
+- Status: **confirmed**, wrong_result; introduced by the fix: false
+- Location: src/equipoise/melt_growth.py:1211, xi_max = 0.999 * min(xi_limits), and the final return with coprecipitating_phase=None
+- Claim: The scan ends when 0.1 % of the initial solute is left. If the eutectic liquid holds less than that, which is normal for a refractory solute with a heat of fusion of 0.5-1 eV in a low-melting flux, no co-precipitation is found. The liquidus of that arbitrary last melt is returned as coprecipitation_temperature_K. The result does not say that the path was cut. The old code did the same, and the earlier audit missed it.
+- Second check adds: As stated. It occurs when the eutectic solute content is below about 0.1 % of the starting solute.
+- Evidence: a6.py, own ideal eutectic from x_A(T)+x_F(T)=1, published or typical fusion data.
+Si from In, x=.1: own 429.74 K, x_E 2.8e-5; code 476.08 K, phase None, crystallised 0.0999.
+Si from Ga: own 302.91 K; code 476.08 K, None.
+Al2O3 from a 793 K flux (KVO3-like), x=.2: own 793.00 K; code 951.24 K, None, the same with n_path_steps=2000.
+Correct where the eutectic liquid holds more than 0.1 % of the starting solute: Si-Sn at x=.05 (505.01 K), TiO2 (792.74 K), NiO (968.58 K), Al2O3-PbF2 (1101.81 K), all F_s.
+The old code prints identical numbers.
+- Impact: Moderate. Si from In or Ga and oxides from low-melting vanadates are normal cases. The end temperature is 46 to 173 K too high here, on the safe side, and 'no competitor' is false.
+
+### FM-7: is_saturated is always True at the first grid point once any crystal forms, even far from equilibrium
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: false
+- Location: src/equipoise/melt_growth.py, first FluxGrowthTrajectoryStep: is_saturated=bool(dn0 > 0.0 or dg0 <= 1.0e-9)
+- Claim: Later steps test |dG| <= 1e-4 eV. The first step does not test dG at all once some crystal has formed, and any negative dG also passes. The first step is the one with the largest increment, where FM-3 and FM-4 occur, so the flag hides exactly those failures. This is what is left of the flag problem in MN5.
+- Evidence: a3.py: olivine Fo50 at 1750 K, first point 'fu 0.68000 ... dg 9.1e-02 sat True' (exact fu 0.60312). The second point, with the same fu, gives 'sat False'.
+a4.py: 'hold T 1400 k=12.34: 0.03036, dg -3.2e-02, True', then '0.05642, dg -2.5e-02, False'.
+b2.py: (Sr,Ca)TiO3 at 1500 K gives 'dg -1.14e+00 sat True' at the first point.
+The code line is is_saturated=bool(dn0 > 0.0 or dg0 <= 1.0e-9) for the first step, and abs(dg_end) <= 1e-4 for later steps.
+- Impact: Moderate. driving_force_eV_per_fu is reported correctly and shows the problem, but the flag says the opposite at exactly the step where FM-3 and FM-4 occur.
+
+### FM-8: Partition solver raises RuntimeError for strongly disfavoured species (more than about 155 kT), also without interaction
+
+- Status: **confirmed**, crash; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, _minimize_sublattice_free_energy polish loop (60 iterations, step limited to 2 in ln y, start clipped at 1e-15)
+- Claim: The first stage clips y at 1e-15 (ln y = -34.5) and the polish can move ln y by at most 120, so any species whose equilibrium ln y lies between about -155 and the cut-off at -680 cannot converge and the call fails. This also happens for omega=0, where the answer is a closed formula. Above the cut-off the species is dropped and the call works, so the failure is a band. The old code returned about 1e-15, which was harmless. The Scheil, inverse-feed and flux functions inherit the error.
+- Second check adds: As stated, and it also affects the vapor partition function. For omega != 0 the failure has moved from about 20 kT to 155 kT, so only the omega=0 case is a regression.
+- Evidence: a8.py, closed-form reference ln y = ln(x_B/x_A) - dE/kT.
+At 500, 1000 and 1500 K, with w=0 and w=.05 eV: 20 to 150 kT are right to 2e-10 in ln y; 155, 160, 180, 250, 400, 600 and 680 kT all raise RuntimeError; 700 and 900 kT return 0.
+At 1000 K the band is about 13.4 to 59 eV, at 500 K about 6.7 to 29 eV.
+A 20 eV penalty at 1200 K makes the Scheil and flux functions raise (residual 4.258 eV). The old code ran.
+The old code returned about 1e-15 for w=0. With w=.05 it raised at 20 kT, a case that now works.
+vapor_growth.solve_vapor_solid_partitioning uses the same routine and also raises, at 12 eV and 800 K (b15.py).
+- Impact: Low. It needs a forbidding penalty of roughly 7-60 eV. It fails loudly.
+
+### FM-9: The new melt_growth code is almost untested: 15 of 16 mutations pass the unit tests and the cross-check
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: true
+- Location: tests/test_melt_growth.py; src/equipoise/cross_check.py section 10
+- Claim: The commit adds one test function, which covers the pO2 scan, the field map, one unknown reservoir key and strong-attraction partitioning. Nothing checks the rewritten flux function (mass balance, amounts, booked composition), the path bisection and midpoint step, the supersaturation audit, zero-mole exclusion, the exhaustion check or the liquidus rescan. FM-1 to FM-4 are in this untested code. The map still marks melt_growth as strongly verified.
+- Second check adds: As stated. My independent count is 14 of 17 surviving. A mutant that never removes the crystal from the melt passes.
+- Evidence: mut.py on a private copy, 17 mutants of my own, unit-test file plus cross-check section 10.
+14 pass everything with unchanged cross-check values: crystal booked x1.5; melt not depleted at all; sublattice column doubled; full freezing always; full freezing never; supersaturation audit disabled; supersaturated-phase name dropped; path step cap 0.05; co-precipitation temperature taken at step start; is_saturated always True; KKT residual limit ignored in the partition solver; target_phase check removed; early stop on a None liquidus; follow-path ranking reversed.
+Killed: Boltzmann seed only, unknown override key accepted, polish off.
+Five further mutants on older physics also pass (delta_cp sign, solid-solution base energy, reservoir offset, Scheil evaporation, fidelity A-B only).
+- Impact: The mass balance, amounts and refusals added by this commit are unprotected, although the map marks the module as strongly verified.
+
+### FM-10: Solid-solution flux trajectories are 4 to 25 times slower than before, path windows about 4 times
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, _equilibrate_step Branch A (up to 19 scan points and 40 bisections, each with up to 45 inner free-energy minimisations)
+- Claim: Every sub-step runs a nested scan, bisection and damped fixed point, each calling the sublattice minimiser. Runs for ideal solutions grow from under a second to several seconds, and regular solutions with a melting minimum take about 3 s of CPU per temperature interval. The old numbers were wrong in part, so some extra cost is justified, but a Newton solve of the flash equations would avoid it.
+- Second check adds: As stated. Flux runs of ideal solutions were 6 to 17 times slower in my cases, path windows 3 to 7 times. Part of the extra time buys correct results.
+- Evidence: b1.py, CPU time, default sub-steps.
+Si-Ge from Sn, 11 points: NEW 1.7 s, OLD 0.1 s. HfO2-CeO2 from PbF2, 8 points: 2.4 against 0.2 s. NiO-MgO, 6 points: 0.6 against 0.1 s.
+Path window, 64 steps: NEW 1.4-2.2 s, OLD 0.2-0.7 s. 256 steps: 3.8-4.6 against 0.9-1.3 s.
+Regular solution with a solid miscibility gap (Ag-Cu type): 30 s for 3 temperature intervals with 2 sub-steps each.
+The partition solver itself is much faster than before: ternary at 0.08 eV 5.5 against 135 ms, Scheil with w=.03 eV 0.32 against 8.8 s.
+- Impact: Low to moderate. Seconds for ideal solutions, minutes for regular solutions with a gap.
+
+### FM-11: Partition coefficient of an absent species is reported as 0.0 instead of its infinite-dilution value
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, solve_equilibrium_crystal_partitioning, partition_coefficients (y / max(1e-300, 0))
+- Claim: 0/1e-300 is reported as K=0. Contrary to the report, this is a lost right number in part of the range: the old code returned the exact limit whenever K was at least the solute mole fraction, and a wrong value only below that.
+- Evidence: a8.py, A .3, B 0, F .7, site-energy difference -0.05 eV, 1100 K. Exact infinite-dilution coefficient exp(.05/kT) = 1.694653.
+NEW with x_B=0: {'B': 0.0}. NEW with x_B=1e-8: 1.694653.
+OLD with x_B=0: 1.6946531632351707, which is exact.
+The auditor's example returned a wrong 0.5 in the old code because of its floor y >= 1e-15. That floor acts only when K is below the solute fraction.
+- Impact: Low. It matters only when K is read for the undoped member of a series. The site fraction 0 itself is right.
+
+### FM-12: Upward temperature expansion can make an inverse-solubility phase 'primary' at thousands of kelvin above t_max_K
+
+- Status: **partly confirmed**, robustness; introduced by the fix: false
+- Location: src/equipoise/melt_growth.py, solve_phase_liquidus_temperature (auto expansion up to 25.6*t_max_K), used by compute_liquidus_and_primary_phase
+- Claim: The upward expansion is documented for the single-phase solver, and its root is a true root of the supplied dG(T). The gap is that compute_liquidus_and_primary_phase neither documents it, nor lets the user switch it off, nor flags a result far above t_max_K.
+- Evidence: b6.py, one line compound plus flux solid, own scan with 2 K steps.
+With concave dG(T), the usual gas-release shape: 331 of 336 agree. With convex dG(T): 83 of 364 differ, for example 'own F_s 790.0, code P 3265.08, t_max 3000' and 'own F_s 790.0, code P 7489.3'.
+Most listed differences are cases where P is supersaturated at t_max_K and its liquidus lies above it, e.g. t_max 1500 K, code 2140 K.
+That is the documented behaviour of solve_phase_liquidus_temperature ('expanded upward if auto_expand_t_max=True'), and P really is the first solid on cooling from the model's homogeneous liquid.
+- Impact: Low. It needs strongly convex dG(T) extrapolated beyond its range. Contrived in both audits.
+
+### FM-13: Freezing below a eutectic returns one solid solution inside its own miscibility gap without notice
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, _equilibrate_step Branch A (below-solidus test compares only solid y_full with liquid)
+- Claim: The complete-solidification logic compares the single solid of overall composition with the liquid only, never with two solids. For a eutectic solid solution cooled below the eutectic, nearly the whole charge is booked as one crystal at the overall composition, which lies inside the gap. The driving force stays at -0.03 to -0.06 eV. The amount and the average composition are right, but the instantaneous site fractions are not a real phase. The old code failed worse here because it did not conserve mass.
+- Second check adds: As stated. The amount and mean composition are right; the reported site fractions are not a phase. This is a model limit (one solid phase) that should be flagged.
+- Evidence: b8.py, Ag-Cu fusion data, W .28 eV, x_B .15, flux-free. Own common-tangent eutectic 812.68 K, solids y_B 0.0213 and 0.9787.
+Code at 807.7 K: 'fu 0.98500 yB 0.149144 dg -2.48e-02 sat True'. At 752.7 K: 'fu 0.99900 yB 0.149923 dg -2.93e-02 sat True'.
+The reported solid lies deep inside the gap, and the residual driving force of -0.025 to -0.029 eV shows that it is not in equilibrium.
+OLD booked 'fu 0.85337 yB 0.99999' there.
+- Impact: Low to moderate. It matters only below the eutectic of a demixing solid solution. The more serious case just above the eutectic is listed in 'missed'.
+
+### FM-14: Scan lists the target phase as its own limiting competitor when it is supersaturated everywhere
+
+- Status: **confirmed**, cosmetic; introduced by the fix: true
+- Location: src/equipoise/melt_growth.py, scan_peritectic_liquidus_by_control (comp_counts over pt.primary_phase) and compute_liquidus_and_primary_phase refusal branches
+- Claim: primary_phase now also names a phase that has no liquidus. The scan counts it and reports it as the limiting competitor, even when it is the target itself. The path function returns primary_phase None for the same melt, so the reason for the refusal is lost there. A phase that is supersaturated only above some temperature, and never forms on cooling, is also named primary_phase. The refusal itself is correct.
+- Evidence: b7.py, target Cu2O_s from CuO-BaCl2 melt under reducing O2 (own dG(T): Cu2O supersaturated at every temperature from 500 to 3000 K).
+The scan for target Cu2O_s returns [(False, 'Cu2O_s'), (False, 'Cu2O_s')] for has_primary_liquidus_window and limiting_competitor.
+b6.py: the point result gives 'Cu2O_s None sec CuO_s 1409.6', while the path function returns 'None None 0.0' for the same melt.
+The refusal itself is right: my scan reports 'never undersaturated'.
+- Impact: Very low. Confusing label, no wrong number.
+
+### FV-1: evaluate_cvd_deposition_point returns the wrong alloy composition when the feed is consumed, and loses or creates elements
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, _solve_multiphase_cvd_equilibrium: `for _outer_cg in range(4)` and the final aggregation by phase name
+- Claim: The claim holds. The size of the error depends on how strongly the feed is consumed. It is 10-30% in composition when one alloy element is nearly exhausted (MOVPE, LPCVD). It is only 0.1-0.3% when the growth is equilibrium-limited (chloride VPE).
+- Evidence: c1.py and s1.py. My species table, element balance by hand, and a scan over y with my own 80-digit NASA-CEA solver.
+SiGe 70:30, 900 K, 0.01 bar: code y_Ge 0.3424, own 0.3000; gas+solid vs feed Si -6.1%, Ge +14.1%.
+InGaAs 50:50, 873 K: y_In 0.3713 vs 0.5000; In -25.7%, Ga +25.7%.
+AlGaAs 20:80, 973 K: y_Al 0.1730 vs 0.2000; Al -13.5%; 14.7 CPU s.
+SiGe from SiCl4/GeH4/H2, 1200 K: 0.3972 vs 0.3185; Ge +28.1%.
+All report single=True with no warning. Deposited alloy dG is -1.6e-2 to -1.7e-3 eV.
+Equilibrium-limited cases are right: InGaAs chloride VPE 0.1723 vs 0.1720; SiGe with little H2 0.7168 vs 0.7170.
+- Impact: High. III-V MOVPE and SiGe CVD of alloys give a wrong composition, and the reported solid plus gas does not conserve elements.
+
+### FV-2: Strongly bound solids: deposited amounts, phase set and 'equilibrium' driving forces are wrong once the residual precursor falls below 1e-13 of the feed
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, _solve_multiphase_cvd_equilibrium: eps_gas = 1e-13 floor, 0.98/0.95 step limits, silent `break`
+- Claim: The claim holds, but the scope is narrower for amounts. Amounts are wrong when two solids share an almost exhausted element, for example Al2O3+AlN below about 950 K. The wrong phase set needs a feed close to exact stoichiometry with little nitrogen. Driving forces and margins are wrong much more often, by up to 6.6 eV, also where the amounts are right.
+- Evidence: b1.py, b2.py, o1.py, u1.py against my CEA solver.
+TMAl/NH3/H2 + H2O, 0.1 bar: 850 K own Al2O3 2.666e-5, AlN 4.668e-5, code 2.276e-5, 5.449e-5; 750 K own 3.333e-5, 3.333e-5, code 2.681e-5, 4.638e-5.
+Si 1e-3, O 2.02e-3, N 1e-3, H 4e-3, 1100 K: own SiO2 1.0e-3 only; code SiO2 2.54e-4 + Si3N4 2.49e-4. The auditor's 1148 K point also fails with my data.
+TMAl+H2O in N2, 550 K: AlN margin code -0.869, own +0.876, single=True. SiH4+O2, 700 K: dG(SiO2) -4.06 instead of 0, 24.8 CPU s.
+Amounts were right in 7 realistic SiO2, Si3N4 and SiON cases, 3 single-phase Al2O3 cases, about 50 SiC points, and AlN+O at 1112-1457 K.
+- Impact: High for margins and map ranking of oxides and nitrides. Moderate for amounts: low-temperature AlN with oxygen, or near-stoichiometric Si-O-N feeds. AlN at normal MOVPE temperatures is correct.
+
+### FV-3: An alloy inside its miscibility gap is reported as one phase with single-phase deposition True
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, _solve_multiphase_cvd_equilibrium (aggregation by name) and evaluate_cvd_deposition_point (is_single)
+- Claim: The claim holds and is worse than stated. The one composition reported can be that of the minority phase, so a feed with 30% In is reported as an alloy with 92% In.
+- Evidence: d1.py, regular-solution (Ga,In)As with my own binodal by bisection.
+omega 0.22 eV, 873 K, binodal 0.0782/0.9218. Feed 50:50: code y_In 0.0782, single True, gas+solid vs feed In -84.4%.
+Feed In 30% (lever rule: 74% Ga-rich, 26% In-rich): code y_In 0.9218, single True, In +207%, Ga -89%.
+omega 0.26 eV, 1000 K, 50:50: y_In 0.0691, In -85.7%.
+- Impact: Moderate to high for InGaN-like or other immiscible alloys. The function says 'single phase' exactly where phase separation occurs.
+
+### FV-4: The new multiphase solver stalls on round-off: about 700x slower, over 1000 gas solves per point, reduced accuracy
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, _solve_multiphase_cvd_equilibrium line search (`f_try <= f_cur + 1e-4*alpha*slope`, no round-off allowance) and the 1e-7 eV/atom stopping test
+- Claim: The stall is intermittent: about a third of my GaP points. Overall my map is about 80x slower, not 700x. With DFT total energies as references a single point can take 1.5 minutes. The gas solver itself became faster (250 random feeds: 0.35 s against 12.3 s), so the cost comes only from the new multiphase loop.
+- Evidence: e1.py, GaP MOVPE map with Ga(l), P(s), C(s), 12 points.
+Old code: total 0.185 CPU s. New code: total 14.8 s, median 0.045, max 4.06.
+Four of the 12 points stall with 1284-1590 gas solves each (for example 'V/III 30, 950 K, solves 1528, cpu 4.06, max|ddG| 7.3e-04'). The other eight need 9-179 solves.
+With total-energy references (Ga -4000, P -900 eV/atom), one point (V/III 5, 950 K) took 89.8 CPU s. V/III 30 at 950 K did not finish in 58 s.
+Phase sets and amounts agree with my solver at every point that finished.
+Oxide points take 5-25 s each.
+- Impact: Moderate. Maps take minutes instead of a second, and are close to unusable with raw DFT total energies. Amounts remain right.
+
+### FV-5: solve_condensation_temperature returns a false dew point near 400 K for halide feeds with exact stoichiometry
+
+- Status: **confirmed**, wrong_result; introduced by the fix: false
+- Location: src/equipoise/vapor_growth.py, solve_gas_phase_equilibrium (element potentials of exactly stoichiometric feeds) used by solve_condensation_temperature with t_min_K = 300
+- Claim: The claim holds. The root cause is older than the fix, and the false root moved from about 524 K to 390 K. However, AlCl3/Ar with Al(l) was None before and now gives a false 300.02 K, so that case is a regression.
+- Evidence: f1.py and r1.py, my data and solver.
+SiCl4 1%/He, 1 bar: code 390.04 K, my dG(Si) there +1.796 eV. SiCl4 10%/Ar, 0.05 bar: 382.53 K, +1.787 eV. My dG stays positive at every temperature sampled from 383 to 3400 K, so the answer is None.
+dG(Si) from SiCl4/Ar, code vs own: 350 K -0.345 vs +1.789; 400 K 0.086 vs 1.798; 500 K 0.945 vs 1.812. Conservation error is 1e-15.
+AlCl3 1%/Ar with Al(l): new code 300.02 K, old code None; own dG +2.018 eV at 400 K.
+t_min_K=700 gives None (right). TiCl4/Ar gives None (right).
+- Impact: Moderate. It needs an exactly stoichiometric halide in inert gas and the default 300 K scan start. The value looks plausible and all diagnostics are clean.
+
+### FV-6: Sealed ampoule with low total pressure is now refused, although the solution is found
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, simulate_cvt_ampoule_transport: `(p_hi - p_lo) <= 1.0e-11 * max(1.0, p_mid)` followed by the new 1e-5 mass check
+- Claim: The claim holds. In my runs the false refusal appears between 3e-7 bar (accepted) and 3e-8 bar (refused). Cause: the absolute stop width of 1e-11 bar.
+- Evidence: g1.py, monatomic vapour + Ar in 10+10 cm3 against my closed form.
+600/560 K, closed P 2.86e-7 to 5.57e-6 bar: accepted, P error at most 4.8e-6.
+520/500 K, fills 1.5x, 5x and 50x the threshold (closed P 1.52e-9, 3.31e-9, 2.63e-8 bar): new code raises, for example 'mass balance failed to match charged agent moles (target=1.205e-12 mol, solved=1.205e-12 mol at P=3.310e-09 bar)'.
+Old code answered the same three with P errors of 3.2e-4, 2.6e-4 and -8.6e-5.
+- Impact: Low. Only high-vacuum fills, where a diffusion model is not valid anyway. The failure is loud but the message is confusing.
+
+### FV-7: One solid that cannot form from the feed still aborts the point, and the map, when another solid condenses
+
+- Status: **confirmed**, crash; introduced by the fix: false
+- Location: src/equipoise/vapor_growth.py, _solve_multiphase_cvd_equilibrium: _gas_potential_for_composition inside _eval_obj is not guarded
+- Claim: The claim holds as described. The same unguarded evaluation has a second, more realistic trigger that the auditor missed: hydrogen-limited feeds (see missed, FV-12).
+- Evidence: h1.py. Species SiCl4, SiH4, HCl, H2, Ar, Zn, I2, I; feed SiCl4 0.01, Zn 0.1, Ar 1; 650 K, 1 bar.
+Solids Si and Zn(s): "ValueError Solid composition {'Si': 1.0} cannot be balanced from active gas species ['SiCl4', 'Ar', 'Zn'] (residual=9.412e-01)".
+Zn(s) alone: ('Zn_s(s)',). Same two solids with equilibrate_gas_depletion=False: Zn(s), dG(Si) inf.
+With H2 added, or with SiCl2 and Cl2 in the species list, the call works.
+- Impact: Low for this trigger, because the example is constructed.
+
+### FV-8: Conflicting ratio arguments are accepted when the new one is given explicitly as 1.0
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, evaluate_hertz_knudsen_sublimation_flux and evaluate_cvd_grove_growth_rate: `if solid_per_..._ratio != 1.0 and ...`
+- Claim: The claim holds: an explicit 1.0 cannot be told apart from the default.
+- Evidence: h1.py. Ga2O vapour, 3e-6 bar, 1250 K, 22.8 A3.
+By hand with 2 solid units per molecule: 294.367 um/h; code 294.3666.
+solid_per_vapor_stoich_ratio=1.0 with vapor_to_solid_stoich_ratio=2.0: 294.3666 and only a DeprecationWarning. The reverse (2.0 and 1.0) raises 'Conflicting ...'.
+Grove with 1.0 and 0.5 is accepted in the same way (2.17189 um/h, my hand value 2.17189).
+- Impact: Very low and contrived. Nobody normally passes both names.
+
+### FV-9: Tests and cross-check records do not cover the new multiphase amounts or most kinetics outputs
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: false
+- Location: tests/test_vapor_growth.py; src/equipoise/cross_check.py records vapor_growth_cvd_grove_movpe_and_rayleigh_pvt and vapor_growth_bcf_bvp_and_matthews_blakeslee
+- Claim: The claim holds. No unit test or CheckRecord compares deposited moles, element balance or alloy composition with a reference. The CVD record only tests a phase name, a flag and margin > 0.05, yet it is declared 'analytic'.
+- Evidence: mutate.py: 11 new mutants, different from the auditor's except for the deposited-moles idea, in my own copy. Positive control (Rayleigh volatility squared): caught by the unit tests and by XC ['cvd'].
+All 11 print 'unit pass XC []': solver moles x3; reported moles x3; alloy column never added; eps_gas 1e-13 changed to 1e-4; BCF step velocity wrong by h^2; BCF residence time /10; Hertz-Knudsen um/h x10; its mass flux without the molar mass; CVT mg/h /1000; strain energy x10; BCF sigma1 without the 1/2.
+- Impact: Moderate. The kinetics formulas are right today by my hand values. The untested multiphase part is the one that is wrong (FV-1 to FV-4).
+
+### FV-10: Drift limit is still interpolated linearly when the schedule starts above 0
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, simulate_rayleigh_pvt_source_depletion, pre-integration loop
+- Claim: The claim holds. The error is below 0.02% up to alpha 8, 3% at alpha 60 and 88% at alpha 400. The composition trajectories themselves are exact to 2e-11.
+- Evidence: i1.py, exact n_i = n_i0 s^alpha_i with my own bisection, drift limit 0.02.
+alpha 1.8: 0.1185080 vs exact 0.1185088. alpha 8: 0.019081 vs 0.019083.
+alpha 60 (y0 0.005): 0.0025896 vs 0.0025104 (+3%).
+alpha 400 (y0 5e-4): 0.00084757 vs 0.00044988 (+88%).
+Schedules starting at 0 agree to 1e-8 or better in all six systems.
+- Impact: Negligible except for trace species with a volatility ratio above about 50.
+
+### FV-11: Meaning of the result fields changed without documentation
+
+- Status: **partly confirmed**, documentation; introduced by the fix: true
+- Location: src/equipoise/vapor_growth.py, CVDPhasePointResult and evaluate_cvd_deposition_point docstring; CHANGELOG 0.12.0
+- Claim: The field documentation should say that gas_equilibrium, driving_forces_* and supersaturated_phases describe the depleted state. No released behaviour changed, so a CHANGELOG 'changed' entry is not strictly missing. Only users of the unreleased commit 6c83ea9 are affected.
+- Evidence: j1.py, GaP MOVPE at 900 K. Default: driving forces GaP 0.0, Ga(l) 0.352, supersaturated_phases ('GaP(s)',), p_Ga 1.64e-12. With equilibrate_gas_depletion=False: GaP -1.1453, Ga(l) -0.7927, supersaturated_phases ('Ga_l(s)', 'GaP(s)'), p_Ga 4.20e-06.
+The CVDPhasePointResult docstring does not say which gas state the fields describe.
+But vapor_growth.py does not exist in tag v0.11.0 ('exists on disk, but not in v0.11.0'); 0.12.0 is its first release. inlet_supersaturated_phases still returns the inlet list by default.
+- Impact: Low. New users may wonder why the deposited phase has zero driving force.
+
+### FS-1: Th, U, Tc and Pm have scattering factors but no atomic mass; 28 amu is used silently and wt% is wrong by 30 points
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, simulate_powder_xrd, mass_cell_amu = sum(_STANDARD_ATOMIC_MASS_AMU.get(el, 28.0))
+- Claim: The fix extended the form-factor table to 85 elements, but the mass table lacks Tc, Pm, Th and U. The fallback of 28 amu gives a density 4-5 times too low, and wt% = scale x density inherits the error. The old code refused these elements with a ValueError.
+- Second check adds: As stated. The error is 31-37 wt% points for a true 50/50 mixture.
+- Evidence: wt1.py: 50/50 wt% mixtures built with my own hkl loop, gemmi it92 f0, gemmi Cromer-Liberman f'/f'' and gemmi masses. Cu Ka: ThO2/Si gives ThO2 19.2 wt% (density 2.273, mine 10.002), UO2/Si 18.4 (2.435 vs 10.959), UN/Si 14.5 (2.300 vs 13.802). MgO as partner gives the same. Co and Mo are similar (12.6-19.3). r_wp is 0.003-0.028. cmp1.py: elements in the form-factor table without a mass are exactly Tc, Pm, Th and U. The old checkout raises ValueError 'Unknown element symbol' for Th and U.
+- Impact: Affects every thorium and uranium compound (Tc and Pm are rare). Density and wt% are wrong with a good fit and no warning. Four table entries plus an error instead of the 28 amu fallback repair it.
+
+### FS-2: Anomalous dispersion formula diverges for any wavelength other than Cu, Co or Mo Ka1
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, anomalous_scattering_factor_fp_fpp, fp_val += osc * x**(-2.0) * log(|x^2-1|/x^2)
+- Claim: The wavelength branch has a wrong formula: an extra 1/x^2 inside the logarithm makes f' diverge below each edge. The old code was not 'right to about 20%': its summed intensities were off by 0-54% at 0.4-1.2 A and up to a factor 2.2 (CeO2) at Cr Ka. It was still far better than the new code for elements with Z of about 38 and above.
+- Evidence: anom.py, code f' vs gemmi: 1.0 A Pb +331.17/-8.12, U +631.77/-4.69; 0.5 A Bi +54.77/-0.81; Cr Ka Ba +337.77/-10.99. Cu K-beta 1.3922 A: Pb +765.46/-4.32. Summed intensity over my reference (fs2.py): 1.0 A BaTiO3 3.35, CeO2 4.25, Pt 35.0, PbTe 36.6; Cr Ka BaTiO3 133, PbTe 1293. True 50/50 with Si at 1.0 A: BaTiO3 24.4, CeO2 17.1, Pt 2.9 (old code 49.7, 40.9, 43.3). No warning is raised.
+Cause: the code uses ln|(x^2-1)/x^2|/x^2. The Hoenl kernel for an x^-3 absorption law is ln|x^2-1|/x^2, which tends to -1 below the edge. At x=0.1 the code's kernel is +459.5, the correct one -1.005 (ka.py).
+- Impact: High for synchrotron and Cr or Ag tube patterns of anything containing 4d, 5d, lanthanide, Ba or Pb atoms. The docstring says this branch is for synchrotron wavelengths. Light-element compounds (Si, GaAs, NiO) stay within about 10-30% at 1.0-1.2 A.
+
+### FS-3: The anomalous-dispersion table labelled Cromer-Liberman / ITC 4.2.6.8 is wrong for heavy elements and near L edges; Mo with Pt or Au is worse than before
+
+- Status: **partly confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, _ANOMALOUS_DISPERSION_TABLE
+- Claim: The table is not the Cromer-Liberman / ITC table it is labelled as: f'' of 5d elements is about 50% too high at Cu Ka and the L edges sit at the wrong elements. The wt% effect is limited to Mo with Ir, Pt, Au (3-5 points) and Co with Eu (7 points). Co with 5d metals is good to 1-2 points. Only Mo with Pt or Au is worse than the old code.
+- Evidence: anom.py. Cu Ka f'': Pb 12.99/8.50, Au 11.22/7.29, W 8.63/5.57, Gd 4.75/11.99. Mo Ka f': Pt -6.97/-1.60, Ir -7.00/-1.34. Co Ka f'': Nd 4.32/12.00. periodictable's independent f2 values agree with gemmi (Pb Cu 8.94, Gd Cu 13.24). Elements off by more than 0.3 e: Cu 37, Co 45, Mo 15.
+True 50/50 with Si (wt1.py), new vs old: Mo Pt 55.0/48.7, Mo Au 53.4/48.6, Mo Ir 53.6/43.7, Co EuO 42.9/28.5 (intensity ratio 1.28-1.49), Co Pt 49.6/45.8, Co Au 49.7/46.0, Co ErN 48.2/37.9. All tested Cu cases lie within 47.7-51.1.
+- Impact: Cu Ka phase fractions are good to about 2 points and much better than before. Mo tubes with Pt or Au get 3-5 points of error. The false source label matters most, because the values could be reused elsewhere.
+
+### FS-4: Sixteen Cromer-Mann rows are not the ITC values although docstring and CHANGELOG say 'full ITC Vol. C Table 6.1.1.4'
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, _CROMER_MANN_TABLE; CHANGELOG 0.12.0 Fixed
+- Claim: Sm, Eu, Gd, Tb, Dy, Ho, Er, Tm, Lu, Hf, Ta, Re, Os, Ir, Tl and Th differ from the tabulated coefficients (Ir has the right a_i but wrong b_i). f0(0) is within 0.06 of Z, so a check on Z cannot see it. This is the same defect as XRD-7, now in more rows.
+- Second check adds: As stated: sixteen rows are not the ITC values although docstring and CHANGELOG say so. The H difference is not an error.
+- Evidence: cmp1.py, max |df0| for s=0-2 against gemmi it92: Th 3.93, Tm 2.87, Er 2.55, Lu 2.38, Ho 2.25, Dy 1.96, Ir 1.78, Tb 1.68, Os 1.04, Hf 0.83, Eu 0.81, Gd 0.60, Re 0.48, Tl 0.45, Sm 0.43, Ta 0.41. The independent Waasmaier-Kirfel fit in periodictable agrees with gemmi within 0.08 e for all sixteen (ref2.py), so gemmi is right. At s=0.3: Th code 63.96, it92 66.95, WK 66.94.
+The H row also differs from gemmi (-24% at s=0.3), but it matches the exact 1s formula within 0.0008 e, so it is a valid free-atom row.
+- Impact: Small in practice: ErN/Si gives 49.9 and LuN/Si 49.4 with Cu Ka. ThO2 intensities are 3-11% low. The wrong source claim is the larger problem.
+
+### FS-5: Lattice-strain search can swap or merge phases with similar lattices; the result depends on the order of the phase list
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, unmix_multiphase_xrd_weights (coordinate descent, +-1.5% scan)
+- Claim: Phases are refined one at a time in list order over +-1.5% in cell length. The first phase can move onto the peaks of its neighbour and stay there. There is no check for coinciding peaks, no second start and no warning.
+- Second check adds: As stated. A list order that works exists in most cases, so the cause is the greedy one-phase-at-a-time search. In these cases the old code was usually wrong too, but with r_wp of 0.4-0.98, which showed it.
+- Evidence: fs5.py, true 50/50, default settings. MgO/NiO both +0.2%: listed as MgO,NiO gives MgO 75.7 (scales 0.9939, 1.0102, r_wp 0.405); listed as NiO,MgO gives 50.0. MgO/CoO -0.4%: 77.1 or 50.0 by order. SrTiO3/LaFeO3 +0.6/+0.2%: 71.4 or 35.4, r_wp 0.049 and 0.046. CeO2/Si +0.4%: 9.9 in both orders, r_wp 0.222. GaAs/Ge +0.2%: 85.2 or 11.7, r_wp 0.020 and 0.023.
+multi.py: 24 random mixtures of 3-4 common phases, strains within 0.6%: 2 are wrong by 14 and 35 points through a Si/CaF2 swap, r_wp 0.205 and 0.236.
+- Impact: Real for mixtures of related rocksalts, perovskites, or fluorite with silicon. Well separated phases (MgO/Si, NiO/CoO, Cu/Ni, SrTiO3/BaTiO3) were recovered correctly in every case.
+
+### FS-6: Lattice-strain refinement is silently inactive on a non-uniform 2theta grid
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py, _render_pattern_profile_on_grid (step = (tt_max-tt_min)/(n-1))
+- Claim: The refinement fails silently when grid spacing departs from uniform enough to shift the computed index by more than about 2 deg: large excluded regions, a changed step, or descending order. Exclusions of 1-3 deg are tolerated. The result then equals the old unrefined one.
+- Evidence: fs6.py, MgO +0.3% / Si, true 50/50. Uniform grid: 50.1, scale 1.003. With 30-40 deg removed: 19.7, scales 1.0/1.0, r_wp 0.506. Step 0.02 then 0.04 deg: 20.8. Descending angles: 19.7. Points equidistant in sin(theta): 20.1. Small gaps work: 1 deg (38-39, 60-61), 2 deg (38.5-40.5) and 3 deg (50-53) removed all give 50.1, because the drawing window is about +-2 deg wide.
+- Impact: Medium to low. The large r_wp gives a hint, but a reported scale of exactly 1.0 suggests a perfect cell.
+
+### FS-7: PtO2 vapour pressure uses an entropy of 36.2 instead of about 4 J/mol/K, so pressures are about 50 times too high and Pt in air becomes 'incompatible' above about 1650 K
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/container_compatibility.py, evaluate_pt_volatile_oxide_pressure_bar (dG = 164400 - 36.2 T)
+- Claim: The entropy term is not physical for Pt + O2 -> PtO2(g), and pressures are about 48 times too high relative to the 3.9 J/mol/K form (at least 10 times against my own estimate). Pt in air is rejected above about 1640 K. The exact Alcock-Hooper coefficients are from memory; the publisher's site was not reachable from here.
+- Evidence: pto2.py: reaction entropy from my partition functions of O2 and linear PtO2 with tabulated Pt. At 1700 K, singlet state: 6.7 (bend 150 cm^-1) to 13.5 (100 cm^-1). The extreme case of a triplet with a 70 cm^-1 bend gives 29.5. The code's 36.2 J/mol/K is above all of them.
+p(PtO2) in air, code vs 3.9 J/mol/K: 1473 K 2.42e-5/5.01e-7 bar, 1673 K 1.20e-4/2.49e-6, 1873 K 4.25e-4/8.79e-6. cont.py, BaTiO3 in Pt, air: 1573 K caution; 1673, 1773 and 1873 K incompatible. With the smaller entropy all stay 'caution'. runmut.py: correcting the coefficient makes the unit test fail.
+- Impact: High for this function: Pt crucibles in air at 1400-1600 C are standard, and the audit now calls them incompatible. The unit test p(1650 K) > 1e-5 bar locks in the wrong value.
+- Literature check added by the lead auditor: a NASA report (NTRS 20050061011) quotes Alcock and Hooper as p = 1216 Torr * e^(-8585/T) in 1 atm O2. 8585 * R * ln 10 = 164.4 kJ/mol, the enthalpy used in the code, so the exponential must be base 10; 1216 Torr = 1.600 atm = exp(3.9/R). The entropy term is therefore 3.9 J/mol/K, not 36.2. The original paper could not be opened from here.
+
+### FS-8: Container attack energy changes unit when p_O2 is positive, but the 20 and 75 meV/atom limits do not; the same reaction switches from 'caution' to 'incompatible'
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/container_compatibility.py, audit_container_compatibility (attack per conserved atom, thresholds unchanged; default p_o2_bar=0.21)
+- Claim: With O open, energies are per non-oxygen atom; without, per atom. For oxides that is a factor of 2-2.5 on the same reaction. The limits were chosen for the per-atom scale. The jump occurs even for reactions that exchange no oxygen and for p_O2 = 1e-12.
+- Second check adds: As stated. Dividing by non-oxygen atoms is a legitimate convention when O is open, but the fixed limits and the field name were not adapted.
+- Evidence: cont2.py, oxygen-conserving reactions with dG = -300 meV per formula. SrO + Al2O3 -> SrAl2O4: p_o2_bar=0 gives -42.86, 'caution'; 1e-12, 1e-6 and 0.21 all give -100.00, 'incompatible'. CaTiO3 + Al2O3: -30.0 against -75.0, again caution against incompatible. By hand -300/7 = -42.86 and -300/3 = -100. The old code gives -42.86 at every p_O2. The docstring names no unit change, the field stays 'interfacial_attack_meV_per_atom', and the limits stay 20 and 75.
+- Impact: Medium: with the default p_o2_bar=0.21 every oxide audit is judged 2-2.5 times more strictly than before, and p_O2=0 and p_O2=1e-12 give different verdicts for the same reaction.
+
+### FS-9: A phase pool without entropies silently gets an O2 potential without entropy, giving false oxidation of Pt
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/container_compatibility.py, user_has_entropy branch
+- Claim: A pool whose phases all have zero entropy is assumed to hold formation Gibbs energies at temperature T. For 0 K or 298 K formation enthalpies the O2 entropy is lost and oxidation is strongly overestimated. This shares its root cause with SAT-15.
+- Evidence: cont2.py, BaTiO3 in Pt, air, PtO2(s) with dHf = -80 kJ/mol. Without entropies: 'incompatible' forming PtO2 at 900, 1200 and 1500 K (-708, -668, -627 meV). By hand dG = +0.96, +1.56 and +2.15 eV, so Pt is stable. With entropies added the attack is 0.0 at all three. The old code gives 0.0 and 'safe'. The assumption appears only in an inline comment.
+- Impact: High for pools taken from DFT databases if they contain an oxide of the container metal. The error is a false alarm, not a false 'safe'.
+
+### FS-10: AlO2- was removed from BUILTIN_AQUEOUS_IONS and other amphoteric anions are missing, so Al2O3 and ZnO look far too stable in alkali while coverage is reported as complete
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/pourbaix_leaching.py, BUILTIN_AQUEOUS_IONS, EXTENDED_AQUEOUS_IONS, _missing_aqueous_elements_for
+- Claim: Removing AlO2- from BUILTIN_AQUEOUS_IONS is a regression against 6c83ea9 that widens the Al2O3 window from pH 5-8 to 5-14. The module first appears in 0.12.0, so no released version changed. The zincate gap is older; what is new is a flag that calls such a pool complete.
+- Evidence: pbx.py. Al2O3 with BUILTIN ions at pH 9/11/13/14: new code 0.0 at all, coverage True; old code 70.5/188.8/307.1/366.3, equal to my hand values for AlO2-. Al2O3 washed free of KCl with BUILTIN ions: new window pH 5-14, old 5-8. include_builtin_aqueous_ions=True uses the extended table and gives 5-8. ZnO with Zn2+: 0.0 at pH 13 and 14, coverage True; with zincate added 118.7 and 237.1. ZnO/KCl window: 9-14, with zincate 9-12.
+- Impact: Medium. Strong alkali is recommended for alumina when the built-in dictionary is passed by hand, and for ZnO in every case. The include_builtin option is safe for Al but not for Zn.
+
+### FS-11: TiO2+ formation energy is about 110 kJ/mol too high, so titanates look stable in strong acid when TiO2 is not in the pool
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/pourbaix_leaching.py, EXTENDED_AQUEOUS_IONS['TiO2+'] (-467.2 kJ/mol)
+- Claim: The value is about 100-130 kJ/mol too high. It only changes the answer when TiO2(s) is missing from the pool. The primary source was not opened; the size follows from published electrode potentials.
+- Evidence: pbx.py. -467.2 kJ/mol implies E0(TiO2+/Ti) = -0.596 V. Web tables give -0.86 and -0.93 V, i.e. -569 to -596 kJ/mol; -577.4 gives -0.882 V. The code's value also gives log K = -32.4 for rutile + 2H+ -> TiO2+ + H2O, against -13.1 with -577.4.
+BaTiO3/KCl without TiO2 in the pool: code safe at all pH 0-14, optimum pH 2; with -577.4 safe from pH 5. SrTiO3: 0-14 against 4-14. BaTiO3 at pH 1: code 0.0, with -577.4 444.2 meV per atom, by hand 444.2. With TiO2 in the pool both values give the same window.
+- Impact: Medium. A pool with target, flux and include_builtin_aqueous_ions=True passes the coverage check and recommends washing BaTiO3 or SrTiO3 at pH 2.
+
+### FS-12: Passing the recommended EXTENDED_AQUEOUS_IONS catalogue takes about 33 s per pH point
+
+- Status: **refuted**, none; introduced by the fix: true
+- Location: src/equipoise/pourbaix_leaching.py, evaluate_pourbaix_stability_point (hull solved for every species)
+- Claim: No algorithmic slowdown and no regression. The reported times come from multithreaded BLAS on tiny matrices while the machine was oversubscribed. A 15-point window scan takes roughly 10-40 s with one thread.
+- Evidence: pbt.py and pbt3.py. With one BLAS thread, the prescribed setting, the full 54-ion catalogue plus target and flux takes 0.5-0.9 s per point over ten pool orders and three pH values. The auditor's own pbtime.py gives 0.54-0.83 s, and pbtime2.py shows no jump at 38 species (0.24 s). The 20-27 s appear only with BLAS threads unset or 4 on this overloaded 4-core machine (load 8-12). The old checkout behaves the same with the same ions: 0.6-0.8 s with 1 thread, 3.2-3.6 s with 2, 18-19 s with 4.
+- Impact: Low. Users with default BLAS threading on a busy machine may see slow calls, as they would have before the fix.
+
+### FS-13: find_selective_leaching_window has a temperature argument that cannot be used, and the entropy convention at other temperatures is undocumented
+
+- Status: **confirmed**, robustness; introduced by the fix: true
+- Location: src/equipoise/pourbaix_leaching.py, find_selective_leaching_window and PourbaixSpeciesSpec.entropy_298_eV_per_K
+- Claim: The window function works only within 0.5 K of 298.15 K. In the point functions the entropy must be the entropy of formation for all quantities to be consistent; the field name entropy_298 suggests the tabulated absolute entropy, which gives 37 mV or 0.95 pH unit of error at 80 C.
+- Evidence: pbx2.py. The signature has temperature_K but no h2o_gibbs_eV. With all entropies supplied, 298.5 K runs, while 299.0, 300.0 and 333.15 K raise ValueError asking for h2o_gibbs_eV. Point functions at 353.15 K with tabulated S298: E(Zn2+/Zn) = -0.7183 V, by hand -0.7555. ZnO/Zn2+ boundary at 1e-6 M: pH 6.575 with the water formation energy at T, 7.525 with G298 - S dT, by hand 7.525; the second choice moves the O2 line to 1.2488 V (true 1.1823).
+- Impact: Medium to low. Refusing is better than the old silent 298 K values, but hot-water leaching cannot be scanned.
+
+### FS-14: The Pourbaix record divides the Fe3+/Fe2+ error by 100 before comparison, and the PXRD, Pt and ion data errors above all pass
+
+- Status: **confirmed**, misleading_verification; introduced by the fix: true
+- Location: src/equipoise/cross_check.py, section 12e 'abs(pbx_fe_e0 - 0.769) / 100.0'; records powder_xrd_... and pourbaix_leaching_...; tests/test_synthesis_suite.py
+- Claim: The hidden divisor makes the stated tolerance 1e-4 V a real tolerance of 10 mV. This is the pattern that was just removed from the Barlow record. Tolerances were also loosened (Pourbaix 1e-8 to 1e-4, PXRD 1e-8 to 5e-3), so supercell and stacking terms are now tested at 5e-3. The container record cites Alcock and Hooper but never evaluates that pressure.
+- Second check adds: As stated. The /100 hides a real tolerance of 10 mV for no reason. Tolerances were loosened from 1e-8 to 5e-3 (PXRD) and 1e-4 (Pourbaix). The gap in physics coverage is older (VER-1); the divisor and the looser limits are new.
+- Evidence: runmut.py, mutations in a private copy, running tests/test_synthesis_suite.py plus the cross-check suite. These pass everything: polarisation factor dropped; Debye-Waller sign flipped; Co and Mo dispersion columns swapped; Zn2+, Al3+, Cu2+ and Ba2+ shifted by 40 kJ/mol; Fe3+/Fe2+ E0 off by 9 mV (record 9.05e-05 against tolerance 1e-04). Correcting the Pt coefficient fails a unit test.
+The divisor is not needed: the true deviation is 2.9e-5 V, already below 1e-4. Swapping the Cu and Co columns is detected.
+- Impact: The records count towards '85/85 strongly verified', yet they miss errors in the LP factor, thermal factor, heavy-element tables and ion energies. FS-1 to FS-4 and FS-11 passed for this reason.
+
+### FS-15: Docstrings describe behaviour the code does not have
+
+- Status: **confirmed**, documentation; introduced by the fix: true
+- Location: src/equipoise/pourbaix_leaching.py find_selective_leaching_window; src/equipoise/post_growth_annealing.py header and simulate_fickian_annealing_profile
+- Claim: The leaching docstring says missing ions return status='unknown'; the code raises ValueError (the CHANGELOG is right). The annealing docstring still says Crank-Nicolson with 4 Rannacher backward-Euler startup steps; the code now uses TR-BDF2 with backward-Euler half-step pairs after each jump.
+- Evidence: By reading. pourbaix_leaching.py: the find_selective_leaching_window docstring says 'returns status="unknown" and has_selective_window=False'; the code raises ValueError, and status is only ever set to 'selective_window_found' or 'no_selective_window'. post_growth_annealing.py: the simulate_fickian_annealing_profile docstring says 'Crank-Nicolson time stepping (with 4 Rannacher backward-Euler startup steps)', while the loop solves TR-BDF2 stages with two pairs of backward-Euler half steps after a jump. The CHANGELOG describes the ValueError correctly.
+- Impact: Low.
+
+### FS-16: O2 potential in the enthalpy-entropy convention is offset by about 45 meV per O
+
+- Status: **confirmed**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/container_compatibility.py, mu_O for pools with entropies
+- Claim: With entropies, solids use H298 - T*S298, while the O2 potential is referenced to 0 K. The enthalpy of O2 between 0 and 298 K (8.7 kJ/mol) is missing, so oxides look slightly too stable.
+- Second check adds: As stated: with enthalpy-entropy pools, oxides are too stable by 45 meV per O.
+- Evidence: cont2.py. The code's mu_O at 298.15 K and 1 bar is -0.27197 eV; the value consistent with 298 K enthalpies is -T*S298/2 = -0.31697 eV. The difference is 0.0450 eV per O, equal to half of H298-H0 of O2 (8.68 kJ/mol). Ag2O decomposition at 1 bar O2: 518.6 K with an enthalpy-entropy pool, 467.9 K with a formation-energy pool, by hand 468.5 K.
+- Impact: Low. It shifts oxide decomposition temperatures by up to about 50 K for weakly bound oxides; verdicts far from a boundary do not change.
+
+### FT-1: Anomalous dispersion diverges near absorption edges for any wavelength other than Cu, Co or Mo Ka, and it is on by default
+
+- Status: **not independently verified**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py ~280-300 (anomalous_scattering_factor_fp_fpp, general-wavelength branch); include_anomalous_dispersion=True default
+- Claim: Outside +-0.015 A of the Cu, Co and Mo Ka lines, f' is computed from osc*x^-2*log|(x^2-1)/x^2| terms. These give f' of tens to thousands of electrons and often f'' = 0. The true values are between about -15 and +1. The option is on by default, so every synchrotron, Cr Ka or Ag Ka pattern with elements near an edge is wrong with no warning. The old code used f0 only and gave reasonable intensities, so this is a regression.
+- Evidence: Code against gemmi Cromer-Liberman (f', f''). Cr Ka 2.2897 A: Ba (337.77, 0.00) against (-10.99, 10.09); Zr (51.4, 2.57) against (0.15, 4.42); Pb (2553.8, 0) against (-4.28, 15.57). 1.0 A: Pb f' 331 against -8.1; Ag 11.34 against -0.28. Ag Ka 0.5594 A: Pb 68.4 against -1.0. Patterns: BaTiO3 with Cr Ka, (100)/(110) = 97.7 in wt12, 20.4 in wt and for f0 only, absolute intensity x228. PbTiO3 at 1.0 A: (100) 88.7 against 39, absolute x57.5. SrTiO3 with Cr Ka: (100) 44.5 against 4.1. Forcing this branch to zero (X11) passes all tests and records.
+- Impact: High for synchrotron, Cr Ka or Ag Ka users: relative intensities and wt% unmixing are wrong for common oxides. No effect for Cu, Co or Mo Ka.
+
+### FT-2: The built-in f', f'' table is not the cited International Tables / Cromer-Liberman data for many heavy elements
+
+- Status: **not independently verified**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py _ANOMALOUS_DISPERSION_TABLE; CHANGELOG 0.12.0; docs/references.md section 18
+- Claim: The table is described as International Tables Vol. C / Cromer-Liberman data. Compared with gemmi's Cromer-Liberman code and Henke data (periodictable), f'' is off by more than 20 % for 23 elements at Cu Ka (Eu to Bi, Th, U), 27 at Co Ka and 6 at Mo Ka. f' is off by more than 1 electron for 6, 13 and 12 elements. Values up to about Z = 47 are mostly right. The only tested entry is Fe at Cu Ka, which is right (-1.134, 3.197).
+- Evidence: Cu Ka f'', code / Cromer-Liberman / Henke: Pb 12.995 / 8.50 / 8.94; Gd 4.749 / 11.99 / 13.24; Pt 10.665 / 6.92; W 8.631 / 5.57; Bi 13.625 / 8.93; U 20.196 / 13.40. f': Ho Cu -8.13 against -14.92; Ir Mo -6.995 against -1.337. Patterns: total Cu Ka intensity of HoN x1.417; UO2 Mo Ka x1.170; PbTe Mo Ka (111) 8.76 against 10.43 with correct f', f'' and 10.93 with none, so the correction is worse than omitting it. Setting Co, Ni, Te and Sr f' to +2 (X10) passes all tests and records.
+- Impact: Moderate: 5 to 40 % intensity errors for compounds of rare earths, Pt, Pb, Bi and U at standard laboratory wavelengths, which carries into wt% unmixing. Small for light-element and 3d oxides.
+
+### FT-3: PtO2(g) pressure is about 50 times too high, so Pt crucibles in air are called incompatible from 1650 K
+
+- Status: **not independently verified**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/container_compatibility.py evaluate_pt_volatile_oxide_pressure_bar (dG = 164400 - 36.2 T J/mol) and status rule in audit_container_compatibility
+- Claim: The new Pt oxidation model uses an entropy term of 36.2 J/mol/K. Published free energies for Pt(s) + O2 = PtO2(g) are nearly independent of T, with an entropy of a few J/mol/K. The code therefore overestimates the pressure by a factor of 15 at 1300 K and about 50 at 1650 K. Pt in air, a standard container for oxides near 1400 C, changes from 'safe' to 'incompatible'. The unit test demands p(1650 K) > 1e-5, which the correct value would fail.
+- Evidence: Code: p(PtO2, 0.21 bar O2, 1650 K) = 1.02e-4 bar. With 164.3 - 3.9 T/1000 kJ/mol (Alcock-Hooper as I remember it, not confirmed): 2.1e-6. Independent support: a search abstract of PCCP 2024, doi 10.1039/D4CP01807A, gives dG = +146.0 kJ/mol at 1300 K; the code gives 117.3. audit_container_compatibility('Pt', 'Al2O3', p_o2_bar=0.21): wt 'safe' at all T; wt12 'caution' from 1200 K and 'incompatible' at 1650, 1700 and 1773 K with 'Severe oxidative PtO2(g) volatilization'. Lowering dH by 20 kJ/mol (C03, factor ~4) and ignoring the loss in the status (C04) both pass all tests and records.
+- Impact: High for users of crucible ranking: Pt is rejected in air exactly where it is the usual choice. The coefficients should be taken from the original paper.
+
+### FT-4: Most of the fixes can be undone without any test or cross-check failing: 95 of 119 mutations survive
+
+- Status: **not independently verified**, misleading_verification; introduced by the fix: false
+- Location: tests/test_phase_stability.py, test_melt_growth.py, test_vapor_growth.py, test_synthesis_suite.py, FLEX tests; cross_check.py dfpt suite
+- Claim: I undid or broke single fixes in a private copy and ran the relevant tests plus the dfpt cross-check suite. 24 of 119 mutations are killed. The LP limits, QE parser, NaN guard, Landau flags, path-window competitor search, solid-solution mass balance, feed scaling, anomalous dispersion and most FLEX status fixes have no guard. The harness can detect errors: k_BT x1.1 and half interaction are both rejected. Some of the fixes are guarded: 7 new tests fail on the old source.
+- Evidence: Mutants / killed / survive: phase_stability 25/4/21; melt_growth 22/3/19; FLEX 9/1/8; vapor_growth 19/7/12; solid_state 3/1/2; annealing 9/2/7; container 8/2/6; XRD 12/1/11; Pourbaix 8/1/7; TTT 4/2/2. Effects of survivors on my inputs: P24 (original simplex) raises RuntimeError at 903 phases; P07 turns LiCoO2 into Li2Co2O4; P08 turns Fe2O2 into {'O': 1.0}; M05 misses the second phase at 5 of 11 compositions (t_min 968 K); M10 crystallizes 0.40 mol F and evaporates 0.55 of an initial 0.60, where the correct code raises ValueError. Caveats: M01, V03 and B02 changed nothing in my probes and may be equivalent; FLEX used narrow test selections; I chose the mutants after reading the tests.
+- Impact: No wrong number today, but the last fix round broke repaired code, and the same could happen again unnoticed.
+
+### FT-5: The Pourbaix record divides the Fe3+/Fe2+ potential error by 100
+
+- Status: **not independently verified**, misleading_verification; introduced by the fix: true
+- Location: src/equipoise/cross_check.py:5382
+- Claim: The component is abs(pbx_fe_e0 - 0.769) / 100.0 with no explanation. The declared tolerance is 1e-4, so the effective tolerance is 10 mV. This is the same pattern as the 1e-4 factor that this commit removed for CT-3. The pKa and water-window components of the record compare the ion table with itself, although the record is declared analytic.
+- Evidence: Source: 'abs(pbx_fe_e0 - 0.769) / 100.0,' inside worst(...). Actual deviation about 2.9e-5 V, so the check would pass without the factor; reported measured value 2.88e-7. dGf(CO3^2-) +20 kJ/mol (B05), dGf(H2O) = -228.57 kJ/mol (B06) and wrong Bi3+, Eu3+ and Ce4+ entries (B07) pass all tests and the record. tools/check_verification_rules.py --diff-base 6c83ea9 prints 0 violations.
+- Impact: No wrong number now. The map shows a match about 100 times better than measured, and an error of a few mV would pass.
+
+### FT-6: Tight components were merged under much looser tolerances without a stated reason
+
+- Status: **not independently verified**, misleading_verification; introduced by the fix: true
+- Location: src/equipoise/cross_check.py section 12 records (powder_xrd, BCF/MB, pourbaix, annealing, Grove/Rayleigh)
+- Claim: Several algebraically exact comparisons now share one record with a coarse one and take its tolerance. Hendricks-Teller and supercell invariance went from 1e-8 to 5e-3, BCF/MB from 1e-10 to 1e-4, Pourbaix from 1e-8 to 1e-4. No record states where its tolerance comes from, as section 2 of the policy requires. For the exact components this is a loss of sensitivity against the previous commit.
+- Evidence: Multiplying the Hendricks-Teller intensity by 1.004 (X12) passes all tests and the record, whose tolerance is 5e-3; the former 1e-8 would reject it. The unit test cannot catch it either because it compares ht with itself (CT-5).
+- Impact: Low today. Errors below 0.5 % in diffraction scale are now invisible. Separate records per tolerance class would solve it.
+
+### FT-7: Records, CHANGELOG and documents claim checks that are not made and omit changed defaults
+
+- Status: **not independently verified**, documentation; introduced by the fix: true
+- Location: cross_check.py:5485; docs/references.md section 18; docs/cross_verification_matrix.md:35 and .ja; docs/physics_validation.md:194-195 and .ja; CHANGELOG.md 0.12.0; pourbaix_leaching.py:356
+- Claim: The container record name and references claim the Alcock-Hooper PtO2 pressure is compared; it is never computed in cross_check.py. references.md claims Cromer-Liberman values at Cu, Co and Mo Ka; only Fe at Cu Ka is used. The matrix still lists the removed Gibbs-Duhem and Ising checks. physics_validation still has old counts. The CHANGELOG calls the form-factor and dispersion tables International Tables data, which FT-2 and FT-8 contradict, and omits several changed defaults. A docstring says status 'unknown' where the code raises ValueError.
+- Evidence: grep evaluate_pt_volatile_oxide_pressure_bar in cross_check.py: no call, only the citation string at line 5485. physics_validation.md: '75/75', '172 checks', '18 published-literature'; verification_map.json: 85, 194, 20. Not listed under Changed: include_anomalous_dispersion=True, refine_lattice_strain=True, equilibrate_gas_depletion=True (changes supersaturated_phases), AlO2- moved out of BUILTIN_AQUEOUS_IONS, Pt status changes, max_iter 120 to 500, and from 5ffb9e7 min_bulk_weight 0.5 to 0.55 and changed partition/Scheil/domain values. test_flex header 'Each check has a negative control' and the test_synthesis_suite header 'O(log N) vs direct O(N^2)' are also untrue.
+- Impact: Readers believe the Pt model (wrong, FT-3) and dispersion table (wrong, FT-2) are verified. Users get different XRD intensities and CVD phases by default without a note.
+
+### FT-8: Cromer-Mann entries for about 14 heavy elements differ from the International Tables by 2 to 7 %
+
+- Status: **not independently verified**, wrong_result; introduced by the fix: true
+- Location: src/equipoise/powder_xrd.py Cromer-Mann table (Tb, Dy, Ho, Er, Tm, Lu, Hf, Ta, Re, Os, Ir, Tl, Th)
+- Claim: The table comment claims International Tables coefficients. Compared with the IT92 coefficients in gemmi (periodictable agrees with gemmi), about 14 of the added heavy elements deviate, with smaller deviations for Eu, Gd, Sm and Pm. The elements used in the tests (Te, Mo, W, Se, P, Yb) and the light elements are correct.
+- Evidence: Maximum deviation of f0 against gemmi IT92: Th -7.2 % (s = 0.5: 50.44 against 54.33), Tm 4.1 %, Er 3.6 %, Ir 3.4 % (s = 0.4: 53.02 against 51.29), Ho 3.1 %, Dy and Lu 2.5 %. Correct ones: Te 38.70 against 38.709; Mo 30.68 against 30.679; W 58.98 against 58.963; Se 25.01 against 25.000; Yb 69.964 and 59.362 exact. A 20 % error in one Sr coefficient (X09) passes all tests and records.
+- Impact: Small: a few percent up to about 14 % in high-angle intensities for these elements, none for common oxides without them.
+
+### Found by the second check of hull-flex (one agent, not cross-checked unless a V12 check covers it)
+
+None of these is a high-impact bug. Items 1 to 3 concern code touched by the fix; items 4 to 6 were there before.
+1. Pressure scan drops a stability window whose two ends are adjacent grid nodes (new Case 2 branch of scan_convex_hull_pressure).
+   - x2.py: phases a, b, c with exact pressures 10 and 20 GPa, grid [0,10,20,30]. Output: [('a', 10.0, 'destabilizes'), ('c', 20.0, 'stabilizes')], stable: ('a',), ('a','b'), ('b','c'), ('c',).
+   - The run of zero margins is judged only by the signs before and after it, so + 0 0 + counts as touching.
+   - Contrived, because both pressures must fall on nodes to within 1e-6 meV/atom.
+2. The Tc search can say stoner_instability_first although the target crossing was never excluded.
+   - f5.py: true crossing at kT 0.0928, injected Stoner refusal below 0.93 of it, unconverged points from 0.93 to 1.1 of it.
+   - Result: 'stoner_instability_first', bracket (0.0830, 0.1059), which contains the crossing.
+   - The bracket is honest now (old: 0.1017 to 0.1059), but 'first' is not established. Only the 'did not reach tol' warnings hint at it. Injected case.
+3. rank_precursor_reaction_pathways is a third caller broken by FH-1 (evidence there).
+4. A quartic B borrowed from another pressure can move P_c a lot without any flag.
+   - l2.py: A=1.2(P-20), B=4+1.5P, two probes at 0 GPa and single probes at Q=1 elsewhere: 'Pc 12.307692307692307 true 20', quartic_B_assumed False at every point, warnings ().
+   - The new flag covers only the default B=4. The report mentions the missing flag but not the size of the error.
+5. Host and supercell with different elastic data give the wrong sign of the solubility enthalpy under pressure.
+   - s1.py at 20 GPa, 12 formula units: 1.629 eV when neither has a bulk modulus, 1.394 eV when both have one, -1.114 eV (y=0.99999) when only the supercell has one.
+   - The linearised H(P) is documented, but mixing it with the compressible one in a single probe is neither detected nor warned about. It is realistic when only one of the two has an EOS fit.
+6. Legal QE labels that spell another element are accepted without a check.
+   - q2.py: labels Cs (surface C) and Os (surface O) give {'C': 1, 'Cs': 1, 'O': 1, 'Os': 1}, and Ho (hydroxyl H) gives holmium.
+   - My synthetic output included the pw.x species table (mass and pseudopotential), which contradicts these elements. The atom-count check cannot see it.
+   - Also, if a run is killed after the last energy but before its stress is printed, the reference pressure comes from the previous step (20 instead of 30 GPa in my test).
+Two points on the simplex, not defects today:
+- The min_reduced_cost failure threshold is 1e-6 times the largest energy, which is 0.3 eV/atom for all-electron totals. The simplex exit test is much tighter, and the value itself is reported.
+- For exact rescaled duplicates with total energies near 3e5 eV/atom, is_terminal_vertex can flip from rounding (inverse distance 1.5e-8 meV).
+
+### Found by the second check of melt (one agent, not cross-checked unless a V12 check covers it)
+
+1) Near a melting minimum or eutectic, a ramp that starts above the liquidus still freezes most of the melt, at default sub-steps. WRONG RESULT, moderate to high.
+- Location: _solve_y_at_dn and the scan_fracs loop in _equilibrate_step.
+- Trace (b10d.py, private instrumented copy, sub-step at 964 K, 4 K above the minimum):
+  'frac 0.45 dn 0.08758 y 0.3643 dg -0.00023615 y_eq 0.3643'
+  'frac 0.56 dn 0.10899 y 0.3874 dg -0.00031253 y_eq 0.3597'
+  'frac 0.68 y 0.5567 dg -0.0206 y_eq 0.0454'
+- Cause: the damped iteration has not converged at 0.56, so the unconverged dg is negative, the root between 0.45 and 0.56 is skipped, and the scan runs on to 0.985. The code comment 'never skipping interior roots!' is not true.
+- Results (own common-tangent emulation of the same steps):
+  NaCl-KCl type [990,962], x .38: own fu .82245, code .99113, melt x .4988 against .8972.
+  Ag-Cu type, single hold at 827.7 K, 15 K above the eutectic: own fu .68401, y .02116; code .98500, .15214, sat True.
+  Ag-Cu type, ramp 1120 to 820 K in 4 points with 2 sub-steps: own .68283, code .79868.
+- Stopping just above the eutectic and decanting is normal practice, so this matters. On ramps is_saturated turns False. Smaller sub-steps cure it.
+2) The complete-solidification test for compound solid solutions depends on the energy zero. ROBUSTNESS, low.
+- Location: mu_liq_target = lstsq(sub_n_mat.T, mu_sol_full). With more liquid components than endmembers the system is underdetermined, and the minimum-norm solution is not the least stable droplet.
+- b2.py, (Sr,Ca)TiO3 from its own SrO+CaO+TiO2 melt, exact answer fully solid at 1500-2450 K.
+  AO reference energies 0: 'fu 1.00000 dg 0.0 sat True'.
+  The same physics with SrO, CaO and both site energies shifted by -20 eV: 'fu 0.98500 dg -5.25e-01 sat True' at 2450 K, then 'fu 1.00000 dg -3.8e-01 sat False'.
+- The yield error is 1.5 % and the driving force is wrong by about 0.5-1 eV. DFT total energies as references are normal input.
+3) FM-8 also affects vapor_growth.solve_vapor_solid_partitioning, which uses the same minimiser: 12 and 20 eV at 800 K raise RuntimeError; 3 and 8 eV are right (b15.py).
+4) Two refusals have no test: removing the target_phase check from the map and the scan, or ignoring the KKT residual limit in the partition solver, passes the test file and the cross-check (mut.py m14, m11).
+5) Minor: a misspelled liquid component in the `sublattice` of the flux function gives a bare KeyError 'Al2O3', where the partition function raises a clear ValueError (b13.py).
+Checked and found correct, with the reference used:
+- Partition solver: 248 random binary to quaternary systems, 300-2500 K, |omega| up to 6 kT, near-critical points, x from 1e-12, reference energies 0/-25/-300 eV, against my own multi-start mirror descent: 0 errors, 0 higher free energies, ln y equal to 3e-12. Near-degenerate pockets: ternary 0 of 116, quaternary 0 of 156 wrong; the old code gave 1 of 76.
+- Scheil: 120 random ideal runs against B/B0=(A/A0)^k, k .05-20, up to complete consumption: worst error 3.4e-8 of the solute. 10 runs with omega against own integration: 6e-5.
+- Line-compound path window: 40 random eutectics, t_min 3-150 K below, 8 to 256 steps: worst 1.9e-4 K, all F_s.
+- Flux function: (Fe,Cr,Al)2O3 with M=2, open O reservoir, regular solid, Redlich-Kister liquid and offsets: atom balance 2e-12, my own chemical potentials balanced to 2e-10 eV per site.
+- Dopant depletion down to 1e-36 mol does not stop growth (b14.py).
+Scripts: verify-melt/
+
+### Found by the second check of vapor (one agent, not cross-checked unless a V12 check covers it)
+
+1. FV-12 (crash, introduced by the fix, regression): evaluate_cvd_deposition_point raises for hydrogen-limited feeds with the usual short species list, and one such point aborts the whole map.
+Cause: _solve_multiphase_cvd_equilibrium limits steps only by positivity of each element. If the gas list has no carrier for the surplus halogen (no Cl2, TiCl3 or WF5), a trial step leaves a gas that no species set can hold. The ValueError from solve_gas_phase_equilibrium inside _eval_obj is not caught, so the line search never gets a chance to shorten the step.
+Evidence (q1.py, one-reaction analytic extent as reference; old code gives the right phase in every case):
+- TiCl4/H2/HCl/N2, H2/TiCl4 = 0.75, 1200 K, 0.1 bar: analytic TiN 3.507e-3 mol, code 'ValueError: Element feed requires negative species moles [...]'.
+- WF6/H2/HF/Ar, 673 K, H2/WF6 = 1.0 and 2.5: analytic W 3.333e-4 and 8.333e-4, code ValueError. Ratios 3.5 and 10 are right.
+- SiCl4/H2O/HCl/O2, H2O/SiCl4 = 0.5 and 1.5, 1300 K: analytic SiO2 2.500e-3 and 7.500e-3, code ValueError.
+- Map over NH3/TiCl4 = 0.5, 1, 2, 5, 10 with species TiCl4, NH3, N2, H2, HCl: new code 'ValueError Gas-phase equilibrium failed to satisfy element conservation (residual=1.635e-04)'; old code returns the map with target fraction 1.0.
+Adding WF5 and F to the W case makes it work (3.333e-4, equal to my solver).
+Impact: moderate. A scan of the reductant ratio that includes a lean point loses all points. Workarounds: add subhalides or the free halogen, or use equilibrate_gas_depletion=False. Fix: treat this exception as an infinite objective in the line search.
+2. Extension of FV-5: AlCl3 1%/Ar with Al(l) is a new false positive. The old code returned None (right); the new code returns 300.02 K, although my dG is about +2 eV.
+3. Extension of FV-3: the composition reported inside a miscibility gap can be the minority phase. Feed with 30% In is reported as y_In 0.922.
+4. Extension of FV-4: with DFT total energies as references (thousands of eV per atom), one GaP point took 89.8 CPU s. The energy-shift problem of GAS-4 is solved in the gas solver but returns in practice through the multiphase loop.
+5. Possible citation error, not confirmed: cross_check.py cites Fuller 1966 for H2-N2 '0.779 at 298.2 K'. A search extract of a scan of that paper lists the H2-N2 row at 297.2 K. I could not open the table. By T^1.75 the effect would be 0.6%, inside the 2% tolerance.
+Checked and found correct in the new code:
+- Three-solid equilibria: TiN + Si3N4 + C at 1000 K and TiC + SiC + C at 1300 K, amounts equal to mine to the printed digits.
+- Two SiC polytypes 2 meV apart: the right one is chosen, no false co-deposition.
+- Random SiC feeds (about 50 points). In GaN HVPE most of my feeds were undersaturated and correctly gave no deposit, so that is only a weak test.
+- Limited reduction by H2 above the lean limit, against the analytic extent.
+- Hertz-Knudsen, Grove (rate, um/h, nm/min, depletion length, axial rate, surface pressure), BCF (lambda_s, r_c, rate, step velocity, vicinal and spiral) and Matthews-Blakeslee (97.2503 A uncapped, 235.3214 A capped) against hand values.
+- The gas solver is faster than before: 250 random feeds in 0.35 CPU s against 12.3 s.
+
+### Found by the second check of synthesis-xrd (one agent, not cross-checked unless a V12 check covers it)
+
+1. Lattice-strain refinement invents phases that are not in the sample (wrong_result, regression, on by default). unmix_multiphase_xrd_weights lets an absent phase move by up to 1.5% until its peaks sit on the shoulders of a real phase. If the measured lines are only slightly broader than the simulated ones, the absent phase receives weight. fs6.py, pure samples with counting noise, new code (old code in brackets), Cu Ka:
+- 1.1 times broader: MgO reports NiO 2.6-2.7 wt% (0.1), SrTiO3 reports LaFeO3 3.6-4.6 (0.9), MgO reports CoO 2.6-2.8 (0.0); r_wp 0.049-0.054.
+- 1.2 times: 4.8-5.2 (0.2), 6.6-7.9 (2.0), 5.0-5.2 (0.1); r_wp 0.08-0.09.
+- 1.5 times: 11.0-11.6 (0.5), 14.4-15.9 (5.2), 10.6-11.3 (0.2).
+- 2.0 times: 17.9-19.1 (1.2), 22.6-23.9 (10.7), 17.1-18.3 (0.6).
+Pure Si with GaAs listed stays at 0. Real lines rarely match the default Caglioti values within 10%, so a phase-purity check with default settings can report several wt% of a phase that is not there, with an r_wp that looks good. This is the most important item the auditor missed.
+2. Graphite and Ta are 'incompatible' in any nominally inert gas (wrong_result or robustness, new). cont3.py, FeTe in graphite at 1100 K: p_o2_bar=0 gives safe; 1e-12 gives -1492 meV/atom 'incompatible' forming CO2; 1e-6 gives -2802. The old code returns safe in all three. Ta at 1e-12 bar gives -4747 meV/atom. The same function treats p_O2 up to 1e-5 bar as inert when it picks the service temperature (2800 K for graphite), so the two rules contradict each other. The equilibrium statement is correct, but trace O2 in argon is supply-limited and graphite crucibles in argon are standard. Only p_o2_bar exactly 0 gives a usable answer, and this is not documented.
+3. The coverage flag of the container audit accepts one irrelevant phase (see the SAT-01 correction). It tests for any cross phase, not for one covering each sample cation.
+4. The reported attack mixes two normalisations (minor). For the container's own instability in the atmosphere, energy_above_hull is taken per total atom; the interface term is per non-oxygen atom. CoO -> 1/3 Co3O4 at 1 bar: the warning says -25.0 meV/atom, the interface term gives -49.0; by hand -25 per atom and -50 per Co. The final value is the smaller of the two, so only the warning text and borderline oxide containers are affected.
+5. Root cause of FS-2: ln|(x^2-1)/x^2| should be ln|x^2-1| (see FS-2). Fixing the kernel is a one-line change, but the oscillator strengths and Moseley edge energies would still need checking against a table.
+Checked and found correct in the new code: kinematics of the strained-cell rendering (scales recovered to 1e-4, 50.0-50.2 wt% for well separated phases); refinement leaves exact cells with noise unchanged (50.0/50.0 and 95.0/5.0); a common zero shift of 0.05 deg changes wt% by at most 0.6; low-symmetry speed is acceptable (three phases with 225-271 reflections, 1.9 s); sigma is NaN with zero degrees of freedom for all four crystal systems, and quoted sigmas are about 13-14% below the scatter with ten peaks; the other values in EXTENDED_AQUEOUS_IONS agree with NBS or CRC numbers from memory within about 1 kJ/mol, except NO3- (2.5) and Sn(OH)6^2- (uncertain, up to about 10).
+Limits: technology.matthey.com and ar5iv.arxiv.org could not be reached from this session, so the PtO2 and TiO2+ primary sources were not opened. My scripts are in . The mutated source copy was deleted; neither checkout was edited.
+
+### Found correct in v0.12.0: phase_stability and the FLEX Tc search (WP1, WP4, WP9)
+
+Hull LP: 1099 points against brute-force basis enumeration (3.4e-11 meV); 1500 random LPs against my exact rational LP (0 status mismatches); pools up to 1500 phases and 15 elements against scipy HiGHS (at most 6.7e-13 meV on the full 12-element hull); mass balance; no speed regression (4 elements/1000 phases: 14.4 s, old 19.5 s).
+Equation of state with nonzero reference pressure: own Eulerian-strain code (volume 4.6e-14 relative, enthalpy 2.5e-14 eV), dH/dP=V by finite differences, H(Pref) consistent.
+QE parser: 230 real pw.x outputs, 25 label sets in four formats, bohr/angstrom/alat units, 1200+ atoms.
+Pressure scan: own Pc for graphite/diamond, quartz/coesite/stishovite and Fe hcp with open O; 91 random scans with 225 flips.
+Solubility: exact-LP hull slope for metastable and stable hosts, also at 20 GPa.
+Landau: exact quartic models, both directions; with 0.02 meV noise Pc = 7.309 +/- 0.103 (true 7.3).
+FLEX: NumPy and C++ Tc searches agree on a two-orbital model (kT to 3e-14 relative without HF, 1.3e-5 with HF at flex_tol 1e-7). Bracket and status logic was checked with injected unconverged and Stoner windows against an uninjected reference. Own slow continuation (linear mixing) was used at U=8.
+CHANGELOG API names of 0.11 and 0.12 all resolve.
+
+### Found correct in v0.12.0: melt_growth (WP2, WP5)
+
+All references are my own scripts in .
+- Partition solver. 1200 random binaries, T 300-2500 K, x_B 1e-12 to 0.5, |omega| to 0.6 eV, energy offsets to -1000 eV, against all roots of the scalar equation: max relative error 4.8e-10, no failure. 200 random ternaries against grid plus descent: none worse, KKT span at most 5e-15 kT. Near-degenerate pockets: ternary 0 wrong of 404, quaternary 1 of 332.
+- Speed of the partition solver: 12 to 28 times faster than the old code at omega=0.05 eV (binary 0.56 against 15.6 ms).
+- Scheil. Analytic Rayleigh law at solid fractions 0.5, 0.9, 0.99, 0.999: agreement to 1e-8. 30 random regular dopants against own RK4: 1.2e-6. Across a gap at 2.5 kT: 0.254178 against 0.25415.
+- Ideal solid-solution lens. 40 random systems against van Laar: 6.8e-8 K in temperature, 1.9e-10 relative in composition.
+- Primary phase with cooling and heating roots, linear dG: 2239 random sets against an own scan, no mismatch and no false refusal.
+- Line-compound path window against the exact ideal eutectic: at most 1.8e-4 K, unless the eutectic holds under 0.1 % of the solute (FM-6). Independent of t_min_K.
+- Solid-solution path window against own RK4: within 0.3 K at 64 steps and 0.03 K at 256, unless the steps run out (FM-5).
+- Flux function, solid solution. A, B and F conserved to 4e-11 mol. Ramps from above the liquidus with 5 or more points match an exact same-step flash to 5 digits in most cases. Melting-minimum and eutectic systems above the eutectic match brute force. Open reservoir, reservoir offset, energy shift and site multiplicity 2 give the results they must.
+- Flux function, line compound with one site per endmember: host and dopant conserved to 1e-14; dopant content converges to own Rayleigh integration (first order in the step for k<1).
+- Isothermal evaporation yield of a line compound: 1.505384 against exact 1.505383573. Evaporation to dryness and over-evaporation raise ValueError.
+- Unknown reservoir, melt and target names are refused in every public function I tried.
+- Markov cross-check now detects wrong sign, patch size and block energies.
+
+### Found correct in v0.12.0: vapor_growth (WP6, SY-4)
+
+References are my own unless stated.
+- Gas equilibrium: a 60-digit Decimal barrier solver on the Gibbs dual (checked against the analytic I2 = 2I result to 14 digits). H-O, N-H-Ar, H-Cl, Ga-Cl-N-H and Si-C-H-Cl gases at 300-2500 K: element potentials within 3.3e-10 eV and elements within 2e-12, except the exactly stoichiometric low-temperature feeds and sub-1e-17 traces listed under GAS-3.
+- Rank-deficient matrix (NaCl/KCl vapour, Na + K = Cl): pressures within 3e-10 down to K 1e-9 of 1 mol, 3e-7 at 1e-12, 1.5e-4 at 1e-15.
+- Literature: NH3 at 400 C and 100 bar x = 0.251 (Larson and Dodge about 0.25); I2 = 2I Kp(1000 K) = 3.1e-3; H2O at 2500 K log10 K = 2.18 (JANAF about 2.2, constant-Cp data). These values are from memory.
+- Multiphase: phase set and amounts for GaAs, SiC, GaN HVPE, TiN/TiC, W (amount only), Al2O3/AlN from chlorides, Ga-As-O, with elements conserved to 1e-12 or better. Results are invariant for VASP-size energy shifts.
+- Sealed and fixed-pressure transport: P, Stefan flux and inert-gas inventory against the closed form; ZnSe+I2 zones against my minimiser with excess solid (1e-9), iodine conserved to 8e-11; under-filled ampoules are refused with the right threshold.
+- Rayleigh: exact solution, any start.
+- Hertz-Knudsen (one- and two-sided), Grove flux, um/h, nm/min, depletion length and surface pressure, BCF lambda_s, r_c, rate, step velocity and 2D barrier, Matthews-Blakeslee both geometries, elastic energy per monolayer: SI hand values, 2e-10 or better.
+- Fuller: 8 gas pairs within 7% of published values.
+- Condensation temperatures of AlF3, B2O3, P(red) and Ga(l): my dG changes sign within 1 K.
+
+### Found correct in v0.12.0: powder XRD, leaching, containers, solid-state synthesis, annealing (WP3, WP7, WP8)
+
+References are my own scripts unless noted; none is the code's own output.
+PXRD
+- Cromer-Mann: 69 of 85 rows match gemmi it92 for s=0-2 (H uses the other valid ITC row).
+- Anomalous factors: within 0.01 of gemmi Cromer-Liberman for Cu up to Z=37 and Mo up to about Z=56.
+- Weight fractions with Cu Ka1 against my brute-force pattern: 48.1-51.1 for 50/50 mixtures of 15 compounds with Si.
+- Friedel averaging for GaAs and ZnS: intensity ratio 0.9986-0.9999 with Cu and Mo.
+- Ka2 lines for Cu, Co and Mo.
+- Hendricks-Teller against enumeration of all 3^8 stacks with complex, q-dependent form factors: 6.9e-15; random (Laue) limit exact.
+- Quartz lattice refinement exact on clean peaks; quoted sigmas within 20% of the scatter of 2000 noisy fits.
+- An absent phase gets 0.0-0.1 wt%.
+Pourbaix
+- Hull energies: 273 random points against scipy linprog, largest difference 3.9e-8 meV/atom.
+- Solid-to-solid flux rejection for Sn, Bi and Al.
+- Remaining extended ion energies agree with NBS/CRC values from memory within about 0.5 kJ/mol, except TiO2+.
+Containers and solid state
+- Unknown versus safe status; Li2PtO3 oxidation against hand values.
+- Lame stresses against the closed form at four conditions.
+- Driving forces per conserved atom, and trap flags, against hand values.
+- Regrind index checks.
+Annealing
+- Solver with several temperature and atmosphere switches against superposed exact series, and slab with surface exchange: within 1.0e-3.
+- Eight getter buffers plus H2/H2O and CO/CO2 at 1000 and 1300 K against published equations from memory.
+- Duplicate-name error and NaN for an undefined fraction.
+TTT
+- The new independent critical-rate check fails when the kinetics are altered.
+
+### Found correct in v0.12.0: tests, cross-checks and documents (WP10)
+
+Fixed behaviour, tested with my own inputs:
+- Convex hull: 403 and 903 phases in two orders against my own monotone-chain hull, max error 1.7e-12 meV.
+- Dilute solubility for supercells z = 2, 8, 27, with the host on the hull and 40 meV above it: exact.
+- Polymorph transitions 12.0163 and 21.3624 GPa, and a transition exactly on a grid node: exact.
+- Landau P_c, None result and first-order flag. NaN inputs are rejected.
+- QE parser on synthetic scf, relax and interrupted vc-relax texts with labelled species.
+- Eutectic path window against the exact eutectic 972.819 K: max error 3.5e-5 K.
+- Solid-solution path window against my own integration: within 0.3 K.
+- Scheil with interaction against my own integration, up to f_s = 0.97.
+- Evaporation that would exceed the remaining flux component raises ValueError.
+- Gas equilibrium for feeds from 1e-9 to 1e-14 mol matches 1 mol within 2.2e-16; the old code raises RuntimeError.
+- MgO, NaCl and Si Cu Ka patterns agree with tabulated patterns (from memory).
+Literature values:
+- f0 of Te, Mo, W, Se, P and Yb, and Fe f', f'' at Cu Ka, against gemmi and periodictable.
+- Ni/NiO log10 pO2 at 1000 K: -15.62 in the code. Another published fit gives -15.618; the O'Neill-Pownceby equation as I remember it gives -15.57. Cu/Cu2O, Co/CoO and Fe/FeO are within 0.25 of remembered equations.
+- Fuller H2-N2: the code gives 0.780 cm2/s at 298.2 K and 1.01325 bar. My hand evaluation of the Fuller equation gives 0.788 at 1 bar, i.e. 0.778 at 1 atm.
+- All 12 references in section 18 of references.md match Crossref.
+Records that can fail, shown by mutation: CNT/JMAK, BCF BVP, Matthews-Blakeslee, Grove, Rayleigh, Rand/mass action, Birch-Murnaghan hull, Markov stacking, Fick TR-BDF2, Ni/NiO getter, the unknown-container and missing-ion guards, strong attraction and Seltz.
+New tests that fail on the old source: 5 in test_vapor_growth, 1 in test_melt_growth and 1 in test_phase_stability. The old phase_stability and vapor_growth tests and the 1602847 melt_growth tests pass on the new code. One old container assertion changed on purpose ('safe' is now 'unknown').
+Documents: all 92 names in CHANGELOG 0.12.0 exist. verification_map.json was made from the clean commit 4374c79 and matches the README counts. The repository rules tool reports 0 violations.

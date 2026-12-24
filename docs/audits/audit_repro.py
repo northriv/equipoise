@@ -4,6 +4,8 @@
 Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro.py [ID ...]
 Every check states its reference (hand derivation, conservation law or published table).
 At 6c83ea9 every check prints FAIL. After the fix it must print PASS.
+The V12-* checks were written against v0.12.0 (e4946f7), where all of them print FAIL and the 24 checks of
+WP1-WP10 (PS-*, MG-*, FX-*, SY-*) print PASS.
 Do not tune the code or this file to make a check pass; the references do not come from the code.
 A clear ValueError is accepted where the input cannot be answered (marked "refusal ok").
 """
@@ -1296,6 +1298,344 @@ def _():
     try: q = np.asarray(f(eq.SpinModelSpec(family="tj_lattice", l1=2, l2=2, t=1., J=.4, bc_x="open"), [20.], method="barthel_tfd", omegas_meV=np.linspace(-3, 3, 13), t_max_meV_inv=.2, dt_meV_inv=.1, chi_cool=8, chi_dyn=8, components=("z",)).q_vectors)
     except ValueError as e: return True, f"refused: {str(e)[:80]}"
     return q.ndim == 2 and q.shape[1] >= 2 and bool((abs(abs(q[:, 1]) - math.pi) < 1e-6).any()), f"q vectors {np.round(q, 3).tolist()}"
+
+# ---------------------------------------------------------------- e4946f7 (v0.12.0): defects found while verifying the WP1-WP10 fixes
+def _xt(a, at, nm):
+    import numpy as np
+    from equipoise.abinitio import CrystalStructure, CrystalSite
+    L = np.eye(3)*a
+    return CrystalStructure(L, [CrystalSite(i, f"{e}{i}", e, tuple(f), tuple(np.array(f)@L)) for i, (e, f) in enumerate(at)], formula=nm)
+_FCC = [(0,0,0),(0,.5,.5),(.5,0,.5),(.5,.5,0)]
+def _rs(a, m, x): return _xt(a, [(m, f) for f in _FCC] + [(x, tuple((c+.5) % 1 for c in f)) for f in _FCC], m+x)
+def _dia(a, e): return _xt(a, [(e, tuple((c+d) % 1 for c in f)) for d in (0, .25) for f in _FCC], e)
+def _xmix(parts):
+    """parts: (structure, density g/cm3, weight fraction); profile = sum of (w/rho) * absolute unit-volume profile."""
+    from equipoise import powder_xrd as x
+    p = [(x.simulate_powder_xrd(s, two_theta_min_deg=10, two_theta_max_deg=95), w/r) for s, r, w in parts]
+    return p[0][0].two_theta_grid_deg, sum(k*q.absolute_profile_intensity for q, k in p)
+
+@check("V12-1", "Cromer-Liberman f', f'' (gemmi 0.7.5): Pb at 1.000 A -8.12, 4.27; Ba at Cr Ka1 -10.99, 10.09; Fe at 1.000 A 0.28, 1.56 (refusal ok)")
+def _():
+    from equipoise import powder_xrd as x
+    bad, out = 0, []
+    for el, lam, fp, fpp in (("Pb", 1., -8.116, 4.271), ("Ba", 2.2897, -10.993, 10.088), ("Fe", 1., .284, 1.555)):
+        try: a, b = x.anomalous_scattering_factor_fp_fpp(el, lam)
+        except ValueError: out.append(f"{el} refused"); continue
+        bad += abs(a-fp) > 1. or abs(b-fpp) > 1.; out.append(f"{el} {a:.2f}, {b:.2f}")
+    return bad == 0, "; ".join(out)
+
+@check("V12-2", "Cromer-Liberman f' and f'' at Cu Ka1 (gemmi 0.7.5; Henke tables agree within 0.6 and 1.3): Pb -3.95, 8.50; Pt -4.49, 6.92; Gd -8.81, 11.99")
+def _():
+    from equipoise import powder_xrd as x
+    r = {el: x.anomalous_scattering_factor_fp_fpp(el, 1.540593) for el in ("Pb", "Pt", "Gd")}
+    t = {"Pb": (-3.948, 8.501), "Pt": (-4.487, 6.922), "Gd": (-8.81, 11.987)}
+    return all(abs(r[e][0]-t[e][0]) < 1.5 and abs(r[e][1]-t[e][1]) < 1.5 for e in t), "; ".join(f"{e} {r[e][0]:.2f}, {r[e][1]:.2f}" for e in t)
+
+@check("V12-3", "International Tables Vol. C, Table 6.1.1.4 via gemmi: f0(s = 0.3, 0.5 1/A) Th 66.95, 54.33; Tm 51.42, 39.66; Ir 57.80, 45.70")
+def _():
+    from equipoise import powder_xrd as x
+    t = {"Th": (66.951, 54.328), "Tm": (51.415, 39.661), "Ir": (57.8, 45.695)}
+    v = {e: [float(x.atomic_scattering_factor_f0(e, s)) for s in (.3, .5)] for e in t}
+    return all(abs(a/b-1) < .005 for e in t for a, b in zip(v[e], t[e])), "; ".join(f"{e} {v[e][0]:.2f}, {v[e][1]:.2f}" for e in t)
+
+@check("V12-4", "ThO2, a = 5.597 A, 4 formula units: density 4*(232.04+2*15.999)/(N_A a^3) = 10.00 g/cm3 (refusal ok)")
+def _():
+    from equipoise import powder_xrd as x
+    s = _xt(5.597, [("Th", f) for f in _FCC] + [("O", tuple((c+d) % 1 for c in f)) for d in (.25, .75) for f in _FCC], "ThO2")
+    try: r = x.simulate_powder_xrd(s, two_theta_min_deg=20, two_theta_max_deg=60).theoretical_density_g_per_cm3
+    except ValueError as e: return True, f"refused: {str(e)[:60]}"
+    return abs(r-10.002) < .02, f"density {r:.3f} g/cm3 (weight fractions are proportional to it)"
+
+@check("V12-5", "50/50 wt% MgO/NiO, both cells +0.2 %: the answer cannot depend on the order in which the phases are listed")
+def _():
+    from equipoise import powder_xrd as x
+    tt, y = _xmix([(_rs(4.2112*1.002, "Mg", "O"), 3.585/1.002**3, .5), (_rs(4.177*1.002, "Ni", "O"), 6.807/1.002**3, .5)])
+    P = [x.simulate_powder_xrd(s, two_theta_min_deg=10, two_theta_max_deg=95) for s in (_rs(4.2112, "Mg", "O"), _rs(4.177, "Ni", "O"))]
+    w = [x.unmix_multiphase_xrd_weights(tt, y, o).weight_fractions["MgO"] for o in (P, P[::-1])]
+    return all(abs(v-.5) < .02 for v in w), f"MgO {100*w[0]:.1f} wt% (listed first), {100*w[1]:.1f} wt% (listed second)"
+
+@check("V12-6", "pure MgO whose lines are 1.5 times broader than the reference: no NiO is present")
+def _():
+    from equipoise import powder_xrd as x
+    k = 2.25; m, n = _rs(4.2112, "Mg", "O"), _rs(4.177, "Ni", "O")
+    o = x.simulate_powder_xrd(m, two_theta_min_deg=10, two_theta_max_deg=95, u_caglioti=.01*k, v_caglioti=-.005*k, w_caglioti=.015*k)
+    P = [x.simulate_powder_xrd(s, two_theta_min_deg=10, two_theta_max_deg=95) for s in (m, n)]
+    w = x.unmix_multiphase_xrd_weights(o.two_theta_grid_deg, o.absolute_profile_intensity, P).weight_fractions["NiO"]
+    return w < .01, f"NiO {100*w:.1f} wt% (true 0)"
+
+@check("V12-7", "50/50 wt% MgO/Si, MgO cell +0.3 %: the same data on a descending grid, with a gap at 30-40 deg or with a step change at 50 deg give the same answer (refusal ok)")
+def _():
+    from equipoise import powder_xrd as x
+    tt, y = _xmix([(_rs(4.2112*1.003, "Mg", "O"), 3.585/1.003**3, .5), (_dia(5.4309, "Si"), 2.329, .5)]); n = list(range(len(tt)))
+    P = [x.simulate_powder_xrd(s, two_theta_min_deg=10, two_theta_max_deg=95) for s in (_rs(4.2112, "Mg", "O"), _dia(5.4309, "Si"))]
+    out, ok = [], True
+    for tag, k in (("ascending", n), ("descending", n[::-1]), ("gap", [i for i in n if not 30 < tt[i] < 40]), ("step change", [i for i in n if tt[i] < 50 or i % 2 == 0])):
+        try: v = x.unmix_multiphase_xrd_weights(tt[k], y[k], P).weight_fractions["MgO"]
+        except ValueError: out.append(f"{tag} refused"); continue
+        ok &= abs(v-.5) < .02; out.append(f"{tag} {100*v:.1f}")
+    return bool(ok), "MgO wt% (true 50): " + ", ".join(out)
+
+@check("V12-8", "Alcock & Hooper 1960, as quoted by NASA (p = 1216 Torr * 10^(-8585/T) in 1 atm O2, i.e. dG = 164.4 kJ/mol - 3.9 J/mol/K * T): p(PtO2) = 2.1e-6 bar at 1650 K, 0.21 bar O2")
+def _():
+    from equipoise import container_compatibility as c
+    p = c.evaluate_pt_volatile_oxide_pressure_bar(1650., .21); e = .21*1.6*10**(-8585/1650.)
+    return abs(math.log(p/e)) < .3, f"p = {p:.2e} bar (expected {e:.2e})"
+
+@check("V12-9", "SrO + Al2O3 = SrAl2O4 exchanges no oxygen: the attack energy (-300 meV per formula) cannot depend on p_O2")
+def _():
+    from equipoise import container_compatibility as c, phase_stability as p
+    C = c.ContainerMaterialSpec("alu", {"Al": 2., "O": 3.}, 2345., 2073., 2173., -13., 0.); E = p.PhaseThermodynamicEntry
+    pool = [E("alu", {"Al": 2, "O": 3}, -13.), E("SrO", {"Sr": 1, "O": 1}, -4.7), E("SrAl2O4", {"Sr": 1, "Al": 2, "O": 4}, -18.)]
+    r = [c.audit_container_compatibility(C, "SrO", pool, 1200., p_o2_bar=q) for q in (0., 1e-12, .21)]
+    return max(abs(x.interfacial_attack_meV_per_atom - r[0].interfacial_attack_meV_per_atom) for x in r) < 1e-6, "p_O2 = 0, 1e-12, 0.21 bar: " + ", ".join(f"{x.interfacial_attack_meV_per_atom:.1f} meV {x.status}" for x in r)
+
+@check("V12-10", "Pt + O2 = PtO2(s), dH = -80 kJ/mol: dG = +1.6 eV at 1200 K in air, so Pt does not oxidise; a pool without entropies cannot show the opposite (refusal or 'unknown' ok)")
+def _():
+    from equipoise import container_compatibility as c, solid_state_synthesis as s
+    S = s.SynthesisPhaseSpec; F = 96.48533
+    pool = [S("BaTiO3", {"Ba":1,"Ti":1,"O":3}, -1659.8/F), S("BaO", {"Ba":1,"O":1}, -548.1/F), S("TiO2", {"Ti":1,"O":2}, -944.7/F), S("PtO2s", {"Pt":1,"O":2}, -80/F), S("Pt", {"Pt":1}, 0.)]
+    try: r = c.audit_container_compatibility("Pt", "BaTiO3", pool, 1200.)
+    except ValueError as e: return True, f"refused: {str(e)[:60]}"
+    return r.status != "incompatible", f"status {r.status!r}, products {r.corrosion_products}, {r.interfacial_attack_meV_per_atom:.0f} meV/atom"
+
+@check("V12-11", "FeTe2 in a Pt container under air: the oxygen setting must not make an oxygen-free pool crash (0.11 returned FePt + PtTe2)")
+def _():
+    from equipoise import container_compatibility as c, solid_state_synthesis as s
+    S = s.SynthesisPhaseSpec
+    pool = [S("FeTe2", {"Fe":1,"Te":2}, -.75), S("Fe", {"Fe":1}), S("Te", {"Te":1}), S("PtTe2", {"Pt":1,"Te":2}, -.9), S("Pt", {"Pt":1}), S("FePt", {"Fe":1,"Pt":1}, -.5), S("O2", {"O":2})]
+    r = c.audit_container_compatibility("Pt", "FeTe2", pool, 900.)
+    return r.status in ("incompatible", "unknown"), f"status {r.status!r}, products {r.corrosion_products}"
+
+@check("V12-12", "Al2O3 dissolves as AlO2- in alkali: 1/2 Al2O3 + 1/2 H2O = AlO2- + H+ gives 307 meV/Al at pH 13 (1e-6 M); ZnO with zincate is unstable at pH 14 (or coverage flag False)")
+def _():
+    from equipoise import pourbaix_leaching as b
+    K = b.PourbaixSpeciesSpec.from_kJ_per_mol; out, ok = [], True
+    for s, ph in ((K("Al2O3", "solid", {"Al":2,"O":3}, -1582.3), 13.), (K("ZnO", "solid", {"Zn":1,"O":1}, -318.3), 14.)):
+        r = b.evaluate_pourbaix_stability_point([s] + list(b.BUILTIN_AQUEOUS_IONS.values()), s.name, ph, 1.229-.05916*ph-.35)
+        e, cov = r.energy_above_pourbaix_hull_meV_per_atom, getattr(r, "has_complete_aqueous_coverage", None)
+        ok &= (abs(e-307) < 5 if s.name == "Al2O3" else e > 50) or cov is False; out.append(f"{s.name} pH {ph:.0f}: {e:.0f} meV, coverage {cov}")
+    return bool(ok), "; ".join(out)
+
+@check("V12-13", "published standard potentials for TiO(2+) + 2H+ + 4e- = Ti + H2O are -0.86 to -0.93 V; E0 = (dGf(TiO2+) - dGf(H2O))/4F")
+def _():
+    from equipoise import pourbaix_leaching as b
+    e = (b.EXTENDED_AQUEOUS_IONS["TiO2+"].standard_gibbs_formation_eV - b.H2O_LIQUID_GIBBS_298_EV)/4
+    return -.96 < e < -.83, f"E0 = {e:.3f} V"
+
+# own table (kJ/mol, J/mol/K, constant Cp), rounded NIST-like values
+_GT = {"H2": ({"H":2}, 0., 130.7, 30.2), "N2": ({"N":2}, 0., 191.6, 32.5), "NH3": ({"N":1,"H":3}, -45.9, 192.8, 52.), "O2": ({"O":2}, 0., 205.1, 34.5), "H2O": ({"H":2,"O":1}, -241.8, 188.8, 41.),
+       "HCl": ({"H":1,"Cl":1}, -92.3, 186.9, 31.5), "Cl2": ({"Cl":2}, 0., 223.1, 36.8), "Cl": ({"Cl":1}, 121.3, 165.2, 21.8), "Ar": ({"Ar":1}, 0., 154.8, 20.79),
+       "TiCl4": ({"Ti":1,"Cl":4}, -763.2, 354.8, 104.), "SiCl4": ({"Si":1,"Cl":4}, -662.7, 331., 104.), "SiCl2": ({"Si":1,"Cl":2}, -168.6, 281.3, 56.), "Si": ({"Si":1}, 450., 168., 21.8),
+       "SiH4": ({"Si":1,"H":4}, 34.3, 204.6, 78.), "SiH2": ({"Si":1,"H":2}, 273., 207., 45.), "H": ({"H":1}, 218., 114.7, 20.8), "O": ({"O":1}, 249.2, 161.1, 20.9), "OH": ({"O":1,"H":1}, 38., 183.7, 30.5),
+       "AlO": ({"Al":1,"O":1}, 67., 218.4, 34.), "Al2O": ({"Al":2,"O":1}, -145., 252., 55.), "AlH": ({"Al":1,"H":1}, 249., 188., 33.), "SiO": ({"Si":1,"O":1}, -100.4, 211.6, 35.5), "Zn": ({"Zn":1}, 130.4, 161., 20.79), "AlCl3": ({"Al":1,"Cl":3}, -584.6, 314.4, 79.), "AlCl": ({"Al":1,"Cl":1}, -51.5, 228., 36.5), "Al": ({"Al":1}, 330., 164.6, 20.8)}
+_ST = {"TiN": ({"Ti":1,"N":1}, -337.7, 30.2, 52.), "Si": ({"Si":1}, 0., 18.8, 25.), "SiO2": ({"Si":1,"O":2}, -910.7, 41.5, 68.), "Si3N4": ({"Si":3,"N":4}, -744.8, 113., 155.), "Zn": ({"Zn":1}, 7.3, 53., 31.), "Al": ({"Al":1}, 10.6, 39.6, 31.),
+       "Al2O3": ({"Al":2,"O":3}, -1675.7, 50.9, 118.), "AlN": ({"Al":1,"N":1}, -318., 20.2, 46.)}
+def _gg(r, T): return ((r[1]*1e3 + r[3]*(T-298.15)) - T*(r[2] + r[3]*math.log(T/298.15)))/96485.33212
+def _vm(names, sol):
+    from equipoise import vapor_growth as v, melt_growth as m
+    g = v.IdealGasMixtureModel([v.GasSpeciesSpec(n, {e: float(k) for e, k in _GT[n][0].items()}, standard_gibbs_fn=lambda T, r=_GT[n]: _gg(r, T)) for n in names])
+    return v, g, [m.SolidPhaseSpec(n+"_s", {e: float(k) for e, k in _ST[n][0].items()}, gibbs_fn=lambda T, r=_ST[n]: _gg(r, T)) for n in sol]
+
+@check("V12-14", "TiCl4 + 2 H2 + 1/2 N2 = TiN + 4 HCl with less hydrogen than needed, 1200 K, 0.1 bar: amount from the one-reaction equilibrium")
+def _():
+    v, g, s = _vm(["TiCl4", "H2", "HCl", "N2"], ["TiN"]); T, P = 1200., .1; n = {"TiCl4": .01, "H2": .0075, "N2": 1.}
+    K = -(_gg(_ST["TiN"], T) + 4*_gg(_GT["HCl"], T) - _gg(_GT["TiCl4"], T) - 2*_gg(_GT["H2"], T) - .5*_gg(_GT["N2"], T))/(KB*T)
+    lo, hi = 0., .00375
+    for _ in range(200):
+        x = .5*(lo+hi); N = 1.0175 + .5*x
+        q = 4*math.log(4*x/N*P) - math.log((.01-x)/N*P) - 2*math.log((.0075-2*x)/N*P) - .5*math.log((1-.5*x)/N*P)
+        lo, hi = (x, hi) if q < K else (lo, x)
+    m = v.evaluate_cvd_deposition_point(g, s, n, T, P, feed_mode="species").deposited_solid_moles.get("TiN_s", 0.)
+    return abs(m/x-1) < 1e-3, f"TiN {m:.5e} mol (exact {x:.5e})"
+
+def _alloy(om, T, x, eb=-2.):
+    """A(g), B(g), inert carrier; solid (A,B) lies about 2 eV below the gas, so all metal condenses."""
+    from equipoise import vapor_growth as v, melt_growth as m
+    g = v.IdealGasMixtureModel([v.GasSpeciesSpec(n, {n: 1.}, standard_gibbs_fn=lambda T: 0.) for n in ("A", "B", "Ar")])
+    s = m.SolidSolutionPhaseSpec("AB", m.SublatticePartitionSpec("s", 1., ("A", "B"), {"A": "A", "B": "B"}, {"A": -2., "B": eb}, {("A", "B"): om} if om else {}), {})
+    r = v.evaluate_cvd_deposition_point(g, [s], {"A": .01*(1-x), "B": .01*x, "Ar": 1.}, T, 1., feed_mode="elements")
+    y = r.solid_solution_site_fractions["AB"]["B"]; n = r.deposited_solid_moles.get("AB", 0.)
+    return r, y, (n*y + r.gas_equilibrium.species_moles["B"])/(.01*x), n
+
+@check("V12-15", "everything condenses (B 1.8 eV and A 2.0 eV below the gas): the alloy has the composition of the feed, y_B = 0.300, and B(gas) + B(solid) = B(feed)")
+def _():
+    r, y, bal, n = _alloy(0., 900., .3, -1.8)
+    return abs(y-.3) < 1e-3 and abs(bal-1) < 1e-3, f"y_B {y:.4f}, solid {n:.5f} mol, B found / B fed = {bal:.3f}"
+
+@check("V12-16", "omega = 0.26 eV at 1000 K (above 2kT = 0.172 eV) and a 50:50 feed: two alloys (y = 0.069 and 0.931) coexist, so this is not single-phase")
+def _():
+    r, y, bal, n = _alloy(.26, 1000., .5)
+    return not r.is_single_phase_deposition and abs(bal-1) < 1e-3, f"single phase {r.is_single_phase_deposition}, y_B {y:.3f}, B found / B fed = {bal:.3f}"
+
+@check("V12-17", "oxygen first goes to the oxide: Si3N4 + 6 H2O = 3 SiO2 + 4 NH3 and 2 AlN + 3 H2O = Al2O3 + 2 NH3 have dG < -2.5 eV, so the amounts follow from counting O atoms")
+def _():
+    out, ok = [], True
+    for sp, sol, f, T, P, want in ((["H2", "H", "N2", "NH3", "O2", "O", "OH", "H2O", "Si", "SiH4", "SiH2"], ["SiO2", "Si3N4", "Si"], {"Si": 1e-3, "O": 2.02e-3, "N": 1e-3, "H": 4e-3}, 1100., .01, {"SiO2_s": 1e-3, "Si3N4_s": 0.}),
+                                   (["H2", "H", "N2", "NH3", "O2", "O", "OH", "H2O", "Al", "AlO", "Al2O", "AlH"], ["Al2O3", "AlN", "Al"], {"Al": 1e-4, "O": 3e-5, "N": .2, "H": 2.2}, 800., .1, {"Al2O3_s": 1e-5, "AlN_s": 8e-5})):
+        v, g, s = _vm(sp, sol); G = lambda t, n: _gg(t[n], T)
+        d = (3*G(_ST, "SiO2") + 4*G(_GT, "NH3") - G(_ST, "Si3N4") - 6*G(_GT, "H2O")) if "Si" in f else (G(_ST, "Al2O3") + 2*G(_GT, "NH3") - 2*G(_ST, "AlN") - 3*G(_GT, "H2O"))
+        assert d < -2.5
+        m = v.evaluate_cvd_deposition_point(g, s, f, T, P, feed_mode="elements").deposited_solid_moles
+        ok &= all(abs(m.get(k, 0.)-w) < .01*max(want.values()) for k, w in want.items()); out.append(", ".join(f"{k} {m.get(k, 0.):.2e} (exact {w:.0e})" for k, w in want.items()))
+    return bool(ok), "; ".join(out)
+
+@check("V12-18", "SiCl4 and AlCl3 in Ar without a reducing agent: MCln = M(s) + n/2 Cl2 costs > 3 eV at every temperature below 1500 K, so there is no dew point")
+def _():
+    out, ok = [], True
+    for sp, sol, f in ((["SiCl4", "SiCl2", "Si", "Cl2", "Cl", "Ar"], "Si", {"Si": .01, "Cl": .04, "Ar": 1.}), (["AlCl3", "AlCl", "Al", "Cl2", "Cl", "Ar"], "Al", {"Al": .01, "Cl": .03, "Ar": 1.})):
+        v, g, s = _vm(sp, [sol]); x = f["Cl"]/f[sol]/2
+        assert min(_gg(_ST[sol], T) + x*_gg(_GT["Cl2"], T) - _gg(_GT[sp[0]], T) for T in range(300, 1501, 100)) > 3
+        t = v.solve_condensation_temperature(g, s[0], f, total_pressure_bar=1., feed_mode="elements"); ok &= t is None or t > 1500; out.append(f"{sp[0]}/Ar -> {t if t is None else round(t, 1)} K")
+    return bool(ok), "; ".join(out)
+
+@check("V12-19", "Zn vapour + SiCl4 in Ar, 650 K: Si cannot form from the listed species, Zn(s) condenses; one impossible solid must not abort the point")
+def _():
+    v, g, s = _vm(["SiCl4", "SiH4", "HCl", "H2", "Ar", "Zn"], ["Si", "Zn"])
+    r = v.evaluate_cvd_deposition_point(g, s, {"Si": .01, "Cl": .04, "Zn": .1, "Ar": 1.}, 650., 1., feed_mode="elements")
+    return tuple(r.equilibrium_condensed_phases) == ("Zn_s",), f"condensed {r.equilibrium_condensed_phases}"
+
+def _LQ(*sp):
+    from equipoise import melt_growth as m
+    return m, m.CalphadLiquidModel([m.LiquidEndmemberSpec(n, {n: 1.} if isinstance(c, str) else c, T, H, 0.) for n, c, T, H in sp])
+def _SS(m, g=None): return m.SolidSolutionPhaseSpec("ss", m.SublatticePartitionSpec("s", 1., ("A", "B"), {"A": "A", "B": "B"}, g or {"A": 0., "B": 0.}, {}))
+def _xl(T, Tm, H): return math.exp(-H/KB*(1/T - 1/Tm))
+
+@check("V12-20", "pure A (1700 K, 0.45 eV) from flux at 1000 K: x_A = exp(-H/k (1/T-1/Tm)) gives 0.32092 mol; B = 0 or a second flux with 0 mol changes nothing")
+def _():
+    m, L = _LQ(("A", "", 1700., .45), ("B", "", 1500., .35), ("F", "", 900., .2), ("G", "", 900., .2)); x = _xl(1000., 1700., .45); e = .4 - .6*x/(1-x)
+    a = m.simulate_flux_evaporation_and_cooling(L, _SS(m), {"A": .4, "F": .6}, [1500., 1300., 1150., 1000.]).total_crystallized_fu
+    return abs(a-e) < 1e-4, f"crystal {a:.5f} mol (exact {e:.5f})"
+
+@check("V12-21", "La2O3 (2580 K, 0.75 eV) from PbF2 at 1300 K gives 0.32566 mol; La lost by the melt equals La in the crystal, with or without a sublattice of 2 sites")
+def _():
+    m, L = _LQ(("La2O3", {"La": 2., "O": 3.}, 2580., .75), ("Nd2O3", {"Nd": 2., "O": 3.}, 2500., .75), ("PbF2", {"Pb": 1., "F": 2.}, 1103., .15)); x = _xl(1300., 2580., .75); e = .35 - .65*x/(1-x)
+    s = m.SublatticePartitionSpec("c", 2., ("La", "Nd"), {"La": "La2O3", "Nd": "Nd2O3"}, {"La": 0., "Nd": .1}, {})
+    r = m.simulate_flux_evaporation_and_cooling(L, m.SolidPhaseSpec("La2O3_s", {"La": 2., "O": 3.}, 0.), {"La2O3": .35, "Nd2O3": 0., "PbF2": .65}, [1700., 1500., 1300.], sublattice=s)
+    q = r.steps[-1]; lost = 2*(.35 - q.melt_mole_fractions["La2O3"]*q.remaining_liquid_moles); c = 2*r.total_crystallized_fu
+    return abs(r.total_crystallized_fu-e) < 1e-4 and abs(lost-c) < 1e-6, f"crystal {r.total_crystallized_fu:.5f} mol (exact {e:.5f}); La lost {lost:.4f}, in crystal {c:.4f}"
+
+@check("V12-22", "van Laar lens and lever rule, Si(0.3)Ge(0.7) held at 1320 K: solid fraction 0.7412, x_Si(solid) 0.3585 (an unconverged step must not be flagged saturated)")
+def _():
+    m, L = _LQ(("A", "", 1687., .5204), ("B", "", 1211.4, .3829)); T = 1320.; a, b = 1/_xl(T, 1687., .5204), 1/_xl(T, 1211.4, .3829)
+    xl = (1-b)/(a-b); ys = a*xl; f = (.3-xl)/(ys-xl)
+    q = m.simulate_flux_evaporation_and_cooling(L, _SS(m), {"A": .3, "B": .7}, [T, T], n_substeps=1).steps[0]
+    return abs(q.cumulative_crystallized_fu-f) < 2e-3 and abs(q.cumulative_site_fractions["A"]-ys) < 2e-3, f"solid {q.cumulative_crystallized_fu:.4f} (exact {f:.4f}), x_Si {q.cumulative_site_fractions['A']:.4f} (exact {ys:.4f}), saturated {q.is_saturated}, dG {q.driving_force_eV_per_fu:.1e} eV"
+
+@check("V12-23", "exact ideal eutectic x_A(T) + x_F(T) = 1 for an oxide-like solute (2327 K, 1.15 eV) in a 723 K flux: F co-precipitates at 723.0 K")
+def _():
+    m, L = _LQ(("A", "", 2327., 1.15), ("F", "", 723., .25)); lo, hi = 300., 723.
+    for _ in range(200): t = .5*(lo+hi); lo, hi = (lo, t) if _xl(t, 2327., 1.15) + _xl(t, 723., .25) > 1 else (t, hi)
+    r = m.compute_crystallization_path_window(L, [m.SolidPhaseSpec("A_s", {"A": 1.}, 0., is_target=True), m.SolidPhaseSpec("F_s", {"F": 1.}, 0.)], {"A": .1, "F": .9}, t_max_K=3500.)
+    return r.coprecipitating_phase == "F_s" and abs(r.coprecipitation_temperature_K-t) < 1, f"T_cop {r.coprecipitation_temperature_K:.1f} K, phase {r.coprecipitating_phase} (exact {t:.1f} K, F_s)"
+
+@check("V12-24", "ideal (A,B) crystal from flux F, own integration of the path: F co-precipitates at 667.0 K (cap of 64 steps must not end the path silently)")
+def _():
+    p = (2000., .7, 1300., .3, 700., .1); m, L = _LQ(("A", "", *p[:2]), ("B", "", *p[2:4]), ("F", "", *p[4:])); A, B, F = .02, .4, .58
+    def lens(a, b):
+        lo, hi = 150., 2001.
+        for _ in range(60): t = .5*(lo+hi); lo, hi = (t, hi) if a/_xl(t, *p[:2]) + b/_xl(t, *p[2:4]) > 1 else (lo, t)
+        return t, a/_xl(t, *p[:2])
+    def rhs(a, b): n = a+b+F; return lens(a/n, b/n)
+    while True:
+        t, y = rhs(A, B)
+        if F/(A+B+F) >= _xl(t, *p[4:]): break
+        h = .002*(A+B); _, k = rhs(A-.5*h*y, B-.5*h*(1-y)); A -= h*k; B -= h*(1-k)
+    r = m.compute_crystallization_path_window(L, [_SS(m), m.SolidPhaseSpec("F_s", {"F": 1.}, 0.)], {"A": .02, "B": .4, "F": .58})
+    return r.coprecipitating_phase == "F_s" and abs(r.coprecipitation_temperature_K-t) < 3, f"T_cop {r.coprecipitation_temperature_K:.1f} K, phase {r.coprecipitating_phase} (own path {t:.1f} K, F_s)"
+
+@check("V12-25", "closed formula y_B/y_A = (x_B/x_A) exp(-dg/kT) without interaction: a species rejected by 5 eV at 300 K gives y_B = 0, not an error; for x_B = 0 the coefficient keeps its limit 0.380")
+def _():
+    m, L = _LQ(("A", "", 1200., .3), ("B", "", 1200., .3), ("F", "", 1200., .3)); S = lambda g: _SS(m, {"A": 0., "B": g}).sublattice
+    y = m.solve_equilibrium_crystal_partitioning(L, S(5.), {"A": .3, "B": .01, "F": .69}, 300.)["site_fractions"]["B"]
+    k = m.solve_equilibrium_crystal_partitioning(L, S(.1), {"A": .5, "B": 0., "F": .5}, 1200.)["partition_coefficients"]["B"]; e = math.exp(-.1/(KB*1200))
+    return 0 <= y < 1e-15 and (k is None or math.isnan(k) or abs(k-e) < 1e-3), f"y_B {y:.1e}; K_B(x_B=0) = {k} (exact {e:.3f}, None/NaN ok)"
+
+@check("V12-26", "pw.x vc-relax text cut after the first SCF: its energy belongs to the starting cell, 245.367 a.u.^3 = 36.360 A^3")
+def _():
+    from equipoise import phase_stability as p
+    c = lambda a: "\n".join("   " + "  ".join(f"{a if i == j else 0.:12.8f}" for j in range(3)) for i in range(3))
+    L = ["     number of atoms/cell      =            2", "     unit-cell volume          =     245.3670 (a.u.)^3", "", "   Cartesian axes", "", "     site n.     atom                  positions (alat units)"]
+    L += [f"      {i+1:4d}        As   tau({i+1:4d}) = ( {x:11.7f} {x:11.7f} {x:11.7f}  )" for i, x in enumerate((.29, -.29))]
+    L += ["", "!    total energy              =     -25.40000000 Ry", "", "     convergence has been achieved in  10 iterations", "", "CELL_PARAMETERS (angstrom)", c(3.15), "", "ATOMIC_POSITIONS (crystal)", "As   0.29 0.29 0.29", "As  -0.29 -0.29 -0.29", "", ""]
+    v = p.phase_entry_from_qe_pw_output("As", "\n".join(L)).volume_angstrom3_per_fu
+    return abs(v-36.360) < .01, f"V = {v:.3f} A^3 (31.256 is the cell of step 2)"
+
+@check("V12-27", "exact quartic data A(P) = 2 (P - 7.3): from P = 0, 3, 6 GPa the root is 7.3 GPa, extrapolated (None with a warning ok)")
+def _():
+    from equipoise import phase_stability as p
+    r = p.fit_landau_soft_mode_pressure({P: {q: .5*2*(P-7.3)*q*q + .25*6*q**4 for q in (.4, .8)} for P in (0., 3., 6.)})
+    c = r.critical_pressure_GPa
+    return (c is None and bool(getattr(r, "warnings", ()))) or (c is not None and abs(c-7.3) < 1e-6 and r.extrapolated), f"P_c {c}, extrapolated {r.extrapolated}, warnings {len(getattr(r, 'warnings', ()))}"
+
+@check("V12-28", "stable mode A = 3 + 0.5 P > 0, B = +1 with 0.01 meV noise: the minimum is Q = 0 at every pressure (100 noisy data sets)")
+def _():
+    from equipoise import phase_stability as p
+    rng = random.Random(1); bad = n = 0
+    for _ in range(100):
+        r = p.fit_landau_soft_mode_pressure({P: {q: .5*(3+.5*P)*q*q + .25*q**4 + rng.gauss(0, .01) for q in (.25, .5)} for P in (0., 5., 10., 15.)})
+        bad += sum(x.equilibrium_Q != 0. for x in r.points); n += len(r.points)
+    return bad == 0, f"{bad} of {n} points do not report Q = 0"
+
+@check("V12-29", "same host name, energy and volume, but a bulk modulus on only one of the two objects, 20 GPa: the hosts differ, so refuse or give the value of consistent hosts (about 0.5 eV)")
+def _():
+    from equipoise import phase_stability as p
+    P = lambda n, c, e, v, **k: p.PhaseThermodynamicEntry(n, c, e, volume_angstrom3_per_fu=v, **k)
+    pool = [P("AX", {"A":1,"X":1}, -3., 30.), P("A", {"A":1}, 0., 15.), P("X", {"X":1}, 0., 12.), P("Y", {"Y":1}, 0., 12.), P("AY", {"A":1,"Y":1}, -2.8, 33.)]
+    f = lambda h: p.estimate_dilute_substitution_solubility(pool, h, P("s", {"A":16,"X":15,"Y":1}, 16*-3.+.3, 483.), site_multiplicity_per_host_fu=1, temperatures_K=[1000.], host_formula_units_per_entry=16, pressure_GPa=20.).marginal_enthalpy_eV_per_substituent
+    a = f(pool[0])
+    try: b = f(P("AX", {"A":1,"X":1}, -3., 30., bulk_modulus_GPa=80.))
+    except ValueError as e: return True, f"refused: {str(e)[:70]}"
+    return abs(b-a) < .5, f"{b:.1f} eV against {a:.3f} eV with identical hosts"
+
+@check("V12-30", "one vapour over its solid plus Ar in two equal volumes at 520/500 K: closed form P = (n_Ar R/V' + p1/T1 + p2/T2)/(1/T1 + 1/T2) is a valid case at 3e-9 bar")
+def _():
+    from equipoise import vapor_growth as v, melt_growth as m
+    T1, T2, V, R = 520., 500., 20., 83.14462618; pe = lambda T: math.exp(-(1.75-1.6e-3*T)/(KB*T)); nAr = 5*V/2/R*(pe(T1)-pe(T2))/T2
+    P = (nAr*2*R/V + pe(T1)/T1 + pe(T2)/T2)/(1/T1 + 1/T2); assert P > pe(T1)
+    g = v.IdealGasMixtureModel([v.GasSpeciesSpec("X", {"X": 1.}, standard_gibbs_fn=lambda T: 0., molecular_mass_amu=200., diffusion_volume_cm3_per_mol=50.), v.GasSpeciesSpec("Ar", {"Ar": 1.}, standard_gibbs_fn=lambda T: 0.)])
+    r = v.simulate_cvt_ampoule_transport(g, m.SolidPhaseSpec("X_s", {"X": 1.}, gibbs_fn=lambda T: -(1.75-1.6e-3*T)), {"Ar": nAr}, t_source_K=T1, t_sink_K=T2, ampoule_volume_cm3=V, feed_mode="elements", effective_diffusivity_cm2_per_s=1.)
+    return abs(r.total_pressure_bar/P-1) < 1e-3, f"P {r.total_pressure_bar:.3e} bar (exact {P:.3e})"
+
+@check("V12-31", "Ag2O = 2 Ag + 1/2 O2 at 1 bar O2 from 298 K data (31.05 kJ/mol; S 121.3, 42.55, 205.15 J/mol/K): 467.6 K, in both energy conventions of the pool")
+def _():
+    from equipoise import container_compatibility as c, solid_state_synthesis as s
+    S, F, out = s.SynthesisPhaseSpec, 96485.33, []; e = 31050/(2*42.55 + 205.15/2 - 121.3)
+    for pool in ([S("NaCl", {"Na":1,"Cl":1}, -411.2e3/F, 72.1/F)], [S("NaCl", {"Na":1,"Cl":1}, -3.98)]):
+        lo, hi = 300., 900.
+        for _ in range(12): T = .5*(lo+hi); lo, hi = (T, hi) if "Ag2O" in c.audit_container_compatibility("Ag", "NaCl", pool, T, p_o2_bar=1.).corrosion_products else (lo, T)
+        out.append(lo)
+    return all(abs(t-e) < 5 for t in out), f"with entropies {out[0]:.1f} K, formation energies {out[1]:.1f} K (exact {e:.1f} K)"
+
+@check("V12-32", "line compound A with a dopant of partition ratio 20, x_B = 0.001, held at 1200 K below the liquidus: own Rayleigh integration gives 0.2173 mol in one step")
+def _():
+    m, L = _LQ(("A", "", 1800., .45), ("B", "", 1500., .3), ("F", "", 900., .2)); T, x = 1200., _xl(1200., 1800., .45); A, B, F, n = .4, .001, .6, 0.
+    while A/(A+B+F) > x: y = 20*B/(A+20*B); A -= 2e-6*(1-y); B -= 2e-6*y; n += 2e-6
+    f = lambda sp, T: -.45*(1-T/1800.) if sp == "A" else -.3*(1-T/1500.) + KB*T*math.log(20.)
+    s = m.SublatticePartitionSpec("s", 1., ("A", "B"), {"A": "A", "B": "B"}, {"A": 0., "B": 0.}, {}, f)
+    q = m.simulate_flux_evaporation_and_cooling(L, m.SolidPhaseSpec("A_s", {"A": 1.}, 0.), {"A": .4, "B": .001, "F": .6}, [T, T], sublattice=s, n_substeps=1).steps[0]
+    return abs(q.cumulative_crystallized_fu/n-1) < .02 or not q.is_saturated, f"crystal {q.cumulative_crystallized_fu:.4f} mol (own {n:.4f}), saturated {q.is_saturated}"
+
+@check("V12-33", "square lattice t'=-0.2, U=3, n=0.8: with 300 gap iterations the B2g mode exists at kT=0.05 (0.018); the default 40 iterations must not report it as absent without saying that the solve did not converge")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise import fluctuation_pairing as fp
+    R = [(1,0,0), (-1,0,0), (0,1,0), (0,-1,0), (1,1,0), (-1,-1,0), (1,-1,0), (-1,1,0)]
+    W = eq.WannierTightBinding(num_wann=1, r_vectors=np.array(R, dtype=np.int64), ndegen=np.ones(8, dtype=np.int64), h_r_meV=np.array([-1.]*4 + [-.2]*4, dtype=complex).reshape(-1, 1, 1), orbital_site_indices=[0], orbital_labels=["s"])
+    f = lambda it: eq.find_pairing_instability_temperature(W, fp.hubbard_kernel([0], 3.), kT_min=.05, kT_max=.055, density=.8, solver="flex", nk=16, nk_fs=12, target_eigenvalue=.9, target_irrep="B2g", n_coarse_steps=2, stoner_probe_steps=1, seed=0, gap_max_iter=it)
+    a, b = f(300), f(40); e = [p.leading_eigenvalue for p in a.points if abs(p.kT-.05) < 1e-9]
+    said = any("converge" in w.lower() for w in b.warnings)
+    return a.status == "below_threshold_at_kT_min" and (b.status == a.status or said), f"300 iterations: {a.status}, eigenvalue {e}; 40 iterations: {b.status}, convergence warning {said}"
+
+@check("V12-34", "Ag-Cu type melt (published fusion data, solid regular with 0.28 eV, x_Cu = 0.15) held at 828 K, 15 K above its eutectic: common tangent and lever rule give 68 % solid with 2.1 % Cu")
+def _():
+    p = (1234.93, .1171, 1357.77, .1375); W, T, z = .28, 828., .15; m, L = _LQ(("A", "", *p[:2]), ("B", "", *p[2:])); kt = KB*T
+    def liq(y): return (1-y)*math.exp(W*y*y/kt)*_xl(T, *p[:2]), y*math.exp(W*(1-y)**2/kt)*_xl(T, *p[2:])
+    lo, hi = 1e-6, .05
+    for _ in range(100): y = .5*(lo+hi); lo, hi = (y, hi) if sum(liq(y)) < 1 else (lo, y)
+    xb = liq(y)[1]; f = (xb-z)/(xb-y)
+    s = m.SolidSolutionPhaseSpec("ss", m.SublatticePartitionSpec("s", 1., ("A", "B"), {"A": "A", "B": "B"}, {"A": 0., "B": 0.}, {("A", "B"): W}), {})
+    q = m.simulate_flux_evaporation_and_cooling(L, s, {"A": 1-z, "B": z}, [T, T], n_substeps=1).steps[0]
+    return abs(q.cumulative_crystallized_fu-f) < 5e-3 and abs(q.cumulative_site_fractions["B"]-y) < 2e-3, f"solid {q.cumulative_crystallized_fu:.3f} (exact {f:.3f}), x_Cu in solid {q.cumulative_site_fractions['B']:.4f} (exact {y:.4f}), saturated {q.is_saturated}"
 
 # ---------------------------------------------------------------- 6c83ea9: vapor growth and synthesis modules
 @check("SY-1", "Nd2O3 dissolves in acid; without any dissolved Nd species the answer is unknown (refusal ok)")
