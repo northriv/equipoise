@@ -10,7 +10,7 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
-| `audit_repro.py` | 再現と合格判定。22 件。`6c83ea9` では全件 FAIL |
+| `audit_repro.py` | 再現と合格判定。24 件。`6c83ea9` では全件 FAIL |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
@@ -19,7 +19,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2 
 PYTHONPATH=src:cpp python docs/audits/audit_repro.py PS-2 MG-3  # ID を指定
 ```
 
-付録の 159 件の内訳は、反証を経て確定が 123 件、範囲を狭めて確定が 14 件、反証を経ていないものが 22 件（`CT-*` と `CD-*`）です。反証で棄却された指摘はありません。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
+付録の 159 件の内訳は、反証を経て確定が 128 件、範囲を狭めて確定が 18 件、反証を経ていないものが 13 件（`CT-*`）です。反証で棄却された指摘はありません。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
 
 ## 2. 守ること
 
@@ -90,7 +90,8 @@ Pourbaix の `temperature_K` は kT だけを変え、生成エネルギーは 2
 | `MG-2` | :868-884、:985-1022 | 全温度で過飽和の相が `None` になり、比較から消える。返す液相線の温度で、全相の駆動力を確かめる | MF3、MF4、MN3 |
 | `MG-3` | `simulate_flux_evaporation_and_cooling` の `_equilibrate_step`（:2000-2045） | 融液は刻みの始めの組成、結晶は終わりの組成で計算している。1 刻みの中で同じ組成を使い、保存則を検査する | MN1、MN2、MN5、MN7 |
 | なし（要追加） | 同じ関数 | 融点極小のある固溶体で、途中の根を飛ばして全量を固化させる。刻みを細かくしても直らない | "Found by the verifier of MN" の 1 |
-| なし（要追加） | `compute_crystallization_path_window` :1201-1255 | 固溶体の最後の刻みを二分しないため、窓を最大 39 K 過大評価する | MF5、MN4 |
+| `MG-5a` | `compute_crystallization_path_window` の線化合物の枝、:1154 の `if tl_k is None` | 経路の 1 刻みの間に主相の液相線が `t_min_K` を下回ると、その区間の共析出を調べずに終わり、窓を `t_min_K` まで広げて返す。`t_min_K` が共晶温度より低くても起きる。既定の 500 K では見つかっていない。その区間を二分して共析出を探す | "Found by the verifier of CD" の 1 |
+| `MG-5b` | 同じ関数の固溶体の枝、:1201-1255 | 最後の刻みを二分しないうえ、刻みが粗い。既定の 64 刻みで 27 K、別の系で 78 K 過大評価する。刻みを使い切ると、共析出なしとして返す | MF5、MN4、"Found by the verifier of CD" の 2 |
 | `MG-4` | :690-703 | 未知のガス溜の名前を無視する。`target_phase` の誤記も同じ | MF7 |
 
 ### WP6. 気相ソルバと封管（依頼済みの範囲）
@@ -124,10 +125,12 @@ Pourbaix の `temperature_K` は kT だけを変え、生成エネルギーは 2
   - 自分の出力と比べるもの: TTT の S(R_c)=1、Matthews–Blakeslee の残差、Birch–Murnaghan のフィット、Markov の遷移行列
   - `cross_check.py` :5100 の Barlow の誤差に掛けた `1.0e-4` を外す。生の誤差は 3.9e-6 なので、許容値を物理的な根拠で決め直す。
   - 強い引力の検算は組成 0.5/0.5 で、修正前のソルバでも通る。0.48/0.52 などの非対称な点にする。
-- **`5ffb9e7` で消えたテストを戻す**: pO₂ 走査と初晶領域の地図（CD-5）、Markov 積層のエネルギーの確認（CD-1）
+- **`5ffb9e7` で消えたテストを戻す**: pO₂ 走査と初晶領域の地図（CD-5）、Markov 積層のエネルギーの確認（CD-1）。`1602847` の `tests/test_melt_growth.py` は今のコードでも無修正で通るので、消えたテストをそのまま足せる。
+- **`5ffb9e7` で加わった関数のテストを足す**: 固溶体、結晶化の窓、蒸発の計算式をわざと壊しても、17 件中 14 件が全テストと cross-check を通る（CD-3）。FLEX の修正も同様で、13 件中 12 件が通る（CD-7）。
 - **文書**
   - CHANGELOG に、`5ffb9e7` の動作変更と `6c83ea9` の 7 モジュールがない（CD-6、CT-11）。
   - CHANGELOG 0.11.0 には、存在しない公開名が 12 個ある（PSV-10）。
+  - `docs/cross_verification_matrix.md` の dfpt の行に、`5ffb9e7` で消えた検算が残っている。`docs/physics_validation.md` :195 の検算数も古い。
 - **検証マップ**: 修正をコミットしたあと、未コミットの変更がない状態で `--run` 付きで再生成する。手で書き足さない（CT-8、CD-8）。
 
 ## 4. 利用者に確認すること
@@ -142,7 +145,7 @@ Pourbaix の `temperature_K` は kT だけを変え、生成エネルギーは 2
 - 状態方程式の E(V) と P(V)、反応式の係数決定
 - 気相平衡（約 1 mol、600 K 以上）、Stefan 流束、BCF、Hertz–Knudsen、0 から始まる Rayleigh
 - FLEX と FLEX+HF の収束解（C++、NumPy、監査側の独立実装が 2e-10 で一致）
-- 定比化合物の液相線と結晶化の窓、ω=0 の Scheil、Markov のドメイン長
+- 定比化合物の液相線、`t_min_K` が既定値のときの結晶化の窓、ω=0 の Scheil、Markov のドメイン長
 - XRD の LP 因子と hkl の列挙、Hendricks–Teller、298 K の Pourbaix 電位、CNT/JMAK、Lamé 応力
 
 ## 6. 試作パッチについて

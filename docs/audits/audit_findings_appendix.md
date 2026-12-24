@@ -1859,134 +1859,75 @@ No case returned converged=True, so the main defect F2 is fixed.
 
 ### CD-1: Markov stacking: cross-check and test no longer test any energy; the exact Ising test that did was deleted (made worse)
 
-- Status: **not independently verified**, misleading_verification
+- Status: **confirmed**, misleading_verification
 - Location: src/equipoise/cross_check.py check melt_growth_asymmetric_markov_stationary_and_renewal_domain (10d); tests/test_melt_growth.py::test_asymmetric_3block_markov_vs_linear_solve_and_monte_carlo; deleted: 1602847 test_symmetric_binary_ising_stacking_exact_transition_probability
-- Claim: Both checks take the transition matrix P returned by the code, solve pi P = pi from that P, and compare the domain length with the same renewal formula evaluated on that P (or sampled from it). Whatever Boltzmann weights go into P, they pass. The record is declared 'analytic' with tolerance 1e-11, although by docs/verification_policy.md it is self_consistency. In 1602847 the unit test and the cross-check compared the fidelity with exp(-N J/kT)/(1+...), which fixed the sign of J, N_patch and T. Commit 5ffb9e7 deleted that test. The old test file still passes unmodified on 5ffb9e7, so nothing forced its removal.
-- Evidence: Single mutations of melt_growth.py; every one passes the new tests and the cross-check.
-sign of J flipped: check measures 2.22e-16 (tol 1e-11); g counted twice 6.88e-16; N_patch ignored 8.88e-16; beta/2 8.88e-16; fidelity halved 1.55e-15.
-User output, 2 blocks, 1200 K, N_patch=4 (correct: fidelity 0.8488, domain 54.0 A):
-J sign flipped: 0.0184, 6.5 A; N_patch ignored: 0.612, 21.1 A; beta/2: 0.709, 27.9 A; AB pairs only: 0.424.
-1602847 tests on the same mutants: KILLED for J sign, N_patch, beta/2 and fidelity (test_symmetric_binary_ising...).
-Symmetrising an asymmetric J also passes, although the test comment says 'non-symmetric transfer matrix!'.
-The unmodified code is right: my own transfer trace (L=400) gives fidelity 0.76802934, the code gives 0.76802934.
-- Impact: No wrong number today. A later sign or factor error in the stacking energetics, the main physics of this function, would ship with the README row marked verified. Restoring the two-block closed form next to the new checks closes the gap.
+- Claim: The Markov record and unit test check only the linear algebra on a P taken from the code. J sign, N_patch, g scale and beta are unprotected, and deleting the 1602847 Ising check lost four of these detections. The record is self_consistency, not analytic. Exception: the unit test does fail when g is ignored (k4) or the domain length is wrong (k10).
+- Evidence: My mutants against the new tests plus cross-check section 10: k1 J sign, k2 N_patch ignored, k3 g x2, k5 beta/2 and k7 fidelity AB-only all survive. The 1602847 test file kills k1, k2, k5, k7 and passes unmodified on 5ffb9e7. The 1602847 cross-check run on the new module (oldxc.py) gives BASE ok 9.0e-05/5e-03; k1 FAIL 8.2e-01; k2 FAIL 2.7e-01; k5 FAIL 1.5e-01; k7 FAIL 4.6e-01. User effect: k1 changes fidelity 0.7664 to 0.0417 and domain 33.55 to 6.37 A. The unmodified code is right: it equals my closed form and transfer-matrix values.
+- Impact: No wrong number today. A later sign or temperature-factor error in stacking energies would pass all tests while the map shows an analytic check at 1e-11.
 
 ### CD-2: 'Strong-attraction' cross-check passes on the broken solver it was written for, and with the interaction switched off
 
-- Status: **not independently verified**, misleading_verification
+- Status: **confirmed**, misleading_verification
 - Location: src/equipoise/cross_check.py section 10c (mg_strong_err), record melt_growth_rk4_scheil_power_law_and_strong_attraction
-- Claim: The component uses equal melt fractions AO = BO = 0.5, equal site energies and omega = -0.80 eV, and compares y_A with 0.5. By A/B symmetry 0.5 is the answer for omega = 0 and for any attraction. It is also an exact fixed point of the old Picard iteration that oscillated. The other half of the component is the solver's own residual. So this check cannot detect the bug it names. The unit test test_strong_attraction_and_miscibility_gap_partitioning_vs_grid_minimum uses 0.48/0.52 against a grid minimum and does detect it.
-- Evidence: strong.py (same model as the check):
-1602847 omega=-0.80 x_A=0.5: component worst(|y-0.5|,res)=0.0e+00
-1602847 omega=-0.80 x_A=0.48: y_A=0.372764 exact=0.495890
-5ffb9e7 omega=-0.80 x_A=0.5: component 0.0e+00
-5ffb9e7 omega=-0.80 x_A=0.48: y_A=0.495890 exact=0.495890
-5ffb9e7 omega=+0.00 x_A=0.5: component 0.0e+00
-In the mutation runs, 'interaction counted twice', 'interaction ignored' and 'multistart removed' all leave the cross-check at 8.99e-05 (ok); only the unit test kills them.
-- Impact: The verification map advertises strong-attraction sublattice equilibrium as verified by this record. Only the unit test protects it. Using an asymmetric melt such as 0.48/0.52 with a grid or Newton reference fixes it.
+- Claim: The strong-attraction part of the cross-check sits at the symmetric point, where y=0.5 holds for any omega and also for the broken 1602847 solver, so it cannot detect the bug it is named after. The unit test at 0.48/0.52 does detect it.
+- Evidence: beh.py with omega=-0.80 eV. On 1602847: x=0.5 gives y=0.5, residual 0.0; x=0.48 gives 0.372764, residual 2.5e-1 eV (exact 0.495890). On 5ffb9e7: x=0.48 gives 0.49589. With omega=0, x=0.5 also gives 0.5. Mutants p4 (interaction ignored), p5 (interaction x2) and p6 (single start) leave the cross-check ok; only the unit test kills them.
+- Impact: The bug is guarded by the unit test, so protection exists. The CheckRecord and the published map overstate what the cross-check shows.
 
 ### CD-3: The APIs added by this commit are almost unverified: 11 of 14 mutations in solid solution, path window and evaporation survive
 
-- Status: **not independently verified**, misleading_verification
+- Status: **partly confirmed**, misleading_verification
 - Location: src/equipoise/melt_growth.py: SolidSolutionPhaseSpec, solid_solution_driving_force_and_composition, compute_crystallization_path_window, simulate_flux_evaporation_and_cooling
-- Claim: The only solid-solution test has site multiplicity 1, no fixed framework, no reservoir and zero base energy, so every term that distinguishes a real compound (A2BO4 type) is untested. Evaporation is tested only for a pure one-component solid. Competitor detection, the reservoir function and the average crystal composition of the evaporation route are never checked. compute_crystallization_path_window is called once; its solid-solution branch never runs (84 of 192 lines hit by tests plus suite). Mutations were fixed in a list before any run: one per physical statement, walking the file top to bottom. Each run used tests/test_melt_growth.py plus the dfpt suite.
-- Evidence: Survivors: correct -> mutant for a user call
-M missing in Delta G (S2): T_liq 1757 -> 2531 K
-fixed cations ignored in the balance (S5): 1757 -> 2435 K
-drive not divided by M (S3): 1757 -> 1355 K
-reservoir sign, solid solution (S1): 1757 -> 1939 K
-base entropy sign (S4): 1757 -> 1487 K
-solid-solution path enriches the melt (W3): window 716 -> 0 K
-competitor test inverted (E2): co-precipitation at 900 -> 1500 K
-crystallized fraction returns the remaining liquid (W1): 0.0088 -> 0.991
-average crystal unweighted (E4): y_A 0.751 -> 0.840
-open_potential_fn ignored in the flux run (E3): yield 1.353 -> 1.429
-reservoir overrides ignored (L9): target field found -> 'no window'
-Killed: line-compound reservoir sign (L7), line-compound path direction (W2), evaporation sign (E1).
-- Impact: These are the headline features of the commit, and real use has M different from 1, oxygen and fixed cations. The code gave plausible results in my probes, but nothing in CI would notice if one of these terms broke.
+- Claim: The substance holds, but the auditor's 14 include two mutations (L7, L9) in older line-compound and override code. Strictly on new APIs the auditor's count is 10 of 12 surviving, or 11 of 13 with Scheil evaporation.
+- Evidence: 17 mutants of my own on the new APIs: 14 survive tests plus cross-check. Killed: line-compound path direction, evaporation sign, cooling ignored. Survivor effects: s2 solid-solution liquidus 2042 to 4142 K; s3 1264 K; w1 crystallized fraction 0.0614 to 0.9386; w3 window 721 to 0 K; e2 co-precipitate Fl_s to XO_s. Line coverage (cov.py): compute_crystallization_path_window 84/192. Unmodified values agree with my references (solid-solution liquidus 2042.1234532 K, y_A 0.0447904).
+- Impact: The solid-solution branch, competitor test and evaporation options are effectively untested. This is not hypothetical: I found wrong path windows in exactly this untested code (see missed, 1 and 2).
 
 ### CD-4: Older melt_growth physics still unprotected: 35 of my 45 mutations survive, and 8 of the earlier audit's 16
 
-- Status: **not independently verified**, misleading_verification
+- Status: **partly confirmed**, misleading_verification
 - Location: tests/test_melt_growth.py; src/equipoise/cross_check.py section 10
-- Claim: Entropies, dCp, dL0/dT, the sign convention of L1, reservoir offsets, site multiplicity in Scheil, companion oxides, solvent evaporation and cooling in Scheil, bulk crystal composition, decant temperature and nucleation prefactors are exercised by no test and no cross-check. The chemical-potential check compares mu with a finite difference of the module's own G, so errors common to both pass. The 'non-dilute terminal ... must succeed accurately' assertion only compares solid_fraction_of_solute with the requested schedule value 0.99.
-- Evidence: Correct -> mutant
-solid entropy sign: T_liq 1033 K -> None; endmember entropy sign: 1033 -> 6211 K; dCp sign: 1033 -> 1203 K; dL0/dT sign: 1033 -> 876 K; L1 reversed: 1033 -> 1117 K
-Scheil M missing: solid fraction 0.60 -> 0.30; bulk y_A = last layer: 0.273 -> 0.467; decant 1319 -> 1381 K; companion ignored: flux 0.60 -> 0.65; evaporation adds solvent: 0.60 -> 0.84
-reservoir offset sign: y_A 0.039 -> 0.130
-A_fu squared: r_c 88 -> 1297 A; barrier/kT halved: 309 -> 154
-With first-order Euler instead of RK4, f_s is still 0.990000000000 although y_B is off by 2.5e-3.
-Earlier 16, re-applied: 8 survive (dL0/dT, offset sign, dCp, cumulative composition, companion, asymmetric J, kinetic penalty, nucleation x2). One more, 'block energies ignored', dies only because the negative control happens to match.
-- Impact: Earlier finding '16 mutations survived' is partly fixed: 8 are now killed. Liquidus fits with entropies or dCp, and Scheil runs with real stoichiometry, remain without a safety net.
+- Claim: 35 of 45 is the auditor's whole mutation list and counts again the survivors of CD-1 (5) and CD-3 (10). On pre-existing physics alone it is 25 of 33 (29 of 40 in my list). The Euler example misleads: only the terminal f_s assertion is blind to it, while the same test's composition check and the cross-check both reject Euler.
+- Evidence: 40 mutants of my own on pre-existing melt physics: 29 survive. Effects: a1 T_line 1142 to 36521 K; a4 1022 K; p1 y_A 0.0149 to 0.0432; n2 r_c 36 to 540; n3 75.6 to 37.8. All 8 mutations of the earlier audit named as surviving also survive in my run. The Euler mutant (c7) is killed by the Scheil unit test and by the cross-check.
+- Impact: No present error: unmodified code matches my references for liquidus, partition, Scheil, inverse feed and nucleation. The gap matters for future edits, and most of it predates this commit.
 
 ### CD-5: Peritectic/p_O2 scan and primary-field map lost their only test
 
-- Status: **not independently verified**, misleading_verification
+- Status: **confirmed**, misleading_verification
 - Location: tests/test_melt_growth.py (scan_peritectic_liquidus_by_control and map_primary_crystallization_field imported but never called)
-- Claim: 1602847 had test_open_reservoir_decarbonation_and_peritectic_scan, which ran both functions and checked that oxidising conditions open the MO2 field and reducing conditions do not. 5ffb9e7 deleted it and left the imports. In the same commit scan_peritectic_liquidus_by_control gained a new option, follow_crystallization_path, that nothing runs. The new exact-window test calls compute_liquidus_and_primary_phase with fixed reservoir potentials, so the override path used by every p_O2 scan is no longer tested.
-- Evidence: cov.py (tests plus dfpt suite):
-map_primary_crystallization_field calls 0 lines hit 0/34
-scan_peritectic_liquidus_by_control calls 0 lines hit 0/73
-Mutant 'open_potential_overrides ignored': new tests survive, cross-check survives, 1602847 tests KILLED(test_open_reservoir_decarbonation_and_peritectic_scan).
-User effect of that mutant: scan at mu_O=-0.10 [True, 2110 K, MO] -> [False, None, MO]; map coverage 1.0 -> 0.0, window 772 K -> 0.
-Mutant 'lowest instead of highest liquidus': 2110 -> 1983 K, survives.
-- Impact: Coverage regression in two exported functions used to choose p_O2 and flux ratio. No wrong number found today. The old test passes unchanged on the new code and could simply be put back.
+- Claim: As stated. In addition, the never-run option follow_crystallization_path=True can return a wrong window (see missed, 1).
+- Evidence: In the new test file both functions occur only in the import list. Tracing tests plus cross-check section 10 (cov.py): scan_peritectic_liquidus_by_control 0/73 lines, map_primary_crystallization_field 0/34. Mutants a11 (overrides ignored; scan opens True to False) and a13 (map coverage 1.0 to 0.0) are killed by the 1602847 test file and survive now. That old file passes unmodified (6 OK) on 5ffb9e7.
+- Impact: Two public functions lost their only test although it still passed. My peritectic scan reference (2219.44578 K) agrees, so there is no wrong default result today.
 
 ### CD-6: CHANGELOG describes none of 5ffb9e7's new functions, exceptions or changed results, and its test description is now false
 
-- Status: **not independently verified**, documentation
+- Status: **confirmed**, documentation
 - Location: CHANGELOG.md (only the FLEX thread sentence changed); version still 0.11.0 in pyproject.toml and __init__.py
-- Claim: Eight new exports are missing, as are initial_pin_shift, composition_chemical_potential_fn, evaporated_solvent_moles_schedule in the Scheil function, follow_crystallization_path and PairingInstabilityPoint.converged. Changed results and new exceptions are missing too. The CHANGELOG still says 179 checks, while the README says 182. It still describes tests this commit removed (Gibbs-Duhem identity, open-reservoir peritectic crossover, 1D Ising stacking fidelity). The version stays 0.11.0, although the map's own 'v0.11.0-dirty' shows that tag already existed, so two different behaviours share one version number. No name or argument was removed.
-- Evidence: Same call, 1602847 -> 5ffb9e7, no CHANGELOG entry:
-partition omega=-0.8, x_A=0.48: 0.37276 -> 0.49589
-Scheil y_B at f_s=0.9, default steps: 0.7775 -> 0.5696 (exact 0.569645)
-mean_coherent_domain_angstrom: 47.088 -> 42.734
-liquidus supersaturated at every T: 76886.7 K -> None
-select_bulk_gap_eigenmode default 0.50 -> 0.55: seed 0 mode 0 -> None
-decompose_flex_gap_sublattice_weights({'top':[0]}): [0.5, 0.500002] -> ValueError 'must partition all orbitals'
-run_flex(mixing=1.5): converged -> ValueError
-typo in a melt key: ignored -> ValueError
-Tc search or T sweep, unconverged state: FluctuationPairingRefusal -> status/refusal_reason 'normal_state_not_converged'
-grep -c in CHANGELOG: simulate_flux_evaporation 0, SolidSolution 0, compute_crystallization_path 0, mean_coherent 0, min_bulk_weight 0, initial_pin_shift 0.
-- Impact: Users who computed Scheil profiles or domain lengths with the first 0.11.0 get different numbers under the same version, with no notice that the old ones were wrong. Code passing partial sublattice groups, or catching the refusal, breaks silently.
+- Claim: As stated. No name or argument was removed; the compatibility risk is changed numbers and new exceptions under an unchanged version 0.11.0.
+- Evidence: API diff: exactly 8 new exports, several new arguments, min_bulk_weight default 0.5 to 0.55, nothing removed. Results, 1602847 to 5ffb9e7: partition 0.372764 to 0.49589; Scheil 0.777501 to 0.569645; domain 47.088 to 42.734 A; unstable value 76886.7 to None; mixing=1.5 accepted to ValueError; unknown key accepted to ValueError; Tc search raising a refusal to status normal_state_not_converged. CHANGELOG has none of this, says 179 checks (README 182), and line 39 still lists the Gibbs-Duhem, peritectic and Ising tests that were removed. Tag v0.11.0 is 1602847; HEAD 6c83ea9 does not touch CHANGELOG.
+- Impact: Users of the tagged 0.11.0 and of the current branch get different partition, Scheil and domain-length results under the same version string, with no note.
 
 ### CD-7: FLEX fixes only partly guarded: 9 of 17 mutations survive
 
-- Status: **not independently verified**, misleading_verification
+- Status: **confirmed**, misleading_verification
 - Location: tests/test_flex_occupation_pin_and_guards.py, tests/test_fluctuation_flex_hf.py, tests/test_fluctuation_streaming_and_instability.py
-- Claim: Seventeen mutations, one per guard or option in the commit's Python FLEX diff plus the pin step cap, were run against the pin/guard and FLEX+HF test files, the warm-start/sweep and Tc-search tests, and the sublattice tests. The pin is tested only in mode='relative', where the two candidate targets coincide. The Tc-search test fails at the first temperature, so the branch added for non-convergence later in the scan is not reached. The 'diverged' status handling and the rule against warm-starting from an unconverged state are not tested.
-- Evidence: Survivors:
-pin target d_ref instead of bare: mode='full' occupations [0.355 0.945] -> [0.65 0.65]
-non-convergence in the coarse scan called Stoner: 'normal_state_not_converged' -> 'stoner_instability_first', bracket (0.02, 0.2)
-diverged run flagged converged=True
-outer result converged although the inner FLEX run did not
-sweep seeded from an unconverged state
-unconverged Tc point flagged converged=True
-lowest instead of highest bulk eigenvalue
-threshold 0.95
-default step cap 10 kT -> 1000 kT (I found no model where this changes the answer)
-Killed: shifted pin target, occupation error dropped from convergence, warm start without pin shift, without Sigma^HF, one-step drift of wtb_effective, gap on unconverged state, threshold 0.50, first-point Stoner label.
-The unmodified code is right in mode='full': occupations match my Fermi sum to 8.3e-5 (n_freq=32 cutoff).
-- Impact: The commit's fixes work in my runs. The Tc-search label and pinning in mode='full' are the two a user would notice if they regressed.
+- Claim: As stated; my count is 12 of 13 on my list. Also surviving: non-finite Stoner factor or residual not caught, and the parity filter dropped. Weights differ: a 0.95 threshold or 1000 kT cap is a tuning default, whereas the pin target and the Stoner label change physical conclusions.
+- Evidence: 13 Python mutants of my own, against the pin/guard file and the FLEX, FLEX+HF, instability, sublattice and projected-Wannier tests (baseline passes): 12 survive, including all nine kinds named by the auditor. Only the warm pin shift sign is killed. User effects (fprobe.py): pin target d_ref in mode='full' turns occupations [0.3586, 0.8414], equal to my bare Fermi sum, into [0.6, 0.6] with converged False. Coarse-scan mutant: max_iter=10 changes status normal_state_not_converged to stoner_instability_first with a false bracket (0.130, 0.143) although alpha_spin is 0.72-0.74.
+- Impact: The shipped code gives the right results in these probes. The fixes for the earlier FLEX findings could be undone without any test failing.
 
 ### CD-8: Map provenance names a commit that lacks the code and four checks it reports
 
-- Status: **not independently verified**, documentation
+- Status: **partly confirmed**, documentation
 - Location: docs/verification_map.json provenance; README.md matrix header; docs/verification_map.svg and .html
-- Claim: The map comes from one real run, but on an uncommitted tree: git_commit is 1602847 with git_dirty true. The four melt_growth records and the rewritten module do not exist at that commit, so checking out the recorded commit reproduces 179 checks, not 182. Nothing records which later commit matches, nor the host, although the run time is quoted. The earlier finding (provenance older than the module) is partly fixed: the recorded commit now contains melt_growth, but not the verified version.
-- Evidence: provenance.py: recorded commit 1602847 dirty True time 2026-12-23T13:01:28Z; checks in the map that do not exist at the recorded commit: ['melt_growth_rk_chemical_potential_vs_finite_difference', 'melt_growth_schroeder_van_laar_seltz_and_evaporation', 'melt_growth_rk4_scheil_power_law_and_strong_attraction', 'melt_growth_asymmetric_markov_stationary_and_renewal_domain']
-Full rerun at 5ffb9e7 here: 29/29 suites, 182 checks, same names and reference kinds, 166.3 s against 58.1 s in the JSON (kitaev 38.1 vs 9.6 s, purification 52.3 vs 16.0 s).
-- Impact: Low: the content reproduces at 5ffb9e7. Committing first and regenerating from a clean tree, plus a CPU field, would make the statement checkable.
+- Claim: The map was generated from an uncommitted tree on top of 1602847, so its commit id does not identify the code; the content reproduces at 5ffb9e7. The dirty flag is shown openly in the JSON and README. The run-time difference is not evidence of a defect.
+- Evidence: docs/verification_map.json: git_commit 1602847, git_dirty true, describe v0.11.0-dirty, no host or CPU field. Its 4 melt_growth records do not exist in cross_check.py at 1602847. My full rerun of 5ffb9e7: 29/29 suites pass, the same 182 check names and kinds, 164 of 182 measured values equal to 1e-6; tolerances differ only by rounding (at most 6e-8 relative). It took 303.4 s, but at load 5-9 on a shared machine, so it says nothing about the recorded 58.1 s.
+- Impact: Low. A reader who checks out the named commit cannot reproduce four records; at 5ffb9e7 they can. The previous map (0.9.2) was also made from a dirty tree, so this is existing practice.
 
 ### CD-9: Five of nine new melt_growth tests and all four new check records have no negative control
 
-- Status: **not independently verified**, misleading_verification
+- Status: **partly confirmed**, documentation
 - Location: tests/test_melt_growth.py: Seltz/Lux-Flood, strong attraction, inverse feed, Scheil/evaporation, Wulff; cross_check.py section 10
-- Claim: CLAUDE.md and policy section 6 ask every new check to show it can fail. The controls that exist are now real parameter or model perturbations (L1 dropped, dH +1 %, O count 3, fixed-X0 window, old geometric-mean domain length), so the earlier finding about controls that only shift an output is fixed for those four tests. The other five have none. The missing control for strong attraction is exactly what would have exposed CD-2. tools/check_verification_rules.py does not detect a missing control and reports 0 violations.
-- Evidence: Count of assert_falsifiable per test:
-chemical potentials 1, Schroeder-van Laar 1, window 2, Seltz/Lux-Flood 0, strong attraction 0, inverse feed 0, Scheil/evaporation 0, Markov 1, Wulff 0.
-python tools/check_verification_rules.py --paths tests/test_melt_growth.py tests/test_flex_occupation_pin_and_guards.py src/equipoise/cross_check.py -> 'verification rules: 0 violation(s) - OK'
-- Impact: Process gap rather than a wrong number. It is the reason the blind checks CD-1 and CD-2 were not noticed.
+- Claim: The counts are right, but a missing control is a breach of the project's own policy (section 6), not proof that a test is blind, and the policy places assert_falsifiable in tests rather than CheckRecords. Also: test_flex_occupation_pin_and_guards.py line 11 says 'Each check has a negative control', yet the two tests added by 5ffb9e7 have none.
+- Evidence: assert_falsifiable per melt test: chemical potential 1, SvL 1, path window 2, Markov 1; Seltz, strong attraction, inverse feed, Scheil/evaporation and Wulff 0. The 4 CheckRecords have none. tools/check_verification_rules.py on these files prints '0 violation(s) - OK'. But the strong-attraction test kills p4, p5, p6, and the Scheil test kills Euler, without any control.
+- Impact: Process gap. Mutation results (CD-1 to CD-5, CD-7) are the real measure of blindness; the rules tool cannot flag this omission.
 
 ### Found by the verifier of MN (one agent, not cross-checked)
 
@@ -2075,3 +2016,21 @@ All run with my own scripts in .
 (N5) wrong_result, low. Scheil checks companion consumption and evaporation separately, not their sum. With 1.0 mol flux, companion consumption 0.8 and evaporation 0.8 it returns a melt with `'F': 0.0` and no error (v17_missed.py P5). Also, a nonzero first entry of the 'cumulative evaporated moles' schedule is ignored: F=5, A=B=0.7, schedule [3,3] leaves 6.4 mol, not 3.4.
 
 Independent confirmation of what is fixed. M1: 0 of 429 binaries from -20 to +20 kT are worse than a fine grid, and 0 of 1200 random ternaries miss the global minimum. M4: successful Scheil runs match my RK4 to 6 digits, also with omega != 0, and F=0.99, 0.9999 and 1.0 run without an error. M2: line-compound path windows match the analytic eutectic binaries to 0.01 K when t_min_K is well below the eutectic. M5: Markov probabilities and domain lengths match a 120-digit transfer matrix for patch sizes 1-30.
+
+### Found by the verifier of CD (one agent; items 1 and 2 were reproduced a second time with other systems, see MG-5a and MG-5b)
+
+Scripts are in .
+
+1. WRONG RESULT, silent (new API, line-compound branch). compute_crystallization_path_window misses the co-precipitating phase when the primary liquidus falls below t_min_K between two path grid points: `if tl_k is None: return` runs before competitors are tested in that interval, and the window is reported down to t_min_K. eut.py, same kind of melt as the repo test, exact eutectic 1161.94 K: x=0.25, t_min_K=900 exact 1057.51 K (K2CO3_s), code 1319.45 K, phase None. scan_peritectic_liquidus_by_control(follow_crystallization_path=True, t_min_K=900) returned the same 1319.4458, None. pathbug.py, ideal binary with exact eutectic 1047.0 K: 11 of 23 compositions wrong at t_min_K=900 (e.g. 778.3 K exact, 925.3 K returned) and 13 of 23 at 1000. Limit: it needs t_min_K raised; there were no errors at 500 (the default) or 700 in the systems I ran. The repo test uses only 500.
+
+2. WRONG RESULT, solid-solution branch of the same function. The step loop can run out before co-precipitation and then returns phase None as if none occurred. The default step count is also coarse. sspath.py (n_scan=24, t_min_K=800) against my own integration (ssref.py: window 1017.1 K, Fl_s at 1025.0 K): n_path_steps=16 gives 721.4 K, None; 32 gives 753.8 K, None; 64 (default) gives 1095.2 K, Fl_s at 946.9 K, 78 K off; 128 gives 1012.7 K. Second melt: reference 728.7 K, 64 steps 751.9 K, 32 steps 416.5 K, None. A call takes about 45 s at 64 steps.
+
+3. CRASH and slowdown in Scheil with a nonzero sublattice interaction. simulate_scheil_gulliver_crystallization raises RuntimeError when the preferred species is nearly used up. scheilcrash.py/scheilcrash2.py, k_B=4, 1200 K, feed 0.8/0.2: omega=-0.05 eV, f_s=0.8 (my reference y_B=2.5195e-03) gives 'residual=2.379e-08 eV > 1.000e-08 eV'; omega=+0.05, f_s=0.95 gives residual 1.022e-08; omega=-0.05, f_s=0.95 gives 2.393e-08. Cause: solve_equilibrium_crystal_partitioning now refuses some dilute inputs (dilute.py: 2 of 24, at x_B=1e-6), where 1602847 returned a value for all 24. Successful runs took 34.9 s (f_s=0.5) and 121 s (f_s=0.8), against under 0.1 s on 1602847 and 0.3-0.7 s with omega=0; timings are from a loaded machine. When it finishes, the new value is right (4.0766e-02 equals my reference; 1602847 gave 9.5214e-03). The repo test for terminal solidification uses only omega=0 with k=0.4.
+
+4. Net loss of coverage from this commit: 6 of my mutants (overrides ignored, map counts non-target points, J sign, N_patch ignored, beta/2, fidelity AB only) are killed by the 1602847 tests and survive the new ones, although the old file passes unmodified on the new code. Restoring it costs nothing.
+
+5. Self-consistency presented as independent: test_inverse_feed's 'independent chemical potential balance' calls the module's own excess_chemical_potentials_eV and chemical_potentials_eV.
+
+6. Stale docs: docs/cross_verification_matrix.md (dfpt row) still lists Gibbs-Duhem and 1D Ising Markov checks, removed by this commit. docs/physics_validation.md line 195 still says 172 checks (older leftover).
+
+7. By reading only, not run: the C++ guards for mixing, tol and divergence are not reached by the new test even with use_cpp=True, because the Python guard raises before dispatch.

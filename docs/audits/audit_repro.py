@@ -145,6 +145,37 @@ def _():
     except (ValueError, KeyError) as e: return True, f"refused: {str(e)[:80]}"
     return False, "unknown reservoir 'O2' silently ignored"
 
+@check("MG-5a", "ideal binary, pure solids: eutectic 1053.5 K from x_F(T)+x_A(T)=1; t_min_K=900 lies below it and must not matter")
+def _():
+    from equipoise import melt_growth as m
+    L, S = m.LiquidEndmemberSpec, m.SolidPhaseSpec; hF, tF, hA, tA = .25, 1100., .45, 1900.
+    xl = lambda T, h, t: math.exp(-h/KB*(1/T - 1/t)); lo, hi = 300., tF
+    for _ in range(100): c = .5*(lo+hi); lo, hi = (c, hi) if xl(c, hF, tF) + xl(c, hA, tA) < 1 else (lo, c)
+    liq = m.CalphadLiquidModel([L("F", {"F":1}, tF, hF), L("A", {"A":1}, tA, hA)]); sol = [S("F_s", {"F":1}), S("A_s", {"A":1})]; out = []
+    for x in (.3, .9):
+        exact = 1/(1/tA - KB*math.log(x)/hA) - lo
+        out.append((x, exact, m.compute_crystallization_path_window(liq, sol, {"F": 1-x, "A": x}, t_min_K=900.).path_primary_window_K))
+    return all(abs(e - w) < 1 for _, e, w in out), "; ".join(f"x_A={x}: window {w:.1f} K (exact {e:.1f})" for x, e, w in out)
+
+@check("MG-5b", "own integration dn=-y df of an ideal solid solution A-B in a flux F until x_F reaches the F liquidus line; tolerance 1 %")
+def _():
+    from equipoise import melt_growth as m
+    H = {"F": (.25, 1100.), "A": (.45, 1700.), "B": (.40, 1400.)}; x0 = {"F": .55, "A": .36, "B": .09}
+    Kp = lambda i, T: math.exp(H[i][0]/KB*(1/T - 1/H[i][1]))
+    def state(n):
+        s = sum(n.values()); lo, hi = 300., 2500.
+        for _ in range(60): c = .5*(lo+hi); lo, hi = (c, hi) if Kp("A", c)*n["A"] + Kp("B", c)*n["B"] > s else (lo, c)
+        return lo, Kp("A", lo)*n["A"]/s, n["F"]/s
+    n = dict(x0); t0 = state(n)[0]; h = 1/4000
+    while True:
+        T, y, xf = state(n)
+        if xf*Kp("F", T) >= 1: break
+        ym = state({"F": n["F"], "A": n["A"]-h/2*y, "B": n["B"]-h/2*(1-y)})[1]; n["A"] -= h*ym; n["B"] -= h*(1-ym)
+    L = m.LiquidEndmemberSpec; liq = m.CalphadLiquidModel([L(i, {i:1}, H[i][1], H[i][0]) for i in "FAB"])
+    ss = m.SolidSolutionPhaseSpec("AB", m.SublatticePartitionSpec("s", 1., ("A","B"), {"A":"A","B":"B"}, {"A":0.,"B":0.}))
+    w = m.compute_crystallization_path_window(liq, [ss, m.SolidPhaseSpec("F_s", {"F":1})], x0).path_primary_window_K
+    return abs(w/(t0-T) - 1) < .01, f"window {w:.1f} K (reference {t0-T:.1f})"
+
 def _sq(tp):
     import numpy as np, equipoise as eq
     R = [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(1,1,0),(-1,-1,0),(1,-1,0),(-1,1,0)]; H = [-1.]*4 + [-tp]*4
