@@ -902,6 +902,401 @@ def _():
     r = eq.run_ed_dmft(U_meV=0., t_meV=1., temperature_K=.04, lattice="square_2d", max_iter=3); z = 1j*r.matsubara_omegas_meV[0]; ky = (np.arange(200000) + .5)*math.pi/200000; x = z + 2*np.cos(ky)
     ref = np.mean(1/(np.sqrt(x - 2)*np.sqrt(x + 2))); g = r.g_loc_matsubara[0]; return abs(g/ref - 1) < .02, f"Im G_loc = {g.imag:.3f} (exact {ref.imag:.3f}) 1/meV"
 
+# ---------------------------------------------------------------- Raman, RIXS, zero-temperature MPS dynamics, t-J model
+def _sa(n, i, a, M):
+    """S^a of site i (bit 0 = up) applied to the rows of M"""
+    import numpy as np
+    k = np.arange(2**n); s = .5 - (k >> i & 1); s = s.reshape(-1, *[1]*(M.ndim-1))
+    return s*M if a == 2 else M[k ^ (1 << i)]*(.5 if a == 0 else -1j*s)
+class _S3:
+    """Dense S=1/2 diagonalisation with 3x3 exchange matrices: H = sum_b S_u.J.S_v - sum_i h.S_i; bond = (u, v, J, bond vector)"""
+    def __init__(s, n, bonds, h=(0., 0., 0.)):
+        import numpy as np
+        s.n, s.b = n, [(u, v, np.asarray(J)*np.eye(3) if np.ndim(J) == 0 else np.asarray(J, float), d) for u, v, J, d in bonds]; I = np.eye(2**n, dtype=complex)
+        H = s.op([1.]*len(bonds)) - sum(h[a]*_sa(n, i, a, I) for i in range(n) for a in range(3)); s.E, s.V = np.linalg.eigh(H); s.g = int((s.E - s.E[0] < 1e-8).sum())
+    def op(s, w):
+        import numpy as np
+        I = np.eye(2**s.n, dtype=complex); O = np.zeros_like(I)
+        for (u, v, J, d), c in zip(s.b, w):
+            for a in range(3):
+                for b in range(3):
+                    if J[a, b] and c: O += c*J[a, b]*_sa(s.n, u, a, _sa(s.n, v, b, I))
+        return O
+    def raman(s, ei, eo):
+        """T=0 inelastic Loudon-Fleury weight, averaged over the ground manifold"""
+        import numpy as np
+        A = s.V.conj().T@(s.op([np.dot(ei, d)*np.dot(eo, d) for *_, d in s.b])@s.V[:, :s.g]); return float((abs(A[s.g:])**2).sum()/s.g)
+    def sq(s, pos, q, g=(1., 1., 1.)):
+        """T=0 connected static structure factor per site for each component, averaged over the ground manifold"""
+        import numpy as np
+        ph = np.exp(-1j*np.asarray(pos)@np.asarray(q)); out = []
+        for a in range(3):
+            O = sum(c*_sa(s.n, i, a, s.V[:, :s.g]) for i, c in enumerate(ph)); out.append(g[a]**2*((abs(O)**2).sum() - (abs(s.V[:, :s.g].conj().T@O)**2).sum())/s.g/s.n)
+        return np.array(out)
+def _honey(l1, l2, J, K, per):
+    """honeycomb: bonds x, y, z with vectors d, positions; exchange J + K on the bond's own component"""
+    import numpy as np
+    d = [np.array([-.75**.5, -.5]), np.array([.75**.5, -.5]), np.array([0., 1.])]; c1, c2 = d[2]-d[0], d[2]-d[1]; ix = lambda i, j, s: 2*(l2*(i % l1) + j % l2) + s
+    pos = [i*c1 + j*c2 + s*d[2] for i in range(l1) for j in range(l2) for s in (0, 1)]; b = []
+    for i in range(l1):
+        for j in range(l2):
+            for g, (a, e) in enumerate(((-1, 0), (0, -1), (0, 0))):
+                if per or (0 <= i+a and 0 <= j+e): b.append((ix(i, j, 0), ix(i+a, j+e, 1), J*np.eye(3) + np.diag([K[g]*(m == g) for m in range(3)]), d[g]))
+    return b, np.array(pos)
+def _tri(l, per):
+    import numpy as np
+    a = [np.array([1., 0.]), np.array([.5, .75**.5]), np.array([-.5, .75**.5])]
+    return [(l*i+j, l*((i+x) % l)+(j+y) % l, 1., d) for i in range(l) for j in range(l) for (x, y), d in zip(((1, 0), (0, 1), (-1, 1)), a) if per or (0 <= i+x < l and 0 <= j+y < l)], np.array([i*a[0]+j*a[1] for i in range(l) for j in range(l)])
+class _TJ:
+    """t-J in the (n_up, n_dn) sector from bit masks: H = -sum t (c+_i c_j + h.c.) + sum J (S_i.S_j - n_i n_j/4) + sum eps n_i; U adds -P T Q T P / U instead of J; hub keeps double occupancy (Hubbard)"""
+    def __init__(s, n, nu, nd, hop, exch=(), eps=None, U=None, hub=0.):
+        import numpy as np, itertools as it
+        m = lambda k: [sum(1 << i for i in c) for c in it.combinations(range(n), k)]; s.n, s.S = n, [(u, d) for u in m(nu) for d in m(nd) if hub or not u & d]; ix = {x: i for i, x in enumerate(s.S)}; D = len(s.S); H = np.zeros((D, D))
+        par = lambda x, i, j: -1 if bin(x & ((1 << max(i, j)) - (1 << min(i, j)+1))).count("1") & 1 else 1; T, dbl = [], {}
+        for k, (u, d) in enumerate(s.S):
+            H[k, k] += hub*bin(u & d).count("1")
+            if eps is not None: H[k, k] += sum(e for i, e in enumerate(eps) if (u | d) >> i & 1)
+            for a, b, t in hop:
+                for i, j in ((a, b), (b, a)):
+                    for sp, x in ((0, u), (1, d)):
+                        if x >> j & 1 and not x >> i & 1:
+                            y = x ^ (1 << i) ^ (1 << j); z = (y, d) if sp == 0 else (u, y); v = -t*par(x, i, j)
+                            if z in ix: H[ix[z], k] += v
+                            elif U: T.append((dbl.setdefault(z, len(dbl)), k, v))
+            for i, j, J in exch:
+                if (u >> i & 1 and d >> j & 1) or (u >> j & 1 and d >> i & 1):
+                    f = (1 << i) | (1 << j); H[k, k] -= J/2; H[ix[(u ^ f, d ^ f)], k] -= J/2*par(u, i, j)*par(d, i, j)
+        if U:
+            Q = np.zeros((len(dbl), D))
+            for r, c, v in T: Q[r, c] += v
+            H -= Q.T@Q/U
+        s.E, s.V = np.linalg.eigh(H)
+    def entropy(s):
+        import numpy as np
+        h = s.n//2; lo = (1 << h) - 1; R, C, M = {}, {}, []
+        for (u, d), v in zip(s.S, s.V[:, 0]): M.append((R.setdefault((u & lo, d & lo), len(R)), C.setdefault((u >> h, d >> h), len(C)), v))
+        A = np.zeros((len(R), len(C)))
+        for r, c, v in M: A[r, c] = v
+        p = np.linalg.svd(A, compute_uv=False)**2; p = p[p > 1e-15]; return float(-(p*np.log(p)).sum())
+_chain3 = lambda n: [(i, i+1, 1., [1.]) for i in range(n-1)]
+_ch = lambda n, x: [(i, i+1, x) for i in range(n-1)]
+_lad = lambda lx, x, r: [(2*i+y, 2*i+2+y, x) for i in range(lx-1) for y in (0, 1)] + [(2*i, 2*i+1, r) for i in range(lx) if r]
+_x, _y = [1., 0.], [0., 1.]
+
+@check("RR-1", "triangular 3x3 torus: C3 symmetry requires equal parallel and crossed inelastic Raman weight; value from my own diagonalisation")
+def _():
+    import equipoise as eq
+    b, _p = _tri(3, True); ed = _S3(9, b); ref = [ed.raman(_x, _x), ed.raman(_x, _y)]
+    v = [eq.compute_magnetic_raman(eq.SpinModelSpec(family="triangular_2d", l1=3, l2=3, J=1., boundary="torus"), channel=c, method="exact_lanczos_ed").inelastic_static_sum_rule for c in ("xx", "xy")]
+    return max(abs(a-r) for a, r in zip(v, ref)) < 1e-3, f"xx {v[0]:.5f}, xy {v[1]:.5f} (exact {ref[0]:.5f}, {ref[1]:.5f})"
+
+@check("RR-2", "J-K model with Kx, Ky, Kz = -2.8, -3.2, -5.2 on the 2x2 torus: ground-state energy from my own diagonalisation (refusal ok)")
+def _():
+    import equipoise as eq
+    ref = float(_S3(8, _honey(2, 2, -.4, (-2.8, -3.2, -5.2), True)[0]).E[0])
+    try: v = [eq.compute_magnetic_raman(eq.SpinModelSpec(family=f, l1=2, l2=2, J=-.4, Kx=-2.8, Ky=-3.2, Kz=-5.2, boundary="torus"), channel="xx", method="exact_lanczos_ed").ground_energy_meV for f in ("jkgamma_j3", "kitaev_heisenberg")]
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return max(abs(x-ref) for x in v) < 1e-6, f"E0 = {v[0]:.5f}, {v[1]:.5f} meV (exact {ref:.5f})"
+
+@check("RR-3", "circular polarisation, isotropic Kitaev 2x2: the operator is complex, so I(RL) = 2 I(xy) = 6.0 from my own diagonalisation (refusal ok)")
+def _():
+    import equipoise as eq
+    r = 2**-.5; R, L = [r, 1j*r, 0.], [r, -1j*r, 0.]; ed = _S3(8, _honey(2, 2, 0., (-4., -4., -4.), True)[0]); out = []
+    for eo in (R, L): out.append(ed.raman([r, 1j*r], [z.conjugate() if isinstance(z, complex) else z for z in eo[:2]]))
+    try: v = [eq.compute_magnetic_raman(eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, K=-4., boundary="torus"), channel=None, e_in=R, e_out=eo, method="exact_lanczos_ed").inelastic_static_sum_rule for eo in (R, L)]
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return max(abs(a-b) for a, b in zip(sorted(v), sorted(out))) < 1e-3, f"RR, RL: {v[0]:.4f}, {v[1]:.4f} (exact, either order: {out[0]:.4f}, {out[1]:.4f})"
+
+@check("RR-4", "Kitaev 2x2: raising T from 0 to 0.001 K cannot change the energy or the Raman weight (warning or refusal ok)")
+def _():
+    import equipoise as eq
+    ref = _S3(8, _honey(2, 2, 0., (-4., -4., -4.), True)[0]); w = ref.raman(_x, _x); s = eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, K=-4., boundary="torus")
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: r = eq.compute_magnetic_raman(s, channel="xx", method="free_majorana", temperature_K=.001)
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return abs(r.inelastic_static_sum_rule - w) < 1e-3 or _warned(wl), f"E0 {r.ground_energy_meV:.4f}, weight {r.inelastic_static_sum_rule:.4f} (exact {ref.E[0]:.4f}, {w:.4f}), warning={_warned(wl)}"
+
+@check("RR-5", "12-site Kitaev torus with a degenerate ground state: the spectrum cannot depend on the random seed (warning or refusal ok)")
+def _():
+    import equipoise as eq
+    s = eq.SpinModelSpec(family="kitaev_honeycomb", l1=3, l2=2, K=4., boundary="torus"); v, d = [], set()
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        for seed in (1, 2, 3):
+            r = eq.compute_magnetic_raman(s, channel="xx", method="exact_lanczos_ed", seed=seed); v.append(r.inelastic_static_sum_rule); d.add(r.audit.get("gs_degeneracy"))
+    return max(v)-min(v) < 1e-4*max(v) or _warned(wl), "weights " + ", ".join(f"{x:.5f}" for x in v) + f" for three seeds, reported degeneracy {sorted(d, key=str)}"
+
+@check("RR-6", "Kitaev 4x3 torus, K=(-2.8,-3.2,-5.2): no state lies below the ground energy of the 24-spin Hamiltonian, -18.62290 (own enumeration of all flux sectors, parity rule checked by diagonalisation of 12 spins)")
+def _():
+    import equipoise as eq
+    try: r = eq.compute_magnetic_raman(eq.SpinModelSpec(family="kitaev_honeycomb", l1=4, l2=3, Kx=-2.8, Ky=-3.2, Kz=-5.2, boundary="torus"), channel="xx", method="free_majorana")
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return r.ground_energy_meV > -18.6230, f"E0 = {r.ground_energy_meV:.5f} meV (exact -18.62290)"
+
+@check("RR-7", "chi''(-w) = -chi''(w) for every Hermitian operator; Kitaev 2x2 at 2 K")
+def _():
+    import numpy as np, equipoise as eq
+    w = np.linspace(-8, 8, 161); r = eq.compute_magnetic_raman(eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, Kx=-2.8, Ky=-3.2, Kz=-5.2, boundary="torus"), omegas_meV=w, channel="xx", method="exact_lehmann", temperature_K=2.)
+    c = r.raman_susceptibility_imag_per_meV; p = c[w > 0].max(); return float(abs(c + c[::-1]).max()) < .02*p, f"max chi'' {p:.3f}, min {c.min():.3g} (exact {-p:.3f})"
+
+@check("RR-8", "Heisenberg ring, crossed polarisation: the Raman operator vanishes, so no spectra were compared; and E0 = -3.65109 J for 8 sites")
+def _():
+    import equipoise as eq
+    s = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=8, boundary="periodic", J=1.); ref = float(_S3(8, [(i, (i+1) % 8, 1., _x) for i in range(8)]).E[0]); r = eq.compare_raman_solvers(s); e = eq.compute_magnetic_raman(s).ground_energy_meV
+    return not (r["all_consistent"] is True and r["lineshape_compared"] is False) and (e is None or e != e or abs(e-ref) < 1e-6), f"lineshape_compared={r['lineshape_compared']}, all_consistent={r['all_consistent']}, E0={e} (exact {ref:.5f})"
+
+@check("RR-9", "large core-hole width: the UCL expansion must approach Kramers-Heisenberg as 1/Gamma^2; Kitaev 2x2, Gamma = 200 meV")
+def _():
+    import numpy as np, equipoise as eq
+    s = eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, Kx=-2.8, Ky=-3.2, Kz=-6.4, boundary="torus"); w = np.linspace(0, 16, 321); v = []
+    for m in ("kramers_heisenberg", "ucl_ed"):
+        r = eq.compute_rixs_spectrum(s, q_vectors=[[2*math.pi/3**.5, 0.], [0., 2*math.pi/3]], omega_loss_meV=w, gamma_core_meV=200., method=m); v.append([200.**2*float(np.trapezoid(r.rixs_spin_flip_per_meV[i, 0], w)) for i in (0, 1)])
+    return max(abs(a-b) for a, b in zip(*v)) < .02*max(v[0]), "Gamma^2 x weight at two q: KH " + ", ".join(f"{x:.4f}" for x in v[0]) + "; UCL " + ", ".join(f"{x:.4f}" for x in v[1])
+
+@check("RR-10", "X-ray absorption is positive and equals my own dense resolvent; 8-spin ring, Gamma/J = 0.05, 81 incident energies (warning or refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    n, G, al = 8, .05, -.85; w = np.linspace(-2, 6, 81); ed = _S3(n, [(i, (i+1) % n, 1., _x) for i in range(n)]); g = ed.V[:, 0]; H = ed.op([1.]*n); Hc = H + al*ed.op([1.*(0 in b[:2]) for b in ed.b])
+    e, U = np.linalg.eigh(Hc); c = abs(U.conj().T@g)**2; ref = np.array([1.25/math.pi*(c*G/((ed.E[0]+x-e)**2+G*G)).sum() for x in w])
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: x = np.asarray(eq.compute_rixs_spectrum(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, boundary="periodic", J=1.), q_vectors=[[math.pi/2]], omega_loss_meV=np.linspace(0, 5, 51), omega_in_meV=w, gamma_core_meV=G, core_exchange_mod_alpha=al, method="kramers_heisenberg").xas_intensity)
+        except (ValueError, RuntimeError) as ex: return True, f"refused: {str(ex)[:80]}"
+    d = abs(x-ref); return float(d.max()) < .01*ref.max() or _warned(wl), f"{int((d > .01*ref.max()).sum())} of 81 points wrong, largest value {x.max():.3g} (exact {ref.max():.3g})"
+
+@check("RR-11", "14-spin ring, J=2, Gamma=1.2 meV: method='auto' must agree with the Kramers-Heisenberg solver, which supports this size")
+def _():
+    import numpy as np, equipoise as eq
+    w = np.linspace(0, 7.5, 31); v = [eq.compute_rixs_spectrum(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=14, boundary="periodic", J=2.), q_vectors=[[4*math.pi/7]], omega_loss_meV=w, eps_in=(1, 0, 0), eps_out=(1, 0, 0), gamma_core_meV=1.2, method=m) for m in ("auto", "kramers_heisenberg")]
+    a = [1.44*float(np.trapezoid(r.rixs_spin_conserving_per_meV[0, 0], w)) for r in v]; return abs(a[0]/a[1] - 1) < .05, f"auto used {v[0].method_used}: {a[0]:.4f}; Kramers-Heisenberg {a[1]:.4f}; audit {({k: x for k, x in v[0].audit.items() if 'regime' in k})}"
+
+@check("RR-12", "units: with every energy multiplied by 10, intensity x energy^2 is unchanged; core_hole_potential_meV = 0.5 and 5 meV (renamed argument ok)")
+def _():
+    import numpy as np, equipoise as eq
+    v = []
+    for s in (1., 10.):
+        w = np.linspace(0, 8, 161)*s
+        try: r = eq.compute_rixs_spectrum(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=8, boundary="periodic", J=s), q_vectors=[[math.pi/2]], omega_loss_meV=w, eps_in=(1, 0, 0), eps_out=(1, 0, 0), gamma_core_meV=2*s, eta_broadening_meV=.1*s, core_hole_potential_meV=.5*s, method="kramers_heisenberg")
+        except (TypeError, ValueError) as e: return True, f"refused: {str(e)[:80]}"
+        v.append(s*s*float(np.trapezoid(r.rixs_spin_conserving_per_meV[0, 0], w)))
+    return abs(v[1]/v[0] - 1) < 1e-3, f"scaled weight {v[0]:.6f} and {v[1]:.6f}"
+
+@check("RR-13", "7-spin ring with one vacancy is an open 6-spin chain: E0 = -2.49358 J (refusal ok)")
+def _():
+    import equipoise as eq
+    ref = float(_S3(6, [(i, i+1, 1., _x) for i in range(5)]).E[0])
+    try: r = eq.compute_rixs_spectrum(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=7, boundary="periodic", J=1., vacancy_sites=(3,)), q_vectors=[[math.pi/2]], omega_loss_meV=[0., .5, 1.], method="kramers_heisenberg")
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return abs(r.ground_energy_meV - ref) < 1e-6, f"E0 = {r.ground_energy_meV:.5f} (exact {ref:.5f})"
+
+@check("ZT-1", "open clusters with the published bond geometry: static S(q) from my own diagonalisation at two q (Heisenberg-Kitaev honeycomb 2x2, triangular 3x3)")
+def _():
+    import numpy as np, equipoise as eq
+    h = (.2, .3, .9); out, ok = [], True
+    for fam, (b, pos), kw in (("kitaev_heisenberg", _honey(2, 2, 1., (.5, .5, .5), False), dict(l1=2, l2=2, J=1., K=.5)), ("triangular_2d", _tri(3, False), dict(l1=3, l2=3, J=1.))):
+        ed = _S3(len(pos), b, h); Q = [[2.1, .4], [.7, 1.9]]; ref = [ed.sq(pos, q).sum() for q in Q]
+        r = eq.run_zero_t_mps_dynamical_structure_factor(eq.SpinModelSpec(family=fam, bc_x="open", bc_y="open", B_cubic=h, **kw), q_vectors=Q, omegas_meV=np.linspace(0, 6, 61), method="exact_lanczos_ed"); v = np.asarray(r.static_sq_total)
+        ok &= abs(r.ground_energy_meV - ed.E[0]) < 1e-6 and float(abs(v-ref).max()) < 1e-3; out.append(f"{fam}: E0 {r.ground_energy_meV:.4f} (exact {ed.E[0]:.4f}), S(q) {v[0]:.4f}, {v[1]:.4f} (exact {ref[0]:.4f}, {ref[1]:.4f})")
+    return ok, "; ".join(out)
+
+@check("ZT-2", "a model object must be solved as it is: 4-spin chain from from_bonds, E0 = -1.61603 J (refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise.plateaus import FrustratedSpin2DModel as F
+    ref = float(_S3(4, _chain3(4)).E[0]); m = F.from_bonds(4, [(i, i+1, 1., 1.) for i in range(3)])
+    try: r = eq.run_zero_t_mps_dynamical_structure_factor(m, q_vectors=[[math.pi]], omegas_meV=np.linspace(0, 4, 41), method="exact_lanczos_ed")
+    except (ValueError, TypeError) as e: return True, f"refused: {str(e)[:80]}"
+    return abs(r.ground_energy_meV - ref) < 1e-6, f"E0 = {r.ground_energy_meV:.5f} (exact {ref:.5f})"
+
+@check("ZT-3", "Zeeman energy -g mu_B B S per spin: polarised ferromagnetic 6-spin chain, J=-1 meV, g=2.2, B=8 T, E0 = -5/4 - 3 g mu_B B")
+def _():
+    import numpy as np, equipoise as eq
+    ref = -1.25 - 3*2.2*_mub*8; r = eq.run_zero_t_mps_dynamical_structure_factor(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, bc_x="open", J=-1., g_ab=2.2, g_c=2.2, mu_b=_mub, B_cubic=(0., 0., 8.)), q_vectors=[[0.]], omegas_meV=np.linspace(0, 4, 41), method="exact_lanczos_ed")
+    return abs(r.ground_energy_meV - ref) < 1e-6, f"E0 = {r.ground_energy_meV:.5f} meV (exact {ref:.5f})"
+
+@check("ZT-4", "saturated antiferromagnetic 8-spin ring, J=1, B=2.5: one-magnon energy B - J(1 - cos q) = 0.50 at q=pi and 2.50 at q=0, default options (warning ok)")
+def _():
+    import numpy as np, equipoise as eq
+    w = np.linspace(-.5, 4, 226)
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); r = eq.run_zero_t_mps_dynamical_structure_factor(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=8, bc_x="periodic", J=1., B_cubic=(0., 0., 2.5)), q_vectors=[[0.], [math.pi]], omegas_meV=w, method="tdvp2")
+    v = [float(w[np.argmax(s)]) for s in np.asarray(r.sqw_total)]; return abs(v[0]-2.5) < .05 and abs(v[1]-.5) < .05 or _warned(wl), f"peak at q=0: {v[0]:.2f}, q=pi: {v[1]:.2f} meV; reported truncation {r.max_svd_truncation_weight:.0e}"
+
+@check("ZT-5", "self-consistency: S(q=0) needs no positions, so tdvp2 with default source sites must agree with the exact-diagonalisation route (x-periodic Shastry-Sutherland)")
+def _():
+    import numpy as np, equipoise as eq
+    s = eq.SpinModelSpec(family="shastry_sutherland_2d", l1=2, l2=1, J=1., J_prime=.6, bc_x="periodic", bc_y="open", B_cubic=(.2, .3, .9)); w = np.linspace(-1, 5, 61)
+    v = [float(np.asarray(eq.run_zero_t_mps_dynamical_structure_factor(s, q_vectors=[[0., 0.]], omegas_meV=w, **k).static_sq_total)[0]) for k in (dict(method="tdvp2", chi_gs=16, chi_dyn=16, t_max_meV_inv=.5), dict(method="exact_lanczos_ed"))]
+    return abs(v[0]-v[1]) < .02*v[1], f"tdvp2 {v[0]:.4f}, exact diagonalisation {v[1]:.4f}"
+
+@check("ZT-6", "frequency integral of S(q,w) equals the equal-time value; 6-spin chain with J = 60 meV, default time step (warning or refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    n = 6; ref = _S3(n, _chain3(n)).sq(np.arange(6.)[:, None], [math.pi]).sum(); w = np.linspace(-60, 420, 961)
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: r = eq.run_zero_t_mps_dynamical_structure_factor(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, bc_x="open", J=60.), q_vectors=[[math.pi]], omegas_meV=w, method="tdvp2", chi_gs=8, chi_dyn=8, source_sites="all")
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    v = float(np.trapezoid(np.asarray(r.sqw_total)[0], w)); return abs(v-ref) < .05*ref or _warned(wl), f"integral {v:.3f} (exact {ref:.3f})"
+
+@check("ZT-7", "observable='magnetic_moment' for a CrystalSpinGraph with g = diag(1.4, 1.4, 3.2): static moment correlations from my own diagonalisation")
+def _():
+    import numpy as np, equipoise as eq
+    g = np.diag([1.4, 1.4, 3.2]); s = eq.CrystalSpinGraph(num_sites=4, bonds=[(i, i+1, np.eye(3)) for i in range(3)], site_positions=[[float(i), 0., 0.] for i in range(4)], g_tensor=g, B_field=(0., 0., .3))
+    r = eq.run_zero_t_mps_dynamical_structure_factor(s, q_vectors=[[math.pi, 0., 0.]], omegas_meV=np.linspace(0, 4, 41), method="exact_lanczos_ed", observable="magnetic_moment"); v = np.real(np.diagonal(np.asarray(r.static_sq_tensor)[0])); e = r.ground_energy_meV
+    ref = min((_S3(4, _chain3(4), (0., 0., .3*3.2*m)) for m in (1., _mub)), key=lambda x: abs(x.E[0]-e)).sq(np.arange(4.)[:, None], [math.pi], (1.4, 1.4, 3.2))
+    return float(abs(v-ref).max()) < 1e-3, f"xx {v[0]:.4f}, zz {v[2]:.4f} (exact {ref[0]:.4f}, {ref[2]:.4f})"
+
+@check("ZT-8", "published 24-spin Kitaev S(q,w), h=0: peak at K from a brute-force run on 2^24 states with honeycomb positions is 0.315; the Chebyshev drift is not zero")
+def _():
+    import json, pathlib
+    c = json.load(open(pathlib.Path(__file__).resolve().parents[1]/"spectroscopy_arpes_rixs_results.json"))["tab3"]["camps24_by_h"]; k = max(c["0.00"]["sqw_K"]); d = [v["doubling_drift"] for v in c.values()]
+    return abs(k-.315) < .012 and all(x > 0 for x in d), f"peak {k:.4f}, doubling_drift {d}"
+
+@check("ZT-9", "finite-temperature spin dynamics, open 3x3 triangular cluster at 10 K: static S(q) from my own diagonalisation; two-dimensional q must be accepted")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise.thermo_dynamics import run_finite_t_spin_dynamics as f
+    b, pos = _tri(3, False); ed = _S3(9, b); p = np.exp(-(ed.E-ed.E[0])/(_kb*10.)); p /= p.sum(); Q = [[2.1, .4], [.7, 1.9]]; ref = []
+    for q in Q: O = ed.V.conj().T@sum(c*_sa(9, i, 2, ed.V) for i, c in enumerate(np.exp(-1j*pos@np.array(q)))); ref.append(float((abs(O)**2@p).sum())/9)
+    r = f(eq.SpinModelSpec(family="triangular_2d", l1=3, l2=3, J=1., boundary="open"), [10.], q_vectors=Q, observable="spin", components=("z",), omegas_meV=np.linspace(-3, 3, 13), t_max_meV_inv=.2, dt_meV_inv=.1, exact_dim_threshold=512)
+    v = np.real(np.asarray(r.wightman_qt)[0, 0, :, 0]); return float(abs(v-ref).max()) < 1e-3, f"S(q) {v[0]:.4f}, {v[1]:.4f} (exact {ref[0]:.4f}, {ref[1]:.4f})"
+
+@check("ZT-10", "degenerate ground state (Kitaev 2x2 cylinder, no field): S(q=0) cannot depend on the seed (warning or refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    s = eq.SpinModelSpec(family="kitaev_honeycomb", l1=2, l2=2, K=-1., bc_x="periodic", bc_y="open"); g = _S3(8, _honey(2, 2, 0., (-1.,)*3, False)[0]).g; v = []
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        for seed in (1, 2, 3): v.append(np.real(np.diagonal(np.asarray(eq.run_zero_t_mps_dynamical_structure_factor(s, q_vectors=[[0., 0.]], omegas_meV=np.linspace(0, 4, 41), method="chebyshev_mps", chi_gs=16, chi_dyn=16, n_cheb=20, seed=seed).static_sq_tensor)[0])))
+    v = np.array(v); return float(np.ptp(v, 0).max()) < 1e-3 or _warned(wl), f"S^xx, S^yy, S^zz at q=0 for three seeds: {np.round(v, 3).tolist()}"
+
+@check("TM-1", "6-site chain, J=0.4, 4 electrons, transverse field 0.1: DMRG must keep the electron number; energy from my own diagonalisation")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    # own reference: field along x equals a field along z after a spin rotation, so scan the Sz sectors
+    ref = min(_TJ(6, u, 4-u, _ch(6, 1.), _ch(6, .4)).E[0] - .1*(2*u-4)/2 for u in range(5)); r = M(6, 1, 1, J=.4, n_holes=2, hx=.1).run_dmrg(chi_max=48)
+    return abs(r["measured_n_elec"]-4) < 1e-6 and abs(r["energy"]-ref) < 1e-4, f"N = {r['measured_n_elec']:.4f}, E = {r['energy']:.6f} (exact {ref:.6f}), reported leakage {r['charge_sector_leakage']}"
+
+@check("TM-2", "half-cut entanglement entropy of the exact ground state: 6 sites half filled and a 3x2 ladder with 2 holes")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    ref = [_TJ(6, 3, 3, _ch(6, 1.), _ch(6, .4)).entropy(), _TJ(6, 2, 2, _lad(3, 1., 1.), _lad(3, .4, .4)).entropy()]; v = [M(6, 1, 1, J=.4, n_holes=0).run_dmrg(chi_max=32)["half_cut_entropy"], M(3, 2, 1, J=.4, n_holes=2).run_dmrg(chi_max=32)["half_cut_entropy"]]
+    return max(abs(a-b) for a, b in zip(v, ref)) < 1e-3, f"{v[0]:.4f}, {v[1]:.4f} (exact {ref[0]:.4f}, {ref[1]:.4f}); exp(S) = {math.exp(v[0]):.2f}, {math.exp(v[1]):.2f}"
+
+@check("TM-3", "units: the same 6-site graph with t = 1 or 350 has the same E/t (own diagonalisation)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    ref = _TJ(6, 2, 2, _ch(6, 1.), _ch(6, .35)).E[0]; v = [M.from_custom_graph(6, _ch(6, t), _ch(6, .35*t), n_holes=2).run_dmrg(chi_max=32) for t in (1., 350.)]
+    e = [v[0]["energy"], v[1]["energy"]/350.]; return max(abs(x-ref) for x in e) < 1e-4, f"E/t = {e[0]:.5f}, {e[1]:.5f} (exact {ref:.5f}), N = {v[1]['measured_n_elec']:.3f} of 4"
+
+@check("TM-4", "pair binding of a 3x2 ladder with a site potential 1.2 on one site: own diagonalisation for 0, 1, 2 holes")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M, compute_tj_pair_binding as f
+    p = [0., 1.2, 0., 0., 0., 0.]; e = [_TJ(6, (6-h+1)//2, (6-h)//2, _lad(3, 1., 1.), _lad(3, .4, .4), p).E[0] for h in (0, 1, 2)]; ref = e[0]+e[2]-2*e[1]; r = f(M(3, 2, 1, J=.4, site_potentials=p, n_holes=2))
+    return abs(r["pair_binding_energy"]-ref) < 1e-6, f"{r['pair_binding_energy']:+.5f}, bound={r['is_bound_pair']} (exact {ref:+.5f})"
+
+@check("TM-5", "2-leg ladder with t_perp = 0, J_perp = 1: no hopping on the rungs (own diagonalisation; refusal ok)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    ref = _TJ(8, 3, 3, _lad(4, 1., 0.), _lad(4, .3, 1.)).E[0]; r = M(4, 2, 1, t=1., t_perp=0., J=.3, J_perp=1., n_holes=2).exact_sector_ed(compute_gap=False, compute_spin_gap=False)
+    return abs(r["energy"]-ref) < 1e-6, f"E = {r['energy']:.6f} (exact {ref:.6f}), reported t_perp {r['t_perp']}"
+
+@check("TM-6", "single-layer 2x2 Hubbard cluster at U=96, default options: the t-J pair binding must approach that of my own Hubbard diagonalisation")
+def _():
+    from equipoise.effective_models import EffectiveModel as B
+    from equipoise.tj_model import TJLatticeModel as M, compute_tj_pair_binding as f
+    e = [_TJ(4, (4-h+1)//2, (4-h)//2, _lad(2, 1., 1.), hub=96.).E[0] for h in (0, 1, 2)]; ref = e[0]+e[2]-2*e[1]; m = next(x for x in vars(B.hubbard_to_tj(2, 2, 1, U_operating=96.)).values() if isinstance(x, M))
+    v = f(m)["pair_binding_energy"]; return abs(v-ref) < .02, f"pair binding {v:.4f} (Hubbard {ref:.4f})"
+
+@check("TM-7", "three-site terms on a graph given by t and J: U = 4 t^2/J as on the built-in chain; own -P T Q T P / U (refusal ok)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    ref = _TJ(5, 2, 1, _ch(5, 1.), U=16.).E[0]
+    try: r = M.from_custom_graph(5, _ch(5, 1.), _ch(5, .25), include_three_site=True, n_holes=2).exact_sector_ed(compute_gap=False, compute_spin_gap=False)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return abs(r["energy"]-ref) < 1e-6, f"E = {r['energy']:.6f} (exact {ref:.6f}), U_eff used {r['U_eff']}"
+
+@check("TM-8", "J = 0 on a 2x2 plaquette with one hole: Nagaoka state, E = -2t")
+def _():
+    from equipoise.lab import SpinModelSpec as S
+    m = S(family="tj_lattice", l1=2, l2=2, t=1., J=0., n_holes=1, bc_x="open", bc_y="open").to_tj_model(); e = m.exact_sector_ed(compute_gap=False, compute_spin_gap=False)["energy"]
+    return abs(e+2) < 1e-6, f"E = {e:.6f} (exact -2), J used {m.J}"
+
+@check("TM-9", "to_spec() and back must keep the model: site potentials, J = 0 and custom exchange bonds (refusal ok)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    out, ok = [], True; g = lambda m: m.exact_sector_ed(compute_gap=False, compute_spin_gap=False)["energy"]
+    for n, m in (("site potentials", M(4, 1, 1, J=.4, site_potentials=[0., .7, 0., 0.], n_holes=1)), ("J=0", M(4, 1, 1, J=0., n_holes=1)), ("graph, half filled, J=2", M.from_custom_graph(4, _ch(4, 1.), _ch(4, 2.), n_holes=0))):
+        try: a, b = g(m), g(m.to_spec().to_tj_model())
+        except ValueError as e: out.append(f"{n}: refused"); continue
+        ok &= abs(a-b) < 1e-9; out.append(f"{n}: {a:.4f} -> {b:.4f}")
+    return ok, "; ".join(out)
+
+@check("TM-10", "the same 3x2 ladder as a lattice or as a graph with positions: equal S(pi,pi) and pair symmetry verdict (nan/None ok)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    a = M(3, 2, 1, J=.4, n_holes=0); g = M.from_custom_graph(6, a.hop_bonds, a.exchange_bonds, site_positions=[(x, y, 0) for x in range(3) for y in range(2)], n_holes=0); u, v = [m.exact_sector_ed()["staggered_afm_structure_factor"] for m in (a, g)]
+    return v is None or v != v or abs(u-v) < 1e-9, f"lattice {u:.5f}, graph {v:.5f}"
+
+@check("TM-11", "an explicit spin sector (5 up, 0 down) must be used or refused, not replaced")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M
+    try: m = M(3, 2, 1, J=.4, n_elec=5, n_up=5)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return (m.n_up, m.n_down) == (5, 0), f"sector used: ({m.n_up}, {m.n_down})"
+
+@check("TM-12", "2x2 cluster, 1 hole, hx = 0.1, 3 K, all options at default: energy and specific heat from my own sector sums (warning ok)")
+def _():
+    import numpy as np
+    from equipoise.tj_model import TJLatticeModel as M, run_tj_thermodynamics as f
+    T, R = 3., 8.314462618; E = np.concatenate([_TJ(4, u, 3-u, _lad(2, 1., 1.), _lad(2, .4, .4)).E - .1*(2*u-3)/2 for u in range(4)]); p = np.exp(-(E-E.min())/(_kb*T)); p /= p.sum(); u = p@E; c = R*(p@E**2-u*u)/(_kb*T)**2/4
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); r = f(M(2, 2, 1, J=.4, n_holes=1, hx=.1), [T, 12.])
+    v = float(r.internal_energy_per_site_meV[0]), float(r.specific_heat_J_per_mol_K[0]); return abs(v[1]-c) < .05*c or _warned(wl), f"u {v[0]:.4f} (exact {u/4:.4f}), C {v[1]:.3f} (exact {c:.3f}), reported error {float(r.specific_heat_err_J_per_mol_K[0])}, method {r.method}"
+
+@check("TM-13", "compare_finite_t_solvers, 4-site t-J chain with 0 or 2 holes at 8 K: canonical energies from my own sector sums (a report that names the grand-canonical ensemble is ok)")
+def _():
+    import numpy as np, equipoise as eq
+    ref, v, named = [], [], True
+    for h in (0, 2):
+        E = np.concatenate([_TJ(4, u, 4-h-u, _ch(4, 1.), _ch(4, .4)).E for u in range(5-h)]); p = np.exp(-(E-E.min())/(_kb*8.)); ref.append(float(p@E/p.sum())/4)
+        d = eq.compare_finite_t_solvers(eq.SpinModelSpec(family="tj_lattice", l1=4, l2=1, t=1., J=.4, n_holes=h, bc_x="open"), temperatures_K=(8.,), solvers=["sector_exact"]).runs["sector_exact"]; v.append(float(d["u_meV"][0])); named &= "grand" in repr(d).lower()
+    return named or max(abs(a-b) for a, b in zip(v, ref)) < 1e-6, f"u for 0, 2 holes: {v[0]:.4f}, {v[1]:.4f} (canonical {ref[0]:.4f}, {ref[1]:.4f}), ensemble named: {named}"
+
+@check("TM-14", "spin rotation symmetry: connected pair correlations are equal for a field along x and along z (2x2, 1 hole, h = 0.5, 3 K)")
+def _():
+    from equipoise.tj_model import TJLatticeModel as M, run_tj_thermodynamics as f
+    z = f(M(2, 2, 1, J=.4, n_holes=1, hz=.5), [3., 8.], method="exact_gibbs"); x = f(M(2, 2, 1, J=.4, n_holes=1, hx=.5), [3., 8.], chi_max=64); a, b = float(z.pair_intralayer_parallel_conn[0]), float(x.pair_intralayer_parallel_conn[0])
+    return abs(a-b) < .05*abs(a) or b != b, f"field along z {a:.5f}, along x {b:.5f} (energies agree: {z.internal_energy_per_site_meV[0]:.4f}, {x.internal_energy_per_site_meV[0]:.4f} meV)"
+
+@check("TM-15", "2x2 plaquette, 1 hole: the momenta (pi,0) and (0,pi) are equivalent by symmetry (warning ok)")
+def _():
+    import numpy as np
+    from equipoise.tj_model import TJLatticeModel as M, compute_tj_dynamical_response as f
+    w = np.linspace(0, 6, 241)
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); r = f(M(2, 2, 1, J=.4, n_holes=1), [[math.pi, 0.], [0., math.pi]], w, channel="spin_z")
+    S = next(np.asarray(v) for k, v in r.items() if hasattr(v, "__len__") and np.shape(v) == (2, len(w))); v = [float(np.trapezoid(s, w)) for s in S]
+    return abs(v[0]-v[1]) < .02*max(v) or _warned(wl), f"spin weight {v[0]:.4f} and {v[1]:.4f}"
+
+@check("TM-16", "3-site t-J chain, 10 K, observable='spin': <Sz Sz> on one site is n/4 of a spin-1/2 particle, so below 0.25 (refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise.thermo_dynamics import run_finite_t_spin_dynamics as f
+    try: r = f(eq.SpinModelSpec(family="tj_lattice", l1=3, l2=1, t=1., J=.4), [10.], method="barthel_tfd", observable="spin", omegas_meV=np.linspace(-3, 3, 13), t_max_meV_inv=.2, dt_meV_inv=.1, chi_cool=30, chi_dyn=30)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    v = [float(np.real(np.asarray(r.wightman_spacetime)[0, a, 0, 0, 0])) for a in range(3)]; return max(v) < .25 and abs(v[0]-v[2]) < 1e-3, f"<S^a S^a> = {v[0]:.4f}, {v[1]:.4f}, {v[2]:.4f} for a = x, y, z"
+
+@check("TM-17", "2x2 t-J cluster, finite-temperature spin dynamics: the default momenta must include q_y = pi, i.e. both legs (refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise.thermo_dynamics import run_finite_t_spin_dynamics as f
+    try: q = np.asarray(f(eq.SpinModelSpec(family="tj_lattice", l1=2, l2=2, t=1., J=.4, bc_x="open"), [20.], method="barthel_tfd", omegas_meV=np.linspace(-3, 3, 13), t_max_meV_inv=.2, dt_meV_inv=.1, chi_cool=8, chi_dyn=8, components=("z",)).q_vectors)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return q.ndim == 2 and q.shape[1] >= 2 and bool((abs(abs(q[:, 1]) - math.pi) < 1e-6).any()), f"q vectors {np.round(q, 3).tolist()}"
+
 # ---------------------------------------------------------------- 6c83ea9: vapor growth and synthesis modules
 @check("SY-1", "Nd2O3 dissolves in acid; without any dissolved Nd species the answer is unknown (refusal ok)")
 def _():

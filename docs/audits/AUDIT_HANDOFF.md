@@ -1,8 +1,8 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
 - **基準コミット**: `6c83ea9`（origin/main、2026-12-24 時点の先頭）。行番号はすべてこのコミットのものです。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体
-- **範囲外（未監査）**: 12/23 に入った `fluctuation_pairing`、`effective_models`、`tj_model`、`resonance`、`superconducting_nambu`、`open_system`、`ruby_pair`、`excitation_kmc`、`downfolding`、`fitting` の変更と、12/12〜12/15 に入ったコードのうち (F) 以外の分です。後者のうち、RIXS と Raman、MPS の時間発展、t-J 模型、C++ の FTLM/TPQ、CAMPS、古典モンテカルロ、CCE、Nambu-BdG、2 次元の purification は、独立な計算での確認をまだしていません。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て
+- **範囲外（未監査）**: 12/23 に入った `fluctuation_pairing`、`effective_models`、`resonance`、`superconducting_nambu`、`open_system`、`ruby_pair`、`excitation_kmc`、`downfolding`、`fitting` の変更と、12/12〜12/15 に入ったコードのうち (F) と (G) 以外の分です。後者のうち、C++ の FTLM/TPQ、CAMPS、古典モンテカルロ、CCE、Nambu-BdG、2 次元の purification は、独立な計算での確認をまだしていません。
 - 監査側は計算コードとテストを変更していません。**(A) の修正はすでに別途依頼済み**と聞いています。着手前に `git log` と `audit_repro.py` で、直っているものを確かめてください。
 
 ## 1. 添付ファイル
@@ -10,16 +10,16 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
-| `audit_repro.py` | 再現と合格判定。92 件。`6c83ea9` では全件 FAIL |
+| `audit_repro.py` | 再現と合格判定。132 件。`6c83ea9` では全件 FAIL |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
 ```bash
-PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2、CE-12、DM-1、DM-6、DM-13 は C++ 拡張が必要）
+PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2、CE-12、DM-1、DM-6、DM-13、RR-5、RR-10 は C++ 拡張が必要）
 PYTHONPATH=src:cpp python docs/audits/audit_repro.py PS-2 MG-3  # ID を指定
 ```
 
-付録の 322 件の内訳は、反証を経て確定が 273 件、範囲を狭めて確定が 36 件、反証を経ていないものが 13 件（`CT-*`）です。反証で棄却された指摘はありません。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
+付録の 394 件の内訳は、反証を経て確定が 337 件、範囲を狭めて確定が 44 件、反証を経ていないものが 13 件（`CT-*`）です。反証で棄却された指摘はありません。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
 
 ## 2. 守ること
 
@@ -258,7 +258,81 @@ FTLM の厳密対角化、確率的サンプリングの偏りと誤差棒、ね
 | `DM-13` | `dmft_eigen.hpp` :1068 | 浴の当てはめに NaN を渡すと Python ごと落ちる | DMFT-13 |
 | `DM-14` | 正方格子の k 和 | 64×64 に固定。kT/D=8.6e-4 で局所 Green 関数が約 60 % ずれる | "Found by the verifier of DMFT" |
 
-### 公開している図への影響（WP13〜15）
+### WP16. 格子とハミルトニアンの共通の組み立て（WP17〜20 より先に）
+
+Raman、RIXS、S(q,ω)、有限温度の動力学は、同じ 3 つの関数で模型を組み立てています。ここを直すと、多くの指摘がまとめて消えます。スペクトルの計算そのものは、独立な対角化と 1e-12 以下で一致することを確認しています。
+
+| 合格条件 | 場所 | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `ZT-1`、`ZT-9`、`RR-9`、`TM-17` | `thermo_dynamics.py` :102-193 `_extract_lattice_geometry` | `jkgamma_j3` とグラフ以外の組み込み格子（Kitaev、三角、カゴメ、Shastry–Sutherland、ハイパーハニカム、t-J のはしごと平面）に、サイトの位置として通し番号を返す。q≠0 の結果がすべて誤る。知らない格子では例外にする | MD-1、RX-1、TT-5 |
+| `RR-2` | `lab.py` :2215-2231 `build_pauli_hamiltonian` | `jkgamma_j3` と `kitaev_heisenberg` で Kx、Ky、Kz を捨て、`K`（既定値 1）を使う。画面に出す式には Kx、Ky、Kz が表示される | RM-2 |
+| `ZT-3` | 同関数 | 鎖とハイパーハニカムで、磁場に g と μ_B が掛からない | MD-4 |
+| `ZT-2` | `mps_dynamics.py` :199-237 `_coerce_spin_half_spec` | 模型オブジェクトを渡すと、`from_bonds` のボンドと g を捨てて、別の模型を解く | RM-9、MD-4 |
+| `ZT-7` | `mps_dynamics.py` :278-302 | `observable="magnetic_moment"` で、グラフの g テンソルを使わず g=2 にする | MD-5 |
+| `RR-13` | `rixs_raman.py` :499-560 | 欠損を、鎖では無視し、2 次元格子では例外で落ちる | RM-10、RX-10 |
+| `RR-5`、`ZT-10`、`TM-15` | 基底状態を求める各所 | 基底状態が縮退していても、乱数で決まる 1 つの状態だけを使う。スペクトルが乱数の種で変わり、縮退度は 1 と報告する。全体で平均するか、警告する | RM-5、RX-3、RX-4、MD-12、TT-4 |
+
+### WP17. Raman（`rixs_raman.py` の前半）
+
+| 合格条件 | 場所 | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `RR-1` | :506-526 | 三角、カゴメ、Shastry–Sutherland の周期境界で、端を回り込むボンドの向きが誤り。存在しない属性 `supercell_vectors` を探している。対称性から等しいはずの xx と xy がずれる | RM-1、RX-11 |
+| `RR-3` | :587-593、:655-660 | 複素の偏光ベクトルで、演算子の虚部を捨てる。蜂の巣格子の円偏光（RL）は、ちょうど半分になる | RM-3 |
+| `RR-4` | :672-676、:772-850 | 有限温度の「厳密な」Majorana 法が、渦のない区画だけを使い、パリティの射影もしない。渦の熱励起を含めないなら、拒否する | RM-4 |
+| `RR-6` | :772-803 | T=0 でも、10 セルを超える格子でパリティの合わない状態を使うことがある（4、7、8、10、11 など。係数の符号で変わる）。エネルギーが真の値より低くなる。`kitaev.py` の `physical_ground_state_energy` は正しい | "Found by the verifier of RM" の M1 |
+| `RR-7` | :849-850、:1369-1370 | 幅を付けたあとで (1−e^(−ω/kT)) を掛けるため、ω<0 の χ'' が発散する。極ごとに掛けるか、I(ω)−I(−ω) を使う | 同 M2 |
+| `RR-8` | :1292-1313、:1700-1755 | Raman 演算子が 0 のとき、E₀=0.0 を返し、比較関数は何も比べずに「一致」とする | RM-11 |
+
+ほかに、P>18 で自動的に選ばれる CAMPS は未収束でも知らせません（RM-6）。ハイパーハニカムのボンドの向き（RM-7）、長さ 2 の周期格子の J₃（RM-8）、B1g だけ強度の定義が 2 倍違う件（RM-15）もあります。
+
+### WP18. RIXS（`rixs_raman.py` の後半）
+
+Kramers–Heisenberg 解法（Γ/J が 0.25 程度以上）は、10 種類あまりの格子で独立な計算と一致しています。
+
+| 合格条件 | 場所 | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `RR-11` | :1931-1938、:2205 | `auto` が 13 サイト以上で、Γ の大きさによらず UCL 展開に切り替わる。Γ/J=0.6 では強度が約 27 倍になる。`ucl_asymptotic_regime` は常に True。14 サイトまでは Kramers–Heisenberg を使い、旗は Γ と比べて決める | "Found by the verifier of RX" の M1 |
+| `RR-10` | `rixs_raman_eigen.hpp` :551-615 | Γ/J が 0.1 程度以下で、連立方程式の反復（BiCGSTAB）が発散しても、そのまま返す。残差を確かめ、だめなら密行列で解き直す | RX-5 |
+| `RR-12` | :1915、:2235 | `core_hole_potential_meV` を、meV ではなく J の倍率として使う | RX-6 |
+
+ほかに、磁場中の UCL には干渉項がありません（RX-7）。CAMPS 版は `eta_broadening_meV` を使わず（RX-8）、I(q) と I(−q) の差も落とします（"Found by the verifier of RX"）。
+
+### WP19. 零温度の S(q,ω)（`mps_dynamics.py`）
+
+| 合格条件 | 場所 | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `ZT-4` | `mps_dynamics_eigen.hpp` :836-1157 | `tdvp2` が、隣り合わないサイトの結合を落とす。偏極した状態ではマグノンが動けない。捨てた重みは 0 と報告する。部分空間を広げるか、警告する | MD-3 |
+| `ZT-5` | `thermo_dynamics.py` :170-172、`mps_dynamics.py` :1244-1249 | 既定の `source_sites="auto"` が、単位胞ではなく 2 サイトだけで平均する | MD-6 |
+| `ZT-6` | :1144-1145、:1214-1216 | 時間刻みと全時間が 1/meV 単位の固定値。J が 30 meV 程度を超えると折り返しが起きる。J で割って決める。`eta` の下限 0.5（:1462）も同じ | MD-11、"Found by the verifier of MD" の 1 |
+| `ZT-8` | `examples/generate_spectroscopy_explorer_data.py` :356 と公開データ | 下の「公開している図への影響」を参照 | MD-2、MD-10、RX-2、RX-12 |
+
+ほかに、Chebyshev 法は `eta` を使わず、実際の分解能も報告しません（MD-7）。`static_sq_tensor` は、文書では厳密とされていますが、打ち切りを含みます（MD-8）。比較関数の許容誤差は meV の絶対値です（MD-9）。基底状態の精度（分散、収束の旗）は、結果に入っていません。
+
+### WP20. t-J 模型（`tj_model.py`）
+
+厳密対角化の本体は、無作為な 60 個のグラフと 2〜7 サイトで、独立な計算と 5e-13 以下で一致しています。不具合は、入力の受け渡し、DMRG の設定、付随する量にあります。
+
+| 合格条件 | 場所（`tj_model.py`） | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `TM-1` | :2243-2249、:2299-2300 | `hx`≠0 で、電子数を保つ項を 0 にする。別の電子数に収束し、漏れは 0.0 と報告する | TJ-1 |
+| `TM-2` | :2574-2591 | エンタングルメントエントロピーとして、ln(ボンド次元) を返す | TJ-2 |
+| `TM-3` | :2243、:571-592 | グラフから作ると、電子数を保つ項が 8 meV に固定される。t=350 meV では電子数がずれる | TJ-3 |
+| `TM-4` | :2926-2976 | 対の束縛エネルギーの計算で、サイトごとのポテンシャルを捨てる。束縛するかどうかの判定が逆になる | TJ-4 |
+| `TM-5` | :760-769 | はしごで `t_perp=0` を指定すると、t に置き換わる | TJ-5 |
+| `TM-6` | `effective_models.py` :580、:1776 | 1 層の 2 本足クラスターに、横木の交換 0.4 が既定で入る | TJ-6 |
+| `TM-7` | :431-433 | グラフで 3 サイト項を使うと、U が 4t²/J ではなく 10 になる | TJ-7 |
+| `TM-8` | `lab.py` :1027-1035 | `J=0.0` が 0.4 に置き換わる | TJ-8 |
+| `TM-9` | :821-874 | `to_spec()` で、ポテンシャル、J=0、独自の交換ボンドが消える | TJ-10 |
+| `TM-10` | :2813-2818 | S(π,π) の符号を、座標ではなくサイト番号の偶奇で決める | TJ-11 |
+| `TM-11` | 電子数の解決 | `n_elec` や `n_holes` と一緒に `n_up` を渡すと、黙って無視する | "Found by the verifier of TJ" の 1 |
+| `TM-12` | :3480、:3450-3465 | purification の既定の `chi_max=32` では、4 サイトでも比熱が 2 倍になる。誤差は 0.0 と報告する | TT-1 |
+| `TM-13` | `cross_check.py` の `compare_finite_t_solvers`、`purification.py` :2332 | 正孔の数を無視し、大分配関数（μ=0）の値を返す。そのことを書かない | TT-2 |
+| `TM-14` | :3424-3435 | `hx`≠0 で、対相関から引く項に、スピンが反転する成分が入っていない | TT-3 |
+| `TM-16` | `thermo_dynamics.py` :240-250 | `observable="spin"` で、t-J のサイト（3 状態）をスピン 1 とみなす。⟨SzSz⟩ が約 4 倍になる | "Found by the verifier of TT" の M1 |
+
+検証側の問題もあります。正準集団の対相関の検査は、信号の下限を 0.05 としているため、実際の信号の 11 倍まで外れても通ります（TT-6）。`cross_verification_matrix.md` の「< 1e-3」は、記録の値 1.07e-2 と合いません（TT-11）。
+
+### 公開している図への影響（WP13〜20）
 
 - **YbCl₃ の図の ³⁵Cl 1/T₁ と χ''(q,ω)**（`docs/ybcl3_saturation_qcp_results.json`）: 蜂の巣格子の座標の誤り（`QM-1`）の影響を受けます。図と同じ設定で、q 点 6 個の平均 S(q, ω→0) を誤った座標と正しい座標で比べた比は、次のとおりです。
 
@@ -285,6 +359,10 @@ FTLM の厳密対角化、確率的サンプリングの偏りと誤差棒、ね
   - 影響（h = 0 を監査側で再計算）: 今のコードは公開値を 0.2 % の差（L1）で再現します。同じハミルトニアンを正しい座標（`jkgamma_j3`、J = Γ = J₃ = 0）で計算すると、M のピークは 0.267（0.60 meV）から 0.301（0.40 meV）、K のピークは 0.260（0.50 meV）から 0.314（0.45 meV）に変わります。
   - この円筒は周期方向が 3 セルなので、M は許される波数ではありません。周期境界で一周すると位相が −1 になります。作り直すときは、許される波数に替えてください。
   - 図の「doubling drift 0.0」は測った値ではありません。`examples/generate_spectroscopy_explorer_data.py` :356 が、存在しないキー `chebyshev_doubling_max_rel_error` を読み、既定値の 0 を書いています。正しいキーは `chebyshev_doubling_audit_rel_error` で、h = 0 の値は 0.09（今の座標）と 0.11（正しい座標）です。
+
+  - 検証担当が同じ方法で計算した h = 0.15 でも、ピークが動きます（M は 0.230 → 0.210、K は 0.219 → 0.249）。h = 0.45 は 1 名だけの確認です。
+- **分光の図の「Majorana 連続スペクトル」**（288 スピン、12×12 セル）: 計算値はこの大きさの格子として正しいですが、細かい山は有限サイズによるものです。幅 0.18 meV では、無限系の曲線から最大 68 % ずれます。説明文に書くか、セル数を増やしてください（RM-13）。
+- **影響のない公開値**: RIXS と XAS の全曲線、16 サイト正方格子の Raman は、独立な計算で丸めの範囲まで再現しました。t-J 模型の数値は公開していません。
 
 YbCl₃ の比熱と dM/dT のカラーマップには、隣の磁場とならす処理（SSD-5）が入っています。飽和磁場の近くの刻みは 0.15〜0.2 T なので、影響は数 % 以下と見込んでいます。これは 1 次元鎖での見積もりで、公開図では測っていません。
 
@@ -313,6 +391,9 @@ YbCl₃ の比熱と dM/dT のカラーマップには、隣の磁場となら�
 - SSE: サンプラー（C++ と Python）、符号問題の判定、directed loop の確率表、1 サイト 1 セルの格子と J3=0 の蜂の巣格子（周期境界）のスティフネス、χ(q,iΩ)、1/T₁ の前因子、3 次元 Heisenberg の T_N = 0.946 J、スレッド数によらない結果
 - 解析接続: 積分核、Kubo–Greenwood の前因子、RPA、総和則の 2 次モーメント
 - ED-DMFT: 不純物ソルバ（独立な対角化と 1e-9 以下で一致）、FTLM 経路の誤差棒、Bethe 格子の Hilbert 変換、自己無撞着解、2 層系の G と Σ と <S·S>、Uc1 と Uc2（n_bath=4 で 2.35〜2.40 D と 2.55〜2.60 D）
+- Raman と RIXS: T=0 と有限温度の Lehmann 和、10 セル以下の Majorana 法、Kramers–Heisenberg 解法（Γ/J が 0.25 程度以上）、蜂の巣格子の座標とボンドの向き
+- S(q,ω): Chebyshev 法と TDVP の核、Jackson 核、`jkgamma_j3` とグラフの座標、スレッド数によらない結果
+- t-J: 厳密対角化のエネルギーと相関、MPO、ボンドの一覧、`hx`=0 の DMRG のエネルギー
 - XRD の LP 因子と hkl の列挙、Hendricks–Teller、298 K の Pourbaix 電位、CNT/JMAK、Lamé 応力
 
 ## 6. 試作パッチについて
