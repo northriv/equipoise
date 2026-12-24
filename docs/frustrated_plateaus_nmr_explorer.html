@@ -299,6 +299,13 @@
       <p>In frustrated quantum magnets the magnetization can stay constant over a range of field at a simple fraction of saturation. This page shows three cases, the triangular lattice (1/3), the kagome lattice (1/3, 5/9, 7/9 and a jump to saturation) and the Shastry–Sutherland lattice (1/2), and how the spin superstructure of a plateau appears as split lines in an NMR spectrum. Each panel states under the figure which model and which calculation produced it.</p>
     </div>
 
+    <!-- KNOWN-ERROR NOTE: remove here once the classical curve is corrected (docs/audits/AUDIT_HANDOFF.md) -->
+    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
+      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> In tab 1, the classical curve is wrong. A straight line without a plateau is correct only for <code>J_z = J</code>, but this page uses <code>J_z / J = 1.2</code>.</p>
+      <p style="margin:0; margin-top:6px;">Minimizing the classical energy at <code>J_z / J = 1.2</code> gives a 1/3 plateau at <code>T = 0</code> from <code>h = 1.50 J</code> to <code>2.47 J</code>. The straight line deviates from the correct curve by up to 0.15 in <code>m / m_sat</code>. The plateau of the spin-1/2 model, 1.386 to 2.965 <code>J</code>, is therefore a widening of a classical plateau and not a pure quantum effect at this anisotropy.</p>
+      <p style="margin:0; margin-top:6px;">The quantum curves and tabs 2 and 3 do not use this line (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, CM-7).</p>
+    </div>
+
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -387,6 +394,7 @@
         <div class="panel">
           <h3>Magnetization curve: quantum plateau versus classical straight line</h3>
           <p class="sub">At zero temperature the spin-1/2 model has a flat stretch at one third of saturation (shaded): the collinear up-up-down state. The classical model has no plateau at <code>T = 0</code>; its magnetization rises linearly, <code>m = H / H_sat</code> (dashed amber), and the up-up-down state is favoured only at finite temperature by thermal fluctuations.</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The classical line contains a known error; see the note at the top of the page.</p>
           <canvas id="cv-tri-mh"></canvas>
           <div class="method"><b>Model</b> triangular-lattice XXZ antiferromagnet (<code>J_z / J = 1.2</code>), 12-site periodic cluster. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. <b>Status</b> exact for 12 sites; the other steps are finite-size steps (see the table below). <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>

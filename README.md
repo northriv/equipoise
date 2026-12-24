@@ -44,6 +44,8 @@
 
 ![[111]-Field Antiferromagnetic Kitaev Honeycomb CAMPS Entanglement Decomposition & Phase Diagram](./docs/kitaev_magnetic_field_camps.png?v=2)
 
+> **Known error (noted 24 December 2026) in the figure above.** The spectra in panel (d) are not converged, although the panel calls them exact. A converged Lanczos run gives maxima of 0.43, 0.32 and 0.53 at `h = 0.45`, `0.73` and `0.90` for `ω ≤ 4.2`, instead of 0.63, 0.54 and 0.63. In panel (c), the 24-spin CAMPS results at `h = 0.73`, `0.90` and `0.96` are not converged; at `h = 0.73` the plaquette flux is 0.22, not 0.41. The 30- and 36-spin curves could not be checked. The shaded field range (0.72 to 1.05) was set by hand. Details: [audit record](./docs/audits/AUDIT_HANDOFF.md), WP25.
+
 ![Magnetic-Field Response of Antiferromagnetic J-K-Gamma-J3 Honeycomb Models: 7-Metric CAMPS Validation, Gap Softening & 30/32-Spin Cylinders](./docs/kitaev_jkgamma_magnetic_response.png)
 
 ![Orthogonal 3D (J, K, h_[111]) Phase Diagram of the Spin-1/2 Kitaev-Heisenberg Honeycomb Model, Klein Duality & 32-Spin CAMPS Cross-Sections](./docs/kitaev_jkh_3d_phase_diagram.png)
