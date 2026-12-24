@@ -2775,3 +2775,645 @@ Checked and found correct:
 - Chemical-potential gauge invariance for ridge (auto and fixed alpha), LASSO and OLS with shifts of 2500 and 37000 eV/Sr: LOOCV, hold-out and alpha agree to all printed digits.
 - Thread invariance for 1, 2 and 4 threads: 48 comparisons, both ensembles, swap intervals 1 and 3, all reported fields including SEM, tau, SRO and F. 0 differences.
 - Both backends run in CI, in the python-only job and the linux-cpp20 job.
+
+## E. New code in tpq (fermion FTLM, twist averaging) and abinitio (Wannier, projwfc, CIF)
+
+### FTLM-1: Default canonical_n ensemble reports nonzero 'connected' singlet pairing for non-interacting electrons
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/tpq.py:3421 (Wick term in _run_fermion_ftlm_thermodynamics_impl); consumer src/equipoise/fluctuation_pairing.py:2925-2951
+- Claim: The code returns exactly raw minus Wick with ensemble-averaged 1-RDMs. In canonical_n that is not zero at U=0, because the fixed total N correlates the spins. The 'P_conn == 0' guarantee is in the module docstring of the older fixed-sector TPQ route. The FTLM docstring neither repeats it nor warns that it fails. The size depends on filling: 25-50% of raw at U=0 for N=3,4,5 on 2x2, 1.6-2.7 times too large at U=4-8t for N=3 and 5 at 93 K, about 1-2% at half filling with U>=4t at 93 K, and zero for closed shells (N=2, 6).
+- Evidence: Own bit-string ED (down spins first, descending orbitals), f1.py / f1b.py, 2x2 plaquette, t=100 meV, quad (0,1,2,3), T=50/93/300/1000/3000 K:
+'N=4 U/t=0: pkg raw [0.04167 0.04167 0.04165 0.03638 0.01069] pkg conn [-0.02083 -0.02083 -0.02077 -0.01036 -0.00012]', own raw-Wick(ensemble G) identical, 'own per-(Nup,Ndn) subtraction [0 0 0 -0 -0]', fixed_sector and GC 0.
+'N=3 U/t=0: pkg conn [-0.01563 ... -0.0002]', raw 0.0625.
+Interacting, 93 K: 'N=3 U/t=4: pkg -0.02875 per-sector -0.01679'; 'N=4 U/t=0.5: pkg -0.00129 per-sector +0.02763 SIGN DIFFERS'; 'N=4 U/t=4: pkg +0.05874 per-sector +0.06008'; 'N=4 U/t=8: +0.02495 / +0.02510'.
+N=2 and N=6 agree with per-sector at 93 K. The consumer selects canonical_n for integer filling (fluctuation_pairing.py:2928).
+- Impact: Moderate to high for pair_singlet_conn on small doped clusters or at weak U. The sign flips only at weak U (seen at U=0.5t, N=4). For the half-filled 2x2 cluster at U>=4t and about 90 K, the consumer's default setting, the error is only 1-2%. At 300 K and U=4t it is a factor 2.3.
+
+### FTLM-2: Returned chemical potential is arbitrary inside a charge gap, wrong by up to eV, with no warning
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/tpq.py:3086-3123 (_bisect_chemical_potential, stop at :3117)
+- Claim: As stated. The error occurs only when <N> equals an integer target to 1e-11 over a finite mu range (gap much larger than kT). For eps=0 particle-hole symmetric models the bisection grid often hits U/2 by luck.
+- Evidence: f2.py, own ED with a log-domain root for mu, 4-ring, <N>=4, T=50,100,300,600,1000,2000 K:
+'U=4000 t=300 tp=-80 eps=700: own mu [2706.28 2706.28 2707.01 2710.42 2713.72 2713.82] pkg mu [2000. 2000. 2000. 2500. 2713.75 2713.82]'
+'U=8000 t=400 eps=-3000: own mu [1000 x6] pkg mu [-2000. 0. 2000. 0. 0. 1000.]'
+'U=8000 eps=0: own [4000 x6]; ascending T pkg [2000 4000 2000 4000 4000 4000]; descending T pkg [4000.12 4000.12 4000.12 2000.12 4000.12 2000.12]'
+'U=600 t=100 eps=120, 50 K: own 420 pkg 500'
+State quantities agree with own ED: max dU 5.6e-09, dC 6.7e-09, dS 3.6e-10; |N-4| <= 8.3e-12.
+v1.py, random 2- and 3-site clusters at integer N and 30 K: mu off by 13-45 meV. At non-integer filling mu agrees to 5e-9 meV.
+- Impact: Moderate. chemical_potential_meV of a gapped integer-filled cluster is meaningless at or below room temperature, by up to eV, with no warning. No other returned quantity is affected. Metallic or fractional filling is correct.
+
+### FTLM-3: Deflation silently keeps fewer (often zero) states than requested; result still reports n_deflate=4
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:2880-2905 (residual filter :2896), result field :3513
+- Claim: As stated. The result stays unbiased and the U, C and chi bars are roughly right. The defects are that the kept count is hidden and that n_deflate and method_used repeat the request.
+- Evidence: f3.py, own exact spectra of all sectors of the 8-site ring (t=0.1 eV, U=8 eV, N=8), T=10,30,100 K, warnings enabled (none issued):
+'K=45 seeds=24 n_deflate reported 4 ... kept per dim {4900: [0], 3136: [0], 784: [0, 1]}'
+'chi rel rms dev [0.529 0.1289 0.0336]', 'S rel rms dev [0.2878 0.0292 0.0075]', 'C [0.2879 0.0654 0.0458]'
+'K=100 ... kept {4900: [0,1,2], 3136: [0,2,3,4], 784: [0,3]}: chi [0.0075 0.0296 0.0247], S [0.0316 0.0138 0.0069]'
+'K=200: chi [0.0014 0.0197 0.0169]'
+Reported bars cover the scatter reasonably: chi at 10 K 'mean reported err 0.0007, spread 0.0009, frac |dev|<2err 0.79'. No significant bias in U, C, S or chi at K=45.
+- Impact: Moderate. Mott-insulator parameters with kT below J at defaults give 30-50% scatter in chi, S and C at 10 K. The entropy scatter has no bar. Raising krylov_dim to 100 costs about a second per run and removes most of it, but nothing tells the user.
+
+### FTLM-4: Entropy, spin-bond correlations, densities and mu carry no error estimate, yet scatter 10-30% at low T when the ground state is degenerate
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:2422-2458 (FermionFTLMResult fields), 3465-3494 (jackknife)
+- Claim: As stated, but the entropy scatter is larger than quoted: 28% rms and up to 68% over 12 seeds. The near-zero energy error is itself correct, since all members of the multiplet have the same energy. The defect is that S, mu, orbital_density, spin_bond_corr and the density correlations have no error field.
+- Evidence: f4.py, own ED, 7-ring (4,3), dim 1225, t=100, U=800 meV, defaults, T=10,50,300 K. Exact lowest levels: 'E0.. [0. 0. 49.426 ...]' (twofold ground state).
+'exact S 0.82331 (Rln2/7), 0.82358, 2.24832; SS(10K) [-0.3672 x7]'
+'seed 0 S [0.6617 0.662 2.201] Uerr [0. 0. 0.3137] SS(10K) [-0.3974 -0.3463 -0.3746 -0.3747 -0.3463 -0.3974 -0.3337]'
+'seed 3 S [1.0164 1.0166 2.36]'; 'seed 5 S [1.0568 1.057 2.0612]'
+12 seeds: 'S rms rel dev [0.2755 0.2754 0.053] max [0.6763 0.6759 0.0832]'.
+The replica loop at :3473 unpacks S, densities, spin correlations and mu into '_' and discards them.
+- Impact: Moderate. Any odd or doped ring or cluster with a degenerate ground state and a sector above 512 states shows random residual entropy and broken bond symmetry at low T, with nothing to flag it.
+
+### FTLM-5: Only test of the stochastic FTLM branch passes with wrong trace weights, corrupted observables or zeroed error bars
+
+- Status: **partly confirmed**, misleading_verification
+- Location: tests/test_fermion_ftlm_gcta_and_sublattice_gap.py:261-294; also tests/test_open_hull_defect_wannier_gcta.py:~592-616
+- Claim: It is the only accuracy test of the stochastic branch, not the only test that enters it. Two weak-vs-strong tests run it with truncated Krylov spaces, but they check only the sign of a spin correlation, finiteness and regime labels. The accuracy test is weaker than the auditor says: its U tolerance (15 meV) is three times the whole thermal signal, and it passes with the stochastic contribution removed.
+- Evidence: f5.py, f5b.py, f5c.py, m3.py (in-memory mutants).
+The accuracy test passes with dim_rem -> dim, x1.3, x0.5, x3, uniform Krylov weights, observables x3+1, one sample repeated, and stochastic energies +100 meV. It also passes with the stochastic part deleted: 'stochastic part dropped entirely: U dev [0 -0 -0.08211] C dev [0 -0 -0.15664]'.
+Tolerance vs signal: 'test tolerance [15.1 15.1 15.3]' meV, 'thermal part U(T)-U(100K) exact [0. 0.4071 5.10922]'.
+The stochastic branch is also entered by test_weak_vs_strong_bilayer (8 sector solves) and ..._multiorbital_wannier_kanamori_path (38; dims to 4900, krylov 45). The latter FAILS for x3+1 and -5x+1 but passes x3, x0.5, x3 weight and +100 meV.
+'nn=N^2/L^2 | sum rule test PASS'.
+- Impact: Moderate. The engine is correct now (checked independently), but almost any regression in weights, energies, entropy or error bars of the stochastic branch would pass the test suite. The repository rule that tolerances be relative to the signal is not met.
+
+### FTLM-6: Observable estimator is not the Jaklic-Prelovsek one it claims; small bias that more samples do not remove
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/tpq.py:2928 and 3036-3056
+- Claim: The code uses the Ritz-diagonal approximation instead of the Jaklic-Prelovsek observable estimator that the docstring names. It is biased at finite krylov_dim for operators that do not commute with H, but has up to 5 times less noise at low T. This is a reasonable variance trade that should be documented, not a robustness failure.
+- Evidence: f6.py, own H and own batched Lanczos, both estimators, T=600,1000,2000,4000 K.
+6-ring (3,3), U=4t, krylov 15, 4000 vectors: dbl 'package-type rel [0.008 0.020 0.008 0.000] z [3.6 10.8 5.8 0.4]', 'textbook z [1.9 1.7 1.0 0.2]'. SzSz 'package-type rel [0.029 0.064 0.077 0.059] z [-12 -16 -19 -22]', 'textbook z [1.0 0.9 0.5 0.1]'.
+7-ring dim 1225, krylov 45, 1500 vectors: SzSz 'package-type rel [0.002 0.011 0.021 0.022] z [-0.8 -2.3 -4.6 -8.1]', 'textbook z [-1.2 -1.3 -1.1 -1.0]'; dbl below 0.15%.
+Error per 16 vectors at 600 K, dbl: package 0.0034, textbook 0.0170.
+Conserved quantities are unbiased: m5.py, 400 seeds, all |z| < 1.9.
+- Impact: Low at defaults: about 2% on high-T spin correlations and below 0.2% on double occupancy (dim 1225), under one error bar at 16 samples. At krylov_dim 15 it reaches 8% of <SzSz>. Raising n_samples does not remove it; raising krylov_dim does.
+
+### FTLM-7: Grand-canonical chi_spin_zz in a field is the fixed-mu response, while specific heat is corrected to fixed <N>
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/tpq.py:3401-3407; docstring 3155-3157
+- Claim: As stated, with one restriction: at integer filling the two derivatives agreed in every case I ran (<N>=3, 4), because charge fluctuations are frozen by the gap. It matters only for fractional <N> in grand_canonical with a Zeeman energy comparable to kT.
+- Evidence: f7.py, own ED finite difference and own analytic Var(Sz)-Cov(Sz,N)^2/Var(N), 4-ring, t=100, U=800 meV, <N>=3.5:
+'B=0 T=5: dM/dh|N 9.3787e-03 dM/dh|mu 9.3787e-03 pkg 9.3787e-03'
+'B=5 T=5: dM/dh|N 6.1569e-03 (analytic 6.1569e-03) dM/dh|mu 7.7678e-03 pkg 7.7678e-03'
+'B=10 T=5: 2.2392e-03 / 5.8090e-03 / pkg 5.8090e-03'
+'B=10 T=20: 2.0987e-03 / 2.2216e-03 / pkg 2.2216e-03'
+At integer <N>=3 and <N>=4 both derivatives and the package agree to all printed digits at every field and temperature tested.
+- Impact: Low. It needs a fractional filling, grand_canonical, and a field of several tesla at a few kelvin (26% at 5 T and 5 K, factor 2.6 at 10 T and 5 K, 6% at 10 T and 20 K). The fixed-mu susceptibility is a legitimate quantity; only the label is missing.
+
+### FTLM-8: n_elec_window truncates particle sectors with no dropped-weight report or documentation
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:3286-3291
+- Claim: As stated. The only trace of the truncation is sectors_used in the result (n_sectors in the summary). No dropped-weight estimate is given.
+- Evidence: f8f9.py, own full-Fock ED, 6-ring, t=100, U=200 meV, <N>=5, T=300,1000,3000 K:
+'own full U [-87.9548 -59.1767 -8.9077] S [3.2612 7.6357 10.6165]'
+'window None' reproduces this.
+'window 0 N sectors [4, 5, 6] U [-88.0896 -62.395 -13.9853] S [3.1997 7.0845 9.9341] <N> [5. 5. 5.]'
+'window 1' is identical to window 0.
+'window 2 U [-87.9575 -59.9489 -11.3787] S [3.2601 7.5338 10.4062] <N> [5. 5. 5.]'
+'window 3 U [-87.9548 -59.2522 -9.6381]'
+No warning. The parameter does not appear in the docstring. sectors_used does list the sectors kept.
+- Impact: Low, since it is opt-in and the default is exact in N. With window 1, U is off by 5% and S by 7% at 1000 K on a weakly correlated 6-ring.
+
+### FTLM-9: target_n_elec silently rounded (canonical_n) or ignored (fixed_sector) while the result repeats the request
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:3250, 3263-3270, 3508
+- Claim: As stated. In addition, fixed_sector accepts impossible targets such as 99 electrons on 3 orbitals without an error.
+- Evidence: f8f9.py, 3-site chain, model (n_up, n_down) = (1,1):
+'canonical_n target 2.5 -> n_elec_target 2.5 summary 2.5 <N> [2.] sectors [(0,2),(1,1),(2,0)]'
+'canonical_n target 3.5 -> n_elec_target 3.5 summary 3.5 <N> [4.]'
+'canonical_n target 2.4 -> 2.4 <N> [2.]'
+'fixed_sector target 4 -> n_elec_target 4.0 <N> [2.] sectors [(1, 1)]'
+'fixed_sector target 99.0 -> n_elec_target 99.0 <N> [2.]' (above the maximum of 6 electrons, not even range-checked)
+No warning in any case.
+- Impact: Low. mean_electron_count shows the filling actually computed. A doping scan with fractional targets in the default ensemble gives a staircase instead of an error.
+
+### GCTA-1: Twist-averaged pair correlations of bonds crossing the cluster boundary lack the Bloch phase; default probes include such bonds
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/tpq.py:3853-3873 (pr_raw/pr_conn accumulation), default probes at :1452-1462 taken from hop_bonds[:6]
+- Claim: The defect is in the default probes. hop_bonds[:6] (tpq.py:1464) includes boundary bonds and labels them 'bond(a,b)', but the bare operators measure the pair at the cluster-coordinate displacement. That number is a correct, translation-invariant correlator of a different pair (distance 3 on a 4-site chain), not a meaningless average, so explicit pair_probe_quads are fine if read as cluster coordinates. This convention is undocumented. The report's statement that 2x2 clusters are correct holds only for one-site cells: models with two or more sites per cell are wrong already at L=2, honeycomb 2x2 included.
+- Evidence: Own Jordan-Wigner ED (a1.py), chain L=4, U=4t, n=0.8, T=200 K, 8 twists, (raw, conn). Code: bond(0,1)_(2,3) -0.004989/-0.003581; bond(0,3)_(1,2) +0.059186/-0.007298. Own, with c_4=e^{i phi}c_0: (0,1)(2,3) and the nearest-neighbour pair across the boundary (3,4)(1,2) are both -0.004989/-0.003581. Own, bare c_0: +0.059186/-0.007298, equal to the code. U=0 infinite chain: NN -0.008836, distance-3 pair +0.096844. mu matches to 1e-6.
+Two-site cells fail at L=2 too (b1.py, b2.py). Uniform chain with 2 sites per cell, shape (2,): same two values as above. Honeycomb (2,1), U=300: default bond(0,3)_(1,2) 0.10422/-0.00355; own with the true NN image -0.00133/-0.00002.
+Default pairs that contain a pure boundary bond: chain L=6 3/9, square 3x2 5/7, 4x2 5/7, honeycomb 2x2 5/7, square 2x2 0/2.
+- Impact: High for anyone reading the default pairing table: raw values have the wrong sign and are about 10 times too large, and connected values are off by a factor of 2 or more. Wannier models with several sites per cell are affected on the default 2x2 shape. Quads chosen by hand inside the cluster are correct.
+
+### GCTA-2: Structure factors at q off the cluster momentum mesh are silently wrong
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:3890-3896; docstring :3580-3583
+- Claim: The formula is right at every momentum the periodic cluster supports. At other q the code returns the open-window interpolation of the cluster correlator, which is not the structure factor at that q; twists do not add new q. The numbers in the report are correct. A periodic cluster does not define S(q) there, so this is missing input validation and documentation rather than a wrong formula, hence the lower severity.
+- Evidence: a2.py: U=0 chain, T=300 K, n=0.8, 16 twists, against my own 2*mean f_k(1-f_{k+q}) on 5040 k. q/pi = 0, .25, .333, .5, .667, .75, 1:
+inf .0906 .2533 .3343 .4987 .6572 .724 .7959
+L=2 .0906 .1939 .267 .4433 .6196 .6927 .7959
+L=3 .0906 .2903 .4054 .5942 .6572 .6464 .5942
+L=4 .0906 .3463 .4408 .4987 .5289 .5957 .7959
+Values agree exactly where q*L is a multiple of 2 pi. Off the mesh the errors are 5 to 37 percent, and 25 percent at q=pi for L=3. 4*S_s = S_n to 1e-15 at U=0. No warning is raised, and the docstring gives no restriction on q.
+- Impact: Moderate. A plot of S(q) along a path, or q=pi on an odd edge, is silently off by up to about a third. Users who restrict q to 2 pi n/L get exact cluster values. A warning or an error for off-mesh q would be enough.
+
+### GCTA-3: No statistical, twist or finite-size error is returned, and the result does not say it is stochastic
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/tpq.py:2488-2542 (TwistAveragedThermodynamicsResult), docstring :3576-3578
+- Claim: The missing error information and the unconditional docstring statement are confirmed. The quoted -0.233 and 0.158 errors are not from default arguments: t6_stoch.py uses n_twist_grid=2 and t'=-20. They are also relative errors on C = 3e-4 R per cell at 50 K, i.e. below 1e-4 R absolute. With the default 4 twists the sampling error is 0.1 to 2.5 percent, with no clear growth at low T in my runs. The twist-grid error is the large one: 26 percent (U=0) to 44 percent (U=6t) at 150 K for the default 2x2, 4x4 setup.
+- Evidence: a3.py: GCTA result fields matching err/method/sample/exact/sector: []. FermionFTLMResult has method_used, n_samples and *_err.
+U=0 chain L=7, n=0.8, default 4 twists, relative error of C at 50/100/200/400/1000 K: seed 42: .011 .012 .002 -.011 .004; seed 7: .008 .008 -.005 -.025 .017; seed 2026: .002 .001 -.009 0 .002. L=6 (all sectors exact): 0.
+So 'machine precision at U=0' fails once a sector exceeds 512 states.
+a8.py: square U=6t, n=.85, T=150 K, C/R on 2x2: 4x4 twists .099, 8x8 .1763, 12x12 .1772. At U=0: 4x4 .1354 against infinite lattice .1826.
+- Impact: Moderate. The noise is small, but the default 2x2, 4x4 setup can be off by a factor of 1.8 in C at 150 K, and nothing tells the user to converge the twist grid. This is a missing diagnostic; no formula is wrong.
+
+### GCTA-4: mu(T) in a charge gap is an arbitrary bisection point and depends on the order of temperatures
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/tpq.py:3086-3123 (_bisect_chemical_potential, |n-n_target| <= 1e-11), used at :3823
+- Claim: mu is arbitrary within the gap whenever the gap exceeds roughly 50 kT. It then depends on the bracket and on the hint, and it occurs for a single temperature as well. Band insulators are affected, not only Mott states. If the lower bracket edge already lies in the gap, 'if n_lo >= n_target: return lo' (tpq.py:3110) returns that edge, here -2000 meV. Density, E, C, S and chi stay correct; only chemical_potential_meV is wrong.
+- Evidence: a4.py: half-filled chain L=4, 4 twists, where particle-hole symmetry gives mu=U/2.
+Ascending T = 50, 100, 300, 1000 K: U=400: 203.125 200 200 200; U=600: 250 299.805 300 300; U=800: 500 375 400 400; U=1200: 500 500 599.998 600. Descending T: exact in all cases. Density error at most 2.4e-12.
+Single-temperature runs at U=800: 100 K 375, 50 K 500, 200 K 399.9996. The order of temperatures is therefore not needed for the error.
+Own ED charge gaps: 239, 390, 558, 905 meV.
+Band insulators (b5.py): band centres +-2500 meV give mu=-2000 at 100 K and 0 at 300 K (exact 0); centres (-1000, +500) give 0 at 100 K (exact -250).
+- Impact: Low to moderate. It affects only the reported mu of gapped systems at low T, by tens of meV up to the order of the gap. It matters when mu(T) is read for level alignment or a gap estimate. Metals are unaffected.
+
+### GCTA-5: Tests do not constrain the GCTA structure factors, double occupancy or spin bond correlations
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_open_hull_defect_wannier_gcta.py:529-585; CHANGELOG.md:38
+- Claim: Confirmed. The gap is wider than reported: the sign and normalisation of the GCTA pair correlators, and the connected subtraction in S_n, are also unconstrained. Only P_conn=0 at U=0 for pairs inside a 2-site cell is really tested. The changelog wording 'analytic and exact-enumeration verification for ... connected pairing and structure factors' overstates this.
+- Evidence: Own mutations on a private copy (a5.py), running the pairing/structure-factor class, the GCTA U=0 test and the multi-solver FTLM test. A search of tests/ shows only two files call the GCTA function.
+S_s*0.01 with S_n*50 -> OK
+q -> 0.2 q -> OK
+S_n without the per-twist <n><n> subtraction -> OK
+double occupancy set to 0 -> OK
+spin bond correlation sign flipped -> OK
+pair raw and conn multiplied by -3 -> OK
+negative control, one Wick term removed -> FAILED (failures=1)
+cross_check.py contains no GCTA entry.
+- Impact: No wrong number today: the values agree with my own ED to 1e-13 at allowed q. A later normalisation, sign or unit error would pass CI, and GCTA-1 did.
+
+### GCTA-6: Intersite V (and J) is dropped silently when the cluster has length 1 along that bond
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/lattice_graph.py:2768-2782 ('if u_g != v_g'), reached from run_twist_averaged_fermion_thermodynamics
+- Claim: As stated. The 'if u_g != v_g' skips are at lattice_graph.py:2786 (V) and 2792 (J) and date from commit 1dd59e1, before the audited range; the new GCTA function reaches them. Only bonds that return to the same orbital are dropped; A-B bonds in a multi-site cell at L=1 are kept.
+- Evidence: a6.py: square lattice, U=400, n=1, T=300 K, V_y=0 then 150; E/site and mu:
+shape (4,1): -61.0400, 200.0 then -61.0400, 200.0 (unchanged)
+shape (2,2): -92.9252, 200.0 then 27.8562, 500.0
+shape (1,4): -61.0400, 200.0 then 72.2170, 500.0
+No warning. The (4,1) model built with V_y=150 and J_y=30 has density_bonds [] and exchange_bonds []; the (2,2) model has two density bonds of 300. The hopping on the same self-bond is kept with its twist phase (onsite -152.97 = -2t cos 0.7).
+- Impact: Limited to extended-Hubbard or V/J kernels on shapes with a length-1 axis along the bond. There an interaction term disappears: about 120 to 130 meV per site in E and 300 meV in mu for V=150 meV, with no message.
+
+### GCTA-7: n_elec_window truncates the grand-canonical sum with no documentation or edge-weight check
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/tpq.py:3714-3721; docstring :3569-3584
+- Claim: The mechanism, missing documentation and missing edge-weight report are confirmed. For the plain chain the loss of S_n(0) with window 1 is 1 percent at 300 K, 13 percent at 600 K and 29 percent at 1000 K. The 7 and 20 percent in the report belong to that script's own model parameters.
+- Evidence: a7.py: chain L=4, 4 twists, n=0.85, ratio to the full ensemble at T=100/300/600/1000 K.
+U=0 window 1: C 1 .974 .925 .945; S_n(0) 1 .988 .867 .713; P_conn 0 -.0001 -.0018 -.0060 (exact 0); mu shift 0 -.1 -1.2 -2.6 meV; density .85 throughout.
+U=0 window 2: S_n(0) 1 1 .994 .962. Window 3: .999 or better.
+U=400 window 1: S_n(0) 1 1 .987 .936.
+'n_elec_window' is absent from the docstrings of both run_twist_averaged_fermion_thermodynamics and run_fermion_ftlm_thermodynamics.
+- Impact: Low. The parameter is opt-in and the default is the full ensemble. Window 1 on a weakly interacting metal underestimates charge fluctuations at high T, and U=0 Wick cancellation no longer holds.
+
+### GCTA-8: CHANGELOG lists classes and functions for this feature that do not exist
+
+- Status: **confirmed**, documentation
+- Location: CHANGELOG.md:12
+- Claim: The entry names 12 symbols that do not exist, not 7. Two are in tpq, five in cluster_expansion, three in abinitio and two in phase_stability. Only 2 of the 14 listed names are real.
+- Evidence: I imported every module named in CHANGELOG.md line 12 and tested hasattr for each listed name. MISSING, 12 names:
+phase_stability: GrandPotentialHullPoint, GrandPotentialHullReport
+cluster_expansion: DefectSiteEnergySpec, DefectPairInteractionSpec, DiluteDefectEquilibriumReport, build_binary_defect_lattice_gas_ce, evaluate_dilute_defect_fermi_dirac_equilibrium
+abinitio: SupercellWannierShellSummary, summarize_supercell_wannier_shells, unfold_supercell_wannier_to_unit_cell
+tpq: PairingBondTerm, SiteStructureFactorSpec
+Only ideal_diatomic_gas_delta_mu_eV and compute_grand_potential_hull_stability exist.
+- Impact: Imports copied from the changelog fail at once. No numerical effect.
+
+### WAN-1: Projected-Wannier H(R) uses a rectangular index box, not Wigner-Seitz vectors: wrong hoppings and bands for hexagonal and body-centred cells
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:7805-7834 (_signed_axis, raw_blocks); docstring :7480
+- Claim: The R set is an index box with Nyquist splitting, not the Wigner-Seitz cell the docstring names. Two corrections. (1) Odd meshes are wrong too, not only even ones. (2) "Orthogonal cells are unaffected" holds only for one atom per cell. With several atoms the minimum of |R+tau_j-tau_i| matters: tetragonal, two atoms, nkz=2 gives a 0.494 eV band error (see missed A).
+- Evidence: v1.py, v3.py (own writer, own Wigner-Seitz sum).
+`(4,4,1) (-1,0.3) BW=9.00 parser max err=0.9115 WS max err=2.9e-15 ... fourier_err=1.3e-15`; `t(2,1)=0.15 t(-2,1)=0.15`; C3 breaking `parser 1.465 exact 4.4e-15`.
+`(6,6,1)` with 3 shells: `0.0000`; with a 4th shell of 0.02: `0.1156`, C3 breaking 0.154. 8x8 and 12x12 with 4 shells: `0.0000`.
+Odd meshes also fail: `(3,3,1) 0.7887`, `(5,5,1) 0.3726`, WS about 5e-15.
+QE's own ibrav=7 cell, t,t',t'': `(4,4,4) BW=3.41 max err=0.3971 WS=1.1e-15`; 6x6x6 and 8x8x8: 0.0000.
+- Impact: High for 3x3 to 5x5 meshes on hexagonal cells, and for 4x4x4 on body-centred primitive cells. On 6x6 hexagonal it starts only at the 4th-neighbour hop (sqrt(7) a), so it is usually tens of meV. It is negligible from 8x8 on if hoppings decay normally.
+
+### WAN-2: K-POINT entries in atomic_proj.xml are never read: a shifted or reordered full mesh gives a wrong model with all reported errors near 1e-15
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7717-7723 (k_cryst assumed), :7782-7790 (kz0 guard and FFT), :7867-7883 (Fourier check)
+- Claim: The docstring does state the precondition (mesh from k=0, kz fastest), so this is an unchecked documented requirement, not a wrong formula. The file holds the K-POINT entries that would show the violation. kpoints_crystal is accepted but undocumented, and it corrects neither a shift nor an order. The kz0_slice guard cannot fail without it.
+- Evidence: v2.py, 2-orbital square model, 6x6x3.
+`shift 1 1 0 H11(1,0,0)=-0.3464-0.2000j ... max band err=0.6555 proj_err=6.7e-16 fourier_err=1.2e-15 maxIm=2.0e-01`
+`shift + kpoints_crystal`: same H, `fourier_err=6.6e-01`.
+`6x6x1 kx fastest H11(1,0,0)=-0.3000 (true -0.4) max band err=0.2211 fourier_err=6.7e-16 maxIm=9.2e-17`
+`kz shifted 0 0 1, kz0_slice: H12(0,0,0)=(0.15+0.12j) true 0.27 no error raised`.
+A file with 8 identical Gamma points is also accepted as 2x2x2.
+QE kpoint_grid.f90 confirms that automatic grids run kz fastest, with offset k/2/nk.
+- Impact: Shifted QE meshes are common, so silent misuse is plausible: the bands come out rigidly shifted in k. A reordered mesh is contrived, because pw.x automatic grids and usual k lists have kz fastest.
+
+### WAN-3: Supercell unfolding of a model from a coarse k mesh assigns hops to the wrong primitive vectors, contrary to the docstring
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:8073-8098 (docstring), :8218-8243 (accumulation)
+- Claim: The function transcribes its input exactly. The ambiguity is already in the coarse-mesh supercell model, whose own off-mesh bands are wrong, and the unfolded bands are exact at commensurate k. The docstring still promises to eliminate "all periodic minimum-image ambiguity for both intra-supercell and cross-boundary bonds". That is false for folded or Nyquist-split hops, and nothing warns. Both structures are passed, so the nearest image could be chosen.
+- Evidence: v4.py, clean square lattice t=-430, t'=100 meV. The exact supercell model unfolds exactly.
+`(2,2,1) SC kmesh (2,2,1) t(1,0,0)=-322.5 t(-3,0,0)=-107.5 max band err 787.0 std 107.5 | SC input model own off-mesh band err 494.5 | unfolded err at commensurate k 6.8e-13`
+`(3,3,1) (1,1,1) t(1,0,0)=-286.7 max band err 1494.3 std 202.7`; `(3,3,1) (2,2,1) t=-358.3 std 101.4`; `(4,4,1) (1,1,1) t=-322.5`.
+Same through parse_wannier90_hr with my own _hr.dat (3x3 cell): `(2,2,1) t(1,0,0)=-358.3 std 101.4`, `(1,1,1) t=-286.7 std 202.7`.
+- Impact: High for typical supercell runs at Gamma or 2x2: the nearest-neighbour hop is 17-33 % too small and a perfect crystal shows about 100-430 meV of disorder. summarize_wannier_shells_and_sublattices has the same problem (Gamma-only 3x3: `(3.9,24,-430),(7.8,12,-430)`; exact is 36 bonds at 3.9 A).
+
+### WAN-4: Reported projection quality numbers cannot fail, and kz_average reports a Fourier error of 0.0 that was never computed
+
+- Status: **partly confirmed**, misleading_verification
+- Location: src/equipoise/abinitio.py:7681-7690 (max_eig_err), :7867-7883 (max_fourier_err), docstring :7481-7482
+- Claim: Both eigenvalue errors are zero by construction in top_weight mode. The claim that the docstring does not say so is wrong for the grid error, because it says reproduction is guaranteed. In smooth_window mode the projection error is a real quantity. The clear defect is kz_average, which returns the initial 0.0 for a quantity never computed.
+- Evidence: v2.py. Projections replaced by random unitary matrices: `mean_subspace_weight 0.9025, min_svd_singular_value 0.95, max_band_projection_eigenvalue_error_eV 8.9e-16, max_grid_fourier_eigenvalue_error_eV 1.6e-15, max_imag_hr_eV 0.045`, with H11(1,0,0) off by 0.14 eV.
+`kz_average: reported 0.0 actual max err at kz=0 grid points 0.12`.
+The docstring contains "guaranteeing both exact Hermiticity at all continuous k and machine-precision reproduction of the DFT grid eigenvalues": True.
+- Impact: Moderate. A user can read 1e-15 as model quality, while the useful fields are min_svd_singular_value, mean_subspace_weight and max_imag_hr_eV. The kz_average value should be None or NaN.
+
+### WAN-5: energy_window_eV is silently ignored at k points with fewer than M bands inside it
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7650-7655
+- Claim: This holds for the default band_selection="top_weight" only. smooth_window refuses an empty window. The fallback to all bands is neither documented nor reported.
+- Evidence: v2.py, target bands -1.304 to 1.668 eV:
+`(3, 4) bands in window per k min/max 0 0 returned range -1.304 1.668 warn keys []`
+`(50, 60) ... 0 0 returned range -1.304 1.668 warn keys []`
+`(-0.5, 0.5) ... 0 2 returned range -1.304 1.668`
+smooth_window with (50,60): `SolverRefusalError singular_atomic_projection_subspace: min SVD singular value 0.000e+00`.
+- Impact: Moderate. A wrong window, unit or Fermi level has no visible effect, and the selection rule can differ between k points. For an isolated target group the result is still right.
+
+### WAN-6: atom_indices_1based does not set the orbital sites of the returned model
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:7855
+- Claim: H(R) and the bands are correct. Only the site assignment in the returned WannierTightBinding is wrong, and it falls back to range(n_orb) although the atoms were given.
+- Evidence: v2.py, sites O1, Ti1, Ti2, atom_indices_1based=[2,3], no orbital_site_indices:
+`orbital_site_indices [0, 1] expected [1,2]`
+Shell summary of that model: `[(('O1','Ti1'), 3.656), ...] true d(Ti1-Ti2)=6.0`.
+The docstring mentions neither atom_indices_1based, orbital_site_indices nor kpoints_crystal (search returned an empty list).
+- Impact: Moderate. Everything that uses site indices (on-site blocks, shell summary, with_perturbation, unfolding) then acts on the wrong atoms without notice. Two orbitals on one atom are also treated as two sites.
+
+### WAN-7: Spin-orbit projected-Wannier models are returned with spinor=False, which bypasses the guard in to_fermion_graph
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7857-7865 (no spinor argument); guard at :4674
+- Claim: As stated. The one-body Hamiltonian is right. A spinor argument, as in parse_wannier90_hr, or a sentence in the docstring is missing.
+- Evidence: v3.py, one spinful orbital with Rashba spin-flip hopping:
+`band err 1.1e-15 spinor False`
+`False accepted FermionGraphModel {'n_sites': 4, 'n_orbitals': 4, 'spinful': True, ... 'n_up': 2, 'n_down': 2}` for a 2-cell cluster that has 2 spatial orbitals
+`True SolverRefusalError Spinor Wannier90 _hr.dat mixes spin up/down via complex SOC hopping`.
+The only spin parameter is `spin_channel`. QE 7.3 write_proj.f90: `nspin_lsda = 1; IF ( nspin == 2 ) nspin_lsda = 2`, so the file cannot reveal a noncollinear run.
+- Impact: Low to moderate: only spin-orbit users who continue to to_fermion_graph (or other code that tests .spinor) without setting wtb.spinor=True by hand.
+
+### WAN-8: Shell averages drop bonds below min_abs_hr_meV, so mean, std and count are not shell averages
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7998-8010; docstring :7912-7916
+- Claim: The threshold is a visible parameter and setting it to 0 gives the true average. The docstring does not say that weaker bonds are left out of mean, std and count. Ordered crystals are affected as well: when symmetry makes part of a shell zero, noise around 1e-3 meV decides whether the mean is -400 or -200 meV.
+- Evidence: v5.py, 4x4 supercell, 12 of 32 nearest-neighbour bonds set to 0: `summary [(3.9, 40, -400.0, 0.0)] true mean -250.0 std 193.65`. With min_abs_hr_meV=0: `(3.9, 64, -250.0, 193.65)`, which is correct.
+v8.py, ordered crystal, hop -400 meV along x and a small value along y: `0.0005 meV -> (3.9, 2, -400.0, 0.0)`; `0.002 meV -> (3.9, 4, -199.999, 200.0)`.
+- Impact: Small to moderate. In disordered DFT models few first-shell hops lie below 1e-3 meV. It matters for symmetry-forbidden bonds, vacancies or a raised threshold; count shows it if the user compares it with sites times coordination number.
+
+### WAN-9: max_spatial_std_meV omits hoppings whose average is zero
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/abinitio.py:8250-8258
+- Claim: As stated. It needs every element of the R block to average below hr_cutoff_meV (1e-6 meV). R=(0,0,0) is exempt, so on-site modulation is always reported.
+- Evidence: v4.py, 1x2 supercell with alternating +150/-150 meV hop along b:
+`staggered +-150 along b: std 0.0 t(0,1,0) 0j (true std 150)`
+Same model with a mean of 20 meV added: `std 150.0 t (20+0j)`.
+- Impact: Low. Exact cancellation of a whole block is special and will not happen in DFT output. Computing the spread before the cutoff removes the case.
+
+### WAN-10: Unfolding and shell summary pair orbitals by list position and ignore labels and species
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7953-7969 (summary), :8128-8147 (site map), :8172-8209 (orbital map)
+- Claim: Pairing by list position is real and contradicting labels are ignored without a warning. It is not hidden, though: the reported std is large (150 and 50 meV), and sc_to_prim_orbital is the provided remedy for unfolding. In the species case H(R) is right and only the site index is wrong.
+- Evidence: v5.py. Copy 2 lists its orbitals as (o1,o0) and the labels say so:
+`onsite [50. 50.] labels ['o0','o1'] std 150.0 true [0,100]`
+`with sc_to_prim_orbital=[0,1,1,0]: [0. 100.] std 0.0`
+Shell summary: `crystal field {'Ti': {'o0': 50.0, 'o1': 50.0}} onsite std [50. 50.]`.
+Origin shift: Ti supercell atoms at (1/2,1/2,1/2) `mapped to ['Sr'] disp 0.0`.
+- Impact: Low. QE and usual Wannier90 projections list equal atoms in the same orbital order. The species case needs mixed perovskite origins between the two structures.
+
+### WAN-11: Strip gauges with the default unwrap return R relative to moved atoms, contrary to the documented convention
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:7708-7715, :7741-7745; docstring :7483-7484
+- Claim: As stated, with one limit: it happens only when a structure is passed. With orbital_frac_coords alone nothing is moved and the result is right. The returned model is a valid gauge with correct bands, but its R do not match the positions of the structure it is indexed to.
+- Evidence: v3.py, atoms at z=0.10 and 0.85 (c=12 A), 3 A bond at R=(0,0,-1), file with position phases:
+`strip_plus unwrap True structure H_AB at [(0,0,0)] summary dist [9.0]`
+`strip_plus unwrap True frac only H_AB at [(0,0,-1)] summary dist [3.0]`
+`strip_plus unwrap False structure H_AB at [(0,0,-1)] summary dist [3.0]`
+`auto` behaves the same. No result key reports a shift.
+- Impact: Low. Strip gauges are for files from other codes, and the default "none" is unaffected. The repository test builds its file with the moved positions, so it cannot show this.
+
+### WAN-12: with_perturbation ignores site pairs that do not exist
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:1148-1163, :1226-1228
+- Claim: As stated.
+- Evidence: v5.py, two sites 0 and 1:
+`{'site_pair_hopping_scales': {(0, 7): 0.5}} accepted, change 0.0`
+`{'site_pair_hopping_scales': {(1, 2): 0.5}} accepted, change 0.0`
+`{'site_onsite_shifts_meV': {7: 1.0}} ValueError No Wannier orbitals assigned to site 7.`
+`{'orbital_onsite_shifts_meV': {9: 1.0}} ValueError Orbital index 9 out of range [0, 2).`
+- Impact: Low, but plausible: a 1-based pair gives a silently unperturbed model, and other functions of this module do use 1-based indices.
+
+### WAN-13: The default out-of-plane tolerance of 0.001 A classifies slightly buckled in-plane bonds as out-of-plane
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/abinitio.py:1111, :1216
+- Claim: The code does what it documents, so this is an impractical default, not a defect. A tolerance of 0.001 A turns the in-plane scale into a no-op for metal-oxygen bonds buckled by only 0.002 A, and nothing reports the classification.
+- Evidence: v5.py, 1300 meV bond of 1.95 A, inplane_hopping_scale=1.1:
+`dz 0 -> 1430; dz 0.0005 -> 1430; dz 0.002 -> 1300.0; dz 0.02 -> 1300.0; dz 0.27 -> 1300.0`.
+The docstring states the rule: "bonds are classified as out-of-plane by |Delta r_oop| > out_of_plane_tol_angstrom".
+- Impact: Affects multi-orbital models of relaxed buckled planes when the user keeps the default. A one-line parameter change avoids it.
+
+### WAN-14: CHANGELOG names three supercell-Wannier functions that do not exist
+
+- Status: **confirmed**, documentation
+- Location: CHANGELOG.md:12
+- Claim: The same CHANGELOG line names five symbols that do not exist, not three. The other two are PairingBondTerm and SiteStructureFactorSpec, attributed to equipoise.tpq.
+- Evidence: v5.py and v7.py:
+`SupercellWannierShellSummary in CHANGELOG True eq False abinitio False`
+`summarize_supercell_wannier_shells ... True False False`
+`unfold_supercell_wannier_to_unit_cell ... True False False`
+The real names are not in the CHANGELOG: `unfold_supercell_wannier_spatial_average in CHANGELOG False eq True`.
+Also `PairingBondTerm in CHANGELOG True eq False abinitio False`, `SiteStructureFactorSpec` the same, and `tpq has PairingBondTerm, SiteStructureFactorSpec: False False`.
+- Impact: Users following the release notes get an AttributeError or ImportError. No numerical effect.
+
+### IO-1: projwfc parser: total DOS of a noncollinear run without spin-orbit is counted 1.5 to 2 times
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:5905-5908 (parse_qe_projwfc_output)
+- Claim: Correct. The returned total is dos + pdosup. The factor is therefore 1 + pdosup/dos, between 1 (only spin-down weight at E_F) and 2 (only spin-up weight), not 1.5 to 2. It is about 1.5 for an unpolarised DOS and was 1.66 in my run. ldos_at_ef and the weights are right; only total_dos_at_ef and all fraction_at_ef are wrong.
+- Evidence: Header checked in partialdos.f90 (qe-7.3.1, fetched from GitHub and GitLab, identical files): partialdos_nc without SOC writes ` E (eV) dos(E) pdosup(E) pdosdw(E)`, four columns. INPUT_PROJWFC.def documents the same layout. Own model (60 k-points, 5 d + 3 p bands per spin, own writer), verify-io-checks/v_pdos.py:
+`exact: tot 2.8682 d(EF) 2.4446 frac 0.8523 occ 3.9107`
+`nspin=2 tot 2.866999999999999 ... frac 0.8519009417509592`
+`IO-1 nc, no SOC tot 4.767999999999997 d(EF) 2.4423999999999992 frac 0.5122483221476511`
+`SOC tot 2.865999999999999 ... frac 0.8513956734124215`
+- Impact: Every noncollinear run without spin-orbit coupling when pdos_dir is used. Collinear and SOC runs are correct. No warning is given.
+
+### IO-2: PDOS results are 0.0 instead of unknown when no Fermi energy is available
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:5936-5939
+- Claim: Correct. Three numeric fields (ldos_at_ef, occupied_weight, full_weight) are 0.0 where the value is unknown, and full_weight does not depend on E_F at all. The top-level fermi_energy_eV, total_dos_at_ef and fraction_at_ef are None, so an attentive user can notice it.
+- Evidence: v_pdos.py, valid files, neither fermi_energy_eV nor pw_out given:
+`IO-2 no E_F tot None d(EF) 0.0 frac None occ 0.0 full 0.0 sumfrac 0`, `ef None`.
+The same files with E_F give `full 9.236077900685338`. Code: abinitio.py:5936-5939, the else branch returns 0.0, 0.0, None, 0.0, None. My own line trace confirms that 5939 is never executed by the tests. The headers written by projwfc.x contain no E_F, so the `EFermi =` fallback cannot apply to them.
+- Impact: Affects the shortest call with pdos_dir. A script that reads only ldos_at_ef or full_weight sees an insulator or empty shells. Easy to repair with None or an error.
+
+### IO-3: PDOS files of two calculations in one directory are silently summed
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:5892-5894 and 5913 (glob `*.pdos_atm#*`, tot_files[0])
+- Claim: Correct. The docstring speaks of the files `accompanying` the given output, but the code neither checks nor reports the prefix. Stale files of the same prefix are mixed in the same way: a rerun with SOC leaves `(d)` next to `(d_j1.5)` files, which have different names (from the code, not run).
+- Evidence: v_pdos.py, the same run stored under the prefixes `fe` and `fe_U4` in one directory:
+`nspin=2 tot 2.867 d(EF) 2.4424 frac 0.8519 occ 3.9115`
+`IO-3 two prefixes tot 2.866999999999999 d(EF) 4.8847999999999985 frac 1.7038018835019184 occ 7.8229108256789734 full 18.472155801370675 sumfrac 1.9986048133937915`
+INPUT_PROJWFC.def: filpdos defaults to the prefix, so the files go to the working directory.
+- Impact: Moderate: likely in directories with a U scan or several structures under different prefixes. The user can avoid it with one directory per run. The sum of fractions above 1 shows it, but nothing in the code looks at that sum.
+
+### IO-4: k-resolved PDOS files are read with the k index as energy
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:5902-5909 and 5932-5935
+- Claim: Correct. The numbers are not always implausible: when E_F lies between 1 and the number of k-points, the parser returns a finite `DOS` equal to an energy value, with fraction 1.0 and a full weight of 10 for a d shell. A test for `ik` in the header would catch it.
+- Evidence: partialdos.f90 writes `# ik ` and `(i5," ")` before the energy when kresolveddos is true. v_pdos.py, 3 k-points:
+`IO-4 kresolved ef=6.313 tot 0.0 d(EF) 0.0 frac None occ 10.0 full 10.0`
+`IO-4 kresolved ef=2 tot 13.0 d(EF) 13.0 frac 1.0 occ 5.0 full 10.0`
+The values are the k index and the energy column, integrated over each other.
+- Impact: Low to moderate. Such files are meant for fat-band plots and the docstring does not say they are supported. If they are passed, everything returned from the PDOS files is meaningless and no message appears.
+
+### IO-5: Fixed-moment runs: the two Fermi energies are averaged for both spins
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/abinitio.py:5879-5880
+- Claim: Correct. In my case the DOS at E_F is 1.9 times too large and the occupied d weight 14 % too small. The order of magnitude quoted by the auditor belongs to his more extreme band positions. The averaged value is returned as `fermi_energy_eV`, but nothing says that it is an average of two.
+- Evidence: pw.x format 9041 (`the spin up/dw Fermi energies are ',2F10.4,' ev'`) read in print_ks_energies.f90. v_pdos.py with E_F(up) = 7.0, E_F(down) = 5.6:
+`IO-5 two E_F tot 2.841 d(EF) 2.419 ... occ 3.879856312839487`
+`used ef 6.3 per-spin exact tot(EF) 1.4922 d occ 4.5174`
+- Impact: Only fixed-moment calculations (tot_magnetization) whose E_F is taken from the pw.x output. There a single averaged level is not a meaningful Fermi energy.
+
+### IO-6: PDOS channel lost for labels such as C-h; crash on three-digit exponents
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:5771 and 5915 (regular expressions), 5932 (np.loadtxt)
+- Claim: Correct. Part (a) loses the channel silently. Part (b) needs an energy step much larger than the broadening (for example DeltaE = 0.1 eV, degauss = 0.0005 Ry) together with a nearly vanishing projection, and it stops with an error rather than a wrong number.
+- Evidence: INPUT_PW.def (qe-7.3.1), atom label: `"X_*" or "X-*" (e.g. C1, C_h; ...)`. v_pdos.py:
+`IO-6 label C-h channels 0 states 0 []`; `C_h`, `C1` and `Fe` give 1 channel and 1 state each.
+`IO-6b ValueError could not convert string '0.310-103' to float64 at row 0, column 2.`
+I tried to refute (b) because partialdos.f90 restricts the sum to about 5 degauss. For DeltaE >> degauss the window still spans one or two grid steps: `ie_delta 1 x 20.6 w0gauss/degauss 1.1e-85 times a symmetry-forbidden projection 1e-20: 1.1e-105`.
+- Impact: Low. The hyphen form is allowed but unusual; the underscore and digit forms work. Part (b) is rare and loud.
+
+### IO-7: CIF export of a left-handed cell writes the mirror image; a given space group gets only the identity operation
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/abinitio.py:7375-7442 (export_cif_structure)
+- Claim: Correct. The inversion is inherent to the CIF cell description; the defect is only the missing warning or axis change. The symmetry list is incomplete for the named group, but since all sites are written, the re-read structure is right.
+- Evidence: v_cif.py, own reader, four-atom chiral cluster:
+`right-handed det 230.83 chirality in 15.2576 own reader 15.2576 package parser 15.2576`
+`left-handed (a<->b) det -230.83 chirality in -15.2576 own reader 15.2576 package parser 15.2576`
+With 'P m -3 m', 221: the file names that group and lists only `'x, y, z'`.
+Everything else is right: 300 random right-handed triclinic cells with coordinates from -1.5 to 1.5 and 1/3, 2/3: `metric 1.37e-08, frac 4.996e-11`, `species/label errors 0`. Cells exported with 'F m -3 m' (conventional 8 sites, primitive 2 sites) are read back with the same sites and volume.
+- Impact: Low: only chiral crystals given with left-handed lattice vectors. The inconsistent symmetry statement could mislead a program that expands sites from the group number instead of the listed operations.
+
+### IO-8: Harrison helper: the exponent 3.5 is documented for d-p-d super-transfer but belongs to one p-d hop
+
+- Status: **partly confirmed**, documentation
+- Location: src/equipoise/abinitio.py:1279-1290 (harrison_distance_hopping_scale)
+- Claim: The docstring is ambiguous rather than plainly wrong. 3.5 is the exponent of one p-d hop and also of the empirical perovskite bandwidth rule W ~ d^-3.5. For a downfolded hopping V_pd^2/Delta at fixed Delta the exponent is 7 (8 with the later V_pd ~ d^-4). The text should say which quantity is scaled and cite the source. Formula, sign, and the values 5 and 2 are right.
+- Evidence: V_pd ~ d^-7/2 of the 1980 book is confirmed through secondary sources (arXiv:1501.06458, as quoted in a search result; repository downfolding.py:3067). A single V_pd scales as d^-3.5, V_pd^2/Delta as d^-7. But the wording of the docstring follows a common convention: arXiv:0708.1963 uses W ~ cos((pi - theta)/2)/d^3.5 for the bandwidth of Mn 3d orbitals coupled through O 2p, and cites for the radial part `W. A. Harison, The Electronic Structure and Properties of Solids (Freeman, San Fransisco, 1980), Chap. 19, p.430`. A search attributes the same expression to Radaelli et al.; I did not read that paper.
+- Impact: Small. A user who applies the default to a perturbative d-p-d Wannier hopping gets half of the relative change (7.3 % instead of 15 % for a 2 % shorter bond). A user who follows the manganite bandwidth rule gets what the literature uses.
+
+### TV-1: No cross-check suite covers fermion FTLM, twist averaging, projected Wannier, unfolding, projwfc or CIF export, but their modules count as strongly verified
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cross_check.py; docs/verification_map.json; README.md:126, 142, 145
+- Claim: Correct. The README sentence is true at module level, but the map cannot show that 3109 added lines (git diff --stat: 1494 + 1615) have no cross-check. No text claims a cross-check for these functions explicitly.
+- Evidence: Read from docs/verification_map.json with my own script. Subject tpq: tpq_u_vs_exact_gibbs, tpq_chi_vs_exact_gibbs, tpq_realtime_sqw_vs_exact_lehmann_z (all spin models). Subject abinitio: 5 checks, 3 of them self_consistency. Word counts: projwfc 0, gcta 0, harrison 0, cif 0, fermion_tpq 0; unfold 10, all in the SDW suite. README:126: `Of 85 modules, 85 are under a strong check`. crossover_ok (cross_check.py:2341-2351) uses weak regimes, tj_ed and regimes_consistent; the last one comes from `hubbard_ed` for this model (fluctuation_pairing.py:3035-3042), so cluster_ftlm has no influence. README and docs do not contain the names of the new functions.
+- Impact: A reader who relies on the map takes these solvers for cross-validated. The unit tests are their only safeguard.
+
+### TV-2: Mutation test: 57 of 97 single physics errors in the new code pass all tests
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_fermion_ftlm_gcta_and_sublattice_gap.py, test_open_hull_defect_wannier_gcta.py, test_projected_wannier_landau_and_threads.py, test_abinitio_qe_paw_enhancements.py, test_weak_strong_and_hubbard_tj_pairing.py
+- Claim: Correct in substance. GCTA with an interaction is tested only through hubbard_u for one orbital, and only by two inequalities. The auditor's file all.txt lists the inverted Harrison ratio (A01) as a survivor; that is wrong, it is killed by test_wannier_tight_binding_with_perturbation_and_harrison_scale. The stated total 40/57 already allows for it. Five of his survivors are equivalent mutants by his own account, so 52 of 92 is the fairer count.
+- Evidence: Own mutation run (verify-io-checks/mut/vrun.py) with a larger test set that includes test_tpq_and_cpp_ftlm.py and the five-solver and Hubbard-to-tJ tests the auditor had deselected: 33 mutants, 31 survived, 2 killed (chosen mostly to re-test claimed survivors, so this is no unbiased rate). Survivors include gcta_kernel_ignored, gcta_field_ignored, gcta_density_per_orbital, gcta_site_scale_1, canon_multiplicity_1, ftlm_chi_beta_missing, ftlm_gc_C_no_fixedN, szsz_factor4, sq_phase_2pi, proj_meV_unscaled, proj_spin2_energies and unfold_transposed. Each run: `30 passed`. Recorded calls in the two test files: every GCTA call has `num_wann 1, kernel False, hz 0.0`. The present code is right in these branches: v_gcta_ed.py (own Fock-space ED, 2 orbitals, Kanamori + V kernel, two twists, field 0 and 30 meV) `max rel diff mu,E,C,S,chi 1.3e-10`.
+- Impact: No present error, but later edits of the main outputs would not be noticed. One small ED test (10 s) closes most of the gap: my two ED scripts detect all 14 tpq mutants I gave them.
+
+### TV-3: The 'multi-solver' reference for FTLM is a copy of the same Hamiltonian code; common sign errors pass
+
+- Status: **partly confirmed**, misleading_verification
+- Location: tests/test_fermion_ftlm_gcta_and_sublattice_gap.py:292-297; src/equipoise/tpq.py:1493-1597 and 2602-2747
+- Claim: The FTLM and TPQ copies share the Hamiltonian code, so the comparison tagged `# analytic` is self-consistency; confirmed. Wrong is the conclusion that t_atom.py proves the present signs or that the isolated atom is a sufficient reference: its spectrum does not depend on the sign of spin flip or pair hopping. The signs are nevertheless right: my own Fock-space ED of the open dimer agrees with E, C, S and chi to 2e-13 relative.
+- Evidence: Double mutants with test_tpq_and_cpp_ftlm.py included: BOTH_Jflip_sign, BOTH_pairhop_sign, BOTH_V_half and BOTH_Jzz_dropped all `SURVIVED | 30 passed`. An error in the FTLM copy alone is killed. But the proposed atom cannot see the signs. Own ED with flipped signs (v_sens.py), T = 900 K, (E, C, S, chi):
+ok, spin flip wrong and pair hop wrong all give `[6.01537771e+02 8.51863780e-01 9.33116316e+00 1.10729000e-03]`, and also agree with a crystal field.
+A two-site dimer with inter-orbital hopping does see them: E = `2033.31` (ok), `2037.60` (spin flip wrong), `2034.17` (pair hop wrong).
+- Impact: The sign of the Hund spin-flip and pair-hopping terms and the size of V are protected by no test. The remedy must be a cluster with inter-orbital hopping (or the C++ sector solver as second code), not the atom.
+
+### TV-4: The only stochastic FTLM check cannot see a temperature error of 30 % (energy: 100 %)
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_fermion_ftlm_gcta_and_sublattice_gap.py:304-306
+- Claim: Correct, with one number changed: the C tolerance at 800 K is about 25 error bars, not 38 (0.670 against a mean error bar of 0.027 J/mol/K; the energy tolerance is about 1000 error bars). The weight mutants show more than the temperature test: even replacing the stochastic trace weight dim_rem/R by 1/R passes.
+- Evidence: v_stoch.py, 120 seeds, same model: `false alarms 0 /120`; `T x 1.3 (True, True)`, `T x 0.8 (True, True)`, `T x 1.4 (True, False)`, `T x 2.0 (True, False)`; `constant u=u(100K): True`.
+`tol u [15.1 15.1 15.3]` against `u [336.93 337.34 342.04]`.
+Tolerance / seed scatter at 800 K: u 1046, C 25.9.
+Error bars usable: `z(C) rms [0. 1.16 1.09]`.
+Surviving mutants: flat Lanczos weights, the factor dim_rem dropped entirely, dim instead of dim_rem, no projection, error bars 0.
+- Impact: The branch used for every sector above exact_dim_threshold is practically untested. In the two FTLM/GCTA test files one single stochastic sector, with real hoppings, is solved.
+
+### TV-5: The CIF 'round trip' test checks only the number of sites and the volume
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_projected_wannier_landau_and_threads.py:455-463
+- Claim: Correct. The coverage count agrees with the auditor's 191/1572; the difference is only how statements are counted. The first synthetic projwfc text does have several lines per atom without spin; the spin-polarised one has a single shell. The exporter itself is right (see IO-7).
+- Evidence: Own mutants, all `SURVIVED | 30 passed`: cif_alpha_beta (angles exchanged), cif_xz_swapped, cif_x_negated (the written structure is the mirror image), pdos_ef_nearest, pdos_ef_from_pw_ignored, spilling_first. The test (lines 460-467) asserts only file existence, len(sites) and volume. Own line trace with sys.monitoring over the 16 new functions: `total 189 / 1570` statement lines not executed; parse_qe_projwfc_output 19/166, _bisect_chemical_potential 12/30, parse_qe_atomic_proj_wannier 37/233, with_perturbation 31/102 (1251-1264, orbital_onsite_shifts_meV, never run).
+- Impact: A later error in the CIF columns or in the E_F handling of the PDOS parser would pass CI. Correct today for right-handed cells.
+
+### TV-6: CHANGELOG 0.11.0 names five functions and classes of these modules that do not exist
+
+- Status: **confirmed**, documentation
+- Location: CHANGELOG.md:12 and 38
+- Claim: Correct: 12 of the 13 names on that line do not exist. On line 38, `analytic ... verification` is true for the Wick cancellation and for the canonical density sum rule, but not for the structure factors, which are tested only for positivity and two inequalities.
+- Evidence: Own name resolver v_names.py on CHANGELOG line 12:
+`equipoise.abinitio missing [('SupercellWannierShellSummary', False), ('summarize_supercell_wannier_shells', False), ('unfold_supercell_wannier_to_unit_cell', False)] of 3`
+`equipoise.tpq missing [('PairingBondTerm', False), ('SiteStructureFactorSpec', False)] of 2`
+`equipoise.phase_stability missing [... 2] of 3`, `equipoise.cluster_expansion missing [... 5] of 5`.
+The second value False means: also absent from the package namespace. A search over all .py and .md files finds the five tpq/abinitio names only in this changelog line.
+- Impact: Users or agents who follow the changelog get an ImportError. Since README and docs do not describe these functions, the changelog is the only prose pointer to them.
+
+### Found by the verifier of FTLM (one agent, not cross-checked)
+
+Scripts are in .
+
+M1 (robustness, silent wrong number). `compute_observables=False` returns zeros instead of None or NaN.
+- Location: src/equipoise/tpq.py, `_eval_subset` arrays initialised with np.zeros, returned at about :3528-3540.
+- double_occupancy, double_occupancy_err, orbital_density, spin_bond_corr and the pair arrays all come back as 0.0, and to_summary_dict exports the zero double occupancy. Only density_corr_raw and density_corr_conn become None.
+- f8f9.py, 3-site chain, 2 electrons, 300 K: 'compute_observables=False: dbl [0.] err [0.] orb_density [[0. 0. 0.]] spin [[0. 0.]] dens_corr None summary dbl [0.0]'. With True: 'dbl [0.0577] orb [[0.5967 0.8067 0.5967]] spin [[-0.1922 -0.1922]]'.
+- A zero double occupancy with zero error looks like a strong-coupling result, and an orbital density of 0 contradicts mean_electron_count = 2.
+- Impact: low to moderate. The switch is opt-in for speed. Returning None or NaN fixes it.
+
+M2 (misleading_verification, stronger form of FTLM-5). The only accuracy test of the stochastic branch passes with that branch deleted.
+- Location: tests/test_fermion_ftlm_gcta_and_sublattice_gap.py, asserts comparing ftlm_stoch with ftlm_ex.
+- f5c.py: 'stochastic branch deleted | sum rule test PASS | kanamori_ftlm test PASS'.
+- m3.py: U is 337 meV per orbital, so rtol 3% + atol 5 gives a 15 meV tolerance. The full thermal variation of U is 0.4 meV at 300 K and 5.1 meV at 800 K. The four deflated states carry nearly all the weight.
+- Shifting all stochastic energies by +100, +300 or +1000 meV changes U by at most 0.08 meV, and the +100 meV shift was run through the test and passes.
+- A useful test would set n_deflate=0, use truncated Krylov spaces, and compare U, C, S and chi with ED in units of the jackknife error.
+
+M3 (minor, contrived; not counted as a defect). C is computed from the variance of absolute energies without subtracting a reference. With on-site energies of -3 eV on a 4-site, 3-electron cluster, C/T shows spurious values of 0.31 mJ/mol K^2 at 0.3 K and 0.004 at 1 K (m2.py). This is negligible above 1 K.
+
+Checked and found correct:
+- Exact branch against my own ED for 2, 3 and 4 orbitals. Hamiltonian: random complex hopping (spin-independent and spin-dependent), U, on-site energies, V, exchange J, pair hopping and hz, at even and odd N. All three ensembles, T = 30 to 6000 K. U, C, S, chi, <N>, double occupancy, densities, S.S (including the same-site case), raw and connected pair and density correlations agree to 1e-9 or better. mu agrees except in a gap (FTLM-2).
+- Own CHI constant 0.0323278 emu meV/mol matches.
+- Units: eV, meV and K inputs give the same U, C and chi.
+- U=0 against my own sums. 6-ring with flux, grand canonical, <N> = 0.001, 2.7, 6 and 11.9: mu, U, C, S and chi agree to all printed digits. <N> = 0 and 12 return a finite mu with C = S = 0. 8-ring with flux, canonical N=6, stochastic branch: |z| <= 1.7 for U, C and chi.
+- Lanczos breakdown: atomic limit t=0 with only 4 distinct eigenvalues agrees with my own combinatorial sums within error bars, at U = 1 meV and at 8 eV.
+- Error bars: 7-ring, 400 seeds, default 16 samples. No bias in U, C or S (|z| < 1.9). RMS reported error divided by true spread is 0.98-1.04, and 91-95% of runs fall within two error bars. With 3 samples the low-T bias of U and C is about 0.2 of the one-run spread and two-sigma coverage is about 0.8, as expected for so few samples.
+- 1 and 4 BLAS threads give identical printed results for the same seed.
+
+### Found by the verifier of GCTA (one agent, not cross-checked)
+
+All scripts are in .
+
+New findings, most important first:
+
+1. hubbard_u is silently ignored when a kernel is passed (wrong_result). Location: lattice_graph.py:2632, "if kernel is None and hubbard_u is not None ... else kern = kernel"; reached from the GCTA function, which accepts both arguments. The line itself dates from commit 1dd59e1. A user with a V-only kernel who passes hubbard_u=800 gets U=0. a6.py, square 2x2, V_x=50, n=1, T=300 K: "kernel(V only)+hubbard_u=800: E -113.4302 D 0.3031 ; kernel alone E -113.4302 D 0.3031". There is no error or warning, and no docstring mentions it. Passing both should raise.
+
+2. GCTA-1 also affects L=2 clusters when the cell has two or more sites (wrong_result). The auditor called 2x2 safe. Honeycomb (2,1), U=300, T=250 K: default bond(0,3)_(1,2) raw 0.10422; own ED with the true nearest-neighbour image -0.00133. On honeycomb 2x2, 5 of the 7 default pairs contain a boundary bond (b1.py, b2.py).
+
+3. chemical_potential_meV and internal_energy_per_orbital_meV are measured from wtb.fermi_energy_meV by default (shift_fermi=True), and neither the docstring nor the result says so (documentation). With fermi_energy=700, n=0.8: shift_fermi=True gives mu -721.90 and E -701.41; False gives mu -21.90 and E -141.41. E therefore contains -E_F*N. C, S and chi are unaffected.
+
+4. The on-site pair normalisation is undocumented (documentation). pair_probe_quads=(0,0,0,0) returns 0.135061 = 2*D, with D = 0.067531, because the bond-singlet formula with 1/sqrt(2) is applied to a==b. The repository test uses such on-site quads. Comparing on-site s with bond pairs needs a factor of 2.
+
+5. Small input and reporting gaps (robustness):
+- n_twist_grid=np.int64(4) raises TypeError "'numpy.int64' object is not iterable".
+- With bc="open" the result reports n_twist_grid (8,) although one twist (0.0) was used.
+- A pair_probe_labels list of the wrong length is accepted (3 labels for 2 quads).
+
+6. chi_spin at hz != 0 is Var(Sz) at fixed mu, while C is corrected to fixed mean N. Against my own numerical dSz/dh at fixed N (U=0 chain, n=0.3, 100 K), the code is exact at hz=0, 0.9 percent high at hz=10 meV and 7.6 percent high at 50 meV. This is contrived, because laboratory fields correspond to about 1 meV, where the difference is below 0.1 percent.
+
+Checked and found correct, with my own references:
+- Three-orbital complex, non-symmetric Wannier model with hops up to (3,-1): shapes (2,1) with 3x5 twists and (1,2) with 4x3 twists against Bloch Fermi sums. dmu 4e-10, dE 1e-10, dC below 1e-12, S_n(0) minus Var N/N_c below 1e-12.
+- Honeycomb (2,1) with U=300, 16 twists, against full Fock-space ED: dmu 8e-11, dE 1e-11, dC 3e-13, S_n at q=0 and pi, S_s(0) and chi all better than 1e-12. This covers one global mu for all twists, fixed-N C from twist-averaged variances, time-reversal folding with weights, and the chi unit constant.
+- Connected pairing: the operator (c+_a,up c+_b,dn - c+_a,dn c+_b,up)/sqrt(2) and the four-term Wick subtraction from same-twist correlators match my ED at U=0 (exactly 0) and U=4t.
+- S_s = S_n/4 at U=0.
+- Stochastic sectors (chain L=7, U=0): P_conn noise is at most 4e-4 at 1000 K, against 0.05 to 0.16 for the interacting signal.
+- decompose_gap_sublattice_weights and decompose_flex_gap_sublattice_weights: read only, formulas agree with their docstrings; not run.
+
+Not tested: Kanamori or J kernels at finite twist against my own ED, and 3D clusters.
+
+### Found by the verifier of WAN (one agent, not cross-checked)
+
+Scripts are in verify-wannier/ (lib.py, v1.py to v8.py, each with a .out file). Findings the auditor missed, most important first:
+
+A. wrong_result, abinitio.py:7805-7834. Multi-atom cells on a two-point axis are wrong even when the cell is orthogonal, contrary to WAN-1's "orthogonal cells are unaffected".
+- Setup (v1.py): tetragonal cell, c=20 A, atoms at z=0.10 and 0.85, -0.5 eV pair hop at R=(0,0,-1) (5 A), structure and atom indices passed.
+- Output: `(4, 4, 2) H12(0,0,-1),(0,0,0),(0,0,+1)= [-0.25, -0.0, -0.25] max band err=0.494 WS(no tau)=0.494 WS(tau)=1.8e-15 ... fourier_err=1.3e-15`. nkz=1, 3 and 4 give 0.000.
+- Half of the 5 A hop is placed on the 25 A image, so the pair coupling becomes t*cos(2 pi kz) instead of t*exp(-2 pi i kz) and vanishes at kz=1/4.
+- A lattice-only Wigner-Seitz fix would not cure it. The image must minimise |R+tau_j-tau_i|, which is Wannier90's use_ws_distance, .true. by default since v3.0 according to the Wannier90 interpolation notes.
+- nkz=2 is common for layered compounds. project_2d_method="kz0_slice" is not affected, because it sums over Rz.
+
+B. wrong_result / documentation, abinitio.py:7779-7792 and docstring :7497-7503. The default "kz0_slice" uses the crystal coordinate k3=0. For a body-centred primitive cell this is not the physical plane kz=0, although the docstring gives that cell as its example.
+- Setup (v6.py): single-layer model in cell (a,0,0),(0,a,0),(a/2,a/2,c/2) with body-centre hop tz.
+- Output: `tz -0.01 kz0_slice E(q,q)-E(q,-q) = 40.0 meV, t(1,1)=-0.01, t(1,-1)=0.0, t(1,0)=-0.41`; `tz -0.05 -> 200.0 meV`. "kz_average" gives 0.0, and the exact 3D model at physical kz=0 also gives 0.0.
+- The 2D model loses its fourfold symmetry by 4*tz and in-plane t(1,0) changes by tz. This matters for d-wave or FLEX work. The formula is implemented as written; the name and the recommendation mislead.
+
+C. robustness, abinitio.py:7650-7690. There is no check that the file has at least as many bands as requested orbitals (v6.py, 3 orbitals).
+- `smooth_window nbnd 2 bands at Gamma [-2.184 -0.796 -0.] true [-2.184 -0.796 -0.42] min_svd 0.95`: a spurious band sits exactly at the Fermi level, and only max_band_projection_eigenvalue_error_eV (0.80) hints at it.
+- `top_weight nbnd 2 ValueError operands could not be broadcast together with shapes (3,) (2,)`: an unhelpful crash.
+- This is realistic when only occupied bands were computed.
+
+D. robustness, abinitio.py:8178-8180. sc_to_prim_orbital given 1-based creates a phantom orbital without an error (v5.py): `num_wann 2 sites [-1, 0] labels ['', 'x'] bands at Gamma [[-1600. 0.]]`. The true model has one orbital; the extra one is a flat band at 0 meV on site -1. Any gap in the index list does the same.
+
+E. documentation, abinitio.py:7731 and :7850. With energy_unit="eV" the returned WannierTightBinding holds eV in h_r_meV, although the class documents meV (v6.py): `eV h_r_meV(1,0,0) -0.4 hopping_block_meV 0.4 band_energies_meV -0.8`, versus -400, 400, -800 by default. The docstring never mentions energy_unit. Methods named *_meV, with_perturbation shifts and to_fermion_graph are then off by a factor 1000. The option must be chosen explicitly.
+
+F. documentation, abinitio.py:1286-1288 (harrison_distance_hopping_scale, commit 83b37e3). The docstring gives exponent 3.5 for "d-p-d super-transfer". Harrison's 7/2 is the law for one p-d hop. The effective d-p-d hop t_pd^2/Delta scales as d^-7 at fixed Delta (v7.py, bond shortened 4 %): function 1.154, exact three-level model 1.329. A user scaling an effective one-band d-d hop gets less than half of the change.
+
+G. weak test, tests/test_open_hull_defect_wannier_gcta.py:454-460. The unfolding test says "across a 3D k-grid" but uses only kz=0, so a wrong Rz assignment of the interlayer hop could not fail it. My 3D checks found no such error.
+
+Checked and correct:
+- Bra-ket order, direction of R and Fourier sign: complex and real hops on gamma-centred meshes recovered to 1e-15, including through parse_wannier90_hr with my own _hr.dat.
+- Rydberg units, Fermi level and both LSDA spin channels, against the format in QE write_proj.f90 (6.8 to 7.3).
+- Unfolding of random complex 3-site models for (2,3,1) and (3,1,2) supercells with permuted, wrapped, origin-shifted atoms and ndegen=3: max |H-H0| 2.3e-13 meV. Non-diagonal cells are refused explicitly.
+- with_perturbation on a random complex model with ndegen=2, matrix on-site shift, pair, uniform and intrasite scales: max deviation 0.0, original unchanged, Hermitian, missing R=0 block created correctly.
+
+### Found by the verifier of IO and TV (one agent, not cross-checked)
+
+Scripts: verify-io-checks/
+
+M-1 (misleading_verification / robustness): run_twist_averaged_fermion_thermodynamics gives no sign that a result is stochastic.
+- TwistAveragedThermodynamicsResult has no error-bar, method, sample or Krylov field, and neither the docstring nor to_summary_dict mentions it. v_extra.py: `GCTA result fields with err/method/sample: []`. FermionFTLMResult has all of these.
+- Any cluster with a sector above exact_dim_threshold=512 uses random vectors (n_samples=12). Examples are 8 orbitals, i.e. 2x2 cells with 2 orbitals.
+- Scatter on a 2x2 Hubbard cluster (U=600 meV, t=100 meV, threshold lowered to 4, 4 samples, 12 seeds): `exact C [0.62129485 3.19499004] ... seed sd [0.08764568 0.13350025]`. That is 14 % at 200 K, with nothing reported. The mean is unbiased (|z| < 0.4). I did not measure the scatter at default settings: one 2x4 run took about 3 minutes, so I stopped it.
+- No test runs a stochastic sector inside GCTA. In the two FTLM/GCTA test files, all 156 complex (twisted) sectors are exact and the only stochastic sector is real (v_strike.py). This may overlap with the GCTA auditor.
+
+M-2 (correction to the proposed remedy of TV-3): the isolated two-orbital atom cannot detect a wrong sign of spin flip or pair hopping.
+- E, C, S and chi are identical for both signs, also with a crystal field (v_sens.py).
+- A test must use at least a dimer with inter-orbital hopping. Two short ED scripts written without package code (v_atom.py, v_gcta_ed.py, about 10 s together) detect all 14 tpq mutants I gave them that the current suite passes. Examples: dropped kernel, dropped field, per-orbital density, sector multiplicity, missing beta in chi, both J and pair-hopping signs, halved V, structure-factor phase and factor.
+
+M-3 (robustness, low): an E_F outside the energy window of the PDOS files is not reported.
+- v_extra.py, constant DOS of 2 on 0 to 5 eV: `window 0..5, E_F 5.5 -> 0.0 {'ldos_at_ef': 0.0, 'fraction_at_ef': None, 'occupied_weight': 10.0}`.
+- total_dos_at_ef is 0.0, like in an insulator. This happens when Emax in the projwfc input is below E_F, or when E_F comes from a different run. Same cause as IO-2: 0.0 stands for unknown.
+
+Checked and found correct (reference in brackets):
+- GCTA with 2 orbitals per site, Kanamori + intersite V kernel, two complex twists, field 0 and 30 meV: mu, E, C, S, chi to 1.3e-10 relative; S_n(q), S_s(q), S_i.S_j (including the on-site case) and raw pair correlators (including quads that share an orbital) to 4e-12 [own Jordan-Wigner Fock-space ED].
+- Canonical FTLM (exact sectors) of the Kanamori atom and the open two-orbital dimer with V, N = 3 and 4: E, C, S, chi to 2e-13 relative [own ED; closed-form atom levels U-3J, U-J, U+J].
+- Stochastic FTLM: unbiased (|bias|/SEM < 1.4 over 120 seeds), jackknife error of C consistent with the scatter (z rms 1.09 to 1.16).
+- projwfc PDOS for nspin=2 and SOC layouts: E_F interpolation and occupied weight to about 0.1 % on a 0.02 eV grid with three-digit columns [known band model]. E_F from `highest occupied level`, `highest occupied, lowest unoccupied level` and `the Fermi energy is` is read correctly.
+- CIF export for 300 random right-handed triclinic cells, including negative and >1 coordinates, 1/3 and repeated labels [own reader].

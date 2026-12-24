@@ -1,8 +1,8 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
 - **基準コミット**: `6c83ea9`（origin/main、2026-12-24 時点の先頭）。行番号はすべてこのコミットのものです。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）
-- **未完了**: `tpq`（フェルミオン FTLM、GCTA）と `abinitio`（projected Wannier など）の新規部分は監査中です。結果はこの文書に追記します。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分
+- **範囲外（未監査）**: 12/23 に入った `fluctuation_pairing`、`effective_models`、`tj_model`、`resonance`、`superconducting_nambu`、`open_system`、`ruby_pair`、`excitation_kmc`、`downfolding`、`fitting` の変更と、12/15 以前に入った分です。
 - 監査側はコードを変更していません。**(A) の修正はすでに別途依頼済み**と聞いています。着手前に `git log` と `audit_repro.py` で、直っているものを確かめてください。
 
 ## 1. 添付ファイル
@@ -10,7 +10,7 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
-| `audit_repro.py` | 再現と合格判定。37 件。`6c83ea9` では全件 FAIL |
+| `audit_repro.py` | 再現と合格判定。53 件。`6c83ea9` では全件 FAIL |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
@@ -19,7 +19,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2 
 PYTHONPATH=src:cpp python docs/audits/audit_repro.py PS-2 MG-3  # ID を指定
 ```
 
-付録の 207 件の内訳は、反証を経て確定が 171 件、範囲を狭めて確定が 23 件、反証を経ていないものが 13 件（`CT-*`）です。反証で棄却された指摘はありません。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
+付録の 252 件の内訳は、反証を経て確定が 208 件、範囲を狭めて確定が 31 件、反証を経ていないものが 13 件（`CT-*`）です。反証で棄却された指摘はありません。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
 
 ## 2. 守ること
 
@@ -162,6 +162,43 @@ Pourbaix の `temperature_K` は kT だけを変え、生成エネルギーは 2
 - **`ensemble` の誤記**: `exact_configurational_thermodynamics` は未知の名前を受け付け、μ を無視した値を返す（"Found by the verifier of MC" の 1）。
 - **検算**: 「詳細つり合い」の CheckRecord は、サンプラーを通らず、自分で作った行列を調べている（MC-6、CEV-2）。温度を 5% 誤らせても、約 9 割の確率で気づかない（CEV-3）。エネルギーと占有率を別々の z 値で比べる。
 
+### WP12. tpq と abinitio の新規部分
+
+FTLM の厳密対角化、確率的サンプリングの偏りと誤差棒、ねじれ境界平均の熱力学量は正しいことを、独立な全 Fock 空間の対角化で確認しています。不具合は対相関、化学ポテンシャル、Wannier 模型の R ベクトルと読み取りにあります。
+
+**abinitio**
+
+| 合格条件 | 場所（`abinitio.py`） | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `TB-1`、`TB-2` | :7805-7834 | 射影 Wannier の H(R) を、長方形の添字の箱で作っている。六方晶、体心の格子、1 セルに複数原子があって分割が 2 点の軸で、メッシュ点の間のバンドが誤る。`|R + τ_j − τ_i|` が最小の像を選び、等距離なら等分する（格子だけの Wigner–Seitz では `TB-2` は直らない）。報告される Fourier 誤差は、どちらでも 1e-15 になる | WAN-1、"Found by the verifier of WAN" の A |
+| `TB-3` | :7717-7723 | ファイルの K-POINT を読まず、メッシュが k=0 から始まると仮定する。読み取って照合し、合わなければ例外にする | WAN-2 |
+| `TB-4` | :8218-8243 | 粗い k メッシュの超格子を展開すると、ホッピングが別の像に割り振られ、完全結晶でも乱れがあるように見える。最近接の像を選ぶか、警告する | WAN-3 |
+| `TB-5` | :7855 | `atom_indices_1based` を、返す模型のサイト番号に反映しない | WAN-6 |
+| `TB-6` | :5905-5908 | スピン軌道なしの非共線計算で、全状態密度に `pdosup` を足してしまう。見出しの列名で判定する | IO-1 |
+| `TB-7` | :5936-5939 | フェルミ準位が不明なとき、未知の量を 0.0 で返す。`None` にする | IO-2 |
+| `TB-8` | :5892-5913 | 同じフォルダにある別の計算の PDOS を足す。接頭辞が 2 つ以上あれば例外にする | IO-3 |
+| `TB-9` | :7779-7792 | 体心格子の `kz0_slice` は結晶座標の k3=0 で、物理的な kz=0 の面ではない。4 回対称が壊れる。体心格子では例外にするか、`kz_average` を勧める | "Found by the verifier of WAN" の B |
+
+**tpq**
+
+| 合格条件 | 場所（`tpq.py`） | 原因と直し方 | 付録 |
+|---|---|---|---|
+| `TP-1` | :3421 | 既定の `canonical_n` で、相互作用がなくても「連結」対相関が 0 にならない。全粒子数の固定がスピン間に相関を作るため。(N↑, N↓) の区画ごとに引き算する。`compare_weak_and_strong_pairing` もこの値を使う | FTLM-1 |
+| `TP-2` | :3086-3123 | 電荷ギャップ内の μ が、二分法で最初に当たった点になる。粒子数が目標より多い側と少ない側の重みが等しくなる μ を、対数で解く。エネルギー、比熱、帯磁率には影響しない | FTLM-2、GCTA-4 |
+| `TP-3` | :1464、:3853-3873 | クラスタの境界をまたぐ対に Bloch 位相が付かない。既定の対の一覧に、そうした対が含まれる。境界を越えた回数の位相を演算子に掛ける | GCTA-1 |
+| `TP-4` | `lattice_graph.py` :2786、:2792 | 長さ 1 の方向の V と J を黙って落とす。`V n(n)` として残すか、例外にする | GCTA-6 |
+| `TP-5` | `lattice_graph.py` :2632 | `kernel` と `hubbard_u` を両方渡すと、U を無視する。例外にする | "Found by the verifier of GCTA" の 1 |
+| `TP-6` | :3890-3896 | クラスタが持たない波数の構造因子を、もっともらしい値で返す。例外にするか警告する | GCTA-2 |
+| `TP-7` | :3528-3540 | `compute_observables=False` のとき、計算していない量を 0.0 で返す。`None` にする | "Found by the verifier of FTLM" の M1 |
+
+ほかに、次の点を直してください。合格判定は含めていません。
+
+- **低温のばらつきが見えない**: 収束しなかった低エネルギー状態を黙って捨て、`n_deflate` には要求した数を返す（FTLM-3）。エントロピーとスピン相関には誤差がない（FTLM-4）。ねじれ境界平均の結果には、誤差も、確率的な計算だという表示もない（GCTA-3）。
+- **誤った入力を無視する**: 存在しないサイト対（WAN-12）、窓の中のバンドが足りない場合（WAN-5）、必要な軌道数よりバンドが少ないファイル（"Found by the verifier of WAN" の C）、k 分解した PDOS（IO-4）。
+- **スピン軌道の模型に `spinor=True` が付かない**（WAN-7）。
+- **Harrison の指数**: 3.5 は p–d の 1 回のホッピングの値。d–p–d の有効ホッピングでは、Δ が一定なら 7 になる（IO-8）。
+- **検証**: これらの関数を通る cross-check は 1 つもない（TV-1）。計算式をわざと壊しても、97 件中 57 件（結果が変わらない 5 件を除くと 92 件中 52 件）が全テストを通る（TV-2）。確率的な計算のテストは、その部分を消しても通る（"Found by the verifier of FTLM" の M2）。軌道間のホッピングを持つ二量体を、独立な全 Fock 空間の対角化と比べるテストを足す。孤立原子では、スピン反転項と対ホッピング項の符号の誤りを検出できない。
+
 ## 4. 利用者に確認すること
 
 1. **データ不足のときの返し方**: 例外にするか、`status="unknown"` のような状態を増やすか（SY-1、SY-2）。監査側の推奨は、単独の質問には例外、複数候補の比較には `unknown` です。
@@ -176,6 +213,8 @@ Pourbaix の `temperature_K` は kT だけを変え、生成エネルギーは 2
 - FLEX と FLEX+HF の収束解（C++、NumPy、監査側の独立実装が 2e-10 で一致）
 - 定比化合物の液相線、`t_min_K` が既定値のときの結晶化の窓、ω=0 の Scheil、Markov のドメイン長
 - cluster_expansion: 相関ベクトル（5 種の格子、小さい超格子を含む）、反転と交換のエネルギー差（誤差 7.5e-15 eV）、2 次元 Ising の厳密解、レプリカ交換、μ の符号、スレッド数によらない結果、理想座標での対称操作と多重度
+- tpq: 厳密な区画での熱力学量と相関（独立な対角化と 1e-9 以下で一致）、確率的な区画の偏りと誤差棒、ねじれ境界平均の E、C、S、χ
+- abinitio: atomic_proj.xml の bra-ket の順序と Fourier の符号、スピン分極の読み取り、右手系の CIF 出力
 - XRD の LP 因子と hkl の列挙、Hendricks–Teller、298 K の Pourbaix 電位、CNT/JMAK、Lamé 応力
 
 ## 6. 試作パッチについて

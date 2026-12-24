@@ -348,6 +348,190 @@ def _():
                         except ValueError: bad += 1
     return bad == 0, f"{bad} of {n} cells rejected"
 
+# ---------------------------------------------------------------- tpq (fermion FTLM, twist averaging) and abinitio (Wannier, projwfc)
+def _bloch(H, k): return sum(m*complex(math.cos(2*math.pi*sum(a*b for a, b in zip(k, R))), math.sin(2*math.pi*sum(a*b for a, b in zip(k, R)))) for R, m in H.items())
+def _mesh(n, s=0.): return [((i+s)/n[0], (j+s)/n[1], (k+s)/n[2]) for i in range(n[0]) for j in range(n[1]) for k in range(n[2])]
+def _model(n, hops):
+    import numpy as np
+    H = {(0,0,0): np.zeros((n, n), complex)}
+    for R, i, j, t in hops:
+        for r, a, b, v in ((R, i, j, t), (tuple(-x for x in R), j, i, t)): H.setdefault(r, np.zeros((n, n), complex))[a, b] += v
+    return H
+def _proj_xml(H, ks, lat):
+    """atomic_proj.xml (QE 6.6+ layout) of a model whose projections are complete; energies in Ry, k in 2pi/alat."""
+    import numpy as np
+    n = len(H[(0,0,0)]); lat = np.asarray(lat, float); B = np.linalg.inv(lat).T*np.linalg.norm(lat[0]); ry = 13.605693122994
+    L = [f'<PROJECTIONS><HEADER NUMBER_OF_BANDS="{n}" NUMBER_OF_K-POINTS="{len(ks)}" NUMBER_OF_SPIN_COMPONENTS="1" NUMBER_OF_ATOMIC_WFC="{n}" NUMBER_OF_ELECTRONS="1.0" FERMI_ENERGY="0.0"/><EIGENSTATES>']
+    for k in ks:
+        e, v = np.linalg.eigh(_bloch(H, k)); L.append(f'<K-POINT Weight="{2/len(ks)}">' + " ".join(f"{x:.15E}" for x in np.asarray(k) @ B) + "</K-POINT><E>" + " ".join(f"{x/ry:.15E}" for x in e) + "</E><PROJS>")
+        L += [f'<ATOMIC_WFC index="{m+1}" spin="1">' + "\n".join(f"{v[m,b].real:.16E} {v[m,b].imag:.16E}" for b in range(n)) + "</ATOMIC_WFC>" for m in range(n)]; L.append("</PROJS>")
+    return "\n".join(L) + "</EIGENSTATES></PROJECTIONS>\n"
+def _band_err(w, H, nk=(7,7,3)):
+    import numpy as np
+    return max(float(np.max(np.abs(np.linalg.eigvalsh(w.bloch_hamiltonian_meV(k, shift_fermi=False))/1e3 - np.linalg.eigvalsh(_bloch(H, k))))) for k in _mesh(nk))
+_HEX = [[3,0,0], [-1.5,1.5*3**.5,0], [0,0,12]]
+
+@check("TB-1", "hexagonal model with 1st and 2nd neighbour hops on a 3x3 mesh: Wigner-Seitz vectors give back the model exactly")
+def _():
+    from equipoise import abinitio as a
+    H = _model(1, [(R, 0, 0, -.4) for R in ((1,0,0), (0,1,0), (1,1,0))] + [(R, 0, 0, -.1) for R in ((1,-1,0), (2,1,0), (1,2,0))])
+    r = a.parse_qe_atomic_proj_wannier(_proj_xml(H, _mesh((3,3,1)), _HEX), state_indices=[1], kgrid=(3,3,1), structure=_cs(_HEX, [("X", "Cu", (0,0,0))]), atom_indices_1based=[1])
+    e = _band_err(r["wtb"], H); return e < 1e-6, f"band error between mesh points {1e3*e:.0f} meV, reported Fourier error {r['max_grid_fourier_eigenvalue_error_eV']:.0e} eV"
+
+@check("TB-2", "two atoms at z=0.10 and 0.85, one 5 A hop of -0.5 eV, nkz=2: the image with the shortest |R+tau_j-tau_i| gives back the model exactly")
+def _():
+    from equipoise import abinitio as a
+    lat = [[4,0,0], [0,4,0], [0,0,20]]; H = _model(2, [((0,0,-1), 0, 1, -.5)])
+    r = a.parse_qe_atomic_proj_wannier(_proj_xml(H, _mesh((2,2,2)), lat), state_indices=[1, 2], kgrid=(2,2,2), structure=_cs(lat, [("A", "Cu", (0,0,.1)), ("B", "Cu", (0,0,.85))]), atom_indices_1based=[1, 2], sublattice_gauge="none")
+    e = _band_err(r["wtb"], H, (2,2,8)); return e < 1e-6, f"band error between mesh points {1e3*e:.0f} meV"
+
+@check("TB-3", "4x4 mesh shifted by half a step, as written in the K-POINT entries: same model, or refused")
+def _():
+    from equipoise import abinitio as a
+    lat = [[4,0,0], [0,4,0], [0,0,20]]; H = _model(1, [((1,0,0), 0, 0, -.4), ((0,1,0), 0, 0, -.4)]); ks = [((i+.5)/4, (j+.5)/4, 0.) for i in range(4) for j in range(4)]
+    try: r = a.parse_qe_atomic_proj_wannier(_proj_xml(H, ks, lat), state_indices=[1], kgrid=(4,4,1))
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    e = _band_err(r["wtb"], H, (8,8,1)); return e < 1e-6, f"band error {1e3*e:.0f} meV, reported Fourier error {r['max_grid_fourier_eigenvalue_error_eV']:.0e} eV"
+
+@check("TB-4", "perfect 3x3 supercell known at Gamma only, t=-400 meV: nearest-neighbour hop -400, no spread (refusal or warning ok)")
+def _():
+    import numpy as np, equipoise as eq
+    h = np.zeros((9, 9), complex); a = 3.9; pos = [(i, j) for i in range(3) for j in range(3)]
+    for i, j in pos:
+        for d in ((1,0), (0,1)): u, v = pos.index((i, j)), pos.index(((i+d[0]) % 3, (j+d[1]) % 3)); h[u, v] += -400; h[v, u] += -400
+    w = eq.WannierTightBinding(num_wann=9, r_vectors=np.zeros((1, 3), int), ndegen=np.ones(1, int), h_r_meV=h[None], orbital_site_indices=list(range(9)), orbital_labels=["s"]*9)
+    sc = _cs(np.diag([3*a, 3*a, 12]), [("X", "Cu", (i/3, j/3, 0)) for i, j in pos]); pr = _cs(np.diag([a, a, 12]), [("X", "Cu", (0,0,0))])
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: r = eq.unfold_supercell_wannier_spatial_average(w, sc, pr)
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    p = r.primitive_wtb; t = {tuple(int(x) for x in R): float((p.h_r_meV[i]/p.ndegen[i])[0, 0].real) for i, R in enumerate(p.r_vectors)}
+    return bool(wl) or abs(t.get((1,0,0), 0) + 400) < 1e-6, f"t(1,0)={t.get((1,0,0), 0):.0f} meV, t(2,0)={t.get((2,0,0), 0):.0f} meV, reported spread {r.max_spatial_std_meV:.0f} meV"
+
+@check("TB-5", "two orbitals on atom 2 (atom_indices_1based=[2,2]): the returned model must carry site index 1 for both")
+def _():
+    from equipoise import abinitio as a
+    lat = [[4,0,0], [0,4,0], [0,0,20]]; H = _model(2, [((1,0,0), 0, 0, -.4), ((0,1,0), 1, 1, -.3)])
+    w = a.parse_qe_atomic_proj_wannier(_proj_xml(H, _mesh((3,3,1)), lat), state_indices=[1, 2], kgrid=(3,3,1), structure=_cs(lat, [("A", "O", (.5,.5,0)), ("B", "Cu", (0,0,0))]), atom_indices_1based=[2, 2])["wtb"]
+    return list(w.orbital_site_indices) == [1, 1], f"orbital_site_indices {list(w.orbital_site_indices)}"
+
+def _pdos(d, pre="x", nc=False, scale=1.):
+    import numpy as np
+    E = np.arange(-5, 5.001, .05); on = np.ones_like(E)*scale
+    from pathlib import Path
+    def wr(name, hdr, cols): Path(f"{d}/{pre}.{name}").write_text("#" + hdr + "\n" + "\n".join(" ".join(f"{v:10.4f}" for v in r) for r in np.column_stack(cols)) + "\n")
+    if nc: wr("pdos_tot", " E (eV)  dos(E)   pdosup(E)  pdosdw(E)", [E, 2*on, on, on])
+    else: wr("pdos_tot", " E (eV)  dosup(E)   dosdw(E)  pdosup(E)  pdosdw(E)", [E, on, on, on, on])
+    wr("pdos_atm#1(Fe)_wfc#1(d)", " E (eV)  ldosup(E)  ldosdw(E)", [E, on, on])
+
+@check("TB-6", "noncollinear pdos_tot (columns E, dos, pdosup, pdosdw) with dos = 2.0 states/eV, all of it Fe d")
+def _():
+    import tempfile
+    from equipoise import abinitio as a
+    with tempfile.TemporaryDirectory() as d: _pdos(d, nc=True); r = a.parse_qe_projwfc_output("x", pdos_dir=d, fermi_energy_eV=0.)
+    return abs(r["total_dos_at_ef"] - 2) < 1e-6, f"total DOS {r['total_dos_at_ef']:.2f}, Fe d fraction {r['pdos_by_element_shell']['Fe_d']['fraction_at_ef']:.2f} (exact 2.00, 1.00)"
+
+@check("TB-7", "no Fermi energy given: the DOS at E_F is unknown, not zero (refusal ok)")
+def _():
+    import tempfile
+    from equipoise import abinitio as a
+    with tempfile.TemporaryDirectory() as d:
+        _pdos(d)
+        try: r = a.parse_qe_projwfc_output("x", pdos_dir=d)
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    q = r["pdos_by_element_shell"]["Fe_d"]["ldos_at_ef"]; return q is None or q != q, f"ldos_at_ef = {q}"
+
+@check("TB-8", "PDOS files of two calculations (prefixes a and b) in one directory must not be added (refusal or warning ok)")
+def _():
+    import tempfile
+    from equipoise import abinitio as a
+    with tempfile.TemporaryDirectory() as d, warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); _pdos(d, "a"); _pdos(d, "b", scale=.5)
+        try: r = a.parse_qe_projwfc_output("x", pdos_dir=d, fermi_energy_eV=0.)
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    q = r["pdos_by_element_shell"]["Fe_d"]; return bool(wl) or abs(q["ldos_at_ef"] - 2) < 1e-6 or abs(q["ldos_at_ef"] - 1) < 1e-6, f"Fe d DOS {q['ldos_at_ef']:.2f} (2.00 for a, 1.00 for b), fraction {q['fraction_at_ef']:.2f}"
+
+@check("TB-9", "body-centred tetragonal one-band model: the in-plane bands at kz=0 are fourfold symmetric (refusal or warning ok)")
+def _():
+    from equipoise import abinitio as a
+    lat = [[3.9,0,0], [0,3.9,0], [1.95,1.95,6.5]]; H = _model(1, [((1,0,0), 0, 0, -.4), ((0,1,0), 0, 0, -.4)] + [(R, 0, 0, -.02) for R in ((0,0,1), (-1,0,1), (0,-1,1), (-1,-1,1))])
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: w = a.parse_qe_atomic_proj_wannier(_proj_xml(H, _mesh((4,4,4)), lat), state_indices=[1], kgrid=(4,4,4), project_2d_kz_average=True, structure=_cs(lat, [("X", "Cu", (0,0,0))]), atom_indices_1based=[1])["wtb"]
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    e = [float(w.bloch_hamiltonian_meV((.25, s*.25, 0.), shift_fermi=False)[0, 0].real) for s in (1, -1)]
+    return bool(wl) or abs(e[0] - e[1]) < 1e-6, f"E(q,q) - E(q,-q) = {e[0]-e[1]:.0f} meV (exact 0)"
+
+@check("TP-1", "no interaction: the connected pair correlation is zero by Wick's theorem; 2x2 plaquette, N=3, default ensemble (nan/None ok)")
+def _():
+    from equipoise import tpq as t, lattice_graph as g
+    m = g.FermionGraphModel(4, [(0,1,100.), (2,3,100.), (0,2,100.), (1,3,100.)], U=0., n_elec=3); r = t.run_fermion_ftlm_thermodynamics(m, [300.], pair_probe_quads=[(0,1,2,3)])
+    if r.pair_singlet_conn is None: return True, "not returned"
+    q = float(r.pair_singlet_conn[0, 0]); return q != q or abs(q) < 1e-9, f"connected {q:+.4f}, raw {float(r.pair_singlet_raw[0, 0]):+.4f}"
+
+@check("TP-2", "half-filled Hubbard ring, U=4 eV, site energy 0.7 eV: particle-hole symmetry gives mu = 0.7 + U/2 = 2.7 eV at every T")
+def _():
+    from equipoise import tpq as t, lattice_graph as g
+    m = g.FermionGraphModel(4, [(i, (i+1) % 4, 300.) for i in range(4)], U=4000., n_elec=4, onsite_potentials=[700.]*4)
+    mu = [float(x) for x in t.run_fermion_ftlm_thermodynamics(m, [100., 300., 1000.], ensemble="grand_canonical", target_n_elec=4).chemical_potential_meV]
+    return all(x != x or abs(x - 2700) < 1 for x in mu), "mu = " + ", ".join(f"{x:.0f}" for x in mu) + " meV at 100, 300, 1000 K (exact 2700)"
+
+def _chain(): 
+    import numpy as np, equipoise as eq
+    return eq.WannierTightBinding(num_wann=1, r_vectors=np.array([[1,0,0], [-1,0,0]]), ndegen=np.ones(2, int), h_r_meV=np.full((2, 1, 1), -100., complex), orbital_site_indices=[0], orbital_labels=["s"])
+
+@check("TP-3", "translation symmetry of the 4-site chain: all default pair correlations between bonds one step apart are equal")
+def _():
+    from equipoise import tpq as t
+    r = t.run_twist_averaged_fermion_thermodynamics(_chain(), temperatures_K=[200.], shape=(4,), n_twist_grid=8, target_density=.8, hubbard_u=400., compute_observables=True); g = {}
+    for (a, b, c, d), v, l in zip(r.pair_probe_quads, r.pair_singlet_raw[0], r.pair_probe_labels):
+        if (b-a) % 4 in (1, 3) and (d-c) % 4 in (1, 3):
+            s1, s2 = (a if (b-a) % 4 == 1 else b), (c if (d-c) % 4 == 1 else d); g.setdefault(min((s2-s1) % 4, (s1-s2) % 4), []).append((float(v), l))
+    k = max(g, key=lambda q: max(g[q])[0] - min(g[q])[0]); lo, hi = min(g[k]), max(g[k])
+    return hi[0] - lo[0] < 1e-9, f"bonds {k} apart: {hi[1]} {hi[0]:+.4f}, {lo[1]} {lo[0]:+.4f}"
+
+@check("TP-4", "full band (n=2) with V=150 meV along y: E = 4V = 600 meV per site for any cluster shape (refusal or warning ok)")
+def _():
+    import numpy as np, equipoise as eq
+    from equipoise import tpq as t, fluctuation_pairing as fp
+    w = eq.WannierTightBinding(num_wann=1, r_vectors=np.array([[1,0,0], [-1,0,0], [0,1,0], [0,-1,0]]), ndegen=np.ones(4, int), h_r_meV=np.full((4, 1, 1), -100., complex), orbital_site_indices=[0], orbital_labels=["s"]); out = []
+    kn = fp.with_intersite_terms(fp.hubbard_kernel([0], 0.), density_bonds=[(0, 0, (0,1), 150.)])
+    for sh in ((4,1), (2,2)):
+        with warnings.catch_warnings(record=True) as wl:
+            warnings.simplefilter("always")
+            try: out.append(float(t.run_twist_averaged_fermion_thermodynamics(w, kn, temperatures_K=[300.], shape=sh, n_twist_grid=2, target_density=2.).internal_energy_per_orbital_meV[0]))
+            except ValueError as e: out.append(600.)
+            if wl: out[-1] = 600.
+    return all(abs(x - 600) < 1e-3 for x in out), f"shape (4,1): {out[0]:.1f} meV, shape (2,2): {out[1]:.1f} meV (exact 600)"
+
+@check("TP-5", "a V-only kernel plus hubbard_u=800 meV: U must act (full band: E = U + 4V = 1000 meV) or be refused")
+def _():
+    from equipoise import tpq as t, fluctuation_pairing as fp
+    kn = fp.with_intersite_terms(fp.hubbard_kernel([0], 0.), density_bonds=[(0, 0, (1,0), 50.)])
+    try: e = float(t.run_twist_averaged_fermion_thermodynamics(_chain(), kn, temperatures_K=[300.], shape=(4,), n_twist_grid=2, target_density=2., hubbard_u=800.).internal_energy_per_orbital_meV[0])
+    except ValueError as x: return True, f"refused: {str(x)[:80]}"
+    return abs(e - 1000) < 1e-3, f"E = {e:.1f} meV per site (exact 1000)"
+
+@check("TP-6", "free chain, S_n(q=pi) from the infinite-lattice Fermi integral; a 3-site cluster has no q=pi (refusal or warning ok)")
+def _():
+    import numpy as np
+    from equipoise import tpq as t
+    k = 2*np.pi*(np.arange(4096) + .5)/4096; e = -200*np.cos(k); bt = 1/(8.617333262e-2*300); lo, hi = -500., 500.
+    for _ in range(60):
+        mu = .5*(lo+hi); f = 1/(1 + np.exp(bt*(e - mu))); lo, hi = (mu, hi) if 2*f.mean() < .8 else (lo, mu)
+    ref = float(2*np.mean(f*(1 - np.roll(f, 2048))))
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: r = t.run_twist_averaged_fermion_thermodynamics(_chain(), temperatures_K=[300.], shape=(3,), n_twist_grid=16, target_density=.8, hubbard_u=0., compute_observables=True, structure_factor_q_points=[[math.pi]])
+        except ValueError as x: return True, f"refused: {str(x)[:80]}"
+    q = float(np.ravel(r.charge_structure_factor)[0]); return bool(wl) or abs(q/ref - 1) < .03, f"S_n(pi) = {q:.4f} (exact {ref:.4f})"
+
+@check("TP-7", "compute_observables=False: the double occupancy was not computed, so it must not be returned as 0")
+def _():
+    from equipoise import tpq as t, lattice_graph as g
+    m = g.FermionGraphModel(3, [(0,1,100.), (1,2,100.)], U=200., n_elec=2); q = t.run_fermion_ftlm_thermodynamics(m, [300.], compute_observables=False).double_occupancy
+    v = None if q is None else float(q[0]); return v is None or v != v, f"double_occupancy = {v}"
+
 # ---------------------------------------------------------------- 6c83ea9: vapor growth and synthesis modules
 @check("SY-1", "Nd2O3 dissolves in acid; without any dissolved Nd species the answer is unknown (refusal ok)")
 def _():
