@@ -203,9 +203,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
     <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> In tab 3, the classical specific-heat curves were computed on a <code>6×6</code> cluster that is open in one direction, although the quantum curves next to them are for periodic clusters. The panel does not say so.</p>
-      <p style="margin:0; margin-top:6px;">For a periodic <code>6×6</code> triangular lattice, <code>C_v</code> is about 11 % higher than drawn at 5.5 K and above, 37 % higher at 2.5 K and 5 % lower at 1.25 K. For kagome the difference is 4 to 6 % at high temperature. The peak of 1.36 near 1.25 K quoted in the text is drawn as 1.31, and its height and position depend on the cluster size.</p>
-      <p style="margin:0; margin-top:6px;">The contrast between the quantum and the classical curves does not change. The quantum curves, the magnetization panel and tabs 1 and 2 are not affected. The curves will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP24).</p>
+      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Two purification curves in tab 1 and the classical specific heat in tab 3 are wrong.</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 1, left panel.</b> The purification curve of the specific heat is wrong at low temperature because its bond dimension (20) is too small: it shows 3.52, 2.79 and 2.09 J/(mol·K) at 2.5, 4 and 6.5 K, where the exact values are 2.11, 2.25 and 1.96. Its internal energy is about 2 % too high at the same temperatures. The exact curve in the same panel is correct.</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 3, right panel.</b> The classical specific-heat curves were computed on a <code>6×6</code> cluster that is open in one direction, although the quantum curves next to them are for periodic clusters. The panel does not say so.</p>
+      <p style="margin:0; margin-top:6px;">For a periodic <code>6×6</code> triangular lattice, <code>C_v</code> is about 12 % higher than drawn at 5.5 K and above, 37 % higher at 2.5 K and 5 % lower at 1.25 K. For kagome the difference is 4 to 6 % at high temperature. The peak of 1.36 near 1.25 K quoted in the text is drawn as 1.31, and its height and position depend on the cluster size.</p>
+      <p style="margin:0; margin-top:6px;">The contrast between the quantum and the classical curves does not change. The quantum curves and the magnetization curves of tab 3, and tab 2, are not affected. In the text of the magnetization panel, <code>m/m_sat = h/(9J)</code> should be <code>h/(4.5J)</code>; the drawn line is correct. The curves will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP24 and WP29).</p>
     </div>
 
     <details class="eq-spec-box" open>
@@ -251,6 +253,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-ft-left">Canonical Kubo χ_zz(T) vs naive Curie variance when [H, M_z] ≠ 0</h3>
           <p id="desc-ft-left"></p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The purification curves of the specific heat and the internal energy are wrong at 6.5 K and below; see the note at the top of the page.</p>
           <canvas id="cv-ft-p8" width="580" height="320"></canvas>
           <div class="legend" id="leg-ft-left"></div>
           <div class="method"><b>Model</b> <code>2×2</code> periodic <code>J-K-Γ</code> honeycomb torus in tilted field <code>B = (0.45, −0.25, 0.30)</code> (<code>P = 8</code>). <b>Method</b> <code>Exact Full 2⁸</code> vs Two-Krylov <code>FTLM</code>, Forward-Tangent Bessel–Chebyshev <code>cTPQ</code>, <code>Purification</code>, and <code>METTS</code>. <b>Status</b> 5-way cross-validation. <b>Code</b> <code>compare_finite_t_solvers</code></div>

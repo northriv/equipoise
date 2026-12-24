@@ -259,6 +259,12 @@
   </div>
   <h1>Kondo Lattice and Heavy Fermions in One Dimension: Screening, Ferromagnetism and the Periodic Anderson Model</h1>
   <p>Local moments coupled to conduction electrons: when do they form Kondo singlets, when do they order, and how does the periodic Anderson model reduce to the Kondo lattice? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
+  <!-- KNOWN-ERROR NOTE: remove once the text is corrected here and in render_kondo_doniach_pam_html, src/equipoise/kondo.py (docs/audits/AUDIT_HANDOFF.md) -->
+  <div class="eq-notice" role="note" style="margin:10px 0; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--warn); border-radius:8px; background:var(--panel-2); color:var(--text); font-size:0.82rem; line-height:1.5;">
+    <p style="margin:0; color:var(--text); font-size:0.82rem;"><b>Known errors in the text (noted 24 December 2026).</b> The curves and numbers on this page are correct, but two statements in the text do not hold for them.</p>
+    <p style="margin:0; margin-top:6px; color:var(--text); font-size:0.82rem;"><b>Tab 2, spin of a block.</b> In the ferromagnetic state the squared spin of a block does not grow quadratically with its size here: at <code>J_K</code> = 4 it rises from 0.19 for one cell to 2.0 for six, roughly as <code>R</code><sup>1.3</sup>. For blocks of one to four cells it is smaller than in the paramagnetic state at <code>J_K</code> = 0.5, not larger.</p>
+    <p style="margin:0; margin-top:6px; color:var(--text); font-size:0.82rem;"><b>Tab 3, spectral functions.</b> In the plotted 4-cell chain, hybridization does not open the gap of the conduction electrons at <code>ω = 0</code>. The level spacing of the short chain already gives a gap of 1.24 <code>t</code> at <code>V_hyb</code> = 0, and the gap is smaller with hybridization: 1.03, 0.87 and 1.06 <code>t</code> at <code>V_hyb</code> = 0.45, 0.80 and 1.15 <code>t</code>. In a long chain, hybridization does open the gap, as the panel text says (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, section 3 and finding KM-9).</p>
+  </div>
   <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -339,6 +345,7 @@
       <div class="card">
         <h2>Spin of a block of R unit cells, &langle;S<sub>tot, R</sub><sup>2</sup>&rangle;</h2>
         <p class="sub">In the ferromagnetic state the squared spin of a block grows quadratically with its size; in the paramagnetic state it stays small.</p>
+        <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--warn); font-size:0.8rem; color:var(--text);">This statement does not hold for the plotted data; see the note at the top of the page.</p>
         <canvas id="cv-doped-block"></canvas>
         <div class="kpi-row" id="kpi-doped"></div>
         <div class="method"><b>Model</b> same doped chain. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
@@ -356,6 +363,7 @@
       <div class="card">
         <h2>Spectral functions of the conduction and f electrons</h2>
         <p class="sub">At half filling the hybridization between conduction and f electrons opens a gap at &omega; = 0 in both spectra, and the f electrons show Hubbard bands near &plusmn;U<sub>f</sub>/2.</p>
+        <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--warn); font-size:0.8rem; color:var(--text);">The statement about the gap does not hold for the plotted data; see the note at the top of the page.</p>
         <canvas id="cv-pam-spec"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#60a5fa"></i>Conduction A<sub>c</sub>(&omega;)</span>

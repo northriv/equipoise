@@ -284,6 +284,13 @@
   </div>
   <h1>Pairing in Bilayer and Trilayer Hubbard Models</h1>
   <p class="subtitle">How do interlayer hopping and interlayer exchange change the pairing symmetry of a doped bilayer, and how do carriers and pairing distribute between the planes of a trilayer? Each panel states under the figure which model and which calculation produced it. Tab 4 is a benchmark of numerical methods.</p>
+  <!-- KNOWN-ERROR NOTE: remove once the text is corrected here and in render_multilayer_hubbard_html, src/equipoise/multilayer_hubbard.py (docs/audits/AUDIT_HANDOFF.md) -->
+  <div class="eq-notice" role="note" style="margin:10px 0; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--warn); border-radius:8px; background:var(--panel-2); color:var(--text); font-size:0.82rem; line-height:1.5;">
+    <p style="margin:0; color:var(--text); font-size:0.82rem;"><b>Known errors in the text (noted 24 December 2026).</b> The curves and numbers on this page are correct, but some statements in the text do not hold for all of them.</p>
+    <p style="margin:0; margin-top:6px; color:var(--text); font-size:0.82rem;"><b>Tab 1.</b> A negative pair correlation between the bonding and antibonding bands does not always come with antiferromagnetic correlations across the rungs: at <code>t_⊥/t</code> = 0.25 the pair correlation is negative (−0.025) and the spin correlation is positive (+0.0175).</p>
+    <p style="margin:0; margin-top:6px; color:var(--text); font-size:0.82rem;"><b>Tab 3.</b> Each of the two rules about the planes fails at one of the five points. At <code>Δε_IP/t</code> = −0.4 the inner plane is slightly closer to half filling but has the weaker antiferromagnetic correlations (−0.22 against −0.27). At <code>Δε_IP</code> = 0 the inner plane has more carriers but the weaker pairing correlations (0.006 against 0.012).</p>
+    <p style="margin:0; margin-top:6px; color:var(--text); font-size:0.82rem;"><b>Tab 4.</b> The basis change removes most of the rung entanglement only for the 2×1×2 dimer. For the 2×2×2 and 4×2×2 clusters it removes 11 and 9 % (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, section 3 and finding KM-14).</p>
+  </div>
   <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -330,6 +337,7 @@
       <div class="card">
         <h3>Relative sign of pairing on the bonding and antibonding bands, and the spin gap</h3>
         <p>A negative pair correlation between the bonding (k<sub>z</sub> = 0) and antibonding (k<sub>z</sub> = π) bands means that the pair amplitude has opposite sign on the two: s<sub>±</sub> pairing. It comes with antiferromagnetic correlations across the rungs and a spin gap.</p>
+        <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--warn); font-size:0.8rem; color:var(--text);">This statement does not hold for all plotted points; see the note at the top of the page.</p>
         <canvas id="cv-tperp-band"></canvas>
         <div class="method"><b>Model</b> doped bilayer Hubbard model, 3×2×2 cluster (12 sites), open boundaries, 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
@@ -388,6 +396,7 @@
       <div class="card">
         <h3>Spin correlations and pairing, plane by plane</h3>
         <p>The plane closer to half filling has the stronger antiferromagnetic correlations; the plane with more carriers has the stronger pairing correlations.</p>
+        <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--warn); font-size:0.8rem; color:var(--text);">This statement does not hold for all plotted points; see the note at the top of the page.</p>
         <canvas id="cv-tri-pair"></canvas>
         <div class="method"><b>Model</b> doped trilayer Hubbard model, 2×2×3 cluster (12 sites), 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
@@ -406,6 +415,7 @@
       <div class="card">
         <h3>Benchmark: entanglement across each bond in two representations (4×2×2 cluster)</h3>
         <p>This tab compares numerical representations, not physics. When the two sites of a rung are neighbours in the one-dimensional ordering, a Clifford basis change removes most of the rung entanglement that a plain matrix-product state has to carry.</p>
+        <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--warn); font-size:0.8rem; color:var(--text);">The basis change removes only 9 % of the rung entanglement of this cluster; see the note at the top of the page.</p>
         <canvas id="cv-camps-ent"></canvas>
         <div class="xform"><b>What the basis change does to one rung.</b> Two qubits: the orbitals of the two layers on one rung, for one spin. Before, the interlayer hopping is
         <span class="eqn">&minus;t<sub>⊥</sub> (c<sub>1</sub><sup>†</sup> c<sub>2</sub> + h.c.) = &minus;(t<sub>⊥</sub>/2) (X0 X1 + Y0 Y1)</span>

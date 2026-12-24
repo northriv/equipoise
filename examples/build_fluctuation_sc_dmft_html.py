@@ -203,9 +203,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
     <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> The real-frequency spectra <code>A_loc(ω)</code> in tab 3 (left panel) were obtained with a faulty Padé continuation.</p>
-      <p style="margin:0; margin-top:6px;">Compared with spectra from the exact self-energy of the same impurity model, they are off by 4, 19, 24 and 16 % (relative L₁) at <code>U/D</code> = 0.4, 1.0, 1.6 and 2.2, and by less than 1 % at 2.8 and 3.4. Do not read peak shapes or widths from these curves.</p>
-      <p style="margin:0; margin-top:6px;">The value at <code>ω = 0</code>, <code>Z</code>, the double occupancy and the spin correlations are not affected, and the other tabs do not use this routine. The spectra will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP14).</p>
+      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Some of the numbers and curves in all three tabs are wrong. The pairing symmetries and the position of the crossover in tab 1 are correct.</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 1.</b> For the single layer, the static RPA eigenvalue is 0.79, not 1.026, and the linearized Eliashberg eigenvalue is 0.435, not 0.473: the Fermi-surface mesh was too coarse. In the crossover panel, the RPA eigenvalues are off by up to 11 % for the same reason: both are too large at <code>t_⊥/t</code> = 0.35 and too small at 0.55 and 0.75. <code>Z_min</code> was read at the seventh Matsubara frequency. At the lowest frequency it is 0.38, 0.68 and 0.83 for the three presets, not 0.77, 0.89 and 0.93. The Eliashberg gap maps have the same fault and are off by up to 0.13, 0.04 and 0.10 of the maximum gap.</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 2.</b> <code>(T₁T)⁻¹</code> is 1.7 to 4.8 times too small, most of all at low temperature and strong interaction. At <code>U/t</code> = 1.60 the rate at the metal site rises by a factor of about 11 between 460 K and 85 K, not 5. All Korringa ratios are wrong as a result: at <code>U</code> = 0 and 85 K they are about 130 (metal) and 0.52 (oxygen), not 57 and 0.25, so “Korringa Ratio ≈ 1” in the menu holds for neither site. The Knight shifts at 85 K are 8 to 16 % too low, and the Stoner factor <code>α_S</code> at 85 K and <code>U/t</code> = 1.60 is 0.933, not 0.960.</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 3, left panel.</b> The real-frequency spectra <code>A_loc(ω)</code> were obtained with a faulty Padé continuation. Compared with spectra from the exact self-energy of the same impurity model, they are off by 4, 19, 24 and 16 % (relative L₁) at <code>U/D</code> = 0.4, 1.0, 1.6 and 2.2, and by less than 1 % at 2.8 and 3.4. Do not read peak shapes or widths from these curves. The value at <code>ω = 0</code>, <code>Z</code>, the double occupancy and the spin correlations are not affected.</p>
+      <p style="margin:0; margin-top:6px;">The data will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP14 and WP28).</p>
     </div>
 
     <details class="eq-spec-box" open>
@@ -252,6 +254,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-sc-fs">2D Brillouin-zone Fermi-surface gap Δ(k_F)</h3>
           <p>In the single-layer and weak-<code>t_⊥</code> bilayer regimes, <code>(π, π)</code> antiferromagnetic spin fluctuations force a sign change across the zone diagonals <code>|k_x| = |k_y|</code> (<code>B₁g d_{x²−y²}</code>). At large interlayer hopping <code>t_⊥/t = 1.25</code>, interlayer pair scattering favors a nodeless gap of opposite sign between bonding and antibonding Fermi sheets (<code>A₁g s_±</code>).</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The RPA and linearized Eliashberg eigenvalues of the single layer, <code>Z_min</code> and the Eliashberg gap maps contain known errors; see the note at the top of the page.</p>
           <canvas id="cv-sc-fs" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Δ(k_F) &gt; 0 (Positive Lobe / Sheet)</span>
@@ -263,6 +266,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3>Bilayer d_{x²−y²} (B₁g) → s_± (A₁g) crossover &amp; diagram renormalization</h3>
           <p>Increasing interlayer hopping <code>t_⊥/t</code> in the bilayer Hubbard model drives a sharp symmetry transition from intralayer <code>B₁g</code> (<code>d_{x²−y²}</code>) to interlayer <code>A₁g</code> (<code>s_±</code>) near <code>t_⊥/t ≈ 0.8</code> across <code>Static RPA</code>, <code>Linearized Eliashberg</code>, and self-consistent <code>FLEX</code>.</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The RPA eigenvalues are off by up to 11 %; see the note at the top of the page.</p>
           <canvas id="cv-sc-cross" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Static RPA λ(B₁g d-wave)</span>
@@ -297,6 +301,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3>Spin-lattice relaxation (T₁T)⁻¹(T): metal site vs bridging oxygen form-factor filtering</h3>
           <p>As temperature drops at <code>U/t = 1.60</code>, antiferromagnetic fluctuations near <code>Q = (π, π)</code> strongly enhance <code>(T₁T)⁻¹</code> at the on-site metal nucleus (cyan). At the symmetric planar bridging oxygen site (teal), the geometric hyperfine form factor <code>|F_O(q)|² ∝ cos²(q_x/2)</code> vanishes at <code>Q = (π, π)</code>, filtering out the antiferromagnetic peak.</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These rates are 1.7 to 4.8 times too small; see the note at the top of the page.</p>
           <canvas id="cv-nmr-t1t" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>On-Site Metal Nucleus M-Site: (T₁T)⁻¹ [s⁻¹K⁻¹]</span>
@@ -308,6 +313,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-nmr-right">Korringa ratio K(T): diagnostic of q = (π, π) vs q = 0 fluctuations</h3>
           <p id="desc-nmr-right"></p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The Korringa ratios and the low-temperature Knight shifts contain known errors; see the note at the top of the page.</p>
           <canvas id="cv-nmr-right" width="580" height="320"></canvas>
           <div class="legend" id="leg-nmr-right"></div>
           <div class="method"><b>Model</b> same two nuclear sites (<code>M-site</code> vs bridging <code>O-site</code>). <b>Method</b> uniform <code>q = 0</code> RPA Knight shift <code>K_spin</code> and dimensionless Korringa ratio relative to <code>S₀ = (ħ/4πk_B)(γ_e/γ_n)²</code>. <b>Status</b> paramagnetic RPA approximation. <b>Code</b> <code>fluctuation_nmr.korringa_constant_s_K</code></div>
