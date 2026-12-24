@@ -46,8 +46,8 @@
 <circle cx="669.0" cy="610.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → analytic_continuation
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 681.0 612.5 Q 521.5 524.2 598.6 689.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.65 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.72 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.49 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.9 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_one_minus_cosine_vs_exact vs exact multi-sector Lehmann A_f(w): 0.077 / 0.1 — WEAK: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U</title></path>
 <path d="M 522.4 247.5 Q 488.1 422.9 490.1 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
 [kitaev_representations] free_majorana_e0_vs_ed vs Lanczos ED of the spin model: 2.0e-11 / 1.0e-06
@@ -181,11 +181,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 708.8 410.0 Q 537.2 460.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <path d="M 708.8 410.0 Q 537.2 485.8 696.9 584.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <circle cx="584.0" cy="684.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -347,7 +347,7 @@
 <path d="M 292.4 625.8 Q 425.1 511.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>elasticity → analytic
 [dfpt_tensors_elasticity_and_distributions] elasticity_compliance_and_diamond_bulk_modulus vs Hooke compliance inverse &amp; cubic K_bulk = (C11 + 2 C12) / 3: 2.5e-14 / 1.0e-11</title></path>
 <path d="M 283.0 612.5 Q 422.3 508.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>phase_stability → analytic
-[dfpt_tensors_elasticity_and_distributions] phase_stability_birch_murnaghan_and_pdv_hull vs 3rd-order Birch-Murnaghan EOS &amp; exact P*DeltaV Legendre enthalpy hull: 6.9e-15 / 1.0e-08</title></path>
+[dfpt_tensors_elasticity_and_distributions] phase_stability_birch_murnaghan_and_pdv_hull vs 3rd-order Birch-Murnaghan EOS &amp; exact P*DeltaV Legendre enthalpy hull: 7.1e-15 / 1.0e-08</title></path>
 <path d="M 274.5 598.6 Q 419.8 503.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>cluster_expansion → analytic
 [dfpt_tensors_elasticity_and_distributions] cluster_expansion_sanchez_holdout_and_detailed_balance vs Sanchez-Ducastelle-Gratias (1984) orthonormality, held-out ECI recovery &amp; Markov detailed balance: 6.9e-11 / 1.0e-07</title></path>
 <path d="M 274.5 598.6 Q 433.0 526.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>cluster_expansion → inline
@@ -356,24 +356,28 @@
 [dfpt_tensors_elasticity_and_distributions] melt_growth_rk_chemical_potential_vs_finite_difference vs Subregular Redlich-Kister partial molar chemical potential mu_m = d(N*G)/dn_m: 3.8e-10 / 1.0e-08
 [dfpt_tensors_elasticity_and_distributions] melt_growth_schroeder_van_laar_seltz_and_evaporation vs Schroeder-van Laar liquidus, Seltz ideal solid-solution lens &amp; evaporative mass balance: 2.5e-11 / 1.0e-05
 [dfpt_tensors_elasticity_and_distributions] melt_growth_rk4_scheil_power_law_and_strong_attraction vs Adaptive RK4 Scheil power law &amp; strong-attraction (omega=-0.80 eV) sublattice equilibrium: 9.0e-05 / 5.0e-04
-[dfpt_tensors_elasticity_and_distributions] melt_growth_asymmetric_markov_stationary_and_renewal_domain vs Asymmetric 3-block transfer-matrix stationary distribution &amp; Renewal-Reward domain length: 1.8e-15 / 1.0e-11</title></path>
+[dfpt_tensors_elasticity_and_distributions] melt_growth_asymmetric_markov_stationary_and_renewal_domain vs Asymmetric 3-block transfer-matrix stationary distribution &amp; Renewal-Reward domain length: 5.9e-15 / 1.0e-11</title></path>
 <path d="M 260.6 569.3 Q 415.6 495.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.8" opacity="0.75"><title>vapor_growth → analytic
-[dfpt_tensors_elasticity_and_distributions] vapor_growth_rand_gibbs_helmholtz_and_mass_action vs Isobaric dG/dn_i, isochoric dF/dn_i, exact K_p(T) mass action &amp; NIST-JANAF Cl2 parity: 6.7e-10 / 1.0e-08
+[dfpt_tensors_elasticity_and_distributions] vapor_growth_rand_gibbs_helmholtz_and_mass_action vs Isobaric dG/dn_i, isochoric dF/dn_i, exact K_p(T) mass action &amp; 1e-9 mol scale invariance: 6.7e-10 / 1.0e-08
 [dfpt_tensors_elasticity_and_distributions] vapor_growth_dissociative_sublimation_and_cvt_stefan vs Congruent dissociative sublimation AB(s) &lt;-&gt; A(g) + 0.5 B2(g) &amp; Stefan (1873) stagnant-film CVT flux: 1.5e-10 / 1.0e-07
-[dfpt_tensors_elasticity_and_distributions] vapor_growth_cvd_grove_and_rayleigh_pvt_depletion vs Grove (1967) CVD series resistance / plug-flow depletion &amp; non-dilute Rayleigh distillation integral: 1.3e-10 / 5.0e-04
-[dfpt_tensors_elasticity_and_distributions] vapor_growth_bcf_terrace_pde_and_matthews_blakeslee vs Burton-Cabrera-Frank (1951) terrace capture law &amp; Matthews-Blakeslee (1974) critical thickness force balance: 1.5e-16 / 1.0e-10</title></path>
+[dfpt_tensors_elasticity_and_distributions] vapor_growth_cvd_grove_movpe_and_rayleigh_pvt vs Independent Grove CVD flux, multiphase GaAs MOVPE depletion &amp; non-zero-start Rayleigh PVT: 1.1e-10 / 5.0e-04
+[dfpt_tensors_elasticity_and_distributions] vapor_growth_bcf_bvp_and_matthews_blakeslee vs Burton, Cabrera &amp; Frank, Philos. Trans. R. Soc. A 243, 299 (1951) 1D FD BVP &amp; Matthews &amp; Blakeslee, J. Cryst. Growth 27, 118 (1974): 1.6e-07 / 1.0e-04</title></path>
+<path d="M 260.6 569.3 Q 402.4 517.8 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>vapor_growth → literature
+[dfpt_tensors_elasticity_and_distributions] vapor_growth_fuller_h2_n2_diffusivity_literature vs Fuller, Schettler &amp; Giddings, Ind. Eng. Chem. 58, 18 (1966): H2-N2 binary diffusivity at 298.2 K: 7.5e-04 / 0.02</title></path>
 <path d="M 255.2 554.0 Q 413.9 490.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>solid_state_synthesis → analytic
-[dfpt_tensors_elasticity_and_distributions] solid_state_synthesis_interfacial_hull_and_carter_diffusion vs Interfacial tie-line convex hull &amp; Carter (1961) -&gt; Ginstling-Brounshtein (1950) spherical diffusion limit: 9.1e-14 / 1.0e-08</title></path>
+[dfpt_tensors_elasticity_and_distributions] solid_state_synthesis_interfacial_hull_and_carter_ode vs Interfacial tie-line hull, uphill trap guard &amp; Carter, J. Chem. Phys. 34, 2010 (1961) shell diffusion ODE: 9.1e-14 / 1.0e-06</title></path>
+<path d="M 250.8 538.3 Q 399.4 508.5 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>post_growth_annealing → literature
+[dfpt_tensors_elasticity_and_distributions] post_growth_annealing_ninio_getter_literature vs O&#x27;Neill &amp; Pownceby, Contrib. Mineral. Petrol. 114, 296 (1993): Ni/NiO log10(pO2) at 1000 K: 3.1e-03 / 0.15</title></path>
 <path d="M 250.8 538.3 Q 412.6 485.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>post_growth_annealing → analytic
-[dfpt_tensors_elasticity_and_distributions] post_growth_annealing_brouwer_slopes_and_fick_fourier vs Kröger-Vink -1/6 Brouwer power law, Darken factor = 3 &amp; Carslaw-Jaeger slab/sphere Fickian series: 1.7e-04 / 2.0e-03</title></path>
+[dfpt_tensors_elasticity_and_distributions] post_growth_annealing_brouwer_slopes_and_fick_trbdf2 vs Kröger-Vink -1/6 &amp; +1/4 Brouwer slopes, Darken=3, Carslaw-Jaeger slab/sphere &amp; TR-BDF2 switch: 4.9e-05 / 3.0e-03</title></path>
 <path d="M 247.5 522.4 Q 411.6 480.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>container_compatibility → analytic
-[dfpt_tensors_elasticity_and_distributions] container_compatibility_lame_equilibrium_and_barlow_limit vs Thick-wall Lamé Cauchy radial equilibrium &amp; Barlow thin-wall hoop-stress limit: 3.9e-10 / 1.0e-08</title></path>
+[dfpt_tensors_elasticity_and_distributions] container_compatibility_lame_barlow_and_pt_oxidation vs Lamé Cauchy radial equilibrium, O((t/r)^2) Barlow expansion &amp; Alcock &amp; Hooper, Proc. R. Soc. A 254, 551 (1960): 5.3e-11 / 1.0e-08</title></path>
 <path d="M 245.2 506.3 Q 411.0 476.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>powder_xrd → analytic
-[dfpt_tensors_elasticity_and_distributions] powder_xrd_supercell_invariance_unmixing_and_hendricks_teller vs Supercell-invariant |F|^2/V^2 PXRD profile &amp; exact O(N^2) Hendricks-Teller 1D Markov stacking sum: 3.5e-16 / 1.0e-08</title></path>
+[dfpt_tensors_elasticity_and_distributions] powder_xrd_rocksalt_unmixing_cromer_mann_and_hendricks_teller vs Rocksalt MgO/diamond Si strained wt% unmixing, Cromer &amp; Mann, Acta Cryst. A 24, 321 (1968), Cromer &amp; Liberman, J. Chem. Phys. 53, 1891 (1970) &amp; Hendricks &amp; Teller, J. Chem. Phys. 10, 147 (1942): 9.2e-04 / 5.0e-03</title></path>
 <path d="M 244.1 490.1 Q 410.6 471.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>pourbaix_leaching → analytic
-[dfpt_tensors_elasticity_and_distributions] pourbaix_leaching_nernst_carbonate_pka_and_selective_wash vs Nernst carbonate pKa1/pKa2 equilibrium &amp; O2/H2O electrochemical stability window: 0 / 1.0e-08</title></path>
+[dfpt_tensors_elasticity_and_distributions] pourbaix_leaching_nernst_pka_and_selective_wash vs Persson et al., Phys. Rev. B 85, 235438 (2012) Pourbaix hull, carbonate pKa, missing-ion &amp; SnO2 guards: 2.9e-07 / 1.0e-04</title></path>
 <path d="M 244.1 473.9 Q 410.6 466.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>ttt_kinetics → analytic
-[dfpt_tensors_elasticity_and_distributions] ttt_kinetics_cnt_wetting_jmak_and_scheil_critical_quench vs Spherical-cap wetting factor f(theta), JMAK Avrami law &amp; Cahn-Scheil critical cooling integral S(R_c)=1: 1.3e-15 / 1.0e-06</title></path>
+[dfpt_tensors_elasticity_and_distributions] ttt_kinetics_cnt_avrami_and_cahn_scheil_integral vs Avrami, J. Chem. Phys. 7, 1103 (1939) JMAK law &amp; Cahn, Acta Metall. 4, 572 (1956) independent Simpson CCT integral: 6.5e-12 / 1.0e-04</title></path>
 <path d="M 302.6 638.4 Q 428.2 515.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>distribution_average → analytic
 [dfpt_tensors_elasticity_and_distributions] distribution_average_vs_closed_form_gaussian_sphere vs closed-form Gaussian x uniform x sphere integral: 4.9e-13 / 3.0e-05</title></path>
 <path d="M 351.5 681.0 Q 442.8 528.5 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>cef_superposition → analytic
@@ -477,9 +481,9 @@
 <g class="vm-node"><title>phase_stability: 1 strong, 0 weak checks; reference for 0</title><circle cx="283.0" cy="612.5" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="266.3" y="623.5" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(326.7 266.3 623.5)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">phase_stability</text></g>
 <g class="vm-node"><title>cluster_expansion: 2 strong, 0 weak checks; reference for 0</title><circle cx="274.5" cy="598.6" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="257.1" y="608.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(330.7 257.1 608.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">cluster_expansion</text></g>
 <g class="vm-node"><title>melt_growth: 4 strong, 0 weak checks; reference for 0</title><circle cx="267.1" cy="584.2" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="249.0" y="592.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(334.6 249.0 592.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">melt_growth</text></g>
-<g class="vm-node"><title>vapor_growth: 4 strong, 0 weak checks; reference for 0</title><circle cx="260.6" cy="569.3" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="242.0" y="576.6" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(338.5 242.0 576.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vapor_growth</text></g>
+<g class="vm-node"><title>vapor_growth: 5 strong, 0 weak checks; reference for 0</title><circle cx="260.6" cy="569.3" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="242.0" y="576.6" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(338.5 242.0 576.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vapor_growth</text></g>
 <g class="vm-node"><title>solid_state_synthesis: 1 strong, 0 weak checks; reference for 0</title><circle cx="255.2" cy="554.0" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="236.1" y="560.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(342.4 236.1 560.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">solid_state_synthesis</text></g>
-<g class="vm-node"><title>post_growth_annealing: 1 strong, 0 weak checks; reference for 0</title><circle cx="250.8" cy="538.3" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="231.3" y="543.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(346.3 231.3 543.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">post_growth_annealing</text></g>
+<g class="vm-node"><title>post_growth_annealing: 2 strong, 0 weak checks; reference for 0</title><circle cx="250.8" cy="538.3" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="231.3" y="543.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(346.3 231.3 543.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">post_growth_annealing</text></g>
 <g class="vm-node"><title>container_compatibility: 1 strong, 0 weak checks; reference for 0</title><circle cx="247.5" cy="522.4" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="227.8" y="525.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(350.2 227.8 525.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">container_compatibility</text></g>
 <g class="vm-node"><title>powder_xrd: 1 strong, 0 weak checks; reference for 0</title><circle cx="245.2" cy="506.3" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="225.4" y="508.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(354.1 225.4 508.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">powder_xrd</text></g>
 <g class="vm-node"><title>pourbaix_leaching: 1 strong, 0 weak checks; reference for 0</title><circle cx="244.1" cy="490.1" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="224.2" y="490.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(358.0 224.2 490.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">pourbaix_leaching</text></g>
@@ -504,7 +508,7 @@
 <g class="vm-node"><title>versor: 1 strong, 0 weak checks; reference for 0</title><circle cx="441.6" cy="247.5" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="438.2" y="227.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(440.2 438.2 227.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">versor</text></g>
 <g class="vm-node"><title>frame_benchmark: 1 strong, 0 weak checks; reference for 0</title><circle cx="457.7" cy="245.2" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="455.6" y="225.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(444.1 455.6 225.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frame_benchmark</text></g>
 <text x="975" y="52" font-size="20" font-weight="700" fill="#0f172a">Verification map of Equipoise</text>
-<text x="975" y="76" font-size="12.5" fill="#475569">192 checks in 29 suites · 85 of 85</text>
+<text x="975" y="76" font-size="12.5" fill="#475569">194 checks in 29 suites · 85 of 85</text>
 <text x="975" y="93" font-size="12.5" fill="#475569">modules checked by a strong check</text>
 <text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">Reference</text>
 <line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
@@ -514,7 +518,7 @@
 <line x1="975" y1="188" x2="1009" y2="188" stroke="#2563eb" stroke-width="3"/>
 <text x="1017" y="192" font-size="12.5" fill="#1e293b">independent, other method (14)</text>
 <line x1="975" y1="208" x2="1009" y2="208" stroke="#9333ea" stroke-width="3"/>
-<text x="1017" y="212" font-size="12.5" fill="#1e293b">literature value (18)</text>
+<text x="1017" y="212" font-size="12.5" fill="#1e293b">literature value (20)</text>
 <line x1="975" y1="228" x2="1009" y2="228" stroke="#94a3b8" stroke-width="3" stroke-dasharray="5 4"/>
 <text x="1017" y="232" font-size="12.5" fill="#1e293b">self-consistency (weak) (13)</text>
 <line x1="975" y1="248" x2="1009" y2="248" stroke="#ca8a04" stroke-width="3" stroke-dasharray="5 4"/>
@@ -543,5 +547,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-dirty · 2026-12-23T13:01:28Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-3-g4374c79 · 2026-12-24T09:36:08Z</text>
 </svg>
