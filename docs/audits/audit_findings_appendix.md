@@ -2034,3 +2034,744 @@ Scripts are in .
 6. Stale docs: docs/cross_verification_matrix.md (dfpt row) still lists Gibbs-Duhem and 1D Ising Markov checks, removed by this commit. docs/physics_validation.md line 195 still says 172 checks (older leftover).
 
 7. By reading only, not run: the C++ guards for mixing, tol and divergence are not reached by the new test even with use_cpp=True, because the Python guard raises before dispatch.
+
+## D. cluster_expansion (Python and C++)
+
+### SF-1: LOOCV reads almost zero for saturated or high-leverage fits, because 1-H_ii is clamped at 1e-6
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cluster_expansion.py:1589 (_solve_ridge_with_analytic_loocv); consumed at :1779-1804 and in the certificate
+- Claim: Clamping 1-H_ii at 1e-6 makes the reported LOOCV too small whenever leverage reaches 1. This covers saturated OLS, a structure that alone carries a species, and ridge with fewer structures than independent orbits at alpha <= about 1e-7. With alpha='auto' in that last regime I found underestimates of typically 2-3x and up to about 10x, not 'up to 2x'. LOOCV and the chosen alpha then also change with element reference shifts. For alpha >= 1e-5 the formula is exact. The fitted model itself is not made worse by the resulting alpha choice; the wrong item is the reported quality number.
+- Evidence: Own refits by stacked least squares, with my own chemical subspace. v1b.py: ternary fcc, 19 orbits, random 40-member subsets, alpha='auto', package/explicit LOOCV ratio:
+'n_train 12: min 0.136 median 0.3220 ... fraction <0.9: 1.00; shift changes LOOCV >1% in 1.00, max 6.339'
+'n_train 14: min 0.103 median 0.4852; fraction <0.9: 0.85'
+'n_train 16: median 0.6025; fraction <0.9: 0.68'.
+v1b.py: 'saturated OLS n_train=n_orb 5 LOOCV 2.32e-06 ... holdout 11.87 dof 0'.
+v1_loocv.py: single-Mg set 'pkg LOOCV 2.219 refits(min-norm) 60.311 [Mg one -301, rest 2.265]'.
+Control: for alpha >= 1e-5, and for weighted fits (5.2218 vs 5.2218), package and refits agree.
+v1c.py: true test RMSE at the package-chosen alpha versus the alpha exact LOOCV would choose: n=12 29.5 vs 30.1 meV, n=15 25.1 vs 27.3, n=18 19.0 vs 19.6.
+- Impact: High for the certificate, low for the ECIs. Fewer structures than orbits with auto ridge is the default use case, and there the headline LOOCV is usually wrong. residual_dof=0 is still reported. For the lone-species case the honest answer is 'undefined'.
+
+### SF-2: Orbit labels are not unique, so ECIs assigned by label go silently to only one of several inequivalent orbits
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:660, :706-709 (labels); :1293 (from_orbit_eci); :1439-1453 (from_sublattice_defect_energies); :1265 (to_dict)
+- Claim: As stated. A string label can stand for several inequivalent orbits. from_orbit_eci and from_sublattice_defect_energies assign the value to the last one and leave the others at zero without a message. Integer orbit indices, positional arrays and fitting are not affected. The tuple selector raises correctly.
+- Evidence: v2_labels_def_strain.py, SrTiO3 with O/Va: orbits 3 (m=6) and 4 (m=3) both print 'pair:3.905A:O1[phi1]-O1[phi1]'. With that label set to 0.4 eV, in a 4x4x4 cell:
+'pair through Ti (z): 0.4000', 'pair not through Ti (x): 8.0e-15'.
+Tuple key: 'matched 2 pair orbits (expected 1): [3, 4]'.
+to_dict to from_orbit_eci round trip: '[0.0, 0.1, 0.2, 0.3, 0.4] -> [0. 0.1 0.2 0. 0.4]'.
+Unique labels: fcc triplets to 5.8 A '12 orbits, 4 unique'; bcc triplets to 4.1 A '4, 2'; fcc pairs to 8.6 A '10, 9'; bcc pairs '11, 10'.
+- Impact: High for anyone keying by label, which is a documented input, or rebuilding a model from to_dict output. Triplet tables are hit almost always. Pairs are hit in perovskites at the second O-O shell and in fcc/bcc at larger cutoffs.
+
+### SF-3: With coordinate noise of 1e-4 to 1e-3 A, the discovered operations are not a group and orbits overlap
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:225-325 (_discover_decorated_space_group), :570-600 (_orbit_group)
+- Claim: As stated, but the window is narrow. It needs site noise of about 1e-4 to 1e-3 A per component, comparable to symprec_angstrom=1e-3. Below it the full group is found. Above it the result was a valid but smaller group in all perovskite and rocksalt draws. Inside the window clusters are counted in two orbits, multiplicities are wrong, and directly assigned interactions are double-counted, with no warning.
+- Evidence: Own closure and overlap audit (v3_noise.py, 25 random noise draws per level):
+perovskite: noise 1e-4 A '0/25'; 2e-4 A 'not a group 20/25; duplicated clusters across orbits 9/25', e.g. 16 ops with multiplicities [1,3,9,7,5,5,3] against ideal [1,3,12,6,3]; 3e-4 A '22/25; 17/25'; 1e-3 A and above '0/25'.
+hcp: 3e-4 A '9/25; 8/25'. Rocksalt conventional cell: 2e-4 A '25/25; 14/25'.
+Defect model on one noisy perovskite (14 ops): 'single costs (input 2.0) [1.98333, 1.98333, 2.03333]', 'NN pair interaction histogram (input 0.1) {0.3: 4, 0.1: 8, 0.2: 12}'.
+Ideal cells: closed groups, no overlap.
+- Impact: Moderate. It needs a primitive cell from an unsymmetrised relaxation. For fits it adds collinear, spurious orbits; for direct ECI or defect models the energies are wrong by a multiple of the pair interaction. Symmetrised or CIF-generated cells are fine.
+
+### SF-4: LASSO coordinate descent stops after 1500 sweeps without converging and says nothing
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:1595-1649 (max_iter=1500, no convergence flag), called at :1814-1848
+- Claim: The loop stops after 1500 sweeps and reports nothing, as stated. The finding understates one point: alpha='auto' is not safe. In dilute sets the auto choice falls at 1e-6 to 5e-6. In 3 of 6 random dilute problems the unconverged result had a holdout error 4 to 12 times that of the converged LASSO, with ECI errors of 70-160 meV.
+- Evidence: Own covariance descent finished by an exact active-set solve, KKT/alpha about 1e-11. v4_lasso.py, ternary fcc, 19 orbits, rank 19, 34 structures, solute 0.05-0.4, 2 meV noise:
+'alpha 1e-06: KKT/alpha pkg 2.12e+01 conv 1.5e-10 (sweeps 5600); max|dECI| 166.020 meV; holdout pkg 26.37 conv 3.17'
+'alpha auto (4.6e-06): KKT/alpha pkg 5.19e+00; max|dECI| 112.562 meV; holdout pkg 17.51 conv 2.01'.
+v4b.py, auto alpha, five more seeds: holdout pkg/converged 4.16/3.27, 32.87/2.75, 3.07/2.88, 35.24/8.81, 2.12/2.09.
+With warnings set to 'error' nothing was raised. For solute 0.05-0.6 or wider, the ECI error was below 0.1 meV.
+- Impact: Moderate to high for LASSO on dilute multicomponent alloy sets, including default settings. Wide composition ranges converge. A holdout set would reveal it; the CV value (about 7 meV against a 33 meV holdout) does not.
+
+### SF-5: unidentified_orbit_indices misses most undetermined orbits, and condition_number stays finite when the fit is underdetermined
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cluster_expansion.py:1743-1754
+- Claim: As stated. The 0.95 threshold leaves unflagged any orbit whose squared null-space share is below 5 %, although its ECI is not determined by the data. condition_number is finite when n_train < n_orbits and the training rows are independent; it is inf only when rank < min(n_train, n_orbits). The code comment gives a different threshold (0.5). When only a few structures are missing, most orbits can go unflagged; when many are missing, nearly all are flagged.
+- Evidence: v5_ident.py, quaternary fcc, 22 orbits, noise-free planted ECIs, own SVD null space:
+'n_train 21: rank 19 cond inf dof 2 flagged 13 truly undetermined 22 unflagged 9; worst unflagged orbit 1 singlet:A[phi1] fit 132.84 true 100.00 meV'
+'n_train 18: rank 18 cond 139.7 dof 0 flagged 15 truly undetermined 22 unflagged 7; worst unflagged orbit 3 singlet:A[phi3] fit 69.17 true 30.00 meV'
+'n_train 11: rank 11 cond 11.9 dof 0 flagged 22'.
+- Impact: Moderate. The list looks like a complete answer to 'which ECIs can I trust', and it is not. Rank, num_orbits and residual_dof are correct and show the deficiency to a careful reader.
+
+### SF-6: Sharing one sublattice label between inequivalent sites gives wrong isolated-defect energies
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:1471-1501 (pair_shift_per_site averaged per label in from_sublattice_defect_energies)
+- Claim: As stated. When one user-supplied label covers symmetry-inequivalent sites with different pair coordination, the averaged background makes every isolated-defect energy wrong, contrary to the docstring ('costs exactly E_f'). With automatic labels, or distinct labels per Wyckoff orbit, the result is exact.
+- Evidence: v2_labels_def_strain.py, own layered tetragonal cell (a=3.9, c=13, in-plane O1/O2, apical O3/O4), V=0.4 eV on both pair orbits, 4x4x1 cell:
+"labels {'O': 'O'} ... isolated vacancy cost (input 2.0): {'O1': 1.6, 'O2': 1.6, 'O3': 2.4, 'O4': 2.4}"
+"labels None sublattices ('O1', 'O3') ... {'O1': 2.0, 'O2': 2.0, 'O3': 2.0, 'O4': 2.0}".
+Code: pair_shift_per_site is divided by the number of sites with the label and then used for every singlet orbit with that label.
+- Impact: Moderate. It needs explicit element-level labels together with nonzero pair interactions. The error scales with the difference in total pair interaction per site and can invert the site preference (0.8 eV here).
+
+### SF-7: For LASSO the chemical-potential subspace is penalised, contrary to the 'strictly unpenalized' statement
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/cluster_expansion.py:1652-1669 (_fit_lasso_with_chem_proj); docstring at :1688-1691
+- Claim: As stated. Only y is residualised against composition; the design matrix is not, so later changes along the composition directions are penalised. The fit_cluster_expansion docstring says the subspace is 'left strictly unpenalized', which is true for ridge and not for LASSO. Invariance to element reference shifts does hold. The helper's own docstring describes the code correctly.
+- Evidence: v4_lasso.py, own joint minimiser (composition columns projected out of both X and y), dilute set:
+'alpha 1e-04: holdout pkg 29.28 joint 16.68; train pkg 8.80 joint 7.11; chem-gradient pkg 9.05e-05 joint 1.5e-15'. The package itself is converged on its own objective here (max|dECI| 0.000).
+Wide composition set, alpha 1e-4: 'holdout pkg 14.60 joint 14.12; chem-gradient pkg 1.12e-04'.
+At alpha <= 1e-5 the converged two-step and joint holdouts are similar: 3.17/3.12, 2.01/2.62, 2.90/2.14 meV.
+- Impact: Low to moderate. It is a different, more strongly shrunk estimator than documented. It is visible for alpha >= 1e-4 on asymmetric compositions and small at auto-chosen alpha.
+
+### SF-8: Lattice-strain check depends on the supercell basis and rejects modestly strained structures in skewed cells
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:916-922 (build_supercell_mapping), :796-803 (encode_structure)
+- Claim: Only encode_structure (:796-803) depends on the supercell basis: it measures A' A_ref^-1 - I. The check at :916-922 is taken in the primitive-lattice basis, so it does not depend on the supercell vectors. That measure still differs from the Cartesian strain by a factor of 0.46 to 1.22 for fcc and bcc. The encode check also over-rejects well-reduced but elongated cells, because the measure grows with aspect ratio.
+- Evidence: v8_strain.py, 3 % tetragonal strain, P=[[1,0,0],[3,1,0],[0,0,4]]: 'mapping-measure 0.023 encode-measure 0.360 | mapping ok | encode: Structure lattice strain 0.3600 exceeds'. The check in build_supercell_mapping gives 0.023 for every P; only encode_structure varies.
+v8c.py, 120 random fcc enumeration supercells of 2-8 atoms through compute_correlation_vector:
+"fcc tetragonal 3% HNF {'ok': 42, 'Structure lattice strain': 78}"
+"fcc tetragonal 3% reduced {'ok': 70, 'Structure lattice strain': 50}"
+"bcc tetragonal 3% HNF {'ok': 111, ...: 9}"; "isotropic 5% ... {'ok': 120}".
+No silently wrong correlation vector in 1920 cases.
+- Impact: Higher than reported: moderate. At 3 % tetragonal strain, 65 % of Hermite-form and 42 % of reduced fcc enumeration cells are rejected, and such cells are the standard CE training set. It always fails with a ValueError, and raising lattice_strain_tol gets past the strain check.
+
+### SF-9: Certificate and docstring details that do not match the code: LASSO 'LOOCV', LASSO objective, correlation range
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/cluster_expansion.py:1815-1831 and :1181 (loocv field); :1606 and :1609 (objective); :1093 (range)
+- Claim: As stated: (a) for LASSO with n_train > 8 the loocv field holds an 8-fold CV error; (b) sample weights are normalised by their sum, unlike the documented 1/(2N) objective; (c) correlations are bounded by 1 only for binary sublattices. The module header does mention 'K-fold / LOO' for LASSO, but the certificate field does not say which was used.
+- Evidence: v9.py:
+(a) 'alpha 1e-05 certificate 5.569385270866597 own 8-fold 5.569385270866587 own LOO 5.252153275605946'; at 1e-4 '6.8936 / 6.8936 / 6.5920'.
+(b) 'weight 10 KKT resid documented 1/(2N) form /alpha 27.65866685416021 normalised by sum w form 2.0852870211834906e-09'.
+(c) ternary fcc, pure species: 'pure species 1 [1. 0. -1.4142 0. 0. 2.]', so values exceed 1.
+- Impact: Low. The CV and LOO values differed by about 5 % here. The weight and range statements matter only when transferring alpha between codes or when bounding ternary correlations.
+
+### MC-1: Warren-Cowley SRO in the MC result is one final snapshot, not a thermal average
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2986 (C++ wrapper) and :3360 (Python body); docstrings :36-41 and :2223
+- Claim: Both backends report the Warren-Cowley parameters of the last configuration only, with no thermal average, no error bar and no label. The value is an unbiased single sample. Its scatter does not shrink with run length, only with cell size.
+- Evidence: v1_sro.py. Own canonical enumeration of C(16,8) states on a 4x4 torus (J=+0.02 eV, 900 K): "own exact alpha1 = -0.4059".
+MC, 40 seeds each:
+"400 alpha mean -0.375 std 0.276 min -1.000 max 0.000; via mean E: mean -0.4049 std 0.0283; equals final snapshot 40/40"
+"40000 alpha mean -0.356 std 0.218 min -1.000 max 0.000; via mean E: mean -0.4057 std 0.0026; equals final snapshot 40/40"
+Python backend: reported Au-Cu -0.625, final configuration -0.625, mean-energy route -0.400.
+"16x16: snapshot mean/std -0.2969 0.0471 mean-E route -0.2911 0.0036".
+Code at :2986 and :3360 passes only the final occupancy. The docstrings say "Thermodynamic averages" and "alpha_n(T)".
+- Impact: High for small cells (scatter 0.2-0.3 on a true -0.41). Moderate for a few hundred sites (0.047 on -0.29). Workaround: average compute_warren_cowley_sro over many final structures or seeds.
+
+### MC-2: chemical_potentials_eV is silently ignored for a precompiled Hamiltonian and for unmatched species keys
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:3059-3060 (run_configurational_mc), :3424-3425 (exact_configurational_thermodynamics), :2015-2018 (key lookup)
+- Claim: As stated. mu works when passed to compile_supercell_hamiltonian or together with a ClusterExpansionModel. It is dropped silently when passed to run_configurational_mc or exact_configurational_thermodynamics with a compiled Hamiltonian, in both backends, and for any key that does not exactly match an allowed species.
+- Evidence: v2_mu.py, zero-ECI binary at 800 K, analytic c=1/(1+exp(-mu/kT)), Python warnings turned into errors:
+"mu -0.2 analytic 0.0521 model 0.0528 ham 0.4974 ham py 0.5061 exact(ham) 0.5 exact(model) 0.0521 ham compiled w/ mu 0.0528"
+"mu 0.2 analytic 0.9479 model 0.9472 ham 0.4974 ham py 0.5061 exact(ham) 0.5 exact(model) 0.9479 ham compiled w/ mu 0.9472"
+With an uncompiled model and mu=+0.2, the keys 'Au3+', 'au', 'AU', ' Au' and 'Xx' all give 0.4974. species_counts accepts 'Cu2+'/'Au3+' in the same package. Nothing in either docstring says mu is ignored for a compiled Hamiltonian. The tests only use the working route (mu passed to compile_supercell_hamiltonian).
+- Impact: High. A mu sweep over one compiled Hamiltonian gives the mu=0 composition at every point, and the exact reference agrees with the wrong answer.
+
+### MC-3: Feasible species_counts are rejected as "Infeasible" for partially overlapping sublattice domains
+
+- Status: **confirmed**, crash
+- Location: src/equipoise/cluster_expansion.py:2351-2374 (build_random_supercell_configuration), called from run_configurational_mc
+- Claim: Greedy placement without look-ahead raises "Infeasible species_counts" for feasible compositions when two sublattices overlap only partly, so each has a species the other lacks. Identical and nested domains are fine. The comment about preferring the most constrained species is not implemented.
+- Evidence: v3_fill.py, 200 seeds. Feasibility was checked by my own split search:
+"Li(Li,Ni)/TM(Ni,Mn) 4 {'Li': 60, 'Ni': 36, 'Mn': 32} feasible split on A: {'Li': 60, 'Ni': 4, 'Mn': 0} failures 200/200 Infeasible species_counts ..."
+"Li,Va/O,Va 4 {'Li': 60, 'O': 62, 'Va': 6} ... failures 145/200"
+"Li,Va/O,Va 2 {'Li': 7, 'O': 7, 'Va': 2} ... failures 100/200"
+"run_configurational_mc failures 20 /20"
+No failures (0/200) for identical domains or nested ones such as (La,Pr,Ba)/(La,Ba). sublattice_species_counts works as a workaround. The docstring does say "greedy", but the error text says "Infeasible".
+- Impact: Moderate to high. Layered-oxide antisite and Li/O vacancy cells fail for most or all seeds. The error is loud, and sublattice_species_counts or an explicit initial occupancy avoids it.
+
+### MC-4: energy_tau_int_sweeps is in units of samples, not sweeps
+
+- Status: **confirmed**, wrong_result
+- Location: cpp/cluster_expansion_eigen.hpp:763 (ce_madras_sokal_tau_int on the thinned series); src/equipoise/cluster_expansion.py:2999
+- Claim: The C++ field energy_tau_int_sweeps is in units of recorded samples. It is too small by sample_interval_sweeps, a factor 2 at defaults. A zero-variance series returns 0.5 instead of undefined.
+- Evidence: v4_tau.py, 16x16 Ising at 1.03 Tc. The reference needs no autocorrelation code: tau = Var(run mean)*N/(2 var) over 160 seeds: "tau from spread of run means (sweeps): 23.6 +- 2.7".
+"interval 1 reported tau 21.68 +- 1.21 x interval 21.7"
+"interval 2 reported tau 10.88 +- 0.58 x interval 21.8"
+"interval 10 reported tau 2.34 +- 0.10 x interval 23.4"
+"frozen seed 1 E/J -1.7500000000000142 tau 0.5 SEM 0.0"
+Python backend: None. The field of the same name in classical_mc.py is computed on a series recorded every sweep, so it is in sweeps there. This confirms a unit slip rather than a convention.
+- Impact: Moderate. It is a diagnostic only: nothing in the package uses it and the reported SEMs are unaffected. A user planning run length from it is misled by the interval factor.
+
+### MC-5: Reported standard errors are far too small for slow order parameters, with no convergence flag; C_V has no error bar
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:3329-3357; cpp/cluster_expansion_eigen.hpp:708-730 and 755-778
+- Claim: Default-length runs can report occupancy SEMs far below the true scatter, and nothing warns of it. This happens for symmetry-related domain states and for runs trapped well below T_c. For the B2 alloy at T >= 0.95 T_c with tempering the errors were honest within about 16%. C_V has no error bar and is 4-5% low near T_c at defaults. The sister module classical_mc.py does warn when the run is shorter than 20 tau.
+- Evidence: v11_ising.py, 16x16 Ising, defaults, 200 seeds, own Kaufman reference (checked against 4x4 brute force): "T/Tc 1.00 ... C ex 1.4987 mc 1.4436 z -3.58 | E spread/rmsSEM 1.35 | occ spread/rmsSEM 3.61 frac>3sig 0.49"; "T/Tc 1.03 ... C ex 1.5430 mc 1.4718 z -4.99".
+v5_sem.py, B2 alloy, 432 atoms, 80 seeds, defaults: "T/Tc 0.60 occ long 0.983 mean 0.931 spread 0.1656 medSEM 0.0017 spread/rmsSEM 3.27 frac>3sig 0.12 min 0.017". Without tempering: "mean 0.718 spread 0.4331 medSEM 0.0017 ... frac>3sig 0.33".
+At T/Tc 0.95-1.60 with tempering the ratio is 0.94-1.16.
+Long runs (v14_ising2.py): E ratio 0.88-0.97, occupancy 1.12-1.19.
+- Impact: Realistic below the ordering temperature: one default run can report 0.02 or 0.98 with +-0.002. Partly a general limit of MC, but a tau-based or start-dependence warning is missing.
+
+### MC-6: audit_canonical_swap_detailed_balance cannot detect a broken sampler or a non-ergodic chain
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cluster_expansion.py:3593-3706; used at cross_check.py:4712-4721 and 5199 (declared "analytic") and tests/test_cluster_expansion.py:236
+- Claim: The audit rebuilds its own proposal and Metropolis matrix from total energies, so its residual is about zero by construction. It cannot see a wrong delta-energy kernel, a missing channel or a reducible chain. The z-tests of MC against enumeration in the same suite are genuine.
+- Evidence: v6_audit.py. Own exact c_A(S0) = 0.9887. The kernel was replaced and the audit rerun; the list is [row, detailed balance, stationarity]:
+"ok ['0.0e+00', '1.7e-21', '1.1e-16'] sampled 0.9903"
+"zero ['0.0e+00', '1.7e-21', '1.1e-16'] sampled 0.4933"
+"flip sign [same] sampled 0.0107"
+"factor 2 [same] sampled 1.0000"
+I also cut _canonical_swap_channels to one of three channels in a ternary cell: "db 0.0e+00 stat 0.0e+00 classes [3, 3, 3, 3]". The audit passes although the chain is split into four classes.
+cross_check.py folds this residual into a check declared "analytic" (:5199), whose reference text names "Markov detailed balance".
+- Impact: No wrong physics: my runs show the kernels are right. The stated detailed-balance guarantee gives no protection against regressions and breaks the repo rule that a property enforced by construction is not a test.
+
+### MC-7: Canonical swaps are non-ergodic when sublattice domains form a cycle (AB, BC, CA)
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2378-2428 (_canonical_swap_channels); consumers :3231-3269 and cpp/cluster_expansion_eigen.hpp:370-405
+- Claim: As stated. With pair swaps only, cyclic partial overlap of three or more sublattice domains makes the canonical chain reducible. The composition of each sublattice stays at its random start value, with SEM 0 and no warning.
+- Evidence: v6_audit.py, connected classes of the module's own transition matrix: "[('Li','Va'),('Li','Mn'),('Mn','Va')] states 10 classes [8, 1, 1]"; "[('A','B','C'),('C','D'),('A','D')] states 8 classes [4, 4]". Ergodic (one class): (Li,Va)/(O,Va), (La,Pr,Ba)/(La,Ba), (Li,Ni)/(Ni,Mn).
+v7_misc.py, (4,4,4) cell, own combinatorial sum: "exact c_Li(S0) T 900.0 0.3725", "T 5000.0 0.4766".
+MC: seed 0 gives 0.5312, seed 3 gives 0.4844, seed 5 gives 0.4219. Each is the same at 900 K and 5000 K, with SEM 0.0 and acceptance about 0.25. Seeds 1, 2 and 4 stop with the MC-3 error.
+- Impact: Low in practice: it needs an unusual domain pattern and is close to contrived. When it occurs the partitioning is meaningless. A connectivity check that raises would be enough.
+
+### MC-8: Semi-grand-canonical "mean energy" and "Helmholtz free energy" contain -mu*N but are not labelled so
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/cluster_expansion.py:2223-2235 (result fields), :36 ("internal energy"), :2742 ("Helmholtz free energy F(T)"), :2015-2018
+- Claim: In the semi-grand-canonical ensemble mean_energy, lowest_energy and free_energy per primitive cell are E - sum mu N and the grand potential. The numbers are right. The result fields and docstrings do not say so, and only the compile step hints at it.
+- Evidence: v7_misc.py, zero-ECI alloy, mu_Au = 0.2 eV, 800 K:
+"SGC zero-ECI: mean_E -0.18947 -mu c -0.18958 F -0.20343 -kT ln(1+e^mu) -0.20369 -TS -0.01411 lowest -0.2000 []"
+The true cluster-expansion energy is 0 and the true F is -0.01411. The reported free energy equals the grand potential. The empty list means that no key of to_dict() mentions mu. Only the compile_supercell_hamiltonian docstring says that -sum mu N is folded into the tables. The result class and module docstring call the values internal energy and Helmholtz free energy.
+- Impact: Moderate. Plotting energy against composition from a mu sweep is off by mu*c unless the user adds it back. C_V is affected in the same way, because it is the fluctuation of E - mu N.
+
+### MC-9: Canonical runs without a composition silently mean different things in the MC and in the "exact" reference
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:3080-3090, :3451-3466; build_random_supercell_configuration :2371-2375
+- Claim: As stated, plus one more case: species_counts with allow_inter_sublattice_swaps=False samples one random sublattice split per seed, again without a warning.
+- Evidence: v7_misc.py:
+"exact canonical no counts states: 512 MC c_Au: [0.625, 0.4375, 0.4375, 0.3125, 0.6875, 0.4375]"
+Same Hamiltonian and same sublattice_species_counts (1 A + 1 B on each of two sublattices):
+"exact 4 {'A': 0.5, 'B': 0.5} MC default {'A': 0.9905, 'B': 0.0095} MC inter=False {'A': 0.5, 'B': 0.5}"
+Added case, species_counts with allow_inter_sublattice_swaps=False: "c_A(S0) by seed: [0.578125, 0.4375, 0.5, 0.484375, 0.484375]". The sublattice split is random by seed and then frozen.
+- Impact: Low to moderate. It needs a forgotten argument or a comparison of the two functions with sublattice_species_counts, which then disagree silently (0.50 against 0.99).
+
+### MC-10: audit_canonical_swap_detailed_balance fails with ZeroDivisionError for allow_inter_sublattice_swaps=False
+
+- Status: **confirmed**, crash
+- Location: src/equipoise/cluster_expansion.py:3650-3676
+- Claim: As stated. The option fails when atoms can redistribute between sublattices, so that some enumerated state leaves a sublattice without one of the channel species. It works when the sublattice compositions are fixed by the global counts.
+- Evidence: v6_audit.py, two (A,B) sublattices, cell (2,1,1), counts A=2, B=2: "inter=False: ZeroDivisionError float division by zero".
+Control with (Li,Va)/(O,Va), where no atom can change sublattice: "inter=False, no transferable species: 0.0", so the option works there.
+Cause at :3665-3676: list_a or list_b is empty for states whose sublattice lacks a channel species, because the states are enumerated from global counts and the channels come from states[0] only.
+- Impact: Low. It affects an audit helper with a non-default option, and it fails loudly.
+
+### SRO-1: Warren-Cowley alpha is normalised by the global concentration, so a fully random alloy with two or more sublattices gets alpha of -1, +1 or -3 instead of 0
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2106-2218 (conc at 2135-2138, use at 2203-2208)
+- Claim: The code implements 1-P/c_B with c_B averaged over all active sites, as the formula is written. The docstring's reading (0 = random, <0 = A-B attraction) holds only when all active sites form one sublattice. For two or more sublattices a random alloy gives large non-zero alpha.
+- Evidence: Own periodic neighbour list, two references: global c_B (the module's) and site fraction of B on the neighbour's sublattice. 30 random configurations each (v1_sro.py).
+Rocksalt, 128 sites: 'r=2.1 Mg-F: module -0.9896 own-global-c -0.9896 own-sublattice-ref +0.0052 +- 0.0078'; 'r=2.97 Mg-Ni: module -1.0743 ... own-sublattice-ref -0.0372'.
+Perovskite (La,Sr)Ni(O,Va)3, 256 sites: 'r=2.758 Sr-Va: module -0.2722 ... +0.0458 +- 0.0238'; 'r=3.9 La-Sr: module -3.1037 ... -0.0259 +- 0.0104'.
+One sublattice is right: L1_2 -1/3, +1; L1_0 -1/3, +1; B2 -1, +1. Coordination numbers 6/12 match.
+- Impact: High for any coupled cation+anion or oxygen-vacancy model, the module's advertised use: a random arrangement is reported as strong ordering or dopant-vacancy attraction. Single-sublattice alloys are unaffected.
+
+### SRO-2: SRO in ConfigurationalTemperaturePoint comes from the final configuration only, although the class docstring says 'Thermodynamic averages', and it has no error bar
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2222-2233 (docstring and field), 2982 (C++ backend), 3359 (Python backend)
+- Claim: warren_cowley_shells is the SRO of the last configuration at each temperature. The class docstring says 'Thermodynamic averages', and the module header lists alpha(T) beside true averages. The value is unbiased but does not converge with run length, and nothing says so. The same key from exact_configurational_thermodynamics is a real thermal average.
+- Evidence: v2_snap.py, 4x4 square lattice, 8 O + 8 F, J=0.02 eV, own enumeration of 12870 states: alpha(O-F) = -0.7834, -0.3475, -0.2218 at 600/1000/1500 K, one-snapshot spread 0.281, 0.255, 0.200.
+MC, 60 seeds:
+'nprod 400 cpp mean [-0.821 -0.325 -0.196] std over seeds [0.257 0.279 0.187]'
+'nprod 8000 cpp mean [-0.685 -0.31 -0.308] std over seeds [0.313 0.243 0.268] first [[-0.25, -1.0, -1.0], ...] == final snapshot True'.
+Twenty times more sweeps leaves the scatter equal to the full thermal spread. SRO entries hold only shell_index, distance_angstrom, directed_pair_count, warren_cowley_alpha: no error or single-snapshot flag.
+- Impact: High for anyone quoting alpha(T). Scatter is 0.2-0.3 absolute on 16 sites and should shrink roughly as 1/sqrt(N) for larger cells. Averaging over seeds, or over final structures, works around it.
+
+### TI-1: Thermodynamic integration returns F and S with no quadrature check, warning or error bar; default temperatures give 5-12 meV/cell errors and a spurious or negative entropy when the ordering temperature is above the grid
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2731-2794; default temperatures_K=(300,600,1000,1500) at 3024; docstring 3044-3046
+- Claim: As stated. The formula, the beta=0 anchor and the Hermite rule are correct. The defect is that an unresolved first panel (beta=0 to the highest T) gives a silent F and S error, including negative entropy, with no warning, error estimate or suggested high-T points.
+- Evidence: Reference: my own 8x8 canonical (N=32) Ising transfer matrix with composition projection (ln count at beta=0 42.0523 = ln C(64,32)).
+v3_ti.py, default temperatures, 6 seeds:
+'Tc=2000 J=76.0meV T=1500: ... dF=-11.04(0.46) meV S_TI=+0.1276(0.0021) S_ex=0.0408'
+'Tc=3000 J=113.9meV T=1500: ... dF=+12.97(0.73) meV S_TI=-0.0884(0.0056) S_ex=0.0116'.
+U is correct within errors.
+v12.py, exact U and C fed in: default grid still gives dF=-11.36 and +12.50 meV; a grid up to 20000 K gives |dF|<=0.03 meV, so it is pure quadrature error.
+Tc=1000 K: |dF|<=0.54 meV.
+Single T=300 K call: F -0.06493 vs exact -0.07623, S=-0.4264.
+fcc AB (T_ord about 1200 K): dF 0.7-2.2 meV.
+- Impact: High when the ordering temperature exceeds the highest grid temperature (|J| above about 0.06 eV on a square lattice with defaults) or for a single-temperature call. About 0.5 meV or less when Tc lies inside the default grid.
+
+### DEF-1: Dilute equilibrium multiplies the formation energy by the number of symmetry-inequivalent site types that share a sublattice label
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:3816-3819 (_extract_isolated_defect_energies_from_ce, order==1 branch)
+- Claim: As stated: E_f is summed over the symmetry-distinct singlet orbits sharing a label, so it is multiplied by their number.
+- Evidence: v5_def.py, Ruddlesden-Popper-like cell (2 planar + 2 apical O), E_f=1.0 eV. True energies are total-energy differences for one defect in a 3x3x1 supercell:
+"labels {'O': 'O', 'Ni': 'Ni'} sublattices ('O',) singlet orbits [2, 2] true E {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0} dilute Ef {'O': 2.0} delta 3.330455388269087e-10 exact 3.649873756783965e-05"
+"labels None sublattices ('O1', 'O2') ... dilute Ef {'O1': 1.0, 'O2': 1.0} delta 3.649873756783966e-05".
+With automatic labels, sites that are all named 'O' split into ('O', 'O_sl3') and are fine.
+- Impact: High when triggered: vacancy content is 10^5 too low at 1000 K here. It needs an explicit label spanning inequivalent sites. The API accepts an element-keyed label map, so {'O':'O'} for a layered oxide is a natural call. The model and its Monte Carlo energies stay correct.
+
+### DEF-2: Isolated-defect energies ignore triplet ECIs, so evaluate_dilute_defect_equilibrium is wrong for any model with 3-body terms
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:3810-3827
+- Claim: As stated. Orbits of order 3 are skipped although the docstring promises 'exact isolated single-defect formation energies'. The missing term is delta_s*s_host^2*J per triplet containing the site, i.e. 2*3*m*J for one site per cell. Models from build_defect_lattice_gas_ce carry no triplet ECIs.
+- Evidence: v5_def.py, simple cubic O/Va, singlet J=0.3 eV, one triplet orbit (multiplicity 8), true energy from a 4x4x4 supercell with one defect:
+"Jt 0.0 true {0: 0.6} extracted {'X': 0.6}"
+"Jt 0.002 true {0: 0.696} extracted {'X': 0.6} f 0.0009456 f(true E) 0.00031058 analytic 2*J1+2*3*m*Jt 0.696".
+My analytic value equals the supercell difference. No warning or error was raised.
+- Impact: Moderate: only for fitted or hand-made binary models with triplet_cutoff_angstrom>0 passed to evaluate_dilute_defect_equilibrium. A 2 meV triplet ECI already shifts E_f by 0.1 eV, a factor 3 in concentration at 1000 K.
+
+### DEF-3: build_defect_lattice_gas_ce does not give 'exactly E_f' per isolated defect when a label covers inequivalent sites and pair interactions are present
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:1352-1510 (pair_shift_per_site averaged over the label), wrapper at 3712-3734
+- Claim: As stated: the one-body correction is averaged over the label, so isolated-defect energies are wrong when label-mates have different numbers of interacting neighbours. The site-weighted mean stays E_f. It is exact when the sites of a label have equal pair backgrounds.
+- Evidence: v5_def.py, same cell labelled 'O' for all oxygens, E_f=1.0 eV, V=+0.2 eV on the 2.722 A planar-planar orbit:
+"V=+0.2 on 3 true single-defect E per prim site {1: 0.8, 2: 0.8, 3: 1.2, 4: 1.2} extracted {'O': 2.2}" (docstring: exactly 1.0 each).
+Pair orbit 4, where both site types have the same number of partners: all four sites 1.0.
+Automatic labels, E_f 1.0/0.7: true {1: 1.0, 2: 1.0, 3: 0.7, 4: 0.7}, extracted the same, for both pair orbits.
+- Impact: Moderate. Needs a coarse explicit label plus a pair interaction acting on only some of its sites. It then creates a false site preference (0.4 eV here) that drives the Monte Carlo occupancies.
+
+### SRO-3: With the default supercell (4,4,1) and default 4.5 A cutoff, periodic self-images are counted as neighbours and bias alpha
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2149-2163 (mask only removes d<=1e-7); defaults at 3020 and 3035
+- Claim: The number is the correct alpha of the periodic (4,4,1) crystal, so no formula is wrong. What is missing is a warning when a cell edge is shorter than the SRO cutoff. The default one-cell-thick supercell with the 4.5 A default cutoff triggers this for any crystal with c<4.5 A, and a non-interacting alloy then shows +0.29.
+- Evidence: v2_snap.py, cubic a=3.9 A, one active site per cell, zero ECIs, default supercell_dims and sro_cutoff, 60 seeds:
+'SRO-3 default (4,4,1), a=3.9, zero ECI alpha1 La-Sr mean 0.2917 +- 0.0124 ... analytic 1-(4/6)(8/15)/.5 = 0.2889 -1/15 -0.0667'.
+The cause is confirmed: of the 6 first neighbours, 2 are the atom's own images.
+- Impact: Moderate for default-argument runs on 3D crystals with a short c axis, which are also poor finite-size models for energy and order. None for layered cells with long c or supercells thicker than the cutoff.
+
+### TI-2: Exact contingency-table DP for the infinite-temperature entropy grows very steeply and runs by default after every canonical MC
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2602-2670 (sub_vecs x states double loop); compute_free_energy=True default at 3037
+- Claim: The steep N^5 growth is real, but only when the sublattice processed last (alphabetical label order) has the longer species list. In the other order it is about 28 times cheaper at 100 cells. The last stage tries every count vector for every state although the target fixes that vector, so the cost is avoidable.
+- Evidence: v4_inf.py, n_mc_samples=16:
+A=(La,Pr,Ba), B=(La,Pr,Ba,Sr): 32 cells 0.16 s, 50 1.02 s, 64 2.63 s, 80 9.75 s, 100 23.71 s, exponent about 4.9 between 64 and 100.
+Same chemistry with A and B exchanged: 100 cells 0.84 s.
+A3 + B2 (La,Ba): 0.00 s.
+(La,Pr,Ba)+(La,Pr,Sr), 100 cells: 0.02 s (v9.py).
+The counts are exact: 25 random 2-3 sublattice domain sets against my own polynomial count, max error 1.1e-15, mean energies all within 4 sigma.
+- Impact: Moderate to low. 3+4 species over overlapping A-sites at 200 or more cells takes roughly 20 minutes or longer (extrapolated) after the MC, with no message. compute_free_energy=False avoids it.
+
+### SRO-4: SRO neighbour table needs about 105 bytes x N^2 and 25 s at 4096 atoms, built after the MC finishes
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2143-2163
+- Claim: As stated: about 97 bytes x N^2 and quadratic time, evaluated after sampling. The table is cached per mapping, so it is built once per run. sro_cutoff_angstrom=0 skips it, which the docs do not say.
+- Evidence: v7_mem.py, tracemalloc peak inside compute_warren_cowley_sro, fcc, default cutoff:
+'N=512 t=0.3s peak 26 MB bytes/N^2=98.3 directed pairs kept 9216'
+'N=1728 t=4.7s peak 291 MB bytes/N^2=97.4 directed pairs kept 31104'
+'N=2744 t=13.1s peak 732 MB bytes/N^2=97.3 directed pairs kept 49392'.
+At N=10^4 this extrapolates to 9.7 GB, of which about 180000 pairs would be kept.
+- Impact: Moderate. Harmless up to a few thousand active sites. At about 10^4 sites it needs roughly 10 GB, and a failure there loses the finished MC result.
+
+### DEF-4: Dilute result drops all defect-defect interactions of the supplied model without a flag or validity measure
+
+- Status: **partly confirmed**, documentation
+- Location: src/equipoise/cluster_expansion.py:3830-3931, result class 3738-3764
+- Claim: The function docstring and the result class both say 'non-interacting', so this is a documented approximation and not a wrong formula. The gap is that a model with non-zero pair ECIs is accepted without saying that they are dropped or when f is too large for the dilute form.
+- Evidence: v6.py, 4x4 square lattice, own sum over 65536 states:
+'V=0.0 mu=0.3 T=1200: own exact f=0.126299 Om=-0.013962 S=0.37929 | dilute f=0.126299 Om=-0.013962 S=0.37929'
+'V=0.2 mu=0.4 T=1200: own exact f=0.162389 ... S=0.41066 | dilute f=0.275470 ... S=0.58862'
+'V=-0.15 mu=0.2 T=1000: own exact f=0.500000 | dilute f=0.029847'
+'V=-0.15 mu=0.0 T=1000: own exact f=0.003194 | dilute f=0.003012'.
+Result keys contain no validity or interaction flag.
+- Impact: Low to moderate. Users who read 'non-interacting' are warned. The dangerous case is attraction: the dilute answer looks safely dilute (3 %) while the exact system is condensed (50 %).
+
+### SGC-1: In the semi-grand ensemble the 'mean energy' and 'Helmholtz free energy' fields are actually <E - mu N> and the grand potential, and the result does not record mu
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/cluster_expansion.py:2222-2235, 2261-2275, docstring 2741-2747
+- Claim: As stated. The values are correct as <E-mu N> and Omega. compile_supercell_hamiltonian documents '-sum_s mu_s N_s', but the MC result fields and the TI docstring ('Helmholtz free energy') do not, and mu is not stored. lowest_energy_eV_per_prim has the same shift.
+- Evidence: v6.py, non-interacting vacancies, E_f=0.40, mu=0.35, T=800 K, 12x12x1:
+'module U 0.016301 F -0.027213 | <E> 0.130492 <E-muN> 0.016312 Omega -0.027222 F=Omega+mu f 0.086959'.
+The result keys are ensemble, temperatures_K, lowest_energy_eV_per_prim, ... with no chemical potential.
+- Impact: Moderate for users building F(x,T) or hull energies from semi-grand runs: the error is mu*x (0.114 eV per cell here). None for canonical runs.
+
+### DEF-5: evaluate_dilute_defect_equilibrium silently takes the first listed species as host, and the model does not remember the host it was built with
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:3806 (h_code, d_code = 0, 1); docstring 3839-3855
+- Claim: As stated: with no argument, species index 0 is taken as host, which is not documented, and the model does not store the host used to build it.
+- Evidence: v5_def.py, allowed=('Va','O'), built with host_species='O', E_f=0.6 eV, 1000 K:
+"DEF-5 {} {'X': -0.6} [0.99905437]"
+"DEF-5 {'host_species': 'O'} {'X': 0.6} [0.00094563]"
+"DEF-5 {'host_species': 'O', 'defect_species': 'O'} {'X': 0.6} [0.00094563]" (inconsistent pair accepted; the builder's code raises for the same input).
+- Impact: Low. It needs the vacancy listed first and the keyword forgotten on the second call, and a 99.9 % defect fraction with negative E_f is easy to spot.
+
+### TI-3: The standalone TI function can use the wrong entropy anchor because the MC result does not store allow_inter_sublattice_swaps
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2731-2757; ConfigurationalMCResult fields 2261-2275
+- Claim: As stated. The offset in S equals the difference of the two anchors (0.248 kB per cell) at every temperature. The built-in path in run_configurational_mc is correct.
+- Evidence: v6.py, two Fe/Al sublattices, 8 cells, 6:2 and 3:5:
+'own ln Omega: intra 0.919695 pooled 1.168109 stored 0.919695'
+'built-in (-0.034368, 0.828859) exact -0.034354 0.824478 standalone default (-0.043061, 1.081071)'.
+No key in the result records the swap constraint.
+- Impact: Low. Only when the public TI function is called again by hand on a run made with allow_inter_sublattice_swaps=False without repeating the flag; it then overwrites correct values in place.
+
+### TI-4: The entropy anchor counts states the swap MC cannot reach when species domains overlap cyclically (contrived)
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2558-2690 (component DP) versus _canonical_swap_channels 2378-2428
+- Claim: As stated. The underlying defect is non-ergodic canonical sampling for cyclic domains, so U and occupancies are wrong as well as S. The two-site swap has no channel that changes per-sublattice counts, and no warning is given. The case is contrived.
+- Evidence: v9.py, domains (La,Pr),(Pr,Ba),(Ba,La), 4 cells, La4Pr4Ba4, singlets only, T=600 K, exact U=-0.01199, S=1.3467:
+'TI-4 seed 0 U 0.02 S 1.4845 nLa(A) 1.0 max ln(reachable)/4 1.0397'
+'TI-4 seed 3 U 0.0 S 1.4622 nLa(A) 2.0 max ln(reachable)/4 1.3438'.
+U depends on the starting configuration and S exceeds the maximum of the reachable set.
+- Impact: Low. It needs at least three sublattices with cyclic partial overlap and no sublattice allowing a shared pair.
+
+### DOC-1: CHANGELOG names defect lattice-gas functions and classes that do not exist
+
+- Status: **confirmed**, documentation
+- Location: CHANGELOG.md:12
+- Claim: As stated: 12 of the 14 names in CHANGELOG.md:12 do not exist in the named modules.
+- Evidence: hasattr checks (v5_def.py, v9.py): DefectSiteEnergySpec, DefectPairInteractionSpec, DiluteDefectEquilibriumReport, build_binary_defect_lattice_gas_ce and evaluate_dilute_defect_fermi_dirac_equilibrium are False in both equipoise and equipoise.cluster_expansion. build_defect_lattice_gas_ce, evaluate_dilute_defect_equilibrium and DiluteDefectEquilibriumResult are True.
+In their own modules: GrandPotentialHullPoint, GrandPotentialHullReport, SupercellWannierShellSummary, summarize_supercell_wannier_shells, unfold_supercell_wannier_to_unit_cell, PairingBondTerm and SiteStructureFactorSpec are False; ideal_diatomic_gas_delta_mu_eV and compute_grand_potential_hull_stability are True.
+- Impact: Low. Import errors for readers who follow the changelog.
+
+### CEV-1: Physics errors in the swap energy, triplets, defect pairs, C_V, SEM and mu > E_f pass every cluster_expansion check
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_cluster_expansion.py; tests/test_open_hull_defect_wannier_gcta.py:172-352; src/equipoise/cross_check.py:4635-4770
+- Claim: The finding holds. One correction: the CheckRecord 2 system does have interacting pairs on swappable sites, but its observable cannot see them. With e1 that record's own Monte Carlo run returns max_energy_drift_eV = 37.7 eV, which nobody reads, and the record passes with z = 0.29. CheckRecord 2 alone killed two of my mutants: ECI not divided by multiplicity, and beta x0.8.
+- Evidence: I wrote 43 mutants of my own (mymut.py, chosen per public function and formula) and ran them on the Python backend with 11 tests (1 skipped) and both CheckRecords: 9 killed, 34 survived. Two survivors do not count: c1 only flips an arbitrary basis sign, and a10 changed nothing in my probe. That leaves 32.
+Survivors, probe correct -> mutant:
+e1 swap dE without the shared-pair update: drift 8.9e-16 -> 37.6 eV
+e4 pair table transposed: x_Pr 0.0003 -> 0.93
+e6 triplet sign: 0.0003 -> 0.042
+d1 inter-sublattice defect shift: E_f 0.8 -> 0.2
+o2 exact C_V 0.241 -> 0.060; o3 SEM/10; o6 MC SRO taken from the start state
+Canonical test Hamiltonian: 6 pairs, 0 joining swappable sites, 0 triplets.
+Baseline (v_backends.py, my own geometric brute force, 3 species + pairs + triplets): |dE| < 3e-13; z(E, C_V, x, F) <= 1.6 for both backends.
+- Impact: No present bug: the shipped energies, C_V, SEM, occupancies and F agree with my brute force on both backends. A later regression in any of these quantities would ship with green tests.
+
+### CEV-2: The detailed-balance audit never touches the Monte Carlo sampler, yet is declared an "analytic" check
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cluster_expansion.py:3593-3704; src/equipoise/cross_check.py:5199 (cluster_expansion_sanchez_holdout_and_detailed_balance)
+- Claim: The audit checks its own re-implementation of the proposal and Metropolis rule. It shares only total_energy_eV and the channel list with the sampler. Detailed balance of that matrix holds by construction for any energy table. Row sums and the channel symmetry are weakly informative; nothing in it tests the sampler.
+- Evidence: v_db.py counted the calls made during the audit: {'total_energy_eV': 20, '_canonical_swap_channels': 1}. It makes no call to delta_energy_swap_eV, delta_energy_single_flip_eV, or either Monte Carlo kernel.
+Random energy tables: row 2.2e-16, DB 1.5e-23, stationary 1.1e-16, so it passes.
+In my mutation runs the record stayed at 6.915571956829234e-11 for every acceptance, swap-energy and replica-exchange mutant.
+- Impact: The verification record named 'detailed_balance' (kind analytic) gives no evidence about the Monte Carlo kernels. The sampler itself agreed with my brute-force reference.
+
+### CEV-3: CheckRecord 2 compares one occupancy only and misses a 5 % temperature error 89 % of the time
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cross_check.py:4700-4770, 5201 (cluster_expansion_swap_mc_vs_exact_enumeration)
+- Claim: One occupancy is compared, and a 5 % temperature error is missed about 90 % of the time (92 % in my run). The suggested remedy is wrong. On this (3,1,1) cell the 20 states collapse to 4 levels labelled by one integer, so adding <E> barely helps. What would help is a different cell, more sweeps, and asserting max_energy_drift_eV.
+- Evidence: v_rates.py, C++ backend, my own seeds:
+beta x1.00 N=1500 reject 1.40 %, max z 10.3
+beta x1.05 N=300 reject 7.67 %
+beta x1.10 37.33 %; x1.15 73.33 %; x0.90 46.67 %
+P(|t5|>3.5) = 0.0173
+e_prims_inline occurs twice (definition and append).
+states 20, distinct energies 4, distinct (E, x) pairs 4.
+The same runs tested on <E> reject 10.67 % at beta x1.05, against 7.67 % for x.
+- Impact: Default runs use seed 42, so CI is not flaky. `equipoise verify --seed N` has about a 1.5 % chance of a false failure from this record. Sampler errors of 5-10 % in temperature pass.
+
+### CEV-4: Certificate LOOCV is up to 11 times too small when training structures do not exceed the number of orbits
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:1586-1592 (denom = np.maximum(1.0e-6, 1.0 - h_diag)), used by the default alpha="auto"
+- Claim: The finding holds, and the factor reaches about 25 in my runs, not 11. It needs n_train <= n_orbits. The chosen model is not worse than with a correct LOOCV; only the reported figure is false. The same certificate does show residual_dof 0-1 and lists 9-14 of the 14 orbits as unidentified.
+- Evidence: v_fit.py, my own cell with 14 orbits, 4 meV noise, alpha='auto', certificate against brute-force refits through the public API:
+n=8 seed=3: 19.3 vs 156.0 meV (ratio 0.12)
+n=10 seed=4: 16.4 vs 200.0 (0.08)
+n=12 seed=4: 6.3 vs 147.4 (0.04), hold-out 107.9
+n=14 seed=1: 12.9 vs 16.9; n=16 and 22: ratio 1.00
+All 18 runs with n <= 12 are too small.
+v_auto.py: at the chosen alpha 1e-8, 1-H = 2.7e-8 ... 7.1e-7, so the 1e-6 clip is active on 10 of 10 structures.
+Hold-out rms over 12 seeds: auto alpha 89.3 meV, brute-force LOO alpha 94.7.
+- Impact: In an early cluster expansion with too few structures, the default fit reports a LOOCV of about 10 meV when the true leave-one-out error is 25-200 meV.
+
+### CEV-5: Monte Carlo Warren-Cowley SRO is one final snapshot, not a thermal average, and nothing checks it
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:2986 (C++ path), 3360 (Python path); claim at lines 41-43 and CHANGELOG.md:49
+- Claim: The field is a one-configuration sample of alpha_n. It is unbiased but does not converge with sweeps, and it has no error bar. The module docstring lists it among the per-temperature outputs as alpha_n(T), and the exact function returns a true thermal average under the same name.
+- Evidence: v_misc.py, 6x6x6 simple cubic, 1100 K, 24 seeds; at x=1/2 alpha1 = <ss> = <E>/3J exactly:
+sweeps 200: reported std 0.0728; from <E> 0.0232
+sweeps 1000: 0.0883; 0.0088
+sweeps 4000: 0.0752; 0.0052
+Seed 0: reported alpha -0.39506 equals the value of final_structure (-0.39506), while <E> gives -0.3263.
+400 seeds: snapshot mean -0.3128 +- 0.0048, from <E> -0.3191 +- 0.0011.
+Mutant o6 (SRO taken from the starting configuration) passes everything.
+- Impact: alpha1(T) from a 216-site run carries about +-0.08 noise on a signal of -0.32 however long the run is. Averaging over seeds recovers the right value.
+
+### CEV-6: energy_tau_int_sweeps is in units of samples, not sweeps
+
+- Status: **confirmed**, wrong_result
+- Location: cpp/cluster_expansion_eigen.hpp:763; src/equipoise/cluster_expansion.py:2972-2999
+- Claim: The finding holds. energy_tau_int_sweeps is in units of recorded samples, so at default settings it is half the true value in sweeps. No other output uses it.
+- Evidence: v_misc.py, 16000 production sweeps, 3 seeds:
+interval 1: tau 5.814
+interval 2: tau 2.944, x interval 5.888
+interval 4: tau 1.565, x interval 6.261
+Default sample_interval_sweeps = 2. Python backend: None.
+cpp/cluster_expansion_eigen.hpp:763 passes the sampled series and stores the lag count with no factor.
+- Impact: Minor. Only a user who plans run length or sampling interval from this field is misled, by the factor sample_interval_sweeps. The reported SEM is unaffected.
+
+### CEV-7: chemical_potentials_eV is silently ignored when a compiled Hamiltonian is passed
+
+- Status: **confirmed**, wrong_result
+- Location: src/equipoise/cluster_expansion.py:3059-3067 (run_configurational_mc) and 3424 (exact_configurational_thermodynamics)
+- Claim: The finding holds. chemical_potentials_eV is honoured only when a ClusterExpansionModel is passed. supercell_dims is also ignored for a compiled Hamiltonian, which is expected; dropping mu silently is not.
+- Evidence: v_misc.py, semi-grand canonical, 1000 K:
+mu 0.0 model: MC 0.503 exact 0.500 | compiled: MC 0.503 exact 0.500
+mu 0.2 model: MC 0.679 exact 0.678 | compiled: MC 0.503 exact 0.500
+mu 0.5 model: MC 0.959 exact 0.958 | compiled: MC 0.503 exact 0.500
+No warning is raised. The run_configurational_mc docstring does not mention the restriction.
+- Impact: A mu scan over one compiled Hamiltonian gives a flat isotherm, and the package's exact function agrees with it. The supported way is to recompile with mu.
+
+### CEV-8: One NaN training energy gives an all-zero model with the default fit and no exception
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:1784-1793 (loo_cand < best_loo)
+- Claim: The finding holds and the damage spreads. The all-zero default model gives a complete, finite Monte Carlo result: ideal random mixing with acceptance 1.0. The certificate does show loocv inf and train RMSE nan, but nothing is raised.
+- Evidence: v_fit.py, one NaN energy among 30:
+default: eci [0. 0. 0.] loo inf train nan pred 0.0, warnings []
+alpha=1e-6, lasso, ols: eci nan
+v_more.py, that model passed on to run_configurational_mc:
+default: E 0.0, xSr(A) 0.2525 +- 0.006, acc 1.0, F -0.0522
+correct model: xSr(A) 0.1897
+fixed alpha: E nan but xSr(A) 0.3125 with sem 0.0
+- Impact: One failed first-principles energy parsed as NaN makes the default fit return zero interactions. Occupancies then look plausible unless the certificate is read.
+
+### CEV-9: Random starting configuration rejects feasible stoichiometries for some seeds
+
+- Status: **confirmed**, crash
+- Location: src/equipoise/cluster_expansion.py:2299 (build_random_supercell_configuration), used by run_configurational_mc at 3084
+- Claim: The finding holds. The failure rate is near 50 % when the shared host is at half filling and close to zero for light doping.
+- Evidence: v_misc.py, A(La,Sr) + B(La,Ba), 300 seeds, all compositions feasible:
+(2,2,1) La4 Sr2 Ba2: 74/300 fail
+(4,4,1) La24 Sr4 Ba4: 2/300
+(4,4,1) La28 Sr2 Ba2: 0/300
+(4,4,1) La16 Sr8 Ba8: 143/300
+(6,6,1) La36 Sr18 Ba18: 146/300
+Message: 'Infeasible species_counts {...} for sublattice 'A' with allowed_spec...'
+- Impact: This is a loud error with a wrong diagnosis. Another seed, sublattice_species_counts or an initial structure avoids it.
+
+### CEV-10: Detailed-balance audit divides by zero with allow_inter_sublattice_swaps=False
+
+- Status: **confirmed**, crash
+- Location: src/equipoise/cluster_expansion.py:3676 (q_pair = 1.0 / float(n_ch * len(list_a) * len(list_b)))
+- Claim: The finding holds. With allow_inter_sublattice_swaps=False the audit still enumerates states by global counts. Some states then have an empty bucket on a sublattice, so 1/(n_ch*len(a)*len(b)) divides by zero.
+- Evidence: v_db.py, the CheckRecord Hamiltonian at 1100 K:
+intra only {'La': 3, 'Ba': 3} ZeroDivisionError float division by zero
+intra only {'La': 5, 'Ba': 1} ZeroDivisionError float division by zero
+- Impact: Loud and rare. The intra-sublattice audit mode is unusable for global counts such as these.
+
+### CEV-11: CHANGELOG 0.11.0 lists five cluster_expansion names, none of which exist
+
+- Status: **confirmed**, documentation
+- Location: CHANGELOG.md:12
+- Claim: The finding holds. 12 of the 14 API names on that line never existed in src, including all five for cluster_expansion.
+- Evidence: I grepped *.py, *.hpp and *.cpp, and ran git log -S on src for each name on CHANGELOG.md:12.
+DefectSiteEnergySpec, DefectPairInteractionSpec, DiluteDefectEquilibriumReport, build_binary_defect_lattice_gas_ce, evaluate_dilute_defect_fermi_dirac_equilibrium: src=0, history=0.
+Also 0/0: GrandPotentialHullPoint, GrandPotentialHullReport, SupercellWannierShellSummary, summarize_supercell_wannier_shells, unfold_supercell_wannier_to_unit_cell, PairingBondTerm, SiteStructureFactorSpec.
+Only ideal_diatomic_gas_delta_mu_eV and compute_grand_potential_hull_stability exist.
+- Impact: Readers of the 0.11.0 release notes cannot import any of the listed defect cluster-expansion names.
+
+### CEV-12: C++/Python equivalence is claimed in a test docstring but never tested
+
+- Status: **partly confirmed**, misleading_verification
+- Location: tests/test_cluster_expansion.py:605-612 (test_cpp_kamestm_wavefront_bitwise_thread_invariance_and_large_offset_cv); cpp/test_cpp.py
+- Claim: The docstring claim is false for that test, and there is no direct C++ against Python comparison. 'Never tested' is too strong: mean energy, two occupancies, F and S of each backend are compared with exact enumeration in CI. C_V, SEM, tau, triplets, Monte Carlo SRO, final and lowest structures are not checked on either backend.
+- Evidence: The docstring item 'Matches the pure-Python engine & exact enumeration' has no matching assertion in that test: the body compares 1 vs 4 threads and offset 0 vs -50000. cpp/test_cpp.py has no cluster-expansion test.
+However, .github/workflows/ci.yml has a python-only job and a linux-cpp20 job that both run tests/. There the canonical, semi-grand and TI tests compare each backend with exact enumeration.
+My boundary mutants on the C++ path: mean E +5 meV killed; ladder off killed; beta x0.9 killed by CheckRecord 2 (z=5.84). C_V x2, occupancy SEM/10, triplets zeroed, final state of the wrong temperature and lowest structure all survive.
+- Impact: A C++-only regression in those unchecked outputs would pass. My comparison finds both backends correct today: |z| <= 1.6 for E, C_V, x and F with triplets.
+
+### CEV-13: Free-energy test tolerances are wide: 44 meV on F, and 10 meV on the semi-grand value
+
+- Status: **partly confirmed**, misleading_verification
+- Location: tests/test_cluster_expansion.py:535-603 (test_thermodynamic_integration_free_energy_and_entropy_vs_exact)
+- Claim: F and S share one unweighted z, so an error in F alone is seen only above 33-44 meV. The code cannot make such an error except in the reported F itself. A real integration error is caught from about 5 meV. T1 and T3 survive because the test system is too mild, not because of the tolerance. The 10 meV semi-grand limit is loose (about 7 sigma).
+- Evidence: v_ti.py, 100 seed sets:
+F +20 meV, S untouched: test rejects 5 %; +44 meV: 53 %; shipped seeds first reject at 33 meV.
+But line 2788 computes s_k = beta*(U - F), so an integration error also moves S:
+consistent dF=2 meV: 37 % rejected; 5 meV: 98 %; 10 meV: 100 %.
+v_t1.py, exact inputs at 600 K: plain trapezoid changes F by 0.28 meV, wrong beta=0 slope by 0.03 meV.
+Semi-grand: error std 1.51 meV, max 3.3 over 61 seeds; tolerance 10 meV = 12 % of |F|.
+- Impact: The free-energy test is stronger than reported: about 3-5 meV/prim for integration errors. It says nothing about the quadrature order. A separate z for F would reject 5 meV in 100 % of runs.
+
+### CEV-14: Swap chain can be non-ergodic for cyclic sublattice domains; the audit does not notice
+
+- Status: **confirmed**, robustness
+- Location: src/equipoise/cluster_expansion.py:2390 (swap proposal), 3593-3704 (audit)
+- Claim: The finding holds, for cyclic domains only. The audit returns the transition matrix, so counting its unit eigenvalues is a one-line addition.
+- Evidence: v_db.py, A(La,Sr) B(Sr,Ca) C(Ca,La), (2,1,1):
+states 10, communicating classes 3, row 0.0, DB 0.0, stationary 1.4e-17
+exact xLa(A) 0.591; MC seed 0: 0.000 sem 0.0; seeds 1 and 2: 0.500 sem 0.0
+Models with one class: shared host La (8 states), chain La-Sr-Ca (12), La,Sr | La,Sr,Ba | La,Ba (19), and the CheckRecord case (20).
+- Impact: Contrived. Domains with a common host or a chain of shared species are ergodic in every case I tried. When it does happen the answer depends on the seed and SEM 0 is reported.
+
+### Found by the verifier of SF (one agent, not cross-checked)
+
+All scripts are mine, in .
+
+MISSED FINDINGS
+
+M-1 (robustness, low to moderate): build_supercell_mapping crashes for valid skewed supercells whose |det P| is a multiple of 128.
+- Location: cluster_expansion.py:969-984. Cell fractions are keyed as round(f*24000) and the count is then checked.
+- Cause: when the exponent of Z^3/(P Z^3) contains 2^7, f*24000 falls exactly on k+0.5. Round-off then splits one cell into two keys.
+- Evidence (m3_det.py, 25 random integer matrices per determinant): 'det 128 RuntimeError 12 / 25', 'det 256 RuntimeError 18 / 25', 'det 384 RuntimeError 19 / 25'. There were 0/25 failures for 100, 120, 125, 126, 127, 130, 192, 216, 250 and 320.
+- Example (m2_misc.py): P=[[-5,-5,-6],[-4,1,6],[-5,2,4]] raises 'Expected 128 primitive cells in supercell P, found 323.'
+- Impact: loud failure. The eight regular cells I tried passed, including 1x1x128, layered cells with det 128 and conventional fcc 4x4x4 (det 256). Low-symmetry 128- or 256-cell supercells can fail.
+
+M-2 (robustness, low to moderate): a non-finite training energy is accepted, and auto ridge then returns an all-zero model.
+- Location: fit_cluster_expansion, :1735 and :1796-1806. NaN never satisfies loo_cand < best_loo, so the initial zeros are returned.
+- Evidence (m2_misc.py, one NaN among 24 energies): '[one NaN energy ridge] -> ([0.0, 0.0, 0.0, 0.0, 0.0], inf, nan, 0.0001) | warnings: []'. The tuple is ECI, LOOCV, train RMSE, alpha. LASSO and OLS return NaN ECIs.
+- Impact: predictions become exactly 0 eV. Only the inf/nan certificate fields show it. from_orbit_eci does reject non-finite input.
+
+M-3 (robustness, low): special positions written with three decimals silently lower the symmetry.
+- Evidence (m2_misc.py), hcp with 0.333/0.667: 'ops 8 orbits 9' against 'ops 24 orbits 6' for exact and four-digit coordinates. symprec_angstrom=0.01 restores 24 operations.
+- The operation count is available but nothing warns. SF-3 mentions the related corundum case.
+
+M-4 (robustness, low): smaller input-handling gaps (m2_misc.py).
+- holdout_indices given as a NumPy array raises 'The truth value of an array with more than one element is ambiguous', from (holdout_indices or ()) at :1737.
+- compute_correlation_vector accepts occupancy code -1 and treats it as the last species: [-1,0] gives the same vector as [1,0].
+- A misspelt key in site_species is ignored, and the site becomes a spectator without a message.
+- A model built by from_orbit_eci carries a certificate with LOOCV 0.0, train RMSE 0.0 and condition number 1.0 rather than 'not available'.
+
+CHECKED AND FOUND CORRECT
+- Correlation vectors: compared with direct counting of neighbour pairs on explicit atoms, through the completeness relation of the point basis (m1_corr.py).
+ - Lattices: ternary fcc, the same fcc with a strongly skewed primitive cell, hcp with shifted origin, perovskite with a ternary A site and O/Va, and a triclinic binary-plus-ternary cell.
+ - Supercells: 1x1x1, 2x1x1, two non-diagonal cells, a left-handed cell and 2x2x2, i.e. including cells smaller than the cutoff. Atoms were permuted, shifted by lattice vectors and displaced.
+ - Worst difference over 3768 pair counts: 2.1e-14.
+- Symmetry operations: 48 (fcc, also with the skewed cell; perovskite), 24 (hcp), 192 (rocksalt conventional cell), 1 (triclinic). Pair multiplicities on the fcc, hcp and perovskite cells match the known shells.
+- Point basis: orthonormality error is at most 7e-16 for M=2 to 5 and 4e-9 at M=20.
+- Chemical-potential subspace: agrees with my own construction to round-off.
+- Ridge: coefficients agree with an independent stacked least-squares solution to 1e-7 meV or better, also with absolute energies shifted by -500 to -4000 eV per atom. Weighted LOOCV agrees with explicit refits (5.22182 vs 5.22182 meV).
+- Holdout: held-out structures are not used in the fit or in the choice of alpha (code reading).
+- Strained cells: either gave the correct correlation vector or raised an error in 1920 cases, never a silent error.
+
+LIMITS
+- Triplet correlations were not checked by direct counting in my run; I only used them in fits.
+- The 8 % strain figure and the HNF rejection counts in v8b.py come from the formula alone; v8c.py ran the package itself.
+
+SIDE NOTE
+A shell mistake of mine (an empty variable in a redirect) created a stray 76-byte file, /v3.out, in the root directory of this container. The safety check blocked my attempt to delete it, so I left it. It contains only a Python 'can't open file' message and can be removed by hand.
+
+### Found by the verifier of MC (one agent, not cross-checked)
+
+Scripts are in .
+
+NEW FINDINGS
+1. exact_configurational_thermodynamics (:3406) does not validate `ensemble` (robustness, silent wrong number). Any other spelling drops mu and the counts and sums over all states. v7_misc.py, mu=0.2 eV, 800 K: "exact ensemble='semi_grand_canonical' -> c_Au 0.9479", but "exact ensemble='semi-grand-canonical' -> semi-grand-canonical c_Au 0.5000". 'grand_canonical' and 'sgc' give the same 0.5000. run_configurational_mc raises ValueError for all three.
+2. run_configurational_mc silently ignores conflicting inputs (robustness, low). "initial occ 4 Au + species_counts 8 Au -> {'X': {'Cu': 0.75, 'Au': 0.25}}". "ham(2,2,1)+supercell_dims(8,8,1): cells 4". This is the same pattern as MC-2.
+3. The C++ semi-grand-canonical path does not range-check raw occupancy codes and reads out of bounds (v12_missed.py, contrived input). Codes 5 and -1 on a binary site return a normal-looking result. Code 400000000 exits with "rc -11" (segfault). The Python backend raises IndexError for code 7; code -1 also passes silently in Python. The canonical path raises.
+4. replica_swap_acceptance_rate differs between backends (low). C++ counts equilibration sweeps, while Python counts production only (:3303, hpp swap_attempts). With 200 equilibration and 4 production sweeps, C++ gives [0.167 0.118 0.108 0.176] and Python gives [0, 0, 0.5, 0.5].
+5. Degenerate sampling is reported as an exact result (low). With one recorded sample (100 production sweeps, interval 200): "SEM 0.0 C 0.0 tau 0.5". n_production_sweeps=0 returns values in C++ and raises "need at least one array to stack" in Python.
+6. SRO docstring (:2116), overlapping the free-energy/SRO stage: alpha = 0 is promised for a random solution, but c_B is taken over all active sites. A random (La,Ba)/(O,F) alloy gives Ba-F = -1.04 in the first shell and Ba-Ba = -0.94 in the second.
+
+Trapping, supporting MC-5: a 6-site cell with strong random ECIs at 700 K (contrived strength) gave 16 of 40 default-length runs more than 0.02 eV off, 6 of them with SEM below 1e-12. This is real trapping, not a kernel bug. My exact transition matrix has relaxation times up to 7.5e13 sweeps and predicts the size of the bias (0.23 eV predicted, 0.30 +- 0.07 measured).
+
+CHECKED AND CORRECT
+- Total energy, flip and swap delta-E against my own modular-arithmetic sum: 3 sublattices with 3/2/3 species, 66 triplet, 39 pair and 5 singlet orbits, and mu. Cells (1,1,1), (2,1,1), (1,2,2) and (3,2,1), including self-image clusters. Maximum error 7.5e-15 eV.
+- C++ and Python against my own enumeration (12 canonical and 324 semi-grand-canonical states, triplets on, moderate coupling): all |z| <= 1.33 for E, C and occupancy.
+- The module's exact enumeration agrees with mine to about 1e-11 relative.
+- 16x16 Ising, 70 fresh seeds, long runs, against my Kaufman solution: |z| <= 0.94 for E and <= 1.40 for C at T/Tc = 0.85-1.15. An earlier 24-seed run showed z = 2.65 at 0.90 Tc and did not repeat.
+- Block SEMs are honest when runs are long compared with tau (ratio 0.88-1.19), also for Kawasaki dynamics on 24x24 at 0.95 Tc (0.98).
+- The sign of mu and the replica-exchange formula are right. C++ results are bitwise identical for 1, 2, 3 and 4 threads.
+- Not repeated by me: the auditor's bcc T_c Binder crossing.
+
+### Found by the verifier of SRO, TI and DEF (one agent, not cross-checked)
+
+Scripts are in . I could not see the other auditors' reports, so some items may overlap.
+
+M1 (wrong_result). chemical_potentials_eV is silently ignored when a CompiledSupercellHamiltonian is passed.
+- Location: run_configurational_mc, src/equipoise/cluster_expansion.py about 3058-3068, and exact_configurational_thermodynamics about 3427-3434.
+- mu is only used when the function compiles the model itself. No error, warning or docstring note.
+- v11.py, E_f=0.40, mu(Va)=0.35, 1000 K: 'mu passed with model: 0.3586953125 with precompiled ham: 0.0093359375 | exact f(mu=.35) 0.35888 f(0) 0.009548'; 'exact enumerator model/ham: 0.35888061433641 0.009548212284600637'.
+- Impact: high. Compiling once and scanning mu is the natural semi-grand workflow; every point would return the same mu=0 result. MC and exact enumeration share the fault, so comparing them does not reveal it.
+
+M2 (wrong_result). Chemical-potential keys are not normalised or checked.
+- Location: compile_supercell_hamiltonian about 2019-2024 ('if elem in chemical_potentials_eV').
+- site_species=('O','Vac') is accepted and stored as 'Va', but chemical_potentials_eV={'Vac':0.35} is ignored. species_counts keys are normalised.
+- v11.py: "Vac -> ('O', 'Va')"; 'misspelt species key: f 0.0093359375', i.e. the mu=0 value.
+- Impact: moderate.
+
+M3 (wrong_result). Orbit labels are not unique; string-keyed interactions go silently to the last orbit with that label.
+- Location: label_to_idx in from_sublattice_defect_energies (about 1433) and from_orbit_eci (about 1294).
+- In a cubic perovskite with automatic labels the two inequivalent O-O pairs at distance a share one label: [(3,'pair:3.900A:O[phi1]-O[phi1]',3),(4,'pair:3.900A:O[phi1]-O[phi1]',6)].
+- v8_miss.py, V=0.3 eV given by label: 'pair energy O2(.5,0,0) with +x (through B): -0.0 with +y (not through B): 0.3'. from_orbit_eci by label sets only index [4].
+- The tuple selector raises correctly ('matched 2 pair orbits (expected 1)'); the string selector does not.
+- Impact: moderate to high for vacancy-ordering models. The B-bridged pair, usually the important one, gets zero interaction. Integer indices are safe.
+
+M4 (robustness). build_random_supercell_configuration rejects feasible compositions.
+- Location: about 2340-2370. Greedy random filling with no look-ahead raises 'Infeasible species_counts'.
+- v9.py, 32 sites, A=(La,Sr), B=(La,Ba), La16Sr8Ba8 (feasible): 'fail 90 /200'. A=(La,Pr,Sr), B=(La,Ba): 'fail 80 /200'. Nested lists (La,Pr,Ba)+(La,Ba): 0/200.
+- Impact: moderate. run_configurational_mc(species_counts=...) fails for about 40 % of seeds with a message blaming the user's input. sublattice_species_counts avoids it.
+
+M5 (wrong_result, minor). energy_tau_int_sweeps is in samples, not sweeps.
+- Location: cpp/cluster_expansion_eigen.hpp:763; no factor sample_interval_sweeps (default 2). The Python backend leaves it None.
+- v8_miss.py, 16x16: interval 1: 4.16(0.13); 2: 2.16(0.08); 4: 1.18(0.05); 8: 0.74(0.03).
+- Impact: low. The default result is half the true autocorrelation time in sweeps; the SEM uses blocking and is not affected.
+
+M6 (documentation, low).
+- evaluate_dilute_defect_equilibrium with a plain energy mapping sets every multiplicity to 1, so total_defects_per_prim is wrong unless sublattice_multiplicities is given: "mapping input default mults {'apical': 1.0, 'planar': 1.0}". The docstring does not state the default.
+- exact_configurational_thermodynamics with its default ensemble='canonical' and no counts sums over all compositions and still reports canonical: 'ensemble canonical, no counts: canonical 16'.
+
+Checked and found correct, own references:
+- Shells, coordination numbers, sign and single-sublattice alpha for L1_0, L1_2 and B2.
+- beta=0 entropy and mean energy for 25 random overlapping domain sets (entropy error 1e-15).
+- Exact finite-size multinomials rather than Stirling.
+- Canonical O/Va F and S against exact enumeration (within 0.3 meV and 0.004 kB).
+- TI formula with a dense grid (|dF|<=0.3 meV, and <=0.03 meV for Tc=2000 and 3000 K).
+- Fermi-Dirac f, Omega and S against 65536-state sums at V=0.
+- Defect energies E_f from the lattice-gas builder with automatic labels.
+
+### Found by the verifier of CEV (one agent, not cross-checked)
+
+Scripts for all items are in .
+
+M1. misleading_verification: the two "MC vs exact partition function" unit tests miss temperature errors of 20-30 %.
+Location: tests/test_cluster_expansion.py, test_coupled_cation_anion_swap_mc_detailed_balance_and_exact_enumeration and test_semi_grand_canonical_mc_and_warren_cowley_sro.
+I repeated both tests' own Hamiltonians, run lengths and z rule with the sampler at a scaled beta, 200 seed sets each (v_power.py):
+- beta x1.00: canonical rejects 3.5 %, semi-grand 1.5 % (false alarms).
+- beta x1.10: 27.0 % and 6.0 %. Shipped seeds pass both.
+- beta x1.20: 47.0 % and 42.5 %. Shipped seeds pass the canonical test.
+- beta x0.80: 5.5 % and 37.5 %. Shipped seeds pass both.
+- beta x0.70: 37.0 % and 75.0 %. Shipped seeds pass the canonical test.
+- beta x0.50: 99.5 % and 99.5 %.
+There are two causes:
+- The canonical reference occupancies at 600 K are 0.49988 and 0.49949, saturated at their maximum of 0.5. The site-preference comparison therefore carries almost no thermal signal.
+- batch_zscore puts energy (-0.18 or -0.08 eV) and occupancy (0.5) into one unweighted norm. In the semi-grand test, separate z values would reject beta x1.20 in 97 % of cases instead of 42.5 %, with a 5 % false-alarm rate.
+The negative control uses 1800 K against 600 K, a factor of 3, so it does not reveal this. Source mutants a1 (canonical beta x0.9), a2 (canonical beta x0.8) and a3 (semi-grand beta x0.8) pass all 11 tests. Only CheckRecord 2 catches a2 (z = 8.1).
+
+M2. misleading_verification: CheckRecord 1 names "held-out ECI recovery" as its reference, but never compares an ECI.
+Location: src/equipoise/cross_check.py:5199-5200.
+Only the hold-out energy RMSE enters, and predictions use multiplicity_weighted_eci_eV. With mutant f1 (eci_eV = w_fit, not divided by multiplicity, so the pair ECIs are twice too large) the record stays at 6.915571956829234e-11 and passes. The known values 0.09, -0.09, 0.025, 0.025 and 0 are in the code and could be compared directly. Only CheckRecord 2 caught f1 (z = 30.8); no unit test did.
+
+M3. misleading_verification: the fit-quality numbers a user reads are tested only by one-sided limits on noise-free data.
+All of these pass everything:
+- f2: hold-out RMSE 1000x too small, eV reported as meV. CheckRecord 1 then improves to 6.9e-14.
+- f3: training RMSE 1000x too small.
+- f4: LASSO CV error taken on training folds, 14.9 -> 2.2 meV in my probe.
+- f5: alpha='auto' always returns 10.
+One test with known added noise, asserting that hold-out RMSE is close to the noise level, would catch f2, f3 and f4.
+
+M4. misleading_verification: coverage gaps (v_cov.py, 11 tests + CE block, C++ extension present).
+- 2592 of 3061 lines are executed.
+- Never executed: CompiledSupercellHamiltonian.delta_energy_swap_eV (0/8 lines) and predict_total_energy_eV (0/13).
+- Also never executed: every triplet branch in total energy, single-flip dE and compilation; ridge alpha='auto'; OLS; initial_structure_or_occ; the mu > E_f branch.
+- In the C++ job the Python canonical kernel never runs. In the python-only job the swap dE runs, but in the tests only on Hamiltonians where no pair joins swappable sites.
+
+M5. documentation: compute_correlation_vector states that correlations lie in [-1, +1].
+Location: src/equipoise/cluster_expansion.py:1094.
+This is false for sites with 3 or more species, because the basis values reach sqrt(3/2) and -sqrt(2). With all-Pr on a La/Pr/Ba site I got a minimum of -2.000 and a maximum of 2.000 (v_thr.py). Energies are unaffected.
+
+Checked and found correct:
+- Energies with pairs and triplets, 3 species + binary, against my own geometric enumeration: difference < 3e-13 eV.
+- E, C_V, x and F of both backends against that enumeration (90 states): |z| <= 1.6. The reported SEM is 0.81-1.01 of the seed scatter. The lowest energy is exact.
+- Chemical-potential gauge invariance for ridge (auto and fixed alpha), LASSO and OLS with shifts of 2500 and 37000 eV/Sr: LOOCV, hold-out and alpha agree to all printed digits.
+- Thread invariance for 1, 2 and 4 threads: 48 comparisons, both ensembles, swap intervals 1 and 3, all reported fields including SEM, tau, SRO and F. 0 differences.
+- Both backends run in CI, in the python-only job and the linux-cpp20 job.

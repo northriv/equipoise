@@ -194,6 +194,160 @@ def _():
     r = [f.run_flex_temperature_sweep(_sq(-.15), fp.hubbard_kernel([0], 5.), [.1], density=1., nk=8, n_freqs=[24], flex_tol=1e-4, flex_max_iter=40, flex_diis_history=0, use_cpp=c, gap_n_eig=1, nk_fs=8).points[0].refusal_reason for c in (True, False)]
     return r[0] == r[1] == "normal_state_not_converged", f"C++ {r[0]!r}, NumPy {r[1]!r}"
 
+# ---------------------------------------------------------------- cluster_expansion
+def _cs(lat, sites):
+    import numpy as np, equipoise as eq
+    lat = np.asarray(lat, float)
+    return eq.CrystalStructure(lattice_vectors_angstrom=lat, formula="X", sites=[eq.CrystalSite(i, l, e, tuple(map(float, f)), tuple(float(x) for x in np.asarray(f, float) @ lat)) for i, (l, e, f) in enumerate(sites)])
+_SQ = ([[3,0,0],[0,3,0],[0,0,10]], [("X", "O", (0,0,0))])
+def _perov(noise=0., seed=0):
+    import numpy as np
+    r = np.random.default_rng(seed); a = 3.9
+    s = [("A","La",(.5,.5,.5)), ("B","Ni",(0,0,0)), ("O","O",(.5,0,0)), ("O","O",(0,.5,0)), ("O","O",(0,0,.5))]
+    return _cs(np.eye(3)*a, [(l, e, tuple(np.array(f) + r.normal(0, noise, 3)/a)) for l, e, f in s])
+
+@check("CE-1", "independent sites: f = 1/(1+exp((E_f-mu)/kT)) with E_f=0.40, mu=0.35 eV, 1000 K; same answer for a model and its compiled Hamiltonian (refusal ok)")
+def _():
+    import equipoise as eq
+    c = eq.build_cluster_space(_cs(*_SQ), {"X": ("O","Va")}, pair_cutoff_angstrom=0.); mod = eq.build_defect_lattice_gas_ce(c, {"X": .40}); h = eq.compile_supercell_hamiltonian(mod, (2,2,1))
+    f = 1/(1 + math.exp(.05/(KB*1000))); out = []
+    for obj, kw in ((mod, {"supercell_dims": (2,2,1)}), (h, {})):
+        try: out.append(eq.exact_configurational_thermodynamics(obj, chemical_potentials_eV={"Va": .35}, ensemble="semi_grand_canonical", temperatures_K=(1000.,), **kw)["points"][0]["sublattice_occupancies"]["X"]["Va"])
+        except ValueError as e: out.append(f); note = str(e)
+    return all(abs(x - f) < 1e-3 for x in out), f"model {out[0]:.4f}, compiled Hamiltonian {out[1]:.4f} (exact {f:.4f})"
+
+@check("CE-2", "a string label shared by two inequivalent O-O pairs (through B and not) must set both or be refused")
+def _():
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_perov(), {"O": ("O","Va")}, pair_cutoff_angstrom=4.); labs = [o.label for o in c.orbits]
+    dup = [l for l in set(labs) if labs.count(l) > 1]
+    if not dup: return True, "all labels are unique"
+    try: m = eq.ClusterExpansionModel.from_orbit_eci(c, {dup[0]: .1})
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    n = int(np.count_nonzero(m.eci_eV)); return n == labs.count(dup[0]), f"label {dup[0]!r} names {labs.count(dup[0])} orbits, {n} was set"
+
+@check("CE-3", "random rocksalt (La,Ba)(O,F), 50:50 on each sublattice: Warren-Cowley alpha = 0 within sampling noise")
+def _():
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_cs([[0,2.6,2.6],[2.6,0,2.6],[2.6,2.6,0]], [("A","La",(0,0,0)), ("X","O",(.5,.5,.5))]), {"A": ("La","Ba"), "X": ("O","F")}, pair_cutoff_angstrom=0.)
+    mp = eq.build_supercell_mapping(c, (8,8,8)); r = np.random.default_rng(1); u = np.asarray(mp.sc_to_prim_site); occ = np.zeros(len(u), int)
+    for s in (0, 1): i = np.flatnonzero(u == s); occ[r.permutation(i)[:len(i)//2]] = 1
+    sh = eq.compute_warren_cowley_sro(mp, occ, cutoff_angstrom=4.); a1 = sh[0]["warren_cowley_alpha"]["Ba-F"]; a2 = sh[1]["warren_cowley_alpha"]["La-Ba"]
+    return abs(a1) < .15 and abs(a2) < .15, f"shell 1 Ba-F {a1:+.2f}, shell 2 La-Ba {a2:+.2f} (exact 0)"
+
+@check("CE-4", "Monte Carlo alpha_1(T) against a full enumeration of the 4x4 square alloy (12870 states); 12 seeds, scatter must shrink with run length")
+def _():
+    import itertools, numpy as np, equipoise as eq
+    J = .02; idx = np.arange(16).reshape(4, 4); S = np.ones((12870, 16))
+    for k, t in enumerate(itertools.combinations(range(16), 8)): S[k, list(t)] = -1
+    b = sum((S*S[:, np.roll(idx, 1, ax).ravel()]).sum(1) for ax in (0, 1)); w = np.exp(-J*(b - b.min())/(KB*900)); ref = float((w*b).sum()/w.sum()/32)
+    c = eq.build_cluster_space(_cs(*_SQ), {"X": ("O","F")}, pair_cutoff_angstrom=3.1); m = eq.ClusterExpansionModel.from_orbit_eci(c, {2: J}); a = []
+    for s in range(12):
+        r = eq.run_configurational_mc(m, supercell_dims=(4,4,1), species_counts={"O": 8, "F": 8}, temperatures_K=(900.,), n_production_sweeps=6000, compute_free_energy=False, sro_cutoff_angstrom=3.1, seed=s, n_threads=1)
+        a.append(r.points[0].warren_cowley_shells[0]["warren_cowley_alpha"]["O-F"])
+    a = np.array(a); return abs(a.mean() - ref) < .03 and a.std(ddof=1) < .03, f"mean {a.mean():+.3f}, seed scatter {a.std(ddof=1):.3f} (exact mean {ref:+.3f})"
+
+@check("CE-5", "F and S from thermodynamic integration (default temperatures) against a full enumeration of the 4x4 Ising square, J = 0.16 eV (a warning is ok)")
+def _():
+    import itertools, numpy as np, equipoise as eq
+    J = .16; idx = np.arange(16).reshape(4, 4); S = np.ones((12870, 16))
+    for k, t in enumerate(itertools.combinations(range(16), 8)): S[k, list(t)] = -1
+    E = J*sum((S*S[:, np.roll(idx, 1, ax).ravel()]).sum(1) for ax in (0, 1)); c = eq.build_cluster_space(_cs(*_SQ), {"X": ("O","F")}, pair_cutoff_angstrom=3.1); m = eq.ClusterExpansionModel.from_orbit_eci(c, {2: J})
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); r = eq.run_configurational_mc(m, supercell_dims=(4,4,1), species_counts={"O": 8, "F": 8}, n_production_sweeps=20000, n_threads=1)
+    out = []
+    for p in r.points:
+        bt = 1/(KB*p.temperature_K); lz = np.log(np.exp(-bt*(E - E.min())).sum()) - bt*E.min(); u = (E*np.exp(-bt*(E - E.min()))).sum()/np.exp(-bt*(E - E.min())).sum()
+        out.append((p.temperature_K, p.free_energy_eV_per_prim + lz/bt/16, p.entropy_kB_per_prim, (bt*u + lz)/16))
+    bad = max(out, key=lambda q: abs(q[1])); return bool(wl) or (abs(bad[1]) < 1e-3 and all(abs(q[2]-q[3]) < .02 for q in out)), f"T={bad[0]:.0f} K: F error {1e3*bad[1]:+.1f} meV/cell, S {bad[2]:+.3f} kB (exact {bad[3]:.3f}), warnings {len(wl)}"
+
+def _fit_data(n, seed, noise):
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_cs([[0,2,2],[2,0,2],[2,2,0]], [("X","Al",(0,0,0))]), {"X": ("Al","Ni","Ti")}, pair_cutoff_angstrom=6.); mp = eq.build_supercell_mapping(c, (2,2,2)); r = np.random.default_rng(seed)
+    e = r.normal(0, .05, len(c.orbits)); m = eq.ClusterExpansionModel.from_orbit_eci(c, e); h = eq.compile_supercell_hamiltonian(m, (2,2,2)); out = []
+    for _ in range(n): o = r.integers(0, 3, 8); out.append((mp.decode_structure(o), h.total_energy_eV(o) + 8*r.normal(0, noise)))
+    return c, out
+
+@check("CE-6", "leave-one-out RMSE by explicit refits at the same alpha, 10 structures for 15 orbits, default alpha='auto' (nan/None = 'undefined' is ok)")
+def _():
+    import numpy as np, equipoise as eq
+    c, d = _fit_data(10, 2, .003); f = eq.fit_cluster_expansion(c, d); z = f.certificate; err = []
+    for i in range(len(d)):
+        g = eq.fit_cluster_expansion(c, d[:i] + d[i+1:], alpha=z.regularization_alpha); err.append((g.predict_total_energy_eV(d[i][0]) - d[i][1])/8*1e3)
+    ref = float(np.sqrt(np.mean(np.square(err)))); q = z.loocv_rmse_meV_per_prim
+    return q is None or not math.isfinite(q) or abs(q/ref - 1) < .05, f"{len(c.orbits)} orbits, alpha {z.regularization_alpha:.1e}: reported LOOCV {q:.1f} meV, explicit refits {ref:.1f} meV"
+
+@check("CE-7", "one training energy is NaN: must be refused")
+def _():
+    import numpy as np, equipoise as eq
+    c, d = _fit_data(24, 3, .001); d[5] = (d[5][0], float("nan"))
+    try: f = eq.fit_cluster_expansion(c, d)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return False, f"accepted; max |ECI| = {np.max(np.abs(f.eci_eV)):.3g} eV"
+
+@check("CE-8", "two inequivalent O sites share one label, E_f = 0.80 eV each: vacancy fraction exp(-E_f/kT) at 1000 K")
+def _():
+    import equipoise as eq
+    c = eq.build_cluster_space(_cs([[3.9,0,0],[0,3.9,0],[0,0,9]], [("M","Ni",(0,0,0)), ("O","O",(.5,0,0)), ("O","O",(0,.5,0)), ("O","O",(0,0,.25)), ("O","O",(0,0,.75))]), {"O": ("O","Va")}, pair_cutoff_angstrom=0., sublattice_labels={"O": "O"})
+    r = eq.evaluate_dilute_defect_equilibrium(eq.build_defect_lattice_gas_ce(c, {"O": .80}), (1000.,)); x = 1/(1 + math.exp(.8/(KB*1000)))
+    q = float(r.sublattice_defect_fractions["O"][0]); return abs(q/x - 1) < .01, f"fraction {q:.2e} (exact {x:.2e}), E_f used {r.sublattice_formation_energies_eV['O']:.2f} eV"
+
+@check("CE-9", "isolated-defect energy = E(one defect) - E(perfect) of the same model, triplet term included (refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_cs(*_SQ), {"X": ("O","Va")}, pair_cutoff_angstrom=3.1, triplet_cutoff_angstrom=4.3); tr = [o.orbit_index for o in c.orbits if o.order == 3]
+    m = eq.ClusterExpansionModel.from_orbit_eci(c, {1: -.3, tr[0]: .01}); h = eq.compile_supercell_hamiltonian(m, (6,6,1)); o = np.zeros(36, int); e0 = h.total_energy_eV(o); o[0] = 1; e = h.total_energy_eV(o) - e0
+    try: q = list(eq.evaluate_dilute_defect_equilibrium(m, (1000.,)).sublattice_formation_energies_eV.values())[0]
+    except ValueError as x: return True, f"refused: {str(x)[:80]}"
+    return abs(q - e) < 1e-6, f"E_f {q:.3f} eV, energy difference {e:.3f} eV"
+
+@check("CE-10", "La16 Sr8 Ba8 on A=(La,Sr) x16, B=(La,Ba) x16 is feasible (A: La8Sr8, B: La8Ba8), so no seed may fail")
+def _():
+    import equipoise as eq
+    c = eq.build_cluster_space(_cs([[4,0,0],[0,4,0],[0,0,4]], [("A","La",(0,0,0)), ("B","La",(.5,.5,.5))]), {"A": ("La","Sr"), "B": ("La","Ba")}, pair_cutoff_angstrom=0.); mp = eq.build_supercell_mapping(c, (4,4,1)); bad = 0
+    for s in range(100):
+        try: eq.build_random_supercell_configuration(mp, {"La": 16, "Sr": 8, "Ba": 8}, seed=s)
+        except ValueError: bad += 1
+    return bad == 0, f"'infeasible' for {bad}/100 seeds"
+
+@check("CE-11", "O-O pairs within 3.2 A in cubic perovskite: 12 per cell (3 sites x 8 neighbours / 2); site noise 2e-4 A must not change the count (refusal or warning ok)")
+def _():
+    import equipoise as eq
+    out = []
+    for sd in range(20):
+        with warnings.catch_warnings(record=True) as wl:
+            warnings.simplefilter("always")
+            try: c = eq.build_cluster_space(_perov(2e-4, sd), {"O": ("O","Va")}, pair_cutoff_angstrom=3.2)
+            except ValueError: continue
+        if not wl: out.append(sum(o.multiplicity for o in c.orbits if o.order == 2))
+    return all(n == 12 for n in out), f"pairs per cell over {len(out)} noisy cells: {sorted(set(out))}, wrong in {sum(n != 12 for n in out)}"
+
+@check("CE-12", "integrated autocorrelation time in sweeps cannot depend on how often the energy is recorded (C++ backend)")
+def _():
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_cs(*_SQ), {"X": ("O","F")}, pair_cutoff_angstrom=3.1); m = eq.ClusterExpansionModel.from_orbit_eci(c, {2: -.038}); t = {}
+    for si in (1, 4):
+        v = [eq.run_configurational_mc(m, supercell_dims=(12,12,1), species_counts={"O": 72, "F": 72}, temperatures_K=(1150.,), n_production_sweeps=12000, sample_interval_sweeps=si, enable_parallel_tempering=False, compute_free_energy=False, sro_cutoff_angstrom=0., seed=s, n_threads=1).points[0].energy_tau_int_sweeps for s in range(4)]
+        if v[0] is None: return True, "not reported by this backend"
+        t[si] = float(np.mean(v))
+    return abs(t[4]/t[1] - 1) < .35, f"tau = {t[1]:.2f} (every sweep), {t[4]:.2f} (every 4th sweep)"
+
+@check("CE-13", "3 % tetragonal strain (documented limit 12 %) is the same strain in every supercell basis: all Hermite-form fcc cells with 4 to 8 atoms must encode")
+def _():
+    import numpy as np, equipoise as eq
+    c = eq.build_cluster_space(_cs([[0,2,2],[2,0,2],[2,2,0]], [("X","Al",(0,0,0))]), {"X": ("Al","Ni")}, pair_cutoff_angstrom=3.); F = np.diag([.97, .97, 1.03]); bad = n = 0
+    for det in (4, 6, 8):
+        for a in range(1, det+1):
+            for b in range(1, det//a+1):
+                if det % (a*b) or (det % a): continue
+                q = det//(a*b)
+                for x in range(b):
+                    for y in range(q):
+                        mp = eq.build_supercell_mapping(c, [[a,0,0],[x,b,0],[y,0,q]]); st = mp.decode_structure(np.zeros(det, int)); L = np.asarray(st.lattice_vectors_angstrom) @ F; n += 1
+                        try: mp.encode_structure(_cs(L, [("X", "Al", s.frac_coords) for s in st.sites]))
+                        except ValueError: bad += 1
+    return bad == 0, f"{bad} of {n} cells rejected"
+
 # ---------------------------------------------------------------- 6c83ea9: vapor growth and synthesis modules
 @check("SY-1", "Nd2O3 dissolves in acid; without any dissolved Nd species the answer is unknown (refusal ok)")
 def _():
