@@ -1,0 +1,114 @@
+--- a/src/equipoise/phase_stability.py
++++ b/src/equipoise/phase_stability.py
+@@ -468,7 +468,7 @@
+     """
+     m, n = A.shape
+     B = list(basis)
+-    for _ in range(max_iter):
++    for _it in range(max(max_iter, 50 * n)):
+         Ab = A[:, B]
+         try:
+             xb = np.linalg.solve(Ab, b)
+@@ -480,10 +480,15 @@
+         rc[B] = 0.0
+         # Bland's rule: smallest index with strictly negative reduced cost
+         entering = -1
+-        for j in range(n):
++        if _it < 200 + 5 * m:
++            j = int(np.argmin(rc))
+             if rc[j] < -tol:
+                 entering = j
+-                break
++        else:
++            for j in range(n):
++                if rc[j] < -tol:
++                    entering = j
++                    break
+         if entering < 0:
+             x = np.zeros(n, dtype=np.float64)
+             x[B] = np.maximum(0.0, xb)
+@@ -494,7 +499,7 @@
+         leave_pos = -1
+         min_ratio = math.inf
+         for i in range(m):
+-            if d[i] > tol:
++            if d[i] > max(tol, 1.0e-9 * float(np.max(np.abs(d)))):
+                 ratio = max(0.0, float(xb[i])) / float(d[i])
+                 if ratio < min_ratio - tol or (
+                     abs(ratio - min_ratio) <= tol and (leave_pos < 0 or B[i] < B[leave_pos])
+@@ -506,13 +511,7 @@
+             return False, np.zeros(n, dtype=np.float64), B, y
+         B[leave_pos] = entering
+ 
+-    # Fallback if max_iter reached
+-    Ab = A[:, B]
+-    xb = np.linalg.solve(Ab, b)
+-    y = np.linalg.solve(Ab.T, c[B])
+-    x = np.zeros(n, dtype=np.float64)
+-    x[B] = np.maximum(0.0, xb)
+-    return True, x, B, y
++    raise RuntimeError("simplex iteration limit reached before optimality")
+ 
+ 
+ def _solve_nonnegative_lp_simplex(
+@@ -541,7 +540,7 @@
+     if s_max <= 1.0e-14:
+         return {"feasible": False}
+     rank = int(np.sum(s > 1.0e-12 * s_max))
+-    Ur = U[:, :rank]
++    Ur = U[:, :rank] if rank < A_in.shape[0] else np.eye(rank)
+     b_proj = Ur @ (Ur.T @ b_in)
+     if float(np.max(np.abs(b_in - b_proj))) > 1.0e-9:
+         return {"feasible": False}
+@@ -1598,7 +1597,7 @@
+         signed_probe_meV_at = float(probe_pt.energy_above_hull_meV_per_atom)
+ 
+     dh_probe_fu = signed_probe_meV_at * 1.0e-3 * probe_entry.atoms_per_fu
+-    marginal_dh = float((dh_probe_fu - (1.0 - eps) * dh_host_fu) / (eps * y_ref))
++    marginal_dh = float((dh_probe_fu - dh_host_fu) / (eps * y_ref))
+ 
+     probe_decomp = {str(k): float(v) for k, v in probe_pt.decomposition_formula_coefficients.items()}
+     competing_sinks = {
+--- a/src/equipoise/melt_growth.py
++++ b/src/equipoise/melt_growth.py
+@@ -420,7 +420,7 @@
+             g_bar = float(np.dot(y, g))
+             grad_u = y[:-1] * (g[:-1] - g_bar)
+             res_kkt = _kkt_residual(y)
+-            if res_kkt <= tol and float(np.max(np.abs(grad_u))) <= tol:
++            if res_kkt <= max(tol, 1.0e-4 * kbt):
+                 break
+ 
+             # Exact Jacobian J_{ia} = dy_i / du_a = y_i * (delta_{ia} - y_a), M_{ij} = kbt/y_i delta_{ij} + omega_{ij}
+@@ -468,6 +468,31 @@
+             if not accepted:
+                 break
+ 
++        # polish in ln(y): every row of the KKT system is O(kT), however dilute the species is
++        yp = np.maximum(y, 1.0e-300)
++        lam = float(np.dot(yp, -eff_drive + kbt * np.log(yp) + omega_mat @ yp))
++        for _ in range(60):
++            r = -eff_drive + kbt * np.log(yp) + omega_mat @ yp - lam
++            k = np.zeros((n_s + 1, n_s + 1), dtype=np.float64)
++            k[:n_s, :n_s] = kbt * np.eye(n_s) + omega_mat * yp[None, :]
++            k[:n_s, n_s] = -1.0
++            k[n_s, :n_s] = yp
++            rhs = np.append(-r, 1.0 - float(np.sum(yp)))
++            try:
++                dz = np.linalg.solve(k, rhs)
++            except np.linalg.LinAlgError:
++                break
++            fac = min(1.0, 2.0 / max(1.0e-300, float(np.max(np.abs(dz[:n_s])))))
++            yp = np.maximum(yp * np.exp(fac * dz[:n_s]), 1.0e-300)
++            lam += fac * float(dz[n_s])
++            if fac == 1.0 and float(np.max(np.abs(dz[:n_s]))) < 1.0e-13:
++                break
++        yp /= float(np.sum(yp))
++        mu = -eff_drive + kbt * np.log(yp) + omega_mat @ yp
++        res = float(np.max(mu) - np.min(mu))
++        f_new = _free_energy(yp)
++        if math.isfinite(res) and res <= _kkt_residual(y) + 1.0e-14 and f_new <= f_cur + 1.0e-9:
++            return yp, f_new, res
+         return y, f_cur, _kkt_residual(y)
+ 
+     # Seed 0: Boltzmann initial guess
