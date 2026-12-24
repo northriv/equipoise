@@ -532,6 +532,376 @@ def _():
     m = g.FermionGraphModel(3, [(0,1,100.), (1,2,100.)], U=200., n_elec=2); q = t.run_fermion_ftlm_thermodynamics(m, [300.], compute_observables=False).double_occupancy
     v = None if q is None else float(q[0]); return v is None or v != v, f"double_occupancy = {v}"
 
+# ---------------------------------------------------------------- SSE quantum Monte Carlo
+_kb, _mub = KB*1e3, 5.7883818060e-2
+class _SpinED:
+    """Dense S=1/2 diagonalisation, H = sum_b [Jxy (SxSx+SySy) + Jz SzSz] - sum_i h.S_i; bond = (u, v, (Jxy, Jxy, Jz)[, vector]); tw = twist per unit length about z."""
+    def __init__(s, n, bonds, h=(0., 0., 0.), tw=None):
+        import numpy as np
+        s.n, D = n, 2**n; k = np.arange(D); s.sz = np.array([.5 - (k >> i & 1) for i in range(n)]); H = np.zeros((D, D), complex)
+        for u, v, J, *d in bonds:
+            H[k, k] += J[2]*s.sz[u]*s.sz[v]; m = k[(k >> u & 1) != (k >> v & 1)]; p = float(np.dot(tw, d[0])) if tw is not None else 0.
+            H[m ^ (1 << u) ^ (1 << v), m] += J[0]/2*np.exp(1j*p*2*s.sz[u][m])
+        for i in range(n): H[k, k] -= h[2]*s.sz[i]; H[k ^ (1 << i), k] -= (h[0] + 2j*s.sz[i]*h[1])/2
+        s.E, s.V = np.linalg.eigh(H) if tw is None else (np.linalg.eigvalsh(H), None)
+    def w(s, T):
+        import numpy as np
+        p = np.exp(-(s.E - s.E[0])/(_kb*T)); return p/p.sum()
+    def F(s, T):
+        import numpy as np
+        return s.E[0] - _kb*T*math.log(np.exp(-(s.E - s.E[0])/(_kb*T)).sum())
+    def mean(s, diag, T): return float(diag@abs(s.V)**2@s.w(T))
+    def sq(s, ph, T): return s.mean(abs(sum(c*s.sz[i] for i, c in enumerate(ph)))**2, T)/s.n
+def _rho(n, bonds, T, area, e=.02):
+    """in-plane stiffness (mean of x and y, or x only for a chain) = d2F/dphi2 / area from an explicit twist"""
+    ax = [a for a in (0, 1) if any(abs(b[3][a]) > 1e-9 for b in bonds)]; f0 = _SpinED(n, bonds).F(T)
+    return sum(2*(_SpinED(n, bonds, tw=[e*(k == a) for k in range(3)]).F(T) - f0)/e**2 for a in ax)/len(ax)/area
+def _cell(vec, tau, bonds, shape, **k):
+    import numpy as np, equipoise as eq
+    return eq.CrystalSpinGraph.from_unit_cell(vec, tau, [(a, b, s, {"J_tensor": np.diag(J)}) for a, b, s, J in bonds], shape=shape, **k).to_spec()
+def _qmc(sp, T, seeds=4, **k):
+    """mean over seeds and its standard error for one result field"""
+    import numpy as np, equipoise as eq
+    R = [eq.run_sse_thermodynamics(sp, [T], seed=s, **{"n_therm": 400, "n_sweeps": 3000, **k}) for s in range(seeds)]
+    def get(name): v = np.array([np.asarray(getattr(r, name))[0] for r in R], float); return v.mean(0), v.std(0, ddof=1)/seeds**.5
+    return get
+_AF, _A2 = (1., 1., 1.), [.5, .75**.5]
+_warned = lambda wl: any(issubclass(w.category, (UserWarning, RuntimeWarning)) for w in wl)
+
+@check("QM-1", "built-in honeycomb family, 2x2 torus: S(q) at the three M points is equal by C3 symmetry, 0.1449 from my own diagonalisation")
+def _():
+    import numpy as np, equipoise as eq
+    d = [np.array([0, 3**-.5]), np.array([-.5, -.5/3**.5]), np.array([.5, -.5/3**.5])]; c = [d[1]-d[0], d[2]-d[0]]; ix = lambda i, j, s: 2*(2*(i % 2) + j % 2) + s
+    pos = [i*c[0] + j*c[1] + s*d[0] for i in (0, 1) for j in (0, 1) for s in (0, 1)]; ed = _SpinED(8, [(ix(i, j, 0), ix(i+a, j+b, 1), _AF) for i in (0, 1) for j in (0, 1) for a, b in ((0,0), (1,0), (0,1))])
+    b1, b2 = 2*math.pi*np.array([1, -3**-.5]), 2*math.pi*np.array([0, 2/3**.5]); Q = [b1/2, b2/2, (b1+b2)/2]; ref = [ed.sq(np.exp(1j*np.array(pos)@q), 3.) for q in Q]
+    s, e = _qmc(eq.SpinModelSpec(family="kitaev_heisenberg", l1=2, l2=2, boundary="torus", J=1., K=0.), 3., q_vectors=[list(q) + [0.] for q in Q], n_sweeps=8000)("equal_time_sq_zz")
+    return all(abs(a - b) < .01 for a, b in zip(s, ref)), "M1, M2, M3: " + ", ".join(f"{x:.4f}" for x in s) + f" (exact {ref[0]:.4f} for all)"
+
+@check("QM-2", "easy-plane ferromagnet, built-in triangular 3x3 torus: stiffness from my own twisted diagonalisation")
+def _():
+    import equipoise as eq
+    J = (-1., -1., 0.); b = [(3*i+j, 3*((i+a) % 3)+(j+c) % 3, J, (a+.5*c, .75**.5*c, 0.)) for i in range(3) for j in range(3) for a, c in ((1,0), (0,1), (-1,1))]
+    ref = _rho(9, b, 3., 9*.75**.5); s, e = _qmc(eq.SpinModelSpec(family="triangular_2d", l1=3, l2=3, J=-1., Jz=0., boundary="torus"), 3.)("spin_stiffness_2d_meV")
+    return abs(s - ref) < .03*ref, f"rho = {s:.4f} +- {e:.4f} meV (exact {ref:.4f})"
+
+@check("QM-3", "the same 4-site ring as four 1-site cells or two 2-site cells: stiffness from my own twisted diagonalisation")
+def _():
+    ref = _rho(4, [(i, (i+1) % 4, _AF, (1., 0., 0.)) for i in range(4)], 3., 4.)
+    a = _qmc(_cell([[1.]], [[0.]], [(0, 0, (1,), _AF)], (4,)), 3., n_sweeps=8000)("spin_stiffness_2d_meV")[0]; b = _qmc(_cell([[2.]], [[0.], [1.]], [(0, 1, (0,), _AF), (1, 0, (1,), _AF)], (2,)), 3., n_sweeps=8000)("spin_stiffness_2d_meV")[0]
+    return max(abs(a-ref), abs(b-ref)) < .04*ref, f"four cells {a:.4f}, two cells {b:.4f} meV (exact {ref:.4f})"
+
+@check("QM-4", "honeycomb cylinders open along one or the other lattice direction are mirror images: equal stiffness")
+def _():
+    import equipoise as eq
+    v = [_qmc(eq.SpinModelSpec(family="kitaev_heisenberg", l1=4, l2=4, bc_x=x, bc_y=y, J=1., K=0.), 2., n_sweeps=8000)("spin_stiffness_2d_meV")[0] for x, y in (("periodic", "open"), ("open", "periodic"))]
+    return abs(v[0]/v[1] - 1) < .1, f"{v[0]:.4f} and {v[1]:.4f} meV"
+
+@check("QM-5", "the stiffness (meV) of one square layer cannot depend on the lattice constant or on writing it as a 3D cell")
+def _():
+    a = _qmc(_cell([[1.,0],[0,1.]], [[0.,0]], [(0,0,(1,0),_AF), (0,0,(0,1),_AF)], (4,4)), 3.)("spin_stiffness_2d_meV")[0]
+    b = _qmc(_cell([[4.,0,0],[0,4.,0],[0,0,10.]], [[0.,0,0]], [(0,0,(1,0,0),_AF), (0,0,(0,1,0),_AF)], (4,4,1), bc=("periodic","periodic","open")), 3.)("spin_stiffness_2d_meV")[0]
+    return abs(b/a - 1) < .1, f"2D cell {a:.4f} meV, 3D cell with a=4 A {b:.4f} meV"
+
+@check("QM-6", "field map of a 6-spin ring, g=(3.68, 3.68, 2.44), H along x: dM/dH at H=0 from my own diagonalisation")
+def _():
+    import numpy as np, equipoise as eq
+    J = (.421,)*3; F = lambda h: _SpinED(6, [(i, (i+1) % 6, J) for i in range(6)], (3.68*_mub*h, 0., 0.)).F(4.)/6; ref = -(F(.1) - 2*F(0.) + F(-.1))/.01/_mub
+    r = eq.scan_sse_thermodynamic_map(_cell([[1.]], [[0.]], [(0,0,(1,),J)], (6,)), [2., 4., 8.], [0., .5, 1.], field_direction=(1,0,0), g_tensor_override=np.diag([3.68,3.68,2.44]), n_therm=400, n_sweeps=4000)
+    x = np.asarray(r.susceptibility_dMdH_muB_per_T); x = x if x.shape == (3, 3) else x.T; return abs(x[1,0]/ref - 1) < .05, f"dM/dH(4 K, H=0) = {x[1,0]:.4f} muB/T (exact {ref:.4f}); at 0.5 T {x[1,1]:.4f}"
+
+@check("QM-7", "field at 45 degrees to the g axes, 3 T: moment along the field from my own diagonalisation")
+def _():
+    import numpy as np, equipoise as eq
+    J = (.421,)*3; g = np.diag([3.68,3.68,2.44]); b = np.array([1., 0., 1.])/2**.5
+    F = lambda h: _SpinED(6, [(i, (i+1) % 6, J) for i in range(6)], _mub*h*b@g).F(4.)/6; ref = -(F(3.05) - F(2.95))/.1/_mub
+    m, e = _qmc(_cell([[1.]], [[0.]], [(0,0,(1,),J)], (6,)), 4., field_tesla=3*b, g_tensor_override=g, n_sweeps=8000)("magnetization_per_site_muB")
+    return abs(m/ref - 1) < .02, f"M = {m:.4f} +- {e:.4f} muB (exact {ref:.4f})"
+
+@check("QM-8", "easy-axis ferromagnetic ring in a small field: m/m_sat = +0.981 from my own diagonalisation (a warning is ok)")
+def _():
+    import numpy as np, equipoise as eq
+    J = (-.3, -.3, -1.); ed = _SpinED(8, [(i, (i+1) % 8, J) for i in range(8)], (0., 0., .05)); ref = 2*ed.mean(ed.sz.sum(0), 1.)/8
+    sp = _cell([[1.]], [[0.]], [(0,0,(1,),J)], (8,), B_field=(0., 0., .05))
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always"); R = [eq.run_sse_thermodynamics(sp, [1.], seed=s) for s in range(20)]
+    m = np.array([r.magnetization_per_site_muB[0] for r in R]); e = np.array([r.magnetization_err_muB[0] for r in R]); k = int(np.argmin(m))
+    return _warned(wl) or bool((np.abs(m - ref) < 5*e + .02).mean() > .9), f"{int((m < 0).sum())} of 20 seeds have the wrong sign, e.g. {m[k]:+.4f} +- {e[k]:.4f} (exact {ref:+.4f})"
+
+@check("QM-9", "Ising antiferromagnetic ring: the staggered structure factor is the large one (own diagonalisation)")
+def _():
+    J = (0., 0., 1.); ref = _SpinED(8, [(i, (i+1) % 8, J) for i in range(8)]).sq([(-1.)**i for i in range(8)], 4.); s, e = _qmc(_cell([[1.]], [[0.]], [(0,0,(1,),J)], (8,)), 4., n_sweeps=8000)("staggered_structure_factor_zz")
+    return abs(s/ref - 1) < .05, f"S_staggered = {s:.4f} (exact {ref:.4f})"
+
+@check("QM-10", "S(q,w) from a grid with only w >= 0, as in the package's MCP example: same as on a symmetric grid, or refused")
+def _():
+    import numpy as np, equipoise as eq
+    r = eq.run_sse_thermodynamics(_cell([[1.]], [[0.]], [(0,0,(1,),_AF)], (8,)), [.5/_kb], q_vectors=[[math.pi]], n_matsubara=16, n_sweeps=20000, seed=4); out = []
+    for w in (np.linspace(-6, 6, 241), np.linspace(0, 6, 121)):
+        try: c = eq.continue_sse_dynamical_structure_factor(r, omegas_meV=w); out.append(float(c.sqw_zz_per_meV[0, int(np.argmin(np.abs(c.omegas_meV)))]))
+        except ValueError as x: return True, f"refused: {str(x)[:80]}"
+    return abs(out[1]/out[0] - 1) < .25, f"S(pi, w=0) = {out[0]:.2f} (grid -6..6), {out[1]:.2f} (grid 0..6)"
+
+@check("QM-11", "8-spin ring, J=10 meV, T up to 60 K: exact u(T), C(T) put in, the reconstruction must give C(T) back")
+def _():
+    import numpy as np, dataclasses, equipoise as eq
+    ed = _SpinED(8, [(i, (i+1) % 8, (10.,)*3) for i in range(8)]); T = np.array([5., 10., 15., 20., 30., 40., 60.]); u = np.array([ed.w(t)@ed.E for t in T]); c = np.array([8.314462618*(ed.w(t)@ed.E**2 - x**2)/(_kb*t)**2 for t, x in zip(T, u)])/8
+    r = eq.run_sse_thermodynamics(_cell([[1.]], [[0.]], [(0,0,(1,),(10.,)*3)], (8,)), T, n_sweeps=4800, n_therm=800); r = dataclasses.replace(r, internal_energy_per_site_meV=u/8, specific_heat_J_per_mol_K=c)
+    q = eq.reconstruct_sse_thermodynamic_curves(r).specific_heat_J_per_mol_K; return abs(q[-1]/c[-1] - 1) < .1, f"C(60 K) = {q[-1]:.2f} J/mol K (exact {c[-1]:.2f})"
+
+@check("QM-12", "a T_BKT whose crossing lies outside the temperature grid must not come with zero error (nan, warning or refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    sp = _cell([[1.,0],[0,1.]], [[0.,0]], [(0,0,(1,0),(1.,1.,0.)), (0,0,(0,1),(1.,1.,0.))], (8,8)); out = []
+    for t in ((.20, .25), (.50, .60, .70)):
+        r = eq.run_sse_thermodynamics(sp, np.array(t)/_kb, n_sweeps=4000)
+        with warnings.catch_warnings(record=True) as wl:
+            warnings.simplefilter("always")
+            try: q = eq.estimate_quasi2d_neel_temperature(r, 0.)
+            except ValueError: continue
+        v, e = float(q.neel_temperature_K)*_kb, float(q.neel_temperature_err_K)*_kb
+        if not _warned(wl) and v == v and e < .02: out.append(f"grid {t[0]}-{t[-1]} J: {v:.3f} +- {e:.3f} J")
+    return not out, "; ".join(out) + " (literature 0.343 J)"
+
+@check("QM-13", "Van Vleck term written under the key the package itself uses: chi must contain it (0.007 emu/mol)")
+def _():
+    import numpy as np, equipoise as eq
+    d = _cell([[1.]], [[0.]], [(0,0,(1,),(.6,)*3)], (6,)).to_dict(); [d.pop(k, None) for k in ("P", "B_cubic_resolved", "local_hilbert_dim")]; vv = np.diag([.004,.004,.007]).tolist(); out = []
+    for od in ({}, {"van_vleck_chi_emu_per_mol": vv}): out.append(_qmc(eq.SpinModelSpec.from_dict({**d, "metadata": {**d["metadata"], "operator_dictionary": od}}), 100.)("chi_parallel_emu_per_mol")[0])
+    return abs(out[1] - out[0] - .007) < 2e-4, f"chi without {out[0]:.5f}, with {out[1]:.5f} emu/mol"
+
+@check("QM-14", "8-spin ring far below its gap: an unbiased estimate of C = 0.013 scatters to both sides of it")
+def _():
+    import numpy as np, equipoise as eq
+    ed = _SpinED(8, [(i, (i+1) % 8, _AF) for i in range(8)]); p = ed.w(.6); ref = 8.314462618*(p@ed.E**2 - (p@ed.E)**2)/(_kb*.6)**2/8; sp = _cell([[1.]], [[0.]], [(0,0,(1,),_AF)], (8,))
+    c = np.array([eq.run_sse_thermodynamics(sp, [.6], seed=s, n_therm=800, n_sweeps=2400).specific_heat_J_per_mol_K[0] for s in range(40)]); e = c.std(ddof=1)/40**.5
+    return bool((c < 0).any()) and abs(c.mean() - ref) < 4*e, f"40 seeds: {int((c < 0).sum())} negative, {int((c == 0).sum())} exactly 0, mean {c.mean():.2f} +- {e:.2f} J/mol K (exact {ref:.3f})"
+
+@check("QM-15", "35Cl coupling with the single element A_yx, field along x: the rate depends on S^xx (= S^nn) alone, Moriya formula")
+def _():
+    import numpy as np, equipoise as eq
+    g, A = np.diag([3.68, 3.68, 2.44]), np.array([[0., 0, 0], [.085, 0, 0], [0, 0, 0]]); J = (.421,)*3
+    r = eq.run_sse_thermodynamics(_cell([[1.]], [[0.]], [(0,0,(1,),J)], (6,)), [1.1], field_tesla=(1., 0., 0.), g_tensor_override=g, q_vectors=[[2*math.pi*k/6] for k in (1, 2, 3)], n_matsubara=12, n_sweeps=4000, seed=1)
+    c = eq.continue_sse_dynamical_structure_factor(r, omegas_meV=np.linspace(-2.2, 2.2, 221), nmr_isotope="35Cl", hyperfine_bonds=[((0., 0., 0.), A)], field_direction=(1., 0., 0.), sample_g_factor=3.68)
+    ref = .5*(2*math.pi*4.17646e6)**2*6.582119569e-13*(3.68*.085)**2*float(np.mean(c.sqw_zz_per_meV[:, 110])); v = c.nmr_inv_t1_s_inv
+    return v is not None and abs(v/ref - 1) < .02, f"1/T1 = {v} (Moriya formula with S^nn: {ref:.3f} 1/s)"
+
+# ---------------------------------------------------------------- analytic continuation
+def _semi(z, D=2.):
+    import numpy as np
+    return 2/(z + np.sqrt(z - D + 0j)*np.sqrt(z + D + 0j))
+def _l1(a, b, w):
+    import numpy as np
+    return float(np.trapezoid(np.abs(a - b), w)/np.trapezoid(np.abs(b), w))
+def _wn(T, n=64):
+    import numpy as np
+    return math.pi*T*(2*np.arange(n) + 1)
+
+@check("AC-1", "Nevanlinna, exact one-pole data 1/(iw - e): the Lorentzian of width eta, for 20 values of e")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    wn = _wn(.05, 32); w = np.linspace(-3, 3, 301); e = []
+    for x in np.linspace(-1.5, 1.5, 20): e.append(_l1(a.continue_nevanlinna(wn, 1/(1j*wn - x), w, eta_meV=.2).spectral_density, .2/math.pi/((w - x)**2 + .04), w))
+    return max(e) < .05, f"relative L1 error above 5 % in {sum(x >= .05 for x in e)} of 20 cases, worst {max(e):.2f}"
+
+@check("AC-2", "Pade, exact data of a semicircular band (D=2, T=0.05): spectrum at w + 0.02i")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    wn = _wn(.05); w = np.linspace(-3, 3, 401); e = _l1(a.continue_pade(wn, _semi(1j*wn), w, eta_meV=.02).spectral_density, -_semi(w + .02j).imag/math.pi, w)
+    return e < .05, f"relative L1 error {e:.2f} (0.003 with nodes in the upper half plane only)"
+
+@check("AC-3", "MaxEnt, exact semicircle data without sigma_err: a converged minimiser gives relative L1 errors of 0.05-0.06 (a warning is ok)")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    out = []
+    for T, n, W in ((.1, 64, 4), (.2, 32, 4), (.05, 64, 6)):
+        wn = _wn(T, n); w = np.linspace(-W, W, 161); r = a.continue_maxent(wn, _semi(1j*wn), w); out.append((_l1(r.spectral_density, -_semi(w + 1e-9j).imag/math.pi, w), len(r.causality_audit["warnings"])))
+    return all(e < .12 or k for e, k in out), "relative L1 error " + ", ".join(f"{e:.2f} ({k} warnings)" for e, k in out)
+
+@check("AC-4", "DMFT spectrum with default arguments, t=250, U=500 meV, 300 K: the integral of A is 1 within the window")
+def _():
+    import equipoise as eq
+    r = eq.dmft_real_frequency_spectrum(eq.run_ed_dmft(U_meV=500., t_meV=250., temperature_K=300.)); return abs(r.sum_rule_dyson - 1) < .03, f"integral of A = {r.sum_rule_dyson:.3f}"
+
+@check("AC-5", "square lattice DMFT, t=25 meV, U=0, default arguments: free density of states from the 1D chain Green function")
+def _():
+    import numpy as np, equipoise as eq
+    r = eq.dmft_real_frequency_spectrum(eq.run_ed_dmft(U_meV=0., t_meV=25., lattice="square_2d", max_iter=3)); w = r.omegas_meV; ky = (np.arange(40000) + .5)*math.pi/40000
+    def g(z): x = z + 50*np.cos(ky); return np.mean(1/(np.sqrt(x - 50)*np.sqrt(x + 50)))
+    e = _l1(r.spectral_A_loc_dyson_per_meV, np.array([-g(x + 1j*r.eta_broadening_meV).imag/math.pi for x in w]), w); return e < .05, f"relative L1 error {e:.2f}"
+
+def _flex(R, H, n, dens=.85, **k):
+    import numpy as np, equipoise as eq
+    from equipoise.fluctuation_flex import run_flex
+    from equipoise.fluctuation_pairing import hubbard_kernel
+    w = eq.WannierTightBinding(num_wann=n, r_vectors=np.array(R), ndegen=np.ones(len(R), int), h_r_meV=np.array(H, complex), orbital_site_indices=list(range(n)), orbital_labels=["s"]*n)
+    return w, run_flex(w, hubbard_kernel(list(range(n)), k.pop("U", 200.)), density=dens, **k)
+
+@check("AC-6", "flex_real_frequency_arpes with its default arguments must run")
+def _():
+    _, r = _flex([[1,0,0],[-1,0,0],[0,1,0],[0,-1,0]], [[[-180.]]]*4, 1, kT=30., nk=4, n_freq=32)
+    try: r.real_frequency_arpes()
+    except AttributeError as e: return False, f"AttributeError: {e}"
+    return True, "ran"
+
+@check("AC-7", "honeycomb lattice: C3 symmetry requires sigma_xx = sigma_yy at every frequency (refusal or warning ok: the call has no atomic positions)")
+def _():
+    import numpy as np
+    o, z, a = -1000., 0., 2.46
+    lat = np.array([[a,0,0],[-a/2,a*.75**.5,0],[0,0,10.]]); tau = np.array([[1/3,2/3,0],[2/3,1/3,0]])
+    nn = [r for r in ((i, j, 0) for i in (-1,0,1) for j in (-1,0,1)) if abs(np.linalg.norm((np.array(r) + tau[1] - tau[0])@lat) - a/3**.5) < 1e-6]; assert len(nn) == 3
+    R = sorted(set(nn) | {tuple(-x for x in r) for r in nn}); H = [[[z, o if r in nn else z], [o if tuple(-x for x in r) in nn else z, z]] for r in R]
+    w, f = _flex(R, H, 2, dens=1.8, kT=60., nk=6, n_freq=32, U=50.)
+    kw = dict(omegas_meV=np.linspace(-4000, 4000, 201), eta_broadening_meV=80., compute_optical_conductivity=True, optical_omegas_meV=[1000., 2000., 3000.], wtb=w)
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        try: s = f.real_frequency_arpes(lattice_vectors_A=lat, **kw).optical_conductivity
+        except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return _warned(wl) or bool(np.max(np.abs(s[0]/s[1] - 1)) < .03), "sigma_xx / sigma_yy = " + ", ".join(f"{x:.2f}" for x in s[0]/s[1]) + " at 1, 2, 3 eV"
+
+@check("AC-8", "chi(i Omega) that rises with frequency is impossible for a causal response: the audit must say so (refusal ok)")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    X = np.linspace(1, 3, 24)[:, None, None, None, None]*np.ones((1, 1, 1, 1, 1)); out = {}
+    with warnings.catch_warnings(record=True) as wl:
+        warnings.simplefilter("always")
+        for m in ("maxent", "pade"):
+            try: out[m] = a.continue_dynamic_susceptibility(X, matsubara_omegas_meV=2*math.pi*10*np.arange(24), q_indices=[(0, 0)], omegas_meV=np.linspace(-600, 600, 241), method=m).audit["all_dissipative_causal"]
+            except ValueError: out[m] = False
+    return _warned(wl) or not any(out.values()), f"all_dissipative_causal = {out}"
+
+@check("AC-9", "damped oscillator, chi(0)=2, given without the point Omega=0: integral of B is 2 (refusal or warning ok)")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    W = 2*math.pi*.1*np.arange(1, 40)
+    try: r = a.continue_maxent(W, 2/(1 + W**2 + .5*W) + 0j, np.linspace(-8, 8, 321), statistics="bosonic")
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return bool(r.causality_audit["warnings"]) or abs(r.zero_moment_measured - 2) < .1, f"integral of B = {r.zero_moment_measured:.3f}, warnings {r.causality_audit['warnings']}"
+
+@check("AC-10", "setting of the published FLEX spectra (t=200, t'=-40, kT=18, eta=32 meV, 16x16): second-order self-energy, exact at i w_n and at w + i eta")
+def _():
+    import numpy as np
+    from equipoise import analytic_continuation as a
+    t, kT, N, out = 200., 18., 16, []; c = np.cos(2*math.pi*np.arange(N)/N); e = -2*t*(c[:, None] + c) + .8*t*c[:, None]*c; lo, hi = -2000., 2000.
+    for _ in range(60): mu = (lo + hi)/2; lo, hi = (mu, hi) if 2*np.mean(1/(1 + np.exp((e - mu)/kT))) < .86 else (lo, mu)
+    e = e - mu; f = 1/(1 + np.exp(e/kT)); w = np.linspace(-1100, 1100, 111); wn = _wn(kT, 48)
+    for K in ((8, 0), (4, 4), (8, 8)):
+        P = []; R = []
+        for x in range(N):
+            for y in range(N):
+                k = ((K[0]+x) % N, (K[1]+y) % N); E, F = np.roll(e, (x, y), (0, 1)), np.roll(f, (x, y), (0, 1)); P.append((e[k] + E - e).ravel()); R.append(((1-f[k])*(1-F)*f + f[k]*F*(1-f)).ravel())
+        R, x = np.histogram(np.concatenate(P), bins=20000, weights=np.concatenate(R)*(3*t)**2/N**4); x = (x[1:] + x[:-1])/2; S = lambda z: np.array([np.sum(R/(q - x)) for q in z])
+        s = a.continue_pade(wn, S(1j*wn), w, eta_meV=32., norm_m0=float(R.sum())).retarded_function; A = lambda q: -(1/(w + 32j - e[K] - q)).imag/math.pi; out.append(_l1(A(s), A(S(w + 32j)), w))
+    return max(out) < .08, "relative L1 error of A(k,w): " + ", ".join(f"{x:.2f}" for x in out) + " at (pi,0), (pi/2,pi/2), (pi,pi); 0.01-0.05 with nodes in the upper half plane only"
+
+# ---------------------------------------------------------------- ED-DMFT and bilayer cluster DMFT
+def _hubbard_dimer(U, t, J, T):
+    """Fock-space diagonalisation of H = -t c0+c1 + h.c. + U(n0-1/2 pairs) - U/2 N + J S0.S1: <S0.S1>, Kubo susceptibility of (c0u c1d - c0d c1u)/sqrt2 + h.c. average"""
+    import numpy as np
+    a = np.array([[0,1.],[0,0]]); z = np.diag([1.,-1.]); I = np.eye(2)
+    def op(k):
+        m = np.eye(1)
+        for i in range(4): m = np.kron(m, a if i == k else z if i < k else I)
+        return m
+    c = [op(k) for k in range(4)]; n = [x.T@x for x in c]; u0, d0, u1, d1 = c   # 0u 0d 1u 1d
+    Sp = [u0.T@d0, u1.T@d1]; Sz = [(n[0]-n[1])/2, (n[2]-n[3])/2]; SS = Sz[0]@Sz[1] + (Sp[0]@Sp[1].T + Sp[0].T@Sp[1])/2; h = u0.T@u1 + d0.T@d1
+    E, V = np.linalg.eigh(-t*(h + h.T) + U*(n[0]@n[1] + n[2]@n[3]) - U/2*sum(n) + J*SS); b = 1/(_kb*T); p = np.exp(-b*(E - E[0])); p /= p.sum()
+    D = V.T@((u0@d1 - d0@u1)/2**.5)@V; dE = E[None, :] - E[:, None]; near = np.abs(dE) < 1e-9; K = np.where(near, b*p[:, None], (p[:, None] - p[None, :])/np.where(near, 1., dE))
+    return float(p@np.diag(V.T@SS@V)), float((K*D**2).sum())
+
+@check("DM-1", "isolated Hubbard dimer (no bath), U=6, t=1, J=0.5 meV, 0.5 and 5 K: pair susceptibility from my own diagonalisation, both backends")
+def _():
+    import equipoise as eq
+    out = []
+    for T in (.5, 5.):
+        for cpp in (True, False): out.append(eq.run_bilayer_rung_cdmft(U_meV=6., t_meV=0., t_perp_meV=1., J_perp_meV=.5, n_bath=0, temperature_K=T, use_cpp=cpp).chi_interlayer_pair_kubo_per_meV/_hubbard_dimer(6., 1., .5, T)[1])
+    return max(out)/min(out) < 1.001, "package/exact: 0.5 K C++ %.3f, Python %.3f; 5 K C++ %.3f, Python %.3f" % tuple(out)
+
+@check("DM-2", "free bilayer: Pauli susceptibility of the two semicircular bands; the cluster-only response of the same bath fits is 0.020 and 0.018 (None or a renamed field ok)")
+def _():
+    import equipoise as eq
+    v = [getattr(eq.run_bilayer_rung_cdmft(U_meV=0., t_perp_meV=.8, mu_meV=.6, temperature_K=1., n_bath=n), "chi_spin_per_site_emu_per_mol", None) for n in (2, 4)]
+    if None in v: return True, "not returned"
+    D, N = 2., 4000; f = lambda e: 1/(math.exp(min(700., e/_kb)) + 1); s = 0.   # Pauli susceptibility of two semicircular bands shifted by +-t_perp
+    for k in range(N):
+        e = -D + 2*D*(k + .5)/N; r = 2/(math.pi*D*D)*math.sqrt(D*D - e*e)*2*D/N; s += sum(r*f(e + q - .6)*(1 - f(e + q - .6))/_kb for q in (.8, -.8))/2
+    ref = 2*s*.0323308   # g^2/4 * 2 * N_A muB^2 * mean(-df/de)
+    return all(ref/2 < x < 2*ref for x in v), f"n_bath=2: {v[0]:.4f}, n_bath=4: {v[1]:.4f} emu/mol (free bands {ref:.4f})"
+
+@check("DM-3", "impurity susceptibility must be continuous when the bath interaction is switched on (U_bath = 0 and 1e-9 meV)")
+def _():
+    import equipoise as eq
+    v = [float(eq.solve_finite_t_anderson_impurity([1.], U_f_meV=4., eps_f_meV=-2., bath_geometry="chain", n_bath=3, t_bath_meV=1., V_hyb_meV=.5, U_bath_meV=u).chi_imp_incremental_emu_per_mol[0]) for u in (0., 1e-9)]
+    return abs(v[1] - v[0]) < 1e-4, f"chi_imp = {v[0]:.4f} (U_bath=0), {v[1]:.4f} (U_bath=1e-9)"
+
+@check("DM-4", "two converged solutions, Z=0.11 and Z=0.003, at U/D=2.4, kT/D=0.01: this is coexistence and must be reported")
+def _():
+    import equipoise as eq
+    a = eq.audit_ed_dmft_bath_sensitivity(U_meV=4.8, temperature_K=.02/_kb, n_bath_values=(4,), weight_powers=(1.,), max_iter=400)
+    return a.coexistence_hysteresis_detected, "Z = " + ", ".join(f"{r['z']:.4f}" for r in a.runs) + f", converged {all(r['converged'] for r in a.runs)}, coexistence_hysteresis_detected = {a.coexistence_hysteresis_detected}"
+
+@check("DM-5", "t=300, U=600 meV, 3 K: Z with the default fit window and with one that covers the band agree, or a warning")
+def _():
+    import equipoise as eq
+    kw = dict(U_meV=600., t_meV=300., temperature_K=3., max_iter=300, tol_meV=1e-3); a = eq.run_ed_dmft(**kw); n = int(2400/(2*math.pi*_kb*3)); b = eq.run_ed_dmft(n_matsubara=n, n_fit_matsubara=n, **kw)
+    return bool(a.warnings) or abs(a.quasiparticle_weight_z/b.quasiparticle_weight_z - 1) < .1, f"Z = {a.quasiparticle_weight_z:.3f} (default window, converged={a.converged}, warnings {a.warnings}), {b.quasiparticle_weight_z:.3f} (window to 4D)"
+
+@check("DM-6", "a U scan must give the same solutions with 1 thread and with 4 threads")
+def _():
+    import os, subprocess
+    code = "import equipoise as eq\nr = eq.scan_ed_dmft_stm('U_meV', [4., 4.4, 4.8, 4.9, 5.], temperature_K=.02/.08617333262, n_bath=4, max_iter=300, initial_guess='insulating')\nprint(' '.join('%.4f' % p['quasiparticle_weight_z'] for p in r['points']))"
+    v = [subprocess.run([sys.executable, "-c", code], env={**os.environ, "EQUIPOISE_NUM_THREADS": n, "OMP_NUM_THREADS": n}, capture_output=True, text=True).stdout.split() for n in ("1", "4")]
+    return len(v[0]) == 5 and all(abs(float(a) - float(b)) < 1e-3 for a, b in zip(*v)), f"Z(U/D = 2.0 ... 2.5): {' '.join(v[0])} (1 thread), {' '.join(v[1])} (4 threads)"
+
+@check("DM-7", "the bath fit cost at the fixed point is a property of the solution, not of the mixing parameter")
+def _():
+    import equipoise as eq
+    v = [eq.run_ed_dmft(U_meV=2.5, n_bath=3, mixing=m, max_iter=400).bath_fit_cost for m in (1., .5, .1)]; return max(v)/min(v) < 1.1, "mixing 1, 0.5, 0.1: " + ", ".join(f"{x:.2e}" for x in v)
+
+@check("DM-8", "an isolated atom (t=0) with U=2 meV at the default 1.5 K has a free spin: it is not a Fermi liquid")
+def _():
+    import equipoise as eq
+    r = eq.run_ed_dmft(U_meV=2., t_meV=0.); return "fermi_liquid" not in str(r.phase_diagnosis), f"phase_diagnosis = {r.phase_diagnosis}"
+
+@check("DM-9", "half filling, U=0.1, t_perp=3, D=2 meV: a band insulator, neither doped nor a correlated metal")
+def _():
+    import equipoise as eq
+    r = eq.run_bilayer_rung_cdmft(U_meV=.1, t_perp_meV=3., temperature_K=1.); return not any(k in str(r.regime_diagnosis) for k in ("doped", "metal")), f"occupancy {r.layer_occupancy:.4f}, regime_diagnosis = {r.regime_diagnosis}"
+
+@check("DM-10", "compare_bilayer_cdmft_and_clusters, default arguments: both sides must have the same filling")
+def _():
+    import equipoise as eq
+    r = eq.compare_bilayer_cdmft_and_clusters(J_perp_values_meV=(0.,))["records"][0]; a, b = r["cdmft"]["layer_occupancy"], [e["filling"] for e in r["finite_clusters"]]
+    return all(abs(a - x) < .02 for x in b), f"cluster DMFT {a:.3f}, finite clusters {b}"
+
+@check("DM-11", "a susceptibility that was not computed must not be returned as 0 (nan or None ok)")
+def _():
+    import equipoise as eq
+    v = eq.solve_finite_t_anderson_impurity([1.], U_f_meV=2., n_bath=2, compute_susceptibility=False).chi_f_local_kubo_emu_per_mol; v = None if v is None else float(v[0]); return v is None or v != v, f"chi_local = {v}"
+
+@check("DM-12", "a misspelled initial_guess must be refused, not replaced by the default")
+def _():
+    import equipoise as eq
+    try: r = eq.run_ed_dmft(U_meV=5., temperature_K=.02/_kb, initial_guess="insulator", max_iter=200)
+    except ValueError as e: return True, f"refused: {str(e)[:80]}"
+    return False, f"accepted, Z = {r.quasiparticle_weight_z:.3f} (metal); 'insulating' gives 0.002"
+
+@check("DM-13", "U = nan must raise an error, not kill the Python process")
+def _():
+    import subprocess
+    p = subprocess.run([sys.executable, "-c", "import equipoise as eq\ntry: eq.run_ed_dmft(U_meV=float('nan'), n_bath=2)\nexcept Exception as e: print('raised', type(e).__name__)"], capture_output=True, text=True)
+    return p.returncode == 0, f"exit code {p.returncode} {p.stdout.strip()[:60]}"
+
+@check("DM-14", "square lattice, U=0, half filling, kT/D = 8.6e-4: G_loc(i w0) from the 1D chain Green function")
+def _():
+    import numpy as np, equipoise as eq
+    r = eq.run_ed_dmft(U_meV=0., t_meV=1., temperature_K=.04, lattice="square_2d", max_iter=3); z = 1j*r.matsubara_omegas_meV[0]; ky = (np.arange(200000) + .5)*math.pi/200000; x = z + 2*np.cos(ky)
+    ref = np.mean(1/(np.sqrt(x - 2)*np.sqrt(x + 2))); g = r.g_loc_matsubara[0]; return abs(g/ref - 1) < .02, f"Im G_loc = {g.imag:.3f} (exact {ref.imag:.3f}) 1/meV"
+
 # ---------------------------------------------------------------- 6c83ea9: vapor growth and synthesis modules
 @check("SY-1", "Nd2O3 dissolves in acid; without any dissolved Nd species the answer is unknown (refusal ok)")
 def _():
