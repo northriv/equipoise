@@ -1,0 +1,372 @@
+# Copyright (c) 2026 Kentaro KITAGA
+# SPDX-License-Identifier: MIT
+"""
+Crucible, sealed-ampoule, and substrate chemical compatibility auditing (thermal margin,
+atmosphere oxidation, interfacial corrosion via convex-hull tie-lines, and equilibrium impurity
+leaching) plus exact thick-wall Lamé hoop-stress burst safety for fused-silica ampoules in pure
+Python + NumPy.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .phase_stability import KB_EV_PER_K, PhaseThermodynamicEntry
+from .solid_state_synthesis import (
+    PhaseLike,
+    SynthesisPhaseSpec,
+    build_temperature_hull_entries,
+    evaluate_interfacial_pair_reaction,
+)
+from .vapor_growth import R_BAR_CM3_PER_MOL_K
+
+
+def _check_finite(val: float, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    return f
+
+
+def _check_positive_finite(val: float, name: str) -> float:
+    f = _check_finite(val, name)
+    if f <= 0.0:
+        raise ValueError(f"{name} must be strictly positive finite, got {val!r}.")
+    return f
+
+
+@dataclass(frozen=True)
+class ContainerMaterialSpec:
+    """Thermophysical & service-limit specification of a crucible, ampoule, or substrate material."""
+
+    name: str
+    composition: Dict[str, float]
+    melting_point_K: float
+    max_service_temp_air_K: float
+    max_service_temp_inert_K: float
+    formation_enthalpy_298_eV_per_fu: float = 0.0
+    entropy_298_eV_per_fu_K: float = 0.0
+    tensile_strength_MPa: Optional[float] = None
+    oxidizes_in_air: bool = False
+
+    def to_synthesis_phase(self) -> SynthesisPhaseSpec:
+        return SynthesisPhaseSpec(
+            name=self.name,
+            composition=dict(self.composition),
+            energy_eV_per_fu=self.formation_enthalpy_298_eV_per_fu,
+            entropy_eV_per_fu_K=self.entropy_298_eV_per_fu_K,
+        )
+
+
+# Standard crucible / ampoule / substrate catalog (CRC Handbook / NIST-JANAF)
+BUILTIN_CONTAINERS: Dict[str, ContainerMaterialSpec] = {
+    "Au": ContainerMaterialSpec("Au", {"Au": 1.0}, 1337.33, 1290.0, 1290.0, 0.0, 4.918e-4),
+    "Pt": ContainerMaterialSpec("Pt", {"Pt": 1.0}, 2041.4, 1950.0, 1950.0, 0.0, 4.315e-4),
+    "Ag": ContainerMaterialSpec("Ag", {"Ag": 1.0}, 1234.93, 1180.0, 1180.0, 0.0, 4.410e-4),
+    "Al2O3": ContainerMaterialSpec("Al2O3", {"Al": 2.0, "O": 3.0}, 2345.0, 2073.0, 2173.0, -17.368, 5.278e-4),
+    "MgO": ContainerMaterialSpec("MgO", {"Mg": 1.0, "O": 1.0}, 3125.0, 2473.0, 2573.0, -6.235, 2.793e-4),
+    "ZrO2": ContainerMaterialSpec("ZrO2", {"Zr": 1.0, "O": 2.0}, 2988.0, 2373.0, 2473.0, -11.407, 5.220e-4),
+    "SiO2_quartz": ContainerMaterialSpec(
+        "SiO2_quartz", {"Si": 1.0, "O": 2.0}, 1996.0, 1473.0, 1473.0, -9.439, 4.300e-4, tensile_strength_MPa=48.0
+    ),
+    "BN": ContainerMaterialSpec(
+        "BN", {"B": 1.0, "N": 1.0}, 3246.0, 1123.0, 2273.0, -2.637, 1.534e-4, oxidizes_in_air=True
+    ),
+    "C_graphite": ContainerMaterialSpec(
+        "C_graphite", {"C": 1.0}, 3915.0, 723.0, 2800.0, 0.0, 5.95e-5, oxidizes_in_air=True
+    ),
+    "Ta": ContainerMaterialSpec(
+        "Ta", {"Ta": 1.0}, 3290.0, 673.0, 2400.0, 0.0, 4.30e-4, oxidizes_in_air=True
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ContainerAuditResult:
+    """Comprehensive thermal, atmospheric, interfacial corrosion, and contamination audit."""
+
+    container_name: str
+    sample_phase: str
+    temperature_K: float
+    p_o2_bar: float
+    service_limit_K: float
+    thermal_margin_K: float
+    interfacial_attack_meV_per_atom: float
+    corrosion_products: Tuple[str, ...]
+    equilibrium_impurity_ppm: Optional[float]
+    status: str  # "safe", "caution", "incompatible"
+    warnings: Tuple[str, ...]
+
+
+def audit_container_compatibility(
+    container: ContainerMaterialSpec | str,
+    sample_phase: str,
+    phase_pool: Sequence[PhaseLike],
+    temperature_K: float,
+    *,
+    p_o2_bar: float = 0.21,
+    open_chemical_potentials_eV: Optional[Mapping[str, float]] = None,
+    impurity_substitution_enthalpy_eV: Optional[float] = None,
+    impurity_site_multiplicity: float = 1.0,
+    corrosion_caution_meV_per_atom: float = 20.0,
+    corrosion_fail_meV_per_atom: float = 75.0,
+) -> ContainerAuditResult:
+    """
+    Audit a crucible, ampoule, or substrate material against `sample_phase` at `(T, p_O2)`:
+      1. Thermal margin vs air/inert service limit.
+      2. Atmosphere oxidation risk (e.g. graphite, BN, Ta in O2).
+      3. Pairwise interfacial corrosion driving force against all corrosion products in `phase_pool`.
+      4. Optional dilute equilibrium container-cation leaching concentration [ppm].
+    """
+    t_k = _check_positive_finite(temperature_K, "temperature_K")
+    po2 = _check_finite(p_o2_bar, "p_o2_bar")
+    if po2 < 0.0:
+        raise ValueError("p_o2_bar must be non-negative.")
+
+    if isinstance(container, str):
+        if container not in BUILTIN_CONTAINERS:
+            raise ValueError(f"Unknown builtin container {container!r}; available: {sorted(BUILTIN_CONTAINERS)}.")
+        cont = BUILTIN_CONTAINERS[container]
+    else:
+        cont = container
+
+    is_oxidizing = po2 > 1.0e-5
+    t_limit = cont.max_service_temp_air_K if is_oxidizing else cont.max_service_temp_inert_K
+    margin_k = float(t_limit - t_k)
+
+    warnings: List[str] = []
+    if margin_k < 0.0:
+        warnings.append(f"Temperature {t_k:.1f} K exceeds {cont.name} service limit {t_limit:.1f} K.")
+    elif margin_k < 50.0:
+        warnings.append(f"Tight thermal margin ({margin_k:.1f} K) below {cont.name} limit {t_limit:.1f} K.")
+    if is_oxidizing and cont.oxidizes_in_air and t_k > cont.max_service_temp_air_K:
+        warnings.append(f"{cont.name} oxidizes rapidly in oxidizing atmosphere (p_O2={po2:.2e} bar).")
+
+    entries = build_temperature_hull_entries(phase_pool, t_k)
+    names = {e.name for e in entries}
+    if sample_phase not in names:
+        raise ValueError(f"sample_phase {sample_phase!r} not found in phase_pool.")
+    if cont.name not in names:
+        entries.append(
+            PhaseThermodynamicEntry(
+                name=cont.name,
+                composition=dict(cont.composition),
+                energy_eV_per_fu=cont.to_synthesis_phase().gibbs_eV_per_fu(t_k),
+            )
+        )
+
+    ir = evaluate_interfacial_pair_reaction(
+        entries,
+        cont.name,
+        sample_phase,
+        t_k,
+        open_chemical_potentials_eV=open_chemical_potentials_eV,
+    )
+    attack_mev = float(ir.max_driving_force_meV_per_atom)  # <= 0 when corrosive
+    corr_prods = tuple(p for p in ir.dominant_products if p not in (cont.name, sample_phase))
+    if attack_mev < -float(corrosion_fail_meV_per_atom):
+        warnings.append(
+            f"Severe interfacial corrosion ({attack_mev:.1f} meV/atom) forming {corr_prods}."
+        )
+    elif attack_mev < -float(corrosion_caution_meV_per_atom):
+        warnings.append(
+            f"Moderate interfacial reactivity ({attack_mev:.1f} meV/atom) toward {corr_prods}."
+        )
+
+    imp_ppm: Optional[float] = None
+    if impurity_substitution_enthalpy_eV is not None:
+        dh_imp = _check_finite(impurity_substitution_enthalpy_eV, "impurity_substitution_enthalpy_eV")
+        m_s = _check_positive_finite(impurity_site_multiplicity, "impurity_site_multiplicity")
+        x_imp = dh_imp / (KB_EV_PER_K * t_k)
+        frac = m_s / (1.0 + math.exp(min(700.0, x_imp))) if x_imp > -700.0 else m_s
+        imp_ppm = float(frac * 1.0e6)
+        if imp_ppm > 1000.0:
+            warnings.append(f"High equilibrium container impurity leaching (~{imp_ppm:.0f} ppm).")
+
+    if margin_k < 0.0 or attack_mev < -float(corrosion_fail_meV_per_atom):
+        status = "incompatible"
+    elif margin_k < 50.0 or attack_mev < -float(corrosion_caution_meV_per_atom) or (imp_ppm is not None and imp_ppm > 1000.0):
+        status = "caution"
+    else:
+        status = "safe"
+
+    return ContainerAuditResult(
+        container_name=cont.name,
+        sample_phase=sample_phase,
+        temperature_K=t_k,
+        p_o2_bar=po2,
+        service_limit_K=float(t_limit),
+        thermal_margin_K=margin_k,
+        interfacial_attack_meV_per_atom=attack_mev,
+        corrosion_products=corr_prods,
+        equilibrium_impurity_ppm=imp_ppm,
+        status=status,
+        warnings=tuple(warnings),
+    )
+
+
+def rank_containers_for_synthesis(
+    containers: Sequence[ContainerMaterialSpec | str],
+    sample_phase: str,
+    phase_pool: Sequence[PhaseLike],
+    temperature_K: float,
+    **audit_kwargs: object,
+) -> Tuple[ContainerAuditResult, ...]:
+    """Rank candidate crucibles/ampoules from safest (`status="safe"`, least corrosion) to worst."""
+    if not containers:
+        raise ValueError("containers must be non-empty.")
+    order = {"safe": 0, "caution": 1, "incompatible": 2}
+    res = [
+        audit_container_compatibility(c, sample_phase, phase_pool, temperature_K, **audit_kwargs)  # type: ignore[arg-type]
+        for c in containers
+    ]
+    res.sort(key=lambda r: (order[r.status], -r.interfacial_attack_meV_per_atom, -r.thermal_margin_K))
+    return tuple(res)
+
+
+# ============================================================================
+# 2. Sealed Ampoule Thick-Wall Lamé Pressure Burst & Softening Safety Audit
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class AmpoulePressureSafetyReport:
+    """Exact thick-wall Lamé cylinder stress and burst safety report for sealed ampoules."""
+
+    inner_radius_mm: float
+    outer_radius_mm: float
+    wall_thickness_mm: float
+    temperature_K: float
+    internal_pressure_bar: float
+    external_pressure_bar: float
+    lame_inner_hoop_stress_MPa: float
+    lame_outer_hoop_stress_MPa: float
+    lame_axial_stress_MPa: float
+    barlow_thin_wall_hoop_stress_MPa: float
+    max_principal_tensile_stress_MPa: float
+    allowable_tensile_strength_MPa: float
+    safety_factor: float
+    is_below_softening_point: bool
+    is_safe: bool
+
+
+def evaluate_lame_cylinder_stresses_MPa(
+    radius_mm: float,
+    inner_radius_mm: float,
+    outer_radius_mm: float,
+    internal_pressure_bar: float,
+    external_pressure_bar: float = 1.0,
+) -> Tuple[float, float]:
+    """
+    Evaluate exact thick-wall Lamé radial and hoop stresses `(sigma_r, sigma_theta)` [MPa]
+    at radius `r in [r_i, r_o]`, satisfying Cauchy radial equilibrium `d(sigma_r)/dr + (sigma_r - sigma_theta)/r == 0`.
+    """
+    ri = _check_positive_finite(inner_radius_mm, "inner_radius_mm")
+    ro = _check_positive_finite(outer_radius_mm, "outer_radius_mm")
+    if ro <= ri:
+        raise ValueError(f"outer_radius_mm ({ro}) must exceed inner_radius_mm ({ri}).")
+    r = _check_positive_finite(radius_mm, "radius_mm")
+    if r < ri * (1.0 - 1.0e-12) or r > ro * (1.0 + 1.0e-12):
+        raise ValueError(f"radius_mm ({r}) must lie in [r_i={ri}, r_o={ro}].")
+    pi_mpa = _check_finite(internal_pressure_bar, "internal_pressure_bar") * 0.1
+    po_mpa = _check_finite(external_pressure_bar, "external_pressure_bar") * 0.1
+    denom = ro * ro - ri * ri
+    a_coef = (pi_mpa * ri * ri - po_mpa * ro * ro) / denom
+    b_coef = ((pi_mpa - po_mpa) * ri * ri * ro * ro) / denom
+    sig_r = a_coef - b_coef / (r * r)
+    sig_t = a_coef + b_coef / (r * r)
+    return float(sig_r), float(sig_t)
+
+
+def audit_sealed_ampoule_pressure_safety(
+    *,
+    inner_diameter_mm: float,
+    outer_diameter_mm: float,
+    temperature_K: float,
+    internal_pressure_bar: Optional[float] = None,
+    gas_moles: Optional[float] = None,
+    internal_volume_cm3: Optional[float] = None,
+    external_pressure_bar: float = 1.0,
+    tensile_strength_MPa: float = 48.0,
+    softening_point_K: float = 1473.0,
+    min_safety_factor: float = 4.0,
+) -> AmpoulePressureSafetyReport:
+    """
+    Audit a sealed fused-silica (or metal) cylindrical ampoule against bursting and high-temperature
+    softening using exact thick-wall Lamé cylinder stress equations.
+    """
+    ri = 0.5 * _check_positive_finite(inner_diameter_mm, "inner_diameter_mm")
+    ro = 0.5 * _check_positive_finite(outer_diameter_mm, "outer_diameter_mm")
+    if ro <= ri:
+        raise ValueError(f"outer_diameter_mm ({2*ro}) must exceed inner_diameter_mm ({2*ri}).")
+    t_k = _check_positive_finite(temperature_K, "temperature_K")
+    p_ext = _check_finite(external_pressure_bar, "external_pressure_bar")
+    if p_ext < 0.0:
+        raise ValueError("external_pressure_bar must be non-negative.")
+    sig_ult = _check_positive_finite(tensile_strength_MPa, "tensile_strength_MPa")
+    t_soft = _check_positive_finite(softening_point_K, "softening_point_K")
+    sf_min = _check_positive_finite(min_safety_factor, "min_safety_factor")
+
+    if internal_pressure_bar is not None:
+        p_in = _check_finite(internal_pressure_bar, "internal_pressure_bar")
+        if p_in < 0.0:
+            raise ValueError("internal_pressure_bar must be non-negative.")
+    elif gas_moles is not None and internal_volume_cm3 is not None:
+        n_g = _check_finite(gas_moles, "gas_moles")
+        vol = _check_positive_finite(internal_volume_cm3, "internal_volume_cm3")
+        if n_g < 0.0:
+            raise ValueError("gas_moles must be non-negative.")
+        p_in = float(n_g * R_BAR_CM3_PER_MOL_K * t_k / vol)
+    else:
+        raise ValueError("Provide either `internal_pressure_bar` or (`gas_moles` and `internal_volume_cm3`).")
+
+    _, sig_t_in = evaluate_lame_cylinder_stresses_MPa(ri, ri, ro, p_in, p_ext)
+    _, sig_t_out = evaluate_lame_cylinder_stresses_MPa(ro, ri, ro, p_in, p_ext)
+    sig_z = 0.1 * (p_in * ri * ri - p_ext * ro * ro) / (ro * ro - ri * ri)
+    wall = ro - ri
+    barlow = 0.1 * (p_in - p_ext) * ri / wall
+
+    max_tensile = max(0.0, sig_t_in, sig_t_out, sig_z)
+    # Mild thermal derating near softening point
+    if t_k >= t_soft:
+        allow_sig = 0.1 * sig_ult
+    elif t_k > t_soft - 150.0:
+        allow_sig = sig_ult * (1.0 - 0.5 * (t_k - (t_soft - 150.0)) / 150.0)
+    else:
+        allow_sig = sig_ult
+
+    sf = math.inf if max_tensile <= 1.0e-12 else float(allow_sig / max_tensile)
+    below_soft = bool(t_k < t_soft)
+    is_safe = bool(below_soft and sf >= sf_min)
+
+    return AmpoulePressureSafetyReport(
+        inner_radius_mm=float(ri),
+        outer_radius_mm=float(ro),
+        wall_thickness_mm=float(wall),
+        temperature_K=t_k,
+        internal_pressure_bar=float(p_in),
+        external_pressure_bar=float(p_ext),
+        lame_inner_hoop_stress_MPa=float(sig_t_in),
+        lame_outer_hoop_stress_MPa=float(sig_t_out),
+        lame_axial_stress_MPa=float(sig_z),
+        barlow_thin_wall_hoop_stress_MPa=float(barlow),
+        max_principal_tensile_stress_MPa=float(max_tensile),
+        allowable_tensile_strength_MPa=float(allow_sig),
+        safety_factor=sf,
+        is_below_softening_point=below_soft,
+        is_safe=is_safe,
+    )
+
+
+__all__ = [
+    "AmpoulePressureSafetyReport",
+    "BUILTIN_CONTAINERS",
+    "ContainerAuditResult",
+    "ContainerMaterialSpec",
+    "audit_container_compatibility",
+    "audit_sealed_ampoule_pressure_safety",
+    "evaluate_lame_cylinder_stresses_MPa",
+    "rank_containers_for_synthesis",
+]

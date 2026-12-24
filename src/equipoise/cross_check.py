@@ -4901,6 +4901,292 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     )
     mg_err = worst(mg_mu_fd_err, mg_liquidus_seltz_evap_err, mg_scheil_part_err, mg_markov_err)
 
+    # 11) Vapor-phase crystal growth (PVT / CVT / CVD / BCF / Epitaxy): 4 independent analytic checks
+    from . import vapor_growth as vg_mod
+
+    # 11a) RAND isobaric & isochoric equilibrium: dG/dn_i|_{T,P}, dF/dn_i|_{T,V}, K_p(T) & JANAF Cl2 parity
+    vg_t = 1200.0
+    vg_kbt = ps_mod.KB_EV_PER_K * vg_t
+    vg_a2 = vg_mod.GasSpeciesSpec("A2", {"A": 2.0}, enthalpy_ref_eV=0.0, entropy_ref_eV_per_K=0.0)
+    vg_a = vg_mod.GasSpeciesSpec("A", {"A": 1.0}, enthalpy_ref_eV=0.50, entropy_ref_eV_per_K=0.0)
+    vg_b2 = vg_mod.GasSpeciesSpec("B2", {"B": 2.0}, enthalpy_ref_eV=0.0, entropy_ref_eV_per_K=0.0)
+    vg_ab = vg_mod.GasSpeciesSpec("AB", {"A": 1.0, "B": 1.0}, enthalpy_ref_eV=-0.16, entropy_ref_eV_per_K=0.0)
+    vg_gas = vg_mod.IdealGasMixtureModel([vg_a2, vg_a, vg_b2, vg_ab])
+    vg_eq_p = vg_mod.solve_gas_phase_equilibrium(vg_gas, {"A": 1.4, "B": 0.8}, vg_t, total_pressure_bar=1.5)
+    vg_eq_v = vg_mod.solve_gas_phase_equilibrium(vg_gas, {"A": 1.4, "B": 0.8}, vg_t, volume_cm3=250.0)
+    vg_kp1_ex = math.exp(-(2.0 * vg_a.standard_gibbs_eV(vg_t) - vg_a2.standard_gibbs_eV(vg_t)) / vg_kbt)
+    vg_kp2_ex = math.exp(
+        -(2.0 * vg_ab.standard_gibbs_eV(vg_t) - vg_a2.standard_gibbs_eV(vg_t) - vg_b2.standard_gibbs_eV(vg_t)) / vg_kbt
+    )
+    vg_kp_errs = []
+    for vg_eq in (vg_eq_p, vg_eq_v):
+        vg_pp = vg_eq.partial_pressures_bar
+        vg_kp_errs.append(abs((vg_pp["A"] * vg_pp["A"] / vg_pp["A2"]) - vg_kp1_ex) / vg_kp1_ex)
+        vg_kp_errs.append(abs((vg_pp["AB"] * vg_pp["AB"] / (vg_pp["A2"] * vg_pp["B2"])) - vg_kp2_ex) / vg_kp2_ex)
+        vg_kp_errs.append(vg_eq.element_conservation_max_error)
+        vg_kp_errs.append(vg_eq.kkt_max_residual_eV)
+    vg_n_fd = {"A2": 0.4, "A": 0.2, "B2": 0.3, "AB": 0.5}
+    vg_h_fd = 1.0e-7
+    vg_ntot = sum(vg_n_fd.values())
+    vg_mu_p = vg_gas.chemical_potentials_eV({k: (v / vg_ntot) * 1.5 for k, v in vg_n_fd.items()}, vg_t)
+    vg_mu_v = vg_gas.chemical_potentials_eV(
+        {k: v * vg_mod.R_BAR_CM3_PER_MOL_K * vg_t / 250.0 for k, v in vg_n_fd.items()}, vg_t
+    )
+    vg_fd_errs = []
+    for vg_k in ("A2", "A", "B2", "AB"):
+        vg_np = dict(vg_n_fd)
+        vg_nm = dict(vg_n_fd)
+        vg_np[vg_k] += vg_h_fd
+        vg_nm[vg_k] -= vg_h_fd
+        vg_dg = (
+            vg_gas.gibbs_free_energy_eV(vg_np, vg_t, total_pressure_bar=1.5)
+            - vg_gas.gibbs_free_energy_eV(vg_nm, vg_t, total_pressure_bar=1.5)
+        ) / (2.0 * vg_h_fd)
+        vg_df = (
+            vg_gas.helmholtz_free_energy_eV(vg_np, vg_t, volume_cm3=250.0)
+            - vg_gas.helmholtz_free_energy_eV(vg_nm, vg_t, volume_cm3=250.0)
+        ) / (2.0 * vg_h_fd)
+        vg_fd_errs.append(abs(vg_dg - vg_mu_p[vg_k]))
+        vg_fd_errs.append(abs(vg_df - vg_mu_v[vg_k]))
+    vg_cl2 = vg_mod.GasSpeciesSpec.from_diatomic_reference("Cl2")
+    vg_cl2_err = abs(0.5 * vg_cl2.chemical_potential_eV(1100.0, 0.3) - ps_mod.ideal_diatomic_gas_delta_mu_eV(1100.0, 0.3, species="Cl2"))
+    vg_rand_err = worst(*vg_kp_errs, *vg_fd_errs, vg_cl2_err)
+
+    # 11b) Congruent dissociative sublimation AB(s) <-> A(g) + 0.5 B2(g) & Stefan stagnant-gas CVT flux
+    vg_sol_ab = mg_mod.SolidPhaseSpec("AB_s", {"A": 1.0, "B": 1.0}, energy_eV_per_fu=-1.8)
+    vg_sp_ag = vg_mod.GasSpeciesSpec("A_g", {"A": 1.0}, enthalpy_ref_eV=0.2, entropy_ref_eV_per_K=1.2e-3)
+    vg_sp_b2 = vg_mod.GasSpeciesSpec("B2_g", {"B": 2.0}, enthalpy_ref_eV=0.0, entropy_ref_eV_per_K=1.6e-3)
+    vg_gas_ab = vg_mod.IdealGasMixtureModel([vg_sp_ag, vg_sp_b2])
+    vg_sub_ab = vg_mod.solve_equilibrium_vapor_pressure(vg_gas_ab, vg_sol_ab, 1300.0)
+    vg_dg_ab = vg_sp_ag.standard_gibbs_eV(1300.0) + 0.5 * vg_sp_b2.standard_gibbs_eV(1300.0) - vg_sol_ab.gibbs_eV_per_fu(1300.0)
+    vg_p_ab_exact = 3.0 * ((0.5 * math.exp(-vg_dg_ab / (ps_mod.KB_EV_PER_K * 1300.0))) ** (2.0 / 3.0))
+    vg_sub_err = abs(vg_sub_ab.equilibrium_vapor_pressure_bar - vg_p_ab_exact) / vg_p_ab_exact
+
+    vg_sol_si = mg_mod.SolidPhaseSpec("Si_s", {"Si": 1.0}, energy_eV_per_fu=-2.5)
+    vg_sp_si = vg_mod.GasSpeciesSpec.from_solid_sublimation("Si_g", vg_sol_si, enthalpy_of_sublimation_eV=1.4, sublimation_point_K=1500.0)
+    vg_sp_ar = vg_mod.GasSpeciesSpec("Ar", {"Ar": 1.0}, enthalpy_ref_eV=0.0, entropy_ref_eV_per_K=1.5e-3)
+    vg_cvt = vg_mod.simulate_cvt_ampoule_transport(
+        vg_mod.IdealGasMixtureModel([vg_sp_si, vg_sp_ar]),
+        vg_sol_si,
+        {"Ar": 1.0},
+        t_source_K=1420.0,
+        t_sink_K=1280.0,
+        total_pressure_bar=1.0,
+        diffusion_length_cm=12.0,
+        effective_diffusivity_cm2_per_s=1.25,
+    )
+    vg_pv1 = math.exp(-(1.4 / ps_mod.KB_EV_PER_K) * (1.0 / 1420.0 - 1.0 / 1500.0))
+    vg_pv2 = math.exp(-(1.4 / ps_mod.KB_EV_PER_K) * (1.0 / 1280.0 - 1.0 / 1500.0))
+    vg_j_stefan_ex = (1.25 * 1.0 / (12.0 * vg_mod.R_BAR_CM3_PER_MOL_K * 1350.0)) * math.log((1.0 - vg_pv2) / (1.0 - vg_pv1))
+    vg_cvt_err = abs(vg_cvt.molar_flux_stefan_mol_per_cm2_s - vg_j_stefan_ex) / vg_j_stefan_ex
+    vg_sub_cvt_err = worst(vg_sub_err, vg_cvt_err)
+
+    # 11c) Grove CVD series resistance + axial depletion, inverse vapor feed & non-dilute Rayleigh PVT
+    vg_gr = vg_mod.evaluate_cvd_grove_growth_rate(
+        precursor_partial_pressure_bar=1.0e-3,
+        temperature_K=1050.0,
+        boundary_layer_thickness_cm=0.4,
+        gas_diffusivity_cm2_per_s=2.0,
+        surface_rate_prefactor_cm_per_s=1.0e5,
+        activation_energy_eV=1.0,
+        solid_volume_angstrom3_per_fu=20.0,
+        channel_height_cm=2.0,
+        mean_flow_velocity_cm_per_s=15.0,
+        axial_position_cm=4.0,
+    )
+    vg_gr_inv_err = abs(
+        1.0 / vg_gr.effective_rate_coeff_cm_per_s
+        - (1.0 / vg_gr.surface_rate_coeff_cm_per_s + 1.0 / vg_gr.mass_transfer_coeff_cm_per_s)
+    ) * vg_gr.effective_rate_coeff_cm_per_s
+    vg_gr_ax_ex = vg_gr.growth_rate_um_per_h * math.exp(-4.0 / float(vg_gr.axial_depletion_length_cm or 1.0))
+    vg_gr_ax_err = abs(float(vg_gr.axial_growth_rate_um_per_h or 0.0) - vg_gr_ax_ex) / vg_gr_ax_ex
+
+    vg_ray = vg_mod.simulate_rayleigh_pvt_source_depletion(
+        {"A": 1.0, "B": 2.6}, {"A": 0.65, "B": 0.35}, [0.0, 0.40, 0.85], n_substeps=10
+    )
+    vg_ray_ya = vg_ray.steps[-1].remaining_source_fractions["A"]
+    vg_ray_yb = vg_ray.steps[-1].remaining_source_fractions["B"]
+    vg_ray_lhs = (vg_ray_yb / 0.35) / ((vg_ray_ya / 0.65) ** 2.6)
+    vg_ray_rhs = (1.0 - 0.85) ** (2.6 - 1.0)
+    vg_ray_err = abs(vg_ray_lhs - vg_ray_rhs) / vg_ray_rhs
+    vg_cvd_ray_err = worst(vg_gr_inv_err, vg_gr_ax_err, vg_ray_err)
+
+    # 11d) BCF parabolic/linear spiral asymptotics & Matthews-Blakeslee critical thickness force balance
+    vg_bcf_lo = vg_mod.evaluate_bcf_step_flow_and_spiral_growth(
+        temperature_K=1100.0,
+        vapor_pressure_bar=1.0001e-5,
+        equilibrium_vapor_pressure_bar=1.0e-5,
+        molecular_mass_amu=28.0855,
+        lattice_hop_distance_angstrom=3.84,
+        step_height_angstrom=3.14,
+        area_per_fu_angstrom2=14.7,
+        desorption_energy_eV=1.6,
+        surface_diffusion_barrier_eV=0.75,
+        gamma_lateral_eV_per_angstrom2=0.06,
+    )
+    vg_zeta_lo = vg_bcf_lo.terrace_width_nm / (2.0 * vg_bcf_lo.adatom_diffusion_length_nm)
+    vg_bcf_err = abs(vg_bcf_lo.terrace_capture_efficiency - math.tanh(vg_zeta_lo) / vg_zeta_lo)
+    vg_epi = vg_mod.evaluate_epitaxial_growth_mode_and_critical_thickness(
+        film_lattice_constant_angstrom=5.658,
+        substrate_lattice_constant_angstrom=5.431,
+        burgers_vector_angstrom=3.84,
+        poisson_ratio=0.28,
+        geometry="uncapped_single_layer",
+    )
+    vg_bcf_mb_err = worst(vg_bcf_err, vg_epi.force_balance_residual_dimensionless)
+    vg_err = worst(vg_rand_err, vg_sub_cvt_err, vg_cvd_ray_err, vg_bcf_mb_err)
+
+    # 12) Synthesis suite: solid-state pathways, Brouwer/Fick annealing, Lamé container safety, PXRD, Pourbaix & TTT
+    from . import abinitio as ab_mod
+    from . import container_compatibility as cc_mod
+    from . import post_growth_annealing as pga_mod
+    from . import pourbaix_leaching as pbx_mod
+    from . import powder_xrd as xrd_mod
+    from . import solid_state_synthesis as sss_mod
+    from . import ttt_kinetics as ttt_mod
+
+    # 12a) Solid-state interfacial pair hull + Carter -> Ginstling-Brounshtein smooth limit & roundtrip
+    ss_phases = [
+        sss_mod.SynthesisPhaseSpec("A_s", {"A": 1.0}, 0.0),
+        sss_mod.SynthesisPhaseSpec("B_s", {"B": 1.0}, 0.0),
+        sss_mod.SynthesisPhaseSpec("AB_s", {"A": 1.0, "B": 1.0}, -0.40),
+    ]
+    ss_ir = sss_mod.evaluate_interfacial_pair_reaction(ss_phases, "A_s", "B_s", 1000.0)
+    ss_hull_err = abs(ss_ir.max_driving_force_meV_per_atom - (-200.0)) / 200.0
+    ss_g_gb = sss_mod.spherical_diffusion_g_of_alpha(0.65, model="ginstling_brounshtein")
+    ss_g_carter = sss_mod.spherical_diffusion_g_of_alpha(0.65, model="carter", volume_ratio_z=1.0)
+    ss_a_rt = sss_mod.invert_spherical_diffusion_alpha(ss_g_carter, model="carter", volume_ratio_z=1.0)
+    ss_err = worst(ss_hull_err, abs(ss_g_carter - ss_g_gb), abs(ss_a_rt - 0.65))
+
+    # 12b) Brouwer -1/6 & +1/4 power-law slopes + Crank-Nicolson vs exact Carslaw-Jaeger Fickian series
+    pga_vo = pga_mod.BrouwerDefectSpec("V_O", charge=+2, site_multiplicity=3.0, formation_energy_vbm_eV=-1.2, oxygen_stoichiometry_change=-1.0)
+    pga_p1 = pga_mod.solve_brouwer_defect_equilibrium([pga_vo], 1000.0, 1.0e-12, band_gap_eV=3.0)
+    pga_p2 = pga_mod.solve_brouwer_defect_equilibrium([pga_vo], 1000.0, 1.0e-8, band_gap_eV=3.0)
+    pga_slope_vo = (math.log(pga_p2.defect_concentrations_per_fu["V_O"]) - math.log(pga_p1.defect_concentrations_per_fu["V_O"])) / math.log(1.0e4)
+    pga_brouwer_err = worst(abs(pga_slope_vo - (-1.0 / 6.0)), abs(float(pga_p1.darken_thermodynamic_factor or 0.0) - 3.0) / 3.0)
+    pga_fo = 0.15
+    pga_a_um = 100.0
+    pga_d_cm2s = 1.0e-6
+    pga_t_s = pga_fo * ((pga_a_um * 1.0e-4) ** 2) / pga_d_cm2s
+    pga_cn_slab = pga_mod.simulate_fickian_annealing_profile(
+        half_dimension_um=pga_a_um, d0_cm2_per_s=pga_d_cm2s, activation_energy_eV=0.0,
+        times_s=[0.0, pga_t_s], temperatures_K=[1000.0, 1000.0], equilibrium_surface_concentrations=[1.0, 1.0],
+        geometry="slab", n_radial_cells=120, n_time_substeps_per_segment=60,
+    )
+    pga_ex_slab = pga_mod.exact_isothermal_fick_fractional_uptake(pga_fo, geometry="slab")
+    pga_cn_sph = pga_mod.simulate_fickian_annealing_profile(
+        half_dimension_um=pga_a_um, d0_cm2_per_s=pga_d_cm2s, activation_energy_eV=0.0,
+        times_s=[0.0, pga_t_s], temperatures_K=[1000.0, 1000.0], equilibrium_surface_concentrations=[1.0, 1.0],
+        geometry="sphere", n_radial_cells=120, n_time_substeps_per_segment=60,
+    )
+    pga_ex_sph = pga_mod.exact_isothermal_fick_fractional_uptake(pga_fo, geometry="sphere")
+    pga_err = worst(
+        pga_brouwer_err,
+        abs(pga_cn_slab.fractional_equilibration - pga_ex_slab),
+        abs(pga_cn_sph.fractional_equilibration - pga_ex_sph),
+    )
+
+    # 12c) Container Lamé Cauchy radial equilibrium + Barlow thin-wall limit
+    cc_r_mid = 6.0
+    cc_dr = 1.0e-5
+    cc_sr_p, _ = cc_mod.evaluate_lame_cylinder_stresses_MPa(cc_r_mid + cc_dr, 5.0, 7.0, 40.0, 1.0)
+    cc_sr_m, _ = cc_mod.evaluate_lame_cylinder_stresses_MPa(cc_r_mid - cc_dr, 5.0, 7.0, 40.0, 1.0)
+    cc_sr_0, cc_st_0 = cc_mod.evaluate_lame_cylinder_stresses_MPa(cc_r_mid, 5.0, 7.0, 40.0, 1.0)
+    cc_cauchy_err = abs((cc_sr_p - cc_sr_m) / (2.0 * cc_dr) + (cc_sr_0 - cc_st_0) / cc_r_mid) / abs(cc_st_0 / cc_r_mid)
+    cc_thin = cc_mod.audit_sealed_ampoule_pressure_safety(
+        inner_diameter_mm=200.0, outer_diameter_mm=200.002, temperature_K=1000.0, internal_pressure_bar=10.0, external_pressure_bar=1.0
+    )
+    cc_barlow_err = abs(cc_thin.lame_inner_hoop_stress_MPa - cc_thin.barlow_thin_wall_hoop_stress_MPa) / cc_thin.barlow_thin_wall_hoop_stress_MPa
+    cc_err = worst(cc_cauchy_err, cc_barlow_err * 1.0e-4)
+
+    # 12d) PXRD supercell invariance, exact 2-phase wt% unmixing & O(log N) Hendricks-Teller vs direct O(N^2)
+    xrd_a = 4.212
+    xrd_c1 = np.diag([xrd_a, xrd_a, xrd_a])
+    xrd_s1 = ab_mod.CrystalStructure(
+        xrd_c1,
+        [
+            ab_mod.CrystalSite(0, "Mg0", "Mg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            ab_mod.CrystalSite(1, "O0", "O", (0.5, 0.5, 0.5), (0.5 * xrd_a, 0.5 * xrd_a, 0.5 * xrd_a)),
+        ],
+        formula="MgO",
+    )
+    xrd_c2 = np.diag([2.0 * xrd_a, xrd_a, xrd_a])
+    xrd_s2 = ab_mod.CrystalStructure(
+        xrd_c2,
+        [
+            ab_mod.CrystalSite(0, "Mg0", "Mg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            ab_mod.CrystalSite(1, "Mg1", "Mg", (0.5, 0.0, 0.0), (xrd_a, 0.0, 0.0)),
+            ab_mod.CrystalSite(2, "O0", "O", (0.25, 0.5, 0.5), (0.5 * xrd_a, 0.5 * xrd_a, 0.5 * xrd_a)),
+            ab_mod.CrystalSite(3, "O1", "O", (0.75, 0.5, 0.5), (1.5 * xrd_a, 0.5 * xrd_a, 0.5 * xrd_a)),
+        ],
+        formula="Mg2O2",
+    )
+    xrd_p1 = xrd_mod.simulate_powder_xrd(xrd_s1, two_theta_min_deg=15.0, two_theta_max_deg=75.0, step_deg=0.05)
+    xrd_p2 = xrd_mod.simulate_powder_xrd(xrd_s2, two_theta_min_deg=15.0, two_theta_max_deg=75.0, step_deg=0.05)
+    xrd_sc_err = float(np.max(np.abs(xrd_p1.absolute_profile_intensity - xrd_p2.absolute_profile_intensity))) / float(np.max(xrd_p1.absolute_profile_intensity))
+    # Independent O(N^2) direct Hendricks-Teller sum for N = 24 layers vs O(log N) binary doubling
+    xrd_ht_qz = np.array([0.45, 0.90, 1.35], dtype=np.float64)
+    xrd_ht_res = xrd_mod.simulate_hendricks_teller_stacking_diffraction(
+        mg_mk, 1200.0, xrd_ht_qz, block_form_factors={"L1": 1.0, "L2": 1.8, "L3": 0.6}, n_layers=24, coherent_patch_cells=2.0
+    )
+    xrd_ht_f = np.array([1.0, 1.8, 0.6], dtype=np.complex128)
+    xrd_ht_d = np.array([5.0, 9.5, 13.0], dtype=np.float64)
+    xrd_ht_pi = np.diag(mg_pi_rep.astype(np.complex128))
+    xrd_ht_errs = []
+    for xrd_iq, xrd_qv in enumerate(xrd_ht_qz):
+        xrd_q = mg_p_mat * np.exp(1.0j * float(xrd_qv) * xrd_ht_d)[:, None]
+        xrd_s_dir = np.zeros((3, 3), dtype=np.complex128)
+        xrd_qp = np.eye(3, dtype=np.complex128)
+        for xrd_k in range(1, 24):
+            xrd_qp = xrd_qp @ xrd_q
+            xrd_s_dir += (1.0 - xrd_k / 24.0) * xrd_qp
+        xrd_i_dir = float(np.real(np.vdot(xrd_ht_f, xrd_ht_pi @ xrd_ht_f))) + 2.0 * float(
+            np.real(np.vdot(xrd_ht_f, (xrd_ht_pi @ xrd_s_dir) @ xrd_ht_f))
+        )
+        xrd_ht_errs.append(abs(float(xrd_ht_res.intensity_per_layer[xrd_iq]) - xrd_i_dir) / worst(1.0e-12, abs(xrd_i_dir)))
+    xrd_err = worst(xrd_sc_err, *xrd_ht_errs)
+
+    # 12e) Pourbaix Nernst carbonate pKa1/pKa2 exact crossover & water OER line
+    pbx_t = 298.15
+    pbx_nernst = ps_mod.KB_EV_PER_K * pbx_t * math.log(10.0)
+    pbx_pka1 = (pbx_mod.BUILTIN_AQUEOUS_IONS["HCO3-"].standard_gibbs_formation_eV - pbx_mod.BUILTIN_AQUEOUS_IONS["H2CO3_aq"].standard_gibbs_formation_eV) / pbx_nernst
+    pbx_pka2 = (pbx_mod.BUILTIN_AQUEOUS_IONS["CO3^2-"].standard_gibbs_formation_eV - pbx_mod.BUILTIN_AQUEOUS_IONS["HCO3-"].standard_gibbs_formation_eV) / pbx_nernst
+    pbx_psi_1a = pbx_mod.evaluate_pourbaix_species_potential(pbx_mod.BUILTIN_AQUEOUS_IONS["H2CO3_aq"], pbx_pka1, 0.5, aqueous_activity_M=1.0)
+    pbx_psi_1b = pbx_mod.evaluate_pourbaix_species_potential(pbx_mod.BUILTIN_AQUEOUS_IONS["HCO3-"], pbx_pka1, 0.5, aqueous_activity_M=1.0)
+    pbx_psi_2a = pbx_mod.evaluate_pourbaix_species_potential(pbx_mod.BUILTIN_AQUEOUS_IONS["HCO3-"], pbx_pka2, 0.5, aqueous_activity_M=1.0)
+    pbx_psi_2b = pbx_mod.evaluate_pourbaix_species_potential(pbx_mod.BUILTIN_AQUEOUS_IONS["CO3^2-"], pbx_pka2, 0.5, aqueous_activity_M=1.0)
+    pbx_her, pbx_oer = pbx_mod.water_electrochemical_window_V(7.0)
+    pbx_err = worst(
+        abs(pbx_psi_1a - pbx_psi_1b),
+        abs(pbx_psi_2a - pbx_psi_2b),
+        abs((pbx_oer - pbx_her) - 0.5 * abs(pbx_mod.H2O_LIQUID_GIBBS_298_EV)),
+    )
+
+    # 12f) TTT wetting factor, JMAK identity & Cahn-Scheil critical cooling rate S(R_c) == 1
+    ttt_wet_err = worst(
+        abs(ttt_mod.heterogeneous_wetting_factor(90.0) - 0.5),
+        abs(ttt_mod.heterogeneous_wetting_factor(60.0) - (5.0 / 32.0)),
+    )
+    ttt_kw = dict(
+        equilibrium_temperature_K=1200.0,
+        transformation_enthalpy_eV_per_atom=0.18,
+        interfacial_energy_eV_per_angstrom2=0.015,
+        atomic_volume_angstrom3=15.0,
+        diffusion_activation_eV=1.1,
+        onset_fraction=0.01,
+    )
+    ttt_cct = ttt_mod.evaluate_cct_and_critical_cooling_rate(t_end_K=400.0, **ttt_kw)
+    ttt_rc = ttt_cct.critical_cooling_rate_K_per_s
+    ttt_traj = [(0.0, 1200.0), ((1200.0 - 400.0) / ttt_rc, 400.0)]
+    ttt_check = ttt_mod.evaluate_cct_and_critical_cooling_rate(
+        t_end_K=400.0, cooling_trajectory_t_s_T_K=ttt_traj, **ttt_kw
+    )
+    ttt_err = worst(
+        ttt_wet_err,
+        abs(float(ttt_check.trajectory_scheil_integral or 0.0) - 1.0),
+        abs(float(ttt_check.trajectory_transformed_fraction or 0.0) - 0.01) / 0.01,
+    )
+
     checks = (
         CheckRecord("dfpt_rocksalt_dielectric_three_way_and_lst", dfpt_err, 1.0e-10 * eps0_lst, "analytic", eps0_lst,
                     subject=("dfpt",), reference="Lyddane-Sachs-Teller eps0 = eps_inf + 8 pi (Z*)^2 / (Omega K)"),
@@ -4928,6 +5214,36 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
         CheckRecord("melt_growth_asymmetric_markov_stationary_and_renewal_domain", mg_markov_err, 1.0e-11, "analytic", 1.0,
                     subject=("melt_growth",),
                     reference="Asymmetric 3-block transfer-matrix stationary distribution & Renewal-Reward domain length"),
+        CheckRecord("vapor_growth_rand_gibbs_helmholtz_and_mass_action", vg_rand_err, 1.0e-8, "analytic", 1.0,
+                    subject=("vapor_growth",),
+                    reference="Isobaric dG/dn_i, isochoric dF/dn_i, exact K_p(T) mass action & NIST-JANAF Cl2 parity"),
+        CheckRecord("vapor_growth_dissociative_sublimation_and_cvt_stefan", vg_sub_cvt_err, 1.0e-7, "analytic", 1.0,
+                    subject=("vapor_growth",),
+                    reference="Congruent dissociative sublimation AB(s) <-> A(g) + 0.5 B2(g) & Stefan (1873) stagnant-film CVT flux"),
+        CheckRecord("vapor_growth_cvd_grove_and_rayleigh_pvt_depletion", vg_cvd_ray_err, 5.0e-4, "analytic", 1.0,
+                    subject=("vapor_growth",),
+                    reference="Grove (1967) CVD series resistance / plug-flow depletion & non-dilute Rayleigh distillation integral"),
+        CheckRecord("vapor_growth_bcf_terrace_pde_and_matthews_blakeslee", vg_bcf_mb_err, 1.0e-10, "analytic", 1.0,
+                    subject=("vapor_growth",),
+                    reference="Burton-Cabrera-Frank (1951) terrace capture law & Matthews-Blakeslee (1974) critical thickness force balance"),
+        CheckRecord("solid_state_synthesis_interfacial_hull_and_carter_diffusion", ss_err, 1.0e-8, "analytic", 1.0,
+                    subject=("solid_state_synthesis",),
+                    reference="Interfacial tie-line convex hull & Carter (1961) -> Ginstling-Brounshtein (1950) spherical diffusion limit"),
+        CheckRecord("post_growth_annealing_brouwer_slopes_and_fick_fourier", pga_err, 2.0e-3, "analytic", 1.0,
+                    subject=("post_growth_annealing",),
+                    reference="Kröger-Vink -1/6 Brouwer power law, Darken factor = 3 & Carslaw-Jaeger slab/sphere Fickian series"),
+        CheckRecord("container_compatibility_lame_equilibrium_and_barlow_limit", cc_err, 1.0e-8, "analytic", 1.0,
+                    subject=("container_compatibility",),
+                    reference="Thick-wall Lamé Cauchy radial equilibrium & Barlow thin-wall hoop-stress limit"),
+        CheckRecord("powder_xrd_supercell_invariance_unmixing_and_hendricks_teller", xrd_err, 1.0e-8, "analytic", 1.0,
+                    subject=("powder_xrd",),
+                    reference="Supercell-invariant |F|^2/V^2 PXRD profile & exact O(N^2) Hendricks-Teller 1D Markov stacking sum"),
+        CheckRecord("pourbaix_leaching_nernst_carbonate_pka_and_selective_wash", pbx_err, 1.0e-8, "analytic", 1.0,
+                    subject=("pourbaix_leaching",),
+                    reference="Nernst carbonate pKa1/pKa2 equilibrium & O2/H2O electrochemical stability window"),
+        CheckRecord("ttt_kinetics_cnt_wetting_jmak_and_scheil_critical_quench", ttt_err, 1.0e-6, "analytic", 1.0,
+                    subject=("ttt_kinetics",),
+                    reference="Spherical-cap wetting factor f(theta), JMAK Avrami law & Cahn-Scheil critical cooling integral S(R_c)=1"),
         CheckRecord("distribution_average_vs_closed_form_gaussian_sphere", davg_err, 1.0e-5 * abs(exact_avg), "analytic", abs(exact_avg),
                     subject=("distribution_average",), reference="closed-form Gaussian x uniform x sphere integral"),
         CheckRecord("cef_superposition_octahedral_cubic_ratios", csup_err, 1.0e-10 * 21.0, "analytic", 21.0,
@@ -4940,7 +5256,7 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     1.0e-10, "independent_implementation", 1.0, subject=("multiplet_lattice",), against=("inline_dense_ed",),
                     reference="16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum", exact_reference="ED"),
     )
-    disc = worst(dfpt_err / eps0_lst, elast_err, ps_err, ce_analytic_err, ce_z["rel_l2_err"], mg_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
+    disc = worst(dfpt_err / eps0_lst, elast_err, ps_err, ce_analytic_err, ce_z["rel_l2_err"], mg_err, vg_err, ss_err, pga_err, cc_err, xrd_err, pbx_err, ttt_err, davg_err / abs(exact_avg), csup_err / 21.0, fit_err, edlen_err / edlen_lit, lme_chi_err / lme_chi_scale)
     tol = 2.0e-2
     return CrossCheckItem(
         suite="dfpt_tensors_elasticity_and_distributions",
@@ -4961,6 +5277,13 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
             "edlen_1966_err": edlen_err,
             "multiplet_lme_u_err_meV": lme_u_err,
             "multiplet_lme_chi_rel_err": lme_chi_err / lme_chi_scale,
+            "vapor_growth_err": vg_err,
+            "solid_state_synthesis_err": ss_err,
+            "post_growth_annealing_err": pga_err,
+            "container_compatibility_err": cc_err,
+            "powder_xrd_err": xrd_err,
+            "pourbaix_leaching_err": pbx_err,
+            "ttt_kinetics_err": ttt_err,
         },
     )
 

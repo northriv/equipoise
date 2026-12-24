@@ -84,7 +84,8 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",
         ("single_ion", "downfolding", "multiplet_lattice", "cef_superposition", "abinitio", "dfpt",
          "property_tensors", "distribution_average", "elasticity", "phase_stability", "cluster_expansion",
-         "melt_growth", "fitting"),
+         "melt_growth", "vapor_growth", "solid_state_synthesis", "post_growth_annealing",
+         "container_compatibility", "powder_xrd", "pourbaix_leaching", "ttt_kinetics", "fitting"),
     ),
     ModuleFamily(
         "defects", "Defects & quantum sensing", "欠陥・量子センシング", "#65a30d",
