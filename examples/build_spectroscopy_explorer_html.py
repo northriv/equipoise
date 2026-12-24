@@ -201,6 +201,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <p>Forward spectroscopic probes across correlated metals and frustrated quantum magnets: how spin fluctuations renormalize ARPES dispersions and Drude optical conductivity, when core-hole RIXS approaches its ultra-short-lifetime limit, and why Kitaev Majorana Raman scattering is independent of in-plane polarization angle. Each panel states its model and solver below the figure.</p>
     </div>
 
+    <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
+    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
+      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> The real-frequency results in tab 1 were obtained with a faulty Padé continuation.</p>
+      <p style="margin:0; margin-top:6px;">Compared with a corrected continuation of the same FLEX solutions, the ARPES maps <code>A(k, ω)</code> are off by 24 % (<code>U/t = 1.5</code>), 49 % (<code>U/t = 3.0</code>) and 39 % (bilayer) in relative L₁, and <code>σ_xx(Ω)</code> by 2, 9 and 6 %. Do not read line shapes or widths from the maps. In the four-method comparison, the L₁ distances shown for Padé and MaxEnt are too large.</p>
+      <p style="margin:0; margin-top:6px;">The DC conductivity changes by about 1 % or less. <code>Z</code>, <code>α_S</code> and the bare bands are not affected, and tabs 2 and 3 do not use this routine. Tab 1 will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP14).</p>
+    </div>
+
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -246,6 +253,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-arpes">ARPES spectral function A(k, ω) along Γ → X → M → Γ</h3>
           <p>Antiferromagnetic spin fluctuations flatten the quasiparticle dispersion near the Fermi level (<code>ω = 0</code>, horizontal dashed line) relative to the bare tight-binding band (cyan dashed curve) and broaden states away from <code>E_F</code>. In the bilayer model, interlayer hopping <code>t_⊥</code> splits the spectrum into bonding and antibonding sheets.</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">This map contains a known error; see the note at the top of the page.</p>
           <canvas id="cv-arpes" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#fbbf24"></i>High A(k, ω) Quasiparticle Intensity</span>
@@ -256,6 +264,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-flex-right">Optical conductivity σ_xx(Ω) [S/cm]</h3>
           <p id="desc-flex-right"></p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">Both views of this panel are affected by a known error; see the note at the top of the page.</p>
           <canvas id="cv-flex-right" width="580" height="320"></canvas>
           <div class="legend" id="leg-flex-right"></div>
           <div class="method" id="meth-flex-right"></div>

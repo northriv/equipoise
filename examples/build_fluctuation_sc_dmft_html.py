@@ -201,6 +201,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <p>Momentum-space and dynamical-mean-field correlated-electron engines: how retardation and self-energy feedback reshape Fermi-surface pairing between nodal d-wave and interlayer s±, how hyperfine form factors filter antiferromagnetic spin fluctuations in NMR, and how single-site Mott localization differs from bilayer-rung singlet formation.</p>
     </div>
 
+    <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
+    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
+      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> The real-frequency spectra <code>A_loc(ω)</code> in tab 3 (left panel) were obtained with a faulty Padé continuation.</p>
+      <p style="margin:0; margin-top:6px;">Compared with spectra from the exact self-energy of the same impurity model, they are off by 4, 19, 24 and 16 % (relative L₁) at <code>U/D</code> = 0.4, 1.0, 1.6 and 2.2, and by less than 1 % at 2.8 and 3.4. Do not read peak shapes or widths from these curves.</p>
+      <p style="margin:0; margin-top:6px;">The value at <code>ω = 0</code>, <code>Z</code>, the double occupancy and the spin correlations are not affected, and the other tabs do not use this routine. The spectra will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP14).</p>
+    </div>
+
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -333,6 +340,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-dmft-spec">ED-DMFT real-frequency local spectral density A_loc(ω)</h3>
           <p>In half-filled single-site <code>ED-DMFT</code>, increasing <code>U/D</code> transfers spectral weight from the central coherent Abrikosov–Suhl / Kondo resonance at <code>ω = 0</code> into incoherent lower and upper Hubbard bands near <code>±U/2</code> until the Mott gap opens above <code>U/D ≈ 2.8</code>.</p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These spectra contain a known error; see the note at the top of the page.</p>
           <canvas id="cv-dmft-spec" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Selected Interaction U/D = <span id="lbl-dmft-u-leg">2.2</span></span>
