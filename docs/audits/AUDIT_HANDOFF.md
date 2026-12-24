@@ -1,9 +1,9 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
-- **現在の状態（2026-12-24）**: WP1〜WP10 は v0.12.0（`4374c79`、main の先頭は `e4946f7`）で実装されました。合格判定 24 件はすべて PASS です。ただし、直し残しと、修正で新しく入った不具合があります。**次は WP21 から始めてください。** 続いて WP16、WP11〜WP15、WP17〜WP20 です。
-- **基準コミット**: WP21 と付録 H の行番号は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認
-- **範囲外（未監査）**: 12/23 に入った `fluctuation_pairing`、`effective_models`、`resonance`、`superconducting_nambu`、`open_system`、`ruby_pair`、`excitation_kmc`、`downfolding`、`fitting` の変更と、12/12〜12/15 に入ったコードのうち (F) と (G) 以外の分です。後者のうち、C++ の FTLM/TPQ、CAMPS、古典モンテカルロ、CCE、Nambu-BdG、2 次元の purification は、独立な計算での確認をまだしていません。
+- **現在の状態（2026-12-24）**: WP1〜WP10 は v0.12.0（`4374c79`、main の先頭は `e4946f7`）で実装されました。合格判定 24 件はすべて PASS です。ただし、直し残しと、修正で新しく入った不具合があります。**次は WP21 から始めてください。** 続いて WP22 と WP16（入力の受け渡し）、WP11〜WP15、WP17〜WP20、WP23〜WP26 です。
+- **基準コミット**: WP21〜WP26 と付録 H、I の行番号は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE
+- **範囲外（未監査）**: 12/23 に入った `fluctuation_pairing`、`effective_models`、`resonance`、`superconducting_nambu`、`open_system`、`ruby_pair`、`excitation_kmc`、`downfolding`、`fitting` の変更と、12/12〜12/15 に入ったコードのうち (F)、(G)、(I) 以外の分です。後者のうち、Nambu-BdG、2 次元の purification、Eliashberg、フェルミオンと混成系の CAMPS（`fermion_camps_eigen.hpp`、近藤、多層 Hubbard）は、独立な計算での確認をまだしていません。
 - 監査側は計算コードとテストを変更していません。着手前に `git log` と `audit_repro.py` で、直っているものを確かめてください。
 
 ## 1. 添付ファイル
@@ -11,16 +11,16 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
-| `audit_repro.py` | 再現と合格判定。167 件。`e4946f7` では WP1〜WP10 の 24 件が PASS、残りの 143 件が FAIL |
+| `audit_repro.py` | 再現と合格判定。224 件。`e4946f7` では WP1〜WP10 の 24 件が PASS、残りの 200 件が FAIL |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
 ```bash
-PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2、CE-12、DM-1、DM-6、DM-13、RR-5、RR-10 は C++ 拡張が必要）
+PYTHONPATH=src:cpp python docs/audits/audit_repro.py            # 全件（FX-2、CE-12、DM-1、DM-6、DM-13、RR-5、RR-10、FL-9、CP-3、CP-10、CO-10 は C++ 拡張が必要）
 PYTHONPATH=src:cpp python docs/audits/audit_repro.py PS-2 MG-3  # ID を指定
 ```
 
-付録の 477 件の内訳は、反証を経て確定が 399 件、範囲を狭めて確定が 56 件、反証を経ていないものが 21 件（`CT-*` と `FT-*`）、反証で棄却されたものが 1 件（`FS-12`）です。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
+付録の 544 件の内訳は、反証を経て確定が 459 件、範囲を狭めて確定が 63 件、反証を経ていないものが 21 件（`CT-*` と `FT-*`）、反証で棄却されたものが 1 件（`FS-12`）です。複数の監査者が同じ不具合を別の ID で報告したものも、そのまま数えています。付録の "Found by the verifier" の節は 1 名だけの確認なので、直す前に再現してください。
 
 ## 2. 守ること
 
@@ -423,7 +423,100 @@ Kramers–Heisenberg 解法（Γ/J が 0.25 程度以上）は、10 種類あま
 
 検証側の問題もあります。正準集団の対相関の検査は、信号の下限を 0.05 としているため、実際の信号の 11 倍まで外れても通ります（TT-6）。`cross_verification_matrix.md` の「< 1e-3」は、記録の値 1.07e-2 と合いません（TT-11）。
 
-### 公開している図への影響（WP13〜20）
+### WP22. 入力の受け渡し（WP16 と一緒に）
+
+段階 7 で見つかった誤りの多くは、計算の核ではなく、`SpinModelSpec` や格子オブジェクトから解法へ値を渡す所にあります。同じ入力でも解法によって別の模型を解くので、解法どうしの比較では見つからないか、解法の誤差に見えてしまいます。
+
+| 合格条件 | 場所 | 症状、原因、直し方 | 付録 |
+|---|---|---|---|
+| `CL-8` | `lab.py` :1952-1960 `SpinModelSpec.from_dict` | `boundary="periodic"`、`"ring"`、`"pbc"` を黙って捨て、**周期鎖が開いた鎖になる**（4 サイトで −2 J が −1.616 J）。コンストラクタは受け付けるので、`to_dict` で保存して読み直すと模型が変わる。知らない値は例外にする | "Found by the verifier of CM" の 1 |
+| `FL-1`、`FL-3` | `tpq.py` :328-347 `_try_extract_u1_sz_bonds` | `use_u1_sectors=True` の経路が、三角、カゴメ、Shastry–Sutherland で g と μ_B を捨てる（7 T が 7 meV になる）。既定の J も使わず、相互作用が 0 になる。`sp.to_frustrated_2d_model()` を使う | FQ-1、FQ-3 |
+| `FL-6` | `tpq.py` :514-529 | `FrustratedSpin2DModel` を直接渡すと、g、μ_B、ピン止め磁場、`from_bonds` のボンドを捨てる | FQ-6 |
+| `FL-5` | `lab.py` :1153-1165、`ftlm.py` :201、:288 | スピン 1 の鎖が g、μ_B、B_y を使わない | FQ-5 |
+| `FL-7` | `ftlm.py` :274-299、`lattice_graph.py` :843 | グラフの g テンソルを、磁化と帯磁率で使わず g=2 にする（MD-5 と同じ根） | FQ-7 |
+| `FL-10` | `lab.py` :1280-1283 `resolved_g_tensor` | g_ab と g_c の軸を、どの模型でもスピン座標の [111] に取る。正しいのは Kitaev 系だけ。三角格子などの XXZ 模型では z 軸が正しく、χ_zz が約 6 倍になる | "Found by the verifier of FQ" の M1 |
+| `FL-4`、`CP-4`、`CL-6` | `ftlm.py`、`lattice_graph.py` :500 `run_camps`、`classical_mc.py` :383-452、`plateaus.py` | 欠損サイトが、FTLM、TPQ、CAMPS では自由スピンとして残り、低温の χ や m/m_sat が大きく狂う。蜂の巣格子とハイパーハニカムの古典計算と ED では、欠損を無視する | FQ-4、CA-4、CM-6 |
+| `FL-11` | 同上 | `toric_code_2d` で、`hz`、`hx`、`B_cubic` で与えた磁場を無視する（`hz_toric` だけが効く） | "Found by the verifier of FQ" の M4 |
+| `CL-1` | `plateaus.py` :489、:540、:639、:749、:844 | 三角とカゴメで、ボンドを (小さい番号, 大きい番号) で持つため、DM ベクトルの符号が端を回るボンドなどで反転する。ED、LSWT、古典計算のすべてに効く | CM-1 |
+| `CL-2` | `classical_mc.py` :409-420 | 蜂の巣格子の B 副格子の座標が誤り。最近接ボンドの長さが 0.58〜1.53 とばらつく。S(q) と LSWT の強度が狂う。エネルギー、比熱、χ は正しい | CM-2 |
+| `CL-5` | `abinitio.py` :4602-4635、`classical_mc.py` :318-334、`lswt.py` :274 | サイトごとの g テンソルを、古典計算と LSWT が使わない | CM-5 |
+| `CL-9`、`CL-11` | `classical_mc.py` | 格子オブジェクトを渡すと `field_tesla`、`spin_length`、g を無視する。`from_spec` は、三角格子の Jx と Jy、Kitaev–Heisenberg の Dm、Γ、J₃ などを黙って捨てる | "Found by the verifier of CM" の 3、4 |
+| `DY-3` | `tpq.py` `_extract_fermion_sector_inputs` | 多層 Hubbard 模型の `layer_fields` を捨てる | FD-3 |
+| `DY-13` | `fermion.py` :1349 付近 `exact_sector_ed` | スピンのある `hubbard_1d` で `V_prime` を捨てる。有限温度の経路は使うので、同じ模型で T=0 と有限温度が食い違う | "Found by the verifier of FD" の 6 |
+
+個別に直すより、解法ごとに「使えないフィールドに値が入っていたら例外」を検査する共通の関数を置くほうが確実です。
+
+### WP23. FTLM/TPQ と有限温度の動力学（`ftlm.py`、`tpq.py`、`thermo_dynamics.py`）
+
+厳密な経路、FTLM、cTPQ の核は、独立な対角化と 2e-13 以下、または誤差棒の範囲で一致しています。
+
+| 合格条件 | 場所 | 症状、原因、直し方 | 付録 |
+|---|---|---|---|
+| `FL-2` | `ftlm_tpq_eigen.hpp` :2366-2602、`tpq.py` :586-633 | U(1) の経路が、計算していない χ_xx と χ_yy を 0±0 とし、χ_iso に χ_zz/3 を返す。SU(2) 対称なら χ_zz、それ以外は NaN にする | FQ-2 |
+| `FL-8`、`DY-12` | `tpq.py` :1123-1131、`thermo_dynamics.py` | 計算しなかった χ や磁化を 0.0±0.0 で返す。NaN か None にする | FQ-8、"Found by the verifier of FD" の 5 |
+| `FL-9` | `tpq.py` の C++ 経路 | 温度の一覧の先頭に NaN があると、ほかの温度も NaN になる | FQ-13 |
+| `DY-1` | `thermo_dynamics.py` `_compute_si_moriya_nmr_t1` | 1/T₁ の形状因子の位相の符号が逆。DM 相互作用がある系で、原子核が複数のサイトと結合すると値が変わる（比 0.85、正しくは 1.17）。`moriya_t1_form_factor_rate` も同じ | FD-1 |
+| `DY-9` | 同上 | **開いた鎖など一様でないクラスターで、1/T₁ が大きく出る**（2 K の 7 サイト鎖で 1.7 倍、低温ほど大きい）。q ごとに負の値を切ってから平均している。平均してから射影する | "Found by the verifier of FD" の 1 |
+| `DY-4` | `exact_lehmann_dynamical_spin_correlations` | `source_sites` を、S(q,ω)、χ''、1/T₁ で使わない | FD-4 |
+| `DY-5` | `_extract_lattice_geometry` | `jkgamma_j3` の既定の q の網が 1 つの Brillouin 域だけで、同じ副格子の外の相関が残り、局所の 1/T₁ にならない（K と −K で 2 倍違う）。`custom_spin_lattice` の既定の網にも同じ種類の誤りがある | FD-5、"Found by the verifier of FD" の 2 |
+| `DY-2` | :1145-1160、:1243-1262 | ω≥0 だけの格子を渡すと、χ'' が最大値の 32 %、静的な χ が半分ずれる。−ω の点がないときに、最も近い点で代用している。`symmetry.py` も同じ | FD-2 |
+| `DY-10`、`DY-11` | `compute_nmr_t1` | 計算していないスピン成分を 0 とみなす。`observable="spin"` では g² を落とし、1/T₁ が 1/4 になる | "Found by the verifier of FD" の 3、4 |
+| `DY-6` | :1583-1590、:2116-2123、`downfolding.py` :2459 | NV の緩和の指標で、q（格子定数の逆数）と距離（Å）の単位が合わず、exp(−2qd) が常に 0 になる | FD-6 |
+| `DY-7`、`DY-8` | `tpq.py` :1314、C++ の境界検査 | 独自のフェルミオン格子で例外になる。範囲外のサイト番号で、Python ごと落ちるか、もっともらしい値を返す | FD-8、FD-9 |
+
+ほかに、整合性の旗が 5e-3 meV の絶対値で決まる件（FQ-9）、`use_u1_sectors=True` を黙って無視する件（FQ-12）、実時間 TPQ に誤差棒がない件（FD-7）、時間窓が固定の件（FD-10）、Kubo の χ が幅の分だけずれる件（FD-11。1 K のほぼ自由なスピンで 58 倍）、1/T₁ の絶対値を見る検査がない件（FD-12。今の前因子は正しい）があります。既定の `n_deflate=4` は状態ベクトル約 400 本分のメモリを使い、「O(D)」「P≤24」という説明と合いません（"Found by the verifier of FQ" の M2）。
+
+### WP24. 古典モンテカルロと LSWT（`classical_mc.py`、`lswt.py`）
+
+一般の相互作用でのエネルギー、比熱、χ テンソルは、独立なモンテカルロ計算と誤差棒の範囲で一致しています。座標、欠損、g、DM は WP22 です。
+
+| 合格条件 | 場所 | 症状、原因、直し方 | 付録 |
+|---|---|---|---|
+| `CL-3` | `examples/generate_finite_t_symmetry_data.py` :309-315 | 公開図の古典の比熱が、周期境界ではなく円筒の値。下の「公開している図への影響」を参照 | CM-3 |
+| `CL-4` | :256-264 | t-J 模型と `custom_fermion_lattice` を、古典スピンの鎖として受け付ける | CM-4 |
+| `CL-7` | :434-452 | ハイパーハニカムに座標がなく、S(q) が例外になる。LSWT は qx だけで決まる強度を返す | CM-9 |
+| `CL-10` | `lswt.py` | 鎖の周期境界を `"ring"`、`"torus"`、`bc_x="periodic"` で指定すると、Bloch 位相が落ちてバンドが平らになる | "Found by the verifier of CM" の 2 |
+
+ほかに、磁化の自己相関を見ていないため、強磁性体の T_c 以下で χ が 13〜30 % 小さく出ても警告しません（CM-8）。`triangular_uud_order` は 120 度構造でも 0.59 になり、uud の判定には使えません（CM-11）。比熱、磁化、テスラの換算、S(q) の規格化を変えても、既存のテストは通ります（CM-10）。
+
+### WP25. CAMPS（`camps.py`、`lattice_graph.py`、`jkgamma.py`、`lab.py`）
+
+Clifford の 20 種と 12 種の剰余類、共役の符号、一般のハミルトニアンでのエネルギーは、独立な計算と 1e-12 以下で一致しています。問題は、収束の判定と、励起状態です。
+
+| 合格条件 | 場所 | 症状、原因、直し方 | 付録 |
+|---|---|---|---|
+| `CP-1` | `lab.py` :4968-4980 | **Shastry–Sutherland 模型の J'/J = 0.68 と 0.70 で、基底状態ではないダイマー状態に留まり、品質を「high」と報告する**（−0.3750、正しくは −0.3969）。分散が 0 でも基底状態とは限らない。複数の初期状態から始め、「固有状態である」と「基底状態である」を分けて報告する | CA-1 |
+| `CP-2` | `jkgamma_eigen.hpp` :1531、`jkgamma.py` :1090 | 励起ギャップが、縮退した状態や近い状態を見落とす。h=0 の Kitaev 模型で 0 のはずが 0.88 になる種がある。負の値も返る。縮退を調べ、確かでなければギャップを返さない | CA-2 |
+| `CP-3` | `camps_eigen.hpp` :957、`jkgamma_eigen.hpp` :423 | C++ の自由 Majorana のエネルギーが、トーラスでパリティの射影をしない（2×2 で −6.472、正しくは −6.928）。Python 版は正しい | CA-3 |
+| `CP-7` | `lab.py` :4966-4980 | 品質の判定が meV² の絶対値。結合を 0.1 倍すると、誤差 10 % のままで「moderate」が「high」になる | CA-9 |
+| `CP-11` | `lab.py` :5725-5775 | `scan_parameter` の結果に品質の判定が入らない | "Found by the verifier of CA" の 5 |
+| `CP-8` | `jkgamma.py` :706、:709、`camps.py` :891、:1554 と C++ | 渦が 1 つしかないとき、存在しない相関を 1.0 で返す | CA-13 |
+| `CP-9` | `lattice_graph.py` :514-516、:627 | 知らない手法名（`"ed"`、`"mpss"`）で、黙って CAMPS を実行する | CA-14 |
+| `CP-10` | `camps_eigen.hpp` `run_camps` | ボンド次元 1 で、返した状態のエネルギーではない値を報告する。積状態の下限より低い | CA-15 |
+| `CP-5` | `jkgamma_eigen.hpp` :608、:700、`examples/kitaev_magnetic_field_camps.py` :220 | 公開した S(q=0,ω) の Krylov 次元（100）が足りない。下の「公開している図への影響」を参照 | CA-5 |
+| `CP-6` | `examples/kitaev_heisenberg_jkh_3d_phase_diagram.py` :416-440 | `physics_validation.md` :36 が合格と書く Klein 双対性の検査は、比べた組が 0 件。監査側で h=0 の 12 組を比べると、1e-6 で一致した。検査の格子点を直せばよい | CA-8 |
+
+ほかに、「厳密」と表示する Lanczos 対角化が 220 回で打ち切られ、収束を調べない件（CA-6）、魔法量 M₂ に誤差棒がなく、サイト数とともに偏りが増える件（CA-11）、並列の走査の結果がスレッド数で変わる件（CA-12）、`scan_field_111_stm` の磁場が √3 倍違う意味を持つ件（"Found by the verifier of CA" の 4）があります。
+
+### WP26. CCE（`cce.py`、`cce_eigen.hpp`、`substitutional_lattice.py`）
+
+超微細相互作用、核双極子、2 スピンの伝搬の式と係数は、独立な計算と 1e-6 以下で一致しています。5 T のダイヤモンドと 4H-SiC の T₂ も、独立な計算と誤差棒の範囲で一致します。
+
+| 合格条件 | 場所 | 症状、原因、直し方 | 付録 |
+|---|---|---|---|
+| `CO-2`、`CO-3` | `cce.py` :889-1147 | **減衰していない、または時間格子で捉えきれない減衰からも、T₂ を誤差 0 で返す**。核スピンがなくても 102 ms、hBN の既定では 0.90 µs（正しくは 0.25 µs）。「減衰せず」「分解できず」を返す | CC-2 |
+| `CO-4`、`CO-5` | :78-124、:226-252、`defect_candidates.py` :1140-1175 | 対の数の上限で黙って切る。hBN の 5 T で 48 µs（正しくは 30 µs）。欠陥の候補から進む経路では、19826 核のうち 4000 対だけを使い、T₂ = 10 s になる。近い対から採り、切ったら警告する | CC-1、CC-3 |
+| `CO-1` | :390-401、`cce_eigen.hpp` | 展開の各因子を絶対値 1 以下に切り詰めるため、N 個の核で厳密なはずの CCE-N が合わない（最大 0.48）。切り詰めを外すと 1e-8 で一致する。大きな浴の低磁場では、別の安定化が要る | CC-5 |
+| `CO-9` | `substitutional_lattice.py` :837-862 | 同位体の濃縮が効かない。`{'11B': 1.0}` でも 10B が 15 % 残り、`{'12C': 0.99999}` は天然のまま。T₂ が約 2 倍違うことがある | "Found by the verifier of CC" の M1 |
+| `CO-11` | :196-225 | `silicon_donor` に Fermi 接触の超微細相互作用がない。0.35 T、[001] で 1.81 ms となり、実測は 0.62 ms。接触項を入れるか、ドナーには使えないと明記する | 同 M2 |
+| `CO-10` | `cce_eigen.hpp` :421、:552、:725、:770 | 途中で止めた計算が、未初期化のメモリの値を正常な結果として返す。ほかのヘッダーと同じく `EQUIPOISE_JOB_STOPPED` を投げる | 同 M3 |
+| `CO-6` | :429-448、:535-538 | `custom_site_hyperfine_Hz` の番号が、サイトではなく、乱数で作った浴ごとの距離の順位を指す | CC-6 |
+| `CO-7` | :985-995 | 辞書で渡すと、磁場の指定が既定の 0.05 T になり、綴りの誤ったキーも無視する | CC-7 |
+| `CO-8` | `defect_candidates.py` :1163-1167 | 置換した原子の位置に、元の原子の核スピンが残る | CC-11 |
+
+文献との比較にも誤りがあります。コードの注釈とテストは、Kanai らの論文に合わせて Si の T₂ を約 2.1 ms とし、Si > 4H-SiC の順を固定しています。しかし、論文（プレプリントの図 1b）の値は Si 1.24(23) ms、4H-SiC 1.35(9) ms、ダイヤモンド 0.97(12) ms で、順序が逆です。違いは磁場の向きから来ます（CC-4）。検査に使う配置では 1 スピンの因子が 1 になるので、CCE-2 の割り算を消しても検査が通ります（CC-9）。
+
+### 公開している図への影響（WP13〜26）
 
 - **YbCl₃ の図の ³⁵Cl 1/T₁ と χ''(q,ω)**（`docs/ybcl3_saturation_qcp_results.json`）: 蜂の巣格子の座標の誤り（`QM-1`）の影響を受けます。図と同じ設定で、q 点 6 個の平均 S(q, ω→0) を誤った座標と正しい座標で比べた比は、次のとおりです。
 
@@ -453,7 +546,19 @@ Kramers–Heisenberg 解法（Γ/J が 0.25 程度以上）は、10 種類あま
 
   - 検証担当が同じ方法で計算した h = 0.15 でも、ピークが動きます（M は 0.230 → 0.210、K は 0.219 → 0.249）。h = 0.45 は 1 名だけの確認です。
 - **分光の図の「Majorana 連続スペクトル」**（288 スピン、12×12 セル）: 計算値はこの大きさの格子として正しいですが、細かい山は有限サイズによるものです。幅 0.18 meV では、無限系の曲線から最大 68 % ずれます。説明文に書くか、セル数を増やしてください（RM-13）。
-- **影響のない公開値**: RIXS と XAS の全曲線、16 サイト正方格子の Raman は、独立な計算で丸めの範囲まで再現しました。t-J 模型の数値は公開していません。
+- **有限温度と対称性のページの、古典の比熱**（`docs/finite_t_symmetry_results.json` の tab3、段階 7 の監査で確認）: ページは周期境界の 6×6 格子と説明していますが、値は片方向が開いた円筒のものです（`CL-3`）。三角格子の公開値は、周期境界の値より 5.5 K 以上で約 11 % 低く、2.5 K で 27 % 低く、1.25 K では 5 % 高くなっています。カゴメ格子のずれは、高温で 4〜6 % です。5.5 K と 12 K は監査側の計算で再現し、2.5 K と 1.25 K は検証担当の計算です。量子と古典の違いという結論は変わりません。説明文の「1.25 K 付近のピーク 1.36」は、描かれた値（1.31）とも合いません。ピークの位置と高さは格子の大きさで変わります。
+- **フラストレート磁性体の磁化プラトーのページの、古典の曲線**（`docs/frustrated_plateaus_nmr_explorer.html` :388-389、:844）: 「古典模型の T = 0 の磁化は直線で、プラトーはない」と書き、直線を描いています。これは J_z/J = 1 のときだけ正しい説明です。このページの J_z/J = 1.2 では、エネルギーを最小化すると、h = 1.50〜2.47 J（飽和磁場の 0.29〜0.48 倍）に 1/3 プラトーが出ます。直線との差は、m/m_sat で最大 0.15 程度です（CM-7）。量子系の曲線は正しい値です。
+- **磁場中の Kitaev 模型の図**（`docs/kitaev_magnetic_field_camps.png` と JSON。README に掲載）:
+
+  | 項目 | 公開値 | 監査側の計算 | 原因 |
+  |---|---|---|---|
+  | 18 スピンの S(q=0,ω) の最大値、h=0.45、0.73、0.90 | 0.634、0.541、0.632 | 0.433、0.324、0.525 | Krylov 次元が 100 で足りない（`CP-5`） |
+  | 18 スピンの「ED」、h=0.73 | E/N −0.852843、渦 0.391 | −0.852869、0.377 | Lanczos が 220 回で打ち切られ、未収束（CA-6） |
+  | 18 スピンの CAMPS のギャップ、h=0.16、0.55、0.73 | 0.0855、0.0419、0.0042 | 0.0130、0.0318、0.0025 | 近い励起状態を見落とす（`CP-2`） |
+  | 24 スピンの CAMPS、h=0.73 | E/N −0.85476、渦 0.409 | −0.85536、0.220 | CAMPS が未収束。図にも結果にも、その印がない |
+
+  18 スピンの「ED」のギャップは、上の 3 点で監査側の計算と一致しました。検証担当は、24 スピンの h = 0.90 と 0.96 でもエネルギーの未収束を確認しています。30 と 36 スピンの曲線も、分散が同程度なので、同じくらい未収束の可能性があります（確認する参照値はありません）。36 スピンの h=0 の帯磁率も誤りです（CA-7）。図の相境界 0.72 と 1.05 は計算結果ではなく、スクリプトに書かれた定数です（`examples/kitaev_magnetic_field_camps.py` :613）。S(q=0,ω) の h = 0.45 と 0.73 のピーク位置 4.20 は、描いた範囲の右端です。
+- **影響のない公開値**: RIXS と XAS の全曲線、16 サイト正方格子の Raman は、独立な計算で丸めの範囲まで再現しました。t-J 模型の数値は公開していません。有限温度のページでは、12 サイトの三角格子とカゴメ格子の量子系の比熱と、古典三角格子の磁化曲線（0.18 K と 2 K）が、独立な計算と一致しました。公開データの生成スクリプトは、WP22 と WP23 で挙げた FTLM/TPQ と動力学の誤った経路を通らず、CCE も使っていません。18 サイトのカゴメ格子の TPQ の曲線は、独立には計算していません。
 
 YbCl₃ の比熱と dM/dT のカラーマップには、隣の磁場とならす処理（SSD-5）が入っています。飽和磁場の近くの刻みは 0.15〜0.2 T なので、影響は数 % 以下と見込んでいます。これは 1 次元鎖での見積もりで、公開図では測っていません。
 
@@ -483,6 +588,11 @@ YbCl₃ の比熱と dM/dT のカラーマップには、隣の磁場となら�
 - ED-DMFT: 不純物ソルバ（独立な対角化と 1e-9 以下で一致）、FTLM 経路の誤差棒、Bethe 格子の Hilbert 変換、自己無撞着解、2 層系の G と Σ と <S·S>、Uc1 と Uc2（n_bath=4 で 2.35〜2.40 D と 2.55〜2.60 D）
 - Raman と RIXS: T=0 と有限温度の Lehmann 和、10 セル以下の Majorana 法、Kramers–Heisenberg 解法（Γ/J が 0.25 程度以上）、蜂の巣格子の座標とボンドの向き
 - S(q,ω): Chebyshev 法と TDVP の核、Jackson 核、`jkgamma_j3` とグラフの座標、スレッド数によらない結果
+- FTLM と TPQ: `exact_full` の U、C、S、M と χ テンソル（独立な対角化と 2e-13 以下で一致）、FTLM と cTPQ の偏りと誤差棒、スレッド数と温度の並びによらない結果
+- 有限温度の動力学: 周期系の局所の 1/T₁ とその前因子（独立な対角化と 6 桁以上一致）、Lehmann、Barthel、TPQ の相関関数。フェルミオン TPQ の U、C、S、対相関
+- 古典モンテカルロ: 一般の 3×3 相互作用、単イオン項、g、磁場でのエネルギー、比熱、χ テンソル、Fisher の鎖、スピンアイスの Ewald 和
+- CAMPS: 剰余類と共役の表、一般のハミルトニアンのエネルギー、C++ の S(q,ω) の核（Krylov 次元が十分なとき）
+- CCE: 相互作用の係数、2 スピンの伝搬、C++ と Python の一致、5 T のダイヤモンドと 4H-SiC の T₂ と誤差棒
 - t-J: 厳密対角化のエネルギーと相関、MPO、ボンドの一覧、`hx`=0 の DMRG のエネルギー
 - XRD の LP 因子と hkl の列挙、Hendricks–Teller、298 K の Pourbaix 電位、CNT/JMAK、Lamé 応力
 
