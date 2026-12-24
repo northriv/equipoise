@@ -17,6 +17,22 @@ import numpy as np
 
 from .phase_stability import KB_EV_PER_K, ideal_diatomic_gas_delta_mu_eV
 from .units import R_GAS_J_PER_MOL_K
+from .vapor_growth import EV_PER_J_MOL
+
+
+# Standard 1-bar metal/oxide solid-getter reaction buffers M + 1/2 O2(g, 1 bar) <-> MO:
+#   buffer -> (dH^0 [J / mol O], dS^0 [J / (mol K) O])
+# Calibrated to O'Neill & Pownceby, Contrib. Mineral. Petrol. 114, 296 (1993) & NIST-JANAF.
+BUILTIN_SOLID_GETTERS: Dict[str, Tuple[float, float]] = {
+    "Cu/Cu2O": (-167400.0, -71.85),
+    "Ni/NiO": (-239700.0, -90.15),
+    "Co/CoO": (-237900.0, -72.60),
+    "Fe/FeO": (-264900.0, -65.35),
+    "Cr/Cr2O3": (-376600.0, -84.60),
+    "Mn/MnO": (-385200.0, -73.20),
+    "Si/SiO2": (-455300.0, -89.60),
+    "Ti/TiO2": (-472000.0, -89.80),
+}
 
 
 def _check_finite(val: float, name: str) -> float:
@@ -44,24 +60,28 @@ def evaluate_redox_buffer_oxygen_potential(
     p_o2_bar: Optional[float] = None,
     h2o_to_h2_ratio: Optional[float] = None,
     co2_to_co_ratio: Optional[float] = None,
+    getter_buffer: Optional[str] = None,
     getter_dH_eV_per_O: Optional[float] = None,
     getter_dS_eV_per_O_K: Optional[float] = None,
 ) -> Dict[str, float]:
     """
-    Convert an experimental annealing atmosphere (`p_o2_bar`, wet `H2O/H2`, `CO2/CO`, or a solid
-    metal/oxide getter `(dH, dS)` per O atom) into `(effective_p_o2_bar, log10_p_o2_bar, delta_mu_O_eV)`.
+    Convert an experimental annealing atmosphere (`p_o2_bar`, wet `H2O/H2`, `CO2/CO`, a named
+    solid metal/oxide buffer `getter_buffer` from `BUILTIN_SOLID_GETTERS`, or custom standard
+    1-bar oxidation reaction `(getter_dH_eV_per_O, getter_dS_eV_per_O_K)` for
+    `M(s) + 1/2 O2(g, 1 bar) <-> MO(s)`) into `(effective_p_o2_bar, log10_p_o2_bar, delta_mu_O_eV)`.
     """
     t_k = _check_positive_finite(temperature_K, "temperature_K")
     modes = [
         p_o2_bar is not None,
         h2o_to_h2_ratio is not None,
         co2_to_co_ratio is not None,
+        getter_buffer is not None,
         (getter_dH_eV_per_O is not None or getter_dS_eV_per_O_K is not None),
     ]
     if sum(modes) != 1:
         raise ValueError(
             "Specify exactly one redox buffer: `p_o2_bar`, `h2o_to_h2_ratio`, `co2_to_co_ratio`, "
-            "or (`getter_dH_eV_per_O`, `getter_dS_eV_per_O_K`)."
+            "`getter_buffer`, or (`getter_dH_eV_per_O`, `getter_dS_eV_per_O_K`)."
         )
 
     if p_o2_bar is not None:
@@ -102,14 +122,25 @@ def evaluate_redox_buffer_oxygen_potential(
             "delta_mu_O_eV": float(dmu_o),
         }
 
-    if getter_dH_eV_per_O is None or getter_dS_eV_per_O_K is None:
-        raise ValueError("Provide both `getter_dH_eV_per_O` and `getter_dS_eV_per_O_K`.")
-    dh = _check_finite(getter_dH_eV_per_O, "getter_dH_eV_per_O")
-    ds = _check_finite(getter_dS_eV_per_O_K, "getter_dS_eV_per_O_K")
-    dmu_o = dh - t_k * ds
-    dmu_1bar = ideal_diatomic_gas_delta_mu_eV(t_k, 1.0, species="O2")
-    ln_po2 = 2.0 * (dmu_o - dmu_1bar) / (KB_EV_PER_K * t_k)
+    if getter_buffer is not None:
+        key = str(getter_buffer).strip()
+        if key not in BUILTIN_SOLID_GETTERS:
+            raise ValueError(f"Unknown getter_buffer {getter_buffer!r}; available: {sorted(BUILTIN_SOLID_GETTERS)}.")
+        dh_j, ds_j = BUILTIN_SOLID_GETTERS[key]
+        dh = dh_j * EV_PER_J_MOL
+        ds = ds_j * EV_PER_J_MOL
+    else:
+        if getter_dH_eV_per_O is None or getter_dS_eV_per_O_K is None:
+            raise ValueError("Provide both `getter_dH_eV_per_O` and `getter_dS_eV_per_O_K`.")
+        dh = _check_finite(getter_dH_eV_per_O, "getter_dH_eV_per_O")
+        ds = _check_finite(getter_dS_eV_per_O_K, "getter_dS_eV_per_O_K")
+
+    # Standard 1-bar reaction M + 1/2 O2(g, 1 bar) <-> MO:
+    #   dG^0_rxn(T) = dH^0 - T * dS^0 = (1/2) * k_B * T * ln(p_O2 / 1 bar)
+    dg_rxn_ev = dh - t_k * ds
+    ln_po2 = (2.0 * dg_rxn_ev) / (KB_EV_PER_K * t_k)
     po2 = math.exp(max(-700.0, min(700.0, ln_po2)))
+    dmu_o = ideal_diatomic_gas_delta_mu_eV(t_k, 1.0, species="O2") + 0.5 * KB_EV_PER_K * t_k * ln_po2
     return {
         "temperature_K": t_k,
         "effective_p_o2_bar": float(po2),
@@ -183,6 +214,9 @@ def solve_brouwer_defect_equilibrium(
     q_fix = _check_finite(fixed_dopant_charge_per_fu, "fixed_dopant_charge_per_fu")
     if not defects:
         raise ValueError("defects must be non-empty.")
+    defect_names = [d.name for d in defects]
+    if len(set(defect_names)) != len(defect_names):
+        raise ValueError(f"Duplicate BrouwerDefectSpec names are not allowed: {defect_names!r}.")
 
     kbt = KB_EV_PER_K * t_k
     t_scale = (t_k / 300.0) ** 1.5
@@ -446,69 +480,117 @@ def simulate_fickian_annealing_profile(
     areas = r_edges ** (dim - 1)  # interface areas; areas[0] == 0 for cylinder/sphere, 1 for slab (zero flux at center)
 
     c_vec = np.full(n_r, c0, dtype=np.float64)
-    n_sub = max(4, int(n_time_substeps_per_segment))
-    step_counter = 0
+    n_sub_base = max(4, int(n_time_substeps_per_segment))
 
+    # L-stable 2nd-order TR-BDF2 constants (Bank et al. 1985): gamma = 2 - sqrt(2)
+    gamma = 2.0 - math.sqrt(2.0)
+    a1_bdf = 1.0 / (gamma * (2.0 - gamma))
+    a0_bdf = ((1.0 - gamma) ** 2) / (gamma * (2.0 - gamma))
+    b2_bdf = (1.0 - gamma) / (2.0 - gamma)
+
+    def _build_fv_operator(tk_val: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, Optional[float]]:
+        d_val = d0 * math.exp(-ea / (KB_EV_PER_K * tk_val))
+        g_int = (d_val / dr) * areas[1:-1]
+        k_s_val: Optional[float] = None
+        if k0_surf is None:
+            g_ext = (d_val / (0.5 * dr)) * areas[-1]
+        else:
+            k_s_val = k0_surf * math.exp(-ea_surf / (KB_EV_PER_K * tk_val))
+            g_ext = (1.0 / (0.5 * dr / max(1.0e-300, d_val) + 1.0 / max(1.0e-300, k_s_val))) * areas[-1]
+        lower = np.zeros(n_r, dtype=np.float64)
+        upper = np.zeros(n_r, dtype=np.float64)
+        diag = np.zeros(n_r, dtype=np.float64)
+        lower[1:] = g_int / vols[1:]
+        upper[:-1] = g_int / vols[:-1]
+        diag[:-1] -= upper[:-1]
+        diag[1:] -= lower[1:]
+        b_ext = float(g_ext / vols[-1])
+        diag[-1] -= b_ext
+        return lower, diag, upper, b_ext, d_val, k_s_val
+
+    def _apply_l(lower: np.ndarray, diag: np.ndarray, upper: np.ndarray, vec: np.ndarray) -> np.ndarray:
+        out = diag * vec
+        out[1:] += lower[1:] * vec[:-1]
+        out[:-1] += upper[:-1] * vec[1:]
+        return out
+
+    def _be_step(vec: np.ndarray, dt_s: float, tk_val: float, c_eq_end: float) -> np.ndarray:
+        lower, diag, upper, b_ext, _, _ = _build_fv_operator(tk_val)
+        rhs = vec.copy()
+        rhs[-1] += dt_s * b_ext * c_eq_end
+        return _solve_tridiagonal(-dt_s * lower, 1.0 - dt_s * diag, -dt_s * upper, rhs)
+
+    prev_c_eq = c0
+    prev_d_seg = d0 * math.exp(-ea / (KB_EV_PER_K * temps[0]))
     for seg in range(1, len(ts)):
         dt_seg = ts[seg] - ts[seg - 1]
         if dt_seg <= 0.0:
             continue
+        t_max_seg = max(temps[seg - 1], temps[seg])
+        d_max_seg = d0 * math.exp(-ea / (KB_EV_PER_K * t_max_seg))
+        fo_seg = d_max_seg * dt_seg / (a_cm * a_cm)
+        n_sub = max(n_sub_base, min(4000, int(math.ceil(fo_seg / 0.02))))
         dt = dt_seg / float(n_sub)
+        has_bc_jump = (
+            abs(c_eqs[seg - 1] - prev_c_eq) > 1.0e-12
+            or abs(c_eqs[seg] - c_eqs[seg - 1]) > 1.0e-12
+            or d_max_seg > 2.0 * max(1.0e-300, prev_d_seg)
+        )
+
         for s_idx in range(n_sub):
             f0 = s_idx / float(n_sub)
             f1 = (s_idx + 1) / float(n_sub)
-            f_mid = 0.5 * (f0 + f1)
-            tk_mid = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * f_mid
+            fg = f0 + gamma * (f1 - f0)
             c_eq_0 = c_eqs[seg - 1] + (c_eqs[seg] - c_eqs[seg - 1]) * f0
+            c_eq_g = c_eqs[seg - 1] + (c_eqs[seg] - c_eqs[seg - 1]) * fg
             c_eq_1 = c_eqs[seg - 1] + (c_eqs[seg] - c_eqs[seg - 1]) * f1
 
-            d_mid = d0 * math.exp(-ea / (KB_EV_PER_K * tk_mid))
-            # Rannacher damping on first 4 substeps eliminates Crank-Nicolson oscillations at step discontinuities
-            theta = 1.0 if step_counter < 4 else 0.5
-            step_counter += 1
+            if has_bc_jump and s_idx < 2:
+                # Two backward-Euler half-steps at boundary/temperature jumps (strict M-matrix damping)
+                f_h = 0.5 * (f0 + f1)
+                tk_h1 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * (0.5 * (f0 + f_h))
+                tk_h2 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * (0.5 * (f_h + f1))
+                c_eq_h = c_eqs[seg - 1] + (c_eqs[seg] - c_eqs[seg - 1]) * f_h
+                c_vec = _be_step(c_vec, 0.5 * dt, tk_h1, c_eq_h)
+                c_vec = _be_step(c_vec, 0.5 * dt, tk_h2, c_eq_1)
+                continue
 
-            # Build cell-centered FV operator L c (dc/dt = L c + b_surf * c_eq)
-            g_int = (d_mid / dr) * areas[1:-1]  # internal interfaces i+1/2 for i=0..n_r-2
-            if k0_surf is None:
-                g_ext = (d_mid / (0.5 * dr)) * areas[-1]
-            else:
-                k_s = k0_surf * math.exp(-ea_surf / (KB_EV_PER_K * tk_mid))
-                g_ext = (1.0 / (0.5 * dr / max(1.0e-300, d_mid) + 1.0 / max(1.0e-300, k_s))) * areas[-1]
+            # Stage 1: Trapezoidal step from f0 -> fg (dt1 = gamma * dt)
+            tk_1 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * (0.5 * (f0 + fg))
+            l1, d1, u1, b1, _, _ = _build_fv_operator(tk_1)
+            h_half = 0.5 * gamma * dt
+            rhs1 = c_vec + h_half * _apply_l(l1, d1, u1, c_vec)
+            rhs1[-1] += h_half * b1 * (c_eq_0 + c_eq_g)
+            c_gam = _solve_tridiagonal(-h_half * l1, 1.0 - h_half * d1, -h_half * u1, rhs1)
 
-            # Rates (1/s)
-            lower = np.zeros(n_r, dtype=np.float64)
-            upper = np.zeros(n_r, dtype=np.float64)
-            diag = np.zeros(n_r, dtype=np.float64)
-            lower[1:] = g_int / vols[1:]
-            upper[:-1] = g_int / vols[:-1]
-            diag[:-1] -= upper[:-1]
-            diag[1:] -= lower[1:]
-            b_ext = g_ext / vols[-1]
-            diag[-1] -= b_ext
+            # Stage 2: L-stable BDF2 step from (f0, fg) -> f1
+            tk_2 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * (0.5 * (fg + f1))
+            l2, d2, u2, b2, _, _ = _build_fv_operator(tk_2)
+            h_bdf = b2_bdf * dt
+            rhs2 = a1_bdf * c_gam - a0_bdf * c_vec
+            rhs2[-1] += h_bdf * b2 * c_eq_1
+            c_vec = _solve_tridiagonal(-h_bdf * l2, 1.0 - h_bdf * d2, -h_bdf * u2, rhs2)
 
-            # (I - theta dt L) c^{n+1} = (I + (1-theta) dt L) c^n + dt * b_ext * ((1-theta) c_eq_0 + theta c_eq_1)
-            rhs = c_vec.copy()
-            if theta < 1.0:
-                one_m = (1.0 - theta) * dt
-                lc = diag * c_vec
-                lc[1:] += lower[1:] * c_vec[:-1]
-                lc[:-1] += upper[:-1] * c_vec[1:]
-                rhs += one_m * lc
-            rhs[-1] += dt * b_ext * ((1.0 - theta) * c_eq_0 + theta * c_eq_1)
-
-            a_tri = -theta * dt * lower
-            b_tri = 1.0 - theta * dt * diag
-            c_tri = -theta * dt * upper
-            c_vec = _solve_tridiagonal(a_tri, b_tri, c_tri, rhs)
+        prev_c_eq = c_eqs[seg]
+        prev_d_seg = d_max_seg
 
     c_avg = float(np.sum(vols * c_vec) / np.sum(vols))
     c_end_eq = c_eqs[-1]
     denom_eq = c_end_eq - c0
-    frac_eq = float((c_avg - c0) / denom_eq) if abs(denom_eq) > 1.0e-15 else 1.0
+    if abs(denom_eq) > 1.0e-15:
+        frac_eq = float((c_avg - c0) / denom_eq)
+    else:
+        frac_eq = 1.0 if abs(c_avg - c0) <= 1.0e-12 else float("nan")
 
-    # Estimate surface skin depth (distance from surface where |c(r) - c_center| drops to 1/e of |c_surf - c_center|)
+    # Surface concentration at boundary face r = a (exact Dirichlet or Robin flux continuity)
     c_center = float(c_vec[0])
-    c_surf = float(c_vec[-1])
+    if k0_surf is None:
+        c_surf = float(c_end_eq)
+    else:
+        _, _, _, _, d_end, ks_end = _build_fv_operator(temps[-1])
+        assert ks_end is not None
+        g_half = 2.0 * d_end / dr
+        c_surf = float((g_half * float(c_vec[-1]) + ks_end * c_end_eq) / max(1.0e-300, g_half + ks_end))
     span = abs(c_surf - c_center)
     skin_um = 0.0
     if span > 1.0e-12:
@@ -534,6 +616,7 @@ def simulate_fickian_annealing_profile(
 
 
 __all__ = [
+    "BUILTIN_SOLID_GETTERS",
     "BrouwerDefectSpec",
     "BrouwerPointResult",
     "FickianAnnealingResult",

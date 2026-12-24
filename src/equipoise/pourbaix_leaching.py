@@ -11,8 +11,6 @@ from dataclasses import dataclass
 import math
 from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
-
 from .phase_stability import KB_EV_PER_K, PhaseThermodynamicEntry, compute_convex_hull_stability
 from .vapor_growth import EV_PER_J_MOL
 
@@ -46,6 +44,7 @@ class PourbaixSpeciesSpec:
     composition: Dict[str, float]
     standard_gibbs_formation_eV: float
     charge: int = 0
+    entropy_298_eV_per_K: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not self.name or not str(self.name).strip():
@@ -57,6 +56,12 @@ class PourbaixSpeciesSpec:
         ):
             raise ValueError(f"PourbaixSpeciesSpec {self.name!r} requires positive finite composition counts.")
         _check_finite(self.standard_gibbs_formation_eV, f"standard_gibbs_formation_eV ({self.name})")
+        if self.entropy_298_eV_per_K is not None:
+            _check_finite(self.entropy_298_eV_per_K, f"entropy_298_eV_per_K ({self.name})")
+        if self.phase_type == "aqueous" and int(self.charge) == 0 and str(self.name).strip().endswith(("+", "-")):
+            raise ValueError(
+                f"Aqueous species {self.name!r} has ionic sign in its name but charge=0; pass explicit charge=."
+            )
 
     @classmethod
     def from_kJ_per_mol(
@@ -66,6 +71,7 @@ class PourbaixSpeciesSpec:
         composition: Mapping[str, float],
         dgf_kJ_per_mol: float,
         charge: int = 0,
+        entropy_J_per_mol_K: Optional[float] = None,
     ) -> "PourbaixSpeciesSpec":
         return cls(
             name=name,
@@ -73,10 +79,13 @@ class PourbaixSpeciesSpec:
             composition={str(k): float(v) for k, v in composition.items()},
             standard_gibbs_formation_eV=float(dgf_kJ_per_mol) * 1000.0 * EV_PER_J_MOL,
             charge=int(charge),
+            entropy_298_eV_per_K=(
+                float(entropy_J_per_mol_K) * EV_PER_J_MOL if entropy_J_per_mol_K is not None else None
+            ),
         )
 
 
-# Standard NBS (1982) 298.15 K aqueous ion Gibbs formation energies [kJ/mol]
+# Core NBS / Wagman et al. (1982) 298.15 K aqueous ion Gibbs formation energies [kJ/mol]
 BUILTIN_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
     "K+": PourbaixSpeciesSpec.from_kJ_per_mol("K+", "aqueous", {"K": 1.0}, -283.27, +1),
     "Na+": PourbaixSpeciesSpec.from_kJ_per_mol("Na+", "aqueous", {"Na": 1.0}, -261.905, +1),
@@ -92,14 +101,51 @@ BUILTIN_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
     "Cu2+": PourbaixSpeciesSpec.from_kJ_per_mol("Cu2+", "aqueous", {"Cu": 1.0}, +65.49, +2),
     "Zn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Zn2+", "aqueous", {"Zn": 1.0}, -147.06, +2),
     "Al3+": PourbaixSpeciesSpec.from_kJ_per_mol("Al3+", "aqueous", {"Al": 1.0}, -485.0, +3),
-    "AlO2-": PourbaixSpeciesSpec.from_kJ_per_mol("AlO2-", "aqueous", {"Al": 1.0, "O": 2.0}, -830.9, -1),
     "Cl-": PourbaixSpeciesSpec.from_kJ_per_mol("Cl-", "aqueous", {"Cl": 1.0}, -131.228, -1),
     "F-": PourbaixSpeciesSpec.from_kJ_per_mol("F-", "aqueous", {"F": 1.0}, -278.79, -1),
     "H2CO3_aq": PourbaixSpeciesSpec.from_kJ_per_mol("H2CO3_aq", "aqueous", {"C": 1.0, "O": 3.0, "H": 2.0}, -623.11, 0),
     "HCO3-": PourbaixSpeciesSpec.from_kJ_per_mol("HCO3-", "aqueous", {"C": 1.0, "O": 3.0, "H": 1.0}, -586.77, -1),
     "CO3^2-": PourbaixSpeciesSpec.from_kJ_per_mol("CO3^2-", "aqueous", {"C": 1.0, "O": 3.0}, -527.81, -2),
     "NO3-": PourbaixSpeciesSpec.from_kJ_per_mol("NO3-", "aqueous", {"N": 1.0, "O": 3.0}, -111.25, -1),
+    "HSO4-": PourbaixSpeciesSpec.from_kJ_per_mol("HSO4-", "aqueous", {"S": 1.0, "O": 4.0, "H": 1.0}, -755.91, -1),
     "SO4^2-": PourbaixSpeciesSpec.from_kJ_per_mol("SO4^2-", "aqueous", {"S": 1.0, "O": 4.0}, -744.53, -2),
+}
+
+# Extended NBS / Wagman et al. (1982) 298.15 K aqueous ion catalog (lanthanides, 3d/4d/5d metals, fluxes)
+EXTENDED_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
+    **BUILTIN_AQUEOUS_IONS,
+    "Rb+": PourbaixSpeciesSpec.from_kJ_per_mol("Rb+", "aqueous", {"Rb": 1.0}, -283.98, +1),
+    "Cs+": PourbaixSpeciesSpec.from_kJ_per_mol("Cs+", "aqueous", {"Cs": 1.0}, -292.02, +1),
+    "Be2+": PourbaixSpeciesSpec.from_kJ_per_mol("Be2+", "aqueous", {"Be": 1.0}, -379.73, +2),
+    "Sc3+": PourbaixSpeciesSpec.from_kJ_per_mol("Sc3+", "aqueous", {"Sc": 1.0}, -586.6, +3),
+    "Y3+": PourbaixSpeciesSpec.from_kJ_per_mol("Y3+", "aqueous", {"Y": 1.0}, -693.8, +3),
+    "Ce3+": PourbaixSpeciesSpec.from_kJ_per_mol("Ce3+", "aqueous", {"Ce": 1.0}, -672.0, +3),
+    "Ce4+": PourbaixSpeciesSpec.from_kJ_per_mol("Ce4+", "aqueous", {"Ce": 1.0}, -503.8, +4),
+    "Pr3+": PourbaixSpeciesSpec.from_kJ_per_mol("Pr3+", "aqueous", {"Pr": 1.0}, -679.1, +3),
+    "Nd3+": PourbaixSpeciesSpec.from_kJ_per_mol("Nd3+", "aqueous", {"Nd": 1.0}, -671.6, +3),
+    "Sm3+": PourbaixSpeciesSpec.from_kJ_per_mol("Sm3+", "aqueous", {"Sm": 1.0}, -666.5, +3),
+    "Eu2+": PourbaixSpeciesSpec.from_kJ_per_mol("Eu2+", "aqueous", {"Eu": 1.0}, -540.2, +2),
+    "Eu3+": PourbaixSpeciesSpec.from_kJ_per_mol("Eu3+", "aqueous", {"Eu": 1.0}, -574.0, +3),
+    "Gd3+": PourbaixSpeciesSpec.from_kJ_per_mol("Gd3+", "aqueous", {"Gd": 1.0}, -661.1, +3),
+    "Tb3+": PourbaixSpeciesSpec.from_kJ_per_mol("Tb3+", "aqueous", {"Tb": 1.0}, -651.9, +3),
+    "Dy3+": PourbaixSpeciesSpec.from_kJ_per_mol("Dy3+", "aqueous", {"Dy": 1.0}, -665.3, +3),
+    "Ho3+": PourbaixSpeciesSpec.from_kJ_per_mol("Ho3+", "aqueous", {"Ho": 1.0}, -673.6, +3),
+    "Er3+": PourbaixSpeciesSpec.from_kJ_per_mol("Er3+", "aqueous", {"Er": 1.0}, -669.0, +3),
+    "Tm3+": PourbaixSpeciesSpec.from_kJ_per_mol("Tm3+", "aqueous", {"Tm": 1.0}, -661.9, +3),
+    "Yb3+": PourbaixSpeciesSpec.from_kJ_per_mol("Yb3+", "aqueous", {"Yb": 1.0}, -643.9, +3),
+    "Lu3+": PourbaixSpeciesSpec.from_kJ_per_mol("Lu3+", "aqueous", {"Lu": 1.0}, -628.0, +3),
+    "TiO2+": PourbaixSpeciesSpec.from_kJ_per_mol("TiO2+", "aqueous", {"Ti": 1.0, "O": 1.0}, -467.2, +2),
+    "Mn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Mn2+", "aqueous", {"Mn": 1.0}, -228.1, +2),
+    "Co2+": PourbaixSpeciesSpec.from_kJ_per_mol("Co2+", "aqueous", {"Co": 1.0}, -54.4, +2),
+    "Cu+": PourbaixSpeciesSpec.from_kJ_per_mol("Cu+", "aqueous", {"Cu": 1.0}, +49.98, +1),
+    "AlO2-": PourbaixSpeciesSpec.from_kJ_per_mol("AlO2-", "aqueous", {"Al": 1.0, "O": 2.0}, -830.9, -1),
+    "Sn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Sn2+", "aqueous", {"Sn": 1.0}, -27.2, +2),
+    "Sn(OH)6^2-": PourbaixSpeciesSpec.from_kJ_per_mol("Sn(OH)6^2-", "aqueous", {"Sn": 1.0, "O": 6.0, "H": 6.0}, -1296.2, -2),
+    "Pb2+": PourbaixSpeciesSpec.from_kJ_per_mol("Pb2+", "aqueous", {"Pb": 1.0}, -24.43, +2),
+    "Bi3+": PourbaixSpeciesSpec.from_kJ_per_mol("Bi3+", "aqueous", {"Bi": 1.0}, +82.8, +3),
+    "BiO+": PourbaixSpeciesSpec.from_kJ_per_mol("BiO+", "aqueous", {"Bi": 1.0, "O": 1.0}, -146.0, +1),
+    "Br-": PourbaixSpeciesSpec.from_kJ_per_mol("Br-", "aqueous", {"Br": 1.0}, -103.96, -1),
+    "I-": PourbaixSpeciesSpec.from_kJ_per_mol("I-", "aqueous", {"I": 1.0}, -51.57, -1),
 }
 
 
@@ -116,6 +162,11 @@ def water_electrochemical_window_V(
     """
     ph = _check_finite(pH, "pH")
     t_k = _check_positive_finite(temperature_K, "temperature_K")
+    if abs(t_k - 298.15) > 0.5 and abs(float(h2o_gibbs_eV) - H2O_LIQUID_GIBBS_298_EV) <= 1.0e-9:
+        raise ValueError(
+            f"water_electrochemical_window_V at temperature_K={t_k} K != 298.15 K requires explicit "
+            "temperature-adjusted h2o_gibbs_eV; 298.15 K standard Gibbs energy cannot be reused at elevated T."
+        )
     slope = KB_EV_PER_K * t_k * math.log(10.0)
     e_her = -slope * ph
     e_oer = 0.5 * abs(float(h2o_gibbs_eV)) - slope * ph
@@ -143,16 +194,48 @@ def evaluate_pourbaix_species_potential(
     act = _check_positive_finite(aqueous_activity_M, "aqueous_activity_M")
 
     mu_s = float(species.standard_gibbs_formation_eV)
+    n_o = float(species.composition.get("O", 0.0))
+    if abs(t_k - 298.15) > 0.5:
+        if species.entropy_298_eV_per_K is None:
+            raise ValueError(
+                f"PourbaixSpeciesSpec {species.name!r} lacks entropy_298_eV_per_K required for "
+                f"temperature_K={t_k} K != 298.15 K (298.15 K formation energies cannot be reused at elevated T)."
+            )
+        if n_o > 0.0 and abs(float(h2o_gibbs_eV) - H2O_LIQUID_GIBBS_298_EV) <= 1.0e-9:
+            raise ValueError(
+                f"evaluate_pourbaix_species_potential at temperature_K={t_k} K != 298.15 K requires "
+                "explicit temperature-adjusted h2o_gibbs_eV for oxygen-bearing species."
+            )
+        mu_s -= (t_k - 298.15) * float(species.entropy_298_eV_per_K)
     if species.phase_type == "aqueous":
         mu_s += KB_EV_PER_K * t_k * math.log(act)
 
-    n_o = float(species.composition.get("O", 0.0))
     n_h = float(species.composition.get("H", 0.0))
     z_s = float(species.charge)
     nernst = KB_EV_PER_K * t_k * math.log(10.0)
 
     psi = mu_s - n_o * float(h2o_gibbs_eV) - (2.0 * n_o - n_h) * nernst * ph - (2.0 * n_o - n_h + z_s) * eh
     return float(psi)
+
+
+def _missing_aqueous_elements_for(
+    species_pool: Sequence[PourbaixSpeciesSpec],
+    phases: Sequence[PourbaixSpeciesSpec],
+) -> Tuple[str, ...]:
+    aq_els = {
+        el
+        for sp in species_pool
+        if sp.phase_type == "aqueous"
+        for el, cnt in sp.composition.items()
+        if el not in ("O", "H") and float(cnt) > 0.0
+    }
+    req_els = {
+        el
+        for sp in phases
+        for el, cnt in sp.composition.items()
+        if el not in ("O", "H") and float(cnt) > 0.0
+    }
+    return tuple(sorted(req_els - aq_els))
 
 
 @dataclass(frozen=True)
@@ -167,6 +250,9 @@ class PourbaixPointReport:
     decomposition_products: Dict[str, float]
     dissolved_aqueous_products: Tuple[str, ...]
     within_water_stability_window: bool
+    solid_decomposition_products: Tuple[str, ...] = ()
+    missing_aqueous_elements: Tuple[str, ...] = ()
+    has_complete_aqueous_coverage: bool = True
 
 
 def evaluate_pourbaix_stability_point(
@@ -209,6 +295,8 @@ def evaluate_pourbaix_stability_point(
     pt = rep.point_by_name(query_phase)
     decomp = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
     aq_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "aqueous"))
+    sol_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "solid"))
+    missing_aq = _missing_aqueous_elements_for(species_pool, [by_name[query_phase]])
 
     e_her, e_oer = water_electrochemical_window_V(pH, temperature_K=temperature_K, h2o_gibbs_eV=h2o_gibbs_eV)
     in_water = bool(e_her - 1.0e-6 <= eh_V <= e_oer + 1.0e-6)
@@ -222,6 +310,9 @@ def evaluate_pourbaix_stability_point(
         decomposition_products=decomp,
         dissolved_aqueous_products=aq_prods,
         within_water_stability_window=in_water,
+        solid_decomposition_products=sol_prods,
+        missing_aqueous_elements=missing_aq,
+        has_complete_aqueous_coverage=(len(missing_aq) == 0),
     )
 
 
@@ -237,6 +328,9 @@ class SelectiveLeachingWindowReport:
     target_corrosion_at_optimum_meV_per_atom: Optional[float]
     flux_dissolution_at_optimum_meV_per_atom: Optional[float]
     has_selective_window: bool
+    status: str = "no_selective_window"  # "selective_window_found", "no_selective_window", "unknown"
+    missing_aqueous_elements: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
 
 
 def find_selective_leaching_window(
@@ -250,15 +344,56 @@ def find_selective_leaching_window(
     aqueous_activity_M: float = 1.0e-6,
     max_target_corrosion_meV_per_atom: float = 50.0,
     min_flux_dissolution_meV_per_atom: float = 50.0,
+    include_builtin_aqueous_ions: bool = False,
 ) -> SelectiveLeachingWindowReport:
     """
     Scan `pH_values` (defaulting to aerated open-circuit water potential `E_OER(pH) - 0.35 V`)
-    to find the selective washing pH window where `flux_phase` dissolves spontaneously while
-    `target_phase` remains thermodynamically stable or within passive metastability limits.
+    to find the selective washing pH window where `flux_phase` dissolves completely into aqueous
+    species (without precipitating secondary insoluble solids) while `target_phase` remains
+    thermodynamically stable or within passive metastability limits.
+
+    If any non-`(O, H)` element of `target_phase` or `flux_phase` has no aqueous species in the
+    pool, returns `status="unknown"` and `has_selective_window=False` rather than falsely treating
+    the missing element as immune to dissolution.
     """
     if len(pH_values) == 0:
         raise ValueError("pH_values must be non-empty.")
+    if not species_pool:
+        raise ValueError("species_pool must be non-empty.")
+    if eh_V_for_pH_fn is not None and not callable(eh_V_for_pH_fn):
+        raise TypeError(f"eh_V_for_pH_fn must be callable or None, got {type(eh_V_for_pH_fn).__name__}.")
 
+    pool: List[PourbaixSpeciesSpec] = list(species_pool)
+    by_name = {s.name: s for s in pool}
+    if target_phase not in by_name:
+        raise ValueError(f"target_phase {target_phase!r} not found in species_pool.")
+    if flux_phase not in by_name:
+        raise ValueError(f"flux_phase {flux_phase!r} not found in species_pool.")
+
+    if include_builtin_aqueous_ions:
+        req_els = {
+            el
+            for sp in (by_name[target_phase], by_name[flux_phase])
+            for el, cnt in sp.composition.items()
+            if el not in ("O", "H") and float(cnt) > 0.0
+        }
+        for nm, ion in EXTENDED_AQUEOUS_IONS.items():
+            if nm in by_name:
+                continue
+            ion_els = {el for el, cnt in ion.composition.items() if el not in ("O", "H") and float(cnt) > 0.0}
+            if ion_els and ion_els <= req_els:
+                pool.append(ion)
+                by_name[nm] = ion
+
+    missing_aq = _missing_aqueous_elements_for(pool, [by_name[target_phase], by_name[flux_phase]])
+    if missing_aq:
+        raise ValueError(
+            f"Missing aqueous ion species in species_pool for element(s) {list(missing_aq)}; "
+            "selective leaching stability cannot be evaluated without dissolved ion data "
+            "(add aqueous species for those elements or pass include_builtin_aqueous_ions=True)."
+        )
+
+    solid_pool = [sp for sp in pool if sp.phase_type == "solid"]
     safe_phs: List[float] = []
     best_score = -math.inf
     best_ph: Optional[float] = None
@@ -275,7 +410,7 @@ def find_selective_leaching_window(
             eh_f = e_oer - 0.35
 
         r_tgt = evaluate_pourbaix_stability_point(
-            species_pool,
+            pool,
             target_phase,
             ph_f,
             eh_f,
@@ -283,24 +418,45 @@ def find_selective_leaching_window(
             aqueous_activity_M=aqueous_activity_M,
         )
         r_flx = evaluate_pourbaix_stability_point(
-            species_pool,
+            pool,
             flux_phase,
             ph_f,
             eh_f,
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
         )
+        # Flux is genuinely dissolved ONLY if its equilibrium hull products are 100% aqueous
+        # (no secondary insoluble solid precipitate such as Sn -> SnO2(s))
+        if r_flx.solid_decomposition_products or not r_flx.dissolved_aqueous_products:
+            continue
+
+        # Net solid-to-aqueous dissolution driving force relative to the most stable competing solid
+        # assemblage at the flux composition (g_best_solid - g_best_aq)
+        r_flx_solids_only = evaluate_pourbaix_stability_point(
+            solid_pool,
+            flux_phase,
+            ph_f,
+            eh_f,
+            temperature_K=temperature_K,
+            aqueous_activity_M=aqueous_activity_M,
+        )
+        net_flx_aq_e = (
+            r_flx.energy_above_pourbaix_hull_meV_per_atom
+            - r_flx_solids_only.energy_above_pourbaix_hull_meV_per_atom
+        )
+
         tgt_e = r_tgt.energy_above_pourbaix_hull_meV_per_atom
-        flx_e = r_flx.energy_above_pourbaix_hull_meV_per_atom
-        if tgt_e <= float(max_target_corrosion_meV_per_atom) and flx_e >= float(min_flux_dissolution_meV_per_atom):
+        if tgt_e <= float(max_target_corrosion_meV_per_atom) and net_flx_aq_e >= float(
+            min_flux_dissolution_meV_per_atom
+        ):
             safe_phs.append(ph_f)
-            score = flx_e - 2.0 * tgt_e
+            score = net_flx_aq_e - 2.0 * tgt_e
             if score > best_score:
                 best_score = score
                 best_ph = ph_f
                 best_eh = eh_f
                 best_tgt_e = tgt_e
-                best_flx_e = flx_e
+                best_flx_e = float(net_flx_aq_e)
 
     return SelectiveLeachingWindowReport(
         target_phase=target_phase,
@@ -311,11 +467,15 @@ def find_selective_leaching_window(
         target_corrosion_at_optimum_meV_per_atom=best_tgt_e,
         flux_dissolution_at_optimum_meV_per_atom=best_flx_e,
         has_selective_window=bool(safe_phs),
+        status=("selective_window_found" if safe_phs else "no_selective_window"),
+        missing_aqueous_elements=(),
+        warnings=(),
     )
 
 
 __all__ = [
     "BUILTIN_AQUEOUS_IONS",
+    "EXTENDED_AQUEOUS_IONS",
     "H2O_LIQUID_GIBBS_298_EV",
     "PourbaixPointReport",
     "PourbaixSpeciesSpec",

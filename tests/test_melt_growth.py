@@ -516,6 +516,79 @@ class TestMarkovWulffAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             liq_red.project_phase_stoichiometry({"Fe": 3.0, "O": 4.0})
 
+    def test_po2_crossover_scan_primary_field_map_and_audit_guards(self) -> None:
+        # Restored from pre-5ffb9e7 (CD-5): open-reservoir pO2 peritectic crossover scan & 2D primary-phase field map
+        liq = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("Flux", {"F": 1.0}, 900.0, 0.25, 0.0),
+                LiquidEndmemberSpec("AO", {"A": 1.0, "O": 1.0}, 1700.0, 0.45, -2.0),
+            ],
+            open_reservoirs=[OpenReservoirSpec("O", {"O": 1.0}, 0.0)],
+        )
+        s_red = SolidPhaseSpec("AO_s", {"A": 1.0, "O": 1.0}, energy_eV_per_fu=-2.0)
+        s_ox = SolidPhaseSpec("AO2_s", {"A": 1.0, "O": 2.0}, energy_eV_per_fu=-2.4)
+        # Crossover where mu_O = E(AO2) - E(AO) = -0.40 eV (analytic)
+        mus = [-0.80, -0.60, -0.45, -0.35, -0.20, 0.0]
+        scan = scan_peritectic_liquidus_by_control(
+            liq,
+            [s_red, s_ox],
+            "AO2_s",
+            [{"Flux": 0.5, "AO": 0.5}],
+            mus,
+            lambda mu_val, _T: {"O": float(mu_val)},
+            t_min_K=600.0,
+            t_max_K=1800.0,
+        )
+        self.assertEqual(scan[0].max_primary_window_K, 0.0)
+        self.assertGreater(scan[-1].max_primary_window_K, 0.0)
+        # 2D primary crystallization field map
+        fmap = map_primary_crystallization_field(
+            liq,
+            [s_red, s_ox],
+            [{"Flux": 0.6, "AO": 0.4}, {"Flux": 0.3, "AO": 0.7}],
+            target_phase="AO_s",
+            open_potential_fn=lambda _T: {"O": -0.60},
+            t_min_K=600.0,
+            t_max_K=1800.0,
+        )
+        self.assertEqual(len(fmap.points), 2)
+        self.assertTrue(all(pt.primary_phase == "AO_s" for pt in fmap.points))
+
+        # Unknown open-reservoir override key must be rejected (MG-4)
+        with self.assertRaises(ValueError):
+            compute_liquidus_and_primary_phase(
+                liq, [s_red], {"Flux": 0.5, "AO": 0.5}, open_potential_fn=lambda _T: {"N2": -0.5}
+            )
+
+        # Asymmetric strong-attraction partitioning (0.46/0.54, omega = -0.75 eV) vs exact 1D KKT root (CD-2)
+        t_k = 1150.0
+        kbt = KB_EV_PER_K * t_k
+        liq_ab = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("A", {"A": 1.0}, 1500.0, 0.35, 0.0),
+                LiquidEndmemberSpec("B", {"B": 1.0}, 1500.0, 0.35, 0.0),
+            ]
+        )
+        sub_ab = SublatticePartitionSpec(
+            "AB", 1.0, ("A", "B"), {"A": "A", "B": "B"}, {"A": 0.0, "B": 0.0}, {("A", "B"): -0.75}
+        )
+        part = solve_equilibrium_crystal_partitioning(liq_ab, sub_ab, {"A": 0.46, "B": 0.54}, t_k)
+        dmu = kbt * math.log(0.46 / 0.54)
+        lo, hi = 1.0e-12, 1.0 - 1.0e-12
+        for _ in range(90):
+            mid = 0.5 * (lo + hi)
+            if kbt * math.log(mid / (1.0 - mid)) - 0.75 * (1.0 - 2.0 * mid) - dmu < 0.0:
+                lo = mid
+            else:
+                hi = mid
+        y_exact = 0.5 * (lo + hi)
+        assert_falsifiable(
+            lambda y_val: within(abs(y_val - y_exact), 1.0e-9),
+            part["site_fractions"]["A"],
+            0.50,
+            what="Asymmetric strong-attraction sublattice partitioning vs exact KKT root",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

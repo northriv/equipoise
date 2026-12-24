@@ -376,6 +376,10 @@ class PhaseThermodynamicEntry:
         object.__setattr__(self, "composition", clean_comp)
         if not math.isfinite(float(self.energy_eV_per_fu)):
             raise ValueError(f"Non-finite energy for {self.name!r}.")
+        if not math.isfinite(float(self.reference_pressure_GPa)):
+            raise ValueError(f"Non-finite reference_pressure_GPa for {self.name!r}.")
+        if not math.isfinite(float(self.bulk_modulus_prime)):
+            raise ValueError(f"Non-finite bulk_modulus_prime for {self.name!r}.")
         if self.volume_angstrom3_per_fu is not None and (
             not math.isfinite(float(self.volume_angstrom3_per_fu)) or float(self.volume_angstrom3_per_fu) <= 0.0
         ):
@@ -393,21 +397,37 @@ class PhaseThermodynamicEntry:
         n_at = self.atoms_per_fu
         return np.array([self.composition.get(el, 0.0) / n_at for el in elements], dtype=np.float64)
 
+    def _resolve_bm_zero_pressure_ref(self) -> Tuple[float, float, float, float]:
+        """Return `(v0, e0, b0, bp)` at P=0 consistent with `(energy, volume)` at `reference_pressure_GPa`."""
+        assert self.bulk_modulus_GPa is not None
+        if self.volume_angstrom3_per_fu is None:
+            raise ValueError(f"Phase {self.name!r} requires volume_angstrom3_per_fu for Birch-Murnaghan EOS.")
+        v_ref = float(self.volume_angstrom3_per_fu)
+        e_ref = float(self.energy_eV_per_fu)
+        b0 = float(self.bulk_modulus_GPa)
+        bp = float(self.bulk_modulus_prime)
+        p_ref = float(self.reference_pressure_GPa)
+        if abs(p_ref) <= 1.0e-12:
+            return v_ref, e_ref, b0, bp
+        u_ref = solve_birch_murnaghan_volume(p_ref, 1.0, b0, bp)
+        v0 = v_ref / u_ref
+        de_ref, _ = birch_murnaghan_energy_and_pressure(v_ref, 0.0, v0, b0, bp)
+        e0 = e_ref - de_ref
+        return float(v0), float(e0), b0, bp
+
     def volume_at_pressure_angstrom3_per_fu(self, pressure_GPa: float = 0.0) -> Optional[float]:
         p = float(pressure_GPa)
+        if not math.isfinite(p):
+            raise ValueError(f"pressure_GPa must be finite, got {pressure_GPa!r}.")
         if self.volume_angstrom3_per_fu is None:
             if abs(p) > 1.0e-12:
                 raise ValueError(
                     f"Phase {self.name!r} lacks volume_angstrom3_per_fu required at P={p} GPa."
                 )
             return None
-        if self.bulk_modulus_GPa is not None and abs(float(self.reference_pressure_GPa)) <= 1.0e-12:
-            return solve_birch_murnaghan_volume(
-                p,
-                float(self.volume_angstrom3_per_fu),
-                float(self.bulk_modulus_GPa),
-                float(self.bulk_modulus_prime),
-            )
+        if self.bulk_modulus_GPa is not None:
+            v0, _e0, b0, bp = self._resolve_bm_zero_pressure_ref()
+            return solve_birch_murnaghan_volume(p, v0, b0, bp)
         return float(self.volume_angstrom3_per_fu)
 
     def enthalpy_eV_per_fu(
@@ -416,18 +436,12 @@ class PhaseThermodynamicEntry:
         chemical_potential_shifts_eV: Optional[Mapping[str, float]] = None,
     ) -> float:
         p = float(pressure_GPa)
-        if self.bulk_modulus_GPa is not None and abs(float(self.reference_pressure_GPa)) <= 1.0e-12:
-            if self.volume_angstrom3_per_fu is None:
-                raise ValueError(f"Phase {self.name!r} requires volume_angstrom3_per_fu for Birch-Murnaghan EOS.")
-            v_p = self.volume_at_pressure_angstrom3_per_fu(p)
-            assert v_p is not None
-            e_p, _ = birch_murnaghan_energy_and_pressure(
-                v_p,
-                float(self.energy_eV_per_fu),
-                float(self.volume_angstrom3_per_fu),
-                float(self.bulk_modulus_GPa),
-                float(self.bulk_modulus_prime),
-            )
+        if not math.isfinite(p):
+            raise ValueError(f"pressure_GPa must be finite, got {pressure_GPa!r}.")
+        if self.bulk_modulus_GPa is not None:
+            v0, e0, b0, bp = self._resolve_bm_zero_pressure_ref()
+            v_p = solve_birch_murnaghan_volume(p, v0, b0, bp)
+            e_p, _ = birch_murnaghan_energy_and_pressure(v_p, e0, v0, b0, bp)
             h_eV = e_p + p * v_p * EV_PER_GPA_ANGSTROM3
         elif abs(p) <= 1.0e-15 and abs(float(self.reference_pressure_GPa)) <= 1.0e-15:
             h_eV = float(self.energy_eV_per_fu)
@@ -461,40 +475,56 @@ def _simplex_phase(
     *,
     tol: float = 1.0e-11,
     max_iter: int = 500,
-) -> Tuple[bool, np.ndarray, List[int], np.ndarray]:
+) -> Tuple[str, np.ndarray, List[int], np.ndarray]:
     """
     Revised simplex minimizing `c^T x` s.t. `A x = b, x >= 0` from a feasible `basis`
-    using Bland's anti-cycling rule in pure NumPy.
+    using Dantzig pricing with Bland's anti-cycling fallback in pure NumPy.
+    Returns `(status, x, basis, y)` where `status` is `'optimal'`, `'unbounded'`, or `'singular'`.
     """
     m, n = A.shape
     B = list(basis)
-    for _ in range(max_iter):
+    iter_limit = max(int(max_iter), 50 * n, 20 * m)
+    c_scale = max(1.0, float(np.max(np.abs(c)))) if c.size else 1.0
+    rc_tol = max(float(tol), 1.0e-13 * c_scale)
+    bland_switch = 200 + 5 * m
+
+    for _it in range(iter_limit):
         Ab = A[:, B]
         try:
             xb = np.linalg.solve(Ab, b)
             y = np.linalg.solve(Ab.T, c[B])
         except np.linalg.LinAlgError:
-            return False, np.zeros(n, dtype=np.float64), B, np.zeros(m, dtype=np.float64)
+            return "singular", np.zeros(n, dtype=np.float64), B, np.zeros(m, dtype=np.float64)
 
         rc = c - A.T @ y
         rc[B] = 0.0
-        # Bland's rule: smallest index with strictly negative reduced cost
         entering = -1
-        for j in range(n):
-            if rc[j] < -tol:
+        if _it < bland_switch:
+            j = int(np.argmin(rc))
+            if rc[j] < -rc_tol:
                 entering = j
-                break
+        else:
+            for j in range(n):
+                if rc[j] < -rc_tol:
+                    entering = j
+                    break
         if entering < 0:
             x = np.zeros(n, dtype=np.float64)
             x[B] = np.maximum(0.0, xb)
-            return True, x, B, y
+            return "optimal", x, B, y
 
-        d = np.linalg.solve(Ab, A[:, entering])
+        try:
+            d = np.linalg.solve(Ab, A[:, entering])
+        except np.linalg.LinAlgError:
+            return "singular", np.zeros(n, dtype=np.float64), B, y
+
+        d_max = float(np.max(np.abs(d))) if d.size else 0.0
+        piv_tol = max(float(tol), 1.0e-9 * d_max)
         # Ratio test with Bland's tie-breaking on basic variable index
         leave_pos = -1
         min_ratio = math.inf
         for i in range(m):
-            if d[i] > tol:
+            if d[i] > piv_tol:
                 ratio = max(0.0, float(xb[i])) / float(d[i])
                 if ratio < min_ratio - tol or (
                     abs(ratio - min_ratio) <= tol and (leave_pos < 0 or B[i] < B[leave_pos])
@@ -502,17 +532,10 @@ def _simplex_phase(
                     min_ratio = ratio
                     leave_pos = i
         if leave_pos < 0:
-            # Unbounded
-            return False, np.zeros(n, dtype=np.float64), B, y
+            return "unbounded", np.zeros(n, dtype=np.float64), B, y
         B[leave_pos] = entering
 
-    # Fallback if max_iter reached
-    Ab = A[:, B]
-    xb = np.linalg.solve(Ab, b)
-    y = np.linalg.solve(Ab.T, c[B])
-    x = np.zeros(n, dtype=np.float64)
-    x[B] = np.maximum(0.0, xb)
-    return True, x, B, y
+    raise RuntimeError(f"simplex iteration limit ({iter_limit}) reached before optimality")
 
 
 def _solve_nonnegative_lp_simplex(
@@ -523,8 +546,9 @@ def _solve_nonnegative_lp_simplex(
     tol: float = 1.0e-11,
 ) -> Dict[str, Any]:
     """
-    Solve `min c^T w` s.t. `A_eq w = b_eq, w >= 0` in pure NumPy using SVD row-space rank
-    reduction followed by Phase I + Phase II revised simplex with Bland's rule.
+    Solve `min c^T w` s.t. `A_eq w = b_eq, w >= 0` in pure NumPy using rank reduction
+    (skipping SVD rotation when full row rank) followed by Phase I + Phase II revised simplex.
+    Distinguishes `'infeasible'` from `'numerical_failure'` and reports `min_reduced_cost`.
     """
     A_in = np.asarray(A_eq, dtype=np.float64)
     b_in = np.asarray(b_eq, dtype=np.float64).reshape(-1)
@@ -533,18 +557,22 @@ def _solve_nonnegative_lp_simplex(
         raise ValueError("Incompatible LP shapes.")
     n_vars = A_in.shape[1]
     if n_vars == 0:
-        return {"feasible": False}
+        return {"feasible": False, "status": "infeasible"}
 
-    # SVD row-space rank reduction (handles pseudo-binary/ternary subspaces cleanly)
+    b_scale = max(1.0, float(np.max(np.abs(b_in)))) if b_in.size else 1.0
+    c_scale = max(1.0, float(np.max(np.abs(c_in)))) if c_in.size else 1.0
+
+    # SVD row-space rank check; skip rotation when rows are linearly independent
     U, s, _ = np.linalg.svd(A_in, full_matrices=False)
     s_max = float(s[0]) if s.size else 0.0
     if s_max <= 1.0e-14:
-        return {"feasible": False}
+        return {"feasible": False, "status": "infeasible"}
     rank = int(np.sum(s > 1.0e-12 * s_max))
-    Ur = U[:, :rank]
-    b_proj = Ur @ (Ur.T @ b_in)
-    if float(np.max(np.abs(b_in - b_proj))) > 1.0e-9:
-        return {"feasible": False}
+    Ur = np.eye(rank, dtype=np.float64) if rank == A_in.shape[0] else U[:, :rank]
+    if rank < A_in.shape[0]:
+        b_proj = Ur @ (Ur.T @ b_in)
+        if float(np.max(np.abs(b_in - b_proj))) > 1.0e-9 * b_scale:
+            return {"feasible": False, "status": "infeasible"}
 
     Ar = Ur.T @ A_in
     br = Ur.T @ b_in
@@ -557,54 +585,74 @@ def _solve_nonnegative_lp_simplex(
     A1 = np.hstack([Ar, np.eye(rank, dtype=np.float64)])
     c1 = np.concatenate([np.zeros(n_vars, dtype=np.float64), np.ones(rank, dtype=np.float64)])
     basis1 = list(range(n_vars, n_vars + rank))
-    ok1, x1, B1, _ = _simplex_phase(A1, br, c1, basis1, tol=tol)
-    if not ok1 or float(np.sum(x1[n_vars:])) > 1.0e-8:
-        return {"feasible": False}
+    st1, x1, B1, _ = _simplex_phase(A1, br, c1, basis1, tol=tol)
+    if st1 != "optimal":
+        return {"feasible": False, "status": "numerical_failure"}
+    br_scale = max(1.0, float(np.max(np.abs(br)))) if br.size else 1.0
+    if float(np.sum(x1[n_vars:])) > 1.0e-8 * br_scale:
+        return {"feasible": False, "status": "infeasible"}
 
-    # Drive any zero-valued artificial variables out of the basis
+    # Drive any zero-valued artificial variables out of the basis using scale-free pivot check
     B_clean = list(B1)
     active_rows = list(range(rank))
     for pos in range(rank):
         if B_clean[pos] >= n_vars:
             replaced = False
-            for j in range(n_vars):
-                if j in B_clean:
-                    continue
-                cand_B = list(B_clean)
-                cand_B[pos] = j
-                if abs(float(np.linalg.det(A1[:, cand_B]))) > 1.0e-11:
-                    B_clean = cand_B
+            try:
+                v_inv = np.linalg.solve(A1[:, B_clean], A1[:, :n_vars])
+                best_j = -1
+                best_piv = 1.0e-9
+                for j in range(n_vars):
+                    if j in B_clean:
+                        continue
+                    piv = abs(float(v_inv[pos, j]))
+                    if piv > best_piv:
+                        best_piv = piv
+                        best_j = j
+                if best_j >= 0:
+                    B_clean[pos] = best_j
                     replaced = True
-                    break
+            except np.linalg.LinAlgError:
+                replaced = False
             if not replaced:
                 active_rows[pos] = -1
 
     keep_pos = [p for p in range(rank) if active_rows[p] >= 0]
+    if not keep_pos:
+        return {"feasible": False, "status": "numerical_failure"}
     Ar2 = Ar[keep_pos, :]
     br2 = br[keep_pos]
     B2 = [B_clean[p] for p in keep_pos]
     Ur2 = Ur[:, keep_pos] * flip[keep_pos][None, :]
 
     # Phase II: min c^T w s.t. Ar2 w = br2, w >= 0
-    ok2, w, B_opt, y_opt = _simplex_phase(Ar2, br2, c_in, B2, tol=tol)
-    if not ok2:
-        return {"feasible": False}
+    st2, w, B_opt, y_opt = _simplex_phase(Ar2, br2, c_in, B2, tol=tol)
+    if st2 != "optimal":
+        return {"feasible": False, "status": "numerical_failure"}
 
     obj_primal = float(np.dot(c_in, w))
     obj_dual = float(np.dot(br2, y_opt))
     duality_gap = abs(obj_primal - obj_dual)
     eq_res = float(np.max(np.abs(A_in @ w - b_in)))
-    if eq_res > 1.0e-7:
-        return {"feasible": False}
+    if eq_res > 1.0e-7 * b_scale:
+        return {"feasible": False, "status": "numerical_failure"}
+
+    rc_opt = c_in - Ar2.T @ y_opt
+    rc_opt[B_opt] = 0.0
+    min_rc = float(np.min(rc_opt)) if rc_opt.size else 0.0
+    if min_rc < -1.0e-6 * c_scale:
+        return {"feasible": False, "status": "numerical_failure"}
 
     mu_elem = Ur2 @ y_opt
     return {
         "feasible": True,
+        "status": "optimal",
         "weights": w,
         "basis": B_opt,
         "objective": obj_primal,
         "dual_multipliers": mu_elem,
         "duality_gap": duality_gap,
+        "min_reduced_cost": min_rc,
         "equality_residual": eq_res,
     }
 
@@ -632,6 +680,7 @@ class PhaseHullPoint:
     duality_gap_eV_per_atom: float
     open_elements: Tuple[str, ...] = ()
     open_reservoir_delta_atoms_per_fu: Dict[str, float] = field(default_factory=dict)
+    min_reduced_cost_eV_per_atom: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -645,6 +694,7 @@ class ConvexHullStabilityReport:
     max_duality_gap_eV_per_atom: float
     open_chemical_potentials_eV: Dict[str, float] = field(default_factory=dict)
     closed_elements: Tuple[str, ...] = ()
+    min_reduced_cost_eV_per_atom: float = 0.0
 
     def point_by_name(self, name: str) -> PhaseHullPoint:
         for pt in self.points:
@@ -719,6 +769,12 @@ def compute_convex_hull_stability(
         open_chemical_potentials_eV,
         project_shifted_elements_as_open=bool(project_shifted_elements_as_open),
     )
+    if open_chemical_potentials_eV is not None:
+        unknown_open = sorted(el for el in open_chemical_potentials_eV if str(el).strip() not in elements)
+        if unknown_open:
+            raise ValueError(
+                f"open_chemical_potentials_eV specifies element(s) {unknown_open} absent from entries ({elements})."
+            )
     open_els = tuple(sorted(el for el in open_mu if el in elements))
     open_el_set = set(open_els)
     closed_els = tuple(el for el in elements if el not in open_el_set)
@@ -726,6 +782,8 @@ def compute_convex_hull_stability(
     n_el = len(elements)
     n_ph = len(entries)
     p = float(pressure_GPa)
+    if not math.isfinite(p):
+        raise ValueError(f"pressure_GPa must be finite, got {pressure_GPa!r}.")
 
     X_full = np.zeros((n_el, n_ph), dtype=np.float64)
     h_atom = np.zeros(n_ph, dtype=np.float64)
@@ -737,6 +795,8 @@ def compute_convex_hull_stability(
     for j, ent in enumerate(entries):
         X_full[:, j] = ent.atomic_fractions(elements)
         h_fu[j] = ent.enthalpy_eV_per_fu(p, all_mu if all_mu else None)
+        if not math.isfinite(h_fu[j]):
+            raise ValueError(f"Non-finite enthalpy for phase {ent.name!r} at P={p} GPa.")
         n_atoms[j] = ent.atoms_per_fu
         h_atom[j] = h_fu[j] / n_atoms[j]
         v_fu.append(ent.volume_at_pressure_angstrom3_per_fu(p))
@@ -760,6 +820,7 @@ def compute_convex_hull_stability(
 
     points: List[PhaseHullPoint] = []
     max_gap = 0.0
+    min_rc_all = 0.0
 
     for i, ent in enumerate(entries):
         # Pure open-element phase (contains no closed elements, e.g. O2 reservoir phase)
@@ -805,6 +866,7 @@ def compute_convex_hull_stability(
             raise RuntimeError(f"Full-pool LP unexpectedly infeasible for phase {ent.name!r}.")
         phi_hull = float(res_full["objective"])
         gap_i = float(res_full["duality_gap"]) * norm_to_atom
+        min_rc_i = float(res_full.get("min_reduced_cost", 0.0)) * norm_to_atom
         e_above_eV = max(0.0, float(phi_c[i] - phi_hull) * norm_to_atom)
         e_above_meV = 1000.0 * e_above_eV
         is_stable = e_above_meV <= float(stability_tol_meV_per_atom)
@@ -831,6 +893,7 @@ def compute_convex_hull_stability(
             res_other = _solve_nonnegative_lp_simplex(X_c[:, other_idx], xi_c, phi_c[other_idx])
             if res_other["feasible"]:
                 gap_i = max(gap_i, float(res_other["duality_gap"]) * norm_to_atom)
+                min_rc_i = min(min_rc_i, float(res_other.get("min_reduced_cost", 0.0)) * norm_to_atom)
                 phi_other = float(res_other["objective"])
                 inv_dist_meV = 1000.0 * float(phi_c[i] - phi_other) * norm_to_atom
                 w_other = res_other["weights"]
@@ -842,8 +905,17 @@ def compute_convex_hull_stability(
                         decomp_atom[p_name] = float(w_val)
                         denom_j = float(n_closed[orig_j]) if is_open_hull else float(n_atoms[orig_j])
                         decomp_fu[p_name] = float(w_val) * float(denom_i / denom_j)
-            else:
+            elif not is_stable:
+                # Strictly above full-pool hull: optimal full-pool decomposition excludes i and higher polymorphs
+                is_terminal = False
+                inv_dist_meV = e_above_meV
+            elif res_other.get("status") == "infeasible":
                 is_terminal = True
+            else:
+                raise RuntimeError(
+                    f"Reduced-pool LP numerical failure for stable phase {ent.name!r} "
+                    f"(status={res_other.get('status')!r})."
+                )
         else:
             is_terminal = True
 
@@ -882,6 +954,7 @@ def compute_convex_hull_stability(
                 pv_meV_atom = 1000.0 * p * EV_PER_GPA_ANGSTROM3 * delta_v_fu / float(n_atoms[i])
 
         max_gap = max(max_gap, gap_i)
+        min_rc_all = min(min_rc_all, min_rc_i)
         points.append(
             PhaseHullPoint(
                 name=ent.name,
@@ -903,6 +976,7 @@ def compute_convex_hull_stability(
                 duality_gap_eV_per_atom=gap_i,
                 open_elements=open_els,
                 open_reservoir_delta_atoms_per_fu=open_delta_fu,
+                min_reduced_cost_eV_per_atom=min_rc_i,
             )
         )
 
@@ -915,6 +989,7 @@ def compute_convex_hull_stability(
         max_duality_gap_eV_per_atom=max_gap,
         open_chemical_potentials_eV=dict(open_mu),
         closed_elements=closed_els,
+        min_reduced_cost_eV_per_atom=min_rc_all,
     )
 
 
@@ -973,6 +1048,50 @@ class PressureHullScanResult:
         return out
 
 
+def _signed_hull_margin_meV(rep: ConvexHullStabilityReport, nm: str) -> Optional[float]:
+    """
+    Continuous signed stability margin [meV/atom] of phase `nm` against ALL competing phases
+    `j != i` (including same-composition polymorphs at terminal or interior compositions):
+      - `< 0` when strictly stable on the hull,
+      - `> 0` when unstable above the hull,
+      - `None` only when `nm` is the sole entry at a terminal composition with no polymorph.
+    """
+    pt = rep.point_by_name(nm)
+    if not pt.is_stable:
+        return float(pt.energy_above_hull_meV_per_atom)
+
+    d_other = pt.inverse_hull_distance_meV_per_atom
+    els = rep.elements
+    open_set = set(pt.open_elements)
+    closed_els = rep.closed_elements if open_set else els
+    n_cl_i = sum(float(pt.composition.get(el, 0.0)) for el in closed_els)
+    if n_cl_i <= 1.0e-14:
+        return d_other
+    x_i = np.array([float(pt.composition.get(el, 0.0)) / n_cl_i for el in closed_els], dtype=np.float64)
+    phi_i = float(pt.enthalpy_eV_per_fu) / n_cl_i
+    norm_to_atom = n_cl_i / float(pt.atoms_per_fu) if open_set else 1.0
+
+    d_poly: Optional[float] = None
+    for other in rep.points:
+        if other.name == nm:
+            continue
+        n_cl_j = sum(float(other.composition.get(el, 0.0)) for el in closed_els)
+        if n_cl_j <= 1.0e-14:
+            continue
+        x_j = np.array([float(other.composition.get(el, 0.0)) / n_cl_j for el in closed_els], dtype=np.float64)
+        if float(np.max(np.abs(x_j - x_i))) <= 1.0e-10:
+            phi_j = float(other.enthalpy_eV_per_fu) / n_cl_j
+            val = 1000.0 * (phi_i - phi_j) * norm_to_atom
+            if d_poly is None or val > d_poly:
+                d_poly = val
+
+    if d_other is None:
+        return d_poly
+    if d_poly is None:
+        return d_other
+    return float(max(d_other, d_poly))
+
+
 def scan_convex_hull_pressure(
     entries: Sequence[PhaseThermodynamicEntry],
     pressures_GPa: Sequence[float],
@@ -982,12 +1101,18 @@ def scan_convex_hull_pressure(
     refine_transitions: bool = True,
 ) -> PressureHullScanResult:
     """
-    Evaluate `compute_convex_hull_stability` across a sorted pressure grid `pressures_GPa`
-    and locate critical pressures `P_c` where phases stabilize onto or leave the hull.
+    Evaluate `compute_convex_hull_stability` across a strictly increasing pressure grid `pressures_GPa`
+    and locate critical pressures `P_c` where phases stabilize onto or leave the hull (including
+    terminal/endmember polymorph transitions and exact grid-node crossings).
     """
     ps = tuple(float(p) for p in pressures_GPa)
     if not ps:
         raise ValueError("pressures_GPa must be non-empty.")
+    if any(not math.isfinite(p) for p in ps):
+        raise ValueError("pressures_GPa values must be finite.")
+    if any(ps[k + 1] <= ps[k] for k in range(len(ps) - 1)):
+        raise ValueError("pressures_GPa must be strictly increasing.")
+
     reports = tuple(
         compute_convex_hull_stability(
             entries,
@@ -998,26 +1123,33 @@ def scan_convex_hull_pressure(
         for p in ps
     )
     transitions: List[PressureTransitionPoint] = []
+    zero_tol = 1.0e-6
     for ent in entries:
         nm = ent.name
-        for k in range(len(ps) - 1):
-            d0 = reports[k].point_by_name(nm).inverse_hull_distance_meV_per_atom
-            d1 = reports[k + 1].point_by_name(nm).inverse_hull_distance_meV_per_atom
-            if d0 is None or d1 is None:
+        margins = [_signed_hull_margin_meV(rep, nm) for rep in reports]
+        n_p = len(ps)
+        k = 0
+        while k < n_p - 1:
+            m0 = margins[k]
+            m1 = margins[k + 1]
+            if m0 is None or m1 is None:
+                k += 1
                 continue
-            if (d0 > 1.0e-6 and d1 < -1.0e-6) or (d0 < -1.0e-6 and d1 > 1.0e-6):
-                direction = "stabilizes" if d0 > 0.0 else "destabilizes"
+            # Case 1: strict sign change across interval (ps[k], ps[k+1])
+            if (m0 > zero_tol and m1 < -zero_tol) or (m0 < -zero_tol and m1 > zero_tol):
+                direction = "stabilizes" if m0 > 0.0 else "destabilizes"
                 p_lo, p_hi = ps[k], ps[k + 1]
-                f_lo, f_hi = d0, d1
+                f_lo, f_hi = m0, m1
                 if refine_transitions:
                     for _ in range(36):
                         p_mid = 0.5 * (p_lo + p_hi)
-                        f_mid = compute_convex_hull_stability(
+                        rep_mid = compute_convex_hull_stability(
                             entries,
                             pressure_GPa=p_mid,
                             chemical_potential_shifts_eV=chemical_potential_shifts_eV,
                             open_chemical_potentials_eV=open_chemical_potentials_eV,
-                        ).point_by_name(nm).inverse_hull_distance_meV_per_atom
+                        )
+                        f_mid = _signed_hull_margin_meV(rep_mid, nm)
                         if f_mid is None or abs(f_mid) < 1.0e-7:
                             p_lo = p_hi = p_mid
                             break
@@ -1035,6 +1167,27 @@ def scan_convex_hull_pressure(
                         direction=direction,
                     )
                 )
+                k += 1
+            # Case 2: transition lands on an interior grid node (m1 ~ 0)
+            elif abs(m0) > zero_tol and abs(m1) <= zero_tol:
+                j = k + 2
+                while j < n_p and margins[j] is not None and abs(float(margins[j])) <= zero_tol:
+                    j += 1
+                if j < n_p and margins[j] is not None:
+                    mj = float(margins[j])
+                    if (m0 > zero_tol and mj < -zero_tol) or (m0 < -zero_tol and mj > zero_tol):
+                        direction = "stabilizes" if m0 > 0.0 else "destabilizes"
+                        p_c = 0.5 * (ps[k + 1] + ps[j - 1])
+                        transitions.append(
+                            PressureTransitionPoint(
+                                phase_name=nm,
+                                transition_pressure_GPa=float(p_c),
+                                direction=direction,
+                            )
+                        )
+                k = j
+            else:
+                k += 1
 
     return PressureHullScanResult(
         pressures_GPa=ps,
@@ -1053,6 +1206,52 @@ def _read_text_or_path(text_or_path: str | pathlib.Path) -> str:
     return str(text_or_path)
 
 
+_IUPAC_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+        "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+        "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+        "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+        "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
+        "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
+        "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
+        "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+        "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
+        "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
+        "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
+        "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+    }
+)
+
+
+def _normalize_qe_species_element(tok: str) -> str:
+    """Resolve a legal Quantum ESPRESSO species label (`Fe1`, `O_a`, `O-h`, `Feu`, `NI`) to IUPAC symbol."""
+    raw = str(tok).strip()
+    head = re.split(r"[_-]", raw, maxsplit=1)[0]
+    m_alpha = re.match(r"^([A-Za-z]+)", head)
+    if not m_alpha:
+        raise ValueError(f"Unrecognized QE atomic species label {tok!r}.")
+    alpha = m_alpha.group(1)
+    if len(alpha) == 1:
+        return alpha.upper()
+    if len(alpha) == 2:
+        sym2 = alpha.capitalize()
+        if sym2 in _IUPAC_ELEMENTS:
+            return sym2
+        sym1 = alpha[0].upper()
+        if sym1 in _IUPAC_ELEMENTS:
+            return sym1
+        return sym2
+    if len(alpha) == 3:
+        sym2 = alpha[:2].capitalize()
+        if sym2 in _IUPAC_ELEMENTS:
+            return sym2
+        sym1 = alpha[0].upper()
+        if sym1 in _IUPAC_ELEMENTS:
+            return sym1
+    raise ValueError(f"Unrecognized QE atomic species label {tok!r}.")
+
+
 def phase_entry_from_qe_pw_output(
     name: str,
     pw_out_text_or_path: str | pathlib.Path,
@@ -1066,8 +1265,7 @@ def phase_entry_from_qe_pw_output(
     `PhaseThermodynamicEntry`:
       - Uses the final converged `!    total energy = ... Ry` (which in `vc-relax` is the
         Pulay-free final SCF at the relaxed cell geometry).
-      - Extracts final unit-cell volume [A^3] from the last `CELL_PARAMETERS` block,
-        `new unit-cell volume = ... ( ... Ang^3 )`, or initial `unit-cell volume = ... (a.u.)^3`.
+      - Extracts unit-cell volume [A^3] consistent with that final converged energy step.
       - Extracts final hydrostatic stress `P = ... kbar` (-> GPa) if `reference_pressure_GPa`
         is not explicitly given.
     """
@@ -1076,20 +1274,22 @@ def phase_entry_from_qe_pw_output(
         raise ValueError(f"formula_units_Z must be positive, got {formula_units_Z}.")
     txt = _read_text_or_path(pw_out_text_or_path)
 
-    energies_ry = [float(x) for x in re.findall(r"!\s+total energy\s+=\s+([+-]?[0-9.Ee+-]+)\s+Ry", txt)]
-    if not energies_ry:
+    energy_matches = list(re.finditer(r"!\s+total energy\s+=\s+([+-]?[0-9.Ee+-]+)\s+Ry", txt))
+    if not energy_matches:
         raise ValueError(f"No converged '! total energy' found in QE output for {name!r}.")
-    e_total_eV = energies_ry[-1] * RY_TO_EV
+    last_e_match = energy_matches[-1]
+    e_total_eV = float(last_e_match.group(1)) * RY_TO_EV
+    txt_before_e = txt[: last_e_match.end()]
 
-    # Extract final unit-cell volume in A^3
+    # Extract unit-cell volume in A^3 consistent with the final converged energy step
     vol_A3: Optional[float] = None
-    cell_blocks = list(
-        re.finditer(
-            r"CELL_PARAMETERS\s*\(([^)]+)\)\s*\n((?:\s*[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s*\n){3})",
-            txt,
-            flags=re.IGNORECASE,
-        )
+    cell_pat = re.compile(
+        r"CELL_PARAMETERS\s*\(([^)]+)\)\s*\n((?:\s*[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s*\n){3})",
+        flags=re.IGNORECASE,
     )
+    cell_blocks = list(cell_pat.finditer(txt_before_e))
+    if not cell_blocks:
+        cell_blocks = list(cell_pat.finditer(txt))
     if cell_blocks:
         unit_spec = cell_blocks[-1].group(1).strip().lower()
         mat = np.fromstring(cell_blocks[-1].group(2), sep=" ").reshape(3, 3)
@@ -1107,7 +1307,7 @@ def phase_entry_from_qe_pw_output(
     if vol_A3 is None:
         m_new_vols = re.findall(
             r"new unit-cell volume\s*=\s*[0-9.Ee+-]+\s*a\.u\.\^3\s*\(\s*([0-9.Ee+-]+)\s*Ang\^3\s*\)",
-            txt,
+            txt_before_e,
             flags=re.IGNORECASE,
         )
         if m_new_vols:
@@ -1122,29 +1322,54 @@ def phase_entry_from_qe_pw_output(
     parsed_p_GPa = (float(p_kbar_matches[-1]) / 10.0) if p_kbar_matches else 0.0
     p_ref = float(reference_pressure_GPa) if reference_pressure_GPa is not None else parsed_p_GPa
 
-    # Extract composition from ATOMIC_POSITIONS or initial Cartesian site list if not provided
+    # Extract composition from ATOMIC_POSITIONS or first tau() site list if not provided
     comp_map: Dict[str, float]
     if composition is not None:
         comp_map = {str(k).strip(): float(v) for k, v in composition.items()}
     else:
+        m_nat = re.search(r"number of atoms/cell\s*=\s*(\d+)", txt, flags=re.IGNORECASE)
+        expected_nat = int(m_nat.group(1)) if m_nat else None
+
         counts: Counter[str] = Counter()
-        pos_blocks = list(
-            re.finditer(
-                r"ATOMIC_POSITIONS\s*\([^)]+\)\s*\n((?:\s*[A-Za-z]{1,2}\d*\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+.*\n)+)",
-                txt,
-                flags=re.IGNORECASE,
+        pos_headers = list(re.finditer(r"ATOMIC_POSITIONS\s*\([^)]+\)\s*\n", txt, flags=re.IGNORECASE))
+        if pos_headers:
+            tail_lines = txt[pos_headers[-1].end() :].splitlines()
+            coord_line_re = re.compile(
+                r"^\s*(\S+)\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+\s+[+-]?[0-9.Ee+-]+"
             )
-        )
-        if pos_blocks:
-            for ln in pos_blocks[-1].group(1).strip().splitlines():
-                tok = ln.split()[0]
-                el = "".join(ch for ch in tok if ch.isalpha())
+            for ln in tail_lines:
+                if not ln.strip():
+                    if counts:
+                        break
+                    continue
+                m_c = coord_line_re.match(ln)
+                if not m_c:
+                    break
+                el = _normalize_qe_species_element(m_c.group(1))
                 counts[el] += 1
         else:
-            for m_site in re.finditer(r"^\s*\d+\s+([A-Za-z]{1,2})\d*\s+tau\(\s*\d+\)\s*=", txt, flags=re.MULTILINE):
-                counts[m_site.group(1)] += 1
+            tau_re = re.compile(r"^\s*(\d+)\s+(\S+)\s+tau\(\s*(\d+)\)\s*=")
+            in_block = False
+            prev_idx = 0
+            for ln in txt.splitlines():
+                m_site = tau_re.match(ln)
+                if m_site:
+                    site_idx = int(m_site.group(1))
+                    if in_block and site_idx <= prev_idx:
+                        break
+                    in_block = True
+                    prev_idx = site_idx
+                    el = _normalize_qe_species_element(m_site.group(2))
+                    counts[el] += 1
+                elif in_block:
+                    break
         if not counts:
             raise ValueError(f"Could not infer atomic composition from QE output for {name!r}; pass composition=.")
+        if expected_nat is not None and sum(counts.values()) != expected_nat:
+            raise ValueError(
+                f"Parsed {sum(counts.values())} atomic sites ({dict(counts)}) from QE output for {name!r}, "
+                f"but 'number of atoms/cell' is {expected_nat}."
+            )
         comp_map = {el: float(cnt) / float(z_fu) for el, cnt in sorted(counts.items())}
 
     bfgs_converged = re.search(r"bfgs converged in\s+\d+\s+scf cycles", txt) is not None
@@ -1497,6 +1722,20 @@ def estimate_dilute_substitution_solubility(
         host_obj = entry_map[host_entry]
     else:
         host_obj = host_entry
+        if host_obj.name in entry_map:
+            existing = entry_map[host_obj.name]
+            if (
+                existing.composition != host_obj.composition
+                or abs(float(existing.energy_eV_per_fu) - float(host_obj.energy_eV_per_fu)) > 1.0e-9
+                or (
+                    existing.volume_angstrom3_per_fu is not None
+                    and host_obj.volume_angstrom3_per_fu is not None
+                    and abs(float(existing.volume_angstrom3_per_fu) - float(host_obj.volume_angstrom3_per_fu)) > 1.0e-9
+                )
+            ):
+                raise ValueError(
+                    f"host_entry {host_obj.name!r} conflicts with existing entry of the same name in hull_entries."
+                )
 
     if substituted_entry.name == host_obj.name:
         raise ValueError("substituted_entry and host_entry must have distinct names.")
@@ -1598,7 +1837,7 @@ def estimate_dilute_substitution_solubility(
         signed_probe_meV_at = float(probe_pt.energy_above_hull_meV_per_atom)
 
     dh_probe_fu = signed_probe_meV_at * 1.0e-3 * probe_entry.atoms_per_fu
-    marginal_dh = float((dh_probe_fu - (1.0 - eps) * dh_host_fu) / (eps * y_ref))
+    marginal_dh = float((dh_probe_fu - dh_host_fu) / (eps * y_ref))
 
     probe_decomp = {str(k): float(v) for k, v in probe_pt.decomposition_formula_coefficients.items()}
     competing_sinks = {
@@ -1668,6 +1907,8 @@ class LandauPressurePoint:
     delta_enthalpy_min_meV_per_atom: float
     is_high_symmetry: bool
     method: str
+    quartic_B_assumed: bool = False
+    is_first_order: bool = False
 
 
 @dataclass(frozen=True)
@@ -1677,6 +1918,7 @@ class LandauSoftModeReport:
     critical_pressure_GPa: Optional[float]
     extrapolated: bool
     points: List[LandauPressurePoint]
+    warnings: Tuple[str, ...] = ()
 
 
 def extract_landau_distortion_mode(
@@ -1837,24 +2079,29 @@ def fit_landau_soft_mode_pressure(
 
     relaxed_set = {round(float(p), 6) for p in relaxed_minimum_pressures}
     pressures = sorted(float(p) for p in pressure_probes_meV_per_atom.keys())
-    ab_by_p: Dict[float, Tuple[float, float, str]] = {}
+    ab_by_p: Dict[float, Tuple[float, float, str, bool]] = {}
     b_known: Dict[float, float] = {}
+    qmaps_by_p: Dict[float, Dict[float, float]] = {}
+    warnings_list: List[str] = []
 
     # Pass 1: pressures with >= 2 positive Q probes or known Q=1 relaxed minimum
     for p in pressures:
         qmap = {float(q): float(v) for q, v in pressure_probes_meV_per_atom[p].items() if float(q) > 0.0}
         if not qmap:
             raise ValueError(f"Pressure P={p} GPa has no positive probe amplitudes Q > 0.")
+        qmaps_by_p[p] = qmap
         if round(p, 6) in relaxed_set and len(qmap) == 1:
             q_ref, dh_ref = next(iter(qmap.items()))
             if dh_ref < 0.0:
                 b_val = -4.0 * dh_ref / (q_ref ** 4)
                 a_val = -b_val * (q_ref ** 2)
+                ab_by_p[p] = (a_val, b_val, "relaxed_minimum", False)
+                b_known[p] = b_val
             else:
+                # Collapsed relaxation only indicates A >= 0; do not invent A=0 or spread B=4 to neighbors
+                b_assumed = default_quartic_B_meV_per_atom is None
                 b_val = float(default_quartic_B_meV_per_atom) if default_quartic_B_meV_per_atom is not None else 4.0
-                a_val = 0.0
-            ab_by_p[p] = (a_val, b_val, "relaxed_minimum")
-            b_known[p] = b_val
+                ab_by_p[p] = (0.0, b_val, "collapsed_high_symmetry", b_assumed)
         elif len(qmap) >= 2:
             qs = sorted(qmap.keys())
             x_arr = np.array([q * q for q in qs], dtype=np.float64)
@@ -1862,15 +2109,18 @@ def fit_landau_soft_mode_pressure(
             slope, intercept = np.polyfit(x_arr, y_arr, 1)
             b_val = float(2.0 * slope)
             a_val = float(intercept)
-            ab_by_p[p] = (a_val, b_val, "landau_multi_probe")
+            ab_by_p[p] = (a_val, b_val, "landau_multi_probe", False)
             b_known[p] = b_val
 
-    # Pass 2: single-probe pressures (typically deep in the high-symmetry phase)
+    # Pass 2: single-probe pressures (borrows B from nearest fitted pressure or falls back to assumed B=4.0)
+    assumed_b_pressures: List[float] = []
     for p in pressures:
         if p in ab_by_p:
             continue
-        qmap = {float(q): float(v) for q, v in pressure_probes_meV_per_atom[p].items() if float(q) > 0.0}
+        qmap = qmaps_by_p[p]
         q1, dh1 = next(iter(qmap.items()))
+        b_assumed = False
+        meth = "landau_single_probe"
         if default_quartic_B_meV_per_atom is not None:
             b_val = float(default_quartic_B_meV_per_atom)
         elif b_known:
@@ -1878,13 +2128,32 @@ def fit_landau_soft_mode_pressure(
             b_val = b_known[p_near]
         else:
             b_val = 4.0
+            b_assumed = True
+            meth = "landau_single_probe_assumed_B"
+            assumed_b_pressures.append(p)
         a_val = float(2.0 * dh1 / (q1 * q1) - 0.5 * b_val * (q1 * q1))
-        ab_by_p[p] = (a_val, b_val, "landau_single_probe")
+        ab_by_p[p] = (a_val, b_val, meth, b_assumed)
+
+    if assumed_b_pressures:
+        warnings_list.append(
+            f"Single-probe Landau fit assumed quartic B = 4.0 meV/atom at P={assumed_b_pressures} GPa; "
+            "provide >= 2 Q probes or default_quartic_B_meV_per_atom for an unconstrained fit."
+        )
 
     points: List[LandauPressurePoint] = []
     for p in pressures:
-        a_val, b_val, meth = ab_by_p[p]
-        if a_val < 0.0:
+        a_val, b_val, meth, b_assumed = ab_by_p[p]
+        qmap = qmaps_by_p[p]
+        is_first_ord = bool(b_val <= 0.0)
+        if is_first_ord:
+            warnings_list.append(
+                f"Fitted quartic coefficient B = {b_val:.3f} <= 0 meV/atom at P={p} GPa indicates a "
+                "first-order transition (quartic truncation is unbounded below without sextic C Q^6 > 0)."
+            )
+            q_eq = float("nan")
+            dh_min = float("nan")
+            is_hs = not (a_val < 0.0 or any(v < 0.0 for v in qmap.values()))
+        elif a_val < 0.0:
             b_eff = max(b_val, float(min_quartic_B_meV_per_atom))
             q_eq = math.sqrt(-a_val / b_eff)
             dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_eff * (q_eq ** 4)
@@ -1902,32 +2171,41 @@ def fit_landau_soft_mode_pressure(
                 delta_enthalpy_min_meV_per_atom=dh_min,
                 is_high_symmetry=is_hs,
                 method=meth,
+                quartic_B_assumed=b_assumed,
+                is_first_order=is_first_ord,
             )
         )
 
+    # Locate A(P_c) = 0 sign change in EITHER direction across fitted (non-collapsed) points
+    fitted_pts = [pt for pt in points if pt.method != "collapsed_high_symmetry"]
     pc_est: Optional[float] = None
     extrapolated = False
-    if points[0].landau_A_meV_per_atom >= 0.0:
-        pc_est = 0.0
-    else:
-        for r0, r1 in zip(points[:-1], points[1:]):
-            a0, a1 = r0.landau_A_meV_per_atom, r1.landau_A_meV_per_atom
-            if a0 < 0.0 <= a1:
-                frac = (-a0) / (a1 - a0) if abs(a1 - a0) > 1.0e-12 else 0.5
-                pc_est = float(r0.pressure_GPa + max(0.0, min(1.0, frac)) * (r1.pressure_GPa - r0.pressure_GPa))
-                break
-        if pc_est is None and len(points) >= 2:
-            r0, r1 = points[-2], points[-1]
+    for r0, r1 in zip(fitted_pts[:-1], fitted_pts[1:]):
+        a0, a1 = r0.landau_A_meV_per_atom, r1.landau_A_meV_per_atom
+        if (a0 < 0.0 <= a1) or (a0 > 0.0 >= a1):
+            frac = (-a0) / (a1 - a0) if abs(a1 - a0) > 1.0e-12 else 0.5
+            pc_est = float(r0.pressure_GPa + max(0.0, min(1.0, frac)) * (r1.pressure_GPa - r0.pressure_GPa))
+            break
+
+    # If a collapsed relaxation follows two stiffening A < 0 points, extrapolate into that bracket
+    if pc_est is None and len(fitted_pts) >= 2:
+        collapsed_pts = [pt for pt in points if pt.method == "collapsed_high_symmetry"]
+        if collapsed_pts and fitted_pts[-1].landau_A_meV_per_atom < 0.0:
+            r0, r1 = fitted_pts[-2], fitted_pts[-1]
             dp = r1.pressure_GPa - r0.pressure_GPa
             slope_a = (r1.landau_A_meV_per_atom - r0.landau_A_meV_per_atom) / max(1.0e-12, dp)
-            if slope_a > 1.0e-9:
-                pc_est = float(r1.pressure_GPa - r1.landau_A_meV_per_atom / slope_a)
-                extrapolated = True
+            p_next_col = min((pt.pressure_GPa for pt in collapsed_pts if pt.pressure_GPa > r1.pressure_GPa), default=None)
+            if slope_a > 1.0e-9 and p_next_col is not None:
+                p_cand = float(r1.pressure_GPa - r1.landau_A_meV_per_atom / slope_a)
+                if r1.pressure_GPa <= p_cand <= p_next_col:
+                    pc_est = p_cand
+                    extrapolated = True
 
     return LandauSoftModeReport(
         critical_pressure_GPa=pc_est,
         extrapolated=extrapolated,
         points=points,
+        warnings=tuple(warnings_list),
     )
 
 

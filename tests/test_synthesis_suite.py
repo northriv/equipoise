@@ -21,15 +21,23 @@ import numpy as np
 from equipoise import (
     BUILTIN_AQUEOUS_IONS,
     BUILTIN_CONTAINERS,
+    BUILTIN_SOLID_GETTERS,
     BrouwerDefectSpec,
     CrystalSite,
     CrystalStructure,
+    EV_PER_J_MOL,
+    EXTENDED_AQUEOUS_IONS,
     H2O_LIQUID_GIBBS_298_EV,
     KB_EV_PER_K,
     LayerStackingMarkovModel,
     PourbaixSpeciesSpec,
     SynthesisPhaseSpec,
+    WAVELENGTH_CO_KA1_A,
+    WAVELENGTH_CO_KA2_A,
     WAVELENGTH_CU_KA1_A,
+    WAVELENGTH_MO_KA1_A,
+    WAVELENGTH_MO_KA2_A,
+    anomalous_scattering_factor_fp_fpp,
     atomic_scattering_factor_f0,
     audit_container_compatibility,
     audit_sealed_ampoule_pressure_safety,
@@ -40,6 +48,7 @@ from equipoise import (
     evaluate_lame_cylinder_stresses_MPa,
     evaluate_pourbaix_species_potential,
     evaluate_pourbaix_stability_point,
+    evaluate_pt_volatile_oxide_pressure_bar,
     evaluate_redox_buffer_oxygen_potential,
     exact_isothermal_fick_fractional_uptake,
     find_selective_leaching_window,
@@ -124,6 +133,15 @@ class TestSolidStateSynthesis(unittest.TestCase):
         self.assertLess(sched_no.final_conversion_fraction, 0.95)
         self.assertGreater(sched_rg.final_conversion_fraction, sched_no.final_conversion_fraction)
 
+        # Uphill / metastable target above convex hull MUST trigger kinetic-trap warning
+        phases_uphill = phases + [SynthesisPhaseSpec("ABC_meta", {"A": 1.0, "B": 1.0, "C": 1.0}, -0.25)]
+        ranked_meta = rank_precursor_reaction_pathways(phases_uphill, "ABC_meta", [("A", "B", "C"), ("AC", "B")], 1000.0)
+        for ass in ranked_meta:
+            self.assertTrue(ass.has_kinetic_trap_risk)
+            self.assertTrue(ass.is_thermodynamically_uphill)
+            self.assertFalse(ass.target_is_on_hull)
+            self.assertTrue(len(ass.warnings) > 0)
+
 
 class TestPostGrowthAnnealing(unittest.TestCase):
     """Redox buffers, Brouwer -1/6 & +1/4 regimes, and Crank-Nicolson Fickian diffusion."""
@@ -183,17 +201,59 @@ class TestPostGrowthAnnealing(unittest.TestCase):
         t_99_h = solve_isothermal_annealing_time(half_dimension_um=a_um, chemical_diffusivity_cm2_per_s=d_val, target_fractional_equilibration=0.99, geometry="slab")
         self.assertGreater(t_99_h, 0.0)
 
+        # Solid getter Ni/NiO at 1000 K matches O'Neill & Pownceby (1993): log10(pO2) = -15.62
+        buf_ninio_named = evaluate_redox_buffer_oxygen_potential(1000.0, getter_buffer="Ni/NiO")
+        buf_ninio_raw = evaluate_redox_buffer_oxygen_potential(
+            1000.0,
+            getter_dH_eV_per_O=-239700.0 * EV_PER_J_MOL,
+            getter_dS_eV_per_O_K=-90.15 * EV_PER_J_MOL,
+        )
+        # ref: O'Neill & Pownceby, Contrib. Mineral. Petrol. 114, 296 (1993) Ni/NiO at 1000 K: log10(pO2/bar) = -15.62
+        self.assertTrue(within(abs(buf_ninio_named["log10_p_o2_bar"] - (-15.62)), 0.15))
+        self.assertTrue(within(abs(buf_ninio_raw["log10_p_o2_bar"] - buf_ninio_named["log10_p_o2_bar"]), 1.0e-12))
+        # Consistency with p_o2_bar branch
+        buf_p = evaluate_redox_buffer_oxygen_potential(1000.0, p_o2_bar=buf_ninio_named["effective_p_o2_bar"])
+        self.assertTrue(within(abs(buf_p["delta_mu_O_eV"] - buf_ninio_named["delta_mu_O_eV"]), 1.0e-10))
+
+        # Atmosphere switch c_eq: 1.0 -> 0.0 for long hold (Fo=8) decays monotonically to 0 without CN ringing
+        t_long = 8.0 * ((a_um * 1.0e-4) ** 2) / d_val
+        sw = simulate_fickian_annealing_profile(
+            half_dimension_um=a_um,
+            d0_cm2_per_s=d_val,
+            activation_energy_eV=0.0,
+            times_s=[0.0, t_s, t_s, t_s + t_long],
+            temperatures_K=[1000.0, 1000.0, 1000.0, 1000.0],
+            equilibrium_surface_concentrations=[1.0, 1.0, 0.0, 0.0],
+            geometry="slab",
+            n_radial_cells=80,
+            n_time_substeps_per_segment=24,
+        )
+        self.assertTrue(within(abs(sw.surface_concentration), 1.0e-6))
+        self.assertTrue(within(abs(sw.volume_average_concentration), 1.0e-5))
+        self.assertGreaterEqual(float(np.min(sw.final_concentration_profile)), -1.0e-10)
+
 
 class TestContainerCompatibility(unittest.TestCase):
     """Crucible corrosion ranking & thick-wall Lamé ampoule pressure burst safety."""
 
     def test_crucible_corrosion_and_lame_burst_safety(self) -> None:
-        # BaO sample attacks Al2O3 (forming BaAl2O4), while Au is inert at 1150 K in air
+        # BaO sample attacks Al2O3 (forming BaAl2O4), while Au with endothermic BaAu2O4 candidate is safe;
+        # omitting cross-element reaction products MUST return status="unknown" (never silent "safe")
+        pool_missing = [
+            SynthesisPhaseSpec("BaO", {"Ba": 1.0, "O": 1.0}, -5.70),
+            BUILTIN_CONTAINERS["Al2O3"].to_synthesis_phase(),
+        ]
+        unk = audit_container_compatibility("Al2O3", "BaO", pool_missing, 1150.0, p_o2_bar=0.21)
+        self.assertEqual(unk.status, "unknown")
+        self.assertFalse(unk.has_reaction_product_data)
+        self.assertTrue(len(unk.warnings) > 0)
+
         pool = [
             SynthesisPhaseSpec("BaO", {"Ba": 1.0, "O": 1.0}, -5.70),
             BUILTIN_CONTAINERS["Al2O3"].to_synthesis_phase(),
             BUILTIN_CONTAINERS["Au"].to_synthesis_phase(),
             SynthesisPhaseSpec("BaAl2O4", {"Ba": 1.0, "Al": 2.0, "O": 4.0}, -24.50),
+            SynthesisPhaseSpec("BaAu2O4_endothermic", {"Ba": 1.0, "Au": 2.0, "O": 4.0}, -3.00),
         ]
         ranked = rank_containers_for_synthesis(["Al2O3", "Au", "C_graphite"], "BaO", pool, 1150.0, p_o2_bar=0.21)
         self.assertEqual(ranked[0].container_name, "Au")
@@ -203,6 +263,23 @@ class TestContainerCompatibility(unittest.TestCase):
         self.assertIn("BaAl2O4", al_res.corrosion_products)
         gr_res = [r for r in ranked if r.container_name == "C_graphite"][0]
         self.assertEqual(gr_res.status, "incompatible")
+
+        # Open-pO2 oxidative corrosion of Pt: Pt + BaO + O2 -> BaPtO3 fails in air (pO2=0.21) but not in reducing Ar (1e-18)
+        pt_pool = [
+            SynthesisPhaseSpec("BaO", {"Ba": 1.0, "O": 1.0}, -5.70),
+            SynthesisPhaseSpec("BaPtO3", {"Ba": 1.0, "Pt": 1.0, "O": 3.0}, -7.20),
+        ]
+        pt_air = audit_container_compatibility("Pt", "BaO", pt_pool, 1000.0, p_o2_bar=0.21)
+        pt_ar = audit_container_compatibility("Pt", "BaO", pt_pool, 1000.0, p_o2_bar=1.0e-18)
+        assert_falsifiable(
+            lambda r: r.status == "incompatible" and "BaPtO3" in r.corrosion_products,
+            pt_air,
+            pt_ar,
+            what="Open-pO2 oxidative Pt corrosion (Pt + BaO + O2 -> BaPtO3) in air vs reducing Ar",
+        )
+        # Volatile PtO2(g) pressure (Alcock & Hooper 1960) triggers caution at 1650 K in air
+        p_pto2_1650 = evaluate_pt_volatile_oxide_pressure_bar(1650.0, 0.21)
+        self.assertGreater(p_pto2_1650, 1.0e-5)
 
         # Exact thick-wall Lamé radial equilibrium d(sig_r)/dr + (sig_r - sig_t)/r == 0
         r_m = 6.0
@@ -230,41 +307,69 @@ class TestPowderXRD(unittest.TestCase):
     """Cromer-Mann form factors, supercell invariance, wt% unmixing, refinement & Hendricks-Teller."""
 
     def test_xrd_supercell_invariance_unmixing_refinement_and_hendricks_teller(self) -> None:
-        # Cromer-Mann f_0(0) == Z within 0.05 e
+        # Full-table Cromer-Mann f_0(0) == Z and IT Vol. C Table 6.1.1.1 values for heavy/previously missing elements
         self.assertTrue(within(abs(float(atomic_scattering_factor_f0("O", 0.0)) - 8.0), 0.05))
         self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Ba", 0.0)) - 56.0), 0.1))
+        # ref: International Tables Vol. C Table 6.1.1.1 (Te at s=0.25 A^-1: 38.70; Mo: 30.68; W: 58.98; Se: 25.01; P: 9.34)
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Te", 0.25)) - 38.70) / 38.70, 5.0e-3))  # ref: IT Vol. C Table 6.1.1.1
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Mo", 0.25)) - 30.68) / 30.68, 5.0e-3))  # ref: IT Vol. C Table 6.1.1.1
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("W", 0.25)) - 58.98) / 58.98, 5.0e-3))  # ref: IT Vol. C Table 6.1.1.1
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Se", 0.25)) - 25.01) / 25.01, 5.0e-3))  # ref: IT Vol. C Table 6.1.1.1
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("P", 0.25)) - 9.34) / 9.34, 5.0e-3))  # ref: IT Vol. C Table 6.1.1.1
+        # ref: Cromer & Liberman (1970) / IT Vol. C Table 4.2.6.8 Fe Cu Ka anomalous dispersion
+        fe_fp, fe_fpp = anomalous_scattering_factor_fp_fpp("Fe", WAVELENGTH_CU_KA1_A)
+        self.assertTrue(within(abs(fe_fp - (-1.134)), 1.0e-3))  # ref: Cromer & Liberman (1970) Fe Cu Ka f'
+        self.assertTrue(within(abs(fe_fpp - 3.197), 1.0e-3))  # ref: Cromer & Liberman (1970) Fe Cu Ka f''
 
-        # Two distinct cubic crystals: MgO (a=4.212 A) and NaCl (a=5.640 A)
-        a_mgo = 4.212
+        # True Fm-3m rocksalt MgO (a=4.2112 A, 8 sites) and Fd-3m diamond Si (a=5.43102 A, 8 sites)
+        a_mgo = 4.2112
+        fcc_mg = [(0.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0)]
+        fcc_o = [(0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5), (0.5, 0.5, 0.5)]
         s_mgo = CrystalStructure(
             np.diag([a_mgo, a_mgo, a_mgo]),
-            [
-                CrystalSite(0, "Mg0", "Mg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
-                CrystalSite(1, "O0", "O", (0.5, 0.5, 0.5), (0.5 * a_mgo, 0.5 * a_mgo, 0.5 * a_mgo)),
-            ],
+            [CrystalSite(i, f"Mg{i}", "Mg", fc, tuple(c * a_mgo for c in fc)) for i, fc in enumerate(fcc_mg)]
+            + [CrystalSite(4 + i, f"O{i}", "O", fc, tuple(c * a_mgo for c in fc)) for i, fc in enumerate(fcc_o)],
             formula="MgO",
         )
-        a_nacl = 5.640
-        s_nacl = CrystalStructure(
-            np.diag([a_nacl, a_nacl, a_nacl]),
-            [
-                CrystalSite(0, "Na0", "Na", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
-                CrystalSite(1, "Cl0", "Cl", (0.5, 0.5, 0.5), (0.5 * a_nacl, 0.5 * a_nacl, 0.5 * a_nacl)),
-            ],
-            formula="NaCl",
+        a_si = 5.43102
+        si_fc = [
+            (0.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0),
+            (0.25, 0.25, 0.25), (0.25, 0.75, 0.75), (0.75, 0.25, 0.75), (0.75, 0.75, 0.25),
+        ]
+        s_si = CrystalStructure(
+            np.diag([a_si, a_si, a_si]),
+            [CrystalSite(i, f"Si{i}", "Si", fc, tuple(c * a_si for c in fc)) for i, fc in enumerate(si_fc)],
+            formula="Si",
         )
-        p_mgo = simulate_powder_xrd(s_mgo, two_theta_min_deg=15.0, two_theta_max_deg=75.0, step_deg=0.05)
-        p_nacl = simulate_powder_xrd(s_nacl, two_theta_min_deg=15.0, two_theta_max_deg=75.0, step_deg=0.05)
+        p_mgo = simulate_powder_xrd(s_mgo, two_theta_min_deg=20.0, two_theta_max_deg=75.0, step_deg=0.05)
+        p_si = simulate_powder_xrd(s_si, two_theta_min_deg=20.0, two_theta_max_deg=75.0, step_deg=0.05)
+        # Verify true FCC/diamond systematic absences: no (100) in rocksalt MgO, no (200) in diamond Si
+        self.assertNotIn((0, 0, 1), {tuple(sorted(abs(x) for x in r.hkl)) for r in p_mgo.reflections})
+        self.assertNotIn((0, 0, 2), {tuple(sorted(abs(x) for x in r.hkl)) for r in p_si.reflections})
 
-        # Synthetic 70 wt% MgO + 30 wt% NaCl mixture + linear background
-        w_mgo_true = 0.70
-        w_nacl_true = 0.30
-        phi_mgo = (w_mgo_true / p_mgo.theoretical_density_g_per_cm3)
-        phi_nacl = (w_nacl_true / p_nacl.theoretical_density_g_per_cm3)
-        y_mix = phi_mgo * p_mgo.absolute_profile_intensity + phi_nacl * p_nacl.absolute_profile_intensity + 0.02 + 1.0e-4 * p_mgo.two_theta_grid_deg
-        unmix = unmix_multiphase_xrd_weights(p_mgo.two_theta_grid_deg, y_mix, [p_mgo, p_nacl], phase_names=["MgO", "NaCl"])
-        self.assertTrue(within(abs(unmix.weight_fractions["MgO"] - w_mgo_true), 1.0e-10))
-        self.assertTrue(within(abs(unmix.weight_fractions["NaCl"] - w_nacl_true), 1.0e-10))
+        # Synthetic 50 wt% strained (+0.3% lattice constant) MgO + 50 wt% Si mixture + linear background
+        a_mgo_str = a_mgo * 1.003
+        s_mgo_str = CrystalStructure(
+            np.diag([a_mgo_str, a_mgo_str, a_mgo_str]),
+            [CrystalSite(s.index, s.label, s.element, s.frac_coords, tuple(c * a_mgo_str for c in s.frac_coords)) for s in s_mgo.sites],
+            formula="MgO",
+        )
+        p_mgo_str = simulate_powder_xrd(s_mgo_str, two_theta_min_deg=20.0, two_theta_max_deg=75.0, step_deg=0.05)
+        w_mgo_true = 0.50
+        w_si_true = 0.50
+        phi_mgo = w_mgo_true / p_mgo_str.theoretical_density_g_per_cm3
+        phi_si = w_si_true / p_si.theoretical_density_g_per_cm3
+        y_mix = phi_mgo * p_mgo_str.absolute_profile_intensity + phi_si * p_si.absolute_profile_intensity + 0.02 + 1.0e-4 * p_mgo.two_theta_grid_deg
+        unmix_ref = unmix_multiphase_xrd_weights(p_mgo.two_theta_grid_deg, y_mix, [p_mgo, p_si], phase_names=["MgO", "Si"], refine_lattice_strain=True)
+        unmix_no = unmix_multiphase_xrd_weights(p_mgo.two_theta_grid_deg, y_mix, [p_mgo, p_si], phase_names=["MgO", "Si"], refine_lattice_strain=False)
+        assert_falsifiable(
+            lambda res: within(abs(res.weight_fractions["MgO"] - w_mgo_true), 5.0e-3),
+            unmix_ref,
+            unmix_no,
+            what="Strained (+0.3%) 50/50 wt% MgO/Si unmixing with vs without lattice-strain refinement",
+        )
+        self.assertTrue(within(abs(unmix_ref.weight_fractions["Si"] - w_si_true), 5.0e-3))
+        self.assertTrue(within(abs(unmix_ref.refined_lattice_scales["MgO"] - 1.003), 5.0e-4))  # definition: +0.3% synthetic strain
 
         # Lattice parameter refinement recovers a_mgo to machine precision
         peaks = [(r.hkl[0], r.hkl[1], r.hkl[2], r.two_theta_deg) for r in p_mgo.reflections[:6]]
@@ -321,9 +426,57 @@ class TestPourbaixAndTTTKinetics(unittest.TestCase):
         ]
         win = find_selective_leaching_window(pool, "MO2_s", "K2CO3_s", np.linspace(1.0, 13.0, 13))
         self.assertTrue(win.has_selective_window)
+        self.assertEqual(win.status, "selective_window_found")
         self.assertIsNotNone(win.optimal_pH)
         pt_flux = evaluate_pourbaix_stability_point(pool, "K2CO3_s", 7.0, 0.5)
         self.assertGreater(pt_flux.energy_above_pourbaix_hull_meV_per_atom, 50.0)
+
+        # Audit guard 1: Nd2O3 without Nd3+ MUST raise ValueError (never recommend pH 1!),
+        # and adding Nd3+ from EXTENDED_AQUEOUS_IONS restricts safe window to alkaline pH only
+        nd_pool_no_ion = [
+            BUILTIN_AQUEOUS_IONS["K+"],
+            BUILTIN_AQUEOUS_IONS["Cl-"],
+            PourbaixSpeciesSpec.from_kJ_per_mol("KCl_s", "solid", {"K": 1.0, "Cl": 1.0}, -409.14),
+            PourbaixSpeciesSpec.from_kJ_per_mol("Nd2O3_s", "solid", {"Nd": 2.0, "O": 3.0}, -1720.8),
+        ]
+        with self.assertRaises(ValueError):
+            find_selective_leaching_window(nd_pool_no_ion, "Nd2O3_s", "KCl_s", np.linspace(1.0, 13.0, 13))
+        win_nd_full = find_selective_leaching_window(
+            nd_pool_no_ion + [EXTENDED_AQUEOUS_IONS["Nd3+"]], "Nd2O3_s", "KCl_s", np.linspace(1.0, 13.0, 13)
+        )
+        self.assertTrue(win_nd_full.has_selective_window)
+        self.assertTrue(all(ph >= 10.0 for ph in win_nd_full.safe_pH_values))
+
+        # Audit guard 2: Sn -> SnO2(s) solid-to-solid oxidation at neutral pH is NOT aqueous dissolution
+        sn_pool = [
+            EXTENDED_AQUEOUS_IONS["Sn2+"],
+            EXTENDED_AQUEOUS_IONS["Sn(OH)6^2-"],
+            EXTENDED_AQUEOUS_IONS["TiO2+"],
+            PourbaixSpeciesSpec.from_kJ_per_mol("Sn_s", "solid", {"Sn": 1.0}, 0.0),
+            PourbaixSpeciesSpec.from_kJ_per_mol("SnO2_s", "solid", {"Sn": 1.0, "O": 2.0}, -519.6),
+            PourbaixSpeciesSpec.from_kJ_per_mol("TiO2_s", "solid", {"Ti": 1.0, "O": 2.0}, -889.5),
+        ]
+        win_sn = find_selective_leaching_window(sn_pool, "TiO2_s", "Sn_s", [5.0, 7.0, 9.0])
+        self.assertFalse(win_sn.has_selective_window)
+        self.assertEqual(win_sn.status, "no_selective_window")
+
+        # Audit guard 3 (PBX-3): T != 298.15 K without entropies & h2o_gibbs_eV must refuse
+        with self.assertRaises(ValueError):
+            evaluate_pourbaix_stability_point(pool, "MO2_s", 7.0, 0.5, temperature_K=353.0)
+
+        # Neutral Yb (Z=70) ITC Vol C Table 6.1.1.4 & Mo/Co K_alpha2 auto-resolution
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Yb", 0.0)) - 69.964), 0.02))  # ref: ITC Vol. C Table 6.1.1.4
+        self.assertTrue(within(abs(float(atomic_scattering_factor_f0("Yb", 0.2)) - 59.362), 0.05))  # ref: ITC Vol. C Table 6.1.1.4
+        a_cs = 4.0
+        s_cub = CrystalStructure(
+            np.diag([a_cs, a_cs, a_cs]),
+            [CrystalSite(0, "Al0", "Al", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))],
+            formula="Al",
+        )
+        p_mo = simulate_powder_xrd(s_cub, wavelength_angstrom=WAVELENGTH_MO_KA1_A, include_ka2_doublet=True, two_theta_min_deg=10.0, two_theta_max_deg=35.0, step_deg=0.1)
+        p_co = simulate_powder_xrd(s_cub, wavelength_angstrom=WAVELENGTH_CO_KA1_A, include_ka2_doublet=True, two_theta_min_deg=20.0, two_theta_max_deg=60.0, step_deg=0.1)
+        self.assertAlmostEqual(p_mo.ka2_wavelength_angstrom, WAVELENGTH_MO_KA2_A, places=6)
+        self.assertAlmostEqual(p_co.ka2_wavelength_angstrom, WAVELENGTH_CO_KA2_A, places=6)
 
     def test_ttt_nose_wetting_and_scheil_critical_cooling_rate(self) -> None:
         self.assertTrue(within(abs(heterogeneous_wetting_factor(90.0) - 0.5), 1.0e-14))

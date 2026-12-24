@@ -179,6 +179,14 @@ class TestGasThermodynamicsAndRANDEquilibrium(unittest.TestCase):
             what="Isochoric Helmholtz derivative dF/dn_i|_{T,V} == mu_i",
         )
 
+        # Scale invariance across 9 orders of magnitude (1e-9 mol feed matches 1.0 mol partial pressures & potentials)
+        eq_tiny = solve_gas_phase_equilibrium(gas, {"A": 1.3e-9, "B": 0.9e-9}, t_k, total_pressure_bar=1.8)
+        self.assertTrue(within(eq_tiny.element_conservation_max_error, 1.0e-18))
+        self.assertTrue(within(abs(eq_tiny.element_potentials_eV["A"] - eq_p.element_potentials_eV["A"]), 1.0e-10))
+        self.assertTrue(
+            within(abs(eq_tiny.partial_pressures_bar["AB"] - eq_p.partial_pressures_bar["AB"]) / eq_p.partial_pressures_bar["AB"], 1.0e-10)
+        )
+
 
 class TestSublimationCVDAndCVTTransport(unittest.TestCase):
     """Sublimation pressures, cooling vs pyrolytic CVD onset, Stefan CVT & direction reversal."""
@@ -263,6 +271,40 @@ class TestSublimationCVDAndCVTTransport(unittest.TestCase):
         )
         self.assertAlmostEqual(cmap.target_single_phase_fraction, 0.5, places=12)
 
+        # Multiphase GaAs MOVPE: V/III=50 yields single-phase GaAs (no Ga droplets); Ga-rich III/V=2 co-deposits Ga_l
+        ga_g = GasSpeciesSpec("Ga_g", {"Ga": 1.0}, enthalpy_ref_eV=2.82, entropy_ref_eV_per_K=1.75e-3)
+        as4_g = GasSpeciesSpec("As4_g", {"As": 4.0}, enthalpy_ref_eV=1.49, entropy_ref_eV_per_K=3.26e-3)
+        h2_g = GasSpeciesSpec("H2_g", {"H": 2.0}, enthalpy_ref_eV=0.0, entropy_ref_eV_per_K=1.35e-3)
+        movpe_gas = IdealGasMixtureModel([ga_g, as4_g, h2_g])
+        ga_l = SolidPhaseSpec("Ga_l", {"Ga": 1.0}, energy_eV_per_fu=0.06, entropy_eV_per_fu_K=4.8e-4)
+        as_s = SolidPhaseSpec("As_s", {"As": 1.0}, energy_eV_per_fu=0.0, entropy_eV_per_fu_K=3.7e-4)
+        gaas_s = SolidPhaseSpec("GaAs_s", {"Ga": 1.0, "As": 1.0}, energy_eV_per_fu=-0.85, entropy_eV_per_fu_K=6.6e-4, is_target=True)
+        pt_v50 = evaluate_cvd_deposition_point(movpe_gas, [ga_l, as_s, gaas_s], {"Ga": 1.0e-4, "As": 5.0e-3, "H": 2.0}, 950.0, 0.1)
+        pt_ga_rich = evaluate_cvd_deposition_point(movpe_gas, [ga_l, as_s, gaas_s], {"Ga": 2.0e-4, "As": 1.0e-4, "H": 2.0}, 950.0, 0.1)
+        assert_falsifiable(
+            lambda pt: pt.primary_depositing_phase == "GaAs_s" and pt.is_single_phase_deposition,
+            pt_v50,
+            pt_ga_rich,
+            what="Multiphase GaAs MOVPE V/III=50 single-phase vs Ga-rich co-deposition",
+        )
+        self.assertIn("Ga_l", pt_ga_rich.equilibrium_condensed_phases)
+
+        # Multiphase Si-C-H CVD field: finite single-phase SiC window flanked by SiC+Si and SiC+C
+        si_g = GasSpeciesSpec("Si_g", {"Si": 1.0}, enthalpy_ref_eV=4.66, entropy_ref_eV_per_K=1.74e-3)
+        sih4_g = GasSpeciesSpec("SiH4_g", {"Si": 1.0, "H": 4.0}, enthalpy_ref_eV=0.35, entropy_ref_eV_per_K=2.12e-3)
+        ch4_g = GasSpeciesSpec("CH4_g", {"C": 1.0, "H": 4.0}, enthalpy_ref_eV=-0.78, entropy_ref_eV_per_K=1.93e-3)
+        sic_gas = IdealGasMixtureModel([si_g, sih4_g, ch4_g, h2_g])
+        si_s = SolidPhaseSpec("Si_s", {"Si": 1.0}, energy_eV_per_fu=0.0, entropy_eV_per_fu_K=2.0e-4)
+        c_s = SolidPhaseSpec("C_s", {"C": 1.0}, energy_eV_per_fu=0.0, entropy_eV_per_fu_K=6.0e-5)
+        sic_s = SolidPhaseSpec("SiC_s", {"Si": 1.0, "C": 1.0}, energy_eV_per_fu=-0.75, entropy_eV_per_fu_K=1.7e-4, is_target=True)
+        sic_conds = [({"Si": 1.0e-3, "C": r * 1.0e-3, "H": 2.0}, 1500.0, 1.0) for r in (0.3, 3.0, 50.0)]
+        sic_map = map_cvd_deposition_field(sic_gas, [si_s, c_s, sic_s], sic_conds, target_phase="SiC_s")
+        self.assertGreater(sic_map.target_single_phase_fraction, 0.0)
+        self.assertTrue(sic_map.points[1].is_single_phase_deposition)
+        self.assertEqual(sic_map.points[1].primary_depositing_phase, "SiC_s")
+        self.assertIn("Si_s", sic_map.points[0].equilibrium_condensed_phases)
+        self.assertIn("C_s", sic_map.points[2].equilibrium_condensed_phases)
+
     def test_stefan_stagnant_carrier_pvt_sealed_ampoule_and_cvt_direction_reversal(self) -> None:
         # 1. Exact Stefan (1873) stagnant carrier gas PVT diffusion identity
         sol_m = SolidPhaseSpec("M_s", {"Si": 1.0}, energy_eV_per_fu=-2.5)
@@ -320,6 +362,19 @@ class TestSublimationCVDAndCVTTransport(unittest.TestCase):
             + (v2 / (R_BAR_CM3_PER_MOL_K * t2)) * cvt_sealed.sink_zone.element_atomic_pressures_bar["Ar"]
         )
         self.assertTrue(within(abs(n_ar_check - n_ar_sealed) / n_ar_sealed, 1.0e-9))
+
+        # Sealed-ampoule low-carrier refusal: Ar charge far below (V2/RT2)*(p_sub(T1)-p_sub(T2)) must raise ValueError
+        with self.assertRaises(ValueError):
+            simulate_cvt_ampoule_transport(
+                gas_pvt,
+                sol_m,
+                {"Ar": 1.0e-9},
+                t_source_K=t1,
+                t_sink_K=t2,
+                source_zone_volume_cm3=v1,
+                sink_zone_volume_cm3=v2,
+                effective_diffusivity_cm2_per_s=d_eff,
+            )
 
         # 3. Exothermic vs endothermic (Van Arkel-de Boer) CVT transport direction reversal
         # Reaction M(s) + 2 I2(g) <-> MI4(g): exothermic (dH < 0) transports COLD -> HOT (sink_to_source when T1 > T2)
@@ -492,6 +547,20 @@ class TestKineticsPartitioningAndRayleighPVT(unittest.TestCase):
         # analytic: exact non-dilute Rayleigh distillation integral
         self.assertTrue(within(abs(lhs - rhs) / rhs, 1.0e-5))
 
+        # Non-zero-start schedule [0.40, 0.85] must match [0.0, 0.40, 0.85] at f=0.40 and f=0.85
+        ray_nz = simulate_rayleigh_pvt_source_depletion(
+            {"A": 1.0, "B": alpha_ba},
+            {"A": y_a0, "B": y_b0},
+            [0.40, f_end],
+            n_substeps=10,
+        )
+        self.assertTrue(
+            within(abs(ray_nz.steps[0].remaining_source_fractions["B"] - ray.steps[1].remaining_source_fractions["B"]), 1.0e-6)
+        )
+        self.assertTrue(
+            within(abs(ray_nz.steps[-1].remaining_source_fractions["B"] - ray.steps[-1].remaining_source_fractions["B"]), 1.0e-6)
+        )
+
 
 class TestBCFEpitaxyAndGuards(unittest.TestCase):
     """BCF 1D terrace BVP cross-check, Bauer / Matthews-Blakeslee force balance, and input guards."""
@@ -626,6 +695,75 @@ class TestBCFEpitaxyAndGuards(unittest.TestCase):
         with self.assertRaises(ValueError):
             # At T=1000 K, P_sub = 1.0 bar; open zone at P=0.5 bar < P_sub must refuse
             solve_heterogeneous_zone_saturation(gas_sub, sol_a, {"Ar": 1.0}, 1000.0, 0.5)
+
+    def test_stoich_ratio_rename_and_deprecation_aliases(self) -> None:
+        import warnings
+
+        sp_si = GasSpeciesSpec("Si", {"Si": 1.0})
+        hk_new = evaluate_hertz_knudsen_sublimation_flux(
+            sp_si,
+            p_source_bar=2.0e-5,
+            t_source_K=1550.0,
+            solid_volume_angstrom3_per_fu=20.0,
+            solid_per_vapor_stoich_ratio=0.5,
+        )
+        with warnings.catch_warnings(record=True) as w_hk:
+            warnings.simplefilter("always")
+            hk_old = evaluate_hertz_knudsen_sublimation_flux(
+                sp_si,
+                p_source_bar=2.0e-5,
+                t_source_K=1550.0,
+                solid_volume_angstrom3_per_fu=20.0,
+                vapor_to_solid_stoich_ratio=0.5,
+            )
+        self.assertTrue(any(issubclass(x.category, DeprecationWarning) for x in w_hk))
+        self.assertTrue(within(abs(hk_new.growth_rate_um_per_h - hk_old.growth_rate_um_per_h), 1.0e-12))
+        with self.assertRaises(ValueError):
+            evaluate_hertz_knudsen_sublimation_flux(
+                sp_si,
+                p_source_bar=2.0e-5,
+                t_source_K=1550.0,
+                solid_volume_angstrom3_per_fu=20.0,
+                solid_per_vapor_stoich_ratio=0.5,
+                vapor_to_solid_stoich_ratio=1.0,
+            )
+
+        cvd_new = evaluate_cvd_grove_growth_rate(
+            precursor_partial_pressure_bar=1.0e-3,
+            temperature_K=1100.0,
+            boundary_layer_thickness_cm=0.3,
+            gas_diffusivity_cm2_per_s=2.0,
+            surface_rate_prefactor_cm_per_s=1.0e4,
+            activation_energy_eV=0.9,
+            solid_volume_angstrom3_per_fu=22.0,
+            solid_per_precursor_stoich_ratio=0.5,
+        )
+        with warnings.catch_warnings(record=True) as w_cvd:
+            warnings.simplefilter("always")
+            cvd_old = evaluate_cvd_grove_growth_rate(
+                precursor_partial_pressure_bar=1.0e-3,
+                temperature_K=1100.0,
+                boundary_layer_thickness_cm=0.3,
+                gas_diffusivity_cm2_per_s=2.0,
+                surface_rate_prefactor_cm_per_s=1.0e4,
+                activation_energy_eV=0.9,
+                solid_volume_angstrom3_per_fu=22.0,
+                precursor_to_solid_stoich_ratio=0.5,
+            )
+        self.assertTrue(any(issubclass(x.category, DeprecationWarning) for x in w_cvd))
+        self.assertTrue(within(abs(cvd_new.growth_rate_um_per_h - cvd_old.growth_rate_um_per_h), 1.0e-12))
+        with self.assertRaises(ValueError):
+            evaluate_cvd_grove_growth_rate(
+                precursor_partial_pressure_bar=1.0e-3,
+                temperature_K=1100.0,
+                boundary_layer_thickness_cm=0.3,
+                gas_diffusivity_cm2_per_s=2.0,
+                surface_rate_prefactor_cm_per_s=1.0e4,
+                activation_energy_eV=0.9,
+                solid_volume_angstrom3_per_fu=22.0,
+                solid_per_precursor_stoich_ratio=0.5,
+                precursor_to_solid_stoich_ratio=1.0,
+            )
 
 
 if __name__ == "__main__":
