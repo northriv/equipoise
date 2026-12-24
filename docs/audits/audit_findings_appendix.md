@@ -1,6 +1,6 @@
 # Appendix: all audit findings (base commit 6c83ea9)
 
-Generated from the audit records. *Claim* is the wording after an independent agent tried to refute the finding; *Evidence* quotes that agent's own runs. Script names refer to the audit container and are not included. Findings marked **not independently verified** were reported by one agent only. Line numbers are for 6c83ea9.
+Generated from the audit records. *Claim* is the wording after an independent agent tried to refute the finding; *Evidence* quotes that agent's own runs. Script names refer to the audit container and are not included. Findings marked **not independently verified** were reported by one agent only. Line numbers are for 6c83ea9, except in section H (e4946f7, v0.12.0).
 
 ## A. Commit 6c83ea9: vapor growth, synthesis and PXRD modules
 
@@ -4175,6 +4175,220 @@ L 3 eps_f=-1, L 5 eps_f=-2, L 4 eps_f=-4.5: all 0.000000, with <N> = L.
 The returned dictionary has no particle-number key.
 - Impact: Low. It is a false alarm, never a false pass, and only for an asymmetric level on odd chains in the cases tried. The cross-check suite uses the symmetric case.
 
+### QS-1: Thermodynamic map C, M, dM/dT, dM/dH and both ridges have no value check; 9 of 11 mutants survive
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_sse_qmc.py:303-335; src/equipoise/sse_qmc.py scan_sse_thermodynamic_map, reconstruct_sse_thermodynamic_curves
+- Claim: Only S(T,H) is really compared; C, C/T, M, dM/dT, dM/dH and the ridges are returned unchecked although the ED reference in the same test holds them. The 0.15 Maxwell limit is 1.5 times the exact rms dM/dT (0.103 muB/K); the auditor's 2.6 uses the module's own damped output (0.058). The Maxwell line prefers a zero dM/dT to the exact one.
+- Evidence: tests/test_sse_qmc.py:303-335. Own mutants on a copy: 11 of 12 pass the only test of these functions (C quadrature, dM/dT sign, dM/dT blend, M x0.5, dM/dH x10, molar factor of dS/dH, C/T map x2, both ridges, smoothing, C ignored); control R ln3 fails. Own 12-site ED at the test's settings: rms error/signal by field is C 0.11-0.22, C/T 0.23-0.35, dM/dT 0.54/0.62/0.30 (H>0), dM/dH at H=0 0.56 (returned/exact 0.41-0.48; (2.44/3.68)^2=0.44). S max diff 0.119, limit 0.16, rms signal 0.62. Exact ED S and M on the same grid give a Maxwell residual 0.096; setting dM/dT=0 gives 0.027, flipping its sign 0.115; all pass the 0.15 limit.
+- Impact: The YbCl3 explorer maps of C/T and dM/dT come from this function. Errors of tens of percent, or a factor 2 in the C/T map, would not be noticed.
+
+### QS-2: Interlayer-RPA versus direct-3D T_N test still passes when the 3D reference has J_perp divided by 2, 4 or 10
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_sse_qmc.py:285-294; README.md:67
+- Claim: Stronger than reported: the comparison passes even with no interlayer coupling, so it is no evidence for T_N(3D) or its J_perp dependence. The RPA path has separate support: the layered-square test against Yasuda et al. fails when worm chi_perp is 10 percent off. The slow 3D variant never runs in CI.
+- Evidence: tests/test_sse_qmc.py:285-294. Own runs with the test's seeds: RPA T_N 1.3525(70) K. Direct 3D crossing at J_perp x1/0.5/0.25/0.1/0.01 gives 1.368/1.289/1.288/1.250/1.245 K, all inside |diff|<0.12 K; x2 (1.530) fails. With J_perp=0 (decoupled layers, no 3D order) the crossing still returns 1.263(17) K and passes. Over 8 seeds J_perp=0 passes 8/8 (1.246-1.274), the correct J_perp 8/8 (1.293-1.382). RPA itself moves to 1.201/1.106/1.023 K at x0.5/0.25/0.1. Own mutants of T_N/T_BKT/crossing: 10 of 12 survive quasi2d and layered tests (interlayer J halved, z channel using x, crossing at lower grid T, 1/x law, errors /10); controls (z_perp dropped, W^2 x L) fail.
+- Impact: README.md:67 says T_N(H) is validated against direct 3D SSE up to N=432. In CI that check cannot see a wrong or missing interlayer coupling.
+
+### QS-3: No test checks a value of S(q,w), chi'' or NMR 1/T1; all 9 mutants survive
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_sse_qmc.py:115-126; tests/test_verification_audit_fixes.py:69; src/equipoise/cross_check.py:3123
+- Claim: No test or suite record compares a value of S(q,w), chi'' or 1/T1 with an independent number. The static sum rule record is imposed as a constraint, so it cannot fail. The present code is right on my 4-ring.
+- Evidence: tests:115-126, test_verification_audit_fixes.py:69, cross_check.py:3123. Ten own mutants all pass suite, exact_ed_parity and the relaxation test: S(q,w) halved, S(-w)=S(w), chi'' without pi, gamma, I=0 nuclei, form factor, g factor, 1/T1 vs T, C2 audit against itself, default width x5. Own check on a 4-ring (J=1.5 meV, 9 K, own ED) passes on the original: int S/2pi / S_ED = 0.995, 0.994; KMS 1.5e-3; FDT 5e-11; 1/T1 ratio 0.995. It fails 8 of the first 9 clearly (0.497, 23.8, 2.14, 0.008, 0, 2.38, 0.21, 81); the C2-audit mutant still passes it, and the width mutant was not run on it.
+- Impact: A factor-of-2, KMS, gamma, g or form-factor regression in S(q,w) or 1/T1 would be released with all checks green. No current wrong number was found here.
+
+### QS-4: S(q), chi_zz(q,0) away from q=pi, C2(q), staggered chi and site-dependent fields are never compared, though the docs say they match ED
+
+- Status: **confirmed**, misleading_verification
+- Location: docs/physics_validation.md:190; tests/test_sse_qmc.py:5-13,109-112; src/equipoise/cross_check.py:2985-3140
+- Claim: S(q), C2(q), the staggered susceptibility and unequal site fields have no value check in anything CI runs; chi_zz(q,iOm) is compared only by the one suite record at q=pi, otherwise by ordering or zero checks. The slow honeycomb test would see S(Q) but never runs. The code is right on my cluster.
+- Evidence: docs/physics_validation.md:190. Nine own mutants pass 14 selections (suite, cpp record, ED parity, worm, 12-site, 18-site, dimers, chain, 20x20, large-scale, quasi2d, map...): staggered S x2, staggered chi x2, S(q) x2, <M_q>^2 not subtracted, C2 halved, C2 with wrong cosine sign, staggered-field term sign, h divided by mean coordination, local-field sign. Own 5-site XXZ tree with unequal fields against own ED passes on the original (max z 2.1, C2 ratio 1.003-1.005) and fails on staggered S (z 137), staggered chi (86), S(q) (182), connected part (59), C2 (0.50), staggered field (13), coordination (35). The local-field sign mutant is equivalent on that cluster because it has no uniform field.
+- Impact: The docs say chi_zz(q,0), chi_zz(q,iOm) and C2 match exact ED within statistical error. For C2 and general q no such comparison is in the repository.
+
+### QS-5: Lattice builders and unit paths: 12 geometry mutants survive, and the q-resolved YbCl3 family builder fails a new ED check on the original code
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/sse_qmc.py _extract_raw_spin_half_bonds_and_geometry; tests/test_sse_qmc.py
+- Claim: As stated. The defect in the original is limited to q-resolved output (S(q), chi(q), worm chi_perp(q), C2) of the honeycomb family spec. The winding stiffness uses the bond vectors consistently and the auditor's honeycomb stiffness check passes; T_N uses the staggered estimator, not positions.
+- Original description: No test compares an independent value for: rho_s on hexagonal cells, jkgamma_j3 with J3, energy_unit other than meV, the triangular/kagome/Shastry-Sutherland families, vacancies, L=2 wraps, 3D energies, or q-resolved data of the honeycomb family. Fix: small-cluster ED with an own bond list (nc6, nc7, nc8, nc10, nc12).
+- Evidence: All 13 own geometry/unit mutants pass 14 selections: energy_unit ignored, L=2 wrap doubled, custom and honeycomb area, J3 sign, delta_x, B position, chain length x2, J_z replaced by J_xy, isolated site, Van Vleck sign, 1-spin energy, field_tesla sign. On the unmutated code the honeycomb family spec 2x2 gives S(q)=[0.15,0.209,0.21,0.674,0.674], own ED [0.15,0.15,0.15,0.673,0.673]; the custom-lattice route gives [0.151,0.15,0.15,0.675,0.675]. The 3x2 cluster shows the same (0.208, 0.232 vs 0.155, 0.131). Cause: jkgamma.py:395-403 joins x bonds to B(r1+1,r2), y to B(r1,r2+1), while sse_qmc places sites with x: tau-a2, y: tau+a1-a2.
+- Impact: A user asking for S(q) or chi(q) on the YbCl3 honeycomb family away from Gamma and the ordering vector gets wrong values with small error bars (40 percent on 2x2, up to 77 percent on 3x2) and no test notices.
+
+### QS-6: Sign-problem guardrails untested for DM, off-axis exchange, non-collinear fields and frustrated Ising, although the test header claims Ising
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_sse_qmc.py:5-8,36-83; src/equipoise/sse_qmc.py audit_sse_sign_problem
+- Claim: Only the odd-cycle, Kitaev and XY-anisotropy refusals are tested. DM, J_xz and non-collinear-field refusals and the frustrated-Ising acceptance are untested although the last is claimed. The present audit behaves correctly in the cases I ran.
+- Evidence: tests:5-8,36-83. Own mutants pass suite, guardrails, ED parity, worm, relaxation and dimer tests: DM accepted, non-collinear fields accepted, J_xz accepted, frustrated Ising refused; control Jx!=Jy accepted fails. Effect of the DM mutant on a 6-ring (J=1, D=0.6 meV, 4 K): SSE u=-0.4118 vs exact -0.4366 meV, silently. The header (line 7) promises a frustrated-Ising acceptance check; the file has no such test. The original is right: it refuses DM and gives the 4x4 triangular Ising in a field u=-0.20302(86) vs enumeration -0.20323, m=0.1108(19) vs 0.1122.
+- Impact: A regression in one of three refusals would return energies of a different Hamiltonian (6 percent in the DM example) without any warning or failed test.
+
+### QS-7: The BKT 'literature' record uses an uncited constant, tolerates about +-5 % and fails when given more statistics
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cross_check.py:3090-3122
+- Claim: As stated. The record compares with an asymptotic form evaluated at L=8 that is 0.8 percent below the published L=8 number, so it would fail if the statistics were improved, and at present statistics a 5 percent stiffness error passes 60-75 percent of the time. The sum of false alarms is small (0.7 percent).
+- Original description: The reference is 1+1/(2(ln 8+1.27)) = 1.1493, an asymptotic formula with an uncited 1.27, not a published 8x8 value. Harada-Kawashima eq. 44 gives L0 = 0.29(2), i.e. -ln L0 = 1.24. Their Table II lists <W^2> for L=8 directly (1.480(1) at T=0.342, 1.4727(9) at 0.343), giving 1.1584(8) at 0.3427. SSE agrees with that value, not with the one used. Fix: use the Table II values.
+- Evidence: cross_check.py:3090-3122. The reference 1+1/(2(ln8+1.27))=1.14928 uses 1.27 without a source. Harada-Kawashima (cond-mat/9803090) eq. 44 gives L0=0.29(2), i.e. 1.1507; their Table II L=8 values 1.480(1) at 0.342 and 1.4727(9) at 0.343 give 1.1584(8) at 0.3427. Own 150 seeds at the suite's 6400 sweeps: mean 1.1592(15), z mean +0.56, P(|z|>4)=0.007. Pass probability with rho_s scaled 0.90/0.93/0.95/1.05/1.10: 0.05/0.43/0.75/0.62/0.03. Four 300000-sweep runs: z=3.4, 2.0, 2.4, 5.3 against the formula, 0.2, -1.3, -2.0, 1.2 against Table II. BKT line x0.5 also survives.
+- Impact: The map labels it a literature check of rho_s. It bounds rho_s only to about 10 percent, and more sweeps would make correct code fail.
+
+### QS-8: Error bars are never calibrated; the pure-Python SSE checks pass with all errors 10 times too large
+
+- Status: **partly confirmed**, robustness
+- Location: src/equipoise/cross_check.py (Z_TOL_JACKKNIFE10); tests/test_sse_qmc.py
+- Claim: Pure-Python checks miss inflated errors of C, chi and rho_s, but inflation of the linear jackknife (u, M) by 3 is caught, by accident, through the fit weights of the map test (12 seeds: x3 passes 2/12, x10 0/12, original 10/12). No check calibrates error bars directly.
+- Evidence: Own mutants without the extension: suite, cpp record, ED parity and guardrails pass with all errors x10. The auditor left out test_thermodynamic_curve_and_map_reconstruction, which the pure-Python CI job runs: it fails for all errors x10 (S diff 0.216 > 0.16), x3 (0.164), linear errors x3 (0.174) and x10 (0.379). Errors of C and chi x3 or x10, and rho_s 2D error x3, survive everything there. With the extension only rho_s error x3 survives; the others fail in the Bethe, 12-site or identities tests. Errors /3 or 0 are caught by the suite. Present errors are sound: scatter/quoted over 80 seeds u 1.04/0.92, C 0.90/0.96, chi 0.97/0.99.
+- Impact: Small. Too-small errors are caught. Too-large errors would weaken the z-checks unnoticed mainly in the pure-Python job. The delivered error bars are correct.
+
+### QS-9: The Python kernel's specific heat and low-temperature diagonal update are not covered by any CI job
+
+- Status: **partly confirmed**, misleading_verification
+- Location: .github/workflows/ci.yml:30-46; tests/test_sse_qmc.py:543; src/equipoise/sse_qmc.py _run_single_temp_sse_py
+- Claim: The Python kernel's C and diagonal update are covered in CI only indirectly, by S from the map test in the pure-Python job. The direct Python-vs-ED test compares u alone. A 0.5 percent energy offset or a 10 percent error in C is invisible in that job, because TestSSEQuantitativeValidation needs the extension.
+- Evidence: The headline is refuted. Without the extension the map test uses the Python kernel and the linux-pure-python job runs it: n(n+1) for n^2 fails with S diff 0.61 and removal weight L-n with 0.37 (limit 0.16; the original passes). The auditor never ran that test without the extension. Confirmed: with the extension both survive the suite and the three tests that call the Python kernel. Without it c_tot +0.5 percent, C x1.03, C x1.10 and the BKT line x0.5 survive everything. EQUIPOISE_SLOW_TESTS is not set in ci.yml, so six slow tests never run. The L-n bias is real but small: 10-ring, 24 seeds, SSE-ED = -0.0028(8) vs +0.0015(9) for the original. The original Python C agrees with ED (|z|<1.3).
+- Impact: Moderate for shared Python post-processing seen only without the extension; the C++ jobs catch the energy offset and C x1.10. The six slow tests act only when someone runs them by hand.
+
+### QS-10: Docs and test header promise a Nevanlinna SSE continuation; it always raises ValueError
+
+- Status: **confirmed**, documentation
+- Location: src/equipoise/sse_qmc.py:34,1837; docs/physics_validation.md:190; tests/test_sse_qmc.py:9-11
+- Claim: As stated. Nevanlinna is documented as a method but always refused for this bosonic function. Pade runs, loses about half of the spectral weight in this case, reports the error in the audit, but also reports a constraint that it does not apply.
+- Original description: The function docstring offers method="nevanlinna". The docs say the Matsubara data 'feed directly into MaxEnt/Nevanlinna/Pade', and the test header lists 'MaxEnt / Nevanlinna'. No test calls either alternative. Nevanlinna raises. Pade runs but misses the ED sum rule by about half while its audit still says the rule was imposed. The same header also claims twisted-boundary rho_s, C2 and fields 2.0/5.93/7.0 T; the file has no twisted-boundary or C2 value check and uses 3.0 and 7.2 T.
+- Evidence: sse_qmc.py:34,1837; docs/physics_validation.md:190; tests:9-11. Own 6-ring (J=1.2 meV, 8 K, 20000 sweeps): method='nevanlinna' raises ValueError 'Nevanlinna-Schur interpolation applies to fermionic Herglotz functions; use maxent or pade'. method='pade' returns int S dw/2pi / S_ED = [0.52, 0.55, 0.43] with max_static_sum_rule_rel_error 0.647 while the same audit says static_sum_rule_imposed_as_constraint True. maxent gives [1.000, 1.006, 0.990]. The test header lists fields 2.0, 5.93, 7.0 T, a twisted-boundary stiffness and a C2 check; the file uses 3.0 and 7.2 T, has no twisted-boundary comparison (it is in the suite) and no C2 value.
+- Impact: Nevanlinna fails loudly, so it is only a documentation error. A pade user who does not read the audit gets S(q,w) with half the weight.
+
+### QS-11: The 18-site reference table is untagged stored output of the package
+
+- Status: **confirmed**, documentation
+- Location: tests/test_sse_qmc.py:502-509,590-625,851
+- Claim: As stated, but minor. The origin is openly described, and cTPQ is a different algorithm from SSE, so the comparison is a real cross-method check, not a regression against the code under test. The missing tag and the wrong test name are bookkeeping; the useful point is that the lint cannot see reference tables.
+- Original description: _HONEYCOMB18_CTPQ_REF holds u, C, Sz and chi from the package's own cTPQ solver on the same CrystalSpinGraph cluster. A comment says so, but the '# snapshot:' tag required by docs/verification_policy.md is missing; the file contains no policy tag at all. An error in the shared bond builder or units would sit in both sides. Only one entry is regenerated, in a slow test that CI never runs. The comment names that test with the suffix '_and_24_sites', which does not exist.
+- Evidence: tests:502-509, 851. The file contains none of the policy tags. The 18-site reference is output of the package's own run_tpq_thermodynamics; the comment says so in words but has no '# snapshot:' tag. The comment names test_slow_honeycomb_ctpq_reference_regeneration_and_24_sites; the real name has no '_and_24_sites' and no 24-site run exists. The regeneration test is slow-gated, so CI never runs it. tools/check_verification_rules.py --paths tests/test_sse_qmc.py reports 0 violations, because rule V1 sees only literals inside an assertion and these sit in a module-level dict.
+- Impact: Little. A reader looks for a 24-site check that does not exist. An error common to the package's spin Hamiltonian builders would be shared by reference and test.
+
+### QS-12: C errors of +3 % or -6 % pass, and lattices of N >= 200 are checked only by wide windows
+
+- Status: **partly confirmed**, robustness
+- Location: tests/test_sse_qmc.py:135-183; cpp/test_cpp.py SSE large-lattice test; README.md:86
+- Claim: The small-cluster sensitivities are right. That N>=200 has only wide windows is not: u is held to 0.3 percent by the E0 extrapolation, and worm chi_perp to better than 10 percent by the layered-square T_N, both in the extension CI jobs. What is loose at large N is C (50 percent passes), chi_parallel (20), rho_s (30) and M (3).
+- Evidence: 17 selections with the extension, all sizes: C x1.03, x0.97, x0.94, chi x0.99, rho_axis x1.03, rho_2d x0.95 and worm uniform x1.02 survive; C x1.06, x1.10, u offset 0.5 percent, rho_axis x1.06, rho_2d x1.05 and x0.90 fail. Errors applied only for N>=200 (tests honeycomb E0, layered, large-scale, quasi2d, 20x20): survive C x1.5, chi_parallel x1.2, rho_2d x1.3, M x1.03. Fail: u x0.997 (honeycomb E0 extrapolation, 0.00197 > 0.00096), worm staggered chi x1.1 (Yasuda T_N at J'=0.1: 0.504 vs 0.4915), rho_2d x0.7.
+- Impact: Low to moderate. The kernel is the same at all sizes, so a size-dependent error is somewhat contrived. README claims for N=288 C and stiffness maps rest on small-cluster checks and u.
+
+### QD-1: Mutation result: 91 of 134 single errors pass every relevant test and suite, 10 more are stopped only by Python-vs-C++ parity
+
+- Status: **partly confirmed**, misleading_verification
+- Location: tests/test_analytic_continuation_and_mps_dynamics.py:39-215; tests/test_fermion_sectors_impurity_and_dmft.py:186-330; src/equipoise/cross_check.py:1650, 2544
+- Claim: 43 killed by Python tests or suites, 90 survive everything, 11 (not 10) are stopped only by the C++ parity tests. The mutants were hand-picked, so the ratio describes this list and is not a general miss probability.
+- Evidence: I read all 134 edits (sound single errors) and re-ran a subset with my own harness and mutants. In analytic_continuation, 29 of the auditor's survivors that I re-ran also survive, on the units I judged relevant (C1/C2/C3/XC/Q1/S1/S2): O1,O2,O15,O4,O5,O8,F4-F7,R1-R6,K3,H1-H3,B2,B4,P6,U1,U0,M5,M7,T1,N5. M3, N1 and P2 are killed in both studies. In dmft, my own I3,I7,I9,I10,I12,I14 survive D2,XI,C2,D3,G1. Counting error: Y6 (chi_spin not per site) was only run on stage 4. On the bilayer parity assertions of cpp/test_cpp.py it is killed: difference 0.00237 > tolerance 5e-4. I stopped my dmft run early, so W, L and S mutants rest on the auditor's matrix, which I inspected but did not re-run.
+- Impact: Real-frequency magnitudes, bosonic spectra, fields, doping and the square lattice have almost no regression protection. The unmutated code was right in nearly all of these places, so this is a coverage gap, not a set of wrong results.
+
+### QD-2: Optical conductivity: a factor 100, 2, 4 or 1/15 passes; no check compares its magnitude with anything
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/analytic_continuation.py:1610 (Kubo part); tests/test_analytic_continuation_and_mps_dynamics.py:190-201; cross_check.py record flex_optical_c4
+- Claim: As stated. The present magnitude is correct for one band at U=0. No existing check would notice a change by any constant factor that keeps sigma_dc above 50 S/cm.
+- Original description: The assertions are: unit string is 'S/cm', sigma_dc > 50, sigma_xx = sigma_yy, and roll-off by a factor 2. For this input sigma_dc is about 3.5e3 S/cm, so the lower bound is 70 times too low. The C4 record is tagged 'analytic' with tolerance 1e-9, but it compares two components of the same formula, so every prefactor cancels. Seven of eight optical mutants survive: no spin factor 2, S/m labelled S/cm, extra pi, velocity x2, finite-frequency factor /2, lattice-unit prefactor /2, and the DC term without 1/kT.
+- Evidence: Own bubble quadrature at U=0 (v2_opt.py): original sigma_dc 18491 S/cm vs reference 18491, ratio 1.0000, and sigma(20 meV) ratio 1.0000. Mutant ratios: no spin factor 0.500, S/m labelled S/cm 100, lattice prefactor 0.0667, velocity x2 4.0, finite-frequency /2 0.5, no 1/kT 15.0 (dc). All six, plus my own mutant with |v| in the vertex, pass both the FLEX/optics unit test and the continuation suite. The only magnitude assertion is sigma_dc > 50. flex_optical_c4 compares sigma_xx with sigma_yy of one formula, so prefactors cancel, although it is tagged 'analytic'.
+- Impact: Conductivity in S/cm is meant for direct comparison with experiment. A later regression in prefactor, unit or velocity would ship unnoticed; today's one-band value is right.
+
+### QD-3: ARPES, DOS and DMFT real-frequency spectra: normalisation, chemical potential and the self-energy itself are not checked
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/analytic_continuation.py:1610, 1911; tests/test_analytic_continuation_and_mps_dynamics.py:139-189
+- Claim: Correct, except that the sentence 'cannot tell U=0 from U=4.8' is too strong: U=4.8 fails the A(0) > 0.20 assertion. The assertions cannot tell U=0 from U=3.6.
+- Original description: The FLEX test asks only for A >= 0 and a one-sided window_capture_ratio > 0.94. The DMFT test asks for a sum rule near 1, symmetry and A(0) > 0.20. These survive: ARPES x2, DOS summed instead of averaged over k, wrong sign of mu, FLEX self-energy left out of the Dyson equation, DMFT self-energy left out, Hartree term U*n instead of U*n/2, Sigma_1 x4, Bethe half bandwidth halved, direct spectrum x2, real-axis Z not inverted, and t' dropped on the square lattice. The DMFT method default is 'maxent'; the tests use only 'pade'.
+- Evidence: Own back-transform with eta = 2 pi kT. FLEX: original error 0.0016; self-energy omitted 0.263, mu sign 0.611, ARPES x2 0.997, DOS k-sum 1.995. DMFT with Pade: original <5e-5; D/2 0.105, self-energy omitted 0.133, direct spectrum x2 1.00. F4-F7 pass C3 and XC; R1-R6 pass C3. DMFT assertions on original code, as sum/A(0): U=0 0.987/0.303 passes, U=1.6 0.298 passes, 2.4 0.289 passes, 3.6 0.258 passes, 4.8 0.128 fails A(0)>0.20.
+- Impact: A spectrum computed without the self-energy passes as a correlated one. The original spectra are correct in my checks for real or single-orbital self-energies.
+
+### QD-4: Bosonic continuation (chi'', chi', slope, matrix traces) is never compared with a known spectrum
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/analytic_continuation.py:2030; tests/test_analytic_continuation_and_mps_dynamics.py:203-215; cross_check.py record maxent_static_sum_rule
+- Claim: As stated. The f-sum assertion (25 percent) is a real check, but too loose and insensitive to these errors.
+- Original description: The test checks positivity, a static sum rule imposed as a constraint, slope > 0, and the f-sum within 25 percent. No test reads chi_imag or chi_real. These survive: kernel w^2/(w^2+(2 Omega)^2), wrong kernel imaginary sign, chi'' without pi, wrong sign of chi', both bosonic Pade normalisation and sign errors, slope x2, total trace restricted to the diagonal, and 'leading_eigenmode' returning the lowest mode. Bosonic Pade, multi-orbital pair traces and pair_trace_mode are never run by a test that looks at a value.
+- Evidence: Own two-Gaussian relaxation density with direct quadrature: original chi'' L1 error 0.036, chi' 0.041. Mutants: wrong kernel 2.17 (chi'') and 1.57 (chi'), chi' sign 2.02, chi'' without pi 0.68, slope x2 doubles the slope. Two-orbital case: original leading mode static value 1.0000 with peak at 3.00; mutant returning the lowest mode gives 0.300 and 1.00. Bosonic Pade sign mutant gives zero spectral weight for w>0. K3,H2,H3,B2,B4,P6 all survive the susceptibility test and the full SSE test unit.
+- Impact: chi''(q,w) from RPA, FLEX and SSE is compared with neutron and NMR data. The original scale and sign are right in my test, but nothing protects them.
+
+### QD-5: MaxEnt posterior and the advertised 1-sigma bars are untested; a variance or zeros reported as sigma pass
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/analytic_continuation.py:729-960; tests/test_analytic_continuation_and_mps_dynamics.py:78-117
+- Claim: As stated. The bar is about 9 times the seed-to-seed scatter and about 100 percent of A pointwise. It is a conservative pointwise posterior width, not a 1-sigma error of the shown curve. This is a convention that should be documented, not a proven bug.
+- Original description: The only test of spectral_uncertainty is assertIsNotNone. The criteria 'bryan', 'classic' and 'chi2kink' are tested only through chi2/dof <= 3 and peak positions, which hardly depend on alpha. These survive: uncertainty without the square root, uncertainty 0, posterior chi2 not halved, log-determinant sign reversed, classic condition N_good = -alpha S, minimum instead of maximum curvature, entropy weight x10 in the Newton step, first-moment sign, and default width /4. The benchmark verdict control multiplied by 10 also survives.
+- Evidence: The only assertion on spectral_uncertainty is assertIsNotNone. 'Variance as sigma' (U1) and 'zeros' (U0) survive C1,C2,C3,XC,Q1, as do the log-determinant sign (M5), classic condition (M7) and first-moment sign (T1). My covariance test under rescaling of G, sigma, m0 by 5: uncertainty ratio 1.00 on the original, 5 with the variance, 0 with zeros. My 12 noise seeds on a smooth two-Gaussian spectrum: median reported bar / scatter 9.11, bar / rms error 6.37, coverage 1.00, median relative bar 0.99. The auditor's 9.20 is therefore reproduced by an independent script.
+- Impact: Users who plot the bars as error bars get very wide, conservative bands. Nothing in tests or documentation supports their size.
+
+### QD-6: Finite-T impurity: field, chi_imp, S^2, bath U and periodic bath are unchecked, and four audit numbers may be hard-wired to 0
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/dmft.py:1040-1201; tests/test_fermion_sectors_impurity_and_dmft.py:186-225; cpp/test_cpp.py:1695-1735
+- Claim: As stated. The original implementation is correct for every quantity listed.
+- Original description: All physics tests use zero field. The C++ parity test has hz_imp=0.25, but both backends receive the same Python-built onsite energies, so a wrong field sign or factor cancels. These survive: field sign, field x2, retarded Sigma sign, occupancy = 2 n_spin in a field, S^2 prefactor, sign in Z, chi_imp with half or none of the bath term, Hartree tail using the same spin, U_bath ignored, and periodic bond sign. Replacing the causality, U=0, moment or particle-hole audit by the constant 0 also passes, because the tests only require 'smaller than'.
+- Evidence: Own 256-state ED, star and periodic Hubbard-chain bath, field 0.4, both spins. Original: all relative errors below 1e-7. Largest mutant errors: field sign 1.4, field x2 2.0, S^2 0.67, Z sign up to 2, chi_imp 0.9, Hartree with same spin 0.58, retarded Sigma 0.8, periodic bond up to 1.4, occupancy = 2 n_spin 0.25. I3,I7,I9,I10,I12,I14 survive D2, the impurity suite, C2, D3 and G1 in my runs. I did not test the claim that audits replaced by a constant 0 pass; it follows from the one-sided 'less than' assertions I read.
+- Impact: Studies in a magnetic field, chi_imp (Kondo) and interacting or periodic baths have no regression protection. Current results are right.
+
+### QD-7: DMFT loop: square lattice, doping, bath fit, hysteresis flag and phase labels are uncovered; the parity-test comment claims a square-lattice case that is not run
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/dmft.py:379, 1676, 1950-1966; tests/test_fermion_sectors_impurity_and_dmft.py:227-258; cpp/test_cpp.py:1769
+- Claim: As stated, with one nuance: compare_bilayer_cdmft_and_clusters does execute the half-filled square dispersion in stage 4, but no assertion depends on it. The untested C++/Python combinations agree in my runs, so the gap hides no present discrepancy.
+- Original description: No test calls run_ed_dmft(lattice='square_2d') or uses mu != U/2, t', initial_bath or fit_target='weiss_g0'. test_cpp.py line 1769 says 'Bethe & doped 2D square', but only half-filled Bethe is run. These survive: dispersion -t instead of -2t, t' sign, Delta = t^2 G on the square lattice, forced particle-hole symmetry when doped, weiss_g0 sign, dV Jacobian /2, tolerance x1000, Mott threshold 0.12 -> 0.55, slope test dropped, hysteresis never flagged, insulating seed equal to the metallic one, and the Python scan not at half filling. The stage-3 audit runs the metallic seed only.
+- Evidence: Own k quadrature for the square lattice, U=6, t'=-0.3, mu=1.8, T=6 K. Original n 0.9050, Z 0.5227, loop closure 2.5e-16 / 5.8e-14. Mutants: -t dispersion 0.9445/0.3878, t' sign 0.8494/0.6377, Delta=t^2G 0.9593/0.3724, forced particle-hole symmetry 0.8916/0.5354; all 'converged correlated_fermi_liquid'. Documented fit cost: the general-Jacobian and weiss_g0 errors change it strongly (2.4e-10 vs 9.2e-12, 1.43e-2 vs 4.56e-3). cpp/test_cpp.py:1769 says 'Bethe & doped 2D square'; only half-filled Bethe is run. I ran that missing comparison: doped square, doped Bethe, weiss_g0, insulating seed and initial_bath all agree between C++ and Python (max |dSigma| < 1e-9).
+- Impact: Doped square-lattice DMFT is a natural use. Its formulas are correct now but unprotected, and the parity-test comment claims coverage that does not exist.
+
+### QD-8: Bilayer CDMFT: a wrong t_perp sign in the lattice equation passes everything, and the 'exact 16-state dimer' test compares the code with itself
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/dmft.py:2341, 2636; tests/test_fermion_sectors_impurity_and_dmft.py:260-330; docs/physics_validation.md:86
+- Claim: As stated. The original code is correct in the checked limits.
+- Original description: The 't=0 16-state dimer' test compares n_bath=2 (with V=0) against n_bath=0 of the same solver. The 'exact U=0' test asserts only Sigma < 1e-11 and n_bonding > n_antibonding. The documentation says the code reproduces the exact U=0 bilayer DOS and the 16-state dimer. Survivors: t_perp sign in the lattice Green function, Sigma_- = Sigma_+ at half filling, regime threshold, converged always True, and chi_spin not per site. Wrong S0.S1, J_perp flip and pair operators are stopped only by Python-vs-C++ parity. The decoupling test is good: it kills Delta = 2t^2 G.
+- Evidence: Own 16-state ED matches the original for S0.S1, nB, pair, chi_pair, G+ (1e-12) and chi per site. Own U=0 semicircle, N_b=4: original G+ error 0.0042, n_bonding 1.3707 vs exact 1.3711. With the wrong t_perp sign: G+ error 0.2895, n_bonding 1.5084. At U=3, T=3, t_perp=0.6 the mutant gives nB 1.299 -> 1.397 and S0.S1 -0.104 -> -0.167, still converged=True. The mutant also passes C++ parity (differences about 1e-10), because the lattice step is Python code shared by both backends. The '16-state dimer' test compares n_bath=2, V=0 with n_bath=0 of the same solver.
+- Impact: A wrong interlayer sign shifts occupancy by about 0.1 and rung correlation by about 60 percent without any warning. The documented 'exact' tests would not notice.
+
+### QD-9: Several assertions cannot fail by construction: random numbers pass them
+
+- Status: **confirmed**, misleading_verification
+- Location: tests/test_analytic_continuation_and_mps_dynamics.py:72-117, 155-215; tests/test_sse_qmc.py (MaxEnt part); cross_check.py record maxent_static_sum_rule
+- Claim: As stated. Two assertions in the same tests are genuine: chi2/dof <= 3 (fermionic) and the bosonic f-sum within 25 percent, which is not imposed.
+- Original description: MaxEnt returns a positive, normalised density for any input. Therefore min(A) >= 0, strictly_causal_spectrum, zero_moment_measured near 1, all_dissipative_causal, the static sum rule and slope > 0 say nothing about the continuation. np.all(A >= 0) for DMFT is tested on clipped output. FLEX 'strictly_nonnegative' is evaluated after the self-energy was projected to be causal. The test of project_onto_causal_cone checks only that the projected function is causal, never that it stays near the data. The verification policy asks for such audits on raw output. Only maxent_static_sum_rule declares this weakness.
+- Evidence: v9.py: random, zero and sign-flipped input all give min A>=0 True, strictly_causal True, m0=1.000000 and uncertainty not None, with chi2/dof 3.73e5, 85.2 and 488. Bosonic random and constant input: static sum-rule error 0.0, all causal True, slope>0 True. DMFT with conjugated Sigma: A>=0 True, sum 0.951, A(0) 0.302.
+- Impact: Positivity, normalisation and static-sum assertions add no evidence. Only peak positions, weights, chi2 and the loose f-sum test the MaxEnt result.
+
+### QD-10: 'impurity' suite: the 'analytic' U=0 reference shares the tested code's Hamiltonian, and no record declares a signal scale
+
+- Status: **confirmed**, misleading_verification
+- Location: src/equipoise/cross_check.py:1650-1692; src/equipoise/dmft.py:1058-1122; README.md:137
+- Claim: As stated. The u0 record does test the many-body Lehmann machinery against a one-body resolvent; it cannot test the one-body matrix. The DMFT residual record is flagged weak in the map, the other two are not.
+- Original description: u0_greens_vs_resolvent is labelled 'analytic', but its value is computed inside solve_finite_t_anderson_impurity from the same one-body matrix h1p that builds the many-body Hamiltonian. Errors in h1p (field, mu, bath energies) are common to both sides. All three records use an absolute 5e-3 without signal_scale, so tolerance_to_signal is null and the automatic weakness rule cannot act. The two exact limits agree to 1e-14, so the tolerance is 11 orders looser than needed. The README's 'weakest 0.13' is therefore a ratio to an arbitrary tolerance.
+- Evidence: The U=0 reference in dmft.py is a resolvent of the same h1p, built in the same function that builds the many-body Hamiltonian. All three records have "signal_scale": null, "tolerance_to_signal": null in verification_map.json; measured 1.3e-14, 2.7e-14 and 6.6e-4 against 5e-3 (0.13). My run: 8.99e-15, 1.84e-14, 6.61e-4. The field-sign mutant I3 passes the impurity suite. Lanczos record sensitivity: max A 1.062, max|dA| 2.08e-2 for U+0.1 percent, 2.34e-3 for V+0.1 percent. I did not re-run the 'star bath sees mu' mutant.
+- Impact: The table overstates independence for one record. The underlying results are right by my independent ED.
+
+### QD-11: Three proposed checks fail on the unmodified code: transposed off-diagonal Sigma^R, missed metal-insulator coexistence, and MaxEnt alpha selection
+
+- Status: **partly confirmed**, wrong_result
+- Location: src/equipoise/analytic_continuation.py:1723, 872, 928, 936; src/equipoise/dmft.py:1965
+- Claim: (1) Total and band-resolved ARPES are exactly right. Wrong are Sigma_ij^R, off-diagonal G^R, optical conductivity and, from 3 orbitals on, orbital-resolved ARPES. (2) True, but consistent_phase_across_runs=False does reveal the two branches. (3) True for the sum-rule vector; the effect can exceed 1-2 percent (chi2 130.0 vs 118.7 at alpha 24 on the 3 K test data).
+- Evidence: (1) Exchanging the sign removes the error (1e-13). My 3-orbital complex model, original code: Sigma^R 0.631, G^R 0.111, sigma_dc 1.138 times the reference, orbital-resolved ARPES 0.039; total ARPES 4.6e-14 and band-resolved 4.4e-14, i.e. unaffected. For 2 orbitals the orbital-resolved ARPES is also exact. (2) T=0.25, N_b=4, max_iter 200: U=4.8 Z 0.1104 / 0.0031, U=4.9 0.0904 / 0.0024, U=5.0 0.0652 / 0.0020, all converged, metal vs Mott, flag False; consistent_phase_across_runs is False. (3) Replacing u_basis.T@dw by u_basis.T@1 gives exactly my full-grid optimum where Newton converges. I did not test the claimed double Jeffreys factor.
+- Impact: (1) matters for optics and orbital-resolved output with complex off-diagonal self-energies, not for ordinary ARPES intensity. (2) Users reading only the hysteresis flag miss coexistence. (3) is moderate.
+
+### QD-12: Smallest check set I found: 21 short checks stop 76 of the 101 uncovered mutants; how sharp the present stochastic and ED-based checks are
+
+- Status: **partly confirmed**, none
+- Location: proposed; for tests/test_analytic_continuation_and_mps_dynamics.py and tests/test_fermion_sectors_impurity_and_dmft.py
+- Claim: This is a proposal, not a defect. Y6 is not open: the parity test kills it. '0 false alarms' holds only for the auditor's 16 seeds; with mine it is 1 of 27, a spurious MaxEnt peak at the grid boundary without a warning. The U +-20 percent acceptance holds for the symmetric wrong models.
+- Evidence: My own ED, quadrature and back-transform references separate original from mutant for the classes I built (QD-2 to QD-8), so such checks are feasible and short. I did not re-run the set of 21 or its '76 of 101' count. Existing checks: exact spectra of wrong models have MaxEnt-test cosine 0.920 (U x0.8), 0.898 (U x1.2), 0.945 (U x0.8, particle-hole symmetric), 0.931 (U x1.2, symmetric), 0.955 (eps_f +0.3) against threshold 0.92. FTLM check, 8 seeds: right 8/8, U-3 percent 6/8, U-10 percent 0/8, V+10 percent 8/8, V-20 percent 8/8. Noisy MaxEnt test: 1 of my 11 seeds fails (seed 200, 3 K, bryan and classic: positive peak at the grid edge 6.00, chi2/dof 1.43, warnings []).
+- Impact: The tests use fixed seeds, so CI does not flake. Several proposed tolerances were set after seeing the original value and need held-out inputs, as the auditor says.
+
+### QD-13: Documentation says more than the code or checks give: Pick formula, Nevanlinna for chi^zz, MCP call signatures, backend-dependent Pade number
+
+- Status: **confirmed**, documentation
+- Location: docs/physics_validation.md:85, 181, 190; src/equipoise/mcp_server.py:99; docs/verification_map.json; src/equipoise/cross_check.py:2590-2600
+- Claim: As stated, plus the C++ Nevanlinna number in the same comment is not reproduced (0.783 here); the comment itself allows 0.18-0.78 from rounding. The section 5 point is soft: the text describes what the audit function can do, not what the tests run.
+- Original description: The Pick matrix printed in section 13 uses only Im G. It is necessary but not sufficient, and it accepts data the code correctly rejects. Section 13 says SSE chi^zz feeds into Nevanlinna, but the bosonic call raises ValueError. The MCP guide shows flex_real_frequency_arpes(..., compute_optical=True) with a Z_k result and continue_dynamic_susceptibility(chi_iw); neither call works for a plain array, and there is no Z_k. The comment 'Pade stays at 0.84-0.87' is too narrow. Section 5 describes audits with metallic and insulating seeds across the Mott crossover; the tests run one metallic seed at U=2.
+- Evidence: Pick, Re G x3 on 32 nodes: documented formula min eigenvalue -9.3e-20, true Pick -2.18e-07, code is_pick_causal False. The documented formula does not contain Re G at all. 'TypeError flex_real_frequency_arpes() got an unexpected keyword argument compute_optical'; 'ValueError matsubara_omegas_meV must be provided when susceptibility is a raw ndarray.'; 'ValueError Nevanlinna-Schur interpolation applies to fermionic Herglotz functions'. No Z_k in analytic_continuation.py. Pade ratio: 0.7227 in the map, 0.869 pure Python, 0.898 with C++, versus the comment 'Pade stays at 0.84-0.87'. The same comment gives Nevanlinna 0.20 for C++; I get 0.783 and the map has 0.648.
+- Impact: An agent following the MCP guide gets a TypeError or ValueError at once, which is loud. A reader who implements the printed Pick matrix accepts non-causal data.
+
 ### Found by the verifier of SSE (one agent, not cross-checked)
 
 Scripts are in .
@@ -4283,6 +4497,36 @@ Checked and found correct, with my own references:
 - Coexistence window for n_bath=4: about U/D 2.3-2.4 to 2.6-2.8 at kT/D=0.002. I did not look up literature values for it.
 - Python warm-start seed sorts |V| and |eps| separately (C++ pairs them correctly); harmless in the 8 runs compared, both backends gave the same Z and iteration count.
 - n_bath=7 solver noise: two seeds differ by 2.7e-6 meV in Delta, below the 1e-5 tolerance, so the stochastic loop is not prevented from converging at T=1.5 K.
+
+### Found by the verifier of QS (one agent, not cross-checked)
+
+All from my own runs on a copy of the sources (scripts in verify-tests-sse/).
+1. Map test passes only for a favourable seed (robustness). tests/test_sse_qmc.py:303-335 asserts max|S_SSE - S_ED| < 0.16 J/mol/K with seed 931 (0.119). With 41 other seeds and unchanged code, 9 fail (0.161 to 0.256), a 22 percent false-alarm rate. The limit is neither in units of an error bar nor tagged '# tuned:'. Any change of the random stream (kernel edit, new RNG) can make correct code fail.
+2. The returned dM/dT of scan_sse_thermodynamic_map is far from ED and this is not noise (wrong number that the test could see). sse_qmc.py:2801 returns 0.5*(dM/dT + dS/dH), with dS/dH by finite differences on the user's field grid. On the test's own grid the rms error/signal is 0.54/0.62/0.30 at 2.4/4.8/6.4 T; with 10 times more sweeps 0.52/0.62/0.32. Feeding exact ED S and M through the same 50/50 blend gives 0.53/0.61/0.32, so the blend explains it. The direct temperature derivative of exact M on this grid has only 0.07/0.50/0.06. The test computes the ED map but never compares dM/dT. A finer field grid reduces the error; I did not measure it on the explorer's grid.
+3. The Maxwell assertion in that test is uninformative (cannot fail usefully). Exact ED data on the 4-field grid give a residual 0.096, the code 0.092, dM/dT set to zero 0.027, sign flipped 0.115; the limit is 0.15.
+4. The 3D T_N check passes 8 of 8 seeds with J_perp = 0. For decoupled layers estimate_3d_sse_winding_crossing still returns 1.25-1.27 K with a small error and no warning, because the L=4/6 curves cross anyway. The function has no guard and no test for 'no 3D order'.
+5. Worm record counts one number twice. In cross_check.py the record sse_worm_chi_perp_vs_lehmann is described as worm and q-resolved estimators, '2 points'. On the 4-ring transverse_staggered_susceptibility and chi_perp_static_q(pi) are bit-identical (1.1766191891564508, difference 0.0), and docs/verification_map.json stores the same z = 1.317835249302635 twice. It is one point, not two.
+6. The auditor's no-extension baseline omitted the map test, which the linux-pure-python CI job runs. This reverses the 'survives without ext' entries for the two Python-kernel mutants (QS-9) and for inflated linear errors (QS-8).
+7. The default MaxEnt width of continue_sse_dynamical_structure_factor (sse_qmc.py:1891) can be multiplied by 5 with every check green; nothing pins the line shape or its dependence on the default model.
+8. Stale numbers in docs/physics_validation.md:194-195: '75/75 modules' and '172 checks'; README.md:126 says 85 modules and 192 checks, and docs/verification_map.json holds 192.
+Checked and found correct (reference in brackets): u, C, M, chi of the Python kernel on a 6-ring XXZ in a field (own ED, |z| <= 3.6, the largest one chi point); S(q), chi(q), C2, site moments on a 5-site tree with unequal fields (own ED); S(q,w) weight, KMS, FDT and 1/T1 on a 4-ring (own ED); triangular Ising in a field (enumeration of 2^16 states); DM refusal; rho_s at L=8 (Harada-Kawashima Table II, 1.1592(15) vs 1.1584(8)); jackknife errors of u, C, chi (scatter over 80 seeds). False alarms of the sse suite: 2 of 60 seeds fail (one Matsubara record, one BKT record); the C++ ED parity limits had 0 of 60.
+
+### Found by the verifier of QD (one agent, not cross-checked)
+
+All scripts are in . The checkout was not modified.
+1. MISLEADING VERIFICATION: the MaxEnt record compares two different quantities (record maxent_one_minus_cosine_vs_exact in src/equipoise/cross_check.py around 2568-2600; test_anderson_impurity_exact_lehmann_benchmark; benchmark_analytic_continuation_on_impurity at analytic_continuation.py:1418). continue_maxent returns an unbroadened density, but the reference A_f is broadened with eta (0.25 or 0.32 meV).
+- Suite parameters (v_mebench.py): the EXACT line spectrum has 1-cos 0.297 and L1 ratio 2.50, so a perfect solver FAILS the tolerance 0.10. After eta-broadening it gives 0.0001 and 0.03. Package MaxEnt: 1-cos 0.0766, L1 ratio 1.60; after the same broadening 0.0091 and 0.31.
+- Unit-test parameters (v_mebench2.py): exact line spectrum 1-cos 0.378, ratio 3.16. Package 0.0393 and 1.42; after broadening 0.0022 and 0.19.
+- So the statement in cross_check.py, the test comment and the map that noise-free MaxEnt 'does NOT resolve' a 20 percent change of U is an artefact. MaxEnt resolves it (ratio 0.19-0.31, below 1), and README's weak rating (0.77) measures the broadening mismatch. Fix: broaden the MaxEnt density with eta before comparing.
+2. UNREPORTED NON-CONVERGENCE on the tests' own inputs (continue_maxent, 'for _it in range(45)', no convergence flag; v_kkt.py, v_kkt_fix.py).
+- 3 K, 64 frequencies, sigma 1.5e-3 (part 4 of the noisy test): for alpha <= 24 all 45 Newton steps are used, gradient norm about 1e4, chi2 frozen at 119.35 while the true optimum reaches 103.4. The spectrum no longer changes with alpha: L1 distance to the optimum 0.17 at alpha 24, 0.58 at alpha 3.2. The selected alpha is 1.26, inside the stalled region.
+- The noise-free impurity benchmark is worse: at alpha >= 180 the code has chi2 2.2e8 to 7e6 against 417 to 0.19 for my solver.
+- The audit still returns warnings [] and chi2/dof 0.933, and all tests pass. No test or audit field reports the Newton residual. The posterior over alpha and the alpha criteria are therefore evaluated on unconverged spectra. My reference solver has KKT residuals of about 1e-11.
+- Correcting the sum-rule vector (QD-11.3) restores agreement for larger alpha only; the stall at small alpha remains.
+3. MISLEADING VERIFICATION: 'C++ vs Python parity' for the bilayer covers only solve_rung_greens and fit_channel_bath. eval_mirror_gloc_and_delta, build_cluster_params, the loop and the regime logic are Python code used by both backends. The mutants Y7, Y8, Y9 and Y12 change nothing in the parity test (differences about 1e-10). In the impurity solver, Sigma, S^2, Z, chi_imp and the Hartree term are also shared post-processing. Parity is therefore not a second implementation of the DMFT equations.
+4. TOLERANCE TOO LOOSE for the signal in cpp/test_cpp.py: chi_spin_per_site tolerance 5e-4 against a signal of 0.00356 is 14 percent, above the repository's own 10 percent weak limit. The FTLM impurity check has an absolute floor of 3e-3; I found that a 20 percent error of all bath hybridisations is accepted by 8 of 8 seeds (max |dG| 0.0030).
+5. ROBUSTNESS: with noisy 3 K data of the test's own model (seed 200, bryan and classic), MaxEnt puts its largest positive-frequency value at the grid edge (+6.00 instead of +2.1) with chi2/dof 1.43 and warnings []. No audit field checks for weight piling up at the window boundary.
+6. LIMITS OF THIS AUDIT that the auditor did not state clearly: cpp/dmft_eigen.hpp was never mutated, because building was not allowed. The mutation counts therefore say nothing about errors in the C++ code, which is compared with Python only at one half-filled Bethe point, one bilayer point and one impurity setup. My extra C++/Python runs on uncovered inputs (doped and half-filled square lattice, doped Bethe, weiss_g0, insulating seed, initial_bath, scan off half filling; v_miss1.py) agree to better than 1e-9 in Sigma where compared, so I found no hidden discrepancy there.
 
 ## G. Raman and RIXS, zero-temperature MPS dynamics, t-J model
 

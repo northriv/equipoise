@@ -698,6 +698,22 @@ def _wn(T, n=64):
     import numpy as np
     return math.pi*T*(2*np.arange(n) + 1)
 
+
+@check("QM-16", "honeycomb layers with zero interlayer coupling: no 3D ordering temperature (no crossing, nan, warning or refusal ok)")
+def _():
+    import numpy as np, equipoise as eq
+    g = np.diag([3.68, 3.68, 2.44]); T = np.array([1.15, 1.30, 1.42]); J = .421; r = {}
+    for jp in (.05, 0.):
+        with warnings.catch_warnings(record=True) as wl:
+            warnings.simplefilter("always")
+            try:
+                q = [eq.run_sse_thermodynamics(eq.build_stacked_honeycomb_3d_graph(L, L, L, J_xy=J, J_perp_xy=jp*J, g_tensor=g).to_spec(), T,
+                                               field_tesla=(3.6, 0., 0.), g_tensor_override=g, n_therm=600, n_sweeps=2000, seed=500 + L) for L in (4, 6)]
+                c = eq.estimate_3d_sse_winding_crossing(q[0], 4., q[1], 6., channel="xy"); v = float(c["neel_temperature_K"])
+            except ValueError: v = float("nan")
+        r[jp] = None if _warned(wl) or v != v or not c["crossed"] else v
+    return r[0.] is None and r[.05] is not None, f"T_N = {r[0.]} K without coupling, {r[.05]} K with J_perp/J = 0.05"
+
 @check("AC-1", "Nevanlinna, exact one-pole data 1/(iw - e): the Lorentzian of width eta, for 20 values of e")
 def _():
     import numpy as np
