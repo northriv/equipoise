@@ -188,15 +188,16 @@ def coupling(rng: np.random.Generator, lo: float = 0.2, hi: float = 1.5) -> floa
 FIELDS = ("general", "z", "none")
 
 
-def random_field(rng: np.random.Generator, p: Dict[str, Any], tags: List[str], kind: str) -> None:
+def random_field(rng: np.random.Generator, p: Dict[str, Any], tags: List[str], kind: str, full: bool = False) -> None:
+    """`full`: g and mu_b always differ from their defaults (for families with few cases)."""
     if kind != "none":
         b = rng.uniform(-0.8, 0.8, 3)
         p["B_cubic"] = (0.0, 0.0, float(b[2])) if kind == "z" else tuple(float(v) for v in b)
         tags.append(f"field_{kind}")
-        if rng.random() < 0.6:
+        if rng.random() < 0.6 or full:
             p["g_ab"], p["g_c"] = float(rng.uniform(0.5, 2.5)), float(rng.uniform(0.5, 2.5))
             tags.append("g")
-        if rng.random() < 0.3:
+        if rng.random() < 0.3 or full:
             p["mu_b"] = float(rng.uniform(0.5, 1.5))
             tags.append("mu_b")
 
@@ -256,7 +257,7 @@ def draw_honeycomb(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any]
     if fam == "kitaev_honeycomb" and index % 6 < 3:
         p["kappa"] = coupling(rng, 0.05, 0.2)
         tags.append("kappa")
-    random_field(rng, p, tags, FIELDS[(index // 3) % 3])
+    random_field(rng, p, tags, FIELDS[(index // 3) % 3], full=True)
     random_vacancy(rng, 8, p, tags, index % 7 == 4)
     return p, tags
 
@@ -296,9 +297,11 @@ def draw_toric(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any], Li
     p: Dict[str, Any] = dict(family="toric_code_2d", l1=2, l2=2, bc_x="periodic", bc_y="periodic")
     p.update(Je=float(rng.uniform(0.3, 1.5)), Jm=float(rng.uniform(0.3, 1.5)), hx_toric=0.0, hz_toric=0.0)
     tags = []
-    if index % 2:
+    if index % 3:
         p.update(hx_toric=coupling(rng, 0.05, 0.4), hz_toric=coupling(rng, 0.05, 0.4))
         tags.append("field_toric")
+    if index % 3 == 2:
+        random_field(rng, p, tags, "general", full=True)
     return p, tags
 
 
@@ -352,7 +355,7 @@ GENERATORS = {
     "chain": (draw_chain, 10),
     "honeycomb": (draw_honeycomb, 9),
     "planar": (draw_planar, 9),
-    "toric": (draw_toric, 2),
+    "toric": (draw_toric, 3),
     "graph": (draw_graph, 6),
     "site_fields": (draw_site_fields, 3),
     "kappa_torus": (draw_kappa_torus, 2),
