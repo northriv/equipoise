@@ -3692,6 +3692,35 @@ def _():
     from equipoise.ruby_pair import RubyPairModel as M
     x = [n for n in ("excited_thermodynamics", "excited_zpl_transition_table", "to_electronic_manifolds") if not hasattr(M, n)]; t = open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "..", "CHANGELOG.md"), encoding="utf-8").read(); x = [n for n in x if n in t]; return not x, f"missing: {x}"
 
+@check("OP-31", "Kisliuk et al. 1969, H = J S1.S2 + j (S1.S2)^2, J = 83.6, j = -9.7 cm^-1: levels of the second-neighbour pair 0, 146.65, 381.75, 588.9 cm^-1 (E(3) - E(1) = 442.6 from the 7452 and 7214 A lines of Table III)")
+def _():
+    from equipoise.ruby_pair import RubyPairRegistry as R
+    g = R.get_model("2nn").ground_levels(); x = [sum(l["rel_energy_cm_inv"] for l in g if l["S_nearest"] == s)/(2*s+1) for s in range(4)]; x = [v-x[0] for v in x]; r = [0., 146.65, 381.75, 588.9]
+    return max(abs(a-b) for a, b in zip(x, r)) < 1.5, "levels S = 0..3: " + ", ".join(f"{v:.1f}" for v in x)
+
+@check("OP-32", "Kisliuk et al. 1969, Table I (observed levels, counted from the ground state): near each observed S* = 1 level of the third and fourth neighbours the model must have a level with S* = 1 within 5 cm^-1")
+def _():
+    from equipoise.ruby_pair import RubyPairRegistry as R
+    t = {"3nn": (14341.8, 14344.2, 14363.2, 14365.5, 14378.5, 14380.9, 14385.2, 14387.5), "4nn": (14298.7, 14299.4, 14379.9, 14477.5)}; o = []; w = 0.
+    for n, obs in t.items():
+        m = R.get_model(n); g = min(m.solve()["ground_evals_cm_inv"]); e = [l["energy_cm_inv"]-g for l in m.excited_levels() if l["S_nearest"] == 1]; d = [min(abs(x-y) for y in e) for x in obs]; w = max(w, *d); o.append(f"{n}: S* = 1 from {min(e):.1f} to {max(e):.1f}, observed {obs[0]} to {obs[-1]}, largest distance {max(d):.1f}")
+    return w < 5., "; ".join(o)
+
+@check("OP-33", "excited-pair Hamiltonian at B = 0 is invariant under time reversal (own operator: orbital states exchanged, spins reversed)")
+def _():
+    import numpy as np
+    from equipoise.ruby_pair import RubyPairRegistry as R
+    f = lambda S: np.fliplr(np.diag([(-1.)**k for k in range(int(2*S+1))])).T; U = np.kron(np.eye(2), np.kron(np.array([[0, 1], [1, 0]]), np.kron(f(.5), f(1.5)))); o = {}
+    for n in ("1nn", "2nn", "3nn", "4nn"):
+        h = R.get_model(n).excited_hamiltonian_cm_inv(); o[n] = float(abs(U@h.conj()@U.T-h).max())
+    return max(o.values()) < 1e-8, "largest violation in cm^-1: " + ", ".join(f"{k} {v:.2f}" for k, v in o.items())
+
+@check("OP-34", "Kisliuk et al. 1969, Table III: the second-neighbour emission at 4 K is at 7452 and 7214 A; the strongest line of the model must be one of them within 1 nm")
+def _():
+    from equipoise.ruby_pair import RubyPairRegistry as R
+    x = max(R.get_model("2nn").n_transitions(temperature_K=4.2), key=lambda l: l["emission_intensity"])["wavelength_nm"]
+    return min(abs(x-745.2), abs(x-721.4)) < 1., f"strongest line {x:.1f} nm (observed 745.2 and 721.4)"
+
 # ---------------------------------------------------------------- downfolding pipeline, declarative fits, distribution averages
 def _dfit(par, data, model, **k):
     from equipoise.fitting import run_declarative_fit as f
