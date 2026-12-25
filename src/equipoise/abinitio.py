@@ -7750,6 +7750,8 @@ def parse_qe_atomic_proj_wannier(
         if len(orbital_site_indices) == n_orb and all(0 <= int(s) < len(structure.sites) for s in orbital_site_indices):
             f_orb = np.array([structure.sites[int(s)].frac_coords for s in orbital_site_indices], dtype=np.float64)
 
+    f_orb_raw: np.ndarray | None = f_orb.copy() if f_orb is not None else None
+
     if f_orb is not None and unwrap_sites_to_home_cell and structure is not None:
         shifts = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)], dtype=np.float64)
         cell = structure.lattice_vectors_angstrom
@@ -7768,8 +7770,52 @@ def parse_qe_atomic_proj_wannier(
             if len(kp_nodes) == nspin_xml * nk:
                 kp_nodes = kp_nodes[(spin_channel - 1) * nk : spin_channel * nk]
 
+    def _validate_and_order_crystal_kgrid(
+        k_frac_in: np.ndarray,
+        hk_in: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Validate a uniform (nkx, nky, nkz) crystal k-grid modulo integers and reorder to kz-fastest."""
+        dims = np.array([nkx, nky, nkz], dtype=np.float64)
+        dims_i = np.array([nkx, nky, nkz], dtype=np.int64)
+        # Canonical shift in [0, 1/n_ax) so Gamma stays at (0, 0, 0) whenever present
+        k0_raw = k_frac_in[0]
+        s_shift = k0_raw * dims
+        s_shift = s_shift - np.floor(s_shift + 1.0e-9)
+        s_shift = np.where(np.abs(s_shift - 1.0) < 1.0e-9, 0.0, s_shift)
+        s_shift = np.where(np.abs(s_shift) < 1.0e-9, 0.0, s_shift)
+        k0_canon = s_shift / dims
+
+        u = (k_frac_in - k0_canon[None, :]) * dims[None, :]
+        u_int = np.rint(u)
+        max_dev = float(np.max(np.abs(u - u_int)))
+        if max_dev > 1.0e-3:
+            raise ValueError(
+                f"<K-POINT> entries in atomic_proj.xml do not form a uniform ({nkx},{nky},{nkz}) grid "
+                f"modulo reciprocal lattice vectors (max grid-index deviation {max_dev:.3e})."
+            )
+        idx_3d = u_int.astype(np.int64) % dims_i[None, :]
+        flat_idx = (idx_3d[:, 0] * nky + idx_3d[:, 1]) * nkz + idx_3d[:, 2]
+        if len(np.unique(flat_idx)) != nk:
+            raise ValueError(
+                f"<K-POINT> entries in atomic_proj.xml have duplicate or missing points on the "
+                f"({nkx},{nky},{nkz}) grid modulo reciprocal lattice vectors."
+            )
+        order = np.argsort(flat_idx)
+        ix_g, iy_g, iz_g = np.meshgrid(
+            np.arange(nkx, dtype=np.float64) / float(nkx),
+            np.arange(nky, dtype=np.float64) / float(nky),
+            np.arange(nkz, dtype=np.float64) / float(nkz),
+            indexing="ij",
+        )
+        k_ordered = np.stack(
+            [ix_g + k0_canon[0], iy_g + k0_canon[1], iz_g + k0_canon[2]],
+            axis=-1,
+        ).reshape(nk, 3)
+        return k_ordered, hk_in[order]
+
     if kpoints_crystal is not None:
-        k_cryst = np.asarray(kpoints_crystal, dtype=np.float64).reshape(nk, 3)
+        k_cryst_in = np.asarray(kpoints_crystal, dtype=np.float64).reshape(nk, 3)
+        k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_cryst_in, hk_all)
     elif len(kp_nodes) == nk:
         k_xml = np.zeros((nk, 3), dtype=np.float64)
         for ik, kn in enumerate(kp_nodes):
@@ -7777,80 +7823,69 @@ def parse_qe_atomic_proj_wannier(
             if len(vals_k) < 3:
                 raise ValueError(f"Malformed <K-POINT> entry at index {ik} in atomic_proj.xml.")
             k_xml[ik, :] = vals_k[:3]
-        kg = k_xml.reshape(nkx, nky, nkz, 3)
-        k0 = kg[0, 0, 0]
-        # Infer active reciprocal basis vectors directly from uniform grid spacing (invariant to 2pi/alat vs crystal)
-        active_axes: List[int] = []
-        b_rows: List[np.ndarray] = []
-        n_dims = (nkx, nky, nkz)
-        for ax, n_ax in enumerate(n_dims):
-            if n_ax > 1:
-                if ax == 0:
-                    step_v = kg[1, 0, 0] - k0
-                elif ax == 1:
-                    step_v = kg[0, 1, 0] - k0
-                else:
-                    step_v = kg[0, 0, 1] - k0
-                b_ax = float(n_ax) * step_v
-                if float(np.linalg.norm(b_ax)) <= 1.0e-12:
-                    raise ValueError(f"Degenerate <K-POINT> grid along axis {ax} in atomic_proj.xml.")
-                active_axes.append(ax)
-                b_rows.append(b_ax)
-        # Validate uniform tensor-product grid consistency
-        ix_g, iy_g, iz_g = np.meshgrid(
-            np.arange(nkx, dtype=np.float64) / float(nkx),
-            np.arange(nky, dtype=np.float64) / float(nky),
-            np.arange(nkz, dtype=np.float64) / float(nkz),
-            indexing="ij",
-        )
-        pred = np.broadcast_to(k0[None, None, None, :], (nkx, nky, nkz, 3)).copy()
-        for ax, b_ax in zip(active_axes, b_rows):
-            frac_ax = (ix_g, iy_g, iz_g)[ax]
-            pred = pred + frac_ax[:, :, :, None] * b_ax[None, None, None, :]
-        max_k_dev = float(np.max(np.abs(kg - pred)))
-        scale_k = max(1.0, float(np.max(np.abs(kg))))
-        if max_k_dev > 1.0e-4 * scale_k:
-            raise ValueError(
-                f"<K-POINT> entries in atomic_proj.xml do not form a uniform ({nkx},{nky},{nkz}) grid "
-                f"(max deviation {max_k_dev:.3e})."
-            )
-        k0_frac = np.zeros(3, dtype=np.float64)
         if structure is not None:
             cell_k = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
             b_struct = np.linalg.inv(cell_k).T * float(np.linalg.norm(cell_k[0]))
-            k0_from_struct = k0 @ np.linalg.inv(b_struct)
-            # Check whether XML k-points match 2pi/alat convention via active_axes
+            k_frac_from_struct = k_xml @ np.linalg.inv(b_struct)
+            try:
+                k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_frac_from_struct, hk_all)
+            except ValueError as exc_cart:
+                try:
+                    k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_xml, hk_all)
+                except ValueError:
+                    raise exc_cart from None
+        else:
+            kg = k_xml.reshape(nkx, nky, nkz, 3)
+            k0 = kg[0, 0, 0]
+            # Infer active reciprocal basis vectors directly from uniform grid spacing (invariant to 2pi/alat vs crystal)
+            active_axes: List[int] = []
+            b_rows: List[np.ndarray] = []
+            n_dims = (nkx, nky, nkz)
+            for ax, n_ax in enumerate(n_dims):
+                if n_ax > 1:
+                    if ax == 0:
+                        step_v = kg[1, 0, 0] - k0
+                    elif ax == 1:
+                        step_v = kg[0, 1, 0] - k0
+                    else:
+                        step_v = kg[0, 0, 1] - k0
+                    b_ax = float(n_ax) * step_v
+                    if float(np.linalg.norm(b_ax)) <= 1.0e-12:
+                        raise ValueError(f"Degenerate <K-POINT> grid along axis {ax} in atomic_proj.xml.")
+                    active_axes.append(ax)
+                    b_rows.append(b_ax)
+            # Validate uniform tensor-product grid consistency (allowing reciprocal-vector wrapping)
+            ix_g, iy_g, iz_g = np.meshgrid(
+                np.arange(nkx, dtype=np.float64) / float(nkx),
+                np.arange(nky, dtype=np.float64) / float(nky),
+                np.arange(nkz, dtype=np.float64) / float(nkz),
+                indexing="ij",
+            )
+            scale_k = max(1.0, float(np.max(np.abs(kg))))
             if active_axes:
                 b_act_mat = np.vstack(b_rows)  # (n_act, 3)
+                dk_all = (k_xml - k0[None, :]).T  # (3, nk)
+                c_proj, _, _, _ = np.linalg.lstsq(b_act_mat.T, dk_all, rcond=None)  # (n_act, nk)
+                c_wrapped = c_proj - np.rint(c_proj)
+                # Reconstruct residual orthogonal to active reciprocal axes
+                dk_orth = dk_all - b_act_mat.T @ c_proj
+                max_orth = float(np.max(np.abs(dk_orth)))
+                k_frac_inf = np.zeros((nk, 3), dtype=np.float64)
                 k0_proj, _, _, _ = np.linalg.lstsq(b_act_mat.T, k0, rcond=None)
                 res_k0 = k0 - (k0_proj @ b_act_mat)
-                for idx_a, ax in enumerate(active_axes):
-                    k0_frac[ax] = float(k0_proj[idx_a])
-                if float(np.linalg.norm(res_k0)) > 1.0e-6 * scale_k:
-                    for ax in range(3):
-                        if ax not in active_axes:
-                            k0_frac[ax] = float(k0_from_struct[ax])
-            else:
-                k0_frac = k0_from_struct
-        else:
-            if active_axes:
-                b_act_mat = np.vstack(b_rows)
-                k0_proj, _, _, _ = np.linalg.lstsq(b_act_mat.T, k0, rcond=None)
-                res_k0 = k0 - (k0_proj @ b_act_mat)
-                if float(np.linalg.norm(res_k0)) > 1.0e-6 * scale_k:
+                if float(np.linalg.norm(res_k0)) > 1.0e-6 * scale_k or max_orth > 1.0e-4 * scale_k:
                     raise ValueError(
-                        "<K-POINT> origin has nonzero shift along a 1-point axis; pass `structure` or `kpoints_crystal`."
+                        "<K-POINT> entries in atomic_proj.xml do not form a uniform grid or have nonzero shift along a 1-point axis; pass `structure` or `kpoints_crystal`."
                     )
                 for idx_a, ax in enumerate(active_axes):
-                    k0_frac[ax] = float(k0_proj[idx_a])
-            elif float(np.linalg.norm(k0)) > 1.0e-6:
-                raise ValueError(
-                    "<K-POINT> is shifted away from Gamma on a 1x1x1 grid without `structure` or `kpoints_crystal`."
-                )
-        k_cryst = np.stack(
-            [ix_g + k0_frac[0], iy_g + k0_frac[1], iz_g + k0_frac[2]],
-            axis=-1,
-        ).reshape(nk, 3)
+                    k_frac_inf[:, ax] = k0_proj[idx_a] + c_wrapped[idx_a]
+                k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_frac_inf, hk_all)
+            else:
+                if float(np.linalg.norm(k0)) > 1.0e-6:
+                    raise ValueError(
+                        "<K-POINT> is shifted away from Gamma on a 1x1x1 grid without `structure` or `kpoints_crystal`."
+                    )
+                k_cryst = np.zeros((1, 3), dtype=np.float64)
     else:
         k_cryst = np.array(
             [(ix / nkx, iy / nky, iz / nkz) for ix in range(nkx) for iy in range(nky) for iz in range(nkz)],
@@ -7930,7 +7965,8 @@ def parse_qe_atomic_proj_wannier(
                 warnings.warn(
                     "project_2d_method='kz0_slice' on a cell whose c-axis vector a3 is not orthogonal to a1 and a2 "
                     "projects onto crystal k3=0 rather than Cartesian kz=0; "
-                    "use project_2d_method='kz_average' for physical kz averaging.",
+                    "use project_2d_method='kz_average' only when a1 and a2 lie in the physical plane and in-plane "
+                    "hoppings have R_z=0 (otherwise transform to a conventional cell with a3 orthogonal to a1 and a2).",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -7939,6 +7975,24 @@ def parse_qe_atomic_proj_wannier(
         hr_grid = hr_2d[:, :, None] * unit_scale
     else:
         hr_grid = (np.fft.fftn(hk_grid, axes=(0, 1, 2)) / float(nk)) * unit_scale
+        if project_2d_kz_average and structure is not None:
+            cell_chk = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+            n0 = float(np.linalg.norm(cell_chk[0]))
+            n1 = float(np.linalg.norm(cell_chk[1]))
+            n2 = float(np.linalg.norm(cell_chk[2]))
+            if (
+                abs(float(np.dot(cell_chk[2], cell_chk[0]))) > 1.0e-6 * n2 * n0
+                or abs(float(np.dot(cell_chk[2], cell_chk[1]))) > 1.0e-6 * n2 * n1
+            ):
+                import warnings
+
+                warnings.warn(
+                    "project_2d_method='kz_average' on a non-orthogonal cell (a3 not orthogonal to a1 and a2) "
+                    "drops all R_z != 0 hoppings, which may discard in-plane neighbors in body-centered or "
+                    "rhombohedral primitive cells.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     # Pair-aware minimum-distance Wigner-Seitz replica selection with equal tie-splitting (ndegen = 1)
     cell_ws = (
@@ -7946,9 +8000,10 @@ def parse_qe_atomic_proj_wannier(
         if structure is not None
         else np.eye(3, dtype=np.float64)
     )
+    min_lat_len = float(np.min(np.linalg.norm(cell_ws, axis=1)))
     tau_ws = (
-        f_orb.copy()
-        if (f_orb is not None and sgn_chosen == 0.0)
+        f_orb_raw.copy()
+        if (f_orb_raw is not None and sgn_chosen == 0.0)
         else np.zeros((n_orb, 3), dtype=np.float64)
     )
     sx_rng = range(-2, 3)
@@ -7979,7 +8034,8 @@ def parse_qe_atomic_proj_wannier(
                         disp_cart = (r_cands.astype(np.float64) + df_nm[None, :]) @ cell_ws
                         dists = np.linalg.norm(disp_cart, axis=1)
                         d_min = float(np.min(dists))
-                        ties = np.where(np.abs(dists - d_min) <= 1.0e-7 * max(1.0, d_min))[0]
+                        ws_tol = 2.0e-4 * max(min_lat_len, d_min)
+                        ties = np.where(np.abs(dists - d_min) <= ws_tol)[0]
                         inv_t = 1.0 / float(len(ties))
                         for t_i in ties:
                             rv = (int(r_cands[t_i, 0]), int(r_cands[t_i, 1]), int(r_cands[t_i, 2]))

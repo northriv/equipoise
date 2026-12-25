@@ -1165,8 +1165,21 @@ class IngestedDefectPackage:
             if "cart_coords_angstrom" in r:
                 excl_coords.append(tuple(float(x) for x in r["cart_coords_angstrom"]))
 
-        host_low = str(self.candidate.host_name).strip().lower()
-        is_dense_spin_host = host_low in ("hbn", "bn", "aln", "gan", "inp", "gaas")
+        # Classify dense vs dilute nuclear-spin baths from actual physical nuclear-spin density
+        # [magnetic spins / A^3] of the host crystal rather than a hardcoded host name whitelist.
+        from .substitutional_lattice import _ISOTOPES_BY_ELEMENT
+
+        uc = self.candidate.host_unit_cell
+        vol_A3 = abs(float(np.linalg.det(np.asarray(uc.lattice_vectors_angstrom, dtype=np.float64))))
+        n_mag_cell = 0.0
+        for site in uc.sites:
+            n_mag_cell += sum(
+                max(0.0, float(iso.natural_abundance))
+                for iso in _ISOTOPES_BY_ELEMENT.get(site.element, [])
+                if iso.spin > 0.0
+            )
+        rho_spin_A3 = (n_mag_cell / vol_A3) if vol_A3 > 1.0e-12 else 0.0
+        is_dense_spin_host = rho_spin_A3 >= 0.02
         r_bath = float(bath_radius_A) if bath_radius_A is not None else (11.5 if is_dense_spin_host else 35.0)
         r_pair = float(pair_cutoff_A) if pair_cutoff_A is not None else (4.5 if is_dense_spin_host else 7.0)
         m_pairs = 50000 if is_dense_spin_host else 6000

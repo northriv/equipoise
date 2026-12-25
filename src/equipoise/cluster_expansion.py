@@ -237,38 +237,42 @@ def _discover_decorated_space_group(
     n_sites = len(primitive_cell.sites)
     fracs = np.array([s.frac_coords for s in primitive_cell.sites], dtype=np.float64)
 
-    # Enumerate integer row candidates m in Z^3 with ||m @ lat|| == ||a_i||
-    row_cands: List[np.ndarray] = []
-    for i in range(3):
-        target_len = math.sqrt(float(metric[i, i]))
-        n1, n2, n3 = _lattice_search_bounds(lat, target_len + 10.0 * symprec_angstrom)
-        grid = np.mgrid[-n1 : n1 + 1, -n2 : n2 + 1, -n3 : n3 + 1].reshape(3, -1).T
-        carts = grid @ lat
-        norms2 = np.einsum("ij,ij->i", carts, carts)
-        tol2 = 2.0 * target_len * symprec_angstrom + symprec_angstrom * symprec_angstrom + 1.0e-7
-        mask = np.abs(norms2 - metric[i, i]) <= max(tol2, 1.0e-5 * metric[i, i])
-        row_cands.append(grid[mask].astype(np.int64))
+    def _find_point_matrices(tol_ang: float) -> List[np.ndarray]:
+        row_cands_loc: List[np.ndarray] = []
+        max_lat_len = float(np.max(np.linalg.norm(lat, axis=1)))
+        for i in range(3):
+            target_len = math.sqrt(float(metric[i, i]))
+            n1, n2, n3 = _lattice_search_bounds(lat, target_len + 10.0 * tol_ang)
+            grid = np.mgrid[-n1 : n1 + 1, -n2 : n2 + 1, -n3 : n3 + 1].reshape(3, -1).T
+            carts = grid @ lat
+            norms2 = np.einsum("ij,ij->i", carts, carts)
+            tol2 = 2.0 * target_len * tol_ang + tol_ang * tol_ang + 1.0e-7
+            mask = np.abs(norms2 - metric[i, i]) <= max(tol2, 1.0e-5 * metric[i, i])
+            row_cands_loc.append(grid[mask].astype(np.int64))
 
-    point_mats: List[np.ndarray] = []
-    metric_tol = max(1.0e-4, 4.0 * symprec_angstrom * float(np.max(np.linalg.norm(lat, axis=1))))
-    for r0 in row_cands[0]:
-        g0 = r0 @ metric
-        for r1 in row_cands[1]:
-            if abs(float(np.dot(g0, r1)) - float(metric[0, 1])) > metric_tol:
-                continue
-            g1 = r1 @ metric
-            for r2 in row_cands[2]:
-                if (
-                    abs(float(np.dot(g0, r2)) - float(metric[0, 2])) > metric_tol
-                    or abs(float(np.dot(g1, r2)) - float(metric[1, 2])) > metric_tol
-                ):
+        pmats: List[np.ndarray] = []
+        m_tol = max(1.0e-4, 4.0 * tol_ang * max_lat_len)
+        for r0 in row_cands_loc[0]:
+            g0 = r0 @ metric
+            for r1 in row_cands_loc[1]:
+                if abs(float(np.dot(g0, r1)) - float(metric[0, 1])) > m_tol:
                     continue
-                m = np.vstack((r0, r1, r2))
-                det = int(round(float(np.linalg.det(m))))
-                if abs(det) != 1:
-                    continue
-                if float(np.max(np.abs(m @ metric @ m.T - metric))) <= metric_tol:
-                    point_mats.append(m)
+                g1 = r1 @ metric
+                for r2 in row_cands_loc[2]:
+                    if (
+                        abs(float(np.dot(g0, r2)) - float(metric[0, 2])) > m_tol
+                        or abs(float(np.dot(g1, r2)) - float(metric[1, 2])) > m_tol
+                    ):
+                        continue
+                    m = np.vstack((r0, r1, r2))
+                    det = int(round(float(np.linalg.det(m))))
+                    if abs(det) != 1:
+                        continue
+                    if float(np.max(np.abs(m @ metric @ m.T - metric))) <= m_tol:
+                        pmats.append(m)
+        return pmats
+
+    point_mats = _find_point_matrices(float(symprec_angstrom))
 
     # Pick anchor site u0 from the smallest token equivalence class for minimal translation tests
     token_groups: Dict[Any, List[int]] = {}
@@ -340,9 +344,10 @@ def _discover_decorated_space_group(
         used_tol: Optional[float] = None
         for fac in (2.5, 5.0, 10.0, 0.25, 0.1):
             tol_try = float(symprec_angstrom) * fac
+            point_mats_try = _find_point_matrices(tol_try)
             cand_ops: List[SpaceGroupOperation] = []
             cand_seen: set[Tuple[Tuple[int, ...], Tuple[int, ...]]] = set()
-            for m in point_mats:
+            for m in point_mats_try:
                 rot_fracs = fracs @ m
                 for v0 in u0_partners:
                     t = _wrap_frac_01(fracs[v0] - rot_fracs[u0])
@@ -1674,10 +1679,15 @@ def _solve_ridge_with_analytic_loocv(
     alpha: float,
     *,
     penalty_matrix: Optional[np.ndarray] = None,
+    eval_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, float]:
     """
     Weighted Ridge `min_w ||W^{1/2}(X w - y)||_2^2 + alpha * w^T P_reg w` (`P_reg = Gamma^T Gamma`)
     and exact analytic Hat-matrix LOOCV RMSE [eV/prim].
+
+    When `eval_mask` is provided (boolean mask of non-singleton samples), Hat-matrix LOOCV is
+    evaluated strictly on `eval_mask` and returns `nan` if any point in `eval_mask` has
+    `1 - H_ii <= 1e-5` (preventing `alpha -> 0` from winning by dropping singular points).
     """
     sw = np.sqrt(np.maximum(1.0e-12, sample_weights))
     xw = x_mat * sw[:, None]
@@ -1695,6 +1705,14 @@ def _solve_ridge_with_analytic_loocv(
 
     # Hat diagonal H_ii = xw_i^T A^+ xw_i
     h_diag = np.einsum("ij,jk,ik->i", xw, pinv_a, xw)
+    if eval_mask is not None:
+        h_eval = h_diag[eval_mask]
+        if h_eval.size == 0 or np.any(1.0 - h_eval <= 1.0e-5):
+            return w, float("nan")
+        raw_res = (y_vec - x_mat @ w)[eval_mask]
+        loo_errs = raw_res / (1.0 - h_eval)
+        loocv_rmse = math.sqrt(float(np.average(loo_errs * loo_errs, weights=sample_weights[eval_mask])))
+        return w, loocv_rmse
     if np.any(1.0 - h_diag <= 1.0e-5):
         return w, float("nan")
     raw_res = y_vec - x_mat @ w
@@ -1899,13 +1917,31 @@ def fit_cluster_expansion(
     elif m_low == "ridge":
         if alpha == "auto":
             grid_alphas = np.logspace(-8, 1, 28)
+            # Identify structurally unpenalized singleton points (h_ii == 1 even at max alpha)
+            # so every candidate alpha is compared on the exact same non-singleton evaluation mask.
+            sw_tr = np.sqrt(np.maximum(1.0e-12, w_tr))
+            xw_tr = x_tr * sw_tr[:, None]
+            reg_hi = float(grid_alphas[-1]) * (
+                penalty_matrix if penalty_matrix is not None else np.diag(penalty * penalty)
+            )
+            pinv_hi = np.linalg.pinv(xw_tr.T @ xw_tr + reg_hi, rcond=1.0e-13)
+            h_hi = np.einsum("ij,jk,ik->i", xw_tr, pinv_hi, xw_tr)
+            non_singleton_mask = (1.0 - h_hi) > 1.0e-5
+            use_mask = non_singleton_mask if int(np.sum(non_singleton_mask)) >= 2 else None
+
             best_loo = math.inf
             chosen_alpha = 1.0e-4
             w_fit = np.zeros(n_orb, dtype=np.float64)
             found_valid_loo = False
             for cand_a in grid_alphas:
                 w_cand, loo_cand = _solve_ridge_with_analytic_loocv(
-                    x_tr, y_tr, w_tr, penalty, float(cand_a), penalty_matrix=penalty_matrix
+                    x_tr,
+                    y_tr,
+                    w_tr,
+                    penalty,
+                    float(cand_a),
+                    penalty_matrix=penalty_matrix,
+                    eval_mask=use_mask,
                 )
                 if math.isfinite(loo_cand) and loo_cand < best_loo:
                     best_loo = loo_cand
@@ -1917,6 +1953,12 @@ def fit_cluster_expansion(
                 w_fit, best_loo = _solve_ridge_with_analytic_loocv(
                     x_tr, y_tr, w_tr, penalty, chosen_alpha, penalty_matrix=penalty_matrix
                 )
+            else:
+                # Recompute full-set analytic LOOCV for reporting (falls through to explicit LOO if singular)
+                _, loocv_full = _solve_ridge_with_analytic_loocv(
+                    x_tr, y_tr, w_tr, penalty, chosen_alpha, penalty_matrix=penalty_matrix
+                )
+                best_loo = loocv_full
             loocv_eV = best_loo
         else:
             chosen_alpha = float(alpha)
@@ -2750,6 +2792,125 @@ def _canonical_swap_channels(
     return channels
 
 
+def _canonical_cyclic3_channels(
+    mapping: SupercellMapping,
+    occ: np.ndarray,
+    *,
+    allow_inter_sublattice_swaps: bool = True,
+) -> Tuple[List[Tuple[str, str, str]], bool]:
+    """
+    Detects multi-sublattice species cycles that pairwise swaps alone cannot sample ergodically,
+    and returns symmetric 3-site cyclic swap channels `(ea, eb, ec)` (proposing `ea->eb`, `eb->ec`,
+    `ec->ea` simultaneously on three sites) plus a flag indicating whether an unresolved cycle of
+    length >= 4 still breaks ergodicity.
+    """
+    if not allow_inter_sublattice_swaps:
+        return [], False
+    cs = mapping.cluster_space
+    sl_names = cs.sublattice_names
+    if len(sl_names) < 3:
+        return [], False
+
+    act = [int(i) for i in mapping.active_sc_indices]
+    present_elems: set[str] = set()
+    compat_sites: Dict[str, set[int]] = {}
+    sl_sets: Dict[str, set[str]] = {}
+    for i in act:
+        spec = cs.site_specs[int(mapping.sc_to_prim_site[i])]
+        present_elems.add(spec.allowed_species[int(occ[i])])
+        sl_sets.setdefault(spec.sublattice_label, set(spec.allowed_species))
+        for el in spec.allowed_species:
+            compat_sites.setdefault(el, set()).add(i)
+
+    # Check whether pairwise inter-sublattice swaps (|S_u & S_v| >= 2) have fewer connections than
+    # single-species overlaps (|S_u & S_v| >= 1) in a cyclic sublattice graph.
+    sl_list = sorted(sl_sets.keys())
+    n_sl = len(sl_list)
+    adj1 = {u: set() for u in range(n_sl)}
+    adj2 = {u: set() for u in range(n_sl)}
+    for u in range(n_sl):
+        for v in range(u + 1, n_sl):
+            ov = len(sl_sets[sl_list[u]] & sl_sets[sl_list[v]])
+            if ov >= 1:
+                adj1[u].add(v)
+                adj1[v].add(u)
+            if ov >= 2:
+                adj2[u].add(v)
+                adj2[v].add(u)
+
+    def _comp_id(adj: Dict[int, set[int]]) -> List[int]:
+        cid = [-1] * n_sl
+        cur = 0
+        for u in range(n_sl):
+            if cid[u] >= 0:
+                continue
+            stack = [u]
+            cid[u] = cur
+            while stack:
+                x = stack.pop()
+                for y in adj[x]:
+                    if cid[y] < 0:
+                        cid[y] = cur
+                        stack.append(y)
+            cur += 1
+        return cid
+
+    c1 = _comp_id(adj1)
+    c2 = _comp_id(adj2)
+    if len(set(c2)) <= len(set(c1)):
+        return [], False
+
+    # Enumerate directed 3-cycles (ea, eb, ec) in both orientations so detailed balance holds exactly.
+    sorted_present = sorted(present_elems)
+    cyc3: List[Tuple[str, str, str]] = []
+    n_el = len(sorted_present)
+    for i_a in range(n_el):
+        ea = sorted_present[i_a]
+        sa = compat_sites.get(ea, set())
+        for i_b in range(i_a + 1, n_el):
+            eb = sorted_present[i_b]
+            sb = compat_sites.get(eb, set())
+            sab = sa & sb
+            if not sab:
+                continue
+            for i_c in range(i_b + 1, n_el):
+                ec = sorted_present[i_c]
+                sc = compat_sites.get(ec, set())
+                sbc = sb & sc
+                sca = sc & sa
+                if sbc and sca:
+                    # Both orientations of the 3-cycle (ea->eb->ec->ea and ea->ec->eb->ea)
+                    cyc3.append((ea, eb, ec))
+                    cyc3.append((ea, ec, eb))
+
+    # Check if 2-swaps + 3-cycles connect all sublattices that lie in a cycle of G_1
+    adj23 = {u: set(adj2[u]) for u in range(n_sl)}
+    for ea, eb, ec in cyc3:
+        involved = [
+            u
+            for u in range(n_sl)
+            if ({ea, eb} <= sl_sets[sl_list[u]])
+            or ({eb, ec} <= sl_sets[sl_list[u]])
+            or ({ec, ea} <= sl_sets[sl_list[u]])
+        ]
+        for u in involved:
+            for v in involved:
+                if u != v:
+                    adj23[u].add(v)
+    c23 = _comp_id(adj23)
+    # Only flag unresolved non-ergodicity if G_1 has a cycle bridging distinct adj23 components
+    unresolved = False
+    if len(set(c23)) > len(set(c1)):
+        # Check if any component of G_1 has a cycle (edges >= vertices)
+        for comp_val in set(c1):
+            nodes = [u for u in range(n_sl) if c1[u] == comp_val]
+            edges = sum(len(adj1[u]) for u in nodes) // 2
+            if edges >= len(nodes) and len({c23[u] for u in nodes}) > 1:
+                unresolved = True
+                break
+    return cyc3, unresolved
+
+
 def _logaddexp(a: float, b: float) -> float:
     if a == -math.inf:
         return b
@@ -3104,12 +3265,18 @@ def compute_configurational_free_energy_ti(
             lo_b = db * min(ua, ub)
             hi_b = db * max(ua, ub)
             di = min(max(di_herm, lo_b), hi_b)
-            if step == 1 and not warned_ti and abs(di_herm - di_trap) > 0.02:
+            if not warned_ti and (abs(di_herm - di_trap) > 0.02 or abs(di_herm - di) > 5.0e-3):
                 import warnings as _warnings
 
+                t_lo_step = mc_result.points[order_desc[step - 1]].temperature_K
+                t_hi_label = (
+                    "inf"
+                    if step == 1
+                    else f"{mc_result.points[order_desc[step - 2]].temperature_K:.1f} K"
+                )
                 _warnings.warn(
-                    f"High-temperature thermodynamic integration step [0, beta_max={betas[1]:.3f}] has large "
-                    f"quadrature discrepancy ({abs(di_herm - di_trap):.3f} kB/prim); add higher temperatures to temperatures_K.",
+                    f"Thermodynamic integration step [{t_hi_label} -> {t_lo_step:.1f} K] has large "
+                    f"quadrature discrepancy ({abs(di_herm - di_trap):.3f} kB/prim); refine temperatures_K.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -3145,6 +3312,7 @@ def _run_configurational_mc_cpp_backend(
     ens: str,
     allow_inter_sublattice_swaps: bool,
     channels: Sequence[Tuple[str, str, Optional[str]]],
+    cyclic3_channels: Sequence[Tuple[str, str, str]] = (),
     sl_names: Tuple[str, ...],
     sl_sites: Mapping[str, np.ndarray],
     sl_species: Mapping[str, Tuple[str, ...]],
@@ -3459,7 +3627,25 @@ def run_configurational_mc(
         sl: specs[int(site_u[int(sl_sites[sl][0])])].allowed_species for sl in sl_names
     }
 
-    if use_cpp:
+    cyclic3_channels: List[Tuple[str, str, str]] = []
+    if ens == "canonical":
+        cyclic3_channels, unresolved_cycle = _canonical_cyclic3_channels(
+            mp,
+            occ0,
+            allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+        )
+        if unresolved_cycle:
+            import warnings as _warnings
+
+            _warnings.warn(
+                "Canonical multi-sublattice species graph contains a cycle of length >= 4 that "
+                "pairwise and 3-site cyclic swaps cannot sample ergodically; consider semi_grand_canonical "
+                "ensemble or fixed per-sublattice compositions.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    if use_cpp and not cyclic3_channels:
         cpp_res = _run_configurational_mc_cpp_backend(
             ham,
             occ0,
@@ -3507,6 +3693,7 @@ def run_configurational_mc(
             ens=ens,
             allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
             channels=channels,
+            cyclic3_channels=cyclic3_channels,
             sl_names=sl_names,
             sl_sites=sl_sites,
             sl_species=sl_species,
@@ -3534,6 +3721,7 @@ def _run_configurational_mc_python_body(
     ens: str,
     allow_inter_sublattice_swaps: bool,
     channels: Sequence[Tuple[str, str, Optional[str]]],
+    cyclic3_channels: Sequence[Tuple[str, str, str]] = (),
     sl_names: Tuple[str, ...],
     sl_sites: Mapping[str, np.ndarray],
     sl_species: Mapping[str, Tuple[str, ...]],
@@ -3601,36 +3789,80 @@ def _run_configurational_mc_python_body(
             occ_r = replicas[r]
             beta_r = float(betas[r])
             if ens == "canonical":
-                if not channels:
+                n_ch = len(channels)
+                n_c3 = len(cyclic3_channels)
+                n_tot_ch = n_ch + n_c3
+                if n_tot_ch == 0:
                     continue
                 bkt_r = buckets[r]
-                n_ch = len(channels)
                 for _ in range(steps_per_sweep):
                     if recording:
                         tot_moves[r] += 1
-                    ea, eb, sl_flt = channels[int(rng.integers(0, n_ch))]
-                    list_a = bkt_r[(ea, sl_flt)]
-                    list_b = bkt_r[(eb, sl_flt)]
-                    pos_a = int(rng.integers(0, len(list_a)))
-                    pos_b = int(rng.integers(0, len(list_b)))
-                    si = list_a[pos_a]
-                    sj = list_b[pos_b]
-                    code_b_on_i = site_elem_to_code[si].get(eb, -1)
-                    code_a_on_j = site_elem_to_code[sj].get(ea, -1)
-                    if code_b_on_i < 0 or code_a_on_j < 0:
-                        continue
-                    de = ham.delta_energy_swap_eV(occ_r, si, code_b_on_i, sj, code_a_on_j)
-                    if de <= 0.0 or float(rng.random()) < math.exp(-min(700.0, beta_r * de)):
+                    pick_ch = int(rng.integers(0, n_tot_ch))
+                    if pick_ch < n_ch:
+                        ea, eb, sl_flt = channels[pick_ch]
+                        list_a = bkt_r[(ea, sl_flt)]
+                        list_b = bkt_r[(eb, sl_flt)]
+                        pos_a = int(rng.integers(0, len(list_a)))
+                        pos_b = int(rng.integers(0, len(list_b)))
+                        si = list_a[pos_a]
+                        sj = list_b[pos_b]
+                        code_b_on_i = site_elem_to_code[si].get(eb, -1)
+                        code_a_on_j = site_elem_to_code[sj].get(ea, -1)
+                        if code_b_on_i < 0 or code_a_on_j < 0:
+                            continue
+                        de = ham.delta_energy_swap_eV(occ_r, si, code_b_on_i, sj, code_a_on_j)
+                        if de <= 0.0 or float(rng.random()) < math.exp(-min(700.0, beta_r * de)):
+                            occ_r[si] = code_b_on_i
+                            occ_r[sj] = code_a_on_j
+                            energies[r] += de
+                            list_a[pos_a] = sj
+                            list_b[pos_b] = si
+                            if recording:
+                                acc_moves[r] += 1
+                            if energies[r] < best_e:
+                                best_e = float(energies[r])
+                                best_occ = occ_r.copy()
+                    else:
+                        ea, eb, ec = cyclic3_channels[pick_ch - n_ch]
+                        list_a = bkt_r[(ea, None)]
+                        list_b = bkt_r[(eb, None)]
+                        list_c = bkt_r[(ec, None)]
+                        pos_a = int(rng.integers(0, len(list_a)))
+                        pos_b = int(rng.integers(0, len(list_b)))
+                        pos_c = int(rng.integers(0, len(list_c)))
+                        si = list_a[pos_a]
+                        sj = list_b[pos_b]
+                        sk = list_c[pos_c]
+                        code_b_on_i = site_elem_to_code[si].get(eb, -1)
+                        code_c_on_j = site_elem_to_code[sj].get(ec, -1)
+                        code_a_on_k = site_elem_to_code[sk].get(ea, -1)
+                        if code_b_on_i < 0 or code_c_on_j < 0 or code_a_on_k < 0:
+                            continue
+                        old_i = int(occ_r[si])
+                        old_j = int(occ_r[sj])
+                        old_k = int(occ_r[sk])
+                        de1 = ham.delta_energy_single_flip_eV(occ_r, si, code_b_on_i)
                         occ_r[si] = code_b_on_i
-                        occ_r[sj] = code_a_on_j
-                        energies[r] += de
-                        list_a[pos_a] = sj
-                        list_b[pos_b] = si
-                        if recording:
-                            acc_moves[r] += 1
-                        if energies[r] < best_e:
-                            best_e = float(energies[r])
-                            best_occ = occ_r.copy()
+                        de2 = ham.delta_energy_single_flip_eV(occ_r, sj, code_c_on_j)
+                        occ_r[sj] = code_c_on_j
+                        de3 = ham.delta_energy_single_flip_eV(occ_r, sk, code_a_on_k)
+                        occ_r[sk] = code_a_on_k
+                        de = de1 + de2 + de3
+                        if de <= 0.0 or float(rng.random()) < math.exp(-min(700.0, beta_r * de)):
+                            energies[r] += de
+                            list_a[pos_a] = sk
+                            list_b[pos_b] = si
+                            list_c[pos_c] = sj
+                            if recording:
+                                acc_moves[r] += 1
+                            if energies[r] < best_e:
+                                best_e = float(energies[r])
+                                best_occ = occ_r.copy()
+                        else:
+                            occ_r[si] = old_i
+                            occ_r[sj] = old_j
+                            occ_r[sk] = old_k
             else:
                 for _ in range(steps_per_sweep):
                     if recording:
@@ -4132,7 +4364,8 @@ def _extract_isolated_defect_energies_from_ce(
     *,
     host_species: Optional[str | Mapping[str, str]] = None,
     defect_species: Optional[str | Mapping[str, str]] = None,
-) -> Tuple[Dict[str, float], Dict[str, float]]:
+    return_per_site: bool = False,
+) -> Any:
     """
     Invert the binary Sanchez ECI representation to recover exact isolated single-defect
     formation energies `E_f^{(L)}` and site multiplicities `M_L` per primitive cell.
@@ -4198,9 +4431,14 @@ def _extract_isolated_defect_energies_from_ce(
                 ef_by_site[u_r] += j_nu * delta_s[l_r] * prod_other
 
     ef: Dict[str, float] = {}
+    ef_per_sl_sites: Dict[str, Tuple[float, ...]] = {}
     for sl in sl_names:
         sl_u = [u for u, sp in enumerate(specs) if sp.is_active and sp.sublattice_label == sl]
-        ef[sl] = float(np.mean([ef_by_site[u] for u in sl_u]))
+        vals_u = tuple(float(ef_by_site[u]) for u in sl_u)
+        ef_per_sl_sites[sl] = vals_u
+        ef[sl] = float(np.mean(vals_u))
+    if return_per_site:
+        return ef, mults, ef_per_sl_sites
     return ef, mults
 
 
@@ -4243,11 +4481,13 @@ def evaluate_dilute_defect_equilibrium(
     if any(not math.isfinite(m) for m in mu_seq):
         raise ValueError("defect_chemical_potential_eV must contain only finite values.")
 
+    ef_per_sl_sites: Dict[str, Tuple[float, ...]]
     if isinstance(model_or_energies, ClusterExpansionModel):
-        ef_map, inferred_mults = _extract_isolated_defect_energies_from_ce(
+        ef_map, inferred_mults, ef_per_sl_sites = _extract_isolated_defect_energies_from_ce(
             model_or_energies,
             host_species=host_species,
             defect_species=defect_species,
+            return_per_site=True,
         )
         sl_names = tuple(model_or_energies.cluster_space.sublattice_names)
         if sublattice_multiplicities is not None:
@@ -4263,9 +4503,10 @@ def evaluate_dilute_defect_equilibrium(
             mults = {sl: float(sublattice_multiplicities[sl]) for sl in sl_names}
         else:
             mults = {sl: 1.0 for sl in sl_names}
+        ef_per_sl_sites = {sl: (ef_map[sl],) for sl in sl_names}
 
     for sl in sl_names:
-        if not math.isfinite(ef_map[sl]):
+        if not math.isfinite(ef_map[sl]) or any(not math.isfinite(v) for v in ef_per_sl_sites[sl]):
             raise ValueError(f"Non-finite formation energy for sublattice {sl!r}: {ef_map[sl]!r}.")
         if not math.isfinite(mults[sl]) or mults[sl] <= 0.0:
             raise ValueError(f"sublattice_multiplicities[{sl!r}] must be positive finite, got {mults[sl]!r}.")
@@ -4279,21 +4520,26 @@ def evaluate_dilute_defect_equilibrium(
         kbt = KB_EV_PER_K * t_k
         for sl in sl_names:
             m_l = mults[sl]
-            d_omega = ef_map[sl] - mu_d
-            x = d_omega / kbt
-            if x >= 0.0:
-                ex = math.exp(-x) if x < 700.0 else 0.0
-                f_l = ex / (1.0 + ex)
-                log_z = math.log1p(ex)
-            else:
-                ex = math.exp(x) if x > -700.0 else 0.0
-                f_l = 1.0 / (1.0 + ex)
-                log_z = -x + math.log1p(ex)
-            fracs[sl][idx] = f_l
-            tot_def[idx] += m_l * f_l
-            if 1.0e-300 < f_l < 1.0 - 1.0e-16:
-                s_conf[idx] += -m_l * (f_l * math.log(f_l) + (1.0 - f_l) * math.log1p(-f_l))
-            omega_arr[idx] += -kbt * m_l * log_z
+            site_efs = ef_per_sl_sites[sl]
+            w_site = m_l / float(len(site_efs))
+            sl_def_sum = 0.0
+            for ef_u in site_efs:
+                d_omega = ef_u - mu_d
+                x = d_omega / kbt
+                if x >= 0.0:
+                    ex = math.exp(-x) if x < 700.0 else 0.0
+                    f_u = ex / (1.0 + ex)
+                    log_z = math.log1p(ex)
+                else:
+                    ex = math.exp(x) if x > -700.0 else 0.0
+                    f_u = 1.0 / (1.0 + ex)
+                    log_z = -x + math.log1p(ex)
+                sl_def_sum += w_site * f_u
+                if 1.0e-300 < f_u < 1.0 - 1.0e-16:
+                    s_conf[idx] += -w_site * (f_u * math.log(f_u) + (1.0 - f_u) * math.log1p(-f_u))
+                omega_arr[idx] += -kbt * w_site * log_z
+            fracs[sl][idx] = sl_def_sum / m_l
+            tot_def[idx] += sl_def_sum
 
     return DiluteDefectEquilibriumResult(
         temperatures_K=temps,

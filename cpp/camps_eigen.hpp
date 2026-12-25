@@ -1017,11 +1017,14 @@ public:
             const Eigen::VectorXd& sv = svd.singularValues();
             const double e_bcs = -sv.sum();
             const double min_sv = sv.minCoeff();
-            const double det_val = m_blk.determinant();
-            const double scale = std::max(1.0, m_blk.cwiseAbs().maxCoeff());
+            const double m_scale = m_blk.cwiseAbs().maxCoeff();
             double sign_pf = 0.0;
-            if (std::isfinite(det_val) && std::abs(det_val) > 1e-13 * std::pow(scale, n_cell)) {
-                sign_pf = (det_val > 0.0) ? 1.0 : -1.0;
+            if (m_scale > 0.0) {
+                const Eigen::MatrixXd m_norm = m_blk / m_scale;
+                const double det_norm = m_norm.determinant();
+                if (std::isfinite(det_norm) && std::abs(det_norm) > 1e-12) {
+                    sign_pf = (det_norm > 0.0) ? 1.0 : -1.0;
+                }
             }
             const double s_par = (sign_pf == 0.0) ? 0.0 : (s0 * prod_u * sign_pf);
             return (s_par >= 0.0) ? e_bcs : (e_bcs + 2.0 * min_sv);

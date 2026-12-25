@@ -245,6 +245,106 @@ struct PauliOperatorLanczosOut {
     std::vector<double> weights;
 };
 
+inline void find_ground_manifold_lanczos(
+    const CoalescedPauliAction2P& h_act,
+    double e_scale,
+    int n_krylov,
+    uint64_t seed,
+    double& e0_out,
+    std::vector<Eigen::VectorXcd>& gs_vecs,
+    int max_deg = 12
+) {
+    const int dim = static_cast<int>(h_act.dim);
+    const int m_gs = std::min(std::max(130, n_krylov), dim);
+    constexpr double kPi = 3.14159265358979323846;
+    gs_vecs.clear();
+    e0_out = 0.0;
+    uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
+    Eigen::MatrixXcd V_gs(dim, m_gs);
+    Eigen::VectorXcd v0(dim);
+    Eigen::VectorXcd w(dim);
+
+    for (int k_deg = 0; k_deg < max_deg; ++k_deg) {
+        if (tls_stop_requested()) throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+        for (int i = 0; i < dim; ++i) {
+            const double u1 = std::max(1.0e-15, camps_parallel::splitmix64_uniform01(st));
+            const double u2 = camps_parallel::splitmix64_uniform01(st);
+            const double r = std::sqrt(-2.0 * std::log(u1));
+            const double ang = 2.0 * kPi * u2;
+            v0(i) = cd(r * std::cos(ang), r * std::sin(ang));
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& u : gs_vecs) v0.noalias() -= u.dot(v0) * u;
+        }
+        const double nv0 = v0.norm();
+        if (nv0 <= 1.0e-13) break;
+        V_gs.col(0) = v0 / nv0;
+
+        const int m_lim = std::min(m_gs, dim - static_cast<int>(gs_vecs.size()));
+        if (m_lim <= 0) break;
+        std::vector<double> al_g(static_cast<size_t>(m_lim), 0.0);
+        std::vector<double> be_g(static_cast<size_t>(m_lim), 0.0);
+        int k_g = m_lim;
+        for (int j = 0; j < m_lim; ++j) {
+            if (tls_stop_requested()) throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+            apply_pauli_action_2p(h_act, V_gs.col(j), w, true);
+            for (const auto& u : gs_vecs) w.noalias() -= u.dot(w) * u;
+            if (j > 0) w.noalias() -= be_g[static_cast<size_t>(j - 1)] * V_gs.col(j - 1);
+            const double aj = std::real(V_gs.col(j).dot(w));
+            al_g[static_cast<size_t>(j)] = aj;
+            w.noalias() -= aj * V_gs.col(j);
+            if (j > 0) {
+                Eigen::VectorXcd ov = V_gs.leftCols(j + 1).adjoint() * w;
+                w.noalias() -= V_gs.leftCols(j + 1) * ov;
+            }
+            for (const auto& u : gs_vecs) w.noalias() -= u.dot(w) * u;
+            const double bj = w.norm();
+            if (bj <= 1.0e-13 || j == m_lim - 1) {
+                k_g = j + 1;
+                break;
+            }
+            be_g[static_cast<size_t>(j)] = bj;
+            V_gs.col(j + 1) = w / bj;
+        }
+
+        Eigen::MatrixXd tm_g = Eigen::MatrixXd::Zero(k_g, k_g);
+        for (int r = 0; r < k_g; ++r) tm_g(r, r) = al_g[static_cast<size_t>(r)];
+        for (int r = 0; r + 1 < k_g; ++r) {
+            tm_g(r, r + 1) = be_g[static_cast<size_t>(r)];
+            tm_g(r + 1, r) = be_g[static_cast<size_t>(r)];
+        }
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_g(tm_g);
+        const double ek = es_g.eigenvalues()(0);
+        Eigen::VectorXcd psi = V_gs.leftCols(k_g) * es_g.eigenvectors().col(0).cast<cd>();
+        if (k_deg == 0) {
+            e0_out = ek;
+            psi.normalize();
+            gs_vecs.push_back(std::move(psi));
+        } else {
+            const double deg_tol = 1.0e-7 * std::max({1.0e-12, std::abs(e0_out), e_scale});
+            if (ek < e0_out - deg_tol) {
+                // Rare: refined lower ground state found; reset manifold
+                e0_out = ek;
+                gs_vecs.clear();
+                psi.normalize();
+                gs_vecs.push_back(std::move(psi));
+            } else if (std::abs(ek - e0_out) <= deg_tol) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& u : gs_vecs) psi.noalias() -= u.dot(psi) * u;
+                }
+                const double npsi = psi.norm();
+                if (npsi > 1.0e-8) {
+                    gs_vecs.push_back(psi / npsi);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
     const BitPackedPauliSumCpp& h_phys,
     const BitPackedPauliSumCpp& op_phys,
@@ -256,6 +356,10 @@ inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
     if (p < 2 || p > 18) {
         throw std::invalid_argument("run_pauli_operator_lanczos_spectrum_cpp requires 2 <= P <= 18.");
     }
+    double h_w_sum = 0.0;
+    for (int r = 0; r < h_phys.num_terms; ++r) h_w_sum += std::abs(h_phys.weights[static_cast<size_t>(r)]);
+    const double e_scale = std::max(1.0e-12, h_w_sum / static_cast<double>(std::max(1, p)));
+
     const CoalescedPauliAction2P h_act = compile_pauli_action_2p(h_phys);
     const CoalescedPauliAction2P op_act = compile_pauli_action_2p(op_phys);
     const bool has_im = (op_im_phys.num_terms > 0);
@@ -267,9 +371,10 @@ inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
         const Eigen::MatrixXcd hd = build_dense_matrix_2p(h_act);
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(hd);
         out.e0 = es.eigenvalues()(0);
+        const double deg_tol = 1.0e-9 * std::max({1.0e-12, std::abs(out.e0), e_scale});
         std::vector<int> gs_cols;
         for (int c = 0; c < es.eigenvalues().size(); ++c) {
-            if (std::abs(es.eigenvalues()(c) - out.e0) <= 1.0e-9) gs_cols.push_back(c);
+            if (std::abs(es.eigenvalues()(c) - out.e0) <= deg_tol) gs_cols.push_back(c);
         }
         out.gs_degeneracy = std::max(1, static_cast<int>(gs_cols.size()));
         const double inv_deg = 1.0 / static_cast<double>(out.gs_degeneracy);
@@ -288,7 +393,7 @@ inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
         }
         for (int c = 0; c < es.eigenvalues().size(); ++c) {
             const double de = es.eigenvalues()(c) - out.e0;
-            if (de <= 1.0e-9) {
+            if (de <= deg_tol) {
                 out.elastic_weight += w_by_eig(c);
             } else if (w_by_eig(c) > 1.0e-20) {
                 out.poles_meV.push_back(de);
@@ -299,76 +404,37 @@ inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
         return out;
     }
 
-    // Matrix-free reorthogonalized Lanczos ground state for `10 <= P <= 18`
-    const int dim = static_cast<int>(h_act.dim);
-    const int m_gs = std::min(std::max(100, n_krylov), dim);
-    Eigen::MatrixXcd V_gs(dim, m_gs);
-    uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
-    for (int i = 0; i < dim; ++i) {
-        const double u1 = std::max(1.0e-15, camps_parallel::splitmix64_uniform01(st));
-        const double u2 = camps_parallel::splitmix64_uniform01(st);
-        const double r = std::sqrt(-2.0 * std::log(u1));
-        const double ang = 2.0 * 3.14159265358979323846 * u2;
-        V_gs(i, 0) = cd(r * std::cos(ang), r * std::sin(ang));
-    }
-    V_gs.col(0).normalize();
+    // Matrix-free deflated multi-start Lanczos ground-state manifold for `10 <= P <= 18`
+    std::vector<Eigen::VectorXcd> gs_vecs;
+    find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed, out.e0, gs_vecs, 12);
+    out.gs_degeneracy = std::max(1, static_cast<int>(gs_vecs.size()));
+    const double inv_deg = 1.0 / static_cast<double>(out.gs_degeneracy);
+    const double el_pole_tol = 1.0e-7 * std::max({1.0e-12, std::abs(out.e0), e_scale});
 
-    std::vector<double> al_g(static_cast<size_t>(m_gs), 0.0);
-    std::vector<double> be_g(static_cast<size_t>(m_gs), 0.0);
-    Eigen::VectorXcd w(dim);
-    int k_g = m_gs;
-    for (int j = 0; j < m_gs; ++j) {
-        if (tls_stop_requested()) throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
-        apply_pauli_action_2p(h_act, V_gs.col(j), w, true);
-        if (j > 0) w.noalias() -= be_g[static_cast<size_t>(j - 1)] * V_gs.col(j - 1);
-        const double aj = std::real(V_gs.col(j).dot(w));
-        al_g[static_cast<size_t>(j)] = aj;
-        w.noalias() -= aj * V_gs.col(j);
-        if (j > 0) {
-            Eigen::VectorXcd ov = V_gs.leftCols(j + 1).adjoint() * w;
-            w.noalias() -= V_gs.leftCols(j + 1) * ov;
+    Eigen::VectorXcd op_psi0, op_im_psi0;
+    for (const auto& psi0 : gs_vecs) {
+        apply_pauli_action_2p(op_act, psi0, op_psi0, true);
+        if (has_im) {
+            apply_pauli_action_2p(op_im_act, psi0, op_im_psi0, true);
+            op_psi0.noalias() -= cd(0.0, 1.0) * op_im_psi0;
         }
-        const double bj = w.norm();
-        if (bj <= 1.0e-13 || j == m_gs - 1) {
-            k_g = j + 1;
-            break;
+        // Project out the entire degenerate ground manifold for inelastic weight
+        for (const auto& ug : gs_vecs) {
+            const cd cg = ug.dot(op_psi0);
+            out.elastic_weight += inv_deg * std::norm(cg);
+            op_psi0.noalias() -= cg * ug;
         }
-        be_g[static_cast<size_t>(j)] = bj;
-        V_gs.col(j + 1) = w / bj;
-    }
-
-    Eigen::MatrixXd tm_g = Eigen::MatrixXd::Zero(k_g, k_g);
-    for (int r = 0; r < k_g; ++r) tm_g(r, r) = al_g[static_cast<size_t>(r)];
-    for (int r = 0; r + 1 < k_g; ++r) {
-        tm_g(r, r + 1) = be_g[static_cast<size_t>(r)];
-        tm_g(r + 1, r) = be_g[static_cast<size_t>(r)];
-    }
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_g(tm_g);
-    out.e0 = es_g.eigenvalues()(0);
-    Eigen::VectorXcd psi0 = V_gs.leftCols(k_g) * es_g.eigenvectors().col(0).cast<cd>();
-    psi0.normalize();
-    V_gs.resize(0, 0);  // release ground-state Krylov memory immediately
-
-    Eigen::VectorXcd op_psi0;
-    apply_pauli_action_2p(op_act, psi0, op_psi0, true);
-    if (has_im) {
-        Eigen::VectorXcd op_im_psi0;
-        apply_pauli_action_2p(op_im_act, psi0, op_im_psi0, true);
-        op_psi0.noalias() -= cd(0.0, 1.0) * op_im_psi0;
-    }
-    const cd mean_op = psi0.dot(op_psi0);
-    out.elastic_weight = std::norm(mean_op);
-    op_psi0.noalias() -= mean_op * psi0;
-
-    std::vector<double> raw_p, raw_w;
-    lanczos_poles_from_state(h_act, out.e0, op_psi0, n_krylov, true, raw_p, raw_w);
-    for (size_t i = 0; i < raw_p.size(); ++i) {
-        if (raw_p[i] <= 1.0e-7) {
-            out.elastic_weight += raw_w[i];
-        } else {
-            out.poles_meV.push_back(raw_p[i]);
-            out.weights.push_back(raw_w[i]);
-            out.inelastic_total_weight += raw_w[i];
+        std::vector<double> raw_p, raw_w;
+        lanczos_poles_from_state(h_act, out.e0, op_psi0, n_krylov, true, raw_p, raw_w);
+        for (size_t i = 0; i < raw_p.size(); ++i) {
+            const double wi = inv_deg * raw_w[i];
+            if (raw_p[i] <= el_pole_tol) {
+                out.elastic_weight += wi;
+            } else {
+                out.poles_meV.push_back(raw_p[i]);
+                out.weights.push_back(wi);
+                out.inelastic_total_weight += wi;
+            }
         }
     }
     return out;
@@ -611,7 +677,8 @@ inline Eigen::VectorXcd solve_core_hole_resolvent_bicgstab(
         if (r.norm() <= tol * rhs_norm || std::abs(omega) <= 1.0e-30) break;
         rho_prev = rho;
     }
-    // Verify true residual; if BiCGSTAB failed to converge (e.g. small Gamma_c / J), fall back to dense LU or throw.
+    // Verify true residual; if BiCGSTAB failed to converge (e.g. small Gamma_c / J or indefinite upper tail),
+    // fall back to dense LU for small dim or reorthogonalized Hermitian Lanczos resolvent for larger dim.
     apply_a(x, ax);
     r = rhs - ax;
     if (!x.allFinite() || r.norm() > 1.0e-6 * rhs_norm) {
@@ -620,10 +687,59 @@ inline Eigen::VectorXcd solve_core_hole_resolvent_bicgstab(
             a_mat.diagonal().array() += z_c;
             x = a_mat.partialPivLu().solve(rhs);
         } else {
-            throw std::runtime_error(
-                "BiCGSTAB core-hole resolvent failed to converge at small gamma_core_meV; "
-                "increase gamma_core_meV or use P <= 11."
-            );
+            const int k_max = std::min(static_cast<int>(dim), 180);
+            Eigen::MatrixXcd Q(dim, k_max);
+            Q.col(0) = rhs / rhs_norm;
+            std::vector<double> al(static_cast<size_t>(k_max), 0.0);
+            std::vector<double> be(static_cast<size_t>(k_max), 0.0);
+            Eigen::VectorXcd w(dim);
+            int k_used = k_max;
+            for (int j = 0; j < k_max; ++j) {
+                apply_pauli_action_2p(h_int_act, Q.col(j), w, false);
+                if (j > 0) w.noalias() -= be[static_cast<size_t>(j - 1)] * Q.col(j - 1);
+                const double aj = std::real(Q.col(j).dot(w));
+                al[static_cast<size_t>(j)] = aj;
+                w.noalias() -= aj * Q.col(j);
+                if (j > 0) {
+                    Eigen::VectorXcd ov = Q.leftCols(j + 1).adjoint() * w;
+                    w.noalias() -= Q.leftCols(j + 1) * ov;
+                }
+                const double bj = w.norm();
+                if (bj <= 1.0e-13 || j == k_max - 1) {
+                    k_used = j + 1;
+                    break;
+                }
+                be[static_cast<size_t>(j)] = bj;
+                Q.col(j + 1) = w / bj;
+            }
+            Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(k_used, k_used);
+            for (int r_i = 0; r_i < k_used; ++r_i) tm(r_i, r_i) = al[static_cast<size_t>(r_i)];
+            for (int r_i = 0; r_i + 1 < k_used; ++r_i) {
+                tm(r_i, r_i + 1) = be[static_cast<size_t>(r_i)];
+                tm(r_i + 1, r_i) = be[static_cast<size_t>(r_i)];
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_l(tm);
+            Eigen::VectorXcd coeff(k_used);
+            for (int r_i = 0; r_i < k_used; ++r_i) {
+                coeff(r_i) = (rhs_norm * es_l.eigenvectors()(0, r_i)) / (z_c - es_l.eigenvalues()(r_i));
+            }
+            const Eigen::VectorXcd y_k = es_l.eigenvectors().cast<cd>() * coeff;
+            Eigen::VectorXcd x_lan = Q.leftCols(k_used) * y_k;
+            apply_a(x_lan, ax);
+            const Eigen::VectorXcd r_lan = rhs - ax;
+            if (!x.allFinite() || r_lan.norm() < r.norm()) {
+                x = std::move(x_lan);
+                r = r_lan;
+            }
+            const double x_norm = x.norm();
+            const double gam_abs = std::max(1.0e-30, std::abs(z_c.imag()));
+            const double rel_sol_err_bound = (x_norm > 1.0e-30) ? (r.norm() / (gam_abs * x_norm)) : 0.0;
+            if (!x.allFinite() || (r.norm() > 1.0e-3 * rhs_norm && rel_sol_err_bound > 5.0e-2)) {
+                throw std::runtime_error(
+                    "Core-hole resolvent (BiCGSTAB + Lanczos) failed to converge; "
+                    "increase gamma_core_meV or use P <= 11."
+                );
+            }
         }
     }
     return x;
@@ -719,61 +835,24 @@ inline KramersHeisenbergRixsCppOut run_kramers_heisenberg_rixs_ed_impl(
     }
 
     // 1. Ground-state manifold `{|0_g>}` of `H_phys`
+    double h_w_sum = 0.0;
+    for (int r = 0; r < h_phys.num_terms; ++r) h_w_sum += std::abs(h_phys.weights[static_cast<size_t>(r)]);
+    const double e_scale = std::max(1.0e-12, h_w_sum / static_cast<double>(std::max(1, p)));
+
     KramersHeisenbergRixsCppOut out;
     std::vector<Eigen::VectorXcd> gs_vecs;
     if (p <= 9) {
         const Eigen::MatrixXcd hd = build_dense_matrix_2p(h_act);
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(hd);
         out.e0 = es.eigenvalues()(0);
+        const double deg_tol = 1.0e-9 * std::max({1.0e-12, std::abs(out.e0), e_scale});
         for (int c = 0; c < es.eigenvalues().size(); ++c) {
-            if (std::abs(es.eigenvalues()(c) - out.e0) <= 1.0e-9) {
+            if (std::abs(es.eigenvalues()(c) - out.e0) <= deg_tol) {
                 gs_vecs.push_back(es.eigenvectors().col(c));
             }
         }
     } else {
-        const int m_gs = std::min(std::max(100, n_krylov), dim);
-        Eigen::MatrixXcd V_gs(dim, m_gs);
-        uint64_t st = seed ^ 0x517CC1B727220A95ULL;
-        for (int i = 0; i < dim; ++i) {
-            const double u1 = std::max(1.0e-15, camps_parallel::splitmix64_uniform01(st));
-            const double u2 = camps_parallel::splitmix64_uniform01(st);
-            const double r = std::sqrt(-2.0 * std::log(u1));
-            const double ang = 2.0 * kPi * u2;
-            V_gs(i, 0) = cd(r * std::cos(ang), r * std::sin(ang));
-        }
-        V_gs.col(0).normalize();
-        std::vector<double> al_g(static_cast<size_t>(m_gs), 0.0), be_g(static_cast<size_t>(m_gs), 0.0);
-        Eigen::VectorXcd w(dim);
-        int k_g = m_gs;
-        for (int j = 0; j < m_gs; ++j) {
-            apply_pauli_action_2p(h_act, V_gs.col(j), w, true);
-            if (j > 0) w.noalias() -= be_g[static_cast<size_t>(j - 1)] * V_gs.col(j - 1);
-            const double aj = std::real(V_gs.col(j).dot(w));
-            al_g[static_cast<size_t>(j)] = aj;
-            w.noalias() -= aj * V_gs.col(j);
-            if (j > 0) {
-                Eigen::VectorXcd ov = V_gs.leftCols(j + 1).adjoint() * w;
-                w.noalias() -= V_gs.leftCols(j + 1) * ov;
-            }
-            const double bj = w.norm();
-            if (bj <= 1.0e-13 || j == m_gs - 1) {
-                k_g = j + 1;
-                break;
-            }
-            be_g[static_cast<size_t>(j)] = bj;
-            V_gs.col(j + 1) = w / bj;
-        }
-        Eigen::MatrixXd tm_g = Eigen::MatrixXd::Zero(k_g, k_g);
-        for (int r = 0; r < k_g; ++r) tm_g(r, r) = al_g[static_cast<size_t>(r)];
-        for (int r = 0; r + 1 < k_g; ++r) {
-            tm_g(r, r + 1) = be_g[static_cast<size_t>(r)];
-            tm_g(r + 1, r) = be_g[static_cast<size_t>(r)];
-        }
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_g(tm_g);
-        out.e0 = es_g.eigenvalues()(0);
-        Eigen::VectorXcd psi0 = V_gs.leftCols(k_g) * es_g.eigenvectors().col(0).cast<cd>();
-        psi0.normalize();
-        gs_vecs.push_back(std::move(psi0));
+        find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed ^ 0x517CC1B727220A95ULL, out.e0, gs_vecs, 12);
     }
     out.gs_degeneracy = std::max(1, static_cast<int>(gs_vecs.size()));
     const double inv_deg = 1.0 / static_cast<double>(out.gs_degeneracy);

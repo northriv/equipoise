@@ -1587,13 +1587,23 @@ def run_lswt_experiment(
             qs = np.zeros((nq, 3), dtype=np.float64)
             qs[:, 0] = np.linspace(0.0, 2.0 * math.pi, nq)
         else:
-            # 2D high-symmetry path Gamma (0,0) -> K (4pi/3, 0) -> M (pi, pi/sqrt(3)) -> Gamma (0,0)
+            # 2D high-symmetry path Gamma -> K -> M -> Gamma scaled to family real-space lattice constant
             n1 = max(2, nq // 3)
             n2 = max(2, nq // 3)
             n3 = max(2, nq - n1 - n2 + 2)
             g_pt = np.array([0.0, 0.0, 0.0])
-            k_pt = np.array([4.0 * math.pi / 3.0, 0.0, 0.0])
-            m_pt = np.array([math.pi, math.pi / math.sqrt(3.0), 0.0])
+            if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
+                # Honeycomb with d_NN = 1, |a1| = |a2| = sqrt(3), A1/A2 = (+-sqrt(3)/2, -3/2)
+                s3 = math.sqrt(3.0)
+                k_pt = np.array([4.0 * math.pi / (3.0 * s3), 0.0, 0.0])
+                m_pt = np.array([math.pi / s3, math.pi / 3.0, 0.0])
+            elif sp.family == "kagome_2d":
+                # Kagome with d_NN = 1, |a1| = |a2| = 2
+                k_pt = np.array([2.0 * math.pi / 3.0, 0.0, 0.0])
+                m_pt = np.array([0.5 * math.pi, 0.5 * math.pi / math.sqrt(3.0), 0.0])
+            else:
+                k_pt = np.array([4.0 * math.pi / 3.0, 0.0, 0.0])
+                m_pt = np.array([math.pi, math.pi / math.sqrt(3.0), 0.0])
             seg1 = np.linspace(g_pt, k_pt, n1, endpoint=False)
             seg2 = np.linspace(k_pt, m_pt, n2, endpoint=False)
             seg3 = np.linspace(m_pt, g_pt, n3, endpoint=True)

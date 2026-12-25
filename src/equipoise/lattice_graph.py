@@ -429,6 +429,7 @@ class CrystalSpinGraph:
 
         self.num_sites = n_raw
         self.P = n_raw
+        self.optimize_1d_ordering = bool(optimize_1d_ordering)
         self.site_positions = pos
         self.sublattice_labels = sub_lbl
         self.three_color_labels = col_lbl
@@ -555,21 +556,25 @@ class CrystalSpinGraph:
                 seed=seed,
                 use_cpp=use_cpp,
             )
+            inv_perm = self.orig_to_mps
             if "local_spins" in sub_res:
                 ls_act = np.asarray(sub_res["local_spins"], dtype=np.float64)
                 ls_full = np.zeros((self.num_sites, 3), dtype=np.float64)
-                for idx_a, orig_i in enumerate(act):
-                    ls_full[orig_i] = ls_act[idx_a]
-                sub_res["local_spins"] = ls_full.tolist()
-                sub_res["local_sz"] = ls_full[:, 2].tolist()
+                for idx_a, mps_i in enumerate(act):
+                    ls_full[mps_i] = ls_act[idx_a]
+                ls_orig = ls_full[inv_perm]
+                sub_res["local_spins"] = ls_orig.tolist()
+                sub_res["local_sz"] = ls_orig[:, 2].tolist()
             if "spin_corr" in sub_res:
                 sc_act = np.asarray(sub_res["spin_corr"], dtype=np.float64)
                 sc_full = np.zeros((self.num_sites, self.num_sites), dtype=np.float64)
-                for ia, oa in enumerate(act):
-                    for ib, ob in enumerate(act):
-                        sc_full[oa, ob] = sc_act[ia, ib]
-                sub_res["spin_corr"] = sc_full.tolist()
+                for ia, mps_a in enumerate(act):
+                    for ib, mps_b in enumerate(act):
+                        sc_full[mps_a, mps_b] = sc_act[ia, ib]
+                sc_orig = sc_full[np.ix_(inv_perm, inv_perm)]
+                sub_res["spin_corr"] = sc_orig.tolist()
             sub_res["n_active_sites"] = len(act)
+            sub_res["mps_bandwidth_stats"] = self.bandwidth_stats
             return sub_res
         cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
         eng = self._to_cpp_spin_graph_engine() if bool(use_cpp) else None
@@ -688,69 +693,9 @@ class CrystalSpinGraph:
             )
         vals = [float(v) for v in values]
         graphs = [point_builder(v) for v in vals]
-        m_norm = method.strip().lower()
-        if m_norm not in ("camps", "camps_id", "mps", "dmrg"):
-            raise ValueError(
-                f"Unknown CrystalSpinGraph.run_camps method={method!r}; "
-                "expected one of 'camps', 'camps_id', 'mps', 'dmrg'."
-            )
-        if self.vacancy_sites:
-            vac_set = set(self.vacancy_sites)
-            act = [i for i in range(self.num_sites) if i not in vac_set]
-            if len(act) < 2:
-                raise ValueError("CrystalSpinGraph.run_camps requires at least 2 active non-vacancy spins.")
-            s_map = {orig: idx for idx, orig in enumerate(act)}
-            c_bonds = [
-                (s_map[u], s_map[v], jm)
-                for u, v, jm, _ in self.bonds
-                if u in s_map and v in s_map
-            ]
-            sub_g = CrystalSpinGraph(
-                len(act),
-                c_bonds,
-                site_positions=self.site_positions[act],
-                sublattice_labels=self.sublattice_labels[act],
-                three_color_labels=self.three_color_labels[act],
-                B_field=self.B_field,
-                g_tensor=self.g_tensor,
-                mu_b=self.mu_b,
-                local_fields=self.local_fields[act],
-                vacancy_sites=(),
-                pinning_field=self.pinning_field,
-                pinning_sublattice=self.pinning_sublattice,
-                optimize_1d_ordering=bool(getattr(self, "optimize_1d_ordering", True)),
-                label=self.label,
-            )
-            sub_res = sub_g.run_camps(
-                method=method,
-                chi_max=chi_max,
-                n_sweeps=n_sweeps,
-                n_trials=n_trials,
-                compute_variance=compute_variance,
-                compute_magic=compute_magic,
-                compute_spin_corr=compute_spin_corr,
-                seed=seed,
-                use_cpp=use_cpp,
-            )
-            if "local_spins" in sub_res:
-                ls_act = np.asarray(sub_res["local_spins"], dtype=np.float64)
-                ls_full = np.zeros((self.num_sites, 3), dtype=np.float64)
-                for idx_a, orig_i in enumerate(act):
-                    ls_full[orig_i] = ls_act[idx_a]
-                sub_res["local_spins"] = ls_full.tolist()
-                sub_res["local_sz"] = ls_full[:, 2].tolist()
-            if "spin_corr" in sub_res:
-                sc_act = np.asarray(sub_res["spin_corr"], dtype=np.float64)
-                sc_full = np.zeros((self.num_sites, self.num_sites), dtype=np.float64)
-                for ia, oa in enumerate(act):
-                    for ib, ob in enumerate(act):
-                        sc_full[oa, ob] = sc_act[ia, ib]
-                sub_res["spin_corr"] = sc_full.tolist()
-            sub_res["n_active_sites"] = len(act)
-            return sub_res
         cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
         cpp_mod = _get_graph_camps_cpp() if bool(use_cpp) else None
-        if cpp_mod is not None and all(g.num_sites <= 256 for g in graphs):
+        if cpp_mod is not None and all(g.num_sites <= 256 and not g.vacancy_sites for g in graphs):
             cpp_models = [g._to_cpp_spin_graph_engine() for g in graphs]
             with scoped_solver_run(action="scan_parameter", family="custom_spin_lattice", solver=f"spin_graph_{m_norm}_kamestm") as (run_node, _top):
                 raw = dict(
@@ -790,6 +735,7 @@ class CrystalSpinGraph:
                 return raw
 
         t0 = time.perf_counter()
+        use_cpp_point = bool(use_cpp) and cpp_mod is not None
         res_py = [
             g.run_camps(
                 method=method,
@@ -800,7 +746,7 @@ class CrystalSpinGraph:
                 compute_magic=compute_magic,
                 compute_spin_corr=compute_spin_corr,
                 seed=int(seed) + 37 * idx,
-                use_cpp=False,
+                use_cpp=use_cpp_point,
             )
             for idx, g in enumerate(graphs)
         ]

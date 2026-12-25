@@ -125,12 +125,11 @@ def _extract_lattice_geometry(
         l2 = int(spec.l2)
         bc_x = str(spec.bc_x)
         bc_y = str(spec.bc_y)
-        is_torus = bc_x == "periodic" and bc_y == "periodic"
         hc = JKGammaJ3Honeycomb(l1=l1, l2=l2, K=1.0, bc_x=bc_x, bc_y=bc_y)
         pos = hc.positions.copy()
         qs_list: List[np.ndarray] = []
-        n1_q = l1 if is_torus else max(l1, 4)
-        n2_q = l2 if is_torus else max(l2, 4)
+        n1_q = l1 if bc_x == "periodic" else max(l1, 4)
+        n2_q = l2 if bc_y == "periodic" else max(l2, 4)
         # Span 3 Brillouin zones along b1 so sublattice phase sum exp(i q . tau) vanishes identically
         # (since b1 . tau = +-2*pi/3), making q-averaged S(q) match exact local autocorrelation!
         for m1 in range(3 * n1_q):
@@ -163,15 +162,47 @@ def _extract_lattice_geometry(
             b1_r = np.array([math.pi, 0.0], dtype=np.float64)
             b2_r = np.array([0.0, math.pi], dtype=np.float64)
             n_cell_sites = 4
-        n1_q = l1_f if fm2.bc_x == "periodic" else max(l1_f, 4)
-        n2_q = l2_f if fm2.bc_y == "periodic" else max(l2_f, 4)
-        bz_mult = 2 if fam in ("kagome_2d", "shastry_sutherland_2d") else 1
-        qs_list = [
-            (float(m1) / float(n1_q)) * b1_r + (float(m2) / float(n2_q)) * b2_r
-            for m1 in range(bz_mult * n1_q)
-            for m2 in range(bz_mult * n2_q)
-        ]
-        q_default = np.asarray(qs_list, dtype=np.float64)
+        if fam == "triangular_2d" and fm2.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21"):
+            # Tilted C_6-symmetric Bernu tori: enumerate exact reciprocal superlattice points
+            # q = n1 G1 + n2 G2 modulo primitive reciprocal vectors (b1_r, b2_r).
+            if fm2.cluster_preset in ("bernu_12", "tilted_12"):
+                # T_1 = 2 a1 + 2 a2, T_2 = -2 a1 + 4 a2 (det = 12)
+                t_int = np.array([[2, 2], [-2, 4]], dtype=np.float64)
+            else:
+                # T_1 = 4 a1 + 1 a2, T_2 = -1 a1 + 5 a2 (det = 21)
+                t_int = np.array([[4, 1], [-1, 5]], dtype=np.float64)
+            n_det_t = int(round(abs(float(np.linalg.det(t_int)))))
+            t_cart = t_int @ np.vstack([a1, a2])  # rows T1, T2 in Cartesian coordinates
+            g_cart = 2.0 * math.pi * np.linalg.inv(t_cart).T  # rows G1, G2: G_i . T_j = 2 pi delta_ij
+            b_prim_inv = np.linalg.inv(np.vstack([b1_r, b2_r]))
+            seen_q: Dict[Tuple[int, int], np.ndarray] = {}
+            rng_lim = n_det_t
+            for n1_i in range(-rng_lim, rng_lim + 1):
+                for n2_i in range(-rng_lim, rng_lim + 1):
+                    qv = float(n1_i) * g_cart[0] + float(n2_i) * g_cart[1]
+                    frac = qv @ b_prim_inv
+                    frac_mod = frac - np.floor(frac + 1.0e-9)
+                    key = (int(round(frac_mod[0] * 1e6)), int(round(frac_mod[1] * 1e6)))
+                    if key not in seen_q:
+                        seen_q[key] = frac_mod[0] * b1_r + frac_mod[1] * b2_r
+                        if len(seen_q) >= n_det_t:
+                            break
+                if len(seen_q) >= n_det_t:
+                    break
+            q_default = np.asarray(list(seen_q.values()), dtype=np.float64)
+            q0_i = int(np.argmin(np.linalg.norm(q_default, axis=1)))
+            if q0_i != 0:
+                q_default[[0, q0_i]] = q_default[[q0_i, 0]]
+        else:
+            n1_q = l1_f if fm2.bc_x == "periodic" else max(l1_f, 4)
+            n2_q = l2_f if fm2.bc_y == "periodic" else max(l2_f, 4)
+            bz_mult = 2 if fam in ("kagome_2d", "shastry_sutherland_2d") else 1
+            qs_list = [
+                (float(m1) / float(n1_q)) * b1_r + (float(m2) / float(n2_q)) * b2_r
+                for m1 in range(bz_mult * n1_q)
+                for m2 in range(bz_mult * n2_q)
+            ]
+            q_default = np.asarray(qs_list, dtype=np.float64)
         if num_sites <= max(12, n_cell_sites * 2):
             srcs = tuple(range(num_sites))
         else:
@@ -210,8 +241,8 @@ def _extract_lattice_geometry(
         srcs = tuple(range(num_sites)) if num_sites <= 8 else (0, 1, 2, 3)
         return pos, q_default, srcs
 
-    if fam == "tj_lattice":
-        tjm = spec.to_tj_model()
+    if fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
+        tjm = spec.to_tj_model() if hasattr(spec, "to_tj_model") else spec
         pos_full = np.asarray(tjm.positions, dtype=np.float64).reshape(num_sites, -1)
         lx, ly, nl = int(tjm.lx), int(tjm.ly), int(tjm.n_layers)
         if nl > 1:
@@ -846,6 +877,7 @@ def _compute_si_moriya_nmr_t1(
     eta_meV: float,
     sqw_3_at_w0: np.ndarray | None = None,  # optional diagonal shape (n_T, 3, n_q) [mu_B^2 / meV]
     wightman_tensor_qt_33: np.ndarray | None = None,  # full 3x3 shape (n_T, 3, 3, n_q, n_steps + 1)
+    wightman_loc_tensor_33: np.ndarray | None = None,  # optional direct on-site 3x3 shape (n_T, 3, 3, n_steps + 1)
     sqw_tensor_33_at_w0: np.ndarray | None = None,  # optional full 3x3 shape (n_T, 3, 3, n_q) [mu_B^2 / meV]
     use_off_diagonal_correlations: bool = True,
     isotope: str = "63Cu",
@@ -953,14 +985,29 @@ def _compute_si_moriya_nmr_t1(
         raise ValueError("Either wightman_qt_3 / wightman_tensor_qt_33 or sqw_3_at_w0 / sqw_tensor_33_at_w0 is required.")
 
     _ = omegas_meV, components
-    s_b_perp_diag = np.maximum(0.0, np.mean(np.einsum("qa,taq->tq", w_q_comp, sqw_diag_w0), axis=1))  # (n_T,)
-    if has_full_tensor and sqw_33_tq is not None:
-        # Exact Tr[W_q @ S_m(q, w0; T)] = sum_{a, b} W_{q, ba} S_{m, ab}(q, w0; T), clamped only AFTER q-averaging
-        s_b_perp_full = np.maximum(
-            0.0, np.mean(np.real(np.einsum("qba,tqab->tq", w_q_mat, sqw_33_tq)), axis=1)
-        )
+    # When hyperfine coupling is purely on-site (hyperfine_bonds is None) and the direct real-space
+    # on-site autocorrelation tensor C_{r0, r0}^{ab}(t) is provided, evaluate 1/T_1 directly from
+    # C_{loc}^{ab}(t) without an aliased q-mesh round-trip (exact for tilted tori, vacancies, open
+    # chains, custom graphs, and arbitrary source_sites subsets!).
+    if hyperfine_bonds is None and wightman_loc_tensor_33 is not None:
+        w_one_loc = 0.5 * trap_w * win
+        exp_w0_loc = np.exp(+1j * omega0_meV * times_meV_inv)
+        f_ab_loc = np.einsum("tabs,s->tab", wightman_loc_tensor_33, w_one_loc * exp_w0_loc)  # (n_T, 3, 3)
+        sqw_loc_33 = f_ab_loc + np.swapaxes(f_ab_loc.conj(), -1, -2)
+        w0_mat = w_q_mat[0]  # q-independent A_0^dag P_perp A_0
+        w0_diag = w_q_comp[0]  # (3,)
+        sqw_loc_diag = np.real(np.diagonal(sqw_loc_33, axis1=1, axis2=2))  # (n_T, 3)
+        s_b_perp_diag = np.maximum(0.0, np.einsum("a,ta->t", w0_diag, sqw_loc_diag))
+        s_b_perp_full = np.maximum(0.0, np.real(np.einsum("ba,tab->t", w0_mat, sqw_loc_33)))
     else:
-        s_b_perp_full = s_b_perp_diag.copy()
+        s_b_perp_diag = np.maximum(0.0, np.mean(np.einsum("qa,taq->tq", w_q_comp, sqw_diag_w0), axis=1))  # (n_T,)
+        if has_full_tensor and sqw_33_tq is not None:
+            # Exact Tr[W_q @ S_m(q, w0; T)] = sum_{a, b} W_{q, ba} S_{m, ab}(q, w0; T), clamped only AFTER q-averaging
+            s_b_perp_full = np.maximum(
+                0.0, np.mean(np.real(np.einsum("qba,tqab->tq", w_q_mat, sqw_33_tq)), axis=1)
+            )
+        else:
+            s_b_perp_full = s_b_perp_diag.copy()
 
     s_b_perp = s_b_perp_full if bool(use_off_diagonal_correlations) else s_b_perp_diag
     gamma_rad_s_T = 2.0 * math.pi * 1.0e6 * float(iso.gamma_MHz_per_T)
@@ -1318,10 +1365,13 @@ def _wightman_time_to_frequency_spectra(
     q0_idx = int(np.argmin(q_norms))
     chi_sum_emu = np.full((n_t, n_c), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
-        w_int_max = max(w_cut, float(np.max(np.abs(omegas_meV))) if n_w > 0 else w_cut)
+        w_nyq = math.pi / max(dt, 1.0e-12)
+        w_int_max = min(w_nyq, max(w_cut, float(np.max(np.abs(omegas_meV))) if n_w > 0 else w_cut))
         w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
         exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
-        s0_int = np.maximum(0.0, np.real(np.einsum("tcs,sw->tcw", w_qt_win[:, :, q0_idx, :], exp_int)))
+        # Do NOT clamp s0_int or chi_ion_c to >= 0: on open/inhomogeneous clusters with local source_sites,
+        # the local-to-total susceptibility chi_{r0, tot} can legitimately be negative!
+        s0_int = np.real(np.einsum("tcs,sw->tcw", w_qt_win[:, :, q0_idx, :], exp_int))
         dw_all = np.gradient(w_int)
         w_core = 3.5 * float(eta_meV)
         core_mask = np.abs(w_int) <= w_core
@@ -1335,7 +1385,7 @@ def _wightman_time_to_frequency_spectra(
                 c_core = float(np.sum(s0_full[core_mask] * kern_core * dw_all[core_mask]))
                 c_wing = float(np.sum(s0_full[wing_pos_mask] * kern_wing * dw_all[wing_pos_mask]))
                 chi_ion_c = (c_core + c_wing) / math.pi
-                chi_sum_emu[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * max(0.0, chi_ion_c) + float(vv_diag_emu_per_mol[ci])
+                chi_sum_emu[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_c + float(vv_diag_emu_per_mol[ci])
 
     # Detailed balance on the raw spectra (the antisymmetry of chi'' = (S(q, w) - S(-q, -w)) / 2 that was
     # reported here before holds by construction and could not fail).
@@ -1414,7 +1464,8 @@ def _wightman_tensor_time_to_frequency_spectra(
         chi_ten_emu = np.broadcast_to(
             np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(1, 3, 3), (n_t, 3, 3)
         ).copy()
-        w_int_max = max(4.0 + 5.0 * float(eta_meV), float(np.max(np.abs(omegas_meV))) if n_w > 0 else 8.0)
+        w_nyq_t = math.pi / max(dt, 1.0e-12)
+        w_int_max = min(w_nyq_t, max(4.0 + 5.0 * float(eta_meV), float(np.max(np.abs(omegas_meV))) if n_w > 0 else 8.0))
         w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
         exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
         f_ab_0 = np.einsum("tabs,sw->twab", wt_win[:, :, :, q0_idx, :], exp_int)
@@ -1740,6 +1791,14 @@ def exact_lehmann_dynamical_spin_correlations(
         )
     )
     if has_nmr_req and w3_full is not None:
+        gw_loc_ten_ex = (
+            np.mean(
+                np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+                axis=0,
+            )
+            if gw_ten_st is not None
+            else None
+        )
         t1_d = _compute_si_moriya_nmr_t1(
             temperatures_K=temps,
             omegas_meV=omegas,
@@ -1747,6 +1806,7 @@ def exact_lehmann_dynamical_spin_correlations(
             components=("x", "y", "z"),
             wightman_qt_3=w3_full,
             wightman_tensor_qt_33=gw_ten_qt,
+            wightman_loc_tensor_33=gw_loc_ten_ex,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=times,
             eta_meV=eta_val,
@@ -1773,7 +1833,7 @@ def exact_lehmann_dynamical_spin_correlations(
                 isinstance(sp_meta, Mapping)
                 and any(
                     k in sp_meta
-                    for k in ("lattice_vectors_angstrom", "positions_angstrom", "material_name", "operator_dictionary")
+                    for k in ("lattice_vectors_angstrom", "positions_angstrom")
                 )
             )
         )
@@ -1920,8 +1980,9 @@ def run_finite_t_spin_dynamics(
     d = ext.local_space.dim
 
     meth = str(method).strip().lower()
+    is_tj_dyn = (getattr(sp, "family", None) == "tj_lattice") or (type(sp).__name__ == "TJLatticeModel")
     if meth == "auto":
-        use_lehmann = (n_sites <= 12) and ((d ** n_sites) <= int(exact_dim_threshold))
+        use_lehmann = (not is_tj_dyn) and (n_sites <= 12) and ((d ** n_sites) <= int(exact_dim_threshold))
     elif meth in ("exact_lehmann", "exact", "lehmann", "ed"):
         use_lehmann = True
     elif meth in ("barthel_tfd", "barthel", "tfd", "purification_realtime"):
@@ -2303,6 +2364,14 @@ def run_finite_t_spin_dynamics(
             )
         )
         if has_nmr_req and w3_full is not None:
+            gw_loc_ten_tfd = (
+                np.mean(
+                    np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+                    axis=0,
+                )
+                if gw_ten_st is not None
+                else None
+            )
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps_in,
                 omegas_meV=omegas,
@@ -2310,6 +2379,7 @@ def run_finite_t_spin_dynamics(
                 components=("x", "y", "z"),
                 wightman_qt_3=w3_full,
                 wightman_tensor_qt_33=gw_ten_qt,
+                wightman_loc_tensor_33=gw_loc_ten_tfd,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
                 eta_meV=eta_val,
@@ -2335,9 +2405,9 @@ def run_finite_t_spin_dynamics(
                 or (
                     isinstance(sp_meta, Mapping)
                     and any(
-                    k in sp_meta
-                    for k in ("lattice_vectors_angstrom", "positions_angstrom", "material_name", "operator_dictionary")
-                )
+                        k in sp_meta
+                        for k in ("lattice_vectors_angstrom", "positions_angstrom")
+                    )
                 )
             )
             if not has_phys_angstrom:

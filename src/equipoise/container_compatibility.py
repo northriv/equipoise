@@ -198,7 +198,8 @@ def audit_container_compatibility(
             f"energy_convention must be 'auto', 'enthalpy_298', or 'gibbs_formation_T'; got {energy_convention!r}."
         )
     user_has_entropy = any(abs(float(getattr(p, "entropy_eV_per_fu_K", 0.0))) > 1.0e-12 for p in phase_pool)
-    use_h_s_conv = (conv == "enthalpy_298") or (conv == "auto" and user_has_entropy)
+    pure_enthalpy_only = (conv == "enthalpy_298") and not user_has_entropy
+    use_h_s_conv = ((conv == "enthalpy_298") and user_has_entropy) or (conv == "auto" and user_has_entropy)
     user_zero_entropy_names = {
         str(p.name)
         for p in phase_pool
@@ -226,6 +227,8 @@ def audit_container_compatibility(
     }
 
     def _container_gibbs(spec: SynthesisPhaseSpec) -> float:
+        if pure_enthalpy_only:
+            return float(spec.energy_eV_per_fu)
         if use_h_s_conv:
             return spec.gibbs_eV_per_fu(t_k)
         # Delta G_f^0(T) = dH_f,298 - T * (S_298 - sum_el n_el * S_el,298)

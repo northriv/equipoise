@@ -600,6 +600,16 @@ def continue_nevanlinna(
         m_schur = len(phis)
         if m_schur == 0:
             raise RuntimeError("Nevanlinna Schur cascade yielded 0 contractive nodes; input has Im G(i*w_0) >= 0.")
+        if m_schur < n_use and th_terminal.abs_sq() == d_zero:
+            warnings_list.append(
+                f"Nevanlinna Schur cascade truncated at {m_schur}/{n_use} nodes due to ill-conditioning or "
+                "floating-point rounding near the Pick boundary; real-axis output may be sensitive to input precision."
+            )
+        elif not projected and float(raw_pick["pick_min_eigenvalue"]) <= 1.0e-12 * max(1.0, float(np.max(np.abs(gv_full)))):
+            warnings_list.append(
+                f"Pick matrix is numerically near-singular (min_eig={raw_pick['pick_min_eigenvalue']:.3e}); "
+                "high-order Nevanlinna continuation can be sensitive to machine-precision input rounding."
+            )
 
         # Evaluate backward Mobius recurrence with Hardy-center boundary `theta_{m_schur}(z) == th_terminal`
         # at every real-frequency point `z = omega + i * eta_val`!
@@ -698,17 +708,18 @@ def _build_default_model(
 
 def _matsubara_sigma_vector(gv: np.ndarray, sigma_err: Any, n_iw: int) -> np.ndarray:
     """`(2 n_iw,)` error vector `[sigma(Re G_n); sigma(Im G_n)]` used by MaxEnt."""
+    gv_scale = max(1.0e-30, float(np.max(np.abs(gv))))
     if sigma_err is None:
         # Default precision floor for deterministic Matsubara inputs (ED, DMFT, FLEX)
-        s_val = max(1.0e-9, 1.5e-6 * float(np.max(np.abs(gv))))
+        s_val = max(1.0e-30, 1.5e-6 * gv_scale)
         return np.full(2 * n_iw, s_val, dtype=np.float64)
     if isinstance(sigma_err, (float, int, np.floating, np.integer)):
-        return np.full(2 * n_iw, max(1.0e-10, float(sigma_err)), dtype=np.float64)
+        return np.full(2 * n_iw, max(1.0e-30, float(sigma_err)), dtype=np.float64)
     se_arr = np.asarray(sigma_err, dtype=np.float64).reshape(-1)
     if se_arr.size == n_iw:
-        return np.maximum(1.0e-10, np.concatenate([se_arr, se_arr]))
+        return np.maximum(1.0e-30, np.concatenate([se_arr, se_arr]))
     if se_arr.size == 2 * n_iw:
-        return np.maximum(1.0e-10, se_arr)
+        return np.maximum(1.0e-30, se_arr)
     raise ValueError(f"sigma_err length must be 1, {n_iw}, or {2 * n_iw} (got {se_arr.size}).")
 
 
@@ -796,17 +807,17 @@ def continue_maxent(
         if norm_m0 is not None:
             m0 = float(norm_m0)
         elif abs(float(wn[0])) <= 1.0e-14:
-            m0 = max(1.0e-12, float(np.real(gv[0])))
+            m0 = max(1.0e-30, float(np.real(gv[0])))
         else:
             # Omega = 0 was not provided: extrapolate chi(0) from lowest positive frequencies for default-model scale
             # and do NOT clamp the sum rule to chi(i*Omega_1)!
-            x0 = max(1.0e-12, float(np.real(gv[0])))
-            if wn.size >= 2 and float(np.real(gv[1])) > 1.0e-12 and float(np.real(gv[0])) > float(np.real(gv[1])):
+            x0 = max(1.0e-30, float(np.real(gv[0])))
+            if wn.size >= 2 and float(np.real(gv[1])) > 1.0e-30 and float(np.real(gv[0])) > float(np.real(gv[1])):
                 w0_s, w1_s = float(wn[0]), float(wn[1])
                 y0_inv, y1_inv = 1.0 / float(np.real(gv[0])), 1.0 / float(np.real(gv[1]))
                 slope_w = (y1_inv - y0_inv) / max(1.0e-15, w1_s - w0_s)
                 y_at_0_inv = y0_inv - slope_w * w0_s
-                m0 = max(x0, 1.0 / y_at_0_inv) if y_at_0_inv > 1.0e-9 else x0
+                m0 = max(x0, 1.0 / y_at_0_inv) if y_at_0_inv > 1.0e-30 else x0
             else:
                 m0 = x0
             eff_enforce_sum_rule = False
@@ -814,7 +825,7 @@ def continue_maxent(
                 "Bosonic Matsubara input omits Omega=0 without norm_m0; static sum rule chi(0) was not pinned to chi(i*Omega_1)."
             )
         c_est = 0.0
-    m0 = max(1.0e-14, m0)
+    m0 = max(1.0e-30, m0)
 
     se_vec = _matsubara_sigma_vector(gv, sigma_err, n_iw)
 
@@ -894,6 +905,8 @@ def continue_maxent(
             return c2 + al * sj
 
         f_cur = _eval_obj(u_vec)
+        g_data_scale = max(1.0, al, float(np.linalg.norm(b_vt_y)))
+        g_phi_scale = max(1.0, al, float(np.linalg.norm(b_vt_y)) * max(1.0e-12, m0))
         # Bryan (1990) Levenberg-Marquardt damped Newton solve of `F_alpha(a(u)) = 0` in `R^{s_b}`!
         for _it in range(300):
             log_ratio = np.clip(u_basis @ u_vec, -500.0, 80.0)
@@ -914,7 +927,7 @@ def continue_maxent(
 
             gnorm = float(np.linalg.norm(g_u))
             gnorm_phi = float(np.linalg.norm(m_u @ g_u))
-            if gnorm <= 1.0e-7 * max(1.0, al) or gnorm_phi <= 1.0e-8 * max(1.0, al):
+            if gnorm <= 1.0e-9 * g_data_scale or gnorm_phi <= 1.0e-10 * g_phi_scale:
                 converged_al = True
                 break
 
@@ -937,7 +950,9 @@ def continue_maxent(
                     f_cur = f_try
                     mu_lm = 0.0 if mu_lm <= 1.0e-4 * max(1.0, al) else 0.1 * mu_lm
                     accepted = True
-                    if df <= 1.0e-14 * max(1.0, abs(f_cur)) and gnorm_phi <= 1.0e-5 * max(1.0, al):
+                    if df <= 1.0e-13 * max(1.0, abs(f_cur)) and (
+                        gnorm <= 1.0e-7 * g_data_scale or gnorm_phi <= 1.0e-7 * g_phi_scale
+                    ):
                         converged_al = True
                     break
                 mu_lm = max(
@@ -947,7 +962,9 @@ def continue_maxent(
 
             if converged_al or not accepted:
                 if not converged_al:
-                    converged_al = bool(gnorm_phi <= 1.0e-5 * max(1.0, al))
+                    converged_al = bool(
+                        gnorm <= 1.0e-7 * g_data_scale or gnorm_phi <= 1.0e-7 * g_phi_scale
+                    )
                 break
 
         lr_f = np.clip(u_basis @ u_vec, -500.0, 80.0)
@@ -1124,7 +1141,7 @@ def continue_pade(
     statistics: str = "fermionic",
     eta_meV: float | None = None,
     norm_m0: float | None = None,
-    n_pade_points: int = 14,
+    n_pade_points: int | str | None = "auto",
     project_noisy: bool = False,
     sigma_err: Sequence[float] | np.ndarray | None = None,
     decimal_prec: int = 80,
@@ -1165,21 +1182,37 @@ def continue_pade(
     warnings_list: List[str] = []
     gv_work = gv_full.copy()
     projected = False
-    if project_noisy and (pick_causal is False or sigma_err is not None):
-        projected = True
-        gv_work, _, _ = project_onto_causal_cone(
-            wn_full,
-            gv_full,
-            statistics=stat,
-            omegas_aux_meV=w_real,
-            sigma_err=sigma_err,
-            target_m0=m0,
-        )
-        warnings_list.append("Applied causal-cone denoising prior to Thiele Padé interpolation.")
+    if project_noisy:
+        # Only project onto the causal cone when sigma_err is explicitly supplied or the Pick
+        # causality violation is meaningfully larger than numerical/rounding noise (~1e-4 relative).
+        needs_proj = False
+        if sigma_err is not None:
+            needs_proj = True
+        elif pick_causal is False and pick_min_ev is not None:
+            pick_scale = max(1.0, float(np.max(np.abs(gv_full))))
+            max_pref = int(pick_d["max_causal_prefix"])
+            if pick_min_ev < -1.0e-3 * pick_scale or max_pref < min(4, int(wn_full.size)):
+                needs_proj = True
+        if needs_proj:
+            projected = True
+            gv_work, _, _ = project_onto_causal_cone(
+                wn_full,
+                gv_full,
+                statistics=stat,
+                omegas_aux_meV=w_real,
+                sigma_err=sigma_err,
+                target_m0=m0,
+            )
+            warnings_list.append("Applied causal-cone denoising prior to Thiele Padé interpolation.")
 
     # Use strictly upper-half-plane Matsubara nodes (+i*w_n / +i*Omega_m) so the rational approximant
     # can represent continuous branch cuts on the real axis without forcing Im R(w) == 0!
-    n_pos = min(int(wn_full.size), max(4, int(n_pade_points)))
+    n_avail = int(wn_full.size)
+    auto_pade = n_pade_points is None or (isinstance(n_pade_points, str) and n_pade_points.strip().lower() == "auto")
+    if auto_pade:
+        n_pos = min(n_avail, 48)
+    else:
+        n_pos = min(n_avail, max(4, int(n_pade_points)))
     z_pts_f: List[complex] = [1j * float(wn_full[j]) for j in range(n_pos)]
     u_pts_f: List[complex] = [complex(gv_work[j]) for j in range(n_pos)]
 
@@ -1222,17 +1255,68 @@ def continue_pade(
                 break
             g_cur = nxt
 
-        m_cf = len(a_coeffs)
+        m_max_cf = len(a_coeffs)
         d_eta = decimal.Decimal(repr(eta_val))
-        ret_raw = np.empty(w_real.size, dtype=np.complex128)
-        for iw, wv in enumerate(w_real):
-            zev = _DecComplex(decimal.Decimal(repr(float(wv))), d_eta)
-            # Continued fraction `a_0 / (1 + (z - z_0) a_1 / (1 + (z - z_1) a_2 / ...))`
-            tail = c_one
-            for p in range(m_cf - 1, 0, -1):
-                tail = c_one + ((zev - z_kept[p - 1]) * a_coeffs[p]) / tail
-            val = a_coeffs[0] / tail
-            ret_raw[iw] = val.to_complex()
+
+        def _eval_cf(depth: int, z_list: Sequence[_DecComplex]) -> np.ndarray:
+            out_arr = np.empty(len(z_list), dtype=np.complex128)
+            for idx_z, zev in enumerate(z_list):
+                tail = c_one
+                for p in range(depth - 1, 0, -1):
+                    tail = c_one + ((zev - z_kept[p - 1]) * a_coeffs[p]) / tail
+                if tail.abs_sq() <= decimal.Decimal("1e-120"):
+                    out_arr[idx_z] = complex(float("nan"), float("nan"))
+                else:
+                    out_arr[idx_z] = (a_coeffs[0] / tail).to_complex()
+            return out_arr
+
+        z_real_dec = [_DecComplex(decimal.Decimal(repr(float(wv))), d_eta) for wv in w_real]
+
+        if auto_pade and m_max_cf >= 10:
+            cand_depths = sorted({d for d in (12, 16, 20, 26, 32, 40, m_max_cf) if 4 <= d <= m_max_cf})
+            # Holdout Matsubara frequencies beyond each candidate depth (or top tail if d == n_avail)
+            gv_scale = max(1.0e-30, float(np.max(np.abs(gv_work))))
+            best_score = (1, float("inf"), float("inf"))
+            best_m = m_max_cf
+            best_ret: np.ndarray | None = None
+            for d_cand in cand_depths:
+                ret_c = _eval_cf(d_cand, z_real_dec)
+                if not np.all(np.isfinite(ret_c)):
+                    continue
+                if stat == "fermionic":
+                    a_c = (-1.0 / math.pi) * np.imag(ret_c)
+                    neg_f = float(
+                        np.sum(dw * np.maximum(0.0, -a_c)) / max(1.0e-300, float(np.sum(dw * np.abs(a_c))))
+                    )
+                else:
+                    ci_c = np.imag(ret_c)
+                    b_c = np.where(np.abs(w_real) >= 1.0e-8, ci_c / np.where(np.abs(w_real) >= 1.0e-8, math.pi * w_real, 1.0), 0.0)
+                    neg_f = float(
+                        np.sum(dw * np.maximum(0.0, -b_c)) / max(1.0e-300, float(np.sum(dw * np.abs(b_c))))
+                    )
+                # Evaluate holdout Matsubara residual on up to 8 points beyond d_cand
+                if d_cand < n_avail:
+                    ho_idx = np.linspace(d_cand, n_avail - 1, min(8, n_avail - d_cand), dtype=int)
+                    z_ho = [_DecComplex(d_zero, decimal.Decimal(repr(float(wn_full[j])))) for j in ho_idx]
+                    g_ho = _eval_cf(d_cand, z_ho)
+                    if not np.all(np.isfinite(g_ho)):
+                        ho_err = float("inf")
+                    else:
+                        ho_err = float(np.max(np.abs(g_ho - gv_work[ho_idx]))) / gv_scale
+                else:
+                    ho_err = 0.0
+                # Strongly prefer pole-stable causal approximants (neg_f < 1e-3), then smallest holdout residual
+                is_bad = 0 if neg_f < 1.0e-3 else 1
+                score = (is_bad, ho_err + 10.0 * neg_f, -float(d_cand))
+                if score < best_score:
+                    best_score = score
+                    best_m = d_cand
+                    best_ret = ret_c
+            m_cf = best_m
+            ret_raw = best_ret if best_ret is not None else _eval_cf(m_max_cf, z_real_dec)
+        else:
+            m_cf = m_max_cf
+            ret_raw = _eval_cf(m_cf, z_real_dec)
 
     if stat == "fermionic":
         raw_a = (-1.0 / math.pi) * np.imag(ret_raw)
@@ -1578,11 +1662,26 @@ def _continue_scalar_self_energy(
     Continues a diagonal/eigenband dynamical self-energy `Sigma(i*w_n) = Sigma_inf + Sigma_dyn(i*w_n)`
     to `Sigma^R(w + i*eta)` by extracting `Sigma_inf` and the exact 1st moment `Sigma_1 = -w_n Im Sigma(i*w_n) >= 0`.
     """
-    # High-frequency Hartree-Fock asymptote `Sigma_inf` & spectral weight `Sigma_1` from top Matsubara tail
-    n_tail = min(4, max(1, int(wn_pos.size) // 4))
-    sig_inf = float(np.mean(np.real(sig_pos[-n_tail:])))
+    # High-frequency asymptotic expansion on the top Matsubara tail:
+    #   Re Sigma(i w_n) = Sigma_inf - c_2 / w_n^2 + c_4 / w_n^4
+    #   -w_n Im Sigma(i w_n) = c_1 - c_3 / w_n^2 + c_5 / w_n^4
+    # Fitting up to O(1/w_n^4) removes asymmetric-tail bias in Sigma_inf and c_1.
+    n_iw_s = int(wn_pos.size)
+    n_tail = min(n_iw_s, max(6, n_iw_s // 4))
+    w_t = wn_pos[-n_tail:]
+    inv_w2 = 1.0 / (w_t * w_t)
+    if n_tail >= 4:
+        design_t = np.column_stack([np.ones_like(w_t), -inv_w2, inv_w2 * inv_w2])
+        coef_re, _, _, _ = np.linalg.lstsq(design_t, np.real(sig_pos[-n_tail:]), rcond=None)
+        coef_im, _, _, _ = np.linalg.lstsq(design_t, -w_t * np.imag(sig_pos[-n_tail:]), rcond=None)
+        sig_inf = float(coef_re[0])
+        sig_1 = float(coef_im[0])
+        if not math.isfinite(sig_1) or sig_1 <= 0.0:
+            sig_1 = float(np.mean(-w_t * np.imag(sig_pos[-n_tail:])))
+    else:
+        sig_inf = float(np.mean(np.real(sig_pos[-n_tail:])))
+        sig_1 = float(np.mean(-w_t * np.imag(sig_pos[-n_tail:])))
     sig_dyn = sig_pos - sig_inf
-    sig_1 = float(np.mean(-wn_pos[-n_tail:] * np.imag(sig_dyn[-n_tail:])))
     if sig_1 <= 1.0e-10 or float(np.max(np.abs(np.imag(sig_dyn)))) <= 1.0e-11:
         return np.full(w_real.size, sig_inf, dtype=np.complex128)
 
@@ -2144,14 +2243,6 @@ def continue_dynamic_susceptibility(
     else:
         q_list = [(int(i1) % n1, int(i2) % n2) for i1, i2 in q_indices]
 
-    if omegas_meV is None:
-        w_lim = max(25.0, min(600.0, 2.0 * float(np.max(wm)) if wm.size > 1 else 100.0))
-        w_real = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
-    else:
-        w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
-    n_q = len(q_list)
-    n_w = int(w_real.size)
-
     # Identify density-pair indices `(a, a)` in `PairBasis` for physical total susceptibility `sum_{a,b} chi_{(aa),(bb)}`
     if pb is not None:
         dens_mask = np.asarray(pb.first) == np.asarray(pb.second)
@@ -2162,6 +2253,52 @@ def continue_dynamic_susceptibility(
     mode = str(pair_trace_mode).strip().lower()
     if mode not in ("total_density_trace", "leading_eigenmode"):
         raise ValueError(f"pair_trace_mode must be 'total_density_trace' or 'leading_eigenmode' (got {pair_trace_mode!r}).")
+
+    # Pre-extract scalar susceptibilities so automatic frequency window scales with spectral moments / decay
+    scalar_q_list: List[np.ndarray] = []
+    c2_q_list: List[float | None] = []
+    for i1, i2 in q_list:
+        xq_m = x_arr[:, i1, i2]
+        if mode == "leading_eigenmode":
+            x0_h = 0.5 * (xq_m[0] + np.conj(xq_m[0].T))
+            _ev, ec = np.linalg.eigh(x0_h)
+            v_lead = ec[:, -1]
+            s_iw = np.einsum("a,mab,b->m", np.conj(v_lead), xq_m, v_lead)
+            c2_v = float(np.real(np.conj(v_lead) @ c2_arr[i1, i2] @ v_lead)) if c2_arr is not None else None
+        else:
+            sub_iw = xq_m[:, dens_idx][:, :, dens_idx]
+            s_iw = np.sum(sub_iw, axis=(1, 2))
+            c2_v = float(np.real(np.sum(c2_arr[i1, i2][np.ix_(dens_idx, dens_idx)]))) if c2_arr is not None else None
+        scalar_q_list.append(s_iw)
+        c2_q_list.append(c2_v)
+
+    if omegas_meV is None:
+        w_char_est = 0.0
+        for s_iw, c2_v in zip(scalar_q_list, c2_q_list):
+            c0_v = float(np.real(s_iw[0]))
+            if c0_v <= 1.0e-30:
+                continue
+            if c2_v is not None and c2_v > 0.0:
+                w_char_est = max(w_char_est, math.sqrt(c2_v / c0_v))
+            elif n_wm > 2:
+                c2_tail = float((wm[-1] ** 2) * np.real(s_iw[-1]))
+                if c2_tail > 0.0:
+                    w_char_est = max(w_char_est, math.sqrt(c2_tail / c0_v))
+                # Also estimate half-decay scale of Re chi(i*Omega_m)
+                re_s = np.real(s_iw)
+                below_half = np.where(re_s <= 0.5 * c0_v)[0]
+                if below_half.size > 0:
+                    w_char_est = max(w_char_est, float(wm[int(below_half[0])]))
+        if w_char_est > 0.0:
+            w_lim = max(25.0, 3.5 * w_char_est)
+        else:
+            w_lim = max(25.0, 2.0 * float(np.max(wm)) if wm.size > 1 else 100.0)
+        w_real = np.linspace(-w_lim, +w_lim, 301, dtype=np.float64)
+    else:
+        w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    n_q = len(q_list)
+    n_w = int(w_real.size)
+    dw_real = _trapezoid_weights(w_real)
 
     q_frac = np.array([[float(i1) / float(n1), float(i2) / float(n2)] for i1, i2 in q_list], dtype=np.float64)
     chi_im_out = np.zeros((n_q, n_w), dtype=np.float64)
@@ -2175,51 +2312,45 @@ def continue_dynamic_susceptibility(
     i_zero = int(np.argmin(np.abs(w_real)))
 
     all_input_causal = True
+    susc_warnings: List[str] = []
     for iq, (i1, i2) in enumerate(q_list):
-        xq_m = x_arr[:, i1, i2]  # (N_W, P, P)
-        if mode == "leading_eigenmode":
-            x0_h = 0.5 * (xq_m[0] + np.conj(xq_m[0].T))
-            _ev, ec = np.linalg.eigh(x0_h)
-            v_lead = ec[:, -1]
-            scalar_iw = np.einsum("a,mab,b->m", np.conj(v_lead), xq_m, v_lead)
-            if c2_arr is not None and c2_tgt is not None:
-                c2_tgt[iq] = float(np.real(np.conj(v_lead) @ c2_arr[i1, i2] @ v_lead))
-        else:
-            sub_iw = xq_m[:, dens_idx][:, :, dens_idx]
-            scalar_iw = np.sum(sub_iw, axis=(1, 2))
-            if c2_arr is not None and c2_tgt is not None:
-                c2_sub = c2_arr[i1, i2][np.ix_(dens_idx, dens_idx)]
-                c2_tgt[iq] = float(np.real(np.sum(c2_sub)))
+        scalar_iw = scalar_q_list[iq]
+        if c2_tgt is not None and c2_q_list[iq] is not None:
+            c2_tgt[iq] = float(c2_q_list[iq])
 
         chi0_val = float(np.real(scalar_iw[0]))
         st_tgt[iq] = chi0_val
         # Audit bosonic Matsubara causality: Re chi(i*Omega_m) >= 0 and non-increasing with Omega_m >= 0
         ord_wm = np.argsort(wm)
         re_ord = np.real(scalar_iw[ord_wm])
-        scale_c = max(1.0, float(np.max(np.abs(re_ord))))
-        if (
-            float(np.min(re_ord)) < -1.0e-8 * scale_c
-            or (re_ord.size >= 2 and float(np.max(np.diff(re_ord))) > 1.0e-6 * scale_c)
-        ):
+        scale_c = float(np.max(np.abs(re_ord)))
+        if sigma_err is not None:
+            se_s = float(sigma_err) if isinstance(sigma_err, (int, float, np.floating, np.integer)) else float(np.max(np.asarray(sigma_err, dtype=np.float64)))
+            neg_viol = float(np.min(re_ord)) < -3.5 * se_s
+            mono_viol = re_ord.size >= 2 and float(np.max(np.diff(re_ord))) > 3.5 * math.sqrt(2.0) * se_s
+        else:
+            neg_viol = scale_c > 0.0 and float(np.min(re_ord)) < -1.0e-8 * scale_c
+            mono_viol = scale_c > 0.0 and re_ord.size >= 2 and float(np.max(np.diff(re_ord))) > 1.0e-6 * scale_c
+        if neg_viol or mono_viol:
             all_input_causal = False
+            msg_c = (
+                f"Bosonic Matsubara susceptibility at q_index=({i1},{i2}) violates causal monotonicity/positivity "
+                "(Re chi(i*Omega_m) must be non-negative and non-increasing with Omega_m)."
+            )
+            susc_warnings.append(msg_c)
             import warnings as _warnings
 
-            _warnings.warn(
-                f"Bosonic Matsubara susceptibility at q_index=({i1},{i2}) violates causal monotonicity/positivity "
-                "(Re chi(i*Omega_m) must be non-negative and non-increasing with Omega_m).",
-                UserWarning,
-                stacklevel=2,
-            )
-        if chi0_val <= 1.0e-12:
+            _warnings.warn(msg_c, UserWarning, stacklevel=2)
+        if chi0_val <= 1.0e-30:
             continue
 
         # Estimate default spectral width from `sqrt(C_2 / chi(0))` when available!
         def_w: float | None = None
-        if c2_tgt is not None and c2_tgt[iq] > 1.0e-10:
+        if c2_tgt is not None and c2_tgt[iq] > 1.0e-30:
             def_w = max(1.0, math.sqrt(float(c2_tgt[iq]) / chi0_val))
         elif n_wm > 2:
             c2_est = float((wm[-1] ** 2) * np.real(scalar_iw[-1]))
-            if c2_est > 1.0e-10:
+            if c2_est > 1.0e-30:
                 def_w = max(1.0, math.sqrt(c2_est / chi0_val))
 
         if str(method).strip().lower() == "maxent":
@@ -2251,11 +2382,28 @@ def continue_dynamic_susceptibility(
         st_meas[iq] = float(res_q.zero_moment_measured)
         c2_meas[iq] = float(res_q.second_moment_measured)
 
-    max_sr_err = float(np.max(np.abs(st_meas - st_tgt) / np.maximum(1.0e-12, st_tgt)))
+        # Check for spectral weight pile-up near +-omega_max
+        w_abs_edge = float(np.max(np.abs(w_real)))
+        tot_b_wt = float(np.sum(dw_real * np.maximum(0.0, b_rel_out[iq])))
+        if tot_b_wt > 0.0 and w_abs_edge > 0.0:
+            edge_mask = np.abs(w_real) >= 0.9 * w_abs_edge
+            edge_frac = float(np.sum(dw_real[edge_mask] * np.maximum(0.0, b_rel_out[iq][edge_mask]))) / tot_b_wt
+            if edge_frac > 0.05:
+                msg_e = (
+                    f"Susceptibility spectral weight piles up near the frequency window edge +- {w_abs_edge:.1f} meV "
+                    f"({100.0 * edge_frac:.1f}% in outer 10%); widen omegas_meV."
+                )
+                susc_warnings.append(msg_e)
+                import warnings as _warnings
+
+                _warnings.warn(msg_e, UserWarning, stacklevel=2)
+
+    max_sr_err = float(np.max(np.abs(st_meas - st_tgt) / np.maximum(1.0e-30, st_tgt)))
     audit: Dict[str, Any] = {
         "num_q_points": n_q,
         "max_static_sum_rule_rel_error": max_sr_err,
         "all_dissipative_causal": bool(all_input_causal and np.min(b_rel_out) >= -1.0e-14),
+        "warnings": susc_warnings,
     }
     if c2_tgt is not None:
         nz = c2_tgt > 1.0e-8

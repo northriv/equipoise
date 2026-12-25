@@ -191,10 +191,15 @@ inline void stabilize_irreducible_factor_inplace(const cd* l_raw, const cd* deno
     for (int t = 0; t < n_t; ++t) {
         const cd dn = denom[t];
         const double dn_abs = std::abs(dn);
-        if (dn_abs <= 1.0e-12) {
+        if (!std::isfinite(dn_abs) || dn_abs <= 1.0e-12) {
             tilde_out[t] = cd(1.0, 0.0);
         } else {
-            tilde_out[t] = l_raw[t] / dn;
+            const cd ratio = l_raw[t] / dn;
+            if (!std::isfinite(ratio.real()) || !std::isfinite(ratio.imag())) {
+                tilde_out[t] = cd(1.0, 0.0);
+            } else {
+                tilde_out[t] = ratio;
+            }
         }
     }
 }

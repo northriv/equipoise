@@ -145,6 +145,8 @@ EXTENDED_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
     "Sn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Sn2+", "aqueous", {"Sn": 1.0}, -27.2, +2),
     "Sn(OH)6^2-": PourbaixSpeciesSpec.from_kJ_per_mol("Sn(OH)6^2-", "aqueous", {"Sn": 1.0, "O": 6.0, "H": 6.0}, -1296.2, -2),
     "Pb2+": PourbaixSpeciesSpec.from_kJ_per_mol("Pb2+", "aqueous", {"Pb": 1.0}, -24.43, +2),
+    "HPbO2-": PourbaixSpeciesSpec.from_kJ_per_mol("HPbO2-", "aqueous", {"Pb": 1.0, "O": 2.0, "H": 1.0}, -338.42, -1),
+    "PbO3^2-": PourbaixSpeciesSpec.from_kJ_per_mol("PbO3^2-", "aqueous", {"Pb": 1.0, "O": 3.0}, -277.6, -2),
     "Bi3+": PourbaixSpeciesSpec.from_kJ_per_mol("Bi3+", "aqueous", {"Bi": 1.0}, +82.8, +3),
     "BiO+": PourbaixSpeciesSpec.from_kJ_per_mol("BiO+", "aqueous", {"Bi": 1.0, "O": 1.0}, -146.0, +1),
     "Br-": PourbaixSpeciesSpec.from_kJ_per_mol("Br-", "aqueous", {"Br": 1.0}, -103.96, -1),
@@ -410,6 +412,7 @@ def find_selective_leaching_window(
 
     solid_pool = [sp for sp in pool if sp.phase_type == "solid"]
     safe_phs: List[float] = []
+    incomplete_cov_phs: List[float] = []
     best_score = -math.inf
     best_ph: Optional[float] = None
     best_eh: Optional[float] = None
@@ -461,6 +464,8 @@ def find_selective_leaching_window(
         )
 
         tgt_e = r_tgt.energy_above_pourbaix_hull_meV_per_atom
+        if not r_tgt.has_complete_aqueous_coverage:
+            incomplete_cov_phs.append(ph_f)
         if tgt_e <= float(max_target_corrosion_meV_per_atom) and net_flx_aq_e >= float(
             min_flux_dissolution_meV_per_atom
         ):
@@ -473,6 +478,14 @@ def find_selective_leaching_window(
                 best_tgt_e = tgt_e
                 best_flx_e = float(net_flx_aq_e)
 
+    warnings_list: List[str] = []
+    if incomplete_cov_phs:
+        warnings_list.append(
+            f"Incomplete aqueous species coverage for target {target_phase!r} at pH={incomplete_cov_phs} "
+            "(e.g., missing alkaline anionic species for amphoteric elements at pH >= 11); "
+            "apparent target stability at those pH values may be overstated."
+        )
+
     return SelectiveLeachingWindowReport(
         target_phase=target_phase,
         flux_phase=flux_phase,
@@ -484,7 +497,7 @@ def find_selective_leaching_window(
         has_selective_window=bool(safe_phs),
         status=("selective_window_found" if safe_phs else "no_selective_window"),
         missing_aqueous_elements=(),
-        warnings=(),
+        warnings=tuple(warnings_list),
     )
 
 

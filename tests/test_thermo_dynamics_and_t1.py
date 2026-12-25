@@ -178,7 +178,15 @@ class TestThermoDynamicsAndNmrT1(unittest.TestCase):
                 {"stage": "single_ion", "shell": "t2g5", "soc": 400.0, "U": 2500.0, "hund": 300.0},
                 {"stage": "project", "keep": "lowest_kramers_doublet"},
                 {"stage": "exchange", "bonds": {"z": {"angle": 90, "t2": 150.0, "t1": 25.0, "t3": -40.0}}},
-                {"stage": "lattice", "family": "jkgamma_j3", "l1": 2, "l2": 2, "boundary": "torus", "solver": "ed"},
+                {
+                    "stage": "lattice",
+                    "family": "jkgamma_j3",
+                    "l1": 2,
+                    "l2": 2,
+                    "boundary": "torus",
+                    "solver": "ed",
+                    "lattice_vectors_angstrom": [[5.97, 0.0, 0.0], [2.985, 5.17, 0.0], [0.0, 0.0, 5.72]],
+                },
                 {
                     "stage": "observe",
                     "temperatures_K": [15.0, 60.0],

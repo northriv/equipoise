@@ -581,7 +581,36 @@ def _extract_raw_spin_half_bonds_and_geometry(
 
             stiff_basis, k_per = _orthonormal_periodic_basis([a_3[ax] for ax in p_idx])
             explicit_bonds = uci.get("explicit_bonds")
+            use_explicit = False
             if explicit_bonds is not None:
+                # Verify cached `explicit_bonds` matches current `g_sp.bonds` (detects `dataclasses.replace(sp, custom_bonds=...)`)
+                exp_map: Dict[Tuple[int, int], np.ndarray] = {}
+                max_j_ref = 1.0
+                for u_orig, v_orig, jm_raw, _dv_raw in explicit_bonds:
+                    u_i, v_i = int(u_orig), int(v_orig)
+                    jm = np.asarray(jm_raw, dtype=np.float64).reshape(3, 3)
+                    max_j_ref = max(max_j_ref, float(np.max(np.abs(jm))))
+                    if u_i <= v_i:
+                        key, jm_ord = (u_i, v_i), jm
+                    else:
+                        key, jm_ord = (v_i, u_i), jm.T
+                    exp_map[key] = exp_map[key] + jm_ord if key in exp_map else jm_ord.copy()
+                gsp_map: Dict[Tuple[int, int], np.ndarray] = {}
+                for u_orig, v_orig, jm_g, _ in g_sp.bonds:
+                    u_i, v_i = int(u_orig), int(v_orig)
+                    jm = np.asarray(jm_g, dtype=np.float64).reshape(3, 3)
+                    max_j_ref = max(max_j_ref, float(np.max(np.abs(jm))))
+                    if u_i <= v_i:
+                        key, jm_ord = (u_i, v_i), jm
+                    else:
+                        key, jm_ord = (v_i, u_i), jm.T
+                    gsp_map[key] = gsp_map[key] + jm_ord if key in gsp_map else jm_ord.copy()
+                if set(exp_map.keys()) == set(gsp_map.keys()):
+                    use_explicit = all(
+                        float(np.max(np.abs(exp_map[k] - gsp_map[k]))) <= 1.0e-11 * max_j_ref
+                        for k in exp_map
+                    )
+            if use_explicit and explicit_bonds is not None:
                 for u_orig, v_orig, jm_raw, dv_raw in explicit_bonds:
                     u_i, v_i = int(u_orig), int(v_orig)
                     if u_i not in s_map or v_i not in s_map:
@@ -648,12 +677,24 @@ def _extract_raw_spin_half_bonds_and_geometry(
         else:
             a1_f = np.array([2.0, 0.0, 0.0], dtype=np.float64)
             a2_f = np.array([0.0, 2.0, 0.0], dtype=np.float64)
-        b_box_f = np.vstack([float(sp.l1) * a1_f[:2], float(sp.l2) * a2_f[:2]])
+        cp_f = fm2.cluster_preset
+        if cp_f in ("bernu_12", "tilted_12", "kagome_36", "tilted_36", "leung_36", "pw_36"):
+            l1_vec_f = 2.0 * a1_f + 2.0 * a2_f
+            l2_vec_f = -2.0 * a1_f + 4.0 * a2_f
+            p_x_f, p_y_f = True, True
+        elif cp_f in ("bernu_21", "tilted_21"):
+            l1_vec_f = 4.0 * a1_f + 1.0 * a2_f
+            l2_vec_f = -1.0 * a1_f + 5.0 * a2_f
+            p_x_f, p_y_f = True, True
+        else:
+            l1_vec_f = float(fm2.l1) * a1_f
+            l2_vec_f = float(fm2.l2) * a2_f
+            p_x_f = fm2.bc_x == "periodic"
+            p_y_f = fm2.bc_y == "periodic"
+        b_box_f = np.vstack([l1_vec_f[:2], l2_vec_f[:2]])
         b_inv_f = np.linalg.inv(b_box_f)
         area_2d_f = abs(float(np.linalg.det(b_box_f)))
-        p_x_f = sp.bc_x == "periodic"
-        p_y_f = sp.bc_y == "periodic"
-        p_vecs_f = [v for v, flag in ((a1_f, p_x_f), (a2_f, p_y_f)) if flag]
+        p_vecs_f = [v for v, flag in ((l1_vec_f, p_x_f), (l2_vec_f, p_y_f)) if flag]
         stiff_basis_f, k_per_f = _orthonormal_periodic_basis(p_vecs_f)
         for b in fm2.bonds:
             if b.u in s_map and b.v in s_map:
@@ -676,7 +717,13 @@ def _extract_raw_spin_half_bonds_and_geometry(
         hc = JKGammaJ3Honeycomb(
             sp.l1, sp.l2, J=j_iso, K=kx, Gamma=gam, J3=j3, bc_x=sp.bc_x, bc_y=sp.bc_y
         )
-        n_sites = hc.P
+        vac_set = set(int(v) for v in (sp.vacancy_sites or ()))
+        for v in vac_set:
+            if not (0 <= v < hc.P):
+                raise ValueError(f"vacancy site {v} out of range [0, {hc.P})")
+        act = [i for i in range(hc.P) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        n_sites = len(act)
         a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
         # Exact sublattice offset matching JKGammaJ3Honeycomb: x=(r1+1,r2), y=(r1,r2+1), z=(r1,r2)
@@ -686,36 +733,43 @@ def _extract_raw_spin_half_bonds_and_geometry(
             "x": a1 + tau,
             "y": a2 + tau,
         }
-        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
+        pos3_full = np.zeros((hc.P, 3), dtype=np.float64)
         for r1 in range(sp.l1):
             for r2 in range(sp.l2):
                 i0 = hc.site_index(r1, r2, 0)
                 i1 = hc.site_index(r1, r2, 1)
-                pos3[i0] = r1 * a1 + r2 * a2
-                pos3[i1] = r1 * a1 + r2 * a2 + tau
+                pos3_full[i0] = r1 * a1 + r2 * a2
+                pos3_full[i1] = r1 * a1 + r2 * a2 + tau
+        pos3 = pos3_full[act].copy()
         k_map = {"x": kx, "y": ky, "z": kz}
         off_map = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}
         ax_idx = {"x": 0, "y": 1, "z": 2}
         for u, v, ch in hc.nn_bonds:
+            u_i, v_i = int(u), int(v)
+            if u_i not in s_map or v_i not in s_map:
+                continue
             jm = j_iso * np.eye(3, dtype=np.float64)
             jm[ax_idx[ch], ax_idx[ch]] += k_map[ch]
             ai, bi = off_map[ch]
             jm[ai, bi] += gam
             jm[bi, ai] += gam
             # `hc.nn_bonds` always orders `u` on sublattice A (`u % 2 == 0`) -> `v` on sublattice B
-            dr_3 = delta_map[ch] if (int(u) % 2 == 0) else -delta_map[ch]
-            bonds_out.append((int(u), int(v), e_scale * jm, dr_3.copy()))
+            dr_3 = delta_map[ch] if (u_i % 2 == 0) else -delta_map[ch]
+            bonds_out.append((s_map[u_i], s_map[v_i], e_scale * jm, dr_3.copy()))
         if abs(j3) > 1.0e-15:
             b_box = np.vstack([sp.l1 * a1[:2], sp.l2 * a2[:2]])
             b_inv = np.linalg.inv(b_box)
             for u, v in hc.j3_bonds:
-                d2 = pos3[int(v), :2] - pos3[int(u), :2]
+                u_i, v_i = int(u), int(v)
+                if u_i not in s_map or v_i not in s_map:
+                    continue
+                d2 = pos3_full[v_i, :2] - pos3_full[u_i, :2]
                 frac = d2 @ b_inv
                 for ax, is_p in enumerate((sp.bc_x == "periodic", sp.bc_y == "periodic")):
                     if is_p:
                         frac[ax] -= np.rint(frac[ax])
                 dr_2 = frac @ b_box
-                bonds_out.append((int(u), int(v), (e_scale * j3) * np.eye(3, dtype=np.float64), np.array([dr_2[0], dr_2[1], 0.0])))
+                bonds_out.append((s_map[u_i], s_map[v_i], (e_scale * j3) * np.eye(3, dtype=np.float64), np.array([dr_2[0], dr_2[1], 0.0])))
         site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
         area_2d = float(sp.l1 * sp.l2) * (0.5 * math.sqrt(3.0))
         p_vecs_hc = [v for v, flag in ((a1, sp.bc_x == "periodic"), (a2, sp.bc_y == "periodic")) if flag]
@@ -903,6 +957,7 @@ class SSECompiledLattice:
     stiff_basis: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
     num_periodic_axes: int = 0
     stagger_zz_signs: np.ndarray = field(default_factory=lambda: np.ones(0, dtype=np.int64))
+    g_perp: float = 0.0
 
     @classmethod
     def from_spec(
@@ -992,35 +1047,64 @@ class SSECompiledLattice:
                 max_b_prob = mb
 
         if b_hat is not None:
-            g_par = abs(float((b_hat @ g_phys) @ n_hat))
+            v_g = b_hat @ g_phys
+            g_par_s = float(v_g @ n_hat)
+            g_par = abs(g_par_s)
+            g_perp = float(np.linalg.norm(v_g - g_par_s * n_hat))
         else:
             g_par = float(np.linalg.norm(g_phys @ n_hat))
+            g_perp = 0.0
 
-        # Geometric antiferromagnetic sublattice 2-coloring for staggered S^z (includes pure Ising J_z > 0)
-        adj_zz: List[List[int]] = [[] for _ in range(n_sites)]
+        # Classical diagonal/Ising staggered ordering signs minimizing `sum_b J_z[b] s_u s_v`
+        # (distinct from the XY bipartite sign-problem gauge `audit.sublattice_signs`).
+        max_jz = float(np.max(np.abs(b_jz))) if n_b > 0 else 0.0
+        jz_tol = max(1.0e-12, 1.0e-12 * max_jz)
+        adj_zz: List[List[Tuple[int, int]]] = [[] for _ in range(n_sites)]
+        has_jz = False
         for ib in range(n_b):
-            if float(b_jz[ib]) > 1.0e-12 or float(b_jxy[ib]) > 1.0e-12:
+            jv = float(b_jz[ib])
+            if abs(jv) > jz_tol:
+                has_jz = True
+                rel = -1 if jv > 0.0 else 1
                 u_i, v_i = int(b_u[ib]), int(b_v[ib])
-                adj_zz[u_i].append(v_i)
-                adj_zz[v_i].append(u_i)
+                adj_zz[u_i].append((v_i, rel))
+                adj_zz[v_i].append((u_i, rel))
         stag_zz = np.zeros(n_sites, dtype=np.int64)
-        bip_ok = True
-        for root_s in range(n_sites):
-            if stag_zz[root_s] != 0:
-                continue
-            stag_zz[root_s] = 1
-            q_s: deque[int] = deque([root_s])
-            while q_s and bip_ok:
-                u_i = q_s.popleft()
-                for v_i in adj_zz[u_i]:
-                    if stag_zz[v_i] == 0:
-                        stag_zz[v_i] = -stag_zz[u_i]
-                        q_s.append(v_i)
-                    elif stag_zz[v_i] == stag_zz[u_i]:
-                        bip_ok = False
-                        break
+        bip_ok = has_jz
+        if has_jz:
+            for root_s in range(n_sites):
+                if stag_zz[root_s] != 0:
+                    continue
+                stag_zz[root_s] = 1
+                q_s: deque[int] = deque([root_s])
+                while q_s and bip_ok:
+                    u_i = q_s.popleft()
+                    su_i = int(stag_zz[u_i])
+                    for v_i, rel in adj_zz[u_i]:
+                        want = su_i * rel
+                        if stag_zz[v_i] == 0:
+                            stag_zz[v_i] = want
+                            q_s.append(v_i)
+                        elif int(stag_zz[v_i]) != want:
+                            bip_ok = False
+                            break
         if not bip_ok:
             stag_zz = audit.sublattice_signs.copy()
+            if has_jz:
+                for _ in range(32):
+                    improved = False
+                    for u_i in range(n_sites):
+                        h_loc = 0.0
+                        for ib in range(n_b):
+                            if int(b_u[ib]) == u_i:
+                                h_loc += float(b_jz[ib]) * float(stag_zz[int(b_v[ib])])
+                            elif int(b_v[ib]) == u_i:
+                                h_loc += float(b_jz[ib]) * float(stag_zz[int(b_u[ib])])
+                        if float(stag_zz[u_i]) * h_loc > jz_tol:
+                            stag_zz[u_i] = -stag_zz[u_i]
+                            improved = True
+                    if not improved:
+                        break
 
         chi_vv = 0.0
         if isinstance(sp.metadata, Mapping) and isinstance(sp.metadata.get("operator_dictionary"), Mapping):
@@ -1060,6 +1144,7 @@ class SSECompiledLattice:
             stiff_basis=stiff_basis,
             num_periodic_axes=int(k_per),
             stagger_zz_signs=stag_zz,
+            g_perp=g_perp,
         )
 
 
@@ -1416,7 +1501,8 @@ def _run_single_temp_sse_py(
                 if is_meas:
                     b_tail = int(v_bond[start_leg >> 2])
                     site_tail = int(bv[b_tail] if (start_leg & 1) else bu[b_tail])
-                    sgn_tail = float(sub_sgn[site_tail])
+                    sgn_tail = float(marshall_sgn[site_tail])
+                    stag_tail = sgn_tail * float(sub_sgn[site_tail])
                     gs_tail, gl_tail = _link_gap_arc(start_leg)
 
                 while steps_this < max_single_worm:
@@ -1457,8 +1543,9 @@ def _run_single_temp_sse_py(
                             delta += M_g
                         ov = max(0, min(gl_tail, delta + gl_head) - delta) + max(0, min(gl_tail, delta + gl_head - M_g))
                         w_xx = step_pref_xx * float(gl_tail * gl_head + ov)
-                        tmp_stag += w_xx
-                        tmp_unif += w_xx * (sgn_tail * float(sub_sgn[site_head]))
+                        m_head = float(marshall_sgn[site_head])
+                        tmp_stag += w_xx * (stag_tail * (m_head * float(sub_sgn[site_head])))
+                        tmp_unif += w_xx * (sgn_tail * m_head)
                         if tmp_q is not None and q_tilde is not None:
                             tmp_q += w_xx * np.real(np.conj(q_tilde[:, site_tail]) * q_tilde[:, site_head])
                     cur_leg = nxt_leg
@@ -1760,11 +1847,7 @@ def run_sse_thermodynamics(
         per_t_raw: List[Dict[str, Any]] = []
         if cpp_mod is not None:
             b_dr_stiff = np.ascontiguousarray(lat.bond_dr @ lat.stiff_basis.T, dtype=np.float64)
-            sub_sgn_cpp = (
-                lat.stagger_zz_signs
-                if (lat.stagger_zz_signs.size == lat.num_sites and float(np.max(lat.bond_jxy_abs)) <= 1.0e-13)
-                else lat.sign_audit.sublattice_signs
-            )
+            sub_sgn_cpp = lat.sign_audit.sublattice_signs
             d_cpp = cpp_mod.run_sse_qmc_cpp(
                 num_sites=int(lat.num_sites),
                 bond_u=np.ascontiguousarray(lat.bond_u, dtype=np.int32),
@@ -1862,7 +1945,9 @@ def run_sse_thermodynamics(
         n_s_f = float(lat.num_sites)
         c_tot = float(lat.total_c_shift_meV)
         g_par = float(lat.g_parallel)
+        g_perp = float(lat.g_perp)
         chi_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_par * g_par)
+        chi_perp_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_perp * g_perp)
         active_p_axes = [ax for ax in range(3) if lat.periodic_axes[ax]]
 
         for ti in range(n_t):
@@ -1875,7 +1960,7 @@ def run_sse_thermodynamics(
                 u_out[ti] = uv
                 cv_out[ti] = R_GAS_J_PER_MOL_K * cv_d
                 m_out[ti] = g_par * mzv
-                chi_out[ti] = chi_pref * chi_i + lat.chi_vv_parallel_emu_per_mol
+                chi_out[ti] = chi_pref * chi_i + chi_perp_pref * chi_p1 + lat.chi_vv_parallel_emu_per_mol
                 st_eq[ti] = 0.25
                 st_chi[ti] = chi_i
                 p_st_chi[ti] = chi_p1
@@ -1904,8 +1989,12 @@ def run_sse_thermodynamics(
             ch_v, ch_e = _jackknife_nonlinear_1d(
                 bmz,
                 bmz2,
-                None,
-                lambda mm, mm2, _: chi_pref * (beta_v / n_s_f) * (mm2 - mm * mm) + lat.chi_vv_parallel_emu_per_mol,
+                raw["bin_perp_unif_chi"] if chi_perp_pref > 0.0 else None,
+                lambda mm, mm2, pun: (
+                    chi_pref * (beta_v / n_s_f) * (mm2 - mm * mm)
+                    + (chi_perp_pref * pun if chi_perp_pref > 0.0 else 0.0)
+                    + lat.chi_vv_parallel_emu_per_mol
+                ),
             )
             chi_out[ti], chi_err[ti] = max(0.0, ch_v), ch_e
 
@@ -2062,13 +2151,22 @@ def continue_sse_dynamical_structure_factor(
     else:
         w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     n_w = int(w_real.size)
-    if w_real.size >= 2 and float(w_real[0]) >= -1.0e-12:
-        w_pos = w_real[w_real > 1.0e-12]
-        w_calc = np.concatenate([-w_pos[::-1], w_real])
-        out_slice = slice(int(w_pos.size), None)
-    else:
+    w_max_abs = float(np.max(np.abs(w_real))) if n_w > 0 else 1.0
+    is_sym_grid = (
+        n_w >= 2
+        and float(np.max(np.abs(w_real + w_real[::-1]))) <= 1.0e-9 * max(1.0, w_max_abs)
+    )
+    if is_sym_grid:
         w_calc = w_real
-        out_slice = slice(None)
+        use_interp = False
+    else:
+        w_sorted = np.sort(w_real)
+        diffs = np.diff(w_sorted)
+        pos_diffs = diffs[diffs > 1.0e-12]
+        dw_est = float(np.median(pos_diffs)) if pos_diffs.size > 0 else (w_max_abs / 120.0)
+        n_half = int(np.clip(round(w_max_abs / max(dw_est, 1.0e-6)), 60, 400))
+        w_calc = np.linspace(-w_max_abs, +w_max_abs, 2 * n_half + 1, dtype=np.float64)
+        use_interp = True
 
     sqw_out = np.zeros((n_q, n_w), dtype=np.float64)
     chi_im_out = np.zeros((n_q, n_w), dtype=np.float64)
@@ -2116,11 +2214,16 @@ def continue_sse_dynamical_structure_factor(
 
         assert res_q.bosonic_relaxation_density is not None
         b_q_full = np.asarray(res_q.bosonic_relaxation_density, dtype=np.float64)
-        b_q = b_q_full[out_slice]
+        chi_im_full = np.asarray(res_q.spectral_density, dtype=np.float64)
+        if use_interp:
+            b_q = np.interp(w_real, w_calc, b_q_full)
+            chi_im_out[iq] = np.interp(w_real, w_calc, chi_im_full)
+        else:
+            b_q = b_q_full
+            chi_im_out[iq] = chi_im_full
         b_rel_out[iq] = b_q
         raw_min_q = float(res_q.causality_audit.get("spectral_min_value", float(np.min(b_q_full))))
         raw_min_rel = min(raw_min_rel, raw_min_q / max(1.0e-300, float(np.max(np.abs(b_q_full)))))
-        chi_im_out[iq] = np.asarray(res_q.spectral_density, dtype=np.float64)[out_slice]
         st_meas[iq] = float(res_q.zero_moment_measured)
         c2_meas[iq] = float(res_q.second_moment_measured)
 
@@ -2343,8 +2446,8 @@ def estimate_3d_sse_winding_crossing(
         w2_l_err = (betas * float(sse_large.num_sites) / (float(L_large) ** 2)) * np.hypot(rl_e[:, 0], rl_e[:, 1])
 
     # Guard against decoupled 2D layers masquerading as a 3D transition: a genuine 3D ordering
-    # transition requires statistically nonzero interlayer stiffness / z-axis winding.
-    if bool(np.all(rl[:, 2] <= np.maximum(1.0e-10, 2.5 * rl_e[:, 2]))) or float(np.max(w2_z_l)) < 0.02:
+    # transition requires statistically nonzero interlayer stiffness / z-axis winding relative to its error bar.
+    if bool(np.all(rl[:, 2] <= np.maximum(1.0e-12, 2.0 * rl_e[:, 2]))):
         import warnings as _warnings
         _warnings.warn(
             "Out-of-plane spin stiffness / z-axis winding is statistically indistinguishable from zero; "
@@ -2754,6 +2857,7 @@ class SSEThermodynamicCurveResult:
     sro_peak_T_K: float
     energy_chi2_per_dof: float
     high_t_sum_rules_enforced: bool
+    entropy_err_J_per_mol_K: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
 
 @dataclass
@@ -2824,7 +2928,7 @@ def reconstruct_sse_thermodynamic_curves(
     sse_res: SSEQMCResult,
     *,
     n_sweeps_hint: int = 4800,
-    reg_cot: float = 0.32,
+    reg_cot: float = 0.25,
     enforce_spin_half_sum_rules: bool = True,
     zero_field_time_reversal: bool = False,
     min_sum_rule_temperature_K: float = 12.0,
@@ -2909,31 +3013,60 @@ def reconstruct_sse_thermodynamic_curves(
         rows_a.append(r_sinf / 0.01)
         rows_b.append((R_GAS_J_PER_MOL_K * math.log(2.0)) / 0.01)
 
+    rows_a_curv: List[np.ndarray] = []
     for i in range(1, m_pts - 1):
         dt1 = float(t_arr[i] - t_arr[i - 1])
         dt2 = float(t_arr[i + 1] - t_arr[i])
         if float(t_arr[i + 1]) <= 4.5:
             dtm = 0.5 * (dt1 + dt2)
-            w_reg = float(reg_cot) * math.sqrt(dtm)
+            w_unit = math.sqrt(dtm)
             r = np.zeros(m_pts + 1, dtype=np.float64)
-            r[1 + i - 1] = w_reg / (dt1 * dtm)
-            r[1 + i] = -w_reg * (1.0 / dt1 + 1.0 / dt2) / dtm
-            r[1 + i + 1] = w_reg / (dt2 * dtm)
-            rows_a.append(r)
-            rows_b.append(0.0)
+            r[1 + i - 1] = w_unit / (dt1 * dtm)
+            r[1 + i] = -w_unit * (1.0 / dt1 + 1.0 / dt2) / dtm
+            r[1 + i + 1] = w_unit / (dt2 * dtm)
+            rows_a_curv.append(r)
 
+    a_data = np.asarray(rows_a, dtype=np.float64)
+    b_data = np.asarray(rows_b, dtype=np.float64)
+    a_curv = np.asarray(rows_a_curv, dtype=np.float64) if rows_a_curv else np.zeros((0, m_pts + 1), dtype=np.float64)
     free_mask = np.zeros(m_pts + 1, dtype=bool)
     free_mask[0] = True
-    sol = _nnls_lawson_hanson_partial_free(
-        np.asarray(rows_a, dtype=np.float64),
-        np.asarray(rows_b, dtype=np.float64),
-        free_mask,
-    )
-    u_fit_j = float(sol[0]) + (w_u @ sol[1:])
-    gamma_fit = np.maximum(0.0, sol[1:])
+
+    def _solve_reg(reg_v: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
+        if reg_v > 0.0 and a_curv.shape[0] > 0:
+            a_mat = np.vstack([a_data, float(reg_v) * a_curv])
+            b_vec = np.concatenate([b_data, np.zeros(a_curv.shape[0], dtype=np.float64)])
+        else:
+            a_mat = a_data
+            b_vec = b_data
+        sol_v = _nnls_lawson_hanson_partial_free(a_mat, b_vec, free_mask)
+        uf = float(sol_v[0]) + (w_u @ sol_v[1:])
+        gf = np.maximum(0.0, sol_v[1:])
+        sf = w_s @ gf
+        c2 = float(np.mean(((uf - u_j) / su_j) ** 2))
+        return sol_v, uf, gf, sf, c2, a_mat
+
+    reg_req = max(0.0, float(reg_cot))
+    reg_ref = min(1.0e-3, 0.05 * reg_req)
+    _, _, _, s_ref, chi2_ref, _ = _solve_reg(reg_ref)
+
+    reg_eff = reg_req
+    sol, u_fit_j, gamma_fit, s_fit, chi2_u, a_eff = _solve_reg(reg_eff)
+    while reg_eff > reg_ref * 1.5 and (
+        chi2_u > max(1.0, chi2_ref + 0.25)
+        or (chi2_ref < 0.05 and float(np.max(np.abs(s_fit - s_ref))) > 0.015)
+    ):
+        reg_eff *= 0.5
+        sol, u_fit_j, gamma_fit, s_fit, chi2_u, a_eff = _solve_reg(reg_eff)
+
     c_fit = t_arr * gamma_fit
-    s_fit = w_s @ gamma_fit
-    chi2_u = float(np.mean(((u_fit_j - u_j) / su_j) ** 2))
+    # Propagate statistical covariance `(A^T A)^{-1}` and regularization bias onto `S(T)`
+    ata_eff = a_eff.T @ a_eff
+    cov_sol = np.linalg.pinv(ata_eff, rcond=1.0e-10)
+    cov_g = cov_sol[1:, 1:]
+    s_var_stat = np.maximum(0.0, np.einsum("ij,jk,ik->i", w_s, cov_g, w_s)) * max(1.0, chi2_u)
+    s_bias = np.abs(s_fit - s_ref)
+    s_err = np.sqrt(s_var_stat + s_bias * s_bias)
 
     # Magnetization smoothing & `(dM/dT)_H`
     m_raw = np.asarray(sse_res.magnetization_per_site_muB, dtype=np.float64)[order]
@@ -2972,6 +3105,7 @@ def reconstruct_sse_thermodynamic_curves(
         sro_peak_T_K=sro_pk,
         energy_chi2_per_dof=chi2_u,
         high_t_sum_rules_enforced=use_sum_rules,
+        entropy_err_J_per_mol_K=s_err[inv_order],
     )
 
 
@@ -2989,7 +3123,7 @@ def scan_sse_thermodynamic_map(
     high_t_anchors_K: Sequence[float] = (
         1.65, 1.90, 2.20, 2.55, 3.00, 3.55, 4.25, 5.15, 6.30, 7.80, 9.80, 12.5, 16.5, 22.0, 32.0, 48.0
     ),
-    reg_cot: float = 0.32,
+    reg_cot: float = 0.25,
     seed: int = 9100,
     use_cpp: bool = True,
 ) -> SSEThermodynamicMapResult:

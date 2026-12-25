@@ -587,6 +587,7 @@ class TJLatticeModel:
         three_site_scale: float = 1.0,
         alpha_nn: float = 1.0,
         site_potentials: Sequence[float] | None = None,
+        mu: float = 0.0,
         hz: float = 0.0,
         hx: float = 0.0,
         n_up: int | None = None,
@@ -619,6 +620,7 @@ class TJLatticeModel:
             three_site_scale=three_site_scale,
             alpha_nn=alpha_nn,
             site_potentials=site_potentials,
+            mu=mu,
             hz=hz,
             hx=hx,
             n_up=n_up,
@@ -873,6 +875,8 @@ class TJLatticeModel:
         }
         if self._raw_site_potentials is not None:
             meta["onsite_potentials"] = list(self._raw_site_potentials)
+        if any(abs(float(x)) > 0.0 for x in self.layer_fields):
+            meta["layer_fields"] = [float(x) for x in self.layer_fields]
         if self.custom_mode:
             meta["custom_tj_mode"] = True
             meta["n_sites_override"] = int(self.n_sites)
@@ -893,6 +897,14 @@ class TJLatticeModel:
                 cluster_preset=self.label,
                 metadata=meta,
             )
+        exp_keys = ["family", "l1", "l2", "n_layers", "bc_x", "bc_y", "t", "J", "n_up", "n_down", "n_elec"]
+        if self.n_layers >= 2 or self._explicit_t_perp:
+            exp_keys.append("t_perp")
+        if self.n_layers >= 2 or self._explicit_J_perp:
+            exp_keys.append("J_perp")
+        if self.n_layers >= 2 or self._explicit_V_perp:
+            exp_keys.append("V_perp")
+        meta["explicit_keys"] = sorted(set(exp_keys))
         return SpinModelSpec(
             family="tj_lattice",
             l1=self.lx,
@@ -902,12 +914,12 @@ class TJLatticeModel:
             bc_y=self.bc_y,
             t=self.t,
             t_prime=self.t_prime,
-            t_perp=self.t_perp,
+            t_perp=self.t_perp if (self.n_layers >= 2 or self._explicit_t_perp) else None,
             J=self.J,
             J_prime=self.J_prime,
-            J_perp=self.J_perp,
+            J_perp=self.J_perp if (self.n_layers >= 2 or self._explicit_J_perp) else 0.0,
             V_intra=self.V_intra,
-            V_perp=self.V_perp,
+            V_perp=self.V_perp if (self.n_layers >= 2 or self._explicit_V_perp) else 0.0,
             delta_eps_inner=self.delta_eps_inner,
             layer_potentials=list(self.layer_potentials) if any(abs(x) > 0.0 for x in self.layer_potentials) else None,
             mu=self.mu,
@@ -3564,7 +3576,7 @@ def _run_tj_purification_thermodynamics_impl(
 
         _warnings.warn(
             f"t-J purification reached bond-dimension cap chi_max={chi_max}; "
-            "low-temperature energy and specific heat may carry truncation error.",
+            "low-temperature energy, specific heat, and connected pair correlations may carry truncation error.",
             UserWarning,
             stacklevel=2,
         )
@@ -4275,14 +4287,53 @@ def compute_tj_dynamical_response(
     eta = max(1.0e-6, float(eta_meV if eta_meV is not None else eta_broadening_meV))
     ns = base.n_sites
 
-    # Ground state manifold {|Psi_0^(g)>} in `(n_up, n_down)` (detecting & averaging degeneracy)
+    # Ground state manifold {|Psi_0^(g)>} in `(n_up, n_down)` via deflated multi-vector Lanczos
+    # (single-vector Lanczos cannot reliably resolve degenerate eigenspaces).
     ops0 = base._build_sector_operator_py(base.n_up, base.n_down)
-    n_probe_deg = min(6, int(ops0["dim"]))
-    ev0, evec0, _ = _reorth_real_lanczos(ops0["matvec"], ops0["dim"], num_eigs=n_probe_deg, max_iter=180, tol=1.0e-11, seed=seed)
-    e0 = float(ev0[0])
-    gs_deg_indices = [k for k in range(len(ev0)) if abs(float(ev0[k]) - e0) <= 1.0e-6 * max(1.0, abs(e0))]
-    gs_deg = max(1, len(gs_deg_indices))
-    gs_psis = [evec0[k].reshape(ops0["d_occ"], ops0["d_spin"]) for k in gs_deg_indices]
+    dim0 = int(ops0["dim"])
+    if dim0 <= 256:
+        eye_d = np.eye(dim0, dtype=np.float64)
+        h_mat0 = np.column_stack([ops0["matvec"](eye_d[:, j]) for j in range(dim0)])
+        h_mat0 = 0.5 * (h_mat0 + h_mat0.T)
+        ew0_all, ev0_all = np.linalg.eigh(h_mat0)
+        e0 = float(ew0_all[0])
+        deg_tol = 1.0e-7 * max(1.0, abs(e0))
+        gs_vecs_flat = [ev0_all[:, k].copy() for k in range(dim0) if abs(float(ew0_all[k]) - e0) <= deg_tol]
+    else:
+        ev0_1, evec0_1, _ = _reorth_real_lanczos(ops0["matvec"], dim0, num_eigs=1, max_iter=180, tol=1.0e-11, seed=seed)
+        e0 = float(ev0_1[0])
+        deg_tol = 1.0e-7 * max(1.0, abs(e0))
+        gs_vecs_flat: List[np.ndarray] = [evec0_1[0].copy()]
+        defl_shift = 50.0 * max(1.0, abs(e0)) + 100.0
+        max_deg_probe = min(12, dim0)
+        for k_deg in range(1, max_deg_probe):
+            basis_mat = np.stack(gs_vecs_flat, axis=0)  # (k_deg, dim0)
+
+            def _deflated_mv(v: np.ndarray, _bm: np.ndarray = basis_mat) -> np.ndarray:
+                y = ops0["matvec"](v)
+                ov = _bm @ v
+                return y + defl_shift * (ov @ _bm)
+
+            ev_k, evec_k, _ = _reorth_real_lanczos(
+                _deflated_mv, dim0, num_eigs=1, max_iter=180, tol=1.0e-11, seed=seed + 1009 * k_deg
+            )
+            vk = evec_k[0].copy()
+            for u in gs_vecs_flat:
+                vk -= float(np.dot(u, vk)) * u
+            nk = float(np.linalg.norm(vk))
+            if nk <= 1.0e-6:
+                break
+            vk /= nk
+            ek_true = float(np.dot(vk, ops0["matvec"](vk)))
+            if ek_true <= e0 + deg_tol:
+                if ek_true < e0 - deg_tol:
+                    e0 = ek_true
+                    deg_tol = 1.0e-7 * max(1.0, abs(e0))
+                gs_vecs_flat.append(vk)
+            else:
+                break
+    gs_deg = max(1, len(gs_vecs_flat))
+    gs_psis = [v.reshape(ops0["d_occ"], ops0["d_spin"]) for v in gs_vecs_flat]
     psi0 = gs_psis[0]
     if gs_deg > 1:
         import warnings as _warnings
@@ -4379,22 +4430,25 @@ def compute_tj_dynamical_response(
         sqw = np.zeros((nq, len(w_grid)), dtype=np.float64)
         static_sq = np.zeros(nq, dtype=np.float64)
         occ_bits = ((occ_masks[:, None] >> np.arange(ns, dtype=np.int32)[None, :]) & 1).astype(np.float64)
+        # Compute basis-invariant ensemble-averaged static expectations across the full degenerate manifold
+        mean_n_ens = np.zeros(ns, dtype=np.float64)
+        mean_sz_ens = np.zeros(ns, dtype=np.float64)
         for psi_g in gs_psis:
             w_occ = np.sum(psi_g * psi_g, axis=1)
-            mean_n = w_occ @ occ_bits
-            mean_sz = np.zeros(ns, dtype=np.float64)
+            mean_n_ens += (w_occ @ occ_bits) / float(gs_deg)
             if ops0["ne"] > 0:
                 for oi in range(d_occ):
                     p2 = psi_g[oi] * psi_g[oi]
                     for s in range(ns):
                         r = int(occ_site_to_slot[oi, s])
                         if r >= 0:
-                            mean_sz[s] += float(p2 @ sz_slots[:, r])
+                            mean_sz_ens[s] += float(p2 @ sz_slots[:, r]) / float(gs_deg)
+        for psi_g in gs_psis:
             for iq in range(nq):
                 ph = phases[iq]
                 phi = np.zeros((d_occ, d_spin), dtype=np.complex128)
                 if is_sz:
-                    shift = complex(np.dot(ph, mean_sz))
+                    shift = complex(np.dot(ph, mean_sz_ens))
                     for oi in range(d_occ):
                         op_row = np.full(d_spin, -shift, dtype=np.complex128)
                         for s in range(ns):
@@ -4403,7 +4457,7 @@ def compute_tj_dynamical_response(
                                 op_row += ph[s] * sz_slots[:, r]
                         phi[oi] = op_row * psi_g[oi]
                 else:
-                    shift = complex(np.dot(ph, mean_n))
+                    shift = complex(np.dot(ph, mean_n_ens))
                     op_occ = (occ_bits @ ph) - shift
                     phi = op_occ[:, None] * psi_g
                 spec_g, st_g = _continued_fraction_spectrum(mv0_c, phi.reshape(-1), sign_omega=+1.0)
@@ -4423,7 +4477,10 @@ def compute_tj_dynamical_response(
         return out_dyn
 
     # Single-particle Gutzwiller removal `c_{k,s}` and/or addition `cdag_{k,s}`
-    def _apply_gutzwiller_c(iq_phase: np.ndarray, *, spin_up: bool, create: bool) -> Tuple[np.ndarray, int, int]:
+    def _apply_gutzwiller_c(
+        iq_phase: np.ndarray, *, spin_up: bool, create: bool, psi_state: np.ndarray | None = None
+    ) -> Tuple[np.ndarray, int, int]:
+        psi_in = psi0 if psi_state is None else psi_state
         nu_new = base.n_up + (1 if (spin_up and create) else (-1 if (spin_up and not create) else 0))
         nd_new = base.n_down + (1 if ((not spin_up) and create) else (-1 if ((not spin_up) and not create) else 0))
         if nu_new < 0 or nd_new < 0 or (nu_new + nd_new) > ns:
@@ -4465,7 +4522,7 @@ def compute_tj_dynamical_response(
                     oi_n = occ_new_map[m ^ (1 << s)]
                     v_idx, dst_s = rem_cache[r_s]
                     if len(v_idx) > 0:
-                        phi_out[oi_n, dst_s] += (iq_phase[s] * jw) * psi0[oi, v_idx]
+                        phi_out[oi_n, dst_s] += (iq_phase[s] * jw) * psi_in[oi, v_idx]
         else:
             # Addition `sum_s phase_s \tilde{c}^\dagger_{s, sigma} |Psi_0>` (`c_k^dag = N^{-1/2} sum_r e^{+ik.r} c_r^dag`)
             ins_cache: Dict[int, np.ndarray] = {}
@@ -4488,7 +4545,7 @@ def compute_tj_dynamical_response(
                     jw = -1.0 if (r_ins & 1) else 1.0
                     oi_n = occ_new_map[m | (1 << s)]
                     dst_s = ins_cache[r_ins]
-                    phi_out[oi_n, dst_s] += (np.conj(iq_phase[s]) * jw) * psi0[oi]
+                    phi_out[oi_n, dst_s] += (np.conj(iq_phase[s]) * jw) * psi_in[oi]
 
         return phi_out.reshape(-1), nu_new, nd_new
 
@@ -4496,10 +4553,13 @@ def compute_tj_dynamical_response(
         a_minus = np.zeros((nq, len(w_grid)), dtype=np.float64)
         w_minus = np.zeros(nq, dtype=np.float64)
         mv_m = _make_complex_mv(base.n_up - 1, base.n_down)[1] if base.n_up >= 1 else None
-        for iq in range(nq):
-            phi_v, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=True, create=False)
-            if mv_m is not None and phi_v.size > 0:
-                a_minus[iq], w_minus[iq] = _continued_fraction_spectrum(mv_m, phi_v, sign_omega=-1.0)
+        for psi_g in gs_psis:
+            for iq in range(nq):
+                phi_v, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=True, create=False, psi_state=psi_g)
+                if mv_m is not None and phi_v.size > 0:
+                    sm_g, wm_g = _continued_fraction_spectrum(mv_m, phi_v, sign_omega=-1.0)
+                    a_minus[iq] += sm_g / float(gs_deg)
+                    w_minus[iq] += wm_g / float(gs_deg)
         return {
             "channel": "electron_removal",
             "q_vectors": q_arr.tolist(),
@@ -4507,16 +4567,20 @@ def compute_tj_dynamical_response(
             "spectral_function": a_minus,
             "integrated_weight_per_k": w_minus,
             "ground_energy": e0,
+            "gs_degeneracy": gs_deg,
         }
 
     if ch in ("electron_addition", "addition", "ipes"):
         a_plus = np.zeros((nq, len(w_grid)), dtype=np.float64)
         w_plus = np.zeros(nq, dtype=np.float64)
         mv_p = _make_complex_mv(base.n_up + 1, base.n_down)[1] if (base.n_elec + 1 <= ns) else None
-        for iq in range(nq):
-            phi_v, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=True, create=True)
-            if mv_p is not None and phi_v.size > 0:
-                a_plus[iq], w_plus[iq] = _continued_fraction_spectrum(mv_p, phi_v, sign_omega=+1.0)
+        for psi_g in gs_psis:
+            for iq in range(nq):
+                phi_v, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=True, create=True, psi_state=psi_g)
+                if mv_p is not None and phi_v.size > 0:
+                    sp_g, wp_g = _continued_fraction_spectrum(mv_p, phi_v, sign_omega=+1.0)
+                    a_plus[iq] += sp_g / float(gs_deg)
+                    w_plus[iq] += wp_g / float(gs_deg)
         return {
             "channel": "electron_addition",
             "q_vectors": q_arr.tolist(),
@@ -4524,6 +4588,7 @@ def compute_tj_dynamical_response(
             "spectral_function": a_plus,
             "integrated_weight_per_k": w_plus,
             "ground_energy": e0,
+            "gs_degeneracy": gs_deg,
         }
 
     if ch in ("single_particle", "mott_spectral_transfer", "a_total"):
@@ -4539,17 +4604,18 @@ def compute_tj_dynamical_response(
             nu_p = base.n_up + (1 if spin_up else 0)
             nd_p = base.n_down + (0 if spin_up else 1)
             mv_p = _make_complex_mv(nu_p, nd_p)[1] if (nu_p + nd_p <= ns) else None
-            for iq in range(nq):
-                if mv_m is not None:
-                    pm, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=spin_up, create=False)
-                    sm, wm = _continued_fraction_spectrum(mv_m, pm, sign_omega=-1.0)
-                    a_rem[iq] += sm
-                    w_rem[iq] += wm
-                if mv_p is not None:
-                    pp, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=spin_up, create=True)
-                    sp_v, wp = _continued_fraction_spectrum(mv_p, pp, sign_omega=+1.0)
-                    a_add[iq] += sp_v
-                    w_add[iq] += wp
+            for psi_g in gs_psis:
+                for iq in range(nq):
+                    if mv_m is not None:
+                        pm, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=spin_up, create=False, psi_state=psi_g)
+                        sm, wm = _continued_fraction_spectrum(mv_m, pm, sign_omega=-1.0)
+                        a_rem[iq] += sm / float(gs_deg)
+                        w_rem[iq] += wm / float(gs_deg)
+                    if mv_p is not None:
+                        pp, _, _ = _apply_gutzwiller_c(phases[iq], spin_up=spin_up, create=True, psi_state=psi_g)
+                        sp_v, wp = _continued_fraction_spectrum(mv_p, pp, sign_omega=+1.0)
+                        a_add[iq] += sp_v / float(gs_deg)
+                        w_add[iq] += wp / float(gs_deg)
 
         x_hole = base.hole_doping
         return {
@@ -4567,6 +4633,7 @@ def compute_tj_dynamical_response(
             "expected_mott_addition_weight_2x": 2.0 * x_hole,
             "expected_mott_total_weight_1_plus_x": 1.0 + x_hole,
             "ground_energy": e0,
+            "gs_degeneracy": gs_deg,
         }
 
     raise ValueError(

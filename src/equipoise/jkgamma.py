@@ -743,9 +743,11 @@ class JKGammaJ3Honeycomb:
           parities are physical and no projection is needed; minimum over the flux-free sector and the
           holonomy of each periodic direction.
         """
-        if abs(self.J) > 1e-15 or abs(self.Gamma) > 1e-15 or abs(self.J3) > 1e-15 or np.linalg.norm(self.B_field) > 1e-15:
+        k_scale = max(1.0, abs(self.K), abs(self.Kx), abs(self.Ky), abs(self.Kz))
+        tol = 1e-12 * k_scale
+        if abs(self.J) > tol or abs(self.Gamma) > tol or abs(self.J3) > tol or np.linalg.norm(self.B_field) > tol:
             raise ValueError("Exact free-Majorana solution holds only at J = Gamma = J3 = B = 0")
-        k_ch = {"x": self.K, "y": self.K, "z": self.K} if k_by_channel is None else {c: float(k_by_channel[c]) for c in "xyz"}
+        k_ch = {"x": self.Kx, "y": self.Ky, "z": self.Kz} if k_by_channel is None else {c: float(k_by_channel[c]) for c in "xyz"}
         if self.bc_x == "periodic" and self.bc_y == "periodic":
             from .kitaev import KitaevHoneycombModel
 
@@ -1331,6 +1333,7 @@ def run_jkgamma_camps(
     gap_var = float("nan")
     ov_exc = float("nan")
     if compute_gap:
+        e_scale = max(1.0, abs(e0))
         e1_var, ov_exc = _solve_excited_mps_in_fixed_clifford_frame(
             best_solver,
             chi_max=chi_max,
@@ -1338,7 +1341,18 @@ def run_jkgamma_camps(
             lanczos_iter=lanczos_iter,
             seed=seed + 7777,
         )
-        gap_var = e1_var - e0
+        for extra_off in (15551, 23339):
+            e1_c, ov_c = _solve_excited_mps_in_fixed_clifford_frame(
+                best_solver,
+                chi_max=chi_max,
+                n_sweeps=max(6, n_sweeps - 2),
+                lanczos_iter=lanczos_iter,
+                seed=seed + extra_off,
+            )
+            if ov_c < 0.05 and (ov_exc >= 0.05 or e1_c < e1_var):
+                e1_var, ov_exc = e1_c, ov_c
+        raw_gap = e1_var - e0
+        gap_var = raw_gap if raw_gap < -1e-7 * e_scale else max(0.0, raw_gap)
 
     magic_m2 = float("nan")
     if compute_magic:
@@ -1364,6 +1378,10 @@ def run_jkgamma_camps(
     out["energy_variance"] = variance
     out["first_excited_energy"] = e1_var
     out["gap"] = gap_var
+    if compute_gap:
+        out["gap_is_upper_bound"] = True
+        if math.isfinite(gap_var) and gap_var < -1e-7 * max(1.0, abs(e0)):
+            out["ground_state_missed"] = True
     out["excited_overlap"] = ov_exc
     out["magic_m2"] = magic_m2
     out["elapsed_s"] = elapsed_s

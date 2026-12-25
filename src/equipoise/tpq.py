@@ -515,14 +515,20 @@ def run_tpq_thermodynamics(
     fmod_orig: FrustratedSpin2DModel | None = None
     if isinstance(spec, FrustratedSpin2DModel):
         fmod_orig = spec
-        if spec.family == "custom_spin_lattice":
+        g_diag_f = np.diag(spec.g_tensor)
+        is_uniaxial_diag_f = (
+            np.allclose(spec.g_tensor, np.diag(g_diag_f), atol=1.0e-12)
+            and abs(float(g_diag_f[0] - g_diag_f[1])) <= 1.0e-12
+        )
+        has_local_hz_f = bool(np.any(np.abs(spec.local_hz) > 1.0e-15))
+        if spec.family == "custom_spin_lattice" or has_local_hz_f or not is_uniaxial_diag_f:
             from .lattice_graph import CrystalSpinGraph
 
             def _dm_mat(dv: Tuple[float, float, float]) -> np.ndarray:
                 return np.array([[0.0, dv[2], -dv[1]], [-dv[2], 0.0, dv[0]], [dv[1], -dv[0], 0.0]], dtype=np.float64)
 
             g_bonds = [
-                (b.u, b.v, np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_mat(b.dm_vec), b.kind)
+                (b.u, b.v, np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_mat(b.dm_vec))
                 for b in spec.bonds
             ]
             loc_f = np.zeros((spec.n_sites, 3), dtype=np.float64)
@@ -542,6 +548,8 @@ def run_tpq_thermodynamics(
                 pinning_sublattice=spec.pinning_sublattice,
                 label=spec.geometry_tag,
             ).to_spec()
+            if g_tensor is None and float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
+                g_tensor = spec.g_tensor.copy()
         else:
             meta_f: Dict[str, Any] = {}
             if float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
@@ -1202,11 +1210,16 @@ def run_tpq_thermodynamics(
                 chi_m = CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (chi_s + np.swapaxes(chi_s, 1, 2)) + vv_molar[None, :, :]
                 out_o[:, 6:15] = chi_m.reshape(n_t, 9)
                 out_o[:, 15] = (chi_m[:, 0, 0] + chi_m[:, 1, 1] + chi_m[:, 2, 2]) / 3.0
+            else:
+                out_o[:, 6:16] = np.nan
             if n_obs > 0:
                 out_o[:, 16:] = mean_arr[:, 15:] / z_sc[:, None]
             return out_o
 
         est, err = _jackknife_mean_and_se(packed, _est_c)
+        if not compute_susceptibility:
+            est[:, 6:16] = np.nan
+            err[:, 6:16] = np.nan
         u_c, ue_c = est[:, 0], err[:, 0]
         cv_c, cve_c = est[:, 1], err[:, 1]
         s_c, se_c = est[:, 2], err[:, 2]
@@ -2507,6 +2520,19 @@ def run_tpq_dynamical_correlations(
 
     nmr_iso_out = nmr_ff = nmr_t1 = nmr_t1t = nmr_t1_diag = nmr_t1_off = None
     if has_nmr_req:
+        gw_loc_ten = np.mean(
+            np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+            axis=0,
+        )  # (n_T, 3, 3, n_steps + 1)
+        g_resolved_tpq = (
+            np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+            if g_tensor is not None
+            else (
+                np.asarray(ext.g_tensor, dtype=np.float64).reshape(3, 3)
+                if getattr(ext, "g_tensor", None) is not None
+                else sp.resolved_g_tensor()
+            )
+        )
         t1_d = _compute_si_moriya_nmr_t1(
             temperatures_K=temps,
             omegas_meV=omegas,
@@ -2514,6 +2540,7 @@ def run_tpq_dynamical_correlations(
             components=("x", "y", "z"),
             wightman_qt_3=w3_full,
             wightman_tensor_qt_33=gw_ten_qt,
+            wightman_loc_tensor_33=gw_loc_ten,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=times,
             eta_meV=eta_val,
@@ -2522,6 +2549,7 @@ def run_tpq_dynamical_correlations(
             hyperfine_T_per_muB=hyperfine_T_per_muB,
             field_direction=field_direction,
             larmor_freq_MHz=larmor_freq_MHz,
+            g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved_tpq),
         )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
@@ -3343,9 +3371,29 @@ def _solve_chemical_potential_log_space(
     if not group_data:
         return float(mu_hint)
     if n_target <= min_n + 1.0e-15:
-        return float(mu_hint) - 1.0e4
+        # Choose mu sufficiently below the lowest chemical-potential transition from min_n
+        # so that every sector with N > min_n has Boltzmann weight < exp(-60) relative to min_n.
+        mu_lows: List[float] = []
+        for _, sl in group_data:
+            lz_min = max((lzs for ntot, lzs in sl if ntot == min_n), default=None)
+            if lz_min is None:
+                continue
+            for ntot, lzs in sl:
+                if ntot > min_n:
+                    mu_lows.append((lz_min - lzs) / (beta * float(ntot - min_n)))
+        base_lo = min(mu_lows) if mu_lows else float(mu_hint)
+        return base_lo - max(60.0 / max(beta, 1.0e-12), 1.0e4)
     if n_target >= max_n - 1.0e-15:
-        return float(mu_hint) + 1.0e4
+        mu_highs: List[float] = []
+        for _, sl in group_data:
+            lz_max = max((lzs for ntot, lzs in sl if ntot == max_n), default=None)
+            if lz_max is None:
+                continue
+            for ntot, lzs in sl:
+                if ntot < max_n:
+                    mu_highs.append((lzs - lz_max) / (beta * float(max_n - ntot)))
+        base_hi = max(mu_highs) if mu_highs else float(mu_hint)
+        return base_hi + max(60.0 / max(beta, 1.0e-12), 1.0e4)
 
     single_group = len(group_data) == 1
 
@@ -3537,21 +3585,41 @@ def _run_fermion_ftlm_thermodynamics_impl(
             f"Unsupported ensemble {ensemble!r}; expected 'fixed_sector', 'canonical_n', or 'grand_canonical'."
         )
 
-    (
-        n_orb,
-        n_up_0,
-        n_dn_0,
-        hops,
-        u_vec,
-        eps_vec,
-        v_bonds,
-        j_bonds,
-        p_bonds,
-        hz_meV,
-        def_sp,
-        def_plbl,
-        def_pquad,
-    ) = _extract_fermion_sector_inputs(model, e_scale)
+    ext_f = _extract_fermion_sector_inputs(model, e_scale)
+    if len(ext_f) == 14:
+        (
+            n_orb,
+            n_up_0,
+            n_dn_0,
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            p_bonds,
+            hz_meV,
+            def_sp,
+            def_plbl,
+            def_pquad,
+            hz_site_vec,
+        ) = ext_f
+    else:
+        (
+            n_orb,
+            n_up_0,
+            n_dn_0,
+            hops,
+            u_vec,
+            eps_vec,
+            v_bonds,
+            j_bonds,
+            p_bonds,
+            hz_meV,
+            def_sp,
+            def_plbl,
+            def_pquad,
+        ) = ext_f
+        hz_site_vec = [0.0] * n_orb
 
     if orbitals_per_site is not None:
         ops_eff = int(orbitals_per_site)
@@ -3651,6 +3719,7 @@ def _run_fermion_ftlm_thermodynamics_impl(
             seed=int(seed) + 1009 * idx_s,
             multiplicity=mult,
             compute_observables=bool(compute_observables),
+            hz_site_vec=hz_site_vec,
         )
         sector_records.append(rec)
         tot_dim += int(rec["dim"]) * int(mult)
@@ -3738,7 +3807,7 @@ def _run_fermion_ftlm_thermodynamics_impl(
                     sp_v[ti] = st["sp"]
                 if n_pp > 0:
                     pr_raw_v[ti] = np.real(st["pr"])
-                    if ens != "grand_canonical" or "pr_conn_sec" in st:
+                    if ens != "grand_canonical" and "pr_conn_sec" in st:
                         pr_conn_v[ti] = np.real(st["pr_conn_sec"])
                     else:
                         gu = st["gu"]

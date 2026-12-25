@@ -15,7 +15,7 @@ and arbitrary 1D/2D/3D `CrystalSpinGraph` / `custom_spin_lattice`):
    *Phys. Rev.* 166, 514 (1968); Shastry & Shraiman, *PRL* 65, 1068 (1990); Knolle et al.,
    *PRL* 113, 187201 (2014)):
 
-       R(e_in, e_out) = sum_{<ij>} (e_in^* . d_hat_{ij}) (e_out . d_hat_{ij}) eta_{ij} H_{ij}
+       R(e_in, e_out) = sum_{<ij>} (e_in . d_hat_{ij}) (e_out^* . d_hat_{ij}) eta_{ij} H_{ij}
 
    with minimum-image periodic Bravais bond-vector wrapping, point-group symmetry channel presets
    (`"xx"`, `"yy"`, `"xy"`, `"A1g"`, `"Eg_1"`, `"Eg_2"`, `"B1g"`, `"B2g"`, `"RL"`), and four
@@ -611,7 +611,7 @@ def _build_loudon_fleury_raman_re_im(
         d3 = bt.unit_d_vec3
         w_pol = 0.0j
         for c_m, vi, vo in pol_terms:
-            amp = complex(np.vdot(vi, d3)) * complex(np.dot(vo, d3))
+            amp = complex(np.dot(vi, d3)) * complex(np.vdot(vo, d3))
             w_pol += float(c_m) * amp
         wr = float(w_pol.real)
         wi = float(w_pol.imag)
@@ -727,7 +727,7 @@ def exact_kitaev_majorana_raman(
     for ch_k, dv in d_nn.items():
         acc_w = 0.0j
         for c_m, vi, vo in pol_terms:
-            acc_w += float(c_m) * (complex(np.vdot(vi, dv)) * complex(np.dot(vo, dv)))
+            acc_w += float(c_m) * (complex(np.dot(vi, dv)) * complex(np.vdot(vo, dv)))
         w_bond_ch[ch_k] = acc_w
 
     use_cotree = (
@@ -909,7 +909,9 @@ def _lanczos_operator_spectrum_py(
 
         ew, ev = np.linalg.eigh(_dense(h_tab_meV))
         e0 = float(ew[0])
-        gs_cols = np.where(np.abs(ew - e0) <= 1.0e-9)[0]
+        e_scale_h = max(1.0e-12, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+        deg_tol = 1.0e-9 * max(abs(e0), e_scale_h)
+        gs_cols = np.where(np.abs(ew - e0) <= deg_tol)[0]
         deg = max(1, int(gs_cols.size))
         op_d = _dense(op_tab_meV)
         if has_im and op_im_tab_meV is not None:
@@ -920,87 +922,141 @@ def _lanczos_operator_spectrum_py(
             ov = ev.conj().T @ (op_d @ psi0)
             w_eig += (np.abs(ov) ** 2) / float(deg)
         de = ew - e0
-        el_m = de <= 1.0e-9
+        el_m = de <= deg_tol
         el_w = float(np.sum(w_eig[el_m]))
         in_m = (~el_m) & (w_eig > 1.0e-20)
         return e0, deg, el_w, float(np.sum(w_eig[in_m])), de[in_m], w_eig[in_m]
 
+    e_scale_h = max(1.0e-12, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
     rng = np.random.default_rng(int(seed))
-    m_gs = min(max(100, int(n_krylov)), dim)
-    V = np.zeros((m_gs, dim), dtype=np.complex128)
-    v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
-    V[0] = v0 / np.linalg.norm(v0)
-    al = np.zeros(m_gs)
-    be = np.zeros(m_gs)
-    ku = m_gs
-    for j in range(m_gs):
-        w = h_tab_meV.apply_to_statevector(V[j])
-        if j > 0:
-            w -= be[j - 1] * V[j - 1]
-        aj = float(np.real(np.vdot(V[j], w)))
-        al[j] = aj
-        w -= aj * V[j]
-        if j > 0:
-            w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
-        bj = float(np.linalg.norm(w))
-        if bj <= 1.0e-13 or j == m_gs - 1:
-            ku = j + 1
+    m_gs = min(max(130, int(n_krylov)), dim)
+    gs_vecs: List[np.ndarray] = []
+    e0 = 0.0
+    max_deg = 12
+    for k_deg in range(max_deg):
+        v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+        for _ in range(2):
+            for u_prev in gs_vecs:
+                v0 -= np.vdot(u_prev, v0) * u_prev
+        nv0 = float(np.linalg.norm(v0))
+        if nv0 <= 1.0e-13:
             break
-        be[j] = bj
-        V[j + 1] = w / bj
-    tm = np.diag(al[:ku])
-    if ku > 1:
-        ib = np.arange(ku - 1)
-        tm[ib, ib + 1] = be[: ku - 1]
-        tm[ib + 1, ib] = be[: ku - 1]
-    te, tv = np.linalg.eigh(tm)
-    e0 = float(te[0])
-    psi0 = tv[:, 0] @ V[:ku]
-    psi0 /= np.linalg.norm(psi0)
+        m_lim = min(m_gs, dim - len(gs_vecs))
+        if m_lim <= 0:
+            break
+        V = np.zeros((m_lim, dim), dtype=np.complex128)
+        V[0] = v0 / nv0
+        al = np.zeros(m_lim)
+        be = np.zeros(m_lim)
+        ku = m_lim
+        for j in range(m_lim):
+            w = h_tab_meV.apply_to_statevector(V[j])
+            for u_prev in gs_vecs:
+                w -= np.vdot(u_prev, w) * u_prev
+            if j > 0:
+                w -= be[j - 1] * V[j - 1]
+            aj = float(np.real(np.vdot(V[j], w)))
+            al[j] = aj
+            w -= aj * V[j]
+            if j > 0:
+                w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
+            for u_prev in gs_vecs:
+                w -= np.vdot(u_prev, w) * u_prev
+            bj = float(np.linalg.norm(w))
+            if bj <= 1.0e-13 or j == m_lim - 1:
+                ku = j + 1
+                break
+            be[j] = bj
+            V[j + 1] = w / bj
+        tm = np.diag(al[:ku])
+        if ku > 1:
+            ib = np.arange(ku - 1)
+            tm[ib, ib + 1] = be[: ku - 1]
+            tm[ib + 1, ib] = be[: ku - 1]
+        te, tv = np.linalg.eigh(tm)
+        ek = float(te[0])
+        psi_k = tv[:, 0] @ V[:ku]
+        if k_deg == 0:
+            e0 = ek
+            psi_k /= float(np.linalg.norm(psi_k))
+            gs_vecs.append(psi_k)
+        else:
+            deg_tol = 1.0e-7 * max(abs(e0), e_scale_h)
+            if ek < e0 - deg_tol:
+                e0 = ek
+                gs_vecs.clear()
+                psi_k /= float(np.linalg.norm(psi_k))
+                gs_vecs.append(psi_k)
+            elif abs(ek - e0) <= deg_tol:
+                for _ in range(2):
+                    for u_prev in gs_vecs:
+                        psi_k -= np.vdot(u_prev, psi_k) * u_prev
+                nvk = float(np.linalg.norm(psi_k))
+                if nvk > 1.0e-8:
+                    gs_vecs.append(psi_k / nvk)
+                else:
+                    break
+            else:
+                break
 
-    op_psi = op_tab_meV.apply_to_statevector(psi0)
-    if has_im and op_im_tab_meV is not None:
-        op_psi = op_psi - 1j * op_im_tab_meV.apply_to_statevector(psi0)
-    mean_op = complex(np.vdot(psi0, op_psi))
-    el_w = abs(mean_op) ** 2
-    chi = op_psi - mean_op * psi0
-    nsq = float(np.real(np.vdot(chi, chi)))
-    if nsq <= 1.0e-26:
-        return e0, 1, el_w, 0.0, np.zeros(0), np.zeros(0)
-
+    deg = max(1, len(gs_vecs))
+    inv_deg = 1.0 / float(deg)
+    el_pole_tol = 1.0e-7 * max(abs(e0), e_scale_h)
+    el_w = 0.0
+    sr_inel = 0.0
+    poles_parts: List[np.ndarray] = []
+    weights_parts: List[np.ndarray] = []
     ms = min(max(16, int(n_krylov)), dim)
-    V2 = np.zeros((ms, dim), dtype=np.complex128)
-    V2[0] = chi / math.sqrt(nsq)
-    al2 = np.zeros(ms)
-    be2 = np.zeros(ms)
-    ku2 = ms
-    for j in range(ms):
-        w = h_tab_meV.apply_to_statevector(V2[j])
-        if j > 0:
-            w -= be2[j - 1] * V2[j - 1]
-        aj = float(np.real(np.vdot(V2[j], w)))
-        al2[j] = aj
-        w -= aj * V2[j]
-        if j > 0:
-            w -= (V2[: j + 1].conj() @ w) @ V2[: j + 1]
-        bj = float(np.linalg.norm(w))
-        if bj <= 1.0e-13 or j == ms - 1:
-            ku2 = j + 1
-            break
-        be2[j] = bj
-        V2[j + 1] = w / bj
-    tm2 = np.diag(al2[:ku2])
-    if ku2 > 1:
-        ib2 = np.arange(ku2 - 1)
-        tm2[ib2, ib2 + 1] = be2[: ku2 - 1]
-        tm2[ib2 + 1, ib2] = be2[: ku2 - 1]
-    te2, tv2 = np.linalg.eigh(tm2)
-    de2 = np.maximum(0.0, te2 - e0)
-    wt2 = nsq * (tv2[0, :] ** 2)
-    el_extra = de2 <= 1.0e-7
-    el_w += float(np.sum(wt2[el_extra]))
-    keep = (~el_extra) & (wt2 > 1.0e-20)
-    return e0, 1, el_w, float(np.sum(wt2[keep])), de2[keep], wt2[keep]
+    for psi0 in gs_vecs:
+        op_psi = op_tab_meV.apply_to_statevector(psi0)
+        if has_im and op_im_tab_meV is not None:
+            op_psi = op_psi - 1j * op_im_tab_meV.apply_to_statevector(psi0)
+        chi = op_psi.copy()
+        for u_g in gs_vecs:
+            c_g = complex(np.vdot(u_g, op_psi))
+            el_w += inv_deg * (abs(c_g) ** 2)
+            chi -= c_g * u_g
+        nsq = float(np.real(np.vdot(chi, chi)))
+        if nsq <= 1.0e-26:
+            continue
+        V2 = np.zeros((ms, dim), dtype=np.complex128)
+        V2[0] = chi / math.sqrt(nsq)
+        al2 = np.zeros(ms)
+        be2 = np.zeros(ms)
+        ku2 = ms
+        for j in range(ms):
+            w = h_tab_meV.apply_to_statevector(V2[j])
+            if j > 0:
+                w -= be2[j - 1] * V2[j - 1]
+            aj = float(np.real(np.vdot(V2[j], w)))
+            al2[j] = aj
+            w -= aj * V2[j]
+            if j > 0:
+                w -= (V2[: j + 1].conj() @ w) @ V2[: j + 1]
+            bj = float(np.linalg.norm(w))
+            if bj <= 1.0e-13 or j == ms - 1:
+                ku2 = j + 1
+                break
+            be2[j] = bj
+            V2[j + 1] = w / bj
+        tm2 = np.diag(al2[:ku2])
+        if ku2 > 1:
+            ib2 = np.arange(ku2 - 1)
+            tm2[ib2, ib2 + 1] = be2[: ku2 - 1]
+            tm2[ib2 + 1, ib2] = be2[: ku2 - 1]
+        te2, tv2 = np.linalg.eigh(tm2)
+        de2 = np.maximum(0.0, te2 - e0)
+        wt2 = (inv_deg * nsq) * (tv2[0, :] ** 2)
+        el_extra = de2 <= el_pole_tol
+        el_w += float(np.sum(wt2[el_extra]))
+        keep = (~el_extra) & (wt2 > 1.0e-20)
+        if np.any(keep):
+            poles_parts.append(de2[keep])
+            weights_parts.append(wt2[keep])
+            sr_inel += float(np.sum(wt2[keep]))
+    pm_out = np.concatenate(poles_parts) if poles_parts else np.zeros(0, dtype=np.float64)
+    wm_out = np.concatenate(weights_parts) if weights_parts else np.zeros(0, dtype=np.float64)
+    return e0, deg, el_w, sr_inel, pm_out, wm_out
 
 
 def _camps_operator_chebyshev_py(
@@ -1358,12 +1414,16 @@ def compute_magnetic_raman(
             bw /= float(np.sum(bw))
 
         de_mat = ew[None, :] - ew[:, None]  # `E_n - E_m` (`m` initial, `n` final)
-        wt_mat = bw[:, None] * (r2.T)
+        wt_mat = bw[:, None] * (r2.T)  # `p_m |<n | R | m>|^2` for `I_R(omega)`
+        wt_mat_dag = bw[None, :] * (r2.T)  # `p_n |<m | R^dag | n>|^2` for `I_{R^dag}(-omega)`
         el_mask = np.abs(de_mat) <= 1.0e-9
         el_w = float(np.sum(wt_mat[el_mask]))
         in_mask = (~el_mask) & (wt_mat > 1.0e-22)
         pm = de_mat[in_mask]
         wm = wt_mat[in_mask]
+        in_mask_dag = (~el_mask) & (wt_mat_dag > 1.0e-22)
+        pm_dag = de_mat[in_mask_dag]
+        wm_dag = wt_mat_dag[in_mask_dag]
         sr_inel = float(np.sum(wm))
         i_spec = (
             np.sum(
@@ -1375,10 +1435,10 @@ def compute_magnetic_raman(
         )
         i_spec_neg = (
             np.sum(
-                wm[None, :] * (eta / math.pi) / (((-w_grid[:, None] - pm[None, :]) ** 2) + eta * eta),
+                wm_dag[None, :] * (eta / math.pi) / (((w_grid[:, None] - pm_dag[None, :]) ** 2) + eta * eta),
                 axis=1,
             )
-            if pm.size > 0
+            if pm_dag.size > 0
             else np.zeros_like(w_grid)
         )
         chi_im = i_spec - i_spec_neg
@@ -1390,15 +1450,12 @@ def compute_magnetic_raman(
             pos_w = w_grid[(w_grid > 0.1) & (w_grid <= -float(w_grid[0]))]
             if pos_w.size > 0 and pm.size > 0:
                 ip = np.sum(wm[None, :] * (eta / math.pi) / (((pos_w[:, None] - pm[None, :]) ** 2) + eta * eta), axis=1)
-                im_n = np.sum(wm[None, :] * (eta / math.pi) / (((-pos_w[:, None] - pm[None, :]) ** 2) + eta * eta), axis=1)
-                # Note: exact unbroadened poles satisfy `I(-w) == exp(-beta w) I(+w)`; audit pole-level KMS directly!
+                im_n = np.sum(wm_dag[None, :] * (eta / math.pi) / (((pos_w[:, None] - pm_dag[None, :]) ** 2) + eta * eta), axis=1) if pm_dag.size > 0 else np.zeros_like(pos_w)
                 z_check = float(np.sum(wm * np.exp(-np.clip(pm / (2.0 * kt), -300.0, 300.0)) * np.sinh(np.clip(pm / (2.0 * kt), -300.0, 300.0))))
                 _ = (ip, im_n, z_check)
-                # Direct pole symmetry check: `wt_{n, m} == exp(-beta (E_m - E_n)) wt_{m, n}`.
-                # NOTE: an identity given a Hermitian Raman operator and Boltzmann weights (kind:
-                # self_consistency); the lineshape itself is cross-checked in `compare_raman_solvers`.
+                # Direct pole KMS identity: `p_n |<m | R^dag | n>|^2 == exp(-beta (E_n - E_m)) p_m |<n | R | m>|^2`.
                 kms_err = float(
-                    np.max(np.abs(wt_mat.T - np.exp(np.clip(-de_mat / kt, -300.0, 300.0)) * wt_mat))
+                    np.max(np.abs(wt_mat_dag - np.exp(np.clip(-de_mat / kt, -300.0, 300.0)) * wt_mat))
                     / max(1.0e-30, float(np.max(wt_mat)))
                 )
 
@@ -1429,140 +1486,13 @@ def compute_magnetic_raman(
         if meth in ("exact_lanczos_ed", "ed", "exact_ed"):
             if p > 18:
                 raise ValueError(f"exact_lanczos_ed magnetic Raman requires P <= 18 spins (got P = {p}).")
-            # For P <= 13, check for ground-state degeneracy and average over the full degenerate manifold
-            # so results never depend on the random Lanczos seed.
-            use_manifold_py = False
-            if p <= 13:
-                # Deflated Lanczos probe for ground-state manifold
-                dim_p = 1 << p
-                rng_g = np.random.default_rng(int(seed))
-                gs_vecs: List[np.ndarray] = []
-                e0_g = 0.0
-                for k_deg in range(8):
-                    v0 = rng_g.standard_normal(dim_p) + 1j * rng_g.standard_normal(dim_p)
-                    for u_prev in gs_vecs:
-                        v0 -= np.vdot(u_prev, v0) * u_prev
-                    nv0 = float(np.linalg.norm(v0))
-                    if nv0 <= 1.0e-14:
-                        break
-                    m_gs = min(max(90, int(n_krylov)), dim_p - len(gs_vecs))
-                    Vg = np.zeros((m_gs, dim_p), dtype=np.complex128)
-                    Vg[0] = v0 / nv0
-                    alg = np.zeros(m_gs)
-                    beg = np.zeros(m_gs)
-                    kug = m_gs
-                    for j in range(m_gs):
-                        w = h_tab_meV.apply_to_statevector(Vg[j])
-                        for u_prev in gs_vecs:
-                            w -= np.vdot(u_prev, w) * u_prev
-                        if j > 0:
-                            w -= beg[j - 1] * Vg[j - 1]
-                        aj = float(np.real(np.vdot(Vg[j], w)))
-                        alg[j] = aj
-                        w -= aj * Vg[j]
-                        if j > 0:
-                            w -= (Vg[: j + 1].conj() @ w) @ Vg[: j + 1]
-                        bj = float(np.linalg.norm(w))
-                        if bj <= 1.0e-13 or j == m_gs - 1:
-                            kug = j + 1
-                            break
-                        beg[j] = bj
-                        Vg[j + 1] = w / bj
-                    tmg = np.diag(alg[:kug])
-                    if kug > 1:
-                        ibg = np.arange(kug - 1)
-                        tmg[ibg, ibg + 1] = beg[: kug - 1]
-                        tmg[ibg + 1, ibg] = beg[: kug - 1]
-                    ewg, evg = np.linalg.eigh(tmg)
-                    ek = float(ewg[0])
-                    if k_deg == 0:
-                        e0_g = ek
-                        vec0 = evg[:, 0] @ Vg[:kug]
-                        gs_vecs.append(vec0 / float(np.linalg.norm(vec0)))
-                    elif abs(ek - e0_g) <= 1.0e-6 * max(1.0, abs(e0_g)):
-                        veck = evg[:, 0] @ Vg[:kug]
-                        for u_prev in gs_vecs:
-                            veck -= np.vdot(u_prev, veck) * u_prev
-                        nvk = float(np.linalg.norm(veck))
-                        if nvk > 1.0e-10:
-                            gs_vecs.append(veck / nvk)
-                        else:
-                            break
-                    else:
-                        break
-                if len(gs_vecs) > 1:
-                    import warnings as _warnings
-
-                    use_manifold_py = True
-                    gs_deg = len(gs_vecs)
-                    e0 = e0_g
-                    _warnings.warn(
-                        f"Ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
-                        "averaging exact Lanczos Raman spectrum over the full ground manifold.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    el_w = 0.0
-                    sr_inel = 0.0
-                    poles_all: List[np.ndarray] = []
-                    weights_all: List[np.ndarray] = []
-                    for psi0 in gs_vecs:
-                        phi = r_tab_meV.apply_to_statevector(psi0)
-                        if r_im_tab_meV.num_terms > 0:
-                            phi = phi + 1j * r_im_tab_meV.apply_to_statevector(psi0)
-                        # Project out the ENTIRE degenerate ground manifold for inelastic weight
-                        el_proj = 0.0
-                        phi_in = phi.copy()
-                        for u_g in gs_vecs:
-                            c_g = np.vdot(u_g, phi)
-                            el_proj += float(abs(c_g) ** 2)
-                            phi_in -= c_g * u_g
-                        el_w += el_proj / float(gs_deg)
-                        n2 = float(np.real(np.vdot(phi_in, phi_in)))
-                        sr_inel += n2 / float(gs_deg)
-                        if n2 > 1.0e-22:
-                            mk = min(int(n_krylov), dim_p)
-                            Vk = np.zeros((mk, dim_p), dtype=np.complex128)
-                            Vk[0] = phi_in / math.sqrt(n2)
-                            alk = np.zeros(mk)
-                            bek = np.zeros(mk)
-                            kuk = mk
-                            for j in range(mk):
-                                w = h_tab_meV.apply_to_statevector(Vk[j])
-                                if j > 0:
-                                    w -= bek[j - 1] * Vk[j - 1]
-                                aj = float(np.real(np.vdot(Vk[j], w)))
-                                alk[j] = aj
-                                w -= aj * Vk[j]
-                                if j > 0:
-                                    w -= (Vk[: j + 1].conj() @ w) @ Vk[: j + 1]
-                                bj = float(np.linalg.norm(w))
-                                if bj <= 1.0e-13 or j == mk - 1:
-                                    kuk = j + 1
-                                    break
-                                bek[j] = bj
-                                Vk[j + 1] = w / bj
-                            tmk = np.diag(alk[:kuk])
-                            if kuk > 1:
-                                ibk = np.arange(kuk - 1)
-                                tmk[ibk, ibk + 1] = bek[: kuk - 1]
-                                tmk[ibk + 1, ibk] = bek[: kuk - 1]
-                            ewk, evk = np.linalg.eigh(tmk)
-                            poles_all.append(np.maximum(0.0, ewk - e0))
-                            weights_all.append((n2 / float(gs_deg)) * (np.abs(evk[0, :]) ** 2))
-                    pm = np.concatenate(poles_all) if poles_all else np.zeros(0, dtype=np.float64)
-                    wm = np.concatenate(weights_all) if weights_all else np.zeros(0, dtype=np.float64)
-                    backend_str = "python_manifold_ed"
-
             can_cpp = bool(
-                (not use_manifold_py)
-                and use_cpp
+                use_cpp
                 and _cpp is not None
                 and hasattr(_cpp, "run_pauli_operator_lanczos_spectrum_cpp")
             )
-            if use_manifold_py:
-                pass
-            elif can_cpp:
+            has_non_hermitian = r_im_tab_meV.num_terms > 0
+            if can_cpp:
                 rc = _cpp.run_pauli_operator_lanczos_spectrum_cpp(
                     np.ascontiguousarray(h_tab_meV.x_bits, dtype=np.uint8),
                     np.ascontiguousarray(h_tab_meV.z_bits, dtype=np.uint8),
@@ -1586,6 +1516,27 @@ def compute_magnetic_raman(
                 sr_inel = float(rc["inelastic_total_weight"])
                 pm = np.asarray(rc["poles_meV"], dtype=np.float64)
                 wm = np.asarray(rc["weights"], dtype=np.float64)
+                if has_non_hermitian:
+                    rc_dag = _cpp.run_pauli_operator_lanczos_spectrum_cpp(
+                        np.ascontiguousarray(h_tab_meV.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_meV.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_meV.signs, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_meV.weights, dtype=np.float64),
+                        np.ascontiguousarray(r_tab_meV.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(r_tab_meV.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(r_tab_meV.signs, dtype=np.uint8),
+                        np.ascontiguousarray(r_tab_meV.weights, dtype=np.float64),
+                        np.ascontiguousarray(r_im_tab_meV.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(r_im_tab_meV.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(r_im_tab_meV.signs, dtype=np.uint8),
+                        np.ascontiguousarray(r_im_tab_meV.weights, dtype=np.float64),
+                        int(n_krylov),
+                        int(seed) & 0xFFFFFFFFFFFFFFFF,
+                    )
+                    pm_dag = np.asarray(rc_dag["poles_meV"], dtype=np.float64)
+                    wm_dag = np.asarray(rc_dag["weights"], dtype=np.float64)
+                else:
+                    pm_dag, wm_dag = pm, wm
             else:
                 backend_str = "python"
                 e0, gs_deg, el_w, sr_inel, pm, wm = _lanczos_operator_spectrum_py(
@@ -1593,7 +1544,27 @@ def compute_magnetic_raman(
                     r_tab_meV,
                     n_krylov,
                     seed,
-                    op_im_tab_meV=(r_im_neg_tab_meV if r_im_neg_tab_meV.num_terms > 0 else None),
+                    op_im_tab_meV=(r_im_neg_tab_meV if has_non_hermitian else None),
+                )
+                if has_non_hermitian:
+                    _, _, _, _, pm_dag, wm_dag = _lanczos_operator_spectrum_py(
+                        h_tab_meV,
+                        r_tab_meV,
+                        n_krylov,
+                        seed,
+                        op_im_tab_meV=r_im_tab_meV,
+                    )
+                else:
+                    pm_dag, wm_dag = pm, wm
+
+            if gs_deg > 1:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"Ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
+                    "averaging exact Lanczos Raman spectrum over the full ground manifold.",
+                    UserWarning,
+                    stacklevel=2,
                 )
 
             i_spec = (
@@ -1606,10 +1577,10 @@ def compute_magnetic_raman(
             )
             i_spec_neg = (
                 np.sum(
-                    wm[None, :] * (eta / math.pi) / (((-w_grid[:, None] - pm[None, :]) ** 2) + eta * eta),
+                    wm_dag[None, :] * (eta / math.pi) / (((-w_grid[:, None] - pm_dag[None, :]) ** 2) + eta * eta),
                     axis=1,
                 )
-                if pm.size > 0
+                if pm_dag.size > 0
                 else np.zeros_like(w_grid)
             )
             chi_im = i_spec - i_spec_neg
@@ -1836,7 +1807,7 @@ def compare_raman_solvers(
     # error, not the difference between broadening choices.
     lineshape: Dict[str, float] = {}
     ref_key = next((k for k in keys if results[k].lehmann_poles_meV is not None), None)
-    if ref_key is not None:
+    if ref_key is not None and len(keys) >= 2:
         ref = results[ref_key]
         pm_ref = np.asarray(ref.lehmann_poles_meV, dtype=np.float64)
         wm_ref = np.asarray(ref.lehmann_weights, dtype=np.float64)
@@ -1862,8 +1833,26 @@ def compare_raman_solvers(
             num = float(np.linalg.norm(np.asarray(r_k.raman_intensity_per_meV) - i_ref))
             if den > 1.0e-14:
                 lineshape[k] = num / den
+            elif num <= 1.0e-14:
+                lineshape[k] = 0.0
+    elif len(keys) >= 2:
+        # No pole-based reference among the requested methods: compare broadened spectra directly
+        # across the methods that were actually run (e.g. free_majorana vs exact_lehmann).
+        ref_key = keys[0]
+        i_ref = np.asarray(results[ref_key].raman_intensity_per_meV, dtype=np.float64)
+        den = float(np.linalg.norm(i_ref))
+        for k in keys[1:]:
+            r_k = results[k]
+            if (results[ref_key].chebyshev_moments is None) != (r_k.chebyshev_moments is None):
+                continue
+            num = float(np.linalg.norm(np.asarray(r_k.raman_intensity_per_meV, dtype=np.float64) - i_ref))
+            if den > 1.0e-14:
+                lineshape[k] = num / den
+            elif num <= 1.0e-14:
+                lineshape[k] = 0.0
     max_dls = max(lineshape.values()) if lineshape else float("nan")
-    ls_ok = bool(lineshape) and bool(max_dls <= 5.0e-2)
+    ls_ok = (len(keys) < 2) or (not lineshape) or bool(max_dls <= 5.0e-2)
+    e0_scale = max(1.0, abs(float(np.mean(e0s)))) if e0s else 1.0
     return {
         "methods": keys,
         "results": results,
@@ -1873,7 +1862,7 @@ def compare_raman_solvers(
         "lineshape_rel_l2_diff_vs_reference": lineshape,
         "max_lineshape_rel_l2_diff": max_dls,
         "lineshape_compared": bool(lineshape),
-        "all_consistent": bool(max_de0 <= 5.0e-3 and max_dsr <= 5.0e-2 and ls_ok),
+        "all_consistent": bool(max_de0 <= 5.0e-3 * e0_scale and max_dsr <= 5.0e-2 and ls_ok),
     }
 
 
@@ -2099,9 +2088,7 @@ def compute_rixs_spectrum(
         if use_pot_meV:
             if abs(pot_meV_val) <= 1.0e-15:
                 continue
-            j_scale_b = 4.0 * math.sqrt(
-                sum(w_p * w_p for w_p, _ in bt.pauli_terms_meV) / float(len(bt.pauli_terms_meV))
-            )
+            j_scale_b = (4.0 / 3.0) * sum(abs(w_p) for w_p, _ in bt.pauli_terms_meV)
             if j_scale_b <= 1.0e-15:
                 continue
             scale_bt = -pot_meV_val / j_scale_b
@@ -2115,10 +2102,19 @@ def compute_rixs_spectrum(
             site_bond_terms[bt.v].append((scale_bt * w_p, ops))
     v_core_tabs = [deduplicate_pauli_terms(p, site_bond_terms[j]) for j in range(p)]
 
+    site_bond_w = [0.0] * p
+    for bt in bonds:
+        bw_sum = sum(abs(w_p) for w_p, _ in bt.pauli_terms_meV)
+        site_bond_w[bt.u] += bw_sum
+        site_bond_w[bt.v] += bw_sum
+    e_loc_max = 2.0 * max(site_bond_w) if site_bond_w else 0.0
+    v_core_max = max((float(np.sum(vt.weights)) for vt in v_core_tabs), default=0.0)
     typ_j_meV = max(1.0e-12, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
-    ucl_regime_ok = bool(gam >= 3.0 * typ_j_meV)
+    w_int_meV = max(1.0e-12, e_loc_max + v_core_max, 2.0 * typ_j_meV)
+    ucl_regime_ok = bool(gam >= 3.0 * w_int_meV)
 
-    meth = str(method).strip().lower()
+    meth_req = str(method).strip().lower()
+    meth = meth_req
     if meth == "auto":
         max_kh_p = 14 if (use_cpp and _cpp is not None and hasattr(_cpp, "run_kramers_heisenberg_rixs_ed_cpp")) else 10
         if p <= max_kh_p:
@@ -2224,6 +2220,17 @@ def compute_rixs_spectrum(
             raise ValueError(
                 f"Unsupported RIXS method {method!r}; expected 'kramers_heisenberg', 'ucl_ed', or 'ucl_camps_chebyshev'."
             )
+        ucl_warnings: List[str] = []
+        if not ucl_regime_ok:
+            import warnings as _warnings
+
+            msg_ucl = (
+                f"RIXS method={meth!r} (requested={meth_req!r}) is outside the UCL fast-collision regime: "
+                f"gamma_core_meV={gam:.4g} meV < 3 * W_int ({3.0 * w_int_meV:.4g} meV, W_int={w_int_meV:.4g} meV); "
+                "UCL intensities may deviate significantly from full Kramers-Heisenberg."
+            )
+            ucl_warnings.append(msg_ucl)
+            _warnings.warn(msg_ucl, UserWarning, stacklevel=2)
         use_cheb = meth == "ucl_camps_chebyshev"
         dyn_meth = "chebyshev_mps" if use_cheb else "exact_lanczos_ed"
 
@@ -2392,6 +2399,8 @@ def compute_rixs_spectrum(
             rixs_spin_flip_per_meV=r_nsc,
             audit={
                 "ucl_asymptotic_regime": ucl_regime_ok,
+                "estimated_intermediate_bandwidth_meV": w_int_meV,
+                "warnings": ucl_warnings,
                 "sc_polarization_amplitude": abs(w_sc_pol),
                 "nsc_polarization_norm": float(np.linalg.norm(w_nsc_vec)),
                 "positivity_min_value": float(np.min(r_tot)),

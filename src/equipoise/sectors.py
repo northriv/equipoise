@@ -2744,6 +2744,7 @@ class SectorResolvedThermalSolver:
                 n_w = int(omegas_out.size)
                 sqw_fwd = np.zeros((n_t, n_w), dtype=np.float64)
                 sqw_bwd = np.zeros((n_t, n_w), dtype=np.float64)
+                sqw_bwd_neg_w = np.zeros((n_t, n_w), dtype=np.float64)
                 chi_spec_kubo = np.zeros(n_t, dtype=np.float64)
 
                 # Consolidate blocks of B by `(src_q, dst_q)`
@@ -2817,6 +2818,9 @@ class SectorResolvedThermalSolver:
                             g_bwd = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] + poles_f[:, None]) / eta) ** 2))
                             sqw_fwd[ti] += wf_nz @ g_fwd
                             sqw_bwd[ti] += wb_nz @ g_bwd
+                            # Evaluate S_{BA}(-w) directly at -omegas_out (poles of S_{BA}(w) are at -poles_f,
+                            # so -w - (-poles_f) = -(w - poles_f), using exact g_fwd kernel!).
+                            sqw_bwd_neg_w[ti] += wb_nz @ g_fwd
 
                 # Sectors q where P_q B P_q == 0 (absent from b_eig_map) still carry the connected
                 # zero-frequency shift P_q (B - <B>_T I) P_q = -<B>_T P_q when <B>_T != 0:
@@ -2834,10 +2838,10 @@ class SectorResolvedThermalSolver:
                         if w_z > 1.0e-18:
                             sqw_fwd[ti] += w_z * g0_zero
                             sqw_bwd[ti] += w_z * g0_zero
+                            sqw_bwd_neg_w[ti] += w_z * g0_zero
 
                 kms_err = kms_pole_num / max(1.0e-15, kms_pole_den)
-                neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
-                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd[:, neg_w_idx])
+                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd_neg_w)
 
                 # Audit 0th-moment sum rule: int (dw / 2pi) S_{B^dag B}(w; T) == <dB^dag dB>_T
                 dw = np.gradient(omegas_out)
@@ -3363,12 +3367,14 @@ class SectorResolvedThermalSolver:
                             g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
                             sqw_fwd_rep[s_i, ti] += b_flat @ g_mat_w
 
-                # 2) Backward channel S_{dB dB^dag}(+w; T) from (dq -> sq) via B^dag!
+                # 2) Backward channel S_{dB dB^dag}(+w; T) and S_{dB dB^dag}(-w; T) from (dq -> sq) via B^dag!
+                sqw_bwd_neg_rep = np.zeros_like(sqw_bwd_rep)
                 for (sq, dq), blks in b_pair_blks.items():
                     sec_src = self.decomp.sectors[sq]
                     ew_d = det_evals[dq]
                     ev_d = det_vecs[dq]
                     det_bwd = np.zeros((n_t, n_w), dtype=np.float64)
+                    det_bwd_neg = np.zeros((n_t, n_w), dtype=np.float64)
                     for a_st in range(ew_d.size):
                         va = ev_d[:, a_st]
                         ea = float(ew_d[a_st]) - e_min
@@ -3382,8 +3388,11 @@ class SectorResolvedThermalSolver:
                             poles = de2 - ea
                             wts = np.exp(-beta * ea) * ((np.abs(ov2) ** 2) * (nrm2 ** 2))
                             g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - poles[:, None]) / eta) ** 2))
+                            g_mat_neg_w = pref_gauss * np.exp(-0.5 * (((-omegas_out[None, :] - poles[:, None]) / eta) ** 2))
                             det_bwd[ti] += wts @ g_mat_w
+                            det_bwd_neg[ti] += wts @ g_mat_neg_w
                     sqw_bwd_rep += det_bwd[None, :, :]
+                    sqw_bwd_neg_rep += det_bwd_neg[None, :, :]
 
                     for s_i, (ew1, rv1, w_amp1, r_scaled, _, _) in enumerate(stoch_samples[dq]):
                         if ew1.size == 0:
@@ -3408,7 +3417,9 @@ class SectorResolvedThermalSolver:
                             p_flat = poles.reshape(-1)
                             b_flat = bol_kj.reshape(-1)
                             g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
+                            g_mat_neg_w = pref_gauss * np.exp(-0.5 * (((-omegas_out[None, :] - p_flat[:, None]) / eta) ** 2))
                             sqw_bwd_rep[s_i, ti] += b_flat @ g_mat_w
+                            sqw_bwd_neg_rep[s_i, ti] += b_flat @ g_mat_neg_w
 
                 # Sectors q where P_q B P_q == 0 (absent from b_pair_blks) still carry P_q (-<B>_T) P_q:
                 g0_zero = pref_gauss * np.exp(-0.5 * ((omegas_out / eta) ** 2))
@@ -3428,6 +3439,7 @@ class SectorResolvedThermalSolver:
                             kubo_b_rep[:, ti] += w_z * beta
                             sqw_fwd_rep[:, ti] += w_z * g0_zero
                             sqw_bwd_rep[:, ti] += w_z * g0_zero
+                            sqw_bwd_neg_rep[:, ti] += w_z * g0_zero
                         else:
                             for s_i, (ew_kz, _, w_ampz, _, _, _) in enumerate(s_list_z):
                                 w_sqz = (w_ampz.real ** 2) + (w_ampz.imag ** 2)
@@ -3437,14 +3449,15 @@ class SectorResolvedThermalSolver:
                                 kubo_b_rep[s_i, ti] += w_z * beta
                                 sqw_fwd_rep[s_i, ti] += w_z * g0_zero
                                 sqw_bwd_rep[s_i, ti] += w_z * g0_zero
+                                sqw_bwd_neg_rep[s_i, ti] += w_z * g0_zero
 
                 sqw_fwd = np.maximum(0.0, np.mean(sqw_fwd_rep, axis=0) / z_mean[:, None])
                 sqw_bwd = np.maximum(0.0, np.mean(sqw_bwd_rep, axis=0) / z_mean[:, None])
+                sqw_bwd_neg = np.maximum(0.0, np.mean(sqw_bwd_neg_rep, axis=0) / z_mean[:, None])
                 chi_spec_kubo = np.mean(kubo_b_rep, axis=0) / z_mean
                 m0_expect = np.mean(m0_fwd_rep, axis=0) / z_mean
 
-                neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
-                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd[:, neg_w_idx])
+                chi_im_out = 0.5 * (sqw_fwd - sqw_bwd_neg)
 
                 # Jackknife error bar on S_{B^dag B}(omega; T)
                 sqw_jk = np.zeros((r_samp, n_t, n_w), dtype=np.float64)
@@ -3463,7 +3476,7 @@ class SectorResolvedThermalSolver:
                 for ti, beta in enumerate(betas):
                     core = (omegas_out >= 0.0) & (beta * omegas_out <= 3.0)
                     if np.any(core):
-                        lhs = sqw_bwd[ti, neg_w_idx[core]]
+                        lhs = sqw_bwd_neg[ti, core]
                         rhs = np.exp(-beta * omegas_out[core]) * sqw_fwd[ti, core]
                         den = max(1.0e-12, float(np.max(sqw_fwd[ti])))
                         kms_errs_t.append(float(np.max(np.abs(lhs - rhs))) / den)

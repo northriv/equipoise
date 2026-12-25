@@ -1120,7 +1120,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById("leg-sse-left").innerHTML = `
           <span><i class="sw" style="background:#2dd4bf"></i>6×6×6×2 (N = 432) 3D SSE ⟨W_xy²⟩ [±1σ]</span>
           <span><i class="sw" style="background:#38bdf8"></i>4×4×4×2 (N = 128) 3D SSE ⟨W_xy²⟩ [dashed]</span>
-          <span><i class="sw" style="background:#fbbf24"></i>3D Crossing T_N = ${W3.tn_xy_K.toFixed(3)} K</span>
+          <span><i class="sw" style="background:#fbbf24"></i>3D Crossing T_N = ${(W3.tn_xy_K != null && Number.isFinite(W3.tn_xy_K)) ? W3.tn_xy_K.toFixed(3) + " K" : "none (polarized)"}</span>
           <span><i class="sw" style="background:#a78bfa"></i>2D-Worm-RPA T_N = ${tnRpa3.toFixed(3)} K</span>
         `;
         document.getElementById("meth-sse-left").innerHTML = `<b>Model</b> 3D AA-stacked spin-1/2 honeycomb torus (<code>J = 0.421 meV, J_⊥/J = 0.05, H = ${k3} T ∥ a</code>). <b>Method</b> direct 3D C++20 Directed-Loop SSE QMC dimensionless winding crossing (<code>build_stacked_honeycomb_3d_graph</code>). <b>Status</b> exact 3D QMC on up to <code>N = 432</code> spins. <b>Code</b> <code>sse_qmc.estimate_3d_sse_winding_crossing</code>`;
@@ -1128,7 +1128,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const t3 = W3.temperatures_K;
         const ymaxW = Math.max(0.25, ...W3.w2_xy_128, ...W3.w2_xy_432) * 1.15;
         drawAxes(c1.ctx, c1.w, c1.h, pad, t3[0], t3[t3.length - 1], 0.0, ymaxW, "Temperature T (K)", "3D Winding Variance ⟨W_x² + W_y²⟩");
-        if (W3.crossed && W3.tn_xy_K > 0) {
+        if (W3.crossed && W3.tn_xy_K != null && Number.isFinite(W3.tn_xy_K) && W3.tn_xy_K > 0) {
           drawVerticalGuide(c1.ctx, W3.tn_xy_K, pad, c1.w, c1.h, t3[0], t3[t3.length - 1], "#fbbf24", `3D T_N=${W3.tn_xy_K.toFixed(2)}K`);
         }
         if (tnRpa3 > t3[0] && tnRpa3 < t3[t3.length - 1]) {
@@ -1204,7 +1204,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotQmcSquares(c2.ctx, ts, us, ST.u288_err_meV, pad, c2.w, c2.h, ts[0], ts[ts.length - 1], umin - 0.12 * span, umax + 0.15 * span, "#38bdf8", 3.7);
       } else {
         document.getElementById("title-sse-right").textContent = "BZ-averaged longitudinal spin spectrum χ''_∥(ω; T = 0.50 K) across H_s";
-        document.getElementById("desc-sse-right").innerHTML = "Real-frequency longitudinal dissipative response <code>χ''_∥(ω)</code> reconstructed via Bryan SVD MaxEnt from <code>N = 72</code> SSE Matsubara data: low-frequency two-magnon spectral weight (which drives <code>³⁵Cl 1/T₁</code> as <code>ω → 0</code>) is strong inside the superfluid/critical regime (<code>H = 4.80, 5.93 T</code>) and becomes depleted at low <code>ω</code> in the gapped polarized state (<code>H = 6.55 T</code>).";
+        document.getElementById("desc-sse-right").innerHTML = "Real-frequency longitudinal dissipative response <code>χ''_∥(ω)</code> reconstructed via Bryan SVD MaxEnt from <code>N = 72</code> SSE Matsubara data at <code>T = 0.50 K</code> across the superfluid (<code>H = 4.80 T</code>), critical (<code>5.93 T</code>), and polarized (<code>6.55 T</code>) fields. At <code>0.50 K</code>, thermal activation across the small <code>~0.13 meV</code> magnon gap at <code>6.55 T</code> still yields comparable low-<code>ω</code> weight (<code>1/T₁ ≈ 0.23 s⁻¹</code> vs <code>0.28 s⁻¹</code> at <code>4.80 T</code>); exponential gapped suppression develops at lower <code>T</code> or higher <code>H</code>.";
         document.getElementById("leg-sse-right").innerHTML = `
           <span><i class="sw" style="background:#2dd4bf"></i>H = 4.80 T (&lt; H_s, Gapless Superfluid)</span>
           <span><i class="sw" style="background:#fbbf24"></i>H = 5.93 T (= H_s, Critical Fan)</span>

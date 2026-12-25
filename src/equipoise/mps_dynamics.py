@@ -35,7 +35,7 @@ lattice families (`Kitaev`, `J-K-Gamma-J3`, `kagome_2d`, `triangular_2d`, `shast
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import time
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
@@ -196,9 +196,54 @@ class ZeroTMPSDynamicsResult:
 # ============================================================================
 
 
+def _normalize_frustrated_jx_jy(sp: SpinModelSpec) -> SpinModelSpec:
+    """Preserves equal `Jx == Jy` on XXZ 2D frustrated lattices; refuses unsupported `Jx != Jy`."""
+    if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "square_j1j2_2d") and (
+        sp.Jx is not None or sp.Jy is not None
+    ):
+        jx = float(sp.J if sp.Jx is None else sp.Jx)
+        jy = float(sp.J if sp.Jy is None else sp.Jy)
+        if abs(jx - jy) > 1.0e-12 * max(1.0, abs(jx), abs(jy)):
+            raise ValueError(
+                f"{sp.family!r} requires Jx == Jy (XXZ symmetry), got Jx={jx}, Jy={jy}; "
+                "use CrystalSpinGraph for general XYZ anisotropy."
+            )
+        return replace(sp, J=jx, Jx=None, Jy=None)
+    return sp
+
+
+def _compact_pauli_table_vacancies_local(tab: PauliSumTable, vac_set: set[int]) -> PauliSumTable:
+    """Drops Pauli terms touching `vac_set` and compacts remaining active qubits to `0 .. P_act - 1`."""
+    n_full = int(tab.num_qubits)
+    act_idx = [i for i in range(n_full) if i not in vac_set]
+    if len(act_idx) < 1:
+        raise ValueError(f"All {n_full} sites were removed by vacancy_sites={sorted(vac_set)}.")
+    vac_idx = sorted(v for v in vac_set if 0 <= v < n_full)
+    if tab.num_terms == 0:
+        return PauliSumTable(
+            len(act_idx),
+            np.zeros((0, len(act_idx)), dtype=np.uint8),
+            np.zeros((0, len(act_idx)), dtype=np.uint8),
+            np.zeros((0,), dtype=np.uint8),
+            np.zeros((0,), dtype=np.float64),
+        )
+    if vac_idx:
+        touches_vac = np.any((tab.x_bits[:, vac_idx] != 0) | (tab.z_bits[:, vac_idx] != 0), axis=1)
+        keep = ~touches_vac
+    else:
+        keep = np.ones(tab.num_terms, dtype=bool)
+    return PauliSumTable(
+        len(act_idx),
+        np.ascontiguousarray(tab.x_bits[keep][:, act_idx], dtype=np.uint8),
+        np.ascontiguousarray(tab.z_bits[keep][:, act_idx], dtype=np.uint8),
+        np.ascontiguousarray(tab.signs[keep], dtype=np.uint8),
+        np.ascontiguousarray(tab.weights[keep], dtype=np.float64),
+    )
+
+
 def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
     if isinstance(model, SpinModelSpec):
-        return model
+        return _normalize_frustrated_jx_jy(model)
     if isinstance(model, CrystalSpinGraph):
         return model.to_spec()
     if isinstance(model, FrustratedSpin2DModel):
@@ -226,7 +271,17 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
             )
             return cg.to_spec()
         gt_f = getattr(model, "g_tensor", None)
-        meta_f = {"g_tensor_override": np.asarray(gt_f, dtype=np.float64).tolist()} if gt_f is not None else {}
+        mu_b_f = float(getattr(model, "mu_b", 1.0))
+        b_raw_f = np.asarray(model.B_field, dtype=np.float64).reshape(3)
+        if gt_f is not None:
+            g_arr_f = np.asarray(gt_f, dtype=np.float64).reshape(3, 3)
+            b_eff_f = tuple(float(x) for x in b_raw_f)
+            mu_b_spec_f = mu_b_f
+            meta_f: Dict[str, Any] = {"g_tensor_override": g_arr_f.tolist()}
+        else:
+            b_eff_f = tuple(float(x) for x in b_raw_f)
+            mu_b_spec_f = mu_b_f
+            meta_f = {}
         return SpinModelSpec(
             family=model.family,
             l1=model.l1,
@@ -239,14 +294,31 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
             J_prime=model.J_prime,
             Jz_prime=model.Jz_prime,
             Dm=model.Dm,
-            B_cubic=model.B_field,
-            mu_b=float(getattr(model, "mu_b", 1.0)),
+            B_cubic=b_eff_f,
+            mu_b=mu_b_spec_f,
             vacancy_sites=model.vacancy_sites,
             pinning_field=model.pinning_field,
             pinning_sublattice=model.pinning_sublattice,
             metadata=meta_f,
         )
     if isinstance(model, JKGammaJ3Honeycomb):
+        mu_b_h = float(getattr(model, "mu_b", 1.0))
+        gt_all = getattr(model, "g_tensors", None)
+        h_eff_sites = getattr(model, "h_eff_sites", None)
+        meta_h: Dict[str, Any] = {}
+        if gt_all is not None and len(gt_all) > 0:
+            g0 = np.asarray(gt_all[0], dtype=np.float64).reshape(3, 3)
+            if not np.allclose(gt_all, g0[None, :, :], atol=1.0e-12):
+                raise ValueError(
+                    "Site-dependent g_tensors on JKGammaJ3Honeycomb cannot be represented as a uniform SpinModelSpec; "
+                    "pass a CrystalSpinGraph with explicit local_fields instead."
+                )
+            b_eff_h = tuple(float(x) for x in model.B_field)
+            mu_b_spec_h = mu_b_h
+            meta_h = {"g_tensor_override": g0.tolist()}
+        else:
+            b_eff_h = tuple(float(x) for x in model.B_field)
+            mu_b_spec_h = mu_b_h
         return SpinModelSpec(
             family="jkgamma_j3",
             l1=model.l1,
@@ -255,12 +327,17 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
             bc_y=model.bc_y,
             J=model.J,
             K=model.K,
+            Kx=float(getattr(model, "Kx", model.K)),
+            Ky=float(getattr(model, "Ky", model.K)),
+            Kz=float(getattr(model, "Kz", model.K)),
             Gamma=model.Gamma,
             J3=model.J3,
-            B_cubic=tuple(float(x) for x in model.B_field),
+            B_cubic=b_eff_h,
+            mu_b=mu_b_spec_h,
+            metadata=meta_h,
         )
     if isinstance(model, Mapping):
-        return SpinModelSpec.from_dict(dict(model))
+        return _normalize_frustrated_jx_jy(SpinModelSpec.from_dict(dict(model)))
     raise TypeError(f"Unsupported model type {type(model)!r} for zero-temperature MPS/CAMPS spin dynamics.")
 
 
@@ -311,18 +388,19 @@ def _build_pauli_site_coeffs(
     """Returns `(3 * P, 3)` matrix where row `alpha * P + j` holds `(c_x, c_y, c_z)` of `O_{j, alpha}`."""
     obs = str(observable).strip().lower()
     if obs.startswith("mag"):
-        g_mat = _resolve_spin_g_tensor(sp, g_tensor_override, is_spin1=False)
+        g_ovr = g_tensor_override
+        if g_ovr is None and isinstance(sp.metadata, Mapping) and "g_tensor_override" in sp.metadata:
+            g_ovr = np.asarray(sp.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
+        g_mat = _resolve_spin_g_tensor(sp, g_ovr, is_spin1=False)
     elif obs in ("spin", "s"):
         g_mat = np.eye(3, dtype=np.float64)
     else:
         raise ValueError(f"Unsupported observable {observable!r}; expected 'spin' or 'magnetic_moment'.")
 
+    # All `p` qubits in the compacted Hamiltonian are active physical spins (vacancies already removed).
     out = np.zeros((3 * p, 3), dtype=np.float64)
-    vac_set = set(sp.vacancy_sites or ())
     for alpha in range(3):
         for j in range(p):
-            if j in vac_set:
-                continue
             out[alpha * p + j, 0] = 0.5 * float(g_mat[alpha, 0])
             out[alpha * p + j, 1] = 0.5 * float(g_mat[alpha, 1])
             out[alpha * p + j, 2] = 0.5 * float(g_mat[alpha, 2])
@@ -1212,7 +1290,21 @@ def run_zero_t_mps_dynamical_structure_factor(
         e_unit = "meV"
     e_scale = float(energy_to_mev(1.0, e_unit))
 
-    h_tab_raw, plaq_tab_raw, _ = build_pauli_hamiltonian(sp)
+    h_tab_raw, plaq_tab_raw, native_mod = build_pauli_hamiltonian(sp)
+    vac_set = {int(v) for v in (sp.vacancy_sites or ())}
+    if vac_set:
+        n_full_est: int | None = None
+        if getattr(sp, "is_frustrated_2d_spin", False) and hasattr(native_mod, "n_sites"):
+            n_full_est = int(native_mod.n_sites)
+        elif getattr(sp, "is_custom_spin_lattice", False):
+            n_full_est = len(sp.site_positions) if sp.site_positions else int(sp.resolved_n_sites())
+        elif sp.family == "heisenberg_xyz_chain":
+            n_full_est = int(sp.resolved_n_sites())
+        elif sp.family in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
+            n_full_est = 2 * int(sp.l1) * int(sp.l2)
+        if n_full_est is not None and int(h_tab_raw.num_qubits) == n_full_est and any(0 <= v < n_full_est for v in vac_set):
+            h_tab_raw = _compact_pauli_table_vacancies_local(h_tab_raw, vac_set)
+            plaq_tab_raw = _compact_pauli_table_vacancies_local(plaq_tab_raw, vac_set)
     p = int(h_tab_raw.num_qubits)
     h_tab_meV = PauliSumTable(
         p,
@@ -1223,6 +1315,8 @@ def run_zero_t_mps_dynamical_structure_factor(
     )
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, p)
+    if vac_set and pos.shape[0] > p:
+        pos = np.asarray([pos[i] for i in range(pos.shape[0]) if i not in vac_set], dtype=np.float64).reshape(p, -1)
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
         qs = qs[:, None]
@@ -1238,9 +1332,9 @@ def run_zero_t_mps_dynamical_structure_factor(
     q_phases = np.exp(+1j * (qs @ pos.T)) / math.sqrt(float(p))  # (N_q, P)
     pauli_coeffs = _build_pauli_site_coeffs(sp, p, observable, g_tensor)
 
-    typ_e = max(1.0e-6, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+    typ_e = max(1.0e-9, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
     if omegas_meV is None:
-        w_grid = np.linspace(-0.5 * typ_e, 4.5 * typ_e, 241, dtype=np.float64)
+        w_grid = np.linspace(-0.6 * typ_e, 5.0 * typ_e, 241, dtype=np.float64)
     else:
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     dw = np.gradient(w_grid)
@@ -1273,7 +1367,17 @@ def run_zero_t_mps_dynamical_structure_factor(
         if s_low == "all":
             srcs = tuple(range(p))
         elif s_low in ("auto", "unit_cell"):
-            srcs = tuple(int(s) for s in auto_srcs)
+            bc_x_per = str(getattr(sp, "bc_x", "open")).strip().lower() == "periodic"
+            bc_y_per = str(getattr(sp, "bc_y", "open")).strip().lower() == "periodic"
+            is_1d_fam = sp.family == "heisenberg_xyz_chain"
+            is_3d_fam = sp.family == "hyperhoneycomb_3d"
+            has_open_bc = (not bc_x_per) if is_1d_fam else ((not (bc_x_per and bc_y_per)) if not is_3d_fam else False)
+            has_pinning = abs(float(getattr(sp, "pinning_field", 0.0))) > 1.0e-15
+            unverified_equiv = bool(getattr(sp, "is_custom_spin_lattice", False)) or bool(vac_set) or has_open_bc or has_pinning
+            if unverified_equiv:
+                srcs = tuple(range(p))
+            else:
+                srcs = tuple(int(s) for s in auto_srcs if 0 <= int(s) < p) or tuple(range(p))
         elif s_low == "center":
             srcs = (p // 2,)
         else:
@@ -1288,16 +1392,20 @@ def run_zero_t_mps_dynamical_structure_factor(
         and hasattr(_cpp, "run_camps_tdvp2_spacetime_cpp")
     )
     e_ceil_arg = float(energy_ceiling_meV) if energy_ceiling_meV is not None else float("nan")
-    w_max_abs = float(np.max(np.abs(w_grid))) if w_grid.size > 0 else (4.5 * typ_e)
+    w_max_abs = float(np.max(np.abs(w_grid))) if w_grid.size > 0 else (5.0 * typ_e)
     dt_use = (
         float(dt_meV_inv)
         if dt_meV_inv is not None
-        else min(0.08 / max(1.0, typ_e), 0.5 * math.pi / max(1.0, w_max_abs))
+        else min(0.08 / typ_e, 0.5 * math.pi / max(1.0e-9, w_max_abs))
     )
     t_max_use = (
         float(t_max_meV_inv)
         if t_max_meV_inv is not None
-        else (10.0 / max(1.0, typ_e))
+        else (
+            4.0 / max(1.0e-9, float(eta_broadening_meV))
+            if eta_broadening_meV is not None
+            else (12.0 / typ_e)
+        )
     )
     if meth == "tdvp2" and dt_meV_inv is not None and (math.pi / max(1.0e-15, dt_use)) < 0.999 * w_max_abs:
         import warnings as _warnings
@@ -1676,9 +1784,9 @@ def compare_zero_t_dynamics_solvers(
     chi_gs: int = 20,
     chi_dyn: int = 28,
     n_cheb: int = 100,
-    t_max_meV_inv: float = 8.0,
-    dt_meV_inv: float = 0.08,
-    eta_broadening_meV: float = 0.28,
+    t_max_meV_inv: float | None = None,
+    dt_meV_inv: float | None = None,
+    eta_broadening_meV: float | None = None,
     seed: int = 42,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
@@ -1732,6 +1840,14 @@ def compare_zero_t_dynamics_solvers(
         else 0.0
     )
 
+    # Dimensionless energy-scale-relative tolerances so rescaled Hamiltonians (`J = 0.02` .. `60 meV`) work uniformly
+    e0_abs = float(np.mean(np.abs(e0_vals))) if e0_vals else 0.0
+    fm_abs = float(np.mean(np.abs(fm_stack[:, active_q]))) if (fm_stack.size > 0 and np.any(active_q)) else 0.0
+    e_scale_cmp = max(1.0e-9, e0_abs, 0.5 * fm_abs)
+    de0_tol = 5.0e-3 * e_scale_cmp
+    dsq_tol = 3.0e-2 * max(1.0, float(np.max(st_arr))) if st_arr.size > 0 else 3.0e-2
+    dfm_tol = 0.35 * e_scale_cmp
+
     return {
         "methods": m_keys,
         "results": results,
@@ -1739,6 +1855,6 @@ def compare_zero_t_dynamics_solvers(
         "max_static_sq_diff": max_dsq,
         "first_spectral_moments_meV": {k: v.tolist() for k, v in first_moments.items()},
         "max_first_moment_diff_meV": max_dfm,
-        "all_consistent": bool(max_de0 <= 5.0e-3 and max_dsq <= 3.0e-2 and max_dfm <= 0.35),
+        "all_consistent": bool(max_de0 <= de0_tol and max_dsq <= dsq_tol and max_dfm <= dfm_tol),
         "elapsed_s": time.perf_counter() - t0,
     }

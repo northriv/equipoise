@@ -2798,12 +2798,14 @@ def run_bilayer_rung_cdmft(
 
     s0s1 = obs["s0_dot_s1"]
 
+    dos_scale = max(1.0e-6, d_bw + abs(tperp_val))
+    gapped_at_ef = -float(np.imag(g00_f[0])) < 0.05 / dos_scale
     is_band_insulator = (
-        abs(layer_occ - 1.0) < 0.05
-        and (
-            abs(tperp_val) > d_bw + 1.0e-9
-            or (-float(np.imag(g00_f[0])) < 0.05 / max(1.0e-6, d_bw + abs(tperp_val)) and min(zp, zm) > 0.5)
-        )
+        abs(layer_occ - 1.0) < 0.015
+        and gapped_at_ef
+        and docc > 0.12
+        and s0s1 > -0.45
+        and min(zp, zm) > 0.5
     )
     if is_band_insulator:
         regime = "bonding_antibonding_band_insulator"
@@ -3093,13 +3095,15 @@ def scan_ed_dmft_stm(
             )
         pts_out = []
         for p in rc["points"]:
+            z_p = float(p["quasiparticle_weight_z"])
             pts_out.append(
                 {
                     "param_value": float(p["param_value"]),
                     "converged": bool(p["converged"]),
                     "warm_started": bool(p["warm_started"]),
                     "iterations_used": int(p["iterations_used"]),
-                    "quasiparticle_weight_z": float(p["quasiparticle_weight_z"]),
+                    "quasiparticle_weight_z": z_p,
+                    "branch": "insulating" if z_p < 0.03 else "metallic",
                     "occupancy": float(p["occupancy"]),
                     "double_occupancy": float(p["double_occupancy"]),
                     "local_moment_s2": float(p["local_moment_s2"]),
@@ -3160,6 +3164,7 @@ def scan_ed_dmft_stm(
                 "warm_started": (idx > 0 and prev_bath is not None),
                 "iterations_used": r_i.iterations_used,
                 "quasiparticle_weight_z": r_i.quasiparticle_weight_z,
+                "branch": "insulating" if r_i.quasiparticle_weight_z < 0.03 else "metallic",
                 "occupancy": r_i.occupancy,
                 "double_occupancy": r_i.double_occupancy,
                 "local_moment_s2": r_i.local_moment_s2,

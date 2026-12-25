@@ -179,6 +179,11 @@ def build_tab1_flex_and_continuation() -> Dict[str, Any]:
     dw_imp = np.gradient(w_imp)
 
     maxent_broad = np.maximum(0.0, -np.imag(r_max.retarded_function) / math.pi)
+    lor_mat = (eta_imp / math.pi) / ((w_imp[:, None] - w_imp[None, :]) ** 2 + eta_imp ** 2)
+    maxent_err_broad = np.asarray(
+        lor_mat @ (dw_imp * np.asarray(r_max.spectral_uncertainty, dtype=np.float64)),
+        dtype=np.float64,
+    )
     print(f"[Tab 1] FLEX + Continuation built in {time.perf_counter() - t0:.2f}s")
     return {
         "omegas_arpes_meV": _round_list(w_arpes, 2),
@@ -194,7 +199,7 @@ def build_tab1_flex_and_continuation() -> Dict[str, Any]:
             "exact_lehmann": _round_list(a_exact, 5),
             "nevanlinna": _round_list(r_nev.spectral_density, 5),
             "maxent": _round_list(maxent_broad, 5),
-            "maxent_err": _round_list(r_max.spectral_uncertainty, 5),
+            "maxent_err": _round_list(maxent_err_broad, 5),
             "pade": _round_list(r_pad.spectral_density, 5),
             "pick_min_eig": float(f"{float(r_nev.causality_audit['pick_min_eigenvalue']):.3e}"),
             "pick_causal": bool(r_nev.causality_audit["pick_causal"]),
@@ -326,7 +331,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
     qs_2d = np.array(
         [
             [0.0, 0.0],  # Gamma
-            [math.pi / math.sqrt(3.0), -math.pi / 3.0],  # M1 (commensurate with L2 = 3 periodic cylinder)
+            [math.pi / math.sqrt(3.0), math.pi / 3.0],  # M2 (commensurate with L2 = 3 periodic cylinder: q . 3 a2 = 0)
             [4.0 * math.pi / (3.0 * math.sqrt(3.0)), 0.0],  # K
         ],
         dtype=np.float64,
@@ -389,6 +394,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
         "kitaev8_spin_ed": _round_list(ram_ed8.intensity_per_site, 5),
         "kitaev8_maj_vs_ed_max_diff": float(f"{maj_ed_max_diff:.2e}"),
         "omegas_sqw_meV": _round_list(w_sqw, 3),
+        "q_vectors_camps24": _round_list(qs_2d, 5),
         "camps24_by_h": camps24_by_h,
         "three_way_p8": {
             "ed": _round_list(cmp3["results"]["exact_lanczos_ed"].sqw_total[0], 5),
@@ -408,7 +414,7 @@ def main() -> None:
         "tab2": build_tab2_rixs_and_xas(),
         "tab3": build_tab3_raman_and_camps_sqw(),
     }
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 

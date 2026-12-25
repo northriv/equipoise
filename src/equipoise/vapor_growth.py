@@ -814,6 +814,7 @@ def solve_gas_phase_equilibrium(
     feed_mode: str = "auto",
     tol: float = 1.0e-12,
     max_iter: int = 500,
+    _precomputed_g0: Optional[Sequence[float]] = None,
 ) -> GasEquilibriumResult:
     """
     Solve exact homogeneous ideal-gas chemical equilibrium minimizing Gibbs free energy at fixed
@@ -877,15 +878,15 @@ def solve_gas_phase_equilibrium(
 
     kbt = KB_EV_PER_K * t_k
     m_act = len(active_sp_indices)
+    # Cache standard Gibbs energies at t_k once per active species to avoid redundant callbacks
+    if _precomputed_g0 is not None:
+        g0_act = np.array([float(_precomputed_g0[j]) for j in active_sp_indices], dtype=np.float64)
+    else:
+        g0_act = np.array([gas_model.species[j].standard_gibbs_eV(t_k) for j in active_sp_indices], dtype=np.float64)
+    p_ref_act = np.array([float(gas_model.species[j].p_ref_bar) for j in active_sp_indices], dtype=np.float64)
     # Dimensionless standard chemical potential c_i = mu_i^0(T) / (k_B T) - ln(p_ref_i)
     # so p_i = exp((A_red^T psi)_i - c_i) [bar] and n_i = exp(u + (A_red^T psi)_i - c_i) [mol] with u = ln(kappa)
-    c_vec = np.array(
-        [
-            gas_model.species[j].standard_gibbs_eV(t_k) / kbt - math.log(float(gas_model.species[j].p_ref_bar))
-            for j in active_sp_indices
-        ],
-        dtype=np.float64,
-    )
+    c_vec = g0_act / kbt - np.log(p_ref_act)
 
     b_scale = max(1.0e-300, float(np.linalg.norm(b_red)))
     b_norm_inf = max(1.0e-300, float(np.max(np.abs(b_red))))
@@ -941,7 +942,7 @@ def solve_gas_phase_equilibrium(
         grad = a_red @ n_vec - b_red
         h_mat = a_red @ (n_vec[:, None] * a_red.T)
 
-        el_scales = np.maximum(b_act, 1.0e-15 * b_norm_inf)
+        el_scales = np.maximum(b_act, 1.0e-300)
         for _ in range(int(max_iter)):
             grad = a_red @ n_vec - b_red
             h_mat = a_red @ (n_vec[:, None] * a_red.T)
@@ -949,14 +950,19 @@ def solve_gas_phase_equilibrium(
             g_inf = float(np.max(np.abs(grad)))
             rel_el_inf = float(np.max(np.abs(a_act @ n_vec - b_act) / el_scales))
 
-            evals, evecs = np.linalg.eigh(h_mat)
-            ev_scale = max(1.0e-300, float(np.max(np.abs(evals))))
-            min_ev = float(evals[0])
-            if min_ev <= 1.0e-15 * ev_scale:
-                evals_reg = np.maximum(evals, max(1.0e-15 * ev_scale, 1.0e-300))
-                step = -(evecs @ ((evecs.T @ grad) / evals_reg))
+            # Symmetrically pre-equilibrate Hessian by diagonal so trace elements (e.g. 1e-15 mol)
+            # are never drowned out by major carrier gases during eigendecomposition.
+            d_inv = 1.0 / np.sqrt(np.maximum(np.diag(h_mat), 1.0e-300))
+            h_sc = (d_inv[:, None] * h_mat) * d_inv[None, :]
+            h_sc = 0.5 * (h_sc + h_sc.T)
+            evals_sc, evecs_sc = np.linalg.eigh(h_sc)
+            ev_sc_max = max(1.0e-300, float(np.max(np.abs(evals_sc))))
+            if float(evals_sc[0]) <= 1.0e-14 * ev_sc_max:
+                evals_sc_reg = np.maximum(evals_sc, max(1.0e-14 * ev_sc_max, 1.0e-300))
             else:
-                step = -(evecs @ ((evecs.T @ grad) / evals))
+                evals_sc_reg = evals_sc
+            g_sc = d_inv * grad
+            step = -d_inv * (evecs_sc @ ((evecs_sc.T @ g_sc) / evals_sc_reg))
 
             if g_inf <= float(tol) * b_norm_inf and rel_el_inf <= float(tol) and float(np.max(np.abs(step))) <= 1.0e-7:
                 break
@@ -995,17 +1001,26 @@ def solve_gas_phase_equilibrium(
 
         # Log-sum-exp nullspace polish for exact stoichiometric feeds with ultra-trace dissociation
         # (e.g. SiCl4/Ar or AlCl3/Ar at 300-1000 K where n_trace ~ 1e-35 << eps_mach * n_major).
-        ev_post, evec_post = np.linalg.eigh(h_mat)
+        # Pre-equilibrate h_mat by its diagonal so trace elements (1e-15 mol) keep scaled eigenvalue ~1
+        # and are NEVER mistaken for stoichiometric nullspace directions.
+        d_inv_p = 1.0 / np.sqrt(np.maximum(np.diag(h_mat), 1.0e-300))
+        h_sc_p = (d_inv_p[:, None] * h_mat) * d_inv_p[None, :]
+        h_sc_p = 0.5 * (h_sc_p + h_sc_p.T)
+        ev_post, evec_post = np.linalg.eigh(h_sc_p)
         ev_post_max = max(1.0e-300, float(np.max(np.abs(ev_post))))
         null_cols = [k for k in range(rank) if ev_post[k] < 1.0e-12 * ev_post_max]
         if null_cols:
-            q_cand = evec_post[:, null_cols]
-            # Keep only nullspace directions orthogonal to b_red and all major species (n > 1e-12 * b_scale)
+            # Keep only nullspace directions orthogonal to b_red (relative to touched elements) and major species
             major_mask = n_vec > 1.0e-12 * b_scale
             keep_q = []
-            for idx_q in range(q_cand.shape[1]):
-                qv = q_cand[:, idx_q]
-                if abs(float(np.dot(b_red, qv))) <= 1.0e-12 * b_norm_inf:
+            for k_col in null_cols:
+                qv_raw = d_inv_p * evec_post[:, k_col]
+                qn = float(np.linalg.norm(qv_raw))
+                if qn <= 1.0e-300:
+                    continue
+                qv = qv_raw / qn
+                b_touched = max(1.0e-300, float(np.dot(np.abs(b_red), np.abs(qv))))
+                if abs(float(np.dot(b_red, qv))) <= 1.0e-12 * b_touched:
                     if not np.any(major_mask) or float(np.max(np.abs(a_red[:, major_mask].T @ qv))) <= 1.0e-9:
                         keep_q.append(qv)
             if keep_q:
@@ -1153,17 +1168,25 @@ def solve_gas_phase_equilibrium(
 
     cons_err = float(np.max(np.abs(a_act @ n_act - b_act_raw)))
     kkt_res = 0.0
+    g_ev = 0.0
+    f_ev = 0.0
+    rt_over_v = (R_BAR_CM3_PER_MOL_K * t_k) / max(1.0e-300, v_sol)
     for col, sp_idx in enumerate(active_sp_indices):
         nm = gas_model.species_names[sp_idx]
-        if sp_fracs[nm] > 1.0e-30 and sp_press[nm] > 0.0:
-            mu_i = gas_model.species[sp_idx].chemical_potential_eV(t_k, sp_press[nm])
+        ni = float(n_act[col])
+        g0_i = float(g0_act[col])
+        pref_i = float(p_ref_act[col])
+        pi = sp_press[nm]
+        if sp_fracs[nm] > 1.0e-30 and pi > 0.0:
+            mu_i = g0_i + kbt * math.log(pi / pref_i)
             lam_dot = float(np.dot(a_act[:, col], lam_act))
             err_i = abs(mu_i - lam_dot)
             if err_i > kkt_res:
                 kkt_res = err_i
-
-    g_ev = gas_model.gibbs_free_energy_eV(sp_moles, t_k, total_pressure_bar=p_tot_sol)
-    f_ev = gas_model.helmholtz_free_energy_eV(sp_moles, t_k, volume_cm3=v_sol)
+        if ni > 0.0 and pi > 0.0:
+            g_ev += ni * (g0_i + kbt * math.log(pi / pref_i))
+            pi_v = ni * rt_over_v
+            f_ev += ni * (g0_i + kbt * (math.log(pi_v / pref_i) - 1.0))
 
     return GasEquilibriumResult(
         temperature_K=t_k,
@@ -1501,11 +1524,41 @@ def _solve_multiphase_cvd_equilibrium(
     if not col_names:
         return eq_inlet, {}, ss_fracs_out, False
 
+    sol_by_name = {s.name: s for s in solids}
+    g0_all = [sp.standard_gibbs_eV(temperature_K) for sp in gas_model.species]
+
+    def _ss_gibbs_eV_per_fu(sol_s: SolidSolutionPhaseSpec, y_map: Mapping[str, float]) -> float:
+        sub = sol_s.sublattice
+        y_v = np.array([max(0.0, float(y_map.get(sp, 0.0))) for sp in sub.species], dtype=np.float64)
+        y_v = y_v / max(1.0e-300, float(np.sum(y_v)))
+        g_sites = np.array([float(sub.site_energies_eV[sp]) for sp in sub.species], dtype=np.float64)
+        om_mat = sub.interaction_matrix()
+        ent = float(np.sum(np.where(y_v > 0.0, y_v * np.log(np.maximum(1.0e-300, y_v)), 0.0)))
+        f_sub = float(np.dot(y_v, g_sites) + kbt * ent + 0.5 * float(y_v @ (om_mat @ y_v)))
+        return float(sol_s.base_gibbs_eV_per_fu(temperature_K) + float(sub.site_multiplicity) * f_sub)
+
+    def _ss_endmember_chem_pots(sol_s: SolidSolutionPhaseSpec, y_map: Mapping[str, float]) -> Dict[str, float]:
+        sub = sol_s.sublattice
+        y_v = np.array([max(0.0, float(y_map.get(sp, 0.0))) for sp in sub.species], dtype=np.float64)
+        y_v = y_v / max(1.0e-300, float(np.sum(y_v)))
+        g_sites = np.array([float(sub.site_energies_eV[sp]) for sp in sub.species], dtype=np.float64)
+        om_mat = sub.interaction_matrix()
+        om_y = om_mat @ y_v
+        g_ex = 0.5 * float(np.dot(y_v, om_y))
+        mu_ex = om_y - g_ex
+        g_base = float(sol_s.base_gibbs_eV_per_fu(temperature_K))
+        m_mult = float(sub.site_multiplicity)
+        out_mu: Dict[str, float] = {}
+        for idx, sp in enumerate(sub.species):
+            if y_v[idx] > 1.0e-12:
+                out_mu[sp] = float(g_base + m_mult * (g_sites[idx] + kbt * math.log(y_v[idx]) + mu_ex[idx]))
+        return out_mu
+
     eps_gas = 1.0e-13
     eq_cur = eq_inlet
     m_vec = np.zeros(len(col_names), dtype=np.float64)
 
-    for _outer_cg in range(24):
+    for _outer_cg in range(40):
         n_cols = len(col_names)
         n_s_mat = np.column_stack(col_vecs)  # (E_act, K)
         g_vec = np.array(col_gs, dtype=np.float64)
@@ -1519,7 +1572,13 @@ def _solve_multiphase_cvd_equilibrium(
             b_dict = {active_els[i]: float(b_g[i]) for i in range(len(active_els))}
             try:
                 eq_t = solve_gas_phase_equilibrium(
-                    gas_model, b_dict, temperature_K, total_pressure_bar=total_pressure_bar, feed_mode="elements", tol=1.0e-12
+                    gas_model,
+                    b_dict,
+                    temperature_K,
+                    total_pressure_bar=total_pressure_bar,
+                    feed_mode="elements",
+                    tol=1.0e-12,
+                    _precomputed_g0=g0_all,
                 )
             except (ValueError, RuntimeError):
                 return math.inf, np.zeros(n_cols), np.eye(n_cols), eq_cur
@@ -1557,17 +1616,20 @@ def _solve_multiphase_cvd_equilibrium(
                 dm_f = -(evec_f @ ((evec_f.T @ g_f) / reg_f))
             else:
                 c_mat = n_s_mat[np.ix_(tight_els, free_idx)]
-                # Keep linearly independent rows of c_mat
-                u_c, s_c, vt_c = np.linalg.svd(c_mat, full_matrices=False)
+                # full_matrices=True preserves the complete (n_f - r_c)-dim phase-exchange nullspace
+                # even when len(tight_els) < n_f (e.g. 2 solids sharing 1 depleted element).
+                u_c, s_c, vt_c = np.linalg.svd(c_mat, full_matrices=True)
                 r_c = int(np.sum(s_c > 1.0e-10 * max(1.0, float(s_c[0]) if s_c.size else 1.0)))
                 if r_c == 0:
                     dm_f = -(evec_f @ ((evec_f.T @ g_f) / reg_f))
                 elif r_c >= n_f:
                     dm_f = np.zeros(n_f, dtype=np.float64)
                 else:
-                    # Nullspace basis Z of C (n_f, n_f - r_c): exact phase-exchange subspace
+                    # Nullspace basis Z of C (n_f, n_f - r_c): exact phase-exchange subspace.
+                    # Project unregularized h_ff BEFORE regularizing so huge 1/n_depleted eigenvalues
+                    # from tight_els do not inflate regularization in the orthogonal exchange subspace.
                     z_null = vt_c[r_c:, :].T
-                    h_z = z_null.T @ h_reg @ z_null
+                    h_z = z_null.T @ h_ff @ z_null
                     h_z = 0.5 * (h_z + h_z.T)
                     g_z = z_null.T @ g_f
                     ev_z, evec_z = np.linalg.eigh(h_z)
@@ -1578,7 +1640,7 @@ def _solve_multiphase_cvd_equilibrium(
                 dm_out[k] = dm_f[idx_l]
             return dm_out
 
-        for _it in range(80):
+        for _it in range(120):
             # Active-set KKT check
             act_err = max((abs(grad_cur[k]) / at_vec[k] for k in range(n_cols) if m_vec[k] > 1.0e-12), default=0.0)
             inact_viol = max((-grad_cur[k] / at_vec[k] for k in range(n_cols) if m_vec[k] <= 1.0e-12), default=0.0)
@@ -1591,14 +1653,33 @@ def _solve_multiphase_cvd_equilibrium(
 
             dm = _compute_step(free, [])
 
-            # If a zero-moles variable wants to go negative, clamp and re-solve reduced set
-            blocked_zero = [k for k in free if m_vec[k] <= 1.0e-14 and dm[k] < 0.0]
-            if blocked_zero:
-                free2 = [k for k in free if k not in blocked_zero]
-                if not free2:
+            # Active-set projection: drop zero/near-zero non-forming phases wanting to go negative
+            # so they never choke the step size of genuinely depositing phases.
+            zeroed_out: List[int] = []
+            for _as in range(n_cols):
+                blocked = [
+                    k
+                    for k in free
+                    if dm[k] < -1.0e-30
+                    and (
+                        m_vec[k] <= 1.0e-14
+                        or (m_vec[k] <= 1.0e-8 and grad_cur[k] > 0.0 and (-m_vec[k] / dm[k]) < 0.25)
+                    )
+                ]
+                if not blocked:
                     break
-                free = free2
+                for k in blocked:
+                    if m_vec[k] > 0.0:
+                        zeroed_out.append(k)
+                free = [k for k in free if k not in blocked]
+                if not free:
+                    dm = np.zeros(n_cols, dtype=np.float64)
+                    break
                 dm = _compute_step(free, [])
+            for k in zeroed_out:
+                dm[k] = -m_vec[k]
+            if not free and not zeroed_out:
+                break
 
             b_g_cur = b0 - n_s_mat @ m_vec
 
@@ -1630,27 +1711,59 @@ def _solve_multiphase_cvd_equilibrium(
                 slope = float(np.dot(grad_cur, dm))
 
             alpha_max = _max_feasible_alpha(dm)
+            gain_unc = -alpha_max * slope if slope < 0.0 else 0.0
 
-            # If blocked by a depleted-element floor (e.g. Si3N4 -> 3 SiO2 at depleted Si),
-            # project onto the exact phase-exchange nullspace C @ dm = 0 for tight elements!
-            if alpha_max <= 1.0e-12:
+            # Whenever a depleted-element floor actively blocks the unconstrained Newton step
+            # (alpha_max < 0.99), project onto the exact phase-exchange nullspace C @ dm = 0 for
+            # tight elements and take it whenever it yields a larger feasible Gibbs decrease.
+            if alpha_max < 0.99:
                 db_cur = n_s_mat @ dm
                 tight_els = [
                     e_i
                     for e_i in range(len(active_els))
-                    if b_g_cur[e_i] <= 1.0e-10 * b0[e_i] and db_cur[e_i] > 1.0e-30
+                    if db_cur[e_i] > 1.0e-30
+                    and (
+                        b_g_cur[e_i] <= 1.0e-8 * b0[e_i]
+                        or (
+                            b_g_cur[e_i] <= 1.0e-5 * b0[e_i]
+                            and 0.98 * max(0.0, b_g_cur[e_i] - eps_gas * b0[e_i]) / db_cur[e_i] <= 1.02 * alpha_max
+                        )
+                    )
                 ]
                 if tight_els:
-                    dm_ex = _compute_step(free, tight_els)
-                    blocked_ex = [k for k in free if m_vec[k] <= 1.0e-14 and dm_ex[k] < 0.0]
-                    if blocked_ex:
-                        free_ex = [k for k in free if k not in blocked_ex]
-                        dm_ex = _compute_step(free_ex, tight_els) if free_ex else np.zeros(n_cols)
+                    free_ex = list(free)
+                    dm_ex = _compute_step(free_ex, tight_els)
+                    zeroed_ex: List[int] = []
+                    for _asx in range(n_cols):
+                        blocked_ex = [
+                            k
+                            for k in free_ex
+                            if dm_ex[k] < -1.0e-30
+                            and (
+                                m_vec[k] <= 1.0e-14
+                                or (m_vec[k] <= 1.0e-8 and grad_cur[k] > 0.0 and (-m_vec[k] / dm_ex[k]) < 0.25)
+                            )
+                        ]
+                        if not blocked_ex:
+                            break
+                        for k in blocked_ex:
+                            if m_vec[k] > 0.0:
+                                zeroed_ex.append(k)
+                        free_ex = [k for k in free_ex if k not in blocked_ex]
+                        dm_ex = _compute_step(free_ex, tight_els) if free_ex else np.zeros(n_cols, dtype=np.float64)
+                    for k in zeroed_ex:
+                        dm_ex[k] = -m_vec[k]
                     slope_ex = float(np.dot(grad_cur, dm_ex))
                     if slope_ex < -1.0e-15:
-                        dm = dm_ex
-                        slope = slope_ex
-                        alpha_max = _max_feasible_alpha(dm)
+                        alpha_ex = _max_feasible_alpha(dm_ex)
+                        gain_ex = -alpha_ex * slope_ex
+                        if gain_ex > gain_unc:
+                            dm = dm_ex
+                            slope = slope_ex
+                            alpha_max = alpha_ex
+
+            if alpha_max * (-slope) <= 1.0e-13 * max(1.0, abs(f_cur)):
+                break
 
             if alpha_max <= 1.0e-15:
                 # Fallback: single-coordinate projected step along steepest feasible descent
@@ -1686,10 +1799,37 @@ def _solve_multiphase_cvd_equilibrium(
             if not accepted:
                 break
 
-        # Outer column-generation check for continuous SolidSolutionPhaseSpec
+        # Outer column-generation + convex column-merging for continuous SolidSolutionPhaseSpec
         added_new = False
         for sol in solids:
             if isinstance(sol, SolidSolutionPhaseSpec):
+                # Merge active columns into their mass-weighted mean whenever g_ss(y_avg) < weighted g_split
+                # (exact convex consolidation — eliminates discrete column zigzagging without merging miscibility gaps)
+                act_k = [k for k in range(len(col_names)) if col_names[k] == sol.name and m_vec[k] > 1.0e-12]
+                if len(act_k) >= 2:
+                    tot_m_sol = float(sum(m_vec[k] for k in act_k))
+                    sp_keys = list(sol.sublattice.species)
+                    y_avg = {
+                        s: float(sum(m_vec[k] * float(col_ss_fracs[k][s]) for k in act_k) / tot_m_sol)  # type: ignore[index]
+                        for s in sp_keys
+                    }
+                    g_avg = _ss_gibbs_eV_per_fu(sol, y_avg)
+                    g_split = float(sum(m_vec[k] * col_gs[k] for k in act_k) / tot_m_sol)
+                    if g_avg < g_split - 1.0e-9 * _solid_atoms_per_fu(sol, y_avg):
+                        comp_avg = sol.composition_for_site_fractions(y_avg)
+                        if _add_column(sol.name, comp_avg, g_avg, site_fracs=y_avg):
+                            m_vec = np.append(m_vec, 0.0)
+                            k_tgt = len(col_names) - 1
+                        else:
+                            k_tgt = min(
+                                (k for k in range(len(col_names)) if col_names[k] == sol.name and col_ss_fracs[k] is not None),
+                                key=lambda k: max(abs(y_avg[s] - float(col_ss_fracs[k][s])) for s in sp_keys),  # type: ignore[index]
+                            )
+                        for k in act_k:
+                            m_vec[k] = 0.0
+                        m_vec[k_tgt] = tot_m_sol
+                        added_new = True
+
                 try:
                     dg_s, y_eq = gas_model.solid_driving_force_and_composition(sol, eq_cur)
                 except ValueError:
@@ -1706,7 +1846,7 @@ def _solve_multiphase_cvd_equilibrium(
             break
 
     # Aggregate deposited physical moles by phase name, compute mass-conserving mean site fractions
-    # for solid solutions, and detect miscibility-gap phase splitting.
+    # for solid solutions, and detect true miscibility-gap phase splitting via free-energy convexity.
     dep_moles: Dict[str, float] = {}
     ss_active_cols: Dict[str, List[Tuple[float, Dict[str, float]]]] = {}
     b_gas_phys = dict(b_feed_full)
@@ -1724,20 +1864,128 @@ def _solve_multiphase_cvd_equilibrium(
         tot_m = sum(m_k for m_k, _ in entries)
         if tot_m > 0.0:
             sp_keys = list(entries[0][1].keys())
-            ss_fracs_out[nm] = {
+            y_mean = {
                 s: float(sum(m_k * y_k[s] for m_k, y_k in entries) / tot_m) for s in sp_keys
             }
+            ss_fracs_out[nm] = y_mean
             sig_entries = [(m_k, y_k) for m_k, y_k in entries if m_k > 1.0e-5 * tot_m]
-            for i_a in range(len(sig_entries)):
-                for i_b in range(i_a + 1, len(sig_entries)):
-                    y_a = sig_entries[i_a][1]
-                    y_b = sig_entries[i_b][1]
-                    if max(abs(y_a[s] - y_b[s]) for s in sp_keys) > 0.03:
+            if len(sig_entries) >= 2:
+                spread = max(
+                    abs(sig_entries[i_a][1][s] - sig_entries[i_b][1][s])
+                    for i_a in range(len(sig_entries))
+                    for i_b in range(i_a + 1, len(sig_entries))
+                    for s in sp_keys
+                )
+                sol_obj = sol_by_name.get(nm)
+                if spread > 0.03 and isinstance(sol_obj, SolidSolutionPhaseSpec):
+                    g_mean = _ss_gibbs_eV_per_fu(sol_obj, y_mean)
+                    sig_tot = sum(m_k for m_k, _ in sig_entries)
+                    g_split = sum(m_k * _ss_gibbs_eV_per_fu(sol_obj, y_k) for m_k, y_k in sig_entries) / sig_tot
+                    if g_split < g_mean - 1.0e-6 * _solid_atoms_per_fu(sol_obj, y_mean):
                         has_immiscible_split = True
 
     eq_final = solve_gas_phase_equilibrium(
-        gas_model, b_gas_phys, temperature_K, total_pressure_bar=total_pressure_bar, feed_mode="elements", tol=1.0e-12
+        gas_model,
+        b_gas_phys,
+        temperature_K,
+        total_pressure_bar=total_pressure_bar,
+        feed_mode="elements",
+        tol=1.0e-12,
+        _precomputed_g0=g0_all,
     )
+
+    # Determine chemical potentials of solid-depleted elements from active deposited solids'
+    # zero-driving-force equilibrium equations (sum_e nu_{p,e} mu_e = g_p(T)) rather than
+    # pinning them to the artificial eps_gas = 1e-13 * feed floor.
+    depleted_els = [el for el in active_els if b_gas_phys[el] <= 1.0e-10 * b_feed_full[el]]
+    if depleted_els and dep_moles:
+        dep_set = set(depleted_els)
+        el_pots_upd = dict(eq_final.element_potentials_eV)
+        rows_a: List[List[float]] = []
+        rows_rhs: List[float] = []
+        for nm in dep_moles:
+            sol_obj = sol_by_name.get(nm)
+            if sol_obj is None:
+                continue
+            if isinstance(sol_obj, SolidSolutionPhaseSpec):
+                y_sol = ss_fracs_out.get(nm)
+                if not y_sol:
+                    continue
+                mu_ends = _ss_endmember_chem_pots(sol_obj, y_sol)
+                for sp, mu_sp in mu_ends.items():
+                    comp_sp = sol_obj.endmember_composition(sp)
+                    row = [float(comp_sp.get(el, 0.0)) for el in depleted_els]
+                    if sum(row) > 1.0e-12:
+                        known = sum(
+                            float(cnt) * float(el_pots_upd[el])
+                            for el, cnt in comp_sp.items()
+                            if el not in dep_set and float(cnt) > 0.0 and math.isfinite(el_pots_upd.get(el, -math.inf))
+                        )
+                        rows_a.append(row)
+                        rows_rhs.append(float(mu_sp - known))
+            else:
+                comp_p = sol_obj.composition
+                row = [float(comp_p.get(el, 0.0)) for el in depleted_els]
+                if sum(row) > 1.0e-12:
+                    known = sum(
+                        float(cnt) * float(el_pots_upd[el])
+                        for el, cnt in comp_p.items()
+                        if el not in dep_set and float(cnt) > 0.0 and math.isfinite(el_pots_upd.get(el, -math.inf))
+                    )
+                    rows_a.append(row)
+                    rows_rhs.append(float(sol_obj.gibbs_eV_per_fu(temperature_K) - known))
+
+        if rows_a:
+            a_dep = np.array(rows_a, dtype=np.float64)
+            rhs_dep = np.array(rows_rhs, dtype=np.float64)
+            mu_dep, _, _, _ = np.linalg.lstsq(a_dep, rhs_dep, rcond=1.0e-12)
+            _, s_d, vt_d = np.linalg.svd(a_dep, full_matrices=True)
+            r_d = int(np.sum(s_d > 1.0e-10 * max(1.0, float(s_d[0]) if s_d.size else 1.0)))
+            v_row = vt_d[:r_d, :]  # (r_d, n_dep)
+            updated_dep_els: set[str] = set()
+            for j_d, el in enumerate(depleted_els):
+                # Only update elements uniquely spanned by the row space of active solid stoichiometries
+                proj_norm = float(np.linalg.norm(v_row[:, j_d])) if r_d > 0 else 0.0
+                if proj_norm >= 1.0 - 1.0e-6 and math.isfinite(float(mu_dep[j_d])):
+                    if float(mu_dep[j_d]) <= float(el_pots_upd[el]) + 1.0e-6:
+                        el_pots_upd[el] = float(mu_dep[j_d])
+                        updated_dep_els.add(el)
+
+            if updated_dep_els:
+                sp_moles_upd = dict(eq_final.species_moles)
+                sp_fracs_upd = dict(eq_final.mole_fractions)
+                sp_press_upd = dict(eq_final.partial_pressures_bar)
+                n_tot_g = max(1.0e-300, float(eq_final.total_gas_moles))
+                p_tot_g = max(1.0e-300, float(eq_final.total_pressure_bar))
+                for sp_idx, sp in enumerate(gas_model.species):
+                    if any(el in updated_dep_els and float(cnt) > 0.0 for el, cnt in sp.composition.items()):
+                        if sp_moles_upd.get(sp.name, 0.0) > 0.0:
+                            mu_sum = sum(
+                                float(cnt) * float(el_pots_upd[el])
+                                for el, cnt in sp.composition.items()
+                                if float(cnt) > 0.0
+                            )
+                            log_p = (mu_sum - float(g0_all[sp_idx])) / kbt + math.log(float(sp.p_ref_bar))
+                            p_new = math.exp(max(-690.0, min(690.0, log_p)))
+                            x_new = max(1.0e-300, p_new / p_tot_g)
+                            sp_press_upd[sp.name] = max(1.0e-300, p_new)
+                            sp_fracs_upd[sp.name] = x_new
+                            sp_moles_upd[sp.name] = max(1.0e-300, x_new * n_tot_g)
+                eq_final = GasEquilibriumResult(
+                    temperature_K=eq_final.temperature_K,
+                    total_pressure_bar=eq_final.total_pressure_bar,
+                    volume_cm3=eq_final.volume_cm3,
+                    total_gas_moles=eq_final.total_gas_moles,
+                    species_moles=sp_moles_upd,
+                    mole_fractions=sp_fracs_upd,
+                    partial_pressures_bar=sp_press_upd,
+                    element_potentials_eV=el_pots_upd,
+                    gibbs_free_energy_eV=eq_final.gibbs_free_energy_eV,
+                    helmholtz_free_energy_eV=eq_final.helmholtz_free_energy_eV,
+                    element_conservation_max_error=eq_final.element_conservation_max_error,
+                    kkt_max_residual_eV=eq_final.kkt_max_residual_eV,
+                )
+
     return eq_final, dep_moles, ss_fracs_out, has_immiscible_split
 
 
