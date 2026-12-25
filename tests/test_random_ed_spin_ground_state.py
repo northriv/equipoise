@@ -379,10 +379,6 @@ def _has(*tags: str) -> Any:
     return lambda case: all(t in case.features for t in tags)
 
 
-def _kx_replaces_ky_kz(case: h.Case) -> bool:
-    return "anisotropic_k" in case.features and case.params["family"] != "kitaev_honeycomb"
-
-
 def _conserves_sz(case: h.Case) -> bool:
     b = case.params.get("B_cubic", (0.0, 0.0, 0.0))
     return case.generator == "chain" and "xxz" in case.features and "dm" not in case.features and b[0] == b[1] == 0.0
@@ -390,22 +386,6 @@ def _conserves_sz(case: h.Case) -> bool:
 
 #: IDs: `docs/audits/audit_findings_appendix.md`; `RE-n` were found by these random tests.
 KNOWN: Sequence[h.KnownDefect] = (
-    h.KnownDefect(
-        "HT-8", "*", "*", lambda c: c.generator == "honeycomb" and "vacancy" in c.features,
-        "vacancies are ignored in the Kitaev-type families",
-    ),
-    h.KnownDefect(
-        "HF-6", "*/cpp", "*", _kx_replaces_ky_kz,
-        "the C++ ED and CAMPS of jkgamma_j3 and kitaev_heisenberg use Kx for all three bonds",
-    ),
-    h.KnownDefect(
-        "HT-9", "*mps/cpp", "no crash", lambda c: c.generator == "chain" and "vacancy" in c.features,
-        "MPS and CAMPS of a chain with a vacancy crash in C++ (register size)",
-    ),
-    h.KnownDefect(
-        "CA-4", "*mps/*", "*S^z*", _has("vacancy"),
-        "MPS and CAMPS keep a vacancy as a free spin and count its moment",
-    ),
     h.KnownDefect(
         "RE-1a", "[ea][du]*", "*", lambda c: _conserves_sz(c) and "vacancy" in c.features,
         "ED of an XXZ chain with a vacancy searches only the sector nearest S^z = 0 and drops Jz when Jx = 0 "
