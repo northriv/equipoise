@@ -46,9 +46,9 @@
 <circle cx="669.0" cy="610.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → analytic_continuation
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 681.0 612.5 Q 521.5 524.2 598.6 689.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.49 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.9 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] maxent_one_minus_cosine_vs_exact vs exact multi-sector Lehmann A_f(w): 0.077 / 0.1 — WEAK: qualitative only: noise-free MaxEnt L1 error exceeds that of a 20% error in U</title></path>
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.49 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 522.4 247.5 Q 488.1 422.9 490.1 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
 [kitaev_representations] free_majorana_e0_vs_ed vs Lanczos ED of the spin model: 2.0e-11 / 1.0e-06
 [stabilizer_toric_code] stabilizer_tableau_e0_vs_ed vs Lanczos ED of the spin model: 0 / 1.0e-11</title></path>
@@ -134,7 +134,7 @@
 <path d="M 598.6 689.5 Q 512.9 532.8 612.5 681.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>dmft → impurity
 [impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 1.3e-14 / 5.0e-03</title></path>
 <path d="M 598.6 689.5 Q 517.0 531.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>dmft → analytic
-[impurity_and_dmft] u0_greens_vs_resolvent vs non-interacting resolvent (G_0^-1 = i w_n - eps_f - Delta): 2.7e-14 / 5.0e-03</title></path>
+[impurity_and_dmft] u0_greens_vs_resolvent vs independent closed-form non-interacting resolvent (G_0^-1 = i w_n + mu - eps_f - Delta): 2.5e-16 / 3.4e-12</title></path>
 <path d="M 650.3 650.3 Q 532.4 508.1 716.5 522.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>lswt → plateaus
 [plateaus_lswt_classical] bernu12_1magnon_ed_vs_colpa_lswt vs 1-magnon sector ED (LSWT is exact above saturation): 1.1e-13 / 1.0e-11</title></path>
 <path d="M 490.1 244.1 Q 484.4 397.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lab → analytic
@@ -181,11 +181,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 708.8 410.0 Q 537.2 460.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <path d="M 708.8 410.0 Q 537.2 485.8 696.9 584.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
 <circle cx="584.0" cy="684.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -219,35 +219,35 @@
 <path d="M 689.5 598.6 Q 544.2 503.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → analytic
 [tpq_and_zero_t_mps_dynamics] zero_t_chebyshev_doubling_identity vs Chebyshev recurrence moment doubling mu_{2m} = 2 ||t_m||^2 - mu_0: 8.0e-14 / 0.025</title></path>
 <path d="M 681.0 612.5 Q 541.7 508.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>analytic_continuation → analytic
-[analytic_continuation_spectroscopy] nevanlinna_and_pade_exact_3pole_lehmann vs exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) &amp; Pick boundary: 2.4e-14 / 1.0e-08
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.3e-11 / 1.0e-09</title></path>
+[analytic_continuation_spectroscopy] nevanlinna_and_pade_exact_3pole_lehmann vs exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) &amp; Pick boundary: 5.2e-14 / 1.0e-08
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.8e-11 / 1.0e-09</title></path>
 <path d="M 506.3 718.8 Q 496.0 539.3 569.3 703.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → fluctuation_dynamic
 [analytic_continuation_spectroscopy] flex_weak_coupling_sigma_vs_direct_second_order vs direct band-sum 2nd-order perturbation U^2 (X0_direct * G): 1.4e-06 / 2.6e-06</title></path>
 <path d="M 506.3 718.8 Q 489.3 539.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → analytic
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.3e-11 / 1.0e-09</title></path>
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 4.8e-11 / 1.0e-09</title></path>
 <circle cx="665.8" cy="615.1" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>rixs_raman → rixs_raman
 [rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.9e-13 / 1.0e-11</title></circle>
 <path d="M 522.4 247.5 Q 510.8 470.7 671.6 625.8" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev → rixs_raman
 [rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.9e-13 / 1.0e-11</title></path>
 <path d="M 671.6 625.8 Q 538.9 511.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>rixs_raman → analytic
-[rixs_and_magnetic_raman] raman_isotropic_kitaev_xx_eq_xy_a1g_zero vs isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014)): 3.3e-16 / 1.0e-11
+[rixs_and_magnetic_raman] raman_isotropic_kitaev_xx_eq_xy_a1g_zero vs isotropic Kitaev: I_xx = I_xy, no A1g weight (Knolle et al., PRL 113, 187201 (2014)): 1.1e-16 / 1.0e-11
 [rixs_and_magnetic_raman] su2_q0_spin_conserving_rixs_vanishes vs SU(2): spin-conserving RIXS vanishes at q = 0: 0 / 1.0e-11</title></path>
 <circle cx="665.8" cy="615.1" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>rixs_raman → rixs_raman
-[rixs_and_magnetic_raman] kramers_heisenberg_vs_ucl_rixs vs ultra-short core-hole lifetime limit: 8.4e-03 / 0.018</title></circle>
+[rixs_and_magnetic_raman] kramers_heisenberg_vs_ucl_rixs vs ultra-short core-hole lifetime limit: 9.5e-03 / 0.018</title></circle>
 <path d="M 441.6 716.5 Q 469.9 539.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>broken_symmetry_rpa → analytic
 [broken_symmetry_sdw_rpa] ward_takahashi_goldstone_mode vs Goldstone theorem of the conserving HF + RPA (relative residual): 1.8e-13 / 1.0e-07</title></path>
 <circle cx="448.4" cy="706.5" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>broken_symmetry_rpa → broken_symmetry_rpa
 [broken_symmetry_sdw_rpa] hf_finite_difference_vs_longitudinal_rpa vs central finite difference of the self-consistent HF: 1.7e-08 / 1.0e-07</title></circle>
 <path d="M 719.9 473.9 Q 538.6 468.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>sse_qmc → ftlm
-[sse_qmc] sse_u_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 0.12 / 5
-[sse_qmc] sse_chi_parallel_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 1.4 / 5
+[sse_qmc] sse_u_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 1.2 / 5
+[sse_qmc] sse_chi_parallel_vs_exact_gibbs vs full-2^8 Lehmann Gibbs: 2.3 / 5
 [cpp_python_parity_and_thread_invariance] sse_qmc_thread_0ulp_and_python_vs_ed vs C++20 1-vs-4 thread 0-ULP determinism &amp; pure-Python SSE vs exact_full: 0.63 / 5</title></path>
 <path d="M 719.9 473.9 Q 566.6 489.2 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>sse_qmc → inline
-[sse_qmc] sse_winding_stiffness_vs_twisted_bc vs d^2F/dtheta^2 of the twisted ring (dense ED): 1.3 / 5
-[sse_qmc] sse_matsubara_chi_zz_vs_lehmann vs Matsubara Lehmann sum (dense ED): 1.8 / 5
-[sse_qmc] sse_worm_chi_perp_vs_lehmann vs static Kubo chi_perp (dense ED): 1.3 / 5</title></path>
+[sse_qmc] sse_winding_stiffness_vs_twisted_bc vs d^2F/dtheta^2 of the twisted ring (dense ED): 2.1 / 5
+[sse_qmc] sse_matsubara_chi_zz_vs_lehmann vs Matsubara Lehmann sum (dense ED): 2.2 / 5
+[sse_qmc] sse_worm_chi_perp_vs_lehmann vs static Kubo chi_perp (dense ED): 1.4 / 5</title></path>
 <path d="M 719.9 473.9 Q 540.2 489.2 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>sse_qmc → literature
-[sse_qmc] square_xy_bkt_stiffness_harada_kawashima_1998 vs Harada &amp; Kawashima, PRB 55, R11949 (1997) / JPSJ 67, 2768 (1998) &amp; Nelson-Kosterlitz (1977): 2D XY T_KT = 0.3427 J Weber-Minnhagen jump: 3 / 4</title></path>
+[sse_qmc] square_xy_bkt_stiffness_harada_kawashima_1998 vs Harada &amp; Kawashima, JPSJ 67, 2768 (1998), Table II (L=8 &lt;W^2&gt; interpolated to T_KT=0.3427 J): 0.18 / 4</title></path>
 <path d="M 719.9 473.9 Q 553.4 466.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>sse_qmc → analytic
 [sse_qmc] frustrated_xy_refusal vs an odd frustrated XY cycle has a sign problem: 0 / 0.5</title></path>
 <circle cx="638.9" cy="318.0" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>tj_model → tj_model
@@ -266,14 +266,14 @@
 [tj_lattice_and_sw_limit] single_particle_spectra_vs_dense_sw_hubbard vs second-order Schrieffer-Wolff Hamiltonian from the Hubbard Fock space (dense ED): 1.2e-13 / 2.0e-08</title></path>
 <path d="M 716.5 441.6 Q 532.4 455.9 650.3 313.7" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>purification → tj_model
 [tj_lattice_and_sw_limit] grand_canonical_purification_u_vs_exact_gibbs vs grand-canonical exact Gibbs: 1.1e-05 / 0.015
-[purification_2d_rcm_and_tj] canonical_tj_purification_u_vs_exact_sector vs canonical-N_e exact Gibbs: 0.011 / 0.015
-[purification_2d_rcm_and_tj] canonical_tj_purification_pairing_vs_exact_sector vs canonical-N_e 4-point pairing Gibbs: 8.4e-04 / 2.5e-03</title></path>
+[purification_2d_rcm_and_tj] canonical_tj_purification_u_vs_exact_sector vs canonical-N_e exact Gibbs: 1.5e-04 / 0.015
+[purification_2d_rcm_and_tj] canonical_tj_purification_pairing_vs_exact_sector vs canonical-N_e 4-point pairing Gibbs (max relative error across parallel &amp; perpendicular channels): 1.9e-03 / 0.05</title></path>
 <path d="M 650.3 313.7 Q 522.6 438.5 638.4 302.6" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>tj_model → multilayer_hubbard
 [tj_lattice_and_sw_limit] hubbard_to_tj_interlayer_pairing_convergence vs parent bilayer Hubbard exact sector ED at U/t = 256 (O(t/U) undressed-operator SW residual): 4.8e-05 / 3.4e-04</title></path>
 <path d="M 661.4 325.6 Q 524.0 440.0 638.4 302.6" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>effective_models → multilayer_hubbard
 [tj_lattice_and_sw_limit] hubbard_to_tj_interlayer_pairing_convergence vs parent bilayer Hubbard exact sector ED at U/t = 256 (O(t/U) undressed-operator SW residual): 4.8e-05 / 3.4e-04</title></path>
 <path d="M 716.5 441.6 Q 552.4 456.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>purification → analytic
-[purification_2d_rcm_and_tj] canonical_tj_density_conservation vs exact canonical particle number &lt;n&gt; = N_e / N: 3.3e-16 / 1.0e-09</title></path>
+[purification_2d_rcm_and_tj] canonical_tj_density_conservation vs exact canonical particle number &lt;n&gt; = N_e / N: 1.8e-11 / 1.0e-09</title></path>
 <path d="M 425.7 713.2 Q 487.7 537.8 584.2 696.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_pairing
 [superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 1.4e-16 / 1.0e-11</title></path>
 <path d="M 425.7 713.2 Q 471.9 540.5 457.7 718.8" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_nmr
@@ -312,7 +312,7 @@
 <path d="M 612.5 681.0 Q 522.0 488.9 671.6 338.2" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>impurity → lattice_graph
 [dynamic_fluctuations_flex_and_nmr] impurity_siam_interacting_vs_fermion_graph_ed vs FermionGraphModel canonical sector ED: 6.2e-15 / 5.2e-08</title></path>
 <path d="M 365.4 274.5 Q 460.2 429.4 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>cce → inline
-[defect_spin_decoherence_and_odmr] cce2_two_spin_vs_exact_8d_coupled_echo vs exact 8D coupled qubit+2-spin density-matrix Hahn echo: 1.0e-12 / 1.0e-09</title></path>
+[defect_spin_decoherence_and_odmr] cce3_offaxis_three_spin_vs_exact_16d_coupled_echo vs exact 16D coupled qubit+3-off-axis-spin density-matrix Hahn echo (0.05 T): 8.7e-13 / 1.0e-05</title></path>
 <path d="M 351.5 283.0 Q 442.8 409.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>p1_bath → analytic
 [defect_spin_decoherence_and_odmr] p1_bath_quartile_vs_kittel_abrahams vs Kittel-Abrahams dilute dipolar Lorentzian HWHM: 5.1e-05 / 8.1e-04</title></path>
 <path d="M 292.4 338.2 Q 425.1 425.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>open_system → analytic
@@ -351,7 +351,7 @@
 <path d="M 274.5 598.6 Q 419.8 503.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>cluster_expansion → analytic
 [dfpt_tensors_elasticity_and_distributions] cluster_expansion_sanchez_holdout_and_detailed_balance vs Sanchez-Ducastelle-Gratias (1984) orthonormality, held-out ECI recovery &amp; Markov detailed balance: 6.9e-11 / 1.0e-07</title></path>
 <path d="M 274.5 598.6 Q 433.0 526.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>cluster_expansion → inline
-[dfpt_tensors_elasticity_and_distributions] cluster_expansion_swap_mc_vs_exact_enumeration vs direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference: 0.45 / 3.5</title></path>
+[dfpt_tensors_elasticity_and_distributions] cluster_expansion_swap_mc_vs_exact_enumeration vs direct C(6,3)=20 canonical partition-function sum for 2-sublattice Ba/La site preference: 0.24 / 3.5</title></path>
 <path d="M 267.1 584.2 Q 417.5 499.5 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.8" opacity="0.75"><title>melt_growth → analytic
 [dfpt_tensors_elasticity_and_distributions] melt_growth_rk_chemical_potential_vs_finite_difference vs Subregular Redlich-Kister partial molar chemical potential mu_m = d(N*G)/dn_m: 3.8e-10 / 1.0e-08
 [dfpt_tensors_elasticity_and_distributions] melt_growth_schroeder_van_laar_seltz_and_evaporation vs Schroeder-van Laar liquidus, Seltz ideal solid-solution lens &amp; evaporative mass balance: 2.5e-11 / 1.0e-05
@@ -375,7 +375,7 @@
 <path d="M 245.2 506.3 Q 411.0 476.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>powder_xrd → analytic
 [dfpt_tensors_elasticity_and_distributions] powder_xrd_rocksalt_unmixing_cromer_mann_and_hendricks_teller vs Rocksalt MgO/diamond Si strained wt% unmixing, Cromer &amp; Mann, Acta Cryst. A 24, 321 (1968), Cromer &amp; Liberman, J. Chem. Phys. 53, 1891 (1970) &amp; Hendricks &amp; Teller, J. Chem. Phys. 10, 147 (1942): 9.2e-04 / 5.0e-03</title></path>
 <path d="M 244.1 490.1 Q 410.6 471.2 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>pourbaix_leaching → analytic
-[dfpt_tensors_elasticity_and_distributions] pourbaix_leaching_nernst_pka_and_selective_wash vs Persson et al., Phys. Rev. B 85, 235438 (2012) Pourbaix hull, carbonate pKa, missing-ion &amp; SnO2 guards: 2.9e-07 / 1.0e-04</title></path>
+[dfpt_tensors_elasticity_and_distributions] pourbaix_leaching_nernst_pka_and_selective_wash vs Persson et al., Phys. Rev. B 85, 235438 (2012) Pourbaix hull, carbonate pKa, missing-ion &amp; SnO2 guards: 2.9e-05 / 1.0e-04</title></path>
 <path d="M 244.1 473.9 Q 410.6 466.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>ttt_kinetics → analytic
 [dfpt_tensors_elasticity_and_distributions] ttt_kinetics_cnt_avrami_and_cahn_scheil_integral vs Avrami, J. Chem. Phys. 7, 1103 (1939) JMAK law &amp; Cahn, Acta Metall. 4, 572 (1956) independent Simpson CCT integral: 6.5e-12 / 1.0e-04</title></path>
 <path d="M 302.6 638.4 Q 428.2 515.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>distribution_average → analytic
@@ -547,5 +547,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-3-g4374c79 · 2026-12-24T09:36:08Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-22-gce399a0 · 2026-12-25T02:30:40Z</text>
 </svg>
