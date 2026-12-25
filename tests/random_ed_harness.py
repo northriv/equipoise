@@ -45,6 +45,8 @@ CASE_FACTOR = max(1, int(os.environ.get("EQUIPOISE_RANDOM_ED_CASES", "1")))
 STRICT = os.environ.get("EQUIPOISE_RANDOM_ED_STRICT", "0") not in ("", "0")
 ONLY = os.environ.get("EQUIPOISE_RANDOM_ED_ONLY", "")
 
+import equipoise  # noqa: E402, F401  (it adds an in-tree `cpp/` to the path: look for the extension only after that)
+
 _CPP_SPEC = importlib.util.find_spec("equipoise_cpp")
 HAS_CPP = _CPP_SPEC is not None
 #: `use_cpp` values worth running: both backends when the extension is importable, else pure Python only.
