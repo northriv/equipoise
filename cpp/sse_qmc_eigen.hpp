@@ -556,6 +556,41 @@ inline SseQmcCppOut run_sse_qmc_impl(
                     }
                 }
 
+                // Exact global spin-inversion Metropolis update (eliminates Ising/easy-axis FM trapping)
+                if (n_ops > 0) {
+                    std::vector<uint8_t> sig_tmp = sigma;
+                    double log_w_ratio = 0.0;
+                    bool possible = true;
+                    for (int p = 0; p < L_cut; ++p) {
+                        const int code = op_str[static_cast<std::size_t>(p)];
+                        if (code == 0) continue;
+                        const int b_id = (code >> 1) - 1;
+                        const int u = bond_u[b_id];
+                        const int v = bond_v[b_id];
+                        if ((code & 1) != 0) {
+                            sig_tmp[static_cast<std::size_t>(u)] ^= 1U;
+                            sig_tmp[static_cast<std::size_t>(v)] ^= 1U;
+                        } else {
+                            const int su = static_cast<int>(sig_tmp[static_cast<std::size_t>(u)]);
+                            const int sv = static_cast<int>(sig_tmp[static_cast<std::size_t>(v)]);
+                            const int st_old = (su << 1) | sv;
+                            const int st_new = ((1 - su) << 1) | (1 - sv);
+                            const double w_old = weights_6[static_cast<std::size_t>(b_id * 6 + st_old)];
+                            const double w_new = weights_6[static_cast<std::size_t>(b_id * 6 + st_new)];
+                            if (w_new <= 0.0 || w_old <= 0.0) {
+                                possible = false;
+                                break;
+                            }
+                            log_w_ratio += std::log(w_new / w_old);
+                        }
+                    }
+                    if (possible && (log_w_ratio >= 0.0 || rng.uniform01() < std::exp(log_w_ratio))) {
+                        for (int i = 0; i < n_sites; ++i) {
+                            sigma[static_cast<std::size_t>(i)] ^= 1U;
+                        }
+                    }
+                }
+
                 // Thermalization adaptation (strictly frozen for sw >= n_therm!)
                 if (sw < n_therm) {
                     const int needed = (4 * n_ops) / 3 + 12;

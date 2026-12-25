@@ -1066,6 +1066,7 @@ class Spin1HaldaneChain:
         D: float = 0.0,
         hz: float = 0.0,
         hx: float = 0.0,
+        hy: float = 0.0,
         sz_target: int = 0,
         vacancy_sites: Sequence[int] = (),
     ) -> None:
@@ -1079,6 +1080,7 @@ class Spin1HaldaneChain:
         self.D = float(D)
         self.hz = float(hz)
         self.hx = float(hx)
+        self.hy = float(hy)
         self.sz_target = int(sz_target)
         self.vacancy_sites = tuple(sorted({int(v) for v in vacancy_sites}))
         for v in self.vacancy_sites:
@@ -1097,7 +1099,7 @@ class Spin1HaldaneChain:
 
     @property
     def u1_sz_conserved(self) -> bool:
-        return abs(self.hx) < 1e-14
+        return abs(self.hx) < 1e-14 and abs(self.hy) < 1e-14
 
     @property
     def is_aklt_coupling(self) -> bool:
@@ -1107,6 +1109,7 @@ class Spin1HaldaneChain:
             and abs(self.D) < 1e-12
             and abs(self.hz) < 1e-12
             and abs(self.hx) < 1e-12
+            and abs(self.hy) < 1e-12
         )
 
     @property
@@ -1119,7 +1122,7 @@ class Spin1HaldaneChain:
 
     def _vacancy_onsite_3x3(self) -> np.ndarray:
         """Pins a non-magnetic S=0 vacancy site to dummy |m=0> with zero ground-state energy shift."""
-        pen = 1000.0 * max(1.0, abs(self.J), abs(self.D), abs(self.hz), abs(self.hx))
+        pen = 1000.0 * max(1.0, abs(self.J), abs(self.D), abs(self.hz), abs(self.hx), abs(self.hy))
         return pen * self.local_space.op("Sz2")
 
     def bonds(self) -> List[Tuple[int, int]]:
@@ -1143,11 +1146,12 @@ class Spin1HaldaneChain:
         return 0.5 * (h2 + h2.conj().T)
 
     def onsite_operator_3x3(self) -> np.ndarray:
-        """Constructs the `3 x 3` single-site operator `D (S^z)^2 - hz S^z - hx S^x`."""
+        """Constructs the `3 x 3` single-site operator `D (S^z)^2 - hz S^z - hx S^x - hy S^y`."""
         sz = self.local_space.op("Sz")
         sz2 = self.local_space.op("Sz2")
         sx = self.local_space.op("Sx")
-        h1 = self.D * sz2 - self.hz * sz - self.hx * sx
+        sy = self.local_space.op("Sy")
+        h1 = self.D * sz2 - self.hz * sz - self.hx * sx - self.hy * sy
         return 0.5 * (h1 + h1.conj().T)
 
     def build_mpo(self, *, u1_penalty_weight: float = 0.0, sz_sector: int | None = None) -> LocalOperatorMPO:

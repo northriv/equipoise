@@ -478,7 +478,7 @@ def _minimize_sublattice_free_energy(
         # Polish in ln(y): every row of the KKT system is O(kT), however dilute the species is
         yp = np.maximum(y, 1.0e-300)
         lam = float(np.dot(yp, -eff_drive + kbt * np.log(yp) + omega_mat @ yp))
-        for _ in range(60):
+        for _ in range(200):
             target_ln = (eff_drive + lam - (omega_mat @ yp)) / kbt
             act = np.where(target_ln > -680.0)[0]
             if act.size == 0:
@@ -497,9 +497,9 @@ def _minimize_sublattice_free_energy(
             except np.linalg.LinAlgError:
                 break
             max_dz = float(np.max(np.abs(dz[:n_a])))
-            fac = min(1.0, 2.0 / max(1.0e-300, max_dz))
+            fac = min(1.0, 25.0 / max(1.0e-300, max_dz))
             yp_next = np.zeros(n_s, dtype=np.float64)
-            yp_next[act] = np.maximum(yp_a * np.exp(fac * dz[:n_a]), 1.0e-300)
+            yp_next[act] = np.maximum(yp_a * np.exp(np.clip(fac * dz[:n_a], -650.0, 650.0)), 1.0e-300)
             yp = yp_next
             lam += fac * float(dz[n_a])
             if fac == 1.0 and max_dz < 1.0e-13:
@@ -507,6 +507,12 @@ def _minimize_sublattice_free_energy(
         yp_sum = float(np.sum(yp))
         if yp_sum > 0.0 and math.isfinite(yp_sum):
             yp /= yp_sum
+            # Cleanly zero out species below exp(-680) (~1e-295) so KKT residual treats them as boundary y=0
+            target_ln_f = (eff_drive + lam - (omega_mat @ yp)) / kbt
+            yp[target_ln_f <= -680.0] = 0.0
+            s_fin = float(np.sum(yp))
+            if s_fin > 0.0:
+                yp /= s_fin
             res = _kkt_residual(yp)
             f_new = _free_energy(yp)
             if math.isfinite(res) and res <= _kkt_residual(y) + 1.0e-14 and f_new <= f_cur + 1.0e-9:
@@ -1195,10 +1201,8 @@ def compute_crystallization_path_window(
     if isinstance(prim, SolidPhaseSpec):
         nu_p, _ = liquid_model.project_phase_stoichiometry(prim.composition)
         nu_sum = float(np.sum(nu_p))
-        xi_limits = [x0[i] / nu_p[i] for i in range(len(nu_p)) if nu_p[i] > 1.0e-12]
-        if nu_sum > 1.0e-12:
-            xi_limits.append(float(max_crystallized_fraction) / nu_sum)
-        if not xi_limits:
+        xi_stoich_limits = [x0[i] / nu_p[i] for i in range(len(nu_p)) if nu_p[i] > 1.0e-12]
+        if not xi_stoich_limits:
             return CrystallizationPathWindowResult(
                 primary_phase=prim.name,
                 onset_liquidus_temperature_K=t_onset,
@@ -1208,12 +1212,16 @@ def compute_crystallization_path_window(
                 crystallized_liquid_fraction_before_coprecipitation=0.0,
                 terminal_melt_fractions=x0_dict,
             )
-        xi_max = 0.999 * min(xi_limits)
+        xi_stoich = float(min(xi_stoich_limits))
+        if competitors:
+            xi_max = xi_stoich
+        else:
+            xi_max = min(xi_stoich, float(max_crystallized_fraction) / max(1.0e-12, nu_sum))
 
         def _eval_xi(xi_val: float) -> Tuple[Optional[float], float, Optional[str], np.ndarray]:
             n_rem = np.maximum(0.0, x0 - xi_val * nu_p)
             tot_n = float(np.sum(n_rem))
-            if tot_n <= 1.0e-12:
+            if tot_n <= 1.0e-14:
                 return None, math.inf, None, x0
             x_cur = n_rem / tot_n
             tl_cur = solve_phase_liquidus_temperature(
@@ -1231,8 +1239,11 @@ def compute_crystallization_path_window(
             dg_min, nm_min = _competitor_min_dg(x_cur, tl_cur)
             return tl_cur, dg_min, nm_min, x_cur
 
-        # Scan xi from 0 -> xi_max
-        xi_grid = xi_max * np.linspace(0.0, 1.0, max(16, int(n_path_steps) + 1))
+        # Hybrid linear + log-remaining grid approaching stoichiometric exhaustion down to 1e-12
+        lin_f = np.linspace(0.0, 0.99, max(32, int(n_path_steps) + 1))
+        log_f = 1.0 - np.logspace(-2, -12, 51)
+        fracs = np.unique(np.concatenate([lin_f, log_f]))
+        xi_grid = xi_max * fracs
         prev_xi = 0.0
         prev_tl = t_onset
         prev_x = x0.copy()
@@ -1247,7 +1258,7 @@ def compute_crystallization_path_window(
                 found_comp = bool(tl_k is not None and dg_k <= 0.0)
                 if found_comp and tl_k is not None:
                     t_cop = tl_k
-                for _ in range(36):
+                for _ in range(48):
                     m_xi = 0.5 * (a_xi + b_xi)
                     tl_m, dg_m, nm_m, x_m = _eval_xi(m_xi)
                     if tl_m is None:
@@ -1260,7 +1271,7 @@ def compute_crystallization_path_window(
                         a_xi = m_xi
                         if not found_comp:
                             t_cop, x_cop = tl_m, x_m
-                    if (b_xi - a_xi) <= 1.0e-8 * max(1.0, xi_max):
+                    if (b_xi - a_xi) <= 1.0e-13 * max(1.0e-30, xi_max):
                         break
                 xi_end = b_xi if found_comp else a_xi
                 t_end = float(t_cop) if found_comp else float(t_min_K)
@@ -1287,26 +1298,48 @@ def compute_crystallization_path_window(
             terminal_melt_fractions={nm: float(prev_x[i]) for i, nm in enumerate(liquid_model.component_names)},
         )
 
-    # SolidSolutionPhaseSpec: midpoint RK2 stoichiometry updates + final-step bisection
+    # SolidSolutionPhaseSpec: adaptive midpoint RK2 stoichiometry updates + exact final-step bisection
     n_cur = x0.copy()
     t_cur = t_onset
-    n_steps = max(16, int(n_path_steps))
-    df_step = float(max_crystallized_fraction) / float(n_steps)
-    for _ in range(n_steps):
+    max_iters = max(2000, 20 * int(n_path_steps))
+    df_target = min(0.01, float(max_crystallized_fraction) / float(max(64, int(n_path_steps))))
+    prim_comp_indices = sorted(
+        {
+            liquid_model._comp_idx[prim.sublattice.liquid_component_map[sp]]
+            for sp in prim.sublattice.species
+            if prim.sublattice.liquid_component_map[sp] in liquid_model._comp_idx
+        }
+    )
+    for _ in range(max_iters):
+        # Cleanly clamp ultra-depleted trace solutes so they never stall integration
+        n_cur = np.where(n_cur < 1.0e-13, 0.0, n_cur)
         tot_n = float(np.sum(n_cur))
-        if tot_n <= 1.0 - float(max_crystallized_fraction) + 1.0e-9:
+        if tot_n <= 1.0e-9 or (not competitors and tot_n <= 1.0 - float(max_crystallized_fraction) + 1.0e-9):
+            break
+        if prim_comp_indices and float(np.sum(n_cur[prim_comp_indices])) <= 1.0e-12:
             break
         x_cur = n_cur / tot_n
         nu_cur = _stoich_vec_at(x_cur, t_cur)
         nu_sum = max(1.0e-12, float(np.sum(nu_cur)))
-        dxi = df_step / nu_sum
-        max_dxi = min([n_cur[i] / nu_cur[i] for i in range(len(nu_cur)) if nu_cur[i] > 1.0e-12], default=dxi)
-        dxi = min(dxi, 0.90 * max_dxi)
-        if dxi <= 1.0e-12:
+        dxi = df_target / nu_sum
+        major_caps = [
+            0.25 * n_cur[i] / nu_cur[i]
+            for i in range(len(nu_cur))
+            if n_cur[i] > 1.0e-10 and nu_cur[i] > 1.0e-12
+        ]
+        if major_caps:
+            dxi = min(dxi, min(major_caps))
+        else:
+            all_caps = [0.90 * n_cur[i] / nu_cur[i] for i in range(len(nu_cur)) if n_cur[i] > 0.0 and nu_cur[i] > 1.0e-12]
+            if not all_caps:
+                break
+            dxi = min(dxi, min(all_caps))
+        if dxi <= 1.0e-15:
             break
 
         # Midpoint stoichiometry estimate for 2nd-order path accuracy
         n_half = np.maximum(0.0, n_cur - 0.5 * dxi * nu_cur)
+        n_half = np.where(n_half < 1.0e-14, 0.0, n_half)
         s_half = float(np.sum(n_half))
         nu_step = nu_cur
         if s_half > 1.0e-12:
@@ -1323,12 +1356,11 @@ def compute_crystallization_path_window(
             )
             if tl_half is not None:
                 nu_mid = _stoich_vec_at(x_half, tl_half)
-                max_dxi_m = min([n_cur[i] / nu_mid[i] for i in range(len(nu_mid)) if nu_mid[i] > 1.0e-12], default=dxi)
-                if dxi <= 0.95 * max_dxi_m:
-                    nu_step = nu_mid
+                nu_step = nu_mid
 
         def _eval_alpha(alpha: float) -> Tuple[Optional[float], float, Optional[str], np.ndarray, np.ndarray]:
             n_try = np.maximum(0.0, n_cur - (alpha * dxi) * nu_step)
+            n_try = np.where(n_try < 1.0e-14, 0.0, n_try)
             s_try = float(np.sum(n_try))
             if s_try <= 1.0e-12:
                 return None, math.inf, None, x_cur, n_try
@@ -1357,7 +1389,7 @@ def compute_crystallization_path_window(
             nm_cop: Optional[str] = nm_c if found_comp else None
             x_cop = x_next if found_comp else x_cur
             n_cop = n_next if found_comp else n_cur
-            for _b in range(32):
+            for _b in range(36):
                 a_mid = 0.5 * (a_lo + a_hi)
                 tl_m, dg_m, nm_m, x_m, n_m = _eval_alpha(a_mid)
                 if tl_m is None:
@@ -1370,7 +1402,7 @@ def compute_crystallization_path_window(
                     a_lo = a_mid
                     if not found_comp:
                         t_cop, x_cop, n_cop = float(tl_m), x_m, n_m
-                if (a_hi - a_lo) <= 1.0e-7:
+                if (a_hi - a_lo) <= 1.0e-8:
                     break
             t_end = float(t_cop) if found_comp else float(t_min_K)
             return CrystallizationPathWindowResult(
@@ -1665,15 +1697,42 @@ def solve_equilibrium_crystal_partitioning(
             f"(residual={eq_res:.3e} eV > {res_limit:.3e} eV)."
         )
 
-    x_sub_sum = max(1.0e-300, float(np.sum(x_sub_raw)))
-    x_sub_norm = x_sub_raw / x_sub_sum
+    x_sub_sum = float(np.sum(x_sub_raw))
+    x_sub_norm = x_sub_raw / max(1.0e-300, x_sub_sum)
     m_mult = float(sublattice.site_multiplicity)
+
+    # Exact infinite-dilution limit K_i(x_i -> 0) for species absent from the melt
+    om_mat = sublattice.interaction_matrix()
+    om_y = om_mat @ y
+    act_mask = (y > 0.0) & np.isfinite(eff_drive)
+    lam_eq = (
+        float(np.sum(y[act_mask] * (-eff_drive[act_mask] + kbt * np.log(np.maximum(1.0e-300, y[act_mask])) + om_y[act_mask])))
+        if np.any(act_mask)
+        else math.nan
+    )
+    _, mu_ex_liq = liquid_model.excess_gibbs_and_potentials_eV(x_raw0, t_k)
+    part_coeffs: Dict[str, float] = {}
+    for i, sp in enumerate(sublattice.species):
+        lc = sublattice.liquid_component_map[sp]
+        if x_raw0_map[lc] > 0.0 and x_sub_norm[i] > 0.0:
+            part_coeffs[sp] = float(y[i] / x_sub_norm[i])
+        elif math.isfinite(lam_eq) and x_sub_sum > 0.0:
+            lc_idx = liquid_model._comp_idx[lc]
+            mu_no_log = float(liquid_model.endmembers[lc_idx].pure_liquid_gibbs_eV(t_k) + mu_ex_liq[lc_idx])
+            res_off_i = (
+                _check_finite(sublattice.reservoir_offset_fn(sp, t_k), f"reservoir_offset_fn({sp})")
+                if sublattice.reservoir_offset_fn is not None
+                else 0.0
+            )
+            expo = (lam_eq + mu_no_log + res_off_i - float(sublattice.site_energies_eV[sp]) - float(om_y[i])) / kbt
+            part_coeffs[sp] = float(x_sub_sum * math.exp(max(-700.0, min(700.0, expo))))
+        else:
+            part_coeffs[sp] = float("nan")
+
     return {
         "site_fractions": {sp: float(y[i]) for i, sp in enumerate(sublattice.species)},
         "formula_amounts": {sp: float(m_mult * y[i]) for i, sp in enumerate(sublattice.species)},
-        "partition_coefficients": {
-            sp: float(y[i] / max(1.0e-300, float(x_sub_norm[i]))) for i, sp in enumerate(sublattice.species)
-        },
+        "partition_coefficients": part_coeffs,
         "equilibrium_residual_eV": float(eq_res),
     }
 
@@ -2135,7 +2194,15 @@ def simulate_flux_evaporation_and_cooling(
             for s_i, sp in enumerate(active_sub.species):
                 col = nu_fixed.copy()
                 lc = active_sub.liquid_component_map[sp]
-                col[liquid_model._comp_idx[lc]] += float(active_sub.site_multiplicity)
+                lc_idx = liquid_model._comp_idx[lc]
+                lc_comp = liquid_model.endmembers[lc_idx].composition
+                if sp in lc_comp and float(lc_comp[sp]) > 0.0:
+                    cations_per_lc = float(lc_comp[sp])
+                elif float(nu_base[lc_idx]) > 1.0e-12:
+                    cations_per_lc = float(active_sub.site_multiplicity) / float(nu_base[lc_idx])
+                else:
+                    cations_per_lc = 1.0
+                col[lc_idx] += float(active_sub.site_multiplicity) / cations_per_lc
                 sub_n_mat[:, s_i] = col
                 if eta_base.size:
                     sub_eta_mat[:, s_i] = eta_base
@@ -2265,18 +2332,32 @@ def simulate_flux_evaporation_and_cooling(
                         except np.linalg.LinAlgError:
                             pass
 
-            # 2) Two-phase coexistence: for a given total dn, solve self-consistent lever-rule y(dn)
-            #    minimizing G_2ph(dn * y) subject to y >= 0, sum y = 1, state - dn * (N_liq @ y) >= 0.
-            # Upper bound on total dn from sum of each liquid component
+            # 2) Two-phase coexistence: direct multi-start minimization of exact total 2-phase Gibbs energy
+            #    F_2ph(n_sol) = G_liq(state - N @ n_sol, T) + G_sol(n_sol, T) - n_sol . (eta_mu + m*res_offs)
+            #    restricted to melt components actually present (state_vec > 0) and active sublattice species.
+            present_m = state_vec > 0.0
+            act_s = [
+                s_i
+                for s_i in range(n_s_sub)
+                if all(state_vec[m_i] > 0.0 for m_i in range(n_m) if sub_n_mat[m_i, s_i] > 1.0e-12)
+            ]
+            if not act_s:
+                return dict(state), 0.0, dg0, y0_cur, None
+
+            n_act_s = len(act_s)
+            n_sub_act = sub_n_mat[:, act_s]  # (n_m, n_act_s)
+
+            # Upper bound on total dn over active sublattice species
             dn_ub_list = []
             for m_i in range(n_m):
-                min_pos = [float(sub_n_mat[m_i, s_i]) for s_i in range(n_s_sub) if sub_n_mat[m_i, s_i] > 1.0e-12]
-                if len(min_pos) == n_s_sub:
+                if not present_m[m_i]:
+                    continue
+                min_pos = [float(n_sub_act[m_i, a]) for a in range(n_act_s) if n_sub_act[m_i, a] > 1.0e-12]
+                if len(min_pos) == n_act_s:
                     dn_ub_list.append(state_vec[m_i] / min(min_pos))
-            # Also sum over all components spanned by at least one species
-            spanned_m = [m_i for m_i in range(n_m) if np.any(sub_n_mat[m_i, :] > 1.0e-12)]
+            spanned_m = [m_i for m_i in range(n_m) if present_m[m_i] and np.any(n_sub_act[m_i, :] > 1.0e-12)]
             if spanned_m:
-                min_col_sum = min(float(np.sum(sub_n_mat[spanned_m, s_i])) for s_i in range(n_s_sub))
+                min_col_sum = min(float(np.sum(n_sub_act[spanned_m, a])) for a in range(n_act_s))
                 if min_col_sum > 1.0e-12:
                     dn_ub_list.append(float(np.sum(state_vec[spanned_m])) / min_col_sum)
             if not dn_ub_list:
@@ -2285,124 +2366,248 @@ def simulate_flux_evaporation_and_cooling(
             if dn_max <= 1.0e-15:
                 return dict(state), 0.0, dg0, y0_cur, None
 
-            y0_vec = np.array([y0_cur[sp] for sp in active_sub.species], dtype=np.float64) if y0_cur else np.full(n_s_sub, 1.0 / n_s_sub)
+            def _eval_2ph(n_sol_a: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+                """Return (F_2ph, grad_n_sol_a, n_rem, y_full) or (inf, ...) if infeasible."""
+                if np.any(n_sol_a <= 0.0):
+                    return math.inf, np.zeros(n_act_s), state_vec, np.zeros(n_s_sub)
+                dn_v = float(np.sum(n_sol_a))
+                n_rem = state_vec - n_sub_act @ n_sol_a
+                if float(np.min(n_rem[present_m])) <= 1.0e-15 * tot_state:
+                    return math.inf, np.zeros(n_act_s), n_rem, np.zeros(n_s_sub)
+                n_rem = np.where(present_m, n_rem, 0.0)
+                tot_rem = float(np.sum(n_rem))
+                if tot_rem <= 1.0e-15 * tot_state:
+                    return math.inf, np.zeros(n_act_s), n_rem, np.zeros(n_s_sub)
+                x_rem = n_rem / tot_rem
+                y_full = np.zeros(n_s_sub, dtype=np.float64)
+                for a_i, s_i in enumerate(act_s):
+                    y_full[s_i] = n_sol_a[a_i] / dn_v
+                g_sol_v, mu_sol_full = _solid_chem_pots(y_full)
+                n_sol_full = dn_v * y_full
+                g_liq_v = tot_rem * liquid_model.gibbs_eV_per_mol(x_rem, tk)
+                f_val = float(g_liq_v + dn_v * g_sol_v - np.dot(n_sol_full, eta_mu + m_mult * res_offs))
 
-            def _solve_y_at_dn(dn_val: float, y_seed: np.ndarray) -> Tuple[Optional[np.ndarray], float, Optional[np.ndarray]]:
-                """Find self-consistent y_step at fixed dn_val and return (y_step, dg_at_rem, n_rem)."""
-                y_cur = y_seed.copy()
-                # Project y_cur into feasible box state - dn_val * (N @ y) >= 0 if needed
-                for _proj in range(12):
-                    n_rem = state_vec - dn_val * (sub_n_mat @ y_cur)
-                    if float(np.min(n_rem)) >= 1.0e-14 * tot_state:
-                        break
-                    # Scale down species consuming exhausted components
-                    for m_i in range(n_m):
-                        if n_rem[m_i] < 1.0e-14 * tot_state:
-                            for s_i in range(n_s_sub):
-                                if sub_n_mat[m_i, s_i] > 1.0e-12 and y_cur[s_i] > 0.0:
-                                    cap = max(0.0, 0.95 * state_vec[m_i] / (dn_val * sub_n_mat[m_i, s_i]))
-                                    if y_cur[s_i] > cap:
-                                        y_cur[s_i] = cap
-                    sy = float(np.sum(y_cur))
-                    if sy <= 1.0e-15:
-                        return None, math.nan, None
-                    y_cur /= sy
-
-                # Damped fixed-point + secant on y = y_eq(state - dn * N @ y, tk)
-                damp = 0.5
-                for _fp in range(45):
-                    n_rem = state_vec - dn_val * (sub_n_mat @ y_cur)
-                    if float(np.min(n_rem)) <= 0.0 or float(np.sum(n_rem)) <= 1.0e-14 * tot_state:
-                        return None, math.nan, None
-                    st_rem = {nm: float(n_rem[i]) for i, nm in enumerate(liquid_model.component_names)}
-                    dg_r, y_eq_d = liquid_model.solid_solution_driving_force_and_composition(
-                        target_solid, st_rem, tk, open_potential_overrides_eV=ov
-                    )
-                    y_eq_v = np.array([y_eq_d[sp] for sp in active_sub.species], dtype=np.float64)
-                    diff_y = float(np.max(np.abs(y_eq_v - y_cur)))
-                    if diff_y <= 1.0e-10:
-                        return y_eq_v, float(dg_r), n_rem
-                    # Keep candidate strictly inside feasible domain state - dn * N @ y > 0
-                    alpha_fp = damp
-                    moved = False
-                    for _bt in range(15):
-                        y_cand = (1.0 - alpha_fp) * y_cur + alpha_fp * y_eq_v
-                        if float(np.min(state_vec - dn_val * (sub_n_mat @ y_cand))) > 1.0e-15 * tot_state:
-                            y_cur = y_cand
-                            moved = True
-                            break
-                        alpha_fp *= 0.5
-                    if not moved:
-                        return None, math.nan, None
-                n_rem = state_vec - dn_val * (sub_n_mat @ y_cur)
-                if float(np.min(n_rem)) <= 0.0:
-                    return None, math.nan, None
-                st_rem = {nm: float(n_rem[i]) for i, nm in enumerate(liquid_model.component_names)}
-                dg_r, _ = liquid_model.solid_solution_driving_force_and_composition(
-                    target_solid, st_rem, tk, open_potential_overrides_eV=ov
+                mu_liq_map = liquid_model.chemical_potentials_eV(x_rem, tk)
+                mu_liq_vec = np.array(
+                    [mu_liq_map[nm] if present_m[m_i] else 0.0 for m_i, nm in enumerate(liquid_model.component_names)],
+                    dtype=np.float64,
                 )
-                return y_cur, float(dg_r), n_rem
+                grad_a = np.empty(n_act_s, dtype=np.float64)
+                for a_i, s_i in enumerate(act_s):
+                    grad_a[a_i] = float(mu_sol_full[s_i] - np.dot(n_sub_act[:, a_i], mu_liq_vec))
+                return f_val, grad_a, n_rem, y_full
 
-            # Scan upward from 0 to find the FIRST sign change dg < 0 -> dg >= 0 (never skipping interior roots!)
-            scan_fracs = [
-                1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2, 2.5e-2, 5.0e-2,
-                0.10, 0.16, 0.24, 0.34, 0.45, 0.56, 0.68, 0.78, 0.87, 0.94, 0.985, 0.999,
-            ]
-            lo_dn = 0.0
-            lo_y = y0_vec.copy()
-            hi_dn: Optional[float] = None
-            hi_y: Optional[np.ndarray] = None
-            last_feas_dn = 0.0
-            last_feas_y = y0_vec.copy()
-            last_feas_dg = dg0
-            last_feas_rem = state_vec.copy()
-
-            for frac in scan_fracs:
-                cand_dn = frac * dn_max
-                y_c, dg_c, rem_c = _solve_y_at_dn(cand_dn, last_feas_y)
-                if y_c is None or not math.isfinite(dg_c) or rem_c is None:
-                    break
-                if dg_c >= 0.0:
-                    hi_dn = cand_dn
-                    hi_y = y_c
-                    break
-                lo_dn = cand_dn
-                lo_y = y_c
-                last_feas_dn = cand_dn
-                last_feas_y = y_c
-                last_feas_dg = dg_c
-                last_feas_rem = rem_c
-
-            if hi_dn is not None:
-                y_sol = hi_y if hi_y is not None else lo_y
-                rem_sol = state_vec - hi_dn * (sub_n_mat @ y_sol)
-                dg_sol = 0.0
-                for _ in range(40):
-                    mid_dn = 0.5 * (lo_dn + hi_dn)
-                    y_m, dg_m, rem_m = _solve_y_at_dn(mid_dn, lo_y)
-                    if y_m is None or not math.isfinite(dg_m) or rem_m is None:
-                        hi_dn = mid_dn
-                        continue
-                    y_sol, dg_sol, rem_sol = y_m, dg_m, rem_m
-                    if abs(dg_m) <= 1.0e-11 or (hi_dn - lo_dn) <= 1.0e-10 * max(1.0, dn_max):
-                        lo_dn = hi_dn = mid_dn
-                        break
-                    if dg_m < 0.0:
-                        lo_dn = mid_dn
-                        lo_y = y_m
+            # Single active species: exact 1D bisection on grad[0] = dg(n_sol) == 0
+            if n_act_s == 1:
+                lo_1, hi_1 = 0.0, dn_max
+                f_hi, g_hi, rem_hi, y_hi = _eval_2ph(np.array([hi_1]))
+                if math.isfinite(f_hi) and g_hi[0] < 0.0:
+                    st_f = {nm: float(max(0.0, rem_hi[i])) for i, nm in enumerate(liquid_model.component_names)}
+                    y_dict = {sp: float(y_hi[i]) for i, sp in enumerate(active_sub.species)}
+                    return st_f, hi_1, float(g_hi[0]), y_dict, y_dict
+                for _ in range(56):
+                    mid_1 = 0.5 * (lo_1 + hi_1)
+                    f_m, g_m, rem_m, y_m = _eval_2ph(np.array([mid_1]))
+                    if not math.isfinite(f_m) or g_m[0] >= 0.0:
+                        hi_1 = mid_1
                     else:
-                        hi_dn = mid_dn
-                dn_sol = 0.5 * (lo_dn + hi_dn)
-                st_f = {nm: float(max(0.0, rem_sol[i])) for i, nm in enumerate(liquid_model.component_names)}
-                y_dict = {sp: float(y_sol[i]) for i, sp in enumerate(active_sub.species)}
-                return st_f, dn_sol, float(dg_sol), y_dict, y_dict
+                        lo_1 = mid_1
+                    if (hi_1 - lo_1) <= 1.0e-12 * max(1.0, dn_max):
+                        break
+                dn_sol = 0.5 * (lo_1 + hi_1)
+                _, g_s, rem_s, y_s = _eval_2ph(np.array([dn_sol]))
+                st_f = {nm: float(max(0.0, rem_s[i])) for i, nm in enumerate(liquid_model.component_names)}
+                y_dict = {sp: float(y_s[i]) for i, sp in enumerate(active_sub.species)}
+                return st_f, dn_sol, float(g_s[0]), y_dict, y_dict
 
-            # No sign change found before hitting component exhaustion: take deepest feasible state
-            st_f = {nm: float(max(0.0, last_feas_rem[i])) for i, nm in enumerate(liquid_model.component_names)}
-            y_dict = {sp: float(last_feas_y[i]) for i, sp in enumerate(active_sub.species)}
-            return st_f, last_feas_dn, float(last_feas_dg), y_dict, y_dict
+            def _newton_2ph_from_seed(n_seed: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, float]:
+                # Project seed strictly inside feasible domain
+                n_cur = np.maximum(1.0e-14 * dn_max, n_seed.copy())
+                for _ in range(20):
+                    rem_t = state_vec - n_sub_act @ n_cur
+                    if float(np.min(rem_t[present_m])) > 1.0e-12 * tot_state:
+                        break
+                    n_cur *= 0.5
+                f_cur, g_cur, rem_cur, y_cur_v = _eval_2ph(n_cur)
+                if not math.isfinite(f_cur):
+                    return math.inf, n_cur, rem_cur, y_cur_v, math.inf
+
+                for _it in range(80):
+                    g_norm = float(np.max(np.abs(g_cur)))
+                    if g_norm <= 1.0e-11:
+                        break
+                    # Central-difference Hessian in log-space u = log(n_cur) (n_act_s <= ~6, tiny!)
+                    u_cur = np.log(n_cur)
+                    g_u = n_cur * g_cur
+                    h_u = np.zeros((n_act_s, n_act_s), dtype=np.float64)
+                    eps_u = 1.0e-6
+                    fd_ok = True
+                    for j in range(n_act_s):
+                        u_p = u_cur.copy()
+                        u_m = u_cur.copy()
+                        u_p[j] += eps_u
+                        u_m[j] -= eps_u
+                        fp, gp, _, _ = _eval_2ph(np.exp(u_p))
+                        fm, gm, _, _ = _eval_2ph(np.exp(u_m))
+                        if math.isfinite(fp) and math.isfinite(fm):
+                            h_u[:, j] = (np.exp(u_p) * gp - np.exp(u_m) * gm) / (2.0 * eps_u)
+                        else:
+                            fd_ok = False
+                            break
+                    if fd_ok:
+                        h_u = 0.5 * (h_u + h_u.T)
+                        ev, evec = np.linalg.eigh(h_u)
+                        ev_scale = max(1.0e-12, float(np.max(np.abs(ev))))
+                        ev_reg = np.maximum(ev, max(1.0e-8 * ev_scale, 1.0e-12))
+                        du = -(evec @ ((evec.T @ g_u) / ev_reg))
+                    else:
+                        du = -g_u / max(1.0e-12, float(np.linalg.norm(g_u)))
+
+                    max_du = float(np.max(np.abs(du)))
+                    if max_du > 3.0:
+                        du = du * (3.0 / max_du)
+                    slope = float(np.dot(g_u, du))
+                    if slope >= 0.0:
+                        du = -g_u / max(1.0e-12, float(np.linalg.norm(g_u)))
+                        slope = float(np.dot(g_u, du))
+
+                    alpha = 1.0
+                    accepted = False
+                    for _ls in range(35):
+                        n_try = np.exp(np.clip(u_cur + alpha * du, -650.0, 50.0))
+                        f_try, g_try, rem_try, y_try = _eval_2ph(n_try)
+                        if math.isfinite(f_try) and (f_try <= f_cur + 1.0e-4 * alpha * slope or (f_try < f_cur and alpha < 1.0e-6)):
+                            n_cur, f_cur, g_cur, rem_cur, y_cur_v = n_try, f_try, g_try, rem_try, y_try
+                            accepted = True
+                            break
+                        alpha *= 0.5
+                    if not accepted:
+                        break
+                return f_cur, n_cur, rem_cur, y_cur_v, float(np.max(np.abs(g_cur)))
+
+            # Build multi-start seeds covering interior + miscibility-gap corners
+            y0_act = np.array([y0_cur[active_sub.species[s_i]] for s_i in act_s], dtype=np.float64) if y0_cur else np.full(n_act_s, 1.0 / n_act_s)
+            y0_act = np.maximum(1.0e-6, y0_act)
+            y0_act /= float(np.sum(y0_act))
+            y_seeds: List[np.ndarray] = [y0_act, np.full(n_act_s, 1.0 / n_act_s, dtype=np.float64)]
+            for a_i in range(n_act_s):
+                yc = np.full(n_act_s, 0.02 / max(1, n_act_s - 1), dtype=np.float64)
+                yc[a_i] = 0.98
+                y_seeds.append(yc)
+
+            best_f = math.inf
+            best_dn = 0.0
+            best_rem = state_vec.copy()
+            best_y = np.zeros(n_s_sub, dtype=np.float64)
+            best_dg = dg0
+
+            for ys in y_seeds:
+                for frac in (0.15, 0.55, 0.85):
+                    f_c, n_c, rem_c, y_c, g_res = _newton_2ph_from_seed((frac * dn_max) * ys)
+                    if not math.isfinite(f_c) or f_c >= best_f - 1.0e-12:
+                        continue
+                    st_c = {nm: float(max(0.0, rem_c[i])) for i, nm in enumerate(liquid_model.component_names)}
+                    dg_chk, _ = liquid_model.solid_solution_driving_force_and_composition(
+                        target_solid, st_c, tk, open_potential_overrides_eV=ov
+                    )
+                    # Prefer globally stable 2-phase equilibria (dg_chk >= -1e-4) with lowest F_2ph
+                    if math.isfinite(dg_chk) and dg_chk >= -1.0e-4:
+                        best_f = f_c
+                        best_dn = float(np.sum(n_c))
+                        best_rem = rem_c
+                        best_y = y_c
+                        best_dg = float(dg_chk)
+                    elif best_dn == 0.0 and g_res < 1.0e-6:
+                        best_f = f_c
+                        best_dn = float(np.sum(n_c))
+                        best_rem = rem_c
+                        best_y = y_c
+                        best_dg = float(dg_chk) if math.isfinite(dg_chk) else g_res
+
+            st_f = {nm: float(max(0.0, best_rem[i])) for i, nm in enumerate(liquid_model.component_names)}
+            y_dict = {sp: float(best_y[i]) for i, sp in enumerate(active_sub.species)}
+            return st_f, best_dn, float(best_dg), y_dict, y_dict
 
         # --- Branch B: Line-compound SolidPhaseSpec (with or without trace sublattice partitioning) ---
+        if active_sub is not None and sub_n_mat is not None:
+            # Adaptive RK2 Rayleigh depletion so k > 1 trace dopant exhaustion never halts host crystallization
+            st_cur = dict(state)
+            dn_tot = 0.0
+            booked_sp = {sp: 0.0 for sp in active_sub.species}
+            dg_cur, nu_cur, y_cur_b = dg0, nu0, y0_cur
+            for _step_b in range(2000):
+                if not math.isfinite(dg_cur) or dg_cur >= -1.0e-10:
+                    break
+                # Cleanly clamp ultra-depleted trace components (< 1e-13 * tot_state)
+                for nm in liquid_model.component_names:
+                    if 0.0 < st_cur[nm] < 1.0e-13 * tot_state:
+                        st_cur[nm] = 0.0
+                dg_cur, nu_cur, y_cur_b = _eval_dg_and_nu(st_cur, tk)
+                if not math.isfinite(dg_cur) or dg_cur >= -1.0e-10 or y_cur_b is None:
+                    break
+                nu_sum = max(1.0e-12, float(np.sum(nu_cur)))
+                d_dn = 0.05 * tot_state / nu_sum
+                major_caps_b = [
+                    0.25 * st_cur[nm] / float(nu_cur[i])
+                    for i, nm in enumerate(liquid_model.component_names)
+                    if st_cur[nm] > 1.0e-9 * tot_state and float(nu_cur[i]) > 1.0e-12
+                ]
+                if major_caps_b:
+                    d_dn = min(d_dn, min(major_caps_b))
+                else:
+                    all_caps_b = [
+                        0.90 * st_cur[nm] / float(nu_cur[i])
+                        for i, nm in enumerate(liquid_model.component_names)
+                        if st_cur[nm] > 0.0 and float(nu_cur[i]) > 1.0e-12
+                    ]
+                    if not all_caps_b:
+                        break
+                    d_dn = min(d_dn, min(all_caps_b))
+                if d_dn <= 1.0e-15:
+                    break
+
+                def _st_sub(base_st: Dict[str, float], step_dn: float, nu_v: np.ndarray) -> Dict[str, float]:
+                    out_s = dict(base_st)
+                    for i, nm in enumerate(liquid_model.component_names):
+                        nv = float(nu_v[i])
+                        if nv != 0.0:
+                            out_s[nm] = max(0.0, out_s[nm] - step_dn * nv)
+                    return out_s
+
+                st_half = _st_sub(st_cur, 0.5 * d_dn, nu_cur)
+                _, nu_mid, y_mid = _eval_dg_and_nu(st_half, tk)
+                if y_mid is None:
+                    nu_mid, y_mid = nu_cur, y_cur_b
+                st_next = _st_sub(st_cur, d_dn, nu_mid)
+                dg_next, _, y_next = _eval_dg_and_nu(st_next, tk)
+                if math.isfinite(dg_next) and dg_next >= 0.0:
+                    lo_b, hi_b = 0.0, d_dn
+                    for _ in range(32):
+                        mid_b = 0.5 * (lo_b + hi_b)
+                        dg_m, _, _ = _eval_dg_and_nu(_st_sub(st_cur, mid_b, nu_mid), tk)
+                        if math.isfinite(dg_m) and dg_m >= 0.0:
+                            hi_b = mid_b
+                        else:
+                            lo_b = mid_b
+                    d_final = 0.5 * (lo_b + hi_b)
+                    st_cur = _st_sub(st_cur, d_final, nu_mid)
+                    dn_tot += d_final
+                    for sp in active_sub.species:
+                        booked_sp[sp] += d_final * float(y_mid[sp])
+                    dg_cur, _, y_cur_b = _eval_dg_and_nu(st_cur, tk)
+                    break
+                st_cur = st_next
+                dn_tot += d_dn
+                for sp in active_sub.species:
+                    booked_sp[sp] += d_dn * float(y_mid[sp])
+                dg_cur, y_cur_b = dg_next, y_next
+
+            if dn_tot > 0.0:
+                y_book = {sp: float(booked_sp[sp] / dn_tot) for sp in active_sub.species}
+            else:
+                y_book = None
+            return st_cur, float(dn_tot), float(dg_cur), y_cur_b, y_book
+
         max_dn_list = [
             state[nm] / float(nu0[i])
             for i, nm in enumerate(liquid_model.component_names)
@@ -2485,7 +2690,7 @@ def simulate_flux_evaporation_and_cooling(
                 nm: float(n_liq[nm] / tot0) if tot0 > 1.0e-300 else 0.0 for nm in liquid_model.component_names
             },
             driving_force_eV_per_fu=float(dg0),
-            is_saturated=bool(dn0 > 0.0 or dg0 <= 1.0e-9),
+            is_saturated=bool(cum_fu > 0.0 and math.isfinite(dg0) and abs(dg0) <= 1.0e-4),
             instantaneous_site_fractions=y_cur,
             cumulative_site_fractions=(dict(y_book0) if (y_book0 is not None and cum_fu > 0.0) else None),
             coprecipitating_competitor=comp0,

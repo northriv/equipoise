@@ -214,23 +214,29 @@ def _trapezoid_weights(x: np.ndarray) -> np.ndarray:
 
 
 def _hilbert_retarded_from_density(omegas: np.ndarray, density: np.ndarray, eta_meV: float) -> np.ndarray:
-    """Evaluates `F^R(w + i*eta) = int d_nu density(nu) / (w + i*eta - nu)` via trapezoidal rule."""
-    w_quad = _trapezoid_weights(omegas)
+    """Evaluates `F^R(w + i*eta) = int d_nu density(nu) / (w + i*eta - nu)` via exact piecewise-linear integration."""
+    x = np.asarray(omegas, dtype=np.float64).reshape(-1)
+    f = np.asarray(density, dtype=np.float64).reshape(-1)
     eta = max(1.0e-6, float(eta_meV))
-    z = omegas[:, None] + 1j * eta
-    return np.sum((density * w_quad)[None, :] / (z - omegas[None, :]), axis=1)
+    if x.size < 2:
+        return np.zeros_like(x, dtype=np.complex128)
+    dx = np.diff(x)  # (N-1,)
+    slope = np.diff(f) / dx  # (N-1,)
+    z = x[:, None] + 1j * eta  # (N, 1)
+    z0 = z - x[:-1][None, :]  # (N, N-1)
+    z1 = z - x[1:][None, :]   # (N, N-1)
+    # Exact integral over [x_k, x_{k+1}]: (f_k + s_k*(z - x_k)) * ln((z - x_k)/(z - x_{k+1})) - s_k * dx_k
+    log_ratio = np.log(z0) - np.log(z1)
+    contrib = (f[:-1][None, :] + slope[None, :] * z0) * log_ratio - (slope * dx)[None, :]
+    return np.sum(contrib, axis=1)
 
 
 def _bosonic_real_part_from_relaxation(omegas: np.ndarray, b_relax: np.ndarray, eta_meV: float) -> np.ndarray:
     """
     Evaluates `chi^R(w + i*eta) = (1/pi) int d_nu chi''(nu) / (nu - (w + i*eta))`
-    `= int d_nu [nu * B(nu)] / (nu - w - i*eta)` so `Im chi^R(w + i*0^+) = +pi * w * B(w) = chi''(w)`.
+    `= int d_nu [nu * B(nu)] / (nu - w - i*eta)` via exact piecewise-linear integration.
     """
-    w_quad = _trapezoid_weights(omegas)
-    eta = max(1.0e-6, float(eta_meV))
-    num = omegas * b_relax * w_quad
-    denom = omegas[None, :] - (omegas[:, None] + 1j * eta)
-    return np.sum(num[None, :] / denom, axis=1)
+    return -_hilbert_retarded_from_density(omegas, omegas * b_relax, eta_meV)
 
 
 def compute_pick_causality_audit(
@@ -556,9 +562,18 @@ def continue_nevanlinna(
         phis: List[_DecComplex] = []
         z_used: List[_DecComplex] = []
         cur_vals = list(theta_tab)
+        th_terminal = _DecComplex(d_zero, d_zero)
         for k in range(n_use):
             pk = cur_vals[k]
-            if pk.abs_sq() >= contractive_lim * contractive_lim:
+            pk_sq = pk.abs_sq()
+            if pk_sq >= contractive_lim * contractive_lim:
+                # Finite-pole Pick-causal function attains the unit circle boundary |theta_M| = 1:
+                # by the Maximum Modulus Principle, theta_M(z) is identically the unimodular constant pk / |pk|.
+                if pk_sq <= decimal.Decimal("1.0001") and (
+                    bool(raw_pick["is_pick_causal"]) or projected or abs(pk_sq - d_one) <= decimal.Decimal("1e-6")
+                ):
+                    r_pk = pk_sq.sqrt()
+                    th_terminal = _DecComplex(pk.re / r_pk, pk.im / r_pk)
                 break
             phis.append(pk)
             zk = z_nodes[k]
@@ -586,7 +601,7 @@ def continue_nevanlinna(
         if m_schur == 0:
             raise RuntimeError("Nevanlinna Schur cascade yielded 0 contractive nodes; input has Im G(i*w_0) >= 0.")
 
-        # Evaluate backward Mobius recurrence with Hardy-center boundary `theta_{m_schur}(z) == 0`
+        # Evaluate backward Mobius recurrence with Hardy-center boundary `theta_{m_schur}(z) == th_terminal`
         # at every real-frequency point `z = omega + i * eta_val`!
         d_eta = decimal.Decimal(repr(eta_val))
         g_ret = np.empty(w_real.size, dtype=np.complex128)
@@ -595,7 +610,7 @@ def continue_nevanlinna(
 
         for iw, w_v in enumerate(w_real):
             z_ev = _DecComplex(decimal.Decimal(repr(float(w_v))), d_eta)
-            th = _DecComplex(d_zero, d_zero)  # theta_M(z) = 0
+            th = th_terminal
             for k in range(m_schur - 1, -1, -1):
                 bl = (z_ev - z_used[k]) / (z_ev - z_used_conj[k])
                 bt = bl * th
@@ -763,6 +778,8 @@ def continue_maxent(
     n_iw = int(wn.size)
     n_w = int(w_real.size)
 
+    maxent_warnings: List[str] = []
+    eff_enforce_sum_rule = bool(enforce_sum_rule)
     if stat == "fermionic":
         if np.any(wn <= 0.0):
             raise ValueError("Fermionic MaxEnt requires positive Matsubara frequencies omega_n > 0.")
@@ -781,7 +798,21 @@ def continue_maxent(
         elif abs(float(wn[0])) <= 1.0e-14:
             m0 = max(1.0e-12, float(np.real(gv[0])))
         else:
-            m0 = max(1.0e-12, float(np.real(gv[0])))
+            # Omega = 0 was not provided: extrapolate chi(0) from lowest positive frequencies for default-model scale
+            # and do NOT clamp the sum rule to chi(i*Omega_1)!
+            x0 = max(1.0e-12, float(np.real(gv[0])))
+            if wn.size >= 2 and float(np.real(gv[1])) > 1.0e-12 and float(np.real(gv[0])) > float(np.real(gv[1])):
+                w0_s, w1_s = float(wn[0]), float(wn[1])
+                y0_inv, y1_inv = 1.0 / float(np.real(gv[0])), 1.0 / float(np.real(gv[1]))
+                slope_w = (y1_inv - y0_inv) / max(1.0e-15, w1_s - w0_s)
+                y_at_0_inv = y0_inv - slope_w * w0_s
+                m0 = max(x0, 1.0 / y_at_0_inv) if y_at_0_inv > 1.0e-9 else x0
+            else:
+                m0 = x0
+            eff_enforce_sum_rule = False
+            maxent_warnings.append(
+                "Bosonic Matsubara input omits Omega=0 without norm_m0; static sum rule chi(0) was not pinned to chi(i*Omega_1)."
+            )
         c_est = 0.0
     m0 = max(1.0e-14, m0)
 
@@ -812,14 +843,14 @@ def continue_maxent(
     # Thin SVD of `K_white^T = U_k * diag(sv) * V_k^T`
     u_full, sv_full, vt_full = np.linalg.svd(k_white.T, full_matrices=False)
     keep = sv_full > (float(svd_tol) * max(1.0e-30, float(sv_full[0])))
-    s_rank = max(1, min(36, int(np.sum(keep))))
+    s_rank = max(1, int(np.sum(keep)))
     u_k = u_full[:, :s_rank]  # (N_w, s_rank)
     sv = sv_full[:s_rank]  # (s_rank,)
     v_k = vt_full[:s_rank, :].T  # (2*N_iw, s_rank)
 
     # Augment basis with constant vector `1` if `enforce_sum_rule` is active so exact normalization
     # `sum_l dw_l a_l = m0` lives strictly inside the exponential subspace `ln(a/d) = U_b * u`!
-    if enforce_sum_rule:
+    if eff_enforce_sum_rule:
         one_col = np.ones((n_w, 1), dtype=np.float64) / math.sqrt(float(n_w))
         u_aug, _ = np.linalg.qr(np.hstack([u_k, one_col]), mode="reduced")
         # Map `K_white^T = U_aug * B_mat * V_k^T`, where `B_mat = U_aug^T @ U_k @ diag(sv)` (`s_b x s_rank`)
@@ -832,13 +863,8 @@ def continue_maxent(
     bb_t = b_mat @ b_mat.T  # (s_b, s_b) symmetric PSD (`K_white^T K_white` restricted to `U_basis`!)
     b_vt_y = b_mat @ (v_k.T @ y_white)  # `U_basis^T @ K_white^T @ y_white`
 
-    # Also enforce sum-rule penalty `(sum dw * a - m0)^2 / sigma_m0^2` inside whitened data when requested
-    # Sum-rule penalty width: 10x tighter than the most precise data point. A width of 1e-4 x sigma made the
-    # Newton system so stiff (ratio 1e8) that noisy inputs stalled at chi^2/dof ~ 150 with no warning; the
-    # exact normalization is restored by rescaling `a_sol` below.
-    w_sum_sigma = max(1.0e-7 * m0, 1.0e-1 * float(np.min(se_vec)))
-    u_one = np.sum(u_basis * dw[:, None], axis=0)  # `U_basis^T @ dw` ( unused directly; we evaluate `sum(dw * a)` )
-    _ = u_one
+    w_sum_sigma = max(1.0e-4 * m0, float(np.min(se_vec)))
+    c_one_u = np.sum(u_basis, axis=0)  # `U_basis^T @ 1` (exact gradient of `sum(dw * a) = 1^T wa` w.r.t. `wa`!)
 
     alphas = np.geomspace(float(alpha_max), float(alpha_min), max(12, int(n_alpha)))
     u_vec = np.zeros(s_b, dtype=np.float64)
@@ -849,69 +875,84 @@ def continue_maxent(
     log_prob_list: List[float] = []
     classic_diff_list: List[float] = []
     post_var_list: List[np.ndarray] = []
+    conv_list: List[bool] = []
 
     for alpha in alphas:
         al = float(alpha)
-        # Damped Newton solve of `F_alpha(a(u))` in `R^{s_b}`!
-        for _it in range(45):
-            log_ratio = np.clip(u_basis @ u_vec, -80.0, 80.0)
+        converged_al = False
+        mu_lm = 0.0
+
+        def _eval_obj(u_cand: np.ndarray) -> float:
+            lr = np.clip(u_basis @ u_cand, -500.0, 80.0)
+            ac = d_mod * np.exp(lr)
+            wac = dw * ac
+            rw = k_white @ wac - y_white
+            c2 = 0.5 * float(np.dot(rw, rw))
+            if eff_enforce_sum_rule:
+                c2 += 0.5 * (((float(np.sum(wac)) - m0) / w_sum_sigma) ** 2)
+            sj = float(np.sum(wac * lr - dw * (ac - d_mod)))  # = -S_SJ >= 0
+            return c2 + al * sj
+
+        f_cur = _eval_obj(u_vec)
+        # Bryan (1990) Levenberg-Marquardt damped Newton solve of `F_alpha(a(u)) = 0` in `R^{s_b}`!
+        for _it in range(300):
+            log_ratio = np.clip(u_basis @ u_vec, -500.0, 80.0)
             a_cur = d_mod * np.exp(log_ratio)
             wa = dw * a_cur  # quadrature-weighted spectrum
             kw_wa = k_white @ wa
             res_w = kw_wa - y_white
 
-            # Gradient of `Q_alpha` w.r.t. `a` divided by `dw`: `K_white^T (K_white wa - y_white) + alpha * ln(a/d)`
-            # Projected onto `Range(U_basis)`: `g(u) = B_mat @ (V_k^T @ res_w) + alpha * u_vec` (+ sum-rule term)
             g_u = b_mat @ (v_k.T @ res_w) + al * u_vec
             m_u = (u_basis.T * wa[None, :]) @ u_basis  # `U_basis^T diag(dw * a) U_basis` (SPD `s_b x s_b`)
-            jac_u = bb_t @ m_u + al * np.eye(s_b, dtype=np.float64)
-
-            if enforce_sum_rule:
+            jac_base = bb_t @ m_u
+            if eff_enforce_sum_rule:
                 sr_diff = float(np.sum(wa) - m0)
                 inv_v0 = 1.0 / (w_sum_sigma * w_sum_sigma)
-                c_vec = u_basis.T @ dw  # (s_b,)
-                c_wa = u_basis.T @ wa  # `M(u) @ (U_basis^T @ 1)` when `1 in Range(U_basis)`!
-                g_u = g_u + (inv_v0 * sr_diff) * c_vec
-                jac_u = jac_u + inv_v0 * np.outer(c_vec, c_wa)
+                c_wa = u_basis.T @ wa  # `M(u) @ c_one_u`
+                g_u = g_u + (inv_v0 * sr_diff) * c_one_u
+                jac_base = jac_base + inv_v0 * np.outer(c_one_u, c_wa)
 
             gnorm = float(np.linalg.norm(g_u))
-            if gnorm <= 1.0e-10 * max(1.0, al):
+            gnorm_phi = float(np.linalg.norm(m_u @ g_u))
+            if gnorm <= 1.0e-7 * max(1.0, al) or gnorm_phi <= 1.0e-8 * max(1.0, al):
+                converged_al = True
                 break
 
-            try:
-                du = -np.linalg.solve(jac_u, g_u)
-            except np.linalg.LinAlgError:
-                du = -np.linalg.lstsq(jac_u + 1.0e-8 * np.eye(s_b), g_u, rcond=None)[0]
+            accepted = False
+            for _lm_it in range(20):
+                jac_u = jac_base + (al + mu_lm) * np.eye(s_b, dtype=np.float64)
+                try:
+                    du = -np.linalg.solve(jac_u, g_u)
+                except np.linalg.LinAlgError:
+                    du = -np.linalg.lstsq(jac_u + 1.0e-8 * np.eye(s_b, dtype=np.float64), g_u, rcond=None)[0]
 
-            max_du = float(np.max(np.abs(u_basis @ du)))
-            if max_du > 2.5:
-                du *= 2.5 / max_du
+                max_pos_du = float(np.max(u_basis @ du))
+                if max_pos_du > 3.0:
+                    du *= 3.0 / max_pos_du
 
-            # Armijo backtracking on the true strictly-convex primal objective `Phi_alpha(a)`
-            def _eval_obj(u_cand: np.ndarray) -> float:
-                lr = np.clip(u_basis @ u_cand, -80.0, 80.0)
-                ac = d_mod * np.exp(lr)
-                wac = dw * ac
-                rw = k_white @ wac - y_white
-                c2 = 0.5 * float(np.dot(rw, rw))
-                if enforce_sum_rule:
-                    c2 += 0.5 * (((float(np.sum(wac)) - m0) / w_sum_sigma) ** 2)
-                sj = float(np.sum(wac * lr - dw * (ac - d_mod)))  # = -S_SJ >= 0
-                return c2 + al * sj
-
-            f0 = _eval_obj(u_vec)
-            step_ls = 1.0
-            while step_ls > 1.0e-4:
-                if _eval_obj(u_vec + step_ls * du) <= f0 + 1.0e-12 * abs(f0):
+                f_try = _eval_obj(u_vec + du)
+                if f_try <= f_cur + 1.0e-12 * abs(f_cur):
+                    df = abs(f_cur - f_try)
+                    u_vec = u_vec + du
+                    f_cur = f_try
+                    mu_lm = 0.0 if mu_lm <= 1.0e-4 * max(1.0, al) else 0.1 * mu_lm
+                    accepted = True
+                    if df <= 1.0e-14 * max(1.0, abs(f_cur)) and gnorm_phi <= 1.0e-5 * max(1.0, al):
+                        converged_al = True
                     break
-                step_ls *= 0.5
-            u_vec = u_vec + step_ls * du
-            if step_ls * float(np.linalg.norm(du)) <= 1.0e-11:
+                mu_lm = max(
+                    1.0e-3 * max(1.0, al),
+                    5.0 * mu_lm if mu_lm > 0.0 else 1.0e-2 * max(1.0, float(np.trace(jac_base)) / max(1, s_b)),
+                )
+
+            if converged_al or not accepted:
+                if not converged_al:
+                    converged_al = bool(gnorm_phi <= 1.0e-5 * max(1.0, al))
                 break
 
-        lr_f = np.clip(u_basis @ u_vec, -80.0, 80.0)
+        lr_f = np.clip(u_basis @ u_vec, -500.0, 80.0)
         a_sol = d_mod * np.exp(lr_f)
-        if enforce_sum_rule:
+        if eff_enforce_sum_rule:
             a_sol *= m0 / max(1.0e-30, float(np.sum(dw * a_sol)))
         wa_sol = dw * a_sol
         rw_sol = k_white @ wa_sol - y_white
@@ -924,16 +965,16 @@ def continue_maxent(
         ev_m, ec_m = np.linalg.eigh(m_sol)
         m_half = (ec_m * np.sqrt(np.maximum(1.0e-30, ev_m))[None, :]) @ ec_m.T
         k_eff = bb_t
-        if enforce_sum_rule:
-            c_v = u_basis.T @ dw
-            k_eff = k_eff + (1.0 / (w_sum_sigma * w_sum_sigma)) * np.outer(c_v, c_v)
+        if eff_enforce_sum_rule:
+            k_eff = k_eff + (1.0 / (w_sum_sigma * w_sum_sigma)) * np.outer(c_one_u, c_one_u)
         lam_mat = m_half @ k_eff @ m_half
         lam_ev = np.maximum(0.0, np.linalg.eigvalsh(0.5 * (lam_mat + lam_mat.T)))
 
         n_good = float(np.sum(lam_ev / (al + lam_ev)))
         classic_diff = abs(n_good - (-2.0 * al * s_sj))
         log_det = 0.5 * float(np.sum(np.log(1.0 + lam_ev / al)))
-        log_p = -0.5 * chi2_val + al * s_sj - log_det - math.log(al)
+        # Jeffreys measure `d alpha / alpha = d(ln alpha)` is applied in the Bryan integral over `ln alpha` below.
+        log_p = -0.5 * chi2_val + al * s_sj - log_det
 
         # Pointwise posterior diagonal variance `Var(a_l | alpha) ~ a_l^2 [U_basis (B B^T M + alpha I)^{-1} M?`
         # Using symmetric precision in `delta u`: `Cov(delta a) = diag(a) U M^{-1/2} (Lambda + alpha I)^{-1} alpha?`
@@ -952,6 +993,7 @@ def continue_maxent(
         log_prob_list.append(log_p)
         classic_diff_list.append(classic_diff)
         post_var_list.append((a_sol ** 2) * np.minimum(4.0, var_log_a))
+        conv_list.append(converged_al)
 
     a_stack = np.stack(a_list, axis=0)  # (N_a, N_w)
     chi2_arr = np.asarray(chi2_list, dtype=np.float64)
@@ -991,7 +1033,7 @@ def continue_maxent(
         w_post = np.exp(np.maximum(-700.0, lp_shift - float(np.max(lp_shift))))
         w_post /= max(1.0e-300, float(np.sum(w_post)))
         dens_out = np.sum(w_post[:, None] * a_stack, axis=0)
-        if enforce_sum_rule:
+        if eff_enforce_sum_rule:
             dens_out *= m0 / max(1.0e-30, float(np.sum(dw * dens_out)))
         alpha_sel = float(math.exp(float(np.sum(w_post * np.log(alphas)))))
         chi2_sel = float(np.sum(w_post * chi2_arr))
@@ -1037,8 +1079,13 @@ def continue_maxent(
         "matsubara_max_abs_residual": float(np.max(res_abs)),
         "matsubara_rms_residual": float(math.sqrt(float(np.mean(res_abs ** 2)))),
         "sum_rule_rel_error": abs(m0_meas - m0) / m0,
-        "warnings": [],
+        "warnings": list(maxent_warnings),
     }
+    if crit == "bryan":
+        if any((not c_ok) and (w_p > 0.05) for c_ok, w_p in zip(conv_list, w_post)):
+            audit["warnings"].append("MaxEnt Newton minimizer did not fully converge at dominant posterior alpha values.")
+    elif not conv_list[idx_sel]:
+        audit["warnings"].append(f"MaxEnt Newton minimizer did not fully converge at selected alpha={alpha_sel:.3e}.")
     chi2_dof_sel = chi2_sel / float(max(1, 2 * n_iw))
     if sigma_err is not None and not (chi2_dof_sel <= 3.0):
         audit["warnings"].append(
@@ -1077,7 +1124,7 @@ def continue_pade(
     statistics: str = "fermionic",
     eta_meV: float | None = None,
     norm_m0: float | None = None,
-    n_pade_points: int = 24,
+    n_pade_points: int = 14,
     project_noisy: bool = False,
     sigma_err: Sequence[float] | np.ndarray | None = None,
     decimal_prec: int = 80,
@@ -1130,29 +1177,11 @@ def continue_pade(
         )
         warnings_list.append("Applied causal-cone denoising prior to Thiele Padé interpolation.")
 
-    # For bosonic even/general functions `X(i*Omega_m)`, include conjugate points `-i*Omega_m` (`Omega_m > 0`)
-    # so the rational approximant explicitly respects `X(-z^*) = X(z)^*` on the imaginary axis!
+    # Use strictly upper-half-plane Matsubara nodes (+i*w_n / +i*Omega_m) so the rational approximant
+    # can represent continuous branch cuts on the real axis without forcing Im R(w) == 0!
     n_pos = min(int(wn_full.size), max(4, int(n_pade_points)))
-    if stat == "fermionic":
-        # Interleave `+i*w_n` and `-i*w_n` (`G(-i*w_n) = conj(G(i*w_n))`) for symmetric two-sided Padé!
-        n_half = max(2, n_pos // 2)
-        z_pts_f: List[complex] = []
-        u_pts_f: List[complex] = []
-        for j in range(min(n_half, int(wn_full.size))):
-            z_pts_f.append(1j * float(wn_full[j]))
-            u_pts_f.append(complex(gv_work[j]))
-            z_pts_f.append(-1j * float(wn_full[j]))
-            u_pts_f.append(complex(np.conj(gv_work[j])))
-    else:
-        z_pts_f = []
-        u_pts_f = []
-        for j in range(min(n_pos, int(wn_full.size))):
-            om = float(wn_full[j])
-            z_pts_f.append(1j * om)
-            u_pts_f.append(complex(gv_work[j]))
-            if om > 1.0e-14 and len(z_pts_f) < 2 * n_pos:
-                z_pts_f.append(-1j * om)
-                u_pts_f.append(complex(np.conj(gv_work[j])))
+    z_pts_f: List[complex] = [1j * float(wn_full[j]) for j in range(n_pos)]
+    u_pts_f: List[complex] = [complex(gv_work[j]) for j in range(n_pos)]
 
     if eta_meV is None:
         dw_med = float(np.median(np.diff(w_real)))
@@ -1392,7 +1421,12 @@ def compare_analytic_continuation_methods(
             norm_m0=norm_m0,
         )
 
-    specs = np.stack([results[m].spectral_density for m in m_list], axis=0)
+    def _cmp_spectrum(m_name: str, res: AnalyticContinuationResult) -> np.ndarray:
+        if m_name == "maxent" and stat == "fermionic" and eta_meV is not None and float(eta_meV) > 0.0:
+            return np.maximum(0.0, -np.imag(res.retarded_function) / math.pi)
+        return res.spectral_density
+
+    specs = np.stack([_cmp_spectrum(m, results[m]) for m in m_list], axis=0)
     mean_s = np.mean(specs, axis=0)
     spread_s = np.max(specs, axis=0) - np.min(specs, axis=0)
     max_l1 = 0.0
@@ -1434,7 +1468,8 @@ def benchmark_analytic_continuation_on_impurity(
     The quantitative measure is the relative L1 error, compared with the L1 distance between the exact
     spectrum and exact spectra of slightly wrong models (`control_l1_rel_distances`, `U +- 20%`,
     `eps_f + 0.3 meV`): `l1_error_over_min_control < 1` means the continuation resolves such a change.
-    (At the defaults, noise-free MaxEnt does not: its L1 error exceeds that of a 20% error in U.)
+    To compare on equal footing with `a_exact`, `nevanlinna`, and `pade`, the deconvolved `maxent`
+    density is broadened with the same Lorentzian width `eta_broadening_meV` (`-Im G^R(w + i*eta) / pi`).
     """
     w_grid = np.linspace(-abs(float(w_max_meV)), +abs(float(w_max_meV)), int(num_omega), dtype=np.float64)
     dw = _trapezoid_weights(w_grid)
@@ -1469,9 +1504,14 @@ def benchmark_analytic_continuation_on_impurity(
     l1_errors: Dict[str, float] = {}
     corr_scores: Dict[str, float] = {}
     for m_name, res in comp.results.items():
-        l1_errors[m_name] = float(np.sum(dw * np.abs(res.spectral_density - a_exact)))
-        num_c = float(np.dot(res.spectral_density, a_exact))
-        den_c = max(1.0e-30, float(np.linalg.norm(res.spectral_density) * np.linalg.norm(a_exact)))
+        spec_cmp = (
+            np.maximum(0.0, -np.imag(res.retarded_function) / math.pi)
+            if (m_name == "maxent" and float(eta_broadening_meV) > 0.0)
+            else res.spectral_density
+        )
+        l1_errors[m_name] = float(np.sum(dw * np.abs(spec_cmp - a_exact)))
+        num_c = float(np.dot(spec_cmp, a_exact))
+        den_c = max(1.0e-30, float(np.linalg.norm(spec_cmp) * np.linalg.norm(a_exact)))
         corr_scores[m_name] = num_c / den_c
 
     # Negative controls: how far the EXACT spectrum moves under a modest change of the model (U +- 20%,
@@ -1564,12 +1604,13 @@ def _wannier_velocity_on_kpoints(
     k_frac: np.ndarray,
     *,
     lattice_vectors_A: Sequence[Sequence[float]] | np.ndarray | None = None,
+    orbital_frac_coords: Sequence[Sequence[float]] | np.ndarray | None = None,
 ) -> Tuple[np.ndarray, str, float]:
     """
     Evaluates Bloch band velocity matrices `v_alpha(k) = (1/hbar) d H_0(k) / d k_alpha` from
     `WannierTightBinding`:
       - When real-space Bravais vectors `lattice_vectors_A` (`3 x 3` in Angstrom) are present on `wtb`,
-        `d H_0 / d k_cart,a = i * sum_R R_cart,a * exp(2*pi*i k_frac . R) H(R) / ndegen(R)` in `meV * A`,
+        `d H_0 / d k_cart,a = i * sum_R (R + tau_b - tau_a)_cart,a * exp(2*pi*i k_frac . R) H(R) / ndegen(R)` in `meV * A`,
         and the cell volume `V_cell` (`A^3`) converts Kubo conductivity directly to SI `S / cm`!
       - Otherwise uses crystal derivatives `d H_0 / d (2*pi*k_frac,a)` in dimensionless lattice units
         (`e^2 / h` per layer).
@@ -1579,6 +1620,20 @@ def _wannier_velocity_on_kpoints(
     m = int(wtb.num_wann)
     r_int = np.asarray(wtb.r_vectors, dtype=np.float64)  # (N_R, 3)
     h_r = np.asarray(wtb.h_r_meV, dtype=np.complex128) / np.asarray(wtb.ndegen, dtype=np.float64)[:, None, None]
+
+    tau_raw = orbital_frac_coords if orbital_frac_coords is not None else getattr(wtb, "orbital_frac_coords", None)
+    tau_arr: np.ndarray | None = None
+    if tau_raw is not None:
+        tau_arr = np.asarray(tau_raw, dtype=np.float64).reshape(m, 3)
+    elif m > 1 and len(set(int(s) for s in wtb.orbital_site_indices)) > 1:
+        import warnings as _warnings
+
+        _warnings.warn(
+            "Multi-site WannierTightBinding lacks orbital_frac_coords; optical velocity omits intra-cell "
+            "Peierls dipole displacements (tau_b - tau_a).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     kf3 = np.zeros((n_k, 3), dtype=np.float64)
     kf3[:, : min(3, d_dim)] = kf[:, : min(3, d_dim)]
@@ -1592,17 +1647,30 @@ def _wannier_velocity_on_kpoints(
         vol_A3 = abs(float(np.linalg.det(lat_mat)))
         if vol_A3 > 1.0e-8:
             r_cart_A = r_int @ lat_mat  # (N_R, 3) in Angstrom
+            dtau_cart = (
+                ((tau_arr[None, :, :] - tau_arr[:, None, :]) @ lat_mat)
+                if tau_arr is not None
+                else None
+            )
             v_out = np.zeros((min(3, d_dim), n_k, m, m), dtype=np.complex128)
             for ax in range(min(3, d_dim)):
-                w_ph = phases * (1j * r_cart_A[None, :, ax])
-                va = np.einsum("kr,rab->kab", w_ph, h_r)
+                if dtau_cart is None:
+                    w_ph = phases * (1j * r_cart_A[None, :, ax])
+                    va = np.einsum("kr,rab->kab", w_ph, h_r)
+                else:
+                    disp_ax = r_cart_A[:, None, None, ax] + dtau_cart[None, :, :, ax]
+                    va = 1j * np.einsum("kr,rab->kab", phases, disp_ax * h_r)
                 v_out[ax] = 0.5 * (va + np.conj(np.swapaxes(va, -1, -2)))
             return v_out, "S/cm", vol_A3
 
     v_cryst = np.zeros((min(3, d_dim), n_k, m, m), dtype=np.complex128)
     for ax in range(min(3, d_dim)):
-        w_ph = phases * (1j * r_int[None, :, ax])
-        va = np.einsum("kr,rab->kab", w_ph, h_r)
+        if tau_arr is None:
+            w_ph = phases * (1j * r_int[None, :, ax])
+            va = np.einsum("kr,rab->kab", w_ph, h_r)
+        else:
+            disp_ax = r_int[:, None, None, ax] + (tau_arr[None, :, ax] - tau_arr[:, None, ax])[None, :, :]
+            va = 1j * np.einsum("kr,rab->kab", phases, disp_ax * h_r)
         v_cryst[ax] = 0.5 * (va + np.conj(np.swapaxes(va, -1, -2)))
     return v_cryst, "e^2_over_hbar_lattice", 1.0
 
@@ -1620,6 +1688,7 @@ def flex_real_frequency_arpes(
     optical_omegas_meV: Sequence[float] | np.ndarray | None = None,
     wtb: WannierTightBinding | None = None,
     lattice_vectors_A: Sequence[Sequence[float]] | np.ndarray | None = None,
+    orbital_frac_coords: Sequence[Sequence[float]] | np.ndarray | None = None,
 ) -> FlexRealFrequencyResult:
     """
     Continues a converged `FlexResult` from Matsubara frequencies to real-frequency ARPES spectral
@@ -1649,8 +1718,9 @@ def flex_real_frequency_arpes(
 
     if omegas_meV is None:
         ev_all = np.linalg.eigvalsh(st.h_k) - float(flex_result.mu)
-        w_lo = float(np.min(ev_all)) - 4.0 * max(eta, float(st.kT)) - 50.0
-        w_hi = float(np.max(ev_all)) + 4.0 * max(eta, float(st.kT)) + 50.0
+        kt_val = max(1.0e-6, float(getattr(st, "kT", getattr(st.grid, "kT", float(wn_pos[0]) / math.pi))))
+        w_lo = float(np.min(ev_all)) - 4.0 * max(eta, kt_val) - 50.0
+        w_hi = float(np.max(ev_all)) + 4.0 * max(eta, kt_val) + 50.0
         w_real = np.linspace(w_lo, w_hi, 201, dtype=np.float64)
     else:
         w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -1722,10 +1792,10 @@ def flex_real_frequency_arpes(
                     p_xm = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj - s_ij - s_ji), w_real, method=method, eta_meV=eta)
                     p_yp = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj - 1j * s_ij + 1j * s_ji), w_real, method=method, eta_meV=eta)
                     p_ym = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj + 1j * s_ij - 1j * s_ji), w_real, method=method, eta_meV=eta)
-                    re_part = 0.5 * (p_xp - p_xm)  # = (Sigma^R_{ij} + Sigma^R_{ji}) / 2
-                    im_part = 0.5 * (p_ym - p_yp)  # = (Sigma^R_{ij} - Sigma^R_{ji}) / (2i)
-                    sig_band_ret[:, b_i, b_j] = re_part + 1j * im_part
-                    sig_band_ret[:, b_j, b_i] = re_part - 1j * im_part
+                    half_sym = 0.5 * (p_xp - p_xm)  # = (Sigma^R_{ij} + Sigma^R_{ji}) / 2
+                    half_anti = -0.5j * (p_ym - p_yp)  # = (Sigma^R_{ij} - Sigma^R_{ji}) / 2
+                    sig_band_ret[:, b_i, b_j] = half_sym + half_anti
+                    sig_band_ret[:, b_j, b_i] = half_sym - half_anti
 
             # Enforce causal anti-Hermitian part `(Sigma^R - Sigma^{R,dag}) / (2i) <= 0` at every `omega`
             ah = (-1.0 / (2.0j)) * (sig_band_ret - np.conj(np.swapaxes(sig_band_ret, -1, -2)))  # should be >= 0!
@@ -1774,7 +1844,9 @@ def flex_real_frequency_arpes(
     if compute_optical_conductivity:
         if wtb is None:
             raise ValueError("wtb (WannierTightBinding) must be supplied when compute_optical_conductivity=True.")
-        v_mats, opt_unit, vol_A3 = _wannier_velocity_on_kpoints(wtb, k_frac, lattice_vectors_A=lattice_vectors_A)
+        v_mats, opt_unit, vol_A3 = _wannier_velocity_on_kpoints(
+            wtb, k_frac, lattice_vectors_A=lattice_vectors_A, orbital_frac_coords=orbital_frac_coords
+        )
         d_opt = int(v_mats.shape[0])
 
         if optical_omegas_meV is None:
@@ -1968,10 +2040,15 @@ def dmft_real_frequency_spectrum(
     if str(dmft_result.lattice).strip().lower() == "bethe":
         g_dyson = _bethe_hilbert_transform(zeta, d_bw)
     else:
-        eps_grid = _build_square_2d_dispersion_grid(
-            float(dmft_result.t_meV), float(dmft_result.t_prime_meV), nk_quarter=64
-        )
-        g_dyson = np.mean(1.0 / (zeta[:, None] - eps_grid[None, :]), axis=1)
+        t_v = float(dmft_result.t_meV)
+        tp_v = float(dmft_result.t_prime_meV)
+        ky = (np.arange(4096, dtype=np.float64) + 0.5) * (math.pi / 4096.0)
+        cy = np.cos(ky)
+        a_m = zeta[:, None] + (2.0 * t_v) * cy[None, :]
+        b_m = (2.0 * t_v + 4.0 * tp_v * cy)[None, :]
+        rt = np.sqrt(a_m - b_m) * np.sqrt(a_m + b_m)
+        rt = np.where((np.imag(rt) * np.imag(a_m)) < 0.0, -rt, rt)
+        g_dyson = np.mean(1.0 / rt, axis=1)
 
     a_dyson_raw = (-1.0 / math.pi) * np.imag(g_dyson)
     a_dyson = np.maximum(0.0, a_dyson_raw)
@@ -2097,6 +2174,7 @@ def continue_dynamic_susceptibility(
     c2_meas = np.zeros(n_q, dtype=np.float64)
     i_zero = int(np.argmin(np.abs(w_real)))
 
+    all_input_causal = True
     for iq, (i1, i2) in enumerate(q_list):
         xq_m = x_arr[:, i1, i2]  # (N_W, P, P)
         if mode == "leading_eigenmode":
@@ -2115,6 +2193,23 @@ def continue_dynamic_susceptibility(
 
         chi0_val = float(np.real(scalar_iw[0]))
         st_tgt[iq] = chi0_val
+        # Audit bosonic Matsubara causality: Re chi(i*Omega_m) >= 0 and non-increasing with Omega_m >= 0
+        ord_wm = np.argsort(wm)
+        re_ord = np.real(scalar_iw[ord_wm])
+        scale_c = max(1.0, float(np.max(np.abs(re_ord))))
+        if (
+            float(np.min(re_ord)) < -1.0e-8 * scale_c
+            or (re_ord.size >= 2 and float(np.max(np.diff(re_ord))) > 1.0e-6 * scale_c)
+        ):
+            all_input_causal = False
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"Bosonic Matsubara susceptibility at q_index=({i1},{i2}) violates causal monotonicity/positivity "
+                "(Re chi(i*Omega_m) must be non-negative and non-increasing with Omega_m).",
+                UserWarning,
+                stacklevel=2,
+            )
         if chi0_val <= 1.0e-12:
             continue
 
@@ -2160,7 +2255,7 @@ def continue_dynamic_susceptibility(
     audit: Dict[str, Any] = {
         "num_q_points": n_q,
         "max_static_sum_rule_rel_error": max_sr_err,
-        "all_dissipative_causal": bool(np.min(b_rel_out) >= -1.0e-14),
+        "all_dissipative_causal": bool(all_input_causal and np.min(b_rel_out) >= -1.0e-14),
     }
     if c2_tgt is not None:
         nz = c2_tgt > 1.0e-8

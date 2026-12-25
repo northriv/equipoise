@@ -340,6 +340,44 @@ def _pack_ed_grid(
     return out
 
 
+def _compute_klein_duality_checks_4x2(
+    j_vals: Sequence[float] | np.ndarray,
+    k_vals: Sequence[float] | np.ndarray,
+    nh: int,
+    energy_per_spin_16: Sequence[float] | np.ndarray,
+) -> list[dict]:
+    """Verify exact 4-sublattice Klein duality (J, K) <-> (-J, K + 2J) across all dual pairs on the h = 0 plane."""
+    j_map = {round(float(v), 4): i for i, v in enumerate(j_vals)}
+    k_map = {round(float(v), 4): i for i, v in enumerate(k_vals)}
+    nk = len(k_vals)
+    klein_checks: list[dict] = []
+    for j0_raw in j_vals:
+        j0 = round(float(j0_raw), 4)
+        if j0 >= -1.0e-9:
+            continue
+        jt = round(-j0, 4)
+        if jt not in j_map:
+            continue
+        for k0_raw in k_vals:
+            k0 = round(float(k0_raw), 4)
+            kt = round(k0 + 2.0 * j0, 4)
+            if kt not in k_map:
+                continue
+            i1 = (j_map[j0] * nk + k_map[k0]) * nh + 0
+            i2 = (j_map[jt] * nk + k_map[kt]) * nh + 0
+            e1 = float(energy_per_spin_16[i1])
+            e2 = float(energy_per_spin_16[i2])
+            klein_checks.append(
+                {
+                    "pair": f"({j0:+.2f},{k0:+.2f})<->({jt:+.2f},{kt:+.2f})",
+                    "e1": round(e1, 8),
+                    "e2": round(e2, 8),
+                    "abs_diff": abs(e1 - e2),
+                }
+            )
+    return klein_checks
+
+
 def run_suite(quick: bool = False, ckpt_path: pathlib.Path | None = None) -> dict:
     if not HAS_CPP:
         raise RuntimeError("Requires compiled `equipoise_cpp` C++20 module (`python3 cpp/setup.py build_ext --inplace`).")
@@ -413,30 +451,11 @@ def run_suite(quick: bool = False, ckpt_path: pathlib.Path | None = None) -> dic
     grid_16 = _pack_ed_grid(j_vals, k_vals, h_vals, raw_16, p_spins=16, odd_cylinder_clean=False, include_gap=True)
 
     # Verify exact 4-sublattice Klein duality pairs present on the h = 0 grid
-    klein_checks = []
-    j_map = {round(float(v), 4): i for i, v in enumerate(j_vals)}
-    k_map = {round(float(v), 4): i for i, v in enumerate(k_vals)}
-    nk, nh = len(k_vals), len(h_vals)
-    for j0, k0, lbl in [(-0.5, 0.0, "FM(-0.5,0) <-> Stripy(+0.5,-1)"), (0.5, 0.0, "Neel(+0.5,0) <-> Zigzag(-0.5,+1)")]:
-        jt, kt = round(-j0, 4), round(k0 + 2.0 * j0, 4)
-        if round(j0, 4) in j_map and round(k0, 4) in k_map and jt in j_map and kt in k_map:
-            i1 = (j_map[round(j0, 4)] * nk + k_map[round(k0, 4)]) * nh + 0
-            i2 = (j_map[jt] * nk + k_map[kt]) * nh + 0
-            e1 = float(raw_16["energy_per_spin"][i1])
-            e2 = float(raw_16["energy_per_spin"][i2])
-            klein_checks.append({"pair": lbl, "e1": round(e1, 8), "e2": round(e2, 8), "abs_diff": abs(e1 - e2)})
-    for j0 in (-0.30, 0.30):
-        jt, kt = round(-j0, 4), round(2.0 * j0, 4)
-        if round(j0, 4) in j_map and 0.0 in k_map and jt in j_map and kt in k_map:
-            i1 = (j_map[round(j0, 4)] * nk + k_map[0.0]) * nh + 0
-            i2 = (j_map[jt] * nk + k_map[kt]) * nh + 0
-            e1 = float(raw_16["energy_per_spin"][i1])
-            e2 = float(raw_16["energy_per_spin"][i2])
-            klein_checks.append(
-                {"pair": f"({j0:+.2f},0)<->({jt:+.2f},{kt:+.2f})", "e1": round(e1, 8), "e2": round(e2, 8), "abs_diff": abs(e1 - e2)}
-            )
+    klein_checks = _compute_klein_duality_checks_4x2(
+        j_vals, k_vals, len(h_vals), raw_16["energy_per_spin"]
+    )
     print(
-        f"  [Stage 2] 4x2 (P=16, 2^16 torus + gap) {ntot} 3D voxels completed in {grid_16['wall_time_s']:.1f}s | klein={klein_checks}",
+        f"  [Stage 2] 4x2 (P=16, 2^16 torus + gap) {ntot} 3D voxels completed in {grid_16['wall_time_s']:.1f}s | klein={len(klein_checks)} pairs",
         flush=True,
     )
 
@@ -987,6 +1006,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Fast smoke test writing to /tmp")
     parser.add_argument("--plot-only", action="store_true", help="Re-render PNG from saved JSON")
+    parser.add_argument("--refresh-klein", action="store_true", help="Recompute Klein duality checks from saved 4x2 torus grid and re-render PNG")
     args = parser.parse_args()
 
     if args.quick:
@@ -997,7 +1017,20 @@ def main() -> None:
         json_path = ROOT / "docs" / "kitaev_jkh_3d_phase_diagram_results.json"
         png_path = ROOT / "docs" / "kitaev_jkh_3d_phase_diagram.png"
 
-    if args.plot_only and json_path.exists():
+    if args.refresh_klein and json_path.exists():
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        g16 = data["grid_16_4x2"]
+        data["klein_duality_checks_4x2"] = _compute_klein_duality_checks_4x2(
+            g16["J_values"], g16["K_values"], len(g16["h_values"]), g16["energy_per_spin"]
+        )
+        data["software_provenance"] = __import__("equipoise").software_provenance()
+        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        print(
+            f"Refreshed {len(data['klein_duality_checks_4x2'])} Klein duality pairs in {json_path} "
+            f"(max |dE|={max(c['abs_diff'] for c in data['klein_duality_checks_4x2']):.2e})",
+            flush=True,
+        )
+    elif args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
     else:
         ckpt = None if args.quick else json_path

@@ -1013,9 +1013,12 @@ inline BathFitResultCpp fit_star_bath_multistart_cpp(
     };
 
     const double bound = std::max(6.0 * d_scale + 10.0, 6.0 * std::max(d_scale, std::sqrt(m2_est) + 1.0));
+    if (!wn.allFinite() || !dt.allFinite() || !std::isfinite(d_scale) || !std::isfinite(weight_power)) {
+        throw std::invalid_argument("fit_star_bath_multistart_cpp: non-finite input encountered.");
+    }
     double best_cost = std::numeric_limits<double>::infinity();
     double max_cost = 0.0;
-    Eigen::VectorXd best_th;
+    Eigen::VectorXd best_th = seeds.front();
 
     Eigen::VectorXd r_vec, r_cand;
     Eigen::MatrixXd j_mat, j_cand;
@@ -1133,6 +1136,7 @@ struct FermionSectorGreensResultCpp {
     Eigen::VectorXd rung_n_antibonding;             // [n_T]
     Eigen::VectorXd rung_pair_weight_eq;            // [n_T]
     Eigen::VectorXd rung_chi_pair_kubo_per_meV;     // [n_T]
+    Eigen::VectorXd rung_chi_spin_per_site_emu_per_mol; // [n_T] cluster-only rung spin Kubo chi per site
 
     double pole_sum_rule_max_abs_error = 0.0;
     double quadrature_sum_rule_max_abs_error = 0.0;
@@ -1511,7 +1515,7 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
         });
 
         // Optional local orbital-0 Kubo spin susceptibility `chi_{f,loc}^{Kubo}(T)` (`M_{0,z} = n_{0,up} - n_{0,dn}`)
-        out.chi_orb0_local_kubo_emu_per_mol = Eigen::VectorXd::Zero(n_t);
+        out.chi_orb0_local_kubo_emu_per_mol = Eigen::VectorXd::Constant(n_t, std::numeric_limits<double>::quiet_NaN());
         if (compute_orb0_kubo_chi) {
             std::vector<Eigen::MatrixXd> m0z_eig(static_cast<std::size_t>(n_sec));
             parallel_for_std_threads(n_sec, [&](int q) {
@@ -1569,6 +1573,9 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
             out.rung_n_antibonding = Eigen::VectorXd::Zero(n_t);
             out.rung_pair_weight_eq = Eigen::VectorXd::Zero(n_t);
             out.rung_chi_pair_kubo_per_meV = Eigen::VectorXd::Zero(n_t);
+            out.rung_chi_spin_per_site_emu_per_mol = Eigen::VectorXd::Zero(n_t);
+            Eigen::VectorXd rung_mz_mean = Eigen::VectorXd::Zero(n_t);
+            Eigen::VectorXd rung_mz_kubo_raw = Eigen::VectorXd::Zero(n_t);
 
             std::vector<IntraSpinTransfer> xfer_01_up(static_cast<std::size_t>(n_orb + 1));
             std::vector<IntraSpinTransfer> xfer_10_dn(static_cast<std::size_t>(n_orb + 1));
@@ -1596,79 +1603,114 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
                     p_by_t.col(ti) = (-betas(ti) * de.array() - log_z_rel(ti)).exp().matrix();
                     max_p = std::max(max_p, p_by_t(0, ti));
                 }
-                if (max_p <= 1.0e-20) continue;
 
-                const Eigen::MatrixXd prob_basis = ev.cwiseAbs2() * p_by_t;
-                Eigen::VectorXd n01_sum = Eigen::VectorXd::Zero(n_t);
-                for (int iu = 0; iu < du; ++iu) {
-                    const uint32_t mu = tu.masks[static_cast<std::size_t>(iu)];
-                    const int n0u = static_cast<int>(mu & 1U);
-                    const int n1u = static_cast<int>((mu >> 1U) & 1U);
-                    for (int id = 0; id < dd; ++id) {
-                        const uint32_t md = td.masks[static_cast<std::size_t>(id)];
-                        const int n0d = static_cast<int>(md & 1U);
-                        const int n1d = static_cast<int>((md >> 1U) & 1U);
-                        const double sz01 = 0.25 * static_cast<double>((n0u - n0d) * (n1u - n1d));
-                        const double ntot = static_cast<double>(n0u + n0d + n1u + n1d);
-                        const int row = iu * dd + id;
-                        for (int ti = 0; ti < n_t; ++ti) {
-                            out.rung_s0_dot_s1(ti) += sz01 * prob_basis(row, ti);
-                            n01_sum(ti) += ntot * prob_basis(row, ti);
+                // Check destination sector weight for pair annihilation (n_up, n_dn) -> (n_up - 1, n_dn - 1)
+                double max_p_dst = 0.0;
+                if (n_up >= 1 && n_dn >= 1) {
+                    const int dq_pair_chk = cluster.sector_index(n_up - 1, n_dn - 1);
+                    const double de_dst0 = evals_sec[static_cast<std::size_t>(dq_pair_chk)](0) - e_min;
+                    for (int ti = 0; ti < n_t; ++ti) {
+                        max_p_dst = std::max(max_p_dst, std::exp(-betas(ti) * de_dst0 - log_z_rel(ti)));
+                    }
+                }
+                if (max_p <= 1.0e-20 && max_p_dst <= 1.0e-20) continue;
+
+                if (max_p > 1.0e-20) {
+                    const Eigen::MatrixXd prob_basis = ev.cwiseAbs2() * p_by_t;
+                    Eigen::VectorXd n01_sum = Eigen::VectorXd::Zero(n_t);
+                    Eigen::VectorXd m_rung_diag(dim_q);
+                    for (int iu = 0; iu < du; ++iu) {
+                        const uint32_t mu = tu.masks[static_cast<std::size_t>(iu)];
+                        const int n0u = static_cast<int>(mu & 1U);
+                        const int n1u = static_cast<int>((mu >> 1U) & 1U);
+                        for (int id = 0; id < dd; ++id) {
+                            const uint32_t md = td.masks[static_cast<std::size_t>(id)];
+                            const int n0d = static_cast<int>(md & 1U);
+                            const int n1d = static_cast<int>((md >> 1U) & 1U);
+                            const double sz01 = 0.25 * static_cast<double>((n0u - n0d) * (n1u - n1d));
+                            const double ntot = static_cast<double>(n0u + n0d + n1u + n1d);
+                            const double mr = static_cast<double>((n0u - n0d) + (n1u - n1d));
+                            const int row = iu * dd + id;
+                            m_rung_diag(row) = mr;
+                            for (int ti = 0; ti < n_t; ++ti) {
+                                out.rung_s0_dot_s1(ti) += sz01 * prob_basis(row, ti);
+                                n01_sum(ti) += ntot * prob_basis(row, ti);
+                                rung_mz_mean(ti) += mr * prob_basis(row, ti);
+                            }
                         }
                     }
-                }
 
-                // Spin-flip 0.5 * (S_0^+ S_1^- + h.c.) and hopping sum_s (c_{0,s}^dag c_{1,s} + h.c.)
-                const auto& xu01 = xfer_01_up[static_cast<std::size_t>(n_up)];
-                const auto& xd10 = xfer_10_dn[static_cast<std::size_t>(n_dn)];
-                const auto& xd01 = xfer_01_dn[static_cast<std::size_t>(n_dn)];
-
-                Eigen::VectorXd diag_xy = Eigen::VectorXd::Zero(dim_q);
-                for (std::size_t ku = 0; ku < xu01.src_indices.size(); ++ku) {
-                    const int su = xu01.src_indices[ku];
-                    const int ru = xu01.dst_indices[ku];
-                    const double vu = -xu01.signs[ku];  // 2 * (-0.5) = -1 for (elem + elem^T)
-                    for (std::size_t kd = 0; kd < xd10.src_indices.size(); ++kd) {
-                        const int sd = xd10.src_indices[kd];
-                        const int rd = xd10.dst_indices[kd];
-                        diag_xy.noalias() += (vu * xd10.signs[kd]) *
-                            (ev.row(ru * dd + rd).cwiseProduct(ev.row(su * dd + sd))).transpose();
+                    // Cluster-only rung spin Kubo susceptibility for M_rung_z = 2 * (S_{0z} + S_{1z})
+                    const Eigen::MatrixXd m_ev = ev.transpose() * (m_rung_diag.asDiagonal() * ev);
+                    for (int ti = 0; ti < n_t; ++ti) {
+                        const double beta = betas(ti);
+                        double acc_spin = 0.0;
+                        for (int m = 0; m < dim_q; ++m) {
+                            for (int n = 0; n < dim_q; ++n) {
+                                const double mod2 = m_ev(n, m) * m_ev(n, m);
+                                if (mod2 <= 1.0e-24) continue;
+                                const double emin_p = std::min(de(n), de(m));
+                                const double ad = std::abs(de(n) - de(m));
+                                acc_spin += mod2 * std::exp(-beta * emin_p - log_z_rel(ti)) * beta * expm1c_neg(-beta * ad);
+                            }
+                        }
+                        rung_mz_kubo_raw(ti) += acc_spin;
                     }
-                }
 
-                Eigen::VectorXd diag_hop = Eigen::VectorXd::Zero(dim_q);
-                for (std::size_t ku = 0; ku < xu01.src_indices.size(); ++ku) {
-                    const int su = xu01.src_indices[ku];
-                    const int ru = xu01.dst_indices[ku];
-                    const double sgn = 2.0 * xu01.signs[ku];
-                    for (int id = 0; id < dd; ++id) {
-                        diag_hop.noalias() += sgn * (ev.row(ru * dd + id).cwiseProduct(ev.row(su * dd + id))).transpose();
-                    }
-                }
-                for (int iu = 0; iu < du; ++iu) {
-                    const int base = iu * dd;
-                    for (std::size_t kd = 0; kd < xd01.src_indices.size(); ++kd) {
-                        const int sd = xd01.src_indices[kd];
-                        const int rd = xd01.dst_indices[kd];
-                        const double sgn = 2.0 * xd01.signs[kd];
-                        diag_hop.noalias() += sgn * (ev.row(base + rd).cwiseProduct(ev.row(base + sd))).transpose();
-                    }
-                }
+                    // Spin-flip 0.5 * (S_0^+ S_1^- + h.c.) and hopping sum_s (c_{0,s}^dag c_{1,s} + h.c.)
+                    const auto& xu01 = xfer_01_up[static_cast<std::size_t>(n_up)];
+                    const auto& xd10 = xfer_10_dn[static_cast<std::size_t>(n_dn)];
+                    const auto& xd01 = xfer_01_dn[static_cast<std::size_t>(n_dn)];
 
-                for (int ti = 0; ti < n_t; ++ti) {
-                    out.rung_s0_dot_s1(ti) += p_by_t.col(ti).dot(diag_xy);
-                    const double h01 = p_by_t.col(ti).dot(diag_hop);
-                    out.rung_n_bonding(ti) += 0.5 * (n01_sum(ti) + h01);
-                    out.rung_n_antibonding(ti) += 0.5 * (n01_sum(ti) - h01);
+                    Eigen::VectorXd diag_xy = Eigen::VectorXd::Zero(dim_q);
+                    for (std::size_t ku = 0; ku < xu01.src_indices.size(); ++ku) {
+                        const int su = xu01.src_indices[ku];
+                        const int ru = xu01.dst_indices[ku];
+                        const double vu = -xu01.signs[ku];
+                        for (std::size_t kd = 0; kd < xd10.src_indices.size(); ++kd) {
+                            const int sd = xd10.src_indices[kd];
+                            const int rd = xd10.dst_indices[kd];
+                            diag_xy.noalias() += (vu * xd10.signs[kd]) *
+                                (ev.row(ru * dd + rd).cwiseProduct(ev.row(su * dd + sd))).transpose();
+                        }
+                    }
+
+                    Eigen::VectorXd diag_hop = Eigen::VectorXd::Zero(dim_q);
+                    for (std::size_t ku = 0; ku < xu01.src_indices.size(); ++ku) {
+                        const int su = xu01.src_indices[ku];
+                        const int ru = xu01.dst_indices[ku];
+                        const double sgn = 2.0 * xu01.signs[ku];
+                        for (int id = 0; id < dd; ++id) {
+                            diag_hop.noalias() += sgn * (ev.row(ru * dd + id).cwiseProduct(ev.row(su * dd + id))).transpose();
+                        }
+                    }
+                    for (int iu = 0; iu < du; ++iu) {
+                        const int base = iu * dd;
+                        for (std::size_t kd = 0; kd < xd01.src_indices.size(); ++kd) {
+                            const int sd = xd01.src_indices[kd];
+                            const int rd = xd01.dst_indices[kd];
+                            const double sgn = 2.0 * xd01.signs[kd];
+                            diag_hop.noalias() += sgn * (ev.row(base + rd).cwiseProduct(ev.row(base + sd))).transpose();
+                        }
+                    }
+
+                    for (int ti = 0; ti < n_t; ++ti) {
+                        out.rung_s0_dot_s1(ti) += p_by_t.col(ti).dot(diag_xy);
+                        const double h01 = p_by_t.col(ti).dot(diag_hop);
+                        out.rung_n_bonding(ti) += 0.5 * (n01_sum(ti) + h01);
+                        out.rung_n_antibonding(ti) += 0.5 * (n01_sum(ti) - h01);
+                    }
                 }
 
                 // Pair annihilation Delta_perp: (n_up, n_dn) -> (n_up - 1, n_dn - 1)
                 if (n_up >= 1 && n_dn >= 1) {
                     const int dq_pair = cluster.sector_index(n_up - 1, n_dn - 1);
                     Eigen::MatrixXd dp_ev = cluster.apply_bilayer_rung_pair_annihilation(n_up, n_dn, ev);
-                    const Eigen::VectorXd col_norm2 = dp_ev.colwise().squaredNorm().transpose();
-                    for (int ti = 0; ti < n_t; ++ti) {
-                        out.rung_pair_weight_eq(ti) += p_by_t.col(ti).dot(col_norm2);
+                    if (max_p > 1.0e-20) {
+                        const Eigen::VectorXd col_norm2 = dp_ev.colwise().squaredNorm().transpose();
+                        for (int ti = 0; ti < n_t; ++ti) {
+                            out.rung_pair_weight_eq(ti) += p_by_t.col(ti).dot(col_norm2);
+                        }
                     }
                     const Eigen::MatrixXd be_pair = evecs_sec[static_cast<std::size_t>(dq_pair)].transpose() * dp_ev;
                     const Eigen::VectorXd de_dst = evals_sec[static_cast<std::size_t>(dq_pair)].array() - e_min;
@@ -1687,6 +1729,10 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
                         out.rung_chi_pair_kubo_per_meV(ti) += acc_kubo;
                     }
                 }
+            }
+            for (int ti = 0; ti < n_t; ++ti) {
+                const double chi_conn = std::max(0.0, rung_mz_kubo_raw(ti) - betas(ti) * rung_mz_mean(ti) * rung_mz_mean(ti));
+                out.rung_chi_spin_per_site_emu_per_mol(ti) = 0.5 * kChiIonMeVToEmuPerMol * chi_conn;
             }
         }
 
@@ -2198,7 +2244,7 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
     out.entropy_J_per_mol_K.resize(n_t);
     out.specific_heat_J_per_mol_K.resize(n_t);
     out.chi_tot_zz_emu_per_mol.resize(n_t);
-    out.chi_orb0_local_kubo_emu_per_mol = Eigen::VectorXd::Zero(n_t);
+    out.chi_orb0_local_kubo_emu_per_mol = Eigen::VectorXd::Constant(n_t, std::numeric_limits<double>::quiet_NaN());
 
     for (int ti = 0; ti < n_t; ++ti) {
         const double zm = std::max(1.0e-300, z_mean(ti));
@@ -2460,26 +2506,42 @@ inline EdDmftRunResultCpp run_ed_dmft_cpp(
     if (n_bath < 1 || n_bath > 7) {
         throw std::invalid_argument("run_ed_dmft_cpp supports 1 <= n_bath <= 7");
     }
-    if (!(temperature_K > 0.0)) {
-        throw std::invalid_argument("temperature_K must be > 0");
+    if (!(std::isfinite(temperature_K) && temperature_K > 0.0)) {
+        throw std::invalid_argument("temperature_K must be finite and > 0");
+    }
+    if (!std::isfinite(U_meV) || !std::isfinite(t_meV) || !std::isfinite(t_prime_meV) ||
+        !std::isfinite(mu_meV) || !std::isfinite(weight_power) || !std::isfinite(mixing) ||
+        !std::isfinite(tol_meV) || !std::isfinite(eta_broadening_meV)) {
+        throw std::invalid_argument("run_ed_dmft_cpp: all scalar parameters must be finite");
+    }
+    if (initial_guess != "metallic" && initial_guess != "metal" && initial_guess != "fermi_liquid" &&
+        initial_guess != "insulating" && initial_guess != "mott" && initial_guess != "atomic") {
+        throw std::invalid_argument("Unknown initial_guess: " + initial_guess);
+    }
+    if (fit_target != "hybridization" && fit_target != "weiss_g0" && fit_target != "weiss" && fit_target != "g0") {
+        throw std::invalid_argument("Unknown fit_target: " + fit_target);
     }
 
     const double eps_imp_rel = -mu_meV;
     double d_bw = 2.0 * std::abs(t_meV);
     double m2_dos = t_meV * t_meV;
-    Eigen::VectorXd eps_sq_grid;
+    constexpr int kSquareNy = 4096;
+    Eigen::VectorXd sq_cy;
     if (lattice == "square_2d") {
-        const int nk = 64;
-        eps_sq_grid.resize(nk * nk);
-        for (int ix = 0; ix < nk; ++ix) {
-            const double cx = std::cos((static_cast<double>(ix) + 0.5) * (kPi / static_cast<double>(nk)));
-            for (int iy = 0; iy < nk; ++iy) {
-                const double cy = std::cos((static_cast<double>(iy) + 0.5) * (kPi / static_cast<double>(nk)));
-                eps_sq_grid(ix * nk + iy) = -2.0 * t_meV * (cx + cy) - 4.0 * t_prime_meV * (cx * cy);
-            }
+        sq_cy.resize(kSquareNy);
+        for (int m = 0; m < kSquareNy; ++m) {
+            sq_cy(m) = std::cos((static_cast<double>(m) + 0.5) * (kPi / static_cast<double>(kSquareNy)));
         }
-        d_bw = 0.5 * (eps_sq_grid.maxCoeff() - eps_sq_grid.minCoeff());
-        m2_dos = eps_sq_grid.array().square().mean();
+        const double e_max = std::max(
+            std::abs(4.0 * t_meV + 4.0 * t_prime_meV),
+            std::abs(-4.0 * t_meV + 4.0 * t_prime_meV)
+        );
+        const double e_saddle = std::abs(-4.0 * t_prime_meV);
+        const double e_hi = std::max({4.0 * std::abs(t_meV) + 4.0 * t_prime_meV, -4.0 * t_prime_meV, e_max});
+        const double e_lo = std::min({-4.0 * std::abs(t_meV) - 4.0 * t_prime_meV, -4.0 * t_prime_meV, -e_max});
+        d_bw = 0.5 * (e_hi - e_lo);
+        if (!(d_bw > 0.0)) d_bw = std::max(e_max, e_saddle);
+        m2_dos = 4.0 * t_meV * t_meV + 4.0 * t_prime_meV * t_prime_meV;
     }
 
     const bool is_bip_ph = (std::abs(mu_meV - 0.5 * U_meV) <= 1.0e-10) && (lattice == "bethe" || std::abs(t_prime_meV) <= 1.0e-12);
@@ -2503,10 +2565,15 @@ inline EdDmftRunResultCpp run_ed_dmft_cpp(
                 dl_out(n) = (t_meV * t_meV) * gl;
             } else {
                 cd acc(0.0, 0.0);
-                for (int k = 0; k < eps_sq_grid.size(); ++k) {
-                    acc += cd(1.0, 0.0) / (zeta - cd(eps_sq_grid(k), 0.0));
+                for (int m = 0; m < kSquareNy; ++m) {
+                    const double cy = sq_cy(m);
+                    const cd a_m = zeta + cd(2.0 * t_meV * cy, 0.0);
+                    const double b_m = 2.0 * t_meV + 4.0 * t_prime_meV * cy;
+                    cd rt = std::sqrt(a_m - cd(b_m, 0.0)) * std::sqrt(a_m + cd(b_m, 0.0));
+                    if (std::imag(rt) * std::imag(a_m) < 0.0) rt = -rt;
+                    acc += cd(1.0, 0.0) / rt;
                 }
-                const cd gl = acc / static_cast<double>(eps_sq_grid.size());
+                const cd gl = acc / static_cast<double>(kSquareNy);
                 gl_out(n) = gl;
                 dl_out(n) = zeta - (cd(1.0, 0.0) / gl);
             }
@@ -2673,7 +2740,26 @@ inline EdDmftRunResultCpp run_ed_dmft_cpp(
         (out.delta_target_matsubara_meV.head(n_cmp) - out.delta_bath_matsubara_meV.head(n_cmp)).cwiseAbs().maxCoeff();
     out.gloc_gimp_matsubara_max_diff =
         (out.g_loc_matsubara.head(n_cmp) - out.g_imp_matsubara.head(n_cmp)).cwiseAbs().maxCoeff();
-    out.bath_fit_cost = last_cost;
+    // Compute fixed-point bath_fit_cost against unmixed out.delta_target_matsubara_meV (independent of mixing)
+    {
+        const int n_fit_fin = std::min(n_iw, std::max(1, n_fit_matsubara));
+        const bool use_g0_fin = (fit_target == "weiss_g0" || fit_target == "g0" || fit_target == "weiss");
+        double acc_cost = 0.0;
+        for (int n = 0; n < n_fit_fin; ++n) {
+            const double w_n = wn(n);
+            const double wt = std::pow(std::max(1.0e-8, w_n), -weight_power);
+            cd diff;
+            if (use_g0_fin) {
+                const cd g0_b = cd(1.0, 0.0) / (cd(-eps_imp_rel, w_n) - out.delta_bath_matsubara_meV(n));
+                const cd g0_t = cd(1.0, 0.0) / (cd(-eps_imp_rel, w_n) - out.delta_target_matsubara_meV(n));
+                diff = g0_b - g0_t;
+            } else {
+                diff = out.delta_bath_matsubara_meV(n) - out.delta_target_matsubara_meV(n);
+            }
+            acc_cost += wt * std::norm(diff);
+        }
+        out.bath_fit_cost = acc_cost / static_cast<double>(n_fit_fin);
+    }
     out.bath_fit_multistart_spread = last_spread;
     out.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     return out;
@@ -2826,19 +2912,8 @@ inline EdDmftScanStmResultCpp scan_ed_dmft_stm_cpp(
                     continue;
                 }
                 const int i = static_cast<int>(tok - 1ULL);
-                local_shared_ptr<CampsStmIncumbentBase> best_nb;
-                for (int nb : {i - 1, i + 1}) {
-                    if (nb < 0 || nb >= n_pts) continue;
-                    Shot shot(*stm_nodes[static_cast<std::size_t>(nb)]);
-                    auto cand_nb = shot[*stm_nodes[static_cast<std::size_t>(nb)]].incumbent;
-                    if (cand_nb) {
-                        const auto* dst = static_cast<const EdDmftStmIncumbent*>(cand_nb.get());
-                        if (dst->summary.converged && (!best_nb || dst->energy < best_nb->energy)) {
-                            best_nb = cand_nb;
-                        }
-                    }
-                }
-                auto cand = eval_pt(i, static_cast<const EdDmftStmIncumbent*>(best_nb.get()));
+                // Pass 1 evaluates every point deterministically from `initial_guess` (independent of thread count)
+                auto cand = eval_pt(i, nullptr);
                 stm_nodes[static_cast<std::size_t>(i)]->iterate_commit_while([&](Tr& txn) -> bool {
                     auto& pl = txn[*stm_nodes[static_cast<std::size_t>(i)]];
                     if (pl.incumbent && pl.incumbent->energy <= cand->energy + 1.0e-15) return false;
@@ -2864,6 +2939,12 @@ inline EdDmftScanStmResultCpp scan_ed_dmft_stm_cpp(
 
     if (n_pts >= 2 && coop_rounds > 0) {
         for (int rd = 0; rd < coop_rounds; ++rd) {
+            // Freeze round-(rd-1) incumbents so cooperative warm-starting is 100% deterministic across thread counts
+            std::vector<local_shared_ptr<CampsStmIncumbentBase>> snap_inc(static_cast<std::size_t>(n_pts));
+            for (int i = 0; i < n_pts; ++i) {
+                Shot s_i(*stm_nodes[static_cast<std::size_t>(i)]);
+                snap_inc[static_cast<std::size_t>(i)] = s_i[*stm_nodes[static_cast<std::size_t>(i)]].incumbent;
+            }
             std::vector<uint64_t> ctoks;
             for (int i = 0; i < n_pts; ++i) {
                 if (i > 0) ctoks.push_back((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i - 1));
@@ -2889,15 +2970,8 @@ inline EdDmftScanStmResultCpp scan_ed_dmft_stm_cpp(
                         }
                         const int i = static_cast<int>((tok >> 16) & 0xFFFFULL);
                         const int nb = static_cast<int>(tok & 0xFFFFULL);
-                        local_shared_ptr<CampsStmIncumbentBase> cur_b, nb_b;
-                        {
-                            Shot s_i(*stm_nodes[static_cast<std::size_t>(i)]);
-                            cur_b = s_i[*stm_nodes[static_cast<std::size_t>(i)]].incumbent;
-                        }
-                        {
-                            Shot s_nb(*stm_nodes[static_cast<std::size_t>(nb)]);
-                            nb_b = s_nb[*stm_nodes[static_cast<std::size_t>(nb)]].incumbent;
-                        }
+                        const auto& cur_b = snap_inc[static_cast<std::size_t>(i)];
+                        const auto& nb_b = snap_inc[static_cast<std::size_t>(nb)];
                         if (nb_b) {
                             const auto* nb_st = static_cast<const EdDmftStmIncumbent*>(nb_b.get());
                             const auto* cur_st = cur_b ? static_cast<const EdDmftStmIncumbent*>(cur_b.get()) : nullptr;

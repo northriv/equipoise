@@ -325,7 +325,7 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
         scr = pkg.to_symmetry_screening_result(electronic_states=["3A2", "3E", "1A1"])
         assert scr["verdict"] == "candidate_possible"
         cce_sp = pkg.to_cce_spec(bath_radius_A=16.0)
-        assert cce_sp.order == 2 and len(cce_sp.exclude_positions_A) == 1
+        assert cce_sp.order == 2 and len(cce_sp.exclude_positions_A) == 2  # definition: both vacancy and substituted N host sites excluded from 13C bath
         ocm = pkg.to_optical_cycle_model()
         cw = ocm.cw_spectrum([2868.0], mw_rabi_MHz=1.0, laser_rate_per_us=1.0)
         assert float(cw["contrast"][0]) > 0.02

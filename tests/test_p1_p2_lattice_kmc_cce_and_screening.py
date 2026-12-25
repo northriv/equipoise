@@ -334,15 +334,24 @@ class TestP1P2LatticeKmcCceAndScreening(unittest.TestCase):
 
 
     def test_f19_cce_diamond_nv_pycce_and_kanai2022_hosts(self) -> None:
+        # ref: Kanai et al., PNAS 119, e2121808119 (2022) & Onizhuk et al., PRX Quantum 2, 010311 (2021) (diamond NV^- T2 ~ 0.89 ms)
         res_nv = eq.compute_cce_hahn_echo_t2("diamond_nv_minus", b_field_T=0.05, n_realizations=14, order=2, seed=2026)
         assert 0.72 <= res_nv["T2_ms"] <= 1.08
         assert res_nv["T2_se_ms"] > 0.0
         assert 1.5 <= res_nv["stretch_exponent"] <= 3.2
 
+        # ref: Kanai et al., PNAS 119, e2121808119 (2022) Fig. 1b (S=1/2 at 5 T: 4H-SiC 1.35 ms > Si 1.24 ms > diamond 0.97 ms >> hBN ~30 us)
+        # Note: silicon_defect with B || [001] & S=1 gives ~2.0 ms, while B || [111] drops below 4H-SiC (~1.1 ms).
         kanai = eq.compare_host_coherence_kanai2022(n_realizations=8, b_field_T=5.0, seed=2026)
         t2_by_host = {r["host_preset"]: r["T2_ms"] for r in kanai["summary_table"]}
         assert t2_by_host["silicon_defect"] > t2_by_host["4h_sic_divacancy"] > t2_by_host["diamond_nv_minus"] > 5.0 * t2_by_host["hbn_vb_minus"]
-        assert 0.015 <= t2_by_host["hbn_vb_minus"] <= 0.085
+        assert 0.015 <= t2_by_host["hbn_vb_minus"] <= 0.060
+
+        inv_s3 = float(1.0 / np.sqrt(3.0))
+        res_si_111 = eq.compute_cce_hahn_echo_t2(
+            "silicon_defect", b_field_T=(5.0 * inv_s3, 5.0 * inv_s3, 5.0 * inv_s3), n_realizations=8, order=2, seed=2026
+        )
+        assert res_si_111["T2_ms"] < t2_by_host["4h_sic_divacancy"]
 
 
     # ============================================================================

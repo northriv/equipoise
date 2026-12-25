@@ -191,15 +191,10 @@ inline void stabilize_irreducible_factor_inplace(const cd* l_raw, const cd* deno
     for (int t = 0; t < n_t; ++t) {
         const cd dn = denom[t];
         const double dn_abs = std::abs(dn);
-        if (dn_abs <= 1.0e-4) {
+        if (dn_abs <= 1.0e-12) {
             tilde_out[t] = cd(1.0, 0.0);
         } else {
-            cd val = l_raw[t] / dn;
-            const double mag = std::abs(val);
-            if (mag > 1.0) {
-                val /= mag;
-            }
-            tilde_out[t] = val;
+            tilde_out[t] = l_raw[t] / dn;
         }
     }
 }
@@ -764,10 +759,15 @@ inline std::vector<CceRealizationResultCpp> evaluate_cce_batch_cpp(
     std::vector<CceRealizationResultCpp> results(n_r);
     if (n_r == 0) return results;
 
+    if (tls_stop_requested()) {
+        throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+    }
     const std::size_t hw = static_cast<std::size_t>(effective_worker_threads());
     if (n_r == 1 || hw <= 1) {
         for (std::size_t r = 0; r < n_r; ++r) {
-            if (tls_stop_requested()) break;
+            if (tls_stop_requested()) {
+                throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+            }
             results[r] = evaluate_cce_single_bath_cpp(
                 baths[r], tau_s, n_t, order,
                 pair_cutoff_A, triple_cutoff_A, quad_cutoff_A,
@@ -775,6 +775,9 @@ inline std::vector<CceRealizationResultCpp> evaluate_cce_batch_cpp(
                 m_alpha, m_beta, g_electron, z_e, b_ext_T, quad_axis,
                 (hw > 1)
             );
+            if (tls_stop_requested()) {
+                throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+            }
         }
         return results;
     }
@@ -789,6 +792,9 @@ inline std::vector<CceRealizationResultCpp> evaluate_cce_batch_cpp(
             false
         );
     });
+    if (tls_stop_requested()) {
+        throw std::runtime_error("EQUIPOISE_JOB_STOPPED");
+    }
     return results;
 }
 

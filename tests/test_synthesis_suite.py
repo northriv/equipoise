@@ -269,17 +269,22 @@ class TestContainerCompatibility(unittest.TestCase):
             SynthesisPhaseSpec("BaO", {"Ba": 1.0, "O": 1.0}, -5.70),
             SynthesisPhaseSpec("BaPtO3", {"Ba": 1.0, "Pt": 1.0, "O": 3.0}, -7.20),
         ]
-        pt_air = audit_container_compatibility("Pt", "BaO", pt_pool, 1000.0, p_o2_bar=0.21)
-        pt_ar = audit_container_compatibility("Pt", "BaO", pt_pool, 1000.0, p_o2_bar=1.0e-18)
+        pt_air = audit_container_compatibility(
+            "Pt", "BaO", pt_pool, 1000.0, p_o2_bar=0.21, energy_convention="gibbs_formation_T"
+        )
+        pt_ar = audit_container_compatibility(
+            "Pt", "BaO", pt_pool, 1000.0, p_o2_bar=1.0e-18, energy_convention="gibbs_formation_T"
+        )
         assert_falsifiable(
             lambda r: r.status == "incompatible" and "BaPtO3" in r.corrosion_products,
             pt_air,
             pt_ar,
             what="Open-pO2 oxidative Pt corrosion (Pt + BaO + O2 -> BaPtO3) in air vs reducing Ar",
         )
-        # Volatile PtO2(g) pressure (Alcock & Hooper 1960) triggers caution at 1650 K in air
+        # Volatile PtO2(g) pressure (Alcock & Hooper, Proc. R. Soc. A 254, 551, 1960): ~2.1e-6 bar at 1650 K in air
         p_pto2_1650 = evaluate_pt_volatile_oxide_pressure_bar(1650.0, 0.21)
-        self.assertGreater(p_pto2_1650, 1.0e-5)
+        p_pto2_ref = 2.11e-6  # ref: Alcock & Hooper, Proc. R. Soc. A 254 (1960) 551; 0.21 * 1.6 * 10^(-8585/1650)
+        self.assertTrue(within(abs(p_pto2_1650 - p_pto2_ref) / p_pto2_ref, 0.05))
 
         # Exact thick-wall Lamé radial equilibrium d(sig_r)/dr + (sig_r - sig_t)/r == 0
         r_m = 6.0

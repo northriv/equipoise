@@ -168,6 +168,7 @@ def _detect_u1_quantization_axis(
     bonds_j: Sequence[Tuple[int, int, np.ndarray, np.ndarray]],
     site_fields: np.ndarray,
     tol: float = 1.0e-10,
+    preferred_axis: np.ndarray | None = None,
 ) -> Tuple[bool, np.ndarray, bool, str]:
     """
     Determines whether all `3 x 3` bond matrices `{J_{uv}}` and site Zeeman fields `{h_i}` share a
@@ -207,6 +208,10 @@ def _detect_u1_quantization_axis(
             )
         candidates.append(n_f)
     else:
+        if preferred_axis is not None:
+            p_nrm = float(np.linalg.norm(preferred_axis))
+            if p_nrm > 1.0e-14:
+                candidates.append(np.asarray(preferred_axis, dtype=np.float64).reshape(3) / p_nrm)
         candidates.append(np.array([0.0, 0.0, 1.0], dtype=np.float64))
         candidates.append(np.array([1.0, 0.0, 0.0], dtype=np.float64))
         candidates.append(np.array([0.0, 1.0, 0.0], dtype=np.float64))
@@ -388,11 +393,43 @@ class SSESignAudit:
         }
 
 
+def _orthonormal_periodic_basis(
+    periodic_vecs: Sequence[np.ndarray],
+) -> Tuple[np.ndarray, int]:
+    """Builds a 3x3 orthogonal matrix whose first `k_per` rows span `periodic_vecs`."""
+    basis: List[np.ndarray] = []
+    for v_raw in periodic_vecs:
+        v = np.asarray(v_raw, dtype=np.float64).reshape(3).copy()
+        for b in basis:
+            v = v - float(np.dot(v, b)) * b
+        nrm = float(np.linalg.norm(v))
+        if nrm > 1.0e-12:
+            basis.append(v / nrm)
+            if len(basis) == 3:
+                break
+    k_per = len(basis)
+    for e_cand in (
+        np.array([1.0, 0.0, 0.0]),
+        np.array([0.0, 1.0, 0.0]),
+        np.array([0.0, 0.0, 1.0]),
+    ):
+        if len(basis) == 3:
+            break
+        v = e_cand.copy()
+        for b in basis:
+            v = v - float(np.dot(v, b)) * b
+        nrm = float(np.linalg.norm(v))
+        if nrm > 1.0e-12:
+            basis.append(v / nrm)
+    return np.vstack(basis), k_per
+
+
 def _extract_raw_spin_half_bonds_and_geometry(
     sp: SpinModelSpec,
     *,
     energy_unit: str | None = None,
     field_tesla: Sequence[float] | None = None,
+    field_direction: Sequence[float] | None = None,
     g_tensor_override: np.ndarray | None = None,
 ) -> Tuple[
     int,
@@ -403,6 +440,9 @@ def _extract_raw_spin_half_bonds_and_geometry(
     float,
     Tuple[bool, bool, bool],
     str,
+    np.ndarray,
+    int,
+    np.ndarray | None,
 ]:
     """
     Extracts `(num_sites, bonds[(u, v, J_3x3_meV, dr_3d)], site_fields_meV[(N, 3)], site_pos_3d[(N, 3)],
@@ -459,11 +499,28 @@ def _extract_raw_spin_half_bonds_and_geometry(
     else:
         g_phys = 2.0 * np.eye(3, dtype=np.float64)
 
+    b_hat: np.ndarray | None = None
     if field_tesla is not None:
         b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
+        bn = float(np.linalg.norm(b_t))
+        if bn > 1.0e-15:
+            b_hat = b_t / bn
+        elif field_direction is not None:
+            fd = np.asarray(field_direction, dtype=np.float64).reshape(3)
+            fn = float(np.linalg.norm(fd))
+            if fn > 1.0e-15:
+                b_hat = fd / fn
         h_base = MUB_MEV_PER_T * (b_t @ g_phys)
     else:
         b_cub = np.asarray(sp.resolved_b_cubic(), dtype=np.float64)
+        bn = float(np.linalg.norm(b_cub))
+        if bn > 1.0e-15:
+            b_hat = b_cub / bn
+        elif field_direction is not None:
+            fd = np.asarray(field_direction, dtype=np.float64).reshape(3)
+            fn = float(np.linalg.norm(fd))
+            if fn > 1.0e-15:
+                b_hat = fd / fn
         h_base = e_scale * float(sp.mu_b) * (b_cub @ sp.resolved_g_tensor())
 
     bonds_out: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
@@ -505,50 +562,72 @@ def _extract_raw_spin_half_bonds_and_geometry(
                 dim_lat >= 2 and bc_list[1] == "periodic",
                 dim_lat >= 3 and bc_list[2] == "periodic",
             )
+            p_idx = [ax for ax in range(dim_lat) if bc_list[ax] == "periodic"]
             if dim_lat == 2:
                 area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
             elif dim_lat == 1:
                 area_2d = float(shp[0]) * float(np.linalg.norm(a_3[0]))
             else:
-                area_2d = float(n_sites)
+                if len(p_idx) == 2:
+                    ax0, ax1 = p_idx[0], p_idx[1]
+                    area_2d = float(shp[ax0] * shp[ax1]) * float(np.linalg.norm(np.cross(a_3[ax0], a_3[ax1])))
+                elif len(p_idx) == 1 and sum(1 for s in shp if s > 1) <= 1:
+                    ax0 = p_idx[0]
+                    area_2d = float(shp[ax0]) * float(np.linalg.norm(a_3[ax0]))
+                elif shp[2] == 1:
+                    area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
+                else:
+                    area_2d = float(n_sites)
 
-            for u_orig, v_orig, jm, _ in g_sp.bonds:
-                if u_orig not in s_map or v_orig not in s_map:
-                    continue
-                cu = np.asarray(cell_coords[u_orig], dtype=np.int64)
-                cv = np.asarray(cell_coords[v_orig], dtype=np.int64)
-                su = int(g_sp.sublattice_labels[u_orig])
-                sv = int(g_sp.sublattice_labels[v_orig])
-                # Handle L_k == 2 merged periodic wrap multi-edges by splitting into (+1, -1) halves!
-                dc_choices: List[List[int]] = []
-                for ax in range(dim_lat):
-                    raw_dc = int(cv[ax] - cu[ax])
-                    if bc_list[ax] == "periodic":
-                        Lk = shp[ax]
-                        if Lk == 2 and abs(raw_dc) == 1 and bool(g_sp.has_periodic_wrap_multiedges):
-                            dc_choices.append([+1, -1])
+            stiff_basis, k_per = _orthonormal_periodic_basis([a_3[ax] for ax in p_idx])
+            explicit_bonds = uci.get("explicit_bonds")
+            if explicit_bonds is not None:
+                for u_orig, v_orig, jm_raw, dv_raw in explicit_bonds:
+                    u_i, v_i = int(u_orig), int(v_orig)
+                    if u_i not in s_map or v_i not in s_map:
+                        continue
+                    jm = np.asarray(jm_raw, dtype=np.float64).reshape(3, 3)
+                    dv_a = np.asarray(dv_raw, dtype=np.float64).reshape(-1)
+                    dr_3 = np.zeros(3, dtype=np.float64)
+                    dr_3[: min(3, dv_a.size)] = dv_a[: min(3, dv_a.size)]
+                    bonds_out.append((s_map[u_i], s_map[v_i], e_scale * jm, dr_3))
+            else:
+                for u_orig, v_orig, jm, _ in g_sp.bonds:
+                    if u_orig not in s_map or v_orig not in s_map:
+                        continue
+                    cu = np.asarray(cell_coords[u_orig], dtype=np.int64)
+                    cv = np.asarray(cell_coords[v_orig], dtype=np.int64)
+                    su = int(g_sp.sublattice_labels[u_orig])
+                    sv = int(g_sp.sublattice_labels[v_orig])
+                    dc_choices: List[List[int]] = []
+                    for ax in range(dim_lat):
+                        raw_dc = int(cv[ax] - cu[ax])
+                        if bc_list[ax] == "periodic":
+                            Lk = shp[ax]
+                            if Lk == 2 and abs(raw_dc) == 1 and bool(g_sp.has_periodic_wrap_multiedges):
+                                dc_choices.append([+1, -1])
+                            else:
+                                dc_min = ((raw_dc + (Lk // 2)) % Lk) - (Lk // 2)
+                                dc_choices.append([int(dc_min)])
                         else:
-                            dc_min = ((raw_dc + (Lk // 2)) % Lk) - (Lk // 2)
-                            dc_choices.append([int(dc_min)])
-                    else:
-                        dc_choices.append([raw_dc])
-                # Cartesian product over `dc_choices` (1, 2, or 4 images)
-                combos: List[List[int]] = [[]]
-                for ch_ax in dc_choices:
-                    combos = [prev + [val] for prev in combos for val in ch_ax]
-                w_split = 1.0 / float(len(combos))
-                for dc_vec in combos:
-                    dr_3 = np.asarray(dc_vec, dtype=np.float64) @ a_3 + (taus_3[sv] - taus_3[su])
-                    bonds_out.append((s_map[u_orig], s_map[v_orig], (e_scale * w_split) * jm, dr_3))
+                            dc_choices.append([raw_dc])
+                    combos: List[List[int]] = [[]]
+                    for ch_ax in dc_choices:
+                        combos = [prev + [val] for prev in combos for val in ch_ax]
+                    w_split = 1.0 / float(len(combos))
+                    for dc_vec in combos:
+                        dr_3 = np.asarray(dc_vec, dtype=np.float64) @ a_3 + (taus_3[sv] - taus_3[su])
+                        bonds_out.append((s_map[u_orig], s_map[v_orig], (e_scale * w_split) * jm, dr_3))
         else:
             area_2d = float(n_sites)
             p_axes = (False, False, False)
+            stiff_basis, k_per = np.eye(3, dtype=np.float64), 0
             for u_orig, v_orig, jm, _ in g_sp.bonds:
                 if u_orig in s_map and v_orig in s_map:
                     dr_3 = pos3[s_map[v_orig]] - pos3[s_map[u_orig]]
                     bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, dr_3))
 
-        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d), p_axes, u_str
+        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d), p_axes, u_str, stiff_basis, k_per, b_hat
 
     if sp.is_frustrated_2d_spin:
         fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
@@ -563,12 +642,31 @@ def _extract_raw_spin_half_bonds_and_geometry(
             for idx_a, s_orig in enumerate(act):
                 if int(fm2.three_color_labels[s_orig]) == int(fm2.pinning_sublattice):
                     site_h[idx_a, 2] += e_scale * fm2.pinning_field
+        if fm2.family in ("triangular_2d", "kagome_2d"):
+            a1_f = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            a2_f = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
+        else:
+            a1_f = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+            a2_f = np.array([0.0, 2.0, 0.0], dtype=np.float64)
+        b_box_f = np.vstack([float(sp.l1) * a1_f[:2], float(sp.l2) * a2_f[:2]])
+        b_inv_f = np.linalg.inv(b_box_f)
+        area_2d_f = abs(float(np.linalg.det(b_box_f)))
+        p_x_f = sp.bc_x == "periodic"
+        p_y_f = sp.bc_y == "periodic"
+        p_vecs_f = [v for v, flag in ((a1_f, p_x_f), (a2_f, p_y_f)) if flag]
+        stiff_basis_f, k_per_f = _orthonormal_periodic_basis(p_vecs_f)
         for b in fm2.bonds:
             if b.u in s_map and b.v in s_map:
                 j_mat = e_scale * (np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec))
-                dr_3 = pos3[s_map[b.v]] - pos3[s_map[b.u]]
-                bonds_out.append((s_map[b.u], s_map[b.v], j_mat, dr_3))
-        return n_sites, bonds_out, site_h, pos3, g_phys, float(n_sites), (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str
+                d2 = pos3[s_map[b.v], :2] - pos3[s_map[b.u], :2]
+                frac = d2 @ b_inv_f
+                if p_x_f:
+                    frac[0] -= np.rint(frac[0])
+                if p_y_f:
+                    frac[1] -= np.rint(frac[1])
+                dr_2 = frac @ b_box_f
+                bonds_out.append((s_map[b.u], s_map[b.v], j_mat, np.array([dr_2[0], dr_2[1], 0.0], dtype=np.float64)))
+        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d_f), (p_x_f, p_y_f, False), u_str, stiff_basis_f, k_per_f, b_hat
 
     if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
         kx, ky, kz = sp.resolved_kitaev_couplings()
@@ -581,12 +679,12 @@ def _extract_raw_spin_half_bonds_and_geometry(
         n_sites = hc.P
         a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
-        tau = np.array([0.0, 1.0 / math.sqrt(3.0), 0.0], dtype=np.float64)
-        # Exact nearest-neighbor vectors from sublattice A to sublattice B
+        # Exact sublattice offset matching JKGammaJ3Honeycomb: x=(r1+1,r2), y=(r1,r2+1), z=(r1,r2)
+        tau = -(a1 + a2) / 3.0
         delta_map = {
             "z": tau,
-            "x": tau - a2,
-            "y": tau + a1 - a2,
+            "x": a1 + tau,
+            "y": a2 + tau,
         }
         pos3 = np.zeros((n_sites, 3), dtype=np.float64)
         for r1 in range(sp.l1):
@@ -608,8 +706,6 @@ def _extract_raw_spin_half_bonds_and_geometry(
             dr_3 = delta_map[ch] if (int(u) % 2 == 0) else -delta_map[ch]
             bonds_out.append((int(u), int(v), e_scale * jm, dr_3.copy()))
         if abs(j3) > 1.0e-15:
-            j3_delta = [2.0 * delta_map["z"] - delta_map["x"] - delta_map["y"]]  # fallback minimum image
-            _ = j3_delta
             b_box = np.vstack([sp.l1 * a1[:2], sp.l2 * a2[:2]])
             b_inv = np.linalg.inv(b_box)
             for u, v in hc.j3_bonds:
@@ -622,7 +718,9 @@ def _extract_raw_spin_half_bonds_and_geometry(
                 bonds_out.append((int(u), int(v), (e_scale * j3) * np.eye(3, dtype=np.float64), np.array([dr_2[0], dr_2[1], 0.0])))
         site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
         area_2d = float(sp.l1 * sp.l2) * (0.5 * math.sqrt(3.0))
-        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str
+        p_vecs_hc = [v for v, flag in ((a1, sp.bc_x == "periodic"), (a2, sp.bc_y == "periodic")) if flag]
+        stiff_basis_hc, k_per_hc = _orthonormal_periodic_basis(p_vecs_hc)
+        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str, stiff_basis_hc, k_per_hc, b_hat
 
     if sp.family == "heisenberg_xyz_chain":
         vac_set = set(sp.vacancy_sites or ())
@@ -643,7 +741,8 @@ def _extract_raw_spin_half_bonds_and_geometry(
             if i in s_map and j in s_map and s_map[i] != s_map[j]:
                 bonds_out.append((s_map[i], s_map[j], j_mat.copy(), np.array([1.0, 0.0, 0.0], dtype=np.float64)))
         site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
-        return n_sites, bonds_out, site_h, pos3, g_phys, float(p_full), (is_p, False, False), u_str
+        stiff_basis_ch, k_per_ch = _orthonormal_periodic_basis([np.array([1.0, 0.0, 0.0])] if is_p else [])
+        return n_sites, bonds_out, site_h, pos3, g_phys, float(p_full), (is_p, False, False), u_str, stiff_basis_ch, k_per_ch, b_hat
 
     msg = f"Family {sp.family!r} is not supported by Directed-Loop SSE QMC."
     raise SolverRefusalError(msg, {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": msg})
@@ -654,6 +753,7 @@ def audit_sse_sign_problem(
     *,
     energy_unit: str | None = None,
     field_tesla: Sequence[float] | None = None,
+    field_direction: Sequence[float] | None = None,
     g_tensor_override: np.ndarray | None = None,
 ) -> SSESignAudit:
     """
@@ -663,8 +763,12 @@ def audit_sse_sign_problem(
     """
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
     try:
-        n_sites, bonds_raw, site_h, _pos, _g, _area, _p_ax, _u = _extract_raw_spin_half_bonds_and_geometry(
-            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        n_sites, bonds_raw, site_h, _pos, g_phys, _area, _p_ax, _u, _sb, _kp, b_hat = _extract_raw_spin_half_bonds_and_geometry(
+            sp,
+            energy_unit=energy_unit,
+            field_tesla=field_tesla,
+            field_direction=field_direction,
+            g_tensor_override=g_tensor_override,
         )
     except SolverRefusalError as exc:
         return SSESignAudit(
@@ -679,7 +783,8 @@ def audit_sse_sign_problem(
             reason=str(exc),
         )
 
-    ok_u1, n_hat, is_iso, reason_u1 = _detect_u1_quantization_axis(bonds_raw, site_h)
+    n_pref = (b_hat @ g_phys) if b_hat is not None else None
+    ok_u1, n_hat, is_iso, reason_u1 = _detect_u1_quantization_axis(bonds_raw, site_h, preferred_axis=n_pref)
     if not ok_u1:
         return SSESignAudit(
             eligible=False,
@@ -795,6 +900,9 @@ class SSECompiledLattice:
     periodic_axes: Tuple[bool, bool, bool]
     sign_audit: SSESignAudit
     max_table_bounce_prob: float
+    stiff_basis: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
+    num_periodic_axes: int = 0
+    stagger_zz_signs: np.ndarray = field(default_factory=lambda: np.ones(0, dtype=np.int64))
 
     @classmethod
     def from_spec(
@@ -803,11 +911,16 @@ class SSECompiledLattice:
         *,
         energy_unit: str | None = None,
         field_tesla: Sequence[float] | None = None,
+        field_direction: Sequence[float] | None = None,
         g_tensor_override: np.ndarray | None = None,
     ) -> "SSECompiledLattice":
         sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
         audit = audit_sse_sign_problem(
-            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+            sp,
+            energy_unit=energy_unit,
+            field_tesla=field_tesla,
+            field_direction=field_direction,
+            g_tensor_override=g_tensor_override,
         )
         if not audit.eligible:
             raise SolverRefusalError(
@@ -822,8 +935,12 @@ class SSECompiledLattice:
                 },
             )
 
-        n_sites, bonds_raw, site_h, pos3, g_phys, area_2d, p_axes, u_str = _extract_raw_spin_half_bonds_and_geometry(
-            sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        n_sites, bonds_raw, site_h, pos3, g_phys, area_2d, p_axes, u_str, stiff_basis, k_per, b_hat = _extract_raw_spin_half_bonds_and_geometry(
+            sp,
+            energy_unit=energy_unit,
+            field_tesla=field_tesla,
+            field_direction=field_direction,
+            g_tensor_override=g_tensor_override,
         )
         n_hat = audit.quantization_axis
         rot = _orthonormal_frame_from_axis(n_hat)
@@ -874,15 +991,47 @@ class SSECompiledLattice:
             if mb > max_b_prob:
                 max_b_prob = mb
 
-        g_par = float(np.linalg.norm(g_phys @ n_hat))
+        if b_hat is not None:
+            g_par = abs(float((b_hat @ g_phys) @ n_hat))
+        else:
+            g_par = float(np.linalg.norm(g_phys @ n_hat))
+
+        # Geometric antiferromagnetic sublattice 2-coloring for staggered S^z (includes pure Ising J_z > 0)
+        adj_zz: List[List[int]] = [[] for _ in range(n_sites)]
+        for ib in range(n_b):
+            if float(b_jz[ib]) > 1.0e-12 or float(b_jxy[ib]) > 1.0e-12:
+                u_i, v_i = int(b_u[ib]), int(b_v[ib])
+                adj_zz[u_i].append(v_i)
+                adj_zz[v_i].append(u_i)
+        stag_zz = np.zeros(n_sites, dtype=np.int64)
+        bip_ok = True
+        for root_s in range(n_sites):
+            if stag_zz[root_s] != 0:
+                continue
+            stag_zz[root_s] = 1
+            q_s: deque[int] = deque([root_s])
+            while q_s and bip_ok:
+                u_i = q_s.popleft()
+                for v_i in adj_zz[u_i]:
+                    if stag_zz[v_i] == 0:
+                        stag_zz[v_i] = -stag_zz[u_i]
+                        q_s.append(v_i)
+                    elif stag_zz[v_i] == stag_zz[u_i]:
+                        bip_ok = False
+                        break
+        if not bip_ok:
+            stag_zz = audit.sublattice_signs.copy()
+
         chi_vv = 0.0
-        if (
-            isinstance(sp.metadata, Mapping)
-            and isinstance(sp.metadata.get("operator_dictionary"), Mapping)
-            and sp.metadata["operator_dictionary"].get("chi_vv_emu_per_mol") is not None
-        ):
-            vv_mat = np.asarray(sp.metadata["operator_dictionary"]["chi_vv_emu_per_mol"], dtype=np.float64).reshape(3, 3)
-            chi_vv = float(n_hat @ vv_mat @ n_hat)
+        if isinstance(sp.metadata, Mapping) and isinstance(sp.metadata.get("operator_dictionary"), Mapping):
+            od = sp.metadata["operator_dictionary"]
+            vv_raw = od.get("van_vleck_chi_emu_per_mol")
+            if vv_raw is None:
+                vv_raw = od.get("chi_vv_emu_per_mol")
+            if vv_raw is not None:
+                vv_mat = np.asarray(vv_raw, dtype=np.float64).reshape(3, 3)
+                vv_axis = b_hat if b_hat is not None else n_hat
+                chi_vv = float(vv_axis @ vv_mat @ vv_axis)
 
         return cls(
             family=sp.family,
@@ -908,6 +1057,9 @@ class SSECompiledLattice:
             periodic_axes=p_axes,
             sign_audit=audit,
             max_table_bounce_prob=max_b_prob,
+            stiff_basis=stiff_basis,
+            num_periodic_axes=int(k_per),
+            stagger_zz_signs=stag_zz,
         )
 
 
@@ -1068,10 +1220,11 @@ def _run_single_temp_sse_py(
 
     bu = lat.bond_u
     bv = lat.bond_v
-    b_dr = lat.bond_dr
+    b_dr = lat.bond_dr @ lat.stiff_basis.T
     w6 = lat.weights_6
     p_exit = lat.p_exit
-    sub_sgn = lat.sign_audit.sublattice_signs.astype(np.float64)
+    sub_sgn = lat.stagger_zz_signs.astype(np.float64) if lat.stagger_zz_signs.size == n_s else lat.sign_audit.sublattice_signs.astype(np.float64)
+    marshall_sgn = lat.sign_audit.sublattice_signs.astype(np.float64)
 
     sweeps_per_bin = max(1, int(n_sweeps) // int(n_bins))
     total_meas = sweeps_per_bin * int(n_bins)
@@ -1088,7 +1241,7 @@ def _run_single_temp_sse_py(
 
     has_q = q_exp_minus_iqr is not None and int(q_exp_minus_iqr.shape[0]) > 0
     n_q = int(q_exp_minus_iqr.shape[0]) if has_q else 0
-    q_tilde = (q_exp_minus_iqr * sub_sgn[None, :]) if has_q else None
+    q_tilde = (q_exp_minus_iqr * marshall_sgn[None, :]) if has_q else None
     n_wm = max(0, int(n_matsubara))
     bin_sq_eq = np.zeros((n_bins, n_q), dtype=np.float64) if has_q else None
     bin_perp_chi_q = np.zeros((n_bins, n_q), dtype=np.float64) if has_q else None
@@ -1355,6 +1508,33 @@ def _run_single_temp_sse_py(
                 if meas_perp_q is not None:
                     meas_perp_q += w0
 
+        # Exact global spin-inversion Metropolis update (eliminates Ising/easy-axis FM trapping)
+        if n_ops > 0:
+            sig_tmp = sigma.copy()
+            log_w_ratio = 0.0
+            possible = True
+            for p_i in range(L_cut):
+                code_i = int(op_str[p_i])
+                if code_i == 0:
+                    continue
+                b_id = (code_i >> 1) - 1
+                u_i = int(bu[b_id])
+                v_i = int(bv[b_id])
+                if (code_i & 1) != 0:
+                    sig_tmp[u_i] ^= 1
+                    sig_tmp[v_i] ^= 1
+                else:
+                    su_i = int(sig_tmp[u_i])
+                    sv_i = int(sig_tmp[v_i])
+                    w_old = float(w6[b_id, (su_i << 1) | sv_i])
+                    w_new = float(w6[b_id, ((1 - su_i) << 1) | (1 - sv_i)])
+                    if w_new <= 0.0 or w_old <= 0.0:
+                        possible = False
+                        break
+                    log_w_ratio += math.log(w_new / w_old)
+            if possible and (log_w_ratio >= 0.0 or float(rng.random()) < math.exp(log_w_ratio)):
+                sigma ^= 1
+
         # Adaptive cutoff & fixed loop-count calibration during thermalization ONLY
         if sw < int(n_therm):
             needed = int((4 * n_ops) // 3) + 12
@@ -1514,6 +1694,7 @@ def run_sse_thermodynamics(
     n_matsubara: int = 0,
     matsubara_tau_samples: int = 4,
     field_tesla: Sequence[float] | None = None,
+    field_direction: Sequence[float] | None = None,
     energy_unit: str | None = None,
     g_tensor_override: np.ndarray | None = None,
     seed: int = 42,
@@ -1527,11 +1708,15 @@ def run_sse_thermodynamics(
     t0 = time.perf_counter()
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
     lat = SSECompiledLattice.from_spec(
-        sp, energy_unit=energy_unit, field_tesla=field_tesla, g_tensor_override=g_tensor_override
+        sp,
+        energy_unit=energy_unit,
+        field_tesla=field_tesla,
+        field_direction=field_direction,
+        g_tensor_override=g_tensor_override,
     )
 
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of positive temperatures [K].")
     n_t = int(temps.size)
     nb = max(2, int(n_bins))
@@ -1574,14 +1759,20 @@ def run_sse_thermodynamics(
 
         per_t_raw: List[Dict[str, Any]] = []
         if cpp_mod is not None:
+            b_dr_stiff = np.ascontiguousarray(lat.bond_dr @ lat.stiff_basis.T, dtype=np.float64)
+            sub_sgn_cpp = (
+                lat.stagger_zz_signs
+                if (lat.stagger_zz_signs.size == lat.num_sites and float(np.max(lat.bond_jxy_abs)) <= 1.0e-13)
+                else lat.sign_audit.sublattice_signs
+            )
             d_cpp = cpp_mod.run_sse_qmc_cpp(
                 num_sites=int(lat.num_sites),
                 bond_u=np.ascontiguousarray(lat.bond_u, dtype=np.int32),
                 bond_v=np.ascontiguousarray(lat.bond_v, dtype=np.int32),
-                bond_dr=np.ascontiguousarray(lat.bond_dr, dtype=np.float64),
+                bond_dr=b_dr_stiff,
                 weights_6=np.ascontiguousarray(lat.weights_6, dtype=np.float64),
                 p_exit=np.ascontiguousarray(lat.p_exit, dtype=np.float64),
-                sublattice_signs=np.ascontiguousarray(lat.sign_audit.sublattice_signs, dtype=np.float64),
+                sublattice_signs=np.ascontiguousarray(sub_sgn_cpp, dtype=np.float64),
                 total_c_shift=float(lat.total_c_shift_meV),
                 betas=np.ascontiguousarray(betas, dtype=np.float64),
                 n_therm=n_th,
@@ -1705,7 +1896,7 @@ def run_sse_thermodynamics(
             cv_v, cv_e = _jackknife_nonlinear_1d(
                 bn, bn2, None, lambda mn, mn2, _: R_GAS_J_PER_MOL_K * (mn2 - mn * mn - mn) / n_s_f
             )
-            cv_out[ti], cv_err[ti] = max(0.0, cv_v), cv_e
+            cv_out[ti], cv_err[ti] = cv_v, cv_e
 
             m_bins = (g_par / n_s_f) * bmz
             m_out[ti], m_err[ti] = _jackknife_mean_and_err(m_bins)
@@ -1727,8 +1918,9 @@ def run_sse_thermodynamics(
             for ax in range(3):
                 r_ax_bins = bj2[:, ax] / (beta_v * n_s_f)
                 rho_axes[ti, ax], rho_axes_err[ti, ax] = _jackknife_mean_and_err(r_ax_bins)
-            if active_p_axes:
-                j2_avg = np.mean(bj2[:, active_p_axes], axis=1)
+            k_per_eff = int(lat.num_periodic_axes) if int(lat.num_periodic_axes) > 0 else len(active_p_axes)
+            if k_per_eff > 0:
+                j2_avg = np.mean(bj2[:, :k_per_eff], axis=1)
                 r2d_bins = j2_avg / (beta_v * float(lat.area_2d))
                 rho_2d[ti], rho_2d_err[ti] = _jackknife_mean_and_err(r2d_bins)
 
@@ -1870,6 +2062,13 @@ def continue_sse_dynamical_structure_factor(
     else:
         w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     n_w = int(w_real.size)
+    if w_real.size >= 2 and float(w_real[0]) >= -1.0e-12:
+        w_pos = w_real[w_real > 1.0e-12]
+        w_calc = np.concatenate([-w_pos[::-1], w_real])
+        out_slice = slice(int(w_pos.size), None)
+    else:
+        w_calc = w_real
+        out_slice = slice(None)
 
     sqw_out = np.zeros((n_q, n_w), dtype=np.float64)
     chi_im_out = np.zeros((n_q, n_w), dtype=np.float64)
@@ -1898,7 +2097,7 @@ def continue_sse_dynamical_structure_factor(
             res_q = continue_maxent(
                 wm,
                 chi_iw[iq].astype(np.complex128),
-                w_real,
+                w_calc,
                 statistics="bosonic",
                 sigma_err=sig_q,
                 norm_m0=c0_q,
@@ -1908,7 +2107,7 @@ def continue_sse_dynamical_structure_factor(
             res_q = continue_matsubara(
                 wm,
                 chi_iw[iq].astype(np.complex128),
-                w_real,
+                w_calc,
                 method=m_str,
                 statistics="bosonic",
                 sigma_err=None if isinstance(sig_q, np.ndarray) else sig_q,
@@ -1916,11 +2115,12 @@ def continue_sse_dynamical_structure_factor(
             )
 
         assert res_q.bosonic_relaxation_density is not None
-        b_q = np.asarray(res_q.bosonic_relaxation_density, dtype=np.float64)
+        b_q_full = np.asarray(res_q.bosonic_relaxation_density, dtype=np.float64)
+        b_q = b_q_full[out_slice]
         b_rel_out[iq] = b_q
-        raw_min_q = float(res_q.causality_audit.get("spectral_min_value", float(np.min(b_q))))
-        raw_min_rel = min(raw_min_rel, raw_min_q / max(1.0e-300, float(np.max(np.abs(b_q)))))
-        chi_im_out[iq] = np.asarray(res_q.spectral_density, dtype=np.float64)
+        raw_min_q = float(res_q.causality_audit.get("spectral_min_value", float(np.min(b_q_full))))
+        raw_min_rel = min(raw_min_rel, raw_min_q / max(1.0e-300, float(np.max(np.abs(b_q_full)))))
+        chi_im_out[iq] = np.asarray(res_q.spectral_density, dtype=np.float64)[out_slice]
         st_meas[iq] = float(res_q.zero_moment_measured)
         c2_meas[iq] = float(res_q.second_moment_measured)
 
@@ -1939,34 +2139,54 @@ def continue_sse_dynamical_structure_factor(
     inv_t1: float | None = None
     inv_t1_T: float | None = None
     inv_t1_note: str | None = None
-    if nmr_isotope is not None and not bool(sse_result.sign_audit.get("is_su2_isotropic", False)):
-        # SSE in the S^z basis measures only S^{nn}(q, w) along the quantization axis. 1/T1 needs the
-        # fluctuations TRANSVERSE to the field, i.e. S^{xx} and S^{yy} as well; without SU(2) symmetry these
-        # are not determined by S^{nn}. The former fallback S_ab = S^{nn} n_a n_b with the field along n gave
-        # exactly 1/T1 = 0 for every XXZ / anisotropic model.
-        inv_t1_note = (
-            "1/T1 not computed: the model is not SU(2) isotropic, and the SSE estimator gives only the "
-            "longitudinal S^{nn}(q, w); the transverse correlations that 1/T1 requires are not measured."
-        )
-    elif nmr_isotope is not None:
+    if nmr_isotope is not None:
         iso = get_nuclear_isotope(str(nmr_isotope))
         hf_b = list(hyperfine_bonds) if hyperfine_bonds is not None else [((0.0, 0.0, 0.0), 1.0)]
-        i_zero = int(np.argmin(np.abs(w_real)))
-        s_w0 = sqw_out[:, i_zero]  # `(N_q,)` bare spin structure factor `<S^z S^z>(q, w -> 0)` [meV^-1]
-        # Exact SU(2) isotropy: `S_{ab}(q, 0) = S^{zz}(q, 0) * I_3`
-        s_ten = np.einsum("q,ab->qab", s_w0, np.eye(3, dtype=np.float64))
         f_dir = (0.0, 0.0, 1.0) if field_direction is None else field_direction
-        m_res = moriya_t1_form_factor_rate(
-            q_vecs,
-            s_ten,
-            hf_b,
-            gamma_MHz_per_T=float(iso.gamma_MHz_per_T),
-            field_direction=f_dir,
-            sqw_is_magnetic_moment_meV_inv=False,
-            sample_g_factor=float(sample_g_factor),
-        )
-        inv_t1 = float(m_res["nmr_inv_t1_s_inv"])
-        inv_t1_T = inv_t1 / t_K
+        f_vec = np.asarray(f_dir, dtype=np.float64).reshape(3)
+        f_hat = f_vec / max(1.0e-15, float(np.linalg.norm(f_vec)))
+        n_vec = np.asarray(sse_result.quantization_axis, dtype=np.float64).reshape(3)
+        n_hat_q = n_vec / max(1.0e-15, float(np.linalg.norm(n_vec)))
+        is_su2_flag = bool(sse_result.sign_audit.get("is_su2_isotropic", False))
+        p_perp_f = np.eye(3, dtype=np.float64) - np.outer(f_hat, f_hat)
+        p_perp_n = np.eye(3, dtype=np.float64) - np.outer(n_hat_q, n_hat_q)
+        transverse_leak = 0.0
+        if not is_su2_flag:
+            for _r_hf, a_val in hf_b:
+                a_mat = (
+                    float(a_val) * np.eye(3, dtype=np.float64)
+                    if np.ndim(a_val) == 0
+                    else np.asarray(a_val, dtype=np.float64).reshape(3, 3)
+                )
+                a_nrm = float(np.linalg.norm(a_mat))
+                if a_nrm > 1.0e-30:
+                    transverse_leak = max(
+                        transverse_leak,
+                        float(np.linalg.norm(p_perp_f @ a_mat @ p_perp_n)) / a_nrm,
+                    )
+        if not is_su2_flag and transverse_leak > 1.0e-8:
+            inv_t1_note = (
+                "1/T1 not computed: the model is not SU(2) isotropic, and the hyperfine coupling mixes "
+                "transverse electron spin fluctuations (unmeasured by longitudinal SSE S^{nn}(q, w))."
+            )
+        else:
+            i_zero = int(np.argmin(np.abs(w_real)))
+            s_w0 = sqw_out[:, i_zero]  # `(N_q,)` bare spin structure factor `<S^n S^n>(q, w -> 0)` [meV^-1]
+            if is_su2_flag:
+                s_ten = np.einsum("q,ab->qab", s_w0, np.eye(3, dtype=np.float64))
+            else:
+                s_ten = np.einsum("q,a,b->qab", s_w0, n_hat_q, n_hat_q)
+            m_res = moriya_t1_form_factor_rate(
+                q_vecs,
+                s_ten,
+                hf_b,
+                gamma_MHz_per_T=float(iso.gamma_MHz_per_T),
+                field_direction=f_dir,
+                sqw_is_magnetic_moment_meV_inv=False,
+                sample_g_factor=float(sample_g_factor),
+            )
+            inv_t1 = float(m_res["nmr_inv_t1_s_inv"])
+            inv_t1_T = inv_t1 / t_K
 
     active_mask = c2_tgt > 1.0e-12
     sr_rel = (
@@ -2110,9 +2330,10 @@ def estimate_3d_sse_winding_crossing(
     rl_e = sse_large.spin_stiffness_axes_err_meV[ord_l]
 
     ch = str(channel).strip().lower()
+    w2_z_l = (betas * float(sse_large.num_sites) / (lzl * lzl)) * rl[:, 2]
     if ch == "z":
         w2_s = (betas * float(sse_small.num_sites) / (lzs * lzs)) * rs[:, 2]
-        w2_l = (betas * float(sse_large.num_sites) / (lzl * lzl)) * rl[:, 2]
+        w2_l = w2_z_l
         w2_s_err = (betas * float(sse_small.num_sites) / (lzs * lzs)) * rs_e[:, 2]
         w2_l_err = (betas * float(sse_large.num_sites) / (lzl * lzl)) * rl_e[:, 2]
     else:
@@ -2120,6 +2341,28 @@ def estimate_3d_sse_winding_crossing(
         w2_l = (betas * float(sse_large.num_sites) / (float(L_large) ** 2)) * (rl[:, 0] + rl[:, 1])
         w2_s_err = (betas * float(sse_small.num_sites) / (float(L_small) ** 2)) * np.hypot(rs_e[:, 0], rs_e[:, 1])
         w2_l_err = (betas * float(sse_large.num_sites) / (float(L_large) ** 2)) * np.hypot(rl_e[:, 0], rl_e[:, 1])
+
+    # Guard against decoupled 2D layers masquerading as a 3D transition: a genuine 3D ordering
+    # transition requires statistically nonzero interlayer stiffness / z-axis winding.
+    if bool(np.all(rl[:, 2] <= np.maximum(1.0e-10, 2.5 * rl_e[:, 2]))) or float(np.max(w2_z_l)) < 0.02:
+        import warnings as _warnings
+        _warnings.warn(
+            "Out-of-plane spin stiffness / z-axis winding is statistically indistinguishable from zero; "
+            "decoupled 2D layers do not exhibit a true 3D ordering transition.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return {
+            "temperatures_K": t_s.copy(),
+            "w2_small": w2_s,
+            "w2_small_err": w2_s_err,
+            "w2_large": w2_l,
+            "w2_large_err": w2_l_err,
+            "neel_temperature_K": float("nan"),
+            "neel_temperature_err_K": float("nan"),
+            "crossed": False,
+            "channel": ch,
+        }
 
     diff = w2_l - w2_s
     tn_K = 0.0
@@ -2240,9 +2483,34 @@ def estimate_quasi2d_neel_temperature(
         raise ValueError("alpha_rpa must be positive.")
 
     if jp <= 1.0e-18:
+        import warnings as _warnings
+
+        bkt_bracketed = False
+        tbkt_err = 0.0
+        if not is_su2:
+            rho_err_ord = np.asarray(sse_2d_large.spin_stiffness_2d_err_meV[order], dtype=np.float64)
+            bkt_thresh = (2.0 / math.pi) * KB_MEV_PER_K * temps
+            r_err_bkt = rho_err_ord / np.maximum(1.0e-15, bkt_thresh)
+            for i in range(temps.size - 1):
+                r0, r1 = float(rho_bkt[i]), float(rho_bkt[i + 1])
+                if r0 >= 1.0 and r1 < 1.0:
+                    bkt_bracketed = True
+                    denom = max(1.0e-12, r0 - r1)
+                    frac = (r0 - 1.0) / denom
+                    dt = float(temps[i + 1] - temps[i])
+                    tbkt_err = dt * math.hypot((1.0 - frac) * float(r_err_bkt[i]), frac * float(r_err_bkt[i + 1])) / denom
+                    break
+            if not bkt_bracketed and t_bkt_K is None:
+                _warnings.warn(
+                    f"2D BKT stiffness crossing rho_s / ((2/pi) k_B T) == 1 lies outside the simulated "
+                    f"temperature grid [{float(temps[0]):.4g}, {float(temps[-1]):.4g}] K.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                tbkt_err = math.nan
         return Quasi2DNeelTemperatureResult(
             neel_temperature_K=tbkt,
-            neel_temperature_err_K=0.0,
+            neel_temperature_err_K=tbkt_err,
             bkt_temperature_2d_K=tbkt,
             j_perp_meV=0.0,
             z_perp=zp,
@@ -2252,7 +2520,10 @@ def estimate_quasi2d_neel_temperature(
             is_su2_isotropic=is_su2,
             anchor_temperature_K=float(temps[0]),
             max_measured_chi_perp_per_meV=float(np.max(chi_L)),
-            audit={"note": "J_perp == 0 reduces to strict 2D BKT temperature (0 for SU(2))."},
+            audit={
+                "note": "J_perp == 0 reduces to strict 2D BKT temperature (0 for SU(2)).",
+                "bkt_crossing_bracketed": bool(bkt_bracketed or is_su2),
+            },
         )
 
     chi_crit = 1.0 / (alpha * float(zp) * jp)
@@ -2617,7 +2888,12 @@ def reconstruct_sse_thermodynamic_curves(
         rows_a.append(r)
         rows_b.append(float(c_obs[i] / sc_j[i]))
 
-    use_sum_rules = bool(enforce_spin_half_sum_rules and float(t_arr[-1]) >= float(min_sum_rule_temperature_K))
+    j_scale_meV = max(
+        float(sse_res.sign_audit.get("exchange_scale_meV", 0.0)),
+        2.0 * float(np.max(np.abs(sse_res.internal_energy_per_site_meV))),
+    )
+    t_sum_rule_min = max(float(min_sum_rule_temperature_K), (2.5 * j_scale_meV) / KB_MEV_PER_K)
+    use_sum_rules = bool(enforce_spin_half_sum_rules and float(t_arr[-1]) >= t_sum_rule_min)
     if use_sum_rules:
         # High-T asymptotic `C(T) = c_2 / T^2 => \gamma(T) = \gamma_{M-1} (T_{M-1} / T)^3`
         r_uinf = np.zeros(m_pts + 1, dtype=np.float64)
@@ -2760,6 +3036,7 @@ def scan_sse_thermodynamic_map(
             t_full,
             energy_unit=energy_unit,
             field_tesla=h_vec,
+            field_direction=f_hat,
             g_tensor_override=g_tensor_override,
             n_therm=n_therm,
             n_sweeps=n_sweeps,

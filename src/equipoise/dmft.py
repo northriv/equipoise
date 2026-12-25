@@ -376,6 +376,60 @@ def _bethe_hilbert_transform(zeta: np.ndarray, half_bandwidth_meV: float) -> np.
     return 2.0 / (z + s)
 
 
+def _square_2d_gloc_exact(zeta: np.ndarray, t_meV: float, t_prime_meV: float, n_ky: int = 4096) -> np.ndarray:
+    """Exact 1D-analytic kx-integrated + high-resolution ky midpoint quadrature for 2D square lattice G_loc(z)."""
+    ky = (np.arange(int(n_ky), dtype=np.float64) + 0.5) * (math.pi / float(n_ky))
+    cy = np.cos(ky)
+    a_m = zeta[:, None] + (2.0 * float(t_meV)) * cy[None, :]
+    b_m = (2.0 * float(t_meV) + 4.0 * float(t_prime_meV) * cy)[None, :]
+    rt = np.sqrt(a_m - b_m) * np.sqrt(a_m + b_m)
+    rt = np.where((np.imag(rt) * np.imag(a_m)) < 0.0, -rt, rt)
+    return np.mean(1.0 / rt, axis=1)
+
+
+def _compute_star_bath_fit_cost(
+    wn: np.ndarray,
+    delta_bath: np.ndarray,
+    delta_target: np.ndarray,
+    *,
+    n_fit_matsubara: int,
+    weight_power: float,
+    fit_target: str,
+    eps_imp_rel_meV: float,
+) -> float:
+    """Evaluates the fixed-point star-bath fit cost of `delta_bath` against unmixed `delta_target`."""
+    n_fit = min(int(wn.size), max(1, int(n_fit_matsubara)))
+    w_s = wn[:n_fit]
+    db_s = delta_bath[:n_fit]
+    dt_s = delta_target[:n_fit]
+    rw = 1.0 / (np.maximum(1.0e-8, w_s) ** (0.5 * float(weight_power)))
+    ft_norm = str(fit_target).strip().lower()
+    if ft_norm in ("weiss_g0", "g0", "weiss"):
+        z = 1j * w_s
+        diff = (1.0 / (z - float(eps_imp_rel_meV) - db_s)) - (1.0 / (z - float(eps_imp_rel_meV) - dt_s))
+    else:
+        diff = db_s - dt_s
+    return float(np.mean((rw * np.abs(diff)) ** 2))
+
+
+def _validate_dmft_fit_target(fit_target: str) -> str:
+    ft = str(fit_target).strip().lower()
+    if ft not in ("hybridization", "weiss_g0", "weiss", "g0"):
+        raise ValueError(
+            f"Unknown fit_target {fit_target!r}; expected 'hybridization' or 'weiss_g0'."
+        )
+    return ft
+
+
+def _validate_dmft_initial_guess(initial_guess: str) -> str:
+    ig = str(initial_guess).strip().lower()
+    if ig not in ("metallic", "metal", "fermi_liquid", "insulating", "mott", "atomic"):
+        raise ValueError(
+            f"Unknown initial_guess {initial_guess!r}; expected 'metallic' or 'insulating'."
+        )
+    return ig
+
+
 def _build_square_2d_dispersion_grid(
     t_meV: float,
     t_prime_meV: float = 0.0,
@@ -443,8 +497,13 @@ def _fit_star_bath_multistart(
 
     # Frequency weights: w_n^{-p/2} on residual so squared norm has weight w_n^{-p}
     p_wt = float(weight_power)
+    if not math.isfinite(p_wt):
+        raise ValueError(f"weight_power must be finite, got {weight_power!r}.")
+    ft_norm = _validate_dmft_fit_target(fit_target)
+    if not (np.all(np.isfinite(wn)) and np.all(np.isfinite(dt.real)) and np.all(np.isfinite(dt.imag))):
+        raise ValueError("Non-finite Matsubara frequencies or target hybridization in star-bath fit.")
     rw = 1.0 / np.maximum(1.0e-8, wn) ** (0.5 * p_wt)
-    use_g0 = str(fit_target).strip().lower() in ("weiss_g0", "g0", "weiss")
+    use_g0 = ft_norm in ("weiss_g0", "g0", "weiss")
     z_iw = 1j * wn
     g0_tgt = 1.0 / (z_iw - float(eps_imp_rel_meV) - dt) if use_g0 else None
 
@@ -708,8 +767,8 @@ class FiniteTAndersonImpurityResult:
     impurity_double_occupancy: np.ndarray  # (n_T,) <n_{f,up} n_{f,dn}>_T
     impurity_local_moment_s2: np.ndarray  # (n_T,) 0.75 * (<n_f>_T - 2 * <n_{f,up} n_{f,dn}>_T)
     quasiparticle_weight_z_est: np.ndarray  # (n_T,) [1 - Im Sigma(i*w_0)/w_0]^{-1}
-    chi_f_local_kubo_emu_per_mol: np.ndarray  # (n_T,) local f-orbital Kubo spin susceptibility
-    chi_imp_incremental_emu_per_mol: np.ndarray  # (n_T,) chi_tot^zz(T) - chi_bath^{(0)}(T)
+    chi_f_local_kubo_emu_per_mol: np.ndarray | None  # (n_T,) local f-orbital Kubo spin susceptibility
+    chi_imp_incremental_emu_per_mol: np.ndarray | None  # (n_T,) chi_tot^zz(T) - chi_bath(T)
     # Automatic verification & causality audits
     is_particle_hole_symmetric: bool
     noninteracting_resolvent_max_abs_error: float | None
@@ -741,8 +800,12 @@ class FiniteTAndersonImpurityResult:
             "impurity_double_occupancy": self.impurity_double_occupancy.tolist(),
             "impurity_local_moment_s2": self.impurity_local_moment_s2.tolist(),
             "quasiparticle_weight_z_est": self.quasiparticle_weight_z_est.tolist(),
-            "chi_f_local_kubo_emu_per_mol": self.chi_f_local_kubo_emu_per_mol.tolist(),
-            "chi_imp_incremental_emu_per_mol": self.chi_imp_incremental_emu_per_mol.tolist(),
+            "chi_f_local_kubo_emu_per_mol": (
+                self.chi_f_local_kubo_emu_per_mol.tolist() if self.chi_f_local_kubo_emu_per_mol is not None else None
+            ),
+            "chi_imp_incremental_emu_per_mol": (
+                self.chi_imp_incremental_emu_per_mol.tolist() if self.chi_imp_incremental_emu_per_mol is not None else None
+            ),
             "is_particle_hole_symmetric": self.is_particle_hole_symmetric,
             "noninteracting_resolvent_max_abs_error": self.noninteracting_resolvent_max_abs_error,
             "causality_max_violation_meV": self.causality_max_violation_meV,
@@ -1075,8 +1138,8 @@ def solve_finite_t_anderson_impurity(
 
     # Local f-orbital Kubo susceptibility and incremental impurity susceptibility
     n_t = temps.size
-    chi_f_loc = np.zeros(n_t, dtype=np.float64)
-    chi_imp_inc = np.zeros(n_t, dtype=np.float64)
+    chi_f_loc: np.ndarray | None = None
+    chi_imp_inc: np.ndarray | None = None
     if compute_susceptibility:
         if cpp_chi_orb0 is not None:
             chi_f_loc = cpp_chi_orb0
@@ -1104,15 +1167,45 @@ def solve_finite_t_anderson_impurity(
         chi_tot_zz = float(n_orb) * fg_res.thermodynamics.chi_spin_tensor_emu_per_mol[:, 2, 2]
         if abs(ub) <= 1.0e-14:
             betas = 1.0 / (KB_MEV_PER_K * temps)
-            # Non-interacting isolated bath Pauli susceptibility (g = 2):
-            # Var(M_{m,z}) = 1 / (2 cosh^2(beta * e_m / 2))
             ev_b_up = np.linalg.eigvalsh(h1p_up[1:, 1:])
             half_be = np.clip(0.5 * betas[:, None] * ev_b_up[None, :], -300.0, +300.0)
             sech_sq = 1.0 / (np.cosh(half_be) ** 2)
             chi_bath_0 = CHI_ION_MEV_TO_EMU_PER_MOL * betas * np.sum(0.5 * sech_sq, axis=1)
             chi_imp_inc = chi_tot_zz - chi_bath_0
         else:
-            chi_imp_inc = chi_f_loc.copy()
+            # Solve the exact isolated interacting bath (n_bath orbitals, U_bath = ub) for continuous chi_imp = chi_tot - chi_bath
+            b_hops = [(u - 1, v - 1, c) for u, v, c in hops if u >= 1 and v >= 1]
+            b_u_vec = np.full(nb, ub, dtype=np.float64)
+            c0_b, h_tab_b, up_qb, dn_qb = _compile_spinful_fermion_pauli_hamiltonian(
+                nb,
+                onsite_up_meV=np.diag(h1p_up)[1:],
+                onsite_dn_meV=np.diag(h1p_dn)[1:],
+                hop_bonds_up=b_hops,
+                hubbard_u_meV=b_u_vec,
+            )
+            dec_b = SectorDecomposition.from_pauli_fermion_hamiltonian(
+                h_tab_b,
+                const_shift_meV=c0_b,
+                up_qubits=up_qb,
+                down_qubits=dn_qb,
+                mu_meV=0.0,
+                num_sites=nb,
+                energy_unit="meV",
+                family="anderson_bath_finite_t",
+            )
+            sol_b = SectorResolvedThermalSolver(dec_b)
+            th_b = sol_b.solve(
+                temps,
+                method="exact_sector_lehmann",
+                compute_susceptibility=True,
+                include_van_vleck=False,
+                exact_sector_dim_cutoff=int(exact_sector_dim_cutoff),
+            )
+            chi_b_ten = getattr(th_b, "chi_spin_tensor_emu_per_mol", None)
+            if chi_b_ten is None:
+                chi_b_ten = th_b.chi_kubo_tensor_emu_per_mol
+            chi_bath_u = float(nb) * chi_b_ten[:, 2, 2]
+            chi_imp_inc = chi_tot_zz - chi_bath_u
 
     # Verification audits
     nonint_err: float | None = None
@@ -1507,13 +1600,27 @@ def run_ed_dmft(
             },
         )
     temp_k = float(temperature_K)
-    if temp_k <= 0.0:
-        raise ValueError("temperature_K must be > 0.")
+    if not (math.isfinite(temp_k) and temp_k > 0.0):
+        raise ValueError(f"temperature_K must be finite and > 0, got {temperature_K!r}.")
 
     u_val = float(U_meV)
     t_val = float(t_meV)
     tp_val = float(t_prime_meV)
     mu_val = (0.5 * u_val) if mu_meV is None else float(mu_meV)
+    for _nm, _vl in (
+        ("U_meV", u_val),
+        ("t_meV", t_val),
+        ("t_prime_meV", tp_val),
+        ("mu_meV", mu_val),
+        ("weight_power", float(weight_power)),
+        ("mixing", float(mixing)),
+        ("tol_meV", float(tol_meV)),
+        ("eta_broadening_meV", float(eta_broadening_meV)),
+    ):
+        if not math.isfinite(_vl):
+            raise ValueError(f"{_nm} must be finite, got {_vl!r}.")
+    ft_norm = _validate_dmft_fit_target(fit_target)
+    ig_norm = _validate_dmft_initial_guess(initial_guess)
     eps_imp_rel = -mu_val  # eps_d - mu = 0 - mu
 
     if lat == "bethe":
@@ -1554,9 +1661,9 @@ def run_ed_dmft(
                 n_matsubara=n_iw,
                 n_fit_matsubara=int(n_fit_matsubara),
                 weight_power=float(weight_power),
-                fit_target=str(fit_target).strip().lower(),
+                fit_target=ft_norm,
                 enforce_ph_mode=ph_mode,
-                initial_guess=str(initial_guess).strip().lower(),
+                initial_guess=ig_norm,
                 init_bath_eps=init_eb,
                 init_bath_v=init_vb,
                 mixing=float(mixing),
@@ -1580,10 +1687,18 @@ def run_ed_dmft(
         occ_fin = float(rc["occupancy"])
         docc_fin = float(rc["double_occupancy"])
         s2_fin = float(rc["local_moment_s2"])
-        chi_fin = float(rc["chi_local_kubo_emu_per_mol"])
+        chi_fin = float(rc["chi_local_kubo_emu_per_mol"]) if nb <= 6 else float("nan")
         sc_diff = float(rc["self_consistency_delta_diff_meV"])
         gloc_gimp_diff = float(rc["gloc_gimp_matsubara_max_diff"])
-        last_cost = float(rc["bath_fit_cost"])
+        last_cost = _compute_star_bath_fit_cost(
+            wn,
+            delta_bath_fin,
+            delta_tgt_fin,
+            n_fit_matsubara=int(n_fit_matsubara),
+            weight_power=float(weight_power),
+            fit_target=ft_norm,
+            eps_imp_rel_meV=eps_imp_rel,
+        )
         last_spread = float(rc["bath_fit_multistart_spread"])
         history = [dict(h) for h in rc["history"]]
         imp_method_fin = "exact_sector_lehmann" if nb <= 6 else "sector_ftlm"
@@ -1606,7 +1721,9 @@ def run_ed_dmft(
         )
         im_sig0 = float(np.imag(sig_fin[0]))
         im_sig1 = float(np.imag(sig_fin[1]))
-        if abs(u_val) <= 1.0e-12:
+        if d_bw <= 1.0e-12:
+            phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
+        elif abs(u_val) <= 1.0e-12:
             phase = "noninteracting_metal"
         elif z_fin < 0.12 and im_sig0 < 1.35 * im_sig1 and abs(occ_fin - 1.0) < 0.08:
             phase = "mott_insulator"
@@ -1614,6 +1731,12 @@ def run_ed_dmft(
             phase = "correlated_fermi_liquid"
 
         dmft_warnings_cpp: List[str] = []
+        n_fit_eff = min(n_iw, max(1, int(n_fit_matsubara)))
+        if d_bw > 1.0e-12 and float(wn[n_fit_eff - 1]) < 1.5 * d_bw:
+            dmft_warnings_cpp.append(
+                f"Matsubara bath fit window reaches only omega_{n_fit_eff - 1} = {float(wn[n_fit_eff - 1]):.2f} meV "
+                f"< 1.5 * D ({1.5 * d_bw:.2f} meV); increase n_matsubara and n_fit_matsubara for low-T convergence."
+            )
         if not converged:
             phase = f"unconverged_{phase}"
             dmft_warnings_cpp.append(
@@ -1678,8 +1801,7 @@ def run_ed_dmft(
             gl = _bethe_hilbert_transform(zeta, d_bw)
             dl = (t_val * t_val) * gl
         else:
-            assert eps_sq_grid is not None
-            gl = np.mean(1.0 / (zeta[:, None] - eps_sq_grid[None, :]), axis=1)
+            gl = _square_2d_gloc_exact(zeta, t_val, tp_val)
             dl = zeta - (1.0 / gl)
         return gl, dl
 
@@ -1817,12 +1939,23 @@ def run_ed_dmft(
     occ_fin = float(imp_final.impurity_occupancy[0])
     docc_fin = float(imp_final.impurity_double_occupancy[0])
     s2_fin = float(imp_final.impurity_local_moment_s2[0])
-    chi_fin = float(imp_final.chi_f_local_kubo_emu_per_mol[0])
+    chi_fin = float(imp_final.chi_f_local_kubo_emu_per_mol[0]) if imp_final.chi_f_local_kubo_emu_per_mol is not None else float("nan")
+    last_cost = _compute_star_bath_fit_cost(
+        wn,
+        delta_bath_fin,
+        delta_tgt_fin,
+        n_fit_matsubara=int(n_fit_matsubara),
+        weight_power=float(weight_power),
+        fit_target=ft_norm,
+        eps_imp_rel_meV=eps_imp_rel,
+    )
 
     # Phase diagnosis based on low-frequency self-energy slope and local DOS proxy -Im G_loc(i*w_0)
     im_sig0 = float(np.imag(sig_fin[0]))
     im_sig1 = float(np.imag(sig_fin[1]))
-    if abs(u_val) <= 1.0e-12:
+    if d_bw <= 1.0e-12:
+        phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
+    elif abs(u_val) <= 1.0e-12:
         phase = "noninteracting_metal"
     elif z_fin < 0.12 and im_sig0 < 1.35 * im_sig1 and abs(occ_fin - 1.0) < 0.08:
         # In a Mott insulator Im Sigma(i*w_0) ~ -C / w_0 is ~3x more negative than Im Sigma(i*w_1)!
@@ -1831,6 +1964,12 @@ def run_ed_dmft(
         phase = "correlated_fermi_liquid"
 
     dmft_warnings: List[str] = []
+    n_fit_eff_py = min(n_iw, max(1, int(n_fit_matsubara)))
+    if d_bw > 1.0e-12 and float(wn[n_fit_eff_py - 1]) < 1.5 * d_bw:
+        dmft_warnings.append(
+            f"Matsubara bath fit window reaches only omega_{n_fit_eff_py - 1} = {float(wn[n_fit_eff_py - 1]):.2f} meV "
+            f"< 1.5 * D ({1.5 * d_bw:.2f} meV); increase n_matsubara and n_fit_matsubara for low-T convergence."
+        )
     if not converged:
         phase = f"unconverged_{phase}"
         dmft_warnings.append(
@@ -1962,8 +2101,11 @@ def audit_ed_dmft_bath_sensitivity(
                         "phase_diagnosis": res.phase_diagnosis,
                     }
                 )
-            if len(branch_z_by_guess) >= 2 and (max(branch_z_by_guess.values()) - min(branch_z_by_guess.values())) > 0.15:
-                hysteresis = True
+            conv_z = [r["z"] for r in runs[-len(initial_guesses):] if r["converged"]]
+            if len(conv_z) >= 2:
+                z_lo, z_hi = min(conv_z), max(conv_z)
+                if (z_hi - z_lo) > 0.05 or ((z_hi / max(1.0e-9, z_lo)) > 3.0 and (z_hi - z_lo) > 0.02):
+                    hysteresis = True
 
     return DMFTBathSensitivityAudit(
         lattice=str(lattice),
@@ -2198,8 +2340,19 @@ def _evaluate_bilayer_rung_cluster_observables(
     # <n_-> = 0.5 * (<n_0 + n_1> - sum_s <c_{0,s}^dag c_{1,s} + c_{1,s}^dag c_{0,s}>)
     n_plus = 0.5 * (n01_tot + hop01_avg)
     n_minus = 0.5 * (n01_tot - hop01_avg)
-    # Rescale total cluster+bath susceptibility to per-correlated-site if bath=0, or use cluster sites
-    chi_site = float(th.chi_iso_emu_per_mol[0]) * (float(decomp.num_sites) / 2.0)
+    # Cluster-only rung spin Kubo susceptibility per correlated site: (1/2) * chi_Kubo(M_{0,z} + M_{1,z})
+    op_m_rung = InterSectorOperator.fermion_magnetic_moment(decomp, axis="z", orbitals=(0, 1))
+    th_spin_rung = solver.solve(
+        [float(temperature_K)],
+        method="exact_sector_lehmann",
+        probe_operator_b=op_m_rung,
+        omegas_meV=np.array([-1.0, 0.0, 1.0]),
+        eta_broadening_meV=0.25,
+        compute_susceptibility=False,
+        include_van_vleck=False,
+    )
+    assert th_spin_rung.chi_kubo_from_spectrum_ion_meV_inv is not None
+    chi_site = 0.5 * CHI_ION_MEV_TO_EMU_PER_MOL * float(th_spin_rung.chi_kubo_from_spectrum_ion_meV_inv[0])
 
     return {
         "s0_dot_s1": float(s0_dot_s1),
@@ -2346,8 +2499,7 @@ def run_bilayer_rung_cdmft(
             gl = _bethe_hilbert_transform(zeta, d_bw)
             dl = (t_val * t_val) * gl
         else:
-            assert eps_sq_grid is not None
-            gl = np.mean(1.0 / (zeta[:, None] - eps_sq_grid[None, :]), axis=1)
+            gl = _square_2d_gloc_exact(zeta, t_val, tp_val)
             dl = zeta - (1.0 / gl)
         return gl, dl
 
@@ -2451,7 +2603,9 @@ def run_bilayer_rung_cdmft(
                     "n_antibonding": float(d_c["rung_n_antibonding"][0]),
                     "pair_weight_eq": float(d_c["rung_pair_weight_eq"][0]),
                     "chi_pair_kubo_per_meV": float(d_c["rung_chi_pair_kubo_per_meV"][0]),
-                    "chi_total_per_rung_site_emu_per_mol": 0.5 * float(d_c["chi_tot_zz_emu_per_mol"][0]),
+                    "chi_total_per_rung_site_emu_per_mol": float(d_c["rung_chi_spin_per_site_emu_per_mol"][0])
+                    if "rung_chi_spin_per_site_emu_per_mol" in d_c
+                    else 0.5 * float(d_c["chi_tot_zz_emu_per_mol"][0]),
                 }
             return (
                 np.asarray(d_c["greens_matsubara"], dtype=np.complex128)[0],
@@ -2644,13 +2798,22 @@ def run_bilayer_rung_cdmft(
 
     s0s1 = obs["s0_dot_s1"]
 
-    if abs(u_val) <= 1.0e-12 and abs(jperp_val) <= 1.0e-12:
+    is_band_insulator = (
+        abs(layer_occ - 1.0) < 0.05
+        and (
+            abs(tperp_val) > d_bw + 1.0e-9
+            or (-float(np.imag(g00_f[0])) < 0.05 / max(1.0e-6, d_bw + abs(tperp_val)) and min(zp, zm) > 0.5)
+        )
+    )
+    if is_band_insulator:
+        regime = "bonding_antibonding_band_insulator"
+    elif abs(u_val) <= 1.0e-12 and abs(jperp_val) <= 1.0e-12:
         regime = "noninteracting_bilayer_metal"
     elif s0s1 < -0.45 and abs(layer_occ - 1.0) < 0.05:
         regime = "interlayer_rung_singlet_dimer_insulator"
     elif min(zp, zm) < 0.12 and abs(layer_occ - 1.0) < 0.05:
         regime = "correlated_bilayer_mott_regime"
-    elif s0s1 < -0.25:
+    elif s0s1 < -0.25 and abs(layer_occ - 1.0) >= 0.05:
         regime = "doped_rung_singlet_correlated_metal"
     else:
         regime = "correlated_bilayer_fermi_liquid"
@@ -2756,19 +2919,52 @@ def compare_bilayer_cdmft_and_clusters(
     local rung-singlet formation (``<S_0 . S_1>``) from non-local site-disjoint ``s_+-``
     interlayer pair correlations ``P_perp^{conn}(r != r')``.
     """
+    target_filling = 1.0 - float(hole_doping)
     records: List[Dict[str, Any]] = []
     for jp in J_perp_values_meV:
-        cdmft_res = run_bilayer_rung_cdmft(
-            U_meV=float(U_meV),
-            t_meV=float(t_meV),
-            t_perp_meV=float(t_perp_meV),
-            J_perp_meV=float(jp),
-            temperature_K=float(temperature_K),
-            lattice="square_2d",
-            n_bath=int(n_bath),
-            max_iter=30,
-            seed=int(seed),
-        )
+        if abs(target_filling - 1.0) <= 1.0e-6:
+            mu_solve = 0.5 * float(U_meV)
+            cdmft_res = run_bilayer_rung_cdmft(
+                U_meV=float(U_meV),
+                t_meV=float(t_meV),
+                t_perp_meV=float(t_perp_meV),
+                J_perp_meV=float(jp),
+                mu_meV=mu_solve,
+                temperature_K=float(temperature_K),
+                lattice="square_2d",
+                n_bath=int(n_bath),
+                max_iter=30,
+                seed=int(seed),
+            )
+        else:
+            mu_lo = 0.5 * float(U_meV) - (2.0 * abs(float(U_meV)) + 6.0 * abs(float(t_meV)) + 2.0 * abs(float(t_perp_meV)) + 2.0)
+            mu_hi = 0.5 * float(U_meV) + (2.0 * abs(float(U_meV)) + 6.0 * abs(float(t_meV)) + 2.0 * abs(float(t_perp_meV)) + 2.0)
+            if target_filling < 1.0:
+                mu_hi = 0.5 * float(U_meV)
+            else:
+                mu_lo = 0.5 * float(U_meV)
+            cdmft_res = None
+            for _bi in range(14):
+                mu_mid = 0.5 * (mu_lo + mu_hi)
+                cdmft_res = run_bilayer_rung_cdmft(
+                    U_meV=float(U_meV),
+                    t_meV=float(t_meV),
+                    t_perp_meV=float(t_perp_meV),
+                    J_perp_meV=float(jp),
+                    mu_meV=mu_mid,
+                    temperature_K=float(temperature_K),
+                    lattice="square_2d",
+                    n_bath=int(n_bath),
+                    max_iter=25,
+                    seed=int(seed),
+                )
+                if abs(cdmft_res.layer_occupancy - target_filling) <= 0.008:
+                    break
+                if cdmft_res.layer_occupancy < target_filling:
+                    mu_lo = mu_mid
+                else:
+                    mu_hi = mu_mid
+            assert cdmft_res is not None
         cluster_entries: List[Dict[str, Any]] = []
         for lx, ly in cluster_geometries:
             n_sites = int(lx) * int(ly) * 2

@@ -1351,6 +1351,7 @@ class FermionicLatticeModel:
 
         if self.spinful:
             v_bonds = self.nn_bonds() if abs(self.V) > 1e-15 else []
+            vp_bonds = self.nnn_bonds() if abs(self.V_prime) > 1e-15 else []
 
             def solve_spinful_sector(
                 nu_cnt: int,
@@ -1375,6 +1376,14 @@ class FermionicLatticeModel:
                 if v_bonds:
                     for bi, bj in v_bonds:
                         dmat += self.V * (
+                            (uo[:, bi] * uo[:, bj])[:, None]
+                            + (do[:, bi] * do[:, bj])[None, :]
+                            + np.outer(uo[:, bi], do[:, bj])
+                            + np.outer(uo[:, bj], do[:, bi])
+                        )
+                if vp_bonds:
+                    for bi, bj in vp_bonds:
+                        dmat += self.V_prime * (
                             (uo[:, bi] * uo[:, bj])[:, None]
                             + (do[:, bi] * do[:, bj])[None, :]
                             + np.outer(uo[:, bi], do[:, bj])

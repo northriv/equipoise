@@ -97,6 +97,8 @@ def _resolve_g_And_vv(
 ) -> Tuple[np.ndarray, np.ndarray]:
     if g_tensor_override is not None:
         g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+    elif isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
+        g_mat = np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
     elif (
         isinstance(spec.metadata, Mapping)
         and isinstance(spec.metadata.get("operator_dictionary"), Mapping)

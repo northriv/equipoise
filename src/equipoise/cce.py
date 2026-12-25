@@ -137,7 +137,7 @@ def get_cce_host_preset(
     Returns literature-calibrated host-defect `CCESpec` presets for `pyCCE` and Kanai et al.
     (*PNAS* **119**, e2121808119 (2022)) coherence comparisons:
       - `'diamond_nv_minus'` (`'diamond'`, `'nv_minus'`): `NV^-` along `[111]` in natural diamond (`1.07% 13C`)
-      - `'4h_sic_divacancy'` (`'4h_sic'`, `'sic'`): axial `hh` `V_Si V_C^0` divacancy along `[0001]` in `4H-SiC`
+      - `'4h_sic_divacancy'` (`'4h_sic'`, `'sic'`): axial `kk` `V_Si V_C^0` divacancy (`(0,0,0)` & `(0,0,0.1875c)`) along `[0001]` in `4H-SiC`
       - `'silicon_donor'` (`'silicon'`, `'si'`): substitutional `S = 1/2` spin in natural silicon (`4.68% 29Si`)
       - `'hbn_vb_minus'` (`'hbn'`, `'vb_minus'`): negatively charged boron vacancy `V_B^-` along `[0001]` in `hBN`
     """
@@ -196,10 +196,11 @@ def get_cce_host_preset(
             seed=int(seed),
         )
     elif key in ("silicon_donor", "silicon", "si", "si_spin_half", "silicon_defect", "si_t_center"):
-        # Note: in cubic diamond-lattice Si, [001] has 4 equivalent nearest-neighbor directions and
-        # sets the standard high-field reference orientation of Abe et al. (PRB 2010) & Kanai et al. (PNAS 2022).
-        # 'silicon_defect' / 'si_t_center' uses S=1 (0, -1) matching Kanai et al. (PNAS 2022) standardized S=1 benchmark (~2.1 ms),
-        # while 'silicon_donor' uses S=1/2 (+1/2, -1/2).
+        # Note: in cubic diamond-lattice Si, [001] has 4 equivalent nearest-neighbor directions
+        # (Abe et al. PRB 2010); for S=1 (0, -1) with B || [001], CCE-2 yields T2 ~ 2.0 ms,
+        # whereas B || [111] yields ~1.1 ms (below 4H-SiC ~1.35 ms). In Kanai et al. (PNAS 2022,
+        # arXiv:2102.02986 Fig. 1b, S=1/2 at 5 T), 4H-SiC (1.35(9) ms) > Si (1.24(23) ms) > diamond (0.97(12) ms).
+        # 'silicon_donor' uses S=1/2 (+1/2, -1/2) with point-dipole hyperfine only (see CO-11 warning).
         ax = (0.0, 0.0, 1.0)
         b_vec = _resolve_b_vec(ax)
         b_norm = math.sqrt(b_vec[0] ** 2 + b_vec[1] ** 2 + b_vec[2] ** 2)
@@ -229,24 +230,27 @@ def get_cce_host_preset(
         # a1 = (a, 0, 0), a2 = (-a/2, a*sqrt(3)/2, 0) -> (1/3)*a1 + (2/3)*a2 = (0, a/sqrt(3), 0)
         b1_cart = (0.0, a_hbn / math.sqrt(3.0), 0.25 * c_hbn)
         ax = (0.0, 0.0, 1.0)
+        b_vec_hbn = _resolve_b_vec(ax)
+        b_mag_hbn = math.sqrt(b_vec_hbn[0] ** 2 + b_vec_hbn[1] ** 2 + b_vec_hbn[2] ** 2)
+        t_max_hbn = 0.09 if b_mag_hbn >= 0.5 else (0.015 if b_mag_hbn >= 0.1 else 0.0015)
         base = CCESpec(
             preset_name="hbn_vb_minus",
             structure_or_cif="hbn",
             center_cart_A=b1_cart,
             exclude_positions_A=(b1_cart,),
-            # Dense 100% spin-full bath: r_bath = 9.5 A encloses ~360 spins, r_pair = 4.5 A captures 1st-4th neighbor shells
-            bath_radius_A=9.5,
+            # Dense 100% spin-full bath: r_bath = 12.5 A with max_pairs=35000 avoids pair truncation at 5 T
+            bath_radius_A=12.5,
             pair_cutoff_A=4.5,
             triple_cutoff_A=2.8,
             order=int(order),
-            max_pairs=2500,
+            max_pairs=35000,
             qubit_ms=(0.0, -1.0),
             g_electron=2.0000,
             quantization_axis=ax,
-            b_ext_T=_resolve_b_vec(ax),
+            b_ext_T=b_vec_hbn,
             quadrupole_cq_MHz_by_isotope={"11B": 2.90, "10B": 6.05, "14N": 0.14},
             quadrupole_axis=ax,
-            default_max_time_ms=0.09,
+            default_max_time_ms=t_max_hbn,
             n_realizations=min(int(n_realizations), 8),
             seed=int(seed),
         )
@@ -389,16 +393,10 @@ def _batched_hahn_echo_coherence(
 
 def _stabilize_irreducible_factor(raw_tilde: np.ndarray, denom: np.ndarray) -> np.ndarray:
     """
-    `pyCCE`-compatible stabilization of `\tilde{L}_C(t) = L_C(t) / denom(t)` near isolated low-field
-    ESEEM nodes (`|denom| -> 0`): clamps unphysical `|\tilde{L}_C| > 1` overshoot back onto the unit
-    disk while leaving smooth decay (`|\tilde{L}_C| <= 1`) completely untouched.
+    Guards `\tilde{L}_C(t) = L_C(t) / denom(t)` against exact zero-denominator nodes (`|denom| <= 1e-12`)
+    without clamping valid `|\tilde{L}_C| > 1` ratios that are required for exact cluster cancellation.
     """
-    out = np.where(np.abs(denom) > 1.0e-4, raw_tilde, 1.0 + 0.0j)
-    mag = np.abs(out)
-    over = mag > 1.0
-    if np.any(over):
-        out = np.where(over, out / np.maximum(1.0, mag), out)
-    return out
+    return np.where(np.abs(denom) > 1.0e-12, raw_tilde, 1.0 + 0.0j)
 
 
 def _resolve_cce_axes(spec: CCESpec) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -436,12 +434,23 @@ def _pack_bath_for_cpp(
         "override_a_Hz": None,
     }
     if custom_site_hyperfine_Hz:
+        n_cand = int(bath.get("n_candidate_lattice_sites", n_spins))
+        site_ids = bath.get("lattice_site_indices")
+        lat_to_spin = (
+            {int(lat_i): s_i for s_i, lat_i in enumerate(site_ids)}
+            if site_ids is not None
+            else {s_i: s_i for s_i in range(n_spins)}
+        )
         ov_idx: List[int] = []
         ov_mat: List[np.ndarray] = []
         for idx_s, a_ov in custom_site_hyperfine_Hz.items():
             ii = int(idx_s)
-            if 0 <= ii < n_spins:
-                ov_idx.append(ii)
+            if ii < 0 or ii >= n_cand:
+                raise ValueError(
+                    f"custom_site_hyperfine_Hz lattice site index {ii} out of range [0, {n_cand})."
+                )
+            if ii in lat_to_spin:
+                ov_idx.append(int(lat_to_spin[ii]))
                 ov_mat.append(np.asarray(a_ov, dtype=np.float64).reshape(3, 3))
         if ov_idx:
             d["override_indices"] = ov_idx
@@ -533,9 +542,21 @@ def evaluate_cce_realization(
 
     a_tensors_Hz = compute_hyperfine_dipole_tensors_Hz(pos_A, gammas, g_electron=spec.g_electron)
     if custom_site_hyperfine_Hz:
+        n_cand = int(bath.get("n_candidate_lattice_sites", n_spins))
+        site_ids = bath.get("lattice_site_indices")
+        lat_to_spin = (
+            {int(lat_i): s_i for s_i, lat_i in enumerate(site_ids)}
+            if site_ids is not None
+            else {s_i: s_i for s_i in range(n_spins)}
+        )
         for idx_s, a_ov in custom_site_hyperfine_Hz.items():
-            if 0 <= int(idx_s) < n_spins:
-                a_tensors_Hz[int(idx_s)] = np.asarray(a_ov, dtype=np.float64).reshape(3, 3)
+            ii = int(idx_s)
+            if ii < 0 or ii >= n_cand:
+                raise ValueError(
+                    f"custom_site_hyperfine_Hz lattice site index {ii} out of range [0, {n_cand})."
+                )
+            if ii in lat_to_spin:
+                a_tensors_Hz[int(lat_to_spin[ii])] = np.asarray(a_ov, dtype=np.float64).reshape(3, 3)
 
     # Secular hyperfine field vector a_n = z_e . A_n [Hz] (shape (N, 3))
     a_vecs_Hz = np.einsum("u,nuv->nv", z_e, a_tensors_Hz)
@@ -921,8 +942,16 @@ def fit_cce_stretched_exponential(
     else:
         t_fit, y_fit = t, y_raw
 
-    # Initial T2 seed from 1/e crossing (or log extrapolation if curve hasn't reached 1/e yet)
+    # Initial T2 seed from 1/e crossing; if the curve never decayed appreciably, report inf!
     inv_e = math.exp(-1.0)
+    if float(np.min(y_fit)) > 0.995:
+        return {
+            "T2_ms": float("inf"),
+            "T2_us": float("inf"),
+            "stretch_exponent": float("nan"),
+            "fit_rmse": 0.0,
+            "eseem_modulated": is_modulated,
+        }
     below = np.where(y_fit <= inv_e)[0]
     if below.size > 0:
         ib = int(below[0])
@@ -985,9 +1014,37 @@ def compute_cce_hahn_echo_t2(
             p_nm = str(merged.pop("preset_name"))
             sp = get_cce_host_preset(p_nm, **merged)
         else:
-            sp = CCESpec(**{k: v for k, v in merged.items() if k in CCESpec.__dataclass_fields__})
+            if "b_field_T" in merged and "b_ext_T" not in merged:
+                bf = merged.pop("b_field_T")
+                if isinstance(bf, (int, float)):
+                    q_ax_in = merged.get("quantization_axis") or (0.0, 0.0, 1.0)
+                    ax_a = np.asarray(q_ax_in, dtype=np.float64).reshape(3)
+                    ax_a = ax_a / max(1.0e-15, float(np.linalg.norm(ax_a)))
+                    merged["b_ext_T"] = tuple(float(bf) * float(c) for c in ax_a)
+                else:
+                    merged["b_ext_T"] = tuple(float(c) for c in bf)
+            valid_fields = set(CCESpec.__dataclass_fields__.keys())
+            unknown_keys = sorted(k for k in merged if k not in valid_fields)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown CCESpec keys {unknown_keys}; valid keys: {sorted(valid_fields)}."
+                )
+            sp = CCESpec(**merged)
     else:
         raise TypeError(f"Expected CCESpec, preset name, or dict, got {type(spec_or_preset).__name__}.")
+
+    if not (1 <= int(sp.order) <= 4):
+        raise ValueError(f"CCE order must be in {{1, 2, 3, 4}}, got {sp.order}.")
+
+    import warnings as _warnings
+    if sp.preset_name == "silicon_donor":
+        _warnings.warn(
+            "silicon_donor preset uses a point-dipole electron spin approximation without the extended "
+            "6-valley Kohn-Luttinger shallow-donor Fermi-contact envelope; for quantitative Si:P T2 "
+            "provide DFT/Kohn-Luttinger custom_site_hyperfine_Hz.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     if times_ms is None:
         t_arr = np.linspace(0.0, float(sp.default_max_time_ms), max(9, int(n_time_points)), dtype=np.float64)
@@ -1088,9 +1145,29 @@ def compute_cce_hahn_echo_t2(
 
     env_mean = np.abs(coh_mean)
     fit_main = fit_cce_stretched_exponential(t_arr, env_mean)
+    if not math.isfinite(float(fit_main["T2_ms"])):
+        _warnings.warn(
+            "Hahn-echo coherence did not decay appreciably on the simulated time window; returning T2 = inf.",
+            UserWarning,
+            stacklevel=2,
+        )
+    elif t_arr.size >= 3 and float(env_mean[1]) < math.exp(-1.0):
+        _warnings.warn(
+            f"Coherence decayed below 1/e within the first time step (L(t_1={float(t_arr[1]):.4g} ms) = "
+            f"{float(env_mean[1]):.3f}); supply a finer/shorter times_ms grid to resolve T2 accurately.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if pair_counts and max(pair_counts) >= int(sp.max_pairs):
+        _warnings.warn(
+            f"CCE nuclear pair count hit max_pairs={int(sp.max_pairs)} cap; increase max_pairs or "
+            "reduce bath_radius_A / pair_cutoff_A for converged T2.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Leave-one-realization-out Jackknife uncertainty on T2 and stretch exponent n
-    if n_r > 1:
+    if n_r > 1 and math.isfinite(float(fit_main["T2_ms"])):
         tot_c = np.sum(coh_reals, axis=0)
         jk_t2 = np.zeros(n_r, dtype=np.float64)
         jk_n = np.zeros(n_r, dtype=np.float64)
@@ -1104,8 +1181,8 @@ def compute_cce_hahn_echo_t2(
         t2_se_ms = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_t2 - t2_bar) ** 2))))
         n_se = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_n - n_bar) ** 2))))
     else:
-        t2_se_ms = 0.0
-        n_se = 0.0
+        t2_se_ms = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")
+        n_se = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")
 
     return {
         "spec": sp.to_dict(),

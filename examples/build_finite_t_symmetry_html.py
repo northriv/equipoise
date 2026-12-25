@@ -203,11 +203,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
     <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Two purification curves in tab 1 and the classical specific heat in tab 3 are wrong.</p>
+      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Two purification curves in tab 1 are wrong.</p>
       <p style="margin:0; margin-top:6px;"><b>Tab 1, left panel.</b> The purification curve of the specific heat is wrong at low temperature because its bond dimension (20) is too small: it shows 3.52, 2.79 and 2.09 J/(mol·K) at 2.5, 4 and 6.5 K, where the exact values are 2.11, 2.25 and 1.96. Its internal energy is about 2 % too high at the same temperatures. The exact curve in the same panel is correct. The METTS points are averages over only 16 samples and have no error bars: they scatter around the exact curve by up to 39 % in the internal energy and 36 % in <code>χ_zz</code> (both at 40 K).</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 3, right panel.</b> The classical specific-heat curves were computed on a <code>6×6</code> cluster that is open in one direction, although the quantum curves next to them are for periodic clusters. The panel does not say so.</p>
-      <p style="margin:0; margin-top:6px;">For a periodic <code>6×6</code> triangular lattice, <code>C_v</code> is about 12 % higher than drawn at 5.5 K and above, 37 % higher at 2.5 K and 5 % lower at 1.25 K. For kagome the difference is 4 to 6 % at high temperature. The peak of 1.36 near 1.25 K quoted in the text is drawn as 1.31, and its height and position depend on the cluster size.</p>
-      <p style="margin:0; margin-top:6px;">The contrast between the quantum and the classical curves does not change. The quantum curves and the magnetization curves of tab 3, and tab 2, are not affected. In the text of the magnetization panel, <code>m/m_sat = h/(9J)</code> should be <code>h/(4.5J)</code>; the drawn line is correct. The curves will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP24 and WP29).</p>
+      <p style="margin:0; margin-top:6px;">Tabs 2 and 3 are not affected. The curves will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP29).</p>
     </div>
 
     <details class="eq-spec-box" open>
@@ -328,7 +326,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="grid-2">
         <div class="card">
           <h3>Triangular 1/3 (uud) magnetization plateau: quantum zero-point vs classical order-by-disorder</h3>
-          <p>At <code>T = 0</code>, classical <code>O(3)</code> coplanar spin configurations are continuously degenerate at every field, giving a featureless straight line <code>m/m_sat = h/(9J)</code> (dashed gray). Quantum <code>S = 1/2</code> zero-point fluctuations stabilize a wide <code>m/m_sat = 1/3</code> up-up-down plateau even at <code>T = 0</code> (cyan), whereas classical spins require finite thermal entropy (coral, <code>T = 0.18 K</code>) to select the collinear state before melting at higher temperature (<code>T = 2.0 K</code>).</p>
+          <p>At <code>T = 0</code>, classical <code>O(3)</code> coplanar spin configurations are continuously degenerate at every field, giving a featureless straight line <code>m/m_sat = h/(9JS) = h/(4.5J)</code> for <code>S = 1/2</code> (dashed gray). Quantum <code>S = 1/2</code> zero-point fluctuations stabilize a wide <code>m/m_sat = 1/3</code> up-up-down plateau even at <code>T = 0</code> (cyan), whereas classical spins require finite thermal entropy (coral, <code>T = 0.18 K</code>) to select the collinear state before melting at higher temperature (<code>T = 2.0 K</code>).</p>
           <canvas id="cv-qc-plat" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Quantum S = 1/2 T = 0 (bernu_12 Exact U(1)_Sz)</span>
@@ -341,7 +339,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-qc-cv">Specific heat per spin C_v(T) / R: quantum Third Law vs classical zero-mode equipartition</h3>
           <p id="desc-qc-cv"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The classical curves contain a known error; see the note at the top of the page.</p>
           <canvas id="cv-qc-cv" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Quantum S = 1/2 cTPQ: C_v(T) / R (→ 0 as T → 0)</span>
@@ -617,7 +614,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById("meth-qc-cv").innerHTML = "<b>Model</b> 2D Kagome Heisenberg antiferromagnet (<code>J = 1.5 meV</code>). <b>Method</b> <code>2×2</code> (<code>N = 12</code>) exact conserved-<code>U(1)_Sz</code> quantum thermodynamics vs <code>6×6</code> (<code>N = 108</code>) parallel-tempering classical <code>O(3)</code> MC. <b>Status</b> quantum vs classical statistical mechanics comparison. <b>Code</b> <code>classical_mc.run_classical_spin_mc</code>";
       } else {
         document.getElementById("title-qc-cv").textContent = "2D Triangular specific heat C_v(T) / R: quantum Third-Law decay vs classical Z₂-vortex & equipartition";
-        document.getElementById("desc-qc-cv").innerHTML = "On the 2D triangular lattice, classical <code>O(3)</code> spins exhibit the Kawamura–Miyashita <code>Z₂</code>-vortex peak (<code>C_v / k_B ≈ 1.36</code> near <code>T ≈ 1.25 K ≈ 0.29 J S²</code>) before settling onto two-mode harmonic equipartition <code>C_v / k_B → 1.00</code>, whereas quantum <code>S = 1/2</code> <code>cTPQ</code> decays to <code>0</code>.";
+        const triPeakCv = Math.max(...L.classical_cv_over_R);
+        document.getElementById("desc-qc-cv").innerHTML = `On the 2D triangular lattice (<code>6×6</code> periodic torus), classical <code>O(3)</code> spins exhibit the Kawamura–Miyashita <code>Z₂</code>-vortex peak (<code>C_v / k_B ≈ ${triPeakCv.toFixed(2)}</code> on this <code>6×6</code> cluster near <code>T ≈ 1.25 K ≈ 0.29 J S²</code>; peak height and position depend on cluster size) before settling onto two-mode harmonic equipartition <code>C_v / k_B → 1.00</code>, whereas quantum <code>S = 1/2</code> <code>cTPQ</code> decays to <code>0</code>.`;
         document.getElementById("meth-qc-cv").innerHTML = "<b>Model</b> 2D Triangular Heisenberg antiferromagnet (<code>J = 1.5 meV</code>). <b>Method</b> <code>bernu_12</code> quantum <code>U(1)_Sz</code> <code>cTPQ</code> vs <code>6×6</code> (<code>N = 36</code>) parallel-tempering classical <code>O(3)</code> MC. <b>Status</b> quantum vs classical statistical mechanics comparison. <b>Code</b> <code>classical_mc.run_classical_spin_mc</code>";
       }
       const logT = ts.map((v) => Math.log10(v));

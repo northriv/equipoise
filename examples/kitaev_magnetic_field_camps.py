@@ -211,13 +211,13 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
         ]
         dsf_h_points = [0.00, 0.45, 0.73, 0.90, 1.14, 1.50]
         chi_low, chi_high = 20, 48
-        chi_p24, chi_p30, chi_p36 = 48, 48, 44
-        sweeps_18, sweeps_cyl, sweeps_p36 = 15, 15, 14
-        trials_18, trials_cyl, trials_p36 = 5, 4, 3
+        chi_p24, chi_p30, chi_p36 = 64, 48, 44
+        sweeps_18, sweeps_cyl, sweeps_p36 = 15, 18, 14
+        trials_18, trials_cyl, trials_p36 = 5, 6, 3
         coop_18, coop_cyl, coop_p36 = 3, 3, 2
         chi_scan_list = [4, 8, 12, 16, 24, 32, 48, 64]
         magic_samples_18, magic_samples_cyl = 6144, 4096
-        ed_max_iter, dsf_krylov = 220, 100
+        ed_max_iter, dsf_krylov = 450, 300
 
     print(
         f"Running High-Precision AFM Kitaev [111] CAMPS Suite (HAS_CPP={HAS_CPP}, quick={quick}, N_h={len(h_grid)})...",
@@ -350,8 +350,8 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
                 "flux_camps28": float(rch["mean_flux"]),
                 "nn_flux_corr_ed": float(ed["nn_flux_corr"]),
                 "nn_flux_corr_camps": float(rch["nn_flux_corr"]),
-                "mag111_ed": 2.0 * float(ed["mag_c_star"]),
-                "mag111_camps28": 2.0 * float(rch["mag_c_star"]),
+                "mag111_ed": 0.0 if abs(hv) < 1e-12 else 2.0 * float(ed["mag_c_star"]),
+                "mag111_camps28": 0.0 if abs(hv) < 1e-12 else 2.0 * float(rch["mag_c_star"]),
                 "winning_frame": rch.get("winning_frame", "camps_flux"),
             }
         )
@@ -463,7 +463,7 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
                 seed=sd_c,
             )
             rows_c = []
-            mags_c = [2.0 * float(r["mag_c_star"]) for r in res_c]
+            mags_c = [0.0 if abs(h_grid[idx_h]) < 1e-12 else 2.0 * float(r["mag_c_star"]) for idx_h, r in enumerate(res_c)]
             flxs_c = [float(r["mean_flux"]) for r in res_c]
             chi_mc = _central_diff(h_grid, mags_c)
             dflx_c = [-v for v in _central_diff(h_grid, flxs_c)]
@@ -629,7 +629,7 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         f'<rect x="{x_hc1:.1f}" y="{ay0}" width="{max(0.0, x_hc2 - x_hc1):.1f}" height="{ah}" fill="#fef3c7" opacity="0.55"/>'
     )
     svg.append(f'<text x="{0.5 * (ax0 + x_hc1) - 32:.1f}" y="{ay0 + ah - 10:.1f}" fill="#0f766e" font-size="9.2" font-weight="700">Chiral Kitaev QSL</text>')
-    svg.append(f'<text x="{0.5 * (x_hc1 + x_hc2) - 46:.1f}" y="{ay0 + ah - 10:.1f}" fill="#b45309" font-size="9.1" font-weight="700">Gapless U(1) QSL</text>')
+    svg.append(f'<text x="{0.5 * (x_hc1 + x_hc2) - 52:.1f}" y="{ay0 + ah - 10:.1f}" fill="#b45309" font-size="8.6" font-weight="700">Lit. U(1) QSL guide</text>')
     svg.append(f'<text x="{0.5 * (x_hc2 + ax0 + aw) - 36:.1f}" y="{ay0 + ah - 10:.1f}" fill="#475569" font-size="9.2" font-weight="700">[111] Polarized</text>')
 
     for exp_y in (-7, -6, -5, -4, -3, -2, -1):
@@ -849,10 +849,22 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
         svg.append(f'<polyline fill="none" stroke="{col_w}" stroke-width="{sw_w}"{d_attr} points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_w) + '"/>')
         svg.append(f'<polyline fill="none" stroke="{col_m}" stroke-width="{sw_w}"{d_attr} points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts_m) + '"/>')
         if show_dots:
-            for x, y in pts_w:
-                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_w}"/>')
-            for x, y in pts_m:
-                svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_m}"/>')
+            for r_row, (x, y) in zip(s_rows, pts_w):
+                e_tot = abs(float(r_row.get("energy_per_spin", 1.0))) * 36.0
+                var_tot = float(r_row.get("variance_per_spin", 0.0)) * 36.0
+                rel_v = var_tot / max(1e-12, e_tot * e_tot)
+                if rel_v > 5.0e-4:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.4" fill="#ffffff" stroke="{col_w}" stroke-width="1.2"/>')
+                else:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_w}"/>')
+            for r_row, (x, y) in zip(s_rows, pts_m):
+                e_tot = abs(float(r_row.get("energy_per_spin", 1.0))) * 36.0
+                var_tot = float(r_row.get("variance_per_spin", 0.0)) * 36.0
+                rel_v = var_tot / max(1e-12, e_tot * e_tot)
+                if rel_v > 5.0e-4:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.4" fill="#ffffff" stroke="{col_m}" stroke-width="1.2"/>')
+                else:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_m}"/>')
 
     # Susceptibility dm_[111]/dh and 0.2 * (-d<W_p>/dh) on largest available cylinder
     ref_sus = scan36 if scan36 else (scan30 if scan30 else scan18)
@@ -1015,10 +1027,134 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
             raise RuntimeError("Requires `rsvg-convert` or macOS `qlmanage` to rasterize PNG.")
 
 
+def refresh_converged_suite(data: dict) -> dict:
+    """Recompute converged 2^18 Lanczos ED (max_iter=450 on transition window) + S(q=0,w) (n_krylov=300),
+    P=18 CAMPS low-field gaps, converged P=24 transition-window CAMPS (chi=56), and time-reversal-clean h=0 susceptibilities."""
+    if not HAS_CPP:
+        raise RuntimeError("--refresh-converged requires compiled equipoise_cpp extension.")
+    t0 = time.perf_counter()
+    scan18 = data["scan_18"]
+    h_grid = [float(r["h"]) for r in scan18]
+    b_fields = _b_fields_pauli_to_spin_half(h_grid)
+    eye3 = np.eye(3, dtype=np.float64)
+    w_grid = np.asarray(data["dynamical_sqw_18"]["omegas"], dtype=np.float64)
+    dsf_set = {round(float(c["h"]), 4) for c in data["dynamical_sqw_18"]["curves"]}
+
+    dynamical_sqw_18 = {"omegas": [round(float(x), 4) for x in w_grid], "curves": []}
+    for idx_h, hv in enumerate(h_grid):
+        rec = scan18[idx_h]
+        if abs(hv) < 1e-12:
+            rec["mag111_ed"] = 0.0
+            rec["mag111_camps28"] = 0.0
+        in_trans = 0.65 <= hv <= 0.82
+        in_dsf = round(hv, 4) in dsf_set
+        if not (in_trans or in_dsf):
+            continue
+        m18 = cpp.JKGammaJ3CampsCpp(3, 3, 0.0, 4.0, 0.0, 0.0, b_fields[idx_h], eye3, 1.0, False, True)
+        if in_trans:
+            ed = m18.exact_lanczos_ed(compute_gap=True, max_iter=450, tol=1e-12, seed=42 + idx_h)
+            e_ed = float(ed["energy"])
+            s_ed = float(ed["half_cut_entropy"])
+            rec["e_ed_per_spin"] = e_ed / 18.0
+            rec["ed_gap"] = float(ed["gap"])
+            rec["s_half_ed"] = s_ed
+            rec["flux_ed"] = float(ed["mean_flux"])
+            rec["nn_flux_corr_ed"] = float(ed["nn_flux_corr"])
+            rec["mag111_ed"] = 2.0 * float(ed["mag_c_star"])
+            rec["err_mps16"] = max(1e-15, abs(float(rec["e_mps_low_per_spin"]) - e_ed / 18.0))
+            rec["err_flux16"] = max(1e-15, abs(float(rec["e_flux_low_per_spin"]) - e_ed / 18.0))
+            rec["err_camps16"] = max(1e-15, abs(float(rec["e_camps_low_per_spin"]) - e_ed / 18.0))
+            rec["err_camps28"] = max(1e-15, abs(float(rec["e_camps_high_per_spin"]) - e_ed / 18.0))
+            rec["clifford_removed_fraction"] = max(0.0, 1.0 - float(rec["s_half_camps28"]) / max(1e-12, s_ed))
+            print(f"    [ED450] h={hv:.2f}: E/P={e_ed/18.0:.8f}, flux={rec['flux_ed']:.5f}, gap={rec['ed_gap']:.5f} ({time.perf_counter()-t0:.1f}s)", flush=True)
+        if in_dsf:
+            dsf = m18.dynamical_structure_factor_ed(
+                w_grid, pattern_id=4, qx=0.0, qy=0.0, eta=0.075,
+                n_krylov=300, max_iter=(450 if in_trans else 260), tol=1e-12, seed=42 + idx_h,
+            )
+            sqw_pauli = 4.0 * np.asarray(dsf["sqw"], dtype=np.float64)
+            pk = int(np.argmax(sqw_pauli))
+            dynamical_sqw_18["curves"].append(
+                {
+                    "h": round(hv, 4),
+                    "peak_omega": round(float(w_grid[pk]), 4),
+                    "peak_sqw": round(float(sqw_pauli[pk]), 5),
+                    "static_sum_rule": round(4.0 * float(dsf["static_sum_rule"]), 5),
+                    "sqw": [round(float(v), 5) for v in sqw_pauli],
+                }
+            )
+            print(f"    [DSF300] h={hv:.2f}: peak={sqw_pauli[pk]:.4f} at w={w_grid[pk]:.3f} ({time.perf_counter()-t0:.1f}s)", flush=True)
+    data["dynamical_sqw_18"] = dynamical_sqw_18
+    chi_m_18 = _central_diff([r["h"] for r in scan18], [r["mag111_ed"] for r in scan18])
+    dflux_18 = [-v for v in _central_diff([r["h"] for r in scan18], [r["flux_ed"] for r in scan18])]
+    for idx_h, rec in enumerate(scan18):
+        rec["chi_mag111_ed"] = round(chi_m_18[idx_h], 5)
+        rec["neg_dflux_dh_ed"] = round(dflux_18[idx_h], 5)
+    print(f"  [refresh 1/3] 2^18 ED + S(q=0,w) (n_krylov=300) done in {time.perf_counter()-t0:.1f}s", flush=True)
+
+    # Refresh P=18 CAMPS gaps on degenerate/near-degenerate points noted in CA-2 using fixed CP-2 excited solver
+    t1 = time.perf_counter()
+    gap_targets = {0.0, 0.08, 0.16, 0.55, 0.73}
+    for idx_h, hv in enumerate(h_grid):
+        if round(hv, 2) in gap_targets:
+            m18 = cpp.JKGammaJ3CampsCpp(3, 3, 0.0, 4.0, 0.0, 0.0, b_fields[idx_h], eye3, 1.0, False, True)
+            win_mode = 2 if scan18[idx_h].get("winning_frame", "camps_flux") == "camps_flux" else 1
+            rc = m18.run_camps(chi_max=28, n_sweeps=10, mode=win_mode, polish_sweeps=2, seed=4100 + idx_h, n_trials=2, compute_variance=True, compute_gap=True)
+            scan18[idx_h]["camps_gap"] = float(rc["gap"])
+            print(f"    [GAP18] h={hv:.2f}: camps_gap={scan18[idx_h]['camps_gap']:.5f} (ed={scan18[idx_h]['ed_gap']:.5f})", flush=True)
+    print(f"  [refresh 2/3] P=18 CAMPS gaps refreshed in {time.perf_counter()-t1:.1f}s", flush=True)
+
+    # Refresh P=24 transition window (h in [0.70, 0.96]) with chi=56 & strict Rayleigh-Ritz selection
+    t2 = time.perf_counter()
+    scan24 = data.get("scan_24", [])
+    win_idx = [i for i, r in enumerate(scan24) if 0.69 <= float(r["h"]) <= 0.97]
+    if win_idx:
+        b_win = _b_fields_pauli_to_spin_half([float(scan24[i]["h"]) for i in win_idx])
+        res24, _ = _dual_frame_scan_stm(
+            4, 3, b_win, chi_max=56, n_sweeps=16, polish_sweeps=3,
+            n_trials=4, coop_rounds=2, compute_variance=True, compute_gap=False,
+            compute_magic=True, magic_samples=4096, seed=9100,
+        )
+        for k_i, idx_r in enumerate(win_idx):
+            rc = res24[k_i]
+            if float(rc["energy_per_spin"]) <= float(scan24[idx_r]["energy_per_spin"]):
+                scan24[idx_r]["energy_per_spin"] = float(rc["energy_per_spin"])
+                scan24[idx_r]["variance_per_spin"] = float(rc["energy_variance"]) / 24.0
+                scan24[idx_r]["flux"] = float(rc["mean_flux"])
+                scan24[idx_r]["nn_flux_corr"] = float(rc["nn_flux_corr"])
+                scan24[idx_r]["mag111"] = 2.0 * float(rc["mag_c_star"])
+                scan24[idx_r]["s_half_camps"] = float(rc["half_cut_entropy"])
+                scan24[idx_r]["magic_m2"] = float(rc["magic_m2"])
+                scan24[idx_r]["magic_m2_per_spin"] = float(rc["magic_m2"]) / 24.0
+                scan24[idx_r]["winning_frame"] = rc.get("winning_frame", "camps_flux")
+        data["chi_p24"] = 56
+    print(f"  [refresh 3/3] P=24 transition window (chi=56) done in {time.perf_counter()-t2:.1f}s", flush=True)
+
+    # Enforce exact h=0 time-reversal symmetry mag111=0 before differentiating chi_mag111 across P=24,30,36
+    for key_p, p_tot in (("scan_24", 24), ("scan_30", 30), ("scan_36", 36)):
+        rows = data.get(key_p, [])
+        if not rows:
+            continue
+        for r in rows:
+            if abs(float(r["h"])) < 1e-12:
+                r["mag111"] = 0.0
+            e_tot = abs(float(r["energy_per_spin"])) * float(p_tot)
+            var_tot = float(r["variance_per_spin"]) * float(p_tot)
+            r["rel_energy_variance"] = float(var_tot / max(1e-12, e_tot * e_tot))
+        hs = [float(r["h"]) for r in rows]
+        chi_m = _central_diff(hs, [float(r["mag111"]) for r in rows])
+        dflx = [-v for v in _central_diff(hs, [float(r["flux"]) for r in rows])]
+        for idx_r, r in enumerate(rows):
+            r["chi_mag111"] = round(chi_m[idx_r], 5)
+            r["neg_dflux_dh"] = round(dflx[idx_r], 5)
+    return data
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Fast smoke run writing to /tmp")
     parser.add_argument("--plot-only", action="store_true", help="Re-render PNG from saved JSON")
+    parser.add_argument("--refresh-converged", action="store_true", help="Refresh converged ED, DSF, P=18 gaps, P=24 transition window & h=0 susceptibility")
     args = parser.parse_args()
 
     if args.quick:
@@ -1029,7 +1165,13 @@ def main() -> None:
         json_path = ROOT / "docs" / "kitaev_magnetic_field_camps_results.json"
         png_path = ROOT / "docs" / "kitaev_magnetic_field_camps.png"
 
-    if args.plot_only and json_path.exists():
+    if args.refresh_converged and json_path.exists():
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        data = refresh_converged_suite(data)
+        data["software_provenance"] = __import__("equipoise").software_provenance()
+        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        print(f"Saved refreshed {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
+    elif args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
     else:
         ckpt = None if args.quick else json_path

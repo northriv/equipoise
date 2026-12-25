@@ -888,7 +888,7 @@ class KitaevMagneticHoneycomb:
             "energy_per_spin": e0 / self.P,
             "statevector": psi0,
             "plaquette_fluxes": fluxes,
-            "mean_flux": float(np.mean(fluxes)) if len(fluxes) > 0 else 1.0,
+            "mean_flux": float(np.mean(fluxes)) if len(fluxes) > 0 else float("nan"),
             "magnetization": mag,
             "mag_111": float(np.sum(mag)) / math.sqrt(3.0),
             "bipartite_entropies": entropies,
@@ -1528,6 +1528,8 @@ class CliffordAugmentedMPS:
                 break
             prev_energy = self.energy
 
+        # Re-evaluate true variational expectation value <phi_final | H | phi_final> on the truncated MPS
+        self.energy = float(np.sum(self.measure_pauli_table(self.model.hamiltonian_pauli_table())))
         fluxes = self.measure_pauli_table(self.model.plaquette_pauli_table())
         mag = np.zeros(3, dtype=np.float64)
         for ax_i, ax_ch in enumerate(("x", "y", "z")):
@@ -1551,7 +1553,7 @@ class CliffordAugmentedMPS:
             "mps_half_cut_entropy": float(self.bond_entropies[self.P // 2 - 1]),
             "mps_max_entropy": float(np.max(self.bond_entropies)),
             "plaquette_fluxes": fluxes,
-            "mean_flux": float(np.mean(fluxes)) if len(fluxes) > 0 else 1.0,
+            "mean_flux": float(np.mean(fluxes)) if len(fluxes) > 0 else float("nan"),
             "magnetization": mag,
             "mag_111": float(np.sum(mag)) / math.sqrt(3.0),
             "num_clifford_gates": len(self.clifford_gates),

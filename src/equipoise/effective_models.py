@@ -577,10 +577,10 @@ class EffectiveModel:
             uv = float(u_val)
             j_in = 4.0 * (float(t) ** 2) / uv
             jp_in = 4.0 * (float(t_prime) ** 2) / uv
-            j_perp_tot = float(J_perp_bare) + (4.0 * (float(t_perp) ** 2) / uv if nl >= 2 else 0.0)
+            j_perp_tot = (float(J_perp_bare) + 4.0 * (float(t_perp) ** 2) / uv) if nl >= 2 else None
             # Bare J_perp_bare * S_i.S_j in MultilayerHubbardModel has no -(1/4) n_i n_j density shift;
             # add +0.25 * alpha_nn * J_perp_bare to V_perp so the bare rung exchange matches identically.
-            v_perp_eff = float(V_perp) + (0.25 * float(alpha_nn) * float(J_perp_bare) if nl >= 2 else 0.0)
+            v_perp_eff = (float(V_perp) + 0.25 * float(alpha_nn) * float(J_perp_bare)) if nl >= 2 else None
             return TJLatticeModel(
                 lx=nx,
                 ly=ny,
@@ -589,7 +589,7 @@ class EffectiveModel:
                 bc_y=bc_y,
                 t=float(t),
                 t_prime=float(t_prime),
-                t_perp=(float(t_perp) if nl >= 2 else 0.0),
+                t_perp=(float(t_perp) if nl >= 2 else None),
                 J=j_in,
                 J_prime=jp_in,
                 J_perp=j_perp_tot,
@@ -1773,8 +1773,8 @@ def compare_hubbard_and_tj_strong_coupling(
         nd = ne - nu
         j_in = 4.0 * (float(t) ** 2) / uv
         jp_in = 4.0 * (float(t_prime) ** 2) / uv
-        j_perp_tot = float(J_perp_bare) + (4.0 * (float(t_perp) ** 2) / uv if nl >= 2 else 0.0)
-        v_perp_eff = float(V_perp) + (0.25 * float(alpha_nn) * float(J_perp_bare) if nl >= 2 else 0.0)
+        j_perp_tot = (float(J_perp_bare) + 4.0 * (float(t_perp) ** 2) / uv) if nl >= 2 else None
+        v_perp_eff = (float(V_perp) + 0.25 * float(alpha_nn) * float(J_perp_bare)) if nl >= 2 else None
         return TJLatticeModel(
             lx=nx,
             ly=ny,
@@ -1783,7 +1783,7 @@ def compare_hubbard_and_tj_strong_coupling(
             bc_y=bc_y,
             t=float(t),
             t_prime=float(t_prime),
-            t_perp=(float(t_perp) if nl >= 2 else 0.0),
+            t_perp=(float(t_perp) if nl >= 2 else None),
             J=j_in,
             J_prime=jp_in,
             J_perp=j_perp_tot,

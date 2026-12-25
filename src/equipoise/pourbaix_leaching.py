@@ -100,7 +100,10 @@ BUILTIN_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
     "Ni2+": PourbaixSpeciesSpec.from_kJ_per_mol("Ni2+", "aqueous", {"Ni": 1.0}, -45.6, +2),
     "Cu2+": PourbaixSpeciesSpec.from_kJ_per_mol("Cu2+", "aqueous", {"Cu": 1.0}, +65.49, +2),
     "Zn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Zn2+", "aqueous", {"Zn": 1.0}, -147.06, +2),
+    "HZnO2-": PourbaixSpeciesSpec.from_kJ_per_mol("HZnO2-", "aqueous", {"Zn": 1.0, "O": 2.0, "H": 1.0}, -457.1, -1),
+    "ZnO2^2-": PourbaixSpeciesSpec.from_kJ_per_mol("ZnO2^2-", "aqueous", {"Zn": 1.0, "O": 2.0}, -384.2, -2),
     "Al3+": PourbaixSpeciesSpec.from_kJ_per_mol("Al3+", "aqueous", {"Al": 1.0}, -485.0, +3),
+    "AlO2-": PourbaixSpeciesSpec.from_kJ_per_mol("AlO2-", "aqueous", {"Al": 1.0, "O": 2.0}, -830.9, -1),
     "Cl-": PourbaixSpeciesSpec.from_kJ_per_mol("Cl-", "aqueous", {"Cl": 1.0}, -131.228, -1),
     "F-": PourbaixSpeciesSpec.from_kJ_per_mol("F-", "aqueous", {"F": 1.0}, -278.79, -1),
     "H2CO3_aq": PourbaixSpeciesSpec.from_kJ_per_mol("H2CO3_aq", "aqueous", {"C": 1.0, "O": 3.0, "H": 2.0}, -623.11, 0),
@@ -134,7 +137,7 @@ EXTENDED_AQUEOUS_IONS: Dict[str, PourbaixSpeciesSpec] = {
     "Tm3+": PourbaixSpeciesSpec.from_kJ_per_mol("Tm3+", "aqueous", {"Tm": 1.0}, -661.9, +3),
     "Yb3+": PourbaixSpeciesSpec.from_kJ_per_mol("Yb3+", "aqueous", {"Yb": 1.0}, -643.9, +3),
     "Lu3+": PourbaixSpeciesSpec.from_kJ_per_mol("Lu3+", "aqueous", {"Lu": 1.0}, -628.0, +3),
-    "TiO2+": PourbaixSpeciesSpec.from_kJ_per_mol("TiO2+", "aqueous", {"Ti": 1.0, "O": 1.0}, -467.2, +2),
+    "TiO2+": PourbaixSpeciesSpec.from_kJ_per_mol("TiO2+", "aqueous", {"Ti": 1.0, "O": 1.0}, -577.4, +2),
     "Mn2+": PourbaixSpeciesSpec.from_kJ_per_mol("Mn2+", "aqueous", {"Mn": 1.0}, -228.1, +2),
     "Co2+": PourbaixSpeciesSpec.from_kJ_per_mol("Co2+", "aqueous", {"Co": 1.0}, -54.4, +2),
     "Cu+": PourbaixSpeciesSpec.from_kJ_per_mol("Cu+", "aqueous", {"Cu": 1.0}, +49.98, +1),
@@ -297,6 +300,19 @@ def evaluate_pourbaix_stability_point(
     aq_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "aqueous"))
     sol_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "solid"))
     missing_aq = _missing_aqueous_elements_for(species_pool, [by_name[query_phase]])
+    # Amphoteric elements require anionic aqueous species at high pH (pH >= 11) for complete coverage (FS-10 / V12-12)
+    _amphoteric = {"Al", "Zn", "Sn", "Pb", "Ga", "Be", "Cr"}
+    has_full_cov = len(missing_aq) == 0
+    if has_full_cov and float(pH) >= 11.0:
+        q_els = {el for el, cnt in by_name[query_phase].composition.items() if el in _amphoteric and float(cnt) > 0.0}
+        for el in q_els:
+            has_anion = any(
+                sp.phase_type == "aqueous" and int(sp.charge) < 0 and float(sp.composition.get(el, 0.0)) > 0.0
+                for sp in species_pool
+            )
+            if not has_anion:
+                has_full_cov = False
+                break
 
     e_her, e_oer = water_electrochemical_window_V(pH, temperature_K=temperature_K, h2o_gibbs_eV=h2o_gibbs_eV)
     in_water = bool(e_her - 1.0e-6 <= eh_V <= e_oer + 1.0e-6)
@@ -312,7 +328,7 @@ def evaluate_pourbaix_stability_point(
         within_water_stability_window=in_water,
         solid_decomposition_products=sol_prods,
         missing_aqueous_elements=missing_aq,
-        has_complete_aqueous_coverage=(len(missing_aq) == 0),
+        has_complete_aqueous_coverage=has_full_cov,
     )
 
 
@@ -353,8 +369,7 @@ def find_selective_leaching_window(
     thermodynamically stable or within passive metastability limits.
 
     If any non-`(O, H)` element of `target_phase` or `flux_phase` has no aqueous species in the
-    pool, returns `status="unknown"` and `has_selective_window=False` rather than falsely treating
-    the missing element as immune to dissolution.
+    pool, raises `ValueError` rather than falsely treating the missing element as immune to dissolution.
     """
     if len(pH_values) == 0:
         raise ValueError("pH_values must be non-empty.")

@@ -611,6 +611,21 @@ inline Eigen::VectorXcd solve_core_hole_resolvent_bicgstab(
         if (r.norm() <= tol * rhs_norm || std::abs(omega) <= 1.0e-30) break;
         rho_prev = rho;
     }
+    // Verify true residual; if BiCGSTAB failed to converge (e.g. small Gamma_c / J), fall back to dense LU or throw.
+    apply_a(x, ax);
+    r = rhs - ax;
+    if (!x.allFinite() || r.norm() > 1.0e-6 * rhs_norm) {
+        if (dim <= 2048) {
+            Eigen::MatrixXcd a_mat = -build_dense_matrix_2p(h_int_act);
+            a_mat.diagonal().array() += z_c;
+            x = a_mat.partialPivLu().solve(rhs);
+        } else {
+            throw std::runtime_error(
+                "BiCGSTAB core-hole resolvent failed to converge at small gamma_core_meV; "
+                "increase gamma_core_meV or use P <= 11."
+            );
+        }
+    }
     return x;
 }
 

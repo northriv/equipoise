@@ -191,8 +191,10 @@ def evaluate_interfacial_pair_reaction(
                 if perp <= 1.0e-6:
                     x_cands.append(x_proj)
 
-    # Pre-filter entries that have conserved atoms (needed for grand-potential hull)
+    # Pre-filter entries that have conserved atoms and drop open elements absent from hull_pool (FH-1)
     hull_pool = [e for e in entries if sum(_closed_composition(e.composition, open_els).values()) > 0.0]
+    hull_els = {el for e in hull_pool for el, cnt in e.composition.items() if float(cnt) > 0.0}
+    open_mu_eff = {el: mu for el, mu in open_mu.items() if el in hull_els}
 
     best_dg_mev = 0.0
     best_x = 0.5
@@ -209,16 +211,16 @@ def evaluate_interfacial_pair_reaction(
         probe_name = "__interface_probe__"
         probe = PhaseThermodynamicEntry(name=probe_name, composition=comp_mix, energy_eV_per_fu=e_mix_raw)
 
-        if open_mu:
+        if open_mu_eff:
             rep = compute_grand_potential_hull_stability(
-                hull_pool + [probe], open_chemical_potentials_eV=open_mu
+                hull_pool + [probe], open_chemical_potentials_eV=open_mu_eff
             )
             pt = rep.point_by_name(probe_name)
             # Energy above grand hull is per conserved atom (in meV/atom); driving force is -e_above_hull
             # Verify via exact grand energies of decomposition coefficients
             g_mix = (1.0 - x_val) * ga_at + x_val * gb_at
             g_hull = sum(
-                float(coeff) * _grand_energy_eV_per_fu(by_name[nm], open_mu)
+                float(coeff) * _grand_energy_eV_per_fu(by_name[nm], open_mu_eff)
                 for nm, coeff in pt.decomposition_formula_coefficients.items()
                 if nm in by_name
             )
@@ -300,10 +302,13 @@ def rank_precursor_reaction_pathways(
     g_tgt_at = _grand_energy_eV_per_fu(tgt_ent, open_mu) / n_tgt
 
     # Compute inverse hull depth of target_phase (driving force of the last competing intermediate assemblage)
-    if open_mu:
-        rep_full = compute_grand_potential_hull_stability(entries, open_chemical_potentials_eV=open_mu)
+    hull_entries_full = [e for e in entries if sum(_closed_composition(e.composition, open_els).values()) > 0.0]
+    hull_els_full = {el for e in hull_entries_full for el, cnt in e.composition.items() if float(cnt) > 0.0}
+    open_mu_full = {el: mu for el, mu in open_mu.items() if el in hull_els_full}
+    if open_mu_full:
+        rep_full = compute_grand_potential_hull_stability(hull_entries_full, open_chemical_potentials_eV=open_mu_full)
     else:
-        rep_full = compute_convex_hull_stability(entries)
+        rep_full = compute_convex_hull_stability(hull_entries_full)
     tgt_pt = rep_full.point_by_name(target_phase)
     target_on_hull = bool(tgt_pt.is_stable)
     # `compute_grand_potential_hull_stability` normalizes by total `atoms_per_fu`, while

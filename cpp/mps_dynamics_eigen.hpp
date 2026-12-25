@@ -1120,12 +1120,198 @@ inline void tdvp2_step_pauli_mps(
         tensors[static_cast<size_t>(q)][1] = Eigen::Map<const Eigen::MatrixXcd>(v_ev.data() + blk_sz, dl, dr);
     };
 
+    // Helper: split `th_ev` with exact zero-state-error White/CBE tangent subspace expansion
+    // whenever `k_0 < chi_dyn` and `h_eff` contains terms crossing cut `k + 1` (e.g. periodic wrap bonds).
+    auto split_with_subspace_expansion = [&](
+        int k,
+        const TwoSiteBlock& th_ev,
+        bool moving_right,
+        SiteTensor& ak,
+        SiteTensor& bk1,
+        double& s_vn,
+        double& tr_w
+    ) {
+        split_two_site_jacobi_unit(th_ev, chi_dyn, moving_right, ak, bk1, s_vn, tr_w);
+        const int dl = static_cast<int>(th_ev[0].rows());
+        const int dr = static_cast<int>(th_ev[0].cols());
+        const int k0 = static_cast<int>(ak[0].cols());
+        if (k0 >= chi_dyn) return;
+
+        Eigen::MatrixXcd m_mat(2 * dl, 2 * dr);
+        m_mat.block(0, 0, dl, dr) = th_ev[0];
+        m_mat.block(0, dr, dl, dr) = th_ev[1];
+        m_mat.block(dl, 0, dl, dr) = th_ev[2];
+        m_mat.block(dl, dr, dl, dr) = th_ev[3];
+        const double m_nrm = m_mat.norm();
+        if (m_nrm > 1.0e-30) m_mat /= m_nrm;
+
+        if (moving_right) {
+            if (k0 >= 2 * dl) return;
+            Eigen::MatrixXcd u0(2 * dl, k0);
+            u0.topRows(dl) = ak[0];
+            u0.bottomRows(dl) = ak[1];
+
+            Eigen::MatrixXcd g_ext = Eigen::MatrixXcd::Zero(2 * dl, 2 * dl);
+            const auto& r_mask = right_masks[static_cast<size_t>(k + 1)];
+            const auto& l_slab = *l_envs[static_cast<size_t>(k)];
+            Eigen::MatrixXcd x_r(2 * dl, 2 * dr);
+            bool any_cross = false;
+            for (int r = 0; r < m_terms; ++r) {
+                const double sw = h_eff.signed_weight(r);
+                if (sw == 0.0) continue;
+                bool has_right = false;
+                for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
+                    const uint64_t supp = h_eff.x_words[static_cast<size_t>(r)][static_cast<size_t>(w)]
+                                          | h_eff.z_words[static_cast<size_t>(r)][static_cast<size_t>(w)];
+                    if (supp & r_mask[static_cast<size_t>(w)]) {
+                        has_right = true;
+                        break;
+                    }
+                }
+                if (!has_right) continue;
+                const auto lm_r = l_slab.mat(r);
+                const int pc_k = h_eff.pauli_at(r, k);
+                if (pc_k == 0) {
+                    x_r.topRows(dl).noalias() = lm_r * m_mat.topRows(dl);
+                    x_r.bottomRows(dl).noalias() = lm_r * m_mat.bottomRows(dl);
+                } else if (pc_k == 1) {
+                    x_r.topRows(dl).noalias() = lm_r * m_mat.bottomRows(dl);
+                    x_r.bottomRows(dl).noalias() = lm_r * m_mat.topRows(dl);
+                } else if (pc_k == 2) {
+                    x_r.topRows(dl).noalias() = lm_r * m_mat.topRows(dl);
+                    x_r.bottomRows(dl).noalias() = -(lm_r * m_mat.bottomRows(dl));
+                } else {
+                    x_r.topRows(dl).noalias() = cd(0.0, -1.0) * (lm_r * m_mat.bottomRows(dl));
+                    x_r.bottomRows(dl).noalias() = cd(0.0, +1.0) * (lm_r * m_mat.topRows(dl));
+                }
+                x_r.noalias() -= u0 * (u0.adjoint() * x_r);
+                const double xn2 = x_r.squaredNorm();
+                if (xn2 > 1.0e-28) {
+                    g_ext.noalias() += (sw * sw) * (x_r * x_r.adjoint());
+                    any_cross = true;
+                }
+            }
+            if (!any_cross) return;
+            g_ext = 0.5 * (g_ext + g_ext.adjoint().eval());
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(g_ext);
+            const auto& evals = es.eigenvalues();
+            const double ev_max = evals(2 * dl - 1);
+            if (ev_max <= 1.0e-26) return;
+            const int max_add = std::min(chi_dyn - k0, 2 * dl - k0);
+            std::vector<Eigen::VectorXcd> ext_cols;
+            ext_cols.reserve(static_cast<size_t>(max_add));
+            for (int i = 2 * dl - 1; i >= 0 && static_cast<int>(ext_cols.size()) < max_add; --i) {
+                if (evals(i) <= 1.0e-20 * ev_max) break;
+                Eigen::VectorXcd col = es.eigenvectors().col(i);
+                col.noalias() -= u0 * (u0.adjoint() * col);
+                for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
+                const double cn = col.norm();
+                if (cn > 1.0e-8) {
+                    ext_cols.push_back(col / cn);
+                }
+            }
+            if (ext_cols.empty()) return;
+            const int k_new = k0 + static_cast<int>(ext_cols.size());
+            Eigen::MatrixXcd u_full(2 * dl, k_new);
+            u_full.leftCols(k0) = u0;
+            for (size_t j = 0; j < ext_cols.size(); ++j) {
+                u_full.col(k0 + static_cast<int>(j)) = ext_cols[j];
+            }
+            Eigen::MatrixXcd c_mat = u_full.adjoint() * m_mat;
+            const double cnrm = c_mat.norm();
+            if (cnrm > 1.0e-30) c_mat /= cnrm;
+            ak[0] = u_full.topRows(dl);
+            ak[1] = u_full.bottomRows(dl);
+            bk1[0] = c_mat.leftCols(dr);
+            bk1[1] = c_mat.rightCols(dr);
+        } else {
+            if (k0 >= 2 * dr) return;
+            Eigen::MatrixXcd v0(2 * dr, k0);
+            v0.topRows(dr) = bk1[0].adjoint();
+            v0.bottomRows(dr) = bk1[1].adjoint();
+
+            Eigen::MatrixXcd g_ext = Eigen::MatrixXcd::Zero(2 * dr, 2 * dr);
+            const auto& l_mask = left_masks[static_cast<size_t>(k + 1)];
+            const auto& r_slab = *r_envs[static_cast<size_t>(k + 2)];
+            Eigen::MatrixXcd x_r(2 * dl, 2 * dr);
+            bool any_cross = false;
+            for (int r = 0; r < m_terms; ++r) {
+                const double sw = h_eff.signed_weight(r);
+                if (sw == 0.0) continue;
+                bool has_left = false;
+                for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
+                    const uint64_t supp = h_eff.x_words[static_cast<size_t>(r)][static_cast<size_t>(w)]
+                                          | h_eff.z_words[static_cast<size_t>(r)][static_cast<size_t>(w)];
+                    if (supp & l_mask[static_cast<size_t>(w)]) {
+                        has_left = true;
+                        break;
+                    }
+                }
+                if (!has_left) continue;
+                const auto rm_r = r_slab.mat(r);
+                const int pc_k1 = h_eff.pauli_at(r, k + 1);
+                if (pc_k1 == 0) {
+                    x_r.leftCols(dr).noalias() = m_mat.leftCols(dr) * rm_r;
+                    x_r.rightCols(dr).noalias() = m_mat.rightCols(dr) * rm_r;
+                } else if (pc_k1 == 1) {
+                    x_r.leftCols(dr).noalias() = m_mat.rightCols(dr) * rm_r;
+                    x_r.rightCols(dr).noalias() = m_mat.leftCols(dr) * rm_r;
+                } else if (pc_k1 == 2) {
+                    x_r.leftCols(dr).noalias() = m_mat.leftCols(dr) * rm_r;
+                    x_r.rightCols(dr).noalias() = -(m_mat.rightCols(dr) * rm_r);
+                } else {
+                    x_r.leftCols(dr).noalias() = cd(0.0, -1.0) * (m_mat.rightCols(dr) * rm_r);
+                    x_r.rightCols(dr).noalias() = cd(0.0, +1.0) * (m_mat.leftCols(dr) * rm_r);
+                }
+                x_r.noalias() -= (x_r * v0) * v0.adjoint();
+                const double xn2 = x_r.squaredNorm();
+                if (xn2 > 1.0e-28) {
+                    g_ext.noalias() += (sw * sw) * (x_r.adjoint() * x_r);
+                    any_cross = true;
+                }
+            }
+            if (!any_cross) return;
+            g_ext = 0.5 * (g_ext + g_ext.adjoint().eval());
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(g_ext);
+            const auto& evals = es.eigenvalues();
+            const double ev_max = evals(2 * dr - 1);
+            if (ev_max <= 1.0e-26) return;
+            const int max_add = std::min(chi_dyn - k0, 2 * dr - k0);
+            std::vector<Eigen::VectorXcd> ext_cols;
+            ext_cols.reserve(static_cast<size_t>(max_add));
+            for (int i = 2 * dr - 1; i >= 0 && static_cast<int>(ext_cols.size()) < max_add; --i) {
+                if (evals(i) <= 1.0e-20 * ev_max) break;
+                Eigen::VectorXcd col = es.eigenvectors().col(i);
+                col.noalias() -= v0 * (v0.adjoint() * col);
+                for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
+                const double cn = col.norm();
+                if (cn > 1.0e-8) {
+                    ext_cols.push_back(col / cn);
+                }
+            }
+            if (ext_cols.empty()) return;
+            const int k_new = k0 + static_cast<int>(ext_cols.size());
+            Eigen::MatrixXcd v_full(2 * dr, k_new);
+            v_full.leftCols(k0) = v0;
+            for (size_t j = 0; j < ext_cols.size(); ++j) {
+                v_full.col(k0 + static_cast<int>(j)) = ext_cols[j];
+            }
+            Eigen::MatrixXcd a_mat = m_mat * v_full;
+            const double anrm = a_mat.norm();
+            if (anrm > 1.0e-30) a_mat /= anrm;
+            ak[0] = a_mat.topRows(dl);
+            ak[1] = a_mat.bottomRows(dl);
+            bk1[0] = v_full.topRows(dr).adjoint();
+            bk1[1] = v_full.bottomRows(dr).adjoint();
+        }
+    };
+
     // 1. Left-to-right half-sweep (`k = 0 .. P - 2`)
     for (int k = 0; k < p - 1; ++k) {
         TwoSiteBlock th_ev = evolve_two_site(k, +half_dt);
         SiteTensor ak, bk1;
         double s_vn = 0.0, tr_w = 0.0;
-        split_two_site_jacobi_unit(th_ev, chi_dyn, /*moving_right=*/true, ak, bk1, s_vn, tr_w);
+        split_with_subspace_expansion(k, th_ev, /*moving_right=*/true, ak, bk1, s_vn, tr_w);
         out_max_s_vn = std::max(out_max_s_vn, s_vn);
         out_max_trunc = std::max(out_max_trunc, tr_w);
         tensors[static_cast<size_t>(k)] = std::move(ak);
@@ -1142,7 +1328,7 @@ inline void tdvp2_step_pauli_mps(
         TwoSiteBlock th_ev = evolve_two_site(k, +half_dt);
         SiteTensor ak, bk1;
         double s_vn = 0.0, tr_w = 0.0;
-        split_two_site_jacobi_unit(th_ev, chi_dyn, /*moving_right=*/false, ak, bk1, s_vn, tr_w);
+        split_with_subspace_expansion(k, th_ev, /*moving_right=*/false, ak, bk1, s_vn, tr_w);
         out_max_s_vn = std::max(out_max_s_vn, s_vn);
         out_max_trunc = std::max(out_max_trunc, tr_w);
         tensors[static_cast<size_t>(k)] = std::move(ak);

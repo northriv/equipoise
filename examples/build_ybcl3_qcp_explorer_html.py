@@ -201,13 +201,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <p>Field-induced magnon condensation at <code>H_s = 5.93 T</code> (<code>H ∥ a</code>) in the layered honeycomb Kramers-doublet antiferromagnet YbCl₃—cross-validating quasi-2D dilute T-matrix Bose-gas theory, 12-site exact diagonalization, 2D Directed-Loop SSE QMC (<code>N = 72</code> &amp; <code>288</code>: Pollock–Ceperley <code>T_BKT</code> + worm <code>χ_⊥</code> interlayer <code>T_N</code>), and direct 3D AA-stacked honeycomb SSE QMC (<code>N = 128</code> &amp; <code>432</code>, <code>2⁴³²</code> states) across <code>0–7.6 T</code>.</p>
     </div>
 
-    <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
-    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> Two panels were computed with wrong positions for one honeycomb sublattice: the SSE QMC points for <code>³⁵Cl 1/T₁</code> (tab 2) and the spectra <code>χ''_∥(ω)</code> (tab 3).</p>
-      <p style="margin:0; margin-top:6px;">Repeated runs with the settings of this page show that <code>1/T₁</code> is about 20 % too low at 1.1 K in 5.3 T and 6.55 T. In the other cases checked (1.1 K in 3.6 T; 0.5 K in 3.6, 5.3 and 6.55 T) it is low by 10 % or less.</p>
-      <p style="margin:0; margin-top:6px;"><code>M(H)</code>, <code>dM/dH</code>, the spin stiffness, <code>T_BKT</code>, <code>T_N</code> and the colour maps do not use these positions. The two panels will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP13).</p>
-    </div>
-
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -326,7 +319,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-bec-probe">Differential susceptibility dM/dH(H) across H_s</h3>
           <p id="desc-bec-probe"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The SSE QMC points of the <code>³⁵Cl 1/T₁</code> view contain a known error; see the note at the top of the page.</p>
           <canvas id="cv-bec-probe" width="580" height="340"></canvas>
           <div class="legend" id="leg-bec-probe"></div>
           <div class="method" id="meth-bec-probe"></div>
@@ -392,7 +384,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-sse-right">Quantum critical vs gapped temperature evolution in N = 288 SSE QMC</h3>
           <p id="desc-sse-right"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The <code>χ''_∥(ω)</code> view contains a known error; see the note at the top of the page.</p>
           <canvas id="cv-sse-right" width="580" height="340"></canvas>
           <div class="legend" id="leg-sse-right"></div>
           <div class="method" id="meth-sse-right"></div>

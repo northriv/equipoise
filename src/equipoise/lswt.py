@@ -271,7 +271,7 @@ class LinearSpinWaveModel:
             sublattice_positions=pos,
             onsite_anisotropy_meV=lattice.onsite_K_meV,
             eff_field_meV=lattice.eff_field_meV,
-            g_tensors=lattice.g_tensor,
+            g_tensors=(lattice.g_tensors if getattr(lattice, "has_site_g_tensors", False) else lattice.g_tensor),
             single_ion_renormalization=single_ion_renormalization,
             label=lattice.family,
             energy_scale_meV=lattice.energy_scale_meV,
@@ -311,8 +311,8 @@ class LinearSpinWaveModel:
             raise SolverRefusalError(msg, det) from exc
 
         box_len: Sequence[float] | None = None
-        if sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain") and str(sp.boundary).lower() == "periodic":
-            box_len = (float(cl.num_sites), 0.0, 0.0)
+        if sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain") and str(sp.bc_x).strip().lower() == "periodic":
+            box_len = (float(sp.resolved_n_sites()), 0.0, 0.0)
         return cls.from_classical_lattice(
             cl,
             single_ion_renormalization=single_ion_renormalization,

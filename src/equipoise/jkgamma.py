@@ -340,6 +340,9 @@ class JKGammaJ3Honeycomb:
         *,
         J: float = 0.0,
         K: float = 1.0,
+        Kx: float | None = None,
+        Ky: float | None = None,
+        Kz: float | None = None,
         Gamma: float = 0.0,
         J3: float = 0.0,
         B_field: Sequence[float] = (0.0, 0.0, 0.0),
@@ -360,6 +363,9 @@ class JKGammaJ3Honeycomb:
         self.P = 2 * self.l1 * self.l2
         self.J = float(J)
         self.K = float(K)
+        self.Kx = float(K if Kx is None else Kx)
+        self.Ky = float(K if Ky is None else Ky)
+        self.Kz = float(K if Kz is None else Kz)
         self.Gamma = float(Gamma)
         self.J3 = float(J3)
         self.B_field = np.asarray(B_field, dtype=np.float64).reshape(3)
@@ -384,9 +390,9 @@ class JKGammaJ3Honeycomb:
 
         mean_h_pauli = 0.5 * np.mean(self.h_eff_sites, axis=0)
         # Compatibility attributes for CliffordAugmentedMPS warmup scale inspection
-        self.jx = -0.25 * self.K
-        self.jy = -0.25 * self.K
-        self.jz = -0.25 * self.K
+        self.jx = -0.25 * self.Kx
+        self.jy = -0.25 * self.Ky
+        self.jz = -0.25 * self.Kz
         self.hx, self.hy, self.hz = float(mean_h_pauli[0]), float(mean_h_pauli[1]), float(mean_h_pauli[2])
         non_k_scale = abs(self.J) + abs(self.Gamma) + abs(self.J3)
         self.allow_lieb_warmup = non_k_scale <= 0.20 * max(abs(self.K), 1e-12)
@@ -486,10 +492,12 @@ class JKGammaJ3Honeycomb:
         off_map = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y")}
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
 
+        k_map = {"x": self.Kx, "y": self.Ky, "z": self.Kz}
         for a, b, gamma in self.nn_bonds:
             alpha, beta = off_map[gamma]
-            if self.J + self.K != 0.0:
-                terms.append((0.25 * (self.J + self.K), [(a, gamma), (b, gamma)]))
+            kg = k_map[gamma]
+            if self.J + kg != 0.0:
+                terms.append((0.25 * (self.J + kg), [(a, gamma), (b, gamma)]))
             if self.J != 0.0:
                 terms.append((0.25 * self.J, [(a, alpha), (b, alpha)]))
                 terms.append((0.25 * self.J, [(a, beta), (b, beta)]))
@@ -703,11 +711,11 @@ class JKGammaJ3Honeycomb:
             "sq_euclidean": sq_euclid,
             "sq_euclidean_conn": sq_euclid_conn,
             "plaquette_fluxes": fluxes,
-            "mean_flux": float(np.mean(fluxes)) if n_p > 0 else 1.0,
+            "mean_flux": float(np.mean(fluxes)) if n_p > 0 else float("nan"),
             "flux_corr": flux_corr,
             "flux_corr_conn": f_conn,
-            "nn_flux_corr": float(np.mean(nn_ff_vals)) if nn_ff_vals else 1.0,
-            "nn_flux_corr_conn": float(np.mean(nn_ff_conn_vals)) if nn_ff_conn_vals else 0.0,
+            "nn_flux_corr": float(np.mean(nn_ff_vals)) if nn_ff_vals else float("nan"),
+            "nn_flux_corr_conn": float(np.mean(nn_ff_conn_vals)) if nn_ff_conn_vals else float("nan"),
         }
 
     def structure_factor_euclidean(self, q_vec: Sequence[float], spin_corr: np.ndarray) -> float:

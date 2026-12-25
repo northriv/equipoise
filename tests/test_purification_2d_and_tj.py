@@ -211,8 +211,9 @@ class TestPurification2DRcmAndTJ(unittest.TestCase):
         np.testing.assert_allclose(g_pur.electron_density_per_site, 4.0 / 6.0, atol=1.0e-10)
         np.testing.assert_allclose(g_pur.internal_energy_per_site_meV, g_ex.internal_energy_per_site_meV, atol=6.5e-3)
         np.testing.assert_allclose(g_pur.entropy_J_per_mol_K, g_ex.entropy_J_per_mol_K, atol=5.0e-2)
-        np.testing.assert_allclose(g_pur.pair_intralayer_parallel_conn, g_ex.pair_intralayer_parallel_conn, atol=3.0e-3)
-        np.testing.assert_allclose(g_pur.pair_intralayer_perp_conn, g_ex.pair_intralayer_perp_conn, atol=3.0e-3)
+        # analytic: exact canonical-N_e Gibbs 4-point connected pairing (2.27e-3 perp signal at 9 K; zeroing perp fails)
+        np.testing.assert_allclose(g_pur.pair_intralayer_parallel_conn, g_ex.pair_intralayer_parallel_conn, atol=1.2e-3)
+        np.testing.assert_allclose(g_pur.pair_intralayer_perp_conn, g_ex.pair_intralayer_perp_conn, atol=1.2e-3)
         np.testing.assert_allclose(g_pur.chi_spin_zz_emu_per_mol, g_ex.chi_spin_zz_emu_per_mol, rtol=3.0e-2, atol=1.0e-3)
 
         # 3. Bilayer t-t_perp-J-J_perp (`2x1x2`, N=4, N_e=2, exact Schmidt rank 42) interlayer rung pairing + C++ vs Python

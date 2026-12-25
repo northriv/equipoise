@@ -59,7 +59,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
-from .ftlm import _build_spin1_operators, _build_spin_half_operators
+from .ftlm import _build_spin1_operators, _build_spin_half_operators, _resolve_spin_g_tensor
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
 from .lab import SpinModelSpec
 from .spin1 import LocalOperatorMPO
@@ -119,7 +119,8 @@ def _extract_lattice_geometry(
     """
     if hasattr(spec, "extract_lattice_geometry"):
         return spec.extract_lattice_geometry()
-    if getattr(spec, "family", None) == "jkgamma_j3":
+    fam = getattr(spec, "family", None)
+    if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
         l1 = int(spec.l1)
         l2 = int(spec.l2)
         bc_x = str(spec.bc_x)
@@ -130,7 +131,9 @@ def _extract_lattice_geometry(
         qs_list: List[np.ndarray] = []
         n1_q = l1 if is_torus else max(l1, 4)
         n2_q = l2 if is_torus else max(l2, 4)
-        for m1 in range(n1_q):
+        # Span 3 Brillouin zones along b1 so sublattice phase sum exp(i q . tau) vanishes identically
+        # (since b1 . tau = +-2*pi/3), making q-averaged S(q) match exact local autocorrelation!
+        for m1 in range(3 * n1_q):
             for m2 in range(n2_q):
                 q_vec = (float(m1) / float(n1_q)) * hc.B1_RECIP + (float(m2) / float(n2_q)) * hc.B2_RECIP
                 qs_list.append(q_vec)
@@ -142,7 +145,98 @@ def _extract_lattice_geometry(
             srcs = (hc.site_index(c1, c2, 0), hc.site_index(c1, c2, 1))
         return pos, q_default, srcs
 
-    if getattr(spec, "family", None) == "custom_spin_lattice" and getattr(spec, "site_positions", None):
+    if getattr(spec, "is_frustrated_2d_spin", False):
+        fm2 = spec.to_frustrated_2d_model()
+        vac = set(int(v) for v in (fm2.vacancy_sites or ()))
+        act = [i for i in range(fm2.n_sites) if i not in vac]
+        pos = np.asarray(fm2.site_positions[act], dtype=np.float64).reshape(num_sites, 2)
+        l1_f = max(1, int(fm2.l1))
+        l2_f = max(1, int(fm2.l2))
+        if fam in ("triangular_2d", "kagome_2d"):
+            a1 = np.array([1.0, 0.0], dtype=np.float64)
+            a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+            b_mat = 2.0 * math.pi * np.linalg.inv(np.vstack([a1, a2])).T
+            b1_r, b2_r = b_mat[0], b_mat[1]
+            n_cell_sites = 1 if fam == "triangular_2d" else 3
+        else:
+            # shastry_sutherland_2d: 2x2 square unit cell with 4 sites per cell
+            b1_r = np.array([math.pi, 0.0], dtype=np.float64)
+            b2_r = np.array([0.0, math.pi], dtype=np.float64)
+            n_cell_sites = 4
+        n1_q = l1_f if fm2.bc_x == "periodic" else max(l1_f, 4)
+        n2_q = l2_f if fm2.bc_y == "periodic" else max(l2_f, 4)
+        bz_mult = 2 if fam in ("kagome_2d", "shastry_sutherland_2d") else 1
+        qs_list = [
+            (float(m1) / float(n1_q)) * b1_r + (float(m2) / float(n2_q)) * b2_r
+            for m1 in range(bz_mult * n1_q)
+            for m2 in range(bz_mult * n2_q)
+        ]
+        q_default = np.asarray(qs_list, dtype=np.float64)
+        if num_sites <= max(12, n_cell_sites * 2):
+            srcs = tuple(range(num_sites))
+        else:
+            # Full central unit cell so sublattice-inequivalent sites are averaged uniformly
+            center_xy = np.mean(pos, axis=0)
+            dists = np.linalg.norm(pos - center_xy[None, :], axis=1)
+            srcs = tuple(sorted(int(i) for i in np.argsort(dists)[:n_cell_sites]))
+        return pos, q_default, srcs
+
+    if fam == "hyperhoneycomb_3d":
+        from .lab import KitaevHyperhoneycomb3D
+
+        hh = KitaevHyperhoneycomb3D(int(spec.l1), int(spec.l2), int(spec.l3))
+        if hasattr(hh, "positions") and hh.positions is not None:
+            pos = np.asarray(hh.positions, dtype=np.float64).reshape(num_sites, 3)
+        else:
+            # Canonical 4-site (10,3)b orthorhombic unit-cell coordinates
+            l1_h, l2_h, l3_h = int(spec.l1), int(spec.l2), int(spec.l3)
+            basis_4 = np.array(
+                [[0.0, 0.0, 0.0], [0.5, 0.5, 0.25], [0.5, 0.5, 0.75], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            pts_h = []
+            for x in range(l1_h):
+                for y in range(l2_h):
+                    for z in range(l3_h):
+                        for s in range(4):
+                            pts_h.append(np.array([2.0 * x, 2.0 * y, 2.0 * z]) + basis_4[s])
+            pos = np.asarray(pts_h[:num_sites], dtype=np.float64).reshape(num_sites, 3)
+        q_axes = [np.linspace(-math.pi, math.pi, 4, endpoint=False) for _ in range(3)]
+        grids = np.meshgrid(*q_axes, indexing="ij")
+        q_default = np.column_stack([g.reshape(-1) for g in grids])
+        q0_i = int(np.argmin(np.linalg.norm(q_default, axis=1)))
+        if q0_i != 0:
+            q_default[[0, q0_i]] = q_default[[q0_i, 0]]
+        srcs = tuple(range(num_sites)) if num_sites <= 8 else (0, 1, 2, 3)
+        return pos, q_default, srcs
+
+    if fam == "tj_lattice":
+        tjm = spec.to_tj_model()
+        pos_full = np.asarray(tjm.positions, dtype=np.float64).reshape(num_sites, -1)
+        lx, ly, nl = int(tjm.lx), int(tjm.ly), int(tjm.n_layers)
+        if nl > 1:
+            pos = pos_full[:, :3]
+            qx = 2.0 * math.pi * np.arange(max(2, lx), dtype=np.float64) / float(max(2, lx))
+            qy = 2.0 * math.pi * np.arange(max(2, ly), dtype=np.float64) / float(max(2, ly))
+            qz = np.array([0.0, math.pi], dtype=np.float64)
+            gx, gy, gz = np.meshgrid(qx, qy, qz, indexing="ij")
+            q_default = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+        elif ly > 1:
+            pos = pos_full[:, :2]
+            qx = 2.0 * math.pi * np.arange(max(2, lx), dtype=np.float64) / float(max(2, lx))
+            qy = 2.0 * math.pi * np.arange(max(2, ly), dtype=np.float64) / float(max(2, ly))
+            gx, gy = np.meshgrid(qx, qy, indexing="ij")
+            q_default = np.column_stack([gx.ravel(), gy.ravel()])
+        else:
+            pos = pos_full[:, :1]
+            nq = max(num_sites, 16) if str(tjm.bc_x) != "periodic" else max(2, num_sites)
+            q_1d = 2.0 * math.pi * np.arange(nq, dtype=np.float64) / float(nq)
+            q_1d = np.where(q_1d > math.pi + 1.0e-12, q_1d - 2.0 * math.pi, q_1d)
+            q_default = q_1d.reshape(nq, 1)
+        srcs = tuple(range(num_sites)) if num_sites <= 8 else (num_sites // 2 - 1, num_sites // 2)
+        return pos, q_default, srcs
+
+    if fam in ("custom_spin_lattice", "custom_fermion_lattice") and getattr(spec, "site_positions", None):
         pos_raw = np.asarray(spec.site_positions, dtype=np.float64)
         vac = set(int(v) for v in (getattr(spec, "vacancy_sites", None) or ()))
         if vac and pos_raw.shape[0] > num_sites:
@@ -164,9 +258,26 @@ def _extract_lattice_geometry(
         srcs = tuple(range(num_sites)) if num_sites <= 6 else (num_sites // 2 - 1, num_sites // 2)
         return pos_d, q_default, srcs
 
-    # 1D chains (accounting for optional Spin-1 vacancies)
+    # 1D chains (accounting for optional vacancies)
+    supported_1d = {
+        "heisenberg_xyz_chain",
+        "spin1_haldane_chain",
+        "bose_hubbard_1d",
+        "hubbard_1d",
+        "tv_chain_1d",
+        "kondo_lattice_1d",
+        "periodic_anderson_1d",
+        "anderson_impurity_1d",
+        "local_multiplet",
+        "custom_spin_lattice",
+        "custom_fermion_lattice",
+    }
+    if fam is not None and fam not in supported_1d:
+        raise ValueError(
+            f"Cannot extract lattice geometry for family={fam!r} without explicit site_positions."
+        )
     is_ring_1d = str(spec.bc_x) == "periodic"
-    if spec.is_spin1 and spec.vacancy_sites:
+    if getattr(spec, "vacancy_sites", None):
         n_full = int(spec.resolved_n_sites())
         vac = set(int(v) for v in spec.vacancy_sites)
         coords = [float(i) for i in range(n_full) if i not in vac]
@@ -238,9 +349,15 @@ def _build_local_observable_site_ops(
             "(physical_frame must be None / IdentityFrame)."
         )
     if obs_norm in ("spin", "s"):
-        spin_s = 0.5 * float(d - 1)
-        sm = spin_matrices(spin_s)
-        sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
+        ops_loc = getattr(ext.local_space, "operators", None) or {}
+        if "Sx" in ops_loc and "Sy" in ops_loc and "Sz" in ops_loc:
+            sx = np.asarray(ops_loc["Sx"], dtype=np.complex128)
+            sy = np.asarray(ops_loc["Sy"], dtype=np.complex128)
+            sz = np.asarray(ops_loc["Sz"], dtype=np.complex128)
+        else:
+            spin_s = 0.5 * float(d - 1)
+            sm = spin_matrices(spin_s)
+            sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
         _ = spec
         return (
             [sx.copy() for _ in range(n)],
@@ -736,6 +853,7 @@ def _compute_si_moriya_nmr_t1(
     hyperfine_T_per_muB: Any = None,
     field_direction: Sequence[float] = (0.0, 0.0, 1.0),
     larmor_freq_MHz: float = 0.0,
+    g_tensor_for_spin_obs: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """
     Evaluates the SI-unit-converted nuclear spin-lattice relaxation rate `1 / T_1(T)` [`s^-1`]
@@ -769,6 +887,11 @@ def _compute_si_moriya_nmr_t1(
     b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1.0e-15)
     p_perp = np.eye(3, dtype=np.float64) - np.outer(b_hat, b_hat)
 
+    g_spin_mat = (
+        np.asarray(g_tensor_for_spin_obs, dtype=np.float64).reshape(3, 3)
+        if g_tensor_for_spin_obs is not None
+        else None
+    )
     a_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
     for delta_raw, a_raw in bonds_list:
         d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
@@ -781,7 +904,9 @@ def _compute_si_moriya_nmr_t1(
         else:
             arr = np.asarray(a_raw, dtype=np.float64)
             a_mat = np.diag(arr) if arr.shape == (3,) else arr.reshape(3, 3)
-        phase = np.exp(-1j * (qs @ d_vec))
+        if g_spin_mat is not None:
+            a_mat = a_mat @ g_spin_mat
+        phase = np.exp(+1j * (qs @ d_vec))
         a_q += phase[:, None, None] * a_mat[None, :, :]
 
     # Isotropic reference form factor Tr(P_perp @ A(q) @ A(q)^dag)
@@ -803,37 +928,36 @@ def _compute_si_moriya_nmr_t1(
     if times_meV_inv.size > 1:
         trap_w[-1] = dt
 
-    sqw_33_psd_tq: np.ndarray | None = None
+    sqw_33_tq: np.ndarray | None = None
     if sqw_tensor_33_at_w0 is not None:
-        raw_tq33 = np.asarray(sqw_tensor_33_at_w0, dtype=np.complex128).transpose(0, 3, 1, 2)
-        sqw_33_psd_tq = _project_hermitian_3x3_psd(raw_tq33)
+        sqw_33_tq = np.asarray(sqw_tensor_33_at_w0, dtype=np.complex128).transpose(0, 3, 1, 2)
     elif wightman_tensor_qt_33 is not None:
         # One-sided Fourier integral F_{ab}(q, w0) = int_0^{t_max} dt W(t) e^{+i w0 t} C_{ab}(q, t)
-        # By exact Hermiticity C_{ab}(q, -t) == (C_{ba}(q, +t))^*, S_{ab}(q, w0) == F_{ab} + (F_{ba})^*!
+        # Do NOT clip individual q-points before averaging over q: on open/inhomogeneous clusters,
+        # oscillatory cross-site terms cancel upon q-averaging to yield the exact positive local rate!
         w_one = 0.5 * trap_w * win
         exp_w0 = np.exp(+1j * omega0_meV * times_meV_inv)
         f_ab_tq = np.einsum("tabqs,s->tqab", wightman_tensor_qt_33, w_one * exp_w0)  # (n_T, n_q, 3, 3)
-        s_raw_tq33 = f_ab_tq + np.swapaxes(f_ab_tq.conj(), -1, -2)
-        sqw_33_psd_tq = _project_hermitian_3x3_psd(s_raw_tq33)
+        sqw_33_tq = f_ab_tq + np.swapaxes(f_ab_tq.conj(), -1, -2)
 
     if sqw_3_at_w0 is not None:
-        sqw_diag_w0 = np.maximum(0.0, np.asarray(sqw_3_at_w0, dtype=np.float64))  # (n_T, 3, n_q)
+        sqw_diag_w0 = np.asarray(sqw_3_at_w0, dtype=np.float64)  # (n_T, 3, n_q)
     elif wightman_qt_3 is not None:
         cos_k = np.cos(omega0_meV * times_meV_inv)
         sin_k = np.sin(omega0_meV * times_meV_inv)
         re_part = np.real(wightman_qt_3) * cos_k[None, None, None, :] - np.imag(wightman_qt_3) * sin_k[None, None, None, :]
-        sqw_diag_w0 = np.maximum(0.0, np.sum(re_part * (win * trap_w)[None, None, None, :], axis=-1))
-    elif sqw_33_psd_tq is not None:
-        sqw_diag_w0 = np.maximum(0.0, np.real(np.diagonal(sqw_33_psd_tq, axis1=2, axis2=3))).transpose(0, 2, 1)
+        sqw_diag_w0 = np.sum(re_part * (win * trap_w)[None, None, None, :], axis=-1)
+    elif sqw_33_tq is not None:
+        sqw_diag_w0 = np.real(np.diagonal(sqw_33_tq, axis1=2, axis2=3)).transpose(0, 2, 1)
     else:
         raise ValueError("Either wightman_qt_3 / wightman_tensor_qt_33 or sqw_3_at_w0 / sqw_tensor_33_at_w0 is required.")
 
     _ = omegas_meV, components
-    s_b_perp_diag = np.mean(np.einsum("qa,taq->tq", w_q_comp, sqw_diag_w0), axis=1)  # (n_T,)
-    if has_full_tensor and sqw_33_psd_tq is not None:
-        # Exact Tr[W_q @ S_m(q, w0; T)] = sum_{a, b} W_{q, ba} S_{m, ab}(q, w0; T) >= 0
+    s_b_perp_diag = np.maximum(0.0, np.mean(np.einsum("qa,taq->tq", w_q_comp, sqw_diag_w0), axis=1))  # (n_T,)
+    if has_full_tensor and sqw_33_tq is not None:
+        # Exact Tr[W_q @ S_m(q, w0; T)] = sum_{a, b} W_{q, ba} S_{m, ab}(q, w0; T), clamped only AFTER q-averaging
         s_b_perp_full = np.maximum(
-            0.0, np.mean(np.real(np.einsum("qba,tqab->tq", w_q_mat, sqw_33_psd_tq)), axis=1)
+            0.0, np.mean(np.real(np.einsum("qba,tqab->tq", w_q_mat, sqw_33_tq)), axis=1)
         )
     else:
         s_b_perp_full = s_b_perp_diag.copy()
@@ -927,6 +1051,7 @@ class FiniteTDynamicsResult:
     elapsed_s: float = 0.0
     _wightman_qt_full3: np.ndarray | None = None  # cached 3-axis (n_T, 3, n_q, n_steps + 1)
     _wightman_tensor_qt_full33: np.ndarray | None = None  # cached 3x3 (n_T, 3, 3, n_q, n_steps + 1)
+    _resolved_g_tensor: np.ndarray | None = None
 
     def compute_nmr_t1(
         self,
@@ -940,13 +1065,33 @@ class FiniteTDynamicsResult:
     ) -> Dict[str, Any]:
         """
         Projects this dynamical correlation result onto any nuclear isotope and real-space
-        transferred hyperfine form factor `A(q) = sum_delta A_delta exp(-i q . delta)` without
+        transferred hyperfine form factor `A(q) = sum_delta A_delta exp(+i q . delta)` without
         re-running real-time evolution (contracting the full 3x3 `S_{ab}(q, omega_0; T)` tensor
         by default when available, or diagonal-only when `use_off_diagonal_correlations=False`).
         """
+        is_mag_obs = str(self.observable).strip().lower().startswith("mag")
+        g_spin = None if is_mag_obs else (
+            self._resolved_g_tensor if self._resolved_g_tensor is not None else 2.0 * np.eye(3, dtype=np.float64)
+        )
         if self._wightman_qt_full3 is not None:
             w3 = self._wightman_qt_full3
         else:
+            # Verify all required transverse spin components perpendicular to field_direction are present!
+            b_vec = np.asarray(field_direction, dtype=np.float64).reshape(3)
+            b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1.0e-15)
+            p_perp = np.eye(3, dtype=np.float64) - np.outer(b_hat, b_hat)
+            present_axes = set(str(c).strip().lower() for c in self.components)
+            ax_names = ("x", "y", "z")
+            missing = [
+                ax_names[a]
+                for a in range(3)
+                if float(np.linalg.norm(p_perp[:, a])) > 1.0e-12 and ax_names[a] not in present_axes
+            ]
+            if missing:
+                raise ValueError(
+                    f"Cannot compute NMR 1/T_1 for field_direction={tuple(field_direction)}: "
+                    f"required transverse spin components {missing} are missing from computed components {self.components}."
+                )
             n_t, _, n_q, n_st = self.wightman_qt.shape
             w3 = np.zeros((n_t, 3, n_q, n_st), dtype=np.complex128)
             ax_map = {"x": 0, "y": 1, "z": 2}
@@ -972,6 +1117,7 @@ class FiniteTDynamicsResult:
             hyperfine_T_per_muB=hyperfine_T_per_muB,
             field_direction=field_direction,
             larmor_freq_MHz=larmor_freq_MHz,
+            g_tensor_for_spin_obs=g_spin,
         )
 
     def to_summary_dict(self) -> Dict[str, Any]:
@@ -1142,8 +1288,6 @@ def _wightman_time_to_frequency_spectra(
             if diffs_wrap[best_w] <= 1.0e-7:
                 neg_q_idx[iq] = best_w
 
-    neg_w_idx = np.array([int(np.argmin(np.abs(omegas_meV + w_v))) for w_v in omegas_meV], dtype=np.int64)
-
     win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2))
     dt = float(times_meV_inv[1] - times_meV_inv[0]) if n_st > 1 else 1.0
     trap_w = np.full(n_st, 2.0 * dt, dtype=np.float64)
@@ -1153,11 +1297,14 @@ def _wightman_time_to_frequency_spectra(
     w_win = win * trap_w  # (n_st,)
 
     exp_pos = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))  # (n_st, n_w)
-    sqw_raw = np.real(np.einsum("tcqs,sw->tcqw", wightman_qt * w_win[None, None, None, :], exp_pos))
+    exp_neg = np.conj(exp_pos)  # exp(-1j * t * w), independent of whether -w is in omegas_meV!
+    w_qt_win = wightman_qt * w_win[None, None, None, :]
+    sqw_raw = np.real(np.einsum("tcqs,sw->tcqw", w_qt_win, exp_pos))
     sqw_comp = np.maximum(0.0, sqw_raw)
 
     # chi''(q, w; T) = 0.5 * (S(q, w; T) - S(-q, -w; T))
-    sqw_neg_qw = sqw_comp[:, :, neg_q_idx, :][:, :, :, neg_w_idx]
+    sqw_neg_w = np.maximum(0.0, np.real(np.einsum("tcqs,sw->tcqw", w_qt_win, exp_neg)))
+    sqw_neg_qw = sqw_neg_w[:, :, neg_q_idx, :]
     chi_im = 0.5 * (sqw_comp - sqw_neg_qw)
     # Symmetric Wightman spectrum G^W(q, w; T) = sqrt(S(q, +w; T) * S(-q, -w; T)) (100% overflow-free!)
     gw_sym = np.sqrt(np.maximum(0.0, sqw_comp * sqw_neg_qw))
@@ -1165,31 +1312,26 @@ def _wightman_time_to_frequency_spectra(
     betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
     w_cut = max(4.0, float(spectral_bandwidth_meV) + 5.0 * float(eta_meV))
 
-    # Positive-frequency FDT Kubo Static Susceptibility Sum Rule at q = 0:
-    # By exact detailed balance S(0, -w) == exp(-beta * w) S(0, +w), the negative-frequency half of
-    # (1 / pi) int_{-inf}^{+inf} dw [(1 - exp(-beta*w)) / (2*w)] S(0, w) equals the positive-frequency half!
-    # Integrating over w >= 0 ONLY:
-    #     chi_Kubo(T) = (2 / pi) int_0^{+inf} dw (beta / 2) * expm1c(-beta * w) * S(0, +w; T)
-    # where 0 < expm1c(-beta * w) <= 1 everywhere on [0, +inf), capturing BOTH elastic w = 0 Curie weight
-    # AND inelastic Van Vleck weight with zero negative-frequency exponential sensitivity at any temperature!
+    # Positive-frequency FDT Kubo Static Susceptibility Sum Rule at q = 0 on an internal symmetric grid:
+    # Independent of whether caller omegas_meV omits negative frequencies; NaN when q = 0 is absent!
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
-    chi_sum_emu = np.zeros((n_t, n_c), dtype=np.float64)
-    if n_w >= 5 and q_norms[q0_idx] <= 1.0e-7:
-        dw_all = np.gradient(omegas_meV)
+    chi_sum_emu = np.full((n_t, n_c), np.nan, dtype=np.float64)
+    if q_norms[q0_idx] <= 1.0e-7:
+        w_int_max = max(w_cut, float(np.max(np.abs(omegas_meV))) if n_w > 0 else w_cut)
+        w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
+        exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
+        s0_int = np.maximum(0.0, np.real(np.einsum("tcs,sw->tcw", w_qt_win[:, :, q0_idx, :], exp_int)))
+        dw_all = np.gradient(w_int)
         w_core = 3.5 * float(eta_meV)
-        core_mask = np.abs(omegas_meV) <= w_core
-        wing_pos_mask = omegas_meV > w_core
+        core_mask = np.abs(w_int) <= w_core
+        wing_pos_mask = w_int > w_core
         for ti, beta_v in enumerate(betas):
-            # Inside |w| <= 3.5*eta (where elastic w=0 Gaussian lives and beta*|w| is bounded), integrate BOTH
-            # +w and -w directly so linear +-beta*w/2 variation across the elastic Gaussian cancels identically!
-            # Outside w > 3.5*eta, fold -w onto +w via detailed balance (2 * S(0, +w) * (beta/2) * expm1c(-beta*w))
-            # so negative-frequency tail noise is never multiplied by exp(+beta*|w|)!
-            bw_core = np.clip(-beta_v * omegas_meV[core_mask], -12.0, 12.0)
+            bw_core = np.clip(-beta_v * w_int[core_mask], -12.0, 12.0)
             kern_core = 0.5 * beta_v * _expm1c(bw_core)
-            kern_wing = beta_v * _expm1c(-beta_v * omegas_meV[wing_pos_mask])
+            kern_wing = beta_v * _expm1c(-beta_v * w_int[wing_pos_mask])
             for ci in range(n_c):
-                s0_full = sqw_comp[ti, ci, q0_idx, :]
+                s0_full = s0_int[ti, ci, :]
                 c_core = float(np.sum(s0_full[core_mask] * kern_core * dw_all[core_mask]))
                 c_wing = float(np.sum(s0_full[wing_pos_mask] * kern_wing * dw_all[wing_pos_mask]))
                 chi_ion_c = (c_core + c_wing) / math.pi
@@ -1240,8 +1382,6 @@ def _wightman_tensor_time_to_frequency_spectra(
             if diffs_wrap[best_w] <= 1.0e-7:
                 neg_q_idx[iq] = best_w
 
-    neg_w_idx = np.array([int(np.argmin(np.abs(omegas_meV + w_v))) for w_v in omegas_meV], dtype=np.int64)
-
     win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2))
     dt = float(times_meV_inv[1] - times_meV_inv[0]) if n_st > 1 else 1.0
     trap_w = np.full(n_st, 2.0 * dt, dtype=np.float64)
@@ -1251,33 +1391,43 @@ def _wightman_tensor_time_to_frequency_spectra(
     w_one = 0.5 * win * trap_w  # (n_st,)
 
     exp_pos = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))  # (n_st, n_w)
-    f_ab = np.einsum("tabqs,sw->tqwab", wightman_tensor_qt * w_one[None, None, None, None, :], exp_pos)
+    exp_neg = np.conj(exp_pos)
+    wt_win = wightman_tensor_qt * w_one[None, None, None, None, :]
+    f_ab = np.einsum("tabqs,sw->tqwab", wt_win, exp_pos)
     s_raw_tqw33 = f_ab + np.swapaxes(f_ab.conj(), -1, -2)
     s_psd_tqw33 = _project_hermitian_3x3_psd(s_raw_tqw33)
     sqw_ten = s_psd_tqw33.transpose(0, 3, 4, 1, 2)  # (n_T, 3, 3, n_q, n_w)
 
     # Full 3x3 dissipative susceptibility tensor:
     # chi''_{ab}(q, +w; T) = 0.5 * [S_{ab}(q, +w; T) - S_{ba}(-q, -w; T)]
-    sqw_ba_neg_qw = np.swapaxes(sqw_ten, 1, 2)[:, :, :, neg_q_idx, :][:, :, :, :, neg_w_idx]
+    f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_win, exp_neg)
+    s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
+    sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)[:, :, :, neg_q_idx, :]
     chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg_qw)
 
     # Real symmetric 3x3 static isothermal Kubo susceptibility sum-rule tensor at q = 0
     betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
-    chi_ten_emu = np.broadcast_to(
-        np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(1, 3, 3), (n_t, 3, 3)
-    ).copy()
-    if n_w >= 5 and q_norms[q0_idx] <= 1.0e-7:
-        dw_all = np.gradient(omegas_meV)
+    chi_ten_emu = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+    if q_norms[q0_idx] <= 1.0e-7:
+        chi_ten_emu = np.broadcast_to(
+            np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(1, 3, 3), (n_t, 3, 3)
+        ).copy()
+        w_int_max = max(4.0 + 5.0 * float(eta_meV), float(np.max(np.abs(omegas_meV))) if n_w > 0 else 8.0)
+        w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
+        exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
+        f_ab_0 = np.einsum("tabs,sw->twab", wt_win[:, :, :, q0_idx, :], exp_int)
+        s0_psd = _project_hermitian_3x3_psd(f_ab_0 + np.swapaxes(f_ab_0.conj(), -1, -2)).transpose(0, 2, 3, 1)
+        dw_all = np.gradient(w_int)
         w_core = 3.5 * float(eta_meV)
-        core_mask = np.abs(omegas_meV) <= w_core
-        wing_pos_mask = omegas_meV > w_core
-        s0_real_sym = 0.5 * np.real(sqw_ten[:, :, :, q0_idx, :] + np.swapaxes(sqw_ten[:, :, :, q0_idx, :], 1, 2))
+        core_mask = np.abs(w_int) <= w_core
+        wing_pos_mask = w_int > w_core
+        s0_real_sym = 0.5 * np.real(s0_psd + np.swapaxes(s0_psd, 1, 2))
         for ti, beta_v in enumerate(betas):
-            bw_core = np.clip(-beta_v * omegas_meV[core_mask], -12.0, 12.0)
+            bw_core = np.clip(-beta_v * w_int[core_mask], -12.0, 12.0)
             kern_core = 0.5 * beta_v * _expm1c(bw_core) * dw_all[core_mask]
-            kern_wing = beta_v * _expm1c(-beta_v * omegas_meV[wing_pos_mask]) * dw_all[wing_pos_mask]
+            kern_wing = beta_v * _expm1c(-beta_v * w_int[wing_pos_mask]) * dw_all[wing_pos_mask]
             chi_ion_33 = (
                 np.einsum("abw,w->ab", s0_real_sym[ti][:, :, core_mask], kern_core)
                 + np.einsum("abw,w->ab", s0_real_sym[ti][:, :, wing_pos_mask], kern_wing)
@@ -1392,6 +1542,9 @@ def exact_lehmann_dynamical_spin_correlations(
             raise ValueError(f"Unknown source_sites mode {source_sites!r}")
     else:
         srcs = tuple(int(s) for s in source_sites)
+    for s_idx in srcs:
+        if not (0 <= s_idx < n_sites):
+            raise ValueError(f"source_sites index {s_idx} out of range [0, {n_sites}).")
 
     comp_names, comp_idxs = _resolve_component_indices(components)
     need_all3 = (
@@ -1448,6 +1601,12 @@ def exact_lehmann_dynamical_spin_correlations(
         ax: np.stack([site_ops_eig[(ax, j)] for j in range(n_sites)], axis=0) for ax in active_axes
     }
 
+    use_source_centered_q = not isinstance(source_sites, str)
+    phases_by_src = [
+        np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T))  # (n_q, N)
+        for r0 in srcs
+    ]
+
     for ti, t_k in enumerate(temps):
         stm_check_stopped()
         beta = 1.0 / (KB_MEV_PER_K * float(t_k))
@@ -1476,18 +1635,28 @@ def exact_lehmann_dynamical_spin_correlations(
                         if a_ax == b_ax:
                             gw_spacetime_map[a_ax][ti, s_i] = vals_tj
 
-            for iq in range(n_q):
-                phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
-                oq_conn_list: List[np.ndarray] = []
+            if use_source_centered_q:
+                for a_ax in (0, 1, 2):
+                    for b_ax in (0, 1, 2):
+                        acc_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                        for s_i in range(n_src):
+                            acc_ab += phases_by_src[s_i] @ gw_ten_st[ti, a_ax, b_ax, s_i].T
+                        gw_ten_qt[ti, a_ax, b_ax] = acc_ab / float(n_src)
                 for ax in (0, 1, 2):
-                    oq_eig = np.einsum("j,jnm->nm", phases_q, a_stacks[ax])
-                    oq_mean = complex(np.sum(phases_q * exp_vals_ax[ax]))
-                    oq_conn_list.append(oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128)))
-                oq_stack = np.stack(oq_conn_list, axis=0)  # (3, dim, dim)
-                cross_ab = p_mat[None, None, :, :] * (oq_stack[:, None, :, :] * np.conj(oq_stack[None, :, :, :]))
-                gw_ten_qt[ti, :, :, iq, :] = np.einsum("abnm,tnm->abt", cross_ab, exp_it_de)
-                for ax in (0, 1, 2):
-                    gw_qt_map[ax][ti, iq] = gw_ten_qt[ti, ax, ax, iq]
+                    gw_qt_map[ax][ti] = gw_ten_qt[ti, ax, ax]
+            else:
+                for iq in range(n_q):
+                    phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
+                    oq_conn_list: List[np.ndarray] = []
+                    for ax in (0, 1, 2):
+                        oq_eig = np.einsum("j,jnm->nm", phases_q, a_stacks[ax])
+                        oq_mean = complex(np.sum(phases_q * exp_vals_ax[ax]))
+                        oq_conn_list.append(oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128)))
+                    oq_stack = np.stack(oq_conn_list, axis=0)  # (3, dim, dim)
+                    cross_ab = p_mat[None, None, :, :] * (oq_stack[:, None, :, :] * np.conj(oq_stack[None, :, :, :]))
+                    gw_ten_qt[ti, :, :, iq, :] = np.einsum("abnm,tnm->abt", cross_ab, exp_it_de)
+                    for ax in (0, 1, 2):
+                        gw_qt_map[ax][ti, iq] = gw_ten_qt[ti, ax, ax, iq]
         else:
             for ax in active_axes:
                 exp_vals = exp_vals_ax[ax]
@@ -1499,13 +1668,19 @@ def exact_lehmann_dynamical_spin_correlations(
                     disc_vec = exp_vals * exp_vals[r0]
                     gw_spacetime_map[ax][ti, s_i] = np.einsum("jnm,tnm->tj", ac_prod, exp_it_de) - disc_vec[None, :]
 
-                for iq in range(n_q):
-                    phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
-                    oq_eig = np.einsum("j,jnm->nm", phases_q, a_stack)
-                    oq_mean = complex(np.sum(phases_q * exp_vals))
-                    oq_conn = oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128))
-                    mod_sq = p_mat * ((oq_conn.real ** 2) + (oq_conn.imag ** 2))
-                    gw_qt_map[ax][ti, iq] = np.einsum("nm,tnm->t", mod_sq, exp_it_de)
+                if use_source_centered_q:
+                    acc_qt = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                    for s_i in range(n_src):
+                        acc_qt += phases_by_src[s_i] @ gw_spacetime_map[ax][ti, s_i].T
+                    gw_qt_map[ax][ti] = acc_qt / float(n_src)
+                else:
+                    for iq in range(n_q):
+                        phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
+                        oq_eig = np.einsum("j,jnm->nm", phases_q, a_stack)
+                        oq_mean = complex(np.sum(phases_q * exp_vals))
+                        oq_conn = oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128))
+                        mod_sq = p_mat * ((oq_conn.real ** 2) + (oq_conn.imag ** 2))
+                        gw_qt_map[ax][ti, iq] = np.einsum("nm,tnm->t", mod_sq, exp_it_de)
 
         for ax in active_axes:
             gw_loc_map[ax][ti] = np.mean(
@@ -1555,6 +1730,15 @@ def exact_lehmann_dynamical_spin_correlations(
     nmr_t1t: np.ndarray | None = None
     nmr_t1_diag: np.ndarray | None = None
     nmr_t1_off: np.ndarray | None = None
+    g_resolved = (
+        np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+        if g_tensor is not None
+        else (
+            _resolve_spin_g_tensor(sp, None, is_spin1=getattr(sp, "is_spin1", False))
+            if isinstance(sp, SpinModelSpec)
+            else 2.0 * np.eye(3, dtype=np.float64)
+        )
+    )
     if has_nmr_req and w3_full is not None:
         t1_d = _compute_si_moriya_nmr_t1(
             temperatures_K=temps,
@@ -1571,6 +1755,7 @@ def exact_lehmann_dynamical_spin_correlations(
             hyperfine_T_per_muB=hyperfine_T_per_muB,
             field_direction=field_direction,
             larmor_freq_MHz=larmor_freq_MHz,
+            g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved),
         )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
@@ -1581,6 +1766,22 @@ def exact_lehmann_dynamical_spin_correlations(
 
     nv_rates: np.ndarray | None = None
     if nv_standoff_angstrom is not None:
+        sp_meta = getattr(sp, "metadata", None)
+        has_phys_angstrom = (
+            hasattr(sp, "structure")
+            or (
+                isinstance(sp_meta, Mapping)
+                and any(
+                    k in sp_meta
+                    for k in ("lattice_vectors_angstrom", "positions_angstrom", "material_name", "operator_dictionary")
+                )
+            )
+        )
+        if not has_phys_angstrom:
+            raise ValueError(
+                "nv_standoff_angstrom requires a model with physical Angstrom crystal geometry "
+                "(e.g. from AbInitioMaterialModel / downfolding); refusing on dimensionless spin lattice."
+            )
         w0_idx = int(np.argmin(np.abs(omegas)))
         nv_rates = np.array(
             [
@@ -1638,6 +1839,7 @@ def exact_lehmann_dynamical_spin_correlations(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+        _resolved_g_tensor=g_resolved,
     )
 
 
@@ -1702,8 +1904,8 @@ def run_finite_t_spin_dynamics(
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
     sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
     temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps_in.size == 0 or np.any(temps_in <= 0.0):
-        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+    if temps_in.size == 0 or not np.all(np.isfinite(temps_in)) or np.any(temps_in <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of finite strictly positive temperatures [K].")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -1776,6 +1978,9 @@ def run_finite_t_spin_dynamics(
             raise ValueError(f"Unknown source_sites mode {source_sites!r}")
     else:
         srcs = tuple(int(s) for s in source_sites)
+    for s_idx in srcs:
+        if not (0 <= s_idx < n_sites):
+            raise ValueError(f"source_sites index {s_idx} out of range [0, {n_sites}).")
     if not srcs:
         raise ValueError("source_sites must not be empty.")
 
@@ -2088,6 +2293,15 @@ def run_finite_t_spin_dynamics(
         nmr_t1t: np.ndarray | None = None
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
+        g_resolved_tfd = (
+            np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+            if g_tensor is not None
+            else (
+                _resolve_spin_g_tensor(sp, None, is_spin1=getattr(sp, "is_spin1", False))
+                if isinstance(sp, SpinModelSpec)
+                else 2.0 * np.eye(3, dtype=np.float64)
+            )
+        )
         if has_nmr_req and w3_full is not None:
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps_in,
@@ -2104,6 +2318,7 @@ def run_finite_t_spin_dynamics(
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
                 field_direction=field_direction,
                 larmor_freq_MHz=larmor_freq_MHz,
+                g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved_tfd),
             )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
@@ -2114,6 +2329,22 @@ def run_finite_t_spin_dynamics(
 
         nv_rates: np.ndarray | None = None
         if nv_standoff_angstrom is not None:
+            sp_meta = getattr(sp, "metadata", None)
+            has_phys_angstrom = (
+                hasattr(sp, "structure")
+                or (
+                    isinstance(sp_meta, Mapping)
+                    and any(
+                    k in sp_meta
+                    for k in ("lattice_vectors_angstrom", "positions_angstrom", "material_name", "operator_dictionary")
+                )
+                )
+            )
+            if not has_phys_angstrom:
+                raise ValueError(
+                    "nv_standoff_angstrom requires a model with physical Angstrom crystal geometry "
+                    "(e.g. from AbInitioMaterialModel / downfolding); refusing on dimensionless spin lattice."
+                )
             w0_idx = int(np.argmin(np.abs(omegas)))
             nv_rates = np.array(
                 [
@@ -2204,6 +2435,7 @@ def run_finite_t_spin_dynamics(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+        _resolved_g_tensor=g_resolved_tfd,
     )
 
 

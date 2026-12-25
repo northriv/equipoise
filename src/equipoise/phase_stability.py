@@ -1288,8 +1288,6 @@ def phase_entry_from_qe_pw_output(
         flags=re.IGNORECASE,
     )
     cell_blocks = list(cell_pat.finditer(txt_before_e))
-    if not cell_blocks:
-        cell_blocks = list(cell_pat.finditer(txt))
     if cell_blocks:
         unit_spec = cell_blocks[-1].group(1).strip().lower()
         mat = np.fromstring(cell_blocks[-1].group(2), sep=" ").reshape(3, 3)
@@ -1724,14 +1722,34 @@ def estimate_dilute_substitution_solubility(
         host_obj = host_entry
         if host_obj.name in entry_map:
             existing = entry_map[host_obj.name]
+            same_bm = (
+                (existing.bulk_modulus_GPa is None) == (host_obj.bulk_modulus_GPa is None)
+                and (
+                    existing.bulk_modulus_GPa is None
+                    or abs(float(existing.bulk_modulus_GPa) - float(host_obj.bulk_modulus_GPa)) <= 1.0e-9
+                )
+            )
+            same_bp = abs(float(existing.bulk_modulus_prime) - float(host_obj.bulk_modulus_prime)) <= 1.0e-9
+            same_refp = abs(float(existing.reference_pressure_GPa) - float(host_obj.reference_pressure_GPa)) <= 1.0e-9
+            same_h = abs(
+                float(existing.enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV))
+                - float(host_obj.enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV))
+            ) <= 1.0e-9
             if (
                 existing.composition != host_obj.composition
                 or abs(float(existing.energy_eV_per_fu) - float(host_obj.energy_eV_per_fu)) > 1.0e-9
+                or (
+                    (existing.volume_angstrom3_per_fu is None) != (host_obj.volume_angstrom3_per_fu is None)
+                )
                 or (
                     existing.volume_angstrom3_per_fu is not None
                     and host_obj.volume_angstrom3_per_fu is not None
                     and abs(float(existing.volume_angstrom3_per_fu) - float(host_obj.volume_angstrom3_per_fu)) > 1.0e-9
                 )
+                or not same_bm
+                or not same_bp
+                or not same_refp
+                or not same_h
             ):
                 raise ValueError(
                     f"host_entry {host_obj.name!r} conflicts with existing entry of the same name in hull_entries."
@@ -2144,7 +2162,16 @@ def fit_landau_soft_mode_pressure(
     for p in pressures:
         a_val, b_val, meth, b_assumed = ab_by_p[p]
         qmap = qmaps_by_p[p]
-        is_first_ord = bool(b_val <= 0.0)
+        nonzero_probes = sorted((abs(float(q)), float(v)) for q, v in qmap.items() if abs(float(q)) > 1.0e-12)
+        all_uphill_monotone = bool(
+            a_val > 0.0
+            and nonzero_probes
+            and all(v >= -1.0e-9 for _, v in nonzero_probes)
+            and all(nonzero_probes[i + 1][1] >= nonzero_probes[i][1] - 1.0e-9 for i in range(len(nonzero_probes) - 1))
+        )
+        # Only flag first-order (B <= 0) when A <= 0 or probes actually show a non-monotonic / negative turnover;
+        # small-Q DFT noise on a strictly uphill stable mode (A > 0) must keep Q_eq = 0.0.
+        is_first_ord = bool(b_val <= 0.0 and not all_uphill_monotone)
         if is_first_ord:
             warnings_list.append(
                 f"Fitted quartic coefficient B = {b_val:.3f} <= 0 meV/atom at P={p} GPa indicates a "
@@ -2187,7 +2214,8 @@ def fit_landau_soft_mode_pressure(
             pc_est = float(r0.pressure_GPa + max(0.0, min(1.0, frac)) * (r1.pressure_GPa - r0.pressure_GPa))
             break
 
-    # If a collapsed relaxation follows two stiffening A < 0 points, extrapolate into that bracket
+    # If a collapsed relaxation borders two A < 0 points (either stiffening at high P or softening from low P),
+    # extrapolate linearly into that bracket.
     if pc_est is None and len(fitted_pts) >= 2:
         collapsed_pts = [pt for pt in points if pt.method == "collapsed_high_symmetry"]
         if collapsed_pts and fitted_pts[-1].landau_A_meV_per_atom < 0.0:
@@ -2200,6 +2228,22 @@ def fit_landau_soft_mode_pressure(
                 if r1.pressure_GPa <= p_cand <= p_next_col:
                     pc_est = p_cand
                     extrapolated = True
+        if pc_est is None and collapsed_pts and fitted_pts[0].landau_A_meV_per_atom < 0.0:
+            r0, r1 = fitted_pts[0], fitted_pts[1]
+            dp = r1.pressure_GPa - r0.pressure_GPa
+            slope_a = (r1.landau_A_meV_per_atom - r0.landau_A_meV_per_atom) / max(1.0e-12, dp)
+            p_prev_col = max((pt.pressure_GPa for pt in collapsed_pts if pt.pressure_GPa < r0.pressure_GPa), default=None)
+            if slope_a < -1.0e-9 and p_prev_col is not None:
+                p_cand = float(r0.pressure_GPa - r0.landau_A_meV_per_atom / slope_a)
+                if p_prev_col <= p_cand <= r0.pressure_GPa:
+                    pc_est = p_cand
+                    extrapolated = True
+
+    if pc_est is None:
+        warnings_list.append(
+            f"Landau quadratic coefficient A(P) did not change sign within the sampled pressure range "
+            f"[{pressures[0]:g}, {pressures[-1]:g}] GPa; critical_pressure_GPa set to None (no unbracketed extrapolation)."
+        )
 
     return LandauSoftModeReport(
         critical_pressure_GPa=pc_est,

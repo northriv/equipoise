@@ -1638,7 +1638,10 @@ def _discover_symmetries_impl(
         )
 
     # Branch 4: General Spin-1/2 Pauli / CrystalSpinGraph / AbInitio models!
+    from .ftlm import _compact_vacancy_pauli_table
+
     h_tab, _, _ = build_pauli_hamiltonian(sp)
+    h_tab = _compact_vacancy_pauli_table(h_tab, sp)
     n_sites = int(h_tab.num_qubits)
     base_pauli_dict = _transform_pauli_table_by_perm_and_so3(
         h_tab, site_perm=None, r_so3=None, mode="active_conjugation", weight_scale=e_scale
@@ -1661,15 +1664,22 @@ def _discover_symmetries_impl(
             odd_wt_sq += w * w
     tr_break_norm = math.sqrt(odd_wt_sq)
     tr_conserved = tr_break_norm <= float(tol)
-    n_active_spins = n_sites - len(sp.vacancy_sites)
+    n_active_spins = n_sites
     kramers_sgn = (-1 if (n_active_spins % 2 == 1) else +1) if tr_conserved else +1
 
     # 4c. Site positions & term-wise Pauli GF(2) Z_2 symmetries
     pos, _, _ = _extract_lattice_geometry(sp, n_sites)
+    vac_set_pos = set(int(v) for v in (sp.vacancy_sites or ()))
     if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
-        pos = sp.to_frustrated_2d_model().site_positions.copy()
+        pos_full = sp.to_frustrated_2d_model().site_positions.copy()
+        if vac_set_pos and pos_full.shape[0] > n_sites:
+            pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
+        pos = pos_full
     elif sp.family == "custom_spin_lattice" and sp.site_positions:
-        pos = np.asarray(sp.site_positions, dtype=np.float64).reshape(n_sites, -1)
+        pos_full = np.asarray(sp.site_positions, dtype=np.float64)
+        if vac_set_pos and pos_full.shape[0] > n_sites:
+            pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
+        pos = pos_full.reshape(n_sites, -1)
 
     pauli_z2_gens = _discover_termwise_pauli_z2_symmetries(h_tab, pos, e_scale, tol, max_generators=16)
 
@@ -1681,8 +1691,7 @@ def _discover_symmetries_impl(
     pure_spatial_perms: List[Tuple[int, ...]] = []
 
     if n_sites <= 36:
-        vac_set = set(int(v) for v in sp.vacancy_sites)
-        v_colors = [(i in vac_set, round(float(np.linalg.norm(fields[i])), 5)) for i in range(n_sites)]
+        v_colors = [(round(float(np.linalg.norm(fields[i])), 5),) for i in range(n_sites)]
         e_invs: Dict[Tuple[int, int], Any] = {}
         for (u, v), jm in bonds.items():
             js = 0.5 * (jm + jm.T)
@@ -2720,7 +2729,10 @@ def build_irrep_decomposition(
         )
 
     # ---- Spin-1/2 Full Automatic Symmetry Reduction ----
+    from .ftlm import _compact_vacancy_pauli_table
+
     h_tab_raw, _, _ = build_pauli_hamiltonian(sp)
+    h_tab_raw = _compact_vacancy_pauli_table(h_tab_raw, sp)
     n_sites = int(h_tab_raw.num_qubits)
     r_align = disc.u1_alignment_rotation_SO3
 
@@ -2737,10 +2749,17 @@ def build_irrep_decomposition(
     g_per_site = np.broadcast_to(g_aligned[None, :, :], (n_sites, 3, 3)).copy()
 
     pos, _, _ = _extract_lattice_geometry(sp, n_sites)
+    vac_set_pos = set(int(v) for v in (sp.vacancy_sites or ()))
     if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
-        pos = sp.to_frustrated_2d_model().site_positions.copy()
+        pos_full = sp.to_frustrated_2d_model().site_positions.copy()
+        if vac_set_pos and pos_full.shape[0] > n_sites:
+            pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
+        pos = pos_full
     elif sp.family == "custom_spin_lattice" and sp.site_positions:
-        pos = np.asarray(sp.site_positions, dtype=np.float64).reshape(n_sites, -1)
+        pos_full = np.asarray(sp.site_positions, dtype=np.float64)
+        if vac_set_pos and pos_full.shape[0] > n_sites:
+            pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
+        pos = pos_full.reshape(n_sites, -1)
 
     base_aligned_dict = _transform_pauli_table_by_perm_and_so3(
         h_tab, site_perm=None, r_so3=None, mode="active_conjugation", weight_scale=e_scale
@@ -3811,7 +3830,8 @@ class SymmetryReducedSolver:
 
         comp_names, comp_idxs = _resolve_component_indices(components)
         is_mag_obs = str(observable).strip().lower().startswith("mag")
-        g_al = dyn_dec.aligned_g_per_site[0] if is_mag_obs else np.eye(3, dtype=np.float64)
+        g_base_unaligned = dyn_dec.aligned_g_per_site[0] @ dyn_dec.discovery.u1_alignment_rotation_SO3.T
+        g_al = dyn_dec.aligned_g_per_site[0] if is_mag_obs else dyn_dec.discovery.u1_alignment_rotation_SO3
         vv_full33 = dyn_dec.van_vleck_chi_emu_per_mol if is_mag_obs else np.zeros((3, 3), dtype=np.float64)
 
         all_evals_min = min(float(w[0]) for w, _ in dyn_eigs if w.size > 0)
@@ -4339,6 +4359,7 @@ class SymmetryReducedSolver:
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
                 field_direction=field_direction,
                 larmor_freq_MHz=larmor_freq_MHz,
+                g_tensor_for_spin_obs=(None if is_mag_obs else g_base_unaligned),
             )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
@@ -4402,6 +4423,7 @@ class SymmetryReducedSolver:
             elapsed_s=time.perf_counter() - t_start,
             _wightman_qt_full3=w3_full,
             _wightman_tensor_qt_full33=gw_ten_qt,
+            _resolved_g_tensor=g_base_unaligned,
         )
         res.symmetry_certificate = dyn_dec.certificate.to_dict()  # type: ignore[attr-defined]
         res.selection_rule_stats = {  # type: ignore[attr-defined]
@@ -4474,7 +4496,10 @@ def verify_symmetry_reduction_against_unreduced(
     t_un_thermo = time.perf_counter() - t_un0
 
     # Reconstruct exact unreduced spectrum for spectral residual check
+    from .ftlm import _compact_vacancy_pauli_table
+
     h_tab, _, _ = build_pauli_hamiltonian(sp)
+    h_tab = _compact_vacancy_pauli_table(h_tab, sp)
     dim_f = 1 << int(h_tab.num_qubits)
     diag_f, r_f, c_f, v_f = _build_spin_half_ambient_sparse_coo(
         h_tab, np.arange(dim_f, dtype=np.uint32), solver.thermo_decomposition.energy_scale_meV

@@ -178,6 +178,7 @@ def build_tab1_flex_and_continuation() -> Dict[str, Any]:
     r_pad = cmp_ac.results["pade"]
     dw_imp = np.gradient(w_imp)
 
+    maxent_broad = np.maximum(0.0, -np.imag(r_max.retarded_function) / math.pi)
     print(f"[Tab 1] FLEX + Continuation built in {time.perf_counter() - t0:.2f}s")
     return {
         "omegas_arpes_meV": _round_list(w_arpes, 2),
@@ -192,13 +193,13 @@ def build_tab1_flex_and_continuation() -> Dict[str, Any]:
             "omegas_meV": _round_list(w_imp, 3),
             "exact_lehmann": _round_list(a_exact, 5),
             "nevanlinna": _round_list(r_nev.spectral_density, 5),
-            "maxent": _round_list(r_max.spectral_density, 5),
+            "maxent": _round_list(maxent_broad, 5),
             "maxent_err": _round_list(r_max.spectral_uncertainty, 5),
             "pade": _round_list(r_pad.spectral_density, 5),
             "pick_min_eig": float(f"{float(r_nev.causality_audit['pick_min_eigenvalue']):.3e}"),
             "pick_causal": bool(r_nev.causality_audit["pick_causal"]),
             "l1_nevanlinna": round(float(np.sum(dw_imp * np.abs(r_nev.spectral_density - a_exact))), 4),
-            "l1_maxent": round(float(np.sum(dw_imp * np.abs(r_max.spectral_density - a_exact))), 4),
+            "l1_maxent": round(float(np.sum(dw_imp * np.abs(maxent_broad - a_exact))), 4),
             "l1_pade": round(float(np.sum(dw_imp * np.abs(r_pad.spectral_density - a_exact))), 4),
         },
     }
@@ -303,7 +304,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
     angles = [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0]
     w_ram = np.linspace(0.0, 10.0, 121, dtype=np.float64)
 
-    # 1a. 2D Isotropic Kitaev honeycomb: Free-Majorana BdG on 12x12 torus (P = 288 bulk continuum!)
+    # 1a. 2D Isotropic Kitaev honeycomb: Free-Majorana BdG on 12x12 torus (P = 288, finite-size momentum shells at eta = 0.18 meV)
     #     PLUS exact 2x2 torus co-tree Majorana vs Full-2^8 Quantum Spin ED verification!
     sp_kit_288 = eq.SpinModelSpec(family="kitaev_honeycomb", l1=12, l2=12, boundary="torus", K=-4.0)
     ang_kit_288 = eq.scan_raman_polarization_angle(
@@ -325,7 +326,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
     qs_2d = np.array(
         [
             [0.0, 0.0],  # Gamma
-            [2.0 * math.pi / math.sqrt(3.0), 0.0],  # M
+            [math.pi / math.sqrt(3.0), -math.pi / 3.0],  # M1 (commensurate with L2 = 3 periodic cylinder)
             [4.0 * math.pi / (3.0 * math.sqrt(3.0)), 0.0],  # K
         ],
         dtype=np.float64,
@@ -353,7 +354,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
             "e0_per_site_meV": round(float(r24.ground_energy_per_site_meV), 5),
             "gs_entropy": round(float(r24.gs_half_cut_entropy), 4),
             "clifford_gates": int(r24.gs_num_clifford_gates),
-            "doubling_drift": float(f"{float(r24.audit.get('chebyshev_doubling_max_rel_error', 0.0)):.2e}"),
+            "doubling_drift": float(f"{float(r24.audit.get('chebyshev_doubling_audit_rel_error', 0.0)):.2e}"),
             "sqw_gamma": _round_list(r24.sqw_total[0], 5),
             "sqw_M": _round_list(r24.sqw_total[1], 5),
             "sqw_K": _round_list(r24.sqw_total[2], 5),

@@ -306,12 +306,12 @@ def build_tab3_quantum_classical_crossover() -> Dict[str, Any]:
 
     tri_q_mod = FrustratedSpin2DModel("triangular_2d", cluster_preset="bernu_12", J=1.5, Jz=1.5)
     tri_q_tpq = run_tpq_thermodynamics(tri_q_mod, temps_cv, ensemble="ctpq", use_u1_sectors=True, exact_sector_cutoff=1024, n_samples=4, seed=42)
-    tri_c_spec = eq.SpinModelSpec(family="triangular_2d", l1=6, l2=6, J=1.5, Jz=1.5)
+    tri_c_spec = eq.SpinModelSpec(family="triangular_2d", l1=6, l2=6, boundary="torus", J=1.5, Jz=1.5)
     tri_c_mc = run_classical_spin_mc(tri_c_spec, temps_cv, n_therm=1500, n_sweeps=4000, n_overrelaxation=5, seed=42)
 
     kag_q_mod = FrustratedSpin2DModel("kagome_2d", l1=2, l2=2, J=1.5, Jz=1.5)
     kag_q_tpq = run_tpq_thermodynamics(kag_q_mod, temps_cv, ensemble="ctpq", use_u1_sectors=True, exact_sector_cutoff=1024, n_samples=4, seed=42)
-    kag_c_spec = eq.SpinModelSpec(family="kagome_2d", l1=6, l2=6, J=1.5, Jz=1.5)
+    kag_c_spec = eq.SpinModelSpec(family="kagome_2d", l1=6, l2=6, boundary="torus", J=1.5, Jz=1.5)
     kag_c_mc = run_classical_spin_mc(kag_c_spec, temps_cv, n_therm=2000, n_sweeps=5000, n_overrelaxation=6, seed=42)
 
     print(f"[Tab 3] Quantum vs Classical O(3) crossover built in {time.perf_counter() - t0:.2f}s")

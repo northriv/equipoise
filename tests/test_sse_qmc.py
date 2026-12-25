@@ -1023,6 +1023,44 @@ class TestSSEQuantitativeValidation(unittest.TestCase):
         self.assertGreater(min(alpha_spread.values()), 5.0 * spread_5)
         self.assertGreater(q5[1].neel_temperature_K, q5[1].bkt_temperature_2d_K)
 
+    def test_stage7_audit_guardrails_and_decoupled_3d_crossing(self) -> None:
+        # definition: sign-problem audit must refuse DM, off-axis J_xz, and non-collinear fields while accepting frustrated Ising
+        g_dm = eq.CrystalSpinGraph(
+            4,
+            [(i, (i + 1) % 4, np.array([[1.0, 0.3, 0.0], [-0.3, 1.0, 0.0], [0.0, 0.0, 1.0]])) for i in range(4)],
+        )
+        self.assertFalse(eq.audit_sse_sign_problem(g_dm.to_spec()).eligible)
+
+        g_jxz = eq.CrystalSpinGraph(
+            4,
+            [(i, (i + 1) % 4, np.array([[1.0, 0.0, 0.25], [0.0, 1.0, 0.0], [0.25, 0.0, 1.0]])) for i in range(4)],
+        )
+        self.assertFalse(eq.audit_sse_sign_problem(g_jxz.to_spec()).eligible)
+
+        g_nc = eq.CrystalSpinGraph(
+            4,
+            [(i, (i + 1) % 4, np.eye(3)) for i in range(4)],
+            local_fields=[(0.0, 0.0, 0.4), (0.4, 0.0, 0.0), (0.0, 0.0, 0.4), (0.0, 0.4, 0.0)],
+        )
+        self.assertFalse(eq.audit_sse_sign_problem(g_nc.to_spec()).eligible)
+
+        g_ising = eq.CrystalSpinGraph(
+            3,
+            [(i, (i + 1) % 3, np.diag([0.0, 0.0, 1.0])) for i in range(3)],
+        )
+        self.assertTrue(eq.audit_sse_sign_problem(g_ising.to_spec()).eligible)
+
+        # analytic: decoupled 2D layers (J_perp = 0) have zero out-of-plane stiffness and must not report a 3D Neel crossing
+        g_dec4 = sse.build_stacked_honeycomb_3d_graph(2, 2, 2, J_xy=1.0, J_perp_xy=0.0)
+        g_dec6 = sse.build_stacked_honeycomb_3d_graph(3, 3, 2, J_xy=1.0, J_perp_xy=0.0)
+        t_dec = np.array([2.0, 4.0, 8.0], dtype=np.float64)
+        r_d4 = eq.run_sse_thermodynamics(g_dec4.to_spec(), t_dec, n_therm=200, n_sweeps=600, n_bins=6, seed=71)
+        r_d6 = eq.run_sse_thermodynamics(g_dec6.to_spec(), t_dec, n_therm=200, n_sweeps=600, n_bins=6, seed=72)
+        with self.assertWarns(UserWarning):
+            cr_dec = eq.estimate_3d_sse_winding_crossing(r_d4, 2.0, r_d6, 3.0, channel="xy")
+        self.assertFalse(cr_dec["crossed"])
+        self.assertTrue(math.isnan(float(cr_dec["neel_temperature_K"])))
+
 
 if __name__ == "__main__":
     unittest.main()

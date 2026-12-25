@@ -1857,7 +1857,7 @@ def moriya_t1_form_factor_rate(
         else:
             arr = np.asarray(a_raw, dtype=np.float64)
             a_mat = np.diag(arr) if arr.shape == (3,) else arr.reshape(3, 3)
-        phase = np.exp(-1j * (qs @ d_vec))
+        phase = np.exp(+1j * (qs @ d_vec))
         a_q += phase[:, None, None] * a_mat[None, :, :]
 
     aa_dag = np.einsum("qab,qcb->qac", a_q, a_q.conj())

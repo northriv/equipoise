@@ -341,12 +341,12 @@ class TJLatticeModel:
         bc_y: str = "open",
         t: float = 1.0,
         t_prime: float = 0.0,
-        t_perp: float = 0.0,
+        t_perp: float | None = None,
         J: float = 0.4,
         J_prime: float = 0.0,
-        J_perp: float = 0.0,
+        J_perp: float | None = None,
         V_intra: float = 0.0,
-        V_perp: float = 0.0,
+        V_perp: float | None = None,
         alpha_nn: float = 1.0,
         include_three_site: bool = False,
         U_parent: float | None = None,
@@ -403,12 +403,15 @@ class TJLatticeModel:
 
         self.t = float(t)
         self.t_prime = float(t_prime)
-        self.t_perp = float(t_perp)
+        self._explicit_t_perp = t_perp is not None
+        self.t_perp = 0.0 if t_perp is None else float(t_perp)
         self.J = float(J)
         self.J_prime = float(J_prime)
-        self.J_perp = float(J_perp)
+        self._explicit_J_perp = J_perp is not None
+        self.J_perp = 0.0 if J_perp is None else float(J_perp)
         self.V_intra = float(V_intra)
-        self.V_perp = float(V_perp)
+        self._explicit_V_perp = V_perp is not None
+        self.V_perp = 0.0 if V_perp is None else float(V_perp)
         self.alpha_nn = float(alpha_nn)
         self.include_three_site = bool(include_three_site)
         self.three_site_scale = float(three_site_scale)
@@ -419,6 +422,13 @@ class TJLatticeModel:
         self.hx = float(hx)
         self.label = str(label or ("tj_custom" if self.custom_mode else f"tj_{self.lx}x{self.ly}x{self.n_layers}"))
 
+        # Build deduplicated undirected hopping, Heisenberg exchange, and density-density bond tables first
+        # so custom-graph 3-site U_eff can be derived directly from actual graph (t_ij, J_ij) bonds.
+        self._custom_hop_in = list(custom_hop_bonds) if custom_hop_bonds is not None else None
+        self._custom_exch_in = list(custom_exchange_bonds) if custom_exchange_bonds is not None else None
+        self._custom_dens_in = list(custom_density_bonds) if custom_density_bonds is not None else None
+        self.hop_bonds, self.exchange_bonds, self.density_bonds = self._compile_two_site_bonds()
+
         # Resolve U_eff for 3-site correlated hopping `-(lambda_3 * t_ij * t_jk / U_eff)`
         if self.include_three_site and abs(self.three_site_scale) > 1.0e-15:
             if self.U_parent_input is not None:
@@ -428,6 +438,31 @@ class TJLatticeModel:
                         {"reason": "invalid_u_parent", "U_parent": self.U_parent_input},
                     )
                 self.U_eff: float | None = self.U_parent_input
+            elif self.custom_mode:
+                exch_map = {(u, v): j_uv for u, v, j_uv in self.exchange_bonds}
+                u_cands: List[float] = []
+                for u, v, t_uv in self.hop_bonds:
+                    if abs(t_uv) <= 1.0e-14:
+                        continue
+                    j_uv = exch_map.get((u, v), 0.0)
+                    if j_uv <= 1.0e-14:
+                        raise SolverRefusalError(
+                            "Custom-graph TJLatticeModel with include_three_site=True requires explicit U_parent > 0 "
+                            f"or positive J_ij > 0 on every hopping bond (missing/non-positive J on bond ({u}, {v})).",
+                            {"reason": "ambiguous_three_site_u_eff", "bond": (u, v)},
+                        )
+                    u_cands.append(4.0 * (t_uv * t_uv) / j_uv)
+                if not u_cands:
+                    raise SolverRefusalError(
+                        "Custom-graph TJLatticeModel with include_three_site=True requires U_parent > 0 or non-empty hopping/exchange bonds.",
+                        {"reason": "ambiguous_three_site_u_eff"},
+                    )
+                if max(u_cands) - min(u_cands) > 1.0e-5 * max(u_cands):
+                    raise SolverRefusalError(
+                        "Custom-graph TJLatticeModel has non-uniform 4*t_ij^2/J_ij across bonds; pass explicit U_parent > 0.",
+                        {"reason": "nonuniform_three_site_u_eff", "u_min": min(u_cands), "u_max": max(u_cands)},
+                    )
+                self.U_eff = float(np.mean(u_cands))
             else:
                 if self.J > 1.0e-14 and abs(self.t) > 1.0e-14:
                     self.U_eff = 4.0 * (self.t * self.t) / self.J
@@ -465,38 +500,46 @@ class TJLatticeModel:
             _, _, ell = self.site_coords(s)
             eps_site[s] += self.layer_potentials[ell] - self.mu
             hz_site[s] += self.layer_fields[ell]
+        self._raw_site_potentials: Tuple[float, ...] | None = None
         if site_potentials is not None:
             if len(site_potentials) != self.n_sites:
                 raise ValueError(f"site_potentials length {len(site_potentials)} != n_sites {self.n_sites}")
+            self._raw_site_potentials = tuple(float(x) for x in site_potentials)
             eps_site += np.asarray(site_potentials, dtype=np.float64)
         self.site_potentials = eps_site
         self.site_hz = hz_site
 
         # Canonical `(n_up, n_down)` resolution under `n_up + n_down <= n_sites`!
-        if n_up is not None and n_down is not None:
-            nu, nd = int(n_up), int(n_down)
-        elif n_holes is not None:
+        ne_spec: int | None = None
+        if n_holes is not None:
             nh = int(n_holes)
             if not (0 <= nh <= self.n_sites):
                 raise ValueError(f"n_holes={nh} out of range [0, {self.n_sites}]")
-            ne = self.n_sites - nh
-            nu = (ne + (ne & 1)) // 2
-            nd = ne - nu
-        elif n_elec is not None:
-            ne = int(n_elec)
-            if not (0 <= ne <= self.n_sites):
+            ne_spec = self.n_sites - nh
+        if n_elec is not None:
+            ne_arg = int(n_elec)
+            if ne_arg < 0 or ne_arg > self.n_sites:
                 raise SolverRefusalError(
-                    f"No-double-occupancy t-J model forbids n_elec={ne} > n_sites={self.n_sites} (n_i <= 1).",
-                    {"reason": "no_double_occupancy_violation", "n_elec": ne, "n_sites": self.n_sites},
+                    f"No-double-occupancy t-J model forbids n_elec={ne_arg} outside [0, {self.n_sites}] (n_i <= 1).",
+                    {"reason": "no_double_occupancy_violation", "n_elec": ne_arg, "n_sites": self.n_sites},
                 )
-            nu = (ne + (ne & 1)) // 2
-            nd = ne - nu
+            if ne_spec is not None and ne_arg != ne_spec:
+                raise ValueError(f"Conflicting n_elec={ne_arg} and n_holes={n_holes} on n_sites={self.n_sites}.")
+            ne_spec = ne_arg
+
+        if n_up is not None and n_down is not None:
+            nu, nd = int(n_up), int(n_down)
+            if ne_spec is not None and (nu + nd) != ne_spec:
+                raise ValueError(f"Conflicting n_up + n_down = {nu + nd} != target n_elec = {ne_spec}.")
         elif n_up is not None:
             nu = int(n_up)
-            nd = min(nu, self.n_sites - nu)
+            nd = (ne_spec - nu) if ne_spec is not None else min(nu, self.n_sites - nu)
         elif n_down is not None:
             nd = int(n_down)
-            nu = min(nd, self.n_sites - nd)
+            nu = (ne_spec - nd) if ne_spec is not None else min(nd, self.n_sites - nd)
+        elif ne_spec is not None:
+            nu = (ne_spec + (ne_spec & 1)) // 2
+            nd = ne_spec - nu
         else:
             # Default: slight hole doping (~2 holes for N >= 6, 1 hole for N in {3..5}, half-filled for N = 2)
             default_nh = 2 if self.n_sites >= 6 else (1 if self.n_sites >= 3 else 0)
@@ -516,6 +559,7 @@ class TJLatticeModel:
         self.n_holes = self.n_sites - self.n_elec
 
         # Site positions
+        self._has_explicit_positions = site_positions is not None
         if site_positions is not None:
             pos_arr = np.asarray(site_positions, dtype=np.float64)
             if pos_arr.shape[0] != self.n_sites:
@@ -528,11 +572,6 @@ class TJLatticeModel:
                 coords[s] = (float(x), float(y), float(ell))
             self.positions = coords
 
-        # Build deduplicated undirected hopping, Heisenberg exchange, and density-density bond tables
-        self._custom_hop_in = list(custom_hop_bonds) if custom_hop_bonds is not None else None
-        self._custom_exch_in = list(custom_exchange_bonds) if custom_exchange_bonds is not None else None
-        self._custom_dens_in = list(custom_density_bonds) if custom_density_bonds is not None else None
-        self.hop_bonds, self.exchange_bonds, self.density_bonds = self._compile_two_site_bonds()
         self.three_site_triples = self._compile_three_site_triples()
 
     @classmethod
@@ -755,18 +794,18 @@ class TJLatticeModel:
             for u, v, val in self._custom_dens_in or ():
                 _add(dens_acc, int(u), int(v), float(val))
         else:
-            # Note: for single-layer 2-leg ladder (`n_layers == 1, ly == 2`) when explicit `t_perp` / `J_perp`
-            # is supplied, allow `t_perp` / `J_perp` on y-rungs if requested; otherwise `t` / `J` on both x and y.
+            # Note: for single-layer 2-leg ladder (`n_layers == 1, ly == 2`) when explicit `t_perp` / `J_perp` / `V_perp`
+            # is supplied, use the explicitly supplied rung parameter (even when 0.0!); otherwise default to `t` / `J` / `V_intra`.
             use_ladder_y_perp = (
                 self.n_layers == 1
                 and self.ly == 2
-                and (abs(self.t_perp) > 1.0e-15 or abs(self.J_perp) > 1.0e-15)
+                and (self._explicit_t_perp or self._explicit_J_perp or self._explicit_V_perp)
             )
             for a, b, _, direction in self.intralayer_nn_bonds():
                 if use_ladder_y_perp and direction == "y":
-                    t_b = self.t_perp if abs(self.t_perp) > 1.0e-15 else self.t
-                    j_b = self.J_perp if abs(self.J_perp) > 1.0e-15 else self.J
-                    v_b = self.V_perp if abs(self.V_perp) > 1.0e-15 else self.V_intra
+                    t_b = self.t_perp if self._explicit_t_perp else self.t
+                    j_b = self.J_perp if self._explicit_J_perp else self.J
+                    v_b = self.V_perp if self._explicit_V_perp else self.V_intra
                 else:
                     t_b, j_b, v_b = self.t, self.J, self.V_intra
                 _add(hop_acc, a, b, t_b)
@@ -827,7 +866,13 @@ class TJLatticeModel:
             "three_site_scale": float(self.three_site_scale),
             "U_parent": self.U_parent_input,
             "n_holes": int(self.n_holes),
+            "allow_zero_J": bool(abs(self.J) <= 1.0e-15),
+            "explicit_t_perp": bool(self._explicit_t_perp),
+            "explicit_J_perp": bool(self._explicit_J_perp),
+            "explicit_V_perp": bool(self._explicit_V_perp),
         }
+        if self._raw_site_potentials is not None:
+            meta["onsite_potentials"] = list(self._raw_site_potentials)
         if self.custom_mode:
             meta["custom_tj_mode"] = True
             meta["n_sites_override"] = int(self.n_sites)
@@ -985,15 +1030,20 @@ class TJLatticeModel:
                     flights.append((a, c, j, coeff * fa, f3, fc, id3, bj))
 
         lam = float(penalty_weight)
-        use_pen = lam > 1.0e-15
+        lam_n = lam
+        lam_sz = lam if self.u1_conserved else 0.0
+        use_pen_n = lam_n > 1.0e-15
+        use_pen_sz = lam_sz > 1.0e-15
         ne_targ = float(self.n_elec if target_n_elec is None else int(target_n_elec))
         sz2_targ = float((self.n_up - self.n_down) if target_two_sz is None else int(target_two_sz))
-        if use_pen:
-            h1[0] = h1[0] + (lam * (ne_targ * ne_targ + sz2_targ * sz2_targ)) * id3
+        if use_pen_n:
+            h1[0] = h1[0] + (lam_n * (ne_targ * ne_targ)) * id3
             for k in range(n):
-                h1[k] = h1[k] + lam * (
-                    (n3 @ n3 - (2.0 * ne_targ) * n3) + (two_sz3 @ two_sz3 - (2.0 * sz2_targ) * two_sz3)
-                )
+                h1[k] = h1[k] + lam_n * (n3 @ n3 - (2.0 * ne_targ) * n3)
+        if use_pen_sz:
+            h1[0] = h1[0] + (lam_sz * (sz2_targ * sz2_targ)) * id3
+            for k in range(n):
+                h1[k] = h1[k] + lam_sz * (two_sz3 @ two_sz3 - (2.0 * sz2_targ) * two_sz3)
 
         active_at_cut: List[List[int]] = [[] for _ in range(n + 1)]
         for fid, (p0, _, p2, *_rest) in enumerate(flights):
@@ -1012,10 +1062,12 @@ class TJLatticeModel:
                 nxt += 1
             ch_n: int | None = None
             ch_sz: int | None = None
-            if use_pen:
+            if use_pen_n:
                 ch_n = nxt
-                ch_sz = nxt + 1
-                nxt += 2
+                nxt += 1
+            if use_pen_sz:
+                ch_sz = nxt
+                nxt += 1
             start_ch = nxt
             return nxt + 1, f_map, ch_n, ch_sz, start_ch
 
@@ -1047,15 +1099,19 @@ class TJLatticeModel:
                 elif k == p2:
                     w[fmap_l[fid], :, :, 0] += op2
 
-            if use_pen:
-                if chn_r is not None and chs_r is not None:
-                    w[start_l, :, :, chn_r] += (2.0 * lam) * n3
-                    w[start_l, :, :, chs_r] += (2.0 * lam) * two_sz3
-                if chn_l is not None and chs_l is not None and chn_r is not None and chs_r is not None:
+            if use_pen_n:
+                if chn_r is not None:
+                    w[start_l, :, :, chn_r] += (2.0 * lam_n) * n3
+                if chn_l is not None and chn_r is not None:
                     w[chn_l, :, :, chn_r] += id3
-                    w[chs_l, :, :, chs_r] += id3
-                if chn_l is not None and chs_l is not None:
+                if chn_l is not None:
                     w[chn_l, :, :, 0] += n3
+            if use_pen_sz:
+                if chs_r is not None:
+                    w[start_l, :, :, chs_r] += (2.0 * lam_sz) * two_sz3
+                if chs_l is not None and chs_r is not None:
+                    w[chs_l, :, :, chs_r] += id3
+                if chs_l is not None:
                     w[chs_l, :, :, 0] += two_sz3
 
             tensors.append(w)
@@ -2180,8 +2236,12 @@ class TJLatticeModel:
         configs.append(cfg0)
 
         base_pool = [0] * self.n_holes + [1] * self.n_up + [2] * self.n_down
-        for _ in range(m_cfg - 1):
-            perm = base_pool.copy()
+        for ci in range(m_cfg - 1):
+            if self.u1_conserved:
+                perm = base_pool.copy()
+            else:
+                nu_c = ci % (self.n_elec + 1)
+                perm = [0] * self.n_holes + [1] * nu_c + [2] * (self.n_elec - nu_c)
             rng.shuffle(perm)
             configs.append(perm)
 
@@ -2240,9 +2300,14 @@ class TJLatticeModel:
         unpenalized physical MPO.
         """
         t0 = time.perf_counter()
-        e_scale = max(1.0, abs(self.t), abs(self.t_perp), abs(self.J), abs(self.J_perp))
+        max_hop = max((abs(v) for _, _, v in self.hop_bonds), default=0.0)
+        max_exch = max((abs(v) for _, _, v in self.exchange_bonds), default=0.0)
+        max_dens = max((abs(v) for _, _, v in self.density_bonds), default=0.0)
+        max_pot = float(np.max(np.abs(self.site_potentials))) if self.n_sites > 0 else 0.0
+        max_hz = float(np.max(np.abs(self.site_hz))) if self.n_sites > 0 else 0.0
+        e_scale = max(1.0e-9, max_hop, max_exch, max_dens, max_pot, max_hz, abs(self.hx))
         if penalty_weight is None:
-            lam = (8.0 * e_scale) if self.u1_conserved else 0.0
+            lam = 8.0 * e_scale
         else:
             lam = float(penalty_weight)
 
@@ -2296,7 +2361,7 @@ class TJLatticeModel:
         sz2_meas = 2.0 * float(np.sum(obs["site_sz"]))
         obs["measured_n_elec"] = n_meas
         obs["measured_two_sz"] = sz2_meas
-        obs["charge_sector_leakage"] = abs(n_meas - float(self.n_elec)) if self.u1_conserved else 0.0
+        obs["charge_sector_leakage"] = abs(n_meas - float(self.n_elec))
         obs["spin_sector_leakage"] = abs(sz2_meas - float(self.n_up - self.n_down)) if self.u1_conserved else 0.0
 
         return self._finalize_result_dict(
@@ -2573,8 +2638,15 @@ class TJLatticeModel:
         sp = local_tj_space()
         mps = [np.asarray(a, dtype=np.float64) for a in mps_in]
 
-        # Right-canonicalize copy to evaluate exact half-cut SVD entanglement entropy and norm
+        # First left-canonicalize 0..ns-2, then right-canonicalize ns-1..1 so the singular values
+        # at mid_cut are the exact bipartite Schmidt spectrum (not trivial identity norms).
         mps_rc = [a.copy() for a in mps]
+        for k in range(ns - 1):
+            cl, _, cr = mps_rc[k].shape
+            u, sv, vh = safe_svd(mps_rc[k].reshape(cl * 3, cr))
+            keep = max(1, int(np.sum(sv > 1.0e-14)))
+            mps_rc[k] = u[:, :keep].reshape(cl, 3, keep)
+            mps_rc[k + 1] = np.tensordot(sv[:keep, None] * vh[:keep, :], mps_rc[k + 1], axes=([1], [0]))
         half_cut_entropy = 0.0
         mid_cut = ns // 2
         for k in range(ns - 1, 0, -1):
@@ -2811,11 +2883,20 @@ class TJLatticeModel:
         rung_hole_conn = float(np.mean([hole_conn[a, b] for a, b, *_ in v_rungs])) if v_rungs else 0.0
 
         # Staggered AFM structure factor S(pi, pi[, pi])
-        signs = np.array(
-            [(-1.0) ** sum(self.site_coords(s)) for s in range(self.n_sites)],
-            dtype=np.float64,
-        )
-        s_afm = float(signs @ spin_corr @ signs) / float(self.n_sites)
+        if not self.custom_mode:
+            signs = np.array(
+                [(-1.0) ** sum(self.site_coords(s)) for s in range(self.n_sites)],
+                dtype=np.float64,
+            )
+            s_afm: float | None = float(signs @ spin_corr @ signs) / float(self.n_sites)
+        elif self._has_explicit_positions and np.allclose(self.positions, np.round(self.positions), atol=1.0e-6):
+            signs = np.array(
+                [(-1.0) ** int(round(float(np.sum(self.positions[s])))) for s in range(self.n_sites)],
+                dtype=np.float64,
+            )
+            s_afm = float(signs @ spin_corr @ signs) / float(self.n_sites)
+        else:
+            s_afm = None
 
         # Layer-resolved densities & trilayer OP/IP self-doping diagnostics (always available even when compute_pairing=False)
         site_dens_arr = np.asarray(obs["site_density"], dtype=np.float64)
@@ -2953,23 +3034,26 @@ def compute_tj_pair_binding(
             bc_y=base.bc_y,
             t=base.t,
             t_prime=base.t_prime,
-            t_perp=base.t_perp,
+            t_perp=(base.t_perp if base._explicit_t_perp else None),
             J=base.J,
             J_prime=base.J_prime,
-            J_perp=base.J_perp,
+            J_perp=(base.J_perp if base._explicit_J_perp else None),
             V_intra=base.V_intra,
-            V_perp=base.V_perp,
+            V_perp=(base.V_perp if base._explicit_V_perp else None),
             alpha_nn=base.alpha_nn,
             include_three_site=base.include_three_site,
             U_parent=base.U_parent_input,
             three_site_scale=base.three_site_scale,
+            delta_eps_inner=base.delta_eps_inner,
             layer_potentials=base.layer_potentials,
             layer_fields=base.layer_fields,
+            site_potentials=base._raw_site_potentials,
             mu=base.mu,
             hz=base.hz,
             hx=base.hx,
             n_up=nu,
             n_down=nd,
+            site_positions=(base.positions if base._has_explicit_positions else None),
             label=base.label,
         )
 
@@ -3349,8 +3433,9 @@ def _run_tj_purification_thermodynamics_impl(
         q_starts.append(s_mps)
         q_ops.append([nd3])
 
-    # 2. Needed off-diagonal 1-RDM elements `(p < q)` and unique 4-point bond pairs `((a, b), (c, d))`
-    rdm_pair_idx: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    # 2. Needed off-diagonal 1-RDM elements `(p < q)` (including spin-flip terms for hx != 0)
+    #    and unique 4-point bond pairs `((a, b), (c, d))`
+    rdm_pair_idx: Dict[Tuple[int, int], Tuple[int, int, int, int]] = {}
     quad_idx: Dict[Tuple[int, int, int, int], Tuple[int, int, int, int]] = {}
 
     def _register_quad(a_o: int, b_o: int, c_o: int, d_o: int) -> Tuple[int, int, int, int]:
@@ -3371,7 +3456,15 @@ def _run_tj_purification_thermodynamics_impl(
                         id_q = len(q_starts)
                         q_starts.append(s0_d)
                         q_ops.append(ops_d)
-                        rdm_pair_idx[pk] = (iu, id_q)
+                        s0_ud, ops_ud = _compile_jw_product_interval([(np_m, cdu), (nq_m, cd)], f3, id3)
+                        iud = len(q_starts)
+                        q_starts.append(s0_ud)
+                        q_ops.append(ops_ud)
+                        s0_du, ops_du = _compile_jw_product_interval([(np_m, cdd), (nq_m, cu)], f3, id3)
+                        idu = len(q_starts)
+                        q_starts.append(s0_du)
+                        q_ops.append(ops_du)
+                        rdm_pair_idx[pk] = (iu, id_q, iud, idu)
         if q_key not in quad_idx:
             na, nb, nc, nd_m = int(o2m[q_key[0]]), int(o2m[q_key[1]]), int(o2m[q_key[2]]), int(o2m[q_key[3]])
             branches = (
@@ -3421,6 +3514,20 @@ def _run_tj_purification_thermodynamics_impl(
                 pk = (p_s, q_s) if p_s < q_s else (q_s, p_s)
                 return float(row_v[rdm_pair_idx[pk][1]])
 
+            def _gud(p_s: int, q_s: int) -> float:
+                if p_s == q_s:
+                    return 0.0
+                if p_s < q_s:
+                    return float(row_v[rdm_pair_idx[(p_s, q_s)][2]])
+                return float(row_v[rdm_pair_idx[(q_s, p_s)][3]])
+
+            def _gdu(p_s: int, q_s: int) -> float:
+                if p_s == q_s:
+                    return 0.0
+                if p_s < q_s:
+                    return float(row_v[rdm_pair_idx[(p_s, q_s)][3]])
+                return float(row_v[rdm_pair_idx[(q_s, p_s)][2]])
+
             def _eval_conn_quad(qk: Tuple[int, int, int, int]) -> float:
                 b0, b1, b2, b3 = quad_idx[qk]
                 raw4 = 0.5 * float(row_v[b0] - row_v[b1] - row_v[b2] + row_v[b3])
@@ -3430,6 +3537,10 @@ def _run_tj_purification_thermodynamics_impl(
                     + _gu(a_o, d_o) * _gd(b_o, c_o)
                     + _gu(b_o, c_o) * _gd(a_o, d_o)
                     + _gu(b_o, d_o) * _gd(a_o, c_o)
+                    - _gud(a_o, c_o) * _gdu(b_o, d_o)
+                    - _gud(a_o, d_o) * _gdu(b_o, c_o)
+                    - _gud(b_o, c_o) * _gdu(a_o, d_o)
+                    - _gud(b_o, d_o) * _gdu(a_o, c_o)
                 )
                 return raw4 - wick4
 
@@ -3447,7 +3558,17 @@ def _run_tj_purification_thermodynamics_impl(
     f_site = (-ln_z / betas_in) / float(ns)
     cv_mol = (R_GAS_J_PER_MOL_K / float(ns)) * (betas_in * betas_in * var_h)
     s_mol = (R_GAS_J_PER_MOL_K / float(ns)) * np.maximum(0.0, ln_z + betas_in * u_tot)
-    z_err = np.zeros(nt, dtype=np.float64)
+    chi_sat = max_chi_asc[inv_order] >= int(chi_max)
+    if np.any(chi_sat):
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"t-J purification reached bond-dimension cap chi_max={chi_max}; "
+            "low-temperature energy and specific heat may carry truncation error.",
+            UserWarning,
+            stacklevel=2,
+        )
+    z_err = np.where(chi_sat, float("nan"), 0.0)
 
     return TJThermodynamicsResult(
         method="purification",
@@ -3488,7 +3609,7 @@ def run_tj_thermodynamics(
     n_samples: int = 8,
     n_deflate: int = 4,
     seed: int = 42,
-    chi_max: int = 32,
+    chi_max: int = 72,
     ancilla_gauge: str = "auto",
     evolver: str = "auto",
     dbeta_max: float | None = None,
@@ -4154,11 +4275,24 @@ def compute_tj_dynamical_response(
     eta = max(1.0e-6, float(eta_meV if eta_meV is not None else eta_broadening_meV))
     ns = base.n_sites
 
-    # Ground state |Psi_0> in `(n_up, n_down)`
+    # Ground state manifold {|Psi_0^(g)>} in `(n_up, n_down)` (detecting & averaging degeneracy)
     ops0 = base._build_sector_operator_py(base.n_up, base.n_down)
-    ev0, evec0, _ = _reorth_real_lanczos(ops0["matvec"], ops0["dim"], num_eigs=1, max_iter=180, tol=1.0e-11, seed=seed)
+    n_probe_deg = min(6, int(ops0["dim"]))
+    ev0, evec0, _ = _reorth_real_lanczos(ops0["matvec"], ops0["dim"], num_eigs=n_probe_deg, max_iter=180, tol=1.0e-11, seed=seed)
     e0 = float(ev0[0])
-    psi0 = evec0[0].reshape(ops0["d_occ"], ops0["d_spin"])
+    gs_deg_indices = [k for k in range(len(ev0)) if abs(float(ev0[k]) - e0) <= 1.0e-6 * max(1.0, abs(e0))]
+    gs_deg = max(1, len(gs_deg_indices))
+    gs_psis = [evec0[k].reshape(ops0["d_occ"], ops0["d_spin"]) for k in gs_deg_indices]
+    psi0 = gs_psis[0]
+    if gs_deg > 1:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"t-J ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
+            "averaging dynamical response over the full degenerate ground manifold.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     can_cpp = bool(use_cpp and HAS_TJ_CPP and hasattr(_cpp, "apply_tj_hamiltonian_cpp"))
     cargs = base._pack_cpp_args() if can_cpp else {}
@@ -4242,38 +4376,39 @@ def compute_tj_dynamical_response(
         d_occ, d_spin = psi0.shape
         is_sz = ch in ("spin_z", "sz")
 
-        # Mean density subtraction for `q = 0` connected charge fluctuations
-        w_occ = np.sum(psi0 * psi0, axis=1)
-        occ_bits = ((occ_masks[:, None] >> np.arange(ns, dtype=np.int32)[None, :]) & 1).astype(np.float64)
-        mean_n = w_occ @ occ_bits
-        mean_sz = np.zeros(ns, dtype=np.float64)
-        if ops0["ne"] > 0:
-            for oi in range(d_occ):
-                p2 = psi0[oi] * psi0[oi]
-                for s in range(ns):
-                    r = int(occ_site_to_slot[oi, s])
-                    if r >= 0:
-                        mean_sz[s] += float(p2 @ sz_slots[:, r])
-
         sqw = np.zeros((nq, len(w_grid)), dtype=np.float64)
         static_sq = np.zeros(nq, dtype=np.float64)
-        for iq in range(nq):
-            ph = phases[iq]
-            phi = np.zeros((d_occ, d_spin), dtype=np.complex128)
-            if is_sz:
-                shift = complex(np.dot(ph, mean_sz))
+        occ_bits = ((occ_masks[:, None] >> np.arange(ns, dtype=np.int32)[None, :]) & 1).astype(np.float64)
+        for psi_g in gs_psis:
+            w_occ = np.sum(psi_g * psi_g, axis=1)
+            mean_n = w_occ @ occ_bits
+            mean_sz = np.zeros(ns, dtype=np.float64)
+            if ops0["ne"] > 0:
                 for oi in range(d_occ):
-                    op_row = np.full(d_spin, -shift, dtype=np.complex128)
+                    p2 = psi_g[oi] * psi_g[oi]
                     for s in range(ns):
                         r = int(occ_site_to_slot[oi, s])
                         if r >= 0:
-                            op_row += ph[s] * sz_slots[:, r]
-                    phi[oi] = op_row * psi0[oi]
-            else:
-                shift = complex(np.dot(ph, mean_n))
-                op_occ = (occ_bits @ ph) - shift
-                phi = op_occ[:, None] * psi0
-            sqw[iq], static_sq[iq] = _continued_fraction_spectrum(mv0_c, phi.reshape(-1), sign_omega=+1.0)
+                            mean_sz[s] += float(p2 @ sz_slots[:, r])
+            for iq in range(nq):
+                ph = phases[iq]
+                phi = np.zeros((d_occ, d_spin), dtype=np.complex128)
+                if is_sz:
+                    shift = complex(np.dot(ph, mean_sz))
+                    for oi in range(d_occ):
+                        op_row = np.full(d_spin, -shift, dtype=np.complex128)
+                        for s in range(ns):
+                            r = int(occ_site_to_slot[oi, s])
+                            if r >= 0:
+                                op_row += ph[s] * sz_slots[:, r]
+                        phi[oi] = op_row * psi_g[oi]
+                else:
+                    shift = complex(np.dot(ph, mean_n))
+                    op_occ = (occ_bits @ ph) - shift
+                    phi = op_occ[:, None] * psi_g
+                spec_g, st_g = _continued_fraction_spectrum(mv0_c, phi.reshape(-1), sign_omega=+1.0)
+                sqw[iq] += spec_g / float(gs_deg)
+                static_sq[iq] += st_g / float(gs_deg)
 
         out_dyn: Dict[str, Any] = {
             "channel": "spin_z" if is_sz else "charge",
@@ -4282,6 +4417,7 @@ def compute_tj_dynamical_response(
             "intensity": sqw,
             "static_structure_factor": static_sq,
             "ground_energy": e0,
+            "gs_degeneracy": gs_deg,
         }
         out_dyn["sqw" if is_sz else "nqw"] = sqw
         return out_dyn

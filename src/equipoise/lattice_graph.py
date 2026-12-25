@@ -512,6 +512,65 @@ class CrystalSpinGraph:
     ) -> Dict[str, Any]:
         """Runs 20-coset `Cl_2` CAMPS (`'camps'`) or 2-site DMRG (`'mps'`) on the arbitrary spin graph."""
         m_norm = method.strip().lower()
+        if m_norm not in ("camps", "camps_id", "mps", "dmrg"):
+            raise ValueError(
+                f"Unknown CrystalSpinGraph.run_camps method={method!r}; "
+                "expected one of 'camps', 'camps_id', 'mps', 'dmrg'."
+            )
+        if self.vacancy_sites:
+            vac_set = set(self.vacancy_sites)
+            act = [i for i in range(self.num_sites) if i not in vac_set]
+            if len(act) < 2:
+                raise ValueError("CrystalSpinGraph.run_camps requires at least 2 active non-vacancy spins.")
+            s_map = {orig: idx for idx, orig in enumerate(act)}
+            c_bonds = [
+                (s_map[u], s_map[v], jm)
+                for u, v, jm, _ in self.bonds
+                if u in s_map and v in s_map
+            ]
+            sub_g = CrystalSpinGraph(
+                len(act),
+                c_bonds,
+                site_positions=self.site_positions[act],
+                sublattice_labels=self.sublattice_labels[act],
+                three_color_labels=self.three_color_labels[act],
+                B_field=self.B_field,
+                g_tensor=self.g_tensor,
+                mu_b=self.mu_b,
+                local_fields=self.local_fields[act],
+                vacancy_sites=(),
+                pinning_field=self.pinning_field,
+                pinning_sublattice=self.pinning_sublattice,
+                optimize_1d_ordering=bool(getattr(self, "optimize_1d_ordering", True)),
+                label=self.label,
+            )
+            sub_res = sub_g.run_camps(
+                method=method,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=compute_variance,
+                compute_magic=compute_magic,
+                compute_spin_corr=compute_spin_corr,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            if "local_spins" in sub_res:
+                ls_act = np.asarray(sub_res["local_spins"], dtype=np.float64)
+                ls_full = np.zeros((self.num_sites, 3), dtype=np.float64)
+                for idx_a, orig_i in enumerate(act):
+                    ls_full[orig_i] = ls_act[idx_a]
+                sub_res["local_spins"] = ls_full.tolist()
+                sub_res["local_sz"] = ls_full[:, 2].tolist()
+            if "spin_corr" in sub_res:
+                sc_act = np.asarray(sub_res["spin_corr"], dtype=np.float64)
+                sc_full = np.zeros((self.num_sites, self.num_sites), dtype=np.float64)
+                for ia, oa in enumerate(act):
+                    for ib, ob in enumerate(act):
+                        sc_full[oa, ob] = sc_act[ia, ib]
+                sub_res["spin_corr"] = sc_full.tolist()
+            sub_res["n_active_sites"] = len(act)
+            return sub_res
         cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
         eng = self._to_cpp_spin_graph_engine() if bool(use_cpp) else None
         if eng is not None:
@@ -621,9 +680,74 @@ class CrystalSpinGraph:
         use_cpp: bool = False,
     ) -> Dict[str, Any]:
         """Lock-free `kamestm` cooperative multi-point CAMPS / DMRG scan across arbitrary `CrystalSpinGraph` trajectories."""
+        m_norm = method.strip().lower()
+        if m_norm not in ("camps", "camps_id", "mps", "dmrg"):
+            raise ValueError(
+                f"Unknown CrystalSpinGraph.scan_parameter_stm method={method!r}; "
+                "expected one of 'camps', 'camps_id', 'mps', 'dmrg'."
+            )
         vals = [float(v) for v in values]
         graphs = [point_builder(v) for v in vals]
         m_norm = method.strip().lower()
+        if m_norm not in ("camps", "camps_id", "mps", "dmrg"):
+            raise ValueError(
+                f"Unknown CrystalSpinGraph.run_camps method={method!r}; "
+                "expected one of 'camps', 'camps_id', 'mps', 'dmrg'."
+            )
+        if self.vacancy_sites:
+            vac_set = set(self.vacancy_sites)
+            act = [i for i in range(self.num_sites) if i not in vac_set]
+            if len(act) < 2:
+                raise ValueError("CrystalSpinGraph.run_camps requires at least 2 active non-vacancy spins.")
+            s_map = {orig: idx for idx, orig in enumerate(act)}
+            c_bonds = [
+                (s_map[u], s_map[v], jm)
+                for u, v, jm, _ in self.bonds
+                if u in s_map and v in s_map
+            ]
+            sub_g = CrystalSpinGraph(
+                len(act),
+                c_bonds,
+                site_positions=self.site_positions[act],
+                sublattice_labels=self.sublattice_labels[act],
+                three_color_labels=self.three_color_labels[act],
+                B_field=self.B_field,
+                g_tensor=self.g_tensor,
+                mu_b=self.mu_b,
+                local_fields=self.local_fields[act],
+                vacancy_sites=(),
+                pinning_field=self.pinning_field,
+                pinning_sublattice=self.pinning_sublattice,
+                optimize_1d_ordering=bool(getattr(self, "optimize_1d_ordering", True)),
+                label=self.label,
+            )
+            sub_res = sub_g.run_camps(
+                method=method,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                n_trials=n_trials,
+                compute_variance=compute_variance,
+                compute_magic=compute_magic,
+                compute_spin_corr=compute_spin_corr,
+                seed=seed,
+                use_cpp=use_cpp,
+            )
+            if "local_spins" in sub_res:
+                ls_act = np.asarray(sub_res["local_spins"], dtype=np.float64)
+                ls_full = np.zeros((self.num_sites, 3), dtype=np.float64)
+                for idx_a, orig_i in enumerate(act):
+                    ls_full[orig_i] = ls_act[idx_a]
+                sub_res["local_spins"] = ls_full.tolist()
+                sub_res["local_sz"] = ls_full[:, 2].tolist()
+            if "spin_corr" in sub_res:
+                sc_act = np.asarray(sub_res["spin_corr"], dtype=np.float64)
+                sc_full = np.zeros((self.num_sites, self.num_sites), dtype=np.float64)
+                for ia, oa in enumerate(act):
+                    for ib, ob in enumerate(act):
+                        sc_full[oa, ob] = sc_act[ia, ib]
+                sub_res["spin_corr"] = sc_full.tolist()
+            sub_res["n_active_sites"] = len(act)
+            return sub_res
         cpp_mode = 0 if m_norm in ("mps", "dmrg") else 2
         cpp_mod = _get_graph_camps_cpp() if bool(use_cpp) else None
         if cpp_mod is not None and all(g.num_sites <= 256 for g in graphs):
@@ -762,6 +886,7 @@ class CrystalSpinGraph:
         energy_scale_meV: float = 1.0,
         field_tesla: Sequence[float] | None = None,
         g_tensor_override: np.ndarray | None = None,
+        site_g_tensors: np.ndarray | Sequence[Any] | None = None,
     ) -> ClassicalSpinLattice:
         """Converts `CrystalSpinGraph` directly to `ClassicalSpinLattice` (feeding classical MC & LSWT)."""
         from .units import MUB_MEV_PER_T
@@ -770,18 +895,38 @@ class CrystalSpinGraph:
         act = [i for i in range(self.num_sites) if i not in vac_set]
         s_map = {orig: idx for idx, orig in enumerate(act)}
         n_act = len(act)
+
+        g_sites_act: np.ndarray | None = None
         if g_tensor_override is not None:
             g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-        elif float(np.max(np.abs(self.g_tensor - np.eye(3)))) > 1.0e-15:
-            g_phys = self.g_tensor.copy()
         else:
-            g_phys = 2.0 * np.eye(3, dtype=np.float64)
+            if site_g_tensors is not None:
+                g_all = np.asarray(site_g_tensors, dtype=np.float64).reshape(self.num_sites, 3, 3)
+                g_sites_act = g_all[act]
+                g_phys = np.mean(g_sites_act, axis=0)
+            else:
+                g_sub = getattr(self, "_sublattice_g_tensors", None)
+                if g_sub and not all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
+                    g_sites_act = np.array(
+                        [g_sub[int(self.sublattice_labels[orig_i])] for orig_i in act],
+                        dtype=np.float64,
+                    )
+                    g_phys = np.mean(g_sites_act, axis=0)
+                elif float(np.max(np.abs(self.g_tensor - np.eye(3)))) > 1.0e-15:
+                    g_phys = self.g_tensor.copy()
+                else:
+                    g_phys = 2.0 * np.eye(3, dtype=np.float64)
 
         if field_tesla is not None:
-            h_base = MUB_MEV_PER_T * (np.asarray(field_tesla, dtype=np.float64).reshape(3) @ g_phys)
+            b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
+            if g_sites_act is not None:
+                h_eff = MUB_MEV_PER_T * np.einsum("a,nab->nb", b_t, g_sites_act)
+            else:
+                h_base = MUB_MEV_PER_T * (b_t @ g_phys)
+                h_eff = np.broadcast_to(h_base[None, :], (n_act, 3)).copy()
         else:
             h_base = energy_scale_meV * self.eff_field_uniform
-        h_eff = np.broadcast_to(h_base[None, :], (n_act, 3)).copy()
+            h_eff = np.broadcast_to(h_base[None, :], (n_act, 3)).copy()
         for idx_a, orig_i in enumerate(act):
             h_eff[idx_a] += energy_scale_meV * self.local_fields[orig_i]
             if abs(self.pinning_field) > 1.0e-15 and int(self.three_color_labels[orig_i]) == self.pinning_sublattice:
@@ -798,6 +943,7 @@ class CrystalSpinGraph:
             spin_length=spin_length,
             eff_field_meV=h_eff,
             g_tensor=g_phys,
+            g_tensors=g_sites_act,
             site_positions=self.site_positions[act],
             sublattice_labels=self.sublattice_labels[act],
             family=self.label,
@@ -923,12 +1069,14 @@ class CrystalSpinGraph:
                 sub_lbl[idx] = s
 
         compiled_bonds: List[Any] = []
+        raw_explicit_bonds: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
         for sub_u, sub_v, d_r, j_spec in unit_cell_bonds:
             su, sv = int(sub_u), int(sub_v)
             shift = tuple(int(x) for x in d_r)
             if len(shift) != dim_lat:
                 raise ValueError(f"Bond shift {shift} does not match lattice dimension {dim_lat}.")
             _, _, j_mat, kind = parse_spin_bond_entry((0, 1, j_spec))
+            dr_vec = np.asarray(shift, dtype=np.float64) @ a_vecs + (taus[sv] - taus[su])
             for r_tup in cells:
                 u_site = cell_map[r_tup] * m_sub + su
                 target_r: List[int] = []
@@ -947,6 +1095,7 @@ class CrystalSpinGraph:
                 if u_site == v_site:
                     continue
                 compiled_bonds.append({"u": u_site, "v": v_site, "J_tensor": j_mat, "kind": kind})
+                raw_explicit_bonds.append((u_site, v_site, j_mat, dr_vec))
 
         raw_cell_coords = [list(r_tup) for r_tup in cells for _ in range(m_sub)]
         g_inst = cls(
@@ -969,6 +1118,10 @@ class CrystalSpinGraph:
             "shape": list(shp),
             "bc": list(bc_norm),
             "cell_coords": [raw_cell_coords[int(orig)] for orig in g_inst.mps_to_orig],
+            "explicit_bonds": [
+                [int(g_inst.orig_to_mps[u_s]), int(g_inst.orig_to_mps[v_s]), jm.tolist(), dv.tolist()]
+                for u_s, v_s, jm, dv in raw_explicit_bonds
+            ],
         }
         return g_inst
 
@@ -2629,6 +2782,10 @@ class FermionGraphModel:
                     hops_list.append((u, v, float(t_uv.real) if abs(t_uv.imag) <= 1.0e-14 else complex(t_uv)))
 
         # Extract local Hubbard / Kanamori and inter-site V / J interactions from InteractionKernel
+        if kernel is not None and hubbard_u is not None:
+            raise ValueError(
+                "Pass either `kernel` or `hubbard_u`, not both (combine Hubbard U and intersite terms into one InteractionKernel)."
+            )
         if kernel is None and hubbard_u is not None:
             from .fluctuation_pairing import hubbard_kernel
 
@@ -2780,17 +2937,29 @@ class FermionGraphModel:
 
         for c_idx, c_tup in enumerate(cells):
             for a, b, dr, vv in intersite_db:
+                if abs(float(vv)) <= 1.0e-15:
+                    continue
                 t_cell = _shift_cell(c_tup, dr)
                 if t_cell is not None:
                     u_g, v_g = c_idx * m_orb + int(a), t_cell * m_orb + int(b)
-                    if u_g != v_g:
-                        dens_bonds.append((u_g, v_g, float(vv)))
+                    if u_g == v_g:
+                        raise ValueError(
+                            f"Intersite density bond V={vv} with displacement {dr} wraps onto the same orbital "
+                            f"on periodic cluster shape={shp_raw}; increase cluster length along the bond axis to >= 2."
+                        )
+                    dens_bonds.append((u_g, v_g, float(vv)))
             for a, b, dr, jv in intersite_eb:
+                if abs(float(jv)) <= 1.0e-15:
+                    continue
                 t_cell = _shift_cell(c_tup, dr)
                 if t_cell is not None:
                     u_g, v_g = c_idx * m_orb + int(a), t_cell * m_orb + int(b)
-                    if u_g != v_g:
-                        exch_bonds.append((u_g, v_g, float(jv)))
+                    if u_g == v_g:
+                        raise ValueError(
+                            f"Intersite exchange bond J={jv} with displacement {dr} wraps onto the same orbital "
+                            f"on periodic cluster shape={shp_raw}; increase cluster length along the bond axis to >= 2."
+                        )
+                    exch_bonds.append((u_g, v_g, float(jv)))
 
         if n_up is None and n_down is None and n_elec is None and density is not None:
             n_tot_f = float(density) * float(n_cells)

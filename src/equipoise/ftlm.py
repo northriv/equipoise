@@ -64,6 +64,32 @@ from .units import (
 # ============================================================================
 
 
+def _compact_vacancy_pauli_table(h_tab: PauliSumTable, spec: SpinModelSpec) -> PauliSumTable:
+    """Compacts `spec.vacancy_sites` out of `h_tab` so no disconnected free spin-1/2 remains."""
+    vac_raw = tuple(int(v) for v in (spec.vacancy_sites or ()))
+    if not vac_raw:
+        return h_tab
+    p_orig = int(h_tab.num_qubits)
+    if p_orig != int(spec.P):
+        return h_tab
+    vac_set = {v for v in vac_raw if 0 <= v < p_orig}
+    if not vac_set:
+        return h_tab
+    act = [q for q in range(p_orig) if q not in vac_set]
+    if len(act) < 1:
+        raise ValueError("Cannot run FTLM/TPQ with zero active spins after removing vacancy_sites.")
+    vac_idx = sorted(vac_set)
+    # Drop any term acting nontrivially on a vacancy site (e.g. Zeeman term on empty site)
+    keep_mask = np.all(h_tab.x_bits[:, vac_idx] == 0, axis=1) & np.all(h_tab.z_bits[:, vac_idx] == 0, axis=1)
+    return PauliSumTable(
+        num_qubits=len(act),
+        x_bits=np.ascontiguousarray(h_tab.x_bits[keep_mask][:, act], dtype=np.uint8),
+        z_bits=np.ascontiguousarray(h_tab.z_bits[keep_mask][:, act], dtype=np.uint8),
+        signs=np.ascontiguousarray(h_tab.signs[keep_mask], dtype=np.uint8),
+        weights=np.ascontiguousarray(h_tab.weights[keep_mask], dtype=np.float64),
+    )
+
+
 def _build_spin_half_operators(
     spec: SpinModelSpec,
     *,
@@ -82,6 +108,7 @@ def _build_spin_half_operators(
     magnetic dipole in units of `mu_B`, with `S_i = sigma_i / 2`).
     """
     h_tab, _, _ = build_pauli_hamiltonian(spec)
+    h_tab = _compact_vacancy_pauli_table(h_tab, spec)
     p = int(h_tab.num_qubits)
     if p > 18:
         raise ValueError(
@@ -89,32 +116,7 @@ def _build_spin_half_operators(
         )
     dim = 1 << p
 
-    if g_tensor_override is not None:
-        g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in spec.metadata["operator_dictionary"]
-    ):
-        g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-    else:
-        exp_keys = (
-            set(spec.metadata.get("explicit_keys", []))
-            if isinstance(spec.metadata, Mapping)
-            else set()
-        )
-        if (
-            abs(spec.g_ab - 1.0) > 1.0e-15
-            or abs(spec.g_c - 1.0) > 1.0e-15
-            or "g_ab" in exp_keys
-            or "g_c" in exp_keys
-        ):
-            g_raw = spec.resolved_g_tensor()
-            g_mat = np.asarray(
-                g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64
-            )
-        else:
-            g_mat = 2.0 * np.eye(3, dtype=np.float64)
+    g_mat = _resolve_spin_g_tensor(spec, g_tensor_override, is_spin1=False)
 
     # Build 3 weight-1 PauliSumTables for M_alpha / mu_B = sum_{i=0}^{P-1} sum_{b in {x,y,z}} 0.5 * g[alpha, b] * sigma_i^b
     axes_ch = ("x", "y", "z")
@@ -189,16 +191,7 @@ def _build_spin1_operators(
     dim = 3 ** n_act
     site_to_pos = {s: idx for idx, s in enumerate(active_sites)}
 
-    if g_tensor_override is not None:
-        g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in spec.metadata["operator_dictionary"]
-    ):
-        g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-    else:
-        g_mat = 2.0 * np.eye(3, dtype=np.float64)
+    g_mat = _resolve_spin_g_tensor(spec, g_tensor_override, is_spin1=True)
 
     sm = spin_matrices(1.0)
     sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
@@ -211,9 +204,10 @@ def _build_spin1_operators(
     d_aniso = scale * float(s1_mod.D)
     hz_val = scale * float(s1_mod.hz)
     hx_val = scale * float(s1_mod.hx)
+    hy_val = scale * float(getattr(s1_mod, "hy", 0.0))
 
-    # Local 1-site term: D (S^z)^2 - hz S^z - hx S^x
-    h1_loc = d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx
+    # Local 1-site term: D (S^z)^2 - hz S^z - hx S^x - hy S^y
+    h1_loc = d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx - hy_val * sy
     # 2-site bond term: J [ S_1.S_2 + beta_bq (S_1.S_2)^2 ] (9 x 9 reshaped as 3x3x3x3)
     s1_dot_s2 = np.kron(sx, sx) + np.kron(sy, sy) + np.kron(sz, sz)
     h2_bond = j_val * (s1_dot_s2 + beta_bq * (s1_dot_s2 @ s1_dot_s2))
@@ -279,14 +273,14 @@ def _resolve_spin_g_tensor(
 ) -> np.ndarray:
     if g_tensor_override is not None:
         return np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+    if isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
+        return np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
     if (
         isinstance(spec.metadata, Mapping)
         and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
         and "g_tensor" in spec.metadata["operator_dictionary"]
     ):
         return np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-    if is_spin1:
-        return 2.0 * np.eye(3, dtype=np.float64)
     exp_keys = set(spec.metadata.get("explicit_keys", [])) if isinstance(spec.metadata, Mapping) else set()
     if (
         abs(spec.g_ab - 1.0) > 1.0e-15
@@ -334,7 +328,8 @@ def _build_cpp_spin_spec_dict(
         d_aniso = scale * float(s1_mod.D)
         hz_val = scale * float(s1_mod.hz)
         hx_val = scale * float(s1_mod.hx)
-        h1_loc = np.asarray(d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx, dtype=np.complex128)
+        hy_val = scale * float(getattr(s1_mod, "hy", 0.0))
+        h1_loc = np.asarray(d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx - hy_val * sy, dtype=np.complex128)
         s1_dot_s2 = np.kron(sx, sx) + np.kron(sy, sy) + np.kron(sz, sz)
         h2_bond = np.asarray(j_val * (s1_dot_s2 + beta_bq * (s1_dot_s2 @ s1_dot_s2)), dtype=np.complex128)
         bonds: List[Tuple[int, int]] = []
@@ -358,6 +353,7 @@ def _build_cpp_spin_spec_dict(
         }
 
     h_tab, _, _ = build_pauli_hamiltonian(spec)
+    h_tab = _compact_vacancy_pauli_table(h_tab, spec)
     p = int(h_tab.num_qubits)
     if p > int(max_qubits):
         raise ValueError(
@@ -672,10 +668,15 @@ def run_ftlm_thermodynamics(
     - `method`: `"auto"` (`"exact_full"` for `dim <= exact_dim_threshold`, else `"ftlm"`),
       `"exact_full"`, or `"ftlm"`.
     """
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    if isinstance(spec, SpinModelSpec):
+        sp = spec
+    elif hasattr(spec, "to_spec") and callable(getattr(spec, "to_spec")):
+        sp = spec.to_spec()
+    else:
+        sp = SpinModelSpec.from_dict(dict(spec))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of finite strictly positive temperatures [K].")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -692,6 +693,8 @@ def run_ftlm_thermodynamics(
         or sp.is_kondo_lattice
         or sp.is_periodic_anderson
         or sp.is_impurity
+        or getattr(sp, "is_custom_fermion_lattice", False)
+        or getattr(sp, "is_tj_lattice", False)
     ):
         raise ValueError(
             f"FTLM magnetic susceptibility probe currently targets pure spin-1/2 and spin-1 lattice "
@@ -781,6 +784,26 @@ def run_ftlm_thermodynamics(
                 int(n_deflate),
                 int(seed) & 0xFFFFFFFFFFFFFFFF,
             )
+            chi_ten_cpp = (
+                np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64)
+                if compute_susceptibility
+                else np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+            )
+            chi_ten_err_cpp = (
+                np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64)
+                if compute_susceptibility
+                else np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+            )
+            chi_iso_cpp = (
+                np.asarray(rc["chi_iso_emu_per_mol"], dtype=np.float64)
+                if compute_susceptibility
+                else np.full(n_t, np.nan, dtype=np.float64)
+            )
+            chi_iso_err_cpp = (
+                np.asarray(rc["chi_iso_err_emu_per_mol"], dtype=np.float64)
+                if compute_susceptibility
+                else np.full(n_t, np.nan, dtype=np.float64)
+            )
             res_cpp = FTLMResult(
                 method_used=str(rc["method_used"]),
                 hilbert_dim=int(rc["hilbert_dim"]),
@@ -796,10 +819,10 @@ def run_ftlm_thermodynamics(
                 entropy_err_J_per_mol_K=np.asarray(rc["entropy_err_J_per_mol_K"], dtype=np.float64),
                 magnetization_per_site_muB=np.asarray(rc["magnetization_per_site_muB"], dtype=np.float64),
                 magnetization_err_muB=np.asarray(rc["magnetization_err_muB"], dtype=np.float64),
-                chi_kubo_tensor_emu_per_mol=np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64),
-                chi_kubo_tensor_err_emu_per_mol=np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64),
-                chi_iso_emu_per_mol=np.asarray(rc["chi_iso_emu_per_mol"], dtype=np.float64),
-                chi_iso_err_emu_per_mol=np.asarray(rc["chi_iso_err_emu_per_mol"], dtype=np.float64),
+                chi_kubo_tensor_emu_per_mol=chi_ten_cpp,
+                chi_kubo_tensor_err_emu_per_mol=chi_ten_err_cpp,
+                chi_iso_emu_per_mol=chi_iso_cpp,
+                chi_iso_err_emu_per_mol=chi_iso_err_cpp,
                 van_vleck_chi_added_emu_per_mol=vv_molar,
                 backend_used="cpp20_kamestm",
             )
@@ -909,7 +932,11 @@ def run_ftlm_thermodynamics(
                         CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (chi_tot_ion + chi_tot_ion.T) + vv_molar
                     )
 
-            chi_iso_exact = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
+            if not compute_susceptibility:
+                chi_ten = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+                chi_iso_exact = np.full(n_t, np.nan, dtype=np.float64)
+            else:
+                chi_iso_exact = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
             res_exact = FTLMResult(
                 method_used="exact_full",
                 hilbert_dim=dim,

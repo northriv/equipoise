@@ -146,6 +146,7 @@ class ClassicalSpinLattice:
         onsite_anisotropy_meV: np.ndarray | None = None,
         eff_field_meV: np.ndarray | Sequence[float] = (0.0, 0.0, 0.0),
         g_tensor: np.ndarray | None = None,
+        g_tensors: np.ndarray | None = None,
         site_positions: np.ndarray | None = None,
         sublattice_labels: np.ndarray | None = None,
         family: str = "custom_classical_spin",
@@ -204,6 +205,16 @@ class ClassicalSpinLattice:
             if g_tensor is None
             else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
         )
+        if g_tensors is not None:
+            gt_arr = np.asarray(g_tensors, dtype=np.float64).reshape(self.num_sites, 3, 3).copy()
+            self.g_tensors = gt_arr
+            self.has_site_g_tensors = bool(
+                self.num_sites > 1
+                and any(not np.allclose(gt_arr[i], gt_arr[0], atol=1.0e-12) for i in range(1, self.num_sites))
+            )
+        else:
+            self.g_tensors = np.broadcast_to(self.g_tensor[None, :, :], (self.num_sites, 3, 3)).copy()
+            self.has_site_g_tensors = False
         self.site_positions = (
             np.arange(self.num_sites, dtype=np.float64).reshape(self.num_sites, 1)
             if site_positions is None
@@ -250,14 +261,29 @@ class ClassicalSpinLattice:
         """
         sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
 
+        _supported_classical_families = {
+            "custom_spin_lattice",
+            "triangular_2d",
+            "kagome_2d",
+            "shastry_sutherland_2d",
+            "jkgamma_j3",
+            "kitaev_heisenberg",
+            "kitaev_honeycomb",
+            "hyperhoneycomb_3d",
+            "spin1_haldane_chain",
+            "heisenberg_xyz_chain",
+        }
         if (
             sp.is_fermionic
             or sp.is_multilayer_hubbard
+            or sp.is_tj_lattice
+            or sp.is_custom_fermion_lattice
             or sp.is_impurity
             or sp.is_kondo_lattice
             or sp.is_periodic_anderson
             or sp.is_bosonic
             or sp.family == "toric_code_2d"
+            or sp.family not in _supported_classical_families
         ):
             msg = (
                 f"Refusing classical O(3) spin simulation for family={sp.family!r}: "
@@ -338,16 +364,29 @@ class ClassicalSpinLattice:
         sub_lbl: np.ndarray | None = None
 
         if sp.family == "custom_spin_lattice":
+            od = sp.metadata.get("operator_dictionary", {}) if isinstance(sp.metadata, Mapping) else {}
+            site_g = od.get("site_g_tensors") if isinstance(od, Mapping) else None
             return sp.to_spin_graph().to_classical_spin_lattice(
                 spin_length=s_len,
                 energy_unit=u_str,
                 energy_scale_meV=e_scale,
                 field_tesla=field_tesla,
                 g_tensor_override=g_tensor_override,
+                site_g_tensors=site_g,
             )
 
         if sp.is_frustrated_2d_spin:
-            fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
+            has_xy_aniso = (sp.Jx is not None or sp.Jy is not None) and (
+                abs(float(sp.J if sp.Jx is None else sp.Jx) - float(sp.J if sp.Jy is None else sp.Jy)) > 1.0e-14
+            )
+            if has_xy_aniso:
+                sp_iso = SpinModelSpec.from_dict({**sp.to_dict(), "Jx": None, "Jy": None})
+                fm2: FrustratedSpin2DModel = sp_iso.to_frustrated_2d_model()
+                jx_ov = float(sp.J if sp.Jx is None else sp.Jx)
+                jy_ov = float(sp.J if sp.Jy is None else sp.Jy)
+            else:
+                fm2 = sp.to_frustrated_2d_model()
+                jx_ov, jy_ov = None, None
             vac_set = set(fm2.vacancy_sites)
             act = [i for i in range(fm2.n_sites) if i not in vac_set]
             s_map = {orig: idx for idx, orig in enumerate(act)}
@@ -361,7 +400,11 @@ class ClassicalSpinLattice:
                         h_eff[idx_a, 2] += e_scale * fm2.pinning_field
             for b in fm2.bonds:
                 if b.u in s_map and b.v in s_map:
-                    j_mat = np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
+                    if jx_ov is not None and jy_ov is not None and b.kind in ("nn", "dimer"):
+                        scale_b = (b.j_xy / fm2.J) if abs(fm2.J) > 1.0e-15 else 1.0
+                        j_mat = np.diag([jx_ov * scale_b, jy_ov * scale_b, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
+                    else:
+                        j_mat = np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
                     bonds_mev.append((s_map[b.u], s_map[b.v], e_scale * j_mat))
             return cls(
                 n_sites,
@@ -391,33 +434,32 @@ class ClassicalSpinLattice:
                 bc_x=sp.bc_x,
                 bc_y=sp.bc_y,
             )
-            n_sites = hc.P
+            vac_set = set(int(v) for v in (sp.vacancy_sites or ()))
+            for v in vac_set:
+                if not (0 <= v < hc.P):
+                    raise ValueError(f"vacancy site {v} out of range [0, {hc.P})")
+            act = [i for i in range(hc.P) if i not in vac_set]
+            s_map = {orig: idx for idx, orig in enumerate(act)}
+            n_sites = len(act)
             k_map = {"x": kx, "y": ky, "z": kz}
             off_map = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}
             ax_idx = {"x": 0, "y": 1, "z": 2}
             for u, v, ch in hc.nn_bonds:
+                if int(u) not in s_map or int(v) not in s_map:
+                    continue
                 jm = j_iso * np.eye(3, dtype=np.float64)
                 jm[ax_idx[ch], ax_idx[ch]] += k_map[ch]
                 a_i, b_i = off_map[ch]
                 jm[a_i, b_i] += gam
                 jm[b_i, a_i] += gam
-                bonds_mev.append((int(u), int(v), e_scale * jm))
+                bonds_mev.append((s_map[int(u)], s_map[int(v)], e_scale * jm))
             if abs(j3) > 1.0e-15:
                 for u, v in hc.j3_bonds:
-                    bonds_mev.append((int(u), int(v), (e_scale * j3) * np.eye(3, dtype=np.float64)))
+                    if int(u) in s_map and int(v) in s_map:
+                        bonds_mev.append((s_map[int(u)], s_map[int(v)], (e_scale * j3) * np.eye(3, dtype=np.float64)))
 
-            a1 = np.array([1.0, 0.0], dtype=np.float64)
-            a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-            tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
-            pos = np.zeros((n_sites, 2), dtype=np.float64)
-            sub_lbl = np.zeros(n_sites, dtype=np.int64)
-            for r1 in range(sp.l1):
-                for r2 in range(sp.l2):
-                    i0 = hc.site_index(r1, r2, 0)
-                    i1 = hc.site_index(r1, r2, 1)
-                    pos[i0] = r1 * a1 + r2 * a2
-                    pos[i1] = r1 * a1 + r2 * a2 + tau
-                    sub_lbl[i0], sub_lbl[i1] = 0, 1
+            pos = hc.positions[act].copy()
+            sub_lbl = np.array([q & 1 for q in act], dtype=np.int64)
             return cls(
                 n_sites,
                 bonds_mev,
@@ -434,18 +476,28 @@ class ClassicalSpinLattice:
         if sp.family == "hyperhoneycomb_3d":
             kx, ky, kz = sp.resolved_kitaev_couplings()
             hh = KitaevHyperhoneycomb3D(sp.l1, sp.l2, sp.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz)
+            vac_set = set(int(v) for v in (sp.vacancy_sites or ()))
+            for v in vac_set:
+                if not (0 <= v < hh.P):
+                    raise ValueError(f"vacancy site {v} out of range [0, {hh.P})")
+            act = [i for i in range(hh.P) if i not in vac_set]
+            s_map = {orig: idx for idx, orig in enumerate(act)}
             ax_idx = {"x": 0, "y": 1, "z": 2}
             k_map = {"x": kx, "y": ky, "z": kz}
             for u, v, ch, _ in hh.bonds:
+                if int(u) not in s_map or int(v) not in s_map:
+                    continue
                 jm = np.zeros((3, 3), dtype=np.float64)
                 jm[ax_idx[str(ch)], ax_idx[str(ch)]] = e_scale * k_map[str(ch)]
-                bonds_mev.append((int(u), int(v), jm))
+                bonds_mev.append((s_map[int(u)], s_map[int(v)], jm))
             return cls(
-                hh.P,
+                len(act),
                 bonds_mev,
                 spin_length=s_len,
                 eff_field_meV=h_eff_base,
                 g_tensor=g_phys,
+                site_positions=hh.positions[act].copy(),
+                sublattice_labels=np.array([q & 3 for q in act], dtype=np.int64),
                 family=sp.family,
                 energy_unit=u_str,
                 energy_scale_meV=e_scale,
@@ -614,11 +666,29 @@ def luttinger_tisza_lower_bound(
     `H_0(S) = S_flat^T M S_flat` under the weak spherical constraint `sum_i |S_i|^2 = N S^2`,
     and checks whether the lowest eigenspace satisfies uniform local norm `|S_i| == S`.
     """
-    lat = (
-        spec_or_lattice
-        if isinstance(spec_or_lattice, ClassicalSpinLattice)
-        else ClassicalSpinLattice.from_spec(spec_or_lattice, spin_length=spin_length, energy_unit=energy_unit)
-    )
+    if isinstance(spec_or_lattice, ClassicalSpinLattice):
+        lat = spec_or_lattice
+        if spin_length is not None or energy_unit is not None:
+            new_s = float(spin_length) if spin_length is not None else lat.spin_length
+            new_u = str(energy_unit) if energy_unit is not None else lat.energy_unit
+            new_scale = float(energy_to_mev(1.0, new_u))
+            ratio = new_scale / max(1.0e-15, lat.energy_scale_meV)
+            lat = ClassicalSpinLattice(
+                lat.num_sites,
+                [(u, v, ratio * jm) for u, v, jm in lat.bonds],
+                spin_length=new_s,
+                onsite_anisotropy_meV=(ratio * lat.onsite_K_meV if lat.has_onsite_anisotropy else None),
+                eff_field_meV=ratio * lat.eff_field_meV,
+                g_tensor=lat.g_tensor,
+                g_tensors=(lat.g_tensors if lat.has_site_g_tensors else None),
+                site_positions=lat.site_positions,
+                sublattice_labels=lat.sublattice_labels,
+                family=lat.family,
+                energy_unit=new_u,
+                energy_scale_meV=new_scale,
+            )
+    else:
+        lat = ClassicalSpinLattice.from_spec(spec_or_lattice, spin_length=spin_length, energy_unit=energy_unit)
     n = lat.num_sites
     if n > 1024:
         raise ValueError(f"Dense (3N x 3N) Luttinger-Tisza check supports N <= 1024 (got N={n}).")
@@ -803,21 +873,53 @@ def run_classical_spin_mc(
     across `temperatures_K`.
     """
     t0 = time.perf_counter()
-    lat = (
-        spec_or_lattice
-        if isinstance(spec_or_lattice, ClassicalSpinLattice)
-        else ClassicalSpinLattice.from_spec(
+    if isinstance(spec_or_lattice, ClassicalSpinLattice):
+        lat = spec_or_lattice
+        if any(x is not None for x in (spin_length, energy_unit, field_tesla, g_tensor_override)):
+            new_s = float(spin_length) if spin_length is not None else lat.spin_length
+            new_u = str(energy_unit) if energy_unit is not None else lat.energy_unit
+            new_scale = float(energy_to_mev(1.0, new_u))
+            ratio = new_scale / max(1.0e-15, lat.energy_scale_meV)
+            new_g = (
+                np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+                if g_tensor_override is not None
+                else lat.g_tensor
+            )
+            new_gt = None if g_tensor_override is not None else (lat.g_tensors if lat.has_site_g_tensors else None)
+            if field_tesla is not None:
+                b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
+                if new_gt is not None:
+                    new_h = MUB_MEV_PER_T * np.einsum("a,nab->nb", b_t, new_gt)
+                else:
+                    new_h = np.broadcast_to((MUB_MEV_PER_T * (b_t @ new_g))[None, :], (lat.num_sites, 3)).copy()
+            else:
+                new_h = ratio * lat.eff_field_meV
+            lat = ClassicalSpinLattice(
+                lat.num_sites,
+                [(u, v, ratio * jm) for u, v, jm in lat.bonds],
+                spin_length=new_s,
+                onsite_anisotropy_meV=(ratio * lat.onsite_K_meV if lat.has_onsite_anisotropy else None),
+                eff_field_meV=new_h,
+                g_tensor=new_g,
+                g_tensors=new_gt,
+                site_positions=lat.site_positions,
+                sublattice_labels=lat.sublattice_labels,
+                family=lat.family,
+                energy_unit=new_u,
+                energy_scale_meV=new_scale,
+            )
+    else:
+        lat = ClassicalSpinLattice.from_spec(
             spec_or_lattice,
             spin_length=spin_length,
             energy_unit=energy_unit,
             field_tesla=field_tesla,
             g_tensor_override=g_tensor_override,
         )
-    )
 
     temps_raw = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps_raw.size == 0 or np.any(temps_raw <= 0.0):
-        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    if temps_raw.size == 0 or not np.all(np.isfinite(temps_raw)) or np.any(temps_raw <= 0.0):
+        raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
     # Sort ascending in T for adjacent parallel-tempering ladder, then restore caller order at end!
     sort_ord = np.argsort(temps_raw, kind="stable")
     inv_ord = np.argsort(sort_ord)
@@ -842,6 +944,11 @@ def run_classical_spin_mc(
         qs = np.asarray(q_grid, dtype=np.float64)
         if qs.ndim == 1:
             qs = qs[:, None]
+        pos_dim = int(lat.site_positions.shape[1]) if lat.site_positions.ndim == 2 else 1
+        if int(qs.shape[1]) != pos_dim:
+            raise ValueError(
+                f"q_grid vector dimension ({qs.shape[1]}) does not match lattice site_positions dimension ({pos_dim})."
+            )
     else:
         qs = None
 
@@ -924,7 +1031,7 @@ def run_classical_spin_mc(
             elapsed_s=time.perf_counter() - t0,
         )
 
-    cpp_mod = _try_load_classical_mc_cpp() if bool(use_cpp) else None
+    cpp_mod = _try_load_classical_mc_cpp() if (bool(use_cpp) and not lat.has_site_g_tensors) else None
     if cpp_mod is not None:
         cpp_tabs = getattr(lat, "_cpp_tables_cache", None)
         if cpp_tabs is None:
@@ -1237,8 +1344,11 @@ def run_classical_spin_mc(
                 tot_s = np.sum(spins, axis=1)  # (R, 3)
                 m_par_samples[:, m_idx] = (tot_s @ b_hat) / (float(n) * s_len)
                 m_sq_samples[:, m_idx] = np.sum(tot_s * tot_s, axis=1) / ((float(n) * s_len) ** 2)
-                # Physical magnetic moment vector M = sum_i g @ S_i = tot_s @ g^T [in mu_B]
-                mag_vec_samples[:, m_idx, :] = tot_s @ lat.g_tensor.T
+                # Physical magnetic moment vector M = sum_i g_i @ S_i [in mu_B]
+                if lat.has_site_g_tensors:
+                    mag_vec_samples[:, m_idx, :] = np.einsum("nab,rnb->ra", lat.g_tensors, spins)
+                else:
+                    mag_vec_samples[:, m_idx, :] = tot_s @ lat.g_tensor.T
                 # Collinearity along field axis: 3 * <(S_i . b_hat)^2> / S^2 - 1 (0 for isotropic -> +2 for collinear)
                 proj_b = np.einsum("rna,a->rn", spins, b_hat)
                 collin_samples[:, m_idx] = (3.0 / (s_len * s_len)) * np.mean(proj_b * proj_b, axis=1) - 1.0

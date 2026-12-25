@@ -71,7 +71,7 @@ class ContainerMaterialSpec:
 BUILTIN_CONTAINERS: Dict[str, ContainerMaterialSpec] = {
     "Au": ContainerMaterialSpec("Au", {"Au": 1.0}, 1337.33, 1290.0, 1290.0, 0.0, 4.918e-4),
     "Pt": ContainerMaterialSpec("Pt", {"Pt": 1.0}, 2041.4, 1950.0, 1950.0, 0.0, 4.315e-4),
-    "Ag": ContainerMaterialSpec("Ag", {"Ag": 1.0}, 1234.93, 1180.0, 1180.0, 0.0, 4.410e-4),
+    "Ag": ContainerMaterialSpec("Ag", {"Ag": 1.0}, 1234.93, 1180.0, 1180.0, 0.0, 42.55 / 96485.33212),
     "Al2O3": ContainerMaterialSpec("Al2O3", {"Al": 2.0, "O": 3.0}, 2345.0, 2073.0, 2173.0, -17.368, 5.278e-4),
     "MgO": ContainerMaterialSpec("MgO", {"Mg": 1.0, "O": 1.0}, 3125.0, 2473.0, 2573.0, -6.235, 2.793e-4),
     "ZrO2": ContainerMaterialSpec("ZrO2", {"Zr": 1.0, "O": 2.0}, 2988.0, 2373.0, 2473.0, -11.407, 5.220e-4),
@@ -92,7 +92,7 @@ BUILTIN_CONTAINERS: Dict[str, ContainerMaterialSpec] = {
 # Built-in reference oxidation products for metallic/non-oxide containers (NIST-JANAF 298 K)
 _BUILTIN_CONTAINER_OXIDES: Dict[str, SynthesisPhaseSpec] = {
     "Ta": SynthesisPhaseSpec("Ta2O5", {"Ta": 2.0, "O": 5.0}, -21.206, 1.482e-3),
-    "Ag": SynthesisPhaseSpec("Ag2O", {"Ag": 2.0, "O": 1.0}, -0.322, 1.257e-3),
+    "Ag": SynthesisPhaseSpec("Ag2O", {"Ag": 2.0, "O": 1.0}, -31050.0 / 96485.33212, 121.3 / 96485.33212),
     "C_graphite": SynthesisPhaseSpec("CO2_ref", {"C": 1.0, "O": 2.0}, -4.078, 2.216e-3),
 }
 
@@ -100,14 +100,14 @@ _BUILTIN_CONTAINER_OXIDES: Dict[str, SynthesisPhaseSpec] = {
 def evaluate_pt_volatile_oxide_pressure_bar(temperature_K: float, p_o2_bar: float) -> float:
     """
     Equilibrium vapor pressure `p(PtO2(g))` [bar] over metallic Pt in O2 atmosphere:
-    `Pt(s) + O2(g) <-> PtO2(g)`, `Delta G^0(T) = 164400 - 36.2 * T` [J/mol]
-    (Alcock & Hooper, Proc. R. Soc. London, Ser. A 254, 551, 1960).
+    `Pt(s) + O2(g) <-> PtO2(g)`, `Delta G^0(T) = 164400 - 3.9 * T` [J/mol]
+    (Alcock & Hooper, Proc. R. Soc. London, Ser. A 254, 551, 1960: `p = 1.60 * 10^(-8585/T) * p_O2`).
     """
     t_k = _check_positive_finite(temperature_K, "temperature_K")
     po2 = _check_finite(p_o2_bar, "p_o2_bar")
     if po2 <= 0.0:
         return 0.0
-    dg_j = 164400.0 - 36.2 * t_k
+    dg_j = 164400.0 - 3.9 * t_k
     return float(po2 * math.exp(max(-700.0, min(700.0, -dg_j / (R_GAS_J_PER_MOL_K * t_k)))))
 
 
@@ -142,6 +142,7 @@ def audit_container_compatibility(
     impurity_site_multiplicity: float = 1.0,
     corrosion_caution_meV_per_atom: float = 20.0,
     corrosion_fail_meV_per_atom: float = 75.0,
+    energy_convention: str = "auto",
 ) -> ContainerAuditResult:
     """
     Audit a crucible, ampoule, or substrate material against `sample_phase` at `(T, p_O2)`:
@@ -191,13 +192,18 @@ def audit_container_compatibility(
                 f"(p_PtO2={p_vol_oxide:.2e} bar)."
             )
 
-    # Detect energy convention of user phase_pool:
-    #   - If all user phases have entropy == 0 (Delta G_f^0(T) convention, elemental refs = 0 at 1 bar),
-    #     use Delta G_f^0(T) for auto-added containers and mu_O(T, p_O2) = 0.5 * k_B T ln(p_O2)
-    #     (or anchor to an explicit pure-O / O2 entry if present in phase_pool).
-    #   - If user phases supply nonzero absolute entropies (H_298 - T * S_298 convention),
-    #     use H_298 - T * S_298 for built-in containers and ideal_diatomic_gas_delta_mu_eV(T, p_O2, "O2").
+    conv = str(energy_convention).strip().lower()
+    if conv not in ("auto", "enthalpy_298", "gibbs_formation_t"):
+        raise ValueError(
+            f"energy_convention must be 'auto', 'enthalpy_298', or 'gibbs_formation_T'; got {energy_convention!r}."
+        )
     user_has_entropy = any(abs(float(getattr(p, "entropy_eV_per_fu_K", 0.0))) > 1.0e-12 for p in phase_pool)
+    use_h_s_conv = (conv == "enthalpy_298") or (conv == "auto" and user_has_entropy)
+    user_zero_entropy_names = {
+        str(p.name)
+        for p in phase_pool
+        if abs(float(getattr(p, "entropy_eV_per_fu_K", 0.0))) <= 1.0e-12
+    }
     entries = build_temperature_hull_entries(phase_pool, t_k)
     names = {e.name for e in entries}
     if sample_phase not in names:
@@ -220,7 +226,7 @@ def audit_container_compatibility(
     }
 
     def _container_gibbs(spec: SynthesisPhaseSpec) -> float:
-        if user_has_entropy:
+        if use_h_s_conv:
             return spec.gibbs_eV_per_fu(t_k)
         # Delta G_f^0(T) = dH_f,298 - T * (S_298 - sum_el n_el * S_el,298)
         if len(spec.composition) == 1 and abs(spec.energy_eV_per_fu) <= 1.0e-12:
@@ -228,6 +234,7 @@ def audit_container_compatibility(
         s_el_sum = sum(float(cnt) * _el_s298_ev_k.get(el, 0.0) for el, cnt in spec.composition.items())
         return float(spec.energy_eV_per_fu - t_k * (spec.entropy_eV_per_fu_K - s_el_sum))
 
+    builtin_added_names: set[str] = set()
     if cont.name not in names:
         entries.append(
             PhaseThermodynamicEntry(
@@ -237,6 +244,7 @@ def audit_container_compatibility(
             )
         )
         names.add(cont.name)
+        builtin_added_names.add(cont.name)
 
     # Add built-in container oxidation product when O2 is present and not already provided
     if po2 > 0.0 and cont.name in _BUILTIN_CONTAINER_OXIDES:
@@ -250,29 +258,41 @@ def audit_container_compatibility(
                 )
             )
             names.add(ox_spec.name)
+            builtin_added_names.add(ox_spec.name)
 
     by_name = {e.name: e for e in entries}
     sample_entry = by_name[sample_phase]
     cont_entry = by_name[cont.name]
 
-    # Couple p_o2_bar into open oxygen chemical potential when O is present in the system
+    # Couple p_o2_bar into open oxygen chemical potential only when non-pure-O phases contain O
     eff_open_mu: Dict[str, float] = {
         str(k): _check_finite(v, f"open_mu[{k}]") for k, v in (open_chemical_potentials_eV or {}).items()
     }
-    any_has_o = any(float(e.composition.get("O", 0.0)) > 0.0 for e in entries)
+    non_pure_o_entries = [e for e in entries if set(e.composition.keys()) != {"O"}]
+    any_condensed_has_o = any(float(e.composition.get("O", 0.0)) > 0.0 for e in non_pure_o_entries)
     cont_non_o = {el for el, cnt in cont_entry.composition.items() if el != "O" and float(cnt) > 0.0}
     samp_non_o = {el for el, cnt in sample_entry.composition.items() if el != "O" and float(cnt) > 0.0}
-    if po2 > 0.0 and "O" not in eff_open_mu and any_has_o and cont_non_o and samp_non_o:
+    if po2 > 0.0 and "O" not in eff_open_mu and any_condensed_has_o and cont_non_o and samp_non_o:
         pure_o_entries = [
             e for e in entries if set(e.composition.keys()) == {"O"} and float(e.composition["O"]) > 0.0
         ]
         if pure_o_entries:
             mu_o_1bar = min(float(e.energy_eV_per_fu) / float(e.composition["O"]) for e in pure_o_entries)
             eff_open_mu["O"] = float(mu_o_1bar + 0.5 * KB_EV_PER_K * t_k * math.log(po2))
-        elif user_has_entropy:
-            eff_open_mu["O"] = ideal_diatomic_gas_delta_mu_eV(t_k, po2, species="O2")
+        elif use_h_s_conv:
+            # 298.15 K enthalpy-entropy reference: H_298(O2) = 0, S_298(O2) = 205.15 J/(mol K)
+            eff_open_mu["O"] = float(0.5 * (-t_k * (205.15 / 96485.33212) + KB_EV_PER_K * t_k * math.log(po2)))
         else:
             eff_open_mu["O"] = float(0.5 * KB_EV_PER_K * t_k * math.log(po2))
+
+    # Drop open elements that do not appear in any conserved-atom phase (FH-1 / V12-11)
+    hull_entries = [
+        e
+        for e in entries
+        if sum(float(v) for el, v in e.composition.items() if el not in eff_open_mu and float(v) > 0.0) > 0.0
+    ]
+    present_els_in_hull = {el for e in hull_entries for el, v in e.composition.items() if float(v) > 0.0}
+    eff_open_mu = {el: mu for el, mu in eff_open_mu.items() if el in present_els_in_hull}
 
     # Check whether phase_pool actually provides candidate cross-element reaction products
     if cont_non_o and samp_non_o and not (cont_non_o == samp_non_o):
@@ -299,11 +319,6 @@ def audit_container_compatibility(
         )
 
     # Evaluate isolated atmospheric stability of container and sample at eff_open_mu
-    hull_entries = [
-        e
-        for e in entries
-        if sum(float(v) for el, v in e.composition.items() if el not in eff_open_mu and float(v) > 0.0) > 0.0
-    ]
     if eff_open_mu:
         rep_atm = compute_grand_potential_hull_stability(hull_entries, open_chemical_potentials_eV=eff_open_mu)
     else:
@@ -351,7 +366,55 @@ def audit_container_compatibility(
         t_k,
         open_chemical_potentials_eV=(eff_open_mu if eff_open_mu else None),
     )
+    # Normalize interfacial attack energy per total condensed reactant atom (independent of p_O2; FS-8 / V12-9)
     iface_attack_mev = float(ir.max_driving_force_meV_per_atom)  # <= 0 when corrosive
+    if eff_open_mu:
+        na_cons = sum(float(v) for el, v in cont_entry.composition.items() if el not in eff_open_mu and float(v) > 0.0)
+        nb_cons = sum(float(v) for el, v in sample_entry.composition.items() if el not in eff_open_mu and float(v) > 0.0)
+        if na_cons > 0.0 and nb_cons > 0.0:
+            xb_opt = float(ir.optimal_mixing_fraction_b)
+            tot_per_cons = (1.0 - xb_opt) * (float(cont_entry.atoms_per_fu) / na_cons) + xb_opt * (
+                float(sample_entry.atoms_per_fu) / nb_cons
+            )
+            if tot_per_cons > 0.0:
+                iface_attack_mev = float(iface_attack_mev / tot_per_cons)
+
+    # Guard FS-9 / V12-10: when energy_convention="auto" and user phases carry zero entropy at elevated T,
+    # an O2-exchanging reaction involving a user-supplied zero-entropy phase is ambiguous (0/298 K enthalpy vs dG_f(T)).
+    if conv == "auto" and not user_has_entropy and abs(t_k - 298.15) > 10.0 and "O" in eff_open_mu:
+        # Check container atmospheric oxidation
+        cont_o_delta = float(pt_cont_atm.open_reservoir_delta_atoms_per_fu.get("O", 0.0))
+        cont_uses_user_zero_s = any(p in user_zero_entropy_names and p not in builtin_added_names for p in cont_atm_prods)
+        if abs(cont_o_delta) > 1.0e-6 and cont_uses_user_zero_s and cont_atm_attack_mev < -1.0e-6:
+            raise ValueError(
+                f"Ambiguous energy convention at T={t_k:.1f} K for oxygen-exchanging container oxidation "
+                f"({cont.name} -> {cont_atm_prods}) with zero-entropy user phase(s): supply phase entropies "
+                "(entropy_eV_per_fu_K) or pass energy_convention='gibbs_formation_T' explicitly."
+            )
+        # Check interfacial pair reaction
+        if iface_attack_mev < -1.0e-6:
+            na_cons = sum(float(v) for el, v in cont_entry.composition.items() if el not in eff_open_mu and float(v) > 0.0)
+            nb_cons = sum(float(v) for el, v in sample_entry.composition.items() if el not in eff_open_mu and float(v) > 0.0)
+            xb_opt = float(ir.optimal_mixing_fraction_b)
+            o_react = (1.0 - xb_opt) * float(cont_entry.composition.get("O", 0.0)) / max(1.0e-300, na_cons) + xb_opt * float(
+                sample_entry.composition.get("O", 0.0)
+            ) / max(1.0e-300, nb_cons)
+            o_prod = sum(
+                float(c) * float(by_name[nm].composition.get("O", 0.0))
+                for nm, c in ir.product_coefficients.items()
+                if nm in by_name
+            )
+            iface_uses_user_zero_s = any(
+                p in user_zero_entropy_names and p not in builtin_added_names and p not in (cont.name, sample_phase)
+                for p in ir.dominant_products
+            )
+            if abs(o_prod - o_react) > 1.0e-6 and iface_uses_user_zero_s:
+                raise ValueError(
+                    f"Ambiguous energy convention at T={t_k:.1f} K for oxygen-exchanging interfacial reaction "
+                    f"({cont.name} + {sample_phase} -> {ir.dominant_products}) with zero-entropy user phase(s): "
+                    "supply phase entropies (entropy_eV_per_fu_K) or pass energy_convention='gibbs_formation_T' explicitly."
+                )
+
     attack_mev = float(min(iface_attack_mev, cont_atm_attack_mev))
     corr_prods_set = {p for p in ir.dominant_products if p not in (cont.name, sample_phase)}
     if cont_atm_attack_mev < -1.0:

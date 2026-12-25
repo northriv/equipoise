@@ -1142,8 +1142,8 @@ class IngestedDefectPackage:
         *,
         cce_order: int = 2,
         b_field_T: float = 0.05,
-        bath_radius_A: float = 35.0,
-        pair_cutoff_A: float = 7.0,
+        bath_radius_A: float | None = None,
+        pair_cutoff_A: float | None = None,
     ) -> Any:
         """Builds an `F19` `CCESpec` directly from the candidate host crystal and symmetry axis."""
         from .cce import CCESpec
@@ -1154,21 +1154,41 @@ class IngestedDefectPackage:
         b_vec = float(b_field_T) * u_ax
         g_val = float(self.g_iso.value) if self.g_iso is not None else 2.0028
         q_ms = (0.0, -1.0) if abs(float(self.ground_spin) - 1.0) < 1.0e-6 else (-0.5, 0.5)
+
+        # Exclude BOTH removed vacancy sites AND substituted impurity sites so no host nucleus
+        # remains on a substituted site (e.g. C_B - V_N in hBN).
+        excl_coords: List[Tuple[float, float, float]] = []
+        for r in self.candidate.removed_host_sites:
+            if "cart_coords_angstrom" in r:
+                excl_coords.append(tuple(float(x) for x in r["cart_coords_angstrom"]))
+        for r in self.candidate.added_impurity_sites:
+            if "cart_coords_angstrom" in r:
+                excl_coords.append(tuple(float(x) for x in r["cart_coords_angstrom"]))
+
+        host_low = str(self.candidate.host_name).strip().lower()
+        is_dense_spin_host = host_low in ("hbn", "bn", "aln", "gan", "inp", "gaas")
+        r_bath = float(bath_radius_A) if bath_radius_A is not None else (11.5 if is_dense_spin_host else 35.0)
+        r_pair = float(pair_cutoff_A) if pair_cutoff_A is not None else (4.5 if is_dense_spin_host else 7.0)
+        m_pairs = 50000 if is_dense_spin_host else 6000
+        t_max_def = (
+            (0.12 if abs(float(b_field_T)) >= 0.5 else 0.002)
+            if is_dense_spin_host
+            else 2.0
+        )
         return CCESpec(
             preset_name=self.candidate.candidate_id,
             structure_or_cif=self.candidate.host_unit_cell,
             center_cart_A=self.candidate.defect_center_cart_A,
-            exclude_positions_A=tuple(
-                tuple(float(x) for x in r["cart_coords_angstrom"])
-                for r in self.candidate.removed_host_sites
-            ),
-            bath_radius_A=float(bath_radius_A),
-            pair_cutoff_A=float(pair_cutoff_A),
+            exclude_positions_A=tuple(excl_coords),
+            bath_radius_A=r_bath,
+            pair_cutoff_A=r_pair,
+            max_pairs=m_pairs,
             order=int(cce_order),
             qubit_ms=q_ms,
             g_electron=g_val,
             quantization_axis=(float(u_ax[0]), float(u_ax[1]), float(u_ax[2])),
             b_ext_T=(float(b_vec[0]), float(b_vec[1]), float(b_vec[2])),
+            default_max_time_ms=t_max_def,
         )
 
     def to_optical_cycle_model(self) -> Any:

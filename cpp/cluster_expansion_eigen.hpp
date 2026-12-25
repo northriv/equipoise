@@ -148,6 +148,8 @@ struct ConfigurationalMcCppResult {
     std::vector<double> sublattice_occ_mean_flat;  // (n_t, n_sl, m_max)
     std::vector<double> sublattice_occ_sem_flat;   // (n_t, n_sl, m_max)
     std::vector<int32_t> final_occs_flat;          // (n_t, n_sc)
+    std::vector<uint8_t> sampled_occs_flat;        // (n_t, n_snaps, n_sc)
+    int n_snaps = 0;
     std::vector<int32_t> lowest_occ;               // (n_sc)
     double lowest_energy_eV = 0.0;
     double max_energy_drift_eV = 0.0;
@@ -348,9 +350,13 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
     }
 
     // Per-temperature-slot measurement buffers (zero inter-thread sharing!)
+    const int max_sro_snaps = 1024;
+    const int snap_stride = std::max(1, (n_samples + max_sro_snaps - 1) / max_sro_snaps);
+    const int n_snaps = (n_samples > 0) ? ((n_samples + snap_stride - 1) / snap_stride) : 0;
     struct SlotMeas {
         Eigen::VectorXd e_samples;
         std::vector<double> occ_samples_flat;  // (n_samples, n_sublattices, m_max)
+        std::vector<uint8_t> snap_occs_flat;   // (n_snaps, n_sc)
         int64_t acc_moves = 0;
         int64_t tot_moves = 0;
         double best_e = std::numeric_limits<double>::infinity();
@@ -362,6 +368,7 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
     for (int k = 0; k < n_t; ++k) {
         slot_meas[static_cast<size_t>(k)].e_samples = Eigen::VectorXd::Zero(n_samples);
         slot_meas[static_cast<size_t>(k)].occ_samples_flat.assign(static_cast<size_t>(n_samples) * sl_stride, 0.0);
+        slot_meas[static_cast<size_t>(k)].snap_occs_flat.assign(static_cast<size_t>(n_snaps) * static_cast<size_t>(n_sc), 0U);
         slot_meas[static_cast<size_t>(k)].best_e = e0_init;
         slot_meas[static_cast<size_t>(k)].best_occ = occ0_vec;
     }
@@ -450,6 +457,15 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
                         const double inv_sl = 1.0 / static_cast<double>(std::max(1, sl_cnt_ptr[sl]));
                         for (int c = 0; c < m_max; ++c) {
                             dst[static_cast<size_t>(sl * m_max + c)] *= inv_sl;
+                        }
+                    }
+                    if ((s_idx % snap_stride) == 0) {
+                        const int snap_i = s_idx / snap_stride;
+                        if (snap_i < n_snaps) {
+                            uint8_t* snap_dst = meas.snap_occs_flat.data() + static_cast<size_t>(snap_i) * static_cast<size_t>(n_sc);
+                            for (int si = 0; si < n_sc; ++si) {
+                                snap_dst[si] = static_cast<uint8_t>(st.occ[static_cast<size_t>(si)]);
+                            }
                         }
                     }
                 }
@@ -695,6 +711,8 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
     out.sublattice_occ_mean_flat.assign(static_cast<size_t>(n_t) * sl_stride, 0.0);
     out.sublattice_occ_sem_flat.assign(static_cast<size_t>(n_t) * sl_stride, 0.0);
     out.final_occs_flat.assign(static_cast<size_t>(n_t) * static_cast<size_t>(n_sc), 0);
+    out.n_snaps = n_snaps;
+    out.sampled_occs_flat.assign(static_cast<size_t>(n_t) * static_cast<size_t>(n_snaps) * static_cast<size_t>(n_sc), 0U);
 
     Eigen::VectorXd rep_pt_att = Eigen::VectorXd::Zero(n_t);
     Eigen::VectorXd rep_pt_acc = Eigen::VectorXd::Zero(n_t);
@@ -760,7 +778,7 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
         out.heat_capacity_kB_per_prim(r) = static_cast<double>(n_cells) * (betas(r) * betas(r)) * var_e;
         out.acceptance_rate(r) = static_cast<double>(meas.acc_moves) / static_cast<double>(std::max<int64_t>(1, meas.tot_moves));
         out.replica_swap_acceptance_rate(r) = (rep_pt_att(r) > 0.0) ? (rep_pt_acc(r) / rep_pt_att(r)) : 0.0;
-        out.energy_tau_int_sweeps(r) = ce_mc_detail::ce_madras_sokal_tau_int(es.data(), n_samples);
+        out.energy_tau_int_sweeps(r) = static_cast<double>(samp_int) * ce_mc_detail::ce_madras_sokal_tau_int(es.data(), n_samples);
 
         for (size_t k_sl = 0; k_sl < sl_stride; ++k_sl) {
             double s = 0.0;
@@ -777,6 +795,13 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
 
         const auto& focc = final_occs[static_cast<size_t>(r)];
         std::copy(focc.begin(), focc.end(), out.final_occs_flat.begin() + static_cast<size_t>(r) * static_cast<size_t>(n_sc));
+        if (n_snaps > 0) {
+            std::copy(
+                meas.snap_occs_flat.begin(),
+                meas.snap_occs_flat.end(),
+                out.sampled_occs_flat.begin() + static_cast<size_t>(r) * static_cast<size_t>(n_snaps) * static_cast<size_t>(n_sc)
+            );
+        }
     }
 
     out.lowest_energy_eV = global_best_e;

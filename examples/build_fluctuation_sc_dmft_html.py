@@ -203,11 +203,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
     <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Some of the numbers and curves in all three tabs are wrong. The pairing symmetries and the position of the crossover in tab 1 are correct.</p>
+      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Some of the numbers and curves in tabs 1, 2 and 4 are wrong. The pairing symmetries and the position of the crossover in tab 1, tab 3, and <code>2Δ₀/k_B T_inst</code> and <code>T_BKT</code> in tab 4, are correct.</p>
       <p style="margin:0; margin-top:6px;"><b>Tab 1.</b> For the single layer, the static RPA eigenvalue is 0.79, not 1.026, and the linearized Eliashberg eigenvalue is 0.435, not 0.473: the Fermi-surface mesh was too coarse. In the crossover panel, the RPA eigenvalues are off by up to 11 % for the same reason: both are too large at <code>t_⊥/t</code> = 0.35 and too small at 0.55 and 0.75. <code>Z_min</code> was read at the seventh Matsubara frequency. At the lowest frequency it is 0.38, 0.68 and 0.83 for the three presets, not 0.77, 0.89 and 0.93. The Eliashberg gap maps have the same fault and are off by up to 0.13, 0.04 and 0.10 of the maximum gap.</p>
       <p style="margin:0; margin-top:6px;"><b>Tab 2.</b> <code>(T₁T)⁻¹</code> is 1.7 to 4.8 times too small, most of all at low temperature and strong interaction. At <code>U/t</code> = 1.60 the rate at the metal site rises by a factor of about 11 between 460 K and 85 K, not 5. All Korringa ratios are wrong as a result: at <code>U</code> = 0 and 85 K they are about 130 (metal) and 0.52 (oxygen), not 57 and 0.25, so “Korringa Ratio ≈ 1” in the menu holds for neither site. The Knight shifts at 85 K are 8 to 16 % too low, and the Stoner factor <code>α_S</code> at 85 K and <code>U/t</code> = 1.60 is 0.933, not 0.960.</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 3, left panel.</b> The real-frequency spectra <code>A_loc(ω)</code> were obtained with a faulty Padé continuation. Compared with spectra from the exact self-energy of the same impurity model, they are off by 4, 19, 24 and 16 % (relative L₁) at <code>U/D</code> = 0.4, 1.0, 1.6 and 2.2, and by less than 1 % at 2.8 and 3.4. Do not read peak shapes or widths from these curves. The value at <code>ω = 0</code>, <code>Z</code>, the double occupancy and the spin correlations are not affected.</p>
-      <p style="margin:0; margin-top:6px;">The data will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP14 and WP28).</p>
+      <p style="margin:0; margin-top:6px;"><b>Tab 4.</b> The low-temperature density of states, <code>dI/dV</code> and Raman curves were computed on a mesh that is too coarse, so their shapes are not reliable. For example, the d-wave density of states is 0.035 at <code>ω = 0</code> and 0.29 at <code>0.5 Δ₀</code>, not 0.102 and 0.077, and the <code>s_±</code> value at <code>ω = Δ₀</code> is 1.87, not 4.01. The <code>ω³</code> law of the <code>B₁g</code> Raman channel in the d-wave state cannot be seen in the plotted curve. At <code>0.16 T_inst</code> the d-wave Knight shift ratio is 0.053, not 0.112, and the d-wave <code>1/T₁</code> is also too large. At <code>0.95 T_inst</code> the gap in units of <code>k_B T_inst</code> is 0.70 for <code>s_++</code> and 0.67 for <code>s_±</code>, not 0.61 and 0.53, and the phase stiffness of these two states is too small. The Hebel–Slichter ratios are 1.63 (<code>s_++</code>) and 1.00 (d-wave) on a converged mesh, not 1.50 and 0.89, and they depend on the chosen broadening. The BCS value 3.528 applies to s-wave states; the weak-coupling value for the d-wave state is 4.28.</p>
+      <p style="margin:0; margin-top:6px;">The data will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP27 and WP28).</p>
     </div>
 
     <details class="eq-spec-box" open>
@@ -221,6 +221,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <tr><td>1 · Fermi-surface gap <code>Δ(k_F)</code> &amp; <code>t_⊥/t</code> crossover</td><td>2D single-layer and bilayer square-lattice Hubbard models (<code>k_B T / t = 0.08</code>, <code>nk = 16</code> Brillouin-zone mesh)</td><td>Three diagram hierarchies on the identical Fermi-surface contour: Static <code>RPA</code> (<code>run_fluctuation_pairing</code>), Matsubara <code>Linearized Eliashberg</code> with <code>Z(iω_n)</code> renormalization (<code>run_linearized_eliashberg</code>), and conserving self-consistent <code>FLEX</code> + linearized <code>FLEX</code> gap (<code>run_flex_gap</code>)</td><td>Approximate weak-to-intermediate-coupling fluctuation diagram hierarchies (point-group irrep classification exact on the discretized Fermi surface; <code>T_c</code> claims refused until <code>λ = 1</code>)</td></tr>
           <tr><td>2 · Spin-fluctuation NMR <code>(T₁T)⁻¹</code> &amp; <code>K(T)</code></td><td>2D doped square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86, nk = 24</code>) across <code>T = 85..460 K</code> and <code>U/t ∈ {0, 1.30, 1.60}</code></td><td><code>RPA</code> q-resolved dynamic spin spectral slope <code>lim_{ω→0} χ''(q, ω)/ω</code> contracted with site-specific hyperfine form factors <code>|F_M(q)|²</code> (on-site + 4 NN) vs <code>|F_O(q)|² ∝ cos²(q_x/2)</code> (symmetric bridging ligand)</td><td>Approximate (paramagnetic <code>RPA</code> spin susceptibility; strict Stoner stability check <code>α_S &lt; 1</code>)</td></tr>
           <tr><td>3 · Mott <code>ED-DMFT</code> vs Bilayer-Rung <code>CDMFT</code></td><td>Half-filled particle-hole-symmetric Hubbard model on the Bethe lattice (<code>D = 500 meV, T = 45 K</code>) across <code>U/D ∈ [0.4, 3.4]</code>; bilayer rung adds <code>t_⊥ = 180 meV, J_⊥ = 85 meV</code></td><td>Exact multi-sector Lehmann impurity solver (<code>n_bath = 4</code>, <code>4⁵ = 1024</code> Fock states per site/channel) iterated to DMFT / 2-site rung-CDMFT self-consistency, plus bath-pole-free Dyson Thiele Padé real-frequency continuation (<code>η = 32 meV</code>)</td><td>Impurity step is exact for the 5-orbital star bath; DMFT local-self-energy ansatz and finite-bath discretization are controlled approximations</td></tr>
+          <tr><td>4 · Ordered SC (<code>T &lt; T_inst</code>): Nambu-BdG, STM / Raman, NMR <code>1/T₁</code> &amp; 2D <code>T_BKT</code></td><td>Generic 2D square-lattice single-layer and bilayer Hubbard/exchange models calibrated to <code>k_B T_inst = 0.20</code> (<code>nk = 32</code>): bilayer <code>A₁g s_±</code>, nodal <code>B₁g d_{x²−y²}</code>, and isotropic <code>A₁g s_++</code></td><td>Self-consistent Nambu–Gor'kov BdG solver (<code>superconducting_nambu.run_nambu_bdg</code>), STM <code>dI/dV</code> (<code>compute_superconducting_spectroscopy</code>), Coulomb-screened electronic Raman <code>χ''(ω)</code> (<code>compute_superconducting_electronic_raman</code>), coherence-factor NMR <code>1/T₁(T)</code>, and Peierls 2D phase stiffness <code>J_s(T)</code> with Nelson–Kosterlitz <code>T_BKT</code> (<code>estimate_bkt_temperature</code>)</td><td>Mean-field self-consistent Nambu-BdG below <code>T_inst</code> with exact Type-II coherence factors, Coulomb backflow screening, and exact Peierls Daleckii–Krein stiffness (<code>tc_claim_refused = True</code>)</td></tr>
         </table>
       </div>
     </details>
@@ -229,6 +230,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <button class="tab-btn active" onclick="setTab(0)">1. Pairing symmetry on the Fermi surface: d-wave versus s±</button>
       <button class="tab-btn" onclick="setTab(1)">2. NMR relaxation and Knight shift from spin fluctuations</button>
       <button class="tab-btn" onclick="setTab(2)">3. Mott metal–insulator crossover: single site versus bilayer rung</button>
+      <button class="tab-btn" onclick="setTab(3)">4. Ordered SC (T &lt; T_inst): Nambu-BdG, STM / Raman, NMR 1/T₁ &amp; 2D T_BKT</button>
     </div>
 
     <!-- TAB 0: PAIRING SYMMETRY -->
@@ -346,7 +348,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-dmft-spec">ED-DMFT real-frequency local spectral density A_loc(ω)</h3>
           <p>In half-filled single-site <code>ED-DMFT</code>, increasing <code>U/D</code> transfers spectral weight from the central coherent Abrikosov–Suhl / Kondo resonance at <code>ω = 0</code> into incoherent lower and upper Hubbard bands near <code>±U/2</code> until the Mott gap opens above <code>U/D ≈ 2.8</code>.</p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These spectra contain a known error; see the note at the top of the page.</p>
           <canvas id="cv-dmft-spec" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Selected Interaction U/D = <span id="lbl-dmft-u-leg">2.2</span></span>
@@ -361,6 +362,52 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <canvas id="cv-dmft-right" width="580" height="320"></canvas>
           <div class="legend" id="leg-dmft-right"></div>
           <div class="method"><b>Model</b> single-site Bethe Hubbard vs bilayer-rung Hubbard–Heisenberg (<code>t_⊥ = 180 meV, J_⊥ = 85 meV</code>). <b>Method</b> multi-sector Lehmann <code>ED-DMFT</code> vs bonding/antibonding 2-site <code>Bilayer-Rung CDMFT</code>. <b>Status</b> local vs cluster dynamical mean-field comparison. <b>Code</b> <code>dmft.run_bilayer_rung_cdmft</code></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: ORDERED SC (T < T_inst) NAMBU-BDG, STM / RAMAN, HEBEL-SLICHTER NMR & 2D T_BKT -->
+    <div class="tab-pane" id="pane-3">
+      <div class="controls">
+        <label>Generic Hubbard Pairing State (k_B T_inst = 0.20):
+          <select id="sel-nb-state" onchange="renderTab3()">
+            <option value="bilayer_spm" selected>Bilayer Interlayer A₁g s_± (Sign-Reversing Full Gap)</option>
+            <option value="single_dwave">Single-Layer Nodal B₁g d_{x²−y²} (Antiferromagnetic Exchange)</option>
+            <option value="single_spp">Single-Layer Conventional A₁g s_++ (Attractive-U BCS Reference)</option>
+          </select>
+        </label>
+        <label>Left Panel Spectroscopy:
+          <select id="sel-nb-left" onchange="renderTab3()">
+            <option value="stm" selected>Quasiparticle DOS N_SC(ω) &amp; Thermally Broadened STM dI/dV</option>
+            <option value="raman">Screened Electronic Raman χ''(ω): A₁g vs B₁g vs B₂g Pair-Breaking</option>
+          </select>
+        </label>
+        <label>Right Panel Temperature Diagnostic:
+          <select id="sel-nb-right" onchange="renderTab3()">
+            <option value="t1" selected>NMR 1/T₁(T) / (1/T₁(T_inst)) — Hebel–Slichter Coherence Test</option>
+            <option value="bkt">2D Phase Stiffness J_s(T) &amp; Nelson–Kosterlitz T_BKT Intersection</option>
+            <option value="t1t_knight">(T₁T)⁻¹ Ratio &amp; Yosida Spin Knight Shift K_s(T)/K_s(T_inst)</option>
+            <option value="gap_t">Self-Consistent Order Parameter Δ_max(T) / k_B T_inst</option>
+          </select>
+        </label>
+      </div>
+      <div class="kpi-row" id="kpi-tab3"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3 id="title-nb-left">Low-T Quasiparticle DOS N_SC(ω) &amp; STM dI/dV</h3>
+          <p id="desc-nb-left"></p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These curves are not converged; see the note at the top of the page.</p>
+          <canvas id="cv-nb-left" width="580" height="340"></canvas>
+          <div class="legend" id="leg-nb-left"></div>
+          <div class="method" id="meth-nb-left"></div>
+        </div>
+        <div class="card">
+          <h3 id="title-nb-right">NMR 1/T₁(T) &amp; Hebel–Slichter Coherence Peak</h3>
+          <p id="desc-nb-right"></p>
+          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The lowest-temperature d-wave points, the points at <code>0.95 T_inst</code> and the Hebel–Slichter ratios contain known errors; see the note at the top of the page.</p>
+          <canvas id="cv-nb-right" width="580" height="340"></canvas>
+          <div class="legend" id="leg-nb-right"></div>
+          <div class="method" id="meth-nb-right"></div>
         </div>
       </div>
     </div>
@@ -626,10 +673,140 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       c2.ctx.beginPath(); c2.ctx.moveTo(xSel, pad2.t); c2.ctx.lineTo(xSel, c2.h - pad2.b); c2.ctx.stroke(); c2.ctx.setLineDash([]);
     }
 
+    function renderTab3() {
+      const sKey = document.getElementById("sel-nb-state").value;
+      const lMode = document.getElementById("sel-nb-left").value;
+      const rMode = document.getElementById("sel-nb-right").value;
+      const allS = DATA.tab4_nambu_sc.states;
+      const S = allS[sKey];
+
+      const hsTag = S.has_hebel_slichter_peak ? "Coherence Peak" : "Suppressed (Sign-Changing)";
+      document.getElementById("kpi-tab3").innerHTML = `
+        <div class="kpi"><div class="k">Coupling Ratio 2Δ₀ / k_B T_inst</div><div class="v">${S.two_delta0_over_kBTinst.toFixed(3)} (BCS: 3.528)</div></div>
+        <div class="kpi"><div class="k">Hebel–Slichter Peak Ratio</div><div class="v">${S.hebel_slichter_peak_ratio.toFixed(3)}× · ${hsTag}</div></div>
+        <div class="kpi"><div class="k">Zero-Bias Tunneling N(0)/N_N(0)</div><div class="v">${S.zero_bias_dos_ratio.toFixed(4)} (${S.gap_morphology})</div></div>
+        <div class="kpi"><div class="k">2D Phase-Stiffness T_BKT / T_inst</div><div class="v">${S.T_BKT_over_Tinst.toFixed(3)} (J_s(0)=${S.phase_stiffness_over_kBTinst[0].toFixed(2)} kT_inst)</div></div>
+      `;
+
+      const c1 = setupCanvas("cv-nb-left");
+      const pad1 = { l: 78, r: 24, t: 22, b: 48 };
+      if (lMode === "stm") {
+        document.getElementById("title-nb-left").textContent = `Low-T Quasiparticle DOS & STM dI/dV [${S.irrep}${S.is_s_plus_minus ? " s_±" : ""}]`;
+        document.getElementById("desc-nb-left").innerHTML =
+          `At <code>T / T_inst = 0.18</code>, full-gap states (<code>s_±</code> and <code>s_++</code>) show a flat U-shaped gap with <code>N(0)/N_N(0) → 0</code>, whereas nodal <code>B₁g d_{x²−y²}</code> displays a V-shaped zero-bias DOS.`;
+        document.getElementById("leg-nb-left").innerHTML = `
+          <span><i class="sw" style="background:#38bdf8"></i>Quasiparticle DOS N_SC(ω) / N_N(0)</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Thermally Broadened STM dI/dV (dashed)</span>
+          <span><i class="sw" style="background:#94a3b8"></i>Normal-State Reference = 1 (dotted)</span>
+        `;
+        document.getElementById("meth-nb-left").innerHTML =
+          `<b>Model</b> <code>${S.label}</code> (<code>nk = 32, k_B T_inst = ${S.kT_inst}</code>). <b>Code</b> <code>superconducting_nambu.compute_superconducting_spectroscopy</code>`;
+        const ws = S.omegas_over_Delta0;
+        const ymax1 = Math.max(1.5, ...S.dos_over_N0, ...S.didv_normalized) * 1.12;
+        drawAxes(c1.ctx, c1.w, c1.h, pad1, ws[0], ws[ws.length - 1], 0, ymax1, "Bias Energy ħω / Δ₀", "Normalized DOS & STM dI/dV");
+        plotLine(c1.ctx, [ws[0], ws[ws.length - 1]], [1.0, 1.0], pad1, c1.w, c1.h, ws[0], ws[ws.length - 1], 0, ymax1, "#94a3b8", 1.4, [3, 4]);
+        plotLine(c1.ctx, ws, S.didv_normalized, pad1, c1.w, c1.h, ws[0], ws[ws.length - 1], 0, ymax1, "#fbbf24", 2.2, [5, 3]);
+        plotLine(c1.ctx, ws, S.dos_over_N0, pad1, c1.w, c1.h, ws[0], ws[ws.length - 1], 0, ymax1, "#38bdf8", 2.7);
+      } else {
+        document.getElementById("title-nb-left").textContent = `Screened Electronic Raman χ''(ω) [${S.irrep}${S.is_s_plus_minus ? " s_±" : ""}]`;
+        document.getElementById("desc-nb-left").innerHTML =
+          `Coulomb backflow screening suppresses isotropic <code>A₁g</code> Raman (ratio <code>${S.raman_A1g_backflow_ratio.toFixed(2)}</code>), while <code>B₁g</code> (antinodal) and <code>B₂g</code> (nodal) remain unscreened and resolve the <code>2Δ₀</code> pair-breaking peak and sub-gap <code>ω³</code> vs <code>ω</code> power laws in <code>d_{x²−y²}</code>.`;
+        document.getElementById("leg-nb-left").innerHTML = `
+          <span><i class="sw" style="background:#38bdf8"></i>Screened B₁g (Antinodal)</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Screened A₁g (Backflow-Corrected)</span>
+          <span><i class="sw" style="background:#2dd4bf"></i>Screened B₂g (Nodal)</span>
+        `;
+        document.getElementById("meth-nb-left").innerHTML =
+          `<b>Method</b> exact Nambu electronic Raman with Coulomb backflow <code>χ_gg − χ_g1 χ_1g / χ_11</code>. <b>Code</b> <code>superconducting_nambu.compute_superconducting_electronic_raman</code>`;
+        const rw = S.raman_omegas_over_Delta0;
+        const ymax1 = Math.max(1e-4, ...S.raman_A1g_screened, ...S.raman_B1g_screened, ...S.raman_B2g_screened) * 1.15;
+        drawAxes(c1.ctx, c1.w, c1.h, pad1, rw[0], rw[rw.length - 1], 0, ymax1, "Raman Shift ħω / Δ₀", "Screened Raman χ''(ω)");
+        plotLine(c1.ctx, [2.0, 2.0], [0, ymax1], pad1, c1.w, c1.h, rw[0], rw[rw.length - 1], 0, ymax1, "#94a3b8", 1.3, [4, 4]);
+        plotLine(c1.ctx, rw, S.raman_B2g_screened, pad1, c1.w, c1.h, rw[0], rw[rw.length - 1], 0, ymax1, "#2dd4bf", 2.2);
+        plotLine(c1.ctx, rw, S.raman_A1g_screened, pad1, c1.w, c1.h, rw[0], rw[rw.length - 1], 0, ymax1, "#fbbf24", 2.3, [5, 3]);
+        plotLine(c1.ctx, rw, S.raman_B1g_screened, pad1, c1.w, c1.h, rw[0], rw[rw.length - 1], 0, ymax1, "#38bdf8", 2.7);
+      }
+
+      const c2 = setupCanvas("cv-nb-right");
+      const pad2 = { l: 78, r: 24, t: 22, b: 48 };
+      const ts = S.T_over_Tinst;
+      const xmin2 = 0.0, xmax2 = Math.max(...ts) + 0.03;
+
+      if (rMode === "t1") {
+        document.getElementById("title-nb-right").textContent = "Normalized NMR 1/T₁(T) / (1/T₁(T_inst)): Hebel–Slichter Coherence Test";
+        document.getElementById("desc-nb-right").innerHTML =
+          `The BCS Type-II coherence factor produces a strong Hebel–Slichter peak (<code>${allS.single_spp.hebel_slichter_peak_ratio.toFixed(2)}×</code>) in sign-preserving <code>s_++</code>, while sign-changing <code>s_±</code> (<code>${allS.bilayer_spm.hebel_slichter_peak_ratio.toFixed(2)}×</code>) and <code>d_{x²−y²}</code> (<code>${allS.single_dwave.hebel_slichter_peak_ratio.toFixed(2)}×</code>) suppress it.`;
+        document.getElementById("leg-nb-right").innerHTML = `
+          <span><i class="sw" style="background:#2dd4bf"></i>Conventional s_++ (${allS.single_spp.hebel_slichter_peak_ratio.toFixed(2)}×)</span>
+          <span><i class="sw" style="background:#38bdf8"></i>Bilayer s_± (${allS.bilayer_spm.hebel_slichter_peak_ratio.toFixed(2)}×)</span>
+          <span><i class="sw" style="background:#fb7185"></i>Nodal d_{x²−y²} (${allS.single_dwave.hebel_slichter_peak_ratio.toFixed(2)}×)</span>
+        `;
+        document.getElementById("meth-nb-right").innerHTML =
+          `<b>Method</b> exact Nambu-BdG nuclear spin-lattice relaxation <code>1/T₁(T)</code> with coherence factors. <b>Code</b> <code>superconducting_nambu.scan_superconducting_temperature_evolution</code>`;
+        const ymax2 = Math.max(1.2, ...allS.single_spp.inv_T1_over_T1_Tc, ...allS.bilayer_spm.inv_T1_over_T1_Tc, ...allS.single_dwave.inv_T1_over_T1_Tc) * 1.12;
+        drawAxes(c2.ctx, c2.w, c2.h, pad2, xmin2, xmax2, 0, ymax2, "Reduced Temperature T / T_inst", "Normalized 1/T₁(T) / (1/T₁(T_inst))");
+        plotLine(c2.ctx, [1.0, 1.0], [0, ymax2], pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#94a3b8", 1.3, [4, 4]);
+        [{ key: "single_spp", col: "#2dd4bf" }, { key: "bilayer_spm", col: "#38bdf8" }, { key: "single_dwave", col: "#fb7185" }].forEach((sp) => {
+          const st = allS[sp.key], isSel = (sp.key === sKey);
+          plotLine(c2.ctx, st.T_over_Tinst, st.inv_T1_over_T1_Tc, pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, sp.col, isSel ? 3.1 : 1.7, isSel ? [] : [5, 3]);
+        });
+      } else if (rMode === "bkt") {
+        document.getElementById("title-nb-right").textContent = `2D Peierls Phase Stiffness J_s(T) & BKT Bound (T_BKT / T_inst = ${S.T_BKT_over_Tinst.toFixed(3)})`;
+        document.getElementById("desc-nb-right").innerHTML =
+          `The 2D Berezinskii–Kosterlitz–Thouless phase-ordering temperature occurs where the exact multi-orbital Peierls phase stiffness <code>J_s(T)</code> crosses the Nelson–Kosterlitz line <code>(2/π) k_B T</code> (dashed).`;
+        document.getElementById("leg-nb-right").innerHTML = `
+          <span><i class="sw" style="background:#38bdf8"></i>Selected J_s(T) / k_B T_inst</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Nelson–Kosterlitz Line (2/π)(T / T_inst)</span>
+        `;
+        document.getElementById("meth-nb-right").innerHTML =
+          `<b>Method</b> exact Daleckii–Krein Peierls superfluid stiffness <code>J_s(T)</code> and Nelson–Kosterlitz intersection. <b>Code</b> <code>superconducting_nambu.estimate_bkt_temperature</code>`;
+        const bt = S.bkt_T_over_Tinst;
+        const ymax2 = Math.max(0.8, ...S.phase_stiffness_over_kBTinst, ...S.nk_line_over_kBTinst) * 1.12;
+        drawAxes(c2.ctx, c2.w, c2.h, pad2, 0.0, Math.max(...bt) + 0.03, 0, ymax2, "Reduced Temperature T / T_inst", "Phase Stiffness J_s(T) / k_B T_inst");
+        plotLine(c2.ctx, bt, S.nk_line_over_kBTinst, pad2, c2.w, c2.h, 0.0, Math.max(...bt) + 0.03, 0, ymax2, "#fbbf24", 2.2, [5, 4]);
+        plotLine(c2.ctx, bt, S.phase_stiffness_over_kBTinst, pad2, c2.w, c2.h, 0.0, Math.max(...bt) + 0.03, 0, ymax2, "#38bdf8", 2.8);
+        plotLine(c2.ctx, [S.T_BKT_over_Tinst, S.T_BKT_over_Tinst], [0, (2.0 / Math.PI) * S.T_BKT_over_Tinst], pad2, c2.w, c2.h, 0.0, Math.max(...bt) + 0.03, 0, ymax2, "#fb7185", 1.8, [3, 3]);
+      } else if (rMode === "t1t_knight") {
+        document.getElementById("title-nb-right").textContent = `(T₁T)⁻¹ Ratio & Yosida Spin Knight Shift [${S.irrep}${S.is_s_plus_minus ? " s_±" : ""}]`;
+        document.getElementById("desc-nb-right").innerHTML =
+          `Both <code>(T₁T)⁻¹</code> and the spin-singlet Yosida Knight shift <code>K_s(T)/K_s(T_inst)</code> vanish as <code>T → 0</code> (exponentially for full-gap <code>s_±, s_++</code>; algebraically for nodal <code>d_{x²−y²}</code>).`;
+        document.getElementById("leg-nb-right").innerHTML = `
+          <span><i class="sw" style="background:#38bdf8"></i>(T₁T)⁻¹ / (T₁T)⁻¹(T_inst)</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Yosida Spin Knight Shift K_s(T) / K_s(T_inst)</span>
+        `;
+        document.getElementById("meth-nb-right").innerHTML =
+          `<b>Method</b> self-consistent Nambu-BdG <code>(T₁T)⁻¹</code> and singlet Yosida susceptibility. <b>Code</b> <code>superconducting_nambu.superconducting_nmr_observables</code>`;
+        const ymax2 = Math.max(1.15, ...S.inv_T1T_over_T1T_Tc, ...S.yosida_knight_ratio) * 1.12;
+        drawAxes(c2.ctx, c2.w, c2.h, pad2, xmin2, xmax2, 0, ymax2, "Reduced Temperature T / T_inst", "Normalized NMR Ratio");
+        plotLine(c2.ctx, [1.0, 1.0], [0, ymax2], pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#94a3b8", 1.3, [4, 4]);
+        plotLine(c2.ctx, ts, S.yosida_knight_ratio, pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#fbbf24", 2.5, [5, 3]);
+        plotLine(c2.ctx, ts, S.inv_T1T_over_T1T_Tc, pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#38bdf8", 2.7);
+      } else {
+        document.getElementById("title-nb-right").textContent = "Self-Consistent Nambu Order Parameter Δ_max(T) / k_B T_inst";
+        document.getElementById("desc-nb-right").innerHTML =
+          `Self-consistent Nambu-BdG gap opening continuously below <code>T_inst</code> across all three generic Hubbard pairing symmetries.`;
+        document.getElementById("leg-nb-right").innerHTML = `
+          <span><i class="sw" style="background:#fb7185"></i>Nodal B₁g d_{x²−y²}</span>
+          <span><i class="sw" style="background:#2dd4bf"></i>Conventional A₁g s_++</span>
+          <span><i class="sw" style="background:#38bdf8"></i>Bilayer Interlayer A₁g s_±</span>
+        `;
+        document.getElementById("meth-nb-right").innerHTML =
+          `<b>Method</b> self-consistent Nambu-BdG fixed-point gap solver. <b>Code</b> <code>superconducting_nambu.run_nambu_bdg</code>`;
+        const ymax2 = Math.max(...allS.single_dwave.max_gap_over_kBTinst, ...allS.single_spp.max_gap_over_kBTinst, ...allS.bilayer_spm.max_gap_over_kBTinst) * 1.15;
+        drawAxes(c2.ctx, c2.w, c2.h, pad2, xmin2, xmax2, 0, ymax2, "Reduced Temperature T / T_inst", "Order Parameter Δ_max(T) / k_B T_inst");
+        plotLine(c2.ctx, [1.0, 1.0], [0, ymax2], pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#94a3b8", 1.3, [4, 4]);
+        [{ key: "single_spp", col: "#2dd4bf" }, { key: "bilayer_spm", col: "#38bdf8" }, { key: "single_dwave", col: "#fb7185" }].forEach((sp) => {
+          const st = allS[sp.key], isSel = (sp.key === sKey);
+          plotLine(c2.ctx, st.T_over_Tinst, st.max_gap_over_kBTinst, pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, sp.col, isSel ? 3.1 : 1.7, isSel ? [] : [5, 3]);
+        });
+      }
+    }
+
     function renderAll() {
       if (activeTab === 0) renderTab0();
       else if (activeTab === 1) renderTab1();
-      else renderTab2();
+      else if (activeTab === 2) renderTab2();
+      else renderTab3();
     }
 
     window.addEventListener("resize", () => requestAnimationFrame(renderAll));

@@ -424,30 +424,35 @@ public:
         if (std::abs(J_) > 1e-15 || std::abs(Gamma_) > 1e-15 || std::abs(J3_) > 1e-15 || B_field_.norm() > 1e-15) {
             throw std::invalid_argument("Exact free-Majorana energy requires J = Gamma = J3 = B = 0");
         }
-        const std::vector<int> tx = periodic_x_ ? std::vector<int>{1, -1} : std::vector<int>{1};
-        const std::vector<int> ty = periodic_y_ ? std::vector<int>{1, -1} : std::vector<int>{1};
         const double j_pauli = -0.25 * K_;
-        double best_e = std::numeric_limits<double>::infinity();
-        for (int wx : tx) {
-            for (int wy : ty) {
-                for (double base_u : {1.0, -1.0}) {
-                    Eigen::MatrixXcd h_maj = Eigen::MatrixXcd::Zero(P_, P_);
-                    for (const auto& bnd : nn_bonds_) {
-                        const int r1_a = (bnd.a / 2) / l2_;
-                        const int r2_a = (bnd.a / 2) % l2_;
-                        double ue = base_u;
-                        if (periodic_x_ && bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
-                        if (periodic_y_ && bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
-                        const double v = j_pauli * ue;
-                        h_maj(bnd.a, bnd.b) += std::complex<double>(0.0, v);
-                        h_maj(bnd.b, bnd.a) -= std::complex<double>(0.0, v);
+        if (!periodic_x_ || !periodic_y_) {
+            const std::vector<int> tx = periodic_x_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+            const std::vector<int> ty = periodic_y_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+            double best_e = std::numeric_limits<double>::infinity();
+            for (int wx : tx) {
+                for (int wy : ty) {
+                    for (double base_u : {1.0, -1.0}) {
+                        Eigen::MatrixXcd h_maj = Eigen::MatrixXcd::Zero(P_, P_);
+                        for (const auto& bnd : nn_bonds_) {
+                            const int r1_a = (bnd.a / 2) / l2_;
+                            const int r2_a = (bnd.a / 2) % l2_;
+                            double ue = base_u;
+                            if (periodic_x_ && bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
+                            if (periodic_y_ && bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
+                            const double v = j_pauli * ue;
+                            h_maj(bnd.a, bnd.b) += std::complex<double>(0.0, v);
+                            h_maj(bnd.b, bnd.a) -= std::complex<double>(0.0, v);
+                        }
+                        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(h_maj, Eigen::EigenvaluesOnly);
+                        best_e = std::min(best_e, -eig.eigenvalues().tail(P_ / 2).sum());
                     }
-                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(h_maj, Eigen::EigenvaluesOnly);
-                    best_e = std::min(best_e, -eig.eigenvalues().tail(P_ / 2).sum());
                 }
             }
+            return best_e;
         }
-        return best_e;
+        // Exact torus fermion-parity-projected ground-state energy via KitaevMagneticCampsCpp
+        KitaevMagneticCampsCpp km_ref(l1_, l2_, j_pauli, j_pauli, j_pauli, 0.0, 0.0, 0.0, true, true);
+        return km_ref.zero_field_majorana_ground_energy();
     }
 
     JKGammaObservablesCpp exact_lanczos_ed(
@@ -1492,7 +1497,7 @@ private:
 
         obs.plaquette_fluxes = fluxes;
         const int n_p = static_cast<int>(fluxes.size());
-        obs.mean_flux = (n_p > 0) ? fluxes.mean() : 1.0;
+        obs.mean_flux = (n_p > 0) ? fluxes.mean() : std::numeric_limits<double>::quiet_NaN();
         obs.flux_corr = Eigen::MatrixXd::Identity(n_p, n_p);
         for (size_t idx = 0; idx < plaq_pairs_.size(); ++idx) {
             const auto [p1, p2] = plaq_pairs_[idx];
@@ -1510,8 +1515,8 @@ private:
             obs.nn_flux_corr = s_ff * inv_e;
             obs.nn_flux_corr_conn = s_ffc * inv_e;
         } else {
-            obs.nn_flux_corr = 1.0;
-            obs.nn_flux_corr_conn = 0.0;
+            obs.nn_flux_corr = std::numeric_limits<double>::quiet_NaN();
+            obs.nn_flux_corr_conn = std::numeric_limits<double>::quiet_NaN();
         }
     }
 
@@ -1536,7 +1541,8 @@ private:
         int chi_max,
         int n_sweeps,
         int lanczos_iter,
-        uint64_t seed
+        uint64_t seed,
+        const std::vector<SiteTensor>* init_tensors1 = nullptr
     ) const {
         using cd = std::complex<double>;
         std::vector<SiteTensor> tensors0 = tensors0_in;
@@ -1550,23 +1556,27 @@ private:
         tensors0[0][0] /= nrm0;
         tensors0[0][1] /= nrm0;
 
-        // Random initial right-canonical excited MPS tensors1
-        std::mt19937_64 rng(seed);
-        std::normal_distribution<double> nd(0.0, 1.0);
-        const int chi0 = std::min(chi_max, 4);
-        std::vector<int> dims(static_cast<size_t>(P_ + 1), 1);
-        for (int k = 1; k < P_; ++k) {
-            dims[static_cast<size_t>(k)] = std::min(chi0, 1 << std::min({k, P_ - k, 10}));
-        }
+        // Initial right-canonical excited MPS tensors1 (optional Pauli-flipped seed or random)
         std::vector<SiteTensor> tensors1(static_cast<size_t>(P_));
-        for (int q = 0; q < P_; ++q) {
-            const int dl = dims[static_cast<size_t>(q)], dr = dims[static_cast<size_t>(q + 1)];
-            tensors1[static_cast<size_t>(q)][0] = Eigen::MatrixXcd::Zero(dl, dr);
-            tensors1[static_cast<size_t>(q)][1] = Eigen::MatrixXcd::Zero(dl, dr);
-            for (int r = 0; r < dl; ++r) {
-                for (int c = 0; c < dr; ++c) {
-                    tensors1[static_cast<size_t>(q)][0](r, c) = cd(nd(rng), nd(rng));
-                    tensors1[static_cast<size_t>(q)][1](r, c) = cd(nd(rng), nd(rng));
+        if (init_tensors1 != nullptr) {
+            tensors1 = *init_tensors1;
+        } else {
+            std::mt19937_64 rng(seed);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            const int chi0 = std::min(chi_max, 4);
+            std::vector<int> dims(static_cast<size_t>(P_ + 1), 1);
+            for (int k = 1; k < P_; ++k) {
+                dims[static_cast<size_t>(k)] = std::min(chi0, 1 << std::min({k, P_ - k, 10}));
+            }
+            for (int q = 0; q < P_; ++q) {
+                const int dl = dims[static_cast<size_t>(q)], dr = dims[static_cast<size_t>(q + 1)];
+                tensors1[static_cast<size_t>(q)][0] = Eigen::MatrixXcd::Zero(dl, dr);
+                tensors1[static_cast<size_t>(q)][1] = Eigen::MatrixXcd::Zero(dl, dr);
+                for (int r = 0; r < dl; ++r) {
+                    for (int c = 0; c < dr; ++c) {
+                        tensors1[static_cast<size_t>(q)][0](r, c) = cd(nd(rng), nd(rng));
+                        tensors1[static_cast<size_t>(q)][1](r, c) = cd(nd(rng), nd(rng));
+                    }
                 }
             }
         }
@@ -1894,12 +1904,35 @@ private:
         if (compute_gap) {
             BitPackedPauliSumCpp h_eff = h_table_;
             h_eff.conjugate_gates_in_place(inc.clifford_gates, true);
-            auto [e1, ov] = solve_excited_in_fixed_frame_(
+            auto [best_e1, best_ov] = solve_excited_in_fixed_frame_(
                 h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter, seed
             );
-            inc.obs.first_excited_energy = e1;
-            inc.obs.gap = e1 - inc.obs.energy;
-            inc.obs.excited_overlap = ov;
+            // Also probe single-qubit X/Z Pauli-flipped seeds in the Clifford frame (directly entering
+            // orthogonal 1-vison flux sectors & matter excitation sectors where random seeds get trapped!)
+            std::vector<std::pair<double, std::vector<SiteTensor>>> cand_seeds;
+            for (int q = 0; q < P_; ++q) {
+                std::vector<SiteTensor> t_x = inc.tensors;
+                std::swap(t_x[static_cast<size_t>(q)][0], t_x[static_cast<size_t>(q)][1]);
+                const double ex_x = measure_table_mps_(h_eff, {}, t_x).sum();
+                cand_seeds.push_back({ex_x, std::move(t_x)});
+            }
+            std::sort(cand_seeds.begin(), cand_seeds.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            const int n_probe = std::min(static_cast<int>(cand_seeds.size()), (P_ <= 12) ? P_ : 4);
+            for (int pi = 0; pi < n_probe; ++pi) {
+                auto [e1_p, ov_p] = solve_excited_in_fixed_frame_(
+                    h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter,
+                    seed + 1009ULL * static_cast<uint64_t>(pi + 1), &cand_seeds[static_cast<size_t>(pi)].second
+                );
+                if (ov_p < 0.05 && e1_p >= inc.obs.energy - 1e-7 &&
+                    (best_ov >= 0.05 || e1_p < best_e1)) {
+                    best_e1 = e1_p;
+                    best_ov = ov_p;
+                }
+            }
+            inc.obs.first_excited_energy = best_e1;
+            inc.obs.gap = std::max(0.0, best_e1 - inc.obs.energy);
+            inc.obs.excited_overlap = best_ov;
         }
         if (compute_magic) {
             inc.obs.magic_m2 = estimate_magic_m2_mps_(inc.tensors, magic_samples, seed ^ 0x94D049BB133111EBULL);

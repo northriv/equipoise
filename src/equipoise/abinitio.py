@@ -4601,8 +4601,14 @@ class AbInitioMaterialModel:
         )
         meta_extra: Dict[str, Any] = {"energy_unit": "meV", "material_name": self.name}
         g_sub = getattr(g, "_sublattice_g_tensors", None)
-        if g_sub and all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
-            od: Dict[str, Any] = {"g_tensor": g_sub[0].tolist()}
+        if g_sub:
+            od: Dict[str, Any] = {}
+            if all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
+                od["g_tensor"] = g_sub[0].tolist()
+            else:
+                od["site_g_tensors"] = [
+                    g_sub[int(g.sublattice_labels[i])].tolist() for i in range(g.num_sites)
+                ]
             if self.van_vleck_chi_emu_per_mol is not None:
                 od["van_vleck_chi_emu_per_mol"] = self.van_vleck_chi_emu_per_mol.tolist()
             meta_extra["operator_dictionary"] = od
@@ -5890,8 +5896,42 @@ def parse_qe_projwfc_output(
     pdos_by_atom_shell: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
     if pdos_dir is not None:
+        import warnings as _warnings
+
         pdir = pathlib.Path(pdos_dir)
-        tot_files = sorted(pdir.glob("*.pdos_tot"))
+        all_tot_files = sorted(pdir.glob("*.pdos_tot"))
+        all_atm_files = sorted(pdir.glob("*.pdos_atm#*"))
+        all_prefixes = sorted(
+            {
+                fp.name.split(".pdos_", 1)[0]
+                for fp in (*all_tot_files, *all_atm_files)
+                if ".pdos_" in fp.name
+            }
+        )
+        req_prefix: str | None = None
+        if isinstance(projwfc_out_text_or_path, str):
+            raw_arg = projwfc_out_text_or_path.strip()
+            if raw_arg and ("\n" not in raw_arg) and not pathlib.Path(raw_arg).exists():
+                req_prefix = raw_arg
+
+        if req_prefix is not None and req_prefix in all_prefixes:
+            if len(all_prefixes) > 1:
+                _warnings.warn(
+                    f"Multiple PDOS prefixes {all_prefixes} found in {pdir}; using only requested prefix {req_prefix!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            tot_files = [fp for fp in all_tot_files if fp.name == f"{req_prefix}.pdos_tot"]
+            atm_files = [fp for fp in all_atm_files if fp.name.startswith(f"{req_prefix}.pdos_atm#")]
+        elif len(all_prefixes) > 1:
+            raise ValueError(
+                f"Multiple PDOS calculation prefixes {all_prefixes} found in {pdir}; "
+                "specify a matching prefix or place each calculation in its own directory."
+            )
+        else:
+            tot_files = all_tot_files
+            atm_files = all_atm_files
+
         if tot_files:
             tot_path = tot_files[0]
             first_line = tot_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
@@ -5902,16 +5942,17 @@ def parse_qe_projwfc_output(
             arr_tot = np.loadtxt(tot_path, comments="#", ndmin=2)
             if arr_tot.size > 0 and ef is not None:
                 e_tot = arr_tot[:, 0]
-                if ("dosdw" in first_line.lower()) or (arr_tot.shape[1] >= 5):
+                hdr_tokens = set(re.findall(r"[a-z_]+", first_line.lower()))
+                if ("dosdw" in hdr_tokens) and (arr_tot.shape[1] >= 3):
                     dos_tot = arr_tot[:, 1] + arr_tot[:, 2]
                 else:
                     dos_tot = arr_tot[:, 1]
                 total_dos_at_ef, _, _, _, _ = _integrate_pdos_moments(e_tot, dos_tot, ef)
 
-        el_acc: Dict[str, Dict[str, float]] = {}
+        el_acc: Dict[str, Dict[str, Any]] = {}
         at_acc: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
-        for fpath in sorted(pdir.glob("*.pdos_atm#*")):
+        for fpath in atm_files:
             m_fn = re.search(
                 r"pdos_atm#(\d+)\(([A-Za-z0-9_]+)\)_wfc#(\d+)\(([A-Za-z0-9_.+-]+)\)",
                 fpath.name,
@@ -5930,17 +5971,25 @@ def parse_qe_projwfc_output(
             if arr.size == 0:
                 continue
             e_grid = arr[:, 0]
-            is_spin_pol = ("ldosdw" in hdr.lower()) or ("dosdw" in hdr.lower())
+            atm_tokens = set(re.findall(r"[a-z_]+", hdr.lower()))
+            is_spin_pol = ("ldosdw" in atm_tokens) or ("dosdw" in atm_tokens)
             ldos = (arr[:, 1] + arr[:, 2]) if (is_spin_pol and arr.shape[1] >= 3) else arr[:, 1]
 
             if ef is not None:
                 ldos_ef, occ_w, occ_c, full_w, full_c = _integrate_pdos_moments(e_grid, ldos, ef)
             else:
-                ldos_ef, occ_w, occ_c, full_w, full_c = 0.0, 0.0, None, 0.0, None
+                order_e = np.argsort(e_grid)
+                eg = np.asarray(e_grid, dtype=np.float64)[order_e]
+                yg = np.asarray(ldos, dtype=np.float64)[order_e]
+                full_w = float(np.trapezoid(yg, eg)) if eg.size >= 2 else 0.0
+                full_c = None
+                ldos_ef = None
+                occ_w = None
+                occ_c = None
 
             frac_ef = (
                 float(ldos_ef / total_dos_at_ef)
-                if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                if (ldos_ef is not None and total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
                 else None
             )
             pdos_channels.append(
@@ -5952,9 +6001,9 @@ def parse_qe_projwfc_output(
                     "shell": shell,
                     "shell_tag": shell_tag,
                     "spin_polarized": bool(is_spin_pol),
-                    "ldos_at_ef": float(ldos_ef),
+                    "ldos_at_ef": (float(ldos_ef) if ldos_ef is not None else None),
                     "fraction_at_ef": frac_ef,
-                    "occupied_weight": float(occ_w),
+                    "occupied_weight": (float(occ_w) if occ_w is not None else None),
                     "occupied_centroid_rel_ef_eV": occ_c,
                     "full_weight": float(full_w),
                     "full_centroid_rel_ef_eV": full_c,
@@ -5962,11 +6011,16 @@ def parse_qe_projwfc_output(
             )
 
             el_key = f"{el}_{shell}"
-            ea = el_acc.setdefault(el_key, {"ldos_ef": 0.0, "occ_w": 0.0, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0})
-            ea["ldos_ef"] += float(ldos_ef)
-            ea["occ_w"] += float(occ_w)
-            if occ_c is not None:
-                ea["occ_m"] += float(occ_w * occ_c)
+            ea = el_acc.setdefault(
+                el_key,
+                {"ldos_ef": 0.0 if ef is not None else None, "occ_w": 0.0 if ef is not None else None, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0},
+            )
+            if ldos_ef is not None and ea["ldos_ef"] is not None:
+                ea["ldos_ef"] += float(ldos_ef)
+            if occ_w is not None and ea["occ_w"] is not None:
+                ea["occ_w"] += float(occ_w)
+                if occ_c is not None:
+                    ea["occ_m"] += float(occ_w * occ_c)
             ea["full_w"] += float(full_w)
             if full_c is not None:
                 ea["full_m"] += float(full_w * full_c)
@@ -5974,43 +6028,61 @@ def parse_qe_projwfc_output(
             at_key = (at_id, shell)
             aa = at_acc.setdefault(
                 at_key,
-                {"element": el, "ldos_ef": 0.0, "occ_w": 0.0, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0},
+                {"element": el, "ldos_ef": 0.0 if ef is not None else None, "occ_w": 0.0 if ef is not None else None, "occ_m": 0.0, "full_w": 0.0, "full_m": 0.0},
             )
-            aa["ldos_ef"] += float(ldos_ef)
-            aa["occ_w"] += float(occ_w)
-            if occ_c is not None:
-                aa["occ_m"] += float(occ_w * occ_c)
+            if ldos_ef is not None and aa["ldos_ef"] is not None:
+                aa["ldos_ef"] += float(ldos_ef)
+            if occ_w is not None and aa["occ_w"] is not None:
+                aa["occ_w"] += float(occ_w)
+                if occ_c is not None:
+                    aa["occ_m"] += float(occ_w * occ_c)
             aa["full_w"] += float(full_w)
             if full_c is not None:
                 aa["full_m"] += float(full_w * full_c)
 
         for el_key, ea in sorted(el_acc.items()):
             pdos_by_element_shell[el_key] = {
-                "ldos_at_ef": float(ea["ldos_ef"]),
+                "ldos_at_ef": (float(ea["ldos_ef"]) if ea["ldos_ef"] is not None else None),
                 "fraction_at_ef": (
                     float(ea["ldos_ef"] / total_dos_at_ef)
-                    if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                    if (ea["ldos_ef"] is not None and total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
                     else None
                 ),
-                "occupied_weight": float(ea["occ_w"]),
-                "occupied_centroid_rel_ef_eV": (float(ea["occ_m"] / ea["occ_w"]) if ea["occ_w"] > 1.0e-8 else None),
+                "occupied_weight": (float(ea["occ_w"]) if ea["occ_w"] is not None else None),
+                "occupied_centroid_rel_ef_eV": (
+                    float(ea["occ_m"] / ea["occ_w"])
+                    if (ea["occ_w"] is not None and ea["occ_w"] > 1.0e-8)
+                    else None
+                ),
                 "full_weight": float(ea["full_w"]),
-                "full_centroid_rel_ef_eV": (float(ea["full_m"] / ea["full_w"]) if ea["full_w"] > 1.0e-8 else None),
+                "full_centroid_rel_ef_eV": (
+                    float(ea["full_m"] / ea["full_w"])
+                    if (ef is not None and ea["full_w"] > 1.0e-8)
+                    else None
+                ),
             }
 
         for at_key, aa in sorted(at_acc.items()):
             pdos_by_atom_shell[at_key] = {
                 "element": aa["element"],
-                "ldos_at_ef": float(aa["ldos_ef"]),
+                "ldos_at_ef": (float(aa["ldos_ef"]) if aa["ldos_ef"] is not None else None),
                 "fraction_at_ef": (
                     float(aa["ldos_ef"] / total_dos_at_ef)
-                    if (total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
+                    if (aa["ldos_ef"] is not None and total_dos_at_ef is not None and total_dos_at_ef > 1.0e-12)
                     else None
                 ),
-                "occupied_weight": float(aa["occ_w"]),
-                "occupied_centroid_rel_ef_eV": (float(aa["occ_m"] / aa["occ_w"]) if aa["occ_w"] > 1.0e-8 else None),
+                "occupied_weight": (float(aa["occ_w"]) if aa["occ_w"] is not None else None),
+                "occupied_centroid_rel_ef_eV": (
+                    float(aa["occ_m"] / aa["occ_w"])
+                    if (aa["occ_w"] is not None and aa["occ_w"] > 1.0e-8)
+                    else None
+                ),
                 "full_weight": float(aa["full_w"]),
-                "full_centroid_rel_ef_eV": (float(aa["full_m"] / aa["full_w"]) if aa["full_w"] > 1.0e-8 else None),
+                "full_centroid_rel_ef_eV": (
+                    float(aa["full_m"] / aa["full_w"])
+                    if (ef is not None and aa["full_w"] > 1.0e-8)
+                    else None
+                ),
             }
 
     return {
@@ -7686,13 +7758,107 @@ def parse_qe_atomic_proj_wannier(
             kmin = int(np.argmin(np.linalg.norm(cand_f @ cell, axis=1)))
             f_orb[m] = cand_f[kmin]
 
+    kp_nodes = eig_parent.findall("K-POINT")
+    if len(kp_nodes) == nspin_xml * nk:
+        kp_nodes = kp_nodes[(spin_channel - 1) * nk : spin_channel * nk]
+    if not kp_nodes:
+        kp_parent = root.find("K-POINTS")
+        if kp_parent is not None:
+            kp_nodes = kp_parent.findall("K-POINT")
+            if len(kp_nodes) == nspin_xml * nk:
+                kp_nodes = kp_nodes[(spin_channel - 1) * nk : spin_channel * nk]
+
     if kpoints_crystal is not None:
         k_cryst = np.asarray(kpoints_crystal, dtype=np.float64).reshape(nk, 3)
+    elif len(kp_nodes) == nk:
+        k_xml = np.zeros((nk, 3), dtype=np.float64)
+        for ik, kn in enumerate(kp_nodes):
+            vals_k = [float(x) for x in (kn.text or "").split()]
+            if len(vals_k) < 3:
+                raise ValueError(f"Malformed <K-POINT> entry at index {ik} in atomic_proj.xml.")
+            k_xml[ik, :] = vals_k[:3]
+        kg = k_xml.reshape(nkx, nky, nkz, 3)
+        k0 = kg[0, 0, 0]
+        # Infer active reciprocal basis vectors directly from uniform grid spacing (invariant to 2pi/alat vs crystal)
+        active_axes: List[int] = []
+        b_rows: List[np.ndarray] = []
+        n_dims = (nkx, nky, nkz)
+        for ax, n_ax in enumerate(n_dims):
+            if n_ax > 1:
+                if ax == 0:
+                    step_v = kg[1, 0, 0] - k0
+                elif ax == 1:
+                    step_v = kg[0, 1, 0] - k0
+                else:
+                    step_v = kg[0, 0, 1] - k0
+                b_ax = float(n_ax) * step_v
+                if float(np.linalg.norm(b_ax)) <= 1.0e-12:
+                    raise ValueError(f"Degenerate <K-POINT> grid along axis {ax} in atomic_proj.xml.")
+                active_axes.append(ax)
+                b_rows.append(b_ax)
+        # Validate uniform tensor-product grid consistency
+        ix_g, iy_g, iz_g = np.meshgrid(
+            np.arange(nkx, dtype=np.float64) / float(nkx),
+            np.arange(nky, dtype=np.float64) / float(nky),
+            np.arange(nkz, dtype=np.float64) / float(nkz),
+            indexing="ij",
+        )
+        pred = np.broadcast_to(k0[None, None, None, :], (nkx, nky, nkz, 3)).copy()
+        for ax, b_ax in zip(active_axes, b_rows):
+            frac_ax = (ix_g, iy_g, iz_g)[ax]
+            pred = pred + frac_ax[:, :, :, None] * b_ax[None, None, None, :]
+        max_k_dev = float(np.max(np.abs(kg - pred)))
+        scale_k = max(1.0, float(np.max(np.abs(kg))))
+        if max_k_dev > 1.0e-4 * scale_k:
+            raise ValueError(
+                f"<K-POINT> entries in atomic_proj.xml do not form a uniform ({nkx},{nky},{nkz}) grid "
+                f"(max deviation {max_k_dev:.3e})."
+            )
+        k0_frac = np.zeros(3, dtype=np.float64)
+        if structure is not None:
+            cell_k = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+            b_struct = np.linalg.inv(cell_k).T * float(np.linalg.norm(cell_k[0]))
+            k0_from_struct = k0 @ np.linalg.inv(b_struct)
+            # Check whether XML k-points match 2pi/alat convention via active_axes
+            if active_axes:
+                b_act_mat = np.vstack(b_rows)  # (n_act, 3)
+                k0_proj, _, _, _ = np.linalg.lstsq(b_act_mat.T, k0, rcond=None)
+                res_k0 = k0 - (k0_proj @ b_act_mat)
+                for idx_a, ax in enumerate(active_axes):
+                    k0_frac[ax] = float(k0_proj[idx_a])
+                if float(np.linalg.norm(res_k0)) > 1.0e-6 * scale_k:
+                    for ax in range(3):
+                        if ax not in active_axes:
+                            k0_frac[ax] = float(k0_from_struct[ax])
+            else:
+                k0_frac = k0_from_struct
+        else:
+            if active_axes:
+                b_act_mat = np.vstack(b_rows)
+                k0_proj, _, _, _ = np.linalg.lstsq(b_act_mat.T, k0, rcond=None)
+                res_k0 = k0 - (k0_proj @ b_act_mat)
+                if float(np.linalg.norm(res_k0)) > 1.0e-6 * scale_k:
+                    raise ValueError(
+                        "<K-POINT> origin has nonzero shift along a 1-point axis; pass `structure` or `kpoints_crystal`."
+                    )
+                for idx_a, ax in enumerate(active_axes):
+                    k0_frac[ax] = float(k0_proj[idx_a])
+            elif float(np.linalg.norm(k0)) > 1.0e-6:
+                raise ValueError(
+                    "<K-POINT> is shifted away from Gamma on a 1x1x1 grid without `structure` or `kpoints_crystal`."
+                )
+        k_cryst = np.stack(
+            [ix_g + k0_frac[0], iy_g + k0_frac[1], iz_g + k0_frac[2]],
+            axis=-1,
+        ).reshape(nk, 3)
     else:
         k_cryst = np.array(
             [(ix / nkx, iy / nky, iz / nkz) for ix in range(nkx) for iy in range(nky) for iz in range(nkz)],
             dtype=np.float64,
         )
+
+    k_cryst_grid = k_cryst.reshape(nkx, nky, nkz, 3)
+    k0_shift = k_cryst_grid[0, 0, 0].copy()
 
     if sublattice_gauge not in ("none", "auto", "strip_plus", "strip_minus"):
         raise ValueError(f"Unknown sublattice_gauge: {sublattice_gauge!r}.")
@@ -7715,6 +7881,18 @@ def parse_qe_atomic_proj_wannier(
 
     def _max_imag_hr_eV(hk_c: np.ndarray) -> float:
         hr_c = np.fft.fftn(hk_c.reshape(nkx, nky, nkz, n_orb, n_orb), axes=(0, 1, 2)) / float(nk)
+        if float(np.max(np.abs(k0_shift))) > 1.0e-12:
+            rx_i = np.fft.fftfreq(nkx, d=1.0 / nkx)
+            ry_i = np.fft.fftfreq(nky, d=1.0 / nky)
+            rz_i = np.fft.fftfreq(nkz, d=1.0 / nkz)
+            ph_s = np.exp(
+                -2.0j * math.pi * (
+                    k0_shift[0] * rx_i[:, None, None]
+                    + k0_shift[1] * ry_i[None, :, None]
+                    + k0_shift[2] * rz_i[None, None, :]
+                )
+            )
+            hr_c = hr_c * ph_s[:, :, :, None, None]
         return float(np.max(np.abs(hr_c.imag)))
 
     gauge_sign = {"none": 0.0, "strip_plus": 1.0, "strip_minus": -1.0}
@@ -7736,62 +7914,128 @@ def parse_qe_atomic_proj_wannier(
     hk_grid = hk_gauged.reshape(nkx, nky, nkz, n_orb, n_orb)
     kz0_slice = bool(project_2d_kz_average) and project_2d_method == "kz0_slice"
     if kz0_slice:
-        if float(np.max(np.abs(k_cryst.reshape(nkx, nky, nkz, 3)[:, :, 0, 2]))) > 1.0e-9:
+        if float(np.max(np.abs(k_cryst_grid[:, :, 0, 2]))) > 1.0e-9:
             raise ValueError("project_2d_method='kz0_slice' needs a k grid whose first kz is 0.")
+        if structure is not None:
+            cell_chk = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+            n0 = float(np.linalg.norm(cell_chk[0]))
+            n1 = float(np.linalg.norm(cell_chk[1]))
+            n2 = float(np.linalg.norm(cell_chk[2]))
+            if (
+                abs(float(np.dot(cell_chk[2], cell_chk[0]))) > 1.0e-6 * n2 * n0
+                or abs(float(np.dot(cell_chk[2], cell_chk[1]))) > 1.0e-6 * n2 * n1
+            ):
+                import warnings
+
+                warnings.warn(
+                    "project_2d_method='kz0_slice' on a cell whose c-axis vector a3 is not orthogonal to a1 and a2 "
+                    "projects onto crystal k3=0 rather than Cartesian kz=0; "
+                    "use project_2d_method='kz_average' for physical kz averaging.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         # sum_Rz H(Rx, Ry, Rz) = Fourier transform of H(kx, ky, kz = 0)
         hr_2d = np.fft.fftn(hk_grid[:, :, 0], axes=(0, 1)) / float(nkx * nky)
         hr_grid = hr_2d[:, :, None] * unit_scale
     else:
         hr_grid = (np.fft.fftn(hk_grid, axes=(0, 1, 2)) / float(nk)) * unit_scale
 
-    def _signed_axis(n_ax: int) -> List[Tuple[int, int, int]]:
-        """Returns list of (signed_R, fft_idx, deg_factor) with symmetric Nyquist splitting for even grids."""
-        out_ax: List[Tuple[int, int, int]] = []
-        if n_ax % 2 == 0:
-            half = n_ax // 2
-            for r_v in range(-half, half + 1):
-                deg = 2 if abs(r_v) == half else 1
-                out_ax.append((r_v, r_v % n_ax, deg))
-        else:
-            half = (n_ax - 1) // 2
-            for r_v in range(-half, half + 1):
-                out_ax.append((r_v, r_v % n_ax, 1))
-        return out_ax
+    # Pair-aware minimum-distance Wigner-Seitz replica selection with equal tie-splitting (ndegen = 1)
+    cell_ws = (
+        np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+        if structure is not None
+        else np.eye(3, dtype=np.float64)
+    )
+    tau_ws = (
+        f_orb.copy()
+        if (f_orb is not None and sgn_chosen == 0.0)
+        else np.zeros((n_orb, 3), dtype=np.float64)
+    )
+    sx_rng = range(-2, 3)
+    sy_rng = range(-2, 3)
+    sz_rng = (0,) if project_2d_kz_average else range(-2, 3)
+    iz_rng = (0,) if project_2d_kz_average else range(nkz)
+    shift_arr = np.array(
+        [[sx * nkx, sy * nky, sz * nkz] for sx in sx_rng for sy in sy_rng for sz in sz_rng],
+        dtype=np.int64,
+    )
+    has_k0_shift = float(np.max(np.abs(k0_shift))) > 1.0e-12
 
-    ax_x = _signed_axis(nkx)
-    ax_y = _signed_axis(nky)
-    ax_z = [(0, 0, 1)] if project_2d_kz_average else _signed_axis(nkz)
+    raw_blocks: Dict[Tuple[int, int, int], np.ndarray] = {}
+    for ix in range(nkx):
+        for iy in range(nky):
+            for iz in iz_rng:
+                blk_fft = hr_grid[ix, iy, iz]
+                if float(np.max(np.abs(blk_fft))) <= 1.0e-15 and (ix, iy, iz) != (0, 0, 0):
+                    continue
+                r0_vec = np.array([ix, iy, 0 if project_2d_kz_average else iz], dtype=np.int64)
+                r_cands = r0_vec[None, :] + shift_arr  # (n_cand, 3)
+                for m in range(n_orb):
+                    for n in range(n_orb):
+                        val_mn = complex(blk_fft[m, n])
+                        if abs(val_mn) <= 1.0e-15 and not (ix == 0 and iy == 0 and iz == 0 and m == n):
+                            continue
+                        df_nm = tau_ws[n] - tau_ws[m]
+                        disp_cart = (r_cands.astype(np.float64) + df_nm[None, :]) @ cell_ws
+                        dists = np.linalg.norm(disp_cart, axis=1)
+                        d_min = float(np.min(dists))
+                        ties = np.where(np.abs(dists - d_min) <= 1.0e-7 * max(1.0, d_min))[0]
+                        inv_t = 1.0 / float(len(ties))
+                        for t_i in ties:
+                            rv = (int(r_cands[t_i, 0]), int(r_cands[t_i, 1]), int(r_cands[t_i, 2]))
+                            ph_shift = (
+                                complex(
+                                    np.exp(
+                                        -2.0j * math.pi * (
+                                            k0_shift[0] * rv[0]
+                                            + k0_shift[1] * rv[1]
+                                            + k0_shift[2] * rv[2]
+                                        )
+                                    )
+                                )
+                                if has_k0_shift
+                                else 1.0
+                            )
+                            mat_r = raw_blocks.get(rv)
+                            if mat_r is None:
+                                mat_r = np.zeros((n_orb, n_orb), dtype=np.complex128)
+                                raw_blocks[rv] = mat_r
+                            mat_r[m, n] += (val_mn * ph_shift) * inv_t
 
-    raw_blocks: Dict[Tuple[int, int, int], Tuple[np.ndarray, int]] = {}
-    for rx, ix, dx in ax_x:
-        for ry, iy, dy in ax_y:
-            for rz, iz, dz in ax_z:
-                raw_blocks[(rx, ry, rz)] = (hr_grid[ix, iy, iz].copy(), dx * dy * dz)
+    if (0, 0, 0) not in raw_blocks:
+        raw_blocks[(0, 0, 0)] = np.zeros((n_orb, n_orb), dtype=np.complex128)
 
     # Enforce exact Hermiticity H(-R) = H(R)^dagger and filter negligible hoppings
     cut_scaled = float(hopping_cutoff) * unit_scale
     blocks: Dict[Tuple[int, int, int], Tuple[np.ndarray, int]] = {}
     visited: set[Tuple[int, int, int]] = set()
-    for rv, (mat, deg) in raw_blocks.items():
+    all_raw_r = set(raw_blocks.keys()) | {(-r[0], -r[1], -r[2]) for r in raw_blocks.keys()}
+    for rv in sorted(all_raw_r):
         if rv in visited:
             continue
         neg = (-rv[0], -rv[1], -rv[2])
+        mat = raw_blocks.get(rv, np.zeros((n_orb, n_orb), dtype=np.complex128))
         if neg == rv:
             h_sym = 0.5 * (mat + mat.conj().T)
             if rv == (0, 0, 0) or float(np.max(np.abs(h_sym))) > cut_scaled:
-                blocks[rv] = (h_sym, deg)
+                blocks[rv] = (h_sym, 1)
             visited.add(rv)
         else:
-            mat_neg, deg_neg = raw_blocks[neg]
+            mat_neg = raw_blocks.get(neg, np.zeros((n_orb, n_orb), dtype=np.complex128))
             h_avg = 0.5 * (mat + mat_neg.conj().T)
             if float(np.max(np.abs(h_avg))) > cut_scaled:
-                blocks[rv] = (h_avg, deg)
-                blocks[neg] = (h_avg.conj().T, deg_neg)
+                blocks[rv] = (h_avg, 1)
+                blocks[neg] = (h_avg.conj().T, 1)
             visited.add(rv)
             visited.add(neg)
 
     r_list = sorted(blocks.keys())
-    site_idx_list = [int(s) for s in orbital_site_indices] if orbital_site_indices is not None else list(range(n_orb))
+    if orbital_site_indices is not None:
+        site_idx_list = [int(s) for s in orbital_site_indices]
+    elif atom_indices_1based is not None:
+        site_idx_list = [int(a) - 1 for a in atom_indices_1based]
+    else:
+        site_idx_list = list(range(n_orb))
     orb_lbl_list = [str(l) for l in orbital_labels] if orbital_labels is not None else [f"wfc_{sid}" for sid in st_ids]
     wtb = WannierTightBinding(
         num_wann=n_orb,
@@ -8223,6 +8467,24 @@ def unfold_supercell_wannier_spatial_average(
     # Accumulate per-copy unfolded values H^{(c)}_{ab}(R_prim)
     per_copy: Dict[Tuple[int, int, int], np.ndarray] = {}
     n_r_sc = sc_wtb.r_vectors.shape[0]
+    if n_r_sc == 1 and n_cells > 1:
+        import warnings as _warnings
+
+        _warnings.warn(
+            "Unfolding Gamma-only supercell WannierTightBinding (n_R == 1) uses minimum-image supercell wrapping.",
+            UserWarning,
+            stacklevel=2,
+        )
+    sc_shifts = np.array(
+        [
+            [sx * dims[0], sy * dims[1], sz * dims[2]]
+            for sx in ((-1, 0, 1) if dims[0] > 1 else (0,))
+            for sy in ((-1, 0, 1) if dims[1] > 1 else (0,))
+            for sz in ((-1, 0, 1) if dims[2] > 1 else (0,))
+        ],
+        dtype=np.int64,
+    )
+    use_min_image = bool(n_r_sc == 1 and n_cells > 1)
     for ir in range(n_r_sc):
         r_sc = sc_wtb.r_vectors[ir]
         r_sc_scaled = r_sc * dims_int
@@ -8232,22 +8494,43 @@ def unfold_supercell_wannier_spatial_average(
             a_p = orb_map[m_sc]
             c_idx = sc_orb_copy_idx[m_sc]
             ru = sc_orb_r_offset[m_sc]
+            ps_u = sc_site_to_prim_site[int(sc_wtb.orbital_site_indices[m_sc])]
             for n_sc in range(sc_wtb.num_wann):
                 val = complex(h_blk[m_sc, n_sc])
                 if abs(val) <= 1.0e-15:
                     continue
                 b_p = orb_map[n_sc]
                 rv = sc_orb_r_offset[n_sc]
-                r_prim = (
-                    int(r_sc_scaled[0] + rv[0] - ru[0]),
-                    int(r_sc_scaled[1] + rv[1] - ru[1]),
-                    int(r_sc_scaled[2] + rv[2] - ru[2]),
+                r_raw = np.array(
+                    [
+                        int(r_sc_scaled[0] + rv[0] - ru[0]),
+                        int(r_sc_scaled[1] + rv[1] - ru[1]),
+                        int(r_sc_scaled[2] + rv[2] - ru[2]),
+                    ],
+                    dtype=np.int64,
                 )
-                buf = per_copy.get(r_prim)
-                if buf is None:
-                    buf = np.zeros((n_cells, n_prim_wann, n_prim_wann), dtype=np.complex128)
-                    per_copy[r_prim] = buf
-                buf[c_idx, a_p, b_p] += val
+                if use_min_image:
+                    ps_v = sc_site_to_prim_site[int(sc_wtb.orbital_site_indices[n_sc])]
+                    r_cands = r_raw[None, :] + sc_shifts
+                    df_vu = prim_fracs[ps_v] - prim_fracs[ps_u]
+                    dists = np.linalg.norm((r_cands.astype(np.float64) + df_vu[None, :]) @ lat_prim, axis=1)
+                    d_min = float(np.min(dists))
+                    ties = np.where(np.abs(dists - d_min) <= 1.0e-7 * max(1.0, d_min))[0]
+                    v_split = val / float(len(ties))
+                    for ti in ties:
+                        r_prim = (int(r_cands[ti, 0]), int(r_cands[ti, 1]), int(r_cands[ti, 2]))
+                        buf = per_copy.get(r_prim)
+                        if buf is None:
+                            buf = np.zeros((n_cells, n_prim_wann, n_prim_wann), dtype=np.complex128)
+                            per_copy[r_prim] = buf
+                        buf[c_idx, a_p, b_p] += v_split
+                else:
+                    r_prim = (int(r_raw[0]), int(r_raw[1]), int(r_raw[2]))
+                    buf = per_copy.get(r_prim)
+                    if buf is None:
+                        buf = np.zeros((n_cells, n_prim_wann, n_prim_wann), dtype=np.complex128)
+                        per_copy[r_prim] = buf
+                    buf[c_idx, a_p, b_p] += val
 
     # Spatial average and spatial std across all n_cells copies
     mean_blocks: Dict[Tuple[int, int, int], np.ndarray] = {}

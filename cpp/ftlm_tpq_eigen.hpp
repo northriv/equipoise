@@ -3132,6 +3132,17 @@ inline FermionTpqOutputCpp run_tpq_fermion_sector_impl(
     const int n_t = static_cast<int>(temps_K.size());
     const int n_orb = fop.n_orb();
     const int64_t dim = fop.dim();
+    for (const auto& sp_b : spin_probes) {
+        if (sp_b.first < 0 || sp_b.first >= n_orb || sp_b.second < 0 || sp_b.second >= n_orb) {
+            throw std::out_of_range("spin_probes site index out of range [0, n_orbitals).");
+        }
+    }
+    for (const auto& pp_q : pair_probes) {
+        if (pp_q.a < 0 || pp_q.a >= n_orb || pp_q.b < 0 || pp_q.b >= n_orb ||
+            pp_q.c < 0 || pp_q.c >= n_orb || pp_q.d < 0 || pp_q.d >= n_orb) {
+            throw std::out_of_range("pair_probes site index out of range [0, n_orbitals).");
+        }
+    }
     const int n_sp = static_cast<int>(spin_probes.size());
     const int n_pp = static_cast<int>(pair_probes.size());
     const int n_g_elems = n_orb * n_orb;  // Re & Im of G_up and G_dn for exact ensemble Wick subtraction!

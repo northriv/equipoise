@@ -955,26 +955,128 @@ public:
     }
 
     double zero_field_majorana_ground_energy() const {
-        std::vector<int> tx = periodic_x_ ? std::vector<int>{1, -1} : std::vector<int>{1};
-        std::vector<int> ty = periodic_y_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+        if (!periodic_x_ || !periodic_y_) {
+            // Open / cylinder boundary: no global fermion-parity obstruction across homology cycles
+            std::vector<int> tx = periodic_x_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+            std::vector<int> ty = periodic_y_ ? std::vector<int>{1, -1} : std::vector<int>{1};
+            double best_e = std::numeric_limits<double>::infinity();
+            for (int wx : tx) {
+                for (int wy : ty) {
+                    for (double base_u : {1.0, -1.0}) {
+                        Eigen::MatrixXcd h_maj = Eigen::MatrixXcd::Zero(P_, P_);
+                        for (const auto& bnd : bonds_) {
+                            int r1_a = (bnd.a / 2) / l2_;
+                            int r2_a = (bnd.a / 2) % l2_;
+                            double ue = base_u;
+                            if (periodic_x_ && bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
+                            if (periodic_y_ && bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
+                            double v = bnd.j_val * ue;
+                            h_maj(bnd.a, bnd.b) += std::complex<double>(0.0, v);
+                            h_maj(bnd.b, bnd.a) -= std::complex<double>(0.0, v);
+                        }
+                        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(h_maj, Eigen::EigenvaluesOnly);
+                        double e0 = -eig.eigenvalues().tail(P_ / 2).sum();
+                        best_e = std::min(best_e, e0);
+                    }
+                }
+            }
+            return best_e;
+        }
+
+        // Exact torus fermion-parity-projected ground-state energy (matching KitaevHoneycombModel.physical_ground_state_energy)
+        const int n_cell = P_ / 2;
+        auto pauli_to_tag = [](int p) -> int { return (p == 1) ? 0 : ((p == 3) ? 1 : 2); };
+        std::vector<int> perm;
+        perm.reserve(static_cast<size_t>(4 * P_));
+        for (const auto& bnd : bonds_) {
+            const int tg = pauli_to_tag(bnd.pauli);
+            perm.push_back(4 * bnd.a + tg);
+            perm.push_back(4 * bnd.b + tg);
+        }
+        for (int r = 0; r < n_cell; ++r) perm.push_back(4 * (2 * r) + 3);
+        for (int r = 0; r < n_cell; ++r) perm.push_back(4 * (2 * r + 1) + 3);
+        int64_t inv = 0;
+        for (size_t i = 0; i < perm.size(); ++i) {
+            for (size_t j = i + 1; j < perm.size(); ++j) {
+                if (perm[i] > perm[j]) ++inv;
+            }
+        }
+        const int64_t pair_interleave = static_cast<int64_t>(n_cell) * (n_cell - 1) / 2;
+        const double s0 = (((inv + n_cell + pair_interleave) & 1LL) != 0LL) ? -1.0 : 1.0;
+
+        auto eval_sector = [&](const std::vector<double>& u_vec) -> double {
+            Eigen::MatrixXd m_blk = Eigen::MatrixXd::Zero(n_cell, n_cell);
+            double prod_u = 1.0;
+            for (size_t bi = 0; bi < bonds_.size(); ++bi) {
+                const auto& bnd = bonds_[bi];
+                const double ue = u_vec[bi];
+                prod_u *= ue;
+                m_blk(bnd.a / 2, bnd.b / 2) += bnd.j_val * ue;
+            }
+            Eigen::JacobiSVD<Eigen::MatrixXd> svd(m_blk);
+            const Eigen::VectorXd& sv = svd.singularValues();
+            const double e_bcs = -sv.sum();
+            const double min_sv = sv.minCoeff();
+            const double det_val = m_blk.determinant();
+            const double scale = std::max(1.0, m_blk.cwiseAbs().maxCoeff());
+            double sign_pf = 0.0;
+            if (std::isfinite(det_val) && std::abs(det_val) > 1e-13 * std::pow(scale, n_cell)) {
+                sign_pf = (det_val > 0.0) ? 1.0 : -1.0;
+            }
+            const double s_par = (sign_pf == 0.0) ? 0.0 : (s0 * prod_u * sign_pf);
+            return (s_par >= 0.0) ? e_bcs : (e_bcs + 2.0 * min_sv);
+        };
+
         double best_e = std::numeric_limits<double>::infinity();
-        for (int wx : tx) {
-            for (int wy : ty) {
-                for (double base_u : {1.0, -1.0}) {
-                    Eigen::MatrixXcd h_maj = Eigen::MatrixXcd::Zero(P_, P_);
-                    for (const auto& bnd : bonds_) {
+        if (n_cell <= 12) {
+            // Spanning tree BFS to identify the (n_cell + 1) independent co-tree bonds
+            std::vector<std::vector<std::pair<int, int>>> adj(static_cast<size_t>(P_));
+            for (int bi = 0; bi < static_cast<int>(bonds_.size()); ++bi) {
+                adj[static_cast<size_t>(bonds_[static_cast<size_t>(bi)].a)].push_back({bonds_[static_cast<size_t>(bi)].b, bi});
+                adj[static_cast<size_t>(bonds_[static_cast<size_t>(bi)].b)].push_back({bonds_[static_cast<size_t>(bi)].a, bi});
+            }
+            std::vector<bool> vis(static_cast<size_t>(P_), false);
+            std::vector<bool> in_tree(bonds_.size(), false);
+            std::vector<int> q;
+            q.push_back(0);
+            vis[0] = true;
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                int u = q[qi];
+                for (const auto& [v, bi] : adj[static_cast<size_t>(u)]) {
+                    if (!vis[static_cast<size_t>(v)]) {
+                        vis[static_cast<size_t>(v)] = true;
+                        in_tree[static_cast<size_t>(bi)] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            std::vector<int> cotree;
+            for (int bi = 0; bi < static_cast<int>(bonds_.size()); ++bi) {
+                if (!in_tree[static_cast<size_t>(bi)]) cotree.push_back(bi);
+            }
+            const uint64_t n_masks = uint64_t{1} << cotree.size();
+            std::vector<double> u_vec(bonds_.size(), 1.0);
+            for (uint64_t mask = 0; mask < n_masks; ++mask) {
+                std::fill(u_vec.begin(), u_vec.end(), 1.0);
+                for (size_t k = 0; k < cotree.size(); ++k) {
+                    if ((mask >> k) & 1ULL) u_vec[static_cast<size_t>(cotree[k])] = -1.0;
+                }
+                best_e = std::min(best_e, eval_sector(u_vec));
+            }
+        } else {
+            std::vector<double> u_vec(bonds_.size(), 1.0);
+            for (int wx : {1, -1}) {
+                for (int wy : {1, -1}) {
+                    for (size_t bi = 0; bi < bonds_.size(); ++bi) {
+                        const auto& bnd = bonds_[bi];
                         int r1_a = (bnd.a / 2) / l2_;
                         int r2_a = (bnd.a / 2) % l2_;
-                        double ue = base_u;
-                        if (periodic_x_ && bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
-                        if (periodic_y_ && bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
-                        double v = bnd.j_val * ue;
-                        h_maj(bnd.a, bnd.b) += std::complex<double>(0.0, v);
-                        h_maj(bnd.b, bnd.a) -= std::complex<double>(0.0, v);
+                        double ue = 1.0;
+                        if (bnd.pauli == 1 && r1_a == l1_ - 1) ue *= static_cast<double>(wx);
+                        if (bnd.pauli == 3 && r2_a == l2_ - 1) ue *= static_cast<double>(wy);
+                        u_vec[bi] = ue;
                     }
-                    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(h_maj, Eigen::EigenvaluesOnly);
-                    double e0 = -eig.eigenvalues().tail(P_ / 2).sum();
-                    best_e = std::min(best_e, e0);
+                    best_e = std::min(best_e, eval_sector(u_vec));
                 }
             }
         }
@@ -1950,14 +2052,18 @@ private:
         };
 
         CampsRunResultCpp res;
-        res.energy = cur_energy;
-        res.energy_per_spin = cur_energy / static_cast<double>(P_);
+        // Re-evaluate true variational expectation value <phi_final | H_eff | phi_final> on the truncated MPS
+        const double final_energy = camps_parallel::eval_pauli_expectations(h_eff, tensors).sum();
+        res.energy = final_energy;
+        res.energy_per_spin = final_energy / static_cast<double>(P_);
         res.sweep_energies = Eigen::Map<const Eigen::VectorXd>(sweep_e_hist.data(), sweep_e_hist.size());
         res.mps_bond_entropies = bond_entropies;
         res.mps_half_cut_entropy = bond_entropies(P_ / 2 - 1);
         res.mps_max_entropy = bond_entropies.maxCoeff();
         res.plaquette_fluxes = measure_table(plaq_table_);
-        res.mean_flux = (plaq_table_.num_terms > 0) ? res.plaquette_fluxes.mean() : 1.0;
+        res.mean_flux = (plaq_table_.num_terms > 0)
+            ? res.plaquette_fluxes.mean()
+            : std::numeric_limits<double>::quiet_NaN();
 
         const int codes[3] = {1, 3, 2};
         for (int ax = 0; ax < 3; ++ax) {

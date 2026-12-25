@@ -504,6 +504,8 @@ def _resolve_g_and_vv(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     if g_tensor_override is not None:
         g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+    elif isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
+        g_mat = np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
     elif (
         isinstance(spec.metadata, Mapping)
         and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
@@ -705,7 +707,10 @@ def _extract_purification_hamiltonian(
             f"models (got family={spec.family!r})."
         )
     else:
+        from .ftlm import _compact_vacancy_pauli_table
+
         h_tab_raw, _, _ = build_pauli_hamiltonian(spec)
+        h_tab_raw = _compact_vacancy_pauli_table(h_tab_raw, spec)
         p = int(h_tab_raw.num_qubits)
         sp_loc = LocalHilbertSpace.spin_half()
         u_frame_obj = resolve_named_frame(spec, physical_frame)
@@ -1950,6 +1955,7 @@ class PurificationResult:
     site_permutation: Tuple[int, ...] | None = None
     mpo_bond_dim_raw: int = 1
     mpo_bond_dim_compressed: int = 1
+    ensemble: str = "canonical_spin"
 
     @property
     def method_used(self) -> str:
@@ -1958,6 +1964,7 @@ class PurificationResult:
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
             "method_used": "purification",
+            "ensemble": self.ensemble,
             "backend_used": self.backend_used,
             "evolver_used": self.evolver_used,
             "ancilla_gauge": self.ancilla_gauge,
@@ -2371,8 +2378,28 @@ def run_purification_thermodynamics(
     sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
     fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps_in.size == 0 or np.any(temps_in <= 0.0):
+    if temps_in.size == 0 or not np.all(np.isfinite(temps_in)) or np.any(temps_in <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+
+    is_tj_input = bool(getattr(sp, "is_tj_lattice", False) or type(sp).__name__ == "TJLatticeModel")
+    ens_label = "grand_canonical" if is_tj_input else "canonical_spin"
+    if is_tj_input:
+        has_fixed_n = (
+            getattr(sp, "n_holes", None) is not None
+            or getattr(sp, "n_elec", None) is not None
+            or getattr(sp, "n_up", None) is not None
+            or getattr(sp, "n_down", None) is not None
+        )
+        if has_fixed_n and abs(float(getattr(sp, "mu", 0.0) or 0.0)) <= 1.0e-15:
+            import warnings as _warnings
+
+            _warnings.warn(
+                "run_purification_thermodynamics on a t-J model evaluates the grand-canonical ensemble "
+                "(ignoring n_holes/n_elec at mu=0); use run_tj_thermodynamics(..., method='purification', "
+                "ensemble='canonical_n') for fixed-electron-number canonical thermodynamics.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -2715,6 +2742,7 @@ def run_purification_thermodynamics(
             site_permutation=ext0.mps_to_orig,
             mpo_bond_dim_raw=int(ext0.mpo_bond_dim_raw),
             mpo_bond_dim_compressed=int(ext0.mpo_bond_dim_compressed),
+            ensemble=ens_label,
         )
         if is_top:
             run_node.publish_python_finite_temperature(

@@ -202,6 +202,31 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
     if isinstance(model, CrystalSpinGraph):
         return model.to_spec()
     if isinstance(model, FrustratedSpin2DModel):
+        if model.family not in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d") or getattr(
+            model, "cluster_preset", None
+        ) == "custom_bonds":
+            # Custom graph constructed via FrustratedSpin2DModel.from_bonds(...): preserve exact bonds & positions!
+            bonds_cg = []
+            for b in model.bonds:
+                dx, dy, dz = (float(b.dm_vec[0]), float(b.dm_vec[1]), float(b.dm_vec[2]))
+                dm_m = np.array([[0.0, dz, -dy], [-dz, 0.0, dx], [dy, -dx, 0.0]], dtype=np.float64)
+                jm = np.diag([float(b.j_xy), float(b.j_xy), float(b.j_z)]) + dm_m
+                bonds_cg.append((int(b.u), int(b.v), jm))
+            cg = CrystalSpinGraph(
+                num_sites=int(model.n_sites),
+                bonds=bonds_cg,
+                site_positions=model.site_positions.tolist(),
+                B_field=tuple(float(x) for x in model.B_field),
+                g_tensor=getattr(model, "g_tensor", None),
+                mu_b=float(getattr(model, "mu_b", 1.0)),
+                vacancy_sites=tuple(int(v) for v in (model.vacancy_sites or ())),
+                pinning_field=float(model.pinning_field),
+                pinning_sublattice=int(model.pinning_sublattice),
+                label=str(getattr(model, "geometry_tag", "custom_bonds")),
+            )
+            return cg.to_spec()
+        gt_f = getattr(model, "g_tensor", None)
+        meta_f = {"g_tensor_override": np.asarray(gt_f, dtype=np.float64).tolist()} if gt_f is not None else {}
         return SpinModelSpec(
             family=model.family,
             l1=model.l1,
@@ -215,9 +240,11 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
             Jz_prime=model.Jz_prime,
             Dm=model.Dm,
             B_cubic=model.B_field,
+            mu_b=float(getattr(model, "mu_b", 1.0)),
             vacancy_sites=model.vacancy_sites,
             pinning_field=model.pinning_field,
             pinning_sublattice=model.pinning_sublattice,
+            metadata=meta_f,
         )
     if isinstance(model, JKGammaJ3Honeycomb):
         return SpinModelSpec(
@@ -1141,8 +1168,8 @@ def run_zero_t_mps_dynamical_structure_factor(
     chi_dyn: int = 32,
     n_cheb: int = 120,
     n_fit_sweeps: int = 2,
-    t_max_meV_inv: float = 10.0,
-    dt_meV_inv: float = 0.08,
+    t_max_meV_inv: float | None = None,
+    dt_meV_inv: float | None = None,
     eta_broadening_meV: float | None = None,
     tdvp_window: str = "gaussian",  # "gaussian" or "lorentzian"
     source_sites: Sequence[int] | str = "auto",
@@ -1211,8 +1238,8 @@ def run_zero_t_mps_dynamical_structure_factor(
     q_phases = np.exp(+1j * (qs @ pos.T)) / math.sqrt(float(p))  # (N_q, P)
     pauli_coeffs = _build_pauli_site_coeffs(sp, p, observable, g_tensor)
 
+    typ_e = max(1.0e-6, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
     if omegas_meV is None:
-        typ_e = max(1.0, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
         w_grid = np.linspace(-0.5 * typ_e, 4.5 * typ_e, 241, dtype=np.float64)
     else:
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -1220,7 +1247,7 @@ def run_zero_t_mps_dynamical_structure_factor(
 
     meth = str(method).strip().lower()
     if meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed"):
-        eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.12, 2.5 * float(np.median(np.diff(w_grid))))
+        eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
         return _exact_lanczos_zero_t_sqw(
             h_tab_raw,
             e_scale,
@@ -1261,7 +1288,92 @@ def run_zero_t_mps_dynamical_structure_factor(
         and hasattr(_cpp, "run_camps_tdvp2_spacetime_cpp")
     )
     e_ceil_arg = float(energy_ceiling_meV) if energy_ceiling_meV is not None else float("nan")
-    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
+    w_max_abs = float(np.max(np.abs(w_grid))) if w_grid.size > 0 else (4.5 * typ_e)
+    dt_use = (
+        float(dt_meV_inv)
+        if dt_meV_inv is not None
+        else min(0.08 / max(1.0, typ_e), 0.5 * math.pi / max(1.0, w_max_abs))
+    )
+    t_max_use = (
+        float(t_max_meV_inv)
+        if t_max_meV_inv is not None
+        else (10.0 / max(1.0, typ_e))
+    )
+    if meth == "tdvp2" and dt_meV_inv is not None and (math.pi / max(1.0e-15, dt_use)) < 0.999 * w_max_abs:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"dt_meV_inv={dt_use:.4g} has Nyquist frequency pi/dt={math.pi / dt_use:.2f} meV "
+            f"below max(|omegas_meV|)={w_max_abs:.2f} meV; spectral aliasing will distort frequency integrals.",
+            UserWarning,
+            stacklevel=2,
+        )
+    n_steps = max(1, int(round(t_max_use / max(1.0e-15, dt_use))))
+
+    # Check for ground-state degeneracy on small clusters (P <= 12) so MPS/CAMPS never silently
+    # returns a seed-dependent single state from a degenerate ground manifold.
+    gs_deg_probe = 1
+    if p <= 12:
+        import warnings as _warnings
+
+        dim_p = 1 << p
+        rng_p = np.random.default_rng(int(seed) + 997)
+        gs_vs: List[np.ndarray] = []
+        e0_p = 0.0
+        for k_deg in range(2):
+            v0 = rng_p.standard_normal(dim_p) + 1j * rng_p.standard_normal(dim_p)
+            for u_prev in gs_vs:
+                v0 -= np.vdot(u_prev, v0) * u_prev
+            nv0 = float(np.linalg.norm(v0))
+            if nv0 <= 1.0e-14:
+                break
+            m_k = min(60, dim_p - len(gs_vs))
+            Vp = np.zeros((m_k, dim_p), dtype=np.complex128)
+            Vp[0] = v0 / nv0
+            alp = np.zeros(m_k)
+            bep = np.zeros(m_k)
+            ku_p = m_k
+            for j in range(m_k):
+                w = h_tab_meV.apply_to_statevector(Vp[j])
+                for u_prev in gs_vs:
+                    w -= np.vdot(u_prev, w) * u_prev
+                if j > 0:
+                    w -= bep[j - 1] * Vp[j - 1]
+                aj = float(np.real(np.vdot(Vp[j], w)))
+                alp[j] = aj
+                w -= aj * Vp[j]
+                if j > 0:
+                    w -= (Vp[: j + 1].conj() @ w) @ Vp[: j + 1]
+                bj = float(np.linalg.norm(w))
+                if bj <= 1.0e-12 or j == m_k - 1:
+                    ku_p = j + 1
+                    break
+                bep[j] = bj
+                Vp[j + 1] = w / bj
+            tm_p = np.diag(alp[:ku_p])
+            if ku_p > 1:
+                ib_p = np.arange(ku_p - 1)
+                tm_p[ib_p, ib_p + 1] = bep[: ku_p - 1]
+                tm_p[ib_p + 1, ib_p] = bep[: ku_p - 1]
+            ew_p, ev_p = np.linalg.eigh(tm_p)
+            ek = float(ew_p[0])
+            if k_deg == 0:
+                e0_p = ek
+                vec0 = ev_p[:, 0] @ Vp[:ku_p]
+                gs_vs.append(vec0 / float(np.linalg.norm(vec0)))
+                if ku_p >= 2 and abs(float(ew_p[1]) - e0_p) <= 1.0e-6 * max(1.0, abs(e0_p)):
+                    gs_deg_probe = 2
+                    break
+            else:
+                if abs(ek - e0_p) <= 1.0e-6 * max(1.0, abs(e0_p)):
+                    gs_deg_probe = 2
+        if gs_deg_probe > 1:
+            _warnings.warn(
+                f"Degenerate ground state detected (gap <= 1e-6 meV for P={p}); "
+                f"{meth} selects a single state in the degenerate manifold and S(q, w) may depend on seed.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     with scoped_solver_run(
         action="run_zero_t_mps_dynamical_structure_factor",
@@ -1317,7 +1429,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                     chi_gs,
                     chi_dyn,
                     n_cheb,
-                    dt_meV_inv,
+                    dt_use,
                     n_steps,
                     gs_sweeps,
                     gs_polish_sweeps,
@@ -1412,7 +1524,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                 [int(s) for s in srcs],
                 int(chi_gs),
                 int(chi_dyn),
-                float(dt_meV_inv),
+                float(dt_use),
                 int(n_steps),
                 18,
                 int(gs_sweeps),
@@ -1441,7 +1553,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                 chi_gs,
                 chi_dyn,
                 n_cheb,
-                dt_meV_inv,
+                dt_use,
                 n_steps,
                 gs_sweeps,
                 gs_polish_sweeps,
@@ -1458,8 +1570,8 @@ def run_zero_t_mps_dynamical_structure_factor(
             max_tr = float(rp_t["max_trunc_weight"])
             corr_st = np.asarray(rp_t["correlator"], dtype=np.complex128)
 
-        times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
-        t_tot = max(0.5, float(times[-1]))
+        times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_use)
+        t_tot = max(1.0e-12, float(times[-1]))
         eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.4 / t_tot)
 
         # Spatial Fourier transform:
@@ -1505,7 +1617,7 @@ def run_zero_t_mps_dynamical_structure_factor(
         )
         audit = {
             "t_max_meV_inv": float(times[-1]),
-            "dt_meV_inv": float(dt_meV_inv),
+            "dt_meV_inv": float(dt_use),
             "eta_broadening_meV": eta_val,
             "tdvp_window": str(tdvp_window),
             "source_sites": list(srcs),
@@ -1606,7 +1718,8 @@ def compare_zero_t_dynamics_solvers(
     for k, r in results.items():
         w = r.omegas_meV
         dw = np.gradient(w)
-        pos_mask = w >= -0.5  # physical T = 0 absorption support `omega >= 0` (including broadening wing)
+        eta_r = float(r.audit.get("eta_broadening_meV", 0.25))
+        pos_mask = w >= -2.5 * eta_r  # physical T = 0 absorption support `omega >= 0` (including broadening wing)
         num = np.sum((w[pos_mask][None, :] * np.maximum(0.0, r.sqw_total[:, pos_mask])) * dw[pos_mask][None, :], axis=1)
         den = np.maximum(1.0e-12, np.sum(np.maximum(0.0, r.sqw_total[:, pos_mask]) * dw[pos_mask][None, :], axis=1))
         first_moments[k] = num / den

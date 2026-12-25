@@ -363,12 +363,17 @@ def build_tab3_mott_dmft() -> Dict[str, Any]:
 
 def main() -> None:
     out_path = ROOT / "docs" / "fluctuation_sc_dmft_results.json"
+    existing_tab4 = None
+    if out_path.exists():
+        existing_tab4 = json.loads(out_path.read_text(encoding="utf-8")).get("tab4_nambu_sc")
     payload = {
         "software": eq.software_provenance(),
         "tab1": build_tab1_fluctuation_pairing(),
         "tab2": build_tab2_spin_fluctuation_nmr(),
         "tab3": build_tab3_mott_dmft(),
     }
+    if existing_tab4 is not None:
+        payload["tab4_nambu_sc"] = existing_tab4
     out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 

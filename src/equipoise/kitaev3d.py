@@ -294,6 +294,24 @@ class KitaevHyperhoneycomb3D:
         self._bond_map: Dict[Tuple[int, int], int] = {}
         adj: Dict[int, Dict[str, int]] = {q: {} for q in range(self.P)}
 
+        # 3D Cartesian site positions for the (10,3)b hyperhoneycomb lattice (4 sites/cell)
+        a1_3d = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+        a2_3d = np.array([0.0, 2.0, 0.0], dtype=np.float64)
+        a3_3d = np.array([1.0, 1.0, 2.0], dtype=np.float64)
+        taus_3d = (
+            np.array([0.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.0, 0.0, 1.0], dtype=np.float64),
+            np.array([0.5, 0.5, 1.5], dtype=np.float64),
+            np.array([0.5, 0.5, 0.5], dtype=np.float64),
+        )
+        self.positions = np.zeros((self.P, 3), dtype=np.float64)
+        for n1 in range(self.l1):
+            for n2 in range(self.l2):
+                for n3 in range(self.l3):
+                    base_p = n1 * a1_3d + n2 * a2_3d + n3 * a3_3d
+                    for s_i in range(4):
+                        self.positions[self.site_index(n1, n2, n3, s_i)] = base_p + taus_3d[s_i]
+
         for n1 in range(self.l1):
             for n2 in range(self.l2):
                 for n3 in range(self.l3):

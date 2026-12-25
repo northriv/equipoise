@@ -835,6 +835,28 @@ def generate_nuclear_spin_bath(
         else np.zeros((0, 3), dtype=np.float64)
     )
     overrides = {str(k).strip(): float(v) for k, v in (abundance_overrides or {}).items()}
+    # Known spin-0 stable isotopes so overrides like {"12C": 0.99999} or {"28Si": 0.9999}
+    # validate cleanly and renormalize the remaining isotopes of that element!
+    _SPIN0_NATURAL_ISOTOPES: Dict[str, Dict[str, float]] = {
+        "C": {"12C": 0.9893},
+        "Si": {"28Si": 0.92223, "30Si": 0.03092},
+        "O": {"16O": 0.99757, "18O": 0.00205},
+        "S": {"32S": 0.9499, "34S": 0.0425},
+        "Ca": {"40Ca": 0.96941, "44Ca": 0.02086},
+        "Mg": {"24Mg": 0.7899, "26Mg": 0.1101},
+        "Ti": {"46Ti": 0.0825, "48Ti": 0.7372, "50Ti": 0.0518},
+        "Zn": {"64Zn": 0.4917, "66Zn": 0.2773, "68Zn": 0.1845},
+        "Ge": {"70Ge": 0.2057, "72Ge": 0.2745, "74Ge": 0.3650, "76Ge": 0.0775},
+    }
+    _ALL_KNOWN_ELEMENTS = set(_ISOTOPES_BY_ELEMENT.keys()) | set(_SPIN0_NATURAL_ISOTOPES.keys())
+    _SPIN0_SYM_TO_EL = {sym: el for el, d in _SPIN0_NATURAL_ISOTOPES.items() for sym in d}
+    _MAG_SYM_TO_EL = {iso.symbol: el for el, lst in _ISOTOPES_BY_ELEMENT.items() for iso in lst}
+
+    for k_ov, v_ov in overrides.items():
+        if not math.isfinite(v_ov) or v_ov < 0.0 or v_ov > 1.0:
+            raise ValueError(f"abundance_overrides[{k_ov!r}] = {v_ov} must lie in [0, 1].")
+        if k_ov not in _ALL_KNOWN_ELEMENTS and k_ov not in _MAG_SYM_TO_EL and k_ov not in _SPIN0_SYM_TO_EL:
+            raise ValueError(f"Unknown isotope or element {k_ov!r} in abundance_overrides.")
 
     # Build per-element categorical sampling tables [(isotope_obj, prob), ...]
     elem_tables: Dict[str, List[Tuple[NuclearIsotope, float]]] = {}
@@ -845,15 +867,31 @@ def generate_nuclear_spin_bath(
         if el in overrides and overrides[el] <= 0.0:
             elem_tables[el] = []
             continue
-        isos = _ISOTOPES_BY_ELEMENT.get(el, [])
+        mag_isos = [iso for iso in _ISOTOPES_BY_ELEMENT.get(el, []) if iso.spin > 0.0]
+        spin0_map = dict(_SPIN0_NATURAL_ISOTOPES.get(el, {}))
+        # Natural abundances of all isotopes (magnetic + spin-0) of this element
+        nat_probs: Dict[str, float] = {iso.symbol: max(0.0, float(iso.natural_abundance)) for iso in mag_isos}
+        for s0_sym, s0_p in spin0_map.items():
+            nat_probs[s0_sym] = s0_p
+        ov_for_el = {sym: overrides[sym] for sym in nat_probs if sym in overrides}
+        if ov_for_el:
+            sum_ov = sum(ov_for_el.values())
+            if sum_ov > 1.0 + 1.0e-9:
+                raise ValueError(
+                    f"Overridden isotope abundances for element {el!r} sum to {sum_ov:.6f} > 1.0."
+                )
+            rem_prob = max(0.0, 1.0 - sum_ov)
+            un_ov_syms = [sym for sym in nat_probs if sym not in ov_for_el]
+            un_ov_nat_sum = sum(nat_probs[sym] for sym in un_ov_syms)
+            eff_probs: Dict[str, float] = dict(ov_for_el)
+            for sym in un_ov_syms:
+                eff_probs[sym] = (rem_prob * (nat_probs[sym] / un_ov_nat_sum)) if un_ov_nat_sum > 0.0 else 0.0
+        else:
+            eff_probs = dict(nat_probs)
+
         entries: List[Tuple[NuclearIsotope, float]] = []
-        for iso in isos:
-            if iso.spin <= 0.0:
-                continue
-            if iso.symbol in overrides:
-                p_iso = max(0.0, min(1.0, overrides[iso.symbol]))
-            else:
-                p_iso = max(0.0, min(1.0, float(iso.natural_abundance)))
+        for iso in mag_isos:
+            p_iso = max(0.0, min(1.0, float(eff_probs.get(iso.symbol, 0.0))))
             if p_iso > 0.0:
                 entries.append((iso, p_iso))
         tot_p = sum(p for _, p in entries)
@@ -896,10 +934,27 @@ def generate_nuclear_spin_bath(
         cand_rel = cand_rel[keep_ex]
         cand_basis = cand_basis[keep_ex]
 
+    # Deterministically sort candidate lattice sites by (r, x, y, z) so site index 0, 1, ...
+    # is shell-ordered and identical across all isotopic realizations!
+    if cand_rel.shape[0] > 0:
+        cand_d = np.linalg.norm(cand_rel, axis=1)
+        cand_ord = np.lexsort(
+            (
+                np.round(cand_rel[:, 2], 8),
+                np.round(cand_rel[:, 1], 8),
+                np.round(cand_rel[:, 0], 8),
+                np.round(cand_d, 8),
+            )
+        )
+        cand_pos = cand_pos[cand_ord]
+        cand_rel = cand_rel[cand_ord]
+        cand_basis = cand_basis[cand_ord]
+
     n_candidate_sites = int(cand_rel.shape[0])
     u_draws = rng.random(n_candidate_sites)
 
     positions_list: List[np.ndarray] = []
+    lattice_site_indices_list: List[int] = []
     isotopes_list: List[str] = []
     elements_list: List[str] = []
     spins_list: List[float] = []
@@ -917,6 +972,7 @@ def generate_nuclear_spin_bath(
             acc += p_iso
             if u < acc:
                 positions_list.append(cand_rel[idx_c])
+                lattice_site_indices_list.append(int(idx_c))
                 isotopes_list.append(iso_obj.symbol)
                 elements_list.append(el_c)
                 spins_list.append(float(iso_obj.spin))
@@ -931,6 +987,7 @@ def generate_nuclear_spin_bath(
         ord_r = np.argsort(d_arr, kind="mergesort")
         pos_arr = pos_arr[ord_r]
         d_arr = d_arr[ord_r]
+        site_idx_arr = np.asarray([lattice_site_indices_list[i] for i in ord_r], dtype=np.int64)
         isotopes_list = [isotopes_list[i] for i in ord_r]
         elements_list = [elements_list[i] for i in ord_r]
         spins_arr = np.asarray([spins_list[i] for i in ord_r], dtype=np.float64)
@@ -939,6 +996,7 @@ def generate_nuclear_spin_bath(
     else:
         pos_arr = np.zeros((0, 3), dtype=np.float64)
         d_arr = np.zeros(0, dtype=np.float64)
+        site_idx_arr = np.zeros(0, dtype=np.int64)
         spins_arr = np.zeros(0, dtype=np.float64)
         gammas_arr = np.zeros(0, dtype=np.float64)
         quads_arr = np.zeros(0, dtype=np.float64)
@@ -950,6 +1008,7 @@ def generate_nuclear_spin_bath(
         "seed": int(seed),
         "n_candidate_lattice_sites": n_candidate_sites,
         "n_nuclear_spins": int(pos_arr.shape[0]),
+        "lattice_site_indices": site_idx_arr,
         "positions_rel_A": pos_arr,
         "distances_A": d_arr,
         "isotopes": isotopes_list,

@@ -299,13 +299,6 @@
       <p>In frustrated quantum magnets the magnetization can stay constant over a range of field at a simple fraction of saturation. This page shows three cases, the triangular lattice (1/3), the kagome lattice (1/3, 5/9, 7/9 and a jump to saturation) and the Shastry–Sutherland lattice (1/2), and how the spin superstructure of a plateau appears as split lines in an NMR spectrum. Each panel states under the figure which model and which calculation produced it.</p>
     </div>
 
-    <!-- KNOWN-ERROR NOTE: remove here once the classical curve is corrected (docs/audits/AUDIT_HANDOFF.md) -->
-    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known error (noted 24 December 2026).</b> In tab 1, the classical curve is wrong. A straight line without a plateau is correct only for <code>J_z = J</code>, but this page uses <code>J_z / J = 1.2</code>.</p>
-      <p style="margin:0; margin-top:6px;">Minimizing the classical energy at <code>J_z / J = 1.2</code> gives a 1/3 plateau at <code>T = 0</code> from <code>h = 1.50 J</code> to <code>2.47 J</code>. The straight line deviates from the correct curve by up to 0.15 in <code>m / m_sat</code>. The plateau of the spin-1/2 model, 1.386 to 2.965 <code>J</code>, is therefore a widening of a classical plateau and not a pure quantum effect at this anisotropy.</p>
-      <p style="margin:0; margin-top:6px;">The quantum curves and tabs 2 and 3 do not use this line (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, CM-7).</p>
-    </div>
-
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -392,9 +385,8 @@
 
       <div class="grid-2">
         <div class="panel">
-          <h3>Magnetization curve: quantum plateau versus classical straight line</h3>
-          <p class="sub">At zero temperature the spin-1/2 model has a flat stretch at one third of saturation (shaded): the collinear up-up-down state. The classical model has no plateau at <code>T = 0</code>; its magnetization rises linearly, <code>m = H / H_sat</code> (dashed amber), and the up-up-down state is favoured only at finite temperature by thermal fluctuations.</p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The classical line contains a known error; see the note at the top of the page.</p>
+          <h3>Magnetization curve: quantum widening of the 1/3 plateau versus classical XXZ</h3>
+          <p class="sub">At easy-axis anisotropy <code>J_z / J = 1.2</code>, minimizing the classical 3-sublattice energy at <code>T = 0</code> already produces a collinear <code>1/3</code> up-up-down plateau on <code>[1.50, 2.465] J</code> between the coplanar Y and V states (dashed amber). Quantum <code>S = 1/2</code> zero-point fluctuations widen this plateau substantially to <code>[1.386, 2.965] J</code> (shaded); only in the isotropic limit <code>J_z = J</code> does the classical <code>T = 0</code> plateau collapse to a single point (<code>m = H / H_sat</code>).</p>
           <canvas id="cv-tri-mh"></canvas>
           <div class="method"><b>Model</b> triangular-lattice XXZ antiferromagnet (<code>J_z / J = 1.2</code>), 12-site periodic cluster. <b>Method</b> lowest energy in every block of fixed total <code>S^z</code> by exact diagonalization; the magnetization at field <code>h</code> is the <code>S^z</code> that minimizes <code>E₀(S^z) − h S^z</code>. <b>Status</b> exact for 12 sites; the other steps are finite-size steps (see the table below). <b>Code</b> <code>plateaus.FrustratedSpin2DModel.exact_u1_sector_ed</code></div>
         </div>
@@ -842,14 +834,52 @@
           ctx.beginPath(); ctx.moveTo(pad.l, yOf(mv)); ctx.lineTo(w - pad.r, yOf(mv)); ctx.stroke();
         });
 
-        // Classical T=0 linear curve
+        // Classical T=0 exact 3-sublattice XXZ (Delta = J_z/J = 1.2) curve: Y -> uud [1.50, 2.465] -> V -> sat (5.10)
+        function triClassicalXXZAt(uv) {
+          const Delta = 1.2;
+          const hc1 = 1.5;
+          const hc2 = 0.75 * ((2.0 * Delta - 1.0) + Math.sqrt((2.0 * Delta - 1.0) * (2.0 * Delta - 1.0) + 8.0 * (Delta - 1.0)));
+          const hsat = 5.1;
+          if (uv <= 0.0) return 0.0;
+          if (uv <= hc1) return (Delta - 1.0 + (4.0 / 3.0) * uv) / (3.0 * (Delta + 1.0));
+          if (uv <= hc2) return 1.0 / 3.0;
+          if (uv >= hsat) return 1.0;
+          const hh = (2.0 * uv) / 3.0;
+          let bestE = 1e9, bestM = 1.0;
+          const starts = [[0.3, 2.2], [0.25, 1.2], [0.15, 0.4]];
+          for (let sIdx = 0; sIdx < starts.length; sIdx++) {
+            let tA = starts[sIdx][0], tB = starts[sIdx][1];
+            for (let it = 0; it < 35; it++) {
+              const sA = Math.sin(tA), cA = Math.cos(tA), sB = Math.sin(tB), cB = Math.cos(tB);
+              const g1 = 2.0 * sA * cA - 2.0 * cA * sB + Delta * (-2.0 * cA * sA - 2.0 * sA * cB) + 2.0 * hh * sA;
+              const g2 = -2.0 * sA * cB - 2.0 * Delta * cA * sB + hh * sB;
+              const h11 = 2.0 * (cA * cA - sA * sA) + 2.0 * sA * sB + Delta * (-2.0 * (cA * cA - sA * sA) - 2.0 * cA * cB) + 2.0 * hh * cA;
+              const h22 = 2.0 * sA * sB - 2.0 * Delta * cA * cB + hh * cB;
+              const h12 = -2.0 * cA * cB + 2.0 * Delta * sA * sB;
+              const det = h11 * h22 - h12 * h12;
+              if (Math.abs(det) < 1e-14) break;
+              const da = (h22 * g1 - h12 * g2) / det;
+              const db = (-h12 * g1 + h11 * g2) / det;
+              tA = Math.max(0.0, Math.min(Math.PI, tA - 0.8 * da));
+              tB = Math.max(0.0, Math.min(Math.PI, tB - 0.8 * db));
+              if (Math.abs(da) + Math.abs(db) < 1e-12) break;
+            }
+            const sA = Math.sin(tA), cA = Math.cos(tA), sB = Math.sin(tB), cB = Math.cos(tB);
+            const ev = (sA * sA - 2.0 * sA * sB) + Delta * (cA * cA + 2.0 * cA * cB) - hh * (2.0 * cA + cB);
+            if (ev < bestE) {
+              bestE = ev;
+              bestM = (2.0 * cA + cB) / 3.0;
+            }
+          }
+          return bestM;
+        }
         ctx.strokeStyle = cssVar("--amber");
         ctx.setLineDash([6, 4]);
         ctx.lineWidth = 2;
         ctx.beginPath();
-        for (let i = 0; i <= 160; i++) {
-          const uv = (i / 160) * uMax;
-          const mc = Math.min(1.0, uv / 5.1);
+        for (let i = 0; i <= 240; i++) {
+          const uv = (i / 240) * uMax;
+          const mc = triClassicalXXZAt(uv);
           if (i === 0) ctx.moveTo(xOfU(uv), yOf(mc)); else ctx.lineTo(xOfU(uv), yOf(mc));
         }
         ctx.stroke();

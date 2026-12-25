@@ -745,6 +745,7 @@ def find_pairing_instability_temperature(
         )
         if target_irrep is not None and lam_val is None:
             n_eig_retry = max(int(gap_n_eig) * 3, 12)
+            retry_max_iter = max(int(gap_max_iter) * 8, 300)
             if n_eig_retry > int(gap_n_eig):
                 try:
                     g_retry = run_flex_gap(
@@ -753,7 +754,7 @@ def find_pairing_instability_temperature(
                         channel=ch,
                         vertices=("dynamic",),
                         n_eig=n_eig_retry,
-                        max_iter=gap_max_iter,
+                        max_iter=retry_max_iter,
                         tol=gap_tol,
                         nk_fs=nk_fs,
                         seed=int(seed) + eval_counter + 1009,
@@ -771,6 +772,10 @@ def find_pairing_instability_temperature(
                     )
                 except FluctuationPairingRefusal:
                     pass
+        if not gsol.converged:
+            warnings_list.append(
+                f"FLEX gap eigensolver did not converge within max_iter={gap_max_iter} at kT={kt_val:.4g}."
+            )
         if state_conv:
             warm_bank.append((math.log(kt_val), kt_val, hf_res if hf_res is not None else fr, gsol if gsol.converged else prev_gap))
         if not state_conv:

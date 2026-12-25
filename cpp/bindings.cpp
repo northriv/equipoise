@@ -4986,6 +4986,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             d["rung_n_antibonding"] = r.rung_n_antibonding;
             d["rung_pair_weight_eq"] = r.rung_pair_weight_eq;
             d["rung_chi_pair_kubo_per_meV"] = r.rung_chi_pair_kubo_per_meV;
+            d["rung_chi_spin_per_site_emu_per_mol"] = r.rung_chi_spin_per_site_emu_per_mol;
         }
 
         d["pole_sum_rule_max_abs_error"] = r.pole_sum_rule_max_abs_error;
@@ -7839,6 +7840,10 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             if (!r.final_occs_flat.empty()) {
                 std::memcpy(final_occs.mutable_data(), r.final_occs_flat.data(), r.final_occs_flat.size() * sizeof(int32_t));
             }
+            py::array_t<uint8_t> sampled_occs({n_t, static_cast<py::ssize_t>(r.n_snaps), static_cast<py::ssize_t>(n_sc)});
+            if (!r.sampled_occs_flat.empty()) {
+                std::memcpy(sampled_occs.mutable_data(), r.sampled_occs_flat.data(), r.sampled_occs_flat.size() * sizeof(uint8_t));
+            }
             py::array_t<int32_t> lowest_occ({static_cast<py::ssize_t>(n_sc)});
             if (!r.lowest_occ.empty()) {
                 std::memcpy(lowest_occ.mutable_data(), r.lowest_occ.data(), r.lowest_occ.size() * sizeof(int32_t));
@@ -7854,6 +7859,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             out["sublattice_occ_mean"] = std::move(occ_mean);
             out["sublattice_occ_sem"] = std::move(occ_sem);
             out["final_occs"] = std::move(final_occs);
+            out["sampled_occs"] = std::move(sampled_occs);
             out["lowest_occ"] = std::move(lowest_occ);
             out["lowest_energy_eV"] = r.lowest_energy_eV;
             out["max_energy_drift_eV"] = r.max_energy_drift_eV;

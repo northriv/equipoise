@@ -129,12 +129,11 @@ class TestAnalyticContinuationAndMpsDynamics(unittest.TestCase):
         )
         self.assertTrue(bench["pick_is_causal"])
         self.assertTrue(bench["all_causal"])
-        # Quantitative: L1 error below the L1 distance to exact spectra of slightly wrong models (U +- 20%,
-        # eps_f + 0.3 meV). Measured ratios 0.73 (Nevanlinna), 0.79 (Pade); noise-free MaxEnt is 1.42, i.e.
-        # it cannot tell those models apart, so for MaxEnt only the qualitative cosine check is asserted.
-        for m_name in ("nevanlinna", "pade"):
+        # analytic: L1 error below the L1 distance to exact spectra of slightly wrong models (U +- 20%,
+        # eps_f + 0.3 meV) on equal Lorentzian eta-broadening footing for all three methods.
+        for m_name in ("nevanlinna", "pade", "maxent"):
             self.assertLess(bench["l1_error_over_min_control"][m_name], 1.0, msg=f"{m_name}: {bench}")
-        self.assertGreater(bench["cosine_similarity_vs_exact_lehmann"]["maxent"], 0.92, msg=f"{bench}")
+        self.assertGreater(bench["cosine_similarity_vs_exact_lehmann"]["maxent"], 0.95, msg=f"{bench}")
 
     def test_dmft_and_flex_real_frequency_arpes_optical_and_bosonic_rpa(self) -> None:
         # 1. ED-DMFT real-frequency Dyson spectrum on Bethe lattice (correlated metal U/D = 1.2, 3-site bath with Fermi level)

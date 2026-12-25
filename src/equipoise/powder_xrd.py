@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import warnings
 
 import numpy as np
 
@@ -107,29 +108,29 @@ _CROMER_MANN_TABLE: Dict[str, Tuple[float, ...]] = {
     "Pr": (22.0440, 2.7739, 19.6697, 0.2221, 12.3856, 16.7669, 2.8243, 143.644, 2.0583),
     "Nd": (22.6851, 2.6627, 19.6847, 0.2116, 12.7740, 15.8850, 2.8513, 137.903, 1.9849),
     "Pm": (23.3405, 2.5627, 19.6770, 0.2017, 13.1228, 15.1003, 2.8805, 132.762, 1.9588),
-    "Sm": (24.0042, 2.4694, 19.4258, 0.1846, 13.4396, 14.3746, 2.8998, 128.111, 2.2128),
-    "Eu": (24.6274, 2.3579, 19.0886, 0.1726, 13.7603, 13.6656, 2.9209, 123.746, 2.5877),
-    "Gd": (25.0709, 2.2634, 19.0798, 0.1667, 13.8518, 13.2979, 3.5455, 104.090, 2.4347),
-    "Tb": (25.8878, 2.1636, 18.6857, 0.1455, 14.3247, 12.3849, 2.9503, 116.588, 3.1338),
-    "Dy": (26.5070, 2.0812, 18.4979, 0.1376, 14.5581, 11.7972, 2.9718, 113.597, 3.4480),
-    "Ho": (27.1456, 1.9994, 18.3054, 0.1301, 14.7654, 11.2496, 2.9963, 110.807, 3.7700),
-    "Er": (27.7907, 1.9230, 18.0987, 0.1232, 14.9488, 10.7429, 3.0155, 108.122, 4.1292),
-    "Tm": (28.4422, 1.8520, 17.8768, 0.1167, 15.1072, 10.2738, 3.0384, 105.610, 4.5180),
+    "Sm": (24.0042, 2.47274, 19.4258, 0.196451, 13.4396, 14.3996, 2.89604, 128.007, 2.20963),
+    "Eu": (24.6274, 2.3879, 19.0886, 0.1942, 13.7603, 13.7546, 2.9227, 123.174, 2.5745),
+    "Gd": (25.0709, 2.25341, 19.0798, 0.181951, 13.8518, 12.9331, 3.54545, 101.398, 2.4196),
+    "Tb": (25.8976, 2.24256, 18.2185, 0.196143, 14.3167, 12.6648, 2.95354, 115.362, 3.58324),
+    "Dy": (26.507, 2.1802, 17.6383, 0.202172, 14.5596, 12.1899, 2.96577, 111.874, 4.29728),
+    "Ho": (26.9049, 2.07051, 17.294, 0.19794, 14.5583, 11.4407, 3.63837, 92.6566, 4.56796),
+    "Er": (27.6563, 2.07356, 16.4285, 0.223545, 14.9779, 11.3604, 2.98233, 105.703, 5.92046),
+    "Tm": (28.1819, 2.02859, 15.8851, 0.238849, 15.1542, 10.9975, 2.98706, 102.961, 6.75621),
     "Yb": (28.6641, 1.98890, 15.4345, 0.257119, 15.3087, 10.6647, 2.98963, 100.417, 7.56672),
-    "Lu": (28.7499, 1.1486, 19.9396, 9.7568, 11.9693, 0.1225, 3.7433, 84.9966, 6.5786),
-    "Hf": (29.1440, 1.8326, 15.1726, 11.2606, 14.7586, 0.2584, 4.3001, 70.3802, 8.6137),
-    "Ta": (29.2024, 1.7717, 15.2293, 10.2125, 14.5135, 0.2756, 4.7649, 60.7556, 9.2768),
+    "Lu": (28.9476, 1.90182, 15.2208, 9.98519, 15.1, 0.261033, 3.71601, 84.3298, 7.97628),
+    "Hf": (29.144, 1.83262, 15.1726, 9.5999, 14.7586, 0.275116, 4.30013, 72.029, 8.58154),
+    "Ta": (29.2024, 1.77333, 15.2293, 9.37046, 14.5135, 0.295977, 4.76492, 63.3644, 9.24354),
     "W": (29.0818, 1.72029, 15.4300, 9.2259, 14.4327, 0.321703, 5.11982, 57.0560, 9.8875),
-    "Re": (28.7621, 1.6719, 15.7189, 8.3398, 14.5564, 0.3612, 5.4417, 51.2385, 10.4720),
-    "Os": (28.1894, 1.6290, 16.1550, 7.4799, 14.9305, 0.4126, 5.6759, 46.2346, 11.0005),
-    "Ir": (27.3049, 1.5689, 16.7296, 6.6576, 15.6115, 0.4494, 5.8338, 42.1620, 11.4759),
+    "Re": (28.7621, 1.67191, 15.7189, 9.09227, 14.5564, 0.3505, 5.44174, 52.0861, 10.472),
+    "Os": (28.1894, 1.62903, 16.155, 8.97948, 14.9305, 0.382661, 5.67589, 48.1647, 11.0005),
+    "Ir": (27.3049, 1.59279, 16.7296, 8.86553, 15.6115, 0.417916, 5.83377, 45.0011, 11.4722),
     "Pt": (27.0059, 1.5129, 17.7639, 8.8117, 15.7131, 0.4246, 5.7837, 38.6103, 11.6883),
     "Au": (16.8819, 0.4611, 18.5913, 8.6216, 25.5582, 1.4826, 5.8600, 36.3956, 12.0658),
     "Hg": (20.6809, 0.5450, 19.0417, 8.4484, 21.6575, 1.5729, 5.9676, 38.3246, 12.6089),
-    "Tl": (21.6572, 0.5628, 19.5289, 7.6746, 20.6929, 1.6108, 6.0665, 41.3982, 13.0058),
+    "Tl": (27.5446, 0.65515, 19.1584, 8.70751, 15.538, 1.96347, 5.52593, 45.8149, 13.1746),
     "Pb": (31.0617, 0.6902, 13.0637, 2.3576, 18.4420, 8.6180, 5.9696, 47.2579, 13.4118),
     "Bi": (33.3689, 0.7040, 12.9510, 2.9238, 16.5877, 8.7937, 6.4692, 48.0093, 13.5782),
-    "Th": (36.4712, 0.6256, 21.7478, 5.7365, 12.8240, 17.7523, 5.0160, 80.1753, 13.9135),
+    "Th": (35.5645, 0.563359, 23.4219, 3.46204, 12.7473, 17.8309, 4.80703, 99.1722, 13.4314),
     "U": (36.0228, 0.5293, 23.4128, 3.3253, 14.9491, 16.0927, 4.1880, 100.613, 13.4007),
 }
 
@@ -195,33 +196,33 @@ _ANOMALOUS_DISPERSION_TABLE: Dict[str, Tuple[float, float, float, float, float, 
     "Ba": (-0.439, 7.717, -2.203, 9.185, -0.249, 2.280),
     "La": (-0.725, 8.232, -3.226, 9.770, -0.210, 2.452),
     "Ce": (-1.124, 8.769, -5.060, 10.371, -0.175, 2.634),
-    "Pr": (-1.682, 9.327, -7.835, 7.120, -0.145, 2.826),
-    "Nd": (-2.487, 9.905, -6.348, 4.324, -0.120, 3.028),
-    "Pm": (-3.694, 10.502, -5.695, 4.623, -0.100, 3.241),
-    "Sm": (-5.736, 11.116, -6.387, 4.937, -0.088, 3.465),
-    "Eu": (-9.146, 7.902, -7.905, 5.266, -0.084, 3.700),
-    "Gd": (-7.656, 4.749, -10.892, 5.611, -0.091, 3.947),
-    "Tb": (-6.693, 5.065, -7.220, 5.972, -0.111, 4.206),
-    "Dy": (-7.022, 5.396, -5.855, 6.349, -0.147, 4.477),
-    "Ho": (-8.133, 5.743, -5.182, 6.743, -0.203, 4.761),
-    "Er": (-9.997, 6.106, -4.773, 7.154, -0.285, 5.058),
-    "Tm": (-7.705, 6.485, -4.499, 7.583, -0.399, 5.368),
-    "Yb": (-6.397, 6.880, -4.303, 8.030, -0.556, 5.691),
-    "Lu": (-5.680, 7.292, -4.160, 8.496, -0.768, 6.028),
-    "Hf": (-5.205, 7.721, -4.055, 8.980, -1.055, 6.378),
-    "Ta": (-4.864, 8.167, -3.979, 9.483, -1.448, 6.742),
-    "W": (-4.609, 8.631, -3.927, 10.005, -1.999, 7.119),
-    "Re": (-4.415, 9.112, -3.896, 10.546, -2.817, 7.510),
-    "Os": (-4.267, 9.612, -3.883, 11.107, -4.166, 7.913),
-    "Ir": (-4.155, 10.129, -3.888, 11.687, -6.995, 8.327),
-    "Pt": (-4.075, 10.665, -3.911, 12.287, -6.970, 5.051),
-    "Au": (-4.022, 11.219, -3.951, 12.907, -5.588, 5.367),
-    "Hg": (-3.995, 11.792, -4.008, 13.547, -5.195, 5.696),
-    "Tl": (-3.991, 12.384, -4.084, 14.207, -5.060, 6.038),
-    "Pb": (-4.011, 12.995, -4.178, 14.888, -5.096, 6.394),
-    "Bi": (-4.054, 13.625, -4.293, 15.589, -5.293, 6.764),
-    "Th": (-5.442, 18.587, -6.161, 21.003, -4.462, 9.644),
-    "U": (-6.469, 20.196, -7.456, 22.713, -4.539, 10.594),
+    "Pr": (-1.682, 9.327, -7.835, 14.300, -0.145, 2.826),
+    "Nd": (-2.487, 9.905, -8.300, 12.000, -0.120, 3.028),
+    "Pm": (-3.694, 10.502, -10.800, 9.000, -0.100, 3.241),
+    "Sm": (-6.670, 13.380, -9.500, 9.500, -0.088, 3.465),
+    "Eu": (-11.330, 11.240, -13.500, 3.800, -0.084, 3.700),
+    "Gd": (-8.810, 11.987, -8.100, 4.000, -0.091, 3.947),
+    "Tb": (-11.490, 8.950, -7.000, 4.300, -0.111, 4.206),
+    "Dy": (-9.990, 9.610, -6.300, 4.550, -0.147, 4.477),
+    "Ho": (-14.920, 3.700, -5.800, 4.820, -0.203, 4.761),
+    "Er": (-8.480, 3.920, -5.450, 5.100, -0.285, 5.058),
+    "Tm": (-7.370, 4.140, -5.150, 5.400, -0.399, 5.368),
+    "Yb": (-6.730, 4.380, -4.900, 5.710, -0.556, 5.691),
+    "Lu": (-6.280, 4.620, -4.700, 6.040, -0.768, 6.028),
+    "Hf": (-5.920, 4.880, -4.550, 6.390, -0.820, 6.380),
+    "Ta": (-5.620, 5.140, -4.420, 6.750, -0.900, 6.740),
+    "W": (-5.190, 5.570, -4.320, 7.130, -1.000, 7.120),
+    "Re": (-5.110, 5.710, -4.240, 7.530, -1.110, 7.510),
+    "Os": (-4.890, 6.020, -4.180, 7.950, -1.220, 7.910),
+    "Ir": (-4.680, 6.340, -4.130, 8.390, -1.340, 8.070),
+    "Pt": (-4.487, 6.922, -4.100, 8.850, -1.600, 8.410),
+    "Au": (-4.270, 7.290, -4.080, 9.330, -1.910, 8.760),
+    "Hg": (-4.150, 7.680, -4.080, 9.830, -2.280, 9.130),
+    "Tl": (-4.050, 8.080, -4.090, 10.360, -2.760, 9.520),
+    "Pb": (-3.948, 8.501, -4.120, 10.910, -3.394, 10.111),
+    "Bi": (-3.990, 8.930, -4.180, 11.490, -4.110, 10.220),
+    "Th": (-4.550, 12.230, -5.050, 15.800, -4.462, 9.644),
+    "U": (-4.160, 13.400, -5.500, 17.300, -4.539, 10.594),
 }
 
 
@@ -270,9 +271,9 @@ def anomalous_scattering_factor_fp_fpp(
 ) -> Tuple[float, float]:
     """
     Return the complex anomalous X-ray dispersion correction `(f', f'')` [electrons] for `element`
-    at `wavelength_angstrom` (International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman 1970
-    at Cu Ka, Co Ka, and Mo Ka; Hönl-Kramers-Kronig screened K/L-edge dispersion for arbitrary
-    synchrotron wavelengths).
+    at `wavelength_angstrom` from International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman
+    (1970) at Cu Ka (1.5406 A), Co Ka (1.7890 A), and Mo Ka (0.7093 A). Raises `ValueError` for
+    untabulated wavelengths rather than returning an uncalibrated approximation.
     """
     el = _strip_element_symbol(element)
     lam = _check_positive_finite(wavelength_angstrom, "wavelength_angstrom")
@@ -285,24 +286,12 @@ def anomalous_scattering_factor_fp_fpp(
         return float(fp_co), float(fpp_co)
     if abs(lam - WAVELENGTH_MO_KA1_A) <= 0.015:
         return float(fp_mo), float(fpp_mo)
-
-    # Smooth Hönl / Kramers-Kronig K-edge + L-edge dispersion for arbitrary synchrotron wavelengths
-    e_kev = 12.39841984 / lam
-    z = float(_ATOMIC_NUMBER[el])
-    # Approximate K-edge and L3-edge energies [keV] via Moseley scaling
-    e_k = 0.0136057 * ((max(1.0, z - 1.0)) ** 2) * (1.0 + 1.33e-5 * (z ** 2))
-    e_l = 0.0034014 * ((max(1.0, z - 7.4)) ** 2) if z >= 12 else 0.0
-    fp_val = 0.0
-    fpp_val = 0.0
-    for e_edge, osc in ((e_k, 1.3), (e_l, 4.5 if z >= 20 else 0.0)):
-        if e_edge <= 0.0 or osc <= 0.0:
-            continue
-        x = e_kev / e_edge
-        if x > 1.0:
-            fpp_val += (0.5 * math.pi * osc) * (x ** (-2.5))
-        if abs(x * x - 1.0) > 1.0e-3:
-            fp_val += osc * (x ** (-2.0)) * math.log(abs((x * x - 1.0) / (x * x)))
-    return float(fp_val), float(max(0.0, fpp_val))
+    raise ValueError(
+        f"Anomalous dispersion (f', f'') is only tabulated for Cu Ka ({WAVELENGTH_CU_KA1_A} A), "
+        f"Co Ka ({WAVELENGTH_CO_KA1_A} A), and Mo Ka ({WAVELENGTH_MO_KA1_A} A); "
+        f"got wavelength_angstrom={lam:.4f} A. Pass include_anomalous_dispersion=False in "
+        f"simulate_powder_xrd for untabulated synchrotron wavelengths."
+    )
 
 
 @dataclass(frozen=True)
@@ -347,6 +336,7 @@ def _render_pattern_profile_on_grid(
     wavelength_angstrom: float,
     *,
     lattice_scale_eta: float = 1.0,
+    width_scale: float = 1.0,
     include_ka2_doublet: bool = False,
     ka2_wavelength_angstrom: float = WAVELENGTH_CU_KA2_A,
     ka2_ratio: float = 0.5,
@@ -356,14 +346,18 @@ def _render_pattern_profile_on_grid(
     pseudo_voigt_eta: float = 0.5,
     crystallite_size_nm: Optional[float] = None,
 ) -> np.ndarray:
-    """Render supercell-invariant absolute profile on `tt_grid` with optional isotropic cell scaling `eta`."""
-    n_grid = int(tt_grid.size)
-    tt_min = float(tt_grid[0])
-    tt_max = float(tt_grid[-1])
-    step = float((tt_max - tt_min) / max(1, n_grid - 1))
+    """Render supercell-invariant absolute profile on an arbitrary `tt_grid` (uniform, gapped, or non-ascending)."""
+    tt_arr = np.asarray(tt_grid, dtype=np.float64).reshape(-1)
+    n_grid = int(tt_arr.size)
+    if n_grid == 0:
+        return np.zeros(0, dtype=np.float64)
+    tt_min = float(np.min(tt_arr))
+    tt_max = float(np.max(tt_arr))
+    is_ascending = n_grid <= 1 or bool(np.all(np.diff(tt_arr) >= 0.0))
     profile = np.zeros(n_grid, dtype=np.float64)
     v_scaled = cell_volume_angstrom3 * (lattice_scale_eta ** 3)
     v2 = v_scaled * v_scaled
+    w_sc = max(1.0e-3, float(width_scale))
 
     def _add_peak(tt0_deg: float, area: float, lam_use: float) -> None:
         if tt0_deg < tt_min - 2.0 or tt0_deg > tt_max + 2.0 or area <= 0.0:
@@ -371,22 +365,31 @@ def _render_pattern_profile_on_grid(
         th = math.radians(0.5 * tt0_deg)
         tan_th = math.tan(th)
         fwhm2 = max(1.0e-6, u_caglioti * tan_th * tan_th + v_caglioti * tan_th + w_caglioti)
-        fwhm = math.sqrt(fwhm2)
+        fwhm = math.sqrt(fwhm2) * w_sc
         if crystallite_size_nm is not None:
             l_a = float(crystallite_size_nm) * 10.0
             beta_sch = math.degrees(0.9 * lam_use / (l_a * max(1.0e-6, math.cos(th))))
             fwhm = math.sqrt(fwhm * fwhm + beta_sch * beta_sch)
         win = 15.0 * fwhm
-        i0 = max(0, int(math.floor((tt0_deg - win - tt_min) / max(1.0e-9, step))))
-        i1 = min(n_grid, int(math.ceil((tt0_deg + win - tt_min) / max(1.0e-9, step))) + 1)
-        if i1 <= i0:
-            return
-        dx = tt_grid[i0:i1] - tt0_deg
         sig = fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
         gam = 0.5 * fwhm
-        gauss = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (dx / sig) ** 2)
-        lorentz = (gam / math.pi) / (dx * dx + gam * gam)
-        profile[i0:i1] += area * (pseudo_voigt_eta * lorentz + (1.0 - pseudo_voigt_eta) * gauss)
+        if is_ascending:
+            i0 = int(np.searchsorted(tt_arr, tt0_deg - win, side="left"))
+            i1 = int(np.searchsorted(tt_arr, tt0_deg + win, side="right"))
+            if i1 <= i0:
+                return
+            dx = tt_arr[i0:i1] - tt0_deg
+            gauss = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (dx / sig) ** 2)
+            lorentz = (gam / math.pi) / (dx * dx + gam * gam)
+            profile[i0:i1] += area * (pseudo_voigt_eta * lorentz + (1.0 - pseudo_voigt_eta) * gauss)
+        else:
+            idx = np.flatnonzero(np.abs(tt_arr - tt0_deg) <= win)
+            if idx.size == 0:
+                return
+            dx = tt_arr[idx] - tt0_deg
+            gauss = (1.0 / (sig * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * (dx / sig) ** 2)
+            lorentz = (gam / math.pi) / (dx * dx + gam * gam)
+            profile[idx] += area * (pseudo_voigt_eta * lorentz + (1.0 - pseudo_voigt_eta) * gauss)
 
     w_ka1 = 1.0 / (1.0 + ka2_ratio) if include_ka2_doublet else 1.0
     w_ka2 = ka2_ratio / (1.0 + ka2_ratio)
@@ -500,7 +503,12 @@ def simulate_powder_xrd(
     frac_coords = np.array([s.frac_coords for s in structure.sites], dtype=np.float64)
     elements = [_strip_element_symbol(s.element) for s in structure.sites]
     unique_els = sorted(set(elements))
-    mass_cell_amu = sum(_STANDARD_ATOMIC_MASS_AMU.get(el, 28.0) for el in elements)
+    missing_mass = [el for el in unique_els if el not in _STANDARD_ATOMIC_MASS_AMU]
+    if missing_mass:
+        raise ValueError(
+            f"Unsupported element(s) {missing_mass!r} for PXRD theoretical density: missing standard atomic mass."
+        )
+    mass_cell_amu = sum(_STANDARD_ATOMIC_MASS_AMU[el] for el in elements)
     density_g_cm3 = float(mass_cell_amu / (NA_PER_MOL * v_cell * 1.0e-24))
 
     s_sel = g_sel / (4.0 * math.pi)
@@ -508,11 +516,23 @@ def simulate_powder_xrd(
     dw_sel = np.exp(-b_iso * (s_sel * s_sel))
 
     f_by_el: Dict[str, np.ndarray] = {}
+    warned_untabulated_anomalous = False
     for el in unique_els:
         f0 = np.asarray(atomic_scattering_factor_f0(el, s_sel), dtype=np.float64)
         if include_anomalous_dispersion:
-            fp, fpp = anomalous_scattering_factor_fp_fpp(el, lam)
-            f_by_el[el] = (f0 + fp) + 1.0j * fpp
+            try:
+                fp, fpp = anomalous_scattering_factor_fp_fpp(el, lam)
+                f_by_el[el] = (f0 + fp) + 1.0j * fpp
+            except ValueError:
+                if not warned_untabulated_anomalous:
+                    warnings.warn(
+                        f"Anomalous dispersion (f', f'') is not tabulated for wavelength_angstrom={lam:.4f} A; "
+                        f"falling back to f0 only. Pass include_anomalous_dispersion=False to silence.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    warned_untabulated_anomalous = True
+                f_by_el[el] = f0.astype(np.complex128)
         else:
             f_by_el[el] = f0.astype(np.complex128)
 
@@ -649,6 +669,7 @@ class PhaseUnmixingResult:
     r_wp: float
     fitted_intensity: np.ndarray
     refined_lattice_scales: Dict[str, float] = field(default_factory=dict)
+    refined_width_scale: float = 1.0
 
 
 def unmix_multiphase_xrd_weights(
@@ -660,15 +681,22 @@ def unmix_multiphase_xrd_weights(
     fit_linear_background: bool = True,
     refine_lattice_strain: bool = True,
     max_lattice_strain: float = 0.015,
+    refine_peak_width: bool = True,
 ) -> PhaseUnmixingResult:
     """
     Quantitatively unmix an observed multi-phase PXRD profile into phase volume fractions and
     weight fractions (`wt%`) using supercell-invariant absolute unit-volume reference profiles
     and theoretical densities (`w_a = s_a * rho_a / sum_b s_b * rho_b`).
 
-    When `refine_lattice_strain=True` (default), jointly optimizes per-phase isotropic unit-cell
-    scale factors `eta_p in [1 - max_lattice_strain, 1 + max_lattice_strain]` to prevent small
-    thermal/Vegard/DFT lattice mismatches (`0.1% - 1.5%`) from biasing quantitative `wt%`.
+    Notes:
+    - Weight fractions are normalized to 100% across the listed `reference_patterns` (amorphous
+      content or unlisted crystalline phases are not accounted for).
+    - When `refine_peak_width=True` (default), optimizes a global instrumental/microstructural
+      FWHM scale factor so broader or sharper sample peaks do not spuriously leak intensity into
+      nearby secondary phases.
+    - When `refine_lattice_strain=True` (default), optimizes per-phase isotropic unit-cell scale
+      factors `eta_p in [1 - max_lattice_strain, 1 + max_lattice_strain]` in a permutation-
+      invariant canonical phase order.
     """
     if not reference_patterns:
         raise ValueError("reference_patterns must be non-empty.")
@@ -678,11 +706,24 @@ def unmix_multiphase_xrd_weights(
         raise ValueError("two_theta_deg and observed_intensity must match with length >= 4.")
 
     n_ph = len(reference_patterns)
-    names = tuple(phase_names) if phase_names is not None else tuple(
+    orig_names = tuple(phase_names) if phase_names is not None else tuple(
         p.formula if p.formula else f"phase_{i}" for i, p in enumerate(reference_patterns)
     )
-    if len(names) != n_ph or len(set(names)) != n_ph:
+    if len(orig_names) != n_ph or len(set(orig_names)) != n_ph:
         raise ValueError("phase_names must have unique names matching reference_patterns length.")
+
+    # Canonical internal ordering guarantees exact permutation invariance
+    canon_order = sorted(
+        range(n_ph),
+        key=lambda i: (
+            round(float(reference_patterns[i].cell_volume_angstrom3), 6),
+            round(float(reference_patterns[i].theoretical_density_g_per_cm3), 6),
+            str(reference_patterns[i].formula),
+            orig_names[i],
+        ),
+    )
+    pats = [reference_patterns[i] for i in canon_order]
+    names = tuple(orig_names[i] for i in canon_order)
 
     if fit_linear_background:
         t_norm = (tt - float(np.mean(tt))) / max(1.0, float(np.max(tt) - np.min(tt)))
@@ -694,9 +735,7 @@ def unmix_multiphase_xrd_weights(
         q_bg = None
         y_proj = y_obs
 
-    def _col_for(pat: PowderXRDPattern, eta_p: float) -> np.ndarray:
-        if abs(eta_p - 1.0) <= 1.0e-12:
-            return np.interp(tt, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0)
+    def _col_for(pat: PowderXRDPattern, eta_p: float, w_scale: float = 1.0) -> np.ndarray:
         if pat.reflections:
             return _render_pattern_profile_on_grid(
                 tt,
@@ -704,6 +743,7 @@ def unmix_multiphase_xrd_weights(
                 pat.cell_volume_angstrom3,
                 pat.wavelength_angstrom,
                 lattice_scale_eta=eta_p,
+                width_scale=w_scale,
                 include_ka2_doublet=pat.include_ka2_doublet,
                 ka2_wavelength_angstrom=pat.ka2_wavelength_angstrom,
                 ka2_ratio=pat.ka2_ratio,
@@ -714,6 +754,8 @@ def unmix_multiphase_xrd_weights(
                 crystallite_size_nm=pat.crystallite_size_nm,
             )
         # Fallback Bragg warp if a custom pattern has no reflections list
+        if abs(eta_p - 1.0) <= 1.0e-12:
+            return np.interp(tt, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0)
         tt_ref = np.degrees(2.0 * np.arcsin(np.clip(eta_p * np.sin(np.radians(0.5 * tt)), 0.0, 0.999999)))
         return np.interp(tt_ref, pat.two_theta_grid_deg, pat.absolute_profile_intensity, left=0.0, right=0.0) / (
             eta_p ** 6
@@ -733,93 +775,192 @@ def unmix_multiphase_xrd_weights(
         res_norm = float(np.linalg.norm(y_obs - yf))
         return sc, yf, res_norm
 
+    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+    y_norm = max(1.0, float(np.linalg.norm(y_obs)))
+
+    def _optimize_width(etas_cur: Sequence[float], w_init: float) -> Tuple[float, List[np.ndarray], np.ndarray, np.ndarray, float]:
+        w_grid = np.array([0.5, 0.7, 0.85, 1.0, 1.2, 1.4, 1.6, 1.9, 2.3, 2.8, 3.5], dtype=np.float64)
+        best_w = w_init
+        best_cols = [_col_for(pats[i], etas_cur[i], best_w) for i in range(n_ph)]
+        best_sc, best_yf, best_r = _fit_from_cols(best_cols)
+        for w_try in w_grid:
+            c_try = [_col_for(pats[i], etas_cur[i], float(w_try)) for i in range(n_ph)]
+            sc_try, yf_try, r_try = _fit_from_cols(c_try)
+            if r_try < best_r - 1.0e-14:
+                best_w, best_cols, best_sc, best_yf, best_r = float(w_try), c_try, sc_try, yf_try, r_try
+        lo_w = max(0.35, best_w * 0.75)
+        hi_w = min(4.5, best_w * 1.35)
+        x1 = hi_w - inv_phi * (hi_w - lo_w)
+        x2 = lo_w + inv_phi * (hi_w - lo_w)
+        c1 = [_col_for(pats[i], etas_cur[i], x1) for i in range(n_ph)]
+        sc1, yf1, f1 = _fit_from_cols(c1)
+        c2 = [_col_for(pats[i], etas_cur[i], x2) for i in range(n_ph)]
+        sc2, yf2, f2 = _fit_from_cols(c2)
+        for _ in range(16):
+            if f1 < f2:
+                hi_w, x2, f2, c2, sc2, yf2 = x2, x1, f1, c1, sc1, yf1
+                x1 = hi_w - inv_phi * (hi_w - lo_w)
+                c1 = [_col_for(pats[i], etas_cur[i], x1) for i in range(n_ph)]
+                sc1, yf1, f1 = _fit_from_cols(c1)
+            else:
+                lo_w, x1, f1, c1, sc1, yf1 = x1, x2, f2, c2, sc2, yf2
+                x2 = lo_w + inv_phi * (hi_w - lo_w)
+                c2 = [_col_for(pats[i], etas_cur[i], x2) for i in range(n_ph)]
+                sc2, yf2, f2 = _fit_from_cols(c2)
+        if f1 < best_r:
+            best_w, best_cols, best_sc, best_yf, best_r = x1, c1, sc1, yf1, f1
+        if f2 < best_r:
+            best_w, best_cols, best_sc, best_yf, best_r = x2, c2, sc2, yf2, f2
+        return best_w, best_cols, best_sc, best_yf, best_r
+
     etas = [1.0 for _ in range(n_ph)]
-    cols = [_col_for(reference_patterns[i], 1.0) for i in range(n_ph)]
+    width_scale = 1.0
+    cols = [_col_for(pats[i], 1.0, width_scale) for i in range(n_ph)]
     scales, y_fit, best_res = _fit_from_cols(cols)
 
+    # First check global peak-width scaling at unstrained lattices (handles broadened single-phase patterns cleanly)
+    if refine_peak_width and best_res > 1.0e-10 * y_norm and any(p.reflections for p in pats):
+        width_scale, cols, scales, y_fit, best_res = _optimize_width(etas, width_scale)
+
     eps_max = float(max_lattice_strain)
-    if refine_lattice_strain and eps_max > 0.0 and best_res > 1.0e-10 * max(1.0, float(np.linalg.norm(y_obs))):
+    if refine_lattice_strain and eps_max > 0.0 and best_res > 1.0e-10 * y_norm:
         n_coarse = max(11, int(round(2.0 * eps_max / 0.0005)) + 1)
         coarse_grid = np.linspace(1.0 - eps_max, 1.0 + eps_max, n_coarse)
-        inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
 
-        for _sweep in range(2):
-            changed = False
-            for p_idx in range(n_ph):
-                pat = reference_patterns[p_idx]
-                best_e = etas[p_idx]
-                best_c = cols[p_idx]
-                # Coarse scan to capture global peak alignment basin across +-max_lattice_strain
-                for e_try in coarse_grid:
-                    c_try = _col_for(pat, float(e_try))
-                    cols_try = list(cols)
-                    cols_try[p_idx] = c_try
-                    _, _, r_try = _fit_from_cols(cols_try)
-                    if r_try < best_res - 1.0e-14:
-                        best_res = r_try
-                        best_e = float(e_try)
-                        best_c = c_try
+        # Common-strain scan first (captures uniform thermal expansion / Vegard shift without peak stealing)
+        if n_ph > 1:
+            best_e_all = 1.0
+            best_r_all = best_res
+            best_c_all = cols
+            for e_try in coarse_grid:
+                c_try = [_col_for(pats[i], float(e_try), width_scale) for i in range(n_ph)]
+                _, _, r_try = _fit_from_cols(c_try)
+                if r_try < best_r_all - 1.0e-14:
+                    best_r_all = r_try
+                    best_e_all = float(e_try)
+                    best_c_all = c_try
+            step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
+            lo = max(1.0 - eps_max, best_e_all - step_c)
+            hi = min(1.0 + eps_max, best_e_all + step_c)
+            x1 = hi - inv_phi * (hi - lo)
+            x2 = lo + inv_phi * (hi - lo)
+            c1 = [_col_for(pats[i], x1, width_scale) for i in range(n_ph)]
+            _, _, f1 = _fit_from_cols(c1)
+            c2 = [_col_for(pats[i], x2, width_scale) for i in range(n_ph)]
+            _, _, f2 = _fit_from_cols(c2)
+            for _ in range(18):
+                if f1 < f2:
+                    hi, x2, f2, c2 = x2, x1, f1, c1
+                    x1 = hi - inv_phi * (hi - lo)
+                    c1 = [_col_for(pats[i], x1, width_scale) for i in range(n_ph)]
+                    _, _, f1 = _fit_from_cols(c1)
+                else:
+                    lo, x1, f1, c1 = x1, x2, f2, c2
+                    x2 = lo + inv_phi * (hi - lo)
+                    c2 = [_col_for(pats[i], x2, width_scale) for i in range(n_ph)]
+                    _, _, f2 = _fit_from_cols(c2)
+            if f1 < best_r_all:
+                best_r_all, best_e_all, best_c_all = f1, x1, c1
+            if f2 < best_r_all:
+                best_r_all, best_e_all, best_c_all = f2, x2, c2
+            if best_r_all < best_res - 1.0e-14:
+                etas = [best_e_all for _ in range(n_ph)]
+                cols = best_c_all
+                scales, y_fit, best_res = _fit_from_cols(cols)
+
+        if best_res > 1.0e-10 * y_norm:
+            for _sweep in range(2):
+                changed = False
+                for p_idx in range(n_ph):
+                    pat = pats[p_idx]
+                    best_e = etas[p_idx]
+                    best_c = cols[p_idx]
+                    for e_try in coarse_grid:
+                        c_try = _col_for(pat, float(e_try), width_scale)
+                        cols_try = list(cols)
+                        cols_try[p_idx] = c_try
+                        _, _, r_try = _fit_from_cols(cols_try)
+                        if r_try < best_res - 1.0e-14:
+                            best_res = r_try
+                            best_e = float(e_try)
+                            best_c = c_try
+                            changed = True
+
+                    step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
+                    lo = max(1.0 - eps_max, best_e - step_c)
+                    hi = min(1.0 + eps_max, best_e + step_c)
+
+                    def _obj_p(e_val: float) -> Tuple[float, np.ndarray]:
+                        c_v = _col_for(pat, e_val, width_scale)
+                        cols_v = list(cols)
+                        cols_v[p_idx] = c_v
+                        _, _, r_v = _fit_from_cols(cols_v)
+                        return r_v, c_v
+
+                    x1 = hi - inv_phi * (hi - lo)
+                    x2 = lo + inv_phi * (hi - lo)
+                    f1, c1 = _obj_p(x1)
+                    f2, c2 = _obj_p(x2)
+                    for _ in range(18):
+                        if f1 < f2:
+                            hi, x2, f2, c2 = x2, x1, f1, c1
+                            x1 = hi - inv_phi * (hi - lo)
+                            f1, c1 = _obj_p(x1)
+                        else:
+                            lo, x1, f1, c1 = x1, x2, f2, c2
+                            x2 = lo + inv_phi * (hi - lo)
+                            f2, c2 = _obj_p(x2)
+                    if f1 < best_res:
+                        best_res, best_e, best_c = f1, x1, c1
+                        changed = True
+                    if f2 < best_res:
+                        best_res, best_e, best_c = f2, x2, c2
                         changed = True
 
-                # Golden-section local polish around coarse optimum
-                step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
-                lo = max(1.0 - eps_max, best_e - step_c)
-                hi = min(1.0 + eps_max, best_e + step_c)
+                    etas[p_idx] = best_e
+                    cols[p_idx] = best_c
 
-                def _obj_p(e_val: float) -> Tuple[float, np.ndarray]:
-                    c_v = _col_for(pat, e_val)
-                    cols_v = list(cols)
-                    cols_v[p_idx] = c_v
-                    _, _, r_v = _fit_from_cols(cols_v)
-                    return r_v, c_v
+                scales, y_fit, best_res = _fit_from_cols(cols)
+                if not changed or best_res <= 1.0e-10 * y_norm:
+                    break
 
-                x1 = hi - inv_phi * (hi - lo)
-                x2 = lo + inv_phi * (hi - lo)
-                f1, c1 = _obj_p(x1)
-                f2, c2 = _obj_p(x2)
-                for _ in range(18):
-                    if f1 < f2:
-                        hi, x2, f2, c2 = x2, x1, f1, c1
-                        x1 = hi - inv_phi * (hi - lo)
-                        f1, c1 = _obj_p(x1)
-                    else:
-                        lo, x1, f1, c1 = x1, x2, f2, c2
-                        x2 = lo + inv_phi * (hi - lo)
-                        f2, c2 = _obj_p(x2)
-                if f1 < best_res:
-                    best_res, best_e, best_c = f1, x1, c1
-                    changed = True
-                if f2 < best_res:
-                    best_res, best_e, best_c = f2, x2, c2
-                    changed = True
+            if refine_peak_width and best_res > 1.0e-10 * y_norm and any(p.reflections for p in pats):
+                w_new, c_new, sc_new, yf_new, r_new = _optimize_width(etas, width_scale)
+                if r_new < best_res - 1.0e-14:
+                    width_scale, cols, scales, y_fit, best_res = w_new, c_new, sc_new, yf_new, r_new
 
-                etas[p_idx] = best_e
-                cols[p_idx] = best_c
+    s_sum_raw = float(np.sum(scales))
+    if s_sum_raw <= 1.0e-300:
+        warnings.warn(
+            "Observed PXRD profile has zero fitted crystalline signal; returning zero phase fractions.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        vol_canon = {names[i]: 0.0 for i in range(n_ph)}
+        wt_canon = {names[i]: 0.0 for i in range(n_ph)}
+    else:
+        vol_canon = {names[i]: float(scales[i] / s_sum_raw) for i in range(n_ph)}
+        rhos = np.array(
+            [pats[i].theoretical_density_g_per_cm3 / (etas[i] ** 3) for i in range(n_ph)],
+            dtype=np.float64,
+        )
+        w_raw = scales * rhos
+        w_sum = max(1.0e-300, float(np.sum(w_raw)))
+        wt_canon = {names[i]: float(w_raw[i] / w_sum) for i in range(n_ph)}
 
-            scales, y_fit, best_res = _fit_from_cols(cols)
-            if not changed:
-                break
-
-    s_sum = max(1.0e-300, float(np.sum(scales)))
-    vol_fracs = {names[i]: float(scales[i] / s_sum) for i in range(n_ph)}
-    # Scaled theoretical density rho(eta) = rho_ref / eta^3
-    rhos = np.array(
-        [reference_patterns[i].theoretical_density_g_per_cm3 / (etas[i] ** 3) for i in range(n_ph)],
-        dtype=np.float64,
-    )
-    w_raw = scales * rhos
-    w_sum = max(1.0e-300, float(np.sum(w_raw)))
-    wt_fracs = {names[i]: float(w_raw[i] / w_sum) for i in range(n_ph)}
+    sc_canon = {names[i]: float(scales[i]) for i in range(n_ph)}
+    eta_canon = {names[i]: float(etas[i]) for i in range(n_ph)}
     r_wp = float(np.linalg.norm(y_obs - y_fit) / max(1.0e-300, float(np.linalg.norm(y_obs))))
 
     return PhaseUnmixingResult(
-        phase_names=names,
-        volume_fractions=vol_fracs,
-        weight_fractions=wt_fracs,
-        scale_factors={names[i]: float(scales[i]) for i in range(n_ph)},
+        phase_names=orig_names,
+        volume_fractions={nm: vol_canon[nm] for nm in orig_names},
+        weight_fractions={nm: wt_canon[nm] for nm in orig_names},
+        scale_factors={nm: sc_canon[nm] for nm in orig_names},
         r_wp=r_wp,
         fitted_intensity=y_fit,
-        refined_lattice_scales={names[i]: float(etas[i]) for i in range(n_ph)},
+        refined_lattice_scales={nm: eta_canon[nm] for nm in orig_names},
+        refined_width_scale=float(width_scale),
     )
 
 

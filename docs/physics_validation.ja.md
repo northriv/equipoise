@@ -32,7 +32,7 @@
 
 - **微視的 Kato 4 渦ブレイディング（`braid_four_vortices_kato`）**：$P \times P$ 微視的 Majorana 結合の断熱変形と Kato 極分解平行移動（`P = 512..4,608`）により $\lVert [O_{12}, O_{23}] \rVert_F \to \sqrt{6}$、物理 SU(2) 交換子トレース $0.50002 \to 1/2$ を確認。
 - **Majorana QMC（`thermodynamics_majorana_qmc`）**：$\lVert [H, W_p] \rVert_{\mathrm{HS}} = 0$ の静的 $\mathbb{Z}_2$ ゲージ模型専用（違反時は `SolverRefusalError`）。56 レプリカ並列テンパリングにより、2D ハニカム（`8²`–`16²`）の非発散クロスオーバー（$T_L / J \approx 0.048, C_v \approx 0.31\text{–}0.34$）と 3D ハイパーハニカム `(10,3)b`（`3³`–`6³`, `P <= 864`）のループ増殖相転移ピーク成長（$C_v \to 10.72\pm 2.07$；周期境界 `L <= 6` のみでは転移次数の確定には至りません）を対比。
-- **磁場下 Kitaev・$J\text{-}K\text{-}\Gamma\text{-}J_3$ CAMPS**：ゼロ磁場 `P = 36` 円筒での自由 Majorana 解との機械精度一致（$5.6 \times 10^{-16}$）、`[111]` 磁場誘起ギャップレス U(1) QSL 転移（$h_{\mathrm{spin}}/K \approx 0.35\text{–}0.365$）、および 3D `(J, K, h_[111])` 相図における 4 副格子 Klein 双対性 $(J, K) \leftrightarrow (-J, K + 2J)$ を検証。
+- **磁場下 Kitaev・$J\text{-}K\text{-}\Gamma\text{-}J_3$ CAMPS**：ゼロ磁場 `P = 36` 円筒での自由 Majorana 解との機械精度一致（$5.6 \times 10^{-16}$）、`[111]` 磁場誘起ギャップレス U(1) QSL 転移（$h_{\mathrm{spin}}/K \approx 0.35\text{–}0.365$）、および 3D `(J, K, h_[111])` 相図の $h = 0$ `4×2` トーラス面における 12 組の 4 副格子 Klein 双対性 $(J, K) \leftrightarrow (-J, K + 2J)$ を検証。
 
 ---
 
